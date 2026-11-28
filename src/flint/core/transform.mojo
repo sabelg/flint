@@ -90,3 +90,25 @@ def transform_normal(m: Mat4, n: Vec3) -> Vec3:
     if l <= 1e-20:
         return Vec3(0, 1, 0)
     return Vec3(x / l, y / l, z / l)
+
+
+def affine_inverse(m: Mat4) -> Mat4:
+    """Inverse of an affine transform (upper 3x3 inverted by cofactors, translation undone);
+    a singular matrix returns the identity."""
+    var d = linear_determinant(m)
+    var out = Mat4()
+    if abs(d) < 1e-30:
+        return out^
+    var inv = Float32(1) / d
+    out.set(0, 0, (m.at(1, 1) * m.at(2, 2) - m.at(1, 2) * m.at(2, 1)) * inv)
+    out.set(0, 1, (m.at(0, 2) * m.at(2, 1) - m.at(0, 1) * m.at(2, 2)) * inv)
+    out.set(0, 2, (m.at(0, 1) * m.at(1, 2) - m.at(0, 2) * m.at(1, 1)) * inv)
+    out.set(1, 0, (m.at(1, 2) * m.at(2, 0) - m.at(1, 0) * m.at(2, 2)) * inv)
+    out.set(1, 1, (m.at(0, 0) * m.at(2, 2) - m.at(0, 2) * m.at(2, 0)) * inv)
+    out.set(1, 2, (m.at(0, 2) * m.at(1, 0) - m.at(0, 0) * m.at(1, 2)) * inv)
+    out.set(2, 0, (m.at(1, 0) * m.at(2, 1) - m.at(1, 1) * m.at(2, 0)) * inv)
+    out.set(2, 1, (m.at(0, 1) * m.at(2, 0) - m.at(0, 0) * m.at(2, 1)) * inv)
+    out.set(2, 2, (m.at(0, 0) * m.at(1, 1) - m.at(0, 1) * m.at(1, 0)) * inv)
+    for r in range(3):
+        out.set(r, 3, -(out.at(r, 0) * m.at(0, 3) + out.at(r, 1) * m.at(1, 3) + out.at(r, 2) * m.at(2, 3)))
+    return out^

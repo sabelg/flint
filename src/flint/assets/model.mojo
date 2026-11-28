@@ -511,6 +511,20 @@ struct NativeModel(Copyable, Movable):
         var world = self.global_transforms()[bone].copy()
         return world.transform_point(Vec3(matrix[12], matrix[13], matrix[14]))
 
+    def attachment_matrix(mut self, bone: Int, matrix: List[Float32]) -> Mat4:
+        """Model-space transform of a socket on a bone in the current pose (position, rotation
+        and scale; `attachment` gives only the position). matrix: 16 floats, column major, in the
+        bone's frame (empty: the bone itself)."""
+        if bone < 0 or bone >= len(self.nodes):
+            return Mat4()
+        var world = self.global_transforms()[bone].copy()
+        if len(matrix) != 16:
+            return world^
+        var local = Mat4()
+        for i in range(16):
+            local.values[i] = matrix[i]
+        return world.multiply(local)
+
     def compute_bounds(mut self):
         var minimum = Vec3(1000000000, 1000000000, 1000000000)
         var maximum = Vec3(-1000000000, -1000000000, -1000000000)

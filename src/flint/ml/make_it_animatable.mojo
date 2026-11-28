@@ -41,6 +41,11 @@ from std.time import perf_counter_ns
 from flint.core.math import Vec3
 from flint.core.transform import Mat4
 from flint.anim.skinning import compute_cor
+from flint.anim.skin_cleanup import SkinCleanupConfig, SkinCleanupReport, cleanup_skin_weights
+from flint.anim.prop_socket import (
+    attach_prop, append_textures, baked_meshes, bind_global, choose_prop_bone, mesh_center,
+)
+from flint.assets.manifest import ManifestSocket
 from flint.assets.model import NativeModel, NativeMesh, NativeNode, NativeSkin, NativeAnimation, NativeChannel, bake_mesh_instance
 from flint.ml.tensor import Tensor
 from flint.ml.onnx import OnnxModel
@@ -946,8 +951,42 @@ def _invert_similarity(m: List[Float64], scale: Float64) -> List[Float64]:
     return o^
 
 
+def mia_cleanup_weights(mut r: MiaRig, v: List[Float32], f: List[Int], cfg: SkinCleanupConfig) raises -> SkinCleanupReport:
+    """`flint.anim.skin_cleanup` on a rig's weights (geodesic leaks, rigid props, top 4) in the
+    input frame, then the rest-pose vertices re-skinned with them."""
+    var back = _invert_similarity(r.to_net, r.scale)
+    var heads = List[Float32](length=MIA_JOINTS * 3, fill=0.0)
+    var tails = List[Float32](length=MIA_JOINTS * 3, fill=0.0)
+    for j in range(MIA_JOINTS):
+        var h = mat_point(back, Float64(r.joints[j * 6]), Float64(r.joints[j * 6 + 1]), Float64(r.joints[j * 6 + 2]))
+        var t = mat_point(back, Float64(r.joints[j * 6 + 3]), Float64(r.joints[j * 6 + 4]), Float64(r.joints[j * 6 + 5]))
+        heads[j * 3] = Float32(h[0])
+        heads[j * 3 + 1] = Float32(h[1])
+        heads[j * 3 + 2] = Float32(h[2])
+        tails[j * 3] = Float32(t[0])
+        tails[j * 3 + 1] = Float32(t[1])
+        tails[j * 3 + 2] = Float32(t[2])
+    var report = cleanup_skin_weights(v, f, r.weights, MIA_JOINTS, heads, tails, cfg)
+    var nv = len(v) // 3
+    var qv = List[Float32](length=nv * 3, fill=0.0)
+    for i in range(nv):
+        var p = mat_point(r.to_net, Float64(v[i * 3]), Float64(v[i * 3 + 1]), Float64(v[i * 3 + 2]))
+        qv[i * 3] = Float32(p[0])
+        qv[i * 3 + 1] = Float32(p[1])
+        qv[i * 3 + 2] = Float32(p[2])
+    r.rest_verts = skin_to_rest(qv, r.weights, r.rest)
+    return report^
+
+
 def rig_native_model(mut mia: MakeItAnimatable, mut src: NativeModel, rest: Bool = True, seed: UInt64 = 0,
-                     centers: Bool = True) raises -> NativeModel:
+                     centers: Bool = True, cleanup: Bool = True) raises -> NativeModel:
+    """See `rig_native_model_with`; the network outputs are dropped."""
+    var r = MiaRig()
+    return rig_native_model_with(mia, src, r, rest, seed, centers, cleanup)
+
+
+def rig_native_model_with(mut mia: MakeItAnimatable, mut src: NativeModel, mut rig_out: MiaRig, rest: Bool = True,
+                          seed: UInt64 = 0, centers: Bool = True, cleanup: Bool = True) raises -> NativeModel:
     """Rigs every mesh instance of a glTF scene together (baked to world space, one node each)
     and returns a skinned copy: 52 joint nodes `mixamorig:<Joint>` (translations only), one skin,
     4 influences per vertex. rest=True: mesh and skeleton in the predicted rest (T) pose, facing
@@ -955,7 +994,9 @@ def rig_native_model(mut mia: MakeItAnimatable, mut src: NativeModel, rest: Bool
     The skin is named `MIA_SKIN_T_POSE` / `MIA_SKIN_INPUT_POSE` after the bind pose. Morph targets
     are kept (in rest mode their deltas follow each vertex's blended rest rotation).
     centers=True computes the centers of rotation (`compute_cor`, for SKIN_COR) for in-process
-    use; callers that only write a GLB can skip it (the loader computes them again)."""
+    use; callers that only write a GLB can skip it (the loader computes them again).
+    cleanup=True runs `flint.anim.skin_cleanup` (geodesic leak removal, rigid props such as a
+    bow fused into the hand) before the four largest weights are kept."""
     var inst_mesh = List[Int]()
     var inst_node = List[Int]()
     var inst_xf = List[Mat4]()
@@ -997,6 +1038,10 @@ def rig_native_model(mut mia: MakeItAnimatable, mut src: NativeModel, rest: Bool
         raise Error("Make-It-Animatable: the model has no mesh vertices")
 
     var r = mia.rig(v, f, seed)
+    if cleanup:
+        var ccfg = SkinCleanupConfig()
+        ccfg.verbose = mia.verbose
+        _ = mia_cleanup_weights(r, v, f, ccfg)
     var jt = List[UInt16]()
     var jw = List[Float32]()
     top_influences(r.weights, jt, jw)
@@ -1097,6 +1142,7 @@ def rig_native_model(mut mia: MakeItAnimatable, mut src: NativeModel, rest: Bool
     add_skeleton(out, jpos)
     out.skins[len(out.skins) - 1].name = MIA_SKIN_T_POSE if rest else MIA_SKIN_INPUT_POSE
     out.max_influences = MIA_INFLUENCES
+    rig_out = r^
     return out^
 
 
@@ -1127,6 +1173,86 @@ def add_skeleton(mut out: NativeModel, jpos: List[Vec3]):
         else:
             out.roots.append(first + j)
     out.skins.append(skin^)
+
+
+# ------------------------------------------------------------------------------- props
+
+def mia_bone_move(r: MiaRig, mut model: NativeModel, joint: Int, rest: Bool) -> Mat4:
+    """The rigid map from the input frame to the rig's bind space of anything that follows
+    joint `joint` (a Mixamo index): identity for an input-pose rig; for a T-pose rig the
+    joint's input-to-rest rotation about its head, landing on its bind position."""
+    if not rest:
+        return Mat4()
+    var back = _invert_similarity(r.to_net, r.scale)
+    var h = mat_point(back, Float64(r.joints[joint * 6]), Float64(r.joints[joint * 6 + 1]), Float64(r.joints[joint * 6 + 2]))
+    var node = model.find_node(MIA_PREFIX + mia_joint_names()[joint])
+    var g = bind_global(model, node)
+    var m = Mat4()
+    for i in range(3):
+        for k in range(3):
+            # (R_j * R_net)[i][k], R_net = to_net / scale
+            var acc: Float64 = 0
+            for e in range(3):
+                acc += r.rest[joint * 16 + i * 4 + e] * r.to_net[e * 4 + k] / r.scale
+            m.set(i, k, Float32(acc))
+    var hx = Float32(h[0])
+    var hy = Float32(h[1])
+    var hz = Float32(h[2])
+    for i in range(3):
+        m.set(i, 3, g.at(i, 3) - (m.at(i, 0) * hx + m.at(i, 1) * hy + m.at(i, 2) * hz))
+    return m^
+
+
+struct PropRig(Movable):
+    """A rigged body with socketed props: the model (props as child nodes of their bones) and
+    one socket per prop, named after the prop."""
+    var model: NativeModel
+    var sockets: List[ManifestSocket]
+
+    def __init__(out self, var model: NativeModel, var sockets: List[ManifestSocket]):
+        self.model = model^
+        self.sockets = sockets^
+
+
+def rig_with_props(mut mia: MakeItAnimatable, mut body: NativeModel, mut props: List[NativeModel], kinds: List[String],
+                   rest: Bool = True, seed: UInt64 = 0, dominant_right: Bool = True) raises -> PropRig:
+    """Rigs `body` alone and hangs each prop (same frame as the body, e.g. generated next to it;
+    `kinds[i]` names it: "bow", "quiver", "hat", ...) off the bone `choose_prop_bone` picks, moved
+    with that bone into the rig's bind pose. Props never get skin weights."""
+    if len(kinds) != len(props):
+        raise Error("rig_with_props: one kind per prop")
+    var r = MiaRig()
+    var model = rig_native_model_with(mia, body, r, rest, seed)
+    var back = _invert_similarity(r.to_net, r.scale)
+    var sockets = List[ManifestSocket]()
+    for p in range(len(props)):
+        var meshes = baked_meshes(props[p])
+        var tmp = NativeModel()
+        for ref m in meshes:
+            tmp.meshes.append(m.copy())
+        var c_in = mesh_center(tmp)
+        # the prop centre in bind space, moved with the input-frame joint nearest it
+        var near = 0
+        var bd: Float64 = 1e300
+        for j in range(MIA_JOINTS):
+            var h = mat_point(back, Float64(r.joints[j * 6]), Float64(r.joints[j * 6 + 1]), Float64(r.joints[j * 6 + 2]))
+            var dx = h[0] - Float64(c_in.x)
+            var dy = h[1] - Float64(c_in.y)
+            var dz = h[2] - Float64(c_in.z)
+            var d = dx * dx + dy * dy + dz * dz
+            if d < bd:
+                bd = d
+                near = j
+        var c_out = mia_bone_move(r, model, near, rest).transform_point(c_in)
+        var bone_node = choose_prop_bone(model, kinds[p], c_out, dominant_right)
+        var joint = mia_joint_index(model.nodes[bone_node].name)
+        var move = mia_bone_move(r, model, joint, rest)
+        var moved = List[NativeMesh]()
+        for ref m in meshes:
+            moved.append(bake_mesh_instance(m, move))
+        append_textures(model, props[p].textures, moved)
+        sockets.append(attach_prop(model, moved^, bone_node, kinds[p] + "_" + String(p)))
+    return PropRig(model^, sockets^)
 
 
 # ------------------------------------------------------------------------------- retargeting

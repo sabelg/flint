@@ -14,6 +14,7 @@ from flint.core.math import Vec3
 from flint.core.transform import Mat4
 from flint.assets.model import NativeModel, NativeMesh, NativeNode, NativeSkin, bake_mesh_instance
 from flint.anim.skinning import compute_cor
+from flint.anim.skin_cleanup import SkinCleanupConfig, SkinCleanupReport, cleanup_skin_weights
 from flint.ml.tensor import Tensor
 from flint.ml.onnx import OnnxModel
 from flint.ml.opt import OptDecoder
@@ -309,9 +310,32 @@ def skin_baked_model(mut sc: BakedScene, sk: UrSkeleton, weights: List[Float32],
     return out^
 
 
-def rig_native_model(mut rig: UniRig, mut src: NativeModel, cfg: UrGenConfig, centers: Bool = True) raises -> NativeModel:
+def unirig_cleanup_weights(mut r: UrRig, v: List[Float32], f: List[Int], cfg: SkinCleanupConfig) raises -> SkinCleanupReport:
+    """`flint.anim.skin_cleanup` (geodesic leaks, rigid props, top 4) on a rig's dense weights;
+    `v` is the Z-up mesh the rig was made from."""
+    var J = r.skeleton.num_bones()
+    var heads = List[Float32](length=J * 3, fill=0.0)
+    var tails = List[Float32](length=J * 3, fill=0.0)
+    for j in range(J):
+        var h = r.skeleton.joints[j]
+        var t = r.skeleton.tails[j] if j < len(r.skeleton.tails) else h
+        heads[j * 3] = h.x
+        heads[j * 3 + 1] = h.y
+        heads[j * 3 + 2] = h.z
+        tails[j * 3] = t.x
+        tails[j * 3 + 1] = t.y
+        tails[j * 3 + 2] = t.z
+    return cleanup_skin_weights(v, f, r.weights, J, heads, tails, cfg)
+
+
+def rig_native_model(mut rig: UniRig, mut src: NativeModel, cfg: UrGenConfig, centers: Bool = True,
+                     cleanup: Bool = True) raises -> NativeModel:
     """Rigs every mesh instance of a glTF scene together: meshes are baked to world space (one
     node each, identity transform), a joint node tree is added and all meshes share one skin."""
     var sc = bake_native_model(src)
     var r = rig.rig(sc.v, sc.f, cfg)
+    if cleanup:
+        var ccfg = SkinCleanupConfig()
+        ccfg.verbose = rig.verbose
+        _ = unirig_cleanup_weights(r, sc.v, sc.f, ccfg)
     return skin_baked_model(sc, r.skeleton, r.weights, centers)

@@ -31,6 +31,8 @@ from flint.assets.model import NativeModel, NativeMesh, NativeNode
 from flint.assets.glb_writer import encode_native_glb, write_native_glb
 from flint.assets.glb_native import parse_native_glb, load_native_glb
 from flint.core.math import Vec3
+from flint.core.transform import Quat
+from flint.anim.prop_socket import choose_prop_bone, attach_prop, bind_global, bone_socket_attachment
 from flint.platform.os import env_value, read_bytes
 
 
@@ -334,6 +336,70 @@ def test_retarget_root_motion() raises:
     print("  retarget root motion (zero Hips OFFSET), sign continuity, input-pose refusal ok")
 
 
+def _stick(c: Vec3, half: Vec3) -> NativeMesh:
+    var m = NativeMesh()
+    for k in range(8):
+        m.positions.append(c.x + (half.x if k & 1 else -half.x))
+        m.positions.append(c.y + (half.y if k & 2 else -half.y))
+        m.positions.append(c.z + (half.z if k & 4 else -half.z))
+        m.normals.append(0)
+        m.normals.append(1)
+        m.normals.append(0)
+    m.indices = [0, 1, 3, 0, 3, 2, 4, 7, 5, 4, 6, 7]
+    return m^
+
+
+def test_prop_sockets() raises:
+    """Semantic + proximity bone choice, attachment under the bone, rigid follow, GLB trip."""
+    var model = NativeModel()
+    add_skeleton(model, _t_pose())
+    var lh = model.find_node("mixamorig:LeftHand")
+    var rh = model.find_node("mixamorig:RightHand")
+    var lhp = bind_global(model, lh)
+    var near_left = Vec3(lhp.at(0, 3), lhp.at(1, 3), lhp.at(2, 3) + 0.05)
+    assert_equal(choose_prop_bone(model, "bow", near_left), lh, "bow near the left hand stays there")
+    assert_equal(choose_prop_bone(model, "longsword", Vec3(0, -3, 0)), rh, "far weapon -> dominant hand")
+    assert_equal(choose_prop_bone(model, "round shield", Vec3(0, -3, 0)), lh, "shield -> off hand")
+    assert_equal(choose_prop_bone(model, "leather quiver", Vec3(0, 1.5, -0.2)), model.find_node("mixamorig:Spine2"))
+    assert_equal(choose_prop_bone(model, "sword sheath", Vec3(0, 1, 0)), model.find_node("mixamorig:Hips"), "sheath beats sword")
+    assert_equal(choose_prop_bone(model, "wizard hat", Vec3(0, 2, 0)), model.find_node("mixamorig:Head"))
+    var lf = model.find_node("mixamorig:LeftFoot")
+    var lfp = bind_global(model, lf)
+    assert_equal(choose_prop_bone(model, "rock", Vec3(lfp.at(0, 3), lfp.at(1, 3), lfp.at(2, 3))), lf, "unknown -> nearest")
+    var meshes = List[NativeMesh]()
+    meshes.append(_stick(near_left, Vec3(0.01, 0.01, 0.4)))
+    var sock = attach_prop(model, meshes^, lh, "bow_0")
+    assert_equal(sock.bone, "mixamorig:LeftHand")
+    var pn = model.find_node("bow_0")
+    assert_true(pn >= 0)
+    # rest: the prop sits where it was given
+    var g = model.global_transforms()[pn].copy()
+    var m = model.meshes[model.nodes[pn].mesh].copy()
+    var p0 = g.transform_point(Vec3(m.positions[0], m.positions[1], m.positions[2]))
+    assert_true((p0 - Vec3(near_left.x - 0.01, near_left.y - 0.01, near_left.z - 0.4)).length() < 1e-5, "prop at rest")
+    # turn the left forearm: the prop keeps its distance to the hand (rigid follow)
+    var fa = model.find_node("mixamorig:LeftForeArm")
+    model.nodes[fa].rotation = Quat(0, 0, sin(Float32(0.6)), cos(Float32(0.6)))
+    model.transforms_revision += 1
+    var gw = model.global_transforms()
+    var hand_now = Vec3(gw[lh].at(0, 3), gw[lh].at(1, 3), gw[lh].at(2, 3))
+    var p1 = gw[pn].transform_point(Vec3(m.positions[0], m.positions[1], m.positions[2]))
+    var d_rest = (Vec3(near_left.x - 0.01, near_left.y - 0.01, near_left.z - 0.4) - Vec3(lhp.at(0, 3), lhp.at(1, 3), lhp.at(2, 3))).length()
+    assert_true(abs((p1 - hand_now).length() - d_rest) < 1e-4, "rigid with the hand")
+    assert_true((p1 - p0).length() > 0.01, "and it moved")
+    var sm = model.attachment_matrix(lh, sock.matrix)
+    assert_true((Vec3(sm.at(0, 3), sm.at(1, 3), sm.at(2, 3)) - gw[pn].transform_point(Vec3())).length() < 1e-5,
+                "attachment_matrix = the prop node")
+    var att = bone_socket_attachment(model, sock)
+    assert_equal(att.bone_node, lh)
+    model.nodes[fa].rotation = Quat()
+    var back = parse_native_glb(encode_native_glb(model))
+    var bn = back.find_node("bow_0")
+    assert_true(bn >= 0 and back.nodes[back.find_node("mixamorig:LeftHand")].children[len(back.nodes[back.find_node("mixamorig:LeftHand")].children) - 1] == bn,
+                "prop node under the hand after a GLB trip")
+    print("  prop sockets: semantic + proximity bone, rigid follow, GLB trip ok")
+
+
 # ------------------------------------------------------------------------------- reference parity
 
 def _soma_orient(name: String) -> MbQuat:
@@ -524,5 +590,6 @@ def main() raises:
     test_retarget_and_glb()
     test_retarget_soma_bvh_layout()
     test_retarget_root_motion()
+    test_prop_sockets()
     test_reference()
     print("Make-It-Animatable: all passed")
