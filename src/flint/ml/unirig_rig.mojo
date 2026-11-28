@@ -12,7 +12,9 @@ from std.math import sqrt
 from std.time import perf_counter_ns
 from flint.core.math import Vec3
 from flint.core.transform import Mat4
-from flint.assets.model import NativeModel, NativeMesh, NativeNode, NativeSkin
+from flint.assets.model import NativeModel, NativeMesh, NativeNode, NativeSkin, bake_mesh_instance
+from flint.anim.skinning import compute_cor
+from flint.anim.skin_cleanup import SkinCleanupConfig, SkinCleanupReport, cleanup_skin_weights
 from flint.ml.tensor import Tensor
 from flint.ml.onnx import OnnxModel
 from flint.ml.opt import OptDecoder
@@ -23,6 +25,7 @@ comptime UR_SKEL_SAMPLES: Int = 65536
 comptime UR_SKEL_VERTEX_SAMPLES: Int = 8192
 comptime UR_SKEL_TOKENS: Int = 1024
 comptime UR_MAX_INFLUENCES: Int = 4
+comptime UR_MAX_SKIN_JOINTS: Int = 256   # render/gpu_skinning SKIN_MAX_JOINTS, gpu_layout GPU_SKIN_MAX_JOINTS
 
 
 struct UrRig(Movable):
@@ -222,42 +225,20 @@ def bake_native_model(mut src: NativeModel) raises -> BakedScene:
                     inst_xf.append(world[n].copy())
     var sc = BakedScene()
     sc.out.textures = src.textures.copy()
+    sc.out.morph_names = src.morph_names.copy()
     for k in range(len(inst_mesh)):
         ref m = src.meshes[inst_mesh[k]]
         var nv = m.vertex_count()
         sc.base.append(len(sc.v) // 3)
         sc.names.append(src.nodes[inst_node[k]].name if inst_node[k] >= 0 else "mesh_" + String(k))
-        var mesh = m.copy()
+        var mesh = bake_mesh_instance(m, inst_xf[k])
         for i in range(nv):
-            var p = inst_xf[k].transform_point(Vec3(m.positions[i * 3], m.positions[i * 3 + 1], m.positions[i * 3 + 2]))
-            mesh.positions[i * 3] = p.x
-            mesh.positions[i * 3 + 1] = p.y
-            mesh.positions[i * 3 + 2] = p.z
-            var z = _yup_to_zup(p)
+            var z = _yup_to_zup(Vec3(mesh.positions[i * 3], mesh.positions[i * 3 + 1], mesh.positions[i * 3 + 2]))
             sc.v.append(z.x)
             sc.v.append(z.y)
             sc.v.append(z.z)
-            if i * 3 + 2 < len(m.normals):
-                var nn = _unit(inst_xf[k].transform_vector(Vec3(m.normals[i * 3], m.normals[i * 3 + 1], m.normals[i * 3 + 2])))
-                mesh.normals[i * 3] = nn.x
-                mesh.normals[i * 3 + 1] = nn.y
-                mesh.normals[i * 3 + 2] = nn.z
-        for d in range(len(mesh.morph_positions) // 3):
-            var dp = inst_xf[k].transform_vector(Vec3(mesh.morph_positions[d * 3], mesh.morph_positions[d * 3 + 1], mesh.morph_positions[d * 3 + 2]))
-            mesh.morph_positions[d * 3] = dp.x
-            mesh.morph_positions[d * 3 + 1] = dp.y
-            mesh.morph_positions[d * 3 + 2] = dp.z
-        for d in range(len(mesh.morph_normals) // 3):
-            var dn = inst_xf[k].transform_vector(Vec3(mesh.morph_normals[d * 3], mesh.morph_normals[d * 3 + 1], mesh.morph_normals[d * 3 + 2]))
-            mesh.morph_normals[d * 3] = dn.x
-            mesh.morph_normals[d * 3 + 1] = dn.y
-            mesh.morph_normals[d * 3 + 2] = dn.z
-        if len(m.indices) > 0:
-            for idx in m.indices:
-                sc.f.append(sc.base[k] + idx)
-        else:
-            for idx in range(nv - nv % 3):
-                sc.f.append(sc.base[k] + idx)
+        for idx in mesh.indices:
+            sc.f.append(sc.base[k] + idx)
         mesh.centers = List[Float32]()
         mesh.bounds_verts = 0
         sc.out.meshes.append(mesh^)
@@ -266,10 +247,15 @@ def bake_native_model(mut src: NativeModel) raises -> BakedScene:
     return sc^
 
 
-def skin_baked_model(mut sc: BakedScene, sk: UrSkeleton, weights: List[Float32]) raises -> NativeModel:
+def skin_baked_model(mut sc: BakedScene, sk: UrSkeleton, weights: List[Float32], centers: Bool = True) raises -> NativeModel:
     """Adds a joint node tree for `sk` (Z-up, the baked mesh's space; parents may come in any
-    order but must form a forest) and one skin with the four largest of the dense weights [V, J]."""
+    order but must form a forest) and one skin with the four largest of the dense weights [V, J].
+    Raises above 256 bones (the renderer's joint cap). centers=True computes each mesh's centers
+    of rotation (`compute_cor`)."""
     var J = sk.num_bones()
+    if J > UR_MAX_SKIN_JOINTS:
+        raise Error("UniRig: " + String(J) + " bones; the renderer skins at most " + String(UR_MAX_SKIN_JOINTS)
+                    + " joints per skin (joint indices ride as bytes)")
     var jt = List[UInt16]()
     var jw = List[Float32]()
     top_influences(weights, J, jt, jw)
@@ -290,6 +276,8 @@ def skin_baked_model(mut sc: BakedScene, sk: UrSkeleton, weights: List[Float32])
             out.meshes[k].joints[e] = jt[b * UR_MAX_INFLUENCES + e]
             out.meshes[k].weights[e] = jw[b * UR_MAX_INFLUENCES + e]
         out.meshes[k].skin = 0
+        if centers:
+            out.meshes[k].centers = compute_cor(out.meshes[k].positions, out.meshes[k].indices, out.meshes[k].joints, out.meshes[k].weights)
     var first_joint = len(out.nodes)
     var skin = NativeSkin()
     for j in range(J):
@@ -322,9 +310,32 @@ def skin_baked_model(mut sc: BakedScene, sk: UrSkeleton, weights: List[Float32])
     return out^
 
 
-def rig_native_model(mut rig: UniRig, mut src: NativeModel, cfg: UrGenConfig) raises -> NativeModel:
+def unirig_cleanup_weights(mut r: UrRig, v: List[Float32], f: List[Int], cfg: SkinCleanupConfig) raises -> SkinCleanupReport:
+    """`flint.anim.skin_cleanup` (geodesic leaks, rigid props, top 4) on a rig's dense weights;
+    `v` is the Z-up mesh the rig was made from."""
+    var J = r.skeleton.num_bones()
+    var heads = List[Float32](length=J * 3, fill=0.0)
+    var tails = List[Float32](length=J * 3, fill=0.0)
+    for j in range(J):
+        var h = r.skeleton.joints[j]
+        var t = r.skeleton.tails[j] if j < len(r.skeleton.tails) else h
+        heads[j * 3] = h.x
+        heads[j * 3 + 1] = h.y
+        heads[j * 3 + 2] = h.z
+        tails[j * 3] = t.x
+        tails[j * 3 + 1] = t.y
+        tails[j * 3 + 2] = t.z
+    return cleanup_skin_weights(v, f, r.weights, J, heads, tails, cfg)
+
+
+def rig_native_model(mut rig: UniRig, mut src: NativeModel, cfg: UrGenConfig, centers: Bool = True,
+                     cleanup: Bool = True) raises -> NativeModel:
     """Rigs every mesh instance of a glTF scene together: meshes are baked to world space (one
     node each, identity transform), a joint node tree is added and all meshes share one skin."""
     var sc = bake_native_model(src)
     var r = rig.rig(sc.v, sc.f, cfg)
-    return skin_baked_model(sc, r.skeleton, r.weights)
+    if cleanup:
+        var ccfg = SkinCleanupConfig()
+        ccfg.verbose = rig.verbose
+        _ = unirig_cleanup_weights(r, sc.v, sc.f, ccfg)
+    return skin_baked_model(sc, r.skeleton, r.weights, centers)

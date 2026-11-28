@@ -407,9 +407,10 @@ def _depth_image(v: List[Float32], f: List[Int], R: List[Float32], t: List[Float
     return img^
 
 
-def voxelize(v: List[Float32], f: List[Int], g: Int) -> List[Float32]:
+def voxelize(v: List[Float32], f: List[Int], g: Int, min_axes: Int = 2) -> List[Float32]:
     """Voxel centres [M, 3] inside the mesh (UniRig `voxelization`, pyrender backend): a voxel is
-    kept when it lies behind the surface along two of the three axes from both sides."""
+    kept when it lies behind the surface along two of the three axes from both sides
+    (`min_axes` = 3: along all three, which keeps gaps such as the one between the legs out)."""
     var eye: Float32 = 2.0
     # camera poses: rotation (row major) + position
     var Rs = List[List[Float32]]()
@@ -434,7 +435,13 @@ def voxelize(v: List[Float32], f: List[Int], g: Int) -> List[Float32]:
                 var mz = (-gz + D[0][(g - 1 - j) * g + i] <= eye) and (gz + D[1][(g - 1 - j) * g + (g - 1 - i)] <= eye)
                 var mx = (-gx + D[4][(g - 1 - j) * g + (g - 1 - k)] <= eye) and (gx + D[5][(g - 1 - j) * g + k] <= eye)
                 var my = (-gy + D[2][k * g + i] <= eye) and (gy + D[3][(g - 1 - k) * g + i] <= eye)
-                if (mx and my) or (mx and mz) or (my and mz):
+                var axes = (1 if mx else 0) + (1 if my else 0) + (1 if mz else 0)
+                if min_axes >= 3:
+                    # the z test above is mirrored in z (gz vs the depth images' k); UniRig's
+                    # two-of-three rule hides it, the strict rule needs the true one
+                    var mz_true = (gz + D[0][(g - 1 - j) * g + i] <= eye) and (-gz + D[1][(g - 1 - j) * g + (g - 1 - i)] <= eye)
+                    axes = (1 if mx else 0) + (1 if my else 0) + (1 if mz_true else 0)
+                if axes >= min_axes:
                     out.append(gx)
                     out.append(gy)
                     out.append(gz)
@@ -547,9 +554,28 @@ def _dijkstra_worker(ctx_addr: Int, job: Int):
         o.unsafe_offset(k).unsafe_store(dist[k])
 
 
-def voxel_skin(mut pool: JobPool, v_in: List[Float32], f: List[Int], joints_in: List[Float32], g: Int = UR_VOXEL_GRID,
-               alpha: Float64 = 0.5, link_dis: Float64 = 0.00001, grid_weight: Float64 = 3.0) raises -> List[Float32]:
-    """UniRig `VertexGroupVoxelSkin` (grid 196, alpha 0.5, grid_query 7, vertex_query 1): [V, J]."""
+struct UrGeodesic(Movable):
+    """Voxel-geodesic distances [J, V] (`_BIG` where unreachable) from each joint to each mesh
+    vertex, in the normalised frame (`v`, `joints`: bbox-centred, divided by `scale`)."""
+    var dist: List[Float64]
+    var v: List[Float32]
+    var joints: List[Float32]
+    var scale: Float64
+
+    def __init__(out self, var dist: List[Float64], var v: List[Float32], var joints: List[Float32], scale: Float64):
+        self.dist = dist^
+        self.v = v^
+        self.joints = joints^
+        self.scale = scale
+
+
+def voxel_geodesic(mut pool: JobPool, v_in: List[Float32], f: List[Int], joints_in: List[Float32], g: Int = UR_VOXEL_GRID,
+                   link_dis: Float64 = 0.00001, grid_weight: Float64 = 3.0, min_axes: Int = 2,
+                   link_vertices: Bool = False) raises -> UrGeodesic:
+    """Shortest paths over mesh edges + interior voxels (UniRig's graph; voxel edges weighted
+    `grid_weight`) from each joint's nearest node to every vertex: [J, V]. UniRig's defaults;
+    `min_axes` = 3 voxelises more strictly, `link_vertices` joins every vertex to its nearest
+    voxel (for coarse meshes)."""
     var nv = len(v_in) // 3
     var J = len(joints_in) // 3
     # normalise by the vertex bbox (float32, like numpy on float32 arrays)
@@ -568,7 +594,7 @@ def voxel_skin(mut pool: JobPool, v_in: List[Float32], f: List[Int], joints_in: 
     for j in range(J):
         for c in range(3):
             joints[j * 3 + c] = (joints_in[j * 3 + c] - (lo[c] + hi[c]) / 2) / scale
-    var vox = voxelize(v, f, g)
+    var vox = voxelize(v, f, g, min_axes)
     var M = len(vox) // 3
     var nodes = nv + M
     var step = 2.0 / Float64(g) * 1.001
@@ -628,6 +654,35 @@ def voxel_skin(mut pool: JobPool, v_in: List[Float32], f: List[Int], joints_in: 
         vgrid.knn(vox[m * 3], vox[m * 3 + 1], vox[m * 3 + 2], 1, qi, qd)
         if len(qi) == 1 and qd[0] > 0 and qd[0] < step:
             _add_edge(key_of, es, ed, ew, nodes, nv + m, qi[0], qd[0])
+    if link_vertices:
+        # every vertex -> its nearest voxel within two cells (coarse meshes, whose vertices are
+        # mostly farther than one cell from any voxel centre)
+        for i in range(nv):
+            var ix = Int((v[i * 3] + 1.0) * Float32(g) / 2.0)
+            var iy = Int((v[i * 3 + 1] + 1.0) * Float32(g) / 2.0)
+            var iz = Int((v[i * 3 + 2] + 1.0) * Float32(g) / 2.0)
+            var best = -1
+            var bd: Float64 = _BIG
+            for dx in range(-2, 3):
+                for dy in range(-2, 3):
+                    for dz in range(-2, 3):
+                        var jx = ix + dx
+                        var jy = iy + dy
+                        var jz = iz + dz
+                        if jx < 0 or jy < 0 or jz < 0 or jx >= g or jy >= g or jz >= g:
+                            continue
+                        var other = cell_index.get((jx * g + jy) * g + jz)
+                        if other:
+                            var o = other.value()
+                            var ex = Float64(vox[o * 3]) - Float64(v[i * 3])
+                            var ey = Float64(vox[o * 3 + 1]) - Float64(v[i * 3 + 1])
+                            var ez = Float64(vox[o * 3 + 2]) - Float64(v[i * 3 + 2])
+                            var d = sqrt(ex * ex + ey * ey + ez * ez)
+                            if d < bd:
+                                bd = d
+                                best = o
+            if best >= 0 and bd > 0:
+                _add_edge(key_of, es, ed, ew, nodes, i, nv + best, bd)
     # ---- undirected CSR
     var deg = List[Int](length=nodes + 1, fill=0)
     for e in range(len(es)):
@@ -679,6 +734,18 @@ def voxel_skin(mut pool: JobPool, v_in: List[Float32], f: List[Int], joints_in: 
     _ = adj_to^
     _ = adj_w^
     _ = sources^
+    return UrGeodesic(dist^, v^, joints^, Float64(scale))
+
+
+def voxel_skin(mut pool: JobPool, v_in: List[Float32], f: List[Int], joints_in: List[Float32], g: Int = UR_VOXEL_GRID,
+               alpha: Float64 = 0.5, link_dis: Float64 = 0.00001, grid_weight: Float64 = 3.0) raises -> List[Float32]:
+    """UniRig `VertexGroupVoxelSkin` (grid 196, alpha 0.5, grid_query 7, vertex_query 1): [V, J]."""
+    var nv = len(v_in) // 3
+    var J = len(joints_in) // 3
+    var geo = voxel_geodesic(pool, v_in, f, joints_in, g, link_dis, grid_weight)
+    ref dist = geo.dist
+    ref v = geo.v
+    ref joints = geo.joints
     # ---- unreachable vertices: Euclidean distance to the min(J, 3) nearest joints
     var kj = min(J, 3)
     for i in range(nv):

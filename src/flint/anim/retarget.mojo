@@ -765,29 +765,39 @@ struct RetargetResult(Movable):
     var clip: RetargetClip
     var source_map: HumanoidMap
     var target_map: HumanoidMap
-    var scale: Float32
+    var scale: Float32              # vertical: target / source hip height
+    var scale_h: Float32            # horizontal (root path, effector goals); = scale unless split
     var ground_offset: Float32
     var src_origin: Vec3            # source floor point under the rest hips
     var tgt_origin: Vec3            # target floor point under the rest hips
     var face: Quat                  # source facing -> target facing
     var ankle_lift: Float32         # target ankle-above-sole minus the scaled source one
     var contacts: List[List[Bool]]  # [foot 0 = left, 1 = right][frame]
+    var hip_drop_max: Float32       # largest hip lowering (hyperextension guard, retarget_ik)
+    var collision_frames: Int       # frames where an arm was pushed out of the body (retarget_ik)
+    var limit_corrections: Int      # joint-limit clamps applied (retarget_ik)
 
     def map_point(self, p: Vec3) -> Vec3:
-        """A source world point in the target's world (floor-anchored, scaled, re-faced)."""
-        return self.face.rotate(p - self.src_origin) * self.scale + self.tgt_origin
+        """A source world point in the target's world (floor-anchored, scaled, re-faced):
+        horizontal offsets scale by `scale_h`, heights by `scale`."""
+        var d = self.face.rotate(p - self.src_origin)
+        return Vec3(d.x * self.scale_h, d.y * self.scale, d.z * self.scale_h) + self.tgt_origin
 
     def __init__(out self, var clip: RetargetClip):
         self.clip = clip^
         self.source_map = HumanoidMap()
         self.target_map = HumanoidMap()
         self.scale = 1
+        self.scale_h = 1
         self.ground_offset = 0
         self.src_origin = Vec3(0, 0, 0)
         self.tgt_origin = Vec3(0, 0, 0)
         self.face = Quat()
         self.ankle_lift = 0
         self.contacts = List[List[Bool]]()
+        self.hip_drop_max = 0
+        self.collision_frames = 0
+        self.limit_corrections = 0
 
 
 def _bone_dir(m: HumanoidMap, p: List[Vec3], role: Int) -> Tuple[Bool, Vec3]:
@@ -845,6 +855,7 @@ def retarget(src: RetargetClip, target: RetargetSkeleton, cfg: RetargetConfig) -
     var t_hip_h = max(Float32(1e-4), tp0[th].dot(up) - t_ground)
     var scale = t_hip_h / s_hip_h
     out.scale = scale
+    out.scale_h = scale
     # target joint -> source joint, and per-role rest alignment (target rest dir -> source rest dir)
     var src_of = List[Int](length=nt, fill=-1)
     var align = List[Quat](length=nt, fill=Quat())

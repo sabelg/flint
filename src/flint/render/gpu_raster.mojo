@@ -2985,6 +2985,9 @@ struct GpuRaster(Copyable, Movable):
             or vert_count <= 0
         ):
             return False
+        if len(joint_matrices_3x4) > GPU_SKIN_MAX_JOINTS * 12:
+            print("[gpu_skin] error:", len(joint_matrices_3x4) // 12, "joints; at most", GPU_SKIN_MAX_JOINTS, "(CPU fallback)")
+            return False
         var joint_floats = min(len(joint_matrices_3x4), GPU_SKIN_MAX_JOINTS * 12)
         if joint_floats < 12:
             return False
