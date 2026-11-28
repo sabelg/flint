@@ -35,6 +35,7 @@ from flint.input.input_map import (
     MOD_CTRL,
 )
 from flint.physics.bvh import Bvh8MeshCollider
+from flint.platform.os import remove_file, write_bytes
 from flint.physics.world import PhysicsWorld
 from flint.platform.input import InputState
 from flint.procedural.arch_kit import (
@@ -53,6 +54,16 @@ from flint.studio.gizmo import (
     GIZMO_MODE_SCALE,
     GIZMO_MODE_TRANSLATE,
     emit_gizmo_draw_list,
+)
+from flint.studio.mocap_panel import MocapStudioState, draw_mocap_panel, emit_mocap_viewport_overlay
+from flint.studio.rig_panel import (
+    RigPanelState,
+    draw_rig_panel,
+    emit_rig_viewport_overlay,
+    handle_rig_viewport_input,
+    rig_gizmo_pivot,
+    rig_panel_retarget,
+    rig_panel_sync,
 )
 from flint.ui.context import UiContext, pack_rgba8
 from flint.ui.draw_list import PRIM_GLYPH, UiDrawList
@@ -81,6 +92,7 @@ comptime PIE_PAUSED: Int = 2
 comptime TX_SPAWN_ENTITY: Int = 1
 comptime TX_DESPAWN_ENTITY: Int = 2
 comptime TX_PATCH_ENTITY: Int = 3
+comptime TX_FILE_EDIT: Int = 4   # a rig / asset file rewrite (Rig panel, `anim.*` MCP tools)
 
 comptime FIELD_BOOL: Int = 1
 comptime FIELD_INT: Int = 2
@@ -413,6 +425,11 @@ struct EditorTransaction(Copyable, Movable):
     var next_selected_id: Int
     var coalesce_key: UInt64
     var label: String
+    # TX_FILE_EDIT: the file and its bytes before / after (`file_existed` False: undo removes it)
+    var file_path: String
+    var file_before: List[UInt8]
+    var file_after: List[UInt8]
+    var file_existed: Bool
 
     def __init__(out self, op: Int = TX_PATCH_ENTITY, entity_id: Int = 0, label: String = "Edit"):
         self.op = op
@@ -424,6 +441,10 @@ struct EditorTransaction(Copyable, Movable):
         self.next_selected_id = -1
         self.coalesce_key = 0
         self.label = label
+        self.file_path = String()
+        self.file_before = List[UInt8]()
+        self.file_after = List[UInt8]()
+        self.file_existed = False
 
 
 struct PieSession(Copyable, Movable):
@@ -471,7 +492,7 @@ def _create_studio_dockspace() -> DockSpace:
     var vp = d.add_central_viewport("SceneViewport")
     var s_top = d.split_node(vp, DOCK_SPLIT_V, 0.082, [String("Toolbar")], place_new_first=True)
     var s_left = d.split_node(s_top[1], DOCK_SPLIT_H, 0.19, [String("Hierarchy"), String("Outliner")], place_new_first=True)
-    var s_right = d.split_node(s_left[1], DOCK_SPLIT_H, 0.72, [String("Inspector"), String("CameraRig")], place_new_first=False)
+    var s_right = d.split_node(s_left[1], DOCK_SPLIT_H, 0.72, [String("Inspector"), String("CameraRig"), String("Rig"), String("MoCap")], place_new_first=False)
     _ = d.split_node(s_right[0], DOCK_SPLIT_V, 0.77, [String("AssetBrowser"), String("MCP v2")], place_new_first=False)
     return d^
 
@@ -524,6 +545,11 @@ struct FlintStudioState(Movable, Serializable):
     var undo_stack: List[EditorTransaction]
     var redo_stack: List[EditorTransaction]
     var pie: PieSession
+    # Bumped by every file edit, undo or redo of one (Rig panel and `anim.*` tools compare it)
+    var rig_revision: Int
+    var last_file_edit_path: String
+    var rig: RigPanelState            # "Rig" dock panel (flint.studio.rig_panel)
+    var mocap: MocapStudioState       # "MoCap" dock panel (flint.studio.mocap_panel)
 
     # Studio-level Stepped Animation Clock & Preview NPR Post-FX State
     var stepped_clock: SteppedAnimClock
@@ -567,6 +593,10 @@ struct FlintStudioState(Movable, Serializable):
         self.undo_stack = List[EditorTransaction]()
         self.redo_stack = List[EditorTransaction]()
         self.pie = PieSession()
+        self.rig_revision = 0
+        self.last_file_edit_path = String()
+        self.rig = RigPanelState()
+        self.mocap = MocapStudioState()
 
         self.stepped_clock = SteppedAnimClock()
         self.preview_impact_blend = Float32(0.0)
@@ -970,6 +1000,32 @@ struct FlintStudioState(Movable, Serializable):
         self.entity_bvh_slot[entity_id] = slot
         self.entities[entity_id].collider_kind = COLLIDER_STATIC_MESH
 
+    def record_file_edit(
+        mut self,
+        path: String,
+        var before: List[UInt8],
+        var after: List[UInt8],
+        existed: Bool,
+        label: String = "File Edit",
+    ) -> Bool:
+        """Writes `after` to `path` and pushes a reversible `TX_FILE_EDIT` (undo restores `before`,
+        or removes the file when it did not exist). Shared by the Rig panel and the `anim.*` MCP
+        tools, so both edit one history. Bumps `rig_revision`."""
+        if not write_bytes(path, after):
+            return False
+        var tx = EditorTransaction(TX_FILE_EDIT, -1, label)
+        tx.file_path = path
+        tx.file_before = before^
+        tx.file_after = after^
+        tx.file_existed = existed
+        tx.prev_selected_id = self.selected_entity_id
+        tx.next_selected_id = self.selected_entity_id
+        self.undo_stack.append(tx^)
+        self.redo_stack.clear()
+        self.rig_revision += 1
+        self.last_file_edit_path = path
+        return True
+
     def can_undo(self) -> Bool:
         return len(self.undo_stack) > 0
 
@@ -980,7 +1036,14 @@ struct FlintStudioState(Movable, Serializable):
         if len(self.undo_stack) == 0:
             return False
         var tx = self.undo_stack.pop()
-        if tx.op == TX_SPAWN_ENTITY:
+        if tx.op == TX_FILE_EDIT:
+            if tx.file_existed:
+                _ = write_bytes(tx.file_path, tx.file_before)
+            else:
+                _ = remove_file(tx.file_path)
+            self.rig_revision += 1
+            self.last_file_edit_path = tx.file_path
+        elif tx.op == TX_SPAWN_ENTITY:
             if tx.appended_slot and tx.entity_id == len(self.entities) - 1:
                 _ = self.entities.pop()
                 if len(self.entity_bvh_slot) > len(self.entities):
@@ -999,7 +1062,11 @@ struct FlintStudioState(Movable, Serializable):
         if len(self.redo_stack) == 0:
             return False
         var tx = self.redo_stack.pop()
-        if tx.op == TX_SPAWN_ENTITY:
+        if tx.op == TX_FILE_EDIT:
+            _ = write_bytes(tx.file_path, tx.file_after)
+            self.rig_revision += 1
+            self.last_file_edit_path = tx.file_path
+        elif tx.op == TX_SPAWN_ENTITY:
             if tx.appended_slot and tx.entity_id == len(self.entities):
                 self.entities.append(tx.after_node.copy())
                 self.entity_bvh_slot.append(-1)
@@ -1620,6 +1687,27 @@ def emit_studio_ui_draw_list(
         )
         ui.pop_clip()
 
+    # 1b. Rig panel: reload after agent edits / undo, viewport picking + gizmo drags + brush, overlay
+    rig_panel_sync(studio)
+    var rig_tab = studio.dock.find_panel("Rig")
+    if studio.rig.loaded:
+        if rig_tab[0] >= 0 and rig_tab[2]:
+            handle_rig_viewport_input(studio, vp)
+        emit_rig_viewport_overlay(studio, vp)
+        var rig_piv = rig_gizmo_pivot(studio)
+        if rig_piv[0] and rig_tab[0] >= 0 and rig_tab[2]:
+            ui.push_clip(Int(vp.x), Int(vp.y), Int(vp.right()), Int(vp.bottom()))
+            emit_gizmo_draw_list(
+                ui, rig_piv[1], GIZMO_MODE_TRANSLATE, studio.rig.drag_axis if studio.rig.dragging else GIZMO_AXIS_NONE,
+                vp.x, vp.y, vp.w, vp.h, studio.cam_pos, studio.cam_fwd, studio.cam_right, studio.cam_up, studio.fov_y_deg,
+            )
+            ui.pop_clip()
+    var mocap_tab = studio.dock.find_panel("MoCap")
+    if studio.mocap.has_take and mocap_tab[0] >= 0 and mocap_tab[2]:
+        emit_mocap_viewport_overlay(
+            studio.ui_ctx.draw_list, studio.mocap, vp, studio.cam_pos, studio.cam_fwd, studio.cam_right, studio.cam_up, studio.fov_y_deg
+        )
+
     var mode_txt = "TRANSLATE [W]" if studio.gizmo_mode == GIZMO_MODE_TRANSLATE else ("ROTATE [E]" if studio.gizmo_mode == GIZMO_MODE_ROTATE else "SCALE [R]")
     var cam_txt = "FLY" if studio.camera_rig.mode == CAM_MODE_FREE_FLY else "ORBIT"
     studio.ui_ctx.draw_list.add_rect(
@@ -1820,6 +1908,34 @@ def emit_studio_ui_draw_list(
             studio.fov_y_deg = studio.camera_rig.fov_deg
         if studio.ui_ctx.slider_float("cam_arm", "Arm m", studio.camera_rig.spring_arm.target_length, Float32(1.5), Float32(28.0), w=210.0):
             studio.update_camera(Float32(0.0))
+        studio.ui_ctx.end_dock_panel()
+
+    if studio.ui_ctx.begin_dock_panel(studio.dock, "Rig"):
+        draw_rig_panel(studio, rig_tab[3], dt)
+        studio.ui_ctx.end_dock_panel()
+
+    if studio.ui_ctx.begin_dock_panel(studio.dock, "MoCap"):
+        var mc_res = draw_mocap_panel(studio.ui_ctx, studio.mocap, mocap_tab[3], dt)
+        if mc_res.load_demo_clicked or mc_res.run_capture_clicked:
+            # GEM-X video capture is not wired in v5 Studio yet (as on tweak-panel): demo take / re-clean
+            if mc_res.load_demo_clicked or not studio.mocap.has_take:
+                studio.mocap.load_demo_take()
+            else:
+                studio.mocap.recompute_cleanup()
+        if mc_res.export_bvh_clicked:
+            try:
+                _ = studio.mocap.export_bvh()
+            except e:
+                studio.mocap.status_message = "Export failed: " + String(e)
+        if mc_res.retarget_clicked:
+            try:
+                var bvh = studio.mocap.export_bvh()
+                if rig_panel_retarget(studio, bvh, "mocap_take"):
+                    studio.mocap.status_message = "Retargeted onto " + studio.rig.path
+                else:
+                    studio.mocap.status_message = studio.rig.status
+            except e:
+                studio.mocap.status_message = "Retarget failed: " + String(e)
         studio.ui_ctx.end_dock_panel()
 
     # 5. Bottom Asset Server, Procedural Presets & MCP v2 Dock (`DockSpace` -> `"AssetBrowser"`)
