@@ -45,6 +45,7 @@ from flint.ml.tensor import Tensor
 from flint.ml.onnx import OnnxModel
 from flint.ml.unirig import UrRng
 from flint.ml.motionbricks import MbClip, MbXform, MbQuat, world_pose
+from flint.ml.gemx import soma78_joint_names, soma78_t_pose_orient
 
 comptime MIA_JOINTS: Int = 52
 comptime MIA_POINTS: Int = 32768
@@ -1144,6 +1145,23 @@ def retarget_clip(clip: MbClip, model: NativeModel, name: String = "retargeted")
     if src[0] < 0:
         raise Error("retarget_clip: the clip has no Hips joint")
     var ref_world = world_pose(sk, sk.reference, MbXform.identity())
+    # Each source joint's world orientation in the T-pose. A Mixamo BVH's reference pose is
+    # the T-pose itself; a SOMA (MotionBricks) BVH's zero-rotation pose lays every bone along
+    # its local X (Spine1 offset along x), so its T-pose frames are SOMA-X's `t_pose_world`
+    # orientations.
+    var ref_q = List[MbQuat](capacity=sk.num_joints())
+    for s in range(sk.num_joints()):
+        ref_q.append(ref_world[s].q)
+    var spine = sk.joint_index("Spine1")
+    var bones_along_x = spine >= 0 and abs(sk.reference[spine].p.x) > abs(sk.reference[spine].p.y)
+    if not mixamo and bones_along_x:
+        var soma_names = soma78_joint_names()
+        var oq = soma78_t_pose_orient()
+        for s in range(sk.num_joints()):
+            for k in range(len(soma_names)):
+                if soma_names[k] == sk.names[s]:
+                    ref_q[s] = MbQuat(oq[4 * k], oq[4 * k + 1], oq[4 * k + 2], oq[4 * k + 3]).normalized()
+                    break
     # rig rest: Hips world position = its node translation (the root)
     var rest_hips = model.nodes[node[0]].base_translation
     var src_hips = ref_world[src[0]].p
@@ -1167,7 +1185,7 @@ def retarget_clip(clip: MbClip, model: NativeModel, name: String = "retargeted")
             var s = src[j]
             var q: MbQuat
             if s >= 0:
-                q = (w[s].q * ref_world[s].q.inverse()).normalized()
+                q = (w[s].q * ref_q[s].inverse()).normalized()
             elif par[j] >= 0:
                 q = g[par[j]]
             else:

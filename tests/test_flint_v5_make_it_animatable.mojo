@@ -26,6 +26,7 @@ from flint.ml.make_it_animatable import (
 )
 from flint.ml.motionbricks import MbClip, MbXform, MbVec3, MbQuat, quat_axis_angle
 from flint.ml.tensor import f32_from_bits
+from flint.ml.gemx import soma78_joint_names, soma78_t_pose_orient
 from flint.assets.model import NativeModel, NativeMesh, NativeNode
 from flint.assets.glb_writer import encode_native_glb, write_native_glb
 from flint.assets.glb_native import parse_native_glb, load_native_glb
@@ -277,6 +278,41 @@ def test_retarget_and_glb() raises:
 
 # ------------------------------------------------------------------------------- reference parity
 
+def _soma_orient(name: String) -> MbQuat:
+    var names = soma78_joint_names()
+    var oq = soma78_t_pose_orient()
+    for k in range(len(names)):
+        if names[k] == name:
+            return MbQuat(oq[4 * k], oq[4 * k + 1], oq[4 * k + 2], oq[4 * k + 3]).normalized()
+    return MbQuat.identity()
+
+
+def test_retarget_soma_bvh_layout() raises:
+    """A MotionBricks BVH lays every bone along its local X (zero rotations are not a T-pose);
+    a frame that poses it in SOMA-X's T-pose must retarget to the rig's rest (identity)."""
+    var model = NativeModel()
+    add_skeleton(model, _t_pose())
+    var clip = MbClip()
+    var soma: List[String] = ["Hips", "Spine1", "LeftLeg", "LeftShin"]
+    var sp: List[Int] = [-1, 0, 0, 2]
+    var offsets: List[MbVec3] = [MbVec3(0, 0.9, 0), MbVec3(0.05, 0, 0), MbVec3(0.1, 0, 0.08), MbVec3(0.4, 0, 0)]
+    var pose = List[MbXform]()
+    for i in range(4):
+        clip.skeleton.names.append(soma[i])
+        clip.skeleton.parents.append(sp[i])
+        clip.skeleton.reference.append(MbXform(offsets[i], MbQuat.identity()))
+        var q = _soma_orient(soma[i])
+        if sp[i] >= 0:
+            q = (_soma_orient(soma[sp[i]]).inverse() * q).normalized()
+        pose.append(MbXform(offsets[i], q))
+    clip.frames.append(pose^)
+    var anim = retarget_clip(clip, model, "t-pose")
+    for c in range(1, len(anim.channels)):
+        ref v = anim.channels[c].values
+        assert_true(abs(v[3]) > 0.9999, "SOMA T-pose frame retargets to the rest pose, channel " + String(c) + " w " + String(v[3]))
+    print("  SOMA BVH (bones along local X) retarget ok")
+
+
 def read_f32(path: String) raises -> List[Float32]:
     var b = read_bytes(path)
     if len(b) == 0:
@@ -428,5 +464,6 @@ def main() raises:
     test_hips_frame()
     test_weights_and_rest()
     test_retarget_and_glb()
+    test_retarget_soma_bvh_layout()
     test_reference()
     print("Make-It-Animatable: all passed")
