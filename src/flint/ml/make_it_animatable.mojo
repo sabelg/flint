@@ -40,7 +40,8 @@ from std.math import sqrt, atan2, sin, cos
 from std.time import perf_counter_ns
 from flint.core.math import Vec3
 from flint.core.transform import Mat4
-from flint.assets.model import NativeModel, NativeMesh, NativeNode, NativeSkin, NativeAnimation, NativeChannel
+from flint.anim.skinning import compute_cor
+from flint.assets.model import NativeModel, NativeMesh, NativeNode, NativeSkin, NativeAnimation, NativeChannel, bake_mesh_instance
 from flint.ml.tensor import Tensor
 from flint.ml.onnx import OnnxModel
 from flint.ml.unirig import UrRng
@@ -55,6 +56,10 @@ comptime MIA_HAND_BOX: Float64 = 0.15     # upstream attn_rel_radius
 comptime MIA_INFLUENCES: Int = 4
 comptime MIA_BW_CHUNK: Int = 32768
 comptime MIA_PREFIX = "mixamorig:"
+comptime MIA_SKIN_T_POSE = "mixamorig:t-pose"
+"""Skin name of a rig bound in the predicted T-pose (`rig_native_model(rest=True)`)."""
+comptime MIA_SKIN_INPUT_POSE = "mixamorig:input-pose"
+"""Skin name of a rig bound in the mesh's input pose (`rest=False`); `retarget_clip` refuses it."""
 
 
 # ------------------------------------------------------------------------------- skeleton
@@ -920,6 +925,15 @@ def _unit(v: Vec3) -> Vec3:
     return Vec3(v.x / l, v.y / l, v.z / l)
 
 
+def _mul3(m: List[Float64], v: List[Float32], at: Int) -> Vec3:
+    """Row-major 3x3 `m` times v[at : at + 3]."""
+    var x = Float64(v[at])
+    var y = Float64(v[at + 1])
+    var z = Float64(v[at + 2])
+    return Vec3(Float32(m[0] * x + m[1] * y + m[2] * z), Float32(m[3] * x + m[4] * y + m[5] * z),
+                Float32(m[6] * x + m[7] * y + m[8] * z))
+
+
 def _invert_similarity(m: List[Float64], scale: Float64) -> List[Float64]:
     """Inverse of p -> s R p + t (row-major 4x4)."""
     var o = _ident()
@@ -932,11 +946,16 @@ def _invert_similarity(m: List[Float64], scale: Float64) -> List[Float64]:
     return o^
 
 
-def rig_native_model(mut mia: MakeItAnimatable, mut src: NativeModel, rest: Bool = True, seed: UInt64 = 0) raises -> NativeModel:
+def rig_native_model(mut mia: MakeItAnimatable, mut src: NativeModel, rest: Bool = True, seed: UInt64 = 0,
+                     centers: Bool = True) raises -> NativeModel:
     """Rigs every mesh instance of a glTF scene together (baked to world space, one node each)
     and returns a skinned copy: 52 joint nodes `mixamorig:<Joint>` (translations only), one skin,
     4 influences per vertex. rest=True: mesh and skeleton in the predicted rest (T) pose, facing
-    +Z, Hips above the origin, feet on y = 0, input units; rest=False: input pose and placement."""
+    +Z, Hips above the origin, feet on y = 0, input units; rest=False: input pose and placement.
+    The skin is named `MIA_SKIN_T_POSE` / `MIA_SKIN_INPUT_POSE` after the bind pose. Morph targets
+    are kept (in rest mode their deltas follow each vertex's blended rest rotation).
+    centers=True computes the centers of rotation (`compute_cor`, for SKIN_COR) for in-process
+    use; callers that only write a GLB can skip it (the loader computes them again)."""
     var inst_mesh = List[Int]()
     var inst_node = List[Int]()
     var inst_xf = List[Mat4]()
@@ -958,6 +977,7 @@ def rig_native_model(mut mia: MakeItAnimatable, mut src: NativeModel, rest: Bool
                     inst_xf.append(world[n].copy())
     var out = NativeModel()
     out.textures = src.textures.copy()
+    out.morph_names = src.morph_names.copy()
     var v = List[Float32]()
     var f = List[Int]()
     var base = List[Int]()
@@ -965,41 +985,11 @@ def rig_native_model(mut mia: MakeItAnimatable, mut src: NativeModel, rest: Bool
         ref m = src.meshes[inst_mesh[k]]
         var nv = m.vertex_count()
         base.append(len(v) // 3)
-        var mesh = m.copy()
-        for i in range(nv):
-            var p = inst_xf[k].transform_point(Vec3(m.positions[i * 3], m.positions[i * 3 + 1], m.positions[i * 3 + 2]))
-            mesh.positions[i * 3] = p.x
-            mesh.positions[i * 3 + 1] = p.y
-            mesh.positions[i * 3 + 2] = p.z
-            v.append(p.x)
-            v.append(p.y)
-            v.append(p.z)
-            if i * 3 + 2 < len(m.normals):
-                var nn = _unit(inst_xf[k].transform_vector(Vec3(m.normals[i * 3], m.normals[i * 3 + 1], m.normals[i * 3 + 2])))
-                mesh.normals[i * 3] = nn.x
-                mesh.normals[i * 3 + 1] = nn.y
-                mesh.normals[i * 3 + 2] = nn.z
-        # morph targets would not follow the rest-pose bake; drop them there
-        if rest:
-            mesh.morph_positions = List[Float32]()
-            mesh.morph_normals = List[Float32]()
-        else:
-            for d in range(len(mesh.morph_positions) // 3):
-                var dp = inst_xf[k].transform_vector(Vec3(mesh.morph_positions[d * 3], mesh.morph_positions[d * 3 + 1], mesh.morph_positions[d * 3 + 2]))
-                mesh.morph_positions[d * 3] = dp.x
-                mesh.morph_positions[d * 3 + 1] = dp.y
-                mesh.morph_positions[d * 3 + 2] = dp.z
-            for d in range(len(mesh.morph_normals) // 3):
-                var dn = inst_xf[k].transform_vector(Vec3(mesh.morph_normals[d * 3], mesh.morph_normals[d * 3 + 1], mesh.morph_normals[d * 3 + 2]))
-                mesh.morph_normals[d * 3] = dn.x
-                mesh.morph_normals[d * 3 + 1] = dn.y
-                mesh.morph_normals[d * 3 + 2] = dn.z
-        if len(m.indices) > 0:
-            for idx in m.indices:
-                f.append(base[k] + idx)
-        else:
-            for idx in range(nv - nv % 3):
-                f.append(base[k] + idx)
+        var mesh = bake_mesh_instance(m, inst_xf[k])
+        for i in range(nv * 3):
+            v.append(mesh.positions[i])
+        for idx in mesh.indices:
+            f.append(base[k] + idx)
         mesh.centers = List[Float32]()
         mesh.bounds_verts = 0
         out.meshes.append(mesh^)
@@ -1034,30 +1024,54 @@ def rig_native_model(mut mia: MakeItAnimatable, mut src: NativeModel, rest: Bool
             var nv = out.meshes[k].vertex_count()
             var b = base[k]
             var has_n = len(out.meshes[k].normals) >= nv * 3
+            var morphs = out.meshes[k].morph_count
+            if len(out.meshes[k].morph_positions) != morphs * nv * 3:
+                morphs = 0
+            var morph_n = morphs > 0 and len(out.meshes[k].morph_normals) == morphs * nv * 3
             for i in range(nv):
                 var g = b + i
                 out.meshes[k].positions[i * 3] = Float32((Float64(r.rest_verts[g * 3]) - ox) * inv_s)
                 out.meshes[k].positions[i * 3 + 1] = Float32((Float64(r.rest_verts[g * 3 + 1]) - lo_y) * inv_s)
                 out.meshes[k].positions[i * 3 + 2] = Float32((Float64(r.rest_verts[g * 3 + 2]) - oz) * inv_s)
-                if has_n:
-                    var n0 = Float64(out.meshes[k].normals[i * 3])
-                    var n1 = Float64(out.meshes[k].normals[i * 3 + 1])
-                    var n2 = Float64(out.meshes[k].normals[i * 3 + 2])
-                    var nn = List[Float64](length=3, fill=0.0)
+                if not has_n and morphs == 0:
+                    continue
+                # this vertex's blended rest rotation (row-normalised weights) after the frame
+                # rotation: normals and morph deltas follow it
+                var tot: Float64 = 0
+                for j in range(MIA_JOINTS):
+                    tot += Float64(r.weights[g * MIA_JOINTS + j])
+                var blend = List[Float64](length=9, fill=0.0)
+                if tot <= 0:
                     for e in range(3):
-                        nn[e] = rot_net[e * 3] * n0 + rot_net[e * 3 + 1] * n1 + rot_net[e * 3 + 2] * n2
-                    var acc = List[Float64](length=3, fill=0.0)
+                        blend[e * 4] = 1
+                else:
                     for j in range(MIA_JOINTS):
-                        var w = Float64(r.weights[g * MIA_JOINTS + j])
+                        var w = Float64(r.weights[g * MIA_JOINTS + j]) / tot
                         if w == 0:
                             continue
                         for e in range(3):
-                            acc[e] += w * (r.rest[j * 16 + e * 4] * nn[0] + r.rest[j * 16 + e * 4 + 1] * nn[1]
-                                           + r.rest[j * 16 + e * 4 + 2] * nn[2])
-                    var un = _unit(Vec3(Float32(acc[0]), Float32(acc[1]), Float32(acc[2])))
+                            for c in range(3):
+                                blend[e * 3 + c] += w * r.rest[j * 16 + e * 4 + c]
+                var mtx = List[Float64](length=9, fill=0.0)
+                for e in range(3):
+                    for c in range(3):
+                        mtx[e * 3 + c] = blend[e * 3] * rot_net[c] + blend[e * 3 + 1] * rot_net[3 + c] + blend[e * 3 + 2] * rot_net[6 + c]
+                if has_n:
+                    var un = _unit(_mul3(mtx, out.meshes[k].normals, i * 3))
                     out.meshes[k].normals[i * 3] = un.x
                     out.meshes[k].normals[i * 3 + 1] = un.y
                     out.meshes[k].normals[i * 3 + 2] = un.z
+                for t in range(morphs):
+                    var at = (t * nv + i) * 3
+                    var dp = _mul3(mtx, out.meshes[k].morph_positions, at)
+                    out.meshes[k].morph_positions[at] = dp.x
+                    out.meshes[k].morph_positions[at + 1] = dp.y
+                    out.meshes[k].morph_positions[at + 2] = dp.z
+                    if morph_n:
+                        var dn = _mul3(mtx, out.meshes[k].morph_normals, at)
+                        out.meshes[k].morph_normals[at] = dn.x
+                        out.meshes[k].morph_normals[at + 1] = dn.y
+                        out.meshes[k].morph_normals[at + 2] = dn.z
     else:
         var back = _invert_similarity(r.to_net, r.scale)
         for j in range(MIA_JOINTS):
@@ -1078,7 +1092,10 @@ def rig_native_model(mut mia: MakeItAnimatable, mut src: NativeModel, rest: Bool
             out.meshes[k].joints[e] = jt[b * MIA_INFLUENCES + e]
             out.meshes[k].weights[e] = jw[b * MIA_INFLUENCES + e]
         out.meshes[k].skin = 0
+        if centers:
+            out.meshes[k].centers = compute_cor(out.meshes[k].positions, out.meshes[k].indices, out.meshes[k].joints, out.meshes[k].weights)
     add_skeleton(out, jpos)
+    out.skins[len(out.skins) - 1].name = MIA_SKIN_T_POSE if rest else MIA_SKIN_INPUT_POSE
     out.max_influences = MIA_INFLUENCES
     return out^
 
@@ -1121,7 +1138,9 @@ def retarget_clip(clip: MbClip, model: NativeModel, name: String = "retargeted")
     are), whose skeleton reference pose is a T-pose facing +Z. Each mapped joint takes the
     source joint's world rotation relative to its reference (the rig's joint frames are
     world-aligned in the T-pose), unmapped joints follow their parent, and the Hips path is
-    scaled by the ratio of the two hip heights."""
+    scaled by the ratio of the two hip heights (Hips above the lowest ankle; the source's on
+    frame 0). Quaternion keys keep sign continuity. Raises on a rig tagged as bound in its
+    input pose (`MIA_SKIN_INPUT_POSE`)."""
     var names = mia_joint_names()
     var par = mia_parents()
     var node = List[Int](length=MIA_JOINTS, fill=-1)
@@ -1132,6 +1151,10 @@ def retarget_clip(clip: MbClip, model: NativeModel, name: String = "retargeted")
     for j in range(MIA_JOINTS):
         if node[j] < 0:
             raise Error("retarget_clip: the model has no node " + MIA_PREFIX + names[j])
+    for ref skn in model.skins:
+        if skn.name == MIA_SKIN_INPUT_POSE:
+            raise Error("retarget_clip: the rig is bound in its input pose (rig_native_model(rest=False)); "
+                        + "retargeting needs the T-pose rig (rest=True)")
     ref sk = clip.skeleton
     var mixamo = sk.joint_index("LeftUpLeg") >= 0 or sk.joint_index(MIA_PREFIX + "LeftUpLeg") >= 0
     var src = List[Int](length=MIA_JOINTS, fill=-1)
@@ -1162,15 +1185,43 @@ def retarget_clip(clip: MbClip, model: NativeModel, name: String = "retargeted")
                 if soma_names[k] == sk.names[s]:
                     ref_q[s] = MbQuat(oq[4 * k], oq[4 * k + 1], oq[4 * k + 2], oq[4 * k + 3]).normalized()
                     break
-    # rig rest: Hips world position = its node translation (the root)
+    # Root motion. The source hip height is measured on frame 0 as Hips minus the lowest foot
+    # (ankle) joint, so BVHs whose reference Hips OFFSET is ~0 (CMU / Rokoko) scale too; the rig's
+    # is its rest Hips minus its lowest ankle. The path starts at the rig's rest Hips (xz from
+    # frame 0) and heights are kept relative to the source floor. Without source feet the
+    # reference Hips height is the fallback.
     var rest_hips = model.nodes[node[0]].base_translation
-    var src_hips = ref_world[src[0]].p
+    var rig_world = List[Vec3](capacity=MIA_JOINTS)
+    for j in range(MIA_JOINTS):
+        var t = model.nodes[node[j]].base_translation
+        rig_world.append(t if par[j] < 0 else rig_world[par[j]] + t)
+    var nf = clip.num_frames()
+    if nf == 0:
+        raise Error("retarget_clip: the clip has no frames")
+    var w0 = world_pose(sk, clip.frames[0], MbXform.identity())
+    var src_floor: Float32 = 1e30
+    var rig_floor: Float32 = 1e30
+    for name in ["LeftFoot", "RightFoot"]:
+        var j = mia_joint_index(name)
+        if src[j] >= 0:
+            src_floor = min(src_floor, w0[src[j]].p.y)
+            rig_floor = min(rig_floor, rig_world[j].y)
+    var anchor = Vec3(w0[src[0]].p.x, w0[src[0]].p.y, w0[src[0]].p.z)
+    var base = Vec3(rest_hips.x, rest_hips.y, rest_hips.z)
     var ratio: Float32 = 1.0
-    if abs(src_hips.y) > 1e-6:
-        ratio = rest_hips.y / src_hips.y
+    var h_src = w0[src[0]].p.y - src_floor
+    var h_rig = rest_hips.y - rig_floor
+    if src_floor < 1e29 and h_src > 1e-4 and h_rig > 1e-4:
+        ratio = h_rig / h_src
+        anchor.y = src_floor
+        base.y = rig_floor
+    else:
+        var src_hips = ref_world[src[0]].p
+        if abs(src_hips.y) > 1e-6:
+            ratio = rest_hips.y / src_hips.y
+            anchor.y = src_hips.y
     var anim = NativeAnimation()
     anim.name = name
-    var nf = clip.num_frames()
     var times = List[Float32](capacity=nf)
     for fi in range(nf):
         times.append(Float32(fi) / clip.sample_rate)
@@ -1178,6 +1229,7 @@ def retarget_clip(clip: MbClip, model: NativeModel, name: String = "retargeted")
     for _ in range(MIA_JOINTS):
         rot_vals.append(List[Float32](capacity=nf * 4))
     var pos_vals = List[Float32](capacity=nf * 3)
+    var prev = List[MbQuat](length=MIA_JOINTS, fill=MbQuat.identity())
     for fi in range(nf):
         var w = world_pose(sk, clip.frames[fi], MbXform.identity())
         var g = List[MbQuat](capacity=MIA_JOINTS)
@@ -1192,14 +1244,18 @@ def retarget_clip(clip: MbClip, model: NativeModel, name: String = "retargeted")
                 q = MbQuat.identity()
             g.append(q)
             var local = q if par[j] < 0 else (g[par[j]].inverse() * q).normalized()
+            # keep each channel on one hemisphere so linear key interpolation never flips
+            if local.x * prev[j].x + local.y * prev[j].y + local.z * prev[j].z + local.w * prev[j].w < 0:
+                local = MbQuat(-local.x, -local.y, -local.z, -local.w)
+            prev[j] = local
             rot_vals[j].append(local.x)
             rot_vals[j].append(local.y)
             rot_vals[j].append(local.z)
             rot_vals[j].append(local.w)
-        var d = w[src[0]].p - src_hips
-        pos_vals.append(rest_hips.x + d.x * ratio)
-        pos_vals.append(rest_hips.y + d.y * ratio)
-        pos_vals.append(rest_hips.z + d.z * ratio)
+        var p = w[src[0]].p
+        pos_vals.append(base.x + (p.x - anchor.x) * ratio)
+        pos_vals.append(base.y + (p.y - anchor.y) * ratio)
+        pos_vals.append(base.z + (p.z - anchor.z) * ratio)
     var ch = NativeChannel()
     ch.node = node[0]
     ch.path = 0

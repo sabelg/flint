@@ -4623,7 +4623,7 @@ def gpu_skin_shader() -> List[UInt32]:
     for inf in range(4):
         var w_inf = s.load_float(backdrop, s.iadd(v_base, s.uint(UInt32(7 + inf))))
         s.begin_if(s.fgt(w_inf, s.float(0.00001)))
-        var j_idx = s.bit_and(s.shr(j_pk, s.uint(UInt32(inf * 8))), s.uint(63))
+        var j_idx = s.bit_and(s.shr(j_pk, s.uint(UInt32(inf * 8))), s.uint(255))
         var m_base = s.iadd(joints_off, s.imul(j_idx, s.uint(12)))
         var r0x = s.load_float(backdrop, m_base)
         var r0y = s.load_float(backdrop, s.iadd(m_base, s.uint(1)))

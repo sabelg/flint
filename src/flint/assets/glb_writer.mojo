@@ -51,8 +51,80 @@ def _prim_attrs(pe: PrimExportIds) -> String:
     return attrs
 
 
+comptime TEXTURE_ROLE_UNUSED: Int = 0
+comptime TEXTURE_ROLE_BASE_COLOR: Int = 1
+comptime TEXTURE_ROLE_DATA: Int = 2   # normal / metallic-roughness / occlusion: never lossy
+
+
+def texture_roles(model: NativeModel) -> List[Int]:
+    """How each texture is used: base colour only, data (normal / ORM, also when it is a base
+    colour elsewhere) or unused."""
+    var role = List[Int](length=len(model.textures), fill=TEXTURE_ROLE_UNUSED)
+    for ref m in model.meshes:
+        if m.texture >= 0 and m.texture < len(role) and role[m.texture] == TEXTURE_ROLE_UNUSED:
+            role[m.texture] = TEXTURE_ROLE_BASE_COLOR
+        if m.normal_orm_texture >= 0 and m.normal_orm_texture < len(role):
+            role[m.normal_orm_texture] = TEXTURE_ROLE_DATA
+        if m.orm_texture >= 0 and m.orm_texture < len(role):
+            role[m.orm_texture] = TEXTURE_ROLE_DATA
+    return role^
+
+
+def _opaque(pixels: List[UInt32], n: Int) -> Bool:
+    for i in range(n):
+        if (pixels[i] >> 24) != 255:
+            return False
+    return True
+
+
+def _append_vec3_accessor(mut bin_data: List[UInt8], mut buffer_views: List[String], mut accessors: List[String],
+                          values: List[Float32], first: Int, count: Int, with_bounds: Bool) -> Int:
+    """Appends `count` VEC3 floats from values[first * 3 ...] as a buffer view + accessor."""
+    pad4(bin_data, 0)
+    var off = len(bin_data)
+    var lo = List[Float32](length=3, fill=Float32(3.0e38))
+    var hi = List[Float32](length=3, fill=Float32(-3.0e38))
+    for v in range(count):
+        for c in range(3):
+            var x = values[(first + v) * 3 + c]
+            lo[c] = min(lo[c], x)
+            hi[c] = max(hi[c], x)
+            append_f32_le(bin_data, x)
+    var bv = len(buffer_views)
+    buffer_views.append('{"buffer": 0, "byteOffset": ' + String(off) + ', "byteLength": ' + String(len(bin_data) - off) + "}")
+    var acc = len(accessors)
+    var a = '{"bufferView": ' + String(bv) + ', "componentType": 5126, "count": ' + String(count) + ', "type": "VEC3"'
+    if with_bounds and count > 0:
+        a += ', "min": [' + fmt_f32(lo[0]) + ", " + fmt_f32(lo[1]) + ", " + fmt_f32(lo[2]) + '], "max": [' + fmt_f32(hi[0]) + ", " + fmt_f32(hi[1]) + ", " + fmt_f32(hi[2]) + "]"
+    accessors.append(a + "}")
+    return acc
+
+
+def _targets_suffix(targets: List[String], morphs: List[Int], m: Int, want: Int) -> String:
+    """', "targets": [...]' for primitive m; glTF needs the same target count on every primitive
+    of a mesh, so a primitive whose count differs from `want` (>= 0) writes none."""
+    if targets[m].byte_length() == 0 or (want >= 0 and morphs[m] != want):
+        return ""
+    return ", " + targets[m]
+
+
+def _target_names(model: NativeModel, morphs: List[Int], m: Int) -> String:
+    var n = morphs[m]
+    if n <= 0 or len(model.morph_names) < n:
+        return ""
+    var out = String(', "extras": {"targetNames": [')
+    for i in range(n):
+        if i > 0:
+            out += ", "
+        out += json_quote(model.morph_names[i])
+    return out + "]}"
+
+
 def encode_native_glb(mut model: NativeModel, jpeg_texture_mask: UInt64 = 0) -> List[UInt8]:
-    """Serialize a NativeModel (meshes, nodes, PBR materials, PNG/JPEG textures) into a standard GLB 2.0 binary."""
+    """Serialize a NativeModel (meshes, morph targets, nodes, skins, animations, PBR materials,
+    textures) into a standard GLB 2.0 binary. Textures in `jpeg_texture_mask` are written as
+    JPEG only when they are opaque base-colour maps; normal / ORM maps and anything with alpha
+    stay lossless PNG, and images that were never decoded keep their original bytes."""
     var bin_data = List[UInt8]()
     var buffer_views = List[String]()
     var accessors = List[String]()
@@ -60,18 +132,34 @@ def encode_native_glb(mut model: NativeModel, jpeg_texture_mask: UInt64 = 0) -> 
     var textures_json = List[String]()
     var materials_json = List[String]()
 
-    # 1. Embed textures as lossless RGBA PNG or baseline YCbCr JPEG bufferViews
+    # 1. Embed textures: lossless RGBA PNG, baseline JPEG for opaque base-colour textures in
+    # `jpeg_texture_mask`, or the original bytes of an image that was never decoded
+    var role = texture_roles(model)
+    var samplers_json = List[String]()
+    var uses_webp = False
+    var uses_basisu = False
     for tex_idx in range(len(model.textures)):
-        var w = model.textures[tex_idx].width
-        var h = model.textures[tex_idx].height
-        var pixels = model.textures[tex_idx].pixels.copy()
-        if w <= 0 or h <= 0 or len(pixels) < w * h:
-            w = 4
-            h = 4
-            pixels = List[UInt32](length=16, fill=0xFFFFFFFF)
-        var as_jpeg = tex_idx < 64 and ((jpeg_texture_mask >> UInt64(tex_idx)) & 1) != 0
-        var img_bytes = encode_jpeg_baseline(pixels, w, h, 94) if as_jpeg else encode_png(pixels, w, h, "", True)
-        var mime_str = "image/jpeg" if as_jpeg else "image/png"
+        ref tex = model.textures[tex_idx]
+        var w = tex.width
+        var h = tex.height
+        var img_bytes: List[UInt8]
+        var mime_str = String("image/png")
+        var decoded = w > 0 and h > 0 and len(tex.pixels) >= w * h
+        if decoded:
+            var as_jpeg = (tex_idx < 64 and ((jpeg_texture_mask >> UInt64(tex_idx)) & 1) != 0
+                           and role[tex_idx] == TEXTURE_ROLE_BASE_COLOR and _opaque(tex.pixels, w * h))
+            if as_jpeg:
+                img_bytes = encode_jpeg_baseline(tex.pixels, w, h, 94)
+                mime_str = "image/jpeg"
+            else:
+                img_bytes = encode_png(tex.pixels, w, h, "", True)
+        elif len(tex.encoded) > 0:
+            img_bytes = tex.encoded.copy()
+            mime_str = tex.mime if tex.mime.byte_length() > 0 else String("application/octet-stream")
+        else:
+            print("[glb] warning: texture", tex_idx, "has no pixels or source bytes; written as 4x4 white")
+            var white = List[UInt32](length=16, fill=0xFFFFFFFF)
+            img_bytes = encode_png(white, 4, 4, "", True)
         pad4(bin_data, 0)
         var offset = len(bin_data)
         for b in img_bytes:
@@ -83,16 +171,46 @@ def encode_native_glb(mut model: NativeModel, jpeg_texture_mask: UInt64 = 0) -> 
             '{"buffer": 0, "byteOffset": ' + String(offset) + ', "byteLength": ' + String(length) + "}"
         )
         var img_idx = len(images_json)
-        images_json.append('{"bufferView": ' + String(bv_idx) + ', "mimeType": "' + mime_str + '"}')
-        textures_json.append('{"source": ' + String(img_idx) + "}")
+        images_json.append('{"bufferView": ' + String(bv_idx) + ', "mimeType": ' + json_quote(mime_str) + "}")
+        var tex_str = String("{")
+        if mime_str == "image/webp":
+            tex_str += '"extensions": {"EXT_texture_webp": {"source": ' + String(img_idx) + "}}"
+            uses_webp = True
+        elif mime_str == "image/ktx2":
+            tex_str += '"extensions": {"KHR_texture_basisu": {"source": ' + String(img_idx) + "}}"
+            uses_basisu = True
+        else:
+            tex_str += '"source": ' + String(img_idx)
+        if tex.has_sampler():
+            tex_str += ', "sampler": ' + String(len(samplers_json))
+            var smp = String("{")
+            var parts = List[String]()
+            if tex.mag_filter >= 0:
+                parts.append('"magFilter": ' + String(tex.mag_filter))
+            if tex.min_filter >= 0:
+                parts.append('"minFilter": ' + String(tex.min_filter))
+            if tex.wrap_s >= 0:
+                parts.append('"wrapS": ' + String(tex.wrap_s))
+            if tex.wrap_t >= 0:
+                parts.append('"wrapT": ' + String(tex.wrap_t))
+            for p_i in range(len(parts)):
+                if p_i > 0:
+                    smp += ", "
+                smp += parts[p_i]
+            samplers_json.append(smp + "}")
+        textures_json.append(tex_str + "}")
 
     # 2. Serialize each NativeMesh's vertex attributes, indices, and PBR material
     var prim_exports = List[PrimExportIds]()
+    var prim_targets = List[String]()   # '"targets": [...]' per mesh, or empty
+    var prim_morphs = List[Int]()
     for m_idx in range(len(model.meshes)):
         ref mesh = model.meshes[m_idx]
         var vcount = mesh.vertex_count()
         if vcount <= 0:
             prim_exports.append(PrimExportIds(-1, -1, -1, -1, -1, -1, -1, -1, -1))
+            prim_targets.append(String())
+            prim_morphs.append(0)
             continue
 
         # POSITION (VEC3 float32 + min/max)
@@ -308,6 +426,25 @@ def encode_native_glb(mut model: NativeModel, jpeg_texture_mask: UInt64 = 0) -> 
         var mat_idx = len(materials_json)
         materials_json.append(mat_str)
 
+        # MORPH TARGETS (POSITION deltas with bounds, NORMAL deltas when present)
+        var targets_str = String()
+        var morphs = mesh.morph_count if len(mesh.morph_positions) == mesh.morph_count * vcount * 3 else 0
+        if morphs > 0:
+            var with_normals = len(mesh.morph_normals) == len(mesh.morph_positions)
+            targets_str = '"targets": ['
+            for t_i in range(morphs):
+                if t_i > 0:
+                    targets_str += ", "
+                var tp = _append_vec3_accessor(bin_data, buffer_views, accessors, mesh.morph_positions, t_i * vcount, vcount, True)
+                targets_str += '{"POSITION": ' + String(tp)
+                if with_normals:
+                    var tn = _append_vec3_accessor(bin_data, buffer_views, accessors, mesh.morph_normals, t_i * vcount, vcount, False)
+                    targets_str += ', "NORMAL": ' + String(tn)
+                targets_str += "}"
+            targets_str += "]"
+        prim_targets.append(targets_str^)
+        prim_morphs.append(morphs)
+
         prim_exports.append(PrimExportIds(pos_acc, norm_acc, uv_acc, col_acc, idx_acc, mat_idx, joints_acc, weights_acc,
                                           mesh.skin if joints_acc >= 0 else -1))
 
@@ -327,9 +464,9 @@ def encode_native_glb(mut model: NativeModel, jpeg_texture_mask: UInt64 = 0) -> 
                 prims_str += ", "
             first_p = False
             var attrs = _prim_attrs(pe)
-            prims_str += '{"attributes": {' + attrs + '}, "indices": ' + String(pe.idx_acc) + ', "material": ' + String(pe.mat_idx) + ', "mode": 4}'
+            prims_str += '{"attributes": {' + attrs + '}, "indices": ' + String(pe.idx_acc) + ', "material": ' + String(pe.mat_idx) + ', "mode": 4' + _targets_suffix(prim_targets, prim_morphs, m_idx, -1) + "}"
         prims_str += "]"
-        gltf_meshes_json.append('{"primitives": ' + prims_str + "}")
+        gltf_meshes_json.append('{"primitives": ' + prims_str + _target_names(model, prim_morphs, 0) + "}")
         nodes_json.append('{"name": "root", "mesh": 0}')
         roots_json.append(0)
     else:
@@ -353,10 +490,10 @@ def encode_native_glb(mut model: NativeModel, jpeg_texture_mask: UInt64 = 0) -> 
                         prims_str += ", "
                     var pe = prim_exports[node_prims[p_i]]
                     var attrs = _prim_attrs(pe)
-                    prims_str += '{"attributes": {' + attrs + '}, "indices": ' + String(pe.idx_acc) + ', "material": ' + String(pe.mat_idx) + ', "mode": 4}'
+                    prims_str += '{"attributes": {' + attrs + '}, "indices": ' + String(pe.idx_acc) + ', "material": ' + String(pe.mat_idx) + ', "mode": 4' + _targets_suffix(prim_targets, prim_morphs, node_prims[p_i], prim_morphs[node_prims[0]]) + "}"
                 prims_str += "]"
                 gltf_mesh_id = len(gltf_meshes_json)
-                gltf_meshes_json.append('{"name": ' + json_quote(node.name) + ', "primitives": ' + prims_str + "}")
+                gltf_meshes_json.append('{"name": ' + json_quote(node.name) + ', "primitives": ' + prims_str + _target_names(model, prim_morphs, node_prims[0]) + "}")
 
             var n_str = '{"name": ' + json_quote(node.name)
             if node.has_matrix:
@@ -395,7 +532,10 @@ def encode_native_glb(mut model: NativeModel, jpeg_texture_mask: UInt64 = 0) -> 
     if len(model.nodes) > 0:
         for s_idx in range(len(model.skins)):
             ref sk = model.skins[s_idx]
-            var sk_str = String('{"joints": [')
+            var sk_str = String("{")
+            if sk.name.byte_length() > 0:
+                sk_str += '"name": ' + json_quote(sk.name) + ", "
+            sk_str += '"joints": ['
             for j_i in range(len(sk.joints)):
                 if j_i > 0:
                     sk_str += ", "
@@ -495,6 +635,13 @@ def encode_native_glb(mut model: NativeModel, jpeg_texture_mask: UInt64 = 0) -> 
                 json += ", "
             json += textures_json[i]
         json += "]"
+        if len(samplers_json) > 0:
+            json += ', "samplers": ['
+            for i in range(len(samplers_json)):
+                if i > 0:
+                    json += ", "
+                json += samplers_json[i]
+            json += "]"
     json += ', "materials": ['
     for i in range(len(materials_json)):
         if i > 0:
@@ -525,6 +672,13 @@ def encode_native_glb(mut model: NativeModel, jpeg_texture_mask: UInt64 = 0) -> 
                 json += ", "
             json += animations_json[i]
         json += "]"
+    if uses_webp or uses_basisu:
+        var used = String()
+        if uses_webp:
+            used += '"EXT_texture_webp"'
+        if uses_basisu:
+            used += (", " if uses_webp else "") + '"KHR_texture_basisu"'
+        json += ', "extensionsUsed": [' + used + "]"
     json += "}"
 
     var json_bytes = List[UInt8]()

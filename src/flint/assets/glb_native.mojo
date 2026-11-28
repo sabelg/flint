@@ -180,10 +180,93 @@ def _gltf_base_dir(path: String) -> String:
     return String(path[byte=0 : cut + 1])
 
 
+
+def _texture_source(document: JsonDocument, texture_node: Int) -> Int:
+    """A texture's image: `source`, else the one of an image-format extension
+    (EXT_texture_webp, KHR_texture_basisu, MSFT_texture_dds)."""
+    var source = document.integer(document.object_get(texture_node, "source"), -1)
+    if source >= 0:
+        return source
+    var ext = document.object_get(texture_node, "extensions")
+    for name in ["EXT_texture_webp", "KHR_texture_basisu", "MSFT_texture_dds"]:
+        var e = document.object_get(ext, name)
+        if e >= 0:
+            source = document.integer(document.object_get(e, "source"), -1)
+            if source >= 0:
+                return source
+    return -1
+
+
+def sniff_image_mime(data: List[UInt8]) -> String:
+    """The image type of encoded bytes from their magic number ("" when unknown)."""
+    if len(data) >= 3 and data[0] == 0xFF and data[1] == 0xD8:
+        return "image/jpeg"
+    if len(data) >= 4 and data[0] == 0x89 and data[1] == 0x50 and data[2] == 0x4E and data[3] == 0x47:
+        return "image/png"
+    if len(data) >= 12 and data[0] == 0x52 and data[1] == 0x49 and data[8] == 0x57 and data[9] == 0x45:
+        return "image/webp"
+    if len(data) >= 12 and data[0] == 0xAB and data[1] == 0x4B and data[2] == 0x54 and data[3] == 0x58:
+        return "image/ktx2"
+    if len(data) >= 4 and data[0] == 0x44 and data[1] == 0x44 and data[2] == 0x53:
+        return "image/vnd-ms.dds"
+    return ""
+
+
+def _data_uri_mime(uri: String) -> String:
+    """`image/png` from `data:image/png;base64,...`."""
+    var end = -1
+    for i in range(5, uri.byte_length()):
+        if uri[byte=i] == ";" or uri[byte=i] == ",":
+            end = i
+            break
+    if end <= 5:
+        return ""
+    return String(uri[byte=5:end])
+
+
+def _data_uri_bytes(uri: String) -> List[UInt8]:
+    """The payload of a base64 `data:` URI (empty when it is not base64)."""
+    var out = List[UInt8]()
+    var start = -1
+    for i in range(uri.byte_length()):
+        if uri[byte=i] == ",":
+            start = i + 1
+            break
+    if start < 0:
+        return out^
+    var head = String(uri[byte=0:start])
+    if not head.endswith(";base64,"):
+        return out^
+    var bits = 0
+    var acc = 0
+    var p = uri.unsafe_ptr()
+    for i in range(start, uri.byte_length()):
+        var c = Int(p[unsafe_offset=i])
+        var v = -1
+        if c >= 65 and c <= 90:
+            v = c - 65
+        elif c >= 97 and c <= 122:
+            v = c - 71
+        elif c >= 48 and c <= 57:
+            v = c + 4
+        elif c == 43 or c == 45:
+            v = 62
+        elif c == 47 or c == 95:
+            v = 63
+        if v < 0:
+            continue
+        acc = ((acc << 6) | v) & 0xFFFFFF
+        bits += 6
+        if bits >= 8:
+            bits -= 8
+            out.append(UInt8((acc >> bits) & 255))
+    return out^
+
 def load_native_gltf(path: String) -> NativeModel:
     """Text `.gltf` with external resources (`buffers[0].uri`, `images[].uri` relative to the file).
 
-    Multi-buffer files are refused (an empty model), as are `data:` URIs; GLB stays the main path.
+    Multi-buffer files are refused (an empty model), as are `data:` buffer URIs (`data:` image
+    URIs are decoded); GLB stays the main path.
     """
     var json_bytes = read_bytes(path)
     if len(json_bytes) == 0:
@@ -219,15 +302,21 @@ def _native_model_from_document(document: JsonDocument, binary: List[UInt8], bas
     var textures = document.object_get(document.root, "textures")
     var views = document.object_get(document.root, "bufferViews")
     var sota_blobs = List[List[UInt8]]()  # --- sota:perf hook --- two slots per texture
+    var texture_mimes = List[String]()
     for texture_index in range(document.array_size(textures)):
         var texture_node = document.at(textures, texture_index)
-        var source = document.integer(document.object_get(texture_node, "source"), -1)
+        var source = _texture_source(document, texture_node)
         var image_node = document.at(images, source)
         var view = document.at(views, document.integer(document.object_get(image_node, "bufferView"), -1))
         # --- sota:perf hook --- gather the encoded bytes (file URI, then buffer view); decoded in parallel below
         var image_uri = document.text(document.object_get(image_node, "uri"))
+        var mime = document.text(document.object_get(image_node, "mimeType"))
         var file_bytes = List[UInt8]()
-        if view < 0 and image_uri.byte_length() > 0 and not image_uri.startswith("data:"):
+        if view < 0 and image_uri.startswith("data:"):
+            file_bytes = _data_uri_bytes(image_uri)
+            if mime.byte_length() == 0:
+                mime = _data_uri_mime(image_uri)
+        elif view < 0 and image_uri.byte_length() > 0:
             file_bytes = read_bytes(base_dir + image_uri)
         sota_blobs.append(file_bytes^)
         var bytes = List[UInt8]()
@@ -238,7 +327,9 @@ def _native_model_from_document(document: JsonDocument, binary: List[UInt8], bas
                 bytes = List[UInt8](length=length, fill=0)
                 _ = external_call["memcpy", Int](Int(bytes.unsafe_ptr()), Int(binary.unsafe_ptr()) + offset, length)
         sota_blobs.append(bytes^)
+        texture_mimes.append(mime^)
     var sota_decoded = sota_decode_images(sota_blobs, 4096)
+    var samplers = document.object_get(document.root, "samplers")
     for texture_index in range(document.array_size(textures)):
         var texture = NativeTexture()
         for k in range(2):  # same override order as the serial loop: file URI, then buffer view
@@ -248,6 +339,23 @@ def _native_model_from_document(document: JsonDocument, binary: List[UInt8], bas
                 texture.height = decoded.height
                 texture.pixels = List[UInt32]()
                 swap(texture.pixels, decoded.pixels)
+        if len(texture.pixels) == 0:
+            # Not decodable here (WebP, KTX2, progressive JPEG, ...): keep the original bytes so
+            # a writer can pass them through instead of a blank texture.
+            for k in range(2):
+                if len(sota_blobs[texture_index * 2 + k]) > 0:
+                    texture.encoded = sota_blobs[texture_index * 2 + k].copy()
+            if len(texture.encoded) > 0:
+                texture.mime = texture_mimes[texture_index]
+                if texture.mime.byte_length() == 0:
+                    texture.mime = sniff_image_mime(texture.encoded)
+                print("[glb] warning: texture", texture_index, "(" + texture.mime + ") could not be decoded; its original bytes are kept for export")
+        var sampler = document.at(samplers, document.integer(document.object_get(document.at(textures, texture_index), "sampler"), -1))
+        if sampler >= 0:
+            texture.mag_filter = document.integer(document.object_get(sampler, "magFilter"), -1)
+            texture.min_filter = document.integer(document.object_get(sampler, "minFilter"), -1)
+            texture.wrap_s = document.integer(document.object_get(sampler, "wrapS"), -1)
+            texture.wrap_t = document.integer(document.object_get(sampler, "wrapT"), -1)
         model.textures.append(texture^)
     # --- end sota:perf hook ---
 
@@ -462,6 +570,7 @@ def _native_model_from_document(document: JsonDocument, binary: List[UInt8], bas
         if inverse_bind.valid and inverse_bind.components == 16:
             for index in range(inverse_bind.count * 16):
                 skin.inverse_bind.append(inverse_bind.float_value(binary, index // 16, index % 16))
+        skin.name = document.text(document.object_get(source, "name"))
         model.skins.append(skin^)
 
     var animations = document.object_get(document.root, "animations")

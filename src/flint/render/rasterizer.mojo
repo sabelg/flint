@@ -1953,7 +1953,7 @@ struct SoftwareFramebuffer(Copyable, Movable):
             for inf in range(4):
                 var w_inf = weights_4x[v * 4 + inf] if (v * 4 + inf) < len(weights_4x) else (Float32(1.0) if inf == 0 else Float32(0.0))
                 if w_inf > Float32(0.00001):
-                    var j_idx = min(max(0, max_joints - 1), Int((j_pk >> UInt32(inf * 8)) & UInt32(63)))
+                    var j_idx = min(max(0, max_joints - 1), Int((j_pk >> UInt32(inf * 8)) & UInt32(255)))
                     var mb = j_idx * 12
                     var r0x = joint_matrices_3x4[mb]
                     var r0y = joint_matrices_3x4[mb + 1]

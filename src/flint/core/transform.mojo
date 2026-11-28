@@ -3,6 +3,7 @@
 `Quat` and `Mat4` are unified nominal aliases to `flint.core.math.Quat` and
 `flint.core.math.Mat4` so every subsystem shares a single deterministic type.
 """
+from std.math import sqrt
 from flint.core.detmath import det_sin, det_cos
 from flint.core.math import Vec3, Quat as MathQuat, Mat4 as MathMat4
 
@@ -40,3 +41,52 @@ def trs(translation: Vec3, rotation: Quat, scale: Vec3) -> Mat4:
 def rotation_yaw(angle_degrees: Float32) -> Mat4:
     var angle = angle_degrees * Float32(0.01745329252)
     return trs(Vec3(), Quat(0, det_sin(angle * Float32(0.5)), 0, det_cos(angle * Float32(0.5))), Vec3(1, 1, 1))
+
+
+def linear_determinant(m: Mat4) -> Float32:
+    """Determinant of the upper 3x3 (negative: the transform mirrors)."""
+    return (m.at(0, 0) * (m.at(1, 1) * m.at(2, 2) - m.at(1, 2) * m.at(2, 1))
+            - m.at(0, 1) * (m.at(1, 0) * m.at(2, 2) - m.at(1, 2) * m.at(2, 0))
+            + m.at(0, 2) * (m.at(1, 0) * m.at(2, 1) - m.at(1, 1) * m.at(2, 0)))
+
+
+def inverse_transpose_vector(m: Mat4, n: Vec3) -> Vec3:
+    """`n` through the inverse transpose of the upper 3x3 (cofactor matrix / determinant); for
+    normal deltas such as morph-target normals. A singular matrix returns `n`."""
+    var c00 = m.at(1, 1) * m.at(2, 2) - m.at(1, 2) * m.at(2, 1)
+    var c01 = m.at(1, 2) * m.at(2, 0) - m.at(1, 0) * m.at(2, 2)
+    var c02 = m.at(1, 0) * m.at(2, 1) - m.at(1, 1) * m.at(2, 0)
+    var c10 = m.at(0, 2) * m.at(2, 1) - m.at(0, 1) * m.at(2, 2)
+    var c11 = m.at(0, 0) * m.at(2, 2) - m.at(0, 2) * m.at(2, 0)
+    var c12 = m.at(0, 1) * m.at(2, 0) - m.at(0, 0) * m.at(2, 1)
+    var c20 = m.at(0, 1) * m.at(1, 2) - m.at(0, 2) * m.at(1, 1)
+    var c21 = m.at(0, 2) * m.at(1, 0) - m.at(0, 0) * m.at(1, 2)
+    var c22 = m.at(0, 0) * m.at(1, 1) - m.at(0, 1) * m.at(1, 0)
+    var d = linear_determinant(m)
+    if abs(d) < 1e-30:
+        return n
+    return Vec3((c00 * n.x + c01 * n.y + c02 * n.z) / d, (c10 * n.x + c11 * n.y + c12 * n.z) / d,
+                (c20 * n.x + c21 * n.y + c22 * n.z) / d)
+
+
+def transform_normal(m: Mat4, n: Vec3) -> Vec3:
+    """A normal through `m`: the inverse transpose of the upper 3x3 (computed as the cofactor
+    matrix times the determinant's sign), unit length. Correct under non-uniform scale and
+    mirroring."""
+    var c00 = m.at(1, 1) * m.at(2, 2) - m.at(1, 2) * m.at(2, 1)
+    var c01 = m.at(1, 2) * m.at(2, 0) - m.at(1, 0) * m.at(2, 2)
+    var c02 = m.at(1, 0) * m.at(2, 1) - m.at(1, 1) * m.at(2, 0)
+    var c10 = m.at(0, 2) * m.at(2, 1) - m.at(0, 1) * m.at(2, 2)
+    var c11 = m.at(0, 0) * m.at(2, 2) - m.at(0, 2) * m.at(2, 0)
+    var c12 = m.at(0, 1) * m.at(2, 0) - m.at(0, 0) * m.at(2, 1)
+    var c20 = m.at(0, 1) * m.at(1, 2) - m.at(0, 2) * m.at(1, 1)
+    var c21 = m.at(0, 2) * m.at(1, 0) - m.at(0, 0) * m.at(1, 2)
+    var c22 = m.at(0, 0) * m.at(1, 1) - m.at(0, 1) * m.at(1, 0)
+    var s = Float32(-1) if linear_determinant(m) < 0 else Float32(1)
+    var x = (c00 * n.x + c01 * n.y + c02 * n.z) * s
+    var y = (c10 * n.x + c11 * n.y + c12 * n.z) * s
+    var z = (c20 * n.x + c21 * n.y + c22 * n.z) * s
+    var l = sqrt(x * x + y * y + z * z)
+    if l <= 1e-20:
+        return Vec3(0, 1, 0)
+    return Vec3(x / l, y / l, z / l)

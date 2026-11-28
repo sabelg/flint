@@ -22,7 +22,7 @@ from flint.ml.make_it_animatable import (
     MIA_JOINTS, MIA_POINTS, MIA_HANDS_RATIO, mia_joint_names, mia_parents, mia_joint_index, mia_soma_name,
     mia_depths, farthest_points, latent_indices, normalize_points, apply_scale_shift, clip_to_box,
     hips_transform, mat_point, clean_weights, rest_transforms, skin_to_rest, top_influences, add_skeleton,
-    retarget_clip, rig_native_model, MakeItAnimatable,
+    retarget_clip, rig_native_model, MakeItAnimatable, MIA_SKIN_INPUT_POSE, MIA_SKIN_T_POSE,
 )
 from flint.ml.motionbricks import MbClip, MbXform, MbVec3, MbQuat, quat_axis_angle
 from flint.ml.tensor import f32_from_bits
@@ -265,8 +265,10 @@ def test_retarget_and_glb() raises:
     ref q2 = anim.channels[1 + ll].values
     assert_true(abs(q2[7] - 1) < 1e-5, "shin local stays identity (follows the thigh)")
     model.animations.append(anim^)
+    model.skins[0].name = MIA_SKIN_T_POSE
     var bytes = encode_native_glb(model)
     var back = parse_native_glb(bytes)
+    assert_equal(back.skins[0].name, MIA_SKIN_T_POSE, "skin name (bind pose tag) round trip")
     assert_equal(len(back.animations), 1)
     assert_equal(len(back.animations[0].channels), 1 + MIA_JOINTS)
     assert_true(abs(back.animations[0].duration - 1.0 / 30.0) < 1e-5, "duration")
@@ -274,6 +276,62 @@ def test_retarget_and_glb() raises:
     assert_equal(len(back.skins[0].joints), MIA_JOINTS)
     assert_equal(back.nodes[back.skins[0].joints[0]].name, "mixamorig:Hips")
     print("  retarget + GLB animation round trip ok")
+
+
+def _feet_clip(hips_offset_y: Float32) -> MbClip:
+    """SOMA-named Hips / legs / feet; frame 0 stands with Hips 0.9 above the ankles."""
+    var clip = MbClip()
+    var soma: List[String] = ["Hips", "LeftLeg", "LeftShin", "LeftFoot", "RightLeg", "RightShin", "RightFoot"]
+    var sp: List[Int] = [-1, 0, 1, 2, 0, 4, 5]
+    var off: List[MbVec3] = [MbVec3(0, hips_offset_y, 0), MbVec3(0.1, 0, 0), MbVec3(0, -0.45, 0), MbVec3(0, -0.45, 0),
+                             MbVec3(-0.1, 0, 0), MbVec3(0, -0.45, 0), MbVec3(0, -0.45, 0)]
+    for i in range(7):
+        clip.skeleton.names.append(soma[i])
+        clip.skeleton.parents.append(sp[i])
+        clip.skeleton.reference.append(MbXform(off[i], MbQuat.identity()))
+    for k in range(3):
+        var pose = List[MbXform]()
+        for i in range(7):
+            pose.append(clip.skeleton.reference[i])
+        # Hips at y 0.9 above the floor (feet at 0), walking +z 0.5 per frame, from x = 3
+        pose[0] = MbXform(MbVec3(3, 0.9 + Float32(0.05) * Float32(k), 2 + Float32(0.5) * Float32(k)), MbQuat.identity())
+        if k == 2:
+            # the same rotation as frame 1, with the opposite quaternion sign
+            var q = quat_axis_angle(MbVec3(1, 0, 0), 0.3)
+            pose[1] = MbXform(pose[1].p, MbQuat(-q.x, -q.y, -q.z, -q.w))
+        elif k == 1:
+            pose[1] = MbXform(pose[1].p, quat_axis_angle(MbVec3(1, 0, 0), 0.3))
+        clip.frames.append(pose^)
+    return clip^
+
+
+def test_retarget_root_motion() raises:
+    """A BVH whose Hips OFFSET is 0 (CMU / Rokoko): the hip height comes from frame 0 (Hips over
+    the lowest ankle), the path starts at the rig's Hips and keeps the floor; quaternion keys
+    keep one hemisphere; an input-pose rig is refused."""
+    var model = NativeModel()
+    add_skeleton(model, _t_pose())
+    model.skins[0].name = MIA_SKIN_T_POSE
+    var anim = retarget_clip(_feet_clip(0), model, "cmu")
+    # rig: Hips 1.1, ankles (LeftFoot) at 1.1 - 0.05 - 0.4 - 0.4 = 0.25 -> h_rig 0.85; source 0.9
+    var ratio = Float32(0.85 / 0.9)
+    ref p = anim.channels[0].values
+    assert_true(abs(p[0]) < 1e-5 and abs(p[2]) < 1e-5, "path starts at the rig's Hips xz")
+    assert_true(abs(p[1] - 1.1) < 1e-4, "frame 0 Hips at rest height, not floating: " + String(p[1]))
+    assert_true(abs(p[4] - (1.1 + 0.05 * ratio)) < 1e-4, "vertical scaled by hip height ratio")
+    assert_true(abs(p[5] - 0.5 * ratio) < 1e-4, "horizontal scaled: " + String(p[5]))
+    var lu = mia_joint_index("LeftUpLeg")
+    ref q = anim.channels[1 + lu].values
+    var dot = q[4] * q[8] + q[5] * q[9] + q[6] * q[10] + q[7] * q[11]
+    assert_true(dot > 0.99, "sign continuity across frames: " + String(dot))
+    model.skins[0].name = MIA_SKIN_INPUT_POSE
+    var raised = False
+    try:
+        _ = retarget_clip(_feet_clip(0), model, "x")
+    except:
+        raised = True
+    assert_true(raised, "input-pose rig refused")
+    print("  retarget root motion (zero Hips OFFSET), sign continuity, input-pose refusal ok")
 
 
 # ------------------------------------------------------------------------------- reference parity
@@ -465,5 +523,6 @@ def main() raises:
     test_weights_and_rest()
     test_retarget_and_glb()
     test_retarget_soma_bvh_layout()
+    test_retarget_root_motion()
     test_reference()
     print("Make-It-Animatable: all passed")

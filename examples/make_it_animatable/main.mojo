@@ -8,8 +8,10 @@ usage: mojo run -I src examples/make_it_animatable/main.mojo MODEL_DIR in.glb ou
   --input-pose  keep the mesh in its input pose and placement (bind there) instead of the T-pose
   --clip        retarget a SOMA (MotionBricks / GEM-X) or Mixamo-named BVH onto the rig and store
                 it as the GLB's animation (T-pose output only)
-  --png         keep textures lossless (PNG); by default they are written as JPEG (quality 94),
-                since re-encoded PNGs can make the file many times larger than its input
+  --png         keep every texture lossless (PNG); by default opaque base-colour textures are
+                written as JPEG (quality 94), since re-encoded PNGs can make the file many times
+                larger than its input. Normal / ORM maps and textures with alpha always stay PNG,
+                and images Flint cannot decode (WebP, KTX2) keep their original bytes.
 """
 from std.sys import argv
 from std.time import perf_counter_ns
@@ -54,7 +56,8 @@ def main() raises:
     if len(src.meshes) == 0:
         raise Error("could not load a mesh from " + String(a[2]))
     t0 = perf_counter_ns()
-    var out = rig_native_model(mia, src, rest, seed)
+    # centers of rotation are not stored in the GLB (its loader computes them): skip them here
+    var out = rig_native_model(mia, src, rest, seed, centers=False)
     print("[make-it-animatable] rigged:", len(out.skins[0].joints), "joints,", len(out.meshes), "meshes in",
           Float64(perf_counter_ns() - t0) / 1e9, "s", "(T-pose)" if rest else "(input pose)")
     if clip_path.byte_length() > 0:
