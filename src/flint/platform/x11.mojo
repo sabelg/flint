@@ -706,6 +706,18 @@ struct X11Window(WindowBackend):
         return self.write_ptr(Int(data.unsafe_ptr()), length)
 
     def _send_req(mut self, data: List[UInt8]) -> Int:
+        # The X11 length field (bytes 2-3, in 4-byte units) must match what is sent: a
+        # mismatch makes the server read the surplus as the next request and desyncs every
+        # request after it (a window that is created but never mapped).
+        var words = (len(data) + 3) // 4
+        if len(data) >= 4 and words <= 0xFFFF and (Int(data[2]) | (Int(data[3]) << 8)) != words:
+            var fixed = data.copy()
+            fixed.resize(words * 4, 0)
+            x11_put16(fixed, 2, words)
+            if not self.write_all(fixed, len(fixed)):
+                return -1
+            self.req_seq = (self.req_seq + 1) & 0xFFFF
+            return self.req_seq
         if not self.write_all(data, len(data)):
             return -1
         self.req_seq = (self.req_seq + 1) & 0xFFFF
@@ -1206,7 +1218,7 @@ struct X11Window(WindowBackend):
         # Follow the desktop's scale: PropertyNotify on the root for RESOURCE_MANAGER (Xft.dpi).
         var cwa = List[UInt8](length=12, fill=0)
         cwa[0] = 2  # ChangeWindowAttributes
-        x11_put16(cwa, 2, 3)
+        x11_put16(cwa, 2, 4)  # header, window, value mask, one value
         x11_put32(cwa, 4, self.root_window)
         x11_put32(cwa, 8, 0x800)  # CWEventMask
         var cwa_ev = List[UInt8](length=4, fill=0)
