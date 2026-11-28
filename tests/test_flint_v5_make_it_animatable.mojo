@@ -315,13 +315,14 @@ def test_retarget_root_motion() raises:
     add_skeleton(model, _t_pose())
     model.skins[0].name = MIA_SKIN_T_POSE
     var anim = retarget_clip(_feet_clip(0), model, "cmu")
-    # rig: Hips 1.1, ankles (LeftFoot) at 1.1 - 0.05 - 0.4 - 0.4 = 0.25 -> h_rig 0.85; source 0.9
+    # vertical: hip-height ratio. rig: Hips 1.1, ankles (LeftFoot) at 1.1 - 0.05 - 0.4 - 0.4 = 0.25 -> h_rig 0.85; source 0.9
     var ratio = Float32(0.85 / 0.9)
     ref p = anim.channels[0].values
     assert_true(abs(p[0]) < 1e-5 and abs(p[2]) < 1e-5, "path starts at the rig's Hips xz")
     assert_true(abs(p[1] - 1.1) < 1e-4, "frame 0 Hips at rest height, not floating: " + String(p[1]))
     assert_true(abs(p[4] - (1.1 + 0.05 * ratio)) < 1e-4, "vertical scaled by hip height ratio")
-    assert_true(abs(p[5] - 0.5 * ratio) < 1e-4, "horizontal scaled: " + String(p[5]))
+    # horizontal: leg-chain ratio (thigh + shin: rig 0.4 + 0.4, source 0.45 + 0.45)
+    assert_true(abs(p[5] - 0.5 * Float32(0.8 / 0.9)) < 1e-4, "horizontal scaled by leg length: " + String(p[5]))
     var lu = mia_joint_index("LeftUpLeg")
     ref q = anim.channels[1 + lu].values
     var dot = q[4] * q[8] + q[5] * q[9] + q[6] * q[10] + q[7] * q[11]

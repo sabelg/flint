@@ -38,7 +38,7 @@ y = 0, in the input's units: the layout Mixamo clips and `retarget_clip` expect.
 
 from std.math import sqrt, atan2, sin, cos
 from std.time import perf_counter_ns
-from flint.core.math import Vec3
+from flint.core.math import Vec3, Quat
 from flint.core.transform import Mat4
 from flint.anim.skinning import compute_cor
 from flint.anim.skin_cleanup import SkinCleanupConfig, SkinCleanupReport, cleanup_skin_weights
@@ -50,6 +50,8 @@ from flint.assets.model import NativeModel, NativeMesh, NativeNode, NativeSkin, 
 from flint.ml.tensor import Tensor
 from flint.ml.onnx import OnnxModel
 from flint.ml.unirig import UrRng
+from flint.anim.retarget import RetargetSkeleton, RetargetClip, RetargetResult, HumanoidMap, skeleton_from_model, ROLE_COUNT
+from flint.anim.retarget_ik import RetargetIkConfig, RetargetBody, RetargetReport, retarget_ik, retarget_report, retarget_body_from_model
 from flint.ml.motionbricks import MbClip, MbXform, MbQuat, world_pose
 from flint.ml.gemx import soma78_joint_names, soma78_t_pose_orient
 
@@ -1257,18 +1259,103 @@ def rig_with_props(mut mia: MakeItAnimatable, mut body: NativeModel, mut props: 
 
 # ------------------------------------------------------------------------------- retargeting
 
+struct RetargetClipOptions(Copyable, Movable):
+    """Options of `retarget_clip_with`: the animation name, the `RetargetIkConfig` (root path
+    anchored under the rig's rest Hips, no bone re-alignment since both sides are T-poses) and
+    whether to fit the ground / collision body from the rig's skinned mesh."""
+    var name: String
+    var ik: RetargetIkConfig
+    var use_body: Bool
+
+    def __init__(out self, name: String = "retargeted"):
+        self.name = name
+        self.ik = RetargetIkConfig()
+        self.ik.anchor_first_frame = True
+        self.ik.align_bones = False
+        self.use_body = True
+
+
+struct RetargetClipOutput(Movable):
+    var anim: NativeAnimation
+    var report: RetargetReport
+    var body: RetargetBody
+    var result: RetargetResult
+    var source: RetargetClip
+
+    def __init__(out self, var anim: NativeAnimation, report: RetargetReport, var body: RetargetBody,
+                 var result: RetargetResult, var source: RetargetClip):
+        self.anim = anim^
+        self.report = report
+        self.body = body^
+        self.result = result^
+        self.source = source^
+
+
+def _mb_quat(q: MbQuat) -> Quat:
+    return Quat(q.x, q.y, q.z, q.w)
+
+
+def mb_clip_to_retarget(clip: MbClip, ref_q: List[MbQuat]) raises -> RetargetClip:
+    """A MotionBricks / BVH clip as a `RetargetClip` whose rest pose is the reference T-pose:
+    joint offsets from the skeleton reference, rest world orientations `ref_q` (so world
+    rotations relative to rest are `world * ref_q^-1`), frame rotations as they are and the
+    root joint's frame translation. One root joint (index 0) is supported."""
+    ref sk = clip.skeleton
+    var n = sk.num_joints()
+    if n == 0 or len(ref_q) != n:
+        raise Error("mb_clip_to_retarget: empty skeleton or ref_q size mismatch")
+    var rs = RetargetSkeleton()
+    for j in range(n):
+        var p = sk.parents[j]
+        if p < 0 and j != 0:
+            raise Error("mb_clip_to_retarget: more than one root joint")
+        var r = ref_q[j] if p < 0 else (ref_q[p].inverse() * ref_q[j]).normalized()
+        var t = sk.reference[j].p
+        _ = rs.add(sk.names[j], p, Vec3(t.x, t.y, t.z), _mb_quat(r))
+    var out = RetargetClip(rs^, clip.sample_rate)
+    for f in range(clip.num_frames()):
+        var rot = List[Quat](capacity=n)
+        for j in range(n):
+            rot.append(_mb_quat(clip.frames[f][j].q))
+        out.rotations.append(rot^)
+        var rp = clip.frames[f][0].p
+        out.root.append(Vec3(rp.x, rp.y, rp.z))
+    return out^
+
+
+def _mia_role_joints() -> List[String]:
+    """The MIA joint playing each `flint.anim.retarget` role (role order)."""
+    return [
+        "Hips", "Spine", "Spine2", "Neck", "Head",
+        "LeftShoulder", "LeftArm", "LeftForeArm", "LeftHand",
+        "RightShoulder", "RightArm", "RightForeArm", "RightHand",
+        "LeftUpLeg", "LeftLeg", "LeftFoot", "LeftToeBase",
+        "RightUpLeg", "RightLeg", "RightFoot", "RightToeBase",
+    ]
+
+
 def retarget_clip(clip: MbClip, model: NativeModel, name: String = "retargeted") raises -> NativeAnimation:
+    """`retarget_clip_with` with default options (foot IK, ground fit, split root scaling,
+    arm-vs-body collision and joint limits)."""
+    var o = RetargetClipOptions(name)
+    var r = retarget_clip_with(clip, model, o)
+    return r.anim.copy()
+
+
+def retarget_clip_with(clip: MbClip, model: NativeModel, opts: RetargetClipOptions) raises -> RetargetClipOutput:
     """A clip on a rig made by `rig_native_model(rest=True)` (joint nodes found by their
-    `mixamorig:` names). The source is a SOMA clip (MotionBricks BVH, `gemx_clip`; joints mapped
-    with `mia_soma_name`) or a Mixamo-named one (BVH exported from Mixamo; names used as they
-    are), whose skeleton reference pose is a T-pose facing +Z. Each mapped joint takes the
-    source joint's world rotation relative to its reference (the rig's joint frames are
-    world-aligned in the T-pose), unmapped joints follow their parent, and the Hips path is
-    scaled by the ratio of the two hip heights (Hips above the lowest ankle; the source's on
-    frame 0). Quaternion keys keep sign continuity. Raises on a rig tagged as bound in its
+    `mixamorig:` names), solved by `flint.anim.retarget_ik`. The source is a SOMA clip
+    (MotionBricks BVH, `gemx_clip`; joints mapped with `mia_soma_name`) or a Mixamo-named one
+    (BVH exported from Mixamo; names used as they are), whose skeleton reference pose is a T-pose
+    facing +Z. Each mapped joint takes the source joint's world rotation relative to its T-pose
+    frame (the rig's joint frames are world-aligned in the T-pose), unmapped joints follow their
+    parent. The Hips path starts at the rig's rest Hips; heights scale by the hip-height ratio
+    (Hips above the lowest foot joint at rest), horizontal motion by the leg-length ratio. Feet
+    are solved onto the scaled source paths (pinned while planted) with the soles fitted to the
+    floor from the rig's mesh, arms are pushed out of the body, and knees / elbows / neck / head
+    are limited. Quaternion keys keep sign continuity. Raises on a rig tagged as bound in its
     input pose (`MIA_SKIN_INPUT_POSE`)."""
     var names = mia_joint_names()
-    var par = mia_parents()
     var node = List[Int](length=MIA_JOINTS, fill=-1)
     for n in range(len(model.nodes)):
         var j = mia_joint_index(model.nodes[n].name)
@@ -1277,10 +1364,16 @@ def retarget_clip(clip: MbClip, model: NativeModel, name: String = "retargeted")
     for j in range(MIA_JOINTS):
         if node[j] < 0:
             raise Error("retarget_clip: the model has no node " + MIA_PREFIX + names[j])
-    for ref skn in model.skins:
-        if skn.name == MIA_SKIN_INPUT_POSE:
+    var skin = -1
+    for k in range(len(model.skins)):
+        if model.skins[k].name == MIA_SKIN_INPUT_POSE:
             raise Error("retarget_clip: the rig is bound in its input pose (rig_native_model(rest=False)); "
                         + "retargeting needs the T-pose rig (rest=True)")
+        for nd in model.skins[k].joints:
+            if nd == node[0] and skin < 0:
+                skin = k
+    if skin < 0:
+        raise Error("retarget_clip: no skin holds " + MIA_PREFIX + "Hips")
     ref sk = clip.skeleton
     var mixamo = sk.joint_index("LeftUpLeg") >= 0 or sk.joint_index(MIA_PREFIX + "LeftUpLeg") >= 0
     var src = List[Int](length=MIA_JOINTS, fill=-1)
@@ -1293,6 +1386,8 @@ def retarget_clip(clip: MbClip, model: NativeModel, name: String = "retargeted")
             src[j] = sk.joint_index(mia_soma_name(names[j]))
     if src[0] < 0:
         raise Error("retarget_clip: the clip has no Hips joint")
+    if clip.num_frames() == 0:
+        raise Error("retarget_clip: the clip has no frames")
     var ref_world = world_pose(sk, sk.reference, MbXform.identity())
     # Each source joint's world orientation in the T-pose. A Mixamo BVH's reference pose is
     # the T-pose itself; a SOMA (MotionBricks) BVH's zero-rotation pose lays every bone along
@@ -1311,77 +1406,45 @@ def retarget_clip(clip: MbClip, model: NativeModel, name: String = "retargeted")
                 if soma_names[k] == sk.names[s]:
                     ref_q[s] = MbQuat(oq[4 * k], oq[4 * k + 1], oq[4 * k + 2], oq[4 * k + 3]).normalized()
                     break
-    # Root motion. The source hip height is measured on frame 0 as Hips minus the lowest foot
-    # (ankle) joint, so BVHs whose reference Hips OFFSET is ~0 (CMU / Rokoko) scale too; the rig's
-    # is its rest Hips minus its lowest ankle. The path starts at the rig's rest Hips (xz from
-    # frame 0) and heights are kept relative to the source floor. Without source feet the
-    # reference Hips height is the fallback.
-    var rest_hips = model.nodes[node[0]].base_translation
-    var rig_world = List[Vec3](capacity=MIA_JOINTS)
+    var rsrc = mb_clip_to_retarget(clip, ref_q)
+    var target = skeleton_from_model(model, skin)
+    var tj = List[Int](length=MIA_JOINTS, fill=-1)
     for j in range(MIA_JOINTS):
-        var t = model.nodes[node[j]].base_translation
-        rig_world.append(t if par[j] < 0 else rig_world[par[j]] + t)
-    var nf = clip.num_frames()
-    if nf == 0:
-        raise Error("retarget_clip: the clip has no frames")
-    var w0 = world_pose(sk, clip.frames[0], MbXform.identity())
-    var src_floor: Float32 = 1e30
-    var rig_floor: Float32 = 1e30
-    for name in ["LeftFoot", "RightFoot"]:
-        var j = mia_joint_index(name)
-        if src[j] >= 0:
-            src_floor = min(src_floor, w0[src[j]].p.y)
-            rig_floor = min(rig_floor, rig_world[j].y)
-    var anchor = Vec3(w0[src[0]].p.x, w0[src[0]].p.y, w0[src[0]].p.z)
-    var base = Vec3(rest_hips.x, rest_hips.y, rest_hips.z)
-    var ratio: Float32 = 1.0
-    var h_src = w0[src[0]].p.y - src_floor
-    var h_rig = rest_hips.y - rig_floor
-    if src_floor < 1e29 and h_src > 1e-4 and h_rig > 1e-4:
-        ratio = h_rig / h_src
-        anchor.y = src_floor
-        base.y = rig_floor
-    else:
-        var src_hips = ref_world[src[0]].p
-        if abs(src_hips.y) > 1e-6:
-            ratio = rest_hips.y / src_hips.y
-            anchor.y = src_hips.y
+        for t in range(target.count()):
+            if target.node_of_joint[t] == node[j]:
+                tj[j] = t
+        if tj[j] < 0:
+            raise Error("retarget_clip: " + MIA_PREFIX + names[j] + " is not a joint of skin " + String(skin))
+    var sm = HumanoidMap()
+    var tm = HumanoidMap()
+    var roles = _mia_role_joints()
+    var in_role = List[Bool](length=MIA_JOINTS, fill=False)
+    for r in range(ROLE_COUNT):
+        var j = mia_joint_index(roles[r])
+        in_role[j] = True
+        tm.joint[r] = tj[j]
+        sm.joint[r] = src[j]
+    var extra = List[Int](length=target.count(), fill=-1)
+    for j in range(MIA_JOINTS):
+        if not in_role[j]:
+            extra[tj[j]] = src[j]
+    var body = RetargetBody()
+    if opts.use_body:
+        body = retarget_body_from_model(model, target, tm)
+    var res = retarget_ik(rsrc, target, sm, tm, extra, body, opts.ik)
+    var report = retarget_report(rsrc, res, body)
+    var nf = res.clip.frame_count()
     var anim = NativeAnimation()
-    anim.name = name
+    anim.name = opts.name
     var times = List[Float32](capacity=nf)
     for fi in range(nf):
         times.append(Float32(fi) / clip.sample_rate)
-    var rot_vals = List[List[Float32]]()
-    for _ in range(MIA_JOINTS):
-        rot_vals.append(List[Float32](capacity=nf * 4))
     var pos_vals = List[Float32](capacity=nf * 3)
-    var prev = List[MbQuat](length=MIA_JOINTS, fill=MbQuat.identity())
     for fi in range(nf):
-        var w = world_pose(sk, clip.frames[fi], MbXform.identity())
-        var g = List[MbQuat](capacity=MIA_JOINTS)
-        for j in range(MIA_JOINTS):
-            var s = src[j]
-            var q: MbQuat
-            if s >= 0:
-                q = (w[s].q * ref_q[s].inverse()).normalized()
-            elif par[j] >= 0:
-                q = g[par[j]]
-            else:
-                q = MbQuat.identity()
-            g.append(q)
-            var local = q if par[j] < 0 else (g[par[j]].inverse() * q).normalized()
-            # keep each channel on one hemisphere so linear key interpolation never flips
-            if local.x * prev[j].x + local.y * prev[j].y + local.z * prev[j].z + local.w * prev[j].w < 0:
-                local = MbQuat(-local.x, -local.y, -local.z, -local.w)
-            prev[j] = local
-            rot_vals[j].append(local.x)
-            rot_vals[j].append(local.y)
-            rot_vals[j].append(local.z)
-            rot_vals[j].append(local.w)
-        var p = w[src[0]].p
-        pos_vals.append(base.x + (p.x - anchor.x) * ratio)
-        pos_vals.append(base.y + (p.y - anchor.y) * ratio)
-        pos_vals.append(base.z + (p.z - anchor.z) * ratio)
+        var p = res.clip.root[fi]
+        pos_vals.append(p.x)
+        pos_vals.append(p.y)
+        pos_vals.append(p.z)
     var ch = NativeChannel()
     ch.node = node[0]
     ch.path = 0
@@ -1393,7 +1456,17 @@ def retarget_clip(clip: MbClip, model: NativeModel, name: String = "retargeted")
         c.node = node[j]
         c.path = 1
         c.times = times.copy()
-        c.values = rot_vals[j].copy()
+        var prev = Quat()
+        for fi in range(nf):
+            var q = res.clip.rotations[fi][tj[j]]
+            # keep each channel on one hemisphere so linear key interpolation never flips
+            if q.dot(prev) < 0:
+                q = Quat(-q.x, -q.y, -q.z, -q.w)
+            prev = q
+            c.values.append(q.x)
+            c.values.append(q.y)
+            c.values.append(q.z)
+            c.values.append(q.w)
         anim.channels.append(c^)
     anim.duration = clip.duration()
-    return anim^
+    return RetargetClipOutput(anim^, report, body^, res^, rsrc^)
