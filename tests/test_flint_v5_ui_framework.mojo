@@ -770,6 +770,33 @@ def test_row_ids_focus_and_tree_gc() raises:
     print("      PASS")
 
 
+def test_click_within_one_frame() raises:
+    print("  [15] A press and release between two frames still clicks...")
+    var ui = UiContext()
+    var inp = InputState()
+    inp.begin_frame()
+    inp.move_mouse(900.0, 650.0)
+    _frame(ui, inp)
+    _ = ui.button("quick_btn", "Quick")
+    var r = ui.last_item_rect
+    ui.end_frame()
+    # Both events arrive before the next frame polls: the button is up on both frames.
+    inp.begin_frame()
+    inp.move_mouse(r.center_x(), r.center_y())
+    inp.set_mouse(0, True)
+    inp.set_mouse(0, False)
+    _frame(ui, inp)
+    var clicked = ui.button("quick_btn", "Quick")
+    ui.end_frame()
+    assert_true(clicked)
+    # The next frame does not click again.
+    inp.begin_frame()
+    _frame(ui, inp)
+    assert_false(ui.button("quick_btn", "Quick"))
+    ui.end_frame()
+    print("      PASS")
+
+
 def main() raises:
     print("============================================================")
     print(" FLINT v5 UI FRAMEWORK REGRESSIONS")
@@ -784,4 +811,5 @@ def main() raises:
     test_text_hit_matches_caret()
     test_clip_rounding()
     test_row_ids_focus_and_tree_gc()
+    test_click_within_one_frame()
     print("[PASS] All UI framework regression suites PASSED!")

@@ -794,7 +794,9 @@ struct UiContext(Movable):
         var prev_down = self.mouse_down_l
         self.mouse_down_l = input.mouse_down(0)
         self.mouse_pressed_l = input.mouse_pressed(0) or (self.mouse_down_l and not prev_down)
-        self.mouse_released_l = (not self.mouse_down_l) and prev_down
+        # A click whose press and release both land between two frames leaves the button up on
+        # both, so the edge alone would lose it; the input's own release flag keeps it.
+        self.mouse_released_l = ((not self.mouse_down_l) and prev_down) or input.mouse_released(0)
         self.mouse_delta_x = input.mouse_delta_x() if isfinite(input.mouse_delta_x()) else Float32(0.0)
         self.mouse_delta_y = input.mouse_delta_y() if isfinite(input.mouse_delta_y()) else Float32(0.0)
         self.mouse_wheel = input.mouse_wheel() if isfinite(input.mouse_wheel()) else Float32(0.0)
