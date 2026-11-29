@@ -256,3 +256,25 @@
   Giant and Nested checkpoints are CC-BY-NC-4.0 (non-commercial) and are not supported;
   Depth Anything V2 Base / Large are CC-BY-NC-4.0 as well and are not used. The DINOv2 trunk
   these models share is Meta's (Apache-2.0, `dinov2-LICENSE.txt`).
+
+## Kimodo
+
+The native SOMA feature decoding and diffusion sampler follow NVIDIA Kimodo, copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. See `kimodo-LICENSE.txt` for its Apache-2.0 source license. The separate model installer downloads the [SOMA model conversion](https://huggingface.co/KitsuMate/Kimodo-SOMA-RP-v1.1-ONNX) and the [LLM2Vec conversion built with Meta Llama 3](https://huggingface.co/KitsuMate/Llama-3-LLM2Vec-MNTP-Supervised-ONNX). The model cards link their respective terms and source revisions.
+
+## TRELLIS.2
+
+Flint's structure decoder and flow sampler implement the published Microsoft TRELLIS.2 algorithms. The Microsoft MIT notice is in [trellis2-LICENSE.txt](trellis2-LICENSE.txt). The decoder reads the original, separately distributed [TRELLIS-image-large structure checkpoint](https://huggingface.co/microsoft/TRELLIS-image-large). Tests include a latent and an occupancy mask for a synthetic hollow cube. The native DINOv3 encoder loads a separately supplied [Meta ViT-L/16 checkpoint under the DINOv3 license](https://huggingface.co/facebook/dinov3-vitl16-pretrain-lvd1689m). The repository ships no TRELLIS or DINOv3 model weights.
+
+## TRELLIS Text XL
+
+Flint's text-to-3D pipeline (`src/flint/ml/trellis_text*.mojo`, `trellis_flow`, `trellis_gpu`, `trellis_decoder`, `trellis_mesh`) is a Mojo port of [Microsoft TRELLIS](https://github.com/microsoft/TRELLIS): the CLIP text conditioning, both rectified-flow transformers and their guidance-interval Euler sampler, the swin mesh decoder and the FlexiCubes extraction with vertex colours. The Microsoft MIT notice is in [trellis-LICENSE.txt](trellis-LICENSE.txt); the FlexiCubes tables come from NVIDIA under Apache-2.0, see [hi3d/FlexiCubes-LICENSE.txt](hi3d/FlexiCubes-LICENSE.txt). Model weights are obtained separately: the [TRELLIS-text-xlarge](https://huggingface.co/microsoft/TRELLIS-text-xlarge) flows (MIT), the [TRELLIS-image-large](https://huggingface.co/microsoft/TRELLIS-image-large) structure and mesh decoders (MIT) and [openai/clip-vit-large-patch14](https://huggingface.co/openai/clip-vit-large-patch14) (MIT). The repository ships no weights.
+
+## Hi3D v1.0
+
+Flint ports the 512³ inference pipeline from [Hi3D v1.0, revision 13657ad](https://github.com/hi3d-official/Hi3Dv1.0/tree/13657ad09afaa92e350b461a1cd66399e44a59c4) to Mojo. The sparse operators, vision encoders, flow solver, decoder and mesh extraction were adapted for Flint’s CPU runtime. The original [license](hi3d/LICENSE), [notice](hi3d/NOTICE), [author credits](hi3d/AUTHORS), [third-party notices](hi3d/THIRD_PARTY_LICENSES.md) and [FlexiCubes license](hi3d/FlexiCubes-LICENSE.txt) accompany the port. Users supply model weights separately.
+
+## UltraTex
+
+The FLUX.2 multi-view inference port follows UltraTex revision a726678f3f3631fe2c5e3d1fb4597114784c7a8b. The port adapts the SLA team's block-sparse attention and Black Forest Labs' FLUX.2 architecture. [UltraTex source and MIT notice](ultratex/LICENSE) · [SLA Apache-2.0 license](ultratex/SLA-LICENSE.txt) · [FLUX.2 source license](ultratex/FLUX2-LICENSE.md)
+
+Model weights are obtained separately. The Klein Base 9B checkpoint is subject to Black Forest Labs' FLUX non-commercial license. The regression fixtures contain synthetic test weights. [Klein Base 9B model card and license](https://huggingface.co/black-forest-labs/FLUX.2-klein-base-9B) · [UltraTex adapters and decoder](https://www.modelscope.ai/models/Yibo-Zhang/UltraTex) · [Qwen3-8B](https://huggingface.co/Qwen/Qwen3-8B)

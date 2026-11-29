@@ -16,6 +16,8 @@ Verifies:
   5. With `MOTIONBRICKS_DIR` set to a MotionBricks checkout: the SOMA model generates a walk from
      its own BVH clip, choosing an allowed token count, with finite poses that start on the context.
 """
+from test_trellis2 import test_trellis2
+from test_hi3d import test_hi3d
 from std.math import abs, isnan, sqrt
 from std.testing import assert_true, assert_equal
 from flint.ml.onnx import OnnxModel
@@ -210,6 +212,8 @@ def main() raises:
     test_broadcasting()
     test_tiny_ops()
     test_fused_ops()
+    test_trellis2()
+    test_hi3d()
     test_motionbricks_math()
     test_motionbricks_soma()
     print("=== ALL FLINT v5 ML TESTS PASSED ===")

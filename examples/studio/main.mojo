@@ -17,11 +17,13 @@ Standalone AAA Visual Scene Editor, Procedural Kit & AI-Native MCP v2 Host:
 from std.math import abs, cos, max, min, sin
 from std.sys import argv
 from flint.anim.flanim_ecs import compute_volume_preserving_smear_scale
+from flint.assets.glb_native import load_native_glb
 from flint.assets.image import write_png
+from flint.assets.model import NativeModel
 from flint.assets.server import AssetServer
 from flint.core.jobs import JobPool, default_worker_count
 from flint.core.math import Quat, Vec3
-from flint.core.transform import trs
+from flint.core.transform import Mat4, trs
 from flint.devtools.mcp_v2 import FlintMcpUnixListener, McpServerV2, default_mcp_socket_path
 from flint.platform.input import InputState
 from flint.platform.os import get_time, make_dirs, parent_directory
@@ -34,7 +36,7 @@ from flint.render.aaa_clustered_lights import AaaClusterLight
 from flint.render.aaa_npr_cel import AaaCelParams
 from flint.render.aaa_npr_vfx import AaaImpactFrameParams, AaaShockwaveRing, AaaStylizedVfxParams
 from flint.render.aaa_post_tsr import AAA_DISPLAY_AGX_REC709
-from flint.render.aaa_renderer import FlintAaaVulkanRenderer
+from flint.render.aaa_renderer import AaaUploadedModel, FlintAaaVulkanRenderer
 from flint.render.aaa_sky_atmosphere import BrunetonAtmosphereParams
 from flint.studio import (
     COLLIDER_BOX,
@@ -342,6 +344,45 @@ def _submit_studio_frame_draws(
         out_inst_to_entity.append(-1)
 
 
+struct ViewportModel(Movable):
+    """The GLB `FlintStudioState.show_model` asks for (the `gen.*` stages), on the GPU."""
+    var revision: Int
+    var model: NativeModel
+    var uploaded: AaaUploadedModel
+    var loaded: Bool
+
+    def __init__(out self):
+        self.revision = 0
+        self.model = NativeModel()
+        self.uploaded = AaaUploadedModel()
+        self.loaded = False
+
+
+def _sync_viewport_model(mut ren: FlintAaaVulkanRenderer, mut studio: FlintStudioState, mut vm: ViewportModel):
+    """Re-uploads the viewport model when `viewport_model_revision` moved (static meshes in the
+    bind pose; the previous upload's meshes are freed)."""
+    if vm.revision == studio.viewport_model_revision:
+        return
+    vm.revision = studio.viewport_model_revision
+    if vm.loaded:
+        for e in vm.uploaded.mesh_entries:
+            _ = ren.free_mesh(e.mesh_id)
+        vm.loaded = False
+    if studio.viewport_model_path.byte_length() == 0:
+        return
+    vm.model = load_native_glb(studio.viewport_model_path)
+    if len(vm.model.meshes) == 0:
+        print("[Flint Studio] cannot show " + studio.viewport_model_path)
+        return
+    vm.uploaded = ren.upload_native_model(vm.model, build_lods=False, max_tex_dim=2048, upload_skinned=False)
+    vm.loaded = len(vm.uploaded.mesh_entries) > 0
+
+
+def _viewport_model_world(studio: FlintStudioState) -> Mat4:
+    var yaw = studio.viewport_model_yaw_deg * Float32(0.017453292519943295)
+    return trs(studio.viewport_model_origin, Quat.from_axis_angle(Vec3(0.0, 1.0, 0.0), yaw), Vec3(1.0, 1.0, 1.0))
+
+
 def main() raises:
     var mcp_stdio = False
     var headless_smoke = False
@@ -352,6 +393,7 @@ def main() raises:
     var rig_joint = String("")
     var rig_rotate = False
     var rig_light = Float32(-1.0)
+    var show_glb = String("")
 
     var args = argv()
     var ai = 1
@@ -363,6 +405,9 @@ def main() raises:
             headless_smoke = True
         elif a == "--shots":
             shots_mode = True
+        elif a == "--show-glb" and ai + 1 < len(args):
+            show_glb = String(args[ai + 1])
+            ai += 1
         elif a == "--out" and ai + 1 < len(args):
             out_png = String(args[ai + 1])
             ai += 1
@@ -420,6 +465,9 @@ def main() raises:
                 studio.rig.time = rig_time
                 studio.rig.refresh_pose()
         print("[Flint Studio] Rig: " + studio.rig.status)
+    var vm = ViewportModel()
+    if show_glb.byte_length() > 0:
+        studio.show_model(show_glb)
     var picker = VisBufferGpuPicker()
 
     if headless_smoke or shots_mode:
@@ -435,8 +483,11 @@ def main() raises:
             studio.update_camera(Float32(0.0))
             var cam_target = studio.cam_pos + studio.cam_fwd * Float32(10.0)
             ren.tsr_history_weight = Float32(0.0) if sub == 0 else Float32(0.78)
+            _sync_viewport_model(ren, studio, vm)
             ren.begin_frame(studio.cam_pos, cam_target, fov_y_deg=studio.fov_y_deg, near_z=studio.near_z)
             _submit_studio_frame_draws(ren, studio, gm, inst_to_ent, rig_view)
+            if vm.loaded and not studio.rig.loaded:
+                ren.draw_native_model(vm.model, vm.uploaded, _viewport_model_world(studio))
             ren.ui_draw_list.clear()
             emit_studio_ui_draw_list(
                 ren.ui_draw_list,
@@ -594,9 +645,12 @@ def main() raises:
 
         _ = assets.tick(now)
         _ = mcp_sock.poll_once_with_renderer(mcp, studio, assets, pool, ren)
+        _sync_viewport_model(ren, studio, vm)
 
         ren.begin_frame(studio.cam_pos, studio.cam_pos + studio.cam_fwd * Float32(10.0), fov_y_deg=studio.fov_y_deg, near_z=studio.near_z)
         _submit_studio_frame_draws(ren, studio, gm, inst_to_ent, rig_view)
+        if vm.loaded and not studio.rig.loaded:
+            ren.draw_native_model(vm.model, vm.uploaded, _viewport_model_world(studio))
         ren.ui_draw_list.clear()
         emit_studio_ui_draw_list(
             ren.ui_draw_list,
@@ -619,6 +673,7 @@ def main() raises:
             x11_win.present(frame_px, out_w, out_h)
 
     mcp_sock.close()
+    mcp.shutdown_jobs()
     if use_wayland:
         wl_win.close()
     if use_x11:
