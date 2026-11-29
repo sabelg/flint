@@ -3475,6 +3475,35 @@ struct FlintAaaVulkanRenderer(Movable):
             put_float(self.buf_skinning.cpu_address + (AAA_SKIN_PREV_MORPH_WEIGHTS_BASE + m_first + m) * 4, pw)
         self._enqueue_pending_skin_update(skin_entry)
 
+    def update_skinned_mesh_weights(mut self, skin_entry: AaaSkinnedMeshEntry, mesh: NativeMesh) -> Int:
+        """Rewrites the 4 joint indices + weights of every vertex of an uploaded skinned mesh from
+        `mesh.joints` / `mesh.weights` (same vertex order as at `add_skinned_mesh`, e.g. after a weight
+        edit in a rigging tool) and queues the inline GPU re-skin. Bind positions are untouched.
+        Returns the vertices written (0 when the mesh's weights do not cover the entry)."""
+        if not self.active or skin_entry.vertex_count <= 0:
+            return 0
+        var v_cnt = skin_entry.vertex_count
+        if len(mesh.joints) < v_cnt * 4 or len(mesh.weights) < v_cnt * 4:
+            return 0
+        for v in range(v_cnt):
+            var dst_sw = AAA_SKIN_BIND_VERTS_BASE + (skin_entry.skin_bind_first_slot + v) * AAA_SKIN_BIND_STRIDE_WORDS
+            var ns = normalize_and_sort_skin_weights_4(
+                Int(mesh.joints[v * 4 + 0]) & 0xFF,
+                Int(mesh.joints[v * 4 + 1]) & 0xFF,
+                Int(mesh.joints[v * 4 + 2]) & 0xFF,
+                Int(mesh.joints[v * 4 + 3]) & 0xFF,
+                max(Float32(0.0), mesh.weights[v * 4 + 0]),
+                max(Float32(0.0), mesh.weights[v * 4 + 1]),
+                max(Float32(0.0), mesh.weights[v * 4 + 2]),
+                max(Float32(0.0), mesh.weights[v * 4 + 3]),
+            )
+            put32(self.buf_skinning.cpu_address + (dst_sw + 12) * 4, ns[0])
+            put_float(self.buf_skinning.cpu_address + (dst_sw + 13) * 4, ns[1])
+            put_float(self.buf_skinning.cpu_address + (dst_sw + 14) * 4, ns[2])
+            put_float(self.buf_skinning.cpu_address + (dst_sw + 15) * 4, ns[3])
+        self._enqueue_pending_skin_update(skin_entry)
+        return v_cnt
+
     def update_skinned_mesh_smear(
         mut self,
         skin_entry: AaaSkinnedMeshEntry,

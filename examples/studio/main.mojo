@@ -69,6 +69,8 @@ from flint.studio import (
     snap_angle_deg,
     snap_translation,
 )
+from flint.studio.rig_panel import rig_panel_open
+from flint.studio.rig_viewport import RigGpuView, rig_viewport_submit
 
 
 def _populate_default_studio_scene(mut studio: FlintStudioState):
@@ -221,9 +223,10 @@ def _upload_studio_gpu_assets(mut ren: FlintAaaVulkanRenderer, studio: FlintStud
 
 def _submit_studio_frame_draws(
     mut ren: FlintAaaVulkanRenderer,
-    studio: FlintStudioState,
+    mut studio: FlintStudioState,
     mut gm: _StudioGpuMeshes,
     mut out_inst_to_entity: List[Int],
+    mut rig_view: RigGpuView,
 ):
     out_inst_to_entity.clear()
     ren.add_cluster_light(AaaClusterLight.point(Vec3(-2.8, 3.8, -2.5), Vec3(18.0, 14.0, 10.0), Float32(14.0)))
@@ -252,10 +255,13 @@ def _submit_studio_frame_draws(
         gm.entity_cel_mat_ids.append(-1)
         gm.entity_vfx_mat_ids.append(-1)
 
+    var rig_isolate = studio.rig_isolating()
     for i in range(len(studio.entities)):
         ref e = studio.entities[i]
         if not e.alive or not e.visible:
             continue
+        if rig_isolate and i != 0:
+            continue    # Rig panel: only the reference grid stays around the character
 
         var mat = AaaMaterial(base_color=e.base_color, roughness=e.roughness, metallic=e.metallic)
         mat.emissive = e.emissive
@@ -330,12 +336,22 @@ def _submit_studio_frame_draws(
             ren.draw_instance(gm.orb_mesh_id, wm, material_override=mat_ov, uniform_scale=us)
             out_inst_to_entity.append(i)
 
+    # Rig panel: the rig's mesh, GPU-skinned in the panel's current pose (not pickable as an entity)
+    var rig_drawn = rig_viewport_submit(ren, studio, rig_view)
+    for _ in range(rig_drawn):
+        out_inst_to_entity.append(-1)
+
 
 def main() raises:
     var mcp_stdio = False
     var headless_smoke = False
     var shots_mode = False
     var out_png = String("")
+    var rig_glb = String("")
+    var rig_time = Float32(-1.0)
+    var rig_joint = String("")
+    var rig_rotate = False
+    var rig_light = Float32(-1.0)
 
     var args = argv()
     var ai = 1
@@ -350,6 +366,20 @@ def main() raises:
         elif a == "--out" and ai + 1 < len(args):
             out_png = String(args[ai + 1])
             ai += 1
+        elif a == "--rig" and ai + 1 < len(args):
+            rig_glb = String(args[ai + 1])     # open a skinned GLB in the Rig panel (Rig tab active)
+            ai += 1
+        elif a == "--rig-time" and ai + 1 < len(args):
+            rig_time = Float32(atof(String(args[ai + 1])))   # clip time shown (first clip)
+            ai += 1
+        elif a == "--rig-joint" and ai + 1 < len(args):
+            rig_joint = String(args[ai + 1])   # select a joint (heatmap + gizmo)
+            ai += 1
+        elif a == "--rig-light" and ai + 1 < len(args):
+            rig_light = Float32(atof(String(args[ai + 1])))  # Rig panel key / fill light gain
+            ai += 1
+        elif a == "--rig-rotate":
+            rig_rotate = True                  # rotate gizmo instead of move
         ai += 1
 
     var pool = JobPool()
@@ -376,6 +406,20 @@ def main() raises:
 
     var gm = _upload_studio_gpu_assets(ren, studio)
     var inst_to_ent = List[Int]()
+    var rig_view = RigGpuView()
+    if rig_glb.byte_length() > 0:
+        if rig_panel_open(studio, rig_glb):
+            _ = studio.dock.activate_tab("Rig")
+            if rig_joint.byte_length() > 0:
+                studio.rig.selected_joint = studio.rig.skel.find(rig_joint)
+            if rig_rotate:
+                studio.rig.gizmo_mode = GIZMO_MODE_ROTATE
+            if rig_light >= Float32(0.0):
+                studio.rig.light_gain = rig_light
+            if rig_time >= Float32(0.0) and studio.rig.anim >= 0:
+                studio.rig.time = rig_time
+                studio.rig.refresh_pose()
+        print("[Flint Studio] Rig: " + studio.rig.status)
     var picker = VisBufferGpuPicker()
 
     if headless_smoke or shots_mode:
@@ -392,7 +436,7 @@ def main() raises:
             var cam_target = studio.cam_pos + studio.cam_fwd * Float32(10.0)
             ren.tsr_history_weight = Float32(0.0) if sub == 0 else Float32(0.78)
             ren.begin_frame(studio.cam_pos, cam_target, fov_y_deg=studio.fov_y_deg, near_z=studio.near_z)
-            _submit_studio_frame_draws(ren, studio, gm, inst_to_ent)
+            _submit_studio_frame_draws(ren, studio, gm, inst_to_ent, rig_view)
             ren.ui_draw_list.clear()
             emit_studio_ui_draw_list(
                 ren.ui_draw_list,
@@ -483,7 +527,7 @@ def main() raises:
 
         if input.mouse_pressed(0) and in_vp and studio.dock.dragging_node < 0:
             var g_hit = GIZMO_AXIS_NONE
-            if studio.selected_entity_id >= 0 and studio.entities[studio.selected_entity_id].alive:
+            if studio.selected_entity_id >= 0 and studio.entities[studio.selected_entity_id].alive and not studio.rig_isolating():
                 g_hit = pick_gizmo_handle(
                     mx, my, studio.entities[studio.selected_entity_id].translation,
                     studio.gizmo_mode, vp_x, vp_y, vp_w, vp_h,
@@ -552,7 +596,7 @@ def main() raises:
         _ = mcp_sock.poll_once_with_renderer(mcp, studio, assets, pool, ren)
 
         ren.begin_frame(studio.cam_pos, studio.cam_pos + studio.cam_fwd * Float32(10.0), fov_y_deg=studio.fov_y_deg, near_z=studio.near_z)
-        _submit_studio_frame_draws(ren, studio, gm, inst_to_ent)
+        _submit_studio_frame_draws(ren, studio, gm, inst_to_ent, rig_view)
         ren.ui_draw_list.clear()
         emit_studio_ui_draw_list(
             ren.ui_draw_list,

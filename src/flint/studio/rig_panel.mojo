@@ -1,21 +1,25 @@
-"""Flint Studio Rig panel (`flint.studio.rig_panel`): skeleton overlay, joint picking + translate
-gizmo, weight heatmap and brush, clip transport, sockets / props.
+"""Flint Studio Rig panel (`flint.studio.rig_panel`): skinned mesh + skeleton overlay, joint picking,
+move / rotate gizmos, weight heatmap and brush, clip transport, sockets / props.
 
 The panel edits one GLB (`RigPanelState.path`). Every edit runs the same `flint.studio.rig_ops`
 function the `anim.*` MCP tools run and is committed with `rig_commit`, a `TX_FILE_EDIT` on the
 Studio undo stack: Ctrl+Z / `studio.undo_redo` undo agent and panel edits in one history, and
 `FlintStudioState.rig_revision` tells the panel to reload after an agent edit, an undo or a redo.
 
-  - Viewport: mesh points (grey, or the selected joint's weights as a heatmap), bones and joint
-    dots; click a joint to select it; drag the translate gizmo (W) to move it in the rest pose
-    (committed on release, children kept); with a brush mode on, drag over the mesh to add,
-    subtract or smooth the selected joint's weights (one undo step per stroke).
-  - Panel: GLB path + Load, joint list, numeric joint position, heatmap / mesh / keep-children
-    toggles, brush mode / radius / strength, smooth / mirror / normalize buttons, clip transport
-    (play / pause / scrub, frames at `motion_tools.nearest_frame`), sockets list and
-    "Attach prop GLB to <joint>".
+  - Viewport: the textured mesh skinned on the GPU in the current pose (`flint.studio.rig_viewport`,
+    drawn by the Studio renderer; mesh points when it is not available), with the selected joint's
+    weights as heatmap points, bones, joint dots and the selected joint's axes on top. Click a
+    joint to select it; drag the move gizmo (W) or the rotate rings (E) to move / turn it in the
+    rest pose (`anim.move_joint` / `anim.rotate_joint`, committed on release, children kept or
+    carried per the toggle, inverse binds rebuilt); with a brush mode on, drag over the mesh to
+    add, subtract or smooth the selected joint's weights (one undo step per stroke).
+  - Panel: GLB path + Load, joint list, Move / Rotate gizmo mode, numeric joint position and
+    rotation (degrees about world X / Y / Z), heatmap / mesh / keep-children / isolate toggles,
+    brush mode / radius / strength, smooth / mirror / normalize buttons, clip transport (play /
+    pause / scrub, frames at `motion_tools.nearest_frame`), sockets list and "Attach prop GLB to
+    <joint>".
 """
-from std.math import abs, max, min, sqrt
+from std.math import abs, cos, max, min, sin, sqrt
 from flint.assets.model import NativeModel
 from flint.core.math import Quat, Vec3
 from flint.studio.gizmo import (
@@ -23,15 +27,19 @@ from flint.studio.gizmo import (
     GIZMO_AXIS_X,
     GIZMO_AXIS_Y,
     GIZMO_AXIS_Z,
+    GIZMO_MODE_ROTATE,
     GIZMO_MODE_TRANSLATE,
     GIZMO_PLANE_XY,
     GIZMO_PLANE_XZ,
     GIZMO_PLANE_YZ,
     ViewportRay,
+    gizmo_rotation_delta_rad,
+    gizmo_world_scale,
     pick_gizmo_handle,
     project_world_to_viewport,
     ray_axis_closest_param,
     ray_plane_hit,
+    snap_angle_deg,
 )
 from flint.studio.motion_tools import last_frame, nearest_frame
 from flint.studio.rig_ops import (
@@ -46,7 +54,9 @@ from flint.studio.rig_ops import (
     attach_prop,
     edit_weights,
     is_skinned_mesh,
+    joint_world_rotation,
     list_sockets_json,
+    mat4_rotation,
     move_joint,
     posed_vertices,
     reset_to_rest,
@@ -55,6 +65,7 @@ from flint.studio.rig_ops import (
     rig_load,
     rig_skeleton,
     rig_skin_index,
+    rotate_joint,
 )
 from flint.studio.studio_app import FlintStudioState
 from flint.ui.context import pack_rgba8
@@ -93,11 +104,21 @@ struct RigPanelState(Copyable, Movable):
     var drag_start: Vec3
     var drag_t0: Float32
     var drag_pos: Vec3
+    var drag_ray0: ViewportRay      # rotate drags: the ray at the press
+    var drag_angle: Float32         # rotate drags: radians about the picked world axis
+    var gizmo_mode: Int             # GIZMO_MODE_TRANSLATE or GIZMO_MODE_ROTATE
+    var seen_studio_gizmo: Int      # Studio's W / E / R mode last frame (hotkeys switch the rig gizmo)
     var edit_pos: Vec3
+    var edit_rot_deg: Vec3          # numeric rotation: degrees about world X, then Y, then Z
+    var weights_serial: Int         # bumped whenever skin weights may have changed (GPU re-upload)
+    var gpu_mesh: Bool              # the renderer drew the skinned mesh this frame
+    var isolate: Bool               # hide the scene entities while rigging
+    var light_gain: Float32         # viewport key / fill lights on the rig (0: scene lighting only)
     var status: String
     var posed: List[Float32]        # sampled overlay points (x, y, z)
     var posed_ids: List[Int]        # (mesh << 32) | vertex of each overlay point
     var joint_pos: List[Vec3]       # current-pose joint positions
+    var joint_rot: List[Quat]       # current-pose joint world rotations
     var sockets_json: String
     var commits: Int
 
@@ -127,11 +148,21 @@ struct RigPanelState(Copyable, Movable):
         self.drag_start = Vec3()
         self.drag_t0 = 0
         self.drag_pos = Vec3()
+        self.drag_ray0 = ViewportRay()
+        self.drag_angle = 0
+        self.gizmo_mode = GIZMO_MODE_TRANSLATE
+        self.seen_studio_gizmo = GIZMO_MODE_TRANSLATE
         self.edit_pos = Vec3()
+        self.edit_rot_deg = Vec3()
+        self.weights_serial = 0
+        self.gpu_mesh = False
+        self.isolate = True
+        self.light_gain = Float32(2.0)
         self.status = String("No rig loaded")
         self.posed = List[Float32]()
         self.posed_ids = List[Int]()
         self.joint_pos = List[Vec3]()
+        self.joint_rot = List[Quat]()
         self.sockets_json = String()
         self.commits = 0
 
@@ -161,9 +192,11 @@ struct RigPanelState(Copyable, Movable):
                 k += 1
         var g = self.model.global_transforms()
         self.joint_pos = List[Vec3]()
+        self.joint_rot = List[Quat]()
         for j in range(self.skel.count()):
             var n = self.skel.nodes[j]
             self.joint_pos.append(Vec3(g[n].values[12], g[n].values[13], g[n].values[14]) if n >= 0 and n < len(g) else Vec3())
+            self.joint_rot.append(mat4_rotation(g[n]) if n >= 0 and n < len(g) else Quat())
         if self.selected_joint >= 0 and self.selected_joint < len(self.joint_pos) and not self.dragging:
             self.edit_pos = self.skel.world[self.selected_joint]
 
@@ -172,6 +205,7 @@ struct RigPanelState(Copyable, Movable):
         self.skel = rig_skeleton(self.model)
         self.loaded = True
         self.revision = revision
+        self.weights_serial += 1
         if self.selected_joint >= self.skel.count():
             self.selected_joint = -1
         if self.anim >= len(self.model.animations):
@@ -200,11 +234,31 @@ struct RigPanelState(Copyable, Movable):
 # Operations (each is the MCP tool's function + rig_commit)
 # ============================================================================
 
+def rig_frame_camera(mut studio: FlintStudioState):
+    """Points the Studio camera at the rig from the front (+Z, glTF forward), framing its bounds."""
+    if len(studio.rig.posed) < 3:
+        return
+    var lo = Vec3(Float32(1e30), Float32(1e30), Float32(1e30))
+    var hi = Vec3(Float32(-1e30), Float32(-1e30), Float32(-1e30))
+    for i in range(len(studio.rig.posed) // 3):
+        var p = Vec3(studio.rig.posed[3 * i], studio.rig.posed[3 * i + 1], studio.rig.posed[3 * i + 2])
+        lo = Vec3(min(lo.x, p.x), min(lo.y, p.y), min(lo.z, p.z))
+        hi = Vec3(max(hi.x, p.x), max(hi.y, p.y), max(hi.z, p.z))
+    var c = (lo + hi) * Float32(0.5)
+    var r = max(Float32(0.2), (hi - lo).length() * Float32(0.5))
+    var half_fov = studio.fov_y_deg * Float32(0.5) * Float32(0.017453292519943295)
+    var dist = r / max(Float32(0.05), sin(half_fov)) * Float32(1.05)
+    var dir = Vec3(Float32(0.42), Float32(0.18), Float32(1.0)).normalized()
+    studio.look_at(c + dir * dist, c)
+
+
 def rig_panel_open(mut studio: FlintStudioState, path: String) -> Bool:
+    """Loads a skinned GLB into the panel and frames the camera on it."""
     studio.rig.path = path
     studio.rig.path_input = path
     try:
         studio.rig.reload(studio.rig_revision)
+        rig_frame_camera(studio)
         return True
     except e:
         studio.rig.loaded = False
@@ -247,6 +301,49 @@ def rig_panel_move_selected(mut studio: FlintStudioState, target: Vec3) -> Bool:
         studio.rig.status = "Move failed: " + String(e)
         return False
     return _commit(studio, model^, "Rig: move " + studio.rig.skel.names[j])
+
+
+def rig_panel_rotate_selected(mut studio: FlintStudioState, delta_world: Quat) -> Bool:
+    """`anim.rotate_joint` for the selected joint. `delta_world` is a world-space rotation in the
+    pose shown (rest pose, or the clip frame being scrubbed); it is carried into the rest pose
+    through the joint's own frame (`L = Rp^-1 * delta * Rp`, rest delta `Rr * L * Rr^-1`)."""
+    var j = studio.rig.selected_joint
+    if not studio.rig.loaded or j < 0 or j >= studio.rig.skel.count():
+        return False
+    var model = studio.rig.model.copy()
+    try:
+        var name = studio.rig.skel.names[j]
+        var rest_rot = joint_world_rotation(model, name)
+        var d = delta_world.normalized()
+        if j < len(studio.rig.joint_rot):
+            var rp = studio.rig.joint_rot[j]
+            var l = rp.inverse().multiply(d).multiply(rp)
+            d = rest_rot.multiply(l).multiply(rest_rot.inverse()).normalized()
+        _ = rotate_joint(model, name, d, studio.rig.keep_children)
+    except e:
+        studio.rig.status = "Rotate failed: " + String(e)
+        return False
+    return _commit(studio, model^, "Rig: rotate " + studio.rig.skel.names[j])
+
+
+def world_euler_deg_quat(deg: Vec3) -> Quat:
+    """Degrees about world X, then Y, then Z (`Rz * Ry * Rx`)."""
+    var k = Float32(0.017453292519943295)
+    var qx = Quat.from_axis_angle(Vec3(1, 0, 0), deg.x * k)
+    var qy = Quat.from_axis_angle(Vec3(0, 1, 0), deg.y * k)
+    var qz = Quat.from_axis_angle(Vec3(0, 0, 1), deg.z * k)
+    return qz.multiply(qy).multiply(qx).normalized()
+
+
+def rig_drag_rotation(studio: FlintStudioState) -> Quat:
+    """The rotate gizmo's rotation while it is being dragged (identity otherwise)."""
+    if not studio.rig.dragging or studio.rig.gizmo_mode != GIZMO_MODE_ROTATE:
+        return Quat()
+    return Quat.from_axis_angle(_axis_of(studio.rig.drag_axis), studio.rig.drag_angle)
+
+
+def _axis_of(handle: Int) -> Vec3:
+    return Vec3(1, 0, 0) if handle == GIZMO_AXIS_X else (Vec3(0, 1, 0) if handle == GIZMO_AXIS_Y else Vec3(0, 0, 1))
 
 
 def rig_panel_weight_op(mut studio: FlintStudioState, op: Int, label: String) -> Bool:
@@ -292,6 +389,7 @@ def rig_panel_brush_dab(mut studio: FlintStudioState, center: Vec3) raises -> In
     var rep = edit_weights(studio.rig.model, e, measure=False)
     studio.rig.stroke_active = True
     studio.rig.stroke_dabs += 1
+    studio.rig.weights_serial += 1
     studio.rig.refresh_pose()
     return rep.changed
 
@@ -348,11 +446,11 @@ def _proj(studio: FlintStudioState, p: Vec3, vp: RectF) -> Tuple[Float32, Float3
 
 
 def rig_gizmo_pivot(studio: FlintStudioState) -> Tuple[Bool, Vec3]:
-    """Where the translate gizmo goes (the selected joint, or where it is being dragged)."""
+    """Where the gizmo goes (the selected joint, or where the move gizmo is being dragged)."""
     var j = studio.rig.selected_joint
     if not studio.rig.loaded or j < 0 or j >= len(studio.rig.joint_pos):
         return (False, Vec3())
-    if studio.rig.dragging:
+    if studio.rig.dragging and studio.rig.gizmo_mode == GIZMO_MODE_TRANSLATE:
         return (True, studio.rig.drag_pos)
     return (True, studio.rig.joint_pos[j])
 
@@ -367,36 +465,79 @@ def _heat_rgba(w: Float32) -> UInt32:
     return pack_rgba8(Int(r * 255), Int(g * 255), Int(b * 255), 235)
 
 
+def _in_subtree(studio: FlintStudioState, j: Int, root: Int) -> Bool:
+    var cur = j
+    var guard = 0
+    while cur >= 0 and guard < 512:
+        if cur == root:
+            return True
+        cur = studio.rig.skel.parents[cur]
+        guard += 1
+    return False
+
+
+def _display_pos(studio: FlintStudioState, j: Int, drot: Quat, rotating: Bool) -> Vec3:
+    """Joint `j` as drawn: during a rotate drag with children carried, the selected joint's
+    subtree swings about it (the preview of what the release commits)."""
+    var sel = studio.rig.selected_joint
+    if rotating and not studio.rig.keep_children and sel >= 0 and j != sel and _in_subtree(studio, j, sel):
+        var piv = studio.rig.joint_pos[sel]
+        return piv + drot.rotate(studio.rig.joint_pos[j] - piv)
+    return studio.rig.joint_pos[j]
+
+
 def emit_rig_viewport_overlay(mut studio: FlintStudioState, vp: RectF):
-    """Mesh points (heatmap of the selected joint), bones, joint dots and the brush ring into
-    `studio.ui_ctx.draw_list` (clipped to `vp`)."""
+    """On top of the shaded mesh, into `studio.ui_ctx.draw_list` (clipped to `vp`): the selected
+    joint's weights as heatmap points (only weighted vertices while the GPU mesh is drawn; every
+    sampled vertex, grey without a selection, when it is not), bones, joint dots, the selected
+    joint's local axes (turning live during a rotate drag, its subtree swinging when children are
+    carried) and the brush ring."""
     if not studio.rig.loaded:
         return
     studio.ui_ctx.draw_list.push_clip(Int(vp.x), Int(vp.y), Int(vp.right()), Int(vp.bottom()))
-    if studio.rig.show_mesh:
-        var heat = studio.rig.show_heatmap and studio.rig.selected_joint >= 0
+    var heat = studio.rig.show_heatmap and studio.rig.selected_joint >= 0
+    if studio.rig.show_mesh and (heat or not studio.rig.gpu_mesh):
         for i in range(len(studio.rig.posed_ids)):
+            var col = pack_rgba8(170, 178, 190, 120)
+            if heat:
+                var w = studio.rig.heat_weight(studio.rig.posed_ids[i])
+                if studio.rig.gpu_mesh and w < Float32(0.002):
+                    continue
+                col = _heat_rgba(w)
             var p = Vec3(studio.rig.posed[3 * i], studio.rig.posed[3 * i + 1], studio.rig.posed[3 * i + 2])
             var s = _proj(studio, p, vp)
             if not s[3]:
                 continue
-            var col = _heat_rgba(studio.rig.heat_weight(studio.rig.posed_ids[i])) if heat else pack_rgba8(170, 178, 190, 120)
-            studio.ui_ctx.draw_list.add_circle(s[0], s[1], Float32(1.4), col)
+            studio.ui_ctx.draw_list.add_circle(s[0], s[1], Float32(1.9) if studio.rig.gpu_mesh else Float32(1.4), col)
+    var rotating = studio.rig.dragging and studio.rig.gizmo_mode == GIZMO_MODE_ROTATE
+    var drot = rig_drag_rotation(studio)
     for j in range(len(studio.rig.joint_pos)):
         var p = studio.rig.skel.parents[j]
         if p < 0:
             continue
-        var a = _proj(studio, studio.rig.joint_pos[p], vp)
-        var b = _proj(studio, studio.rig.joint_pos[j], vp)
+        var a = _proj(studio, _display_pos(studio, p, drot, rotating), vp)
+        var b = _proj(studio, _display_pos(studio, j, drot, rotating), vp)
         if a[3] and b[3]:
             studio.ui_ctx.draw_list.add_line(a[0], a[1], b[0], b[1], Float32(2.0), pack_rgba8(255, 194, 74, 230))
     for j in range(len(studio.rig.joint_pos)):
-        var s = _proj(studio, studio.rig.joint_pos[j], vp)
+        var s = _proj(studio, _display_pos(studio, j, drot, rotating), vp)
         if not s[3]:
             continue
         var sel = j == studio.rig.selected_joint
         studio.ui_ctx.draw_list.add_circle(s[0], s[1], Float32(5.0) if sel else Float32(3.2), pack_rgba8(255, 90, 54) if sel else pack_rgba8(242, 245, 250), Float32(1.0), pack_rgba8(10, 12, 16, 200))
-    if studio.rig.dragging:
+    var sj = studio.rig.selected_joint
+    if sj >= 0 and sj < len(studio.rig.joint_rot):
+        var piv = studio.rig.joint_pos[sj]
+        var rot = drot.multiply(studio.rig.joint_rot[sj]) if rotating else studio.rig.joint_rot[sj]
+        var len_w = gizmo_world_scale(piv, studio.cam_pos, studio.cam_fwd, studio.fov_y_deg, Int(vp.h)) * Float32(0.45)
+        var c = _proj(studio, piv, vp)
+        var axes = [Vec3(1, 0, 0), Vec3(0, 1, 0), Vec3(0, 0, 1)]
+        var cols = [pack_rgba8(255, 96, 96, 235), pack_rgba8(96, 235, 120, 235), pack_rgba8(110, 160, 255, 235)]
+        for k in range(3):
+            var e = _proj(studio, piv + rot.rotate(axes[k]) * len_w, vp)
+            if c[3] and e[3]:
+                studio.ui_ctx.draw_list.add_line(c[0], c[1], e[0], e[1], Float32(2.5), cols[k])
+    if studio.rig.dragging and not rotating:
         var s = _proj(studio, studio.rig.drag_pos, vp)
         if s[3]:
             studio.ui_ctx.draw_list.add_circle(s[0], s[1], Float32(6.0), pack_rgba8(255, 213, 79, 160))
@@ -447,17 +588,32 @@ def _pick_joint(studio: FlintStudioState, vp: RectF, mx: Float32, my: Float32) -
 
 
 def handle_rig_viewport_input(mut studio: FlintStudioState, vp: RectF):
-    """Joint picking, translate-gizmo drags (committed on release) and brush strokes."""
+    """Joint picking, move / rotate gizmo drags (committed on release, one undo step each) and
+    brush strokes. Studio's W / E hotkeys switch the rig gizmo between move and rotate."""
     if not studio.rig.loaded:
         return
+    if studio.gizmo_mode != studio.rig.seen_studio_gizmo:
+        studio.rig.seen_studio_gizmo = studio.gizmo_mode
+        if not studio.rig.dragging:
+            studio.rig.gizmo_mode = GIZMO_MODE_ROTATE if studio.gizmo_mode == GIZMO_MODE_ROTATE else GIZMO_MODE_TRANSLATE
     var mx = studio.ui_ctx.mouse_x
     var my = studio.ui_ctx.mouse_y
     var inside = vp.contains(mx, my)
     var ray = ViewportRay.from_screen(mx, my, vp.x, vp.y, vp.w, vp.h, studio.cam_pos, studio.cam_fwd, studio.cam_right, studio.cam_up, studio.fov_y_deg)
     # gizmo drag in progress
     if studio.rig.dragging:
+        var rotating = studio.rig.gizmo_mode == GIZMO_MODE_ROTATE
         if studio.ui_ctx.mouse_down_l:
-            var axis = Vec3(1, 0, 0) if studio.rig.drag_axis == GIZMO_AXIS_X else (Vec3(0, 1, 0) if studio.rig.drag_axis == GIZMO_AXIS_Y else Vec3(0, 0, 1))
+            if rotating:
+                var wscale = gizmo_world_scale(studio.rig.drag_start, studio.cam_pos, studio.cam_fwd, studio.fov_y_deg, Int(vp.h))
+                var ang = gizmo_rotation_delta_rad(studio.rig.drag_ray0, ray, studio.rig.drag_start, _axis_of(studio.rig.drag_axis), studio.cam_fwd, wscale)
+                if studio.snap_enabled:
+                    ang = snap_angle_deg(ang, studio.angle_snap_deg)
+                studio.rig.drag_angle = ang
+                var axis_name = "X" if studio.rig.drag_axis == GIZMO_AXIS_X else ("Y" if studio.rig.drag_axis == GIZMO_AXIS_Y else "Z")
+                studio.rig.status = "Rotate " + studio.rig.skel.names[studio.rig.selected_joint] + " about " + axis_name + ": " + String(Float64(Int(ang * Float32(57.29578) * 10)) / 10.0) + " deg"
+                return
+            var axis = _axis_of(studio.rig.drag_axis)
             if studio.rig.drag_axis == GIZMO_AXIS_X or studio.rig.drag_axis == GIZMO_AXIS_Y or studio.rig.drag_axis == GIZMO_AXIS_Z:
                 var r = ray_axis_closest_param(ray, studio.rig.drag_start, axis)
                 if r[0]:
@@ -468,6 +624,14 @@ def handle_rig_viewport_input(mut studio: FlintStudioState, vp: RectF):
                 if h[0]:
                     studio.rig.drag_pos = h[1]
         else:
+            if rotating:
+                var dq = rig_drag_rotation(studio)
+                var ang = studio.rig.drag_angle
+                studio.rig.dragging = False
+                studio.rig.drag_angle = 0
+                if abs(ang) > Float32(1e-4):
+                    _ = rig_panel_rotate_selected(studio, dq)
+                return
             studio.rig.dragging = False
             if (studio.rig.drag_pos - studio.rig.drag_start).length() > Float32(1e-5):
                 # the gizmo moved the posed joint; apply the same offset to its rest position
@@ -491,14 +655,15 @@ def handle_rig_viewport_input(mut studio: FlintStudioState, vp: RectF):
         return
     var piv = rig_gizmo_pivot(studio)
     if piv[0]:
-        var h = pick_gizmo_handle(mx, my, piv[1], GIZMO_MODE_TRANSLATE, vp.x, vp.y, vp.w, vp.h, studio.cam_pos, studio.cam_fwd, studio.cam_right, studio.cam_up, studio.fov_y_deg)
+        var h = pick_gizmo_handle(mx, my, piv[1], studio.rig.gizmo_mode, vp.x, vp.y, vp.w, vp.h, studio.cam_pos, studio.cam_fwd, studio.cam_right, studio.cam_up, studio.fov_y_deg)
         if h != GIZMO_AXIS_NONE:
             studio.rig.dragging = True
             studio.rig.drag_axis = h
             studio.rig.drag_start = piv[1]
             studio.rig.drag_pos = piv[1]
-            var axis = Vec3(1, 0, 0) if h == GIZMO_AXIS_X else (Vec3(0, 1, 0) if h == GIZMO_AXIS_Y else Vec3(0, 0, 1))
-            var r = ray_axis_closest_param(ray, piv[1], axis)
+            studio.rig.drag_ray0 = ray
+            studio.rig.drag_angle = 0
+            var r = ray_axis_closest_param(ray, piv[1], _axis_of(h))
             studio.rig.drag_t0 = r[1] if r[0] else Float32(0)
             return
     if studio.rig.brush_mode != BRUSH_OFF and studio.rig.selected_joint >= 0:
@@ -542,6 +707,12 @@ def draw_rig_panel(mut studio: FlintStudioState, rect: RectF, dt: Float32):
         studio.ui_ctx.end_scroll_view()
         studio.ui_ctx.tree_pop()
 
+    studio.ui_ctx.begin_box("rig_gizmo_row", FlexStyle.row(gap=4.0, pad=0.0))
+    if studio.ui_ctx.button("rig_mode_move", ("* " if studio.rig.gizmo_mode == GIZMO_MODE_TRANSLATE else "") + "Move (W)", 86.0, 20.0):
+        studio.rig.gizmo_mode = GIZMO_MODE_TRANSLATE
+    if studio.ui_ctx.button("rig_mode_rot", ("* " if studio.rig.gizmo_mode == GIZMO_MODE_ROTATE else "") + "Rotate (E)", 92.0, 20.0):
+        studio.rig.gizmo_mode = GIZMO_MODE_ROTATE
+    studio.ui_ctx.end_box()
     var j = studio.rig.selected_joint
     if j >= 0 and j < studio.rig.skel.count():
         studio.ui_ctx.label("Joint " + studio.rig.skel.names[j], studio.ui_ctx.theme.accent)
@@ -549,9 +720,16 @@ def draw_rig_panel(mut studio: FlintStudioState, rect: RectF, dt: Float32):
         if studio.ui_ctx.button("rig_apply_pos", "Apply position", 120.0, 22.0):
             var target = studio.rig.edit_pos
             _ = rig_panel_move_selected(studio, target)
+        _ = studio.ui_ctx.drag_float3("rig_jrot", "Turn deg", studio.rig.edit_rot_deg, speed=0.5, w=w)
+        if studio.ui_ctx.button("rig_apply_rot", "Apply rotation", 120.0, 22.0):
+            var dq = world_euler_deg_quat(studio.rig.edit_rot_deg)
+            if rig_panel_rotate_selected(studio, dq):
+                studio.rig.edit_rot_deg = Vec3()
     _ = studio.ui_ctx.checkbox("rig_keep", "Keep children in place", studio.rig.keep_children)
     _ = studio.ui_ctx.checkbox("rig_mesh", "Show mesh", studio.rig.show_mesh)
     _ = studio.ui_ctx.checkbox("rig_heat", "Weight heatmap", studio.rig.show_heatmap)
+    _ = studio.ui_ctx.checkbox("rig_isolate", "Hide scene while rigging", studio.rig.isolate)
+    _ = studio.ui_ctx.slider_float("rig_light", "Rig light", studio.rig.light_gain, Float32(0.0), Float32(4.0), w=w - 10)
 
     if studio.ui_ctx.tree_node("rig_weights", "Weight brush", default_open=True):
         studio.ui_ctx.begin_box("rig_brush_row", FlexStyle.row(gap=4.0, pad=0.0))

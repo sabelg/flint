@@ -665,6 +665,10 @@ struct FlintStudioState(Movable, Serializable):
         self.camera_rig.update(self.cam_world, self.cam_target, dt, fly_move_local=fly_move_local, fly_speed=fly_speed)
         self._sync_from_camera_rig()
 
+    def rig_isolating(self) -> Bool:
+        """The Rig panel shows its skinned mesh alone (scene entities hidden, their gizmo off)."""
+        return self.rig.loaded and self.rig.isolate and self.rig.show_mesh
+
     def viewport_rect(mut self, screen_w: Int, screen_h: Int) -> RectF:
         self.dock.solve_layout(RectF(0.0, 0.0, Float32(screen_w), Float32(screen_h)))
         var vp = self.dock.find_panel("SceneViewport")
@@ -1666,6 +1670,7 @@ def emit_studio_ui_draw_list(
         studio.selected_entity_id >= 0
         and studio.selected_entity_id < len(studio.entities)
         and studio.entities[studio.selected_entity_id].alive
+        and not studio.rig_isolating()
     ):
         var wm = studio.world_matrix(studio.selected_entity_id)
         var pivot = Vec3(wm.values[12], wm.values[13], wm.values[14])
@@ -1687,7 +1692,8 @@ def emit_studio_ui_draw_list(
         )
         ui.pop_clip()
 
-    # 1b. Rig panel: reload after agent edits / undo, viewport picking + gizmo drags + brush, overlay
+    # 1b. Rig panel: reload after agent edits / undo, viewport picking + move / rotate gizmo drags +
+    # brush, overlay (skeleton, joint axes, heatmap) on top of the GPU-skinned mesh (`rig_viewport`)
     rig_panel_sync(studio)
     var rig_tab = studio.dock.find_panel("Rig")
     if studio.rig.loaded:
@@ -1698,7 +1704,7 @@ def emit_studio_ui_draw_list(
         if rig_piv[0] and rig_tab[0] >= 0 and rig_tab[2]:
             ui.push_clip(Int(vp.x), Int(vp.y), Int(vp.right()), Int(vp.bottom()))
             emit_gizmo_draw_list(
-                ui, rig_piv[1], GIZMO_MODE_TRANSLATE, studio.rig.drag_axis if studio.rig.dragging else GIZMO_AXIS_NONE,
+                ui, rig_piv[1], studio.rig.gizmo_mode, studio.rig.drag_axis if studio.rig.dragging else GIZMO_AXIS_NONE,
                 vp.x, vp.y, vp.w, vp.h, studio.cam_pos, studio.cam_fwd, studio.cam_right, studio.cam_up, studio.fov_y_deg,
             )
             ui.pop_clip()
