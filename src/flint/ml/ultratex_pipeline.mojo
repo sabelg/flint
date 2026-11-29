@@ -69,8 +69,10 @@ def ultratex_texture(
             mesh.roughness = 1
         if task == 0 and colors:
             model.textures.append(projector.blend(views, False, gaussian_atlas(projector, colors.value())))
+        elif task == 0:
+            model.textures.append(projector.blend(views))
         else:
-            model.textures.append(projector.blend(views, task == 1))
+            model.textures.append(projector.blend_material(views, model.textures[mesh.texture]))
     model.meshes[0] = mesh^
     return model^
 

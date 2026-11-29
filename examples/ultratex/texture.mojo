@@ -68,7 +68,10 @@ def main() raises:
             mesh.orm_texture = len(model.textures)
             mesh.metallic = 1
             mesh.roughness = 1
-        model.textures.append(projector.blend(views, task == 1))
+        if task == 0:
+            model.textures.append(projector.blend(views))
+        else:
+            model.textures.append(projector.blend_material(views, model.textures[mesh.texture]))
     model.meshes[0] = mesh^
     if not write_native_glb(String(args[4]), model):
         raise Error("Failed to write textured GLB")

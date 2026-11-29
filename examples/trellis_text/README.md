@@ -56,6 +56,16 @@ new UVs, a base-colour and a metallic-roughness texture. `MODELS_ROOT` is laid o
 `examples/ultratex/README.md`. `--model IN.glb REFERENCE.png` textures an existing mesh
 (for example a Hi3D refinement and its reference render) instead.
 
+Baking keeps the generator's white background off the model. Views count for little
+within a few pixels of a silhouette or depth step, where the background bleeds in, and
+the Gaussian colours take over there; Gaussian colours far lighter than the surface
+around them (stray light splats) are darkened first, and dark views are kept unless they
+are close to pure black. Every atlas texel outside the charts is grown from
+its chart's edge colours, so bilinear and mipmapped sampling never reach a gutter. The
+metallic-roughness map is guided by the base colour and view confidence: each texel is
+held to the median of trusted neighbours with a similar base colour, and texels no view
+sees reliably take that median, or non-metal mid roughness where nothing is trusted.
+
 ```bash
 build/ultratex ~/flint-models/TRELLIS-text-xlarge ~/flint-models "a hooded ranger" ranger 7 25 1024 25
 build/ultratex - ~/flint-models --model ranger.glb ranger_reference.png ranger_pbr 7 - 1024 25
