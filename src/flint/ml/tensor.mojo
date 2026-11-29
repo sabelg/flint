@@ -105,6 +105,17 @@ struct Tensor(Copyable, Movable):
             t.i = List[Int](length=n, fill=0)
         return t^
 
+    def has_valid_storage(self) -> Bool:
+        """The storage holds at least `numel()` elements (external or owned)."""
+        var n = self.numel()
+        if n < 0:
+            return False
+        if n == 0:
+            return True
+        if self.is_float():
+            return self.ext != 0 or len(self.f) >= n
+        return len(self.i) >= n
+
     def numel(self) -> Int:
         return numel_of(self.shape)
 

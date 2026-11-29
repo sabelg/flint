@@ -15,6 +15,7 @@ from flint.ml.tensor import (
 )
 from flint.ml.tensor import DT_U8
 
+comptime MAX_RANGE_ELEMS: Int = 33_554_432  # largest element count one flat kernel call handles (callers batch above it)
 comptime LANES: Int = 8
 comptime F8 = SIMD[DType.float32, LANES]
 
