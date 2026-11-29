@@ -657,7 +657,9 @@ def _assign_leg(mut m: HumanoidMap, lc: List[Int], p: List[Vec3], up: Vec3, name
         while end_ + 1 < len(lc):
             var d = p[lc[end_ + 1]] - p[lc[end_]]
             var l = d.length()
-            if l > 1e-6 and -d.dot(up) > 0.5 * l:
+            # thigh / shin bones point down (A-pose legs spread a little); the ankle -> toe bone
+            # points mostly forward, so it stops the run
+            if l > 1e-6 and -d.dot(up) > 0.7 * l:
                 end_ += 1
             else:
                 break
@@ -776,6 +778,7 @@ struct RetargetResult(Movable):
     var hip_drop_max: Float32       # largest hip lowering (hyperextension guard, retarget_ik)
     var collision_frames: Int       # frames where an arm was pushed out of the body (retarget_ik)
     var limit_corrections: Int      # joint-limit clamps applied (retarget_ik)
+    var lock_phases: Int            # foot-lock contact phases (retarget_ik)
 
     def map_point(self, p: Vec3) -> Vec3:
         """A source world point in the target's world (floor-anchored, scaled, re-faced):
@@ -798,6 +801,7 @@ struct RetargetResult(Movable):
         self.hip_drop_max = 0
         self.collision_frames = 0
         self.limit_corrections = 0
+        self.lock_phases = 0
 
 
 def _bone_dir(m: HumanoidMap, p: List[Vec3], role: Int) -> Tuple[Bool, Vec3]:

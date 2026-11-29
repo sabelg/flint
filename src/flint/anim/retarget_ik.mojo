@@ -30,7 +30,7 @@ from flint.core.ik import shortest_arc_quat
 from flint.assets.model import NativeModel
 from flint.anim.retarget import (
     RetargetSkeleton, RetargetClip, RetargetResult, RetargetConfig, HumanoidMap, detect_humanoid_roles,
-    _bone_dir, _foot_height, _two_bone,
+    _bone_dir, _foot_height, _two_bone, _role_parent,
     R_HIPS, R_SPINE, R_CHEST, R_NECK, R_HEAD,
     R_L_UPPER_ARM, R_L_LOWER_ARM, R_L_HAND, R_R_UPPER_ARM, R_R_LOWER_ARM, R_R_HAND,
     R_L_UPPER_LEG, R_L_LOWER_LEG, R_L_FOOT, R_L_TOES, R_R_UPPER_LEG, R_R_LOWER_LEG, R_R_FOOT, R_R_TOES,
@@ -116,6 +116,112 @@ def _world_offset(wp: List[Vec3], wr: List[Quat], j: Int, o: Vec3) -> Vec3:
     return wp[j] + wr[j].rotate(o)
 
 
+def _find_root(mut parent: List[Int], x0: Int) -> Int:
+    var x = x0
+    while parent[x] != x:
+        parent[x] = parent[parent[x]]
+        x = parent[x]
+    return x
+
+
+def _components(nv: Int, indices: List[Int]) -> List[Int]:
+    """Connected-component label (a representative vertex) per vertex, from the triangles."""
+    var parent = List[Int](capacity=nv)
+    for i in range(nv):
+        parent.append(i)
+    for k in range(len(indices)):
+        if k % 3 == 0:
+            continue
+        var a = indices[k - (k % 3)]
+        var b = indices[k]
+        if a < 0 or b < 0 or a >= nv or b >= nv:
+            continue
+        var ra = _find_root(parent, a)
+        var rb = _find_root(parent, b)
+        if ra != rb:
+            parent[max(ra, rb)] = min(ra, rb)
+    var out = List[Int](capacity=nv)
+    for i in range(nv):
+        out.append(_find_root(parent, i))
+    return out^
+
+
+def _foot_footprint_filter(mut groups: List[List[Vec3]], mut comps: List[List[Int]], fj: Int, tj: Int,
+                           tp0: List[Vec3], fwd: Vec3):
+    """Drops mesh components skinned to the foot / toe joints that mostly lie outside the
+    foot's footprint (a scabbard or staff tip reaching the floor next to the foot): along the
+    horizontal ankle -> toe axis from 0.7 L behind the ankle to 0.9 L past the toes, and within
+    0.75 L of the axis sideways (L = horizontal ankle -> toe length). A component goes when more
+    than 20% of its vertices are outside; nothing is dropped if that would empty a bone."""
+    var ank = tp0[fj]
+    var ax = fwd
+    var L: Float32 = 0
+    if tj >= 0:
+        var d = tp0[tj] - ank
+        var dh = Vec3(d.x, 0, d.z)
+        if dh.length() > 1e-4:
+            ax = dh.normalized()
+            L = dh.length()
+    if L < 1e-4:
+        return
+    var lat = Vec3(0, 1, 0).cross(ax)
+    var ids = List[Int]()
+    var tot = List[Int]()
+    var bad = List[Int]()
+    for j in [fj, tj]:
+        if j < 0:
+            continue
+        for i in range(len(groups[j])):
+            var r = groups[j][i] - ank
+            var al = r.dot(ax)
+            var inside = al >= -0.7 * L and al <= 1.9 * L and abs(r.dot(lat)) <= 0.75 * L
+            var c = comps[j][i]
+            var k = -1
+            for q in range(len(ids)):
+                if ids[q] == c:
+                    k = q
+                    break
+            if k < 0:
+                ids.append(c)
+                tot.append(0)
+                bad.append(0)
+                k = len(ids) - 1
+            tot[k] += 1
+            if not inside:
+                bad[k] += 1
+    var drop = List[Bool](length=len(ids), fill=False)
+    var any = False
+    for k in range(len(ids)):
+        if Float32(bad[k]) > 0.2 * Float32(tot[k]):
+            drop[k] = True
+            any = True
+    if not any:
+        return
+    var kept = List[List[Vec3]]()
+    var kept_c = List[List[Int]]()
+    var js = [fj, tj]
+    for j in js:
+        kept.append(List[Vec3]())
+        kept_c.append(List[Int]())
+        if j < 0:
+            continue
+        for i in range(len(groups[j])):
+            var c = comps[j][i]
+            var dropped = False
+            for k in range(len(ids)):
+                if ids[k] == c:
+                    dropped = drop[k]
+                    break
+            if not dropped:
+                kept[len(kept) - 1].append(groups[j][i])
+                kept_c[len(kept_c) - 1].append(c)
+    for q in range(2):
+        var j = js[q]
+        if j >= 0 and (len(kept[q]) > 0 or len(groups[j]) == 0):
+            groups[j] = kept[q].copy()
+            comps[j] = kept_c[q].copy()
+
+
 def retarget_body_from_model(model: NativeModel, skel: RetargetSkeleton, tm: HumanoidMap,
                              capsule_quantile: Float32 = 0.4) -> RetargetBody:
     """Fits a `RetargetBody` from the model's skinned meshes, which must be bound in the
@@ -136,8 +242,11 @@ def retarget_body_from_model(model: NativeModel, skel: RetargetSkeleton, tm: Hum
         if nd >= 0 and nd < len(model.nodes):
             joint_of_node[nd] = j
     var groups = List[List[Vec3]]()
+    var comps = List[List[Int]]()   # connected-component id of each grouped vertex
     for _ in range(nj):
         groups.append(List[Vec3]())
+        comps.append(List[Int]())
+    var comp_base = 0
     for ref m in model.meshes:
         if m.skin < 0 or m.skin >= len(model.skins) or len(m.weights) == 0:
             continue
@@ -145,6 +254,7 @@ def retarget_body_from_model(model: NativeModel, skel: RetargetSkeleton, tm: Hum
         var nv = len(m.positions) // 3
         if len(m.weights) < nv * 4 or len(m.joints) < nv * 4:
             continue
+        var label = _components(nv, m.indices)
         for i in range(nv):
             var best = -1
             var bw: Float32 = 0
@@ -159,7 +269,9 @@ def retarget_body_from_model(model: NativeModel, skel: RetargetSkeleton, tm: Hum
             if j < 0:
                 continue
             groups[j].append(Vec3(m.positions[i * 3], m.positions[i * 3 + 1], m.positions[i * 3 + 2]))
+            comps[j].append(comp_base + label[i])
             body.vertices += 1
+        comp_base += nv
     var up = Vec3(0, 1, 0)
     var fwd = Vec3(tm.forward.x, 0, tm.forward.z)
     if fwd.length() < 1e-6:
@@ -174,6 +286,9 @@ def retarget_body_from_model(model: NativeModel, skel: RetargetSkeleton, tm: Hum
         var tj = tm.joint[R_L_TOES if fi == 0 else R_R_TOES]
         if fj < 0:
             continue
+        # keep the foot's own surface: a prop skinned to the foot (a scabbard or staff tip
+        # reaching the floor) is made of mesh pieces that leave the foot's footprint
+        _foot_footprint_filter(groups, comps, fj, tj, tp0, fwd)
         var ymin: Float32 = 3.0e38
         var ymax: Float32 = -3.0e38
         for j in [fj, tj]:
@@ -207,6 +322,32 @@ def retarget_body_from_model(model: NativeModel, skel: RetargetSkeleton, tm: Hum
         for k in range(5):
             if bj[k] >= 0:
                 body.soles.append(SolePoint(fi, bj[k], _local_offset(tp0, tr0, bj[k], bp[k])))
+        # a bone whose vertices all sit above the bottom band (toes curled up at rest) still
+        # gets its lowest and its lowest-front vertex, so it cannot sink when the foot pitches
+        for j in [fj, tj]:
+            if j < 0 or len(groups[j]) == 0:
+                continue
+            var have = False
+            for k in range(5):
+                if bj[k] == j:
+                    have = True
+            if have:
+                continue
+            var jmin: Float32 = 3.0e38
+            for p in groups[j]:
+                jmin = min(jmin, p.y)
+            var jband = max(Float32(0.004), (ymax - ymin) * 0.12)
+            var low = groups[j][0]
+            var front = groups[j][0]
+            var fbest: Float32 = -3.0e38
+            for p in groups[j]:
+                if p.y <= jmin + 1e-7:
+                    low = p
+                if p.y <= jmin + jband and p.dot(fwd) > fbest:
+                    fbest = p.dot(fwd)
+                    front = p
+            body.soles.append(SolePoint(fi, j, _local_offset(tp0, tr0, j, low)))
+            body.soles.append(SolePoint(fi, j, _local_offset(tp0, tr0, j, front)))
     body.floor = floor if floor < 1.0e38 else 0
     body.valid = have_feet == 2
     # ---- capsules: hips -> ... -> head chain (joints between spine roles included)
@@ -457,8 +598,18 @@ def _two_bone_pole(skel: RetargetSkeleton, mut local: List[Quat], root_t: Vec3, 
     var pp = pole - dir * pole.dot(dir)
     if pp.length() > 1e-6:
         pp = pp.normalized()
-        if bend.length() < 0.05 * l1 or bend.normalized().dot(pp) < 0.25:
+        # blend continuously from the FK bend (current pose) to the hint as the FK bend gets
+        # small or turns away from it, so the knee never snaps between the two
+        var bl = bend.length()
+        if bl < 1e-6:
             bend = pp
+        else:
+            var bn = bend * (1.0 / bl)
+            var wa = max(Float32(0), min(Float32(1), (bl / l1 - 0.02) / 0.1))
+            var wd = max(Float32(0), min(Float32(1), bn.dot(pp) / 0.5))
+            var wf = wa * wd
+            wf = wf * wf * (3 - 2 * wf)
+            bend = bn * wf + pp * (1 - wf)
     if bend.length() < 1e-6:
         bend = (pb - pa).cross(Vec3(1, 0, 0)).cross(dir)
         if bend.length() < 1e-6:
@@ -573,6 +724,185 @@ def _push_point(body: RetargetBody, p: Vec3, radius: Float32, wp: List[Vec3], wr
     return q
 
 
+# ------------------------------------------------------------------------------- foot locking
+
+def contact_phases(heights: List[Float32], speeds: List[Float32], h_on: Float32, v_on: Float32, release: Float32,
+                   min_len: Int, max_gap: Int) -> List[Bool]:
+    """Contact flags from a joint's height above its floor and horizontal speed: a phase starts
+    when both are below (h_on, v_on) and lasts until either passes `release` times that
+    (hysteresis); gaps of at most `max_gap` frames are filled, then phases shorter than
+    `min_len` frames dropped."""
+    var n = len(heights)
+    var out = List[Bool](length=n, fill=False)
+    var on = False
+    for f in range(n):
+        if on:
+            on = heights[f] <= h_on * release and speeds[f] <= v_on * release
+        else:
+            on = heights[f] < h_on and speeds[f] < v_on
+        out[f] = on
+    _fill_gaps(out, max_gap)
+    _drop_short(out, min_len)
+    return out^
+
+
+def _fill_gaps(mut c: List[Bool], max_gap: Int):
+    var n = len(c)
+    var last = -1
+    for f in range(n):
+        if c[f]:
+            if last >= 0 and f - last - 1 > 0 and f - last - 1 <= max_gap:
+                for k in range(last + 1, f):
+                    c[k] = True
+            last = f
+
+
+def _drop_short(mut c: List[Bool], min_len: Int):
+    var n = len(c)
+    var f = 0
+    while f < n:
+        if not c[f]:
+            f += 1
+            continue
+        var s = f
+        while f < n and c[f]:
+            f += 1
+        if f - s < min_len:
+            for k in range(s, f):
+                c[k] = False
+
+
+struct FootLockPlan(Copyable, Movable):
+    """Per frame of one foot: lock weight (1 inside a contact phase, eased 0..1 in the blend
+    windows around it), pivot (0 ankle, 1 toes), the locked world point of the pivot (x, z) and
+    the yaw correction (radians about +Y) applied to the foot's world rotation."""
+    var weight: List[Float32]
+    var pivot: List[Int]
+    var anchor: List[Vec3]
+    var yaw: List[Float32]
+    var phases: Int
+
+    def __init__(out self, nf: Int):
+        self.weight = List[Float32](length=nf, fill=0)
+        self.pivot = List[Int](length=nf, fill=0)
+        self.anchor = List[Vec3](length=nf, fill=Vec3(0, 0, 0))
+        self.yaw = List[Float32](length=nf, fill=0)
+        self.phases = 0
+
+
+def _wrap_pi(a: Float32) -> Float32:
+    var x = a
+    while x > 3.14159265:
+        x -= 6.2831853
+    while x < -3.14159265:
+        x += 6.2831853
+    return x
+
+
+def _foot_yaw(r: Quat, left_local: Vec3) -> Float32:
+    """Heading of a foot rotation from its lateral axis (stays horizontal while the foot
+    pitches): forward = left x up."""
+    var l = r.rotate(left_local)
+    var f = l.cross(Vec3(0, 1, 0))
+    return det_atan2(f.x, f.z)
+
+
+def _smoothstep(x: Float32) -> Float32:
+    var t = max(Float32(0), min(Float32(1), x))
+    return t * t * (3 - 2 * t)
+
+
+def _xz(v: Vec3) -> Vec3:
+    return Vec3(v.x, 0, v.z)
+
+
+def plan_foot_locks(contact: List[Bool], pivot: List[Int], goals: List[Vec3], rots: List[Quat], toe_off: Vec3,
+                    left_local: Vec3, blend: Int, lock_yaw: Bool) -> FootLockPlan:
+    """Lock plan of one foot from its contact flags, pivot per frame, free ankle goals and FK
+    foot world rotations. The yaw is held at the phase's mean heading; the first pivot's anchor
+    is the mean of that pivot's free path over its run, a pivot switch inside a phase re-anchors
+    so the locked ankle is continuous. Blend windows (at most `blend` frames, at most half the
+    gap to the neighbouring phase) ease the weight with a smoothstep, so the foot decelerates
+    onto the lock and accelerates off it."""
+    var nf = len(contact)
+    var plan = FootLockPlan(nf)
+    var up = Vec3(0, 1, 0)
+    var starts = List[Int]()
+    var ends = List[Int]()
+    var f = 0
+    while f < nf:
+        if not contact[f]:
+            f += 1
+            continue
+        var s = f
+        while f < nf and contact[f]:
+            f += 1
+        starts.append(s)
+        ends.append(f - 1)
+    plan.phases = len(starts)
+    for i in range(len(starts)):
+        var s = starts[i]
+        var e = ends[i]
+        var y0 = _foot_yaw(rots[s], left_local)
+        var acc: Float32 = 0
+        for k in range(s, e + 1):
+            acc += _wrap_pi(_foot_yaw(rots[k], left_local) - y0)
+        var ylock = y0 + acc / Float32(e - s + 1)
+        var ph = pivot[s]
+        var run_end = s
+        while run_end + 1 <= e and pivot[run_end + 1] == ph:
+            run_end += 1
+        var a = Vec3(0, 0, 0)
+        for k in range(s, run_end + 1):
+            var d = _wrap_pi(ylock - _foot_yaw(rots[k], left_local)) if lock_yaw else Float32(0)
+            var rq = Quat.from_axis_angle(up, d).multiply(rots[k])
+            var p = goals[k] if ph == 0 else goals[k] + rq.rotate(toe_off)
+            a = a + _xz(p)
+        a = a * (1.0 / Float32(run_end - s + 1))
+        for k in range(s, e + 1):
+            var d = _wrap_pi(ylock - _foot_yaw(rots[k], left_local)) if lock_yaw else Float32(0)
+            var rq = Quat.from_axis_angle(up, d).multiply(rots[k])
+            if pivot[k] != ph:
+                var to = _xz(rq.rotate(toe_off))
+                var locked_ankle = a if ph == 0 else a - to
+                a = locked_ankle + to if pivot[k] == 1 else locked_ankle
+                ph = pivot[k]
+            plan.weight[k] = 1
+            plan.pivot[k] = ph
+            plan.anchor[k] = a
+            plan.yaw[k] = d
+        # blend windows
+        var kin = blend
+        if i > 0:
+            kin = min(kin, (s - ends[i - 1] - 1) // 2)
+        var kout = blend
+        if i + 1 < len(starts):
+            kout = min(kout, (starts[i + 1] - e - 1) // 2)
+        for k in range(1, kin + 1):
+            var g = s - k
+            if g < 0:
+                break
+            var w = _smoothstep(1.0 - Float32(k) / Float32(kin + 1))
+            plan.weight[g] = w
+            plan.pivot[g] = plan.pivot[s]
+            plan.anchor[g] = plan.anchor[s]
+            plan.yaw[g] = w * _wrap_pi(ylock - _foot_yaw(rots[g], left_local)) if lock_yaw else Float32(0)
+        for k in range(1, kout + 1):
+            var g = e + k
+            if g >= nf:
+                break
+            var w = _smoothstep(1.0 - Float32(k) / Float32(kout + 1))
+            plan.weight[g] = w
+            plan.pivot[g] = plan.pivot[e]
+            plan.anchor[g] = plan.anchor[e]
+            plan.yaw[g] = w * _wrap_pi(ylock - _foot_yaw(rots[g], left_local)) if lock_yaw else Float32(0)
+    return plan^
+
+
+def _locked_ankle(plan: FootLockPlan, f: Int, rq: Quat, toe_off: Vec3) -> Vec3:
+    return plan.anchor[f] if plan.pivot[f] == 0 else plan.anchor[f] - _xz(rq.rotate(toe_off))
+
+
 # ------------------------------------------------------------------------------- retarget
 
 struct RetargetIkConfig(Copyable, Movable):
@@ -590,6 +920,17 @@ struct RetargetIkConfig(Copyable, Movable):
     var collision_iterations: Int
     var limits: Bool
     var hinge_twist_max: Float32    # radians the hinge parent may twist to align the bend plane
+    # foot locking (replaces `pin_contacts` when on): contact phases per foot joint from the
+    # source with hysteresis, the foot's world position and yaw held during each phase
+    var foot_lock: Bool
+    var lock_height: Float32        # enter: joint within this many source hip heights of its floor
+    var lock_speed: Float32         # enter: horizontal speed below this many hip heights / s
+    var lock_release: Float32       # exit thresholds = enter thresholds x this
+    var lock_min_duration: Float32  # s; shorter phases are dropped
+    var lock_max_gap: Float32       # s; shorter gaps between phases are filled
+    var lock_blend: Float32         # s; blend in before / out after each phase
+    var lock_yaw: Bool
+    var toe_pivot: Bool             # heel up, toes down: lock the toes and roll the foot about them
 
     def __init__(out self):
         self.foot_ik = True
@@ -606,6 +947,15 @@ struct RetargetIkConfig(Copyable, Movable):
         self.collision_iterations = 6
         self.limits = True
         self.hinge_twist_max = 1.2
+        self.foot_lock = True
+        self.lock_height = 0.035
+        self.lock_speed = 0.25
+        self.lock_release = 1.6
+        self.lock_min_duration = 0.06
+        self.lock_max_gap = 0.04
+        self.lock_blend = 0.1
+        self.lock_yaw = True
+        self.toe_pivot = True
 
     @staticmethod
     def plain() -> Self:
@@ -615,6 +965,7 @@ struct RetargetIkConfig(Copyable, Movable):
         c.ground_fit = False
         c.collision = False
         c.limits = False
+        c.foot_lock = False
         return c^
 
     @staticmethod
@@ -658,6 +1009,107 @@ def retarget_humanoid(src: RetargetClip, target: RetargetSkeleton, cfg: Retarget
     return retarget_ik(src, target, sm, tm, List[Int](), body, cfg)
 
 
+def _height_above_floor(path: List[Vec3]) -> List[Float32]:
+    """Heights of a joint path above the joint's own floor: its 2nd-percentile height."""
+    var ys = List[Float32](capacity=len(path))
+    for p in path:
+        ys.append(p.y)
+    var base = _quantile(ys^, 0.02)
+    var out = List[Float32](capacity=len(path))
+    for p in path:
+        out.append(p.y - base)
+    return out^
+
+
+def _source_contacts(src_joint: List[Vec3], rate: Float32, hip_h: Float32, cfg: RetargetIkConfig) -> List[Bool]:
+    """`contact_phases` of one source joint path: height above the joint's own floor and
+    horizontal speed over +-~17 ms."""
+    var nf = len(src_joint)
+    var ks = max(1, Int(0.017 * rate + 0.5))
+    var dt = 1.0 / max(Float32(1e-3), rate)
+    var hs = _height_above_floor(src_joint)
+    var vs = List[Float32](length=nf, fill=0)
+    for f in range(nf):
+        var a = max(0, f - ks)
+        var b = min(nf - 1, f + ks)
+        var d = src_joint[b] - src_joint[a]
+        vs[f] = Vec3(d.x, 0, d.z).length() / max(Float32(b - a) * dt, Float32(1e-6))
+    var min_len = max(1, Int(cfg.lock_min_duration * rate + 0.5))
+    var gap = max(0, Int(cfg.lock_max_gap * rate + 0.5))
+    return contact_phases(hs, vs, cfg.lock_height * hip_h, cfg.lock_speed * hip_h, cfg.lock_release, min_len, gap)
+
+
+def _sole_min_joint(body: RetargetBody, fi: Int, joint: Int, wp: List[Vec3], wr: List[Quat]) -> Float32:
+    var h: Float32 = 3.0e38
+    for s in body.soles:
+        if s.foot == fi and s.joint == joint:
+            h = min(h, _world_offset(wp, wr, s.joint, s.offset).y)
+    return h
+
+
+def _transfer_pose(target: RetargetSkeleton, src_of: List[Int], align: List[Quat], face: Quat, face_inv: Quat,
+                   sr: List[Quat], sr0: List[Quat], tr0: List[Quat], root0: Vec3, hips_world: Vec3, th: Int,
+                   limits: List[JointLimit], mut local: List[Quat], mut tw_p: List[Vec3], mut tw_r: List[Quat]) -> Tuple[Vec3, Int]:
+    """Rotation transfer of one frame (world delta from rest, re-faced, rest-aligned), the hips
+    put on `hips_world`, neck / head cones applied. Returns (root translation, cone clamps)."""
+    var nt = target.count()
+    tw_r = List[Quat](length=nt, fill=Quat())
+    for j in range(nt):
+        var pj = target.parents[j]
+        var parent_r = tw_r[pj] if pj >= 0 else Quat()
+        var sj = src_of[j]
+        if sj >= 0:
+            var delta = sr[sj].multiply(sr0[sj].conjugate()).normalized()
+            delta = face.multiply(delta).multiply(face_inv).normalized()
+            tw_r[j] = delta.multiply(align[j]).multiply(tr0[j]).normalized()
+        else:
+            tw_r[j] = parent_r.multiply(target.rest_r[j]).normalized()
+    local = List[Quat](length=nt, fill=Quat())
+    for j in range(nt):
+        var pj = target.parents[j]
+        local[j] = tw_r[pj].conjugate().multiply(tw_r[j]).normalized() if pj >= 0 else tw_r[j]
+    var root_t = root0
+    target.world(local, root_t, tw_p, tw_r)
+    root_t = root_t + (hips_world - tw_p[th])
+    target.world(local, root_t, tw_p, tw_r)
+    var clamps = 0
+    for lim in limits:
+        if not lim.hinge:
+            var r = limit_rotation(lim, local[lim.joint], target.rest_r[lim.joint])
+            if r[1] > 1e-3:
+                local[lim.joint] = r[0]
+                clamps += 1
+    if len(limits) > 0:
+        target.world(local, root_t, tw_p, tw_r)
+    return (root_t, clamps)
+
+
+def _toe_roll(goal: Vec3, rq: Quat, toe_off: Vec3, left_local: Vec3, hip: Vec3, reach: Float32) -> Tuple[Vec3, Quat]:
+    """Raises the heel about the locked toes (rotation about the foot's lateral axis through the
+    toe joint) until the ankle is within `reach` of `hip`, at most 60 degrees."""
+    var t = goal + rq.rotate(toe_off)
+    var v = goal - t
+    var ax = rq.rotate(left_local)
+    ax = Vec3(ax.x, 0, ax.z)
+    if ax.length() < 1e-6:
+        return (goal, rq)
+    ax = ax.normalized()
+    var lim = reach * 0.999
+    var hi: Float32 = 60 * _DEG
+    if (t + Quat.from_axis_angle(ax, hi).rotate(v) - hip).length() > lim:
+        var qh = Quat.from_axis_angle(ax, hi)
+        return (t + qh.rotate(v), qh.multiply(rq).normalized())
+    var lo: Float32 = 0
+    for _ in range(18):
+        var mid = (lo + hi) * 0.5
+        if (t + Quat.from_axis_angle(ax, mid).rotate(v) - hip).length() > lim:
+            lo = mid
+        else:
+            hi = mid
+    var q = Quat.from_axis_angle(ax, hi)
+    return (t + q.rotate(v), q.multiply(rq).normalized())
+
+
 def retarget_ik(src: RetargetClip, target: RetargetSkeleton, sm: HumanoidMap, tm: HumanoidMap,
                 extra: List[Int], body: RetargetBody, cfg: RetargetIkConfig) -> RetargetResult:
     """Retargets `src` onto `target` with the given role maps. `extra[target joint]` names a
@@ -698,6 +1150,8 @@ def retarget_ik(src: RetargetClip, target: RetargetSkeleton, sm: HumanoidMap, tm
     for j in range(min(nt, len(extra))):
         if extra[j] >= 0 and extra[j] < src.skeleton.count():
             src_of[j] = extra[j]
+    var role_align = List[Quat](length=ROLE_COUNT, fill=Quat())
+    var role_has = List[Bool](length=ROLE_COUNT, fill=False)
     for r in range(ROLE_COUNT):
         var tj = tm.joint[r]
         var sj = sm.joint[r]
@@ -708,23 +1162,53 @@ def retarget_ik(src: RetargetClip, target: RetargetSkeleton, sm: HumanoidMap, tm
             var ds = _bone_dir(sm, sp0, r)
             var dt = _bone_dir(tm, tp0, r)
             if ds[0] and dt[0]:
-                align[tj] = shortest_arc_quat(dt[1], ds[1])
+                role_align[r] = shortest_arc_quat(dt[1], ds[1])
+                role_has[r] = True
+    if cfg.align_bones:
+        # end roles without a bone of their own (hands, head, toes) take their parent role's
+        # alignment, so an A-pose hand stays in line with its forearm
+        for r in range(ROLE_COUNT):
+            if not role_has[r]:
+                var pr = _role_parent(r)
+                while pr >= 0 and not role_has[pr]:
+                    pr = _role_parent(pr)
+                if pr >= 0 and r != R_HIPS:
+                    role_align[r] = role_align[pr]
+        for r in range(ROLE_COUNT):
+            var tj = tm.joint[r]
+            if tj >= 0 and sm.joint[r] >= 0:
+                align[tj] = role_align[r]
     var face = shortest_arc_quat(Vec3(sm.forward.x, 0, sm.forward.z), Vec3(tm.forward.x, 0, tm.forward.z))
     var face_inv = face.conjugate()
     var sp = List[Vec3]()
     var sr = List[Quat]()
     var feet = [R_L_FOOT, R_R_FOOT]
     var src_feet = List[List[Vec3]]()
+    var src_toes = List[List[Vec3]]()
     var src_hands = List[List[Vec3]]()
     for _ in range(2):
         out.contacts.append(List[Bool](length=nf, fill=False))
         src_feet.append(List[Vec3](length=nf, fill=Vec3(0, 0, 0)))
+        src_toes.append(List[Vec3](length=nf, fill=Vec3(0, 0, 0)))
         src_hands.append(List[Vec3](length=nf, fill=Vec3(0, 0, 0)))
     var src_hips = List[Vec3](length=nf, fill=Vec3(0, 0, 0))
+    # source leg extension per frame: hip joint -> ankle over the rest leg length
+    var src_ext = List[List[Float32]]()
+    for _ in range(2):
+        src_ext.append(List[Float32](length=nf, fill=1))
     var floor_s: Float32 = 3.0e38
     for f in range(nf):
         src.world(f, sp, sr)
         src_hips[f] = sp[sh]
+        for fi in range(2):
+            var base = R_L_UPPER_LEG if fi == 0 else R_R_UPPER_LEG
+            var a = sm.joint[base]
+            var b = sm.joint[base + 1]
+            var c = sm.joint[base + 2]
+            if a >= 0 and b >= 0 and c >= 0:
+                var ll = (sp0[b] - sp0[a]).length() + (sp0[c] - sp0[b]).length()
+                if ll > 1e-6:
+                    src_ext[fi][f] = (sp[c] - sp[a]).length() / ll
         for r in [R_L_FOOT, R_R_FOOT, R_L_TOES, R_R_TOES]:
             if sm.joint[r] >= 0:
                 floor_s = min(floor_s, sp[sm.joint[r]].dot(up))
@@ -732,6 +1216,9 @@ def retarget_ik(src: RetargetClip, target: RetargetSkeleton, sm: HumanoidMap, tm
             var j = sm.joint[feet[fi]]
             if j >= 0:
                 src_feet[fi][f] = sp[j]
+            var tj = sm.joint[R_L_TOES if fi == 0 else R_R_TOES]
+            if tj >= 0:
+                src_toes[fi][f] = sp[tj]
             var hj = sm.joint[R_L_HAND if fi == 0 else R_R_HAND]
             if hj >= 0:
                 src_hands[fi][f] = sp[hj]
@@ -742,17 +1229,55 @@ def retarget_ik(src: RetargetClip, target: RetargetSkeleton, sm: HumanoidMap, tm
     out.tgt_origin = Vec3(tp0[th].x, t_ground, tp0[th].z)
     out.face = face
     var dt_s = 1.0 / max(Float32(1e-3), src.sample_rate)
+    var legs = cfg.foot_ik and tm.has_legs() and sm.has_legs()
+    var locking = cfg.foot_lock and legs
+    # contact phases: foot locking uses hysteresis per joint (ankle, toes); the pivot is the
+    # ankle while it is down, the toes while only they are
+    var pivots = List[List[Int]]()
+    var toe_offs = List[Vec3](length=2, fill=Vec3(0, 0, 0))
+    var lefts = List[Vec3](length=2, fill=Vec3(1, 0, 0))
+    var fwd_t = Vec3(tm.forward.x, 0, tm.forward.z)
+    fwd_t = fwd_t.normalized() if fwd_t.length() > 1e-6 else Vec3(0, 0, 1)
+    var left_w = up.cross(fwd_t).normalized()
     for fi in range(2):
+        pivots.append(List[Int](length=nf, fill=0))
         if sm.joint[feet[fi]] < 0:
             continue
-        var rest_clear = sp0[sm.joint[feet[fi]]].dot(up) - s_ground
-        for f in range(nf):
-            var a = src_feet[fi][max(0, f - 1)]
-            var b = src_feet[fi][min(nf - 1, f + 1)]
-            var span = Float32(min(nf - 1, f + 1) - max(0, f - 1)) * dt_s
-            var v = Vec3(b.x - a.x, 0, b.z - a.z).length() / max(span, Float32(1e-6))
-            var h = src_feet[fi][f].dot(up) - floor_s - rest_clear
-            out.contacts[fi][f] = h < cfg.contact_height * s_hip_h and v < cfg.contact_speed * s_hip_h
+        if locking:
+            var fj = tm.joint[feet[fi]]
+            var toe_t = tm.joint[R_L_TOES if fi == 0 else R_R_TOES]
+            lefts[fi] = tr0[fj].conjugate().rotate(left_w)
+            var ca = _source_contacts(src_feet[fi], src.sample_rate, s_hip_h, cfg)
+            var use_toe = cfg.toe_pivot and toe_t >= 0 and sm.joint[R_L_TOES if fi == 0 else R_R_TOES] >= 0
+            if use_toe:
+                toe_offs[fi] = tr0[fj].conjugate().rotate(tp0[toe_t] - tp0[fj])
+            var ct = _source_contacts(src_toes[fi], src.sample_rate, s_hip_h, cfg) if use_toe else List[Bool](length=nf, fill=False)
+            var u = List[Bool](length=nf, fill=False)
+            for f in range(nf):
+                u[f] = ca[f] or ct[f]
+            _fill_gaps(u, max(0, Int(cfg.lock_max_gap * src.sample_rate + 0.5)))
+            _drop_short(u, max(1, Int(cfg.lock_min_duration * src.sample_rate + 0.5)))
+            # heel-off: once the ankle has risen past a third of the contact height while the
+            # toes are down, the toes carry the foot even though the ankle is still flagged
+            var ha = _height_above_floor(src_feet[fi])
+            var heel_up = cfg.lock_height * s_hip_h * 0.35
+            var last = 0
+            for f in range(nf):
+                out.contacts[fi][f] = u[f]
+                if ct[f] and (not ca[f] or ha[f] > heel_up):
+                    last = 1
+                elif ca[f]:
+                    last = 0
+                pivots[fi][f] = last
+        else:
+            var rest_clear = sp0[sm.joint[feet[fi]]].dot(up) - s_ground
+            for f in range(nf):
+                var a = src_feet[fi][max(0, f - 1)]
+                var b = src_feet[fi][min(nf - 1, f + 1)]
+                var span = Float32(min(nf - 1, f + 1) - max(0, f - 1)) * dt_s
+                var v = Vec3(b.x - a.x, 0, b.z - a.z).length() / max(span, Float32(1e-6))
+                var h = src_feet[fi][f].dot(up) - floor_s - rest_clear
+                out.contacts[fi][f] = h < cfg.contact_height * s_hip_h and v < cfg.contact_speed * s_hip_h
     out.ground_offset = t_ground - floor_s * scale
     var fit = cfg.ground_fit and body.valid
     var floor_t = body.floor if fit else t_ground
@@ -782,13 +1307,29 @@ def retarget_ik(src: RetargetClip, target: RetargetSkeleton, sm: HumanoidMap, tm
                 if out.contacts[fi][k]:
                     tot += 1
             cw[fi][f] = tot / Float32(max(n, 1))
-    # hip drop: pass 0 measures what each frame needs, the last pass applies it max-filtered
-    # then box-filtered over +-100 ms so the hips ease down instead of dipping per frame
-    var passes = 2 if cfg.ground_fit and cfg.foot_ik and tm.has_legs() and sm.has_legs() else 1
+    # passes: [record free goals + foot rotations for the lock plan], [measure the hip drop each
+    # frame needs], final (the drop max-filtered then box-filtered over +-100 ms so the hips
+    # ease down instead of dipping per frame)
+    var first = 1 if locking else 0
+    var measure = cfg.ground_fit and legs
+    var passes = first + (2 if measure else 1)
     var drop_need = List[Float32](length=nf, fill=0)
     var drop_s = List[Float32](length=nf, fill=0)
+    var free_goals = List[List[Vec3]]()
+    var free_rots = List[List[Quat]]()
+    for _ in range(2):
+        free_goals.append(List[Vec3](length=nf, fill=Vec3(0, 0, 0)))
+        free_rots.append(List[Quat](length=nf, fill=Quat()))
+    var plans = List[FootLockPlan]()
+    var local = List[Quat]()
     for pass_ in range(passes):
-        if pass_ + 1 == passes and passes > 1:
+        var last = pass_ + 1 == passes
+        if locking and pass_ == first:
+            var kb = max(1, Int(cfg.lock_blend * src.sample_rate + 0.5))
+            for fi in range(2):
+                plans.append(plan_foot_locks(out.contacts[fi], pivots[fi], free_goals[fi], free_rots[fi], toe_offs[fi],
+                                             lefts[fi], kb, cfg.lock_yaw))
+        if last and measure:
             var kd = max(1, Int(0.1 * src.sample_rate + 0.5))
             var mx = List[Float32](length=nf, fill=0)
             for f in range(nf):
@@ -808,42 +1349,37 @@ def retarget_ik(src: RetargetClip, target: RetargetSkeleton, sm: HumanoidMap, tm
         out.limit_corrections = 0
         for f in range(nf):
             src.world(f, sp, sr)
-            for j in range(nt):
-                var pj = target.parents[j]
-                var parent_r = tw_r[pj] if pj >= 0 else Quat()
-                var sj = src_of[j]
-                if sj >= 0:
-                    var delta = sr[sj].multiply(sr0[sj].conjugate()).normalized()
-                    delta = face.multiply(delta).multiply(face_inv).normalized()
-                    tw_r[j] = delta.multiply(align[j]).multiply(tr0[j]).normalized()
-                else:
-                    tw_r[j] = parent_r.multiply(target.rest_r[j]).normalized()
-            var hips_world = out.map_point(src_hips[f])
-            var local = List[Quat](length=nt, fill=Quat())
-            for j in range(nt):
-                var pj = target.parents[j]
-                local[j] = tw_r[pj].conjugate().multiply(tw_r[j]).normalized() if pj >= 0 else tw_r[j]
-            var root_t = root0
-            target.world(local, root_t, tw_p, tw_r)
-            root_t = root_t + (hips_world - tw_p[th])
-            target.world(local, root_t, tw_p, tw_r)
-            # neck / head cones on the transferred pose
-            for lim in limits:
-                if not lim.hinge:
-                    var r = limit_rotation(lim, local[lim.joint], target.rest_r[lim.joint])
-                    if r[1] > 1e-3:
-                        local[lim.joint] = r[0]
-                        out.limit_corrections += 1
-            if len(limits) > 0:
-                target.world(local, root_t, tw_p, tw_r)
+            var tr = _transfer_pose(target, src_of, align, face, face_inv, sr, sr0, tr0, root0, out.map_point(src_hips[f]),
+                                    th, limits, local, tw_p, tw_r)
+            var root_t = tr[0]
+            out.limit_corrections += tr[1]
             # legs
-            if cfg.foot_ik and tm.has_legs() and sm.has_legs():
+            if legs:
+                if last and measure and drop_s[f] > 1e-6:
+                    root_t = root_t - up * drop_s[f]
+                    target.world(local, root_t, tw_p, tw_r)
+                    out.hip_drop_max = max(out.hip_drop_max, drop_s[f])
                 var goals = List[Vec3](length=2, fill=Vec3(0, 0, 0))
+                var foot_rot = List[Quat](length=2, fill=Quat())
+                var rot_set = List[Bool](length=2, fill=False)
                 for fi in range(2):
                     var base = R_L_UPPER_LEG if fi == 0 else R_R_UPPER_LEG
+                    var fj = tm.joint[base + 2]
                     var goal = out.map_point(src_feet[fi][f])
-                    goal = goal + up * ((tp0[tm.joint[base + 2]].dot(up) - t_ground) - (sp0[sm.joint[base + 2]].dot(up) - s_ground) * scale)
-                    if cfg.pin_contacts:
+                    goal = goal + up * ((tp0[fj].dot(up) - t_ground) - (sp0[sm.joint[base + 2]].dot(up) - s_ground) * scale)
+                    if locking and pass_ < first:
+                        free_goals[fi][f] = goal
+                        free_rots[fi][f] = tw_r[fj]
+                        continue
+                    if locking:
+                        var w = plans[fi].weight[f]
+                        if w > 0:
+                            var rq = Quat.from_axis_angle(up, plans[fi].yaw[f]).multiply(tw_r[fj]).normalized()
+                            var lk = _locked_ankle(plans[fi], f, rq, toe_offs[fi])
+                            goal = Vec3(goal.x + (lk.x - goal.x) * w, goal.y, goal.z + (lk.z - goal.z) * w)
+                            foot_rot[fi] = rq
+                            rot_set[fi] = True
+                    elif cfg.pin_contacts:
                         if out.contacts[fi][f]:
                             if not pinned[fi]:
                                 pin[fi] = goal
@@ -860,17 +1396,34 @@ def retarget_ik(src: RetargetClip, target: RetargetSkeleton, sm: HumanoidMap, tm
                                 goal = Vec3(pin[fi].x + (goal.x - pin[fi].x) * w, goal.y, pin[fi].z + (goal.z - pin[fi].z) * w)
                                 since[fi] += 1
                     if fit:
-                        # the IK keeps the foot's world rotation: sole points move with the ankle;
-                        # soles stay above the floor and are drawn onto it while planted (eased in
+                        # the IK keeps the foot's world rotation (a yaw lock turns it about +Y,
+                        # which leaves heights alone): sole points move with the ankle; soles
+                        # stay above the floor and are drawn onto it while planted (eased in
                         # and out over the contact weight so lift-off does not jump)
-                        var rel = _sole_min(body, fi, tw_p, tw_r) - tw_p[tm.joint[base + 2]].y
+                        var rel = _sole_min(body, fi, tw_p, tw_r) - tw_p[fj].y
                         if rel < 1.0e37:
                             var lo = floor_t - rel
                             goal.y = max(goal.y, lo)
                             goal.y = goal.y + (lo - goal.y) * cw[fi][f]
+                    if locking and rot_set[fi] and plans[fi].pivot[f] == 1:
+                        # toes locked: roll the foot about them when the ankle is out of reach
+                        var a = tm.joint[base]
+                        var b = tm.joint[base + 1]
+                        # roll the heel up until the leg is no straighter than the source's,
+                        # so the knee keeps its flexion through toe-off instead of locking
+                        # straight and snapping when the toes let go
+                        var reach = (tw_p[b] - tw_p[a]).length() + (tw_p[fj] - tw_p[b]).length()
+                        reach = reach * min(Float32(1), max(Float32(0.85), src_ext[fi][f] + 0.01))
+                        if (goal - tw_p[a]).length() > reach * 0.999:
+                            var rr = _toe_roll(goal, foot_rot[fi], toe_offs[fi], lefts[fi], tw_p[a], reach)
+                            var wl = plans[fi].weight[f]
+                            goal = goal + (rr[0] - goal) * wl
+                            foot_rot[fi] = rr[1] if wl >= 1 else foot_rot[fi].slerp(rr[1], wl)
                     goals[fi] = goal
-                if cfg.ground_fit:
-                    # hyperextension guard: lower the hips until both goals are in reach
+                if locking and pass_ < first:
+                    continue
+                if measure and not last:
+                    # hyperextension guard: how far the hips must drop for both goals to be in reach
                     var drop: Float32 = 0
                     for fi in range(2):
                         var base = R_L_UPPER_LEG if fi == 0 else R_R_UPPER_LEG
@@ -888,16 +1441,8 @@ def retarget_ik(src: RetargetClip, target: RetargetSkeleton, sm: HumanoidMap, tm
                         else:
                             need = -rv.y
                         drop = max(drop, need)
-                    drop = min(drop, cfg.max_hip_drop * t_hip_h)
-                    if pass_ + 1 < passes:
-                        drop_need[f] = drop
-                    else:
-                        drop = drop_s[f]
-                    if drop > 1e-6:
-                        root_t = root_t - up * drop
-                        target.world(local, root_t, tw_p, tw_r)
-                        if pass_ + 1 == passes:
-                            out.hip_drop_max = max(out.hip_drop_max, drop)
+                    drop_need[f] = min(drop, cfg.max_hip_drop * t_hip_h)
+                    continue
                 for fi in range(2):
                     var base = R_L_UPPER_LEG if fi == 0 else R_R_UPPER_LEG
                     var knee = _limit_of(limits, tm.joint[base + 1])
@@ -906,6 +1451,11 @@ def retarget_ik(src: RetargetClip, target: RetargetSkeleton, sm: HumanoidMap, tm
                                        _hinge_pole(target, limits[knee], goals[fi], tw_p, tw_r), tw_p, tw_r)
                     else:
                         _two_bone(target, local, root_t, tm.joint[base], tm.joint[base + 1], tm.joint[base + 2], goals[fi], tw_p, tw_r)
+                    if rot_set[fi]:
+                        _set_world(target, local, tm.joint[base + 2], foot_rot[fi], tw_r)
+                        target.world(local, root_t, tw_p, tw_r)
+            elif pass_ < passes - 1:
+                continue
             for lim in limits:
                 if lim.hinge and (lim.joint == tm.joint[R_L_LOWER_LEG] or lim.joint == tm.joint[R_R_LOWER_LEG]):
                     if _hinge_fix(target, local, root_t, lim, cfg.hinge_twist_max, tw_p, tw_r) > 1e-3:
@@ -944,12 +1494,14 @@ def retarget_ik(src: RetargetClip, target: RetargetSkeleton, sm: HumanoidMap, tm
                             if elbow >= 0:
                                 _ = _hinge_fix(target, local, root_t, limits[elbow], cfg.hinge_twist_max, tw_p, tw_r)
                             _ = _push_arm(target, local, root_t, a, b, c, ru, rf, body, cfg.collision_iterations, tw_p, tw_r)
-            if pass_ + 1 < passes:
+            if not last:
                 continue
             if pushed:
                 out.collision_frames += 1
-            out.clip.rotations.append(local^)
+            out.clip.rotations.append(local.copy())
             out.clip.root.append(root_t)
+    if locking:
+        out.lock_phases = plans[0].phases + plans[1].phases
     return out^
 
 
@@ -972,6 +1524,17 @@ struct RetargetReport(Copyable, ImplicitlyCopyable, Movable, Writable):
     var jerk_ratio: Float32         # jerk / (scaled source jerk)
     var direction_error_mean: Float32  # degrees, limb root -> effector vs the source
     var direction_error_max: Float32
+    var knee_jump_max: Float32      # degrees, largest knee-angle change in one frame
+    var knee_jump_source: Float32   # the same on the source
+    var skate_floor: Float32        # `skate` with each joint's height taken above its own standing
+                                    # height (2nd percentile over the clip) instead of its rest
+                                    # height, on both sides (a rig whose feet float at rest or
+                                    # stand pitched is measured the same way as the source)
+    var skate_floor_source: Float32
+    var planted_slide: Float32      # m/s, over the result's contact frames: the fastest of the
+                                    # foot's joints that are down (within H of their standing
+                                    # height), i.e. how fast the planted part of the foot moves
+    var planted_slide_source: Float32  # the same on the source over the same frames, scaled
 
     def write_to[W: Writer](self, mut writer: W):
         writer.write("frames=", self.frames, " skate=", self.skate, " m/s (source ", self.skate_source,
@@ -980,7 +1543,10 @@ struct RetargetReport(Copyable, ImplicitlyCopyable, Movable, Writable):
                      " arm_pen_max=", self.arm_penetration_max, " arm_pen_frames=", self.arm_penetration_frames,
                      " limit_viol=", self.limit_violations, " (max ", self.limit_violation_max,
                      " deg) jerk=", self.jerk, " jerk_ratio=", self.jerk_ratio,
-                     " dir_err=", self.direction_error_mean, "/", self.direction_error_max, " deg")
+                     " dir_err=", self.direction_error_mean, "/", self.direction_error_max, " deg",
+                     " knee_jump=", self.knee_jump_max, " (source ", self.knee_jump_source, ") deg/frame",
+                     " skate_floor=", self.skate_floor, " (source ", self.skate_floor_source, ")",
+                     " planted_slide=", self.planted_slide, " (source ", self.planted_slide_source, ")")
 
 
 def _gmd_weight(h: Float32, H: Float32) -> Float32:
@@ -1005,6 +1571,29 @@ def _skate(heights: List[List[Float32]], pos: List[List[Vec3]], H: Float32, rate
     return tot / Float32(max(n, 1))
 
 
+def _planted_slide(pos: List[List[Vec3]], heights: List[List[Float32]], H: Float32, contacts: List[List[Bool]],
+                   rate: Float32) -> Float32:
+    """Mean over contact frames of the fastest horizontal speed among the foot's joints that are
+    down (height above their own floor below H); pos / heights = [L ankle, L toes, R ankle,
+    R toes] (empty toes paths are skipped)."""
+    var tot: Float32 = 0
+    var n = 0
+    for fi in range(min(2, len(contacts))):
+        for f in range(1, len(contacts[fi])):
+            if not (contacts[fi][f] and contacts[fi][f - 1]):
+                continue
+            var worst: Float32 = -1
+            for k in [fi * 2, fi * 2 + 1]:
+                if f >= len(pos[k]) or heights[k][f] >= H:
+                    continue
+                var d = pos[k][f] - pos[k][f - 1]
+                worst = max(worst, Vec3(d.x, 0, d.z).length() * rate)
+            if worst >= 0:
+                tot += worst
+                n += 1
+    return tot / Float32(max(n, 1))
+
+
 def _jerk(pos: List[List[Vec3]], rate: Float32) -> Float32:
     var tot: Float32 = 0
     var n = 0
@@ -1014,6 +1603,19 @@ def _jerk(pos: List[List[Vec3]], rate: Float32) -> Float32:
             tot += j.length() * rate * rate * rate
             n += 1
     return tot / Float32(max(n, 1))
+
+
+def _knee_angle(m: HumanoidMap, p: List[Vec3], base: Int) -> Float32:
+    var a = m.joint[base]
+    var b = m.joint[base + 1]
+    var c = m.joint[base + 2]
+    if a < 0 or b < 0 or c < 0:
+        return 0
+    var u = p[b] - p[a]
+    var v = p[c] - p[b]
+    if u.length() < 1e-6 or v.length() < 1e-6:
+        return 0
+    return det_acos(max(Float32(-1), min(Float32(1), u.normalized().dot(v.normalized())))) / _DEG
 
 
 def retarget_report(src: RetargetClip, res: RetargetResult, body: RetargetBody = RetargetBody(),
@@ -1082,9 +1684,22 @@ def retarget_report(src: RetargetClip, res: RetargetResult, body: RetargetBody =
     var dir_max: Float32 = 0
     var tp = List[Vec3]()
     var tr = List[Quat]()
+    var knee_t = List[Float32](length=2, fill=0)
+    var knee_s = List[Float32](length=2, fill=0)
+    var kj_t: Float32 = 0
+    var kj_s: Float32 = 0
     for f in range(nf):
         src.world(f, sp, sr)
         res.clip.world(f, tp, tr)
+        for k in range(2):
+            var base = R_L_UPPER_LEG if k == 0 else R_R_UPPER_LEG
+            var at = _knee_angle(tm, tp, base)
+            var as_ = _knee_angle(sm, sp, base)
+            if f > 0:
+                kj_t = max(kj_t, abs(at - knee_t[k]))
+                kj_s = max(kj_s, abs(as_ - knee_s[k]))
+            knee_t[k] = at
+            knee_s[k] = as_
         for k in range(4):
             var tj = tm.joint[foot_roles[k]]
             var sj = sm.joint[foot_roles[k]]
@@ -1158,8 +1773,18 @@ def retarget_report(src: RetargetClip, res: RetargetResult, body: RetargetBody =
     var H_s = skate_height * s_hip_h
     var skate_t = _skate(t_fh, t_fp, H_t, rate)
     var skate_s = _skate(s_fh, s_fp, H_s, rate) * res.scale_h
+    var t_fh2 = List[List[Float32]]()
+    for k in range(len(t_fp)):
+        t_fh2.append(_height_above_floor(t_fp[k]))
+    var s_fh2 = List[List[Float32]]()
+    for k in range(len(s_fp)):
+        s_fh2.append(_height_above_floor(s_fp[k]))
+    var skate_t2 = _skate(t_fh2, t_fp, H_t, rate)
+    var ps = _planted_slide(t_fp, t_fh2, H_t, res.contacts, rate)
+    var ps_s = _planted_slide(s_fp, s_fh2, H_s, res.contacts, rate) * res.scale_h
+    var skate_s2 = _skate(s_fh2, s_fp, H_s, rate) * res.scale_h
     var jt = _jerk(t_eff, rate)
     var js = _jerk(s_eff, rate) * res.scale
     return RetargetReport(nf, skate_t, skate_s, pen_max, pen_frames, float_sum / Float32(max(float_n, 1)), float_max,
                           arm_max, arm_frames, viol, viol_max, jt, jt / max(js, Float32(1e-6)),
-                          dir_sum / Float32(max(dir_n, 1)), dir_max)
+                          dir_sum / Float32(max(dir_n, 1)), dir_max, kj_t, kj_s, skate_t2, skate_s2, ps, ps_s)
