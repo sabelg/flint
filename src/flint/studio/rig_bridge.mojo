@@ -14,6 +14,7 @@ from flint.assets.model import NativeAnimation, NativeMesh, NativeModel
 from flint.core.math import Quat, Vec3
 from flint.ml.make_it_animatable import MakeItAnimatable
 from flint.ml.make_it_animatable import retarget_clip as _mia_retarget_clip
+from flint.ml.make_it_animatable import RetargetClipOptions, RetargetClipOutput, retarget_clip_with
 from flint.ml.make_it_animatable import rig_native_model as _mia_rig_native_model
 from flint.ml.motionbricks import MbClip, load_bvh
 from flint.ml.unirig import UrGenConfig
@@ -97,6 +98,13 @@ def bridge_load_bvh(path: String) raises -> MbClip:
 def bridge_retarget(clip: MbClip, model: NativeModel, name: String) raises -> NativeAnimation:
     """`make_it_animatable.retarget_clip`: a SOMA / Mixamo clip onto a `mixamorig:` rig."""
     return _mia_retarget_clip(clip, model, name)
+
+
+def bridge_retarget_full(clip: MbClip, model: NativeModel, name: String) raises -> RetargetClipOutput:
+    """`make_it_animatable.retarget_clip_with` with default options: a SOMA / Mixamo clip onto a
+    `mixamorig:` rig or any other humanoid (UniRig, Mixamo without prefix, UE mannequin, Rigify,
+    VRM), with the IK report and the rig's role map."""
+    return retarget_clip_with(clip, model, RetargetClipOptions(name))
 
 
 # ------------------------------------------------------------------ skinning

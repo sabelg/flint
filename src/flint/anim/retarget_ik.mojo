@@ -34,7 +34,7 @@ from flint.anim.retarget import (
     R_HIPS, R_SPINE, R_CHEST, R_NECK, R_HEAD,
     R_L_UPPER_ARM, R_L_LOWER_ARM, R_L_HAND, R_R_UPPER_ARM, R_R_LOWER_ARM, R_R_HAND,
     R_L_UPPER_LEG, R_L_LOWER_LEG, R_L_FOOT, R_L_TOES, R_R_UPPER_LEG, R_R_LOWER_LEG, R_R_FOOT, R_R_TOES,
-    ROLE_COUNT,
+    ROLE_COUNT, style_name, facing_yaw,
 )
 
 comptime _DEG: Float32 = 0.017453292
@@ -1150,6 +1150,8 @@ def retarget_ik(src: RetargetClip, target: RetargetSkeleton, sm: HumanoidMap, tm
     for j in range(min(nt, len(extra))):
         if extra[j] >= 0 and extra[j] < src.skeleton.count():
             src_of[j] = extra[j]
+    var face = facing_yaw(sm.forward, tm.forward)
+    var face_inv = face.conjugate()
     var role_align = List[Quat](length=ROLE_COUNT, fill=Quat())
     var role_has = List[Bool](length=ROLE_COUNT, fill=False)
     for r in range(ROLE_COUNT):
@@ -1162,7 +1164,9 @@ def retarget_ik(src: RetargetClip, target: RetargetSkeleton, sm: HumanoidMap, tm
             var ds = _bone_dir(sm, sp0, r)
             var dt = _bone_dir(tm, tp0, r)
             if ds[0] and dt[0]:
-                role_align[r] = shortest_arc_quat(dt[1], ds[1])
+                # onto the re-faced source bone: a target facing elsewhere (VRM 0.x faces -Z)
+                # gets its turn from `face`, not from the alignment
+                role_align[r] = shortest_arc_quat(dt[1], face.rotate(ds[1]))
                 role_has[r] = True
     if cfg.align_bones:
         # end roles without a bone of their own (hands, head, toes) take their parent role's
@@ -1178,8 +1182,6 @@ def retarget_ik(src: RetargetClip, target: RetargetSkeleton, sm: HumanoidMap, tm
             var tj = tm.joint[r]
             if tj >= 0 and sm.joint[r] >= 0:
                 align[tj] = role_align[r]
-    var face = shortest_arc_quat(Vec3(sm.forward.x, 0, sm.forward.z), Vec3(tm.forward.x, 0, tm.forward.z))
-    var face_inv = face.conjugate()
     var sp = List[Vec3]()
     var sr = List[Quat]()
     var feet = [R_L_FOOT, R_R_FOOT]
@@ -1535,6 +1537,10 @@ struct RetargetReport(Copyable, ImplicitlyCopyable, Movable, Writable):
                                     # foot's joints that are down (within H of their standing
                                     # height), i.e. how fast the planted part of the foot moves
     var planted_slide_source: Float32  # the same on the source over the same frames, scaled
+    var map_style: Int              # target naming style (flint.anim.retarget STYLE_*)
+    var roles_mapped: Int           # target roles found (of ROLE_COUNT)
+    var roles_by_name: Int          # ... settled by the style table or name tokens
+    var roles_by_topology: Int      # ... settled by hierarchy / rest geometry
 
     def write_to[W: Writer](self, mut writer: W):
         writer.write("frames=", self.frames, " skate=", self.skate, " m/s (source ", self.skate_source,
@@ -1546,7 +1552,9 @@ struct RetargetReport(Copyable, ImplicitlyCopyable, Movable, Writable):
                      " dir_err=", self.direction_error_mean, "/", self.direction_error_max, " deg",
                      " knee_jump=", self.knee_jump_max, " (source ", self.knee_jump_source, ") deg/frame",
                      " skate_floor=", self.skate_floor, " (source ", self.skate_floor_source, ")",
-                     " planted_slide=", self.planted_slide, " (source ", self.planted_slide_source, ")")
+                     " planted_slide=", self.planted_slide, " (source ", self.planted_slide_source, ")",
+                     " map=", style_name(self.map_style), " ", self.roles_mapped, "/", ROLE_COUNT, " (names ",
+                     self.roles_by_name, ", topology ", self.roles_by_topology, ")")
 
 
 def _gmd_weight(h: Float32, H: Float32) -> Float32:
@@ -1787,4 +1795,5 @@ def retarget_report(src: RetargetClip, res: RetargetResult, body: RetargetBody =
     var js = _jerk(s_eff, rate) * res.scale
     return RetargetReport(nf, skate_t, skate_s, pen_max, pen_frames, float_sum / Float32(max(float_n, 1)), float_max,
                           arm_max, arm_frames, viol, viol_max, jt, jt / max(js, Float32(1e-6)),
-                          dir_sum / Float32(max(dir_n, 1)), dir_max, kj_t, kj_s, skate_t2, skate_s2, ps, ps_s)
+                          dir_sum / Float32(max(dir_n, 1)), dir_max, kj_t, kj_s, skate_t2, skate_s2, ps, ps_s,
+                          tm.style, tm.mapped(), tm.from_names, tm.from_topology)

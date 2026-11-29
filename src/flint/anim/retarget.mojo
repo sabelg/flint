@@ -10,7 +10,11 @@ Maps motion between humanoid skeletons with different proportions, joint counts 
      legs + spine, legs = the two lowest-reaching branches, chest = the spine joint where the
      arms branch off, knees / elbows by path length, ankles where the leg chain stops going
      down, hands where the arm chain fans into fingers, left = up x forward with forward from the
-     toes.
+     toes. Then the skeleton's naming style is recognised (`humanoid_name_style`: Mixamo with or
+     without a namespace, UE mannequin, Rigify `DEF-`, VRM `J_Bip_`, VRM humanoid, SOMA, UniRig
+     `bone_N`) and its exact name table (`style_candidates`, with per-family fallbacks) overrides
+     the roles it covers; each role records how it was found (`role_map_json`). Facing is a
+     pure yaw (`facing_yaw`), so rigs facing -Z (VRM 0.x) map without flipping.
   2. Motion transfer (`retarget`): for each mapped role the source's world-space rotation delta
      from its rest pose is applied to the target's rest, after a per-bone rest alignment (the
      shortest arc that turns the target's rest bone direction onto the source's), so A-pose and
@@ -25,7 +29,7 @@ Maps motion between humanoid skeletons with different proportions, joint counts 
 `foot_contact_error` measures what matters for retargeting quality: how far each target foot
 drifts during the source's contact phases, and its height error against the scaled source.
 """
-from std.math import abs, max, min, sqrt
+from std.math import abs, max, min, sqrt, atan2
 from flint.core.math import Quat, Vec3
 from flint.core.ik import shortest_arc_quat
 from flint.assets.model import NativeAnimation, NativeChannel, NativeModel
@@ -358,21 +362,289 @@ def _name_role(name: String) -> Int:
     return -1
 
 
+def facing_yaw(src_forward: Vec3, tgt_forward: Vec3) -> Quat:
+    """The rotation about +Y turning the source's horizontal facing onto the target's (a pure
+    yaw even for opposite facings, where a shortest arc's axis is arbitrary)."""
+    var a = Vec3(src_forward.x, 0, src_forward.z)
+    var b = Vec3(tgt_forward.x, 0, tgt_forward.z)
+    if a.length() < 1e-6 or b.length() < 1e-6:
+        return Quat()
+    var ang = atan2(a.z * b.x - a.x * b.z, a.x * b.x + a.z * b.z)
+    return Quat.from_axis_angle(Vec3(0, 1, 0), ang)
+
+
+# ------------------------------------------------------------------------------- naming styles
+
+comptime MAP_NONE: Int = 0
+comptime MAP_TABLE: Int = 1     # exact name from the rig style's table (with fallbacks)
+comptime MAP_TOKENS: Int = 2    # name tokens (thigh / shin / UpLeg / forearm ...)
+comptime MAP_TOPOLOGY: Int = 3  # hierarchy and rest geometry
+
+comptime STYLE_GENERIC: Int = 0
+comptime STYLE_MIXAMO: Int = 1        # Hips / LeftUpLeg / LeftForeArm, no prefix
+comptime STYLE_MIXAMORIG: Int = 2     # the same with a `mixamorig:` (or other `ns:`) prefix
+comptime STYLE_UE: Int = 3            # UE mannequin: pelvis / thigh_l / calf_l / ball_l
+comptime STYLE_RIGIFY: Int = 4        # Rigify deform bones: DEF-spine / DEF-thigh.L / DEF-shin.L
+comptime STYLE_VRM: Int = 5           # VRoid / VRM 0.x: J_Bip_C_Hips / J_Bip_L_UpperLeg
+comptime STYLE_VRM_HUMANOID: Int = 6  # VRM humanoid bone names: hips / leftUpperLeg / leftToes
+comptime STYLE_SOMA: Int = 7          # SOMA / MotionBricks: LeftLeg = thigh, LeftShin
+comptime STYLE_UNIRIG: Int = 8        # UniRig `bone_N` (topology only)
+comptime STYLE_COUNT: Int = 9
+
+
+def style_name(style: Int) -> String:
+    var names = ["generic", "mixamo", "mixamorig", "ue_mannequin", "rigify", "vrm", "vrm_humanoid", "soma", "unirig"]
+    return names[style] if style >= 0 and style < STYLE_COUNT else String("generic")
+
+
+def map_method_name(method: Int) -> String:
+    var names = ["none", "table", "tokens", "topology"]
+    return names[method] if method >= 0 and method < 4 else String("none")
+
+
+def _lower(s: String) -> String:
+    var out = String()
+    for i in range(s.byte_length()):
+        var c = Int(s.as_bytes()[i])
+        out += chr(c + 32) if c >= 65 and c <= 90 else chr(c)
+    return out
+
+
+def table_name(name: String) -> String:
+    """The name as the style tables spell it: lower case, namespace (`mixamorig:`, `Armature|`)
+    stripped."""
+    var cut = 0
+    for i in range(name.byte_length()):
+        var c = Int(name.as_bytes()[i])
+        if c == 58 or c == 124:  # ':' '|'
+            cut = i + 1
+    return _lower(String(name[byte=cut:]))
+
+
+def _side_names(var l: List[String], side: Int) -> List[String]:
+    """Expands `{s}` (l / r), `{S}` (L / R in lower case: same) and `{side}` (left / right)."""
+    var out = List[String]()
+    for n in l:
+        var t = n.replace("{side}", "left" if side == 1 else "right")
+        t = t.replace("{s}", "l" if side == 1 else "r")
+        out.append(t)
+    return out^
+
+
+def style_candidates(style: Int, role: Int) -> List[String]:
+    """Table names (see `table_name`) for `role` in `style`, best first (later entries are
+    fallbacks for variants of the same rig family, e.g. UE5's spine_05 before UE4's spine_03)."""
+    var side = 0
+    var r = role
+    if role >= R_L_SHOULDER and role <= R_L_HAND or role >= R_L_UPPER_LEG and role <= R_L_TOES:
+        side = 1
+    elif role >= R_R_SHOULDER and role <= R_R_HAND or role >= R_R_UPPER_LEG and role <= R_R_TOES:
+        side = -1
+    # side-free role (left numbering)
+    if role >= R_R_SHOULDER and role <= R_R_HAND:
+        r = role - 4
+    elif role >= R_R_UPPER_LEG:
+        r = role - 4
+    var l = List[String]()
+    if style == STYLE_MIXAMO or style == STYLE_MIXAMORIG:
+        var t = ["hips", "spine", "spine2", "neck", "head", "{side}shoulder", "{side}arm", "{side}forearm", "{side}hand",
+                 "", "", "", "", "{side}upleg", "{side}leg", "{side}foot", "{side}toebase"]
+        l.append(t[r])
+        if r == R_CHEST:
+            l.append("spine1")
+        if r == R_L_TOES:
+            l.append("{side}toe")
+    elif style == STYLE_UE:
+        var t = ["pelvis", "spine_01", "spine_05", "neck_01", "head", "clavicle_{s}", "upperarm_{s}", "lowerarm_{s}", "hand_{s}",
+                 "", "", "", "", "thigh_{s}", "calf_{s}", "foot_{s}", "ball_{s}"]
+        l.append(t[r])
+        if r == R_CHEST:
+            l.append("spine_03")
+            l.append("spine_02")
+    elif style == STYLE_RIGIFY:
+        var t = ["def-spine", "def-spine.001", "def-spine.003", "def-spine.004", "def-spine.006", "def-shoulder.{s}",
+                 "def-upper_arm.{s}", "def-forearm.{s}", "def-hand.{s}", "", "", "", "", "def-thigh.{s}", "def-shin.{s}",
+                 "def-foot.{s}", "def-toe.{s}"]
+        l.append(t[r])
+        if r == R_HEAD:
+            l.append("def-spine.005")
+        if r == R_CHEST:
+            l.append("def-spine.002")
+    elif style == STYLE_VRM:
+        var t = ["j_bip_c_hips", "j_bip_c_spine", "j_bip_c_upperchest", "j_bip_c_neck", "j_bip_c_head", "j_bip_{s}_shoulder",
+                 "j_bip_{s}_upperarm", "j_bip_{s}_lowerarm", "j_bip_{s}_hand", "", "", "", "", "j_bip_{s}_upperleg",
+                 "j_bip_{s}_lowerleg", "j_bip_{s}_foot", "j_bip_{s}_toebase"]
+        l.append(t[r])
+        if r == R_CHEST:
+            l.append("j_bip_c_chest")
+    elif style == STYLE_VRM_HUMANOID:
+        var t = ["hips", "spine", "upperchest", "neck", "head", "{side}shoulder", "{side}upperarm", "{side}lowerarm",
+                 "{side}hand", "", "", "", "", "{side}upperleg", "{side}lowerleg", "{side}foot", "{side}toes"]
+        l.append(t[r])
+        if r == R_CHEST:
+            l.append("chest")
+    elif style == STYLE_SOMA:
+        var t = ["hips", "spine1", "chest", "neck1", "head", "{side}shoulder", "{side}arm", "{side}forearm", "{side}hand",
+                 "", "", "", "", "{side}leg", "{side}shin", "{side}foot", "{side}toebase"]
+        l.append(t[r])
+        if r == R_L_TOES:
+            l.append("{side}toe")
+    return _side_names(l^, side)
+
+
+def _style_signature(style: Int) -> List[String]:
+    """Names (table spelling) that identify a style; the style whose signature matches most wins."""
+    if style == STYLE_MIXAMO or style == STYLE_MIXAMORIG:
+        return ["hips", "leftupleg", "rightupleg", "leftforearm", "rightforearm", "lefttoebase", "spine1", "leftarm"]
+    if style == STYLE_UE:
+        return ["pelvis", "thigh_l", "thigh_r", "calf_l", "calf_r", "upperarm_l", "lowerarm_l", "ball_l"]
+    if style == STYLE_RIGIFY:
+        return ["def-spine", "def-thigh.l", "def-thigh.r", "def-shin.l", "def-shin.r", "def-upper_arm.l", "def-forearm.l", "def-foot.l"]
+    if style == STYLE_VRM:
+        return ["j_bip_c_hips", "j_bip_l_upperleg", "j_bip_r_upperleg", "j_bip_l_lowerleg", "j_bip_r_lowerleg", "j_bip_l_upperarm",
+                "j_bip_l_lowerarm", "j_bip_l_foot"]
+    if style == STYLE_VRM_HUMANOID:
+        return ["hips", "leftupperleg", "rightupperleg", "leftlowerleg", "rightlowerleg", "leftupperarm", "leftlowerarm", "lefttoes"]
+    if style == STYLE_SOMA:
+        return ["hips", "leftleg", "rightleg", "leftshin", "rightshin", "leftforearm", "chest", "neck1"]
+    return List[String]()
+
+
+def humanoid_name_style(names: List[String]) -> Int:
+    """The naming style of a skeleton (STYLE_*): the style whose signature names match most
+    (at least 5 of 8); `bone_N` names are UniRig's, anything else is generic."""
+    var low = List[String]()
+    var prefixed = 0
+    var numbered = 0
+    for n in names:
+        low.append(table_name(n))
+        if n.find(":") >= 0:
+            prefixed += 1
+        if n.startswith("bone_"):
+            numbered += 1
+    var best = STYLE_GENERIC
+    var best_hits = 4
+    for st in range(1, STYLE_COUNT):
+        if st == STYLE_MIXAMORIG:
+            continue
+        var hits = 0
+        for want in _style_signature(st):
+            for x in low:
+                if x == want:
+                    hits += 1
+                    break
+        # SOMA and Mixamo share most names; "Shin" decides
+        if hits > best_hits:
+            best_hits = hits
+            best = st
+    if best == STYLE_MIXAMO:
+        for x in low:
+            if x == "leftshin" or x == "rightshin":
+                best = STYLE_SOMA
+        if prefixed * 2 > len(names):
+            best = STYLE_MIXAMORIG
+    if best == STYLE_GENERIC and numbered * 2 > len(names):
+        best = STYLE_UNIRIG
+    return best
+
+
+def _apply_name_table(mut m: HumanoidMap, s: RetargetSkeleton):
+    """Overrides roles with exact names from the skeleton's style table; roles the table leaves
+    open keep the token / topology answer unless the table gave that joint another role."""
+    var style = humanoid_name_style(s.names)
+    m.style = style
+    var low = List[String]()
+    for n in s.names:
+        low.append(table_name(n))
+    var tab = List[Int](length=ROLE_COUNT, fill=-1)
+    var any = False
+    for r in range(ROLE_COUNT):
+        for want in style_candidates(style, r):
+            if want.byte_length() == 0:
+                continue
+            for j in range(len(low)):
+                if low[j] == want:
+                    tab[r] = j
+                    break
+            if tab[r] >= 0:
+                any = True
+                break
+    if not any:
+        return
+    var claimed = List[Bool](length=s.count(), fill=False)
+    for r in range(ROLE_COUNT):
+        if tab[r] >= 0:
+            claimed[tab[r]] = True
+    for r in range(ROLE_COUNT):
+        if tab[r] >= 0:
+            m.joint[r] = tab[r]
+            m.method[r] = MAP_TABLE
+        elif m.joint[r] >= 0 and claimed[m.joint[r]]:
+            m.joint[r] = -1
+            m.method[r] = MAP_NONE
+
+
+def role_map_json(m: HumanoidMap, s: RetargetSkeleton) -> String:
+    """`{"style":..,"mapped":n,"roles":{"Hips":{"joint":"pelvis","by":"table"},...}}`."""
+    var out = (String('{"style":"') + style_name(m.style) + '","mapped":' + String(m.mapped()) + ',"from_names":'
+               + String(m.from_names) + ',"from_topology":' + String(m.from_topology) + ',"roles":{')
+    for r in range(ROLE_COUNT):
+        if r > 0:
+            out += ","
+        out += '"' + role_name(r) + '":'
+        var j = m.joint[r]
+        if j < 0 or j >= s.count():
+            out += "null"
+        else:
+            out += '{"joint":"' + _json_escape(s.names[j]) + '","by":"' + map_method_name(m.method[r]) + '"}'
+    out += "}}"
+    return out^
+
+
+def _json_escape(s: String) -> String:
+    var out = String()
+    for i in range(s.byte_length()):
+        var c = Int(s.as_bytes()[i])
+        if c == 34 or c == 92:
+            out += "\\" + chr(c)
+        elif c < 32:
+            out += " "
+        else:
+            out += chr(c)
+    return out^
+
+
 # ------------------------------------------------------------------------------- role detection
 
 struct HumanoidMap(Copyable, Movable, Writable):
     var joint: List[Int]   # per role: joint index or -1
-    var from_names: Int    # roles settled by name
+    var method: List[Int]  # per role: MAP_NONE / MAP_TABLE / MAP_TOKENS / MAP_TOPOLOGY
+    var style: Int         # naming style (STYLE_*) the names were read as
+    var from_names: Int    # roles settled by name (table or tokens)
     var from_topology: Int # roles settled by topology/geometry
     var forward: Vec3
     var up: Vec3
 
     def __init__(out self):
         self.joint = List[Int](length=ROLE_COUNT, fill=-1)
+        self.method = List[Int](length=ROLE_COUNT, fill=MAP_NONE)
+        self.style = STYLE_GENERIC
         self.from_names = 0
         self.from_topology = 0
         self.forward = Vec3(0, 0, 1)
         self.up = Vec3(0, 1, 0)
+
+    def recount(mut self):
+        """Recomputes `from_names` / `from_topology` from `method`."""
+        self.from_names = 0
+        self.from_topology = 0
+        for r in range(ROLE_COUNT):
+            if self.joint[r] < 0:
+                self.method[r] = MAP_NONE
+            elif self.method[r] == MAP_TABLE or self.method[r] == MAP_TOKENS:
+                self.from_names += 1
+            elif self.method[r] == MAP_TOPOLOGY:
+                self.from_topology += 1
 
     def mapped(self) -> Int:
         var n = 0
@@ -385,7 +657,8 @@ struct HumanoidMap(Copyable, Movable, Writable):
         return self.joint[R_L_UPPER_LEG] >= 0 and self.joint[R_L_LOWER_LEG] >= 0 and self.joint[R_L_FOOT] >= 0 and self.joint[R_R_UPPER_LEG] >= 0 and self.joint[R_R_LOWER_LEG] >= 0 and self.joint[R_R_FOOT] >= 0
 
     def write_to[W: Writer](self, mut writer: W):
-        writer.write("roles=", self.mapped(), "/", ROLE_COUNT, " (names ", self.from_names, ", topology ", self.from_topology, ")")
+        writer.write("roles=", self.mapped(), "/", ROLE_COUNT, " (names ", self.from_names, ", topology ", self.from_topology,
+                     ", style ", style_name(self.style), ")")
 
 
 def _children(s: RetargetSkeleton) -> List[List[Int]]:
@@ -477,6 +750,7 @@ def detect_humanoid_roles(s: RetargetSkeleton) -> HumanoidMap:
     if hips < 0:
         hips = 0
     m.joint[R_HIPS] = hips
+    m.method[R_HIPS] = MAP_TOPOLOGY
     var hip_h = p[hips].dot(up)
     # branches of the hips: legs are the two that reach lowest, spine the highest
     var branches = ch[hips].copy()
@@ -564,9 +838,11 @@ def detect_humanoid_roles(s: RetargetSkeleton) -> HumanoidMap:
                     nxt = c
             cur = nxt
         m.joint[R_SPINE] = spine_joints[0]
+        m.method[R_SPINE] = MAP_TOPOLOGY
         m.from_topology += 1
         if chest >= 0:
             m.joint[R_CHEST] = chest
+            m.method[R_CHEST] = MAP_TOPOLOGY
             m.from_topology += 1
             # neck/head: the branch going up; arms: the two most lateral
             var arm_br = List[Int]()
@@ -596,6 +872,8 @@ def detect_humanoid_roles(s: RetargetSkeleton) -> HumanoidMap:
                 if head == nc[0] and len(nc) > 1:
                     head = nc[1]
                 m.joint[R_HEAD] = head
+                m.method[R_NECK] = MAP_TOPOLOGY
+                m.method[R_HEAD] = MAP_TOPOLOGY
                 m.from_topology += 2
             # keep the two arms most opposite along left_axis
             for c in arm_br:
@@ -610,6 +888,8 @@ def detect_humanoid_roles(s: RetargetSkeleton) -> HumanoidMap:
                 var base = R_L_SHOULDER if side == 1 else R_R_SHOULDER
                 if m.joint[base + 1] < 0:
                     _assign_arm(m, ac, p, ch, name_roles, base)
+    _apply_name_table(m, s)
+    m.recount()
     return m^
 
 
@@ -690,6 +970,8 @@ def _assign_leg(mut m: HumanoidMap, lc: List[Int], p: List[Vec3], up: Vec3, name
     m.joint[base + 1] = shin
     m.joint[base + 2] = foot
     m.joint[base + 3] = toe
+    for k in range(4):
+        m.method[base + k] = MAP_TOKENS if named > 0 else MAP_TOPOLOGY
 
 
 def _assign_arm(mut m: HumanoidMap, ac: List[Int], p: List[Vec3], ch: List[List[Int]], name_roles: List[Int], base: Int):
@@ -707,6 +989,7 @@ def _assign_arm(mut m: HumanoidMap, ac: List[Int], p: List[Vec3], ch: List[List[
             la = j
         elif nr == 8 and hand < 0:
             hand = j
+    var by = MAP_TOKENS
     if ua >= 0 and la >= 0 and hand >= 0:
         m.from_names += 3 + (1 if sh >= 0 else 0)
     else:
@@ -740,10 +1023,13 @@ def _assign_arm(mut m: HumanoidMap, ac: List[Int], p: List[Vec3], ch: List[List[
         la = ac[best]
         hand = ac[h]
         m.from_topology += 3 + (1 if sh >= 0 else 0)
+        by = MAP_TOPOLOGY
     m.joint[base] = sh
     m.joint[base + 1] = ua
     m.joint[base + 2] = la
     m.joint[base + 3] = hand
+    for k in range(4):
+        m.method[base + k] = by
 
 
 # ------------------------------------------------------------------------------- retarget
@@ -861,6 +1147,9 @@ def retarget(src: RetargetClip, target: RetargetSkeleton, cfg: RetargetConfig) -
     out.scale = scale
     out.scale_h = scale
     # target joint -> source joint, and per-role rest alignment (target rest dir -> source rest dir)
+    # facing alignment: rotate source world deltas into the target's facing frame
+    var face = facing_yaw(sm.forward, tm.forward)
+    var face_inv = face.conjugate()
     var src_of = List[Int](length=nt, fill=-1)
     var align = List[Quat](length=nt, fill=Quat())
     for r in range(ROLE_COUNT):
@@ -872,10 +1161,7 @@ def retarget(src: RetargetClip, target: RetargetSkeleton, cfg: RetargetConfig) -
         var ds = _bone_dir(sm, sp0, r)
         var dt = _bone_dir(tm, tp0, r)
         if ds[0] and dt[0] and r != R_HIPS:
-            align[tj] = shortest_arc_quat(dt[1], ds[1])
-    # facing alignment: rotate source world deltas into the target's facing frame
-    var face = shortest_arc_quat(Vec3(sm.forward.x, 0, sm.forward.z), Vec3(tm.forward.x, 0, tm.forward.z))
-    var face_inv = face.conjugate()
+            align[tj] = shortest_arc_quat(dt[1], face.rotate(ds[1]))
     var sp = List[Vec3]()
     var sr = List[Quat]()
     var nf = src.frame_count()

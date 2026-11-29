@@ -376,6 +376,24 @@ def test_tools(ws: String) raises:
                 else:
                     still = abs(z_last - ch.values[2])
     check(moved > 0.3 and still < 1e-6, "root motion kept (" + String(moved) + " m) / pinned in place")
+    check(rt.find('"role_map":{"style":"mixamorig","mapped":21') >= 0 and field(rt, "quality.lock_phases") >= 0, "role map + quality reported")
+    # the same rig without the prefix (Mixamo export) and with UniRig's bone_N names
+    for variant in range(2):
+        var plain = build_rig()
+        for n in range(len(plain.nodes)):
+            var nm = plain.nodes[n].name
+            if nm.startswith("mixamorig:"):
+                plain.nodes[n].name = String(nm[byte=10:]) if variant == 0 else "bone_" + String(n)
+        var fname = "rig_plain.glb" if variant == 0 else "rig_bone_n.glb"
+        var pb = encode_native_glb(plain)
+        check(write_bytes(ws + "/" + fname, pb), "wrote " + fname)
+        var rp = call(mcp, studio, assets, pool, "anim.retarget_clip", '{"rig_glb":"' + fname + '","clip":"walk.bvh","name":"walk"}')
+        var style = String("mixamo") if variant == 0 else String("unirig")
+        check(ok(rp) and field(rp, "frames") == 24.0 and rp.find('"style":"' + style + '","mapped":21') >= 0,
+              fname + " retargets with a " + style + " role map: " + rp[byte = 0 : min(rp.byte_length(), 400)])
+        var pm = rig_load(ws + "/" + fname)
+        check(len(pm.animations) == 1 and len(pm.animations[0].channels) > 20, fname + " animation channels "
+              + String(len(pm.animations[0].channels)))
 
     # preview
     var pv = call(mcp, studio, assets, pool, "anim.preview_clip", '{"glb":"rig_walk.glb","animation":"walk","times":[0,0.2,0.4,0.6],"size":128,"yaw":30,"out_dir":"preview"}')

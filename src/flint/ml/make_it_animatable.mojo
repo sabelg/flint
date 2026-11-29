@@ -50,7 +50,10 @@ from flint.assets.model import NativeModel, NativeMesh, NativeNode, NativeSkin, 
 from flint.ml.tensor import Tensor
 from flint.ml.onnx import OnnxModel
 from flint.ml.unirig import UrRng
-from flint.anim.retarget import RetargetSkeleton, RetargetClip, RetargetResult, HumanoidMap, skeleton_from_model, ROLE_COUNT
+from flint.anim.retarget import (
+    RetargetSkeleton, RetargetClip, RetargetResult, HumanoidMap, skeleton_from_model, detect_humanoid_roles, role_map_json,
+    table_name, ROLE_COUNT, R_HIPS, MAP_TABLE, STYLE_MIXAMORIG,
+)
 from flint.anim.retarget_ik import RetargetIkConfig, RetargetBody, RetargetReport, retarget_ik, retarget_report, retarget_body_from_model
 from flint.ml.motionbricks import MbClip, MbXform, MbQuat, world_pose
 from flint.ml.gemx import soma78_joint_names, soma78_t_pose_orient
@@ -1281,14 +1284,16 @@ struct RetargetClipOutput(Movable):
     var body: RetargetBody
     var result: RetargetResult
     var source: RetargetClip
+    var role_map: String     # `flint.anim.retarget.role_map_json` of the rig (style, joint and method per role)
 
     def __init__(out self, var anim: NativeAnimation, report: RetargetReport, var body: RetargetBody,
-                 var result: RetargetResult, var source: RetargetClip):
+                 var result: RetargetResult, var source: RetargetClip, role_map: String = ""):
         self.anim = anim^
         self.report = report
         self.body = body^
         self.result = result^
         self.source = source^
+        self.role_map = role_map
 
 
 def _mb_quat(q: MbQuat) -> Quat:
@@ -1356,24 +1361,19 @@ def retarget_clip_with(clip: MbClip, model: NativeModel, opts: RetargetClipOptio
     are limited. Quaternion keys keep sign continuity. Raises on a rig tagged as bound in its
     input pose (`MIA_SKIN_INPUT_POSE`)."""
     var names = mia_joint_names()
+    for k in range(len(model.skins)):
+        if model.skins[k].name == MIA_SKIN_INPUT_POSE:
+            raise Error("retarget_clip: the rig is bound in its input pose (rig_native_model(rest=False)); "
+                        + "retargeting needs the T-pose rig (rest=True)")
     var node = List[Int](length=MIA_JOINTS, fill=-1)
     for n in range(len(model.nodes)):
         var j = mia_joint_index(model.nodes[n].name)
         if j >= 0 and model.nodes[n].name.startswith(MIA_PREFIX):
             node[j] = n
+    var mia_rig = True
     for j in range(MIA_JOINTS):
         if node[j] < 0:
-            raise Error("retarget_clip: the model has no node " + MIA_PREFIX + names[j])
-    var skin = -1
-    for k in range(len(model.skins)):
-        if model.skins[k].name == MIA_SKIN_INPUT_POSE:
-            raise Error("retarget_clip: the rig is bound in its input pose (rig_native_model(rest=False)); "
-                        + "retargeting needs the T-pose rig (rest=True)")
-        for nd in model.skins[k].joints:
-            if nd == node[0] and skin < 0:
-                skin = k
-    if skin < 0:
-        raise Error("retarget_clip: no skin holds " + MIA_PREFIX + "Hips")
+            mia_rig = False
     ref sk = clip.skeleton
     var mixamo = sk.joint_index("LeftUpLeg") >= 0 or sk.joint_index(MIA_PREFIX + "LeftUpLeg") >= 0
     var src = List[Int](length=MIA_JOINTS, fill=-1)
@@ -1407,6 +1407,15 @@ def retarget_clip_with(clip: MbClip, model: NativeModel, opts: RetargetClipOptio
                     ref_q[s] = MbQuat(oq[4 * k], oq[4 * k + 1], oq[4 * k + 2], oq[4 * k + 3]).normalized()
                     break
     var rsrc = mb_clip_to_retarget(clip, ref_q)
+    if not mia_rig:
+        return _retarget_generic(clip, model, opts, rsrc^, src)
+    var skin = -1
+    for k in range(len(model.skins)):
+        for nd in model.skins[k].joints:
+            if nd == node[0] and skin < 0:
+                skin = k
+    if skin < 0:
+        raise Error("retarget_clip: no skin holds " + MIA_PREFIX + "Hips")
     var target = skeleton_from_model(model, skin)
     var tj = List[Int](length=MIA_JOINTS, fill=-1)
     for j in range(MIA_JOINTS):
@@ -1424,6 +1433,9 @@ def retarget_clip_with(clip: MbClip, model: NativeModel, opts: RetargetClipOptio
         in_role[j] = True
         tm.joint[r] = tj[j]
         sm.joint[r] = src[j]
+        tm.method[r] = MAP_TABLE
+    tm.style = STYLE_MIXAMORIG
+    tm.recount()
     var extra = List[Int](length=target.count(), fill=-1)
     for j in range(MIA_JOINTS):
         if not in_role[j]:
@@ -1469,4 +1481,154 @@ def retarget_clip_with(clip: MbClip, model: NativeModel, opts: RetargetClipOptio
             c.values.append(q.w)
         anim.channels.append(c^)
     anim.duration = clip.duration()
-    return RetargetClipOutput(anim^, report, body^, res^, rsrc^)
+    var rm = role_map_json(tm, target)
+    return RetargetClipOutput(anim^, report, body^, res^, rsrc^, rm)
+
+
+struct _Frame(Copyable, Movable):
+    """A similarity transform (uniform scale): world = t + r.rotate(s * local)."""
+    var t: Vec3
+    var r: Quat
+    var s: Float32
+
+    def __init__(out self):
+        self.t = Vec3(0, 0, 0)
+        self.r = Quat()
+        self.s = 1
+
+
+def _armature_frame(model: NativeModel, target: RetargetSkeleton) -> _Frame:
+    """The rest transform of the nodes above the skeleton's root joint (an FBX-style `Armature`
+    node with a rotation / 0.01 scale), composed from the base TRS; scale taken as the mean."""
+    var f = _Frame()
+    if target.count() == 0:
+        return f^
+    var parent_node = List[Int](length=len(model.nodes), fill=-1)
+    for n in range(len(model.nodes)):
+        for c in model.nodes[n].children:
+            parent_node[c] = n
+    var chain = List[Int]()
+    var pn = parent_node[target.node_of_joint[0]] if target.node_of_joint[0] >= 0 else -1
+    while pn >= 0:
+        chain.append(pn)
+        pn = parent_node[pn]
+    # compose from the top: world = parent o local
+    for k in range(len(chain) - 1, -1, -1):
+        ref nd = model.nodes[chain[k]]
+        var ls = (nd.base_scale.x + nd.base_scale.y + nd.base_scale.z) / 3.0
+        f.t = f.t + f.r.rotate(nd.base_translation * f.s)
+        f.r = f.r.multiply(nd.base_rotation).normalized()
+        f.s = f.s * ls
+    return f^
+
+
+def _retarget_generic(clip: MbClip, model: NativeModel, opts: RetargetClipOptions, var rsrc: RetargetClip,
+                      src: List[Int]) raises -> RetargetClipOutput:
+    """`retarget_clip_with` on any humanoid rig (UniRig `bone_N`, Mixamo without the prefix, UE
+    mannequin, Rigify `DEF-`, VRM): the skin with the most joints, nodes above its root joint
+    folded into the rest pose, roles from `detect_humanoid_roles` (style name tables, then name
+    tokens, then topology), rest poses that differ from the source's T-pose (A-pose) handled by
+    per-role rest alignment. Joints named like Mixamo ones (fingers, Spine1) outside the roles
+    take that source joint's motion. Every joint that moves gets a rotation channel; the root
+    joint also gets the translation."""
+    var skin = -1
+    var best = 0
+    for k in range(len(model.skins)):
+        if len(model.skins[k].joints) > best:
+            best = len(model.skins[k].joints)
+            skin = k
+    if skin < 0:
+        raise Error("retarget_clip: the model has no skin")
+    var target = skeleton_from_model(model, skin)
+    var fr = _armature_frame(model, target)
+    var folded = abs(fr.s - 1) > 1e-5 or abs(abs(fr.r.w) - 1) > 1e-6 or fr.t.length() > 1e-6
+    if folded:
+        for j in range(target.count()):
+            if target.parents[j] < 0:
+                target.rest_t[j] = fr.t + fr.r.rotate(target.rest_t[j] * fr.s)
+                target.rest_r[j] = fr.r.multiply(target.rest_r[j]).normalized()
+            else:
+                target.rest_t[j] = target.rest_t[j] * fr.s
+    var tm = detect_humanoid_roles(target)
+    if not tm.has_legs() or tm.joint[R_HIPS] < 0:
+        raise Error("retarget_clip: no humanoid legs found in skin " + String(skin) + " (" + String(tm) + "): "
+                    + role_map_json(tm, target))
+    var sm = HumanoidMap()
+    var roles = _mia_role_joints()
+    var in_role = List[Bool](length=MIA_JOINTS, fill=False)
+    for r in range(ROLE_COUNT):
+        var j = mia_joint_index(roles[r])
+        in_role[j] = True
+        sm.joint[r] = src[j]
+    var is_role = List[Bool](length=target.count(), fill=False)
+    for r in range(ROLE_COUNT):
+        if tm.joint[r] >= 0:
+            is_role[tm.joint[r]] = True
+    # Mixamo-named joints outside the roles (no or another prefix): fingers, Spine1
+    var names = mia_joint_names()
+    var extra = List[Int](length=target.count(), fill=-1)
+    for t in range(target.count()):
+        if is_role[t]:
+            continue
+        var tn = table_name(target.names[t])
+        for j in range(MIA_JOINTS):
+            if not in_role[j] and table_name(names[j]) == tn:
+                extra[t] = src[j]
+                break
+    var cfg = opts.ik.copy()
+    cfg.align_bones = True
+    var body = RetargetBody()
+    if opts.use_body:
+        body = retarget_body_from_model(model, target, tm)
+    var res = retarget_ik(rsrc, target, sm, tm, extra, body, cfg)
+    var report = retarget_report(rsrc, res, body)
+    var nf = res.clip.frame_count()
+    var anim = NativeAnimation()
+    anim.name = opts.name
+    var times = List[Float32](capacity=nf)
+    for fi in range(nf):
+        times.append(Float32(fi) / clip.sample_rate)
+    var inv = fr.r.conjugate()
+    var pos_vals = List[Float32](capacity=nf * 3)
+    for fi in range(nf):
+        var p = res.clip.root[fi]
+        if folded:
+            p = inv.rotate(p - fr.t) * (1.0 / fr.s)
+        pos_vals.append(p.x)
+        pos_vals.append(p.y)
+        pos_vals.append(p.z)
+    var ch = NativeChannel()
+    ch.node = target.node_of_joint[0]
+    ch.path = 0
+    ch.times = times.copy()
+    ch.values = pos_vals^
+    anim.channels.append(ch^)
+    for t in range(target.count()):
+        var moves = t == 0 or is_role[t] or extra[t] >= 0
+        if not moves:
+            for fi in range(nf):
+                if abs(res.clip.rotations[fi][t].dot(res.clip.skeleton.rest_r[t])) < 0.999999:
+                    moves = True
+                    break
+        if not moves:
+            continue
+        var c = NativeChannel()
+        c.node = target.node_of_joint[t]
+        c.path = 1
+        c.times = times.copy()
+        var prev = Quat()
+        for fi in range(nf):
+            var q = res.clip.rotations[fi][t]
+            if folded and target.parents[t] < 0:
+                q = inv.multiply(q).normalized()
+            if q.dot(prev) < 0:
+                q = Quat(-q.x, -q.y, -q.z, -q.w)
+            prev = q
+            c.values.append(q.x)
+            c.values.append(q.y)
+            c.values.append(q.z)
+            c.values.append(q.w)
+        anim.channels.append(c^)
+    anim.duration = clip.duration()
+    var rm = role_map_json(tm, target)
+    return RetargetClipOutput(anim^, report, body^, res^, rsrc^, rm)

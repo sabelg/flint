@@ -10,8 +10,9 @@ Everything here works on a loaded `NativeModel` (one skin; the first skin a mesh
   - `edit_weights`: smooth / set / add / mirror / prune / normalize on a selection (sphere, box,
     vertex ids, vertices dominated by a joint), welded across seams.
   - `stretch_probe`: worst edge stretch (`skinning.edge_stretch`) over the first clip or two test poses.
-  - `retarget_into`: a BVH onto the rig (`rig_bridge.bridge_retarget`), optional in-place root,
-    foot slide / floor penetration from the foot joints.
+  - `retarget_into`: a BVH onto any humanoid rig (`rig_bridge.bridge_retarget_full`: mixamorig,
+    UniRig, Mixamo without prefix, UE mannequin, Rigify, VRM), optional in-place root, the rig's
+    role map, IK quality numbers and foot slide / floor penetration from the mapped foot joints.
   - `render_rig_frame` / `render_preview`: a small CPU rasteriser (fixed framing over the whole
     clip, textures or vertex colours, optional weight heatmap and skeleton overlay) writing PNGs.
   - `attach_prop`, `list_sockets_json`: props as mesh nodes under a `SOCKET_<name>` node that is a
@@ -25,6 +26,7 @@ from std.collections import Dict
 from std.math import abs, cos, max, min, sin, sqrt
 from flint.assets.image import write_png
 from flint.assets.json_write import json_quote
+from flint.anim.retarget import R_L_FOOT, R_L_TOES, R_R_FOOT, R_R_TOES
 from flint.assets.model import NativeAnimation, NativeMesh, NativeModel, NativeNode, NativeSkin
 from flint.core.math import Mat4, Quat, Vec3
 from flint.core.transform import trs
@@ -36,7 +38,7 @@ from flint.studio.rig_bridge import (
     bridge_load_glb,
     bridge_manifest_socket,
     bridge_refresh_centers,
-    bridge_retarget,
+    bridge_retarget_full,
     bridge_skin,
     bridge_stretch,
     bridge_unirig_reskin,
@@ -1163,6 +1165,17 @@ struct RetargetReport(Copyable, Movable):
     var contact_frames: Int
     var penetration_cm: Float32
     var feet_found: Bool
+    var left_foot: Int          # nodes measured by `foot_metrics` (toes, else foot; -1 = find by name)
+    var right_foot: Int
+    var role_map: String        # `flint.anim.retarget.role_map_json` of the rig ("" when not retargeted)
+    var ik_skate: Float32       # `retarget_ik.RetargetReport` quality numbers (m/s, m, degrees)
+    var ik_planted_slide: Float32
+    var ik_planted_slide_source: Float32
+    var ik_penetration_max: Float32
+    var ik_jerk_ratio: Float32
+    var ik_knee_jump: Float32
+    var ik_direction_error: Float32
+    var lock_phases: Int
 
     def __init__(out self):
         self.animation = -1
@@ -1172,6 +1185,26 @@ struct RetargetReport(Copyable, Movable):
         self.contact_frames = 0
         self.penetration_cm = 0
         self.feet_found = False
+        self.left_foot = -1
+        self.right_foot = -1
+        self.role_map = ""
+        self.ik_skate = 0
+        self.ik_planted_slide = 0
+        self.ik_planted_slide_source = 0
+        self.ik_penetration_max = 0
+        self.ik_jerk_ratio = 0
+        self.ik_knee_jump = 0
+        self.ik_direction_error = 0
+        self.lock_phases = 0
+
+    def quality_json(self) -> String:
+        return (
+            '{"skate":' + String(Float64(self.ik_skate)) + ',"planted_slide":' + String(Float64(self.ik_planted_slide))
+            + ',"planted_slide_source":' + String(Float64(self.ik_planted_slide_source))
+            + ',"penetration_max":' + String(Float64(self.ik_penetration_max)) + ',"jerk_ratio":' + String(Float64(self.ik_jerk_ratio))
+            + ',"knee_jump_max":' + String(Float64(self.ik_knee_jump)) + ',"direction_error_mean":'
+            + String(Float64(self.ik_direction_error)) + ',"lock_phases":' + String(self.lock_phases) + "}"
+        )
 
 
 def _find_node_suffix(model: NativeModel, names: List[String]) -> Int:
@@ -1186,8 +1219,11 @@ def foot_metrics(mut model: NativeModel, anim: Int, mut rep: RetargetReport):
     """Foot slide (horizontal travel of a foot joint while it is within 3 cm of its lowest height,
     summed over both feet) and floor penetration (deepest a foot joint goes below its rest height),
     sampled at every key time of the clip."""
-    var left = _find_node_suffix(model, ["LeftToeBase", "LeftToe", "LeftFoot", "foot.L", "foot_l", "LeftAnkle"])
-    var right = _find_node_suffix(model, ["RightToeBase", "RightToe", "RightFoot", "foot.R", "foot_r", "RightAnkle"])
+    var left = rep.left_foot
+    var right = rep.right_foot
+    if left < 0 or right < 0:
+        left = _find_node_suffix(model, ["LeftToeBase", "LeftToe", "LeftFoot", "foot.L", "foot_l", "LeftAnkle"])
+        right = _find_node_suffix(model, ["RightToeBase", "RightToe", "RightFoot", "foot.R", "foot_r", "RightAnkle"])
     if left < 0 or right < 0:
         return
     rep.feet_found = True
@@ -1228,11 +1264,35 @@ def foot_metrics(mut model: NativeModel, anim: Int, mut rep: RetargetReport):
 
 
 def retarget_into(mut model: NativeModel, bvh_path: String, name: String, in_place: Bool) raises -> RetargetReport:
-    """Retargets a BVH (SOMA / MotionBricks / GEM-X or Mixamo-named) onto a `mixamorig:` rig and
-    stores it as animation `name` (replacing one of the same name). `in_place` pins the root's
-    horizontal path to its first frame."""
+    """Retargets a BVH (SOMA / MotionBricks / GEM-X or Mixamo-named) onto a humanoid rig - a
+    `mixamorig:` rig or any other (UniRig `bone_N`, Mixamo without prefix, UE mannequin, Rigify
+    `DEF-`, VRM; roles from names, then topology) - and stores it as animation `name` (replacing
+    one of the same name). `in_place` pins the root's horizontal path to its first frame. The
+    report carries the rig's role map and the IK quality numbers."""
     var clip = bridge_load_bvh(bvh_path)
-    var anim = bridge_retarget(clip, model, name)
+    var out = bridge_retarget_full(clip, model, name)
+    var anim = out.anim.copy()
+    var rep = RetargetReport()
+    rep.role_map = out.role_map
+    rep.ik_skate = out.report.skate
+    rep.ik_planted_slide = out.report.planted_slide
+    rep.ik_planted_slide_source = out.report.planted_slide_source
+    rep.ik_penetration_max = out.report.penetration_max
+    rep.ik_jerk_ratio = out.report.jerk_ratio
+    rep.ik_knee_jump = out.report.knee_jump_max
+    rep.ik_direction_error = out.report.direction_error_mean
+    rep.lock_phases = out.result.lock_phases
+    ref tm = out.result.target_map
+    ref tsk = out.result.clip.skeleton
+    for side in range(2):
+        var j = tm.joint[R_L_TOES if side == 0 else R_R_TOES]
+        if j < 0:
+            j = tm.joint[R_L_FOOT if side == 0 else R_R_FOOT]
+        var nd = tsk.node_of_joint[j] if j >= 0 else -1
+        if side == 0:
+            rep.left_foot = nd
+        else:
+            rep.right_foot = nd
     if in_place:
         for c in range(len(anim.channels)):
             if anim.channels[c].path != 0:
@@ -1245,7 +1305,6 @@ def retarget_into(mut model: NativeModel, bvh_path: String, name: String, in_pla
             for k in range(nv):
                 anim.channels[c].values[3 * k] = x0
                 anim.channels[c].values[3 * k + 2] = z0
-    var rep = RetargetReport()
     rep.duration = anim.duration
     rep.frames = len(anim.channels[0].times) if len(anim.channels) > 0 else 0
     var slot = -1
