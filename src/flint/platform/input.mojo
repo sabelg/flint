@@ -560,6 +560,11 @@ struct InputState(Copyable, Movable):
     def mouse_pressed(self, button: Int) -> Bool:
         return button >= 0 and button < 3 and self.mouse_pressed_state[button]
 
+    def mouse_released(self, button: Int) -> Bool:
+        """True when the button went up this frame, including a press and release that both
+        arrived between two frames (a quick click or a touchpad tap)."""
+        return button >= 0 and button < 3 and self.mouse_released_state[button]
+
     def mouse_delta_x(self) -> Float32:
         return self.delta_x
 

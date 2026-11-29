@@ -20,7 +20,7 @@
 from std.collections import List
 from std.math import sin, cos, sqrt, log10, abs, isnan, isinf
 from std.sys.info import size_of
-from std.testing import assert_true, assert_equal
+from std.testing import assert_true, assert_equal, assert_false
 from flint.core.math import Vec3
 from flint.core.jobs import JobPool
 from flint.platform.os import get_time
@@ -997,6 +997,30 @@ def test_evdev_and_declarative_input_map() raises:
     assert_true(imap3.just_pressed("Jump"))
 
 
+def test_click_within_one_frame() raises:
+    """A press and release that both arrive between two frames (quick click, touchpad tap) clicks once."""
+    var ui = UiContext()
+    var inp = InputState()
+    inp.begin_frame()
+    inp.move_mouse(900.0, 650.0)
+    ui.begin_frame(inp, 1280.0, 720.0)
+    _ = ui.button("quick_btn", "Quick")
+    var r = ui.last_item_rect
+    ui.end_frame()
+    inp.begin_frame()
+    inp.move_mouse(r.x + r.w * 0.5, r.y + r.h * 0.5)
+    inp.set_mouse(0, True)
+    inp.set_mouse(0, False)
+    ui.begin_frame(inp, 1280.0, 720.0)
+    var clicked = ui.button("quick_btn", "Quick")
+    ui.end_frame()
+    assert_true(clicked)
+    inp.begin_frame()
+    ui.begin_frame(inp, 1280.0, 720.0)
+    assert_false(ui.button("quick_btn", "Quick"))
+    ui.end_frame()
+
+
 def main() raises:
     var t_start = get_time()
     test_audio_server_mastering_and_virtualizer()
@@ -1009,6 +1033,8 @@ def main() raises:
     print("[PASS] (d) 1,000 Flexbox Fuzz, 5-Panel DockSpace, <0.1ms 100k Outliner, UTF-8 TextInput & Modal Trap")
     test_evdev_and_declarative_input_map()
     print("[PASS] (e) Evdev EVIOCGABS (0.0 Trigger), 48B ff_effect Rumble & Declarative InputMap")
+    test_click_within_one_frame()
+    print("[PASS] (f) A press and release within one frame still clicks the button")
     var elapsed = get_time() - t_start
     print("ALL FLINT V5 TRACK 4 TESTS PASSED in", elapsed, "s")
     assert_true(elapsed < 10.0)
