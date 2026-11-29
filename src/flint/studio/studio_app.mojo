@@ -5629,6 +5629,25 @@ struct FlintStudioState(Movable):
 
     # ---- Editor Input ----
 
+    def place_menu_bar(mut self, lw: Float32, lh: Float32) -> Bool:
+        """Lays out the menu strip in logical pixels: in the Toolbar panel when it is shown, else just
+        below the header bar. Drawing and hit-testing both use this, so the dropdown rows react where
+        they are drawn. Returns whether the Toolbar panel holds the strip."""
+        var panel = self.dock.find_panel("Toolbar")
+        var has_toolbar = panel[0] >= 0 and panel[2]
+        ref bar = self.menu.bar
+        if has_toolbar:
+            bar.x = Int(panel[3].x) + 4
+            bar.y = Int(panel[3].y)
+            bar.height = min(30, max(1, Int(panel[3].h)))
+        else:
+            bar.x = 8
+            bar.y = Int(STUDIO_HEADER_BAR_H) + 2
+            bar.height = 28
+        bar.screen_w = Int(lw)
+        bar.screen_h = Int(lh)
+        return has_toolbar
+
     def handle_command_menu(mut self, inp: InputState, width: Int, height: Int) -> Bool:
         if self.ui_ctx.modal_depth > 0 or self.ui_ctx.had_modal_prev_frame or self.command_palette.is_open:
             self.menu.bar.group = -1
@@ -5643,19 +5662,8 @@ struct FlintStudioState(Movable):
         self.dock.solve_layout(
             RectF(0.0, STUDIO_HEADER_BAR_H, lw, max(Float32(64.0), lh - STUDIO_HEADER_BAR_H - STUDIO_STATUS_BAR_H))
         )
-        var panel = self.dock.find_panel("Toolbar")
-        var has_toolbar = panel[0] >= 0 and panel[2]
+        var has_toolbar = self.place_menu_bar(lw, lh)
         ref bar = self.menu.bar
-        if has_toolbar:
-            bar.x = Int(panel[3].x) + 4
-            bar.y = Int(panel[3].y)
-            bar.height = min(30, max(1, Int(panel[3].h)))
-        else:
-            bar.x = 4
-            bar.y = 0
-            bar.height = Int(STUDIO_HEADER_BAR_H)
-        bar.screen_w = Int(lw)
-        bar.screen_h = Int(lh)
         var in_play = self.pie.mode != PIE_STOPPED
         bar.groups[0].items[0].enabled = not in_play
         bar.groups[0].items[1].enabled = not in_play
@@ -14051,17 +14059,8 @@ def emit_studio_ui_draw_list(
             studio.show_navmesh_overlay,
             studio.show_collider_overlay,
         )
+        _ = studio.place_menu_bar(sw, sh)
         ref bar = studio.menu.bar
-        if toolbar[0] >= 0 and toolbar[2]:
-            bar.x = Int(toolbar[3].x) + 4
-            bar.y = Int(toolbar[3].y)
-            bar.height = min(30, max(1, Int(toolbar[3].h)))
-        else:
-            bar.x = 8
-            bar.y = Int(STUDIO_HEADER_BAR_H) + 2
-            bar.height = 28
-        bar.screen_w = Int(sw)
-        bar.screen_h = Int(sh)
         bar.draw_themed(
             studio.ui_ctx.draw_list,
             studio.ui_ctx.font,

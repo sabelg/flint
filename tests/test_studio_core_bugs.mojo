@@ -5354,6 +5354,29 @@ def test_t5_inspector_drag_coalesce_skinned_preview_off_and_text_focus() raises:
         _m3b_rm_rf(tmp)
 
 
+def test_menu_rows_hit_where_drawn() raises:
+    """The menu strip is laid out once for drawing and hit-testing: hovering a dropdown row where it
+    is drawn highlights that row, not the one below it."""
+    var s = FlintStudioState(headless=True, render_tier=RENDER_TIER_0_HEADLESS_SIMD, width=1280, height=720, worker_threads=0)
+    var inp = InputState()
+    inp.begin_frame()
+    s.render_editor_frame(1280, 720, input=inp)
+    s.menu.bar.open(0)
+    inp.begin_frame()
+    s.render_editor_frame(1280, 720, input=inp)
+    var drawn_y = s.menu.bar.y
+    var px = s.menu.bar.popup_x()
+    var py = s.menu.bar.popup_y()
+    var ui_s = s.effective_ui_scale()
+    for k in range(3):
+        inp.begin_frame()
+        inp.move_mouse(Float32(px + 40) * ui_s, Float32(py + k * 32 + 16) * ui_s)
+        _ = s.handle_command_menu(inp, 1280, 720)
+        assert_equal(s.menu.bar.group, 0)
+        assert_equal(s.menu.bar.y, drawn_y)
+        assert_equal(s.menu.bar.row, k)
+
+
 def main() raises:
     test_bug1_edit_vs_pie_scheduling()
     print("[PASS] test_bug1_edit_vs_pie_scheduling")
@@ -5423,4 +5446,6 @@ def main() raises:
     print("[PASS] test_m5b_iter2_pie_step_so_coalesce_and_pod_int_keyboard")
     test_t5_inspector_drag_coalesce_skinned_preview_off_and_text_focus()
     print("[PASS] test_t5_inspector_drag_coalesce_skinned_preview_off_and_text_focus")
-    print("[ALL PASS] M2+M3a+M3b+M4a+M4b+M5b+Tier5 Studio Core Bugs Regression Suite (33/33)")
+    test_menu_rows_hit_where_drawn()
+    print("[PASS] test_menu_rows_hit_where_drawn")
+    print("[ALL PASS] M2+M3a+M3b+M4a+M4b+M5b+Tier5 Studio Core Bugs Regression Suite (34/34)")
