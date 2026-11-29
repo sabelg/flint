@@ -23,9 +23,12 @@ def render_model_rgba(
     yaw_degrees: Float32 = 0,
     pitch_degrees: Float32 = 0,
     fill: Float32 = 0.9,
+    center: Vec3 = Vec3(),
+    radius: Float32 = 0,
 ) raises -> NativeImage:
     """ARGB render (Flint's NativeImage layout, red in bits 16-23) looking down -Z after the orbit rotation; +Y is up.
-    The model's bounding sphere fills `fill` of the frame."""
+    The model's bounding sphere fills `fill` of the frame; `radius > 0` frames the sphere
+    (`center`, `radius`) instead, so a turntable or a clip keeps one camera."""
     if size < 16 or size > 4096:
         raise Error("Render size must be 16..4096")
     var yaw = yaw_degrees * Float32(3.14159265358979 / 180)
@@ -45,8 +48,11 @@ def render_model_rgba(
     if lo.x > hi.x:
         raise Error("Nothing to render")
     var mid = (lo + hi) * 0.5
-    var radius = max(Float32(1e-6), (hi - lo).length() * 0.5)
-    var scale = Float32(size) * fill * 0.5 / radius
+    var frame_radius = max(Float32(1e-6), (hi - lo).length() * 0.5)
+    if radius > 0:
+        mid = center
+        frame_radius = radius
+    var scale = Float32(size) * fill * 0.5 / frame_radius
     var light = Vec3(0.35, 0.6, 0.72)
     light = light * (1 / light.length())
     var depth = List[Float32](length=size * size, fill=-Float32.MAX)

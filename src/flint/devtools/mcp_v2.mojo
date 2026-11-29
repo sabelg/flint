@@ -41,6 +41,7 @@ from flint.ml.siglip.model import SiglipModel
 from flint.ml.siglip.search import AssetIndex, ASSET_GLB
 from flint.core.build_info import build_stamp
 from flint.devtools.mcp_anim import AnimToolState, anim_tools_list_json, dispatch_anim_tool, is_anim_tool
+from flint.devtools.mcp_gen import GenToolState, dispatch_gen_tool, gen_tools_list_json, is_gen_tool
 from flint.core.jobs import JobPool
 from flint.core.math import Quat, Vec3
 from flint.core.memory import W_CPU_LIVE, W_VRAM_LIVE, mem_total
@@ -622,7 +623,7 @@ def _is_known_mcp_tool(name: String) -> Bool:
     ]:
         if name == t:
             return True
-    return is_anim_tool(name)
+    return is_anim_tool(name) or is_gen_tool(name)
 
 
 def parse_next_mcp_frame(mut buf: List[UInt8]) -> McpFrameParseResult:
@@ -848,6 +849,7 @@ def _mcp_tools_list_json() -> String:
         + '{"name":"render.configure_npr_cel","description":"Configures PBR / NPR Cel / Stylized VFX shading, outlines, rim/SSS/hair-halo, UV-scroll erosion, stepped anime Hz, and volume-preserving smear stretch on an entity with reversible Undo/Redo recording.","inputSchema":{"type":"object","required":["entity_id"],"properties":{"entity_id":{"type":"integer"},"shading_mode":{"type":"string"},"cel_shadow_tint":{"type":"array"},"cel_outline_width_px":{"type":"number"},"cel_outline_color":{"type":"array"},"cel_rim_color":{"type":"array"},"cel_hair_halo":{"type":"number"},"vfx_erosion":{"type":"number"},"vfx_scroll_speed":{"type":"number"},"vfx_core_color":{"type":"array"},"vfx_edge_color":{"type":"array"},"anim_step_hz":{"type":"number"},"smear_stretch":{"type":"number"},"coalesce_key":{"type":"integer"}}}},'
         + '{"name":"render.trigger_post_fx","description":"Sets or clears Manga Impact Frame blend/invert, chromatic-dispersion shockwave ring, and limited-animation SteppedAnimClock hitstop freeze on Studio.","inputSchema":{"type":"object","properties":{"impact_blend":{"type":"number"},"impact_invert":{"type":"boolean"},"shockwave_active":{"type":"boolean"},"shockwave_radius":{"type":"number"},"hitstop_sec":{"type":"number"},"clear":{"type":"boolean"}}}}'
         + anim_tools_list_json()
+        + gen_tools_list_json()
         + "]}"
     )
 
@@ -934,6 +936,7 @@ struct McpServerV2(Movable):
     var siglip: Optional[SiglipModel]   # loaded on the first assets.semantic_search call
     var siglip_dir: String
     var anim: AnimToolState             # `anim.*` tools: cached rig networks + async auto-rig jobs
+    var gen: GenToolState               # `gen.*` tools: async text-to-character jobs
 
     def __init__(out self, workspace_root: String = ".", auth_token: String = ""):
         self.initialized = False
@@ -946,6 +949,18 @@ struct McpServerV2(Movable):
         self.siglip = None
         self.siglip_dir = String()
         self.anim = AnimToolState()
+        self.gen = GenToolState()
+
+    def poll_jobs(mut self, mut studio: FlintStudioState):
+        """UI thread, every frame: commits finished async `anim.*` / `gen.*` work (undoable file
+        writes, viewport refresh) without waiting for the agent to poll."""
+        self.anim.poll(studio)
+        self.gen.poll(studio)
+
+    def shutdown_jobs(mut self):
+        """Cancels `gen.*` jobs after their current stage and waits for every worker thread."""
+        self.gen.shutdown()
+        self.anim.shutdown()
 
     @staticmethod
     def _extract_auth_token(doc: JsonDocument) -> String:
@@ -978,6 +993,9 @@ struct McpServerV2(Movable):
         # anim.* rigging tools (`flint.devtools.mcp_anim`, shared with the Studio Rig panel)
         if is_anim_tool(tool_name):
             return dispatch_anim_tool(self.anim, self.workspace_root, tool_name, doc, args_node, studio)
+        # gen.* text-to-character (`flint.devtools.mcp_gen`)
+        if is_gen_tool(tool_name):
+            return dispatch_gen_tool(self.gen, self.workspace_root, tool_name, doc, args_node, studio)
 
         # 1. ecs.query_entities
         if tool_name == "ecs.query_entities":
@@ -2039,6 +2057,7 @@ struct FlintMcpUnixListener(Movable):
         has_renderer: Bool,
         ren_ptr: Int,
     ) -> Int:
+        mcp.poll_jobs(studio)
         if not self.active or self.listen_fd < 0:
             return 0
 
