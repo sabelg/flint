@@ -552,6 +552,8 @@ struct FlintStudioState(Movable, Serializable):
     # for every stage they publish). Hosts compare `viewport_model_revision` and re-upload.
     var viewport_model_path: String
     var viewport_model_revision: Int
+    var viewport_model_origin: Vec3    # where the host draws it (clear of the default scene)
+    var viewport_model_yaw_deg: Float32  # 180: a +Z-facing character faces the default camera
     var rig: RigPanelState            # "Rig" dock panel (flint.studio.rig_panel)
     var mocap: MocapStudioState       # "MoCap" dock panel (flint.studio.mocap_panel)
 
@@ -601,6 +603,8 @@ struct FlintStudioState(Movable, Serializable):
         self.last_file_edit_path = String()
         self.viewport_model_path = String()
         self.viewport_model_revision = 0
+        self.viewport_model_origin = Vec3(-2.2, 0.0, -1.4)
+        self.viewport_model_yaw_deg = 180.0
         self.rig = RigPanelState()
         self.mocap = MocapStudioState()
 
@@ -1033,8 +1037,8 @@ struct FlintStudioState(Movable, Serializable):
         return True
 
     def show_model(mut self, path: String):
-        """Asks the host to (re)load the GLB at `path` and draw it at the origin of the viewport
-        (an empty path hides it). The host reloads whenever `viewport_model_revision` changes,
+        """Asks the host to (re)load the GLB at `path` and draw it in the viewport at
+        `viewport_model_origin`, turned by `viewport_model_yaw_deg` (an empty path hides it). The host reloads whenever `viewport_model_revision` changes,
         so showing the same path again after it was rewritten refreshes it."""
         self.viewport_model_path = path
         self.viewport_model_revision += 1

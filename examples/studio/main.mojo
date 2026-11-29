@@ -23,7 +23,7 @@ from flint.assets.model import NativeModel
 from flint.assets.server import AssetServer
 from flint.core.jobs import JobPool, default_worker_count
 from flint.core.math import Quat, Vec3
-from flint.core.transform import trs
+from flint.core.transform import Mat4, trs
 from flint.devtools.mcp_v2 import FlintMcpUnixListener, McpServerV2, default_mcp_socket_path
 from flint.platform.input import InputState
 from flint.platform.os import get_time, make_dirs, parent_directory
@@ -367,6 +367,11 @@ def _sync_viewport_model(mut ren: FlintAaaVulkanRenderer, mut studio: FlintStudi
     vm.loaded = len(vm.uploaded.mesh_entries) > 0
 
 
+def _viewport_model_world(studio: FlintStudioState) -> Mat4:
+    var yaw = studio.viewport_model_yaw_deg * Float32(0.017453292519943295)
+    return trs(studio.viewport_model_origin, Quat.from_axis_angle(Vec3(0.0, 1.0, 0.0), yaw), Vec3(1.0, 1.0, 1.0))
+
+
 def main() raises:
     var mcp_stdio = False
     var headless_smoke = False
@@ -438,7 +443,7 @@ def main() raises:
             ren.begin_frame(studio.cam_pos, cam_target, fov_y_deg=studio.fov_y_deg, near_z=studio.near_z)
             _submit_studio_frame_draws(ren, studio, gm, inst_to_ent)
             if vm.loaded:
-                ren.draw_native_model(vm.model, vm.uploaded)
+                ren.draw_native_model(vm.model, vm.uploaded, _viewport_model_world(studio))
             ren.ui_draw_list.clear()
             emit_studio_ui_draw_list(
                 ren.ui_draw_list,
@@ -601,7 +606,7 @@ def main() raises:
         ren.begin_frame(studio.cam_pos, studio.cam_pos + studio.cam_fwd * Float32(10.0), fov_y_deg=studio.fov_y_deg, near_z=studio.near_z)
         _submit_studio_frame_draws(ren, studio, gm, inst_to_ent)
         if vm.loaded:
-            ren.draw_native_model(vm.model, vm.uploaded)
+            ren.draw_native_model(vm.model, vm.uploaded, _viewport_model_world(studio))
         ren.ui_draw_list.clear()
         emit_studio_ui_draw_list(
             ren.ui_draw_list,
