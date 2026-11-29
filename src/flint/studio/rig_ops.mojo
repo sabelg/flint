@@ -4,16 +4,19 @@ Everything here works on a loaded `NativeModel` (one skin; the first skin a mesh
 
   - `rig_skeleton`, `inspect_rig_json`: joints (name, parent, rest world position), vertices per
     joint, joints outside the mesh (ray parity), left / right asymmetry about the root's x plane.
-  - `move_joint`: moves a joint in the rest pose (children kept or carried), rebuilds every
-    inverse bind matrix so the mesh does not move at rest; `reskin_with_skinner` re-weights with
-    UniRig's skin network for the joints as they now are.
+  - `move_joint` / `rotate_joint`: moves or turns a joint in the rest pose (children kept or
+    carried, clip keys kept relative to the rest pose), rebuilds every inverse bind matrix so the
+    mesh does not move at rest; `reskin_with_skinner` re-weights with UniRig's skin network for the
+    joints as they now are.
   - `edit_weights`: smooth / set / add / mirror / prune / normalize on a selection (sphere, box,
     vertex ids, vertices dominated by a joint), welded across seams.
   - `stretch_probe`: worst edge stretch (`skinning.edge_stretch`) over the first clip or two test poses.
   - `retarget_into`: a BVH onto the rig (`rig_bridge.bridge_retarget`), optional in-place root,
     foot slide / floor penetration from the foot joints.
   - `render_rig_frame` / `render_preview`: a small CPU rasteriser (fixed framing over the whole
-    clip, textures or vertex colours, optional weight heatmap and skeleton overlay) writing PNGs.
+    clip, textures or vertex colours in linear light with smooth normals, key + fill + rim +
+    hemisphere ambient, auto exposure and a soft tone curve on a grey gradient, alpha cut-outs,
+    optional weight heatmap and skeleton overlay) writing PNGs.
   - `attach_prop`, `list_sockets_json`: props as mesh nodes under a `SOCKET_<name>` node that is a
     child of the bone; sockets come back as `ManifestSocket`s.
   - `rig_commit`: writes a GLB and records the write on `FlintStudioState`'s undo stack
@@ -22,7 +25,7 @@ Everything here works on a loaded `NativeModel` (one skin; the first skin a mesh
 ML / asset / skinning calls go through `flint.studio.rig_bridge`.
 """
 from std.collections import Dict
-from std.math import abs, cos, max, min, sin, sqrt
+from std.math import abs, cos, exp, log, max, min, sin, sqrt
 from flint.assets.image import write_png
 from flint.assets.json_write import json_quote
 from flint.assets.model import NativeAnimation, NativeMesh, NativeModel, NativeNode, NativeSkin
@@ -292,6 +295,48 @@ def posed_vertices(mut model: NativeModel, mesh: Int) -> List[Float32]:
         out[3 * v + 1] = w.y
         out[3 * v + 2] = w.z
     return out^
+
+
+def posed_vertices_normals(mut model: NativeModel, mesh: Int, mut pos: List[Float32], mut nrm: List[Float32]):
+    """`posed_vertices` plus a unit normal per vertex (3 floats each; empty when the mesh has no
+    normals): skinned for skinned meshes, else turned by the node's world transform."""
+    var n = model.meshes[mesh].vertex_count()
+    var s = model.meshes[mesh].skin
+    pos = List[Float32](length=n * 3, fill=0)
+    nrm = List[Float32]()
+    var has_n = len(model.meshes[mesh].normals) >= n * 3
+    if s >= 0 and s < len(model.skins) and len(model.meshes[mesh].weights) == n * RIG_INFLUENCES:
+        var sk = bridge_skin(model, mesh)
+        if has_n:
+            nrm = List[Float32](length=n * 3, fill=0)
+        for v in range(n):
+            pos[3 * v] = sk[8 * v]
+            pos[3 * v + 1] = sk[8 * v + 1]
+            pos[3 * v + 2] = sk[8 * v + 2]
+            if has_n:
+                var q = Vec3(sk[8 * v + 4], sk[8 * v + 5], sk[8 * v + 6]).normalized()
+                nrm[3 * v] = q.x
+                nrm[3 * v + 1] = q.y
+                nrm[3 * v + 2] = q.z
+        return
+    pos = posed_vertices(model, mesh)
+    if has_n:
+        var node = mesh_node_of(model, mesh)
+        var xf = Mat4()
+        if node >= 0:
+            var g = model.global_transforms()
+            xf = g[node].copy()
+        nrm = List[Float32](length=n * 3, fill=0)
+        ref src = model.meshes[mesh].normals
+        for v in range(n):
+            var d = Vec3(
+                xf.values[0] * src[3 * v] + xf.values[4] * src[3 * v + 1] + xf.values[8] * src[3 * v + 2],
+                xf.values[1] * src[3 * v] + xf.values[5] * src[3 * v + 1] + xf.values[9] * src[3 * v + 2],
+                xf.values[2] * src[3 * v] + xf.values[6] * src[3 * v + 1] + xf.values[10] * src[3 * v + 2],
+            ).normalized()
+            nrm[3 * v] = d.x
+            nrm[3 * v + 1] = d.y
+            nrm[3 * v + 2] = d.z
 
 
 struct RigMeshSet(Movable):
@@ -642,6 +687,126 @@ def move_joint(mut model: NativeModel, joint_name: String, target: Vec3, keep_ch
         for c in range(16):
             model.skins[skin].inverse_bind[k * 16 + c] = ib2.values[c]
     return old_pos
+
+
+def mat4_rotation(m: Mat4) -> Quat:
+    """The rotation of a column-major affine matrix (columns normalised, so scale is dropped)."""
+    var c0 = Vec3(m.values[0], m.values[1], m.values[2])
+    var c1 = Vec3(m.values[4], m.values[5], m.values[6])
+    c0 = c0.normalized() if c0.length() > Float32(1e-8) else Vec3(1, 0, 0)
+    c1 = c1.normalized() if c1.length() > Float32(1e-8) else Vec3(0, 1, 0)
+    var c2 = c0.cross(c1).normalized()
+    c1 = c2.cross(c0).normalized()
+    var tr = c0.x + c1.y + c2.z
+    var q: Quat
+    if tr > 0:
+        var s = sqrt(tr + 1) * 2
+        q = Quat((c1.z - c2.y) / s, (c2.x - c0.z) / s, (c0.y - c1.x) / s, Float32(0.25) * s)
+    elif c0.x > c1.y and c0.x > c2.z:
+        var s = sqrt(1 + c0.x - c1.y - c2.z) * 2
+        q = Quat(Float32(0.25) * s, (c1.x + c0.y) / s, (c2.x + c0.z) / s, (c1.z - c2.y) / s)
+    elif c1.y > c2.z:
+        var s = sqrt(1 + c1.y - c0.x - c2.z) * 2
+        q = Quat((c1.x + c0.y) / s, Float32(0.25) * s, (c2.y + c1.z) / s, (c2.x - c0.z) / s)
+    else:
+        var s = sqrt(1 + c2.z - c0.x - c1.y) * 2
+        q = Quat((c2.x + c0.z) / s, (c2.y + c1.z) / s, Float32(0.25) * s, (c0.y - c1.x) / s)
+    return q.normalized()
+
+
+def joint_world_rotation(mut model: NativeModel, joint_name: String) raises -> Quat:
+    """A skin joint's rest-pose world rotation."""
+    var sk = rig_skeleton(model)
+    var j = sk.find(joint_name)
+    if j < 0:
+        raise Error("no joint named " + joint_name)
+    var g = model.global_transforms()
+    return mat4_rotation(g[sk.nodes[j]])
+
+
+def _rotate_channels(mut model: NativeModel, node: Int, path: Int, q: Quat, post: Bool):
+    """Rotation keys (`path` 1) of `node`: key * q (`post`) or q * key; translation keys (`path` 0):
+    q applied to each vector. Linear in the values, so cubic-spline tangents are handled too."""
+    for a in range(len(model.animations)):
+        for c in range(len(model.animations[a].channels)):
+            if model.animations[a].channels[c].node != node or model.animations[a].channels[c].path != path:
+                continue
+            ref vals = model.animations[a].channels[c].values
+            if path == 1:
+                for k in range(len(vals) // 4):
+                    var key = Quat(vals[4 * k], vals[4 * k + 1], vals[4 * k + 2], vals[4 * k + 3])
+                    var r = key.multiply(q) if post else q.multiply(key)
+                    vals[4 * k] = r.x
+                    vals[4 * k + 1] = r.y
+                    vals[4 * k + 2] = r.z
+                    vals[4 * k + 3] = r.w
+            elif path == 0:
+                for k in range(len(vals) // 3):
+                    var v = q.rotate(Vec3(vals[3 * k], vals[3 * k + 1], vals[3 * k + 2]))
+                    vals[3 * k] = v.x
+                    vals[3 * k + 1] = v.y
+                    vals[3 * k + 2] = v.z
+
+
+def rotate_joint(mut model: NativeModel, joint_name: String, delta_world: Quat, keep_children: Bool) raises -> Quat:
+    """Turns a skin joint in the rest pose by `delta_world` (a world-space rotation about the
+    joint). The joint's local rotation becomes `R * L` with `L = Rg^-1 * delta * Rg` (`Rg` its rest
+    world rotation). `keep_children` leaves the child nodes where they are (their local transforms
+    absorb `L^-1`: only the joint's frame turns, e.g. a bone-roll fix); otherwise the chain swings
+    with it. Rotation keys of the joint become `key * L` (and the kept children's keys `L^-1 * key`),
+    so clips keep their motion relative to the rest pose. Inverse binds are rebuilt like
+    `move_joint` (`ibm' = inverse(G') * G * ibm`), so at rest the mesh does not move.
+    Returns the joint's new local rest rotation."""
+    var sk = rig_skeleton(model)
+    if sk.count() == 0:
+        raise Error("rotate_joint: the model has no skin")
+    var j = sk.find(joint_name)
+    if j < 0:
+        raise Error("rotate_joint: no joint named " + joint_name)
+    var skin = sk.skin
+    _ensure_ibm(model, skin)
+    var g_old = model.global_transforms()
+    var bind = List[Mat4]()
+    for k in range(sk.count()):
+        var nk = sk.nodes[k]
+        var ib = mat4_from_floats(model.skins[skin].inverse_bind, k * 16)
+        bind.append(g_old[nk].multiply(ib) if nk >= 0 and nk < len(g_old) else ib^)
+    var node = sk.nodes[j]
+    var rg = mat4_rotation(g_old[node])
+    var d = delta_world.normalized()
+    var l = rg.inverse().multiply(d).multiply(rg).normalized()
+    var l_inv = l.inverse()
+    var new_rot = model.nodes[node].base_rotation.multiply(l).normalized()
+    if model.nodes[node].has_matrix:
+        model.nodes[node].matrix = model.nodes[node].matrix.multiply(l.to_mat4())
+    model.nodes[node].base_rotation = new_rot
+    model.nodes[node].rotation = new_rot
+    _rotate_channels(model, node, 1, l, True)
+    if keep_children:
+        var kids = model.nodes[node].children.copy()
+        for c in kids:
+            if c < 0 or c >= len(model.nodes):
+                continue
+            var t = l_inv.rotate(model.nodes[c].base_translation)
+            var r = l_inv.multiply(model.nodes[c].base_rotation).normalized()
+            model.nodes[c].base_translation = t
+            model.nodes[c].translation = t
+            model.nodes[c].base_rotation = r
+            model.nodes[c].rotation = r
+            if model.nodes[c].has_matrix:
+                model.nodes[c].matrix = l_inv.to_mat4().multiply(model.nodes[c].matrix)
+            _rotate_channels(model, c, 0, l_inv, False)
+            _rotate_channels(model, c, 1, l_inv, False)
+    model.transforms_revision += 1
+    var g_new = model.global_transforms()
+    for k in range(sk.count()):
+        var nk = sk.nodes[k]
+        if nk < 0 or nk >= len(g_new):
+            continue
+        var ib2 = mat4_inverse(g_new[nk]).multiply(bind[k])
+        for c in range(16):
+            model.skins[skin].inverse_bind[k * 16 + c] = ib2.values[c]
+    return new_rot
 
 
 def set_dense_weights(mut model: NativeModel, set: RigMeshSet, dense: List[Float32], joints: Int):
@@ -1379,6 +1544,44 @@ def preview_camera_for(mut model: NativeModel, anim: Int, times: List[Float32], 
     return PreviewCamera(c, (hi - lo).length() * Float32(0.5) * Float32(1.08), yaw_deg, pitch_deg)
 
 
+@always_inline
+def _srgb_to_lin(c: Float32) -> Float32:
+    """0..255 sRGB -> linear 0..1 (2.2 power approximation)."""
+    var x = max(Float32(0), c) / 255
+    return x * x * (Float32(0.8) + Float32(0.2) * x) if x < 1 else Float32(1)
+
+
+@always_inline
+def _lin_to_srgb8(x: Float32) -> Int:
+    var c = max(Float32(0), min(Float32(1), x))
+    return Int(min(Float32(255), (c ** Float32(1.0 / 2.2)) * Float32(255) + Float32(0.5)))
+
+
+# Preview lights in view space (x right, y up, z toward the camera): a warm key from upper left,
+# a cool fill from the right, a rim from behind and a sky / ground hemisphere ambient.
+comptime PREVIEW_KEY_GAIN: Float32 = 2.2
+comptime PREVIEW_FILL_GAIN: Float32 = 0.75
+comptime PREVIEW_RIM_GAIN: Float32 = 0.35
+comptime PREVIEW_SKY: Float32 = 0.55
+comptime PREVIEW_GROUND: Float32 = 0.25
+comptime PREVIEW_EXPOSURE_TARGET: Float32 = 0.18   # linear mid-grey the lit mesh is exposed to
+comptime PREVIEW_EXPOSURE_MAX: Float32 = 4.0
+
+
+def preview_background(size: Int) -> List[UInt32]:
+    """The preview backdrop: a neutral grey vertical gradient (light top, darker floor), light
+    enough that dark textures stand out against it."""
+    var img = List[UInt32](length=size * size, fill=UInt32(0xFF000000))
+    for y in range(size):
+        var t = Float32(y) / Float32(max(1, size - 1))
+        var c = Int(Float32(150) - Float32(58) * t)
+        var b = min(255, c + 8)
+        var px = UInt32(0xFF000000) | (UInt32(c) << 16) | (UInt32(c + 2) << 8) | UInt32(b)
+        for x in range(size):
+            img[y * size + x] = px
+    return img^
+
+
 def render_rig_frame(
     mut model: NativeModel,
     cam: PreviewCamera,
@@ -1387,20 +1590,27 @@ def render_rig_frame(
     heat_joint: Int = -1,
 ) -> List[UInt32]:
     """One ARGB frame of the model in its current pose (call `sample_clip` / `reset_to_rest` first):
-    Lambert-shaded triangles with textures, vertex colours or base colour (or a weight heatmap of
-    skin joint `heat_joint`), a ground line, and the skeleton (bones + joints) drawn on top."""
-    var img = List[UInt32](length=size * size, fill=UInt32(0xFF24262B))
+    smooth-shaded triangles (textures, vertex colours or base colour in linear light; key + fill +
+    rim + hemisphere ambient, auto-exposed to a mid-grey and tone-mapped) on a grey gradient, or a
+    weight heatmap of skin joint `heat_joint`, with the skeleton (bones + joints) drawn on top."""
+    var img = preview_background(size)
     var depth = List[Float32](length=size * size, fill=Float32(-1e30))
+    var hdr = List[Float32](length=size * size * 3, fill=0)
+    var lum_sum = Float64(0)
+    var lum_n = 0
     var scale = Float32(size) * Float32(0.5) / cam.radius
     var half = Float32(size) * Float32(0.5)
-    var light = Vec3(0.35, 0.62, 0.70).normalized()
+    var key = Vec3(-0.45, 0.62, 0.64).normalized()
+    var fill = Vec3(0.70, 0.15, 0.70).normalized()
     var skin = rig_skin_index(model)
-    # ground line at the lowest rest point is drawn after meshes as a faint grid row
+    var heat_any = heat_joint >= 0
     for m in range(len(model.meshes)):
         var n = model.meshes[m].vertex_count()
         if n == 0:
             continue
-        var p = posed_vertices(model, m)
+        var ppos = List[Float32]()
+        var pnrm = List[Float32]()
+        posed_vertices_normals(model, m, ppos, pnrm)
         var heat = heat_joint >= 0 and is_skinned_mesh(model, m, skin)
         var heat_w = List[Float32]()
         if heat:
@@ -1411,47 +1621,55 @@ def render_rig_frame(
         var has_color = len(mesh.colors) >= 4 * n
         var tex = mesh.texture
         var textured = tex >= 0 and tex < len(model.textures) and len(mesh.texcoords) >= 2 * n and model.textures[tex].width > 0
+        var smooth = len(pnrm) == 3 * n
+        var alpha_tested = mesh.alpha_mode != 0
         var sx = List[Float32](capacity=n)
         var sy = List[Float32](capacity=n)
         var sz = List[Float32](capacity=n)
         var vv = List[Vec3](capacity=n)
+        var vn = List[Vec3](capacity=n if smooth else 0)
+        var origin = cam.view(Vec3())
         for v in range(n):
-            var q = cam.view(Vec3(p[3 * v], p[3 * v + 1], p[3 * v + 2]))
+            var q = cam.view(Vec3(ppos[3 * v], ppos[3 * v + 1], ppos[3 * v + 2]))
             vv.append(q)
             sx.append(half + q.x * scale)
             sy.append(half - q.y * scale)
             sz.append(q.z)
+            if smooth:
+                vn.append(cam.view(Vec3(pnrm[3 * v], pnrm[3 * v + 1], pnrm[3 * v + 2])) - origin)
+        var base_r = _srgb_to_lin(_channel(mesh.base_color, 0))
+        var base_g = _srgb_to_lin(_channel(mesh.base_color, 1))
+        var base_b = _srgb_to_lin(_channel(mesh.base_color, 2))
         for f in range(0, len(mesh.indices) - 2, 3):
             var a = mesh.indices[f]
             var b = mesh.indices[f + 1]
             var c = mesh.indices[f + 2]
-            var nrm = (vv[b] - vv[a]).cross(vv[c] - vv[a])
-            var nl = nrm.length()
-            if nl <= 0:
+            var fnrm = (vv[b] - vv[a]).cross(vv[c] - vv[a])
+            var fl = fnrm.length()
+            if fl <= 0:
                 continue
-            nrm = nrm * (Float32(1.0) / nl)
-            var shade = Float32(0.32) + Float32(0.68) * abs(nrm.dot(light))
+            fnrm = fnrm * (Float32(1.0) / fl)
+            # albedo (linear) per corner
             var r: Float32 = 0
             var g: Float32 = 0
             var bl: Float32 = 0
             if heat:
-                var w = (heat_w[a] + heat_w[b] + heat_w[c]) / 3
-                var hc = _heat(w)
-                r = hc[0]
-                g = hc[1]
-                bl = hc[2]
+                var hc = _heat((heat_w[a] + heat_w[b] + heat_w[c]) / 3)
+                r = _srgb_to_lin(hc[0])
+                g = _srgb_to_lin(hc[1])
+                bl = _srgb_to_lin(hc[2])
             elif has_color and not textured:
                 for k in [a, b, c]:
-                    r += Float32(Int(mesh.colors[4 * k]))
-                    g += Float32(Int(mesh.colors[4 * k + 1]))
-                    bl += Float32(Int(mesh.colors[4 * k + 2]))
+                    r += _srgb_to_lin(Float32(Int(mesh.colors[4 * k])))
+                    g += _srgb_to_lin(Float32(Int(mesh.colors[4 * k + 1])))
+                    bl += _srgb_to_lin(Float32(Int(mesh.colors[4 * k + 2])))
                 r /= 3
                 g /= 3
                 bl /= 3
             else:
-                r = _channel(mesh.base_color, 0)
-                g = _channel(mesh.base_color, 1)
-                bl = _channel(mesh.base_color, 2)
+                r = base_r
+                g = base_g
+                bl = base_b
             var x0 = max(0, Int(min(sx[a], min(sx[b], sx[c]))))
             var x1 = min(size - 1, Int(max(sx[a], max(sx[b], sx[c]))) + 1)
             var y0 = max(0, Int(min(sy[a], min(sy[b], sy[c]))))
@@ -1472,7 +1690,13 @@ def render_rig_frame(
                     var k = py * size + px
                     if z <= depth[k]:
                         continue
-                    depth[k] = z
+                    var nrm = fnrm
+                    if smooth:
+                        var sn = vn[a] * w0 + vn[b] * w1 + vn[c] * w2
+                        if sn.length() > Float32(1e-6):
+                            nrm = sn.normalized()
+                    if nrm.z < 0:      # double-sided: light the side facing the camera
+                        nrm = nrm * Float32(-1)
                     var cr = r
                     var cg = g
                     var cb = bl
@@ -1485,14 +1709,42 @@ def render_rig_frame(
                         var tx = min(t.width - 1, max(0, Int(u_wrap * Float32(t.width))))
                         var ty = min(t.height - 1, max(0, Int(v_wrap * Float32(t.height))))
                         var texel = t.pixels[ty * t.width + tx]
-                        cr = _channel(texel, 0) * r / 255
-                        cg = _channel(texel, 1) * g / 255
-                        cb = _channel(texel, 2) * bl / 255
-                    var pix = UInt32(0xFF000000)
-                    pix |= UInt32(Int(min(Float32(255), cr * shade))) << 16
-                    pix |= UInt32(Int(min(Float32(255), cg * shade))) << 8
-                    pix |= UInt32(Int(min(Float32(255), cb * shade)))
-                    img[k] = pix
+                        if alpha_tested and (texel >> 24) < UInt32(128):
+                            continue    # cut-out texel (hair cards, straps): leave what is behind
+                        cr = _srgb_to_lin(_channel(texel, 0)) * r
+                        cg = _srgb_to_lin(_channel(texel, 1)) * g
+                        cb = _srgb_to_lin(_channel(texel, 2)) * bl
+                    depth[k] = z
+                    var lit: Float32
+                    if heat:
+                        lit = Float32(0.55) + Float32(0.45) * max(Float32(0), nrm.dot(key))
+                    else:
+                        var hemi = PREVIEW_GROUND + (PREVIEW_SKY - PREVIEW_GROUND) * (Float32(0.5) + Float32(0.5) * nrm.y)
+                        var rim = Float32(1) - max(Float32(0), nrm.z)
+                        lit = hemi + PREVIEW_KEY_GAIN * max(Float32(0), nrm.dot(key)) + PREVIEW_FILL_GAIN * max(Float32(0), nrm.dot(fill))
+                        lit += PREVIEW_RIM_GAIN * rim * rim * rim
+                    hdr[3 * k] = cr * lit
+                    hdr[3 * k + 1] = cg * lit
+                    hdr[3 * k + 2] = cb * lit
+    # auto exposure over the covered pixels (log average), then a soft shoulder tone curve
+    for k in range(size * size):
+        if depth[k] > Float32(-1e29):
+            var l = Float32(0.2126) * hdr[3 * k] + Float32(0.7152) * hdr[3 * k + 1] + Float32(0.0722) * hdr[3 * k + 2]
+            lum_sum += log(Float64(max(Float32(1e-4), l)))
+            lum_n += 1
+    var gain = Float32(1)
+    if lum_n > 0 and not heat_any:
+        var avg = Float32(exp(lum_sum / Float64(lum_n)))
+        gain = max(Float32(0.6), min(PREVIEW_EXPOSURE_MAX, PREVIEW_EXPOSURE_TARGET / max(Float32(1e-4), avg)))
+    for k in range(size * size):
+        if depth[k] <= Float32(-1e29):
+            continue
+        var pix = UInt32(0xFF000000)
+        for ch in range(3):
+            var x = hdr[3 * k + ch] * gain
+            var tm = x * (Float32(1) + x / Float32(9)) / (Float32(1) + x)   # Reinhard, white point 3
+            pix |= UInt32(_lin_to_srgb8(tm)) << UInt32(16 - 8 * ch)
+        img[k] = pix
     if show_skeleton:
         var sk_nodes = List[Int]()
         if skin >= 0:
@@ -1563,7 +1815,7 @@ def render_preview(
         var tile = max(32, min(size, 1024 // cols))
         var sw = cols * tile
         var sh = rows * tile
-        var sheet = List[UInt32](length=sw * sh, fill=UInt32(0xFF1A1B1F))
+        var sheet = List[UInt32](length=sw * sh, fill=UInt32(0xFF3A3D44))
         for i in range(count):
             var ox = (i % cols) * tile
             var oy = (i // cols) * tile

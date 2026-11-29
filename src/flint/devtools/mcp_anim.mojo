@@ -5,6 +5,8 @@
   - `anim.job_status`     State / result of an async job (the output GLB is written, with undo, here).
   - `anim.inspect_rig`    Joints, vertices per joint, joints outside the mesh, left / right asymmetry.
   - `anim.move_joint`     Move a joint (rest pose), inverse binds rebuilt, optional UniRig re-skin.
+  - `anim.rotate_joint`   Turn a joint (rest pose) about a world axis / by a quaternion / to a local
+                          rotation, children kept or carried, inverse binds rebuilt.
   - `anim.edit_weights`   smooth / set / add / mirror / prune / normalize on a selection.
   - `anim.retarget_clip`  BVH onto a `mixamorig:` rig (root motion kept or in place), foot metrics.
   - `anim.preview_clip`   CPU-rendered PNG frames + contact sheet of a clip (or the rest pose).
@@ -53,8 +55,10 @@ from flint.studio.rig_ops import (
     fmt_vec3_json,
     inspect_rig_json,
     list_sockets_json,
+    joint_world_rotation,
     move_joint,
     render_preview,
+    rotate_joint,
     reskin_with_skinner,
     retarget_into,
     rig_commit,
@@ -76,8 +80,8 @@ comptime ANIM_MAX_JOBS: Int = 4
 
 def is_anim_tool(name: String) -> Bool:
     for t in [
-        "anim.auto_rig", "anim.job_status", "anim.inspect_rig", "anim.move_joint", "anim.edit_weights",
-        "anim.retarget_clip", "anim.preview_clip", "anim.attach_prop", "anim.list_sockets",
+        "anim.auto_rig", "anim.job_status", "anim.inspect_rig", "anim.move_joint", "anim.rotate_joint",
+        "anim.edit_weights", "anim.retarget_clip", "anim.preview_clip", "anim.attach_prop", "anim.list_sockets",
     ]:
         if name == t:
             return True
@@ -91,6 +95,7 @@ def anim_tools_list_json() -> String:
         + ',{"name":"anim.job_status","description":"State of an async anim job (running or done); when done the result is returned and the output GLB is written (undoable).","inputSchema":{"type":"object","required":["job_id"],"properties":{"job_id":{"type":"integer"}}}}'
         + ',{"name":"anim.inspect_rig","description":"Inspects a skinned GLB: joints (name, parent, rest world pos, dominant vertex count, inside mesh), unweighted vertices, joints outside the mesh and left/right asymmetry about the root x plane.","inputSchema":{"type":"object","required":["glb"],"properties":{"glb":{"type":"string"}}}}'
         + ',{"name":"anim.move_joint","description":"Moves a joint of a skinned GLB in the rest pose to world_pos (or by delta), keeping children in place or carrying them, rebuilds inverse binds (mesh unchanged at rest) and optionally re-skins with the UniRig skinner for the new joints. Writes output_glb (default: glb), undoable.","inputSchema":{"type":"object","required":["glb","joint"],"properties":{"glb":{"type":"string"},"joint":{"type":"string"},"world_pos":{"type":"array"},"delta":{"type":"array"},"keep_children":{"type":"boolean"},"reskin":{"type":"boolean"},"model_dir":{"type":"string"},"seed":{"type":"integer"},"output_glb":{"type":"string"}}}}'
+        + ',{"name":"anim.rotate_joint","description":"Rotates a joint of a skinned GLB in the rest pose: axis [x,y,z] + angle_deg (world axis through the joint), delta [x,y,z,w] (world-space quaternion) or local_rotation [x,y,z,w] (absolute local rest rotation). keep_children true (default) leaves the children where they are (only the joint frame turns, e.g. a bone-roll fix); false swings the chain with it. Rotation keys keep their motion relative to the rest pose; inverse binds are rebuilt (mesh unchanged at rest). Writes output_glb (default: glb), undoable.","inputSchema":{"type":"object","required":["glb","joint"],"properties":{"glb":{"type":"string"},"joint":{"type":"string"},"axis":{"type":"array"},"angle_deg":{"type":"number"},"delta":{"type":"array"},"local_rotation":{"type":"array"},"keep_children":{"type":"boolean"},"output_glb":{"type":"string"}}}}'
         + ',{"name":"anim.edit_weights","description":"Edits skin weights: op smooth|set|add|mirror|prune|normalize on a selection {kind: all|sphere|box|ids|dominant_joint, center, radius, falloff, min, max, ids, joint}; strength (set target, add amount, smooth blend, prune threshold), iterations, from_side left|right for mirror. Returns changed count and edge stretch before/after (skinning.edge_stretch). Writes output_glb (default: glb), undoable.","inputSchema":{"type":"object","required":["glb","op"],"properties":{"glb":{"type":"string"},"op":{"type":"string","enum":["smooth","set","add","mirror","prune","normalize"]},"joint":{"type":"string"},"selection":{"type":"object"},"strength":{"type":"number"},"iterations":{"type":"integer"},"from_side":{"type":"string"},"output_glb":{"type":"string"}}}}'
         + ',{"name":"anim.retarget_clip","description":"Retargets a BVH clip (SOMA/MotionBricks/GEM-X or Mixamo-named) onto a mixamorig rig GLB as animation name; root_motion keep|in_place. Returns frames, duration, foot slide and floor penetration. Writes output_glb (default: rig_glb), undoable.","inputSchema":{"type":"object","required":["rig_glb","clip"],"properties":{"rig_glb":{"type":"string"},"clip":{"type":"string"},"name":{"type":"string"},"root_motion":{"type":"string","enum":["keep","in_place"]},"output_glb":{"type":"string"}}}}'
         + ',{"name":"anim.preview_clip","description":"Renders a GLB clip (animation name or index; none: rest pose) with the CPU skin + rasteriser into PNG frames and a contact sheet in out_dir, at times[] or fps over the clip. Optional skeleton overlay and heatmap_joint weight view.","inputSchema":{"type":"object","required":["glb","out_dir"],"properties":{"glb":{"type":"string"},"animation":{"type":"string"},"times":{"type":"array"},"fps":{"type":"number"},"size":{"type":"integer"},"yaw":{"type":"number"},"pitch":{"type":"number"},"out_dir":{"type":"string"},"skeleton":{"type":"boolean"},"heatmap_joint":{"type":"string"}}}}'
@@ -125,6 +130,10 @@ def _arg_quat(doc: JsonDocument, node: Int) -> Tuple[Bool, Quat]:
             return (False, Quat())
         c.append(Float32(doc.nodes[e].number))
     return (True, Quat(c[0], c[1], c[2], c[3]).normalized())
+
+
+def _fmt_quat_json(q: Quat) -> String:
+    return "[" + String(Float64(q.x)) + "," + String(Float64(q.y)) + "," + String(Float64(q.z)) + "," + String(Float64(q.w)) + "]"
 
 
 def _arg_numbers(doc: JsonDocument, node: Int) -> List[Float64]:
@@ -505,6 +514,49 @@ def _dispatch(
             '{"ok":true,"joint":' + json_quote(sk.names[j]) + ',"from":' + fmt_vec3_json(old) + ',"to":' + fmt_vec3_json(target)
             + ',"keep_children":' + ("true" if keep else "false") + ',"inverse_binds_rebuilt":' + String(len(model.skins[sk.skin].joints))
             + ',"reskinned_verts":' + String(reskinned) + ',"stretch":' + stretch.json()
+            + ',"output_glb":' + json_quote(out) + ',"revision":' + String(rev) + "}",
+        )
+
+    if tool_name == "anim.rotate_joint":
+        var path = sanitize_output_path(ws, doc.text(doc.object_get(args, "glb"), ""))
+        var raw_out = doc.text(doc.object_get(args, "output_glb"), "")
+        var out = sanitize_output_path(ws, raw_out) if raw_out.byte_length() > 0 else path
+        var joint = doc.text(doc.object_get(args, "joint"), "")
+        var model = rig_load(path)
+        var sk = rig_skeleton(model)
+        var j = sk.find(joint)
+        if j < 0:
+            return _err("no joint named " + joint)
+        var node = sk.nodes[j]
+        var old_local = model.nodes[node].base_rotation
+        var rg = joint_world_rotation(model, sk.names[j])
+        var delta: Quat
+        var ax = _arg_vec3(doc, doc.object_get(args, "axis"))
+        var dq = _arg_quat(doc, doc.object_get(args, "delta"))
+        var lr = _arg_quat(doc, doc.object_get(args, "local_rotation"))
+        if ax[0]:
+            if ax[1].length() < Float32(1e-6):
+                return _err("axis must be non-zero")
+            var deg = doc.number(doc.object_get(args, "angle_deg"), 0.0)
+            delta = Quat.from_axis_angle(ax[1].normalized(), Float32(deg * 0.017453292519943295))
+        elif dq[0]:
+            delta = dq[1]
+        elif lr[0]:
+            # local R1 = R0 * L  ->  world delta = Rg * L * Rg^-1
+            var l = old_local.inverse().multiply(lr[1])
+            delta = rg.multiply(l).multiply(rg.inverse()).normalized()
+        else:
+            return _err("pass axis + angle_deg, delta [x,y,z,w] or local_rotation [x,y,z,w]")
+        var keep = doc.boolean(doc.object_get(args, "keep_children"), True)
+        var new_local = rotate_joint(model, sk.names[j], delta, keep)
+        var new_world = joint_world_rotation(model, sk.names[j])
+        var stretch = stretch_probe(model)
+        var rev = rig_commit(studio, out, model, "anim.rotate_joint " + sk.names[j])
+        return (
+            False,
+            '{"ok":true,"joint":' + json_quote(sk.names[j]) + ',"from":' + _fmt_quat_json(old_local) + ',"to":' + _fmt_quat_json(new_local)
+            + ',"world_rotation":' + _fmt_quat_json(new_world) + ',"keep_children":' + ("true" if keep else "false")
+            + ',"inverse_binds_rebuilt":' + String(len(model.skins[sk.skin].joints)) + ',"stretch":' + stretch.json()
             + ',"output_glb":' + json_quote(out) + ',"revision":' + String(rev) + "}",
         )
 
