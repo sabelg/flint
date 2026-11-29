@@ -18,7 +18,7 @@ from flint.anim.retarget import (
 )
 from flint.anim.retarget_ik import (
     RetargetIkConfig, RetargetBody, SolePoint, BodyCapsule, retarget_ik, retarget_report, humanoid_limits,
-    limit_rotation, retarget_body_from_model,
+    limit_rotation, retarget_body_from_model, contact_phases,
 )
 
 
@@ -56,10 +56,13 @@ def _rz(a: Float32) -> Quat:
     return Quat.from_axis_angle(Vec3(0, 0, 1), a)
 
 
-def synthetic_walk(skel: RetargetSkeleton, frames: Int, rate: Float32) -> RetargetClip:
+def synthetic_walk(skel: RetargetSkeleton, frames: Int, rate: Float32, slide: Float32 = 0,
+                   twist: Float32 = 0) -> RetargetClip:
     """One step cycle per second: thighs swing +-0.45 rad, knees flex in swing, arms hang 3 deg
     from vertical and swing against the legs, the head nods 70 deg down every other step. The
-    root moves so the lower ankle stays planted and the lowest sole point touches y = 0."""
+    root moves so the lower ankle stays planted and the lowest sole point touches y = 0. With
+    `slide` (m/s) or `twist` (rad) the feet are kept level, the planted ankle drifts forward and
+    the feet yaw back and forth, the way noisy mocap skates."""
     var clip = RetargetClip(skel.copy(), rate)
     var n = skel.count()
     var idx = List[Int]()
@@ -83,6 +86,12 @@ def synthetic_walk(skel: RetargetSkeleton, frames: Int, rate: Float32) -> Retarg
             local[idx[4 + side]] = _rx(0.35 * sin(p)).multiply(_rz(down))
         var nod = sin(ph * 0.5)
         local[idx[6]] = _rx(1.22 * max(Float32(0), nod) * max(Float32(0), nod))
+        if slide != 0 or twist != 0:
+            # level feet (counter-rotated against thigh and knee), twisting about +Y
+            for side in range(2):
+                var leg = local[idx[side * 2]].multiply(local[idx[side * 2 + 1]]).normalized()
+                var tw = Quat.from_axis_angle(Vec3(0, 1, 0), twist * sin(ph * 2.0 + Float32(side)))
+                local[idx[7 + side]] = leg.conjugate().multiply(tw).normalized()
         skel.world(local, root, wp, wr)
         # lowest sole point on the floor
         var low: Float32 = 1e9
@@ -95,7 +104,7 @@ def synthetic_walk(skel: RetargetSkeleton, frames: Int, rate: Float32) -> Retarg
         var stance = 0 if wp[idx[7]].y <= wp[idx[8]].y else 1
         if stance == prev_stance:
             var d = prev_ankle - wp[idx[7 + stance]]
-            root = Vec3(root.x + d.x, root.y, root.z + d.z)
+            root = Vec3(root.x + d.x, root.y, root.z + d.z + slide / rate)
             skel.world(local, root, wp, wr)
         prev_stance = stance
         prev_ankle = wp[idx[7 + stance]]
@@ -160,8 +169,66 @@ def test_synthetic_walk_gate() raises:
     # skate well below both the plain transfer and the scaled source
     assert_true(rf.skate <= 0.5 * rp.skate and rf.skate <= 0.5 * rf.skate_source, "foot skating: " + String(rf.skate))
     assert_true(rf.jerk_ratio <= 2.5, "jitter: " + String(rf.jerk_ratio))
+    assert_true(full.lock_phases >= 6, "foot-lock phases on both feet: " + String(full.lock_phases))
+    assert_true(rf.knee_jump_max <= rp.knee_jump_max + 1, "no knee snaps beyond the plain IK: " + String(rf.knee_jump_max))
     assert_true(rf.direction_error_mean <= 12, "effector direction error: " + String(rf.direction_error_mean))
     print("  synthetic walk gate ok")
+
+
+def test_foot_lock_gate() raises:
+    """A source whose planted feet drift 6 cm/s and twist +-0.2 rad: foot locking holds the
+    planted point (ankle, or the toes once the heel is up) and the heading, the old pin-only
+    path (`foot_lock` off) lets the toes swing with the twist."""
+    var src_skel = humanoid(0.43, 0.13, 0.1)
+    var tgt = humanoid(0.36, 0.1, 0.12)
+    var src = synthetic_walk(src_skel, 240, 60, 0.06, 0.2)
+    var sm = detect_humanoid_roles(src.skeleton)
+    var tm = detect_humanoid_roles(tgt)
+    var body = target_body(tgt)
+    var old_cfg = RetargetIkConfig()
+    old_cfg.foot_lock = False
+    var old = retarget_ik(src, tgt, sm, tm, List[Int](), body, old_cfg)
+    var ro = retarget_report(src, old, body)
+    var cfg = RetargetIkConfig()
+    var res = retarget_ik(src, tgt, sm, tm, List[Int](), body, cfg)
+    var rl = retarget_report(src, res, body)
+    print("  pin only:", ro)
+    print("  locked:  ", rl)
+    print("  lock phases", res.lock_phases, "hip_drop_max", res.hip_drop_max)
+    assert_true(res.lock_phases >= 6, "contact phases on both feet: " + String(res.lock_phases))
+    assert_true(rl.planted_slide_source > 0.03, "the source's planted feet slide: " + String(rl.planted_slide_source))
+    assert_true(rl.planted_slide <= 0.1 * rl.planted_slide_source, "locked feet hold still: " + String(rl.planted_slide))
+    assert_true(rl.planted_slide <= 0.5 * ro.planted_slide, "better than pinning the ankle only: " + String(ro.planted_slide))
+    # what is left is the swing foot dragging near the floor, which the source does too
+    assert_true(rl.skate_floor <= 0.75 * rl.skate_floor_source and rl.skate_floor < ro.skate_floor,
+                "skating below the source and the pin-only path: " + String(rl.skate_floor))
+    assert_true(rl.penetration_max <= 0.005 and rl.float_mean <= 0.01, "soles on / above the floor")
+    assert_true(rl.jerk_ratio <= 2.5, "no pops at lock boundaries: " + String(rl.jerk_ratio))
+    # the knee's fastest frames come from early swing (shorter target legs), with or without
+    # locking: the lock must not add to them
+    assert_true(rl.knee_jump_max <= ro.knee_jump_max + 1, "no knee snaps from locking: " + String(rl.knee_jump_max))
+    print("  foot lock gate ok")
+
+
+def test_contact_phases() raises:
+    """Hysteresis, gap filling and the minimum duration of `contact_phases`."""
+    var h = List[Float32]()
+    var v = List[Float32]()
+    # 0-9 high, 10-29 down (frame 20 a small hop to 1.3 x h_on: stays on by hysteresis),
+    # 30-31 up (a 2-frame gap: filled), 32-49 down, 50-59 high, 60-61 down (too short)
+    for f in range(70):
+        var hh: Float32 = 1.0
+        if (f >= 10 and f < 30) or (f >= 32 and f < 50) or (f >= 60 and f < 62):
+            hh = 0.0
+        if f == 20:
+            hh = 0.13
+        h.append(hh)
+        v.append(0.0)
+    var c = contact_phases(h, v, 0.1, 1.0, 1.6, 4, 2)
+    for f in range(70):
+        var want = f >= 10 and f < 50
+        assert_equal(c[f], want, "frame " + String(f))
+    print("  contact phases (hysteresis, gaps, minimum duration) ok")
 
 
 def test_limits() raises:
@@ -260,4 +327,6 @@ def main() raises:
     test_limits()
     test_body_from_model()
     test_synthetic_walk_gate()
+    test_contact_phases()
+    test_foot_lock_gate()
     print("=== IK retargeting: all passed ===")
