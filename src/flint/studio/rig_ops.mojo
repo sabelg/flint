@@ -1381,8 +1381,8 @@ def _find_node_suffix(model: NativeModel, names: List[String]) -> Int:
 
 
 def foot_metrics(mut model: NativeModel, anim: Int, mut rep: RetargetReport):
-    """Foot slide (horizontal travel of a foot joint while it is within 3 cm of its lowest height,
-    summed over both feet) and floor penetration (deepest a foot joint goes below its rest height),
+    """Foot slide (horizontal travel of a foot joint while it is within 1 cm of its lowest height,
+    summed over both feet; a wider band counts swing frames of feet that plant at the true floor) and floor penetration (deepest a foot joint goes below its rest height),
     sampled at every key time of the clip."""
     var left = rep.left_foot
     var right = rep.right_foot
@@ -1417,7 +1417,7 @@ def foot_metrics(mut model: NativeModel, anim: Int, mut rep: RetargetReport):
         for fi in range(1, nf):
             var a = pos[k][fi - 1]
             var b = pos[k][fi]
-            if a.y < low + Float32(0.03) and b.y < low + Float32(0.03):
+            if a.y < low + Float32(0.01) and b.y < low + Float32(0.01):
                 var dx = b.x - a.x
                 var dz = b.z - a.z
                 slide += sqrt(dx * dx + dz * dz)
