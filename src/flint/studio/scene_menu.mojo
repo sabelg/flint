@@ -45,6 +45,7 @@ comptime WINDOW_CONSOLE = 40
 comptime HELP_SHORTCUTS = 41
 comptime HELP_PALETTE = 42
 comptime PIVOT_MODE = 43
+comptime TWEAKS = 44
 
 
 struct SceneMenu(Movable):
@@ -89,10 +90,11 @@ struct SceneMenu(Movable):
         self.bar.item(PIVOT_MODE, "Pivot: Bounds Centre", "", True, True)
         self.bar.add_group("Play", 50)
         self.bar.item(PLAY, "Play scene", "F5")
-        self.bar.item(PAUSE, "Pause simulation", "F6")
+        self.bar.item(PAUSE, "Pause simulation", "Shift+F6")
         self.bar.item(STOP, "Stop and restore", "Shift+F5")
         self.bar.item(STEP, "Step frame", "F7")
         self.bar.item(RELOAD_SO, "Reload .so", "Ctrl+B", True, True)
+        self.bar.item(TWEAKS, "PIE Tweaks", "F6", True, False, 0)
         self.bar.add_group("Tools", 58)
         self.bar.item(LIBRARY, "Move Library", "", self.has_project and self.has_launcher)
         self.bar.item(SOURCE, "Source editor", "F8")
@@ -124,11 +126,13 @@ struct SceneMenu(Movable):
         snap_enabled: Bool,
         show_navmesh: Bool,
         show_colliders: Bool,
+        pie_tweaks_open: Bool = False,
     ):
-        """Syncs visual checkmarks on toggle items (`Snap`, `NavMesh`, `Colliders`)."""
+        """Syncs visual checkmarks on toggle items (`Snap`, `NavMesh`, `Colliders`, `PIE Tweaks`)."""
         self.bar.set_item_checked(SNAP, snap_enabled)
         self.bar.set_item_checked(TOGGLE_NAV_OVERLAY, show_navmesh)
         self.bar.set_item_checked(TOGGLE_COL_OVERLAY, show_colliders)
+        self.bar.set_item_checked(TWEAKS, pie_tweaks_open)
 
     def __moveinit__(out self, deinit existing: Self):
         self.bar = existing.bar^

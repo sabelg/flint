@@ -19,6 +19,8 @@ from std.math import isfinite, max
 from flint.assets.json import JsonDocument, parse_json
 from flint.core.math import Quat, Vec3
 from flint.devtools.acp_client import (
+    ACP_FAILED,
+    ACP_READY,
     ACP_ERR_INVALID_PARAMS,
     ACP_ERR_NOT_FOUND,
     ACP_ERR_REFUSED,
@@ -67,6 +69,7 @@ from flint.studio.agent_bus import (
     ACT_ENTITY_SPAWN,
     ACT_ENTITY_TRANSFORM,
     ACT_MATERIAL_STYLE,
+    AGENT_STATUS_IDLE,
     APPROVAL_EDITS,
     APPROVAL_SRC_ACP_PERM,
     APPROVAL_SRC_ACP_RUN,
@@ -80,6 +83,7 @@ from flint.studio.agent_bus import (
     GHOST_TRANSFORM,
     ROLE_GAMEPLAY_CODER,
     ROLE_SCENE_BUILDER,
+    STEP_REJECTED,
     AgentGhostPreview,
     AgentTelemetryBus,
     PendingApproval,
@@ -93,6 +97,7 @@ from flint.studio.code_drawer import (
     CODE_MODE_DIFF_UNIFIED,
     CodeDrawer,
 )
+from flint.studio.agent_launch import AgentChoice, session_preamble
 from flint.studio.notifications import (
     TOAST_AGENT,
     TOAST_ERROR,
@@ -412,9 +417,29 @@ struct StudioAgentRuntime(Movable):
     var mcp_events_processed: UInt64
     var acp_events_processed: UInt64
     var _last_mcp_toast_sec: Float64
+    var agent_label: String  # who answers, e.g. "Claude Code"; empty when no agent is configured
+    var stderr_path: String  # the agent's own log, for when it fails to start
+    var pending_prompt: String  # typed before the agent was ready; sent once it is
+    var pending_role: UInt8
+    var briefed_session: String  # the ACP session that already had the Studio preamble
+    var followup_agents: List[UInt32]  # prompts queued while a turn ran, sent in order after it
+    var followup_roles: List[UInt8]
+    var followup_texts: List[String]
+    var swallow_done: Int  # ends of turns that were steered away: their turn is already closed
+    var _swallowed_prompt_id: Int  # ACP `prompt_id` already marked for swallowing (-1 = none)
 
     def __init__(out self):
         self.acp = AcpClient()
+        self.agent_label = String()
+        self.stderr_path = String("/dev/null")
+        self.pending_prompt = String()
+        self.pending_role = ROLE_SCENE_BUILDER
+        self.briefed_session = String()
+        self.followup_agents = List[UInt32]()
+        self.followup_roles = List[UInt8]()
+        self.followup_texts = List[String]()
+        self.swallow_done = 0
+        self._swallowed_prompt_id = -1
         self.acp_agent_id = 0
         self.acp_command = String()
         self.workspace_root = String(".")
@@ -451,9 +476,162 @@ struct StudioAgentRuntime(Movable):
             return False
         var aid = self._ensure_role_session(bus, role)
         self.acp_agent_id = aid
+        self.swallow_done = 0
+        self._swallowed_prompt_id = -1
         if self.mcp_socket_path.byte_length() > 0:
             self.acp.configure_studio_mcp_socket(self.flint_bin_path, self.mcp_socket_path)
-        return self.acp.start(self.acp_command, self.workspace_root, "/dev/null", now_sec)
+        return self.acp.start(self.acp_command, self.workspace_root, self.stderr_path, now_sec)
+
+    def configure_agent(
+        mut self,
+        choice: AgentChoice,
+        workspace_root: String,
+        mcp_socket_path: String,
+        flint_bin_path: String,
+        stderr_path: String = "/dev/null",
+    ):
+        """Remembers which agent to start (see `flint.studio.agent_launch`); it starts on the first prompt."""
+        self.agent_label = choice.label
+        self.stderr_path = stderr_path if stderr_path.byte_length() > 0 else String("/dev/null")
+        self.configure_acp(choice.command, workspace_root, mcp_socket_path, flint_bin_path)
+
+    def agent_configured(self) -> Bool:
+        return self.acp_command.byte_length() > 0
+
+    def _briefed(mut self, role: UInt8, text: String) -> String:
+        """The prompt with Studio's preamble in front, the first time in each ACP session."""
+        if self.acp.session_id.byte_length() > 0 and self.acp.session_id == self.briefed_session:
+            return text
+        self.briefed_session = self.acp.session_id
+        return session_preamble(role, self.workspace_root) + text
+
+    def submit_prompt(
+        mut self,
+        mut bus: AgentTelemetryBus,
+        agent_id: UInt32,
+        role: UInt8,
+        text: String,
+        mut toasts: ToastManager,
+        now_sec: Float64 = 0.0,
+        queue_if_busy: Bool = False,
+    ) -> Int:
+        """Hands a prompt from the Agents panel to the real agent, starting it if it is not
+        running. The caller has already opened the turn. Returns 1 when sent, 0 when it waits for
+        the agent to come up or (with `queue_if_busy`, as after a steer) for its turn to wind
+        down; `poll_runtime` sends it then. -1 when no agent can take it."""
+        if text.byte_length() == 0:
+            return -1
+        if not self.agent_configured():
+            return -1
+        if self.acp.active() and self.acp.state == ACP_READY and not self.acp.busy():
+            if self.acp.send_prompt(self._briefed(role, text), now_sec):
+                self.acp_agent_id = agent_id
+                return 1
+        if self.acp.active() and self.acp.busy() and (queue_if_busy or (self.swallow_done > 0 and self.pending_prompt.byte_length() == 0)):
+            self.acp_agent_id = agent_id
+            self.pending_prompt = text
+            self.pending_role = role
+            return 0
+        if self.acp.active() and self.acp.busy():
+            _ = toasts.push(TOAST_WARN, self.agent_label + " is busy", "Press Enter to steer it, or Shift+Enter to queue")
+            bus.end_turn(agent_id, "busy", now_sec)
+            return -1
+        if not self.acp.active():
+            if not self.acp.start(self.acp_command, self.workspace_root, self.stderr_path, now_sec):
+                self.pending_prompt = String()
+                _ = toasts.push(TOAST_ERROR, "Could not start " + self.agent_label, self.acp.problem, own_job=True)
+                bus.end_turn(agent_id, "error", now_sec)
+                return -1
+            self.swallow_done = 0
+            self._swallowed_prompt_id = -1
+            _ = toasts.push(TOAST_AGENT, "Starting " + self.agent_label, "Your request is sent once it connects")
+        if self.acp.active() and self.pending_prompt.byte_length() > 0 and not queue_if_busy:
+            _ = toasts.push(TOAST_WARN, self.agent_label + " is busy", "Press Enter to steer it, or Shift+Enter to queue")
+            bus.end_turn(agent_id, "busy", now_sec)
+            return -1
+        self.acp_agent_id = agent_id
+        self.pending_prompt = text
+        self.pending_role = role
+        return 0
+
+    def steer_cancel(mut self, mut bus: AgentTelemetryBus, agent_id: UInt32, now_sec: Float64 = 0.0):
+        """Stops the running turn to redirect the agent. The turn closes now as "steered"; the
+        agent's own end of it, when it arrives, is not counted again."""
+        if self.acp.busy() and (self.acp_agent_id == 0 or self.acp_agent_id == agent_id):
+            if self.acp.prompt_id != self._swallowed_prompt_id:
+                self.acp.cancel()
+                self.swallow_done += 1
+                self._swallowed_prompt_id = self.acp.prompt_id
+            self._drop_answered_acp_approvals(bus, agent_id)
+        bus.end_turn(agent_id, "steered", now_sec)
+
+    def queue_followup(mut self, agent_id: UInt32, role: UInt8, text: String):
+        if text.byte_length() == 0:
+            return
+        self.followup_agents.append(agent_id)
+        self.followup_roles.append(role)
+        self.followup_texts.append(text)
+
+    def followup_count(self) -> Int:
+        return len(self.followup_texts)
+
+    def remove_followup(mut self, index: Int) -> Bool:
+        if index < 0 or index >= len(self.followup_texts):
+            return False
+        _ = self.followup_agents.pop(index)
+        _ = self.followup_roles.pop(index)
+        _ = self.followup_texts.pop(index)
+        return True
+
+    def clear_followups(mut self):
+        self.followup_agents.clear()
+        self.followup_roles.clear()
+        self.followup_texts.clear()
+
+    def _clear_followups_for_agent(mut self, agent_id: UInt32):
+        if agent_id == 0:
+            self.clear_followups()
+            return
+        var i = len(self.followup_texts) - 1
+        while i >= 0:
+            if self.followup_agents[i] == agent_id:
+                _ = self.followup_agents.pop(i)
+                _ = self.followup_roles.pop(i)
+                _ = self.followup_texts.pop(i)
+            i -= 1
+
+    def take_ready_followup(mut self, bus: AgentTelemetryBus) -> Tuple[UInt32, UInt8, String]:
+        """The next queued prompt once the agent is free for it, else an empty text."""
+        if len(self.followup_texts) == 0 or self.pending_prompt.byte_length() > 0:
+            return (UInt32(0), ROLE_SCENE_BUILDER, String())
+        if self.acp.busy() or self.swallow_done > 0:
+            return (UInt32(0), ROLE_SCENE_BUILDER, String())
+        var aid = self.followup_agents[0]
+        var si = bus.find_session_index(aid)
+        if si >= 0 and bus.sessions[si].is_busy():
+            return (UInt32(0), ROLE_SCENE_BUILDER, String())
+        var role = self.followup_roles[0]
+        var text = self.followup_texts[0]
+        _ = self.followup_agents.pop(0)
+        _ = self.followup_roles.pop(0)
+        _ = self.followup_texts.pop(0)
+        return (aid, role, text^)
+
+    def _flush_pending_prompt(mut self, mut bus: AgentTelemetryBus, mut toasts: ToastManager, now_sec: Float64):
+        if self.pending_prompt.byte_length() == 0:
+            return
+        if self.acp.state == ACP_FAILED or not self.acp.active():
+            var why = self.acp.problem if self.acp.problem.byte_length() > 0 else String("the agent stopped")
+            _ = toasts.push(TOAST_ERROR, self.agent_label + " did not start", why + " (log: " + self.stderr_path + ")", own_job=True)
+            bus.end_turn(self.acp_agent_id, "error", now_sec)
+            self.pending_prompt = String()
+            return
+        if self.acp.state != ACP_READY or self.acp.busy():
+            return
+        var queued = self.pending_prompt
+        var text = self._briefed(self.pending_role, queued)
+        if self.acp.send_prompt(text, now_sec):
+            self.pending_prompt = String()
 
     def start_acp_headless(
         mut self,
@@ -465,6 +643,8 @@ struct StudioAgentRuntime(Movable):
         """Starts an in-memory headless ACP session for deterministic tests without spawning a subprocess."""
         var aid = self._ensure_role_session(bus, role)
         self.acp_agent_id = aid
+        self.swallow_done = 0
+        self._swallowed_prompt_id = -1
         self.workspace_root = cwd
         self.acp.start_headless(cwd, now_sec)
         return aid
@@ -496,12 +676,24 @@ struct StudioAgentRuntime(Movable):
         agent_id: UInt32,
         now_sec: Float64 = 0.0,
     ):
-        if self.acp.busy() and (self.acp_agent_id == 0 or self.acp_agent_id == agent_id):
-            self.acp.cancel()
-            self._drop_answered_acp_approvals(bus, agent_id)
-        if self.demo.active and (agent_id == self.demo.scene_agent_id or agent_id == self.demo.coder_agent_id):
+        if self.acp.busy() and (agent_id == 0 or self.acp_agent_id == 0 or self.acp_agent_id == agent_id):
+            if self.acp.prompt_id != self._swallowed_prompt_id:
+                self.acp.cancel()
+                self.swallow_done += 1
+                self._swallowed_prompt_id = self.acp.prompt_id
+            var target_aid = self.acp_agent_id if (agent_id == 0 and self.acp_agent_id != 0) else agent_id
+            self._drop_answered_acp_approvals(bus, target_aid)
+        if agent_id == 0 or self.acp_agent_id == 0 or self.acp_agent_id == agent_id:
+            self.pending_prompt = String()
+        self._clear_followups_for_agent(agent_id)
+        if self.demo.active and (agent_id == 0 or agent_id == self.demo.scene_agent_id or agent_id == self.demo.coder_agent_id):
             self.demo.active = False
-        bus.end_turn(agent_id, "cancelled", now_sec)
+        if agent_id == 0:
+            for i in range(len(bus.sessions)):
+                if bus.sessions[i].is_busy():
+                    bus.end_turn(bus.sessions[i].agent_id, "cancelled", now_sec)
+        else:
+            bus.end_turn(agent_id, "cancelled", now_sec)
 
     def answer_acp_approval(
         mut self,
@@ -578,7 +770,7 @@ struct StudioAgentRuntime(Movable):
             var src = bus.pending_approvals[i].source
             var candidate = (
                 not bus.pending_approvals[i].resolved
-                and bus.pending_approvals[i].agent_id == agent_id
+                and (agent_id == 0 or bus.pending_approvals[i].agent_id == agent_id)
                 and src != APPROVAL_SRC_MCP_TOOL
             )
             if candidate:
@@ -588,7 +780,17 @@ struct StudioAgentRuntime(Movable):
                     self.acp.is_open_service(rid) if src != APPROVAL_SRC_ACP_PERM else (rid in self.acp.open_permissions)
                 )
                 if not still_open or not self.acp.active():
-                    _ = bus.resolve_approval(appr_id, False, False, "Request no longer open")
+                    var res = bus.resolve_approval(appr_id, False, False, "Request no longer open")
+                    if res[0]:
+                        var si = bus.find_session_index(res[1].agent_id)
+                        if si >= 0 and bus.first_pending_for_agent(res[1].agent_id) < 0:
+                            var ti = bus.sessions[si].find_turn_index(bus.sessions[si].active_turn_id)
+                            if ti < 0 or not bus.sessions[si].turns[ti].active:
+                                bus.sessions[si].status = AGENT_STATUS_IDLE
+                                bus.sessions[si].active_callout = String()
+                                bus.sessions[si].active_progress = Float32(0.0)
+                            elif bus.sessions[si].active_callout.startswith("Approve: "):
+                                bus.sessions[si].active_callout = String("Thinking...")
             i -= 1
 
     def _ensure_role_session(mut self, mut bus: AgentTelemetryBus, role: UInt8) -> UInt32:
@@ -654,6 +856,9 @@ struct StudioAgentRuntime(Movable):
                     _ = toasts.push(TOAST_AGENT, "Agent Edited File", e.diffs[0])
 
             elif e.kind == AE_FILE_PROPOSAL:
+                if self.acp.active() and self.swallow_done > 0:
+                    _ = self.acp.answer_service_error(e.request_id, ACP_ERR_REFUSED, "Turn cancelled")
+                    continue
                 # The agent's path is confined to the workspace and the "before" text always comes
                 # from disk (never from a drawer tab, which may hold unsaved edits). Nothing is
                 # written or recorded until the user approves; see `answer_acp_approval`.
@@ -700,6 +905,23 @@ struct StudioAgentRuntime(Movable):
 
             elif e.kind == AE_PERMISSION:
                 var ttl = e.title if e.title.byte_length() > 0 else String("Permission Request")
+                if self.acp.active() and self.swallow_done > 0:
+                    _ = self.acp.answer_permission(e.request_id, "")
+                    var si = bus.find_session_index(aid)
+                    var prev_status = bus.sessions[si].status if si >= 0 else AGENT_STATUS_IDLE
+                    var prev_callout = bus.sessions[si].active_callout if si >= 0 else String()
+                    var prev_progress = bus.sessions[si].active_progress if si >= 0 else Float32(0.0)
+                    var sid = bus.record_acp_tool_start(aid, e.id, ttl, e.tool_kind, e.path, now_sec)
+                    if si >= 0:
+                        var sidx = bus.sessions[si].find_step_index(sid)
+                        if sidx >= 0:
+                            bus.sessions[si].steps[sidx].status = STEP_REJECTED
+                            bus.sessions[si].steps[sidx].progress = Float32(1.0)
+                            bus.sessions[si].steps[sidx].result_json = '{"ok":false,"cancelled":true}'
+                        bus.sessions[si].status = prev_status
+                        bus.sessions[si].active_callout = prev_callout
+                        bus.sessions[si].active_progress = prev_progress
+                    continue
                 var sid = bus.record_acp_tool_start(aid, e.id, ttl, e.tool_kind, e.path, now_sec)
                 var pa = PendingApproval(0, aid, sid, APPROVAL_SRC_ACP_PERM, ttl, "Agent requests permission (" + e.tool_kind + ")")
                 pa.request_id_raw = e.request_id
@@ -716,6 +938,9 @@ struct StudioAgentRuntime(Movable):
                 _ = toasts.push(TOAST_WARN, "Agent Permission Required", ttl, own_job=True)
 
             elif e.kind == AE_CMD_APPROVAL:
+                if self.acp.active() and self.swallow_done > 0:
+                    _ = self.acp.answer_service_error(e.request_id, ACP_ERR_REFUSED, "Turn cancelled")
+                    continue
                 var cmd_title = e.title
                 if cmd_title.byte_length() == 0 and len(e.argv) > 0:
                     for ai in range(len(e.argv)):
@@ -731,17 +956,28 @@ struct StudioAgentRuntime(Movable):
                     continue
                 _ = toasts.push(TOAST_WARN, "Agent Wants to Run Command", cmd_title, own_job=True)
 
+            elif e.kind == AE_DONE and self.swallow_done > 0:
+                self.swallow_done -= 1  # a steered turn: already closed, its successor is queued
+                self._swallowed_prompt_id = -1
+                self._drop_answered_acp_approvals(bus, UInt32(0))
             elif e.kind == AE_DONE:
+                self._swallowed_prompt_id = -1
                 var reason = e.stop_reason if e.stop_reason.byte_length() > 0 else String("end_turn")
-                self._drop_answered_acp_approvals(bus, aid)
+                self._drop_answered_acp_approvals(bus, UInt32(0))
                 bus.end_turn(aid, reason, now_sec)
                 if reason == "end_turn":
                     _ = toasts.push(TOAST_SUCCESS, "Agent Turn Complete", "Ready for review or next task")
                 else:
                     _ = toasts.push(TOAST_WARN, "Agent Turn Ended", reason)
 
+            elif e.kind == AE_ERROR and self.acp.active() and self.swallow_done > 0:
+                self.swallow_done -= 1
+                self._swallowed_prompt_id = -1
+                self._drop_answered_acp_approvals(bus, UInt32(0))
             elif e.kind == AE_ERROR:
-                self._drop_answered_acp_approvals(bus, aid)
+                self.swallow_done = 0
+                self._swallowed_prompt_id = -1
+                self._drop_answered_acp_approvals(bus, UInt32(0))
                 bus.end_turn(aid, "error", now_sec)
                 _ = toasts.push(TOAST_ERROR, "Agent Error", e.text, own_job=True)
 
@@ -1274,6 +1510,9 @@ struct StudioAgentRuntime(Movable):
         if self.acp.active():
             self.acp.pump(now_sec)
             _ = self.drain_acp_events(bus, code_drawer, toasts, now_sec)
+            self._flush_pending_prompt(bus, toasts, now_sec)
+        elif self.pending_prompt.byte_length() > 0:
+            self._flush_pending_prompt(bus, toasts, now_sec)
         else:
             _ = self.acp.proc.poll_reap()  # a stopped agent's process group, reaped without blocking
         _ = self.poll_jobs(bus, code_drawer, toasts, now_sec)

@@ -7,4 +7,5 @@ __pycache__/
 build/
 saves/
 dist/
+.flint/
 src/flint/core/build_stamp.mojo

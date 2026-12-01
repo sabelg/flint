@@ -243,6 +243,22 @@ from flint.studio.agent_bridge import (
     ScriptedDemoState,
     StudioAgentRuntime,
 )
+from flint.studio.agent_launch import (
+    AGENT_SOURCE_ENV,
+    AGENT_SOURCE_NONE,
+    AGENT_SOURCE_OFF,
+    AGENT_SOURCE_PATH,
+    AGENT_SOURCE_TOML,
+    AgentChoice,
+    agent_command_from_toml,
+    find_on_path,
+    is_executable,
+    known_agents,
+    resolve_agent,
+    resolve_agent_from_env,
+    role_brief,
+    session_preamble,
+)
 from flint.studio.code_drawer import (
     CodeDrawer,
     CodeDrawerAction,

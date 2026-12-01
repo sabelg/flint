@@ -87,6 +87,7 @@ from flint.studio.agent_panel import (
     PANEL_ACT_APPROVE,
     PANEL_ACT_RUN_PROMPT,
     PANEL_ACT_SELECT_OR_SPAWN_ROLE,
+    PANEL_ACT_STEER,
 )
 from flint.studio.agent_theatre_3d import (
     emit_agent_viewport_3d_overlays,
@@ -960,9 +961,10 @@ def test_agent_bus_theatre_3d_and_panel() raises:
     _ = panel.render_and_update(dl_p, bus, theme, 0, font, 0.0, 0.0, 360.0, 680.0, inp_p, Float32(1.0 / 60.0), Float32(1.0))
     assert_true(dl_p.count() > 20)
 
-    # Click through panel coordinates to verify role selection & Approve while approval is pending
+    # Click through panel coordinates to verify role selection, Approve, and Steer while busy
     var saw_role = False
     var saw_approve = False
+    var saw_steer = False
     for py in range(12, 460, 10):
         for px in range(12, 348, 18):
             var dl_c = UiDrawList()
@@ -977,12 +979,15 @@ def test_agent_bus_theatre_3d_and_panel() raises:
                     saw_role = True
                 elif k == PANEL_ACT_APPROVE:
                     saw_approve = True
-    assert_true(saw_role and saw_approve)
+                elif k == PANEL_ACT_STEER:
+                    saw_steer = True
+    assert_true(saw_role and saw_approve and saw_steer)
     var res_ap = bus.resolve_approval(appr_id, True)
     assert_true(res_ap[0] and bus.pending_approval_count() == 0)
 
     # End turn so session is idle, then verify Run prompt button emits PANEL_ACT_RUN_PROMPT
     bus.end_turn(aid, "end_turn", now_sec=1.5)
+    panel.set_prompt_text("Light the courtyard")
     var saw_run = False
     for py in range(100, 220, 8):
         for px in range(250, 355, 10):

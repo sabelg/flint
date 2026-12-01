@@ -21,7 +21,7 @@ from flint.studio.source_editor import EmbeddedIde
 from flint.studio import scene_menu
 from flint.studio.autosave import discard_snapshot, recovery_directory, recovery_original, snapshot_original, snapshot_path, write_snapshot
 from std.collections import Dict
-from std.math import abs, acos, asin, cos, isfinite, isinf, isnan, max, min, sin, sqrt, tan
+from std.math import abs, acos, asin, ceil, cos, isfinite, isinf, isnan, max, min, sin, sqrt, tan
 from std.memory import bitcast
 from flint.ai import AiPlugin, BehaviorTreeComponent, register_ai_codecs
 from flint.ai.behavior_tree import BtExecutionState
@@ -181,6 +181,7 @@ from flint.devtools.safe_fs import (
     text_hash64,
     write_confined_durable,
 )
+from flint.devtools.tweaks import TWEAK_ACTION, TWEAK_DEFAULT_PATH, TWEAK_KEY_TOGGLE, TweakPanel
 from flint.nav.navmesh import NavMesh
 from flint.nav.plugin import NavPlugin, NavPluginStateResource, register_nav_codecs
 from flint.platform.input import InputState
@@ -301,12 +302,16 @@ from flint.studio.agent_panel import (
     PANEL_ACT_APPROVE,
     PANEL_ACT_APPROVE_TURN,
     PANEL_ACT_CANCEL_TURN,
+    PANEL_ACT_CLEAR_QUEUED_PROMPTS,
     PANEL_ACT_FOCUS_ENTITY,
     PANEL_ACT_OPEN_FILE_DIFF,
     PANEL_ACT_REJECT,
+    PANEL_ACT_REMOVE_QUEUED_PROMPT,
     PANEL_ACT_REVERT_STEP,
     PANEL_ACT_REVERT_TURN,
+    PANEL_ACT_QUEUE_PROMPT,
     PANEL_ACT_RUN_PROMPT,
+    PANEL_ACT_STEER,
     PANEL_ACT_SELECT_OR_SPAWN_ROLE,
     PANEL_ACT_SET_POLICY,
     PANEL_ACT_TIME_TRAVEL_EXIT,
@@ -458,6 +463,7 @@ from flint.studio.palette_registry import (
     PAL_CMD_PIE_PLAY,
     PAL_CMD_PIE_STEP,
     PAL_CMD_PIE_STOP,
+    PAL_CMD_PIE_TWEAKS,
     PAL_CMD_REDO,
     PAL_CMD_RELOAD_SCENE,
     PAL_CMD_RECOVER_AUTOSAVE,
@@ -571,6 +577,7 @@ from flint.studio.viewport_hud import (
     VHUD_ACT_PIE_PLAY,
     VHUD_ACT_PIE_STEP,
     VHUD_ACT_PIE_STOP,
+    VHUD_ACT_PIE_TWEAKS,
     VHUD_ACT_SNAP_VIEW,
     VHUD_ACT_TOGGLE_COLLIDERS,
     VHUD_ACT_TOGGLE_GRID,
@@ -1981,6 +1988,16 @@ def _resolve_default_scene_path(project_root: String) -> String:
     return "scenes/studio_scene.flscn"
 
 
+def _studio_tweaks_cfg_path(project_root: String) -> String:
+    if project_root.byte_length() == 0:
+        return TWEAK_DEFAULT_PATH
+    var root = project_root
+    while root.byte_length() > 1 and root.endswith("/"):
+        var trimmed = String(root[byte=0 : root.byte_length() - 1])
+        root = trimmed^
+    return root + "/" + TWEAK_DEFAULT_PATH
+
+
 def _create_studio_input_map() -> InputMap:
     """Declarative `InputMap` for `Flint Studio`: split `StudioEditor` (prio 10) and `StudioPlay` (prio 20)."""
     var imap = InputMap()
@@ -2036,7 +2053,7 @@ def _create_studio_input_map() -> InputMap:
     ctx.bind_key("editor_delete", 261)                   # Delete
     ctx.bind_key("pie_stop", 294, modifiers=MOD_SHIFT)   # Shift+F5 (Stop: no-op in Edit, never Play)
     ctx.bind_key("pie_toggle", 294)                      # F5
-    ctx.bind_key("pie_pause", 295)                       # F6
+    ctx.bind_key("pie_pause", 295, modifiers=MOD_SHIFT)  # Shift+F6
     ctx.bind_key("pie_step", 296)                        # F7
     ctx.bind_key("editor_clear_selection", 256)          # Esc clears the selection (Edit mode only)
     ctx.bind_key("editor_quit", 81, modifiers=MOD_CTRL)  # Ctrl+Q (bare Esc never quits!)
@@ -2057,7 +2074,7 @@ def _create_studio_input_map() -> InputMap:
     var play_ctx = InputContext("StudioPlay", priority=20, blocks_lower_all=True)
     play_ctx.bind_key("pie_stop", 294, modifiers=MOD_SHIFT)  # Shift+F5
     play_ctx.bind_key("pie_toggle", 294)                     # F5
-    play_ctx.bind_key("pie_pause", 295)                      # F6
+    play_ctx.bind_key("pie_pause", 295, modifiers=MOD_SHIFT) # Shift+F6
     play_ctx.bind_key("pie_step", 296)                       # F7
     play_ctx.bind_key("pie_toggle_camera", 290, modifiers=MOD_SHIFT)   # Shift+F1 toggles PIE camera possession
     play_ctx.bind_key("pie_release_cursor", 256)             # Esc releases pointer lock in PIE
@@ -2364,6 +2381,9 @@ struct FlintStudioState(Movable):
     var _pie_frame_updated: Bool
     var _pie_trigger_buffer: PieTriggerEventBuffer
     var _pie_trigger_drain_cursor: Int
+    var pie_tweaks: TweakPanel
+    var _pie_tweaks_seeded: Bool
+    var _pie_tweaks_applied_rev: Int
     var _rmb_fly_active: Bool
     var input_rebind_active: Bool
     var input_rebind_context: String
@@ -2484,6 +2504,13 @@ struct FlintStudioState(Movable):
     var anim_mode: Int
     var ui_scale: Float32
     var _next_tx_id: UInt64
+    var _agent_turn_tx_mark: UInt64  # the undo id when the agent last got a prompt; 0 before the first
+    var _agent_steering: Bool  # the prompt being started redirects a turn the user stopped
+    var _user_history_seq: UInt64
+    var _agent_turn_history_mark: UInt64
+    var _undo_redo_tx_marks: List[UInt64]
+    var _undo_redo_seqs: List[UInt64]
+    var _undo_redo_labels: List[String]
     var undo_byte_budget: Int  # undo + redo history cap in bytes (default `MAX_UNDO_BLOB_BYTES`)
     var _active_tx_agent_id: Int
     var _active_tx_step_id: UInt64
@@ -2641,6 +2668,9 @@ struct FlintStudioState(Movable):
         self._pie_frame_updated = False
         self._pie_trigger_buffer = PieTriggerEventBuffer()
         self._pie_trigger_drain_cursor = 0
+        self.pie_tweaks = TweakPanel(path=_studio_tweaks_cfg_path(project_root), visible=False)
+        self._pie_tweaks_seeded = False
+        self._pie_tweaks_applied_rev = -1
         self._rmb_fly_active = False
         self.input_rebind_active = False
         self.input_rebind_context = ""
@@ -2681,6 +2711,13 @@ struct FlintStudioState(Movable):
         self.anim_mode = UI_ANIM_NORMAL
         self.ui_scale = Float32(1.0)
         self._next_tx_id = UInt64(1)
+        self._agent_turn_tx_mark = UInt64(0)
+        self._agent_steering = False
+        self._user_history_seq = UInt64(0)
+        self._agent_turn_history_mark = UInt64(0)
+        self._undo_redo_tx_marks = List[UInt64]()
+        self._undo_redo_seqs = List[UInt64]()
+        self._undo_redo_labels = List[String]()
         self.undo_byte_budget = MAX_UNDO_BLOB_BYTES
         self._active_tx_agent_id = 0
         self._active_tx_step_id = UInt64(0)
@@ -3894,6 +3931,7 @@ struct FlintStudioState(Movable):
             or self.command_palette.is_open
             or self.ui_ctx.wants_mouse()
             or self.menu.bar.group >= 0
+            or (self.pie.mode != PIE_STOPPED and self.pie_tweaks.dragging >= 0)
         )
 
     def wants_mouse_at(self, mx: Float32, my: Float32) -> Bool:
@@ -3906,6 +3944,9 @@ struct FlintStudioState(Movable):
             return True
         if self.viewport_hud.contains_point(lmx, lmy):
             return True
+        if self.pie.mode != PIE_STOPPED and self.pie_tweaks.visible:
+            if self.pie_tweaks.dragging >= 0 or self.pie_tweaks.contains(Int(lmx), Int(lmy)):
+                return True
         for i in range(len(self._last_theatre_hits)):
             if self._last_theatre_hits[i].contains(lmx, lmy):
                 return True
@@ -4006,6 +4047,9 @@ struct FlintStudioState(Movable):
         )
 
     def open_command_palette(mut self, mode: Int = PALETTE_ALL, initial_query: String = ""):
+        self.pie_tweaks.dragging = -1
+        self.pie_tweaks.hot_row = -1
+        self.pie_tweaks.hot_button = -1
         self.refresh_command_palette()
         # `open()` defaults would reset the PIE gate set by `refresh_command_palette` and pin the
         # frecency clock to 0 (no decay), so pass both explicitly.
@@ -4155,6 +4199,12 @@ struct FlintStudioState(Movable):
             var rps_e = self.app.resources.get_ptr_mut[RenderPluginStateResource]()
             if rps_e:
                 rps_e.value()[unsafe_offset=0].editor_camera_override = self.pie_camera_ejected
+            return True
+        if cmd_id == PAL_CMD_PIE_TWEAKS and in_play:
+            self.pie_tweaks.visible = not self.pie_tweaks.visible
+            self.pie_tweaks.dragging = -1
+            self.pie_tweaks.hot_row = -1
+            self.pie_tweaks.hot_button = -1
             return True
 
         if cmd_id == PAL_CMD_WORKSPACE_EDIT:
@@ -4513,6 +4563,59 @@ struct FlintStudioState(Movable):
             label,
         )
 
+    def _run_agent_prompt(mut self, act: AgentPanelAction) -> Int:
+        if act.text.byte_length() == 0:
+            return -1
+        var aid = act.agent_id
+        if self.agent_bus.find_session_index(aid) < 0:
+            aid = self.agent_bus.create_session(act.role, "", act.policy)
+        self.agent_bus.selected_agent_id = aid
+        var pre_raw = self._capture_world_blob()
+        var pre_hash = self.state_hash()
+        var turn_id = self.agent_bus.begin_turn(aid, act.text, pre_raw, pre_hash, Float64(self.ui_time_sec))
+        if self.agent_runtime.agent_configured():
+            var role = act.role
+            var sidx = self.agent_bus.find_session_index(aid)
+            if sidx >= 0:
+                role = self.agent_bus.sessions[sidx].role
+            var prompt = self.compose_agent_prompt(act.text, self._agent_steering)
+            var rc = self.agent_runtime.submit_prompt(
+                self.agent_bus,
+                aid,
+                role,
+                prompt,
+                self.toast_mgr,
+                Float64(self.ui_time_sec),
+                queue_if_busy=self._agent_steering,
+            )
+            if rc >= 0:
+                self._agent_turn_tx_mark = self._next_tx_id
+                self._agent_turn_history_mark = self._user_history_seq
+            return rc
+        var hero = self._hero_entity_id_and_pos()
+        var st_id = self.agent_bus.begin_mcp_tool_step(
+            aid,
+            "agent.prompt",
+            act.text,
+            "{}",
+            entity_id=hero[0],
+            world_pos=hero[1],
+            has_world_pos=True,
+            pre_world_lz4=pre_raw,
+            pre_hash=pre_hash,
+            now_sec=Float64(self.ui_time_sec),
+        )
+        _ = self.record_agent_step_checkpoint(
+            UInt64(0), Int(aid), Int(turn_id), Int(st_id), pre_raw, pre_raw, act.text
+        )
+        _ = self.toast_mgr.push(
+            TOAST_WARN,
+            "No AI agent connected",
+            "Install claude-agent-acp, or set [agent] command in flint.toml or FLINT_AGENT, then restart Studio",
+            own_job=True,
+        )
+        return -1
+
     def apply_agent_panel_action(mut self, act: AgentPanelAction):
         if act.kind == PANEL_ACT_SELECT_OR_SPAWN_ROLE:
             var found_id = UInt32(0)
@@ -4529,38 +4632,43 @@ struct FlintStudioState(Movable):
             self.agent_bus.set_session_policy(act.agent_id, act.policy)
 
         elif act.kind == PANEL_ACT_RUN_PROMPT:
-            var aid = act.agent_id
-            if self.agent_bus.find_session_index(aid) < 0:
-                aid = self.agent_bus.create_session(act.role, "", act.policy)
-            self.agent_bus.selected_agent_id = aid
-            var pre_raw = self._capture_world_blob()
-            var pre_hash = self.state_hash()
-            var turn_id = self.agent_bus.begin_turn(aid, act.text, pre_raw, pre_hash, Float64(self.ui_time_sec))
-            if self.agent_runtime.acp.active():
-                _ = self.agent_runtime.send_prompt(
-                    self.agent_bus, aid, act.text, pre_raw, pre_hash, Float64(self.ui_time_sec)
-                )
-            else:
-                var hero = self._hero_entity_id_and_pos()
-                var st_id = self.agent_bus.begin_mcp_tool_step(
-                    aid,
-                    "agent.prompt",
-                    act.text,
-                    "{}",
-                    entity_id=hero[0],
-                    world_pos=hero[1],
-                    has_world_pos=True,
-                    pre_world_lz4=pre_raw,
-                    pre_hash=pre_hash,
-                    now_sec=Float64(self.ui_time_sec),
-                )
-                _ = self.record_agent_step_checkpoint(
-                    UInt64(0), Int(aid), Int(turn_id), Int(st_id), pre_raw, pre_raw, act.text
-                )
-                _ = self.toast_mgr.push(TOAST_AGENT, "Agent Task Queued", act.text)
+            _ = self._run_agent_prompt(act)
 
         elif act.kind == PANEL_ACT_CANCEL_TURN:
             self.agent_runtime.cancel_active_turn(self.agent_bus, act.agent_id, Float64(self.ui_time_sec))
+
+        elif act.kind == PANEL_ACT_STEER:
+            if act.text.byte_length() == 0:
+                return
+            # Stop the running turn where it is and redirect: the new prompt waits for the agent to
+            # wind down, then goes out with what the user changed by hand in the meantime.
+            self.agent_runtime.steer_cancel(self.agent_bus, act.agent_id, Float64(self.ui_time_sec))
+            var run = AgentPanelAction(PANEL_ACT_RUN_PROMPT)
+            run.agent_id = act.agent_id
+            run.role = act.role
+            run.policy = act.policy
+            run.text = act.text
+            self._agent_steering = True
+            var rc = self._run_agent_prompt(run)
+            self._agent_steering = False
+            if rc >= 0:
+                var label = self.agent_runtime.agent_label if self.agent_runtime.agent_label.byte_length() > 0 else String("Agent")
+                _ = self.toast_mgr.push(TOAST_AGENT, "Steering " + label, act.text)
+
+        elif act.kind == PANEL_ACT_QUEUE_PROMPT:
+            if act.text.byte_length() > 0:
+                self.agent_runtime.queue_followup(act.agent_id, act.role, act.text)
+                _ = self.toast_mgr.push(
+                    TOAST_AGENT,
+                    "Queued (" + String(self.agent_runtime.followup_count()) + ")",
+                    act.text,
+                )
+
+        elif act.kind == PANEL_ACT_REMOVE_QUEUED_PROMPT:
+            _ = self.agent_runtime.remove_followup(act.step_index)
+
+        elif act.kind == PANEL_ACT_CLEAR_QUEUED_PROMPTS:
+            self.agent_runtime.clear_followups()
 
         elif act.kind == PANEL_ACT_TOGGLE_FOLLOW_CAMERA:
             self.agent_bus.follow_agent_camera = not self.agent_bus.follow_agent_camera
@@ -4967,6 +5075,100 @@ struct FlintStudioState(Movable):
             safe_dt,
         )
         self.update_follow_agent_camera(safe_dt)
+        var next = self.agent_runtime.take_ready_followup(self.agent_bus)
+        if next[2].byte_length() > 0:
+            var run = AgentPanelAction(PANEL_ACT_RUN_PROMPT)
+            run.agent_id = next[0]
+            run.role = next[1]
+            run.text = next[2]
+            self.apply_agent_panel_action(run)
+
+    def _entity_name_if_alive(self, entity_id: Int) -> String:
+        if entity_id >= 0 and entity_id < len(self.entities) and self.entities[entity_id].alive:
+            return self.entities[entity_id].name
+        return String()
+
+    def _record_user_undo_redo_note(mut self, verb: String, tx_label: String, ename: String):
+        var lbl = tx_label if tx_label.byte_length() > 0 else String("Edit")
+        var note = verb + " agent edit: " + lbl
+        if ename.byte_length() > 0:
+            note += " (" + ename + ")"
+        self._user_history_seq += UInt64(1)
+        self._undo_redo_tx_marks.append(self._next_tx_id)
+        self._undo_redo_seqs.append(self._user_history_seq)
+        self._undo_redo_labels.append(note^)
+        while len(self._undo_redo_tx_marks) > MAX_UNDO_STACK:
+            _ = self._undo_redo_tx_marks.pop(0)
+            _ = self._undo_redo_seqs.pop(0)
+            _ = self._undo_redo_labels.pop(0)
+
+    def user_edits_since(self, mark: UInt64, limit: Int = 12) -> List[String]:
+        """The user's own undo entries (not an agent's) and user undo/redo of agent edits from
+        `mark` on, oldest first, as "label (entity)" lines: what the agent has not seen yet."""
+        var out = List[String]()
+        if mark == UInt64(0):
+            return out^
+        var note_idx = 0
+        var n_notes = len(self._undo_redo_tx_marks)
+        while note_idx < n_notes:
+            if self._undo_redo_tx_marks[note_idx] < mark:
+                note_idx += 1
+                continue
+            if mark == self._agent_turn_tx_mark and self._undo_redo_seqs[note_idx] <= self._agent_turn_history_mark:
+                note_idx += 1
+                continue
+            break
+        for i in range(len(self.undo_stack)):
+            ref tx = self.undo_stack[i]
+            while note_idx < n_notes and self._undo_redo_tx_marks[note_idx] <= tx.tx_id:
+                if (
+                    self._undo_redo_tx_marks[note_idx] >= mark
+                    and not (
+                        mark == self._agent_turn_tx_mark
+                        and self._undo_redo_seqs[note_idx] <= self._agent_turn_history_mark
+                    )
+                ):
+                    out.append(self._undo_redo_labels[note_idx])
+                note_idx += 1
+            if tx.agent_id != 0 or tx.tx_id < mark:
+                continue
+            var line = tx.label if tx.label.byte_length() > 0 else String("Edit")
+            if tx.entity_id >= 0 and tx.entity_id < len(self.entities) and self.entities[tx.entity_id].alive:
+                line += " (" + self.entities[tx.entity_id].name + ")"
+            out.append(line)
+        while note_idx < n_notes:
+            if (
+                self._undo_redo_tx_marks[note_idx] >= mark
+                and not (
+                    mark == self._agent_turn_tx_mark
+                    and self._undo_redo_seqs[note_idx] <= self._agent_turn_history_mark
+                )
+            ):
+                out.append(self._undo_redo_labels[note_idx])
+            note_idx += 1
+        var safe_lim = max(0, limit)
+        if len(out) > safe_lim:
+            var trimmed = List[String]()
+            trimmed.append(String(len(out) - safe_lim) + " earlier edits")
+            for i in range(len(out) - safe_lim, len(out)):
+                trimmed.append(out[i])
+            return trimmed^
+        return out^
+
+    def compose_agent_prompt(self, text: String, steering: Bool) -> String:
+        """The user's words, after what changed under the agent: a steer, and the user's own edits
+        since it last got a prompt (it must build on them, not undo them)."""
+        var out = String()
+        if steering:
+            out += "[Steering] The user stopped your last turn to redirect you. Keep what you already did unless this says otherwise.\n"
+        var edits = self.user_edits_since(self._agent_turn_tx_mark)
+        if len(edits) > 0:
+            out += "[User edits] Since your last prompt the user changed the scene by hand. Build on these; do not undo them:\n"
+            for i in range(len(edits)):
+                out += "- " + edits[i] + "\n"
+        if out.byte_length() == 0:
+            return text
+        return out + "\n" + text
 
     def configure_gallery_shot(mut self, shot_idx: Int, width: Int = 1280, height: Int = 720):
         """Deterministically configures Studio state for any of the 6 `--gallery` showcase shots."""
@@ -5355,6 +5557,7 @@ struct FlintStudioState(Movable):
         self._last_preview_anim_time = Float32(0.0)
         self._clear_render_and_resolver_scene_caches()
         self._reset_physics_world_and_sync()
+        self._reset_pie_tweaks_for_scene()
         self.scene_file_path = String("")
         self.discard_autosave()  # a stale untitled autosave must not be offered for this new scene
         var top_before = self._top_tx_id()
@@ -5694,6 +5897,9 @@ struct FlintStudioState(Movable):
                 or self.hot_reload_host.is_loaded()
                 or self.project_root.byte_length() > 0
             )
+        if len(bar.groups[3].items) > 5:
+            bar.groups[3].items[5].enabled = in_play
+            bar.set_item_checked(scene_menu.TWEAKS, self.pie_tweaks.visible)
         bar.groups[4].items[0].enabled = self.menu.has_project and self.menu.has_launcher and self.menu.library_pid <= 0
         if len(bar.groups) >= 7:
             bar.groups[6].items[1].title = "Hide NavMesh Overlay" if self.show_navmesh_overlay else "Show NavMesh Overlay"
@@ -5776,6 +5982,11 @@ struct FlintStudioState(Movable):
                 self.menu.message = String(err)
         elif action==scene_menu.STEP:
             _ = self.pie_step(1, Float32(1.0 / 60.0))
+        elif action==scene_menu.TWEAKS and in_play:
+            self.pie_tweaks.visible = not self.pie_tweaks.visible
+            self.pie_tweaks.dragging = -1
+            self.pie_tweaks.hot_row = -1
+            self.pie_tweaks.hot_button = -1
         elif action==scene_menu.RELOAD_SO:
             var ok = self.reload_gameplay_plugin()
             self.menu.message = "Reloaded gameplay .so" if ok else ("Reload .so failed: " + self.hot_reload_host.last_error)
@@ -5831,7 +6042,7 @@ struct FlintStudioState(Movable):
         self.push_toast(msg, sev, 3.0)
 
     def process_editor_input(mut self, input: InputState, dt: Float32) -> Bool:
-        """Evaluates `InputMap` editor hotkeys (`W/E/R/X/F`, `Ctrl+Z`, `Ctrl+Shift+Z`/`Ctrl+Y`, `F5-F7`, `Ctrl+Q` quit)
+        """Evaluates `InputMap` editor hotkeys (`W/E/R/X/F`, `Ctrl+Z`, `Ctrl+Shift+Z`/`Ctrl+Y`, `F5`/`Shift+F6`/`F7`, `Ctrl+Q` quit)
         and `CameraRig` orbit/fly while respecting `UiContext` keyboard/mouse capture barriers and `StudioPlay`."""
         self.tick_toasts(dt)
         self.input_map.update(input, dt)
@@ -5849,6 +6060,9 @@ struct FlintStudioState(Movable):
                     self.open_command_palette(PALETTE_ALL)
                 return True
             if self.command_palette.is_open:
+                self.pie_tweaks.dragging = -1
+                self.pie_tweaks.hot_row = -1
+                self.pie_tweaks.hot_button = -1
                 if input.key_pressed_or_repeat(UI_KEY_BACKSPACE) and self.command_palette.raw_query.byte_length() > 0:
                     var nq = utf8_drop_last_char(self.command_palette.raw_query)
                     self.command_palette.set_query(nq)
@@ -5914,6 +6128,35 @@ struct FlintStudioState(Movable):
                     if chord_cmd >= 0:
                         _ = self.execute_palette_command(chord_cmd)
                     return True
+
+        if in_play and not modal_open and not self.command_palette.is_open and self.menu.bar.group < 0 and not self.input_rebind_active:
+            var tw_toggle = (
+                TWEAK_KEY_TOGGLE
+                if (not kbd_captured and not shift_down and not ctrl_down and not alt_down)
+                else -1
+            )
+            var tw_inp = input.copy()
+            var under_pie_tweaks = self.pie_tweaks.visible and self.pie_tweaks.contains(Int(_lmx), Int(_lmy))
+            if (
+                self.pie_tweaks.dragging < 0
+                and (
+                    self.ui_ctx.wants_mouse_at(_lmx, _lmy)
+                    or self.header_bar.contains_point(_lmx, _lmy)
+                    or (self.viewport_hud.contains_point(_lmx, _lmy) and not under_pie_tweaks)
+                )
+            ):
+                tw_inp.has_mouse_position = False
+                tw_inp.wheel = Float32(0.0)
+            if self.pie_tweaks.handle_input(tw_inp, Float32(1.0) / _sc, toggle_key=tw_toggle):
+                mouse_captured = True
+            elif self.pie_tweaks.visible and (
+                self.pie_tweaks.dragging >= 0 or self.pie_tweaks.contains(Int(_lmx), Int(_lmy))
+            ):
+                mouse_captured = True
+        elif self.pie_tweaks.dragging >= 0 or self.pie_tweaks.hot_row >= 0 or self.pie_tweaks.hot_button >= 0:
+            self.pie_tweaks.dragging = -1
+            self.pie_tweaks.hot_row = -1
+            self.pie_tweaks.hot_button = -1
 
         if not kbd_captured:
             if alt_down and input.key_pressed(65):  # Alt+A: Toggle Agent Mission Control
@@ -7076,6 +7319,7 @@ struct FlintStudioState(Movable):
         if self._has_default_showcase_entities():
             upload_default_studio_gpu_assets(self)
         self._reset_physics_world_and_sync()
+        self._reset_pie_tweaks_for_scene()
         if pie_world_unknown:
             # The pre-load world is a broken Play restore, not the user's scene: do not offer it as undo.
             self.push_toast("Play could not be restored; this load cannot be undone", 1, 4.0)
@@ -9601,6 +9845,10 @@ struct FlintStudioState(Movable):
         self._int_edit_entity_id = -1
         self._int_edit_buf = ""
         var tx = self.undo_stack.pop()
+        var tx_agent_id = tx.agent_id
+        var tx_entity_id = tx.entity_id
+        var tx_label = tx.label
+        var ename = self._entity_name_if_alive(tx_entity_id)
         if not self._restore_world_blob(tx.before_world_blob, tx.external_mat_reload_epochs):
             self.undo_stack.append(tx^)
             return False
@@ -9608,8 +9856,13 @@ struct FlintStudioState(Movable):
         if tx.changes_scene_path:
             self.scene_file_path = tx.prev_scene_path
             self._saved_tx_id = tx.prev_saved_tx_id  # clean again only if it was clean before the load
+            self._reset_pie_tweaks_for_scene()
         self.redo_stack.append(tx^)
         self._refresh_dirty_from_history()
+        if self._active_tx_agent_id == 0 and tx_agent_id != 0:
+            if ename.byte_length() == 0:
+                ename = self._entity_name_if_alive(tx_entity_id)
+            self._record_user_undo_redo_note("Undid", tx_label, ename)
         return True
 
     def redo(mut self) -> Bool:
@@ -9621,6 +9874,10 @@ struct FlintStudioState(Movable):
         self._int_edit_entity_id = -1
         self._int_edit_buf = ""
         var tx = self.redo_stack.pop()
+        var tx_agent_id = tx.agent_id
+        var tx_entity_id = tx.entity_id
+        var tx_label = tx.label
+        var ename = self._entity_name_if_alive(tx_entity_id)
         if not self._restore_world_blob(tx.after_world_blob, tx.external_mat_reload_epochs):
             self.redo_stack.append(tx^)
             return False
@@ -9628,6 +9885,7 @@ struct FlintStudioState(Movable):
         var redo_clean = tx.changes_scene_path and tx.load_leaves_clean
         if tx.changes_scene_path:
             self.scene_file_path = tx.next_scene_path
+            self._reset_pie_tweaks_for_scene()
         # Redo keeps the entry's original origin: whoever triggers the redo, it is still the edit of
         # whoever made it (an agent's MCP redo must not relabel the user's work as the agent's).
         var keep_agent = self._active_tx_agent_id
@@ -9640,6 +9898,10 @@ struct FlintStudioState(Movable):
         if redo_clean:
             self._saved_tx_id = self._top_tx_id()  # re-applying a load matches the loaded file again
         self._refresh_dirty_from_history()
+        if keep_agent == 0 and tx_agent_id != 0:
+            if ename.byte_length() == 0:
+                ename = self._entity_name_if_alive(tx_entity_id)
+            self._record_user_undo_redo_note("Redid", tx_label, ename)
         return True
 
     # ---- Deterministic `PhysicsWorld` Step, Editor Frame Render & Analytical/Physics Raycast ----
@@ -9797,6 +10059,121 @@ struct FlintStudioState(Movable):
         self._sync_compat_view()
         return ticks
 
+    def _compute_pie_tweak_scene_defaults(mut self) -> Tuple[Float32, Float32, Float32]:
+        var def_grav = max(Float32(-30.0), min(Float32(0.0), self.gravity.y))
+        var def_fov = max(Float32(25.0), min(Float32(110.0), self.fov_y_deg))
+        var cam_mask = self.app.world.bit_for[CameraComponent]()
+        var cam_ents = self.app.world.query_entities(cam_mask)
+        for i in range(len(cam_ents)):
+            var c_opt = self.app.world.get_ptr[CameraComponent](cam_ents[i])
+            if c_opt and c_opt.value()[unsafe_offset=0].active:
+                def_fov = max(Float32(25.0), min(Float32(110.0), c_opt.value()[unsafe_offset=0].fov_y_deg))
+                break
+        var def_exp = Float32(1.08)
+        var found_env_exp = False
+        var env_mask = self.app.world.bit_for[EnvironmentComponent]()
+        var env_ents = self.app.world.query_entities(env_mask)
+        for i in range(len(env_ents)):
+            var e_opt = self.app.world.get_ptr[EnvironmentComponent](env_ents[i])
+            if e_opt and e_opt.value()[unsafe_offset=0].enabled:
+                def_exp = max(Float32(0.1), min(Float32(4.0), e_opt.value()[unsafe_offset=0].exposure))
+                found_env_exp = True
+                break
+        if not found_env_exp:
+            for i in range(len(cam_ents)):
+                var c_opt = self.app.world.get_ptr[CameraComponent](cam_ents[i])
+                if c_opt and c_opt.value()[unsafe_offset=0].active and c_opt.value()[unsafe_offset=0].exposure > Float32(0.0):
+                    def_exp = max(Float32(0.1), min(Float32(4.0), c_opt.value()[unsafe_offset=0].exposure))
+                    break
+        return (def_grav, def_fov, def_exp)
+
+    def _refresh_pie_tweak_default(mut self, name: String, raw_default: Float32):
+        """Updates a PIE tweak's default from Edit-mode scene state; if untouched, updates its value too."""
+        var idx = self.pie_tweaks.find(name)
+        if idx < 0:
+            return
+        ref t = self.pie_tweaks.tweaks[idx]
+        var clamped = max(t.min_value, min(t.max_value, raw_default))
+        var was_untouched = t.value == t.default
+        t.default = clamped
+        if was_untouched:
+            t.value = clamped
+
+    def _seed_pie_tweaks(mut self):
+        if self.pie_tweaks.path == TWEAK_DEFAULT_PATH and self.project_root.byte_length() > 0:
+            self.pie_tweaks.path = _studio_tweaks_cfg_path(self.project_root)
+        var defs = self._compute_pie_tweak_scene_defaults()
+        if not self._pie_tweaks_seeded:
+            _ = self.pie_tweaks.number("time.scale", Float32(1.0), Float32(0.05), Float32(2.0), Float32(0.05))
+            _ = self.pie_tweaks.number("physics.gravity_y", defs[0], Float32(-30.0), Float32(0.0), Float32(0.1))
+            _ = self.pie_tweaks.number("camera.fov", defs[1], Float32(25.0), Float32(110.0), Float32(1.0))
+            _ = self.pie_tweaks.number("lighting.exposure", defs[2], Float32(0.1), Float32(4.0), Float32(0.05))
+            var loaded = self.pie_tweaks.load()
+            self._pie_tweaks_seeded = True
+            self._pie_tweaks_applied_rev = (
+                -1 if (loaded > 0 or self.pie_tweaks.changed_count() > 0) else self.pie_tweaks.revision
+            )
+        else:
+            self._refresh_pie_tweak_default("physics.gravity_y", defs[0])
+            self._refresh_pie_tweak_default("camera.fov", defs[1])
+            self._refresh_pie_tweak_default("lighting.exposure", defs[2])
+            self._pie_tweaks_applied_rev = -1 if self.pie_tweaks.changed_count() > 0 else self.pie_tweaks.revision
+
+    def _apply_pie_tweaks(mut self):
+        if self.pie.mode == PIE_STOPPED or self.pie_tweaks.revision == self._pie_tweaks_applied_rev:
+            return
+        self._pie_tweaks_applied_rev = self.pie_tweaks.revision
+        if self.pie_tweaks.find("physics.gravity_y") >= 0:
+            self.gravity.y = self.pie_tweaks.get("physics.gravity_y")
+            var phys_opt = self.app.resources.get_ptr_mut[PhysicsWorld]()
+            if phys_opt:
+                phys_opt.value()[unsafe_offset=0].gravity = -self.gravity.y
+        if self.pie_tweaks.find("camera.fov") >= 0:
+            var fov = max(Float32(25.0), min(Float32(110.0), self.pie_tweaks.get("camera.fov")))
+            var cam_mask = self.app.world.bit_for[CameraComponent]()
+            var cam_ents = self.app.world.query_entities(cam_mask)
+            for i in range(len(cam_ents)):
+                var c_opt = self.app.world.get_ptr_mut[CameraComponent](cam_ents[i])
+                if c_opt and c_opt.value()[unsafe_offset=0].active:
+                    c_opt.value()[unsafe_offset=0].fov_y_deg = fov
+        if self.pie_tweaks.find("lighting.exposure") >= 0:
+            var exp_v = max(Float32(0.05), min(Float32(8.0), self.pie_tweaks.get("lighting.exposure")))
+            var env_mask = self.app.world.bit_for[EnvironmentComponent]()
+            var env_ents = self.app.world.query_entities(env_mask)
+            for i in range(len(env_ents)):
+                var e_opt = self.app.world.get_ptr_mut[EnvironmentComponent](env_ents[i])
+                if e_opt and e_opt.value()[unsafe_offset=0].enabled:
+                    e_opt.value()[unsafe_offset=0].exposure = exp_v
+            var cam_mask = self.app.world.bit_for[CameraComponent]()
+            var cam_ents = self.app.world.query_entities(cam_mask)
+            for i in range(len(cam_ents)):
+                var c_opt = self.app.world.get_ptr_mut[CameraComponent](cam_ents[i])
+                if c_opt and c_opt.value()[unsafe_offset=0].active:
+                    c_opt.value()[unsafe_offset=0].exposure = exp_v
+
+    def _reset_pie_tweaks_ui(mut self):
+        self.pie_tweaks.visible = False
+        self.pie_tweaks.dragging = -1
+        self.pie_tweaks.hot_row = -1
+        self.pie_tweaks.hot_button = -1
+        self.pie_tweaks.clear_bounds()
+        for i in range(len(self.pie_tweaks.tweaks)):
+            if self.pie_tweaks.tweaks[i].kind == TWEAK_ACTION:
+                self.pie_tweaks.tweaks[i].value = Float32(0.0)
+        self._pie_tweaks_applied_rev = -1
+
+    def _reset_pie_tweaks_for_scene(mut self):
+        self._reset_pie_tweaks_ui()
+        self.pie_tweaks.tweaks.clear()
+        self.pie_tweaks.slot_a.clear()
+        self.pie_tweaks.slot_b.clear()
+        self.pie_tweaks.collapsed.clear()
+        self.pie_tweaks.ab_mode = 0
+        self.pie_tweaks.scroll = 0
+        self.pie_tweaks.revision = 0
+        self._pie_tweaks_seeded = False
+        self._pie_tweaks_applied_rev = -1
+
     def step_pie_frame(mut self, dt: Float32) -> Int:
         """Advances one interactive PIE frame using `FixedTime.advance_frame(dt)` (`STAGE_PRE_UPDATE`
         -> `due_steps` x `STAGE_FIXED_UPDATE` -> `STAGE_UPDATE` -> `STAGE_POST_UPDATE`), deferring
@@ -9804,13 +10181,16 @@ struct FlintStudioState(Movable):
         if self.pie.mode != PIE_PLAYING:
             return 0
         set_sim_float_mode()
+        self._apply_pie_tweaks()
         self._ensure_ground_plane()
         if self.selected_entity_id >= 0 and self.is_alive_id(self.selected_entity_id):
             var st_opt = self.app.world.get_ptr[StudioStyleComponent](self.resolve_entity(self.selected_entity_id))
             if st_opt and st_opt.value()[unsafe_offset=0].anim_step_hz > Float32(0.0):
                 self.stepped_clock.step_hz = st_opt.value()[unsafe_offset=0].anim_step_hz
 
-        var clamped_dt = self._advance_frame_time(dt, clamp_max=True)
+        var ts_idx = self.pie_tweaks.find("time.scale")
+        var time_scale = max(Float32(0.0), self.pie_tweaks.tweaks[ts_idx].value) if ts_idx >= 0 else Float32(1.0)
+        var clamped_dt = self._advance_frame_time(dt * time_scale, clamp_max=True)
         self.app._observe_tick_sync()
 
         self.app.schedule.run_stage(
@@ -9907,15 +10287,26 @@ struct FlintStudioState(Movable):
             self.asset_browser_scanned = False
 
         # 1. Sync camera (isolate Edit/Paused mode or Shift+F1 ejected PIE from CameraComponent hijack)
+        if self.pie.mode != PIE_STOPPED:
+            self._apply_pie_tweaks()
+        var ed_fov = self.fov_y_deg
+        var ed_exp = Float32(1.08)
+        if self.pie.mode != PIE_STOPPED:
+            var fov_idx = self.pie_tweaks.find("camera.fov")
+            if fov_idx >= 0 and self.pie_tweaks.tweaks[fov_idx].value != self.pie_tweaks.tweaks[fov_idx].default:
+                ed_fov = max(Float32(25.0), min(Float32(110.0), self.pie_tweaks.tweaks[fov_idx].value))
+            var exp_idx = self.pie_tweaks.find("lighting.exposure")
+            if exp_idx >= 0 and self.pie_tweaks.tweaks[exp_idx].value != self.pie_tweaks.tweaks[exp_idx].default:
+                ed_exp = max(Float32(0.05), min(Float32(8.0), self.pie_tweaks.tweaks[exp_idx].value))
         var use_editor_cam = (self.pie.mode != PIE_PLAYING) or self.pie_camera_ejected
         var ed_cam = RenderCameraPacket(
             self.cam_pos,
             self.cam_pos + self.cam_fwd * Float32(10.0),
             Vec3(0.0, 1.0, 0.0),
-            self.fov_y_deg,
+            ed_fov,
             self.near_z,
             Float32(1000.0),
-            Float32(1.08),
+            ed_exp,
         )
         var rps_cam_opt = self.app.resources.get_ptr_mut[RenderPluginStateResource]()
         if rps_cam_opt:
@@ -10559,6 +10950,7 @@ struct FlintStudioState(Movable):
         self.pie.ticks_simulated = 0
         self.pie.last_restore_verified = False
         self.pie.mode = PIE_PLAYING
+        self._seed_pie_tweaks()
         _ = self.input_map.pop_context("StudioPlay")
         self.input_map.push_context("StudioPlay")
         var rps_play = self.app.resources.get_ptr_mut[RenderPluginStateResource]()
@@ -10593,13 +10985,17 @@ struct FlintStudioState(Movable):
             var rps_step = self.app.resources.get_ptr_mut[RenderPluginStateResource]()
             if rps_step:
                 rps_step.value()[unsafe_offset=0].editor_camera_override = True
+        self._apply_pie_tweaks()
         if self.selected_entity_id >= 0 and self.is_alive_id(self.selected_entity_id):
             var st_opt = self.app.world.get_ptr[StudioStyleComponent](self.resolve_entity(self.selected_entity_id))
             if st_opt and st_opt.value()[unsafe_offset=0].anim_step_hz > Float32(0.0):
                 self.stepped_clock.step_hz = st_opt.value()[unsafe_offset=0].anim_step_hz
-        var done = self.step_simulation(ticks, dt, step_gameplay_plugin=True)
+        var ts_idx = self.pie_tweaks.find("time.scale")
+        var time_scale = max(Float32(0.0), self.pie_tweaks.tweaks[ts_idx].value) if ts_idx >= 0 else Float32(1.0)
+        var scaled_dt = dt * time_scale
+        var done = self.step_simulation(ticks, scaled_dt, step_gameplay_plugin=True)
         for _ in range(done):
-            _ = self.stepped_clock.advance(dt)
+            _ = self.stepped_clock.advance(scaled_dt)
         self.pie.ticks_simulated += done
         return done
 
@@ -10631,6 +11027,7 @@ struct FlintStudioState(Movable):
         if rps_stop:
             rps_stop.value()[unsafe_offset=0].editor_camera_override = True
         self.pie.mode = PIE_STOPPED
+        self._reset_pie_tweaks_ui()
         self.pie.checkpoint_lz4.clear()
         self.pie.pre_play_hash = 0
         self.pie.ticks_simulated = 0
@@ -10670,6 +11067,7 @@ struct FlintStudioState(Movable):
             rps_stop.value()[unsafe_offset=0].editor_camera_override = True
         if self.pie.mode == PIE_STOPPED or len(self.pie.checkpoint_lz4) == 0:
             self.pie.mode = PIE_STOPPED
+            self._reset_pie_tweaks_ui()
             self.pie.checkpoint_lz4.clear()
             return False
         var play_end_hash = self.state_hash()
@@ -10679,6 +11077,7 @@ struct FlintStudioState(Movable):
         if play_end_hash != self.pie.pre_play_hash:
             self.push_toast("Stopped: changes made during Play were discarded", 0, 2.5)
         self.pie.mode = PIE_STOPPED
+        self._reset_pie_tweaks_ui()
         self.pie.checkpoint_lz4.clear()
         self.scene.has_pie_snapshot = False
         self.scene.pie_snapshot.clear()
@@ -12030,7 +12429,8 @@ def _emit_studio_modals(mut studio: FlintStudioState):
             lines.append("Ctrl+D  Ctrl+C  Ctrl+V  Del   Duplicate  Copy  Paste  Delete")
             lines.append("Ctrl+A / F2        Select all / Rename")
             lines.append("Ctrl+S  Ctrl+Shift+S  Ctrl+O  Ctrl+N   Save / Save As / Open / New")
-            lines.append("F5 / F6 / F7 / Shift+F5   Play / Pause / Step / Stop")
+            lines.append("F5 / Shift+F6 / F7 / Shift+F5   Play / Pause / Step / Stop")
+            lines.append("F6                 PIE Tweaks panel (during Play)")
             lines.append("Ctrl+B             Reload gameplay .so")
             lines.append("Ctrl+K             Command palette        F1  This list      F8  Source editor")
             for i in range(len(lines)):
@@ -12088,7 +12488,15 @@ def emit_studio_ui_draw_list(
     studio.ui_ctx.begin_frame(scaled_input, sw, sh, dt, studio.input_map)
     # The command palette is drawn last but is modal: panels drawn before it must not react to the
     # pointer under its scrim (it reads the mouse directly, so it is unaffected).
-    studio.ui_ctx.pointer_blocked = studio.command_palette.is_open
+    var pie_tweaks_hit = (
+        studio.pie.mode != PIE_STOPPED
+        and studio.pie_tweaks.visible
+        and (
+            studio.pie_tweaks.dragging >= 0
+            or studio.pie_tweaks.contains(Int(studio.ui_ctx.mouse_x), Int(studio.ui_ctx.mouse_y))
+        )
+    )
+    studio.ui_ctx.pointer_blocked = studio.command_palette.is_open or pie_tweaks_hit
     if studio.ui_ctx.mouse_pressed_l or studio.ui_ctx.mouse_released_l:
         studio.ui_edit_seq += 1
         studio._edit_focus_id = UInt64(0)  # a click ends any typing interaction
@@ -12126,6 +12534,7 @@ def emit_studio_ui_draw_list(
         or studio.ui_ctx.modal_depth > 0
         or studio.ui_ctx.had_modal_prev_frame
         or studio.command_palette.is_open
+        or pie_tweaks_hit
     )
 
     # 0. Slim 32px Unified Studio Header Bar (`0..STUDIO_HEADER_BAR_H`)
@@ -12389,6 +12798,7 @@ def emit_studio_ui_draw_list(
         studio.ui_ctx.mouse_down_l and (not overlay_blocked),
         studio.ui_ctx.mouse_pressed_l and (not overlay_blocked),
         play_workspace=(studio.workspace_mgr.active_preset == WORKSPACE_PLAY),
+        pie_tweaks_open=(studio.pie.mode != PIE_STOPPED and studio.pie_tweaks.visible),
     )
     if vhud_act.kind == VHUD_ACT_TOOL_SELECT:
         _ = studio.execute_palette_command(PAL_CMD_TOOL_SELECT)
@@ -12415,6 +12825,11 @@ def emit_studio_ui_draw_list(
             studio._abort_pie_session()
     elif vhud_act.kind == VHUD_ACT_PIE_EJECT:
         _ = studio.execute_palette_command(PAL_CMD_PIE_EJECT_CAMERA)
+    elif vhud_act.kind == VHUD_ACT_PIE_TWEAKS:
+        studio.pie_tweaks.visible = not studio.pie_tweaks.visible
+        studio.pie_tweaks.dragging = -1
+        studio.pie_tweaks.hot_row = -1
+        studio.pie_tweaks.hot_button = -1
     elif vhud_act.kind == VHUD_ACT_CAM_MODE:
         studio.camera_rig.mode = (
             CAM_MODE_ORBIT_FOLLOW if studio.camera_rig.mode == CAM_MODE_FREE_FLY else CAM_MODE_FREE_FLY
@@ -13830,6 +14245,7 @@ def emit_studio_ui_draw_list(
             bold_font=studio.ui_ctx.font_bold,
             mono_font_slot=studio.ui_ctx.font_mono_slot,
             mono_font=studio.ui_ctx.font_mono,
+            queued_prompts=studio.agent_runtime.followup_texts,
         )
         if studio.agent_panel.hovered_entity_id >= 0 and studio.is_alive_id(studio.agent_panel.hovered_entity_id):
             var hid = studio.agent_panel.hovered_entity_id
@@ -14058,6 +14474,7 @@ def emit_studio_ui_draw_list(
             studio.snap_enabled,
             studio.show_navmesh_overlay,
             studio.show_collider_overlay,
+            studio.pie_tweaks.visible,
         )
         _ = studio.place_menu_bar(sw, sh)
         ref bar = studio.menu.bar
@@ -14117,6 +14534,26 @@ def emit_studio_ui_draw_list(
         studio.ui_ctx.font_mono_slot,
         studio.ui_ctx.font_mono,
     )
+
+    if studio.pie.mode != PIE_STOPPED and studio.pie_tweaks.visible:
+        var tw_top = Int(ceil(vp.y + max(Float32(28.0), studio.viewport_hud.reserved_top_px)))
+        studio.pie_tweaks.set_bounds(Int(ceil(vp.x)), tw_top, Int(vp.right()), Int(vp.bottom()))
+        if studio.ui_ctx.font_mono_slot >= 0 and studio.ui_ctx.font_mono.valid:
+            studio.pie_tweaks.render(
+                studio.ui_ctx.draw_list,
+                Int(sw),
+                Int(sh),
+                studio.ui_ctx.font_mono_slot,
+                studio.ui_ctx.font_mono,
+            )
+        else:
+            studio.pie_tweaks.render(
+                studio.ui_ctx.draw_list,
+                Int(sw),
+                Int(sh),
+                font_slot,
+                studio.ui_ctx.font,
+            )
 
     # Topmost Frosted-Glass Command Palette (`Ctrl+K` / `Shift+A`)
     var pal_res = draw_command_palette(

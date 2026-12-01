@@ -34,6 +34,7 @@ from flint.assets.server import AssetServer
 from flint.core.build_info import check_flint_version_pin, parse_flint_version_from_toml_bytes
 from flint.core.jobs import JobPool, default_worker_count
 from flint.core.math import Vec3
+from flint.studio.agent_launch import resolve_agent_from_env
 from flint.devtools.mcp_v2 import (
     MCP_COOK_WORKER_FLAG,
     MCP_GATE_ALL,
@@ -772,6 +773,20 @@ def _run_studio() raises -> Int:
     var mcp_sock = FlintMcpUnixListener(default_mcp_socket_path())
     if mcp_sock.active and mcp_sock.socket_path.byte_length() > 0:
         studio.agent_runtime.acp.configure_studio_mcp_socket(exe_path, mcp_sock.socket_path)
+    # The Agents panel's AI agent: FLINT_AGENT, then [agent] command in flint.toml, then an ACP agent on PATH.
+    # It starts on the first prompt and reaches the open scene through the MCP socket above.
+    var agent_choice = resolve_agent_from_env(project_root)
+    var agent_root = real_path(project_root)
+    var agent_cwd = agent_root[1] if agent_root[0] else project_root
+    _ = make_dirs(agent_cwd + "/build")
+    studio.agent_runtime.configure_agent(
+        agent_choice,
+        agent_cwd,
+        mcp_sock.socket_path if mcp_sock.active else String(),
+        exe_path,
+        agent_cwd + "/build/flint_agent.log",
+    )
+    print("[Flint Studio] Agent: " + agent_choice.describe())
     var mcp_pool = JobPool()
     _ = mcp_pool.start(2)
     var pending_pick_ctrls = List[Tuple[UInt64, Int]]()  # (pick request id, bit0 Shift-add | bit1 Ctrl-toggle)

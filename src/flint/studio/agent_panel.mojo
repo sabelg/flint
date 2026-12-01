@@ -121,10 +121,16 @@ comptime PANEL_ACT_REVERT_STEP: UInt8 = 12
 comptime PANEL_ACT_REVERT_TURN: UInt8 = 13
 comptime PANEL_ACT_TIME_TRAVEL_SCRUB: UInt8 = 14
 comptime PANEL_ACT_TIME_TRAVEL_EXIT: UInt8 = 15
+comptime PANEL_ACT_STEER: UInt8 = 16  # stop the running turn and send this instead
+comptime PANEL_ACT_QUEUE_PROMPT: UInt8 = 17  # send this once the running turn ends
+comptime PANEL_ACT_REMOVE_QUEUED_PROMPT: UInt8 = 18  # remove queued follow-up at `step_index`
+comptime PANEL_ACT_CLEAR_QUEUED_PROMPTS: UInt8 = 19  # clear all queued follow-ups
 
 comptime _KEY_ENTER: Int = 257
 comptime _KEY_BACKSPACE: Int = 259
 comptime _KEY_ESCAPE: Int = 256
+comptime _KEY_LSHIFT: Int = 340
+comptime _KEY_RSHIFT: Int = 344
 
 
 struct AgentPanelAction(Copyable, Movable):
@@ -385,6 +391,7 @@ struct AgentMissionControlPanel(Copyable, Movable):
         bold_font: SdfFont = SdfFont(),
         mono_font_slot: Int = -1,
         mono_font: SdfFont = SdfFont(),
+        queued_prompts: List[String] = List[String](),
     ) -> List[AgentPanelAction]:
         """Renders the complete Agent Mission Control UI inside `(panel_x, panel_y, panel_w, panel_h)`
         and returns any triggered `AgentPanelAction`s for `studio_app.mojo` to execute."""
@@ -621,8 +628,14 @@ struct AgentMissionControlPanel(Copyable, Movable):
                     c_act.agent_id = active_agent_id
                     actions.append(c_act^)
                 self.prompt_focused = False
-            elif input.key_pressed(_KEY_ENTER) and self.prompt_text.byte_length() > 0 and not active_busy:
-                var r_act = AgentPanelAction(PANEL_ACT_RUN_PROMPT)
+            elif input.key_pressed(_KEY_ENTER) and self.prompt_text.byte_length() > 0:
+                # While the agent works, Enter steers it (stop and redirect) and Shift+Enter queues
+                # the message for after its turn; when it is idle, Enter runs the prompt.
+                var kind = PANEL_ACT_RUN_PROMPT
+                if active_busy:
+                    var shift = input.key_down(_KEY_LSHIFT) or input.key_down(_KEY_RSHIFT)
+                    kind = PANEL_ACT_QUEUE_PROMPT if shift else PANEL_ACT_STEER
+                var r_act = AgentPanelAction(kind)
                 r_act.agent_id = active_agent_id
                 r_act.role = active_role
                 r_act.text = self.prompt_text
@@ -645,7 +658,7 @@ struct AgentMissionControlPanel(Copyable, Movable):
         var p_text_x = inner_x + Float32(23.0)
         var max_p_chars = max(10, Int((prompt_w - Float32(32.0)) / Float32(6.5)))
         if disp_prompt.byte_length() == 0:
-            var ph_str = "Queue follow-up or Esc to stop..." if active_busy else "Assign task (@selected, @problems)..."
+            var ph_str = "Steer: type, Enter (Shift+Enter queues, Esc stops)" if active_busy else "Describe what to build or change..."
             _draw_text_mid(dl, font_slot, font, _truncate_text(ph_str, max_p_chars), p_text_x, y, prompt_h, Float32(11.5), theme.text_muted)
         else:
             if disp_prompt.byte_length() > max_p_chars:
@@ -664,7 +677,8 @@ struct AgentMissionControlPanel(Copyable, Movable):
         var btn_fill: UInt32
         var btn_bdr: UInt32
         var btn_fg: UInt32
-        if active_busy:
+        var steer_ready = active_busy and self.prompt_text.byte_length() > 0
+        if active_busy and not steer_ready:
             btn_fill = rgba8_with_alpha(theme.status_danger, 248 if run_hov else 224)
             btn_bdr = rgba8_with_alpha(theme.status_danger, 255)
             btn_fg = theme.text_primary
@@ -673,14 +687,21 @@ struct AgentMissionControlPanel(Copyable, Movable):
             btn_bdr = active_accent
             btn_fg = theme.text_on_accent
         dl.add_card_surface(run_x, y, run_w, prompt_h, btn_fill, btn_bdr, theme.radius_sm, Float32(1.0), top_bevel=True, drop_shadow=False)
-        var btn_lbl = String("Stop") if active_busy else String("Run")
+        var btn_lbl = String("Steer") if steer_ready else (String("Stop") if active_busy else String("Run"))
         var btn_tw = _measure_safe(bold_font if use_bold else font, btn_lbl, Float32(11.5))
         var btn_content_w = Float32(15.0) + btn_tw
         var btn_start_x = run_x + max(Float32(6.0), (run_w - btn_content_w) * Float32(0.5))
-        draw_studio_icon(dl, ICON_STOP if active_busy else ICON_PLAY, btn_start_x, y + Float32(8.5), Float32(11.0), btn_fg, Float32(1.6))
+        draw_studio_icon(dl, ICON_STOP if (active_busy and not steer_ready) else ICON_PLAY, btn_start_x, y + Float32(8.5), Float32(11.0), btn_fg, Float32(1.6))
         _draw_text_mid(dl, b_slot, bold_font if use_bold else font, btn_lbl, btn_start_x + Float32(15.0), y, prompt_h, Float32(11.5), btn_fg)
         if click and run_hov:
-            if active_busy:
+            if steer_ready:
+                var s_act = AgentPanelAction(PANEL_ACT_STEER)
+                s_act.agent_id = active_agent_id
+                s_act.role = active_role
+                s_act.text = self.prompt_text
+                actions.append(s_act^)
+                self.prompt_text = String()
+            elif active_busy:
                 var c_act = AgentPanelAction(PANEL_ACT_CANCEL_TURN)
                 c_act.agent_id = active_agent_id
                 actions.append(c_act^)
@@ -693,6 +714,119 @@ struct AgentMissionControlPanel(Copyable, Movable):
                 self.prompt_text = String()
 
         y += prompt_h + Float32(6.0)
+
+        # --------------------------------------------------------------------
+        # SECTION 3b: Queued Follow-Up Prompts Card (zero height when empty)
+        # --------------------------------------------------------------------
+        var q_cnt = len(queued_prompts)
+        if q_cnt > 0:
+            var hdr_h = Float32(20.0)
+            var row_h = Float32(18.0)
+            var avail_q_h = panel_y + panel_h - pad - Float32(138.0) - y
+            if avail_q_h >= hdr_h + Float32(4.0):
+                var max_rows = min(4, max(0, Int((avail_q_h - hdr_h - Float32(4.0)) / row_h)))
+                var shown = min(q_cnt, max_rows)
+                var q_card_h = hdr_h + Float32(shown) * row_h + Float32(4.0)
+
+                dl.add_card_surface(
+                    inner_x, y, inner_w, q_card_h,
+                    theme.l2_card, rgba8_with_alpha(active_accent, 110),
+                    theme.radius_sm, Float32(1.0), top_bevel=True, drop_shadow=False,
+                )
+                dl.add_accent_bar(
+                    inner_x + Float32(3.0), y + Float32(5.0),
+                    Float32(2.5), q_card_h - Float32(10.0), active_accent, pill=True,
+                )
+
+                dl.add_circle(inner_x + Float32(13.0), y + hdr_h * Float32(0.5), Float32(2.5), active_accent)
+
+                var clr_lbl = String("Clear")
+                var clr_tw = _measure_safe(font, clr_lbl, Float32(10.0))
+                var clr_w = max(Float32(40.0), clr_tw + Float32(14.0))
+                var clr_h = Float32(16.0)
+                var clr_x = inner_x + inner_w - clr_w - Float32(5.0)
+                var clr_y = y + (hdr_h - clr_h) * Float32(0.5)
+                var clr_hov = _hit_rect(mx, my, clr_x, clr_y, clr_w, clr_h)
+                dl.add_rect(
+                    clr_x, clr_y, clr_w, clr_h,
+                    theme.l3_hover if clr_hov else theme.l3_raised,
+                    theme.radius_xs, Float32(1.0),
+                    theme.border_strong if clr_hov else theme.border_control,
+                )
+                _draw_text_mid(
+                    dl, font_slot, font, clr_lbl,
+                    clr_x + max(Float32(4.0), (clr_w - clr_tw) * Float32(0.5)),
+                    clr_y, clr_h, Float32(10.0),
+                    theme.text_primary if clr_hov else theme.text_secondary,
+                )
+                if click and clr_hov:
+                    var clr_act = AgentPanelAction(PANEL_ACT_CLEAR_QUEUED_PROMPTS)
+                    clr_act.agent_id = active_agent_id
+                    actions.append(clr_act^)
+
+                var hdr_txt = "Queued (" + String(q_cnt) + ")"
+                if q_cnt > shown:
+                    hdr_txt += " (+" + String(q_cnt - shown) + " more)"
+                var hdr_clip_l = inner_x + Float32(20.0)
+                var hdr_clip_r = max(hdr_clip_l + Float32(4.0), clr_x - Float32(4.0))
+                var max_hc = max(6, Int((hdr_clip_r - hdr_clip_l) / Float32(6.2)))
+                dl.push_clip_f(hdr_clip_l, y, hdr_clip_r, y + hdr_h)
+                _draw_text_mid(
+                    dl, b_slot, bold_font if use_bold else font,
+                    _truncate_text(hdr_txt, max_hc),
+                    hdr_clip_l, y, hdr_h, Float32(10.5), theme.text_primary,
+                )
+                dl.pop_clip()
+
+                if shown > 0:
+                    dl.add_rect(inner_x + Float32(8.0), y + hdr_h, inner_w - Float32(14.0), Float32(1.0), theme.border_subtle)
+
+                for qi in range(shown):
+                    var qy = y + hdr_h + Float32(3.0) + Float32(qi) * row_h
+                    var rm_sz = Float32(16.0)
+                    var rm_x = inner_x + inner_w - rm_sz - Float32(6.0)
+                    var rm_y = qy + (row_h - rm_sz) * Float32(0.5)
+                    var rm_hov = _hit_rect(mx, my, rm_x, rm_y, rm_sz, rm_sz)
+                    var row_hov = _hit_rect(mx, my, inner_x + Float32(8.0), qy, inner_w - Float32(14.0), row_h)
+                    if row_hov:
+                        dl.add_rect(
+                            inner_x + Float32(8.0), qy,
+                            max(Float32(8.0), rm_x - inner_x - Float32(10.0)),
+                            row_h - Float32(1.0),
+                            rgba8_with_alpha(theme.l3_hover, 140),
+                            theme.radius_xs,
+                        )
+                    var text_x = inner_x + Float32(12.0)
+                    var text_clip_r = max(text_x + Float32(4.0), rm_x - Float32(4.0))
+                    var max_qc = max(6, Int((text_clip_r - text_x) / Float32(6.1)))
+                    var item_str = String(qi + 1) + ". " + queued_prompts[qi]
+                    dl.push_clip_f(text_x, qy, text_clip_r, qy + row_h)
+                    _draw_text_mid(
+                        dl, font_slot, font,
+                        _truncate_text(item_str, max_qc),
+                        text_x, qy, row_h, Float32(10.5),
+                        theme.text_primary if row_hov else theme.text_secondary,
+                    )
+                    dl.pop_clip()
+
+                    dl.add_rect(
+                        rm_x, rm_y, rm_sz, rm_sz,
+                        rgba8_with_alpha(theme.status_danger, 95) if rm_hov else theme.l3_raised,
+                        theme.radius_xs, Float32(1.0),
+                        rgba8_with_alpha(theme.status_danger, 220) if rm_hov else theme.border_subtle,
+                    )
+                    draw_studio_icon(
+                        dl, ICON_CLOSE,
+                        rm_x + Float32(3.5), rm_y + Float32(3.5), Float32(9.0),
+                        theme.text_primary if rm_hov else theme.text_muted, Float32(1.4),
+                    )
+                    if click and rm_hov:
+                        var rm_act = AgentPanelAction(PANEL_ACT_REMOVE_QUEUED_PROMPT)
+                        rm_act.agent_id = active_agent_id
+                        rm_act.step_index = qi
+                        actions.append(rm_act^)
+
+                y += q_card_h + Float32(6.0)
 
         # --------------------------------------------------------------------
         # SECTION 4: Live Status Bar (`PRIM_ARC` spinner + unified [Follow] & [Theatre])
@@ -1083,7 +1217,7 @@ struct AgentMissionControlPanel(Copyable, Movable):
             var live_hov = _hit_rect(mx, my, live_x, live_y, live_w, Float32(17.0))
             dl.add_rect(live_x, live_y, live_w, Float32(17.0), rgba8_with_alpha(theme.status_ok, 240 if live_hov else 205), Float32(8.5), Float32(1.0), theme.status_ok)
             _draw_text_mid(dl, b_slot, bold_font if use_bold else font, live_lbl, live_x + max(Float32(4.0), (live_w - live_tw) * Float32(0.5)), live_y, Float32(17.0), Float32(10.0), theme.text_on_accent)
-            if click and live_hov:
+            if click and live_hov and len(actions) == 0:
                 var act = AgentPanelAction(PANEL_ACT_TIME_TRAVEL_EXIT)
                 act.agent_id = active_agent_id
                 actions.append(act^)
@@ -1138,7 +1272,7 @@ struct AgentMissionControlPanel(Copyable, Movable):
 
             var tr_hit = _hit_rect(mx, my, tr_x - Float32(4.0), tr_y - Float32(6.0), tr_w + Float32(8.0), tr_h + Float32(12.0))
             if click:
-                self._scrubber_dragging = (not live_clicked) and tr_hit
+                self._scrubber_dragging = (not live_clicked) and (len(actions) == 0) and tr_hit
             if self._scrubber_dragging and down and not live_clicked:
                 var norm = max(Float32(0.0), min(Float32(0.9999), (mx - (tr_x + thumb_inset)) / usable_w))
                 var tgt_idx = Int(norm * Float32(step_count))

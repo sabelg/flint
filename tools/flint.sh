@@ -362,6 +362,11 @@ cmd_build() {
         build_outs+=("${ROOT}/build/flint-world")
         build_labels+=("examples/open_world/main.mojo -> build/flint-world")
     fi
+    if [[ "$target" == "all" || "$target" == "emberwell" ]]; then
+        build_srcs+=("${ROOT}/examples/emberwell/main.mojo")
+        build_outs+=("${ROOT}/build/flint-emberwell")
+        build_labels+=("examples/emberwell/main.mojo -> build/flint-emberwell")
+    fi
     if [[ "$target" == "all" || "$target" == "studio" ]]; then
         if [[ -f "${ROOT}/examples/studio/main.mojo" ]]; then
             build_srcs+=("${ROOT}/examples/studio/main.mojo")
@@ -1135,6 +1140,7 @@ preview_source() {
         world)      echo "${ROOT}/examples/open_world/main.mojo" ;;
         studio)     echo "${ROOT}/examples/studio/main.mojo" ;;
         cycles)     echo "${ROOT}/examples/cycles/main.mojo" ;;
+        emberwell)  echo "${ROOT}/examples/emberwell/main.mojo" ;;
         *)
             if [[ -d "$1" && -f "$1/main.mojo" ]]; then echo "$(cd "$1" && pwd)/main.mojo"
             elif [[ -d "$1" && -f "$1/src/main.mojo" ]]; then echo "$(cd "$1/src" && pwd)/main.mojo"
@@ -1146,7 +1152,7 @@ preview_source() {
 cmd_preview() {
     local target="${1:-}"
     if [[ -z "$target" || "$target" == "-h" || "$target" == "--help" ]]; then
-        echo "Usage: bash tools/flint.sh preview <spark|world|studio|cycles|program.mojo|project_dir> [--release] [-- program args...]"
+        echo "Usage: bash tools/flint.sh preview <spark|world|studio|cycles|emberwell|program.mojo|project_dir> [--release] [-- program args...]"
         echo "  Rebuilds on every .mojo save and swaps the window. -O1 builds; --release uses -O3."
         echo "  Runs windowed (FLINT_WINDOWED=1); Ctrl+C stops the preview and its window."
         return 1
@@ -1300,6 +1306,9 @@ cmd_gate() {
     "${ROOT}/build/flint-world" --shots
     "${ROOT}/build/flint-studio" --headless-smoke --out "${ROOT}/build/shots/flint_studio_smoke.png"
     "${ROOT}/build/flint-studio" --shots
+    rm -f "${ROOT}/build/shots/emberwell.png"
+    "${ROOT}/build/flint-emberwell" --headless-smoke --out "${ROOT}/build/shots/emberwell.png"
+    [[ -s "${ROOT}/build/shots/emberwell.png" ]] || { echo "[Flint Gate] ERROR: emberwell did not write non-empty build/shots/emberwell.png" >&2; return 1; }
     "${ROOT}/build/flint-e2e"
     "${ROOT}/build/flint-cycles-test"
     run_v5_suites
@@ -1976,6 +1985,12 @@ mtu_bytes = 1180
 
 [assets]
 pack_output = "build/assets.flpk"
+
+[agent]
+# The AI agent behind Flint Studio's Agents panel: any ACP agent command. Left unset, Studio
+# starts the first one on PATH (claude-agent-acp, claude-code-acp, gemini --experimental-acp,
+# codex-acp, opencode acp). FLINT_AGENT overrides this; FLINT_AGENT=off turns agents off.
+# command = "claude-agent-acp"
 EOF
 
     cat > "${abs_dest}/assets/main.flscn" <<'EOF'
@@ -2284,6 +2299,7 @@ from flint.app import (
     GameFlow,
     Resource,
     Resources,
+    STAGE_POST_UPDATE,
     STAGE_UPDATE,
 )
 from flint.app.game_runtime import GameRuntimeConfig, add_game_plugins, register_game_codecs
@@ -2297,8 +2313,10 @@ from flint.core.build_info import check_flint_version_pin
 from flint.core.jobs import JobPool
 from flint.core.log import flush_log, start_log
 from flint.core.math import Vec3
+from flint.devtools.tweaks import TweakPanel
 from flint.ecs import ParallelCommands, World, comp_hash64
 from flint.input.input_map import ACTION_BOOL, InputContext, InputMap
+from flint.input.plugin import InputStateResource
 from flint.platform.kms import on_virtual_console
 from flint.platform.os import (
     env_flag,
@@ -2310,7 +2328,8 @@ from flint.platform.os import (
     parent_directory,
     read_bytes,
 )
-from flint.render.plugin import CameraComponent
+from flint.render.font import SdfFont
+from flint.render.plugin import CameraComponent, RenderPluginStateResource
 from flint.render.render_world import RENDER_TIER_2_AAA_VISBUFFER_RT, ScalableRenderer
 from flint.scene import ComponentRegistry, LocalTransform
 
@@ -2491,13 +2510,56 @@ struct GameStateResource(Resource, Movable):
     var cam_dist: Float32
     var cam_height: Float32
     var cam_init: Bool
+    var init_yaw: Float32
+    var init_dist: Float32
+    var init_height: Float32
+    var last_tweak_rev: Int
+    var ui_font: SdfFont
+    var ui_font_slot: Int
 
-    def __init__(out self, headless: Bool):
+    def __init__(out self, headless: Bool, var ui_font: SdfFont = SdfFont(), ui_font_slot: Int = -1):
         self.headless = headless
         self.cam_yaw = Float32(0.785398)
-        self.cam_dist = Float32(9.2)
+        self.cam_dist = Float32(8.485281)
         self.cam_height = Float32(3.6)
         self.cam_init = False
+        self.init_yaw = Float32(0.785398)
+        self.init_dist = Float32(8.485281)
+        self.init_height = Float32(3.6)
+        self.last_tweak_rev = 0
+        self.ui_font = ui_font^
+        self.ui_font_slot = ui_font_slot
+
+
+def _init_camera_tweaks(mut app: EngineApp, headless: Bool):
+    var st_opt = app.resources.get_ptr_mut[GameStateResource]()
+    var tw_opt = app.resources.get_ptr_mut[TweakPanel]()
+    if not st_opt or not tw_opt:
+        return
+    ref state = st_opt.value()[unsafe_offset=0]
+    ref tweaks = tw_opt.value()[unsafe_offset=0]
+    var cams = app.world.query_entities(app.world.bit_for[CameraComponent]().union(app.world.bit_for[LocalTransform]()))
+    for i in range(len(cams)):
+        var cc = app.world.get_ptr[CameraComponent](cams[i])
+        var lt = app.world.get_ptr[LocalTransform](cams[i])
+        if not cc or not lt or not cc.value()[unsafe_offset=0].active:
+            continue
+        var p = lt.value()[unsafe_offset=0].translation
+        state.init_dist = max(Float32(1.0), sqrt(p.x * p.x + p.z * p.z))
+        state.init_yaw = atan2(p.z, p.x)
+        state.init_height = p.y
+        state.cam_dist = state.init_dist
+        state.cam_yaw = state.init_yaw
+        state.cam_height = state.init_height
+        state.cam_init = True
+        break
+    _ = tweaks.number("camera.distance", state.init_dist, Float32(2.0), Float32(40.0), Float32(0.25))
+    _ = tweaks.number("camera.height", state.init_height, Float32(0.5), Float32(20.0), Float32(0.25))
+    _ = tweaks.number("camera.orbit_speed", Float32(1.5), Float32(0.1), Float32(6.0), Float32(0.1))
+    _ = tweaks.toggle("camera.auto_orbit", False)
+    _ = tweaks.action("camera.reset_view")
+    if not headless:
+        _ = tweaks.load()
 
 
 def _sys_game_update(
@@ -2507,7 +2569,7 @@ def _sys_game_update(
     _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
     _ctx: Int,
 ):
-    """Example gameplay: A/D (or arrows) orbit the scene camera around the origin; Esc quits."""
+    """Example gameplay: A/D (or arrows) orbit the scene camera; F6 opens the tweak panel; Esc quits."""
     ref world = world_ptr[unsafe_offset=0]
     ref resources = res_ptr[unsafe_offset=0]
     var st_opt = resources.get_ptr_mut[GameStateResource]()
@@ -2518,19 +2580,60 @@ def _sys_game_update(
     var ft_opt = resources.get_ptr[FrameTime]()
     if ft_opt and ft_opt.value()[unsafe_offset=0].delta_seconds > Float32(0.0):
         dt = ft_opt.value()[unsafe_offset=0].delta_seconds
-    var orbit = Float32(0.0)
+
+    var tw_opt = resources.get_ptr_mut[TweakPanel]()
+    var panel_used = False
     var imap_opt = resources.get_ptr[InputMap]()
-    if not state.headless and imap_opt:
-        ref imap = imap_opt.value()[unsafe_offset=0]
-        if imap.just_pressed("quit"):
+    if not state.headless:
+        if imap_opt and imap_opt.value()[unsafe_offset=0].just_pressed("quit"):
             var win_opt = resources.get_ptr_mut[WindowStateResource]()
             if win_opt:
                 win_opt.value()[unsafe_offset=0].request_close()
             return
+        if tw_opt:
+            var in_opt = resources.get_ptr_mut[InputStateResource]()
+            if in_opt:
+                var pointer_scale = Float32(1.0)
+                var win_opt = resources.get_ptr[WindowStateResource]()
+                if win_opt and win_opt.value()[unsafe_offset=0].width > 0:
+                    pointer_scale = Float32(tw_opt.value()[unsafe_offset=0].canvas_w) / Float32(
+                        win_opt.value()[unsafe_offset=0].width
+                    )
+                panel_used = tw_opt.value()[unsafe_offset=0].handle_input(
+                    in_opt.value()[unsafe_offset=0].input, pointer_scale
+                )
+
+    var orbit = Float32(0.0)
+    var orbit_speed = Float32(1.5)
+    var camera_dirty = False
+    if not state.headless and tw_opt:
+        ref tw = tw_opt.value()[unsafe_offset=0]
+        if tw.find("camera.orbit_speed") >= 0:
+            orbit_speed = tw.get("camera.orbit_speed")
+        if tw.fired("camera.reset_view"):
+            state.cam_yaw = state.init_yaw
+            state.cam_dist = state.init_dist
+            state.cam_height = state.init_height
+            _ = tw.set("camera.distance", state.init_dist)
+            _ = tw.set("camera.height", state.init_height)
+            camera_dirty = True
+        if tw.on("camera.auto_orbit"):
+            orbit += orbit_speed * dt
+        if tw.revision != state.last_tweak_rev:
+            state.last_tweak_rev = tw.revision
+            if tw.find("camera.distance") >= 0:
+                state.cam_dist = tw.get("camera.distance")
+            if tw.find("camera.height") >= 0:
+                state.cam_height = tw.get("camera.height")
+            camera_dirty = True
+
+    if not state.headless and not panel_used and imap_opt:
+        ref imap = imap_opt.value()[unsafe_offset=0]
         if imap.is_down("orbit_left"):
-            orbit -= Float32(1.5) * dt
+            orbit -= orbit_speed * dt
         if imap.is_down("orbit_right"):
-            orbit += Float32(1.5) * dt
+            orbit += orbit_speed * dt
+
     var cams = world.query_entities(world.bit_for[CameraComponent]().union(world.bit_for[LocalTransform]()))
     for i in range(len(cams)):
         var cc = world.get_ptr_mut[CameraComponent](cams[i])
@@ -2538,18 +2641,46 @@ def _sys_game_update(
         if not cc or not lt or not cc.value()[unsafe_offset=0].active:
             continue
         if not state.cam_init:
-            # Start the orbit from wherever the scene placed the camera.
             var p = lt.value()[unsafe_offset=0].translation
-            state.cam_dist = max(Float32(1.0), sqrt(p.x * p.x + p.z * p.z))
-            state.cam_yaw = atan2(p.z, p.x)
-            state.cam_height = p.y
+            state.init_dist = max(Float32(1.0), sqrt(p.x * p.x + p.z * p.z))
+            state.init_yaw = atan2(p.z, p.x)
+            state.init_height = p.y
+            state.cam_dist = state.init_dist
+            state.cam_yaw = state.init_yaw
+            state.cam_height = state.init_height
             state.cam_init = True
-        if orbit != Float32(0.0):
+        if orbit != Float32(0.0) or camera_dirty:
             state.cam_yaw += orbit
             var eye = Vec3(cos(state.cam_yaw) * state.cam_dist, state.cam_height, sin(state.cam_yaw) * state.cam_dist)
             lt.value()[unsafe_offset=0].translation = eye
             cc.value()[unsafe_offset=0].look_target_offset = Vec3(0.0, 0.8, 0.0) - eye
         break
+
+
+def _sys_game_ui(
+    _world_ptr: Pointer[World, MutAnyOrigin],
+    res_ptr: Pointer[Resources, MutAnyOrigin],
+    _pool_ptr: Pointer[JobPool, MutAnyOrigin],
+    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
+    _ctx: Int,
+):
+    """Emits `TweakPanel` into `RenderPluginStateResource.ui_draw_list` before `STAGE_LAST`."""
+    ref resources = res_ptr[unsafe_offset=0]
+    var st_opt = resources.get_ptr[GameStateResource]()
+    var tw_opt = resources.get_ptr_mut[TweakPanel]()
+    var rps_opt = resources.get_ptr_mut[RenderPluginStateResource]()
+    var rend_opt = resources.get_ptr[ScalableRenderer]()
+    if not st_opt or not tw_opt or not rps_opt or not rend_opt:
+        return
+    ref state = st_opt.value()[unsafe_offset=0]
+    ref renderer = rend_opt.value()[unsafe_offset=0]
+    tw_opt.value()[unsafe_offset=0].render(
+        rps_opt.value()[unsafe_offset=0].ui_draw_list,
+        renderer.width,
+        renderer.height,
+        state.ui_font_slot,
+        state.ui_font,
+    )
 
 
 def _setup_input(mut app: EngineApp, settings: GameSettings):
@@ -2653,10 +2784,29 @@ def _run_game() -> Int:
             vsync=settings.vsync,
         ),
     )
-    app.insert_resource[GameStateResource](GameStateResource(effective_headless))
+    var ui_font = SdfFont()
+    var ui_font_slot = -1
+    if not effective_headless:
+        var rend_opt = app.resources.get_ptr_mut[ScalableRenderer]()
+        if rend_opt:
+            var loaded_font = (
+                ui_font.load_msdf("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", 40, 6)
+                or ui_font.load_msdf("/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf", 40, 6)
+                or ui_font.load_msdf("/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf", 40, 6)
+                or ui_font.load_ttf("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", 40, 6)
+            )
+            if loaded_font:
+                ui_font_slot = rend_opt.value()[unsafe_offset=0].register_ui_font(ui_font)
+                if ui_font_slot >= 0:
+                    ui_font.mark_clean()
+                else:
+                    ui_font = SdfFont()
+    app.insert_resource[GameStateResource](GameStateResource(effective_headless, ui_font^, ui_font_slot))
+    app.insert_resource[TweakPanel](TweakPanel())
     app.insert_resource[GameFlow](GameFlow(game_id=cfg.app_name))
     app.insert_resource[GameSettings](settings.copy())  # a settings menu edits this; render scale applies live
     _ = app.add_system(STAGE_UPDATE, "game.update", _sys_game_update, exclusive=True)
+    _ = app.add_system(STAGE_POST_UPDATE, "game.ui", _sys_game_ui, exclusive=True)
     _setup_input(app, settings)
 
     var reg = ComponentRegistry.with_builtins()
@@ -2676,6 +2826,7 @@ def _run_game() -> Int:
         app.shutdown()
         return 1
 
+    _init_camera_tweaks(app, effective_headless)
     app.startup()
     var gameplay = HotReloadHost()
     var plugin_path = env_value("FLINT_GAMEPLAY_PLUGIN")
@@ -2961,7 +3112,7 @@ case "$subcmd" in
         echo "  test [unit|e2e|v5]   Build and run standalone Flint Engine verification suites"
         echo "  test e2e-studio [--all|--extended|runner args]  Studio e2e tiers (gate: 1; --extended: 2-4)"
         echo "  play                 Launch interactive 'minimal_spark' 2D+3D showcase"
-        echo "  preview <program>    Live preview: rebuild on save and swap window (spark|world|studio|cycles|file|dir)"
+        echo "  preview <program>    Live preview: rebuild on save and swap window (spark|world|studio|cycles|emberwell|file|dir)"
         echo "  character-course [--capture|--frames|--recovery-bench]   Play, capture or benchmark the character"
         echo "  fern IMAGE PREFIX    Bake an upright frond into near, medium and far GLBs"
         echo "  world [--shots]      Launch 512m x 512m AAA Vulkan Open-World sandbox"

@@ -103,6 +103,7 @@ comptime PAL_CMD_PIE_PAUSE: Int = 201
 comptime PAL_CMD_PIE_STEP: Int = 202
 comptime PAL_CMD_PIE_STOP: Int = 203
 comptime PAL_CMD_PIE_EJECT_CAMERA: Int = 204
+comptime PAL_CMD_PIE_TWEAKS: Int = 205
 
 # Workspace Presets (250..259)
 comptime PAL_CMD_WORKSPACE_EDIT: Int = 250
@@ -289,10 +290,11 @@ def populate_studio_palette(
 
     # ---- Play-In-Editor (PIE) ----
     pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_PIE_PLAY, "Play / Resume Scene (PIE)", "Play", "F5", ICON_PLAY, "cmd:pie_play", False, True, "Play Start Resume PIE Simulation F5"))
-    pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_PIE_PAUSE, "Pause Simulation (PIE)", "Play", "F6", ICON_PAUSE, "cmd:pie_pause", False, pie_active, "Pause PIE Simulation F6"))
+    pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_PIE_PAUSE, "Pause Simulation (PIE)", "Play", "Shift+F6", ICON_PAUSE, "cmd:pie_pause", False, pie_active, "Pause PIE Simulation Shift+F6"))
     pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_PIE_STEP, "Step Single Frame (PIE)", "Play", "F7", ICON_STEP, "cmd:pie_step", False, True, "Step Frame PIE Simulation F7"))
     pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_PIE_STOP, "Stop Simulation & Restore", "Play", "Shift+F5", ICON_STOP, "cmd:pie_stop", False, pie_active, "Stop Restore PIE Simulation"))
     pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_PIE_EJECT_CAMERA, "Eject / Possess Game Camera", "Play", "Shift+F1", ICON_CAMERA, "cmd:pie_eject", False, pie_active, "Eject Possess PIE Camera"))
+    pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_PIE_TWEAKS, "Toggle PIE Tweaks Panel", "Play", "F6", ICON_SNAP, "cmd:pie_tweaks", False, pie_active, "Toggle PIE Tweaks Panel F6"))
 
     # ---- Workspace Presets (All 5) ----
     pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_WORKSPACE_EDIT, "Workspace: Edit", "Layout", "Ctrl+1", ICON_SCENE, "cmd:ws_edit", False, True, "Workspace Preset Edit Layout"))
@@ -455,7 +457,8 @@ def studio_chord_spec(
 
     if key == "f5" or key == "f6" or key == "f7" or key == "f8" or key == "f9" or key == "f10":
         out.append(KeyChordEntry("F5", "Play / Stop PIE", PAL_CMD_PIE_PLAY))
-        out.append(KeyChordEntry("F6", "Pause / Resume PIE", PAL_CMD_PIE_PAUSE))
+        out.append(KeyChordEntry("S-F6", "Pause / Resume PIE", PAL_CMD_PIE_PAUSE))
+        out.append(KeyChordEntry("F6", "Toggle PIE Tweaks", PAL_CMD_PIE_TWEAKS))
         out.append(KeyChordEntry("F7", "Step Frame", PAL_CMD_PIE_STEP))
         out.append(KeyChordEntry("F8", "Source Editor", PAL_CMD_OPEN_SOURCE_EDITOR))
         out.append(KeyChordEntry("S-F1", "Eject Camera", PAL_CMD_PIE_EJECT_CAMERA))
