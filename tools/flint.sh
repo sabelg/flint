@@ -178,6 +178,20 @@ validate_project_flint_version() {
     return 0
 }
 
+compute_opt_tag() {
+    local opt="${1:--O3}"
+    local stamp_file="${ROOT}/src/flint/core/build_stamp.mojo"
+    local stamp_sig="missing"
+    if [[ -f "$stamp_file" ]]; then
+        stamp_sig="$(sha256sum "$stamp_file" 2>/dev/null | awk '{print substr($1, 1, 16)}' || true)"
+        [[ -n "$stamp_sig" ]] || stamp_sig="present"
+    fi
+    local opt_tag="${opt}|relinc_v1|werror=${FLINT_WERROR:-1}|fp=${FLINT_DETERMINISTIC_FP:-1}|strip=${FLINT_STRIP_SOURCE_PATHS:-0}"
+    [[ "${FLINT_PACKAGE_LINE_TABLES:-0}" != 1 ]] || opt_tag+="|lines=1"
+    opt_tag+="|stamp=${stamp_sig}"
+    printf '%s' "$opt_tag"
+}
+
 is_binary_fresh() {
     local src="$1"
     local out="$2"
@@ -186,14 +200,14 @@ is_binary_fresh() {
     [[ "${FLINT_FORCE_BUILD:-0}" == "1" ]] && return 1
     [[ -x "$out" ]] || return 1
     [[ -f "${out}.opt" ]] || return 1
-    local opt_tag="${opt}|relinc_v1|werror=${FLINT_WERROR:-1}|fp=${FLINT_DETERMINISTIC_FP:-1}|strip=${FLINT_STRIP_SOURCE_PATHS:-0}"
-    [[ "${FLINT_PACKAGE_LINE_TABLES:-0}" != 1 ]] || opt_tag+="|lines=1"
+    local opt_tag
+    opt_tag="$(compute_opt_tag "$opt")"
     local prev_opt
     prev_opt="$(cat "${out}.opt" 2>/dev/null || true)"
     [[ "$prev_opt" == "$opt_tag" ]] || return 1
     [[ "$src" -nt "$out" ]] && return 1
     local hit
-    hit="$(find "${ROOT}/src" -name '*.mojo' ! -name 'build_stamp.mojo' -newer "$out" -print -quit 2>/dev/null || true)"
+    hit="$(find "${ROOT}/src" -name '*.mojo' -newer "$out" -print -quit 2>/dev/null || true)"
     [[ -n "$hit" ]] && return 1
     if [[ "$extra_inc" == "__DEFAULT_TESTS__" && "$src" == "${ROOT}/tests/"* ]]; then
         hit="$(find "${ROOT}/tests" -name '*.mojo' -newer "$out" -print -quit 2>/dev/null || true)"
@@ -266,8 +280,8 @@ compile_mojo() {
     rm -f "$tmp"
     local opt_tmp
     opt_tmp="$(mktemp "${out}.opt.XXXXXX")"
-    local opt_tag="${opt}|relinc_v1|werror=${FLINT_WERROR:-1}|fp=${FLINT_DETERMINISTIC_FP:-1}|strip=${FLINT_STRIP_SOURCE_PATHS:-0}"
-    [[ "${FLINT_PACKAGE_LINE_TABLES:-0}" != 1 ]] || opt_tag+="|lines=1"
+    local opt_tag
+    opt_tag="$(compute_opt_tag "$opt")"
     printf '%s\n' "$opt_tag" > "$opt_tmp"
     mv -f "$opt_tmp" "${out}.opt"
 }
@@ -276,9 +290,9 @@ write_build_stamp() {
     local mojo_bin="$1"
     local commit="dev"
     local dirty="False"
-    if git rev-parse --short HEAD >/dev/null 2>&1; then
-        commit="$(git rev-parse --short HEAD)"
-        if [[ -n "$(git status --porcelain 2>/dev/null || true)" ]]; then
+    if git -C "$ROOT" rev-parse --short HEAD >/dev/null 2>&1; then
+        commit="$(git -C "$ROOT" rev-parse --short HEAD)"
+        if [[ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null || true)" ]]; then
             dirty="True"
         fi
     fi
@@ -297,6 +311,7 @@ EOF
         rm -f "$tmp_stamp"
         return
     fi
+    chmod 0644 "$tmp_stamp"
     mv -f "$tmp_stamp" "$stamp_file"
 }
 
@@ -739,7 +754,7 @@ cmd_lab() {
     esac
 
     resolve_mojo
-    [[ -f "${ROOT}/src/flint/core/build_stamp.mojo" ]] || write_build_stamp "$MOJO_BIN"
+    write_build_stamp "$MOJO_BIN"
     mkdir -p "${ROOT}/build/labs"
 
     local lab_name
@@ -874,6 +889,7 @@ cmd_studio() {
         --takes)
             shift
             resolve_mojo
+            write_build_stamp "$MOJO_BIN"
             compile_mojo "$ROOT/examples/kimodo/takes.mojo" "$ROOT/build/flint-takes" "-O3" "$ROOT/examples/kimodo"
             cd "$CALLER_PWD"
             exec "$ROOT/build/flint-takes" "$@"
@@ -881,6 +897,7 @@ cmd_studio() {
         --kimodo)
             shift
             resolve_mojo
+            write_build_stamp "$MOJO_BIN"
             compile_mojo "$ROOT/examples/kimodo/main.mojo" "$ROOT/build/flint-kimodo" "-O3" "$ROOT/examples/kimodo"
             cd "$CALLER_PWD"
             exec "$ROOT/build/flint-kimodo" "$@"
@@ -889,6 +906,7 @@ cmd_studio() {
             local action="$1" viewer="${ROOT}/build/flint-profile-studio"
             shift
             resolve_mojo
+            write_build_stamp "$MOJO_BIN"
             compile_mojo "${ROOT}/examples/profile/main.mojo" "$viewer" "-O3" ""
             if [[ "$action" == "--compare" ]]; then
                 (cd "$CALLER_PWD" && "$viewer" "$@")
@@ -919,6 +937,7 @@ cmd_studio() {
         local tool="${1#--}"
         shift
         resolve_mojo
+        write_build_stamp "$MOJO_BIN"
         local source="${ROOT}/examples/motion/main.mojo" binary="${ROOT}/build/flint-motion" include=""
         if [[ -f "${CALLER_PWD}/flint.toml" ]]; then
             local entry
@@ -1174,7 +1193,7 @@ cmd_preview() {
         return 1
     fi
     resolve_mojo
-    [[ -f "${ROOT}/src/flint/core/build_stamp.mojo" ]] || write_build_stamp "$MOJO_BIN"
+    write_build_stamp "$MOJO_BIN"
     # A program inside a project (.../src/...) runs from the project root, where its assets live.
     local run_dir="$ROOT"
     local watch_dirs=("${ROOT}/src" "$(dirname "$src")")
@@ -1253,6 +1272,7 @@ cmd_world() {
     if [[ "${1:-}" == "--check-recovery" ]]; then
         shift
         resolve_mojo
+        write_build_stamp "$MOJO_BIN"
         compile_mojo "${ROOT}/examples/open_world/qualify_bridge_recovery.mojo" "${ROOT}/build/flint-bridge-recovery" "-O3"
         "${ROOT}/build/flint-bridge-recovery" "$@"
         return
@@ -1270,6 +1290,7 @@ cmd_shot() {
 
 cmd_character_course() {
     resolve_mojo
+    write_build_stamp "$MOJO_BIN"
     local entry=main binary=flint-character-course
     if [[ "${1:-}" == "--recovery-bench" ]]; then
         shift
@@ -3071,6 +3092,7 @@ case "$subcmd" in
     character-course) cmd_character_course "$@" ;;
     fern)
         resolve_mojo
+        write_build_stamp "$MOJO_BIN"
         compile_mojo "${ROOT}/examples/fern/main.mojo" "${ROOT}/build/flint-fern" "-O3" ""
         (cd "$CALLER_PWD" && "${ROOT}/build/flint-fern" "$@")
         ;;
