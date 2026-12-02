@@ -1,0 +1,312 @@
+"""POD C-ABI Bridge Types Shared Between `flint.sketch.guest` and `flint.sketch.host` (`flint.sketch._bridge`).
+
+Kept free of heavy engine/renderer/ECS imports so guest `.so` sketches compile in ~1.6-2.1s.
+"""
+from std.sys import size_of
+
+comptime SKETCH_HOST_BRIDGE_RES_ID: UInt64 = UInt64(0x534B4842_52494447)  # "SKHBRIDG"
+comptime SKETCH_HOST_API_MAGIC: UInt32 = 0x534B4831  # "SKH1"
+comptime SKETCH_HOST_API_VERSION: UInt32 = 1
+
+
+@fieldwise_init
+struct GuestMeshSpan(Copyable, ImplicitlyCopyable, Movable):
+    """POD view of a guest `NativeMesh` read synchronously by `SketchHostContext`."""
+
+    var pos_ptr: Int
+    var pos_count: Int
+    var nrm_ptr: Int
+    var nrm_count: Int
+    var uv_ptr: Int
+    var uv_count: Int
+    var uv1_ptr: Int
+    var uv1_count: Int
+    var idx_ptr: Int
+    var idx_count: Int
+    var tan_ptr: Int
+    var tan_count: Int
+    var col_ptr: Int
+    var col_count: Int
+    var ao_ptr: Int
+    var ao_count: Int
+    var base_color: UInt32
+    var roughness: Float32
+    var metallic: Float32
+    var double_sided: Int32
+    var alpha_mode: Int32
+    var alpha_cutoff: Float32
+    var bounds_verts: Int
+    var bounds_cx: Float32
+    var bounds_cy: Float32
+    var bounds_cz: Float32
+    var bounds_r: Float32
+
+    def __init__(out self):
+        self.pos_ptr = 0
+        self.pos_count = 0
+        self.nrm_ptr = 0
+        self.nrm_count = 0
+        self.uv_ptr = 0
+        self.uv_count = 0
+        self.uv1_ptr = 0
+        self.uv1_count = 0
+        self.idx_ptr = 0
+        self.idx_count = 0
+        self.tan_ptr = 0
+        self.tan_count = 0
+        self.col_ptr = 0
+        self.col_count = 0
+        self.ao_ptr = 0
+        self.ao_count = 0
+        self.base_color = UInt32(0xFFFFFFFF)
+        self.roughness = Float32(0.5)
+        self.metallic = Float32(0.0)
+        self.double_sided = Int32(0)
+        self.alpha_mode = Int32(0)
+        self.alpha_cutoff = Float32(0.5)
+        self.bounds_verts = 0
+        self.bounds_cx = Float32(0.0)
+        self.bounds_cy = Float32(0.0)
+        self.bounds_cz = Float32(0.0)
+        self.bounds_r = Float32(0.0)
+
+
+@fieldwise_init
+struct GuestMaterialDesc(Copyable, ImplicitlyCopyable, Movable):
+    """POD view of a guest `StageMaterial` read synchronously by `SketchHostContext`."""
+
+    var kind: Int
+    var asset_ptr: Int
+    var glass_ptr: Int
+    var cel_ptr: Int
+    var shader_name_ptr: Int
+    var shader_name_len: Int
+    var shader_id: Int
+    var shader_spv_ptr: Int
+    var shader_spv_len: Int
+    var shader_spv_rt_ptr: Int
+    var shader_spv_rt_len: Int
+    var alb_px_ptr: Int
+    var alb_w: Int
+    var alb_h: Int
+    var nrm_px_ptr: Int
+    var nrm_w: Int
+    var nrm_h: Int
+    var orm_px_ptr: Int
+    var orm_w: Int
+    var orm_h: Int
+
+    def __init__(out self):
+        self.kind = 0
+        self.asset_ptr = 0
+        self.glass_ptr = 0
+        self.cel_ptr = 0
+        self.shader_name_ptr = 0
+        self.shader_name_len = 0
+        self.shader_id = -1
+        self.shader_spv_ptr = 0
+        self.shader_spv_len = 0
+        self.shader_spv_rt_ptr = 0
+        self.shader_spv_rt_len = 0
+        self.alb_px_ptr = 0
+        self.alb_w = 0
+        self.alb_h = 0
+        self.nrm_px_ptr = 0
+        self.nrm_w = 0
+        self.nrm_h = 0
+        self.orm_px_ptr = 0
+        self.orm_w = 0
+        self.orm_h = 0
+
+
+comptime SketchBeginStageFn = def(
+    Int,
+    Pointer[UInt8, ImmutAnyOrigin],
+    Int,
+    Int,
+    Int,
+    Pointer[UInt8, ImmutAnyOrigin],
+    Int,
+    Int32,
+    Int32,
+) thin abi("C") -> Int32
+comptime SketchFinishRunFn = def(Int) thin abi("C") -> None
+comptime SketchCaptureShotFn = def(Int, Pointer[UInt8, ImmutAnyOrigin], Int) thin abi("C") -> Int32
+comptime SketchSetMoodFn = def(Int, Pointer[UInt8, ImmutAnyOrigin], Int) thin abi("C") -> None
+comptime SketchGetMoodFn = def(Int, Pointer[UInt8, MutAnyOrigin], Int) thin abi("C") -> Int
+comptime SketchGetIntFn = def(Int) thin abi("C") -> Int
+comptime SketchGetI32Fn = def(Int) thin abi("C") -> Int32
+comptime SketchGetU32Fn = def(Int) thin abi("C") -> UInt32
+comptime SketchGetU64Fn = def(Int) thin abi("C") -> UInt64
+comptime SketchGetF32Fn = def(Int) thin abi("C") -> Float32
+
+comptime SketchGroupFn = def(
+    Int,
+    Pointer[UInt8, ImmutAnyOrigin],
+    Int,
+    Float32,
+    Float32,
+    Float32,
+    Float32,
+    Float32,
+    Float32,
+    Float32,
+    Float32,
+    Float32,
+    Int,
+) thin abi("C") -> Int
+comptime SketchAddFn = def(
+    Int,
+    Pointer[GuestMeshSpan, MutAnyOrigin],
+    Pointer[GuestMaterialDesc, MutAnyOrigin],
+    Float32,
+    Float32,
+    Float32,
+    Float32,
+    Float32,
+    Float32,
+    Float32,
+    Float32,
+    Float32,
+    Int,
+    Int32,
+) thin abi("C") -> Int
+comptime SketchScatterFn = def(
+    Int,
+    Pointer[GuestMeshSpan, MutAnyOrigin],
+    Pointer[GuestMaterialDesc, MutAnyOrigin],
+    Pointer[GuestMeshSpan, MutAnyOrigin],
+    Int,
+    Float32,
+    Int,
+    Float32,
+    Float32,
+    Float32,
+    Float32,
+    Float32,
+    Int32,
+    Int,
+    Int32,
+    Pointer[Int, MutAnyOrigin],
+    Int,
+) thin abi("C") -> Int
+comptime SketchSetVec3Fn = def(Int, Int, Float32, Float32, Float32) thin abi("C") -> None
+comptime SketchEntityOfFn = def(Int, Int) thin abi("C") -> UInt64
+comptime SketchRegisterMatFn = def(Int, Pointer[GuestMaterialDesc, MutAnyOrigin]) thin abi("C") -> Int
+comptime SketchHotswapShaderFn = def(
+    Int,
+    Pointer[UInt8, ImmutAnyOrigin],
+    Int,
+    Int,
+    Pointer[UInt32, ImmutAnyOrigin],
+    Int,
+    Pointer[UInt32, ImmutAnyOrigin],
+    Int,
+) thin abi("C") -> Int32
+comptime SketchUploadTexFn = def(
+    Int, Pointer[UInt32, ImmutAnyOrigin], Int, Int, Int, Int, Int32, Int32
+) thin abi("C") -> Int
+
+comptime SketchSunFn = def(Int, Float32, Float32, Float32, Float32, Float32, Float32) thin abi("C") -> None
+comptime SketchSunDirFn = def(Int, Float32, Float32) thin abi("C") -> None
+comptime SketchPointLightFn = def(Int, Float32, Float32, Float32, Float32, Float32, Float32, Float32, Float32) thin abi("C") -> Int
+comptime SketchSpotLightFn = def(
+    Int, Float32, Float32, Float32, Float32, Float32, Float32, Float32, Float32, Float32, Float32, Float32, Float32, Float32
+) thin abi("C") -> Int
+comptime SketchWaterPlaneFn = def(
+    Int, Float32, Float32, Float32, Float32, Float32, Float32, Float32, Float32, Float32, Float32
+) thin abi("C") -> None
+comptime SketchParticlesFn = def(
+    Int, Pointer[UInt8, ImmutAnyOrigin], Int, Float32, Float32, Float32, Float32, Float32
+) thin abi("C") -> Int
+comptime SketchFrameAllFn = def(Int, Float32) thin abi("C") -> None
+comptime SketchSetCameraFn = def(Int, Float32, Float32, Float32, Float32, Float32, Float32, Float32) thin abi("C") -> None
+comptime SketchGetVec3OutFn = def(Int, Pointer[Float32, MutAnyOrigin]) thin abi("C") -> None
+
+comptime SketchTweakNumberFn = def(
+    Int, Pointer[UInt8, ImmutAnyOrigin], Int, Float32, Float32, Float32, Float32
+) thin abi("C") -> Int
+comptime SketchTweakIntFn = def(Int, Pointer[UInt8, ImmutAnyOrigin], Int, Int, Int, Int) thin abi("C") -> Int
+comptime SketchTweakToggleFn = def(Int, Pointer[UInt8, ImmutAnyOrigin], Int, Int32) thin abi("C") -> Int
+comptime SketchTweakChoiceFn = def(
+    Int, Pointer[UInt8, ImmutAnyOrigin], Int, Pointer[UInt8, ImmutAnyOrigin], Int, Int
+) thin abi("C") -> Int
+comptime SketchTweakStrIntFn = def(Int, Pointer[UInt8, ImmutAnyOrigin], Int) thin abi("C") -> Int
+comptime SketchTweakStrF32Fn = def(Int, Pointer[UInt8, ImmutAnyOrigin], Int) thin abi("C") -> Float32
+comptime SketchTweakStrI32Fn = def(Int, Pointer[UInt8, ImmutAnyOrigin], Int) thin abi("C") -> Int32
+comptime SketchTweakOptionFn = def(
+    Int, Pointer[UInt8, ImmutAnyOrigin], Int, Pointer[UInt8, MutAnyOrigin], Int
+) thin abi("C") -> Int
+comptime SketchTweakPressFn = def(Int, Pointer[UInt8, ImmutAnyOrigin], Int) thin abi("C") -> None
+comptime SketchTweakSetFn = def(Int, Pointer[UInt8, ImmutAnyOrigin], Int, Float32) thin abi("C") -> Int32
+
+
+@fieldwise_init
+struct SketchHostBridge(Copyable, ImplicitlyCopyable, Movable):
+    """POD C-ABI vtable stored as a POD `Resource` on `EngineApp.resources` for sub-second guest `.so` sketches."""
+
+    var magic: UInt32
+    var version: UInt32
+    var struct_size: UInt64
+    var host_ctx_addr: Int
+
+    var begin_stage: SketchBeginStageFn
+    var finish_run: SketchFinishRunFn
+    var capture_shot: SketchCaptureShotFn
+    var set_mood: SketchSetMoodFn
+    var get_mood: SketchGetMoodFn
+    var get_width: SketchGetIntFn
+    var get_height: SketchGetIntFn
+    var uses_vulkan: SketchGetI32Fn
+    var renderer_tier: SketchGetU32Fn
+    var get_stage_uid: SketchGetU64Fn
+    var get_time_sec: SketchGetF32Fn
+    var get_dt: SketchGetF32Fn
+
+    var group: SketchGroupFn
+    var add: SketchAddFn
+    var scatter: SketchScatterFn
+    var set_pos: SketchSetVec3Fn
+    var set_rot: SketchSetVec3Fn
+    var set_scale: SketchSetVec3Fn
+    var entity_of: SketchEntityOfFn
+    var register_material: SketchRegisterMatFn
+    var hotswap_surface_shader: SketchHotswapShaderFn
+    var upload_procedural_texture: SketchUploadTexFn
+
+    var sun: SketchSunFn
+    var sun_direction: SketchSunDirFn
+    var sun_azimuth: SketchGetF32Fn
+    var sun_elevation: SketchGetF32Fn
+    var point_light: SketchPointLightFn
+    var spot_light: SketchSpotLightFn
+    var water_plane: SketchWaterPlaneFn
+    var particles: SketchParticlesFn
+    var frame_all: SketchFrameAllFn
+    var set_camera: SketchSetCameraFn
+    var camera_eye: SketchGetVec3OutFn
+    var camera_target: SketchGetVec3OutFn
+
+    var tweak_number: SketchTweakNumberFn
+    var tweak_int: SketchTweakIntFn
+    var tweak_toggle: SketchTweakToggleFn
+    var tweak_choice: SketchTweakChoiceFn
+    var tweak_action: SketchTweakStrIntFn
+    var tweak_get: SketchTweakStrF32Fn
+    var tweak_get_int: SketchTweakStrIntFn
+    var tweak_on: SketchTweakStrI32Fn
+    var tweak_option: SketchTweakOptionFn
+    var tweak_fired: SketchTweakStrI32Fn
+    var tweak_press: SketchTweakPressFn
+    var tweak_set: SketchTweakSetFn
+    var tweak_load: SketchGetIntFn
+    var tweak_save: SketchGetI32Fn
+
+    @always_inline
+    def is_valid(self) -> Bool:
+        return (
+            self.magic == SKETCH_HOST_API_MAGIC
+            and self.version == SKETCH_HOST_API_VERSION
+            and Int(self.struct_size) == size_of[Self]()
+            and self.host_ctx_addr != 0
+        )

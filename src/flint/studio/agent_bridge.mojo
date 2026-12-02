@@ -216,6 +216,8 @@ def _extract_path_from_location(loc: String) -> String:
 
 
 def _ghost_kind_for_mcp_tool(tool_name: String) -> UInt8:
+    if tool_name == "procedural.create_mesh":
+        return GHOST_SPAWN
     var act = action_kind_from_mcp_tool(tool_name)
     if act == ACT_ENTITY_SPAWN:
         return GHOST_SPAWN
@@ -261,6 +263,41 @@ def _summarize_mcp_event(ev: BridgedMcpEvent, pdoc: JsonDocument, rdoc: JsonDocu
     if ev.tool_name == "procedural.generate_asset":
         var pre = pdoc.text(pdoc.object_get(pdoc.root, "preset"), "asset") if pdoc.valid else String("asset")
         return "Forge " + pre
+    if ev.tool_name == "scene.set_mood":
+        var m = pdoc.text(pdoc.object_get(pdoc.root, "mood"), "") if pdoc.valid else String("")
+        if m.byte_length() == 0 and pdoc.valid:
+            m = pdoc.text(pdoc.object_get(pdoc.root, "preset"), "mood")
+        return "Mood: " + (m if m.byte_length() > 0 else String("preset"))
+    if ev.tool_name == "render.set_atmosphere":
+        return "Atmosphere"
+    if ev.tool_name == "procedural.create_mesh":
+        var sh = pdoc.text(pdoc.object_get(pdoc.root, "shape"), "") if pdoc.valid else String("")
+        if sh.byte_length() == 0 and pdoc.valid:
+            sh = pdoc.text(pdoc.object_get(pdoc.root, "primitive"), "mesh")
+        return "Mesh " + (sh if sh.byte_length() > 0 else String("mesh"))
+    if ev.tool_name == "material.create_procedural":
+        var mn = name if name.byte_length() > 0 else (
+            pdoc.text(pdoc.object_get(pdoc.root, "preset"), "") if pdoc.valid else String("")
+        )
+        if mn.byte_length() == 0 and pdoc.valid:
+            mn = pdoc.text(pdoc.object_get(pdoc.root, "pattern"), "material")
+        return "Material " + (mn if mn.byte_length() > 0 else String("material"))
+    if ev.tool_name == "light.spawn":
+        var lk = pdoc.text(pdoc.object_get(pdoc.root, "kind"), "") if pdoc.valid else String("")
+        if lk.byte_length() == 0 and pdoc.valid:
+            lk = pdoc.text(pdoc.object_get(pdoc.root, "type"), "point")
+        return "Light " + (lk if lk.byte_length() > 0 else String("point"))
+    if ev.tool_name == "camera.set_view":
+        return "Camera View"
+    if ev.tool_name == "scene.batch_apply":
+        var ops_n = -1
+        if pdoc.valid:
+            var on = pdoc.object_get(pdoc.root, "ops")
+            if on < 0:
+                on = pdoc.object_get(pdoc.root, "operations")
+            if on >= 0 and pdoc.nodes[on].kind == 4:
+                ops_n = pdoc.array_size(on)
+        return "Batch Apply (" + String(max(0, ops_n)) + " ops)" if ops_n >= 0 else String("Batch Apply")
     return ev.tool_name
 
 

@@ -194,13 +194,27 @@ def action_kind_from_mcp_tool(tool_name: String) -> UInt8:
         return ACT_ENTITY_SPAWN
     if tool_name == "entity.set_transform":
         return ACT_ENTITY_TRANSFORM
-    if tool_name == "ecs.patch_components" or tool_name == "scene.set_entity_enabled":
+    if (
+        tool_name == "ecs.patch_components"
+        or tool_name == "scene.set_entity_enabled"
+        or tool_name == "scene.batch_apply"
+    ):
         return ACT_ENTITY_PATCH
     if tool_name == "ecs.despawn_entity":
         return ACT_ENTITY_DESPAWN
-    if tool_name == "material.assign" or tool_name == "render.configure_npr_cel":
+    if (
+        tool_name == "material.assign"
+        or tool_name == "render.configure_npr_cel"
+        or tool_name == "material.create_procedural"
+    ):
         return ACT_MATERIAL_STYLE
-    if tool_name == "render.trigger_post_fx":
+    if (
+        tool_name == "render.trigger_post_fx"
+        or tool_name == "scene.set_mood"
+        or tool_name == "render.set_atmosphere"
+        or tool_name == "light.spawn"
+        or tool_name == "camera.set_view"
+    ):
         return ACT_LIGHT_ENV
     if tool_name == "nav.query_path":
         return ACT_NAVMESH_BAKE
@@ -216,6 +230,7 @@ def action_kind_from_mcp_tool(tool_name: String) -> UInt8:
         return ACT_VIEWPORT_CAPTURE
     if (
         tool_name == "procedural.generate_asset"
+        or tool_name == "procedural.create_mesh"
         or tool_name == "assets.list_and_cook"
         or tool_name == "asset.import"
         or tool_name == "asset.list"

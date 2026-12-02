@@ -615,6 +615,8 @@ def _run_studio() raises -> Int:
         mcp.cook_helper_exe = self_exe[1]
 
     if mcp_stdio:
+        studio.allow_lazy_headless_vulkan = True
+        mcp.suppress_stdio_on_gpu_init = True
         var mcp_pool = JobPool()
         _ = mcp_pool.start(max(1, default_worker_count()))
         _ = mcp.serve_stdio_loop(studio, assets, mcp_pool)

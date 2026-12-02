@@ -41,6 +41,7 @@ from flint.ecs.world import (
     comp_hash64,
 )
 from flint.render.aaa_clustered_lights import AaaClusterLight
+from flint.render.aaa_gpu_particles import AaaParticleEmitter
 from flint.render.aaa_renderer import AaaSkinnedMeshEntry
 from flint.render.aaa_skinning_rt import DualQuat
 from flint.render.material_graph import (
@@ -175,6 +176,7 @@ struct RenderPluginStateResource(Resource, Movable):
     var rendered_frames: UInt64
     var last_render_ok: Bool
     var extra_lights: List[AaaClusterLight]
+    var extra_particle_emitters: List[AaaParticleEmitter]
     var override_slots: Dict[UInt64, _OverrideSlotCacheEntry]
     var free_override_slots: List[Int]
     var editor_camera_override: Bool
@@ -201,6 +203,7 @@ struct RenderPluginStateResource(Resource, Movable):
         self.rendered_frames = 0
         self.last_render_ok = True
         self.extra_lights = List[AaaClusterLight]()
+        self.extra_particle_emitters = List[AaaParticleEmitter]()
         self.override_slots = Dict[UInt64, _OverrideSlotCacheEntry]()
         self.free_override_slots = List[Int]()
         self.editor_camera_override = False
@@ -1407,12 +1410,15 @@ def _sys_render_extract_and_draw(
 
     for li in range(len(state.extra_lights)):
         render_world.cluster_lights.append(state.extra_lights[li].copy())
+    for pi in range(len(state.extra_particle_emitters)):
+        render_world.particle_emitters.append(state.extra_particle_emitters[pi].copy())
 
     state.extractor.end_extraction()
     state.last_render_ok = renderer.render_world(render_world, state.ui_draw_list)
     state.rendered_frames += 1
     state.ui_draw_list.clear()
     state.extra_lights.clear()
+    state.extra_particle_emitters.clear()
     state.studio_override_mat_ids.clear()
     state.entity_smear_scales.clear()
     state.preview_skeletons.clear()

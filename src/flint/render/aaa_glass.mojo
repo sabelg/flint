@@ -21,7 +21,7 @@ Without ray tracing (no hardware ray queries, or no RT feature enabled this fram
 and glass shows only its surface: reflections over a body of color `tint * opacity`.
 Glass seen through glass shows only the nearer surface's refraction (the background ray skips glass).
 """
-from std.math import exp, log, max, min, sqrt
+from std.math import exp, isfinite, log, max, min, sqrt
 from std.memory import bitcast
 from flint.core.math import Vec3
 from flint.render.spirv import AaaSpirvModule, MODEL_GL_COMPUTE
@@ -89,15 +89,22 @@ struct AaaGlassParams(Copyable, Movable):
         roughness: Float32 = 0.04,
     ):
         self.material_id = material_id
-        self.ior = max(Float32(1.0), min(Float32(3.0), ior))
+        var safe_ior = ior if isfinite(ior) else Float32(1.5)
+        var safe_tx = tint.x if isfinite(tint.x) else Float32(1.0)
+        var safe_ty = tint.y if isfinite(tint.y) else Float32(1.0)
+        var safe_tz = tint.z if isfinite(tint.z) else Float32(1.0)
+        var safe_op = opacity if isfinite(opacity) else Float32(0.0)
+        var safe_den = density if isfinite(density) else Float32(1.0)
+        var safe_rgh = roughness if isfinite(roughness) else Float32(0.04)
+        self.ior = max(Float32(1.0), min(Float32(3.0), safe_ior))
         self.tint = Vec3(
-            max(Float32(0.0), min(Float32(1.0), tint.x)),
-            max(Float32(0.0), min(Float32(1.0), tint.y)),
-            max(Float32(0.0), min(Float32(1.0), tint.z)),
+            max(Float32(0.0), min(Float32(1.0), safe_tx)),
+            max(Float32(0.0), min(Float32(1.0), safe_ty)),
+            max(Float32(0.0), min(Float32(1.0), safe_tz)),
         )
-        self.opacity = max(Float32(0.0), min(Float32(1.0), opacity))
-        self.density = max(Float32(0.0), density)
-        self.roughness = max(Float32(0.02), min(Float32(1.0), roughness))
+        self.opacity = max(Float32(0.0), min(Float32(1.0), safe_op))
+        self.density = max(Float32(0.0), safe_den)
+        self.roughness = max(Float32(0.02), min(Float32(1.0), safe_rgh))
 
     def append_words(self, mut out: List[UInt32]):
         out.append(UInt32(self.material_id & 0xFFFF))

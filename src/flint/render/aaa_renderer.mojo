@@ -13,6 +13,7 @@ Integrates all 4 Milestones of the Flint Vulkan-Only 100% AAA Plan:
     Exact `OIT` + 6-Way Lightmapped Beer-Powder Smoke, Declarative `VK_KHR_synchronization2` `AaaRenderGraph`
     with `OffsetAllocator` Aliasing, Async Compute Side-Queue Support & `AgX / HDR10 PQ / Metrology` Output.
 """
+from std.collections import Dict
 from std.ffi import external_call
 from std.math import cos, exp2, floor, log2, max, min, sin, sqrt, tan
 from std.memory import bitcast
@@ -235,6 +236,7 @@ from flint.render.aaa_gi_svgf import (
     AAA_FLAG_VSM,
     AAA_SHADE_CLASS_COMPLEX,
     AAA_SHADE_CLASS_COUNT,
+    AAA_SHADE_CLASS_CUSTOM,
     AAA_SHADE_CLASS_FOLIAGE_SSS,
     AAA_SHADE_CLASS_SKY,
     AAA_SHADE_CLASS_STANDARD_PBR,
@@ -248,6 +250,7 @@ from flint.render.aaa_gi_svgf import (
     svgf_temporal_reproject_shader,
     tile_classify_word_offset,
 )
+from flint.render.spirv_validate import validate_spirv_module
 from flint.render.aaa_clustered_lights import (
     AAA_CLUSTER_BUFFER_WORDS,
     AAA_CLUSTER_LIGHTS_BASE,
@@ -755,6 +758,13 @@ struct LinearStagingRing(Movable):
         self.slot_capacity = 0
 
 
+@fieldwise_init
+struct AaaSurfaceShaderEntry(Copyable, Movable):
+    var name: String
+    var pipe: Int
+    var spv: List[UInt32]
+
+
 struct FlintAaaVulkanRenderer(Movable):
     """100% Pure-Mojo Vulkan 1.3/1.4 Hardware AAA Renderer (`V12 -> V15`)."""
     var vk: VulkanGpu
@@ -904,6 +914,8 @@ struct FlintAaaVulkanRenderer(Movable):
     var bindless_resident_min_mip: List[Int]
     var bindless_vram_bytes: List[Int]
     var bindless_layouts_init: List[Bool]
+    var bindless_slot_generations: List[UInt64]
+    var _next_bindless_gen: UInt64
     var fallback_white_slot: Int
     var vis_img: VulkanImage
     var depth_img: VulkanImage
@@ -960,6 +972,9 @@ struct FlintAaaVulkanRenderer(Movable):
     var cel_materials: List[AaaCelParams]
     var free_outline_mat_ids: List[Int]
     var vfx_materials: List[AaaStylizedVfxParams]
+    var surface_shaders: List[AaaSurfaceShaderEntry]
+    var surface_shader_name_to_id: Dict[String, Int]
+    var external_scene_time_sec: Float32
     var frame_shockwaves: List[AaaShockwaveRing]
     var impact_frame: AaaImpactFrameParams
     var frame_instances: List[AaaDrawInstance]
@@ -1194,6 +1209,8 @@ struct FlintAaaVulkanRenderer(Movable):
         self.bindless_resident_min_mip = List[Int]()
         self.bindless_vram_bytes = List[Int]()
         self.bindless_layouts_init = List[Bool]()
+        self.bindless_slot_generations = List[UInt64]()
+        self._next_bindless_gen = UInt64(1)
         self.fallback_white_slot = -1
         self.vis_img = VulkanImage()
         self.depth_img = VulkanImage()
@@ -1378,6 +1395,9 @@ struct FlintAaaVulkanRenderer(Movable):
         self.cel_materials = List[AaaCelParams]()
         self.free_outline_mat_ids = List[Int]()
         self.vfx_materials = List[AaaStylizedVfxParams]()
+        self.surface_shaders = List[AaaSurfaceShaderEntry]()
+        self.surface_shader_name_to_id = Dict[String, Int]()
+        self.external_scene_time_sec = Float32(-1.0)
         self.frame_shockwaves = List[AaaShockwaveRing]()
         self.impact_frame = AaaImpactFrameParams()
         self.vsm_scene_center = Vec3(0.0, 0.0, 0.0)
@@ -2016,6 +2036,9 @@ struct FlintAaaVulkanRenderer(Movable):
         )
         self.ui_font_atlas_slot = len(self.bindless_images)
         self.bindless_images.append(font_img^)
+        self._ensure_bindless_meta(self.ui_font_atlas_slot)
+        if self.bindless_images[self.ui_font_atlas_slot].image != 0:
+            self.bindless_slot_generations[self.ui_font_atlas_slot] = self._alloc_next_bindless_gen()
 
         # Allocate true DEVICE_LOCAL Storage Buffers (`cpu_address == 0` where VRAM-only exists)
         var max_pix = max(self.output_w * self.output_h, self.render_w * self.render_h)
@@ -2473,21 +2496,41 @@ struct FlintAaaVulkanRenderer(Movable):
         self.buf_staging = new_buf^
 
     def upload_ibl_environment(mut self, ibl: BakedIblEnvironment):
-        self.sh9_irradiance = ibl.sh9.copy()
-        self.sky_zenith_clear = Vec3(0.0, 0.0, 0.0)
-        self.sky_horizon_clear = Vec3(0.0, 0.0, 0.0)
+        if (
+            self.vk.device == 0
+            or self.env_cube_img.image == 0
+            or ibl.base_dim <= 0
+            or ibl.base_dim != self.env_cube_dim
+            or ibl.mip_levels <= 0
+            or ibl.mip_levels > self.env_mip_levels
+            or len(ibl.mip_face_bytes) < ibl.mip_levels * 6
+            or len(ibl.sh9) < 9
+        ):
+            return
         var total_staging = 0
-        for b_arr in ibl.mip_face_bytes:
-            total_staging += (len(b_arr) + 15) & ~15
+        var face_count = ibl.mip_levels * 6
+        for idx in range(face_count):
+            var n_b = len(ibl.mip_face_bytes[idx])
+            if n_b <= 0:
+                return
+            total_staging += (n_b + 15) & ~15
+        if total_staging <= 0:
+            return
         self._wait_all_in_flight()
         self.ensure_staging_capacity(total_staging)
+        if self.buf_staging.cpu_address == 0 or self.buf_staging.size < total_staging:
+            return
         var staging_off = 0
-        for b_arr in ibl.mip_face_bytes:
+        for idx in range(face_count):
+            ref b_arr = ibl.mip_face_bytes[idx]
             _ = external_call["memcpy", Int](self.buf_staging.cpu_address + staging_off, Int(b_arr.unsafe_ptr()), len(b_arr))
             staging_off += (len(b_arr) + 15) & ~15
 
         if not self.vk.begin_commands(0):
             return
+        self.sh9_irradiance = ibl.sh9.copy()
+        self.sky_zenith_clear = Vec3(0.0, 0.0, 0.0)
+        self.sky_horizon_clear = Vec3(0.0, 0.0, 0.0)
         self.vk.transition_image(0, self.env_cube_img, LAYOUT_TRANSFER_TARGET, PIPELINE_COMPUTE, ACCESS_SHADER_READ, PIPELINE_TRANSFER, ACCESS_TRANSFER_WRITE)
         var cur_off = 0
         for mip in range(ibl.mip_levels):
@@ -2506,6 +2549,17 @@ struct FlintAaaVulkanRenderer(Movable):
             self.bindless_resident_min_mip.append(16)
             self.bindless_vram_bytes.append(0)
             self.bindless_layouts_init.append(False)
+        while len(self.bindless_slot_generations) <= slot:
+            self.bindless_slot_generations.append(UInt64(0))
+
+    def _alloc_next_bindless_gen(mut self) -> UInt64:
+        var gen = self._next_bindless_gen
+        if gen == 0:
+            gen = UInt64(1)
+        self._next_bindless_gen = gen + UInt64(1)
+        if self._next_bindless_gen == 0:
+            self._next_bindless_gen = UInt64(1)
+        return gen
 
     def _flush_slot_retirements(mut self, slot: Int):
         if slot < 0:
@@ -2588,6 +2642,7 @@ struct FlintAaaVulkanRenderer(Movable):
         self.bindless_resident_min_mip[slot] = eff_mips
         self.bindless_vram_bytes[slot] = vram_sz
         self.bindless_layouts_init[slot] = False
+        self.bindless_slot_generations[slot] = self._alloc_next_bindless_gen()
         self.gpu_robust.streamed_slots.append(slot)
         return slot
 
@@ -2747,7 +2802,56 @@ struct FlintAaaVulkanRenderer(Movable):
         self.bindless_resident_min_mip[bindless_slot] = 16
         self.bindless_vram_bytes[bindless_slot] = 0
         self.bindless_layouts_init[bindless_slot] = False
+        self.bindless_slot_generations[bindless_slot] = UInt64(0)
         self.bindless_free_slots.append(bindless_slot)
+
+    def _find_free_bindless_slot(self, max_slot: Int) -> Int:
+        for i in range(len(self.bindless_free_slots) - 1, -1, -1):
+            if self.bindless_free_slots[i] < max_slot:
+                return i
+        return -1
+
+    def _has_bindless_capacity(self, count: Int, max_slot: Int = AAA_MAX_BINDLESS) -> Bool:
+        var free_ok = 0
+        for i in range(len(self.bindless_free_slots)):
+            if self.bindless_free_slots[i] < max_slot:
+                free_ok += 1
+                if free_ok >= count:
+                    return True
+        var remaining = max_slot - len(self.bindless_images)
+        return free_ok + max(0, remaining) >= count
+
+    def _acquire_bindless_slot(
+        mut self,
+        var img: VulkanImage,
+        sampler: Int,
+        max_slot: Int = AAA_MAX_BINDLESS,
+    ) -> Int:
+        var view = img.view
+        var vram_sz = img.memory_bytes
+        var free_idx = self._find_free_bindless_slot(max_slot)
+        var slot: Int
+        if free_idx >= 0:
+            slot = self.bindless_free_slots[free_idx]
+            var last = self.bindless_free_slots.pop()
+            if free_idx < len(self.bindless_free_slots):
+                self.bindless_free_slots[free_idx] = last
+            self.bindless_images[slot] = img^
+        else:
+            if len(self.bindless_images) >= max_slot:
+                self.vk.destroy_image(img)
+                return -1
+            slot = len(self.bindless_images)
+            self.bindless_images.append(img^)
+        self._ensure_bindless_meta(slot)
+        self.bindless_resident_min_mip[slot] = 0
+        self.bindless_vram_bytes[slot] = vram_sz
+        self.bindless_layouts_init[slot] = True
+        self.bindless_slot_generations[slot] = (
+            self._alloc_next_bindless_gen() if self.bindless_images[slot].image != 0 else UInt64(0)
+        )
+        self._write_or_queue_bindless(slot, sampler, view)
+        return slot
 
     def upload_bc7_texture(
         mut self,
@@ -2756,19 +2860,25 @@ struct FlintAaaVulkanRenderer(Movable):
         height: Int,
         srgb: Bool = True,
         generate_mips: Bool = True,
+        max_slot: Int = AAA_MAX_BINDLESS,
     ) -> Int:
         """Compresses `0xAARRGGBB` pixels into a `BC7` mipmap pyramid and binds to `BIND_AAA_BINDLESS_TEX`!
         To keep the encode off the frame thread, call `encode_bc7_mip_chain[_parallel]` on a loader
         thread and hand the result to `upload_bc7_mip_chain`."""
-        if len(self.bindless_images) >= AAA_MAX_BINDLESS:
+        if not self._has_bindless_capacity(1, max_slot):
             return -1
         var chain = encode_bc7_mip_chain(pixels_argb, width, height, generate_mips)
-        return self.upload_bc7_mip_chain(chain, srgb)
+        return self.upload_bc7_mip_chain(chain, srgb, max_slot=max_slot)
 
-    def upload_bc7_mip_chain(mut self, chain: Bc7MipChain, srgb: Bool = True) -> Int:
+    def upload_bc7_mip_chain(
+        mut self,
+        chain: Bc7MipChain,
+        srgb: Bool = True,
+        max_slot: Int = AAA_MAX_BINDLESS,
+    ) -> Int:
         """Uploads a pre-encoded BC7 pyramid through the async upload queue (no fence wait) and binds it
-        to the next bindless slot. On out-of-memory it evicts streamed textures once and retries."""
-        if len(self.bindless_images) >= AAA_MAX_BINDLESS or not chain.valid() or self.vk.device == 0:
+        to the next bindless slot (reusing `bindless_free_slots` `< max_slot`). On out-of-memory it evicts streamed textures once and retries."""
+        if not self._has_bindless_capacity(1, max_slot) or not chain.valid() or self.vk.device == 0:
             return -1
         var mips = chain.mip_count()
         var fmt = FORMAT_BC7_SRGB if srgb else FORMAT_BC7_UNORM
@@ -2797,18 +2907,11 @@ struct FlintAaaVulkanRenderer(Movable):
         self.vk.transition_image(cmd, img, LAYOUT_SHADER_READ_ONLY, PIPELINE_TRANSFER, ACCESS_TRANSFER_WRITE, PIPELINE_COMPUTE, ACCESS_SHADER_READ)
         var retire = List[GpuBuffer]()
         retire.append(staging^)
-        _ = self.gpu_robust.uploads.submit(self.vk, cmd, retire^)
+        if self.gpu_robust.uploads.submit(self.vk, cmd, retire^) == 0:
+            self.vk.destroy_image(img)
+            return -1
 
-        var slot = len(self.bindless_images)
-        var view = img.view
-        var vram_sz = img.memory_bytes
-        self.bindless_images.append(img^)
-        self._ensure_bindless_meta(slot)
-        self.bindless_resident_min_mip[slot] = 0
-        self.bindless_vram_bytes[slot] = vram_sz
-        self.bindless_layouts_init[slot] = True
-        self._write_or_queue_bindless(slot, self.samp_aniso16, view)
-        return slot
+        return self._acquire_bindless_slot(img^, self.samp_aniso16, max_slot=max_slot)
 
     def upload_bc5_normal_texture(
         mut self,
@@ -2816,9 +2919,14 @@ struct FlintAaaVulkanRenderer(Movable):
         width: Int,
         height: Int,
         generate_mips: Bool = True,
+        max_slot: Int = AAA_MAX_BINDLESS,
     ) -> Int:
         """Compresses unit tangent normals into a `BC5_UNORM` mipmap pyramid and binds to `BIND_AAA_BINDLESS_TEX`!"""
-        if len(self.bindless_images) >= AAA_MAX_BINDLESS:
+        if self.vk.device == 0 or not self._has_bindless_capacity(1, max_slot):
+            return -1
+        if width <= 0 or height <= 0 or width > 16384 or height > 16384 or width > 40_000_000 // height:
+            return -1
+        if len(normals) < width * height:
             return -1
         var mips = 1
         if generate_mips:
@@ -2827,31 +2935,42 @@ struct FlintAaaVulkanRenderer(Movable):
                 d >>= 1
                 mips += 1
 
-        var img = self.vk.create_image_2d(width, height, FORMAT_BC5_UNORM, IMAGE_USAGE_TRANSFER_TARGET | IMAGE_USAGE_SAMPLED, mip_levels=mips)
-        if img.image == 0:
-            return -1
-
         var cur_n = normals.copy()
         var cw = width
         var ch = height
-        var mip_offsets = List[Int]()
+        var mip_bytes = List[List[UInt8]]()
         var mip_dims = List[Tuple[Int, Int]]()
-        var st_off = 0
-
-        self._wait_cmd_slot0()
+        var total_st = 0
         for m in range(mips):
             var bc5 = encode_bc5_normals(cur_n, cw, ch)
-            self.ensure_staging_capacity(st_off + len(bc5))
-            _ = external_call["memcpy", Int](self.buf_staging.cpu_address + st_off, Int(bc5.unsafe_ptr()), len(bc5))
-            mip_offsets.append(st_off)
+            if len(bc5) == 0:
+                return -1
+            total_st += (len(bc5) + 15) & ~15
+            mip_bytes.append(bc5^)
             mip_dims.append((cw, ch))
-            st_off += (len(bc5) + 15) & ~15
-            _ = len(bc5)
             if m + 1 < mips:
                 var ds = downsample_normals_2x(cur_n, cw, ch)
                 cur_n = ds[0].copy()
                 cw = ds[1]
                 ch = ds[2]
+
+        var img = self.vk.create_image_2d(width, height, FORMAT_BC5_UNORM, IMAGE_USAGE_TRANSFER_TARGET | IMAGE_USAGE_SAMPLED, mip_levels=mips)
+        if img.image == 0:
+            return -1
+
+        self._wait_cmd_slot0()
+        self.ensure_staging_capacity(total_st)
+        if self.buf_staging.cpu_address == 0 or self.buf_staging.size < total_st:
+            self.vk.destroy_image(img)
+            return -1
+        var mip_offsets = List[Int]()
+        var st_off = 0
+        for m in range(mips):
+            var n_b = len(mip_bytes[m])
+            _ = external_call["memcpy", Int](self.buf_staging.cpu_address + st_off, Int(mip_bytes[m].unsafe_ptr()), n_b)
+            mip_offsets.append(st_off)
+            st_off += (n_b + 15) & ~15
+        _ = len(mip_bytes)
 
         if not self.vk.begin_commands(0):
             self.vk.destroy_image(img)
@@ -2864,26 +2983,32 @@ struct FlintAaaVulkanRenderer(Movable):
         if f != 0:
             _ = self.vk.wait(f)
 
-        var slot = len(self.bindless_images)
-        var view = img.view
-        var vram_sz = img.memory_bytes
-        self.bindless_images.append(img^)
-        self._ensure_bindless_meta(slot)
-        self.bindless_resident_min_mip[slot] = 0
-        self.bindless_vram_bytes[slot] = vram_sz
-        self.bindless_layouts_init[slot] = True
-        self._write_or_queue_bindless(slot, self.samp_aniso16, view)
-        return slot
+        return self._acquire_bindless_slot(img^, self.samp_aniso16, max_slot=max_slot)
 
-    def upload_bc6h_texture(mut self, hdr_pixels: List[Vec3], width: Int, height: Int) -> Int:
-        if len(self.bindless_images) >= AAA_MAX_BINDLESS:
+    def upload_bc6h_texture(
+        mut self,
+        hdr_pixels: List[Vec3],
+        width: Int,
+        height: Int,
+        max_slot: Int = AAA_MAX_BINDLESS,
+    ) -> Int:
+        if self.vk.device == 0 or not self._has_bindless_capacity(1, max_slot):
+            return -1
+        if width <= 0 or height <= 0 or width > 16384 or height > 16384 or width > 40_000_000 // height:
+            return -1
+        if len(hdr_pixels) < width * height:
+            return -1
+        var bc6 = encode_bc6h_hdr(hdr_pixels, width, height)
+        if len(bc6) == 0:
             return -1
         var img = self.vk.create_image_2d(width, height, FORMAT_BC6H_UFLOAT, IMAGE_USAGE_TRANSFER_TARGET | IMAGE_USAGE_SAMPLED, mip_levels=1)
         if img.image == 0:
             return -1
-        var bc6 = encode_bc6h_hdr(hdr_pixels, width, height)
         self._wait_cmd_slot0()
         self.ensure_staging_capacity(len(bc6))
+        if self.buf_staging.cpu_address == 0 or self.buf_staging.size < len(bc6):
+            self.vk.destroy_image(img)
+            return -1
         _ = external_call["memcpy", Int](self.buf_staging.cpu_address, Int(bc6.unsafe_ptr()), len(bc6))
         _ = len(bc6)
         if not self.vk.begin_commands(0):
@@ -2895,21 +3020,26 @@ struct FlintAaaVulkanRenderer(Movable):
         var f = self.vk.submit(0)
         if f != 0:
             _ = self.vk.wait(f)
-        var slot = len(self.bindless_images)
-        var view = img.view
-        var vram_sz = img.memory_bytes
-        self.bindless_images.append(img^)
-        self._ensure_bindless_meta(slot)
-        self.bindless_resident_min_mip[slot] = 0
-        self.bindless_vram_bytes[slot] = vram_sz
-        self.bindless_layouts_init[slot] = True
-        self._write_or_queue_bindless(slot, self.samp_linear_clamp, view)
-        return slot
+        return self._acquire_bindless_slot(img^, self.samp_linear_clamp, max_slot=max_slot)
 
-    def upload_rgba16f_texture(mut self, rgba16f: List[UInt16], width: Int, height: Int) -> Int:
+    def upload_rgba16f_texture(
+        mut self,
+        rgba16f: List[UInt16],
+        width: Int,
+        height: Int,
+        max_slot: Int = AAA_MAX_BINDLESS,
+    ) -> Int:
         """Uploads raw packed `RGBA16F` texels (`len >= width * height * 4` `UInt16` half-floats)
         into `BIND_AAA_BINDLESS_TEX` (`FORMAT_R16G16B16A16_SFLOAT` + `samp_linear_clamp`)."""
-        if len(self.bindless_images) >= AAA_MAX_BINDLESS or width <= 0 or height <= 0:
+        if (
+            self.vk.device == 0
+            or not self._has_bindless_capacity(1, max_slot)
+            or width <= 0
+            or height <= 0
+            or width > 16384
+            or height > 16384
+            or width > 40_000_000 // height
+        ):
             return -1
         var need_u16 = width * height * 4
         if len(rgba16f) < need_u16:
@@ -2922,6 +3052,9 @@ struct FlintAaaVulkanRenderer(Movable):
         var byte_sz = need_u16 * 2
         self._wait_cmd_slot0()
         self.ensure_staging_capacity(byte_sz)
+        if self.buf_staging.cpu_address == 0 or self.buf_staging.size < byte_sz:
+            self.vk.destroy_image(img)
+            return -1
         _ = external_call["memcpy", Int](self.buf_staging.cpu_address, Int(rgba16f.unsafe_ptr()), byte_sz)
         _ = len(rgba16f)
         if not self.vk.begin_commands(0):
@@ -2935,20 +3068,25 @@ struct FlintAaaVulkanRenderer(Movable):
         var f = self.vk.submit(0)
         if f != 0:
             _ = self.vk.wait(f)
-        var slot = len(self.bindless_images)
-        var view = img.view
-        var vram_sz = img.memory_bytes
-        self.bindless_images.append(img^)
-        self._ensure_bindless_meta(slot)
-        self.bindless_resident_min_mip[slot] = 0
-        self.bindless_vram_bytes[slot] = vram_sz
-        self.bindless_layouts_init[slot] = True
-        self._write_or_queue_bindless(slot, self.samp_linear_clamp, view)
-        return slot
+        return self._acquire_bindless_slot(img^, self.samp_linear_clamp, max_slot=max_slot)
 
-    def upload_rgba8_texture(mut self, rgba8: List[UInt8], width: Int, height: Int) -> Int:
+    def upload_rgba8_texture(
+        mut self,
+        rgba8: List[UInt8],
+        width: Int,
+        height: Int,
+        max_slot: Int = AAA_MAX_BINDLESS,
+    ) -> Int:
         """Uploads raw `RGBA8_UNORM` texels (`len >= width * height * 4`) into `BIND_AAA_BINDLESS_TEX`."""
-        if len(self.bindless_images) >= AAA_MAX_BINDLESS or width <= 0 or height <= 0:
+        if (
+            self.vk.device == 0
+            or not self._has_bindless_capacity(1, max_slot)
+            or width <= 0
+            or height <= 0
+            or width > 16384
+            or height > 16384
+            or width > 40_000_000 // height
+        ):
             return -1
         var need_u8 = width * height * 4
         if len(rgba8) < need_u8:
@@ -2960,6 +3098,9 @@ struct FlintAaaVulkanRenderer(Movable):
             return -1
         self._wait_cmd_slot0()
         self.ensure_staging_capacity(need_u8)
+        if self.buf_staging.cpu_address == 0 or self.buf_staging.size < need_u8:
+            self.vk.destroy_image(img)
+            return -1
         _ = external_call["memcpy", Int](self.buf_staging.cpu_address, Int(rgba8.unsafe_ptr()), need_u8)
         _ = len(rgba8)
         if not self.vk.begin_commands(0):
@@ -2973,21 +3114,20 @@ struct FlintAaaVulkanRenderer(Movable):
         var f = self.vk.submit(0)
         if f != 0:
             _ = self.vk.wait(f)
-        var slot = len(self.bindless_images)
-        var view = img.view
-        var vram_sz = img.memory_bytes
-        self.bindless_images.append(img^)
-        self._ensure_bindless_meta(slot)
-        self.bindless_resident_min_mip[slot] = 0
-        self.bindless_vram_bytes[slot] = vram_sz
-        self.bindless_layouts_init[slot] = True
-        self._write_or_queue_bindless(slot, self.samp_linear_clamp, view)
-        return slot
+        return self._acquire_bindless_slot(img^, self.samp_linear_clamp, max_slot=max_slot)
 
     def upload_ui_font_atlas(mut self, font: SdfFont) -> Int:
         """Uploads a 1-channel SDF (`R8_UNORM`) or 3/4-channel MSDF/MTSDF (`RGBA8_UNORM`)
         `SdfFont` atlas into a bindless texture slot for `PRIM_GLYPH` multi-font rendering."""
-        if not font.valid or font.atlas_width <= 0 or font.atlas_height <= 0:
+        if (
+            self.vk.device == 0
+            or not font.valid
+            or font.atlas_width <= 0
+            or font.atlas_height <= 0
+            or font.atlas_width > 16384
+            or font.atlas_height > 16384
+            or font.atlas_width > 40_000_000 // font.atlas_height
+        ):
             return -1
         if len(self.bindless_images) >= AAA_MAX_BINDLESS:
             return -1
@@ -3020,6 +3160,9 @@ struct FlintAaaVulkanRenderer(Movable):
             return -1
         self._wait_cmd_slot0()
         self.ensure_staging_capacity(need_u8)
+        if self.buf_staging.cpu_address == 0 or self.buf_staging.size < need_u8:
+            self.vk.destroy_image(img)
+            return -1
         _ = external_call["memcpy", Int](self.buf_staging.cpu_address, Int(font.atlas.unsafe_ptr()), need_u8)
         _ = len(font.atlas)
         if not self.vk.begin_commands(0):
@@ -3041,6 +3184,7 @@ struct FlintAaaVulkanRenderer(Movable):
         self.bindless_resident_min_mip[slot] = 0
         self.bindless_vram_bytes[slot] = vram_sz
         self.bindless_layouts_init[slot] = True
+        self.bindless_slot_generations[slot] = self._alloc_next_bindless_gen()
         self._write_or_queue_bindless(slot, self.samp_linear_clamp, view)
         return slot
 
@@ -3335,6 +3479,53 @@ struct FlintAaaVulkanRenderer(Movable):
         """Queues a non-stalling `MaterialAsset` update into `buf_materials` (`Binding 4`)."""
         self.queue_material_update(mat_id, mat.to_aaa_material())
 
+    def register_surface_shader_spirv(
+        mut self,
+        name: String,
+        spv: List[UInt32],
+        mat: AaaMaterial = AaaMaterial(),
+    ) -> Tuple[Int, Int]:
+        """Registers a custom `SurfaceShader` SPIR-V pipeline and creates a material bound to it.
+        Returns `(mat_id, shader_id)` or `(-1, -1)` on invalid SPIR-V / inactive renderer."""
+        if not self.active or self.vk.device == 0:
+            return (-1, -1)
+        if not validate_spirv_module(spv).valid:
+            return (-1, -1)
+        var pipe = self.vk.create_aaa_compute_pipeline(self.pipe_layout, spv)
+        if pipe == 0:
+            return (-1, -1)
+        var shader_id = len(self.surface_shaders)
+        var m = mat.copy()
+        m.custom_shader_id = shader_id
+        var mat_id = self.add_material(m)
+        if mat_id < 0:
+            self.vk.destroy_pipeline(pipe)
+            return (-1, -1)
+        self.surface_shaders.append(AaaSurfaceShaderEntry(name, pipe, spv.copy()))
+        if name.byte_length() > 0:
+            self.surface_shader_name_to_id[name] = shader_id
+        return (mat_id, shader_id)
+
+    def hotswap_surface_shader_spirv(mut self, shader_id: Int, spv: List[UInt32]) -> Bool:
+        """Compiles and swaps a live `SurfaceShader` pipeline without disturbing other scene resources."""
+        if not self.active or self.vk.device == 0:
+            return False
+        if shader_id < 0 or shader_id >= len(self.surface_shaders):
+            return False
+        if not validate_spirv_module(spv).valid:
+            return False
+        var new_pipe = self.vk.create_aaa_compute_pipeline(self.pipe_layout, spv)
+        if new_pipe == 0:
+            return False
+        self._wait_all_in_flight()
+        var old_pipe = self.surface_shaders[shader_id].pipe
+        if old_pipe != 0:
+            self.vk.destroy_pipeline(old_pipe)
+        self.surface_shaders[shader_id].pipe = new_pipe
+        self.surface_shaders[shader_id].spv = spv.copy()
+        self.invalidate_temporal_history()
+        return True
+
     def evaluate_material_graph_to_bindless[
         NodeT: SurfaceMaterialNode
     ](
@@ -3349,6 +3540,8 @@ struct FlintAaaVulkanRenderer(Movable):
         and `BIND_AAA_BINDLESS_TEX`, bakes the GPU-evaluated surface response into bindless `BC7` Albedo + ORM textures,
         and binds them onto `mat_id` for 3D VisBuffer + Hardware RT shading! Returns `(albedo_slot, orm_slot)`."""
         if not self.active or mat_id < 0 or mat_id >= len(self.materials):
+            return (-1, -1)
+        if len(self.bindless_images) + 2 > 255:
             return (-1, -1)
         var tex_dim = max(8, min(256, (dim + 3) & ~3))
         var spv = compile_surface_material_shader(node)
@@ -3436,7 +3629,7 @@ struct FlintAaaVulkanRenderer(Movable):
 
         var alb_slot = self.upload_bc7_texture(alb_argb, tex_dim, tex_dim, srgb=True, generate_mips=True)
         var orm_slot = self.upload_bc7_texture(orm_argb, tex_dim, tex_dim, srgb=False, generate_mips=True)
-        if alb_slot >= 0 and orm_slot >= 0:
+        if alb_slot >= 0 and alb_slot < 255 and orm_slot >= 0 and orm_slot < 255:
             var upd = self.materials[mat_id].copy()
             upd.base_color = Vec3(1.0, 1.0, 1.0)
             upd.roughness = Float32(1.0)
@@ -3616,15 +3809,40 @@ struct FlintAaaVulkanRenderer(Movable):
         width: Int,
         height: Int,
         toksvig_scale: Float32 = 1.0,
+        max_slot: Int = AAA_MAX_BINDLESS,
     ) -> Tuple[Int, Int]:
         """Bakes coupled `BC5` tangent-normal + Toksvig normal-variance `BC7_UNORM` ORM mip pyramids
         and uploads both to `BIND_AAA_BINDLESS_TEX`, returning `(normal_slot, orm_slot)`!"""
-        if len(self.bindless_images) + 2 > AAA_MAX_BINDLESS or width <= 0 or height <= 0:
+        if (
+            self.vk.device == 0
+            or not self._has_bindless_capacity(2, max_slot)
+            or width <= 0
+            or height <= 0
+            or width > 16384
+            or height > 16384
+            or width > 40_000_000 // height
+        ):
+            return (-1, -1)
+        if len(normals) < width * height or len(orm_argb) < width * height:
             return (-1, -1)
         var pyr = bake_toksvig_normal_orm_pyramid(normals, orm_argb, width, height, toksvig_scale, min_dim=4)
         var mips = min(8, len(pyr[0]))
         if mips <= 0:
             return (-1, -1)
+
+        var nrm_mips = List[List[UInt8]]()
+        var orm_mips = List[List[UInt8]]()
+        var total_st = 0
+        for m in range(mips):
+            var mw = pyr[2][m]
+            var mh = pyr[3][m]
+            var bc5 = encode_bc5_normals(pyr[0][m], mw, mh)
+            var bc7 = encode_bc7_rgba(pyr[1][m], mw, mh)
+            if len(bc5) == 0 or len(bc7) == 0:
+                return (-1, -1)
+            total_st += ((len(bc5) + 15) & ~15) + ((len(bc7) + 15) & ~15)
+            nrm_mips.append(bc5^)
+            orm_mips.append(bc7^)
 
         var nrm_img = self.vk.create_image_2d(
             width, height, FORMAT_BC5_UNORM, IMAGE_USAGE_TRANSFER_TARGET | IMAGE_USAGE_SAMPLED, mip_levels=mips
@@ -3643,22 +3861,23 @@ struct FlintAaaVulkanRenderer(Movable):
         var orm_offs = List[Int]()
         var st_off = 0
         self._wait_cmd_slot0()
+        self.ensure_staging_capacity(total_st)
+        if self.buf_staging.cpu_address == 0 or self.buf_staging.size < total_st:
+            self.vk.destroy_image(nrm_img)
+            self.vk.destroy_image(orm_img)
+            return (-1, -1)
         for m in range(mips):
-            var mw = pyr[2][m]
-            var mh = pyr[3][m]
-            var bc5 = encode_bc5_normals(pyr[0][m], mw, mh)
-            self.ensure_staging_capacity(st_off + len(bc5))
-            _ = external_call["memcpy", Int](self.buf_staging.cpu_address + st_off, Int(bc5.unsafe_ptr()), len(bc5))
+            var n_bc5 = len(nrm_mips[m])
+            _ = external_call["memcpy", Int](self.buf_staging.cpu_address + st_off, Int(nrm_mips[m].unsafe_ptr()), n_bc5)
             nrm_offs.append(st_off)
-            st_off += (len(bc5) + 15) & ~15
-            _ = len(bc5)
+            st_off += (n_bc5 + 15) & ~15
 
-            var bc7 = encode_bc7_rgba(pyr[1][m], mw, mh)
-            self.ensure_staging_capacity(st_off + len(bc7))
-            _ = external_call["memcpy", Int](self.buf_staging.cpu_address + st_off, Int(bc7.unsafe_ptr()), len(bc7))
+            var n_bc7 = len(orm_mips[m])
+            _ = external_call["memcpy", Int](self.buf_staging.cpu_address + st_off, Int(orm_mips[m].unsafe_ptr()), n_bc7)
             orm_offs.append(st_off)
-            st_off += (len(bc7) + 15) & ~15
-            _ = len(bc7)
+            st_off += (n_bc7 + 15) & ~15
+        _ = len(nrm_mips)
+        _ = len(orm_mips)
 
         if not self.vk.begin_commands(0):
             self.vk.destroy_image(nrm_img)
@@ -3677,25 +3896,14 @@ struct FlintAaaVulkanRenderer(Movable):
         if f != 0:
             _ = self.vk.wait(f)
 
-        var nrm_slot = len(self.bindless_images)
-        var nrm_view = nrm_img.view
-        var nrm_vram = nrm_img.memory_bytes
-        self.bindless_images.append(nrm_img^)
-        self._ensure_bindless_meta(nrm_slot)
-        self.bindless_resident_min_mip[nrm_slot] = 0
-        self.bindless_vram_bytes[nrm_slot] = nrm_vram
-        self.bindless_layouts_init[nrm_slot] = True
-        self._write_or_queue_bindless(nrm_slot, self.samp_aniso16, nrm_view)
-
-        var orm_slot = len(self.bindless_images)
-        var orm_view = orm_img.view
-        var orm_vram = orm_img.memory_bytes
-        self.bindless_images.append(orm_img^)
-        self._ensure_bindless_meta(orm_slot)
-        self.bindless_resident_min_mip[orm_slot] = 0
-        self.bindless_vram_bytes[orm_slot] = orm_vram
-        self.bindless_layouts_init[orm_slot] = True
-        self._write_or_queue_bindless(orm_slot, self.samp_aniso16, orm_view)
+        var nrm_slot = self._acquire_bindless_slot(nrm_img^, self.samp_aniso16, max_slot=max_slot)
+        var orm_slot = self._acquire_bindless_slot(orm_img^, self.samp_aniso16, max_slot=max_slot)
+        if nrm_slot < 0 or orm_slot < 0:
+            if nrm_slot >= 0:
+                self.evict_bindless_texture_slot(nrm_slot)
+            if orm_slot >= 0:
+                self.evict_bindless_texture_slot(orm_slot)
+            return (-1, -1)
         return (nrm_slot, orm_slot)
 
     def add_skinned_mesh(
@@ -4289,7 +4497,7 @@ struct FlintAaaVulkanRenderer(Movable):
             ref m = model.meshes[m_idx]
             var alb_slot = -1
             if m.texture >= 0 and m.texture < n_tex:
-                if out.albedo_bindless_slots[m.texture] < 0:
+                if out.albedo_bindless_slots[m.texture] < 0 and len(self.bindless_images) < 255:
                     ref tx = model.textures[m.texture]
                     if tx.width > 0 and tx.height > 0 and len(tx.pixels) >= tx.width * tx.height:
                         var cur_px = tx.pixels.copy()
@@ -4301,12 +4509,12 @@ struct FlintAaaVulkanRenderer(Movable):
                         out.albedo_bindless_slots[m.texture] = self.upload_bc7_texture(
                             cur_px, cw, ch, srgb=True, generate_mips=True
                         )
-                if out.albedo_bindless_slots[m.texture] >= 0:
+                if out.albedo_bindless_slots[m.texture] >= 0 and out.albedo_bindless_slots[m.texture] < 255:
                     alb_slot = out.albedo_bindless_slots[m.texture]
 
             var nrm_slot = -1
             if m.normal_orm_texture >= 0 and m.normal_orm_texture < n_tex:
-                if out.normal_bindless_slots[m.normal_orm_texture] < 0:
+                if out.normal_bindless_slots[m.normal_orm_texture] < 0 and len(self.bindless_images) < 255:
                     ref ntx = model.textures[m.normal_orm_texture]
                     if ntx.width > 0 and ntx.height > 0 and len(ntx.pixels) >= ntx.width * ntx.height:
                         var cur_np = ntx.pixels.copy()
@@ -4324,7 +4532,7 @@ struct FlintAaaVulkanRenderer(Movable):
                         out.normal_bindless_slots[m.normal_orm_texture] = self.upload_bc5_normal_texture(
                             n_vecs, nw, nh, generate_mips=True
                         )
-                if out.normal_bindless_slots[m.normal_orm_texture] >= 0:
+                if out.normal_bindless_slots[m.normal_orm_texture] >= 0 and out.normal_bindless_slots[m.normal_orm_texture] < 255:
                     nrm_slot = out.normal_bindless_slots[m.normal_orm_texture]
 
             var orm_slot = -1
@@ -4339,27 +4547,30 @@ struct FlintAaaVulkanRenderer(Movable):
                     >= model.textures[m.occlusion_texture].width * model.textures[m.occlusion_texture].height
                 )
                 if has_sep_occ:
-                    ref otx = model.textures[m.orm_texture]
-                    ref octx = model.textures[m.occlusion_texture]
-                    if otx.width > 0 and otx.height > 0 and len(otx.pixels) >= otx.width * otx.height:
-                        var cur_op = otx.pixels.copy()
-                        var ow = otx.width
-                        var oh = otx.height
-                        while (ow > cap_dim or oh > cap_dim) and ow >= 8 and oh >= 8:
-                            var ds = downsample_argb_2x(cur_op, ow, oh)
-                            cur_op = ds[0].copy(); ow = ds[1]; oh = ds[2]
-                        var orm_px = List[UInt32](capacity=ow * oh)
-                        for py in range(oh):
-                            var sy = min(octx.height - 1, (py * octx.height) // oh)
-                            for px in range(ow):
-                                var p = cur_op[py * ow + px]
-                                var sx = min(octx.width - 1, (px * octx.width) // ow)
-                                var r_ao = Float32((octx.pixels[sy * octx.width + sx] >> 16) & 0xFF)
-                                var scaled_ao = UInt32(max(0, min(255, Int(Float32(255.0) * (Float32(1.0) - m.occlusion_strength) + r_ao * m.occlusion_strength + Float32(0.5)))))
-                                orm_px.append(UInt32(0xFF000000) | (scaled_ao << 16) | (p & 0x0000FFFF))
-                        orm_slot = self.upload_bc7_texture(orm_px, ow, oh, srgb=False, generate_mips=True)
+                    if len(self.bindless_images) < 255:
+                        ref otx = model.textures[m.orm_texture]
+                        ref octx = model.textures[m.occlusion_texture]
+                        if otx.width > 0 and otx.height > 0 and len(otx.pixels) >= otx.width * otx.height:
+                            var cur_op = otx.pixels.copy()
+                            var ow = otx.width
+                            var oh = otx.height
+                            while (ow > cap_dim or oh > cap_dim) and ow >= 8 and oh >= 8:
+                                var ds = downsample_argb_2x(cur_op, ow, oh)
+                                cur_op = ds[0].copy(); ow = ds[1]; oh = ds[2]
+                            var orm_px = List[UInt32](capacity=ow * oh)
+                            for py in range(oh):
+                                var sy = min(octx.height - 1, (py * octx.height) // oh)
+                                for px in range(ow):
+                                    var p = cur_op[py * ow + px]
+                                    var sx = min(octx.width - 1, (px * octx.width) // ow)
+                                    var r_ao = Float32((octx.pixels[sy * octx.width + sx] >> 16) & 0xFF)
+                                    var scaled_ao = UInt32(max(0, min(255, Int(Float32(255.0) * (Float32(1.0) - m.occlusion_strength) + r_ao * m.occlusion_strength + Float32(0.5)))))
+                                    orm_px.append(UInt32(0xFF000000) | (scaled_ao << 16) | (p & 0x0000FFFF))
+                            var cand_orm = self.upload_bc7_texture(orm_px, ow, oh, srgb=False, generate_mips=True)
+                            if cand_orm >= 0 and cand_orm < 255:
+                                orm_slot = cand_orm
                 else:
-                    if out.orm_bindless_slots[m.orm_texture] < 0:
+                    if out.orm_bindless_slots[m.orm_texture] < 0 and len(self.bindless_images) < 255:
                         ref otx = model.textures[m.orm_texture]
                         if otx.width > 0 and otx.height > 0 and len(otx.pixels) >= otx.width * otx.height:
                             var cur_op = otx.pixels.copy()
@@ -4381,10 +4592,10 @@ struct FlintAaaVulkanRenderer(Movable):
                             out.orm_bindless_slots[m.orm_texture] = self.upload_bc7_texture(
                                 orm_px, ow, oh, srgb=False, generate_mips=True
                             )
-                    if out.orm_bindless_slots[m.orm_texture] >= 0:
+                    if out.orm_bindless_slots[m.orm_texture] >= 0 and out.orm_bindless_slots[m.orm_texture] < 255:
                         orm_slot = out.orm_bindless_slots[m.orm_texture]
             elif m.occlusion_texture >= 0 and m.occlusion_texture < n_tex:
-                if out.orm_bindless_slots[m.occlusion_texture] < 0:
+                if out.orm_bindless_slots[m.occlusion_texture] < 0 and len(self.bindless_images) < 255:
                     ref octx = model.textures[m.occlusion_texture]
                     if octx.width > 0 and octx.height > 0 and len(octx.pixels) >= octx.width * octx.height:
                         var cur_op = octx.pixels.copy()
@@ -4403,11 +4614,11 @@ struct FlintAaaVulkanRenderer(Movable):
                         out.orm_bindless_slots[m.occlusion_texture] = self.upload_bc7_texture(
                             orm_px, ow, oh, srgb=False, generate_mips=True
                         )
-                if out.orm_bindless_slots[m.occlusion_texture] >= 0:
+                if out.orm_bindless_slots[m.occlusion_texture] >= 0 and out.orm_bindless_slots[m.occlusion_texture] < 255:
                     orm_slot = out.orm_bindless_slots[m.occlusion_texture]
 
             if m.emissive_texture >= 0 and m.emissive_texture < n_tex:
-                if out.emissive_bindless_slots[m.emissive_texture] < 0:
+                if out.emissive_bindless_slots[m.emissive_texture] < 0 and len(self.bindless_images) < 255:
                     ref etx = model.textures[m.emissive_texture]
                     if etx.width > 0 and etx.height > 0 and len(etx.pixels) >= etx.width * etx.height:
                         var cur_ep = etx.pixels.copy()
@@ -4431,9 +4642,9 @@ struct FlintAaaVulkanRenderer(Movable):
                 roughness=m.roughness,
                 metallic=m.metallic,
             )
-            mat.albedo_tex = alb_slot
-            mat.normal_tex = nrm_slot
-            mat.orm_tex = orm_slot
+            mat.albedo_tex = alb_slot if (alb_slot >= 0 and alb_slot < 255) else -1
+            mat.normal_tex = nrm_slot if (nrm_slot >= 0 and nrm_slot < 255) else -1
+            mat.orm_tex = orm_slot if (orm_slot >= 0 and orm_slot < 255) else -1
             if m.emissive_strength > Float32(1e-4):
                 mat.emissive = m.emissive_color * m.emissive_strength
             mat.clearcoat = m.clearcoat
@@ -4568,6 +4779,8 @@ struct FlintAaaVulkanRenderer(Movable):
                 )
 
     def _material_shade_class(self, mat: AaaMaterial) -> Int:
+        if mat.custom_shader_id >= 0:
+            return AAA_SHADE_CLASS_CUSTOM
         if mat.unlit:
             return AAA_SHADE_CLASS_UNLIT
         var has_sheen = max(mat.sheen_color.x, max(mat.sheen_color.y, mat.sheen_color.z)) > Float32(0.001)
@@ -4586,6 +4799,8 @@ struct FlintAaaVulkanRenderer(Movable):
     def _has_material_class(self, cls: Int) -> Bool:
         if cls == AAA_SHADE_CLASS_SKY or cls == AAA_SHADE_CLASS_STANDARD_PBR:
             return True
+        if cls == AAA_SHADE_CLASS_CUSTOM and len(self.surface_shaders) == 0:
+            return False
         if cls == AAA_SHADE_CLASS_UNLIT and self.pipe_shade_unlit != 0:
             return True
         if cls == AAA_SHADE_CLASS_FOLIAGE_SSS and self.pipe_shade_foliage_sss != 0:
@@ -6129,7 +6344,8 @@ struct FlintAaaVulkanRenderer(Movable):
         put_float(g_addr + 120 * 4, prev_c.x)
         put_float(g_addr + 121 * 4, prev_c.y)
         put_float(g_addr + 122 * 4, prev_c.z)
-        put_float(g_addr + 123 * 4, self.scene_time_sec)
+        var eff_time = self.external_scene_time_sec if self.external_scene_time_sec >= Float32(0.0) else self.scene_time_sec
+        put_float(g_addr + 123 * 4, eff_time)
         put_float(g_addr + 124 * 4, Float32(0.0) if self.furnace_white_dome else self.weather_wetness)
         put_float(g_addr + 125 * 4, Float32(0.0) if self.furnace_white_dome else self.rain_intensity)
         put_float(g_addr + 126 * 4, Float32(0.0) if self.furnace_white_dome else self.windshield_rain)
@@ -7246,18 +7462,35 @@ struct FlintAaaVulkanRenderer(Movable):
         push_sh[8] = UInt32(len(self.materials))
         for cls_i in range(AAA_SHADE_CLASS_COUNT):
             if self._has_material_class(cls_i):
-                var c_pipe = self._ensure_shade_class_pipeline(cls_i)
-                if c_pipe != 0:
+                if cls_i == AAA_SHADE_CLASS_CUSTOM:
                     push_sh[7] = UInt32(tile_base + AAA_SHADE_CLASS_COUNT * 4 + cls_i * num_tiles_sh)
-                    self.vk.dispatch_indirect_aaa(
-                        cur_slot,
-                        c_pipe,
-                        self.pipe_layout,
-                        self.desc_set,
-                        push_sh,
-                        self.buf_post_scratch,
-                        (tile_base + cls_i * 4) * 4,
-                    )
+                    for sh_id in range(len(self.surface_shaders)):
+                        var c_pipe = self.surface_shaders[sh_id].pipe
+                        if c_pipe != 0:
+                            push_sh[9] = UInt32(sh_id)
+                            self.vk.dispatch_indirect_aaa(
+                                cur_slot,
+                                c_pipe,
+                                self.pipe_layout,
+                                self.desc_set,
+                                push_sh,
+                                self.buf_post_scratch,
+                                (tile_base + cls_i * 4) * 4,
+                            )
+                else:
+                    var c_pipe = self._ensure_shade_class_pipeline(cls_i)
+                    if c_pipe != 0:
+                        push_sh[7] = UInt32(tile_base + AAA_SHADE_CLASS_COUNT * 4 + cls_i * num_tiles_sh)
+                        push_sh[9] = UInt32(0)
+                        self.vk.dispatch_indirect_aaa(
+                            cur_slot,
+                            c_pipe,
+                            self.pipe_layout,
+                            self.desc_set,
+                            push_sh,
+                            self.buf_post_scratch,
+                            (tile_base + cls_i * 4) * 4,
+                        )
         if use_prof and q_sh + 1 < q_limit:
             self.vk.write_timestamp(cur_slot, q_sh + 1, PIPELINE_BOTTOM)
         self.render_graph.emit_pass_barriers(self.vk, cur_slot, 4)
@@ -8373,7 +8606,8 @@ struct FlintAaaVulkanRenderer(Movable):
         self.prev_view_proj = vp_m^
         self.prev_cam_pos = self.cam_pos
         self.has_prev_cam = True
-        self.scene_time_sec += Float32(1.0 / 60.0)
+        if self.external_scene_time_sec < Float32(0.0):
+            self.scene_time_sec += Float32(1.0 / 60.0)
         self.frame_index += 1
         return True
 
@@ -8839,6 +9073,7 @@ struct FlintAaaVulkanRenderer(Movable):
         self.gi_bounces = other.gi_bounces
         self.frame_index = other.frame_index
         self.scene_time_sec = other.scene_time_sec
+        self.external_scene_time_sec = other.external_scene_time_sec
         self.enable_spec_reblur = other.enable_spec_reblur
         self.spec_reblur_passes = other.spec_reblur_passes
         self.enable_froxel_fog = other.enable_froxel_fog
@@ -8893,10 +9128,14 @@ struct FlintAaaVulkanRenderer(Movable):
         var cel = self.cel_materials.copy()
         var vfx = self.vfx_materials.copy()
         var free_outline = self.free_outline_mat_ids.copy()
+        var saved_shaders = List[Tuple[String, List[UInt32]]]()
+        for sh_i in range(len(self.surface_shaders)):
+            saved_shaders.append((self.surface_shaders[sh_i].name, self.surface_shaders[sh_i].spv.copy()))
         var skinned = self.skinned_mesh_flags.copy()
         var double_sided = self.mesh_double_sided_flags.copy()
         var alpha_masked = self.mesh_alpha_masked_flags.copy()
         var old_textures = len(self.bindless_images)
+        var old_next_bindless_gen = self._next_bindless_gen
         var surface_rec = self.vk.robust.copy()
         var had_surface = self.vk.surface != 0 or surface_rec.surface_kind != 0
         var generation = self.gpu_robust.device_generation
@@ -8947,6 +9186,13 @@ struct FlintAaaVulkanRenderer(Movable):
         fresh.cel_materials = cel^
         fresh.vfx_materials = vfx^
         fresh.free_outline_mat_ids = free_outline^
+        for sh_i in range(len(saved_shaders)):
+            var sh_name = saved_shaders[sh_i][0]
+            var sh_spv = saved_shaders[sh_i][1].copy()
+            var rec_pipe = fresh.vk.create_aaa_compute_pipeline(fresh.pipe_layout, sh_spv)
+            fresh.surface_shaders.append(AaaSurfaceShaderEntry(sh_name, rec_pipe, sh_spv^))
+            if sh_name.byte_length() > 0:
+                fresh.surface_shader_name_to_id[sh_name] = sh_i
 
         # 5. Geometry: skinned meshes cannot be rebuilt (their bind pose lives only on the GPU).
         var lost_meshes = 0
@@ -8981,6 +9227,8 @@ struct FlintAaaVulkanRenderer(Movable):
         fresh.gpu_robust.meshes_lost_on_recovery = lost_meshes
 
         # 6. Textures: point every old slot the new device does not have at the fallback white.
+        if old_next_bindless_gen > fresh._next_bindless_gen:
+            fresh._next_bindless_gen = old_next_bindless_gen
         var lost_tex = 0
         var fb_view = 0
         if fresh.fallback_white_slot >= 0 and fresh.fallback_white_slot < len(fresh.bindless_images):
@@ -8992,6 +9240,7 @@ struct FlintAaaVulkanRenderer(Movable):
             fresh.bindless_resident_min_mip[slot] = 16
             fresh.bindless_vram_bytes[slot] = 0
             fresh.bindless_layouts_init[slot] = False
+            fresh.bindless_slot_generations[slot] = UInt64(0)
             if fb_view != 0 and fresh.samp_aniso16 != 0:
                 fresh._write_or_queue_bindless(slot, fresh.samp_aniso16, fb_view)
             fresh.bindless_free_slots.append(slot)
@@ -9001,6 +9250,107 @@ struct FlintAaaVulkanRenderer(Movable):
         fresh.invalidate_temporal_history()
         self = fresh^
         return True
+
+    def reset_surface_shaders(mut self):
+        """Destroys all registered `SurfaceShader` Vulkan pipelines and clears shader ID tables."""
+        if len(self.surface_shaders) > 0 and self.vk.device != 0:
+            if self.active:
+                self._wait_all_in_flight()
+            for i in range(len(self.surface_shaders)):
+                var p = self.surface_shaders[i].pipe
+                if p != 0:
+                    self.vk.destroy_pipeline(p)
+        self.surface_shaders.clear()
+        self.surface_shader_name_to_id.clear()
+
+    def reset_for_sketch_reload(
+        mut self,
+        base_mesh_count: Int = 0,
+        base_material_count: Int = 0,
+        base_glass_count: Int = 0,
+        base_cel_count: Int = 0,
+        base_vfx_count: Int = 0,
+        base_bindless_min: Int = 1,
+    ):
+        """Synchronously reclaims sketch-owned bindless textures (`< 255`), meshes/BLAS, materials,
+        particles, volumetrics, decals, VSM pages, and temporal history for sub-second hot-reload."""
+        if not self.active or self.vk.device == 0:
+            return
+        self._wait_all_in_flight()
+        self.vk.wait_idle()
+
+        var start_slot = max(1, base_bindless_min)
+        for slot in range(start_slot, len(self.bindless_images)):
+            if slot == self.fallback_white_slot or slot == self.ui_font_atlas_slot:
+                continue
+            if self.bindless_images[slot].image != 0:
+                self.evict_bindless_texture_slot(slot)
+        var max_ret = max(len(self.pending_bindless_desc_writes), len(self.deferred_destroy_images))
+        for s_i in range(max_ret):
+            self._flush_slot_retirements(s_i)
+
+        self.frame_instances.clear()
+        self.frame_vat_draws.clear()
+        var m_cap = max(0, base_mesh_count)
+        if m_cap == 0:
+            _ = self.gpu_robust.removals.take_ready(self.vk, 0, True)
+            for i in range(len(self.mesh_blas)):
+                self.vk.destroy_accel_struct(self.mesh_blas[i])
+            self.mesh_blas.clear()
+            self.geom = AaaGeometryPool()
+            self.skinned_mesh_flags.clear()
+            self.skinned_mesh_bind_slots.clear()
+            self.mesh_double_sided_flags.clear()
+            self.mesh_alpha_masked_flags.clear()
+        else:
+            for mid in range(m_cap, len(self.geom.meshes)):
+                _ = self.remove_mesh(mid)
+            var ready = self.gpu_robust.removals.take_ready(self.vk, 0, True)
+            for mid in ready:
+                _ = self.geom.remove_mesh(mid)
+            var target_m = min(m_cap, len(self.geom.meshes))
+            while len(self.geom.meshes) > target_m:
+                _ = self.geom.meshes.pop()
+            while len(self.geom.mesh_spans) > target_m:
+                _ = self.geom.mesh_spans.pop()
+            while len(self.mesh_blas) > target_m:
+                var b = self.mesh_blas.pop()
+                self.vk.destroy_accel_struct(b)
+            while len(self.skinned_mesh_flags) > target_m:
+                _ = self.skinned_mesh_flags.pop()
+            while len(self.skinned_mesh_bind_slots) > target_m:
+                _ = self.skinned_mesh_bind_slots.pop()
+            while len(self.mesh_double_sided_flags) > target_m:
+                _ = self.mesh_double_sided_flags.pop()
+            while len(self.mesh_alpha_masked_flags) > target_m:
+                _ = self.mesh_alpha_masked_flags.pop()
+
+        var mat_cap = max(0, base_material_count)
+        while len(self.materials) > mat_cap:
+            _ = self.materials.pop()
+        while len(self.glass_materials) > max(0, base_glass_count):
+            _ = self.glass_materials.pop()
+        while len(self.cel_materials) > max(0, base_cel_count):
+            _ = self.cel_materials.pop()
+        while len(self.vfx_materials) > max(0, base_vfx_count):
+            _ = self.vfx_materials.pop()
+        self.free_outline_mat_ids.clear()
+        self.pending_material_copies.clear()
+        while len(self.raster_fallbacks.material_blend_opacity) > mat_cap:
+            _ = self.raster_fallbacks.material_blend_opacity.pop()
+        self.raster_fallbacks.clear_frame()
+
+        self.frame_particle_emitters.clear()
+        self.particles_ever_active = False
+        self.particle_ring_cursor = 0
+        self.frame_plumes.clear()
+        self.frame_decals.clear()
+        self.frame_shockwaves.clear()
+        self.frame_cluster_lights.clear()
+        self.clear_impact_frame()
+        self.vsm.invalidate_all()
+        self.invalidate_temporal_history()
+        self.reset_surface_shaders()
 
     def shutdown(mut self):
         if not self.active and self.vk.instance == 0:
@@ -9054,6 +9404,8 @@ struct FlintAaaVulkanRenderer(Movable):
         self.bindless_resident_min_mip.clear()
         self.bindless_vram_bytes.clear()
         self.bindless_layouts_init.clear()
+        self.bindless_slot_generations.clear()
+        self._next_bindless_gen = UInt64(1)
         self._free_aliased_targets()
         self.vk.destroy_image(self.hiz_img)
         self.vk.destroy_image(self.vsm_img)
@@ -9119,6 +9471,7 @@ struct FlintAaaVulkanRenderer(Movable):
         if self.pipe_shade_complex != 0:
             self.vk.destroy_pipeline(self.pipe_shade_complex)
             self.pipe_shade_complex = 0
+        self.reset_surface_shaders()
         if self.pipe_vat_crowd_eval != 0:
             self.vk.destroy_pipeline(self.pipe_vat_crowd_eval)
             self.pipe_vat_crowd_eval = 0

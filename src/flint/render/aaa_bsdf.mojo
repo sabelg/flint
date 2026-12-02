@@ -25,7 +25,7 @@ from flint.render.aaa_visbuffer import emit_vec3_dot, emit_vec3_normalize
 # [11]:     detail_uv_scale (Float32, e.g. 12.0)
 # [12]:     detail_normal_strength (Float32, 0.0..1.0)
 # [13]:     iridescence (Float32, 0.0..1.0)
-# [14]:     iridescence_thickness_nm (Float32, e.g. 380.0)
+# [14]:     iridescence_thickness_nm (Float32 >= 0.0, e.g. 380.0; negative -Float32(custom_shader_id + 1) encodes SurfaceShader ID)
 # [15]:     iridescence_ior (Float32, e.g. 1.65)
 # [16..18]: sheen_color (Float32 RGB)
 # [19]:     sheen_roughness (Float32)
@@ -91,6 +91,7 @@ struct AaaMaterial(Copyable, Movable):
     var alpha_cutoff: Float32
     var unlit: Bool
     var two_sided_foliage: Bool
+    var custom_shader_id: Int
 
     def __init__(
         out self,
@@ -124,18 +125,31 @@ struct AaaMaterial(Copyable, Movable):
         self.alpha_cutoff = Float32(0.0)
         self.unlit = False
         self.two_sided_foliage = False
+        self.custom_shader_id = -1
 
     @always_inline
     def is_alpha_masked(self) -> Bool:
         return self.alpha_cutoff > Float32(0)
 
     def append_words(self, mut out: List[UInt32]):
-        var t_alb = UInt32(self.albedo_tex & 0xFF) if self.albedo_tex >= 0 else UInt32(0xFF)
-        var t_nrm = UInt32(self.normal_tex & 0xFF) if self.normal_tex >= 0 else UInt32(0xFF)
-        var t_orm = UInt32(self.orm_tex & 0xFF) if self.orm_tex >= 0 else UInt32(0xFF)
+        var t_alb = (
+            UInt32(self.albedo_tex)
+            if (self.albedo_tex >= 0 and self.albedo_tex < 255)
+            else UInt32(0xFF)
+        )
+        var t_nrm = (
+            UInt32(self.normal_tex)
+            if (self.normal_tex >= 0 and self.normal_tex < 255)
+            else UInt32(0xFF)
+        )
+        var t_orm = (
+            UInt32(self.orm_tex)
+            if (self.orm_tex >= 0 and self.orm_tex < 255)
+            else UInt32(0xFF)
+        )
         var t_det = (
-            UInt32(min(62, self.detail_normal_tex))
-            if self.detail_normal_tex >= 0
+            UInt32(self.detail_normal_tex)
+            if (self.detail_normal_tex >= 0 and self.detail_normal_tex < Int(AAA_MAT_DET_NONE))
             else AAA_MAT_DET_NONE
         )
         var sss_amt = _fin_clamp_bsdf(self.subsurface_amount, Float32(0.0), Float32(1.0), Float32(0.0))
@@ -180,7 +194,12 @@ struct AaaMaterial(Copyable, Movable):
         out.append(bitcast[DType.uint32](encoded_det_scale))
         out.append(bitcast[DType.uint32](_fin_clamp_bsdf(self.detail_normal_strength, Float32(0.0), Float32(10.0), Float32(0.0))))
         out.append(bitcast[DType.uint32](_fin_clamp_bsdf(self.iridescence, Float32(0.0), Float32(1.0), Float32(0.0))))
-        out.append(bitcast[DType.uint32](_fin_f32_bsdf(self.iridescence_thickness_nm, Float32(380.0))))
+        var enc_w14 = (
+            -Float32(self.custom_shader_id + 1)
+            if self.custom_shader_id >= 0
+            else max(Float32(0.0), _fin_f32_bsdf(self.iridescence_thickness_nm, Float32(380.0)))
+        )
+        out.append(bitcast[DType.uint32](enc_w14))
         out.append(bitcast[DType.uint32](_fin_f32_bsdf(self.iridescence_ior, Float32(1.65))))
         out.append(bitcast[DType.uint32](sh_c.x))
         out.append(bitcast[DType.uint32](sh_c.y))

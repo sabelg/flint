@@ -18,7 +18,8 @@ Architecture:
        4-Cascade Toroidal VSM + FlintTSR + GPU SDF `UiSdfOverlayPass`.
 """
 from std.collections import Dict, List
-from std.math import abs, cos, isfinite, isnan, max, min, pi, sin, sqrt, tan
+from std.ffi import external_call
+from std.math import abs, cos, exp, isfinite, isnan, max, min, pi, sin, sqrt, tan
 from std.memory import bitcast
 from flint.assets.bc_compress import downsample_argb_2x
 from flint.assets.meshlet import AAA_VERTEX_WORDS, AaaGeometryPool, CookedMeshEntry
@@ -27,12 +28,18 @@ from flint.core.math import Mat4, Vec3
 from flint.core.transform import Quat
 from flint.app.engine_app import Resource
 from flint.ecs.world import comp_hash64
+from flint.platform.os import close_fd, env_flag, open_path_fd
 from flint.platform.wayland import WaylandWindow
-from flint.render.aaa_clustered_lights import AaaClusterLight
+from flint.render.aaa_clustered_lights import AAA_LIGHT_POINT, AAA_LIGHT_SPOT, AaaClusterLight
+from flint.render.aaa_glass import AaaGlassParams
 from flint.render.aaa_gpu_particles import AaaParticleEmitter
+from flint.render.aaa_npr_cel import AAA_CEL_NO_OUTLINE_MAT, AaaCelParams
+from flint.render.aaa_sky_atmosphere import BrunetonAtmosphereParams, BrunetonSkyLuts
 from flint.render.cpu_particles import CpuParticles
 from flint.render.aaa_renderer import (
+    AAA_DISPLAY_AGX_REC709,
     AaaSkinnedMeshEntry,
+    AaaSurfaceShaderEntry,
     AaaUploadedModel,
     FlintAaaVulkanRenderer,
     aaa_camera_basis,
@@ -49,6 +56,7 @@ from flint.render.debug_draw import (
     side_of,
 )
 from flint.render.material_graph import (
+    BINDLESS_SLOT_NONE,
     BakedVatCrowdClip,
     GpuDecalVolume,
     MAT_DOMAIN_CLEARCOAT,
@@ -63,6 +71,9 @@ from flint.render.material_graph import (
     TerrainClipmapDesc,
     sample_vat_vertex_cpu,
 )
+from flint.render.stage_material import TextureUploadTarget
+from flint.render.spirv_validate import validate_spirv_module
+from flint.render.surface_shader import SurfaceShader
 from flint.render.font import SdfFont
 from flint.render.simd_canvas import Camera3D, SimdCanvas, pack_argb
 from flint.render.swapchain_surface import (
@@ -711,6 +722,7 @@ struct RenderWorld(Resource, Copyable, Movable):
     comptime RESOURCE_ID: UInt64 = comp_hash64("flint.render.RenderWorld")
     var frame_number: UInt64
     var delta_time: Float32
+    var scene_time_sec: Float32
     var camera: RenderCameraPacket
     var sun_dir: Vec3
     var sun_radiance: Vec3
@@ -727,6 +739,7 @@ struct RenderWorld(Resource, Copyable, Movable):
     def __init__(out self):
         self.frame_number = 0
         self.delta_time = Float32(1.0 / 60.0)
+        self.scene_time_sec = Float32(-1.0)
         self.camera = RenderCameraPacket()
         self.sun_dir = Vec3(0.38, 0.80, -0.46).normalized()
         self.sun_radiance = Vec3(3.2, 3.0, 2.75)
@@ -997,7 +1010,7 @@ def material_asset_from_native_mesh(m: NativeMesh) -> MaterialAsset:
     return ma^
 
 
-struct ScalableRenderer(Resource, Movable):
+struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
     """Unified 3-Tier Flint v5 Renderer scaling seamlessly from `<4 MiB` CPU SIMD CI (`Tier 0`)
     to Clustered Forward/VisBuffer+VSM (`Tier 1`) to Flagship Hardware RT+SVGF+TSR (`Tier 2`)."""
     comptime RESOURCE_ID: UInt64 = comp_hash64("flint.render.ScalableRenderer")
@@ -1026,6 +1039,21 @@ struct ScalableRenderer(Resource, Movable):
     var ui_dpi_scale: Float32
     var ui_global_flags: UInt32
     var materials: List[MaterialAsset]
+    var cpu_material_glass: Dict[Int, AaaGlassParams]
+    var cpu_material_cel: Dict[Int, AaaCelParams]
+    var cpu_surface_shaders: List[Tuple[String, Int]]
+    var cpu_surface_shader_spv: List[List[UInt32]]
+    var proc_tex_cache: Dict[UInt64, Tuple[Int, UInt64]]
+    var sky_top_rgb: UInt32
+    var sky_bottom_rgb: UInt32
+    var water_enabled: Bool
+    var water_level_y: Float32
+    var water_absorption_rgb: Vec3
+    var water_bounds_min_xz: Tuple[Float32, Float32]
+    var water_bounds_max_xz: Tuple[Float32, Float32]
+    var water_wave_scale: Float32
+    var water_foam: Float32
+    var vulkan_probe_attempted: Bool
     var gpu_slot: List[FlintAaaVulkanRenderer]
 
     def __init__(
@@ -1061,6 +1089,21 @@ struct ScalableRenderer(Resource, Movable):
         self.ui_dpi_scale = 1.0
         self.ui_global_flags = 0
         self.materials = List[MaterialAsset]()
+        self.cpu_material_glass = Dict[Int, AaaGlassParams]()
+        self.cpu_material_cel = Dict[Int, AaaCelParams]()
+        self.cpu_surface_shaders = List[Tuple[String, Int]]()
+        self.cpu_surface_shader_spv = List[List[UInt32]]()
+        self.proc_tex_cache = Dict[UInt64, Tuple[Int, UInt64]]()
+        self.sky_top_rgb = 0x101828
+        self.sky_bottom_rgb = 0x1E2D46
+        self.water_enabled = False
+        self.water_level_y = Float32(0.0)
+        self.water_absorption_rgb = Vec3(0.32, 0.075, 0.035)
+        self.water_bounds_min_xz = (Float32(-200.0), Float32(-200.0))
+        self.water_bounds_max_xz = (Float32(200.0), Float32(200.0))
+        self.water_wave_scale = Float32(1.0)
+        self.water_foam = Float32(1.0)
+        self.vulkan_probe_attempted = tier != RENDER_TIER_0_HEADLESS_SIMD
         self.gpu_slot = List[FlintAaaVulkanRenderer]()
 
         if tier != RENDER_TIER_0_HEADLESS_SIMD:
@@ -1143,6 +1186,579 @@ struct ScalableRenderer(Resource, Movable):
         var id = len(self.materials)
         self.materials.append(mat.copy())
         return id
+
+    def upload_bc7_texture(
+        mut self,
+        pixels_argb: List[UInt32],
+        w: Int,
+        h: Int,
+        srgb: Bool = True,
+        generate_mips: Bool = True,
+    ) -> Int:
+        """Tier-safe bindless BC7 texture uploader. Returns `-1` on Tier 0, invalid dimensions/lengths,
+        or if the `AaaMaterial` 8-bit PBR bindless slot budget (`0..254`, `255 = NONE`) is exhausted."""
+        if w <= 0 or h <= 0 or len(pixels_argb) < w * h:
+            return -1
+        if not self.uses_vulkan():
+            return -1
+        if not self.gpu_slot[0]._has_bindless_capacity(1, 255):
+            return -1
+        return self.gpu_slot[0].upload_bc7_texture(
+            pixels_argb, w, h, srgb=srgb, generate_mips=generate_mips, max_slot=255
+        )
+
+    def upload_bc5_normal_texture(
+        mut self,
+        normals: List[Vec3],
+        w: Int,
+        h: Int,
+        generate_mips: Bool = True,
+    ) -> Int:
+        """Tier-safe bindless BC5 tangent-normal texture uploader. Returns `-1` on Tier 0, invalid
+        dimensions/lengths, or if the `AaaMaterial` 8-bit PBR bindless slot budget (`0..254`, `255 = NONE`) is exhausted."""
+        if w <= 0 or h <= 0 or len(normals) < w * h:
+            return -1
+        if not self.uses_vulkan():
+            return -1
+        if not self.gpu_slot[0]._has_bindless_capacity(1, 255):
+            return -1
+        return self.gpu_slot[0].upload_bc5_normal_texture(
+            normals, w, h, generate_mips=generate_mips, max_slot=255
+        )
+
+    def upload_rgba8_texture(mut self, rgba8: List[UInt8], w: Int, h: Int) -> Int:
+        """Tier-safe raw `RGBA8_UNORM` bindless texture uploader. Returns `-1` on Tier 0, invalid
+        dimensions/lengths, or if the `AaaMaterial` 8-bit PBR bindless slot budget (`0..254`, `255 = NONE`) is exhausted."""
+        if w <= 0 or h <= 0 or w > 16384 or h > 16384 or w > 40_000_000 // h or len(rgba8) < w * h * 4:
+            return -1
+        if not self.uses_vulkan():
+            return -1
+        if not self.gpu_slot[0]._has_bindless_capacity(1, 255):
+            return -1
+        return self.gpu_slot[0].upload_rgba8_texture(rgba8, w, h, max_slot=255)
+
+    def upload_bc6h_texture(mut self, hdr_pixels: List[Vec3], width: Int, height: Int) -> Int:
+        """Tier-safe bindless BC6H HDR texture uploader. Returns `-1` on Tier 0, invalid dimensions/lengths,
+        or if the `AaaMaterial` 8-bit PBR bindless slot budget (`0..254`, `255 = NONE`) is exhausted."""
+        if (
+            width <= 0
+            or height <= 0
+            or width > 16384
+            or height > 16384
+            or width > 40_000_000 // height
+            or len(hdr_pixels) < width * height
+        ):
+            return -1
+        if not self.uses_vulkan():
+            return -1
+        if not self.gpu_slot[0]._has_bindless_capacity(1, 255):
+            return -1
+        return self.gpu_slot[0].upload_bc6h_texture(hdr_pixels, width, height, max_slot=255)
+
+    def upload_toksvig_normal_orm(
+        mut self,
+        normals: List[Vec3],
+        orm_argb: List[UInt32],
+        w: Int,
+        h: Int,
+        toksvig_scale: Float32 = 1.0,
+    ) -> Tuple[Int, Int]:
+        """Tier-safe coupled BC5 normal + Toksvig-filtered BC7 ORM uploader. Returns `(-1, -1)` on
+        Tier 0, invalid dimensions/lengths, or if fewer than 2 slots remain in the `AaaMaterial` 8-bit (`0..254`) budget."""
+        if w <= 0 or h <= 0 or len(normals) < w * h or len(orm_argb) < w * h:
+            return (-1, -1)
+        if not self.uses_vulkan():
+            return (-1, -1)
+        if not self.gpu_slot[0]._has_bindless_capacity(2, 255):
+            return (-1, -1)
+        return self.gpu_slot[0].upload_toksvig_normal_orm(
+            normals, orm_argb, w, h, toksvig_scale=toksvig_scale, max_slot=255
+        )
+
+    def upload_procedural_texture(
+        mut self,
+        pixels_argb: List[UInt32],
+        w: Int,
+        h: Int,
+        kind: Int,
+        srgb: Bool = True,
+        generate_mips: Bool = True,
+    ) -> Int:
+        """Uploads a procedural `0xAARRGGBB` texture with per-renderer content/kind/sRGB caching (`0..254`).
+        Never caches `-1` and verifies live monotonic bindless slot generation on cache hits."""
+        if w <= 0 or h <= 0 or w > 16384 or h > 16384 or w > 40_000_000 // h or len(pixels_argb) < w * h:
+            return -1
+        if not self.uses_vulkan():
+            return -1
+        var eff_srgb = srgb and (kind == 0)
+        var sig: UInt64 = UInt64(14695981039346656037)
+        comptime FNV_PRIME: UInt64 = UInt64(1099511628211)
+        sig = (sig ^ UInt64(w)) * FNV_PRIME
+        sig = (sig ^ UInt64(h)) * FNV_PRIME
+        sig = (sig ^ UInt64(kind)) * FNV_PRIME
+        sig = (sig ^ UInt64(1 if eff_srgb else 0)) * FNV_PRIME
+        sig = (sig ^ UInt64(1 if generate_mips else 0)) * FNV_PRIME
+        var n = w * h
+        for i in range(n):
+            sig = (sig ^ UInt64(pixels_argb[i])) * FNV_PRIME
+        if sig == 0:
+            sig = UInt64(1)
+
+        var cached = self.proc_tex_cache.get(sig)
+        if cached:
+            var c_slot = cached.value()[0]
+            var c_gen = cached.value()[1]
+            if (
+                c_slot >= 0
+                and c_slot <= 254
+                and c_slot < len(self.gpu_slot[0].bindless_images)
+                and c_slot < len(self.gpu_slot[0].bindless_slot_generations)
+                and c_gen != 0
+                and self.gpu_slot[0].bindless_slot_generations[c_slot] == c_gen
+            ):
+                return c_slot
+
+        var slot: Int
+        if kind == 1:
+            var n_vecs = List[Vec3](capacity=n)
+            for i in range(n):
+                var p = pixels_argb[i]
+                var nx = (Float32((p >> 16) & 0xFF) / Float32(255.0)) * Float32(2.0) - Float32(1.0)
+                var ny = (Float32((p >> 8) & 0xFF) / Float32(255.0)) * Float32(2.0) - Float32(1.0)
+                var nz = (Float32(p & 0xFF) / Float32(255.0)) * Float32(2.0) - Float32(1.0)
+                n_vecs.append(Vec3(nx, ny, max(Float32(0.05), nz)).normalized())
+            slot = self.upload_bc5_normal_texture(n_vecs, w, h, generate_mips=generate_mips)
+        elif kind == 2:
+            slot = self.upload_bc7_texture(pixels_argb, w, h, srgb=False, generate_mips=generate_mips)
+        else:
+            slot = self.upload_bc7_texture(pixels_argb, w, h, srgb=eff_srgb, generate_mips=generate_mips)
+
+        if (
+            slot >= 0
+            and slot <= 254
+            and slot < len(self.gpu_slot[0].bindless_images)
+            and slot < len(self.gpu_slot[0].bindless_slot_generations)
+        ):
+            var slot_gen = self.gpu_slot[0].bindless_slot_generations[slot]
+            if slot_gen != 0:
+                self.proc_tex_cache[sig] = (slot, slot_gen)
+            return slot
+        return -1
+
+    def register_glass_material(mut self, mat: MaterialAsset, glass: AaaGlassParams) -> Int:
+        """Tier-safe refractive glass material registration. Preserves `mat` PBR fields and
+        bounded bindless slots while keeping glass surface overrides (`base_color`, `roughness`, `metallic`)."""
+        if self.uses_vulkan():
+            var gpu_id = self.gpu_slot[0].add_glass_material(glass)
+            if gpu_id < 0:
+                return -1
+            var upd = mat.to_aaa_material()
+            var glass_mat = self.gpu_slot[0].materials[gpu_id].copy()
+            upd.base_color = glass_mat.base_color
+            upd.roughness = glass_mat.roughness
+            upd.metallic = glass_mat.metallic
+            upd.specular_factor = glass_mat.specular_factor
+            upd.opacity = glass_mat.opacity
+            self.gpu_slot[0].queue_material_update(gpu_id, upd)
+            while len(self.materials) < gpu_id:
+                self.materials.append(MaterialAsset())
+            if gpu_id < len(self.materials):
+                self.materials[gpu_id] = mat.copy()
+            else:
+                self.materials.append(mat.copy())
+            return gpu_id
+        var id = len(self.materials)
+        self.materials.append(mat.copy())
+        self.cpu_material_glass[id] = glass.copy()
+        return id
+
+    def register_cel_material(mut self, mat: MaterialAsset, cel: AaaCelParams) -> Int:
+        """Tier-safe NPR/cel material registration, keeping `self.materials` 1:1 aligned with
+        `gpu_slot[0].materials` even when `add_cel_material` allocates an extra outline slot."""
+        if self.uses_vulkan():
+            var aaa = mat.to_aaa_material()
+            var gpu_id = self.gpu_slot[0].add_cel_material(aaa, cel)
+            if gpu_id < 0:
+                return -1
+            while len(self.materials) < gpu_id:
+                self.materials.append(MaterialAsset())
+            if gpu_id < len(self.materials):
+                self.materials[gpu_id] = mat.copy()
+            else:
+                self.materials.append(mat.copy())
+            while len(self.materials) < len(self.gpu_slot[0].materials):
+                self.materials.append(MaterialAsset())
+            return gpu_id
+        var id = len(self.materials)
+        self.materials.append(mat.copy())
+        self.cpu_material_cel[id] = cel.copy()
+        return id
+
+    def register_surface_shader_material_spirv(
+        mut self,
+        name: String,
+        spv: List[UInt32],
+        spv_rt: List[UInt32] = List[UInt32](),
+        asset: MaterialAsset = MaterialAsset(),
+    ) -> Tuple[Int, Int]:
+        """Registers a custom `SurfaceShader` SPIR-V pipeline and creates a material bound to it.
+        Returns `(mat_id, shader_id)` on both Vulkan and Tier-0 SIMD fallback."""
+        if self.uses_vulkan():
+            var eff_spv = spv_rt.copy() if (self.gpu_slot[0].vk.has_ray_query and len(spv_rt) > 0) else spv.copy()
+            if not validate_spirv_module(eff_spv).valid:
+                return (-1, -1)
+            var reg = self.gpu_slot[0].register_surface_shader_spirv(name, eff_spv, asset.to_aaa_material())
+            var mat_id = reg[0]
+            var sh_id = reg[1]
+            if mat_id < 0 or sh_id < 0:
+                return (-1, -1)
+            while len(self.materials) <= mat_id:
+                self.materials.append(MaterialAsset())
+            var a_copy = asset.copy()
+            a_copy.custom_shader_id = sh_id
+            self.materials[mat_id] = a_copy^
+            while len(self.cpu_surface_shaders) <= sh_id:
+                self.cpu_surface_shaders.append((String(), -1))
+            while len(self.cpu_surface_shader_spv) <= sh_id:
+                self.cpu_surface_shader_spv.append(List[UInt32]())
+            self.cpu_surface_shaders[sh_id] = (name, mat_id)
+            self.cpu_surface_shader_spv[sh_id] = eff_spv^
+            return (mat_id, sh_id)
+
+        if not validate_spirv_module(spv).valid:
+            return (-1, -1)
+        var sh_id = len(self.cpu_surface_shaders)
+        var mat_id = len(self.materials)
+        var a_copy = asset.copy()
+        a_copy.custom_shader_id = sh_id
+        self.materials.append(a_copy^)
+        self.cpu_surface_shaders.append((name, mat_id))
+        self.cpu_surface_shader_spv.append(spv.copy())
+        return (mat_id, sh_id)
+
+    def register_surface_shader(mut self, shader: SurfaceShader) -> Int:
+        var spv = shader.compile_spirv(enable_ray_query=False, use_tile_list=True)
+        var spv_rt = shader.compile_spirv(enable_ray_query=True, use_tile_list=True)
+        return self.register_surface_shader_material_spirv(shader.name, spv, spv_rt)[1]
+
+    def hotswap_surface_shader_spirv(
+        mut self,
+        shader_id: Int,
+        spv: List[UInt32],
+        spv_rt: List[UInt32] = List[UInt32](),
+    ) -> Bool:
+        if shader_id < 0:
+            return False
+        if self.uses_vulkan():
+            var eff_spv = spv_rt.copy() if (self.gpu_slot[0].vk.has_ray_query and len(spv_rt) > 0) else spv.copy()
+            if not self.gpu_slot[0].hotswap_surface_shader_spirv(shader_id, eff_spv):
+                return False
+            while len(self.cpu_surface_shader_spv) <= shader_id:
+                self.cpu_surface_shader_spv.append(List[UInt32]())
+            self.cpu_surface_shader_spv[shader_id] = eff_spv^
+            return True
+        if shader_id >= len(self.cpu_surface_shaders):
+            return False
+        if not validate_spirv_module(spv).valid:
+            return False
+        self.cpu_surface_shader_spv[shader_id] = spv.copy()
+        return True
+
+    def hotswap_surface_shader_spirv(
+        mut self,
+        name: String,
+        spv: List[UInt32],
+        spv_rt: List[UInt32] = List[UInt32](),
+    ) -> Bool:
+        if name.byte_length() == 0:
+            return False
+        var any_ok = False
+        for i in range(len(self.cpu_surface_shaders)):
+            if self.cpu_surface_shaders[i][0] == name:
+                if self.hotswap_surface_shader_spirv(i, spv, spv_rt):
+                    any_ok = True
+        if not any_ok and self.uses_vulkan():
+            var found_id = self.gpu_slot[0].surface_shader_name_to_id.get(name)
+            if found_id:
+                return self.hotswap_surface_shader_spirv(found_id.value(), spv, spv_rt)
+        return any_ok
+
+    def hotswap_surface_shader(mut self, shader_id: Int, shader: SurfaceShader) -> Bool:
+        if shader_id < 0:
+            return False
+        var spv = shader.compile_spirv(enable_ray_query=False, use_tile_list=True)
+        var spv_rt = shader.compile_spirv(enable_ray_query=True, use_tile_list=True)
+        return self.hotswap_surface_shader_spirv(shader_id, spv, spv_rt)
+
+    def hotswap_surface_shader(mut self, name: String, shader: SurfaceShader) -> Bool:
+        if name.byte_length() == 0:
+            return False
+        var spv = shader.compile_spirv(enable_ray_query=False, use_tile_list=True)
+        var spv_rt = shader.compile_spirv(enable_ray_query=True, use_tile_list=True)
+        return self.hotswap_surface_shader_spirv(name, spv, spv_rt)
+
+    def surface_shader_id_for_material(self, mat_id: Int) -> Int:
+        if mat_id < 0 or mat_id >= len(self.materials):
+            return -1
+        return self.materials[mat_id].custom_shader_id
+
+    def try_enable_headless_vulkan(
+        mut self, width: Int, height: Int, suppress_stdio: Bool = True
+    ) -> Bool:
+        """Lazily upgrades a Tier-0 `ScalableRenderer` (e.g. `--mcp-stdio`) to headless Tier-2 Vulkan
+        when a GPU driver is available, replaying queued materials/meshes/fonts while silencing fd 1/2
+        around Vulkan driver initialization."""
+        if self.uses_vulkan():
+            return True
+        if self.vulkan_probe_attempted:
+            return False
+        self.vulkan_probe_attempted = True
+        if env_flag("FLINT_FORCE_TIER0"):
+            return False
+
+        var target_w = max(64, min(2048, width))
+        var target_h = max(64, min(2048, height))
+
+        var saved_out: Int32 = -1
+        var saved_err: Int32 = -1
+        var devnull_fd: Int32 = -1
+        if suppress_stdio:
+            devnull_fd = Int32(open_path_fd("/dev/null", Int32(1)))
+            if devnull_fd >= 0:
+                saved_out = external_call["dup", Int32](Int32(1))
+                saved_err = external_call["dup", Int32](Int32(2))
+                if saved_out >= 0:
+                    _ = external_call["dup2", Int32](devnull_fd, Int32(1))
+                if saved_err >= 0:
+                    _ = external_call["dup2", Int32](devnull_fd, Int32(2))
+
+        var gpu = FlintAaaVulkanRenderer(
+            width=target_w,
+            height=target_h,
+            tsr_scale=Float32(1.0),
+            max_draws=65536,
+            max_instances=16384,
+            env_cube_dim=32,
+        )
+        var ok = gpu.active
+        if ok:
+            gpu.enable_vsm = True
+            gpu.enable_vsm_clipmap_cascades = True
+            gpu.vsm_scene_center = Vec3(0.0, 1.5, 2.0)
+            gpu.vsm_ortho_half_extent = Float32(24.0)
+            gpu.enable_rt_shadows = gpu.vk.has_ray_query
+            gpu.enable_rt_reflections = gpu.vk.has_ray_query
+            gpu.enable_rt_gi = gpu.vk.has_ray_query
+            gpu.gi_rays_per_pixel = 6
+            gpu.svgf_passes = 1
+            gpu.display_mode = AAA_DISPLAY_AGX_REC709
+            gpu.tsr_history_weight = Float32(0.0)
+
+            for mi in range(len(self.materials)):
+                _ = gpu.add_material_asset(self.materials[mi])
+            for g_item in self.cpu_material_glass.items():
+                var mid = g_item.key
+                if mid >= 0 and mid < len(gpu.materials):
+                    var g = g_item.value.copy()
+                    g.material_id = mid
+                    var upd = self.materials[mid].to_aaa_material()
+                    upd.base_color = Vec3(
+                        g.tint.x * g.opacity, g.tint.y * g.opacity, g.tint.z * g.opacity
+                    )
+                    upd.roughness = g.roughness
+                    upd.metallic = Float32(0.0)
+                    upd.opacity = max(Float32(0.25), min(Float32(1.0), g.opacity))
+                    gpu.queue_material_update(mid, upd)
+                    gpu.glass_materials.append(g^)
+            for c_item in self.cpu_material_cel.items():
+                var mid = c_item.key
+                if mid >= 0 and mid < len(gpu.materials):
+                    var c = c_item.value.copy()
+                    c.material_id = mid
+                    if c.outline_width_px > Float32(0.001):
+                        var out_id = gpu._alloc_or_reuse_outline_mat(c.outline_color)
+                        c.outline_material_id = (
+                            out_id if (out_id >= 0 and out_id < AAA_CEL_NO_OUTLINE_MAT) else AAA_CEL_NO_OUTLINE_MAT
+                        )
+                    else:
+                        c.outline_material_id = AAA_CEL_NO_OUTLINE_MAT
+                    gpu.cel_materials.append(c^)
+            while len(self.materials) < len(gpu.materials):
+                self.materials.append(MaterialAsset())
+            for sh_i in range(len(self.cpu_surface_shaders)):
+                var sh_name = self.cpu_surface_shaders[sh_i][0]
+                var sh_spv = self.cpu_surface_shader_spv[sh_i].copy()
+                var sh_pipe = gpu.vk.create_aaa_compute_pipeline(gpu.pipe_layout, sh_spv)
+                gpu.surface_shaders.append(AaaSurfaceShaderEntry(sh_name, sh_pipe, sh_spv^))
+                if sh_name.byte_length() > 0:
+                    gpu.surface_shader_name_to_id[sh_name] = sh_i
+
+            for ki in range(len(self.cpu_meshes)):
+                var mat_k = self.cpu_mesh_materials[ki] if ki < len(self.cpu_mesh_materials) else -1
+                _ = gpu.add_mesh(self.cpu_meshes[ki], mat_k, build_lods=False)
+            for vi in range(len(self.cpu_vat_clips)):
+                var vmat = self.cpu_vat_materials[vi] if vi < len(self.cpu_vat_materials) else 0
+                _ = gpu.register_vat_crowd_clip(self.cpu_vat_clips[vi], self.cpu_vat_meshes[vi], vmat)
+            for fi in range(len(self.cpu_ui_fonts)):
+                if self.cpu_ui_fonts[fi].valid:
+                    _ = gpu.upload_ui_font_atlas(self.cpu_ui_fonts[fi])
+
+            if self.water_enabled:
+                gpu.enable_water_plane = True
+                gpu.water_level_y = self.water_level_y
+                gpu.water_absorption_rgb = self.water_absorption_rgb
+                gpu.water_bounds_min_xz = self.water_bounds_min_xz
+                gpu.water_bounds_max_xz = self.water_bounds_max_xz
+                gpu.water_wave_scale = self.water_wave_scale
+                gpu.water_foam = self.water_foam
+                gpu.water_foam_band = Float32(0.48)
+                gpu.water_elliptical = False
+
+            self.tier = RENDER_TIER_2_AAA_VISBUFFER_RT
+            self.width = gpu.output_w
+            self.height = gpu.output_h
+            _ = self.surface.initialize_headless(self.width, self.height)
+            self.gpu_slot.append(gpu^)
+        else:
+            gpu.shutdown()
+
+        if suppress_stdio:
+            if saved_out >= 0:
+                _ = external_call["dup2", Int32](saved_out, Int32(1))
+                close_fd(Int(saved_out))
+            if saved_err >= 0:
+                _ = external_call["dup2", Int32](saved_err, Int32(2))
+                close_fd(Int(saved_err))
+            if devnull_fd >= 0:
+                close_fd(Int(devnull_fd))
+        return ok
+
+    def set_water_plane(
+        mut self,
+        enabled: Bool,
+        level_y: Float32,
+        absorption_rgb: Vec3,
+        min_xz: Tuple[Float32, Float32],
+        max_xz: Tuple[Float32, Float32],
+        wave_scale: Float32,
+        foam: Float32,
+    ):
+        """Configures the Tier-2 refractive water pass and Tier-0 SIMD fallback water plane."""
+        self.water_enabled = enabled
+        self.water_level_y = level_y
+        self.water_absorption_rgb = absorption_rgb
+        self.water_bounds_min_xz = min_xz
+        self.water_bounds_max_xz = max_xz
+        self.water_wave_scale = wave_scale
+        self.water_foam = foam
+        if self.uses_vulkan():
+            ref gpu = self.gpu_slot[0]
+            gpu.enable_water_plane = enabled
+            gpu.water_level_y = level_y
+            gpu.water_absorption_rgb = absorption_rgb
+            gpu.water_bounds_min_xz = min_xz
+            gpu.water_bounds_max_xz = max_xz
+            gpu.water_wave_scale = wave_scale
+            gpu.water_foam = foam
+            gpu.water_foam_band = Float32(0.48)
+            gpu.water_elliptical = False
+
+    def reset_sketch_resources(
+        mut self,
+        base_mesh_count: Int = 0,
+        base_material_count: Int = 0,
+        base_glass_count: Int = 0,
+        base_cel_count: Int = 0,
+        base_vfx_count: Int = 0,
+        base_bindless_min: Int = 1,
+    ):
+        """Resets sketch-owned CPU & GPU meshes, materials, bindless `< 255` textures, water, and particles."""
+        var m_cap = max(0, base_mesh_count)
+        while len(self.cpu_meshes) > m_cap:
+            _ = self.cpu_meshes.pop()
+        while len(self.cpu_mesh_materials) > m_cap:
+            _ = self.cpu_mesh_materials.pop()
+        var mat_cap = max(0, base_material_count)
+        while len(self.materials) > mat_cap:
+            _ = self.materials.pop()
+        if mat_cap == 0:
+            self.cpu_material_glass.clear()
+            self.cpu_material_cel.clear()
+            self.cpu_surface_shaders.clear()
+            self.cpu_surface_shader_spv.clear()
+        else:
+            var drop_g = List[Int]()
+            for g_it in self.cpu_material_glass.items():
+                if g_it.key >= mat_cap:
+                    drop_g.append(g_it.key)
+            for k in drop_g:
+                _ = self.cpu_material_glass.pop(k, AaaGlassParams(0))
+            var drop_c = List[Int]()
+            for c_it in self.cpu_material_cel.items():
+                if c_it.key >= mat_cap:
+                    drop_c.append(c_it.key)
+            for k in drop_c:
+                _ = self.cpu_material_cel.pop(k, AaaCelParams())
+            while len(self.cpu_surface_shaders) > 0:
+                var last_idx = len(self.cpu_surface_shaders) - 1
+                if self.cpu_surface_shaders[last_idx][1] >= mat_cap:
+                    _ = self.cpu_surface_shaders.pop()
+                    if last_idx < len(self.cpu_surface_shader_spv):
+                        _ = self.cpu_surface_shader_spv.pop()
+                else:
+                    break
+        self.proc_tex_cache.clear()
+        self.cpu_particles.particles.clear()
+        self.gpu_terrain_synced = False
+        self.set_water_plane(
+            False,
+            Float32(0.0),
+            Vec3(0.35, 0.08, 0.04),
+            (Float32(-200.0), Float32(-200.0)),
+            (Float32(200.0), Float32(200.0)),
+            Float32(1.0),
+            Float32(0.25),
+        )
+        if self.uses_vulkan():
+            self.gpu_slot[0].reset_for_sketch_reload(
+                base_mesh_count=base_mesh_count,
+                base_material_count=base_material_count,
+                base_glass_count=base_glass_count,
+                base_cel_count=base_cel_count,
+                base_vfx_count=base_vfx_count,
+                base_bindless_min=base_bindless_min,
+            )
+
+    @staticmethod
+    @always_inline
+    def _linear_to_argb_sky(c: Vec3) -> UInt32:
+        var rx = max(Float32(0.0), c.x) if isfinite(c.x) else Float32(0.0)
+        var ry = max(Float32(0.0), c.y) if isfinite(c.y) else Float32(0.0)
+        var rz = max(Float32(0.0), c.z) if isfinite(c.z) else Float32(0.0)
+        var tx = sqrt(rx / (Float32(1.0) + rx))
+        var ty = sqrt(ry / (Float32(1.0) + ry))
+        var tz = sqrt(rz / (Float32(1.0) + rz))
+        var r = min(255, max(0, Int(tx * Float32(255.0) + Float32(0.5))))
+        var g = min(255, max(0, Int(ty * Float32(255.0) + Float32(0.5))))
+        var b = min(255, max(0, Int(tz * Float32(255.0) + Float32(0.5))))
+        return pack_argb(r, g, b, 255)
+
+    def set_bruneton_atmosphere(
+        mut self,
+        params: BrunetonAtmosphereParams,
+        enable_aerial: Bool = True,
+    ):
+        """Updates Bruneton sky/IBL on Vulkan and computes matching Tier-0 sky gradient colors."""
+        if self.uses_vulkan():
+            _ = self.gpu_slot[0].set_bruneton_atmosphere(params, enable_aerial=enable_aerial)
+            self.sky_top_rgb = Self._linear_to_argb_sky(self.gpu_slot[0].sky_zenith_clear)
+            self.sky_bottom_rgb = Self._linear_to_argb_sky(self.gpu_slot[0].sky_horizon_clear)
+        else:
+            var luts = BrunetonSkyLuts(params)
+            self.sky_top_rgb = Self._linear_to_argb_sky(luts.sample_sky(Vec3(0.0, 1.0, 0.0)))
+            self.sky_bottom_rgb = Self._linear_to_argb_sky(
+                luts.sample_sky(Vec3(0.7071, 0.06, 0.7071).normalized())
+            )
 
     def update_material_asset_deferred(mut self, mat_id: Int, mat: MaterialAsset):
         """Updates CPU `materials[mat_id]` immediately and queues a non-stalling GPU SSBO upload."""
@@ -1247,7 +1863,7 @@ struct ScalableRenderer(Resource, Movable):
                     cur_px = ds[0].copy()
                     cw = ds[1]
                     ch = ds[2]
-                var alb_slot = self.gpu_slot[0].upload_bc7_texture(cur_px, cw, ch, srgb=True, generate_mips=True)
+                var alb_slot = self.upload_bc7_texture(cur_px, cw, ch, srgb=True, generate_mips=True)
                 if alb_slot >= 0:
                     ma.set_albedo_slot(alb_slot)
         if m.normal_orm_texture >= 0 and m.normal_orm_texture < n_tex:
@@ -1267,7 +1883,7 @@ struct ScalableRenderer(Resource, Movable):
                     var ny = (Float32((p >> 8) & 0xFF) / Float32(255.0)) * Float32(2.0) - Float32(1.0)
                     var nz = (Float32(p & 0xFF) / Float32(255.0)) * Float32(2.0) - Float32(1.0)
                     n_vecs.append(Vec3(nx, ny, max(Float32(0.05), nz)).normalized())
-                var nrm_slot = self.gpu_slot[0].upload_bc5_normal_texture(n_vecs, nw, nh, generate_mips=True)
+                var nrm_slot = self.upload_bc5_normal_texture(n_vecs, nw, nh, generate_mips=True)
                 if nrm_slot >= 0:
                     ma.set_normal_slot(nrm_slot)
         if m.orm_texture >= 0 and m.orm_texture < n_tex:
@@ -1334,7 +1950,7 @@ struct ScalableRenderer(Resource, Movable):
                         else:
                             use_ao = UInt32(255) if r_ao == 0 else r_ao
                         orm_px.append(UInt32(0xFF000000) | (use_ao << 16) | (p & 0x0000FFFF))
-                var orm_slot = self.gpu_slot[0].upload_bc7_texture(orm_px, ow, oh, srgb=False, generate_mips=True)
+                var orm_slot = self.upload_bc7_texture(orm_px, ow, oh, srgb=False, generate_mips=True)
                 if orm_slot >= 0:
                     ma.set_orm_slot(orm_slot)
         elif m.occlusion_texture >= 0 and m.occlusion_texture < n_tex:
@@ -1367,7 +1983,7 @@ struct ScalableRenderer(Resource, Movable):
                         )
                     )
                     orm_px.append(UInt32(0xFF000000) | (scaled_ao << 16) | (rough_u8 << 8) | metal_u8)
-                var orm_slot = self.gpu_slot[0].upload_bc7_texture(orm_px, ow, oh, srgb=False, generate_mips=True)
+                var orm_slot = self.upload_bc7_texture(orm_px, ow, oh, srgb=False, generate_mips=True)
                 if orm_slot >= 0:
                     ma.set_orm_slot(orm_slot)
         if m.emissive_texture >= 0 and m.emissive_texture < n_tex:
@@ -1381,7 +1997,7 @@ struct ScalableRenderer(Resource, Movable):
                     cur_ep = ds[0].copy()
                     ew = ds[1]
                     eh = ds[2]
-                var emi_slot = self.gpu_slot[0].upload_bc7_texture(cur_ep, ew, eh, srgb=True, generate_mips=True)
+                var emi_slot = self.upload_bc7_texture(cur_ep, ew, eh, srgb=True, generate_mips=True)
                 if emi_slot >= 0:
                     ma.set_emissive_slot(emi_slot)
         return ma^
@@ -1412,6 +2028,12 @@ struct ScalableRenderer(Resource, Movable):
                             ma.set_albedo_slot(gm.albedo_tex)
                             ma.set_normal_slot(gm.normal_tex)
                             ma.set_orm_slot(gm.orm_tex)
+                            ma.set_detail_normal_slot(gm.detail_normal_tex)
+                        if (
+                            model.meshes[mi].emissive_texture >= 0
+                            and model.meshes[mi].emissive_texture < len(out.emissive_bindless_slots)
+                        ):
+                            ma.set_emissive_slot(out.emissive_bindless_slots[model.meshes[mi].emissive_texture])
                         self.materials[mat_id] = ma^
             for mi in range(len(out.mesh_entries)):
                 var mesh_id = out.mesh_entries[mi].mesh_id
@@ -1613,10 +2235,13 @@ struct ScalableRenderer(Resource, Movable):
 
     def _material_color_argb(self, mat_id: Int) -> UInt32:
         if mat_id >= 0 and mat_id < len(self.materials):
-            var bc = self.materials[mat_id].base_color
-            var cx = Float32(0.0) if isnan(bc.x) else max(Float32(0.0), min(Float32(1.0), bc.x))
-            var cy = Float32(0.0) if isnan(bc.y) else max(Float32(0.0), min(Float32(1.0), bc.y))
-            var cz = Float32(0.0) if isnan(bc.z) else max(Float32(0.0), min(Float32(1.0), bc.z))
+            ref m = self.materials[mat_id]
+            var ex = Float32(0.0) if isnan(m.emissive.x) else max(Float32(0.0), m.emissive.x)
+            var ey = Float32(0.0) if isnan(m.emissive.y) else max(Float32(0.0), m.emissive.y)
+            var ez = Float32(0.0) if isnan(m.emissive.z) else max(Float32(0.0), m.emissive.z)
+            var cx = Float32(0.0) if isnan(m.base_color.x) else max(Float32(0.0), min(Float32(1.0), m.base_color.x + ex))
+            var cy = Float32(0.0) if isnan(m.base_color.y) else max(Float32(0.0), min(Float32(1.0), m.base_color.y + ey))
+            var cz = Float32(0.0) if isnan(m.base_color.z) else max(Float32(0.0), min(Float32(1.0), m.base_color.z + ez))
             var r = Int(sqrt(cx) * Float32(255.0) + Float32(0.5))
             var g = Int(sqrt(cy) * Float32(255.0) + Float32(0.5))
             var b = Int(sqrt(cz) * Float32(255.0) + Float32(0.5))
@@ -1637,8 +2262,47 @@ struct ScalableRenderer(Resource, Movable):
         var b = min(255, max(0, Int(Float32(col & 0xFF) * rz)))
         return pack_argb(r, g, b, Int((col >> 24) & 0xFF))
 
+    @staticmethod
+    @always_inline
+    def _apply_cluster_lights_tier0(
+        base_argb: UInt32,
+        centroid: Vec3,
+        normal: Vec3,
+        lights: List[AaaClusterLight],
+        exposure: Float32,
+    ) -> UInt32:
+        var lr = Float32(1.0)
+        var lg = Float32(1.0)
+        var lb = Float32(1.0)
+        var exp_s = max(Float32(0.05), min(Float32(4.0), exposure)) if isfinite(exposure) else Float32(1.0)
+        var n = normal.normalized() if normal.length_squared() > Float32(1e-8) else Vec3(0.0, 1.0, 0.0)
+        var n_lights = min(16, len(lights))
+        for li in range(n_lights):
+            ref l = lights[li]
+            var delta = l.position - centroid
+            var d2 = delta.length_squared()
+            var rad = max(Float32(0.1), l.radius)
+            if d2 > rad * rad * Float32(4.0):
+                continue
+            var dist = sqrt(max(Float32(1e-4), d2))
+            var dir = delta * (Float32(1.0) / dist)
+            var ndotl = max(Float32(0.15), abs(n.dot(dir)))
+            var atten = Float32(1.0) / (Float32(1.0) + d2 / (rad * rad))
+            if l.kind == AAA_LIGHT_SPOT:
+                var cos_a = (-dir).dot(l.axis_u.normalized())
+                var spot_w = max(Float32(0.0), min(Float32(1.0), (cos_a - l.param0) * max(Float32(0.01), l.param1)))
+                atten *= spot_w
+            var gain = ndotl * atten * exp_s * Float32(0.08)
+            lr += max(Float32(0.0), l.radiance.x) * gain
+            lg += max(Float32(0.0), l.radiance.y) * gain
+            lb += max(Float32(0.0), l.radiance.z) * gain
+        var cr = min(255, max(0, Int(Float32((base_argb >> 16) & 0xFF) * min(Float32(3.5), lr))))
+        var cg = min(255, max(0, Int(Float32((base_argb >> 8) & 0xFF) * min(Float32(3.5), lg))))
+        var cb = min(255, max(0, Int(Float32(base_argb & 0xFF) * min(Float32(3.5), lb))))
+        return pack_argb(cr, cg, cb, Int((base_argb >> 24) & 0xFF))
+
     def _render_tier0_simd(mut self, world: RenderWorld, ui: UiDrawList) -> Bool:
-        self.cpu_canvas.clear(0x101828, 0x1E2D46)
+        self.cpu_canvas.clear(self.sky_top_rgb, self.sky_bottom_rgb)
         var cam = Camera3D(
             screen_w=self.width,
             screen_h=self.height,
@@ -1649,6 +2313,7 @@ struct ScalableRenderer(Resource, Movable):
         cam.near_z = max(Float32(0.05), world.camera.near_z)
         cam.up = world.camera.up
         cam.update_basis()
+        var has_clights = len(world.cluster_lights) > 0
 
         for i in range(len(world.instances)):
             ref inst = world.instances[i]
@@ -1674,7 +2339,14 @@ struct ScalableRenderer(Resource, Movable):
                 var p2 = inst.world_mat.transform_point(
                     Vec3(m.positions[i2 * 3 + 0], m.positions[i2 * 3 + 1], m.positions[i2 * 3 + 2])
                 )
-                self.cpu_canvas.draw_tri_3d_lit(cam, p0, p1, p2, col, world.sun_dir)
+                var tri_col = col
+                if has_clights:
+                    var cen = (p0 + p1 + p2) * Float32(1.0 / 3.0)
+                    var fnrm = (p1 - p0).cross(p2 - p0)
+                    tri_col = Self._apply_cluster_lights_tier0(
+                        col, cen, fnrm, world.cluster_lights, world.camera.exposure
+                    )
+                self.cpu_canvas.draw_tri_3d_lit(cam, p0, p1, p2, tri_col, world.sun_dir)
 
         for v_i in range(len(world.vat_instances)):
             ref vi = world.vat_instances[v_i]
@@ -1731,6 +2403,115 @@ struct ScalableRenderer(Resource, Movable):
                     var p11 = Vec3(x1, y00, z1)
                     self.cpu_canvas.draw_tri_3d_lit(cam, p00, p01, p11, col, world.sun_dir)
                     self.cpu_canvas.draw_tri_3d_lit(cam, p00, p11, p10, col, world.sun_dir)
+
+        if self.water_enabled:
+            var min_x = max(
+                min(self.water_bounds_min_xz[0], self.water_bounds_max_xz[0]),
+                world.camera.eye.x - Float32(80.0),
+            )
+            var max_x = min(
+                max(self.water_bounds_min_xz[0], self.water_bounds_max_xz[0]),
+                world.camera.eye.x + Float32(80.0),
+            )
+            var min_z = max(
+                min(self.water_bounds_min_xz[1], self.water_bounds_max_xz[1]),
+                world.camera.eye.z - Float32(80.0),
+            )
+            var max_z = min(
+                max(self.water_bounds_min_xz[1], self.water_bounds_max_xz[1]),
+                world.camera.eye.z + Float32(80.0),
+            )
+            if max_x > min_x and max_z > min_z:
+                var ar = max(Float32(0.0), self.water_absorption_rgb.x) if isfinite(self.water_absorption_rgb.x) else Float32(0.32)
+                var ag = max(Float32(0.0), self.water_absorption_rgb.y) if isfinite(self.water_absorption_rgb.y) else Float32(0.075)
+                var ab = max(Float32(0.0), self.water_absorption_rgb.z) if isfinite(self.water_absorption_rgb.z) else Float32(0.035)
+                var tr = exp(-ar * Float32(2.5))
+                var tg = exp(-ag * Float32(2.5))
+                var tb = exp(-ab * Float32(2.5))
+
+                var top_r = Float32((self.sky_top_rgb >> 16) & 0xFF) * Float32(1.0 / 255.0)
+                var top_g = Float32((self.sky_top_rgb >> 8) & 0xFF) * Float32(1.0 / 255.0)
+                var top_b = Float32(self.sky_top_rgb & 0xFF) * Float32(1.0 / 255.0)
+                var bot_r = Float32((self.sky_bottom_rgb >> 16) & 0xFF) * Float32(1.0 / 255.0)
+                var bot_g = Float32((self.sky_bottom_rgb >> 8) & 0xFF) * Float32(1.0 / 255.0)
+                var bot_b = Float32(self.sky_bottom_rgb & 0xFF) * Float32(1.0 / 255.0)
+                var sky_r = top_r * top_r * Float32(0.35) + bot_r * bot_r * Float32(0.65)
+                var sky_g = top_g * top_g * Float32(0.35) + bot_g * bot_g * Float32(0.65)
+                var sky_b = top_b * top_b * Float32(0.35) + bot_b * bot_b * Float32(0.65)
+                var sky_lum = sky_r * Float32(0.2126) + sky_g * Float32(0.7152) + sky_b * Float32(0.0722)
+
+                var ibl = max(Float32(0.05), min(Float32(2.5), world.ibl_intensity)) if isfinite(world.ibl_intensity) else Float32(1.0)
+                var exp_s = max(Float32(0.05), min(Float32(3.0), world.camera.exposure)) if isfinite(world.camera.exposure) else Float32(1.0)
+                var sun_rx = max(Float32(0.02), min(Float32(4.0), world.sun_radiance.x * Float32(1.0 / 3.2))) if isfinite(world.sun_radiance.x) else Float32(1.0)
+                var sun_ry = max(Float32(0.02), min(Float32(4.0), world.sun_radiance.y * Float32(1.0 / 3.0))) if isfinite(world.sun_radiance.y) else Float32(1.0)
+                var sun_rz = max(Float32(0.02), min(Float32(4.0), world.sun_radiance.z * Float32(1.0 / 2.75))) if isfinite(world.sun_radiance.z) else Float32(1.0)
+
+                var sun_gate = Float32(0.06) + Float32(0.55) * min(Float32(1.0), sky_lum * Float32(3.0))
+                var sky_amb = sky_lum * ibl
+                var wr = (sky_r * ibl * Float32(0.52) + tr * (sky_amb + sun_rx * sun_gate) * Float32(0.28)) * exp_s
+                var wg = (sky_g * ibl * Float32(0.52) + tg * (sky_amb + sun_ry * sun_gate) * Float32(0.28)) * exp_s
+                var wb = (sky_b * ibl * Float32(0.52) + tb * (sky_amb + sun_rz * sun_gate) * Float32(0.28)) * exp_s
+                wr = min(Float32(0.95), max(Float32(0.008), wr / (Float32(1.0) + Float32(0.25) * wr)))
+                wg = min(Float32(0.95), max(Float32(0.008), wg / (Float32(1.0) + Float32(0.25) * wg)))
+                wb = min(Float32(0.95), max(Float32(0.008), wb / (Float32(1.0) + Float32(0.25) * wb)))
+                var water_col = pack_argb(
+                    Int(sqrt(wr) * Float32(255.0) + Float32(0.5)),
+                    Int(sqrt(wg) * Float32(255.0) + Float32(0.5)),
+                    Int(sqrt(wb) * Float32(255.0) + Float32(0.5)),
+                    255,
+                )
+
+                comptime WATER_SUBDIV: Int = 16
+                var dx = (max_x - min_x) / Float32(WATER_SUBDIV)
+                var dz = (max_z - min_z) / Float32(WATER_SUBDIV)
+                var wy = self.water_level_y
+                var clip_z = cam.near_z + Float32(0.02)
+                for gz in range(WATER_SUBDIV):
+                    var z0 = min_z + Float32(gz) * dz
+                    var z1 = z0 + dz
+                    for gx in range(WATER_SUBDIV):
+                        var x0 = min_x + Float32(gx) * dx
+                        var x1 = x0 + dx
+                        var quad = [
+                            Vec3(x0, wy, z0),
+                            Vec3(x0, wy, z1),
+                            Vec3(x1, wy, z1),
+                            Vec3(x1, wy, z0),
+                        ]
+                        var dists = [
+                            (quad[0] - cam.eye).dot(cam.basis_f) - clip_z,
+                            (quad[1] - cam.eye).dot(cam.basis_f) - clip_z,
+                            (quad[2] - cam.eye).dot(cam.basis_f) - clip_z,
+                            (quad[3] - cam.eye).dot(cam.basis_f) - clip_z,
+                        ]
+                        if dists[0] >= Float32(0.0) and dists[1] >= Float32(0.0) and dists[2] >= Float32(0.0) and dists[3] >= Float32(0.0):
+                            self.cpu_canvas.draw_tri_3d_lit(cam, quad[0], quad[1], quad[2], water_col, world.sun_dir)
+                            self.cpu_canvas.draw_tri_3d_lit(cam, quad[0], quad[2], quad[3], water_col, world.sun_dir)
+                            continue
+                        if dists[0] < Float32(0.0) and dists[1] < Float32(0.0) and dists[2] < Float32(0.0) and dists[3] < Float32(0.0):
+                            continue
+                        var clipped = List[Vec3]()
+                        for qi in range(4):
+                            var qj = (qi + 1) & 3
+                            var dp = dists[qi]
+                            var dc = dists[qj]
+                            var vp = quad[qi]
+                            var vc = quad[qj]
+                            var denom = dp - dc
+                            if dc >= Float32(0.0):
+                                if dp < Float32(0.0) and abs(denom) > Float32(1e-8):
+                                    var t = max(Float32(0.0), min(Float32(1.0), dp / denom))
+                                    clipped.append(vp + (vc - vp) * t)
+                                clipped.append(vc)
+                            elif dp >= Float32(0.0) and abs(denom) > Float32(1e-8):
+                                var t = max(Float32(0.0), min(Float32(1.0), dp / denom))
+                                clipped.append(vp + (vc - vp) * t)
+                        var n_clip = len(clipped)
+                        if n_clip >= 3:
+                            for ti in range(1, n_clip - 1):
+                                self.cpu_canvas.draw_tri_3d_lit(
+                                    cam, clipped[0], clipped[ti], clipped[ti + 1], water_col, world.sun_dir
+                                )
 
         var particle_light = max(Float32(0.1), world.ibl_intensity*0.4 + max(Float32(0), world.sun_dir.y)*0.6)
         self.cpu_particles.render(self.cpu_canvas, cam, world.particle_emitters, world.delta_time, particle_light)
@@ -1855,6 +2636,11 @@ struct ScalableRenderer(Resource, Movable):
         gpu.ui_time_sec = self.ui_time_sec
         gpu.ui_dpi_scale = self.ui_dpi_scale
         gpu.ui_global_flags = self.ui_global_flags
+        if world.scene_time_sec >= Float32(0.0):
+            gpu.external_scene_time_sec = world.scene_time_sec
+            gpu.scene_time_sec = world.scene_time_sec
+        else:
+            gpu.external_scene_time_sec = Float32(-1.0)
 
         gpu.begin_frame(
             cam_pos=world.camera.eye,

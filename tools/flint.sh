@@ -389,6 +389,13 @@ cmd_build() {
             build_labels+=("examples/studio/main.mojo -> build/flint-studio")
         fi
     fi
+    if [[ "$target" == "all" || "$target" == "sketch_host" || "$target" == "sketch-host" ]]; then
+        if [[ -f "${ROOT}/examples/sketch_host/main.mojo" ]]; then
+            build_srcs+=("${ROOT}/examples/sketch_host/main.mojo")
+            build_outs+=("${ROOT}/build/flint-sketch-host")
+            build_labels+=("examples/sketch_host/main.mojo -> build/flint-sketch-host")
+        fi
+    fi
     if [[ "$target" == "all" || "$target" == "cycles" ]]; then
         build_srcs+=("${ROOT}/examples/cycles/main.mojo" "${ROOT}/tests/test_cycles.mojo")
         build_outs+=("${ROOT}/build/flint-cycles" "${ROOT}/build/flint-cycles-test")
@@ -408,6 +415,55 @@ cmd_build() {
         build_srcs+=("${ROOT}/examples/pack_cli/main.mojo")
         build_outs+=("${ROOT}/build/flint-pack")
         build_labels+=("examples/pack_cli/main.mojo -> build/flint-pack")
+    fi
+    if [[ "$target" == "all" || "$target" == "sketch_01" || "$target" == "sketches" ]]; then
+        if [[ -f "${ROOT}/examples/sketches/01_hello_stage.mojo" ]]; then
+            build_srcs+=("${ROOT}/examples/sketches/01_hello_stage.mojo")
+            build_outs+=("${ROOT}/build/flint-sketch-01")
+            build_labels+=("examples/sketches/01_hello_stage.mojo -> build/flint-sketch-01")
+        fi
+    fi
+    if [[ "$target" == "all" || "$target" == "sketch_02" || "$target" == "sketches" ]]; then
+        if [[ -f "${ROOT}/examples/sketches/02_landscape_arch.mojo" ]]; then
+            build_srcs+=("${ROOT}/examples/sketches/02_landscape_arch.mojo")
+            build_outs+=("${ROOT}/build/flint-sketch-02")
+            build_labels+=("examples/sketches/02_landscape_arch.mojo -> build/flint-sketch-02")
+        fi
+    fi
+    if [[ "$target" == "all" || "$target" == "sketch_03" || "$target" == "sketches" ]]; then
+        if [[ -f "${ROOT}/examples/sketches/03_procedural_materials.mojo" ]]; then
+            build_srcs+=("${ROOT}/examples/sketches/03_procedural_materials.mojo")
+            build_outs+=("${ROOT}/build/flint-sketch-03")
+            build_labels+=("examples/sketches/03_procedural_materials.mojo -> build/flint-sketch-03")
+        fi
+    fi
+    if [[ "$target" == "all" || "$target" == "sketch_04" || "$target" == "sketches" ]]; then
+        if [[ -f "${ROOT}/examples/sketches/04_neon_rain_alley.mojo" ]]; then
+            build_srcs+=("${ROOT}/examples/sketches/04_neon_rain_alley.mojo")
+            build_outs+=("${ROOT}/build/flint-sketch-04")
+            build_labels+=("examples/sketches/04_neon_rain_alley.mojo -> build/flint-sketch-04")
+        fi
+    fi
+    if [[ "$target" == "all" || "$target" == "sketch_05" || "$target" == "sketches" ]]; then
+        if [[ -f "${ROOT}/examples/sketches/05_crystal_cavern.mojo" ]]; then
+            build_srcs+=("${ROOT}/examples/sketches/05_crystal_cavern.mojo")
+            build_outs+=("${ROOT}/build/flint-sketch-05")
+            build_labels+=("examples/sketches/05_crystal_cavern.mojo -> build/flint-sketch-05")
+        fi
+    fi
+    if [[ "$target" == "all" || "$target" == "sketch_06" || "$target" == "sketches" ]]; then
+        if [[ -f "${ROOT}/examples/sketches/06_toon_island_diorama.mojo" ]]; then
+            build_srcs+=("${ROOT}/examples/sketches/06_toon_island_diorama.mojo")
+            build_outs+=("${ROOT}/build/flint-sketch-06")
+            build_labels+=("examples/sketches/06_toon_island_diorama.mojo -> build/flint-sketch-06")
+        fi
+    fi
+    if [[ "$target" == "all" || "$target" == "sketch_07" || "$target" == "sketches" ]]; then
+        if [[ -f "${ROOT}/examples/sketches/07_surface_shader_gallery.mojo" ]]; then
+            build_srcs+=("${ROOT}/examples/sketches/07_surface_shader_gallery.mojo")
+            build_outs+=("${ROOT}/build/flint-sketch-07")
+            build_labels+=("examples/sketches/07_surface_shader_gallery.mojo -> build/flint-sketch-07")
+        fi
     fi
     if [[ "$target" == "all" || "$target" == "test" || "$target" == "unit" ]]; then
         build_srcs+=("${ROOT}/tests/test_flint.mojo" "${ROOT}/tests/test_embedded_ide.mojo" "${ROOT}/tests/test_hygiene_and_cooker.mojo")
@@ -518,7 +574,7 @@ cmd_pack() {
 
 # Studio editor-model suites. They each import the whole Studio app, so they build at -O1
 # (an -O3 build of each takes 4-8 min); `FLINT_STUDIO_TEST_OPT=-O3` restores full optimisation.
-STUDIO_TEST_SUITES=(test_studio_phase0 test_studio_viewport test_studio_identity test_studio_sessions test_studio_core_bugs test_studio_redesign_ui test_studio_agent_theatre test_studio_review_fixes test_studio_scene_integrity test_studio_palette_ux test_studio_hierarchy_cache test_debug_line_handedness)
+STUDIO_TEST_SUITES=(test_studio_phase0 test_studio_viewport test_studio_identity test_studio_sessions test_studio_core_bugs test_studio_redesign_ui test_studio_agent_theatre test_studio_review_fixes test_studio_scene_integrity test_studio_palette_ux test_studio_hierarchy_cache test_debug_line_handedness test_studio_art_mcp)
 
 # Parallel Studio suite builds: FLINT_STUDIO_TEST_JOBS, else one job per ~8 GB of available
 # memory (each compile of the whole editor peaks at a few GB), capped at 4.
@@ -1330,6 +1386,27 @@ cmd_gate() {
     rm -f "${ROOT}/build/shots/emberwell.png"
     "${ROOT}/build/flint-emberwell" --headless-smoke --out "${ROOT}/build/shots/emberwell.png"
     [[ -s "${ROOT}/build/shots/emberwell.png" ]] || { echo "[Flint Gate] ERROR: emberwell did not write non-empty build/shots/emberwell.png" >&2; return 1; }
+    rm -f "${ROOT}/build/shots/p1_hello_stage.png"
+    "${ROOT}/build/flint-sketch-01" --shots --out "${ROOT}/build/shots/p1_hello_stage.png"
+    [[ -s "${ROOT}/build/shots/p1_hello_stage.png" ]] || { echo "[Flint Gate] ERROR: 01_hello_stage did not write non-empty build/shots/p1_hello_stage.png" >&2; return 1; }
+    rm -f "${ROOT}/build/shots/p2_landscape_arch.png"
+    "${ROOT}/build/flint-sketch-02" --shots --out "${ROOT}/build/shots/p2_landscape_arch.png"
+    [[ -s "${ROOT}/build/shots/p2_landscape_arch.png" ]] || { echo "[Flint Gate] ERROR: 02_landscape_arch did not write non-empty build/shots/p2_landscape_arch.png" >&2; return 1; }
+    rm -f "${ROOT}/build/shots/p3_procedural_materials.png"
+    "${ROOT}/build/flint-sketch-03" --shots --out "${ROOT}/build/shots/p3_procedural_materials.png"
+    [[ -s "${ROOT}/build/shots/p3_procedural_materials.png" ]] || { echo "[Flint Gate] ERROR: 03_procedural_materials did not write non-empty build/shots/p3_procedural_materials.png" >&2; return 1; }
+    rm -f "${ROOT}/build/shots/p5_04_neon_rain_alley.png"
+    "${ROOT}/build/flint-sketch-04" --shots --out "${ROOT}/build/shots/p5_04_neon_rain_alley.png"
+    [[ -s "${ROOT}/build/shots/p5_04_neon_rain_alley.png" ]] || { echo "[Flint Gate] ERROR: 04_neon_rain_alley did not write non-empty build/shots/p5_04_neon_rain_alley.png" >&2; return 1; }
+    rm -f "${ROOT}/build/shots/p5_05_crystal_cavern.png"
+    "${ROOT}/build/flint-sketch-05" --shots --out "${ROOT}/build/shots/p5_05_crystal_cavern.png"
+    [[ -s "${ROOT}/build/shots/p5_05_crystal_cavern.png" ]] || { echo "[Flint Gate] ERROR: 05_crystal_cavern did not write non-empty build/shots/p5_05_crystal_cavern.png" >&2; return 1; }
+    rm -f "${ROOT}/build/shots/p5_06_toon_island_diorama.png"
+    "${ROOT}/build/flint-sketch-06" --shots --out "${ROOT}/build/shots/p5_06_toon_island_diorama.png"
+    [[ -s "${ROOT}/build/shots/p5_06_toon_island_diorama.png" ]] || { echo "[Flint Gate] ERROR: 06_toon_island_diorama did not write non-empty build/shots/p5_06_toon_island_diorama.png" >&2; return 1; }
+    rm -f "${ROOT}/build/shots/p5_07_surface_shader_gallery.png"
+    "${ROOT}/build/flint-sketch-07" --shots --out "${ROOT}/build/shots/p5_07_surface_shader_gallery.png"
+    [[ -s "${ROOT}/build/shots/p5_07_surface_shader_gallery.png" ]] || { echo "[Flint Gate] ERROR: 07_surface_shader_gallery did not write non-empty build/shots/p5_07_surface_shader_gallery.png" >&2; return 1; }
     "${ROOT}/build/flint-e2e"
     "${ROOT}/build/flint-cycles-test"
     run_v5_suites
@@ -3082,12 +3159,345 @@ cmd_gameplay_so() {
     echo "[Flint] Gameplay plugin built: ${out_so}"
 }
 
+_flint_sketch_generate_wrapper() {
+    local art_src="$1"
+    local wrap_dst="$2"
+    python3 -B - "$art_src" "$wrap_dst" <<'PY'
+import re
+import sys
+
+src_path, dst_path = sys.argv[1], sys.argv[2]
+with open(src_path, "r", encoding="utf-8") as f:
+    src = f.read()
+
+lines = src.splitlines(keepends=True)
+rewritten = []
+pat_imp = re.compile(r"^(\s*from\s+)flint\.sketch(?:\.(?:stage|scatter))?(\s+import\b)")
+for ln in lines:
+    rewritten.append(pat_imp.sub(r"\1flint.sketch.guest\2", ln))
+body = "".join(rewritten)
+
+is_raw_plugin = bool(re.search(r"^def\s+flint_plugin_api_version\s*\(", body, re.MULTILINE))
+if not is_raw_plugin:
+    def _sig_raises(text: str, fn_name: str) -> tuple[bool, bool]:
+        m = re.search(rf"^def\s+{fn_name}\s*\(", text, re.MULTILINE)
+        if not m:
+            return (False, False)
+        pos = m.end()
+        depth = 1
+        n = len(text)
+        while pos < n and depth > 0:
+            ch = text[pos]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            pos += 1
+        colon = text.find(":", pos)
+        sig_tail = text[pos:colon] if colon != -1 else text[pos:pos + 80]
+        return (True, bool(re.search(r"\braises\b", sig_tail)))
+
+    has_main, main_raises = _sig_raises(body, "main")
+    has_build, build_raises = _sig_raises(body, "sketch_build")
+    if has_main:
+        body = re.sub(r"^def\s+main\s*\(", "def _flint_user_sketch_main(", body, count=1, flags=re.MULTILINE)
+
+    footer_lines = [
+        "\n\nfrom flint.sketch.guest import (\n",
+        "    Stage3D as _FlintGuestStage3D,\n",
+        "    _GUEST_PLUGIN_API_VERSION,\n",
+        "    _guest_bind_host,\n",
+        "    _guest_step_host,\n",
+        "    _guest_unload_host,\n",
+        ")\n\n",
+        '@export("flint_plugin_api_version")\n',
+        'def flint_plugin_api_version() abi("C") -> UInt32:\n',
+        "    return _GUEST_PLUGIN_API_VERSION\n\n",
+        '@export("flint_plugin_on_load")\n',
+        'def flint_plugin_on_load(api_ptr: Int, _world_ptr: Int, res_ptr: Int, is_reload: Int32) abi("C") -> Int32:\n',
+        "    if not _guest_bind_host(api_ptr, res_ptr, is_reload):\n",
+        "        return Int32(-2)\n",
+    ]
+    if has_main:
+        if main_raises:
+            footer_lines += [
+                "    try:\n",
+                "        _flint_user_sketch_main()\n",
+                "    except _err:\n",
+                '        print("[Flint Sketch] ERROR:", _err)\n',
+                "        return Int32(-1)\n",
+            ]
+        else:
+            footer_lines += ["    _flint_user_sketch_main()\n"]
+    elif has_build:
+        footer_lines += ["    var _flint_s = _FlintGuestStage3D()\n"]
+        if build_raises:
+            footer_lines += [
+                "    try:\n",
+                "        sketch_build(_flint_s)\n",
+                "    except _err:\n",
+                '        print("[Flint Sketch] ERROR:", _err)\n',
+                "        return Int32(-1)\n",
+            ]
+        else:
+            footer_lines += ["    sketch_build(_flint_s)\n"]
+        footer_lines += ["    _flint_s.run()\n"]
+    else:
+        footer_lines += [
+            '    print("[Flint Sketch] ERROR: sketch must define def main() or def sketch_build(mut stage: Stage3D).")\n',
+            "    return Int32(-1)\n",
+        ]
+    footer_lines += [
+        "    return Int32(0)\n\n",
+        '@export("flint_plugin_on_step")\n',
+        'def flint_plugin_on_step(api_ptr: Int, _world_ptr: Int, res_ptr: Int, dt: Float32) abi("C") -> Int32:\n',
+        "    return _guest_step_host(api_ptr, res_ptr, dt)\n\n",
+        '@export("flint_plugin_on_unload")\n',
+        'def flint_plugin_on_unload(_api_ptr: Int, _world_ptr: Int, _res_ptr: Int, _is_reload: Int32) abi("C") -> None:\n',
+        "    _guest_unload_host()\n",
+    ]
+    body = body + "".join(footer_lines)
+
+with open(dst_path, "w", encoding="utf-8") as f:
+    f.write(body)
+PY
+}
+
+_flint_sketch_file_sig() {
+    python3 -B - "$1" <<'PY' 2>/dev/null || echo "missing"
+import hashlib, os, sys
+p = sys.argv[1]
+try:
+    st = os.stat(p)
+    with open(p, "rb") as f:
+        h = hashlib.sha256(f.read()).hexdigest()[:16]
+    print(f"{st.st_size}:{st.st_mtime_ns}:{h}")
+except OSError:
+    print("missing")
+PY
+}
+
+cmd_sketch() {
+    local art_arg=""
+    local opt="-O0"
+    local shots_mode=0
+    local headless_smoke=0
+    local headless_arg=0
+    local out_arg=""
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -h|--help)
+                echo "Flint Sketch Live Hot-Reload & Capture CLI"
+                echo "  bash tools/flint.sh sketch <art.mojo> [options]"
+                echo ""
+                echo "Options:"
+                echo "  --shots              Render headless PNG screenshot and exit"
+                echo "  --headless-smoke     Render smoke PNG screenshot and exit"
+                echo "  --out <path.png>     Output path for --shots / --headless-smoke"
+                echo "  --headless           Run persistent watch/hot-reload loop without a window"
+                echo "  --fast               Compile guest .so at -O0 for sub-second reload (default)"
+                echo "  --release            Compile guest .so at -O3"
+                echo "  -h, --help           Show this help message"
+                return 0
+                ;;
+            --shots)
+                shots_mode=1
+                shift
+                ;;
+            --headless-smoke)
+                headless_smoke=1
+                shift
+                ;;
+            --headless)
+                headless_arg=1
+                shift
+                ;;
+            --fast)
+                opt="-O0"
+                shift
+                ;;
+            --release)
+                opt="-O3"
+                shift
+                ;;
+            --out)
+                if [[ $# -lt 2 || -z "${2:-}" ]]; then
+                    echo "[Flint Sketch] ERROR: --out requires a file path." >&2
+                    return 1
+                fi
+                out_arg="$2"
+                shift 2
+                ;;
+            --out=*)
+                out_arg="${1#--out=}"
+                if [[ -z "$out_arg" ]]; then
+                    echo "[Flint Sketch] ERROR: --out requires a non-empty file path." >&2
+                    return 1
+                fi
+                shift
+                ;;
+            -*)
+                echo "[Flint Sketch] ERROR: Unknown option: $1" >&2
+                return 1
+                ;;
+            *)
+                if [[ -z "$art_arg" ]]; then
+                    art_arg="$1"
+                else
+                    echo "[Flint Sketch] ERROR: Unexpected argument: $1" >&2
+                    return 1
+                fi
+                shift
+                ;;
+        esac
+    done
+
+    if [[ -z "$art_arg" ]]; then
+        echo "[Flint Sketch] ERROR: Missing <art.mojo> path. Run 'bash tools/flint.sh sketch --help' for options." >&2
+        return 1
+    fi
+
+    local art_abs=""
+    if [[ "$art_arg" == /* ]]; then
+        art_abs="$art_arg"
+    else
+        art_abs="${CALLER_PWD}/${art_arg}"
+    fi
+    if [[ ! -f "$art_abs" ]]; then
+        echo "[Flint Sketch] ERROR: Sketch file not found: ${art_abs}" >&2
+        return 1
+    fi
+
+    local out_abs=""
+    if [[ -n "$out_arg" ]]; then
+        if [[ "$out_arg" == /* ]]; then
+            out_abs="$out_arg"
+        else
+            out_abs="${CALLER_PWD}/${out_arg}"
+        fi
+    fi
+
+    resolve_mojo
+    write_build_stamp "$MOJO_BIN"
+    compile_mojo "${ROOT}/examples/sketch_host/main.mojo" "${ROOT}/build/flint-sketch-host" "-O3" ""
+
+    local host_bin="${ROOT}/build/flint-sketch-host"
+    local art_dir stem
+    art_dir="$(dirname "$art_abs")"
+    stem="$(basename "$art_abs" .mojo)"
+    mkdir -p "${ROOT}/build/sketch"
+    local so_path="${ROOT}/build/sketch/${stem}_$$.so"
+    local wrap_dir
+    wrap_dir="$(mktemp -d "${TMPDIR:-/tmp}/flint-sketch-wrap.XXXXXX")"
+    local wrap_src="${wrap_dir}/${stem}_guest.mojo"
+
+    local fp_args=()
+    if [[ "${FLINT_DETERMINISTIC_FP:-1}" != "0" ]]; then
+        fp_args=("--fp-mode" "contract=off")
+    fi
+    local werror_args=()
+    if [[ "${FLINT_WERROR:-1}" != "0" ]]; then
+        werror_args=("--Werror")
+    fi
+    local debug_args=()
+    [[ "${FLINT_PACKAGE_LINE_TABLES:-0}" != 1 ]] || debug_args=(-g1)
+
+    _compile_sketch_guest() {
+        local next_so="${so_path}.next.so"
+        rm -f "$next_so"
+        if ! _flint_sketch_generate_wrapper "$art_abs" "$wrap_src"; then
+            rm -f "$next_so"
+            return 1
+        fi
+        if ! "$MOJO_BIN" build "$wrap_src" "${debug_args[@]}" --emit shared-lib -o "$next_so" \
+            -I "${ROOT}/src" -I "$art_dir" "$opt" "${fp_args[@]}" "${werror_args[@]}"; then
+            rm -f "$next_so"
+            return 1
+        fi
+        chmod 0755 "$next_so"
+        mv -f "$next_so" "$so_path"
+        return 0
+    }
+
+    local last_sig=""
+    last_sig="$(_flint_sketch_file_sig "$art_abs")"
+    echo "[Flint Sketch] Building ${art_abs} -> ${so_path#${ROOT}/} (${opt}) ..."
+    if ! _compile_sketch_guest; then
+        rm -rf "$wrap_dir"
+        echo "[Flint Sketch] ERROR: Initial sketch compile failed." >&2
+        return 1
+    fi
+
+    if [[ "$shots_mode" -eq 1 || "$headless_smoke" -eq 1 ]]; then
+        local host_args=("$so_path")
+        [[ "$shots_mode" -eq 1 ]] && host_args+=("--shots")
+        [[ "$headless_smoke" -eq 1 ]] && host_args+=("--headless-smoke")
+        [[ -n "$out_abs" ]] && host_args+=("--out" "$out_abs")
+        [[ "$headless_arg" -eq 1 ]] && host_args+=("--headless")
+        local rc=0
+        (cd "$CALLER_PWD" && "$host_bin" "${host_args[@]}") || rc=$?
+        rm -rf "$wrap_dir"
+        return "$rc"
+    fi
+
+    local host_args=("$so_path" "--watch" "$so_path")
+    [[ "$headless_arg" -eq 1 ]] && host_args+=("--headless")
+
+    local host_pid=0
+    _sketch_cleanup() {
+        if [[ "$host_pid" -gt 0 ]] && kill -0 "$host_pid" 2>/dev/null; then
+            kill -TERM "$host_pid" 2>/dev/null || true
+            local _i
+            for _i in 1 2 3 4 5 6 7 8 9 10; do
+                kill -0 "$host_pid" 2>/dev/null || break
+                sleep 0.05
+            done
+            kill -KILL "$host_pid" 2>/dev/null || true
+            wait "$host_pid" 2>/dev/null || true
+        fi
+        rm -rf "$wrap_dir"
+    }
+    trap '_sketch_cleanup; exit 0' INT TERM
+    trap '_sketch_cleanup' EXIT
+
+    (cd "$CALLER_PWD" && exec "$host_bin" "${host_args[@]}") &
+    host_pid=$!
+
+    while true; do
+        if ! kill -0 "$host_pid" 2>/dev/null; then
+            local hrc=0
+            wait "$host_pid" || hrc=$?
+            host_pid=0
+            return "$hrc"
+        fi
+        sleep 0.05
+        local cur_sig=""
+        cur_sig="$(_flint_sketch_file_sig "$art_abs")"
+        if [[ "$cur_sig" != "missing" && "$cur_sig" != "$last_sig" ]]; then
+            last_sig="$cur_sig"
+            if [[ "$cur_sig" == 0:* ]]; then
+                sleep 0.02
+                cur_sig="$(_flint_sketch_file_sig "$art_abs")"
+                [[ "$cur_sig" != "missing" ]] && last_sig="$cur_sig"
+            fi
+            echo "[Flint Sketch] Change detected; hot-reloading (${opt}) ..."
+            if _compile_sketch_guest; then
+                echo "[Flint Sketch] Reloaded ${so_path#${ROOT}/}."
+            else
+                echo "[Flint Sketch] Compile failed; keeping previous live sketch." >&2
+            fi
+        fi
+    done
+}
+
 subcmd="${1:-help}"
 shift || true
 case "$subcmd" in
     sync)    cmd_sync "$@" ;;
     build)   cmd_build "$@" ;;
     run)     cmd_run "$@" ;;
+    sketch)  cmd_sketch "$@" ;;
     gameplay-so) cmd_gameplay_so "$@" ;;
     character-course) cmd_character_course "$@" ;;
     fern)
@@ -3134,6 +3544,7 @@ case "$subcmd" in
         echo "  test [unit|e2e|v5]   Build and run standalone Flint Engine verification suites"
         echo "  test e2e-studio [--all|--extended|runner args]  Studio e2e tiers (gate: 1; --extended: 2-4)"
         echo "  play                 Launch interactive 'minimal_spark' 2D+3D showcase"
+        echo "  sketch <art.mojo>    Hot-reload creative sketch (.so) with persistent window/camera/tweaks"
         echo "  preview <program>    Live preview: rebuild on save and swap window (spark|world|studio|cycles|emberwell|file|dir)"
         echo "  character-course [--capture|--frames|--recovery-bench]   Play, capture or benchmark the character"
         echo "  fern IMAGE PREFIX    Bake an upright frond into near, medium and far GLBs"

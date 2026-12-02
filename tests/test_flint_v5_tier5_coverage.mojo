@@ -419,6 +419,40 @@ from flint.render.spirv import (
     SPIRV_MAGIC,
 )
 from flint.render.spirv_validate import validate_spirv_module
+from flint.render.shader_dsl import (
+    ShaderDsl,
+    cosine_palette,
+    fbm as dsl_fbm,
+    fresnel,
+    noise3d,
+    smoothstep,
+    triplanar,
+    voronoi as dsl_voronoi,
+)
+from flint.render.stage_material import StageMaterial
+from flint.render.surface_shader import (
+    SurfaceShader,
+    SurfaceShaderInputs,
+    SurfaceShaderOutputs,
+)
+from flint.procedural.shapes import bend as proc_bend, box as proc_box, displace as proc_displace, recompute_normals as proc_recompute_normals, subdivide as proc_subdivide, taper as proc_taper, twist as proc_twist
+from flint.sketch._bridge import GuestMaterialDesc, GuestMeshSpan
+from flint.sketch.host import (
+    SketchHostContext,
+    _c_add,
+    _c_begin_stage,
+    _c_finish_run,
+    _c_hotswap_surface_shader,
+    _c_register_material,
+    _c_scatter,
+    _c_set_camera,
+    _c_sun,
+    _c_tweak_choice,
+    _c_tweak_number,
+    _c_tweak_option,
+    _c_upload_procedural_texture,
+)
+from flint.sketch.stage import Stage3D
 from flint.scene.scene import ComponentRegistry, SCENE_BIN_MAGIC, SCENE_SCHEMA_VERSION, Scene
 from flint.scene.transform_hierarchy import (
     GlobalTransform,
@@ -8799,6 +8833,172 @@ def test_r24_partition_ab_fixes(tmp_dir: String) raises:
     assert_true(isfinite(kcc.vertical_vel) and isfinite(kcc.velocity.x))
 
 
+def _r25_adv_shader_eval(mut dsl: ShaderDsl, inp: SurfaceShaderInputs) -> SurfaceShaderOutputs:
+    var nan_v = dsl.f32(bitcast[DType.float32](UInt32(0x7FC00000)))
+    var inf_v = dsl.f32(bitcast[DType.float32](UInt32(0x7F800000)))
+    var zero_v = dsl.f32(Float32(0.0))
+    var nzero_v = dsl.f32(Float32(-0.0))
+    var huge_v = dsl.f32(Float32(1.0e20))
+
+    var p_mix = inp.world_pos + dsl.vec3(nan_v, inf_v, huge_v)
+    var n_val = noise3d(p_mix)
+    var f_val = dsl_fbm(inp.local_pos + dsl.vec3(zero_v, nzero_v, huge_v), octaves=3)
+    var v_val = dsl_voronoi(inp.world_pos)
+    var fr_val = fresnel(inp.normal, inp.view_dir, power=nan_v)
+    var sm_val = smoothstep(zero_v, zero_v, inp.uv.x())
+    var tp_val = triplanar(inp.world_pos, dsl.vec3_const(0.0, 0.0, 0.0), scale=Float32(1.0))
+    var pal = cosine_palette(
+        n_val * Float32(0.25) + f_val * Float32(0.25) + v_val * Float32(0.25) + tp_val * Float32(0.25),
+        dsl.vec3_const(0.5, 0.5, 0.5),
+        dsl.vec3_const(0.5, 0.5, 0.5),
+        dsl.vec3_const(1.0, 1.0, 1.0),
+        dsl.vec3_const(0.0, 0.33, 0.67),
+    )
+    return SurfaceShaderOutputs(
+        base_color=pal,
+        roughness=sm_val,
+        metallic=fr_val,
+    )
+
+
+def _r25_adv_shader_alt(mut dsl: ShaderDsl, inp: SurfaceShaderInputs) -> SurfaceShaderOutputs:
+    var t = smoothstep(Float32(0.0), Float32(1.0), inp.uv.y())
+    return SurfaceShaderOutputs(
+        base_color=dsl.vec3(t, Float32(1.0) - t, dsl.f32(0.4)),
+        roughness=dsl.f32(0.25),
+    )
+
+
+def _r25_disp_nan(_pos: Vec3, _nrm: Vec3) -> Vec3:
+    var nan_v = bitcast[DType.float32](UInt32(0x7FC00000))
+    return Vec3(nan_v, nan_v, nan_v)
+
+
+def test_r25_creative_3d_adversarial_hardening() raises:
+    var nan32 = bitcast[DType.float32](UInt32(0x7FC00000))
+    var inf32 = bitcast[DType.float32](UInt32(0x7F800000))
+
+    # A. SurfaceShader & shader_dsl edge constants (NaN/Inf/0/-0/1e20), invalid SPIR-V, Tier 0 fallback, multi-shader hotswap
+    var sh_adv = SurfaceShader("r25_adv", _r25_adv_shader_eval)
+    var spv = sh_adv.compile_spirv(enable_ray_query=False, use_tile_list=True)
+    assert_true(len(spv) > 200)
+    var v_res = validate_spirv_module(spv)
+    assert_true(v_res.valid, "adversarial SurfaceShader SPIR-V must validate")
+
+    var t0_ren = ScalableRenderer(tier=RENDER_TIER_0_HEADLESS_SIMD, width=64, height=64)
+    var t0_pair = t0_ren.register_surface_shader_material_spirv("r25_adv", spv, List[UInt32](), MaterialAsset())
+    assert_true(t0_pair[0] >= 0 and t0_pair[1] >= 0)
+    assert_false(t0_ren.hotswap_surface_shader_spirv(t0_pair[1], List[UInt32]()))
+    var bad_spv = List[UInt32](length=8, fill=UInt32(0xDEADBEEF))
+    assert_false(t0_ren.hotswap_surface_shader_spirv(t0_pair[1], bad_spv))
+    var sh_alt = SurfaceShader("r25_adv", _r25_adv_shader_alt)
+    assert_true(t0_ren.hotswap_surface_shader(t0_pair[1], sh_alt))
+
+    # Multi-shader targeted hotswap on Stage3D (Tier 0 / Tier 2)
+    var st_sh = Stage3D("R25 Shader", width=64, height=64, headless=True)
+    var sm_a = StageMaterial.surface_shader(SurfaceShader("sh_a", _r25_adv_shader_eval))
+    var sm_b = StageMaterial.surface_shader(SurfaceShader("sh_b", _r25_adv_shader_alt))
+    var mid_a = st_sh.register_material(sm_a)
+    var mid_b = st_sh.register_material(sm_b)
+    assert_true(mid_a >= 0 and mid_b >= 0 and mid_a != mid_b)
+    assert_true(st_sh.hotswap_surface_shader("sh_a", SurfaceShader("sh_a", _r25_adv_shader_alt)))
+    assert_false(st_sh.hotswap_surface_shader("nonexistent_shader", SurfaceShader("sh_a", _r25_adv_shader_alt)))
+    st_sh.app.shutdown()
+
+    # B. HotReloadHost C-ABI null-context, null-pointer, empty-mesh, and degenerate tweak bounds safety
+    var zero_word = Int(0)
+    var zw_addr = Int(Pointer(to=zero_word))
+    var null_u8 = Pointer[Pointer[UInt8, ImmutAnyOrigin], ImmutAnyOrigin](unsafe_from_address=zw_addr)[]
+    var null_u8_mut = Pointer[Pointer[UInt8, MutAnyOrigin], ImmutAnyOrigin](unsafe_from_address=zw_addr)[]
+    var null_u32 = Pointer[Pointer[UInt32, ImmutAnyOrigin], ImmutAnyOrigin](unsafe_from_address=zw_addr)[]
+    var null_mesh = Pointer[Pointer[GuestMeshSpan, MutAnyOrigin], ImmutAnyOrigin](unsafe_from_address=zw_addr)[]
+    var null_mat = Pointer[Pointer[GuestMaterialDesc, MutAnyOrigin], ImmutAnyOrigin](unsafe_from_address=zw_addr)[]
+
+    assert_equal(_c_begin_stage(0, null_u8, 0, 128, 128, null_u8, 0, Int32(1), Int32(0)), Int32(-1))
+    _c_finish_run(0)
+    assert_equal(_c_add(0, null_mesh, null_mat, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, -1, Int32(1)), -1)
+    assert_equal(_c_register_material(0, null_mat), -1)
+    assert_equal(_c_hotswap_surface_shader(0, null_u8, 0, -1, null_u32, 0, null_u32, 0), Int32(0))
+    assert_equal(_c_upload_procedural_texture(0, null_u32, 0, 0, 0, 0, Int32(1), Int32(1)), -1)
+    assert_equal(_c_tweak_number(0, null_u8, 0, 0.5, 0.0, 1.0, 0.1), -1)
+    assert_equal(_c_tweak_choice(0, null_u8, 0, null_u8, 0, 0), -1)
+    assert_equal(_c_tweak_option(0, null_u8, 0, null_u8_mut, 0), 0)
+    _c_sun(0, nan32, inf32, nan32, 1.0, 1.0, nan32)
+    _c_set_camera(0, nan32, 1.0, 2.0, 0.0, nan32, 0.0, nan32)
+
+    var host = SketchHostContext(width=64, height=64, headless=True)
+    var hctx = Int(Pointer(to=host))
+    assert_equal(_c_add(hctx, null_mesh, null_mat, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, -1, Int32(1)) >= -1, True)
+    var empty_span = GuestMeshSpan()
+    var empty_mat = GuestMaterialDesc()
+    var span_ptr = Pointer[GuestMeshSpan, MutAnyOrigin](unsafe_from_address=Int(Pointer(to=empty_span)))
+    var mat_ptr = Pointer[GuestMaterialDesc, MutAnyOrigin](unsafe_from_address=Int(Pointer(to=empty_mat)))
+    _ = _c_add(
+        hctx,
+        span_ptr,
+        mat_ptr,
+        nan32, inf32, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, -1, Int32(1),
+    )
+    var scatter_out = List[Int](length=4, fill=-1)
+    var sc_out_ptr = Pointer[Int, MutAnyOrigin](unsafe_from_address=Int(scatter_out.unsafe_ptr()))
+    var sc_cnt = _c_scatter(
+        hctx,
+        span_ptr,
+        mat_ptr,
+        span_ptr,
+        8, 1.0, 1, 180.0, 0.8, 1.2, 0.0, 0.0, Int32(1), -1, Int32(1),
+        sc_out_ptr, 4,
+    )
+    assert_equal(sc_cnt, 0)
+    var tw_name = String("deg_tw")
+    var tw_name_ptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=Int(tw_name.as_bytes().unsafe_ptr()))
+    var tw_idx = _c_tweak_number(
+        hctx,
+        tw_name_ptr,
+        tw_name.byte_length(),
+        nan32,
+        Float32(10.0),
+        Float32(-5.0),
+        nan32,
+    )
+    assert_true(tw_idx >= 0)
+    var ch_name = String("empty_ch")
+    var ch_name_ptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=Int(ch_name.as_bytes().unsafe_ptr()))
+    var ch_idx = _c_tweak_choice(
+        hctx,
+        ch_name_ptr,
+        ch_name.byte_length(),
+        null_u8,
+        0,
+        99,
+    )
+    assert_true(ch_idx >= 0)
+    _c_sun(hctx, nan32, inf32, nan32, 1.0, 1.0, nan32)
+    _c_set_camera(hctx, nan32, 1.0, 5.0, 0.0, nan32, 0.0, nan32)
+    assert_true(isfinite(host.stage.camera_eye().x) and isfinite(host.stage.camera_target().y))
+    host.stage.app.shutdown()
+
+    # C. shapes.bend 1e38 + sculpting NaN sanitization sanity check in Tier 5
+    var huge_b = proc_box(Float32(1e38), Float32(1.0), Float32(1.0))
+    var bent_huge = proc_bend(huge_b, Float32(1e-4))
+    assert_true(isfinite(bent_huge.bounds_radius))
+    for i in range(len(bent_huge.positions)):
+        assert_true(isfinite(bent_huge.positions[i]))
+    var corrupt = proc_box(Float32(1.0), Float32(1.0), Float32(1.0))
+    corrupt.positions[0] = nan32
+    corrupt.positions[1] = inf32
+    for m_check in [
+        proc_displace(corrupt, _r25_disp_nan),
+        proc_twist(corrupt, Float32(0.5)),
+        proc_taper(corrupt, Float32(0.4)),
+        proc_recompute_normals(corrupt, Float32(60.0)),
+        proc_subdivide(corrupt, levels=1),
+    ]:
+        assert_true(isfinite(m_check.bounds_radius))
+        for p in m_check.positions:
+            assert_true(isfinite(p))
+
+
 def main() raises:
     var pid = Int(external_call["getpid", Int32]())
     var tmp_dir = "/tmp/flint_t5_cov_" + String(pid)
@@ -8877,6 +9077,8 @@ def main() raises:
     print("[PASS] (30) Round 23 Partition A+B: replay neg-offset, flexbox_dock NaN/Inf/ratio, ui/context NaN/Inf, text/shaper & line_break px, sdf_bake NaN/Inf, mcp_v2 cap, cycles synth NaN/1e30, sky _bilerp_lut 1e20, audio hrtf NaN, aaa_bsdf/material_graph NaN, net/channel RTT NaN, physics NaN mass")
     test_r24_partition_ab_fixes(tmp_dir)
     print("[PASS] (31) Round 24 Partition A+B: sdf_bake bake_font/fixed64/1e20 EdgeSegment, flexbox_dock shrink-ovf/pad_l, ui slider/scroll/dock_panel/gizmo NaN, profiler percentile_of, serial BlobReader neg-offset, offset_allocator OOB, bc_compress downsample 0, input identity_map, cycles Clip.at, xpbd place, orca OOB, restir NaN, kcc cfg NaN")
+    test_r25_creative_3d_adversarial_hardening()
+    print("[PASS] (32) Round 25 Creative 3D Tier 5 Hardening: SurfaceShader/shader_dsl NaN/Inf/1e20 + multi-shader hotswap, HotReloadHost C-ABI null/tweak bounds, Stage3D/shapes bend & NaN guards")
 
     _rm_dir_shallow(tmp_dir)
     print("=== ALL TIER 5 COVERAGE & REGRESSION TESTS PASSED ===")

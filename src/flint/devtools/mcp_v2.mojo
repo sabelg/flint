@@ -34,6 +34,7 @@ from flint.assets.flmat import FlmatAsset, load_flmat_bytes
 from flint.assets.flpk_v3 import ASSET_KIND_AUDIO, ASSET_KIND_MESH, ASSET_KIND_RAW, ASSET_KIND_TEXTURE
 from flint.assets.glb_native import parse_native_glb
 from flint.assets.glb_writer import encode_native_glb
+from flint.assets.model import NativeMesh
 from flint.assets.image import decode_png, write_png
 from flint.assets.jpeg import decode_image_auto
 from flint.assets.json import JsonDocument, parse_json
@@ -42,6 +43,7 @@ from flint.assets.server import AssetServer
 from flint.audio.qoa import decode_qoa
 from flint.audio.server import AudioServer, BUS_SFX
 from flint.core.build_info import build_stamp
+from flint.core.detmath import det_asin, det_atan2, det_cos, det_sin
 from std.collections import Dict
 from flint.devtools.safe_fs import (
     SAFE_FS_MISSING,
@@ -88,15 +90,46 @@ from flint.platform.os import (
     write_bytes,
 )
 from flint.physics.world import TRIGGER_ENTER, TRIGGER_EXIT, TRIGGER_STAY
+from flint.procedural.shapes import (
+    box as proc_box,
+    capsule as proc_capsule,
+    cone as proc_cone,
+    cylinder as proc_cylinder,
+    disc as proc_disc,
+    grid as proc_grid,
+    icosahedron as proc_icosahedron,
+    sphere as proc_sphere,
+    torus as proc_torus,
+    torus_knot as proc_torus_knot,
+)
+from flint.procedural.textures import (
+    TexCanvas,
+    bake_pbr_maps,
+    mat_clay,
+    mat_clearcoat,
+    mat_emissive,
+    mat_glass,
+    mat_iridescent,
+    mat_pbr,
+    mat_subsurface,
+    mat_toon,
+)
 from flint.render.aaa_npr_vfx import AaaImpactFrameParams, AaaShockwaveRing
 from flint.render.aaa_renderer import FlintAaaVulkanRenderer
 from flint.render.flip import flip_error_map, flip_mean
-from flint.render.plugin import MaterialOverrideComponent, MeshRendererComponent
+from flint.render.material_graph import MaterialAsset
+from flint.render.plugin import (
+    EnvironmentComponent,
+    MaterialOverrideComponent,
+    MeshRendererComponent,
+    PointLightComponent,
+    SpotLightComponent,
+)
 from flint.render.render_world import ScalableRenderer
 from flint.render.simd_canvas import Camera3D, SimdCanvas, pack_argb
+from flint.render.stage_material import STAGE_MAT_CEL, STAGE_MAT_GLASS, STAGE_MAT_PBR, StageMaterial
 from flint.scene.scene import Prefab, PrefabInstanceComponent, load_flprefab_bytes
 from flint.scene.transform_hierarchy import GlobalTransform, LocalTransform, PrevGlobalTransform
-from flint.studio.studio_app import _resolve_flint_launcher_path
 from flint.studio.studio_app import (
     COLLIDER_BOX,
     COLLIDER_CAPSULE,
@@ -109,10 +142,16 @@ from flint.studio.studio_app import (
     SHADING_NPR_CEL,
     SHADING_PBR,
     SHADING_STYLIZED_VFX,
+    TX_BATCH_EDIT,
+    TX_PATCH_ENTITY,
     TX_SPAWN_ENTITY,
+    EditorTransaction,
     FlintStudioState,
+    StudioArtEnvState,
+    StudioCachedProcMaterial,
     StudioEntityMetaComponent,
     StudioStyleComponent,
+    _copy_proc_mat_dict,
     _resolve_flint_launcher_path,
     bake_procedural_to_glb,
     generate_procedural_forge_model,
@@ -1333,7 +1372,14 @@ def _mcp_tools_list_json(structured: Bool = False) -> String:
         + '{"name":"code.build_hot_reload","description":"Compiles project gameplay Mojo code into a shared library inside workspace_root, parses compiler diagnostics, and hot-reloads it via HotReloadHost without resetting World state.","inputSchema":{"type":"object","properties":{"entry_path":{"type":"string"},"output_so":{"type":"string"},"reload_only":{"type":"boolean"},"opt_level":{"type":"string"},"compiler":{"type":"string"},"async":{"type":"boolean"}}}},'
         + '{"name":"code.build_status","description":"Polls an async code.build_hot_reload (socket clients build async by default). Returns pending:true until the build finishes, then the build result and hot-reload outcome.","inputSchema":{"type":"object","required":["build_id"],"properties":{"build_id":{"type":"integer"}}}},'
         + '{"name":"code.diagnostics","description":"Returns merged Mojo LSP, build, test, and agent diagnostics currently tracked by Studio.","inputSchema":{"type":"object","properties":{"file":{"type":"string"},"severity":{"type":"string"},"max_items":{"type":"integer"}}}},'
-        + '{"name":"nav.bake","description":"Rebuilds the deterministic scene NavMesh from live static colliders and returns baked polygon count.","inputSchema":{"type":"object","properties":{}}}'
+        + '{"name":"nav.bake","description":"Rebuilds the deterministic scene NavMesh from live static colliders and returns baked polygon count.","inputSchema":{"type":"object","properties":{}}},'
+        + '{"name":"scene.set_mood","description":"Applies one of 6 curated creative 3D mood presets (golden_hour, overcast_studio, neon_rain, moonlit_fog, stylized_meadow, void_gallery) to sky, IBL, volumetrics, and grading.","inputSchema":{"type":"object","properties":{"mood":{"type":"string"},"preset":{"type":"string"},"name":{"type":"string"}}}},'
+        + '{"name":"render.set_atmosphere","description":"Updates sun direction/intensity, fog density, exposure, IBL/ambient intensity, bloom intensity, turbidity, cloud coverage, star intensity, and weather wetness.","inputSchema":{"type":"object","properties":{"sun_azimuth":{"type":"number"},"sun_azimuth_deg":{"type":"number"},"azimuth":{"type":"number"},"sun_elevation":{"type":"number"},"sun_elevation_deg":{"type":"number"},"elevation":{"type":"number"},"sun_intensity":{"type":"number"},"intensity":{"type":"number"},"sun_color":{"type":"array"},"fog_density":{"type":"number"},"density":{"type":"number"},"fog":{"type":"number"},"fog_height_falloff":{"type":"number"},"fog_albedo":{"type":"array"},"exposure":{"type":"number"},"ibl_intensity":{"type":"number"},"ambient_intensity":{"type":"number"},"bloom_intensity":{"type":"number"},"turbidity":{"type":"number"},"cloud_coverage":{"type":"number"},"star_intensity":{"type":"number"},"aerial_perspective":{"type":"boolean"},"rain_intensity":{"type":"number"},"wetness":{"type":"number"}}}},'
+        + '{"name":"procedural.create_mesh","description":"Generates a parametric procedural mesh (box, sphere, icosahedron, cylinder, cone, torus, torus_knot, capsule, disc, grid) via flint.procedural.shapes and optionally spawns it into the scene with reversible Undo/Redo.","inputSchema":{"type":"object","properties":{"shape":{"type":"string"},"primitive":{"type":"string"},"preset":{"type":"string"},"kind":{"type":"string"},"type":{"type":"string"},"name":{"type":"string"},"entity_name":{"type":"string"},"position":{"type":"array"},"pos":{"type":"array"},"rotation":{"type":"array"},"scale":{"type":"array"},"size":{"type":"array"},"extents":{"type":"array"},"radius":{"type":"number"},"minor_radius":{"type":"number"},"height":{"type":"number"},"segments":{"type":"integer"},"bevel":{"type":"number"},"smooth":{"type":"boolean"},"material":{"type":"string"},"material_name":{"type":"string"},"base_color":{"type":"array"},"color":{"type":"array"},"roughness":{"type":"number"},"metallic":{"type":"number"},"spawn_in_scene":{"type":"boolean"}}}},'
+        + '{"name":"material.create_procedural","description":"Authors a procedural TexCanvas PBR material or expressive shader material (weathered_stone, wood_grain, wood, brushed_metal, marble, brick, checker, fbm, ridged, voronoi, worley, simplex, gradient, foliage, pbr, emissive, glass, frosted_glass, toon, subsurface, iridescent, clearcoat, clay) and optionally assigns it to an entity.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"id":{"type":"string"},"material_name":{"type":"string"},"preset":{"type":"string"},"pattern":{"type":"string"},"kind":{"type":"string"},"type":{"type":"string"},"color":{"type":"array"},"base_color":{"type":"array"},"secondary_color":{"type":"array"},"roughness":{"type":"number"},"metallic":{"type":"number"},"opacity":{"type":"number"},"emissive":{"type":"array"},"emissive_intensity":{"type":"number"},"intensity":{"type":"number"},"ior":{"type":"number"},"thickness":{"type":"number"},"clearcoat":{"type":"number"},"subsurface":{"type":"number"},"tex_size":{"type":"integer"},"seed":{"type":"integer"},"entity_id":{"type":"integer"}}}},'
+        + '{"name":"light.spawn","description":"Spawns a point, spot, or directional/sun light into the Studio scene with reversible Undo/Redo.","inputSchema":{"type":"object","properties":{"kind":{"type":"string"},"type":{"type":"string"},"light_type":{"type":"string"},"name":{"type":"string"},"position":{"type":"array"},"pos":{"type":"array"},"target":{"type":"array"},"direction":{"type":"array"},"color":{"type":"array"},"intensity":{"type":"number"},"radius":{"type":"number"},"range":{"type":"number"},"inner_deg":{"type":"number"},"outer_deg":{"type":"number"},"cone_angle":{"type":"number"}}}},'
+        + '{"name":"camera.set_view","description":"Positions the Studio viewport camera (eye, target, optional fov_deg) with reversible Undo/Redo.","inputSchema":{"type":"object","properties":{"eye":{"type":"array"},"position":{"type":"array"},"pos":{"type":"array"},"target":{"type":"array"},"look_at":{"type":"array"},"center":{"type":"array"},"fov_deg":{"type":"number"},"fov":{"type":"number"}}}},'
+        + '{"name":"scene.batch_apply","description":"Atomically executes a batch of MCP scene/art operations inside a single EditorTransaction and single approval gate, rolling back all changes if any operation fails.","inputSchema":{"type":"object","properties":{"ops":{"type":"array"},"operations":{"type":"array"},"actions":{"type":"array"},"commands":{"type":"array"},"steps":{"type":"array"},"label":{"type":"string"}}}}'
         + "]}"
     )
     if structured:
@@ -1645,6 +1691,8 @@ struct McpServerV2(Movable):
     var import_allow_dirs: List[String]
     """Directories outside the workspace that `asset.import` may read from (`allow_import_dir`,
     `FLINT_MCP_IMPORT_DIRS`). Everything else outside the workspace is refused."""
+    var suppress_stdio_on_gpu_init: Bool
+    """True in `--mcp-stdio` so lazy headless Vulkan initialization silences fd 1/2."""
 
     def __init__(out self, workspace_root: String = ".", auth_token: String = ""):
         self.initialized = False
@@ -1693,6 +1741,7 @@ struct McpServerV2(Movable):
         self.require_initialize = False
         self.cook_helper_exe = String()
         self.import_allow_dirs = List[String]()
+        self.suppress_stdio_on_gpu_init = False
         var env_dirs = env_value("FLINT_MCP_IMPORT_DIRS")
         if env_dirs.byte_length() > 0:
             for part in env_dirs.split(":"):
@@ -2221,6 +2270,129 @@ struct McpServerV2(Movable):
             + "}",
         )
 
+    @staticmethod
+    def _first_arg_node(
+        doc: JsonDocument,
+        args_node: Int,
+        k0: String,
+        k1: String = "",
+        k2: String = "",
+        k3: String = "",
+        k4: String = "",
+    ) -> Int:
+        if args_node < 0 or args_node >= len(doc.nodes) or doc.nodes[args_node].kind != 5:
+            return -1
+        var n0 = doc.object_get(args_node, k0)
+        if n0 >= 0:
+            return n0
+        if k1.byte_length() > 0:
+            var n1 = doc.object_get(args_node, k1)
+            if n1 >= 0:
+                return n1
+        if k2.byte_length() > 0:
+            var n2 = doc.object_get(args_node, k2)
+            if n2 >= 0:
+                return n2
+        if k3.byte_length() > 0:
+            var n3 = doc.object_get(args_node, k3)
+            if n3 >= 0:
+                return n3
+        if k4.byte_length() > 0:
+            var n4 = doc.object_get(args_node, k4)
+            if n4 >= 0:
+                return n4
+        return -1
+
+    @staticmethod
+    def _first_str_arg5(
+        doc: JsonDocument,
+        args_node: Int,
+        k0: String,
+        k1: String = "",
+        k2: String = "",
+        k3: String = "",
+        k4: String = "",
+    ) -> String:
+        if args_node < 0 or args_node >= len(doc.nodes) or doc.nodes[args_node].kind != 5:
+            return String()
+        var ks = [k0, k1, k2, k3, k4]
+        for i in range(5):
+            if ks[i].byte_length() == 0:
+                continue
+            var nd = doc.object_get(args_node, ks[i])
+            if nd >= 0 and doc.nodes[nd].kind == 3:
+                var s = doc.text(nd, "")
+                if s.byte_length() > 0:
+                    return s
+        return String()
+
+    @staticmethod
+    def _parse_size_or_vec3(doc: JsonDocument, node: Int, fallback: Vec3) -> Tuple[Bool, Vec3]:
+        if node < 0 or node >= len(doc.nodes):
+            return (True, fallback)
+        if doc.nodes[node].kind == 2:
+            var s = Float32(doc.nodes[node].number)
+            if not isfinite(s) or s <= Float32(0.0):
+                return (False, fallback)
+            return (True, Vec3(s, s, s))
+        var vr = _parse_vec3_arg(doc, node, fallback)
+        if not vr[0]:
+            return (False, fallback)
+        if vr[1].x <= Float32(0.0) or vr[1].y <= Float32(0.0) or vr[1].z <= Float32(0.0):
+            return (False, fallback)
+        return vr
+
+    @staticmethod
+    def _color_vec3_to_argb(c: Vec3) -> UInt32:
+        var r = _clamp_color_u8(c.x)
+        var g = _clamp_color_u8(c.y)
+        var b = _clamp_color_u8(c.z)
+        return pack_argb(r, g, b, 255)
+
+    @staticmethod
+    def _record_art_tx(
+        mut studio: FlintStudioState,
+        primary_id: Int,
+        var affected: List[Int],
+        var before_blob: List[UInt8],
+        prev_ids: List[Int],
+        prev_primary: Int,
+        prev_anchor: Int,
+        prev_cam_pos: Vec3,
+        prev_cam_target: Vec3,
+        prev_fov: Float32,
+        var prev_env: StudioArtEnvState,
+        label: String,
+    ):
+        studio._ensure_editor_ids()
+        if studio._suppress_undo_record or studio.pie.mode != PIE_STOPPED:
+            return
+        var after_blob = studio._capture_world_blob()
+        if len(before_blob) == 0 or len(after_blob) == 0:
+            return
+        var tx = EditorTransaction(TX_BATCH_EDIT, primary_id, label)
+        tx.affected_ids = affected^
+        tx.before_world_blob = before_blob^
+        tx.after_world_blob = after_blob^
+        tx.prev_selected_id = prev_primary
+        tx.next_selected_id = studio.selected_entity_id
+        tx.prev_selected_ids = prev_ids.copy()
+        tx.next_selected_ids = studio.selected_entity_ids.copy()
+        tx.prev_anchor_id = prev_anchor
+        tx.next_anchor_id = studio.selection_anchor_id
+        tx.changes_art_view = True
+        tx.prev_cam_pos = prev_cam_pos
+        tx.prev_cam_target = prev_cam_target
+        tx.prev_fov_y_deg = prev_fov
+        tx.next_cam_pos = studio.cam_pos
+        tx.next_cam_target = studio.cam_target
+        tx.next_fov_y_deg = studio.fov_y_deg
+        tx.prev_art_env = prev_env^
+        tx.next_art_env = studio.art_env.copy()
+        studio._push_undo(tx^)
+        studio.redo_stack.clear()
+        studio.mark_dirty(True)
+
     def _dispatch_tool_call(
         mut self,
         tool_name: String,
@@ -2233,6 +2405,22 @@ struct McpServerV2(Movable):
         ren_ptr: Int,
     ) -> Tuple[Bool, String]:
         self.tool_calls_handled += 1
+        return self._dispatch_tool_call_inner(
+            tool_name, doc, args_node, studio, assets, pool, has_renderer, ren_ptr, record_undo=True
+        )
+
+    def _dispatch_tool_call_inner(
+        mut self,
+        tool_name: String,
+        doc: JsonDocument,
+        args_node: Int,
+        mut studio: FlintStudioState,
+        mut assets: AssetServer,
+        mut pool: JobPool,
+        has_renderer: Bool,
+        ren_ptr: Int,
+        record_undo: Bool = True,
+    ) -> Tuple[Bool, String]:
 
         # 1. ecs.query_entities
         if tool_name == "ecs.query_entities":
@@ -2326,7 +2514,7 @@ struct McpServerV2(Movable):
                 base_color=bc_res[1],
                 roughness=rough,
                 metallic=metal,
-                record_undo=True,
+                record_undo=record_undo,
             )
             return (
                 False,
@@ -2408,7 +2596,7 @@ struct McpServerV2(Movable):
             if studio.pie.mode != PIE_STOPPED:
                 return (True, '{"ok":false,"error":"ecs.despawn_entity requires PIE to be stopped (PIE is active)"}')
             var eid = doc.integer(doc.object_get(args_node, "entity_id"), -1)
-            if not studio.despawn_entity(eid, record_undo=True):
+            if not studio.despawn_entity(eid, record_undo=record_undo):
                 return (True, '{"ok":false,"error":"entity not found or already despawned"}')
             return (
                 False,
@@ -2449,20 +2637,31 @@ struct McpServerV2(Movable):
             if has_renderer and ren_ptr != 0:
                 ref ren = Pointer[FlintAaaVulkanRenderer, MutAnyOrigin](unsafe_from_address=ren_ptr)[unsafe_offset=0]
                 if ren.active:
-                    ren.flush_deferred_frame()
+                    var prev_force_rb = ren.force_readback
+                    var prev_tsr_w = ren.tsr_history_weight
+                    ren.force_readback = True
+                    ren.tsr_history_weight = Float32(0.0)
                     cap_w = ren.output_w
                     cap_h = ren.output_h
+                    studio.render_editor_frame(cap_w, cap_h, mounted_packs=len(assets.mounts), mcp_clients=1)
+                    ren.flush_deferred_frame()
+                    ren.force_readback = prev_force_rb
+                    ren.tsr_history_weight = prev_tsr_w
                     pixels = ren.readback_pixels()
                 else:
-                    var sw_c = _render_studio_software_preview(studio, req_w, req_h)
-                    cap_w = sw_c.width
-                    cap_h = sw_c.height
-                    pixels = sw_c.pixels.copy()
+                    var cap_res = studio.render_viewport_capture(
+                        req_w, req_h, suppress_stdio=self.suppress_stdio_on_gpu_init
+                    )
+                    cap_w = cap_res[0]
+                    cap_h = cap_res[1]
+                    pixels = cap_res[2].copy()
             else:
-                var sw_c = _render_studio_software_preview(studio, req_w, req_h)
-                cap_w = sw_c.width
-                cap_h = sw_c.height
-                pixels = sw_c.pixels.copy()
+                var cap_res = studio.render_viewport_capture(
+                    req_w, req_h, suppress_stdio=self.suppress_stdio_on_gpu_init
+                )
+                cap_w = cap_res[0]
+                cap_h = cap_res[1]
+                pixels = cap_res[2].copy()
 
             var wrote = write_png(out_path, pixels, cap_w, cap_h)
             if not wrote:
@@ -2658,7 +2857,7 @@ struct McpServerV2(Movable):
                     "Proc_" + preset,
                     position=pos_r[1],
                     mesh_id=uploaded_mesh_id,
-                    record_undo=True,
+                    record_undo=record_undo,
                 )
                 var se = studio.resolve_entity(spawned_id)
                 if se.valid():
@@ -2785,12 +2984,14 @@ struct McpServerV2(Movable):
                 if was_stopped:
                     self.trigger_event_cursor = studio._pie_trigger_buffer.total_seq
                 _ = studio.pie_step(ticks)
+                studio.invalidate_capture_cache()
             elif act == "stop":
                 try:
                     restored_exact = studio.pie_stop()
                 except:
                     return (True, '{"ok":false,"error":"pie_stop LZ4 verification failed"}')
                 self.trigger_event_cursor = studio._pie_trigger_buffer.total_seq
+                studio.invalidate_capture_cache()
             else:
                 return (True, '{"ok":false,"error":"unknown PIE action"}')
 
@@ -3040,6 +3241,7 @@ struct McpServerV2(Movable):
                         )
                     )
 
+            studio.invalidate_capture_cache()
             return (
                 False,
                 '{"ok":true,"impact_blend":' + _fmt_json_f64(Float64(studio.preview_impact_blend))
@@ -4226,6 +4428,1193 @@ struct McpServerV2(Movable):
                 + ',"state_hash":'
                 + json_quote(String(studio.state_hash()))
                 + "}",
+            )
+
+        # 31. scene.set_mood
+        if tool_name == "scene.set_mood":
+            if studio.pie.mode != PIE_STOPPED:
+                return (True, '{"ok":false,"error":"scene.set_mood requires PIE to be stopped (PIE is active)"}')
+            var raw_mood = Self._first_str_arg5(doc, args_node, "mood", "preset", "name")
+            if raw_mood.byte_length() == 0:
+                return (True, '{"ok":false,"error":"mood preset name must be non-empty"}')
+            var before_blob = studio._capture_world_blob() if record_undo else List[UInt8]()
+            var prev_ids = studio.selected_entity_ids.copy()
+            var prev_primary = studio.selected_entity_id
+            var prev_anchor = studio.selection_anchor_id
+            var prev_cam_pos = studio.cam_pos
+            var prev_cam_target = studio.cam_target
+            var prev_fov = studio.fov_y_deg
+            var prev_env = studio.art_env.copy()
+
+            if not studio.apply_mood_preset(raw_mood, update_ecs=True):
+                return (True, '{"ok":false,"error":' + json_quote("unknown mood preset: " + raw_mood) + "}")
+
+            if record_undo:
+                var aff = List[Int]()
+                Self._record_art_tx(
+                    studio,
+                    -1,
+                    aff^,
+                    before_blob^,
+                    prev_ids,
+                    prev_primary,
+                    prev_anchor,
+                    prev_cam_pos,
+                    prev_cam_target,
+                    prev_fov,
+                    prev_env^,
+                    "Set Mood " + studio.art_env.mood_name,
+                )
+            return (
+                False,
+                '{"ok":true,"mood":' + json_quote(studio.art_env.mood_name)
+                + ',"undo_depth":' + String(len(studio.undo_stack))
+                + ',"state_hash":' + json_quote(String(studio.state_hash())) + "}",
+            )
+
+        # 32. render.set_atmosphere
+        if tool_name == "render.set_atmosphere":
+            if studio.pie.mode != PIE_STOPPED:
+                return (True, '{"ok":false,"error":"render.set_atmosphere requires PIE to be stopped (PIE is active)"}')
+            var before_blob = studio._capture_world_blob() if record_undo else List[UInt8]()
+            var prev_ids = studio.selected_entity_ids.copy()
+            var prev_primary = studio.selected_entity_id
+            var prev_anchor = studio.selection_anchor_id
+            var prev_cam_pos = studio.cam_pos
+            var prev_cam_target = studio.cam_target
+            var prev_fov = studio.fov_y_deg
+            var prev_env = studio.art_env.copy()
+
+            var next_env = studio.art_env.copy()
+            next_env.has_override = True
+
+            var az_node = Self._first_arg_node(doc, args_node, "sun_azimuth", "sun_azimuth_deg", "azimuth")
+            var el_node = Self._first_arg_node(doc, args_node, "sun_elevation", "sun_elevation_deg", "elevation")
+            if az_node >= 0 or el_node >= 0:
+                var cur_d = next_env.sun_dir.normalized()
+                var rad_to_deg = Float32(57.29577951308232)
+                var cur_el = Float32(25.0)
+                var cur_az = Float32(45.0)
+                if cur_d.length_squared() > Float32(1.0e-8):
+                    if isfinite(cur_d.y):
+                        cur_el = max(
+                            Float32(-85.0),
+                            min(
+                                Float32(89.0),
+                                det_asin(max(Float32(-1.0), min(Float32(1.0), cur_d.y))) * rad_to_deg,
+                            ),
+                        )
+                    var horiz2 = cur_d.x * cur_d.x + cur_d.z * cur_d.z
+                    if horiz2 > Float32(1.0e-10) and isfinite(cur_d.x) and isfinite(cur_d.z):
+                        cur_az = det_atan2(cur_d.z, cur_d.x) * rad_to_deg
+                        if cur_az < Float32(0.0):
+                            cur_az += Float32(360.0)
+                var az_r = _parse_finite_f32_arg(doc, az_node, cur_az)
+                var el_r = _parse_finite_f32_arg(doc, el_node, cur_el)
+                if not (az_r[0] and el_r[0]):
+                    return (True, '{"ok":false,"error":"invalid sun_azimuth or sun_elevation"}')
+                var deg_to_rad = Float32(0.017453292519943295)
+                var az_rad = az_r[1] * deg_to_rad
+                var el_rad = max(Float32(-85.0), min(Float32(89.5), el_r[1])) * deg_to_rad
+                next_env.sun_dir = Vec3(
+                    det_cos(el_rad) * det_cos(az_rad),
+                    det_sin(el_rad),
+                    det_cos(el_rad) * det_sin(az_rad),
+                ).normalized()
+                next_env.use_custom_sky_dome = False
+
+            var si_node = Self._first_arg_node(doc, args_node, "sun_intensity", "intensity")
+            var sc_node = Self._first_arg_node(doc, args_node, "sun_color")
+            if si_node >= 0 or sc_node >= 0:
+                var base_sc = Vec3(1.0, 0.96, 0.88)
+                if sc_node >= 0:
+                    var scr = _parse_vec3_arg(doc, sc_node, base_sc)
+                    if not scr[0] or scr[1].x < Float32(0.0) or scr[1].y < Float32(0.0) or scr[1].z < Float32(0.0):
+                        return (True, '{"ok":false,"error":"invalid sun_color"}')
+                    base_sc = scr[1]
+                elif next_env.sun_radiance.length_squared() > Float32(1.0e-6):
+                    var m_comp = max(Float32(1.0e-4), max(next_env.sun_radiance.x, max(next_env.sun_radiance.y, next_env.sun_radiance.z)))
+                    base_sc = next_env.sun_radiance * (Float32(1.0) / m_comp)
+                var sir = _parse_finite_f32_arg(doc, si_node, Float32(3.2))
+                if not sir[0] or sir[1] < Float32(0.0):
+                    return (True, '{"ok":false,"error":"sun_intensity must be non-negative"}')
+                next_env.sun_radiance = base_sc * sir[1]
+                next_env.solar_intensity = max(Float32(0.05), sir[1] * Float32(1.8))
+
+            var fog_node = Self._first_arg_node(doc, args_node, "fog_density", "density", "fog")
+            if fog_node >= 0:
+                var fr = _parse_finite_f32_arg(doc, fog_node, next_env.fog_density)
+                if not fr[0] or fr[1] < Float32(0.0):
+                    return (True, '{"ok":false,"error":"fog_density must be non-negative"}')
+                next_env.fog_density = min(Float32(2.0), fr[1])
+                next_env.enable_froxel_fog = next_env.fog_density > Float32(0.0)
+
+            var fhf_node = Self._first_arg_node(doc, args_node, "fog_height_falloff")
+            if fhf_node >= 0:
+                var fhfr = _parse_finite_f32_arg(doc, fhf_node, next_env.fog_height_falloff)
+                if not fhfr[0] or fhfr[1] < Float32(0.0):
+                    return (True, '{"ok":false,"error":"fog_height_falloff must be non-negative"}')
+                next_env.fog_height_falloff = fhfr[1]
+
+            var fal_node = Self._first_arg_node(doc, args_node, "fog_albedo")
+            if fal_node >= 0:
+                var falr = _parse_vec3_arg(doc, fal_node, next_env.fog_albedo)
+                if not falr[0]:
+                    return (True, '{"ok":false,"error":"invalid fog_albedo"}')
+                next_env.fog_albedo = Vec3(
+                    max(Float32(0.0), min(Float32(1.0), falr[1].x)),
+                    max(Float32(0.0), min(Float32(1.0), falr[1].y)),
+                    max(Float32(0.0), min(Float32(1.0), falr[1].z)),
+                )
+
+            var exp_node = Self._first_arg_node(doc, args_node, "exposure")
+            if exp_node >= 0:
+                var er = _parse_finite_f32_arg(doc, exp_node, next_env.exposure)
+                if not er[0] or er[1] <= Float32(0.0):
+                    return (True, '{"ok":false,"error":"exposure must be positive"}')
+                next_env.exposure = max(Float32(0.05), min(Float32(16.0), er[1]))
+
+            var ibl_node = Self._first_arg_node(doc, args_node, "ibl_intensity", "ambient_intensity")
+            if ibl_node >= 0:
+                var ir = _parse_finite_f32_arg(doc, ibl_node, next_env.ibl_intensity)
+                if not ir[0] or ir[1] < Float32(0.0):
+                    return (True, '{"ok":false,"error":"ibl_intensity must be non-negative"}')
+                next_env.ibl_intensity = min(Float32(10.0), ir[1])
+
+            var blm_node = Self._first_arg_node(doc, args_node, "bloom_intensity", "bloom")
+            if blm_node >= 0:
+                var br = _parse_finite_f32_arg(doc, blm_node, next_env.bloom_intensity)
+                if not br[0] or br[1] < Float32(0.0):
+                    return (True, '{"ok":false,"error":"bloom_intensity must be non-negative"}')
+                next_env.bloom_intensity = min(Float32(4.0), br[1])
+
+            var trb_node = Self._first_arg_node(doc, args_node, "turbidity")
+            if trb_node >= 0:
+                var tr = _parse_finite_f32_arg(doc, trb_node, next_env.turbidity)
+                if not tr[0] or tr[1] < Float32(0.5):
+                    return (True, '{"ok":false,"error":"turbidity must be >= 0.5"}')
+                next_env.turbidity = min(Float32(20.0), tr[1])
+                next_env.use_custom_sky_dome = False
+
+            var cld_node = Self._first_arg_node(doc, args_node, "cloud_coverage")
+            if cld_node >= 0:
+                var cr = _parse_finite_f32_arg(doc, cld_node, next_env.cloud_coverage)
+                if not cr[0] or cr[1] < Float32(0.0) or cr[1] > Float32(1.0):
+                    return (True, '{"ok":false,"error":"cloud_coverage must be in [0, 1]"}')
+                next_env.cloud_coverage = cr[1]
+
+            var st_node = Self._first_arg_node(doc, args_node, "star_intensity")
+            if st_node >= 0:
+                var str_r = _parse_finite_f32_arg(doc, st_node, next_env.star_intensity)
+                if not str_r[0] or str_r[1] < Float32(0.0):
+                    return (True, '{"ok":false,"error":"star_intensity must be non-negative"}')
+                next_env.star_intensity = str_r[1]
+
+            var aer_node = Self._first_arg_node(doc, args_node, "aerial_perspective")
+            if aer_node >= 0:
+                if doc.nodes[aer_node].kind != 1:
+                    return (True, '{"ok":false,"error":"aerial_perspective must be boolean"}')
+                next_env.enable_aerial = doc.boolean(aer_node, True)
+
+            var rn_node = Self._first_arg_node(doc, args_node, "rain_intensity")
+            if rn_node >= 0:
+                var rnr = _parse_finite_f32_arg(doc, rn_node, next_env.rain_intensity)
+                if not rnr[0] or rnr[1] < Float32(0.0):
+                    return (True, '{"ok":false,"error":"rain_intensity must be non-negative"}')
+                next_env.rain_intensity = min(Float32(4.0), rnr[1])
+                next_env.enable_gpu_rain = next_env.rain_intensity > Float32(0.0)
+
+            var wet_node = Self._first_arg_node(doc, args_node, "wetness")
+            if wet_node >= 0:
+                var wr = _parse_finite_f32_arg(doc, wet_node, next_env.weather_wetness)
+                if not wr[0] or wr[1] < Float32(0.0):
+                    return (True, '{"ok":false,"error":"wetness must be non-negative"}')
+                next_env.weather_wetness = min(Float32(1.0), wr[1])
+
+            var s_dir = next_env.sun_dir
+            var s_rad = next_env.sun_radiance
+            var s_ibl = next_env.ibl_intensity
+            var s_exp = next_env.exposure
+            var s_turb = next_env.turbidity
+            studio.art_env = next_env^
+            studio._upsert_environment_component(s_dir, s_rad, s_ibl, s_exp, s_turb)
+            studio.apply_art_env_to_renderer()
+            studio.invalidate_capture_cache()
+
+            if record_undo:
+                var aff = List[Int]()
+                Self._record_art_tx(
+                    studio,
+                    -1,
+                    aff^,
+                    before_blob^,
+                    prev_ids,
+                    prev_primary,
+                    prev_anchor,
+                    prev_cam_pos,
+                    prev_cam_target,
+                    prev_fov,
+                    prev_env^,
+                    "Set Atmosphere",
+                )
+            return (
+                False,
+                '{"ok":true,"exposure":' + _fmt_json_f64(Float64(studio.art_env.exposure))
+                + ',"fog_density":' + _fmt_json_f64(Float64(studio.art_env.fog_density))
+                + ',"cloud_coverage":' + _fmt_json_f64(Float64(studio.art_env.cloud_coverage))
+                + ',"undo_depth":' + String(len(studio.undo_stack))
+                + ',"state_hash":' + json_quote(String(studio.state_hash())) + "}",
+            )
+
+        # 33. procedural.create_mesh
+        if tool_name == "procedural.create_mesh":
+            if studio.pie.mode != PIE_STOPPED:
+                return (True, '{"ok":false,"error":"procedural.create_mesh requires PIE to be stopped (PIE is active)"}')
+            var raw_shape = Self._first_str_arg5(doc, args_node, "shape", "primitive", "preset", "kind", "type")
+            var shape = String(raw_shape.strip()).lower()
+            if (
+                shape != "box"
+                and shape != "sphere"
+                and shape != "icosahedron"
+                and shape != "cylinder"
+                and shape != "cone"
+                and shape != "torus"
+                and shape != "torus_knot"
+                and shape != "capsule"
+                and shape != "disc"
+                and shape != "grid"
+            ):
+                return (True, '{"ok":false,"error":' + json_quote("unknown procedural shape: " + raw_shape) + "}")
+
+            var ent_name = Self._first_str_arg5(doc, args_node, "name", "entity_name")
+            if ent_name.byte_length() == 0:
+                ent_name = "Proc_" + shape
+
+            var pos_node = Self._first_arg_node(doc, args_node, "position", "pos")
+            var rot_node = Self._first_arg_node(doc, args_node, "rotation")
+            var scl_node = Self._first_arg_node(doc, args_node, "scale")
+            var sz_node = Self._first_arg_node(doc, args_node, "size", "extents")
+            var rad_node = Self._first_arg_node(doc, args_node, "radius")
+            var min_rad_node = Self._first_arg_node(doc, args_node, "minor_radius")
+            var hgt_node = Self._first_arg_node(doc, args_node, "height")
+            var seg_node = Self._first_arg_node(doc, args_node, "segments")
+            var bev_node = Self._first_arg_node(doc, args_node, "bevel")
+            var sm_node = Self._first_arg_node(doc, args_node, "smooth")
+
+            var p_res = _parse_vec3_arg(doc, pos_node, Vec3(0.0, 0.0, 0.0))
+            var r_res = _parse_quat_arg(doc, rot_node, Quat(0.0, 0.0, 0.0, 1.0))
+            var s_res = _parse_vec3_arg(doc, scl_node, Vec3(1.0, 1.0, 1.0))
+            var sz_res = Self._parse_size_or_vec3(doc, sz_node, Vec3(1.0, 1.0, 1.0))
+            if not (p_res[0] and r_res[0] and s_res[0] and sz_res[0]):
+                return (True, '{"ok":false,"error":"invalid position/rotation/scale/size argument"}')
+            if s_res[1].x <= Float32(0.0) or s_res[1].y <= Float32(0.0) or s_res[1].z <= Float32(0.0):
+                return (True, '{"ok":false,"error":"scale components must be positive"}')
+
+            var rad_r = _parse_finite_f32_arg(doc, rad_node, Float32(0.6) if shape == "torus" or shape == "torus_knot" else Float32(0.5))
+            var min_rad_r = _parse_finite_f32_arg(doc, min_rad_node, Float32(0.22))
+            var hgt_r = _parse_finite_f32_arg(doc, hgt_node, Float32(1.2))
+            var bev_r = _parse_finite_f32_arg(doc, bev_node, Float32(0.0))
+            if not (rad_r[0] and min_rad_r[0] and hgt_r[0] and bev_r[0]):
+                return (True, '{"ok":false,"error":"invalid non-finite dimension argument"}')
+            if rad_r[1] <= Float32(0.0) or min_rad_r[1] <= Float32(0.0) or hgt_r[1] <= Float32(0.0) or bev_r[1] < Float32(0.0):
+                return (True, '{"ok":false,"error":"mesh dimensions must be positive"}')
+
+            var segs = 24
+            if seg_node >= 0:
+                var si = _parse_strict_json_int(doc, seg_node)
+                if not si[0] or si[1] < 3:
+                    return (True, '{"ok":false,"error":"segments must be an integer >= 3"}')
+                segs = min(128, si[1])
+            var smooth = True
+            if sm_node >= 0:
+                if doc.nodes[sm_node].kind != 1:
+                    return (True, '{"ok":false,"error":"smooth must be boolean"}')
+                smooth = doc.boolean(sm_node, True)
+
+            var mat_name = Self._first_str_arg5(doc, args_node, "material", "material_name")
+            var bc_node = Self._first_arg_node(doc, args_node, "base_color", "color")
+            var bc_res = _parse_vec3_arg(doc, bc_node, Vec3(0.78, 0.80, 0.84))
+            var rg_res = _parse_finite_f32_arg(doc, Self._first_arg_node(doc, args_node, "roughness"), Float32(0.42))
+            var mt_res = _parse_finite_f32_arg(doc, Self._first_arg_node(doc, args_node, "metallic"), Float32(0.08))
+            if not (bc_res[0] and rg_res[0] and mt_res[0]):
+                return (True, '{"ok":false,"error":"invalid material scalar/color argument"}')
+            var spawn_in_scene = doc.boolean(doc.object_get(args_node, "spawn_in_scene"), True)
+
+            var has_named_mat = mat_name.byte_length() > 0
+            var resolved_mat_id = -1
+            var resolved_col = Vec3(
+                max(Float32(0.0), min(Float32(1.0), bc_res[1].x)),
+                max(Float32(0.0), min(Float32(1.0), bc_res[1].y)),
+                max(Float32(0.0), min(Float32(1.0), bc_res[1].z)),
+            )
+            var resolved_rgh = max(Float32(0.04), min(Float32(1.0), rg_res[1]))
+            var resolved_met = max(Float32(0.0), min(Float32(1.0), mt_res[1]))
+            var resolved_emissive = Vec3()
+            var resolved_opacity = Float32(1.0)
+            var resolved_cc = Float32(0.0)
+            var resolved_is_cel = False
+
+            if has_named_mat:
+                var cm_opt = studio.proc_materials.get(mat_name)
+                if not cm_opt:
+                    return (True, '{"ok":false,"error":' + json_quote("unknown procedural material: " + mat_name) + "}")
+                ref cm = cm_opt.value()
+                resolved_mat_id = cm.mat_id
+                resolved_col = cm.stage_mat.asset.base_color
+                resolved_rgh = cm.stage_mat.asset.roughness
+                resolved_met = cm.stage_mat.asset.metallic
+                resolved_emissive = cm.stage_mat.asset.emissive
+                resolved_opacity = cm.stage_mat.asset.opacity
+                resolved_cc = cm.stage_mat.asset.clearcoat
+                resolved_is_cel = cm.stage_mat.kind == STAGE_MAT_CEL
+
+            var rend_opt = studio.app.resources.get_ptr_mut[ScalableRenderer]()
+            if not rend_opt:
+                return (True, '{"ok":false,"error":"ScalableRenderer unavailable"}')
+            ref renderer = rend_opt.value()[unsafe_offset=0]
+
+            if resolved_mat_id < 0:
+                var ma = MaterialAsset(base_color=resolved_col, roughness=resolved_rgh, metallic=resolved_met)
+                resolved_mat_id = renderer.register_material(ma)
+
+            var eff_sz = sz_res[1]
+            if sz_node < 0 and rad_node >= 0:
+                eff_sz = Vec3(rad_r[1] * Float32(2.0), rad_r[1] * Float32(2.0), rad_r[1] * Float32(2.0))
+
+            var mesh_key = (
+                "pm#" + shape
+                + "#" + String(eff_sz.x) + "," + String(eff_sz.y) + "," + String(eff_sz.z)
+                + "#" + String(rad_r[1]) + "," + String(min_rad_r[1]) + "," + String(hgt_r[1])
+                + "#" + String(segs) + "," + String(bev_r[1]) + "," + ("1" if smooth else "0")
+            )
+            var mesh_id = -1
+            for ci in range(len(self.proc_mesh_cache_keys)):
+                if self.proc_mesh_cache_keys[ci] == mesh_key:
+                    mesh_id = self.proc_mesh_cache_mesh_ids[ci]
+                    break
+
+            var v_cnt = 0
+            var t_cnt = 0
+            var he = Vec3(Float32(0.5), Float32(0.5), Float32(0.5))
+            if mesh_id >= 0 and mesh_id < len(renderer.cpu_meshes):
+                ref cm = renderer.cpu_meshes[mesh_id]
+                v_cnt = cm.vertex_count()
+                t_cnt = cm.triangle_count()
+                var hr = max(Float32(0.15), cm.bounds_radius * Float32(0.7))
+                he = Vec3(hr, hr, hr)
+            else:
+                var mesh: NativeMesh
+                if shape == "box":
+                    mesh = proc_box(eff_sz.x, eff_sz.y, eff_sz.z, bevel=bev_r[1], smooth=smooth)
+                elif shape == "sphere":
+                    mesh = proc_sphere(rad_r[1], segs=segs, smooth=smooth)
+                elif shape == "icosahedron":
+                    mesh = proc_icosahedron(rad_r[1], detail=max(0, min(4, segs // 8)), smooth=smooth)
+                elif shape == "cylinder":
+                    mesh = proc_cylinder(rad_r[1], rad_r[1], hgt_r[1], segs=segs, smooth=smooth)
+                elif shape == "cone":
+                    mesh = proc_cone(rad_r[1], hgt_r[1], segs=segs, smooth=smooth)
+                elif shape == "torus":
+                    mesh = proc_torus(rad_r[1], min_rad_r[1], segs=segs, sides=max(8, min(48, segs // 2)), smooth=smooth)
+                elif shape == "torus_knot":
+                    mesh = proc_torus_knot(
+                        p=2, q=3, major_r=rad_r[1], minor_r=min_rad_r[1], segs=max(48, segs * 2), sides=12, smooth=smooth
+                    )
+                elif shape == "capsule":
+                    mesh = proc_capsule(rad_r[1], hgt_r[1], segs=segs, smooth=smooth)
+                elif shape == "disc":
+                    mesh = proc_disc(rad_r[1], segs=segs, smooth=smooth)
+                else:
+                    mesh = proc_grid(eff_sz.x, eff_sz.z, nx=max(2, min(64, segs)), nz=max(2, min(64, segs)), smooth=smooth)
+                mesh.ensure_bounds()
+                v_cnt = mesh.vertex_count()
+                t_cnt = mesh.triangle_count()
+                if v_cnt > 0:
+                    var min_x = mesh.positions[0]; var max_x = mesh.positions[0]
+                    var min_y = mesh.positions[1]; var max_y = mesh.positions[1]
+                    var min_z = mesh.positions[2]; var max_z = mesh.positions[2]
+                    for vi in range(1, v_cnt):
+                        var px = mesh.positions[vi * 3 + 0]
+                        var py = mesh.positions[vi * 3 + 1]
+                        var pz = mesh.positions[vi * 3 + 2]
+                        if px < min_x: min_x = px
+                        if px > max_x: max_x = px
+                        if py < min_y: min_y = py
+                        if py > max_y: max_y = py
+                        if pz < min_z: min_z = pz
+                        if pz > max_z: max_z = pz
+                    he = Vec3(
+                        max(Float32(0.05), (max_x - min_x) * Float32(0.5)),
+                        max(Float32(0.05), (max_y - min_y) * Float32(0.5)),
+                        max(Float32(0.05), (max_z - min_z) * Float32(0.5)),
+                    )
+                mesh_id = renderer.register_mesh(mesh, resolved_mat_id, build_lods=False)
+                if len(self.proc_mesh_cache_keys) < 64:
+                    self.proc_mesh_cache_keys.append(mesh_key)
+                    self.proc_mesh_cache_mesh_ids.append(mesh_id)
+                    self.proc_mesh_cache_mat_ids.append(resolved_mat_id)
+
+            var spawned_eid = -1
+            var spawned_ed_id = UInt64(0)
+            if spawn_in_scene:
+                var before_blob = studio._capture_world_blob() if record_undo else List[UInt8]()
+                var prev_ids = studio.selected_entity_ids.copy()
+                var prev_primary = studio.selected_entity_id
+                var prev_anchor = studio.selection_anchor_id
+
+                spawned_eid = studio.spawn_entity(
+                    name=ent_name,
+                    position=p_res[1],
+                    rotation=r_res[1],
+                    scale=s_res[1],
+                    collider_kind=COLLIDER_BOX,
+                    collider_half_extents=he,
+                    mass=Float32(0.0),
+                    base_color=resolved_col,
+                    roughness=resolved_rgh,
+                    metallic=resolved_met,
+                    mesh_id=mesh_id,
+                    record_undo=False,
+                )
+                var se = studio.resolve_entity(spawned_eid)
+                if se.valid():
+                    var mr_opt = studio.app.world.get_ptr_mut[MeshRendererComponent](se)
+                    if mr_opt:
+                        mr_opt.value()[].mesh_id = mesh_id
+                        mr_opt.value()[].material_id = resolved_mat_id
+                    var mo_opt = studio.app.world.get_ptr_mut[MaterialOverrideComponent](se)
+                    if mo_opt:
+                        mo_opt.value()[].base_color = resolved_col
+                        mo_opt.value()[].roughness = resolved_rgh
+                        mo_opt.value()[].metallic = resolved_met
+                        mo_opt.value()[].emissive = resolved_emissive
+                        mo_opt.value()[].opacity = resolved_opacity
+                        mo_opt.value()[].clearcoat = resolved_cc
+                        mo_opt.value()[].enabled = False
+                    var st_opt = studio.app.world.get_ptr_mut[StudioStyleComponent](se)
+                    if st_opt:
+                        st_opt.value()[].shading_mode = SHADING_NPR_CEL if resolved_is_cel else SHADING_PBR
+                studio._sync_compat_view()
+                studio.invalidate_capture_cache()
+                spawned_ed_id = studio.editor_id_of(spawned_eid)
+                if record_undo:
+                    var aff = List[Int]()
+                    aff.append(spawned_eid)
+                    studio._record_world_tx(
+                        TX_SPAWN_ENTITY,
+                        spawned_eid,
+                        aff^,
+                        before_blob^,
+                        prev_ids,
+                        prev_primary,
+                        prev_anchor,
+                        "Create Mesh " + shape,
+                    )
+
+            return (
+                False,
+                '{"ok":true,"entity_id":' + String(spawned_eid)
+                + ',"editor_id":' + String(spawned_ed_id)
+                + ',"name":' + json_quote(ent_name)
+                + ',"shape":' + json_quote(shape)
+                + ',"mesh_id":' + String(mesh_id)
+                + ',"material_id":' + String(resolved_mat_id)
+                + ',"vertex_count":' + String(v_cnt)
+                + ',"triangle_count":' + String(t_cnt)
+                + ',"undo_depth":' + String(len(studio.undo_stack))
+                + ',"state_hash":' + json_quote(String(studio.state_hash())) + "}",
+            )
+
+        # 34. material.create_procedural
+        if tool_name == "material.create_procedural":
+            var raw_preset = Self._first_str_arg5(doc, args_node, "preset", "pattern", "kind", "type")
+            var preset = String(raw_preset.strip()).lower()
+            var is_tex_pat = (
+                preset == "wood_grain"
+                or preset == "wood"
+                or preset == "weathered_stone"
+                or preset == "stone"
+                or preset == "brushed_metal"
+                or preset == "metal"
+                or preset == "marble"
+                or preset == "brick"
+                or preset == "checker"
+                or preset == "fbm"
+                or preset == "ridged"
+                or preset == "voronoi"
+                or preset == "worley"
+                or preset == "simplex"
+                or preset == "simplex2d"
+                or preset == "simplex3d"
+                or preset == "gradient"
+                or preset == "foliage"
+            )
+            var is_domain_mat = (
+                preset == "pbr"
+                or preset == "emissive"
+                or preset == "glass"
+                or preset == "frosted_glass"
+                or preset == "toon"
+                or preset == "cel"
+                or preset == "subsurface"
+                or preset == "sss"
+                or preset == "iridescent"
+                or preset == "clearcoat"
+                or preset == "clay"
+            )
+            if not (is_tex_pat or is_domain_mat):
+                return (True, '{"ok":false,"error":' + json_quote("unknown procedural material preset: " + raw_preset) + "}")
+
+            var mat_name = Self._first_str_arg5(doc, args_node, "name", "id", "material_name")
+            var col_node = Self._first_arg_node(doc, args_node, "color", "base_color")
+            var col2_node = Self._first_arg_node(doc, args_node, "secondary_color")
+            var rgh_node = Self._first_arg_node(doc, args_node, "roughness")
+            var met_node = Self._first_arg_node(doc, args_node, "metallic")
+            var op_node = Self._first_arg_node(doc, args_node, "opacity")
+            var emi_vec_node = Self._first_arg_node(doc, args_node, "emissive")
+            var emi_node = Self._first_arg_node(doc, args_node, "emissive_intensity", "intensity")
+            var ior_node = Self._first_arg_node(doc, args_node, "ior")
+            var thk_node = Self._first_arg_node(doc, args_node, "thickness")
+            var cc_node = Self._first_arg_node(doc, args_node, "clearcoat")
+            var sss_node = Self._first_arg_node(doc, args_node, "subsurface")
+            var ts_node = Self._first_arg_node(doc, args_node, "tex_size")
+            var sd_node = Self._first_arg_node(doc, args_node, "seed")
+            var eid_node = Self._first_arg_node(doc, args_node, "entity_id")
+
+            var target_eid = -1
+            if eid_node >= 0:
+                if studio.pie.mode != PIE_STOPPED:
+                    return (True, '{"ok":false,"error":"material.create_procedural with entity_id requires PIE to be stopped"}')
+                var eid_p = _parse_strict_json_int(doc, eid_node)
+                if not eid_p[0] or not studio.is_alive_id(eid_p[1]):
+                    return (True, '{"ok":false,"error":"invalid or non-existent entity_id"}')
+                target_eid = eid_p[1]
+
+            var def_col = Vec3(0.75, 0.72, 0.68)
+            var def_rgh = Float32(0.45)
+            var def_met = Float32(0.0)
+            if preset == "wood_grain" or preset == "wood":
+                def_col = Vec3(0.68, 0.44, 0.24)
+                def_rgh = Float32(0.55)
+            elif preset == "weathered_stone" or preset == "stone":
+                def_col = Vec3(0.48, 0.49, 0.46)
+                def_rgh = Float32(0.82)
+            elif preset == "brushed_metal" or preset == "metal":
+                def_col = Vec3(0.82, 0.72, 0.46)
+                def_rgh = Float32(0.24)
+                def_met = Float32(0.92)
+            elif preset == "marble":
+                def_col = Vec3(0.88, 0.87, 0.85)
+                def_rgh = Float32(0.22)
+            elif preset == "brick":
+                def_col = Vec3(0.66, 0.29, 0.22)
+                def_rgh = Float32(0.78)
+            elif preset == "foliage":
+                def_col = Vec3(0.24, 0.56, 0.22)
+                def_rgh = Float32(0.64)
+            elif preset == "emissive":
+                def_col = Vec3(1.0, 0.72, 0.28)
+            elif preset == "glass":
+                def_col = Vec3(0.90, 0.97, 1.0)
+                def_rgh = Float32(0.04)
+            elif preset == "frosted_glass":
+                def_col = Vec3(0.84, 0.93, 0.98)
+                def_rgh = Float32(0.28)
+
+            var col_r = _parse_vec3_arg(doc, col_node, def_col)
+            var col2_r = _parse_vec3_arg(doc, col2_node, Vec3(0.22, 0.26, 0.32))
+            var rgh_r = _parse_finite_f32_arg(doc, rgh_node, def_rgh)
+            var met_r = _parse_finite_f32_arg(doc, met_node, def_met)
+            var op_r = _parse_finite_f32_arg(doc, op_node, Float32(0.10))
+            var emi_r = _parse_finite_f32_arg(doc, emi_node, Float32(4.5))
+            var has_emi_vec = False
+            var emi_vec = Vec3(0.0, 0.0, 0.0)
+            if emi_vec_node >= 0:
+                if doc.nodes[emi_vec_node].kind == 4:
+                    var evr = _parse_vec3_arg(doc, emi_vec_node, Vec3(0.0, 0.0, 0.0))
+                    if not evr[0] or evr[1].x < Float32(0.0) or evr[1].y < Float32(0.0) or evr[1].z < Float32(0.0):
+                        return (True, '{"ok":false,"error":"invalid emissive Vec3 in material.create_procedural"}')
+                    has_emi_vec = True
+                    emi_vec = evr[1]
+                elif doc.nodes[emi_vec_node].kind == 2 and emi_node < 0:
+                    emi_r = _parse_finite_f32_arg(doc, emi_vec_node, Float32(4.5))
+                else:
+                    return (True, '{"ok":false,"error":"invalid emissive parameter in material.create_procedural"}')
+            var ior_r = _parse_finite_f32_arg(doc, ior_node, Float32(1.5))
+            var thk_r = _parse_finite_f32_arg(doc, thk_node, Float32(0.45))
+            var cc_r = _parse_finite_f32_arg(doc, cc_node, Float32(1.0))
+            var sss_r = _parse_finite_f32_arg(doc, sss_node, Float32(0.65))
+            if not (col_r[0] and col2_r[0] and rgh_r[0] and met_r[0] and op_r[0] and emi_r[0] and ior_r[0] and thk_r[0] and cc_r[0] and sss_r[0]):
+                return (True, '{"ok":false,"error":"invalid numeric/color parameter in material.create_procedural"}')
+
+            var eff_col = Vec3(
+                max(Float32(0.0), min(Float32(1.0), col_r[1].x)),
+                max(Float32(0.0), min(Float32(1.0), col_r[1].y)),
+                max(Float32(0.0), min(Float32(1.0), col_r[1].z)),
+            )
+            var eff_col2 = Vec3(
+                max(Float32(0.0), min(Float32(1.0), col2_r[1].x)),
+                max(Float32(0.0), min(Float32(1.0), col2_r[1].y)),
+                max(Float32(0.0), min(Float32(1.0), col2_r[1].z)),
+            )
+            var eff_rgh = max(Float32(0.02), min(Float32(1.0), rgh_r[1]))
+            var eff_met = max(Float32(0.0), min(Float32(1.0), met_r[1]))
+            var tex_sz = max(32, min(512, doc.integer(ts_node, 128)))
+            var seed = doc.integer(sd_node, 0)
+
+            var rend_opt = studio.app.resources.get_ptr_mut[ScalableRenderer]()
+            if not rend_opt:
+                return (True, '{"ok":false,"error":"ScalableRenderer unavailable"}')
+            ref renderer = rend_opt.value()[unsafe_offset=0]
+
+            var sm: StageMaterial
+            var tex_uploaded_gpu = False
+            if is_tex_pat:
+                var canvas = TexCanvas(tex_sz, tex_sz)
+                var c_u32 = Self._color_vec3_to_argb(eff_col)
+                var c_dark = Self._color_vec3_to_argb(eff_col * Float32(0.45))
+                var c_alt = Self._color_vec3_to_argb(eff_col2)
+                if preset == "wood_grain" or preset == "wood":
+                    canvas.wood_grain(scale=Float32(6.0), rings=Float32(12.0), seed=seed, color_light=c_u32, color_dark=c_dark)
+                elif preset == "marble":
+                    canvas.marble(scale=Float32(5.0), octaves=4, seed=seed, color_base=c_u32, color_vein=c_alt)
+                elif preset == "brick":
+                    canvas.brick(rows=6, cols=4, mortar=Float32(0.08), brick_color=c_u32, mortar_color=c_alt, seed=seed)
+                elif preset == "checker":
+                    canvas.checker(cell_px=max(4, tex_sz // 8), c0=c_u32, c1=c_alt)
+                elif preset == "ridged" or preset == "weathered_stone" or preset == "stone":
+                    canvas.ridged(scale=Float32(5.0), octaves=4, seed=seed)
+                    var n_px = len(canvas.pixels)
+                    for pi in range(n_px):
+                        var lum = Float32(canvas.pixels[pi] & UInt32(0xFF)) / Float32(255.0)
+                        var tint = eff_col * (Float32(0.55) + lum * Float32(0.65))
+                        canvas.pixels[pi] = Self._color_vec3_to_argb(tint)
+                elif preset == "brushed_metal" or preset == "metal":
+                    canvas.simplex2d(scale=Float32(24.0), seed=seed)
+                    var n_px = len(canvas.pixels)
+                    for pi in range(n_px):
+                        var row_v = Float32((pi // tex_sz) & 3) * Float32(0.04)
+                        var lum = Float32(canvas.pixels[pi] & UInt32(0xFF)) / Float32(255.0)
+                        var tint = eff_col * (Float32(0.75) + lum * Float32(0.30) + row_v)
+                        canvas.pixels[pi] = Self._color_vec3_to_argb(tint)
+                elif preset == "voronoi":
+                    canvas.voronoi(scale=Float32(6.0), seed=seed)
+                elif preset == "worley":
+                    canvas.worley(scale=Float32(6.0), seed=seed)
+                elif preset == "simplex" or preset == "simplex2d":
+                    canvas.simplex2d(scale=Float32(4.0), seed=seed)
+                elif preset == "simplex3d":
+                    canvas.simplex3d(scale=Float32(4.0), seed=seed)
+                elif preset == "gradient":
+                    canvas.gradient(color_a=eff_col, color_b=eff_col2)
+                elif preset == "foliage":
+                    canvas.fbm(scale=Float32(8.0), octaves=4, seed=seed)
+                    var n_px = len(canvas.pixels)
+                    for pi in range(n_px):
+                        var lum = Float32(canvas.pixels[pi] & UInt32(0xFF)) / Float32(255.0)
+                        var tint = eff_col * (Float32(0.55) + lum * Float32(0.65))
+                        canvas.pixels[pi] = Self._color_vec3_to_argb(tint)
+                else:
+                    canvas.fbm(scale=Float32(4.5), octaves=4, seed=seed)
+                var pbr = bake_pbr_maps(
+                    canvas,
+                    strength=Float32(2.0),
+                    roughness_base=eff_rgh,
+                    roughness_range=Float32(0.22),
+                    metallic=eff_met,
+                )
+                sm = mat_pbr(
+                    color=eff_col,
+                    roughness=eff_rgh,
+                    metallic=eff_met,
+                    albedo_tex=canvas,
+                    normal_tex=pbr.normal,
+                    rough_tex=pbr.orm,
+                )
+                if renderer.uses_vulkan() and renderer.gpu_slot[0]._has_bindless_capacity(3, 255):
+                    var s_alb = canvas.upload_albedo(renderer)
+                    var s_nrm = pbr.normal.upload_normal(renderer)
+                    var s_orm = pbr.orm.upload_orm(renderer)
+                    if s_alb >= 0:
+                        sm.asset.set_albedo_slot(s_alb)
+                    if s_nrm >= 0:
+                        sm.asset.set_normal_slot(s_nrm)
+                    if s_orm >= 0:
+                        sm.asset.set_orm_slot(s_orm)
+                    tex_uploaded_gpu = True
+            elif preset == "emissive":
+                if has_emi_vec:
+                    sm = mat_emissive(color=eff_col, intensity=Float32(1.0))
+                    sm.asset.emissive = Vec3(
+                        max(Float32(0.0), min(Float32(1.0e6), emi_vec.x)),
+                        max(Float32(0.0), min(Float32(1.0e6), emi_vec.y)),
+                        max(Float32(0.0), min(Float32(1.0e6), emi_vec.z)),
+                    )
+                else:
+                    sm = mat_emissive(color=eff_col, intensity=max(Float32(0.0), emi_r[1]))
+                tex_uploaded_gpu = True
+            elif preset == "glass" or preset == "frosted_glass":
+                var op_v = (
+                    max(Float32(0.0), min(Float32(1.0), op_r[1]))
+                    if op_node >= 0
+                    else (Float32(0.22) if preset == "frosted_glass" else Float32(0.10))
+                )
+                sm = mat_glass(tint=eff_col, roughness=eff_rgh, ior=ior_r[1], thickness=thk_r[1], opacity=op_v)
+                tex_uploaded_gpu = True
+            elif preset == "toon" or preset == "cel":
+                sm = mat_toon(color=eff_col, roughness=eff_rgh)
+                tex_uploaded_gpu = True
+            elif preset == "subsurface" or preset == "sss":
+                sm = mat_subsurface(color=eff_col, strength=sss_r[1], roughness=eff_rgh)
+                tex_uploaded_gpu = True
+            elif preset == "iridescent":
+                sm = mat_iridescent(color=eff_col, roughness=eff_rgh, metallic=eff_met)
+                tex_uploaded_gpu = True
+            elif preset == "clearcoat":
+                sm = mat_clearcoat(color=eff_col, roughness=eff_rgh, clearcoat=cc_r[1], metallic=eff_met)
+                tex_uploaded_gpu = True
+            else:
+                sm = mat_clay(color=eff_col, roughness=eff_rgh)
+                tex_uploaded_gpu = True
+
+            var mat_id: Int
+            if sm.kind == STAGE_MAT_GLASS:
+                mat_id = renderer.register_glass_material(sm.asset, sm.glass_params)
+            elif sm.kind == STAGE_MAT_CEL:
+                mat_id = renderer.register_cel_material(sm.asset, sm.cel_params)
+            else:
+                mat_id = renderer.register_material(sm.asset)
+            sm.mat_id = mat_id
+
+            if mat_name.byte_length() == 0:
+                mat_name = "proc_mat_" + String(mat_id)
+            studio.proc_materials[mat_name] = StudioCachedProcMaterial(
+                mat_name, preset, mat_id, sm, tex_uploaded_gpu
+            )
+
+            if target_eid >= 0:
+                var before_blob = studio._capture_world_blob() if record_undo else List[UInt8]()
+                var prev_ids = studio.selected_entity_ids.copy()
+                var prev_primary = studio.selected_entity_id
+                var prev_anchor = studio.selection_anchor_id
+                var se = studio.resolve_entity(target_eid)
+                if se.valid():
+                    var mr_opt = studio.app.world.get_ptr_mut[MeshRendererComponent](se)
+                    if mr_opt:
+                        mr_opt.value()[].material_id = mat_id
+                    var mo_opt = studio.app.world.get_ptr_mut[MaterialOverrideComponent](se)
+                    if mo_opt:
+                        mo_opt.value()[].base_color = sm.asset.base_color
+                        mo_opt.value()[].roughness = sm.asset.roughness
+                        mo_opt.value()[].metallic = sm.asset.metallic
+                        mo_opt.value()[].emissive = sm.asset.emissive
+                        mo_opt.value()[].opacity = sm.asset.opacity
+                        mo_opt.value()[].clearcoat = sm.asset.clearcoat
+                        mo_opt.value()[].enabled = False
+                    var st_opt = studio.app.world.get_ptr_mut[StudioStyleComponent](se)
+                    if st_opt:
+                        st_opt.value()[].shading_mode = SHADING_NPR_CEL if sm.kind == STAGE_MAT_CEL else SHADING_PBR
+                studio._sync_compat_view()
+                if record_undo:
+                    var aff = List[Int]()
+                    aff.append(target_eid)
+                    studio._record_world_tx(
+                        TX_PATCH_ENTITY,
+                        target_eid,
+                        aff^,
+                        before_blob^,
+                        prev_ids,
+                        prev_primary,
+                        prev_anchor,
+                        "Assign Procedural Material " + mat_name,
+                    )
+
+            studio.invalidate_capture_cache()
+            return (
+                False,
+                '{"ok":true,"name":' + json_quote(mat_name)
+                + ',"preset":' + json_quote(preset)
+                + ',"material_id":' + String(mat_id)
+                + ',"entity_id":' + String(target_eid)
+                + ',"undo_depth":' + String(len(studio.undo_stack))
+                + ',"state_hash":' + json_quote(String(studio.state_hash())) + "}",
+            )
+
+        # 35. light.spawn
+        if tool_name == "light.spawn":
+            if studio.pie.mode != PIE_STOPPED:
+                return (True, '{"ok":false,"error":"light.spawn requires PIE to be stopped (PIE is active)"}')
+            var kind_node = Self._first_arg_node(doc, args_node, "kind", "type", "light_type")
+            var kind = String("point")
+            if kind_node >= 0:
+                if doc.nodes[kind_node].kind != 3:
+                    return (True, '{"ok":false,"error":"light kind must be a string (point, spot, sun)"}')
+                kind = String(doc.text(kind_node, "").strip()).lower()
+            if kind != "point" and kind != "spot" and kind != "sun" and kind != "directional":
+                return (True, '{"ok":false,"error":' + json_quote("unknown light kind: " + kind) + "}")
+
+            var pos_node = Self._first_arg_node(doc, args_node, "position", "pos")
+            var tgt_node = Self._first_arg_node(doc, args_node, "target")
+            var dir_node = Self._first_arg_node(doc, args_node, "direction")
+            var col_node = Self._first_arg_node(doc, args_node, "color")
+            var int_node = Self._first_arg_node(doc, args_node, "intensity")
+            var rad_node = Self._first_arg_node(doc, args_node, "radius", "range")
+            var in_node = Self._first_arg_node(doc, args_node, "inner_deg")
+            var out_node = Self._first_arg_node(doc, args_node, "outer_deg", "cone_angle")
+            var lname = Self._first_str_arg5(doc, args_node, "name")
+
+            var p_res = _parse_vec3_arg(doc, pos_node, Vec3(0.0, 3.0, 0.0))
+            var t_res = _parse_vec3_arg(doc, tgt_node, Vec3(0.0, 0.0, 0.0))
+            var d_res = _parse_vec3_arg(doc, dir_node, Vec3(0.0, -1.0, 0.0))
+            var c_res = _parse_vec3_arg(doc, col_node, Vec3(1.0, 0.95, 0.88))
+            var i_res = _parse_finite_f32_arg(doc, int_node, Float32(12.0))
+            var r_res = _parse_finite_f32_arg(doc, rad_node, Float32(12.0))
+            var in_res = _parse_finite_f32_arg(doc, in_node, Float32(20.0))
+            var out_res = _parse_finite_f32_arg(doc, out_node, Float32(35.0))
+            if not (p_res[0] and t_res[0] and d_res[0] and c_res[0] and i_res[0] and r_res[0] and in_res[0] and out_res[0]):
+                return (True, '{"ok":false,"error":"invalid numeric/vector argument in light.spawn"}')
+            if i_res[1] < Float32(0.0):
+                return (True, '{"ok":false,"error":"light intensity must be non-negative"}')
+            if (kind == "point" or kind == "spot") and r_res[1] <= Float32(0.0):
+                return (True, '{"ok":false,"error":"light radius must be positive"}')
+            if c_res[1].x < Float32(0.0) or c_res[1].y < Float32(0.0) or c_res[1].z < Float32(0.0):
+                return (True, '{"ok":false,"error":"light color components must be non-negative"}')
+
+            var radiance = c_res[1] * i_res[1]
+            if kind == "sun" or kind == "directional":
+                var before_blob = studio._capture_world_blob() if record_undo else List[UInt8]()
+                var prev_ids = studio.selected_entity_ids.copy()
+                var prev_primary = studio.selected_entity_id
+                var prev_anchor = studio.selection_anchor_id
+                var prev_cam_pos = studio.cam_pos
+                var prev_cam_target = studio.cam_target
+                var prev_fov = studio.fov_y_deg
+                var prev_env = studio.art_env.copy()
+
+                var sdir = d_res[1]
+                if dir_node < 0 and (tgt_node >= 0 or pos_node >= 0):
+                    var dv = p_res[1] - t_res[1]
+                    if dv.length_squared() > Float32(1.0e-8):
+                        sdir = dv
+                if sdir.length_squared() <= Float32(1.0e-8):
+                    sdir = Vec3(0.45, 0.55, 0.65)
+                sdir = sdir.normalized()
+                studio.art_env.has_override = True
+                studio.art_env.sun_dir = sdir
+                studio.art_env.sun_radiance = radiance
+                studio.art_env.use_custom_sky_dome = False
+                studio._upsert_environment_component(
+                    sdir, radiance, studio.art_env.ibl_intensity, studio.art_env.exposure, studio.art_env.turbidity
+                )
+                studio.apply_art_env_to_renderer()
+                studio.invalidate_capture_cache()
+                if record_undo:
+                    var aff = List[Int]()
+                    Self._record_art_tx(
+                        studio,
+                        -1,
+                        aff^,
+                        before_blob^,
+                        prev_ids,
+                        prev_primary,
+                        prev_anchor,
+                        prev_cam_pos,
+                        prev_cam_target,
+                        prev_fov,
+                        prev_env^,
+                        "Spawn Sun Light",
+                    )
+                return (
+                    False,
+                    '{"ok":true,"kind":"sun","entity_id":-1,"undo_depth":' + String(len(studio.undo_stack))
+                    + ',"state_hash":' + json_quote(String(studio.state_hash())) + "}",
+                )
+
+            var before_blob = studio._capture_world_blob() if record_undo else List[UInt8]()
+            var prev_ids = studio.selected_entity_ids.copy()
+            var prev_primary = studio.selected_entity_id
+            var prev_anchor = studio.selection_anchor_id
+
+            var e = studio.app.world.spawn_empty()
+            studio.bump_scene_version()
+            var eid = Int(e.index)
+            if lname.byte_length() == 0:
+                lname = ("SpotLight_" if kind == "spot" else "PointLight_") + String(eid)
+            var lt = LocalTransform(p_res[1], Quat.identity(), Vec3(1.0, 1.0, 1.0))
+            var gt = GlobalTransform.from_local(lt)
+            _ = studio.app.world.insert[LocalTransform](e, lt)
+            _ = studio.app.world.insert[GlobalTransform](e, gt.copy())
+            _ = studio.app.world.insert[PrevGlobalTransform](e, PrevGlobalTransform(gt^))
+            _ = studio.app.world.insert[StudioEntityMetaComponent](
+                e,
+                StudioEntityMetaComponent(
+                    name=lname,
+                    collider_kind=COLLIDER_NONE,
+                    collider_half_extents=Vec3(0.25, 0.25, 0.25),
+                ),
+            )
+            _ = studio.app.world.insert[StudioStyleComponent](e, StudioStyleComponent())
+            if kind == "spot":
+                var sdir = d_res[1]
+                if tgt_node >= 0:
+                    var tv = t_res[1] - p_res[1]
+                    if tv.length_squared() > Float32(1.0e-8):
+                        sdir = tv
+                if sdir.length_squared() <= Float32(1.0e-8):
+                    sdir = Vec3(0.0, -1.0, 0.0)
+                sdir = sdir.normalized()
+                var out_d = max(Float32(1.0), min(Float32(89.0), out_res[1]))
+                var in_d = max(Float32(1.0), min(out_d, in_res[1]))
+                _ = studio.app.world.insert[SpotLightComponent](
+                    e,
+                    SpotLightComponent(
+                        radiance=radiance,
+                        range=r_res[1],
+                        inner_deg=in_d,
+                        outer_deg=out_d,
+                        direction=sdir,
+                        enabled=True,
+                    ),
+                )
+            else:
+                _ = studio.app.world.insert[PointLightComponent](
+                    e, PointLightComponent(radiance=radiance, radius=r_res[1], enabled=True)
+                )
+            studio._sync_ecs_and_physics()
+            studio._sync_compat_view()
+            studio.invalidate_capture_cache()
+            if record_undo:
+                var aff = List[Int]()
+                aff.append(eid)
+                studio._record_world_tx(
+                    TX_SPAWN_ENTITY,
+                    eid,
+                    aff^,
+                    before_blob^,
+                    prev_ids,
+                    prev_primary,
+                    prev_anchor,
+                    "Spawn " + lname,
+                )
+            return (
+                False,
+                '{"ok":true,"kind":' + json_quote(kind)
+                + ',"entity_id":' + String(eid)
+                + ',"editor_id":' + String(studio.editor_id_of(eid))
+                + ',"name":' + json_quote(lname)
+                + ',"undo_depth":' + String(len(studio.undo_stack))
+                + ',"state_hash":' + json_quote(String(studio.state_hash())) + "}",
+            )
+
+        # 36. camera.set_view
+        if tool_name == "camera.set_view":
+            var eye_node = Self._first_arg_node(doc, args_node, "eye", "position", "pos")
+            var tgt_node = Self._first_arg_node(doc, args_node, "target", "look_at", "center")
+            var fov_node = Self._first_arg_node(doc, args_node, "fov_deg", "fov")
+
+            var eye_r = _parse_vec3_arg(doc, eye_node, studio.cam_pos)
+            var tgt_r = _parse_vec3_arg(doc, tgt_node, studio.cam_target)
+            var fov_r = _parse_finite_f32_arg(doc, fov_node, studio.fov_y_deg)
+            if not (eye_r[0] and tgt_r[0] and fov_r[0]):
+                return (True, '{"ok":false,"error":"invalid eye/target/fov_deg argument"}')
+            if (tgt_r[1] - eye_r[1]).length_squared() <= Float32(1.0e-8):
+                return (True, '{"ok":false,"error":"camera eye and target must not be coincident"}')
+            if fov_r[1] < Float32(10.0) or fov_r[1] > Float32(150.0):
+                return (True, '{"ok":false,"error":"fov_deg must be in [10, 150]"}')
+
+            var before_blob = studio._capture_world_blob() if record_undo else List[UInt8]()
+            var prev_ids = studio.selected_entity_ids.copy()
+            var prev_primary = studio.selected_entity_id
+            var prev_anchor = studio.selection_anchor_id
+            var prev_cam_pos = studio.cam_pos
+            var prev_cam_target = studio.cam_target
+            var prev_fov = studio.fov_y_deg
+            var prev_env = studio.art_env.copy()
+
+            studio.fov_y_deg = fov_r[1]
+            studio.look_at(eye_r[1], tgt_r[1])
+            studio._sync_art_camera_to_render_plugin()
+            studio.invalidate_capture_cache()
+
+            if record_undo:
+                var aff = List[Int]()
+                Self._record_art_tx(
+                    studio,
+                    -1,
+                    aff^,
+                    before_blob^,
+                    prev_ids,
+                    prev_primary,
+                    prev_anchor,
+                    prev_cam_pos,
+                    prev_cam_target,
+                    prev_fov,
+                    prev_env^,
+                    "Set Camera View",
+                )
+            return (
+                False,
+                '{"ok":true,"eye":' + _fmt_vec3_json(studio.cam_pos)
+                + ',"target":' + _fmt_vec3_json(studio.cam_target)
+                + ',"fov_deg":' + _fmt_json_f64(Float64(studio.fov_y_deg))
+                + ',"undo_depth":' + String(len(studio.undo_stack))
+                + ',"state_hash":' + json_quote(String(studio.state_hash())) + "}",
+            )
+
+        # 37. scene.batch_apply (single EditorTransaction, atomic rollback on failure, single approval gate)
+        if tool_name == "scene.batch_apply":
+            if studio.pie.mode != PIE_STOPPED:
+                return (True, '{"ok":false,"error":"scene.batch_apply requires PIE to be stopped (PIE is active)"}')
+            var ops_node = Self._first_arg_node(doc, args_node, "ops", "operations", "actions", "commands", "steps")
+            if ops_node < 0 or doc.nodes[ops_node].kind != 4:
+                return (True, '{"ok":false,"error":"ops (or operations) array is required"}')
+            var n_ops = doc.array_size(ops_node)
+            if n_ops <= 0 or n_ops > 512:
+                return (True, '{"ok":false,"error":"ops array must contain 1..512 operations"}')
+            var batch_label = Self._first_str_arg5(doc, args_node, "label")
+            if batch_label.byte_length() == 0:
+                batch_label = "Batch Apply (" + String(n_ops) + " ops)"
+
+            var before_blob = studio._capture_world_blob()
+            if len(before_blob) == 0:
+                return (True, '{"ok":false,"error":"failed to snapshot world state for batch transaction"}')
+            var prev_ids = studio.selected_entity_ids.copy()
+            var prev_primary = studio.selected_entity_id
+            var prev_anchor = studio.selection_anchor_id
+            var prev_cam_pos = studio.cam_pos
+            var prev_cam_target = studio.cam_target
+            var prev_fov = studio.fov_y_deg
+            var prev_env = studio.art_env.copy()
+            var prev_proc_mats = _copy_proc_mat_dict(studio.proc_materials)
+
+            var created_eids = List[Int]()
+            var affected_eids = List[Int]()
+            studio._suppress_undo_record = True
+            var failed_idx = -1
+            var failed_tool = String("")
+            var failed_err = String("")
+
+            for oi in range(n_ops):
+                var op_node = doc.at(ops_node, oi)
+                if op_node < 0 or doc.nodes[op_node].kind != 5:
+                    failed_idx = oi
+                    failed_err = "batch operation entry must be a JSON object"
+                    break
+                var op_tool = Self._first_str_arg5(doc, op_node, "tool", "name")
+                if op_tool.byte_length() == 0:
+                    failed_idx = oi
+                    failed_err = "batch operation missing tool name"
+                    break
+                failed_tool = op_tool
+                if (
+                    op_tool == "scene.batch_apply"
+                    or op_tool == "studio.pie_control"
+                    or op_tool == "studio.undo_redo"
+                    or op_tool == "scene.load"
+                    or op_tool == "code.build_hot_reload"
+                    or op_tool == "project.package"
+                ):
+                    failed_idx = oi
+                    failed_err = "disallowed tool inside scene.batch_apply: " + op_tool
+                    break
+                var op_args_node = Self._first_arg_node(doc, op_node, "arguments", "args", "params")
+                if op_args_node >= 0 and doc.nodes[op_args_node].kind != 5:
+                    failed_idx = oi
+                    failed_err = "batch operation arguments must be a JSON object"
+                    break
+                var sub_res = self._dispatch_tool_call_inner(
+                    op_tool,
+                    doc,
+                    op_args_node,
+                    studio,
+                    assets,
+                    pool,
+                    has_renderer,
+                    ren_ptr,
+                    record_undo=False,
+                )
+                if sub_res[0]:
+                    failed_idx = oi
+                    failed_err = sub_res[1]
+                    var sb_bytes = List[UInt8](capacity=sub_res[1].byte_length())
+                    for b in sub_res[1].as_bytes():
+                        sb_bytes.append(b)
+                    var edoc = parse_json(sb_bytes)
+                    if edoc.valid and edoc.root >= 0:
+                        var emsg = edoc.text(edoc.object_get(edoc.root, "error"), "")
+                        if emsg.byte_length() > 0:
+                            failed_err = emsg
+                    break
+                if sub_res[1].byte_length() > 0:
+                    var rb = List[UInt8](capacity=sub_res[1].byte_length())
+                    for b in sub_res[1].as_bytes():
+                        rb.append(b)
+                    var rdoc = parse_json(rb)
+                    if rdoc.valid and rdoc.root >= 0 and rdoc.nodes[rdoc.root].kind == 5:
+                        var eid_n = rdoc.object_get(rdoc.root, "entity_id")
+                        if eid_n >= 0 and rdoc.nodes[eid_n].kind == 2:
+                            var ce = rdoc.integer(eid_n, -1)
+                            if ce >= 0:
+                                created_eids.append(ce)
+                                affected_eids.append(ce)
+                        var seid_n = rdoc.object_get(rdoc.root, "spawned_entity_id")
+                        if seid_n >= 0 and rdoc.nodes[seid_n].kind == 2:
+                            var se = rdoc.integer(seid_n, -1)
+                            if se >= 0:
+                                created_eids.append(se)
+                                affected_eids.append(se)
+
+            studio._suppress_undo_record = False
+
+            if failed_idx >= 0:
+                _ = studio._restore_world_blob(before_blob)
+                studio._restore_selection(prev_ids, prev_primary, prev_anchor)
+                studio.fov_y_deg = prev_fov
+                studio.look_at(prev_cam_pos, prev_cam_target)
+                studio.art_env = prev_env^
+                studio.apply_art_env_to_renderer()
+                studio._sync_art_camera_to_render_plugin()
+                studio.proc_materials = prev_proc_mats^
+                studio._sync_compat_view()
+                studio.invalidate_capture_cache()
+                return (
+                    True,
+                    '{"ok":false,"error":' + json_quote(failed_err)
+                    + ',"failed_index":' + String(failed_idx)
+                    + ',"failed_tool":' + json_quote(failed_tool)
+                    + ',"rolled_back":true'
+                    + ',"state_hash":' + json_quote(String(studio.state_hash())) + "}",
+                )
+
+            var primary_id = affected_eids[0] if len(affected_eids) > 0 else -1
+            Self._record_art_tx(
+                studio,
+                primary_id,
+                affected_eids^,
+                before_blob^,
+                prev_ids,
+                prev_primary,
+                prev_anchor,
+                prev_cam_pos,
+                prev_cam_target,
+                prev_fov,
+                prev_env^,
+                batch_label,
+            )
+            studio.invalidate_capture_cache()
+
+            var eids_json = String("[")
+            for ei in range(len(created_eids)):
+                if ei > 0:
+                    eids_json += ","
+                eids_json += String(created_eids[ei])
+            eids_json += "]"
+            return (
+                False,
+                '{"ok":true,"applied":' + String(n_ops)
+                + ',"entity_ids":' + eids_json
+                + ',"undo_depth":' + String(len(studio.undo_stack))
+                + ',"state_hash":' + json_quote(String(studio.state_hash())) + "}",
             )
 
         return (True, '{"ok":false,"error":' + json_quote("unknown tool: " + tool_name) + "}")

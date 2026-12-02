@@ -9,7 +9,7 @@ Implements:
   3. Ramamoorthi-Hanrahan Order-2 `9`-Coefficient Spherical Harmonics (`SH9`) diffuse irradiance
      projector & SPIR-V evaluator (normalized so uniform `1.0` sky yields exact `1.0000` irradiance).
 """
-from std.math import cos, max, min, sin, sqrt
+from std.math import cos, isfinite, max, min, sin, sqrt
 from flint.core.math import Vec3
 from flint.assets.bc_compress import encode_bc6h_hdr, f32_to_uf16_bits
 from flint.assets.hdr_image import HdrImage
@@ -159,6 +159,25 @@ struct BakedIblEnvironment(Movable):
         self.sh9 = List[Vec3](length=9, fill=Vec3(0.0, 0.0, 0.0))
 
 
+@always_inline
+def _sanitize_hdr_rad(v: Vec3) -> Vec3:
+    var max_r = Float32(65504.0)
+    return Vec3(
+        max(Float32(0.0), min(max_r, v.x)) if isfinite(v.x) else Float32(0.0),
+        max(Float32(0.0), min(max_r, v.y)) if isfinite(v.y) else Float32(0.0),
+        max(Float32(0.0), min(max_r, v.z)) if isfinite(v.z) else Float32(0.0),
+    )
+
+
+@always_inline
+def _sanitize_sh9_coeff(v: Vec3) -> Vec3:
+    return Vec3(
+        v.x if isfinite(v.x) else Float32(0.0),
+        v.y if isfinite(v.y) else Float32(0.0),
+        v.z if isfinite(v.z) else Float32(0.0),
+    )
+
+
 def bake_bc6h_ibl_cubemap_and_sh9(
     sky: SkyDomeParams,
     base_dim: Int = 64,
@@ -166,14 +185,17 @@ def bake_bc6h_ibl_cubemap_and_sh9(
     ggx_samples: Int = 32,
 ) -> BakedIblEnvironment:
     """Prefilters an HDR sky environment into a `BC6H_UFLOAT` GGX cubemap mip chain + exact `SH9` irradiance."""
+    var safe_base_dim = max(4, base_dim)
+    var safe_mip_levels = max(1, mip_levels)
+    var safe_ggx_samples = max(1, ggx_samples)
     var res = BakedIblEnvironment()
-    res.base_dim = base_dim
-    res.mip_levels = mip_levels
+    res.base_dim = safe_base_dim
+    res.mip_levels = safe_mip_levels
 
     # 1. Project diffuse irradiance / pi onto Order-2 Spherical Harmonics (`SH9`) over all 6 cube faces
     var sh_raw = List[Vec3](length=9, fill=Vec3(0.0, 0.0, 0.0))
     var weight_sum = Float32(0.0)
-    var sh_dim = max(16, base_dim)
+    var sh_dim = max(16, safe_base_dim)
 
     for face in range(6):
         for y in range(sh_dim):
@@ -185,7 +207,7 @@ def bake_bc6h_ibl_cubemap_and_sh9(
                 var tmp = Float32(1.0) + tx * tx + ty * ty
                 var d_omega = Float32(4.0) / (sqrt(tmp) * tmp)
                 var dir = cube_face_direction(face, u, v)
-                var rad = sky.eval(dir)
+                var rad = _sanitize_hdr_rad(sky.eval(dir))
 
                 sh_raw[0] = sh_raw[0] + rad * (Float32(0.282095) * d_omega)
                 sh_raw[1] = sh_raw[1] + rad * (Float32(0.488603) * dir.y * d_omega)
@@ -209,20 +231,20 @@ def bake_bc6h_ibl_cubemap_and_sh9(
     #      and 3.5449077 * 0.282095 = 1.000000!
     # l=1: (2/3) * 0.488603 = 0.325735
     # l=2: (1/4) * {1.092548, 1.092548, 0.315392, 1.092548, 0.546274}
-    res.sh9[0] = sh_raw[0] * Float32(0.28209479)
-    res.sh9[1] = sh_raw[1] * Float32(0.32573500)
-    res.sh9[2] = sh_raw[2] * Float32(0.32573500)
-    res.sh9[3] = sh_raw[3] * Float32(0.32573500)
-    res.sh9[4] = sh_raw[4] * Float32(0.27313711)
-    res.sh9[5] = sh_raw[5] * Float32(0.27313711)
-    res.sh9[6] = sh_raw[6] * Float32(0.07884789)
-    res.sh9[7] = sh_raw[7] * Float32(0.27313711)
-    res.sh9[8] = sh_raw[8] * Float32(0.13656855)
+    res.sh9[0] = _sanitize_sh9_coeff(sh_raw[0] * Float32(0.28209479))
+    res.sh9[1] = _sanitize_sh9_coeff(sh_raw[1] * Float32(0.32573500))
+    res.sh9[2] = _sanitize_sh9_coeff(sh_raw[2] * Float32(0.32573500))
+    res.sh9[3] = _sanitize_sh9_coeff(sh_raw[3] * Float32(0.32573500))
+    res.sh9[4] = _sanitize_sh9_coeff(sh_raw[4] * Float32(0.27313711))
+    res.sh9[5] = _sanitize_sh9_coeff(sh_raw[5] * Float32(0.27313711))
+    res.sh9[6] = _sanitize_sh9_coeff(sh_raw[6] * Float32(0.07884789))
+    res.sh9[7] = _sanitize_sh9_coeff(sh_raw[7] * Float32(0.27313711))
+    res.sh9[8] = _sanitize_sh9_coeff(sh_raw[8] * Float32(0.13656855))
 
     # 2. Bake 6-face GGX prefiltered mip chain and block-compress every face/mip to `BC6H_UFLOAT`!
-    for mip in range(mip_levels):
-        var m_dim = max(4, base_dim >> mip)
-        var roughness = Float32(mip) / Float32(max(1, mip_levels - 1))
+    for mip in range(safe_mip_levels):
+        var m_dim = max(4, safe_base_dim >> mip)
+        var roughness = Float32(mip) / Float32(max(1, safe_mip_levels - 1))
         for face in range(6):
             var face_hdr = List[Vec3](length=m_dim * m_dim, fill=Vec3(0.0, 0.0, 0.0))
             for y in range(m_dim):
@@ -231,18 +253,18 @@ def bake_bc6h_ibl_cubemap_and_sh9(
                     var u = (Float32(x) + Float32(0.5)) / Float32(m_dim)
                     var r_dir = cube_face_direction(face, u, v)
                     if mip == 0 or sky.uniform_furnace:
-                        face_hdr[y * m_dim + x] = sky.eval(r_dir)
+                        face_hdr[y * m_dim + x] = _sanitize_hdr_rad(sky.eval(r_dir))
                     else:
                         var pref = Vec3(0.0, 0.0, 0.0)
                         var w_tot = Float32(0.0)
-                        for s_i in range(ggx_samples):
-                            var u1 = Float32(s_i) / Float32(ggx_samples)
+                        for s_i in range(safe_ggx_samples):
+                            var u1 = Float32(s_i) / Float32(safe_ggx_samples)
                             var u2 = _radical_inverse_vdc(UInt32(s_i))
                             var h = _importance_sample_ggx(u1, u2, roughness, r_dir)
                             var l = (h * (Float32(2.0) * r_dir.dot(h)) - r_dir).normalized()
                             var ndotl = max(Float32(0.0), r_dir.dot(l))
                             if ndotl > Float32(0.0):
-                                pref = pref + sky.eval(l) * ndotl
+                                pref = pref + _sanitize_hdr_rad(sky.eval(l)) * ndotl
                                 w_tot += ndotl
                         face_hdr[y * m_dim + x] = pref * (Float32(1.0) / max(Float32(1e-5), w_tot))
             res.mip_face_bytes.append(encode_bc6h_hdr(face_hdr, m_dim, m_dim))
@@ -258,13 +280,16 @@ def bake_hdr_image_ibl_cubemap_and_sh9(
 ) -> BakedIblEnvironment:
     """Projects an equirectangular `.hdr`/`.exr` `HdrImage` panorama directly into a `BC6H_UFLOAT`
     6-face GGX prefiltered cubemap mip chain + exact Order-2 `SH9` diffuse irradiance!"""
+    var safe_base_dim = max(4, base_dim)
+    var safe_mip_levels = max(1, mip_levels)
+    var safe_ggx_samples = max(1, ggx_samples)
     var res = BakedIblEnvironment()
-    res.base_dim = base_dim
-    res.mip_levels = mip_levels
+    res.base_dim = safe_base_dim
+    res.mip_levels = safe_mip_levels
 
     var sh_raw = List[Vec3](length=9, fill=Vec3(0.0, 0.0, 0.0))
     var weight_sum = Float32(0.0)
-    var sh_dim = max(16, base_dim)
+    var sh_dim = max(16, safe_base_dim)
 
     for face in range(6):
         for y in range(sh_dim):
@@ -276,7 +301,7 @@ def bake_hdr_image_ibl_cubemap_and_sh9(
                 var tmp = Float32(1.0) + tx * tx + ty * ty
                 var d_omega = Float32(4.0) / (sqrt(tmp) * tmp)
                 var dir = cube_face_direction(face, u, v)
-                var rad = hdr_img.sample_equirect(dir)
+                var rad = _sanitize_hdr_rad(hdr_img.sample_equirect(dir))
 
                 sh_raw[0] = sh_raw[0] + rad * (Float32(0.282095) * d_omega)
                 sh_raw[1] = sh_raw[1] + rad * (Float32(0.488603) * dir.y * d_omega)
@@ -293,19 +318,19 @@ def bake_hdr_image_ibl_cubemap_and_sh9(
     for k in range(9):
         sh_raw[k] = sh_raw[k] * norm_4pi
 
-    res.sh9[0] = sh_raw[0] * Float32(0.28209479)
-    res.sh9[1] = sh_raw[1] * Float32(0.32573500)
-    res.sh9[2] = sh_raw[2] * Float32(0.32573500)
-    res.sh9[3] = sh_raw[3] * Float32(0.32573500)
-    res.sh9[4] = sh_raw[4] * Float32(0.27313711)
-    res.sh9[5] = sh_raw[5] * Float32(0.27313711)
-    res.sh9[6] = sh_raw[6] * Float32(0.07884789)
-    res.sh9[7] = sh_raw[7] * Float32(0.27313711)
-    res.sh9[8] = sh_raw[8] * Float32(0.13656855)
+    res.sh9[0] = _sanitize_sh9_coeff(sh_raw[0] * Float32(0.28209479))
+    res.sh9[1] = _sanitize_sh9_coeff(sh_raw[1] * Float32(0.32573500))
+    res.sh9[2] = _sanitize_sh9_coeff(sh_raw[2] * Float32(0.32573500))
+    res.sh9[3] = _sanitize_sh9_coeff(sh_raw[3] * Float32(0.32573500))
+    res.sh9[4] = _sanitize_sh9_coeff(sh_raw[4] * Float32(0.27313711))
+    res.sh9[5] = _sanitize_sh9_coeff(sh_raw[5] * Float32(0.27313711))
+    res.sh9[6] = _sanitize_sh9_coeff(sh_raw[6] * Float32(0.07884789))
+    res.sh9[7] = _sanitize_sh9_coeff(sh_raw[7] * Float32(0.27313711))
+    res.sh9[8] = _sanitize_sh9_coeff(sh_raw[8] * Float32(0.13656855))
 
-    for mip in range(mip_levels):
-        var m_dim = max(4, base_dim >> mip)
-        var roughness = Float32(mip) / Float32(max(1, mip_levels - 1))
+    for mip in range(safe_mip_levels):
+        var m_dim = max(4, safe_base_dim >> mip)
+        var roughness = Float32(mip) / Float32(max(1, safe_mip_levels - 1))
         for face in range(6):
             var face_hdr = List[Vec3](length=m_dim * m_dim, fill=Vec3(0.0, 0.0, 0.0))
             for y in range(m_dim):
@@ -314,18 +339,18 @@ def bake_hdr_image_ibl_cubemap_and_sh9(
                     var u = (Float32(x) + Float32(0.5)) / Float32(m_dim)
                     var r_dir = cube_face_direction(face, u, v)
                     if mip == 0:
-                        face_hdr[y * m_dim + x] = hdr_img.sample_equirect(r_dir)
+                        face_hdr[y * m_dim + x] = _sanitize_hdr_rad(hdr_img.sample_equirect(r_dir))
                     else:
                         var pref = Vec3(0.0, 0.0, 0.0)
                         var w_tot = Float32(0.0)
-                        for s_i in range(ggx_samples):
-                            var u1 = Float32(s_i) / Float32(ggx_samples)
+                        for s_i in range(safe_ggx_samples):
+                            var u1 = Float32(s_i) / Float32(safe_ggx_samples)
                             var u2 = _radical_inverse_vdc(UInt32(s_i))
                             var h = _importance_sample_ggx(u1, u2, roughness, r_dir)
                             var l = (h * (Float32(2.0) * r_dir.dot(h)) - r_dir).normalized()
                             var ndotl = max(Float32(0.0), r_dir.dot(l))
                             if ndotl > Float32(0.0):
-                                pref = pref + hdr_img.sample_equirect(l) * ndotl
+                                pref = pref + _sanitize_hdr_rad(hdr_img.sample_equirect(l)) * ndotl
                                 w_tot += ndotl
                         face_hdr[y * m_dim + x] = pref * (Float32(1.0) / max(Float32(1e-5), w_tot))
             res.mip_face_bytes.append(encode_bc6h_hdr(face_hdr, m_dim, m_dim))

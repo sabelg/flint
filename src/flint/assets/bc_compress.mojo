@@ -1395,28 +1395,26 @@ def _encode_bc6h_tile_at(
                 # ry=q6r[2], gy=q6g[2], by=q6b[2], rz=q6r[3], gz=q6g[3], bz=q6b[3]
                 bp10.put(q6r[0], 6)                 # [10:5]  rw[5:0]
                 bp10.put((q6g[3] >> 4) & 1, 1)      # [11]    gz[4]
-                bp10.put(q6b[2] & 1, 1)             # [12]    by[0]
-                bp10.put((q6b[2] >> 1) & 1, 1)      # [13]    by[1]
-                bp10.put((q6g[2] >> 4) & 1, 1)      # [14]    gy[4]
+                bp10.put(q6b[3] & 0x3, 2)           # [13:12] bz[1:0]
+                bp10.put((q6b[2] >> 4) & 1, 1)      # [14]    by[4]
                 bp10.put(q6g[0], 6)                 # [20:15] gw[5:0]
                 bp10.put((q6g[2] >> 5) & 1, 1)      # [21]    gy[5]
                 bp10.put((q6b[2] >> 5) & 1, 1)      # [22]    by[5]
                 bp10.put((q6b[3] >> 2) & 1, 1)      # [23]    bz[2]
-                bp10.put(q6b[0], 6)                 # [29:24] bw[5:0]
-                bp10.put((q6g[3] >> 5) & 1, 1)      # [30]    gz[5]
-                bp10.put((q6b[3] >> 3) & 1, 1)      # [31]    bz[3]
-                bp10.put((q6b[3] >> 5) & 1, 1)      # [32]    bz[5]
-                bp10.put((q6b[3] >> 4) & 1, 1)      # [33]    bz[4]
-                bp10.put(q6r[1], 6)                 # [39:34] rx[5:0]
-                bp10.put(q6g[3] & 0xF, 4)           # [43:40] gz[3:0]
-                bp10.put(q6g[1], 6)                 # [49:44] gx[5:0]
-                bp10.put(q6g[2] & 0xF, 4)           # [53:50] gy[3:0]
-                bp10.put(q6b[1], 6)                 # [59:54] bx[5:0]
-                bp10.put(q6b[3] & 0x3, 2)           # [61:60] bz[1:0]
-                bp10.put(q6r[2], 6)                 # [67:62] ry[5:0]
-                bp10.put((q6b[2] >> 2) & 0x3, 2)    # [69:68] by[3:2]
-                bp10.put(q6r[3], 6)                 # [75:70] rz[5:0]
-                bp10.put((q6b[2] >> 4) & 1, 1)      # [76]    by[4]
+                bp10.put((q6g[2] >> 4) & 1, 1)      # [24]    gy[4]
+                bp10.put(q6b[0], 6)                 # [30:25] bw[5:0]
+                bp10.put((q6g[3] >> 5) & 1, 1)      # [31]    gz[5]
+                bp10.put((q6b[3] >> 3) & 1, 1)      # [32]    bz[3]
+                bp10.put((q6b[3] >> 5) & 1, 1)      # [33]    bz[5]
+                bp10.put((q6b[3] >> 4) & 1, 1)      # [34]    bz[4]
+                bp10.put(q6r[1], 6)                 # [40:35] rx[5:0]
+                bp10.put(q6g[2] & 0xF, 4)           # [44:41] gy[3:0]
+                bp10.put(q6g[1], 6)                 # [50:45] gx[5:0]
+                bp10.put(q6g[3] & 0xF, 4)           # [54:51] gz[3:0]
+                bp10.put(q6b[1], 6)                 # [60:55] bx[5:0]
+                bp10.put(q6b[2] & 0xF, 4)           # [64:61] by[3:0]
+                bp10.put(q6r[2], 6)                 # [70:65] ry[5:0]
+                bp10.put(q6r[3], 6)                 # [76:71] rz[5:0]
                 bp10.put(part, 5)                   # [81:77] d[4:0]
                 for t in range(16):
                     if t == 0 or t == anchor2:
@@ -1463,33 +1461,31 @@ def decode_bc6h_hdr(blocks: List[UInt8], width: Int, height: Int) -> List[Vec3]:
             if mode == 0x1E:
                 var rw = br.get(6)
                 var gz4 = br.get(1)
-                var by0 = br.get(1)
-                var by1 = br.get(1)
-                var gy4 = br.get(1)
+                var bz10 = br.get(2)
+                var by4 = br.get(1)
                 var gw = br.get(6)
                 var gy5 = br.get(1)
                 var by5 = br.get(1)
                 var bz2 = br.get(1)
+                var gy4 = br.get(1)
                 var bw_c = br.get(6)
                 var gz5 = br.get(1)
                 var bz3 = br.get(1)
                 var bz5 = br.get(1)
                 var bz4 = br.get(1)
                 var rx = br.get(6)
-                var gz30 = br.get(4)
-                var gx = br.get(6)
                 var gy30 = br.get(4)
+                var gx = br.get(6)
+                var gz30 = br.get(4)
                 var bx_c = br.get(6)
-                var bz10 = br.get(2)
+                var by30 = br.get(4)
                 var ry = br.get(6)
-                var by32 = br.get(2)
                 var rz = br.get(6)
-                var by4 = br.get(1)
                 var part = br.get(5)
 
                 var gy = gy30 | (gy4 << 4) | (gy5 << 5)
                 var gz = gz30 | (gz4 << 4) | (gz5 << 5)
-                var by_c = by0 | (by1 << 1) | (by32 << 2) | (by4 << 4) | (by5 << 5)
+                var by_c = by30 | (by4 << 4) | (by5 << 5)
                 var bz = bz10 | (bz2 << 2) | (bz3 << 3) | (bz4 << 4) | (bz5 << 5)
 
                 var u6r = Array[Int, 4](fill=0)
@@ -1668,7 +1664,15 @@ def bake_toksvig_normal_orm_pyramid(
     var mip_orms = List[List[UInt32]]()
     var mip_w = List[Int]()
     var mip_h = List[Int]()
-    if w <= 0 or h <= 0:
+    if (
+        w <= 0
+        or h <= 0
+        or w > 16384
+        or h > 16384
+        or w > 40_000_000 // h
+        or len(normals) < w * h
+        or len(orm_argb) < w * h
+    ):
         return (mip_normals^, mip_orms^, mip_w^, mip_h^)
 
     var cur_n = normals.copy()

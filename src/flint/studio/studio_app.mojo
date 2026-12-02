@@ -21,6 +21,7 @@ from flint.studio.source_editor import EmbeddedIde
 from flint.studio import scene_menu
 from flint.studio.autosave import discard_snapshot, recovery_directory, recovery_original, snapshot_original, snapshot_path, write_snapshot
 from std.collections import Dict
+from std.ffi import external_call
 from std.math import abs, acos, asin, ceil, cos, isfinite, isinf, isnan, max, min, sin, sqrt, tan
 from std.memory import bitcast
 from flint.ai import AiPlugin, BehaviorTreeComponent, register_ai_codecs
@@ -186,6 +187,7 @@ from flint.nav.navmesh import NavMesh
 from flint.nav.plugin import NavPlugin, NavPluginStateResource, register_nav_codecs
 from flint.platform.input import InputState
 from flint.platform.os import (
+    close_fd,
     env_value,
     file_size,
     file_stamp,
@@ -194,6 +196,7 @@ from flint.platform.os import (
     is_symlink,
     list_directory,
     make_dirs,
+    open_path_fd,
     parent_directory,
     read_bytes,
     real_path,
@@ -214,11 +217,13 @@ from flint.procedural.subd import SubdCage, subdivide_to_mesh
 from flint.assets.glb_writer import encode_native_glb, write_native_glb
 from flint.render.aaa_bsdf import AaaMaterial
 from flint.render.aaa_clustered_lights import AaaClusterLight
+from flint.render.aaa_ibl import SkyDomeParams, bake_bc6h_ibl_cubemap_and_sh9
 from flint.render.aaa_npr_cel import AaaCelParams
 from flint.render.aaa_npr_vfx import AaaImpactFrameParams, AaaShockwaveRing, AaaStylizedVfxParams
 from flint.render.aaa_post_tsr import AAA_DISPLAY_AGX_REC709
 from flint.render.aaa_skinning_rt import DualQuat
 from flint.render.aaa_sky_atmosphere import BrunetonAtmosphereParams
+from flint.render.stage_material import STAGE_MAT_CEL, STAGE_MAT_GLASS, STAGE_MAT_PBR, StageMaterial
 from flint.render.font import SdfFont
 from flint.render.material_graph import (
     MAT_DOMAIN_CLEARCOAT,
@@ -1572,6 +1577,286 @@ def _sys_studio_sync_flmat_styles(
     _sync_studio_flmat_styles(world_ptr[], res_ptr[])
 
 
+def _f32_json(v: Float32, fallback: Float32 = 0.0) -> String:
+    return String(Float64(v if isfinite(v) else fallback))
+
+
+def _vec3_json_safe(v: Vec3, fallback: Vec3 = Vec3()) -> String:
+    return (
+        "["
+        + _f32_json(v.x, fallback.x)
+        + ", "
+        + _f32_json(v.y, fallback.y)
+        + ", "
+        + _f32_json(v.z, fallback.z)
+        + "]"
+    )
+
+
+def _read_finite_f32_json(doc: JsonDocument, node: Int, fallback: Float32) -> Float32:
+    var v = doc.number(node, Float64(fallback))
+    var f = Float32(v)
+    if not isfinite(f):
+        return fallback
+    return f
+
+
+def _read_finite_vec3_json(doc: JsonDocument, node: Int, fallback: Vec3) -> Vec3:
+    if doc.array_size(node) < 3:
+        return fallback
+    return Vec3(
+        _read_finite_f32_json(doc, doc.at(node, 0), fallback.x),
+        _read_finite_f32_json(doc, doc.at(node, 1), fallback.y),
+        _read_finite_f32_json(doc, doc.at(node, 2), fallback.z),
+    )
+
+
+struct StudioArtEnvState(Copyable, Movable):
+    """Snapshot of Studio Art MCP mood, sky, fog, rain/wetness, and post-FX state for undo/redo and lazy GPU sync."""
+    var has_override: Bool
+    var mood_name: String
+    var sun_dir: Vec3
+    var sun_radiance: Vec3
+    var ibl_intensity: Float32
+    var exposure: Float32
+    var turbidity: Float32
+    var solar_intensity: Float32
+    var aerial_km_per_unit: Float32
+    var cloud_coverage: Float32
+    var star_intensity: Float32
+    var ground_albedo: Vec3
+    var enable_aerial: Bool
+    var use_custom_sky_dome: Bool
+    var sky_zenith_rgb: Vec3
+    var sky_horizon_rgb: Vec3
+    var sky_ground_rgb: Vec3
+    var sky_sun_lobe_rgb: Vec3
+    var sky_top_rgb: UInt32
+    var sky_bottom_rgb: UInt32
+    var enable_froxel_fog: Bool
+    var fog_density: Float32
+    var fog_height_falloff: Float32
+    var fog_anisotropy_g: Float32
+    var fog_base_height_y: Float32
+    var fog_albedo: Vec3
+    var froxel_far_z: Float32
+    var enable_gpu_rain: Bool
+    var rain_intensity: Float32
+    var weather_wetness: Float32
+    var wind_velocity: Vec3
+    var bloom_intensity: Float32
+    var bloom_threshold: Float32
+    var glare_streak_strength: Float32
+    var grade_saturation: Float32
+    var grade_contrast: Float32
+    var vignette_strength: Float32
+    var sun_shadow_softness: Float32
+
+    def __init__(out self):
+        self.has_override = False
+        self.mood_name = String("default")
+        self.sun_dir = Vec3(0.46, 0.58, -0.67).normalized()
+        self.sun_radiance = Vec3(3.2, 3.0, 2.75)
+        self.ibl_intensity = Float32(1.0)
+        self.exposure = Float32(1.08)
+        self.turbidity = Float32(1.2)
+        self.solar_intensity = Float32(6.0)
+        self.aerial_km_per_unit = Float32(0.005)
+        self.cloud_coverage = Float32(0.28)
+        self.star_intensity = Float32(0.0)
+        self.ground_albedo = Vec3(0.18, 0.16, 0.14)
+        self.enable_aerial = True
+        self.use_custom_sky_dome = False
+        self.sky_zenith_rgb = Vec3(0.0, 0.0, 0.0)
+        self.sky_horizon_rgb = Vec3(0.0, 0.0, 0.0)
+        self.sky_ground_rgb = Vec3(0.02, 0.02, 0.03)
+        self.sky_sun_lobe_rgb = Vec3(1.0, 1.0, 1.0)
+        self.sky_top_rgb = UInt32(0x101828)
+        self.sky_bottom_rgb = UInt32(0x1E2D46)
+        self.enable_froxel_fog = False
+        self.fog_density = Float32(0.008)
+        self.fog_height_falloff = Float32(0.08)
+        self.fog_anisotropy_g = Float32(0.72)
+        self.fog_base_height_y = Float32(0.0)
+        self.fog_albedo = Vec3(0.88, 0.91, 0.96)
+        self.froxel_far_z = Float32(180.0)
+        self.enable_gpu_rain = False
+        self.rain_intensity = Float32(0.0)
+        self.weather_wetness = Float32(0.0)
+        self.wind_velocity = Vec3(0.0, 0.0, 0.0)
+        self.bloom_intensity = Float32(0.08)
+        self.bloom_threshold = Float32(0.90)
+        self.glare_streak_strength = Float32(0.0)
+        self.grade_saturation = Float32(1.0)
+        self.grade_contrast = Float32(1.0)
+        self.vignette_strength = Float32(0.0)
+        self.sun_shadow_softness = Float32(0.005)
+
+    def hash64(self) -> UInt64:
+        var w = BlobWriter()
+        w.integer(1 if self.has_override else 0)
+        w.text(self.mood_name)
+        w.vec3(self.sun_dir)
+        w.vec3(self.sun_radiance)
+        w.f32(self.ibl_intensity)
+        w.f32(self.exposure)
+        w.f32(self.turbidity)
+        w.f32(self.solar_intensity)
+        w.f32(self.aerial_km_per_unit)
+        w.f32(self.cloud_coverage)
+        w.f32(self.star_intensity)
+        w.vec3(self.ground_albedo)
+        w.integer(1 if self.enable_aerial else 0)
+        w.integer(1 if self.use_custom_sky_dome else 0)
+        w.vec3(self.sky_zenith_rgb)
+        w.vec3(self.sky_horizon_rgb)
+        w.vec3(self.sky_ground_rgb)
+        w.vec3(self.sky_sun_lobe_rgb)
+        w.u32(self.sky_top_rgb)
+        w.u32(self.sky_bottom_rgb)
+        w.integer(1 if self.enable_froxel_fog else 0)
+        w.f32(self.fog_density)
+        w.f32(self.fog_height_falloff)
+        w.f32(self.fog_anisotropy_g)
+        w.f32(self.fog_base_height_y)
+        w.vec3(self.fog_albedo)
+        w.f32(self.froxel_far_z)
+        w.integer(1 if self.enable_gpu_rain else 0)
+        w.f32(self.rain_intensity)
+        w.f32(self.weather_wetness)
+        w.vec3(self.wind_velocity)
+        w.f32(self.bloom_intensity)
+        w.f32(self.bloom_threshold)
+        w.f32(self.glare_streak_strength)
+        w.f32(self.grade_saturation)
+        w.f32(self.grade_contrast)
+        w.f32(self.vignette_strength)
+        w.f32(self.sun_shadow_softness)
+        return fnv64(w.data)
+
+    def write_json(self) -> String:
+        var s = String("{")
+        s += '"has_override": ' + ("true" if self.has_override else "false")
+        s += ', "mood_name": ' + json_quote(self.mood_name)
+        s += ', "sun_dir": ' + _vec3_json_safe(self.sun_dir, Vec3(0.46, 0.58, -0.67).normalized())
+        s += ', "sun_radiance": ' + _vec3_json_safe(self.sun_radiance, Vec3(3.2, 3.0, 2.75))
+        s += ', "ibl_intensity": ' + _f32_json(self.ibl_intensity, Float32(1.0))
+        s += ', "exposure": ' + _f32_json(self.exposure, Float32(1.08))
+        s += ', "turbidity": ' + _f32_json(self.turbidity, Float32(1.2))
+        s += ', "solar_intensity": ' + _f32_json(self.solar_intensity, Float32(6.0))
+        s += ', "aerial_km_per_unit": ' + _f32_json(self.aerial_km_per_unit, Float32(0.005))
+        s += ', "cloud_coverage": ' + _f32_json(self.cloud_coverage, Float32(0.28))
+        s += ', "star_intensity": ' + _f32_json(self.star_intensity, Float32(0.0))
+        s += ', "ground_albedo": ' + _vec3_json_safe(self.ground_albedo, Vec3(0.18, 0.16, 0.14))
+        s += ', "enable_aerial": ' + ("true" if self.enable_aerial else "false")
+        s += ', "use_custom_sky_dome": ' + ("true" if self.use_custom_sky_dome else "false")
+        s += ', "sky_zenith_rgb": ' + _vec3_json_safe(self.sky_zenith_rgb)
+        s += ', "sky_horizon_rgb": ' + _vec3_json_safe(self.sky_horizon_rgb)
+        s += ', "sky_ground_rgb": ' + _vec3_json_safe(self.sky_ground_rgb, Vec3(0.02, 0.02, 0.03))
+        s += ', "sky_sun_lobe_rgb": ' + _vec3_json_safe(self.sky_sun_lobe_rgb, Vec3(1.0, 1.0, 1.0))
+        s += ', "sky_top_rgb": ' + String(UInt64(self.sky_top_rgb))
+        s += ', "sky_bottom_rgb": ' + String(UInt64(self.sky_bottom_rgb))
+        s += ', "enable_froxel_fog": ' + ("true" if self.enable_froxel_fog else "false")
+        s += ', "fog_density": ' + _f32_json(self.fog_density, Float32(0.008))
+        s += ', "fog_height_falloff": ' + _f32_json(self.fog_height_falloff, Float32(0.08))
+        s += ', "fog_anisotropy_g": ' + _f32_json(self.fog_anisotropy_g, Float32(0.72))
+        s += ', "fog_base_height_y": ' + _f32_json(self.fog_base_height_y, Float32(0.0))
+        s += ', "fog_albedo": ' + _vec3_json_safe(self.fog_albedo, Vec3(0.88, 0.91, 0.96))
+        s += ', "froxel_far_z": ' + _f32_json(self.froxel_far_z, Float32(180.0))
+        s += ', "enable_gpu_rain": ' + ("true" if self.enable_gpu_rain else "false")
+        s += ', "rain_intensity": ' + _f32_json(self.rain_intensity, Float32(0.0))
+        s += ', "weather_wetness": ' + _f32_json(self.weather_wetness, Float32(0.0))
+        s += ', "wind_velocity": ' + _vec3_json_safe(self.wind_velocity)
+        s += ', "bloom_intensity": ' + _f32_json(self.bloom_intensity, Float32(0.08))
+        s += ', "bloom_threshold": ' + _f32_json(self.bloom_threshold, Float32(0.90))
+        s += ', "glare_streak_strength": ' + _f32_json(self.glare_streak_strength, Float32(0.0))
+        s += ', "grade_saturation": ' + _f32_json(self.grade_saturation, Float32(1.0))
+        s += ', "grade_contrast": ' + _f32_json(self.grade_contrast, Float32(1.0))
+        s += ', "vignette_strength": ' + _f32_json(self.vignette_strength, Float32(0.0))
+        s += ', "sun_shadow_softness": ' + _f32_json(self.sun_shadow_softness, Float32(0.005))
+        s += "}"
+        return s
+
+    @staticmethod
+    def read_json(doc: JsonDocument, node: Int) -> Self:
+        var ae = Self()
+        if node < 0 or node >= len(doc.nodes) or doc.nodes[node].kind != 5:
+            return ae^
+        ae.has_override = doc.boolean(doc.object_get(node, "has_override"), ae.has_override)
+        ae.mood_name = doc.text(doc.object_get(node, "mood_name"), ae.mood_name)
+        var raw_dir = _read_finite_vec3_json(doc, doc.object_get(node, "sun_dir"), ae.sun_dir)
+        var raw_dir_lsq = raw_dir.length_squared()
+        ae.sun_dir = raw_dir.normalized() if (isfinite(raw_dir_lsq) and raw_dir_lsq > Float32(1.0e-8)) else ae.sun_dir
+        ae.sun_radiance = _read_finite_vec3_json(doc, doc.object_get(node, "sun_radiance"), ae.sun_radiance)
+        ae.ibl_intensity = _read_finite_f32_json(doc, doc.object_get(node, "ibl_intensity"), ae.ibl_intensity)
+        ae.exposure = _read_finite_f32_json(doc, doc.object_get(node, "exposure"), ae.exposure)
+        ae.turbidity = _read_finite_f32_json(doc, doc.object_get(node, "turbidity"), ae.turbidity)
+        ae.solar_intensity = _read_finite_f32_json(doc, doc.object_get(node, "solar_intensity"), ae.solar_intensity)
+        ae.aerial_km_per_unit = _read_finite_f32_json(doc, doc.object_get(node, "aerial_km_per_unit"), ae.aerial_km_per_unit)
+        ae.cloud_coverage = _read_finite_f32_json(doc, doc.object_get(node, "cloud_coverage"), ae.cloud_coverage)
+        ae.star_intensity = _read_finite_f32_json(doc, doc.object_get(node, "star_intensity"), ae.star_intensity)
+        ae.ground_albedo = _read_finite_vec3_json(doc, doc.object_get(node, "ground_albedo"), ae.ground_albedo)
+        ae.enable_aerial = doc.boolean(doc.object_get(node, "enable_aerial"), ae.enable_aerial)
+        ae.use_custom_sky_dome = doc.boolean(doc.object_get(node, "use_custom_sky_dome"), ae.use_custom_sky_dome)
+        ae.sky_zenith_rgb = _read_finite_vec3_json(doc, doc.object_get(node, "sky_zenith_rgb"), ae.sky_zenith_rgb)
+        ae.sky_horizon_rgb = _read_finite_vec3_json(doc, doc.object_get(node, "sky_horizon_rgb"), ae.sky_horizon_rgb)
+        ae.sky_ground_rgb = _read_finite_vec3_json(doc, doc.object_get(node, "sky_ground_rgb"), ae.sky_ground_rgb)
+        ae.sky_sun_lobe_rgb = _read_finite_vec3_json(doc, doc.object_get(node, "sky_sun_lobe_rgb"), ae.sky_sun_lobe_rgb)
+        ae.sky_top_rgb = UInt32(doc.u64(doc.object_get(node, "sky_top_rgb"), UInt64(ae.sky_top_rgb)) & UInt64(0xFFFFFFFF))
+        ae.sky_bottom_rgb = UInt32(doc.u64(doc.object_get(node, "sky_bottom_rgb"), UInt64(ae.sky_bottom_rgb)) & UInt64(0xFFFFFFFF))
+        ae.enable_froxel_fog = doc.boolean(doc.object_get(node, "enable_froxel_fog"), ae.enable_froxel_fog)
+        ae.fog_density = _read_finite_f32_json(doc, doc.object_get(node, "fog_density"), ae.fog_density)
+        ae.fog_height_falloff = _read_finite_f32_json(doc, doc.object_get(node, "fog_height_falloff"), ae.fog_height_falloff)
+        ae.fog_anisotropy_g = _read_finite_f32_json(doc, doc.object_get(node, "fog_anisotropy_g"), ae.fog_anisotropy_g)
+        ae.fog_base_height_y = _read_finite_f32_json(doc, doc.object_get(node, "fog_base_height_y"), ae.fog_base_height_y)
+        ae.fog_albedo = _read_finite_vec3_json(doc, doc.object_get(node, "fog_albedo"), ae.fog_albedo)
+        ae.froxel_far_z = _read_finite_f32_json(doc, doc.object_get(node, "froxel_far_z"), ae.froxel_far_z)
+        ae.enable_gpu_rain = doc.boolean(doc.object_get(node, "enable_gpu_rain"), ae.enable_gpu_rain)
+        ae.rain_intensity = _read_finite_f32_json(doc, doc.object_get(node, "rain_intensity"), ae.rain_intensity)
+        ae.weather_wetness = _read_finite_f32_json(doc, doc.object_get(node, "weather_wetness"), ae.weather_wetness)
+        ae.wind_velocity = _read_finite_vec3_json(doc, doc.object_get(node, "wind_velocity"), ae.wind_velocity)
+        ae.bloom_intensity = _read_finite_f32_json(doc, doc.object_get(node, "bloom_intensity"), ae.bloom_intensity)
+        ae.bloom_threshold = _read_finite_f32_json(doc, doc.object_get(node, "bloom_threshold"), ae.bloom_threshold)
+        ae.glare_streak_strength = _read_finite_f32_json(doc, doc.object_get(node, "glare_streak_strength"), ae.glare_streak_strength)
+        ae.grade_saturation = _read_finite_f32_json(doc, doc.object_get(node, "grade_saturation"), ae.grade_saturation)
+        ae.grade_contrast = _read_finite_f32_json(doc, doc.object_get(node, "grade_contrast"), ae.grade_contrast)
+        ae.vignette_strength = _read_finite_f32_json(doc, doc.object_get(node, "vignette_strength"), ae.vignette_strength)
+        ae.sun_shadow_softness = _read_finite_f32_json(doc, doc.object_get(node, "sun_shadow_softness"), ae.sun_shadow_softness)
+        return ae^
+
+
+struct StudioCachedProcMaterial(Copyable, Movable):
+    """Named procedural material cached in `FlintStudioState` for `procedural.create_mesh` & lazy GPU upload."""
+    var name: String
+    var preset: String
+    var mat_id: Int
+    var stage_mat: StageMaterial
+    var textures_uploaded_gpu: Bool
+
+    def __init__(
+        out self,
+        name: String = "",
+        preset: String = "",
+        mat_id: Int = -1,
+        stage_mat: StageMaterial = StageMaterial(),
+        textures_uploaded_gpu: Bool = False,
+    ):
+        self.name = name
+        self.preset = preset
+        self.mat_id = mat_id
+        self.stage_mat = stage_mat.copy()
+        self.textures_uploaded_gpu = textures_uploaded_gpu
+
+
+def _copy_proc_mat_dict(
+    src: Dict[String, StudioCachedProcMaterial]
+) -> Dict[String, StudioCachedProcMaterial]:
+    var dst = Dict[String, StudioCachedProcMaterial]()
+    for item in src.items():
+        dst[item.key] = item.value.copy()
+    return dst^
+
+
 struct EditorTransaction(Copyable, Movable):
     var op: Int
     var entity_id: Int
@@ -1599,6 +1884,15 @@ struct EditorTransaction(Copyable, Movable):
     """The save point before a load, so undoing the load knows whether the old file is clean again."""
     var load_leaves_clean: Bool
     """A plain load (not an autosave recovery) leaves the scene matching its file, so redo is clean."""
+    var changes_art_view: Bool
+    var prev_cam_pos: Vec3
+    var prev_cam_target: Vec3
+    var prev_fov_y_deg: Float32
+    var next_cam_pos: Vec3
+    var next_cam_target: Vec3
+    var next_fov_y_deg: Float32
+    var prev_art_env: StudioArtEnvState
+    var next_art_env: StudioArtEnvState
 
     def __init__(out self, op: Int = TX_PATCH_ENTITY, entity_id: Int = 0, label: String = "Edit"):
         self.op = op
@@ -1623,6 +1917,15 @@ struct EditorTransaction(Copyable, Movable):
         self.next_scene_path = String()
         self.prev_saved_tx_id = UInt64(0xFFFFFFFFFFFFFFFF)
         self.load_leaves_clean = False
+        self.changes_art_view = False
+        self.prev_cam_pos = Vec3()
+        self.prev_cam_target = Vec3()
+        self.prev_fov_y_deg = Float32(52.0)
+        self.next_cam_pos = Vec3()
+        self.next_cam_target = Vec3()
+        self.next_fov_y_deg = Float32(52.0)
+        self.prev_art_env = StudioArtEnvState()
+        self.next_art_env = StudioArtEnvState()
 
     def __init__(out self, *, copy: Self):
         self.op = copy.op
@@ -1647,6 +1950,15 @@ struct EditorTransaction(Copyable, Movable):
         self.next_scene_path = copy.next_scene_path
         self.prev_saved_tx_id = copy.prev_saved_tx_id
         self.load_leaves_clean = copy.load_leaves_clean
+        self.changes_art_view = copy.changes_art_view
+        self.prev_cam_pos = copy.prev_cam_pos
+        self.prev_cam_target = copy.prev_cam_target
+        self.prev_fov_y_deg = copy.prev_fov_y_deg
+        self.next_cam_pos = copy.next_cam_pos
+        self.next_cam_target = copy.next_cam_target
+        self.next_fov_y_deg = copy.next_fov_y_deg
+        self.prev_art_env = copy.prev_art_env.copy()
+        self.next_art_env = copy.next_art_env.copy()
 
     def approx_bytes(self) -> Int:
         return len(self.before_world_blob) + len(self.after_world_blob) + 128
@@ -2542,6 +2854,14 @@ struct FlintStudioState(Movable):
     var gallery_play_hud_active: Bool
     var _last_screen_w: Float32
     var _last_screen_h: Float32
+    var allow_lazy_headless_vulkan: Bool
+    var _suppress_undo_record: Bool
+    var art_env: StudioArtEnvState
+    var proc_materials: Dict[String, StudioCachedProcMaterial]
+    var _capture_cache_sig: UInt64
+    var _capture_cache_w: Int
+    var _capture_cache_h: Int
+    var _capture_cache_px: List[UInt32]
 
     def __init__(
         out self,
@@ -2752,6 +3072,14 @@ struct FlintStudioState(Movable):
         self.gallery_play_hud_active = False
         self._last_screen_w = Float32(max(320, width))
         self._last_screen_h = Float32(max(240, height))
+        self.allow_lazy_headless_vulkan = False
+        self._suppress_undo_record = False
+        self.art_env = StudioArtEnvState()
+        self.proc_materials = Dict[String, StudioCachedProcMaterial]()
+        self._capture_cache_sig = UInt64(0)
+        self._capture_cache_w = 0
+        self._capture_cache_h = 0
+        self._capture_cache_px = List[UInt32]()
         self.camera_rig = CameraRig(CAM_MODE_ORBIT_FOLLOW)
         # Editor views must reach straight top-down / bottom-up (Top view used to stop at 85 degrees).
         self.camera_rig.min_pitch_deg = Float32(-89.5)
@@ -7019,6 +7347,17 @@ struct FlintStudioState(Movable):
             n += 1
         return cand
 
+    def _art_camera_json(self) -> String:
+        return (
+            '{"eye": '
+            + _vec3_json_safe(self.cam_pos, Vec3(-6.5, 4.2, -9.5))
+            + ', "target": '
+            + _vec3_json_safe(self.cam_target, Vec3(0.0, 0.9, 1.0))
+            + ', "fov_deg": '
+            + _f32_json(self.fov_y_deg, Float32(52.0))
+            + "}"
+        )
+
     def save_scene_file(mut self, path: String = "") -> Bool:
         """Saves the Studio scene via `Scene.save_flscnb_file` (`.flscnb`/`.flscene`) or `Scene.save_flscn_file` (`.flscn`)."""
         _ = self.commit_pending_flmat_edit()
@@ -7042,7 +7381,26 @@ struct FlintStudioState(Movable):
         var ok: Bool
         if target.endswith(".flscn"):
             try:
-                ok = self.scene.save_flscn_file(target, self.app.world, self.registry)
+                var text = self.scene.save_flscn_string(self.app.world, self.registry)
+                var close_idx = text.rfind("}")
+                if close_idx >= 0:
+                    var before = String(text[byte=:close_idx]).rstrip(" \t\r\n")
+                    var combined = (
+                        before
+                        + ',\n  "art_env": '
+                        + self.art_env.write_json()
+                        + ',\n  "art_camera": '
+                        + self._art_camera_json()
+                        + "\n}\n"
+                    )
+                    var out_bytes = List[UInt8](combined.as_bytes())
+                    var probe = parse_json(out_bytes)
+                    if probe.valid:
+                        ok = write_file_durable(target, out_bytes)
+                    else:
+                        ok = False
+                else:
+                    ok = False
             except:
                 ok = False
         else:
@@ -7274,6 +7632,11 @@ struct FlintStudioState(Movable):
         var prev_ids = self.selected_entity_ids.copy()
         var prev_primary = self.selected_entity_id
         var prev_anchor = self.selection_anchor_id
+        var prev_cam_pos = self.cam_pos
+        var prev_cam_target = self.cam_target
+        var prev_fov = self.fov_y_deg
+        var prev_env = self.art_env.copy()
+        var was_overridden = self.art_env.has_override
         try:
             if is_json:
                 _ = self.scene.load_flscn_bytes(self.app.world, self.registry, raw, clear_existing=True)
@@ -7286,6 +7649,27 @@ struct FlintStudioState(Movable):
             self._sync_ecs_and_physics()
             self.push_toast("Failed to parse " + target, 2, 3.5)
             return False
+        if is_json:
+            var doc = parse_json(raw)
+            if doc.valid and doc.root >= 0:
+                var env_node = doc.object_get(doc.root, "art_env")
+                if env_node >= 0 and doc.nodes[env_node].kind == 5:
+                    self.art_env = StudioArtEnvState.read_json(doc, env_node)
+                else:
+                    self.art_env = StudioArtEnvState()
+                var cam_node = doc.object_get(doc.root, "art_camera")
+                if cam_node >= 0 and doc.nodes[cam_node].kind == 5:
+                    var eye = _read_finite_vec3_json(doc, doc.object_get(cam_node, "eye"), self.cam_pos)
+                    var tgt = _read_finite_vec3_json(doc, doc.object_get(cam_node, "target"), self.cam_target)
+                    var fov = _read_finite_f32_json(doc, doc.object_get(cam_node, "fov_deg"), self.fov_y_deg)
+                    var cam_lsq = (tgt - eye).length_squared()
+                    if isfinite(cam_lsq) and cam_lsq > Float32(1.0e-8):
+                        self.fov_y_deg = max(Float32(10.0), min(Float32(150.0), fov))
+                        self.look_at(eye, tgt)
+            else:
+                self.art_env = StudioArtEnvState()
+        else:
+            self.art_env = StudioArtEnvState()
         self.clear_selection()
         self.clipboard_editor_ids.clear()  # copied ids belonged to the old scene
         if len(self.app.world.entities) > 0 and self.app.world.entities[0].alive:
@@ -7320,6 +7704,10 @@ struct FlintStudioState(Movable):
             upload_default_studio_gpu_assets(self)
         self._reset_physics_world_and_sync()
         self._reset_pie_tweaks_for_scene()
+        if was_overridden or self.art_env.has_override:
+            self.apply_art_env_to_renderer()
+        self._sync_art_camera_to_render_plugin()
+        self.invalidate_capture_cache()
         if pie_world_unknown:
             # The pre-load world is a broken Play restore, not the user's scene: do not offer it as undo.
             self.push_toast("Play could not be restored; this load cannot be undone", 1, 4.0)
@@ -7337,6 +7725,15 @@ struct FlintStudioState(Movable):
                 top.next_scene_path = self.scene_file_path
                 top.prev_saved_tx_id = prev_saved
                 top.load_leaves_clean = not is_recovery
+                top.changes_art_view = True
+                top.prev_cam_pos = prev_cam_pos
+                top.prev_cam_target = prev_cam_target
+                top.prev_fov_y_deg = prev_fov
+                top.next_cam_pos = self.cam_pos
+                top.next_cam_target = self.cam_target
+                top.next_fov_y_deg = self.fov_y_deg
+                top.prev_art_env = prev_env^
+                top.next_art_env = self.art_env.copy()
         if is_recovery:
             self.mark_dirty(True)
             self._autosave_pending = False  # the recovered autosave is already the latest snapshot
@@ -8168,6 +8565,9 @@ struct FlintStudioState(Movable):
         coalesce_key: UInt64 = 0,
     ):
         self._ensure_editor_ids()  # new entities get their id before the after-blob is captured
+        self.invalidate_capture_cache()
+        if self._suppress_undo_record:
+            return
         if self.pie.mode != PIE_STOPPED:
             # Play-In-Editor edits are thrown away by `pie_stop` (it restores the pre-play world), so
             # they must not enter undo/redo: an entry here would replay a mid-simulation world after Stop.
@@ -9857,6 +10257,13 @@ struct FlintStudioState(Movable):
             self.scene_file_path = tx.prev_scene_path
             self._saved_tx_id = tx.prev_saved_tx_id  # clean again only if it was clean before the load
             self._reset_pie_tweaks_for_scene()
+        if tx.changes_art_view:
+            self.fov_y_deg = tx.prev_fov_y_deg
+            self.look_at(tx.prev_cam_pos, tx.prev_cam_target)
+            self.art_env = tx.prev_art_env.copy()
+            self.apply_art_env_to_renderer()
+            self._sync_art_camera_to_render_plugin()
+        self.invalidate_capture_cache()
         self.redo_stack.append(tx^)
         self._refresh_dirty_from_history()
         if self._active_tx_agent_id == 0 and tx_agent_id != 0:
@@ -9886,6 +10293,13 @@ struct FlintStudioState(Movable):
         if tx.changes_scene_path:
             self.scene_file_path = tx.next_scene_path
             self._reset_pie_tweaks_for_scene()
+        if tx.changes_art_view:
+            self.fov_y_deg = tx.next_fov_y_deg
+            self.look_at(tx.next_cam_pos, tx.next_cam_target)
+            self.art_env = tx.next_art_env.copy()
+            self.apply_art_env_to_renderer()
+            self._sync_art_camera_to_render_plugin()
+        self.invalidate_capture_cache()
         # Redo keeps the entry's original origin: whoever triggers the redo, it is still the edit of
         # whoever made it (an agent's MCP redo must not relabel the user's work as the agent's).
         var keep_agent = self._active_tx_agent_id
@@ -10274,6 +10688,7 @@ struct FlintStudioState(Movable):
         mcp_clients: Int = 0,
         input: InputState = InputState(),
         dt: Float32 = 1.0 / 60.0,
+        emit_ui: Bool = True,
     ):
         if self.pie.mode != PIE_PLAYING:
             snapshot_prev_global_transforms(self.app.world, self.app.pool)
@@ -10290,7 +10705,7 @@ struct FlintStudioState(Movable):
         if self.pie.mode != PIE_STOPPED:
             self._apply_pie_tweaks()
         var ed_fov = self.fov_y_deg
-        var ed_exp = Float32(1.08)
+        var ed_exp = self.art_env.exposure if self.art_env.has_override else Float32(1.08)
         if self.pie.mode != PIE_STOPPED:
             var fov_idx = self.pie_tweaks.find("camera.fov")
             if fov_idx >= 0 and self.pie_tweaks.tweaks[fov_idx].value != self.pie_tweaks.tweaks[fov_idx].default:
@@ -10340,7 +10755,7 @@ struct FlintStudioState(Movable):
         var font_copy = SdfFont()
         if rend_opt:
             ref renderer = rend_opt.value()[unsafe_offset=0]
-            if self.editor_font_slot == -2:
+            if emit_ui and self.editor_font_slot == -2:
                 self.editor_font_slot = -1
                 var face = SdfFont()
                 var reg_ok = (
@@ -10715,113 +11130,114 @@ struct FlintStudioState(Movable):
 
         # 3. Emit Studio DockSpace + Hierarchy + Inspector + Gizmos into RenderPluginStateResource.ui_draw_list
         var ui_copy = UiDrawList()
-        if self.anim_mode != UI_ANIM_INSTANT:
-            var safe_dt_t = Float32(0.0) if (not isfinite(dt) or dt < Float32(0.0)) else min(dt, Float32(0.1))
-            self.ui_time_sec += safe_dt_t
-        self.poll_agent_runtime(dt)
-        var rend_time_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
-        if rend_time_opt:
-            rend_time_opt.value()[unsafe_offset=0].ui_time_sec = self.ui_time_sec
+        if emit_ui:
+            if self.anim_mode != UI_ANIM_INSTANT:
+                var safe_dt_t = Float32(0.0) if (not isfinite(dt) or dt < Float32(0.0)) else min(dt, Float32(0.1))
+                self.ui_time_sec += safe_dt_t
+            self.poll_agent_runtime(dt)
+            var rend_time_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
+            if rend_time_opt:
+                rend_time_opt.value()[unsafe_offset=0].ui_time_sec = self.ui_time_sec
 
-        emit_studio_ui_draw_list(
-            ui_copy,
-            self,
-            font_slot,
-            font_copy,
-            screen_w,
-            screen_h,
-            gpu_ms=gpu_ms,
-            mounted_packs=mounted_packs,
-            mcp_clients=mcp_clients,
-            input=input,
-            dt=dt,
-        )
-        if rend_time_opt:
-            ref font_renderer = rend_time_opt.value()[]
-            if self.editor_font_slot >= 0 and self.ui_ctx.font.is_dirty():
-                if (not font_renderer.uses_vulkan() or
-                    font_renderer.gpu_slot[0].update_ui_font_atlas_slot(self.editor_font_slot, self.ui_ctx.font)):
-                    self.ui_ctx.font.mark_clean()
-                    font_renderer.cpu_ui_fonts[self.editor_font_slot] = self.ui_ctx.font.copy()
-            if self.editor_font_bold_slot >= 0 and self.ui_ctx.font_bold.is_dirty():
-                if (not font_renderer.uses_vulkan() or
-                    font_renderer.gpu_slot[0].update_ui_font_atlas_slot(self.editor_font_bold_slot, self.ui_ctx.font_bold)):
-                    self.ui_ctx.font_bold.mark_clean()
-                    font_renderer.cpu_ui_fonts[self.editor_font_bold_slot] = self.ui_ctx.font_bold.copy()
-            if self.editor_font_mono_slot >= 0 and self.ui_ctx.font_mono.is_dirty():
-                if (not font_renderer.uses_vulkan() or
-                    font_renderer.gpu_slot[0].update_ui_font_atlas_slot(self.editor_font_mono_slot, self.ui_ctx.font_mono)):
-                    self.ui_ctx.font_mono.mark_clean()
-                    font_renderer.cpu_ui_fonts[self.editor_font_mono_slot] = self.ui_ctx.font_mono.copy()
-        var nav_res = self.app.resources.get_ptr_mut[NavPluginStateResource]()
-        if nav_res:
-            nav_res.value()[unsafe_offset=0].draw_debug = self.show_navmesh_overlay
+            emit_studio_ui_draw_list(
+                ui_copy,
+                self,
+                font_slot,
+                font_copy,
+                screen_w,
+                screen_h,
+                gpu_ms=gpu_ms,
+                mounted_packs=mounted_packs,
+                mcp_clients=mcp_clients,
+                input=input,
+                dt=dt,
+            )
+            if rend_time_opt:
+                ref font_renderer = rend_time_opt.value()[]
+                if self.editor_font_slot >= 0 and self.ui_ctx.font.is_dirty():
+                    if (not font_renderer.uses_vulkan() or
+                        font_renderer.gpu_slot[0].update_ui_font_atlas_slot(self.editor_font_slot, self.ui_ctx.font)):
+                        self.ui_ctx.font.mark_clean()
+                        font_renderer.cpu_ui_fonts[self.editor_font_slot] = self.ui_ctx.font.copy()
+                if self.editor_font_bold_slot >= 0 and self.ui_ctx.font_bold.is_dirty():
+                    if (not font_renderer.uses_vulkan() or
+                        font_renderer.gpu_slot[0].update_ui_font_atlas_slot(self.editor_font_bold_slot, self.ui_ctx.font_bold)):
+                        self.ui_ctx.font_bold.mark_clean()
+                        font_renderer.cpu_ui_fonts[self.editor_font_bold_slot] = self.ui_ctx.font_bold.copy()
+                if self.editor_font_mono_slot >= 0 and self.ui_ctx.font_mono.is_dirty():
+                    if (not font_renderer.uses_vulkan() or
+                        font_renderer.gpu_slot[0].update_ui_font_atlas_slot(self.editor_font_mono_slot, self.ui_ctx.font_mono)):
+                        self.ui_ctx.font_mono.mark_clean()
+                        font_renderer.cpu_ui_fonts[self.editor_font_mono_slot] = self.ui_ctx.font_mono.copy()
+            var nav_res = self.app.resources.get_ptr_mut[NavPluginStateResource]()
+            if nav_res:
+                nav_res.value()[unsafe_offset=0].draw_debug = self.show_navmesh_overlay
 
-        if self.agent_bus.has_active_visuals():
-            var rw_ag = self.app.resources.get_ptr_mut[RenderWorld]()
-            if rw_ag:
-                _ = emit_agent_viewport_3d_overlays(
-                    self.agent_bus,
-                    rw_ag.value()[unsafe_offset=0].overlay_lines,
-                    self.ui_time_sec,
-                )
+            if self.agent_bus.has_active_visuals():
+                var rw_ag = self.app.resources.get_ptr_mut[RenderWorld]()
+                if rw_ag:
+                    _ = emit_agent_viewport_3d_overlays(
+                        self.agent_bus,
+                        rw_ag.value()[unsafe_offset=0].overlay_lines,
+                        self.ui_time_sec,
+                    )
 
-        if self.show_collider_overlay:
-            var rw_col = self.app.resources.get_ptr_mut[RenderWorld]()
-            if rw_col:
-                ref ol = rw_col.value()[unsafe_offset=0].overlay_lines
-                var col_line_color = UInt32(0xFF40D8FF)
-                var col_mask = self.app.world.bit_for[ColliderComponent]()
-                var col_ents = self.app.world.query_entities(col_mask)
-                for ci in range(len(col_ents)):
-                    var ce = col_ents[ci]
-                    var meta_c = self.app.world.get_ptr[StudioEntityMetaComponent](ce)
-                    if meta_c and not meta_c.value()[unsafe_offset=0].enabled:
-                        continue
-                    var c_opt = self.app.world.get_ptr[ColliderComponent](ce)
-                    if not c_opt:
-                        continue
-                    ref col = c_opt.value()[unsafe_offset=0]
-                    var wpos = Vec3()
-                    var wrot = Quat.identity()
-                    var gt_c = self.app.world.get_ptr[GlobalTransform](ce)
-                    if gt_c:
-                        wpos = gt_c.value()[unsafe_offset=0].translation
-                        wrot = gt_c.value()[unsafe_offset=0].rotation
-                    else:
-                        var lt_c = self.app.world.get_ptr[LocalTransform](ce)
-                        if lt_c:
-                            wpos = lt_c.value()[unsafe_offset=0].translation
-                            wrot = lt_c.value()[unsafe_offset=0].rotation
-                    var center = wpos + wrot.rotate(col.local_offset)
-                    var rot = (wrot * col.local_rot).normalized()
-                    var he = col.half_extents
-                    if col.shape == BODY_SHAPE_SPHERE:
-                        var r = max(Float32(0.05), col.radius)
-                        he = Vec3(r, r, r)
-                    elif col.shape == BODY_SHAPE_CAPSULE:
-                        var r = max(Float32(0.05), col.radius)
-                        he = Vec3(r, max(r, col.half_height + r), r)
-                    var c0 = center + rot.rotate(Vec3(-he.x, -he.y, -he.z))
-                    var c1 = center + rot.rotate(Vec3( he.x, -he.y, -he.z))
-                    var c2 = center + rot.rotate(Vec3( he.x, -he.y,  he.z))
-                    var c3 = center + rot.rotate(Vec3(-he.x, -he.y,  he.z))
-                    var c4 = center + rot.rotate(Vec3(-he.x,  he.y, -he.z))
-                    var c5 = center + rot.rotate(Vec3( he.x,  he.y, -he.z))
-                    var c6 = center + rot.rotate(Vec3( he.x,  he.y,  he.z))
-                    var c7 = center + rot.rotate(Vec3(-he.x,  he.y,  he.z))
-                    ol.add_line(c0, c1, col_line_color, Float32(1.5))
-                    ol.add_line(c1, c2, col_line_color, Float32(1.5))
-                    ol.add_line(c2, c3, col_line_color, Float32(1.5))
-                    ol.add_line(c3, c0, col_line_color, Float32(1.5))
-                    ol.add_line(c4, c5, col_line_color, Float32(1.5))
-                    ol.add_line(c5, c6, col_line_color, Float32(1.5))
-                    ol.add_line(c6, c7, col_line_color, Float32(1.5))
-                    ol.add_line(c7, c4, col_line_color, Float32(1.5))
-                    ol.add_line(c0, c4, col_line_color, Float32(1.5))
-                    ol.add_line(c1, c5, col_line_color, Float32(1.5))
-                    ol.add_line(c2, c6, col_line_color, Float32(1.5))
-                    ol.add_line(c3, c7, col_line_color, Float32(1.5))
+            if self.show_collider_overlay:
+                var rw_col = self.app.resources.get_ptr_mut[RenderWorld]()
+                if rw_col:
+                    ref ol = rw_col.value()[unsafe_offset=0].overlay_lines
+                    var col_line_color = UInt32(0xFF40D8FF)
+                    var col_mask = self.app.world.bit_for[ColliderComponent]()
+                    var col_ents = self.app.world.query_entities(col_mask)
+                    for ci in range(len(col_ents)):
+                        var ce = col_ents[ci]
+                        var meta_c = self.app.world.get_ptr[StudioEntityMetaComponent](ce)
+                        if meta_c and not meta_c.value()[unsafe_offset=0].enabled:
+                            continue
+                        var c_opt = self.app.world.get_ptr[ColliderComponent](ce)
+                        if not c_opt:
+                            continue
+                        ref col = c_opt.value()[unsafe_offset=0]
+                        var wpos = Vec3()
+                        var wrot = Quat.identity()
+                        var gt_c = self.app.world.get_ptr[GlobalTransform](ce)
+                        if gt_c:
+                            wpos = gt_c.value()[unsafe_offset=0].translation
+                            wrot = gt_c.value()[unsafe_offset=0].rotation
+                        else:
+                            var lt_c = self.app.world.get_ptr[LocalTransform](ce)
+                            if lt_c:
+                                wpos = lt_c.value()[unsafe_offset=0].translation
+                                wrot = lt_c.value()[unsafe_offset=0].rotation
+                        var center = wpos + wrot.rotate(col.local_offset)
+                        var rot = (wrot * col.local_rot).normalized()
+                        var he = col.half_extents
+                        if col.shape == BODY_SHAPE_SPHERE:
+                            var r = max(Float32(0.05), col.radius)
+                            he = Vec3(r, r, r)
+                        elif col.shape == BODY_SHAPE_CAPSULE:
+                            var r = max(Float32(0.05), col.radius)
+                            he = Vec3(r, max(r, col.half_height + r), r)
+                        var c0 = center + rot.rotate(Vec3(-he.x, -he.y, -he.z))
+                        var c1 = center + rot.rotate(Vec3( he.x, -he.y, -he.z))
+                        var c2 = center + rot.rotate(Vec3( he.x, -he.y,  he.z))
+                        var c3 = center + rot.rotate(Vec3(-he.x, -he.y,  he.z))
+                        var c4 = center + rot.rotate(Vec3(-he.x,  he.y, -he.z))
+                        var c5 = center + rot.rotate(Vec3( he.x,  he.y, -he.z))
+                        var c6 = center + rot.rotate(Vec3( he.x,  he.y,  he.z))
+                        var c7 = center + rot.rotate(Vec3(-he.x,  he.y,  he.z))
+                        ol.add_line(c0, c1, col_line_color, Float32(1.5))
+                        ol.add_line(c1, c2, col_line_color, Float32(1.5))
+                        ol.add_line(c2, c3, col_line_color, Float32(1.5))
+                        ol.add_line(c3, c0, col_line_color, Float32(1.5))
+                        ol.add_line(c4, c5, col_line_color, Float32(1.5))
+                        ol.add_line(c5, c6, col_line_color, Float32(1.5))
+                        ol.add_line(c6, c7, col_line_color, Float32(1.5))
+                        ol.add_line(c7, c4, col_line_color, Float32(1.5))
+                        ol.add_line(c0, c4, col_line_color, Float32(1.5))
+                        ol.add_line(c1, c5, col_line_color, Float32(1.5))
+                        ol.add_line(c2, c6, col_line_color, Float32(1.5))
+                        ol.add_line(c3, c7, col_line_color, Float32(1.5))
 
         var has_point_light = False
         var pl_mask = self.app.world.bit_for[PointLightComponent]()
@@ -10900,6 +11316,659 @@ struct FlintStudioState(Movable):
         self._invoke_event_swap_hooks()
         _ = self.app.world.advance_tick()
         self._sync_compat_view()
+
+    def invalidate_capture_cache(mut self):
+        self._capture_cache_sig = UInt64(0)
+        self._capture_cache_w = 0
+        self._capture_cache_h = 0
+        self._capture_cache_px.clear()
+
+    def _sync_art_camera_to_render_plugin(mut self):
+        var ed_exp = self.art_env.exposure if self.art_env.has_override else Float32(1.08)
+        var ed_cam = RenderCameraPacket(
+            self.cam_pos,
+            self.cam_pos + self.cam_fwd * Float32(10.0),
+            Vec3(0.0, 1.0, 0.0),
+            self.fov_y_deg,
+            self.near_z,
+            Float32(1000.0),
+            ed_exp,
+        )
+        var rps_opt = self.app.resources.get_ptr_mut[RenderPluginStateResource]()
+        if rps_opt:
+            rps_opt.value()[unsafe_offset=0].editor_camera_override = (self.pie.mode != PIE_PLAYING) or self.pie_camera_ejected
+            rps_opt.value()[unsafe_offset=0].editor_camera = ed_cam
+            rps_opt.value()[unsafe_offset=0].has_editor_camera = True
+        var rw_opt = self.app.resources.get_ptr_mut[RenderWorld]()
+        if rw_opt:
+            rw_opt.value()[unsafe_offset=0].camera = ed_cam
+
+    def _upsert_environment_component(
+        mut self,
+        sun_dir: Vec3,
+        sun_radiance: Vec3,
+        ibl_intensity: Float32,
+        exposure: Float32,
+        turbidity: Float32,
+    ):
+        var env_mask = self.app.world.bit_for[EnvironmentComponent]()
+        var env_ents = self.app.world.query_entities(env_mask)
+        if len(env_ents) > 0:
+            var ec_opt = self.app.world.get_ptr_mut[EnvironmentComponent](env_ents[0])
+            if ec_opt:
+                ref ec = ec_opt.value()[unsafe_offset=0]
+                ec.sun_dir = sun_dir.normalized() if sun_dir.length_squared() > Float32(1.0e-8) else Vec3(0.45, 0.22, 0.87).normalized()
+                ec.sun_radiance = sun_radiance
+                ec.ibl_intensity = max(Float32(0.0), ibl_intensity)
+                ec.exposure = max(Float32(0.05), exposure)
+                ec.turbidity = max(Float32(0.5), turbidity)
+                ec.enabled = True
+                self.bump_scene_version()
+                self._sync_compat_view()
+        self.bump_scene_version()
+
+    def apply_art_env_to_renderer(mut self):
+        var rend_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
+        if not rend_opt:
+            return
+        ref ren = rend_opt.value()[unsafe_offset=0]
+        if not self.art_env.has_override:
+            ren.sky_top_rgb = UInt32(0x101828)
+            ren.sky_bottom_rgb = UInt32(0x1E2D46)
+            if ren.uses_vulkan():
+                ref gpu = ren.gpu_slot[0]
+                gpu.upload_ibl_environment(
+                    bake_bc6h_ibl_cubemap_and_sh9(
+                        SkyDomeParams(uniform_furnace=False),
+                        base_dim=gpu.env_cube_dim,
+                        mip_levels=gpu.env_mip_levels,
+                    )
+                )
+                gpu.enable_aerial_perspective = False
+                gpu.aerial_sigma_ext = Vec3()
+                gpu.aerial_r_term = Vec3()
+                gpu.aerial_m_term = Vec3()
+                gpu.aerial_mie_g = Float32(0.80)
+                gpu.enable_froxel_fog = False
+                gpu.fog_density = Float32(0.008)
+                gpu.fog_height_falloff = Float32(0.08)
+                gpu.fog_anisotropy_g = Float32(0.72)
+                gpu.fog_base_height_y = Float32(0.0)
+                gpu.fog_albedo = Vec3(0.88, 0.91, 0.96)
+                gpu.froxel_far_z = Float32(180.0)
+                gpu.enable_gpu_rain = False
+                gpu.rain_intensity = Float32(0.0)
+                gpu.weather_wetness = Float32(0.0)
+                gpu.wind_velocity = Vec3(2.2, -0.4, 1.3)
+                gpu.bloom_intensity = Float32(0.0)
+                gpu.bloom_threshold = Float32(0.0)
+                gpu.glare_streak_strength = Float32(0.0)
+                gpu.grade_saturation = Float32(1.0)
+                gpu.grade_contrast = Float32(1.0)
+                gpu.camera_lens.vignette_strength = Float32(0.0)
+                gpu.sun_shadow_softness = Float32(0.005)
+                gpu.exposure = Float32(1.0)
+                gpu.ibl_intensity = Float32(1.0)
+                gpu.sun_dir = Vec3(0.38, 0.80, -0.46).normalized()
+                gpu.sun_radiance = Vec3(3.2, 3.0, 2.75)
+                gpu.cloud_coverage = Float32(0.0)
+                gpu.star_intensity = Float32(0.0)
+                gpu.sky_zenith_clear = Vec3(0.0, 0.0, 0.0)
+                gpu.sky_horizon_clear = Vec3(0.0, 0.0, 0.0)
+            var rw_def = self.app.resources.get_ptr_mut[RenderWorld]()
+            if rw_def:
+                rw_def.value()[unsafe_offset=0].sun_dir = Vec3(0.38, 0.80, -0.46).normalized()
+                rw_def.value()[unsafe_offset=0].sun_radiance = Vec3(3.2, 3.0, 2.75)
+                rw_def.value()[unsafe_offset=0].ibl_intensity = Float32(1.0)
+                rw_def.value()[unsafe_offset=0].camera.exposure = Float32(1.08)
+            return
+
+        ref ae = self.art_env
+        if ae.use_custom_sky_dome:
+            if ren.uses_vulkan():
+                ref gpu = ren.gpu_slot[0]
+                var dome = SkyDomeParams()
+                dome.zenith_rgb = ae.sky_zenith_rgb
+                dome.horizon_rgb = ae.sky_horizon_rgb
+                dome.ground_rgb = ae.sky_ground_rgb
+                dome.sun_dir = ae.sun_dir
+                dome.sun_lobe_rgb = ae.sky_sun_lobe_rgb
+                var ibl = bake_bc6h_ibl_cubemap_and_sh9(
+                    dome, base_dim=gpu.env_cube_dim, mip_levels=gpu.env_mip_levels
+                )
+                gpu.upload_ibl_environment(ibl)
+                gpu.enable_aerial_perspective = ae.enable_aerial
+                gpu.sky_zenith_clear = ae.sky_zenith_rgb
+                gpu.sky_horizon_clear = ae.sky_horizon_rgb
+                gpu.cloud_coverage = ae.cloud_coverage
+                gpu.star_intensity = ae.star_intensity
+        else:
+            var atmo = BrunetonAtmosphereParams(
+                sun_dir=ae.sun_dir,
+                turbidity=ae.turbidity,
+                solar_intensity=ae.solar_intensity,
+                aerial_km_per_unit=ae.aerial_km_per_unit,
+                cloud_coverage=ae.cloud_coverage,
+                star_intensity=ae.star_intensity,
+            )
+            atmo.ground_albedo = ae.ground_albedo
+            ren.set_bruneton_atmosphere(atmo, enable_aerial=ae.enable_aerial)
+
+        ren.sky_top_rgb = ae.sky_top_rgb
+        ren.sky_bottom_rgb = ae.sky_bottom_rgb
+        if ren.uses_vulkan():
+            ref gpu = ren.gpu_slot[0]
+            if ae.mood_name == "moonlit_fog":
+                gpu.sky_zenith_clear = ae.sky_zenith_rgb
+                gpu.sky_horizon_clear = ae.sky_horizon_rgb
+            gpu.enable_froxel_fog = ae.enable_froxel_fog
+            gpu.fog_density = ae.fog_density
+            gpu.fog_height_falloff = ae.fog_height_falloff
+            gpu.fog_anisotropy_g = ae.fog_anisotropy_g
+            gpu.fog_base_height_y = ae.fog_base_height_y
+            gpu.fog_albedo = ae.fog_albedo
+            gpu.froxel_far_z = ae.froxel_far_z
+            gpu.enable_gpu_rain = ae.enable_gpu_rain
+            gpu.rain_intensity = ae.rain_intensity
+            gpu.weather_wetness = ae.weather_wetness
+            gpu.wind_velocity = ae.wind_velocity
+            gpu.bloom_intensity = ae.bloom_intensity
+            gpu.bloom_threshold = ae.bloom_threshold
+            gpu.glare_streak_strength = ae.glare_streak_strength
+            gpu.grade_saturation = ae.grade_saturation
+            gpu.grade_contrast = ae.grade_contrast
+            gpu.camera_lens.vignette_strength = ae.vignette_strength
+            gpu.sun_shadow_softness = ae.sun_shadow_softness
+            gpu.sun_dir = ae.sun_dir
+            gpu.sun_radiance = ae.sun_radiance
+            gpu.ibl_intensity = ae.ibl_intensity
+            gpu.exposure = ae.exposure
+            gpu.cloud_coverage = ae.cloud_coverage
+            gpu.star_intensity = ae.star_intensity
+        var rw_opt = self.app.resources.get_ptr_mut[RenderWorld]()
+        if rw_opt:
+            rw_opt.value()[unsafe_offset=0].sun_dir = ae.sun_dir
+            rw_opt.value()[unsafe_offset=0].sun_radiance = ae.sun_radiance
+            rw_opt.value()[unsafe_offset=0].ibl_intensity = ae.ibl_intensity
+            rw_opt.value()[unsafe_offset=0].camera.exposure = ae.exposure
+
+    def apply_mood_preset(mut self, preset: String, update_ecs: Bool = True) -> Bool:
+        """Applies one of the 6 Creative 3D mood presets (`golden_hour`, `overcast_studio`, `neon_rain`,
+        `moonlit_fog`, `stylized_meadow`, `void_gallery`), matching `Stage3D.mood`."""
+        var eff = String(preset.strip()).lower()
+        if (
+            eff != "golden_hour"
+            and eff != "overcast_studio"
+            and eff != "neon_rain"
+            and eff != "moonlit_fog"
+            and eff != "stylized_meadow"
+            and eff != "void_gallery"
+        ):
+            return False
+
+        var ae = StudioArtEnvState()
+        ae.has_override = True
+        ae.mood_name = eff
+        if eff == "overcast_studio":
+            ae.sun_dir = Vec3(0.28, 0.88, -0.38).normalized()
+            ae.turbidity = Float32(2.2)
+            ae.solar_intensity = Float32(2.4)
+            ae.aerial_km_per_unit = Float32(0.004)
+            ae.cloud_coverage = Float32(0.88)
+            ae.star_intensity = Float32(0.0)
+            ae.ground_albedo = Vec3(0.22, 0.22, 0.23)
+            ae.enable_aerial = True
+            ae.use_custom_sky_dome = False
+            ae.sky_top_rgb = UInt32(0x7A8794)
+            ae.sky_bottom_rgb = UInt32(0xBAC4CE)
+            ae.enable_froxel_fog = True
+            ae.fog_density = Float32(0.004)
+            ae.fog_height_falloff = Float32(0.04)
+            ae.fog_anisotropy_g = Float32(0.35)
+            ae.fog_base_height_y = Float32(0.0)
+            ae.fog_albedo = Vec3(0.76, 0.80, 0.85)
+            ae.froxel_far_z = Float32(140.0)
+            ae.enable_gpu_rain = False
+            ae.rain_intensity = Float32(0.0)
+            ae.weather_wetness = Float32(0.0)
+            ae.wind_velocity = Vec3(0.0, 0.0, 0.0)
+            ae.bloom_intensity = Float32(0.04)
+            ae.bloom_threshold = Float32(1.10)
+            ae.glare_streak_strength = Float32(0.0)
+            ae.grade_saturation = Float32(0.95)
+            ae.grade_contrast = Float32(0.98)
+            ae.vignette_strength = Float32(0.08)
+            ae.sun_shadow_softness = Float32(0.045)
+            ae.sun_radiance = Vec3(1.35, 1.38, 1.42)
+            ae.ibl_intensity = Float32(1.35)
+            ae.exposure = Float32(1.00)
+        elif eff == "neon_rain":
+            ae.sun_dir = Vec3(-0.32, 0.35, -0.88).normalized()
+            ae.turbidity = Float32(1.6)
+            ae.solar_intensity = Float32(0.45)
+            ae.aerial_km_per_unit = Float32(0.005)
+            ae.cloud_coverage = Float32(0.55)
+            ae.star_intensity = Float32(0.0)
+            ae.ground_albedo = Vec3(0.02, 0.02, 0.03)
+            ae.enable_aerial = False
+            ae.use_custom_sky_dome = True
+            ae.sky_zenith_rgb = Vec3(0.025, 0.035, 0.085)
+            ae.sky_horizon_rgb = Vec3(0.08, 0.055, 0.14)
+            ae.sky_ground_rgb = Vec3(0.02, 0.02, 0.03)
+            ae.sky_sun_lobe_rgb = Vec3(0.4, 0.5, 0.9)
+            ae.sky_top_rgb = UInt32(0x0B1024)
+            ae.sky_bottom_rgb = UInt32(0x221638)
+            ae.enable_froxel_fog = True
+            ae.fog_density = Float32(0.014)
+            ae.fog_height_falloff = Float32(0.09)
+            ae.fog_anisotropy_g = Float32(0.68)
+            ae.fog_base_height_y = Float32(0.0)
+            ae.fog_albedo = Vec3(0.22, 0.28, 0.42)
+            ae.froxel_far_z = Float32(120.0)
+            ae.enable_gpu_rain = True
+            ae.rain_intensity = Float32(0.85)
+            ae.weather_wetness = Float32(0.92)
+            ae.wind_velocity = Vec3(1.8, -0.6, 0.9)
+            ae.bloom_intensity = Float32(0.28)
+            ae.bloom_threshold = Float32(0.65)
+            ae.glare_streak_strength = Float32(0.22)
+            ae.grade_saturation = Float32(1.18)
+            ae.grade_contrast = Float32(1.12)
+            ae.vignette_strength = Float32(0.28)
+            ae.sun_shadow_softness = Float32(0.020)
+            ae.sun_radiance = Vec3(0.28, 0.38, 0.68)
+            ae.ibl_intensity = Float32(0.48)
+            ae.exposure = Float32(1.18)
+        elif eff == "moonlit_fog":
+            ae.sun_dir = Vec3(-0.28, 0.44, -0.85).normalized()
+            ae.turbidity = Float32(1.10)
+            ae.solar_intensity = Float32(0.85)
+            ae.aerial_km_per_unit = Float32(0.006)
+            ae.cloud_coverage = Float32(0.22)
+            ae.star_intensity = Float32(1.25)
+            ae.ground_albedo = Vec3(0.04, 0.05, 0.08)
+            ae.enable_aerial = True
+            ae.use_custom_sky_dome = False
+            ae.sky_zenith_rgb = Vec3(0.012, 0.020, 0.055)
+            ae.sky_horizon_rgb = Vec3(0.045, 0.065, 0.125)
+            ae.sky_top_rgb = UInt32(0x081126)
+            ae.sky_bottom_rgb = UInt32(0x1D2E4D)
+            ae.enable_froxel_fog = True
+            ae.fog_density = Float32(0.022)
+            ae.fog_height_falloff = Float32(0.14)
+            ae.fog_anisotropy_g = Float32(0.76)
+            ae.fog_base_height_y = Float32(0.0)
+            ae.fog_albedo = Vec3(0.42, 0.54, 0.78)
+            ae.froxel_far_z = Float32(110.0)
+            ae.enable_gpu_rain = False
+            ae.rain_intensity = Float32(0.0)
+            ae.weather_wetness = Float32(0.15)
+            ae.wind_velocity = Vec3(0.0, 0.0, 0.0)
+            ae.bloom_intensity = Float32(0.16)
+            ae.bloom_threshold = Float32(0.75)
+            ae.glare_streak_strength = Float32(0.06)
+            ae.grade_saturation = Float32(0.88)
+            ae.grade_contrast = Float32(1.08)
+            ae.vignette_strength = Float32(0.26)
+            ae.sun_shadow_softness = Float32(0.015)
+            ae.sun_radiance = Vec3(0.42, 0.55, 0.92)
+            ae.ibl_intensity = Float32(0.42)
+            ae.exposure = Float32(1.22)
+        elif eff == "stylized_meadow":
+            ae.sun_dir = Vec3(0.38, 0.76, 0.52).normalized()
+            ae.turbidity = Float32(0.85)
+            ae.solar_intensity = Float32(6.2)
+            ae.aerial_km_per_unit = Float32(0.0035)
+            ae.cloud_coverage = Float32(0.42)
+            ae.star_intensity = Float32(0.0)
+            ae.ground_albedo = Vec3(0.16, 0.24, 0.12)
+            ae.enable_aerial = True
+            ae.use_custom_sky_dome = False
+            ae.sky_top_rgb = UInt32(0x3478C6)
+            ae.sky_bottom_rgb = UInt32(0xA8D4F5)
+            ae.enable_froxel_fog = True
+            ae.fog_density = Float32(0.0025)
+            ae.fog_height_falloff = Float32(0.05)
+            ae.fog_anisotropy_g = Float32(0.65)
+            ae.fog_base_height_y = Float32(0.0)
+            ae.fog_albedo = Vec3(0.75, 0.88, 1.0)
+            ae.froxel_far_z = Float32(220.0)
+            ae.enable_gpu_rain = False
+            ae.rain_intensity = Float32(0.0)
+            ae.weather_wetness = Float32(0.0)
+            ae.wind_velocity = Vec3(0.0, 0.0, 0.0)
+            ae.bloom_intensity = Float32(0.08)
+            ae.bloom_threshold = Float32(0.95)
+            ae.glare_streak_strength = Float32(0.0)
+            ae.grade_saturation = Float32(1.20)
+            ae.grade_contrast = Float32(1.04)
+            ae.vignette_strength = Float32(0.10)
+            ae.sun_shadow_softness = Float32(0.008)
+            ae.sun_radiance = Vec3(3.8, 3.65, 3.35)
+            ae.ibl_intensity = Float32(1.18)
+            ae.exposure = Float32(1.02)
+        elif eff == "void_gallery":
+            ae.sun_dir = Vec3(0.42, 0.74, -0.52).normalized()
+            ae.turbidity = Float32(1.0)
+            ae.solar_intensity = Float32(2.8)
+            ae.cloud_coverage = Float32(0.0)
+            ae.star_intensity = Float32(0.0)
+            ae.enable_aerial = False
+            ae.use_custom_sky_dome = True
+            ae.sky_zenith_rgb = Vec3(0.035, 0.038, 0.045)
+            ae.sky_horizon_rgb = Vec3(0.065, 0.070, 0.082)
+            ae.sky_ground_rgb = Vec3(0.025, 0.025, 0.028)
+            ae.sky_sun_lobe_rgb = Vec3(1.8, 1.75, 1.65)
+            ae.sky_top_rgb = UInt32(0x14161B)
+            ae.sky_bottom_rgb = UInt32(0x22262E)
+            ae.enable_froxel_fog = False
+            ae.fog_density = Float32(0.0)
+            ae.enable_gpu_rain = False
+            ae.rain_intensity = Float32(0.0)
+            ae.weather_wetness = Float32(0.0)
+            ae.wind_velocity = Vec3(0.0, 0.0, 0.0)
+            ae.bloom_intensity = Float32(0.05)
+            ae.bloom_threshold = Float32(1.05)
+            ae.glare_streak_strength = Float32(0.0)
+            ae.grade_saturation = Float32(1.00)
+            ae.grade_contrast = Float32(1.05)
+            ae.vignette_strength = Float32(0.22)
+            ae.sun_shadow_softness = Float32(0.010)
+            ae.sun_radiance = Vec3(2.8, 2.75, 2.65)
+            ae.ibl_intensity = Float32(0.62)
+            ae.exposure = Float32(1.00)
+        else:
+            # golden_hour
+            ae.sun_dir = Vec3(0.45, 0.22, 0.87).normalized()
+            ae.turbidity = Float32(1.35)
+            ae.solar_intensity = Float32(7.5)
+            ae.aerial_km_per_unit = Float32(0.008)
+            ae.cloud_coverage = Float32(0.35)
+            ae.star_intensity = Float32(0.0)
+            ae.ground_albedo = Vec3(0.20, 0.14, 0.09)
+            ae.enable_aerial = True
+            ae.use_custom_sky_dome = False
+            ae.sky_top_rgb = UInt32(0x2B4878)
+            ae.sky_bottom_rgb = UInt32(0xF29F58)
+            ae.enable_froxel_fog = True
+            ae.fog_density = Float32(0.0022)
+            ae.fog_height_falloff = Float32(0.12)
+            ae.fog_anisotropy_g = Float32(0.78)
+            ae.fog_base_height_y = Float32(-0.5)
+            ae.fog_albedo = Vec3(1.0, 0.78, 0.55)
+            ae.froxel_far_z = Float32(180.0)
+            ae.enable_gpu_rain = False
+            ae.rain_intensity = Float32(0.0)
+            ae.weather_wetness = Float32(0.0)
+            ae.wind_velocity = Vec3(0.0, 0.0, 0.0)
+            ae.bloom_intensity = Float32(0.14)
+            ae.bloom_threshold = Float32(0.85)
+            ae.glare_streak_strength = Float32(0.08)
+            ae.grade_saturation = Float32(1.10)
+            ae.grade_contrast = Float32(1.06)
+            ae.vignette_strength = Float32(0.18)
+            ae.sun_shadow_softness = Float32(0.012)
+            ae.sun_radiance = Vec3(4.8, 2.55, 0.95)
+            ae.ibl_intensity = Float32(1.10)
+            ae.exposure = Float32(1.05)
+
+        var s_dir = ae.sun_dir
+        var s_rad = ae.sun_radiance
+        var s_ibl = ae.ibl_intensity
+        var s_exp = ae.exposure
+        var s_turb = ae.turbidity
+        self.art_env = ae^
+        if update_ecs:
+            self._upsert_environment_component(s_dir, s_rad, s_ibl, s_exp, s_turb)
+        self.apply_art_env_to_renderer()
+        self.invalidate_capture_cache()
+        return True
+
+    def sync_proc_materials_to_gpu(mut self):
+        var rend_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
+        if not rend_opt:
+            return
+        ref renderer = rend_opt.value()[unsafe_offset=0]
+        if not renderer.uses_vulkan():
+            return
+        var keys = List[String]()
+        for item in self.proc_materials.items():
+            if not item.value.textures_uploaded_gpu:
+                keys.append(item.key)
+        for ki in range(len(keys)):
+            var k = keys[ki]
+            var entry_opt = self.proc_materials.get(k)
+            if not entry_opt:
+                continue
+            var entry = entry_opt.value().copy()
+            var mid = entry.mat_id
+            if mid < 0 or mid >= len(renderer.materials):
+                continue
+            ref sm = entry.stage_mat
+            var ma = sm.asset.copy()
+            if sm.pending_albedo_w > 0 and sm.pending_albedo_h > 0 and len(sm.pending_albedo_px) >= sm.pending_albedo_w * sm.pending_albedo_h:
+                var slot = renderer.upload_procedural_texture(
+                    sm.pending_albedo_px, sm.pending_albedo_w, sm.pending_albedo_h, 0, srgb=True, generate_mips=True
+                )
+                if slot >= 0:
+                    ma.set_albedo_slot(slot)
+            if sm.pending_normal_w > 0 and sm.pending_normal_h > 0 and len(sm.pending_normal_px) >= sm.pending_normal_w * sm.pending_normal_h:
+                var slot = renderer.upload_procedural_texture(
+                    sm.pending_normal_px, sm.pending_normal_w, sm.pending_normal_h, 1, srgb=False, generate_mips=True
+                )
+                if slot >= 0:
+                    ma.set_normal_slot(slot)
+            if sm.pending_orm_w > 0 and sm.pending_orm_h > 0 and len(sm.pending_orm_px) >= sm.pending_orm_w * sm.pending_orm_h:
+                var slot = renderer.upload_procedural_texture(
+                    sm.pending_orm_px, sm.pending_orm_w, sm.pending_orm_h, 2, srgb=False, generate_mips=True
+                )
+                if slot >= 0:
+                    ma.set_orm_slot(slot)
+            if sm.kind == STAGE_MAT_GLASS:
+                var g = sm.glass_params.copy()
+                g.material_id = mid
+                ma.base_color = Vec3(g.tint.x * g.opacity, g.tint.y * g.opacity, g.tint.z * g.opacity)
+                ma.roughness = g.roughness
+                ma.metallic = Float32(0.0)
+                ma.opacity = max(Float32(0.25), min(Float32(1.0), g.opacity))
+            renderer.update_material_asset_deferred(mid, ma)
+            entry.stage_mat.asset = ma^
+            entry.textures_uploaded_gpu = True
+            self.proc_materials[k] = entry^
+
+    def _compute_capture_sig(self, req_w: Int, req_h: Int, uses_vk: Bool, n_mats: Int, n_meshes: Int) -> UInt64:
+        var w = BlobWriter()
+        w.u64(self.state_hash())
+        w.vec3(self.cam_pos)
+        w.vec3(self.cam_fwd)
+        w.vec3(self.cam_up)
+        w.f32(self.fov_y_deg)
+        w.f32(self.near_z)
+        w.u64(self.art_env.hash64())
+        w.f32(self.preview_impact_blend)
+        w.integer(1 if self.preview_impact_invert else 0)
+        w.integer(1 if self.preview_shockwave_active else 0)
+        w.f32(self.preview_shockwave_radius)
+        w.integer(self.pie.mode)
+        w.integer(self.pie.ticks_simulated)
+        w.integer(self.sim_tick)
+        w.integer(self.selected_entity_id)
+        w.integer(req_w)
+        w.integer(req_h)
+        w.integer(1 if uses_vk else 0)
+        w.integer(n_mats)
+        w.integer(n_meshes)
+        var h = fnv64(w.data)
+        return h if h != 0 else UInt64(1)
+
+    def render_viewport_capture(
+        mut self, width: Int, height: Int, suppress_stdio: Bool = False
+    ) -> Tuple[Int, Int, List[UInt32]]:
+        """Renders the clean 3D viewport (without DockSpace UI overlays) for headless / `--mcp-stdio`
+        `render.capture_viewport`, lazily initializing headless Vulkan if enabled and available."""
+        var req_w = max(64, min(2048, width))
+        var req_h = max(64, min(2048, height))
+        var rend_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
+        if not rend_opt:
+            var blank = List[UInt32](length=req_w * req_h, fill=UInt32(0xFF101828))
+            return (req_w, req_h, blank^)
+
+        ref renderer = rend_opt.value()[unsafe_offset=0]
+        if self.allow_lazy_headless_vulkan and not renderer.uses_vulkan():
+            if renderer.try_enable_headless_vulkan(req_w, req_h, suppress_stdio=suppress_stdio):
+                self.apply_art_env_to_renderer()
+                self.sync_proc_materials_to_gpu()
+                self.invalidate_capture_cache()
+        elif renderer.uses_vulkan():
+            self.sync_proc_materials_to_gpu()
+
+        var sig = self._compute_capture_sig(
+            req_w,
+            req_h,
+            renderer.uses_vulkan(),
+            len(renderer.materials),
+            len(renderer.cpu_meshes),
+        )
+        if (
+            self._capture_cache_sig == sig
+            and self._capture_cache_w == req_w
+            and self._capture_cache_h == req_h
+            and len(self._capture_cache_px) == req_w * req_h
+        ):
+            return (req_w, req_h, self._capture_cache_px.copy())
+
+        var saved_out: Int32 = -1
+        var saved_err: Int32 = -1
+        var devnull_fd: Int32 = -1
+        if suppress_stdio and renderer.uses_vulkan():
+            devnull_fd = Int32(open_path_fd("/dev/null", Int32(1)))
+            if devnull_fd >= 0:
+                saved_out = external_call["dup", Int32](Int32(1))
+                saved_err = external_call["dup", Int32](Int32(2))
+                if saved_out >= 0:
+                    _ = external_call["dup2", Int32](devnull_fd, Int32(1))
+                if saved_err >= 0:
+                    _ = external_call["dup2", Int32](devnull_fd, Int32(2))
+
+        if renderer.width != req_w or renderer.height != req_h:
+            _ = renderer.resize(req_w, req_h)
+        var cap_w = renderer.width
+        var cap_h = renderer.height
+
+        var prev_ui_time = self.ui_time_sec
+        var prev_anim_mode = self.anim_mode
+        var prev_preview_anim = self.viewport_anim_preview
+        var prev_pie_updated = self._pie_frame_updated
+        self.ui_time_sec = Float32(0.0)
+        self.anim_mode = UI_ANIM_INSTANT
+        self.viewport_anim_preview = False
+
+        if renderer.uses_vulkan():
+            var prev_force_rb = renderer.gpu_slot[0].force_readback
+            var prev_tsr_w = renderer.gpu_slot[0].tsr_history_weight
+            renderer.gpu_slot[0].frame_index = 0
+            renderer.gpu_slot[0].has_prev_vp = False
+            renderer.gpu_slot[0].has_prev_cam = False
+            renderer.gpu_slot[0].spec_reblur_valid_frames = 0
+            renderer.gpu_slot[0].froxel_valid_frames = 0
+            renderer.gpu_slot[0].scene_time_sec = Float32(0.0)
+            for sub in range(3):
+                renderer.gpu_slot[0].tsr_history_weight = Float32(0.0) if sub == 0 else Float32(0.75)
+                renderer.gpu_slot[0].force_readback = (sub == 2)
+                renderer.ui_time_sec = Float32(0.0)
+                self._ensure_ground_plane()
+                if sub == 0 and not prev_pie_updated:
+                    self.app._observe_tick_sync()
+                    self.app.schedule.run_stage(
+                        STAGE_PRE_UPDATE,
+                        self.app.world,
+                        self.app.resources,
+                        self.app.pool,
+                        self.app.commands,
+                    )
+                    self.app.world.flush_commands(self.app.commands)
+                    self.app._observe_tick_sync()
+                    self.app.schedule.run_stage(
+                        STAGE_POST_UPDATE,
+                        self.app.world,
+                        self.app.resources,
+                        self.app.pool,
+                        self.app.commands,
+                    )
+                    self.app.world.flush_commands(self.app.commands)
+                    var sync_rst = self.app.resources.get_ptr_mut[WorldTickSyncResource]()
+                    if sync_rst:
+                        sync_rst.value()[unsafe_offset=0].reset()
+                self._sync_studio_pre_render(
+                    cap_w, cap_h, mounted_packs=0, mcp_clients=0, dt=Float32(1.0 / 60.0), emit_ui=False
+                )
+                self.app.schedule.run_stage(
+                    STAGE_LAST, self.app.world, self.app.resources, self.app.pool, self.app.commands
+                )
+                self.app.world.flush_commands(self.app.commands)
+            renderer.gpu_slot[0].flush_deferred_frame()
+            renderer.gpu_slot[0].force_readback = prev_force_rb
+            renderer.gpu_slot[0].tsr_history_weight = prev_tsr_w
+        else:
+            self._ensure_ground_plane()
+            if not prev_pie_updated:
+                self.app._observe_tick_sync()
+                self.app.schedule.run_stage(
+                    STAGE_PRE_UPDATE,
+                    self.app.world,
+                    self.app.resources,
+                    self.app.pool,
+                    self.app.commands,
+                )
+                self.app.world.flush_commands(self.app.commands)
+                self.app._observe_tick_sync()
+                self.app.schedule.run_stage(
+                    STAGE_POST_UPDATE,
+                    self.app.world,
+                    self.app.resources,
+                    self.app.pool,
+                    self.app.commands,
+                )
+                self.app.world.flush_commands(self.app.commands)
+                var sync_rst = self.app.resources.get_ptr_mut[WorldTickSyncResource]()
+                if sync_rst:
+                    sync_rst.value()[unsafe_offset=0].reset()
+            self._sync_studio_pre_render(
+                cap_w, cap_h, mounted_packs=0, mcp_clients=0, dt=Float32(1.0 / 60.0), emit_ui=False
+            )
+            self.app.schedule.run_stage(
+                STAGE_LAST, self.app.world, self.app.resources, self.app.pool, self.app.commands
+            )
+            self.app.world.flush_commands(self.app.commands)
+
+        var px = renderer.readback_pixels()
+        self.ui_time_sec = prev_ui_time
+        self.anim_mode = prev_anim_mode
+        self.viewport_anim_preview = prev_preview_anim
+        self._pie_frame_updated = prev_pie_updated
+
+        if suppress_stdio and renderer.uses_vulkan():
+            if saved_out >= 0:
+                _ = external_call["dup2", Int32](saved_out, Int32(1))
+                close_fd(Int(saved_out))
+            if saved_err >= 0:
+                _ = external_call["dup2", Int32](saved_err, Int32(2))
+                close_fd(Int(saved_err))
+            if devnull_fd >= 0:
+                close_fd(Int(devnull_fd))
+
+        var post_sig = self._compute_capture_sig(
+            cap_w,
+            cap_h,
+            renderer.uses_vulkan(),
+            len(renderer.materials),
+            len(renderer.cpu_meshes),
+        )
+        self._capture_cache_sig = post_sig
+        self._capture_cache_w = cap_w
+        self._capture_cache_h = cap_h
+        self._capture_cache_px = px.copy()
+        return (cap_w, cap_h, px^)
 
     # ---- 1-Click Play-In-Editor (`PieSession` + `Scene` + `PhysicsWorld` + LZ4) ----
 

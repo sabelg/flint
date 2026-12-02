@@ -26,10 +26,12 @@ Zero external `.glb` / font / texture files. Executes end-to-end in `<2.0s` veri
 """
 from std.collections import List
 from std.ffi import external_call
-from std.math import abs, cos, max, min, sin, sqrt
+from std.math import abs, cos, isfinite, max, min, sin, sqrt
 from std.memory import bitcast
 from std.sys.info import size_of
+from flint.assets.bc_compress import decode_bc6h_hdr
 from flint.assets.flpk_v3 import AssetUuid
+from flint.assets.hdr_image import HdrImage
 from flint.assets.mesh_builder import MeshBuilder
 from flint.assets.server import AssetServer
 from flint.assets.model import (
@@ -109,6 +111,7 @@ from flint.render.aaa_gi_svgf import (
     eval_cofactor_gram_schmidt_tbn_cpu,
     surface_cache_update_shader,
 )
+from flint.render.aaa_npr_cel import AaaCelParams
 from flint.render.aaa_npr_vfx import visbuffer_alphamask_vfx_fragment_shader
 from flint.render.aaa_oit_volumetrics import (
     AaaVolumetricPlume,
@@ -189,7 +192,7 @@ from flint.render.aaa_gpu_particles import (
     AAA_MAX_PARTICLES_PER_TILE,
 )
 from flint.render.aaa_rt_shadow import penumbra_radius_px_cpu, rt_sun_shadow_filter_shader, rt_sun_shadow_trace_shader
-from flint.render.aaa_ibl import SkyDomeParams, bake_bc6h_ibl_cubemap_and_sh9
+from flint.render.aaa_ibl import SkyDomeParams, bake_bc6h_ibl_cubemap_and_sh9, bake_hdr_image_ibl_cubemap_and_sh9
 from flint.render.aaa_skinning_rt import AAA_SKIN_MAX_VERTS, DualQuat
 from flint.render.aaa_water import (
     aaa_water_refract_shader,
@@ -2790,6 +2793,110 @@ def test_v2_spirv_shaders_and_cpu_models():
     _assert(((words[23] >> 24) & AAA_MAT_DET_NONE) == UInt32(12), "AaaMaterial packs detail_normal_tex")
     _assert((words[23] & UInt32(0x80000000)) != 0, "AaaMaterial packs road_wetness_mode")
     _assert(bitcast[DType.float32](words[11]) < Float32(-43.9), "AaaMaterial packs detail_uv_scale")
+
+    # 2b. AaaMaterial & MaterialAsset slot boundary guards (62/63/64 and 254/255/256)
+    var m62 = AaaMaterial()
+    m62.detail_normal_tex = 62
+    m62.albedo_tex = 254
+    m62.normal_tex = 254
+    m62.orm_tex = 254
+    var w62 = List[UInt32]()
+    m62.append_words(w62)
+    _assert(((w62[23] >> 24) & UInt32(0x3F)) == UInt32(62), "AaaMaterial preserves detail_normal_tex == 62")
+    _assert((w62[23] & UInt32(0xFF)) == UInt32(254), "AaaMaterial preserves albedo_tex == 254")
+
+    var m63 = AaaMaterial()
+    m63.detail_normal_tex = 63
+    m63.albedo_tex = 255
+    m63.normal_tex = 256
+    m63.orm_tex = 300
+    var w63 = List[UInt32]()
+    m63.append_words(w63)
+    _assert(((w63[23] >> 24) & UInt32(0x3F)) == AAA_MAT_DET_NONE, "AaaMaterial detail_normal_tex == 63 -> NONE")
+    _assert((w63[23] & UInt32(0xFF)) == UInt32(0xFF), "AaaMaterial albedo_tex == 255 -> NONE")
+    _assert(((w63[23] >> 8) & UInt32(0xFF)) == UInt32(0xFF), "AaaMaterial normal_tex == 256 -> NONE (no wrap)")
+    _assert(((w63[23] >> 16) & UInt32(0xFF)) == UInt32(0xFF), "AaaMaterial orm_tex == 300 -> NONE (no wrap)")
+
+    var m64 = AaaMaterial()
+    m64.detail_normal_tex = 64
+    var w64 = List[UInt32]()
+    m64.append_words(w64)
+    _assert(((w64[23] >> 24) & UInt32(0x3F)) == AAA_MAT_DET_NONE, "AaaMaterial detail_normal_tex == 64 -> NONE (never 62)")
+
+    var ma_slot = MaterialAsset()
+    ma_slot.set_detail_normal_slot(62)
+    _assert(ma_slot.detail_normal_slot == UInt16(62), "set_detail_normal_slot(62) accepts 62")
+    ma_slot.set_detail_normal_slot(63)
+    _assert(ma_slot.detail_normal_slot == BINDLESS_SLOT_NONE, "set_detail_normal_slot(63) -> NONE")
+    ma_slot.set_detail_normal_slot(64)
+    _assert(ma_slot.detail_normal_slot == BINDLESS_SLOT_NONE, "set_detail_normal_slot(64) -> NONE")
+    ma_slot.detail_normal_slot = UInt16(64)
+    ma_slot.albedo_slot = UInt16(256)
+    var ma_aaa = ma_slot.to_aaa_material()
+    _assert(ma_aaa.detail_normal_tex == -1 and ma_aaa.albedo_tex == -1, "to_aaa_material normalizes out-of-range slots to -1")
+    var ma_pk = ma_slot.pack_words()
+    _assert((ma_pk[23] & UInt32(0xFF)) == UInt32(0xFF), "MaterialAsset albedo_slot=256 packs 0xFF")
+    _assert(((ma_pk[23] >> 24) & UInt32(0x3F)) == AAA_MAT_DET_NONE, "MaterialAsset detail_normal_slot=64 packs AAA_MAT_DET_NONE")
+    var ma_unp = MaterialAsset.unpack_words(ma_pk)
+    _assert(ma_unp.detail_normal_slot == BINDLESS_SLOT_NONE and ma_unp.albedo_slot == BINDLESS_SLOT_NONE, "unpack_words returns NONE for out-of-range slots")
+
+    # 2c. AaaGlassParams & AaaCelParams NaN sanitization
+    var nan_f = bitcast[DType.float32](UInt32(0x7FC00000))
+    var g_nan = AaaGlassParams(
+        0,
+        ior=nan_f,
+        tint=Vec3(nan_f, Float32(0.5), nan_f),
+        opacity=nan_f,
+        density=nan_f,
+        roughness=nan_f,
+    )
+    _assert(
+        abs(g_nan.ior - Float32(1.5)) < Float32(1e-5)
+        and abs(g_nan.tint.x - Float32(1.0)) < Float32(1e-5)
+        and abs(g_nan.tint.y - Float32(0.5)) < Float32(1e-5)
+        and abs(g_nan.opacity) < Float32(1e-5)
+        and abs(g_nan.density - Float32(1.0)) < Float32(1e-5)
+        and abs(g_nan.roughness - Float32(0.04)) < Float32(1e-5),
+        "AaaGlassParams sanitizes NaN to defaults",
+    )
+    var c_nan = AaaCelParams(
+        0,
+        shadow_threshold=nan_f,
+        outline_width_px=nan_f,
+        ambient_floor=nan_f,
+        custom_light_dir=Vec3(nan_f, nan_f, nan_f),
+        custom_light_intensity=nan_f,
+    )
+    _assert(
+        abs(c_nan.shadow_threshold - Float32(0.50)) < Float32(1e-5)
+        and abs(c_nan.outline_width_px - Float32(2.0)) < Float32(1e-5)
+        and abs(c_nan.ambient_floor - Float32(0.28)) < Float32(1e-5)
+        and isfinite(c_nan.custom_light_dir.x)
+        and abs(c_nan.custom_light_intensity - Float32(1.0)) < Float32(1e-5),
+        "AaaCelParams sanitizes NaN to defaults",
+    )
+
+    # 2d. IBL bake_hdr_image_ibl_cubemap_and_sh9 1.7e38 SH9 finiteness & ggx_samples=0 / dim<=0 clamping
+    var huge_hdr = HdrImage()
+    huge_hdr.valid = True
+    huge_hdr.width = 8
+    huge_hdr.height = 4
+    huge_hdr.pixels = List[Vec3](length=32, fill=Vec3(Float32(1.7e38), Float32(1.7e38), Float32(1.7e38)))
+    var huge_ibl = bake_hdr_image_ibl_cubemap_and_sh9(huge_hdr, base_dim=0, mip_levels=0, ggx_samples=0)
+    _assert(huge_ibl.base_dim >= 4 and huge_ibl.mip_levels >= 1 and len(huge_ibl.mip_face_bytes) == huge_ibl.mip_levels * 6, "IBL clamps base_dim<=0 and mip_levels<=0")
+    for k in range(9):
+        _assert(
+            isfinite(huge_ibl.sh9[k].x) and isfinite(huge_ibl.sh9[k].y) and isfinite(huge_ibl.sh9[k].z),
+            "IBL SH9 remains finite on 1.7e38 HDR input",
+        )
+    var bright_hdr = HdrImage()
+    bright_hdr.valid = True
+    bright_hdr.width = 8
+    bright_hdr.height = 4
+    bright_hdr.pixels = List[Vec3](length=32, fill=Vec3(Float32(4.0), Float32(2.0), Float32(1.0)))
+    var ggx0_ibl = bake_hdr_image_ibl_cubemap_and_sh9(bright_hdr, base_dim=8, mip_levels=2, ggx_samples=0)
+    var dec_m1 = decode_bc6h_hdr(ggx0_ibl.mip_face_bytes[6], 4, 4)
+    _assert(len(dec_m1) == 16 and dec_m1[0].x > Float32(1.0), "IBL ggx_samples=0 clamps to 1 and bakes non-black mip 1")
 
     # Kaplanyan Specular AA
     var kap = eval_kaplanyan_specular_aa_cpu(
