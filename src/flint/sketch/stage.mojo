@@ -26,7 +26,17 @@ from flint.app import (
 from flint.app.game_runtime import GamePresentPlugin, GamePresentStateResource
 from flint.app.window_plugin import WindowPlugin, WindowStateResource
 from flint.assets.image import write_png
+from flint.assets.jpeg import decode_image_auto
+from flint.platform.os import read_bytes, file_size
+from flint.assets.server import AssetServer
+from flint.sketch._assets import SketchAssetFiles, packed_entry, packed_model_entry
+from flint.render.aaa_skinning_rt import DualQuat
+from flint.render.material_graph import MAT_FLAG_ALPHA_BLEND, MaterialAsset
+from flint.sketch.objects import _compute_world_matrix
+from flint.sketch._models import ModelInstance, ModelSkin, StageModels, node_transform
 from flint.assets.model import NativeMesh
+from flint.sketch.camera import StageCamera
+from flint.render.sketch_effects import ImageEffectFn, ImageEffectInputs, compile_image_effect, CameraFeed
 from flint.camera.rig import CAM_MODE_ORBIT_FOLLOW, CameraRig
 from flint.core.detmath import PI, det_atan2, det_cos, det_sin
 from flint.core.jobs import JobPool
@@ -42,11 +52,13 @@ from flint.ecs.world import (
 )
 from flint.input.plugin import InputPlugin, InputStateResource
 from flint.physics.world import PhysicsWorld
+from flint.procedural.textures import TexCanvas
 from flint.platform.kms import on_virtual_console
 from flint.platform.os import env_flag, env_value, get_time, make_dirs, parent_directory
+from flint.render.aaa_renderer import aaa_camera_basis
 from flint.render.aaa_gpu_particles import AaaParticleEmitter
 from flint.render.aaa_ibl import SkyDomeParams, bake_bc6h_ibl_cubemap_and_sh9
-from flint.render.aaa_post_tsr import AAA_DISPLAY_AGX_REC709
+from flint.render.aaa_post_tsr import AAA_DISPLAY_AGX_REC709, srgb_u8_to_linear
 from flint.render.aaa_sky_atmosphere import BrunetonAtmosphereParams
 from flint.render.plugin import (
     CameraComponent,
@@ -75,13 +87,18 @@ from flint.render.stage_material import (
     stage_material_signature,
 )
 from flint.render.surface_shader import SurfaceShader
+from flint.sketch.objects import StageHit, StageObjects, hit_mesh, local_euler_degrees, within_pick_bounds
 from flint.scene.transform_hierarchy import (
+    Children, clear_parent, collect_subtree, despawn_recursive,
     GlobalTransform,
     LocalTransform,
     Parent,
     TransformPlugin,
     set_parent,
 )
+from flint.sketch.geometry import line_geometry, point_geometry
+from flint.render.instance_batch import InstanceBatch, valid_instances
+from flint.sketch._strokes import StrokePath, StrokeView, stroke_geometry
 from flint.sketch._scatter_sampler import ScatterPlacement, sample_surface_scatter
 
 comptime _DEG_TO_RAD: Float32 = 0.017453292519943295
@@ -122,6 +139,70 @@ def _next_stage_uid() -> UInt64:
 
 def _noop_stage_frame(mut _stage: Stage3D, _dt: Float32):
     pass
+
+
+def _mean_glass_surface_color(pixels: List[UInt32], count: Int) -> Vec3:
+    var linear = Array[Float64, 256](fill=0)
+    for c in range(256):
+        linear[c] = Float64(srgb_u8_to_linear(c))
+    var r: Float64 = 0
+    var g: Float64 = 0
+    var b: Float64 = 0
+    for i in range(count):
+        var p = pixels[i]
+        r += linear[Int((p >> 16) & 255)]
+        g += linear[Int((p >> 8) & 255)]
+        b += linear[Int(p & 255)]
+    var inv_count = Float64(1) / Float64(count)
+    return Vec3(Float32(r * inv_count), Float32(g * inv_count), Float32(b * inv_count))
+
+
+def _sketch_material_asset(mat: StageMaterial, mut ren: ScalableRenderer) -> Tuple[MaterialAsset, Bool]:
+    var eff_asset = mat.asset.copy()
+    var upload_failed = False
+    if (
+        mat.pending_albedo_w > 0
+        and mat.pending_albedo_h > 0
+        and len(mat.pending_albedo_px) >= mat.pending_albedo_w * mat.pending_albedo_h
+    ):
+        var s_alb = ren.upload_procedural_texture(
+            mat.pending_albedo_px, mat.pending_albedo_w, mat.pending_albedo_h, 0, srgb=True, generate_mips=True
+        )
+        if s_alb >= 0:
+            eff_asset.set_albedo_slot(s_alb)
+        else:
+            upload_failed = True
+            if mat.kind == STAGE_MAT_GLASS and eff_asset.emissive.length_squared() > 0:
+                # Preserve the integrated glow of a sparse painted shell on untextured backends.
+                var n = mat.pending_albedo_w * mat.pending_albedo_h
+                var mean = _mean_glass_surface_color(mat.pending_albedo_px, n)
+                ref e = mat.asset.emissive
+                eff_asset.emissive = Vec3(e.x * mean.x, e.y * mean.y, e.z * mean.z)
+    if (
+        mat.pending_normal_w > 0
+        and mat.pending_normal_h > 0
+        and len(mat.pending_normal_px) >= mat.pending_normal_w * mat.pending_normal_h
+    ):
+        var s_nrm = ren.upload_procedural_texture(
+            mat.pending_normal_px, mat.pending_normal_w, mat.pending_normal_h, 1, srgb=False, generate_mips=True
+        )
+        if s_nrm >= 0:
+            eff_asset.set_normal_slot(s_nrm)
+        else:
+            upload_failed = True
+    if (
+        mat.pending_orm_w > 0
+        and mat.pending_orm_h > 0
+        and len(mat.pending_orm_px) >= mat.pending_orm_w * mat.pending_orm_h
+    ):
+        var s_orm = ren.upload_procedural_texture(
+            mat.pending_orm_px, mat.pending_orm_w, mat.pending_orm_h, 2, srgb=False, generate_mips=True
+        )
+        if s_orm >= 0:
+            eff_asset.set_orm_slot(s_orm)
+        else:
+            upload_failed = True
+    return (eff_asset^, upload_failed)
 
 
 def _mesh_signature(mesh: NativeMesh) -> UInt64:
@@ -171,6 +252,39 @@ def _is_finite_v3(v: Vec3) -> Bool:
 
 
 @always_inline
+def _is_finite_quat(q: Quat) -> Bool:
+    return isfinite(q.x) and isfinite(q.y) and isfinite(q.z) and isfinite(q.w)
+
+
+@always_inline
+def _safe_scale_comp(v: Float32, fallback: Float32) -> Float32:
+    if not isfinite(v):
+        return fallback
+    return max(Float32(-1.0e6), min(Float32(1.0e6), v))
+
+
+@always_inline
+def _safe_scale_v3(v: Vec3, fallback: Vec3) -> Vec3:
+    return Vec3(
+        _safe_scale_comp(v.x, fallback.x),
+        _safe_scale_comp(v.y, fallback.y),
+        _safe_scale_comp(v.z, fallback.z),
+    )
+
+
+@always_inline
+def _safe_quat_from_euler_deg(rot_deg: Vec3, fallback: Quat) -> Quat:
+    if not _is_finite_v3(rot_deg):
+        return fallback
+    var q = Quat.from_euler(
+        rot_deg.x * _DEG_TO_RAD,
+        rot_deg.y * _DEG_TO_RAD,
+        rot_deg.z * _DEG_TO_RAD,
+    )
+    return q if _is_finite_quat(q) else fallback
+
+
+@always_inline
 def _finite_nonneg_v3(v: Vec3, fallback: Vec3) -> Vec3:
     return Vec3(
         max(Float32(0.0), v.x) if isfinite(v.x) else fallback.x,
@@ -195,28 +309,42 @@ def _mesh_local_aabb(mesh: NativeMesh) -> Tuple[Vec3, Vec3]:
     if vc <= 0:
         return (Vec3(-0.5, -0.5, -0.5), Vec3(0.5, 0.5, 0.5))
     var ptr = mesh.positions.unsafe_ptr()
-    var min_x = ptr[unsafe_offset=0]
-    var max_x = min_x
-    var min_y = ptr[unsafe_offset=1]
-    var max_y = min_y
-    var min_z = ptr[unsafe_offset=2]
-    var max_z = min_z
-    for i in range(1, vc):
+    var has_valid = False
+    var min_x = Float32(0.0)
+    var max_x = Float32(0.0)
+    var min_y = Float32(0.0)
+    var max_y = Float32(0.0)
+    var min_z = Float32(0.0)
+    var max_z = Float32(0.0)
+    for i in range(vc):
         var px = ptr[unsafe_offset=i * 3 + 0]
         var py = ptr[unsafe_offset=i * 3 + 1]
         var pz = ptr[unsafe_offset=i * 3 + 2]
-        if px < min_x:
+        if not (isfinite(px) and isfinite(py) and isfinite(pz)):
+            continue
+        if not has_valid:
             min_x = px
-        elif px > max_x:
             max_x = px
-        if py < min_y:
             min_y = py
-        elif py > max_y:
             max_y = py
-        if pz < min_z:
             min_z = pz
-        elif pz > max_z:
             max_z = pz
+            has_valid = True
+        else:
+            if px < min_x:
+                min_x = px
+            elif px > max_x:
+                max_x = px
+            if py < min_y:
+                min_y = py
+            elif py > max_y:
+                max_y = py
+            if pz < min_z:
+                min_z = pz
+            elif pz > max_z:
+                max_z = pz
+    if not has_valid:
+        return (Vec3(-0.5, -0.5, -0.5), Vec3(0.5, 0.5, 0.5))
     return (Vec3(min_x, min_y, min_z), Vec3(max_x, max_y, max_z))
 
 
@@ -241,15 +369,27 @@ struct StageStateResource(Resource, Movable):
     """Heap-allocated resource in `EngineApp.resources` owning all move-safe `Stage3D` scene & camera state."""
     comptime RESOURCE_ID: UInt64 = comp_hash64("flint.sketch.StageStateResource")
     var stage_uid: UInt64
+    var objects: StageObjects
+    var panel_used_pointer: Bool
+    var frame_context: Int
+    var frame_dispatch: def(Int) thin -> None
     var handles: List[Entity]
     var mesh_bounds: List[_StageMeshBound]
+    var paint_slots: Dict[String, Tuple[Int, UInt64]]
     var material_cache: Dict[UInt64, Int]
+    var asset_files: SketchAssetFiles
+    var models: StageModels
+    var model_parts: Dict[Int, List[Entity]]
+    var strokes: List[StrokePath]
+    var dynamic_geometry: Dict[UInt64, Int]
     var mesh_cache: Dict[UInt64, Int]
     var cam_rig: CameraRig
     var dummy_phys: PhysicsWorld
     var cam_target: Vec3
     var cam_near_z: Float32
     var cam_far_z: Float32
+    var ortho_height: Float32
+    var camera_controls: Bool
     var cam_exposure: Float32
     var camera_entity: Entity
     var camera_explicitly_set: Bool
@@ -276,11 +416,23 @@ struct StageStateResource(Resource, Movable):
         stage_uid: UInt64 = 0,
     ):
         self.stage_uid = stage_uid if stage_uid != 0 else _next_stage_uid()
+        self.objects = StageObjects()
+        self.panel_used_pointer = False
+        self.frame_context = 0
+        self.frame_dispatch = _stage_frame_dispatch
         self.handles = List[Entity]()
         self.mesh_bounds = List[_StageMeshBound]()
+        self.paint_slots = Dict[String, Tuple[Int, UInt64]]()
         self.material_cache = Dict[UInt64, Int]()
+        self.asset_files = SketchAssetFiles()
+        self.models = StageModels()
+        self.model_parts = Dict[Int, List[Entity]]()
+        self.strokes = List[StrokePath]()
+        self.dynamic_geometry = Dict[UInt64, Int]()
         self.mesh_cache = Dict[UInt64, Int]()
         self.cam_rig = CameraRig(CAM_MODE_ORBIT_FOLLOW)
+        self.cam_rig.min_pitch_deg = -90
+        self.cam_rig.max_pitch_deg = 90
         self.cam_rig.yaw_deg = Float32(34.0)
         self.cam_rig.pitch_deg = Float32(12.0)
         self.cam_rig.fov_deg = Float32(55.0)
@@ -291,6 +443,8 @@ struct StageStateResource(Resource, Movable):
         self.cam_target = Vec3(0.0, 0.5, 0.0)
         self.cam_near_z = Float32(0.1)
         self.cam_far_z = Float32(1000.0)
+        self.ortho_height = 0.0
+        self.camera_controls = True
         self.cam_exposure = Float32(1.0)
         self.camera_entity = NULL_ENTITY
         self.camera_explicitly_set = False
@@ -309,50 +463,40 @@ struct StageStateResource(Resource, Movable):
         self.shot_written = False
 
 
-def _compute_world_matrix(world: World, entity: Entity) -> Mat4:
-    var chain = List[Entity]()
-    var cur = entity
-    var limit = max(1, world.entity_count() + 1)
-    var steps = 0
-    while not cur.is_null() and steps < limit:
-        chain.append(cur)
-        var p_opt = world.get_ptr[Parent](cur)
-        if not p_opt:
-            break
-        cur = p_opt.value()[unsafe_offset=0].entity
-        steps += 1
-    var mat = Mat4()
-    for i in range(len(chain) - 1, -1, -1):
-        var lt_opt = world.get_ptr[LocalTransform](chain[i])
-        if lt_opt:
-            mat = mat.multiply(lt_opt.value()[unsafe_offset=0].to_mat4())
-    return mat^
-
-
 def _sync_camera_to_world_and_render(
     mut state: StageStateResource,
     mut world: World,
     mut rstate: RenderPluginStateResource,
 ):
-    var eye = state.cam_rig.world_pos
-    var fwd = state.cam_rig.forward()
-    var up = state.cam_rig.up()
-    var target = eye + fwd * max(Float32(0.35), state.cam_rig.spring_arm.current_length.value)
+    var eye = _finite_v3(state.cam_rig.world_pos, Vec3(0.0, 2.0, 5.0))
+    state.cam_rig.world_pos = eye
+    var fwd = _safe_dir_v3(state.cam_rig.forward(), Vec3(0.0, 0.0, 1.0))
+    var up = _safe_dir_v3(state.cam_rig.up(), Vec3(0.0, 1.0, 0.0))
+    var raw_arm = _finite_f32(state.cam_rig.spring_arm.current_length.value, Float32(8.0))
+    var eff_arm = max(Float32(0.35), min(Float32(800.0), raw_arm))
+    var target = eye + fwd * eff_arm
+    if not _is_finite_v3(target):
+        target = _finite_v3(state.cam_target, Vec3(0.0, 0.5, 0.0))
+    if not _is_finite_v3(target):
+        target = eye
+    var safe_rot = state.cam_rig.world_rot if _is_finite_quat(state.cam_rig.world_rot) else Quat.identity()
+    state.cam_rig.world_rot = safe_rot
+    var safe_fov = max(Float32(15.0), min(Float32(120.0), _finite_f32(state.cam_rig.fov_deg, Float32(55.0))))
 
     if not state.camera_entity.is_null() and world.is_alive(state.camera_entity):
         var lt_opt = world.get_ptr_mut[LocalTransform](state.camera_entity)
         if lt_opt:
             lt_opt.value()[unsafe_offset=0].translation = eye
-            lt_opt.value()[unsafe_offset=0].rotation = state.cam_rig.world_rot
+            lt_opt.value()[unsafe_offset=0].rotation = safe_rot
         var gt_opt = world.get_ptr_mut[GlobalTransform](state.camera_entity)
         if gt_opt:
             gt_opt.value()[unsafe_offset=0] = GlobalTransform.from_local(
-                LocalTransform(eye, state.cam_rig.world_rot, Vec3(1.0, 1.0, 1.0))
+                LocalTransform(eye, safe_rot, Vec3(1.0, 1.0, 1.0))
             )
         var cam_opt = world.get_ptr_mut[CameraComponent](state.camera_entity)
         if cam_opt:
             ref cc = cam_opt.value()[unsafe_offset=0]
-            cc.fov_y_deg = state.cam_rig.fov_deg
+            cc.fov_y_deg = safe_fov
             cc.near_z = state.cam_near_z
             cc.far_z = state.cam_far_z
             cc.exposure = state.cam_exposure
@@ -364,10 +508,11 @@ def _sync_camera_to_world_and_render(
         eye,
         target,
         up,
-        state.cam_rig.fov_deg,
+        safe_fov,
         state.cam_near_z,
         state.cam_far_z,
         state.cam_exposure,
+        state.ortho_height,
     )
 
 
@@ -381,8 +526,12 @@ def _frame_all_state(
 ):
     state.camera_explicitly_set = True
     var has_any = False
-    var lo = Vec3()
-    var hi = Vec3()
+    var lo_x = 0.0
+    var lo_y = 0.0
+    var lo_z = 0.0
+    var hi_x = 0.0
+    var hi_y = 0.0
+    var hi_z = 0.0
     for i in range(len(state.mesh_bounds)):
         ref mb = state.mesh_bounds[i]
         if not world.is_alive(mb.entity):
@@ -390,6 +539,14 @@ def _frame_all_state(
         var m = _compute_world_matrix(world, mb.entity)
         var bmin = mb.local_min
         var bmax = mb.local_max
+        var key = mb.entity.to_bits()
+        if key in rstate.instance_batches:
+            try:
+                var bounds = rstate.instance_batches[key].bounds(bmin, bmax)
+                bmin = bounds[0]
+                bmax = bounds[1]
+            except:
+                continue
         for cx in range(2):
             var x = bmin.x if cx == 0 else bmax.x
             for cy in range(2):
@@ -399,44 +556,70 @@ def _frame_all_state(
                     var wp = m.transform_point(Vec3(x, y, z))
                     if not (isfinite(wp.x) and isfinite(wp.y) and isfinite(wp.z)):
                         continue
+                    var wx = Float64(wp.x)
+                    var wy = Float64(wp.y)
+                    var wz = Float64(wp.z)
                     if not has_any:
-                        lo = wp
-                        hi = wp
+                        lo_x = wx
+                        lo_y = wy
+                        lo_z = wz
+                        hi_x = wx
+                        hi_y = wy
+                        hi_z = wz
                         has_any = True
                     else:
-                        lo = Vec3(min(lo.x, wp.x), min(lo.y, wp.y), min(lo.z, wp.z))
-                        hi = Vec3(max(hi.x, wp.x), max(hi.y, wp.y), max(hi.z, wp.z))
+                        if wx < lo_x:
+                            lo_x = wx
+                        elif wx > hi_x:
+                            hi_x = wx
+                        if wy < lo_y:
+                            lo_y = wy
+                        elif wy > hi_y:
+                            hi_y = wy
+                        if wz < lo_z:
+                            lo_z = wz
+                        elif wz > hi_z:
+                            hi_z = wz
 
     var center = Vec3(0.0, 0.5, 0.0)
     var arm = Float32(8.0)
     if has_any:
-        center = (lo + hi) * Float32(0.5)
-        var half_ext = (hi - lo) * Float32(0.5)
+        var cx_64 = max(-3.4e38, min(3.4e38, lo_x * 0.5 + hi_x * 0.5))
+        var cy_64 = max(-3.4e38, min(3.4e38, lo_y * 0.5 + hi_y * 0.5))
+        var cz_64 = max(-3.4e38, min(3.4e38, lo_z * 0.5 + hi_z * 0.5))
+        var raw_center = Vec3(Float32(cx_64), Float32(cy_64), Float32(cz_64))
+        center = _finite_v3(raw_center, Vec3(0.0, 0.5, 0.0))
+        var hx_64 = max(0.0, hi_x * 0.5 - lo_x * 0.5)
+        var hy_64 = max(0.0, hi_y * 0.5 - lo_y * 0.5)
+        var hz_64 = max(0.0, hi_z * 0.5 - lo_z * 0.5)
         state.cam_rig.update(state.dummy_phys, center, Float32(0.0))
-        var cam_fwd = state.cam_rig.forward()
-        var cam_up = state.cam_rig.up()
-        var cam_right = cam_fwd.cross(cam_up).normalized()
+        var cam_fwd = _safe_dir_v3(state.cam_rig.forward(), Vec3(0.0, 0.0, 1.0))
+        var cam_up = _safe_dir_v3(state.cam_rig.up(), Vec3(0.0, 1.0, 0.0))
+        var cam_right = _safe_dir_v3(cam_fwd.cross(cam_up), Vec3(1.0, 0.0, 0.0))
         var ext_x = (
-            abs(cam_right.x) * half_ext.x
-            + abs(cam_right.y) * half_ext.y
-            + abs(cam_right.z) * half_ext.z
+            abs(Float64(cam_right.x)) * hx_64
+            + abs(Float64(cam_right.y)) * hy_64
+            + abs(Float64(cam_right.z)) * hz_64
         )
         var ext_y = (
-            abs(cam_up.x) * half_ext.x
-            + abs(cam_up.y) * half_ext.y
-            + abs(cam_up.z) * half_ext.z
+            abs(Float64(cam_up.x)) * hx_64
+            + abs(Float64(cam_up.y)) * hy_64
+            + abs(Float64(cam_up.z)) * hz_64
         )
         var ext_z = (
-            abs(cam_fwd.x) * half_ext.x
-            + abs(cam_fwd.y) * half_ext.y
-            + abs(cam_fwd.z) * half_ext.z
+            abs(Float64(cam_fwd.x)) * hx_64
+            + abs(Float64(cam_fwd.y)) * hy_64
+            + abs(Float64(cam_fwd.z)) * hz_64
         )
-        var safe_pad = max(Float32(0.5), padding) if isfinite(padding) else Float32(1.15)
-        var aspect = Float32(max(1, view_w)) / Float32(max(1, view_h))
-        var tan_y = max(Float32(0.05), tan(state.cam_rig.fov_deg * Float32(0.5) * _DEG_TO_RAD))
-        var tan_x = max(Float32(0.05), tan_y * aspect)
+        var safe_pad = Float64(max(Float32(0.5), padding) if isfinite(padding) else Float32(1.15))
+        var aspect = Float64(max(1, view_w)) / Float64(max(1, view_h))
+        var tan_y = Float64(max(Float32(0.05), tan(state.cam_rig.fov_deg * Float32(0.5) * _DEG_TO_RAD)))
+        var tan_x = max(0.05, tan_y * aspect)
+        if state.ortho_height > 0:
+            state.ortho_height = Float32(max(0.001, min(1e7, 2 * max(ext_y, ext_x / aspect) * safe_pad)))
         var fit_dist = max(ext_y / tan_y, ext_x / tan_x)
-        arm = max(Float32(0.8), min(Float32(800.0), fit_dist * safe_pad + ext_z))
+        var arm_64 = max(0.8, min(800.0, fit_dist * safe_pad + ext_z))
+        arm = Float32(arm_64) if isfinite(arm_64) else Float32(800.0)
 
     state.cam_target = center
     state.cam_rig.pivot_spring.value = center
@@ -446,6 +629,10 @@ def _frame_all_state(
     state.cam_rig.spring_arm.current_length.value = arm
     state.cam_rig.spring_arm.current_length.velocity = Float32(0.0)
     state.cam_rig.update(state.dummy_phys, center, Float32(0.0))
+    if not _is_finite_v3(state.cam_rig.world_pos):
+        var fb_fwd = _safe_dir_v3(state.cam_rig.forward(), Vec3(0.0, 0.0, 1.0))
+        var fb_eye = center - fb_fwd * arm
+        state.cam_rig.world_pos = _finite_v3(fb_eye, Vec3(0.0, 2.0, 5.0))
     _sync_camera_to_world_and_render(state, world, rstate)
 
 
@@ -457,21 +644,26 @@ def _build_particle_emitter(
     use_vulkan: Bool,
 ) -> AaaParticleEmitter:
     var p = preset.lower()
-    var sc = max(Float32(0.05), scale) if isfinite(scale) else Float32(1.0)
+    var safe_pos = _finite_v3(pos, Vec3(0.0, 0.0, 0.0))
+    var sc = max(Float32(0.05), min(Float32(1000.0), scale)) if isfinite(scale) else Float32(1.0)
+    var safe_spawn = max(0, min(8191, spawn_count))
+    var safe_gy = safe_pos.y - Float32(2.0)
+    if not isfinite(safe_gy):
+        safe_gy = safe_pos.y
     if p == "sparks" or p == "spark" or p == "spark_burst" or p == "embers":
         if use_vulkan:
             return AaaParticleEmitter.sparks(
-                pos,
+                safe_pos,
                 Vec3(0.0, Float32(2.4) * sc, 0.0),
-                spawn_count=spawn_count,
+                spawn_count=safe_spawn,
                 spread=Float32(4.2) * sc,
                 lifetime=Float32(0.85),
-                ground_y=pos.y - Float32(2.0),
+                ground_y=safe_gy,
             )
         return AaaParticleEmitter.generic(
-            pos,
+            safe_pos,
             Vec3(0.0, Float32(2.2) * sc, 0.0),
-            spawn_count,
+            safe_spawn,
             color=Vec3(1.0, 0.62, 0.18),
             end_color=Vec3(0.85, 0.20, 0.04),
             size=Float32(0.06) * sc,
@@ -485,16 +677,16 @@ def _build_particle_emitter(
     if p == "smoke" or p == "drift_smoke" or p == "steam":
         if use_vulkan:
             return AaaParticleEmitter.drift_smoke(
-                pos,
+                safe_pos,
                 Vec3(0.0, Float32(0.85) * sc, 0.0),
-                spawn_count=spawn_count,
+                spawn_count=safe_spawn,
                 size=Float32(0.65) * sc,
                 lifetime=Float32(1.05),
             )
         return AaaParticleEmitter.generic(
-            pos,
+            safe_pos,
             Vec3(0.0, Float32(0.85) * sc, 0.0),
-            spawn_count,
+            safe_spawn,
             color=Vec3(0.74, 0.76, 0.80),
             end_color=Vec3(0.42, 0.44, 0.48),
             size=Float32(0.32) * sc,
@@ -511,16 +703,16 @@ def _build_particle_emitter(
     if p == "spray" or p == "water_spray" or p == "splash":
         if use_vulkan:
             return AaaParticleEmitter.water_spray(
-                pos,
+                safe_pos,
                 Vec3(0.0, Float32(1.4) * sc, 0.0),
-                spawn_count=spawn_count,
+                spawn_count=safe_spawn,
                 size=Float32(0.42) * sc,
                 lifetime=Float32(0.60),
             )
         return AaaParticleEmitter.generic(
-            pos,
+            safe_pos,
             Vec3(0.0, Float32(1.4) * sc, 0.0),
-            spawn_count,
+            safe_spawn,
             color=Vec3(0.78, 0.86, 0.95),
             size=Float32(0.22) * sc,
             alpha=Float32(0.78),
@@ -535,16 +727,16 @@ def _build_particle_emitter(
     if p == "plasma" or p == "exhaust_plasma" or p == "magic":
         if use_vulkan:
             return AaaParticleEmitter.exhaust_plasma(
-                pos,
+                safe_pos,
                 Vec3(0.0, Float32(1.8) * sc, 0.0),
-                spawn_count=spawn_count,
+                spawn_count=safe_spawn,
                 size=Float32(0.14) * sc,
                 lifetime=Float32(0.22),
             )
         return AaaParticleEmitter.generic(
-            pos,
+            safe_pos,
             Vec3(0.0, Float32(1.6) * sc, 0.0),
-            spawn_count,
+            safe_spawn,
             color=Vec3(0.42, 0.78, 1.0),
             size=Float32(0.11) * sc,
             lifetime=Float32(0.32),
@@ -555,9 +747,9 @@ def _build_particle_emitter(
         )
     if p == "fire" or p == "flame":
         return AaaParticleEmitter.generic(
-            pos,
+            safe_pos,
             Vec3(0.0, Float32(1.9) * sc, 0.0),
-            spawn_count,
+            safe_spawn,
             color=Vec3(4.2, 1.5, 0.25),
             end_color=Vec3(1.1, 0.15, 0.02),
             size=Float32(0.18) * sc,
@@ -569,9 +761,9 @@ def _build_particle_emitter(
             additive=True,
         )
     return AaaParticleEmitter.generic(
-        pos,
+        safe_pos,
         Vec3(0.0, Float32(0.25) * sc, 0.0),
-        spawn_count,
+        safe_spawn,
         color=Vec3(1.6, 1.45, 0.65),
         size=Float32(0.07) * sc,
         lifetime=Float32(1.5),
@@ -580,6 +772,74 @@ def _build_particle_emitter(
         gravity_scale=Float32(-0.02),
         additive=True,
     )
+
+
+def _update_mesh_vertices(
+    mut mesh_bounds: List[_StageMeshBound], mut dynamic_geometry: Dict[UInt64, Int],
+    mut renderer: ScalableRenderer, entity: Entity, mut component: MeshRendererComponent, mesh: NativeMesh,
+) -> Bool:
+    var id = component.mesh_id
+    if id < 0 or id >= len(renderer.cpu_meshes) or len(mesh.positions) == 0:
+        return False
+    ref old = renderer.cpu_meshes[id]
+    if len(mesh.positions) != len(old.positions) or len(mesh.positions) % 3 != 0:
+        return False
+    if len(mesh.normals) != 0 and len(mesh.normals) != len(mesh.positions):
+        return False
+    if len(mesh.indices) > 0 and mesh.indices != old.indices:
+        return False
+    for value in mesh.positions:
+        if not isfinite(value):
+            return False
+    for value in mesh.normals:
+        if not isfinite(value):
+            return False
+
+    var bounds = _mesh_local_aabb(mesh)
+    var center = bounds[0] * Float32(0.5) + bounds[1] * Float32(0.5)
+    var radius = (bounds[1] - center).length() + Float32(0.01)
+    if not isfinite(radius):
+        return False
+    var key = entity.to_bits()
+    var is_private = dynamic_geometry.get(key, -1) == id
+    if is_private:
+        if renderer.uses_vulkan() and not renderer.gpu_slot[0].update_sketch_vertices(id, mesh, center, radius):
+            return False
+        for i in range(len(mesh.positions)):
+            old.positions[i] = mesh.positions[i]
+        if len(mesh.normals) > 0:
+            old.normals.resize(len(mesh.normals), 0.0)
+            for i in range(len(mesh.normals)):
+                old.normals[i] = mesh.normals[i]
+        old.bounds_verts = len(mesh.positions)
+        old.bounds_center = center
+        old.bounds_radius = radius
+    else:
+        # An ordinary stage.add shares immutable mesh data between identical instances.
+        # Preserve UVs, vertex colours and untouched attributes of that source.
+        var owned = old.copy()
+        owned.positions = mesh.positions.copy()
+        if len(mesh.normals) > 0:
+            owned.normals = mesh.normals.copy()
+        owned.bounds_verts = 0
+        owned.ensure_bounds()
+        var private_id = renderer.register_mesh(owned, component.material_id, build_lods=False)
+        if private_id < 0 or (renderer.uses_vulkan() and renderer.gpu_slot[0].geom.meshes[private_id].lod_count == 0):
+            return False
+        component.mesh_id = private_id
+        dynamic_geometry[key] = private_id
+    for i in range(len(mesh_bounds)):
+        if mesh_bounds[i].entity == entity:
+            mesh_bounds[i].local_min = bounds[0]
+            mesh_bounds[i].local_max = bounds[1]
+            break
+    return True
+
+
+def _stage_frame_dispatch(addr: Int):
+    ref stage = Pointer[Stage3D, MutAnyOrigin](unsafe_from_address=addr)[]
+    stage._frame_cb(stage, stage.dt)
+    stage._sync_time_to_renderer()
 
 
 def _sys_stage_update(
@@ -605,6 +865,7 @@ def _sys_stage_update(
     if ft_opt:
         frame_dt = ft_opt.value()[unsafe_offset=0].delta_seconds
 
+    state.models.update(world, renderer, frame_dt)
     var panel_used = False
     var tw_opt = resources.get_ptr_mut[TweakPanel]()
     var inp_opt = resources.get_ptr_mut[InputStateResource]()
@@ -621,12 +882,13 @@ def _sys_stage_update(
                 ptr_scale = Float32(renderer.width) / Float32(win_opt.value()[unsafe_offset=0].width)
             panel_used = tweaks.handle_input(input, ptr_scale, TWEAK_KEY_TOGGLE)
 
+    state.panel_used_pointer = panel_used
     if inp_opt:
         ref input = inp_opt.value()[unsafe_offset=0].input
         if input.key_pressed(256) and win_opt:  # Escape closes interactive window
             win_opt.value()[unsafe_offset=0].request_close()
 
-        if not panel_used:
+        if not panel_used and state.camera_controls:
             if input.key_pressed(70):  # F -> frame_all()
                 _frame_all_state(state, world, rstate, renderer.width, renderer.height)
 
@@ -659,6 +921,8 @@ def _sys_stage_update(
                 var cam_up = state.cam_rig.up()
                 var cam_right = cam_fwd.cross(cam_up).normalized()
                 var k_pan = arm * Float32(2.0) * tan(state.cam_rig.fov_deg * Float32(0.5) * _DEG_TO_RAD) / Float32(max(1, renderer.height))
+                if state.ortho_height > 0:
+                    k_pan = state.ortho_height / Float32(max(1, renderer.height))
                 var pan = (cam_right * (-dx) + cam_up * dy) * k_pan
                 if isfinite(pan.x) and isfinite(pan.y) and isfinite(pan.z):
                     state.cam_target = state.cam_target + pan
@@ -677,7 +941,9 @@ def _sys_stage_update(
                 dolly = Float32(0.88) ** cw
             if alt_down and input.mouse_down(1):
                 dolly *= max(Float32(0.5), min(Float32(2.0), Float32(1.0) + dy * Float32(0.01)))
-            if dolly != Float32(1.0):
+            if dolly != Float32(1.0) and state.ortho_height > 0:
+                state.ortho_height = max(Float32(0.001), min(Float32(1e7), state.ortho_height * dolly))
+            elif dolly != Float32(1.0):
                 var new_arm = max(Float32(0.35), min(Float32(800.0), arm * dolly))
                 state.cam_rig.spring_arm.target_length = new_arm
                 state.cam_rig.spring_arm.current_length.value = new_arm
@@ -720,18 +986,22 @@ def _sys_stage_update(
     _sync_camera_to_world_and_render(state, world, rstate)
 
     var use_vk = renderer.uses_vulkan()
+    var safe_dt = frame_dt if (isfinite(frame_dt) and frame_dt > Float32(0.0)) else Float32(0.0)
+    if safe_dt > Float32(1.0):
+        safe_dt = Float32(1.0)
     for pi in range(len(state.particles)):
         ref entry = state.particles[pi]
+        var eff_rate = max(Float32(0.0), min(Float32(500000.0), entry.rate)) if isfinite(entry.rate) else Float32(0.0)
         var spawn_n = 0
         if entry.first_emit:
             entry.first_emit = False
-            if entry.rate > Float32(0.0):
-                spawn_n = max(1, Int(entry.rate + Float32(0.5)))
-        elif frame_dt > Float32(0.0) and entry.rate > Float32(0.0):
-            entry.accum += entry.rate * frame_dt
-            spawn_n = Int(entry.accum)
-            if spawn_n > 0:
-                entry.accum -= Float32(spawn_n)
+            if eff_rate > Float32(0.0):
+                spawn_n = max(1, min(8191, Int(eff_rate + Float32(0.5))))
+        elif safe_dt > Float32(0.0) and eff_rate > Float32(0.0):
+            var prev_acc = entry.accum if (isfinite(entry.accum) and entry.accum >= Float32(0.0)) else Float32(0.0)
+            var next_acc = min(Float32(8191.0), prev_acc + eff_rate * safe_dt)
+            spawn_n = max(0, min(8191, Int(next_acc)))
+            entry.accum = max(Float32(0.0), next_acc - Float32(spawn_n))
         if spawn_n > 0:
             rstate.extra_particle_emitters.append(
                 _build_particle_emitter(entry.preset, entry.pos, spawn_n, entry.scale, use_vk)
@@ -739,6 +1009,24 @@ def _sys_stage_update(
 
     if tw_opt:
         tw_opt.value()[unsafe_offset=0].render(rstate.ui_draw_list, renderer.width, renderer.height)
+
+    # Window/input systems have pumped this frame; extraction and rendering still follow.
+    # Consume the callback before calling it, so nested captures cannot dispatch it twice.
+    if state.frame_context != 0:
+        var addr = state.frame_context
+        state.frame_context = 0
+        state.frame_dispatch(addr)
+
+    for i in range(len(state.strokes)):
+        ref stroke = state.strokes[i]
+        var view = StrokeView(_compute_world_matrix(world, stroke.entity), rstate.editor_camera, renderer.height)
+        if stroke.view.matches(view):
+            continue
+        var mr = world.get_ptr_mut[MeshRendererComponent](stroke.entity)
+        if mr:
+            var mesh = stroke_geometry(stroke.points, stroke.width_px, stroke.tip_width_px, view)
+            if _update_mesh_vertices(state.mesh_bounds, state.dynamic_geometry, renderer, stroke.entity, mr.value()[], mesh):
+                stroke.view = view^
 
 
 def _detect_cli_and_headless(
@@ -830,6 +1118,14 @@ struct Stage3D(Movable, TextureUploadTarget):
         var gp_opt = self.app.resources.get_ptr_mut[GamePresentStateResource]()
         if gp_opt:
             gp_opt.value()[unsafe_offset=0].primitives_registered = True
+
+        var pack_path = env_value("FLINT_ASSET_PACK")
+        if not pack_path:
+            pack_path = "assets.flpk"
+        if file_size(pack_path) > 0:
+            var server = AssetServer(enable_watcher=False)
+            if server.mount_flpk(pack_path):
+                self.app.insert_resource[AssetServer](server^)
 
         var tw = TweakPanel(visible=False)
         tw.canvas_w = max(64, width)
@@ -934,10 +1230,300 @@ struct Stage3D(Movable, TextureUploadTarget):
         var s_opt = self.app.resources.get_ptr[StageStateResource]()
         if not s_opt:
             return NULL_ENTITY
-        ref handles = s_opt.value()[unsafe_offset=0].handles
-        if handle < 0 or handle >= len(handles):
-            return NULL_ENTITY
-        return handles[handle]
+        ref st = s_opt.value()[]
+        var e = st.objects.entities_by_handle.get(handle, NULL_ENTITY)
+        return e if self.app.world.is_alive(e) else NULL_ENTITY
+
+    def handle_for(self, entity: Entity) -> Int:
+        var st = self.app.resources.get_ptr[StageStateResource]()
+        if not st or not self.app.world.is_alive(entity):
+            return -1
+        return st.value()[].objects.handles_by_entity.get(entity.to_bits(), -1)
+
+    def name_of(self, handle: Int) -> String:
+        var st = self.app.resources.get_ptr[StageStateResource]()
+        if not st or self.entity_of(handle).is_null():
+            return String()
+        return st.value()[].objects.names.get(handle, String())
+
+    def set_name(mut self, handle: Int, name: String) -> Bool:
+        if self.entity_of(handle).is_null():
+            return False
+        self._state().objects.set_name(handle, name)
+        return True
+
+    def find(self, name: String) -> Int:
+        """First live object with this name in creation order, or -1."""
+        var st = self.app.resources.get_ptr[StageStateResource]()
+        if not st or not name:
+            return -1
+        return st.value()[].objects.find(self.app.world, name)
+
+    def parent_of(self, handle: Int) -> Int:
+        var p = self.app.world.get_ptr[Parent](self.entity_of(handle))
+        return self.handle_for(p.value()[].entity) if p else -1
+
+    def children(self, handle: Int) -> List[Int]:
+        var out = List[Int]()
+        var ch = self.app.world.get_ptr[Children](self.entity_of(handle))
+        if ch:
+            for i in range(ch.value()[].len()):
+                var h = self.handle_for(ch.value()[].at(i))
+                if h >= 0:
+                    out.append(h)
+        return out^
+
+    def position(self, handle: Int) -> Vec3:
+        var lt = self.app.world.get_ptr[LocalTransform](self.entity_of(handle))
+        return lt.value()[].translation if lt else Vec3()
+
+    def rotation(self, handle: Int) -> Vec3:
+        """Local pitch/yaw/roll in degrees, equivalent to the orientation passed to set_rot."""
+        var lt = self.app.world.get_ptr[LocalTransform](self.entity_of(handle))
+        return local_euler_degrees(lt.value()[].rotation) if lt else Vec3()
+
+    def scale(self, handle: Int) -> Vec3:
+        var lt = self.app.world.get_ptr[LocalTransform](self.entity_of(handle))
+        return lt.value()[].scale if lt else Vec3()
+
+    def world_position(self, handle: Int) -> Vec3:
+        var e = self.entity_of(handle)
+        return Vec3() if e.is_null() else _compute_world_matrix(self.app.world, e).transform_point(Vec3())
+
+    def visible(self, handle: Int) -> Bool:
+        """True when this node and every ancestor is visible."""
+        var st = self.app.resources.get_ptr[StageStateResource]()
+        return st.value()[].objects.visible(self.app.world, self.entity_of(handle)) if st else False
+
+    def _sync_subtree_visibility(mut self, root: Entity):
+        var nodes = collect_subtree(self.app.world, root)
+        var st = self.app.resources.get_ptr[StageStateResource]()
+        for i in range(len(nodes)):
+            var e = nodes[i]
+            var show = st.value()[].objects.visible(self.app.world, e)
+            var mr = self.app.world.get_ptr_mut[MeshRendererComponent](e)
+            if mr:
+                mr.value()[].visible = show
+            var pt = self.app.world.get_ptr_mut[PointLightComponent](e)
+            if pt:
+                pt.value()[].enabled = show
+            var spot = self.app.world.get_ptr_mut[SpotLightComponent](e)
+            if spot:
+                spot.value()[].enabled = show
+
+    def set_visible(mut self, handle: Int, value: Bool) -> Bool:
+        var e = self.entity_of(handle)
+        if e.is_null():
+            return False
+        self._state().objects.hidden[e.to_bits()] = not value
+        self._sync_subtree_visibility(e)
+        return True
+
+    def reparent(mut self, handle: Int, new_parent: Int = -1) -> Bool:
+        """Keep the local transform. Passing -1 moves the node to the scene root."""
+        var e = self.entity_of(handle)
+        if e.is_null():
+            return False
+        if new_parent == -1:
+            _ = clear_parent(self.app.world, e)
+        elif not set_parent(self.app.world, e, self.entity_of(new_parent)):
+            return False
+        self._sync_subtree_visibility(e)
+        return True
+
+    def remove(mut self, handle: Int) -> Bool:
+        var e = self.entity_of(handle)
+        if e.is_null():
+            return False
+        _ = clear_parent(self.app.world, e)
+        var nodes = collect_subtree(self.app.world, e)
+        ref st = self.app.resources.get_ptr_mut[StageStateResource]().value()[]
+        ref batches = self.app.resources.get_ptr_mut[RenderPluginStateResource]().value()[].instance_batches
+        for i in range(len(nodes)):
+            var bits = nodes[i].to_bits()
+            var h = st.objects.handles_by_entity.get(bits, -1)
+            if bits in batches:
+                try:
+                    _ = batches.pop(bits)
+                except:
+                    pass
+            if h >= 0:
+                _ = st.model_parts.pop(h, List[Entity]())
+                _ = st.objects.entities_by_handle.pop(h, NULL_ENTITY)
+                st.objects.set_name(h, "")
+                _ = st.objects.handles_by_entity.pop(bits, -1)
+            _ = st.objects.hidden.pop(bits, False)
+            _ = st.dynamic_geometry.pop(bits, -1)
+        var removed = despawn_recursive(self.app.world, e)
+        for i in range(len(st.strokes)-1, -1, -1):
+            if not self.app.world.is_alive(st.strokes[i].entity):
+                _ = st.strokes.pop(i)
+        var keep_handles = List[Entity]()
+        for i in range(len(st.handles)):
+            if self.app.world.is_alive(st.handles[i]):
+                keep_handles.append(st.handles[i])
+        st.handles = keep_handles^
+        var keep_bounds = List[_StageMeshBound]()
+        for i in range(len(st.mesh_bounds)):
+            if self.app.world.is_alive(st.mesh_bounds[i].entity):
+                keep_bounds.append(st.mesh_bounds[i].copy())
+        st.mesh_bounds = keep_bounds^
+        var renderer = self.app.resources.get_ptr_mut[ScalableRenderer]()
+        if renderer:
+            st.models.prune(self.app.world, renderer.value()[])
+        return removed > 0
+
+    def state_get(self, name: String, default: Float32 = 0.0) -> Float32:
+        var st = self.app.resources.get_ptr[StageStateResource]()
+        return st.value()[].objects.frame_values.get(name, default) if st else default
+
+    def state_set(mut self, name: String, value: Float32):
+        """Named animation value held by the stage across callbacks and successful guest rebuilds."""
+        self._state().objects.frame_values[name] = value
+
+    def pointer_x(self) -> Float32:
+        var inp = self.app.resources.get_ptr[InputStateResource]()
+        var win = self.app.resources.get_ptr[WindowStateResource]()
+        if not inp or not inp.value()[].input.has_mouse_position:
+            return -1
+        var w = win.value()[].width if win else 0
+        var ratio = Float32(self.width()) / Float32(w) if w > 0 else Float32(1)
+        return inp.value()[].input.last_mouse_x * ratio
+
+    def pointer_y(self) -> Float32:
+        var inp = self.app.resources.get_ptr[InputStateResource]()
+        var win = self.app.resources.get_ptr[WindowStateResource]()
+        if not inp or not inp.value()[].input.has_mouse_position:
+            return -1
+        var h = win.value()[].height if win else 0
+        var ratio = Float32(self.height()) / Float32(h) if h > 0 else Float32(1)
+        return inp.value()[].input.last_mouse_y * ratio
+
+    def pointer_clicked(self, button: Int = 0) -> Bool:
+        var inp = self.app.resources.get_ptr[InputStateResource]()
+        var st = self.app.resources.get_ptr[StageStateResource]()
+        if not inp or not st or st.value()[].panel_used_pointer:
+            return False
+        return inp.value()[].input.mouse_clicked(button)
+
+    def pointer_down(self, button: Int = 0) -> Bool:
+        var inp = self.app.resources.get_ptr[InputStateResource]()
+        return inp.value()[].input.mouse_down(button) if inp else False
+
+    def key_pressed(self, key: Int) -> Bool:
+        var inp = self.app.resources.get_ptr[InputStateResource]()
+        return inp.value()[].input.key_pressed(key) if inp else False
+
+    def key_down(self, key: Int) -> Bool:
+        var inp = self.app.resources.get_ptr[InputStateResource]()
+        return inp.value()[].input.key_down(key) if inp else False
+
+    def pick(self, x: Float32, y: Float32) -> StageHit:
+        """Raycast visible sketch meshes at framebuffer-pixel coordinates (top-left origin)."""
+        var best = StageHit()
+        var width = self.width()
+        var height = self.height()
+        if not isfinite(x) or not isfinite(y) or x < 0 or x >= Float32(width) or y < 0 or y >= Float32(height):
+            return best
+        ref st = self.app.resources.get_ptr[StageStateResource]().value()[]
+        ref ren = self.app.resources.get_ptr[ScalableRenderer]().value()[]
+        ref cam = self.app.resources.get_ptr[RenderPluginStateResource]().value()[].editor_camera
+        var fwd = (cam.target - cam.eye).normalized()
+        var right = fwd.cross(cam.up).normalized()
+        var up = right.cross(fwd).normalized()
+        if ren.uses_vulkan():
+            # The AAA rasterizer uses the rig's left-handed camera frame. The CPU
+            # rasterizer's Camera3D uses its own right-handed, up-hint-aware frame.
+            var basis = aaa_camera_basis(fwd)
+            right = basis[0]
+            up = basis[1]
+        var ux = (2*x/Float32(width) - 1) * Float32(width)/Float32(height)
+        var uy = 1 - 2*y/Float32(height)
+        var offset = right * ux + up * uy
+        var origin = cam.eye
+        var direction = fwd
+        if cam.ortho_height > 0:
+            origin = origin + offset * (cam.ortho_height * Float32(0.5))
+        else:
+            direction = (fwd + offset * tan(cam.fov_y_deg * _DEG_TO_RAD * Float32(0.5))).normalized()
+        var cos_view = direction.dot(fwd)
+        for i in range(len(st.mesh_bounds)):
+            ref b = st.mesh_bounds[i]
+            var m = self.app.world.get_ptr[MeshRendererComponent](b.entity)
+            if not m or not m.value()[].visible:
+                continue
+            var id = m.value()[].mesh_id
+            if id < 0 or id >= len(ren.cpu_meshes):
+                continue
+            var matrix = _compute_world_matrix(self.app.world, b.entity)
+            var near_t = cam.near_z / cos_view
+            var far_t = best.distance if best.hit() else cam.far_z / cos_view
+            ref batches = self.app.resources.get_ptr[RenderPluginStateResource]().value()[].instance_batches
+            var key = b.entity.to_bits()
+            if key in batches:
+                try:
+                    ref batch = batches[key]
+                    for k in range(len(batch.matrices)):
+                        var wm = matrix.multiply(batch.matrices[k])
+                        var limit = best.distance if best.hit() else far_t
+                        if within_pick_bounds(wm, b.local_min, b.local_max, origin, direction, near_t, limit):
+                            var had_hit = best.hit()
+                            hit_mesh(ren.cpu_meshes[id], wm, origin, direction, near_t, limit, self.handle_for(b.entity), best)
+                            if best.hit() and (not had_hit or best.distance < limit):
+                                best.instance_index = k
+                except:
+                    pass
+                continue
+            if within_pick_bounds(matrix, b.local_min, b.local_max, origin, direction, near_t, far_t):
+                hit_mesh(ren.cpu_meshes[id], matrix, origin, direction, near_t, far_t, self.handle_for(b.entity), best)
+        return best
+
+    def create_paint_texture(mut self, name: String, canvas: TexCanvas) -> Int:
+        """Create a named, editable sRGB texture for a material. Returns its GPU slot, or -1."""
+        return self._paint_pixels(name, canvas.pixels, canvas.width, canvas.height, 0, 0, create=True)
+
+    def paint_region(mut self, name: String, x: Int, y: Int, stamp: TexCanvas) -> Bool:
+        """Copy a rectangular stamp into an existing paint texture without changing its material slot."""
+        return self._paint_pixels(name, stamp.pixels, stamp.width, stamp.height, x, y, create=False) >= 0
+
+    def _paint_pixels(mut self, name: String, pixels: List[UInt32], w: Int, h: Int, x: Int, y: Int, create: Bool) -> Int:
+        if not name or w <= 0 or h <= 0 or w > 16384 or h > 16384 or w > 40_000_000 // h or len(pixels) != w*h:
+            return -1
+        ref ren = self.app.resources.get_ptr_mut[ScalableRenderer]().value()[]
+        ref slots = self.app.resources.get_ptr_mut[StageStateResource]().value()[].paint_slots
+        var old = slots.get(name)
+        if ren.texture_bake.enabled:
+            if create and not old:
+                var slot = ren.texture_bake.add(pixels, w, h, editable=True)
+                if slot >= 0:
+                    slots[name] = (slot, UInt64(0))
+                return slot
+            if not create and old and ren.texture_bake.patch(old.value()[0], x, y, w, h, pixels):
+                return old.value()[0]
+            return -1
+        if not ren.uses_vulkan():
+            return -1
+        ref gpu = ren.gpu_slot[0]
+        var slot = -1
+        if old:
+            var entry = old.value()
+            if entry[0] < len(gpu.bindless_slot_generations) and gpu.bindless_slot_generations[entry[0]] == entry[1]:
+                slot = entry[0]
+        if create == (slot >= 0):
+            return -1
+        var rgba = List[UInt8](capacity=w*h*4)
+        for c in pixels:
+            rgba.append(UInt8(c >> 16))
+            rgba.append(UInt8(c >> 8))
+            rgba.append(UInt8(c))
+            rgba.append(UInt8(c >> 24))
+        if create:
+            slot = gpu.upload_rgba8_texture(rgba, w, h, max_slot=255, srgb=True)
+            if slot >= 0:
+                slots[name] = (slot, gpu.bindless_slot_generations[slot])
+        elif not gpu.update_rgba8_region(slot, x, y, w, h, rgba):
+            return -1
+        return slot
 
     def upload_procedural_texture(
         mut self,
@@ -1018,6 +1604,261 @@ struct Stage3D(Movable, TextureUploadTarget):
             return ok
         return False
 
+    def _renew_material_owner(mut self):
+        self._stage_uid = _next_stage_uid()
+        self._state().stage_uid = self._stage_uid
+
+    def load_texture(mut self, path: String, role: String = "albedo") -> Int:
+        """Loads PNG/JPEG color, normal, or packed ORM pixels into a renderer texture slot.
+        Color maps use sRGB, data maps use linear sampling. Returns -1 on failure
+        or on the untextured Tier-0 renderer.
+        """
+        if role != "albedo" and role != "normal" and role != "orm":
+            return -1
+        ref files = self.app.resources.get_ptr_mut[StageStateResource]().value()[].asset_files
+        var server = self.app.resources.get_ptr[AssetServer]()
+        if server:
+            var loc = packed_entry(server.value()[], path, 0)
+            if loc[0] >= 0:
+                ref renderer = self.app.resources.get_ptr_mut[ScalableRenderer]().value()[]
+                return files.load_packed_texture(server.value()[], role, renderer, loc)
+        files.track(path)
+        if not self.uses_vulkan() and not self.app.resources.get_ptr[ScalableRenderer]().value()[].texture_bake.enabled:
+            return -1
+        var image = decode_image_auto(read_bytes(path), 4096)
+        if not image.valid:
+            return -1
+        var kind = 0 if role == "albedo" else (1 if role == "normal" else 2)
+        return self.upload_procedural_texture(image.pixels, image.width, image.height, kind, srgb=kind == 0)
+
+    def set_shader_parameters(
+        mut self, material_id: Int, color: Vec3, values: Vec3, texture: Int = -1,
+    ) -> Bool:
+        """Change a registered custom material's inputs while keeping its shader program."""
+        ref ren = self.app.resources.get_ptr_mut[ScalableRenderer]().value()[]
+        if ren.surface_shader_id_for_material(material_id) < 0 or texture < -1 or texture > 254:
+            return False
+        if texture >= 0 and (not ren.uses_vulkan() or texture >= len(ren.gpu_slot[0].bindless_images)):
+            return False
+        var asset = ren.materials[material_id].copy()
+        asset.base_color = color
+        asset.sheen_color = values
+        asset.set_albedo_slot(texture)
+        ren.update_material_asset_deferred(material_id, asset)
+        self._forget_cached_material(material_id)
+        return True
+
+    def update_material(mut self, mat: StageMaterial) -> Bool:
+        """Edits a shared PBR or glass material in place, including its painted surface and glass optics."""
+        if (mat.kind != STAGE_MAT_PBR and mat.kind != STAGE_MAT_GLASS) or mat.mat_id < 0 or mat.mat_stage_uid != self._stage_uid:
+            return False
+        var st_opt = self.app.resources.get_ptr_mut[StageStateResource]()
+        var ren_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
+        if not st_opt or not ren_opt:
+            return False
+        ref st = st_opt.value()[unsafe_offset=0]
+        ref ren = ren_opt.value()[unsafe_offset=0]
+        if mat.mat_id >= len(ren.materials):
+            return False
+        var resolved = _sketch_material_asset(mat, ren)
+        if resolved[1] and ren.uses_vulkan():
+            return False
+        if mat.kind == STAGE_MAT_GLASS:
+            if not ren.update_glass_material_asset_deferred(mat.mat_id, resolved[0], mat.glass_params):
+                return False
+        else:
+            ren.update_material_asset_deferred(mat.mat_id, resolved[0])
+            if ren.uses_vulkan():
+                ren.gpu_slot[0].set_material_alpha_blend(
+                    mat.mat_id, resolved[0].opacity if (resolved[0].flags & MAT_FLAG_ALPHA_BLEND) != 0 else Float32(-1.0)
+                )
+        # Re-interning the previous descriptor must no longer find this edited slot.
+        self._forget_cached_material(mat.mat_id)
+        st.material_cache[stage_material_signature(mat)] = mat.mat_id
+        return True
+
+    def _forget_cached_material(mut self, material_id: Int):
+        ref st = self._state()
+        var old_keys = List[UInt64]()
+        for kv in st.material_cache.items():
+            if kv.value == material_id:
+                old_keys.append(kv.key)
+        for key in old_keys:
+            _ = st.material_cache.pop(key, -1)
+
+    def set_material(mut self, handle: Int, mat: StageMaterial) -> Bool:
+        """Rebinds the material of an individual mesh or an imported multi-primitive mesh node."""
+        var entity = self.entity_of(handle)
+        var component = self.app.world.get_ptr_mut[MeshRendererComponent](entity)
+        if not component:
+            return False
+        var id = self._resolve_material(mat)
+        if id < 0:
+            return False
+        component.value()[unsafe_offset=0].material_id = id
+        var st = self.app.resources.get_ptr[StageStateResource]()
+        if st:
+            ref extra = st.value()[unsafe_offset=0].model_parts
+            var parts = extra.get(handle)
+            if parts:
+                for child in parts.value():
+                    var part = self.app.world.get_ptr_mut[MeshRendererComponent](child)
+                    if part:
+                        part.value()[unsafe_offset=0].material_id = id
+        return True
+
+    def load_model(mut self, path: String, parent: Int = -1) -> Int:
+        """Instantiates the active scene of a binary glTF file. Returns its group handle, or -1."""
+        var st_opt = self.app.resources.get_ptr_mut[StageStateResource]()
+        var ren_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
+        if not st_opt or not ren_opt or (parent >= 0 and not self.app.world.is_alive(self.entity_of(parent))):
+            return -1
+        ref st = st_opt.value()[unsafe_offset=0]
+        ref ren = ren_opt.value()[unsafe_offset=0]
+        var server = self.app.resources.get_ptr[AssetServer]()
+        if st.asset_files.watching and (not server or packed_model_entry(server.value()[], path)[0] < 0):
+            st.asset_files.track(path, model=True)
+        var slot = st.models.load(path, ren, server)
+        if slot < 0:
+            return -1
+        ref asset = st.models.assets[slot]
+        var root = self.group(name=path, parent=parent)
+        var instance = ModelInstance(root, self.entity_of(root), asset)
+        for node_index in instance.pose.topo_order:
+            ref node = instance.pose.nodes[node_index]
+            var parent_index = instance.pose.parents[node_index]
+            var node_parent = root
+            if node_index not in instance.pose.roots:
+                if parent_index < 0 or instance.handles[parent_index] < 0:
+                    continue
+                node_parent = instance.handles[parent_index]
+            var handle = self.group(name=node.name, parent=node_parent)
+            var entity = self.entity_of(handle)
+            instance.handles[node_index] = handle
+            instance.entities[node_index] = entity
+            var lt = self.app.world.get_ptr_mut[LocalTransform](entity)
+            lt.value()[unsafe_offset=0] = node_transform(node)
+            for p in range(len(node.mesh_indices)):
+                var mi = node.mesh_indices[p]
+                if mi < 0 or mi >= len(asset.meshes):
+                    continue
+                ref source = asset.model.meshes[mi]
+                var mat_id = asset.materials[mi]
+                var mesh_id = asset.meshes[mi]
+                var primitive = entity
+                if p > 0:
+                    var sub = self.group(name=node.name + "#" + String(p), parent=handle)
+                    primitive = self.entity_of(sub)
+                    var parts = st.model_parts.pop(handle, List[Entity]())
+                    parts.append(primitive)
+                    st.model_parts[handle] = parts^
+                var skin = node.skin
+                var rigged = skin >= 0 and skin < len(instance.pose.skins) and len(source.joints) >= source.vertex_count() * 4 and len(source.weights) >= source.vertex_count() * 4
+                if rigged or source.morph_count > 0:
+                    if not rigged:
+                        skin = -1
+                    var entry = ren.add_skinned_mesh(source, mat_id, len(instance.pose.skins[skin].joints)) if rigged else ren.add_morph_mesh(source, mat_id)
+                    if entry.mesh_entry.mesh_id < 0 or entry.vertex_count <= 0:
+                        instance.release(ren)
+                        _ = self.remove(root)
+                        return -1
+                    mesh_id = entry.mesh_entry.mesh_id
+                    instance.skins.append(ModelSkin(entry^, skin, node_index, primitive, List[DualQuat]()))
+                _ = self.app.world.insert[MeshRendererComponent](
+                    primitive, MeshRendererComponent(mesh_id=mesh_id, material_id=mat_id)
+                )
+                var bounds = _mesh_local_aabb(source)
+                st.mesh_bounds.append(_StageMeshBound(primitive, bounds[0], bounds[1]))
+        self._sync_subtree_visibility(instance.root_entity)
+        instance.sync_skin(self.app.world, ren)
+        st.models.instances.append(instance^)
+        return root
+
+    def model_node(self, root: Int, name: String) -> Int:
+        """Looks up a named node in this model instance (duplicate names return the first live match)."""
+        var st = self.app.resources.get_ptr[StageStateResource]()
+        if not st or not self.app.world.is_alive(self.entity_of(root)):
+            return -1
+        ref models = st.value()[unsafe_offset=0].models
+        var i = models.find(root)
+        if i < 0:
+            return -1
+        ref instance = models.instances[i]
+        for n in range(len(instance.handles)):
+            if instance.pose.nodes[n].name == name and self.app.world.is_alive(instance.entities[n]):
+                return instance.handles[n]
+        return -1
+
+    def play_clip(mut self, root: Int, name: String, loop: Bool = True) -> Bool:
+        """Starts a named GLB animation at time zero for this instance."""
+        return self.crossfade_clip(root, name, 0, loop)
+
+    def crossfade_clip(mut self, root: Int, name: String, seconds: Float32, loop: Bool = True) -> Bool:
+        """Blend two advancing clips in seconds, including their morph weights."""
+        if not isfinite(seconds) or seconds < 0:
+            return False
+        var st = self.app.resources.get_ptr_mut[StageStateResource]()
+        var ren = self.app.resources.get_ptr_mut[ScalableRenderer]()
+        if not st or not ren or not self.app.world.is_alive(self.entity_of(root)):
+            return False
+        ref models = st.value()[unsafe_offset=0].models
+        var i = models.find(root)
+        if i < 0:
+            return False
+        ref instance = models.instances[i]
+        for n in range(len(instance.pose.animations)):
+            if instance.pose.animations[n].name == name:
+                instance.change_clip(n, loop, seconds, self.app.world, ren.value()[])
+                return True
+        return False
+
+    def _set_clip_playing(mut self, root: Int, playing: Bool) -> Bool:
+        var st = self.app.resources.get_ptr_mut[StageStateResource]()
+        if not st or not self.app.world.is_alive(self.entity_of(root)):
+            return False
+        ref models = st.value()[unsafe_offset=0].models
+        var i = models.find(root)
+        if i < 0 or models.instances[i].clip < 0:
+            return False
+        models.instances[i].playing = playing
+        return True
+
+    def seek_clip(mut self, root: Int, seconds: Float32) -> Bool:
+        """Sample the active clip immediately. Seeking ends any transition and preserves pause."""
+        ref models = self._state().models
+        var i = models.find(root)
+        if not isfinite(seconds) or i < 0 or models.instances[i].clip < 0 or self.entity_of(root).is_null():
+            return False
+        ref instance = models.instances[i]
+        instance.time = max(Float32(0), min(seconds, instance.pose.animations[instance.clip].duration))
+        instance.fade_elapsed = instance.fade_duration
+        instance.sample(self.app.world, self.app.resources.get_ptr_mut[ScalableRenderer]().value()[])
+        return True
+
+    def set_clip_rate(mut self, root: Int, rate: Float32) -> Bool:
+        """Set signed clip speed. Negative values play backwards."""
+        ref models = self._state().models
+        var i = models.find(root)
+        if not isfinite(rate) or i < 0 or self.entity_of(root).is_null():
+            return False
+        models.instances[i].rate = rate
+        return True
+
+    def pause_clip(mut self, root: Int) -> Bool:
+        return self._set_clip_playing(root, False)
+
+    def resume_clip(mut self, root: Int) -> Bool:
+        return self._set_clip_playing(root, True)
+
+    def clip_time(self, root: Int) -> Float32:
+        var st = self.app.resources.get_ptr[StageStateResource]()
+        if st and self.app.world.is_alive(self.entity_of(root)):
+            ref models = st.value()[unsafe_offset=0].models
+            var i = models.find(root)
+            if i >= 0:
+                return models.instances[i].time
+        return -1
+
     def _resolve_material(mut self, mat: StageMaterial) -> Int:
         return self._resolve_material_ex(mat)[0]
 
@@ -1034,44 +1875,9 @@ struct Stage3D(Movable, TextureUploadTarget):
         var cached = st.material_cache.get(sig)
         if cached:
             return (cached.value(), False)
-        var eff_asset = mat.asset.copy()
-        var upload_failed = False
-        if (
-            mat.pending_albedo_w > 0
-            and mat.pending_albedo_h > 0
-            and len(mat.pending_albedo_px) >= mat.pending_albedo_w * mat.pending_albedo_h
-        ):
-            var s_alb = ren.upload_procedural_texture(
-                mat.pending_albedo_px, mat.pending_albedo_w, mat.pending_albedo_h, 0, srgb=True, generate_mips=True
-            )
-            if s_alb >= 0:
-                eff_asset.set_albedo_slot(s_alb)
-            else:
-                upload_failed = True
-        if (
-            mat.pending_normal_w > 0
-            and mat.pending_normal_h > 0
-            and len(mat.pending_normal_px) >= mat.pending_normal_w * mat.pending_normal_h
-        ):
-            var s_nrm = ren.upload_procedural_texture(
-                mat.pending_normal_px, mat.pending_normal_w, mat.pending_normal_h, 1, srgb=False, generate_mips=True
-            )
-            if s_nrm >= 0:
-                eff_asset.set_normal_slot(s_nrm)
-            else:
-                upload_failed = True
-        if (
-            mat.pending_orm_w > 0
-            and mat.pending_orm_h > 0
-            and len(mat.pending_orm_px) >= mat.pending_orm_w * mat.pending_orm_h
-        ):
-            var s_orm = ren.upload_procedural_texture(
-                mat.pending_orm_px, mat.pending_orm_w, mat.pending_orm_h, 2, srgb=False, generate_mips=True
-            )
-            if s_orm >= 0:
-                eff_asset.set_orm_slot(s_orm)
-            else:
-                upload_failed = True
+        var resolved = _sketch_material_asset(mat, ren)
+        var eff_asset = resolved[0].copy()
+        var upload_failed = resolved[1]
         var upload_degraded = ren.uses_vulkan() and upload_failed
         var mat_id: Int
         if mat.kind == STAGE_MAT_GLASS:
@@ -1090,6 +1896,84 @@ struct Stage3D(Movable, TextureUploadTarget):
         if mat_id >= 0 and not upload_degraded:
             st.material_cache[sig] = mat_id
         return (mat_id, upload_degraded)
+
+    def line(mut self, points: List[Vec3], mat: StageMaterial, width: Float32 = 0.025, parent: Int = -1) -> Int:
+        """Add a connected, depth-tested polyline. Width is in world units."""
+        var mesh = line_geometry(points, width)
+        if mesh.vertex_count() == 0:
+            return -1
+        return self.add(mesh, mat, parent=parent)
+
+    def stroke(
+        mut self, points: List[Vec3], mat: StageMaterial, width_px: Float32 = 2.0,
+        tip_width_px: Float32 = 1.0, parent: Int = -1,
+    ) -> Int:
+        """Draw a depth-tested ribbon tapering from width_px to tip_width_px along its world arc length."""
+        var cam = self.app.resources.get_ptr[RenderPluginStateResource]().value()[].editor_camera
+        var view = StrokeView(_compute_world_matrix(self.app.world, self.entity_of(parent)), cam, self.height())
+        var mesh = stroke_geometry(points, width_px, tip_width_px, view)
+        if mesh.vertex_count() == 0:
+            return -1
+        var handle = self.add(mesh, mat, parent=parent, cast_shadows=False)
+        if handle >= 0:
+            var entity = self.entity_of(handle)
+            self._state().strokes.append(StrokePath(entity, points.copy(), width_px, tip_width_px, view^))
+        return handle
+
+    def update_stroke(
+        mut self, handle: Int, points: List[Vec3], width_px: Float32 = 2.0, tip_width_px: Float32 = 1.0,
+    ) -> Bool:
+        """Replace the control points and taper of a stroke with the same point count."""
+        var entity = self.entity_of(handle)
+        ref state = self.app.resources.get_ptr_mut[StageStateResource]().value()[]
+        ref ren = self.app.resources.get_ptr_mut[ScalableRenderer]().value()[]
+        var cam = self.app.resources.get_ptr[RenderPluginStateResource]().value()[].editor_camera
+        for i in range(len(state.strokes)):
+            ref stroke = state.strokes[i]
+            if stroke.entity != entity:
+                continue
+            var view = StrokeView(_compute_world_matrix(self.app.world, entity), cam, ren.height)
+            var mesh = stroke_geometry(points, width_px, tip_width_px, view)
+            var mr = self.app.world.get_ptr_mut[MeshRendererComponent](entity)
+            if not mr or not _update_mesh_vertices(state.mesh_bounds, state.dynamic_geometry, ren, entity, mr.value()[], mesh):
+                return False
+            stroke = StrokePath(entity, points.copy(), width_px, tip_width_px, view^)
+            return True
+        return False
+
+    def points(mut self, positions: List[Vec3], mat: StageMaterial, size: Float32 = 0.05, parent: Int = -1) -> Int:
+        """Add a cloud of world-space markers as one scene object."""
+        var mesh = point_geometry(positions, size)
+        if mesh.vertex_count() == 0:
+            return -1
+        return self.add(mesh, mat, parent=parent)
+
+    def update_line(mut self, handle: Int, points: List[Vec3], width: Float32 = 0.025) -> Bool:
+        return self.update_geometry(handle, line_geometry(points, width))
+
+    def update_points(mut self, handle: Int, positions: List[Vec3], size: Float32 = 0.05) -> Bool:
+        return self.update_geometry(handle, point_geometry(positions, size))
+
+    def update_geometry(mut self, handle: Int, mesh: NativeMesh) -> Bool:
+        """Replace positions and optional normals for one fixed-topology object.
+        First edit detaches its shared geometry. Later edits retain the CPU/GPU mesh slot."""
+        var entity = self.entity_of(handle)
+        if entity.is_null() or not self.app.world.is_alive(entity):
+            return False
+        var mr = self.app.world.get_ptr_mut[MeshRendererComponent](entity)
+        var rs = self.app.resources.get_ptr_mut[ScalableRenderer]()
+        var ss = self.app.resources.get_ptr_mut[StageStateResource]()
+        if not mr or not rs or not ss:
+            return False
+        ref renderer = rs.value()[unsafe_offset=0]
+        ref state = ss.value()[unsafe_offset=0]
+        if not _update_mesh_vertices(state.mesh_bounds, state.dynamic_geometry, renderer, entity, mr.value()[], mesh):
+            return False
+        for i in range(len(state.strokes)):
+            if state.strokes[i].entity == entity:
+                _ = state.strokes.pop(i)
+                break
+        return True
 
     def _resolve_mesh(mut self, mesh: NativeMesh, mat_id: Int) -> Int:
         var st_opt = self.app.resources.get_ptr_mut[StageStateResource]()
@@ -1117,13 +2001,11 @@ struct Stage3D(Movable, TextureUploadTarget):
         parent: Int = -1,
     ) -> Int:
         """Spawns a hierarchy transform group entity and returns its `Stage3D` handle."""
-        _ = name
-        var q = Quat.from_euler(
-            rot_deg.x * _DEG_TO_RAD,
-            rot_deg.y * _DEG_TO_RAD,
-            rot_deg.z * _DEG_TO_RAD,
-        )
-        var lt = LocalTransform(pos, q, scale)
+        var safe_pos = _finite_v3(pos, Vec3(0.0, 0.0, 0.0))
+        var safe_rot = _finite_v3(rot_deg, Vec3(0.0, 0.0, 0.0))
+        var q = _safe_quat_from_euler_deg(safe_rot, Quat.identity())
+        var safe_scale = _safe_scale_v3(scale, Vec3(1.0, 1.0, 1.0))
+        var lt = LocalTransform(safe_pos, q, safe_scale)
         var e = self.app.world.spawn()
         _ = self.app.world.insert[LocalTransform](e, lt)
         _ = self.app.world.insert[GlobalTransform](e, GlobalTransform.from_local(lt))
@@ -1132,12 +2014,10 @@ struct Stage3D(Movable, TextureUploadTarget):
         if not st_opt:
             return -1
         ref st = st_opt.value()[unsafe_offset=0]
-        if parent >= 0 and parent < len(st.handles):
-            var p_ent = st.handles[parent]
-            if self.app.world.is_alive(p_ent):
-                _ = set_parent(self.app.world, e, p_ent)
-        st.handles.append(e)
-        return len(st.handles) - 1
+        var p_ent = self.entity_of(parent)
+        if not p_ent.is_null():
+            _ = set_parent(self.app.world, e, p_ent)
+        return st.objects.append(st.handles, e, name)
 
     def add(
         mut self,
@@ -1148,16 +2028,16 @@ struct Stage3D(Movable, TextureUploadTarget):
         scale: Vec3 = Vec3(1.0, 1.0, 1.0),
         parent: Int = -1,
         cast_shadows: Bool = True,
+        name: String = "",
     ) -> Int:
         """Registers `mesh` + `mat`, spawns an entity under optional `parent`, and returns its handle."""
         var mat_id = self._resolve_material(mat)
         var mesh_id = self._resolve_mesh(mesh, mat_id)
-        var q = Quat.from_euler(
-            rot_deg.x * _DEG_TO_RAD,
-            rot_deg.y * _DEG_TO_RAD,
-            rot_deg.z * _DEG_TO_RAD,
-        )
-        var lt = LocalTransform(pos, q, scale)
+        var safe_pos = _finite_v3(pos, Vec3(0.0, 0.0, 0.0))
+        var safe_rot = _finite_v3(rot_deg, Vec3(0.0, 0.0, 0.0))
+        var q = _safe_quat_from_euler_deg(safe_rot, Quat.identity())
+        var safe_scale = _safe_scale_v3(scale, Vec3(1.0, 1.0, 1.0))
+        var lt = LocalTransform(safe_pos, q, safe_scale)
         var e = self.app.world.spawn()
         _ = self.app.world.insert[LocalTransform](e, lt)
         _ = self.app.world.insert[GlobalTransform](e, GlobalTransform.from_local(lt))
@@ -1169,14 +2049,62 @@ struct Stage3D(Movable, TextureUploadTarget):
         if not st_opt:
             return -1
         ref st = st_opt.value()[unsafe_offset=0]
-        if parent >= 0 and parent < len(st.handles):
-            var p_ent = st.handles[parent]
-            if self.app.world.is_alive(p_ent):
-                _ = set_parent(self.app.world, e, p_ent)
+        var p_ent = self.entity_of(parent)
+        if not p_ent.is_null():
+            _ = set_parent(self.app.world, e, p_ent)
+        if not p_ent.is_null() and not st.objects.visible(self.app.world, p_ent):
+            self.app.world.get_ptr_mut[MeshRendererComponent](e).value()[].visible = False
         var bounds = _mesh_local_aabb(mesh)
         st.mesh_bounds.append(_StageMeshBound(e, bounds[0], bounds[1]))
-        st.handles.append(e)
-        return len(st.handles) - 1
+        return st.objects.append(st.handles, e, name)
+
+    def instances(
+        mut self, mesh: NativeMesh, mat: StageMaterial, transforms: List[Mat4],
+        materials: List[Int] = List[Int](), parent: Int = -1, cast_shadows: Bool = True,
+    ) -> Int:
+        """One root and shared mesh. Each local matrix can select its own registered material/color."""
+        ref ren = self.app.resources.get_ptr[ScalableRenderer]().value()[]
+        if not transforms or not valid_instances(transforms, materials, len(ren.materials)):
+            return -1
+        if mesh.vertex_count() == 0 or mesh.triangle_count() == 0 or (parent >= 0 and self.entity_of(parent).is_null()):
+            return -1
+        var root = self.add(mesh, mat, parent=parent, cast_shadows=cast_shadows)
+        if root >= 0:
+            var key = self.entity_of(root).to_bits()
+            self.app.resources.get_ptr_mut[RenderPluginStateResource]().value()[].instance_batches[key] = InstanceBatch(transforms, materials)
+        return root
+
+    def update_instances(
+        mut self, root: Int, first: Int, transforms: List[Mat4], materials: List[Int] = List[Int](),
+    ) -> Bool:
+        """Update a consecutive range. Omit materials to preserve the existing colors."""
+        ref batches = self.app.resources.get_ptr_mut[RenderPluginStateResource]().value()[].instance_batches
+        ref ren = self.app.resources.get_ptr[ScalableRenderer]().value()[]
+        var key = self.entity_of(root).to_bits()
+        if not valid_instances(transforms, materials, len(ren.materials)):
+            return False
+        try:
+            return batches[key].update(first, transforms, materials)
+        except:
+            return False
+
+    def set_instance_materials(mut self, root: Int, first: Int, materials: List[Int]) -> Bool:
+        """Recolor a consecutive range from a registered palette without uploading transforms."""
+        ref batches = self.app.resources.get_ptr_mut[RenderPluginStateResource]().value()[].instance_batches
+        ref ren = self.app.resources.get_ptr[ScalableRenderer]().value()[]
+        var key = self.entity_of(root).to_bits()
+        try:
+            ref batch = batches[key]
+            if first < 0 or first > len(batch.materials) - len(materials):
+                return False
+            for slot in materials:
+                if slot < -1 or slot >= len(ren.materials):
+                    return False
+            for i in range(len(materials)):
+                batch.materials[first+i] = materials[i]
+            return True
+        except:
+            return False
 
     def scatter(
         mut self,
@@ -1230,13 +2158,9 @@ struct Stage3D(Movable, TextureUploadTarget):
             return out_handles^
         ref st = st_opt.value()[unsafe_offset=0]
 
-        var has_parent = False
-        var parent_ent = NULL_ENTITY
-        if parent >= 0 and parent < len(st.handles):
-            var p_ent = st.handles[parent]
-            if self.app.world.is_alive(p_ent):
-                has_parent = True
-                parent_ent = p_ent
+        var parent_ent = self.entity_of(parent)
+        var has_parent = not parent_ent.is_null()
+        var show = not has_parent or st.objects.visible(self.app.world, parent_ent)
 
         out_handles.reserve(len(placements))
         for i in range(len(placements)):
@@ -1251,14 +2175,13 @@ struct Stage3D(Movable, TextureUploadTarget):
                     mesh_id=mesh_id,
                     material_id=mat_id,
                     cast_shadows=cast_shadows,
-                    visible=True,
+                    visible=show,
                 ),
             )
             if has_parent:
                 _ = set_parent(self.app.world, e, parent_ent)
             st.mesh_bounds.append(_StageMeshBound(e, bounds[0], bounds[1]))
-            st.handles.append(e)
-            out_handles.append(len(st.handles) - 1)
+            out_handles.append(st.objects.append(st.handles, e))
 
         return out_handles^
 
@@ -1268,7 +2191,9 @@ struct Stage3D(Movable, TextureUploadTarget):
             return
         var lt_opt = self.app.world.get_ptr_mut[LocalTransform](e)
         if lt_opt:
-            lt_opt.value()[unsafe_offset=0].translation = pos
+            ref lt = lt_opt.value()[unsafe_offset=0]
+            var prev = _finite_v3(lt.translation, Vec3(0.0, 0.0, 0.0))
+            lt.translation = _finite_v3(pos, prev)
 
     def set_rot(mut self, handle: Int, rot_deg: Vec3):
         var e = self.entity_of(handle)
@@ -1276,11 +2201,9 @@ struct Stage3D(Movable, TextureUploadTarget):
             return
         var lt_opt = self.app.world.get_ptr_mut[LocalTransform](e)
         if lt_opt:
-            lt_opt.value()[unsafe_offset=0].rotation = Quat.from_euler(
-                rot_deg.x * _DEG_TO_RAD,
-                rot_deg.y * _DEG_TO_RAD,
-                rot_deg.z * _DEG_TO_RAD,
-            )
+            ref lt = lt_opt.value()[unsafe_offset=0]
+            var prev = lt.rotation if _is_finite_quat(lt.rotation) else Quat.identity()
+            lt.rotation = _safe_quat_from_euler_deg(rot_deg, prev)
 
     def set_scale(mut self, handle: Int, scale: Vec3):
         var e = self.entity_of(handle)
@@ -1288,7 +2211,9 @@ struct Stage3D(Movable, TextureUploadTarget):
             return
         var lt_opt = self.app.world.get_ptr_mut[LocalTransform](e)
         if lt_opt:
-            lt_opt.value()[unsafe_offset=0].scale = scale
+            ref lt = lt_opt.value()[unsafe_offset=0]
+            var prev = _safe_scale_v3(lt.scale, Vec3(1.0, 1.0, 1.0))
+            lt.scale = _safe_scale_v3(scale, prev)
 
     def _apply_env_and_sun(
         mut self,
@@ -1687,8 +2612,8 @@ struct Stage3D(Movable, TextureUploadTarget):
         var st_opt = self.app.resources.get_ptr_mut[StageStateResource]()
         if not st_opt:
             return -1
-        st_opt.value()[unsafe_offset=0].handles.append(e)
-        return len(st_opt.value()[unsafe_offset=0].handles) - 1
+        ref st = st_opt.value()[]
+        return st.objects.append(st.handles, e)
 
     def spot_light(
         mut self,
@@ -1731,8 +2656,8 @@ struct Stage3D(Movable, TextureUploadTarget):
         var st_opt = self.app.resources.get_ptr_mut[StageStateResource]()
         if not st_opt:
             return -1
-        st_opt.value()[unsafe_offset=0].handles.append(e)
-        return len(st_opt.value()[unsafe_offset=0].handles) - 1
+        ref st = st_opt.value()[]
+        return st.objects.append(st.handles, e)
 
     def water_plane(
         mut self,
@@ -1780,8 +2705,11 @@ struct Stage3D(Movable, TextureUploadTarget):
         var st_opt = self.app.resources.get_ptr_mut[StageStateResource]()
         if not st_opt:
             return -1
+        var safe_pos = _finite_v3(pos, Vec3(0.0, 0.0, 0.0))
+        var safe_rate = max(Float32(0.0), min(Float32(500000.0), rate)) if isfinite(rate) else Float32(24.0)
+        var safe_scale = max(Float32(0.05), min(Float32(1000.0), scale)) if isfinite(scale) else Float32(1.0)
         ref ps = st_opt.value()[unsafe_offset=0].particles
-        ps.append(_StageParticleEntry(preset, pos, max(Float32(0.0), rate), scale, Float32(0.0), True))
+        ps.append(_StageParticleEntry(preset, safe_pos, safe_rate, safe_scale, Float32(0.0), True))
         return len(ps) - 1
 
     def frame_all(mut self, padding: Float32 = 1.15):
@@ -1833,6 +2761,113 @@ struct Stage3D(Movable, TextureUploadTarget):
         st.cam_rig.fly_pos = safe_eye
         st.cam_rig.update(st.dummy_phys, safe_target, Float32(0.0))
         _sync_camera_to_world_and_render(st, self.app.world, rs_opt.value()[unsafe_offset=0])
+
+    def camera_texture(mut self, view: StageCamera, width: Int, height: Int) -> Int:
+        """Create a live secondary view for use as a material texture. Uses Vulkan ray queries or depth-tested rasterization."""
+        return self._configure_camera_texture(-1, view, width, height)
+
+    def update_camera_texture(mut self, slot: Int, view: StageCamera, width: Int = 0, height: Int = 0) -> Bool:
+        """Move or resize the secondary view in its existing material slot."""
+        return slot >= 0 and self._configure_camera_texture(slot, view, width, height) == slot
+
+    def _configure_camera_texture(mut self, slot: Int, view: StageCamera, w: Int, h: Int) -> Int:
+        if not self.uses_vulkan() or not isfinite(view.fov_deg) or view.fov_deg <= 0 or view.fov_deg >= 179:
+            return -1
+        var distance = (view.target-view.eye).length_squared()
+        if not isfinite(distance) or distance < 1e-10 or not isfinite(view.ortho_height) or view.ortho_height < 0:
+            return -1
+        ref ren = self.app.resources.get_ptr_mut[ScalableRenderer]().value()[]
+        return ren.gpu_slot[0].configure_camera_feed(slot, CameraFeed(slot, view.eye, view.target, view.fov_deg, view.ortho_height), w, h)
+
+    def add_image_effect(mut self, effect: ImageEffectFn) -> Bool:
+        """Run an HDR pixel shader after the preceding effects and before bloom and display mapping."""
+        return self._add_image_effect(compile_image_effect(effect))
+
+    def _add_image_effect(mut self, words: List[UInt32]) -> Bool:
+        if not self.uses_vulkan():
+            return False
+        return self.app.resources.get_ptr_mut[ScalableRenderer]().value()[].gpu_slot[0].add_image_effect(words)
+
+    def clear_image_effects(mut self):
+        if self.uses_vulkan():
+            self.app.resources.get_ptr_mut[ScalableRenderer]().value()[].gpu_slot[0].clear_image_effects()
+
+    def camera_view(self) -> StageCamera:
+        var st = self.app.resources.get_ptr[StageStateResource]().value()
+        return StageCamera(self.camera_eye(), self.camera_target(), st[].cam_rig.fov_deg, st[].ortho_height)
+
+    def use_camera(mut self, view: StageCamera):
+        self.set_camera(view.eye, view.target, view.fov_deg)
+        if view.ortho_height > 0:
+            _ = self.set_orthographic(view.ortho_height)
+        else:
+            self.set_perspective(view.fov_deg)
+
+    def set_orthographic(mut self, height: Float32) -> Bool:
+        """Switch to parallel projection. Height is the visible vertical span in world units."""
+        if not isfinite(height) or height <= 0:
+            return False
+        self._state().ortho_height = max(Float32(0.001), min(Float32(1e7), height))
+        self._sync_camera_now()
+        return True
+
+    def set_perspective(mut self, fov_deg: Float32 = 55.0):
+        self._state().ortho_height = 0
+        self._state().cam_rig.fov_deg = max(Float32(15), min(Float32(120), _finite_f32(fov_deg, 55)))
+        self._sync_camera_now()
+
+    def set_camera_controls(mut self, enabled: Bool):
+        self._state().camera_controls = enabled
+
+    def set_light(mut self, handle: Int, color: Vec3, intensity: Float32) -> Bool:
+        """Edit the emitted radiance of an existing point or spot light."""
+        var e = self.entity_of(handle)
+        if not self.app.world.is_alive(e) or not _is_finite_v3(color) or not isfinite(intensity):
+            return False
+        var radiance = _finite_nonneg_v3(color, Vec3()) * max(Float32(0), intensity)
+        var point = self.app.world.get_ptr_mut[PointLightComponent](e)
+        if point:
+            point.value()[].radiance = radiance
+            return True
+        var spot = self.app.world.get_ptr_mut[SpotLightComponent](e)
+        if spot:
+            spot.value()[].radiance = radiance
+            return True
+        return False
+
+    def set_background(mut self, color: Vec3):
+        """Use a solid linear RGB background, retaining the environment for reflections."""
+        var renderer = self.app.resources.get_ptr_mut[ScalableRenderer]()
+        if renderer and _is_finite_v3(color):
+            renderer.value()[].solid_background = _finite_nonneg_v3(color, Vec3())
+
+    def use_sky_background(mut self):
+        var renderer = self.app.resources.get_ptr_mut[ScalableRenderer]()
+        if renderer:
+            renderer.value()[].solid_background = Vec3(-1, -1, -1)
+
+    def set_environment_intensity(mut self, intensity: Float32):
+        var env = self.app.world.get_ptr_mut[EnvironmentComponent](self._state().env_entity)
+        if env and isfinite(intensity):
+            env.value()[].ibl_intensity = max(Float32(0), intensity)
+
+    def set_exposure(mut self, exposure: Float32):
+        if not isfinite(exposure):
+            return
+        var value = max(Float32(0.05), min(Float32(16), exposure))
+        self._state().cam_exposure = value
+        var env = self.app.world.get_ptr_mut[EnvironmentComponent](self._state().env_entity)
+        if env:
+            env.value()[].exposure = value
+        self._sync_camera_now()
+
+    def set_bloom(mut self, intensity: Float32, threshold: Float32 = 1.0) -> Bool:
+        var renderer = self.app.resources.get_ptr_mut[ScalableRenderer]()
+        if not renderer or not renderer.value()[].uses_vulkan() or not isfinite(intensity) or not isfinite(threshold):
+            return False
+        renderer.value()[].gpu_slot[0].bloom_intensity = max(Float32(0), intensity)
+        renderer.value()[].gpu_slot[0].bloom_threshold = max(Float32(0), threshold)
+        return True
 
     def tweaks(mut self) -> ref [self] TweakPanel:
         return Pointer[TweakPanel, origin_of(self)](
@@ -1919,6 +2954,7 @@ struct Stage3D(Movable, TextureUploadTarget):
         if rend_opt:
             ref ren = rend_opt.value()[unsafe_offset=0]
             if len(ren.gpu_slot) > 0:
+                ren.gpu_slot[0].image_frame_dt = self.dt
                 ren.gpu_slot[0].external_scene_time_sec = self.time_sec
                 ren.gpu_slot[0].scene_time_sec = self.time_sec
 
@@ -1951,10 +2987,12 @@ struct Stage3D(Movable, TextureUploadTarget):
         st_opt.value()[unsafe_offset=0].time_sec = self.time_sec
 
         if self._has_frame_cb:
-            self._frame_cb(self, step_dt)
+            st_opt.value()[].frame_context = Int(Pointer(to=self))
+            st_opt.value()[].frame_dispatch = _stage_frame_dispatch
 
         self._sync_time_to_renderer()
         self.app.step_one_frame(step_dt)
+        st_opt.value()[].frame_context = 0
         st_opt.value()[unsafe_offset=0].frame_count += 1
 
         if not eff_headless:
@@ -1965,9 +3003,14 @@ struct Stage3D(Movable, TextureUploadTarget):
 
     def capture_shot(mut self, out_path: String) -> Bool:
         """Renders and writes a PNG screenshot to `out_path` (`5` TSR subframes on Vulkan, `1` on Tier 0)."""
+        return self._capture_at(out_path, 1.0 / 60.0, -1.0)
+
+    def _capture_at(mut self, out_path: String, dt: Float32, sample_time: Float32) -> Bool:
+        """Advance once by dt. A nonnegative timeline sample overrides the accumulated stage time."""
         var st_opt = self.app.resources.get_ptr_mut[StageStateResource]()
         var rend_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
-        if not st_opt or not rend_opt:
+        var render_state = self.app.resources.get_ptr[RenderPluginStateResource]()
+        if not st_opt or not rend_opt or not render_state:
             return False
         ref st = st_opt.value()[unsafe_offset=0]
         if not st.camera_explicitly_set:
@@ -1975,30 +3018,41 @@ struct Stage3D(Movable, TextureUploadTarget):
         if not self.app.started:
             self.app.startup()
 
-        var step_dt = Float32(1.0 / 60.0)
-        self.dt = step_dt
-        self.time_sec += step_dt
-        st.dt = step_dt
+        self.dt = dt
+        self.time_sec = sample_time if sample_time >= 0 else self.time_sec + dt
+        st.dt = dt
         st.time_sec = self.time_sec
 
         if self._has_frame_cb:
-            self._frame_cb(self, step_dt)
+            st_opt.value()[].frame_context = Int(Pointer(to=self))
+            st_opt.value()[].frame_dispatch = _stage_frame_dispatch
 
         self._sync_time_to_renderer()
         ref ren = rend_opt.value()[unsafe_offset=0]
+        ref stats = render_state.value()[]
+        var previous_frames = stats.rendered_frames
         if ren.uses_vulkan():
             var prev_tsr = ren.gpu_slot[0].tsr_history_weight
             var prev_readback = ren.gpu_slot[0].force_readback
+            var prev_commit = ren.gpu_slot[0].commit_image_history
             for sub in range(5):
+                ren.gpu_slot[0].commit_image_history = sub == 4
                 ren.gpu_slot[0].tsr_history_weight = Float32(0.0) if sub == 0 else Float32(0.80)
                 if sub == 4:
                     ren.gpu_slot[0].force_readback = True
-                self.app.step_one_frame(step_dt if sub == 0 else Float32(0.0))
+                self.app.step_one_frame(dt if sub == 0 else Float32(0.0))
+                if not stats.last_render_ok:
+                    break
             ren.gpu_slot[0].force_readback = prev_readback
+            ren.gpu_slot[0].commit_image_history = prev_commit
             ren.gpu_slot[0].tsr_history_weight = prev_tsr
         else:
-            self.app.step_one_frame(step_dt)
+            self.app.step_one_frame(dt)
+        st.frame_context = 0
         st.frame_count += 1
+        if stats.rendered_frames == previous_frames or not stats.last_render_ok:
+            st.shot_written = False
+            return False
 
         var px = ren.readback_pixels()
         var pdir = parent_directory(out_path)

@@ -178,7 +178,7 @@ def _on_frame(mut stage: Stage3D, _dt: Float32):
             + String(exp_val)
         )
 
-def main():
+def build_scene():
     var stage = Stage3D("Sketch Live Cycle", width=320, height=180, mood="${mood_name}", headless=True)
     var mat = StageMaterial.pbr(${color_rgb}, roughness=Float32(0.32), metallic=Float32(0.25))
     var base_mat = StageMaterial.pbr(Vec3(0.45, 0.44, 0.42), roughness=Float32(0.75), metallic=Float32(0.0))
@@ -192,7 +192,17 @@ ${v1_setup}
     stage.on_frame(_on_frame)
     stage.run()
 MOJO
-    mv -f "$tmp_src" "$SKETCH_FILE"
+    # Keep the entry file untouched. Changing the imported scene module must reload
+    # the live guest, including Stage3D types used by callbacks in that module.
+    mv -f "$tmp_src" "${WS}/scene_build.mojo"
+    if [[ "$ver" -eq 1 ]]; then
+        cat >"$SKETCH_FILE" <<'MOJO'
+from scene_build import build_scene
+
+def main():
+    build_scene()
+MOJO
+    fi
 }
 
 write_sketch_version 1

@@ -34,7 +34,7 @@ from flint.assets.flpk_v3 import (
     ASSET_KIND_TEXTURE,
     CHUNK_COMP_LZ4,
     CHUNK_COMP_NONE,
-    SUB_ID_ANIMATED_GLB,
+    SUB_ID_SOURCE_GLB,
     SUB_ID_FONT_OUTLINES,
     SUB_ID_AUDIO_PAGE_HASHES,
     SUB_ID_BVH8_COLLIDER,
@@ -80,7 +80,7 @@ from flint.platform.os import (
 from flint.text.sdf_bake import bake_font, default_charset, dsf_bytes
 from flint.text.ttf import TrueTypeFont
 
-comptime COOKER_V2_VERSION: UInt32 = 5006
+comptime COOKER_V2_VERSION: UInt32 = 5007
 comptime DEFAULT_COOK_CACHE_DIR = "build/cook_cache"
 comptime _COOK_BUNDLE_TAG: UInt32 = 0x324B4346  # "FCK2"
 comptime _COOK_INDEX_TAG: UInt32 = 0x32584943   # "CIX2"
@@ -605,8 +605,8 @@ def cook_single_source_bytes(
             bad.error = "invalid GLB: " + rel_path
             return bad^
         var bundle = cook_native_model_bundle(mdl, meta, rel_path)
-        if bundle.valid and (len(mdl.skins) > 0 or len(mdl.animations) > 0):
-            bundle.chunks.append(FlpkBuildChunk(meta.uuid, rel_path, SUB_ID_ANIMATED_GLB,
+        if bundle.valid:
+            bundle.chunks.append(FlpkBuildChunk(meta.uuid, rel_path, SUB_ID_SOURCE_GLB,
                 ASSET_KIND_MESH, source_bytes.copy(), CHUNK_COMP_LZ4))
         return bundle^
     if (

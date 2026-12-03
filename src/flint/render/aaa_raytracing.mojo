@@ -101,7 +101,7 @@ def write_vk_as_instance_64b(
     put_float(dst_addr + 44, world_mat.values[14])
 
     var custom24 = UInt32(surfcache_base_tri & 0xFFFFFF)
-    var mask8 = (UInt32(AAA_RT_MASK_GLASS) if glass else UInt32(0xFF)) << 24
+    var mask8 = (AAA_RT_MASK_GLASS if glass else AAA_RT_MASK_OPAQUE) << 24
     put32(dst_addr + 48, custom24 | mask8)
 
     var cull_bit = UInt32(1) if (cull_disable or alpha_masked) else UInt32(0)

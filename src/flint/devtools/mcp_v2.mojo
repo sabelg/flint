@@ -4500,7 +4500,7 @@ struct McpServerV2(Movable):
                         cur_el = max(
                             Float32(-85.0),
                             min(
-                                Float32(89.0),
+                                Float32(89.5),
                                 det_asin(max(Float32(-1.0), min(Float32(1.0), cur_d.y))) * rad_to_deg,
                             ),
                         )
@@ -4535,7 +4535,12 @@ struct McpServerV2(Movable):
                 elif next_env.sun_radiance.length_squared() > Float32(1.0e-6):
                     var m_comp = max(Float32(1.0e-4), max(next_env.sun_radiance.x, max(next_env.sun_radiance.y, next_env.sun_radiance.z)))
                     base_sc = next_env.sun_radiance * (Float32(1.0) / m_comp)
-                var sir = _parse_finite_f32_arg(doc, si_node, Float32(3.2))
+                var def_si = Float32(3.2)
+                if si_node < 0:
+                    var cur_mag = max(next_env.sun_radiance.x, max(next_env.sun_radiance.y, next_env.sun_radiance.z))
+                    if isfinite(cur_mag) and cur_mag > Float32(1.0e-6):
+                        def_si = cur_mag
+                var sir = _parse_finite_f32_arg(doc, si_node, def_si)
                 if not sir[0] or sir[1] < Float32(0.0):
                     return (True, '{"ok":false,"error":"sun_intensity must be non-negative"}')
                 next_env.sun_radiance = base_sc * sir[1]
@@ -5142,6 +5147,17 @@ struct McpServerV2(Movable):
                     if s_orm >= 0:
                         sm.asset.set_orm_slot(s_orm)
                     tex_uploaded_gpu = True
+            elif preset == "pbr":
+                var pbr_cc = max(Float32(0.0), min(Float32(1.0), cc_r[1])) if cc_node >= 0 else Float32(0.0)
+                var pbr_op = max(Float32(0.0), min(Float32(1.0), op_r[1])) if op_node >= 0 else Float32(1.0)
+                sm = mat_pbr(
+                    color=eff_col,
+                    roughness=eff_rgh,
+                    metallic=eff_met,
+                    clearcoat=pbr_cc,
+                    opacity=pbr_op,
+                )
+                tex_uploaded_gpu = True
             elif preset == "emissive":
                 if has_emi_vec:
                     sm = mat_emissive(color=eff_col, intensity=Float32(1.0))

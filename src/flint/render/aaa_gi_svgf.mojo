@@ -29,6 +29,8 @@ from flint.render.aaa_visbuffer import (
     emit_mat4_mul_dir,
     emit_mat4_mul_point,
     emit_ray_barycentrics,
+    emit_camera_ray,
+    emit_background_color,
     emit_vec3_cross,
     emit_vec3_dot,
     emit_vec3_normalize,
@@ -540,17 +542,6 @@ def aaa_shade_sky_shader(use_tile_list: Bool = True) -> List[UInt32]:
 
     var fw = s.float_from_uint(w_u)
     var fh = s.float_from_uint(h_u)
-    var fwd_x = s.load_float(b_globals, s.uint(36))
-    var fwd_y = s.load_float(b_globals, s.uint(37))
-    var fwd_z = s.load_float(b_globals, s.uint(38))
-    var tan_x = s.load_float(b_globals, s.uint(39))
-    var rgt_x = s.load_float(b_globals, s.uint(40))
-    var rgt_y = s.load_float(b_globals, s.uint(41))
-    var rgt_z = s.load_float(b_globals, s.uint(42))
-    var tan_y = s.load_float(b_globals, s.uint(43))
-    var up_x = s.load_float(b_globals, s.uint(44))
-    var up_y = s.load_float(b_globals, s.uint(45))
-    var up_z = s.load_float(b_globals, s.uint(46))
     var r_flags = s.load_word(b_globals, s.uint(99))
     var jit_x = s.load_float(b_globals, s.uint(101))
     var jit_y = s.load_float(b_globals, s.uint(102))
@@ -559,12 +550,8 @@ def aaa_shade_sky_shader(use_tile_list: Bool = True) -> List[UInt32]:
     var fy0 = s.fadd(s.fadd(s.float_from_uint(py), s.float(0.5)), s.fmul(jit_y, s.fmul(fh, s.float(0.5))))
     var ndc_x = s.fsub(s.fmul(s.fdiv(fx0, fw), s.float(2.0)), s.float(1.0))
     var ndc_y = s.fsub(s.float(1.0), s.fmul(s.fdiv(fy0, fh), s.float(2.0)))
-    var ray_c = emit_vec3_normalize(
-        s,
-        s.fma(rgt_x, s.fmul(ndc_x, tan_x), s.fma(up_x, s.fmul(ndc_y, tan_y), fwd_x)),
-        s.fma(rgt_y, s.fmul(ndc_x, tan_x), s.fma(up_y, s.fmul(ndc_y, tan_y), fwd_y)),
-        s.fma(rgt_z, s.fmul(ndc_x, tan_x), s.fma(up_z, s.fmul(ndc_y, tan_y), fwd_z)),
-    )
+    var center_ray = emit_camera_ray(s, b_globals, ndc_x, ndc_y)
+    var ray_c = center_ray.direction
 
     var pix_idx_u = s.iadd(s.imul(py, w_u), px)
     var out_pix_base = s.imul(pix_idx_u, s.uint(8))
@@ -586,14 +573,14 @@ def aaa_shade_sky_shader(use_tile_list: Bool = True) -> List[UInt32]:
     s.store(bg_g_v, nubis_bg[1])
     s.store(bg_b_v, nubis_bg[2])
     s.end_if()
-    var bg_r = s.load_f(bg_r_v)
-    var bg_g = s.load_f(bg_g_v)
-    var bg_b = s.load_f(bg_b_v)
+    var bg = emit_background_color(
+        s, b_globals, (s.load_f(bg_r_v), s.load_f(bg_g_v), s.load_f(bg_b_v)),
+    )
 
     s.begin_if(demod_gi)
-    s.store_float(b_post, post_pix_base, bg_r)
-    s.store_float(b_post, s.iadd(post_pix_base, s.uint(1)), bg_g)
-    s.store_float(b_post, s.iadd(post_pix_base, s.uint(2)), bg_b)
+    s.store_float(b_post, post_pix_base, bg[0])
+    s.store_float(b_post, s.iadd(post_pix_base, s.uint(1)), bg[1])
+    s.store_float(b_post, s.iadd(post_pix_base, s.uint(2)), bg[2])
     s.store_float(b_post, s.iadd(post_pix_base, s.uint(3)), s.float(0.0))
     s.store_float(b_post, s.iadd(post_pix_base, s.uint(4)), s.float(0.0))
     s.store_float(b_post, s.iadd(post_pix_base, s.uint(5)), s.float(0.0))
@@ -609,9 +596,9 @@ def aaa_shade_sky_shader(use_tile_list: Bool = True) -> List[UInt32]:
     s.store_word(b_hist, s.iadd(spec_pix_base, s.uint(2)), zero_f16)
     s.store_word(b_hist, s.iadd(spec_pix_base, s.uint(3)), sky_t_f16)
     s.end_if()
-    s.store_float(b_hdr, out_pix_base, s.select_f(demod_gi, s.float(0.0), bg_r))
-    s.store_float(b_hdr, s.iadd(out_pix_base, s.uint(1)), s.select_f(demod_gi, s.float(0.0), bg_g))
-    s.store_float(b_hdr, s.iadd(out_pix_base, s.uint(2)), s.select_f(demod_gi, s.float(0.0), bg_b))
+    s.store_float(b_hdr, out_pix_base, s.select_f(demod_gi, s.float(0.0), bg[0]))
+    s.store_float(b_hdr, s.iadd(out_pix_base, s.uint(1)), s.select_f(demod_gi, s.float(0.0), bg[1]))
+    s.store_float(b_hdr, s.iadd(out_pix_base, s.uint(2)), s.select_f(demod_gi, s.float(0.0), bg[2]))
     s.store_float(b_hdr, s.iadd(out_pix_base, s.uint(3)), s.float(1e6))
     s.store_float(b_hdr, s.iadd(out_pix_base, s.uint(4)), s.float(0.0))
     s.store_float(b_hdr, s.iadd(out_pix_base, s.uint(5)), s.float(0.0))
@@ -672,14 +659,6 @@ def aaa_shade_unlit_shader(use_tile_list: Bool = True) -> List[UInt32]:
     var fwd_x = s.load_float(b_globals, s.uint(36))
     var fwd_y = s.load_float(b_globals, s.uint(37))
     var fwd_z = s.load_float(b_globals, s.uint(38))
-    var tan_x = s.load_float(b_globals, s.uint(39))
-    var rgt_x = s.load_float(b_globals, s.uint(40))
-    var rgt_y = s.load_float(b_globals, s.uint(41))
-    var rgt_z = s.load_float(b_globals, s.uint(42))
-    var tan_y = s.load_float(b_globals, s.uint(43))
-    var up_x = s.load_float(b_globals, s.uint(44))
-    var up_y = s.load_float(b_globals, s.uint(45))
-    var up_z = s.load_float(b_globals, s.uint(46))
     var r_flags = s.load_word(b_globals, s.uint(99))
     var jit_x = s.load_float(b_globals, s.uint(101))
     var jit_y = s.load_float(b_globals, s.uint(102))
@@ -691,24 +670,12 @@ def aaa_shade_unlit_shader(use_tile_list: Bool = True) -> List[UInt32]:
     var step_nx = s.fdiv(s.float(2.0), fw)
     var step_ny = s.fneg(s.fdiv(s.float(2.0), fh))
 
-    var ray_c = emit_vec3_normalize(
-        s,
-        s.fma(rgt_x, s.fmul(ndc_x, tan_x), s.fma(up_x, s.fmul(ndc_y, tan_y), fwd_x)),
-        s.fma(rgt_y, s.fmul(ndc_x, tan_x), s.fma(up_y, s.fmul(ndc_y, tan_y), fwd_y)),
-        s.fma(rgt_z, s.fmul(ndc_x, tan_x), s.fma(up_z, s.fmul(ndc_y, tan_y), fwd_z)),
-    )
-    var ray_dx = emit_vec3_normalize(
-        s,
-        s.fma(rgt_x, s.fmul(s.fadd(ndc_x, step_nx), tan_x), s.fma(up_x, s.fmul(ndc_y, tan_y), fwd_x)),
-        s.fma(rgt_y, s.fmul(s.fadd(ndc_x, step_nx), tan_x), s.fma(up_y, s.fmul(ndc_y, tan_y), fwd_y)),
-        s.fma(rgt_z, s.fmul(s.fadd(ndc_x, step_nx), tan_x), s.fma(up_z, s.fmul(ndc_y, tan_y), fwd_z)),
-    )
-    var ray_dy = emit_vec3_normalize(
-        s,
-        s.fma(rgt_x, s.fmul(ndc_x, tan_x), s.fma(up_x, s.fmul(s.fadd(ndc_y, step_ny), tan_y), fwd_x)),
-        s.fma(rgt_y, s.fmul(ndc_x, tan_x), s.fma(up_y, s.fmul(s.fadd(ndc_y, step_ny), tan_y), fwd_y)),
-        s.fma(rgt_z, s.fmul(ndc_x, tan_x), s.fma(up_z, s.fmul(s.fadd(ndc_y, step_ny), tan_y), fwd_z)),
-    )
+    var center_ray = emit_camera_ray(s, b_globals, ndc_x, ndc_y)
+    var ray_c = center_ray.direction
+    var neighbor_x = emit_camera_ray(s, b_globals, s.fadd(ndc_x, step_nx), ndc_y)
+    var ray_dx = neighbor_x.direction
+    var neighbor_y = emit_camera_ray(s, b_globals, ndc_x, s.fadd(ndc_y, step_ny))
+    var ray_dy = neighbor_y.direction
 
     var pix_idx_u = s.iadd(s.imul(py, w_u), px)
     var out_pix_base = s.imul(pix_idx_u, s.uint(8))
@@ -745,13 +712,14 @@ def aaa_shade_unlit_shader(use_tile_list: Bool = True) -> List[UInt32]:
 
     var bary = emit_ray_barycentrics(
         s,
-        cam_x, cam_y, cam_z,
+        center_ray.origin[0], center_ray.origin[1], center_ray.origin[2],
         ray_c[0], ray_c[1], ray_c[2],
         ray_dx[0], ray_dx[1], ray_dx[2],
         ray_dy[0], ray_dy[1], ray_dy[2],
         p0[0], p0[1], p0[2],
         p1[0], p1[1], p1[2],
         p2[0], p2[1], p2[2],
+        neighbor_x.origin, neighbor_y.origin,
     )
     var b1 = bary[0]
     var b2 = bary[1]

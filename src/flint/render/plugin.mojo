@@ -42,6 +42,7 @@ from flint.ecs.world import (
 )
 from flint.render.aaa_clustered_lights import AaaClusterLight
 from flint.render.aaa_gpu_particles import AaaParticleEmitter
+from flint.render.instance_batch import InstanceBatch
 from flint.render.aaa_renderer import AaaSkinnedMeshEntry
 from flint.render.aaa_skinning_rt import DualQuat
 from flint.render.material_graph import (
@@ -170,6 +171,7 @@ struct SkinnedPrimitive(Copyable, Movable):
 struct RenderPluginStateResource(Resource, Movable):
     """Owns `RenderExtractor`, `UiDrawList`, optional `TerrainClipmapPacket`, and stats."""
     comptime RESOURCE_ID: UInt64 = comp_hash64("flint.render.RenderPluginStateResource")
+    var instance_batches: Dict[UInt64, InstanceBatch]
     var extractor: RenderExtractor
     var ui_draw_list: UiDrawList
     var terrain_clipmap: TerrainClipmapPacket
@@ -197,6 +199,7 @@ struct RenderPluginStateResource(Resource, Movable):
     var preview_world_transforms: Dict[UInt64, Mat4]
 
     def __init__(out self):
+        self.instance_batches = Dict[UInt64, InstanceBatch]()
         self.extractor = RenderExtractor()
         self.ui_draw_list = UiDrawList()
         self.terrain_clipmap = TerrainClipmapPacket()
@@ -980,7 +983,9 @@ def _skinned_primitives(model: NativeModel) -> List[Tuple[Int, Int, Int]]:
     return parts^
 
 
-def _skin_palette(skin: NativeSkin, matrices: List[Mat4]) -> List[DualQuat]:
+def _skin_palette(
+    skin: NativeSkin, matrices: List[Mat4], mesh_inverse: Optional[Mat4] = None,
+) -> List[DualQuat]:
     var palette = List[DualQuat](capacity=len(skin.joints))
     for j in range(len(skin.joints)):
         var node = skin.joints[j]
@@ -991,7 +996,10 @@ def _skin_palette(skin: NativeSkin, matrices: List[Mat4]) -> List[DualQuat]:
         if (j + 1) * 16 <= len(skin.inverse_bind):
             for k in range(16):
                 ibm.values[k] = skin.inverse_bind[j * 16 + k]
-        palette.append(DualQuat.from_mat4(matrices[node].multiply(ibm)))
+        var joint = matrices[node].multiply(ibm)
+        if mesh_inverse:
+            joint = mesh_inverse.value().multiply(joint)
+        palette.append(DualQuat.from_mat4(joint))
     return palette^
 
 
@@ -1235,6 +1243,12 @@ def extract_scene_meshes(
             sm_mat.set(1, 1, sm.y)
             sm_mat.set(2, 2, sm.z)
             world_mat = world_mat.multiply(sm_mat)
+        if key in state.instance_batches:
+            try:
+                state.instance_batches[key].extract(render_world, key, world_mat, mc.mesh_id, eff_mat, mc.cast_shadows)
+            except:
+                pass
+            continue
         state.extractor.extract_entity(
             render_world,
             key,

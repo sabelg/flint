@@ -34,10 +34,47 @@ Every subsystem — from direct Wayland/XDG-shell sockets, PipeWire/PulseAudio &
 - Linux x86_64 (Wayland desktop for live window; any headless Linux container for `test` / `shot` / `gate`)
 - [Pixi](https://pixi.sh) (installs Mojo `>=1.2.0,<1.3` automatically) or `mojo` 1.2 on `PATH`
 
-```bash
-# Install Mojo 1.2 toolchain (first time on a new machine)
-pixi install
+### Make a first 3D sketch
 
+From the engine checkout, create a spinning cube and open its live window.
+
+```bash
+pixi install
+bash tools/flint.sh sketch --new ../my-sketch/cube.mojo
+bash tools/flint.sh sketch ../my-sketch/cube.mojo
+```
+
+Press **F6** to change the spin speed. Edit the cube’s colour or bevel in your editor and save to see the result. To capture a picture in a headless session, append `--shots --out cube.png` to the launch command.
+
+For grouping, mouse picking and a palette in a separate module, run `bash tools/flint.sh sketch examples/sketches/learn/miniature_car.mojo` and click the body. [Miniature car source](examples/sketches/learn/miniature_car.mojo) · [Creative 3D cookbook](docs/FLINT_ART_RECIPES.md)
+
+For a complete animated artwork, run `bash tools/flint.sh sketch examples/sketches/pelagic_lantern/main.mojo`. The two medusae use painted glass, tapered strokes and a live pulse control. The example includes a four-second film and its frame capture command. [Pelagic Lantern](examples/sketches/pelagic_lantern/README.md)
+
+To share an orbitable artwork as a single HTML file, bake Orrery of Tides and open the result in a WebGL 2 browser.
+
+```bash
+bash tools/flint.sh sketch examples/sketches/orrery_of_tides.mojo --web-preview --frames 96 --fps 24 --out build/web/orrery-of-tides.html
+```
+
+For an artwork that responds to input offline, export Tidal Loom. Its Mojo callback runs as WebAssembly inside the HTML. Press **B** to change the tide, or hold the pointer over the sculpture to fold the enamel vanes. [Tidal Loom](examples/sketches/tidal_loom/README.md)
+
+```bash
+bash tools/flint.sh sketch examples/sketches/tidal_loom/main.mojo --web-runtime examples/sketches/tidal_loom/behavior.mojo --out build/web/tidal-loom.html --release
+```
+
+Ember Bloom animates 33 enamel petals in the browser. Hold the pointer to open the flower. Shift-drag to paint gold onto a petal and watch the mark follow its folds and shadow. [Ember Bloom source and export command](examples/sketches/ember_bloom/README.md) · [Browser art recipes](docs/FLINT_ART_RECIPES.md#paint-where-the-pointer-hits)
+
+To paint directly on a native Vulkan sketch from your browser, run the command below and open the local URL it prints. Drag across the pot to paint. Edits to the Mojo source hot-reload into the same session.
+
+```bash
+bash tools/flint.sh sketch examples/sketches/painted_vessel.mojo --web-live
+```
+
+Build the [Flint Art Gallery](examples/art_gallery) with `bash examples/art_gallery/build.sh` and open `build/art-gallery/index.html`. The [Hilux workshop](examples/sketches/hilux_2005) includes part inspection, a rolling road and diagnostic cases. The [farm terrain example](examples/sketches/farm_terrain) includes a downloadable field simulator and its height and land-use data. The [Sunset Farm walkthrough](examples/sketches/sunset_farm) recreates a documented Amherst market farm with measured terrain, mapped buildings and individually editable beds and trees.
+
+### Run the engine and its verification suite
+
+```bash
 # Run the full verification gate (Zero-Leak check + build + 5 subsystem test suites + headless PNG)
 bash tools/flint.sh gate
 

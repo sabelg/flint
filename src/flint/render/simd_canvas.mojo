@@ -66,6 +66,8 @@ struct Camera3D(Copyable, ImplicitlyCopyable, Movable):
     var basis_u: Vec3
     var basis_f: Vec3
     var focal_px: Float32
+    var ortho_height: Float32
+    var far_z: Float32
 
     def __init__(
         out self,
@@ -85,12 +87,17 @@ struct Camera3D(Copyable, ImplicitlyCopyable, Movable):
         self.basis_r = Vec3(1.0, 0.0, 0.0)
         self.basis_u = Vec3(0.0, 1.0, 0.0)
         self.basis_f = Vec3(0.0, 0.0, -1.0)
+        self.ortho_height = 0.0
+        self.far_z = 1000.0
         self.focal_px = 600.0
         self.update_basis()
 
     def update_basis(mut self):
         var fwd = (self.target - self.eye).normalized()
-        var right = fwd.cross(self.up).normalized()
+        var lateral = fwd.cross(self.up)
+        if lateral.length_squared() < Float32(1e-8):
+            lateral = fwd.cross(Vec3(1, 0, 0))
+        var right = lateral.normalized()
         var true_up = right.cross(fwd).normalized()
         self.basis_f = fwd
         self.basis_r = right
@@ -100,13 +107,23 @@ struct Camera3D(Copyable, ImplicitlyCopyable, Movable):
 
     @always_inline
     def project(self, p: Vec3) -> Tuple[Float32, Float32, Float32, Bool]:
-        """Returns `(screen_x, screen_y, inv_z_depth, in_front)`."""
+        """Returns `(screen_x, screen_y, depth, in_front)`. Greater depth wins in both projections."""
         var rel = p - self.eye
         var cz = rel.dot(self.basis_f)
         if cz < self.near_z:
             return (0.0, 0.0, CLEAR_DEPTH, False)
         var cx = rel.dot(self.basis_r)
         var cy = rel.dot(self.basis_u)
+        if self.ortho_height > 0:
+            if cz > self.far_z:
+                return (0.0, 0.0, CLEAR_DEPTH, False)
+            var pixels_per_unit = Float32(self.screen_h) / self.ortho_height
+            var depth = (self.far_z - cz) / (self.far_z - self.near_z)
+            return (
+                Float32(self.screen_w) * 0.5 + cx * pixels_per_unit,
+                Float32(self.screen_h) * 0.5 - cy * pixels_per_unit,
+                depth, True,
+            )
         var inv_z = Float32(1.0) / cz
         var sx = Float32(self.screen_w) * Float32(0.5) + cx * inv_z * self.focal_px
         var sy = Float32(self.screen_h) * Float32(0.5) - cy * inv_z * self.focal_px

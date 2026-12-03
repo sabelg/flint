@@ -22,7 +22,9 @@ def _holo_eval(mut dsl: ShaderDsl, inp: SurfaceShaderInputs) -> SurfaceShaderOut
 
 
 def _on_frame(mut stage: Stage3D, _dt: Float32):
-    _ = stage.tweak_get("neon.intensity")
+    var intensity = stage.tweak_get("neon.intensity") * Float32(2.2)
+    _ = stage.set_light(stage.find("cyan light"), Vec3(0.12, 0.92, 1.0), intensity)
+    _ = stage.set_light(stage.find("magenta light"), Vec3(1.0, 0.18, 0.68), intensity)
 
 
 def main():
@@ -62,8 +64,10 @@ def main():
     _ = stage.add(box(4.8, 0.24, 0.24), amber, pos=Vec3(0.0, 4.9, -4.5))
     _ = stage.add(torus(1.15, 0.08, segs=40, sides=14), magenta, pos=Vec3(0.0, 4.9, -4.5), rot_deg=Vec3(90.0, 0.0, 0.0))
 
-    _ = stage.point_light(Vec3(-2.2, 3.2, -1.0), Vec3(0.12, 0.92, 1.0), intensity=22.0, radius=11.0)
-    _ = stage.point_light(Vec3(2.2, 3.2, -1.0), Vec3(1.0, 0.18, 0.68), intensity=22.0, radius=11.0)
+    var cyan_light = stage.point_light(Vec3(-2.2, 3.2, -1.0), Vec3(0.12, 0.92, 1.0), intensity=22.0, radius=11.0)
+    var pink_light = stage.point_light(Vec3(2.2, 3.2, -1.0), Vec3(1.0, 0.18, 0.68), intensity=22.0, radius=11.0)
+    _ = stage.set_name(cyan_light, "cyan light")
+    _ = stage.set_name(pink_light, "magenta light")
     _ = stage.point_light(Vec3(0.0, 4.5, -4.2), Vec3(1.0, 0.60, 0.16), intensity=20.0, radius=12.0)
     _ = stage.spot_light(Vec3(0.0, 6.8, 3.2), Vec3(0.0, 0.8, -0.8), Vec3(0.75, 0.86, 1.0), intensity=28.0, radius=16.0)
     _ = stage.particles("sparks", pos=Vec3(0.0, 2.4, -0.6), rate=18.0, scale=0.8)

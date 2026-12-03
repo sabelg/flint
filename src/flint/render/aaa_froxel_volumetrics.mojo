@@ -18,6 +18,7 @@ from std.math import exp, max, min, sqrt
 from flint.core.math import Vec3
 from flint.render.spirv import AaaSpirvModule, MODEL_GL_COMPUTE
 from flint.render.aaa_visbuffer import (
+    emit_projection_scale, AAA_ORTHO_HEIGHT_WORD,
     AAA_PUSH_WORDS,
     BIND_AAA_CLUSTERS,
     BIND_AAA_GLOBALS,
@@ -191,8 +192,8 @@ def froxel_inject_and_reproject_shader() -> List[UInt32]:
     var ndc_x = s.fma(u_f, s.float(2.0), s.float(-1.0))
     var ndc_y = s.fsub(s.float(1.0), s.fmul(v_f, s.float(2.0)))
 
-    var vx_cam = s.fmul(s.fmul(ndc_x, tan_x), z_view)
-    var vy_cam = s.fmul(s.fmul(ndc_y, tan_y), z_view)
+    var vx_cam = s.fmul(s.fmul(ndc_x, tan_x), emit_projection_scale(s, b_globals, z_view))
+    var vy_cam = s.fmul(s.fmul(ndc_y, tan_y), emit_projection_scale(s, b_globals, z_view))
     var wx = s.fma(rgt_x, vx_cam, s.fma(up_x, vy_cam, s.fma(fwd_x, z_view, cam_x)))
     var wy = s.fma(rgt_y, vx_cam, s.fma(up_y, vy_cam, s.fma(fwd_y, z_view, cam_y)))
     var wz = s.fma(rgt_z, vx_cam, s.fma(up_z, vy_cam, s.fma(fwd_z, z_view, cam_z)))
@@ -352,8 +353,8 @@ def froxel_inject_and_reproject_shader() -> List[UInt32]:
     # Unjittered froxel center world pos for stable temporal lookup
     var s_mid = s.fmul(s.fadd(f_fz, s.float(0.5)), s.float(1.0 / 64.0))
     var z_mid = s.fmul(near_z, s.exp2(s.fmul(log_ratio, s_mid)))
-    var vx_m = s.fmul(s.fmul(ndc_x, tan_x), z_mid)
-    var vy_m = s.fmul(s.fmul(ndc_y, tan_y), z_mid)
+    var vx_m = s.fmul(s.fmul(ndc_x, tan_x), emit_projection_scale(s, b_globals, z_mid))
+    var vy_m = s.fmul(s.fmul(ndc_y, tan_y), emit_projection_scale(s, b_globals, z_mid))
     var wx_m = s.fma(rgt_x, vx_m, s.fma(up_x, vy_m, s.fma(fwd_x, z_mid, cam_x)))
     var wy_m = s.fma(rgt_y, vx_m, s.fma(up_y, vy_m, s.fma(fwd_y, z_mid, cam_y)))
     var wz_m = s.fma(rgt_z, vx_m, s.fma(up_z, vy_m, s.fma(fwd_z, z_mid, cam_z)))
@@ -534,7 +535,7 @@ def froxel_prefix_integrate_shader() -> List[UInt32]:
     var v_f = s.fmul(s.fadd(s.float_from_uint(fy), s.float(0.5)), s.float(1.0 / 90.0))
     var nx_s = s.fmul(s.fma(u_f, s.float(2.0), s.float(-1.0)), tan_x)
     var ny_s = s.fmul(s.fsub(s.float(1.0), s.fmul(v_f, s.float(2.0))), tan_y)
-    var ray_sec = s.fsqrt(s.fadd(s.float(1.0), s.fma(nx_s, nx_s, s.fmul(ny_s, ny_s))))
+    var ray_sec = emit_projection_scale(s, b_globals, s.fsqrt(s.fadd(s.float(1.0), s.fma(nx_s, nx_s, s.fmul(ny_s, ny_s)))))
 
     var col_idx = s.iadd(s.imul(fy, s.uint(160)), fx)
     var acc_r = s.fvar(s.float(0.0))
@@ -642,6 +643,9 @@ def froxel_raymarch_integrate_shader() -> List[UInt32]:
     var tan_y = s.load_float(b_globals, s.uint(43))
     var nx_s = s.fmul(s.fma(u_c, s.float(2.0), s.float(-1.0)), tan_x)
     var ny_s = s.fmul(s.fsub(s.float(1.0), s.fmul(v_c, s.float(2.0))), tan_y)
+    var ortho = s.fgt(s.load_float(b_globals, s.uint(UInt32(AAA_ORTHO_HEIGHT_WORD))), s.float(0.0))
+    nx_s = s.select_f(ortho, s.float(0.0), nx_s)
+    ny_s = s.select_f(ortho, s.float(0.0), ny_s)
 
     var z_limit = s.nmin(z_surf, far_frox)
     var pref = emit_sample_froxel_prefix_lut_spv(

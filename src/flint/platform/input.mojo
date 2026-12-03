@@ -365,6 +365,10 @@ struct InputState(Copyable, Movable):
     var mouse: List[Bool]
     var mouse_pressed_state: List[Bool]
     var mouse_released_state: List[Bool]
+    var mouse_click_state: Array[Bool, 3]
+    var mouse_dragged: Array[Bool, 3]
+    var mouse_press_x: Array[Float32, 3]
+    var mouse_press_y: Array[Float32, 3]
     var delta_x: Float32
     var delta_y: Float32
     var wheel: Float32
@@ -420,6 +424,10 @@ struct InputState(Copyable, Movable):
         self.mouse = List[Bool](length=3, fill=False)
         self.mouse_pressed_state = List[Bool](length=3, fill=False)
         self.mouse_released_state = List[Bool](length=3, fill=False)
+        self.mouse_click_state = Array[Bool, 3](fill=False)
+        self.mouse_dragged = Array[Bool, 3](fill=False)
+        self.mouse_press_x = Array[Float32, 3](fill=0)
+        self.mouse_press_y = Array[Float32, 3](fill=0)
         self.delta_x = 0
         self.delta_y = 0
         self.wheel = 0
@@ -465,6 +473,7 @@ struct InputState(Copyable, Movable):
         for index in range(3):
             self.mouse_pressed_state[index] = False
             self.mouse_released_state[index] = False
+            self.mouse_click_state[index] = False
         for pad in range(MAX_PADS):
             for index in range(PAD_CONTROLS):
                 self.pads[pad].pressed[index] = False
@@ -556,6 +565,8 @@ struct InputState(Copyable, Movable):
     def pointer_left(mut self):
         """The pointer left the window: no hover anywhere until it comes back."""
         self.has_mouse_position = False
+        for i in range(3):
+            self.mouse_dragged[i] = True
         self.last_mouse_x = POINTER_OUTSIDE
         self.last_mouse_y = POINTER_OUTSIDE
 
@@ -741,11 +752,22 @@ struct InputState(Copyable, Movable):
         if button < 3:
             if down and not self.mouse[button]:
                 self.mouse_pressed_state[button] = True
+                self.mouse_press_x[button] = self.last_mouse_x
+                self.mouse_press_y[button] = self.last_mouse_y
+                self.mouse_dragged[button] = not self.has_mouse_position
             if not down and self.mouse[button]:
                 self.mouse_released_state[button] = True
+                if not self.mouse_dragged[button] and self.has_mouse_position:
+                    self.mouse_click_state[button] = True
             self.mouse[button] = down
 
     def move_mouse(mut self, x: Float32, y: Float32):
+        for i in range(3):
+            if self.mouse[i]:
+                var dx = x - self.mouse_press_x[i]
+                var dy = y - self.mouse_press_y[i]
+                if dx*dx + dy*dy > 16:
+                    self.mouse_dragged[i] = True
         if self.has_mouse_position:
             self.delta_x += x - self.last_mouse_x
             self.delta_y += y - self.last_mouse_y
@@ -773,6 +795,10 @@ struct InputState(Copyable, Movable):
         if button >= 3 and button < 8:
             return self.mouse_extra_down[button]
         return False
+
+    def mouse_clicked(self, button: Int) -> Bool:
+        """Released within four logical pixels of the press, without dragging out and back."""
+        return button >= 0 and button < 3 and self.mouse_click_state[button]
 
     def mouse_pressed(self, button: Int) -> Bool:
         return button >= 0 and button < 3 and self.mouse_pressed_state[button]

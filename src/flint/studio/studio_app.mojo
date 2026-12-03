@@ -12465,8 +12465,12 @@ struct FlintStudioState(Movable):
                 continue
             var bits = rw.instances[i].entity_id
             var e = Entity.from_bits(bits)
-            out_inst_to_entity.append(Int(e.index))
-            out_inst_to_bits.append(bits)
+            var count = max(1, rw.instances[i].batch_count)
+            if max_inst >= 0:
+                count = min(count, max_inst - len(out_inst_to_entity))
+            for _ in range(count):
+                out_inst_to_entity.append(Int(e.index))
+                out_inst_to_bits.append(bits)
 
 
 def fill_instance_entity_maps(

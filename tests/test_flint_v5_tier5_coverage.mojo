@@ -15,7 +15,7 @@ Covers previously untested modules + Tier 5 adversarial regression boundaries:
 """
 from std.collections import Dict
 from std.ffi import external_call
-from std.math import abs, isfinite, isinf, isnan
+from std.math import abs, asin, isfinite, isinf, isnan
 from std.memory import bitcast
 from std.testing import assert_equal, assert_false, assert_true
 from std.time import perf_counter_ns
@@ -435,7 +435,20 @@ from flint.render.surface_shader import (
     SurfaceShaderInputs,
     SurfaceShaderOutputs,
 )
-from flint.procedural.shapes import bend as proc_bend, box as proc_box, displace as proc_displace, recompute_normals as proc_recompute_normals, subdivide as proc_subdivide, taper as proc_taper, twist as proc_twist
+from flint.procedural.shapes import (
+    bend as proc_bend,
+    box as proc_box,
+    capsule as proc_capsule,
+    displace as proc_displace,
+    extrude as proc_extrude,
+    grid as proc_grid,
+    lathe as proc_lathe,
+    recompute_normals as proc_recompute_normals,
+    sphere as proc_sphere,
+    subdivide as proc_subdivide,
+    taper as proc_taper,
+    twist as proc_twist,
+)
 from flint.sketch._bridge import GuestMaterialDesc, GuestMeshSpan
 from flint.sketch.host import (
     SketchHostContext,
@@ -452,6 +465,7 @@ from flint.sketch.host import (
     _c_tweak_option,
     _c_upload_procedural_texture,
 )
+from flint.sketch._scatter_sampler import sample_surface_scatter as proc_scatter
 from flint.sketch.stage import Stage3D
 from flint.scene.scene import ComponentRegistry, SCENE_BIN_MAGIC, SCENE_SCHEMA_VERSION, Scene
 from flint.scene.transform_hierarchy import (
@@ -8997,6 +9011,75 @@ def test_r25_creative_3d_adversarial_hardening() raises:
         assert_true(isfinite(m_check.bounds_radius))
         for p in m_check.positions:
             assert_true(isfinite(p))
+
+    # D. P13-G1..G6 & P45-G1/N1/N2 Tier 5 remediation checks
+    # D1. Stage3D transforms, particles, _mesh_local_aabb NaN v0, and 2e38 frame_all
+    var st_r25b = Stage3D("R25b Stage", width=64, height=64, headless=True)
+    var g_r25b = st_r25b.group("g", pos=Vec3(nan32, 0.0, 0.0), rot_deg=Vec3(inf32, 0.0, 0.0), scale=Vec3(nan32, 1.0, 1.0))
+    var h_r25b = st_r25b.add(
+        proc_box(1.0, 1.0, 1.0),
+        StageMaterial.pbr(),
+        pos=Vec3(nan32, 0.0, 0.0),
+        rot_deg=Vec3(0.0, nan32, 0.0),
+        scale=Vec3(inf32, Float32(1e38), 1.0),
+        parent=g_r25b,
+    )
+    st_r25b.set_pos(h_r25b, Vec3(nan32, 1.0, 0.0))
+    st_r25b.set_rot(h_r25b, Vec3(inf32, 0.0, 0.0))
+    st_r25b.set_scale(h_r25b, Vec3(nan32, 1.0, 1.0))
+    _ = st_r25b.particles("sparks", pos=Vec3(nan32, 0.0, 0.0), rate=Float32(1e38), scale=Float32(1e38))
+    assert_true(st_r25b.step(Float32(1.0 / 60.0)))
+    ref rw_r25b = st_r25b.app.resources.get_ptr[RenderWorld]().value()[unsafe_offset=0]
+    for mv in rw_r25b.instances[0].world_mat.values:
+        assert_true(isfinite(mv))
+    ref em_r25b = rw_r25b.particle_emitters[0]
+    assert_true(isfinite(em_r25b.origin.x) and isfinite(em_r25b.velocity.y) and isfinite(em_r25b.velocity_spread))
+    st_r25b.app.shutdown()
+
+    var st_huge_r25b = Stage3D("R25b Huge", width=64, height=64, headless=True)
+    _ = st_huge_r25b.add(proc_box(Float32(1e38), Float32(1.0), Float32(1.0)), StageMaterial.pbr(), pos=Vec3(Float32(2e38), 0.0, 0.0))
+    st_huge_r25b.frame_all()
+    assert_true(isfinite(st_huge_r25b.camera_target().x) and isfinite(st_huge_r25b.camera_eye().x))
+    st_huge_r25b.app.shutdown()
+
+    # D2. shapes 2e38 bounds_radius + capsule/lathe UVs + early-return normal sanitization + zero-radius lathe + scatter min_dist=1e-35
+    var lathe_1e38: List[Vec2] = [Vec2(Float32(1e38), Float32(0.0)), Vec2(Float32(1e38), Float32(1e38))]
+    for m_ext in [
+        proc_box(Float32(2e38), Float32(2e38), Float32(2e38)),
+        proc_sphere(Float32(2e38), segs=10),
+        proc_capsule(Float32(2e38), Float32(2e38), segs=10),
+        proc_lathe(lathe_1e38, segs=8),
+        proc_extrude([Vec2(Float32(-1e38), Float32(-1e38)), Vec2(Float32(1e38), Float32(-1e38)), Vec2(Float32(1e38), Float32(1e38)), Vec2(Float32(-1e38), Float32(1e38))], depth=Float32(2e38)),
+    ]:
+        assert_true(isfinite(m_ext.bounds_radius) and m_ext.bounds_radius > Float32(0.0))
+        for uv in m_ext.texcoords:
+            assert_true(isfinite(uv))
+    corrupt.normals[0] = nan32
+    corrupt.normals[1] = inf32
+    for m_nrm in [proc_subdivide(corrupt, levels=0), proc_twist(corrupt, Float32(0.0)), proc_bend(corrupt, Float32(0.0)), proc_taper(corrupt, Float32(0.0))]:
+        for nv in m_nrm.normals:
+            assert_true(isfinite(nv))
+    assert_equal(len(proc_lathe([Vec2(0.0, 0.0), Vec2(0.0, 1.0)], segs=8).positions), 0)
+    var sc_tiny = proc_scatter(proc_grid(100.0, 100.0, 4, 4), count=8, min_dist=Float32(1e-35), seed=7)
+    assert_equal(len(sc_tiny), 8)
+
+    # D3. Art MCP preset="pbr" & render.set_atmosphere 89.5 / sun_color preservation
+    var st_mcp = FlintStudioState(headless=True, render_tier=RENDER_TIER_0_HEADLESS_SIMD, width=64, height=64, worker_threads=0)
+    var as_mcp = AssetServer()
+    var jp_mcp = JobPool()
+    var srv_mcp = McpServerV2()
+    _ = srv_mcp.handle_jsonrpc('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"r25b","version":"1.0"}}}', st_mcp, as_mcp, jp_mcp)
+    var pbr_resp = srv_mcp.handle_jsonrpc('{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"material.create_procedural","arguments":{"name":"R25bPbr","preset":"pbr","color":[0.9,0.9,0.9],"roughness":0.15,"metallic":1.0,"clearcoat":0.7,"opacity":0.6}}}', st_mcp, as_mcp, jp_mcp)
+    assert_true(pbr_resp.find('"ok":true') >= 0)
+    var pbr_mat = st_mcp.proc_materials.get("R25bPbr").value().stage_mat.asset.copy()
+    assert_true(abs(pbr_mat.metallic - Float32(1.0)) < Float32(1e-4))
+    assert_true(abs(pbr_mat.specular_factor - Float32(1.0)) < Float32(1e-4))
+    assert_true(abs(pbr_mat.clearcoat - Float32(0.7)) < Float32(1e-4))
+    assert_true(abs(pbr_mat.opacity - Float32(0.6)) < Float32(1e-4))
+    _ = srv_mcp.handle_jsonrpc('{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"render.set_atmosphere","arguments":{"sun_azimuth":45.0,"sun_elevation":89.5,"sun_intensity":10.0}}}', st_mcp, as_mcp, jp_mcp)
+    _ = srv_mcp.handle_jsonrpc('{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"render.set_atmosphere","arguments":{"sun_azimuth":120.0,"sun_color":[1.0,0.5,0.25]}}}', st_mcp, as_mcp, jp_mcp)
+    assert_true(abs(asin(st_mcp.art_env.sun_dir.y) * Float32(57.2957795) - Float32(89.5)) < Float32(0.15))
+    assert_true(abs(st_mcp.art_env.sun_radiance.x - Float32(10.0)) < Float32(1e-3))
 
 
 def main() raises:

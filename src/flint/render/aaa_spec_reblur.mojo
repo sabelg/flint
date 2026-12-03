@@ -14,6 +14,7 @@ Implements:
 from std.math import cos, exp, max, min, sin, sqrt
 from flint.render.spirv import AaaSpirvModule, MODEL_GL_COMPUTE
 from flint.render.aaa_visbuffer import (
+    emit_camera_ray, emit_projection_scale,
     AAA_PUSH_WORDS,
     BIND_AAA_GLOBALS,
     BIND_AAA_HDR_OUT,
@@ -135,20 +136,9 @@ def spec_reblur_temporal_shader() -> List[UInt32]:
     var surf_v = s.fsub(cur_v, vel_v)
 
     # 2. Virtual-Depth Planar Reprojection: `P_virt = cam_pos + D * (d_cam + t_hit)`
-    var cam_x = s.load_float(b_globals, s.uint(32))
-    var cam_y = s.load_float(b_globals, s.uint(33))
-    var cam_z = s.load_float(b_globals, s.uint(34))
     var fwd_x = s.load_float(b_globals, s.uint(36))
     var fwd_y = s.load_float(b_globals, s.uint(37))
     var fwd_z = s.load_float(b_globals, s.uint(38))
-    var tan_x = s.load_float(b_globals, s.uint(39))
-    var rgt_x = s.load_float(b_globals, s.uint(40))
-    var rgt_y = s.load_float(b_globals, s.uint(41))
-    var rgt_z = s.load_float(b_globals, s.uint(42))
-    var tan_y = s.load_float(b_globals, s.uint(43))
-    var up_x = s.load_float(b_globals, s.uint(44))
-    var up_y = s.load_float(b_globals, s.uint(45))
-    var up_z = s.load_float(b_globals, s.uint(46))
 
     var jit_x = s.load_float(b_globals, s.uint(101))
     var jit_y = s.load_float(b_globals, s.uint(102))
@@ -156,18 +146,14 @@ def spec_reblur_temporal_shader() -> List[UInt32]:
     var fy0 = s.fadd(s.fadd(s.float_from_uint(py), s.float(0.5)), s.fmul(jit_y, s.fmul(fh, s.float(0.5))))
     var ndc_x = s.fsub(s.fmul(s.fdiv(fx0, fw), s.float(2.0)), s.float(1.0))
     var ndc_y = s.fsub(s.float(1.0), s.fmul(s.fdiv(fy0, fh), s.float(2.0)))
-    var ray_d = emit_vec3_normalize(
-        s,
-        s.fma(rgt_x, s.fmul(ndc_x, tan_x), s.fma(up_x, s.fmul(ndc_y, tan_y), fwd_x)),
-        s.fma(rgt_y, s.fmul(ndc_x, tan_x), s.fma(up_y, s.fmul(ndc_y, tan_y), fwd_y)),
-        s.fma(rgt_z, s.fmul(ndc_x, tan_x), s.fma(up_z, s.fmul(ndc_y, tan_y), fwd_z)),
-    )
+    var camera_ray = emit_camera_ray(s, b_globals, ndc_x, ndc_y)
+    var ray_d = camera_ray.direction
     var cos_fwd = s.nmax(s.float(0.05), emit_vec3_dot(s, ray_d[0], ray_d[1], ray_d[2], fwd_x, fwd_y, fwd_z))
     var d_cam = s.fdiv(cur_z, cos_fwd)
     var z_virt = s.fadd(d_cam, s.nmin(t_hit, s.float(500.0)))
-    var pvx = s.fma(ray_d[0], z_virt, cam_x)
-    var pvy = s.fma(ray_d[1], z_virt, cam_y)
-    var pvz = s.fma(ray_d[2], z_virt, cam_z)
+    var pvx = s.fma(ray_d[0], z_virt, camera_ray.origin[0])
+    var pvy = s.fma(ray_d[1], z_virt, camera_ray.origin[1])
+    var pvz = s.fma(ray_d[2], z_virt, camera_ray.origin[2])
     var v_clip = emit_mat4_mul_point(s, b_globals, s.uint(16), pvx, pvy, pvz)
     var v_inv_w = s.fdiv(s.float(1.0), s.nmax(s.float(1e-4), v_clip[3]))
     var virt_u = s.fma(s.fmul(v_clip[0], v_inv_w), s.float(0.5), s.float(0.5))
@@ -392,11 +378,7 @@ def spec_reblur_atrous_shader() -> List[UInt32]:
 
     var fw = s.float_from_uint(w_u)
     var fh = s.float_from_uint(h_u)
-    var tan_x = s.nmax(s.float(0.1), s.load_float(b_globals, s.uint(39)))
     var tan_y = s.nmax(s.float(0.1), s.load_float(b_globals, s.uint(43)))
-    var fwd_x = s.load_float(b_globals, s.uint(36))
-    var fwd_y = s.load_float(b_globals, s.uint(37))
-    var fwd_z = s.load_float(b_globals, s.uint(38))
     var rgt_x = s.load_float(b_globals, s.uint(40))
     var rgt_y = s.load_float(b_globals, s.uint(41))
     var rgt_z = s.load_float(b_globals, s.uint(42))
@@ -409,17 +391,13 @@ def spec_reblur_atrous_shader() -> List[UInt32]:
     var fpy = s.float_from_uint(py)
     var ndc_x = s.fma(s.fdiv(s.fadd(fpx, s.float(0.5)), fw), s.float(2.0), s.float(-1.0))
     var ndc_y = s.fsub(s.float(1.0), s.fmul(s.fdiv(s.fadd(fpy, s.float(0.5)), fh), s.float(2.0)))
-    var rd = emit_vec3_normalize(
-        s,
-        s.fma(rgt_x, s.fmul(ndc_x, tan_x), s.fma(up_x, s.fmul(ndc_y, tan_y), fwd_x)),
-        s.fma(rgt_y, s.fmul(ndc_x, tan_x), s.fma(up_y, s.fmul(ndc_y, tan_y), fwd_y)),
-        s.fma(rgt_z, s.fmul(ndc_x, tan_x), s.fma(up_z, s.fmul(ndc_y, tan_y), fwd_z)),
-    )
+    var camera_ray = emit_camera_ray(s, b_globals, ndc_x, ndc_y)
+    var rd = camera_ray.direction
     var ndotv = s.nclamp(s.fneg(emit_vec3_dot(s, cnx, cny, cnz, rd[0], rd[1], rd[2])), s.float(0.15), s.float(1.0))
 
     # World-space GGX ray cone -> screen-space radius (`0` on mirrors `rough < 0.05` or contact `t_hit -> 0`!)
     var alpha = s.fmul(rough, rough)
-    var px_per_m = s.fdiv(fh, s.nmax(s.float(0.05), s.fmul(s.float(2.0), s.fmul(cz, tan_y))))
+    var px_per_m = s.fdiv(fh, s.nmax(s.float(0.05), s.fmul(s.float(2.0), s.fmul(emit_projection_scale(s, b_globals, cz), tan_y))))
     var cone_px = s.fdiv(s.fmul(s.fmul(s.nmin(t_hit, s.float(80.0)), alpha), px_per_m), s.fsqrt(hist_len))
     var r_base_px = s.select_f(
         s.flt(rough, s.float(0.05)),

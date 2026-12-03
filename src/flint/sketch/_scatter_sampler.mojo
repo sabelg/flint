@@ -85,6 +85,7 @@ def sample_surface_scatter(
     var tri_fn = List[Vec3](capacity=tc)
     var cdf = List[Float64](capacity=tc)
     var total_area = 0.0
+    var max_coord = 0.0
 
     for ti in range(tc):
         var i0 = surface_mesh.indices[ti * 3] if has_idx else ti * 3
@@ -97,6 +98,9 @@ def sample_surface_scatter(
         var p2 = Vec3(surface_mesh.positions[i2 * 3], surface_mesh.positions[i2 * 3 + 1], surface_mesh.positions[i2 * 3 + 2])
         if not (_is_finite_v3(p0) and _is_finite_v3(p1) and _is_finite_v3(p2)):
             continue
+        max_coord = max(max_coord, max(abs(Float64(p0.x)), max(abs(Float64(p0.y)), abs(Float64(p0.z)))))
+        max_coord = max(max_coord, max(abs(Float64(p1.x)), max(abs(Float64(p1.y)), abs(Float64(p1.z)))))
+        max_coord = max(max_coord, max(abs(Float64(p2.x)), max(abs(Float64(p2.y)), abs(Float64(p2.z)))))
         var c = (p1 - p0).cross(p2 - p0)
         var len2 = c.length_squared()
         if not isfinite(len2) or len2 <= Float32(1e-16):
@@ -121,8 +125,11 @@ def sample_surface_scatter(
 
     var rng = DetRng(UInt64(seed) ^ UInt64(0x9E3779B97F4A7C15), UInt64(0xBF58476D1CE4E5B9))
     var use_grid = eff_min_dist > Float32(0.0)
-    var min_dist_sq = eff_min_dist * eff_min_dist
-    var inv_cell = (Float32(1.0) / eff_min_dist) if use_grid else Float32(1.0)
+    var min_dist_64 = Float64(eff_min_dist)
+    var min_dist_sq_64 = min_dist_64 * min_dist_64
+    var min_cell_64 = max(1.0e-12, max_coord * 1.0e-12)
+    var cell_size_64 = max(min_dist_64, min_cell_64) if use_grid else 1.0
+    var inv_cell_64 = (1.0 / cell_size_64) if (use_grid and isfinite(1.0 / cell_size_64)) else 1.0
     var grid = Dict[UInt64, Int]()
     var grid_buckets = List[List[Int]]()
 
@@ -157,6 +164,8 @@ def sample_surface_scatter(
         var p1 = Vec3(surface_mesh.positions[i1 * 3], surface_mesh.positions[i1 * 3 + 1], surface_mesh.positions[i1 * 3 + 2])
         var p2 = Vec3(surface_mesh.positions[i2 * 3], surface_mesh.positions[i2 * 3 + 1], surface_mesh.positions[i2 * 3 + 2])
         var pos = p0 * w0 + p1 * w1 + p2 * w2
+        if not _is_finite_v3(pos):
+            continue
 
         var n = tri_fn[ti]
         if has_nrm:
@@ -184,9 +193,12 @@ def sample_surface_scatter(
         var iy = 0
         var iz = 0
         if use_grid:
-            ix = Int(floor(pos.x * inv_cell))
-            iy = Int(floor(pos.y * inv_cell))
-            iz = Int(floor(pos.z * inv_cell))
+            var fx = Float64(pos.x) * inv_cell_64
+            var fy = Float64(pos.y) * inv_cell_64
+            var fz = Float64(pos.z) * inv_cell_64
+            ix = Int(floor(max(-4.0e18, min(4.0e18, fx)))) if isfinite(fx) else 0
+            iy = Int(floor(max(-4.0e18, min(4.0e18, fy)))) if isfinite(fy) else 0
+            iz = Int(floor(max(-4.0e18, min(4.0e18, fz)))) if isfinite(fz) else 0
             var blocked = False
             for dz in range(-1, 2):
                 for dy in range(-1, 2):
@@ -197,7 +209,10 @@ def sample_surface_scatter(
                             ref bucket = grid_buckets[b_opt.value()]
                             for bi in range(len(bucket)):
                                 var other_pos = out[bucket[bi]].pos
-                                if (pos - other_pos).length_squared() < min_dist_sq:
+                                var ddx = Float64(pos.x) - Float64(other_pos.x)
+                                var ddy = Float64(pos.y) - Float64(other_pos.y)
+                                var ddz = Float64(pos.z) - Float64(other_pos.z)
+                                if ddx * ddx + ddy * ddy + ddz * ddz < min_dist_sq_64:
                                     blocked = True
                                     break
                         if blocked:

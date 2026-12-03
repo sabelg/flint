@@ -6,7 +6,7 @@ from std.sys import size_of
 
 comptime SKETCH_HOST_BRIDGE_RES_ID: UInt64 = UInt64(0x534B4842_52494447)  # "SKHBRIDG"
 comptime SKETCH_HOST_API_MAGIC: UInt32 = 0x534B4831  # "SKH1"
-comptime SKETCH_HOST_API_VERSION: UInt32 = 1
+comptime SKETCH_HOST_API_VERSION: UInt32 = 3
 
 
 @fieldwise_init
@@ -79,6 +79,8 @@ struct GuestMaterialDesc(Copyable, ImplicitlyCopyable, Movable):
     var asset_ptr: Int
     var glass_ptr: Int
     var cel_ptr: Int
+    var mat_id: Int
+    var mat_stage_uid: UInt64
     var shader_name_ptr: Int
     var shader_name_len: Int
     var shader_id: Int
@@ -101,6 +103,8 @@ struct GuestMaterialDesc(Copyable, ImplicitlyCopyable, Movable):
         self.asset_ptr = 0
         self.glass_ptr = 0
         self.cel_ptr = 0
+        self.mat_id = -1
+        self.mat_stage_uid = 0
         self.shader_name_ptr = 0
         self.shader_name_len = 0
         self.shader_id = -1
@@ -171,6 +175,7 @@ comptime SketchAddFn = def(
     Int,
     Int32,
 ) thin abi("C") -> Int
+comptime SketchUpdateGeometryFn = def(Int, Int, Pointer[GuestMeshSpan, MutAnyOrigin]) thin abi("C") -> Int32
 comptime SketchScatterFn = def(
     Int,
     Pointer[GuestMeshSpan, MutAnyOrigin],
@@ -241,6 +246,10 @@ comptime SketchTweakPressFn = def(Int, Pointer[UInt8, ImmutAnyOrigin], Int) thin
 comptime SketchTweakSetFn = def(Int, Pointer[UInt8, ImmutAnyOrigin], Int, Float32) thin abi("C") -> Int32
 
 
+from flint.core.math import Vec3
+from flint.sketch._objects_bridge import SketchObjectsBridge
+
+
 @fieldwise_init
 struct SketchHostBridge(Copyable, ImplicitlyCopyable, Movable):
     """POD C-ABI vtable stored as a POD `Resource` on `EngineApp.resources` for sub-second guest `.so` sketches."""
@@ -265,11 +274,20 @@ struct SketchHostBridge(Copyable, ImplicitlyCopyable, Movable):
 
     var group: SketchGroupFn
     var add: SketchAddFn
+    var update_geometry: SketchUpdateGeometryFn
     var scatter: SketchScatterFn
     var set_pos: SketchSetVec3Fn
     var set_rot: SketchSetVec3Fn
     var set_scale: SketchSetVec3Fn
     var entity_of: SketchEntityOfFn
+    var load_model: def(Int, Pointer[UInt8, ImmutAnyOrigin], Int, Int) thin abi("C") -> Int
+    var model_node: def(Int, Int, Pointer[UInt8, ImmutAnyOrigin], Int) thin abi("C") -> Int
+    var play_clip: def(Int, Int, Pointer[UInt8, ImmutAnyOrigin], Int, Int32) thin abi("C") -> Int32
+    var clip_playing: def(Int, Int, Int32) thin abi("C") -> Int32
+    var clip_time: def(Int, Int) thin abi("C") -> Float32
+    var load_texture: def(Int, Pointer[UInt8, ImmutAnyOrigin], Int, Pointer[UInt8, ImmutAnyOrigin], Int) thin abi("C") -> Int
+    var update_material: def(Int, Pointer[GuestMaterialDesc, MutAnyOrigin]) thin abi("C") -> Int32
+    var set_material: def(Int, Int, Pointer[GuestMaterialDesc, MutAnyOrigin]) thin abi("C") -> Int32
     var register_material: SketchRegisterMatFn
     var hotswap_surface_shader: SketchHotswapShaderFn
     var upload_procedural_texture: SketchUploadTexFn
@@ -283,7 +301,18 @@ struct SketchHostBridge(Copyable, ImplicitlyCopyable, Movable):
     var water_plane: SketchWaterPlaneFn
     var particles: SketchParticlesFn
     var frame_all: SketchFrameAllFn
+    var set_orthographic: def(Int, Float32) thin abi("C") -> Int32
+    var set_perspective: def(Int, Float32) thin abi("C") -> None
+    var set_camera_controls: def(Int, Int32) thin abi("C") -> None
+    var set_light: def(Int, Int, Float32, Float32, Float32, Float32) thin abi("C") -> Int32
+    var set_background: def(Int, Float32, Float32, Float32) thin abi("C") -> None
+    var use_sky_background: def(Int) thin abi("C") -> None
+    var set_environment_intensity: def(Int, Float32) thin abi("C") -> None
+    var set_exposure: def(Int, Float32) thin abi("C") -> None
+    var set_bloom: def(Int, Float32, Float32) thin abi("C") -> Int32
     var set_camera: SketchSetCameraFn
+    var camera_fov: def(Int) thin abi("C") -> Float32
+    var camera_ortho_height: def(Int) thin abi("C") -> Float32
     var camera_eye: SketchGetVec3OutFn
     var camera_target: SketchGetVec3OutFn
 
@@ -301,6 +330,16 @@ struct SketchHostBridge(Copyable, ImplicitlyCopyable, Movable):
     var tweak_set: SketchTweakSetFn
     var tweak_load: SketchGetIntFn
     var tweak_save: SketchGetI32Fn
+    var stroke: def(Int, Int, Int, Int, Float32, Float32, Int, Int) thin abi("C") -> Int
+    var instances: def(Int, Int, Int, Int, Int, Int, Int, Int, Int32) thin abi("C") -> Int
+    var crossfade_clip: def(Int, Int, Pointer[UInt8, ImmutAnyOrigin], Int, Float32, Int32) thin abi("C") -> Int32
+    var seek_clip: def(Int, Int, Float32) thin abi("C") -> Int32
+    var set_clip_rate: def(Int, Int, Float32) thin abi("C") -> Int32
+    var objects: SketchObjectsBridge
+    var camera_feed: def(Int, Int, Vec3, Vec3, Float32, Float32, Int, Int) thin abi("C") -> Int
+    var image_effect: def(Int, Int, Int) thin abi("C") -> Int32
+    var shader_parameters: def(Int, Int, Vec3, Vec3, Int) thin abi("C") -> Int32
+    var paint: def(Int, Int32, Int, Int, Int, Int, Int, Int, Int, Int) thin abi("C") -> Int
 
     @always_inline
     def is_valid(self) -> Bool:

@@ -158,6 +158,9 @@ def _v1_source(cfg_path: String) -> String:
     s += "from flint.procedural.textures import TexCanvas, mat_clay, mat_pbr\n"
     s += "from flint.sketch.guest import Stage3D\n\n"
     s += "def _on_frame(mut stage: Stage3D, _dt: Float32):\n"
+    s += '    var angle = stage.state_get("wheel.angle") + 1\n'
+    s += '    stage.state_set("wheel.angle", angle)\n'
+    s += '    stage.set_rot(stage.find("wheel"), Vec3(0, angle, 0))\n'
     s += '    var n = stage.tweak_get_int("step_ticks") + 1\n'
     s += '    _ = stage.tweak_set("step_ticks", Float32(n))\n'
     s += "    stage.set_camera(Vec3(4.1, 2.7, 5.1), Vec3(0.0, 0.3, 0.0), Float32(55.0))\n"
@@ -173,7 +176,7 @@ def _v1_source(cfg_path: String) -> String:
     s += '    _ = stage.tweak_int("step_ticks", 0, 0, 100000)\n'
     s += '    _ = stage.tweak_load()\n'
     s += "    _ = stage.add(grid(8.0, 8.0, 6, 6, True), mat_clay(Vec3(0.35, 0.35, 0.38)), pos=Vec3(0.0, -0.6, 0.0))\n"
-    s += '    _ = stage.add(box(1.0, 1.0, 1.0, 0.04, False), mat_pbr(Vec3(0.90, 0.22, 0.18), stage.tweak_get("mat.roughness"), Float32(0.2), albedo_tex=slot), pos=Vec3(0.0, 0.4, 0.0))\n'
+    s += '    _ = stage.add(box(1.0, 1.0, 1.0, 0.04, False), mat_pbr(Vec3(0.90, 0.22, 0.18), stage.tweak_get("mat.roughness"), Float32(0.2), albedo_tex=slot), pos=Vec3(0.0, 0.4, 0.0), name="wheel")\n'
     s += "    _ = stage.point_light(Vec3(2.0, 3.0, 2.0), Vec3(1.0, 0.7, 0.4), intensity=Float32(16.0), radius=Float32(12.0))\n"
     s += "    stage.water_plane(y=-0.3)\n"
     s += '    _ = stage.particles("sparks", pos=Vec3(0.0, 1.0, 0.0), rate=Float32(12.0))\n'
@@ -190,10 +193,15 @@ def _v2_source(seed_offset: Int, with_water: Bool = False) -> String:
     s += "from flint.procedural.textures import TexCanvas, mat_clay, mat_pbr\n"
     s += "from flint.sketch.guest import Stage3D\n\n"
     s += "def _on_frame_v2(mut stage: Stage3D, _dt: Float32):\n"
+    s += '    var angle = stage.state_get("wheel.angle") + 10\n'
+    s += '    stage.state_set("wheel.angle", angle)\n'
+    s += '    stage.set_rot(stage.find("wheel"), Vec3(0, angle, 0))\n'
     s += '    var n = stage.tweak_get_int("step_ticks_v2") + 1\n'
     s += '    _ = stage.tweak_set("step_ticks_v2", Float32(n))\n\n'
     s += "def sketch_build(mut stage: Stage3D):\n"
     s += '    stage.mood("neon_rain")\n'
+    # Same initial view as v1. Retain the live camera position after orbiting.
+    s += "    stage.set_camera(Vec3(3.2, 2.2, 4.2), Vec3(0.0, 0.3, 0.0), Float32(55.0))\n"
     s += "    for ti in range(4):\n"
     s += "        var c = TexCanvas(32, 32)\n"
     s += "        c.wood_grain(Float32(6.0), Float32(0.35), " + String(seed_offset) + " + ti)\n"
@@ -207,7 +215,7 @@ def _v2_source(seed_offset: Int, with_water: Bool = False) -> String:
     s += '    _ = stage.tweak_number("plain.val", Float32(3.5), Float32(0.0), Float32(10.0), Float32(0.1))\n'
     s += '    _ = stage.tweak_int("step_ticks_v2", 0, 0, 100000)\n'
     s += "    _ = stage.add(grid(8.0, 8.0, 6, 6, True), mat_clay(Vec3(0.30, 0.32, 0.38)), pos=Vec3(0.0, -0.6, 0.0))\n"
-    s += '    _ = stage.add(torus(0.85, 0.28, 20, 12, True), mat_pbr(Vec3(0.16, 0.65, 0.92), stage.tweak_get("mat.roughness"), Float32(0.55), albedo_tex=main_slot), pos=Vec3(0.0, 0.5, 0.0))\n'
+    s += '    _ = stage.add(torus(0.85, 0.28, 20, 12, True), mat_pbr(Vec3(0.16, 0.65, 0.92), stage.tweak_get("mat.roughness"), Float32(0.55), albedo_tex=main_slot), pos=Vec3(0.0, 0.5, 0.0), name="wheel")\n'
     if with_water:
         s += "    stage.water_plane(y=-0.2)\n"
     s += "    stage.on_frame(_on_frame_v2)\n"
@@ -230,6 +238,8 @@ def _fail_source() -> String:
     s += "    if not _guest_bind_host(api_ptr, res_ptr, is_reload):\n"
     s += "        return Int32(-2)\n"
     s += '    var _s = Stage3D("Failing", width=240, height=135, headless=True)\n'
+    s += '    _s.state_set("wheel.angle", 999)\n'
+    s += '    _ = _s.set_orthographic(4)\n'
     s += "    return Int32(-7)\n\n"
     s += '@export("flint_plugin_on_step")\n'
     s += 'def flint_plugin_on_step(api_ptr: Int, _world_ptr: Int, res_ptr: Int, dt: Float32) abi("C") -> Int32:\n'
@@ -319,6 +329,10 @@ def test_hot_reload_host_lifecycle_and_state_preservation() raises:
     assert_true(host.step_one_frame(Float32(1.0 / 60.0)))
     assert_true(host.step_one_frame(Float32(1.0 / 60.0)))
     assert_equal(host.stage.tweak_get_int("step_ticks"), 2)
+    var wheel_v1 = host.stage.find("wheel")
+    assert_true(wheel_v1 >= 0)
+    assert_equal(host.stage.state_get("wheel.angle"), Float32(2))
+    assert_true(abs(host.stage.rotation(wheel_v1).y - 2) < 0.02)
     assert_true(abs(host.stage.tweak_get("exposure") - Float32(1.85)) <= Float32(0.02))
     assert_true(abs(host.stage.tweak_get("mat.roughness") - Float32(0.75)) <= Float32(0.02))
     assert_true(abs(host.stage.camera_eye().x - Float32(4.1)) <= Float32(0.05))
@@ -331,9 +345,13 @@ def test_hot_reload_host_lifecycle_and_state_preservation() raises:
     # 2. Failing reload rolls back cleanly and keeps v1 ticking
     assert_false(host.load_or_reload(fail_so))
     assert_equal(host.hot_reload.rollback_count, 1)
+    assert_equal(host.stage.camera_view().ortho_height, Float32(0))
     assert_true(host.hot_reload.is_loaded())
     assert_true(host.step_one_frame(Float32(1.0 / 60.0)))
     assert_true(host.stage.tweak_get_int("step_ticks") >= 3)
+    assert_equal(host.stage.state_get("wheel.angle"), Float32(3))
+    var restored_wheel = host.stage.find("wheel")
+    assert_true(abs(host.stage.rotation(restored_wheel).y - 3) < 0.02)
 
     # 3. Reload v2 (`def sketch_build(mut stage: Stage3D)`)
     assert_true(host.load_or_reload(v2_so), host.hot_reload.last_error)
@@ -360,6 +378,11 @@ def test_hot_reload_host_lifecycle_and_state_preservation() raises:
     assert_true(Bool(rw_opt))
     assert_true(host.step_one_frame(Float32(1.0 / 60.0)))
     assert_equal(len(rw_opt.value()[unsafe_offset=0].cluster_lights), 0)
+    var wheel_v2 = host.stage.find("wheel")
+    assert_true(wheel_v2 >= 0 and wheel_v2 != restored_wheel)
+    assert_true(host.stage.entity_of(restored_wheel).is_null())
+    assert_equal(host.stage.state_get("wheel.angle"), Float32(13))
+    assert_true(abs(host.stage.rotation(wheel_v2).y - 13) < 0.02)
 
     assert_true(host.capture_shot(shot2, step_guest=False))
     var diff = _png_diff_fraction(shot1, shot2)

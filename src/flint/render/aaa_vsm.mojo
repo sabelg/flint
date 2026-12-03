@@ -22,6 +22,7 @@ from flint.render.spirv import (
     emit,
 )
 from flint.render.aaa_visbuffer import (
+    AAA_CAMERA_FAR_WORD, AAA_ORTHO_HEIGHT_WORD, emit_projection_scale,
     emit_alpha_cutoff,
     AAA_INSTANCE_WORDS,
     AAA_MAX_BINDLESS,
@@ -514,7 +515,9 @@ def vsm_mark_pages_shader() -> List[UInt32]:
     s.return_if(s.flt(rev_z, s.float(1e-6)))
 
     var near_z = s.load_float(b_globals, s.uint(35))
-    var z_view = s.fdiv(near_z, rev_z)
+    var ortho = s.fgt(s.load_float(b_globals, s.uint(UInt32(AAA_ORTHO_HEIGHT_WORD))), s.float(0.0))
+    var far_z = s.load_float(b_globals, s.uint(UInt32(AAA_CAMERA_FAR_WORD)))
+    var z_view = s.select_f(ortho, s.fma(rev_z, s.fsub(near_z, far_z), far_z), s.fdiv(near_z, rev_z))
     var fw = s.float_from_uint(w_u)
     var fh = s.float_from_uint(h_u)
     var ndc_x = s.fsub(s.fmul(s.fdiv(s.fadd(s.float_from_uint(px), s.float(0.5)), fw), s.float(2.0)), s.float(1.0))
@@ -535,8 +538,8 @@ def vsm_mark_pages_shader() -> List[UInt32]:
     var up_y = s.load_float(b_globals, s.uint(45))
     var up_z = s.load_float(b_globals, s.uint(46))
 
-    var vx_s = s.fmul(s.fmul(ndc_x, tan_x), z_view)
-    var vy_s = s.fmul(s.fmul(ndc_y, tan_y), z_view)
+    var vx_s = s.fmul(s.fmul(ndc_x, tan_x), emit_projection_scale(s, b_globals, z_view))
+    var vy_s = s.fmul(s.fmul(ndc_y, tan_y), emit_projection_scale(s, b_globals, z_view))
     var wx = s.fma(rgt_x, vx_s, s.fma(up_x, vy_s, s.fma(fwd_x, z_view, cam_x)))
     var wy = s.fma(rgt_y, vx_s, s.fma(up_y, vy_s, s.fma(fwd_y, z_view, cam_y)))
     var wz = s.fma(rgt_z, vx_s, s.fma(up_z, vy_s, s.fma(fwd_z, z_view, cam_z)))

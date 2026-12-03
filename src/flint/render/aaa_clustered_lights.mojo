@@ -22,6 +22,7 @@ from flint.render.shader_dsl import (
     clamp_f,
     dot,
     exp2_f,
+    select_f,
     fma_f,
     max_f,
     min_f,
@@ -644,10 +645,13 @@ def aaa_cluster_cull_shader(bind_clusters: Int, bind_globals: Int) -> List[UInt3
     var ny_top = dsl.f32(1.0) - cy.to_f32() * Float32(2.0 / 9.0)
     var ny_bot = dsl.f32(1.0) - (cy + UInt32(1)).to_f32() * Float32(2.0 / 9.0)
 
-    var x0_near = nx0 * tan_x * z_min; var x0_far = nx0 * tan_x * z_max
-    var x1_near = nx1 * tan_x * z_min; var x1_far = nx1 * tan_x * z_max
-    var y0_near = ny_bot * tan_y * z_min; var y0_far = ny_bot * tan_y * z_max
-    var y1_near = ny_top * tan_y * z_min; var y1_far = ny_top * tan_y * z_max
+    var ortho = b_clusters.load_f32(dsl.u32(6)).gt(Float32(0.0))
+    var near_scale = select_f(ortho, dsl.f32(1.0), z_min)
+    var far_scale = select_f(ortho, dsl.f32(1.0), z_max)
+    var x0_near = nx0 * tan_x * near_scale; var x0_far = nx0 * tan_x * far_scale
+    var x1_near = nx1 * tan_x * near_scale; var x1_far = nx1 * tan_x * far_scale
+    var y0_near = ny_bot * tan_y * near_scale; var y0_far = ny_bot * tan_y * far_scale
+    var y1_near = ny_top * tan_y * near_scale; var y1_far = ny_top * tan_y * far_scale
 
     var aabb_min_x = min_f(x0_near, x0_far)
     var aabb_max_x = max_f(x1_near, x1_far)

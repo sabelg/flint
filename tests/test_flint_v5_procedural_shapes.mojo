@@ -800,6 +800,93 @@ def test_shapes_bend_extreme_span_and_nan_sanitization() raises:
     _assert_all_finite_mesh(subdivide(corrupt, levels=0), "subdivide corrupt 0")
 
 
+def _huge_radius_fn(_t: Float32) -> Float32:
+    return Float32(1e38)
+
+
+def test_shapes_extreme_bounds_uvs_normal_sanitization_and_scatter_guards() raises:
+    var nan32 = quiet_nan()
+    var inf32 = infinity()
+    var ninf32 = -infinity()
+
+    # 1. P13-G2 & P13-G3: 2e38/1e38 primitives and spline/profile generators produce finite bounds_radius & UVs
+    var h_sq: List[Vec2] = [
+        Vec2(Float32(-1e38), Float32(-1e38)),
+        Vec2(Float32(1e38), Float32(-1e38)),
+        Vec2(Float32(1e38), Float32(1e38)),
+        Vec2(Float32(-1e38), Float32(1e38)),
+    ]
+    var h_lathe: List[Vec2] = [Vec2(Float32(1e38), Float32(0.0)), Vec2(Float32(1e38), Float32(1e38))]
+    var h_pts: List[Vec3] = [Vec3(Float32(-1e38), 0.0, 0.0), Vec3(Float32(1e38), 0.0, 0.0)]
+
+    for m in [
+        box(Float32(2e38), Float32(2e38), Float32(2e38), bevel=0.0, smooth=False),
+        box(Float32(2e38), Float32(2e38), Float32(2e38), bevel=Float32(1e37), smooth=True),
+        sphere(Float32(2e38), segs=12, smooth=True),
+        sphere(Float32(2e38), segs=12, smooth=False),
+        icosahedron(Float32(2e38), detail=1, smooth=True),
+        cylinder(Float32(2e38), Float32(2e38), Float32(2e38), segs=12, smooth=True),
+        cone(Float32(2e38), Float32(2e38), segs=12, smooth=True),
+        torus(Float32(2e38), Float32(0.5e38), segs=16, sides=8, smooth=True),
+        torus_knot(2, 3, Float32(1e38), Float32(1e37), segs=24, sides=6, smooth=True),
+        capsule(Float32(2e38), Float32(2e38), segs=12, smooth=True),
+        capsule(Float32(2e38), Float32(2e38), segs=12, smooth=False),
+        disc(Float32(2e38), segs=12, smooth=True),
+        grid(Float32(2e38), Float32(2e38), nx=4, nz=4, smooth=True),
+        heightfield(Float32(2e38), Float32(2e38), 4, 4, _zero_height_fn, smooth=True),
+        lathe(h_lathe, segs=8, smooth=True),
+        lathe(h_lathe, segs=8, smooth=False),
+        extrude(h_sq, depth=Float32(2e38), bevel=0.0, smooth=False),
+        extrude(h_sq, depth=Float32(2e38), bevel=Float32(1e37), smooth=True),
+        tube(h_pts, radius=Float32(1e37), segs=8, sides=6, smooth=True),
+        tube_var(h_pts, _huge_radius_fn, segs=8, sides=6, smooth=True),
+    ]:
+        _assert_all_finite_mesh(m, "extreme 2e38 shape")
+        assert_true(m.bounds_radius > Float32(0.0), "extreme shape bounds_radius must be > 0")
+
+    # 2. P13-G4: NaN/Inf normals sanitized on no-op/early-return paths
+    var bad_nrm = box(1.0, 1.0, 1.0)
+    bad_nrm.normals[0] = nan32
+    bad_nrm.normals[1] = inf32
+    bad_nrm.normals[2] = ninf32
+    bad_nrm.normals[3] = nan32
+    for m_nrm in [
+        subdivide(bad_nrm, levels=0),
+        twist(bad_nrm, Float32(0.0)),
+        bend(bad_nrm, Float32(0.0)),
+        taper(bad_nrm, Float32(0.0)),
+        recompute_normals(bad_nrm, Float32(60.0)),
+    ]:
+        _assert_all_finite_mesh(m_nrm, "nan normal early-return sanitize")
+
+    # 3. P13-G5: _scatter_sampler extreme min_dist / huge grid / NaN/Inf args
+    var g100 = grid(100.0, 100.0, 4, 4)
+    var s_tiny = sample_surface_scatter(g100, count=8, min_dist=Float32(1e-35), seed=1)
+    assert_equal(len(s_tiny), 8)
+    for sp in s_tiny:
+        assert_true(isfinite(sp.pos.x) and isfinite(sp.pos.y) and isfinite(sp.pos.z))
+        assert_true(isfinite(sp.rot.x) and isfinite(sp.rot.y) and isfinite(sp.rot.z) and isfinite(sp.rot.w))
+        assert_true(isfinite(sp.scale))
+
+    var s_sub = sample_surface_scatter(g100, count=8, min_dist=Float32(1e-40), seed=2)
+    assert_equal(len(s_sub), 8)
+
+    var g_huge = grid(Float32(1e9), Float32(1e9), 4, 4)
+    var s_huge = sample_surface_scatter(g_huge, count=8, min_dist=Float32(1e-12), seed=3)
+    assert_equal(len(s_huge), 8)
+    for sp in s_huge:
+        assert_true(isfinite(sp.pos.x) and isfinite(sp.pos.y) and isfinite(sp.pos.z))
+
+    var s_nan = sample_surface_scatter(
+        g100, count=8, min_dist=nan32, seed=4, yaw_jitter=inf32, scale_min=nan32, scale_max=ninf32, tilt_max_deg=inf32, noise_mask_threshold=nan32
+    )
+    assert_equal(len(s_nan), 8)
+
+    # 4. P13-G6: lathe zero-radius / negative-radius degenerate profiles return empty NativeMesh()
+    _assert_empty_ok(lathe([Vec2(0.0, 0.0), Vec2(0.0, 1.0)], segs=8), "lathe zero-radius")
+    _assert_empty_ok(lathe([Vec2(-1.0, 0.0), Vec2(-0.5, 1.0)], segs=8), "lathe negative-radius")
+
+
 def main() raises:
     test_noise_determinism_and_ranges()
     test_primitives_smooth_flat_uvs_and_bounds()
@@ -808,4 +895,5 @@ def main() raises:
     test_mesh_sculpting_and_composition_ops()
     test_stage_scatter_determinism_mask_align_and_render()
     test_shapes_bend_extreme_span_and_nan_sanitization()
+    test_shapes_extreme_bounds_uvs_normal_sanitization_and_scatter_guards()
     print("[PASS] test_flint_v5_procedural_shapes")

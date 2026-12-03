@@ -5,6 +5,7 @@ compute SPIR-V modules with PBR multi-lobe BSDF, VSM/RT shadows, clustered+LTC l
 SH9+RT GI, cubemap+RT reflections, clearcoat, aerial perspective, and live hot-swap.
 """
 from flint.render.spirv import MODEL_GL_COMPUTE
+from flint.render.aaa_bsdf import AAA_MATERIAL_WORDS
 from flint.render.aaa_visbuffer import AAA_PUSH_WORDS
 from flint.render.aaa_visbuffer_shade import (
     AAA_SHADE_CLASS_CUSTOM,
@@ -13,7 +14,10 @@ from flint.render.aaa_visbuffer_shade import (
 )
 from flint.render.material_graph import SurfaceMaterialOutputs
 from flint.render.shader_dsl import (
+    BindlessTex2D,
+    GpuBool,
     GpuF32,
+    GpuU32,
     GpuVec2,
     GpuVec3,
     ShaderDsl,
@@ -43,6 +47,16 @@ struct SurfaceShaderInputs(Copyable, ImplicitlyCopyable, Movable):
     var uv: GpuVec2
     var view_dir: GpuVec3
     var time: GpuF32
+    var color: GpuVec3
+    var values: GpuVec3
+    var has_texture: GpuBool
+    var _texture: BindlessTex2D
+    var _slot: GpuU32
+
+    def sample_texture(self, uv: GpuVec2, lod: GpuF32) -> GpuVec3:
+        """Read this material's texture. An unbound map samples the white fallback."""
+        var white = lod * Float32(0) + Float32(1)
+        return select_vec3(self.has_texture, self._texture.sample_lod(self._slot, uv, lod).xyz(), GpuVec3(white, white, white))
 
 
 struct SurfaceShaderOutputs(Copyable, ImplicitlyCopyable, Movable):
@@ -152,6 +166,18 @@ struct SurfaceShader(Copyable, Movable):
             use_tile_list=use_tile_list,
             custom_shader_push_check=True,
         )
+        ref mod = dsl.raw_module()[]
+        var mb = mod.imul(pre.mat_id, mod.uint(UInt32(AAA_MATERIAL_WORDS)))
+        var color = GpuVec3(dsl.mod_addr, mod.load_float(pre.b_materials, mb),
+            mod.load_float(pre.b_materials, mod.iadd(mb, mod.uint(1))),
+            mod.load_float(pre.b_materials, mod.iadd(mb, mod.uint(2))))
+        # The standard sheen lobe is unused by custom shade programs; its signed
+        # float3 carries three artist parameters without changing the GPU ABI.
+        var values = GpuVec3(dsl.mod_addr,
+            mod.load_float(pre.b_materials, mod.iadd(mb, mod.uint(16))),
+            mod.load_float(pre.b_materials, mod.iadd(mb, mod.uint(17))),
+            mod.load_float(pre.b_materials, mod.iadd(mb, mod.uint(18))))
+        var slot = mod.bit_and(mod.load_word(pre.b_materials, mod.iadd(mb, mod.uint(23))), mod.uint(255))
         var inp = SurfaceShaderInputs(
             world_pos=GpuVec3(dsl.mod_addr, pre.wx, pre.wy, pre.wz),
             local_pos=GpuVec3(dsl.mod_addr, pre.cur_loc_x, pre.cur_loc_y, pre.cur_loc_z),
@@ -159,6 +185,9 @@ struct SurfaceShader(Copyable, Movable):
             uv=GpuVec2(dsl.mod_addr, pre.uv_u, pre.uv_v),
             view_dir=GpuVec3(dsl.mod_addr, pre.vx, pre.vy, pre.vz),
             time=GpuF32(dsl.mod_addr, pre.time_sec),
+            color=color, values=values, has_texture=GpuBool(dsl.mod_addr, mod.ine(slot, mod.uint(255))),
+            _texture=BindlessTex2D(dsl.mod_addr, pre.bindless_arr[0], pre.bindless_arr[1]),
+            _slot=GpuU32(dsl.mod_addr, mod.select_u(mod.ieq(slot, mod.uint(255)), mod.uint(0), slot)),
         )
         var mat_out = (
             self._mat_eval_fn(dsl, inp)

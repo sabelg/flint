@@ -13,7 +13,7 @@ from flint.app.engine_app import FrameTime, Resource, Resources
 from flint.app.hot_reload import HotReloadHost
 from flint.app.window_plugin import WindowStateResource
 from flint.assets.model import NativeMesh
-from flint.core.math import Vec3
+from flint.core.math import Mat4, Vec3
 from flint.devtools.tweaks import TWEAK_CHOICE, TweakPanel
 from flint.ecs.world import Entity, NULL_ENTITY, World
 from flint.platform.os import env_value, get_time, read_bytes
@@ -28,6 +28,7 @@ from flint.render.render_world import (
     ScalableRenderer,
 )
 from flint.render.stage_material import StageMaterial
+from flint.sketch._objects_bridge import SketchObjectsBridge, StageHit
 from flint.sketch._bridge import (
     GuestMaterialDesc,
     GuestMeshSpan,
@@ -36,6 +37,8 @@ from flint.sketch._bridge import (
     SKETCH_HOST_BRIDGE_RES_ID,
     SketchHostBridge,
 )
+from flint.sketch._models import ModelPlayback
+from flint.sketch.camera import StageCamera
 from flint.sketch.stage import Stage3D, StageStateResource
 
 
@@ -157,6 +160,8 @@ def _mat_from_desc(desc_ptr: Pointer[GuestMaterialDesc, MutAnyOrigin]) -> StageM
         return out^
     ref d = desc_ptr[unsafe_offset=0]
     out.kind = d.kind
+    out.mat_id = d.mat_id
+    out.mat_stage_uid = d.mat_stage_uid
     if d.asset_ptr != 0:
         out.asset = Pointer[MaterialAsset, ImmutAnyOrigin](unsafe_from_address=d.asset_ptr)[unsafe_offset=0].copy()
     if d.glass_ptr != 0:
@@ -230,6 +235,12 @@ def _c_begin_stage(
     var mood = _read_c_str(mood_ptr, mood_len)
     var doing_reload = (is_reload != 0) or ctx.loaded_once
     ctx.in_reload = doing_reload
+    ctx.building_scene = True
+    # A rejected guest is followed by the previous guest's on_load. Give its
+    # rebuilt scene the state it had before the attempted replacement.
+    if ctx.initialized_guest_in_load:
+        ctx.stage._state().objects.frame_values = ctx.frame_values_before_load.copy()
+    ctx.initialized_guest_in_load = True
 
     if not doing_reload:
         ctx.loaded_once = True
@@ -264,7 +275,8 @@ def _c_begin_stage(
 
 def _c_finish_run(host_ctx: Int) abi("C") -> None:
     if host_ctx != 0:
-        _ctx_ptr(host_ctx)[unsafe_offset=0].in_reload = False
+        _ctx_ptr(host_ctx)[].in_reload = False
+        _ctx_ptr(host_ctx)[].building_scene = False
 
 
 def _c_capture_shot(host_ctx: Int, path_ptr: Pointer[UInt8, ImmutAnyOrigin], path_len: Int) abi("C") -> Int32:
@@ -373,6 +385,55 @@ def _c_add(
     )
 
 
+def _c_stroke(
+    host_ctx: Int, handle: Int, path_addr: Int, count: Int, width_px: Float32,
+    tip_width_px: Float32, parent: Int, mat_addr: Int,
+) abi("C") -> Int:
+    if host_ctx == 0 or path_addr == 0 or count < 2:
+        return -1
+    var ptr = Pointer[Vec3, ImmutAnyOrigin](unsafe_from_address=path_addr)
+    var path = List[Vec3](capacity=count)
+    for i in range(count):
+        path.append(ptr[unsafe_offset=i])
+    ref stage = _ctx_ptr(host_ctx)[].stage
+    if mat_addr != 0:
+        var mat = _mat_from_desc(Pointer[GuestMaterialDesc, MutAnyOrigin](unsafe_from_address=mat_addr))
+        return stage.stroke(path, mat, width_px, tip_width_px, parent)
+    return handle if stage.update_stroke(handle, path, width_px, tip_width_px) else -1
+
+
+def _c_update_geometry(host_ctx: Int, handle: Int, span: Pointer[GuestMeshSpan, MutAnyOrigin]) abi("C") -> Int32:
+    if host_ctx == 0:
+        return 0
+    var mesh = _mesh_from_span(span)
+    return Int32(_ctx_ptr(host_ctx)[unsafe_offset=0].stage.update_geometry(handle, mesh))
+
+
+def _c_instances(
+    ctx: Int, root_or_parent: Int, first: Int, mesh_addr: Int, material_addr: Int,
+    matrices_addr: Int, slots_addr: Int, count: Int, shadows: Int32,
+) abi("C") -> Int:
+    if ctx == 0 or count < 0 or (count > 0 and matrices_addr == 0 and (slots_addr == 0 or mesh_addr != 0)):
+        return -1
+    var matrices = List[Mat4](capacity=count)
+    var slots = List[Int]()
+    var ptr = Pointer[Mat4, ImmutAnyOrigin](unsafe_from_address=matrices_addr)
+    var material_ptr = Pointer[Int, ImmutAnyOrigin](unsafe_from_address=slots_addr)
+    for i in range(count):
+        if matrices_addr != 0:
+            matrices.append(ptr[unsafe_offset=i].copy())
+        if slots_addr != 0:
+            slots.append(material_ptr[unsafe_offset=i])
+    ref stage = _ctx_ptr(ctx)[].stage
+    if matrices_addr == 0 and mesh_addr == 0:
+        return root_or_parent if stage.set_instance_materials(root_or_parent, first, slots) else -1
+    if mesh_addr != 0 and material_addr != 0:
+        var mesh = _mesh_from_span(Pointer[GuestMeshSpan, MutAnyOrigin](unsafe_from_address=mesh_addr))
+        var mat = _mat_from_desc(Pointer[GuestMaterialDesc, MutAnyOrigin](unsafe_from_address=material_addr))
+        return stage.instances(mesh, mat, matrices, slots, parent=root_or_parent, cast_shadows=shadows != 0)
+    return root_or_parent if stage.update_instances(root_or_parent, first, matrices, slots) else -1
+
+
 def _c_scatter(
     host_ctx: Int,
     proto_span_ptr: Pointer[GuestMeshSpan, MutAnyOrigin],
@@ -441,6 +502,94 @@ def _c_entity_of(host_ctx: Int, handle: Int) abi("C") -> UInt64:
     return _ctx_ptr(host_ctx)[unsafe_offset=0].stage.entity_of(handle).to_bits()
 
 
+def _c_load_model(ctx: Int, path: Pointer[UInt8, ImmutAnyOrigin], n: Int, parent: Int) abi("C") -> Int:
+    if ctx == 0:
+        return -1
+    return _ctx_ptr(ctx)[unsafe_offset=0].stage.load_model(_read_c_str(path, n), parent)
+
+
+def _c_model_node(ctx: Int, root: Int, name: Pointer[UInt8, ImmutAnyOrigin], n: Int) abi("C") -> Int:
+    if ctx == 0:
+        return -1
+    return _ctx_ptr(ctx)[unsafe_offset=0].stage.model_node(root, _read_c_str(name, n))
+
+
+def _c_play_clip(ctx: Int, root: Int, name: Pointer[UInt8, ImmutAnyOrigin], n: Int, loop: Int32) abi("C") -> Int32:
+    if ctx == 0:
+        return 0
+    return Int32(_ctx_ptr(ctx)[unsafe_offset=0].stage.play_clip(root, _read_c_str(name, n), loop != 0))
+
+
+def _c_crossfade_clip(ctx: Int, root: Int, name: Pointer[UInt8, ImmutAnyOrigin], n: Int, seconds: Float32, loop: Int32) abi("C") -> Int32:
+    if ctx == 0:
+        return 0
+    return Int32(_ctx_ptr(ctx)[].stage.crossfade_clip(root, _read_c_str(name, n), seconds, loop != 0))
+
+
+def _c_seek_clip(ctx: Int, root: Int, seconds: Float32) abi("C") -> Int32:
+    return Int32(ctx != 0 and _ctx_ptr(ctx)[].stage.seek_clip(root, seconds))
+
+
+def _c_set_clip_rate(ctx: Int, root: Int, rate: Float32) abi("C") -> Int32:
+    return Int32(ctx != 0 and _ctx_ptr(ctx)[].stage.set_clip_rate(root, rate))
+
+
+def _c_clip_playing(ctx: Int, root: Int, playing: Int32) abi("C") -> Int32:
+    if ctx == 0:
+        return 0
+    return Int32(_ctx_ptr(ctx)[unsafe_offset=0].stage._set_clip_playing(root, playing != 0))
+
+
+def _c_clip_time(ctx: Int, root: Int) abi("C") -> Float32:
+    return _ctx_ptr(ctx)[unsafe_offset=0].stage.clip_time(root) if ctx != 0 else Float32(-1)
+
+
+def _c_load_texture(
+    ctx: Int, path: Pointer[UInt8, ImmutAnyOrigin], n: Int,
+    role: Pointer[UInt8, ImmutAnyOrigin], role_n: Int,
+) abi("C") -> Int:
+    if ctx == 0:
+        return -1
+    return _ctx_ptr(ctx)[unsafe_offset=0].stage.load_texture(_read_c_str(path, n), _read_c_str(role, role_n))
+
+
+def _c_camera_feed(ctx: Int, slot: Int, eye: Vec3, target: Vec3, fov: Float32, ortho: Float32, w: Int, h: Int) abi("C") -> Int:
+    if ctx == 0:
+        return -1
+    return _ctx_ptr(ctx)[].stage._configure_camera_texture(slot, StageCamera(eye, target, fov, ortho), w, h)
+
+
+def _c_image_effect(ctx: Int, address: Int, count: Int) abi("C") -> Int32:
+    if ctx == 0 or count < 0 or (count > 0 and address == 0):
+        return 0
+    if count == 0:
+        _ctx_ptr(ctx)[].stage.clear_image_effects()
+        return 1
+    var words = List[UInt32](capacity=count)
+    var data = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=address)
+    for i in range(count):
+        words.append(data[unsafe_offset=i])
+    return Int32(_ctx_ptr(ctx)[].stage._add_image_effect(words))
+
+
+def _c_shader_parameters(ctx: Int, mat: Int, color: Vec3, values: Vec3, texture: Int) abi("C") -> Int32:
+    if ctx == 0:
+        return 0
+    return Int32(_ctx_ptr(ctx)[].stage.set_shader_parameters(mat, color, values, texture))
+
+
+def _c_update_material(ctx: Int, ptr: Pointer[GuestMaterialDesc, MutAnyOrigin]) abi("C") -> Int32:
+    if ctx == 0 or Int(ptr) == 0:
+        return 0
+    return Int32(_ctx_ptr(ctx)[unsafe_offset=0].stage.update_material(_mat_from_desc(ptr)))
+
+
+def _c_set_material(ctx: Int, handle: Int, ptr: Pointer[GuestMaterialDesc, MutAnyOrigin]) abi("C") -> Int32:
+    if ctx == 0 or Int(ptr) == 0:
+        return 0
+    return Int32(_ctx_ptr(ctx)[unsafe_offset=0].stage.set_material(handle, _mat_from_desc(ptr)))
+
+
 def _c_register_material(host_ctx: Int, mat_desc_ptr: Pointer[GuestMaterialDesc, MutAnyOrigin]) abi("C") -> Int:
     if host_ctx == 0:
         return -1
@@ -448,6 +597,7 @@ def _c_register_material(host_ctx: Int, mat_desc_ptr: Pointer[GuestMaterialDesc,
     var mat_id = _ctx_ptr(host_ctx)[unsafe_offset=0].stage.register_material(mat)
     if Int(mat_desc_ptr) != 0:
         mat_desc_ptr[unsafe_offset=0].shader_id = mat.shader_id
+        mat_desc_ptr[unsafe_offset=0].mat_stage_uid = mat.mat_stage_uid
     return mat_id
 
 
@@ -481,6 +631,18 @@ def _c_hotswap_surface_shader(
         spv_rt,
     )
     return 1 if ok else 0
+
+
+def _c_paint(ctx: Int, create: Int32, chars: Int, length: Int, x: Int, y: Int,
+             w: Int, h: Int, data: Int, count: Int) abi("C") -> Int:
+    if ctx == 0 or data == 0 or chars == 0 or w <= 0 or h <= 0 or w > 16384 or h > 16384 or w > 40_000_000 // h or count != w*h:
+        return -1
+    var name = _read_c_str(Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=chars), length)
+    var p = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=data)
+    var pixels = List[UInt32](capacity=count)
+    for i in range(count):
+        pixels.append(p[unsafe_offset=i])
+    return _ctx_ptr(ctx)[].stage._paint_pixels(name, pixels, w, h, x, y, create != 0)
 
 
 def _c_upload_procedural_texture(
@@ -603,11 +765,88 @@ def _c_frame_all(host_ctx: Int, padding: Float32) abi("C") -> None:
     ctx.stage.frame_all(padding)
 
 
+def _c_set_orthographic(host_ctx: Int, height: Float32) abi("C") -> Int32:
+    if host_ctx == 0:
+        return 0
+    ref ctx = _ctx_ptr(host_ctx)[]
+    if ctx.in_reload and height > 0 and height == ctx.authored_projection:
+        return 1
+    var ok = ctx.stage.set_orthographic(height)
+    if ok and ctx.building_scene:
+        ctx.authored_projection = height
+    return Int32(ok)
+
+
+def _c_set_perspective(host_ctx: Int, fov_deg: Float32) abi("C") -> None:
+    if host_ctx != 0:
+        ref ctx = _ctx_ptr(host_ctx)[]
+        if ctx.in_reload and -fov_deg == ctx.authored_projection:
+            return
+        ctx.stage.set_perspective(fov_deg)
+        if ctx.building_scene:
+            ctx.authored_projection = -fov_deg
+
+
+def _c_set_camera_controls(host_ctx: Int, enabled: Int32) abi("C") -> None:
+    if host_ctx != 0:
+        _ctx_ptr(host_ctx)[].stage.set_camera_controls(enabled != 0)
+
+
+def _c_set_light(host_ctx: Int, handle: Int, r: Float32, g: Float32, b: Float32, intensity: Float32) abi("C") -> Int32:
+    if host_ctx == 0:
+        return 0
+    return Int32(_ctx_ptr(host_ctx)[].stage.set_light(handle, Vec3(r, g, b), intensity))
+
+
+def _c_set_background(host_ctx: Int, r: Float32, g: Float32, b: Float32) abi("C") -> None:
+    if host_ctx != 0:
+        _ctx_ptr(host_ctx)[].stage.set_background(Vec3(r, g, b))
+
+
+def _c_use_sky_background(host_ctx: Int) abi("C") -> None:
+    if host_ctx != 0:
+        _ctx_ptr(host_ctx)[].stage.use_sky_background()
+
+
+def _c_set_environment_intensity(host_ctx: Int, intensity: Float32) abi("C") -> None:
+    if host_ctx != 0:
+        _ctx_ptr(host_ctx)[].stage.set_environment_intensity(intensity)
+
+
+def _c_set_exposure(host_ctx: Int, exposure: Float32) abi("C") -> None:
+    if host_ctx != 0:
+        _ctx_ptr(host_ctx)[].stage.set_exposure(exposure)
+
+
+def _c_set_bloom(host_ctx: Int, intensity: Float32, threshold: Float32) abi("C") -> Int32:
+    if host_ctx == 0:
+        return 0
+    return Int32(_ctx_ptr(host_ctx)[].stage.set_bloom(intensity, threshold))
+
+
 def _c_set_camera(
     host_ctx: Int, ex: Float32, ey: Float32, ez: Float32, tx: Float32, ty: Float32, tz: Float32, fov_deg: Float32
 ) abi("C") -> None:
     if host_ctx != 0:
-        _ctx_ptr(host_ctx)[unsafe_offset=0].stage.set_camera(Vec3(ex, ey, ez), Vec3(tx, ty, tz), fov_deg)
+        ref ctx = _ctx_ptr(host_ctx)[]
+        var eye = Vec3(ex, ey, ez)
+        var target = Vec3(tx, ty, tz)
+        # Rebuilding an unchanged camera declaration must retain the artist's orbit.
+        if ctx.in_reload and fov_deg == ctx.authored_fov and (eye - ctx.authored_eye).length_squared() == 0 and (target - ctx.authored_target).length_squared() == 0:
+            return
+        ctx.stage.set_camera(eye, target, fov_deg)
+        if ctx.building_scene:
+            ctx.authored_eye = eye
+            ctx.authored_target = target
+            ctx.authored_fov = fov_deg
+
+
+def _c_camera_fov(host_ctx: Int) abi("C") -> Float32:
+    return _ctx_ptr(host_ctx)[].stage.camera_view().fov_deg if host_ctx != 0 else Float32(55)
+
+
+def _c_camera_ortho_height(host_ctx: Int) abi("C") -> Float32:
+    return _ctx_ptr(host_ctx)[].stage.camera_view().ortho_height if host_ctx != 0 else Float32(0)
 
 
 def _c_camera_eye(host_ctx: Int, out_xyz_ptr: Pointer[Float32, MutAnyOrigin]) abi("C") -> None:
@@ -842,6 +1081,99 @@ def _c_tweak_load(host_ctx: Int) abi("C") -> Int:
     return n
 
 
+def _obj_name_of(ctx: Int, handle: Int, out_ptr: Pointer[UInt8, MutAnyOrigin], capacity: Int) abi("C") -> Int:
+    var name = _ctx_ptr(ctx)[].stage.name_of(handle)
+    if capacity <= 0:
+        return name.byte_length()
+    return _write_c_str(name, out_ptr, capacity)
+
+
+def _obj_set_name(ctx: Int, handle: Int, name_ptr: Pointer[UInt8, ImmutAnyOrigin], name_len: Int) abi("C") -> Int32:
+    return Int32(_ctx_ptr(ctx)[].stage.set_name(handle, _read_c_str(name_ptr, name_len)))
+
+
+def _obj_find(ctx: Int, name_ptr: Pointer[UInt8, ImmutAnyOrigin], name_len: Int) abi("C") -> Int:
+    return _ctx_ptr(ctx)[].stage.find(_read_c_str(name_ptr, name_len))
+
+
+def _obj_parent_of(ctx: Int, handle: Int) abi("C") -> Int:
+    return _ctx_ptr(ctx)[].stage.parent_of(handle)
+
+
+def _obj_children(ctx: Int, handle: Int, out_ptr: Pointer[Int, MutAnyOrigin], capacity: Int) abi("C") -> Int:
+    var children = _ctx_ptr(ctx)[].stage.children(handle)
+    for i in range(min(capacity, len(children))):
+        out_ptr[unsafe_offset=i] = children[i]
+    return len(children)
+
+
+def _obj_position(ctx: Int, handle: Int, out_ptr: Pointer[Vec3, MutAnyOrigin]) abi("C") -> None:
+    out_ptr[] = _ctx_ptr(ctx)[].stage.position(handle)
+
+
+def _obj_rotation(ctx: Int, handle: Int, out_ptr: Pointer[Vec3, MutAnyOrigin]) abi("C") -> None:
+    out_ptr[] = _ctx_ptr(ctx)[].stage.rotation(handle)
+
+
+def _obj_scale(ctx: Int, handle: Int, out_ptr: Pointer[Vec3, MutAnyOrigin]) abi("C") -> None:
+    out_ptr[] = _ctx_ptr(ctx)[].stage.scale(handle)
+
+
+def _obj_world_position(ctx: Int, handle: Int, out_ptr: Pointer[Vec3, MutAnyOrigin]) abi("C") -> None:
+    out_ptr[] = _ctx_ptr(ctx)[].stage.world_position(handle)
+
+
+def _obj_visible(ctx: Int, handle: Int) abi("C") -> Int32:
+    return Int32(_ctx_ptr(ctx)[].stage.visible(handle))
+
+
+def _obj_set_visible(ctx: Int, handle: Int, value: Int32) abi("C") -> Int32:
+    return Int32(_ctx_ptr(ctx)[].stage.set_visible(handle, value != 0))
+
+
+def _obj_reparent(ctx: Int, handle: Int, new_parent: Int) abi("C") -> Int32:
+    return Int32(_ctx_ptr(ctx)[].stage.reparent(handle, new_parent))
+
+
+def _obj_remove(ctx: Int, handle: Int) abi("C") -> Int32:
+    return Int32(_ctx_ptr(ctx)[].stage.remove(handle))
+
+
+def _obj_state_get(ctx: Int, name_ptr: Pointer[UInt8, ImmutAnyOrigin], name_len: Int, default: Float32) abi("C") -> Float32:
+    return _ctx_ptr(ctx)[].stage.state_get(_read_c_str(name_ptr, name_len), default)
+
+
+def _obj_state_set(ctx: Int, name_ptr: Pointer[UInt8, ImmutAnyOrigin], name_len: Int, value: Float32) abi("C") -> None:
+    _ctx_ptr(ctx)[].stage.state_set(_read_c_str(name_ptr, name_len), value)
+
+
+def _obj_pointer_x(ctx: Int) abi("C") -> Float32:
+    return _ctx_ptr(ctx)[].stage.pointer_x()
+
+
+def _obj_pointer_y(ctx: Int) abi("C") -> Float32:
+    return _ctx_ptr(ctx)[].stage.pointer_y()
+
+
+def _obj_pointer_clicked(ctx: Int, button: Int) abi("C") -> Int32:
+    return Int32(_ctx_ptr(ctx)[].stage.pointer_clicked(button))
+
+
+def _obj_pointer_down(ctx: Int, button: Int) abi("C") -> Int32:
+    return Int32(_ctx_ptr(ctx)[].stage.pointer_down(button))
+
+
+def _obj_key_pressed(ctx: Int, key: Int) abi("C") -> Int32:
+    return Int32(_ctx_ptr(ctx)[].stage.key_pressed(key))
+
+
+def _obj_key_down(ctx: Int, key: Int) abi("C") -> Int32:
+    return Int32(_ctx_ptr(ctx)[].stage.key_down(key))
+
+
+def _obj_pick(ctx: Int, x: Float32, y: Float32, out_ptr: Pointer[StageHit, MutAnyOrigin]) abi("C") -> None:
+    out_ptr[] = _ctx_ptr(ctx)[].stage.pick(x, y)
+
 def _c_tweak_save(host_ctx: Int) abi("C") -> Int32:
     if host_ctx == 0:
         return Int32(0)
@@ -868,11 +1200,24 @@ def _build_bridge(host_ctx_addr: Int) -> SketchHostBridge:
         get_dt=_c_get_dt,
         group=_c_group,
         add=_c_add,
+        update_geometry=_c_update_geometry,
         scatter=_c_scatter,
+        instances=_c_instances,
         set_pos=_c_set_pos,
         set_rot=_c_set_rot,
         set_scale=_c_set_scale,
         entity_of=_c_entity_of,
+        load_model=_c_load_model,
+        model_node=_c_model_node,
+        play_clip=_c_play_clip,
+        crossfade_clip=_c_crossfade_clip,
+        seek_clip=_c_seek_clip,
+        set_clip_rate=_c_set_clip_rate,
+        clip_playing=_c_clip_playing,
+        clip_time=_c_clip_time,
+        load_texture=_c_load_texture,
+        update_material=_c_update_material,
+        set_material=_c_set_material,
         register_material=_c_register_material,
         hotswap_surface_shader=_c_hotswap_surface_shader,
         upload_procedural_texture=_c_upload_procedural_texture,
@@ -885,7 +1230,18 @@ def _build_bridge(host_ctx_addr: Int) -> SketchHostBridge:
         water_plane=_c_water_plane,
         particles=_c_particles,
         frame_all=_c_frame_all,
+        set_orthographic=_c_set_orthographic,
+        set_perspective=_c_set_perspective,
+        set_camera_controls=_c_set_camera_controls,
+        set_light=_c_set_light,
+        set_background=_c_set_background,
+        use_sky_background=_c_use_sky_background,
+        set_environment_intensity=_c_set_environment_intensity,
+        set_exposure=_c_set_exposure,
+        set_bloom=_c_set_bloom,
         set_camera=_c_set_camera,
+        camera_fov=_c_camera_fov,
+        camera_ortho_height=_c_camera_ortho_height,
         camera_eye=_c_camera_eye,
         camera_target=_c_camera_target,
         tweak_number=_c_tweak_number,
@@ -902,7 +1258,42 @@ def _build_bridge(host_ctx_addr: Int) -> SketchHostBridge:
         tweak_set=_c_tweak_set,
         tweak_load=_c_tweak_load,
         tweak_save=_c_tweak_save,
+        stroke=_c_stroke,
+        paint=_c_paint,
+        camera_feed=_c_camera_feed,
+        image_effect=_c_image_effect,
+        shader_parameters=_c_shader_parameters,
+        objects=SketchObjectsBridge(
+            name_of=_obj_name_of,
+            set_name=_obj_set_name,
+            find=_obj_find,
+            parent_of=_obj_parent_of,
+            children=_obj_children,
+            position=_obj_position,
+            rotation=_obj_rotation,
+            scale=_obj_scale,
+            world_position=_obj_world_position,
+            visible=_obj_visible,
+            set_visible=_obj_set_visible,
+            reparent=_obj_reparent,
+            remove=_obj_remove,
+            state_get=_obj_state_get,
+            state_set=_obj_state_set,
+            pointer_x=_obj_pointer_x,
+            pointer_y=_obj_pointer_y,
+            pointer_clicked=_obj_pointer_clicked,
+            pointer_down=_obj_pointer_down,
+            key_pressed=_obj_key_pressed,
+            key_down=_obj_key_down,
+            pick=_obj_pick,
+        ),
     )
+
+
+def _dispatch_guest_frame(addr: Int):
+    ref host = _ctx_ptr(addr)[]
+    host._guest_step_status = host.hot_reload.step(host.stage.app.world, host.stage.app.resources, host.stage.dt)
+    host.stage._sync_time_to_renderer()
 
 
 struct SketchHostContext(Movable):
@@ -917,9 +1308,17 @@ struct SketchHostContext(Movable):
     var base_vfx_count: Int
     var base_bindless_min: Int
     var overridden_tweaks: Dict[String, Bool]
+    var frame_values_before_load: Dict[String, Float32]
+    var initialized_guest_in_load: Bool
+    var _guest_step_status: Int32
     var last_tweak_revision: Int
     var loaded_once: Bool
     var in_reload: Bool
+    var building_scene: Bool
+    var authored_eye: Vec3
+    var authored_target: Vec3
+    var authored_fov: Float32
+    var authored_projection: Float32
 
     def __init__(
         out self,
@@ -967,9 +1366,17 @@ struct SketchHostContext(Movable):
                 self.base_bindless_min = max(1, len(gpu.bindless_images))
 
         self.overridden_tweaks = Dict[String, Bool]()
+        self.frame_values_before_load = Dict[String, Float32]()
+        self.initialized_guest_in_load = False
+        self._guest_step_status = 0
         self.last_tweak_revision = 0
         self.loaded_once = False
         self.in_reload = False
+        self.building_scene = False
+        self.authored_eye = Vec3()
+        self.authored_target = Vec3()
+        self.authored_fov = -1
+        self.authored_projection = 0
 
         self.stage.app.resources.insert[SketchHostBridgeResource](
             SketchHostBridgeResource(_build_bridge(0))
@@ -1003,6 +1410,8 @@ struct SketchHostContext(Movable):
                 self.overridden_tweaks[t.name] = True
 
     def _reset_scene_and_renderer(mut self):
+        self.stage.use_sky_background()
+        self.stage.set_camera_controls(True)
         var st_opt = self.stage.app.resources.get_ptr_mut[StageStateResource]()
         if st_opt:
             ref st = st_opt.value()[unsafe_offset=0]
@@ -1020,9 +1429,20 @@ struct SketchHostContext(Movable):
             for i in range(len(extra_despawn)):
                 if self.stage.app.world.is_alive(extra_despawn[i]):
                     _ = self.stage.app.world.despawn(extra_despawn[i])
+            st.objects.reset_scene()
+            st.asset_files.clear()
             st.handles.clear()
             st.mesh_bounds.clear()
+            self.stage.app.resources.get_ptr_mut[RenderPluginStateResource]().value()[].instance_batches.clear()
+            var renderer = self.stage.app.resources.get_ptr_mut[ScalableRenderer]()
+            if renderer:
+                st.models.clear(renderer.value()[unsafe_offset=0])
+            st.model_parts.clear()
+            self.stage._renew_material_owner()
+            st.paint_slots.clear()
             st.material_cache.clear()
+            st.dynamic_geometry.clear()
+            st.strokes.clear()
             st.mesh_cache.clear()
             st.particles.clear()
 
@@ -1055,12 +1475,58 @@ struct SketchHostContext(Movable):
                 base_bindless_min=self.base_bindless_min,
             )
 
-    def load_or_reload(mut self, so_path: String) -> Bool:
-        """Loads or hot-swaps guest `.so` while preserving window, camera pose, and `TweakPanel` overrides."""
+    def _snapshot_playback(mut self) -> Dict[String, ModelPlayback]:
+        var clocks = Dict[String, ModelPlayback]()
+        var counts = Dict[String, Int]()
+        for i in range(len(self.stage._state().models.instances)):
+            ref instance = self.stage._state().models.instances[i]
+            var name = self.stage.name_of(instance.root)
+            var occurrence = counts.get(name, 0)
+            counts[name] = occurrence + 1
+            if instance.clip >= 0:
+                clocks[String(occurrence) + ":" + name] = instance.snapshot()
+        return clocks^
+
+    def _restore_playback(mut self, clocks: Dict[String, ModelPlayback]):
+        var counts = Dict[String, Int]()
+        ref renderer = self.stage.app.resources.get_ptr_mut[ScalableRenderer]().value()[]
+        for i in range(len(self.stage._state().models.instances)):
+            ref instance = self.stage._state().models.instances[i]
+            var name = self.stage.name_of(instance.root)
+            var occurrence = counts.get(name, 0)
+            counts[name] = occurrence + 1
+            var saved = clocks.get(String(occurrence) + ":" + name)
+            if saved:
+                instance.restore(saved.value(), self.stage.app.world, renderer)
+
+    def reload_assets(mut self, so_path: String) -> Bool:
+        """Rebuild the current guest, restoring its matching model timelines."""
+        return self.load_or_reload(so_path, preserve_playback=True)
+
+    def load_or_reload(mut self, so_path: String, preserve_playback: Bool = False) -> Bool:
+        """A successful code reload uses the new guest's clip declarations. Rollback restores its predecessor."""
+        var clocks = self._snapshot_playback()
         self._sync_ui_tweak_overrides()
         self._sync_bridge_addr()
+        var previous_view = self.stage.camera_view()
+        var previous_declaration = StageCamera(self.authored_eye, self.authored_target, self.authored_fov)
+        var previous_projection = self.authored_projection
+        self.frame_values_before_load = self.stage._state().objects.frame_values.copy()
+        self.initialized_guest_in_load = False
         var ok = self.hot_reload.load_or_reload(so_path, self.stage.app.world, self.stage.app.resources)
+        if not ok:
+            self.stage.use_camera(previous_view)
+            self.authored_eye = previous_declaration.eye
+            self.authored_target = previous_declaration.target
+            self.authored_fov = previous_declaration.fov_deg
+            self.authored_projection = previous_projection
+            self.stage._state().objects.frame_values = self.frame_values_before_load.copy()
+        if (preserve_playback or not ok) and self.initialized_guest_in_load and self.hot_reload.is_loaded():
+            self._restore_playback(clocks)
+        self.frame_values_before_load.clear()
+        self.initialized_guest_in_load = False
         self.in_reload = False
+        self.building_scene = False
         return ok
 
     def step_one_frame(mut self, dt: Float32 = -1.0) -> Bool:
@@ -1093,10 +1559,12 @@ struct SketchHostContext(Movable):
         st_opt.value()[unsafe_offset=0].time_sec = self.stage.time_sec
 
         if self.hot_reload.is_loaded():
-            _ = self.hot_reload.step(self.stage.app.world, self.stage.app.resources, step_dt)
+            st_opt.value()[].frame_context = Int(Pointer(to=self))
+            st_opt.value()[].frame_dispatch = _dispatch_guest_frame
 
         self.stage._sync_time_to_renderer()
         self.stage.app.step_one_frame(step_dt)
+        st_opt.value()[].frame_context = 0
         st_opt.value()[unsafe_offset=0].frame_count += 1
         self._sync_ui_tweak_overrides()
 
@@ -1106,7 +1574,10 @@ struct SketchHostContext(Movable):
                 return False
         return True
 
-    def capture_shot(mut self, out_path: String, step_guest: Bool = True) -> Bool:
+    def capture_shot(
+        mut self, out_path: String, step_guest: Bool = True,
+        dt: Float32 = 1.0 / 60.0, sample_time: Float32 = -1.0,
+    ) -> Bool:
         """Optionally steps guest `on_frame` once, renders `5` TSR subframes on Vulkan, and writes PNG."""
         self._sync_bridge_addr()
         var st_opt = self.stage.app.resources.get_ptr_mut[StageStateResource]()
@@ -1116,16 +1587,17 @@ struct SketchHostContext(Movable):
             self.stage.frame_all()
         if not self.stage.app.started:
             self.stage.app.startup()
-        if step_guest and self.hot_reload.is_loaded():
-            var step_dt = Float32(1.0 / 60.0)
-            self.stage.dt = step_dt
-            self.stage.time_sec += step_dt
-            st_opt.value()[unsafe_offset=0].dt = step_dt
-            st_opt.value()[unsafe_offset=0].time_sec = self.stage.time_sec
-            _ = self.hot_reload.step(self.stage.app.world, self.stage.app.resources, step_dt)
+        var dispatch_guest = step_guest and self.hot_reload.is_loaded()
+        if dispatch_guest:
+            self._guest_step_status = -1
+            st_opt.value()[].frame_context = Int(Pointer(to=self))
+            st_opt.value()[].frame_dispatch = _dispatch_guest_frame
         self.stage._sync_time_to_renderer()
-        var ok = self.stage.capture_shot(out_path)
+        var ok = self.stage._capture_at(out_path, dt, sample_time)
         self._sync_ui_tweak_overrides()
+        if dispatch_guest and self._guest_step_status != 0:
+            print("[Flint Sketch Host] ERROR: Guest frame callback returned", self._guest_step_status)
+            return False
         return ok
 
     def shutdown(mut self):

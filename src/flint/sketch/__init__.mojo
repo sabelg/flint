@@ -28,3 +28,7 @@ from flint.sketch.stage import (
     StageMaterial,
     hex_to_linear,
 )
+
+from flint.sketch.camera import StageCamera
+from flint.render.sketch_effects import ImageEffectFn, ImageEffectInputs
+from flint.sketch._objects_bridge import StageHit

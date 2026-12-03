@@ -335,6 +335,8 @@ def meshlet_cull_shader() -> List[UInt32]:
     var dist = s.fsqrt(s.nmax(s.float(1e-8), emit_vec3_dot(s, rx, ry, rz, rx, ry, rz)))
     var vz = emit_vec3_dot(s, rx, ry, rz, fwd_x, fwd_y, fwd_z)
 
+    var ortho = s.fgt(s.load_float(b_globals, s.uint(UInt32(AAA_ORTHO_HEIGHT_WORD))), s.float(0.0))
+
     # 0. Continuous QEM Meshlet Hierarchy Cut & Cone/Frustum tests (Phase 1 only)
     s.begin_if(is_p1)
     var h_self = s.bit_and(lod_err_pack, s.uint(0xFFFF))
@@ -348,7 +350,7 @@ def meshlet_cull_shader() -> List[UInt32]:
     var io_dy = s.fsub(inst_oy, cam_y)
     var io_dz = s.fsub(inst_oz, cam_z)
     var d_inst = s.nmax(near_z, s.fsqrt(s.nmax(s.float(1e-8), emit_vec3_dot(s, io_dx, io_dy, io_dz, io_dx, io_dy, io_dz))))
-    var px_per_m = s.fdiv(s.fmul(uscale, scr_h), s.nmax(s.float(1e-5), s.fmul(s.float(2.0), s.fmul(d_inst, tan_y))))
+    var px_per_m = s.fdiv(s.fmul(uscale, scr_h), s.nmax(s.float(1e-5), s.fmul(s.float(2.0), s.fmul(s.select_f(ortho, s.float(1.0), d_inst), tan_y))))
     var e_max = s.select_f(
         s.fgt(max_lod_px, s.float(0.0)),
         s.fdiv(max_lod_px, s.nmax(s.float(1e-5), px_per_m)),
@@ -359,7 +361,7 @@ def meshlet_cull_shader() -> List[UInt32]:
     s.return_if(s.logical_or(too_coarse, too_fine))
 
     # 1. Backface normal-cone cull
-    s.begin_if(s.logical_and(s.ine(enable_cone, s.uint(0)), s.flt(cone_sin, s.float(1.5))))
+    s.begin_if(s.logical_and(s.logical_and(s.logical_not(ortho), s.ine(enable_cone, s.uint(0))), s.flt(cone_sin, s.float(1.5))))
     var waxis_raw = emit_mat4_mul_dir(s, b_instances, inst_base, lax, lay, laz)
     var waxis = emit_vec3_normalize(s, waxis_raw[0], waxis_raw[1], waxis_raw[2])
     var cdot = emit_vec3_dot(s, rx, ry, rz, waxis[0], waxis[1], waxis[2])
@@ -374,13 +376,13 @@ def meshlet_cull_shader() -> List[UInt32]:
     var vy = s.fabs(emit_vec3_dot(s, rx, ry, rz, up_x, up_y, up_z))
     var sec_x = s.fsqrt(s.fma(tan_x, tan_x, s.float(1.0)))
     var sec_y = s.fsqrt(s.fma(tan_y, tan_y, s.float(1.0)))
-    var vz_pos = s.nmax(s.float(0.0), vz)
+    var vz_pos = s.select_f(ortho, s.float(1.0), s.nmax(s.float(0.0), vz))
     s.return_if(s.fgt(s.fsub(vx, s.fmul(wrad, sec_x)), s.fmul(vz_pos, tan_x)))
     s.return_if(s.fgt(s.fsub(vy, s.fmul(wrad, sec_y)), s.fmul(vz_pos, tan_y)))
     s.end_if()
 
     # 3. Reverse-Z 5-Tap Depth Occlusion Test (Phase 1 vs prev depth, Phase 2 vs fresh depth)
-    s.begin_if(s.logical_and(s.ine(enable_hiz, s.uint(0)), s.fgt(s.fsub(vz, wrad), near_z)))
+    s.begin_if(s.logical_and(s.logical_and(s.logical_not(ortho), s.ine(enable_hiz, s.uint(0))), s.fgt(s.fsub(vz, wrad), near_z)))
     var prev_wc = emit_mat4_mul_point(s, b_instances, s.iadd(inst_base, s.uint(16)), lcx, lcy, lcz)
     var clip_mat_offset = s.select_u(is_p1, s.uint(16), s.uint(0))
     var target_pt_x = s.select_f(is_p1, prev_wc[0], wc[0])
@@ -469,9 +471,20 @@ def visbuffer_vertex_shader() -> List[UInt32]:
 
     var real_vtx = s.vertex_index()
     var draw_slot = s.instance_index()
+    # Direct hardware instancing indexes the same physical instance SSBO used
+    # by lighting and RT. Indirect meshlet draws use their compact draw-pair table.
+    var inst_var = s.uvar(draw_slot)
+    var ml_var = s.uvar(s.uint(0))
+    var direct_meshlet = s.push_word(3)
+    s.begin_if(s.ine(direct_meshlet, s.uint(0)))
+    s.store(ml_var, s.isub(direct_meshlet, s.uint(1)))
+    s.begin_else()
     var dp_off = s.imul(draw_slot, s.uint(2))
-    var inst_id = s.load_word(b_draw_pairs, dp_off)
-    var ml_id = s.load_word(b_draw_pairs, s.iadd(dp_off, s.uint(1)))
+    s.store(inst_var, s.load_word(b_draw_pairs, dp_off))
+    s.store(ml_var, s.load_word(b_draw_pairs, s.iadd(dp_off, s.uint(1))))
+    s.end_if()
+    var inst_id = s.load_u(inst_var)
+    var ml_id = s.load_u(ml_var)
 
     var ml_base = s.imul(ml_id, s.uint(12))
     var ml_mat = s.load_word(b_meshlets, s.iadd(ml_base, s.uint(11)))
@@ -656,6 +669,62 @@ def visbuffer_alphamask_fragment_shader() -> List[UInt32]:
     return s.finish()
 
 
+# Global SSBO words between the glass count and its aligned table.
+comptime AAA_ORTHO_HEIGHT_WORD: Int = 259
+comptime AAA_BACKGROUND_WORD: Int = 260
+comptime AAA_CAMERA_FAR_WORD: Int = 263
+
+
+def emit_background_color(
+    mut s: AaaSpirvModule,
+    globals: UInt32,
+    sky: Tuple[UInt32, UInt32, UInt32],
+) -> Tuple[UInt32, UInt32, UInt32]:
+    """A zero word selects the sky. A solid background stores red as -(1 + red)."""
+    var red = s.load_float(globals, s.uint(UInt32(AAA_BACKGROUND_WORD)))
+    var solid = s.flt(red, s.float(0.0))
+    return (
+        s.select_f(solid, s.fsub(s.fneg(red), s.float(1.0)), sky[0]),
+        s.select_f(solid, s.load_float(globals, s.uint(UInt32(AAA_BACKGROUND_WORD + 1))), sky[1]),
+        s.select_f(solid, s.load_float(globals, s.uint(UInt32(AAA_BACKGROUND_WORD + 2))), sky[2]),
+    )
+
+
+def emit_projection_scale(mut s: AaaSpirvModule, globals: UInt32, depth: UInt32) -> UInt32:
+    """XY extent grows with depth only for perspective cameras."""
+    var ortho = s.fgt(s.load_float(globals, s.uint(UInt32(AAA_ORTHO_HEIGHT_WORD))), s.float(0.0))
+    return s.select_f(ortho, s.float(1.0), depth)
+
+
+@fieldwise_init
+struct ShaderCameraRay(Copyable, ImplicitlyCopyable):
+    var origin: Tuple[UInt32, UInt32, UInt32]
+    var direction: Tuple[UInt32, UInt32, UInt32]
+
+
+def emit_camera_ray(
+    mut s: AaaSpirvModule, globals: UInt32, ndc_x: UInt32, ndc_y: UInt32
+) -> ShaderCameraRay:
+    """Globals 39/43 hold tangent half-angles in perspective, world half-extents in ortho."""
+    var ortho = s.fgt(s.load_float(globals, s.uint(UInt32(AAA_ORTHO_HEIGHT_WORD))), s.float(0.0))
+    var x = s.fmul(ndc_x, s.load_float(globals, s.uint(39)))
+    var y = s.fmul(ndc_y, s.load_float(globals, s.uint(43)))
+    var origin = Array[UInt32, 3](fill=0)
+    var direction = Array[UInt32, 3](fill=0)
+    for axis in range(3):
+        var eye = s.load_float(globals, s.uint(UInt32(32 + axis)))
+        var forward = s.load_float(globals, s.uint(UInt32(36 + axis)))
+        var right = s.load_float(globals, s.uint(UInt32(40 + axis)))
+        var up = s.load_float(globals, s.uint(UInt32(44 + axis)))
+        var offset = s.fma(right, x, s.fmul(up, y))
+        origin[axis] = s.select_f(ortho, s.fadd(eye, offset), eye)
+        direction[axis] = s.select_f(ortho, forward, s.fma(right, x, s.fma(up, y, forward)))
+    return ShaderCameraRay(
+        (origin[0], origin[1], origin[2]),
+        emit_vec3_normalize(s, direction[0], direction[1], direction[2]),
+    )
+
+
 def emit_ray_barycentrics(
     mut s: AaaSpirvModule,
     ox: UInt32,
@@ -679,6 +748,8 @@ def emit_ray_barycentrics(
     p2x: UInt32,
     p2y: UInt32,
     p2z: UInt32,
+    origin_dx: Tuple[UInt32, UInt32, UInt32] = (0, 0, 0),
+    origin_dy: Tuple[UInt32, UInt32, UInt32] = (0, 0, 0),
 ) -> Tuple[UInt32, UInt32, UInt32, UInt32, UInt32, UInt32]:
     """Analytic 3-Ray Möller-Trumbore Differential Solver!
     Returns `(b1, b2, b1_dx, b2_dx, b1_dy, b2_dy)` for exact perspective-correct
@@ -716,8 +787,12 @@ def emit_ray_barycentrics(
         s.nmin(det_x, s.float(-1e-12)),
     )
     var inv_det_x = s.fdiv(s.float(1.0), safe_det_x)
-    var b1_dx = s.fmul(emit_vec3_dot(s, tx, ty, tz, pvec_x[0], pvec_x[1], pvec_x[2]), inv_det_x)
-    var b2_dx = s.fmul(emit_vec3_dot(s, dx_rx, dx_ry, dx_rz, qvec[0], qvec[1], qvec[2]), inv_det_x)
+    var t_x = (tx, ty, tz)
+    if origin_dx[0] != 0:
+        t_x = (s.fsub(origin_dx[0], p0x), s.fsub(origin_dx[1], p0y), s.fsub(origin_dx[2], p0z))
+    var q_x = emit_vec3_cross(s, t_x[0], t_x[1], t_x[2], e1x, e1y, e1z)
+    var b1_dx = s.fmul(emit_vec3_dot(s, t_x[0], t_x[1], t_x[2], pvec_x[0], pvec_x[1], pvec_x[2]), inv_det_x)
+    var b2_dx = s.fmul(emit_vec3_dot(s, dx_rx, dx_ry, dx_rz, q_x[0], q_x[1], q_x[2]), inv_det_x)
 
     # Neighbor `+Y` ray `D_dy`
     var pvec_y = emit_vec3_cross(s, dy_rx, dy_ry, dy_rz, e2x, e2y, e2z)
@@ -728,8 +803,12 @@ def emit_ray_barycentrics(
         s.nmin(det_y, s.float(-1e-12)),
     )
     var inv_det_y = s.fdiv(s.float(1.0), safe_det_y)
-    var b1_dy = s.fmul(emit_vec3_dot(s, tx, ty, tz, pvec_y[0], pvec_y[1], pvec_y[2]), inv_det_y)
-    var b2_dy = s.fmul(emit_vec3_dot(s, dy_rx, dy_ry, dy_rz, qvec[0], qvec[1], qvec[2]), inv_det_y)
+    var t_y = (tx, ty, tz)
+    if origin_dy[0] != 0:
+        t_y = (s.fsub(origin_dy[0], p0x), s.fsub(origin_dy[1], p0y), s.fsub(origin_dy[2], p0z))
+    var q_y = emit_vec3_cross(s, t_y[0], t_y[1], t_y[2], e1x, e1y, e1z)
+    var b1_dy = s.fmul(emit_vec3_dot(s, t_y[0], t_y[1], t_y[2], pvec_y[0], pvec_y[1], pvec_y[2]), inv_det_y)
+    var b2_dy = s.fmul(emit_vec3_dot(s, dy_rx, dy_ry, dy_rz, q_y[0], q_y[1], q_y[2]), inv_det_y)
 
     return (b1, b2, b1_dx, b2_dx, b1_dy, b2_dy)
 

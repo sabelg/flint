@@ -1,0 +1,355 @@
+<style>
+:root{--bg:#172020;--panel:#1d2625;--line:#384140;--muted:#acb7af;--ink:#f2f3e7;--accent:#e1ec75;--side:272px;--head:78px;color-scheme:dark}
+*{box-sizing:border-box}body{background:var(--bg);color:var(--ink);font-family:"Barlow","Arial",sans-serif}body>h1,body>footer{display:none}body>canvas{position:absolute;left:var(--side);top:var(--head);width:calc(100% - var(--side));height:calc(100% - var(--head));touch-action:none}#error:not(:empty){z-index:20;background:#402c27;padding:12px}
+#lab header{position:absolute;inset:0 0 auto;height:var(--head);border-bottom:1px solid var(--line);background:#192220;display:flex;align-items:center;justify-content:space-between;padding:0 27px}
+#lab h2,#lab h3,#lab p{margin:0}#lab h2{font-family:"Barlow Condensed","Arial Narrow",system-ui,sans-serif;letter-spacing:-.045em;font-size:33px;line-height:1;font-weight:660}#lab h2 span{font-weight:380;opacity:.58}
+#lab .make,.meta,.section-label,.stat small,.part-system{font:10px/1.25 "IBM Plex Mono",monospace;text-transform:uppercase;letter-spacing:.12em;color:var(--muted)}
+.make{display:block;margin-bottom:5px}.meta{display:flex;align-items:center;gap:12px}.meta b{display:grid;place-items:center;width:28px;height:28px;border:1px solid var(--accent);color:var(--accent);font:italic bold 20px Georgia}
+#lab button,#lab select,#lab input{font:inherit;color:inherit}#lab button,#lab select,#lab input[type=search]{background:#26302d;border:1px solid var(--line);border-radius:5px;padding:8px 10px;font-size:13px}#lab button{cursor:pointer}#lab button:hover,#lab button:focus-visible,#lab select:focus-visible,#lab input:focus-visible{border-color:var(--accent);outline-offset:2px}#lab button[aria-pressed=true],#lab button.on{color:var(--accent);border-color:#687340;background:#323b28}#lab button:disabled{opacity:.45;cursor:default}
+#lab aside{position:absolute;top:var(--head);bottom:0;left:0;width:var(--side);background:var(--panel);border-right:1px solid var(--line);display:flex;flex-direction:column;padding:16px 14px 12px;gap:15px}
+.tabs{display:grid;grid-template-columns:1fr 1fr;gap:4px}.tabs button{font-weight:650!important}#lab [hidden]{display:none!important}.pane{display:flex;flex-direction:column;gap:11px;min-height:0}.catalog{display:flex;flex-direction:column;flex:1;min-height:0}.section-label{display:flex;justify-content:space-between;align-items:center}#path{background:transparent!important;border:0!important;text-align:left;padding:1px 0!important;color:var(--muted)!important;font-size:12px!important}
+#find{width:100%}.rows{overflow:auto;scrollbar-width:thin;scrollbar-color:#53605a transparent;min-height:30px}.rows button{display:flex;align-items:center;justify-content:space-between;width:100%;text-align:left;gap:8px;background:transparent!important;border:0!important;border-bottom:1px solid #ffffff12!important;border-radius:0!important;padding:10px 3px!important;line-height:1.25!important}.rows button:hover,.rows button:focus-visible,.rows button.on{background:#2b3630!important}.rows small{color:var(--muted);font:10px monospace}.empty,.note{font-size:12px;line-height:1.45;color:var(--muted)}.railfoot{margin-top:auto;display:flex;gap:6px;flex-wrap:wrap}
+#drivepane{overflow:auto}.pair{display:grid;grid-template-columns:1fr 1fr;gap:8px}.field{display:flex;flex-direction:column;gap:5px;font-size:12px;color:var(--muted)}.field span{display:flex;justify-content:space-between}.field output{color:var(--ink);font-variant-numeric:tabular-nums}#lab input[type=range]{width:100%;accent-color:var(--accent);margin:4px 0 8px}#lab #ignition{background:var(--accent);color:#1a2412;font-weight:bold}#lab select{width:100%}.line{height:1px;background:var(--line)}
+.toolbar{position:absolute;right:16px;top:calc(var(--head) + 15px);display:flex;gap:4px;align-items:center;padding:4px;background:#1b2422ed;border:1px solid var(--line);border-radius:7px}.toolbar button{border:0!important;background:transparent!important;font-size:12px!important}.toolbar button.on{background:#35412c!important}.toolbar select{width:auto!important;background:transparent!important;border:0!important;font-size:12px!important}
+#partcard{position:absolute;left:calc(var(--side) + 18px);bottom:22px;max-width:min(420px,55vw);padding:13px 15px;background:#17211eef;border:1px solid var(--line);border-radius:7px}.part-system{color:var(--accent)}#partcard h3{font-size:19px;margin:4px 0 9px}.actions{display:flex;flex-wrap:wrap;gap:5px}.actions button{font-size:12px!important}
+#stats{position:absolute;bottom:19px;right:17px;display:flex;gap:0;background:#1a2220e8;border:1px solid var(--line);border-radius:6px;padding:10px 0}.stat{padding:0 16px;border-left:1px solid var(--line)}.stat:first-child{border:0}.stat strong{display:block;font-size:21px;font-weight:500;font-variant-numeric:tabular-nums}.stat small{font-size:9px}.mobile-toggle{display:none}
+@media(min-width:721px) and (max-width:990px){:root{--side:229px}#partcard{bottom:91px}.toolbar{right:8px}}
+@media(max-width:720px){:root{--side:0px;--head:66px}#lab header{padding:0 13px}#lab h2{font-size:27px}.meta{display:none}.mobile-toggle{display:block}#lab aside{display:none;width:100%;height:min(50dvh,430px);top:auto;bottom:0;z-index:5;border:1px solid var(--line);border-radius:13px 13px 0 0;padding:10px 14px 13px;box-shadow:0 -8px 30px #0004;gap:9px}#lab aside.open{display:flex}#lab aside.open ~ #partcard{bottom:calc(min(50dvh,430px) + 8px)}body>canvas{height:calc(100% - var(--head) - 40px)}.toolbar{top:calc(var(--head) + 9px);right:8px;left:8px;justify-content:center}.toolbar button,.toolbar select{padding:7px!important}#stats{left:9px;right:9px;bottom:max(10px,env(safe-area-inset-bottom));justify-content:space-around;padding:8px 0}.stat{flex:1;text-align:center}.stat strong{font-size:18px}#partcard{left:9px;right:9px;bottom:79px;max-width:none;padding:9px 12px}#partcard h3{font-size:16px}.rows button{padding:9px 3px!important}.railfoot{margin-top:0}#drivepane{padding-bottom:4px}}
+.tabs{grid-template-columns:auto 1fr auto}.tabs button{padding:8px 6px!important}
+#shopPane{overflow:auto;scrollbar-width:thin}.code-entry{display:flex;gap:5px}.code-entry input{min-width:0;width:100%;text-transform:uppercase}
+.code-entry button{white-space:nowrap}.examples{display:flex;gap:4px;flex-wrap:wrap}.examples button{font:11px monospace!important;padding:5px!important}
+#caseDetails{display:grid;gap:10px}#caseTitle{font-size:16px}#caseLookup{display:grid;gap:7px}
+.bench-data{margin:0;background:#16201c;padding:9px;border-radius:5px}.bench-data div{display:flex;justify-content:space-between;gap:6px;padding:4px 0;font-size:12px}.bench-data dt{color:var(--muted)}.bench-data dd{margin:0;font-variant-numeric:tabular-nums}
+#components{display:flex;gap:4px;flex-wrap:wrap}#components button{font-size:12px;padding:6px}
+#shopPane details{font-size:12px;line-height:1.5}#shopPane summary{cursor:pointer;color:var(--ink)}#shopPane a{color:var(--accent)}
+#shopTab[data-fault=true]::after{content:"";display:inline-block;margin-left:4px;width:6px;height:6px;background:#ffc16a;border-radius:50%}
+@media(max-width:720px){body:has(#inspector.open)>canvas{top:calc(var(--head) + 44px);height:calc(100dvh - var(--head) - 44px - min(50dvh,430px))}}
+@media(max-width:440px){.toolbar{gap:2px}.toolbar button,.toolbar select{font-size:12px!important;padding:7px 4px!important}.toolbar select{min-width:0;max-width:72px}}
+</style>
+<div id="lab">
+<header><div><small class="make">Toyota · 2005</small><h2>Hilux <span>Double Cab</span></h2></div><div class="meta"><b>F</b>Flint Vehicle Lab</div><button class="mobile-toggle" id="drawer" aria-controls="inspector" aria-expanded="false">Parts &amp; controls</button></header>
+<aside id="inspector">
+<nav class="tabs" aria-label="Workspace"><button id="partsTab" aria-pressed="true">Parts</button><button id="driveTab" aria-pressed="false">Rolling road</button><button id="shopTab" aria-pressed="false">Diagnostics</button></nav>
+<section id="partspane" class="pane catalog"><div class="section-label">Parts catalogue <span id="count"></span></div>
+<input type="search" id="find" aria-label="Search all modelled parts" placeholder="Find a part…">
+<button id="path" hidden></button><div class="rows" id="rows"></div>
+<button id="restore" hidden>Restore hidden parts</button></section>
+<section id="drivepane" class="pane" hidden><div class="section-label">Road-load simulation</div>
+<p class="note" id="roadFault" hidden></p>
+<button id="ignition" aria-pressed="false">Start diesel</button>
+<div class="pair"><label class="field">Gear<select id="gear"><option value="-1">Reverse</option><option value="0">Neutral</option><option selected value="1">1st</option><option value="2">2nd</option><option value="3">3rd</option><option value="4">4th</option><option value="5">5th</option></select></label>
+<label class="field">Transfer<select id="transfer"><option value="0">H2 · rear</option><option value="1">H4 · 4WD</option><option value="2">L4 · low</option></select></label></div>
+<label class="field"><span>Throttle <output id="thro">0%</output></span><input id="throttle" type="range" min="0" max="100" value="0"></label>
+<label class="field"><span>Brake <output id="brko">0%</output></span><input id="brake" type="range" min="0" max="100" value="0"></label>
+<label class="field"><span>Steering <output id="stro">0°</output></span><input id="steer" type="range" min="-30" max="30" value="0"></label>
+<label class="field"><span>Payload <output id="loado">0 kg</output></span><input id="load" type="range" min="0" max="1085" step="5" value="0"></label>
+<div class="pair"><label class="field">Surface<select id="surface"><option value="0">Paved</option><option value="1">Loose</option></select></label><label class="field">Playback<select id="rate"><option value="1">Real time</option><option value=".025">1/40 speed</option></select></label></div>
+<p class="note">Five-speed manual with simulated clutch assist. Speed and distance are calculated on a level rolling road.</p></section>
+<section id="shopPane" class="pane" hidden>
+<form id="caseLookup"><label for="dtc" class="section-label">Diagnostic trouble code</label><div class="code-entry"><input type="search" id="dtc" placeholder="e.g. P0118" spellcheck="false" autocomplete="off" autocapitalize="characters"><button>Look up</button></div></form>
+<div class="examples" aria-label="Supported codes"></div>
+<p id="caseMessage" role="status" class="note">Enter a scanner code or select one above.</p>
+<div id="caseDetails" hidden>
+<h3 id="caseTitle"></h3>
+<p id="meaning" class="note"></p>
+<div class="section-label">Inspect this circuit</div><div id="components"></div>
+<label class="field">Simulated cause<select id="cause"></select></label>
+<dl class="bench-data" aria-label="Simulated warm-idle circuit readings"><div><dt>Test condition</dt><dd>Warm idle</dd></div><div><dt id="signalLabel"></dt><dd id="signal"></dd></div><div><dt>Circuit baseline</dt><dd id="baseline"></dd></div></dl>
+<button id="substitute" aria-pressed="false">Try a known-good sensor</button>
+<p id="observation" class="note" role="status"></p>
+<details><summary>Checks for the vehicle</summary><p id="shopChecks" class="note"></p><p class="note">Confirm the procedure for the truck’s VIN and market. Reference: Toyota 2KD-FTV, Argentina edition. <a id="manual" target="_blank" rel="noopener">Open circuit manual</a></p></details>
+</div></section>
+<div class="railfoot"><button id="panels" aria-pressed="false">Open panels</button><button id="home">Reset view</button></div>
+</aside>
+<div class="toolbar" aria-label="Display controls"><button data-mode="solid" class="on" aria-pressed="true">Assembled</button><button data-mode="bay" aria-pressed="false">Engine bay</button><button data-mode="cut" aria-pressed="false">Cutaway</button><button data-mode="explode" aria-pressed="false">Exploded</button><select id="view" aria-label="Camera view"><option value="hero">Front ¾</option><option value="rear">Rear ¾</option><option value="side">Side</option><option value="top">Top</option><option value="below">Underbody</option></select></div>
+<div id="partcard" hidden><small class="part-system" id="partfamily"></small><h3 id="partname"></h3><div class="actions"><button id="isolate">Isolate</button><button id="locate">Locate in truck</button><button id="hidepart">Hide</button><button id="clear">Clear</button></div></div>
+<div id="stats" aria-label="Simulated telemetry"><div class="stat"><small>Speed · km/h</small><strong id="speed">0.0</strong></div><div class="stat"><small>Diesel · rpm</small><strong id="rpm">0</strong></div><div class="stat"><small>Travel · m</small><strong id="travel">0.0</strong></div></div>
+</div>
+<script>
+window.flintPresentation = {
+  inspectParts:true, studioLighting:true, retainFrame:true,
+  antialias:!matchMedia("(pointer:coarse)").matches,
+  maxPixelRatio:matchMedia("(pointer:coarse)").matches ? 1.25 : 2,
+  mount({canvas,inspection,control,read,resume,setView}) {
+    const el=id=>document.getElementById(id);
+    const parts=inspection.parts.filter(p=>p.names[0]!=="Workshop");
+    const systems=new Map(), byHandle=new Map();
+    for (const p of parts) {
+      p.name=p.names.at(-1); p.system=p.names[0];
+      if(!systems.has(p.system)) systems.set(p.system,[]);
+      systems.get(p.system).push(p); byHandle.set(p.handle,p);
+    }
+    const shell=new Set(["Bodywork","Cabin","Glazing","Cargo bed","Lighting"]);
+    const homeCenter=[0,.87,-.18];
+    const cams={hero:[-4.8,2.13,5.5],rear:[4.8,2.13,-5.5],side:[-7,.85,0],top:[0,7,.08],below:[.6,-6.6,.18]};
+    const hidden=new Set(), matrices=new Map();
+    let system="",selected=null,solo=false,located=false,mode="solid",panels=false,showFloor=true;
+    let running=false,needsFrame=true,wheel=0,steerL=0,steerR=0,openAmount=0,spread=0;
+    let last=null,telemetry=0,cam="hero",framed=null,trackedSpeed=0,trackedRpm=0,gesture=null;
+    const reduced=matchMedia("(prefers-reduced-motion: reduce)");
+    const offset={Bodywork:[0,1.6,0],Glazing:[0,2.25,-.08],Cabin:[0,.88,-.15],"Cargo bed":[0,1.12,-1.4],
+      Lighting:[0,.65,.8],Frame:[0,0,0],Wheels:[0,0,0],Suspension:[0,.23,0],Brakes:[0,.05,0],
+      Driveline:[0,.30,.18],Steering:[-.45,.46,.30],Engine:[0,1.38,1.32],Cooling:[0,.60,1.85],
+      Fuel:[.80,.32,-.75],Electrical:[-.85,1.14,.16],Climate:[.9,1.1,.48],Exhaust:[.95,.19,0]};
+    function state(button,active){button.classList.toggle("on",active);button.setAttribute("aria-pressed",String(active))}
+    function openDrawer(on){el("inspector").classList.toggle("open",on);el("drawer").setAttribute("aria-expanded",String(on))}
+    el("drawer").onclick=()=>openDrawer(!el("inspector").classList.contains("open"));
+    let workspace="parts", currentCode="", circuitParts=new Set(), candidate=null;
+    function tab(next){
+      workspace=next;
+      for(const [name,pane] of [["parts","partspane"],["drive","drivepane"],["shop","shopPane"]]){
+        el(pane).hidden=name!==next;state(el(name+"Tab"),name===next);
+      }
+      if(next==="shop"&&currentCode)selectSystem("");
+      needsFrame=true;
+    }
+    for(const name of ["parts","drive","shop"])el(name+"Tab").onclick=()=>tab(name);
+    function pose(center,distance){
+      const dir=mode==="bay"&&cam==="hero"?[-.36,1.55,1.05]:cams[cam], norm=Math.hypot(...dir);
+      const aspect=canvas.clientWidth/Math.max(1,canvas.clientHeight);
+      const length=distance*Math.max(1,1.29/aspect);
+      // Stay outside the selected part's bounds, even on a fast pinch.
+      const radius=framed?Math.hypot(...framed.extent):(mode==="explode"?4.5:mode==="bay"?1.05:3.1);
+      setView(center.map((x,i)=>x+dir[i]*length/norm),center,
+        {minDistance:radius+.02,maxDistance:length*3});needsFrame=true;
+    }
+    function frameItem(p){
+      framed=p;
+      if(p) pose(p.center,Math.max(.22,Math.hypot(...p.extent)*3.8));
+      else if(mode==="bay")pose([0,1.02,1.48],2.45);
+      else pose(mode==="explode"?[0,1.55,-.15]:homeCenter,mode==="explode"?11.1:7.6);
+    }
+    function systemFrame(family){
+      if(!family)return frameItem(null);
+      const lo=[Infinity,Infinity,Infinity],hi=[-Infinity,-Infinity,-Infinity];
+      for(const p of systems.get(family))for(let i=0;i<3;i++){
+        lo[i]=Math.min(lo[i],p.center[i]-p.extent[i]);hi[i]=Math.max(hi[i],p.center[i]+p.extent[i]);
+      }
+      frameItem({center:lo.map((x,i)=>(x+hi[i])/2),extent:lo.map((x,i)=>(hi[i]-x)/2)});
+    }
+    const observer=new ResizeObserver(()=>frameItem(framed));observer.observe(canvas);
+    function setMode(next){
+      mode=next;needsFrame=true;
+      document.querySelectorAll("[data-mode]").forEach(b=>state(b,b.dataset.mode===next));
+    }
+    function showCard(){
+      el("partcard").hidden=!selected;
+      if(!selected)return;
+      el("partfamily").textContent=selected.names.slice(0,-1).join(" / ");
+      el("partname").textContent=selected.name;
+      state(el("isolate"),solo);state(el("locate"),located);
+    }
+    function drawRows(){
+      const query=el("find").value.trim().toLowerCase();
+      const groups=!system&&!query;
+      const rows=groups?[...systems.keys()].sort().map(name=>({name,n:systems.get(name).length})):
+        (query?parts:systems.get(system)||[]).filter(p=>!query||p.names.join(" ").toLowerCase().includes(query)).slice().sort((a,b)=>a.name.localeCompare(b.name,undefined,{numeric:true}));
+      el("count").textContent=(groups?parts.length:rows.length)+" parts";
+      el("path").hidden=!(system||query);
+      el("path").textContent=query?"‹ All systems · search results":"‹ All systems / "+system;
+      el("rows").replaceChildren();
+      const frag=document.createDocumentFragment();
+      for(const row of rows){
+        const b=document.createElement("button"),label=document.createElement("span"),detail=document.createElement("small");
+        label.textContent=row.name; detail.textContent=groups?row.n:(hidden.has(row.handle)?"hidden":"");
+        b.append(label,detail);if(!groups)b.dataset.handle=row.handle;
+        b.classList.toggle("on",!groups&&selected===row);
+        b.onclick=()=>groups?selectSystem(row.name):choose(row,true);
+        frag.append(b);
+      }
+      if(!rows.length){const p=document.createElement("p");p.className="empty";p.textContent="No matching parts.";frag.append(p)}
+      el("rows").append(frag);
+      el("restore").hidden=!hidden.size;el("restore").textContent="Restore "+hidden.size+" hidden";
+    }
+    function selectSystem(name){
+      system=name;selected=null;solo=false;located=false;el("find").value="";
+      setMode("solid");spread=0;panels=false;openAmount=0;state(el("panels"),false);
+      systemFrame(name);showCard();drawRows();
+    }
+    function choose(part,isolate){
+      selected=part;hidden.delete(part.handle);solo=isolate;located=false;
+      if(isolate){setMode("solid");spread=0;frameItem(part)}
+      openDrawer(false);needsFrame=true;drawRows();showCard();
+    }
+    el("path").onclick=()=>selectSystem("");
+    el("find").oninput=()=>drawRows();
+    el("restore").onclick=()=>{hidden.clear();needsFrame=true;drawRows()};
+    el("isolate").onclick=()=>{if(selected)choose(selected,true)};
+    el("locate").onclick=()=>{if(!selected)return;solo=false;located=true;system="";setMode("solid");spread=0;panels=false;openAmount=0;state(el("panels"),false);frameItem(null);drawRows();showCard()};
+    el("hidepart").onclick=()=>{if(!selected)return;hidden.add(selected.handle);selected=null;solo=false;located=false;systemFrame(system);showCard();drawRows()};
+    el("clear").onclick=()=>{selected=null;solo=false;located=false;systemFrame(system);showCard();drawRows()};
+    el("home").onclick=()=>{cam="hero";el("view").value=cam;hidden.clear();selectSystem("");openDrawer(false)};
+    el("panels").onclick=()=>{system="";selected=null;solo=false;located=false;setMode("solid");panels=!panels;state(el("panels"),panels);frameItem(null);drawRows();showCard();openDrawer(false)};
+    document.querySelectorAll("[data-mode]").forEach(b=>b.onclick=()=>{
+      selected=null;solo=false;located=false;system="";el("find").value="";setMode(b.dataset.mode);
+      if(mode==="bay"){cam="hero";el("view").value=cam;tab("parts")}
+      panels=false;state(el("panels"),false);frameItem(null);drawRows();showCard();openDrawer(false);
+    });
+    el("view").onchange=e=>{cam=e.target.value;frameItem(framed)};
+    canvas.addEventListener("pointerdown",e=>{if(!e.isPrimary||e.button!==0){gesture=null;return}gesture={id:e.pointerId,x:e.clientX,y:e.clientY}});
+    canvas.addEventListener("pointermove",e=>{if(gesture?.id===e.pointerId && Math.hypot(e.clientX-gesture.x,e.clientY-gesture.y)>5)gesture=null});
+    canvas.addEventListener("pointercancel",()=>gesture=null);
+    canvas.addEventListener("pointerup",e=>{
+      if(gesture?.id!==e.pointerId)return;gesture=null;
+      const r=canvas.getBoundingClientRect();
+      const hit=byHandle.get(inspection.pickAt((e.clientX-r.left)/r.width,(e.clientY-r.top)/r.height));
+      if(hit)choose(hit,solo);
+    });
+    el("ignition").onclick=()=>{running=!running;control(0,Number(running));resume();needsFrame=true;state(el("ignition"),running);el("ignition").textContent=running?"Stop diesel":"Start diesel"};
+    for(const [id,key,output,suffix,scale] of [
+      ["throttle",1,"thro","%",.01],["brake",2,"brko","%",.01],["steer",4,"stro","°",1],["load",6,"loado"," kg",1]]){
+      el(id).oninput=e=>{const v=Number(e.target.value);control(key,v*scale);el(output).textContent=v+suffix;needsFrame=true};
+    }
+    for(const [id,key] of [["gear",3],["transfer",5],["surface",7],["rate",8]]){
+      el(id).onchange=e=>{control(key,Number(e.target.value));needsFrame=true};
+    }
+    function rotate(m,axis,a,p){
+      if(!a)return;
+      const i=axis==="x"?1:2,j=axis==="x"?2:0,c=Math.cos(a),s=Math.sin(a);
+      for(const k of [0,4,8,12]){
+        const u=m[k+i]-(k===12?p[i]:0),v=m[k+j]-(k===12?p[j]:0);
+        m[k+i]=c*u-s*v+(k===12?p[i]:0);m[k+j]=s*u+c*v+(k===12?p[j]:0);
+      }
+    }
+    const toRad=Math.PI/180, tint=new Float32Array([.29,.24,.025]), ghosts=new Float32Array([.52,.06,.085,0]);
+    const zero=[0,0,0];
+    const labelForWheel=/^Wheel [FR][LR]$/;
+    for(const p of parts){
+      const wheelName=p.names.find(n=>labelForWheel.test(n));
+      const hub=/^(Front|Rear) (left|right) (ventilated brake disc|wheel bearing hub|brake drum|brake caliper)/i.exec(p.name);
+      if(wheelName||hub){
+        const tag=wheelName?wheelName.slice(-2):(hub[1][0]+hub[2][0]).toUpperCase();
+        p.hub=[tag[1]==="L"?.77:-.77,.369,tag[0]==="F"?1.5425:-1.5425];
+        p.steer=tag==="FL"?1:tag==="FR"?-1:0;p.spin=!!wheelName||!p.name.toLowerCase().includes("caliper");
+      }
+      const door=p.names.find(n=>/^Door (FL|FR|RL|RR) assembly$/.test(n));
+      if(door){const t=door.split(" ")[1],sign=t[1]==="L"?1:-1;p.hinge=[.847*sign,.92,t[0]==="F"?.952:-.005];p.openAxis="y";p.openAngle=-60*sign}
+      p.bonnet=p.names.includes("Bonnet assembly")||p.name==="Bonnet";
+      if(p.bonnet){p.hinge=[0,1.243,.975];p.openAxis="x";p.openAngle=-67}
+      if(p.names.includes("Tailgate assembly")){p.hinge=[0,.725,-2.72];p.openAxis="x";p.openAngle=-88}
+    }
+    const coolant={
+      sensor:"Engine coolant temperature sensor", signal:"Scan coolant temp.", baseline:"85 °C",
+      manual:"0114", parts:["Engine coolant temperature sensor","Engine wiring loom","Engine control module"],
+      checks:"Save the freeze frame. On a cold-soaked engine compare the scanner’s coolant temperature with ambient temperature. Inspect the connector and use the matching wiring diagram to separate a sensor fault from a loom or ECM input fault."
+    };
+    const rail={
+      sensor:"Fuel rail pressure sensor", signal:"ECM signal input", baseline:"1.55 V",
+      manual:"0070", parts:["Fuel rail pressure sensor","Engine wiring loom","Engine control module","Common fuel rail"],
+      checks:"Save the freeze frame and companion codes. Compare the scan data with the signal, reference and return checks in the VIN-specific electrical procedure. This code alone cannot establish actual fuel pressure."
+    };
+    const cases={
+      P0117:{key:1,circuit:coolant,title:"Coolant temperature · low input",meaning:"Low signal voltage makes a warm engine appear excessively hot to the scanner.",causes:["Shorted sensor element","Signal wire shorted to return"]},
+      P0118:{key:2,circuit:coolant,title:"Coolant temperature · high input",meaning:"An open path lets the signal rise. The scanner can show extreme cold even when the coolant is warm.",causes:["Open sensor element","Open signal wire"]},
+      P0192:{key:3,circuit:rail,title:"Fuel rail pressure · low input",meaning:"The ECM sees a pressure-sensor signal near ground. The rolling road models a power limit while this fault is active.",causes:["Sensor output stuck low","Signal wire shorted to return"]},
+      P0193:{key:4,circuit:rail,title:"Fuel rail pressure · high input",meaning:"The ECM sees a pressure-sensor signal near its reference voltage. The rolling road models a power limit while this fault is active.",causes:["Sensor output stuck high","Signal wire shorted to reference"]}
+    };
+    const byName=new Map(parts.map(p=>[p.name,p]));
+    let substituted=false;
+    function paintBench(){
+      const c=cases[currentCode], cause=Number(el("cause").value);
+      const active=read(10)!==0;
+      el("shopTab").dataset.fault=String(active);
+      el("roadFault").hidden=!active;
+      el("roadFault").textContent=currentCode+" · "+(c.circuit===rail?"Simulated ECU power limit active.":"Simulated coolant signal fault active.");
+      candidate=active?byName.get(cause===1?c.circuit.sensor:"Engine wiring loom"):null;
+      const measured=c.circuit===coolant?read(8)+" °C":read(9).toFixed(2)+" V";
+      el("signal").textContent=measured;el("baseline").textContent=c.circuit.baseline;
+      el("substitute").disabled=!cause;
+      state(el("substitute"),substituted);
+      el("substitute").textContent=substituted?"Refit original simulated sensor":"Try a known-good sensor";
+      let observation="Healthy circuit. Choose a cause to reproduce this code.";
+      if(cause && !substituted)observation="Fault reproduced. Try a known-good sensor and compare the ECM reading.";
+      if(substituted)observation=active?"The reading stays abnormal with the substitute. In this scenario the loom still carries the fault.":"The substitute restores the baseline. In this scenario the original sensor produces the fault.";
+      el("observation").textContent=observation;
+      needsFrame=true;
+    }
+    function loadCase(input){
+      const code=input.trim().toUpperCase();
+      const c=Object.hasOwn(cases,code)?cases[code]:null;
+      currentCode=c?code:"";substituted=false;candidate=null;circuitParts.clear();
+      control(10,0);control(11,0);control(9,c?c.key:0);
+      el("shopTab").dataset.fault="false";el("roadFault").hidden=true;el("caseDetails").hidden=!c;
+      tab("shop");selectSystem("");el("dtc").value=code;
+      el("caseMessage").hidden=!!c;
+      document.querySelectorAll(".examples button").forEach(b=>state(b,b.textContent===code));
+      if(!c){
+        el("caseMessage").textContent=!code?"Enter a scanner code or select one above.":(/^[PCBU][0-3][0-9A-F]{3}$/.test(code)?"No Hilux scenario for this code. Select one of the four supported codes.":"Enter a five-character code such as P0118.");
+        return;
+      }
+      el("caseTitle").textContent=code+" · "+c.title;el("meaning").textContent=c.meaning;
+      el("shopChecks").textContent=c.circuit.checks;el("signalLabel").textContent=c.circuit.signal;
+      el("manual").href="https://toyotamanuals.gitlab.io/hiluxoct2010/rm/dr201e/m_05_"+c.circuit.manual+".pdf";
+      el("cause").replaceChildren(...["Healthy baseline",...c.causes].map((label,i)=>new Option(label,String(i))));
+      el("components").replaceChildren();
+      for(const name of c.circuit.parts){
+        const p=byName.get(name);circuitParts.add(p);
+        const b=document.createElement("button");b.textContent=name;
+        b.onclick=()=>choose(p,true);el("components").append(b);
+      }
+      paintBench();
+    }
+    for(const code of Object.keys(cases)){
+      const b=document.createElement("button");b.textContent=code;b.onclick=()=>loadCase(code);
+      document.querySelector(".examples").append(b);
+    }
+    el("caseLookup").onsubmit=e=>{e.preventDefault();loadCase(el("dtc").value)};
+    el("cause").onchange=()=>{
+      substituted=false;control(11,0);control(10,Number(el("cause").value));
+      selectSystem("");paintBench();
+    };
+    el("substitute").onclick=()=>{substituted=!substituted;control(11,Number(substituted));paintBench()};
+    drawRows();frameItem(null);
+    const query=new URLSearchParams(location.search),queryCode=query.get("code");
+    if(queryCode!==null){loadCase(queryCode);openDrawer(matchMedia("(max-width:720px)").matches)}
+    else if(query.get("view")==="engine")document.querySelector('[data-mode="bay"]').click();
+    const faultTint=new Float32Array([.85,.26,.025]);
+    return {
+      orbitPrimary:true,
+      needsRender(){return needsFrame||running||trackedRpm>0||Math.abs(trackedSpeed)>.001||openAmount!==Number(panels)||spread!==Number(mode==="explode")},
+      update(now,eye){
+        const floorVisible=eye[1]>.02;
+        const shadowChanged=this.needsRender() || showFloor!==floorVisible;
+        showFloor=floorVisible;
+        const dt=last===null?0:Math.min(.25,(now-last)/1000);last=now;
+        const mix=reduced.matches?1:1-Math.exp(-9*dt);
+        function approach(p,t){return Math.abs(p-t)<.002?t:p+(t-p)*mix}
+        openAmount=approach(openAmount,Number(panels));spread=approach(spread,Number(mode==="explode"));
+        wheel=read(3)*toRad;steerL=read(4)*toRad;steerR=read(5)*toRad;
+        trackedSpeed=read(0);trackedRpm=read(1);
+        if(now>=telemetry||needsFrame||(!running&&trackedRpm===0)){
+          el("speed").textContent=trackedSpeed.toFixed(1);el("rpm").textContent=Math.round(trackedRpm).toLocaleString("en-US");
+          el("travel").textContent=read(2).toFixed(1);telemetry=now+90;
+        }
+        needsFrame=false;
+        return {shadowChanged};
+      },
+      draw(draw,handle){
+        const p=byHandle.get(handle);
+        if(!p)return solo||system||!showFloor||located?null:draw;
+        if(hidden.has(handle)||(solo&&p!==selected)||(system&&!solo&&p.system!==system))return null;
+        if(mode==="cut"&&(shell.has(p.system)||p.names.includes("Engine castings")))return null;
+        let result=draw;
+        const opening=mode==="bay"?Number(p.bonnet):openAmount;
+        if((!solo&&spread)||(!solo&&opening&&p.hinge)||p.hub){
+          let m=matrices.get(handle);if(!m){m=new Float32Array(16);matrices.set(handle,m)}m.set(draw.matrix);
+          if(p.hub){if(p.spin)rotate(m,"x",wheel,p.hub);if(p.steer)rotate(m,"y",p.steer>0?steerL:steerR,p.hub)}
+          if(!solo&&opening&&p.hinge)rotate(m,p.openAxis,opening*p.openAngle*toRad,p.hinge);
+          if(!solo&&spread){
+            const d=offset[p.system]||zero, lateral=p.system==="Wheels"?1.04:p.system==="Brakes"?.76:p.system==="Suspension"?.38:0;
+            m[12]+=(d[0]+lateral*Math.sign(p.center[0]))*spread;m[13]+=d[1]*spread;m[14]+=d[2]*spread;
+          }
+          result={...draw,matrix:m};
+        }
+        if(workspace==="shop"&&currentCode&&!solo&&!located&&mode==="solid"&&!selected){
+          if(!circuitParts.has(p))return {...result,surface:ghosts,blend:1};
+          return {...result,emission:p===candidate?faultTint:tint};
+        }
+        if(located&&p!==selected)return {...result,surface:ghosts,blend:1};
+        if(p===selected&&!solo)return {...result,emission:tint};
+        return result;
+      }
+    };
+  }
+};
+</script>

@@ -1,8 +1,10 @@
 """Flint v5 Milestone 3 Test Suite: `flint.procedural.textures`, `TexCanvas`, PBR baking, bindless budget & `mat_*` presets."""
 from std.collections import List
+from std.ffi import external_call
 from std.math import abs, isfinite
 from std.testing import assert_equal, assert_false, assert_true
 from flint.assets.image import decode_png
+from flint.assets.model import NativeMesh
 from flint.core.detmath import infinity, quiet_nan
 from flint.core.math import Vec2, Vec3
 from flint.platform.os import env_flag, read_bytes, remove_file
@@ -411,6 +413,95 @@ def test_all_eight_mat_presets_and_bounds() raises:
     stage.app.shutdown()
 
 
+def test_painted_glass_surface() raises:
+    var map = TexCanvas(48, 16)
+    map.fill_rect(0, 0, 16, 16, 0xFFFF0000)
+    map.fill_rect(32, 0, 16, 16, 0xFF0000FF)
+    var glass = mat_glass(tint=Vec3(1, 1, 1), ior=1.0, thickness=0, opacity=0,
+                          emission=Vec3(2, 3, 2), surface_tex=map)
+    var slot_glass = mat_glass(emission=Vec3(-1, quiet_nan(), 2), surface_tex=17)
+    assert_equal(Int(slot_glass.asset.albedo_slot), 17)
+    assert_equal(slot_glass.asset.emissive.x + slot_glass.asset.emissive.y, Float32(0))
+    var cpu = Stage3D(width=64, height=64, headless=True, tier=0)
+    var id = cpu.register_material(glass)
+    assert_true(id >= 0)
+    var cpu_glow = cpu.app.resources.get_ptr[ScalableRenderer]().value()[].materials[id].emissive
+    assert_true(abs(cpu_glow.x - Float32(2.0 / 3.0)) < 0.001)
+    assert_equal(cpu_glow.y, Float32(0))
+    assert_true(abs(cpu_glow.z - cpu_glow.x) < 0.001)
+    glass.glass_params.ior = 1.2
+    assert_true(cpu.update_material(glass))
+    assert_equal(cpu.app.resources.get_ptr[ScalableRenderer]().value()[].cpu_material_glass[id].ior, Float32(1.2))
+    cpu.app.shutdown()
+
+    glass.glass_params.ior = 1.0
+    var stage = Stage3D(width=192, height=128, headless=True, mood="void_gallery")
+    if env_flag("FLINT_REQUIRE_GPU"):
+        assert_true(stage.uses_vulkan(), "FLINT_REQUIRE_GPU requires painted glass on Vulkan")
+    if stage.uses_vulkan():
+        var registered = stage.register_material(glass)
+        assert_true(registered >= 0)
+        var pane = stage.add(box(3, 2, 0.6), glass)
+        assert_true(pane >= 0)
+        _ = stage.add(box(4, 3, 0.1), mat_emissive(Vec3(0, 1, 0), 0.6), pos=Vec3(0, 0, -0.4))
+        stage.set_camera(Vec3(0, 0, 4), Vec3(), 45)
+        _ = stage.set_bloom(0)
+        var path = "/tmp/flint_painted_glass_" + String(external_call["getpid", Int32]()) + ".png"
+        assert_true(stage.capture_shot(path))
+        var img = decode_png(read_bytes(path))
+        var red = 0
+        var blue = 0
+        var green = 0
+        for y in range(48, 80):
+            for x in range(50, 142):
+                var c = img.pixels[y * img.width + x]
+                var r = Int((c >> 16) & 255)
+                var g = Int((c >> 8) & 255)
+                var b = Int(c & 255)
+                red += Int(r > b + 30 and r > g + 15)
+                blue += Int(b > r + 30 and b > g + 15)
+                green += Int(g > r + 15 and g > b + 15)
+        assert_true(red > 100 and blue > 100, "both painted colors must emit on the same glass mesh")
+        if stage.app.resources.get_ptr[ScalableRenderer]().value()[].gpu_slot[0].vk.has_ray_query:
+            assert_true(green > 100, "the green object must show through unpainted glass")
+        glass.asset.emissive = Vec3()
+        assert_true(stage.update_material(glass))
+        assert_equal(stage.register_material(glass), registered)
+        assert_true(stage.capture_shot(path))
+        var dimmed = decode_png(read_bytes(path))
+        var brighter_before = 0
+        for y in range(48, 80):
+            for x in range(50, 142):
+                var i = y * img.width + x
+                var before = img.pixels[i]
+                var after = dimmed.pixels[i]
+                var red_loss = Int((before >> 16) & 255) - Int((after >> 16) & 255)
+                var blue_loss = Int(before & 255) - Int(after & 255)
+                brighter_before += Int(red_loss > 30 or blue_loss > 30)
+        assert_true(brighter_before > 200, "editing registered glass must dim its existing painted mesh")
+        if stage.app.resources.get_ptr[ScalableRenderer]().value()[].gpu_slot[0].vk.has_ray_query:
+            # A single-sided card floats entirely between the pane's front and back faces.
+            # A ray that incorrectly steps through the card cannot catch its back face.
+            var card = NativeMesh()
+            card.positions.extend([-0.36, -0.3, 0, 0.36, -0.3, 0, 0.36, 0.3, 0, -0.36, 0.3, 0])
+            card.indices.extend([0, 1, 2, 0, 2, 3])
+            _ = stage.add(card, mat_emissive(Vec3(1, 0, 0), 1.2))
+            assert_true(stage.capture_shot(path))
+            var embedded = decode_png(read_bytes(path))
+            var seen = 0
+            for y in range(57, 71):
+                for x in range(88, 104):
+                    var i = y * img.width + x
+                    var c = embedded.pixels[i]
+                    var prev = dimmed.pixels[i]
+                    var r = Int((c >> 16) & 255)
+                    var g = Int((c >> 8) & 255)
+                    seen += Int(r > g + 40 and r > Int((prev >> 16) & 255) + 40)
+            assert_true(seen > 100, "an opaque inclusion must appear ahead of the glass exit and the backing object")
+        _ = remove_file(path)
+    stage.app.shutdown()
+
+
 def test_phase3_showcase_gpu_render_and_visual_diff() raises:
     var stage = Stage3D("Test P3 Showcase", width=320, height=180, mood="overcast_studio", headless=True)
     if env_flag("FLINT_REQUIRE_GPU"):
@@ -605,6 +696,7 @@ def main() raises:
     test_height_to_normal_and_bake_pbr_maps()
     test_bindless_gpu_upload_budget_and_invalidation()
     test_all_eight_mat_presets_and_bounds()
+    test_painted_glass_surface()
     test_phase3_showcase_gpu_render_and_visual_diff()
     test_aba_eviction_reuse_and_cross_stage_material_isolation()
     print("[PASS] test_flint_v5_procedural_textures")

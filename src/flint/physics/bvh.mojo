@@ -226,7 +226,11 @@ struct MeshTriangle(Copyable, ImplicitlyCopyable, Movable):
         return (pt, self.normal)
 
     def ray_intersect(self, orig: Vec3, dir: Vec3, max_t: Float32) -> Tuple[Bool, Float32, Vec3]:
-        """Möller-Trumbore ray-triangle intersection."""
+        var h = self.ray_barycentric(orig, dir, max_t)
+        return (h[0], h[1], self.normal)
+
+    def ray_barycentric(self, orig: Vec3, dir: Vec3, max_t: Float32) -> Tuple[Bool, Float32, Float32, Float32]:
+        """Hit distance and weights of vertices one and two."""
         var e1x = Float64(self.v1.x) - Float64(self.v0.x)
         var e1y = Float64(self.v1.y) - Float64(self.v0.y)
         var e1z = Float64(self.v1.z) - Float64(self.v0.z)
@@ -241,24 +245,24 @@ struct MeshTriangle(Copyable, ImplicitlyCopyable, Movable):
         var pvecz = dx * e2y - dy * e2x
         var det = e1x * pvecx + e1y * pvecy + e1z * pvecz
         if not isfinite(det) or abs(det) < 1.0e-12:
-            return (False, max_t, self.normal)
+            return (False, max_t, 0, 0)
         var inv_det = 1.0 / det
         var tvecx = Float64(orig.x) - Float64(self.v0.x)
         var tvecy = Float64(orig.y) - Float64(self.v0.y)
         var tvecz = Float64(orig.z) - Float64(self.v0.z)
         var u = (tvecx * pvecx + tvecy * pvecy + tvecz * pvecz) * inv_det
         if u < 0.0 or u > 1.0:
-            return (False, max_t, self.normal)
+            return (False, max_t, 0, 0)
         var qvecx = tvecy * e1z - tvecz * e1y
         var qvecy = tvecz * e1x - tvecx * e1z
         var qvecz = tvecx * e1y - tvecy * e1x
         var v = (dx * qvecx + dy * qvecy + dz * qvecz) * inv_det
         if v < 0.0 or (u + v) > 1.0:
-            return (False, max_t, self.normal)
+            return (False, max_t, 0, 0)
         var t64 = (e2x * qvecx + e2y * qvecy + e2z * qvecz) * inv_det
         if isfinite(t64) and t64 >= 0.0 and t64 <= Float64(max_t):
-            return (True, Float32(t64), self.normal)
-        return (False, max_t, self.normal)
+            return (True, Float32(t64), Float32(u), Float32(v))
+        return (False, max_t, 0, 0)
 
 
 @fieldwise_init

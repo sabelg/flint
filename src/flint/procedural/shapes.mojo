@@ -143,6 +143,19 @@ def _sanitize_positions(mut mesh: NativeMesh):
     for i in range(n_pos):
         if not isfinite(mesh.positions[i]):
             mesh.positions[i] = Float32(0.0)
+    var n_nrm_tris = len(mesh.normals) // 3
+    for vi in range(n_nrm_tris):
+        var b = vi * 3
+        var nx = mesh.normals[b]
+        var ny = mesh.normals[b + 1]
+        var nz = mesh.normals[b + 2]
+        if not (isfinite(nx) and isfinite(ny) and isfinite(nz)):
+            mesh.normals[b] = Float32(0.0)
+            mesh.normals[b + 1] = Float32(1.0)
+            mesh.normals[b + 2] = Float32(0.0)
+    for i in range(n_nrm_tris * 3, len(mesh.normals)):
+        if not isfinite(mesh.normals[i]):
+            mesh.normals[i] = Float32(0.0)
     for i in range(len(mesh.texcoords)):
         if not isfinite(mesh.texcoords[i]):
             mesh.texcoords[i] = Float32(0.0)
@@ -260,7 +273,7 @@ def _flat_split_mesh(mesh: NativeMesh) -> NativeMesh:
             out.ao.append(mesh.ao[ci] if has_ao else UInt8(255))
             out.indices.append(base_v + k)
 
-    out.ensure_bounds()
+    _refresh_bounds_safe(out)
     return out^
 
 
@@ -456,7 +469,7 @@ def box(
         var out_b = mb^.finish()
         if not smooth:
             return _flat_split_mesh(out_b)
-        out_b.ensure_bounds()
+        _refresh_bounds_safe(out_b)
         return out_b^
 
     # Unbeveled 24-vertex box
@@ -501,7 +514,7 @@ def box(
     var out = mb^.finish()
     if smooth:
         return recompute_normals(out, Float32(180.0))
-    out.ensure_bounds()
+    _refresh_bounds_safe(out)
     return out^
 
 
@@ -538,7 +551,7 @@ def sphere(r: Float32 = 0.5, segs: Int = 24, smooth: Bool = True) -> NativeMesh:
     var out = mb^.finish()
     if not smooth:
         return _flat_split_mesh(out)
-    out.ensure_bounds()
+    _refresh_bounds_safe(out)
     return out^
 
 
@@ -617,7 +630,7 @@ def icosahedron(r: Float32 = 0.5, detail: Int = 2, smooth: Bool = True) -> Nativ
     var out = mb^.finish()
     if not smooth:
         return _flat_split_mesh(out)
-    out.ensure_bounds()
+    _refresh_bounds_safe(out)
     return out^
 
 
@@ -688,7 +701,7 @@ def cylinder(
     var out = mb^.finish()
     if not smooth:
         return _flat_split_mesh(out)
-    out.ensure_bounds()
+    _refresh_bounds_safe(out)
     return out^
 
 
@@ -739,7 +752,7 @@ def torus(
     var out = mb^.finish()
     if not smooth:
         return _flat_split_mesh(out)
-    out.ensure_bounds()
+    _refresh_bounds_safe(out)
     return out^
 
 
@@ -760,24 +773,34 @@ def torus_knot(
     var s = max(12, min(1024, segs))
     var sd = max(3, min(64, sides))
 
+    var max_abs = max(Float64(major_r), Float64(minor_r))
+    var res_scale = 1.0
+    var eff_major = Float64(major_r)
+    var eff_minor = Float64(minor_r)
+    if max_abs > 1.0e12:
+        res_scale = max_abs
+        var inv_s = 1.0 / res_scale
+        eff_major *= inv_s
+        eff_minor *= inv_s
+
     var path_pts = List[Vec3](capacity=s)
     var pf = Float32(p)
     var qf = Float32(q)
     for i in range(s):
         var t = Float32(i) / Float32(s) * _TAU_F32
-        var r_ring = major_r * (Float32(0.72) + Float32(0.28) * det_cos(qf * t))
+        var r_ring = eff_major * (0.72 + 0.28 * Float64(det_cos(qf * t)))
         path_pts.append(
             Vec3(
-                r_ring * det_cos(pf * t),
-                major_r * Float32(0.32) * det_sin(qf * t),
-                r_ring * det_sin(pf * t),
+                Float32(r_ring * Float64(det_cos(pf * t))),
+                Float32(eff_major * 0.32 * Float64(det_sin(qf * t))),
+                Float32(r_ring * Float64(det_sin(pf * t))),
             )
         )
 
     var prof = List[Vec2](capacity=sd)
     for j in range(sd):
         var a = Float32(j) / Float32(sd) * _TAU_F32
-        prof.append(Vec2(minor_r * det_cos(a), minor_r * det_sin(a)))
+        prof.append(Vec2(Float32(eff_minor * Float64(det_cos(a))), Float32(eff_minor * Float64(det_sin(a)))))
 
     var out = sweep_profile_rmf(
         path_pts,
@@ -786,9 +809,14 @@ def torus_knot(
         closed_profile=True,
         cap_ends=False,
     )
+    if res_scale > 1.0:
+        for pi in range(len(out.positions)):
+            var v = Float64(out.positions[pi]) * res_scale
+            out.positions[pi] = Float32(max(-3.4e38, min(3.4e38, v)))
+    _sanitize_positions(out)
     if not smooth:
         return _flat_split_mesh(out)
-    out.ensure_bounds()
+    _refresh_bounds_safe(out)
     return out^
 
 
@@ -803,9 +831,11 @@ def capsule(
         return NativeMesh()
     var s = max(3, min(256, segs))
     var hemi = max(2, s // 3)
-    var half_h = h * Float32(0.5)
+    var half_h_64 = Float64(h) * 0.5
+    var r_64 = Float64(r)
     var rings = List[Tuple[Float32, Float32, Float32, Float32]]()  # (y, rad, ny, v)
-    var total_h = h + Float32(2.0) * r
+    var total_h_64 = Float64(h) + 2.0 * r_64
+    var inv_total_h = 1.0 / max(1.0e-12, total_h_64)
 
     # Top hemisphere: phi_lat from PI/2 (pole) down to 0 (equator)
     for i in range(hemi + 1):
@@ -813,8 +843,9 @@ def capsule(
         var lat = (Float32(1.0) - frac) * (PI * Float32(0.5))
         var cl = det_cos(lat)
         var sl = det_sin(lat)
-        var y = half_h + r * sl
-        var v = (half_h + r - y) / total_h
+        var y_64 = half_h_64 + r_64 * Float64(sl)
+        var y = Float32(max(-3.4e38, min(3.4e38, y_64)))
+        var v = Float32((half_h_64 + r_64 - y_64) * inv_total_h)
         rings.append((y, r * cl, sl, v))
 
     # Bottom hemisphere: lat from 0 down to -PI/2
@@ -823,8 +854,9 @@ def capsule(
         var lat = -frac * (PI * Float32(0.5))
         var cl = det_cos(lat)
         var sl = det_sin(lat)
-        var y = -half_h + r * sl
-        var v = (half_h + r - y) / total_h
+        var y_64 = -half_h_64 + r_64 * Float64(sl)
+        var y = Float32(max(-3.4e38, min(3.4e38, y_64)))
+        var v = Float32((half_h_64 + r_64 - y_64) * inv_total_h)
         rings.append((y, r * cl, sl, v))
 
     var mb = MeshBuilder()
@@ -858,7 +890,7 @@ def capsule(
     var out = mb^.finish()
     if not smooth:
         return _flat_split_mesh(out)
-    out.ensure_bounds()
+    _refresh_bounds_safe(out)
     return out^
 
 
@@ -887,7 +919,7 @@ def disc(r: Float32 = 0.5, segs: Int = 24, smooth: Bool = True) -> NativeMesh:
     var out = mb^.finish()
     if not smooth:
         return _flat_split_mesh(out)
-    out.ensure_bounds()
+    _refresh_bounds_safe(out)
     return out^
 
 
@@ -922,7 +954,7 @@ def grid(
     var out = mb^.finish()
     if not smooth:
         return _flat_split_mesh(out)
-    out.ensure_bounds()
+    _refresh_bounds_safe(out)
     return out^
 
 
@@ -940,44 +972,56 @@ def lathe(
     var m = len(profile_2d)
     if m < 2 or segs < 3:
         return NativeMesh()
+    var has_pos_radius = False
     for i in range(m):
         if not _is_finite_v2(profile_2d[i]):
             return NativeMesh()
+        if profile_2d[i].x > Float32(1e-5):
+            has_pos_radius = True
+    if not has_pos_radius:
+        return NativeMesh()
     var s = min(256, segs)
 
-    # Compute arc-length V and outward 2D normals (nr, ny)
-    var arc_v = List[Float32](capacity=m)
-    arc_v.append(Float32(0.0))
-    var total_len = Float32(0.0)
-    var signed_y_sum = Float32(0.0)
+    # Compute arc-length V and outward 2D normals (nr, ny) in Float64 to prevent 1e38 overflow.
+    var arc_v = List[Float64](capacity=m)
+    arc_v.append(0.0)
+    var total_len = 0.0
+    var signed_y_sum = 0.0
     for i in range(m - 1):
-        var r0 = max(Float32(0.0), profile_2d[i].x)
-        var r1 = max(Float32(0.0), profile_2d[i + 1].x)
+        var r0 = max(0.0, Float64(profile_2d[i].x))
+        var r1 = max(0.0, Float64(profile_2d[i + 1].x))
         var dr = r1 - r0
-        var dy = profile_2d[i + 1].y - profile_2d[i].y
+        var dy = Float64(profile_2d[i + 1].y) - Float64(profile_2d[i].y)
         total_len += sqrt(dr * dr + dy * dy)
         arc_v.append(total_len)
         signed_y_sum += (r0 + r1) * dy
-    var inv_len = Float32(1.0) / max(Float32(1e-5), total_len)
-    var n_sign = Float32(1.0) if signed_y_sum >= Float32(0.0) else Float32(-1.0)
+    var inv_len = 1.0 / max(1.0e-12, total_len)
+    var n_sign_64 = 1.0 if signed_y_sum >= 0.0 else -1.0
+    var n_sign = Float32(n_sign_64)
 
     var prof_n = List[Vec2](capacity=m)
     for i in range(m):
-        var acc = Vec2(0.0, 0.0)
+        var acc_x = 0.0
+        var acc_y = 0.0
         if i > 0:
-            var dr = max(Float32(0.0), profile_2d[i].x) - max(Float32(0.0), profile_2d[i - 1].x)
-            var dy = profile_2d[i].y - profile_2d[i - 1].y
+            var dr = max(0.0, Float64(profile_2d[i].x)) - max(0.0, Float64(profile_2d[i - 1].x))
+            var dy = Float64(profile_2d[i].y) - Float64(profile_2d[i - 1].y)
             var l = sqrt(dr * dr + dy * dy)
-            if l > Float32(1e-6):
-                acc = acc + Vec2(dy * n_sign / l, -dr * n_sign / l)
+            if l > 1.0e-12:
+                acc_x += dy * n_sign_64 / l
+                acc_y += -dr * n_sign_64 / l
         if i + 1 < m:
-            var dr = max(Float32(0.0), profile_2d[i + 1].x) - max(Float32(0.0), profile_2d[i].x)
-            var dy = profile_2d[i + 1].y - profile_2d[i].y
+            var dr = max(0.0, Float64(profile_2d[i + 1].x)) - max(0.0, Float64(profile_2d[i].x))
+            var dy = Float64(profile_2d[i + 1].y) - Float64(profile_2d[i].y)
             var l = sqrt(dr * dr + dy * dy)
-            if l > Float32(1e-6):
-                acc = acc + Vec2(dy * n_sign / l, -dr * n_sign / l)
-        var al = acc.length()
-        prof_n.append(acc * (Float32(1.0) / al) if al > Float32(1e-6) else Vec2(1.0, 0.0))
+            if l > 1.0e-12:
+                acc_x += dy * n_sign_64 / l
+                acc_y += -dr * n_sign_64 / l
+        var al = sqrt(acc_x * acc_x + acc_y * acc_y)
+        if al > 1.0e-12:
+            prof_n.append(Vec2(Float32(acc_x / al), Float32(acc_y / al)))
+        else:
+            prof_n.append(Vec2(1.0, 0.0))
 
     var mb = MeshBuilder()
     var stride = s + 1
@@ -985,7 +1029,7 @@ def lathe(
         var r = max(Float32(0.0), profile_2d[i].x)
         var y = profile_2d[i].y
         var n2 = prof_n[i]
-        var tv = arc_v[i] * inv_len
+        var tv = Float32(arc_v[i] * inv_len)
         for j in range(stride):
             var u = Float32(j) / Float32(s)
             var phi = u * _TAU_F32
@@ -1013,9 +1057,11 @@ def lathe(
                 mb.add_quad(i0, i1, i2, i3)
 
     var out = mb^.finish()
+    if len(out.indices) == 0:
+        return NativeMesh()
     if not smooth:
         return _flat_split_mesh(out)
-    out.ensure_bounds()
+    _refresh_bounds_safe(out)
     return out^
 
 
@@ -1064,39 +1110,59 @@ def extrude(
 
     var safe_bevel = bevel if isfinite(bevel) else Float32(0.0)
     if safe_bevel > Float32(1e-5):
-        var min_x = poly[0].x; var max_x = poly[0].x
-        var min_y = poly[0].y; var max_y = poly[0].y
+        var min_x = Float64(poly[0].x); var max_x = min_x
+        var min_y = Float64(poly[0].y); var max_y = min_y
         for i in range(1, n):
-            min_x = min(min_x, poly[i].x); max_x = max(max_x, poly[i].x)
-            min_y = min(min_y, poly[i].y); max_y = max(max_y, poly[i].y)
+            var px = Float64(poly[i].x)
+            var py = Float64(poly[i].y)
+            min_x = min(min_x, px); max_x = max(max_x, px)
+            min_y = min(min_y, py); max_y = max(max_y, py)
         var span_x = max_x - min_x
         var span_y = max_y - min_y
         var raw_span = span_x if span_x < span_y else span_y
-        var min_span = raw_span if raw_span > Float32(1e-4) else Float32(1e-4)
-        var clamped_fillet = safe_bevel if safe_bevel < min_span * Float32(0.22) else min_span * Float32(0.22)
-        var clamped_chamfer = safe_bevel * Float32(0.6)
-        if depth * Float32(0.30) < clamped_chamfer:
-            clamped_chamfer = depth * Float32(0.30)
-        if min_span * Float32(0.20) < clamped_chamfer:
-            clamped_chamfer = min_span * Float32(0.20)
+        var min_span = raw_span if raw_span > 1.0e-4 else 1.0e-4
+        var depth_64 = Float64(depth)
+        var bev_64 = Float64(safe_bevel)
+        var clamped_fillet_64 = bev_64 if bev_64 < min_span * 0.22 else min_span * 0.22
+        var clamped_chamfer_64 = bev_64 * 0.6
+        if depth_64 * 0.30 < clamped_chamfer_64:
+            clamped_chamfer_64 = depth_64 * 0.30
+        if min_span * 0.20 < clamped_chamfer_64:
+            clamped_chamfer_64 = min_span * 0.20
+
+        var max_abs = max(depth_64, max(abs(min_x), max(abs(max_x), max(abs(min_y), abs(max_y)))))
+        var res_scale = 1.0
+        var work_poly = poly.copy()
+        var work_depth = depth
+        var work_fillet = Float32(clamped_fillet_64)
+        var work_chamfer = Float32(clamped_chamfer_64)
+        if max_abs > 1.0e12:
+            res_scale = max_abs
+            var inv_s = 1.0 / res_scale
+            for i in range(n):
+                work_poly[i] = Vec2(Float32(Float64(poly[i].x) * inv_s), Float32(Float64(poly[i].y) * inv_s))
+            work_depth = Float32(depth_64 * inv_s)
+            work_fillet = Float32(clamped_fillet_64 * inv_s)
+            work_chamfer = Float32(clamped_chamfer_64 * inv_s)
+
         var raw = extrude_profile_beveled(
-            poly,
-            depth,
-            corner_fillet=clamped_fillet,
-            cap_chamfer=clamped_chamfer,
+            work_poly,
+            work_depth,
+            corner_fillet=work_fillet,
+            cap_chamfer=work_chamfer,
         )
         if raw.vertex_count() == 0 or raw.triangle_count() == 0:
             return NativeMesh()
         # Remap `(x, y_extrude, z_prof)` -> `(x, z_prof, y_extrude - depth*0.5)` and flip triangle winding.
-        var half_d = depth * Float32(0.5)
+        var half_d_64 = depth_64 * 0.5
         var vc = raw.vertex_count()
         for vi in range(vc):
-            var px = raw.positions[vi * 3]
-            var py = raw.positions[vi * 3 + 1]
-            var pz = raw.positions[vi * 3 + 2]
-            raw.positions[vi * 3] = px
-            raw.positions[vi * 3 + 1] = pz
-            raw.positions[vi * 3 + 2] = py - half_d
+            var px = Float64(raw.positions[vi * 3]) * res_scale
+            var py = Float64(raw.positions[vi * 3 + 1]) * res_scale
+            var pz = Float64(raw.positions[vi * 3 + 2]) * res_scale
+            raw.positions[vi * 3] = Float32(max(-3.4e38, min(3.4e38, px)))
+            raw.positions[vi * 3 + 1] = Float32(max(-3.4e38, min(3.4e38, pz)))
+            raw.positions[vi * 3 + 2] = Float32(max(-3.4e38, min(3.4e38, py - half_d_64)))
             if vi * 3 + 2 < len(raw.normals):
                 var nx = raw.normals[vi * 3]
                 var ny = raw.normals[vi * 3 + 1]
@@ -1110,26 +1176,32 @@ def extrude(
             var t2 = raw.indices[ti * 3 + 2]
             raw.indices[ti * 3 + 1] = t2
             raw.indices[ti * 3 + 2] = t1
+        _sanitize_positions(raw)
         if not smooth:
             return _flat_split_mesh(raw)
-        raw.ensure_bounds()
+        _refresh_bounds_safe(raw)
         return raw^
 
     # Unbeveled 1-strip XY -> Z prism
     var half_d = depth * Float32(0.5)
-    var min_x = poly[0].x; var max_x = poly[0].x
-    var min_y = poly[0].y; var max_y = poly[0].y
-    var perim = Float32(0.0)
-    var edge_u = List[Float32](capacity=n + 1)
-    edge_u.append(Float32(0.0))
+    var min_x = Float64(poly[0].x); var max_x = min_x
+    var min_y = Float64(poly[0].y); var max_y = min_y
+    var perim = 0.0
+    var edge_u = List[Float64](capacity=n + 1)
+    edge_u.append(0.0)
     for i in range(n):
-        min_x = min(min_x, poly[i].x); max_x = max(max_x, poly[i].x)
-        min_y = min(min_y, poly[i].y); max_y = max(max_y, poly[i].y)
-        perim += (poly[(i + 1) % n] - poly[i]).length()
+        var px = Float64(poly[i].x)
+        var py = Float64(poly[i].y)
+        min_x = min(min_x, px); max_x = max(max_x, px)
+        min_y = min(min_y, py); max_y = max(max_y, py)
+        var q = poly[(i + 1) % n]
+        var ex = Float64(q.x) - px
+        var ey = Float64(q.y) - py
+        perim += sqrt(ex * ex + ey * ey)
         edge_u.append(perim)
-    var inv_perim = Float32(1.0) / max(Float32(1e-4), perim)
-    var span_x = max(Float32(1e-4), max_x - min_x)
-    var span_y = max(Float32(1e-4), max_y - min_y)
+    var inv_perim = 1.0 / max(1.0e-12, perim)
+    var inv_span_x = 1.0 / max(1.0e-12, max_x - min_x)
+    var inv_span_y = 1.0 / max(1.0e-12, max_y - min_y)
 
     var mb = MeshBuilder()
     # Side quads
@@ -1138,8 +1210,8 @@ def extrude(
         var p1 = poly[(i + 1) % n]
         var e = p1 - p0
         var n_side = _safe_normal(Vec3(e.y, -e.x, 0.0), Vec3(1.0, 0.0, 0.0))
-        var u0 = edge_u[i] * inv_perim
-        var u1 = edge_u[i + 1] * inv_perim
+        var u0 = Float32(edge_u[i] * inv_perim)
+        var u1 = Float32(edge_u[i + 1] * inv_perim)
         var v0 = mb.add_vertex(Vec3(p0.x, p0.y, -half_d), n_side, u0, Float32(0.0))
         var v1 = mb.add_vertex(Vec3(p1.x, p1.y, -half_d), n_side, u1, Float32(0.0))
         var v2 = mb.add_vertex(Vec3(p1.x, p1.y, half_d), n_side, u1, Float32(1.0))
@@ -1151,8 +1223,8 @@ def extrude(
     var front_verts = List[Int](capacity=n)
     var back_verts = List[Int](capacity=n)
     for i in range(n):
-        var u = (poly[i].x - min_x) / span_x
-        var v = (poly[i].y - min_y) / span_y
+        var u = Float32((Float64(poly[i].x) - min_x) * inv_span_x)
+        var v = Float32((Float64(poly[i].y) - min_y) * inv_span_y)
         front_verts.append(mb.add_vertex(Vec3(poly[i].x, poly[i].y, half_d), Vec3(0.0, 0.0, 1.0), u, v))
         back_verts.append(mb.add_vertex(Vec3(poly[i].x, poly[i].y, -half_d), Vec3(0.0, 0.0, -1.0), u, v))
 
@@ -1167,7 +1239,7 @@ def extrude(
     var out = mb^.finish()
     if smooth:
         return recompute_normals(out, Float32(60.0))
-    out.ensure_bounds()
+    _refresh_bounds_safe(out)
     return out^
 
 
@@ -1181,36 +1253,53 @@ def _sample_catmull_rom(pts: List[Vec3], segs: Int, closed: Bool) -> List[Vec3]:
     var sample_count = s if (closed and n >= 3) else (s + 1)
 
     for i in range(sample_count):
-        var u = Float32(i) / Float32(s) * Float32(num_spans)
+        var u = Float64(i) / Float64(s) * Float64(num_spans)
         var seg_idx = Int(floor(u))
         if seg_idx >= num_spans:
             seg_idx = num_spans - 1
-        var t = u - Float32(seg_idx)
+        var t = u - Float64(seg_idx)
 
-        var p0: Vec3
-        var p1: Vec3
-        var p2: Vec3
-        var p3: Vec3
+        var p0_x: Float64; var p0_y: Float64; var p0_z: Float64
+        var p1_x: Float64; var p1_y: Float64; var p1_z: Float64
+        var p2_x: Float64; var p2_y: Float64; var p2_z: Float64
+        var p3_x: Float64; var p3_y: Float64; var p3_z: Float64
         if closed and n >= 3:
-            p0 = pts[(seg_idx + n - 1) % n]
-            p1 = pts[seg_idx % n]
-            p2 = pts[(seg_idx + 1) % n]
-            p3 = pts[(seg_idx + 2) % n]
+            ref q0 = pts[(seg_idx + n - 1) % n]
+            ref q1 = pts[seg_idx % n]
+            ref q2 = pts[(seg_idx + 1) % n]
+            ref q3 = pts[(seg_idx + 2) % n]
+            p0_x = Float64(q0.x); p0_y = Float64(q0.y); p0_z = Float64(q0.z)
+            p1_x = Float64(q1.x); p1_y = Float64(q1.y); p1_z = Float64(q1.z)
+            p2_x = Float64(q2.x); p2_y = Float64(q2.y); p2_z = Float64(q2.z)
+            p3_x = Float64(q3.x); p3_y = Float64(q3.y); p3_z = Float64(q3.z)
         else:
-            p1 = pts[seg_idx]
-            p2 = pts[seg_idx + 1]
-            p0 = pts[seg_idx - 1] if seg_idx > 0 else (p1 * Float32(2.0) - p2)
-            p3 = pts[seg_idx + 2] if (seg_idx + 2) < n else (p2 * Float32(2.0) - p1)
+            ref q1 = pts[seg_idx]
+            ref q2 = pts[seg_idx + 1]
+            p1_x = Float64(q1.x); p1_y = Float64(q1.y); p1_z = Float64(q1.z)
+            p2_x = Float64(q2.x); p2_y = Float64(q2.y); p2_z = Float64(q2.z)
+            if seg_idx > 0:
+                ref q0 = pts[seg_idx - 1]
+                p0_x = Float64(q0.x); p0_y = Float64(q0.y); p0_z = Float64(q0.z)
+            else:
+                p0_x = p1_x * 2.0 - p2_x; p0_y = p1_y * 2.0 - p2_y; p0_z = p1_z * 2.0 - p2_z
+            if (seg_idx + 2) < n:
+                ref q3 = pts[seg_idx + 2]
+                p3_x = Float64(q3.x); p3_y = Float64(q3.y); p3_z = Float64(q3.z)
+            else:
+                p3_x = p2_x * 2.0 - p1_x; p3_y = p2_y * 2.0 - p1_y; p3_z = p2_z * 2.0 - p1_z
 
         var t2 = t * t
         var t3 = t2 * t
-        var pos = (
-            (p1 * Float32(2.0))
-            + (-p0 + p2) * t
-            + (p0 * Float32(2.0) - p1 * Float32(5.0) + p2 * Float32(4.0) - p3) * t2
-            + (-p0 + p1 * Float32(3.0) - p2 * Float32(3.0) + p3) * t3
-        ) * Float32(0.5)
-        out.append(pos)
+        var ox = ((p1_x * 2.0) + (-p0_x + p2_x) * t + (p0_x * 2.0 - p1_x * 5.0 + p2_x * 4.0 - p3_x) * t2 + (-p0_x + p1_x * 3.0 - p2_x * 3.0 + p3_x) * t3) * 0.5
+        var oy = ((p1_y * 2.0) + (-p0_y + p2_y) * t + (p0_y * 2.0 - p1_y * 5.0 + p2_y * 4.0 - p3_y) * t2 + (-p0_y + p1_y * 3.0 - p2_y * 3.0 + p3_y) * t3) * 0.5
+        var oz = ((p1_z * 2.0) + (-p0_z + p2_z) * t + (p0_z * 2.0 - p1_z * 5.0 + p2_z * 4.0 - p3_z) * t2 + (-p0_z + p1_z * 3.0 - p2_z * 3.0 + p3_z) * t3) * 0.5
+        out.append(
+            Vec3(
+                Float32(max(-3.4e38, min(3.4e38, ox))),
+                Float32(max(-3.4e38, min(3.4e38, oy))),
+                Float32(max(-3.4e38, min(3.4e38, oz))),
+            )
+        )
     return out^
 
 
@@ -1235,10 +1324,24 @@ def tube(
     if len(sampled) < 2:
         return NativeMesh()
 
+    var max_abs = Float64(radius)
+    for i in range(len(sampled)):
+        ref p = sampled[i]
+        max_abs = max(max_abs, max(abs(Float64(p.x)), max(abs(Float64(p.y)), abs(Float64(p.z)))))
+    var res_scale = 1.0
+    var eff_rad = Float64(radius)
+    if max_abs > 1.0e12:
+        res_scale = max_abs
+        var inv_s = 1.0 / res_scale
+        eff_rad *= inv_s
+        for i in range(len(sampled)):
+            ref p = sampled[i]
+            sampled[i] = Vec3(Float32(Float64(p.x) * inv_s), Float32(Float64(p.y) * inv_s), Float32(Float64(p.z) * inv_s))
+
     var prof = List[Vec2](capacity=sd)
     for j in range(sd):
         var a = Float32(j) / Float32(sd) * _TAU_F32
-        prof.append(Vec2(radius * det_cos(a), radius * det_sin(a)))
+        prof.append(Vec2(Float32(eff_rad * Float64(det_cos(a))), Float32(eff_rad * Float64(det_sin(a)))))
 
     var out = sweep_profile_rmf(
         sampled,
@@ -1247,9 +1350,14 @@ def tube(
         closed_profile=True,
         cap_ends=not closed,
     )
+    if res_scale > 1.0:
+        for pi in range(len(out.positions)):
+            var v = Float64(out.positions[pi]) * res_scale
+            out.positions[pi] = Float32(max(-3.4e38, min(3.4e38, v)))
+    _sanitize_positions(out)
     if not smooth:
         return _flat_split_mesh(out)
-    out.ensure_bounds()
+    _refresh_bounds_safe(out)
     return out^
 
 
@@ -1287,7 +1395,17 @@ def tube_var(
     if max_r <= Float32(0.0):
         return NativeMesh()
 
-    var frames = compute_rmf_frames(sampled, closed_loop=closed)
+    var max_abs = 0.0
+    for i in range(n_pts):
+        ref p = sampled[i]
+        max_abs = max(max_abs, max(abs(Float64(p.x)), max(abs(Float64(p.y)), abs(Float64(p.z)))))
+    var rmf_pts = sampled.copy()
+    if max_abs > 1.0e12:
+        var inv_s = 1.0 / max_abs
+        for i in range(n_pts):
+            ref p = rmf_pts[i]
+            rmf_pts[i] = Vec3(Float32(Float64(p.x) * inv_s), Float32(Float64(p.y) * inv_s), Float32(Float64(p.z) * inv_s))
+    var frames = compute_rmf_frames(rmf_pts, closed_loop=closed)
     ref rights = frames[0]
     ref ups = frames[1]
     ref tangs = frames[2]
@@ -1296,22 +1414,25 @@ def tube_var(
     var stride = sd + 1
     var mb = MeshBuilder()
 
-    var path_dist = Float32(0.0)
-    var total_dist = Float32(0.0)
+    var path_dist = 0.0
+    var total_dist = 0.0
     for i in range(1, ring_count):
-        total_dist += (sampled[i % n_pts] - sampled[(i - 1) % n_pts]).length()
-    var inv_dist = Float32(1.0) / max(Float32(1e-5), total_dist)
+        var d = sampled[i % n_pts] - sampled[(i - 1) % n_pts]
+        total_dist += sqrt(Float64(d.x) * Float64(d.x) + Float64(d.y) * Float64(d.y) + Float64(d.z) * Float64(d.z))
+    var inv_dist = 1.0 / max(1.0e-12, total_dist)
 
     for si in range(ring_count):
         var idx = si % n_pts
         if si > 0:
-            path_dist += (sampled[idx] - sampled[(si - 1) % n_pts]).length()
-        var tv = path_dist * inv_dist
+            var d = sampled[idx] - sampled[(si - 1) % n_pts]
+            path_dist += sqrt(Float64(d.x) * Float64(d.x) + Float64(d.y) * Float64(d.y) + Float64(d.z) * Float64(d.z))
+        var tv = Float32(path_dist * inv_dist)
         var r_cur = radii[idx]
         var idx_p = (idx + n_pts - 1) % n_pts if closed else max(0, idx - 1)
         var idx_n = (idx + 1) % n_pts if closed else min(n_pts - 1, idx + 1)
-        var ds = max(Float32(1e-4), (sampled[idx_n] - sampled[idx_p]).length())
-        var dr_ds = (radii[idx_n] - radii[idx_p]) / ds
+        var dp = sampled[idx_n] - sampled[idx_p]
+        var ds = max(1.0e-4, sqrt(Float64(dp.x) * Float64(dp.x) + Float64(dp.y) * Float64(dp.y) + Float64(dp.z) * Float64(dp.z)))
+        var dr_ds = Float32((Float64(radii[idx_n]) - Float64(radii[idx_p])) / ds)
         var origin = sampled[idx]
         var r_vec = rights[idx]
         var u_vec = ups[idx]
@@ -1323,7 +1444,14 @@ def tube_var(
             var ca = det_cos(a)
             var sa = det_sin(a)
             var radial = r_vec * ca + u_vec * sa
-            var pos = origin + radial * r_cur
+            var pos_x = Float64(origin.x) + Float64(radial.x) * Float64(r_cur)
+            var pos_y = Float64(origin.y) + Float64(radial.y) * Float64(r_cur)
+            var pos_z = Float64(origin.z) + Float64(radial.z) * Float64(r_cur)
+            var pos = Vec3(
+                Float32(max(-3.4e38, min(3.4e38, pos_x))),
+                Float32(max(-3.4e38, min(3.4e38, pos_y))),
+                Float32(max(-3.4e38, min(3.4e38, pos_z))),
+            )
             var nrm = _safe_normal(radial - t_vec * dr_ds, radial)
             _ = mb.add_vertex(pos, nrm, tu, tv)
 
@@ -1357,7 +1485,7 @@ def tube_var(
     var out = mb^.finish()
     if not smooth:
         return _flat_split_mesh(out)
-    out.ensure_bounds()
+    _refresh_bounds_safe(out)
     return out^
 
 
@@ -1422,7 +1550,7 @@ def heightfield(
     var out = mb^.finish()
     if not smooth:
         return _flat_split_mesh(out)
-    out.ensure_bounds()
+    _refresh_bounds_safe(out)
     return out^
 
 

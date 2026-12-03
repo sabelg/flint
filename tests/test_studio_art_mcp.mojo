@@ -912,6 +912,108 @@ def test_set_atmosphere_and_param_aliases_adversarial() raises:
     assert_true(saw_50 and saw_12, "SpotLightComponent cone_angle 50 and 12 must be applied with inner_deg <= outer_deg")
 
 
+def test_create_procedural_pbr_and_atmosphere_edge_guards() raises:
+    var ws = _make_tmp_dir("pbr_atmo_adv")
+    var studio = FlintStudioState(
+        headless=True,
+        render_tier=RENDER_TIER_0_HEADLESS_SIMD,
+        width=160,
+        height=120,
+        worker_threads=0,
+    )
+    var assets = AssetServer()
+    var pool = JobPool()
+    var mcp = McpServerV2(workspace_root=ws)
+    _mcp_init(mcp, studio, assets, pool)
+
+    # P45-G1: material.create_procedural preset="pbr" must preserve metallic, clearcoat, opacity, and PBR specular_factor=1.0
+    var r_pbr = _mcp_call(
+        mcp,
+        studio,
+        assets,
+        pool,
+        1,
+        "material.create_procedural",
+        '{"name":"RawChrome","preset":"pbr","color":[0.92,0.92,0.94],"roughness":0.12,"metallic":1.0,"clearcoat":0.8,"opacity":0.5}',
+    )
+    assert_true(_extract_result_ok(r_pbr), "preset=pbr failed: " + r_pbr)
+    var mat = studio.proc_materials.get("RawChrome").value().stage_mat.asset.copy()
+    assert_true(abs(mat.metallic - Float32(1.0)) < Float32(1e-4), "preset=pbr dropped metallic: got " + String(mat.metallic))
+    assert_true(abs(mat.roughness - Float32(0.12)) < Float32(1e-4), "preset=pbr roughness mismatch: got " + String(mat.roughness))
+    assert_true(abs(mat.clearcoat - Float32(0.8)) < Float32(1e-4), "preset=pbr dropped clearcoat: got " + String(mat.clearcoat))
+    assert_true(abs(mat.opacity - Float32(0.5)) < Float32(1e-4), "preset=pbr dropped opacity: got " + String(mat.opacity))
+    assert_true(abs(mat.specular_factor - Float32(1.0)) < Float32(1e-4), "preset=pbr must keep KHR PBR specular_factor=1.0, got " + String(mat.specular_factor))
+
+    # P45-G1b: preset="pbr" without clearcoat/opacity defaults to clearcoat=0.0, opacity=1.0
+    var r_pbr_def = _mcp_call(
+        mcp,
+        studio,
+        assets,
+        pool,
+        2,
+        "material.create_procedural",
+        '{"name":"PlainPbr","preset":"pbr","color":[0.6,0.4,0.2],"roughness":0.35,"metallic":0.25}',
+    )
+    assert_true(_extract_result_ok(r_pbr_def))
+    var mat_def = studio.proc_materials.get("PlainPbr").value().stage_mat.asset.copy()
+    assert_true(abs(mat_def.metallic - Float32(0.25)) < Float32(1e-4))
+    assert_true(abs(mat_def.clearcoat - Float32(0.0)) < Float32(1e-4))
+    assert_true(abs(mat_def.opacity - Float32(1.0)) < Float32(1e-4))
+    assert_true(abs(mat_def.specular_factor - Float32(1.0)) < Float32(1e-4))
+
+    # P45-N1: sun_elevation=89.5 preserved when subsequent call updates only sun_azimuth
+    var r_el895 = _mcp_call(
+        mcp,
+        studio,
+        assets,
+        pool,
+        3,
+        "render.set_atmosphere",
+        '{"sun_azimuth":45.0,"sun_elevation":89.5}',
+    )
+    assert_true(_extract_result_ok(r_el895))
+    var r_az_only = _mcp_call(
+        mcp,
+        studio,
+        assets,
+        pool,
+        4,
+        "render.set_atmosphere",
+        '{"sun_azimuth":135.0}',
+    )
+    assert_true(_extract_result_ok(r_az_only))
+    var el_got = asin(studio.art_env.sun_dir.y) * Float32(57.2957795)
+    assert_true(abs(el_got - Float32(89.5)) < Float32(0.15), "elevation 89.5 should not clamp down to 89.0, got " + String(el_got))
+
+    # P45-N2: sun_color-only update preserves prior sun_intensity magnitude
+    var r_si = _mcp_call(
+        mcp,
+        studio,
+        assets,
+        pool,
+        5,
+        "render.set_atmosphere",
+        '{"sun_intensity":10.0}',
+    )
+    assert_true(_extract_result_ok(r_si))
+    var r_sc = _mcp_call(
+        mcp,
+        studio,
+        assets,
+        pool,
+        6,
+        "render.set_atmosphere",
+        '{"sun_color":[1.0,0.5,0.25]}',
+    )
+    assert_true(_extract_result_ok(r_sc))
+    assert_true(
+        abs(studio.art_env.sun_radiance.x - Float32(10.0)) < Float32(1e-3)
+        and abs(studio.art_env.sun_radiance.y - Float32(5.0)) < Float32(1e-3)
+        and abs(studio.art_env.sun_radiance.z - Float32(2.5)) < Float32(1e-3),
+        "sun_color-only update must preserve sun_intensity=10.0",
+    )
+
+
 def main() raises:
     test_art_mcp_tools_registered_and_mutating()
     print("[PASS] test_art_mcp_tools_registered_and_mutating")
@@ -929,4 +1031,6 @@ def main() raises:
     print("[PASS] test_scene_save_load_art_env_and_camera_roundtrip")
     test_set_atmosphere_and_param_aliases_adversarial()
     print("[PASS] test_set_atmosphere_and_param_aliases_adversarial")
-    print("[ALL PASS] M4B Studio Art MCP v2 Regression Suite (8/8)")
+    test_create_procedural_pbr_and_atmosphere_edge_guards()
+    print("[PASS] test_create_procedural_pbr_and_atmosphere_edge_guards")
+    print("[ALL PASS] M4B Studio Art MCP v2 Regression Suite (9/9)")

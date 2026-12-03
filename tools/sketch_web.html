@@ -1,0 +1,962 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>@FLINT_TITLE@ · Flint</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        height: 100%;
+        margin: 0;
+      }
+      body {
+        font-family: "DM Sans", system-ui, sans-serif;
+        color: #f3e5cd;
+        background: radial-gradient(
+          ellipse at 47% 40%,
+          #203e43,
+          #102327 55%,
+          #081416
+        );
+        overflow: hidden;
+      }
+      canvas {
+        width: 100%;
+        height: 100%;
+        display: block;
+        touch-action: none;
+        cursor: grab;
+      }
+      canvas:active {
+        cursor: grabbing;
+      }
+      h1 {
+        font:
+          normal clamp(26px, 4vw, 54px) / 1.1 "Instrument Serif",
+          Georgia,
+          serif;
+        margin: 0;
+        position: absolute;
+        top: 5%;
+        left: 5%;
+        pointer-events: none;
+      }
+      footer {
+        position: absolute;
+        inset: auto 5% 5%;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 14px;
+        pointer-events: none;
+      }
+      footer span {
+        color: #c2d0c9;
+        font-size: 13px;
+      }
+      nav {
+        display: flex;
+        gap: 8px;
+        pointer-events: auto;
+      }
+      button {
+        font: inherit;
+        font-size: 13px;
+        color: inherit;
+        background: #142a2e;
+        border: 1px solid #556662;
+        border-radius: 18px;
+        padding: 8px 14px;
+        cursor: pointer;
+      }
+      button:hover,
+      button:focus-visible {
+        background: #284246;
+      }
+      #error {
+        position: absolute;
+        inset: 44% 12% auto;
+        text-align: center;
+      }
+      @media (max-width: 480px) {
+        footer {
+          align-items: flex-start;
+          flex-direction: column;
+        }
+      }
+      .flint-group-controls {
+        position: absolute; top: 1rem; right: 1rem; max-width: 78vw;
+        max-height: 38vh; overflow: auto; border: 1px solid #59616a; border-radius: .45rem;
+        padding: .45rem .8rem; background: #171b21ed; color: white; font: .9rem system-ui;
+      }
+      @media (max-width: 600px) {
+        body:has(.flint-group-controls) > h1 { top: .9rem; left: 1rem; }
+        .flint-group-controls { top: 3.4rem; left: 1rem; right: auto; }
+      }
+      .flint-group-controls legend { padding: .2rem .4rem; background: #171b21; }
+      .flint-group-controls label { display: flex; justify-content: space-between; align-items: center; gap: .8rem; min-height: 2.5rem; }
+      .flint-group-controls input { max-width: 30vw; }
+    </style>
+  </head>
+  <body>
+    <canvas
+      aria-label="Interactive three-dimensional sculpture"
+      tabindex="0"
+    ></canvas>
+    <h1>@FLINT_TITLE@</h1>
+    <p id="error" role="alert"></p>
+    <footer>
+      <span>Drag to orbit · Scroll to zoom</span>
+      <nav>
+        <button id="play">Pause</button><button id="reset">Reset view</button>
+      </nav>
+    </footer>
+    <!-- FLINT_PRESENTATION -->
+    <script id="take" type="application/octet-stream" data-codec="deflate">
+      @FLINT_SCENE@
+    </script>
+    <!-- FLINT_WASM_RUNTIME -->
+    <script>
+      "use strict";
+      async function openTake() {
+        const take = document.querySelector("#take");
+        let bytes = Uint8Array.from(atob(take.textContent), (c) =>
+          c.charCodeAt(0),
+        );
+        if (take.dataset.codec === "deflate") {
+          const stream = new Blob([bytes])
+            .stream()
+            .pipeThrough(new DecompressionStream("deflate"));
+          bytes = new Uint8Array(await new Response(stream).arrayBuffer());
+        }
+        const data = new DataView(bytes.buffer);
+        let cursor = 0;
+        function uint() {
+          const value = data.getUint32(cursor, true);
+          cursor += 4;
+          return value;
+        }
+        function floats(count) {
+          const values = new Float32Array(bytes.buffer, cursor, count);
+          cursor += 4 * count;
+          return values;
+        }
+        const version = uint();
+        if (version < 1 || version > 4)
+          throw Error("This preview needs a newer viewer.");
+        const fps = uint(),
+          count = uint(),
+          eye = floats(3),
+          target = floats(3);
+        const [fov, ortho] = floats(2);
+        const canvas = document.querySelector("canvas");
+        const presentation = window.flintPresentation;
+        const retainFrame = Boolean(presentation?.retainFrame);
+        const gl = canvas.getContext("webgl2", {
+          alpha: true,
+          antialias: presentation?.antialias ?? true,
+        });
+        if (!gl)
+          throw Error("Enable WebGL 2 in your browser to view this sculpture.");
+        function shader(type, source) {
+          const s = gl.createShader(type);
+          gl.shaderSource(s, source);
+          gl.compileShader(s);
+          if (!gl.getShaderParameter(s, gl.COMPILE_STATUS))
+            throw Error(gl.getShaderInfoLog(s));
+          return s;
+        }
+        const vs = `#version 300 es
+    layout(location=0) in vec3 position; layout(location=1) in vec3 normal;
+    layout(location=2) in vec2 uv; layout(location=3) in vec4 vertexColor;
+    uniform mat4 model; uniform vec3 eye, forward, right, up; uniform vec4 lens;
+    out vec3 N; out vec3 P; out vec2 UV; out vec4 tint;
+    void main() {
+      UV=uv; tint=vertexColor; P=(model*vec4(position,1.)).xyz; N=transpose(inverse(mat3(model)))*normal;
+      vec3 q=P-eye; float depth=dot(q,forward);
+      float w=lens.z>0.?1.:depth;
+      float height=lens.z>0.?lens.z:lens.x;
+      float z=lens.z>0.?2.*depth/lens.w-1.:(depth*(lens.w+.01)-.02*lens.w)/(lens.w-.01);
+      gl_Position=vec4(dot(q,right)/(height*lens.y),dot(q,up)/height,z,w);
+    }`;
+        const fs = `#version 300 es
+    precision highp float;
+    in vec3 N; in vec3 P; in vec2 UV; in vec4 tint; out vec4 pixel;
+    uniform vec3 color, emission, eye, sun, sunlight;
+    uniform vec2 environment, uvScale, coat;
+    uniform vec4 surface;
+    uniform sampler2D albedoMap, normalMap, ormMap, emissionMap;
+    uniform highp sampler2D sunDepth;
+    uniform mat4 shadowMatrix;
+    uniform float shadowStrength;
+    uniform highp sampler2D lights;
+    uniform int lightCount;
+    uniform bool hasNormal, blend;
+    const float PI=3.14159265;
+    ${presentation?.studioLighting ? `
+    float sq(float x) { return x*x; }
+    vec3 studioRadiance(vec3 refl, float rough) {
+      // A low black floor, white ceiling, and two graded strip lights.
+      // Approximate near studio walls with parallax so flat castings reflect
+      // the softbox gradient as the viewer orbits.
+      vec3 r=normalize(refl+(P-vec3(0.,1.65,0.))*.105);
+      float blur=rough*rough;
+      float sky=smoothstep(-.18,1.,r.y);
+      float key=exp(-sq((r.y-.55+.19*r.z)/(.23+.37*blur)));
+      float wall=exp(-sq((r.x+.4-.18*r.z)/(.26+.33*blur)));
+      float strip=exp(-sq((r.y-.43+.19*r.z)/(.042+.23*blur)));
+      float rim=exp(-sq((r.y+.06-.36*r.z)/(.17+.23*blur))) * smoothstep(.1,.8,r.x);
+      float hemisphere=smoothstep(-.82,.15,r.y);
+      float fill=exp(-sq((r.y+.27)/(.21+.31*blur))-sq((r.x-.55)/(.42+.22*blur)))
+                 *smoothstep(.12,.64,r.z);
+      return vec3(.005,.007,.012)+sky*sky*vec3(.64,.72,1.0)
+                   +key*vec3(1.25,1.42,1.8)+strip*vec3(1.95,1.95,1.85)
+                   +wall*hemisphere*vec3(1.4,1.14,.96)+rim*vec3(.84,1.,1.67)
+                   +fill*vec3(1.05,.93,.81);
+    }` : ""}
+    vec3 linearColor(vec3 s) {
+      return mix(s/12.92,pow((s+.055)/1.055,vec3(2.4)),step(vec3(.04045),s));
+    }
+    // Match eval_agx_tonemap_cpu in flint.render.aaa_post_tsr.
+    vec3 displayAgX(vec3 hdr) {
+      const vec3 luma=vec3(.2126,.7152,.0722);
+      vec3 rgb=max(hdr,vec3(1e-6)); float y=dot(rgb,luma);
+      float shadow=smoothstep(0.,.035,y);
+      rgb=max(vec3(1e-6),mix(vec3(y),rgb,.38+.62*shadow));
+      vec3 inset=vec3(dot(rgb,vec3(.84247906,.07843360,.07922375)),
+                      dot(rgb,vec3(.04232824,.87846864,.07916613)),
+                      dot(rgb,vec3(.04237565,.07843360,.87914297)));
+      vec3 x=clamp((log2(inset)+12.47393)/18.,0.,1.);
+      vec3 x2=x*x, x4=x2*x2;
+      vec3 sigmoid=15.5*x4*x2-40.14*x4*x+31.96*x4-6.868*x2*x+.4298*x2+.1191*x-.00232;
+      vec3 c=pow(clamp(sigmoid,1e-6,1.),vec3(2.816));
+      vec3 toe=1.0093*c*(c+.0012)/(c+.0105);
+      vec3 outset=vec3(dot(toe,vec3(1.1968790,-.0980209,-.0988581)),
+                       dot(toe,vec3(-.0528969,1.1519031,-.0990062)),
+                       dot(toe,vec3(-.0529716,-.0980435,1.1510151)));
+      vec3 linear=clamp(mix(vec3(dot(outset,luma)),outset,1.+.24*shadow),0.,1.);
+      return mix(12.92*linear,1.055*pow(linear,vec3(1./2.4))-.055,step(vec3(.0031308),linear));
+    }
+    vec3 directLight(vec3 n,vec3 l,vec3 v,vec3 radiance,vec3 base,float rough,float metal) {
+      float nl=max(dot(n,l),0.), nv=max(dot(n,v),.001);
+      vec3 h=normalize(l+v); float nh=max(dot(n,h),0.), vh=max(dot(v,h),0.);
+      float a2=pow(rough,4.), f=(nh*nh*(a2-1.)+1.);
+      float D=a2/max(PI*f*f,1e-6), k=(rough+1.)*(rough+1.)/8.;
+      float G=nv/(nv*(1.-k)+k)*nl/(nl*(1.-k)+k);
+      vec3 F0=mix(vec3(.04),base,metal), F=F0+(1.-F0)*pow(1.-vh,5.);
+      return radiance*nl*((1.-F)*base*(1.-metal)/PI+D*G*F/max(.0001,4.*nl*nv));
+    }
+    float sunVisibility(vec3 normal,vec3 direction) {
+      if(shadowStrength<=0.) return 1.;
+      vec3 p=(shadowMatrix*vec4(P,1.)).xyz*.5+.5;
+      vec3 dx=dFdx(p), dy=dFdy(p);
+      float det=dx.x*dy.y-dx.y*dy.x;
+      vec2 slope=abs(det)>1e-15 ? vec2(dx.z*dy.y-dy.z*dx.y,dx.x*dy.z-dy.x*dx.z)/det : vec2(0.);
+      if(any(lessThan(p,vec3(0.))) || any(greaterThanEqual(p,vec3(1.)))) return 1.;
+      ivec2 size=textureSize(sunDepth,0), center=ivec2(p.xy*vec2(size));
+      float bias=.00015+.0006*(1.-abs(dot(normal,direction)));
+      float blocked=0.;
+      for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++){
+        ivec2 tap=center+ivec2(x,y);
+        if(any(lessThan(tap,ivec2(0))) || any(greaterThanEqual(tap,size))) continue;
+        // Compare depths on the same receiver plane at each sample center.
+        vec2 delta=(vec2(tap)+.5)/vec2(size)-p.xy;
+        float depth=p.z+clamp(dot(slope,delta),-.02,.02)-bias;
+        if(depth>texelFetch(sunDepth,tap,0).r) blocked+=1.;
+      }
+      return 1.-shadowStrength*blocked/9.;
+    }
+    void main() {
+      vec2 uv=UV*uvScale; vec4 albedo=texture(albedoMap,uv);
+      float alpha=surface.z*albedo.a*tint.a;
+      if(alpha<surface.w) discard;
+      vec3 pattern=linearColor(tint.rgb)*linearColor(albedo.rgb);
+      vec3 base=color*pattern;
+      vec3 n=length(N)>.001?normalize(N):normalize(cross(dFdx(P),dFdy(P)));
+      vec3 v=normalize(eye-P);
+      if(dot(n,v)<0.) n=-n;
+      vec3 coatNormal=n;
+      if(hasNormal) {
+        vec3 a=dFdx(P), b=dFdy(P); vec2 x=dFdx(uv), y=dFdy(uv);
+        float det=x.x*y.y-x.y*y.x;
+        if(abs(det)>1e-10) {
+          vec3 t=(a*y.y-b*x.y)/det; t=normalize(t-n*dot(n,t));
+          vec3 bitangent=normalize(cross(n,t))*sign(dot(cross(n,t),(b*x.x-a*y.x)/det));
+          n=normalize(mat3(t,bitangent,n)*(texture(normalMap,uv).xyz*2.-1.));
+        }
+      }
+      vec3 orm=texture(ormMap,uv).rgb;
+      float rough=clamp(surface.x*orm.g,.07,1.), metal=clamp(surface.y*orm.b,0.,1.);
+      vec3 sunDir=normalize(sun);
+      float visibility=sunVisibility(n,sunDir);
+      vec3 lit=visibility*directLight(n,sunDir,v,sunlight,base,rough,metal);
+      lit+=environment.x*orm.r*(base*.19+mix(vec3(.04),base,metal)*(.12+.16*(1.-rough)));
+      ${presentation?.studioLighting ? `
+      vec3 radiance=studioRadiance(reflect(-v,n),rough);
+      // Limit the diffuse ambient approximation on metals inside the studio.
+      lit-=environment.x*orm.r*metal*base*.255;
+      vec3 f0=mix(vec3(.04),base,metal);
+      vec3 specular=mix(f0,vec3(1.),pow(1.-clamp(dot(n,v),0.,1.),5.)*pow(1.-rough,4.));
+      lit+=radiance*specular*(1.-.63*rough)*orm.r;
+      ` : ""}
+      // A dielectric varnish over the textured base. Its smooth interface
+      // reflects the light strips separately from the base paint flakes.
+      float amount=clamp(coat.x,0.,1.);
+      float coatRough=clamp(coat.y,.07,1.);
+      vec3 top=vec3(0.);
+      if(amount>0.) {
+        top=visibility*directLight(coatNormal,sunDir,v,sunlight,vec3(0.),coatRough,0.);
+      }
+      for(int i=0;i<lightCount;++i) {
+        vec4 pos=texelFetch(lights,ivec2(0,i),0), power=texelFetch(lights,ivec2(1,i),0);
+        vec4 axis=texelFetch(lights,ivec2(2,i),0), axisV=texelFetch(lights,ivec2(3,i),0);
+        vec3 toLight=pos.xyz-P; float dist=length(toLight); vec3 l=toLight/max(.0001,dist);
+        float range=clamp(1.-pow(dist/max(.01,pos.w),4.),0.,1.);
+        float attenuation=range*range/max(.1,dist*dist);
+        if(power.w==1.) attenuation*=clamp((dot(-l,axis.xyz)-axis.w)*axisV.w,0.,1.);
+        vec3 radiance=power.rgb*attenuation;
+        lit+=directLight(n,l,v,radiance,base,rough,metal);
+        if(amount>0.) top+=directLight(coatNormal,l,v,radiance,vec3(0.),coatRough,0.);
+      }
+      if(amount>0.) {
+        float fresnel=.04+.96*pow(1.-clamp(dot(coatNormal,v),0.,1.),5.);
+        ${presentation?.studioLighting ? `
+        top+=studioRadiance(reflect(-v,coatNormal),coatRough)*fresnel*(1.-.63*coatRough)*orm.r;
+        ` : "top+=vec3(environment.x*.19*fresnel*orm.r);"}
+        lit=lit*(1.-amount*fresnel)+amount*top;
+      }
+      vec3 hdr=(lit+emission*pattern*linearColor(texture(emissionMap,uv).rgb))*environment.y;
+      pixel=vec4(displayAgX(hdr),blend?alpha:1.);
+    }`;
+        let program, uniform;
+        function installProgram() {
+          program = gl.createProgram();
+          gl.attachShader(program, shader(gl.VERTEX_SHADER, vs));
+          gl.attachShader(program, shader(gl.FRAGMENT_SHADER, fs));
+          gl.linkProgram(program);
+          if (!gl.getProgramParameter(program, gl.LINK_STATUS))
+            throw Error(gl.getProgramInfoLog(program));
+          gl.useProgram(program);
+          uniform = Object.fromEntries(
+            [
+              "model",
+              "eye",
+              "forward",
+              "right",
+              "up",
+              "lens",
+              "color",
+              "emission",
+              "sun",
+              "sunlight",
+              "environment",
+              "uvScale",
+              "coat",
+              "surface",
+              "albedoMap",
+              "normalMap",
+              "ormMap",
+              "emissionMap",
+              "lights",
+              "lightCount",
+              "sunDepth",
+              "shadowMatrix",
+              "shadowStrength",
+              "hasNormal",
+              "blend",
+            ].map((k) => [k, gl.getUniformLocation(program, k)]),
+          );
+        }
+        installProgram();
+        function attribute(loc, values, size = 3, type = gl.FLOAT) {
+          const buffer = gl.createBuffer();
+          gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+          gl.bufferData(gl.ARRAY_BUFFER, values, gl.STATIC_DRAW);
+          gl.enableVertexAttribArray(loc);
+          gl.vertexAttribPointer(
+            loc,
+            size,
+            type,
+            type === gl.UNSIGNED_BYTE,
+            0,
+            0,
+          );
+        }
+        const moduleSource = document.querySelector("#flint-wasm");
+        function uploadMesh(mesh) {
+          const {positions, normals, uvs, colors, indices} = mesh.source;
+          mesh.vao = gl.createVertexArray();
+          gl.bindVertexArray(mesh.vao);
+          attribute(0, positions);
+          if (normals.length === positions.length) attribute(1, normals);
+          if (uvs?.length === mesh.vertices*2) attribute(2, uvs, 2);
+          if (colors) attribute(3, colors, 4, gl.UNSIGNED_BYTE);
+          if (indices) {
+            gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer());
+            gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
+          }
+        }
+        const geometry = Array.from({ length: uint() }, () => {
+          const positions = floats(uint()), normals = floats(uint());
+          const uvs = version >= 2 ? floats(uint()) : null;
+          const colorBytes = version >= 2 ? uint() : 0;
+          const colors = colorBytes ? bytes.subarray(cursor, cursor+colorBytes) : null;
+          cursor += colorBytes;
+          const count = uint();
+          const indices = count ? new Uint32Array(bytes.buffer, cursor, count) : null;
+          cursor += count*4;
+          const mesh = {indices:count, vertices:positions.length/3, source:{positions,normals,uvs,colors,indices}};
+          uploadMesh(mesh);
+          return mesh;
+        });
+        let wireMeshes = new WeakMap();
+        function renderEdges(mesh) {
+          const topology = mesh.topologyRevision || 0;
+          let wire = wireMeshes.get(mesh);
+          if (!wire) {
+            wire = {buffer: gl.createBuffer(), triangles: gl.getParameter(gl.ELEMENT_ARRAY_BUFFER_BINDING)};
+            wireMeshes.set(mesh, wire);
+          }
+          gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, wire.buffer);
+          if (wire.revision !== topology) {
+            const idx = mesh.source.indices, count = mesh.indices || mesh.vertices;
+            const lines = new Uint32Array(Math.floor(count/3)*6);
+            for (let i=0, j=0; i+2<count; i+=3) {
+              const a=idx ? idx[i] : i, b=idx ? idx[i+1] : i+1, c=idx ? idx[i+2] : i+2;
+              lines[j++]=a; lines[j++]=b; lines[j++]=b; lines[j++]=c; lines[j++]=c; lines[j++]=a;
+            }
+            gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, lines, gl.STATIC_DRAW);
+            wire.count = lines.length;
+            wire.revision = topology;
+          }
+          gl.drawElements(gl.LINES, wire.count, gl.UNSIGNED_INT, 0);
+          gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, wire.triangles);
+        }
+        gl.vertexAttrib4f(3, 1, 1, 1, 1);
+        function texture(w, h, rgba) {
+          const obj = gl.createTexture();
+          gl.bindTexture(gl.TEXTURE_2D, obj);
+          gl.texImage2D(
+            gl.TEXTURE_2D,
+            0,
+            gl.RGBA8,
+            w,
+            h,
+            0,
+            gl.RGBA,
+            gl.UNSIGNED_BYTE,
+            rgba,
+          );
+          gl.texParameteri(
+            gl.TEXTURE_2D,
+            gl.TEXTURE_MIN_FILTER,
+            gl.LINEAR_MIPMAP_LINEAR,
+          );
+          gl.generateMipmap(gl.TEXTURE_2D);
+          return obj;
+        }
+        const capturedImages = [{w:1, h:1, rgba:Uint8Array.of(255,255,255,255)}];
+        const numTextures = version >= 2 ? uint() : 0;
+        for (let i = 0; i < numTextures; i++) {
+          const w = uint(), h = uint(), size = w*h*4;
+          capturedImages.push({w, h, rgba:bytes.subarray(cursor,cursor+size)});
+          cursor += size;
+        }
+        const textures = [];
+        let lightsTexture;
+        function installTextures() {
+          gl.activeTexture(gl.TEXTURE0);
+          capturedImages.forEach(({w,h,rgba}, i) => { textures[i] = texture(w,h,rgba); });
+          ["albedoMap","normalMap","ormMap","emissionMap"].forEach((name,i) => gl.uniform1i(uniform[name],i));
+          gl.uniform1i(uniform.lights, 4);
+          gl.uniform1i(uniform.sunDepth, 5);
+          gl.activeTexture(gl.TEXTURE5);
+          gl.bindTexture(gl.TEXTURE_2D, textures[0]);
+          gl.activeTexture(gl.TEXTURE4);
+          lightsTexture = gl.createTexture();
+          gl.bindTexture(gl.TEXTURE_2D, lightsTexture);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        }
+        installTextures();
+        const defaultEnv = {
+          sun: [-0.5, 0.9, 0.7],
+          sunlight: [3.1, 3.1, 3.1],
+          environment: [1, 1],
+          lights: [],
+        };
+        const frames = Array.from({ length: count }, () => {
+          const env =
+            version >= 2
+              ? {
+                  sun: floats(3),
+                  sunlight: floats(3),
+                  environment: floats(2),
+                  sky: [uint(), uint()],
+                  lights: floats(16 * uint()),
+                }
+              : defaultEnv;
+          const draws = Array.from({ length: uint() }, () => {
+            const owner = version >= 3 ? uint() : undefined;
+            const path = version >= 3 ? uint() : 0;
+            const id = uint(),
+              matrix = floats(16),
+              color = floats(3);
+            if (version === 1)
+              return {
+                id,
+                matrix,
+                color,
+                emission: [0, 0, 0],
+                surface: [0.45, 0, 1, 0],
+                uvScale: [1, 1],
+                coat: [0, .08],
+                blend: 0,
+                maps: [0, 0, 0, 0],
+              };
+            const emission = floats(3),
+              surface = floats(4),
+              uvScale = floats(2),
+              coat = version >= 4 ? floats(2) : [0, .08],
+              blend = uint();
+            return {
+              id,
+              matrix,
+              color,
+              emission,
+              surface,
+              uvScale,
+              coat,
+              blend,
+              maps: [uint(), uint(), uint(), uint()], owner, path,
+            };
+          });
+          return { ...env, draws };
+        });
+        if (version >= 3) {
+          const decoder = new TextDecoder();
+          const names = Array.from({length: uint()}, () => {
+            const n = uint();
+            const name = decoder.decode(bytes.subarray(cursor, cursor+n));
+            cursor += n;
+            return name;
+          });
+          const paths = [[]];
+          const nodes = uint();
+          for (let i=0; i<nodes; i++) {
+            const parent = paths[uint()], name = names[uint()];
+            if (!parent || name === undefined) throw Error("Invalid scene hierarchy.");
+            paths.push(parent.includes(name) ? parent : [...parent, name]);
+          }
+          for (const frame of frames) for (const draw of frame.draws) {
+            draw.names = paths[draw.path];
+            if (!draw.names) throw Error("Invalid draw path.");
+          }
+        }
+        const scene = createFlintScene(frames);
+        if (cursor !== bytes.length)
+          throw Error("The scene data is incomplete.");
+        const maxLights = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+        const liveGeometry = moduleSource ? makeFlintGeometry(gl, geometry, frames[0].draws) : null;
+        const liveLights = moduleSource ? createFlintLights(frames[0].lights, maxLights) : null;
+        const liveCamera = moduleSource ? createFlintCamera() : null;
+        const pick = moduleSource ? createFlintPicker(geometry, frames[0].draws,
+          (draw, handle) => scene.resolve(runtime.resolve(draw, handle))) : null;
+        const paint = moduleSource ? createFlintTextures(gl, textures, capturedImages, frames[0].draws, liveGeometry) : null;
+        const shadows = moduleSource ? createFlintShadows(gl, shader) : null;
+        const runtime = moduleSource
+          ? await loadFlintRuntime(moduleSource, canvas, {
+              scene, geometry: liveGeometry, lights: liveLights, camera: liveCamera, pick, paint, shadows,
+            })
+          : null;
+        if (runtime) {
+          document.querySelector("footer span").textContent =
+            "Click or type on the sketch · Right-drag to orbit · Scroll to zoom";
+          canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+        }
+        const animated = count > 1 || Boolean(runtime);
+        let lightFrame = -1;
+        const [dx, dy, dz] = eye.map((v, i) => v - target[i]),
+          startDistance = Math.max(0.01, Math.hypot(dx, dy, dz));
+        let yaw, pitch, distance, minDistance, maxDistance;
+        function reset() {
+          yaw = Math.atan2(dx, dz);
+          pitch = Math.asin(dy / startDistance);
+          distance = startDistance;
+          minDistance = startDistance * .15;
+          maxDistance = startDistance * 8;
+        }
+        reset();
+        let elapsed = 0,
+          previous = null,
+          playing =
+            animated && !matchMedia("(prefers-reduced-motion: reduce)").matches;
+        let initialized = false,
+          failed = false;
+        const play = document.querySelector("#play");
+        function label() {
+          play.textContent = playing ? "Pause" : "Play";
+          play.disabled = !animated || failed;
+        }
+        label();
+        function toggle() {
+          if (animated && !failed) {
+            playing = !playing;
+            previous = null;
+          }
+          label();
+        }
+        play.onclick = toggle;
+        document.querySelector("#reset").onclick = reset;
+        function zoom(factor, from = distance) {
+          distance = Math.max(minDistance, Math.min(maxDistance, from * factor));
+        }
+        scene.bind(document, runtime?.control);
+        const inspection = presentation?.inspectParts && pick ? new Map() : null;
+        const exhibit = presentation?.mount({
+          inspection: inspection && {
+            parts: pick.parts(),
+            pickAt(u,v) {
+              const ray = liveCamera.rayAt(u,v);
+              return ray ? pick.intersect(...ray, (_,h) => inspection.get(h))?.ids[0] ?? -1 : -1;
+            },
+          },
+          scene,
+          canvas, control: runtime?.control, read: runtime?.read,
+          resume() {
+            if (!playing && animated && !failed) toggle();
+          },
+          zoom,
+          setView(position, center, limits) {
+            const d = position.map((v, i) => v - center[i]);
+            distance = Math.max(0.01, Math.hypot(...d));
+            minDistance = limits?.minDistance ?? startDistance * .15;
+            maxDistance = limits?.maxDistance ?? startDistance * 8;
+            yaw = Math.atan2(d[0], d[2]);
+            pitch = Math.asin(d[1] / distance);
+            target.set(center);
+          },
+        });
+        const primaryOrbit = () => !runtime || exhibit?.orbitPrimary || scene.orbitPrimary;
+        let pinch = null;
+        const separation = t => Math.hypot(t[0].clientX-t[1].clientX, t[0].clientY-t[1].clientY);
+        canvas.addEventListener("touchstart", e => {
+          if (primaryOrbit() && e.touches.length === 2)
+            pinch = { span: Math.max(8, separation(e.touches)), distance };
+        }, {passive:true});
+        canvas.addEventListener("touchmove", e => {
+          if (!pinch || e.touches.length !== 2) return;
+          zoom(pinch.span / Math.max(8, separation(e.touches)), pinch.distance);
+        }, {passive:true});
+        const endPinch = e => {
+          pinch = null;
+          if (drag && e.touches.length === 1) {
+            drag.x = e.touches[0].clientX;
+            drag.y = e.touches[0].clientY;
+          }
+        };
+        canvas.addEventListener("touchend", endPinch, {passive:true});
+        canvas.addEventListener("touchcancel", endPinch, {passive:true});
+        let drag = null;
+        canvas.onpointerdown = (e) => {
+          if (!e.isPrimary) return;
+          canvas.focus();
+          canvas.setPointerCapture(e.pointerId);
+          if (!runtime || e.button === 2 || (primaryOrbit() && e.button === 0)) {
+            const mask = [1, 4, 2, 8, 16][e.button] ?? 0;
+            drag = { id: e.pointerId, mask, x: e.clientX, y: e.clientY };
+          } else drag = null;
+        };
+        canvas.onpointerup = (e) => {
+          if (drag?.id === e.pointerId && !(e.buttons & drag.mask)) drag = null;
+        };
+        canvas.onlostpointercapture = canvas.onpointercancel = (e) => {
+          if (drag?.id === e.pointerId) drag = null;
+        };
+        function orbit(x, y) {
+          yaw += version >= 2 ? x : -x;
+          pitch = Math.max(-1.53, Math.min(1.53, pitch + y));
+        }
+        canvas.onpointermove = (e) => {
+          if (drag?.id !== e.pointerId) return;
+          if (!(e.buttons & drag.mask)) {
+            drag = null;
+            return;
+          }
+          if (!pinch) orbit(0.008 * (e.clientX - drag.x), 0.008 * (e.clientY - drag.y));
+          drag.x = e.clientX;
+          drag.y = e.clientY;
+        };
+        canvas.onwheel = (e) => {
+          e.preventDefault();
+          zoom(Math.exp(0.001 * e.deltaY));
+        };
+        canvas.onkeydown = (e) => {
+          if (!primaryOrbit()) return;
+          const keys = {
+            ArrowLeft: [-0.12, 0],
+            ArrowRight: [0.12, 0],
+            ArrowUp: [0, 0.12],
+            ArrowDown: [0, -0.12],
+          };
+          if (keys[e.key]) {
+            orbit(...keys[e.key]);
+            e.preventDefault();
+          } else if (e.code === "Space" && !exhibit) {
+            toggle();
+            e.preventDefault();
+          }
+        };
+        gl.enable(gl.DEPTH_TEST);
+        gl.clearColor(0, 0, 0, 0);
+        let lastView, renderedRevision = -1;
+        let frameRequest, lastDrawTime = 0, lastCaptureTime = -Infinity;
+        let suspended = false, snapshotPending = false;
+        const snapshot = retainFrame ? document.createElement("canvas") : null;
+        function rememberFrame(now) {
+          if (!snapshot || gl.isContextLost()) return;
+          const scale = Math.min(1, 480/Math.max(canvas.width,canvas.height));
+          const width = Math.max(1,Math.round(canvas.width*scale));
+          const height = Math.max(1,Math.round(canvas.height*scale));
+          if (snapshot.width !== width) snapshot.width = width;
+          if (snapshot.height !== height) snapshot.height = height;
+          const ctx = snapshot.getContext("2d");
+          if (!ctx) return;
+          ctx.clearRect(0,0,width,height);
+          ctx.drawImage(canvas,0,0,snapshot.width,snapshot.height);
+          snapshot.dataset.captured = "";
+          lastCaptureTime = now;
+          snapshotPending = false;
+        }
+        function render(now) {
+          if (suspended || gl.isContextLost()) return;
+          const dt = playing && previous !== null ? (now - previous) / 1000 : 0;
+          previous = now;
+          elapsed += dt;
+          const ratio = Math.min(presentation?.maxPixelRatio ?? 2, devicePixelRatio || 1),
+            w = Math.max(1, Math.round(canvas.clientWidth * ratio)),
+            h = Math.max(1, Math.round(canvas.clientHeight * ratio));
+          // An interactive exhibit may rest its GPU while the scene and view
+          // are stationary. Keep sampling time and input on animation frames.
+          let captureSettledView = false;
+          if (exhibit?.needsRender) {
+            const changed = !lastView || yaw !== lastView[0] || pitch !== lastView[1] ||
+              distance !== lastView[2] || !target.every((v, i) => v === lastView[3+i]);
+            if (!changed && renderedRevision === scene.revision && canvas.width === w && canvas.height === h && !exhibit.needsRender()) {
+              // A non-preserved WebGL buffer may be empty after compositing.
+              // Redraw once to capture the final pose in the same frame.
+              captureSettledView = snapshotPending && !drag && !pinch && now-lastDrawTime >= 180;
+              if (!captureSettledView) {
+                frameRequest = requestAnimationFrame(render);
+                return;
+              }
+            }
+            lastView = [yaw, pitch, distance, ...target];
+          }
+          if (canvas.width !== w || canvas.height !== h) {
+            canvas.width = w;
+            canvas.height = h;
+          }
+          gl.viewport(0, 0, w, h);
+          gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+          const sy = Math.sin(yaw),
+            cy = Math.cos(yaw),
+            sp = Math.sin(pitch),
+            cp = Math.cos(pitch);
+          const cameraEye = [
+            target[0] + distance * sy * cp,
+            target[1] + distance * sp,
+            target[2] + distance * cy * cp,
+          ];
+          const forward = [-sy * cp, -sp, -cy * cp];
+          // Flint's Vulkan camera points right along world-up crossed with forward.
+          const handedness = version >= 2 ? -1 : 1;
+          const right = [handedness * cy, 0, -handedness * sy];
+          const up = [-sy * sp, cp, -cy * sp];
+          const tanHalfFov = Math.tan((fov * Math.PI) / 360);
+          const aspect = w / h, halfHeight = (ortho * 0.5 * distance) / startDistance;
+          gl.uniform3fv(uniform.eye, cameraEye);
+          gl.uniform3fv(uniform.forward, forward);
+          gl.uniform3fv(uniform.right, right);
+          gl.uniform3fv(uniform.up, up);
+          gl.uniform4f(uniform.lens, tanHalfFov, aspect, halfHeight, Math.max(1000, 100 * distance));
+          liveCamera?.setView(cameraEye, forward, right, up, tanHalfFov, aspect, halfHeight);
+          const advance = runtime && !failed && (!initialized || playing);
+          if (advance) {
+            initialized = true;
+            try {
+              try {
+                runtime.frame(dt, elapsed);
+              } finally {
+                liveGeometry.flush();
+                paint.flush();
+              }
+            } catch (error) {
+              playing = false;
+              failed = true;
+              label();
+              document.querySelector("#error").textContent = "The sketch stopped. " + error.message;
+            }
+          }
+          const frameIndex = Math.floor(elapsed * fps) % count,
+            frame = frames[frameIndex];
+          gl.uniform3fv(uniform.sun, frame.sun);
+          gl.uniform3fv(uniform.sunlight, frame.sunlight);
+          gl.uniform2fv(uniform.environment, frame.environment);
+          const frameChanged = frameIndex !== lightFrame;
+          if (frameChanged) {
+            lightFrame = frameIndex;
+            if (frame.sky) {
+              const hex = (rgba) =>
+                "#" + (rgba & 0xffffff).toString(16).padStart(6, "0");
+              canvas.style.background =
+                "linear-gradient(" +
+                hex(frame.sky[0]) +
+                "," +
+                hex(frame.sky[1]) +
+                ")";
+            }
+          }
+          if (liveLights) {
+            liveLights.upload(gl, lightsTexture, uniform.lightCount);
+          } else if (frameChanged) {
+            const size = Math.min(frame.lights.length / 16, maxLights);
+            gl.activeTexture(gl.TEXTURE4);
+            gl.bindTexture(gl.TEXTURE_2D, lightsTexture);
+            gl.texImage2D(
+              gl.TEXTURE_2D,
+              0,
+              gl.RGBA32F,
+              4,
+              Math.max(1, size),
+              0,
+              gl.RGBA,
+              gl.FLOAT,
+              size ? frame.lights : null,
+            );
+            gl.uniform1i(uniform.lightCount, size);
+          }
+          const shadowChanged = exhibit?.update?.(now, cameraEye)?.shadowChanged;
+          let draws = runtime ? frame.draws.map((d, i) => runtime.resolve(d, d.handle ?? i)) : frame.draws;
+          if (inspection) inspection.clear();
+          if (exhibit?.draw || scene.revision || inspection) {
+            draws = draws.map((d,i) => {
+              const handle = d.handle ?? i;
+              let result = exhibit?.draw ? exhibit.draw(d,handle) : d;
+              if (result && scene.revision) result = scene.resolve(result);
+              if (result && inspection) inspection.set(handle,result);
+              return result;
+            }).filter(Boolean);
+          }
+          const groupsChanged = renderedRevision !== scene.revision;
+          renderedRevision = scene.revision;
+          if (shadows && shadows.enabled && (groupsChanged || (shadowChanged ?? (advance || exhibit))))
+            shadows.render(frame.sun, draws, geometry, textures, program, w, h);
+          if (shadows) {
+            gl.uniform1f(uniform.shadowStrength, shadows.strength);
+            if (shadows.enabled) gl.uniformMatrix4fv(uniform.shadowMatrix, false, shadows.matrix);
+          }
+          function renderMesh(draw) {
+            const mesh = geometry[draw.id];
+            gl.bindVertexArray(mesh.vao);
+            gl.uniformMatrix4fv(uniform.model, false, draw.matrix);
+            gl.uniform3fv(uniform.color, draw.color);
+            gl.uniform3fv(uniform.emission, draw.emission);
+            gl.uniform4fv(uniform.surface, draw.surface);
+            gl.uniform2fv(uniform.uvScale, draw.uvScale);
+            gl.uniform2fv(uniform.coat, draw.coat);
+            gl.uniform1i(uniform.hasNormal, draw.maps[1] !== 0);
+            gl.uniform1i(uniform.blend, draw.blend);
+            draw.maps.forEach((id, i) => {
+              gl.activeTexture(gl.TEXTURE0 + i);
+              gl.bindTexture(gl.TEXTURE_2D, textures[id]);
+            });
+            if (draw.wire && mesh.source) renderEdges(mesh);
+            else if (mesh.indices)
+              gl.drawElements(gl.TRIANGLES, mesh.indices, gl.UNSIGNED_INT, 0);
+            else gl.drawArrays(gl.TRIANGLES, 0, mesh.vertices);
+          }
+          const transparent = [];
+          for (const draw of draws) {
+            if (draw.blend) transparent.push(draw);
+            else renderMesh(draw);
+          }
+          if (transparent.length) {
+            const z = (d) =>
+              d.matrix[12] * sy * cp +
+              d.matrix[13] * sp +
+              d.matrix[14] * cy * cp;
+            transparent.sort((a, b) => z(a) - z(b));
+            gl.enable(gl.BLEND);
+            gl.blendFuncSeparate(
+              gl.SRC_ALPHA,
+              gl.ONE_MINUS_SRC_ALPHA,
+              gl.ONE,
+              gl.ONE_MINUS_SRC_ALPHA,
+            );
+            gl.depthMask(false);
+            transparent.forEach(renderMesh);
+            gl.depthMask(true);
+            gl.disable(gl.BLEND);
+          }
+          if (snapshot) {
+            lastDrawTime = now;
+            snapshotPending = true;
+            if (captureSettledView || snapshot.isConnected || now-lastCaptureTime >= 1200)
+              rememberFrame(now);
+            if (snapshot.isConnected && !gl.isContextLost()) snapshot.remove();
+          }
+          frameRequest = requestAnimationFrame(render);
+        }
+        canvas.addEventListener("webglcontextlost", event => {
+          event.preventDefault();
+          suspended = true;
+          cancelAnimationFrame(frameRequest);
+          drag = pinch = null;
+          if (snapshot?.hasAttribute("data-captured")) {
+            snapshot.style.background = canvas.style.background;
+            snapshot.style.pointerEvents = "none";
+            snapshot.setAttribute("aria-hidden","true");
+            canvas.after(snapshot);
+          }
+          document.querySelector("#error").textContent = "Restoring the 3D view…";
+        });
+        canvas.addEventListener("webglcontextrestored", () => {
+          try {
+            installProgram();
+            for (const mesh of geometry) if (mesh && !mesh.mutable) uploadMesh(mesh);
+            wireMeshes = new WeakMap();
+            installTextures();
+            liveGeometry?.restore();
+            paint?.restore();
+            liveLights?.restore();
+            shadows?.restore();
+            gl.vertexAttrib4f(3,1,1,1,1);
+            gl.enable(gl.DEPTH_TEST);
+            gl.clearColor(0,0,0,0);
+            lightFrame = renderedRevision = -1;
+            lastView = previous = null;
+            suspended = false;
+            document.querySelector("#error").textContent = failed ? "The sketch stopped." : "";
+            frameRequest = requestAnimationFrame(render);
+          } catch (error) {
+            document.querySelector("#error").textContent = "Reload to restart the 3D view. " + error.message;
+          }
+        });
+        if (runtime)
+          document.addEventListener("visibilitychange", () => {
+            previous = null;
+            lastView = null;
+          });
+        frameRequest = requestAnimationFrame(render);
+      }
+      openTake().catch((error) => {
+        document.querySelector("#error").textContent = error.message;
+      });
+    </script>
+  </body>
+</html>

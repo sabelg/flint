@@ -1103,6 +1103,70 @@ def test_stage_mesh_signature_nan_guards_and_bindless_eviction_retry() raises:
     stage_ev.app.shutdown()
 
 
+def test_stage_transforms_particles_and_extreme_frame_all_guards() raises:
+    var nan32 = quiet_nan()
+    var inf32 = infinity()
+    var ninf32 = -infinity()
+
+    # 1. Stage3D.add/group/set_pos/set_rot/set_scale/particles NaN/Inf/overflow guards
+    var st = Stage3D("Stage Extra Guards", width=128, height=128, headless=True)
+    var g = st.group(
+        "g",
+        pos=Vec3(nan32, 0.0, 0.0),
+        rot_deg=Vec3(inf32, 0.0, 0.0),
+        scale=Vec3(nan32, 1.0, 1.0),
+    )
+    var h = st.add(
+        _make_box(),
+        StageMaterial.pbr(),
+        pos=Vec3(nan32, 2.0, inf32),
+        rot_deg=Vec3(0.0, nan32, 0.0),
+        scale=Vec3(inf32, Float32(1e38), 1.0),
+        parent=g,
+    )
+    st.set_pos(h, Vec3(nan32, 3.0, ninf32))
+    st.set_rot(h, Vec3(inf32, 10.0, 0.0))
+    st.set_scale(h, Vec3(nan32, 2.0, inf32))
+    _ = st.particles("sparks", pos=Vec3(nan32, 1.0, inf32), rate=Float32(1e38), scale=Float32(1e38))
+    _ = st.particles("smoke", pos=Vec3(0.0, 0.0, 0.0), rate=inf32, scale=nan32)
+    assert_true(st.step(Float32(1.0 / 60.0)))
+    ref rw = st.app.resources.get_ptr[RenderWorld]().value()[unsafe_offset=0]
+    assert_true(len(rw.instances) >= 1)
+    for v in rw.instances[0].world_mat.values:
+        assert_true(isfinite(v), "instance world_mat must stay finite")
+    assert_true(len(rw.particle_emitters) >= 2)
+    for ei in range(len(rw.particle_emitters)):
+        ref em = rw.particle_emitters[ei]
+        assert_true(isfinite(em.origin.x) and isfinite(em.origin.y) and isfinite(em.origin.z))
+        assert_true(isfinite(em.velocity.x) and isfinite(em.velocity.y) and isfinite(em.velocity.z))
+        assert_true(isfinite(em.velocity_spread) and isfinite(em.size) and isfinite(em.spawn_radius))
+        assert_true(em.spawn_count >= 0 and em.spawn_count <= 8191)
+    st.app.shutdown()
+
+    # 2. _frame_all_state on 2e38 extreme scene must keep camera target/eye finite
+    var st_huge = Stage3D("Huge Frame", width=128, height=128, headless=True)
+    _ = st_huge.add(_make_box(Float32(0.5e38), Float32(0.5), Float32(0.5)), StageMaterial.pbr(), pos=Vec3(Float32(2e38), 0.0, 0.0))
+    st_huge.frame_all()
+    var h_tgt = st_huge.camera_target()
+    var h_eye = st_huge.camera_eye()
+    assert_true(isfinite(h_tgt.x) and isfinite(h_tgt.y) and isfinite(h_tgt.z))
+    assert_true(isfinite(h_eye.x) and isfinite(h_eye.y) and isfinite(h_eye.z))
+    assert_true(h_tgt.x > Float32(1e38), "huge scene target.x must frame around 2e38, got " + String(h_tgt.x))
+    st_huge.app.shutdown()
+
+    # 3. _mesh_local_aabb skips NaN vertex 0 instead of poisoning the whole AABB
+    var st_nan_v0 = Stage3D("NaN V0 Frame", width=128, height=128, headless=True)
+    var m_nan_v0 = _make_box(0.5, 0.5, 0.5)
+    for i in range(m_nan_v0.vertex_count()):
+        m_nan_v0.positions[i * 3 + 0] += Float32(100.0)
+    m_nan_v0.positions[0] = nan32
+    _ = st_nan_v0.add(m_nan_v0, StageMaterial.pbr())
+    st_nan_v0.frame_all()
+    var v0_tgt = st_nan_v0.camera_target()
+    assert_true(isfinite(v0_tgt.x) and abs(v0_tgt.x - Float32(100.0)) < Float32(1.0), "target must ignore NaN v0 and frame x=100")
+    st_nan_v0.app.shutdown()
+
+
 def main() raises:
     test_stage_material_and_color_space()
     test_stage_move_safety_and_hierarchy_frame_all()
@@ -1117,4 +1181,5 @@ def main() raises:
     test_bc6h_mode10_sharp_discontinuity_cpu_and_gpu()
     test_stage_material_signature_and_hdr_ibl_mode10_and_guards()
     test_stage_mesh_signature_nan_guards_and_bindless_eviction_retry()
+    test_stage_transforms_particles_and_extreme_frame_all_guards()
     print("[PASS] test_flint_v5_sketch_stage")

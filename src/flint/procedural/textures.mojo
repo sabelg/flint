@@ -28,6 +28,7 @@ from flint.render.material_graph import (
     MAT_DOMAIN_SUBSURFACE_SKIN,
     MAT_FLAG_ALPHA_BLEND,
     MAT_FLAG_CLEARCOAT,
+    MAT_FLAG_EMISSIVE_BLOOM,
     MAT_FLAG_IRIDESCENCE,
     MAT_FLAG_SUBSURFACE,
     MaterialAsset,
@@ -1163,19 +1164,47 @@ def mat_glass(
     ior: Float32 = 1.5,
     thickness: Float32 = 0.35,
     opacity: Float32 = 0.08,
+    emission: Vec3 = Vec3(),
+    surface_tex: Int = -1,
 ) -> StageMaterial:
+    """Refractive glass with optional linear RGB surface emission. The sRGB surface
+    texture modulates diffuse surface color and emission at UV0. Transmission
+    tint, opacity and index of refraction apply across the whole surface."""
     var safe_tint = _safe_color_vec3(tint, Vec3(0.92, 0.98, 1.0), Float32(0.0), Float32(1.0))
     var safe_rgh = max(Float32(0.02), min(Float32(1.0), _safe_f32(roughness, Float32(0.04))))
     var safe_ior = max(Float32(1.0), min(Float32(3.0), _safe_f32(ior, Float32(1.5))))
     var safe_thk = max(Float32(0.0), min(Float32(100.0), _safe_f32(thickness, Float32(0.35))))
     var safe_op = max(Float32(0.0), min(Float32(1.0), _safe_f32(opacity, Float32(0.08))))
-    return StageMaterial.glass(
+    var out = StageMaterial.glass(
         tint=safe_tint,
         roughness=safe_rgh,
         ior=safe_ior,
         opacity=safe_op,
         density=safe_thk * Float32(1.8),
     )
+    out.asset.emissive = _safe_color_vec3(emission, Vec3(), Float32(0), Float32(1e6))
+    if out.asset.emissive.length_squared() > 0:
+        out.asset.flags |= MAT_FLAG_EMISSIVE_BLOOM
+    var slot = _apply_slot_bounds(surface_tex)
+    if slot >= 0:
+        out.asset.set_albedo_slot(slot)
+    return out^
+
+
+def mat_glass(
+    tint: Vec3 = Vec3(0.92, 0.98, 1.0),
+    roughness: Float32 = 0.04,
+    ior: Float32 = 1.5,
+    thickness: Float32 = 0.35,
+    opacity: Float32 = 0.08,
+    emission: Vec3 = Vec3(),
+    *,
+    surface_tex: TexCanvas,
+) -> StageMaterial:
+    """Defers upload of a painted surface map until the glass is registered."""
+    var out = mat_glass(tint, roughness, ior, thickness, opacity, emission)
+    _attach_pending_albedo(out, surface_tex)
+    return out^
 
 
 def mat_toon(

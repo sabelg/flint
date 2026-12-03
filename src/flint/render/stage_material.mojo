@@ -260,9 +260,15 @@ struct StageMaterial(Copyable, Movable):
         )
 
     @staticmethod
-    def surface_shader(shader: SurfaceShader) -> StageMaterial:
+    def surface_shader(
+        shader: SurfaceShader, color: Vec3 = Vec3(0.8, 0.8, 0.8),
+        values: Vec3 = Vec3(), texture: Int = -1,
+    ) -> StageMaterial:
         var out = StageMaterial()
         out.kind = STAGE_MAT_SURFACE_SHADER
+        out.asset.base_color = color
+        out.asset.sheen_color = values
+        out.asset.set_albedo_slot(texture)
         out.shader_name = shader.name
         out.pending_shader_spv = shader.compile_spirv(enable_ray_query=False, use_tile_list=True)
         out.pending_shader_spv_rt = shader.compile_spirv(enable_ray_query=True, use_tile_list=True)

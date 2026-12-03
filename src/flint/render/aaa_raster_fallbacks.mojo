@@ -78,6 +78,7 @@ from flint.render.spirv import (
     emit,
 )
 from flint.render.aaa_visbuffer import (
+    AAA_ORTHO_HEIGHT_WORD,
     AAA_INSTANCE_WORDS,
     AAA_MAX_BINDLESS,
     AAA_PUSH_WORDS,
@@ -217,6 +218,7 @@ struct _CamIds(Copyable, Movable):
     var uz: UInt32
     var tan_x: UInt32
     var tan_y: UInt32
+    var ortho: UInt32
     var jit_x: UInt32
     var jit_y: UInt32
 
@@ -237,6 +239,7 @@ def _emit_cam(mut s: AaaSpirvModule, b_globals: UInt32) -> _CamIds:
         s.load_float(b_globals, s.uint(46)),
         s.load_float(b_globals, s.uint(39)),
         s.load_float(b_globals, s.uint(43)),
+        s.fgt(s.load_float(b_globals, s.uint(UInt32(AAA_ORTHO_HEIGHT_WORD))), s.float(0.0)),
         s.load_float(b_globals, s.uint(101)),
         s.load_float(b_globals, s.uint(102)),
     )
@@ -253,10 +256,12 @@ def _emit_recon(
     var ndc_y = s.fsub(s.float(1.0), s.fmul(s.fdiv(fy0, fh), s.float(2.0)))
     var ax = s.fmul(ndc_x, c.tan_x)
     var ay = s.fmul(ndc_y, c.tan_y)
-    var dx = s.fma(c.rx, ax, s.fma(c.ux, ay, c.fx))
-    var dy = s.fma(c.ry, ax, s.fma(c.uy, ay, c.fy))
-    var dz = s.fma(c.rz, ax, s.fma(c.uz, ay, c.fz))
-    return (s.fma(dx, z, c.cx), s.fma(dy, z, c.cy), s.fma(dz, z, c.cz))
+    var scale = s.select_f(c.ortho, s.float(1.0), z)
+    return (
+        s.fma(s.fma(c.rx, ax, s.fmul(c.ux, ay)), scale, s.fma(c.fx, z, c.cx)),
+        s.fma(s.fma(c.ry, ax, s.fmul(c.uy, ay)), scale, s.fma(c.fy, z, c.cy)),
+        s.fma(s.fma(c.rz, ax, s.fmul(c.uz, ay)), scale, s.fma(c.fz, z, c.cz)),
+    )
 
 
 def _emit_project(
@@ -268,8 +273,9 @@ def _emit_project(
     var relz = s.fsub(qz, c.cz)
     var zq = s.nmax(s.float(1e-4), emit_vec3_dot(s, relx, rely, relz, c.fx, c.fy, c.fz))
     var iz = s.fdiv(s.float(1.0), zq)
-    var ndc_x = s.fdiv(s.fmul(emit_vec3_dot(s, relx, rely, relz, c.rx, c.ry, c.rz), iz), c.tan_x)
-    var ndc_y = s.fdiv(s.fmul(emit_vec3_dot(s, relx, rely, relz, c.ux, c.uy, c.uz), iz), c.tan_y)
+    var xy_scale = s.select_f(c.ortho, s.float(1.0), iz)
+    var ndc_x = s.fdiv(s.fmul(emit_vec3_dot(s, relx, rely, relz, c.rx, c.ry, c.rz), xy_scale), c.tan_x)
+    var ndc_y = s.fdiv(s.fmul(emit_vec3_dot(s, relx, rely, relz, c.ux, c.uy, c.uz), xy_scale), c.tan_y)
     var hw = s.fmul(fw, s.float(0.5))
     var hh = s.fmul(fh, s.float(0.5))
     var X = s.fma(s.fadd(ndc_x, s.float(1.0)), hw, s.fmul(c.jit_x, hw))

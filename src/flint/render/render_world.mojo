@@ -24,6 +24,7 @@ from std.memory import bitcast
 from flint.assets.bc_compress import downsample_argb_2x
 from flint.assets.meshlet import AAA_VERTEX_WORDS, AaaGeometryPool, CookedMeshEntry
 from flint.assets.model import NativeMesh, NativeModel
+from flint.render.texture_bake import TextureBake
 from flint.core.math import Mat4, Vec3
 from flint.core.transform import Quat
 from flint.app.engine_app import Resource
@@ -38,6 +39,7 @@ from flint.render.aaa_sky_atmosphere import BrunetonAtmosphereParams, BrunetonSk
 from flint.render.cpu_particles import CpuParticles
 from flint.render.aaa_renderer import (
     AAA_DISPLAY_AGX_REC709,
+    AaaDrawInstance,
     AaaSkinnedMeshEntry,
     AaaSurfaceShaderEntry,
     AaaUploadedModel,
@@ -485,6 +487,7 @@ struct DebugLineBatch(Copyable, Movable):
         screen_h: Int,
         up_hint: Vec3 = Vec3(0.0, 1.0, 0.0),
         depth_cue: Bool = True,
+        ortho_height: Float32 = 0.0,
     ) -> Int:
         """Transforms 3D segments into `-Z`-forward camera space, analytically clips segments straddling
         `z_cam > -near_z` so lines extending behind the camera never invert or explode, applies depth/X-ray
@@ -562,6 +565,10 @@ struct DebugLineBatch(Copyable, Movable):
 
             var inv_da = Float32(1.0) / da
             var inv_db = Float32(1.0) / db
+            if ortho_height > 0:
+                focal_px = sh_f / ortho_height
+                inv_da = 1.0
+                inv_db = 1.0
             var sx0 = cx_px + ax * inv_da * focal_px
             var sy0 = cy_px - ay * inv_da * focal_px
             var sx1 = cx_px + bx * inv_db * focal_px
@@ -629,6 +636,7 @@ struct RenderCameraPacket(Copyable, ImplicitlyCopyable, Movable):
     var near_z: Float32
     var far_z: Float32
     var exposure: Float32
+    var ortho_height: Float32
 
     def __init__(
         out self,
@@ -639,7 +647,9 @@ struct RenderCameraPacket(Copyable, ImplicitlyCopyable, Movable):
         near_z: Float32 = 0.10,
         far_z: Float32 = 1000.0,
         exposure: Float32 = 1.0,
+        ortho_height: Float32 = 0.0,
     ):
+        self.ortho_height = ortho_height
         self.eye = eye
         self.target = target
         self.up = up
@@ -652,6 +662,15 @@ struct RenderCameraPacket(Copyable, ImplicitlyCopyable, Movable):
         return make_rh_look_at(self.eye, self.target, self.up)
 
     def projection_matrix(self, aspect: Float32, infinite_far: Bool = True, flip_y: Bool = False) -> Mat4:
+        if self.ortho_height > 0:
+            var scale = Float32(2.0) / self.ortho_height
+            var span = max(Float32(1e-3), self.far_z - self.near_z)
+            var m = Mat4()
+            m.set(0, 0, scale / max(Float32(1e-4), aspect))
+            m.set(1, 1, -scale if flip_y else scale)
+            m.set(2, 2, Float32(1.0) / span)
+            m.set(2, 3, self.far_z / span)
+            return m^
         var fov_rad = self.fov_y_deg * DEG_TO_RAD_F32
         if infinite_far:
             return make_rh_reverse_z_infinite_perspective(fov_rad, aspect, self.near_z, flip_y)
@@ -659,7 +678,9 @@ struct RenderCameraPacket(Copyable, ImplicitlyCopyable, Movable):
 
 
 struct RenderInstancePacket(Copyable, Movable):
-    """Extracted renderable mesh instance keyed to a persistent `UInt64` ECS entity ID."""
+    """An extracted mesh with a persistent ECS owner. A nonempty batch range
+    selects the member transforms and materials in `RenderWorld.batch_members`.
+    """
     var entity_id: UInt64
     var mesh_id: Int
     var material_id: Int
@@ -668,6 +689,8 @@ struct RenderInstancePacket(Copyable, Movable):
     var uniform_scale: Float32
     var has_prev: Bool
     var cast_shadows: Bool
+    var batch_start: Int
+    var batch_count: Int
 
     def __init__(
         out self,
@@ -679,7 +702,11 @@ struct RenderInstancePacket(Copyable, Movable):
         uniform_scale: Float32 = 1.0,
         has_prev: Bool = False,
         cast_shadows: Bool = True,
+        batch_start: Int = 0,
+        batch_count: Int = 0,
     ):
+        self.batch_start = batch_start
+        self.batch_count = batch_count
         self.entity_id = entity_id
         self.mesh_id = mesh_id
         self.material_id = material_id
@@ -728,6 +755,7 @@ struct RenderWorld(Resource, Copyable, Movable):
     var sun_radiance: Vec3
     var ibl_intensity: Float32
     var instances: List[RenderInstancePacket]
+    var batch_members: List[AaaDrawInstance]
     var vat_instances: List[VatCrowdInstancePacket]
     var terrain_clipmap: TerrainClipmapPacket
     var cluster_lights: List[AaaClusterLight]
@@ -745,6 +773,7 @@ struct RenderWorld(Resource, Copyable, Movable):
         self.sun_radiance = Vec3(3.2, 3.0, 2.75)
         self.ibl_intensity = Float32(1.0)
         self.instances = List[RenderInstancePacket]()
+        self.batch_members = List[AaaDrawInstance]()
         self.vat_instances = List[VatCrowdInstancePacket]()
         self.terrain_clipmap = TerrainClipmapPacket()
         self.cluster_lights = List[AaaClusterLight]()
@@ -762,6 +791,7 @@ struct RenderWorld(Resource, Copyable, Movable):
         self.frame_number = frame_number
         self.delta_time = delta_time
         self.instances.clear()
+        self.batch_members.clear()
         self.vat_instances.clear()
         self.cluster_lights.clear()
         self.particle_emitters.clear()
@@ -772,7 +802,10 @@ struct RenderWorld(Resource, Copyable, Movable):
 
     @always_inline
     def instance_count(self) -> Int:
-        return len(self.instances)
+        var count = 0
+        for packet in self.instances:
+            count += max(1, packet.batch_count)
+        return count
 
 
 struct DoubleBufferedRenderWorld(Copyable, Movable):
@@ -1043,7 +1076,9 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
     var cpu_material_cel: Dict[Int, AaaCelParams]
     var cpu_surface_shaders: List[Tuple[String, Int]]
     var cpu_surface_shader_spv: List[List[UInt32]]
+    var texture_bake: TextureBake
     var proc_tex_cache: Dict[UInt64, Tuple[Int, UInt64]]
+    var solid_background: Vec3
     var sky_top_rgb: UInt32
     var sky_bottom_rgb: UInt32
     var water_enabled: Bool
@@ -1093,7 +1128,9 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
         self.cpu_material_cel = Dict[Int, AaaCelParams]()
         self.cpu_surface_shaders = List[Tuple[String, Int]]()
         self.cpu_surface_shader_spv = List[List[UInt32]]()
+        self.texture_bake = TextureBake()
         self.proc_tex_cache = Dict[UInt64, Tuple[Int, UInt64]]()
+        self.solid_background = Vec3(-1, -1, -1)
         self.sky_top_rgb = 0x101828
         self.sky_bottom_rgb = 0x1E2D46
         self.water_enabled = False
@@ -1199,6 +1236,8 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
         or if the `AaaMaterial` 8-bit PBR bindless slot budget (`0..254`, `255 = NONE`) is exhausted."""
         if w <= 0 or h <= 0 or len(pixels_argb) < w * h:
             return -1
+        if self.texture_bake.enabled:
+            return self.texture_bake.add(pixels_argb, w, h)
         if not self.uses_vulkan():
             return -1
         if not self.gpu_slot[0]._has_bindless_capacity(1, 255):
@@ -1288,6 +1327,8 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
         Never caches `-1` and verifies live monotonic bindless slot generation on cache hits."""
         if w <= 0 or h <= 0 or w > 16384 or h > 16384 or w > 40_000_000 // h or len(pixels_argb) < w * h:
             return -1
+        if self.texture_bake.enabled:
+            return self.texture_bake.add(pixels_argb, w, h)
         if not self.uses_vulkan():
             return -1
         var eff_srgb = srgb and (kind == 0)
@@ -1349,17 +1390,9 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
         """Tier-safe refractive glass material registration. Preserves `mat` PBR fields and
         bounded bindless slots while keeping glass surface overrides (`base_color`, `roughness`, `metallic`)."""
         if self.uses_vulkan():
-            var gpu_id = self.gpu_slot[0].add_glass_material(glass)
+            var gpu_id = self.gpu_slot[0].add_glass_material(glass, mat.to_aaa_material())
             if gpu_id < 0:
                 return -1
-            var upd = mat.to_aaa_material()
-            var glass_mat = self.gpu_slot[0].materials[gpu_id].copy()
-            upd.base_color = glass_mat.base_color
-            upd.roughness = glass_mat.roughness
-            upd.metallic = glass_mat.metallic
-            upd.specular_factor = glass_mat.specular_factor
-            upd.opacity = glass_mat.opacity
-            self.gpu_slot[0].queue_material_update(gpu_id, upd)
             while len(self.materials) < gpu_id:
                 self.materials.append(MaterialAsset())
             if gpu_id < len(self.materials):
@@ -1371,6 +1404,27 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
         self.materials.append(mat.copy())
         self.cpu_material_glass[id] = glass.copy()
         return id
+
+    def update_glass_material_asset_deferred(mut self, id: Int, mat: MaterialAsset, glass: AaaGlassParams) -> Bool:
+        """Updates a registered glass interface and its optics together for the next frame."""
+        if id < 0 or id >= len(self.materials):
+            return False
+        var g = glass.copy()
+        g.material_id = id
+        if self.uses_vulkan():
+            ref gpu = self.gpu_slot[0]
+            for i in range(len(gpu.glass_materials)):
+                if gpu.glass_materials[i].material_id == id:
+                    gpu.queue_material_update(id, g.surface_material(mat.to_aaa_material()))
+                    gpu.glass_materials[i] = g^
+                    self.materials[id] = mat.copy()
+                    return True
+            return False
+        if id not in self.cpu_material_glass:
+            return False
+        self.cpu_material_glass[id] = g^
+        self.materials[id] = mat.copy()
+        return True
 
     def register_cel_material(mut self, mat: MaterialAsset, cel: AaaCelParams) -> Int:
         """Tier-safe NPR/cel material registration, keeping `self.materials` 1:1 aligned with
@@ -1403,8 +1457,14 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
     ) -> Tuple[Int, Int]:
         """Registers a custom `SurfaceShader` SPIR-V pipeline and creates a material bound to it.
         Returns `(mat_id, shader_id)` on both Vulkan and Tier-0 SIMD fallback."""
+        var use_rt = self.uses_vulkan() and self.gpu_slot[0].vk.has_ray_query and len(spv_rt) > 0
+        ref eff_spv = spv_rt if use_rt else spv
+        for i in range(len(self.cpu_surface_shaders)):
+            if self.cpu_surface_shaders[i][0] == name and self.cpu_surface_shader_spv[i] == eff_spv:
+                var next_mat = asset.copy()
+                next_mat.custom_shader_id = i
+                return (self.register_material(next_mat), i)
         if self.uses_vulkan():
-            var eff_spv = spv_rt.copy() if (self.gpu_slot[0].vk.has_ray_query and len(spv_rt) > 0) else spv.copy()
             if not validate_spirv_module(eff_spv).valid:
                 return (-1, -1)
             var reg = self.gpu_slot[0].register_surface_shader_spirv(name, eff_spv, asset.to_aaa_material())
@@ -1422,7 +1482,7 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
             while len(self.cpu_surface_shader_spv) <= sh_id:
                 self.cpu_surface_shader_spv.append(List[UInt32]())
             self.cpu_surface_shaders[sh_id] = (name, mat_id)
-            self.cpu_surface_shader_spv[sh_id] = eff_spv^
+            self.cpu_surface_shader_spv[sh_id] = eff_spv.copy()
             return (mat_id, sh_id)
 
         if not validate_spirv_module(spv).valid:
@@ -1561,14 +1621,7 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
                 if mid >= 0 and mid < len(gpu.materials):
                     var g = g_item.value.copy()
                     g.material_id = mid
-                    var upd = self.materials[mid].to_aaa_material()
-                    upd.base_color = Vec3(
-                        g.tint.x * g.opacity, g.tint.y * g.opacity, g.tint.z * g.opacity
-                    )
-                    upd.roughness = g.roughness
-                    upd.metallic = Float32(0.0)
-                    upd.opacity = max(Float32(0.25), min(Float32(1.0), g.opacity))
-                    gpu.queue_material_update(mid, upd)
+                    gpu.queue_material_update(mid, g.surface_material(self.materials[mid].to_aaa_material()))
                     gpu.glass_materials.append(g^)
             for c_item in self.cpu_material_cel.items():
                 var mid = c_item.key
@@ -1674,6 +1727,10 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
     ):
         """Resets sketch-owned CPU & GPU meshes, materials, bindless `< 255` textures, water, and particles."""
         var m_cap = max(0, base_mesh_count)
+        # Deleted sketch-owned skin slots cannot be reused after trimming the mesh table.
+        for i in range(len(self.free_cpu_skin_mesh_ids) - 1, -1, -1):
+            if self.free_cpu_skin_mesh_ids[i] >= m_cap:
+                _ = self.free_cpu_skin_mesh_ids.pop(i)
         while len(self.cpu_meshes) > m_cap:
             _ = self.cpu_meshes.pop()
         while len(self.cpu_mesh_materials) > m_cap:
@@ -1708,6 +1765,7 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
                 else:
                     break
         self.proc_tex_cache.clear()
+        self.texture_bake.clear()
         self.cpu_particles.particles.clear()
         self.gpu_terrain_synced = False
         self.set_water_plane(
@@ -1846,7 +1904,7 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
     ) -> MaterialAsset:
         """Builds a `MaterialAsset` from `NativeMesh`, uploading embedded GLB textures on Vulkan tiers."""
         var ma = material_asset_from_native_mesh(m)
-        if not self.uses_vulkan():
+        if not self.uses_vulkan() and not self.texture_bake.enabled:
             return ma^
         var n_tex = len(model.textures)
         if n_tex <= 0:
@@ -1877,13 +1935,17 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
                     cur_np = ds[0].copy()
                     nw = ds[1]
                     nh = ds[2]
-                var n_vecs = List[Vec3](capacity=nw * nh)
-                for p in cur_np:
-                    var nx = (Float32((p >> 16) & 0xFF) / Float32(255.0)) * Float32(2.0) - Float32(1.0)
-                    var ny = (Float32((p >> 8) & 0xFF) / Float32(255.0)) * Float32(2.0) - Float32(1.0)
-                    var nz = (Float32(p & 0xFF) / Float32(255.0)) * Float32(2.0) - Float32(1.0)
-                    n_vecs.append(Vec3(nx, ny, max(Float32(0.05), nz)).normalized())
-                var nrm_slot = self.upload_bc5_normal_texture(n_vecs, nw, nh, generate_mips=True)
+                var nrm_slot: Int
+                if self.texture_bake.enabled:
+                    nrm_slot = self.texture_bake.add(cur_np, nw, nh)
+                else:
+                    var n_vecs = List[Vec3](capacity=nw * nh)
+                    for p in cur_np:
+                        var nx = (Float32((p >> 16) & 0xFF) / Float32(255.0)) * Float32(2.0) - Float32(1.0)
+                        var ny = (Float32((p >> 8) & 0xFF) / Float32(255.0)) * Float32(2.0) - Float32(1.0)
+                        var nz = (Float32(p & 0xFF) / Float32(255.0)) * Float32(2.0) - Float32(1.0)
+                        n_vecs.append(Vec3(nx, ny, max(Float32(0.05), nz)).normalized())
+                    nrm_slot = self.upload_bc5_normal_texture(n_vecs, nw, nh, generate_mips=True)
                 if nrm_slot >= 0:
                     ma.set_normal_slot(nrm_slot)
         if m.orm_texture >= 0 and m.orm_texture < n_tex:
@@ -2054,7 +2116,7 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
         var out = AaaUploadedModel()
         for mi in range(len(model.meshes)):
             ref m = model.meshes[mi]
-            var ma = material_asset_from_native_mesh(m)
+            var ma = self.build_native_mesh_material(m, model, max_tex_dim)
             var mat_id = self.register_material(ma)
             out.material_ids.append(mat_id)
 
@@ -2080,6 +2142,15 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
                 sk_entry.bone_count = b_cnt
                 out.skinned_entries.append(sk_entry^)
         return out^
+
+    def add_morph_mesh(mut self, mesh: NativeMesh, mat_id: Int) -> AaaSkinnedMeshEntry:
+        """A node without a skin uses an identity palette, even when another node rigs this mesh."""
+        if len(mesh.joints) == 0 and len(mesh.weights) == 0:
+            return self.add_skinned_mesh(mesh, mat_id, 1)
+        var plain = mesh.copy()
+        plain.joints.clear()
+        plain.weights.clear()
+        return self.add_skinned_mesh(plain, mat_id, 1)
 
     def add_skinned_mesh(
         mut self, mesh: NativeMesh, mat_id: Int, bone_count: Int = 64
@@ -2158,8 +2229,9 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
         ref bind_pos = bind_opt.value()
         ref m = self.cpu_meshes[mid]
         var vc = len(bind_pos) // 3
-        if len(m.joints) < vc * 4 or len(m.weights) < vc * 4 or len(m.positions) < vc * 3:
+        if len(m.positions) < vc * 3:
             return
+        var rigged = len(m.joints) >= vc * 4 and len(m.weights) >= vc * 4
         var nb = len(cur_bones)
         for vi in range(vc):
             var p = Vec3(bind_pos[vi * 3], bind_pos[vi * 3 + 1], bind_pos[vi * 3 + 2])
@@ -2167,6 +2239,11 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
             for j in range(targets):
                 var offset = (j * vc + vi) * 3
                 p = p + Vec3(m.morph_positions[offset], m.morph_positions[offset+1], m.morph_positions[offset+2]) * morph_weights[j]
+            if not rigged:
+                m.positions[vi * 3] = p.x
+                m.positions[vi * 3 + 1] = p.y
+                m.positions[vi * 3 + 2] = p.z
+                continue
             var out_p = Vec3()
             var w_sum = Float32(0.0)
             for k in range(4):
@@ -2301,8 +2378,44 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
         var cb = min(255, max(0, Int(Float32(base_argb & 0xFF) * min(Float32(3.5), lb))))
         return pack_argb(cr, cg, cb, Int((base_argb >> 24) & 0xFF))
 
+    def _draw_tier0_mesh(mut self, world: RenderWorld, cam: Camera3D, mesh_id: Int, matrix: Mat4, material_id: Int):
+        if mesh_id < 0 or mesh_id >= len(self.cpu_meshes):
+            return
+        ref m = self.cpu_meshes[mesh_id]
+        var mat_idx = material_id if material_id >= 0 else self.cpu_mesh_materials[mesh_id]
+        var col = Self._modulate_env_argb(self._material_color_argb(mat_idx), world.sun_radiance, world.camera.exposure)
+        var n_tris = len(m.indices) // 3
+        var n_verts = len(m.positions) // 3
+        for t in range(n_tris):
+            var i0 = m.indices[t * 3 + 0]
+            var i1 = m.indices[t * 3 + 1]
+            var i2 = m.indices[t * 3 + 2]
+            if i0 < 0 or i1 < 0 or i2 < 0 or i0 >= n_verts or i1 >= n_verts or i2 >= n_verts:
+                continue
+            var p0 = matrix.transform_point(
+                Vec3(m.positions[i0 * 3 + 0], m.positions[i0 * 3 + 1], m.positions[i0 * 3 + 2])
+            )
+            var p1 = matrix.transform_point(
+                Vec3(m.positions[i1 * 3 + 0], m.positions[i1 * 3 + 1], m.positions[i1 * 3 + 2])
+            )
+            var p2 = matrix.transform_point(
+                Vec3(m.positions[i2 * 3 + 0], m.positions[i2 * 3 + 1], m.positions[i2 * 3 + 2])
+            )
+            var tri_col = col
+            if world.cluster_lights:
+                var cen = (p0 + p1 + p2) * Float32(1.0 / 3.0)
+                var fnrm = (p1 - p0).cross(p2 - p0)
+                tri_col = Self._apply_cluster_lights_tier0(
+                    col, cen, fnrm, world.cluster_lights, world.camera.exposure
+                )
+            self.cpu_canvas.draw_tri_3d_lit(cam, p0, p1, p2, tri_col, world.sun_dir)
+
     def _render_tier0_simd(mut self, world: RenderWorld, ui: UiDrawList) -> Bool:
-        self.cpu_canvas.clear(self.sky_top_rgb, self.sky_bottom_rgb)
+        if self.solid_background.x >= 0:
+            var rgb = Self._linear_to_argb_sky(self.solid_background)
+            self.cpu_canvas.clear(rgb, rgb)
+        else:
+            self.cpu_canvas.clear(self.sky_top_rgb, self.sky_bottom_rgb)
         var cam = Camera3D(
             screen_w=self.width,
             screen_h=self.height,
@@ -2311,42 +2424,18 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
             fov_deg=world.camera.fov_y_deg,
         )
         cam.near_z = max(Float32(0.05), world.camera.near_z)
+        cam.ortho_height = world.camera.ortho_height
+        cam.far_z = world.camera.far_z
         cam.up = world.camera.up
         cam.update_basis()
-        var has_clights = len(world.cluster_lights) > 0
 
-        for i in range(len(world.instances)):
-            ref inst = world.instances[i]
-            if inst.mesh_id < 0 or inst.mesh_id >= len(self.cpu_meshes):
-                continue
-            ref m = self.cpu_meshes[inst.mesh_id]
-            var mat_idx = inst.material_id if inst.material_id >= 0 else self.cpu_mesh_materials[inst.mesh_id]
-            var col = Self._modulate_env_argb(self._material_color_argb(mat_idx), world.sun_radiance, world.camera.exposure)
-            var n_tris = len(m.indices) // 3
-            var n_verts = len(m.positions) // 3
-            for t in range(n_tris):
-                var i0 = m.indices[t * 3 + 0]
-                var i1 = m.indices[t * 3 + 1]
-                var i2 = m.indices[t * 3 + 2]
-                if i0 < 0 or i1 < 0 or i2 < 0 or i0 >= n_verts or i1 >= n_verts or i2 >= n_verts:
-                    continue
-                var p0 = inst.world_mat.transform_point(
-                    Vec3(m.positions[i0 * 3 + 0], m.positions[i0 * 3 + 1], m.positions[i0 * 3 + 2])
-                )
-                var p1 = inst.world_mat.transform_point(
-                    Vec3(m.positions[i1 * 3 + 0], m.positions[i1 * 3 + 1], m.positions[i1 * 3 + 2])
-                )
-                var p2 = inst.world_mat.transform_point(
-                    Vec3(m.positions[i2 * 3 + 0], m.positions[i2 * 3 + 1], m.positions[i2 * 3 + 2])
-                )
-                var tri_col = col
-                if has_clights:
-                    var cen = (p0 + p1 + p2) * Float32(1.0 / 3.0)
-                    var fnrm = (p1 - p0).cross(p2 - p0)
-                    tri_col = Self._apply_cluster_lights_tier0(
-                        col, cen, fnrm, world.cluster_lights, world.camera.exposure
-                    )
-                self.cpu_canvas.draw_tri_3d_lit(cam, p0, p1, p2, tri_col, world.sun_dir)
+        for packet in world.instances:
+            if packet.batch_count:
+                for member_index in range(packet.batch_start, packet.batch_start + packet.batch_count):
+                    ref member = world.batch_members[member_index]
+                    self._draw_tier0_mesh(world, cam, packet.mesh_id, member.world_mat, member.material_override)
+            else:
+                self._draw_tier0_mesh(world, cam, packet.mesh_id, packet.world_mat, packet.material_id)
 
         for v_i in range(len(world.vat_instances)):
             ref vi = world.vat_instances[v_i]
@@ -2633,6 +2722,7 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
         gpu.sun_radiance = world.sun_radiance
         gpu.ibl_intensity = world.ibl_intensity
         gpu.exposure = world.camera.exposure
+        gpu.solid_background = self.solid_background
         gpu.ui_time_sec = self.ui_time_sec
         gpu.ui_dpi_scale = self.ui_dpi_scale
         gpu.ui_global_flags = self.ui_global_flags
@@ -2647,9 +2737,14 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
             cam_target=world.camera.target,
             fov_y_deg=world.camera.fov_y_deg,
             near_z=world.camera.near_z,
+            far_z=world.camera.far_z,
+            ortho_height=world.camera.ortho_height,
         )
         for i in range(len(world.instances)):
             ref inst = world.instances[i]
+            if inst.batch_count:
+                gpu.draw_batch(world.batch_members, inst.batch_start, inst.batch_count)
+                continue
             gpu.draw_instance(
                 inst.mesh_id,
                 inst.world_mat,
@@ -2690,6 +2785,7 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
             self.width,
             self.height,
             world.camera.up,
+            ortho_height=world.camera.ortho_height,
         )
         _ = world.overlay_lines.emit_to_ui_draw_list(
             gpu.ui_draw_list,
@@ -2700,6 +2796,7 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
             self.width,
             self.height,
             world.camera.up,
+            ortho_height=world.camera.ortho_height,
         )
         var ok = gpu.render_frame(capture_readback=capture_readback, force_readback=force_readback)
         if self.gpu_slot[0].swapchain_out_of_date:

@@ -11,6 +11,7 @@ from std.memory import bitcast
 from flint.core.math import Vec3
 from flint.render.spirv import AaaSpirvModule, MODEL_GL_COMPUTE
 from flint.render.aaa_visbuffer import (
+    emit_camera_ray,
     AAA_PUSH_WORDS,
     BIND_AAA_GLOBALS,
     BIND_AAA_HDR_OUT,
@@ -185,20 +186,9 @@ def oit_and_6way_volumetric_shader() -> List[UInt32]:
 
     var fw = s.float_from_uint(w_u)
     var fh = s.float_from_uint(h_u)
-    var cam_x = s.load_float(b_globals, s.uint(32))
-    var cam_y = s.load_float(b_globals, s.uint(33))
-    var cam_z = s.load_float(b_globals, s.uint(34))
     var fwd_x = s.load_float(b_globals, s.uint(36))
     var fwd_y = s.load_float(b_globals, s.uint(37))
     var fwd_z = s.load_float(b_globals, s.uint(38))
-    var tan_x = s.load_float(b_globals, s.uint(39))
-    var rgt_x = s.load_float(b_globals, s.uint(40))
-    var rgt_y = s.load_float(b_globals, s.uint(41))
-    var rgt_z = s.load_float(b_globals, s.uint(42))
-    var tan_y = s.load_float(b_globals, s.uint(43))
-    var up_x = s.load_float(b_globals, s.uint(44))
-    var up_y = s.load_float(b_globals, s.uint(45))
-    var up_z = s.load_float(b_globals, s.uint(46))
     var sun_x = s.load_float(b_globals, s.uint(48))
     var sun_y = s.load_float(b_globals, s.uint(49))
     var sun_z = s.load_float(b_globals, s.uint(50))
@@ -212,12 +202,8 @@ def oit_and_6way_volumetric_shader() -> List[UInt32]:
 
     var ndc_x = s.fsub(s.fmul(s.fdiv(s.fadd(s.float_from_uint(px), s.float(0.5)), fw), s.float(2.0)), s.float(1.0))
     var ndc_y = s.fsub(s.float(1.0), s.fmul(s.fdiv(s.fadd(s.float_from_uint(py), s.float(0.5)), fh), s.float(2.0)))
-    var rd = emit_vec3_normalize(
-        s,
-        s.fma(rgt_x, s.fmul(ndc_x, tan_x), s.fma(up_x, s.fmul(ndc_y, tan_y), fwd_x)),
-        s.fma(rgt_y, s.fmul(ndc_x, tan_x), s.fma(up_y, s.fmul(ndc_y, tan_y), fwd_y)),
-        s.fma(rgt_z, s.fmul(ndc_x, tan_x), s.fma(up_z, s.fmul(ndc_y, tan_y), fwd_z)),
-    )
+    var camera_ray = emit_camera_ray(s, b_globals, ndc_x, ndc_y)
+    var rd = camera_ray.direction
 
     var hdr_base = s.imul(pix_idx, s.uint(8))
     var opaque_z = s.load_float(b_hdr, s.iadd(hdr_base, s.uint(3)))
@@ -239,9 +225,9 @@ def oit_and_6way_volumetric_shader() -> List[UInt32]:
     var rad = s.load_float(b_oit, s.iadd(p_off, s.uint(3)))
 
     # Ray-sphere intersection against billowing plume / glass lens
-    var ocx = s.fsub(cx, cam_x)
-    var ocy = s.fsub(cy, cam_y)
-    var ocz = s.fsub(cz, cam_z)
+    var ocx = s.fsub(cx, camera_ray.origin[0])
+    var ocy = s.fsub(cy, camera_ray.origin[1])
+    var ocz = s.fsub(cz, camera_ray.origin[2])
     var t_ca = emit_vec3_dot(s, ocx, ocy, ocz, rd[0], rd[1], rd[2])
     var d2 = s.fsub(emit_vec3_dot(s, ocx, ocy, ocz, ocx, ocy, ocz), s.fmul(t_ca, t_ca))
     var rad2 = s.fmul(rad, rad)
@@ -270,9 +256,9 @@ def oit_and_6way_volumetric_shader() -> List[UInt32]:
     var em_sum = s.fadd(em_r, s.fadd(em_g, em_b))
     var is_holo = s.logical_or(s.ieq(kind, s.uint(2)), s.logical_and(s.ieq(kind, s.uint(1)), s.fgt(em_sum, s.float(0.20))))
 
-    var hit_wx = s.fma(rd[0], t_mid, cam_x)
-    var hit_wy = s.fma(rd[1], t_mid, cam_y)
-    var hit_wz = s.fma(rd[2], t_mid, cam_z)
+    var hit_wx = s.fma(rd[0], t_mid, camera_ray.origin[0])
+    var hit_wy = s.fma(rd[1], t_mid, camera_ray.origin[1])
+    var hit_wz = s.fma(rd[2], t_mid, camera_ray.origin[2])
 
     # Fresnel Rim Hologram Grazing Modulation: translucent core + glowing silhouette rim + scanlines
     var cos_v_h = s.nclamp(chord_norm, s.float(0.0), s.float(1.0))
@@ -344,9 +330,9 @@ def oit_and_6way_volumetric_shader() -> List[UInt32]:
 
     for st_i in range(4):
         var t_s = s.fma(s.float(Float32(st_i) * Float32(0.25) + Float32(0.125)), seg_len, t_en)
-        var sx_w = s.fma(rd[0], t_s, cam_x)
-        var sy_w = s.fma(rd[1], t_s, cam_y)
-        var sz_w = s.fma(rd[2], t_s, cam_z)
+        var sx_w = s.fma(rd[0], t_s, camera_ray.origin[0])
+        var sy_w = s.fma(rd[1], t_s, camera_ray.origin[1])
+        var sz_w = s.fma(rd[2], t_s, camera_ray.origin[2])
         var lx_p = s.fmul(s.fsub(sx_w, cx), inv_r)
         var ly_p = s.fmul(s.fsub(sy_w, cy), inv_r)
         var lz_p = s.fmul(s.fsub(sz_w, cz), inv_r)

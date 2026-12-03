@@ -1,0 +1,214 @@
+"""Bake sketch geometry, material maps and scene lighting into a portable WebGL take."""
+from std.collections import Dict
+from flint.core.serial import BlobWriter
+from flint.ecs.world import Entity
+from flint.platform.os import write_bytes
+from flint.render.material_graph import MAT_FLAG_ALPHA_BLEND, MaterialAsset
+from flint.render.render_world import RenderWorld, ScalableRenderer
+from flint.render.texture_bake import TextureBake
+from flint.sketch.host import SketchHostContext
+from flint.sketch.stage import Stage3D, _mesh_signature
+
+
+struct _TextureTable(Movable):
+    var data: BlobWriter
+    var ids: Dict[UInt64, Int]
+
+    def __init__(out self):
+        self.data = BlobWriter()
+        self.ids = Dict[UInt64, Int]()
+
+    def image(mut self, source: TextureBake, slot: UInt16) -> UInt32:
+        var index = Int(slot)
+        if index >= len(source.images):
+            return 0  # zero selects the viewer's default surface
+        var key = (UInt64(source.revisions[index]) << 32) | UInt64(index)
+        var known = self.ids.get(key)
+        if known:
+            return UInt32(known.value())
+        var id = len(self.ids) + 1
+        self.ids[key] = id
+        ref texture = source.images[index]
+        self.data.u32(UInt32(texture.width))
+        self.data.u32(UInt32(texture.height))
+        for y in range(texture.height):
+            for x in range(texture.width):
+                var c = texture.pixels[y*texture.width+x]
+                self.data.u8(UInt8(c >> 16))
+                self.data.u8(UInt8(c >> 8))
+                self.data.u8(UInt8(c))
+                self.data.u8(UInt8(c >> 24))
+        return UInt32(id)
+
+    def material(mut self, mut draw: BlobWriter, mat: MaterialAsset, source: TextureBake):
+        draw.vec3(mat.base_color)
+        draw.vec3(mat.emissive)
+        draw.f32(mat.roughness)
+        draw.f32(mat.metallic)
+        draw.f32(mat.opacity)
+        draw.f32(mat.alpha_cutoff)
+        draw.f32(mat.uv_scale_x)
+        draw.f32(mat.uv_scale_y)
+        draw.f32(mat.clearcoat)
+        draw.f32(mat.clearcoat_roughness)
+        draw.u32(UInt32((mat.flags & MAT_FLAG_ALPHA_BLEND) != 0 or mat.opacity < 1 and mat.alpha_cutoff == 0))
+        draw.u32(self.image(source, mat.albedo_slot))
+        draw.u32(self.image(source, mat.normal_slot))
+        draw.u32(self.image(source, mat.orm_slot))
+        draw.u32(self.image(source, mat.emissive_slot))
+
+
+struct _ScenePaths(Movable):
+    """Intern named ancestry across frames. Unnamed transform nodes are transparent."""
+    var names: Dict[String, Int]
+    var nodes: Dict[UInt64, Int]
+    var strings: BlobWriter
+    var paths: BlobWriter
+
+    def __init__(out self):
+        self.names = Dict[String, Int]()
+        self.nodes = Dict[UInt64, Int]()
+        self.strings = BlobWriter()
+        self.paths = BlobWriter()
+
+    def path(mut self, stage: Stage3D, handle: Int, mut cache: Dict[Int, Int]) -> Int:
+        if handle < 0:
+            return 0
+        var known = cache.get(handle, -1)
+        if known >= 0:
+            return known
+        var parent = self.path(stage, stage.parent_of(handle), cache)
+        var name = stage.name_of(handle)
+        if name:
+            var label = self.names.get(name, -1)
+            if label < 0:
+                label = len(self.names)
+                self.names[name] = label
+                self.strings.text(name)
+            var key = (UInt64(parent) << 32) | UInt64(label)
+            var node = self.nodes.get(key, 0)
+            if node == 0:
+                node = len(self.nodes)+1
+                self.nodes[key] = node
+                self.paths.u32(UInt32(parent))
+                self.paths.u32(UInt32(label))
+            parent = node
+        cache[handle] = parent
+        return parent
+
+
+def bake_web_scene(mut host: SketchHostContext, path: String, count: Int, fps: Int, allow_empty: Bool = False) -> Bool:
+    var hierarchy = _ScenePaths()
+    var geometries = BlobWriter()
+    var frames = BlobWriter()
+    var textures = _TextureTable()
+    var mesh_ids = Dict[UInt64, Int]()
+    var view = host.stage.camera_view()
+    var dt = 1 / Float32(fps)
+    for frame in range(count):
+        host._guest_step_status = 0
+        if not host.step_one_frame(0 if frame == 0 else dt) or host._guest_step_status != 0:
+            return False
+        if frame == 0:
+            view = host.stage.camera_view()
+        ref world = host.stage.app.resources.get_ptr[RenderWorld]().value()[]
+        ref renderer = host.stage.app.resources.get_ptr[ScalableRenderer]().value()[]
+        frames.vec3(world.sun_dir)
+        frames.vec3(world.sun_radiance)
+        frames.f32(world.ibl_intensity)
+        frames.f32(world.camera.exposure)
+        var sky_top = renderer.sky_top_rgb
+        var sky_bottom = renderer.sky_bottom_rgb
+        if renderer.solid_background.x >= 0:
+            sky_top = ScalableRenderer._linear_to_argb_sky(renderer.solid_background)
+            sky_bottom = sky_top
+        frames.u32(sky_top)
+        frames.u32(sky_bottom)
+        frames.u32(UInt32(len(world.cluster_lights)))
+        for light in world.cluster_lights:
+            frames.vec3(light.position)
+            frames.f32(light.radius)
+            frames.vec3(light.radiance)
+            frames.f32(Float32(light.kind))
+            frames.vec3(light.axis_u)
+            frames.f32(light.param0)
+            frames.vec3(light.axis_v)
+            frames.f32(light.param1)
+        var draw = BlobWriter()
+        var objects = 0
+        var frame_ids = Dict[Int, Int]()
+        var ancestry = Dict[Int, Int]()
+        for mr in world.instances:
+            if mr.mesh_id < 0 or mr.mesh_id >= len(renderer.cpu_meshes):
+                continue
+            var id = frame_ids.get(mr.mesh_id, -1)
+            if id < 0:
+                ref mesh = renderer.cpu_meshes[mr.mesh_id]
+                var key = _mesh_signature(mesh)
+                id = mesh_ids.get(key, -1)
+                if id < 0:
+                    id = len(mesh_ids)
+                    mesh_ids[key] = id
+                    geometries.u32(UInt32(len(mesh.positions)))
+                    for v in mesh.positions:
+                        geometries.f32(v)
+                    geometries.u32(UInt32(len(mesh.normals)))
+                    for n in mesh.normals:
+                        geometries.f32(n)
+                    geometries.u32(UInt32(len(mesh.texcoords)))
+                    for uv in mesh.texcoords:
+                        geometries.f32(uv)
+                    var vertex_colors = mesh.vertex_count() * 4
+                    if len(mesh.colors) == vertex_colors:
+                        geometries.u32(UInt32(vertex_colors))
+                        geometries.data.extend(mesh.colors.copy())
+                    else:
+                        geometries.u32(0)
+                    geometries.u32(UInt32(len(mesh.indices)))
+                    for index in mesh.indices:
+                        geometries.u32(UInt32(index))
+                frame_ids[mr.mesh_id] = id
+            var handle = host.stage.handle_for(Entity.from_bits(mr.entity_id))
+            var path_id = hierarchy.path(host.stage, handle, ancestry)
+            for i in range(max(1, mr.batch_count)):
+                draw.u32(UInt32(handle))
+                draw.u32(UInt32(path_id))
+                draw.u32(UInt32(id))
+                var matrix = mr.world_mat.copy()
+                var material = mr.material_id
+                if mr.batch_count:
+                    ref member = world.batch_members[mr.batch_start+i]
+                    matrix = member.world_mat.copy()
+                    material = member.material_override
+                comptime for j in range(16):
+                    draw.f32(matrix.values[j])
+                if material < 0:
+                    material = renderer.cpu_mesh_materials[mr.mesh_id]
+                if material >= 0 and material < len(renderer.materials):
+                    textures.material(draw, renderer.materials[material], renderer.texture_bake)
+                else:
+                    textures.material(draw, MaterialAsset(), renderer.texture_bake)
+                objects += 1
+        frames.u32(UInt32(objects))
+        frames.data.extend(draw.data.copy())
+    if len(mesh_ids) == 0 and not allow_empty:
+        print("[Flint Sketch Host] No visible triangle meshes for the browser preview.")
+        return False
+    var out = BlobWriter()
+    out.u32(4)
+    out.u32(UInt32(fps))
+    out.u32(UInt32(count))
+    out.vec3(view.eye)
+    out.vec3(view.target)
+    out.f32(view.fov_deg)
+    out.f32(view.ortho_height)
+    out.u32(UInt32(len(mesh_ids)))
+    out.data.extend(geometries.data.copy())
+    out.u32(UInt32(len(textures.ids)))
+    out.data.extend(textures.data.data.copy())
+    out.data.extend(frames.data.copy())
+    out.u32(UInt32(len(hierarchy.names)))
+    out.data.extend(hierarchy.strings.data.copy())
+    out.u32(UInt32(len(hierarchy.nodes)))
+    out.data.extend(hierarchy.paths.data.copy())
+    return write_bytes(path, out.data)

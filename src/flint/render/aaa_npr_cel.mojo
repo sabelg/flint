@@ -49,6 +49,7 @@ from flint.render.aaa_visbuffer import (
     emit_mat4_mul_dir,
     emit_mat4_mul_point,
     emit_ray_barycentrics,
+    emit_camera_ray,
     emit_vec3_cross,
     emit_vec3_dot,
     emit_vec3_normalize,
@@ -687,20 +688,6 @@ def aaa_npr_cel_shade_shader() -> List[UInt32]:
     # Shared exact 3-Ray differential geometry decode for Cel & Stylized VFX pixels
     var fw = s.float_from_uint(w_u)
     var fh = s.float_from_uint(h_u)
-    var cam_x = s.load_float(b_globals, s.uint(32))
-    var cam_y = s.load_float(b_globals, s.uint(33))
-    var cam_z = s.load_float(b_globals, s.uint(34))
-    var fwd_x = s.load_float(b_globals, s.uint(36))
-    var fwd_y = s.load_float(b_globals, s.uint(37))
-    var fwd_z = s.load_float(b_globals, s.uint(38))
-    var tan_x = s.load_float(b_globals, s.uint(39))
-    var rgt_x = s.load_float(b_globals, s.uint(40))
-    var rgt_y = s.load_float(b_globals, s.uint(41))
-    var rgt_z = s.load_float(b_globals, s.uint(42))
-    var tan_y = s.load_float(b_globals, s.uint(43))
-    var up_x = s.load_float(b_globals, s.uint(44))
-    var up_y = s.load_float(b_globals, s.uint(45))
-    var up_z = s.load_float(b_globals, s.uint(46))
     var jit_x = s.load_float(b_globals, s.uint(101))
     var jit_y = s.load_float(b_globals, s.uint(102))
 
@@ -711,24 +698,12 @@ def aaa_npr_cel_shade_shader() -> List[UInt32]:
     var ndc_x1 = s.fsub(s.fmul(s.fdiv(s.fadd(fx0, s.float(1.0)), fw), s.float(2.0)), s.float(1.0))
     var ndc_y1 = s.fsub(s.float(1.0), s.fmul(s.fdiv(s.fadd(fy0, s.float(1.0)), fh), s.float(2.0)))
 
-    var ray_c = emit_vec3_normalize(
-        s,
-        s.fma(rgt_x, s.fmul(ndc_x, tan_x), s.fma(up_x, s.fmul(ndc_y, tan_y), fwd_x)),
-        s.fma(rgt_y, s.fmul(ndc_x, tan_x), s.fma(up_y, s.fmul(ndc_y, tan_y), fwd_y)),
-        s.fma(rgt_z, s.fmul(ndc_x, tan_x), s.fma(up_z, s.fmul(ndc_y, tan_y), fwd_z)),
-    )
-    var ray_dx = emit_vec3_normalize(
-        s,
-        s.fma(rgt_x, s.fmul(ndc_x1, tan_x), s.fma(up_x, s.fmul(ndc_y, tan_y), fwd_x)),
-        s.fma(rgt_y, s.fmul(ndc_x1, tan_x), s.fma(up_y, s.fmul(ndc_y, tan_y), fwd_y)),
-        s.fma(rgt_z, s.fmul(ndc_x1, tan_x), s.fma(up_z, s.fmul(ndc_y, tan_y), fwd_z)),
-    )
-    var ray_dy = emit_vec3_normalize(
-        s,
-        s.fma(rgt_x, s.fmul(ndc_x, tan_x), s.fma(up_x, s.fmul(ndc_y1, tan_y), fwd_x)),
-        s.fma(rgt_y, s.fmul(ndc_x, tan_x), s.fma(up_y, s.fmul(ndc_y1, tan_y), fwd_y)),
-        s.fma(rgt_z, s.fmul(ndc_x, tan_x), s.fma(up_z, s.fmul(ndc_y1, tan_y), fwd_z)),
-    )
+    var center_ray = emit_camera_ray(s, b_globals, ndc_x, ndc_y)
+    var ray_c = center_ray.direction
+    var neighbor_x = emit_camera_ray(s, b_globals, ndc_x1, ndc_y)
+    var ray_dx = neighbor_x.direction
+    var neighbor_y = emit_camera_ray(s, b_globals, ndc_x, ndc_y1)
+    var ray_dy = neighbor_y.direction
 
     var inst_id = s.bit_or(
         s.shr(vis0, s.uint(22)),
@@ -749,13 +724,14 @@ def aaa_npr_cel_shade_shader() -> List[UInt32]:
 
     var bary = emit_ray_barycentrics(
         s,
-        cam_x, cam_y, cam_z,
+        center_ray.origin[0], center_ray.origin[1], center_ray.origin[2],
         ray_c[0], ray_c[1], ray_c[2],
         ray_dx[0], ray_dx[1], ray_dx[2],
         ray_dy[0], ray_dy[1], ray_dy[2],
         p0[0], p0[1], p0[2],
         p1[0], p1[1], p1[2],
         p2[0], p2[1], p2[2],
+        neighbor_x.origin, neighbor_y.origin,
     )
     var b1 = bary[0]
     var b2 = bary[1]

@@ -1,6 +1,6 @@
 # Flint Art Recipes — Creative 3D & Studio Copilot Cookbook
 
-> Verified Mojo 1.2 & Studio MCP v2 recipes for `flint.sketch` (`Stage3D`), `flint.procedural` (`shapes`, `scatter`, `TexCanvas`, `mat_*`), `SurfaceShader` (`flint.render.surface_shader` + `shader_dsl`), sub-second `flint.sh sketch` hot-reload, and zero-compile Studio Art MCP v2 tools.
+> Verified Mojo 1.2 & Studio MCP v2 recipes for `flint.sketch` (`Stage3D`), `flint.procedural` (`shapes`, `scatter`, `TexCanvas`, `mat_*`), `SurfaceShader` (`flint.render.surface_shader` + `shader_dsl`), live `flint.sh sketch` hot-reload, and zero-compile Studio Art MCP v2 tools.
 
 ---
 
@@ -16,7 +16,12 @@
 - `"stylized_meadow"` — Crisp bright daylight, saturated foliage-friendly contrast
 - `"void_gallery"` — Minimal dark backdrop for sculpture & shader lookdev
 
-### Minimal 40-Line Scene Template
+### First sketch
+
+`bash tools/flint.sh sketch --new cube.mojo` creates an editable spinning cube. Run `bash tools/flint.sh sketch cube.mojo` and press **F6** to change its speed. Continue with [the miniature car](../examples/sketches/learn/miniature_car.mojo) to pick geometry and edit a local palette module while the window is open.
+
+### Lit scene with a rotating torus
+
 ```mojo
 from flint.core.math import Vec3
 from flint.procedural.shapes import box, sphere, torus
@@ -24,8 +29,10 @@ from flint.procedural.textures import mat_clay, mat_emissive, mat_glass, mat_pbr
 from flint.sketch import Stage3D
 
 def _on_frame(mut stage: Stage3D, dt: Float32):
-    # Non-raising callback (`thin -> None`); use deterministic stage.time_sec!
-    _ = stage.tweak_get("orbit.speed")
+    var ring = stage.find("ring")
+    var angles = stage.rotation(ring)
+    angles.x += dt * stage.tweak_get("orbit.speed") * 45
+    stage.set_rot(ring, angles)
 
 def main():
     var stage = Stage3D("Hello Stage", mood="golden_hour")
@@ -33,7 +40,7 @@ def main():
 
     _ = stage.add(box(14.0, 0.4, 14.0), mat_clay(Vec3(0.24, 0.25, 0.28)), pos=Vec3(0.0, -0.2, 0.0))
     _ = stage.add(sphere(0.95, segs=32), mat_pbr(Vec3(0.86, 0.62, 0.24), roughness=0.22, metallic=0.9), pos=Vec3(-1.4, 0.95, 0.0))
-    _ = stage.add(torus(0.75, 0.22), mat_glass(Vec3(0.55, 0.88, 0.98), roughness=0.05, ior=1.5), pos=Vec3(1.4, 1.05, 0.0))
+    _ = stage.add(torus(0.75, 0.22), mat_glass(Vec3(0.55, 0.88, 0.98), roughness=0.05, ior=1.5), pos=Vec3(1.4, 1.05, 0.0), name="ring")
     _ = stage.add(sphere(0.28), mat_emissive(Vec3(1.0, 0.55, 0.18), intensity=8.0), pos=Vec3(0.0, 2.2, 0.0))
 
     stage.water_plane(y=-0.05, absorption=Vec3(0.30, 0.10, 0.05), wave_scale=0.8, foam=0.25)
@@ -79,6 +86,43 @@ def build_forest(mut stage: Stage3D):
 
 ---
 
+### Geometry that changes each frame
+
+Use `stage.update_geometry(handle, mesh)` for a fixed-topology mesh whose positions or normals change. Identical instances can share their original geometry. The first edit detaches that object, and subsequent edits reuse its renderer slot. Pass positions with the same vertex count and optional matching normals. If you supply indices, keep their original order.
+
+For connected paths, `stage.line(path, mat, width=0.025)` takes a `List[Vec3]`. Move the points with `stage.update_line(handle, path, width=0.025)`. Use `stage.points(points, mat, size=0.05)` and `stage.update_points(handle, points, size=0.05)` for point clouds. Width and diameter are in scene units. Each polyline or cloud is a single pickable, depth-tested mesh. Keep the number of control points fixed during updates.
+
+For filaments that need to stay legible at a distance, use
+`stage.stroke(path, mat, width_px=2.0, tip_width_px=1.0)`. The ribbon faces the
+camera, tapers along the path, and participates in depth testing and picking.
+Call `stage.update_stroke(handle, path, width_px=2.0, tip_width_px=1.0)` to
+animate its control points. Both widths are measured in output pixels.
+
+### A school of moving instances
+
+`instances(mesh, material, transforms, materials)` creates one scene root with a
+shared mesh. Supply a list of local `Mat4` transforms. An optional equally sized
+list of registered material IDs picks the color or surface of each instance.
+Use `-1` for the root's default material. Move the root to move the whole batch.
+
+```mojo
+var red = mat_emissive(Vec3(0.95, 0.04, 0.02))
+var red_id = stage.register_material(red)
+var school = stage.instances(fish_mesh, blue, matrices)
+_ = stage.update_instances(school, 0, matrices)
+_ = stage.set_instance_materials(school, 17, [red_id])
+var hit = stage.pick(stage.pointer_x(), stage.pointer_y())
+if hit.handle == school:
+    print(hit.instance_index)
+```
+
+Both edit methods accept a starting index and a consecutive range. Each update
+crosses the live guest bridge once. Vulkan extracts one packet for the school and draws its 1,024 fish
+in one indexed visibility draw. Each fish keeps its own material and previous
+transform. For opaque fixed-resolution geometry, each meshlet takes one draw per contiguous group.
+The hardware clips and depth-tests every submitted member, so offscreen or occluded copies still cost vertex work.
+Meshes with multiple levels of detail use the meshlet culler. Cutouts and blended materials keep their own passes. [Run the 1,024-fish sketch](../examples/sketches/learn/school.mojo).
+
 ## 3. Procedural Textures (`TexCanvas`) & Expressive Material Presets (`mat_*`)
 
 `TexCanvas(w, h)` runs pure-Mojo deterministic patterns (`simplex2d`, `simplex3d`, `fbm`, `ridged`, `voronoi`, `worley`, `checker`, `brick`, `wood_grain`, `marble`, `gradient`) and 2D drawing (`fill_rect`, `fill_circle`, `stroke_line`, `blur`), then bakes tangent-space normals and ORM maps in one call via `bake_pbr_maps(...)` (automatically respecting `AaaMaterial`'s `0..254` bindless slot budget).
@@ -104,6 +148,13 @@ def make_weathered_stone() -> StageMaterial:
     return mat_pbr(Vec3(0.85, 0.87, 0.90), roughness=0.8, metallic=0.0, albedo_tex=albedo, normal_tex=maps.normal, rough_tex=maps.orm)
 ```
 
+To paint light on glass, pass a UV-mapped mesh and
+`mat_glass(tint, emission=Vec3(0.9, 2.8, 3.0), surface_tex=canvas)`.
+On Vulkan the sRGB map scales the surface color and emitted light at each texel.
+The CPU preview uses the canvas's mean emission color. Transmission tint,
+density, and opacity are uniform across the mesh. Wrap cylindrical UVs by
+duplicating the first vertex at the end of each ring with `u=1`.
+
 ### All 8 `mat_*` Material Constructors
 1. `mat_pbr(color, roughness=0.5, metallic=0.0, albedo_tex=..., normal_tex=..., rough_tex=...)`
 2. `mat_emissive(color, intensity=4.0)`
@@ -115,6 +166,50 @@ def make_weathered_stone() -> StageMaterial:
 8. `mat_clay(color, roughness=0.88)`
 
 ---
+
+### Imported models, clips, and file textures
+
+`load_model` reads a binary glTF 2.0 file and returns a stage group. It preserves the active scene's node hierarchy and materials. Instances of the same file share static geometry and materials. Each instance has its own clip clock, and each skinned mesh has its own vertex stream and bone palette. Loose paths are relative to the working directory or absolute. For release bundles, use a project asset path such as `assets/chars/hero.glb`. The generated launcher mounts the cooked pack, including the authored GLB hierarchy and embedded materials. Standalone PNG and JPEG textures use the pack's compressed mipmaps.
+
+During `flint.sh sketch`, saving a GLB or texture loaded by the sketch rebuilds the current scene in the same host once the changed files decode. Camera controls, tweaks and `state_get` values carry over. Model roots with the same name are matched in creation order. Their active clip, playback position, speed and pause state are restored when that clip still exists. A crossfade keeps its progress when both clips exist. An interrupted crossfade can also restore its captured pose when the node hierarchy and shape-key widths match. Otherwise playback continues on the destination clip.
+
+```mojo
+var dancer = stage.load_model("examples/test_harness_game/assets/chars/hero.glb")
+var partner = stage.load_model("examples/test_harness_game/assets/chars/hero.glb")
+if dancer >= 0 and partner >= 0:
+    stage.set_pos(partner, Vec3(1.5, 0.0, 0.0))
+    _ = stage.play_clip(dancer, "Idle")
+    _ = stage.play_clip(partner, "Run")
+    _ = stage.pause_clip(partner)
+    var hand = stage.model_node(dancer, "Hand.R")
+    if hand >= 0:
+        _ = stage.add(box(0.1, 0.1, 0.1), mat_pbr(), parent=hand)
+```
+
+Use `seek_clip(root, seconds)` to sample an exact pose while paused or playing.
+Time clamps to the clip endpoints. Seeking ends a crossfade.
+`set_clip_rate(root, -1)` plays backwards. Speed and pause are independent for
+each actor. `crossfade_clip(root, "Run", 0.35)` advances both clips while blending
+translation, rotation, scale, and shape weights over 0.35 seconds. Interrupting
+a transition blends from the current visible pose. Shape-key animation works
+on meshes with or without a skeleton. Use `resume_clip(root)` to continue and
+`clip_time(root)` to read the active clip time. `play_clip` restarts a clip and
+`loop=False` holds the endpoint. Missing models or nodes return `-1`. A missing
+clip returns `False`.
+
+```mojo
+var color_map = stage.load_texture("examples/fern/frond.png", "albedo")
+if color_map >= 0:
+    var paint = mat_pbr(albedo_tex=color_map, roughness=0.65)
+    _ = stage.register_material(paint)
+    _ = stage.add(box(1, 1, 1), paint)
+    var second = stage.add(box(1, 1, 1), paint, pos=Vec3(2, 0, 0))
+    paint.asset.roughness = 0.2
+    _ = stage.update_material(paint)             # updates both boxes
+    _ = stage.set_material(second, mat_clay(Vec3(0.8, 0.5, 0.3)))   # changes the second box
+```
+
+`load_texture` supports PNG and JPEG. Choose `"albedo"` for sRGB color, `"normal"` for tangent-space normals, or `"orm"` for packed occlusion/roughness/metalness data. It returns `-1` when decoding or upload fails, including on the Tier-0 renderer. `update_material` edits a registered PBR material. Shader code can be replaced through `hotswap_surface_shader`. After a live sketch rebuild, reacquire handles and register the descriptors in the new scene.
 
 ## 4. Inline `SurfaceShader` & `shader_dsl` Math (`flint.render.*`)
 
@@ -154,13 +249,16 @@ def _aurora_eval(mut dsl: ShaderDsl, inp: SurfaceShaderInputs) -> SurfaceShaderO
 
 ---
 
-## 5. Sub-Second Live Hot-Reload (`bash tools/flint.sh sketch`)
+## 5. Live Hot-Reload (`bash tools/flint.sh sketch`)
 
 ```bash
-bash tools/flint.sh sketch examples/sketches/07_surface_shader_gallery.mojo           # -O0 (~1s) live window
+bash tools/flint.sh sketch examples/sketches/07_surface_shader_gallery.mojo           # -O0 live window
 bash tools/flint.sh sketch examples/sketches/07_surface_shader_gallery.mojo --release # -O3 live window
 bash tools/flint.sh sketch path/to/art.mojo --shots --out build/shot.png              # headless/offscreen PNG
+bash tools/flint.sh sketch path/to/art.mojo --frames 96 --fps 24 --out build/frames
 ```
+The watcher follows local Mojo imports, including nested packages. Editing a sibling module such as `paint.mojo` rebuilds the sketch and preserves its window, camera and tweak values. A compiler error leaves the previous scene running.
+
 Guest compatibility rules:
 - Define `def main():` at column 0 and end with `stage.run()`.
 - Register animation/tweaks via `stage.on_frame(_cb)` (`thin -> None`, non-raising); do not access `stage.app` or `stage.step()`.
@@ -193,3 +291,197 @@ All 7 Art MCP tools execute with zero Mojo recompiles. Prefer **`scene.batch_app
 }
 ```
 8. **`render.capture_viewport`**: `{"output_path": "build/lookdev_v1.png", "width": 640, "height": 360, "reference_path": "build/lookdev_v0.png"}`.
+
+### Switch cameras and edit the look
+
+Save the current view before switching to a top-down camera. A positive
+`ortho_height` is the visible vertical span in world units. Orbit, pan and
+zoom work in both projections. Disable them for a scripted camera.
+
+```mojo
+from flint.core.math import Vec3
+from flint.sketch import StageCamera
+
+var orbit = stage.camera_view()
+stage.use_camera(StageCamera(Vec3(0, 8, 0), Vec3(), ortho_height=6))
+stage.set_camera_controls(False)
+# Draw or capture the top-down view here.
+stage.use_camera(orbit)
+stage.set_camera_controls(True)
+```
+
+`set_background(Vec3(...))` takes linear RGB. `use_sky_background()` restores
+the sky. Both preserve the environment used for lighting. Use
+`set_environment_intensity(value)` for image-based lighting and
+`set_exposure(value)` for the camera. `set_light(handle, color, intensity)`
+edits an existing point or spot light. `set_bloom(intensity, threshold)`
+returns whether the active renderer supports bloom.
+
+## Paint a mesh in the live sketch
+
+Create the paint surface once during scene construction and bind its returned slot as a material's albedo map. On Vulkan, a brush stroke updates the pixels in that allocation. Give each editable surface a unique name. Names belong to the current scene. Rebuilds recreate the canvas from its initial contents.
+
+```mojo
+var paper = TexCanvas(512, 256, 0xFFEFE2BF)
+var slot = stage.create_paint_texture("glaze", paper)
+var clay = mat_pbr(Vec3(1, 1, 1), albedo_tex=slot)
+```
+
+In the frame callback use `hit = stage.pick(x, y)`. A hit supplies `face_index`, and a mesh with UV0 supplies `has_uv` and `uv`. Convert those coordinates to texels, clamp the stamp to the image bounds, and call `stage.paint_region("glaze", left, top, stamp)`. The stamp replaces its destination rectangle, including alpha. Texture creation returns `-1` if unavailable. The live example lets you drag across a rotating vessel and switch inks in F6. [Painted Vessel](../examples/sketches/painted_vessel.mojo)
+
+## Animate characters and schools
+
+Use `seek_clip(root, seconds)` to scrub the selected clip, `set_clip_rate(root, rate)` for signed playback speed, and `crossfade_clip(root, name, seconds)` for a timed transition. Multiple loaded copies have independent poses. Morph-only models can animate their shape weights without a skeleton.
+
+For many moving copies, build an array of local `Mat4` transforms and an optional array of registered material IDs. `instances(mesh, material, transforms, materials)` creates a batch with one scene root. `update_instances(root, first, transforms, materials)` updates a contiguous range. `set_instance_materials(root, first, materials)` edits just the palette. A pick identifies the batch via `handle` and the member via `instance_index`. [Interactive school](../examples/sketches/learn/school.mojo)
+
+## Shade, monitor, and composite
+
+Custom surface materials expose a color, three scalar values and a texture. Read them in the shader with `inp.color`, `inp.values`, and `inp.sample_texture(uv, lod)`. Use `inp.has_texture` to branch on whether a texture is bound. Sampling an unbound texture returns white. Register the material and call `stage.set_shader_parameters(material_id, color, values, texture)` to change its inputs while the sketch runs. Identical descriptors share one material ID. Give independently controlled materials distinct initial parameters. Pelagic Lantern uses one program for both animals' frills and exposes the nearer animal's color and shimmer in F6. [Pelagic Lantern](../examples/sketches/pelagic_lantern/README.md)
+
+On Vulkan, `stage.camera_texture(view, width, height)` returns a sampleable secondary view. `update_camera_texture(slot, view, width, height)` moves or resizes it. Devices with ray queries trace secondary rays. Other Vulkan devices rasterize meshes with depth testing, the environment background, diffuse sunlight, albedo textures, alpha cutouts and emission. Refractive glass and custom surface shader code are outside this raster pass. Both paths write a linear RGBA8 texture. Set `FLINT_FORCE_RASTER_CAMERA=1` to preview the raster path. The CPU renderer has no sampleable texture slots. Check the returned slot before binding it. For an ordered sequence of Vulkan color effects, call `stage.add_image_effect(callback)` once per pass. Each callback sees its input color, the previous displayed frame's output at that pixel, UV, time, and frame duration. `clear_image_effects()` removes the chain. [Echo Observatory](../examples/sketches/08_echo_observatory.mojo)
+
+## Share an interactive browser preview
+
+```bash
+bash tools/flint.sh sketch examples/sketches/orrery_of_tides.mojo --release \
+  --web-preview --frames 96 --fps 24 --out build/web/orrery-of-tides.html
+```
+
+Open the generated HTML file directly, or put it on a static host. The recipient needs a browser with WebGL 2 and built-in `DecompressionStream` support. Drag to orbit, scroll to zoom, and use the playback and reset buttons. Focus the canvas to orbit with the arrow keys or pause with Space.
+
+The export samples each visible mesh, instance transform, vertex color and material at the requested times. UVs carry albedo, tangent-space normal, occlusion/roughness/metallic and emissive maps into the HTML, including edits made to a paint texture during the bake. The viewer uses the sketch’s sun, point and spot lights, ambient intensity, exposure and background, then applies Flint’s AgX display transform to the shaded surfaces. Shared geometry and unchanged texture maps appear once in the compressed file. The browser approximates PBR lighting and transparency. Use the live preview below for native GPU shaders, ray-traced camera feeds, shadows and post effects.
+
+## Put a button or slider on a group
+
+Name the group when adding its meshes in the sketch.
+
+```mojo
+var cover = stage.group("Cover")
+_ = stage.add(mesh, brass, parent=cover)
+```
+
+In the browser frame callback, register the controls once. Flint supplies the input handling and layout. Call `orbit_controls()` to add one-finger orbit and pinch zoom.
+
+```mojo
+_ = visibility_control("Cover", "Show cover")
+_ = opacity_control("Cover", "Cover opacity")
+```
+
+Export the complete example with one command.
+
+```bash
+bash tools/flint.sh sketch examples/sketches/learn/group_controls/main.mojo --web --out build/web/controls.html
+```
+
+`--web` picks up `behavior.mojo` next to `main.mojo`, or `<name>.behavior.mojo` for a single named sketch. Without a callback it exports a baked preview. Named controls affect all captured meshes with that name and all descendants of groups sharing it. Hiding a parent hides its children. Opacity multiplies down the hierarchy and preserves each material’s authored opacity. `find_draw("Piston", i)` looks up the zero-based occurrence in creation order for animation in Mojo. [Working example](../examples/sketches/learn/group_controls/behavior.mojo)
+
+For custom controls, place an HTML fragment named `<entry>.web.html` next to the sketch or supply `--web-ui FILE`. It is included in the offline file for both baked and runtime exports. These controls work without JavaScript.
+
+```html
+<button data-flint-visible="Cover" aria-pressed="true">Show cover</button>
+<label>Cover opacity <input type="range" min="0" max="1" step=".01" value="1" data-flint-opacity="Cover"></label>
+```
+
+A range or checkbox with `data-flint-control="1"` sends its starting value and later input to the Mojo callback's exported `flint_control(key: Int32, value: Float32)`. In a custom presentation's `mount({scene})`, use `scene.group("Cover").visible = false` or set its `opacity` between zero and one. [V12 cutaway and throttle](../examples/sketches/v12_studio/main.web.html)
+
+## Run Mojo animation and input offline
+
+```bash
+bash tools/flint.sh sketch examples/sketches/tidal_loom/main.mojo --release \
+  --web-runtime examples/sketches/tidal_loom/behavior.mojo --out build/web/tidal-loom.html
+```
+
+Open the HTML directly. The exporter captures the initial scene and compiles a second Mojo source file into an embedded WebAssembly module. The browser calls its exported function once per animation frame with the elapsed frame time and the playback clock, both in seconds. Pausing freezes the clock. The primary pointer belongs to the sketch. Right-drag to orbit and scroll to zoom.
+
+```mojo
+from flint.sketch.browser import pointer_down, set_color, set_rotation
+
+@export("flint_frame")
+def frame(dt: Float32, time: Float32) abi("C"):
+    set_rotation(0, 0, time * 30, 0)
+    if pointer_down():
+        set_color(0, 1, 0.12, 0.04)
+    else:
+        set_color(0, 0.04, 0.3, 0.6)
+```
+
+Draw indices start at zero and follow the visible draw order in the captured scene. Rotation in degrees and scale compose with each draw's authored transform in local space. Position replaces its world translation. Color uses linear RGB. Read normalized canvas coordinates with `pointer_x()` and `pointer_y()`. The top left is (0, 0) and both return −1 outside the canvas. Read a key with `key_down(code)`, for example `key_down(66)` for **B**. Store values between frames in 256 zero-initialized Float32 slots with `state_set(slot, value)` and `state_get(slot)`. [Tidal Loom behavior](../examples/sketches/tidal_loom/behavior.mojo)
+
+Builds use Mojo 1.2, its bundled LLD linker, and a system LLVM shared library with the WebAssembly backend. The exporter searches for libLLVM versions 24 through 20. Version 20 has been tested. Set `FLINT_WEB_LLVM` to select a specific library. Write the callback as freestanding Mojo using arithmetic, control flow, supported scalar math and the browser API. Use the native sketch for file access and imported assets. The HTML carries the scene, code and captured textures.
+
+### Create and sculpt meshes during playback
+
+The native sketch can supply just a camera and background. In the callback, reserve a mesh once with `create_mesh(vertex_count, triangle_count)`. Give each triangle three zero-based vertex indices, then change local-space positions as the sketch runs.
+
+```mojo
+from flint.sketch.browser import state_get_int, state_set_int
+from flint.sketch.browser_geometry import create_mesh, set_triangle, set_vertex
+from std.math import sin
+
+@export("flint_frame")
+def frame(dt: Float32, time: Float32) abi("C"):
+    if state_get_int(0) == 0:
+        var mesh = create_mesh(3, 1)
+        if mesh < 0:
+            return
+        _ = set_vertex(mesh, 0, -1, -1, 0)
+        _ = set_vertex(mesh, 1, 1, -1, 0)
+        _ = set_triangle(mesh, 0, 0, 1, 2)
+        state_set_int(1, mesh)
+        state_set_int(0, 1)
+    _ = set_vertex(state_get_int(1), 2, 0, 1 + 0.25*sin(time), 0)
+```
+
+Use `mesh_vertex_count` and `vertex_x`, `vertex_y`, `vertex_z` to read existing geometry. Editing one captured draw gives it a private copy so its siblings retain their shape. Flint recalculates area-weighted normals after changes to positions or triangle indices. Duplicate vertices along an edge for a sharp crease.
+
+New meshes start opaque white. Use `set_color`, `set_surface(draw, roughness, metallic)` and `set_emission(draw, r, g, b)` from `flint.sketch.browser` to change their materials. To use the textured material from another draw, call `copy_material(draw, source_draw)`. This copies its current surface values and texture bindings. Supply texture coordinates with `set_uv(draw, vertex, u, v)` from `flint.sketch.browser_geometry`. Tint individual vertices with `set_vertex_color(draw, vertex, r, g, b, a)`. RGB is normalized sRGB and alpha defaults to 1. UV and color edits preserve the existing normals.
+
+Mesh and light handles each have their own numbering. Store handles with `state_set_int` and read them with `state_get_int`. These signed 32-bit accessors share the 256 state slots with the float accessors. Remove a generated mesh with `remove_mesh(draw)` to release its GPU buffers. Other handles stay valid. Each exported page supports 4,096 live mutable meshes with a combined budget of 1,048,576 vertices and 1,048,576 triangles, including private copies. Creation returns −1 when the request exceeds a limit.
+
+### Animate a point light
+
+Import `add_point_light`, `set_point_light` and `remove_point_light` from `flint.sketch.browser_lights`. For example, `add_point_light(0, 2, 1, 1, 0.3, 0.05, 10, 8)` places a warm light at (0, 2, 1) with intensity 10 and radius 8 world units. Save the handle, then pass it as the first argument to `set_point_light` with a new position, linear RGB, intensity and radius. The same setter works on captured point lights in capture order. Remove a generated light to free its slot. The viewer supports up to 256 additional active lights within the browser’s texture-height limit. [Ember Bloom](../examples/sketches/ember_bloom/README.md)
+
+To place a light under the pointer after orbiting or zooming, call `pointer_ray()` from `flint.sketch.browser_camera`. The optional ray contains the world-space origin and unit direction for the current camera. Its `intersect_y(height)` method returns an optional world position on a horizontal plane. Check for a hit before moving the light, including when the camera looks along the plane. [Ember Bloom callback](../examples/sketches/ember_bloom/behavior.mojo)
+
+### Update a whole mesh attribute
+
+Use `set_positions(draw, first_vertex, Span(xyz))` for packed Float32 XYZ triples. `set_uvs` accepts Float32 pairs, `set_vertex_colors` accepts sRGB RGBA8 bytes, and `set_triangles` accepts UInt32 index triples starting at the given triangle. A call copies the span immediately and returns a Bool. An invalid range, index or nonfinite coordinate leaves the destination untouched. Changes to the same attribute are combined for upload at the end of the callback. Ember Bloom sends each petal's new shape in one call. [Petal deformation](../examples/sketches/ember_bloom/behavior.mojo)
+
+### Paint where the pointer hits
+
+`pick_pointer()` from `flint.sketch.browser_pick` finds the nearest triangle on the current meshes. The optional hit provides the draw handle, triangle index, world position, distance and interpolated UVs when `has_uv` is true. Use `pick_ray(ray)` for your own world-space ray. Picks include edits from earlier in the same callback. Both sides of triangles participate, including transparent surfaces. Hit UVs precede the material's UV scale and wrapping.
+
+Create a texture with `create_texture(width, height, argb)` from `flint.sketch.browser_textures`, then bind it with `set_albedo_texture(draw, texture)`. To paint an existing textured draw privately, use `clone_albedo_texture(draw)` once and save the returned handle. `set_texture_pixel`, `fill_texture_rect` and `write_texture_region` use packed `0xAARRGGBB` pixels with sRGB color channels. Rectangles must fit inside the texture. Changes to a shared texture appear on every bound draw. `remove_texture` releases the allocation. The viewer supports 256 writable textures, up to 16,777,216 texels in total and up to 4,096 texels per side within the device limit.
+
+For a draw with unit UV scale, a brush can convert the hit to a texel like this:
+
+```mojo
+var hit = pick_pointer()
+if hit and hit.value().draw == draw and hit.value().has_uv:
+    var uv = hit.value().uv
+    var w = texture_width(texture)
+    var h = texture_height(texture)
+    var x = min(w-1, max(0, Int(uv.x*w)))
+    var y = min(h-1, max(0, Int(uv.y*h)))
+    _ = set_texture_pixel(texture, x, y, 0xFFFFD168)
+```
+
+### Cast shadows from the sun
+
+Call `set_sun_shadow(x, y, z, half_extent, strength)` from `flint.sketch.browser_lights` to enable a 1024 × 1024 directional shadow map. Center the light-space volume on the artwork and include the casting and receiving surfaces. A smaller extent gives finer shadow detail. A strength of zero turns shadows off. Moving meshes and alpha-cutout textures update the shadow during playback. Blended surfaces receive shadows and are omitted from the caster pass. Shadows affect direct sunlight. Point lights and material emission retain their own contributions.
+
+Use `set_controls("Shift-drag to paint")` from `flint.sketch.browser` to show the sketch's interaction hint next to the camera controls. [Interactive gilding example](../examples/sketches/ember_bloom/README.md)
+
+## Interact with a running sketch from the browser
+
+```bash
+bash tools/flint.sh sketch examples/sketches/painted_vessel.mojo --web-live
+```
+
+Open the loopback URL printed by the command and keep the terminal running. Drag to paint, or press F6 to open the native tweak panel. The browser forwards pointer, button, wheel and key events to the sketch. Flint runs the Mojo frame callback, renders with the host's available backend, and sends the finished pixels to the tab. Source and asset saves use the same hot reload as the windowed host. Add `--port 8080` for a fixed local address.
+
+## Iterate and ship with assets
+
+The live sketch host watches loose model and texture paths that the sketch opens. Saving an asset triggers a scene rebuild in the same host. The native project packager can also cook those files into the project archive. Use the same project-relative path through `stage.load_model` or `stage.load_texture` when running the unpacked project and its release bundle.

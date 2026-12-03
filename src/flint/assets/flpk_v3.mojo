@@ -74,7 +74,8 @@ comptime SUB_ID_FONT_OUTLINES: UInt16 = 20
 comptime SUB_ID_AUDIO_PAGE_HASHES: UInt16 = 19
 comptime AUDIO_STREAM_PAGE_BYTES: Int = 65536
 comptime SUB_ID_RIG: UInt16 = 17
-comptime SUB_ID_ANIMATED_GLB: UInt16 = 18  # Skin weights, motion channels, and authored clip events.
+comptime SUB_ID_SOURCE_GLB: UInt16 = 18  # Original authored scene, node hierarchy, materials, and clips.
+comptime SUB_ID_ANIMATED_GLB: UInt16 = SUB_ID_SOURCE_GLB
 
 comptime COOKED_MESH_SLAB_MAGIC: UInt32 = 0x48534D46  # "FMSH"
 comptime COOKED_TEX_SLAB_MAGIC: UInt32 = 0x58455446   # "FTEX"

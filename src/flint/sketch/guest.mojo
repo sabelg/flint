@@ -8,7 +8,7 @@ from std.benchmark import keep
 from std.collections import List
 from std.ffi import external_call
 from flint.assets.model import NativeMesh
-from flint.core.math import Vec3
+from flint.core.math import Mat4, Vec3
 from flint.procedural.textures import (
     BakedPbrMaps,
     TexCanvas,
@@ -33,12 +33,16 @@ from flint.render.stage_material import (
     hex_to_linear,
 )
 from flint.render.surface_shader import SurfaceShader
+from flint.sketch.camera import StageCamera
+from flint.render.sketch_effects import ImageEffectFn, ImageEffectInputs, compile_image_effect
+from flint.sketch._objects_bridge import StageHit
 from flint.sketch._bridge import (
     GuestMaterialDesc,
     GuestMeshSpan,
     SKETCH_HOST_BRIDGE_RES_ID,
     SketchHostBridge,
 )
+from flint.sketch.geometry import line_geometry, point_geometry
 from flint.sketch._scatter_sampler import ScatterPlacement, sample_surface_scatter
 
 comptime _GUEST_PLUGIN_API_VERSION: UInt32 = 2
@@ -184,6 +188,8 @@ def _fill_mesh_span(mesh: NativeMesh, mut span: GuestMeshSpan):
 
 def _fill_mat_desc(mat: StageMaterial, mut desc: GuestMaterialDesc):
     desc.kind = mat.kind
+    desc.mat_id = mat.mat_id
+    desc.mat_stage_uid = mat.mat_stage_uid
     desc.asset_ptr = Int(Pointer(to=mat.asset))
     desc.glass_ptr = Int(Pointer(to=mat.glass_params))
     desc.cel_ptr = Int(Pointer(to=mat.cel_params))
@@ -295,6 +301,147 @@ struct Stage3D(Movable, TextureUploadTarget):
     def _bridge(self) -> Pointer[SketchHostBridge, ImmutAnyOrigin]:
         return Pointer[SketchHostBridge, ImmutAnyOrigin](unsafe_from_address=self._bridge_ptr)
 
+    def name_of(self, handle: Int) -> String:
+        if not self._valid():
+            return String()
+        var scratch = UInt8(0)
+        var n = self._bridge()[].objects.name_of(self._host_ctx, handle, Pointer(to=scratch).unsafe_origin_cast[MutAnyOrigin](), 0)
+        var buf = List[UInt8](length=n, fill=0)
+        if n > 0:
+            _ = self._bridge()[].objects.name_of(self._host_ctx, handle, buf.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin](), n)
+        return String(unsafe_from_utf8=buf)
+
+    def set_name(mut self, handle: Int, name: String) -> Bool:
+        if not self._valid():
+            return False
+        var sp = _str_span(name)
+        var result = self._bridge()[].objects.set_name(self._host_ctx, handle, sp[0], sp[1]) != 0
+        keep(name)
+        return result
+
+    def find(self, name: String) -> Int:
+        if not self._valid():
+            return -1
+        var sp = _str_span(name)
+        var result = self._bridge()[].objects.find(self._host_ctx, sp[0], sp[1])
+        keep(name)
+        return result
+
+    def parent_of(self, handle: Int) -> Int:
+        if not self._valid():
+            return -1
+        return self._bridge()[].objects.parent_of(self._host_ctx, handle)
+
+    def children(self, handle: Int) -> List[Int]:
+        if not self._valid():
+            return List[Int]()
+        var scratch = Int(0)
+        var n = self._bridge()[].objects.children(self._host_ctx, handle, Pointer(to=scratch).unsafe_origin_cast[MutAnyOrigin](), 0)
+        var buf = List[Int](length=n, fill=0)
+        if n > 0:
+            _ = self._bridge()[].objects.children(self._host_ctx, handle, buf.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin](), n)
+        return buf^
+
+    def position(self, handle: Int) -> Vec3:
+        if not self._valid():
+            return Vec3()
+        var out = Vec3()
+        self._bridge()[].objects.position(self._host_ctx, handle, Pointer(to=out).unsafe_origin_cast[MutAnyOrigin]())
+        return out
+
+    def rotation(self, handle: Int) -> Vec3:
+        if not self._valid():
+            return Vec3()
+        var out = Vec3()
+        self._bridge()[].objects.rotation(self._host_ctx, handle, Pointer(to=out).unsafe_origin_cast[MutAnyOrigin]())
+        return out
+
+    def scale(self, handle: Int) -> Vec3:
+        if not self._valid():
+            return Vec3()
+        var out = Vec3()
+        self._bridge()[].objects.scale(self._host_ctx, handle, Pointer(to=out).unsafe_origin_cast[MutAnyOrigin]())
+        return out
+
+    def world_position(self, handle: Int) -> Vec3:
+        if not self._valid():
+            return Vec3()
+        var out = Vec3()
+        self._bridge()[].objects.world_position(self._host_ctx, handle, Pointer(to=out).unsafe_origin_cast[MutAnyOrigin]())
+        return out
+
+    def visible(self, handle: Int) -> Bool:
+        if not self._valid():
+            return False
+        return self._bridge()[].objects.visible(self._host_ctx, handle) != 0
+
+    def set_visible(mut self, handle: Int, value: Bool) -> Bool:
+        if not self._valid():
+            return False
+        return self._bridge()[].objects.set_visible(self._host_ctx, handle, Int32(value)) != 0
+
+    def reparent(mut self, handle: Int, new_parent: Int = -1) -> Bool:
+        if not self._valid():
+            return False
+        return self._bridge()[].objects.reparent(self._host_ctx, handle, new_parent) != 0
+
+    def remove(mut self, handle: Int) -> Bool:
+        if not self._valid():
+            return False
+        return self._bridge()[].objects.remove(self._host_ctx, handle) != 0
+
+    def state_get(self, name: String, default: Float32 = 0.0) -> Float32:
+        if not self._valid():
+            return default
+        var sp = _str_span(name)
+        var result = self._bridge()[].objects.state_get(self._host_ctx, sp[0], sp[1], default)
+        keep(name)
+        return result
+
+    def state_set(mut self, name: String, value: Float32):
+        if not self._valid():
+            return
+        var sp = _str_span(name)
+        self._bridge()[].objects.state_set(self._host_ctx, sp[0], sp[1], value)
+        keep(name)
+
+    def pointer_x(self) -> Float32:
+        if not self._valid():
+            return -1
+        return self._bridge()[].objects.pointer_x(self._host_ctx)
+
+    def pointer_y(self) -> Float32:
+        if not self._valid():
+            return -1
+        return self._bridge()[].objects.pointer_y(self._host_ctx)
+
+    def pointer_clicked(self, button: Int = 0) -> Bool:
+        if not self._valid():
+            return False
+        return self._bridge()[].objects.pointer_clicked(self._host_ctx, button) != 0
+
+    def pointer_down(self, button: Int = 0) -> Bool:
+        if not self._valid():
+            return False
+        return self._bridge()[].objects.pointer_down(self._host_ctx, button) != 0
+
+    def key_pressed(self, key: Int) -> Bool:
+        if not self._valid():
+            return False
+        return self._bridge()[].objects.key_pressed(self._host_ctx, key) != 0
+
+    def key_down(self, key: Int) -> Bool:
+        if not self._valid():
+            return False
+        return self._bridge()[].objects.key_down(self._host_ctx, key) != 0
+
+    def pick(self, x: Float32, y: Float32) -> StageHit:
+        if not self._valid():
+            return StageHit()
+        var out = StageHit()
+        self._bridge()[].objects.pick(self._host_ctx, x, y, Pointer(to=out).unsafe_origin_cast[MutAnyOrigin]())
+        return out
+
     def uses_vulkan(self) -> Bool:
         if not self._valid():
             return False
@@ -367,6 +514,22 @@ struct Stage3D(Movable, TextureUploadTarget):
             return UInt64(0)
         return self._bridge()[unsafe_offset=0].entity_of(self._host_ctx, handle)
 
+    def _paint_pixels(mut self, name: String, canvas: TexCanvas, x: Int, y: Int, create: Bool) -> Int:
+        if not self._valid():
+            return -1
+        var span = _str_span(name)
+        var result = self._bridge()[].paint(self._host_ctx, Int32(create), Int(span[0]), span[1], x, y,
+            canvas.width, canvas.height, Int(canvas.pixels.unsafe_ptr()), len(canvas.pixels))
+        keep(name)
+        keep(canvas.pixels)
+        return result
+
+    def create_paint_texture(mut self, name: String, canvas: TexCanvas) -> Int:
+        return self._paint_pixels(name, canvas, 0, 0, True)
+
+    def paint_region(mut self, name: String, x: Int, y: Int, stamp: TexCanvas) -> Bool:
+        return self._paint_pixels(name, stamp, x, y, False) >= 0
+
     def upload_procedural_texture(
         mut self,
         pixels_argb: List[UInt32],
@@ -391,6 +554,88 @@ struct Stage3D(Movable, TextureUploadTarget):
         keep(pixels_argb)
         return slot
 
+    def load_model(mut self, path: String, parent: Int = -1) -> Int:
+        if not self._valid():
+            return -1
+        var p = _str_span(path)
+        var root = self._bridge()[unsafe_offset=0].load_model(self._host_ctx, p[0], p[1], parent)
+        keep(path)
+        return root
+
+    def model_node(self, root: Int, name: String) -> Int:
+        if not self._valid():
+            return -1
+        var p = _str_span(name)
+        var node = self._bridge()[unsafe_offset=0].model_node(self._host_ctx, root, p[0], p[1])
+        keep(name)
+        return node
+
+    def play_clip(mut self, root: Int, name: String, loop: Bool = True) -> Bool:
+        if not self._valid():
+            return False
+        var p = _str_span(name)
+        var ok = self._bridge()[unsafe_offset=0].play_clip(self._host_ctx, root, p[0], p[1], Int32(loop))
+        keep(name)
+        return ok != 0
+
+    def crossfade_clip(mut self, root: Int, name: String, seconds: Float32, loop: Bool = True) -> Bool:
+        if not self._valid():
+            return False
+        var p = _str_span(name)
+        var ok = self._bridge()[].crossfade_clip(self._host_ctx, root, p[0], p[1], seconds, Int32(loop))
+        keep(name)
+        return ok != 0
+
+    def seek_clip(mut self, root: Int, seconds: Float32) -> Bool:
+        return self._valid() and self._bridge()[].seek_clip(self._host_ctx, root, seconds) != 0
+
+    def set_clip_rate(mut self, root: Int, rate: Float32) -> Bool:
+        return self._valid() and self._bridge()[].set_clip_rate(self._host_ctx, root, rate) != 0
+
+    def pause_clip(mut self, root: Int) -> Bool:
+        return self._valid() and self._bridge()[unsafe_offset=0].clip_playing(self._host_ctx, root, 0) != 0
+
+    def resume_clip(mut self, root: Int) -> Bool:
+        return self._valid() and self._bridge()[unsafe_offset=0].clip_playing(self._host_ctx, root, 1) != 0
+
+    def clip_time(self, root: Int) -> Float32:
+        return self._bridge()[unsafe_offset=0].clip_time(self._host_ctx, root) if self._valid() else Float32(-1)
+
+    def load_texture(mut self, path: String, role: String = "albedo") -> Int:
+        if not self._valid():
+            return -1
+        var p = _str_span(path)
+        var r = _str_span(role)
+        var slot = self._bridge()[unsafe_offset=0].load_texture(self._host_ctx, p[0], p[1], r[0], r[1])
+        keep(path)
+        keep(role)
+        return slot
+
+    def set_shader_parameters(
+        mut self, material_id: Int, color: Vec3, values: Vec3, texture: Int = -1,
+    ) -> Bool:
+        if not self._valid():
+            return False
+        return self._bridge()[].shader_parameters(self._host_ctx, material_id, color, values, texture) != 0
+
+    def update_material(mut self, mat: StageMaterial) -> Bool:
+        if not self._valid():
+            return False
+        var desc = GuestMaterialDesc()
+        _fill_mat_desc(mat, desc)
+        var ok = self._bridge()[unsafe_offset=0].update_material(self._host_ctx, Pointer(to=desc).unsafe_origin_cast[MutAnyOrigin]())
+        keep(mat)
+        return ok != 0
+
+    def set_material(mut self, handle: Int, mat: StageMaterial) -> Bool:
+        if not self._valid():
+            return False
+        var desc = GuestMaterialDesc()
+        _fill_mat_desc(mat, desc)
+        var ok = self._bridge()[unsafe_offset=0].set_material(self._host_ctx, handle, Pointer(to=desc).unsafe_origin_cast[MutAnyOrigin]())
+        keep(mat)
+        return ok != 0
+
     def register_material(mut self, mut mat: StageMaterial) -> Int:
         if mat.mat_id >= 0 and mat.mat_stage_uid == self._stage_uid and self._stage_uid != 0:
             return mat.mat_id
@@ -405,7 +650,7 @@ struct Stage3D(Movable, TextureUploadTarget):
         keep(desc)
         keep(mat)
         mat.mat_id = id
-        mat.mat_stage_uid = self._stage_uid if id >= 0 else UInt64(0)
+        mat.mat_stage_uid = desc.mat_stage_uid
         if id >= 0 and mat.kind == STAGE_MAT_SURFACE_SHADER:
             mat.shader_id = desc.shader_id
         return id
@@ -514,6 +759,7 @@ struct Stage3D(Movable, TextureUploadTarget):
         scale: Vec3 = Vec3(1.0, 1.0, 1.0),
         parent: Int = -1,
         cast_shadows: Bool = True,
+        name: String = "",
     ) -> Int:
         if not self._valid():
             return -1
@@ -541,7 +787,114 @@ struct Stage3D(Movable, TextureUploadTarget):
         keep(mdesc)
         keep(mesh)
         keep(mat)
+        if name and h >= 0:
+            _ = self.set_name(h, name)
         return h
+
+    def line(mut self, points: List[Vec3], mat: StageMaterial, width: Float32 = 0.025, parent: Int = -1) -> Int:
+        """Add a connected, depth-tested polyline. Width is in world units."""
+        var mesh = line_geometry(points, width)
+        if mesh.vertex_count() == 0:
+            return -1
+        return self.add(mesh, mat, parent=parent)
+
+    def stroke(
+        mut self, points: List[Vec3], mat: StageMaterial, width_px: Float32 = 2.0,
+        tip_width_px: Float32 = 1.0, parent: Int = -1,
+    ) -> Int:
+        if not self._valid() or len(points) < 2:
+            return -1
+        var desc = GuestMaterialDesc()
+        _fill_mat_desc(mat, desc)
+        var handle = self._bridge()[].stroke(
+            self._host_ctx, -1, Int(points.unsafe_ptr()), len(points),
+            width_px, tip_width_px, parent, Int(Pointer(to=desc)),
+        )
+        keep(mat)
+        keep(desc)
+        keep(points)
+        return handle
+
+    def update_stroke(
+        mut self, handle: Int, points: List[Vec3], width_px: Float32 = 2.0, tip_width_px: Float32 = 1.0,
+    ) -> Bool:
+        if not self._valid() or len(points) < 2 or handle < 0:
+            return False
+        var result = self._bridge()[].stroke(
+            self._host_ctx, handle, Int(points.unsafe_ptr()), len(points), width_px, tip_width_px, -1, 0,
+        )
+        keep(points)
+        return result >= 0
+
+    def points(mut self, positions: List[Vec3], mat: StageMaterial, size: Float32 = 0.05, parent: Int = -1) -> Int:
+        """Add a cloud of world-space markers as one scene object."""
+        var mesh = point_geometry(positions, size)
+        if mesh.vertex_count() == 0:
+            return -1
+        return self.add(mesh, mat, parent=parent)
+
+    def update_line(mut self, handle: Int, points: List[Vec3], width: Float32 = 0.025) -> Bool:
+        return self.update_geometry(handle, line_geometry(points, width))
+
+    def update_points(mut self, handle: Int, positions: List[Vec3], size: Float32 = 0.05) -> Bool:
+        return self.update_geometry(handle, point_geometry(positions, size))
+
+    def update_geometry(mut self, handle: Int, mesh: NativeMesh) -> Bool:
+        if not self._valid():
+            return False
+        var span = GuestMeshSpan()
+        _fill_mesh_span(mesh, span)
+        var ok = self._bridge()[unsafe_offset=0].update_geometry(
+            self._host_ctx, handle, Pointer(to=span).unsafe_origin_cast[MutAnyOrigin](),
+        ) != 0
+        keep(span)
+        keep(mesh)
+        return ok
+
+    def instances(
+        mut self, mesh: NativeMesh, mat: StageMaterial, transforms: List[Mat4],
+        materials: List[Int] = List[Int](), parent: Int = -1, cast_shadows: Bool = True,
+    ) -> Int:
+        if not self._valid() or not transforms or (materials and len(materials) != len(transforms)):
+            return -1
+        var span = GuestMeshSpan()
+        _fill_mesh_span(mesh, span)
+        var desc = GuestMaterialDesc()
+        _fill_mat_desc(mat, desc)
+        var root = self._bridge()[].instances(
+            self._host_ctx, parent, 0, Int(Pointer(to=span)), Int(Pointer(to=desc)),
+            Int(transforms.unsafe_ptr()), Int(materials.unsafe_ptr()) if materials else 0, len(transforms), Int32(cast_shadows),
+        )
+        keep(span)
+        keep(desc)
+        keep(mesh)
+        keep(mat)
+        keep(transforms)
+        keep(materials)
+        return root
+
+    def update_instances(
+        mut self, root: Int, first: Int, transforms: List[Mat4], materials: List[Int] = List[Int](),
+    ) -> Bool:
+        if not self._valid() or (materials and len(materials) != len(transforms)):
+            return False
+        var ok = self._bridge()[].instances(
+            self._host_ctx, root, first, 0, 0, Int(transforms.unsafe_ptr()),
+            Int(materials.unsafe_ptr()) if materials else 0, len(transforms), 0,
+        )
+        keep(transforms)
+        keep(materials)
+        return ok >= 0
+
+    def set_instance_materials(mut self, root: Int, first: Int, materials: List[Int]) -> Bool:
+        if not self._valid():
+            return False
+        var ok = self._bridge()[].instances(
+            self._host_ctx, root, first, 0, 0, 0,
+            Int(materials.unsafe_ptr()), len(materials), 0,
+        )
+        keep(materials)
+        return ok >= 0
 
     def scatter(
         mut self,
@@ -721,6 +1074,78 @@ struct Stage3D(Movable, TextureUploadTarget):
     def frame_all(mut self, padding: Float32 = 1.15):
         if self._valid():
             self._bridge()[unsafe_offset=0].frame_all(self._host_ctx, padding)
+
+    def camera_texture(mut self, view: StageCamera, width: Int, height: Int) -> Int:
+        """Create a live secondary view for use as a material texture. Uses Vulkan ray queries or depth-tested rasterization."""
+        return self._configure_camera_texture(-1, view, width, height)
+
+    def update_camera_texture(mut self, slot: Int, view: StageCamera, width: Int = 0, height: Int = 0) -> Bool:
+        """Move or resize the secondary view in its existing material slot."""
+        return slot >= 0 and self._configure_camera_texture(slot, view, width, height) == slot
+
+    def _configure_camera_texture(mut self, slot: Int, view: StageCamera, w: Int, h: Int) -> Int:
+        if not self._valid():
+            return -1
+        return self._bridge()[].camera_feed(self._host_ctx, slot, view.eye, view.target, view.fov_deg, view.ortho_height, w, h)
+
+    def add_image_effect(mut self, effect: ImageEffectFn) -> Bool:
+        if not self.uses_vulkan():
+            return False
+        var words = compile_image_effect(effect)
+        var ok = self._bridge()[].image_effect(self._host_ctx, Int(words.unsafe_ptr()), len(words))
+        keep(words)
+        return ok != 0
+
+    def clear_image_effects(mut self):
+        if self._valid():
+            _ = self._bridge()[].image_effect(self._host_ctx, 0, 0)
+
+    def camera_view(self) -> StageCamera:
+        if not self._valid():
+            return StageCamera(Vec3(), Vec3())
+        return StageCamera(self.camera_eye(), self.camera_target(),
+                           self._bridge()[].camera_fov(self._host_ctx),
+                           self._bridge()[].camera_ortho_height(self._host_ctx))
+
+    def use_camera(mut self, view: StageCamera):
+        self.set_camera(view.eye, view.target, view.fov_deg)
+        if view.ortho_height > 0:
+            _ = self.set_orthographic(view.ortho_height)
+        else:
+            self.set_perspective(view.fov_deg)
+
+    def set_orthographic(mut self, height: Float32) -> Bool:
+        return self._valid() and self._bridge()[].set_orthographic(self._host_ctx, height) != 0
+
+    def set_perspective(mut self, fov_deg: Float32 = 55.0):
+        if self._valid():
+            self._bridge()[].set_perspective(self._host_ctx, fov_deg)
+
+    def set_camera_controls(mut self, enabled: Bool):
+        if self._valid():
+            self._bridge()[].set_camera_controls(self._host_ctx, Int32(enabled))
+
+    def set_light(mut self, handle: Int, color: Vec3, intensity: Float32) -> Bool:
+        return self._valid() and self._bridge()[].set_light(self._host_ctx, handle, color.x, color.y, color.z, intensity) != 0
+
+    def set_background(mut self, color: Vec3):
+        if self._valid():
+            self._bridge()[].set_background(self._host_ctx, color.x, color.y, color.z)
+
+    def use_sky_background(mut self):
+        if self._valid():
+            self._bridge()[].use_sky_background(self._host_ctx)
+
+    def set_environment_intensity(mut self, intensity: Float32):
+        if self._valid():
+            self._bridge()[].set_environment_intensity(self._host_ctx, intensity)
+
+    def set_exposure(mut self, exposure: Float32):
+        if self._valid():
+            self._bridge()[].set_exposure(self._host_ctx, exposure)
+
+    def set_bloom(mut self, intensity: Float32, threshold: Float32 = 1.0) -> Bool:
+        return self._valid() and self._bridge()[].set_bloom(self._host_ctx, intensity, threshold) != 0
 
     def set_camera(mut self, eye: Vec3, target: Vec3, fov_deg: Float32 = 55.0):
         if self._valid():

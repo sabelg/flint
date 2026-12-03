@@ -1876,12 +1876,17 @@ EOF
     fi
     chmod 0644 "${out_dir}/flint.toml"
 
+    local pack_export=""
+    if [[ "$has_flpk" -eq 1 ]]; then
+        printf -v pack_export 'export FLINT_ASSET_PACK=%q' "$pack_output_name"
+    fi
     cat > "${out_dir}/run.sh" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
 HERE="\$(cd "\$(dirname "\${BASH_SOURCE[0]}")" && pwd)"
 export LD_LIBRARY_PATH="\${HERE}/lib\${LD_LIBRARY_PATH:+:\${LD_LIBRARY_PATH}}"
 cd "\$HERE"
+${pack_export}
 exec "\${HERE}/bin/${proj_name}" "\$@"
 EOF
     chmod 0755 "${out_dir}/run.sh"
@@ -3162,20 +3167,16 @@ cmd_gameplay_so() {
 _flint_sketch_generate_wrapper() {
     local art_src="$1"
     local wrap_dst="$2"
-    python3 -B - "$art_src" "$wrap_dst" <<'PY'
+    python3 -B - "$art_src" "$wrap_dst" "${ROOT}/tools" <<'PY'
 import re
 import sys
 
-src_path, dst_path = sys.argv[1], sys.argv[2]
-with open(src_path, "r", encoding="utf-8") as f:
-    src = f.read()
+src_path, dst_path, tools_dir = sys.argv[1:]
+sys.path.insert(0, tools_dir)
+from sketch_sources import guest_source
 
-lines = src.splitlines(keepends=True)
-rewritten = []
-pat_imp = re.compile(r"^(\s*from\s+)flint\.sketch(?:\.(?:stage|scatter))?(\s+import\b)")
-for ln in lines:
-    rewritten.append(pat_imp.sub(r"\1flint.sketch.guest\2", ln))
-body = "".join(rewritten)
+with open(src_path, "r", encoding="utf-8") as f:
+    body = guest_source(f.read())
 
 is_raw_plugin = bool(re.search(r"^def\s+flint_plugin_api_version\s*\(", body, re.MULTILINE))
 if not is_raw_plugin:
@@ -3264,39 +3265,56 @@ PY
 }
 
 _flint_sketch_file_sig() {
-    python3 -B - "$1" <<'PY' 2>/dev/null || echo "missing"
-import hashlib, os, sys
-p = sys.argv[1]
-try:
-    st = os.stat(p)
-    with open(p, "rb") as f:
-        h = hashlib.sha256(f.read()).hexdigest()[:16]
-    print(f"{st.st_size}:{st.st_mtime_ns}:{h}")
-except OSError:
-    print("missing")
-PY
+    python3 -B "${ROOT}/tools/sketch_sources.py" signature "$1"
 }
 
 cmd_sketch() {
     local art_arg=""
     local opt="-O0"
     local shots_mode=0
+    local frame_count="" fps="" web_preview=0 web_live=0 web_port="" web_runtime="" web_ui="" web_auto=0
     local headless_smoke=0
     local headless_arg=0
     local out_arg=""
+
+    if [[ "${1:-}" == "--new" ]]; then
+        if [[ $# -ne 2 || -z "$2" ]]; then
+            echo "Usage: bash tools/flint.sh sketch --new <file.mojo>" >&2
+            return 1
+        fi
+        local dest="$2"
+        [[ "$dest" == /* ]] || dest="${CALLER_PWD}/$dest"
+        mkdir -p -- "$(dirname -- "$dest")"
+        if ! (set -C; cat "${ROOT}/examples/sketches/learn/first_cube.mojo" >"$dest"); then
+            echo "[Flint Sketch] Could not create $dest (the path must be new)." >&2
+            return 1
+        fi
+        echo "[Flint Sketch] Created $dest"
+        return 0
+    fi
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
             -h|--help)
                 echo "Flint Sketch Live Hot-Reload & Capture CLI"
                 echo "  bash tools/flint.sh sketch <art.mojo> [options]"
+                echo "  bash tools/flint.sh sketch --new <file.mojo>"
                 echo ""
                 echo "Options:"
                 echo "  --shots              Render headless PNG screenshot and exit"
                 echo "  --headless-smoke     Render smoke PNG screenshot and exit"
-                echo "  --out <path.png>     Output path for --shots / --headless-smoke"
+                echo "  --frames N           Render N headless PNGs from time 0, named frame-000000.png onward"
+                echo "  --fps N              Integer frame rate for --frames (default 24)"
+                echo "  --web-live           Interact with the running native sketch in a local browser"
+                echo "  --port N             Loopback port for --web-live (default: automatically assigned)"
+                echo "  --web-runtime FILE   Run a Mojo frame callback in an offline interactive HTML file"
+                echo "  --web                Export a sketch and its companion behavior and controls"
+                echo "  --web-ui FILE        Include browser controls (default: adjacent <sketch>.web.html)"
+                echo "  --web-preview        Bake geometry, maps, lights and motion into an HTML file (--out, --frames, --fps)"
+                echo "  --out <path>         PNG path for stills, new or empty directory for --frames"
+                echo "                       Sequence default: build/shots/flint_sketch_frames"
                 echo "  --headless           Run persistent watch/hot-reload loop without a window"
-                echo "  --fast               Compile guest .so at -O0 for sub-second reload (default)"
+                echo "  --fast               Compile guest .so at -O0 for fast reload (default)"
                 echo "  --release            Compile guest .so at -O3"
                 echo "  -h, --help           Show this help message"
                 return 0
@@ -3304,6 +3322,70 @@ cmd_sketch() {
             --shots)
                 shots_mode=1
                 shift
+                ;;
+            --web-runtime|--web-runtime=*)
+                if [[ "$1" == --web-runtime ]]; then
+                    web_runtime="${2:-}"
+                    shift
+                    [[ $# -eq 0 ]] || shift
+                else
+                    web_runtime="${1#*=}"
+                    shift
+                fi
+                if [[ -z "$web_runtime" ]]; then
+                    echo "[Flint Sketch] ERROR: --web-runtime requires a Mojo callback file." >&2
+                    return 1
+                fi
+                ;;
+            --web) web_auto=1; shift ;;
+            --web-ui|--web-ui=*)
+                if [[ "$1" == --web-ui ]]; then
+                    web_ui="${2:-}"
+                    shift
+                    [[ $# -eq 0 ]] || shift
+                else
+                    web_ui="${1#*=}"
+                    shift
+                fi
+                [[ "$web_ui" == /* || -z "$web_ui" ]] || web_ui="$CALLER_PWD/$web_ui"
+                if [[ ! -f "$web_ui" ]]; then
+                    echo "[Flint Sketch] ERROR: --web-ui requires an HTML fragment file." >&2
+                    return 1
+                fi
+                ;;
+            --web-preview) web_preview=1; shift ;;
+            --web-live) web_live=1; shift ;;
+            --port|--port=*)
+                if [[ "$1" == --port ]]; then
+                    web_port="${2:-}"; shift
+                    [[ $# -eq 0 ]] || shift
+                else
+                    web_port="${1#--port=}"; shift
+                fi
+                if [[ ! "$web_port" =~ ^[0-9]{1,5}$ ]] || (( 10#$web_port > 65535 )); then
+                    echo "[Flint Sketch] ERROR: --port requires an integer from 0 to 65535." >&2
+                    return 1
+                fi
+                ;;
+            --frames|--fps|--frames=*|--fps=*)
+                local name="${1%%=*}" value
+                if [[ "$1" == *=* ]]; then
+                    value="${1#*=}"
+                    shift
+                else
+                    value="${2:-}"
+                    shift
+                    [[ $# -eq 0 ]] || shift
+                fi
+                if [[ ! "$value" =~ ^[0-9]+$ || ! "$value" =~ [1-9] ]]; then
+                    echo "[Flint Sketch] ERROR: $name requires a positive integer." >&2
+                    return 1
+                fi
+                if [[ "$name" == --frames ]]; then
+                    frame_count="$value"
+                else
+                    fps="$value"
+                fi
                 ;;
             --headless-smoke)
                 headless_smoke=1
@@ -3358,6 +3440,62 @@ cmd_sketch() {
         return 1
     fi
 
+    if (( web_auto )); then
+        if (( web_preview || web_live || headless_smoke || shots_mode )); then
+            echo "[Flint Sketch] ERROR: Choose one web or capture mode." >&2
+            return 1
+        fi
+        if [[ -z "$web_runtime" ]]; then
+            local companion="${art_arg%.mojo}.behavior.mojo"
+            if [[ "$(basename "$art_arg")" == main.mojo ]]; then
+                companion="$(dirname "$art_arg")/behavior.mojo"
+            fi
+            [[ "$companion" == /* ]] || companion="$CALLER_PWD/$companion"
+            if [[ -f "$companion" ]]; then
+                web_runtime="$companion"
+            else
+                web_preview=1
+            fi
+        fi
+    fi
+    if [[ -n "$web_runtime" ]]; then
+        if (( web_preview || web_live || shots_mode || headless_smoke )) || [[ -n "$frame_count$fps" ]]; then
+            echo "[Flint Sketch] ERROR: --web-runtime uses a single initial scene. Choose one export mode." >&2
+            return 1
+        fi
+        [[ "$web_runtime" == /* ]] || web_runtime="$CALLER_PWD/$web_runtime"
+        if [[ ! -f "$web_runtime" ]]; then
+            echo "[Flint Sketch] ERROR: Callback file not found: $web_runtime" >&2
+            return 1
+        fi
+        web_preview=1
+        out_arg="${out_arg:-build/web/runtime.html}"
+    fi
+    if [[ -n "$web_ui" && "$web_preview" != 1 ]]; then
+        echo "[Flint Sketch] ERROR: --web-ui requires --web-preview or --web-runtime." >&2
+        return 1
+    fi
+    if [[ -n "$web_port" && "$web_live" -eq 0 ]]; then
+        echo "[Flint Sketch] ERROR: --port requires --web-live." >&2
+        return 1
+    fi
+    if (( web_live )) && [[ -n "$frame_count$fps$out_arg" || "$shots_mode$headless_smoke$web_preview" != 000 ]]; then
+        echo "[Flint Sketch] ERROR: Choose --web-live or an offline capture." >&2
+        return 1
+    fi
+    if (( web_preview )); then
+        frame_count="${frame_count:-1}"
+        out_arg="${out_arg:-build/web/preview.html}"
+    fi
+    if [[ -n "$fps" && -z "$frame_count" ]]; then
+        echo "[Flint Sketch] ERROR: --fps requires --frames." >&2
+        return 1
+    fi
+    if [[ -n "$frame_count" && ( "$shots_mode" -eq 1 || "$headless_smoke" -eq 1 ) ]]; then
+        echo "[Flint Sketch] ERROR: Choose either a still or --frames." >&2
+        return 1
+    fi
+
     local art_abs=""
     if [[ "$art_arg" == /* ]]; then
         art_abs="$art_arg"
@@ -3391,6 +3529,17 @@ cmd_sketch() {
     local wrap_dir
     wrap_dir="$(mktemp -d "${TMPDIR:-/tmp}/flint-sketch-wrap.XXXXXX")"
     local wrap_src="${wrap_dir}/${stem}_guest.mojo"
+    local wasm_args=()
+    if [[ -n "$web_runtime" ]]; then
+        if ! python3 "$ROOT/tools/sketch_wasm.py" "$MOJO_BIN" "$web_runtime" "$wrap_dir/behavior.wasm"; then
+            rm -rf "$wrap_dir"
+            return 1
+        fi
+        wasm_args+=("$wrap_dir/behavior.wasm")
+    fi
+    if [[ -n "$web_ui" ]]; then
+        wasm_args+=(--ui "$web_ui")
+    fi
 
     local fp_args=()
     if [[ "${FLINT_DETERMINISTIC_FP:-1}" != "0" ]]; then
@@ -3406,12 +3555,13 @@ cmd_sketch() {
     _compile_sketch_guest() {
         local next_so="${so_path}.next.so"
         rm -f "$next_so"
-        if ! _flint_sketch_generate_wrapper "$art_abs" "$wrap_src"; then
+        if ! python3 -B "${ROOT}/tools/sketch_sources.py" stage "$art_abs" "$wrap_dir/modules" \
+            || ! _flint_sketch_generate_wrapper "$art_abs" "$wrap_src"; then
             rm -f "$next_so"
             return 1
         fi
         if ! "$MOJO_BIN" build "$wrap_src" "${debug_args[@]}" --emit shared-lib -o "$next_so" \
-            -I "${ROOT}/src" -I "$art_dir" "$opt" "${fp_args[@]}" "${werror_args[@]}"; then
+            -I "$wrap_dir/modules" -I "${ROOT}/src" -I "$art_dir" "$opt" "${fp_args[@]}" "${werror_args[@]}"; then
             rm -f "$next_so"
             return 1
         fi
@@ -3429,14 +3579,28 @@ cmd_sketch() {
         return 1
     fi
 
-    if [[ "$shots_mode" -eq 1 || "$headless_smoke" -eq 1 ]]; then
+    if [[ "$shots_mode" -eq 1 || "$headless_smoke" -eq 1 || -n "$frame_count" ]]; then
         local host_args=("$so_path")
+        [[ -n "$frame_count" ]] && host_args+=("--frames" "$frame_count")
+        [[ -n "$fps" ]] && host_args+=("--fps" "$fps")
         [[ "$shots_mode" -eq 1 ]] && host_args+=("--shots")
         [[ "$headless_smoke" -eq 1 ]] && host_args+=("--headless-smoke")
-        [[ -n "$out_abs" ]] && host_args+=("--out" "$out_abs")
+        if (( web_preview )); then
+            if [[ -n "$web_runtime" ]]; then
+                host_args+=("--web-runtime-scene")
+            else
+                host_args+=("--web-scene")
+            fi
+            host_args+=("--out" "$wrap_dir/scene.bin")
+        elif [[ -n "$out_abs" ]]; then
+            host_args+=("--out" "$out_abs")
+        fi
         [[ "$headless_arg" -eq 1 ]] && host_args+=("--headless")
         local rc=0
         (cd "$CALLER_PWD" && "$host_bin" "${host_args[@]}") || rc=$?
+        if (( web_preview && rc == 0 )); then
+            python3 "$ROOT/tools/sketch_web.py" "$wrap_dir/scene.bin" "$out_abs" "$art_abs" "${wasm_args[@]}" || rc=$?
+        fi
         rm -rf "$wrap_dir"
         return "$rc"
     fi
@@ -3458,10 +3622,14 @@ cmd_sketch() {
         fi
         rm -rf "$wrap_dir"
     }
-    trap '_sketch_cleanup; exit 0' INT TERM
+    trap 'trap - EXIT INT TERM; _sketch_cleanup; exit 0' INT TERM
     trap '_sketch_cleanup' EXIT
 
-    (cd "$CALLER_PWD" && exec "$host_bin" "${host_args[@]}") &
+    local host_command=("$host_bin" "${host_args[@]}")
+    if (( web_live )); then
+        host_command=(python3 "$ROOT/tools/sketch_live.py" "$host_bin" "$so_path" --port "${web_port:-0}")
+    fi
+    (cd "$CALLER_PWD" && exec "${host_command[@]}") &
     host_pid=$!
 
     while true; do
@@ -3469,6 +3637,8 @@ cmd_sketch() {
             local hrc=0
             wait "$host_pid" || hrc=$?
             host_pid=0
+            trap - EXIT INT TERM
+            _sketch_cleanup
             return "$hrc"
         fi
         sleep 0.05

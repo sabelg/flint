@@ -19,7 +19,7 @@ from std.math import cos, exp2, floor, log2, max, min, sin, sqrt, tan
 from std.memory import bitcast
 from flint.core.math import Vec3
 from flint.core.transform import Mat4
-from flint.platform.os import get_time
+from flint.platform.os import env_flag, get_time
 from flint.assets.model import NativeMesh, NativeModel
 from flint.assets.bc_compress import (
     bake_toksvig_normal_orm_pyramid,
@@ -67,6 +67,7 @@ from flint.platform.vulkan import (
     FORMAT_B8G8R8A8_SRGB,
     FORMAT_R8_UNORM,
     FORMAT_R8G8B8A8_UNORM,
+    FORMAT_R8G8B8A8_SRGB,
     FORMAT_BC5_UNORM,
     FORMAT_BC6H_UFLOAT,
     FORMAT_BC7_SRGB,
@@ -122,6 +123,7 @@ from flint.render.ui_overlay import (
 )
 from flint.render.spirv import AaaSpirvModule, MODEL_GL_COMPUTE
 from flint.render.aaa_visbuffer import (
+    AAA_ORTHO_HEIGHT_WORD, AAA_CAMERA_FAR_WORD, AAA_BACKGROUND_WORD,
     pack_instance_alpha_cutoff,
     AAA_INSTANCE_WORDS,
     AAA_MAX_BINDLESS,
@@ -251,6 +253,7 @@ from flint.render.aaa_gi_svgf import (
     tile_classify_word_offset,
 )
 from flint.render.spirv_validate import validate_spirv_module
+from flint.render.sketch_effects import CameraFeed, camera_feed_shader, camera_raster_vertex_shader, camera_raster_fragment_shader
 from flint.render.aaa_clustered_lights import (
     AAA_CLUSTER_BUFFER_WORDS,
     AAA_CLUSTER_LIGHTS_BASE,
@@ -453,6 +456,7 @@ struct AaaDrawInstance(Copyable, Movable):
     var prev_world_mat: Mat4
     var material_override: Int
     var uniform_scale: Float32
+    var batched: Bool
 
     def __init__(
         out self,
@@ -462,12 +466,22 @@ struct AaaDrawInstance(Copyable, Movable):
         material_override: Int = -1,
         uniform_scale: Float32 = 1.0,
         has_prev: Bool = False,
+        batched: Bool = False,
     ):
+        self.batched = batched
         self.mesh_id = mesh_id
         self.world_mat = world_mat.copy()
         self.prev_world_mat = prev_world_mat.copy() if has_prev else world_mat.copy()
         self.material_override = material_override
         self.uniform_scale = max(Float32(0.001), uniform_scale)
+
+
+@fieldwise_init
+struct _InstancedVisDraw(Copyable, Movable):
+    var first_instance: Int
+    var instance_count: Int
+    var first_meshlet: Int
+    var meshlet_count: Int
 
 
 def _mat4_mul_col_major(a: List[Float32], b: List[Float32]) -> List[Float32]:
@@ -794,6 +808,8 @@ struct FlintAaaVulkanRenderer(Movable):
     var draw_pairs_cap: Int
     var staging_ring: LinearStagingRing
     var meshlet_worklist_cap: Int
+    var last_instanced_vis_draws: Int
+    var last_instanced_vis_instances: Int
     var last_worklist_meshlets: Int
     var side_cmd_base: Int
     var last_async_compute_submits: Int
@@ -953,6 +969,7 @@ struct FlintAaaVulkanRenderer(Movable):
     var mesh_blas: List[VulkanAccelStruct]
     var frame_tlas: VulkanAccelStruct
     var buf_as_instances: GpuBuffer
+    var dynamic_blas_scratch_bytes: Int
     var buf_as_scratch: GpuBuffer
     var buf_vsm_indirect: GpuBuffer
     var buf_ldr_readback: GpuBuffer
@@ -974,6 +991,15 @@ struct FlintAaaVulkanRenderer(Movable):
     var vfx_materials: List[AaaStylizedVfxParams]
     var surface_shaders: List[AaaSurfaceShaderEntry]
     var surface_shader_name_to_id: Dict[String, Int]
+    var camera_feeds: List[CameraFeed]
+    var pipe_camera_feed: Int
+    var pipe_camera_raster: Int
+    var force_raster_camera_feeds: Bool
+    var camera_depth: VulkanImage
+    var image_effects: List[Int]
+    var image_history_valid: Bool
+    var commit_image_history: Bool
+    var image_frame_dt: Float32
     var external_scene_time_sec: Float32
     var frame_shockwaves: List[AaaShockwaveRing]
     var impact_frame: AaaImpactFrameParams
@@ -1035,6 +1061,9 @@ struct FlintAaaVulkanRenderer(Movable):
     var cam_right: Vec3
     var cam_up: Vec3
     var fov_y_deg: Float32
+    var ortho_height: Float32
+    var far_z: Float32
+    var solid_background: Vec3
     var near_z: Float32
     var prev_view_proj: List[Float32]
     var has_prev_vp: Bool
@@ -1263,6 +1292,8 @@ struct FlintAaaVulkanRenderer(Movable):
         self.draw_pairs_cap = max(16384, self.max_draws) * 5
         self.staging_ring = LinearStagingRing()
         self.meshlet_worklist_cap = max(self.max_draws * 2, 262144)
+        self.last_instanced_vis_draws = 0
+        self.last_instanced_vis_instances = 0
         self.last_worklist_meshlets = 0
         self.side_cmd_base = -1
         self.last_async_compute_submits = 0
@@ -1313,6 +1344,7 @@ struct FlintAaaVulkanRenderer(Movable):
         self.mesh_blas = List[VulkanAccelStruct]()
         self.frame_tlas = VulkanAccelStruct()
         self.buf_as_instances = GpuBuffer()
+        self.dynamic_blas_scratch_bytes = 0
         self.buf_as_scratch = GpuBuffer()
         self.buf_vsm_indirect = GpuBuffer()
         self.buf_ldr_readback = GpuBuffer()
@@ -1383,6 +1415,9 @@ struct FlintAaaVulkanRenderer(Movable):
         self.cam_fwd = Vec3(0.0, 0.0, 1.0)
         self.cam_right = Vec3(1.0, 0.0, 0.0)
         self.cam_up = Vec3(0.0, 1.0, 0.0)
+        self.ortho_height = 0.0
+        self.far_z = 1000.0
+        self.solid_background = Vec3(-1.0, -1.0, -1.0)
         self.fov_y_deg = Float32(55.0)
         self.near_z = Float32(0.10)
         self.prev_view_proj = List[Float32](length=16, fill=0.0)
@@ -1397,6 +1432,15 @@ struct FlintAaaVulkanRenderer(Movable):
         self.vfx_materials = List[AaaStylizedVfxParams]()
         self.surface_shaders = List[AaaSurfaceShaderEntry]()
         self.surface_shader_name_to_id = Dict[String, Int]()
+        self.camera_feeds = List[CameraFeed]()
+        self.pipe_camera_feed = 0
+        self.pipe_camera_raster = 0
+        self.force_raster_camera_feeds = env_flag("FLINT_FORCE_RASTER_CAMERA")
+        self.camera_depth = VulkanImage()
+        self.image_effects = List[Int]()
+        self.image_history_valid = False
+        self.commit_image_history = True
+        self.image_frame_dt = 0
         self.external_scene_time_sec = Float32(-1.0)
         self.frame_shockwaves = List[AaaShockwaveRing]()
         self.impact_frame = AaaImpactFrameParams()
@@ -1799,6 +1843,9 @@ struct FlintAaaVulkanRenderer(Movable):
         elif binding == BIND_AAA_MESHLETS:
             old_size = self.buf_meshlets.size
             old_valid = self.buf_meshlets.vk_buffer != 0
+        elif binding == BIND_AAA_HISTORY:
+            old_size = self.buf_history.size
+            old_valid = self.buf_history.vk_buffer != 0
         elif binding == BIND_AAA_MATERIALS:
             old_size = self.buf_materials.size
             old_valid = self.buf_materials.vk_buffer != 0
@@ -1812,6 +1859,8 @@ struct FlintAaaVulkanRenderer(Movable):
             self._flush_slot_retirements(i)
         self.prev_submitted_fence = 0
         var new_cap = max(max(65536, old_size * 2), needed_bytes)
+        if binding == BIND_AAA_HISTORY:
+            new_cap = needed_bytes
         new_cap = (new_cap + 65535) & ~65535
         var new_buf = self.vk.create_buffer_device_local(new_cap, usage=BUFFER_USAGE | extra_usage, bda=bda)
         if new_buf.vk_buffer == 0:
@@ -1826,6 +1875,8 @@ struct FlintAaaVulkanRenderer(Movable):
                 self.vk.copy_buffer(0, self.buf_indices, 0, new_buf, 0, old_size)
             elif binding == BIND_AAA_MESHLETS:
                 self.vk.copy_buffer(0, self.buf_meshlets, 0, new_buf, 0, old_size)
+            elif binding == BIND_AAA_HISTORY:
+                self.vk.copy_buffer(0, self.buf_history, 0, new_buf, 0, old_size)
             elif binding == BIND_AAA_MATERIALS:
                 self.vk.copy_buffer(0, self.buf_materials, 0, new_buf, 0, old_size)
             self.vk.memory_barrier2(
@@ -1845,6 +1896,8 @@ struct FlintAaaVulkanRenderer(Movable):
                 self.vk.destroy_buffer(self.buf_indices)
             elif binding == BIND_AAA_MESHLETS:
                 self.vk.destroy_buffer(self.buf_meshlets)
+            elif binding == BIND_AAA_HISTORY:
+                self.vk.destroy_buffer(self.buf_history)
             elif binding == BIND_AAA_MATERIALS:
                 self.vk.destroy_buffer(self.buf_materials)
         for slot in range(len(self.desc_sets)):
@@ -1860,6 +1913,8 @@ struct FlintAaaVulkanRenderer(Movable):
             self.buf_indices = new_buf^
         elif binding == BIND_AAA_MESHLETS:
             self.buf_meshlets = new_buf^
+        elif binding == BIND_AAA_HISTORY:
+            self.buf_history = new_buf^
         elif binding == BIND_AAA_MATERIALS:
             self.buf_materials = new_buf^
         return True
@@ -2049,6 +2104,9 @@ struct FlintAaaVulkanRenderer(Movable):
         self.buf_materials = self.vk.create_buffer_device_local(256 * AAA_MATERIAL_WORDS * 4)
         self.buf_vsm_indirect = self.vk.create_buffer_device_local(64 + self.max_draws * 16)
         var hist_words = rt_shadow_raw_offset(max_pix) + rt_shadow_total_words(max_pix) + raster_fallback_history_words(max_pix)
+        self.image_history_valid = False
+        if self.image_effects:
+            hist_words += 3 * max_pix
         self.buf_history = self.vk.create_buffer_device_local(hist_words * 4)
         self.buf_oit_nodes = self.vk.create_buffer_device_local(gpu_particles_total_oit_words(max_pix, gpu_particles_tile_count(self.render_w, self.render_h)) * 4)
         self.buf_skinning = self.vk.create_buffer_device_local(AAA_SKIN_BUFFER_WORDS * 4)
@@ -2361,6 +2419,9 @@ struct FlintAaaVulkanRenderer(Movable):
             return False
 
         var hist_words = rt_shadow_raw_offset(max_pix) + rt_shadow_total_words(max_pix) + raster_fallback_history_words(max_pix)
+        self.image_history_valid = False
+        if self.image_effects:
+            hist_words += 3 * max_pix
         self.buf_history = self.vk.create_buffer_device_local(hist_words * 4)
         self.buf_oit_nodes = self.vk.create_buffer_device_local(gpu_particles_total_oit_words(max_pix, gpu_particles_tile_count(self.render_w, self.render_h)) * 4)
         var scratch_words = AAA_POST_UI_PRIMS_BASE_OFFSET + max_pix * 10 + FRAMES_IN_FLIGHT * AAA_UI_PRIM_REGION_WORDS
@@ -3076,6 +3137,8 @@ struct FlintAaaVulkanRenderer(Movable):
         width: Int,
         height: Int,
         max_slot: Int = AAA_MAX_BINDLESS,
+        srgb: Bool = False,
+        color_attachment: Bool = False,
     ) -> Int:
         """Uploads raw `RGBA8_UNORM` texels (`len >= width * height * 4`) into `BIND_AAA_BINDLESS_TEX`."""
         if (
@@ -3091,8 +3154,11 @@ struct FlintAaaVulkanRenderer(Movable):
         var need_u8 = width * height * 4
         if len(rgba8) < need_u8:
             return -1
+        var usage = IMAGE_USAGE_TRANSFER_TARGET | IMAGE_USAGE_SAMPLED
+        if color_attachment:
+            usage |= IMAGE_USAGE_COLOR_ATTACHMENT
         var img = self.vk.create_image_2d(
-            width, height, FORMAT_R8G8B8A8_UNORM, IMAGE_USAGE_TRANSFER_TARGET | IMAGE_USAGE_SAMPLED, mip_levels=1
+            width, height, FORMAT_R8G8B8A8_SRGB if srgb else FORMAT_R8G8B8A8_UNORM, usage, mip_levels=1
         )
         if img.image == 0:
             return -1
@@ -3112,9 +3178,34 @@ struct FlintAaaVulkanRenderer(Movable):
             0, img, LAYOUT_SHADER_READ_ONLY, PIPELINE_TRANSFER, ACCESS_TRANSFER_WRITE, PIPELINE_COMPUTE, ACCESS_SHADER_READ
         )
         var f = self.vk.submit(0)
-        if f != 0:
-            _ = self.vk.wait(f)
+        if f == 0 or not self.vk.wait(f):
+            self.vk.destroy_image(img)
+            return -1
         return self._acquire_bindless_slot(img^, self.samp_linear_clamp, max_slot=max_slot)
+
+    def update_rgba8_region(mut self, slot: Int, x: Int, y: Int, w: Int, h: Int, rgba: List[UInt8]) -> Bool:
+        """Replace texels of a single-level RGBA8 image, preserving its allocation and descriptors."""
+        if slot < 0 or slot >= len(self.bindless_images) or x < 0 or y < 0 or w <= 0 or h <= 0:
+            return False
+        ref current = self.bindless_images[slot]
+        if (current.image == 0 or current.mip_levels != 1 or current.layers != 1
+            or (current.format != FORMAT_R8G8B8A8_UNORM and current.format != FORMAT_R8G8B8A8_SRGB)
+            or x > current.width - w or y > current.height - h or len(rgba) != w*h*4):
+            return False
+        self._wait_cmd_slot0()
+        self.ensure_staging_capacity(len(rgba))
+        if self.buf_staging.cpu_address == 0 or self.buf_staging.size < len(rgba) or not self.vk.begin_commands(0):
+            return False
+        _ = external_call["memcpy", Int](self.buf_staging.cpu_address, Int(rgba.unsafe_ptr()), len(rgba))
+        _ = len(rgba)
+        ref img = self.bindless_images[slot]
+        self.vk.transition_image(0, img, LAYOUT_TRANSFER_TARGET, PIPELINE_ALL_COMMANDS, ACCESS_SHADER_READ,
+                                 PIPELINE_TRANSFER, ACCESS_TRANSFER_WRITE)
+        self.vk.upload_image_subregion(0, img, self.buf_staging, 0, x, y, w, h)
+        self.vk.transition_image(0, img, LAYOUT_SHADER_READ_ONLY, PIPELINE_TRANSFER, ACCESS_TRANSFER_WRITE,
+                                 PIPELINE_ALL_COMMANDS, ACCESS_SHADER_READ)
+        var fence = self.vk.submit(0)
+        return fence != 0 and self.vk.wait(fence)
 
     def upload_ui_font_atlas(mut self, font: SdfFont) -> Int:
         """Uploads a 1-channel SDF (`R8_UNORM`) or 3/4-channel MSDF/MTSDF (`RGBA8_UNORM`)
@@ -3280,18 +3371,13 @@ struct FlintAaaVulkanRenderer(Movable):
         _ = len(words)
         return id
 
-    def add_glass_material(mut self, glass: AaaGlassParams) -> Int:
+    def add_glass_material(mut self, glass: AaaGlassParams, surface: AaaMaterial = AaaMaterial()) -> Int:
         """Adds a transparent, refractive material (`aaa_glass.mojo`): a smooth dielectric surface of base
         color `tint * opacity` that the glass pass makes see-through. `glass.material_id` is ignored.
         Returns the material id, or -1 when the material or glass table is full."""
         if len(self.glass_materials) >= AAA_MAX_GLASS_MATERIALS:
             return -1
-        var mat = AaaMaterial(
-            base_color=Vec3(glass.tint.x * glass.opacity, glass.tint.y * glass.opacity, glass.tint.z * glass.opacity),
-            roughness=glass.roughness,
-            metallic=0.0,
-        )
-        var id = self.add_material(mat)
+        var id = self.add_material(glass.surface_material(surface.copy()))
         if id < 0:
             return -1
         var g = glass.copy()
@@ -3681,6 +3767,80 @@ struct FlintAaaVulkanRenderer(Movable):
             entry.lod_count = 0
             entry.meshlet_count = 0
         return entry^
+
+    def update_sketch_vertices(mut self, mesh_id: Int, mesh: NativeMesh, center: Vec3, radius: Float32) -> Bool:
+        """Replace positions and normals in an existing single-LOD mesh without reallocating its device geometry."""
+        if not self.geom.is_mesh_live(mesh_id):
+            return False
+        var entry = self.geom.meshes[mesh_id].copy()
+        if entry.lod_count != 1 or mesh.vertex_count() != entry.vertex_count:
+            return False
+        var vb_len = entry.vertex_count * AAA_VERTEX_BYTES
+        var mb_len = entry.meshlet_count * AAA_MESHLET_WORDS * 4
+        self._wait_all_in_flight()
+        self.gpu_robust.uploads.drain(self.vk)
+        self.ensure_staging_capacity(vb_len + mb_len)
+        if self.buf_staging.cpu_address == 0 or self.buf_staging.size < vb_len + mb_len:
+            return False
+        var has_blas = mesh_id < len(self.mesh_blas) and self.mesh_blas[mesh_id].handle != 0
+        if has_blas and self.buf_as_scratch.size < self.dynamic_blas_scratch_bytes:
+            var bigger = self.vk.create_buffer_bda(
+                self.dynamic_blas_scratch_bytes, extra_usage=BUFFER_USAGE_DEVICE_ADDRESS, host_visible=False
+            )
+            if bigger.size < self.dynamic_blas_scratch_bytes:
+                return False
+            self.buf_as_scratch = bigger^
+        if not self.vk.begin_commands(0):
+            return False
+        var vb_start = entry.first_vertex * AAA_VERTEX_BYTES
+        var mb_start = entry.first_meshlet * AAA_MESHLET_WORDS * 4
+        for i in range(entry.vertex_count):
+            var off = (entry.first_vertex + i) * AAA_VERTEX_WORDS
+            for axis in range(3):
+                self.geom.vertex_words[off + axis] = bitcast[DType.uint32](mesh.positions[i * 3 + axis])
+                if len(mesh.normals) == len(mesh.positions):
+                    self.geom.vertex_words[off + 3 + axis] = bitcast[DType.uint32](mesh.normals[i * 3 + axis])
+        # A moving vertex can cross a meshlet boundary. A whole-mesh sphere is conservative
+        # for every cluster; the original normal cone is no longer a valid culling test.
+        self.geom.meshes[mesh_id].bounds_center = center
+        self.geom.meshes[mesh_id].bounds_radius = radius
+        for i in range(entry.first_meshlet, entry.first_meshlet + entry.meshlet_count):
+            self.geom.meshlets[i].center = center
+            self.geom.meshlets[i].radius = radius
+            self.geom.meshlets[i].cone_sin = 2.0
+            var off = i * AAA_MESHLET_WORDS
+            self.geom.meshlet_words[off] = bitcast[DType.uint32](center.x)
+            self.geom.meshlet_words[off + 1] = bitcast[DType.uint32](center.y)
+            self.geom.meshlet_words[off + 2] = bitcast[DType.uint32](center.z)
+            self.geom.meshlet_words[off + 3] = bitcast[DType.uint32](radius)
+            self.geom.meshlet_words[off + 7] = bitcast[DType.uint32](Float32(2.0))
+        _ = external_call["memcpy", Int](
+            self.buf_staging.cpu_address, Int(self.geom.vertex_words.unsafe_ptr()) + vb_start, vb_len
+        )
+        _ = external_call["memcpy", Int](
+            self.buf_staging.cpu_address + vb_len, Int(self.geom.meshlet_words.unsafe_ptr()) + mb_start, mb_len
+        )
+        self.vk.copy_buffer(0, self.buf_staging, 0, self.buf_vertices, vb_start, vb_len)
+        self.vk.copy_buffer(0, self.buf_staging, vb_len, self.buf_meshlets, mb_start, mb_len)
+        self.vk.memory_barrier2(
+            0, PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_WRITE), PIPELINE_ALL_COMMANDS,
+            Int(ACCESS_SHADER_READ | ACCESS_AS_READ_KHR),
+        )
+        if has_blas:
+            var v_addr = self.vk.buffer_device_address(self.buf_vertices)
+            var i_addr = self.vk.buffer_device_address(self.buf_indices) + UInt64(entry.first_index * 4)
+            self.vk.refit_blas_triangles(
+                0, self.mesh_blas[mesh_id], v_addr, AAA_VERTEX_BYTES, entry.first_vertex + entry.vertex_count - 1,
+                i_addr, entry.triangle_count, self.buf_as_scratch, rebuild_static=True,
+                opaque=not self.mesh_alpha_masked_flags[mesh_id],
+            )
+            self.vk.memory_barrier2(
+                0, PIPELINE_AS_BUILD_KHR, Int(ACCESS_AS_WRITE_KHR), PIPELINE_ALL_COMMANDS,
+                Int(ACCESS_AS_READ_KHR | ACCESS_SHADER_READ),
+            )
+        var fence = self.vk.submit(0)
+        self.vsm.invalidate_all()
+        return fence != 0 and self.vk.wait(fence)
 
     def add_splat_mesh(
         mut self,
@@ -5320,6 +5480,8 @@ struct FlintAaaVulkanRenderer(Movable):
         near_z: Float32 = 0.10,
         cam_roll: Float32 = 0.0,
         slot: Int = -1,
+        ortho_height: Float32 = 0.0,
+        far_z: Float32 = 1000.0,
     ):
         if not self.active or len(self.desc_sets) == 0:
             return  # no Vulkan device (init failed or none present): nothing to set up, `render_frame` is a no-op too
@@ -5358,6 +5520,10 @@ struct FlintAaaVulkanRenderer(Movable):
         self.cam_fwd = fwd
         self.cam_right = right
         self.cam_up = up
+        if self.ortho_height != ortho_height or (ortho_height > 0 and self.far_z != far_z):
+            self.invalidate_temporal_history()
+        self.ortho_height = ortho_height
+        self.far_z = max(near_z + Float32(0.01), far_z)
         self.fov_y_deg = fov_y_deg
         self.near_z = near_z
         self.frame_instances.clear()
@@ -5394,6 +5560,16 @@ struct FlintAaaVulkanRenderer(Movable):
             self.frame_instances.append(
                 AaaDrawInstance(mesh_id, world_mat, prev_world_mat, material_override, uniform_scale, has_prev)
             )
+
+    def draw_batch(mut self, members: List[AaaDrawInstance], start: Int, count: Int):
+        if start < 0 or count <= 0 or start > len(members) - count:
+            return
+        var mesh = members[start].mesh_id
+        if mesh < 0 or mesh >= len(self.geom.meshes) or self.geom.meshes[mesh].lod_count == 0:
+            return
+        var end = start + min(count, self.max_instances - len(self.frame_instances))
+        for i in range(start, end):
+            self.frame_instances.append(members[i].copy())
 
     def draw_volumetric_plume(mut self, plume: AaaVolumetricPlume):
         if len(self.frame_plumes) < AAA_MAX_OIT_PRIMS:
@@ -5464,12 +5640,13 @@ struct FlintAaaVulkanRenderer(Movable):
                 continue
             var vx_c = abs(rcx * self.cam_right.x + rcy * self.cam_right.y + rcz * self.cam_right.z)
             var vy_c = abs(rcx * self.cam_up.x + rcy * self.cam_up.y + rcz * self.cam_up.z)
-            if vx_c - wr * sec_x > max(Float32(0.0), vz) * tan_x or vy_c - wr * sec_y > max(Float32(0.0), vz) * tan_y:
+            var depth_scale = Float32(1.0) if self.ortho_height > 0 else max(Float32(0.0), vz)
+            if vx_c - wr * sec_x > depth_scale * tan_x or vy_c - wr * sec_y > depth_scale * tan_y:
                 continue
 
             var lod_idx = 0
             if me.lod_count > 1 and vz > Float32(1.0):
-                var px_per_unit = f_h / (Float32(2.0) * vz * max(Float32(0.05), tan_y))
+                var px_per_unit = f_h / (Float32(2.0) * depth_scale * max(Float32(0.05), tan_y))
                 for l_cand in range(1, me.lod_count):
                     if me.lods[l_cand].object_error * di.uniform_scale * px_per_unit <= self.max_lod_error_px:
                         lod_idx = l_cand
@@ -5543,12 +5720,13 @@ struct FlintAaaVulkanRenderer(Movable):
                 continue
             var vx_c = abs(rcx * self.cam_right.x + rcy * self.cam_right.y + rcz * self.cam_right.z)
             var vy_c = abs(rcx * self.cam_up.x + rcy * self.cam_up.y + rcz * self.cam_up.z)
-            if vx_c - wr * sec_x > max(Float32(0.0), vz) * tan_x or vy_c - wr * sec_y > max(Float32(0.0), vz) * tan_y:
+            var depth_scale = Float32(1.0) if self.ortho_height > 0 else max(Float32(0.0), vz)
+            if vx_c - wr * sec_x > depth_scale * tan_x or vy_c - wr * sec_y > depth_scale * tan_y:
                 continue
 
             var lod_idx = 0
             if me.lod_count > 1 and vz > Float32(1.0):
-                var px_per_unit = f_h / (Float32(2.0) * vz * max(Float32(0.05), tan_y))
+                var px_per_unit = f_h / (Float32(2.0) * depth_scale * max(Float32(0.05), tan_y))
                 for l_cand in range(1, me.lod_count):
                     if me.lods[l_cand].object_error * di.uniform_scale * px_per_unit <= self.max_lod_error_px:
                         lod_idx = l_cand
@@ -6053,6 +6231,7 @@ struct FlintAaaVulkanRenderer(Movable):
 
         var host_worklist = List[UInt32]()
         var worklist_count = 0
+        var instanced_draws = List[_InstancedVisDraw]()
         var frame_has_glass = False
         self.raster_fallbacks.clear_frame()
         var rf_cam = self.cam_pos
@@ -6101,7 +6280,20 @@ struct FlintAaaVulkanRenderer(Movable):
                     | pack_instance_alpha_cutoff(cutoff, opacity),
                 )
             # Compact opaque `(inst_idx, ml_id)` pairs into flat 2-word 1D meshlet cull worklist
-            if not is_am_inst and not is_blend_inst and i <= Int(AAA_MAX_PACKED_INSTANCES):
+            var opaque = not is_am_inst and not is_blend_inst and i <= Int(AAA_MAX_PACKED_INSTANCES)
+            if (opaque and di.batched and me.lod_count == 1 and me.meshlet_count > 0
+                and me.first_meshlet + me.meshlet_count - 1 <= Int(AAA_MAX_PACKED_MESHLET_ID)):
+                # Hardware clips and depth-tests the fixed-resolution meshlets. Palette changes
+                # stay in the instance buffer; only a break in mesh or instance IDs splits a draw.
+                var append_run = True
+                if instanced_draws:
+                    ref last = instanced_draws[len(instanced_draws)-1]
+                    if last.first_meshlet == me.first_meshlet and last.first_instance + last.instance_count == i:
+                        last.instance_count += 1
+                        append_run = False
+                if append_run:
+                    instanced_draws.append(_InstancedVisDraw(i, 1, me.first_meshlet, me.meshlet_count))
+            elif opaque:
                 var first_ml = me.first_meshlet
                 var ml_cnt = me.meshlet_count
                 for m_loc in range(ml_cnt):
@@ -6183,10 +6375,17 @@ struct FlintAaaVulkanRenderer(Movable):
         # 2. Upload Camera + Light + VSM + SH9 Globals SSBO
         var aspect = Float32(self.render_w) / Float32(max(1, self.render_h))
         var fov_rad = self.fov_y_deg * Float32(3.14159265 / 180.0)
-        var tan_y = tan(fov_rad * Float32(0.5))
+        var tan_y = self.ortho_height * Float32(0.5) if self.ortho_height > 0 else tan(fov_rad * Float32(0.5))
         var tan_x = tan_y * aspect
         var view_m = _build_camera_view_col_major(self.cam_pos, self.cam_fwd, self.cam_right, self.cam_up)
         var proj_m = make_reverse_z_perspective(fov_rad, aspect, self.near_z)
+        if self.ortho_height > 0:
+            proj_m[0] = Float32(1.0) / tan_x
+            proj_m[5] = Float32(1.0) / tan_y
+            proj_m[10] = -Float32(1.0) / (self.far_z - self.near_z)
+            proj_m[11] = 0.0
+            proj_m[14] = self.far_z / (self.far_z - self.near_z)
+            proj_m[15] = 1.0
         var vp_m = _mat4_mul_col_major(proj_m, view_m)
         var camera_cut = not self.has_prev_vp
         if camera_cut:
@@ -6229,6 +6428,11 @@ struct FlintAaaVulkanRenderer(Movable):
             put_float(g_addr + k * 4, vp_m[k])
             put_float(g_addr + (16 + k) * 4, self.prev_view_proj[k])
             put_float(g_addr + (56 + k) * 4, light_vp[k])
+        put_float(g_addr + AAA_ORTHO_HEIGHT_WORD * 4, self.ortho_height)
+        put_float(g_addr + AAA_CAMERA_FAR_WORD * 4, self.far_z)
+        put_float(g_addr + AAA_BACKGROUND_WORD * 4, -(1 + self.solid_background.x) if self.solid_background.x >= 0 else Float32(0))
+        put_float(g_addr + (AAA_BACKGROUND_WORD + 1) * 4, self.solid_background.y)
+        put_float(g_addr + (AAA_BACKGROUND_WORD + 2) * 4, self.solid_background.z)
         put_float(g_addr + 32 * 4, self.cam_pos.x)
         put_float(g_addr + 33 * 4, self.cam_pos.y)
         put_float(g_addr + 34 * 4, self.cam_pos.z)
@@ -6290,6 +6494,7 @@ struct FlintAaaVulkanRenderer(Movable):
                 put_float(cl_addr + 3 * 4, log2(far_z_cl / max(Float32(1e-4), self.near_z)))
                 put_float(cl_addr + 4 * 4, tan_x)
                 put_float(cl_addr + 5 * 4, tan_y)
+                put_float(cl_addr + 6 * 4, self.ortho_height)
                 _ = external_call[
                     "memcpy", Int
                 ](cl_addr + AAA_CLUSTER_LIGHTS_BASE * 4, Int(cl_words.unsafe_ptr()), len(cl_words) * 4)
@@ -6512,7 +6717,7 @@ struct FlintAaaVulkanRenderer(Movable):
             or self.enable_rt_reflections
             or self.enable_rt_gi
             or (self.enable_water_plane and not self.furnace_white_dome)
-            or frame_has_glass
+            or frame_has_glass or (len(self.camera_feeds) > 0 and self.pipe_camera_feed != 0)
         )
         var inst_da: UInt64 = 0
         if use_rt_frame and cur_slot < len(self.ring_as_instances):
@@ -6872,6 +7077,12 @@ struct FlintAaaVulkanRenderer(Movable):
             else:
                 self.vk.copy_buffer(vis_slot, self.ring_indirect[cur_slot], 0, self.readback_extra[rb_slot - 1], 0, 4)
 
+        else:
+            if rb_slot <= 0 or rb_slot - 1 >= len(self.readback_extra):
+                self.vk.fill_buffer(vis_slot, self.buf_ldr_readback, 0, 4, 0)
+            else:
+                self.vk.fill_buffer(vis_slot, self.readback_extra[rb_slot - 1], 0, 4, 0)
+
         # Hardware `VK_KHR_dynamic_rendering` 64-Bit Visibility Buffer + Reverse-Z Depth (Phase 1 Draw)
         var q_vb = next_q
         if use_prof:
@@ -6906,10 +7117,29 @@ struct FlintAaaVulkanRenderer(Movable):
                 min(self.max_draws, worklist_count),
                 stride=20,
             )
+        self.last_instanced_vis_draws = 0
+        self.last_instanced_vis_instances = 0
+        if instanced_draws:
+            var push_batch = List[UInt32](length=16, fill=0)
+            push_batch[1] = bitcast[DType.uint32](jx_clip)
+            push_batch[2] = bitcast[DType.uint32](jy_clip)
+            push_batch[3] = UInt32(instanced_draws[0].first_meshlet + 1)
+            self.vk.bind_graphics_pipeline(vis_slot, self.pipe_visbuffer_gfx, self.pipe_layout, self.desc_set, push_batch)
+            self.vk.bind_index_buffer(vis_slot, self.buf_indices, 0, INDEX_TYPE_UINT32)
+            var bound_meshlet = instanced_draws[0].first_meshlet
+            for run in instanced_draws:
+                for ml_id in range(run.first_meshlet, run.first_meshlet + run.meshlet_count):
+                    if bound_meshlet != ml_id:
+                        self.vk.set_push_word(vis_slot, self.pipe_layout, 3, UInt32(ml_id + 1))
+                        bound_meshlet = ml_id
+                    ref ml = self.geom.meshlets[ml_id]
+                    self.vk.draw_indexed(vis_slot, ml.tri_count * 3, run.instance_count, ml.first_tri * 3, run.first_instance)
+                    self.last_instanced_vis_draws += 1
+                self.last_instanced_vis_instances += run.instance_count
         self.vk.end_rendering(vis_slot)
 
         # Phase 2: Test occluded candidates against fresh current-frame multi-mip Hi-Z pyramid and draw disocclusions
-        if n_inst > 0 and self.enable_hiz_cull and self.hiz_valid and self.frame_index > 0 and not cam_teleported:
+        if worklist_count > 0 and self.enable_hiz_cull and self.hiz_valid and self.frame_index > 0 and not cam_teleported:
             # Construct / downsample current frame Hi-Z depth pyramid (`D32_SFLOAT` -> multi-mip `R32_SFLOAT` min-reduction)
             self.vk.transition_image(
                 vis_slot, self.depth_img, LAYOUT_SHADER_READ_ONLY, PIPELINE_LATE_FRAGMENT_TESTS, ACCESS_DEPTH_ATTACHMENT_WRITE, PIPELINE_COMPUTE, ACCESS_SHADER_READ
@@ -7119,7 +7349,7 @@ struct FlintAaaVulkanRenderer(Movable):
             _ = len(tbl)
             for pg in pages:
                 vsm_allocs.append((pg.vx, pg.vy, pg.px, pg.py))
-            if len(vsm_allocs) > 0 and (self.last_culled_meshlet_draws > 0 or am_vis_draws > 0):
+            if len(vsm_allocs) > 0 and (self.last_culled_meshlet_draws > 0 or am_vis_draws > 0 or instanced_draws):
                 var packed_vsm = self._pack_vsm_indirect_commands(cur_slot, n_inst, light_vp, vsm_allocs)
                 vsm_draws = packed_vsm[0]
                 vsm_page_offsets = packed_vsm[1].copy()
@@ -7387,6 +7617,8 @@ struct FlintAaaVulkanRenderer(Movable):
             and n_inst > 0
         )
         self.render_graph.emit_pass_barriers(self.vk, cur_slot, 3)
+        if self.camera_feeds:
+            self._render_camera_feeds(cur_slot, use_rt_frame)
         var spec_in_off = spec_reblur_raw_offset(max_pix)
         var tile_base = tile_classify_word_offset(max_pix)
         var tiles_x_sh = (self.render_w + 7) // 8
@@ -8014,6 +8246,8 @@ struct FlintAaaVulkanRenderer(Movable):
         var has_saved_bloom_mip = False
         var saved_bm_w = 0
         var saved_bm_h = 0
+        if self.image_effects:
+            self._render_image_effects(cur_slot, max_pix, eff_time)
         var safe_bloom_mip_off = AAA_POST_BLOOM_BASE + max_pix * 8
         if self.bloom_intensity > Float32(1e-4) and not self.furnace_white_dome:
             self._ensure_bloom_pipelines()
@@ -8869,6 +9103,7 @@ struct FlintAaaVulkanRenderer(Movable):
                 allow_update=allow_update,
                 opaque=opaque,
             )
+            self.dynamic_blas_scratch_bytes = max(self.dynamic_blas_scratch_bytes, scratch.size)
             if blas.handle == 0:
                 self.gpu_robust.oom_fallbacks += 1  # the mesh renders, it just casts no ray-traced shadows
             self.vk.memory_barrier2(
@@ -9033,6 +9268,9 @@ struct FlintAaaVulkanRenderer(Movable):
         self.cam_fwd = other.cam_fwd
         self.cam_right = other.cam_right
         self.cam_up = other.cam_up
+        self.ortho_height = other.ortho_height
+        self.far_z = other.far_z
+        self.solid_background = other.solid_background
         self.fov_y_deg = other.fov_y_deg
         self.near_z = other.near_z
         self.sun_dir = other.sun_dir
@@ -9251,6 +9489,204 @@ struct FlintAaaVulkanRenderer(Movable):
         self = fresh^
         return True
 
+    def add_image_effect(mut self, spv: List[UInt32]) -> Bool:
+        if not self.active or not validate_spirv_module(spv).valid:
+            return False
+        var pipe = self.vk.create_aaa_compute_pipeline(self.pipe_layout, spv)
+        if pipe == 0:
+            return False
+        var n = max(self.output_w * self.output_h, self.render_w * self.render_h)
+        var base = rt_shadow_raw_offset(n) + rt_shadow_total_words(n) + raster_fallback_history_words(n)
+        if not self._grow_storage_buffer((base + 3*n)*4, BIND_AAA_HISTORY, 0, False, True):
+            self.vk.destroy_pipeline(pipe)
+            return False
+        self.image_effects.append(pipe)
+        self.image_history_valid = False
+        return True
+
+    def clear_image_effects(mut self):
+        if self.image_effects and self.vk.device != 0:
+            self._wait_all_in_flight()
+            for pipe in self.image_effects:
+                self.vk.destroy_pipeline(pipe)
+        self.image_effects.clear()
+        self.image_history_valid = False
+
+    def _render_image_effects(mut self, cmd: Int, n: Int, time: Float32):
+        var args = List[UInt32](length=16, fill=0)
+        args[0] = UInt32(self.output_w)
+        args[1] = UInt32(self.output_h)
+        args[2] = UInt32(rt_shadow_raw_offset(n) + rt_shadow_total_words(n) + raster_fallback_history_words(n))
+        args[3] = UInt32(self.image_history_valid)
+        args[5] = bitcast[DType.uint32](time)
+        args[6] = bitcast[DType.uint32](self.image_frame_dt)
+        for i in range(len(self.image_effects)):
+            args[4] = UInt32(self.commit_image_history and i == len(self.image_effects)-1)
+            self.vk.dispatch_aaa(cmd, self.image_effects[i], self.pipe_layout, self.desc_set, args,
+                                 (self.output_w+7)//8, (self.output_h+7)//8)
+            self.vk.memory_barrier2(cmd, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE),
+                PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE))
+        if self.commit_image_history:
+            self.image_history_valid = True
+
+    def configure_camera_feed(mut self, slot: Int, view: CameraFeed, w: Int, h: Int) -> Int:
+        if not self.active:
+            return -1
+        var index = -1
+        if slot >= 0:
+            for i in range(len(self.camera_feeds)):
+                if self.camera_feeds[i].slot == slot:
+                    index = i
+                    break
+            if index < 0:
+                return -1
+        if self.pipe_camera_feed == 0 and self.pipe_camera_raster == 0:
+            if self.vk.has_ray_query and not self.force_raster_camera_feeds:
+                self.pipe_camera_feed = self.vk.create_aaa_compute_pipeline(self.pipe_layout, camera_feed_shader())
+            if self.pipe_camera_feed == 0:
+                self.pipe_camera_raster = self.vk.create_graphics_pipeline(
+                    self.pipe_layout, camera_raster_vertex_shader(), camera_raster_fragment_shader(),
+                    has_color=True, color_format=FORMAT_R8G8B8A8_UNORM, depth_format=FORMAT_D32_SFLOAT)
+                if self.pipe_camera_raster == 0:
+                    return -1
+        var result = slot
+        if index < 0 or w != 0 or h != 0:
+            if w <= 0 or h <= 0 or w > 8192 or h > 8192 or w*h > 40_000_000:
+                return -1
+            if index < 0 or self.bindless_images[slot].width != w or self.bindless_images[slot].height != h:
+                if self.pipe_camera_raster != 0 and (self.camera_depth.image == 0 or
+                        self.camera_depth.width < w or self.camera_depth.height < h):
+                    var depth = self.vk.create_image_2d(max(w, self.camera_depth.width), max(h, self.camera_depth.height),
+                                                        FORMAT_D32_SFLOAT, IMAGE_USAGE_DEPTH_ATTACHMENT)
+                    if depth.image == 0:
+                        return -1
+                    if self.camera_depth.image != 0:
+                        self._wait_all_in_flight()
+                        self.vk.destroy_image(self.camera_depth)
+                    self.camera_depth = depth^
+                var blank = List[UInt8](length=w*h*4, fill=0)
+                var fresh = self.upload_rgba8_texture(blank, w, h, max_slot=255 if index < 0 else AAA_MAX_BINDLESS,
+                                                      color_attachment=self.pipe_camera_raster != 0)
+                if fresh < 0:
+                    return -1
+                if index >= 0:
+                    self._wait_all_in_flight()
+                    var old = VulkanImage()
+                    swap(old, self.bindless_images[slot])
+                    swap(old, self.bindless_images[fresh])
+                    self.bindless_images[slot] = old^
+                    self.bindless_vram_bytes[slot] = self.bindless_images[slot].memory_bytes
+                    self.bindless_vram_bytes[fresh] = self.bindless_images[fresh].memory_bytes
+                    self._write_or_queue_bindless(slot, self.samp_linear_clamp, self.bindless_images[slot].view)
+                    self.evict_bindless_texture_slot(fresh)
+                else:
+                    result = fresh
+        var next_view = view
+        next_view.slot = result
+        if index < 0:
+            self.camera_feeds.append(next_view)
+        else:
+            self.camera_feeds[index] = next_view
+        return result
+
+    def _render_camera_feeds(mut self, cmd: Int, trace: Bool):
+        if self.pipe_camera_raster != 0:
+            self._render_raster_camera_feeds(cmd)
+            return
+        for camera in self.camera_feeds:
+            ref image = self.bindless_images[camera.slot]
+            var w = image.width
+            var h = image.height
+            var fwd = (camera.target - camera.eye).normalized()
+            var basis = aaa_camera_basis(fwd)
+            var span = camera.ortho if camera.ortho > 0 else 2*tan(camera.fov * Float32(0.00872664626))
+            var vectors = [camera.eye, fwd, basis[0] * (span * Float32(w)/Float32(h)), basis[1] * span]
+            var args = List[UInt32](length=16, fill=0)
+            for i in range(4):
+                args[2+3*i] = bitcast[DType.uint32](vectors[i].x)
+                args[3+3*i] = bitcast[DType.uint32](vectors[i].y)
+                args[4+3*i] = bitcast[DType.uint32](vectors[i].z)
+            args[14] = bitcast[DType.uint32](camera.ortho)
+            # Batch only what fits in the transient scratch region (also after viewport resize).
+            var scratch_pixels = 8 * max(self.output_w*self.output_h, self.render_w*self.render_h)
+            var tile_width = min(w, scratch_pixels)
+            var tile_height = max(1, scratch_pixels // tile_width)
+            var offset = AAA_POST_BLOOM_BASE * 4
+            var background = UInt32(0xFF000000)
+            if not trace and self.solid_background.x >= 0:
+                var bg = self.solid_background
+                background |= UInt32(min(Float32(1), max(Float32(0), bg.x)) * 255 + 0.5)
+                background |= UInt32(min(Float32(1), max(Float32(0), bg.y)) * 255 + 0.5) << 8
+                background |= UInt32(min(Float32(1), max(Float32(0), bg.z)) * 255 + 0.5) << 16
+            for y in range(0, h, tile_height):
+                var height = min(tile_height, h - y)
+                for x in range(0, w, tile_width):
+                    var width = min(tile_width, w - x)
+                    args[0] = UInt32(w | (width << 16))
+                    args[1] = UInt32(h | (height << 16))
+                    args[15] = UInt32(x | (y << 16))
+                    if trace:
+                        self.vk.dispatch_aaa(cmd, self.pipe_camera_feed, self.pipe_layout, self.desc_set,
+                                             args, (width+7)//8, (height+7)//8)
+                    else:
+                        self.vk.fill_buffer(cmd, self.buf_post_scratch, offset, width*height*4, background)
+                    self.vk.memory_barrier2(cmd, PIPELINE_COMPUTE | PIPELINE_TRANSFER,
+                        Int(ACCESS_SHADER_WRITE | ACCESS_TRANSFER_WRITE), PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_READ))
+                    self.vk.transition_image(cmd, image, LAYOUT_TRANSFER_TARGET, PIPELINE_ALL_COMMANDS, ACCESS_SHADER_READ,
+                                             PIPELINE_TRANSFER, ACCESS_TRANSFER_WRITE)
+                    self.vk.upload_image_subregion(cmd, image, self.buf_post_scratch, offset, x, y, width, height)
+                    self.vk.transition_image(cmd, image, LAYOUT_SHADER_READ_ONLY, PIPELINE_TRANSFER, ACCESS_TRANSFER_WRITE,
+                                             PIPELINE_ALL_COMMANDS, ACCESS_SHADER_READ)
+                    self.vk.memory_barrier2(cmd, PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_READ),
+                        PIPELINE_COMPUTE | PIPELINE_TRANSFER, Int(ACCESS_SHADER_WRITE | ACCESS_TRANSFER_WRITE))
+
+    def _render_raster_camera_feeds(mut self, cmd: Int):
+        for camera in self.camera_feeds:
+            ref image = self.bindless_images[camera.slot]
+            var w = image.width
+            var h = image.height
+            var fwd = (camera.target-camera.eye).normalized()
+            var basis = aaa_camera_basis(fwd)
+            var half_span = camera.ortho * Float32(0.5) if camera.ortho > 0 else tan(camera.fov * Float32(0.00872664626))
+            var vectors = [camera.eye, basis[0] * (Float32(h)/Float32(w)/half_span), basis[1] * (1/half_span), fwd]
+            var args = List[UInt32](length=16, fill=0)
+            for i in range(4):
+                args[3*i] = bitcast[DType.uint32](vectors[i].x)
+                args[3*i+1] = bitcast[DType.uint32](vectors[i].y)
+                args[3*i+2] = bitcast[DType.uint32](vectors[i].z)
+            args[12] = UInt32(camera.ortho > 0)
+            args[14] = UInt32(camera.slot)
+            self.vk.transition_image(cmd, image, LAYOUT_COLOR_ATTACHMENT, PIPELINE_ALL_COMMANDS, ACCESS_SHADER_READ,
+                                     PIPELINE_COLOR_ATTACHMENT_OUTPUT, ACCESS_COLOR_ATTACHMENT_WRITE)
+            self.vk.transition_image(cmd, self.camera_depth, LAYOUT_DEPTH_ATTACHMENT,
+                PIPELINE_EARLY_FRAGMENT_TESTS | PIPELINE_LATE_FRAGMENT_TESTS, ACCESS_DEPTH_ATTACHMENT_WRITE,
+                PIPELINE_EARLY_FRAGMENT_TESTS | PIPELINE_LATE_FRAGMENT_TESTS, ACCESS_DEPTH_ATTACHMENT_READ | ACCESS_DEPTH_ATTACHMENT_WRITE)
+            var bg = self.solid_background if self.solid_background.x >= 0 else Vec3()
+            self.vk.begin_rendering(cmd, 0, 0, w, h, True, image.view, True,
+                bitcast[DType.uint32](bg.x), bitcast[DType.uint32](bg.y), True, self.camera_depth.view, True, 0,
+                clear_u2=bitcast[DType.uint32](bg.z), clear_u3=bitcast[DType.uint32](Float32(1)))
+            self.vk.set_viewport_and_scissor(cmd, 0, 0, w, h)
+            if self.solid_background.x < 0:
+                args[13] = UInt32.MAX
+                self.vk.bind_graphics_pipeline(cmd, self.pipe_camera_raster, self.pipe_layout, self.desc_set, args)
+                self.vk.draw(cmd, 3)
+            var previous_mat = -1
+            for i in range(len(self.frame_instances)):
+                ref instance = self.frame_instances[i]
+                ref mesh = self.geom.meshes[instance.mesh_id]
+                var mat = instance.material_override if instance.material_override >= 0 else mesh.material_id
+                if mat < 0 or mat >= len(self.materials):
+                    continue
+                if mat != previous_mat:
+                    args[13] = UInt32(mat)
+                    args[15] = bitcast[DType.uint32](self.materials[mat].alpha_cutoff)
+                    self.vk.bind_graphics_pipeline(cmd, self.pipe_camera_raster, self.pipe_layout, self.desc_set, args)
+                    previous_mat = mat
+                self.vk.draw(cmd, mesh.triangle_count*3, first_vertex=mesh.first_index, first_instance=i)
+            self.vk.end_rendering(cmd)
+            self.vk.transition_image(cmd, image, LAYOUT_SHADER_READ_ONLY, PIPELINE_COLOR_ATTACHMENT_OUTPUT,
+                                     ACCESS_COLOR_ATTACHMENT_WRITE, PIPELINE_ALL_COMMANDS, ACCESS_SHADER_READ)
+
     def reset_surface_shaders(mut self):
         """Destroys all registered `SurfaceShader` Vulkan pipelines and clears shader ID tables."""
         if len(self.surface_shaders) > 0 and self.vk.device != 0:
@@ -9279,6 +9715,9 @@ struct FlintAaaVulkanRenderer(Movable):
         self._wait_all_in_flight()
         self.vk.wait_idle()
 
+        self.clear_image_effects()
+        self.camera_feeds.clear()
+        self.vk.destroy_image(self.camera_depth)
         var start_slot = max(1, base_bindless_min)
         for slot in range(start_slot, len(self.bindless_images)):
             if slot == self.fallback_white_slot or slot == self.ui_font_atlas_slot:
@@ -9361,6 +9800,15 @@ struct FlintAaaVulkanRenderer(Movable):
             self.active = False
             return
         self.vk.wait_idle()
+        self.clear_image_effects()
+        if self.pipe_camera_feed != 0:
+            self.vk.destroy_pipeline(self.pipe_camera_feed)
+            self.pipe_camera_feed = 0
+        if self.pipe_camera_raster != 0:
+            self.vk.destroy_pipeline(self.pipe_camera_raster)
+            self.pipe_camera_raster = 0
+        self.vk.destroy_image(self.camera_depth)
+        self.camera_feeds.clear()
         self.gpu_robust.uploads.release_all(self.vk)
         _ = self.gpu_robust.removals.take_ready(self.vk, 0, True)
         self.raster_fallbacks.shutdown(self.vk)

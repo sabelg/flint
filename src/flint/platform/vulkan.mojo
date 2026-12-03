@@ -228,6 +228,7 @@ comptime TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR: UInt32 = 1000150020
 comptime TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR: UInt32 = 1000348013
 
 comptime FORMAT_R8G8B8A8_UNORM: UInt32 = 37
+comptime FORMAT_R8G8B8A8_SRGB: UInt32 = 43
 comptime FORMAT_R16G16_SFLOAT: UInt32 = 83
 comptime FORMAT_R16G16B16A16_SFLOAT: UInt32 = 97
 comptime FORMAT_R32_UINT: UInt32 = 98
@@ -4840,6 +4841,8 @@ struct VulkanGpu(Movable):
         depth_view: Int,
         clear_depth: Bool,
         depth_clear_val: Float32 = 0.0,
+        clear_u2: UInt32 = 0,
+        clear_u3: UInt32 = 0,
     ):
         self.rewind()
         var color_att = self.scratch(72)
@@ -4851,6 +4854,8 @@ struct VulkanGpu(Movable):
             put32(color_att + 48, STORE_OP_STORE)
             put32(color_att + 52, clear_u0)
             put32(color_att + 56, clear_u1)
+            put32(color_att + 60, clear_u2)
+            put32(color_att + 64, clear_u3)
 
         var depth_att = self.scratch(72)
         if has_depth:
@@ -5002,6 +5007,20 @@ struct VulkanGpu(Movable):
             buffer.vk_buffer,
             offset,
             Int(index_type),
+        )
+
+    def set_push_word(mut self, frame: Int, pipeline_layout: Int, word: Int, value: UInt32):
+        self.rewind()
+        var addr = self.scratch(4)
+        put32(addr, value)
+        var stages = Int(STAGE_VERTEX_SHADER | STAGE_FRAGMENT_SHADER | STAGE_COMPUTE_SHADER)
+        _ = call6(self.fn_push_constants, self.command_buffers[frame], pipeline_layout, stages, word * 4, 4, addr)
+
+    def draw_indexed(mut self, frame: Int, index_count: Int, instance_count: Int, first_index: Int, first_instance: Int):
+        self.rewind()
+        _ = call6(
+            self.device_call("vkCmdDrawIndexed"), self.command_buffers[frame],
+            index_count, instance_count, first_index, 0, first_instance,
         )
 
     def draw_indexed_indirect(
@@ -5272,9 +5291,11 @@ struct VulkanGpu(Movable):
         index_addr: UInt64,
         triangle_count: Int,
         scratch_buf: GpuBuffer,
+        rebuild_static: Bool = False,
+        opaque: Bool = True,
     ):
         """Records an in-place `VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR` refit of `accel`
-        after GPU Dual-Quaternion skinning deforms `vertex_addr` (`0` host allocations)."""
+        after a vertex edit. Static BLASes use a rebuild in the existing allocation."""
         if not self.has_ray_query or accel.handle == 0 or triangle_count <= 0 or scratch_buf.size == 0:
             return
         var scratch_addr = (self.buffer_device_address(scratch_buf) + 255) & ~UInt64(255)
@@ -5289,14 +5310,14 @@ struct VulkanGpu(Movable):
         put32(geom + 24 + 40, UInt32(max_vertex))
         put32(geom + 24 + 44, INDEX_TYPE_UINT32)
         put64(geom + 24 + 48, Int(index_addr))
-        put32(geom + 88, GEOMETRY_OPAQUE_BIT_KHR)
+        put32(geom + 88, GEOMETRY_OPAQUE_BIT_KHR if opaque else UInt32(0))
 
         var binfo = self.scratch(80)
         put32(binfo, TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR)
         put32(binfo + 16, AS_TYPE_BOTTOM_LEVEL_KHR)
-        put32(binfo + 20, BUILD_AS_PREFER_FAST_TRACE_KHR | BUILD_AS_ALLOW_UPDATE_KHR)
-        put32(binfo + 24, BUILD_AS_MODE_UPDATE_KHR)
-        put64(binfo + 32, accel.handle)
+        put32(binfo + 20, BUILD_AS_PREFER_FAST_TRACE_KHR | (UInt32(0) if rebuild_static else BUILD_AS_ALLOW_UPDATE_KHR))
+        put32(binfo + 24, BUILD_AS_MODE_BUILD_KHR if rebuild_static else BUILD_AS_MODE_UPDATE_KHR)
+        put64(binfo + 32, 0 if rebuild_static else accel.handle)
         put64(binfo + 40, accel.handle)
         put32(binfo + 48, 1)
         put64(binfo + 56, geom)
