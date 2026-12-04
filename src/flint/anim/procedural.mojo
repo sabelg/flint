@@ -686,12 +686,12 @@ struct FootPlantSolver(Copyable, Movable):
         dt: Float32,
     ):
         """Solves pelvis drop, world stance foot lock, leg 2-bone IK, and surface-normal
-        ankle alignment directly on `skel` without mutating `model.nodes`."""
+        ankle alignment directly on `skel` without mutating `model.nodes`, deferring
+        `skel.update_matrices(model)` to a single FK pass at the end of the IK stage."""
         var leg_count = len(self.legs)
         if leg_count == 0:
             return
         skel.ensure_topology(model)
-        skel.update_matrices(model)
 
         var safe_dt = Float32(0.0) if (not isfinite(dt) or dt <= Float32(0.0)) else min(dt, Float32(1.0))
         var scale_y = max(Float32(0.01), abs(placement.scale.y)) if isfinite(placement.scale.y) else Float32(1.0)
@@ -701,7 +701,7 @@ struct FootPlantSolver(Copyable, Movable):
         # 1. Measure animated world ankle positions and required pelvis lowering
         for f in range(leg_count):
             var ankle_node = self.legs[f].ankle
-            var p_anim = placement.to_world(skel.global_position(ankle_node))
+            var p_anim = placement.to_world(skel.pose_global_position(ankle_node))
             anim_ankle_world.append(p_anim)
             if f < len(hit_heights) and isfinite(hit_heights[f]):
                 var y_sole_anim = p_anim.y - self.legs[f].ankle_height * scale_y
@@ -712,7 +712,7 @@ struct FootPlantSolver(Copyable, Movable):
         self.pelvis_offset_y.update(raw_pelvis_drop, self.pelvis_halflife, safe_dt)
 
         if self.pelvis >= 0 and self.pelvis < skel.node_count and abs(self.pelvis_offset_y.value) > Float32(1.0e-5):
-            skel.offset_node(self.pelvis, Vec3(0.0, self.pelvis_offset_y.value / scale_y, 0.0), model)
+            skel.offset_node(self.pelvis, Vec3(0.0, self.pelvis_offset_y.value / scale_y, 0.0), model, update_mats=False)
 
         # 2. Per-leg world stance lock / swing inertial release + pole IK + normal alignment
         var world_yaw_q = placement.world_yaw_quat()
@@ -765,18 +765,17 @@ struct FootPlantSolver(Copyable, Movable):
             # Preserve animated ankle orientation prior to 2-bone IK knee flexion
             var pre_ik_ankle_rot = skel.global_rotation(ankle)
 
-            # Solve pole-tracked 2-bone IK in model space
+            # Solve pole-tracked 2-bone IK in model space (defer FK matrix rebuild)
             var target_model = placement.to_model(target_world)
-            var hip_model = skel.global_position(hip)
+            var hip_model = skel.pose_global_position(hip)
             var pole_model = hip_model + self.legs[f].pole_local
-            skel.solve_two_bone(hip, knee, ankle, target_model, pole_model, model, Float32(1.0))
+            skel.solve_two_bone(hip, knee, ankle, target_model, pole_model, model, Float32(1.0), update_mats=False)
 
             var ankle_parent = skel.parents[ankle]
             if ankle_parent >= 0:
                 skel.pose.r[ankle] = skel.global_rotation(ankle_parent).conjugate().multiply(pre_ik_ankle_rot).normalized()
             else:
                 skel.pose.r[ankle] = pre_ik_ankle_rot
-            skel.update_matrices(model)
 
             # Surface-normal pitch/roll alignment on the ankle
             var want_tilt_world = _clamped_surface_tilt(n_hit, self.max_tilt_radians)
@@ -786,7 +785,10 @@ struct FootPlantSolver(Copyable, Movable):
             )
             self.legs[f].smoothed_tilt = self.legs[f].smoothed_tilt.slerp(blended_tilt_world, tilt_alpha).normalized()
             var tilt_model = inv_world_yaw_q.multiply(self.legs[f].smoothed_tilt).multiply(world_yaw_q).normalized()
-            skel.rotate_node_model(ankle, tilt_model, model)
+            skel.rotate_node_model(ankle, tilt_model, model, update_mats=False)
+
+        # Single deferred FK pass for the entire IK stage.
+        skel.update_matrices(model)
 
     def apply(
         mut self,

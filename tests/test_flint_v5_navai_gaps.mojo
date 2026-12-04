@@ -9,8 +9,10 @@ from std.collections import List
 from std.math import abs, sqrt
 from std.testing import assert_true, assert_equal
 from flint.core.math import Vec3, Quat
+from flint.core.jobs import JobPool
+from flint.core.serial import BlobWriter, BlobReader, float32_bits
+from flint.nav.orca import CrowdSimulator
 from flint.core.ik import angle_axis
-from flint.core.serial import BlobWriter, BlobReader
 from flint.physics.world import PhysicsWorld
 from flint.nav.navmesh import (
     NavMesh,
@@ -579,6 +581,43 @@ def test_camera_blend() raises:
     print("[PASS] CameraPlugin drives the brain from ECS entities")
 
 
+def test_orca_jobpool_parallel_parity() raises:
+    var serial = CrowdSimulator()
+    var parallel = CrowdSimulator()
+    serial.add_wall_segment(Vec3(-12.0, 0.0, -12.0), Vec3(12.0, 0.0, -12.0))
+    serial.add_wall_segment(Vec3(12.0, 0.0, 12.0), Vec3(-12.0, 0.0, 12.0))
+    parallel.add_wall_segment(Vec3(-12.0, 0.0, -12.0), Vec3(12.0, 0.0, -12.0))
+    parallel.add_wall_segment(Vec3(12.0, 0.0, 12.0), Vec3(-12.0, 0.0, 12.0))
+
+    var n = 64
+    for i in range(n):
+        var row = i // 8
+        var col = i % 8
+        var x = Float32(col - 4) * Float32(1.4)
+        var z = Float32(row - 4) * Float32(1.4)
+        var p = Vec3(x, Float32(0.0), z)
+        var a0 = serial.add_agent(p, Float32(0.35), Float32(3.0))
+        var a1 = parallel.add_agent(p, Float32(0.35), Float32(3.0))
+        var dir = Vec3(-x, Float32(0.0), -z).normalized() * Float32(2.5)
+        serial.set_preferred_velocity(a0, dir)
+        parallel.set_preferred_velocity(a1, dir)
+
+    var pool = JobPool()
+    assert_true(pool.allocate() and pool.start(2))
+    var pool_addr = Int(Pointer(to=pool))
+    for _ in range(20):
+        serial.step_orca_simd8(Float32(1.0 / 30.0), 0)
+        parallel.step_orca_simd8(Float32(1.0 / 30.0), pool_addr)
+    pool.stop()
+
+    for i in range(n):
+        assert_equal(float32_bits(serial.px[i]), float32_bits(parallel.px[i]))
+        assert_equal(float32_bits(serial.pz[i]), float32_bits(parallel.pz[i]))
+        assert_equal(float32_bits(serial.vx[i]), float32_bits(parallel.vx[i]))
+        assert_equal(float32_bits(serial.vz[i]), float32_bits(parallel.vz[i]))
+    print("[PASS] ORCA SIMD8 JobPool parallel parity (64 agents bit-exact vs serial)")
+
+
 def main() raises:
     test_diagonal_wall_few_polys()
     test_area_cost_filters_and_radii()
@@ -589,4 +628,5 @@ def main() raises:
     test_bt_decorators_and_tasks()
     test_eqs_and_cover()
     test_camera_blend()
+    test_orca_jobpool_parallel_parity()
     print("ALL FLINT V5 NAV/AI/CAMERA GAP TESTS PASSED")

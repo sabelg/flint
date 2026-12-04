@@ -46,7 +46,8 @@ from flint.platform.dsp import (
     DSP_PI,
     SPEED_OF_SOUND,
 )
-from flint.cycles.synth import CyclesEngine
+from flint.cycles.pattern import Event, Frac
+from flint.cycles.synth import CyclesEngine, Voice, VK_NONE
 from flint.cycles.script import Program, run_program
 from flint.audio.qoa import QoaAsset, QoaStreamCursor
 from flint.audio.acoustics import CLEAR_CUTOFF_HZ
@@ -88,11 +89,18 @@ comptime BUS_UI: Int = 5
 comptime DEFAULT_BUS_COUNT: Int = 6
 comptime AUX_REVERB_ZONES: Int = 4
 
-# Capacities &DSP Constants
+# Capacities & DSP Constants
 comptime MAX_LOGICAL_EMITTERS: Int = 512
 comptime MAX_PHYSICAL_VOICES: Int = 64
 comptime STEAL_XFADE_SAMPLES: Int = 128
 comptime MAX_QUANTUM_FRAMES: Int = 2048
+comptime MAX_RT_CLIPS: Int = 2048
+comptime MAX_RT_QOA: Int = 1024
+comptime MAX_AUDIO_BUSES: Int = 64
+comptime MAX_CYCLES_STEMS: Int = 16
+comptime MAX_RT_ATTEN: Int = 256
+comptime CYCLES_PREBAKE_CYCLES: Int = 24
+comptime CYCLES_PREBAKE_MAX_EVENTS: Int = 4096
 
 
 @always_inline
@@ -1080,12 +1088,15 @@ struct AudioBus(Copyable, Movable):
 
 struct CyclesStemNode(Movable):
     """Routes live-coded `CyclesEngine` pattern stems into any `AudioBus` with
-    cycle-quantized equal-power stem crossfading and pre-allocated quantum scratch."""
+    cycle-quantized equal-power stem crossfading and pre-baked zero-alloc RT playback."""
     var active: Bool
     var bus_id: Int
     var gain: Float32
     var engine_a: CyclesEngine
     var engine_b: CyclesEngine
+    var prebaked_a: List[Event]
+    var prebaked_b: List[Event]
+    var prebaked_cycles: Int
     var has_pending_transition: Bool
     var crossfading: Bool
     var transition_start_cycle: Int
@@ -1104,6 +1115,9 @@ struct CyclesStemNode(Movable):
         self.gain = 0.85
         self.engine_a = CyclesEngine(sample_rate)
         self.engine_b = CyclesEngine(sample_rate)
+        self.prebaked_a = List[Event]()
+        self.prebaked_b = List[Event]()
+        self.prebaked_cycles = CYCLES_PREBAKE_CYCLES
         self.has_pending_transition = False
         self.crossfading = False
         self.transition_start_cycle = 0
@@ -1116,30 +1130,52 @@ struct CyclesStemNode(Movable):
         self.dsend_l = List[Float32](length=MAX_QUANTUM_FRAMES, fill=0.0)
         self.dsend_r = List[Float32](length=MAX_QUANTUM_FRAMES, fill=0.0)
 
+    @staticmethod
+    def _prebake_program(prog: Program, num_cycles: Int = CYCLES_PREBAKE_CYCLES) -> List[Event]:
+        """Flattens all track onset events across `[0, num_cycles)` off the RT thread."""
+        var roots = List[Int](capacity=len(prog.tracks))
+        for ti in range(len(prog.tracks)):
+            roots.append(prog.tracks[ti].root)
+        var out = List[Event]()
+        prog.pat.prebake_onsets_into(roots, num_cycles, out, CYCLES_PREBAKE_MAX_EVENTS)
+        return out^
+
     def load_pattern(mut self, code: String) -> Bool:
-        var errs = self.engine_a.load(code)
-        if len(errs) > 0:
+        var prog = run_program(code)
+        if len(prog.errors) > 0:
             return False
+        var baked = Self._prebake_program(prog, self.prebaked_cycles)
+        if not self.engine_a.load_program(prog^):
+            return False
+        self.prebaked_a = baked^
         self.active = True
         self.has_pending_transition = False
         self.crossfading = False
         return True
 
-    def queue_quantized_transition_program(
-        mut self, var prog: Program, crossfade_cycles: Float32 = 1.0
+    def queue_quantized_transition_prebaked(
+        mut self,
+        mut prog: Program,
+        mut baked: List[Event],
+        crossfade_cycles: Float32 = 1.0,
     ) -> Bool:
-        """Queues a pre-parsed `Program` on `engine_b` to crossfade strictly on the next integer cycle boundary."""
+        """Installs a pre-parsed `Program` + pre-baked event table via move-swap so the
+        previous `Program`/`List[Event]` are returned in `prog`/`baked` for main-thread reclamation."""
         if len(prog.errors) > 0:
             return False
         if not self.active:
-            if not self.engine_a.load_program(prog^):
-                return False
+            if prog.cps_set:
+                self.engine_a.set_cps(prog.cps)
+            swap(self.engine_a.program, prog)
+            swap(self.prebaked_a, baked)
             self.active = True
             self.has_pending_transition = False
             self.crossfading = False
             return True
-        if not self.engine_b.load_program(prog^):
-            return False
+        if prog.cps_set:
+            self.engine_b.set_cps(prog.cps)
+        swap(self.engine_b.program, prog)
+        swap(self.prebaked_b, baked)
         var now_f = self.engine_a.now().to_float()
         self.transition_start_cycle = Int(floor(now_f)) + 1
         var sec_per_cycle = Float32(1.0 / max(0.05, self.engine_a.cps))
@@ -1149,13 +1185,54 @@ struct CyclesStemNode(Movable):
         self.crossfading = False
         return True
 
+    def queue_quantized_transition_program(
+        mut self, var prog: Program, crossfade_cycles: Float32 = 1.0
+    ) -> Bool:
+        """Queues a pre-parsed `Program` on `engine_b` to crossfade strictly on the next integer cycle boundary."""
+        if len(prog.errors) > 0:
+            return False
+        var baked = Self._prebake_program(prog, self.prebaked_cycles)
+        return self.queue_quantized_transition_prebaked(prog, baked, crossfade_cycles)
+
     def queue_quantized_transition(mut self, code: String, crossfade_cycles: Float32 = 1.0) -> Bool:
         """Parses and queues `code` on `engine_b` (call from non-RT thread)."""
         return self.queue_quantized_transition_program(run_program(code), crossfade_cycles)
 
     @staticmethod
+    def _spawn_prebaked_range(
+        mut eng: CyclesEngine,
+        prebaked: List[Event],
+        win_b: Frac,
+        win_e: Frac,
+        base_b: Frac,
+        span: Float64,
+        frames: Int,
+        time_shift: Frac,
+    ):
+        """Binary-searches sorted `prebaked` events for `whole_b` in `[win_b, win_e)` (zero allocs)."""
+        var n = len(prebaked)
+        if n == 0 or not (win_b < win_e):
+            return
+        var lo = 0
+        var hi = n
+        while lo < hi:
+            var mid = (lo + hi) >> 1
+            if prebaked[mid].whole_b < win_b:
+                lo = mid + 1
+            else:
+                hi = mid
+        var idx = lo
+        while idx < n and prebaked[idx].whole_b < win_e:
+            var t_rel = (prebaked[idx].whole_b + time_shift - base_b).to_float()
+            var off = Int(t_rel / span * Float64(frames))
+            eng.spawn(prebaked[idx], max(0, min(frames - 1, off)))
+            idx += 1
+
+    @staticmethod
     def _render_engine_noalloc(
         mut eng: CyclesEngine,
+        prebaked: List[Event],
+        prebaked_cycles: Int,
         mut out_lr: List[Float32],
         mut send_l: List[Float32],
         mut send_r: List[Float32],
@@ -1163,7 +1240,8 @@ struct CyclesStemNode(Movable):
         mut dsend_r: List[Float32],
         frames: Int,
     ):
-        """Steps `CyclesEngine` directly into pre-allocated `out_lr` (`frames * 2` floats) with reverb & delay routing."""
+        """Steps `CyclesEngine` directly into pre-allocated `out_lr` (`frames * 2` floats) with
+        reverb & delay routing, zero `List[Event]` allocations and zero `Voice.copy()` copies."""
         for i in range(frames * 2):
             out_lr[i] = 0.0
         for f in range(frames):
@@ -1174,21 +1252,36 @@ struct CyclesStemNode(Movable):
         var begin = eng.now()
         var end = eng.cycle_at(eng.frames_since + frames)
         var span = (end - begin).to_float()
-        for ti in range(len(eng.program.tracks)):
-            var root = eng.program.tracks[ti].root
-            var evs = eng.program.pat.query_node(root, begin, end)
-            for i in range(len(evs)):
-                if not evs[i].has_onset():
-                    continue
-                var off = Int((evs[i].whole_b - begin).to_float() / span * Float64(frames))
-                eng.spawn(evs[i], max(0, min(frames - 1, off)))
+        if span > 0.0 and len(prebaked) > 0 and prebaked_cycles > 0:
+            var period_i = prebaked_cycles
+            var period = Frac.of(period_i)
+            var cyc_i = begin.sam()
+            var base_k = cyc_i // period_i
+            if cyc_i < 0 and (cyc_i % period_i) != 0:
+                base_k -= 1
+            var shift = Frac.of(base_k * period_i)
+            var b_mod = begin - shift
+            var e_mod = end - shift
+            if e_mod <= period:
+                Self._spawn_prebaked_range(
+                    eng, prebaked, b_mod, e_mod, b_mod, span, frames, Frac(0, 1)
+                )
+            else:
+                Self._spawn_prebaked_range(
+                    eng, prebaked, b_mod, period, b_mod, span, frames, Frac(0, 1)
+                )
+                Self._spawn_prebaked_range(
+                    eng, prebaked, Frac(0, 1), e_mod - period, b_mod, span, frames, period
+                )
 
         var dlen = len(eng.delay_l)
         var dframes = max(1, min(dlen - 1, Int(eng.delay_time * eng.sr)))
 
         var vi = 0
         while vi < len(eng.voices):
-            var v = eng.voices[vi].copy()
+            # Move-swap out of `eng.voices[vi]` into a stack `Voice(VK_NONE)` (zero list copies).
+            var v = Voice(VK_NONE)
+            swap(eng.voices[vi], v)
             for f in range(v.wait, frames):
                 if v.t >= v.life:
                     break
@@ -1206,9 +1299,12 @@ struct CyclesStemNode(Movable):
                     dsend_r[f] += r * v.delay_send
             v.wait = 0
             if v.t >= v.life:
-                _ = eng.voices.pop(vi)
+                var last = len(eng.voices) - 1
+                var tail = eng.voices.pop()
+                if vi != last:
+                    eng.voices[vi] = tail^
             else:
-                eng.voices[vi] = v^
+                swap(eng.voices[vi], v)
                 vi += 1
 
         for f in range(frames):
@@ -1237,7 +1333,15 @@ struct CyclesStemNode(Movable):
                 self.crossfade_frames_done = 0
 
         Self._render_engine_noalloc(
-            self.engine_a, self.scratch_a, self.send_l, self.send_r, self.dsend_l, self.dsend_r, frames
+            self.engine_a,
+            self.prebaked_a,
+            self.prebaked_cycles,
+            self.scratch_a,
+            self.send_l,
+            self.send_r,
+            self.dsend_l,
+            self.dsend_r,
+            frames,
         )
         if not self.crossfading:
             var g = self.gain
@@ -1247,7 +1351,15 @@ struct CyclesStemNode(Movable):
             return
 
         Self._render_engine_noalloc(
-            self.engine_b, self.scratch_b, self.send_l, self.send_r, self.dsend_l, self.dsend_r, frames
+            self.engine_b,
+            self.prebaked_b,
+            self.prebaked_cycles,
+            self.scratch_b,
+            self.send_l,
+            self.send_r,
+            self.dsend_l,
+            self.dsend_r,
+            frames,
         )
         var total = max(1, self.crossfade_frames_total)
         var g = self.gain
@@ -1263,9 +1375,8 @@ struct CyclesStemNode(Movable):
 
         if self.crossfade_frames_done >= total:
             # Swap incoming stem into active engine
-            var tmp = self.engine_a^
-            self.engine_a = self.engine_b^
-            self.engine_b = tmp^
+            swap(self.engine_a, self.engine_b)
+            swap(self.prebaked_a, self.prebaked_b)
             self.engine_b.voices.clear()
             self.crossfading = False
 
@@ -1286,7 +1397,12 @@ comptime _TELEM_RECONNECTS: Int = 64
 comptime _TELEM_FAULT_INJECT: Int = 72
 comptime _TELEM_STREAM_UNDERRUNS: Int = 80
 comptime _TELEM_DEVICE_LOST: Int = 88
+comptime _TELEM_RECONNECT_STATE: Int = 96
 comptime _TELEM_SLAB_BYTES: Int = 128
+
+comptime _RECONNECT_IDLE: Int64 = 0
+comptime _RECONNECT_REQUESTED: Int64 = 1
+comptime _RECONNECT_READY: Int64 = 2
 
 
 comptime _RETIRE_RAW_PTR: UInt32 = 1
@@ -1294,14 +1410,22 @@ comptime _RETIRE_BOX_CLIP: UInt32 = 2
 comptime _RETIRE_BOX_BUS: UInt32 = 3
 comptime _RETIRE_BOX_STEM: UInt32 = 4
 comptime _RETIRE_BOX_TRANSITION: UInt32 = 5
+comptime _RETIRE_BOX_ATTEN: UInt32 = 6
 
 
 struct _StemTransitionPayload(Movable):
     var program: Program
+    var prebaked: List[Event]
     var crossfade_cycles: Float32
 
-    def __init__(out self, var program: Program, crossfade_cycles: Float32):
+    def __init__(
+        out self,
+        var program: Program,
+        var prebaked: List[Event],
+        crossfade_cycles: Float32,
+    ):
         self.program = program^
+        self.prebaked = prebaked^
         self.crossfade_cycles = crossfade_cycles
 
     def take_program(deinit self) -> Program:
@@ -1355,11 +1479,36 @@ def _unpack_ptr_from_cmd(cmd: AudioCmd) -> Int:
     return Int(lo | (hi << 32))
 
 
+def _try_elevate_rt_thread():
+    """Best-effort Linux real-time thread priority (`SCHED_FIFO` -> `SCHED_RR`);
+    silently ignored if unprivileged (`EPERM`)."""
+    var tid = external_call["pthread_self", UInt64]()
+    var prio = Int32(10)
+    # Linux SCHED_FIFO = 1, SCHED_RR = 2; struct sched_param is a single int32.
+    var rc = external_call["pthread_setschedparam", Int32](
+        tid, Int32(1), Pointer(to=prio)
+    )
+    if rc != 0:
+        _ = external_call["pthread_setschedparam", Int32](
+            tid, Int32(2), Pointer(to=prio)
+        )
+    _ = prio
+
+
 def _audio_rt_thread_entry(rt_engine_addr: Int) abi("C") -> Int:
+    _try_elevate_rt_thread()
     ref rt = Pointer[AudioRtEngine, MutAnyOrigin](
         unsafe_from_address=rt_engine_addr
     )[unsafe_offset=0]
     rt._rt_thread_loop()
+    return 0
+
+
+def _audio_recovery_thread_entry(rt_engine_addr: Int) abi("C") -> Int:
+    ref rt = Pointer[AudioRtEngine, MutAnyOrigin](
+        unsafe_from_address=rt_engine_addr
+    )[unsafe_offset=0]
+    rt._recovery_thread_loop()
     return 0
 
 
@@ -1373,12 +1522,18 @@ struct AudioRtEngine(Movable):
 
     var cmd_ring: AudioMpscRing
     var retire_ring: AudioMpscRing
+    var retire_overflow: List[AudioCmd]
+    var retire_overflow_head: Int
+    var retire_overflow_cap: Int
     var rt_clips: List[AudioAssetSlot]
     var rt_qoa: List[QoaAsset]
     var emitters: List[SpatialEmitter]
     var voices: List[PhysicalVoice]
     var buses: List[AudioBus]
     var post_order: List[Int]
+    var topo_state: List[Int]
+    var topo_stack_bus: List[Int]
+    var topo_stack_phase: List[Int]
     var reverb_zones: List[StereoReverbFDN]
     var aux_gains: Array[Float32, AUX_REVERB_ZONES]
     var aux_send_l: List[Float32]
@@ -1425,7 +1580,7 @@ struct AudioRtEngine(Movable):
     var stream_ctrl_addr: Int
     var stream_underruns_local: Int
 
-    # Output robustness (backend state machine owned by the RT thread while it runs)
+    # Output robustness (backend state machine; blocking reconnect runs on recovery thread)
     var backend: Int
     var preferred_device: String
     var allow_alsa_fallback: Bool
@@ -1433,6 +1588,11 @@ struct AudioRtEngine(Movable):
     var next_attempt_s: Float64
     var reconnects_local: Int
     var device_lost_local: Int
+    # Staged backend handed off atomically from recovery thread -> RT thread
+    var staged_backend: Int
+    var staged_pulse: PulseClient
+    var staged_alsa_fd: Int
+    var staged_alsa_period_frames: Int
 
     def __init__(
         out self,
@@ -1445,9 +1605,13 @@ struct AudioRtEngine(Movable):
         self.quantum_frames = max(32, min(MAX_QUANTUM_FRAMES, quantum_frames))
 
         self.cmd_ring = AudioMpscRing.create(ring_capacity)
-        self.retire_ring = AudioMpscRing.create(max(512, ring_capacity))
-        self.rt_clips = List[AudioAssetSlot]()
-        self.rt_qoa = List[QoaAsset]()
+        var retire_cap = max(512, ring_capacity)
+        self.retire_ring = AudioMpscRing.create(retire_cap)
+        self.retire_overflow = List[AudioCmd](capacity=retire_cap)
+        self.retire_overflow_head = 0
+        self.retire_overflow_cap = retire_cap
+        self.rt_clips = List[AudioAssetSlot](capacity=MAX_RT_CLIPS)
+        self.rt_qoa = List[QoaAsset](capacity=MAX_RT_QOA)
 
         self.emitters = List[SpatialEmitter](capacity=MAX_LOGICAL_EMITTERS)
         for _ in range(MAX_LOGICAL_EMITTERS):
@@ -1457,7 +1621,7 @@ struct AudioRtEngine(Movable):
         for _ in range(MAX_PHYSICAL_VOICES):
             self.voices.append(PhysicalVoice())
 
-        self.buses = List[AudioBus]()
+        self.buses = List[AudioBus](capacity=MAX_AUDIO_BUSES)
         self.buses.append(AudioBus(BUS_MASTER, "Master", -1, self.sr_f))
         self.buses.append(AudioBus(BUS_SFX, "SFX", BUS_MASTER, self.sr_f))
         self.buses.append(AudioBus(BUS_MUSIC, "Music", BUS_MASTER, self.sr_f))
@@ -1468,8 +1632,11 @@ struct AudioRtEngine(Movable):
         self.buses.append(AudioBus(BUS_UI, "UI", BUS_MASTER, self.sr_f))
         self.buses[BUS_MUSIC].configure_sidechain(BUS_VOICE, -32.0, -9.0)
 
-        self.post_order = List[Int]()
-        self.reverb_zones = List[StereoReverbFDN]()
+        self.post_order = List[Int](capacity=MAX_AUDIO_BUSES)
+        self.topo_state = List[Int](length=MAX_AUDIO_BUSES, fill=0)
+        self.topo_stack_bus = List[Int](capacity=MAX_AUDIO_BUSES * 2)
+        self.topo_stack_phase = List[Int](capacity=MAX_AUDIO_BUSES * 2)
+        self.reverb_zones = List[StereoReverbFDN](capacity=AUX_REVERB_ZONES)
         self.reverb_zones.append(StereoReverbFDN(0.58, 0.48))
         self.reverb_zones.append(StereoReverbFDN(0.84, 0.28))
         self.reverb_zones.append(StereoReverbFDN(0.89, 0.20))
@@ -1482,7 +1649,7 @@ struct AudioRtEngine(Movable):
             length=AUX_REVERB_ZONES * MAX_QUANTUM_FRAMES, fill=0.0
         )
 
-        self.cycles_stem = List[CyclesStemNode]()
+        self.cycles_stem = List[CyclesStemNode](capacity=MAX_CYCLES_STEMS)
         self.lufs_meter = KWeightedLufsMeter(self.sample_rate)
         self.limiter = TruePeakLimiter(-0.1, 80.0, self.sr_f)
 
@@ -1522,8 +1689,8 @@ struct AudioRtEngine(Movable):
         )
 
         self.global_paused = False
-        self.bus_pause_eff = List[Bool](length=64, fill=False)
-        self.rt_atten = List[AttenuationPreset]()
+        self.bus_pause_eff = List[Bool](length=MAX_AUDIO_BUSES, fill=False)
+        self.rt_atten = List[AttenuationPreset](capacity=MAX_RT_ATTEN)
         self.stream_ctrl_addr = 0
         self.stream_underruns_local = 0
 
@@ -1534,6 +1701,10 @@ struct AudioRtEngine(Movable):
         self.next_attempt_s = 0.0
         self.reconnects_local = 0
         self.device_lost_local = 0
+        self.staged_backend = AUDIO_BACKEND_NONE
+        self.staged_pulse = PulseClient()
+        self.staged_alsa_fd = -1
+        self.staged_alsa_period_frames = self.quantum_frames
 
         self.rebuild_topology()
         self._publish_telemetry()
@@ -1585,96 +1756,145 @@ struct AudioRtEngine(Movable):
         )
 
     def rebuild_topology(mut self):
-        """Computes topological post-order of `AudioBus` DAG (children & sidechain sources before parents/targets)."""
+        """Computes topological post-order of `AudioBus` DAG using pre-allocated scratch (zero RT allocs)."""
         self.post_order.clear()
-        var n = len(self.buses)
-        var state = List[Int](length=n, fill=0)
+        var n = min(len(self.buses), len(self.topo_state))
+        for i in range(n):
+            self.topo_state[i] = 0
 
         for root in range(n):
-            if state[root] != 0:
+            if self.topo_state[root] != 0:
                 continue
-            var stack_bus = List[Int]()
-            var stack_phase = List[Int]()
-            stack_bus.append(root)
-            stack_phase.append(0)
+            self.topo_stack_bus.clear()
+            self.topo_stack_phase.clear()
+            self.topo_stack_bus.append(root)
+            self.topo_stack_phase.append(0)
 
-            while len(stack_bus) > 0:
-                var top_i = len(stack_bus) - 1
-                var b = stack_bus[top_i]
-                var ph = stack_phase[top_i]
+            while len(self.topo_stack_bus) > 0:
+                var top_i = len(self.topo_stack_bus) - 1
+                var b = self.topo_stack_bus[top_i]
+                var ph = self.topo_stack_phase[top_i]
                 if ph == 0:
-                    if state[b] == 2:
-                        _ = stack_bus.pop()
-                        _ = stack_phase.pop()
+                    if self.topo_state[b] == 2:
+                        _ = self.topo_stack_bus.pop()
+                        _ = self.topo_stack_phase.pop()
                         continue
-                    state[b] = 1
-                    stack_phase[top_i] = 1
+                    self.topo_state[b] = 1
+                    self.topo_stack_phase[top_i] = 1
                     var sc = self.buses[b].sidechain_bus
-                    if sc >= 0 and sc < n and state[sc] == 0:
-                        stack_bus.append(sc)
-                        stack_phase.append(0)
+                    if sc >= 0 and sc < n and self.topo_state[sc] == 0:
+                        if len(self.topo_stack_bus) < MAX_AUDIO_BUSES * 2:
+                            self.topo_stack_bus.append(sc)
+                            self.topo_stack_phase.append(0)
                     for child in range(n - 1, -1, -1):
                         if (
                             self.buses[child].parent_bus == b
-                            and state[child] == 0
+                            and self.topo_state[child] == 0
                         ):
-                            stack_bus.append(child)
-                            stack_phase.append(0)
+                            if len(self.topo_stack_bus) < MAX_AUDIO_BUSES * 2:
+                                self.topo_stack_bus.append(child)
+                                self.topo_stack_phase.append(0)
                 else:
-                    _ = stack_bus.pop()
-                    _ = stack_phase.pop()
-                    if state[b] != 2:
-                        state[b] = 2
-                        self.post_order.append(b)
+                    _ = self.topo_stack_bus.pop()
+                    _ = self.topo_stack_phase.pop()
+                    if self.topo_state[b] != 2:
+                        self.topo_state[b] = 2
+                        if len(self.post_order) < MAX_AUDIO_BUSES:
+                            self.post_order.append(b)
+
+    @staticmethod
+    def _free_retired_cmd(rcmd: AudioCmd):
+        var ptr_addr = _unpack_ptr_from_cmd(rcmd)
+        if ptr_addr == 0:
+            return
+        if rcmd.kind == _RETIRE_RAW_PTR:
+            external_call["free", NoneType](ptr_addr)
+        elif rcmd.kind == _RETIRE_BOX_CLIP:
+            _heap_box_free[AudioAssetSlot](
+                Pointer[AudioAssetSlot, MutAnyOrigin](
+                    unsafe_from_address=ptr_addr
+                )
+            )
+        elif rcmd.kind == _RETIRE_BOX_BUS:
+            _heap_box_free[AudioBus](
+                Pointer[AudioBus, MutAnyOrigin](
+                    unsafe_from_address=ptr_addr
+                )
+            )
+        elif rcmd.kind == _RETIRE_BOX_STEM:
+            _heap_box_free[CyclesStemNode](
+                Pointer[CyclesStemNode, MutAnyOrigin](
+                    unsafe_from_address=ptr_addr
+                )
+            )
+        elif rcmd.kind == _RETIRE_BOX_TRANSITION:
+            _heap_box_free[_StemTransitionPayload](
+                Pointer[_StemTransitionPayload, MutAnyOrigin](
+                    unsafe_from_address=ptr_addr
+                )
+            )
+        elif rcmd.kind == _RETIRE_BOX_ATTEN:
+            _heap_box_free[AttenuationPreset](
+                Pointer[AttenuationPreset, MutAnyOrigin](
+                    unsafe_from_address=ptr_addr
+                )
+            )
+
+    def _flush_retire_overflow(mut self):
+        """Drains staged RT retirements into `retire_ring` without allocating."""
+        while self.retire_overflow_head < len(self.retire_overflow):
+            if not self.retire_ring.push(self.retire_overflow[self.retire_overflow_head]):
+                break
+            self.retire_overflow_head += 1
+        if self.retire_overflow_head >= len(self.retire_overflow):
+            self.retire_overflow.clear()
+            self.retire_overflow_head = 0
+        elif self.retire_overflow_head > 0 and self.retire_overflow_head * 2 >= len(self.retire_overflow):
+            var rem = len(self.retire_overflow) - self.retire_overflow_head
+            for i in range(rem):
+                self.retire_overflow[i] = self.retire_overflow[self.retire_overflow_head + i]
+            self.retire_overflow.resize(rem, AudioCmd())
+            self.retire_overflow_head = 0
 
     @always_inline
     def _retire_ptr(mut self, kind: UInt32, addr: Int):
-        """Queues a raw pointer or boxed payload for main-thread reclamation (zero `free()` on RT thread)."""
+        """Queues a raw pointer or boxed payload for main-thread reclamation (checks `retire_ring.push()`,
+        spills to pre-allocated `retire_overflow` on ring full, never silently leaks)."""
         if addr == 0:
             return
+        self._flush_retire_overflow()
         var rcmd = AudioCmd()
         rcmd.kind = kind
         _pack_ptr_into_cmd(rcmd, addr)
-        _ = self.retire_ring.push(rcmd)
+        if self.retire_overflow_head == len(self.retire_overflow):
+            if self.retire_ring.push(rcmd):
+                return
+        # Ring is full: stage in pre-allocated overflow buffer (zero RT alloc).
+        if len(self.retire_overflow) >= self.retire_overflow_cap and self.retire_overflow_head > 0:
+            var rem = len(self.retire_overflow) - self.retire_overflow_head
+            for i in range(rem):
+                self.retire_overflow[i] = self.retire_overflow[self.retire_overflow_head + i]
+            self.retire_overflow.resize(rem, AudioCmd())
+            self.retire_overflow_head = 0
+        if len(self.retire_overflow) < self.retire_overflow_cap:
+            self.retire_overflow.append(rcmd)
+            return
+        # Extreme fallback: both ring and overflow full -> reclaim directly rather than leaking.
+        Self._free_retired_cmd(rcmd)
 
     def drain_retired_main_thread(mut self) -> Int:
         """Called ONLY from the main/caller thread (or after RT thread joins) to free retired payloads."""
         var freed = 0
         var rcmd = AudioCmd()
         while self.retire_ring.pop(rcmd):
-            var ptr_addr = _unpack_ptr_from_cmd(rcmd)
-            if ptr_addr == 0:
+            if _unpack_ptr_from_cmd(rcmd) == 0:
                 continue
-            if rcmd.kind == _RETIRE_RAW_PTR:
-                external_call["free", NoneType](ptr_addr)
-            elif rcmd.kind == _RETIRE_BOX_CLIP:
-                _heap_box_free[AudioAssetSlot](
-                    Pointer[AudioAssetSlot, MutAnyOrigin](
-                        unsafe_from_address=ptr_addr
-                    )
-                )
-            elif rcmd.kind == _RETIRE_BOX_BUS:
-                _heap_box_free[AudioBus](
-                    Pointer[AudioBus, MutAnyOrigin](
-                        unsafe_from_address=ptr_addr
-                    )
-                )
-            elif rcmd.kind == _RETIRE_BOX_STEM:
-                _heap_box_free[CyclesStemNode](
-                    Pointer[CyclesStemNode, MutAnyOrigin](
-                        unsafe_from_address=ptr_addr
-                    )
-                )
-            elif rcmd.kind == _RETIRE_BOX_TRANSITION:
-                _heap_box_free[_StemTransitionPayload](
-                    Pointer[_StemTransitionPayload, MutAnyOrigin](
-                        unsafe_from_address=ptr_addr
-                    )
-                )
+            Self._free_retired_cmd(rcmd)
             freed += 1
         return freed
 
     def _drain_commands(mut self):
+        self._flush_retire_overflow()
         var cmd = AudioCmd()
         while self.cmd_ring.pop(cmd):
             var k = cmd.kind
@@ -1686,20 +1906,26 @@ struct AudioRtEngine(Movable):
                     )
                     var slot = _heap_box_take_nofree[AudioAssetSlot](p)
                     var aid = max(0, Int(cmd.asset_id))
+                    if aid >= MAX_RT_CLIPS:
+                        _heap_box_put[AudioAssetSlot](p, slot^)
+                        self._retire_ptr(_RETIRE_BOX_CLIP, ptr_addr)
+                        continue
                     while len(self.rt_clips) <= aid:
                         self.rt_clips.append(AudioAssetSlot())
                     if slot.kind == ASSET_KIND_QOA and slot.valid:
-                        var q_idx = len(self.rt_qoa)
-                        self.rt_qoa.append(slot.qoa^)
-                        slot.qoa = QoaAsset()
-                        slot.qoa_index = q_idx
-                    if self.rt_clips[aid].valid:
-                        var old_slot = self.rt_clips[aid].copy()
-                        _heap_box_put[AudioAssetSlot](p, old_slot^)
-                        self.rt_clips[aid] = slot^
+                        if len(self.rt_qoa) < MAX_RT_QOA:
+                            var q_idx = len(self.rt_qoa)
+                            self.rt_qoa.append(slot.qoa^)
+                            slot.qoa = QoaAsset()
+                            slot.qoa_index = q_idx
+                        else:
+                            slot.valid = False
+                    # Move-swap old slot out into `slot` (zero deep-copy, zero RT free).
+                    swap(self.rt_clips[aid], slot)
+                    if slot.valid or len(slot.pcm) > 0 or len(slot.qoa.bytes) > 0:
+                        _heap_box_put[AudioAssetSlot](p, slot^)
                         self._retire_ptr(_RETIRE_BOX_CLIP, ptr_addr)
                     else:
-                        self.rt_clips[aid] = slot^
                         self._retire_ptr(_RETIRE_RAW_PTR, ptr_addr)
             elif k == CMD_ADD_BUS:
                 var ptr_addr = _unpack_ptr_from_cmd(cmd)
@@ -1709,16 +1935,17 @@ struct AudioRtEngine(Movable):
                     )
                     var new_bus = _heap_box_take_nofree[AudioBus](p)
                     var bid = max(0, Int(cmd.bus_id))
-                    while len(self.buses) < bid:
-                        var pad_id = len(self.buses)
-                        self.buses.append(
-                            AudioBus(pad_id, "Pad", BUS_MASTER, self.sr_f)
-                        )
+                    if bid >= MAX_AUDIO_BUSES or bid > len(self.buses):
+                        _heap_box_put[AudioBus](p, new_bus^)
+                        self._retire_ptr(_RETIRE_BOX_BUS, ptr_addr)
+                        continue
                     if bid == len(self.buses):
                         self.buses.append(new_bus^)
+                        self._retire_ptr(_RETIRE_RAW_PTR, ptr_addr)
                     else:
-                        self.buses[bid] = new_bus^
-                    self._retire_ptr(_RETIRE_RAW_PTR, ptr_addr)
+                        swap(self.buses[bid], new_bus)
+                        _heap_box_put[AudioBus](p, new_bus^)
+                        self._retire_ptr(_RETIRE_BOX_BUS, ptr_addr)
                     self.rebuild_topology()
             elif k == CMD_CONFIG_BUS:
                 var b = Int(cmd.bus_id)
@@ -1772,15 +1999,17 @@ struct AudioRtEngine(Movable):
                     )
                     var node = _heap_box_take_nofree[CyclesStemNode](p)
                     var sid = max(0, Int(cmd.slot))
-                    while len(self.cycles_stem) < sid:
-                        self.cycles_stem.append(
-                            CyclesStemNode(self.sample_rate, BUS_MUSIC)
-                        )
+                    if sid >= MAX_CYCLES_STEMS or sid > len(self.cycles_stem):
+                        _heap_box_put[CyclesStemNode](p, node^)
+                        self._retire_ptr(_RETIRE_BOX_STEM, ptr_addr)
+                        continue
                     if sid == len(self.cycles_stem):
                         self.cycles_stem.append(node^)
+                        self._retire_ptr(_RETIRE_RAW_PTR, ptr_addr)
                     else:
-                        self.cycles_stem[sid] = node^
-                    self._retire_ptr(_RETIRE_RAW_PTR, ptr_addr)
+                        swap(self.cycles_stem[sid], node)
+                        _heap_box_put[CyclesStemNode](p, node^)
+                        self._retire_ptr(_RETIRE_BOX_STEM, ptr_addr)
             elif k == CMD_TRANSITION_STEM:
                 var ptr_addr = _unpack_ptr_from_cmd(cmd)
                 if ptr_addr != 0:
@@ -1791,10 +2020,11 @@ struct AudioRtEngine(Movable):
                         )
                         var tr = _heap_box_take_nofree[_StemTransitionPayload](p)
                         var xfade = tr.crossfade_cycles
-                        _ = self.cycles_stem[sid].queue_quantized_transition_program(
-                            tr^.take_program(), xfade
+                        _ = self.cycles_stem[sid].queue_quantized_transition_prebaked(
+                            tr.program, tr.prebaked, xfade
                         )
-                        self._retire_ptr(_RETIRE_RAW_PTR, ptr_addr)
+                        _heap_box_put[_StemTransitionPayload](p, tr^)
+                        self._retire_ptr(_RETIRE_BOX_TRANSITION, ptr_addr)
                     else:
                         self._retire_ptr(_RETIRE_BOX_TRANSITION, ptr_addr)
             elif k == ACMD_PLAY:
@@ -1910,6 +2140,10 @@ struct AudioRtEngine(Movable):
                     )
                     var preset = _heap_box_take_nofree[AttenuationPreset](p)
                     var pid = max(0, Int(cmd.asset_id))
+                    if pid >= MAX_RT_ATTEN:
+                        _heap_box_put[AttenuationPreset](p, preset^)
+                        self._retire_ptr(_RETIRE_BOX_ATTEN, ptr_addr)
+                        continue
                     while len(self.rt_atten) <= pid:
                         self.rt_atten.append(AttenuationPreset())
                     self.rt_atten[pid] = preset^
@@ -2044,6 +2278,14 @@ struct AudioRtEngine(Movable):
     def destroy_engine_allocations(mut self):
         self._free_unconsumed_ring_payloads()
         _ = self.drain_retired_main_thread()
+        for i in range(self.retire_overflow_head, len(self.retire_overflow)):
+            Self._free_retired_cmd(self.retire_overflow[i])
+        self.retire_overflow.clear()
+        self.retire_overflow_head = 0
+        self.staged_pulse.close()
+        if self.staged_alsa_fd >= 0:
+            alsa_close_pcm(self.staged_alsa_fd)
+            self.staged_alsa_fd = -1
         self.cmd_ring.destroy()
         self.retire_ring.destroy()
         if self.telemetry_atomic != 0:
@@ -3016,7 +3258,7 @@ struct AudioRtEngine(Movable):
         self._telem_ptr(_TELEM_DEVICE_LOST)[unsafe_offset=0].store(Int64(self.device_lost_local))
 
     def _drop_backend(mut self):
-        """Closes the failed output; the RT loop then retries with exponential backoff."""
+        """Closes the failed output and signals the off-RT recovery thread to reconnect with backoff."""
         if self.backend == AUDIO_BACKEND_PULSE or self.pulse.connected():
             self.pulse.close()
         if self.alsa_fd >= 0:
@@ -3029,11 +3271,15 @@ struct AudioRtEngine(Movable):
         self.backoff_ms = RECONNECT_BACKOFF_MIN_MS
         self.next_attempt_s = get_time() + Float64(self.backoff_ms) * 0.001
         self._publish_backend()
+        if self.telemetry_atomic != 0:
+            self._telem_ptr(_TELEM_RECONNECT_STATE)[unsafe_offset=0].store(
+                _RECONNECT_REQUESTED
+            )
 
     def try_open_backend(mut self) -> Bool:
         """Opens the output named by `preferred_device` (`"pulse:<sink>"`, `"alsa:<pcm node>"`,
         or `""` = default PulseAudio/PipeWire sink, then any ALSA node when `allow_alsa_fallback`).
-        Called on the main thread before the RT thread starts, or by the RT thread itself."""
+        Called on the main/control thread before the RT thread starts."""
         if self.headless_rt_mode:
             self.backend = AUDIO_BACKEND_HEADLESS
             self._publish_backend()
@@ -3071,6 +3317,85 @@ struct AudioRtEngine(Movable):
         self._publish_backend()
         return False
 
+    def _try_open_staged_backend(mut self) -> Bool:
+        """Runs on the non-RT recovery thread to reopen PulseAudio/ALSA without blocking the RT loop."""
+        self.staged_pulse.close()
+        if self.staged_alsa_fd >= 0:
+            alsa_close_pcm(self.staged_alsa_fd)
+            self.staged_alsa_fd = -1
+        self.staged_backend = AUDIO_BACKEND_NONE
+        if self.headless_rt_mode:
+            self.staged_backend = AUDIO_BACKEND_HEADLESS
+            return True
+        var block_bytes = self.quantum_frames * 4
+        var pref = self.preferred_device
+        var alsa_only = pref.startswith("alsa:")
+        if not alsa_only:
+            var sink = String("")
+            if pref.startswith("pulse:"):
+                sink = String(pref[byte=6:])
+            if self.staged_pulse.connect(self.sample_rate, block_bytes, sink):
+                self.staged_backend = AUDIO_BACKEND_PULSE
+                return True
+            self.staged_pulse.close()
+        if alsa_only or self.allow_alsa_fallback:
+            var out_period = self.quantum_frames
+            var out_buffer = self.quantum_frames * 4
+            var fd: Int
+            if alsa_only:
+                fd = _alsa_open_node(String(pref[byte=5:]), self.sample_rate, self.quantum_frames, out_period, out_buffer)
+            else:
+                fd = alsa_open_pcm(self.sample_rate, self.quantum_frames, out_period, out_buffer)
+            if fd >= 0:
+                self.staged_alsa_fd = fd
+                self.staged_alsa_period_frames = out_period
+                self.staged_backend = AUDIO_BACKEND_ALSA
+                return True
+        return False
+
+    def _recovery_thread_loop(mut self):
+        """Background control/recovery thread: handles blocking backend reconnects with exponential
+        backoff so the RT mixing loop never stalls on PulseAudio/ALSA socket or ioctl handshakes."""
+        while self._running_ptr()[unsafe_offset=0].load() != 0:
+            var st = self._telem_ptr(_TELEM_RECONNECT_STATE)[unsafe_offset=0].load()
+            if st == _RECONNECT_REQUESTED:
+                if get_time() >= self.next_attempt_s:
+                    if self._try_open_staged_backend():
+                        self.backoff_ms = RECONNECT_BACKOFF_MIN_MS
+                        self._telem_ptr(_TELEM_RECONNECT_STATE)[unsafe_offset=0].store(
+                            _RECONNECT_READY
+                        )
+                    else:
+                        self.backoff_ms = next_reconnect_backoff_ms(self.backoff_ms)
+                        self.next_attempt_s = get_time() + Float64(self.backoff_ms) * 0.001
+            _rt_sleep_ns(5_000_000)
+
+    def _adopt_staged_backend(mut self) -> Bool:
+        """Non-blocking handoff on the RT thread once recovery thread sets `_RECONNECT_READY`."""
+        if self.telemetry_atomic == 0:
+            return False
+        if self._telem_ptr(_TELEM_RECONNECT_STATE)[unsafe_offset=0].load() != _RECONNECT_READY:
+            return False
+        if self.staged_backend == AUDIO_BACKEND_PULSE:
+            swap(self.pulse, self.staged_pulse)
+            self.backend = AUDIO_BACKEND_PULSE
+        elif self.staged_backend == AUDIO_BACKEND_ALSA:
+            self.alsa_fd = self.staged_alsa_fd
+            self.staged_alsa_fd = -1
+            self.alsa_period_frames = self.staged_alsa_period_frames
+            self.alsa_pending_frames = 0
+            self.alsa_pending_offset = 0
+            self.backend = AUDIO_BACKEND_ALSA
+        elif self.staged_backend == AUDIO_BACKEND_HEADLESS:
+            self.backend = AUDIO_BACKEND_HEADLESS
+        else:
+            self.backend = AUDIO_BACKEND_NONE
+        self.staged_backend = AUDIO_BACKEND_NONE
+        self.reconnects_local += 1
+        self._publish_backend()
+        self._telem_ptr(_TELEM_RECONNECT_STATE)[unsafe_offset=0].store(_RECONNECT_IDLE)
+        return self.backend != AUDIO_BACKEND_NONE
+
     def _quantum_to_i16(mut self, float_lr: List[Float32], qf: Int):
         for i in range(qf * 2):
             var s = max(Float32(-1.0), min(Float32(1.0), float_lr[i]))
@@ -3089,15 +3414,12 @@ struct AudioRtEngine(Movable):
                     self._drop_backend()
 
             if self.backend == AUDIO_BACKEND_NONE:
-                if get_time() >= self.next_attempt_s:
-                    if self.try_open_backend():
-                        self.reconnects_local += 1
-                        self.backoff_ms = RECONNECT_BACKOFF_MIN_MS
-                        self._publish_backend()
-                        continue
-                    self.backoff_ms = next_reconnect_backoff_ms(self.backoff_ms)
-                    self.next_attempt_s = get_time() + Float64(self.backoff_ms) * 0.001
-                # Output lost: keep the mixer clock (voices, fades, streams) running in real time.
+                if self._adopt_staged_backend():
+                    continue
+                if self._telem_ptr(_TELEM_RECONNECT_STATE)[unsafe_offset=0].load() == _RECONNECT_IDLE:
+                    self._telem_ptr(_TELEM_RECONNECT_STATE)[unsafe_offset=0].store(_RECONNECT_REQUESTED)
+                # Output lost: keep the mixer clock (voices, fades, streams) running in real time
+                # without blocking on PulseAudio/ALSA reconnect syscalls.
                 self.render_quantum(float_lr, qf)
                 _rt_sleep_ns(quantum_ns)
                 continue
@@ -3227,6 +3549,8 @@ struct AudioServer(Resource, Movable):
     var quantum_frames: Int
     var rt_thread_handle: UInt64
     var rt_running: Bool
+    var recovery_thread_handle: UInt64
+    var recovery_thread_running: Bool
 
     # Main-thread-only handle & ID allocators (zero RT-thread contention!)
     var caller_next_slot: Int
@@ -3264,6 +3588,8 @@ struct AudioServer(Resource, Movable):
         self.quantum_frames = qf_clean
         self.rt_thread_handle = 0
         self.rt_running = False
+        self.recovery_thread_handle = 0
+        self.recovery_thread_running = False
 
         self.caller_next_slot = 0
         self.caller_next_gen = 1
@@ -3290,6 +3616,8 @@ struct AudioServer(Resource, Movable):
         self.quantum_frames = existing.quantum_frames
         self.rt_thread_handle = existing.rt_thread_handle
         self.rt_running = existing.rt_running
+        self.recovery_thread_handle = existing.recovery_thread_handle
+        self.recovery_thread_running = existing.recovery_thread_running
         self.caller_next_slot = existing.caller_next_slot
         self.caller_next_gen = existing.caller_next_gen
         self.caller_next_asset_id = existing.caller_next_asset_id
@@ -3762,8 +4090,9 @@ struct AudioServer(Resource, Movable):
         var prog = run_program(code)
         if len(prog.errors) > 0:
             return
+        var baked = CyclesStemNode._prebake_program(prog, CYCLES_PREBAKE_CYCLES)
         var boxed = _heap_box_alloc[_StemTransitionPayload](
-            _StemTransitionPayload(prog^, crossfade_cycles)
+            _StemTransitionPayload(prog^, baked^, crossfade_cycles)
         )
         var cmd = AudioCmd()
         cmd.kind = CMD_TRANSITION_STEM
@@ -4268,6 +4597,9 @@ struct AudioServer(Resource, Movable):
     # ---- Dedicated RT Thread Lifecycle (PulseAudio / PipeWire / Headless RT Pthread) ----
 
     def _spawn_rt_thread(mut self) -> Bool:
+        self._rt_core()[]._telem_ptr(_TELEM_RECONNECT_STATE)[unsafe_offset=0].store(
+            _RECONNECT_IDLE
+        )
         self._rt_core()[]._running_ptr()[unsafe_offset=0].store(1)
         var tid = UInt64(0)
         var rc = external_call["pthread_create", Int32](
@@ -4281,6 +4613,16 @@ struct AudioServer(Resource, Movable):
             return False
         self.rt_thread_handle = tid
         self.rt_running = True
+        var rtid = UInt64(0)
+        var rrc = external_call["pthread_create", Int32](
+            Pointer(to=rtid),
+            Int(0),
+            _audio_recovery_thread_entry,
+            self.rt_core_addr,
+        )
+        if rrc == 0:
+            self.recovery_thread_handle = rtid
+            self.recovery_thread_running = True
         _ = self._start_stream_thread()
         return True
 
@@ -4326,19 +4668,31 @@ struct AudioServer(Resource, Movable):
     def stop_realtime_thread(mut self):
         if self.rt_core_addr == 0:
             return
-        if self.rt_running:
+        if self.rt_running or self.recovery_thread_running:
             self._rt_core()[]._running_ptr()[unsafe_offset=0].store(0)
+        if self.rt_running:
             _ = external_call["pthread_join", Int32](
                 self.rt_thread_handle, Int(0)
             )
             self.rt_thread_handle = 0
             self.rt_running = False
+        if self.recovery_thread_running:
+            _ = external_call["pthread_join", Int32](
+                self.recovery_thread_handle, Int(0)
+            )
+            self.recovery_thread_handle = 0
+            self.recovery_thread_running = False
         self._stop_stream_thread()
         self._rt_core()[].pulse.close()
+        self._rt_core()[].staged_pulse.close()
         _ = self.drain_retired()
         if self._rt_core()[].alsa_fd >= 0:
             alsa_close_pcm(self._rt_core()[].alsa_fd)
             self._rt_core()[].alsa_fd = -1
+        if self._rt_core()[].staged_alsa_fd >= 0:
+            alsa_close_pcm(self._rt_core()[].staged_alsa_fd)
+            self._rt_core()[].staged_alsa_fd = -1
+        self._rt_core()[].staged_backend = AUDIO_BACKEND_NONE
         self._rt_core()[].backend = AUDIO_BACKEND_NONE
         self._rt_core()[]._publish_backend()
 
