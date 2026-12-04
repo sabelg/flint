@@ -132,7 +132,7 @@ def test_f01_model_difference_roughness(mut ctx: TestContext) raises:
     var m2 = MaterialAsset(base_color=Vec3(0.8, 0.2, 0.2), roughness=0.25, metallic=0.75)
     var w1 = m1.pack_words()
     var w2 = m2.pack_words()
-    ctx.assert_equal(len(w1), 24, "MaterialAsset packs 24 GPU words")
+    ctx.assert_equal(len(w1), 28, "MaterialAsset packs 28 GPU words (16-bit bindless IDs)")
     var diff_same = False
     for i in range(len(w1)):
         if w1[i] != w2[i]:

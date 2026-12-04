@@ -8620,7 +8620,7 @@ def test_r23_partition_ab_fixes(tmp_dir: String) raises:
     aaa_m.emissive = Vec3(nan_f32, inf_f32, ninf_f32)
     var aaa_words = List[UInt32]()
     aaa_m.append_words(aaa_words)
-    assert_equal(len(aaa_words), 24)
+    assert_equal(len(aaa_words), 28)
     for wi in range(23):
         assert_true(isfinite(bitcast[DType.float32](aaa_words[wi])))
     var mat_g = MaterialAsset(Vec3(nan_f32, 0.4, 0.5), roughness=nan_f32, metallic=nan_f32)
