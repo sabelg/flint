@@ -277,7 +277,67 @@ from flint.scene.transform_hierarchy import (
     set_parent,
     snapshot_prev_global_transforms,
 )
-from flint.studio.agent_bridge import BridgedMcpEvent, StudioAgentRuntime
+from flint.devtools.mcp_transport import McpToolEvent
+from flint.studio.agent_bridge import StudioAgentRuntime
+from flint.studio.studio_scene_io import (
+    StudioArtCameraMeta,
+    StudioArtEnvState,
+    _copy_str_u64_dict,
+    _f32_json,
+    _is_internal_structural_component,
+    _parse_signed_int64,
+    _read_blob_bytes,
+    _read_finite_f32_json,
+    _read_finite_vec3_json,
+    _studio_pod_read_f32,
+    _studio_pod_read_i32,
+    _studio_pod_read_i64,
+    _studio_pod_read_u32,
+    _studio_pod_read_u64,
+    _studio_pod_read_u8,
+    _studio_pod_write_f32,
+    _studio_pod_write_i32,
+    _studio_pod_write_i64,
+    _studio_pod_write_u32,
+    _studio_pod_write_u64,
+    _studio_pod_write_u8,
+    _vec3_json_safe,
+    _write_blob_bytes,
+    _write_filter_canon,
+    compose_flscn_with_art_json,
+    compose_flscnb_with_art_meta,
+    format_art_camera_json,
+    is_valid_profile_name,
+    parse_art_camera_json,
+    parse_art_meta_from_flscnb_bytes,
+    parse_art_meta_from_json_nodes,
+    raw_starts_with_json_object,
+    read_package_log_tail,
+    resolve_default_scene_path,
+    resolve_scene_io_path,
+    scene_display_name,
+    studio_tweaks_cfg_path,
+    untitled_save_suggestion,
+    unwrap_autosave_payload,
+    wrap_autosave_payload,
+)
+from flint.studio.studio_ui_panels import emit_studio_ui_draw_list
+from flint.studio.studio_undo import (
+    MAX_UNDO_BLOB_BYTES,
+    MAX_UNDO_STACK,
+    TX_BATCH_EDIT,
+    TX_DESPAWN_ENTITY,
+    TX_PATCH_ENTITY,
+    TX_REPARENT_ENTITY,
+    TX_SPAWN_ENTITY,
+    EditorTransaction,
+    capture_entity_delta_blob,
+    drop_undo_front,
+    enforce_undo_budget,
+    pack_undo_blob,
+    restore_entity_delta_blob,
+    undo_history_bytes_of,
+)
 from flint.studio.agent_bus import (
     AGENT_STATUS_BUILDING,
     AGENT_STATUS_EDITING_SCENE,
@@ -717,12 +777,6 @@ comptime PIE_STOPPED: Int = 0
 comptime PIE_PLAYING: Int = 1
 comptime PIE_PAUSED: Int = 2
 
-comptime TX_SPAWN_ENTITY: Int = 1
-comptime TX_DESPAWN_ENTITY: Int = 2
-comptime TX_PATCH_ENTITY: Int = 3
-comptime TX_REPARENT_ENTITY: Int = 4
-comptime TX_BATCH_EDIT: Int = 5
-
 comptime FIELD_BOOL: Int = 1
 comptime FIELD_INT: Int = 2
 comptime FIELD_F32: Int = 3
@@ -732,8 +786,6 @@ comptime FIELD_QUAT: Int = 6
 comptime FIELD_COLOR_RGB: Int = 7
 
 comptime STUDIO_CHECKPOINT_FOURCC: UInt32 = fourcc("STDV")
-comptime MAX_UNDO_STACK: Int = 512
-comptime MAX_UNDO_BLOB_BYTES: Int = 64 * 1024 * 1024
 
 
 @always_inline
@@ -1401,13 +1453,6 @@ struct SelectedTransformSnap(Copyable, ImplicitlyCopyable, Movable):
 # 3. Reversible Coalesced `EditorTransaction` & `PieSession`
 # ============================================================================
 
-def _copy_str_u64_dict(src: Dict[String, UInt64]) -> Dict[String, UInt64]:
-    var dst = Dict[String, UInt64]()
-    for item in src.items():
-        dst[item.key] = item.value
-    return dst^
-
-
 def _copy_u64_style_epoch_dict(
     src: Dict[UInt64, Tuple[String, UInt64]]
 ) -> Dict[UInt64, Tuple[String, UInt64]]:
@@ -1584,254 +1629,6 @@ def _sys_studio_sync_flmat_styles(
     _sync_studio_flmat_styles(world_ptr[], res_ptr[])
 
 
-def _f32_json(v: Float32, fallback: Float32 = 0.0) -> String:
-    return String(Float64(v if isfinite(v) else fallback))
-
-
-def _vec3_json_safe(v: Vec3, fallback: Vec3 = Vec3()) -> String:
-    return (
-        "["
-        + _f32_json(v.x, fallback.x)
-        + ", "
-        + _f32_json(v.y, fallback.y)
-        + ", "
-        + _f32_json(v.z, fallback.z)
-        + "]"
-    )
-
-
-def _read_finite_f32_json(doc: JsonDocument, node: Int, fallback: Float32) -> Float32:
-    var v = doc.number(node, Float64(fallback))
-    var f = Float32(v)
-    if not isfinite(f):
-        return fallback
-    return f
-
-
-def _read_finite_vec3_json(doc: JsonDocument, node: Int, fallback: Vec3) -> Vec3:
-    if doc.array_size(node) < 3:
-        return fallback
-    return Vec3(
-        _read_finite_f32_json(doc, doc.at(node, 0), fallback.x),
-        _read_finite_f32_json(doc, doc.at(node, 1), fallback.y),
-        _read_finite_f32_json(doc, doc.at(node, 2), fallback.z),
-    )
-
-
-struct StudioArtEnvState(Copyable, Movable):
-    """Snapshot of Studio Art MCP mood, sky, fog, rain/wetness, and post-FX state for undo/redo and lazy GPU sync."""
-    var has_override: Bool
-    var mood_name: String
-    var sun_dir: Vec3
-    var sun_radiance: Vec3
-    var ibl_intensity: Float32
-    var exposure: Float32
-    var turbidity: Float32
-    var solar_intensity: Float32
-    var aerial_km_per_unit: Float32
-    var cloud_coverage: Float32
-    var star_intensity: Float32
-    var ground_albedo: Vec3
-    var enable_aerial: Bool
-    var use_custom_sky_dome: Bool
-    var sky_zenith_rgb: Vec3
-    var sky_horizon_rgb: Vec3
-    var sky_ground_rgb: Vec3
-    var sky_sun_lobe_rgb: Vec3
-    var sky_top_rgb: UInt32
-    var sky_bottom_rgb: UInt32
-    var enable_froxel_fog: Bool
-    var fog_density: Float32
-    var fog_height_falloff: Float32
-    var fog_anisotropy_g: Float32
-    var fog_base_height_y: Float32
-    var fog_albedo: Vec3
-    var froxel_far_z: Float32
-    var enable_gpu_rain: Bool
-    var rain_intensity: Float32
-    var weather_wetness: Float32
-    var wind_velocity: Vec3
-    var bloom_intensity: Float32
-    var bloom_threshold: Float32
-    var glare_streak_strength: Float32
-    var grade_saturation: Float32
-    var grade_contrast: Float32
-    var vignette_strength: Float32
-    var sun_shadow_softness: Float32
-
-    def __init__(out self):
-        self.has_override = False
-        self.mood_name = String("default")
-        self.sun_dir = Vec3(0.46, 0.58, -0.67).normalized()
-        self.sun_radiance = Vec3(3.2, 3.0, 2.75)
-        self.ibl_intensity = Float32(1.0)
-        self.exposure = Float32(1.08)
-        self.turbidity = Float32(1.2)
-        self.solar_intensity = Float32(6.0)
-        self.aerial_km_per_unit = Float32(0.005)
-        self.cloud_coverage = Float32(0.28)
-        self.star_intensity = Float32(0.0)
-        self.ground_albedo = Vec3(0.18, 0.16, 0.14)
-        self.enable_aerial = True
-        self.use_custom_sky_dome = False
-        self.sky_zenith_rgb = Vec3(0.0, 0.0, 0.0)
-        self.sky_horizon_rgb = Vec3(0.0, 0.0, 0.0)
-        self.sky_ground_rgb = Vec3(0.02, 0.02, 0.03)
-        self.sky_sun_lobe_rgb = Vec3(1.0, 1.0, 1.0)
-        self.sky_top_rgb = UInt32(0x101828)
-        self.sky_bottom_rgb = UInt32(0x1E2D46)
-        self.enable_froxel_fog = False
-        self.fog_density = Float32(0.008)
-        self.fog_height_falloff = Float32(0.08)
-        self.fog_anisotropy_g = Float32(0.72)
-        self.fog_base_height_y = Float32(0.0)
-        self.fog_albedo = Vec3(0.88, 0.91, 0.96)
-        self.froxel_far_z = Float32(180.0)
-        self.enable_gpu_rain = False
-        self.rain_intensity = Float32(0.0)
-        self.weather_wetness = Float32(0.0)
-        self.wind_velocity = Vec3(0.0, 0.0, 0.0)
-        self.bloom_intensity = Float32(0.08)
-        self.bloom_threshold = Float32(0.90)
-        self.glare_streak_strength = Float32(0.0)
-        self.grade_saturation = Float32(1.0)
-        self.grade_contrast = Float32(1.0)
-        self.vignette_strength = Float32(0.0)
-        self.sun_shadow_softness = Float32(0.005)
-
-    def hash64(self) -> UInt64:
-        var w = BlobWriter()
-        w.integer(1 if self.has_override else 0)
-        w.text(self.mood_name)
-        w.vec3(self.sun_dir)
-        w.vec3(self.sun_radiance)
-        w.f32(self.ibl_intensity)
-        w.f32(self.exposure)
-        w.f32(self.turbidity)
-        w.f32(self.solar_intensity)
-        w.f32(self.aerial_km_per_unit)
-        w.f32(self.cloud_coverage)
-        w.f32(self.star_intensity)
-        w.vec3(self.ground_albedo)
-        w.integer(1 if self.enable_aerial else 0)
-        w.integer(1 if self.use_custom_sky_dome else 0)
-        w.vec3(self.sky_zenith_rgb)
-        w.vec3(self.sky_horizon_rgb)
-        w.vec3(self.sky_ground_rgb)
-        w.vec3(self.sky_sun_lobe_rgb)
-        w.u32(self.sky_top_rgb)
-        w.u32(self.sky_bottom_rgb)
-        w.integer(1 if self.enable_froxel_fog else 0)
-        w.f32(self.fog_density)
-        w.f32(self.fog_height_falloff)
-        w.f32(self.fog_anisotropy_g)
-        w.f32(self.fog_base_height_y)
-        w.vec3(self.fog_albedo)
-        w.f32(self.froxel_far_z)
-        w.integer(1 if self.enable_gpu_rain else 0)
-        w.f32(self.rain_intensity)
-        w.f32(self.weather_wetness)
-        w.vec3(self.wind_velocity)
-        w.f32(self.bloom_intensity)
-        w.f32(self.bloom_threshold)
-        w.f32(self.glare_streak_strength)
-        w.f32(self.grade_saturation)
-        w.f32(self.grade_contrast)
-        w.f32(self.vignette_strength)
-        w.f32(self.sun_shadow_softness)
-        return fnv64(w.data)
-
-    def write_json(self) -> String:
-        var s = String("{")
-        s += '"has_override": ' + ("true" if self.has_override else "false")
-        s += ', "mood_name": ' + json_quote(self.mood_name)
-        s += ', "sun_dir": ' + _vec3_json_safe(self.sun_dir, Vec3(0.46, 0.58, -0.67).normalized())
-        s += ', "sun_radiance": ' + _vec3_json_safe(self.sun_radiance, Vec3(3.2, 3.0, 2.75))
-        s += ', "ibl_intensity": ' + _f32_json(self.ibl_intensity, Float32(1.0))
-        s += ', "exposure": ' + _f32_json(self.exposure, Float32(1.08))
-        s += ', "turbidity": ' + _f32_json(self.turbidity, Float32(1.2))
-        s += ', "solar_intensity": ' + _f32_json(self.solar_intensity, Float32(6.0))
-        s += ', "aerial_km_per_unit": ' + _f32_json(self.aerial_km_per_unit, Float32(0.005))
-        s += ', "cloud_coverage": ' + _f32_json(self.cloud_coverage, Float32(0.28))
-        s += ', "star_intensity": ' + _f32_json(self.star_intensity, Float32(0.0))
-        s += ', "ground_albedo": ' + _vec3_json_safe(self.ground_albedo, Vec3(0.18, 0.16, 0.14))
-        s += ', "enable_aerial": ' + ("true" if self.enable_aerial else "false")
-        s += ', "use_custom_sky_dome": ' + ("true" if self.use_custom_sky_dome else "false")
-        s += ', "sky_zenith_rgb": ' + _vec3_json_safe(self.sky_zenith_rgb)
-        s += ', "sky_horizon_rgb": ' + _vec3_json_safe(self.sky_horizon_rgb)
-        s += ', "sky_ground_rgb": ' + _vec3_json_safe(self.sky_ground_rgb, Vec3(0.02, 0.02, 0.03))
-        s += ', "sky_sun_lobe_rgb": ' + _vec3_json_safe(self.sky_sun_lobe_rgb, Vec3(1.0, 1.0, 1.0))
-        s += ', "sky_top_rgb": ' + String(UInt64(self.sky_top_rgb))
-        s += ', "sky_bottom_rgb": ' + String(UInt64(self.sky_bottom_rgb))
-        s += ', "enable_froxel_fog": ' + ("true" if self.enable_froxel_fog else "false")
-        s += ', "fog_density": ' + _f32_json(self.fog_density, Float32(0.008))
-        s += ', "fog_height_falloff": ' + _f32_json(self.fog_height_falloff, Float32(0.08))
-        s += ', "fog_anisotropy_g": ' + _f32_json(self.fog_anisotropy_g, Float32(0.72))
-        s += ', "fog_base_height_y": ' + _f32_json(self.fog_base_height_y, Float32(0.0))
-        s += ', "fog_albedo": ' + _vec3_json_safe(self.fog_albedo, Vec3(0.88, 0.91, 0.96))
-        s += ', "froxel_far_z": ' + _f32_json(self.froxel_far_z, Float32(180.0))
-        s += ', "enable_gpu_rain": ' + ("true" if self.enable_gpu_rain else "false")
-        s += ', "rain_intensity": ' + _f32_json(self.rain_intensity, Float32(0.0))
-        s += ', "weather_wetness": ' + _f32_json(self.weather_wetness, Float32(0.0))
-        s += ', "wind_velocity": ' + _vec3_json_safe(self.wind_velocity)
-        s += ', "bloom_intensity": ' + _f32_json(self.bloom_intensity, Float32(0.08))
-        s += ', "bloom_threshold": ' + _f32_json(self.bloom_threshold, Float32(0.90))
-        s += ', "glare_streak_strength": ' + _f32_json(self.glare_streak_strength, Float32(0.0))
-        s += ', "grade_saturation": ' + _f32_json(self.grade_saturation, Float32(1.0))
-        s += ', "grade_contrast": ' + _f32_json(self.grade_contrast, Float32(1.0))
-        s += ', "vignette_strength": ' + _f32_json(self.vignette_strength, Float32(0.0))
-        s += ', "sun_shadow_softness": ' + _f32_json(self.sun_shadow_softness, Float32(0.005))
-        s += "}"
-        return s
-
-    @staticmethod
-    def read_json(doc: JsonDocument, node: Int) -> Self:
-        var ae = Self()
-        if node < 0 or node >= len(doc.nodes) or doc.nodes[node].kind != 5:
-            return ae^
-        ae.has_override = doc.boolean(doc.object_get(node, "has_override"), ae.has_override)
-        ae.mood_name = doc.text(doc.object_get(node, "mood_name"), ae.mood_name)
-        var raw_dir = _read_finite_vec3_json(doc, doc.object_get(node, "sun_dir"), ae.sun_dir)
-        var raw_dir_lsq = raw_dir.length_squared()
-        ae.sun_dir = raw_dir.normalized() if (isfinite(raw_dir_lsq) and raw_dir_lsq > Float32(1.0e-8)) else ae.sun_dir
-        ae.sun_radiance = _read_finite_vec3_json(doc, doc.object_get(node, "sun_radiance"), ae.sun_radiance)
-        ae.ibl_intensity = _read_finite_f32_json(doc, doc.object_get(node, "ibl_intensity"), ae.ibl_intensity)
-        ae.exposure = _read_finite_f32_json(doc, doc.object_get(node, "exposure"), ae.exposure)
-        ae.turbidity = _read_finite_f32_json(doc, doc.object_get(node, "turbidity"), ae.turbidity)
-        ae.solar_intensity = _read_finite_f32_json(doc, doc.object_get(node, "solar_intensity"), ae.solar_intensity)
-        ae.aerial_km_per_unit = _read_finite_f32_json(doc, doc.object_get(node, "aerial_km_per_unit"), ae.aerial_km_per_unit)
-        ae.cloud_coverage = _read_finite_f32_json(doc, doc.object_get(node, "cloud_coverage"), ae.cloud_coverage)
-        ae.star_intensity = _read_finite_f32_json(doc, doc.object_get(node, "star_intensity"), ae.star_intensity)
-        ae.ground_albedo = _read_finite_vec3_json(doc, doc.object_get(node, "ground_albedo"), ae.ground_albedo)
-        ae.enable_aerial = doc.boolean(doc.object_get(node, "enable_aerial"), ae.enable_aerial)
-        ae.use_custom_sky_dome = doc.boolean(doc.object_get(node, "use_custom_sky_dome"), ae.use_custom_sky_dome)
-        ae.sky_zenith_rgb = _read_finite_vec3_json(doc, doc.object_get(node, "sky_zenith_rgb"), ae.sky_zenith_rgb)
-        ae.sky_horizon_rgb = _read_finite_vec3_json(doc, doc.object_get(node, "sky_horizon_rgb"), ae.sky_horizon_rgb)
-        ae.sky_ground_rgb = _read_finite_vec3_json(doc, doc.object_get(node, "sky_ground_rgb"), ae.sky_ground_rgb)
-        ae.sky_sun_lobe_rgb = _read_finite_vec3_json(doc, doc.object_get(node, "sky_sun_lobe_rgb"), ae.sky_sun_lobe_rgb)
-        ae.sky_top_rgb = UInt32(doc.u64(doc.object_get(node, "sky_top_rgb"), UInt64(ae.sky_top_rgb)) & UInt64(0xFFFFFFFF))
-        ae.sky_bottom_rgb = UInt32(doc.u64(doc.object_get(node, "sky_bottom_rgb"), UInt64(ae.sky_bottom_rgb)) & UInt64(0xFFFFFFFF))
-        ae.enable_froxel_fog = doc.boolean(doc.object_get(node, "enable_froxel_fog"), ae.enable_froxel_fog)
-        ae.fog_density = _read_finite_f32_json(doc, doc.object_get(node, "fog_density"), ae.fog_density)
-        ae.fog_height_falloff = _read_finite_f32_json(doc, doc.object_get(node, "fog_height_falloff"), ae.fog_height_falloff)
-        ae.fog_anisotropy_g = _read_finite_f32_json(doc, doc.object_get(node, "fog_anisotropy_g"), ae.fog_anisotropy_g)
-        ae.fog_base_height_y = _read_finite_f32_json(doc, doc.object_get(node, "fog_base_height_y"), ae.fog_base_height_y)
-        ae.fog_albedo = _read_finite_vec3_json(doc, doc.object_get(node, "fog_albedo"), ae.fog_albedo)
-        ae.froxel_far_z = _read_finite_f32_json(doc, doc.object_get(node, "froxel_far_z"), ae.froxel_far_z)
-        ae.enable_gpu_rain = doc.boolean(doc.object_get(node, "enable_gpu_rain"), ae.enable_gpu_rain)
-        ae.rain_intensity = _read_finite_f32_json(doc, doc.object_get(node, "rain_intensity"), ae.rain_intensity)
-        ae.weather_wetness = _read_finite_f32_json(doc, doc.object_get(node, "weather_wetness"), ae.weather_wetness)
-        ae.wind_velocity = _read_finite_vec3_json(doc, doc.object_get(node, "wind_velocity"), ae.wind_velocity)
-        ae.bloom_intensity = _read_finite_f32_json(doc, doc.object_get(node, "bloom_intensity"), ae.bloom_intensity)
-        ae.bloom_threshold = _read_finite_f32_json(doc, doc.object_get(node, "bloom_threshold"), ae.bloom_threshold)
-        ae.glare_streak_strength = _read_finite_f32_json(doc, doc.object_get(node, "glare_streak_strength"), ae.glare_streak_strength)
-        ae.grade_saturation = _read_finite_f32_json(doc, doc.object_get(node, "grade_saturation"), ae.grade_saturation)
-        ae.grade_contrast = _read_finite_f32_json(doc, doc.object_get(node, "grade_contrast"), ae.grade_contrast)
-        ae.vignette_strength = _read_finite_f32_json(doc, doc.object_get(node, "vignette_strength"), ae.vignette_strength)
-        ae.sun_shadow_softness = _read_finite_f32_json(doc, doc.object_get(node, "sun_shadow_softness"), ae.sun_shadow_softness)
-        return ae^
-
-
 struct StudioCachedProcMaterial(Copyable, Movable):
     """Named procedural material cached in `FlintStudioState` for `procedural.create_mesh` & lazy GPU upload."""
     var name: String
@@ -1862,113 +1659,6 @@ def _copy_proc_mat_dict(
     for item in src.items():
         dst[item.key] = item.value.copy()
     return dst^
-
-
-struct EditorTransaction(Copyable, Movable):
-    var op: Int
-    var entity_id: Int
-    var affected_ids: List[Int]
-    var before_world_blob: List[UInt8]
-    var after_world_blob: List[UInt8]
-    var prev_selected_id: Int
-    var next_selected_id: Int
-    var prev_selected_ids: List[Int]
-    var next_selected_ids: List[Int]
-    var prev_anchor_id: Int
-    var next_anchor_id: Int
-    var coalesce_key: UInt64
-    var label: String
-    var external_mat_reload_epochs: Dict[String, UInt64]
-    var tx_id: UInt64
-    var agent_id: Int
-    var step_id: UInt64
-    var changes_scene_path: Bool
-    """A scene load: undo / redo also switch `scene_file_path`, so a save after undoing a load writes
-    the scene the user is looking at to *its* file, never over the file that was loaded."""
-    var prev_scene_path: String
-    var next_scene_path: String
-    var prev_saved_tx_id: UInt64
-    """The save point before a load, so undoing the load knows whether the old file is clean again."""
-    var load_leaves_clean: Bool
-    """A plain load (not an autosave recovery) leaves the scene matching its file, so redo is clean."""
-    var changes_art_view: Bool
-    var prev_cam_pos: Vec3
-    var prev_cam_target: Vec3
-    var prev_fov_y_deg: Float32
-    var next_cam_pos: Vec3
-    var next_cam_target: Vec3
-    var next_fov_y_deg: Float32
-    var prev_art_env: StudioArtEnvState
-    var next_art_env: StudioArtEnvState
-
-    def __init__(out self, op: Int = TX_PATCH_ENTITY, entity_id: Int = 0, label: String = "Edit"):
-        self.op = op
-        self.entity_id = entity_id
-        self.affected_ids = List[Int]()
-        self.before_world_blob = List[UInt8]()
-        self.after_world_blob = List[UInt8]()
-        self.prev_selected_id = -1
-        self.next_selected_id = -1
-        self.prev_selected_ids = List[Int]()
-        self.next_selected_ids = List[Int]()
-        self.prev_anchor_id = -1
-        self.next_anchor_id = -1
-        self.coalesce_key = 0
-        self.label = label
-        self.external_mat_reload_epochs = Dict[String, UInt64]()
-        self.tx_id = UInt64(0)
-        self.agent_id = 0
-        self.step_id = UInt64(0)
-        self.changes_scene_path = False
-        self.prev_scene_path = String()
-        self.next_scene_path = String()
-        self.prev_saved_tx_id = UInt64(0xFFFFFFFFFFFFFFFF)
-        self.load_leaves_clean = False
-        self.changes_art_view = False
-        self.prev_cam_pos = Vec3()
-        self.prev_cam_target = Vec3()
-        self.prev_fov_y_deg = Float32(52.0)
-        self.next_cam_pos = Vec3()
-        self.next_cam_target = Vec3()
-        self.next_fov_y_deg = Float32(52.0)
-        self.prev_art_env = StudioArtEnvState()
-        self.next_art_env = StudioArtEnvState()
-
-    def __init__(out self, *, copy: Self):
-        self.op = copy.op
-        self.entity_id = copy.entity_id
-        self.affected_ids = copy.affected_ids.copy()
-        self.before_world_blob = copy.before_world_blob.copy()
-        self.after_world_blob = copy.after_world_blob.copy()
-        self.prev_selected_id = copy.prev_selected_id
-        self.next_selected_id = copy.next_selected_id
-        self.prev_selected_ids = copy.prev_selected_ids.copy()
-        self.next_selected_ids = copy.next_selected_ids.copy()
-        self.prev_anchor_id = copy.prev_anchor_id
-        self.next_anchor_id = copy.next_anchor_id
-        self.coalesce_key = copy.coalesce_key
-        self.label = copy.label
-        self.external_mat_reload_epochs = _copy_str_u64_dict(copy.external_mat_reload_epochs)
-        self.tx_id = copy.tx_id
-        self.agent_id = copy.agent_id
-        self.step_id = copy.step_id
-        self.changes_scene_path = copy.changes_scene_path
-        self.prev_scene_path = copy.prev_scene_path
-        self.next_scene_path = copy.next_scene_path
-        self.prev_saved_tx_id = copy.prev_saved_tx_id
-        self.load_leaves_clean = copy.load_leaves_clean
-        self.changes_art_view = copy.changes_art_view
-        self.prev_cam_pos = copy.prev_cam_pos
-        self.prev_cam_target = copy.prev_cam_target
-        self.prev_fov_y_deg = copy.prev_fov_y_deg
-        self.next_cam_pos = copy.next_cam_pos
-        self.next_cam_target = copy.next_cam_target
-        self.next_fov_y_deg = copy.next_fov_y_deg
-        self.prev_art_env = copy.prev_art_env.copy()
-        self.next_art_env = copy.next_art_env.copy()
-
-    def approx_bytes(self) -> Int:
-        return len(self.before_world_blob) + len(self.after_world_blob) + 128
 
 
 struct PieSession(Copyable, Movable):
@@ -2290,31 +1980,11 @@ def _resolve_flint_launcher_path() -> String:
 
 
 def _resolve_default_scene_path(project_root: String) -> String:
-    var root = project_root
-    while root.byte_length() > 1 and root.endswith("/"):
-        var trimmed = String(root[byte=0 : root.byte_length() - 1])
-        root = trimmed
-    if root.byte_length() > 0:
-        var assets_main = root + "/assets/main.flscn"
-        if file_size(assets_main) > 0:
-            return assets_main
-        var scenes_main = root + "/scenes/main.flscn"
-        if file_size(scenes_main) > 0:
-            return scenes_main
-        return root + "/scenes/studio_scene.flscn"
-    if file_size("assets/main.flscn") > 0:
-        return "assets/main.flscn"
-    return "scenes/studio_scene.flscn"
+    return resolve_default_scene_path(project_root)
 
 
 def _studio_tweaks_cfg_path(project_root: String) -> String:
-    if project_root.byte_length() == 0:
-        return TWEAK_DEFAULT_PATH
-    var root = project_root
-    while root.byte_length() > 1 and root.endswith("/"):
-        var trimmed = String(root[byte=0 : root.byte_length() - 1])
-        root = trimmed^
-    return root + "/" + TWEAK_DEFAULT_PATH
+    return studio_tweaks_cfg_path(project_root)
 
 
 def _create_studio_input_map() -> InputMap:
@@ -2401,144 +2071,6 @@ def _create_studio_input_map() -> InputMap:
 
     imap.push_context("StudioEditor")
     return imap^
-
-
-def _write_blob_bytes(mut out: BlobWriter, data: List[UInt8]):
-    out.u32(UInt32(len(data)))
-    for i in range(len(data)):
-        out.u8(data[i])
-
-
-def _read_blob_bytes(mut r: BlobReader) -> List[UInt8]:
-    var n = Int(r.u32())
-    if n < 0 or r.failed:
-        return List[UInt8]()
-    var rem = r.limit() - r.offset
-    if n > rem:
-        r.failed = True
-        return List[UInt8]()
-    var buf = List[UInt8](capacity=n)
-    for _ in range(n):
-        buf.append(r.u8())
-    return buf^
-
-
-def _write_filter_canon(mut out: BlobWriter, f: CollisionFilter):
-    out.u32(f.category)
-    out.u32(f.mask)
-    out.integer(Int(f.group))
-
-
-def _studio_pod_read_u8(base_ptr: Int, offset: Int) -> UInt8:
-    return Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=base_ptr + offset)[unsafe_offset=0]
-
-
-def _studio_pod_write_u8(base_ptr: Int, offset: Int, val: UInt8):
-    Pointer[UInt8, MutAnyOrigin](unsafe_from_address=base_ptr + offset)[unsafe_offset=0] = val
-
-
-def _studio_pod_read_u32(base_ptr: Int, offset: Int) -> UInt32:
-    var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=base_ptr + offset)
-    return (
-        UInt32(p[unsafe_offset=0])
-        | (UInt32(p[unsafe_offset=1]) << 8)
-        | (UInt32(p[unsafe_offset=2]) << 16)
-        | (UInt32(p[unsafe_offset=3]) << 24)
-    )
-
-
-def _studio_pod_write_u32(base_ptr: Int, offset: Int, val: UInt32):
-    var p = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=base_ptr + offset)
-    p[unsafe_offset=0] = UInt8(val & 0xFF)
-    p[unsafe_offset=1] = UInt8((val >> 8) & 0xFF)
-    p[unsafe_offset=2] = UInt8((val >> 16) & 0xFF)
-    p[unsafe_offset=3] = UInt8((val >> 24) & 0xFF)
-
-
-def _studio_pod_read_i32(base_ptr: Int, offset: Int) -> Int32:
-    return bitcast[DType.int32](_studio_pod_read_u32(base_ptr, offset))
-
-
-def _studio_pod_write_i32(base_ptr: Int, offset: Int, val: Int32):
-    _studio_pod_write_u32(base_ptr, offset, bitcast[DType.uint32](val))
-
-
-def _studio_pod_read_u64(base_ptr: Int, offset: Int) -> UInt64:
-    var lo = UInt64(_studio_pod_read_u32(base_ptr, offset))
-    var hi = UInt64(_studio_pod_read_u32(base_ptr, offset + 4))
-    return lo | (hi << 32)
-
-
-def _studio_pod_write_u64(base_ptr: Int, offset: Int, val: UInt64):
-    _studio_pod_write_u32(base_ptr, offset, UInt32(val & 0xFFFFFFFF))
-    _studio_pod_write_u32(base_ptr, offset + 4, UInt32((val >> 32) & 0xFFFFFFFF))
-
-
-def _studio_pod_read_i64(base_ptr: Int, offset: Int) -> Int64:
-    return bitcast[DType.int64](_studio_pod_read_u64(base_ptr, offset))
-
-
-def _studio_pod_write_i64(base_ptr: Int, offset: Int, val: Int64):
-    _studio_pod_write_u64(base_ptr, offset, bitcast[DType.uint64](val))
-
-
-def _studio_pod_read_f32(base_ptr: Int, offset: Int) -> Float32:
-    var v = bitcast[DType.float32](_studio_pod_read_u32(base_ptr, offset))
-    return v if isfinite(v) else Float32(0.0)
-
-
-def _studio_pod_write_f32(base_ptr: Int, offset: Int, val: Float32):
-    var safe = val if isfinite(val) else Float32(0.0)
-    _studio_pod_write_u32(base_ptr, offset, bitcast[DType.uint32](safe))
-
-
-def _parse_signed_int64(raw: String) -> Tuple[Bool, Int64]:
-    var sb = raw.as_bytes()
-    var lo = 0
-    var hi = len(sb)
-    while lo < hi and (sb[lo] == 32 or sb[lo] == 9 or sb[lo] == 10 or sb[lo] == 13):
-        lo += 1
-    while hi > lo and (sb[hi - 1] == 32 or sb[hi - 1] == 9 or sb[hi - 1] == 10 or sb[hi - 1] == 13):
-        hi -= 1
-    if lo >= hi:
-        return (False, Int64(0))
-    var neg = False
-    if sb[lo] == 45:
-        neg = True
-        lo += 1
-    elif sb[lo] == 43:
-        lo += 1
-    if lo >= hi:
-        return (False, Int64(0))
-    var limit = UInt64(9223372036854775808) if neg else UInt64(9223372036854775807)
-    var acc = UInt64(0)
-    while lo < hi:
-        var b = sb[lo]
-        if b < 48 or b > 57:
-            return (False, Int64(0))
-        var d = UInt64(b - 48)
-        if acc > (limit - d) // UInt64(10):
-            return (False, Int64(0))
-        acc = acc * UInt64(10) + d
-        lo += 1
-    if neg:
-        if acc == UInt64(9223372036854775808):
-            return (True, Int64(-9223372036854775807) - Int64(1))
-        return (True, -Int64(acc))
-    return (True, Int64(acc))
-
-
-def _is_internal_structural_component(name: String) -> Bool:
-    return (
-        name == "GlobalTransform"
-        or name == "PrevGlobalTransform"
-        or name == "Parent"
-        or name == "Children"
-        or name == "HierarchyDepth"
-        or name == "StudioEntityMetaComponent"
-        or name == "StudioEditorIdComponent"
-        or name == "UnknownComponentsComponent"
-    )
 
 
 def _studio_format_input_binding(b: InputBinding) -> String:
@@ -2777,6 +2309,9 @@ struct FlintStudioState(Movable):
     var editor_id_slots: Dict[UInt64, Int]
     var _saved_tx_id: UInt64
     """Top undo entry when the scene was last saved / loaded (`_refresh_dirty_from_history`)."""
+    var mcp_replay_queue: List[McpToolEvent]
+    """Unified typed MCP approval-replay queue (`McpToolEvent` from `flint.devtools.mcp_transport`)."""
+    # Legacy parallel mirror lists kept in sync for unmodified `examples/studio/main.mojo` compatibility.
     var mcp_replay_client: List[Int]
     var mcp_replay_tool: List[String]
     var mcp_replay_args: List[String]
@@ -3128,6 +2663,7 @@ struct FlintStudioState(Movable):
         self._autosave_accum_sec = Float32(0.0)
         self.last_autosave_path = String("")
         self.editor_id_slots = Dict[UInt64, Int]()
+        self.mcp_replay_queue = List[McpToolEvent]()
         self.mcp_replay_client = List[Int]()
         self.mcp_replay_tool = List[String]()
         self.mcp_replay_args = List[String]()
@@ -3378,6 +2914,238 @@ struct FlintStudioState(Movable):
             return r.slot
         return -1
 
+    def _sync_compat_view_slot(mut self, i: Int) -> Bool:
+        """O(1) refresh of a single slot `i` in `self.entities`; returns True if outliner metadata changed."""
+        if not self.app.world.entities[i].alive:
+            var outline_changed = self.entities[i].alive
+            self.entities[i].entity_id = i
+            self.entities[i].alive = False
+            self.entities[i].parent_id = -1
+            self.entities[i].visible = True  # a recycled slot never inherits a hidden flag
+            return outline_changed
+
+        var outline_changed = False
+        var e = Entity(UInt32(i), self.app.world.entities[i].generation)
+        ref v = self.entities[i]
+        var new_parent = self.parent_of(i)
+        if not v.alive or v.parent_id != new_parent:
+            outline_changed = True
+        var prev_name = v.name
+        var prev_locked = v.locked
+        var prev_enabled = v.enabled
+        v.entity_id = i
+        v.alive = True
+        v.parent_id = new_parent
+        var prev_visible = v.visible
+
+        var lt_opt = self.app.world.get_ptr[LocalTransform](e)
+        if lt_opt:
+            ref lt = lt_opt.value()[unsafe_offset=0]
+            v.translation = lt.translation
+            v.rotation = lt.rotation
+            v.scale = lt.scale
+        else:
+            v.translation = Vec3()
+            v.rotation = Quat()
+            v.scale = Vec3(1.0, 1.0, 1.0)
+
+        var mr_opt = self.app.world.get_ptr[MeshRendererComponent](e)
+        if mr_opt:
+            ref mr = mr_opt.value()[unsafe_offset=0]
+            v.has_mesh_renderer = True
+            v.mesh_id = mr.mesh_id
+            v.material_id = mr.material_id
+            v.visible = mr.visible
+            v.mesh_ref = mr.mesh_ref.copy()
+            v.material_ref = mr.material_ref.copy()
+        else:
+            v.has_mesh_renderer = False
+            v.mesh_id = -1
+            v.material_id = 0
+            v.visible = prev_visible  # nothing to hide: keep the editor flag as the user set it
+            v.mesh_ref = AssetRef()
+            v.material_ref = AssetRef()
+
+        var mo_opt = self.app.world.get_ptr[MaterialOverrideComponent](e)
+        if mo_opt:
+            ref mo = mo_opt.value()[unsafe_offset=0]
+            if mo.enabled and mo.material_id >= 0:
+                v.material_id = mo.material_id
+            v.material_override_enabled = mo.enabled
+            v.override_material_ref = mo.material_ref.copy()
+            v.base_color = mo.base_color
+            v.roughness = mo.roughness
+            v.metallic = mo.metallic
+            v.emissive = mo.emissive
+            v.opacity = mo.opacity
+            v.alpha_cutoff = mo.alpha_cutoff
+            v.clearcoat = mo.clearcoat
+            v.clearcoat_roughness = mo.clearcoat_roughness
+            v.sheen = mo.sheen
+            v.subsurface = mo.subsurface
+        else:
+            v.material_override_enabled = True
+            v.override_material_ref = AssetRef()
+            v.opacity = Float32(1.0)
+            v.alpha_cutoff = Float32(0.0)
+            v.clearcoat = Float32(0.0)
+            v.clearcoat_roughness = Float32(0.08)
+            v.sheen = Float32(0.0)
+            v.subsurface = Float32(0.0)
+
+        var meta_opt = self.app.world.get_ptr[StudioEntityMetaComponent](e)
+        if meta_opt:
+            ref meta = meta_opt.value()[unsafe_offset=0]
+            v.name = meta.name
+            v.locked = meta.locked
+            v.enabled = meta.enabled
+            if not meta.enabled or not v.has_mesh_renderer:
+                v.visible = meta.visible
+            v.mesh_handle = UntypedHandle(meta.mesh_handle_packed)
+            v.material_handle = UntypedHandle(meta.material_handle_packed)
+            v.collider_kind = meta.collider_kind
+            v.collider_half_extents = meta.collider_half_extents
+            v.restitution = meta.restitution
+            v.friction = meta.friction
+        else:
+            v.name = "Entity_" + String(i)
+            v.locked = False
+            v.enabled = True
+            v.collider_kind = COLLIDER_NONE
+        if (
+            v.name != prev_name or v.locked != prev_locked or v.enabled != prev_enabled
+            or v.visible != prev_visible
+        ):
+            outline_changed = True
+
+        var col_opt = self.app.world.get_ptr[ColliderComponent](e)
+        if col_opt:
+            v.collider_half_extents = col_opt.value()[unsafe_offset=0].half_extents
+            v.is_trigger = col_opt.value()[unsafe_offset=0].is_trigger
+        else:
+            v.is_trigger = False
+
+        var rb_opt = self.app.world.get_ptr[RigidBodyComponent](e)
+        if rb_opt:
+            ref rb = rb_opt.value()[unsafe_offset=0]
+            v.linear_velocity = rb.linear_vel
+            v.angular_velocity = rb.angular_vel
+            v.mass = rb.mass if rb.motion_mode == BODY_MOTION_DYNAMIC else Float32(0.0)
+            v.restitution = rb.restitution
+            v.friction = rb.friction
+        else:
+            v.linear_velocity = Vec3()
+            v.angular_velocity = Vec3()
+            v.mass = Float32(0.0)
+
+        var st_opt = self.app.world.get_ptr[StudioStyleComponent](e)
+        if st_opt:
+            ref st = st_opt.value()[unsafe_offset=0]
+            v.shading_mode = st.shading_mode
+            v.cel_shadow_tint = st.cel_shadow_tint
+            v.cel_outline_width_px = st.cel_outline_width_px
+            v.cel_outline_color = st.cel_outline_color
+            v.cel_rim_color = st.cel_rim_color
+            v.cel_hair_halo = st.cel_hair_halo
+            v.vfx_erosion = st.vfx_erosion
+            v.vfx_scroll_speed = st.vfx_scroll_speed
+            v.vfx_core_color = st.vfx_core_color
+            v.vfx_edge_color = st.vfx_edge_color
+            v.anim_step_hz = st.anim_step_hz
+            v.smear_stretch = st.smear_stretch
+
+        var rig_opt = self.app.world.get_ptr[RigComponent](e)
+        if rig_opt:
+            ref rc = rig_opt.value()[unsafe_offset=0]
+            v.has_rig = True
+            v.rig_ref = rc.rig_ref.copy()
+            v.rig_bound = rc.bound
+            v.rig_joint_count = rc.joint_count
+        else:
+            v.has_rig = False
+            v.rig_ref = AssetRef()
+            v.rig_bound = False
+            v.rig_joint_count = 0
+
+        var sk_opt = self.app.world.get_ptr[SkeletonComponent](e)
+        if sk_opt:
+            ref sk = sk_opt.value()[unsafe_offset=0]
+            v.has_skeleton = True
+            v.skeleton_node_count = sk.skeleton.node_count
+            v.skeleton_model_id = sk.model_id
+            if v.rig_ref.is_empty() and not sk.rig_ref.is_empty():
+                v.rig_ref = sk.rig_ref.copy()
+        else:
+            v.has_skeleton = False
+            v.skeleton_node_count = 0
+            v.skeleton_model_id = 0
+
+        var ac_opt = self.app.world.get_ptr[AnimatorComponent](e)
+        if ac_opt:
+            ref ac = ac_opt.value()[unsafe_offset=0]
+            v.has_animator = True
+            v.graph_ref = ac.graph_ref.copy()
+            v.clip_index = ac.clip_index
+            v.clip_name = ac.clip_name
+            v.anim_playing = ac.playing
+            v.anim_loop = ac.loop
+            v.anim_speed = ac.speed
+        else:
+            v.has_animator = False
+            v.graph_ref = AssetRef()
+            v.clip_index = -1
+            v.clip_name = ""
+            v.anim_playing = True
+            v.anim_loop = True
+            v.anim_speed = Float32(1.0)
+
+        var bs_opt = self.app.world.get_ptr[BoneSocketComponent](e)
+        if bs_opt:
+            ref bs = bs_opt.value()[unsafe_offset=0]
+            v.has_bone_socket = True
+            v.socket_name = bs.attachment.name
+            v.socket_bone_node = bs.attachment.bone_node
+        else:
+            v.has_bone_socket = False
+            v.socket_name = ""
+            v.socket_bone_node = -1
+
+        var au_opt = self.app.world.get_ptr[AudioEmitterComponent](e)
+        if au_opt:
+            ref au = au_opt.value()[unsafe_offset=0]
+            v.has_audio = True
+            v.audio_ref = au.audio_ref.copy()
+            v.audio_playing = au.playing
+        else:
+            v.has_audio = False
+            v.audio_ref = AssetRef()
+            v.audio_playing = False
+
+        var pf_opt = self.app.world.get_ptr[PrefabInstanceComponent](e)
+        if pf_opt:
+            ref pf = pf_opt.value()[unsafe_offset=0]
+            v.has_prefab = True
+            v.prefab_ref = pf.prefab_ref.copy()
+            v.prefab_name = pf.prefab_name
+        else:
+            v.has_prefab = False
+            v.prefab_ref = AssetRef()
+            v.prefab_name = ""
+        return outline_changed
+
+    def _sync_compat_view_entity(mut self, entity_id: Int):
+        """Fast $O(1)$ single-entity dirty compat-view refresh for transform/property edits."""
+        var cap = len(self.app.world.entities)
+        if len(self.entities) != cap or entity_id < 0 or entity_id >= cap:
+            self._sync_compat_view()
+            return
+        if self.app.world.entities[entity_id].alive:
+            var e = Entity(UInt32(entity_id), self.app.world.entities[entity_id].generation)
+            if not self.app.world.has[StudioEditorIdComponent](e):
+                self._ensure_editor_ids()
+        if self._sync_compat_view_slot(entity_id):
+            self.bump_scene_version()
+
     def _sync_compat_view(mut self):
         self._ensure_editor_ids()
         var cap = len(self.app.world.entities)
@@ -3390,227 +3158,16 @@ struct FlintStudioState(Movable):
             _ = self.entities.pop()
 
         for i in range(cap):
-            if not self.app.world.entities[i].alive:
-                if self.entities[i].alive:
-                    outline_changed = True
-                self.entities[i].entity_id = i
-                self.entities[i].alive = False
-                self.entities[i].parent_id = -1
-                self.entities[i].visible = True  # a recycled slot never inherits a hidden flag
-                continue
-
-            var e = Entity(UInt32(i), self.app.world.entities[i].generation)
-            ref v = self.entities[i]
-            var new_parent = self.parent_of(i)
-            if not v.alive or v.parent_id != new_parent:
+            if self._sync_compat_view_slot(i):
                 outline_changed = True
-            var prev_name = v.name
-            var prev_locked = v.locked
-            var prev_enabled = v.enabled
-            v.entity_id = i
-            v.alive = True
-            v.parent_id = new_parent
-            var prev_visible = v.visible
-
-            var lt_opt = self.app.world.get_ptr[LocalTransform](e)
-            if lt_opt:
-                ref lt = lt_opt.value()[unsafe_offset=0]
-                v.translation = lt.translation
-                v.rotation = lt.rotation
-                v.scale = lt.scale
-            else:
-                v.translation = Vec3()
-                v.rotation = Quat()
-                v.scale = Vec3(1.0, 1.0, 1.0)
-
-            var mr_opt = self.app.world.get_ptr[MeshRendererComponent](e)
-            if mr_opt:
-                ref mr = mr_opt.value()[unsafe_offset=0]
-                v.has_mesh_renderer = True
-                v.mesh_id = mr.mesh_id
-                v.material_id = mr.material_id
-                v.visible = mr.visible
-                v.mesh_ref = mr.mesh_ref.copy()
-                v.material_ref = mr.material_ref.copy()
-            else:
-                v.has_mesh_renderer = False
-                v.mesh_id = -1
-                v.material_id = 0
-                v.visible = prev_visible  # nothing to hide: keep the editor flag as the user set it
-                v.mesh_ref = AssetRef()
-                v.material_ref = AssetRef()
-
-            var mo_opt = self.app.world.get_ptr[MaterialOverrideComponent](e)
-            if mo_opt:
-                ref mo = mo_opt.value()[unsafe_offset=0]
-                if mo.enabled and mo.material_id >= 0:
-                    v.material_id = mo.material_id
-                v.material_override_enabled = mo.enabled
-                v.override_material_ref = mo.material_ref.copy()
-                v.base_color = mo.base_color
-                v.roughness = mo.roughness
-                v.metallic = mo.metallic
-                v.emissive = mo.emissive
-                v.opacity = mo.opacity
-                v.alpha_cutoff = mo.alpha_cutoff
-                v.clearcoat = mo.clearcoat
-                v.clearcoat_roughness = mo.clearcoat_roughness
-                v.sheen = mo.sheen
-                v.subsurface = mo.subsurface
-            else:
-                v.material_override_enabled = True
-                v.override_material_ref = AssetRef()
-                v.opacity = Float32(1.0)
-                v.alpha_cutoff = Float32(0.0)
-                v.clearcoat = Float32(0.0)
-                v.clearcoat_roughness = Float32(0.08)
-                v.sheen = Float32(0.0)
-                v.subsurface = Float32(0.0)
-
-            var meta_opt = self.app.world.get_ptr[StudioEntityMetaComponent](e)
-            if meta_opt:
-                ref meta = meta_opt.value()[unsafe_offset=0]
-                v.name = meta.name
-                v.locked = meta.locked
-                v.enabled = meta.enabled
-                if not meta.enabled or not v.has_mesh_renderer:
-                    # Visible is persisted on the meta component: a disabled entity's mesh is hidden
-                    # but its own Visible switch keeps its value, and a light has no mesh to hide.
-                    # An enabled mesh draws exactly when Visible is on, so the renderer flag stands
-                    # (it is also the only record of Visible in pre-v3 scenes).
-                    v.visible = meta.visible
-                v.mesh_handle = UntypedHandle(meta.mesh_handle_packed)
-                v.material_handle = UntypedHandle(meta.material_handle_packed)
-                v.collider_kind = meta.collider_kind
-                v.collider_half_extents = meta.collider_half_extents
-                v.restitution = meta.restitution
-                v.friction = meta.friction
-            else:
-                v.name = "Entity_" + String(i)
-                v.locked = False
-                v.enabled = True
-                v.collider_kind = COLLIDER_NONE
-            if (
-                v.name != prev_name or v.locked != prev_locked or v.enabled != prev_enabled
-                or v.visible != prev_visible
-            ):
-                outline_changed = True
-
-            var col_opt = self.app.world.get_ptr[ColliderComponent](e)
-            if col_opt:
-                v.collider_half_extents = col_opt.value()[unsafe_offset=0].half_extents
-                v.is_trigger = col_opt.value()[unsafe_offset=0].is_trigger
-            else:
-                v.is_trigger = False
-
-            var rb_opt = self.app.world.get_ptr[RigidBodyComponent](e)
-            if rb_opt:
-                ref rb = rb_opt.value()[unsafe_offset=0]
-                v.linear_velocity = rb.linear_vel
-                v.angular_velocity = rb.angular_vel
-                v.mass = rb.mass if rb.motion_mode == BODY_MOTION_DYNAMIC else Float32(0.0)
-                v.restitution = rb.restitution
-                v.friction = rb.friction
-            else:
-                v.linear_velocity = Vec3()
-                v.angular_velocity = Vec3()
-                v.mass = Float32(0.0)
-
-            var st_opt = self.app.world.get_ptr[StudioStyleComponent](e)
-            if st_opt:
-                ref st = st_opt.value()[unsafe_offset=0]
-                v.shading_mode = st.shading_mode
-                v.cel_shadow_tint = st.cel_shadow_tint
-                v.cel_outline_width_px = st.cel_outline_width_px
-                v.cel_outline_color = st.cel_outline_color
-                v.cel_rim_color = st.cel_rim_color
-                v.cel_hair_halo = st.cel_hair_halo
-                v.vfx_erosion = st.vfx_erosion
-                v.vfx_scroll_speed = st.vfx_scroll_speed
-                v.vfx_core_color = st.vfx_core_color
-                v.vfx_edge_color = st.vfx_edge_color
-                v.anim_step_hz = st.anim_step_hz
-                v.smear_stretch = st.smear_stretch
-
-            var rig_opt = self.app.world.get_ptr[RigComponent](e)
-            if rig_opt:
-                ref rc = rig_opt.value()[unsafe_offset=0]
-                v.has_rig = True
-                v.rig_ref = rc.rig_ref.copy()
-                v.rig_bound = rc.bound
-                v.rig_joint_count = rc.joint_count
-            else:
-                v.has_rig = False
-                v.rig_ref = AssetRef()
-                v.rig_bound = False
-                v.rig_joint_count = 0
-
-            var sk_opt = self.app.world.get_ptr[SkeletonComponent](e)
-            if sk_opt:
-                ref sk = sk_opt.value()[unsafe_offset=0]
-                v.has_skeleton = True
-                v.skeleton_node_count = sk.skeleton.node_count
-                v.skeleton_model_id = sk.model_id
-                if v.rig_ref.is_empty() and not sk.rig_ref.is_empty():
-                    v.rig_ref = sk.rig_ref.copy()
-            else:
-                v.has_skeleton = False
-                v.skeleton_node_count = 0
-                v.skeleton_model_id = 0
-
-            var ac_opt = self.app.world.get_ptr[AnimatorComponent](e)
-            if ac_opt:
-                ref ac = ac_opt.value()[unsafe_offset=0]
-                v.has_animator = True
-                v.graph_ref = ac.graph_ref.copy()
-                v.clip_index = ac.clip_index
-                v.clip_name = ac.clip_name
-                v.anim_playing = ac.playing
-                v.anim_loop = ac.loop
-                v.anim_speed = ac.speed
-            else:
-                v.has_animator = False
-                v.graph_ref = AssetRef()
-                v.clip_index = -1
-                v.clip_name = ""
-                v.anim_playing = True
-                v.anim_loop = True
-                v.anim_speed = Float32(1.0)
-
-            var bs_opt = self.app.world.get_ptr[BoneSocketComponent](e)
-            if bs_opt:
-                ref bs = bs_opt.value()[unsafe_offset=0]
-                v.has_bone_socket = True
-                v.socket_name = bs.attachment.name
-                v.socket_bone_node = bs.attachment.bone_node
-            else:
-                v.has_bone_socket = False
-                v.socket_name = ""
-                v.socket_bone_node = -1
-
-            var au_opt = self.app.world.get_ptr[AudioEmitterComponent](e)
-            if au_opt:
-                ref au = au_opt.value()[unsafe_offset=0]
-                v.has_audio = True
-                v.audio_ref = au.audio_ref.copy()
-                v.audio_playing = au.playing
-            else:
-                v.has_audio = False
-                v.audio_ref = AssetRef()
-                v.audio_playing = False
-
-            var pf_opt = self.app.world.get_ptr[PrefabInstanceComponent](e)
-            if pf_opt:
-                ref pf = pf_opt.value()[unsafe_offset=0]
-                v.has_prefab = True
-                v.prefab_ref = pf.prefab_ref.copy()
-                v.prefab_name = pf.prefab_name
-            else:
-                v.has_prefab = False
-                v.prefab_ref = AssetRef()
-                v.prefab_name = ""
         if outline_changed:
             self.bump_scene_version()
+
+    def _sync_ecs_and_physics_entity(mut self, entity_id: Int):
+        """Fast single-entity sync: propagates transforms, updates physics pre-sync, and refreshes one compat slot."""
+        self._propagate_transforms_immediate()
+        self._sync_physics_pre_only()
+        self._sync_compat_view_entity(entity_id)
 
     def _sync_ecs_and_physics(mut self):
         self._propagate_transforms_immediate()
@@ -5210,11 +4767,13 @@ struct FlintStudioState(Movable):
                             pa.agent_id, pa.step_id, False, '{"ok":false,"error":"approval target no longer exists"}', Float32(0.0)
                         )
                     elif approved and pa.tool_name.byte_length() > 0:
-                        self.mcp_replay_client.append(pa.mcp_client_key)
-                        self.mcp_replay_tool.append(pa.tool_name)
-                        self.mcp_replay_args.append(pa.raw_payload_json)
-                        self.mcp_replay_step.append(pa.step_id)
-                        self.mcp_replay_editor_id.append(target_eid)
+                        self.queue_mcp_replay(
+                            pa.mcp_client_key,
+                            pa.tool_name,
+                            pa.raw_payload_json,
+                            pa.step_id,
+                            target_eid,
+                        )
                     elif approved and pa.ghost.kind == GHOST_TRANSFORM:
                         # A preview-only approval (no tool call to replay): apply the previewed move.
                         var ghost_slot = self.slot_for_editor_id(target_eid) if target_eid != 0 else pa.ghost.entity_id
@@ -5402,7 +4961,42 @@ struct FlintStudioState(Movable):
             return (False, w[1])
         return (True, String(""))
 
-    def ingest_mcp_events(mut self, var events: List[BridgedMcpEvent]) -> Int:
+    def queue_mcp_replay(
+        mut self,
+        client_key: Int,
+        tool_name: String,
+        args_json: String,
+        step_id: UInt64,
+        target_editor_id: UInt64 = 0,
+    ):
+        var ev = McpToolEvent(tool_name=tool_name, params_json=args_json)
+        ev.client_key = client_key
+        ev.mcp_client_key = client_key
+        ev.replay_step_id = step_id
+        ev.target_editor_id = target_editor_id
+        self.mcp_replay_queue.append(ev^)
+        # Keep legacy parallel mirror lists in sync for unmodified `examples/studio/main.mojo`.
+        self.mcp_replay_client.append(client_key)
+        self.mcp_replay_tool.append(tool_name)
+        self.mcp_replay_args.append(args_json)
+        self.mcp_replay_step.append(step_id)
+        self.mcp_replay_editor_id.append(target_editor_id)
+
+    def clear_mcp_replays(mut self):
+        self.mcp_replay_queue.clear()
+        self.mcp_replay_client.clear()
+        self.mcp_replay_tool.clear()
+        self.mcp_replay_args.clear()
+        self.mcp_replay_step.clear()
+        self.mcp_replay_editor_id.clear()
+
+    def take_mcp_replays(mut self) -> List[McpToolEvent]:
+        var out = List[McpToolEvent]()
+        swap(out, self.mcp_replay_queue)
+        self.clear_mcp_replays()
+        return out^
+
+    def ingest_mcp_events(mut self, var events: List[McpToolEvent]) -> Int:
         for i in range(len(events)):
             if not events[i].has_world_pos and len(events[i].affected_entities) > 0:
                 var eid = events[i].affected_entities[0]
@@ -5525,11 +5119,7 @@ struct FlintStudioState(Movable):
             if pa.source == APPROVAL_SRC_MCP_TOOL and not pa.resolved:
                 _ = self.agent_bus.resolve_approval(pa.approval_id, False, False, reason)
             i -= 1
-        self.mcp_replay_client.clear()
-        self.mcp_replay_tool.clear()
-        self.mcp_replay_args.clear()
-        self.mcp_replay_step.clear()
-        self.mcp_replay_editor_id.clear()
+        self.clear_mcp_replays()
 
     def _stamp_approval_editor_ids(mut self):
         """Pins each newly queued approval ghost to its entity's stable `editor_id`, so approving it
@@ -7263,15 +6853,7 @@ struct FlintStudioState(Movable):
         return fnv64(w.data)
 
     def _resolve_scene_io_path(self, path: String) -> String:
-        var target = path if path.byte_length() > 0 else self.scene_file_path
-        if (
-            path.byte_length() > 0
-            and not path.startswith("/")
-            and self.project_root.byte_length() > 0
-            and not path.startswith(self.project_root)
-        ):
-            target = self.project_root + "/" + path
-        return target
+        return resolve_scene_io_path(path, self.scene_file_path, self.project_root)
 
     def recent_scenes_path(self) -> String:
         var root = self.project_root if self.project_root.byte_length() > 0 else String(".")
@@ -7410,33 +6992,11 @@ struct FlintStudioState(Movable):
 
     @staticmethod
     def _wrap_autosave(source: String, payload: List[UInt8]) -> List[UInt8]:
-        """Autosave file: `FLAS`, u32 LE length + the scene path it belongs to, then the `.flscnb` bytes."""
-        var sb = source.as_bytes()
-        var out = List[UInt8](capacity=8 + len(sb) + len(payload))
-        for c in String("FLAS").as_bytes():
-            out.append(c)
-        var n = UInt32(len(sb))
-        for k in range(4):
-            out.append(UInt8((n >> UInt32(8 * k)) & UInt32(255)))
-        for c in sb:
-            out.append(c)
-        for k in range(len(payload)):
-            out.append(payload[k])
-        return out^
+        return wrap_autosave_payload(source, payload)
 
     @staticmethod
     def _unwrap_autosave(raw: List[UInt8]) -> Tuple[Bool, String, List[UInt8]]:
-        """(valid, source scene path, `.flscnb` bytes) of an autosave file."""
-        if len(raw) < 8 or raw[0] != 70 or raw[1] != 76 or raw[2] != 65 or raw[3] != 83:  # "FLAS"
-            return (False, String(""), List[UInt8]())
-        var n = Int(raw[4]) | (Int(raw[5]) << 8) | (Int(raw[6]) << 16) | (Int(raw[7]) << 24)
-        if n < 0 or 8 + n > len(raw):
-            return (False, String(""), List[UInt8]())
-        var src = String(unsafe_from_utf8=raw[8 : 8 + n])
-        var payload = List[UInt8](capacity=len(raw) - 8 - n)
-        for k in range(8 + n, len(raw)):
-            payload.append(raw[k])
-        return (True, src^, payload^)
+        return unwrap_autosave_payload(raw)
 
     def autosave_available(self) -> Bool:
         """True when an autosave of *this* scene path, newer than the scene file, exists (offered for
@@ -7524,122 +7084,34 @@ struct FlintStudioState(Movable):
         return self.load_scene_file(snapshot_path(self.project_root, original), recovered_original=original)
 
     def _untitled_save_suggestion(self) -> String:
-        """A Save As default for an untitled scene that names no existing file."""
-        var root = self.project_root if self.project_root.byte_length() > 0 else String(".")
-        var base = root + "/scenes/untitled"
-        var cand = base + ".flscnb"
-        var n = 2
-        while file_size(cand) >= 0 and n < 1000:
-            cand = base + "-" + String(n) + ".flscnb"
-            n += 1
-        return cand
+        return untitled_save_suggestion(self.project_root)
 
     def _art_camera_json(self) -> String:
-        return (
-            '{"eye": '
-            + _vec3_json_safe(self.cam_pos, Vec3(-6.5, 4.2, -9.5))
-            + ', "target": '
-            + _vec3_json_safe(self.cam_target, Vec3(0.0, 0.9, 1.0))
-            + ', "fov_deg": '
-            + _f32_json(self.fov_y_deg, Float32(52.0))
-            + "}"
-        )
+        return format_art_camera_json(self.cam_pos, self.cam_target, self.fov_y_deg)
 
     def _compose_flscn_with_art_json(self, base_bytes: List[UInt8]) -> Tuple[Bool, List[UInt8]]:
-        """Builds a structured `.flscn` JSON object combining parsed scene keys with `art_env` & `art_camera`."""
-        var doc = parse_json(base_bytes)
-        if not doc.valid or doc.root < 0 or doc.nodes[doc.root].kind != 5:
-            return (False, List[UInt8]())
-        ref root_node = doc.nodes[doc.root]
-        var out = String("{\n")
-        var wrote = 0
-        for i in range(len(root_node.keys)):
-            var k = root_node.keys[i]
-            if k == "art_env" or k == "art_camera":
-                continue
-            if wrote > 0:
-                out += ",\n"
-            out += "  " + json_quote(k) + ": " + json_text(doc, root_node.children[i])
-            wrote += 1
-        if wrote > 0:
-            out += ",\n"
-        out += '  "art_env": ' + self.art_env.write_json()
-        out += ',\n  "art_camera": ' + self._art_camera_json() + "\n}\n"
-        var out_bytes = List[UInt8](out.as_bytes())
-        var probe = parse_json(out_bytes)
-        if not probe.valid or probe.root < 0 or probe.nodes[probe.root].kind != 5:
-            return (False, List[UInt8]())
-        return (True, out_bytes^)
+        return compose_flscn_with_art_json(base_bytes, self.art_env, self.cam_pos, self.cam_target, self.fov_y_deg)
 
     def _apply_art_meta_from_json_nodes(mut self, doc: JsonDocument, env_node: Int, cam_node: Int):
-        if env_node >= 0 and doc.nodes[env_node].kind == 5:
-            self.art_env = StudioArtEnvState.read_json(doc, env_node)
-        else:
-            self.art_env = StudioArtEnvState()
-        if cam_node >= 0 and doc.nodes[cam_node].kind == 5:
-            var eye = _read_finite_vec3_json(doc, doc.object_get(cam_node, "eye"), self.cam_pos)
-            var tgt = _read_finite_vec3_json(doc, doc.object_get(cam_node, "target"), self.cam_target)
-            var fov = _read_finite_f32_json(doc, doc.object_get(cam_node, "fov_deg"), self.fov_y_deg)
-            var cam_lsq = (tgt - eye).length_squared()
-            if isfinite(cam_lsq) and cam_lsq > Float32(1.0e-8):
-                self.fov_y_deg = max(Float32(10.0), min(Float32(150.0), fov))
-                self.look_at(eye, tgt)
+        var parsed = parse_art_meta_from_json_nodes(
+            doc, env_node, cam_node, self.cam_pos, self.cam_target, self.fov_y_deg
+        )
+        self.art_env = parsed[0].copy()
+        if parsed[1].valid:
+            self.fov_y_deg = parsed[1].fov_deg
+            self.look_at(parsed[1].eye, parsed[1].target)
 
     def _compose_flscnb_with_art_meta(self, base_packed: List[UInt8]) -> Tuple[Bool, List[UInt8]]:
-        """Appends a versioned `SART` binary metadata chunk carrying `art_env` and `art_camera` into `.flscnb`."""
-        var raw = lz4_unpack(base_packed)
-        if len(raw) == 0:
-            return (False, List[UInt8]())
-        var mw = BlobWriter()
-        mw.begin(fourcc("SART"), 1)
-        mw.text(self.art_env.write_json())
-        mw.text(self._art_camera_json())
-        mw.end()
-        var combined = List[UInt8](capacity=len(raw) + len(mw.data))
-        for i in range(len(raw)):
-            combined.append(raw[i])
-        for i in range(len(mw.data)):
-            combined.append(mw.data[i])
-        var packed = lz4_pack(combined)
-        if len(packed) == 0:
-            return (False, List[UInt8]())
-        return (True, packed^)
+        return compose_flscnb_with_art_meta(base_packed, self.art_env, self.cam_pos, self.cam_target, self.fov_y_deg)
 
     def _load_art_meta_from_flscnb(mut self, packed: List[UInt8]):
-        """Reads optional trailing `SART` v1 metadata chunk from `.flscnb` (resets `art_env` if absent)."""
-        var unpacked = lz4_unpack(packed)
-        if len(unpacked) == 0:
-            self.art_env = StudioArtEnvState()
-            return
-        var mr = BlobReader(unpacked^)
-        try:
-            _ = mr.skip_blob()  # Skip primary SCENE_BIN_MAGIC chunk
-            var sart_tag = fourcc("SART")
-            if mr.remaining() >= 12 and mr.peek_tag() == sart_tag:
-                _ = mr.enter(sart_tag, 1)
-                var env_str = mr.text()
-                var cam_str = mr.text()
-                mr.leave()
-                var env_bytes = List[UInt8](env_str.as_bytes())
-                var env_doc = parse_json(env_bytes)
-                if env_doc.valid and env_doc.root >= 0 and env_doc.nodes[env_doc.root].kind == 5:
-                    self.art_env = StudioArtEnvState.read_json(env_doc, env_doc.root)
-                else:
-                    self.art_env = StudioArtEnvState()
-                var cam_bytes = List[UInt8](cam_str.as_bytes())
-                var cam_doc = parse_json(cam_bytes)
-                if cam_doc.valid and cam_doc.root >= 0 and cam_doc.nodes[cam_doc.root].kind == 5:
-                    var eye = _read_finite_vec3_json(cam_doc, cam_doc.object_get(cam_doc.root, "eye"), self.cam_pos)
-                    var tgt = _read_finite_vec3_json(cam_doc, cam_doc.object_get(cam_doc.root, "target"), self.cam_target)
-                    var fov = _read_finite_f32_json(cam_doc, cam_doc.object_get(cam_doc.root, "fov_deg"), self.fov_y_deg)
-                    var cam_lsq = (tgt - eye).length_squared()
-                    if isfinite(cam_lsq) and cam_lsq > Float32(1.0e-8):
-                        self.fov_y_deg = max(Float32(10.0), min(Float32(150.0), fov))
-                        self.look_at(eye, tgt)
-                return
-        except:
-            pass
-        self.art_env = StudioArtEnvState()
+        var parsed = parse_art_meta_from_flscnb_bytes(
+            packed, self.cam_pos, self.cam_target, self.fov_y_deg
+        )
+        self.art_env = parsed[0].copy()
+        if parsed[1].valid:
+            self.fov_y_deg = parsed[1].fov_deg
+            self.look_at(parsed[1].eye, parsed[1].target)
 
     def save_scene_file(mut self, path: String = "") -> Bool:
         """Saves the Studio scene via `.flscnb`/`.flscene` (with embedded `SART` chunk) or structured `.flscn`."""
@@ -7695,35 +7167,11 @@ struct FlintStudioState(Movable):
 
     @staticmethod
     def _is_valid_profile_name(name: String) -> Bool:
-        if name.byte_length() == 0:
-            return False
-        for b in name.as_bytes():
-            var ok = (
-                (b >= 97 and b <= 122)
-                or (b >= 65 and b <= 90)
-                or (b >= 48 and b <= 57)
-                or b == 95
-                or b == 45
-            )
-            if not ok:
-                return False
-        return True
+        return is_valid_profile_name(name)
 
     @staticmethod
     def _package_log_tail(log_path: String) -> String:
-        var raw = read_bytes(log_path)
-        if len(raw) == 0:
-            return String("")
-        var start = max(0, len(raw) - 512)
-        var out = List[UInt8]()
-        for i in range(start, len(raw)):
-            var b = raw[i]
-            if b == 10 or b == 13:
-                if len(out) > 0 and out[len(out) - 1] != 32:
-                    out.append(32)
-            elif b >= 32 and b < 127:
-                out.append(b)
-        return String(unsafe_from_utf8=out)
+        return read_package_log_tail(log_path)
 
     def package_project(
         mut self,
@@ -7825,12 +7273,7 @@ struct FlintStudioState(Movable):
 
     @staticmethod
     def _raw_starts_with_json_object(raw: List[UInt8]) -> Bool:
-        for i in range(len(raw)):
-            var b = raw[i]
-            if b == UInt8(32) or b == UInt8(9) or b == UInt8(10) or b == UInt8(13):
-                continue
-            return b == UInt8(123)  # '{'
-        return False
+        return raw_starts_with_json_object(raw)
 
     def load_scene_file(mut self, path: String = "", recovery: Bool = False, recovered_original: String = "") -> Bool:
         """Loads a `.flscn`, `.flscnb`, or `.flscene` file into `app.world` and syncs transforms/physics.
@@ -8744,18 +8187,12 @@ struct FlintStudioState(Movable):
 
     @staticmethod
     def _pack_undo_blob(var raw: List[UInt8]) -> List[UInt8]:
-        """Undo keeps two world blobs per step; LZ4-packing them (with an integrity hash) cuts undo memory
-        several-fold. Already-packed and tiny blobs are kept as they are."""
-        if len(raw) < 1024 or lz4_packed_raw_size(raw) >= 0:
-            return raw^
-        var packed = lz4_pack(raw)
-        if len(packed) >= len(raw):
-            return raw^
-        return packed^
+        return pack_undo_blob(raw^)
 
     def _push_undo(mut self, var tx: EditorTransaction):
-        tx.before_world_blob = Self._pack_undo_blob(tx.before_world_blob^)
-        tx.after_world_blob = Self._pack_undo_blob(tx.after_world_blob^)
+        if not tx.is_entity_delta:
+            tx.before_world_blob = Self._pack_undo_blob(tx.before_world_blob^)
+            tx.after_world_blob = Self._pack_undo_blob(tx.after_world_blob^)
         if tx.tx_id == UInt64(0):
             tx.tx_id = self._next_tx_id
             self._next_tx_id += UInt64(1)
@@ -8767,24 +8204,11 @@ struct FlintStudioState(Movable):
         self._enforce_undo_budget()
 
     def undo_history_bytes(self) -> Int:
-        """Approximate bytes held by undo *and* redo history."""
-        var total = 0
-        for i in range(len(self.undo_stack)):
-            total += self.undo_stack[i].approx_bytes()
-        for i in range(len(self.redo_stack)):
-            total += self.redo_stack[i].approx_bytes()
-        return total
+        return undo_history_bytes_of(self.undo_stack, self.redo_stack)
 
     @staticmethod
     def _drop_front(mut stack: List[EditorTransaction], n: Int):
-        """Removes the `n` oldest entries in place: entries are moved down (swapped), never deep-copied."""
-        if n <= 0:
-            return
-        var count = len(stack)
-        for i in range(n, count):
-            stack.swap_elements(i - n, i)
-        for _ in range(min(n, count)):
-            _ = stack.pop()
+        drop_undo_front(stack, n)
 
     def set_undo_byte_budget(mut self, budget_bytes: Int):
         """Sets the undo + redo byte cap (default `MAX_UNDO_BLOB_BYTES`) and enforces it right away."""
@@ -8792,32 +8216,184 @@ struct FlintStudioState(Movable):
         self._enforce_undo_budget()
 
     def _enforce_undo_budget(mut self):
-        """Keeps history within `MAX_UNDO_STACK` entries and `undo_byte_budget` (undo + redo), evicting
-        the oldest undo entries first, then the furthest redo entries. The newest undo entry is always
-        kept. When the saved state's entry is evicted, the save point moves to wherever it is still
-        reachable (the bottom of the stack), or becomes unreachable so undo never fakes a clean scene."""
-        var total = self.undo_history_bytes()
-        var n = len(self.undo_stack)
-        var drop = 0
-        while n - drop > 1 and (n - drop > MAX_UNDO_STACK or total > self.undo_byte_budget):
-            total -= self.undo_stack[drop].approx_bytes()
-            drop += 1
-        if drop > 0:
-            var last_dropped = self.undo_stack[drop - 1].tx_id
-            var saved_dropped = self._saved_tx_id == UInt64(0)
-            for k in range(drop):
-                if self.undo_stack[k].tx_id == self._saved_tx_id:
-                    saved_dropped = True
-            if self._saved_tx_id == last_dropped:
-                self._saved_tx_id = UInt64(0)  # the empty-undo state *is* the saved one now
-            elif saved_dropped:
-                self._saved_tx_id = UInt64(0xFFFFFFFFFFFFFFFF)
-            Self._drop_front(self.undo_stack, drop)
-        var rdrop = 0
-        while rdrop < len(self.redo_stack) and total > self.undo_byte_budget:
-            total -= self.redo_stack[rdrop].approx_bytes()
-            rdrop += 1
-        Self._drop_front(self.redo_stack, rdrop)
+        enforce_undo_budget(self.undo_stack, self.redo_stack, self.undo_byte_budget, self._saved_tx_id)
+
+    def _can_use_entity_delta(self, entity_id: Int, updated: StudioEntityView) -> Bool:
+        """True when a single-entity view edit only touches non-structural fields (transform, name,
+        visibility, material/style) so it can record a lightweight `EDLT` delta instead of 2 full world blobs."""
+        if entity_id < 0 or entity_id >= len(self.entities) or not self.is_alive_id(entity_id):
+            return False
+        if updated.parent_id != self.parent_of(entity_id):
+            return False
+        ref cur = self.entities[entity_id]
+        if updated.enabled != cur.enabled:
+            return False
+        if updated.collider_kind != cur.collider_kind:
+            return False
+        if (
+            updated.collider_half_extents.x != cur.collider_half_extents.x
+            or updated.collider_half_extents.y != cur.collider_half_extents.y
+            or updated.collider_half_extents.z != cur.collider_half_extents.z
+        ):
+            return False
+        if (
+            updated.mass != cur.mass
+            or updated.restitution != cur.restitution
+            or updated.friction != cur.friction
+            or updated.is_trigger != cur.is_trigger
+        ):
+            return False
+        if (
+            updated.linear_velocity.x != cur.linear_velocity.x
+            or updated.linear_velocity.y != cur.linear_velocity.y
+            or updated.linear_velocity.z != cur.linear_velocity.z
+            or updated.angular_velocity.x != cur.angular_velocity.x
+            or updated.angular_velocity.y != cur.angular_velocity.y
+            or updated.angular_velocity.z != cur.angular_velocity.z
+        ):
+            return False
+        return True
+
+    def _capture_entity_delta_blob(self, entity_id: Int) -> List[UInt8]:
+        if self.fail_world_capture_for_test:
+            return List[UInt8]()
+        var e = self.resolve_entity(entity_id)
+        if not e.valid():
+            return List[UInt8]()
+        return capture_entity_delta_blob[StudioEntityMetaComponent, StudioStyleComponent](self.app.world, e)
+
+    def _restore_entity_delta_blob(
+        mut self,
+        entity_id: Int,
+        data: List[UInt8],
+        tx_ext_epochs: Dict[String, UInt64] = Dict[String, UInt64](),
+    ) -> Bool:
+        var e = self.resolve_entity(entity_id)
+        if not e.valid() or len(data) == 0:
+            return False
+        if not restore_entity_delta_blob[StudioEntityMetaComponent, StudioStyleComponent](self.app.world, e, data):
+            return False
+        self.gpu_materials.invalidate_entity(entity_id)
+        var res_opt = self.app.resources.get_ptr_mut[SceneAssetResolver]()
+        var sync_opt = self.app.resources.get_ptr_mut[StudioFlmatStyleSyncResource]()
+        if res_opt and sync_opt:
+            ref res = res_opt.value()[unsafe_offset=0]
+            ref sync = sync_opt.value()[unsafe_offset=0]
+            var mkey = String()
+            var mo_p = self.app.world.get_ptr[MaterialOverrideComponent](e)
+            if mo_p and not mo_p.value()[].material_ref.is_empty():
+                mkey = _studio_mat_ref_key(mo_p.value()[].material_ref)
+            if mkey.byte_length() == 0:
+                var mr_p = self.app.world.get_ptr[MeshRendererComponent](e)
+                if mr_p and not mr_p.value()[].material_ref.is_empty():
+                    mkey = _studio_mat_ref_key(mr_p.value()[].material_ref)
+            if mkey.byte_length() > 0:
+                var cur_ext = sync.external_mat_reload_epochs.get(mkey, UInt64(0))
+                var tx_ext = tx_ext_epochs.get(mkey, UInt64(0))
+                if cur_ext != tx_ext:
+                    res.mat_epochs[mkey] = UInt64(0)
+                    try:
+                        if e.to_bits() in sync.synced_entity_epochs:
+                            _ = sync.synced_entity_epochs.pop(e.to_bits())
+                    except:
+                        pass
+                else:
+                    var ep_opt = res.mat_epochs.get(mkey)
+                    if ep_opt and ep_opt.value() > 0 and self.app.world.has[StudioStyleComponent](e):
+                        sync.synced_entity_epochs[e.to_bits()] = (mkey, ep_opt.value())
+        self._sync_ecs_and_physics_entity(entity_id)
+        return True
+
+    def _restore_tx_state(mut self, tx: EditorTransaction, use_after: Bool) -> Bool:
+        if tx.is_entity_delta:
+            return self._restore_entity_delta_blob(
+                tx.entity_id,
+                tx.after_delta_blob if use_after else tx.before_delta_blob,
+                tx.external_mat_reload_epochs,
+            )
+        return self._restore_world_blob(
+            tx.after_world_blob if use_after else tx.before_world_blob,
+            tx.external_mat_reload_epochs,
+        )
+
+    def _record_entity_delta_tx(
+        mut self,
+        op: Int,
+        entity_id: Int,
+        var before_delta: List[UInt8],
+        prev_ids: List[Int],
+        prev_primary: Int,
+        prev_anchor: Int,
+        label: String,
+        coalesce_key: UInt64 = 0,
+    ):
+        self.invalidate_capture_cache()
+        if self._suppress_undo_record:
+            return
+        if self.pie.mode != PIE_STOPPED:
+            return
+        if self.agent_bus.time_travel_active:
+            if len(before_delta) > 0:
+                _ = self._restore_entity_delta_blob(entity_id, before_delta)
+            elif len(self._time_travel_view_blob) > 0:
+                var view = self._time_travel_view_blob.copy()
+                _ = self._restore_world_blob(view)
+            self.push_toast("Time travel is read-only: exit it to edit", 1, 2.5)
+            return
+        var after_delta = self._capture_entity_delta_blob(entity_id)
+        var sync_tx_opt = self.app.resources.get_ptr[StudioFlmatStyleSyncResource]()
+        var ext_snap = (
+            _copy_str_u64_dict(sync_tx_opt.value()[unsafe_offset=0].external_mat_reload_epochs)
+            if sync_tx_opt
+            else Dict[String, UInt64]()
+        )
+        if coalesce_key != 0 and len(self.undo_stack) > 0 and len(self.redo_stack) == 0:
+            ref top = self.undo_stack[len(self.undo_stack) - 1]
+            if (
+                top.is_entity_delta
+                and top.op == op
+                and top.entity_id == entity_id
+                and top.coalesce_key == coalesce_key
+                and len(after_delta) > 0
+            ):
+                top.after_delta_blob = after_delta^
+                top.next_selected_id = self.selected_entity_id
+                top.next_selected_ids = self.selected_entity_ids.copy()
+                top.next_anchor_id = self.selection_anchor_id
+                top.external_mat_reload_epochs = ext_snap^
+                if top.tx_id == self._saved_tx_id:
+                    self._saved_tx_id = UInt64(0xFFFFFFFFFFFFFFFF)
+                self._enforce_undo_budget()
+                self.mark_dirty(True)
+                return
+
+        if len(before_delta) == 0 or len(after_delta) == 0:
+            if len(before_delta) > 0:
+                _ = self._restore_entity_delta_blob(entity_id, before_delta)
+                self.push_toast(label + " refused: entity could not be snapshotted for undo", 2, 4.0)
+            else:
+                self.push_toast(label + " cannot be undone: entity could not be snapshotted", 2, 4.0)
+                self.mark_dirty(True)
+            return
+
+        var aff = List[Int]()
+        aff.append(entity_id)
+        var tx = EditorTransaction(op, entity_id, label)
+        tx.affected_ids = aff^
+        tx.is_entity_delta = True
+        tx.before_delta_blob = before_delta^
+        tx.after_delta_blob = after_delta^
+        tx.prev_selected_id = prev_primary
+        tx.next_selected_id = self.selected_entity_id
+        tx.prev_selected_ids = prev_ids.copy()
+        tx.next_selected_ids = self.selected_entity_ids.copy()
+        tx.prev_anchor_id = prev_anchor
+        tx.next_anchor_id = self.selection_anchor_id
+        tx.coalesce_key = coalesce_key
+        tx.external_mat_reload_epochs = ext_snap^
+        self._push_undo(tx^)
+        self.redo_stack.clear()
+        self.mark_dirty(True)
 
     def _record_world_tx(
         mut self,
@@ -8857,7 +8433,7 @@ struct FlintStudioState(Movable):
         )
         if coalesce_key != 0 and len(self.undo_stack) > 0 and len(self.redo_stack) == 0:
             ref top = self.undo_stack[len(self.undo_stack) - 1]
-            if top.op == op and top.entity_id == primary_id and top.coalesce_key == coalesce_key and len(after_blob) > 0:
+            if (not top.is_entity_delta) and top.op == op and top.entity_id == primary_id and top.coalesce_key == coalesce_key and len(after_blob) > 0:
                 top.after_world_blob = Self._pack_undo_blob(after_blob^)
                 top.next_selected_id = self.selected_entity_id
                 top.next_selected_ids = self.selected_entity_ids.copy()
@@ -9495,7 +9071,12 @@ struct FlintStudioState(Movable):
                 )
         return moved
 
-    def _apply_view_to_world(mut self, entity_id: Int, updated: StudioEntityView) -> Bool:
+    def _apply_view_to_world(
+        mut self,
+        entity_id: Int,
+        updated: StudioEntityView,
+        skip_collider_rb: Bool = False,
+    ) -> Bool:
         var e = self.resolve_entity(entity_id)
         if not e.valid():
             return False
@@ -9626,18 +9207,19 @@ struct FlintStudioState(Movable):
         st.smear_stretch = updated.smear_stretch
         _ = self.app.world.insert[StudioStyleComponent](e, st)
 
-        self._apply_collider_and_rb(
-            e,
-            updated.collider_kind,
-            updated.collider_half_extents,
-            updated.mass,
-            updated.restitution,
-            updated.friction,
-            updated.linear_velocity,
-            updated.angular_velocity,
-            update_trigger=(updated.is_trigger != prev_trig),
-            is_trigger=updated.is_trigger,
-        )
+        if not skip_collider_rb:
+            self._apply_collider_and_rb(
+                e,
+                updated.collider_kind,
+                updated.collider_half_extents,
+                updated.mass,
+                updated.restitution,
+                updated.friction,
+                updated.linear_velocity,
+                updated.angular_velocity,
+                update_trigger=(updated.is_trigger != prev_trig),
+                is_trigger=updated.is_trigger,
+            )
         return True
 
     def commit_node_edit(
@@ -9650,18 +9232,46 @@ struct FlintStudioState(Movable):
         if not self.is_alive_id(entity_id):
             return False
 
+        var prev_ids = self.selected_entity_ids.copy()
+        var prev_primary = self.selected_entity_id
+        var prev_anchor = self.selection_anchor_id
+
+        if self._can_use_entity_delta(entity_id, updated_view):
+            var can_coalesce_delta = (
+                coalesce_key != 0
+                and len(self.undo_stack) > 0
+                and len(self.redo_stack) == 0
+                and self.undo_stack[len(self.undo_stack) - 1].is_entity_delta
+                and self.undo_stack[len(self.undo_stack) - 1].op == TX_PATCH_ENTITY
+                and self.undo_stack[len(self.undo_stack) - 1].entity_id == entity_id
+                and self.undo_stack[len(self.undo_stack) - 1].coalesce_key == coalesce_key
+            )
+            var before_delta = List[UInt8]() if can_coalesce_delta else self._capture_entity_delta_blob(entity_id)
+            if not self._apply_view_to_world(entity_id, updated_view, skip_collider_rb=True):
+                return False
+            self._sync_ecs_and_physics_entity(entity_id)
+            self._record_entity_delta_tx(
+                TX_PATCH_ENTITY,
+                entity_id,
+                before_delta^,
+                prev_ids,
+                prev_primary,
+                prev_anchor,
+                label,
+                coalesce_key=coalesce_key,
+            )
+            return True
+
         var can_coalesce = (
             coalesce_key != 0
             and len(self.undo_stack) > 0
             and len(self.redo_stack) == 0
+            and (not self.undo_stack[len(self.undo_stack) - 1].is_entity_delta)
             and self.undo_stack[len(self.undo_stack) - 1].op == TX_PATCH_ENTITY
             and self.undo_stack[len(self.undo_stack) - 1].entity_id == entity_id
             and self.undo_stack[len(self.undo_stack) - 1].coalesce_key == coalesce_key
         )
         var before_blob = List[UInt8]() if can_coalesce else self._capture_world_blob()
-        var prev_ids = self.selected_entity_ids.copy()
-        var prev_primary = self.selected_entity_id
-        var prev_anchor = self.selection_anchor_id
 
         if not self._apply_view_to_world(entity_id, updated_view):
             return False
@@ -10062,7 +9672,7 @@ struct FlintStudioState(Movable):
             if top.coalesce_key == self.gz_seq and top.op == TX_BATCH_EDIT:
                 had_tx = True
                 var tx = self.undo_stack.pop()
-                restored = self._restore_world_blob(tx.before_world_blob, tx.external_mat_reload_epochs)
+                restored = self._restore_tx_state(tx, use_after=False)
                 if not restored:
                     self.undo_stack.append(tx^)
                 else:
@@ -10257,15 +9867,26 @@ struct FlintStudioState(Movable):
         var g_inv = g_rot.conjugate()
 
         var primary_id = self.selected_entity_id if self.selected_entity_id >= 0 else snaps[0].entity_id
+        var single_delta = len(snaps) == 1 and self.is_alive_id(snaps[0].entity_id) and primary_id == snaps[0].entity_id
         var can_coalesce = (
             coalesce_key != 0
             and len(self.undo_stack) > 0
             and len(self.redo_stack) == 0
+            and self.undo_stack[len(self.undo_stack) - 1].is_entity_delta == single_delta
             and self.undo_stack[len(self.undo_stack) - 1].op == TX_BATCH_EDIT
             and self.undo_stack[len(self.undo_stack) - 1].entity_id == primary_id
             and self.undo_stack[len(self.undo_stack) - 1].coalesce_key == coalesce_key
         )
-        var before_blob = List[UInt8]() if can_coalesce else self._capture_world_blob()
+        var before_delta = (
+            self._capture_entity_delta_blob(primary_id)
+            if (single_delta and not can_coalesce)
+            else List[UInt8]()
+        )
+        var before_blob = (
+            self._capture_world_blob()
+            if ((not single_delta) and not can_coalesce)
+            else List[UInt8]()
+        )
         var prev_ids = self.selected_entity_ids.copy()
         var prev_primary = self.selected_entity_id
         var prev_anchor = self.selection_anchor_id
@@ -10350,6 +9971,20 @@ struct FlintStudioState(Movable):
             var avg_s = (scale_factor.x + scale_factor.y + scale_factor.z) / Float32(3.0)
             if isfinite(avg_s) and abs(avg_s - Float32(1.0)) > Float32(1.0e-3):
                 self.gizmo_drag_delta_text = _fmt_f32_2dp(avg_s) + "x"
+
+        if single_delta:
+            self._sync_ecs_and_physics_entity(primary_id)
+            self._record_entity_delta_tx(
+                TX_BATCH_EDIT,
+                primary_id,
+                before_delta^,
+                prev_ids,
+                prev_primary,
+                prev_anchor,
+                "Transform Selected",
+                coalesce_key=coalesce_key,
+            )
+            return True
 
         self._sync_ecs_and_physics()
         self._record_world_tx(
@@ -10538,7 +10173,7 @@ struct FlintStudioState(Movable):
         var tx_entity_id = tx.entity_id
         var tx_label = tx.label
         var ename = self._entity_name_if_alive(tx_entity_id)
-        if not self._restore_world_blob(tx.before_world_blob, tx.external_mat_reload_epochs):
+        if not self._restore_tx_state(tx, use_after=False):
             self.undo_stack.append(tx^)
             return False
         self._restore_selection(tx.prev_selected_ids, tx.prev_selected_id, tx.prev_anchor_id)
@@ -10574,7 +10209,7 @@ struct FlintStudioState(Movable):
         var tx_entity_id = tx.entity_id
         var tx_label = tx.label
         var ename = self._entity_name_if_alive(tx_entity_id)
-        if not self._restore_world_blob(tx.after_world_blob, tx.external_mat_reload_epochs):
+        if not self._restore_tx_state(tx, use_after=True):
             self.redo_stack.append(tx^)
             return False
         self._restore_selection(tx.next_selected_ids, tx.next_selected_id, tx.next_anchor_id)
@@ -13015,90 +12650,6 @@ def _euler_deg_to_quat(deg: Vec3) -> Quat:
     ).normalized()
 
 
-def _studio_hierarchy_row(
-    mut studio: FlintStudioState,
-    row: HierarchyRow,
-    ent_name: String,
-    row_w: Float32,
-    display_order: List[Int],
-) -> Tuple[Bool, Int]:
-    """Renders an indented collapsible hierarchy row with disclosure toggle, Ctrl/Shift selection,
-    and drag-and-drop reparenting source/target. Returns `(dropped_here, dropped_child_id)`."""
-    ref ui = studio.ui_ctx
-    var row_h = ui.theme.row_height
-    var wid = ui.widget_id("hier_row_" + String(row.entity_id))
-
-    if len(ui.scroll_stack) > 0:
-        var top_i = len(ui.box_stack) - 1
-        var cy = ui.box_stack[top_i].cursor_y
-        var sc = ui.scroll_stack[len(ui.scroll_stack) - 1]
-        if cy + row_h < sc.view_rect.y or cy > sc.view_rect.bottom():
-            _ = ui._alloc_item_rect(wid, row_w, row_h)
-            ui.culled_items_this_frame += 1
-            return (False, -1)
-
-    var r = ui._alloc_item_rect(wid, row_w, row_h)
-    var indent = Float32(row.depth * 14)
-    var is_pri = studio.selected_entity_id == row.entity_id
-    var is_sel = studio.is_selected(row.entity_id)
-    var ptr_blocked = ui._blocked_by_modal() or ui._is_pointer_blocked_by_popup(wid)
-
-    var bg_col = UInt32(0)
-    if is_pri:
-        bg_col = ui.theme.accent
-    elif is_sel:
-        bg_col = pack_rgba8(48, 86, 138, 220)
-    elif (not ptr_blocked) and r.contains(ui.mouse_x, ui.mouse_y):
-        bg_col = ui.theme.bg_widget_hover
-
-    if bg_col != 0:
-        ui.draw_list.add_rect(r.x, r.y, r.w, r.h, bg_col, 3.0)
-
-    var disc_x = r.x + indent + Float32(4.0)
-    var disc_r = _RectF(disc_x, r.y, Float32(16.0), r.h)
-    var hovered = (not ptr_blocked) and r.contains(ui.mouse_x, ui.mouse_y)
-    if hovered:
-        ui.hovered_id = wid
-        ui.hovered_rect = ui._clip_hovered_rect(r)
-
-    if row.has_children:
-        var ax = disc_x + Float32(7.0)
-        var ay = r.center_y()
-        if row.expanded:
-            ui.draw_list.add_line(ax - Float32(4.0), ay - Float32(2.0), ax, ay + Float32(3.0), 1.6, ui.theme.text_primary)
-            ui.draw_list.add_line(ax, ay + Float32(3.0), ax + Float32(4.0), ay - Float32(2.0), 1.6, ui.theme.text_primary)
-        else:
-            ui.draw_list.add_line(ax - Float32(2.0), ay - Float32(4.0), ax + Float32(3.0), ay, 1.6, ui.theme.text_primary)
-            ui.draw_list.add_line(ax + Float32(3.0), ay, ax - Float32(2.0), ay + Float32(4.0), 1.6, ui.theme.text_primary)
-
-    if hovered and ui.mouse_pressed_l:
-        if row.has_children and disc_r.contains(ui.mouse_x, ui.mouse_y):
-            _ = studio.toggle_hierarchy_expanded(row.entity_id)
-        else:
-            studio.select_entity(
-                row.entity_id,
-                multi_select=ui.key_ctrl,
-                range_select=ui.key_shift,
-                visible_order=display_order,
-            )
-
-    var mark = "* " if is_pri else ("+ " if is_sel else "")
-    var txt_col = pack_rgba8(14, 18, 24, 255) if is_pri else ui.theme.text_primary
-    ui._draw_text(
-        mark + ent_name,
-        disc_x + Float32(16.0),
-        r.y + Float32(3.0),
-        ui.theme.font_size,
-        txt_col,
-    )
-
-    _ = ui.begin_drag_source("STUDIO_ENTITY", row.entity_id, ent_name)
-    var drop = ui.accept_drag_target("STUDIO_ENTITY")
-    if drop[0] and drop[1] != row.entity_id:
-        return (True, drop[1])
-    return (False, -1)
-
-
 def populate_default_studio_scene(mut studio: FlintStudioState):
     """Populates the engine-neutral procedural SubD + ArchKit + Botanical Studio showcase into `app.world`."""
     _ = studio.spawn_entity(
@@ -13296,2711 +12847,3 @@ def upload_default_studio_gpu_assets(mut studio: FlintStudioState):
         gpu.exposure = Float32(1.08)
         gpu.bloom_intensity = Float32(0.08)
     studio._sync_compat_view()
-
-
-comptime ASSET_DIALOG_IMPORT = 1
-comptime ASSET_DIALOG_CREATE = 2
-
-
-def _asset_spawn_controls(mut studio: FlintStudioState, first: Int, last: Int, button_w: Float32):
-    var ids = [String("card_empty"), String("card_cube"), String("card_point_light"), String("card_spot_light"), String("card_camera"), String("card_audio_emitter")]
-    var labels = [String("Empty"), String("Cube"), String("Point Light"), String("Spot Light"), String("Camera"), String("Audio Emitter")]
-    var icons = [ICON_EMPTY, ICON_CUBE, ICON_LIGHT_POINT, ICON_LIGHT_SPOT, ICON_CAMERA, ICON_AUDIO]
-    for i in range(first, last):
-        var w = button_w if button_w > 0 else studio.ui_ctx._measure_text(labels[i], studio.studio_theme.font_body) + Float32(32)
-        if studio.ui_ctx.icon_button(ids[i], icons[i], labels[i], w=w, h=24):
-            _ = studio.spawn_card_entity(i)
-            studio.asset_browser_state.dialog = 0
-
-
-def _begin_insp_card_body(
-    mut ui: UiContext,
-    hdr_r: RectF,
-    theme: StudioTheme,
-    inset: Float32 = 6.0,
-) -> Tuple[Int, Float32, Float32]:
-    """Starts a joined lower `L2_card` body under a `collapsible_card` header without altering `id_stack`."""
-    var top_i = len(ui.box_stack) - 1
-    var orig_x = ui.box_stack[top_i].cursor_x
-    var body_y = hdr_r.bottom() - Float32(1.0)
-    ui.draw_list.add_rounded_rect_ex(
-        hdr_r.x,
-        body_y,
-        hdr_r.w,
-        Float32(4.0),
-        theme.l2_card,
-        Float32(0.0),
-        Float32(0.0),
-        RADIUS_MD,
-        RADIUS_MD,
-        Float32(1.0),
-        theme.border_subtle,
-        Float32(1.0),
-        0,
-    )
-    var bg_idx = len(ui.draw_list.prims) - 1
-    ui.box_stack[top_i].cursor_x = hdr_r.x + inset
-    ui.box_stack[top_i].cursor_y = hdr_r.bottom() + Float32(5.0)
-    return (bg_idx, orig_x, max(Float32(60.0), hdr_r.w - inset * Float32(2.0)))
-
-
-def _end_insp_card_body(
-    mut ui: UiContext,
-    bg_idx: Int,
-    orig_x: Float32,
-    bottom_gap: Float32 = 6.0,
-):
-    """Patches the joined `L2_card` body height in-place and restores the parent cursor."""
-    var top_i = len(ui.box_stack) - 1
-    var end_y = ui.box_stack[top_i].cursor_y + Float32(4.0)
-    if bg_idx >= 0 and bg_idx < len(ui.draw_list.prims):
-        ui.draw_list.prims[bg_idx].y1 = max(ui.draw_list.prims[bg_idx].y0 + Float32(4.0), end_y)
-    ui.box_stack[top_i].cursor_x = orig_x
-    ui.box_stack[top_i].cursor_y = end_y + bottom_gap
-
-
-def _draw_insp_header_badge(
-    mut ui: UiContext,
-    hdr_r: RectF,
-    text: String,
-    bg: UInt32,
-    fg: UInt32,
-):
-    """Draws a compact right-aligned semantic pill inside a `collapsible_card` header bar."""
-    var fsz = ui.studio_theme.font_caption
-    var tw = ui._measure_text_styled(text, fsz, UI_FONT_BOLD)
-    var pw = max(Float32(34.0), tw + Float32(12.0))
-    var ph = Float32(18.0)
-    if hdr_r.w < pw + Float32(72.0):
-        return
-    var px = hdr_r.right() - pw - Float32(6.0)
-    var py = hdr_r.center_y() - ph * Float32(0.5)
-    ui.draw_list.add_rect_styled(
-        px, py, pw, ph,
-        bg, rgba8_with_alpha(fg, 96),
-        RADIUS_XS, Float32(1.0), Float32(1.0), UI_FLAG_BORDER,
-    )
-    ui.draw_text_in_rect(RectF(px, py, pw, ph), text, fsz, fg, UI_ALIGN_CENTER, UI_FONT_BOLD)
-
-
-def _draw_insp_sub_disclosure(
-    mut ui: UiContext,
-    id: String,
-    label_text: String,
-    width: Float32,
-    theme: StudioTheme,
-    default_open: Bool = False,
-) -> Bool:
-    """Subtle in-card sub-disclosure (1px top hairline + smooth chevron + muted caption) compatible with `tree_pop()`."""
-    var top_i = len(ui.box_stack) - 1
-    var row_h = Float32(22.0)
-    var wid = ui.widget_id(id)
-    var st = ui._get_state(wid)
-    if not st.tree_initialized:
-        st.tree_open = default_open
-        st.tree_initialized = True
-        ui.state_map[wid] = st
-    var r = ui._alloc_item_rect(wid, width, row_h)
-    ui._register_focusable(wid, allow_auto_focus=False)
-    ui.draw_list.add_line(r.x, r.y + Float32(0.5), r.right(), r.y + Float32(0.5), Float32(1.0), theme.border_subtle)
-    var blocked = ui._blocked_by_modal()
-    var ptr_blocked = blocked or ui._is_pointer_blocked_by_popup(wid)
-    var hov = (not ptr_blocked) and r.contains(ui.mouse_x, ui.mouse_y)
-    if hov:
-        ui.hovered_id = wid
-        ui.hovered_rect = ui._clip_hovered_rect(r)
-        ui.draw_list.add_rect(r.x, r.y + Float32(2.0), r.w, r.h - Float32(2.0), theme.l3_raised, RADIUS_XS)
-        if ui.mouse_pressed_l:
-            ui._set_focused(wid)
-            st.tree_open = not st.tree_open
-            ui.state_map[wid] = st
-    elif (not blocked) and ui.focused_id == wid and (ui.key_enter_pressed or ui.key_space_pressed or ui.pad_confirm):
-        st.tree_open = not st.tree_open
-        ui.state_map[wid] = st
-    var exp_t = ui.animator.drive_expand(wid, st.tree_open)
-    draw_studio_chevron(
-        ui.draw_list,
-        r.x + Float32(2.0),
-        r.center_y() - Float32(5.0) + Float32(1.0),
-        Float32(10.0),
-        theme.text_primary if (st.tree_open or hov) else theme.text_muted,
-        exp_t,
-        Float32(1.35),
-    )
-    ui.draw_text_in_rect(
-        RectF(r.x + Float32(16.0), r.y + Float32(1.0), max(Float32(16.0), r.w - Float32(18.0)), r.h - Float32(1.0)),
-        label_text,
-        theme.font_caption,
-        theme.text_primary if (st.tree_open or hov) else theme.text_secondary,
-        UI_ALIGN_LEFT,
-        UI_FONT_BOLD if st.tree_open else UI_FONT_REGULAR,
-        truncate=True,
-    )
-    if st.tree_open:
-        ui.box_stack[top_i].cursor_x += Float32(16.0)
-        ui.id_stack.append(wid)
-    return st.tree_open
-
-
-def _draw_insp_segmented_3(
-    mut ui: UiContext,
-    id: String,
-    label_text: String,
-    opt0: String,
-    opt1: String,
-    opt2: String,
-    mut selected_idx: Int,
-    theme: StudioTheme,
-    row_w: Float32,
-) -> Bool:
-    """Obsidian v2 left-label 3-way segmented pill control."""
-    var row_pair = ui.property_row_label(label_text, row_w)
-    var ctrl = row_pair[1]
-    ui.draw_list.add_recessed_well(
-        ctrl.x, ctrl.y + Float32(1.0), ctrl.w, max(Float32(18.0), ctrl.h - Float32(2.0)),
-        theme.l0_canvas, theme.border_subtle, RADIUS_SM, Float32(1.0),
-    )
-    var opts = [opt0, opt1, opt2]
-    var gap = Float32(2.0)
-    var seg_w = max(Float32(18.0), (ctrl.w - Float32(4.0) - gap * Float32(2.0)) / Float32(3.0))
-    var changed = False
-    var blocked = ui._blocked_by_modal()
-    var ptr_blocked = blocked or ui._is_pointer_blocked_by_popup()
-    for i in range(3):
-        var sr = RectF(
-            ctrl.x + Float32(2.0) + Float32(i) * (seg_w + gap),
-            ctrl.y + Float32(3.0),
-            seg_w,
-            max(Float32(14.0), ctrl.h - Float32(6.0)),
-        )
-        var sid = ui.widget_id(id + "#seg_" + String(i))
-        ui._register_focusable(sid, allow_auto_focus=False)
-        var is_sel = selected_idx == i
-        var hov = (not ptr_blocked) and sr.contains(ui.mouse_x, ui.mouse_y)
-        if hov:
-            ui.hovered_id = sid
-            ui.hovered_rect = ui._clip_hovered_rect(sr)
-            if ui.mouse_pressed_l and selected_idx != i:
-                selected_idx = i
-                changed = True
-        if is_sel:
-            ui.draw_list.add_rect_styled(
-                sr.x, sr.y, sr.w, sr.h,
-                theme.l3_raised, theme.border_control,
-                RADIUS_XS, Float32(1.0), Float32(1.0), UI_FLAG_BORDER | UI_FLAG_TOP_BEVEL,
-            )
-        elif hov:
-            ui.draw_list.add_rect(sr.x, sr.y, sr.w, sr.h, theme.l2_card, RADIUS_XS)
-        ui.draw_text_in_rect(
-            sr, opts[i], theme.font_caption,
-            theme.accent_primary if is_sel else (theme.text_primary if hov else theme.text_secondary),
-            UI_ALIGN_CENTER, UI_FONT_BOLD if is_sel else UI_FONT_REGULAR, pad_x=Float32(2.0), truncate=True,
-        )
-    return changed
-
-
-def _draw_project_assets(mut studio: FlintStudioState, panel: RectF):
-    if not studio.asset_browser_scanned and (studio.asset_browser_dir or studio.asset_browser_pack):
-        _ = studio.scan_asset_browser()
-    ref ui = studio.ui_ctx
-    ref theme = studio.studio_theme
-    var width = max(Float32(1), panel.w - 16)
-    var total = len(studio.asset_browser_entries)
-    var wide = width >= 800
-    var toolbar = FlexStyle.row(gap=5, pad=0)
-    toolbar.fixed_h = 28
-    toolbar.min_h = 28
-    toolbar.shrink = 0
-    ui.begin_box("ab_toolbar", toolbar)
-    var import_w = Float32(92) if width >= 295 else Float32(27)
-    var create_w = Float32(79) if width >= 295 else Float32(27)
-    var search_w = min(Float32(180), width * Float32(0.29)) if total > 0 and width >= 390 else Float32(0)
-    var context_w = max(Float32(0), width - import_w - (Float32(0) if wide else create_w + 5) - 40 - (search_w + 5 if search_w > 0 else Float32(0)))
-    var context = ui._alloc_item_rect(ui.widget_id("ab_context"), context_w, 26)
-    if context.w > 27:
-        draw_studio_icon(ui.draw_list, ICON_FOLDER, context.x + 2, context.center_y() - 8, 16, theme.accent_primary, 1.5)
-    if context.w > 62:
-        var name = "Project"
-        if total > 0:
-            name += "  /  " + String(total) + (" asset" if total == 1 else " assets")
-        ui._draw_text(ui._truncate_text_ellipsis(name, context.w - 26, theme.font_body), context.x + 25, context.center_y() - theme.font_body * 0.5, theme.font_body, theme.text_secondary)
-    if search_w > 0:
-        _ = ui.text_input("ab_search", studio.asset_browser_state.search_query, search_w, "Find assets")
-    if not wide and ui.icon_button("ab_create", ICON_CUBE, "Create" if create_w > 30 else "", w=create_w, h=26):
-        studio.asset_browser_state.dialog = ASSET_DIALOG_CREATE
-    if ui.icon_button("ab_rescan", ICON_REFRESH, w=27, h=26):
-        _ = studio.scan_asset_browser()
-    if ui.icon_button("ab_import", ICON_PLUS, "Import" if import_w > 30 else "", active=True, w=import_w, h=26):
-        studio.asset_browser_state.dialog = ASSET_DIALOG_IMPORT
-    ui.end_box()
-
-    var controls_h = Float32(34)
-    if wide:
-        ui.begin_box("ab_spawn_cards", toolbar)
-        _asset_spawn_controls(studio, 0, 6, 0)
-        ui.end_box()
-        controls_h += 32
-    elif total > 0 and search_w == 0:
-        _ = ui.text_input("ab_search_compact", studio.asset_browser_state.search_query, max(Float32(40), width - 4), "Find assets")
-        controls_h += 32
-
-    var query = FlintStudioState._ascii_lower(String(studio.asset_browser_state.search_query.strip()))
-    var match_count = 0
-    for i in range(len(studio.asset_browser_entries)):
-        if (not query) or FlintStudioState._ascii_lower(studio.asset_browser_entries[i]).find(query) >= 0:
-            match_count += 1
-
-    if match_count == 0:
-        # Render empty deck directly on l1_shell (no phantom scrollbar / zero 2x HiDPI bottom clip)
-        # while still registering `ab_entries_scroll` in `cached_rects` for layout contracts.
-        var deck_h = max(Float32(24.0), panel.h - controls_h - Float32(10.0))
-        var empty_rect = ui._alloc_item_rect(ui.widget_id("ab_entries_scroll"), width, deck_h)
-        var deck_act = draw_asset_empty_deck(ui, empty_rect, theme, total > 0)
-        if deck_act[0]:
-            studio.asset_browser_state.dialog = ASSET_DIALOG_IMPORT
-        elif deck_act[1] >= 0:
-            _ = studio.spawn_card_entity(deck_act[1])
-    else:
-        var scroll_h = max(Float32(24), panel.h - controls_h - 18)
-        ui.begin_scroll_view("ab_entries_scroll", 0.0, scroll_h, frameless=True)
-        var entry_w = max(Float32(24), width - 16)
-        for i in range(len(studio.asset_browser_entries)):
-            var path = studio.asset_browser_entries[i]
-            if query and FlintStudioState._ascii_lower(path).find(query) < 0:
-                continue
-            var clicked = ui.button("ab_item_" + String(i), "", entry_w, 26)
-            var r = ui.last_item_rect
-            if r.h > 0 and r.bottom() >= ui.scroll_stack[len(ui.scroll_stack) - 1].view_rect.y and r.y <= ui.scroll_stack[len(ui.scroll_stack) - 1].view_rect.bottom():
-                var accent = asset_filter_accent(classify_asset_filter(path), theme)
-                ui.draw_list.add_accent_bar(r.x + Float32(2.0), r.y + Float32(4.0), Float32(2.5), max(Float32(4.0), r.h - Float32(8.0)), accent, True)
-                draw_studio_icon(ui.draw_list, icon_for_path(path, False), r.x + Float32(10.0), r.center_y() - Float32(7.0), Float32(14.0), accent, Float32(1.4))
-                var dot_idx = path.rfind(".")
-                var ext_w = Float32(0.0)
-                if dot_idx >= 0 and dot_idx + 1 < path.byte_length() and r.w >= Float32(140.0):
-                    var ext_s = String(path[byte=dot_idx + 1 :])
-                    var e_tw = ui._measure_text_styled(ext_s, Float32(10.0), UI_FONT_MONO)
-                    ext_w = max(Float32(28.0), e_tw + Float32(10.0))
-                    var er = RectF(r.right() - ext_w - Float32(6.0), r.center_y() - Float32(8.0), ext_w, Float32(16.0))
-                    ui.draw_list.add_rect_styled(er.x, er.y, er.w, er.h, theme.l0_canvas, rgba8_with_alpha(accent, 90), RADIUS_XS, Float32(1.0), Float32(1.0), UI_FLAG_BORDER)
-                    ui.draw_text_in_rect(er, ext_s, Float32(10.0), accent, UI_ALIGN_CENTER, UI_FONT_MONO)
-                    ext_w += Float32(10.0)
-                ui.draw_text_in_rect(
-                    RectF(r.x + Float32(30.0), r.y, max(Float32(16.0), r.w - Float32(36.0) - ext_w), r.h),
-                    path, theme.font_body, theme.text_primary, UI_ALIGN_LEFT, UI_FONT_REGULAR, truncate=True, middle_ellipsis=True,
-                )
-            _ = ui.begin_drag_source("ASSET_ENTRY", i, path)
-            if clicked:
-                var low = FlintStudioState._ascii_lower(path)
-                var target = studio.selected_entity_id if (low.endswith(".flmat") or low.endswith(".flrig") or low.endswith(".flanim")) else -1
-                _ = studio.activate_asset_entry(path, target_entity_id=target, drop_pos=Vec3(Float32(i % 6) * Float32(0.5), 0, 0), from_drop=False)
-        ui.end_scroll_view()
-
-
-def _draw_asset_dialog(mut studio: FlintStudioState):
-    ref ui = studio.ui_ctx
-    var is_import = studio.asset_browser_state.dialog == ASSET_DIALOG_IMPORT
-    var needs_folder = not studio.project_root and not studio.asset_browser_dir
-    var open = True
-    var width = min(Float32(420), max(Float32(96), ui.screen_w - 20))
-    var height = Float32(268 if needs_folder else 210) if is_import else Float32(162)
-    if ui.begin_modal("ab_dialog", "Import asset" if is_import else "Create scene object", width, height, open):
-        if is_import:
-            ui.label("Source file")
-            _ = ui.text_input("ab_source", studio.import_src_input, width - 36, "File path")
-            if needs_folder:
-                ui.label("Project folder")
-                _ = ui.text_input("ab_project", studio.asset_browser_state.import_folder, width - 36, "Existing project directory")
-            ui.label("Destination in project")
-            _ = ui.text_input("ab_destination", studio.import_dst_subdir, width - 36, "assets")
-            ui.begin_box("ab_dialog_actions", FlexStyle.row(gap=6, pad=0))
-            if ui.icon_button("ab_confirm", ICON_PLUS, "Import", active=True, w=84, h=25):
-                var folder = String(studio.asset_browser_state.import_folder.strip())
-                if needs_folder and not is_directory(folder, follow_symlinks=True):
-                    studio.push_toast("Choose an existing project folder", 1, 3)
-                else:
-                    if needs_folder:
-                        studio.asset_browser_dir = folder
-                    var src = studio.import_src_input
-                    var dst = studio.import_dst_subdir
-                    var result = studio.import_asset_to_project(src, dst)
-                    if result[0]:
-                        studio.asset_browser_state.search_query = ""
-                        studio.import_src_input = ""
-                        open = False
-                    elif needs_folder:
-                        studio.asset_browser_dir = ""
-            if ui.button("ab_cancel", "Cancel", 72, 25):
-                open = False
-            ui.end_box()
-        else:
-            for row in range(3):
-                ui.begin_box("ab_create_row_" + String(row), FlexStyle.row(gap=6, pad=0))
-                _asset_spawn_controls(studio, row * 2, row * 2 + 2, (width - 42) * Float32(0.5))
-                ui.end_box()
-        ui.end_modal()
-    if not open:
-        studio.asset_browser_state.dialog = 0
-def _scene_display_name(path: String) -> String:
-    if path.byte_length() == 0:
-        return String("Untitled")
-    var start = 0
-    for i in range(path.byte_length()):
-        if path.as_bytes()[i] == 47:
-            start = i + 1
-    return String(path[byte=start:])
-
-
-def _emit_play_banner(mut studio: FlintStudioState, vp: RectF):
-    """A strip across the top of the viewport while Play runs, so edits made now are never a surprise."""
-    if studio.pie.mode == PIE_STOPPED:
-        return
-    var th = studio.studio_theme.copy()
-    var paused = studio.pie.mode == PIE_PAUSED
-    var col = th.play_paused if paused else th.play_mode
-    var bh = Float32(22.0)
-    studio.ui_ctx.draw_list.add_rect(vp.x, vp.y, vp.w, bh, col)
-    var msg = String("PAUSED") if paused else String("PLAYING")
-    msg += "  -  changes made during Play are discarded on Stop (Shift+F5)"
-    studio.ui_ctx._draw_text(msg, vp.x + Float32(10.0), vp.y + Float32(4.0), Float32(13.0), th.text_on_accent)
-
-
-def _emit_status_bar(mut studio: FlintStudioState, sw: Float32, sh: Float32):
-    """Bottom status bar: scene + dirty state, mode, selection, tool, and the latest message
-    (click it to open the console)."""
-    var th = studio.studio_theme.copy()
-    var y = sh - STUDIO_STATUS_BAR_H
-    studio.ui_ctx.draw_list.add_rect(Float32(0.0), y, sw, STUDIO_STATUS_BAR_H, th.l1_shell, 0.0, 1.0, th.border_subtle)
-    var fs = Float32(12.0)
-    var ty = y + Float32(4.0)
-    var left = _scene_display_name(studio.scene_file_path)
-    if studio.dirty:
-        left += "  *unsaved"
-    var mode = String("Editing")
-    if studio.pie.mode == PIE_PLAYING:
-        mode = "Playing"
-    elif studio.pie.mode == PIE_PAUSED:
-        mode = "Paused"
-    var tool = String("Move")
-    if studio.gizmo_mode == GIZMO_MODE_ROTATE:
-        tool = "Rotate"
-    elif studio.gizmo_mode == GIZMO_MODE_SCALE:
-        tool = "Scale"
-    elif studio.gizmo_mode == GIZMO_MODE_SELECT:
-        tool = "Select"
-    var mid = mode + "   |   " + String(studio.selected_count()) + " selected   |   " + tool
-    mid += " (" + ("Local" if studio.gizmo_local_space else "World") + ")"
-    if studio.snap_enabled:
-        mid += "   |   Snap " + String(studio.grid_snap_m) + " m"
-    var x = Float32(10.0)
-    studio.ui_ctx._draw_text(left, x, ty, fs, th.text_primary if studio.dirty else th.text_secondary)
-    x += studio.ui_ctx._measure_text(left, fs) + Float32(24.0)
-    studio.ui_ctx._draw_text(mid, x, ty, fs, th.text_secondary)
-    x += studio.ui_ctx._measure_text(mid, fs) + Float32(24.0)
-    var last = String("Console (F1 for shortcuts)")
-    var last_col = th.text_muted
-    if len(studio.console_log) > 0:
-        last = studio.console_log[len(studio.console_log) - 1]
-        if last.startswith("[error]"):
-            last_col = th.status_danger
-        elif last.startswith("[warn]"):
-            last_col = th.status_warn
-    var lw = studio.ui_ctx._measure_text(last, fs)
-    var lx = max(x, sw - lw - Float32(12.0))
-    studio.ui_ctx._draw_text(last, lx, ty, fs, last_col)
-    var blocked = studio.ui_ctx.modal_depth > 0 or studio.ui_ctx.had_modal_prev_frame or studio.confirm_modal_open
-    if (
-        not blocked
-        and studio.ui_ctx.mouse_pressed_l
-        and studio.ui_ctx.mouse_y >= y
-        and studio.ui_ctx.mouse_x >= lx - Float32(6.0)
-    ):
-        studio.console_open = True
-
-
-def _emit_studio_modals(mut studio: FlintStudioState):
-    """File (Open / Save As), Console, Keyboard shortcuts and first-run Welcome dialogs."""
-    if studio.file_modal_open and not studio.confirm_modal_open:
-        var title = String("Save Scene As") if studio.file_modal_save_as else String("Open Scene")
-        if studio.ui_ctx.begin_modal("file_modal", title, Float32(520.0), Float32(330.0), studio.file_modal_open):
-            studio.ui_ctx.label("Scene path (relative to the project, or absolute):", studio.studio_theme.text_secondary)
-            var path_buf = studio.file_modal_path
-            _ = studio.ui_ctx.text_input("file_modal_path", path_buf, Float32(488.0), "scenes/level.flscnb")
-            studio.file_modal_path = path_buf
-            if len(studio.recent_scenes) > 0:
-                studio.ui_ctx.label("Recent:", studio.studio_theme.text_muted)
-                var pick = -1
-                for i in range(min(6, len(studio.recent_scenes))):
-                    if studio.ui_ctx.button("recent_" + String(i), studio.recent_scenes[i], 488.0, 22.0):
-                        pick = i
-                if pick >= 0:
-                    studio.file_modal_path = studio.recent_scenes[pick]
-            studio.ui_ctx.begin_box("file_modal_btns", FlexStyle.row(gap=8.0, pad=2.0))
-            var go = studio.ui_ctx.button("file_modal_ok", "Save" if studio.file_modal_save_as else "Open", 96.0, 26.0)
-            if go or studio.ui_ctx.key_enter_pressed:
-                _ = studio.submit_file_modal()
-            if studio.ui_ctx.button("file_modal_cancel", "Cancel", 86.0, 26.0):
-                studio.file_modal_open = False
-            studio.ui_ctx.end_box()
-            studio.ui_ctx.end_modal()
-
-    if studio.console_open:
-        if studio.ui_ctx.begin_modal("console_modal", "Console", Float32(640.0), Float32(380.0), studio.console_open):
-            var n = len(studio.console_log)
-            var row_h = studio.ui_ctx.theme.row_height
-            studio.ui_ctx.begin_scroll_view("console_scroll", Float32(608.0), Float32(280.0), row_h * Float32(max(1, n)))
-            if n == 0:
-                studio.ui_ctx.label("No messages yet.", studio.studio_theme.text_muted)
-            var i = n - 1
-            while i >= 0:  # newest first
-                var line = studio.console_log[i]
-                var col = studio.studio_theme.text_primary
-                if line.startswith("[error]"):
-                    col = studio.studio_theme.status_danger
-                elif line.startswith("[warn]"):
-                    col = studio.studio_theme.status_warn
-                studio.ui_ctx.label(line, col)
-                i -= 1
-            studio.ui_ctx.end_scroll_view()
-            studio.ui_ctx.begin_box("console_btns", FlexStyle.row(gap=8.0, pad=2.0))
-            if studio.ui_ctx.button("console_clear", "Clear", 86.0, 26.0):
-                studio.console_log.clear()
-            if studio.ui_ctx.button("console_close", "Close", 86.0, 26.0):
-                studio.console_open = False
-            studio.ui_ctx.end_box()
-            studio.ui_ctx.end_modal()
-
-    if studio.help_open or studio.welcome_open:
-        var welcome = studio.welcome_open and not studio.help_open
-        var open_flag = True
-        var title = String("Welcome to Flint Studio") if welcome else String("Keyboard Shortcuts")
-        if studio.ui_ctx.begin_modal("help_modal", title, Float32(560.0), Float32(470.0), open_flag):
-            var mc = studio.studio_theme.text_muted
-            if welcome:
-                studio.ui_ctx.label("Build a scene, press F5 to play it, Shift+F5 to stop.")
-                studio.ui_ctx.label("Ctrl+K opens the command palette: every command is there.", mc)
-            var lines = List[String]()
-            lines.append("Q / W / E / R      Select / Move / Rotate / Scale tool")
-            lines.append("X                  Local / World gizmo space")
-            lines.append("G                  Grid snap on/off")
-            lines.append("F                  Frame selection")
-            lines.append("Esc / right-click  Cancel a gizmo drag (Esc alone clears the selection)")
-            lines.append("Click / drag       Select / marquee (Shift adds, Ctrl toggles)")
-            lines.append("Arrows             Nudge selection over the viewport, else orbit; walk the Hierarchy")
-            lines.append("Wheel / MMB drag   Dolly / pan     Alt+LMB orbit     RMB+WASDQE fly")
-            lines.append("Ctrl+Z / Ctrl+Y    Undo / Redo")
-            lines.append("Ctrl+D  Ctrl+C  Ctrl+V  Del   Duplicate  Copy  Paste  Delete")
-            lines.append("Ctrl+A / F2        Select all / Rename")
-            lines.append("Ctrl+S  Ctrl+Shift+S  Ctrl+O  Ctrl+N   Save / Save As / Open / New")
-            lines.append("F5 / Shift+F6 / F7 / Shift+F5   Play / Pause / Step / Stop")
-            lines.append("F6                 PIE Tweaks panel (during Play)")
-            lines.append("Ctrl+B             Reload gameplay .so")
-            lines.append("Ctrl+K             Command palette        F1  This list      F8  Source editor")
-            for i in range(len(lines)):
-                studio.ui_ctx.label(lines[i], mc if (welcome and i > 6) else studio.studio_theme.text_secondary)
-            if studio.ui_ctx.button("help_close", "Got it" if welcome else "Close", 96.0, 26.0):
-                open_flag = False
-            studio.ui_ctx.end_modal()
-        if not open_flag:
-            if welcome:
-                studio.dismiss_welcome()
-            studio.help_open = False
-            studio.welcome_open = False
-
-
-def emit_studio_ui_draw_list(
-    mut ui: UiDrawList,
-    mut studio: FlintStudioState,
-    font_slot: Int,
-    font: SdfFont,
-    screen_w: Int,
-    screen_h: Int,
-    gpu_ms: Float64 = 0.0,
-    mounted_packs: Int = 0,
-    mcp_clients: Int = 0,
-    input: InputState = InputState(),
-    dt: Float32 = 1.0 / 60.0,
-):
-    """Builds the `Flint Studio v5` visual editor UI using `DockSpace` + `UiContext`
-    with multi-select, collapsible indented hierarchy tree + drag-and-drop reparenting,
-    centroid multi-select gizmos, and single/bulk `FieldVisitor` Inspector."""
-    studio._normalize_selection_from_primary()
-    studio._prune_selection()
-
-    var ui_sc = studio.effective_ui_scale()
-    var sw = Float32(max(320, screen_w)) / ui_sc
-    var sh = Float32(max(240, screen_h)) / ui_sc
-    studio._last_screen_w = sw
-    studio._last_screen_h = sh
-
-    if (not studio.ui_ctx.font.valid) and font.valid:
-        studio.ui_ctx.font = font.copy()
-    studio.ui_ctx.font_slot = font_slot
-    studio.ui_ctx.dock_style_v2 = True
-    studio.ui_ctx.set_studio_theme(studio.studio_theme)
-    studio.ui_ctx.set_anim_mode(studio.anim_mode)
-    studio.ui_ctx.theme.font_size = studio.studio_theme.font_body
-    studio.ui_ctx.theme.row_height = Float32(24.0)
-
-    var scaled_input = input.copy()
-    if abs(ui_sc - Float32(1.0)) > Float32(1.0e-4):
-        scaled_input.last_mouse_x = input.last_mouse_x / ui_sc
-        scaled_input.last_mouse_y = input.last_mouse_y / ui_sc
-        scaled_input.delta_x = input.delta_x / ui_sc
-        scaled_input.delta_y = input.delta_y / ui_sc
-    studio.ui_ctx.begin_frame(scaled_input, sw, sh, dt, studio.input_map)
-    # The command palette is drawn last but is modal: panels drawn before it must not react to the
-    # pointer under its scrim (it reads the mouse directly, so it is unaffected).
-    var pie_tweaks_hit = (
-        studio.pie.mode != PIE_STOPPED
-        and studio.pie_tweaks.visible
-        and (
-            studio.pie_tweaks.dragging >= 0
-            or studio.pie_tweaks.contains(Int(studio.ui_ctx.mouse_x), Int(studio.ui_ctx.mouse_y))
-        )
-    )
-    studio.ui_ctx.pointer_blocked = studio.command_palette.is_open or pie_tweaks_hit
-    if studio.ui_ctx.mouse_pressed_l or studio.ui_ctx.mouse_released_l:
-        studio.ui_edit_seq += 1
-        studio._edit_focus_id = UInt64(0)  # a click ends any typing interaction
-    if studio.input_rebind_active:
-        if input.key_pressed(UI_KEY_ESCAPE):
-            studio.cancel_input_rebind()
-        else:
-            for k in range(512):
-                if (k >= 340 and k <= 347) or k == UI_KEY_ESCAPE:
-                    continue
-                if input.key_pressed(k):
-                    var mods = MOD_NONE
-                    if input.key_down(341) or input.key_down(345):
-                        mods |= MOD_CTRL
-                    if input.key_down(340) or input.key_down(344):
-                        mods |= MOD_SHIFT
-                    if input.key_down(342) or input.key_down(346):
-                        mods |= MOD_ALT
-                    var tgt_ctx = studio.input_rebind_context
-                    var tgt_act = studio.input_rebind_action
-                    if studio.input_map.rebind_key(tgt_ctx, tgt_act, k, mods):
-                        studio.push_toast("Rebound " + tgt_act + " -> " + _keycode_display_name(k), 0, 2.0)
-                    studio.cancel_input_rebind()
-                    break
-    studio.ui_ctx.set_keyboard_capture(
-        studio.input_rebind_active
-        or studio.command_palette.is_open
-        or studio.agent_panel.wants_keyboard()
-        or studio.code_drawer.has_keyboard_focus
-    )
-
-    var palette_was_open = studio.command_palette.is_open
-    var overlay_blocked = (
-        studio.confirm_modal_open
-        or studio.ui_ctx.modal_depth > 0
-        or studio.ui_ctx.had_modal_prev_frame
-        or studio.command_palette.is_open
-        or pie_tweaks_hit
-    )
-
-    # 0. Slim 32px Unified Studio Header Bar (`0..STUDIO_HEADER_BAR_H`)
-    var scene_title = studio.scene_file_path
-    var last_sl = scene_title.rfind("/")
-    if last_sl >= 0 and last_sl + 1 < scene_title.byte_length():
-        var sub_title = String(scene_title[byte=last_sl + 1 :])
-        scene_title = sub_title^
-    var hdr_build_state = (
-        2
-        if studio.code_drawer.build_status == BUILD_STATUS_ERROR
-        else (1 if studio.code_drawer.build_status == BUILD_STATUS_BUILDING else 0)
-    )
-    var show_win_ctrls = False
-    var win_is_max = False
-    # Window controls depend only on client-side decorations, not on the reduced-motion setting.
-    var wc_opt = studio.app.resources.get_ptr[WindowStateResource]()
-    if wc_opt and wc_opt.value()[unsafe_offset=0].initialized and len(wc_opt.value()[unsafe_offset=0].windows) > 0:
-        show_win_ctrls = wc_opt.value()[unsafe_offset=0].windows[0].uses_client_decorations()
-        win_is_max = wc_opt.value()[unsafe_offset=0].windows[0].maximized
-    var hdr_act = studio.header_bar.draw(
-        studio.ui_ctx.draw_list,
-        font_slot,
-        studio.ui_ctx.font,
-        studio.studio_theme,
-        studio.ui_ctx.animator,
-        sw,
-        scene_title,
-        studio.dirty,
-        studio.workspace_mgr.active_preset,
-        studio._aggregate_agent_status(),
-        studio.agent_bus.pending_approval_count(),
-        hdr_build_state,
-        studio.ui_ctx.mouse_x,
-        studio.ui_ctx.mouse_y,
-        studio.ui_ctx.mouse_down_l and (not overlay_blocked),
-        studio.ui_ctx.mouse_pressed_l and (not overlay_blocked),
-        Float32(0.0),
-        show_window_controls=show_win_ctrls,
-        window_maximized=win_is_max,
-        pie_active=(studio.pie.mode == PIE_PLAYING),
-    )
-    if hdr_act.kind == HDR_ACT_WORKSPACE:
-        _ = studio.apply_workspace_preset(hdr_act.int_val, sw, sh)
-    elif hdr_act.kind == HDR_ACT_WORKSPACE_PICKER:
-        studio.open_command_palette(PALETTE_ALL, "Workspace:")
-    elif hdr_act.kind == HDR_ACT_COMMAND_PALETTE:
-        studio.open_command_palette(PALETTE_ALL)
-    elif hdr_act.kind == HDR_ACT_AGENT_TOGGLE:
-        _ = studio.execute_palette_command(PAL_CMD_AGENT_TOGGLE_PANEL)
-    elif hdr_act.kind == HDR_ACT_THEME_CYCLE:
-        studio.set_studio_theme((studio.studio_theme_idx + 1) % 4)
-    elif hdr_act.kind == HDR_ACT_SAVE:
-        _ = studio.execute_palette_command(PAL_CMD_SAVE_SCENE)
-    elif hdr_act.kind == HDR_ACT_BUILD:
-        _ = studio.execute_palette_command(PAL_CMD_BUILD_HOT_RELOAD)
-    elif hdr_act.kind == HDR_ACT_MENU:
-        studio.menu.bar.group = 0 if studio.menu.bar.group < 0 else -1
-    elif hdr_act.kind == HDR_ACT_WIN_MINIMIZE:
-        var wm_opt = studio.app.resources.get_ptr_mut[WindowStateResource]()
-        if wm_opt and len(wm_opt.value()[unsafe_offset=0].windows) > 0:
-            wm_opt.value()[unsafe_offset=0].windows[0].minimize()
-    elif hdr_act.kind == HDR_ACT_WIN_MAXIMIZE:
-        var wm_opt = studio.app.resources.get_ptr_mut[WindowStateResource]()
-        if wm_opt and len(wm_opt.value()[unsafe_offset=0].windows) > 0:
-            wm_opt.value()[unsafe_offset=0].windows[0].toggle_maximize()
-    elif hdr_act.kind == HDR_ACT_WIN_DRAG_MOVE:
-        var wm_opt = studio.app.resources.get_ptr_mut[WindowStateResource]()
-        if wm_opt and len(wm_opt.value()[unsafe_offset=0].windows) > 0:
-            wm_opt.value()[unsafe_offset=0].windows[0].start_interactive_move()
-    elif hdr_act.kind == HDR_ACT_WIN_CLOSE:
-        _ = studio.request_quit()
-
-    # 1. Obsidian v2 DockSpace below Header Bar
-    var dock_rect = RectF(
-        Float32(0.0),
-        STUDIO_HEADER_BAR_H,
-        sw,
-        max(Float32(64.0), sh - STUDIO_HEADER_BAR_H - STUDIO_STATUS_BAR_H),
-    )
-    studio.ui_ctx.update_dock_space(studio.dock, dock_rect)
-
-    var vp_info = studio.dock.find_panel("SceneViewport")
-    var vp = (
-        vp_info[3]
-        if vp_info[0] >= 0
-        else RectF(Float32(240.0), STUDIO_HEADER_BAR_H + Float32(12.0), sw - Float32(520.0), sh - Float32(190.0))
-    )
-    # The scene renders over the whole window; `vp` is only the clip/input hole (see `viewport_transform`).
-    var vxf = ViewportTransform.from_logical(vp, sw, sh, ui_sc)
-
-    # 2. 3D Viewport Active Selection Gizmo + Visual Agent Theatre HUD + Floating ViewportHud
-    var show_edit_gizmo = (studio.pie.mode != PIE_PLAYING) or studio.pie_camera_ejected
-    var giz_piv = studio.selection_gizmo_pivot()
-    if studio.active_gizmo_handle == GIZMO_AXIS_NONE and not studio.gz_dragging:
-        studio.gizmo_drag_delta_text = String("")
-    studio.hovered_gizmo_handle = GIZMO_AXIS_NONE
-    if show_edit_gizmo and giz_piv[0] and studio.gizmo_mode != GIZMO_MODE_SELECT:
-        # Hover highlight: the same physical-pixel pick `gizmo_try_begin` uses for the press.
-        if (
-            (not overlay_blocked)
-            and (not studio.gz_dragging)
-            and vp.contains(studio.ui_ctx.mouse_x, studio.ui_ctx.mouse_y)
-            and not studio.viewport_hud.contains_point(studio.ui_ctx.mouse_x, studio.ui_ctx.mouse_y)
-        ):
-            studio.hovered_gizmo_handle = studio.gizmo_pick(studio.ui_ctx.mouse_x * ui_sc, studio.ui_ctx.mouse_y * ui_sc)
-        # `ui` is in physical pixels (only `ui_ctx.draw_list` is scaled later), so emit the gizmo
-        # in physical space with a scaled target size; `main.mojo` picks with the same numbers.
-        var gvx = vp.x * ui_sc
-        var gvy = vp.y * ui_sc
-        var gvw = vp.w * ui_sc
-        var gvh = vp.h * ui_sc
-        ui.push_clip(Int(gvx), Int(gvy), Int(gvx + gvw), Int(gvy + gvh))
-        emit_gizmo_draw_list(
-            ui,
-            giz_piv[1],
-            studio.gizmo_mode,
-            studio.active_gizmo_handle,
-            Float32(0.0),
-            Float32(0.0),
-            vxf.proj_phys_w(),
-            vxf.proj_phys_h(),
-            studio.cam_pos,
-            studio.cam_fwd,
-            studio.cam_right,
-            studio.cam_up,
-            studio.fov_y_deg,
-            target_px=GIZMO_TARGET_PX * ui_sc,
-            gizmo_rot=studio.selection_gizmo_rotation(),
-            hovered_handle=studio.hovered_gizmo_handle,
-            axis_x_color=studio.studio_theme.axis_x,
-            axis_y_color=studio.studio_theme.axis_y,
-            axis_z_color=studio.studio_theme.axis_z,
-            active_color=studio.studio_theme.play_paused,
-            drag_angle_rad=studio.gz_angle if studio.gz_dragging else Float32(0.0),
-            px_scale=ui_sc,
-        )
-        ui.pop_clip()
-
-    # Marquee selection rectangle (physical pixels, clipped to the scene panel).
-    if studio.marquee_active:
-        var mq_x = min(studio.marquee_x0, studio.marquee_x1)
-        var mq_y = min(studio.marquee_y0, studio.marquee_y1)
-        var mq_w = abs(studio.marquee_x1 - studio.marquee_x0)
-        var mq_h = abs(studio.marquee_y1 - studio.marquee_y0)
-        var pclip = studio.viewport_xf.panel_phys()
-        ui.push_clip(Int(pclip.x), Int(pclip.y), Int(pclip.x + pclip.w), Int(pclip.y + pclip.h))
-        ui.add_rect(mq_x, mq_y, mq_w, mq_h, UInt32(0x22428BF5), Float32(0.0), Float32(1.5), UInt32(0xCC428BF5))
-        ui.pop_clip()
-
-    # Visual Agent Theatre 2D Viewport Overlays (presence pills, Bezier flow beams, PRIM_ARC reticles, inline [✓]/[✗])
-    studio._last_theatre_hits.clear()
-    if studio.agent_bus.has_active_visuals() and vp.w > Float32(40.0) and vp.h > Float32(40.0):
-        var vp_mat = vxf.hud_view_proj(studio.cam_pos, studio.cam_fwd, studio.cam_right, studio.cam_up, studio.fov_y_deg, studio.near_z, Float32(1000.0))
-        _ = emit_agent_viewport_hud_overlays_with_font(
-            studio.agent_bus,
-            studio.ui_ctx.draw_list,
-            font_slot,
-            studio.ui_ctx.font,
-            vp_mat,
-            vp.x,
-            vp.y,
-            vp.w,
-            vp.h,
-            studio.ui_time_sec,
-            studio._last_theatre_hits,
-            studio.studio_theme,
-            studio.ui_ctx.mouse_x,
-            studio.ui_ctx.mouse_y,
-        )
-        if studio.ui_ctx.mouse_pressed_l and (not overlay_blocked):
-            for hi in range(len(studio._last_theatre_hits)):
-                var hit = studio._last_theatre_hits[hi]
-                if hit.contains(studio.ui_ctx.mouse_x, studio.ui_ctx.mouse_y):
-                    if hit.kind == HIT_KIND_APPROVE:
-                        var a = AgentPanelAction(PANEL_ACT_APPROVE)
-                        a.agent_id = hit.agent_id
-                        a.approval_id = hit.approval_id
-                        studio.apply_agent_panel_action(a)
-                    elif hit.kind == HIT_KIND_REJECT:
-                        var a = AgentPanelAction(PANEL_ACT_REJECT)
-                        a.agent_id = hit.agent_id
-                        a.approval_id = hit.approval_id
-                        studio.apply_agent_panel_action(a)
-                    elif hit.kind == HIT_KIND_CALLOUT_FOCUS and hit.entity_id >= 0:
-                        var a = AgentPanelAction(PANEL_ACT_FOCUS_ENTITY)
-                        a.entity_id = hit.entity_id
-                        studio.apply_agent_panel_action(a)
-                    elif hit.kind == HIT_KIND_PRESENCE:
-                        studio.agent_bus.selected_agent_id = hit.agent_id
-                        _ = WorkspacePresetManager.ensure_panel_visible(studio.dock, PANEL_AGENTS)
-                    break
-
-    # RGBMocap 3D Viewport Overlay (SOMA skeleton, camera frustum & ground contact rings — ONLY when MoCap tab is active!)
-    var mocap_tab_info = studio.dock.find_panel(PANEL_MOCAP)
-    var mocap_tab_active = mocap_tab_info[0] >= 0 and mocap_tab_info[2]
-    if mocap_tab_active and vp.w > Float32(40.0) and vp.h > Float32(40.0):
-        studio.ensure_mocap_initialized()
-        if studio.anim_mode != UI_ANIM_INSTANT:
-            studio.mocap.step_playback(dt)
-        var mc_fov_rad = studio.fov_y_deg * (PI / Float32(180.0))
-        var mc_view = make_rh_look_at(studio.cam_pos, studio.cam_pos + studio.cam_fwd, Vec3(0.0, 1.0, 0.0))
-        var mc_proj = make_rh_reverse_z_perspective(
-            mc_fov_rad, vp.w / max(Float32(1.0), vp.h), studio.near_z, Float32(1000.0)
-        )
-        var mc_vp_mat = mc_proj.multiply(mc_view)
-        emit_mocap_viewport_overlay(
-            studio.ui_ctx.draw_list,
-            studio.ui_ctx.font,
-            font_slot,
-            studio.mocap,
-            vp,
-            mc_vp_mat,
-            studio.studio_theme,
-        )
-
-    # Floating 4-Cluster Translucent Viewport HUD + 3D OrientationGizmo + GPU Sparkline
-    if studio.anim_mode == UI_ANIM_INSTANT and studio.viewport_hud.ring_count == 0:
-        var base_ms = Float32(gpu_ms) if gpu_ms > 0.1 else Float32(4.2)
-        studio.viewport_hud.seed_baseline_sparkline(base_ms)
-    studio.viewport_hud.push_gpu_ms(Float32(gpu_ms))
-    var vhud_pie = (
-        VHUD_PIE_PLAYING
-        if studio.pie.mode == PIE_PLAYING
-        else (VHUD_PIE_PAUSED if studio.pie.mode == PIE_PAUSED else VHUD_PIE_STOPPED)
-    )
-    var vhud_tool = (
-        VHUD_TOOL_ROTATE
-        if studio.gizmo_mode == GIZMO_MODE_ROTATE
-        else (
-            VHUD_TOOL_SCALE
-            if studio.gizmo_mode == GIZMO_MODE_SCALE
-            else (VHUD_TOOL_SELECT if studio.gizmo_mode == GIZMO_MODE_SELECT else VHUD_TOOL_MOVE)
-        )
-    )
-    var vhud_act = studio.viewport_hud.draw(
-        studio.ui_ctx.draw_list,
-        font_slot,
-        studio.ui_ctx.font,
-        studio.studio_theme,
-        studio.ui_ctx.animator,
-        vp,
-        vhud_tool,
-        studio.gizmo_local_space,
-        studio.snap_enabled,
-        studio.grid_snap_m,
-        vhud_pie,
-        studio.pie_camera_ejected,
-        studio.camera_rig.mode == CAM_MODE_FREE_FLY,
-        studio.cam_ortho,
-        studio.show_navmesh_overlay,
-        studio.show_collider_overlay,
-        studio.show_grid_overlay,
-        studio.cam_right,
-        studio.cam_up,
-        studio.cam_fwd,
-        studio.selected_count(),
-        studio.gizmo_drag_delta_text if studio.active_gizmo_handle != GIZMO_AXIS_NONE else String(""),
-        studio.ui_ctx.mouse_x,
-        studio.ui_ctx.mouse_y,
-        studio.ui_ctx.mouse_down_l and (not overlay_blocked),
-        studio.ui_ctx.mouse_pressed_l and (not overlay_blocked),
-        play_workspace=(studio.workspace_mgr.active_preset == WORKSPACE_PLAY),
-        pie_tweaks_open=(studio.pie.mode != PIE_STOPPED and studio.pie_tweaks.visible),
-    )
-    if vhud_act.kind == VHUD_ACT_TOOL_SELECT:
-        _ = studio.execute_palette_command(PAL_CMD_TOOL_SELECT)
-    elif vhud_act.kind == VHUD_ACT_TOOL_MOVE:
-        studio.gizmo_mode = GIZMO_MODE_TRANSLATE
-    elif vhud_act.kind == VHUD_ACT_TOOL_ROTATE:
-        studio.gizmo_mode = GIZMO_MODE_ROTATE
-    elif vhud_act.kind == VHUD_ACT_TOOL_SCALE:
-        studio.gizmo_mode = GIZMO_MODE_SCALE
-    elif vhud_act.kind == VHUD_ACT_TOGGLE_SPACE:
-        studio.toggle_gizmo_space()
-    elif vhud_act.kind == VHUD_ACT_TOGGLE_SNAP:
-        studio.snap_enabled = not studio.snap_enabled
-    elif vhud_act.kind == VHUD_ACT_PIE_PLAY:
-        _ = studio.pie_play()
-    elif vhud_act.kind == VHUD_ACT_PIE_PAUSE:
-        _ = studio.pie_pause()
-    elif vhud_act.kind == VHUD_ACT_PIE_STEP:
-        _ = studio.pie_step(1, Float32(1.0 / 60.0))
-    elif vhud_act.kind == VHUD_ACT_PIE_STOP:
-        try:
-            _ = studio.pie_stop()
-        except:
-            studio._abort_pie_session()
-    elif vhud_act.kind == VHUD_ACT_PIE_EJECT:
-        _ = studio.execute_palette_command(PAL_CMD_PIE_EJECT_CAMERA)
-    elif vhud_act.kind == VHUD_ACT_PIE_TWEAKS:
-        studio.pie_tweaks.visible = not studio.pie_tweaks.visible
-        studio.pie_tweaks.dragging = -1
-        studio.pie_tweaks.hot_row = -1
-        studio.pie_tweaks.hot_button = -1
-    elif vhud_act.kind == VHUD_ACT_CAM_MODE:
-        studio.camera_rig.mode = (
-            CAM_MODE_ORBIT_FOLLOW if studio.camera_rig.mode == CAM_MODE_FREE_FLY else CAM_MODE_FREE_FLY
-        )
-    elif vhud_act.kind == VHUD_ACT_TOGGLE_NAVMESH:
-        _ = studio.execute_palette_command(PAL_CMD_TOGGLE_NAVMESH_OVERLAY)
-    elif vhud_act.kind == VHUD_ACT_TOGGLE_COLLIDERS:
-        studio.show_collider_overlay = not studio.show_collider_overlay
-    elif vhud_act.kind == VHUD_ACT_TOGGLE_GRID:
-        studio.show_grid_overlay = not studio.show_grid_overlay
-    elif vhud_act.kind == VHUD_ACT_TOGGLE_PERF:
-        studio.viewport_hud.perf_expanded = not studio.viewport_hud.perf_expanded
-    elif vhud_act.kind == VHUD_ACT_SNAP_VIEW:
-        studio._snap_camera_direction(vhud_act.snap_dir)
-    elif vhud_act.kind == VHUD_ACT_TOGGLE_ORTHO:
-        studio.toggle_ortho_camera()
-
-    # Optional Gameplay HUD overlay (`WORKSPACE_PLAY` / `--gallery 06_play_hud`) inside SceneViewport
-    if studio.gallery_play_hud_active and vp.w >= Float32(180.0) and vp.h >= Float32(130.0):
-        _ = game_hud(studio.ui_ctx, 84, 100, 1250, vp.x, vp.y, vp.w, vp.h, show_controls_hint=True)
-
-    var vp_drop = studio.ui_ctx.accept_drag_target_rect("ASSET_ENTRY", vp)
-    if vp_drop[0]:
-        var drop_pos = studio._compute_viewport_drop_pos(studio.ui_ctx.mouse_x, studio.ui_ctx.mouse_y, vp)
-        var d_low = FlintStudioState._ascii_lower(vp_drop[2])
-        var tgt_eid = -1
-        if d_low.endswith(".flmat") or d_low.endswith(".flrig") or d_low.endswith(".flanim"):
-            if vp.w > Float32(1.0) and vp.h > Float32(1.0) and vp.contains(studio.ui_ctx.mouse_x, studio.ui_ctx.mouse_y):
-                var ray = vxf.ray_logical(
-                    studio.ui_ctx.mouse_x, studio.ui_ctx.mouse_y,
-                    studio.cam_pos, studio.cam_fwd, studio.cam_right, studio.cam_up, studio.fov_y_deg,
-                )
-                var hit = studio.raycast_scene(ray.origin, ray.dir, Float32(250.0))
-                if hit.hit and studio.is_alive_id(hit.entity_id):
-                    tgt_eid = hit.entity_id
-            if tgt_eid < 0:
-                tgt_eid = studio.selected_entity_id
-        _ = studio.activate_asset_entry(vp_drop[2], target_entity_id=tgt_eid, drop_pos=drop_pos, from_drop=True)
-
-    # 3. Left Scene Hierarchy Outliner (`DockSpace` -> `"Hierarchy"`, Obsidian v2 Outliner + Agent Badges)
-    if studio.ui_ctx.begin_dock_panel(studio.dock, "Hierarchy"):
-        var h_info = studio.dock.find_panel("Hierarchy")
-        # Search covers collapsed branches, and range-select (Shift+click) walks the filtered rows the
-        # user sees, not the whole tree.
-        var rows = studio.outliner_rows()
-        var disp_order = List[Int](capacity=len(rows))
-        for ri in range(len(rows)):
-            disp_order.append(rows[ri].entity_id)
-        # Build row views only for the rows on screen, with an O(1) selection lookup.
-        var win = outliner_row_window(h_info[3], len(rows), studio.outliner_state, studio.ui_ctx.mouse_wheel)
-        var sel_lookup = Dict[Int, Bool]()
-        for si in range(len(studio.selected_entity_ids)):
-            sel_lookup[studio.selected_entity_ids[si]] = True
-        var sel_fallback = studio.selected_entity_id if len(studio.selected_entity_ids) == 0 else -1
-        var out_rows = List[OutlinerRowView](capacity=win[1] - win[0])
-        for ri in range(win[0], win[1]):
-            var row = rows[ri]
-            var eid = row.entity_id
-            var ename = studio.entities[eid].name if eid < len(studio.entities) else ("Entity_" + String(eid))
-            var v_row = OutlinerRowView(eid, ename)
-            v_row.parent_id = studio.parent_of(eid)
-            v_row.depth = row.depth
-            v_row.kind = studio._classify_entity_kind(eid)
-            v_row.has_children = row.has_children
-            if row.has_children:
-                var ch_cnt = 0
-                for ci_k in range(len(studio.entities)):
-                    if studio.entities[ci_k].alive and studio.entities[ci_k].parent_id == eid:
-                        ch_cnt += 1
-                v_row.child_count = ch_cnt
-            v_row.is_expanded = row.expanded
-            v_row.is_selected = eid >= 0 and (eid in sel_lookup or eid == sel_fallback)
-            v_row.is_primary = studio.selected_entity_id == eid
-            v_row.visible = studio.entities[eid].visible if eid < len(studio.entities) else True
-            v_row.locked = studio.is_entity_locked(eid)
-            out_rows.append(v_row^)
-
-        var sel_has_parent = False
-        if studio.selected_entity_id >= 0 and studio.parent_of(studio.selected_entity_id) >= 0:
-            sel_has_parent = True
-        else:
-            for si in range(len(studio.selected_entity_ids)):
-                if studio.parent_of(studio.selected_entity_ids[si]) >= 0:
-                    sel_has_parent = True
-                    break
-
-        var out_act = draw_outliner_panel_v2(
-            studio.ui_ctx,
-            h_info[3],
-            studio.studio_theme,
-            out_rows,
-            studio.scene.name,
-            studio.live_entity_count(),
-            studio.selected_count(),
-            sel_has_parent,
-            studio.agent_bus,
-            studio.outliner_state,
-            row_base=win[0],
-            total_rows=len(rows),
-        )
-        if out_act.unparent_selected:
-            _ = studio.reparent_selected_to(-1, preserve_world_transform=True, record_undo=True)
-        if out_act.parent_to_primary and studio.selected_count() >= 2 and studio.selected_entity_id >= 0:
-            _ = studio.reparent_selected_to(studio.selected_entity_id, preserve_world_transform=True, record_undo=True)
-        if out_act.toggle_expand_entity_id >= 0:
-            _ = studio.toggle_hierarchy_expanded(out_act.toggle_expand_entity_id)
-        if out_act.toggle_visible_entity_id >= 0 and studio.is_alive_id(out_act.toggle_visible_entity_id):
-            var vid = out_act.toggle_visible_entity_id
-            var vc = studio.entities[vid].copy()
-            vc.visible = not vc.visible  # editor visibility only: it no longer disables gameplay logic
-            _ = studio.commit_node_edit(vid, vc^, "Toggle Visibility")
-        if out_act.toggle_lock_entity_id >= 0:
-            var lid = out_act.toggle_lock_entity_id
-            _ = studio.set_entity_locked(lid, not studio.is_entity_locked(lid))
-        if out_act.select_entity_id >= 0:
-            studio.select_entity(
-                out_act.select_entity_id,
-                multi_select=out_act.select_additive,
-                range_select=out_act.select_range,
-                visible_order=disp_order,
-            )
-        if out_act.focus_entity_id >= 0 and studio.is_alive_id(out_act.focus_entity_id):
-            studio.select_entity(out_act.focus_entity_id)
-            studio.frame_selection()
-        if out_act.quick_spawn_clicked:
-            studio.open_command_palette(PALETTE_SPAWN)
-        if out_act.reparent_child_id >= 0 and out_act.reparent_target_id >= -1:
-            if studio.is_selected(out_act.reparent_child_id) and studio.selected_count() > 1:
-                _ = studio.reparent_selected_to(out_act.reparent_target_id, preserve_world_transform=True, record_undo=True)
-            else:
-                _ = studio.reparent_entity(out_act.reparent_child_id, out_act.reparent_target_id, preserve_world_transform=True, record_undo=True)
-
-        studio.ui_ctx.end_dock_panel()
-
-    if studio.ui_ctx.begin_dock_panel(studio.dock, "Outliner"):
-        var st_info = studio.dock.find_panel("Outliner")
-        draw_studio_stats_panel(
-            studio.ui_ctx,
-            st_info[3],
-            studio.studio_theme,
-            studio.live_entity_count(),
-            studio.selected_count(),
-            studio.state_hash(),
-            len(studio.ui_ctx.draw_list.prims),
-            studio.ui_ctx.culled_items_this_frame,
-        )
-        studio.ui_ctx.end_dock_panel()
-
-    # 4. Right Inspector (`DockSpace` -> `"Inspector"`, single or bulk multi-select)
-    if studio.ui_ctx.begin_dock_panel(studio.dock, "Inspector"):
-        var i_info = studio.dock.find_panel("Inspector")
-        var panel_w = max(Float32(80.0), i_info[3].w - Float32(16.0))
-        var insp_h = max(Float32(100.0), i_info[3].h - Float32(10.0))
-        studio.ui_ctx.begin_scroll_view("insp_scroll", 0.0, insp_h, frameless=True)
-        ref inspector_box = studio.ui_ctx.box_stack[len(studio.ui_ctx.box_stack) - 1]
-        var field_w = max(Float32(60.0), inspector_box.rect.w - inspector_box.pad_r)
-        var sel_cnt = studio.selected_count()
-        if sel_cnt > 1 and studio.selected_entity_id >= 0 and studio.is_alive_id(studio.selected_entity_id):
-            var pri_id = studio.selected_entity_id
-            var pri_view = studio.entities[pri_id].copy()
-            var ms_top_i = len(studio.ui_ctx.box_stack) - 1
-            var ms_orig_x = studio.ui_ctx.box_stack[ms_top_i].cursor_x
-            var ms_hdr_y = studio.ui_ctx.box_stack[ms_top_i].cursor_y
-            studio.ui_ctx.draw_list.add_card_surface(
-                ms_orig_x, ms_hdr_y, field_w, Float32(4.0),
-                studio.studio_theme.l2_card, studio.studio_theme.border_subtle,
-                RADIUS_MD, Float32(1.0), True, False,
-            )
-            var ms_bg_idx = len(studio.ui_ctx.draw_list.prims) - 1
-            studio.ui_ctx.box_stack[ms_top_i].cursor_x = ms_orig_x + Float32(8.0)
-            studio.ui_ctx.box_stack[ms_top_i].cursor_y = ms_hdr_y + Float32(6.0)
-            var ms_inner_w = max(Float32(60.0), field_w - Float32(16.0))
-            var ms_r = studio.ui_ctx._alloc_item_rect(studio.ui_ctx.widget_id("bulk_hdr"), ms_inner_w, Float32(22.0))
-            studio.ui_ctx.draw_text_in_rect(ms_r, String(sel_cnt) + " Entities Selected", studio.studio_theme.font_title, studio.studio_theme.text_primary, UI_ALIGN_LEFT, UI_FONT_BOLD, truncate=True)
-            studio.ui_ctx.label(studio.ui_ctx._truncate_text_ellipsis("Primary  ·  " + pri_view.name, ms_inner_w, studio.studio_theme.font_caption), studio.studio_theme.text_secondary)
-            _end_insp_card_body(studio.ui_ctx, ms_bg_idx, ms_orig_x, Float32(6.0))
-
-            var bulk_delta = Vec3()
-            if studio.ui_ctx.collapsible_card("bulk_card_tr", "Bulk Transform & Material", ICON_MOVE, True, field_w)[0]:
-                var b_hdr = studio.ui_ctx.last_item_rect
-                var b_card = _begin_insp_card_body(studio.ui_ctx, b_hdr, studio.studio_theme)
-                var bw = b_card[2]
-                if studio.ui_ctx.drag_float3_v2("bulk_delta", "Move Delta", bulk_delta, speed=0.05, w=bw, align_property_column=True):
-                    studio.begin_edit_interaction()
-                    _ = studio.bulk_translate_selected(bulk_delta, coalesce_key=_ui_coalesce_key(studio.ui_edit_seq, "bulk_delta"))
-
-                var b_col = pri_view.base_color
-                if studio.ui_ctx.color_edit3("bulk_col", "Albedo", b_col, min_val=0.0, max_val=1.0, w=bw, leading_label=True):
-                    studio.begin_edit_interaction()
-                    var f_col = InspectedField("base_color", FIELD_COLOR_RGB)
-                    f_col.v3_val = b_col
-                    _ = studio.bulk_patch_field("base_color", f_col, coalesce_key=_ui_coalesce_key(studio.ui_edit_seq, "bulk_col"))
-
-                var b_rgh = pri_view.roughness
-                if studio.ui_ctx.slider_float_v2("bulk_rgh", "Roughness", b_rgh, Float32(0.04), Float32(1.0), w=bw):
-                    studio.begin_edit_interaction()
-                    var f_rgh = InspectedField("roughness", FIELD_F32)
-                    f_rgh.f_val = b_rgh
-                    _ = studio.bulk_patch_field("roughness", f_rgh, coalesce_key=_ui_coalesce_key(studio.ui_edit_seq, "bulk_rgh"))
-
-                var b_met = pri_view.metallic
-                if studio.ui_ctx.slider_float_v2("bulk_met", "Metallic", b_met, Float32(0.0), Float32(1.0), w=bw):
-                    studio.begin_edit_interaction()
-                    var f_met = InspectedField("metallic", FIELD_F32)
-                    f_met.f_val = b_met
-                    _ = studio.bulk_patch_field("metallic", f_met, coalesce_key=_ui_coalesce_key(studio.ui_edit_seq, "bulk_met"))
-
-                var b_vis = pri_view.visible
-                if studio.ui_ctx.toggle_switch("bulk_vis", "Visible", b_vis, w=bw):
-                    var f_vis = InspectedField("visible", FIELD_BOOL)
-                    f_vis.b_val = b_vis
-                    _ = studio.bulk_patch_field("visible", f_vis)
-                _end_insp_card_body(studio.ui_ctx, b_card[0], b_card[1], Float32(6.0))
-
-            if sel_cnt == 2:
-                studio.ui_ctx.label("Primary selection is the gate hinge.", studio.studio_theme.text_secondary)
-                if studio.ui_ctx.button_v2("bulk_plate_gate", "Export plate and gate sketch", BTN_SECONDARY, -1, field_w, 24.0):
-                    _ = studio.export_selected_plate_gate()
-
-            studio.ui_ctx.begin_box("bulk_rep_row", FlexStyle.row(gap=6.0, pad=0.0))
-            var act_w = max(Float32(64.0), (field_w - Float32(6.0)) * Float32(0.5))
-            if studio.ui_ctx.button_v2("bulk_parent_pri", "Parent to primary", BTN_SECONDARY, -1, act_w, 24.0):
-                _ = studio.reparent_selected_to(pri_id, preserve_world_transform=True, record_undo=True)
-            if studio.ui_ctx.button_v2("bulk_unparent", "Unparent", BTN_SECONDARY, -1, act_w, 24.0):
-                _ = studio.reparent_selected_to(-1, preserve_world_transform=True, record_undo=True)
-            studio.ui_ctx.end_box()
-
-            studio.ui_ctx.begin_box("bulk_actions_row", FlexStyle.row(gap=6.0, pad=0.0))
-            if studio.ui_ctx.button_v2("btn_dup_sel", "Duplicate", BTN_SECONDARY, -1, act_w, 24.0):
-                _ = studio.duplicate_selected(record_undo=True)
-            if studio.ui_ctx.button_v2("btn_del_sel", "Delete", BTN_DANGER, -1, act_w, 24.0):
-                _ = studio.despawn_selected(record_undo=True)
-            studio.ui_ctx.end_box()
-        elif studio.selected_entity_id >= 0 and studio.is_alive_id(studio.selected_entity_id):
-            var eid = studio.selected_entity_id
-            var cur = studio.entities[eid].copy()
-            var changed = False
-            var shd_lbl = (
-                "Cel" if cur.shading_mode == SHADING_NPR_CEL
-                else ("VFX" if cur.shading_mode == SHADING_STYLIZED_VFX else "PBR")
-            )
-            var parent_label = String("Scene root")
-            if cur.parent_id >= 0 and cur.parent_id < len(studio.entities) and studio.entities[cur.parent_id].alive:
-                parent_label = "Parent  " + studio.entities[cur.parent_id].name
-
-            # Unified L2_card Entity Header Card (preserves exact insp_name & insp_header_actions->insp_frame_entity IDs)
-            var hdr_top_i = len(studio.ui_ctx.box_stack) - 1
-            var hdr_orig_x = studio.ui_ctx.box_stack[hdr_top_i].cursor_x
-            var hdr_y0 = studio.ui_ctx.box_stack[hdr_top_i].cursor_y
-            studio.ui_ctx.draw_list.add_card_surface(
-                hdr_orig_x, hdr_y0, field_w, Float32(4.0),
-                studio.studio_theme.l2_card, studio.studio_theme.border_subtle,
-                RADIUS_MD, Float32(1.0), True, False,
-            )
-            var hdr_bg_idx = len(studio.ui_ctx.draw_list.prims) - 1
-            studio.ui_ctx.box_stack[hdr_top_i].cursor_x = hdr_orig_x + Float32(6.0)
-            studio.ui_ctx.box_stack[hdr_top_i].cursor_y = hdr_y0 + Float32(4.0)
-            var hdr_inner_w = max(Float32(60.0), field_w - Float32(12.0))
-            draw_inspector_identity(studio.ui_ctx, studio._classify_entity_kind(eid), eid, parent_label, hdr_inner_w)
-            var body_font = studio.ui_ctx.theme.font_size
-            studio.ui_ctx.theme.font_size = studio.studio_theme.font_title
-            if studio.rename_focus_requested:
-                studio.rename_focus_requested = False
-                studio.ui_ctx.focused_id = studio.ui_ctx.widget_id("insp_name")
-            if studio.ui_ctx.text_input("insp_name", cur.name, hdr_inner_w, "Entity name"):
-                changed = True
-            studio.ui_ctx.theme.font_size = body_font
-            var header_actions = FlexStyle.row(gap=4.0, pad=0.0)
-            var stack_actions = hdr_inner_w < 140
-            if stack_actions:
-                header_actions = FlexStyle.col(gap=3.0, pad=0.0)
-            header_actions.fixed_h = 52 if stack_actions else 26
-            header_actions.shrink = 0
-            studio.ui_ctx.begin_box("insp_header_actions", header_actions)
-            var frame_w = hdr_inner_w if stack_actions else min(Float32(76), hdr_inner_w * 0.34)
-            var toggle_w = hdr_inner_w if stack_actions else hdr_inner_w - frame_w - 4
-            if studio.ui_ctx.toggle_switch("ent_enabled", "Enabled", cur.enabled, w=toggle_w, fit_label=True):
-                changed = True  # Enabled and Visible are independent switches
-            if studio.ui_ctx.button_v2("insp_frame_entity", "Frame", BTN_SECONDARY, ICON_FOCUS_CAM, frame_w, 24.0):
-                studio.frame_selection()
-            studio.ui_ctx.end_box()
-            if cur.parent_id >= 0:
-                if studio.ui_ctx.button_v2("insp_unparent", "Unparent to root", BTN_GHOST, -1, min(hdr_inner_w, Float32(148)), 22.0):
-                    _ = studio.reparent_entity(eid, -1, preserve_world_transform=True, record_undo=True)
-                    cur = studio.entities[eid].copy()
-            _end_insp_card_body(studio.ui_ctx, hdr_bg_idx, hdr_orig_x, Float32(6.0))
-
-            if (
-                cur.shading_mode != SHADING_PBR
-                or cur.anim_step_hz > Float32(0.0)
-                or studio.stepped_clock.hitstop_remaining_sec > Float32(0.0)
-            ):
-                var eff_hz = cur.anim_step_hz if cur.anim_step_hz > Float32(0.0) else studio.stepped_clock.step_hz
-                studio.ui_ctx.label(
-                    "SteppedClock: "
-                    + _fmt_f32_2dp(studio.stepped_clock.stepped_time_sec)
-                    + "s @ "
-                    + _fmt_f32_2dp(eff_hz)
-                    + " Hz | Hitstop "
-                    + _fmt_f32_2dp(studio.stepped_clock.hitstop_remaining_sec)
-                    + "s",
-                    studio.studio_theme.accent_primary,
-                )
-
-            # ---- Transform Card ----
-            var trs_reserve = Float32(26.0) if field_w >= Float32(148.0) else Float32(8.0)
-            var trs_open = studio.ui_ctx.collapsible_card("insp_trs", "Transform", ICON_MOVE, True, field_w, right_reserve=trs_reserve)[0]
-            var trs_hdr = studio.ui_ctx.last_item_rect
-            var trs_at_id = (
-                abs(cur.translation.x) < Float32(1.0e-4) and abs(cur.translation.y) < Float32(1.0e-4) and abs(cur.translation.z) < Float32(1.0e-4)
-                and abs(cur.scale.x - Float32(1.0)) < Float32(1.0e-4) and abs(cur.scale.y - Float32(1.0)) < Float32(1.0e-4) and abs(cur.scale.z - Float32(1.0)) < Float32(1.0e-4)
-                and abs(abs(cur.rotation.w) - Float32(1.0)) < Float32(1.0e-4)
-            )
-            if trs_hdr.w >= Float32(148.0):
-                var rst_r = RectF(trs_hdr.right() - Float32(26.0), trs_hdr.center_y() - Float32(10.0), Float32(20.0), Float32(20.0))
-                var rst_wid = studio.ui_ctx.widget_id("insp_trs_reset")
-                var rst_hov = (not studio.ui_ctx._blocked_by_modal()) and (not studio.ui_ctx._is_pointer_blocked_by_popup(rst_wid)) and rst_r.contains(studio.ui_ctx.mouse_x, studio.ui_ctx.mouse_y)
-                if rst_hov:
-                    studio.ui_ctx.hovered_id = rst_wid
-                    studio.ui_ctx.hovered_rect = studio.ui_ctx._clip_hovered_rect(rst_r)
-                    studio.ui_ctx.draw_list.add_rect(rst_r.x, rst_r.y, rst_r.w, rst_r.h, studio.studio_theme.l3_raised, RADIUS_XS)
-                    studio.ui_ctx.queue_tooltip_rect(rst_wid, rst_r, "Reset Transform")
-                    if studio.ui_ctx.mouse_pressed_l:
-                        cur.translation = Vec3(0.0, 0.0, 0.0)
-                        cur.rotation = Quat(0.0, 0.0, 0.0, 1.0)
-                        cur.scale = Vec3(1.0, 1.0, 1.0)
-                        changed = True
-                draw_studio_icon(
-                    studio.ui_ctx.draw_list,
-                    ICON_REVERT,
-                    rst_r.center_x() - Float32(6.0),
-                    rst_r.center_y() - Float32(6.0),
-                    Float32(12.0),
-                    studio.studio_theme.accent_primary if rst_hov else (rgba8_scale_alpha(studio.studio_theme.text_muted, Float32(0.45)) if trs_at_id else studio.studio_theme.text_secondary),
-                    Float32(1.35),
-                )
-            if trs_open:
-                var tr_card = _begin_insp_card_body(studio.ui_ctx, trs_hdr, studio.studio_theme)
-                var cw = tr_card[2]
-                if studio.ui_ctx.drag_float3_v2("tr_pos", "Position", cur.translation, speed=0.04, w=cw, align_property_column=True):
-                    changed = True
-                var rot_deg = _quat_to_euler_deg(cur.rotation)
-                if studio.ui_ctx.drag_float3_v2("tr_rot", "Rotation", rot_deg, speed=0.5, min_val=-360.0, max_val=360.0, w=cw, align_property_column=True):
-                    cur.rotation = _euler_deg_to_quat(rot_deg)
-                    changed = True
-                if studio.ui_ctx.drag_float3_v2("tr_scl", "Scale", cur.scale, speed=0.02, min_val=0.05, max_val=50.0, w=cw, align_property_column=True):
-                    changed = True
-                _end_insp_card_body(studio.ui_ctx, tr_card[0], tr_card[1], Float32(6.0))
-            else:
-                studio.ui_ctx.box_stack[len(studio.ui_ctx.box_stack) - 1].cursor_y += Float32(4.0)
-
-            # ---- Material Card (shortened header + PBR/Cel/VFX pill + segmented mode + Shadows + indented sub-disclosure) ----
-            var pbr_reserve = Float32(46.0) if field_w >= Float32(148.0) else Float32(8.0)
-            var pbr_open = studio.ui_ctx.collapsible_card("insp_pbr", "Material", ICON_MATERIAL, True, field_w, right_reserve=pbr_reserve)[0]
-            var pbr_hdr = studio.ui_ctx.last_item_rect
-            var shd_pill_fg = (
-                studio.studio_theme.agent_active if cur.shading_mode == SHADING_STYLIZED_VFX
-                else (studio.studio_theme.play_mode if cur.shading_mode == SHADING_NPR_CEL else studio.studio_theme.accent_primary)
-            )
-            if pbr_hdr.w >= Float32(148.0):
-                _draw_insp_header_badge(studio.ui_ctx, pbr_hdr, shd_lbl, rgba8_scale_alpha(shd_pill_fg, Float32(0.18)), shd_pill_fg)
-            if pbr_open:
-                var mat_card = _begin_insp_card_body(studio.ui_ctx, pbr_hdr, studio.studio_theme)
-                var cw = mat_card[2]
-                var sh_mode_val = cur.shading_mode
-                if _draw_insp_segmented_3(studio.ui_ctx, "mat_shd_seg", "Shading", "PBR", "Cel", "VFX", sh_mode_val, studio.studio_theme, cw):
-                    cur.shading_mode = sh_mode_val
-                    changed = True
-                if studio.ui_ctx.color_edit3("mat_col", "Albedo", cur.base_color, min_val=0.0, max_val=1.0, w=cw, leading_label=True):
-                    changed = True
-                if studio.ui_ctx.color_edit3("mat_emissive", "Emissive", cur.emissive, min_val=0.0, max_val=20.0, w=cw, leading_label=True):
-                    changed = True
-                if studio.ui_ctx.slider_float_v2("mat_rgh", "Roughness", cur.roughness, Float32(0.04), Float32(1.0), w=cw):
-                    changed = True
-                if studio.ui_ctx.slider_float_v2("mat_met", "Metallic", cur.metallic, Float32(0.0), Float32(1.0), w=cw):
-                    changed = True
-                if studio.ui_ctx.slider_float_v2("mat_opacity", "Opacity", cur.opacity, Float32(0.0), Float32(1.0), w=cw):
-                    changed = True
-                var cast_sh_e = studio.resolve_entity(eid)
-                if cast_sh_e.valid():
-                    var mr_sh_ptr = studio.app.world.get_ptr[MeshRendererComponent](cast_sh_e)
-                    if mr_sh_ptr:
-                        var cast_sh = mr_sh_ptr.value()[unsafe_offset=0].cast_shadows
-                        if studio.ui_ctx.toggle_switch("mat_cast_shadows", "Shadows", cast_sh, w=cw):
-                            var before_sh = studio._capture_world_blob()
-                            var mr_sh_m = studio.app.world.get_ptr_mut[MeshRendererComponent](cast_sh_e)
-                            if mr_sh_m:
-                                mr_sh_m.value()[unsafe_offset=0].cast_shadows = cast_sh
-                            _ = studio.commit_ecs_edit(eid, "Toggle Cast Shadows", before_sh^)
-                # Visible is independent of Enabled (a hidden entity still simulates).
-                if studio.ui_ctx.toggle_switch("ent_vis", "Visible", cur.visible, w=cw):
-                    changed = True
-                if _draw_insp_sub_disclosure(studio.ui_ctx, "insp_surface_detail", "Advanced surface", cw, studio.studio_theme, default_open=False):
-                    var sub_w = max(Float32(60.0), cw - Float32(16.0))
-                    if studio.ui_ctx.slider_float_v2("mat_alpha_cut", "Alpha Cutoff", cur.alpha_cutoff, Float32(0.0), Float32(1.0), w=sub_w):
-                        changed = True
-                    if studio.ui_ctx.slider_float_v2("mat_clearcoat", "Clearcoat", cur.clearcoat, Float32(0.0), Float32(1.0), w=sub_w):
-                        changed = True
-                    if studio.ui_ctx.slider_float_v2("mat_cc_rough", "Coat rough", cur.clearcoat_roughness, Float32(0.04), Float32(1.0), w=sub_w):
-                        changed = True
-                    if studio.ui_ctx.slider_float_v2("mat_sheen", "Sheen", cur.sheen, Float32(0.0), Float32(1.0), w=sub_w):
-                        changed = True
-                    if studio.ui_ctx.slider_float_v2("mat_sss", "Subsurface", cur.subsurface, Float32(0.0), Float32(1.0), w=sub_w):
-                        changed = True
-                    studio.ui_ctx.tree_pop()
-                _end_insp_card_body(studio.ui_ctx, mat_card[0], mat_card[1], Float32(6.0))
-            else:
-                studio.ui_ctx.box_stack[len(studio.ui_ctx.box_stack) - 1].cursor_y += Float32(4.0)
-
-            # ---- Physics & Collider Card ----
-            var col_open = studio.ui_ctx.collapsible_card("insp_col", "Physics & collider", ICON_COLLIDER, True, field_w)[0]
-            var col_hdr = studio.ui_ctx.last_item_rect
-            if col_open:
-                var phy_card = _begin_insp_card_body(studio.ui_ctx, col_hdr, studio.studio_theme)
-                var cw = phy_card[2]
-                if studio.ui_ctx.slider_float_v2("phy_mass", "Mass", cur.mass, Float32(0.0), Float32(100.0), w=cw):
-                    changed = True
-                var col_kinds = List[String]()
-                col_kinds.append("None")
-                col_kinds.append("Sphere")
-                col_kinds.append("Box")
-                col_kinds.append("Capsule")
-                col_kinds.append("Static Mesh")
-                var ck_idx = max(0, min(4, cur.collider_kind))
-                if studio.ui_ctx.combo_box("col_kind", "Kind", ck_idx, col_kinds, w=cw, leading_label=True):
-                    cur.collider_kind = ck_idx
-                    changed = True
-                if cur.collider_kind == COLLIDER_SPHERE:
-                    if studio.ui_ctx.drag_float("col_radius", "Radius", cur.collider_half_extents.x, speed=0.02, min_val=0.01, max_val=500.0, w=cw, leading_label=True, unit="m"):
-                        cur.collider_half_extents.y = cur.collider_half_extents.x
-                        cur.collider_half_extents.z = cur.collider_half_extents.x
-                        changed = True
-                elif cur.collider_kind == COLLIDER_CAPSULE:
-                    if studio.ui_ctx.drag_float("col_radius", "Radius", cur.collider_half_extents.x, speed=0.02, min_val=0.01, max_val=500.0, w=cw, leading_label=True, unit="m"):
-                        cur.collider_half_extents.z = cur.collider_half_extents.x
-                        changed = True
-                    if studio.ui_ctx.drag_float("col_half_h", "Half Height", cur.collider_half_extents.y, speed=0.02, min_val=0.01, max_val=500.0, w=cw, leading_label=True, unit="m"):
-                        changed = True
-                elif cur.collider_kind != COLLIDER_NONE:
-                    if studio.ui_ctx.drag_float3_v2("col_he", "Half extents", cur.collider_half_extents, speed=0.02, min_val=0.01, max_val=500.0, w=cw, align_property_column=True):
-                        changed = True
-                if cur.collider_kind != COLLIDER_NONE:
-                    if studio.ui_ctx.toggle_switch("col_trigger", "Trigger", cur.is_trigger, w=cw):
-                        changed = True
-                    if studio.ui_ctx.drag_float("col_friction", "Friction", cur.friction, speed=0.01, min_val=0.0, max_val=2.0, w=cw, leading_label=True):
-                        changed = True
-                    if studio.ui_ctx.drag_float("col_rest", "Restitution", cur.restitution, speed=0.01, min_val=0.0, max_val=1.0, w=cw, leading_label=True):
-                        changed = True
-                _end_insp_card_body(studio.ui_ctx, phy_card[0], phy_card[1], Float32(6.0))
-            else:
-                studio.ui_ctx.box_stack[len(studio.ui_ctx.box_stack) - 1].cursor_y += Float32(4.0)
-
-            # ---- Stylization & Timing Card (pushes exact npr_node_id onto id_stack to preserve #22 shd_vfx hash!) ----
-            var npr_open = cur.shading_mode != SHADING_PBR or cur.anim_step_hz > Float32(0.0)
-            var npr_node_id = "insp_npr_on" if npr_open else "insp_npr_off"
-            var npr_wid = studio.ui_ctx.widget_id(npr_node_id)
-            if studio.ui_ctx.collapsible_card(npr_node_id, "Stylization & timing", ICON_SPARK, npr_open, field_w)[0]:
-                var npr_hdr = studio.ui_ctx.last_item_rect
-                var npr_card = _begin_insp_card_body(studio.ui_ctx, npr_hdr, studio.studio_theme)
-                studio.ui_ctx.id_stack.append(npr_wid)
-                var npr_w = npr_card[2]
-                studio.ui_ctx.begin_box("npr_mode_row", FlexStyle.row(gap=4.0, pad=0.0))
-                var btn_pbr_w = max(Float32(44.0), (npr_w - Float32(8.0)) * Float32(0.26))
-                var btn_cel_w = max(Float32(54.0), (npr_w - Float32(8.0)) * Float32(0.32))
-                var btn_vfx_w = max(Float32(64.0), npr_w - btn_pbr_w - btn_cel_w - Float32(8.0))
-                if studio.ui_ctx.button_v2("shd_pbr", "PBR", BTN_PRIMARY if cur.shading_mode == SHADING_PBR else BTN_SECONDARY, -1, btn_pbr_w, 22.0):
-                    cur.shading_mode = SHADING_PBR
-                    changed = True
-                if studio.ui_ctx.button_v2("shd_cel", "NPR Cel", BTN_PRIMARY if cur.shading_mode == SHADING_NPR_CEL else BTN_SECONDARY, -1, btn_cel_w, 22.0):
-                    cur.shading_mode = SHADING_NPR_CEL
-                    changed = True
-                if studio.ui_ctx.button_v2("shd_vfx", "Stylized VFX", BTN_PRIMARY if cur.shading_mode == SHADING_STYLIZED_VFX else BTN_SECONDARY, -1, btn_vfx_w, 22.0):
-                    cur.shading_mode = SHADING_STYLIZED_VFX
-                    changed = True
-                studio.ui_ctx.end_box()
-                if cur.shading_mode == SHADING_NPR_CEL:
-                    if studio.ui_ctx.slider_float_v2("cel_out_w", "Outline px", cur.cel_outline_width_px, Float32(0.0), Float32(8.0), w=npr_w):
-                        changed = True
-                    if studio.ui_ctx.slider_float_v2("cel_halo", "Hair Halo", cur.cel_hair_halo, Float32(0.0), Float32(1.5), w=npr_w):
-                        changed = True
-                    if studio.ui_ctx.color_edit3("cel_shd", "SSS Tint", cur.cel_shadow_tint, min_val=0.0, max_val=1.5, w=npr_w, leading_label=True):
-                        changed = True
-                elif cur.shading_mode == SHADING_STYLIZED_VFX:
-                    if studio.ui_ctx.slider_float_v2("vfx_ero", "Erosion", cur.vfx_erosion, Float32(0.0), Float32(1.0), w=npr_w):
-                        changed = True
-                    if studio.ui_ctx.slider_float_v2("vfx_scr", "Scroll", cur.vfx_scroll_speed, Float32(0.0), Float32(12.0), w=npr_w):
-                        changed = True
-                if studio.ui_ctx.slider_float_v2("anm_hz", "Step Hz", cur.anim_step_hz, Float32(0.0), Float32(30.0), w=npr_w):
-                    changed = True
-                if studio.ui_ctx.slider_float_v2("anm_smr", "Smear X", cur.smear_stretch, Float32(0.55), Float32(3.2), w=npr_w):
-                    changed = True
-                _ = studio.ui_ctx.id_stack.pop()
-                _end_insp_card_body(studio.ui_ctx, npr_card[0], npr_card[1], Float32(6.0))
-            else:
-                studio.ui_ctx.box_stack[len(studio.ui_ctx.box_stack) - 1].cursor_y += Float32(4.0)
-
-            if changed:
-                studio.begin_edit_interaction()
-                _ = studio.commit_node_edit(eid, cur^, "Inspector UI Edit", coalesce_key=_ui_coalesce_key(studio.ui_edit_seq, "insp_main"))
-                cur = studio.entities[eid].copy()
-
-            # M1 Content Inspector Sections (`Mesh/Material/.flmat`, `Animator`, `Rig/Skeleton/BoneSocket`, `Audio`, `Prefab`)
-            var sel_e = studio.resolve_entity(eid)
-            if sel_e.valid():
-                var insp_w = max(Float32(160.0), panel_w - Float32(28.0))
-                if cur.has_mesh_renderer or (not cur.override_material_ref.is_empty()):
-                    var show_asset_open = (
-                        (not cur.mesh_ref.is_empty())
-                        or (not cur.material_ref.is_empty())
-                        or (not cur.override_material_ref.is_empty())
-                    )
-                    var mr_wid = studio.ui_ctx.widget_id("insp_asset_mr")
-                    if studio.ui_ctx.collapsible_card("insp_asset_mr", "Mesh assets", ICON_CUBE, show_asset_open, field_w)[0]:
-                        var mr_hdr = studio.ui_ctx.last_item_rect
-                        var mr_card = _begin_insp_card_body(studio.ui_ctx, mr_hdr, studio.studio_theme)
-                        studio.ui_ctx.id_stack.append(mr_wid)
-                        var mref_txt = cur.mesh_ref.rel_path if not cur.mesh_ref.is_empty() else String("(none)")
-                        studio.ui_ctx.label("MeshRef: " + mref_txt + " (id=" + String(cur.mesh_id) + ")", studio.studio_theme.text_muted)
-                        var mdrop = studio.ui_ctx.accept_drag_target("ASSET_ENTRY")
-                        if mdrop[0] and FlintStudioState._ascii_lower(mdrop[2]).endswith(".glb"):
-                            var rel_glb = studio._project_rel_for_entry(mdrop[2])
-                            var before_blob = studio._capture_world_blob()
-                            var mr_m = studio.app.world.get_ptr_mut[MeshRendererComponent](sel_e)
-                            if mr_m:
-                                mr_m.value()[].mesh_ref = studio._authored_asset_ref(rel_glb, ASSET_KIND_MESH)
-                                mr_m.value()[].mesh_id = -1
-                            _ = studio.commit_ecs_edit(eid, "Assign MeshRef", before_blob^)
-                            cur = studio.entities[eid].copy()
-
-                        var act_mat_ref = cur.override_material_ref.copy() if not cur.override_material_ref.is_empty() else cur.material_ref.copy()
-                        var mat_txt = act_mat_ref.rel_path if not act_mat_ref.is_empty() else String("(none)")
-                        studio.ui_ctx.label("MaterialRef: " + mat_txt, studio.studio_theme.text_muted)
-                        var mat_drop = studio.ui_ctx.accept_drag_target("ASSET_ENTRY")
-                        if mat_drop[0] and FlintStudioState._ascii_lower(mat_drop[2]).endswith(".flmat"):
-                            _ = studio._assign_flmat_to_entity(eid, studio._project_rel_for_entry(mat_drop[2]))
-                            cur = studio.entities[eid].copy()
-
-                        if not act_mat_ref.is_empty():
-                            var mat_disk = studio._resolve_asset_disk_path(act_mat_ref.rel_path)
-                            if studio.flmat_pending_path.byte_length() > 0 and (
-                                studio.flmat_pending_path != mat_disk or studio.flmat_pending_eid != eid
-                            ):
-                                _ = studio.commit_pending_flmat_edit()  # selection moved on mid-edit
-                            var flm_loaded = False
-                            var flm = FlmatAsset()
-                            if studio.flmat_pending_path == mat_disk:
-                                flm = studio.flmat_pending.copy()
-                                flm_loaded = True
-                                studio.flmat_pending_touch_sec = studio.ui_time_sec
-                            else:
-                                try:
-                                    flm = load_flmat_file(mat_disk)
-                                    flm_loaded = True
-                                except:
-                                    pass
-                            if flm_loaded:
-                                var flm_dirty = False
-                                var flm_text_dirty = False
-                                var sh_items = List[String]()
-                                sh_items.append("PBR")
-                                sh_items.append("NPR Cel")
-                                sh_items.append("Stylized VFX")
-                                var sh_idx = max(0, min(2, flm.shading_mode))
-                                if studio.ui_ctx.combo_box("flmat_shading", ".flmat Shading", sh_idx, sh_items, w=mr_card[2], leading_label=True):
-                                    flm.shading_mode = sh_idx
-                                    flm_dirty = True
-
-                                var alb_s = flm.albedo_tex.rel_path
-                                if studio.ui_ctx.text_input("flmat_alb_tex", alb_s, mr_card[2], "albedo_tex (.png/.jpg)"):
-                                    flm.albedo_tex = studio._authored_asset_ref(alb_s, ASSET_KIND_TEXTURE) if alb_s.byte_length() > 0 else AssetRef()
-                                    flm_text_dirty = True
-                                var d_alb = studio.ui_ctx.accept_drag_target("ASSET_ENTRY")
-                                if d_alb[0]:
-                                    var dl = FlintStudioState._ascii_lower(d_alb[2])
-                                    if dl.endswith(".png") or dl.endswith(".jpg") or dl.endswith(".jpeg"):
-                                        flm.albedo_tex = studio._authored_asset_ref(studio._project_rel_for_entry(d_alb[2]), ASSET_KIND_TEXTURE)
-                                        flm_dirty = True
-
-                                var nrm_s = flm.normal_tex.rel_path
-                                if studio.ui_ctx.text_input("flmat_nrm_tex", nrm_s, mr_card[2], "normal_tex (.png/.jpg)"):
-                                    flm.normal_tex = studio._authored_asset_ref(nrm_s, ASSET_KIND_TEXTURE) if nrm_s.byte_length() > 0 else AssetRef()
-                                    flm_text_dirty = True
-                                var d_nrm = studio.ui_ctx.accept_drag_target("ASSET_ENTRY")
-                                if d_nrm[0]:
-                                    var dl = FlintStudioState._ascii_lower(d_nrm[2])
-                                    if dl.endswith(".png") or dl.endswith(".jpg") or dl.endswith(".jpeg"):
-                                        flm.normal_tex = studio._authored_asset_ref(studio._project_rel_for_entry(d_nrm[2]), ASSET_KIND_TEXTURE)
-                                        flm_dirty = True
-
-                                var orm_s = flm.orm_tex.rel_path
-                                if studio.ui_ctx.text_input("flmat_orm_tex", orm_s, mr_card[2], "orm_tex (.png/.jpg)"):
-                                    flm.orm_tex = studio._authored_asset_ref(orm_s, ASSET_KIND_TEXTURE) if orm_s.byte_length() > 0 else AssetRef()
-                                    flm_text_dirty = True
-                                var d_orm = studio.ui_ctx.accept_drag_target("ASSET_ENTRY")
-                                if d_orm[0]:
-                                    var dl = FlintStudioState._ascii_lower(d_orm[2])
-                                    if dl.endswith(".png") or dl.endswith(".jpg") or dl.endswith(".jpeg"):
-                                        flm.orm_tex = studio._authored_asset_ref(studio._project_rel_for_entry(d_orm[2]), ASSET_KIND_TEXTURE)
-                                        flm_dirty = True
-
-                                var emi_s = flm.emissive_tex.rel_path
-                                if studio.ui_ctx.text_input("flmat_emi_tex", emi_s, mr_card[2], "emissive_tex (.png/.jpg)"):
-                                    flm.emissive_tex = studio._authored_asset_ref(emi_s, ASSET_KIND_TEXTURE) if emi_s.byte_length() > 0 else AssetRef()
-                                    flm_text_dirty = True
-                                var d_emi = studio.ui_ctx.accept_drag_target("ASSET_ENTRY")
-                                if d_emi[0]:
-                                    var dl = FlintStudioState._ascii_lower(d_emi[2])
-                                    if dl.endswith(".png") or dl.endswith(".jpg") or dl.endswith(".jpeg"):
-                                        flm.emissive_tex = studio._authored_asset_ref(studio._project_rel_for_entry(d_emi[2]), ASSET_KIND_TEXTURE)
-                                        flm_dirty = True
-
-                                var tex_field_focused = False
-                                var tex_field_ids = List[String]()
-                                tex_field_ids.append("flmat_alb_tex")
-                                tex_field_ids.append("flmat_nrm_tex")
-                                tex_field_ids.append("flmat_orm_tex")
-                                tex_field_ids.append("flmat_emi_tex")
-                                for fi in range(len(tex_field_ids)):
-                                    if studio.ui_ctx.focused_id == studio.ui_ctx.widget_id(tex_field_ids[fi]):
-                                        tex_field_focused = True
-                                if flm_text_dirty or (flm_dirty and studio.flmat_pending_path == mat_disk):
-                                    if studio.flmat_pending_path != mat_disk:
-                                        studio.flmat_pending_stamp = file_stamp(mat_disk)
-                                    studio.flmat_pending = flm.copy()
-                                    studio.flmat_pending_path = mat_disk
-                                    studio.flmat_pending_eid = eid
-                                    studio.flmat_pending_editor_id = studio.editor_id_of(eid)
-                                    studio.flmat_pending_ref = act_mat_ref.rel_path
-                                    studio.flmat_pending_touch_sec = studio.ui_time_sec
-                                if flm_dirty or (studio.flmat_pending_path == mat_disk and not tex_field_focused):
-                                    if studio.flmat_pending_path == mat_disk:
-                                        _ = studio.commit_pending_flmat_edit()
-                                    else:
-                                        _ = save_flmat_file(mat_disk, flm)
-                                        _ = studio._assign_flmat_to_entity(eid, act_mat_ref.rel_path)
-                        _ = studio.ui_ctx.id_stack.pop()
-                        _end_insp_card_body(studio.ui_ctx, mr_card[0], mr_card[1], Float32(6.0))
-                    else:
-                        studio.ui_ctx.box_stack[len(studio.ui_ctx.box_stack) - 1].cursor_y += Float32(4.0)
-
-                if cur.has_animator or cur.has_skeleton:
-                    if studio.ui_ctx.tree_node("insp_animator", "Animation", default_open=True):
-                        _ = studio.ui_ctx.checkbox("insp_vp_anim_prev", "Viewport Idle Preview", studio.viewport_anim_preview)
-                        if cur.has_animator:
-                            var ac_opt = studio.app.world.get_ptr[AnimatorComponent](sel_e)
-                            if ac_opt:
-                                ref ac = ac_opt.value()[unsafe_offset=0]
-                                var a_play = ac.playing
-                                var a_loop = ac.loop
-                                var a_spd = ac.speed
-                                var a_cidx = ac.clip_index
-                                var a_gref = ac.graph_ref.rel_path
-                                var anim_dirty = False
-                                var anim_spd_dirty = False
-
-                                if studio.ui_ctx.checkbox("insp_anim_play", "Playing", a_play):
-                                    anim_dirty = True
-                                if studio.ui_ctx.checkbox("insp_anim_loop", "Loop", a_loop):
-                                    anim_dirty = True
-                                if studio.ui_ctx.slider_float("insp_anim_spd", "Speed", a_spd, Float32(0.0), Float32(3.0), w=insp_w):
-                                    anim_dirty = True
-                                    anim_spd_dirty = True
-
-                                var clip_names = List[String]()
-                                var ac_cache = studio.app.resources.get_ptr[AnimAssetCache]()
-                                if ac_cache and cur.skeleton_model_id != 0:
-                                    var midx = ac_cache.value()[unsafe_offset=0].find_model(cur.skeleton_model_id)
-                                    if midx >= 0:
-                                        ref mdl = ac_cache.value()[unsafe_offset=0].models[midx]
-                                        for ci in range(len(mdl.animations)):
-                                            var cn = mdl.animations[ci].name
-                                            clip_names.append(cn if cn.byte_length() > 0 else ("Clip_" + String(ci)))
-                                if len(clip_names) > 0:
-                                    var sel_c = max(0, min(len(clip_names) - 1, a_cidx if a_cidx >= 0 else 0))
-                                    if studio.ui_ctx.combo_box("insp_anim_clip", "Clip", sel_c, clip_names, w=insp_w):
-                                        a_cidx = sel_c
-                                        anim_dirty = True
-
-                                studio.ui_ctx.label("GraphRef: " + (a_gref if a_gref.byte_length() > 0 else String("(none)")), studio.ui_ctx.theme.text_muted)
-                                var gdrop = studio.ui_ctx.accept_drag_target("ASSET_ENTRY")
-                                if gdrop[0] and FlintStudioState._ascii_lower(gdrop[2]).endswith(".flanim"):
-                                    a_gref = studio._project_rel_for_entry(gdrop[2])
-                                    anim_dirty = True
-
-                                if anim_dirty:
-                                    if anim_spd_dirty and not studio.ui_ctx.mouse_down_l:
-                                        studio.ui_edit_seq += 1
-                                    var anim_ckey = (
-                                        _ui_coalesce_key(studio.ui_edit_seq, "insp_anim_spd")
-                                        if anim_spd_dirty
-                                        else UInt64(0)
-                                    )
-                                    var before_blob = studio._capture_world_blob()
-                                    var ac_m = studio.app.world.get_ptr_mut[AnimatorComponent](sel_e)
-                                    if ac_m:
-                                        ac_m.value()[].playing = a_play
-                                        ac_m.value()[].loop = a_loop
-                                        ac_m.value()[].speed = a_spd
-                                        if a_cidx != ac_m.value()[].clip_index:
-                                            ac_m.value()[].clip_index = a_cidx
-                                            if a_cidx >= 0 and a_cidx < len(clip_names):
-                                                ac_m.value()[].clip_name = clip_names[a_cidx]
-                                            ac_m.value()[].time = Float32(0.0)
-                                            studio.preview_anim_time = Float32(0.0)
-                                        if a_gref != ac_m.value()[].graph_ref.rel_path:
-                                            ac_m.value()[].graph_ref = studio._authored_asset_ref(a_gref, ASSET_KIND_RAW)
-                                            ac_m.value()[].graph_id = 0
-                                            ac_m.value()[].bound = False
-                                    _ = studio.commit_ecs_edit(eid, "Edit Animator", before_blob^, coalesce_key=anim_ckey)
-                        else:
-                            if studio.ui_ctx.button("insp_add_animator", "Add AnimatorComponent", insp_w, 22.0):
-                                var before_blob = studio._capture_world_blob()
-                                _ = studio.app.world.insert[AnimatorComponent](sel_e, AnimatorComponent())
-                                _ = studio.commit_ecs_edit(eid, "Add Animator", before_blob^)
-                        studio.ui_ctx.tree_pop()
-
-                if cur.has_rig or cur.has_skeleton or cur.has_bone_socket:
-                    if studio.ui_ctx.tree_node("insp_rig_skel", "Rig & sockets", default_open=True):
-                        if cur.has_rig or cur.has_skeleton:
-                            var r_txt = cur.rig_ref.rel_path if not cur.rig_ref.is_empty() else String("(none)")
-                            studio.ui_ctx.label(
-                                "Rig: " + r_txt + " (joints=" + String(cur.rig_joint_count if cur.has_rig else cur.skeleton_node_count) + ")",
-                                studio.ui_ctx.theme.text_muted,
-                            )
-                            var rdrop = studio.ui_ctx.accept_drag_target("ASSET_ENTRY")
-                            if rdrop[0] and FlintStudioState._ascii_lower(rdrop[2]).endswith(".flrig"):
-                                _ = studio.activate_asset_entry(rdrop[2], target_entity_id=eid, from_drop=True)
-                        if cur.has_skeleton:
-                            var sk_p = studio.app.world.get_ptr[SkeletonComponent](sel_e)
-                            if sk_p:
-                                var nb = sk_p.value()[].skeleton.node_count
-                                studio.ui_ctx.label("Skeleton Nodes: " + String(nb) + " | ModelID: " + String(sk_p.value()[].model_id))
-                        if cur.has_bone_socket:
-                            var bs_p = studio.app.world.get_ptr[BoneSocketComponent](sel_e)
-                            if bs_p:
-                                ref bs = bs_p.value()[unsafe_offset=0]
-                                var s_name = bs.attachment.name
-                                var s_bnode = bs.attachment.bone_node
-                                var s_lpos = bs.attachment.local_pos
-                                var s_lscl = bs.attachment.local_scale
-                                var s_sk_ent = bs.skeleton_entity
-                                var bs_dirty = False
-                                var bs_pos_dirty = False
-                                var bs_scl_dirty = False
-
-                                var sk_ids = List[Int]()
-                                var sk_labels = List[String]()
-                                var sel_sk_idx = 0
-                                for si in range(len(studio.entities)):
-                                    if studio.entities[si].alive and studio.entities[si].has_skeleton:
-                                        if s_sk_ent.valid() and Int(s_sk_ent.index) == si:
-                                            sel_sk_idx = len(sk_ids)
-                                        sk_ids.append(si)
-                                        sk_labels.append("#" + String(si) + " " + studio.entities[si].name)
-                                if len(sk_labels) > 0:
-                                    if studio.ui_ctx.combo_box("insp_bs_skel", "Target Skel", sel_sk_idx, sk_labels, w=insp_w):
-                                        s_sk_ent = studio.resolve_entity(sk_ids[sel_sk_idx])
-                                        bs_dirty = True
-
-                                var bone_names = List[String]()
-                                if s_sk_ent.valid() and studio.app.world.is_alive(s_sk_ent):
-                                    var tgt_sk = studio.app.world.get_ptr[SkeletonComponent](s_sk_ent)
-                                    var ac_c = studio.app.resources.get_ptr[AnimAssetCache]()
-                                    if tgt_sk and ac_c and tgt_sk.value()[].model_id != 0:
-                                        var mi = ac_c.value()[unsafe_offset=0].find_model(tgt_sk.value()[].model_id)
-                                        if mi >= 0:
-                                            ref mdl = ac_c.value()[unsafe_offset=0].models[mi]
-                                            for bi in range(len(mdl.nodes)):
-                                                var bn = mdl.nodes[bi].name
-                                                bone_names.append(bn if bn.byte_length() > 0 else ("Bone_" + String(bi)))
-                                    if len(bone_names) == 0 and tgt_sk:
-                                        for bi in range(tgt_sk.value()[].skeleton.node_count):
-                                            bone_names.append("Bone_" + String(bi))
-                                if len(bone_names) > 0:
-                                    var sel_b = max(0, min(len(bone_names) - 1, s_bnode if s_bnode >= 0 else 0))
-                                    if studio.ui_ctx.combo_box("insp_bs_bone", "Bone", sel_b, bone_names, w=insp_w):
-                                        s_bnode = sel_b
-                                        bs_dirty = True
-
-                                if studio.ui_ctx.text_input("insp_bs_name", s_name, insp_w, "Socket Name"):
-                                    bs_dirty = True
-                                if studio.ui_ctx.drag_float3("insp_bs_pos", "Socket Pos", s_lpos, speed=0.02, w=insp_w):
-                                    bs_dirty = True
-                                    bs_pos_dirty = True
-                                if studio.ui_ctx.drag_float3("insp_bs_scl", "Socket Scale", s_lscl, speed=0.02, min_val=0.01, max_val=50.0, w=insp_w):
-                                    bs_dirty = True
-                                    bs_scl_dirty = True
-
-                                if bs_dirty:
-                                    if (bs_pos_dirty or bs_scl_dirty) and not studio.ui_ctx.mouse_down_l:
-                                        studio.ui_edit_seq += 1
-                                    var bs_ckey = (
-                                        _ui_coalesce_key(studio.ui_edit_seq, "insp_bs_pos")
-                                        if bs_pos_dirty
-                                        else (_ui_coalesce_key(studio.ui_edit_seq, "insp_bs_scl") if bs_scl_dirty else UInt64(0))
-                                    )
-                                    var before_blob = studio._capture_world_blob()
-                                    var bs_m = studio.app.world.get_ptr_mut[BoneSocketComponent](sel_e)
-                                    if bs_m:
-                                        bs_m.value()[].skeleton_entity = s_sk_ent
-                                        bs_m.value()[].skeleton_slot = -1
-                                        bs_m.value()[].attachment.name = s_name
-                                        bs_m.value()[].attachment.bone_node = s_bnode
-                                        bs_m.value()[].attachment.local_pos = s_lpos
-                                        bs_m.value()[].attachment.local_scale = s_lscl
-                                    _ = studio.commit_ecs_edit(eid, "Edit BoneSocket", before_blob^, coalesce_key=bs_ckey)
-                        else:
-                            if studio.ui_ctx.button("insp_add_bs", "Attach BoneSocketComponent", insp_w, 22.0):
-                                var before_blob = studio._capture_world_blob()
-                                _ = studio.app.world.insert[BoneSocketComponent](sel_e, BoneSocketComponent())
-                                _ = studio.commit_ecs_edit(eid, "Attach BoneSocket", before_blob^)
-                        studio.ui_ctx.tree_pop()
-
-                if cur.has_audio:
-                    if studio.ui_ctx.tree_node("insp_audio", "Audio emitter", default_open=True):
-                        var au_p = studio.app.world.get_ptr[AudioEmitterComponent](sel_e)
-                        if au_p:
-                            ref au = au_p.value()[unsafe_offset=0]
-                            var au_ref_s = au.audio_ref.rel_path if not au.audio_ref.is_empty() else au.asset_path
-                            studio.ui_ctx.label("AudioRef: " + (au_ref_s if au_ref_s.byte_length() > 0 else String("(none)")), studio.ui_ctx.theme.text_muted)
-                            var adrop = studio.ui_ctx.accept_drag_target("ASSET_ENTRY")
-                            if adrop[0]:
-                                var alow = FlintStudioState._ascii_lower(adrop[2])
-                                if alow.endswith(".wav") or alow.endswith(".qoa"):
-                                    _ = studio.activate_asset_entry(adrop[2], target_entity_id=eid, from_drop=True)
-                            var au_vol = au.volume
-                            var au_pch = au.pitch
-                            var au_loop = au.looping
-                            var au_spat = au.spatial
-                            var au_play = au.playing
-                            var au_dirty = False
-                            var au_vol_dirty = False
-                            var au_pch_dirty = False
-                            if studio.ui_ctx.slider_float("insp_au_vol", "Volume", au_vol, Float32(0.0), Float32(2.0), w=insp_w):
-                                au_dirty = True
-                                au_vol_dirty = True
-                            if studio.ui_ctx.slider_float("insp_au_pch", "Pitch", au_pch, Float32(0.1), Float32(3.0), w=insp_w):
-                                au_dirty = True
-                                au_pch_dirty = True
-                            if studio.ui_ctx.checkbox("insp_au_loop", "Loop", au_loop):
-                                au_dirty = True
-                            if studio.ui_ctx.checkbox("insp_au_spat", "Spatial 3D", au_spat):
-                                au_dirty = True
-                            if studio.ui_ctx.checkbox("insp_au_play", "Playing", au_play):
-                                au_dirty = True
-                            if au_dirty:
-                                if (au_vol_dirty or au_pch_dirty) and not studio.ui_ctx.mouse_down_l:
-                                    studio.ui_edit_seq += 1
-                                var au_ckey = (
-                                    _ui_coalesce_key(studio.ui_edit_seq, "insp_au_vol")
-                                    if au_vol_dirty
-                                    else (_ui_coalesce_key(studio.ui_edit_seq, "insp_au_pch") if au_pch_dirty else UInt64(0))
-                                )
-                                var before_blob = studio._capture_world_blob()
-                                var au_m = studio.app.world.get_ptr_mut[AudioEmitterComponent](sel_e)
-                                if au_m:
-                                    au_m.value()[].volume = au_vol
-                                    au_m.value()[].pitch = au_pch
-                                    au_m.value()[].looping = au_loop
-                                    au_m.value()[].spatial = au_spat
-                                    au_m.value()[].playing = au_play
-                                    if au_play and not au_m.value()[].handle.is_valid():
-                                        au_m.value()[].auto_play_pending = True
-                                _ = studio.commit_ecs_edit(eid, "Edit AudioEmitter", before_blob^, coalesce_key=au_ckey)
-                        studio.ui_ctx.tree_pop()
-
-                if cur.has_prefab:
-                    if studio.ui_ctx.tree_node("insp_prefab", "Prefab instance", default_open=True):
-                        var pf_p = studio.app.world.get_ptr[PrefabInstanceComponent](sel_e)
-                        if pf_p:
-                            ref pf = pf_p.value()[unsafe_offset=0]
-                            studio.ui_ctx.label("Prefab: " + pf.prefab_name)
-                            studio.ui_ctx.label("Ref: " + pf.prefab_ref.rel_path, studio.ui_ctx.theme.text_muted)
-                            studio.ui_ctx.label("Slot: " + String(pf.node_slot) + " | Overrides: " + String(len(pf.overrides)), studio.ui_ctx.theme.text_muted)
-                        studio.ui_ctx.tree_pop()
-
-                var insp_panel_info = studio.dock.find_panel("Inspector")
-                if insp_panel_info[0] >= 0:
-                    var insp_drop = studio.ui_ctx.accept_drag_target_rect("ASSET_ENTRY", insp_panel_info[3])
-                    if insp_drop[0]:
-                        var ilow = FlintStudioState._ascii_lower(insp_drop[2])
-                        if (
-                            ilow.endswith(".flrig")
-                            or ilow.endswith(".flmat")
-                            or ilow.endswith(".flanim")
-                            or ilow.endswith(".wav")
-                            or ilow.endswith(".qoa")
-                            or ilow.endswith(".png")
-                            or ilow.endswith(".jpg")
-                            or ilow.endswith(".jpeg")
-                        ):
-                            _ = studio.activate_asset_entry(insp_drop[2], target_entity_id=eid, from_drop=True)
-                        elif ilow.endswith(".glb"):
-                            var rel_glb = studio._project_rel_for_entry(insp_drop[2])
-                            var before_blob = studio._capture_world_blob()
-                            var mr_m = studio.app.world.get_ptr_mut[MeshRendererComponent](sel_e)
-                            if mr_m:
-                                mr_m.value()[].mesh_ref = studio._authored_asset_ref(rel_glb, ASSET_KIND_MESH)
-                                mr_m.value()[].mesh_id = -1
-                            else:
-                                _ = studio.app.world.insert[MeshRendererComponent](
-                                    sel_e,
-                                    MeshRendererComponent(-1, -1, True, True, studio._authored_asset_ref(rel_glb, ASSET_KIND_MESH), AssetRef()),
-                                )
-                            _ = studio.commit_ecs_edit(eid, "Assign MeshRef", before_blob^)
-
-                # M2 Generic Reflection Inspector (Add Component, POD Schemas, Built-ins & UnknownComponents)
-                var ref_wid = studio.ui_ctx.widget_id("insp_reflect_add")
-                if studio.ui_ctx.collapsible_card("insp_reflect_add", "Components", ICON_PLUS, True, field_w)[0]:
-                    var ref_hdr = studio.ui_ctx.last_item_rect
-                    var ref_card = _begin_insp_card_body(studio.ui_ctx, ref_hdr, studio.studio_theme)
-                    studio.ui_ctx.id_stack.append(ref_wid)
-                    var addable_names = List[String]()
-                    var sorted_cidx = studio.registry.sorted_entry_indices()
-                    for si in range(len(sorted_cidx)):
-                        var cidx = sorted_cidx[si]
-                        var cname = studio.registry.entries[cidx].schema_name
-                        if _is_internal_structural_component(cname):
-                            continue
-                        if not studio.registry.has_on_entity(cidx, studio.app.world, sel_e):
-                            addable_names.append(cname)
-                    if len(addable_names) > 0:
-                        studio._insp_add_comp_idx = max(0, min(len(addable_names) - 1, studio._insp_add_comp_idx))
-                        _ = studio.ui_ctx.combo_box("insp_add_comp_combo", "Add", studio._insp_add_comp_idx, addable_names, w=ref_card[2], leading_label=True)
-                        if studio.ui_ctx.button_v2("insp_add_comp_btn", "Add Component", BTN_SECONDARY, ICON_PLUS, ref_card[2], 24.0):
-                            var add_nm = addable_names[studio._insp_add_comp_idx]
-                            if studio.add_component_by_name(eid, add_nm, record_undo=True):
-                                if eid < len(studio.entities):
-                                    cur = studio.entities[eid].copy()
-                                sel_e = studio.resolve_entity(eid)
-                    else:
-                        studio.ui_ctx.label("All registered components attached", studio.ui_ctx.theme.text_muted)
-
-                    # Reflected POD Components (`entry.is_pod == True`)
-                    var sorted_pod = studio.registry.sorted_entry_indices()
-                    for si in range(len(sorted_pod)):
-                        var cidx = sorted_pod[si]
-                        if not studio.registry.entries[cidx].is_pod:
-                            continue
-                        if not studio.registry.has_on_entity(cidx, studio.app.world, sel_e):
-                            continue
-                        var sidx = studio.registry.entries[cidx].pod_schema_idx
-                        if sidx < 0 or sidx >= len(studio.registry.pod_schemas):
-                            continue
-                        var schema = studio.registry.pod_schemas[sidx].copy()
-                        var tid = studio.app.world.find_component_by_hash(schema.component_hash)
-                        if tid < 0:
-                            continue
-                        if studio.ui_ctx.tree_node("insp_pod_" + schema.name, schema.name, default_open=True):
-                            if studio.ui_ctx.button("insp_pod_rem_" + schema.name, "Remove " + schema.name, insp_w, 20.0):
-                                if studio.remove_component_by_name(eid, schema.name, record_undo=True):
-                                    if eid < len(studio.entities):
-                                        cur = studio.entities[eid].copy()
-                                    sel_e = studio.resolve_entity(eid)
-                                studio.ui_ctx.tree_pop()
-                                continue
-                            var ptr = studio.app.world.get_raw_ptr(sel_e, tid)
-                            if ptr == 0 or len(schema.fields) == 0:
-                                studio.ui_ctx.label("POD (" + String(schema.byte_size) + " B)", studio.ui_ctx.theme.text_muted)
-                            else:
-                                for fi in range(len(schema.fields)):
-                                    var f = schema.fields[fi].copy()
-                                    if f.offset < 0 or f.offset + f.size > schema.byte_size:
-                                        continue
-                                    var fid = "insp_pod_" + schema.name + "_" + f.name + "_" + String(fi)
-                                    if f.kind == POD_FIELD_BOOL and f.size >= 1:
-                                        var bv = (_studio_pod_read_u8(ptr, f.offset) != 0) if f.size < 4 else (_studio_pod_read_u32(ptr, f.offset) != 0)
-                                        if studio.ui_ctx.checkbox(fid, f.name, bv):
-                                            var before_blob = studio._capture_world_blob()
-                                            var mptr = studio.app.world.get_raw_ptr_mut(sel_e, tid)
-                                            if mptr != 0:
-                                                if f.size < 4:
-                                                    _studio_pod_write_u8(mptr, f.offset, UInt8(1) if bv else UInt8(0))
-                                                else:
-                                                    _studio_pod_write_u32(mptr, f.offset, UInt32(1) if bv else UInt32(0))
-                                            _ = studio.commit_ecs_edit(eid, "Edit " + schema.name + "." + f.name, before_blob^)
-                                            ptr = studio.app.world.get_raw_ptr(sel_e, tid)
-                                    elif f.kind == POD_FIELD_INT and (f.size == 4 or f.size == 8):
-                                        var iv = Int64(_studio_pod_read_i32(ptr, f.offset)) if f.size == 4 else _studio_pod_read_i64(ptr, f.offset)
-                                        var int_changed = False
-                                        var next_iv = iv
-                                        studio.ui_ctx.label(f.name, studio.ui_ctx.theme.text_muted)
-                                        studio.ui_ctx.begin_box(fid + "_row", FlexStyle.row(gap=4.0, pad=0.0))
-                                        var txt_id = fid + "_txt"
-                                        var txt_wid = studio.ui_ctx.widget_id(txt_id)
-                                        if studio._int_edit_wid == txt_wid and (studio.ui_ctx.focused_id != txt_wid or studio._int_edit_entity_id != eid):
-                                            studio._int_edit_wid = UInt64(0)
-                                            studio._int_edit_entity_id = -1
-                                            studio._int_edit_buf = ""
-                                        var int_s = (
-                                            studio._int_edit_buf
-                                            if (studio._int_edit_wid == txt_wid and studio._int_edit_entity_id == eid and studio.ui_ctx.focused_id == txt_wid)
-                                            else String(iv)
-                                        )
-                                        if studio.ui_ctx.button(fid + "_dec", "-", 24.0, 22.0):
-                                            next_iv = iv - Int64(1)
-                                            int_changed = True
-                                            studio._int_edit_wid = UInt64(0)
-                                            studio._int_edit_entity_id = -1
-                                            studio._int_edit_buf = ""
-                                        var txt_w = max(Float32(64.0), insp_w - Float32(60.0))
-                                        if studio.ui_ctx.text_input(txt_id, int_s, txt_w, f.name):
-                                            var parsed_i = _parse_signed_int64(int_s)
-                                            if parsed_i[0]:
-                                                next_iv = parsed_i[1]
-                                                int_changed = True
-                                                studio._int_edit_wid = txt_wid
-                                                studio._int_edit_entity_id = eid
-                                                studio._int_edit_buf = int_s
-                                            else:
-                                                var trimmed = String(int_s.strip())
-                                                if trimmed == "" or trimmed == "-" or trimmed == "+":
-                                                    studio._int_edit_wid = txt_wid
-                                                    studio._int_edit_entity_id = eid
-                                                    studio._int_edit_buf = int_s
-                                        if studio.ui_ctx.button(fid + "_inc", "+", 24.0, 22.0):
-                                            next_iv = iv + Int64(1)
-                                            int_changed = True
-                                            studio._int_edit_wid = UInt64(0)
-                                            studio._int_edit_entity_id = -1
-                                            studio._int_edit_buf = ""
-                                        studio.ui_ctx.end_box()
-                                        if int_changed:
-                                            if f.max_val > f.min_val:
-                                                next_iv = max(Int64(f.min_val), min(Int64(f.max_val), next_iv))
-                                            if f.size == 4:
-                                                next_iv = max(Int64(-2147483648), min(Int64(2147483647), next_iv))
-                                            var before_blob = studio._capture_world_blob()
-                                            var mptr = studio.app.world.get_raw_ptr_mut(sel_e, tid)
-                                            if mptr != 0:
-                                                if f.size == 4:
-                                                    _studio_pod_write_i32(mptr, f.offset, Int32(next_iv))
-                                                else:
-                                                    _studio_pod_write_i64(mptr, f.offset, next_iv)
-                                            _ = studio.commit_ecs_edit(eid, "Edit " + schema.name + "." + f.name, before_blob^)
-                                            ptr = studio.app.world.get_raw_ptr(sel_e, tid)
-                                    elif f.kind == POD_FIELD_F32 and f.size >= 4:
-                                        var fv = _studio_pod_read_f32(ptr, f.offset)
-                                        var lo_f = f.min_val if f.max_val > f.min_val else Float32(-1.0e6)
-                                        var hi_f = f.max_val if f.max_val > f.min_val else Float32(1.0e6)
-                                        var sp_f = f.step if f.step > Float32(0.0) else Float32(0.05)
-                                        if studio.ui_ctx.drag_float(fid, f.name, fv, speed=sp_f, min_val=lo_f, max_val=hi_f, w=insp_w):
-                                            studio.begin_edit_interaction()
-                                            var before_blob = studio._capture_world_blob()
-                                            var mptr = studio.app.world.get_raw_ptr_mut(sel_e, tid)
-                                            if mptr != 0:
-                                                _studio_pod_write_f32(mptr, f.offset, fv)
-                                            _ = studio.commit_ecs_edit(eid, "Edit " + schema.name + "." + f.name, before_blob^, coalesce_key=_ui_coalesce_key(studio.ui_edit_seq, fid))
-                                            ptr = studio.app.world.get_raw_ptr(sel_e, tid)
-                                    elif f.kind == POD_FIELD_VEC3 and f.size >= 12:
-                                        var vv = Vec3(
-                                            _studio_pod_read_f32(ptr, f.offset),
-                                            _studio_pod_read_f32(ptr, f.offset + 4),
-                                            _studio_pod_read_f32(ptr, f.offset + 8),
-                                        )
-                                        var lo_v = f.min_val if f.max_val > f.min_val else Float32(-1.0e6)
-                                        var hi_v = f.max_val if f.max_val > f.min_val else Float32(1.0e6)
-                                        var sp_v = f.step if f.step > Float32(0.0) else Float32(0.05)
-                                        if studio.ui_ctx.drag_float3(fid, f.name, vv, speed=sp_v, min_val=lo_v, max_val=hi_v, w=insp_w):
-                                            studio.begin_edit_interaction()
-                                            var before_blob = studio._capture_world_blob()
-                                            var mptr = studio.app.world.get_raw_ptr_mut(sel_e, tid)
-                                            if mptr != 0:
-                                                _studio_pod_write_f32(mptr, f.offset, vv.x)
-                                                _studio_pod_write_f32(mptr, f.offset + 4, vv.y)
-                                                _studio_pod_write_f32(mptr, f.offset + 8, vv.z)
-                                            _ = studio.commit_ecs_edit(eid, "Edit " + schema.name + "." + f.name, before_blob^, coalesce_key=_ui_coalesce_key(studio.ui_edit_seq, fid))
-                                            ptr = studio.app.world.get_raw_ptr(sel_e, tid)
-                                    elif f.kind == POD_FIELD_COLOR_RGB and f.size >= 12:
-                                        var cv = Vec3(
-                                            _studio_pod_read_f32(ptr, f.offset),
-                                            _studio_pod_read_f32(ptr, f.offset + 4),
-                                            _studio_pod_read_f32(ptr, f.offset + 8),
-                                        )
-                                        var lo_c = f.min_val if f.max_val > f.min_val else Float32(0.0)
-                                        var hi_c = f.max_val if f.max_val > f.min_val else Float32(1.0)
-                                        if studio.ui_ctx.color_edit3(fid, f.name, cv, min_val=lo_c, max_val=hi_c, w=insp_w):
-                                            studio.begin_edit_interaction()
-                                            var before_blob = studio._capture_world_blob()
-                                            var mptr = studio.app.world.get_raw_ptr_mut(sel_e, tid)
-                                            if mptr != 0:
-                                                _studio_pod_write_f32(mptr, f.offset, cv.x)
-                                                _studio_pod_write_f32(mptr, f.offset + 4, cv.y)
-                                                _studio_pod_write_f32(mptr, f.offset + 8, cv.z)
-                                            _ = studio.commit_ecs_edit(eid, "Edit " + schema.name + "." + f.name, before_blob^, coalesce_key=_ui_coalesce_key(studio.ui_edit_seq, fid))
-                                            ptr = studio.app.world.get_raw_ptr(sel_e, tid)
-                                    elif f.kind == POD_FIELD_QUAT and f.size >= 16:
-                                        var qv = Quat(
-                                            _studio_pod_read_f32(ptr, f.offset),
-                                            _studio_pod_read_f32(ptr, f.offset + 4),
-                                            _studio_pod_read_f32(ptr, f.offset + 8),
-                                            _studio_pod_read_f32(ptr, f.offset + 12),
-                                        )
-                                        var edeg = _quat_to_euler_deg(qv)
-                                        if studio.ui_ctx.drag_float3(fid, f.name, edeg, speed=0.5, min_val=-360.0, max_val=360.0, w=insp_w):
-                                            studio.begin_edit_interaction()
-                                            var nq = _euler_deg_to_quat(edeg)
-                                            var before_blob = studio._capture_world_blob()
-                                            var mptr = studio.app.world.get_raw_ptr_mut(sel_e, tid)
-                                            if mptr != 0:
-                                                _studio_pod_write_f32(mptr, f.offset, nq.x)
-                                                _studio_pod_write_f32(mptr, f.offset + 4, nq.y)
-                                                _studio_pod_write_f32(mptr, f.offset + 8, nq.z)
-                                                _studio_pod_write_f32(mptr, f.offset + 12, nq.w)
-                                            _ = studio.commit_ecs_edit(eid, "Edit " + schema.name + "." + f.name, before_blob^, coalesce_key=_ui_coalesce_key(studio.ui_edit_seq, fid))
-                                            ptr = studio.app.world.get_raw_ptr(sel_e, tid)
-                                    elif f.kind == POD_FIELD_STRING:
-                                        studio.ui_ctx.label(f.name + ": (string)", studio.ui_ctx.theme.text_muted)
-                            studio.ui_ctx.tree_pop()
-
-                    # Reflected Built-in & AI Components
-                    var sorted_bi = studio.registry.sorted_entry_indices()
-                    for si in range(len(sorted_bi)):
-                        var cidx = sorted_bi[si]
-                        if studio.registry.entries[cidx].is_pod:
-                            continue
-                        var cname = studio.registry.entries[cidx].schema_name
-                        if _is_internal_structural_component(cname):
-                            continue
-                        if not studio.registry.has_on_entity(cidx, studio.app.world, sel_e):
-                            continue
-                        var is_refl_open = (
-                            cname == "BehaviorTreeComponent"
-                            or cname == "PointLightComponent"
-                            or cname == "SpotLightComponent"
-                            or cname == "CameraComponent"
-                            or cname == "EnvironmentComponent"
-                        )
-                        if studio.ui_ctx.tree_node("insp_comp_" + cname, cname, default_open=is_refl_open):
-                            if cname != "LocalTransform":
-                                if studio.ui_ctx.button("insp_comp_rem_" + cname, "Remove " + cname, insp_w, 20.0):
-                                    if studio.remove_component_by_name(eid, cname, record_undo=True):
-                                        if eid < len(studio.entities):
-                                            cur = studio.entities[eid].copy()
-                                        sel_e = studio.resolve_entity(eid)
-                                    studio.ui_ctx.tree_pop()
-                                    continue
-
-                            if cname == "BehaviorTreeComponent":
-                                var bt_p = studio.app.world.get_ptr[BehaviorTreeComponent](sel_e)
-                                if bt_p:
-                                    ref bt = bt_p.value()[unsafe_offset=0]
-                                    var bt_en = bt.enabled
-                                    var bt_iv = bt.tick_interval_sec
-                                    var bt_ref_s = bt.tree_ref.rel_path
-                                    var bt_bb_vals = List[Float32](capacity=len(bt.blackboard.floats))
-                                    var bt_bb_names = List[String](capacity=len(bt.blackboard.names))
-                                    for bbi in range(len(bt.blackboard.names)):
-                                        bt_bb_names.append(bt.blackboard.names[bbi])
-                                        bt_bb_vals.append(bt.blackboard.floats[bbi] if bbi < len(bt.blackboard.floats) else Float32(0.0))
-                                    var bt_nodes_n = len(bt.tree.nodes)
-                                    var bt_scorers_n = len(bt.tree.utility_scorers)
-                                    var bt_dirty = False
-                                    var bt_tree_loaded = False
-                                    var bt_new_tree = bt.tree.copy()
-
-                                    studio.ui_ctx.label(
-                                        "Nodes: " + String(bt_nodes_n) + " | BB: " + String(len(bt_bb_names)) + " | Scorers: " + String(bt_scorers_n),
-                                        studio.ui_ctx.theme.text_muted,
-                                    )
-                                    if studio.ui_ctx.checkbox("insp_bt_en", "Enabled", bt_en):
-                                        bt_dirty = True
-                                    if studio.ui_ctx.drag_float("insp_bt_iv", "Tick Interval s", bt_iv, speed=0.01, min_val=0.0, max_val=60.0, w=insp_w):
-                                        bt_dirty = True
-                                    if studio.ui_ctx.text_input("insp_bt_ref", bt_ref_s, insp_w, "BehaviorTree JSON path"):
-                                        bt_dirty = True
-                                    var bt_drop = studio.ui_ctx.accept_drag_target("ASSET_ENTRY")
-                                    if bt_drop[0] and FlintStudioState._ascii_lower(bt_drop[2]).endswith(".json"):
-                                        var rel_bt = studio._project_rel_for_entry(bt_drop[2])
-                                        var disk_bt = studio._resolve_asset_disk_path(rel_bt)
-                                        var raw_bt = read_bytes(disk_bt)
-                                        if len(raw_bt) > 0 and bt_new_tree.load_json(String(unsafe_from_utf8=raw_bt)):
-                                            bt_ref_s = rel_bt
-                                            bt_tree_loaded = True
-                                            bt_dirty = True
-                                    var bb_dirty_idx = -1
-                                    for bbi in range(len(bt_bb_names)):
-                                        var bv = bt_bb_vals[bbi]
-                                        if studio.ui_ctx.drag_float("insp_bt_bb_" + String(bbi), bt_bb_names[bbi], bv, speed=0.05, w=insp_w):
-                                            bt_bb_vals[bbi] = bv
-                                            bb_dirty_idx = bbi
-                                            bt_dirty = True
-                                    if bt_dirty:
-                                        studio.begin_edit_interaction()
-                                        var before_blob = studio._capture_world_blob()
-                                        var bt_m = studio.app.world.get_ptr_mut[BehaviorTreeComponent](sel_e)
-                                        if bt_m:
-                                            bt_m.value()[].enabled = bt_en
-                                            bt_m.value()[].tick_interval_sec = bt_iv
-                                            bt_m.value()[].tree_ref = studio._authored_asset_ref(bt_ref_s, ASSET_KIND_RAW) if bt_ref_s.byte_length() > 0 else AssetRef()
-                                            if bt_tree_loaded:
-                                                bt_m.value()[].tree = bt_new_tree.copy()
-                                                bt_m.value()[].state = BtExecutionState()
-                                            if bb_dirty_idx >= 0 and bb_dirty_idx < len(bt_m.value()[].blackboard.floats):
-                                                bt_m.value()[].blackboard.floats[bb_dirty_idx] = bt_bb_vals[bb_dirty_idx]
-                                        _ = studio.commit_ecs_edit(eid, "Edit BehaviorTree", before_blob^, coalesce_key=_ui_coalesce_key(studio.ui_edit_seq, "insp_comp_BehaviorTree"))
-                            elif cname == "PointLightComponent":
-                                var pl_p = studio.app.world.get_ptr[PointLightComponent](sel_e)
-                                if pl_p:
-                                    ref pl = pl_p.value()[unsafe_offset=0]
-                                    var pl_rad = pl.radiance
-                                    var pl_rng = pl.radius
-                                    var pl_en = pl.enabled
-                                    var pl_dirty = False
-                                    if studio.ui_ctx.checkbox("insp_pl_en", "Enabled", pl_en):
-                                        pl_dirty = True
-                                    if studio.ui_ctx.drag_float3("insp_pl_rad", "Radiance", pl_rad, speed=0.1, min_val=0.0, max_val=500.0, w=insp_w):
-                                        pl_dirty = True
-                                    if studio.ui_ctx.drag_float("insp_pl_rng", "Radius", pl_rng, speed=0.1, min_val=0.1, max_val=500.0, w=insp_w):
-                                        pl_dirty = True
-                                    if pl_dirty:
-                                        studio.begin_edit_interaction()
-                                        var before_blob = studio._capture_world_blob()
-                                        var pl_m = studio.app.world.get_ptr_mut[PointLightComponent](sel_e)
-                                        if pl_m:
-                                            pl_m.value()[unsafe_offset=0].enabled = pl_en
-                                            pl_m.value()[unsafe_offset=0].radiance = pl_rad
-                                            pl_m.value()[unsafe_offset=0].radius = pl_rng
-                                        _ = studio.commit_ecs_edit(eid, "Edit PointLight", before_blob^, coalesce_key=_ui_coalesce_key(studio.ui_edit_seq, "insp_comp_PointLight"))
-                            elif cname == "SpotLightComponent":
-                                var sl_p = studio.app.world.get_ptr[SpotLightComponent](sel_e)
-                                if sl_p:
-                                    ref sl = sl_p.value()[unsafe_offset=0]
-                                    var sl_rad = sl.radiance
-                                    var sl_rng = sl.range
-                                    var sl_in = sl.inner_deg
-                                    var sl_out = sl.outer_deg
-                                    var sl_dir = sl.direction
-                                    var sl_en = sl.enabled
-                                    var sl_dirty = False
-                                    if studio.ui_ctx.checkbox("insp_sl_en", "Enabled", sl_en):
-                                        sl_dirty = True
-                                    if studio.ui_ctx.drag_float3("insp_sl_rad", "Radiance", sl_rad, speed=0.1, min_val=0.0, max_val=500.0, w=insp_w):
-                                        sl_dirty = True
-                                    if studio.ui_ctx.drag_float("insp_sl_rng", "Range", sl_rng, speed=0.1, min_val=0.1, max_val=500.0, w=insp_w):
-                                        sl_dirty = True
-                                    if studio.ui_ctx.drag_float("insp_sl_in", "Inner Deg", sl_in, speed=0.25, min_val=1.0, max_val=89.0, w=insp_w):
-                                        sl_dirty = True
-                                    if studio.ui_ctx.drag_float("insp_sl_out", "Outer Deg", sl_out, speed=0.25, min_val=1.0, max_val=89.0, w=insp_w):
-                                        sl_dirty = True
-                                    if studio.ui_ctx.drag_float3("insp_sl_dir", "Direction", sl_dir, speed=0.02, min_val=-1.0, max_val=1.0, w=insp_w):
-                                        sl_dirty = True
-                                    if sl_dirty:
-                                        studio.begin_edit_interaction()
-                                        var before_blob = studio._capture_world_blob()
-                                        var sl_m = studio.app.world.get_ptr_mut[SpotLightComponent](sel_e)
-                                        if sl_m:
-                                            sl_m.value()[unsafe_offset=0].enabled = sl_en
-                                            sl_m.value()[unsafe_offset=0].radiance = sl_rad
-                                            sl_m.value()[unsafe_offset=0].range = sl_rng
-                                            sl_m.value()[unsafe_offset=0].inner_deg = sl_in
-                                            sl_m.value()[unsafe_offset=0].outer_deg = max(sl_in, sl_out)
-                                            sl_m.value()[unsafe_offset=0].direction = sl_dir
-                                        _ = studio.commit_ecs_edit(eid, "Edit SpotLight", before_blob^, coalesce_key=_ui_coalesce_key(studio.ui_edit_seq, "insp_comp_SpotLight"))
-                            elif cname == "CameraComponent":
-                                var cm_p = studio.app.world.get_ptr[CameraComponent](sel_e)
-                                if cm_p:
-                                    ref cm = cm_p.value()[unsafe_offset=0]
-                                    var cm_act = cm.active
-                                    var cm_fov = cm.fov_y_deg
-                                    var cm_near = cm.near_z
-                                    var cm_far = cm.far_z
-                                    var cm_exp = cm.exposure
-                                    var cm_dirty = False
-                                    if studio.ui_ctx.checkbox("insp_cm_act", "Active", cm_act):
-                                        cm_dirty = True
-                                    if studio.ui_ctx.drag_float("insp_cm_fov", "FOV Deg", cm_fov, speed=0.25, min_val=15.0, max_val=140.0, w=insp_w):
-                                        cm_dirty = True
-                                    if studio.ui_ctx.drag_float("insp_cm_near", "Near Z", cm_near, speed=0.01, min_val=0.01, max_val=100.0, w=insp_w):
-                                        cm_dirty = True
-                                    if studio.ui_ctx.drag_float("insp_cm_far", "Far Z", cm_far, speed=1.0, min_val=1.0, max_val=10000.0, w=insp_w):
-                                        cm_dirty = True
-                                    if studio.ui_ctx.drag_float("insp_cm_exp", "Exposure", cm_exp, speed=0.02, min_val=0.05, max_val=20.0, w=insp_w):
-                                        cm_dirty = True
-                                    if cm_dirty:
-                                        studio.begin_edit_interaction()
-                                        var before_blob = studio._capture_world_blob()
-                                        var cm_m = studio.app.world.get_ptr_mut[CameraComponent](sel_e)
-                                        if cm_m:
-                                            cm_m.value()[unsafe_offset=0].active = cm_act
-                                            cm_m.value()[unsafe_offset=0].fov_y_deg = cm_fov
-                                            cm_m.value()[unsafe_offset=0].near_z = cm_near
-                                            cm_m.value()[unsafe_offset=0].far_z = max(cm_near + Float32(0.1), cm_far)
-                                            cm_m.value()[unsafe_offset=0].exposure = cm_exp
-                                        _ = studio.commit_ecs_edit(eid, "Edit Camera", before_blob^, coalesce_key=_ui_coalesce_key(studio.ui_edit_seq, "insp_comp_Camera"))
-                            elif cname == "EnvironmentComponent":
-                                var ev_p = studio.app.world.get_ptr[EnvironmentComponent](sel_e)
-                                if ev_p:
-                                    ref ev = ev_p.value()[unsafe_offset=0]
-                                    var ev_en = ev.enabled
-                                    var ev_dir = ev.sun_dir
-                                    var ev_rad = ev.sun_radiance
-                                    var ev_exp = ev.exposure
-                                    var ev_ibl = ev.ibl_intensity
-                                    var ev_turb = ev.turbidity
-                                    var ev_dirty = False
-                                    if studio.ui_ctx.checkbox("insp_env_en", "Enabled", ev_en):
-                                        ev_dirty = True
-                                    if studio.ui_ctx.drag_float3("insp_env_dir", "Sun Dir", ev_dir, speed=0.02, min_val=-1.0, max_val=1.0, w=insp_w):
-                                        ev_dirty = True
-                                    if studio.ui_ctx.drag_float3("insp_env_rad", "Sun Rad", ev_rad, speed=0.1, min_val=0.0, max_val=100.0, w=insp_w):
-                                        ev_dirty = True
-                                    if studio.ui_ctx.drag_float("insp_env_exp", "Exposure", ev_exp, speed=0.02, min_val=0.05, max_val=20.0, w=insp_w):
-                                        ev_dirty = True
-                                    if studio.ui_ctx.drag_float("insp_env_ibl", "IBL", ev_ibl, speed=0.02, min_val=0.0, max_val=20.0, w=insp_w):
-                                        ev_dirty = True
-                                    if studio.ui_ctx.drag_float("insp_env_turb", "Turbidity", ev_turb, speed=0.05, min_val=1.0, max_val=20.0, w=insp_w):
-                                        ev_dirty = True
-                                    if ev_dirty:
-                                        studio.begin_edit_interaction()
-                                        var before_blob = studio._capture_world_blob()
-                                        var ev_m = studio.app.world.get_ptr_mut[EnvironmentComponent](sel_e)
-                                        if ev_m:
-                                            ev_m.value()[unsafe_offset=0].enabled = ev_en
-                                            ev_m.value()[unsafe_offset=0].sun_dir = ev_dir
-                                            ev_m.value()[unsafe_offset=0].sun_radiance = ev_rad
-                                            ev_m.value()[unsafe_offset=0].exposure = ev_exp
-                                            ev_m.value()[unsafe_offset=0].ibl_intensity = ev_ibl
-                                            ev_m.value()[unsafe_offset=0].turbidity = ev_turb
-                                        _ = studio.commit_ecs_edit(eid, "Edit Environment", before_blob^, coalesce_key=_ui_coalesce_key(studio.ui_edit_seq, "insp_comp_Environment"))
-                            else:
-                                var comp_json = String()
-                                _ = studio.registry.write_entity_json(cidx, studio.app.world, sel_e, comp_json)
-                                var summary = comp_json
-                                if summary.byte_length() > 80:
-                                    summary = String(summary[byte=0:77]) + "..."
-                                studio.ui_ctx.label(summary, studio.ui_ctx.theme.text_muted)
-                            studio.ui_ctx.tree_pop()
-
-                    var unk_p = studio.app.world.get_ptr[UnknownComponentsComponent](sel_e)
-                    if unk_p and (
-                        len(unk_p.value()[unsafe_offset=0].json_names) > 0
-                        or len(unk_p.value()[unsafe_offset=0].bin_fourccs) > 0
-                    ):
-                        ref unk = unk_p.value()[unsafe_offset=0]
-                        if studio.ui_ctx.tree_node("insp_unk", "Unrecognized components", default_open=True):
-                            studio.ui_ctx.label(
-                                "Preserved: " + String(len(unk.json_names)) + " JSON, " + String(len(unk.bin_fourccs)) + " Bin",
-                                studio.ui_ctx.theme.text_muted,
-                            )
-                            for ui_i in range(len(unk.json_names)):
-                                studio.ui_ctx.label("JSON: " + unk.json_names[ui_i], studio.ui_ctx.theme.text_muted)
-                            for bi_i in range(len(unk.bin_fourccs)):
-                                var blen = len(unk.bin_payloads[bi_i]) if bi_i < len(unk.bin_payloads) else 0
-                                studio.ui_ctx.label(
-                                    "Bin FourCC " + String(unk.bin_fourccs[bi_i]) + " (" + String(blen) + " B)",
-                                    studio.ui_ctx.theme.text_muted,
-                                )
-                            studio.ui_ctx.tree_pop()
-
-                    _ = studio.ui_ctx.id_stack.pop()
-                    _end_insp_card_body(studio.ui_ctx, ref_card[0], ref_card[1], Float32(6.0))
-                else:
-                    studio.ui_ctx.box_stack[len(studio.ui_ctx.box_stack) - 1].cursor_y += Float32(4.0)
-
-            studio.ui_ctx.begin_box("ent_actions_row", FlexStyle.row(gap=6.0, pad=0.0))
-            var act_w = max(Float32(64.0), (field_w - Float32(6.0)) * Float32(0.5))
-            if studio.ui_ctx.button_v2("btn_dup_ent", "Duplicate", BTN_SECONDARY, -1, act_w, 24.0):
-                _ = studio.duplicate_entity(eid, record_undo=True)
-            if studio.ui_ctx.button_v2("btn_del_ent", "Delete", BTN_DANGER, -1, act_w, 24.0):
-                _ = studio.despawn_entity(eid, record_undo=True)
-            studio.ui_ctx.end_box()
-        else:
-            var emp_top_i = len(studio.ui_ctx.box_stack) - 1
-            var emp_x = studio.ui_ctx.box_stack[emp_top_i].cursor_x
-            var emp_y = studio.ui_ctx.box_stack[emp_top_i].cursor_y + Float32(8.0)
-            var emp_h = Float32(142.0)
-            studio.ui_ctx.draw_list.add_card_surface(
-                emp_x, emp_y, field_w, emp_h,
-                studio.studio_theme.l2_card, studio.studio_theme.border_subtle,
-                RADIUS_MD, Float32(1.0), True, False,
-            )
-            var badge_sz = Float32(34.0)
-            var bx = emp_x + (field_w - badge_sz) * Float32(0.5)
-            var by = emp_y + Float32(16.0)
-            studio.ui_ctx.draw_list.add_rect_styled(
-                bx, by, badge_sz, badge_sz,
-                studio.studio_theme.accent_soft,
-                rgba8_with_alpha(studio.studio_theme.accent_primary, 100),
-                RADIUS_MD, Float32(1.0), Float32(1.0), UI_FLAG_BORDER | UI_FLAG_TOP_BEVEL,
-            )
-            draw_studio_icon(studio.ui_ctx.draw_list, ICON_CUBE, bx + Float32(8.0), by + Float32(8.0), Float32(18.0), studio.studio_theme.accent_primary, Float32(1.5))
-            studio.ui_ctx.draw_text_in_rect(
-                RectF(emp_x + Float32(8.0), by + badge_sz + Float32(8.0), max(Float32(20.0), field_w - Float32(16.0)), Float32(18.0)),
-                "No Entity Selected", studio.studio_theme.font_title, studio.studio_theme.text_primary, UI_ALIGN_CENTER, UI_FONT_BOLD, truncate=True,
-            )
-            studio.ui_ctx.draw_text_in_rect(
-                RectF(emp_x + Float32(8.0), by + badge_sz + Float32(26.0), max(Float32(20.0), field_w - Float32(16.0)), Float32(16.0)),
-                "Pick in Viewport or press Ctrl+K", studio.studio_theme.font_caption, studio.studio_theme.text_muted, UI_ALIGN_CENTER, UI_FONT_REGULAR, truncate=True,
-            )
-            var cta_w = min(Float32(142.0), max(Float32(72.0), field_w - Float32(28.0)))
-            studio.ui_ctx.box_stack[emp_top_i].cursor_x = emp_x + (field_w - cta_w) * Float32(0.5)
-            studio.ui_ctx.box_stack[emp_top_i].cursor_y = emp_y + emp_h - Float32(36.0)
-            if studio.ui_ctx.button_v2("insp_create_entity", "Create entity", BTN_PRIMARY, ICON_PLUS, cta_w, 26.0):
-                studio.open_command_palette(PALETTE_SPAWN)
-            studio.ui_ctx.box_stack[emp_top_i].cursor_x = emp_x
-            studio.ui_ctx.box_stack[emp_top_i].cursor_y = emp_y + emp_h + Float32(8.0)
-        studio.ui_ctx.end_scroll_view()
-        studio.ui_ctx.end_dock_panel()
-
-    if studio.ui_ctx.begin_dock_panel(studio.dock, "Agents"):
-        var ag_info = studio.dock.find_panel("Agents")
-        var ag_r = ag_info[3]
-        var ag_acts = studio.agent_panel.render_and_update(
-            studio.ui_ctx.draw_list,
-            studio.agent_bus,
-            studio.studio_theme,
-            font_slot,
-            studio.ui_ctx.font,
-            ag_r.x,
-            ag_r.y,
-            ag_r.w,
-            ag_r.h,
-            scaled_input,
-            dt,
-            studio.ui_time_sec,
-            bold_font_slot=studio.ui_ctx.font_bold_slot,
-            bold_font=studio.ui_ctx.font_bold,
-            mono_font_slot=studio.ui_ctx.font_mono_slot,
-            mono_font=studio.ui_ctx.font_mono,
-            queued_prompts=studio.agent_runtime.followup_texts,
-        )
-        if studio.agent_panel.hovered_entity_id >= 0 and studio.is_alive_id(studio.agent_panel.hovered_entity_id):
-            var hid = studio.agent_panel.hovered_entity_id
-            studio.agent_bus.set_hovered_entity(
-                hid,
-                studio.entities[hid].translation,
-                studio.entities[hid].collider_half_extents,
-            )
-        else:
-            studio.agent_bus.clear_hovered_entity()
-        for ai in range(len(ag_acts)):
-            studio.apply_agent_panel_action(ag_acts[ai])
-        studio.ui_ctx.end_dock_panel()
-
-    if studio.ui_ctx.begin_dock_panel(studio.dock, PANEL_MOCAP):
-        studio.ensure_mocap_initialized()
-        var mc_info = studio.dock.find_panel(PANEL_MOCAP)
-        var mc_res = draw_mocap_panel(
-            studio.ui_ctx,
-            studio.mocap,
-            mc_info[3],
-            studio.studio_theme,
-        )
-        if mc_res.run_capture_clicked:
-            studio._trigger_mocap_capture()
-        if mc_res.load_demo_clicked:
-            studio.mocap.load_demo_take()
-            studio.push_toast("Loaded 90f SOMA-77 RGBMocap demo take", 0, 2.5)
-        if mc_res.apply_to_scene_clicked:
-            _ = studio._apply_mocap_to_selected_entity()
-        if mc_res.export_bvh_clicked:
-            _ = studio._export_mocap_take(False)
-        if mc_res.export_glb_clicked:
-            _ = studio._export_mocap_take(True)
-        studio.ui_ctx.end_dock_panel()
-
-    _ = studio.poll_code_build()
-    _ = studio.code_drawer.poll_disk_changes()
-    if studio.ui_ctx.begin_dock_panel(studio.dock, "CodeDrawer"):
-        var cd_info = studio.dock.find_panel("CodeDrawer")
-        var cd_r = cd_info[3]
-        var cd_act = studio.code_drawer.draw_and_handle(
-            studio.ui_ctx.draw_list,
-            font_slot,
-            studio.ui_ctx.font,
-            studio.studio_theme,
-            cd_r.x,
-            cd_r.y,
-            cd_r.w,
-            cd_r.h,
-            scaled_input,
-            studio.ui_time_sec,
-            mono_font_slot=studio.ui_ctx.font_mono_slot,
-            mono_font=studio.ui_ctx.font_mono,
-        )
-        if cd_act.kind == CODE_ACT_CLOSE_TAB:
-            studio.code_drawer.close_tab(cd_act.tab_index)
-        elif cd_act.kind == CODE_ACT_BUILD_HOT_RELOAD:
-            _ = studio.execute_palette_command(PAL_CMD_BUILD_HOT_RELOAD)
-        elif cd_act.kind == CODE_ACT_OPEN_EXTERNAL_IDE:
-            studio.source_editor.requested = True
-        elif cd_act.kind == CODE_ACT_ACCEPT_ALL_DIFF or cd_act.kind == CODE_ACT_REJECT_ALL_DIFF:
-            var acc = cd_act.kind == CODE_ACT_ACCEPT_ALL_DIFF
-            for pi in range(len(studio.agent_bus.pending_approvals)):
-                if studio.agent_bus.pending_approvals[pi].file_path == cd_act.path:
-                    var a = AgentPanelAction(PANEL_ACT_APPROVE if acc else PANEL_ACT_REJECT)
-                    a.approval_id = studio.agent_bus.pending_approvals[pi].approval_id
-                    studio.apply_agent_panel_action(a)
-                    break
-            studio.push_toast(
-                ("Accepted diff: " if acc else "Rejected diff: ") + cd_act.path,
-                0,
-                2.2,
-            )
-        elif cd_act.kind == CODE_ACT_ACCEPT_HUNK or cd_act.kind == CODE_ACT_REJECT_HUNK:
-            # The drawer already recorded the hunk decision. Once no hunk is pending, the proposal is
-            # settled: write exactly the accepted hunks (`materialized_text`) through the approval, or
-            # reject it when every hunk was rejected.
-            var hti = studio.code_drawer.find_tab(cd_act.path)
-            if hti >= 0 and studio.code_drawer.tabs[hti].diff_doc.pending_count() == 0:
-                var merged = studio.code_drawer.tabs[hti].diff_doc.materialized_text()
-                for pi in range(len(studio.agent_bus.pending_approvals)):
-                    if (
-                        not studio.agent_bus.pending_approvals[pi].resolved
-                        and studio.agent_bus.pending_approvals[pi].source == APPROVAL_SRC_ACP_WRITE
-                        and studio.agent_bus.pending_approvals[pi].file_path == cd_act.path
-                    ):
-                        var keep = merged != studio.agent_bus.pending_approvals[pi].old_text
-                        if keep:
-                            studio.agent_bus.pending_approvals[pi].new_text = merged
-                        var ha = AgentPanelAction(PANEL_ACT_APPROVE if keep else PANEL_ACT_REJECT)
-                        ha.approval_id = studio.agent_bus.pending_approvals[pi].approval_id
-                        studio.apply_agent_panel_action(ha)
-                        studio.push_toast(
-                            ("Applied accepted hunks: " if keep else "Rejected all hunks: ") + cd_act.path,
-                            0,
-                            2.2,
-                        )
-                        break
-        elif cd_act.kind == CODE_ACT_JUMP_DIAGNOSTIC and cd_act.path.byte_length() > 0:
-            _ = studio.open_code_location(cd_act.path, cd_act.line)
-        elif cd_act.kind == CODE_ACT_SAVE_TAB or cd_act.kind == CODE_ACT_RELOAD_FROM_DISK:
-            if cd_act.message.byte_length() > 0:
-                studio.push_toast(cd_act.message, 2, 3.0)
-            elif cd_act.kind == CODE_ACT_SAVE_TAB:
-                studio.push_toast("Saved " + cd_act.path, 0, 1.6)
-        elif cd_act.kind == CODE_ACT_ASK_AGENT_FIX:
-            _ = studio.apply_workspace_preset(WORKSPACE_AGENT_STUDIO, sw, sh)
-            var a_fix = AgentPanelAction(PANEL_ACT_RUN_PROMPT)
-            a_fix.role = ROLE_GAMEPLAY_CODER
-            a_fix.text = "Fix diagnostic in " + cd_act.path + ":" + String(cd_act.line) + " — " + cd_act.message
-            studio.apply_agent_panel_action(a_fix)
-        studio.ui_ctx.end_dock_panel()
-
-    if studio.ui_ctx.begin_dock_panel(studio.dock, "CameraRig"):
-        studio.ui_ctx.label("Viewport CameraRig")
-        if studio.ui_ctx.slider_float_v2("cam_fov", "FOV", studio.camera_rig.fov_deg, Float32(30.0), Float32(95.0), w=210.0):
-            studio.fov_y_deg = studio.camera_rig.fov_deg
-        if studio.ui_ctx.slider_float_v2("cam_arm", "Arm m", studio.camera_rig.spring_arm.target_length, Float32(1.5), Float32(28.0), w=210.0):
-            studio.update_camera(Float32(0.0))
-        studio.ui_ctx.end_dock_panel()
-
-    if studio.ui_ctx.begin_dock_panel(studio.dock, "AssetBrowser"):
-        _draw_project_assets(studio, studio.dock.find_panel("AssetBrowser")[3])
-        studio.ui_ctx.end_dock_panel()
-
-    if studio.ui_ctx.begin_dock_panel(studio.dock, "MCP v2"):
-        studio.ui_ctx.label("MCP v2 Active Clients: " + String(mcp_clients))
-        studio.ui_ctx.label("Sandbox: strict workspace_root + SO_PEERCRED + 0600 socket", studio.ui_ctx.theme.text_muted)
-        studio.ui_ctx.end_dock_panel()
-
-    if studio.ui_ctx.begin_dock_panel(studio.dock, "InputMap"):
-        var im_info = studio.dock.find_panel("InputMap")
-        var im_w = max(Float32(200.0), im_info[3].w - Float32(16.0))
-        var im_h = max(Float32(60.0), im_info[3].h - Float32(16.0))
-        if studio.input_rebind_active:
-            studio.ui_ctx.label(
-                "Press key for " + studio.input_rebind_context + "." + studio.input_rebind_action + " (Esc cancels)",
-                studio.studio_theme.accent_primary,
-            )
-        else:
-            studio.ui_ctx.label(
-                "Input Map  ·  " + String(len(studio.input_map.contexts)) + " contexts  ·  " + String(len(studio.input_map.actions)) + " actions",
-                studio.studio_theme.text_secondary,
-            )
-        var im_bar = FlexStyle.row(gap=6.0, pad=0.0)
-        im_bar.fixed_h = Float32(26.0)
-        im_bar.min_h = Float32(26.0)
-        im_bar.shrink = Float32(0.0)
-        studio.ui_ctx.begin_box("imap_actions_bar", im_bar)
-        if studio.ui_ctx.button_v2("imap_save_btn", "Save JSON", BTN_PRIMARY, -1, 88.0, 24.0):
-            _ = studio.save_input_map_file()
-        if studio.ui_ctx.button_v2("imap_load_btn", "Load JSON", BTN_SECONDARY, -1, 88.0, 24.0):
-            _ = studio.load_input_map_file()
-        if studio.input_rebind_active:
-            if studio.ui_ctx.button_v2("imap_cancel_btn", "Cancel", BTN_GHOST, -1, 70.0, 24.0):
-                studio.cancel_input_rebind()
-        studio.ui_ctx.end_box()
-
-        var im_scroll_h = max(Float32(30.0), im_h - Float32(56.0))
-        studio.ui_ctx.begin_scroll_view("imap_scroll", 0.0, im_scroll_h, frameless=True)
-        var im_field_w = max(Float32(160.0), im_w - Float32(14.0))
-        for ci in range(len(studio.input_map.contexts)):
-            var ctx_name = studio.input_map.contexts[ci].name
-            var ctx_pri = studio.input_map.contexts[ci].priority
-            var n_b = len(studio.input_map.contexts[ci].bindings)
-            var ctx_wid = studio.ui_ctx.widget_id("imap_ctx_" + String(ci))
-            if studio.ui_ctx.collapsible_card("imap_ctx_" + String(ci), ctx_name, ICON_GRID, True, im_field_w)[0]:
-                var ctx_hdr = studio.ui_ctx.last_item_rect
-                _draw_insp_header_badge(studio.ui_ctx, ctx_hdr, "P" + String(ctx_pri), studio.studio_theme.l3_raised, studio.studio_theme.text_secondary)
-                var im_card = _begin_insp_card_body(studio.ui_ctx, ctx_hdr, studio.studio_theme)
-                studio.ui_ctx.id_stack.append(ctx_wid)
-                var row_w = im_card[2]
-                for bi in range(n_b):
-                    var b = studio.input_map.contexts[ci].bindings[bi]
-                    var key_str = _studio_format_input_binding(b)
-                    var is_rebinding = (
-                        studio.input_rebind_active
-                        and studio.input_rebind_context == ctx_name
-                        and studio.input_rebind_action == b.action_name
-                        and b.source_kind == BIND_KEY
-                    )
-                    var rr = studio.ui_ctx._alloc_item_rect(studio.ui_ctx.widget_id("imap_row_" + String(ci) + "_" + String(bi)), row_w, Float32(24.0))
-                    var reb_w = Float32(72.0) if b.source_kind == BIND_KEY else Float32(0.0)
-                    var kbd_w = max(Float32(28.0), studio.ui_ctx._measure_text_styled(key_str, studio.studio_theme.font_caption, UI_FONT_MONO) + Float32(14.0))
-                    var act_avail = max(Float32(48.0), row_w - reb_w - kbd_w - Float32(16.0))
-                    studio.ui_ctx.draw_text_in_rect(
-                        RectF(rr.x + Float32(2.0), rr.y, act_avail, rr.h),
-                        b.action_name, studio.studio_theme.font_body,
-                        studio.studio_theme.accent_primary if is_rebinding else studio.studio_theme.text_primary,
-                        UI_ALIGN_LEFT, UI_FONT_BOLD if is_rebinding else UI_FONT_REGULAR, truncate=True,
-                    )
-                    var kbd_x = rr.right() - reb_w - kbd_w - (Float32(6.0) if reb_w > Float32(0.0) else Float32(2.0))
-                    _ = studio.ui_ctx.kbd_pill(key_str, kbd_x, rr.center_y() - Float32(9.0), Float32(18.0))
-                    if b.source_kind == BIND_KEY:
-                        var br = RectF(rr.right() - reb_w, rr.center_y() - Float32(10.0), reb_w, Float32(20.0))
-                        var bwid = studio.ui_ctx.widget_id("imap_reb_" + String(ci) + "_" + String(bi))
-                        var bhov = (not studio.ui_ctx._blocked_by_modal()) and br.contains(studio.ui_ctx.mouse_x, studio.ui_ctx.mouse_y)
-                        if bhov:
-                            studio.ui_ctx.hovered_id = bwid
-                            studio.ui_ctx.hovered_rect = studio.ui_ctx._clip_hovered_rect(br)
-                            if studio.ui_ctx.mouse_pressed_l:
-                                _ = studio.begin_input_rebind(ctx_name, b.action_name)
-                        studio.ui_ctx.draw_list.add_rect_styled(
-                            br.x, br.y, br.w, br.h,
-                            studio.studio_theme.accent_soft if is_rebinding else (studio.studio_theme.l3_hover if bhov else studio.studio_theme.l3_raised),
-                            studio.studio_theme.accent_primary if is_rebinding else (studio.studio_theme.border_strong if bhov else studio.studio_theme.border_control),
-                            RADIUS_XS, Float32(1.0), Float32(1.0), UI_FLAG_BORDER | UI_FLAG_TOP_BEVEL,
-                        )
-                        studio.ui_ctx.draw_text_in_rect(
-                            br,
-                            "Listening..." if is_rebinding else "Rebind",
-                            studio.studio_theme.font_caption,
-                            studio.studio_theme.accent_primary if is_rebinding else studio.studio_theme.text_primary,
-                            UI_ALIGN_CENTER, UI_FONT_REGULAR, truncate=True,
-                        )
-                _ = studio.ui_ctx.id_stack.pop()
-                _end_insp_card_body(studio.ui_ctx, im_card[0], im_card[1], Float32(6.0))
-        studio.ui_ctx.end_scroll_view()
-        studio.ui_ctx.end_dock_panel()
-
-    # Draw SceneMenu dropdown when opened via FLINT brand menu button (or legacy Toolbar)
-    var toolbar = studio.dock.find_panel("Toolbar")
-    if (toolbar[0] >= 0 and toolbar[2]) or studio.menu.bar.group >= 0:
-        studio.menu.sync_toggle_states(
-            studio.snap_enabled,
-            studio.show_navmesh_overlay,
-            studio.show_collider_overlay,
-            studio.pie_tweaks.visible,
-        )
-        _ = studio.place_menu_bar(sw, sh)
-        ref bar = studio.menu.bar
-        bar.draw_themed(
-            studio.ui_ctx.draw_list,
-            studio.ui_ctx.font,
-            font_slot,
-            studio.studio_theme,
-            studio.ui_ctx.font_mono_slot,
-        )
-
-    # Frosted-glass Toast Stack + Background Job Progress Pills (anchored top-right / bottom-right inside vp)
-    var toast_hud_top = max(studio.viewport_hud.reserved_top_px, Float32(96.0) if studio.viewport_hud.perf_expanded else Float32(48.0))
-    var toast_act = draw_toast_stack(
-        studio.toast_mgr,
-        studio.ui_ctx.draw_list,
-        font_slot,
-        studio.ui_ctx.font,
-        studio.studio_theme,
-        studio.ui_ctx.animator,
-        vp,
-        studio.ui_ctx.mouse_x,
-        studio.ui_ctx.mouse_y,
-        studio.ui_ctx.mouse_pressed_l and (not overlay_blocked),
-        top_offset=Float32(48.0),
-        hud_reserved_top=toast_hud_top,
-    )
-    if toast_act.action_entity_id >= 0 and studio.is_alive_id(toast_act.action_entity_id):
-        studio.select_entity(toast_act.action_entity_id)
-        studio.frame_selection()
-
-    var job_act = draw_job_progress_pills(
-        studio.job_tracker,
-        studio.ui_ctx.draw_list,
-        font_slot,
-        studio.ui_ctx.font,
-        studio.studio_theme,
-        studio.ui_ctx.animator,
-        vp,
-        studio.ui_ctx.mouse_x,
-        studio.ui_ctx.mouse_y,
-        studio.ui_ctx.mouse_pressed_l and (not overlay_blocked),
-        bottom_offset=Float32(122.0),
-    )
-    if job_act.cancel_job_id != 0:
-        _ = studio.job_tracker.request_cancel(job_act.cancel_job_id)
-
-    # Non-focus-stealing Key-Chord Hint Overlay (bottom-left inside vp)
-    draw_key_chord_hud(
-        studio.key_chord_hud,
-        studio.ui_ctx.draw_list,
-        font_slot,
-        studio.ui_ctx.font,
-        studio.studio_theme,
-        studio.ui_ctx.animator,
-        vp,
-        studio.ui_ctx.font_mono_slot,
-        studio.ui_ctx.font_mono,
-    )
-
-    if studio.pie.mode != PIE_STOPPED and studio.pie_tweaks.visible:
-        var tw_top = Int(ceil(vp.y + max(Float32(28.0), studio.viewport_hud.reserved_top_px)))
-        studio.pie_tweaks.set_bounds(Int(ceil(vp.x)), tw_top, Int(vp.right()), Int(vp.bottom()))
-        if studio.ui_ctx.font_mono_slot >= 0 and studio.ui_ctx.font_mono.valid:
-            studio.pie_tweaks.render(
-                studio.ui_ctx.draw_list,
-                Int(sw),
-                Int(sh),
-                studio.ui_ctx.font_mono_slot,
-                studio.ui_ctx.font_mono,
-            )
-        else:
-            studio.pie_tweaks.render(
-                studio.ui_ctx.draw_list,
-                Int(sw),
-                Int(sh),
-                font_slot,
-                studio.ui_ctx.font,
-            )
-
-    # Topmost Frosted-Glass Command Palette (`Ctrl+K` / `Shift+A`)
-    var pal_res = draw_command_palette(
-        studio.command_palette,
-        studio.ui_ctx.draw_list,
-        font_slot,
-        studio.ui_ctx.font,
-        studio.studio_theme,
-        studio.ui_ctx.animator,
-        sw,
-        sh,
-        studio.ui_ctx.mouse_x,
-        studio.ui_ctx.mouse_y,
-        palette_was_open and studio.ui_ctx.mouse_down_l and not studio.confirm_modal_open,
-        palette_was_open and studio.ui_ctx.mouse_pressed_l and not studio.confirm_modal_open,
-        studio.ui_ctx.key_shift,
-        studio.ui_ctx.mouse_wheel if palette_was_open and not studio.confirm_modal_open else Float32(0),
-        studio.ui_ctx.mouse_delta_x != 0 or studio.ui_ctx.mouse_delta_y != 0,
-        studio.ui_ctx.font_mono_slot,
-        studio.ui_ctx.font_mono,
-    )
-    if pal_res.executed:
-        _ = studio.execute_palette_action(pal_res)
-
-    if studio.asset_browser_state.dialog != 0 and not studio.confirm_modal_open:
-        _draw_asset_dialog(studio)
-    _emit_play_banner(studio, vp)
-    _emit_status_bar(studio, sw, sh)
-    _emit_studio_modals(studio)
-
-    # Unsaved changes confirmation modal (`Ctrl+Q`, window close, or `File -> New scene`)
-    if studio.confirm_modal_open:
-        if studio.ui_ctx.begin_modal("unsaved_confirm_modal", "Unsaved Changes", Float32(390.0), Float32(138.0), studio.confirm_modal_open):
-            studio.ui_ctx.label("The current scene has unsaved changes.", studio.studio_theme.text_secondary)
-            studio.ui_ctx.begin_box("unsaved_modal_btns", FlexStyle.row(gap=8.0, pad=2.0))
-            if studio.ui_ctx.button_v2("modal_save_cont", "Save & Continue", BTN_PRIMARY, -1, 128.0, 26.0):
-                if studio.pie.mode != PIE_STOPPED:
-                    try:
-                        _ = studio.pie_stop()
-                    except:
-                        studio._abort_pie_session()
-                var saved_ok = studio.save_scene_file()
-                if saved_ok:
-                    var act = studio.confirm_modal_action
-                    studio.confirm_modal_open = False
-                    studio.confirm_modal_action = 0
-                    if act == 1:
-                        studio.quit_requested = True
-                    elif act == 2:
-                        _ = studio.new_scene(force=True)
-                    elif act == 3:
-                        var pend_path = studio.pending_load_path
-                        _ = studio.request_load_scene(pend_path, force=True)
-            if studio.ui_ctx.button_v2("modal_discard", "Discard", BTN_DANGER, -1, 96.0, 26.0):
-                var act = studio.confirm_modal_action
-                studio.confirm_modal_open = False
-                studio.confirm_modal_action = 0
-                if act == 1:
-                    studio.discard_autosave()  # Discard means discard: no recovery offer next launch
-                    studio.quit_requested = True
-                elif act == 2:
-                    _ = studio.new_scene(force=True)
-                elif act == 3:
-                    var pend_path = studio.pending_load_path
-                    _ = studio.request_load_scene(pend_path, force=True)
-            if studio.ui_ctx.button_v2("modal_cancel", "Cancel", BTN_GHOST, -1, 86.0, 26.0):
-                studio.confirm_modal_open = False
-                studio.confirm_modal_action = 0
-            studio.ui_ctx.end_box()
-            studio.ui_ctx.end_modal()
-        if not studio.confirm_modal_open:
-            studio.confirm_modal_action = 0
-
-    studio.ui_ctx.end_frame()
-    studio.publish_text_input_request(ui_sc)
-
-    for i in range(len(studio.ui_ctx.draw_list.prims)):
-        if (studio.ui_ctx.draw_list.prims[i].header & 0xF) == PRIM_GLYPH and studio.ui_ctx.draw_list.prims[i].param0 < Float32(0.5):
-            studio.ui_ctx.draw_list.prims[i].param0 = max(Float32(1.5), studio.ui_ctx.draw_list.prims[i].param0 * Float32(255.0))
-    if abs(ui_sc - Float32(1.0)) > Float32(1.0e-4):
-        studio.ui_ctx.draw_list.scale_all(ui_sc)
-    for i in range(len(studio.ui_ctx.draw_list.prims)):
-        ui.prims.append(studio.ui_ctx.draw_list.prims[i])

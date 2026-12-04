@@ -2,7 +2,7 @@
 
 Pure-Mojo 1.2 runtime orchestrator connecting:
   - `AcpClient` (`flint.devtools.acp_client`) — coding-agent JSON-RPC 2.0 streams
-  - `BridgedMcpEvent` (decoupled mirror of `McpToolEvent` so there is zero circular import of `studio_app.mojo`)
+  - `McpToolEvent` (`flint.devtools.mcp_transport`, re-exported as `BridgedMcpEvent` compat alias)
   - `JobRunner` (`flint.devtools.job_runner`) — non-blocking build/test background jobs
   - `AgentTelemetryBus` (`flint.studio.agent_bus`) — unified timeline, approvals, trails, time-travel
   - `CodeDrawer` (`flint.studio.code_drawer`) — inline Mojo diffs & compiler diagnostics
@@ -45,6 +45,7 @@ from flint.devtools.job_runner import (
     JOB_SUCCEEDED,
     JobRunner,
 )
+from flint.devtools.mcp_transport import McpToolEvent
 from flint.devtools.problems import (
     DIAG_INFO,
     DIAG_SRC_AGENT,
@@ -115,64 +116,11 @@ from flint.studio.notifications import (
 
 
 # ============================================================================
-# 1. Decoupled MCP Event Mirror & JSON Spatial Extractors
+# 1. Unified MCP Event Alias & JSON Spatial Extractors
 # ============================================================================
 
-struct BridgedMcpEvent(Copyable, Movable):
-    """Decoupled mirror of `McpToolEvent` (avoids importing `mcp_v2.mojo` / `studio_app.mojo`)."""
-    var seq: UInt64
-    var agent_id: UInt32
-    var tool_name: String
-    var params_json: String
-    var result_json: String
-    var affected_entities: List[Int]
-    var elapsed_ms: Float64
-    var ok: Bool
-    var is_mutating: Bool
-    var blocked_by_gate: Bool
-    var mcp_client_key: Int
-    """MCP connection that made the call (0 = in-process / stdio)."""
-    var mcp_client_name: String
-    var replay_step_id: UInt64
-    """Non-zero when this is Studio re-running an approved call: the waiting step it completes."""
-
-    # Optional spatial hints supplied by Studio when entity world positions are known
-    var world_pos: Vec3
-    var has_world_pos: Bool
-    var prev_world_pos: Vec3
-    var has_prev_world_pos: Bool
-    var half_extents: Vec3
-
-    def __init__(
-        out self,
-        seq: UInt64 = 0,
-        tool_name: String = "",
-        params_json: String = "{}",
-        result_json: String = "{}",
-        elapsed_ms: Float64 = 0.0,
-        ok: Bool = True,
-        is_mutating: Bool = False,
-        blocked_by_gate: Bool = False,
-        agent_id: UInt32 = 0,
-    ):
-        self.seq = seq
-        self.agent_id = agent_id
-        self.tool_name = tool_name
-        self.params_json = params_json
-        self.result_json = result_json
-        self.affected_entities = List[Int]()
-        self.elapsed_ms = elapsed_ms
-        self.ok = ok
-        self.is_mutating = is_mutating
-        self.blocked_by_gate = blocked_by_gate
-        self.mcp_client_key = 0
-        self.mcp_client_name = String("")
-        self.replay_step_id = 0
-        self.world_pos = Vec3()
-        self.has_world_pos = False
-        self.prev_world_pos = Vec3()
-        self.has_prev_world_pos = False
-        self.half_extents = Vec3(0.5, 0.5, 0.5)
+comptime BridgedMcpEvent = McpToolEvent
+"""Compatibility alias for `McpToolEvent` (which now lives below `flint.studio` in `flint.devtools.mcp_transport`)."""
 
 
 def _str_to_bytes(s: String) -> List[UInt8]:
@@ -239,7 +187,7 @@ def _ghost_kind_for_mcp_tool(tool_name: String) -> UInt8:
     return GHOST_NONE
 
 
-def _summarize_mcp_event(ev: BridgedMcpEvent, pdoc: JsonDocument, rdoc: JsonDocument) -> String:
+def _summarize_mcp_event(ev: McpToolEvent, pdoc: JsonDocument, rdoc: JsonDocument) -> String:
     var name = pdoc.text(pdoc.object_get(pdoc.root, "name"), "") if pdoc.valid else String("")
     var eid = ev.affected_entities[0] if len(ev.affected_entities) > 0 else (
         rdoc.integer(rdoc.object_get(rdoc.root, "entity_id"), -1) if rdoc.valid else -1
@@ -1108,7 +1056,7 @@ struct StudioAgentRuntime(Movable):
     def drain_mcp_events(
         mut self,
         mut bus: AgentTelemetryBus,
-        events: List[BridgedMcpEvent],
+        events: List[McpToolEvent],
         mut toasts: ToastManager,
         now_sec: Float64 = 0.0,
     ) -> Int:
@@ -1185,7 +1133,7 @@ struct StudioAgentRuntime(Movable):
                 var pa = PendingApproval(0, aid, sid, APPROVAL_SRC_MCP_TOOL, summary, "Gated MCP tool: " + ev.tool_name)
                 pa.tool_name = ev.tool_name
                 pa.raw_payload_json = ev.params_json
-                pa.mcp_client_key = ev.mcp_client_key
+                pa.mcp_client_key = ev.effective_client_key()
                 var gk = _ghost_kind_for_mcp_tool(ev.tool_name)
                 if gk != GHOST_NONE and has_pos:
                     var accent = agent_role_accent_rgba8(ROLE_SCENE_BUILDER)
