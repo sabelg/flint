@@ -5991,6 +5991,67 @@ def test_f3_pie_tweak_panel_and_f6_resolution() raises:
         _m3b_rm_rf(tmp)
 
 
+def test_wave3_pie_cloned_world_and_physics_isolation() raises:
+    """Cloned-World + Cloned-PhysicsWorld PIE isolation: dynamic rigid bodies fall and mutate
+    runtime World + PhysicsWorld while parked authoring World + PhysicsWorld stay bit-identical,
+    and `pie_stop()` swaps the untouched authoring instances back cleanly."""
+    var studio = FlintStudioState(headless=True, width=160, height=120, worker_threads=0)
+    var eid = studio.spawn_entity("FallingBox", Vec3(0.0, 8.0, 0.0))
+    var e = studio.resolve_entity(eid)
+    assert_true(e.valid())
+    var rb = RigidBodyComponent()
+    rb.mass = Float32(2.0)
+    _ = studio.app.world.insert[RigidBodyComponent](e, rb^)
+    _ = studio.app.world.insert[ColliderComponent](e, ColliderComponent.box(Vec3(0.5, 0.5, 0.5)))
+    studio._sync_ecs_and_physics()
+
+    var pre_hash = studio.state_hash()
+    var pre_phys_tick = studio.app.resources.get_ptr[PhysicsWorld]().value()[unsafe_offset=0].tick
+    assert_false(studio.has_isolated_pie_world())
+    assert_equal(studio.authoring_world_hash(), pre_hash)
+
+    # Enter PIE -> isolated runtime World + isolated PhysicsWorld
+    assert_true(studio.pie_play())
+    assert_true(studio.has_isolated_pie_world())
+    assert_true(Bool(studio.pie_authoring_physics))
+    assert_equal(studio.authoring_world_hash(), pre_hash)
+
+    # Step 20 ticks: box falls under gravity in runtime World + PhysicsWorld
+    assert_equal(studio.pie_step(20), 20)
+    assert_true(studio.pie_pause())
+    assert_true(studio.has_isolated_pie_world())
+    assert_true(studio.pie_play())  # resume from pause preserves isolated authoring world
+    assert_true(studio.has_isolated_pie_world())
+    assert_equal(studio.pie_step(10), 10)
+
+    var rt_y = studio.app.world.get_ptr[LocalTransform](e).value()[unsafe_offset=0].translation.y
+    var auth_y = studio.pie_authoring_world.value().get_ptr[LocalTransform](e).value()[unsafe_offset=0].translation.y
+    assert_true(rt_y < Float32(7.5), "dynamic rigid body must fall in runtime PIE world")
+    assert_true(abs(auth_y - Float32(8.0)) < Float32(1.0e-4), "authoring World transform must remain untouched")
+    assert_true(studio.state_hash() != pre_hash)
+    assert_equal(studio.authoring_world_hash(), pre_hash)
+
+    var rt_phys_tick = studio.app.resources.get_ptr[PhysicsWorld]().value()[unsafe_offset=0].tick
+    var auth_phys_tick = studio.pie_authoring_physics.value().tick
+    assert_true(rt_phys_tick > pre_phys_tick, "runtime PhysicsWorld tick must advance")
+    assert_equal(auth_phys_tick, pre_phys_tick, "parked authoring PhysicsWorld tick must remain untouched")
+
+    # Stop PIE -> untouched authoring World + PhysicsWorld swapped back cleanly
+    assert_true(studio.pie_stop())
+    assert_false(studio.has_isolated_pie_world())
+    assert_false(Bool(studio.pie_authoring_physics))
+    assert_true(studio.pie.last_restore_verified)
+    assert_equal(studio.state_hash(), pre_hash)
+    assert_equal(studio.authoring_world_hash(), pre_hash)
+    var restored_y = studio.app.world.get_ptr[LocalTransform](e).value()[unsafe_offset=0].translation.y
+    assert_true(abs(restored_y - Float32(8.0)) < Float32(1.0e-4))
+    assert_equal(
+        studio.app.resources.get_ptr[PhysicsWorld]().value()[unsafe_offset=0].tick,
+        pre_phys_tick,
+    )
+    studio.shutdown()
+
+
 def main() raises:
     test_bug1_edit_vs_pie_scheduling()
     print("[PASS] test_bug1_edit_vs_pie_scheduling")
@@ -6064,4 +6125,6 @@ def main() raises:
     print("[PASS] test_menu_rows_hit_where_drawn")
     test_f3_pie_tweak_panel_and_f6_resolution()
     print("[PASS] test_f3_pie_tweak_panel_and_f6_resolution")
-    print("[ALL PASS] M2+M3a+M3b+M4a+M4b+M5b+Tier5 Studio Core Bugs Regression Suite (35/35)")
+    test_wave3_pie_cloned_world_and_physics_isolation()
+    print("[PASS] test_wave3_pie_cloned_world_and_physics_isolation")
+    print("[ALL PASS] M2+M3a+M3b+M4a+M4b+M5b+Tier5 Studio Core Bugs Regression Suite (36/36)")

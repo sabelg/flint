@@ -20,7 +20,7 @@ Implements:
 from flint.studio.source_editor import EmbeddedIde
 from flint.studio import scene_menu
 from flint.studio.autosave import discard_snapshot, recovery_directory, recovery_original, snapshot_original, snapshot_path, write_snapshot
-from std.collections import Dict
+from std.collections import Dict, Optional
 from std.ffi import external_call
 from std.math import abs, acos, asin, ceil, cos, isfinite, isinf, isnan, max, min, sin, sqrt, tan
 from std.memory import bitcast
@@ -1661,8 +1661,61 @@ def _copy_proc_mat_dict(
     return dst^
 
 
+def _clone_physics_sync(src: PhysicsSyncStateResource) -> PhysicsSyncStateResource:
+    """Clones `PhysicsSyncStateResource` so PIE runs against an isolated physics sync table."""
+    var dst = PhysicsSyncStateResource()
+    for item in src.entity_to_slot.items():
+        dst.entity_to_slot[item.key] = item.value
+    dst.tracked = src.tracked.copy()
+    for item in src.body_to_entity.items():
+        dst.body_to_entity[item.key] = item.value
+    for item in src.trigger_to_entity.items():
+        dst.trigger_to_entity[item.key] = item.value
+    dst.tracked_vehicles = src.tracked_vehicles.copy()
+    dst.tracked_aeros = src.tracked_aeros.copy()
+    dst.tracked_cloths = src.tracked_cloths.copy()
+    dst.tracked_triggers = src.tracked_triggers.copy()
+    dst.tracked_joints = src.tracked_joints.copy()
+    dst.tracked_kccs = src.tracked_kccs.copy()
+    return dst^
+
+
+struct PieAuthoringMetaSnapshot(Copyable, Movable):
+    """Authoring-side Studio editor/sim metadata parked untouched alongside `pie_authoring_world`."""
+    var valid: Bool
+    var selected_entity_id: Int
+    var selected_entity_ids: List[Int]
+    var selection_anchor_id: Int
+    var sim_tick: Int
+    var gravity: Vec3
+    var ground_plane_y: Float32
+    var has_ground_plane: Bool
+    var ground_body_id: Int
+    var stepped_clock: SteppedAnimClock
+    var preview_impact_blend: Float32
+    var preview_impact_invert: Bool
+    var preview_shockwave_active: Bool
+    var preview_shockwave_radius: Float32
+
+    def __init__(out self):
+        self.valid = False
+        self.selected_entity_id = -1
+        self.selected_entity_ids = List[Int]()
+        self.selection_anchor_id = -1
+        self.sim_tick = 0
+        self.gravity = Vec3(0.0, -9.81, 0.0)
+        self.ground_plane_y = Float32(0.0)
+        self.has_ground_plane = True
+        self.ground_body_id = -1
+        self.stepped_clock = SteppedAnimClock()
+        self.preview_impact_blend = Float32(0.0)
+        self.preview_impact_invert = False
+        self.preview_shockwave_active = False
+        self.preview_shockwave_radius = Float32(0.22)
+
+
 struct PieSession(Copyable, Movable):
-    """1-Click Play-In-Editor session backed by `World.snapshot_blob`, `PhysicsWorld.serialize`, and LZ4."""
+    """1-Click Play-In-Editor session backed by isolated cloned `World` + `PhysicsWorld` and LZ4 checkpoint."""
     var mode: Int
     var checkpoint_lz4: List[UInt8]
     var pre_play_hash: UInt64
@@ -2228,6 +2281,14 @@ struct FlintStudioState(Movable):
     var undo_stack: List[EditorTransaction]
     var redo_stack: List[EditorTransaction]
     var pie: PieSession
+    var pie_authoring_world: Optional[World]
+    """Untouched authoring `World` parked outside `self.app.world` while PIE runs on a cloned `World`."""
+    var pie_authoring_physics: Optional[PhysicsWorld]
+    """Untouched authoring `PhysicsWorld` parked outside `self.app.resources` while PIE runs."""
+    var pie_authoring_physics_sync: Optional[PhysicsSyncStateResource]
+    """Untouched authoring `PhysicsSyncStateResource` paired with `pie_authoring_physics` during PIE."""
+    var _pie_authoring_meta: PieAuthoringMetaSnapshot
+    """Authoring Studio metadata paired with `pie_authoring_world` for instantaneous restore & inspection."""
     var pie_camera_ejected: Bool
     var _pie_frame_updated: Bool
     var _pie_trigger_buffer: PieTriggerEventBuffer
@@ -2311,14 +2372,6 @@ struct FlintStudioState(Movable):
     """Top undo entry when the scene was last saved / loaded (`_refresh_dirty_from_history`)."""
     var mcp_replay_queue: List[McpToolEvent]
     """Unified typed MCP approval-replay queue (`McpToolEvent` from `flint.devtools.mcp_transport`)."""
-    # Legacy parallel mirror lists kept in sync for unmodified `examples/studio/main.mojo` compatibility.
-    var mcp_replay_client: List[Int]
-    var mcp_replay_tool: List[String]
-    var mcp_replay_args: List[String]
-    var mcp_replay_step: List[UInt64]
-    var mcp_replay_editor_id: List[UInt64]
-    """Gated MCP calls the user approved, queued for the host to re-run exactly as the agent sent them
-    (connection, tool, arguments, the agent step they complete, and the entity the user saw)."""
     var mcp_client_agents: Dict[Int, UInt32]
     """MCP connection key -> its own agent session in the Agents panel."""
     var flmat_pending_path: String
@@ -2526,6 +2579,10 @@ struct FlintStudioState(Movable):
         self.undo_stack = List[EditorTransaction]()
         self.redo_stack = List[EditorTransaction]()
         self.pie = PieSession()
+        self.pie_authoring_world = None
+        self.pie_authoring_physics = None
+        self.pie_authoring_physics_sync = None
+        self._pie_authoring_meta = PieAuthoringMetaSnapshot()
         self.pie_camera_ejected = False
         self._pie_frame_updated = False
         self._pie_trigger_buffer = PieTriggerEventBuffer()
@@ -2664,11 +2721,6 @@ struct FlintStudioState(Movable):
         self.last_autosave_path = String("")
         self.editor_id_slots = Dict[UInt64, Int]()
         self.mcp_replay_queue = List[McpToolEvent]()
-        self.mcp_replay_client = List[Int]()
-        self.mcp_replay_tool = List[String]()
-        self.mcp_replay_args = List[String]()
-        self.mcp_replay_step = List[UInt64]()
-        self.mcp_replay_editor_id = List[UInt64]()
         self.mcp_client_agents = Dict[Int, UInt32]()
         self.flmat_pending_path = String("")
         self.flmat_pending = FlmatAsset()
@@ -2715,6 +2767,10 @@ struct FlintStudioState(Movable):
     def shutdown(mut self):
         if self.hot_reload_host.is_loaded():
             _ = self.hot_reload_host.unload(self.app.world, self.app.resources, is_reload=False)
+        self.pie_authoring_world = None
+        self.pie_authoring_physics = None
+        self.pie_authoring_physics_sync = None
+        self._pie_authoring_meta = PieAuthoringMetaSnapshot()
         _save_studio_dockspace(self.dock)
         _ = self.command_palette.frecency.save_file(_studio_palette_frecency_path())
         self.menu.close()
@@ -4975,25 +5031,13 @@ struct FlintStudioState(Movable):
         ev.replay_step_id = step_id
         ev.target_editor_id = target_editor_id
         self.mcp_replay_queue.append(ev^)
-        # Keep legacy parallel mirror lists in sync for unmodified `examples/studio/main.mojo`.
-        self.mcp_replay_client.append(client_key)
-        self.mcp_replay_tool.append(tool_name)
-        self.mcp_replay_args.append(args_json)
-        self.mcp_replay_step.append(step_id)
-        self.mcp_replay_editor_id.append(target_editor_id)
 
     def clear_mcp_replays(mut self):
         self.mcp_replay_queue.clear()
-        self.mcp_replay_client.clear()
-        self.mcp_replay_tool.clear()
-        self.mcp_replay_args.clear()
-        self.mcp_replay_step.clear()
-        self.mcp_replay_editor_id.clear()
 
     def take_mcp_replays(mut self) -> List[McpToolEvent]:
         var out = List[McpToolEvent]()
         swap(out, self.mcp_replay_queue)
-        self.clear_mcp_replays()
         return out^
 
     def ingest_mcp_events(mut self, var events: List[McpToolEvent]) -> Int:
@@ -6670,32 +6714,44 @@ struct FlintStudioState(Movable):
             self._reset_physics_world_and_sync()
         self._prune_selection()
 
-    def state_hash(self) -> UInt64:
+    def _compute_world_state_hash(
+        self,
+        world: World,
+        sim_tick: Int,
+        gravity: Vec3,
+        ground_plane_y: Float32,
+        has_ground_plane: Bool,
+        stepped_clock: SteppedAnimClock,
+        preview_impact_blend: Float32,
+        preview_impact_invert: Bool,
+        preview_shockwave_active: Bool,
+        preview_shockwave_radius: Float32,
+    ) -> UInt64:
         """Computes bit-exact `fnv64` digest over canonical authored ECS/Scene + Studio sim state
-        (strictly invariant to ephemeral `PhysicsWorld` runtime IDs)."""
+        for an arbitrary `World` instance (strictly invariant to ephemeral `PhysicsWorld` runtime IDs)."""
         var w = BlobWriter()
         w.begin(fourcc("SHSH"), 1)
-        w.integer(self.sim_tick)
-        w.vec3(self.gravity)
-        w.f32(self.ground_plane_y)
-        w.boolean(self.has_ground_plane)
-        w.f32(self.stepped_clock.raw_time_sec)
-        w.f32(self.stepped_clock.stepped_time_sec)
-        w.f32(self.stepped_clock.step_hz)
-        w.f32(self.stepped_clock.hitstop_remaining_sec)
-        w.boolean(self.stepped_clock.pose_changed_this_tick)
-        w.f32(self.preview_impact_blend)
-        w.boolean(self.preview_impact_invert)
-        w.boolean(self.preview_shockwave_active)
-        w.f32(self.preview_shockwave_radius)
+        w.integer(sim_tick)
+        w.vec3(gravity)
+        w.f32(ground_plane_y)
+        w.boolean(has_ground_plane)
+        w.f32(stepped_clock.raw_time_sec)
+        w.f32(stepped_clock.stepped_time_sec)
+        w.f32(stepped_clock.step_hz)
+        w.f32(stepped_clock.hitstop_remaining_sec)
+        w.boolean(stepped_clock.pose_changed_this_tick)
+        w.f32(preview_impact_blend)
+        w.boolean(preview_impact_invert)
+        w.boolean(preview_shockwave_active)
+        w.f32(preview_shockwave_radius)
 
         # Canonical sorted entities (excluding ephemeral runtime body_id/trigger_id/runtime_index)
         var ents = List[Entity]()
-        var ent_to_slot = List[Int](length=max(1, len(self.app.world.entities)), fill=-1)
-        for idx in range(len(self.app.world.entities)):
-            if self.app.world.entities[idx].alive:
+        var ent_to_slot = List[Int](length=max(1, len(world.entities)), fill=-1)
+        for idx in range(len(world.entities)):
+            if world.entities[idx].alive:
                 ent_to_slot[idx] = len(ents)
-                ents.append(Entity(UInt32(idx), self.app.world.entities[idx].generation))
+                ents.append(Entity(UInt32(idx), world.entities[idx].generation))
 
         w.integer(len(ents))
         var sorted_codecs = self.registry.sorted_entry_indices()
@@ -6714,24 +6770,24 @@ struct FlintStudioState(Movable):
         for slot in range(len(ents)):
             var e = ents[slot]
             var p_slot = -1
-            var p_opt = self.app.world.get_ptr[Parent](e)
+            var p_opt = world.get_ptr[Parent](e)
             if p_opt:
                 var pe = p_opt.value()[unsafe_offset=0].entity
-                if self.app.world.is_alive(pe) and Int(pe.index) < len(ent_to_slot):
+                if world.is_alive(pe) and Int(pe.index) < len(ent_to_slot):
                     p_slot = ent_to_slot[Int(pe.index)]
             w.integer(p_slot)
 
-            var has_local_tf = self.app.world.has[LocalTransform](e)
+            var has_local_tf = world.has[LocalTransform](e)
             for ci in range(len(sorted_codecs)):
                 var cidx = sorted_codecs[ci]
                 var chash = self.registry.entries[cidx].component_hash
                 if chash == prev_gt_hash or chash == edid_hash or (has_local_tf and chash == gt_hash):
                     continue
-                if not self.registry.has_on_entity(cidx, self.app.world, e):
+                if not self.registry.has_on_entity(cidx, world, e):
                     continue
                 w.u64(chash)
                 if chash == rb_hash:
-                    var rb_opt = self.app.world.get_ptr[RigidBodyComponent](e)
+                    var rb_opt = world.get_ptr[RigidBodyComponent](e)
                     if rb_opt:
                         ref rb = rb_opt.value()[unsafe_offset=0]
                         w.u8(rb.motion_mode)
@@ -6750,7 +6806,7 @@ struct FlintStudioState(Movable):
                         w.integer(rb.material)
                         w.boolean(rb.active)
                 elif chash == col_hash:
-                    var c_opt = self.app.world.get_ptr[ColliderComponent](e)
+                    var c_opt = world.get_ptr[ColliderComponent](e)
                     if c_opt:
                         ref c = c_opt.value()[unsafe_offset=0]
                         w.integer(c.shape)
@@ -6765,7 +6821,7 @@ struct FlintStudioState(Movable):
                         for pi in range(len(c.points)):
                             w.vec3(c.points[pi])
                 elif chash == mr_hash:
-                    var mr_opt = self.app.world.get_ptr[MeshRendererComponent](e)
+                    var mr_opt = world.get_ptr[MeshRendererComponent](e)
                     if mr_opt:
                         ref mr = mr_opt.value()[unsafe_offset=0]
                         w.begin(MeshRendererComponent.SCHEMA_FOURCC, MeshRendererComponent.SCHEMA_VERSION)
@@ -6781,7 +6837,7 @@ struct FlintStudioState(Movable):
                         mr.material_ref.write_bin(w)
                         w.end()
                 elif chash == mo_hash:
-                    var mo_opt = self.app.world.get_ptr[MaterialOverrideComponent](e)
+                    var mo_opt = world.get_ptr[MaterialOverrideComponent](e)
                     if mo_opt:
                         ref mo = mo_opt.value()[unsafe_offset=0]
                         w.begin(MaterialOverrideComponent.SCHEMA_FOURCC, MaterialOverrideComponent.SCHEMA_VERSION)
@@ -6800,7 +6856,7 @@ struct FlintStudioState(Movable):
                         mo.material_ref.write_bin(w)
                         w.end()
                 elif chash == sk_hash:
-                    var sk_opt = self.app.world.get_ptr[SkeletonComponent](e)
+                    var sk_opt = world.get_ptr[SkeletonComponent](e)
                     if sk_opt:
                         ref sk = sk_opt.value()[unsafe_offset=0]
                         w.begin(SkeletonComponent.SCHEMA_FOURCC, SkeletonComponent.SCHEMA_VERSION)
@@ -6818,7 +6874,7 @@ struct FlintStudioState(Movable):
                             w.integer(sk.skeleton.parents[pi] if pi < par_n else -1)
                         w.end()
                 elif chash == ae_hash:
-                    var ae_opt = self.app.world.get_ptr[AudioEmitterComponent](e)
+                    var ae_opt = world.get_ptr[AudioEmitterComponent](e)
                     if ae_opt:
                         ref ae = ae_opt.value()[unsafe_offset=0]
                         w.begin(AudioEmitterComponent.SCHEMA_FOURCC, AudioEmitterComponent.SCHEMA_VERSION)
@@ -6844,13 +6900,51 @@ struct FlintStudioState(Movable):
                         ae.audio_ref.write_bin(w)
                         w.end()
                 else:
-                    _ = self.registry.write_entity_bin_slots(cidx, self.app.world, e, ent_to_slot, w)
-            var unk_opt = self.app.world.get_ptr[UnknownComponentsComponent](e)
+                    _ = self.registry.write_entity_bin_slots(cidx, world, e, ent_to_slot, w)
+            var unk_opt = world.get_ptr[UnknownComponentsComponent](e)
             if unk_opt:
                 w.u64(UnknownComponentsComponent.COMPONENT_ID)
                 unk_opt.value()[unsafe_offset=0].write_bin(w)
         w.end()
         return fnv64(w.data)
+
+    def state_hash(self) -> UInt64:
+        """Computes bit-exact `fnv64` digest over canonical authored ECS/Scene + Studio sim state
+        (strictly invariant to ephemeral `PhysicsWorld` runtime IDs)."""
+        return self._compute_world_state_hash(
+            self.app.world,
+            self.sim_tick,
+            self.gravity,
+            self.ground_plane_y,
+            self.has_ground_plane,
+            self.stepped_clock,
+            self.preview_impact_blend,
+            self.preview_impact_invert,
+            self.preview_shockwave_active,
+            self.preview_shockwave_radius,
+        )
+
+    def has_isolated_pie_world(self) -> Bool:
+        """True while PIE is active/paused with an untouched authoring `World` parked outside `self.app.world`."""
+        return self.pie.mode != PIE_STOPPED and Bool(self.pie_authoring_world)
+
+    def authoring_world_hash(self) -> UInt64:
+        """Computes the canonical `fnv64` state digest of the untouched authoring `World`.
+        During PIE, hashes the parked `pie_authoring_world` + authoring metadata without touching runtime PIE state."""
+        if self.has_isolated_pie_world():
+            return self._compute_world_state_hash(
+                self.pie_authoring_world.value(),
+                self._pie_authoring_meta.sim_tick,
+                self._pie_authoring_meta.gravity,
+                self._pie_authoring_meta.ground_plane_y,
+                self._pie_authoring_meta.has_ground_plane,
+                self._pie_authoring_meta.stepped_clock,
+                self._pie_authoring_meta.preview_impact_blend,
+                self._pie_authoring_meta.preview_impact_invert,
+                self._pie_authoring_meta.preview_shockwave_active,
+                self._pie_authoring_meta.preview_shockwave_radius,
+            )
+        return self.state_hash()
 
     def _resolve_scene_io_path(self, path: String) -> String:
         return resolve_scene_io_path(path, self.scene_file_path, self.project_root)
@@ -11940,6 +12034,68 @@ struct FlintStudioState(Movable):
         var w = BlobWriter()
         self.serialize(w)
         self.pie.checkpoint_lz4 = pack_checkpoint_lz4(w)
+
+        # Snapshot authoring Studio metadata and swap untouched authoring World + PhysicsWorld into
+        # isolated backup slots so PIE executes strictly against a cloned runtime World + PhysicsWorld.
+        var meta = PieAuthoringMetaSnapshot()
+        meta.valid = True
+        meta.selected_entity_id = self.selected_entity_id
+        meta.selected_entity_ids = self.selected_entity_ids.copy()
+        meta.selection_anchor_id = self.selection_anchor_id
+        meta.sim_tick = self.sim_tick
+        meta.gravity = self.gravity
+        meta.ground_plane_y = self.ground_plane_y
+        meta.has_ground_plane = self.has_ground_plane
+        meta.ground_body_id = self._ground_body_id
+        meta.stepped_clock = self.stepped_clock
+        meta.preview_impact_blend = self.preview_impact_blend
+        meta.preview_impact_invert = self.preview_impact_invert
+        meta.preview_shockwave_active = self.preview_shockwave_active
+        meta.preview_shockwave_radius = self.preview_shockwave_radius
+        self._pie_authoring_meta = meta^
+
+        self.pie_authoring_world = None
+        self.pie_authoring_physics = None
+        self.pie_authoring_physics_sync = None
+        try:
+            var runtime_world = self.app.world.copy_for_reload()
+            var auth_epoch = self.app.world.restore_epoch
+            swap(self.app.world, runtime_world)
+            # `runtime_world` now holds the untouched authoring `World`; park it safely.
+            self.pie_authoring_world = Optional[World](runtime_world^)
+            self.app.world.restore_epoch = auth_epoch + 1
+            self.registry.ensure_registered_in_world(self.app.world)
+        except:
+            self.pie_authoring_world = None
+
+        if self.pie_authoring_world:
+            var phys_opt = self.app.resources.get_ptr_mut[PhysicsWorld]()
+            if phys_opt:
+                try:
+                    var pb = BlobWriter()
+                    phys_opt.value()[unsafe_offset=0].serialize(pb)
+                    var runtime_phys = PhysicsWorld(gravity=-self.gravity.y)
+                    runtime_phys.meshes = phys_opt.value()[unsafe_offset=0].meshes.copy()
+                    runtime_phys.heightfields = phys_opt.value()[unsafe_offset=0].heightfields.copy()
+                    var pb_bytes = List[UInt8]()
+                    swap(pb_bytes, pb.data)
+                    if len(pb_bytes) > 0:
+                        var pr = BlobReader(pb_bytes^)
+                        runtime_phys.deserialize(pr)
+                    runtime_phys.gravity = -self.gravity.y
+                    swap(phys_opt.value()[unsafe_offset=0], runtime_phys)
+                    # `runtime_phys` now holds the untouched authoring `PhysicsWorld`; park it safely.
+                    self.pie_authoring_physics = Optional[PhysicsWorld](runtime_phys^)
+                    var sync_opt = self.app.resources.get_ptr_mut[PhysicsSyncStateResource]()
+                    if sync_opt:
+                        var runtime_sync = _clone_physics_sync(sync_opt.value()[unsafe_offset=0])
+                        swap(sync_opt.value()[unsafe_offset=0], runtime_sync)
+                        # `runtime_sync` now holds the untouched authoring `PhysicsSyncStateResource`.
+                        self.pie_authoring_physics_sync = Optional[PhysicsSyncStateResource](runtime_sync^)
+                except:
+                    self.pie_authoring_physics = None
+                    self.pie_authoring_physics_sync = None
+
         self.pie.ticks_simulated = 0
         self.pie.last_restore_verified = False
         self.pie.mode = PIE_PLAYING
@@ -11952,7 +12108,7 @@ struct FlintStudioState(Movable):
         if (not self.hot_reload_host.is_loaded()) and self.gameplay_so_path.byte_length() > 0:
             var so_p = self.gameplay_so_path
             _ = self.load_gameplay_plugin(so_p)
-        return len(self.pie.checkpoint_lz4) > 0
+        return len(self.pie.checkpoint_lz4) > 0 or Bool(self.pie_authoring_world)
 
     def pie_pause(mut self) -> Bool:
         self._pie_frame_updated = False
@@ -12022,6 +12178,10 @@ struct FlintStudioState(Movable):
         self.pie.mode = PIE_STOPPED
         self._reset_pie_tweaks_ui()
         self.pie.checkpoint_lz4.clear()
+        self.pie_authoring_world = None
+        self.pie_authoring_physics = None
+        self.pie_authoring_physics_sync = None
+        self._pie_authoring_meta = PieAuthoringMetaSnapshot()
         self.pie.pre_play_hash = 0
         self.pie.ticks_simulated = 0
         self.pie.last_restore_verified = False
@@ -12032,7 +12192,8 @@ struct FlintStudioState(Movable):
         self._pie_entry_style_epochs.clear()
 
     def pie_stop(mut self) raises -> Bool:
-        """Restores exact pre-PIE `World` + `PhysicsWorld` from LZ4 checkpoint and verifies `fnv64` equality."""
+        """Swaps the untouched authoring `World` + `PhysicsWorld` back into Studio (with LZ4 fallback)
+        and verifies bit-exact `fnv64` equality against `pre_play_hash`."""
         self._pie_frame_updated = False
         self._int_edit_wid = UInt64(0)
         self._int_edit_entity_id = -1
@@ -12058,14 +12219,65 @@ struct FlintStudioState(Movable):
         var rps_stop = self.app.resources.get_ptr_mut[RenderPluginStateResource]()
         if rps_stop:
             rps_stop.value()[unsafe_offset=0].editor_camera_override = True
-        if self.pie.mode == PIE_STOPPED or len(self.pie.checkpoint_lz4) == 0:
+        if self.pie.mode == PIE_STOPPED or (
+            (not self.pie_authoring_world) and len(self.pie.checkpoint_lz4) == 0
+        ):
             self.pie.mode = PIE_STOPPED
             self._reset_pie_tweaks_ui()
             self.pie.checkpoint_lz4.clear()
+            self.pie_authoring_world = None
+            self.pie_authoring_physics = None
+            self.pie_authoring_physics_sync = None
+            self._pie_authoring_meta = PieAuthoringMetaSnapshot()
             return False
         var play_end_hash = self.state_hash()
-        var reader = unpack_checkpoint_lz4(self.pie.checkpoint_lz4)
-        self.deserialize(reader)
+        if self.pie_authoring_world and self._pie_authoring_meta.valid:
+            var prev_rt_epoch = self.app.world.restore_epoch
+            var restored_world = self.pie_authoring_world.take()
+            swap(self.app.world, restored_world)
+            self.app.world.restore_epoch = max(self.app.world.restore_epoch, prev_rt_epoch) + 1
+            self.bump_scene_version()
+            self.registry.ensure_registered_in_world(self.app.world)
+
+            self.selected_entity_id = self._pie_authoring_meta.selected_entity_id
+            self.selected_entity_ids = self._pie_authoring_meta.selected_entity_ids.copy()
+            self.selection_anchor_id = self._pie_authoring_meta.selection_anchor_id
+            self.sim_tick = self._pie_authoring_meta.sim_tick
+            self.gravity = self._pie_authoring_meta.gravity
+            self.ground_plane_y = self._pie_authoring_meta.ground_plane_y
+            self.has_ground_plane = self._pie_authoring_meta.has_ground_plane
+            self._ground_body_id = self._pie_authoring_meta.ground_body_id
+            self.stepped_clock = self._pie_authoring_meta.stepped_clock
+            self.preview_impact_blend = self._pie_authoring_meta.preview_impact_blend
+            self.preview_impact_invert = self._pie_authoring_meta.preview_impact_invert
+            self.preview_shockwave_active = self._pie_authoring_meta.preview_shockwave_active
+            self.preview_shockwave_radius = self._pie_authoring_meta.preview_shockwave_radius
+
+            if self.pie_authoring_physics:
+                var restored_phys = self.pie_authoring_physics.take()
+                var phys_opt = self.app.resources.get_ptr_mut[PhysicsWorld]()
+                if phys_opt:
+                    swap(phys_opt.value()[unsafe_offset=0], restored_phys)
+                    phys_opt.value()[unsafe_offset=0].gravity = -self.gravity.y
+                if self.pie_authoring_physics_sync:
+                    var restored_sync = self.pie_authoring_physics_sync.take()
+                    var sync_opt = self.app.resources.get_ptr_mut[PhysicsSyncStateResource]()
+                    if sync_opt:
+                        swap(sync_opt.value()[unsafe_offset=0], restored_sync)
+                self._propagate_transforms_immediate()
+                self._sync_compat_view()
+            else:
+                self.pie_authoring_physics_sync = None
+                self._reset_physics_world_and_sync()
+            self._pie_authoring_meta = PieAuthoringMetaSnapshot()
+            self._prune_selection()
+        else:
+            self.pie_authoring_world = None
+            self.pie_authoring_physics = None
+            self.pie_authoring_physics_sync = None
+            self._pie_authoring_meta = PieAuthoringMetaSnapshot()
+            var reader = unpack_checkpoint_lz4(self.pie.checkpoint_lz4)
+            self.deserialize(reader)
         self.gpu_materials.clear_entity_slots()
         if play_end_hash != self.pie.pre_play_hash:
             self.push_toast("Stopped: changes made during Play were discarded", 0, 2.5)

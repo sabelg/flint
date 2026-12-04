@@ -201,18 +201,20 @@ def _run_mcp_replays(
     mut ren: FlintAaaVulkanRenderer,
 ):
     """Re-runs the gated calls the user approved in the Agents panel, exactly as the agent sent them."""
-    var keys = List[Int]()
-    var tools = List[String]()
-    var args = List[String]()
-    var steps = List[UInt64]()
-    var eids = List[UInt64]()
-    swap(keys, studio.mcp_replay_client)
-    swap(tools, studio.mcp_replay_tool)
-    swap(args, studio.mcp_replay_args)
-    swap(steps, studio.mcp_replay_step)
-    swap(eids, studio.mcp_replay_editor_id)
-    for i in range(len(tools)):
-        _ = mcp.replay_approved_call_with_renderer(keys[i], tools[i], args[i], steps[i], eids[i], studio, assets, pool, ren)
+    var replays = studio.take_mcp_replays()
+    for i in range(len(replays)):
+        ref ev = replays[i]
+        _ = mcp.replay_approved_call_with_renderer(
+            ev.effective_client_key(),
+            ev.tool_name,
+            ev.params_json,
+            ev.replay_step_id,
+            ev.target_editor_id,
+            studio,
+            assets,
+            pool,
+            ren,
+        )
 
 
 def _sync_mcp_gate_from_bus(mut mcp: McpServerV2, mut studio: FlintStudioState):
