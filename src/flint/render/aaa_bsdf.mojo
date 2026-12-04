@@ -14,7 +14,7 @@ from flint.core.math import Vec3
 from flint.render.spirv import AaaSpirvModule
 from flint.render.aaa_visbuffer import emit_vec3_dot, emit_vec3_normalize
 
-# Enterprise Material SSBO layout: 24 x UInt32 (96 bytes) per material
+# Enterprise Material SSBO layout: 28 x UInt32 (112 bytes, 16-byte aligned) per material
 # [0..2]:   base_color linear RGB (Float32)
 # [3]:      specular_factor (Float32, KHR_materials_specular 0.0..1.0, default 1.0)
 # [4]:      roughness (Float32, 0.04..1.0)
@@ -30,14 +30,23 @@ from flint.render.aaa_visbuffer import emit_vec3_dot, emit_vec3_normalize
 # [16..18]: sheen_color (Float32 RGB)
 # [19]:     sheen_roughness (Float32)
 # [20..22]: subsurface_color (Float32 RGB)
-# [23]:     packed_tex_ids:
-#             bits 0..7   = albedo BC7 bindless index (0xFF = none)
-#             bits 8..15  = normal BC5 bindless index (0xFF = none)
-#             bits 16..23 = orm BC7 bindless index (0xFF = none)
-#             bits 24..29 = detail normal BC5 / 4x4 interior room atlas bindless index (0x3F = none)
+# [23]:     legacy_packed_tex_ids_and_flags (backward-compatible 8-bit slots + feature flags):
+#             bits 0..7   = albedo BC7 bindless index if < 255 else 0xFF
+#             bits 8..15  = normal BC5 bindless index if < 255 else 0xFF
+#             bits 16..23 = orm BC7 bindless index if < 255 else 0xFF
+#             bits 24..29 = detail normal BC5 / 4x4 interior room atlas bindless index if < 63 else 0x3F
 #             bit  30     = interior_parallax_enabled (0x40000000 = AAA_MAT_INTERIOR_PARALLAX)
-#             bit  31     = subsurface_enabled (0x80000000)
-comptime AAA_MATERIAL_WORDS: Int = 24
+#             bit  31     = subsurface_enabled (0x80000000 = AAA_MAT_SSS_BIT)
+# [24]:     packed_tex_alb_nrm_u16 (full 16-bit bindless IDs across 0..4095; 0xFFFF = unbound):
+#             bits 0..15  = albedo bindless index (0..4095, 0xFFFF = none)
+#             bits 16..31 = normal bindless index (0..4095, 0xFFFF = none)
+# [25]:     packed_tex_orm_det_u16 (full 16-bit bindless IDs across 0..4095; 0xFFFF = unbound):
+#             bits 0..15  = orm bindless index (0..4095, 0xFFFF = none)
+#             bits 16..31 = detail normal / room atlas bindless index (0..4095, 0xFFFF = none)
+# [26..27]: reserved (0) — 16-byte GPU alignment & future expansion
+comptime AAA_MATERIAL_WORDS: Int = 28
+comptime AAA_MAT_TEX_NONE_U16: UInt32 = 0xFFFF
+comptime AAA_MAT_MAX_TEX_ID: Int = 4096
 comptime AAA_MAT_DET_NONE: UInt32 = 0x3F
 comptime AAA_MAT_INTERIOR_PARALLAX: UInt32 = 0x40000000
 comptime AAA_MAT_SSS_BIT: UInt32 = 0x80000000
@@ -152,10 +161,32 @@ struct AaaMaterial(Copyable, Movable):
             if (self.detail_normal_tex >= 0 and self.detail_normal_tex < Int(AAA_MAT_DET_NONE))
             else AAA_MAT_DET_NONE
         )
+        var t_alb16 = (
+            UInt32(self.albedo_tex)
+            if (self.albedo_tex >= 0 and self.albedo_tex < AAA_MAT_MAX_TEX_ID)
+            else AAA_MAT_TEX_NONE_U16
+        )
+        var t_nrm16 = (
+            UInt32(self.normal_tex)
+            if (self.normal_tex >= 0 and self.normal_tex < AAA_MAT_MAX_TEX_ID)
+            else AAA_MAT_TEX_NONE_U16
+        )
+        var t_orm16 = (
+            UInt32(self.orm_tex)
+            if (self.orm_tex >= 0 and self.orm_tex < AAA_MAT_MAX_TEX_ID)
+            else AAA_MAT_TEX_NONE_U16
+        )
+        var t_det16 = (
+            UInt32(self.detail_normal_tex)
+            if (self.detail_normal_tex >= 0 and self.detail_normal_tex < AAA_MAT_MAX_TEX_ID)
+            else AAA_MAT_TEX_NONE_U16
+        )
         var sss_amt = _fin_clamp_bsdf(self.subsurface_amount, Float32(0.0), Float32(1.0), Float32(0.0))
         var int_bit = AAA_MAT_INTERIOR_PARALLAX if self.interior_parallax_enabled else UInt32(0)
         var sss_bit = AAA_MAT_SSS_BIT if sss_amt > Float32(0.001) else UInt32(0)
         var packed_tex = t_alb | (t_nrm << 8) | (t_orm << 16) | (t_det << 24) | int_bit | sss_bit
+        var packed_alb_nrm_u16 = t_alb16 | (t_nrm16 << 16)
+        var packed_orm_det_u16 = t_orm16 | (t_det16 << 16)
 
         var bc = _fin_vec3_bsdf(self.base_color, Vec3(0.8, 0.8, 0.8))
         var em = _fin_vec3_bsdf(self.emissive, Vec3(0.0, 0.0, 0.0))
@@ -209,6 +240,45 @@ struct AaaMaterial(Copyable, Movable):
         out.append(bitcast[DType.uint32](_fin_f32_bsdf(sss_c.y * sss_amt, Float32(0.0))))
         out.append(bitcast[DType.uint32](_fin_f32_bsdf(sss_c.z * sss_amt, Float32(0.0))))
         out.append(packed_tex)
+        out.append(packed_alb_nrm_u16)
+        out.append(packed_orm_det_u16)
+        out.append(UInt32(0))
+        out.append(UInt32(0))
+
+
+def decode_material_tex_ids_cpu(words: List[UInt32], offset: Int = 0) -> Tuple[Int, Int, Int, Int]:
+    """Decodes 16-bit `(albedo_tex, normal_tex, orm_tex, detail_normal_tex)` from packed `AaaMaterial` words
+    (returning `-1` for unbound `0xFFFF` slots)."""
+    if offset < 0 or offset + AAA_MATERIAL_WORDS > len(words):
+        return (-1, -1, -1, -1)
+    var w24 = words[offset + 24]
+    var w25 = words[offset + 25]
+    var t_alb = w24 & UInt32(0xFFFF)
+    var t_nrm = (w24 >> UInt32(16)) & UInt32(0xFFFF)
+    var t_orm = w25 & UInt32(0xFFFF)
+    var t_det = (w25 >> UInt32(16)) & UInt32(0xFFFF)
+    return (
+        Int(t_alb) if t_alb < UInt32(AAA_MAT_MAX_TEX_ID) else -1,
+        Int(t_nrm) if t_nrm < UInt32(AAA_MAT_MAX_TEX_ID) else -1,
+        Int(t_orm) if t_orm < UInt32(AAA_MAT_MAX_TEX_ID) else -1,
+        Int(t_det) if t_det < UInt32(AAA_MAT_MAX_TEX_ID) else -1,
+    )
+
+
+def emit_decode_material_tex_ids(
+    mut s: AaaSpirvModule,
+    b_materials: UInt32,
+    m_base: UInt32,
+) -> Tuple[UInt32, UInt32, UInt32, UInt32]:
+    """SPIR-V decoder for 16-bit `(t_alb, t_nrm, t_orm, t_det)` bindless texture slots (`0..4095`, `0xFFFF = unbound`)."""
+    var w24 = s.load_word(b_materials, s.iadd(m_base, s.uint(24)))
+    var w25 = s.load_word(b_materials, s.iadd(m_base, s.uint(25)))
+    var mask16 = s.uint(0xFFFF)
+    var t_alb = s.bit_and(w24, mask16)
+    var t_nrm = s.bit_and(s.shr(w24, s.uint(16)), mask16)
+    var t_orm = s.bit_and(w25, mask16)
+    var t_det = s.bit_and(s.shr(w25, s.uint(16)), mask16)
+    return (t_alb, t_nrm, t_orm, t_det)
 
 
 def reoriented_normal_blend_cpu(n_macro: Vec3, n_detail: Vec3, strength: Float32) -> Vec3:

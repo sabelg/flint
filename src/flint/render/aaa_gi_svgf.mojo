@@ -37,8 +37,8 @@ from flint.render.aaa_visbuffer import (
 )
 from flint.render.aaa_bsdf import (
     AAA_MATERIAL_WORDS,
-    AAA_MAT_DET_NONE,
     AAA_MAT_INTERIOR_PARALLAX,
+    emit_decode_material_tex_ids,
     emit_rnm_blend,
 )
 from flint.render.material_graph import (
@@ -223,7 +223,7 @@ def surface_cache_update_shader(enable_ray_query: Bool) -> List[UInt32]:
         tlas_var = s.acceleration_structure(BIND_AAA_TLAS)
 
     var inst_idx = s.iadd(s.push_word(2), s.invocation_axis(0))
-    var local_tri = s.invocation_axis(1)
+    var local_tri = s.iadd(s.push_word(3), s.invocation_axis(1))
     var inst_count = s.push_word(0)
     var bounce_pass = s.push_word(1)
     s.return_if(s.uge(inst_idx, inst_count))
@@ -267,12 +267,12 @@ def surface_cache_update_shader(enable_ray_query: Bool) -> List[UInt32]:
     var em_g_v = s.fvar(s.load_float(b_materials, s.iadd(m_base, s.uint(9))))
     var em_b_v = s.fvar(s.load_float(b_materials, s.iadd(m_base, s.uint(10))))
     var tex_pk = s.load_word(b_materials, s.iadd(m_base, s.uint(23)))
-    var t_alb_sc = s.bit_and(tex_pk, s.uint(0xFF))
+    var t_alb_sc = s.bit_and(s.load_word(b_materials, s.iadd(m_base, s.uint(24))), s.uint(0xFFFF))
 
     var cu = s.fmul(s.fadd(s.fadd(s.load_float(b_verts, s.iadd(i0, s.uint(9))), s.load_float(b_verts, s.iadd(i1, s.uint(9)))), s.load_float(b_verts, s.iadd(i2, s.uint(9)))), third)
     var cv = s.fmul(s.fadd(s.fadd(s.load_float(b_verts, s.iadd(i0, s.uint(10))), s.load_float(b_verts, s.iadd(i1, s.uint(10)))), s.load_float(b_verts, s.iadd(i2, s.uint(10)))), third)
 
-    s.begin_if(s.ult(t_alb_sc, s.uint(0xFF)))
+    s.begin_if(s.ult(t_alb_sc, s.uint(UInt32(AAA_MAX_BINDLESS))))
     var s_tx = s.sample_bindless_lod(bindless_arr, t_alb_sc, s.vec2(cu, cv), s.float(1.0))
     var tx_r = s.extract_f(s_tx, 0)
     var tx_g = s.extract_f(s_tx, 1)
@@ -808,10 +808,9 @@ def aaa_shade_unlit_shader(use_tile_list: Bool = True) -> List[UInt32]:
     var em_r_v = s.fvar(s.load_float(b_materials, s.iadd(m_base, s.uint(8))))
     var em_g_v = s.fvar(s.load_float(b_materials, s.iadd(m_base, s.uint(9))))
     var em_b_v = s.fvar(s.load_float(b_materials, s.iadd(m_base, s.uint(10))))
-    var tex_pack = s.load_word(b_materials, s.iadd(m_base, s.uint(23)))
-    var t_alb = s.bit_and(tex_pack, s.uint(0xFF))
+    var t_alb = s.bit_and(s.load_word(b_materials, s.iadd(m_base, s.uint(24))), s.uint(0xFFFF))
 
-    s.begin_if(s.ult(t_alb, s.uint(0xFF)))
+    s.begin_if(s.ult(t_alb, s.uint(UInt32(AAA_MAX_BINDLESS))))
     var s_alb = s.sample_bindless_grad(bindless_arr, t_alb, s.vec2(uv_u, uv_v), s.vec2(ddx_u, ddx_v), s.vec2(ddy_u, ddy_v))
     var sa_r = s.extract_f(s_alb, 0)
     var sa_g = s.extract_f(s_alb, 1)
@@ -968,12 +967,15 @@ def aaa_deferred_shade_class_shader(
     var sss_g = s.load_float(b_materials, s.iadd(m_base, s.uint(21)))
     var sss_b = s.load_float(b_materials, s.iadd(m_base, s.uint(22)))
     var tex_pack = s.load_word(b_materials, s.iadd(m_base, s.uint(23)))
-
-    var t_alb = s.bit_and(tex_pack, s.uint(0xFF))
-    var t_nrm = s.bit_and(s.shr(tex_pack, s.uint(8)), s.uint(0xFF))
-    var t_orm = s.bit_and(s.shr(tex_pack, s.uint(16)), s.uint(0xFF))
-    var t_det = s.bit_and(s.shr(tex_pack, s.uint(24)), s.uint(AAA_MAT_DET_NONE))
+    var tex_ids = emit_decode_material_tex_ids(s, b_materials, m_base)
+    var t_alb = tex_ids[0]
+    var t_nrm = tex_ids[1]
+    var t_orm = tex_ids[2]
+    var t_det = tex_ids[3]
     var has_int_parallax = s.ine(s.bit_and(tex_pack, s.uint(AAA_MAT_INTERIOR_PARALLAX)), s.uint(0))
+    var max_bindless_u = s.uint(UInt32(AAA_MAX_BINDLESS))
+    var max_splat_base_u = s.uint(UInt32(AAA_MAX_BINDLESS - 8))
+    var max_bindless_last_u = s.uint(UInt32(AAA_MAX_BINDLESS - 1))
 
     var mat_ao = s.fvar(pre.vtx_ao)
 
@@ -993,7 +995,7 @@ def aaa_deferred_shade_class_shader(
             s.bit_and(s.load_word(b_globals, s.uint(UInt32(AAA_GLOBALS_TERRAIN_META_WORD))), s.uint(1)),
             s.uint(0),
         )
-        s.begin_if(s.logical_and(is_terrain_splat, s.logical_or(s.ult(t_alb, s.uint(250)), tc_active)))
+        s.begin_if(s.logical_and(is_terrain_splat, s.logical_or(s.ult(t_alb, max_splat_base_u), tc_active)))
         var inv255 = s.float(1.0 / 255.0)
         var w_sand = s.fmul(s.fma(s.float_from_uint(s.bit_and(s.shr(meta0, s.uint(8)), s.uint(0xFF))), b0, s.fma(s.float_from_uint(s.bit_and(s.shr(meta1, s.uint(8)), s.uint(0xFF))), b1, s.fmul(s.float_from_uint(s.bit_and(s.shr(meta2, s.uint(8)), s.uint(0xFF))), b2))), inv255)
         var w_rock = s.fmul(s.fma(s.float_from_uint(s.bit_and(s.shr(meta0, s.uint(16)), s.uint(0xFF))), b0, s.fma(s.float_from_uint(s.bit_and(s.shr(meta1, s.uint(16)), s.uint(0xFF))), b1, s.fmul(s.float_from_uint(s.bit_and(s.shr(meta2, s.uint(16)), s.uint(0xFF))), b2))), inv255)
@@ -1012,14 +1014,14 @@ def aaa_deferred_shade_class_shader(
         for k_sp in range(4):
             var clip_alb_pk = s.load_word(b_globals, s.uint(UInt32(AAA_GLOBALS_TERRAIN_CLIPMAP_WORD + 8 + (k_sp >> 1))))
             var clip_alb_slot = s.bit_and(s.shr(clip_alb_pk, s.uint(UInt32((k_sp & 1) * 16))), s.uint(0xFFFF))
-            var has_clip_alb = s.logical_and(tc_active, s.ult(clip_alb_slot, s.uint(UInt32(AAA_MAX_BINDLESS))))
-            var has_legacy_alb = s.ult(t_alb, s.uint(250))
+            var has_clip_alb = s.logical_and(tc_active, s.ult(clip_alb_slot, max_bindless_u))
+            var has_legacy_alb = s.ult(t_alb, max_splat_base_u)
             var lr_k_v = s.fvar(s.float(proc_r[k_sp]))
             var lg_k_v = s.fvar(s.float(proc_g[k_sp]))
             var lb_k_v = s.fvar(s.float(proc_b[k_sp]))
             var h_bias_v = s.fvar(s.float(0.0))
             s.begin_if(s.logical_or(has_clip_alb, has_legacy_alb))
-            var legacy_slot_a = s.umin(s.uint(255), s.iadd(t_alb, s.uint(UInt32(k_sp * 2))))
+            var legacy_slot_a = s.umin(max_bindless_last_u, s.iadd(t_alb, s.uint(UInt32(k_sp * 2))))
             var slot_a = s.select_u(has_clip_alb, clip_alb_slot, legacy_slot_a)
             var s_sp = s.sample_bindless_grad(bindless_arr, slot_a, uv_vec, ddx_vec, ddy_vec)
             s.store(lr_k_v, s.extract_f(s_sp, 0))
@@ -1068,17 +1070,17 @@ def aaa_deferred_shade_class_shader(
         s.store(alb_b, s.fmul(s.load_f(alb_b), sp_ab))
         s.store(rough, s.nclamp(sp_rg, s.float(0.04), s.float(1.0)))
 
-        s.begin_if(s.logical_or(s.ult(t_nrm, s.uint(250)), tc_active))
+        s.begin_if(s.logical_or(s.ult(t_nrm, max_splat_base_u), tc_active))
         var acc_nx = s.fvar(s.float(0.0))
         var acc_ny = s.fvar(s.float(0.0))
         var acc_nz = s.fvar(s.float(0.0))
         for k_sp in range(4):
             var clip_nrm_pk = s.load_word(b_globals, s.uint(UInt32(AAA_GLOBALS_TERRAIN_CLIPMAP_WORD + 10 + (k_sp >> 1))))
             var clip_nrm_slot = s.bit_and(s.shr(clip_nrm_pk, s.uint(UInt32((k_sp & 1) * 16))), s.uint(0xFFFF))
-            var has_clip_nrm = s.logical_and(tc_active, s.ult(clip_nrm_slot, s.uint(UInt32(AAA_MAX_BINDLESS))))
-            var has_legacy_nrm = s.ult(t_nrm, s.uint(250))
+            var has_clip_nrm = s.logical_and(tc_active, s.ult(clip_nrm_slot, max_bindless_u))
+            var has_legacy_nrm = s.ult(t_nrm, max_splat_base_u)
             s.begin_if(s.logical_and(s.fgt(nw_list[k_sp], s.float(0.01)), s.logical_or(has_clip_nrm, has_legacy_nrm)))
-            var legacy_slot_n = s.umin(s.uint(255), s.iadd(t_nrm, s.uint(UInt32(k_sp * 2))))
+            var legacy_slot_n = s.umin(max_bindless_last_u, s.iadd(t_nrm, s.uint(UInt32(k_sp * 2))))
             var slot_n = s.select_u(has_clip_nrm, clip_nrm_slot, legacy_slot_n)
             var sn_sp = s.sample_bindless_grad(bindless_arr, slot_n, uv_vec, ddx_vec, ddy_vec)
             var snx = s.fma(s.extract_f(sn_sp, 0), s.float(2.0), s.float(-1.0))
@@ -1096,7 +1098,7 @@ def aaa_deferred_shade_class_shader(
 
         s.begin_else()
 
-    s.begin_if(s.ult(t_alb, s.uint(0xFF)))
+    s.begin_if(s.ult(t_alb, max_bindless_u))
     var s_alb = s.sample_bindless_grad(bindless_arr, t_alb, uv_vec, ddx_vec, ddy_vec)
     var sa_r = s.extract_f(s_alb, 0)
     var sa_g = s.extract_f(s_alb, 1)
@@ -1123,7 +1125,7 @@ def aaa_deferred_shade_class_shader(
     s.store(em_g_v, s.fmul(s.load_f(em_g_v), vcg))
     s.store(em_b_v, s.fmul(s.load_f(em_b_v), vcb))
 
-    s.begin_if(s.ult(t_orm, s.uint(0xFF)))
+    s.begin_if(s.ult(t_orm, max_bindless_u))
     var s_orm = s.sample_bindless_grad(bindless_arr, t_orm, uv_vec, ddx_vec, ddy_vec)
     s.store(mat_ao, s.fmul(s.load_f(mat_ao), s.extract_f(s_orm, 0)))
     s.store(rough, s.nclamp(s.fmul(s.load_f(rough), s.extract_f(s_orm, 1)), s.float(0.04), s.float(1.0)))
@@ -1141,7 +1143,7 @@ def aaa_deferred_shade_class_shader(
     s.end_if()
 
     # Macro + Micro-Detail BC5 Tangent Normal Mapping (`RNM`)
-    s.begin_if(s.ult(t_nrm, s.uint(0xFF)))
+    s.begin_if(s.ult(t_nrm, max_bindless_u))
     var s_nrm = s.sample_bindless_grad(bindless_arr, t_nrm, uv_vec, ddx_vec, ddy_vec)
     var mx = s.fma(s.extract_f(s_nrm, 0), s.float(2.0), s.float(-1.0))
     var my = s.fma(s.extract_f(s_nrm, 1), s.float(2.0), s.float(-1.0))
@@ -1152,10 +1154,10 @@ def aaa_deferred_shade_class_shader(
     var has_det_nrm = (
         s.logical_and(
             s.logical_not(has_int_parallax),
-            s.logical_and(s.ult(t_det, s.uint(AAA_MAT_DET_NONE)), s.fgt(det_str, s.float(0.001))),
+            s.logical_and(s.ult(t_det, max_bindless_u), s.fgt(det_str, s.float(0.001))),
         )
         if emit_parallax
-        else s.logical_and(s.ult(t_det, s.uint(AAA_MAT_DET_NONE)), s.fgt(det_str, s.float(0.001)))
+        else s.logical_and(s.ult(t_det, max_bindless_u), s.fgt(det_str, s.float(0.001)))
     )
     s.begin_if(has_det_nrm)
     var det_uv = s.vec2(s.fmul(uv_u, det_scale), s.fmul(uv_v, det_scale))
