@@ -36,6 +36,10 @@ struct Tile(Copyable, Movable):
         return mat^
 
 
+def grille_chrome() -> StageMaterial:
+    return mat_pbr(Vec3(.71, .76, .78), roughness=.23, metallic=.84)
+
+
 def enamel(mut s: Stage3D) -> StageMaterial:
     var c = TexCanvas(64,64)
     for y in range(c.height):

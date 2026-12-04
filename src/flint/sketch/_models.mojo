@@ -323,12 +323,12 @@ struct StageModels(Movable):
 
     def load(
         mut self, path: String, mut renderer: ScalableRenderer,
-        server: Optional[Pointer[AssetServer, ImmutAnyOrigin]] = None,
+        mut dependencies: List[String], server: Optional[Pointer[AssetServer, ImmutAnyOrigin]] = None,
     ) -> Int:
         var existing = self.paths.get(path)
         if existing:
             return existing.value()
-        var model = read_sketch_model(path, server)
+        var model = read_sketch_model(path, server, dependencies)
         if not model.loaded() or len(model.nodes) == 0:
             return -1
         model.ensure_topology()

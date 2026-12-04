@@ -2,7 +2,7 @@
 from std.math import abs, cos, max, min, sin
 from flint.core.detmath import det_atan2
 from flint.sketch.browser import find_draw, set_position, set_rotation, state_get, state_get_int, state_set, state_set_int
-from flint.sketch.browser_lights import set_sun_shadow
+from flint.sketch.browser_lights import set_sun_shadow, set_spot_pose, set_spot_radiance, set_spot_shadow
 from dynamics import RAD, TRACK, RoadState, turning_curvature, wheel_steer, wrist
 
 
@@ -56,6 +56,18 @@ def control(key: Int32,value: Float32) abi("C"):
         state_set(9,Float32(max(0,min(4,Int(value)))))
     elif k == 10:
         state_set(10,Float32(max(0,min(2,Int(value)))))
+    elif k == 12:
+        # Two point lights precede the workshop spot in the captured light table.
+        var position = Int(value)
+        _ = set_spot_radiance(2, 1, .94, .83, Float32(12) if position > 0 else Float32(0))
+        if position > 0:
+            var x = Float32(position - 2) * .82
+            _ = set_spot_pose(2, x, 1.98, 1.90, 0, .99, 1.46)
+        _ = set_spot_shadow(2, Float32(1) if position > 0 and state_get(13) == 0 else Float32(0))
+        state_set(12, value)
+    elif k == 13:
+        state_set(13, value)
+        _ = set_spot_shadow(2, Float32(1) if state_get(12) > 0 and value == 0 else Float32(0))
     elif k == 11:
         state_set(11,Float32(1) if value > 0.5 else Float32(0))
 

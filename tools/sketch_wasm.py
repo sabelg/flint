@@ -13,12 +13,12 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 TRIPLE = b"wasm32-unknown-unknown"
 SCENE_IMPORTS = (
-    "flint_set_rotation flint_set_position flint_set_scale flint_set_color "
+    "flint_crossfade_clip flint_set_clip_rate flint_set_rotation flint_set_position flint_set_scale flint_set_color "
     "flint_key_down flint_pointer_down flint_pointer_x flint_pointer_y "
     "flint_set_emission flint_set_surface flint_create_mesh flint_set_vertex "
     "flint_set_triangle flint_mesh_vertex_count flint_vertex_component flint_remove_mesh "
     "flint_copy_material flint_set_uv flint_set_vertex_color flint_pointer_ray "
-    "flint_add_point_light flint_set_point_light flint_remove_point_light flint_set_sun_shadow flint_set_controls flint_find_draw flint_group_control flint_orbit_controls "
+    "flint_add_point_light flint_set_point_light flint_remove_point_light flint_set_sun_shadow flint_set_spot_shadow flint_set_spot_pose flint_set_spot_radiance flint_set_controls flint_find_draw flint_group_control flint_orbit_controls "
     "flint_set_positions flint_set_uvs flint_set_vertex_colors flint_set_triangles flint_pick_ray "
     "flint_create_texture flint_clone_albedo_texture flint_set_albedo_texture flint_texture_extent "
     "flint_fill_texture_rect flint_write_texture_region flint_remove_texture"

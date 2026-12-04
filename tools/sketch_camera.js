@@ -43,8 +43,19 @@ function createFlintCamera() {
     return ray;
   }
 
+  // Normalized viewport coordinates for labels placed on simulation objects.
+  function project(x,y,z) {
+    if (!eye) return null;
+    const dx=x-eye[0],dy=y-eye[1],dz=z-eye[2];
+    const dot=axis=>dx*axis[0]+dy*axis[1]+dz*axis[2];
+    const depth=dot(forward);
+    if (!(depth>0)) return null;
+    const half=orthoHalfHeight>0?orthoHalfHeight:tanHalfFov*depth;
+    return [.5+dot(right)/(2*half*aspect),.5-dot(up)/(2*half)];
+  }
+
   return {
-    setView, rayAt,
+    setView, rayAt, project,
     setMemory(value) { memory = value; },
     imports: { flint_pointer_ray: pointerRay },
   };

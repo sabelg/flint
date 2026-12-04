@@ -5,6 +5,11 @@ source "$(dirname "$0")/../common/creative_helpers.sh"
 make_isolated_tmp flint_web_pick
 cd "$TMPD"
 
+if command -v node >/dev/null; then
+    node "$CREATIVE_COMMON_DIR/web_pick_tree_check.js"
+    record_case_pass accelerated_triangle_picking_matches_scalar
+fi
+
 cat > scene.mojo <<'MOJO'
 from flint.core.math import Vec3
 from flint.procedural.shapes import box

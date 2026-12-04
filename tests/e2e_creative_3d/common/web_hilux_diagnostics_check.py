@@ -59,6 +59,13 @@ def check(executable, page):
                 assert js("document.querySelector('#partname').textContent") == name
                 assert js("document.querySelector('#isolate').getAttribute('aria-pressed')") == "true"
                 click("#drawer")
+        lookup("P0118")
+        js("document.querySelector('#ect-trace').open=true")
+        js("var cause=document.querySelector('#cause');cause.value='2';cause.onchange()")
+        for i, witness in enumerate(("conducts","open between","−40 °C"),1):
+            click(f"#ect-stations button:nth-child({i})")
+            assert witness in js("document.querySelector('#ect-reading').textContent")
+            click("#drawer")
         for invalid, message in [("P0999", "No Hilux scenario"), ("P0", "five-character")]:
             lookup(invalid)
             assert js("document.querySelector('#caseDetails').hidden")

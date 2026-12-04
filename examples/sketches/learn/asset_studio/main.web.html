@@ -1,0 +1,6 @@
+<style>
+#asset-studio{position:absolute;z-index:6;top:12px;left:12px;max-width:min(380px,86vw);padding:12px 15px;color:#faf0d2;background:#162d29ed;border-radius:12px;font:16px/1.4 system-ui;max-height:80dvh;overflow:auto}
+#asset-studio h2{font:26px Georgia,serif;margin:4px 0 8px}#asset-studio a{color:#efd7a1}#asset-studio select,#asset-studio button,#asset-studio input{font:inherit;max-width:100%;border:0;border-radius:4px;padding:5px;margin:3px}#asset-studio label{display:inline-block}#asset-studio input{width:4em}#asset-studio output{display:block;font-size:14px;margin-top:5px}
+</style>
+<section id="asset-studio"><a href="./">Flint Art Gallery</a><h2>Asset studio</h2><button class="add" disabled>Add from shelf</button><div class="tools" hidden><label>Object <select class="objects"></select></label><details><summary>Placement</summary><label>X (m)<input type="number" step=".1" class="x"></label><label>Z (m)<input type="number" step=".1" class="z"></label><label>Scale<input type="number" min=".01" max="100" step="any" class="scale"></label><label>Turn (°)<input type="number" step="15" class="yaw"></label><label class="clips" hidden>Clip <select></select></label><button class="remove">Remove object</button></details></div><output role="status">Opening studio…</output></section>
+<script type="module" src="./scan/asset-studio.mjs"></script>

@@ -25,6 +25,9 @@
 #shopTab[data-fault=true]::after{content:"";display:inline-block;margin-left:4px;width:6px;height:6px;background:#ffc16a;border-radius:50%}
 @media(max-width:720px){body:has(#inspector.open)>canvas{top:calc(var(--head) + 44px);height:calc(100dvh - var(--head) - 44px - min(50dvh,430px))}}
 @media(max-width:440px){.toolbar{gap:2px}.toolbar button,.toolbar select{font-size:12px!important;padding:7px 4px!important}.toolbar select{min-width:0;max-width:72px}}
+#work-lamp{position:absolute;right:16px;top:calc(var(--head) + 62px);display:flex;align-items:center;gap:.65rem;background:#192220f0;border:1px solid var(--line);border-radius:6px;padding:4px 9px;font-size:12px}
+#work-lamp label{display:flex;align-items:center;gap:.35rem}#work-lamp select{width:auto}
+@media(max-width:720px){#work-lamp{top:calc(var(--head) + 50px);right:8px}}
 </style>
 <div id="lab">
 <header><div><small class="make">Toyota · 2005</small><h2>Hilux <span>Double Cab</span></h2></div><div class="meta"><b>F</b>Flint Vehicle Lab</div><button class="mobile-toggle" id="drawer" aria-controls="inspector" aria-expanded="false">Parts &amp; controls</button></header>
@@ -33,7 +36,8 @@
 <section id="partspane" class="pane catalog"><div class="section-label">Parts catalogue <span id="count"></span></div>
 <input type="search" id="find" aria-label="Search all modelled parts" placeholder="Find a part…">
 <button id="path" hidden></button><div class="rows" id="rows"></div>
-<button id="restore" hidden>Restore hidden parts</button></section>
+<button id="restore" hidden>Restore hidden parts</button>
+<details><summary>Part visibility edits</summary><div class="actions"><button id="undo-edit">Undo</button><button id="redo-edit">Redo</button><button id="save-edits">Export</button><button id="load-edits">Import</button><input id="edit-file" type="file" accept=".json,application/json" hidden></div><small id="edit-notice" role="status"></small></details></section>
 <section id="drivepane" class="pane" hidden><div class="section-label">Road-load simulation</div>
 <p class="note" id="roadFault" hidden></p>
 <button id="ignition" aria-pressed="false">Start diesel</button>
@@ -48,11 +52,13 @@
 <section id="shopPane" class="pane" hidden>
 <form id="caseLookup"><label for="dtc" class="section-label">Diagnostic trouble code</label><div class="code-entry"><input type="search" id="dtc" placeholder="e.g. P0118" spellcheck="false" autocomplete="off" autocapitalize="characters"><button>Look up</button></div></form>
 <div class="examples" aria-label="Supported codes"></div>
+<label for="case-seed">Practice case seed</label><div class="code-entry"><input id="case-seed" type="number" min="0" max="4294967295" step="1" value="1"><button id="seed-case">Run case</button></div>
 <p id="caseMessage" role="status" class="note">Enter a scanner code or select one above.</p>
 <div id="caseDetails" hidden>
 <h3 id="caseTitle"></h3>
 <p id="meaning" class="note"></p>
 <div class="section-label">Inspect this circuit</div><div id="components"></div>
+<details id="ect-trace" hidden><summary>Trace the P0118 circuit in 3D</summary><p class="note">Hilux 2KD-FTV · Argentina TASA · DR201E, pp. 05-114–119. Select a station to locate the part.</p><div id="ect-stations"></div><output id="ect-reading" aria-live="polite"></output></details>
 <label class="field">Simulated cause<select id="cause"></select></label>
 <dl class="bench-data" aria-label="Simulated warm-idle circuit readings"><div><dt>Test condition</dt><dd>Warm idle</dd></div><div><dt id="signalLabel"></dt><dd id="signal"></dd></div><div><dt>Circuit baseline</dt><dd id="baseline"></dd></div></dl>
 <button id="substitute" aria-pressed="false">Try a known-good sensor</button>
@@ -62,27 +68,31 @@
 <div class="railfoot"><button id="panels" aria-pressed="false">Open panels</button><button id="home">Reset view</button></div>
 </aside>
 <div class="toolbar" aria-label="Display controls"><button data-mode="solid" class="on" aria-pressed="true">Assembled</button><button data-mode="bay" aria-pressed="false">Engine bay</button><button data-mode="cut" aria-pressed="false">Cutaway</button><button data-mode="explode" aria-pressed="false">Exploded</button><select id="view" aria-label="Camera view"><option value="hero">Front ¾</option><option value="rear">Rear ¾</option><option value="side">Side</option><option value="top">Top</option><option value="below">Underbody</option></select></div>
+<div id="work-lamp" hidden><label>Work light <select id="lamp-position"><option value="0">Off</option><option value="1" selected>Left wing</option><option value="2">Centre</option><option value="3">Right wing</option></select></label><label><input id="lamp-shadows" type="checkbox" checked> Shadows</label></div>
 <div id="partcard" hidden><small class="part-system" id="partfamily"></small><h3 id="partname"></h3><div class="actions"><button id="isolate">Isolate</button><button id="locate">Locate in truck</button><button id="hidepart">Hide</button><button id="clear">Clear</button></div></div>
 <div id="stats" aria-label="Simulated telemetry"><div class="stat"><small>Speed · km/h</small><strong id="speed">0.0</strong></div><div class="stat"><small>Diesel · rpm</small><strong id="rpm">0</strong></div><div class="stat"><small>Travel · m</small><strong id="travel">0.0</strong></div></div>
 </div>
 <script>
 window.flintPresentation = {
-  inspectParts:true, studioLighting:true, retainFrame:true,
+  inspectParts:true, retainFrame:true,
   antialias:!matchMedia("(pointer:coarse)").matches,
   maxPixelRatio:matchMedia("(pointer:coarse)").matches ? 1.25 : 2,
   mount({canvas,inspection,control,read,resume,setView}) {
     const el=id=>document.getElementById(id);
+    const engineSound=createFlintSpatialAudio();let engineEmitter;
     const parts=inspection.parts.filter(p=>p.names[0]!=="Workshop");
     const systems=new Map(), byHandle=new Map();
     for (const p of parts) {
       p.name=p.names.at(-1); p.system=p.names[0];
+      p.editId=p.names.map(encodeURIComponent).join("/");
       if(!systems.has(p.system)) systems.set(p.system,[]);
       systems.get(p.system).push(p); byHandle.set(p.handle,p);
     }
     const shell=new Set(["Bodywork","Cabin","Glazing","Cargo bed","Lighting"]);
     const homeCenter=[0,.87,-.18];
     const cams={hero:[-4.8,2.13,5.5],rear:[4.8,2.13,-5.5],side:[-7,.85,0],top:[0,7,.08],below:[.6,-6.6,.18]};
-    const hidden=new Set(), matrices=new Map();
+    const hidden=new FlintSceneEdits("hilux-2005-parts",parts.map(p=>p.editId),v=>v?.hidden===true);
+    const matrices=new Map();
     let system="",selected=null,solo=false,located=false,mode="solid",panels=false,showFloor=true;
     let running=false,needsFrame=true,wheel=0,steerL=0,steerR=0,openAmount=0,spread=0;
     let last=null,telemetry=0,cam="hero",framed=null,trackedSpeed=0,trackedRpm=0,gesture=null;
@@ -128,8 +138,17 @@ window.flintPresentation = {
       frameItem({center:lo.map((x,i)=>(x+hi[i])/2),extent:lo.map((x,i)=>(hi[i]-x)/2)});
     }
     const observer=new ResizeObserver(()=>frameItem(framed));observer.observe(canvas);
+    function updateLamp(){
+      const position = mode === "bay" ? Number(el("lamp-position").value) : 0;
+      el("work-lamp").hidden = mode !== "bay";
+      el("lamp-shadows").disabled = position === 0;
+      control(12,position);
+      control(13,Number(!el("lamp-shadows").checked));
+      needsFrame = true;
+    }
+    el("lamp-position").onchange = el("lamp-shadows").onchange = updateLamp;
     function setMode(next){
-      mode=next;needsFrame=true;
+      mode=next;needsFrame=true;updateLamp();
       document.querySelectorAll("[data-mode]").forEach(b=>state(b,b.dataset.mode===next));
     }
     function showCard(){
@@ -151,7 +170,7 @@ window.flintPresentation = {
       const frag=document.createDocumentFragment();
       for(const row of rows){
         const b=document.createElement("button"),label=document.createElement("span"),detail=document.createElement("small");
-        label.textContent=row.name; detail.textContent=groups?row.n:(hidden.has(row.handle)?"hidden":"");
+        label.textContent=row.name; detail.textContent=groups?row.n:(hidden.values.has(row.editId)?"hidden":"");
         b.append(label,detail);if(!groups)b.dataset.handle=row.handle;
         b.classList.toggle("on",!groups&&selected===row);
         b.onclick=()=>groups?selectSystem(row.name):choose(row,true);
@@ -159,7 +178,8 @@ window.flintPresentation = {
       }
       if(!rows.length){const p=document.createElement("p");p.className="empty";p.textContent="No matching parts.";frag.append(p)}
       el("rows").append(frag);
-      el("restore").hidden=!hidden.size;el("restore").textContent="Restore "+hidden.size+" hidden";
+      el("undo-edit").disabled=!hidden.past.length;el("redo-edit").disabled=!hidden.future.length;
+      el("restore").hidden=!hidden.values.size;el("restore").textContent="Restore "+hidden.values.size+" hidden";
     }
     function selectSystem(name){
       system=name;selected=null;solo=false;located=false;el("find").value="";
@@ -167,18 +187,22 @@ window.flintPresentation = {
       systemFrame(name);showCard();drawRows();
     }
     function choose(part,isolate){
-      selected=part;hidden.delete(part.handle);solo=isolate;located=false;
+      selected=part;if(hidden.values.has(part.editId))hidden.change(part.editId,null);solo=isolate;located=false;
       if(isolate){setMode("solid");spread=0;frameItem(part)}
       openDrawer(false);needsFrame=true;drawRows();showCard();
     }
     el("path").onclick=()=>selectSystem("");
     el("find").oninput=()=>drawRows();
-    el("restore").onclick=()=>{hidden.clear();needsFrame=true;drawRows()};
+    const refreshEdits=()=>{needsFrame=true;drawRows();showCard()};
+    for(const action of ["undo","redo"])el(action+"-edit").onclick=()=>{hidden[action]();refreshEdits()};
+    el("load-edits").onclick=()=>el("edit-file").click();
+    hidden.bindFiles(el("save-edits"),el("edit-file"),el("edit-notice"),refreshEdits);
+    el("restore").onclick=()=>{if(hidden.values.size)hidden.replace(new Map());needsFrame=true;drawRows()};
     el("isolate").onclick=()=>{if(selected)choose(selected,true)};
     el("locate").onclick=()=>{if(!selected)return;solo=false;located=true;system="";setMode("solid");spread=0;panels=false;openAmount=0;state(el("panels"),false);frameItem(null);drawRows();showCard()};
-    el("hidepart").onclick=()=>{if(!selected)return;hidden.add(selected.handle);selected=null;solo=false;located=false;systemFrame(system);showCard();drawRows()};
+    el("hidepart").onclick=()=>{if(!selected)return;hidden.change(selected.editId,{hidden:true});selected=null;solo=false;located=false;systemFrame(system);showCard();drawRows()};
     el("clear").onclick=()=>{selected=null;solo=false;located=false;systemFrame(system);showCard();drawRows()};
-    el("home").onclick=()=>{cam="hero";el("view").value=cam;hidden.clear();selectSystem("");openDrawer(false)};
+    el("home").onclick=()=>{cam="hero";el("view").value=cam;if(hidden.values.size)hidden.replace(new Map());selectSystem("");openDrawer(false)};
     el("panels").onclick=()=>{system="";selected=null;solo=false;located=false;setMode("solid");panels=!panels;state(el("panels"),panels);frameItem(null);drawRows();showCard();openDrawer(false)};
     document.querySelectorAll("[data-mode]").forEach(b=>b.onclick=()=>{
       selected=null;solo=false;located=false;system="";el("find").value="";setMode(b.dataset.mode);
@@ -195,7 +219,7 @@ window.flintPresentation = {
       const hit=byHandle.get(inspection.pickAt((e.clientX-r.left)/r.width,(e.clientY-r.top)/r.height));
       if(hit)choose(hit,solo);
     });
-    el("ignition").onclick=()=>{running=!running;control(0,Number(running));resume();needsFrame=true;state(el("ignition"),running);el("ignition").textContent=running?"Stop diesel":"Start diesel"};
+    el("ignition").onclick=()=>{running=!running;if(running){engineSound.wake();engineEmitter=engineSound.motor(0,1.1,1.32,{gain:.085})}else{engineEmitter?.stop();engineEmitter=null}control(0,Number(running));resume();needsFrame=true;state(el("ignition"),running);el("ignition").textContent=running?"Stop diesel":"Start diesel"};
     for(const [id,key,output,suffix,scale] of [
       ["throttle",1,"thro","%",.01],["brake",2,"brko","%",.01],["steer",4,"stro","°",1],["load",6,"loado"," kg",1]]){
       el(id).oninput=e=>{const v=Number(e.target.value);control(key,v*scale);el(output).textContent=v+suffix;needsFrame=true};
@@ -246,6 +270,24 @@ window.flintPresentation = {
     };
     const byName=new Map(parts.map(p=>[p.name,p]));
     let substituted=false;
+    let station=0;
+    const stations=[
+      ["W1 coolant sensor","Engine coolant temperature sensor"],
+      ["THW signal loom","Engine wiring loom"],
+      ["E8 ECM input","Engine control module"]
+    ];
+    function paintStation(){
+      const cause=Number(el("cause").value),live=read(10)!==0;
+      const notes=[
+        cause===1&&!substituted?"Simulated isolated sensor element: open circuit.":"Simulated sensor element conducts at warm idle.",
+        cause===2?"Simulated THW signal wire: open between the sensor and ECM.":"Simulated THW signal wire: continuity between sensor and ECM.",
+        live?"E8-19 (THW) relative to E8-28 (E2): input pulled high. Scanner reads −40 °C. The ECM substitutes 80 °C internally.":"E8-19 (THW) relative to E8-28 (E2): warm signal. Scanner reads the simulated coolant temperature."
+      ];
+      el("ect-reading").textContent=notes[station];
+    }
+    stations.forEach(([label,part],i)=>{
+      const b=document.createElement("button");b.textContent=label;b.onclick=()=>{station=i;choose(byName.get(part),true);paintStation()};el("ect-stations").append(b);
+    });
     function paintBench(){
       const c=cases[currentCode], cause=Number(el("cause").value);
       const active=read(10)!==0;
@@ -254,6 +296,7 @@ window.flintPresentation = {
       el("roadFault").textContent=currentCode+" · "+(c.circuit===rail?"Simulated ECU power limit active.":"Simulated coolant signal fault active.");
       candidate=active?byName.get(cause===1?c.circuit.sensor:"Engine wiring loom"):null;
       const measured=c.circuit===coolant?read(8)+" °C":read(9).toFixed(2)+" V";
+      if(currentCode==="P0118")paintStation();
       el("signal").textContent=measured;el("baseline").textContent=c.circuit.baseline;
       el("substitute").disabled=!cause;
       state(el("substitute"),substituted);
@@ -267,6 +310,7 @@ window.flintPresentation = {
     function loadCase(input){
       const code=input.trim().toUpperCase();
       const c=Object.hasOwn(cases,code)?cases[code]:null;
+      el("ect-trace").hidden=code!=="P0118";station=0;
       currentCode=c?code:"";substituted=false;candidate=null;circuitParts.clear();
       control(10,0);control(11,0);control(9,c?c.key:0);
       el("shopTab").dataset.fault="false";el("roadFault").hidden=true;el("caseDetails").hidden=!c;
@@ -299,9 +343,22 @@ window.flintPresentation = {
       selectSystem("");paintBench();
     };
     el("substitute").onclick=()=>{substituted=!substituted;control(11,Number(substituted));paintBench()};
+    function runSeed(text){
+      if(!/^\d{1,10}$/.test(text)||Number(text)>4294967295){el("case-seed").reportValidity();return false}
+      const seed=Number(text), mixed=Math.imul(seed,1664525)+1013904223>>>0;
+      const codes=["P0117","P0118","P0192","P0193"];
+      loadCase(codes[(mixed>>>16)%codes.length]);
+      el("cause").value=String(1+(mixed>>>31));el("cause").onchange();
+      el("case-seed").value=String(seed);
+      return true;
+    }
+    el("seed-case").onclick=()=>{if(runSeed(el("case-seed").value)){
+      try{const url=new URL(location.href);url.searchParams.delete("code");url.searchParams.set("seed",el("case-seed").value);history.replaceState(null,"",url)}catch{}
+    }};
     drawRows();frameItem(null);
     const query=new URLSearchParams(location.search),queryCode=query.get("code");
-    if(queryCode!==null){loadCase(queryCode);openDrawer(matchMedia("(max-width:720px)").matches)}
+    if(query.has("seed")&&runSeed(query.get("seed")))openDrawer(matchMedia("(max-width:720px)").matches);
+    else if(queryCode!==null){loadCase(queryCode);openDrawer(matchMedia("(max-width:720px)").matches)}
     else if(query.get("view")==="engine")document.querySelector('[data-mode="bay"]').click();
     const faultTint=new Float32Array([.85,.26,.025]);
     return {
@@ -316,7 +373,7 @@ window.flintPresentation = {
         function approach(p,t){return Math.abs(p-t)<.002?t:p+(t-p)*mix}
         openAmount=approach(openAmount,Number(panels));spread=approach(spread,Number(mode==="explode"));
         wheel=read(3)*toRad;steerL=read(4)*toRad;steerR=read(5)*toRad;
-        trackedSpeed=read(0);trackedRpm=read(1);
+        trackedSpeed=read(0);trackedRpm=read(1);engineEmitter?.setFrequency(Math.max(24,trackedRpm/30));
         if(now>=telemetry||needsFrame||(!running&&trackedRpm===0)){
           el("speed").textContent=trackedSpeed.toFixed(1);el("rpm").textContent=Math.round(trackedRpm).toLocaleString("en-US");
           el("travel").textContent=read(2).toFixed(1);telemetry=now+90;
@@ -327,7 +384,7 @@ window.flintPresentation = {
       draw(draw,handle){
         const p=byHandle.get(handle);
         if(!p)return solo||system||!showFloor||located?null:draw;
-        if(hidden.has(handle)||(solo&&p!==selected)||(system&&!solo&&p.system!==system))return null;
+        if(hidden.values.has(p.editId)||(solo&&p!==selected)||(system&&!solo&&p.system!==system))return null;
         if(mode==="cut"&&(shell.has(p.system)||p.names.includes("Engine castings")))return null;
         let result=draw;
         const opening=mode==="bay"?Number(p.bonnet):openAmount;

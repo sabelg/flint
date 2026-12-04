@@ -1,0 +1,138 @@
+{
+  "version": 3,
+  "requestedCycles": 1,
+  "started": "2026-12-04T02:58:19.049Z",
+  "state": "Test finished. Your report is ready.",
+  "userAgent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/157.0.0.0 Safari/537.36",
+  "viewport": [
+    412,
+    740
+  ],
+  "pixelRatio": 1,
+  "stages": [
+    {
+      "cycle": 1,
+      "name": "Creek, bridge and mill",
+      "state": "complete",
+      "activeMs": 11333,
+      "drawnFrames": 680,
+      "pixelSamples": 37,
+      "nearBlackSamples": 0,
+      "emptySamples": 0,
+      "changedSamples": 35,
+      "contextLosses": 0,
+      "walkObserved": true,
+      "waypoints": [
+        [
+          -4,
+          3.3
+        ],
+        "Lift",
+        "Set weight",
+        "bridge",
+        [
+          0,
+          6.7
+        ],
+        [
+          0,
+          13
+        ],
+        "Ring bell",
+        "Release ball",
+        "mill",
+        [
+          -6.4,
+          19.7
+        ]
+      ],
+      "loadMs": 287,
+      "firstMovementMs": 295,
+      "buffer": [
+        412,
+        740
+      ],
+      "lowestScale": 1,
+      "highestScale": 1,
+      "lastCamera": [
+        -6.39475393295288,
+        2.1999999713897704,
+        13.036550521850586
+      ],
+      "p95RenderIntervalMs": 17.3,
+      "frameIntervals": 679,
+      "framesOver33Ms": 0,
+      "slowFramePercent": 0,
+      "maxRenderIntervalMs": 18
+    },
+    {
+      "cycle": 1,
+      "name": "Mill gate to overlook after app switch",
+      "state": "complete",
+      "activeMs": 5062,
+      "drawnFrames": 305,
+      "pixelSamples": 17,
+      "nearBlackSamples": 0,
+      "emptySamples": 0,
+      "changedSamples": 16,
+      "contextLosses": 0,
+      "walkObserved": true,
+      "waypoints": [
+        [
+          -6.4,
+          15
+        ],
+        [
+          0,
+          12.8
+        ],
+        [
+          6.4,
+          13
+        ],
+        [
+          6.4,
+          17.5
+        ]
+      ],
+      "buffer": [
+        412,
+        740
+      ],
+      "lowestScale": 1,
+      "highestScale": 1,
+      "lastCamera": [
+        6.394375801086427,
+        2.5319592189788818,
+        10.846363067626953
+      ],
+      "firstVisibleSampleMs": 7,
+      "firstMovementMs": 9,
+      "p95RenderIntervalMs": 17,
+      "frameIntervals": 304,
+      "framesOver33Ms": 0,
+      "slowFramePercent": 0,
+      "maxRenderIntervalMs": 23
+    }
+  ],
+  "events": [
+    {
+      "event": "hidden",
+      "stage": "Creek, bridge and mill",
+      "at": "2026-12-04T02:58:30.761Z"
+    },
+    {
+      "event": "visible",
+      "stage": "Creek, bridge and mill",
+      "hiddenMs": 1009
+    }
+  ],
+  "userSawBlack": false,
+  "route": "glade-creek-mill-v1",
+  "goalMs": 33,
+  "gpu": "ANGLE (NVIDIA Corporation, NVIDIA GB10/PCIe, OpenGL ES 3.2)",
+  "finished": "2026-12-04T02:58:36.846Z",
+  "release": "gallery-v40",
+  "lifecycle": "Chrome tab switch",
+  "sceneSHA256": "db3a863f48fc5a1401a3876d6bac039af0c1be3f778a9b236a4502c34c77d756"
+}

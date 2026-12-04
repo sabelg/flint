@@ -78,6 +78,8 @@ comptime MAT_DOMAIN_DEFERRED_DECAL: UInt32 = 5
 comptime MAT_DOMAIN_UNLIT_UI: UInt32 = 6
 
 # Explicit Material Bitflags (`MAT_FLAG_*`)
+# glTF UV selectors for base, normal, metal/rough, emissive and occlusion.
+comptime MAT_UV1_SHIFT: UInt32 = 13
 comptime MAT_FLAG_NONE: UInt32 = 0
 comptime MAT_FLAG_ALPHA_MASKED: UInt32 = 1 << 0
 comptime MAT_FLAG_DOUBLE_SIDED: UInt32 = 1 << 1

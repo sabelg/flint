@@ -17,6 +17,7 @@ from flint.core.math import Mat4, Vec3
 from flint.devtools.tweaks import TWEAK_CHOICE, TweakPanel
 from flint.ecs.world import Entity, NULL_ENTITY, World
 from flint.platform.os import env_value, get_time, read_bytes
+from flint.render.aaa_ibl import BakedIblEnvironment
 from flint.render.aaa_glass import AaaGlassParams
 from flint.render.aaa_npr_cel import AaaCelParams
 from flint.render.material_graph import MaterialAsset
@@ -808,6 +809,10 @@ def _c_use_sky_background(host_ctx: Int) abi("C") -> None:
         _ctx_ptr(host_ctx)[].stage.use_sky_background()
 
 
+def _c_set_environment_map(ctx: Int, path: Pointer[UInt8, ImmutAnyOrigin], n: Int) abi("C") -> Int32:
+    return Int32(_ctx_ptr(ctx)[].stage.set_environment_map(_read_c_str(path,n))) if ctx != 0 else 0
+
+
 def _c_set_environment_intensity(host_ctx: Int, intensity: Float32) abi("C") -> None:
     if host_ctx != 0:
         _ctx_ptr(host_ctx)[].stage.set_environment_intensity(intensity)
@@ -1236,6 +1241,7 @@ def _build_bridge(host_ctx_addr: Int) -> SketchHostBridge:
         set_light=_c_set_light,
         set_background=_c_set_background,
         use_sky_background=_c_use_sky_background,
+        set_environment_map=_c_set_environment_map,
         set_environment_intensity=_c_set_environment_intensity,
         set_exposure=_c_set_exposure,
         set_bloom=_c_set_bloom,
@@ -1431,6 +1437,8 @@ struct SketchHostContext(Movable):
                     _ = self.stage.app.world.despawn(extra_despawn[i])
             st.objects.reset_scene()
             st.asset_files.clear()
+            st.environment_probe = BakedIblEnvironment()
+            st.probe_revision = 0
             st.handles.clear()
             st.mesh_bounds.clear()
             self.stage.app.resources.get_ptr_mut[RenderPluginStateResource]().value()[].instance_batches.clear()

@@ -687,7 +687,13 @@ gpu_present() {
              /usr/lib64/libvulkan.so.1 /usr/lib/libvulkan.so.1; do
         [[ -e "$f" ]] && { have_loader=1; break; }
     done
-    [[ "$have_loader" == 1 ]] || ldconfig -p 2>/dev/null | grep -q 'libvulkan\.so\.1' && have_loader=1
+    if [[ "$have_loader" != 1 ]]; then
+        local ld_cache
+        ld_cache="$(ldconfig -p 2>/dev/null || true)"
+        if grep -Fq 'libvulkan.so.1' <<<"$ld_cache"; then
+            have_loader=1
+        fi
+    fi
     for f in /usr/share/vulkan/icd.d/*.json /etc/vulkan/icd.d/*.json; do
         [[ -e "$f" && "$(basename "$f")" != lvp_icd* ]] && { icd=1; break; }
     done
@@ -3272,7 +3278,7 @@ cmd_sketch() {
     local art_arg=""
     local opt="-O0"
     local shots_mode=0
-    local frame_count="" fps="" web_preview=0 web_live=0 web_port="" web_runtime="" web_ui="" web_auto=0
+    local frame_count="" fps="" web_preview=0 web_live=0 web_port="" web_runtime="" web_ui="" web_auto=0 web_hosted=0
     local headless_smoke=0
     local headless_arg=0
     local out_arg=""
@@ -3309,6 +3315,7 @@ cmd_sketch() {
                 echo "  --port N             Loopback port for --web-live (default: automatically assigned)"
                 echo "  --web-runtime FILE   Run a Mojo frame callback in an offline interactive HTML file"
                 echo "  --web                Export a sketch and its companion behavior and controls"
+                echo "  --web-hosted         Stream full textures and dense terrain after the first view"
                 echo "  --web-ui FILE        Include browser controls (default: adjacent <sketch>.web.html)"
                 echo "  --web-preview        Bake geometry, maps, lights and motion into an HTML file (--out, --frames, --fps)"
                 echo "  --out <path>         PNG path for stills, new or empty directory for --frames"
@@ -3337,6 +3344,7 @@ cmd_sketch() {
                     return 1
                 fi
                 ;;
+            --web-hosted) web_hosted=1; web_auto=1; shift ;;
             --web) web_auto=1; shift ;;
             --web-ui|--web-ui=*)
                 if [[ "$1" == --web-ui ]]; then
@@ -3597,8 +3605,13 @@ cmd_sketch() {
         fi
         [[ "$headless_arg" -eq 1 ]] && host_args+=("--headless")
         local rc=0
-        (cd "$CALLER_PWD" && "$host_bin" "${host_args[@]}") || rc=$?
+        local skin_clips=0
+        if [[ -n "$web_runtime" ]] && LC_ALL=C grep -aq flint_crossfade_clip "$wrap_dir/behavior.wasm"; then
+            skin_clips=1
+        fi
+        (cd "$CALLER_PWD" && FLINT_EXPORT_SKIN_CLIPS="$skin_clips" "$host_bin" "${host_args[@]}") || rc=$?
         if (( web_preview && rc == 0 )); then
+            if (( web_hosted )); then wasm_args+=(--hosted); fi
             python3 "$ROOT/tools/sketch_web.py" "$wrap_dir/scene.bin" "$out_abs" "$art_abs" "${wasm_args[@]}" || rc=$?
         fi
         rm -rf "$wrap_dir"

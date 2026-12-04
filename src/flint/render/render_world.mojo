@@ -63,6 +63,7 @@ from flint.render.material_graph import (
     GpuDecalVolume,
     MAT_DOMAIN_CLEARCOAT,
     MAT_FLAG_ALPHA_MASKED,
+    MAT_UV1_SHIFT,
     MAT_FLAG_CLEARCOAT,
     MAT_FLAG_DOUBLE_SIDED,
     MAT_FLAG_EMISSIVE_BLOOM,
@@ -1016,6 +1017,10 @@ def material_asset_from_native_mesh(m: NativeMesh) -> MaterialAsset:
         srgb_u8_to_linear(Int(bc & 0xFF)),
     )
     var ma = MaterialAsset(base_color=lin_bc, roughness=m.roughness, metallic=m.metallic)
+    var uv1 = (UInt32(m.base_texcoord == 1) | UInt32(m.normal_texcoord == 1) << 1
+               | UInt32(m.metal_rough_texcoord == 1) << 2 | UInt32(m.emissive_texcoord == 1) << 3
+               | UInt32(m.occlusion_texcoord == 1) << 4)
+    ma.flags |= uv1 << MAT_UV1_SHIFT
     if m.emissive_strength > Float32(1e-4):
         ma.emissive = m.emissive_color * m.emissive_strength
         ma.flags |= MAT_FLAG_EMISSIVE_BLOOM
@@ -2348,34 +2353,124 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
         lights: List[AaaClusterLight],
         exposure: Float32,
     ) -> UInt32:
+        if len(lights) == 0:
+            return base_argb
+        if not (isfinite(centroid.x) and isfinite(centroid.y) and isfinite(centroid.z)):
+            return base_argb
         var lr = Float32(1.0)
         var lg = Float32(1.0)
         var lb = Float32(1.0)
         var exp_s = max(Float32(0.05), min(Float32(4.0), exposure)) if isfinite(exposure) else Float32(1.0)
-        var n = normal.normalized() if normal.length_squared() > Float32(1e-8) else Vec3(0.0, 1.0, 0.0)
-        var n_lights = min(16, len(lights))
-        for li in range(n_lights):
+        var inv_pi = Float32(1.0 / 3.14159265)
+        var n = Vec3(0.0, 1.0, 0.0)
+        if isfinite(normal.x) and isfinite(normal.y) and isfinite(normal.z):
+            var max_n = max(abs(normal.x), max(abs(normal.y), abs(normal.z)))
+            if max_n > Float32(1e-20):
+                var n_scaled = normal * (Float32(1.0) / max_n)
+                var n_l2 = n_scaled.length_squared()
+                if isfinite(n_l2) and n_l2 > Float32(1e-12):
+                    var n_norm = n_scaled * (Float32(1.0) / sqrt(n_l2))
+                    if isfinite(n_norm.x) and isfinite(n_norm.y) and isfinite(n_norm.z):
+                        n = n_norm
+        var any_contrib = False
+        var applied = 0
+        for li in range(len(lights)):
             ref l = lights[li]
+            if not (isfinite(l.position.x) and isfinite(l.position.y) and isfinite(l.position.z)):
+                continue
+            if not isfinite(l.radius) or l.radius <= Float32(0.0):
+                continue
             var delta = l.position - centroid
+            if not (isfinite(delta.x) and isfinite(delta.y) and isfinite(delta.z)):
+                continue
             var d2 = delta.length_squared()
-            var rad = max(Float32(0.1), l.radius)
-            if d2 > rad * rad * Float32(4.0):
+            var r2 = l.radius * l.radius
+            if not isfinite(d2) or d2 >= r2:
                 continue
             var dist = sqrt(max(Float32(1e-4), d2))
             var dir = delta * (Float32(1.0) / dist)
-            var ndotl = max(Float32(0.15), abs(n.dot(dir)))
-            var atten = Float32(1.0) / (Float32(1.0) + d2 / (rad * rad))
+            var ndotl = abs(n.dot(dir))
+            if not isfinite(ndotl) or ndotl <= Float32(0.0):
+                continue
+            var q = (d2 / r2) if isfinite(r2) else Float32(0.0)
+            var q2 = max(Float32(0.0), Float32(1.0) - q * q)
+            var atten = (q2 * q2) / (d2 + Float32(0.25))
+            if not isfinite(atten) or atten <= Float32(0.0):
+                continue
             if l.kind == AAA_LIGHT_SPOT:
-                var cos_a = (-dir).dot(l.axis_u.normalized())
+                if (
+                    not isfinite(l.axis_u.x)
+                    or not isfinite(l.axis_u.y)
+                    or not isfinite(l.axis_u.z)
+                    or not isfinite(l.param0)
+                    or not isfinite(l.param1)
+                ):
+                    continue
+                var max_a = max(abs(l.axis_u.x), max(abs(l.axis_u.y), abs(l.axis_u.z)))
+                if max_a <= Float32(1e-20):
+                    continue
+                var ax_scaled = l.axis_u * (Float32(1.0) / max_a)
+                var ax_l2 = ax_scaled.length_squared()
+                if not isfinite(ax_l2) or ax_l2 <= Float32(1e-12):
+                    continue
+                var ax = ax_scaled * (Float32(1.0) / sqrt(ax_l2))
+                if not (isfinite(ax.x) and isfinite(ax.y) and isfinite(ax.z)):
+                    continue
+                var cos_a = (-dir).dot(ax)
                 var spot_w = max(Float32(0.0), min(Float32(1.0), (cos_a - l.param0) * max(Float32(0.01), l.param1)))
-                atten *= spot_w
-            var gain = ndotl * atten * exp_s * Float32(0.08)
-            lr += max(Float32(0.0), l.radiance.x) * gain
-            lg += max(Float32(0.0), l.radiance.y) * gain
-            lb += max(Float32(0.0), l.radiance.z) * gain
-        var cr = min(255, max(0, Int(Float32((base_argb >> 16) & 0xFF) * min(Float32(3.5), lr))))
-        var cg = min(255, max(0, Int(Float32((base_argb >> 8) & 0xFF) * min(Float32(3.5), lg))))
-        var cb = min(255, max(0, Int(Float32(base_argb & 0xFF) * min(Float32(3.5), lb))))
+                if not isfinite(spot_w) or spot_w <= Float32(0.0):
+                    continue
+                atten *= spot_w * spot_w
+            var rx_add = max(Float32(0.0), l.radiance.x) if isfinite(l.radiance.x) else Float32(0.0)
+            var ry_add = max(Float32(0.0), l.radiance.y) if isfinite(l.radiance.y) else Float32(0.0)
+            var rz_add = max(Float32(0.0), l.radiance.z) if isfinite(l.radiance.z) else Float32(0.0)
+            var gain = ndotl * atten * exp_s * inv_pi
+            if not isfinite(gain) or gain <= Float32(0.0):
+                continue
+            var dr = rx_add * gain
+            var dg = ry_add * gain
+            var db = rz_add * gain
+            var has_r = isfinite(dr) and dr > Float32(0.0)
+            var has_g = isfinite(dg) and dg > Float32(0.0)
+            var has_b = isfinite(db) and db > Float32(0.0)
+            if not (has_r or has_g or has_b):
+                continue
+            if has_r:
+                var nr = lr + dr
+                lr = nr if isfinite(nr) else Float32(3.4e38)
+            if has_g:
+                var ng = lg + dg
+                lg = ng if isfinite(ng) else Float32(3.4e38)
+            if has_b:
+                var nb = lb + db
+                lb = nb if isfinite(nb) else Float32(3.4e38)
+            any_contrib = True
+            applied += 1
+            if applied >= 16:
+                break
+        if not any_contrib:
+            return base_argb
+        var sr = Float32((base_argb >> 16) & 0xFF) * Float32(1.0 / 255.0)
+        var sg = Float32((base_argb >> 8) & 0xFF) * Float32(1.0 / 255.0)
+        var sb = Float32(base_argb & 0xFF) * Float32(1.0 / 255.0)
+        var vr = (sr * sr) * lr
+        var vg = (sg * sg) * lg
+        var vb = (sb * sb) * lb
+        if not isfinite(vr):
+            vr = Float32(3.4e38)
+        if not isfinite(vg):
+            vg = Float32(3.4e38)
+        if not isfinite(vb):
+            vb = Float32(3.4e38)
+        var max_v = max(vr, max(vg, vb))
+        if max_v > Float32(1.0):
+            var s = Float32(1.0) / max_v
+            vr *= s
+            vg *= s
+            vb *= s
+        var cr = min(255, max(0, Int(sqrt(max(Float32(0.0), vr)) * Float32(255.0) + Float32(0.5))))
+        var cg = min(255, max(0, Int(sqrt(max(Float32(0.0), vg)) * Float32(255.0) + Float32(0.5))))
+        var cb = min(255, max(0, Int(sqrt(max(Float32(0.0), vb)) * Float32(255.0) + Float32(0.5))))
         return pack_argb(cr, cg, cb, Int((base_argb >> 24) & 0xFF))
 
     def _draw_tier0_mesh(mut self, world: RenderWorld, cam: Camera3D, mesh_id: Int, matrix: Mat4, material_id: Int):

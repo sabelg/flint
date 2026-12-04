@@ -1,0 +1,136 @@
+<style>
+body{margin:0;background:#8cb7bf;color:#fff3d4;font-family:"Trebuchet MS",system-ui,sans-serif}body>canvas{background:linear-gradient(#8ab4c4 0%,#f4dcaf 54%,#9cc5c1 80%)!important;touch-action:none;cursor:grab}body>h1,body>footer{display:none}#error:not(:empty){z-index:12;background:#253e40;padding:1rem;color:white}
+#coast{position:fixed;inset:0;pointer-events:none;isolation:isolate;color:#fff2d3;--sea:#193e43;--paper:#f5e7c8;--gold:#e9b66d}#coast *{box-sizing:border-box}#coast [hidden]{display:none!important}#coast button{pointer-events:auto;touch-action:manipulation;font:600 14px/1.2 system-ui,sans-serif;letter-spacing:.012em;border:1px solid #c9b89477;color:var(--paper);background:#183c40ed;border-radius:5px;padding:11px 17px}#coast button:hover{background:#2a5055}#coast button:focus-visible{outline:3px solid #f2c67d;outline-offset:3px}#coast button.primary{background:var(--paper);color:var(--sea);border-color:var(--paper)}#coast button:disabled{opacity:.65;cursor:wait}
+#coast header{position:absolute;top:max(16px,env(safe-area-inset-top));left:clamp(18px,4vw,58px);right:clamp(18px,4vw,58px);display:flex;justify-content:space-between;align-items:center;gap:8px}#coast .wordmark{font:italic 22px/1 Georgia,serif;letter-spacing:-.05em;text-shadow:0 1px 4px #153c40}#coast header div{display:flex;gap:8px}
+#coast .sailcloth{position:absolute;inset:0;background:linear-gradient(90deg,#163739f2 0%,#163739cf 25%,#173b3d66 46%,transparent 69%),linear-gradient(0deg,#193c4266,transparent 33%);z-index:-1}
+#coast #welcome{position:absolute;left:clamp(22px,6vw,98px);top:49%;transform:translateY(-45%);width:min(530px,56vw)}#coast .folio{display:block;font:600 11px/1.5 ui-monospace,monospace;letter-spacing:.15em;text-transform:uppercase;color:#efca88}
+#coast h2{font:normal clamp(54px,7.6vw,114px)/.91 Georgia,serif;letter-spacing:-.066em;margin:13px 0 20px}#coast h2 em{font-weight:400;color:#f6d39a}#coast #welcome p{max-width:31ch;line-height:1.55;font-size:clamp(15px,1.5vw,19px);margin:0 0 21px}#coast #begin{padding:14px 24px}
+#coast #location{position:absolute;left:clamp(16px,3vw,44px);top:76px;background:#17393ada;border-left:3px solid var(--gold);padding:9px 14px}#location b{display:block;font:21px/1.15 Georgia,serif}.tide{display:block;margin-top:5px;font:11px ui-monospace,monospace;color:#d8dcc6}
+#coast #say{position:absolute;bottom:116px;left:50%;transform:translateX(-50%);width:max-content;max-width:min(88vw,540px);text-align:center;font:17px/1.4 Georgia,serif;background:#183a3bee;border:1px solid #b5b49966;padding:12px 19px;border-radius:4px}#say:empty{display:none}#coast #use{position:absolute;bottom:max(34px,env(safe-area-inset-bottom));left:50%;transform:translateX(-50%);white-space:nowrap;box-shadow:0 3px 12px #15383c66}#coast #keys{position:absolute;bottom:18px;left:20px;font:11px/1.4 ui-monospace,monospace;background:#163b40dd;padding:6px 9px;border-radius:3px}
+#coast #stick{display:none;position:absolute;bottom:max(18px,env(safe-area-inset-bottom));left:18px;width:90px;height:90px;pointer-events:auto;touch-action:none;border:1px solid #efe4c7aa;border-radius:50%;background:radial-gradient(circle,#31595a88,#1b4249b5)}#stick i{display:block;width:35px;height:35px;border-radius:50%;background:#f3e4c4dd;position:absolute;top:26px;left:26px}
+#coast #log{pointer-events:auto;position:absolute;inset:0;display:grid;place-items:center;background:#102c31a8;padding:15px}#coast .page{max-height:93dvh;overflow:auto;width:min(435px,100%);background:#f2e5c8;border:1px solid #beaa87;border-radius:6px;color:#21444a;box-shadow:0 12px 50px #0b272b66;padding:clamp(17px,3vw,30px)}#coast .page .folio{color:#806540}#coast .page h3{font:normal 35px/1.08 Georgia,serif;letter-spacing:-.05em;margin:6px 0 9px}#baymap{width:100%;height:auto;display:block;border-block:1px solid #b7ac88;margin:12px 0}#coast .page p{line-height:1.45;font-size:14px;margin:10px 0 14px}#coast .page .actions{display:flex;gap:8px;flex-wrap:wrap}#coast .page button{font-size:13px;padding:10px 13px}#coast .page button.secondary{background:transparent;color:#29464b;border-color:#a7a284}
+@media(pointer:coarse),(max-width:680px){#coast[data-playing="yes"] #stick{display:block}#coast #keys{display:none}#coast #use{left:auto;right:15px;transform:none;bottom:33px;max-width:56vw;white-space:normal}#coast #location{top:64px}#coast header button{font-size:12px;padding:9px 11px}#coast .wordmark{font-size:18px}}
+@media(max-width:620px) and (orientation:portrait){#coast .sailcloth{background:linear-gradient(0deg,#163739fa 0%,#163739de 24%,#183c4077 43%,transparent 66%)}#coast #welcome{top:auto;bottom:6%;left:23px;transform:none;width:90%}#coast h2{font-size:clamp(53px,13vw,78px);margin:7px 0 10px}#coast #welcome p{margin-bottom:14px;font-size:15px}#coast #say{bottom:121px;font-size:15px}}
+@media(max-height:480px){#coast #welcome{top:54%}#coast h2{font-size:46px;margin:5px 0 8px}#coast #welcome p{font-size:13px;margin-bottom:9px}#coast #begin{padding:8px 15px}#baymap{max-height:115px}#coast #say{bottom:65px}}
+</style>
+<section id="coast" aria-label="The Bellkeeper’s Coast">
+<div class="sailcloth"></div>
+<header><span class="wordmark">Bellkeeper’s Coast</span><div><button id="sound" aria-pressed="true">Sound on</button><button id="journal" hidden>Journal</button></div></header>
+<section id="welcome"><small class="folio">Ferry journal · First crossing</small><h2>The Bellkeeper’s<br><em>Coast</em></h2><p>There’s bread for the lighthouse keeper and a bell beneath the harbor that nobody remembers ringing.</p><button class="primary" id="begin" disabled>Preparing the harbor…</button></section>
+<div id="location" hidden><b id="place">Village quay</b><span class="tide" id="waterline">High water</span></div>
+<div id="say" role="status" aria-live="polite"></div><button id="use" class="primary" hidden></button>
+<div id="stick" aria-label="Move or row"><i></i></div><div id="keys" hidden>WASD / arrows · Move &nbsp; E · Interact &nbsp; Drag · Look &nbsp; J · Journal</div>
+<section id="log" role="dialog" aria-modal="true" aria-labelledby="logtitle" hidden><article class="page"><small class="folio">The ferry pilot’s journal</small><h3 id="logtitle">Harbor chart</h3><canvas id="baymap" width="570" height="275" aria-label="Harbor chart showing the village, foundry, lighthouse and your location"></canvas><p id="entry"></p><div class="actions"><button id="closeLog">Back to the coast</button><button id="home" class="secondary">Return to village quay</button></div></article></section>
+</section>
+<script>
+window.flintPresentation={retainFrame:true,maxPixelRatio:1.35,mount({canvas,control,read,setView,resume}){
+ const el=id=>document.getElementById(id),ui=el("coast"),keys=new Set(),stick=el("stick");
+ const labels=["","Ring the bell","Board skiff","Land at village quay","Land at lighthouse pier","Talk to the keeper","Climb to the loft","","Open the tide door"];
+ const saveKey="flint.bellkeepers-coast.harbor.v1";let saved=0,berth=3;
+ try{const v=JSON.parse(localStorage.getItem(saveKey));const flags=Number.isInteger(v)?v:v?.flags;if(Number.isInteger(flags)&&flags>=0&&flags<=15){saved=flags;if([3,4,6].includes(v?.berth))berth=v.berth}}catch{}
+ control(6,saved);control(7,berth);
+ function saveProgress(){
+   try{localStorage.setItem(saveKey,JSON.stringify({flags:read(9),berth:read(24)||3}))}catch{}
+ }
+ let started=false,paused=false,muted=false,audio=null,master=null,surf=null,angle=0,drag=null,joystick=null,jx=0,jz=0,until=0;
+ let lastStep=-1,lastStroke=-1,previousFrame=0,camX=-10,camZ=-4,camY=2.04,lastLine="",lastAction=-1;
+ const say=(line,ms=4500)=>{el("say").textContent=line;until=performance.now()+ms};
+ function unlock(){
+   if(muted)return;
+   try{if(!audio){audio=new AudioContext();master=audio.createGain();master.gain.value=.5;master.connect(audio.destination);
+     const len=audio.sampleRate*2, noise=audio.createBuffer(1,len,audio.sampleRate),data=noise.getChannelData(0);
+     let brown=0;for(let i=0;i<len;i++){brown=(brown+.045*(Math.random()*2-1))/1.045;data[i]=brown}
+     const wind=audio.createBufferSource(),filter=audio.createBiquadFilter();surf=audio.createGain();wind.buffer=noise;wind.loop=true;
+     filter.type="lowpass";filter.frequency.value=1050;surf.gain.value=.16;wind.connect(filter);filter.connect(surf);surf.connect(master);wind.start()
+   }if(audio.state==="suspended")audio.resume().catch(()=>{})}catch{}
+ }
+ function note(hz,duration,delay,volume,type="sine"){
+   if(muted||!audio)return;const o=audio.createOscillator(),g=audio.createGain(),t=audio.currentTime+delay;
+   o.type=type;o.frequency.value=hz;g.gain.setValueAtTime(.0001,t);g.gain.exponentialRampToValueAtTime(volume,t+.014);g.gain.exponentialRampToValueAtTime(.0001,t+duration);
+   o.connect(g);g.connect(master);o.start(t);o.stop(t+duration+.02);o.onended=()=>{o.disconnect();g.disconnect()};
+ }
+ function chime(root,delay=0){for(const [ratio,gain] of [[1,.17],[2.39,.065],[3.02,.04],[4.16,.022]])note(root*ratio,3.3/Math.sqrt(ratio),delay,gain)}
+ el("sound").onclick=()=>{muted=!muted;if(!muted)unlock();if(master)master.gain.setTargetAtTime(muted?0:.5,audio.currentTime,.025);el("sound").textContent=muted?"Sound off":"Sound on";el("sound").setAttribute("aria-pressed",String(!muted))};
+ function status(flags){
+   if(flags&8)return (flags&2?"The keeper got his bread. ":"")+"Inside the tide door lay a ferry chart in your mother’s handwriting. Three islands, with the village circled twice. The first crossing is complete.";
+   if(flags&4)return "From the loft you saw a brass latch under the village quay. Row to the seaward side of the dock while the bell holds the water low.";
+   if(flags&2)return "The keeper’s note: “Take the skiff east through the foundry’s low arch. When the note fades, see where the water carries you.”";
+   if(flags&1)return "A bell answered from the east. The old foundry has a low arch and a bell of its own. The lighthouse keeper may know more.";
+   return "The keeper is waiting across the bay. A bronze bell hangs by the village skiff.";
+ }
+ function chart(){
+   const c=el("baymap"),g=c.getContext("2d"),px=x=>265+x*8.3,py=z=>183-z*7.0;
+   g.clearRect(0,0,c.width,c.height);g.fillStyle="#d4dfcf";g.fillRect(0,0,c.width,c.height);
+   g.strokeStyle="#b3c5bb";g.lineWidth=.8;
+   for(let x=16;x<570;x+=32){g.beginPath();g.moveTo(x,0);g.lineTo(x,275);g.stroke()}
+   for(let y=13;y<275;y+=32){g.beginPath();g.moveTo(0,y);g.lineTo(570,y);g.stroke()}
+   function island(x,z,rx,rz){g.beginPath();for(let k=0;k<=48;k++){const a=k*Math.PI/24,r=1+.06*Math.sin(5*a)+.05*Math.cos(3*a);const xx=px(x+rx*r*Math.cos(a)),yy=py(z+rz*r*Math.sin(a));k?g.lineTo(xx,yy):g.moveTo(xx,yy)}g.closePath();g.fillStyle="#e8d7b3";g.fill();g.strokeStyle="#7b8876";g.lineWidth=2;g.stroke()}
+   island(-23,-1,8.5,12);island(19,16,7.8,8.4);g.fillStyle="#bba98b";g.fillRect(px(6),py(-3.6),83,33);
+   g.fillStyle="#314e50";g.font="italic 20px Georgia";g.fillText("Village quay",11,197);g.fillText("Light station",384,48);g.fillText("Old foundry",369,250);
+   g.fillStyle="#bc6040";g.beginPath();g.arc(px(read(2)),py(read(3)),7,0,2*Math.PI);g.fill();g.strokeStyle="#f8efd8";g.stroke();
+ }
+ function resetInput(){keys.clear();jx=jz=0;joystick=null;drag=null;stick.firstElementChild.style.transform="";control(1,0);control(2,0)}
+ function journal(open){
+   if(!started)return;paused=open;control(4,open?1:0);resetInput();el("log").hidden=!open;ui.dataset.playing=open?"no":"yes";
+   if(open){el("logtitle").textContent=(read(9)&8)?"The old ferry chart":"Harbor chart";el("entry").textContent=status(read(9));chart();el("closeLog").focus()}
+   else{resume();canvas.focus({preventScroll:true})}
+ }
+ el("journal").onclick=()=>journal(true);el("closeLog").onclick=()=>journal(false);
+ el("home").onclick=()=>{control(5,1);saveProgress();angle=0;journal(false);say("You and your skiff are back at the village quay.")};
+ el("begin").disabled=false;el("begin").textContent=saved?"Return to the harbor":"Begin the crossing";
+ el("begin").onclick=()=>{unlock();started=true;control(0,1);resume();el("welcome").hidden=true;ui.querySelector(".sailcloth").hidden=true;ui.dataset.playing="yes";el("location").hidden=el("journal").hidden=el("keys").hidden=false;say(saved?status(saved):"A bronze bell hangs beside your boat. Walk up and ring it.");canvas.focus({preventScroll:true})};
+ function interact(){
+   if(!started||paused)return;const action=read(10);if(!action)return;const before=read(9);unlock();control(3,1);const after=read(9);
+   if(action===1){chime(260);chime(130,.8);say("A deeper bell answers. The water slips away from the pilings.")}
+   else if(action===2)say("Push off and row. Open the journal for your harbor chart.",3100);
+   else if(action===4)say("The keeper waits farther along the pier.");
+   else if(action===5){note(330,.38,0,.07);say(before&2?"“Keep your bow under the loft until the water returns.”":"“Fresh bread! Try the foundry bell. My old skiff could slip under that arch at low water.”",7300)}
+   else if(action===6){chime(392);say("From the loft, a glint beneath the village dock: a brass latch just below the waterline.",7500)}
+   else if(action===8){chime(392);chime(493,.35);chime(587,.7);journal(true)}
+   if(before!==after||[3,4,6].includes(action))saveProgress();
+ }
+ el("use").onclick=interact;
+ function movement(){
+   if(!started||paused)return;
+   const x=jx+Number(keys.has("KeyD")||keys.has("ArrowRight"))-Number(keys.has("KeyA")||keys.has("ArrowLeft"));
+   const z=jz+Number(keys.has("KeyW")||keys.has("ArrowUp"))-Number(keys.has("KeyS")||keys.has("ArrowDown"));
+   control(1,x*Math.cos(angle)+z*Math.sin(angle));control(2,z*Math.cos(angle)-x*Math.sin(angle));
+ }
+ const arrows=new Set(["ArrowLeft","ArrowRight","ArrowUp","ArrowDown","KeyA","KeyD","KeyW","KeyS"]);
+ window.addEventListener("keydown",e=>{if(!started)return;
+   if(e.code==="Escape"||e.code==="KeyJ"){e.preventDefault();if(!e.repeat)journal(!paused);return}
+   if(paused)return;if(arrows.has(e.code)){e.preventDefault();keys.add(e.code);movement()}
+   if(e.code==="KeyE"||e.code==="Space"&&e.target===canvas){e.preventDefault();if(!e.repeat)interact()}
+ });window.addEventListener("keyup",e=>{keys.delete(e.code);movement()});
+ function steer(e){const r=stick.getBoundingClientRect(),x=(e.clientX-r.left-r.width/2)/34,z=-(e.clientY-r.top-r.height/2)/34,n=Math.max(1,Math.hypot(x,z));jx=x/n;jz=z/n;stick.firstElementChild.style.transform="translate("+jx*25+"px,"+(-jz*25)+"px)";movement()}
+ stick.onpointerdown=e=>{if(joystick!==null)return;joystick=e.pointerId;stick.setPointerCapture(joystick);steer(e)};
+ stick.onpointermove=e=>{if(e.pointerId===joystick)steer(e)};stick.onpointerup=stick.onpointercancel=stick.onlostpointercapture=e=>{if(e.pointerId===joystick){joystick=null;jx=jz=0;stick.firstElementChild.style.transform="";movement()}};
+ canvas.addEventListener("pointerdown",e=>{if(started&&!paused&&drag===null){drag={id:e.pointerId,x:e.clientX};canvas.setPointerCapture(e.pointerId)}});
+ canvas.addEventListener("pointermove",e=>{if(drag&&e.pointerId===drag.id){angle-=(e.clientX-drag.x)*.007;drag.x=e.clientX;movement()}});
+ canvas.addEventListener("lostpointercapture",()=>{drag=null});canvas.addEventListener("pointerup",()=>{drag=null});
+ window.addEventListener("blur",()=>{if(started&&!paused)journal(true)});document.addEventListener("visibilitychange",()=>{if(document.hidden&&started&&!paused)journal(true)});
+ return {needsRender:()=>!paused,update(now){
+   if(!started){const phone=innerHeight>innerWidth;setView(phone?[-5,10,-24]:[-14,7.5,-23],phone?[6,3,4]:[-1,4.0,2]);return}
+   const t=performance.now(),dt=Math.min(.12,(t-previousFrame)/1000);previousFrame=t;
+   const x=read(2),z=read(3),wet=read(7),ride=read(1)>0;
+   const y=ride?wet+.58:x>14&&z<0?2.5+Math.min(1.12,(x-14.7)*.55):2.37;
+   const smooth=1-Math.exp(-dt*8);camX+=(x-camX)*smooth;camZ+=(z-camZ)*smooth;camY+=(y-camY)*smooth;
+   const foot=Math.floor((read(25)+Math.PI*.5)/Math.PI)%2;
+   if(!ride&&!paused&&read(26)>.45&&foot!==lastStep){
+     const onWood=(x>-19&&x<-6&&z<-2.5)||(x>3&&x<17&&z>9&&z<12);
+     note(onWood?104:77,.085,0,onWood?.040:.026,"triangle");
+   }
+   lastStep=foot;
+   const beat=Math.floor(read(16)*5/(2*Math.PI));
+   if(surf&&master){surf.gain.setTargetAtTime(paused?0:.17+.06*Math.sin(read(16)*.72),audio.currentTime,.15)}
+   if(ride&&beat!==lastStroke&&Math.hypot(read(11),read(12))>1){note(146,.16,0,.045,"triangle");note(80,.21,.035,.039);lastStroke=beat}
+   const s=Math.sin(angle),c=Math.cos(angle),d=ride?8.1:(innerHeight>innerWidth?6.6:5.35);
+   setView([camX-d*s,camY+(ride?3.55:2.20),camZ-d*c],[camX+2.6*s,camY+(ride?.48:1.04),camZ+2.6*c]);
+   el("place").textContent=x>5&&z<0?"Old foundry":z>8?"Light station":x<-5?"Village quay":"The crossing";
+   const line=read(8)>3.5?(wet<-.95?"Low water":"Ebb tide"):wet<1.25?"Rising tide":"High water";
+   if(line!==lastLine){el("waterline").textContent=line;lastLine=line}
+   const action=read(10);if(action!==lastAction){el("use").textContent=labels[action]||"";el("use").hidden=!action;lastAction=action}
+   if(t>until&&el("say").textContent)el("say").textContent="";
+ }};
+}};
+</script>

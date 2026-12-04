@@ -1,6 +1,7 @@
 <!doctype html>
 <html lang="en">
   <head>
+    <meta name="flint-viewer-api" content="1">
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
     <title>@FLINT_TITLE@ · Flint</title>
@@ -146,7 +147,7 @@
           return values;
         }
         const version = uint();
-        if (version < 1 || version > 4)
+        if (version < 1 || version > 6)
           throw Error("This preview needs a newer viewer.");
         const fps = uint(),
           count = uint(),
@@ -162,6 +163,15 @@
         });
         if (!gl)
           throw Error("Enable WebGL 2 in your browser to view this sculpture.");
+        // The browser can lose the context while clip decoding or Wasm startup yields.
+        // Cancel that first loss too, so the browser can hand us a fresh context.
+        let startupLosses = 0;
+        function lostDuringStartup(event) {
+          event.preventDefault();
+          startupLosses++;
+          document.querySelector("#error").textContent = "Restoring the 3D view…";
+        }
+        canvas.addEventListener("webglcontextlost", lostDuringStartup);
         function shader(type, source) {
           const s = gl.createShader(type);
           gl.shaderSource(s, source);
@@ -172,11 +182,13 @@
         }
         const vs = `#version 300 es
     layout(location=0) in vec3 position; layout(location=1) in vec3 normal;
-    layout(location=2) in vec2 uv; layout(location=3) in vec4 vertexColor;
+    layout(location=2) in vec2 uv; layout(location=3) in vec4 vertexColor; layout(location=8) in vec2 uv1;
+    layout(location=4) in mat4 instanceMatrix; uniform bool instanced;
     uniform mat4 model; uniform vec3 eye, forward, right, up; uniform vec4 lens;
-    out vec3 N; out vec3 P; out vec2 UV; out vec4 tint;
+    out vec3 N; out vec3 P; out vec2 UV; out vec2 UV1; out vec4 tint;
     void main() {
-      UV=uv; tint=vertexColor; P=(model*vec4(position,1.)).xyz; N=transpose(inverse(mat3(model)))*normal;
+      mat4 world = instanced ? instanceMatrix : model;
+      UV=uv; UV1=uv1; tint=vertexColor; P=(world*vec4(position,1.)).xyz; N=transpose(inverse(mat3(world)))*normal;
       vec3 q=P-eye; float depth=dot(q,forward);
       float w=lens.z>0.?1.:depth;
       float height=lens.z>0.?lens.z:lens.x;
@@ -185,16 +197,24 @@
     }`;
         const fs = `#version 300 es
     precision highp float;
-    in vec3 N; in vec3 P; in vec2 UV; in vec4 tint; out vec4 pixel;
+    in vec3 N; in vec3 P; in vec2 UV; in vec2 UV1; in vec4 tint; out vec4 pixel;
     uniform vec3 color, emission, eye, sun, sunlight;
     uniform vec2 environment, uvScale, coat;
     uniform vec4 surface;
-    uniform sampler2D albedoMap, normalMap, ormMap, emissionMap;
+    uniform vec4 aerialFog;
+    uniform sampler2D albedoMap, normalMap, ormMap, emissionMap, occlusionMap;
+    uniform float occlusionStrength;
     uniform highp sampler2D sunDepth;
     uniform mat4 shadowMatrix;
-    uniform float shadowStrength;
+    uniform float shadowStrength, spotStrength, probeMaxLod, specularFactor;
+    uniform int spotShadowRow;
+    uniform mat4 spotMatrix;
+    uniform highp sampler2D spotDepth;
+    uniform highp samplerCube envProbe;
+    uniform vec3 irradianceSH[9];
+    uniform vec4 sheen;
     uniform highp sampler2D lights;
-    uniform int lightCount;
+    uniform int lightCount, uvMask;
     uniform bool hasNormal, blend;
     const float PI=3.14159265;
     ${presentation?.studioLighting ? `
@@ -241,23 +261,38 @@
       vec3 linear=clamp(mix(vec3(dot(outset,luma)),outset,1.+.24*shadow),0.,1.);
       return mix(12.92*linear,1.055*pow(linear,vec3(1./2.4))-.055,step(vec3(.0031308),linear));
     }
-    vec3 directLight(vec3 n,vec3 l,vec3 v,vec3 radiance,vec3 base,float rough,float metal) {
+    vec3 directLight(vec3 n,vec3 l,vec3 v,vec3 radiance,vec3 base,float rough,float metal,float specular,out vec3 reflected) {
       float nl=max(dot(n,l),0.), nv=max(dot(n,v),.001);
       vec3 h=normalize(l+v); float nh=max(dot(n,h),0.), vh=max(dot(v,h),0.);
       float a2=pow(rough,4.), f=(nh*nh*(a2-1.)+1.);
       float D=a2/max(PI*f*f,1e-6), k=(rough+1.)*(rough+1.)/8.;
       float G=nv/(nv*(1.-k)+k)*nl/(nl*(1.-k)+k);
-      vec3 F0=mix(vec3(.04),base,metal), F=F0+(1.-F0)*pow(1.-vh,5.);
-      return radiance*nl*((1.-F)*base*(1.-metal)/PI+D*G*F/max(.0001,4.*nl*nv));
+      vec3 F0=mix(vec3(.04*specular),base,metal), F=F0+(1.-F0)*pow(1.-vh,5.);
+      reflected=radiance*nl*D*G*F/max(.0001,4.*nl*nv);
+      return radiance*nl*(1.-F)*base*(1.-metal)/PI+reflected;
     }
-    float sunVisibility(vec3 normal,vec3 direction) {
-      if(shadowStrength<=0.) return 1.;
-      vec3 p=(shadowMatrix*vec4(P,1.)).xyz*.5+.5;
+    vec3 diffuseProbe(vec3 n) {
+      return max(vec3(0.),irradianceSH[0]+irradianceSH[1]*n.y+irradianceSH[2]*n.z+irradianceSH[3]*n.x+
+        irradianceSH[4]*n.x*n.y+irradianceSH[5]*n.y*n.z+irradianceSH[6]*(3.*n.z*n.z-1.)+
+        irradianceSH[7]*n.x*n.z+irradianceSH[8]*(n.x*n.x-n.y*n.y));
+    }
+    vec3 velvet(vec3 n,vec3 l,vec3 v,vec3 radiance) {
+      float nl=max(dot(n,l),0.), nv=max(dot(n,v),.001);
+      float nh=max(0.,dot(n,normalize(l+v)));
+      float inverseRough=1./max(.07,sheen.w*sheen.w);
+      float distribution=(2.+inverseRough)*pow(max(0.,1.-nh*nh),.5*inverseRough)/(2.*PI);
+      return sheen.rgb*radiance*nl*distribution/max(.01,4.*(nl+nv-nl*nv));
+    }
+    float shadowVisibility(highp sampler2D depthMap,mat4 matrix,float strength,vec3 normal,vec3 direction) {
+      if(strength<=0.) return 1.;
+      vec4 clip=matrix*vec4(P,1.);
+      if(clip.w<=0.) return 1.;
+      vec3 p=clip.xyz/clip.w*.5+.5;
       vec3 dx=dFdx(p), dy=dFdy(p);
       float det=dx.x*dy.y-dx.y*dy.x;
       vec2 slope=abs(det)>1e-15 ? vec2(dx.z*dy.y-dy.z*dx.y,dx.x*dy.z-dy.x*dx.z)/det : vec2(0.);
       if(any(lessThan(p,vec3(0.))) || any(greaterThanEqual(p,vec3(1.)))) return 1.;
-      ivec2 size=textureSize(sunDepth,0), center=ivec2(p.xy*vec2(size));
+      ivec2 size=textureSize(depthMap,0), center=ivec2(p.xy*vec2(size));
       float bias=.00015+.0006*(1.-abs(dot(normal,direction)));
       float blocked=0.;
       for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++){
@@ -266,12 +301,13 @@
         // Compare depths on the same receiver plane at each sample center.
         vec2 delta=(vec2(tap)+.5)/vec2(size)-p.xy;
         float depth=p.z+clamp(dot(slope,delta),-.02,.02)-bias;
-        if(depth>texelFetch(sunDepth,tap,0).r) blocked+=1.;
+        if(depth>texelFetch(depthMap,tap,0).r) blocked+=1.;
       }
-      return 1.-shadowStrength*blocked/9.;
+      return 1.-strength*blocked/9.;
     }
     void main() {
-      vec2 uv=UV*uvScale; vec4 albedo=texture(albedoMap,uv);
+      vec2 uv=UV*uvScale, uv1=UV1*uvScale;
+      vec4 albedo=texture(albedoMap,(uvMask & 1)!=0 ? uv1 : uv);
       float alpha=surface.z*albedo.a*tint.a;
       if(alpha<surface.w) discard;
       vec3 pattern=linearColor(tint.rgb)*linearColor(albedo.rgb);
@@ -281,35 +317,54 @@
       if(dot(n,v)<0.) n=-n;
       vec3 coatNormal=n;
       if(hasNormal) {
-        vec3 a=dFdx(P), b=dFdy(P); vec2 x=dFdx(uv), y=dFdy(uv);
+        vec3 a=dFdx(P), b=dFdy(P); vec2 normalUV=(uvMask & 2)!=0 ? uv1 : uv;
+        vec2 x=dFdx(normalUV), y=dFdy(normalUV);
         float det=x.x*y.y-x.y*y.x;
         if(abs(det)>1e-10) {
           vec3 t=(a*y.y-b*x.y)/det; t=normalize(t-n*dot(n,t));
           vec3 bitangent=normalize(cross(n,t))*sign(dot(cross(n,t),(b*x.x-a*y.x)/det));
-          n=normalize(mat3(t,bitangent,n)*(texture(normalMap,uv).xyz*2.-1.));
+          n=normalize(mat3(t,bitangent,n)*(texture(normalMap,normalUV).xyz*2.-1.));
         }
       }
-      vec3 orm=texture(ormMap,uv).rgb;
+      vec3 orm=texture(ormMap,(uvMask & 4)!=0 ? uv1 : uv).rgb;
+      vec2 occlusionUV=(uvMask & 16)!=0 ? uv1 : uv;
+      // Baked scenes carry packed ORM; imported glTF materials declare AO independently.
+      if (occlusionStrength>=0.) orm.r=occlusionStrength==0. ? 1. : mix(1.,texture(occlusionMap,occlusionUV).r,occlusionStrength);
+      else if (((uvMask & 4)!=0) != ((uvMask & 16)!=0)) orm.r=texture(ormMap,occlusionUV).r;
       float rough=clamp(surface.x*orm.g,.07,1.), metal=clamp(surface.y*orm.b,0.,1.);
       vec3 sunDir=normalize(sun);
-      float visibility=sunVisibility(n,sunDir);
-      vec3 lit=visibility*directLight(n,sunDir,v,sunlight,base,rough,metal);
+      float visibility=shadowVisibility(sunDepth,shadowMatrix,shadowStrength,n,sunDir);
+      vec3 highlight, coatHighlight;
+      vec3 lit=visibility*directLight(n,sunDir,v,sunlight,base,rough,metal,specularFactor,highlight);
+      vec3 reflection=visibility*highlight;
+      bool hasSheen=any(greaterThan(sheen.rgb,vec3(0.)));
+      if(hasSheen) lit+=visibility*velvet(n,sunDir,v,sunlight);
+      if(probeMaxLod>=0.){
+        vec3 f0=mix(vec3(.04*specularFactor),base,metal);
+        float nv=max(0.,dot(n,v));
+        vec3 fr=f0+(max(vec3(1.-rough),f0)-f0)*pow(1.-nv,5.);
+        vec3 radiance=textureLod(envProbe,reflect(-v,n),rough*probeMaxLod).rgb;
+        vec3 reflectedSky=environment.x*orm.r*fr*radiance;
+        reflection+=reflectedSky;
+        lit+=environment.x*orm.r*(1.-metal)*(1.-fr)*base*diffuseProbe(n)+reflectedSky;
+      }else{
       lit+=environment.x*orm.r*(base*.19+mix(vec3(.04),base,metal)*(.12+.16*(1.-rough)));
       ${presentation?.studioLighting ? `
       vec3 radiance=studioRadiance(reflect(-v,n),rough);
       // Limit the diffuse ambient approximation on metals inside the studio.
       lit-=environment.x*orm.r*metal*base*.255;
-      vec3 f0=mix(vec3(.04),base,metal);
+      vec3 f0=mix(vec3(.04*specularFactor),base,metal);
       vec3 specular=mix(f0,vec3(1.),pow(1.-clamp(dot(n,v),0.,1.),5.)*pow(1.-rough,4.));
       lit+=radiance*specular*(1.-.63*rough)*orm.r;
       ` : ""}
+      }
       // A dielectric varnish over the textured base. Its smooth interface
       // reflects the light strips separately from the base paint flakes.
       float amount=clamp(coat.x,0.,1.);
       float coatRough=clamp(coat.y,.07,1.);
       vec3 top=vec3(0.);
       if(amount>0.) {
-        top=visibility*directLight(coatNormal,sunDir,v,sunlight,vec3(0.),coatRough,0.);
+        top=visibility*directLight(coatNormal,sunDir,v,sunlight,vec3(0.),coatRough,0.,1.,coatHighlight);
       }
       for(int i=0;i<lightCount;++i) {
         vec4 pos=texelFetch(lights,ivec2(0,i),0), power=texelFetch(lights,ivec2(1,i),0);
@@ -318,19 +373,36 @@
         float range=clamp(1.-pow(dist/max(.01,pos.w),4.),0.,1.);
         float attenuation=range*range/max(.1,dist*dist);
         if(power.w==1.) attenuation*=clamp((dot(-l,axis.xyz)-axis.w)*axisV.w,0.,1.);
+        if(i==spotShadowRow) attenuation*=shadowVisibility(spotDepth,spotMatrix,spotStrength,n,l);
         vec3 radiance=power.rgb*attenuation;
-        lit+=directLight(n,l,v,radiance,base,rough,metal);
-        if(amount>0.) top+=directLight(coatNormal,l,v,radiance,vec3(0.),coatRough,0.);
+        if(hasSheen) lit+=velvet(n,l,v,radiance);
+        lit+=directLight(n,l,v,radiance,base,rough,metal,specularFactor,highlight);
+        reflection+=highlight;
+        if(amount>0.) top+=directLight(coatNormal,l,v,radiance,vec3(0.),coatRough,0.,1.,coatHighlight);
       }
       if(amount>0.) {
         float fresnel=.04+.96*pow(1.-clamp(dot(coatNormal,v),0.,1.),5.);
+        if(probeMaxLod>=0.) top+=textureLod(envProbe,reflect(-v,coatNormal),coatRough*probeMaxLod).rgb*fresnel*environment.x*orm.r;
+        else
         ${presentation?.studioLighting ? `
         top+=studioRadiance(reflect(-v,coatNormal),coatRough)*fresnel*(1.-.63*coatRough)*orm.r;
         ` : "top+=vec3(environment.x*.19*fresnel*orm.r);"}
+        reflection=reflection*(1.-amount*fresnel)+amount*top;
         lit=lit*(1.-amount*fresnel)+amount*top;
       }
-      vec3 hdr=(lit+emission*pattern*linearColor(texture(emissionMap,uv).rgb))*environment.y;
-      pixel=vec4(displayAgX(hdr),blend?alpha:1.);
+      vec3 hdr=(lit+emission*pattern*linearColor(texture(emissionMap,(uvMask & 8)!=0 ? uv1 : uv).rgb))*environment.y;
+      vec3 displayed=displayAgX(hdr);
+      if (blend && probeMaxLod>=0.) {
+        // Thin glazing retains its surface reflection as its body transmits
+        // light. Match native's alpha floor, keeping fully clear texels invisible.
+        vec3 body=displayAgX(max(vec3(0.),hdr-reflection*environment.y));
+        displayed=alpha*body+(displayed-body)*min(1.,alpha/.2);
+      } else if (blend) displayed*=alpha;
+      ${presentation?.atmosphere ? `
+      float air=1.-exp(-aerialFog.w*length(eye-P));
+      displayed=mix(displayed,aerialFog.rgb*(blend?alpha:1.),air);` : ""}
+
+      pixel=vec4(displayed,blend?alpha:1.);
     }`;
         let program, uniform;
         function installProgram() {
@@ -344,6 +416,8 @@
           uniform = Object.fromEntries(
             [
               "model",
+              "aerialFog",
+              "instanced",
               "eye",
               "forward",
               "right",
@@ -356,24 +430,27 @@
               "environment",
               "uvScale",
               "coat",
+              "uvMask",
               "surface",
               "albedoMap",
               "normalMap",
-              "ormMap",
+              "ormMap","occlusionMap","occlusionStrength",
               "emissionMap",
               "lights",
               "lightCount",
               "sunDepth",
               "shadowMatrix",
-              "shadowStrength",
+              "shadowStrength","envProbe","probeMaxLod","irradianceSH[0]","specularFactor","sheen",
+              "spotMatrix","spotDepth","spotStrength","spotShadowRow",
               "hasNormal",
               "blend",
             ].map((k) => [k, gl.getUniformLocation(program, k)]),
           );
         }
         installProgram();
-        function attribute(loc, values, size = 3, type = gl.FLOAT) {
+        function attribute(mesh, loc, values, size = 3, type = gl.FLOAT) {
           const buffer = gl.createBuffer();
+          mesh.gpuBuffers.push(buffer);
           gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
           gl.bufferData(gl.ARRAY_BUFFER, values, gl.STATIC_DRAW);
           gl.enableVertexAttribArray(loc);
@@ -388,28 +465,44 @@
         }
         const moduleSource = document.querySelector("#flint-wasm");
         function uploadMesh(mesh) {
-          const {positions, normals, uvs, colors, indices} = mesh.source;
+          const {positions, normals, uvs, uvs1, colors, indices} = mesh.source;
+          mesh.gpuBuffers = [];
           mesh.vao = gl.createVertexArray();
           gl.bindVertexArray(mesh.vao);
-          attribute(0, positions);
-          if (normals.length === positions.length) attribute(1, normals);
-          if (uvs?.length === mesh.vertices*2) attribute(2, uvs, 2);
-          if (colors) attribute(3, colors, 4, gl.UNSIGNED_BYTE);
+          attribute(mesh, 0, positions);
+          if (normals.length === positions.length) attribute(mesh, 1, normals);
+          if (uvs?.length === mesh.vertices*2) attribute(mesh, 2, uvs, 2);
+          if (uvs1?.length === mesh.vertices*2) attribute(mesh, 8, uvs1, 2);
+          if (colors) attribute(mesh, 3, colors, 4, gl.UNSIGNED_BYTE);
           if (indices) {
-            gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer());
+            const elements = gl.createBuffer();
+            mesh.gpuBuffers.push(elements);
+            gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, elements);
             gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
           }
         }
+        function readMesh(buffer, start) {
+          const view = new DataView(buffer);
+          let offset = start;
+          function column(Type) {
+            const count = view.getUint32(offset, true);
+            offset += 4;
+            const values = new Type(buffer, offset, count);
+            offset += count * Type.BYTES_PER_ELEMENT;
+            return values;
+          }
+          const positions = column(Float32Array), normals = column(Float32Array);
+          const uvs = version >= 2 ? column(Float32Array) : null;
+          const colors = version >= 2 ? column(Uint8Array) : null;
+          const indices = column(Uint32Array);
+          const uvs1 = version >= 5 ? column(Float32Array) : null;
+          const source = {positions,normals,uvs,uvs1,colors:colors?.length ? colors : null,
+            indices:indices.length ? indices : null};
+          return {mesh:{indices:indices.length,vertices:positions.length/3,source}, offset};
+        }
         const geometry = Array.from({ length: uint() }, () => {
-          const positions = floats(uint()), normals = floats(uint());
-          const uvs = version >= 2 ? floats(uint()) : null;
-          const colorBytes = version >= 2 ? uint() : 0;
-          const colors = colorBytes ? bytes.subarray(cursor, cursor+colorBytes) : null;
-          cursor += colorBytes;
-          const count = uint();
-          const indices = count ? new Uint32Array(bytes.buffer, cursor, count) : null;
-          cursor += count*4;
-          const mesh = {indices:count, vertices:positions.length/3, source:{positions,normals,uvs,colors,indices}};
+          const {mesh,offset} = readMesh(bytes.buffer,cursor);
+          cursor = offset;
           uploadMesh(mesh);
           return mesh;
         });
@@ -466,13 +559,50 @@
           capturedImages.push({w, h, rgba:bytes.subarray(cursor,cursor+size)});
           cursor += size;
         }
+        const probes = [{levels:1,dim:1,sh:new Float32Array(27),faces:Array(6).fill(new Uint16Array(4))}];
+        if(version>=6){
+          const count=uint();
+          for(let id=0;id<count;id++){
+            const dim=uint(),levels=uint(),sh=floats(27),faces=[];
+            if(!dim || !levels || levels>1+Math.floor(Math.log2(dim)))throw Error("Invalid reflection probe");
+            for(let level=0;level<levels;level++){
+              const size=Math.max(1,dim>>level);
+              for(let face=0;face<6;face++){
+                faces.push(new Uint16Array(bytes.buffer,cursor,4*size*size));
+                cursor+=8*size*size;
+              }
+            }
+            probes.push({dim,levels,sh,faces});
+          }
+        }
         const textures = [];
         let lightsTexture;
         function installTextures() {
           gl.activeTexture(gl.TEXTURE0);
           capturedImages.forEach(({w,h,rgba}, i) => { textures[i] = texture(w,h,rgba); });
           ["albedoMap","normalMap","ormMap","emissionMap"].forEach((name,i) => gl.uniform1i(uniform[name],i));
+          gl.uniform1i(uniform.occlusionMap,8);
+          gl.activeTexture(gl.TEXTURE8);
+          gl.bindTexture(gl.TEXTURE_2D,textures[0]);
           gl.uniform1i(uniform.lights, 4);
+          gl.uniform1i(uniform.envProbe, 6);
+          gl.activeTexture(gl.TEXTURE6);
+          for(const probe of probes){
+            probe.texture=gl.createTexture();
+            gl.bindTexture(gl.TEXTURE_CUBE_MAP,probe.texture);
+            gl.texStorage2D(gl.TEXTURE_CUBE_MAP,probe.levels,gl.RGBA16F,probe.dim,probe.dim);
+            gl.texParameteri(gl.TEXTURE_CUBE_MAP,gl.TEXTURE_MAX_LEVEL,probe.levels-1);
+            gl.texParameteri(gl.TEXTURE_CUBE_MAP,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);
+            gl.texParameteri(gl.TEXTURE_CUBE_MAP,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+            for(let level=0;level<probe.levels;level++){
+              const dim=Math.max(1,probe.dim>>level);
+              for(let face=0;face<6;face++)gl.texSubImage2D(gl.TEXTURE_CUBE_MAP_POSITIVE_X+face,
+                level,0,0,dim,dim,gl.RGBA,gl.HALF_FLOAT,probe.faces[level*6+face]);
+            }
+          }
+          gl.uniform1i(uniform.spotDepth,7);
+          gl.activeTexture(gl.TEXTURE7);
+          gl.bindTexture(gl.TEXTURE_2D,textures[0]);
           gl.uniform1i(uniform.sunDepth, 5);
           gl.activeTexture(gl.TEXTURE5);
           gl.bindTexture(gl.TEXTURE_2D, textures[0]);
@@ -497,6 +627,7 @@
                   sunlight: floats(3),
                   environment: floats(2),
                   sky: [uint(), uint()],
+                  probe: version>=6 ? uint() : 0,
                   lights: floats(16 * uint()),
                 }
               : defaultEnv;
@@ -504,6 +635,7 @@
             const owner = version >= 3 ? uint() : undefined;
             const path = version >= 3 ? uint() : 0;
             const id = uint(),
+              castsShadow = version>=6 ? Boolean(uint()) : true,
               matrix = floats(16),
               color = floats(3);
             if (version === 1)
@@ -532,7 +664,8 @@
               uvScale,
               coat,
               blend,
-              maps: [uint(), uint(), uint(), uint()], owner, path,
+              maps: [uint(), uint(), uint(), uint()], uvMask: version >= 5 ? uint() : 0,
+              castsShadow, specular: version>=6 ? floats(1)[0] : 1, sheen: version>=6 ? floats(4) : null, owner, path,
             };
           });
           return { ...env, draws };
@@ -557,20 +690,50 @@
             if (!draw.names) throw Error("Invalid draw path.");
           }
         }
+        // Baked animation may reorder draws between frames. Preserve each owner's
+        // dense first-frame handle, including the authored order within a batch.
+        const ownerHandles = new Map();
+        let nextHandle = 0;
+        for (const frame of frames) {
+          const members = new Map();
+          frame.draws.forEach((draw,index) => {
+            if (draw.owner === undefined) { draw.handle = index; return; }
+            const member = members.get(draw.owner) || 0;
+            members.set(draw.owner,member+1);
+            if (!ownerHandles.has(draw.owner)) ownerHandles.set(draw.owner,[]);
+            const handles=ownerHandles.get(draw.owner);
+            draw.handle = handles[member] ??= nextHandle++;
+          });
+        }
         const scene = createFlintScene(frames);
         if (cursor !== bytes.length)
           throw Error("The scene data is incomplete.");
         const maxLights = gl.getParameter(gl.MAX_TEXTURE_SIZE);
         const liveGeometry = moduleSource ? makeFlintGeometry(gl, geometry, frames[0].draws) : null;
+        const importedDraws = [];
+        const importedGeometry = makeFlintGeometry(gl, geometry, importedDraws, 0x40000000);
         const liveLights = moduleSource ? createFlintLights(frames[0].lights, maxLights) : null;
-        const liveCamera = moduleSource ? createFlintCamera() : null;
+        const liveCamera = createFlintCamera();
+        function animatedDraw(draw,handle){
+          const edited=runtime.resolve(draw,handle);
+          return clips ? clips.resolve(edited) : edited;
+        }
         const pick = moduleSource ? createFlintPicker(geometry, frames[0].draws,
-          (draw, handle) => scene.resolve(runtime.resolve(draw, handle))) : null;
-        const paint = moduleSource ? createFlintTextures(gl, textures, capturedImages, frames[0].draws, liveGeometry) : null;
+          (draw, handle) => scene.resolve(animatedDraw(draw, handle))) : null;
+        const paint = createFlintTextures(gl, textures, capturedImages, frames[0].draws, liveGeometry);
+        let modelsChanged = false;
+        const models = createFlintModels(importedGeometry, paint, scene, () => { modelsChanged = true; });
         const shadows = moduleSource ? createFlintShadows(gl, shader) : null;
+        const spotShadow = createFlintShadows(gl,shader,true);
+        if(presentation?.spotShadow){
+          const {light,strength=1}=presentation.spotShadow;
+          spotShadow.selectSpot(light,strength);
+        }
+        const clipSource = document.querySelector("#flint-clips");
+        const clips = clipSource ? await createFlintClips(clipSource, frames[0].draws, liveGeometry) : null;
         const runtime = moduleSource
           ? await loadFlintRuntime(moduleSource, canvas, {
-              scene, geometry: liveGeometry, lights: liveLights, camera: liveCamera, pick, paint, shadows,
+              scene, clips, geometry: liveGeometry, lights: liveLights, camera: liveCamera, pick, paint, shadows, spotShadow,
             })
           : null;
         if (runtime) {
@@ -579,7 +742,7 @@
           canvas.addEventListener("contextmenu", (e) => e.preventDefault());
         }
         const animated = count > 1 || Boolean(runtime);
-        let lightFrame = -1;
+        let lightFrame = -1, spotRevision = -1;
         const [dx, dy, dz] = eye.map((v, i) => v - target[i]),
           startDistance = Math.max(0.01, Math.hypot(dx, dy, dz));
         let yaw, pitch, distance, minDistance, maxDistance;
@@ -617,7 +780,44 @@
         }
         scene.bind(document, runtime?.control);
         const inspection = presentation?.inspectParts && pick ? new Map() : null;
-        const exhibit = presentation?.mount({
+        function setView(position, center, limits) {
+          if (![position,center].every(p=>p?.length===3 && Array.from(p).every(Number.isFinite)))
+            throw TypeError("Camera position and target each need three finite coordinates");
+          const lower=limits?.minDistance ?? startDistance*.15, upper=limits?.maxDistance ?? startDistance*8;
+          if (!(Number.isFinite(lower) && Number.isFinite(upper) && lower>0 && upper>=lower))
+            throw RangeError("Camera zoom limits must be positive and ordered");
+          const d=position.map((v,i)=>v-center[i]);
+          distance=Math.max(0.01,Math.hypot(...d));
+          minDistance=lower;
+          maxDistance=upper;
+          yaw=Math.atan2(d[0],d[2]);
+          pitch=Math.asin(d[1]/distance);
+          target.set(center);
+        }
+        let displayed = [], viewerReady = false;
+        const queryMesh = createFlintRayQueries(geometry);
+        function publishViewer() {
+          attachFlintViewer({canvas, scene, setView, loadModel:models.loadModel,
+            resources:()=>({...models.resources(),...importedGeometry.resources(),...paint.resources()}),
+            pickAt(u, v) {
+              const ray = liveCamera.rayAt(u,v);
+              if (!ray) return null;
+              const hit = createFlintPicker(geometry,displayed,d=>d).intersect(...ray,d=>d);
+              if (!hit) return null;
+              const [handle,triangle] = hit.ids, draw = displayed.find(d=>d.handle===handle);
+              return {handle,triangle,names:[...(draw.names || [])],point:hit.values.slice(0,3),distance:hit.values[3]};
+            },
+            async query(name, rays, options) {
+              const handle = typeof name === "number" ? name : scene.find(name);
+              const draw = displayed.find(d=>d.handle===handle) || displayed.find(d=>d.names?.includes(name));
+              if (!draw) throw Error("Mesh is missing or hidden: " + name);
+              if (pendingMeshes.has(draw.id)) await pendingMeshes.get(draw.id);
+              if (inexactMeshes.has(draw.id)) throw Error("Detailed mesh is unavailable for this measurement");
+              return queryMesh(draw, rays, options);
+            },
+          });
+        }
+        const exhibit = presentation?.mount?.({
           inspection: inspection && {
             parts: pick.parts(),
             pickAt(u,v) {
@@ -631,15 +831,9 @@
             if (!playing && animated && !failed) toggle();
           },
           zoom,
-          setView(position, center, limits) {
-            const d = position.map((v, i) => v - center[i]);
-            distance = Math.max(0.01, Math.hypot(...d));
-            minDistance = limits?.minDistance ?? startDistance * .15;
-            maxDistance = limits?.maxDistance ?? startDistance * 8;
-            yaw = Math.atan2(d[0], d[2]);
-            pitch = Math.asin(d[1] / distance);
-            target.set(center);
-          },
+          project: liveCamera.project,
+          rayAt: liveCamera.rayAt,
+          setView,
         });
         const primaryOrbit = () => !runtime || exhibit?.orbitPrimary || scene.orbitPrimary;
         let pinch = null;
@@ -732,18 +926,35 @@
           lastCaptureTime = now;
           snapshotPending = false;
         }
+        const planner = createFlintDrawPlanner(gl);
+        const sceneryDetail=flintSceneryDetail(presentation?.detailLevels,geometry,uploadMesh);
+        const stats = canvas.flintStats = {contextLosses:startupLosses};
+        const viewerOptions = new URLSearchParams(location.search);
+        const probeFrames = viewerOptions.has("flintProbe");
+        const qualityMode = viewerOptions.get("flintQuality");
+        const adaptive = flintAdaptiveResolution(qualityMode==="auto" || (qualityMode!=="fixed" && matchMedia("(pointer:coarse)").matches));
+        let drewPrevious=false;
+        const statsView = viewerOptions.has("flintStats") ? document.createElement("output") : null;
+        if (statsView) {
+          statsView.style.cssText = "position:fixed;bottom:0;left:0;z-index:9999;background:#172129;color:white;padding:5px 8px;font:12px monospace;pointer-events:none";
+          document.body.append(statsView);
+        }
+        let lastReport = -Infinity;
         function render(now) {
           if (suspended || gl.isContextLost()) return;
           const dt = playing && previous !== null ? (now - previous) / 1000 : 0;
+          const frameMs = previous === null ? 0 : now-previous;
           previous = now;
           elapsed += dt;
-          const ratio = Math.min(presentation?.maxPixelRatio ?? 2, devicePixelRatio || 1),
+          const resolutionScale=adaptive.sample(drewPrevious && !document.hidden ? frameMs : 0);
+          drewPrevious=false;
+          const ratio = resolutionScale*Math.min(presentation?.maxPixelRatio ?? 2, devicePixelRatio || 1),
             w = Math.max(1, Math.round(canvas.clientWidth * ratio)),
             h = Math.max(1, Math.round(canvas.clientHeight * ratio));
           // An interactive exhibit may rest its GPU while the scene and view
           // are stationary. Keep sampling time and input on animation frames.
           let captureSettledView = false;
-          if (exhibit?.needsRender) {
+          if (exhibit?.needsRender && !modelsChanged && !models.moving) {
             const changed = !lastView || yaw !== lastView[0] || pitch !== lastView[1] ||
               distance !== lastView[2] || !target.every((v, i) => v === lastView[3+i]);
             if (!changed && renderedRevision === scene.revision && canvas.width === w && canvas.height === h && !exhibit.needsRender()) {
@@ -758,9 +969,10 @@
             lastView = [yaw, pitch, distance, ...target];
           }
           if (canvas.width !== w || canvas.height !== h) {
-            canvas.width = w;
-            canvas.height = h;
+            if(canvas.width!==w)canvas.width = w;
+            if(canvas.height!==h)canvas.height = h;
           }
+          const startCpu = performance.now();
           gl.viewport(0, 0, w, h);
           gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
           const sy = Math.sin(yaw),
@@ -779,6 +991,9 @@
           const up = [-sy * sp, cp, -cy * sp];
           const tanHalfFov = Math.tan((fov * Math.PI) / 360);
           const aspect = w / h, halfHeight = (ortho * 0.5 * distance) / startDistance;
+          globalThis.flintAudioCamera?.(cameraEye,forward,up);
+          const fog=presentation?.atmosphere;
+          if(fog)gl.uniform4f(uniform.aerialFog,...fog.color,fog.density);
           gl.uniform3fv(uniform.eye, cameraEye);
           gl.uniform3fv(uniform.forward, forward);
           gl.uniform3fv(uniform.right, right);
@@ -791,6 +1006,7 @@
             try {
               try {
                 runtime.frame(dt, elapsed);
+                clips?.advance(dt);
               } finally {
                 liveGeometry.flush();
                 paint.flush();
@@ -807,6 +1023,11 @@
           gl.uniform3fv(uniform.sun, frame.sun);
           gl.uniform3fv(uniform.sunlight, frame.sunlight);
           gl.uniform2fv(uniform.environment, frame.environment);
+          const probe=probes[frame.probe||0];
+          gl.uniform1f(uniform.probeMaxLod,frame.probe?probe.levels-1:-1);
+          gl.uniform3fv(uniform["irradianceSH[0]"],probe.sh);
+          gl.activeTexture(gl.TEXTURE6);
+          gl.bindTexture(gl.TEXTURE_CUBE_MAP,probe.texture);
           const frameChanged = frameIndex !== lightFrame;
           if (frameChanged) {
             lightFrame = frameIndex;
@@ -841,7 +1062,10 @@
             gl.uniform1i(uniform.lightCount, size);
           }
           const shadowChanged = exhibit?.update?.(now, cameraEye)?.shadowChanged;
-          let draws = runtime ? frame.draws.map((d, i) => runtime.resolve(d, d.handle ?? i)) : frame.draws;
+          models.advance(Math.min(.1, animated ? dt : frameMs / 1000));
+          importedGeometry.flush();
+          paint.flush();
+          let draws = runtime ? frame.draws.map((d, i) => animatedDraw(d, d.handle ?? i)) : frame.draws;
           if (inspection) inspection.clear();
           if (exhibit?.draw || scene.revision || inspection) {
             draws = draws.map((d,i) => {
@@ -852,38 +1076,87 @@
               return result;
             }).filter(Boolean);
           }
-          const groupsChanged = renderedRevision !== scene.revision;
+          if (importedDraws.length) draws = draws.concat(importedDraws.map(d => scene.resolve(d)).filter(Boolean));
+          displayed = draws;
+          const groupsChanged = renderedRevision !== scene.revision || modelsChanged;
+          modelsChanged = false;
           renderedRevision = scene.revision;
-          if (shadows && shadows.enabled && (groupsChanged || (shadowChanged ?? (advance || exhibit))))
+          if (shadows && shadows.enabled && (shadows.dirty || groupsChanged || (shadowChanged ?? (advance || exhibit))))
             shadows.render(frame.sun, draws, geometry, textures, program, w, h);
           if (shadows) {
             gl.uniform1f(uniform.shadowStrength, shadows.strength);
             if (shadows.enabled) gl.uniformMatrix4fv(uniform.shadowMatrix, false, shadows.matrix);
           }
-          function renderMesh(draw) {
+          let spotRow = -1;
+          const lightRows = liveLights?.rows ?? frame.lights;
+          if(spotShadow.enabled && lightRows[spotShadow.index*16+7]===1){
+            spotRow=spotShadow.index;
+            if(spotShadow.dirty || spotRevision !== (liveLights?.spotRevision ?? 0) || frameChanged || groupsChanged || (shadowChanged ?? (advance || exhibit))){
+              spotRevision = liveLights?.spotRevision ?? 0;
+              if(!spotShadow.render(lightRows,draws,geometry,textures,program,w,h))spotRow=-1;
+            }
+          }
+          gl.uniform1i(uniform.spotShadowRow,spotRow);
+          gl.uniform1f(uniform.spotStrength,spotRow<0 ? 0 : spotShadow.strength);
+          if(spotRow>=0)gl.uniformMatrix4fv(uniform.spotMatrix,false,spotShadow.matrix);
+          const planes = presentation?.frustumCulling === false ? null :
+            flintClipPlanes(cameraEye,forward,right,up,tanHalfFov,aspect,halfHeight,Math.max(1000,100*distance));
+          const opaque = [], transparent = [];
+          let distantDraws=0, culled = 0, drawCalls = 0, triangles = 0, batches = 0, instances = 0, textureBinds = 0;
+          // Shadow passes and texture uploads can change these units before each main pass.
+          const boundMaps = [];
+          for (const draw of draws) {
+            if (planes && !planner.visible(planes, geometry[draw.id], draw.matrix)) culled++;
+            else {
+              const detail=sceneryDetail(draw,cameraEye);
+              if(detail!==draw)distantDraws++;
+              (draw.blend ? transparent : opaque).push(detail);
+            }
+          }
+          function renderMesh(draw, start=0, end=1) {
             const mesh = geometry[draw.id];
             gl.bindVertexArray(mesh.vao);
-            gl.uniformMatrix4fv(uniform.model, false, draw.matrix);
+            const count = end-start;
+            gl.uniform1i(uniform.instanced, count>1);
+            if (count === 1) gl.uniformMatrix4fv(uniform.model, false, draw.matrix);
             gl.uniform3fv(uniform.color, draw.color);
             gl.uniform3fv(uniform.emission, draw.emission);
             gl.uniform4fv(uniform.surface, draw.surface);
             gl.uniform2fv(uniform.uvScale, draw.uvScale);
             gl.uniform2fv(uniform.coat, draw.coat);
+            gl.uniform1f(uniform.specularFactor,draw.specular??1);
+            if(draw.sheen)gl.uniform4fv(uniform.sheen,draw.sheen);
+            else gl.uniform4f(uniform.sheen,0,0,0,.5);
+            gl.uniform1f(uniform.occlusionStrength,draw.occlusionStrength??-1);
+            gl.uniform1i(uniform.uvMask, draw.uvMask || 0);
             gl.uniform1i(uniform.hasNormal, draw.maps[1] !== 0);
             gl.uniform1i(uniform.blend, draw.blend);
-            draw.maps.forEach((id, i) => {
-              gl.activeTexture(gl.TEXTURE0 + i);
+            for (let i = 0; i < draw.maps.length; i++) {
+              const id = draw.maps[i];
+              if (boundMaps[i] === id) continue;
+              gl.activeTexture(i===4 ? gl.TEXTURE8 : gl.TEXTURE0 + i);
               gl.bindTexture(gl.TEXTURE_2D, textures[id]);
-            });
-            if (draw.wire && mesh.source) renderEdges(mesh);
+              boundMaps[i] = id;
+              textureBinds++;
+            }
+            drawCalls++;
+            if (!draw.wire) triangles += Math.floor((mesh.indices || mesh.vertices)/3)*count;
+            if (count>1) {
+              planner.instances(mesh, opaque, start, end);
+              batches++;
+              instances += count;
+            } else if (draw.wire && mesh.source) renderEdges(mesh);
             else if (mesh.indices)
               gl.drawElements(gl.TRIANGLES, mesh.indices, gl.UNSIGNED_INT, 0);
             else gl.drawArrays(gl.TRIANGLES, 0, mesh.vertices);
           }
-          const transparent = [];
-          for (const draw of draws) {
-            if (draw.blend) transparent.push(draw);
-            else renderMesh(draw);
+          for (let start=0; start<opaque.length;) {
+            let end = start+1;
+            if (presentation?.instancing !== false) {
+              while (end < opaque.length && planner.compatible(opaque[start],opaque[end])) end++;
+            }
+            renderMesh(opaque[start], start, end);
+            start = end;
           }
           if (transparent.length) {
             const z = (d) =>
@@ -893,15 +1166,22 @@
             transparent.sort((a, b) => z(a) - z(b));
             gl.enable(gl.BLEND);
             gl.blendFuncSeparate(
-              gl.SRC_ALPHA,
+              gl.ONE,
               gl.ONE_MINUS_SRC_ALPHA,
               gl.ONE,
               gl.ONE_MINUS_SRC_ALPHA,
             );
             gl.depthMask(false);
-            transparent.forEach(renderMesh);
+            for (const draw of transparent) renderMesh(draw);
             gl.depthMask(true);
             gl.disable(gl.BLEND);
+          }
+          Object.assign(stats, {drawCalls,triangles,culled,considered:draws.length,batches,instances,textureBinds,
+                                width:w,height:h,distantDraws,resolutionScale,frameMs,cpuMs:performance.now()-startCpu});
+          if (statsView && now-lastReport>300) {
+            statsView.textContent = w+"×"+h+" · "+drawCalls+" main draws · "+triangles+" triangles · "+
+              frameMs.toFixed(1)+" ms/frame · "+stats.cpuMs.toFixed(1)+" ms CPU · "+stats.contextLosses+" context losses";
+            lastReport = now;
           }
           if (snapshot) {
             lastDrawTime = now;
@@ -910,10 +1190,16 @@
               rememberFrame(now);
             if (snapshot.isConnected && !gl.isContextLost()) snapshot.remove();
           }
+          if (!viewerReady) { viewerReady = true; publishViewer(); }
+          // Expose the completed buffer before compositing clears it, only in phone tests.
+          drewPrevious=true;
+          if (probeFrames) {stats.probeEye=cameraEye;canvas.dispatchEvent(new Event("flint-rendered"))}
           frameRequest = requestAnimationFrame(render);
         }
+        canvas.removeEventListener("webglcontextlost", lostDuringStartup);
         canvas.addEventListener("webglcontextlost", event => {
           event.preventDefault();
+          stats.contextLosses++;
           suspended = true;
           cancelAnimationFrame(frameRequest);
           drag = pinch = null;
@@ -925,36 +1211,101 @@
           }
           document.querySelector("#error").textContent = "Restoring the 3D view…";
         });
-        canvas.addEventListener("webglcontextrestored", () => {
+        function restoreContext() {
           try {
             installProgram();
             for (const mesh of geometry) if (mesh && !mesh.mutable) uploadMesh(mesh);
             wireMeshes = new WeakMap();
+            planner.restore();
             installTextures();
             liveGeometry?.restore();
+            importedGeometry.restore();
             paint?.restore();
             liveLights?.restore();
             shadows?.restore();
+            spotShadow.restore();
             gl.vertexAttrib4f(3,1,1,1,1);
             gl.enable(gl.DEPTH_TEST);
             gl.clearColor(0,0,0,0);
             lightFrame = renderedRevision = -1;
             lastView = previous = null;
+            drewPrevious=false;adaptive.reset();
             suspended = false;
             document.querySelector("#error").textContent = failed ? "The sketch stopped." : "";
             frameRequest = requestAnimationFrame(render);
           } catch (error) {
             document.querySelector("#error").textContent = "Reload to restart the 3D view. " + error.message;
           }
-        });
-        if (runtime)
-          document.addEventListener("visibilitychange", () => {
+        }
+        canvas.addEventListener("webglcontextrestored", restoreContext);
+        document.addEventListener("visibilitychange", () => {
+            drewPrevious=false;adaptive.reset();
             previous = null;
             lastView = null;
           });
-        frameRequest = requestAnimationFrame(render);
+        const upgrades = @FLINT_STREAMED_ASSETS@;
+        const pendingMeshes = new Map(), inexactMeshes = new Set();
+        for (const item of upgrades) if (item.kind === "mesh") {
+          inexactMeshes.add(item.slot);
+          pendingMeshes.set(item.slot, new Promise(resolve => { item.done=resolve; }));
+        }
+        async function refineAssets() {
+          let meshes = 0, texturesLoaded = 0;
+          for (const item of upgrades) {
+            const {slot, kind, w, h, url} = item;
+            try {
+              const response = await fetch(url);
+              if (!response.ok) throw Error("HTTP " + response.status);
+              const stream = response.body.pipeThrough(new DecompressionStream("deflate"));
+              const buffer = await new Response(stream).arrayBuffer();
+              if (kind === "mesh") {
+                if (buffer.byteLength!==item.size) throw Error("Invalid mesh byte count");
+                const replacement=readMesh(buffer,0);
+                if (replacement.offset!==buffer.byteLength) throw Error("Invalid streamed mesh");
+                const old=geometry[slot];
+                if (!gl.isContextLost()) {
+                  uploadMesh(replacement.mesh);
+                  gl.deleteVertexArray(old.vao);
+                  old.gpuBuffers.forEach(obj=>gl.deleteBuffer(obj));
+                  const wire=wireMeshes.get(old);
+                  if (wire) gl.deleteBuffer(wire.buffer);
+                }
+                geometry[slot]=replacement.mesh;
+                inexactMeshes.delete(slot);
+                renderedRevision=-1;
+                meshes++;
+              } else {
+                const rgba = new Uint8Array(buffer);
+                if (rgba.length !== 4*w*h) throw Error("Invalid texture byte count");
+                capturedImages[slot] = {w,h,rgba};
+                if (!gl.isContextLost()) {
+                  gl.activeTexture(gl.TEXTURE0);
+                  const previousTexture = textures[slot];
+                  textures[slot] = texture(w,h,rgba);
+                  gl.deleteTexture(previousTexture);
+                }
+                texturesLoaded++;
+                renderedRevision=-1;
+              }
+              lastView=null;
+            } catch (error) {
+              console.warn("Flint kept the preview " + kind, slot, error.message);
+            } finally {
+              if (item.done) { item.done(); pendingMeshes.delete(slot); }
+            }
+          }
+          canvas.dataset.refinedTextures = String(texturesLoaded);
+          canvas.dataset.refinedMeshes = String(meshes);
+          canvas.dispatchEvent(new CustomEvent("flint-refined", {detail: {meshes, textures:texturesLoaded, total:upgrades.length}}));
+        }
+        if (!gl.isContextLost()) {
+          if (startupLosses) restoreContext();
+          else frameRequest = requestAnimationFrame(render);
+        }
+        requestAnimationFrame(() => { if (upgrades.length) refineAssets(); });
       }
       openTake().catch((error) => {
+        window.dispatchEvent(new CustomEvent("flint-error", {detail: error.message}));
         document.querySelector("#error").textContent = error.message;
       });
     </script>

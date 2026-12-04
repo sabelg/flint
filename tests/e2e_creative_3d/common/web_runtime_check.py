@@ -102,7 +102,7 @@ class DevTools:
 
 
 @contextlib.contextmanager
-def chrome(executable):
+def chrome(executable, *, hardware=False):
     child_read, write_fd = os.pipe()
     read_fd, child_write = os.pipe()
     with os.fdopen(write_fd, "wb", buffering=0) as requests, os.fdopen(read_fd, "rb", buffering=0) as responses, open("chrome.log", "wb") as log:
@@ -112,7 +112,8 @@ def chrome(executable):
             "bash", "-c", f'exec 3<&{child_read} 4>&{child_write}; exec "$@"', "_",
             executable, "--headless", "--no-sandbox", "--disable-dev-shm-usage",
             "--disable-background-networking", "--no-first-run", "--remote-debugging-pipe",
-            "--use-angle=swiftshader", "--enable-unsafe-swiftshader",
+            *(["--enable-gpu", "--ignore-gpu-blocklist", "--disable-software-rasterizer", "--use-angle=gl"]
+              if hardware else ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"]),
             f"--user-data-dir={Path('chrome-profile').resolve()}", "about:blank",
         ]
         try:

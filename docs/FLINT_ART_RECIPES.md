@@ -169,9 +169,13 @@ duplicating the first vertex at the end of each ring with `u=1`.
 
 ### Imported models, clips, and file textures
 
-`load_model` reads a binary glTF 2.0 file and returns a stage group. It preserves the active scene's node hierarchy and materials. Instances of the same file share static geometry and materials. Each instance has its own clip clock, and each skinned mesh has its own vertex stream and bone palette. Loose paths are relative to the working directory or absolute. For release bundles, use a project asset path such as `assets/chars/hero.glb`. The generated launcher mounts the cooked pack, including the authored GLB hierarchy and embedded materials. Standalone PNG and JPEG textures use the pack's compressed mipmaps.
+`load_model` reads a glTF 2.0 model from a binary `.glb` or a local `.gltf` file and returns a stage group. It preserves the active scene's node hierarchy and materials. Instances of the same file share static geometry and materials. Each instance has its own clip clock, and each skinned mesh has its own vertex stream and bone palette. Loose paths are relative to the working directory or absolute. For release bundles, use a project asset path such as `assets/chars/hero.glb`. The generated launcher mounts the cooked pack, including the authored GLB hierarchy and embedded materials. Standalone PNG and JPEG textures use the pack's compressed mipmaps.
 
-During `flint.sh sketch`, saving a GLB or texture loaded by the sketch rebuilds the current scene in the same host once the changed files decode. Camera controls, tweaks and `state_get` values carry over. Model roots with the same name are matched in creation order. Their active clip, playback position, speed and pause state are restored when that clip still exists. A crossfade keeps its progress when both clips exist. An interrupted crossfade can also restore its captured pose when the node hierarchy and shape-key widths match. Otherwise playback continues on the destination clip.
+For a JSON `.gltf`, keep referenced buffers and images inside the model directory or its subdirectories. Relative URIs, percent-encoded filenames and base64 data URIs are supported. The cooker puts the resolved model into the pack and includes the referenced content in its cache key. A required extension outside the importer’s supported set produces an error naming the extension.
+
+Browser exports preserve `TEXCOORD_0` and `TEXCOORD_1` for base color, metallic/roughness, normals, occlusion and emissive maps. The importer bakes static `KHR_texture_transform` offset, scale, rotation and coordinate overrides on these maps. A primitive can use two distinct mappings. A required transform that exceeds this limit produces a diagnostic. Picking on a textured object returns its base-color UV set. Native Vulkan meshlet shading currently uses the primary UV set.
+
+During `flint.sh sketch`, saving a model, one of its external resources, or a texture loaded by the sketch rebuilds the current scene in the same host once the changed files decode. Camera controls, tweaks and `state_get` values carry over. Model roots with the same name are matched in creation order. Their active clip, playback position, speed and pause state are restored when that clip still exists. A crossfade keeps its progress when both clips exist. An interrupted crossfade can also restore its captured pose when the node hierarchy and shape-key widths match. Otherwise playback continues on the destination clip.
 
 ```mojo
 var dancer = stage.load_model("examples/test_harness_game/assets/chars/hero.glb")
@@ -210,6 +214,23 @@ if color_map >= 0:
 ```
 
 `load_texture` supports PNG and JPEG. Choose `"albedo"` for sRGB color, `"normal"` for tangent-space normals, or `"orm"` for packed occlusion/roughness/metalness data. It returns `-1` when decoding or upload fails, including on the Tier-0 renderer. `update_material` edits a registered PBR material. Shader code can be replaced through `hotswap_surface_shader`. After a live sketch rebuild, reacquire handles and register the descriptors in the new scene.
+
+
+### Load a phone scan during play
+
+After the viewer signals `flint-ready`, pass it the local file from a file chooser or a drop event. The same methods work on a mounted, same-origin viewer after `await viewer.ready`.
+
+```js
+const scan = await viewer.loadModel(file, {name: "Workshop scan", fitSize: 1});
+scan.setPosition(0, scan.size[1] / 2, 2);
+if (scan.clips.length) scan.play(scan.clips[0]);
+// Later, release this instance and its textures and meshes.
+scan.remove();
+```
+
+`fitSize` centers the mesh and scales its longest dimension to the specified world size. Omit it to retain the authored origin and units. Each model exposes its draw handles, size and clip names. Self-contained triangle GLBs can carry embedded PNG or JPEG textures, vertex colors, skeletal clips and morph targets. Required mesh compression extensions need decoding before import.
+
+Maroon’s Glade pairs those bounds with a `PropBody` from `flint.sketch.prop_physics`. The center and half extents are in metres. Call `advance` each simulation substep, then resolve `plane` or `sphere` contacts. The `contact` and `impact` fields record the strongest inward collision since the caller last cleared them. Use `attach` to follow a carry anchor and `release` to apply an impulse in kg m/s. Native sketches persist the body with `stage.store_prop(slot, body)` and `stage.load_prop(slot, fallback)`. Browser Mojo callbacks use the corresponding functions in `flint.sketch.browser_props`. Each sketch has 32 prop slots.
 
 ## 4. Inline `SurfaceShader` & `shader_dsl` Math (`flint.render.*`)
 
@@ -329,11 +350,40 @@ var clay = mat_pbr(Vec3(1, 1, 1), albedo_tex=slot)
 
 In the frame callback use `hit = stage.pick(x, y)`. A hit supplies `face_index`, and a mesh with UV0 supplies `has_uv` and `uv`. Convert those coordinates to texels, clamp the stamp to the image bounds, and call `stage.paint_region("glaze", left, top, stamp)`. The stamp replaces its destination rectangle, including alpha. Texture creation returns `-1` if unavailable. The live example lets you drag across a rotating vessel and switch inks in F6. [Painted Vessel](../examples/sketches/painted_vessel.mojo)
 
+## Load a scan while its detail arrives
+
+The browser viewer supports embedded PNG, JPEG and WebP maps, `EXT_texture_webp`, and `EXT_meshopt_compression`. A static primitive with at least 4,096 vertices can show a reduced silhouette while full buffers and maps are prepared. Animated primitives retain their full mesh throughout. Size, fit and object handles stay stable across refinement.
+
+```js
+const model = await flintViewer.loadModel(file, {fitSize: 1, progressiveTextures: true});
+model.setPosition(2, 0, 1);
+await model.detailReady;
+```
+
+The first reachable node carrying a valid `extras.flintGrip` supplies `model.grip`. It is a frozen [x, y, z] offset from the fitted bounding-box center in fitted local metres at unit display scale. An ordinary GLB returns `null`. Multiply the offset by the current display scale and rotate it with the instance to position the grip at the hand.
+
+Call `model.remove()` to cancel pending refinement and release the instance. The `detailReady` promise reports a detailed import failure while the preview remains playable. `flintViewer.resources()` reports imported meshes, triangle and vertex totals, editable textures, imported model instances, and playing imported animation clocks.
+
+A presentation can opt static named groups into distance-based mesh detail. `detailLevels: [{prefix: "Glade tree ", distance: 24}]` keeps authored geometry nearby and selects a reduced mesh outside a 10% transition band; returning inside the near edge restores the original. The colour pass uses the reduced mesh while picking and physics use the authored one. Phone views adapt drawing resolution after sustained slow frames. Append `?flintQuality=fixed` for matched-resolution captures.
+
 ## Animate characters and schools
 
 Use `seek_clip(root, seconds)` to scrub the selected clip, `set_clip_rate(root, rate)` for signed playback speed, and `crossfade_clip(root, name, seconds)` for a timed transition. Multiple loaded copies have independent poses. Morph-only models can animate their shape weights without a skeleton.
 
 For many moving copies, build an array of local `Mat4` transforms and an optional array of registered material IDs. `instances(mesh, material, transforms, materials)` creates a batch with one scene root. `update_instances(root, first, transforms, materials)` updates a contiguous range. `set_instance_materials(root, first, materials)` edits just the palette. A pick identifies the batch via `handle` and the member via `instance_index`. [Interactive school](../examples/sketches/learn/school.mojo)
+
+### Play a character clip in an exported sketch
+
+Load a GLB containing the mesh, skeleton and clips with `stage.load_model` and name its root. In the native sketch, call `stage.crossfade_clip` with the root handle. In the browser Mojo callback, pass a skinned draw from the same instance. Call this on a state change so the clip can advance.
+
+```mojo
+from flint.sketch.browser import crossfade_clip, find_draw
+
+# Start the walk cycle and blend for 120 milliseconds.
+_ = crossfade_clip(find_draw("Maroon"), "Maroon_Walk", .12)
+```
+
+The web export embeds bind geometry and samples the native pose at 24 Hz. Each instance can transition, loop or hold its ending pose independently. Shape-key position and normal deltas apply before skeletal deformation. Rigid mesh nodes and props parented to animated joints follow their sampled transforms. [Maroon’s Glade and build commands](../examples/sketches/maroon_glade/README.md)
 
 ## Shade, monitor, and composite
 
@@ -485,3 +535,76 @@ Open the loopback URL printed by the command and keep the terminal running. Drag
 ## Iterate and ship with assets
 
 The live sketch host watches loose model and texture paths that the sketch opens. Saving an asset triggers a scene rebuild in the same host. The native project packager can also cook those files into the project archive. Use the same project-relative path through `stage.load_model` or `stage.load_texture` when running the unpacked project and its release bundle.
+
+## Embed and remix a gallery sketch
+
+Build the gallery with `bash examples/art_gallery/build.sh --hosted` and serve the output with `python3 -m http.server 8080 --directory build/art-gallery`. Open `http://localhost:8080/embed.html` to walk Sunset Farm and measure its ground profile. Each gallery card includes a source archive with the Mojo entry point, assets, browser controls and rebuild command.
+
+The regular `--web` export produces a single offline HTML file. `--web-hosted` places content-addressed detail files in a sibling `.assets` directory. Deploy both together. The hosted first view contains the complete object list, preview textures and coarser meshes for eligible dense square heightfields. Once the viewer draws, it fetches the original meshes and textures. A hosted skinned character can start playing its clip while higher-resolution textures download. Sketches that clone original pixels keep full-resolution textures at startup. Sketches with guest imports keep the original mesh topology at startup.
+
+The gallery includes the browser module `flint-viewer.mjs`. Host the module, page and sketches on the same HTTP origin. Give the container a height. Each mount has its own camera, overlay and rendering context.
+
+```js
+import {mountFlint} from "./flint-viewer.mjs";
+
+const exhibit = mountFlint(document.getElementById("exhibit"), "./group-controls.html");
+await exhibit.ready;
+const unsubscribe = exhibit.onPick(hit => {
+  document.getElementById("selection").textContent = hit.names.join(" / ");
+});
+exhibit.setOpacity("Core", 0.65);
+// When the exhibit is removed:
+unsubscribe();
+exhibit.dispose();
+```
+
+The v1 module also exposes `find(name, index)`, `setVisible(name, visible)`, `setView(position, target, limits)`, `pickAt(u, v)`, and `resize(width, height)`. Screen coordinates use the unit square from the canvas’s top left. Pick results include the rendered handle, authored names, triangle, world point and distance. A mount fills its container by default. `resize` takes CSS pixels. A host can build selection tools from these calls without editing the sketch template.
+
+In React, mount and dispose in an effect. The same cleanup handles development remounts.
+
+```jsx
+function Exhibit({source}) {
+  const host = useRef(null);
+  useEffect(() => {
+    const viewer = mountFlint(host.current, source);
+    viewer.ready.catch(error => {
+      if (error.name !== "AbortError") console.error(error);
+    });
+    return () => viewer.dispose();
+  }, [source]);
+  return <div ref={host} style={{height:"60vh"}} />;
+}
+```
+
+For a cross-section or robot sensor, call `await exhibit.raycastMeshBatch(meshName, rays, {backend:"cpu"})`. Each ray is `[x,y,z,dx,dy,dz]` in world space. The returned `distances` holds one world-space distance per ray and −1 for a miss. On a streamed terrain, the call waits for full detail and reports a download error if exact measurements are unavailable. CPU uses a cached triangle index for dense static meshes. Passing `"webgpu"` requests a compute pass on a secure origin. The result names the backend used and includes a fallback reason if GPU initialization or execution failed. The graphics canvas uses WebGL 2 in both modes.
+
+### Capture a phone scan
+
+Open **3D Scanner** from the gallery in your phone browser. Choose Object or Person, enter the subject’s height in centimetres, and take eight level views around the subject. Keep the distance constant and the subject still. For a person, you can capture all eight camera views first and review the outlines after the actor relaxes. The scanner saves the photos awaiting review in this browser. In Person mode, **Find person** estimates a silhouette on-device using the Full pose model. The outline can be brushed, traced or undone. For a person, leave space between the arms and torso and between the feet.
+
+For a continuous capture, tap **Record a person** to open the guided camera or **Use a saved video** to import a clip. Frame the whole body and follow the lighting and tracking prompts. While recording, tap **Mark first side**, **Mark back** and **Mark other side** as you reach those positions. After recording, the video check lists sampled issues with time buttons for reviewing them. Imported clips are checked automatically. Start and finish at the front and select your walking direction. **Adjust turn timing** lets you mark the start, sides, back and finish when your pace changes. Flint estimates 16 views from those times, finds the person if enabled, and saves the selected frames on the device. Review the cutouts together, tap any angle to edit it, and choose **Use outlines and build**. Use **Save original video** before extraction to keep a recording made in the scanner.
+
+**Body animation** uses that same video. Choose **During the walkaround** for small gestures with feet planted. Flint estimates camera rotation from the turn markers and keeps the character in place. For walking or a larger gesture, choose **After the walkaround**. Hold a scan pose for the circle, tap **Start acting** on returning to the front, and hold the phone still for the performance. For an existing clip, scrub to the end of the circle and tap **Start acting here**. The review shows the tracked duration. **Download animated GLB** includes the textured body, skeleton and acting clip. If tracking fails, the static scan is still available.
+
+For an object with an underside or holes, add four photographed views from 45° above or below. Keep its front direction and midpoint fixed. In **Inspect and calibrate**, orange marks parts poorly seen in the input views. Tap a surface to choose an angle to repair. To set scale, enter a known distance in centimetres and tap both ends on the mesh. An object pivot becomes the GLB mesh origin. The hand grip is stored in node extras as `flintGrip`, a three-component position in metres relative to that origin.
+
+Choose **Build 3D asset** and download the GLB. The file contains the static mesh in metres and its photo texture. Import it through Blender’s glTF importer or pass its path to Flint’s `stage.load_model`. The scanner estimates shape from silhouettes, so recesses and fine facial geometry need additional modeling. Choose **Play in Maroon’s Glade** to try the finished model in the game on this device. The scanner hands the file to the game locally. Processing and draft storage run in the browser.
+
+### Record body acting on a phone
+
+Open **Record acting** from the gallery or scanner. Mount the phone, choose the rear or selfie camera, and keep one actor’s whole body in view. **Record acting** starts a three- or ten-second countdown. **Finish take** opens the skeleton playback. **Choose video** processes a saved performance on the device. Each take covers up to 60 seconds. The browser fetches the pinned [MediaPipe Pose Landmarker runtime and model](https://ai.google.dev/edge/mediapipe/solutions/vision/pose_landmarker/web_js) when starting capture.
+
+**Body tracker** defaults to Automatic. It selects Lite for live recording and Full for saved video. You can select either model explicitly. Automatic retries with Lite if Full cannot initialize. The take summary and exported animation metadata identify the model used.
+
+**Repair a section** shows time ranges with missing tracking. Set the start and end, record or import a replacement, then review the blended joins. Undo the repair to return to the previous take during that session. **Use Maroon** retargets the same motion to his original armature. The lower-foot lock, arm clearance and optional export height are applied to the downloaded clip. Disable the foot lock for jumping.
+
+Before publishing a Blender scene, run `blender asset.blend --background --python-exit-code 1 --python tools/blender_preflight.py` from the Flint checkout. It reports the object and material for missing textures, large images, unusual scene units, generic clip names, and door pivots away from a hinge edge. Set an object's `flint_hinge_axis` custom property to the local width axis when its name does not identify it as a door.
+
+On the result of a Person scan, **Animate this scan** opens Acting Capture with that character selected. This browser retains the transferred scan until another scan replaces it, you switch to the mannequin or another file, or you clear the scanner session. The latest usable motion take saves separately, including after a camera interruption. **Discard take** clears the saved motion. You can also download the animated mannequin or choose a previously downloaded Flint Person GLB. The automatic skin fit assumes a front-facing A-pose with separated limbs. Open the animated GLB in Blender to edit the skin weights or motion. In a Flint sketch, load and play the named clip:
+
+```mojo
+var hero = stage.load_model("assets/flint-acting.glb")
+_ = stage.play_clip(hero, "Acting")
+```
+
+One camera estimates body joint rotations and movement across the image plane. Finger articulation, facial expressions, audio and forward travel are outside this mode. For long tracking gaps the exporter keeps the longest continuous section.

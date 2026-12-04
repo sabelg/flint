@@ -1332,6 +1332,9 @@ def simplify_mesh_qem(mesh: NativeMesh, target_tris: Int, lock_boundaries: Bool 
     out_mesh.normal_orm_texture = mesh.normal_orm_texture
     out_mesh.orm_texture = mesh.orm_texture
     out_mesh.occlusion_texture = mesh.occlusion_texture
+    out_mesh.base_texcoord = mesh.base_texcoord
+    out_mesh.normal_texcoord = mesh.normal_texcoord
+    out_mesh.metal_rough_texcoord = mesh.metal_rough_texcoord
     out_mesh.occlusion_texcoord = mesh.occlusion_texcoord
     out_mesh.occlusion_strength = mesh.occlusion_strength
     out_mesh.emissive_texture = mesh.emissive_texture

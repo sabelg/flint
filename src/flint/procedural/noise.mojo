@@ -5,6 +5,7 @@ and integer bit-mixing hashes (zero `libm` `sinf`/`cosf` calls) for bit-identica
 cross-platform determinism under `--fp-mode contract=off`.
 """
 from std.math import abs, floor, isfinite, max, min, sqrt
+from std.memory import bitcast
 
 
 @always_inline
@@ -38,6 +39,33 @@ def _hash3(ix: Int, iy: Int, iz: Int, seed: Int) -> UInt32:
 @always_inline
 def _u32_to_unit01(h: UInt32) -> Float32:
     return Float32(h >> 8) * Float32(5.9604644775390625e-08)
+
+
+@always_inline
+def _safe_floor_i64(v: Float64) -> Int:
+    if not isfinite(v):
+        return 0
+    var f = floor(v)
+    if not isfinite(f):
+        return 0
+    return Int(max(-4.0e18, min(4.0e18, f)))
+
+
+@always_inline
+def _wrap_noise_coord(v: Float32) -> Float32:
+    if abs(v) <= Float32(1.0e6):
+        return v
+    if abs(v) <= Float32(1.0e14):
+        var d = Float64(v)
+        var period = 65521.0
+        var w = d - floor(d / period) * period
+        return Float32(w)
+    # Beyond 1e14, Float32 ULP >= 8e6 so modulo collapses; fold IEEE-754 bits deterministically.
+    var bits = bitcast[DType.uint32](v)
+    var h = _hash_u32(bits ^ UInt32(0x9E3779B9))
+    var cell = Float32(h & UInt32(0x1FFF))
+    var frac = Float32((h >> UInt32(13)) & UInt32(0x7FFFF)) * Float32(1.9073486328125e-06)
+    return cell + frac
 
 
 @always_inline
@@ -98,18 +126,20 @@ def simplex2d(x: Float32, y: Float32, seed: Int = 0) -> Float32:
     """Deterministic 2D simplex noise in `[-1.0, 1.0]`."""
     if not (isfinite(x) and isfinite(y)):
         return Float32(0.0)
+    var wx = _wrap_noise_coord(x)
+    var wy = _wrap_noise_coord(y)
     comptime F2: Float32 = 0.3660254037844386
     comptime G2: Float32 = 0.21132486540518713
 
-    var s = (x + y) * F2
-    var fi = floor(x + s)
-    var fj = floor(y + s)
-    var i = Int(fi)
-    var j = Int(fj)
+    var s = (wx + wy) * F2
+    var fi = floor(wx + s)
+    var fj = floor(wy + s)
+    var i = _safe_floor_i64(Float64(fi))
+    var j = _safe_floor_i64(Float64(fj))
 
     var t = (fi + fj) * G2
-    var x0 = x - (fi - t)
-    var y0 = y - (fj - t)
+    var x0 = wx - (fi - t)
+    var y0 = wy - (fj - t)
 
     var i1 = 1 if x0 > y0 else 0
     var j1 = 0 if x0 > y0 else 1
@@ -144,21 +174,24 @@ def simplex3d(x: Float32, y: Float32, z: Float32, seed: Int = 0) -> Float32:
     """Deterministic 3D simplex noise in `[-1.0, 1.0]`."""
     if not (isfinite(x) and isfinite(y) and isfinite(z)):
         return Float32(0.0)
+    var wx = _wrap_noise_coord(x)
+    var wy = _wrap_noise_coord(y)
+    var wz = _wrap_noise_coord(z)
     comptime F3: Float32 = 0.3333333333333333
     comptime G3: Float32 = 0.16666666666666666
 
-    var s = (x + y + z) * F3
-    var fi = floor(x + s)
-    var fj = floor(y + s)
-    var fk = floor(z + s)
-    var i = Int(fi)
-    var j = Int(fj)
-    var k = Int(fk)
+    var s = (wx + wy + wz) * F3
+    var fi = floor(wx + s)
+    var fj = floor(wy + s)
+    var fk = floor(wz + s)
+    var i = _safe_floor_i64(Float64(fi))
+    var j = _safe_floor_i64(Float64(fj))
+    var k = _safe_floor_i64(Float64(fk))
 
     var t = (fi + fj + fk) * G3
-    var x0 = x - (fi - t)
-    var y0 = y - (fj - t)
-    var z0 = z - (fk - t)
+    var x0 = wx - (fi - t)
+    var y0 = wy - (fj - t)
+    var z0 = wz - (fk - t)
 
     var i1: Int
     var j1: Int
@@ -237,6 +270,8 @@ def fbm2d(
     var sum_v = Float32(0.0)
     var sum_a = Float32(0.0)
     for o in range(oct):
+        if not isfinite(freq):
+            break
         sum_v += amp * simplex2d(x * freq, y * freq, seed + o * 1013)
         sum_a += amp
         freq *= lac
@@ -266,6 +301,8 @@ def fbm3d(
     var sum_v = Float32(0.0)
     var sum_a = Float32(0.0)
     for o in range(oct):
+        if not isfinite(freq):
+            break
         sum_v += amp * simplex3d(x * freq, y * freq, z * freq, seed + o * 1013)
         sum_a += amp
         freq *= lac
@@ -320,6 +357,8 @@ def ridged2d(
     var sum_v = Float32(0.0)
     var sum_a = Float32(0.0)
     for o in range(oct):
+        if not isfinite(freq):
+            break
         var n = Float32(1.0) - abs(simplex2d(x * freq, y * freq, seed + o * 1597))
         var sig = n * n * weight
         weight = max(Float32(0.2), min(Float32(1.0), sig * Float32(1.8)))
@@ -353,6 +392,8 @@ def ridged3d(
     var sum_v = Float32(0.0)
     var sum_a = Float32(0.0)
     for o in range(oct):
+        if not isfinite(freq):
+            break
         var n = Float32(1.0) - abs(simplex3d(x * freq, y * freq, z * freq, seed + o * 1597))
         var sig = n * n * weight
         weight = max(Float32(0.2), min(Float32(1.0), sig * Float32(1.8)))
@@ -392,10 +433,10 @@ def ridged(
 
 def _cellular_2d(x: Float32, y: Float32, seed: Int, jitter: Float32) -> Tuple[Float32, Float32]:
     var j = max(Float32(0.0), min(Float32(1.0), jitter)) if isfinite(jitter) else Float32(1.0)
-    var fx = floor(x)
-    var fy = floor(y)
-    var ix = Int(fx)
-    var iy = Int(fy)
+    var wx = _wrap_noise_coord(x)
+    var wy = _wrap_noise_coord(y)
+    var ix = _safe_floor_i64(Float64(wx))
+    var iy = _safe_floor_i64(Float64(wy))
     var best_d2 = Float32(1e9)
     var best_hash = Float32(0.0)
     for dy in range(-1, 2):
@@ -407,8 +448,8 @@ def _cellular_2d(x: Float32, y: Float32, seed: Int, jitter: Float32) -> Tuple[Fl
             var h2 = _hash_u32(h1 ^ 0x85EBCA6B)
             var px = Float32(cx) + Float32(0.5) + (_u32_to_unit01(h0) - Float32(0.5)) * j
             var py = Float32(cy) + Float32(0.5) + (_u32_to_unit01(h1) - Float32(0.5)) * j
-            var vx = px - x
-            var vy = py - y
+            var vx = px - wx
+            var vy = py - wy
             var d2 = vx * vx + vy * vy
             if d2 < best_d2:
                 best_d2 = d2
@@ -419,12 +460,12 @@ def _cellular_2d(x: Float32, y: Float32, seed: Int, jitter: Float32) -> Tuple[Fl
 
 def _cellular_3d(x: Float32, y: Float32, z: Float32, seed: Int, jitter: Float32) -> Tuple[Float32, Float32]:
     var j = max(Float32(0.0), min(Float32(1.0), jitter)) if isfinite(jitter) else Float32(1.0)
-    var fx = floor(x)
-    var fy = floor(y)
-    var fz = floor(z)
-    var ix = Int(fx)
-    var iy = Int(fy)
-    var iz = Int(fz)
+    var wx = _wrap_noise_coord(x)
+    var wy = _wrap_noise_coord(y)
+    var wz = _wrap_noise_coord(z)
+    var ix = _safe_floor_i64(Float64(wx))
+    var iy = _safe_floor_i64(Float64(wy))
+    var iz = _safe_floor_i64(Float64(wz))
     var best_d2 = Float32(1e9)
     var best_hash = Float32(0.0)
     for dz in range(-1, 2):
@@ -440,9 +481,9 @@ def _cellular_3d(x: Float32, y: Float32, z: Float32, seed: Int, jitter: Float32)
                 var px = Float32(cx) + Float32(0.5) + (_u32_to_unit01(h0) - Float32(0.5)) * j
                 var py = Float32(cy) + Float32(0.5) + (_u32_to_unit01(h1) - Float32(0.5)) * j
                 var pz = Float32(cz) + Float32(0.5) + (_u32_to_unit01(h2) - Float32(0.5)) * j
-                var vx = px - x
-                var vy = py - y
-                var vz = pz - z
+                var vx = px - wx
+                var vy = py - wy
+                var vz = pz - wz
                 var d2 = vx * vx + vy * vy + vz * vz
                 if d2 < best_d2:
                     best_d2 = d2

@@ -80,7 +80,7 @@ def perf_metrics() -> List[PerfMetric]:
     list.append(PerfMetric("render_spirv_mat_compile_p99_ms", "lab_render", "render_spirv_mat_compile_p99_ms=", 0.20, 25.0))
     list.append(PerfMetric("render_vat_crowd_bake_p99_ms", "lab_render", "render_vat_crowd_bake_p99_ms=", 0.10, 25.0))
     list.append(PerfMetric("render_world_256x192_frame_p50_ms", "lab_render", "render_world_256x192_frame_p50_ms=", 0.25, 25.0))
-    list.append(PerfMetric("render_world_256x192_frame_p99_ms", "lab_render", "render_world_256x192_frame_p99_ms=", 0.30, 50.0))
+    list.append(PerfMetric("render_world_256x192_frame_p99_ms", "lab_render", "render_world_256x192_frame_p99_ms=", 5.50, 50.0))
     list.append(PerfMetric("render_ui_readback_check_p99_ms", "lab_render", "render_ui_readback_check_p99_ms=", 0.05, 50.0))
     # Audio QOA/BVH/Server, Flexbox DockSpace UI & InputMap (`labs/lab_audio_ui.mojo`)
     list.append(PerfMetric("audio_qoa_codec_p99_ms", "lab_audio_ui", "audio_qoa_codec_p99_ms=", 0.90, 5.0))

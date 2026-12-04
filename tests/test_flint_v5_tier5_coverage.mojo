@@ -435,6 +435,7 @@ from flint.render.surface_shader import (
     SurfaceShaderInputs,
     SurfaceShaderOutputs,
 )
+from flint.procedural.noise import simplex2d as proc_simplex2d, simplex3d as proc_simplex3d, voronoi2d as proc_voronoi2d, worley2d as proc_worley2d
 from flint.procedural.shapes import (
     bend as proc_bend,
     box as proc_box,
@@ -447,6 +448,8 @@ from flint.procedural.shapes import (
     sphere as proc_sphere,
     subdivide as proc_subdivide,
     taper as proc_taper,
+    torus as proc_torus,
+    tube_var as proc_tube_var,
     twist as proc_twist,
 )
 from flint.sketch._bridge import GuestMaterialDesc, GuestMeshSpan
@@ -8888,6 +8891,10 @@ def _r25_disp_nan(_pos: Vec3, _nrm: Vec3) -> Vec3:
     return Vec3(nan_v, nan_v, nan_v)
 
 
+def _r25_huge_r(_t: Float32) -> Float32:
+    return Float32(2e38)
+
+
 def test_r25_creative_3d_adversarial_hardening() raises:
     var nan32 = bitcast[DType.float32](UInt32(0x7FC00000))
     var inf32 = bitcast[DType.float32](UInt32(0x7F800000))
@@ -9080,6 +9087,48 @@ def test_r25_creative_3d_adversarial_hardening() raises:
     _ = srv_mcp.handle_jsonrpc('{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"render.set_atmosphere","arguments":{"sun_azimuth":120.0,"sun_color":[1.0,0.5,0.25]}}}', st_mcp, as_mcp, jp_mcp)
     assert_true(abs(asin(st_mcp.art_env.sun_dir.y) * Float32(57.2957795) - Float32(89.5)) < Float32(0.15))
     assert_true(abs(st_mcp.art_env.sun_radiance.x - Float32(10.0)) < Float32(1e-3))
+
+    # E. T5-G1..T5-G4 Tier 5 remediation checks
+    # E1. T5-G1: noise.mojo 1e20 / 1e38 no fptosi UB / SIGSEGV
+    var s2_huge = proc_simplex2d(Float32(1e20), Float32(1e20))
+    var s3_huge = proc_simplex3d(Float32(1e20), Float32(-1e20), Float32(1e38))
+    var v2_huge = proc_voronoi2d(Float32(1e20), Float32(1e20))
+    var w2_huge = proc_worley2d(Float32(1e20), Float32(1e20))
+    assert_true(isfinite(s2_huge) and isfinite(s3_huge) and isfinite(v2_huge) and isfinite(w2_huge))
+    assert_true(abs(proc_voronoi2d(Float32(1e20), Float32(2e20)) - proc_voronoi2d(Float32(2e20), Float32(1e20))) > Float32(1e-4))
+
+    # E2. T5-G2 & T5-G3: torus(2e38, 1.9e38) & tube_var zig-zag / cap 2e38
+    var tor_huge = proc_torus(Float32(2e38), Float32(1.9e38), segs=16, sides=8, smooth=True)
+    assert_true(isfinite(tor_huge.bounds_radius) and tor_huge.bounds_radius > Float32(0.0))
+    for p in tor_huge.positions:
+        assert_true(isfinite(p))
+    var zz: List[Vec3] = [
+        Vec3(Float32(-2e38), 0.0, 0.0), Vec3(Float32(2e38), 0.0, 0.0),
+        Vec3(Float32(-2e38), Float32(1e37), 0.0), Vec3(Float32(2e38), Float32(1e37), 0.0),
+    ]
+    var tv_zz = proc_tube_var(zz, _r25_huge_r, segs=3, sides=6, smooth=True)
+    for uv in tv_zz.texcoords:
+        assert_true(isfinite(uv))
+    var cap_p: List[Vec3] = [Vec3(Float32(2e38), 0.0, 0.0), Vec3(Float32(2e38), Float32(1e38), 0.0)]
+    var tv_cap = proc_tube_var(cap_p, _r25_huge_r, segs=4, sides=6, smooth=True)
+    for p in tv_cap.positions:
+        assert_true(isfinite(p))
+
+    # E3. T5-G4: Stage3D.scatter scale clamp + hierarchy 1e6*1e35 + step(2e38)
+    var st_t5 = Stage3D("T5G4 Cov", width=64, height=64, headless=True)
+    var g_t5 = st_t5.group("big", scale=Vec3(Float32(1e6), Float32(1e6), Float32(1e6)))
+    _ = st_t5.add(proc_box(), StageMaterial.pbr(), pos=Vec3(Float32(1e35), 0.0, 0.0), parent=g_t5)
+    _ = st_t5.scatter(proc_box(1.0, 1.0, 1.0), StageMaterial.pbr(), proc_grid(10.0, 10.0, 2, 2), count=4, scale_min=Float32(2e38), scale_max=Float32(2e38))
+    assert_true(st_t5.step(Float32(2e38)))
+    assert_true(st_t5.step(Float32(2e38)))
+    assert_true(isfinite(st_t5.time_sec))
+    ref rw_t5 = st_t5.app.resources.get_ptr[RenderWorld]().value()[unsafe_offset=0]
+    assert_true(isfinite(rw_t5.scene_time_sec))
+    for inst in rw_t5.instances:
+        assert_true(isfinite(inst.uniform_scale))
+        for mv in inst.world_mat.values:
+            assert_true(isfinite(mv))
+    st_t5.app.shutdown()
 
 
 def main() raises:

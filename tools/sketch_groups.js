@@ -5,32 +5,23 @@ function createFlintScene(frames) {
   const generated = new Map();
   let panel;
   let revision = 0;
-  for (const frame of frames) {
-    for (const draw of frame.draws) {
-      for (const name of draw.names || []) {
-        if (groups.has(name)) continue;
-        let visible = true, opacity = 1;
-        const listeners = new Set();
-        function changed() {
-          revision++;
-          listeners.forEach(sync => sync());
-        }
-        groups.set(name, {
-          get visible() { return visible; },
-          set visible(value) {
-            if (visible !== Boolean(value)) { visible = Boolean(value); changed(); }
-          },
-          get opacity() { return opacity; },
-          set opacity(value) {
-            if (!Number.isFinite(value)) return;
-            value = Math.min(1, Math.max(0, value));
-            if (opacity !== value) { opacity = value; changed(); }
-          },
-          listeners,
-        });
-      }
-    }
+  function ensureGroup(name) {
+    if(groups.has(name))return;
+    let visible=true,opacity=1;
+    const listeners=new Set();
+    function changed(){revision++;listeners.forEach(sync=>sync())}
+    groups.set(name,{
+      get visible(){return visible},
+      set visible(value){if(visible!==Boolean(value)){visible=Boolean(value);changed()}},
+      get opacity(){return opacity},
+      set opacity(value){
+        if(!Number.isFinite(value))return;
+        value=Math.min(1,Math.max(0,value));
+        if(opacity!==value){opacity=value;changed()}
+      },listeners,
+    });
   }
+  for(const frame of frames)for(const draw of frame.draws)for(const name of draw.names||[])ensureGroup(name);
   // WebAssembly uses dense render handles. Lookup by authored creation order
   // also works when the renderer reorders draws or expands an instance batch.
   const ordered = frames[0].draws.map((draw, index) => ({draw, index}));
@@ -48,6 +39,11 @@ function createFlintScene(frames) {
   }
   return {
     group,
+    registerModel(name, handles) {
+      if(groups.has(name))throw Error("A scene group already uses "+name);
+      ensureGroup(name);byName.set(name,handles.slice());revision++;
+      return ()=>{groups.delete(name);byName.delete(name);revision++};
+    },
     get revision() { return revision; },
     find(name, index = 0) { return byName.get(name)?.[index] ?? -1; },
     resolve(draw) {

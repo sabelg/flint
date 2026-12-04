@@ -6,7 +6,7 @@ from std.sys import size_of
 
 comptime SKETCH_HOST_BRIDGE_RES_ID: UInt64 = UInt64(0x534B4842_52494447)  # "SKHBRIDG"
 comptime SKETCH_HOST_API_MAGIC: UInt32 = 0x534B4831  # "SKH1"
-comptime SKETCH_HOST_API_VERSION: UInt32 = 3
+comptime SKETCH_HOST_API_VERSION: UInt32 = 4
 
 
 @fieldwise_init
@@ -340,6 +340,8 @@ struct SketchHostBridge(Copyable, ImplicitlyCopyable, Movable):
     var image_effect: def(Int, Int, Int) thin abi("C") -> Int32
     var shader_parameters: def(Int, Int, Vec3, Vec3, Int) thin abi("C") -> Int32
     var paint: def(Int, Int32, Int, Int, Int, Int, Int, Int, Int, Int) thin abi("C") -> Int
+
+    var set_environment_map: def(Int, Pointer[UInt8, ImmutAnyOrigin], Int) thin abi("C") -> Int32
 
     @always_inline
     def is_valid(self) -> Bool:

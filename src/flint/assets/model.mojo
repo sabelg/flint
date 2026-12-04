@@ -83,10 +83,14 @@ struct NativeMesh(Copyable, Movable):
     var normal_orm_texture: Int
     var orm_texture: Int
     var occlusion_texture: Int
+    var base_texcoord: Int
+    var normal_texcoord: Int
+    var metal_rough_texcoord: Int
     var occlusion_texcoord: Int
     var occlusion_strength: Float32
     var emissive_texture: Int
     var emissive_texcoord: Int
+    var material_name: String
     var base_color: UInt32
     var roughness: Float32
     var metallic: Float32
@@ -106,6 +110,7 @@ struct NativeMesh(Copyable, Movable):
     var double_sided: Bool
     # Morph targets: morph_count blocks of vertex_count() * 3 deltas each.
     var morph_count: Int
+    var morph_names: List[String]
     var morph_positions: List[Float32]
     var morph_normals: List[Float32]
     # Package 3.4: each vertex's center of rotation in bind space (three
@@ -130,10 +135,14 @@ struct NativeMesh(Copyable, Movable):
         self.normal_orm_texture = -1
         self.orm_texture = -1
         self.occlusion_texture = -1
+        self.base_texcoord = 0
+        self.normal_texcoord = 0
+        self.metal_rough_texcoord = 0
         self.occlusion_texcoord = 0
         self.occlusion_strength = 1.0
         self.emissive_texture = -1
         self.emissive_texcoord = 0
+        self.material_name = ""
         self.base_color = 0xFFFFFFFF
         self.roughness = 0.55
         self.metallic = 0.0
@@ -152,6 +161,7 @@ struct NativeMesh(Copyable, Movable):
         self.alpha_cutoff = 0.5
         self.double_sided = False
         self.morph_count = 0
+        self.morph_names = List[String]()
         self.morph_positions = List[Float32]()
         self.morph_normals = List[Float32]()
         self.centers = List[Float32]()
@@ -400,6 +410,7 @@ struct NativeModel(Copyable, Movable):
             total += (mesh.positions.capacity() + mesh.normals.capacity() + mesh.tangents.capacity() + mesh.texcoords.capacity() + mesh.texcoords1.capacity() + mesh.weights.capacity()) * 4
             total += mesh.colors.capacity() + mesh.ao.capacity() + mesh.indices.capacity() * 8 + mesh.joints.capacity() * 2
             total += (mesh.morph_positions.capacity() + mesh.morph_normals.capacity() + mesh.centers.capacity()) * 4
+            total += mesh.morph_names.capacity() * size_of[String]()
         for texture in self.textures:
             total += texture.pixels.capacity() * 4
         total += self.nodes.capacity() * size_of[NativeNode]()

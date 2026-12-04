@@ -1,12 +1,13 @@
 // WebGL storage for indexed meshes authored or edited by the Wasm callback.
-function makeFlintGeometry(gl, geometry, draws) {
+function makeFlintGeometry(gl, geometry, draws, firstHandle = draws.length) {
   const maxElements = 1 << 20, maxMeshes = 4096;
   let ownedVertices = 0, ownedTriangles = 0, ownedMeshes = 0;
   let sums = new Float64Array(0);
   let memory;
   const pending = new Set();
   const captured = draws.length, generated = new Map(), freeGeometry = [];
-  let nextHandle = captured;
+  let nextHandle = firstHandle;
+  const owned = new Set();
 
   function drawAt(handle) {
     return handle >= 0 && handle < captured ? draws[handle] : draws[generated.get(handle)];
@@ -26,9 +27,10 @@ function makeFlintGeometry(gl, geometry, draws) {
     return Math.floor((mesh.indices || mesh.vertices) / 3);
   }
 
-  function allocate(vertices, triangles, source) {
-    if (vertices < 3 || triangles < 1 || ownedMeshes >= maxMeshes ||
-        vertices > maxElements - ownedVertices || triangles > maxElements - ownedTriangles)
+  function allocate(vertices, triangles, source, replacing=null) {
+    if (vertices < 3 || triangles < 1 || ownedMeshes - Number(Boolean(replacing)) >= maxMeshes ||
+        vertices > maxElements - ownedVertices + (replacing?.vertices || 0) ||
+        triangles > maxElements - ownedTriangles + (replacing ? triangleCount(replacing) : 0))
       return null;
     const indices = source?.indices?.length
       ? source.indices.slice(0, triangles * 3)
@@ -43,11 +45,13 @@ function makeFlintGeometry(gl, geometry, draws) {
         positions: source ? source.positions.slice() : new Float32Array(3 * vertices),
         normals: source?.normals?.length === 3 * vertices ? source.normals.slice() : null,
         uvs: source?.uvs?.length === 2 * vertices ? source.uvs.slice() : null,
+        uvs1: source?.uvs1?.length === 2 * vertices ? source.uvs1.slice() : null,
         colors: source?.colors?.length === 4 * vertices ? source.colors.slice() : null,
         indices,
       },
       positionRevision: 0, dirty: {},
     };
+    owned.add(mesh);
     ownedMeshes++;
     ownedVertices += vertices;
     ownedTriangles += triangles;
@@ -76,9 +80,9 @@ function makeFlintGeometry(gl, geometry, draws) {
     pending.add(mesh);
   }
 
-  function createMesh(vertices, triangles) {
+  function createMesh(vertices, triangles, source = null) {
     if (nextHandle > 0x7fffffff) return -1;
-    const mesh = allocate(vertices, triangles, null);
+    const mesh = allocate(vertices, triangles, source);
     if (!mesh) return -1;
     const handle = nextHandle++;
     generated.set(handle, draws.length);
@@ -91,11 +95,9 @@ function makeFlintGeometry(gl, geometry, draws) {
     return handle;
   }
 
-  function removeMesh(handle) {
-    const slot = generated.get(handle);
-    if (slot === undefined) return 0;
-    const id = draws[slot].id, mesh = geometry[id];
+  function releaseStorage(mesh) {
     pending.delete(mesh);
+    owned.delete(mesh);
     if (mesh.buffers) {
       gl.deleteVertexArray(mesh.vao);
       for (const buffer of Object.values(mesh.buffers)) gl.deleteBuffer(buffer);
@@ -103,6 +105,13 @@ function makeFlintGeometry(gl, geometry, draws) {
     ownedVertices -= mesh.vertices;
     ownedTriangles -= triangleCount(mesh);
     ownedMeshes--;
+  }
+
+  function removeMesh(handle) {
+    const slot = generated.get(handle);
+    if (slot === undefined) return 0;
+    const id = draws[slot].id;
+    releaseStorage(geometry[id]);
     geometry[id] = null;
     freeGeometry.push(id);
     const last = draws.pop();
@@ -276,7 +285,7 @@ function makeFlintGeometry(gl, geometry, draws) {
       const dirty = mesh.dirty;
       if (dirty.indices) mesh.topologyRevision = (mesh.topologyRevision || 0) + 1;
       const shapeChanged = dirty.positions || dirty.indices;
-      if (shapeChanged) {
+      if (shapeChanged && (!dirty.posed || dirty.indices)) {
         mesh.source.normals ??= new Float32Array(mesh.vertices * 3);
         rebuildNormals(mesh.source);
       }
@@ -288,6 +297,7 @@ function makeFlintGeometry(gl, geometry, draws) {
       uploadAttribute(mesh, "positions", 0, 3, gl.FLOAT, dirty.positions);
       uploadAttribute(mesh, "normals", 1, 3, gl.FLOAT, shapeChanged && [0, mesh.vertices * 3]);
       uploadAttribute(mesh, "uvs", 2, 2, gl.FLOAT, dirty.uvs);
+      uploadAttribute(mesh, "uvs1", 8, 2, gl.FLOAT);
       uploadAttribute(mesh, "colors", 3, 4, gl.UNSIGNED_BYTE, dirty.colors);
       // A VAO retains its element buffer binding.
       if (!mesh.buffers.indices) {
@@ -302,8 +312,40 @@ function makeFlintGeometry(gl, geometry, draws) {
 
   return {
     flush, draw: drawAt,
+    resources:()=>({editableMeshes:ownedMeshes,editableVertices:ownedVertices,editableTriangles:ownedTriangles}),
+    importMesh(source) {
+      const handle=createMesh(source.positions.length/3,source.indices.length/3,source);
+      if(handle<0)throw Error("The model exceeds the viewer geometry budget");
+      const mesh=meshAt(handle);
+      if(!mesh.source.normals)mesh.dirty.positions=[0,source.positions.length];
+      return drawAt(handle);
+    },
+    refineMesh(handle,source) {
+      const draw=drawAt(handle);
+      if(!draw || !generated.has(handle))throw Error("The preview was removed");
+      const original=geometry[draw.id],next=allocate(source.positions.length/3,source.indices.length/3,source,original);
+      if(!next)throw Error("Full detail exceeds the viewer geometry budget");
+      if(!next.source.normals)next.dirty.positions=[0,source.positions.length];
+      releaseStorage(original);
+      geometry[draw.id]=next;
+    },
+    remove:removeMesh,
+    skinTarget(draw, vertices) {
+      const source = meshAt(draw);
+      if (!source || source.vertices !== vertices) throw Error("Skin vertex count differs from the captured mesh");
+      const mesh = editable(draw, source);
+      if (!mesh) throw Error("Skinned mesh exceeds the runtime geometry budget");
+      mesh.source.normals ??= new Float32Array(vertices * 3);
+      return {
+        positions:mesh.source.positions, normals:mesh.source.normals,
+        commit() {
+          changed(mesh, "positions", 0, vertices * 3);
+          mesh.dirty.posed = true;
+        },
+      };
+    },
     restore() {
-      for (const mesh of geometry) if (mesh?.mutable) {
+      for (const mesh of owned) {
         mesh.buffers = null;
         pending.add(mesh);
       }

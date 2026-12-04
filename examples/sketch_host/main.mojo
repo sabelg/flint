@@ -5,6 +5,7 @@ Loads a compiled `--emit shared-lib` guest sketch `.so` and keeps the Vulkan win
 """
 from std.ffi import external_call
 from web_scene import bake_web_scene
+from web_clips import bake_skin_clips
 from web_live import read_browser_input, send_browser_frame
 from std.sys import argv
 from flint.app import FixedTime
@@ -238,6 +239,8 @@ def main():
         _configure_offline_clock(host, Float32(1.0) / Float32(fps if fps > 0 else 24))
     if web_scene:
         var ok = bake_web_scene(host, out_path, frames, fps if fps > 0 else 24, allow_empty=web_runtime_scene)
+        if ok and web_runtime_scene and env_flag("FLINT_EXPORT_SKIN_CLIPS"):
+            ok = bake_skin_clips(host.stage, out_path + ".clips")
         host.shutdown()
         if not ok:
             external_call["exit", NoneType](Int32(1))

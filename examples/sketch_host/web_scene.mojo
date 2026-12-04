@@ -1,13 +1,15 @@
 """Bake sketch geometry, material maps and scene lighting into a portable WebGL take."""
 from std.collections import Dict
+from flint.assets.bc_compress import decode_bc6h_hdr, f32_to_uf16_bits
 from flint.core.serial import BlobWriter
+from flint.render.aaa_ibl import BakedIblEnvironment
 from flint.ecs.world import Entity
 from flint.platform.os import write_bytes
-from flint.render.material_graph import MAT_FLAG_ALPHA_BLEND, MaterialAsset
+from flint.render.material_graph import MAT_FLAG_ALPHA_BLEND, MAT_UV1_SHIFT, MaterialAsset
 from flint.render.render_world import RenderWorld, ScalableRenderer
 from flint.render.texture_bake import TextureBake
 from flint.sketch.host import SketchHostContext
-from flint.sketch.stage import Stage3D, _mesh_signature
+from flint.sketch.stage import Stage3D, StageStateResource, _mesh_signature
 
 
 struct _TextureTable(Movable):
@@ -56,6 +58,10 @@ struct _TextureTable(Movable):
         draw.u32(self.image(source, mat.normal_slot))
         draw.u32(self.image(source, mat.orm_slot))
         draw.u32(self.image(source, mat.emissive_slot))
+        draw.u32((mat.flags >> MAT_UV1_SHIFT) & 31)
+        draw.f32(mat.specular_factor)
+        draw.vec3(mat.sheen_color)
+        draw.f32(mat.sheen_roughness)
 
 
 struct _ScenePaths(Movable):
@@ -97,12 +103,59 @@ struct _ScenePaths(Movable):
         return parent
 
 
+def _report_material_fallbacks(mat: MaterialAsset, material: Int, mut reported: UInt32):
+    # Report each unsupported layer once per export, including in animated takes.
+    var features = UInt32(0)
+    if mat.iridescence > 0:
+        features |= 1
+    if mat.subsurface_amount > 0:
+        features |= 4
+    if mat.custom_shader_id >= 0:
+        features |= 8
+    if mat.detail_normal_strength > 0:
+        features |= 16
+    var fresh = features & ~reported
+    if fresh == 0:
+        return
+    reported |= features
+    var labels = String()
+    if (fresh & 1) != 0:
+        labels += " iridescence"
+    if (fresh & 4) != 0:
+        labels += " subsurface"
+    if (fresh & 8) != 0:
+        labels += " custom-shader"
+    if (fresh & 16) != 0:
+        labels += " detail-normal"
+    print("[Flint Sketch Web] Material", material, "uses native layers:", labels,
+          "— capturing the base PBR material.")
+
+
+def _write_environment(mut writer: BlobWriter, probe: BakedIblEnvironment):
+    # Decode exactly the filtered BC6H texels uploaded to Vulkan. RGB16F cube
+    # sampling and explicit mip selection are available in core WebGL 2.
+    writer.u32(UInt32(probe.base_dim))
+    writer.u32(UInt32(probe.mip_levels))
+    for coeff in probe.sh9: writer.vec3(coeff)
+    for mip in range(probe.mip_levels):
+        var size = max(4,probe.base_dim >> mip)
+        for face in range(6):
+            var pixels = decode_bc6h_hdr(probe.mip_face_bytes[mip*6+face],size,size)
+            for rgb in pixels:
+                writer.u32(UInt32(f32_to_uf16_bits(rgb.x)) | (UInt32(f32_to_uf16_bits(rgb.y))<<16))
+                writer.u32(UInt32(f32_to_uf16_bits(rgb.z)) | UInt32(0x3c000000))
+
+
 def bake_web_scene(mut host: SketchHostContext, path: String, count: Int, fps: Int, allow_empty: Bool = False) -> Bool:
     var hierarchy = _ScenePaths()
     var geometries = BlobWriter()
     var frames = BlobWriter()
     var textures = _TextureTable()
     var mesh_ids = Dict[UInt64, Int]()
+    var probes = BlobWriter()
+    var probe_count = 0
+    var previous_revision = 0
+    var reported_fallbacks = UInt32(0)
     var view = host.stage.camera_view()
     var dt = 1 / Float32(fps)
     for frame in range(count):
@@ -124,6 +177,12 @@ def bake_web_scene(mut host: SketchHostContext, path: String, count: Int, fps: I
             sky_bottom = sky_top
         frames.u32(sky_top)
         frames.u32(sky_bottom)
+        ref st = host.stage.app.resources.get_ptr[StageStateResource]().value()[]
+        if st.probe_revision != previous_revision:
+            _write_environment(probes,st.environment_probe)
+            previous_revision = st.probe_revision
+            probe_count += 1
+        frames.u32(UInt32(probe_count))
         frames.u32(UInt32(len(world.cluster_lights)))
         for light in world.cluster_lights:
             frames.vec3(light.position)
@@ -167,6 +226,12 @@ def bake_web_scene(mut host: SketchHostContext, path: String, count: Int, fps: I
                     geometries.u32(UInt32(len(mesh.indices)))
                     for index in mesh.indices:
                         geometries.u32(UInt32(index))
+                    if len(mesh.texcoords1) == mesh.vertex_count() * 2:
+                        geometries.u32(UInt32(len(mesh.texcoords1)))
+                        for uv in mesh.texcoords1:
+                            geometries.f32(uv)
+                    else:
+                        geometries.u32(0)
                 frame_ids[mr.mesh_id] = id
             var handle = host.stage.handle_for(Entity.from_bits(mr.entity_id))
             var path_id = hierarchy.path(host.stage, handle, ancestry)
@@ -174,6 +239,7 @@ def bake_web_scene(mut host: SketchHostContext, path: String, count: Int, fps: I
                 draw.u32(UInt32(handle))
                 draw.u32(UInt32(path_id))
                 draw.u32(UInt32(id))
+                draw.u32(UInt32(mr.cast_shadows))
                 var matrix = mr.world_mat.copy()
                 var material = mr.material_id
                 if mr.batch_count:
@@ -185,6 +251,7 @@ def bake_web_scene(mut host: SketchHostContext, path: String, count: Int, fps: I
                 if material < 0:
                     material = renderer.cpu_mesh_materials[mr.mesh_id]
                 if material >= 0 and material < len(renderer.materials):
+                    _report_material_fallbacks(renderer.materials[material], material, reported_fallbacks)
                     textures.material(draw, renderer.materials[material], renderer.texture_bake)
                 else:
                     textures.material(draw, MaterialAsset(), renderer.texture_bake)
@@ -195,7 +262,7 @@ def bake_web_scene(mut host: SketchHostContext, path: String, count: Int, fps: I
         print("[Flint Sketch Host] No visible triangle meshes for the browser preview.")
         return False
     var out = BlobWriter()
-    out.u32(4)
+    out.u32(6)
     out.u32(UInt32(fps))
     out.u32(UInt32(count))
     out.vec3(view.eye)
@@ -206,6 +273,8 @@ def bake_web_scene(mut host: SketchHostContext, path: String, count: Int, fps: I
     out.data.extend(geometries.data.copy())
     out.u32(UInt32(len(textures.ids)))
     out.data.extend(textures.data.data.copy())
+    out.u32(UInt32(probe_count))
+    out.data.extend(probes.data.copy())
     out.data.extend(frames.data.copy())
     out.u32(UInt32(len(hierarchy.names)))
     out.data.extend(hierarchy.strings.data.copy())

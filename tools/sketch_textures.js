@@ -118,7 +118,12 @@ function createFlintTextures(gl, textures, captured, draws, geometry) {
       if (!image.uploaded) {
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, image.w, image.h, 0,
                       gl.RGBA, gl.UNSIGNED_BYTE, image.rgba);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, image.sampler?.minFilter ?? gl.LINEAR_MIPMAP_LINEAR);
+        if (image.sampler) {
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, image.sampler.magFilter);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, image.sampler.wrapS);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, image.sampler.wrapT);
+        }
         image.uploaded = true;
       } else {
         const { left, top, right, bottom } = image.dirty;
@@ -134,6 +139,21 @@ function createFlintTextures(gl, textures, captured, draws, geometry) {
   }
 
   return {
+    resources:()=>({editableTextures:owned.size,editableTexturePixels:pixelsUsed}),
+    importImage(w,h,rgba,sampler={}) {
+      const settings = {magFilter:sampler.magFilter ?? gl.LINEAR, minFilter:sampler.minFilter ?? gl.LINEAR_MIPMAP_LINEAR,
+        wrapS:sampler.wrapS ?? gl.REPEAT, wrapT:sampler.wrapT ?? gl.REPEAT};
+      const wraps = [gl.REPEAT,gl.CLAMP_TO_EDGE,gl.MIRRORED_REPEAT];
+      const filters = [gl.NEAREST,gl.LINEAR,gl.NEAREST_MIPMAP_NEAREST,gl.LINEAR_MIPMAP_NEAREST,gl.NEAREST_MIPMAP_LINEAR,gl.LINEAR_MIPMAP_LINEAR];
+      if (!wraps.includes(settings.wrapS) || !wraps.includes(settings.wrapT) ||
+          !filters.includes(settings.minFilter) || ![gl.NEAREST,gl.LINEAR].includes(settings.magFilter))
+        throw Error("Invalid GLB texture sampler");
+      const handle=create(w,h,0,rgba);
+      if(handle<0)throw Error("The model exceeds the viewer texture budget");
+      const image=owned.get(handle);
+      image.sampler=settings;
+      return {slot:image.slot,remove:()=>remove(handle)};
+    },
     imports: {
       flint_create_texture: (w, h, argb) => create(w, h, argb, null),
       flint_clone_albedo_texture: clone,

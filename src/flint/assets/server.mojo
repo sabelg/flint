@@ -663,7 +663,7 @@ def _mesh_async_worker(ctx_addr: Int, idx: Int):
         job.ok = False
         return
     var meta = load_or_init_flmeta(job.full_path, job.rel_path, ASSET_KIND_MESH, persist_if_missing=False)
-    var b = cook_single_source_bytes(raw, meta, job.rel_path)
+    var b = cook_single_source_bytes(raw, meta, job.rel_path, job.full_path)
     if not b.valid or len(b.chunks) == 0:
         job.ok = False
         return
@@ -1178,7 +1178,7 @@ struct AssetServer(Resource, Movable):
             var raw = read_bytes(full)
             if len(raw) > 0:
                 var meta = load_or_init_flmeta(full, clean_rel, ASSET_KIND_MESH)
-                var b = cook_single_source_bytes(raw, meta, clean_rel)
+                var b = cook_single_source_bytes(raw, meta, clean_rel, full)
                 if b.valid and len(b.chunks) > 0:
                     var asset = CookedMeshAsset()
                     var dec = decode_cooked_mesh_slab_into(b.chunks[0].raw_payload, asset.geom)
@@ -2083,7 +2083,7 @@ struct AssetServer(Resource, Movable):
         var ms = self.meshes.find_slot_by_path(rel_path)
         if ms >= 0:
             var meta = load_or_init_flmeta(full, rel_path, ASSET_KIND_MESH)
-            var b = cook_single_source_bytes(raw, meta, rel_path)
+            var b = cook_single_source_bytes(raw, meta, rel_path, full)
             if b.valid and len(b.chunks) > 0:
                 var asset = CookedMeshAsset()
                 var dec = decode_cooked_mesh_slab_into(b.chunks[0].raw_payload, asset.geom)

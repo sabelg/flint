@@ -1,14 +1,15 @@
 """Sketch asset lookup in mounted project packs and tracking of loose editing sources."""
 
 from std.collections import Dict, List
-from flint.assets.bc_compress import decode_bc5_normals, decode_bc7_rgba
+from flint.assets.bc_compress import decode_bc5_normals, decode_bc6h_hdr, decode_bc7_rgba
 from flint.assets.asset_ref import normalize_asset_rel_path
 from flint.assets.flpk_v3 import (
-    ASSET_KIND_RAW, ASSET_KIND_TEXTURE, SUB_ID_SOURCE_GLB, TEX_FMT_BC5_UNORM, TEX_FMT_BC7_SRGB,
+    ASSET_KIND_RAW, ASSET_KIND_TEXTURE, ASSET_KIND_HDR, SUB_ID_SOURCE_GLB, TEX_FMT_BC6H_UFLOAT, TEX_FMT_BC5_UNORM, TEX_FMT_BC7_SRGB,
     TEX_FMT_BC7_UNORM, decode_texture_tail_slab, mip_to_sub_id,
 )
 from flint.assets.glb_native import load_native_glb, parse_native_glb
 from flint.assets.model import NativeModel
+from flint.assets.hdr_image import HdrImage, decode_hdr_or_exr
 from flint.assets.jpeg import decode_image_auto
 from flint.assets.server import AssetServer
 from flint.platform.os import file_stamp, read_bytes
@@ -36,20 +37,21 @@ def packed_model_entry(server: AssetServer, path: String) -> Tuple[Int, Int]:
 
 
 def read_sketch_model(
-    path: String, server: Optional[Pointer[AssetServer, ImmutAnyOrigin]],
+    path: String, server: Optional[Pointer[AssetServer, ImmutAnyOrigin]], mut dependencies: List[String],
 ) -> NativeModel:
     if server:
         ref srv = server.value()[]
         var loc = packed_model_entry(srv, path)
         if loc[0] >= 0:
-            return parse_native_glb(srv.mounts[loc[0]].read_entry_bytes(loc[1]))
-    return load_native_glb(path)
+            return parse_native_glb(srv.mounts[loc[0]].read_entry_bytes(loc[1]), path)
+    return load_native_glb(path, dependencies)
 
 
 struct SketchAssetFiles(Movable):
     var watching: Bool
     var loose: Dict[String, Tuple[Int, Int]]
     var invalid: Dict[String, Bool]
+    var dependencies: Dict[String, Dict[String, Tuple[Int, Int]]]
     var model_paths: Dict[String, Bool]
     var textures: Dict[String, Tuple[Int, UInt64]]
 
@@ -57,6 +59,7 @@ struct SketchAssetFiles(Movable):
         self.watching = False
         self.loose = Dict[String, Tuple[Int, Int]]()
         self.invalid = Dict[String, Bool]()
+        self.dependencies = Dict[String, Dict[String, Tuple[Int, Int]]]()
         self.model_paths = Dict[String, Bool]()
         self.textures = Dict[String, Tuple[Int, UInt64]]()
 
@@ -66,7 +69,14 @@ struct SketchAssetFiles(Movable):
             if model:
                 self.model_paths[path] = True
 
+    def track_dependencies(mut self, model: String, paths: List[String]):
+        var stamps = Dict[String, Tuple[Int, Int]]()
+        for path in paths:
+            stamps[path] = file_stamp(path)
+        self.dependencies[model] = stamps^
+
     def clear(mut self):
+        self.dependencies.clear()
         self.loose.clear()
         self.invalid.clear()
         self.model_paths.clear()
@@ -79,13 +89,25 @@ struct SketchAssetFiles(Movable):
         for item in self.loose.items():
             if file_stamp(item.key) != item.value:
                 updates.append(item.key)
+            else:
+                var watched = self.dependencies.get(item.key)
+                if not watched:
+                    continue
+                for dependency in watched.value().items():
+                    if file_stamp(dependency.key) != dependency.value:
+                        updates.append(item.key)
+                        break
         for path in updates:
             var stamp = file_stamp(path)
             self.loose[path] = stamp
             var valid = False
             if stamp[0] > 0:
                 if path in self.model_paths:
-                    valid = load_native_glb(path).loaded()
+                    var files = List[String]()
+                    valid = load_native_glb(path, files).loaded()
+                    self.track_dependencies(path, files)
+                elif path.lower().endswith(".hdr") or path.lower().endswith(".exr"):
+                    valid = decode_hdr_or_exr(read_bytes(path)).valid
                 else:
                     valid = decode_image_auto(read_bytes(path), 4096).valid
             if valid:
@@ -93,6 +115,38 @@ struct SketchAssetFiles(Movable):
             else:
                 self.invalid[path] = True
         return len(updates) > 0 and len(self.invalid) == 0
+
+    def read_environment(
+        mut self, path: String, server: Optional[Pointer[AssetServer, ImmutAnyOrigin]],
+    ) -> HdrImage:
+        if server:
+            ref srv = server.value()[]
+            var loc = packed_entry(srv, path, 0)
+            if loc[0] >= 0:
+                ref archive = srv.mounts[loc[0]]
+                var entry = archive.toc_entry(loc[1])
+                var payload = archive.read_entry_bytes(loc[1])
+                if entry.asset_kind == ASSET_KIND_RAW:
+                    return decode_hdr_or_exr(payload)
+                var image = HdrImage()
+                if entry.asset_kind != ASSET_KIND_HDR:
+                    return image^
+                var tail = decode_texture_tail_slab(payload)
+                if not tail[0] or tail[1].tex_format != TEX_FMT_BC6H_UFLOAT:
+                    return image^
+                var blocks = tail[2][0].copy()
+                if tail[1].tail_first_mip > 0:
+                    var index = archive.find_by_uuid(entry.uuid, mip_to_sub_id(0))
+                    if index < 0:
+                        return image^
+                    blocks = archive.read_entry_bytes(index)
+                image.width = Int(tail[1].width)
+                image.height = Int(tail[1].height)
+                image.pixels = decode_bc6h_hdr(blocks, image.width, image.height)
+                image.valid = len(image.pixels) > 0
+                return image^
+        self.track(path)
+        return decode_hdr_or_exr(read_bytes(path))
 
     def load_packed_texture(
         mut self, server: AssetServer, role: String, mut renderer: ScalableRenderer,

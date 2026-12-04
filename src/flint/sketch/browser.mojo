@@ -42,6 +42,19 @@ def find_draw(name: StaticString, index: Int = 0) -> Int:
     return Int(external_call["flint_find_draw", Int32](bytes.unsafe_ptr(), Int32(len(bytes)), Int32(index)))
 
 
+def crossfade_clip(draw: Int, name: StaticString, seconds: Float32, loop: Bool = True) -> Bool:
+    """Start a captured skeleton clip. Any skinned draw of the model selects its instance."""
+    var label = name.as_bytes()
+    return external_call["flint_crossfade_clip", Int32](
+        Int32(draw), label.unsafe_ptr(), Int32(len(label)), seconds, Int32(loop)
+    ) != 0
+
+
+def set_clip_rate(draw: Int, rate: Float32) -> Bool:
+    """Scale sampled clip time for this instance; transitions still use wall time."""
+    return external_call["flint_set_clip_rate", Int32](Int32(draw),rate)!=0
+
+
 def set_rotation(draw: Int, x: Float32, y: Float32, z: Float32):
     external_call["flint_set_rotation", NoneType](Int32(draw), x, y, z)
 

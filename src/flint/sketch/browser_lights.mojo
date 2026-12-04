@@ -12,6 +12,22 @@ def set_sun_shadow(x: Float32, y: Float32, z: Float32, half_extent: Float32, str
     return external_call["flint_set_sun_shadow", Int32](x, y, z, half_extent, strength) != 0
 
 
+def set_spot_radiance(light: Int, r: Float32, g: Float32, b: Float32, intensity: Float32) -> Bool:
+    """Set the linear color and power of a captured spotlight. Zero power switches it off."""
+    return external_call["flint_set_spot_radiance", Int32](Int32(light), r, g, b, intensity) != 0
+
+
+def set_spot_pose(light: Int, x: Float32, y: Float32, z: Float32,
+                  target_x: Float32, target_y: Float32, target_z: Float32) -> Bool:
+    """Move and aim a captured spotlight, preserving its color, cone and range."""
+    return external_call["flint_set_spot_pose",Int32](Int32(light),x,y,z,target_x,target_y,target_z) != 0
+
+
+def set_spot_shadow(light: Int, strength: Float32 = 1) -> Bool:
+    """Select one captured spot light for perspective shadows. Zero disables the map."""
+    return external_call["flint_set_spot_shadow",Int32](Int32(light),strength) != 0
+
+
 def add_point_light(
     x: Float32, y: Float32, z: Float32,
     r: Float32, g: Float32, b: Float32,

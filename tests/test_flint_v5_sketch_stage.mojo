@@ -1167,6 +1167,82 @@ def test_stage_transforms_particles_and_extreme_frame_all_guards() raises:
     st_nan_v0.app.shutdown()
 
 
+def _make_grid(w: Float32 = 10.0, d: Float32 = 10.0) -> NativeMesh:
+    var mb = MeshBuilder()
+    var hw = w * Float32(0.5)
+    var hd = d * Float32(0.5)
+    var i0 = mb.add_vertex(Vec3(-hw, 0.0, -hd), Vec3(0.0, 1.0, 0.0), 0.0, 0.0)
+    var i1 = mb.add_vertex(Vec3(hw, 0.0, -hd), Vec3(0.0, 1.0, 0.0), 1.0, 0.0)
+    var i2 = mb.add_vertex(Vec3(hw, 0.0, hd), Vec3(0.0, 1.0, 0.0), 1.0, 1.0)
+    var i3 = mb.add_vertex(Vec3(-hw, 0.0, hd), Vec3(0.0, 1.0, 0.0), 0.0, 1.0)
+    mb.add_quad(i0, i3, i2, i1)
+    return mb^.finish()
+
+
+def test_tier5_stage_scatter_hierarchy_and_step_dt_regressions() raises:
+    # 1. T5-G4a: Stage3D.scatter with scale_min/max = 2e38 clamps uniform_scale & world_mat
+    var st_sc = Stage3D("T5G4 Scatter", width=64, height=64, headless=True)
+    var hs = st_sc.scatter(
+        _make_box(0.5, 0.5, 0.5),
+        StageMaterial.pbr(),
+        _make_grid(10.0, 10.0),
+        count=4,
+        min_dist=0.5,
+        seed=1,
+        scale_min=Float32(2e38),
+        scale_max=Float32(2e38),
+    )
+    assert_true(len(hs) > 0)
+    assert_true(st_sc.step(Float32(1.0 / 60.0)))
+    ref rw_sc = st_sc.app.resources.get_ptr[RenderWorld]().value()[unsafe_offset=0]
+    assert_equal(len(rw_sc.instances), len(hs))
+    for inst in rw_sc.instances:
+        assert_true(isfinite(inst.uniform_scale) and inst.uniform_scale <= Float32(1.0e7))
+        for mv in inst.world_mat.values:
+            assert_true(isfinite(mv))
+    st_sc.app.shutdown()
+
+    # 2. T5-G4b: Parent-child hierarchy overflow (group(scale=1e6) + add(pos=1e35) & deep nested 1e6 scales)
+    var st_hi = Stage3D("T5G4 Hierarchy", width=64, height=64, headless=True)
+    var g1 = st_hi.group("big", scale=Vec3(Float32(1e6), Float32(1e6), Float32(1e6)))
+    var c1 = st_hi.add(_make_box(), StageMaterial.pbr(), pos=Vec3(Float32(1e35), 0.0, 0.0), parent=g1)
+    var g2 = st_hi.group("nested", scale=Vec3(Float32(1e6), Float32(1e6), Float32(1e6)), parent=g1)
+    var g3 = st_hi.group("nested2", scale=Vec3(Float32(1e6), Float32(1e6), Float32(1e6)), parent=g2)
+    var g4 = st_hi.group("nested3", scale=Vec3(Float32(1e6), Float32(1e6), Float32(1e6)), parent=g3)
+    var c2 = st_hi.add(_make_box(), StageMaterial.pbr(), pos=Vec3(1.0, 2.0, 3.0), scale=Vec3(Float32(1e6), Float32(1e6), Float32(1e6)), parent=g4)
+    st_hi.frame_all()
+    assert_true(isfinite(st_hi.camera_target().x) and isfinite(st_hi.camera_eye().x))
+    assert_true(st_hi.step(Float32(1.0 / 60.0)))
+    ref rw_hi = st_hi.app.resources.get_ptr[RenderWorld]().value()[unsafe_offset=0]
+    assert_equal(len(rw_hi.instances), 2)
+    for inst in rw_hi.instances:
+        assert_true(isfinite(inst.uniform_scale) and inst.uniform_scale <= Float32(2.0e6))
+        for mv in inst.world_mat.values:
+            assert_true(isfinite(mv))
+    ref gt1 = st_hi.app.world.get_ptr[GlobalTransform](st_hi.entity_of(c1)).value()[unsafe_offset=0]
+    ref gt2 = st_hi.app.world.get_ptr[GlobalTransform](st_hi.entity_of(c2)).value()[unsafe_offset=0]
+    assert_true(isfinite(gt1.translation.x) and gt1.translation.x > Float32(1e38))
+    for mv in gt2.matrix.values:
+        assert_true(isfinite(mv))
+    st_hi.app.shutdown()
+
+    # 3. T5-G4c: Stage3D.step(2e38) repeated calls keep time_sec & RenderWorld.scene_time_sec finite,
+    #    while preserving normal animation steps (e.g. dt=1.0, 5.0).
+    var st_dt = Stage3D("T5G4 StepDt", width=64, height=64, headless=True)
+    _ = st_dt.add(_make_box(), StageMaterial.pbr())
+    assert_true(st_dt.step(Float32(1.0)))
+    assert_true(abs(st_dt.time_sec - Float32(1.0)) < Float32(1e-4))
+    assert_true(st_dt.step(Float32(5.0)))
+    assert_true(abs(st_dt.time_sec - Float32(6.0)) < Float32(1e-4))
+    assert_true(st_dt.step(Float32(2e38)))
+    assert_true(st_dt.step(Float32(2e38)))
+    assert_true(isfinite(st_dt.time_sec) and st_dt.time_sec < Float32(100.0))
+    ref rw_dt = st_dt.app.resources.get_ptr[RenderWorld]().value()[unsafe_offset=0]
+    assert_true(isfinite(rw_dt.scene_time_sec) and rw_dt.scene_time_sec < Float32(100.0))
+    assert_true(isfinite(st_dt.camera_eye().x))
+    st_dt.app.shutdown()
+
+
 def main() raises:
     test_stage_material_and_color_space()
     test_stage_move_safety_and_hierarchy_frame_all()
@@ -1182,4 +1258,5 @@ def main() raises:
     test_stage_material_signature_and_hdr_ibl_mode10_and_guards()
     test_stage_mesh_signature_nan_guards_and_bindless_eviction_retry()
     test_stage_transforms_particles_and_extreme_frame_all_guards()
+    test_tier5_stage_scatter_hierarchy_and_step_dt_regressions()
     print("[PASS] test_flint_v5_sketch_stage")

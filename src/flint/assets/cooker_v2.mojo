@@ -58,7 +58,8 @@ from flint.assets.flpk_v3 import (
     load_or_init_flmeta,
     mip_to_sub_id,
 )
-from flint.assets.glb_native import parse_native_glb
+from flint.assets.gltf_resources import embed_gltf
+from flint.assets.glb_native import little_u32, parse_native_glb
 from flint.assets.hdr_image import decode_hdr_or_exr
 from flint.assets.jpeg import decode_image_auto
 from flint.assets.meshlet import AaaGeometryPool
@@ -80,7 +81,7 @@ from flint.platform.os import (
 from flint.text.sdf_bake import bake_font, default_charset, dsf_bytes
 from flint.text.ttf import TrueTypeFont
 
-comptime COOKER_V2_VERSION: UInt32 = 5007
+comptime COOKER_V2_VERSION: UInt32 = 5008
 comptime DEFAULT_COOK_CACHE_DIR = "build/cook_cache"
 comptime _COOK_BUNDLE_TAG: UInt32 = 0x324B4346  # "FCK2"
 comptime _COOK_INDEX_TAG: UInt32 = 0x32584943   # "CIX2"
@@ -593,22 +594,36 @@ def cook_wav_audio_bundle(
     return bundle^
 
 
+def _cook_glb(source_bytes: List[UInt8], meta: AssetMeta, rel_path: String) -> CookedAssetBundle:
+    var mdl = parse_native_glb(source_bytes, rel_path)
+    if not mdl.loaded():
+        var bad = CookedAssetBundle()
+        bad.error = "invalid GLB: " + rel_path
+        return bad^
+    var bundle = cook_native_model_bundle(mdl, meta, rel_path)
+    if bundle.valid:
+        bundle.chunks.append(FlpkBuildChunk(meta.uuid, rel_path, SUB_ID_SOURCE_GLB,
+            ASSET_KIND_MESH, source_bytes.copy(), CHUNK_COMP_LZ4))
+    return bundle^
+
+
 def cook_single_source_bytes(
     source_bytes: List[UInt8],
     meta: AssetMeta,
     rel_path: String,
+    source_path: String = "",
 ) -> CookedAssetBundle:
-    if meta.asset_kind == ASSET_KIND_MESH or rel_path.endswith(".glb"):
-        var mdl = parse_native_glb(source_bytes)
-        if not mdl.loaded():
+    if rel_path.endswith(".gltf") and (len(source_bytes) < 4 or little_u32(source_bytes, 0) != 0x46546C67):
+        var dependencies = List[String]()
+        try:
+            var embedded = embed_gltf(source_bytes, source_path if source_path else rel_path, dependencies)
+            return _cook_glb(embedded, meta, rel_path)
+        except err:
             var bad = CookedAssetBundle()
-            bad.error = "invalid GLB: " + rel_path
+            bad.error = String(err)
             return bad^
-        var bundle = cook_native_model_bundle(mdl, meta, rel_path)
-        if bundle.valid:
-            bundle.chunks.append(FlpkBuildChunk(meta.uuid, rel_path, SUB_ID_SOURCE_GLB,
-                ASSET_KIND_MESH, source_bytes.copy(), CHUNK_COMP_LZ4))
-        return bundle^
+    if meta.asset_kind == ASSET_KIND_MESH or rel_path.endswith(".glb") or rel_path.endswith(".gltf"):
+        return _cook_glb(source_bytes, meta, rel_path)
     if (
         meta.asset_kind == ASSET_KIND_TEXTURE
         or rel_path.endswith(".png")
@@ -834,7 +849,7 @@ def _cook_worker_body(ctx_addr: Int, task_idx: Int):
 def _classify_asset_ext(name: String) -> Tuple[Bool, UInt8]:
     if name.endswith(".flmeta"):
         return (False, ASSET_KIND_RAW)
-    if name.endswith(".glb"):
+    if name.endswith(".glb") or name.endswith(".gltf"):
         return (True, ASSET_KIND_MESH)
     if name.endswith(".png") or name.endswith(".jpg") or name.endswith(".jpeg"):
         return (True, ASSET_KIND_TEXTURE)
@@ -914,7 +929,16 @@ def _read_cook_source(path: String, kind: UInt8, mut data: List[UInt8]) -> Bool:
         if fd >= 0:
             close_fd(fd)
             return True
-    return size > 0 and len(data) == size
+    if size <= 0 or len(data) != size:
+        return False
+    if path.endswith(".gltf"):
+        var files = List[String]()
+        try:
+            data = embed_gltf(data, path, files)
+        except err:
+            print("[Flint glTF]", path, err)
+            return False
+    return True
 
 
 def _workspace_signature(

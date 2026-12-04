@@ -413,6 +413,7 @@ from flint.studio.notifications import (
     draw_job_progress_pills,
     draw_toast_stack,
 )
+from flint.studio.interaction_export import export_plate_gate
 from flint.studio.palette import (
     KeyChordHud,
     PALETTE_AGENTS,
@@ -9460,6 +9461,28 @@ struct FlintStudioState(Movable):
             self._synced_pod_schema_epoch = ps_opt.value()[unsafe_offset=0].epoch
         return True
 
+    def export_selected_plate_gate(mut self) -> Bool:
+        if self.selected_count() != 2 or len(self.selected_entity_ids) != 2:
+            return False
+        var gate = self.selected_entity_id
+        var plate = self.selected_entity_ids[0]
+        if plate == gate:
+            plate = self.selected_entity_ids[1]
+        if not self.is_alive_id(plate) or not self.is_alive_id(gate):
+            return False
+        var root = parent_directory(parent_directory(_resolve_flint_launcher_path()))
+        var project = self.project_root if self.project_root.byte_length() else String(".")
+        try:
+            var path = export_plate_gate(
+                root + "/examples/sketches/learn/plate_gate", project,
+                self.world_matrix(plate).transform_point(Vec3()), self.world_matrix(gate).transform_point(Vec3()),
+            )
+            self.push_toast("Exported plate and gate to " + path, 0, 6.0)
+            return True
+        except e:
+            self.push_toast("Plate and gate export failed: " + String(e), 2, 4.0)
+            return False
+
     def add_component_by_name(mut self, entity_id: Int, comp_name: String, record_undo: Bool = True) -> Bool:
         var e = self.resolve_entity(entity_id)
         if not e.valid():
@@ -14116,6 +14139,11 @@ def emit_studio_ui_draw_list(
                     f_vis.b_val = b_vis
                     _ = studio.bulk_patch_field("visible", f_vis)
                 _end_insp_card_body(studio.ui_ctx, b_card[0], b_card[1], Float32(6.0))
+
+            if sel_cnt == 2:
+                studio.ui_ctx.label("Primary selection is the gate hinge.", studio.studio_theme.text_secondary)
+                if studio.ui_ctx.button_v2("bulk_plate_gate", "Export plate and gate sketch", BTN_SECONDARY, -1, field_w, 24.0):
+                    _ = studio.export_selected_plate_gate()
 
             studio.ui_ctx.begin_box("bulk_rep_row", FlexStyle.row(gap=6.0, pad=0.0))
             var act_w = max(Float32(64.0), (field_w - Float32(6.0)) * Float32(0.5))

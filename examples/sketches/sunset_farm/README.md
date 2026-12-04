@@ -6,9 +6,9 @@ Walk through the fields around 20 Brigham Lane, Amherst, Massachusetts. The grow
 
 Build from the Flint repository root with `bash examples/sketches/sunset_farm/build.sh`. Open `build/web/sunset-farm.html` in a WebGL 2 browser. The page includes its images, geometry, survey and WebAssembly and runs offline after download.
 
-Use WASD or the arrow keys to walk, Shift to move faster, and drag to look. On a phone, walk with the joystick and drag the landscape to turn. Tap the aerial locator to travel. **Map** shows an overhead view. Tap a modeled object or find it by name under **Edit**. Move it horizontally, rotate it, scale it, tint it, hide it or restore it. Edits are saved in this browser on this device. Undo steps through changes during this visit.
+Use WASD or the arrow keys to walk, Shift to move faster, and drag to look. On a phone, walk with the joystick and drag the landscape to turn. Tap the aerial locator to travel. **Map** shows an overhead view. Tap a modeled object or find it by name under **Edit**. Move it horizontally, rotate it, scale it, tint it, hide it or restore it. Edits are saved in this browser on this device. Undo and redo step through changes during this visit. **Place object on locator map** lets you drag its orange marker to a new location. **Export edits** downloads a versioned JSON file. **Import edits** restores it on another device and can itself be undone. Each file identifies one property and its authored object IDs. Older Sunset edits migrate from their original survey indices on first load.
 
-Each of the seven buildings, 38 planting beds and 113 trees is editable. A bed is one object, including its plants. The terrain and features visible only in the aerial image are fixed. The simulation provides exterior exploration and planting-layout experiments. Crop yields, underground utilities, building interiors and equipment inventories have no supporting site measurements here.
+Each of the nine buildings, 38 planting beds and 111 trees is editable. A bed is one object, including its plants. The terrain and features visible only in the aerial image are fixed. The simulation provides exterior exploration and planting-layout experiments. Crop yields, underground utilities, building interiors and equipment inventories have no supporting site measurements here.
 
 ## Source data and precision
 
@@ -23,7 +23,33 @@ Each of the seven buildings, 38 planting beds and 113 trees is editable. A bed i
 
 The local origin is 42.37820571° N, 72.5287826° W. Positive X goes west and positive Z goes south. EPSG:3857 distances were multiplied by the cosine of the origin latitude. X extends from −132 to 220 m and Z from −164 to 188 m. The elevation grid starts at the northeast corner, with X varying fastest. Each little-endian unsigned 16-bit value in `heights.bin` stores centimetres. Both walking and rendering use the same triangle diagonal.
 
-`objects.bin` is the native sketch's compact geometry input in survey order. Records contain a kind byte, signed little-endian centimetre X/Z/elevation, a 16-bit payload length, and the payload. Buildings store local triangle vertices and RGB. Beds store signed half-length vectors and a planting style. Trees store canopy radius and a variation seed. Flint builds, lights and renders the meshes in `main.mojo`.
+`objects.bin` is the native sketch's compact geometry input. Each survey record has an explicit `meshIndex` linking its geometry to its permanent `id`. A survey can change display names or reorder records while retaining existing edits. Records contain a kind byte, signed little-endian centimetre X/Z/elevation, a 16-bit payload length, and the payload. Buildings store local triangle vertices and RGB. Beds store signed half-length vectors and a planting style. Trees store canopy radius and a variation seed. Flint builds, lights and renders the meshes in `main.mojo`.
+
+## Import another property
+
+The Hartwell Tavern example covers 128 m × 128 m inside Minute Man National Historical Park in Lincoln, Massachusetts. Its north-up aerial, elevation samples, and two attributed building footprints are bundled as source data. The importer needs Python 3 and Pillow. Run from the repository root.
+
+```sh
+python3 tools/import_farm_property.py examples/sketches/sunset_farm/properties/hartwell/property.json build/properties/hartwell
+bash examples/sketches/sunset_farm/build.sh --property build/properties/hartwell build/web/hartwell.html
+```
+
+Open the resulting HTML file to explore, inspect and move the structures. **Ground & sources** explains the extent of the map. Select a structure to see its MassGIS identifier and which geometry was estimated. See the [Hartwell input and attribution](properties/hartwell/README.md).
+
+To import another site, copy the Hartwell descriptor and supply a square, north-up elevation raster whose sample centers cover the vertex extent, in metres. Supply a square north-up aerial covering those same outer vertex positions. `origin` uses WGS 84 longitude and latitude. `gridOrigin` is the northeast grid vertex in local west/south metres, and `step` is the vertex spacing. The tool accepts 3–257 samples per axis. It records a vertical offset so elevations shown in the editor keep their source datum. Centimetre geometry records support anchors within ±327.67 m on each local axis. Choose a local origin within the site. Complete any nodata interpolation before importing.
+
+Give every object a permanent ID, name and source description. Buildings take an unclosed simple footprint and an estimated or measured height in metres. For a tree, use `"kind":"tree"` with a `position` pair, radius in metres and byte-sized variation seed. A planting bed takes a `position`, a nonzero `halfVector` pointing to one end, and a byte-sized `crop` style. Optional `parcel` and `soils` use the same local coordinates as the footprints. The original aerial stays on the locator. The terrain image fills modeled roofs with an estimate of surrounding ground to support moving structures.
+
+## Replay browser edits on desktop
+
+Set the property directory and pass the exported edits file to the native sketch. Both paths accept absolute paths. Omit `FLINT_FARM_PROPERTY` for Sunset Farm.
+
+```sh
+FLINT_FARM_PROPERTY=build/properties/hartwell FLINT_FARM_SCENARIO=hartwell-tavern-lincoln.edits.json \
+  bash tools/flint.sh sketch examples/sketches/sunset_farm/main.mojo --shots --out build/hartwell-edited.png
+```
+
+Both targets apply east/south displacement in metres, world yaw in degrees, uniform scale, tint and visibility. Moving keeps an object's original clearance above the triangulated terrain. The browser walkthrough also checks buildings' transformed footprints before admitting the walker. Native replay applies the saved scene at launch.
 
 <details>
 <summary>Vegetation atlas production note</summary>

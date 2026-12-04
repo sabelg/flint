@@ -110,7 +110,9 @@ matches_area() {
     if [[ "$bname" == *"_${AREA}_"* ]]; then
         return 0
     fi
-    if head -n 20 "$file_path" | grep -qiE "(#|\"\"\")[[:space:]]*AREA:.*\b${AREA}\b"; then
+    local header_lines
+    header_lines="$(head -n 20 "$file_path")" || return 1
+    if grep -qiE "(#|\"\"\")[[:space:]]*AREA:.*\b${AREA}\b" <<<"$header_lines"; then
         return 0
     fi
     return 1

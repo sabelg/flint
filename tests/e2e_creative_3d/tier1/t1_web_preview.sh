@@ -47,7 +47,7 @@ def read_take(path):
     html = Path(path).read_text()
     assert 'getContext("webgl2"' in html and "Reset view" in html
     raw = zlib.decompress(base64.b64decode(re.search(r'<script id="take"[^>]*>(.*?)</script>', html, re.S).group(1)))
-    assert struct.unpack_from("<III", raw) == (4, 12, 3)
+    assert struct.unpack_from("<III", raw) == (6, 12, 3)
     cursor = 44
     def read(fmt):
         nonlocal cursor
@@ -61,6 +61,8 @@ def read_take(path):
         pos, normals, uv = (read(f'{u32()}f') for _ in range(3))
         colors = read(f'{u32()}s')[0]
         indices = read(f'{u32()}I')
+        uv1 = read(f'{u32()}f')
+        assert len(uv1) in (0, 2*len(pos)//3)
         assert len(normals) in (0,len(pos))
         assert len(uv) in (0, 2*len(pos)//3)
         assert len(colors) in (0, 4*len(pos)//3)
@@ -70,20 +72,25 @@ def read_take(path):
     for tex in range(1, u32()+1):
         w,h=read('2I')
         textures[tex] = read(f'{4*w*h}s')[0]
+    assert u32() == 0  # neither sketch authors a panorama
     frames = []
     for _ in range(3):
         sun, radiance, env = read('3f'), read('3f'), read('2f')
         sky = read('2I')
+        assert u32() == 0  # default environment
         lights = [read('16f') for _ in range(u32())]
         draws = []
         for _ in range(u32()):
             owner,path_id=read("2I")
             mesh = u32()
+            assert u32() in (0,1)  # casts shadows
             assert mesh < len(meshes)
             xf = read('16f')
             material = read('14f')
             blend = u32()
             maps = read('4I')
+            assert u32() == 0  # This sketch uses the default UV set.
+            read('5f')  # dielectric specular, sheen RGB and roughness
             assert all(m == 0 or m in textures for m in maps)
             draws.append((xf, material, maps))
         frames.append((radiance, env, lights, draws))

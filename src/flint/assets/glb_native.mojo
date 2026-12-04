@@ -10,6 +10,8 @@ from flint.assets.jpeg import decode_image_auto
 from flint.assets.image import linear_to_srgb_u8
 from flint.assets.manifest import ClipEvent
 from flint.anim.skinning import compute_cor
+from flint.assets.gltf_uv import bake_texture_transforms
+from flint.assets.gltf_resources import embed_gltf, unsupported_required_extension
 from flint.assets.model import NativeModel, NativeNode, NativeMesh, NativeTexture, NativeSkin, NativeAnimation, NativeChannel
 
 
@@ -162,6 +164,59 @@ def load_accessor(document: JsonDocument, index: Int, binary_size: Int) -> Nativ
     return accessor^
 
 
+def _read_skin_attributes(document: JsonDocument, attributes: Int, vertices: Int,
+                          binary: List[UInt8], mut mesh: NativeMesh, mut max_influences: Int) -> Bool:
+    # glTF numbers joint/weight sets consecutively from zero. Count both kinds so
+    # a missing partner or skipped set cannot silently discard part of the rig.
+    var field_count = 0
+    for key in document.nodes[attributes].keys:
+        if key.startswith("JOINTS_") or key.startswith("WEIGHTS_"):
+            field_count += 1
+    if field_count == 0:
+        return True
+    if field_count % 2:
+        return False
+    var joint_sets = List[NativeAccessor]()
+    var weight_sets = List[NativeAccessor]()
+    for i in range(field_count // 2):
+        var suffix = String(i)
+        var joints = load_accessor(document, document.integer(document.object_get(attributes, "JOINTS_" + suffix)), len(binary))
+        var weights = load_accessor(document, document.integer(document.object_get(attributes, "WEIGHTS_" + suffix)), len(binary))
+        if not joints.valid or not weights.valid or joints.components != 4 or weights.components != 4:
+            return False
+        if joints.count != vertices or weights.count != vertices:
+            return False
+        joint_sets.append(joints^)
+        weight_sets.append(weights^)
+
+    mesh.weights.reserve(4 * vertices)
+    mesh.joints.reserve(4 * vertices)
+    for vertex in range(vertices):
+        var offset = 4 * vertex
+        for lane in range(4):
+            mesh.joints.append(UInt16(joint_sets[0].unsigned_value(binary, vertex, lane)))
+            mesh.weights.append(weight_sets[0].float_value(binary, vertex, lane))
+        if len(weight_sets) == 1:
+            continue
+        var active = 0
+        for lane in range(4):
+            active += Int(mesh.weights[offset + lane] > 0)
+        var free_lane = 0
+        for i in range(1, len(weight_sets)):
+            for lane in range(4):
+                var weight = weight_sets[i].float_value(binary, vertex, lane)
+                if weight > 0:
+                    active += 1
+                    while free_lane < 4 and mesh.weights[offset + free_lane] > 0:
+                        free_lane += 1
+                    if free_lane < 4:
+                        mesh.weights[offset + free_lane] = weight
+                        mesh.joints[offset + free_lane] = UInt16(joint_sets[i].unsigned_value(binary, vertex, lane))
+                        free_lane += 1
+        max_influences = max(max_influences, active)
+    return True
+
+
 @always_inline
 def _sanitize_json_f32(v: Float64, fallback: Float32 = Float32(0.0)) -> Float32:
     if not isfinite(v):
@@ -210,8 +265,20 @@ def read_quat(document: JsonDocument, node: Int) -> Quat:
     return q.normalized()
 
 
+def load_native_glb(path: String, mut dependencies: List[String]) -> NativeModel:
+    var source = read_bytes(path)
+    if path.endswith(".gltf"):
+        try:
+            source = embed_gltf(source, path, dependencies)
+        except err:
+            print("[Flint glTF]", path, err)
+            return NativeModel()
+    return parse_native_glb(source, path)
+
+
 def load_native_glb(path: String) -> NativeModel:
-    return parse_native_glb(read_bytes(path))
+    var dependencies = List[String]()
+    return load_native_glb(path, dependencies)
 
 
 def _decode_glb_image_node(
@@ -242,7 +309,7 @@ def _decode_glb_image_node(
     return texture^
 
 
-def parse_native_glb(file: List[UInt8]) -> NativeModel:
+def parse_native_glb(file: List[UInt8], source_path: String = "") -> NativeModel:
     var model = NativeModel()
     if len(file) < 28 or little_u32(file, 0) != 0x46546C67 or little_u32(file, 4) != 2 or little_u32(file, 8) != len(file):
         return model^
@@ -254,6 +321,15 @@ def parse_native_glb(file: List[UInt8]) -> NativeModel:
     var document = parse_json(json_bytes)
     if not document.valid:
         return model^
+    var unsupported = unsupported_required_extension(document)
+    if unsupported:
+        print("[Flint glTF]", source_path, "Unsupported required extension:", unsupported)
+        return model^
+    var transform_required = False
+    var required = document.object_get(document.root, "extensionsRequired")
+    for ext_index in range(document.array_size(required)):
+        if document.text(document.at(required, ext_index)) == "KHR_texture_transform":
+            transform_required = True
     var binary_header = 20 + json_length
     var binary_length = little_u32(file, binary_header)
     if binary_length < 0 or little_u32(file, binary_header + 4) != 0x004E4942 or binary_header + 8 + binary_length > len(file):
@@ -279,6 +355,9 @@ def parse_native_glb(file: List[UInt8]) -> NativeModel:
             texture = _decode_glb_image_node(document, images, views, binary, basisu_source)
         if texture.width <= 0 and std_source >= 0 and std_source != basisu_source:
             texture = _decode_glb_image_node(document, images, views, binary, std_source)
+        if texture.width <= 0 and source_path.endswith(".gltf"):
+            print("[Flint glTF]", source_path, "Could not decode image for texture", texture_index)
+            return NativeModel()
         model.textures.append(texture^)
 
     var materials = document.object_get(document.root, "materials")
@@ -296,6 +375,8 @@ def parse_native_glb(file: List[UInt8]) -> NativeModel:
                 return NativeModel()
             var attributes = document.object_get(primitive, "attributes")
             var mesh = NativeMesh()
+            for i in range(document.array_size(target_names)):
+                mesh.morph_names.append(document.text(document.at(target_names, i)))
             var positions = load_accessor(document, document.integer(document.object_get(attributes, "POSITION"), -1), len(binary))
             if not positions.valid or positions.components != 3:
                 return NativeModel()
@@ -304,9 +385,8 @@ def parse_native_glb(file: List[UInt8]) -> NativeModel:
             var uv = load_accessor(document, document.integer(document.object_get(attributes, "TEXCOORD_0"), -1), len(binary))
             var uv1 = load_accessor(document, document.integer(document.object_get(attributes, "TEXCOORD_1"), -1), len(binary))
             var colors = load_accessor(document, document.integer(document.object_get(attributes, "COLOR_0"), -1), len(binary))
-            var joints = load_accessor(document, document.integer(document.object_get(attributes, "JOINTS_0"), -1), len(binary))
-            var weights = load_accessor(document, document.integer(document.object_get(attributes, "WEIGHTS_0"), -1), len(binary))
-            var weights_extra = load_accessor(document, document.integer(document.object_get(attributes, "WEIGHTS_1"), -1), len(binary))
+            if not _read_skin_attributes(document, attributes, positions.count, binary, mesh, model.max_influences):
+                return NativeModel()
             var has_tangents = tangents.valid and tangents.components == 4 and tangents.count >= positions.count
             var has_uv1 = uv1.valid and uv1.components >= 2 and uv1.count >= positions.count
             mesh.positions.reserve(positions.count * 3)
@@ -350,29 +430,21 @@ def parse_native_glb(file: List[UInt8]) -> NativeModel:
                     mesh.colors.append(255)
                     mesh.colors.append(255)
                     mesh.colors.append(255)
-                if joints.valid and weights.valid:
-                    for axis in range(4):
-                        mesh.joints.append(UInt16(joints.unsigned_value(binary, vertex, axis)))
-                        mesh.weights.append(weights.float_value(binary, vertex, axis))
-                    if weights_extra.valid:
-                        # A second joint set means more than 4 influences. The
-                        # renderer has no slots for them; the import check refuses.
-                        var influences = 0
-                        for axis in range(4):
-                            if weights.float_value(binary, vertex, axis) > 0:
-                                influences += 1
-                            if weights_extra.float_value(binary, vertex, axis) > 0:
-                                influences += 1
-                        model.max_influences = max(model.max_influences, influences)
             var targets = document.object_get(primitive, "targets")
             for target_index in range(document.array_size(targets)):
                 var target = document.at(targets, target_index)
-                var delta = load_accessor(document, document.integer(document.object_get(target, "POSITION"), -1), len(binary))
-                var normal = load_accessor(document, document.integer(document.object_get(target, "NORMAL"), -1), len(binary))
-                if not delta.valid or delta.count != positions.count:
+                var position_key = document.object_get(target, "POSITION")
+                var normal_key = document.object_get(target, "NORMAL")
+                var delta = load_accessor(document, document.integer(position_key, -1), len(binary))
+                var normal = load_accessor(document, document.integer(normal_key, -1), len(binary))
+                if not delta.valid and not normal.valid:
                     return NativeModel()
-                for index in range(delta.count * 3):
-                    mesh.morph_positions.append(delta.float_value(binary, index // 3, index % 3))
+                if position_key >= 0 and (not delta.valid or delta.count != positions.count or delta.components != 3):
+                    return NativeModel()
+                if normal_key >= 0 and (not normal.valid or normal.count != positions.count or normal.components != 3):
+                    return NativeModel()
+                for index in range(positions.count * 3):
+                    mesh.morph_positions.append(delta.float_value(binary, index // 3, index % 3) if delta.valid else 0)
                     mesh.morph_normals.append(normal.float_value(binary, index // 3, index % 3) if normal.valid else 0)
                 mesh.morph_count += 1
             var indices_node = document.object_get(primitive, "indices")
@@ -397,6 +469,7 @@ def parse_native_glb(file: List[UInt8]) -> NativeModel:
             mesh.roughness = 1
             mesh.metallic = 1
             if material >= 0:
+                mesh.material_name = document.text(document.object_get(material, "name"))
                 var pbr = document.object_get(material, "pbrMetallicRoughness")
                 var factor = document.object_get(pbr, "baseColorFactor")
                 if document.array_size(factor) == 4:
@@ -407,10 +480,13 @@ def parse_native_glb(file: List[UInt8]) -> NativeModel:
                     mesh.base_color = UInt32(alpha) << 24 | UInt32(red) << 16 | UInt32(green) << 8 | UInt32(blue)
                 var base_texture = document.object_get(pbr, "baseColorTexture")
                 mesh.texture = document.integer(document.object_get(base_texture, "index"), -1)
+                mesh.base_texcoord = document.integer(document.object_get(base_texture, "texCoord"), 0)
                 var mr_texture = document.object_get(pbr, "metallicRoughnessTexture")
                 mesh.orm_texture = document.integer(document.object_get(mr_texture, "index"), -1)
+                mesh.metal_rough_texcoord = document.integer(document.object_get(mr_texture, "texCoord"), 0)
                 var norm_texture = document.object_get(material, "normalTexture")
                 mesh.normal_orm_texture = document.integer(document.object_get(norm_texture, "index"), -1)
+                mesh.normal_texcoord = document.integer(document.object_get(norm_texture, "texCoord"), 0)
                 var occ_texture = document.object_get(material, "occlusionTexture")
                 if occ_texture != -1:
                     mesh.occlusion_texture = document.integer(document.object_get(occ_texture, "index"), -1)
@@ -477,6 +553,32 @@ def parse_native_glb(file: List[UInt8]) -> NativeModel:
                                 _clamp_f32_range(document.number(document.at(sc, 2), 0.0), Float32(0.0), Float32(1.0), Float32(0.0)),
                             )
                         mesh.sheen_roughness = _clamp_f32_range(document.number(document.object_get(sheen_ext, "sheenRoughnessFactor"), 0.0), Float32(0.0), Float32(1.0), Float32(0.0))
+                var infos: Array[Int, 5] = [base_texture, norm_texture, mr_texture, em_texture, occ_texture]
+                try:
+                    bake_texture_transforms(document, infos, mesh, uv.valid, has_uv1)
+                except err:
+                    print("[Flint glTF]", source_path, "KHR_texture_transform on mesh", mesh_index,
+                          "primitive", primitive_index, err)
+                    if transform_required:
+                        return NativeModel()
+                    print("[Flint glTF] Using original UVs for the optional extension.")
+            if source_path.endswith(".gltf"):
+                var texture_indices: Array[Int, 5] = [mesh.texture, mesh.normal_orm_texture, mesh.orm_texture,
+                                                      mesh.emissive_texture, mesh.occlusion_texture]
+                var coordinates: Array[Int, 5] = [mesh.base_texcoord, mesh.normal_texcoord, mesh.metal_rough_texcoord,
+                                                  mesh.emissive_texcoord, mesh.occlusion_texcoord]
+                for slot in range(5):
+                    if texture_indices[slot] < 0:
+                        continue
+                    if texture_indices[slot] >= len(model.textures):
+                        print("[Flint glTF]", source_path, "Missing texture", texture_indices[slot], "on mesh", mesh_index, "primitive", primitive_index)
+                        return NativeModel()
+                    var coord = coordinates[slot]
+                    if not ((coord == 0 and len(mesh.texcoords) == positions.count * 2) or
+                            (coord == 1 and len(mesh.texcoords1) == positions.count * 2)):
+                        print("[Flint glTF]", source_path, "Unsupported or missing TEXCOORD_" + String(coord),
+                              "on mesh", mesh_index, "primitive", primitive_index)
+                        return NativeModel()
             if len(mesh.weights) == mesh.vertex_count() * 4 and len(mesh.weights) > 0:
                 # Package 3.4: the centers of rotation, once, where the model is read.
                 mesh.centers = compute_cor(mesh.positions, mesh.indices, mesh.joints, mesh.weights)
@@ -596,6 +698,9 @@ def parse_native_glb(file: List[UInt8]) -> NativeModel:
                 channel.values.append(output.float_value(binary, index // output.components, index % output.components))
             animation.channels.append(channel^)
         var extras = document.object_get(source, "extras")
+        var duration = Float32(document.number(document.object_get(extras, "duration"), 0))
+        if isfinite(duration):
+            animation.duration = max(animation.duration, duration)
         animation.loop = document.boolean(document.object_get(extras, "loop"), True)
         var speed = Float32(document.number(document.object_get(extras, "speed"), 1))
         if isfinite(speed) and speed >= 0:

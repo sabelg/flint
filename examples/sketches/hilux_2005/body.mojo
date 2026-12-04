@@ -8,7 +8,7 @@ from flint.procedural.textures import mat_pbr
 from flint.render.stage_material import StageMaterial
 from flint.sketch import Stage3D
 
-from body_finishes import Tile, cloth, display_plate, enamel, glazing, moulded_grain, optics
+from body_finishes import Tile, cloth, display_plate, enamel, glazing, grille_chrome, moulded_grain, optics
 
 comptime PI: Float32 = 3.14159265
 
@@ -555,7 +555,7 @@ def add_body(mut stage: Stage3D):
     var lens_tile=optics(stage)
     var plate_map=display_plate(stage)
     var rubber=mat_pbr(Vec3(.030,.039,.045),roughness=.67)
-    var chrome=mat_pbr(Vec3(.71,.76,.78),roughness=.23,metallic=.84)
+    var chrome=grille_chrome()
     add_front(stage,body,lighting,paint,rubber,chrome,lens_tile,plate_map)
     add_cab(stage,body,glass,lighting,paint,rubber,chrome)
     add_bed(stage,bed,lighting,body,paint,rubber,chrome,grain,lens_tile,plate_map)

@@ -7,6 +7,7 @@ to the pre-built `flint-sketch-host` via `SketchHostBridge`.
 from std.benchmark import keep
 from std.collections import List
 from std.ffi import external_call
+from flint.sketch.stage_props import StagePropStore
 from flint.assets.model import NativeMesh
 from flint.core.math import Mat4, Vec3
 from flint.procedural.textures import (
@@ -221,7 +222,7 @@ def _str_span(s: String) -> Tuple[Pointer[UInt8, ImmutAnyOrigin], Int]:
     return (p, len(b))
 
 
-struct Stage3D(Movable, TextureUploadTarget):
+struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
     """Guest proxy `Stage3D` forwarding all calls across `SketchHostBridge` to `flint-sketch-host`."""
 
     var time_sec: Float32
@@ -1135,6 +1136,14 @@ struct Stage3D(Movable, TextureUploadTarget):
     def use_sky_background(mut self):
         if self._valid():
             self._bridge()[].use_sky_background(self._host_ctx)
+
+    def set_environment_map(mut self, path: String) -> Bool:
+        """Light surfaces from a Radiance HDR or OpenEXR panorama."""
+        if not self._valid(): return False
+        var p = _str_span(path)
+        var ok = self._bridge()[].set_environment_map(self._host_ctx,p[0],p[1]) != 0
+        keep(path)
+        return ok
 
     def set_environment_intensity(mut self, intensity: Float32):
         if self._valid():

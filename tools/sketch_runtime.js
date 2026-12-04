@@ -1,5 +1,5 @@
 // Browser imports for the freestanding Mojo sketch callback.
-async function loadFlintRuntime(moduleSource, canvas, {scene, geometry, lights, camera, pick, paint, shadows}) {
+async function loadFlintRuntime(moduleSource, canvas, {scene, clips, geometry, lights, camera, pick, paint, shadows, spotShadow}) {
   const edits = new Map();
   const keys = new Set();
   let pointerX = -1,
@@ -44,6 +44,11 @@ async function loadFlintRuntime(moduleSource, canvas, {scene, geometry, lights, 
     ...pick.imports,
     ...paint.imports,
     ...shadows.imports,
+    flint_set_spot_shadow: (index,value) => lights.rows[index*16+7]===1
+      ? spotShadow.selectSpot(index,value) : 0,
+    flint_set_clip_rate: (draw, rate) => Number(clips?.setRate(draw,rate) || false),
+    flint_crossfade_clip: (draw, address, length, seconds, loop) =>
+      Number(clips?.play(draw, stringAt(address, length), seconds, Boolean(loop)) || false),
     flint_find_draw: (address, length, index) => scene.find(stringAt(address, length), index),
     flint_orbit_controls: () => {
       scene.orbitPrimary = true;
@@ -79,6 +84,8 @@ async function loadFlintRuntime(moduleSource, canvas, {scene, geometry, lights, 
       draw.surface = source.surface.slice();
       draw.uvScale = source.uvScale.slice();
       draw.coat = source.coat.slice();
+      draw.specular = source.specular;
+      draw.sheen = source.sheen?.slice();
       draw.blend = source.blend;
       draw.maps = source.maps.slice();
       const edit = edits.get(index);

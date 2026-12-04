@@ -887,6 +887,82 @@ def test_shapes_extreme_bounds_uvs_normal_sanitization_and_scatter_guards() rais
     _assert_empty_ok(lathe([Vec2(-1.0, 0.0), Vec2(-0.5, 1.0)], segs=8), "lathe negative-radius")
 
 
+def test_tier5_noise_ub_torus_and_tube_var_regressions() raises:
+    # 1. T5-G1: noise.mojo huge-coordinate fptosi UB / SIGSEGV / cellular collapse regressions
+    var coords: List[Float32] = [
+        Float32(1.0e7),
+        Float32(-1.0e7),
+        Float32(1.0e14),
+        Float32(1.0e20),
+        Float32(-1.0e20),
+        Float32(2.0e20),
+        Float32(1.0e38),
+        Float32(-3.4e38),
+    ]
+    var v_set = List[Float32]()
+    var w_set = List[Float32]()
+    for ci in range(len(coords)):
+        var c = coords[ci]
+        var c2 = coords[(ci + 1) % len(coords)]
+        var s2 = simplex2d(c, c, seed=7)
+        var s3 = simplex3d(c, c2, c, seed=7)
+        var f2 = fbm2d(c, c2, octaves=6, lacunarity=2.5, seed=7)
+        var f3 = fbm3d(c, c2, c, octaves=6, lacunarity=2.5, seed=7)
+        var r2 = ridged2d(c, c2, octaves=6, lacunarity=2.5, seed=7)
+        var r3 = ridged3d(c, c2, c, octaves=6, lacunarity=2.5, seed=7)
+        var v2 = voronoi2d(c, c2, seed=7)
+        var v3 = voronoi3d(c, c2, c, seed=7)
+        var w2 = worley2d(c, c2, seed=7)
+        var w3 = worley3d(c, c2, c, seed=7)
+        assert_true(isfinite(s2) and s2 >= Float32(-1.0) and s2 <= Float32(1.0))
+        assert_true(isfinite(s3) and s3 >= Float32(-1.0) and s3 <= Float32(1.0))
+        assert_true(isfinite(f2) and f2 >= Float32(-1.0) and f2 <= Float32(1.0))
+        assert_true(isfinite(f3) and f3 >= Float32(-1.0) and f3 <= Float32(1.0))
+        assert_true(isfinite(r2) and r2 >= Float32(0.0) and r2 <= Float32(1.0))
+        assert_true(isfinite(r3) and r3 >= Float32(0.0) and r3 <= Float32(1.0))
+        assert_true(isfinite(v2) and v2 >= Float32(0.0) and v2 <= Float32(1.0))
+        assert_true(isfinite(v3) and v3 >= Float32(0.0) and v3 <= Float32(1.0))
+        assert_true(isfinite(w2) and w2 >= Float32(0.0) and w2 <= Float32(1.0))
+        assert_true(isfinite(w3) and w3 >= Float32(0.0) and w3 <= Float32(1.0))
+        # Determinism check
+        assert_equal(s2, simplex2d(c, c, seed=7))
+        assert_equal(v2, voronoi2d(c, c2, seed=7))
+        v_set.append(v2)
+        w_set.append(w2)
+    # Cellular noise must not collapse to constant 0.0 / 1.0 at huge coordinates
+    var v_distinct = False
+    var w_distinct = False
+    for i in range(1, len(v_set)):
+        if abs(v_set[i] - v_set[0]) > Float32(1e-4):
+            v_distinct = True
+        if abs(w_set[i] - w_set[0]) > Float32(1e-4):
+            w_distinct = True
+    assert_true(v_distinct, "voronoi must vary across huge coordinates")
+    assert_true(w_distinct, "worley must vary across huge coordinates")
+    # Overflowing lacunarity in fbm/ridged stays finite
+    assert_true(isfinite(fbm2d(Float32(1.0), Float32(2.0), octaves=4, lacunarity=Float32(1e38))))
+    assert_true(isfinite(ridged3d(Float32(0.0), Float32(1.0), Float32(2.0), octaves=4, lacunarity=Float32(1e38))))
+
+    # 2. T5-G2: torus(2e38, 1.9e38) smooth & flat stay finite
+    _assert_mesh_ok(torus(Float32(2e38), Float32(1.9e38), segs=16, sides=8, smooth=True), 64, 64, "torus 2e38/1.9e38 smooth")
+    _assert_mesh_ok(torus(Float32(2e38), Float32(1.9e38), segs=16, sides=8, smooth=False), 64, 64, "torus 2e38/1.9e38 flat")
+
+    # 3. T5-G3: tube_var multi-span 2e38 zig-zag UVs and 2e38 origin + 2e38 radius end-cap positions
+    var zz_pts: List[Vec3] = [
+        Vec3(Float32(-2e38), Float32(0.0), Float32(0.0)),
+        Vec3(Float32(2e38), Float32(0.0), Float32(0.0)),
+        Vec3(Float32(-2e38), Float32(1e37), Float32(0.0)),
+        Vec3(Float32(2e38), Float32(1e37), Float32(0.0)),
+    ]
+    _assert_mesh_ok(tube_var(zz_pts, _huge_radius_fn, segs=3, sides=6, smooth=True), 20, 20, "tube_var zig-zag 2e38 open")
+    _assert_mesh_ok(tube_var(zz_pts, _huge_radius_fn, segs=4, sides=6, smooth=True, closed=True), 20, 20, "tube_var zig-zag 2e38 closed")
+    var cap_pts: List[Vec3] = [
+        Vec3(Float32(2e38), Float32(0.0), Float32(0.0)),
+        Vec3(Float32(2e38), Float32(1e38), Float32(0.0)),
+    ]
+    _assert_mesh_ok(tube_var(cap_pts, _huge_radius_fn, segs=4, sides=6, smooth=True), 20, 20, "tube_var cap 2e38+1e38")
+
+
 def main() raises:
     test_noise_determinism_and_ranges()
     test_primitives_smooth_flat_uvs_and_bounds()
@@ -896,4 +972,5 @@ def main() raises:
     test_stage_scatter_determinism_mask_align_and_render()
     test_shapes_bend_extreme_span_and_nan_sanitization()
     test_shapes_extreme_bounds_uvs_normal_sanitization_and_scatter_guards()
+    test_tier5_noise_ub_torus_and_tube_var_regressions()
     print("[PASS] test_flint_v5_procedural_shapes")

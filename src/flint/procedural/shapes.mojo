@@ -737,8 +737,15 @@ def torus(
             var theta = v * _TAU_F32
             var ct = det_cos(theta)
             var st = det_sin(theta)
-            var rad = major_r + minor_r * ct
-            var pos = Vec3(rad * cp, minor_r * st, rad * sp)
+            var rad_64 = Float64(major_r) + Float64(minor_r) * Float64(ct)
+            var px_64 = rad_64 * Float64(cp)
+            var py_64 = Float64(minor_r) * Float64(st)
+            var pz_64 = rad_64 * Float64(sp)
+            var pos = Vec3(
+                Float32(max(-3.4e38, min(3.4e38, px_64))),
+                Float32(max(-3.4e38, min(3.4e38, py_64))),
+                Float32(max(-3.4e38, min(3.4e38, pz_64))),
+            )
             var nrm = _safe_normal(Vec3(ct * cp, st, ct * sp))
             _ = mb.add_vertex(pos, nrm, u, v)
     var stride = sd + 1
@@ -1417,21 +1424,33 @@ def tube_var(
     var path_dist = 0.0
     var total_dist = 0.0
     for i in range(1, ring_count):
-        var d = sampled[i % n_pts] - sampled[(i - 1) % n_pts]
-        total_dist += sqrt(Float64(d.x) * Float64(d.x) + Float64(d.y) * Float64(d.y) + Float64(d.z) * Float64(d.z))
+        ref p_cur = sampled[i % n_pts]
+        ref p_prv = sampled[(i - 1) % n_pts]
+        var dx = Float64(p_cur.x) - Float64(p_prv.x)
+        var dy = Float64(p_cur.y) - Float64(p_prv.y)
+        var dz = Float64(p_cur.z) - Float64(p_prv.z)
+        total_dist += sqrt(dx * dx + dy * dy + dz * dz)
     var inv_dist = 1.0 / max(1.0e-12, total_dist)
 
     for si in range(ring_count):
         var idx = si % n_pts
         if si > 0:
-            var d = sampled[idx] - sampled[(si - 1) % n_pts]
-            path_dist += sqrt(Float64(d.x) * Float64(d.x) + Float64(d.y) * Float64(d.y) + Float64(d.z) * Float64(d.z))
+            ref p_cur = sampled[idx]
+            ref p_prv = sampled[(si - 1) % n_pts]
+            var dx = Float64(p_cur.x) - Float64(p_prv.x)
+            var dy = Float64(p_cur.y) - Float64(p_prv.y)
+            var dz = Float64(p_cur.z) - Float64(p_prv.z)
+            path_dist += sqrt(dx * dx + dy * dy + dz * dz)
         var tv = Float32(path_dist * inv_dist)
         var r_cur = radii[idx]
         var idx_p = (idx + n_pts - 1) % n_pts if closed else max(0, idx - 1)
         var idx_n = (idx + 1) % n_pts if closed else min(n_pts - 1, idx + 1)
-        var dp = sampled[idx_n] - sampled[idx_p]
-        var ds = max(1.0e-4, sqrt(Float64(dp.x) * Float64(dp.x) + Float64(dp.y) * Float64(dp.y) + Float64(dp.z) * Float64(dp.z)))
+        ref p_prev = sampled[idx_p]
+        ref p_next = sampled[idx_n]
+        var dpx = Float64(p_next.x) - Float64(p_prev.x)
+        var dpy = Float64(p_next.y) - Float64(p_prev.y)
+        var dpz = Float64(p_next.z) - Float64(p_prev.z)
+        var ds = max(1.0e-4, sqrt(dpx * dpx + dpy * dpy + dpz * dpz))
         var dr_ds = Float32((Float64(radii[idx_n]) - Float64(radii[idx_p])) / ds)
         var origin = sampled[idx]
         var r_vec = rights[idx]
@@ -1473,7 +1492,17 @@ def tube_var(
                 var a = Float32(j) / Float32(sd) * _TAU_F32
                 var ca = det_cos(a)
                 var sa = det_sin(a)
-                var p = sampled[si] + (rights[si] * ca + ups[si] * sa) * radii[si]
+                var origin = sampled[si]
+                var radial = rights[si] * ca + ups[si] * sa
+                var r_end = Float64(radii[si])
+                var px_64 = Float64(origin.x) + Float64(radial.x) * r_end
+                var py_64 = Float64(origin.y) + Float64(radial.y) * r_end
+                var pz_64 = Float64(origin.z) + Float64(radial.z) * r_end
+                var p = Vec3(
+                    Float32(max(-3.4e38, min(3.4e38, px_64))),
+                    Float32(max(-3.4e38, min(3.4e38, py_64))),
+                    Float32(max(-3.4e38, min(3.4e38, pz_64))),
+                )
                 cap_ring.append(mb.add_vertex(p, cap_n, 0.5 + 0.5 * ca, 0.5 + 0.5 * sa))
             for j in range(sd):
                 var jn = (j + 1) % sd

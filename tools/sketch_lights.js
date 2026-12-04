@@ -5,6 +5,7 @@ function createFlintLights(authored, maxTextureHeight) {
   const capacity = Math.min(captured + 256, maxTextureHeight);
   let count = captured;
   let nextHandle = captured;
+  let spotRevision = 0;
   const rows = new Float32Array(capacity * stride);
   if (count) rows.set(authored.subarray(0, count * stride));
   const rowsByHandle = new Map();
@@ -39,6 +40,25 @@ function createFlintLights(authored, maxTextureHeight) {
   }
 
   const imports = {
+    flint_set_spot_radiance(handle, r, g, b, intensity) {
+      if (handle < 0 || handle >= captured || rows[handle*stride+7] !== 1) return 0;
+      const p = handle*stride;
+      return Number(write(handle, rows[p], rows[p+1], rows[p+2], r, g, b, intensity, rows[p+3]));
+    },
+    flint_set_spot_pose(handle,x,y,z,tx,ty,tz) {
+      if(handle<0 || handle>=captured || ![x,y,z,tx,ty,tz].every(Number.isFinite))return 0;
+      const p=handle*stride, length=Math.hypot(tx-x,ty-y,tz-z);
+      if(rows[p+7]!==1 || length<1e-6)return 0;
+      const axis = [(tx-x)/length,(ty-y)/length,(tz-z)/length].map(Math.fround);
+      if (rows[p] === x && rows[p+1] === y && rows[p+2] === z &&
+          axis.every((v,i) => rows[p+8+i] === v)) return 1;
+      rows.set([x,y,z],p);
+      rows.set(axis,p+8);
+      spotRevision++;
+      firstDirty=Math.min(firstDirty,handle);
+      endDirty=Math.max(endDirty,handle+1);
+      return 1;
+    },
     flint_add_point_light(x, y, z, r, g, b, intensity, radius) {
       if (count === capacity || nextHandle > 0x7fffffff ||
           !write(count, x, y, z, r, g, b, intensity, radius)) return -1;
@@ -93,5 +113,5 @@ function createFlintLights(authored, maxTextureHeight) {
     uploadedCount = count;
   }
 
-  return { imports, upload, restore() { uploadedCount = -1; firstDirty = 0; endDirty = count; } };
+  return { imports, rows, upload, get spotRevision() { return spotRevision; }, restore() { uploadedCount = -1; firstDirty = 0; endDirty = count; } };
 }

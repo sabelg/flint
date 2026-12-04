@@ -260,6 +260,8 @@ from flint.render.render_world import (
     DoubleBufferedRenderWorld,
     RenderCameraPacket,
     RenderExtractor,
+    RenderInstancePacket,
+    RenderWorld,
     ScalableRenderer,
     TerrainClipmapPacket,
     make_rh_look_at,
@@ -831,6 +833,220 @@ def test_swapchain_render_world_and_tier0():
     tier0.shutdown()
 
     print("[PASS] Suite 3: SwapchainSurface, RH -Z/Reverse-Z, DebugLineBatch, RenderExtractor & Tier 0 SIMD")
+
+
+def test_tier0_cluster_lights_physics():
+    # 1. Monotonic distance falloff, exact sRGB unlit baseline preservation, & zero contribution for d >= radius (Karis window)
+    var base_gray = pack_argb(128, 128, 128, 255)
+    var base_white = pack_argb(255, 255, 255, 255)
+    var nrm = Vec3(0.0, 1.0, 0.0)
+    var cen = Vec3(0.0, 0.0, 0.0)
+    var no_lights = List[AaaClusterLight]()
+    var col_unlit_gray = ScalableRenderer._apply_cluster_lights_tier0(base_gray, cen, nrm, no_lights, Float32(1.0))
+    var col_unlit_white = ScalableRenderer._apply_cluster_lights_tier0(base_white, cen, nrm, no_lights, Float32(1.0))
+    _assert(col_unlit_gray == base_gray, "Tier 0 empty cluster lights preserves base_gray (128) identically")
+    _assert(col_unlit_white == base_white, "Tier 0 empty cluster lights preserves base_white (255) identically")
+
+    def _r_ch(c: UInt32) -> Int:
+        return Int((c >> 16) & 0xFF)
+
+    def _g_ch(c: UInt32) -> Int:
+        return Int((c >> 8) & 0xFF)
+
+    def _b_ch(c: UInt32) -> Int:
+        return Int(c & 0xFF)
+
+    var dists = [Float32(1.5), Float32(3.0), Float32(5.0), Float32(7.5)]
+    var r_vals = List[Int]()
+    for di in range(len(dists)):
+        var ls = List[AaaClusterLight]()
+        ls.append(AaaClusterLight.point(Vec3(0.0, dists[di], 0.0), Vec3(36.0, 24.0, 12.0), Float32(10.0)))
+        var col = ScalableRenderer._apply_cluster_lights_tier0(base_gray, cen, nrm, ls, Float32(1.0))
+        r_vals.append(_r_ch(col))
+    _assert(
+        r_vals[0] > r_vals[1] and r_vals[1] > r_vals[2] and r_vals[2] > r_vals[3] and r_vals[3] > _r_ch(base_gray),
+        "Tier 0 point light attenuation is strictly monotonic inside radius",
+    )
+
+    var ls_at_rad = List[AaaClusterLight]()
+    ls_at_rad.append(AaaClusterLight.point(Vec3(0.0, 10.0, 0.0), Vec3(18.0, 12.0, 6.0), Float32(10.0)))
+    var col_at_rad = ScalableRenderer._apply_cluster_lights_tier0(base_gray, cen, nrm, ls_at_rad, Float32(1.0))
+    var ls_beyond = List[AaaClusterLight]()
+    ls_beyond.append(AaaClusterLight.point(Vec3(0.0, 15.0, 0.0), Vec3(18.0, 12.0, 6.0), Float32(10.0)))
+    var col_beyond = ScalableRenderer._apply_cluster_lights_tier0(base_gray, cen, nrm, ls_beyond, Float32(1.0))
+    _assert(col_at_rad == base_gray and col_beyond == base_gray, "Tier 0 point light gives zero contribution at/beyond d >= radius")
+
+    # 2. Perpendicular face (ndotl == 0) gets zero contribution (no 0.15 floor)
+    var ls_perp = List[AaaClusterLight]()
+    ls_perp.append(AaaClusterLight.point(Vec3(3.0, 0.0, 0.0), Vec3(20.0, 20.0, 20.0), Float32(10.0)))
+    var col_perp = ScalableRenderer._apply_cluster_lights_tier0(base_gray, cen, nrm, ls_perp, Float32(1.0))
+    _assert(col_perp == base_gray, "Tier 0 cluster light has zero contribution when ndotl == 0 (no 0.15 floor)")
+
+    # 3. Spot cone attenuation inside vs penumbra vs outside cone (quadratic spot_w^2)
+    var ls_spot = List[AaaClusterLight]()
+    ls_spot.append(
+        AaaClusterLight.spot(
+            pos=Vec3(0.0, 4.0, 0.0),
+            direction=Vec3(0.0, -1.0, 0.0),
+            radiance=Vec3(20.0, 20.0, 20.0),
+            radius=Float32(12.0),
+            inner_deg=Float32(15.0),
+            outer_deg=Float32(30.0),
+        )
+    )
+    # Keep constant distance d=4.0m from light while varying cone angle (0 deg, ~22.5 deg, 45 deg)
+    var deg2rad = Float32(3.14159265 / 180.0)
+    var ang_mid = Float32(22.5) * deg2rad
+    var ang_out = Float32(45.0) * deg2rad
+    var pt_in = Vec3(0.0, 0.0, 0.0)
+    var pt_mid = Vec3(Float32(4.0) * sin(ang_mid), Float32(4.0) * (Float32(1.0) - cos(ang_mid)), 0.0)
+    var pt_out = Vec3(Float32(4.0) * sin(ang_out), Float32(4.0) * (Float32(1.0) - cos(ang_out)), 0.0)
+    var c_spot_in = ScalableRenderer._apply_cluster_lights_tier0(base_gray, pt_in, nrm, ls_spot, Float32(1.0))
+    var c_spot_mid = ScalableRenderer._apply_cluster_lights_tier0(base_gray, pt_mid, nrm, ls_spot, Float32(1.0))
+    var c_spot_out = ScalableRenderer._apply_cluster_lights_tier0(base_gray, pt_out, nrm, ls_spot, Float32(1.0))
+    _assert(
+        _r_ch(c_spot_in) > _r_ch(c_spot_mid) and _r_ch(c_spot_mid) > _r_ch(c_spot_out) and c_spot_out == base_gray,
+        "Tier 0 spot light attenuates smoothly from inner cone to penumbra and is zero outside outer cone",
+    )
+
+    # 4. Saturated materials preserve hue (no channel-clipping hue collapse) under moderate & bright/overlapping lights
+    var emerald = pack_argb(74, 210, 149, 255)
+    var amber = pack_argb(255, 159, 56, 255)
+    var ls_spark = List[AaaClusterLight]()
+    ls_spark.append(AaaClusterLight.point(Vec3(3.2, 4.8, 3.0), Vec3(12.0, 9.5, 6.5), Float32(24.0)))
+    var em_lit = ScalableRenderer._apply_cluster_lights_tier0(emerald, Vec3(0.0, 1.5, 0.0), Vec3(0.5, 0.7, 0.5), ls_spark, Float32(1.0))
+    var am_lit = ScalableRenderer._apply_cluster_lights_tier0(amber, Vec3(0.0, 1.5, 0.0), Vec3(-0.5, 0.7, 0.5), ls_spark, Float32(1.0))
+    _assert(
+        _g_ch(em_lit) > _b_ch(em_lit) and _b_ch(em_lit) > _r_ch(em_lit) and (_g_ch(em_lit) - _r_ch(em_lit)) >= 100,
+        "Tier 0 emerald hue preserved under point light without whiteout",
+    )
+    _assert(
+        _r_ch(am_lit) > _g_ch(am_lit) and _g_ch(am_lit) > _b_ch(am_lit) and (_r_ch(am_lit) - _g_ch(am_lit)) >= 70 and (_g_ch(am_lit) - _b_ch(am_lit)) >= 80,
+        "Tier 0 amber hue preserved under point light without yellow collapse",
+    )
+
+    var ls_bright = List[AaaClusterLight]()
+    ls_bright.append(AaaClusterLight.point(Vec3(0.0, 4.0, 0.0), Vec3(25.0, 25.0, 25.0), Float32(12.0)))
+    var am_bright = ScalableRenderer._apply_cluster_lights_tier0(amber, cen, nrm, ls_bright, Float32(1.0))
+    _assert(
+        _r_ch(am_bright) > _g_ch(am_bright) and _g_ch(am_bright) > _b_ch(am_bright) and (_r_ch(am_bright) - _b_ch(am_bright)) >= 100,
+        "Tier 0 saturated amber resists channel-clipping hue collapse under bright light",
+    )
+
+    # 4b. Regression tests for Inf/huge normals, corrupted spot lights, radius <= 0, >16 light culling, & 16x bright overlap
+    var pos_inf = bitcast[DType.float32](UInt32(0x7F800000))
+    var neg_inf = bitcast[DType.float32](UInt32(0xFF800000))
+    var quiet_nan = bitcast[DType.float32](UInt32(0x7FC00000))
+
+    var ls_nrm_test = List[AaaClusterLight]()
+    ls_nrm_test.append(AaaClusterLight.point(Vec3(0.0, 3.0, 0.0), Vec3(18.0, 18.0, 18.0), Float32(10.0)))
+    var col_inf_nrm = ScalableRenderer._apply_cluster_lights_tier0(base_gray, cen, Vec3(pos_inf, 0.0, 0.0), ls_nrm_test, Float32(1.0))
+    _assert(_r_ch(col_inf_nrm) > _r_ch(base_gray), "Tier 0 +Inf normal falls back cleanly without black NaN collapse")
+
+    var ls_huge_nrm = List[AaaClusterLight]()
+    ls_huge_nrm.append(AaaClusterLight.point(Vec3(3.0, 0.0, 0.0), Vec3(18.0, 18.0, 18.0), Float32(10.0)))
+    var col_huge_nrm = ScalableRenderer._apply_cluster_lights_tier0(base_gray, cen, Vec3(Float32(1e20), 0.0, 0.0), ls_huge_nrm, Float32(1.0))
+    _assert(_r_ch(col_huge_nrm) > _r_ch(base_gray), "Tier 0 huge finite normal (1e20) scales before normalize without Inf/NaN collapse")
+
+    var bad_spot_axis = AaaClusterLight.spot(Vec3(0.0, 3.0, 0.0), Vec3(0.0, -1.0, 0.0), Vec3(40.0, 40.0, 40.0), Float32(10.0))
+    bad_spot_axis.axis_u = Vec3(0.0, neg_inf, 0.0)
+    var ls_bad_spot_axis = List[AaaClusterLight]()
+    ls_bad_spot_axis.append(bad_spot_axis^)
+    _assert(
+        ScalableRenderer._apply_cluster_lights_tier0(base_gray, cen, nrm, ls_bad_spot_axis, Float32(1.0)) == base_gray,
+        "Tier 0 spot light with -Inf axis_u is skipped without 360-deg blowout",
+    )
+
+    var bad_spot_p0 = AaaClusterLight.spot(Vec3(0.0, 3.0, 0.0), Vec3(0.0, -1.0, 0.0), Vec3(40.0, 40.0, 40.0), Float32(10.0))
+    bad_spot_p0.param0 = quiet_nan
+    var ls_bad_spot_p0 = List[AaaClusterLight]()
+    ls_bad_spot_p0.append(bad_spot_p0^)
+    _assert(
+        ScalableRenderer._apply_cluster_lights_tier0(base_gray, cen, nrm, ls_bad_spot_p0, Float32(1.0)) == base_gray,
+        "Tier 0 spot light with NaN param0 is skipped without 360-deg blowout",
+    )
+
+    var bad_spot_rad = AaaClusterLight.spot(Vec3(0.0, 3.0, 0.0), Vec3(0.0, -1.0, 0.0), Vec3(40.0, 40.0, 40.0), Float32(10.0))
+    bad_spot_rad.radius = pos_inf
+    var ls_bad_spot_rad = List[AaaClusterLight]()
+    ls_bad_spot_rad.append(bad_spot_rad^)
+    _assert(
+        ScalableRenderer._apply_cluster_lights_tier0(base_gray, cen, nrm, ls_bad_spot_rad, Float32(1.0)) == base_gray,
+        "Tier 0 spot light with +Inf radius is skipped cleanly",
+    )
+
+    var l_rad0 = AaaClusterLight.point(Vec3(0.0, 0.05, 0.0), Vec3(50.0, 50.0, 50.0), Float32(1.0))
+    l_rad0.radius = Float32(0.0)
+    var ls_rad0 = List[AaaClusterLight]()
+    ls_rad0.append(l_rad0^)
+    _assert(
+        ScalableRenderer._apply_cluster_lights_tier0(base_gray, cen, nrm, ls_rad0, Float32(1.0)) == base_gray,
+        "Tier 0 point light with radius=0.0 produces zero illumination at dist=0.05",
+    )
+
+    var l_rad_neg = AaaClusterLight.point(Vec3(0.0, 0.05, 0.0), Vec3(50.0, 50.0, 50.0), Float32(1.0))
+    l_rad_neg.radius = Float32(-5.0)
+    var ls_rad_neg = List[AaaClusterLight]()
+    ls_rad_neg.append(l_rad_neg^)
+    _assert(
+        ScalableRenderer._apply_cluster_lights_tier0(base_gray, cen, nrm, ls_rad_neg, Float32(1.0)) == base_gray,
+        "Tier 0 point light with radius=-5.0 produces zero illumination at dist=0.05",
+    )
+
+    var ls_17 = List[AaaClusterLight]()
+    for _ in range(16):
+        ls_17.append(AaaClusterLight.point(Vec3(0.0, 50.0, 0.0), Vec3(40.0, 40.0, 40.0), Float32(5.0)))
+    ls_17.append(AaaClusterLight.point(Vec3(0.0, 1.5, 0.0), Vec3(30.0, 20.0, 10.0), Float32(10.0)))
+    var col_17 = ScalableRenderer._apply_cluster_lights_tier0(base_gray, cen, nrm, ls_17, Float32(1.0))
+    _assert(_r_ch(col_17) > _r_ch(base_gray), "Tier 0 culls out-of-range lights before enforcing 16 active light cap (light #17 illuminates)")
+
+    var ls_16_white = List[AaaClusterLight]()
+    for _ in range(16):
+        ls_16_white.append(AaaClusterLight.point(Vec3(0.0, 2.0, 0.0), Vec3(40.0, 40.0, 40.0), Float32(10.0)))
+    var am_16_white = ScalableRenderer._apply_cluster_lights_tier0(amber, cen, nrm, ls_16_white, Float32(1.0))
+    _assert(
+        _r_ch(am_16_white) > _g_ch(am_16_white) and _g_ch(am_16_white) > _b_ch(am_16_white) and _b_ch(am_16_white) < 128,
+        "Tier 0 16 bright white lights on amber preserve amber chromaticity without whiteout",
+    )
+
+    var ls_16_orange = List[AaaClusterLight]()
+    for _ in range(16):
+        ls_16_orange.append(AaaClusterLight.point(Vec3(0.0, 2.0, 0.0), Vec3(50.0, 10.0, 0.0), Float32(10.0)))
+    var wh_16_orange = ScalableRenderer._apply_cluster_lights_tier0(base_white, cen, nrm, ls_16_orange, Float32(1.0))
+    _assert(
+        _r_ch(wh_16_orange) > _g_ch(wh_16_orange) and _g_ch(wh_16_orange) < 200,
+        "Tier 0 16 5:1 Red:Green bright lights on white preserve orange-red hue without yellow clipping",
+    )
+
+    # 5. End-to-end Tier 0 ScalableRenderer rasterization confirms 0 lights == dead/far light (no global darkening) & in-range brightens
+    var tier0_l = ScalableRenderer(RENDER_TIER_0_HEADLESS_SIMD, width=64, height=64)
+    var mat_l = tier0_l.register_material(MaterialAsset(base_color=Vec3(0.4, 0.4, 0.4)))
+    var mb_q = MeshBuilder()
+    mb_q.add_beveled_box(Vec3(0.0, 0.0, 0.0), Vec3(1.5, 1.5, 0.4))
+    var mesh_q = tier0_l.register_mesh(mb_q^.finish(), mat_l)
+    var rw_l = RenderWorld()
+    rw_l.camera = RenderCameraPacket(eye=Vec3(0.0, 0.0, 3.5), target=Vec3(0.0, 0.0, 0.0))
+    var inst_l = RenderInstancePacket(entity_id=UInt64(1), mesh_id=mesh_q, material_id=mat_l, world_mat=Mat4(), prev_world_mat=Mat4())
+    rw_l.instances.append(inst_l^)
+    var empty_ui = UiDrawList()
+    _assert(tier0_l.render_world(rw_l, empty_ui, capture_readback=True), "Tier 0 0-light render_world succeeded")
+    var px_zero = tier0_l.readback_pixels()[32 * 64 + 32]
+    rw_l.cluster_lights.append(AaaClusterLight.point(Vec3(0.0, 0.0, 3.0), Vec3(18.0, 12.0, 6.0), Float32(6.0)))
+    _assert(tier0_l.render_world(rw_l, empty_ui, capture_readback=True), "Tier 0 lit render_world succeeded")
+    var px_in = tier0_l.readback_pixels()[32 * 64 + 32]
+    rw_l.cluster_lights.clear()
+    rw_l.cluster_lights.append(AaaClusterLight.point(Vec3(0.0, 0.0, 12.0), Vec3(18.0, 12.0, 6.0), Float32(6.0)))
+    _assert(tier0_l.render_world(rw_l, empty_ui, capture_readback=True), "Tier 0 out-of-range render_world succeeded")
+    var px_out = tier0_l.readback_pixels()[32 * 64 + 32]
+    rw_l.cluster_lights.clear()
+    rw_l.cluster_lights.append(AaaClusterLight.point(Vec3(0.0, 0.0, 3.0), Vec3(0.0, 0.0, 0.0), Float32(6.0)))
+    _assert(tier0_l.render_world(rw_l, empty_ui, capture_readback=True), "Tier 0 zero-intensity render_world succeeded")
+    var px_dead = tier0_l.readback_pixels()[32 * 64 + 32]
+    _assert(_r_ch(px_in) > _r_ch(px_out), "Tier 0 ScalableRenderer pixel brighter with in-range point light than out-of-range")
+    _assert(px_out == px_zero, "Tier 0 ScalableRenderer far-away light matches 0-light scene identically")
+    _assert(px_dead == px_zero, "Tier 0 ScalableRenderer zero-intensity light matches 0-light scene identically")
+    tier0_l.shutdown()
+    print("[PASS] Suite 3b: Tier 0 Cluster Lights Karis Attenuation, Spot Cone & Linear-Space Hue Preservation")
 
 
 # ============================================================================
@@ -3759,6 +3975,7 @@ def main():
     test_spirv_spec_constants_and_shaders()
     test_material_graph_decals_terrain_and_vat()
     test_swapchain_render_world_and_tier0()
+    test_tier0_cluster_lights_physics()
     test_gpu_ui_and_aaa_metropolis()
     test_gpu_ui_polygons()
     test_multi_cascade_vsm_gpu_shading()
