@@ -10,12 +10,13 @@
 #   3. Suites, in parallel, each in its own process with a log under build/ci-logs/:
 #        - CPU suites + every tests/test_flint_v5_*.mojo, with Vulkan and the display hidden
 #        - Vulkan suites (test_flint, test_e2e) on Mesa lavapipe when it is installed, else build-only
-#        - Studio suites: the 8 editor-model suites (STUDIO_TEST_SUITES in tools/flint.sh, built
-#          at -O1 like the gate) and the profile-compare CLI test, headless
+#        - Studio suites: the editor-model suites (STUDIO_TEST_SUITES in tools/flint.sh, built
+#          at -O1 like the gate, including test_studio_agent_hardening) and the profile-compare CLI test, headless
 #
 # Usage: bash tools/ci.sh [--jobs N] [--build-only] [--list] [--studio | --no-studio]
 #        --studio     only the Studio group (build + run); --no-studio skips it
 # Env:   FLINT_CI_JOBS        parallel compile jobs (default: min(8, nproc/2), at least 1)
+#        FLINT_CI_RUN_JOBS    max concurrent test suites (default: nproc)
 #        FLINT_CI_HIDE_GPU=0  run the CPU suites with the host's Vulkan and display visible
 #        FLINT_CI_VULKAN=0    never run the Vulkan suites (build them only)
 #        FLINT_CI_SUITES      space-separated subset of suite names to run (see --list)
@@ -38,7 +39,11 @@ V5_EXCLUDE=()   # v5 suite basenames that must not run here (none today)
 # Studio group: STUDIO_TEST_SUITES from tools/flint.sh (built at -O1 by `flint.sh test studio
 # --build-only`) plus the profile-compare CLI test. Run headless like the CPU suites.
 STUDIO_SUITES=("studio_profile_compare  tests/test_studio_profile_compare.sh")
-mapfile -t _studio_names < <(sed -nE 's/^STUDIO_TEST_SUITES=\((.*)\)$/\1/p' tools/flint.sh | tr ' ' '\n' | sed '/^$/d')
+mapfile -t _studio_names < <(bash "${ROOT}/tools/flint.sh" test --list-studio-suites)
+if [[ "${#_studio_names[@]}" -eq 0 ]]; then
+    echo "[CI] ERROR: failed to query STUDIO_TEST_SUITES from tools/flint.sh" >&2
+    exit 1
+fi
 for _n in "${_studio_names[@]}"; do
     STUDIO_SUITES+=("${_n#test_}  build/studio-tests/${_n}")
 done
@@ -89,7 +94,7 @@ fail=0
 stamp() { printf '[CI %4ds] %s\n' "$(( SECONDS - t_start ))" "$*"; }
 
 # ---------------------------------------------------------------------------
-# 1. Zero-Game-Leak gate (cheap, no compiler)
+# 1. Zero-Game-Leak & Anti-Orphan Test gates (cheap, no compiler)
 # ---------------------------------------------------------------------------
 stamp "Zero-Game-Leak gate"
 if ! bash tools/sync_from_deepsong.sh --verify > "$LOG_DIR/leak_gate.log" 2>&1; then
@@ -99,9 +104,17 @@ if ! bash tools/sync_from_deepsong.sh --verify > "$LOG_DIR/leak_gate.log" 2>&1; 
 fi
 tail -n 1 "$LOG_DIR/leak_gate.log"
 
+stamp "Anti-orphan test check"
+if ! bash tools/flint.sh test --check-orphans > "$LOG_DIR/orphan_gate.log" 2>&1; then
+    cat "$LOG_DIR/orphan_gate.log"
+    stamp "FAIL anti-orphan test check"
+    exit 1
+fi
+tail -n 1 "$LOG_DIR/orphan_gate.log"
+
 # ---------------------------------------------------------------------------
 # 2. --Werror builds. `flint.sh build` writes the build stamp, skips up-to-date binaries and uses the
-#    gate's flags (-I src -I tests -O3 --fp-mode contract=off --Werror). The 13 v5 suites dominate, so
+#    gate's flags (-I src -I tests -O3 --fp-mode contract=off --Werror). The v5 suites dominate, so
 #    they get the parallel slots; the small targets build alongside them in one serial chain.
 # ---------------------------------------------------------------------------
 build_fail=0
@@ -115,7 +128,9 @@ if [[ "$studio" -ne 2 ]]; then
     (
         bash tools/flint.sh build unit -j 3 &&
         bash tools/flint.sh build e2e &&
-        bash tools/flint.sh build cycles -j 2
+        bash tools/flint.sh build cycles -j 2 &&
+        bash tools/flint.sh build sketch_host &&
+        bash tools/flint.sh build sketch_01
     ) > "$LOG_DIR/build_core.log" 2>&1 &
     pid_core=$!
 fi
@@ -194,9 +209,74 @@ for entry in "${all_suites[@]}"; do
     selected+=("$name $bin")
 done
 
-stamp "Running ${#selected[@]} suites in parallel"
-declare -A pids=()
+run_jobs="${FLINT_CI_RUN_JOBS:-$(nproc 2>/dev/null || echo 4)}"
+if [[ ! "$run_jobs" =~ ^[1-9][0-9]*$ ]]; then
+    run_jobs=4
+fi
+stamp "Running ${#selected[@]} suites (max ${run_jobs} concurrent)"
+
+_have_wait_p=0
+if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then
+    _have_wait_p=1
+fi
+
+declare -A pid_to_name=()
+active_pids=()
+passed=()
+failed=()
+
+_record_suite_result() {
+    local rname="$1"
+    local rrc="$2"
+    if [[ "$rrc" -eq 0 ]]; then
+        passed+=("$rname")
+        stamp "PASS ${rname} ($(tail -n 1 "$LOG_DIR/${rname}.log" | sed 's/.*seconds=//')s)"
+    else
+        failed+=("$rname")
+        stamp "FAIL ${rname} ($(tail -n 1 "$LOG_DIR/${rname}.log"))"
+        tail -n 25 "$LOG_DIR/${rname}.log" | sed "s/^/    [${rname}] /"
+        fail=1
+    fi
+}
+
+_reap_one() {
+    if [[ "$_have_wait_p" -eq 1 ]]; then
+        local done_pid="" rc=0
+        if wait -n -p done_pid; then
+            rc=0
+        else
+            rc=$?
+        fi
+        if [[ -n "$done_pid" && -n "${pid_to_name[$done_pid]:-}" ]]; then
+            local rname="${pid_to_name[$done_pid]}"
+            unset 'pid_to_name[$done_pid]'
+            local next_active=() p
+            for p in "${active_pids[@]}"; do
+                [[ "$p" == "$done_pid" ]] || next_active+=("$p")
+            done
+            active_pids=("${next_active[@]}")
+            _record_suite_result "$rname" "$rc"
+            return 0
+        fi
+    fi
+    # Fallback for Bash < 5.1: wait for the oldest active PID.
+    local oldest="${active_pids[0]}"
+    local rname="${pid_to_name[$oldest]}"
+    unset 'pid_to_name[$oldest]'
+    active_pids=("${active_pids[@]:1}")
+    local rc=0
+    if wait "$oldest"; then
+        rc=0
+    else
+        rc=$?
+    fi
+    _record_suite_result "$rname" "$rc"
+}
+
 for entry in "${selected[@]}"; do
+    while [[ "${#active_pids[@]}" -ge "$run_jobs" ]]; do
+        _reap_one
+    done
     read -r name bin <<<"$entry"
     (
         state_dir="$(mktemp -d "${TMPDIR:-/tmp}/flint-ci-state.XXXXXX")"
@@ -210,22 +290,13 @@ for entry in "${selected[@]}"; do
         echo "rc=${rc} seconds=$(( SECONDS - s0 ))" >> "$LOG_DIR/${name}.log"
         exit "$rc"
     ) &
-    pids["$name"]=$!
+    _pid=$!
+    pid_to_name["$_pid"]="$name"
+    active_pids+=("$_pid")
 done
 
-passed=()
-failed=()
-for entry in "${selected[@]}"; do
-    read -r name _ <<<"$entry"
-    if wait "${pids[$name]}"; then
-        passed+=("$name")
-        stamp "PASS ${name} ($(tail -n 1 "$LOG_DIR/${name}.log" | sed 's/.*seconds=//')s)"
-    else
-        failed+=("$name")
-        stamp "FAIL ${name} ($(tail -n 1 "$LOG_DIR/${name}.log"))"
-        tail -n 25 "$LOG_DIR/${name}.log" | sed "s/^/    [${name}] /"
-        fail=1
-    fi
+while [[ "${#active_pids[@]}" -gt 0 ]]; do
+    _reap_one
 done
 
 echo "------------------------------------------------------------"

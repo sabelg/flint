@@ -50,10 +50,20 @@ def main():
                             f'<script>{adapter}</script>')
     ui = args.ui or entry.with_suffix(".web.html")
     fragment = ui.read_text() if args.ui or ui.is_file() else ""
+    ui_root = ui.parent.resolve()
     def embed_audio(match):
         samples = json.loads(match.group(2))
-        bank = {key: base64.b64encode((ui.parent / path).read_bytes()).decode("ascii")
-                for key, path in samples.items()}
+        if not isinstance(samples, dict):
+            raise ValueError("flint-audio-bank must be a JSON object")
+        bank = {}
+        for key, path in samples.items():
+            if not isinstance(path, str) or not path:
+                raise ValueError(f"Invalid audio bank path for {key!r}")
+            rel = Path(path)
+            resolved = (ui_root / rel).resolve()
+            if rel.is_absolute() or not resolved.is_relative_to(ui_root):
+                raise ValueError(f"Audio bank path escapes UI directory: {path!r}")
+            bank[key] = base64.b64encode(resolved.read_bytes()).decode("ascii")
         return match.group(1) + json.dumps(bank, separators=(",", ":")) + "</script>"
     fragment = re.sub(r'(<script type="application/json" id="flint-audio-bank">)(.*?)</script>',
                       embed_audio, fragment, flags=re.DOTALL)

@@ -9,6 +9,7 @@ from std.collections import Dict, List
 from std.ffi import external_call, _Global
 from std.math import abs, isfinite, max, min
 from std.sys import size_of
+from std.sys.info import CompilationTarget
 from flint.app.engine_app import FrameTime, Resource, Resources
 from flint.app.hot_reload import HotReloadHost
 from flint.app.window_plugin import WindowStateResource
@@ -16,7 +17,7 @@ from flint.assets.model import NativeMesh
 from flint.core.math import Mat4, Vec3
 from flint.devtools.tweaks import TWEAK_CHOICE, TweakPanel
 from flint.ecs.world import Entity, NULL_ENTITY, World
-from flint.platform.os import env_value, get_time, read_bytes
+from flint.platform.os import close_fd, env_value, get_time, last_errno, read_bytes
 from flint.render.aaa_ibl import BakedIblEnvironment
 from flint.render.aaa_glass import AaaGlassParams
 from flint.render.aaa_npr_cel import AaaCelParams
@@ -1302,6 +1303,147 @@ def _dispatch_guest_frame(addr: Int):
     host.stage._sync_time_to_renderer()
 
 
+comptime _HR_AT_FDCWD: Int32 = -100
+comptime _HR_O_RDONLY: Int32 = 0
+comptime _HR_O_WRONLY: Int32 = 1
+comptime _HR_O_CREAT: Int32 = 64
+comptime _HR_O_EXCL: Int32 = 128
+comptime _HR_O_DIRECTORY: Int32 = 0o200000 if CompilationTarget.is_x86() else 0o40000
+comptime _HR_O_NOFOLLOW: Int32 = 0o400000 if CompilationTarget.is_x86() else 0o100000
+comptime _HR_O_CLOEXEC: Int32 = 0o2000000
+comptime _HR_STAT_MODE_OFF: Int = 24 if CompilationTarget.is_x86() else 16
+comptime _HR_STAT_UID_OFF: Int = 28 if CompilationTarget.is_x86() else 24
+comptime _HR_S_IFMT: UInt32 = 0o170000
+comptime _HR_S_IFDIR: UInt32 = 0o040000
+
+
+def _strip_trailing_slashes_hr(path: String) -> String:
+    var b = path.as_bytes()
+    var end = len(b)
+    while end > 1 and b[end - 1] == 47:
+        end -= 1
+    if end == len(b):
+        return path
+    return String(path[byte=0:end])
+
+
+def _fstat_mode_uid(fd: Int) -> Tuple[Bool, UInt32, UInt32]:
+    var buf = List[UInt8](length=256, fill=0)
+    if external_call["fstat", Int32](Int32(fd), buf.unsafe_ptr()) != 0:
+        return (False, UInt32(0), UInt32(0))
+    var mode = (
+        UInt32(buf[_HR_STAT_MODE_OFF])
+        | (UInt32(buf[_HR_STAT_MODE_OFF + 1]) << 8)
+        | (UInt32(buf[_HR_STAT_MODE_OFF + 2]) << 16)
+        | (UInt32(buf[_HR_STAT_MODE_OFF + 3]) << 24)
+    )
+    var uid = (
+        UInt32(buf[_HR_STAT_UID_OFF])
+        | (UInt32(buf[_HR_STAT_UID_OFF + 1]) << 8)
+        | (UInt32(buf[_HR_STAT_UID_OFF + 2]) << 16)
+        | (UInt32(buf[_HR_STAT_UID_OFF + 3]) << 24)
+    )
+    _ = len(buf)
+    return (True, mode, uid)
+
+
+def _ensure_private_sketch_dir(dir_path: String, expected_uid: UInt32, probe_exclusive: Bool) -> Bool:
+    """Creates/verifies a `0700` user-owned directory without following symlinks, and optionally
+    verifies exclusive `O_CREAT | O_EXCL | O_NOFOLLOW` mode `0o700` file creation inside it."""
+    if dir_path.byte_length() == 0 or not dir_path.startswith("/") or dir_path.find("..") >= 0:
+        return False
+    var owned = dir_path
+    var old_umask = external_call["umask", UInt32](UInt32(0o077))
+    var mrc = external_call["mkdirat", Int32](_HR_AT_FDCWD, owned.as_c_string_span(), UInt32(0o700))
+    _ = external_call["umask", UInt32](old_umask)
+    if mrc != 0 and last_errno() != Int32(17):  # EEXIST = 17
+        return False
+    var dfd = Int(
+        external_call["openat", Int32](
+            _HR_AT_FDCWD,
+            owned.as_c_string_span(),
+            _HR_O_RDONLY | _HR_O_DIRECTORY | _HR_O_NOFOLLOW | _HR_O_CLOEXEC,
+            Int32(0),
+        )
+    )
+    if dfd < 0:
+        return False
+    var st = _fstat_mode_uid(dfd)
+    if not st[0] or (st[1] & _HR_S_IFMT) != _HR_S_IFDIR or st[2] != expected_uid:
+        close_fd(dfd)
+        return False
+    if external_call["fchmod", Int32](Int32(dfd), UInt32(0o700)) != 0:
+        close_fd(dfd)
+        return False
+    var st2 = _fstat_mode_uid(dfd)
+    if (
+        not st2[0]
+        or (st2[1] & _HR_S_IFMT) != _HR_S_IFDIR
+        or st2[2] != expected_uid
+        or (st2[1] & UInt32(0o077)) != 0
+    ):
+        close_fd(dfd)
+        return False
+    if probe_exclusive:
+        var pid = Int(external_call["getpid", Int32]())
+        var probed = False
+        for attempt in range(8):
+            var probe_name = String(".probe-") + String(pid) + "-" + String(attempt)
+            var pfd = Int(
+                external_call["openat", Int32](
+                    Int32(dfd),
+                    probe_name.as_c_string_span(),
+                    _HR_O_WRONLY | _HR_O_CREAT | _HR_O_EXCL | _HR_O_NOFOLLOW | _HR_O_CLOEXEC,
+                    Int32(0o700),
+                )
+            )
+            if pfd >= 0:
+                close_fd(pfd)
+                _ = external_call["unlinkat", Int32](Int32(dfd), probe_name.as_c_string_span(), Int32(0))
+                probed = True
+                break
+        if not probed:
+            close_fd(dfd)
+            return False
+    close_fd(dfd)
+    return True
+
+
+def _private_sketch_stage_prefix() -> String:
+    """Returns a `0700` user-private staging prefix under `$XDG_RUNTIME_DIR/flint-<uid>/sketch-hr`
+    or `$HOME/.cache/flint/sketch-hr` (never world-writable `/tmp/flint-sketch-hr`)."""
+    var uid = external_call["getuid", UInt32]()
+    var uid_str = String(Int(uid))
+
+    var xdg = env_value("XDG_RUNTIME_DIR")
+    if xdg.byte_length() > 0 and xdg.startswith("/"):
+        var xdg_clean = _strip_trailing_slashes_hr(xdg)
+        var xdg_parent = xdg_clean + "/flint-" + uid_str
+        var xdg_leaf = xdg_parent + "/sketch-hr"
+        if _ensure_private_sketch_dir(xdg_parent, uid, False) and _ensure_private_sketch_dir(xdg_leaf, uid, True):
+            return xdg_leaf + "/sketch"
+
+    var home = env_value("HOME")
+    if home.byte_length() > 0 and home.startswith("/"):
+        var home_clean = _strip_trailing_slashes_hr(home)
+        var cache_dir = home_clean + "/.cache"
+        _ = external_call["mkdirat", Int32](_HR_AT_FDCWD, cache_dir.as_c_string_span(), UInt32(0o700))
+        var flint_cache = cache_dir + "/flint"
+        var cache_leaf = flint_cache + "/sketch-hr"
+        if _ensure_private_sketch_dir(flint_cache, uid, False) and _ensure_private_sketch_dir(cache_leaf, uid, True):
+            return cache_leaf + "/sketch"
+
+    var td = env_value("TMPDIR")
+    if td.byte_length() == 0 or not td.startswith("/"):
+        td = String("/tmp")
+    var td_clean = _strip_trailing_slashes_hr(td)
+    var fb_parent = td_clean + "/flint-" + uid_str
+    var fb_leaf = fb_parent + "/sketch-hr"
+    _ = _ensure_private_sketch_dir(fb_parent, uid, False)
+    _ = _ensure_private_sketch_dir(fb_leaf, uid, True)
+    return fb_leaf + "/sketch"
+
+
 struct SketchHostContext(Movable):
     """Persistent host runtime keeping Vulkan window, `Stage3D`, camera pose, and `TweakPanel` alive."""
 
@@ -1346,10 +1488,7 @@ struct SketchHostContext(Movable):
         )
         var pref = stage_prefix
         if pref.byte_length() == 0:
-            var td = env_value("TMPDIR")
-            if td.byte_length() == 0:
-                td = String("/tmp")
-            pref = td + "/flint-sketch-hr"
+            pref = _private_sketch_stage_prefix()
         self.hot_reload = HotReloadHost(stage_prefix=pref)
 
         self.base_mesh_count = 0

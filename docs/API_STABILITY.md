@@ -17,8 +17,9 @@ comptime FLINT_ENGINE_VERSION: String = "5.0.0"
 
 The full identity of a build is `5.0.0+<commit>` (`flint_version_pin()`), where `<commit>` is
 `BUILD_COMMIT` from the generated, git-ignored `src/flint/core/build_stamp.mojo`. `tools/flint.sh`
-writes that stamp before every build (`write_build_stamp`: short commit hash, dirty flag, Mojo
-version); outside a git checkout the commit is `dev`.
+writes that stamp before building (`write_build_stamp`: short commit hash and Mojo version;
+`BUILD_DIRTY` is checked on `package` / `--release` or when `FLINT_STAMP_DIRTY=1` so dev/test builds
+do not invalidate caches on working-tree edits); outside a git checkout the commit is `dev`.
 
 `tools/flint.sh` repeats the version as `eng_maj=5 eng_min=0 eng_pat=0` in
 `validate_project_flint_version` and in the scaffolded `tools/run.sh` template. **A version bump
@@ -45,13 +46,17 @@ From now on:
 | Data formats | `.flscn` (`SCENE_SCHEMA_VERSION` = 2) and `.flscnb` (`SCENE_BIN_MAGIC`), `.flprefab`, `.flpk` v3 (`FLPK_V3_VERSION`), world snapshots (`WORLD_BLOB_VERSION` = 3). Readers keep loading the previous version for at least one MAJOR release; scene JSON upgrades go through `SceneMigrationRegistry`. Component `COMPONENT_ID` hashes and `SCHEMA_NAME`s of engine components never change. |
 | Tooling | `tools/flint.sh` subcommands and flags listed by `bash tools/flint.sh` (no arguments), and the `flint.toml` keys in [GETTING_STARTED.md](GETTING_STARTED.md#flinttoml-keys). |
 
-**Provisional** (may change in any MINOR release; changes are noted in the changelog): `flint.render`
-internals beyond the plugin surface (`FlintAaaVulkanRenderer`, render graph, shader DSL),
-`flint.studio`, `flint.devtools` (including MCP tool names), `flint.ml`, `flint.cycles`,
-`flint.procedural`, `flint.lab`, the `flint.net` wire format and crypto, and everything marked
-**[Exp]** in [ARCHITECTURE.md](ARCHITECTURE.md).
+**Provisional** (may change in any MINOR release; changes are noted in the changelog):
 
-**Internal** (no guarantees): names starting with `_`, `flint.platform.*` (use the plugins), the
+| Area | Surface | Notes |
+| :--- | :--- | :--- |
+| Creative 3D (`flint.sketch`) | `Stage3D`, `StageCamera`, `StageHandle`, `SketchHostContext`, `scatter`, `strokes`, `objects`, `mechanisms`, `prop_physics`, and the guest `.so` hot-reload bridge (`flint.sketch.guest`). | Public authoring surface for Creative 3D / Track B; signature refinements may land in MINOR releases until 5.x stabilization. |
+| Surface Shaders (`SurfaceShader`) | `flint.render.surface_shader` (`SurfaceShader`, `SurfaceShaderInputs`, `SurfaceShaderOutputs`) and `flint.render.stage_material` (`StageMaterial`). | Custom SPIR-V surface material authoring API shared by `Stage3D` and the Vulkan renderer. |
+| Procedural (`flint.procedural`) | `shapes`, `textures`, `noise`, `subd`, `loft_bevel`, `arch_kit`, `foliage`, `reference_fern`, `crowd_rig`. | Parametric mesh, texture, and noise generators; new generator options may extend defaults in MINOR releases. |
+| Web Callback ABI | `tools/sketch_wasm.py` / `tools/sketch_runtime.js` / `tools/sketch_web.py` / `tools/sketch_hosted.py`: guest Wasm exports (`flint_frame(dt, time)`, `flint_control`, `flint_read`), host `flint_*` WebAssembly imports (`flint_find_draw`, `flint_set_position`/`rotation`/`scale`/`color`/`emission`/`surface`, `flint_clone_albedo_texture`, `flint_crossfade_clip`, pointer/key queries), `flint-audio-bank` JSON embedding, and hosted `.assets/*.deflate` payloads. | Offline WebGL 2 + WebAssembly export contract; import/export additions are backwards-compatible when optional, breaking changes require a MINOR changelog note. |
+| Other provisional subsystems | `flint.render` internals beyond `RenderPlugin`/`ScalableRenderer` (`FlintAaaVulkanRenderer`, render graph, `shader_dsl`), `flint.studio`, `flint.devtools` (including MCP tool names), `flint.ml`, `flint.cycles`, `flint.lab`, `flint.net` wire format and crypto, and everything marked **[Exp]** in [ARCHITECTURE.md](ARCHITECTURE.md). | May change in any MINOR release. |
+
+**Internal** (no guarantees): names starting with `_` (including `flint.sketch._bridge`, `flint.sketch._assets`, `flint.sketch._objects_bridge`), `flint.platform.*` (use the plugins), the
 legacy `flint.core.ecs` tables (except `run_parallel_ctx`), `build_stamp.mojo`, test helpers under
 `tests/`, and the layout of `build/`.
 
