@@ -1318,45 +1318,67 @@ struct WaylandWindow(WindowBackend):
         self.handle_incoming()
 
     def handle_incoming(mut self):
-        var total = len(self.incoming)
-        if total < 8:
-            return
-        var read_pos = 0
         var pkt = self.recv_pkt^
         self.recv_pkt = List[UInt8]()
         var proto_err = False
-        while read_pos + 8 <= total:
-            var object = wl_get32(self.incoming, read_pos)
-            var header = wl_get32(self.incoming, read_pos + 4)
-            var opcode = header & 65535
-            var size = header >> 16
-            if size < 8 or (size & 3) != 0:
-                self.protocol_errors += 1
-                self.last_error = "invalid event header"
-                self.close_requested = True
-                proto_err = True
+        while len(self.incoming) >= 8:
+            var buf = self.incoming^
+            self.incoming = List[UInt8]()
+            var total = len(buf)
+            var read_pos = 0
+            while read_pos + 8 <= total:
+                var object = wl_get32(buf, read_pos)
+                var header = wl_get32(buf, read_pos + 4)
+                var opcode = header & 65535
+                var size = header >> 16
+                if size < 8 or (size & 3) != 0:
+                    self.protocol_errors += 1
+                    self.last_error = "invalid event header"
+                    self.close_requested = True
+                    proto_err = True
+                    break
+                if read_pos + size > total:
+                    break
+                pkt.resize(size, 0)
+                _ = external_call["memcpy", Int](
+                    Int(pkt.unsafe_ptr()),
+                    Int(buf.unsafe_ptr().unsafe_offset(read_pos)),
+                    size,
+                )
+                read_pos += size
+                self.handle_event(pkt, object, opcode, size)
+            if proto_err:
+                self.incoming.clear()
                 break
-            if read_pos + size > total:
+            if read_pos < total:
+                var rem = total - read_pos
+                if len(self.incoming) == 0:
+                    if read_pos > 0:
+                        _ = external_call["memmove", Int](
+                            Int(buf.unsafe_ptr()),
+                            Int(buf.unsafe_ptr().unsafe_offset(read_pos)),
+                            rem,
+                        )
+                    buf.resize(rem, 0)
+                    self.incoming = buf^
+                    break
+                else:
+                    var extra = len(self.incoming)
+                    var merged = List[UInt8](length=rem + extra, fill=0)
+                    _ = external_call["memcpy", Int](
+                        Int(merged.unsafe_ptr()),
+                        Int(buf.unsafe_ptr().unsafe_offset(read_pos)),
+                        rem,
+                    )
+                    _ = external_call["memcpy", Int](
+                        Int(merged.unsafe_ptr().unsafe_offset(rem)),
+                        Int(self.incoming.unsafe_ptr()),
+                        extra,
+                    )
+                    self.incoming = merged^
+            if len(self.incoming) < 8:
                 break
-            pkt.resize(size, 0)
-            _ = external_call["memcpy", Int](
-                Int(pkt.unsafe_ptr()),
-                Int(self.incoming.unsafe_ptr().unsafe_offset(read_pos)),
-                size,
-            )
-            read_pos += size
-            self.handle_event(pkt, object, opcode, size)
         self.recv_pkt = pkt^
-        if proto_err or read_pos >= total:
-            self.incoming.clear()
-        elif read_pos > 0:
-            var rem = total - read_pos
-            _ = external_call["memmove", Int](
-                Int(self.incoming.unsafe_ptr()),
-                Int(self.incoming.unsafe_ptr().unsafe_offset(read_pos)),
-                rem,
-            )
-            self.incoming.resize(rem, 0)
 
     def handle_event(mut self, pkt: List[UInt8], object: Int, opcode: Int, size: Int):
         if object == 1 and opcode == 0:

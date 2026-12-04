@@ -29,6 +29,7 @@ from flint.studio.agent_launch import (
     find_on_path,
     resolve_agent,
     session_preamble,
+    trust_project_agent_command,
 )
 from flint.studio.agent_panel import (
     AgentMissionControlPanel,
@@ -87,9 +88,17 @@ def test_resolve_order() raises:
     assert_equal(c.command, fake)
     assert_equal(c.label, "Claude Code")
 
-    # flint.toml beats PATH.
+    # Untrusted flint.toml is blocked (falls back to PATH, surfaces untrusted_toml_command);
+    # once explicitly trusted, flint.toml beats PATH.
+    var trust_file = root + "/trusted_agents.cfg"
+    _ = remove_file(trust_file)
     _write(root + "/proj/flint.toml", "[agent]\ncommand = \"codex-acp --model x\"\n")
-    c = resolve_agent(root + "/proj", "", path_env)
+    c = resolve_agent(root + "/proj", "", path_env, trust_file)
+    assert_equal(c.source, AGENT_SOURCE_PATH)
+    assert_equal(c.command, fake)
+    assert_equal(c.untrusted_toml_command, "codex-acp --model x")
+    assert_true(trust_project_agent_command(root + "/proj", "codex-acp --model x", trust_file))
+    c = resolve_agent(root + "/proj", "", path_env, trust_file)
     assert_equal(c.source, AGENT_SOURCE_TOML)
     assert_equal(c.command, "codex-acp --model x")
     assert_equal(c.label, "Codex")

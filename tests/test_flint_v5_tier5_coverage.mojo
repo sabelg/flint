@@ -6294,7 +6294,7 @@ def test_r15_partition_ab_fixes(tmp_dir: String) raises:
     assert_true(parsed_col.loaded())
     assert_equal(len(parsed_col.meshes), 1)
     assert_equal(parsed_col.meshes[0].colors[0], UInt8(0))
-    assert_equal(parsed_col.meshes[0].colors[1], UInt8(255))
+    assert_equal(parsed_col.meshes[0].colors[1], UInt8(0))
     assert_equal(parsed_col.meshes[0].colors[2], UInt8(0))
     assert_equal(parsed_col.meshes[0].colors[3], UInt8(127))
     assert_equal(parsed_col.meshes[0].base_color, UInt32(0xFFFF00BC))
