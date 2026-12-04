@@ -50,6 +50,13 @@ struct BroadphaseInput(Movable):
         self.awake.append(awake)
         self.filters.append(filter)
 
+    def clear(mut self):
+        self.lo.clear()
+        self.hi.clear()
+        self.live.clear()
+        self.awake.clear()
+        self.filters.clear()
+
     def rows(self) -> Int:
         return len(self.lo)
 
@@ -532,13 +539,59 @@ def find_pairs(input: BroadphaseInput, jobs: Int = 0) -> PairResult:
     return find_pairs_into_bvh8(input, nodes8, jobs)
 
 
+def refit_bvh8_from_input(
+    input: BroadphaseInput,
+    mut nodes8: List[BroadphaseNode8],
+    expected_live: Int,
+) -> Bool:
+    """O(N) bottom-up refit of an existing 8-wide BVH directly from `input`'s swept bounds.
+    Returns `False` if leaf count or validity diverges from `expected_live` (caller falls back to rebuild)."""
+    var n_nodes = len(nodes8)
+    if n_nodes == 0:
+        return False
+    var rows = input.rows()
+    var leaf_seen = 0
+    for ni in range(n_nodes - 1, -1, -1):
+        var node = nodes8[ni]
+        comptime for c in range(_BP_LANES):
+            var ch = Int(node.child[c])
+            if ch < 0:
+                var slot = -ch - 1
+                if slot < 0 or slot >= rows or not input.live[slot]:
+                    return False
+                var blo = input.lo[slot]
+                var bhi = input.hi[slot]
+                if not (blo.x <= bhi.x and blo.y <= bhi.y and blo.z <= bhi.z):
+                    return False
+                node.min_x[c] = blo.x
+                node.min_y[c] = blo.y
+                node.min_z[c] = blo.z
+                node.max_x[c] = bhi.x
+                node.max_y[c] = bhi.y
+                node.max_z[c] = bhi.z
+                leaf_seen += 1
+            elif ch > 0:
+                if ch >= n_nodes:
+                    return False
+                ref cn = nodes8[ch]
+                node.min_x[c] = cn.min_x.reduce_min()
+                node.min_y[c] = cn.min_y.reduce_min()
+                node.min_z[c] = cn.min_z.reduce_min()
+                node.max_x[c] = cn.max_x.reduce_max()
+                node.max_y[c] = cn.max_y.reduce_max()
+                node.max_z[c] = cn.max_z.reduce_max()
+        nodes8[ni] = node
+    return leaf_seen == expected_live
+
+
 def find_pairs_into_bvh8(
     input: BroadphaseInput,
     mut out_nodes8: List[BroadphaseNode8],
     jobs: Int = 0,
+    allow_refit: Bool = False,
 ) -> PairResult:
-    """Same as `find_pairs`, but writes the built 8-wide SAH BVH into `out_nodes8`
-    so the caller can retain and refit it without rebuilding a second BVH8 per tick."""
+    """Same as `find_pairs`, but writes (or refits when `allow_refit=True` and topology is unchanged)
+    the 8-wide SAH BVH in `out_nodes8` so the caller can retain and refit it across ticks."""
     var result = PairResult()
     var rows = input.rows()
     if rows < 2:
@@ -569,12 +622,16 @@ def find_pairs_into_bvh8(
     if live_count < 2 or awake_count == 0:
         return result^
 
-    var bin_nodes = List[_BpBinNode](capacity=2 * live_count)
-    var bin_root = _build_bp_bvh2(input, live_rows, cx, cy, cz, 0, live_count, bin_nodes)
-    out_nodes8.clear()
-    out_nodes8.reserve((live_count + _BP_LANES - 1) // _BP_LANES + 4)
-    _ = _collapse_bp_bvh8(bin_nodes, bin_root, out_nodes8)
-    _ = bin_nodes^
+    var did_refit = False
+    if allow_refit and len(out_nodes8) > 0:
+        did_refit = refit_bvh8_from_input(input, out_nodes8, live_count)
+    if not did_refit:
+        var bin_nodes = List[_BpBinNode](capacity=2 * live_count)
+        var bin_root = _build_bp_bvh2(input, live_rows, cx, cy, cz, 0, live_count, bin_nodes)
+        out_nodes8.clear()
+        out_nodes8.reserve((live_count + _BP_LANES - 1) // _BP_LANES + 4)
+        _ = _collapse_bp_bvh8(bin_nodes, bin_root, out_nodes8)
+        _ = bin_nodes^
 
     var job_count = (awake_count + ROWS_PER_JOB - 1) // ROWS_PER_JOB
     if jobs == 0 or job_count <= 1:

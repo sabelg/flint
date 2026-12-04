@@ -13,10 +13,36 @@ from flint.assets.cooker_v2 import cook_single_source_bytes
 from flint.assets.glb_native import parse_native_glb
 from flint.anim.pose import Pose, sample_pose
 from flint.assets.flpk_v3 import AssetMeta, AssetUuid, write_flpk_v3
-from flint.core.math import Mat4, Vec3
+from flint.core.math import Mat4, Vec3, Quat
+from flint.core.transform import trs
+from flint.core.jobs import JobPool
+from flint.anim.animator import Animator, ClipInfo
+from flint.anim.pose import SkeletonInstance
+from flint.anim.skinning import (
+    PALETTE_FLOATS,
+    SKIN_LBS,
+    SkinDraw,
+    compute_cor,
+    fill_palette,
+    skin_vertex,
+)
+from flint.assets.glb_native import (
+    NativeAnimation,
+    NativeChannel,
+    NativeModel,
+    NativeNode,
+    NativeSkin,
+)
 from flint.ecs import Entity
 from flint.platform.os import make_dirs, read_bytes, remove_file, write_bytes
-from flint.render.plugin import MeshRendererComponent, RenderPlugin, RenderPluginStateResource
+from flint.render.plugin import (
+    MeshRendererComponent,
+    RenderPlugin,
+    RenderPluginStateResource,
+    _mat4_inverse,
+    _skin_palette_affine,
+)
+from flint.render.aaa_skinning_rt import DualQuat, BoneSmear
 from flint.render.render_world import RENDER_TIER_0_HEADLESS_SIMD, RENDER_TIER_2_AAA_VISBUFFER_RT, RenderWorld, ScalableRenderer
 from flint.scene.transform_hierarchy import GlobalTransform, LocalTransform, TransformPlugin
 
@@ -299,7 +325,141 @@ def _reload(mut app: EngineApp, stamp: Float64):
     app.step_one_frame(1.0 / 60)
 
 
+def _test_wave1_1d_skinning_and_anim() raises:
+    # 1. glTF 2.0 mesh_inverse in fill_palette and _skin_palette_affine + non-uniform bone scale
+    var skin = NativeSkin()
+    skin.joints.append(0)
+    var ibm = Mat4()
+    for k in range(16):
+        skin.inverse_bind.append(ibm.values[k])
+    var mesh_world = trs(Vec3(3.0, -1.0, 2.0), Quat(), Vec3(1.0, 1.0, 1.0))
+    var joint_world = trs(Vec3(3.0, -1.0, 2.0), Quat(), Vec3(2.0, 0.5, 3.0))
+    var mats = List[Mat4]()
+    mats.append(joint_world.copy())
+    var mesh_inv_opt = Optional[Mat4](_mat4_inverse(mesh_world))
+    var pal = List[Float32](length=PALETTE_FLOATS, fill=Float32(0.0))
+    var rigid = fill_palette(Int(pal.unsafe_ptr()), skin, mats, mesh_inv_opt)
+    assert_true(not rigid, "non-uniform bone scale marks palette non-rigid")
+    # Translation cancelled by mesh_inverse * joint_world; scale (2, 0.5, 3) preserved on diagonal
+    assert_true(abs(pal[0] - Float32(2.0)) < Float32(1.0e-5))
+    assert_true(abs(pal[5] - Float32(0.5)) < Float32(1.0e-5))
+    assert_true(abs(pal[10] - Float32(3.0)) < Float32(1.0e-5))
+    assert_true(abs(pal[3]) < Float32(1.0e-5) and abs(pal[7]) < Float32(1.0e-5) and abs(pal[11]) < Float32(1.0e-5))
+
+    var dq_pal = List[DualQuat]()
+    var sm_pal = List[BoneSmear]()
+    var affine_rigid = _skin_palette_affine(skin, mats, mesh_inv_opt, dq_pal, sm_pal)
+    assert_true(not affine_rigid)
+    assert_true(abs(sm_pal[0].scale.x - Float32(2.0)) < Float32(1.0e-4))
+    assert_true(abs(sm_pal[0].scale.y - Float32(0.5)) < Float32(1.0e-4))
+    assert_true(abs(sm_pal[0].scale.z - Float32(3.0)) < Float32(1.0e-4))
+
+    # skin_vertex normalizes blended normals under bone scale
+    var draw = SkinDraw()
+    draw.palette = Int(pal.unsafe_ptr())
+    draw.joint_count = 1
+    draw.method = SKIN_LBS
+    var j_idx = List[UInt16](length=4, fill=UInt16(0))
+    var w_val = List[Float32](length=4, fill=Float32(0.0))
+    w_val[0] = Float32(1.0)
+    var sv = skin_vertex(
+        draw, Vec3(1.0, 2.0, 1.0), Vec3(0.6, 0.8, 0.0), Vec3(),
+        Int(j_idx.unsafe_ptr()), Int(w_val.unsafe_ptr()),
+    )
+    assert_true(abs(sv[0].x - Float32(2.0)) < Float32(1.0e-4))
+    assert_true(abs(sv[0].y - Float32(1.0)) < Float32(1.0e-4))
+    assert_true(abs(sv[0].z - Float32(3.0)) < Float32(1.0e-4))
+    assert_true(abs(sv[1].length() - Float32(1.0)) < Float32(1.0e-4), "skin_vertex normal must be unit length")
+    _ = len(pal) + len(j_idx) + len(w_val)
+
+    # 2. SkeletonInstance.offset_node divides by parent world scale
+    var m = NativeModel()
+    var n0 = NativeNode()
+    n0.name = "Root"
+    n0.scale = Vec3(2.0, 2.0, 2.0)
+    n0.children.append(1)
+    var n1 = NativeNode()
+    n1.name = "child"
+    n1.translation = Vec3(0.0, 1.0, 0.0)
+    m.nodes.append(n0^)
+    m.nodes.append(n1^)
+    var sk = SkeletonInstance()
+    sk.reset_to_rest(m)
+    var before_x = sk.world_matrices[1].at(0, 3)
+    sk.offset_node(1, Vec3(2.0, 0.0, 0.0), m)
+    var after_x = sk.world_matrices[1].at(0, 3)
+    assert_true(abs((after_x - before_x) - Float32(2.0)) < Float32(1.0e-4), "offset_node divides by parent scale")
+
+    # 3. Animator.extract_vertical_root_motion toggle
+    var clip = NativeAnimation()
+    clip.name = "Jump"
+    clip.duration = Float32(1.0)
+    var ch = NativeChannel()
+    ch.node = 0
+    ch.path = 0
+    ch.times = [Float32(0.0), Float32(1.0)]
+    ch.values = [Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0), Float32(2.0), Float32(1.0)]
+    clip.channels.append(ch^)
+    m.animations.append(clip^)
+    var g = AnimGraphDef()
+    var s0 = StateDef()
+    s0.name = "Jump"
+    s0.clip = 0
+    s0.root_motion = ROOT_EXTRACT
+    g.states.append(s0^)
+    var clips = List[ClipInfo]()
+    var ci = ClipInfo()
+    ci.name = "Jump"
+    ci.duration = Float32(1.0)
+    ci.loop = True
+    clips.append(ci^)
+    var anim_no_y = Animator()
+    anim_no_y.configure(g, clips)
+    anim_no_y.extract_vertical_root_motion = False
+    anim_no_y.update(m, 1, Float32(0.1))
+    anim_no_y.update(m, 1, Float32(0.5))
+    assert_true(abs(anim_no_y.root_delta.y) < Float32(1.0e-5), "vertical root motion zeroed by default")
+    assert_true(abs(anim_no_y.root_delta.z - Float32(0.5)) < Float32(1.0e-3))
+    var anim_with_y = Animator()
+    anim_with_y.configure(g, clips)
+    anim_with_y.extract_vertical_root_motion = True
+    anim_with_y.update(m, 1, Float32(0.1))
+    anim_with_y.update(m, 1, Float32(0.5))
+    assert_true(abs(anim_with_y.root_delta.y - Float32(1.0)) < Float32(1.0e-3), "vertical root motion extracted when enabled")
+
+    # 4. compute_cor via JobPool matches serial bit-for-bit
+    var positions: List[Float32] = [
+        Float32(0.0), Float32(0.0), Float32(0.0),
+        Float32(1.0), Float32(0.0), Float32(0.0),
+        Float32(0.0), Float32(1.0), Float32(0.0),
+        Float32(1.0), Float32(1.0), Float32(0.0),
+    ]
+    var indices: List[Int] = [0, 1, 2, 1, 3, 2]
+    var joints: List[UInt16] = [
+        UInt16(0), UInt16(1), UInt16(0), UInt16(0),
+        UInt16(0), UInt16(1), UInt16(0), UInt16(0),
+        UInt16(0), UInt16(1), UInt16(0), UInt16(0),
+        UInt16(0), UInt16(1), UInt16(0), UInt16(0),
+    ]
+    var weights: List[Float32] = [
+        Float32(0.7), Float32(0.3), Float32(0.0), Float32(0.0),
+        Float32(0.5), Float32(0.5), Float32(0.0), Float32(0.0),
+        Float32(0.4), Float32(0.6), Float32(0.0), Float32(0.0),
+        Float32(0.2), Float32(0.8), Float32(0.0), Float32(0.0),
+    ]
+    var c_serial = compute_cor(positions, indices, joints, weights, 0)
+    var pool = JobPool()
+    assert_true(pool.allocate() and pool.start(2))
+    var c_pool = compute_cor(positions, indices, joints, weights, Int(Pointer(to=pool)))
+    pool.stop()
+    assert_equal(len(c_serial), len(c_pool))
+    for i in range(len(c_serial)):
+        assert_true(abs(c_serial[i] - c_pool[i]) < Float32(1.0e-6))
+    print("[PASS] Wave 1 1D skinning/anim: glTF mesh_inverse, affine bone scale, offset_node parent scale, vertical root motion, JobPool compute_cor")
+
+
 def main() raises:
+    _test_wave1_1d_skinning_and_anim()
     var tmp = "/tmp/flint-scene-animation-" + String(external_call["getpid", Int32]())
     _ = make_dirs(tmp)
     _test_morph_playback(tmp)

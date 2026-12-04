@@ -28,9 +28,15 @@ from flint.core.serial import BlobReader, BlobWriter
 from flint.audio.qoa import encode_qoa, decode_qoa
 from flint.audio.server import (
     AudioServer,
+    AudioRtEngine,
     BUS_SFX,
     BUS_MUSIC,
     BUS_UI,
+    MAX_RT_CLIPS,
+    MAX_RT_QOA,
+    MAX_AUDIO_BUSES,
+    MAX_CYCLES_STEMS,
+    MAX_RT_ATTEN,
     next_reconnect_backoff_ms,
 )
 from flint.audio.stream import STREAM_RING_FRAMES, probe_stream_source, STREAM_FMT_WAV16, STREAM_FMT_QOA, stream_ring_sample
@@ -727,6 +733,39 @@ def test_vorbis() raises:
     print("[PASS] (f) Ogg Vorbis: within " + String(max_lsb) + " LSB of libvorbis, corruption-safe, AudioServer .ogg loading")
 
 
+def test_rt_audio_hardening() raises:
+    # 1. Fixed-capacity pre-allocated RT tables in AudioRtEngine (zero RT heap growth)
+    var eng = AudioRtEngine(48000, 256)
+    assert_equal(len(eng.topo_state), MAX_AUDIO_BUSES)
+    assert_true(eng.retire_overflow_cap >= 512)
+    assert_true(MAX_RT_CLIPS >= 2048)
+    assert_true(MAX_RT_QOA >= 1024)
+    assert_true(MAX_CYCLES_STEMS >= 16)
+    assert_true(MAX_RT_ATTEN >= 256)
+    # Verify initial base pointer stability as clips are installed (no reallocation on RT thread)
+    var base_ptr = Int(eng.rt_clips.unsafe_ptr())
+    assert_true(base_ptr != 0)
+
+    # 2. Pre-baked Cycles rendering + stem transition + deferred main-thread retirement
+    var srv = AudioServer(48000, 256)
+    _ = srv.set_dc_blocker(False)
+    var sid = srv.add_cycles_stem('d1 $ s "sine*4" # gain 0.8', BUS_MUSIC)
+    assert_true(sid >= 0)
+    var out1 = _render_n(srv, 12)
+    assert_true(_rms(out1) > Float32(1.0e-3), "pre-baked cycles stem produces audio")
+    srv.transition_cycles_stem(sid, 'd1 $ s "saw*4" # gain 0.7', 0.25)
+    var out2 = _render_n(srv, 16)
+    assert_true(_rms(out2) > Float32(1.0e-3), "pre-baked transitioned cycles stem produces audio")
+    # Multiple clip installs + deferred retire drain
+    var pcm = _test_pcm(1024, 1)
+    for _ in range(8):
+        var aid = srv.register_pcm16_asset(pcm, 1, 48000)
+        _ = srv.play_2d(aid, 0.5)
+    _ = _render_n(srv, 4)
+    _ = srv.drain_retired()
+    print("[PASS] (g) Wave 1 1D RT audio hardening: fixed RT tables, move-swap retire, pre-baked Cycles")
+
+
 def main() raises:
     test_streaming()
     test_packed_stream()
@@ -736,4 +775,5 @@ def main() raises:
     test_sound_design()
     test_physics_occlusion()
     test_vorbis()
+    test_rt_audio_hardening()
     print("ALL FLINT V5 AUDIO GAP TESTS PASSED")

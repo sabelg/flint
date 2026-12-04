@@ -1070,7 +1070,7 @@ struct RagdollStateMachine(Copyable, Movable):
             if step_world:
                 world.step(dt)
 
-            self.ragdoll = world.ragdoll_state(self.world_ragdoll_slot)
+            world.sync_ragdoll_states_into(self.world_ragdoll_slot, self.ragdoll)
             self.ragdoll.write_to_skeleton(skel, model, placement)
 
             if self.state == RAGDOLL_SM_ACTIVE_PD:

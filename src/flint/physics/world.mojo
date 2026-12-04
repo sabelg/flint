@@ -12,7 +12,7 @@ persistent 24-colouring, `Joint`s + `SixDofMotorJoint`s, Beaufort wave buoyancy 
 OBB/Sphere/Capsule `TriggerVolume` (`TRIGGER_ENTER`, `TRIGGER_STAY`, `TRIGGER_EXIT`),
 and bit-exact `serialize` / `deserialize` snapshots for rollback & PIE.
 """
-from std.collections import List
+from std.collections import Dict, List
 from std.math import sqrt, abs, isfinite, min, max
 from flint.core.math import Vec3, Quat
 from flint.core.detmath import set_sim_float_mode, det_acos, det_atan, PI
@@ -70,10 +70,11 @@ from flint.physics.solver import (
     Manifold,
     ContactPoint as SolverContactPoint,
     SolveResult,
+    SolverWorkspace,
     SPECULATIVE_DISTANCE,
     MAX_TURN_PER_SUBSTEP,
-    solve,
-    solve_with_six_dof,
+    solve_with_workspace,
+    solve_with_six_dof_workspace,
     ccd_cpus,
 )
 from flint.physics.joints import (
@@ -91,16 +92,15 @@ from flint.physics.islands import (
     IslandSet,
     ConstraintGraph,
     GRAPH_COLOURS,
+    OVERFLOW_COLOUR,
     NO_ISLAND,
     ISLAND_SPLITS_PER_TICK,
     pair_key,
-    manifold_key,
 )
 from flint.physics.events import (
     ContactCache,
     PhysicsEvent,
     Sensor,
-    OTHER_TERRAIN,
     EVENT_SENSOR_BEGIN,
     EVENT_SENSOR_END,
     EVENT_SLEEP,
@@ -952,6 +952,37 @@ struct PhysicsWorld(Resource, Movable):
     var xpbd_chains: List[XpbdChainEntry]
     var xpbd_meshes: List[XpbdMeshEntry]
     var ragdolls: List[_HostedRagdoll]
+    # Persisted per-tick solver & broadphase scratch + O(island) wake index
+    var solver_bodies: SolverBodies
+    var solver_workspace: SolverWorkspace
+    var _bp_in: BroadphaseInput
+    var _bp_topology_dirty: Bool
+    var _bp_refit_ticks: Int
+    var _island_head: Dict[Int, Int]
+    var _island_next: List[Int]
+    var _island_index_dirty: Bool
+    var _step_raw_manifolds: List[ContactManifold]
+    var _step_solver_manifolds: List[Manifold]
+    var _step_row_to_solver: List[Int]
+    var _step_awake_slots: List[Int]
+    var _step_joint_anchor_needed: List[Bool]
+    var _step_graph_keys: List[Int]
+    var _step_graph_ra: List[Int]
+    var _step_graph_rb: List[Int]
+    var _step_j_rows: List[JointRow]
+    var _step_s6_indices: List[Int]
+    var _step_s6_sa: List[Int]
+    var _step_s6_sb: List[Int]
+    var _step_broken_s6: List[Int]
+    var _step_manifold_touched: List[Bool]
+    var _step_body_ids: List[Int]
+    var _step_link_a: List[Int]
+    var _step_link_b: List[Int]
+    var _step_link_ra: List[Int]
+    var _step_link_rb: List[Int]
+    var _step_sleeping_ids: List[Int]
+    var _step_ccd_pos_scale: List[Float32]
+    var _step_ccd_grav_done: List[Bool]
 
     def __init__(out self, gravity: Float32 = 9.81):
         self.bodies = List[RigidBody]()
@@ -997,6 +1028,36 @@ struct PhysicsWorld(Resource, Movable):
         self.xpbd_chains = List[XpbdChainEntry]()
         self.xpbd_meshes = List[XpbdMeshEntry]()
         self.ragdolls = List[_HostedRagdoll]()
+        self.solver_bodies = SolverBodies()
+        self.solver_workspace = SolverWorkspace()
+        self._bp_in = BroadphaseInput()
+        self._bp_topology_dirty = True
+        self._bp_refit_ticks = 0
+        self._island_head = Dict[Int, Int]()
+        self._island_next = List[Int]()
+        self._island_index_dirty = True
+        self._step_raw_manifolds = List[ContactManifold]()
+        self._step_solver_manifolds = List[Manifold]()
+        self._step_row_to_solver = List[Int]()
+        self._step_awake_slots = List[Int]()
+        self._step_joint_anchor_needed = List[Bool]()
+        self._step_graph_keys = List[Int]()
+        self._step_graph_ra = List[Int]()
+        self._step_graph_rb = List[Int]()
+        self._step_j_rows = List[JointRow]()
+        self._step_s6_indices = List[Int]()
+        self._step_s6_sa = List[Int]()
+        self._step_s6_sb = List[Int]()
+        self._step_broken_s6 = List[Int]()
+        self._step_manifold_touched = List[Bool]()
+        self._step_body_ids = List[Int]()
+        self._step_link_a = List[Int]()
+        self._step_link_b = List[Int]()
+        self._step_link_ra = List[Int]()
+        self._step_link_rb = List[Int]()
+        self._step_sleeping_ids = List[Int]()
+        self._step_ccd_pos_scale = List[Float32]()
+        self._step_ccd_grav_done = List[Bool]()
 
     @always_inline
     def _set_id_slot(mut self, id: Int, slot: Int):
@@ -1036,6 +1097,8 @@ struct PhysicsWorld(Resource, Movable):
             self._body_batch_dirty = True
             return
         self.broadphase_nodes.clear()
+        self._bp_topology_dirty = False
+        self._bp_refit_ticks = 0
         var n_rows = len(self.bodies)
         if n_rows == 0:
             return
@@ -1156,6 +1219,8 @@ struct PhysicsWorld(Resource, Movable):
             self.islands.set_single(slot, bid)
         else:
             self.islands.drop(slot)
+        self._island_index_dirty = True
+        self._bp_topology_dirty = True
         if self._body_batch_depth > 0:
             self._body_batch_dirty = True
         else:
@@ -1169,6 +1234,8 @@ struct PhysicsWorld(Resource, Movable):
         self.bodies[slot].active = False
         self.bodies[slot].awake = False
         self.islands.drop(slot)
+        self._island_index_dirty = True
+        self._bp_topology_dirty = True
         self.rebuild_broadphase()
 
     def swap_remove_body(mut self, slot: Int):
@@ -1191,6 +1258,8 @@ struct PhysicsWorld(Resource, Movable):
             _ = self.bodies.pop()
             if last < len(self.islands.label):
                 _ = self.islands.label.pop()
+        self._island_index_dirty = True
+        self._bp_topology_dirty = True
         self.rebuild_broadphase()
 
     def set_body_motion_mode(mut self, slot: Int, mode: UInt8, dynamic_mass: Float32 = -1.0):
@@ -1201,6 +1270,8 @@ struct PhysicsWorld(Resource, Movable):
             self.islands.set_single(slot, self.bodies[slot].id)
         else:
             self.islands.drop(slot)
+        self._island_index_dirty = True
+        self._bp_topology_dirty = True
         self.rebuild_broadphase()
 
     @staticmethod
@@ -2694,6 +2765,23 @@ struct PhysicsWorld(Resource, Movable):
             return ArticulatedRagdoll()
         return self.ragdolls[slot].rag.copy()
 
+    def sync_ragdoll_states_into(self, slot: Int, mut dst: ArticulatedRagdoll):
+        """Copies only live per-limb poses/velocities & timers from hosted ragdoll `slot`
+        into `dst` in place (zero `ArticulatedRagdoll` deep copies)."""
+        if slot < 0 or slot >= len(self.ragdolls):
+            return
+        ref src = self.ragdolls[slot].rag
+        dst.is_active = src.is_active
+        dst.motor_scale = src.motor_scale
+        dst.still_seconds = src.still_seconds
+        dst.target_root_world_rot = src.target_root_world_rot
+        var n_st = len(src.states)
+        if len(dst.states) != n_st:
+            dst.states = src.states.copy()
+        else:
+            for i in range(n_st):
+                dst.states[i] = src.states[i]
+
     def set_ragdoll_active(mut self, slot: Int, active: Bool):
         if slot < 0 or slot >= len(self.ragdolls):
             return
@@ -2727,6 +2815,8 @@ struct PhysicsWorld(Resource, Movable):
                     self.six_dof_joints[ji].reset_warm_impulses()
                 else:
                     self.six_dof_joints[ji].broken = True
+        self._island_index_dirty = True
+        self._bp_topology_dirty = True
         self.rebuild_broadphase()
 
     def remove_ragdoll(mut self, slot: Int, remove_bodies: Bool = True):
@@ -2745,13 +2835,29 @@ struct PhysicsWorld(Resource, Movable):
                     self.bodies[b_slot].active = False
                     self.bodies[b_slot].awake = False
                     self.islands.drop(b_slot)
+            self._island_index_dirty = True
+            self._bp_topology_dirty = True
             self.rebuild_broadphase()
 
     def sync_ragdoll_from_state(mut self, slot: Int, rag: ArticulatedRagdoll):
         if slot < 0 or slot >= len(self.ragdolls):
             return
         var was_active = self.ragdolls[slot].rag.is_active
-        self.ragdolls[slot].rag = rag.copy()
+        if len(self.ragdolls[slot].rag.limbs) == len(rag.limbs) and len(self.ragdolls[slot].rag.states) == len(rag.states):
+            ref dst = self.ragdolls[slot].rag
+            dst.is_active = rag.is_active
+            dst.motor_scale = rag.motor_scale
+            dst.still_seconds = rag.still_seconds
+            dst.gravity = rag.gravity
+            dst.target_root_world_rot = rag.target_root_world_rot
+            dst.has_floor = rag.has_floor
+            dst.floor_normal = rag.floor_normal
+            dst.floor_offset = rag.floor_offset
+            dst.floor_friction = rag.floor_friction
+            for i in range(len(rag.states)):
+                dst.states[i] = rag.states[i]
+        else:
+            self.ragdolls[slot].rag = rag.copy()
         var g_scale = Float32(1.0) if rag.gravity.length_squared() > Float32(1.0e-6) else Float32(0.0)
         var n_limbs = len(self.ragdolls[slot].limb_body_ids)
         var n_states = len(rag.states)
@@ -2785,8 +2891,10 @@ struct PhysicsWorld(Resource, Movable):
                 if rag.is_active:
                     if (not was_active) or b_slot >= len(self.islands.label) or self.islands.label[b_slot] == NO_ISLAND:
                         self.islands.set_single(b_slot, bid)
+                        self._island_index_dirty = True
                 else:
                     self.islands.drop(b_slot)
+                    self._island_index_dirty = True
         for i in range(len(self.ragdolls[slot].joint_indices)):
             var ji = self.ragdolls[slot].joint_indices[i]
             if ji >= 0 and ji < len(self.six_dof_joints):
@@ -2976,6 +3084,28 @@ struct PhysicsWorld(Resource, Movable):
             return slot
         return -1
 
+    def _rebuild_island_member_index(mut self):
+        """Builds an O(N) intrusive per-island linked list in ascending slot order so `wake()`
+        runs in O(|island|) instead of scanning all N bodies."""
+        self._island_head.clear()
+        var n = len(self.bodies)
+        if len(self._island_next) < n:
+            self._island_next.resize(n, -1)
+        var lbl_n = len(self.islands.label)
+        for r in range(n - 1, -1, -1):
+            self._island_next[r] = -1
+            if not self.bodies[r].active or self.bodies[r].is_static:
+                continue
+            if r >= lbl_n:
+                continue
+            var lbl = self.islands.label[r]
+            if lbl == NO_ISLAND:
+                continue
+            var prev = self._island_head.get(lbl)
+            self._island_next[r] = prev.value() if prev else -1
+            self._island_head[lbl] = r
+        self._island_index_dirty = False
+
     def wake(mut self, slot: Int):
         if slot < 0 or slot >= len(self.bodies):
             return
@@ -2988,12 +3118,23 @@ struct PhysicsWorld(Resource, Movable):
                 self.bodies[slot].sleep_ticks = 0
                 self.events.append(PhysicsEvent(EVENT_WAKE, self.bodies[slot].id, 0))
             return
-        for r in range(len(self.bodies)):
-            if self.bodies[r].active and not self.bodies[r].is_static and r < len(self.islands.label) and self.islands.label[r] == lbl:
+        if self._island_index_dirty:
+            self._rebuild_island_member_index()
+        var head_opt = self._island_head.get(lbl)
+        if not head_opt:
+            if not self.bodies[slot].awake:
+                self.bodies[slot].awake = True
+                self.events.append(PhysicsEvent(EVENT_WAKE, self.bodies[slot].id, 0))
+            self.bodies[slot].sleep_ticks = 0
+            return
+        var r = head_opt.value()
+        while r >= 0:
+            if r < len(self.bodies) and self.bodies[r].active and not self.bodies[r].is_static:
                 if not self.bodies[r].awake:
                     self.bodies[r].awake = True
                     self.events.append(PhysicsEvent(EVENT_WAKE, self.bodies[r].id, 0))
                 self.bodies[r].sleep_ticks = 0
+            r = self._island_next[r]
 
     def set_velocity(mut self, slot: Int, linear: Vec3, angular: Vec3 = Vec3()):
         if slot < 0 or slot >= len(self.bodies):
@@ -3155,6 +3296,8 @@ struct PhysicsWorld(Resource, Movable):
             self.islands.set_single(slot, bid)
         else:
             self.islands.drop(slot)
+        self._island_index_dirty = True
+        self._bp_topology_dirty = True
         self.rebuild_broadphase()
 
     def rearm_joint(
@@ -3218,6 +3361,7 @@ struct PhysicsWorld(Resource, Movable):
                 else:
                     link_a.append(id1); link_b.append(id0); link_ra.append(sb); link_rb.append(sa)
         self.islands.update_links(link_a, link_b, link_ra, link_rb, body_ids)
+        self._island_index_dirty = True
 
     # =========================================================================
     # Unified O(log N) SIMD8 Scene Query APIs
@@ -4486,8 +4630,9 @@ struct PhysicsWorld(Resource, Movable):
     def _cast_angular_ccd(
         self, mover: Int, obstacle: Int, delta: Vec3, axis: Vec3, angle: Float32,
         angular_travel: Float32, max_fraction: Float32,
+        target_delta: Vec3 = Vec3(),
     ) -> SceneCastHit:
-        """Advance along a constant-axis arc against a stationary convex shape.
+        """Advance along a constant-axis arc against a stationary or moving convex shape.
         A reduced fraction without a hit is a conservative work-limit stop.
         Only a closest-point witness inside the contact skin can produce a hit."""
         comptime SKIN = Float32(0.0015)
@@ -4498,18 +4643,22 @@ struct PhysicsWorld(Resource, Movable):
         var core_a = self._ccd_convex_core(mover)
         var core_b = self._ccd_convex_core(obstacle)
         var margins = core_a[1] + core_b[1]
+        var rel_delta = delta - target_delta
         var fraction = Float32(0)
         var last_normal = Vec3()
         for iteration in range(64):
-            var pos = a.pos + delta * fraction
+            var pos_a = a.pos + delta * fraction
+            var pos_b = b.pos + target_delta * fraction
             var rot = (angle_axis(angle * fraction, axis) * a.rot).normalized()
-            var gjk = gjk_closest_points(core_a[0], pos, rot, core_b[0], b.pos, b.rot)
+            var gjk = gjk_closest_points(core_a[0], pos_a, rot, core_b[0], pos_b, b.rot)
             if gjk[0] and iteration == 0:
                 return result^  # Existing overlap belongs to the discrete manifold solver.
             var normal = (gjk[1] - gjk[2]).normalized() if gjk[3] > Float32(1.0e-5) else last_normal
             if gjk[3] <= margins + SKIN:
                 var point = gjk[2] + normal * core_b[1]
-                var point_v = a.linear_vel + a.angular_vel.cross(point - pos)
+                var point_v = (a.linear_vel + a.angular_vel.cross(point - pos_a)) - (
+                    b.linear_vel + b.angular_vel.cross(point - pos_b) if not b.is_static else Vec3()
+                )
                 if iteration == 0 and (gjk[3] <= margins or point_v.dot(normal) >= 0):
                     return result^
                 result.hit = True
@@ -4521,12 +4670,12 @@ struct PhysicsWorld(Resource, Movable):
                 return result^
             # The GJK witness distance is an upper bound. The distance between
             # support planes on its axis is a lower bound, safe for advancement.
-            var support_a = core_a[0].support(-normal, pos, rot)
-            var support_b = core_b[0].support(normal, b.pos, b.rot)
+            var support_a = core_a[0].support(-normal, pos_a, rot)
+            var support_b = core_b[0].support(normal, pos_b, b.rot)
             var gap = (support_a - support_b).dot(normal) - margins
             # All angular surface velocities are perpendicular to the spin axis.
             var angular_closing = angular_travel * axis.cross(normal).length()
-            var closing = max(Float32(0), -delta.dot(normal)) + angular_closing
+            var closing = max(Float32(0), -rel_delta.dot(normal)) + angular_closing
             if gap > closing * (max_fraction - fraction):
                 return result^
             if gap <= Float32(0) or closing <= Float32(1.0e-9):
@@ -4539,21 +4688,150 @@ struct PhysicsWorld(Resource, Movable):
         result.fraction = fraction
         return result^
 
-    def _apply_angular_ccd_impulse(mut self, slot: Int, obstacle: Int, point: Vec3, normal: Vec3):
-        ref body = self.bodies[slot]
-        var arm = point - body.pos
-        var closing = (body.linear_vel + body.angular_vel.cross(arm)).dot(normal)
-        if closing >= Float32(0):
-            return
-        var lever = body.rot.conjugate().rotate(arm.cross(normal))
-        var inverse_effective_mass = body.inv_mass + (
-            lever.x * lever.x / max(body.local_inertia.x, Float32(1.0e-8))
-            + lever.y * lever.y / max(body.local_inertia.y, Float32(1.0e-8))
-            + lever.z * lever.z / max(body.local_inertia.z, Float32(1.0e-8))
+    def _cast_angular_ccd_surface(
+        mut self, mover: Int, obstacle: Int, delta: Vec3, axis: Vec3, angle: Float32,
+        angular_travel: Float32, max_fraction: Float32,
+        target_delta: Vec3 = Vec3(),
+    ) -> SceneCastHit:
+        """Swept arc CCD against non-convex/composite targets (`Bvh8MeshCollider`,
+        `HeightfieldCollider`, `CompoundShape`) via conservative stepping + bisection."""
+        var result = SceneCastHit()
+        result.fraction = max_fraction
+        var orig_pa = self.bodies[mover].pos
+        var orig_qa = self.bodies[mover].rot
+        var orig_pb = self.bodies[obstacle].pos
+        var m0 = self._collide_pair(mover, obstacle)
+        if m0.has_collision:
+            return result^
+
+        var r_core = self.bodies[mover].radius if (
+            self.bodies[mover].shape == BODY_SHAPE_SPHERE or self.bodies[mover].shape == BODY_SHAPE_CAPSULE
+        ) else min(
+            self.bodies[mover].half_extents.x,
+            min(self.bodies[mover].half_extents.y, self.bodies[mover].half_extents.z),
         )
-        var restitution = max(body.restitution, self.bodies[obstacle].restitution)
-        var impulse = -(Float32(1) + restitution) * closing / inverse_effective_mass
-        self.apply_impulse_at(slot, normal * impulse, point)
+        var total_travel = (delta - target_delta).length() + angular_travel
+        var step_len = max(Float32(0.02), r_core * Float32(0.5))
+        var n_steps = max(4, min(24, Int(total_travel / step_len) + 1))
+
+        var hit_found = False
+        var f_lo = Float32(0.0)
+        var f_hi = max_fraction
+        var best_m = ContactManifold()
+        for s in range(1, n_steps + 1):
+            var f = max_fraction * Float32(s) / Float32(n_steps)
+            self.bodies[mover].pos = orig_pa + delta * f
+            self.bodies[mover].rot = (angle_axis(angle * f, axis) * orig_qa).normalized()
+            self.bodies[obstacle].pos = orig_pb + target_delta * f
+            var ms = self._collide_pair(mover, obstacle)
+            if ms.has_collision:
+                hit_found = True
+                f_hi = f
+                best_m = ms^
+                break
+            f_lo = f
+
+        if hit_found:
+            for _ in range(8):
+                var f_mid = Float32(0.5) * (f_lo + f_hi)
+                self.bodies[mover].pos = orig_pa + delta * f_mid
+                self.bodies[mover].rot = (angle_axis(angle * f_mid, axis) * orig_qa).normalized()
+                self.bodies[obstacle].pos = orig_pb + target_delta * f_mid
+                var mm = self._collide_pair(mover, obstacle)
+                if mm.has_collision:
+                    f_hi = f_mid
+                    best_m = mm^
+                else:
+                    f_lo = f_mid
+            result.hit = True
+            result.fraction = f_lo
+            # `_collide_pair(mover, obstacle)` produces normal A -> B; negate to obstacle -> mover.
+            result.normal = (-best_m.normal).normalized()
+            result.point = best_m.p0.point if best_m.count > 0 else (orig_pa + delta * f_lo)
+            result.body_slot = obstacle
+            result.body_id = self.bodies[obstacle].id
+
+        self.bodies[mover].pos = orig_pa
+        self.bodies[mover].rot = orig_qa
+        self.bodies[obstacle].pos = orig_pb
+        return result^
+
+    @staticmethod
+    @always_inline
+    def _angular_inv_eff_mass(body: RigidBody, arm: Vec3, dir: Vec3) -> Float32:
+        if body.is_static or body.inv_mass <= Float32(0.0):
+            return Float32(0.0)
+        var lever = body.rot.conjugate().rotate(arm.cross(dir))
+        var ix = body.local_inertia.x
+        var iy = body.local_inertia.y
+        var iz = body.local_inertia.z
+        var term = Float32(0.0)
+        if ix > Float32(1.0e-8):
+            term += lever.x * lever.x / ix
+        if iy > Float32(1.0e-8):
+            term += lever.y * lever.y / iy
+        if iz > Float32(1.0e-8):
+            term += lever.z * lever.z / iz
+        return term
+
+    def _apply_ccd_impulse(mut self, slot: Int, obstacle: Int, point: Vec3, normal: Vec3):
+        """Bilateral angular-coupled normal + Coulomb friction impulse at `point` via `apply_impulse_at`."""
+        var n = normal.normalized()
+        var other_dyn = obstacle >= 0 and not self.bodies[obstacle].is_static and self.bodies[obstacle].inv_mass > Float32(0.0)
+        var arm_a = point - self.bodies[slot].pos
+        var arm_b = (point - self.bodies[obstacle].pos) if obstacle >= 0 else Vec3()
+        var v_a_pt = self.bodies[slot].linear_vel + self.bodies[slot].angular_vel.cross(arm_a)
+        var v_b_pt = (
+            self.bodies[obstacle].linear_vel + self.bodies[obstacle].angular_vel.cross(arm_b)
+        ) if obstacle >= 0 else Vec3()
+        var v_rel = v_a_pt - v_b_pt
+        var vn = v_rel.dot(n)
+        if vn >= Float32(0.0):
+            return
+
+        var inv_m_a = self.bodies[slot].inv_mass
+        var inv_m_b = self.bodies[obstacle].inv_mass if other_dyn else Float32(0.0)
+        var inv_eff_n = (
+            inv_m_a
+            + inv_m_b
+            + Self._angular_inv_eff_mass(self.bodies[slot], arm_a, n)
+            + (Self._angular_inv_eff_mass(self.bodies[obstacle], arm_b, n) if other_dyn else Float32(0.0))
+        )
+        if inv_eff_n <= Float32(1.0e-10):
+            return
+
+        var restitution = max(self.bodies[slot].restitution, self.bodies[obstacle].restitution) if obstacle >= 0 else self.bodies[slot].restitution
+        var j_n = -(Float32(1.0) + restitution) * vn / inv_eff_n
+        if j_n <= Float32(0.0):
+            return
+
+        if other_dyn and not self.bodies[obstacle].awake:
+            self.wake(obstacle)
+        self.apply_impulse_at(slot, n * j_n, point)
+        if other_dyn:
+            self.apply_impulse_at(obstacle, -n * j_n, point)
+
+        # Coulomb friction impulse at the contact point
+        var mu = sqrt(max(Float32(0.0), self.bodies[slot].friction * self.bodies[obstacle].friction)) if obstacle >= 0 else self.bodies[slot].friction
+        if mu > Float32(1.0e-6):
+            var v_t = v_rel - n * vn
+            var vt_len = v_t.length()
+            if vt_len > Float32(1.0e-6):
+                var t = v_t * (Float32(1.0) / vt_len)
+                var inv_eff_t = (
+                    inv_m_a
+                    + inv_m_b
+                    + Self._angular_inv_eff_mass(self.bodies[slot], arm_a, t)
+                    + (Self._angular_inv_eff_mass(self.bodies[obstacle], arm_b, t) if other_dyn else Float32(0.0))
+                )
+                if inv_eff_t > Float32(1.0e-10):
+                    var j_t = max(-mu * j_n, min(mu * j_n, -vt_len / inv_eff_t))
+                    self.apply_impulse_at(slot, t * j_t, point)
+                    if other_dyn:
+                        self.apply_impulse_at(obstacle, -t * j_t, point)
+
+    def _apply_angular_ccd_impulse(mut self, slot: Int, obstacle: Int, point: Vec3, normal: Vec3):
+        self._apply_ccd_impulse(slot, obstacle, point, normal)
 
     def _cast_ccd_body(
         self, mover_slot: Int, target_slot: Int, relative_delta: Vec3, max_fraction: Float32,
@@ -4590,26 +4868,45 @@ struct PhysicsWorld(Resource, Movable):
     def _run_ccd_clamp(
         mut self,
         dt: Float32,
-        mut clamped_slots: List[Int],
-        mut clamped_vpost: List[Vec3],
-        mut clamped_rem: List[Float32],
-        mut angular_carry: List[Tuple[Int, Vec3, Vec3]],
+        is_veh: List[Bool],
+        veh_dv: List[Vec3],
+        veh_dw: List[Vec3],
+        mut ccd_pos_scale: List[Float32],
+        mut ccd_grav_done: List[Bool],
     ):
-        """Swept anti-tunneling clamp for bodies with `enable_ccd = True` against all collider shapes
-        (`Sphere`, `Box`, `Capsule`, `ConvexHull`, `Bvh8MeshCollider`, `HeightfieldCollider`, `CompoundShape`).
-        Rotating boxes, capsules and convex hulls also sweep their predicted constant-axis arc
-        against static spheres, boxes, capsules and hulls. Other pairs use starting orientations.
-        Linear CCD applies a bilateral impulse and scales the
-        remaining-tick solver velocity by `(1 - toi)` to prevent double-integration."""
-        # The retained BVH holds present positions. Expand the query by target travel
-        # so a moving collider which enters the mover's swept bounds is included.
+        """Post-velocity-integration swept anti-tunneling clamp for bodies with `enable_ccd = True`
+        against all collider shapes (`Sphere`, `Box`, `Capsule`, `ConvexHull`, `Bvh8MeshCollider`,
+        `HeightfieldCollider`, `CompoundShape`), including rotating sweeps against meshes,
+        heightfields and dynamic targets. Post-impact velocities are resolved directly inside the
+        solver with per-body `pos_scale` rather than deferred post-solve `angular_carry`."""
         var have_travel_bounds = False
         var min_travel = Vec3()
         var max_travel = Vec3()
-        for i in range(len(self.bodies)):
+        var n_bodies = len(self.bodies)
+        for i in range(n_bodies):
             if not self.bodies[i].active or self.bodies[i].is_static or not self.bodies[i].awake or not self.bodies[i].enable_ccd:
                 continue
-            var step_vec = self.bodies[i].linear_vel * dt
+            # Post-gravity + post-force integrated velocity for accurate CCD prediction.
+            var g_y = Float32(0.0) if (i < len(is_veh) and is_veh[i]) else -(self.gravity * self.bodies[i].gravity_scale)
+            var dv_ext = Vec3(Float32(0.0), g_y, Float32(0.0)) * dt + self.bodies[i].force_accum * (self.bodies[i].inv_mass * dt)
+            if i < len(veh_dv):
+                dv_ext = dv_ext + veh_dv[i]
+            var dw_ext = Vec3()
+            if self.bodies[i].torque_accum.length_squared() > Float32(0.0):
+                var tau_loc = self.bodies[i].rot.conjugate().rotate(self.bodies[i].torque_accum)
+                var li = self.bodies[i].local_inertia
+                var dw_loc = Vec3(
+                    tau_loc.x / li.x if li.x > Float32(1.0e-8) else Float32(0.0),
+                    tau_loc.y / li.y if li.y > Float32(1.0e-8) else Float32(0.0),
+                    tau_loc.z / li.z if li.z > Float32(1.0e-8) else Float32(0.0),
+                )
+                dw_ext = self.bodies[i].rot.rotate(dw_loc) * dt
+            if i < len(veh_dw):
+                dw_ext = dw_ext + veh_dw[i]
+
+            var v_eff = self.bodies[i].linear_vel + dv_ext
+            var w_eff = self.bodies[i].angular_vel + dw_ext
+            var step_vec = v_eff * dt
             var r_core = self.bodies[i].radius if (
                 self.bodies[i].shape == BODY_SHAPE_SPHERE or self.bodies[i].shape == BODY_SHAPE_CAPSULE
             ) else min(
@@ -4619,29 +4916,27 @@ struct PhysicsWorld(Resource, Movable):
             var axis = Vec3()
             var angle = Float32(0)
             var angular_travel = Float32(0)
-            ref mover = self.bodies[i]
-            if mover.shape >= BODY_SHAPE_CAPSULE and mover.shape <= BODY_SHAPE_CONVEX_HULL:
-                var speed = mover.angular_vel.length()
+            if self.bodies[i].shape >= BODY_SHAPE_CAPSULE and self.bodies[i].shape <= BODY_SHAPE_CONVEX_HULL:
+                var speed = w_eff.length()
                 if speed > Float32(1.0e-6):
-                    # The solver normalizes its Euler quaternion once per substep and
-                    # limits turn per substep. Match the unforced constant-spin arc.
                     var steps = Float32(max(1, min(64, self.settings.substeps)))
                     var turn = min(speed * dt / steps, MAX_TURN_PER_SUBSTEP)
                     angle = steps * Float32(2) * det_atan(turn * Float32(0.5))
-                    axis = mover.angular_vel * (Float32(1) / speed)
-                    var radius = mover.radius
-                    if mover.shape == BODY_SHAPE_CAPSULE:
-                        radius = mover.half_height * axis.cross(mover.rot.rotate(Vec3(0, 1, 0))).length()
+                    axis = w_eff * (Float32(1) / speed)
+                    var radius = self.bodies[i].radius
+                    if self.bodies[i].shape == BODY_SHAPE_CAPSULE:
+                        radius = self.bodies[i].half_height * axis.cross(self.bodies[i].rot.rotate(Vec3(0, 1, 0))).length()
                     angular_travel = angle * radius
             var angular_fast = angular_travel > max(Float32(0.0015), r_core * Float32(0.25))
             if not linear_fast and not angular_fast:
                 continue
 
             if not have_travel_bounds:
-                for slot in range(len(self.bodies)):
+                for slot in range(n_bodies):
                     ref target = self.bodies[slot]
                     if target.active and target.awake:
-                        var d = target.linear_vel * dt
+                        var tg_y = Float32(0.0) if (target.is_static or (slot < len(is_veh) and is_veh[slot])) else -(self.gravity * target.gravity_scale)
+                        var d = (target.linear_vel + Vec3(Float32(0.0), tg_y, Float32(0.0)) * dt) * dt
                         min_travel = Vec3(min(min_travel.x, d.x), min(min_travel.y, d.y), min(min_travel.z, d.z))
                         max_travel = Vec3(max(max_travel.x, d.x), max(max_travel.y, d.y), max(max_travel.z, d.z))
                 have_travel_bounds = True
@@ -4660,6 +4955,7 @@ struct PhysicsWorld(Resource, Movable):
             self._query_bvh8_aabb_candidates(s_lo - max_travel, s_hi - min_travel, self.bodies[i].filter, self.bodies[i].id, cands)
             var best_toi = Float32(1.0)
             var best_normal = Vec3(0.0, 1.0, 0.0)
+            var best_point = p0
             var best_slot = -1
             var angular_clamp = False
             var angular_hit = SceneCastHit()
@@ -4667,9 +4963,18 @@ struct PhysicsWorld(Resource, Movable):
                 var slot = cands[ck]
                 if slot == i or not self.bodies[slot].active:
                     continue
-                ref target = self.bodies[slot]
-                if angular_fast and target.motion_mode == BODY_MOTION_STATIC and target.shape <= BODY_SHAPE_CONVEX_HULL:
-                    var angular = self._cast_angular_ccd(i, slot, step_vec, axis, angle, angular_travel, best_toi)
+                var target_shape = self.bodies[slot].shape
+                var target_awake = self.bodies[slot].awake
+                var tgt_gy = Float32(0.0) if (
+                    self.bodies[slot].is_static or not target_awake or (slot < len(is_veh) and is_veh[slot])
+                ) else -(self.gravity * self.bodies[slot].gravity_scale)
+                var target_delta = (self.bodies[slot].linear_vel + Vec3(Float32(0.0), tgt_gy, Float32(0.0)) * dt) * dt if target_awake else Vec3()
+                if angular_fast:
+                    var angular: SceneCastHit
+                    if target_shape <= BODY_SHAPE_CONVEX_HULL:
+                        angular = self._cast_angular_ccd(i, slot, step_vec, axis, angle, angular_travel, best_toi, target_delta)
+                    else:
+                        angular = self._cast_angular_ccd_surface(i, slot, step_vec, axis, angle, angular_travel, best_toi, target_delta)
                     if angular.fraction < best_toi:
                         best_toi = angular.fraction
                         best_slot = slot
@@ -4678,51 +4983,50 @@ struct PhysicsWorld(Resource, Movable):
                     continue
                 if not linear_fast:
                     continue
-                var target_delta = target.linear_vel * dt if target.awake else Vec3()
                 var hit = self._cast_ccd_body(i, slot, step_vec - target_delta, best_toi)
                 if hit.hit and hit.fraction < best_toi:
                     best_toi = hit.fraction
                     best_normal = hit.normal
+                    best_point = hit.point
                     best_slot = slot
                     angular_clamp = False
 
             if angular_clamp:
-                # Consume the trajectory only to the hit (or last certified safe time).
-                # The ordinary solver can still add gravity, joints and other impulses.
+                # Commit pre-CCD velocity integration (gravity/forces) so solver does not double-integrate.
+                self.bodies[i].linear_vel = v_eff
+                self.bodies[i].angular_vel = w_eff
+                self.bodies[i].force_accum = Vec3()
+                self.bodies[i].torque_accum = Vec3()
+                ccd_grav_done[i] = True
                 self.bodies[i].pos = p0 + step_vec * best_toi
                 self.bodies[i].rot = (angle_axis(angle * best_toi, axis) * self.bodies[i].rot).normalized()
                 if angular_hit.hit:
-                    self._apply_angular_ccd_impulse(i, best_slot, angular_hit.point, angular_hit.normal)
-                angular_carry.append((i, self.bodies[i].linear_vel, self.bodies[i].angular_vel))
-                self.bodies[i].linear_vel = Vec3()
-                self.bodies[i].angular_vel = Vec3()
+                    self._apply_ccd_impulse(i, best_slot, angular_hit.point, angular_hit.normal)
+                # Leave post-impact velocity intact for the solver; freeze position integration for this tick.
+                ccd_pos_scale[i] = Float32(0.0)
             elif best_slot >= 0 and best_toi < Float32(1.0):
+                self.bodies[i].linear_vel = v_eff
+                self.bodies[i].angular_vel = w_eff
+                self.bodies[i].force_accum = Vec3()
+                self.bodies[i].torque_accum = Vec3()
+                ccd_grav_done[i] = True
                 var n = best_normal.normalized()
-                var v_a = self.bodies[i].linear_vel
-                var other_dyn = best_slot >= 0 and not self.bodies[best_slot].is_static
-                var v_b = self.bodies[best_slot].linear_vel if best_slot >= 0 else Vec3()
-                var inv_m_a = self.bodies[i].inv_mass
-                var inv_m_b = self.bodies[best_slot].inv_mass if other_dyn else Float32(0.0)
-
-                # Advance body i to exact impact point with 1 mm clearance along outward normal
-                self.bodies[i].pos = p0 + step_vec * best_toi + n * Float32(0.001)
-
-                var vn = (v_a - v_b).dot(n)
-                var v_a_post = v_a
-                if vn < Float32(0.0) and (inv_m_a + inv_m_b) > Float32(1.0e-10):
-                    var e = max(self.bodies[i].restitution, self.bodies[best_slot].restitution) if best_slot >= 0 else self.bodies[i].restitution
-                    var j_n = -(Float32(1.0) + e) * vn / (inv_m_a + inv_m_b)
-                    v_a_post = v_a + n * (j_n * inv_m_a)
-                    if other_dyn:
-                        if not self.bodies[best_slot].awake:
-                            self.wake(best_slot)
-                        self.bodies[best_slot].linear_vel = v_b - n * (j_n * inv_m_b)
-
-                var rem_frac = max(Float32(0.0), Float32(1.0) - best_toi)
-                self.bodies[i].linear_vel = v_a_post * rem_frac
-                clamped_slots.append(i)
-                clamped_vpost.append(v_a_post)
-                clamped_rem.append(rem_frac)
+                # Probe the discrete contact manifold slightly into contact so face-to-face
+                # collisions use the manifold centroid rather than a single arbitrary GJK corner.
+                var impact_pos = p0 + step_vec * best_toi
+                self.bodies[i].pos = impact_pos - n * Float32(0.002)
+                var m_hit = self._collide_pair(i, best_slot)
+                var contact_pt = best_point
+                if m_hit.has_collision and m_hit.count > 0:
+                    var pt_sum = Vec3()
+                    for pi in range(m_hit.count):
+                        pt_sum = pt_sum + m_hit.get_point(pi).point
+                    contact_pt = pt_sum * (Float32(1.0) / Float32(m_hit.count))
+                self.bodies[i].pos = impact_pos + n * Float32(0.001)
+                self._apply_ccd_impulse(i, best_slot, contact_pt, n)
+                # Freeze position integration for the rest of this tick while resolving
+                # post-impact velocity against contacts & joints inside the solver.
+                ccd_pos_scale[i] = Float32(0.0)
 
     def _update_sensors(mut self):
         if len(self.sensors) == 0:
@@ -4955,6 +5259,8 @@ struct PhysicsWorld(Resource, Movable):
                 self.events.append(ev)
                 self.bodies[i].active = False
                 self.islands.drop(i)
+                self._island_index_dirty = True
+                self._bp_topology_dirty = True
 
         # 1b. M2a pre-solve hooks (VehicleChassis 240 Hz, Aero6DofState, XPBD wakes, Ragdoll root PD)
         var n_rows = len(self.bodies)
@@ -4968,15 +5274,25 @@ struct PhysicsWorld(Resource, Movable):
         if len(self.xpbd_chains) > 0 or len(self.xpbd_meshes) > 0 or len(self.ragdolls) > 0:
             self._prepare_xpbd_and_ragdolls_pre_solve()
 
-        # 2. Optional anti-tunneling CCD clamp across all collider types
-        var ccd_slots = List[Int]()
-        var ccd_vpost = List[Vec3]()
-        var ccd_rem = List[Float32]()
-        var angular_carry = List[Tuple[Int, Vec3, Vec3]]()
-        self._run_ccd_clamp(step_dt, ccd_slots, ccd_vpost, ccd_rem, angular_carry)
+        # 2. Post-velocity-integration anti-tunneling CCD clamp across all collider types
+        var ccd_pos_scale = List[Float32]()
+        swap(ccd_pos_scale, self._step_ccd_pos_scale)
+        if len(ccd_pos_scale) < n_rows:
+            ccd_pos_scale.resize(n_rows, Float32(1.0))
+        for i in range(n_rows):
+            ccd_pos_scale[i] = Float32(1.0)
+        var ccd_grav_done = List[Bool]()
+        swap(ccd_grav_done, self._step_ccd_grav_done)
+        if len(ccd_grav_done) < n_rows:
+            ccd_grav_done.resize(n_rows, False)
+        for i in range(n_rows):
+            ccd_grav_done[i] = False
+        self._run_ccd_clamp(step_dt, is_veh, veh_dv, veh_dw, ccd_pos_scale, ccd_grav_done)
 
-        # 3. Broadphase over all active bodies (retained into `self.broadphase_nodes` to avoid double rebuild)
+        # 3. Broadphase over all active bodies (true BVH8 refit when topology unchanged, periodic SAH refresh)
         var bp_in = BroadphaseInput()
+        swap(bp_in, self._bp_in)
+        bp_in.clear()
         var spec = Vec3(SPECULATIVE_DISTANCE, SPECULATIVE_DISTANCE, SPECULATIVE_DISTANCE)
         for i in range(n_rows):
             ref b = self.bodies[i]
@@ -5001,10 +5317,19 @@ struct PhysicsWorld(Resource, Movable):
                     hi = hi + rp
             bp_in.add(lo, hi, True, is_moving, b.filter)
 
-        var bp_res = find_pairs_into_bvh8(bp_in, self.broadphase_nodes, pool_address)
+        var can_refit = (not self._bp_topology_dirty) and len(self.broadphase_nodes) > 0 and self._bp_refit_ticks < 32
+        var bp_res = find_pairs_into_bvh8(bp_in, self.broadphase_nodes, pool_address, allow_refit=can_refit)
+        if can_refit and bp_res.cells > 0:
+            self._bp_refit_ticks += 1
+        elif bp_res.cells > 0:
+            self._bp_topology_dirty = False
+            self._bp_refit_ticks = 0
+        self._bp_in = bp_in^
 
         # 4. Discrete + Speculative Narrowphase (parallel over JobPool with deterministic chunk-order merge)
         var raw_manifolds = List[ContactManifold]()
+        swap(raw_manifolds, self._step_raw_manifolds)
+        raw_manifolds.clear()
         var n_pairs = len(bp_res.pairs)
         if pool_address != 0 and n_pairs >= _NARROWPHASE_PARALLEL_MIN:
             var job_count = (n_pairs + _NARROWPHASE_PAIRS_PER_JOB - 1) // _NARROWPHASE_PAIRS_PER_JOB
@@ -5149,8 +5474,15 @@ struct PhysicsWorld(Resource, Movable):
             if self.bodies[sb].is_static:
                 joint_anchor_needed[sb] = True
 
-        var row_to_solver = List[Int](length=n_rows, fill=-1)
+        var row_to_solver = List[Int]()
+        swap(row_to_solver, self._step_row_to_solver)
+        if len(row_to_solver) < n_rows:
+            row_to_solver.resize(n_rows, -1)
+        for i in range(n_rows):
+            row_to_solver[i] = -1
         var awake_slots = List[Int]()
+        swap(awake_slots, self._step_awake_slots)
+        awake_slots.clear()
         for i in range(n_rows):
             ref b = self.bodies[i]
             if not b.active:
@@ -5163,7 +5495,9 @@ struct PhysicsWorld(Resource, Movable):
                 awake_slots.append(i)
 
         var sbodies = SolverBodies()
+        swap(sbodies, self.solver_bodies)
         sbodies.reset(len(awake_slots))
+        self.solver_workspace.reset_pos_scale(len(awake_slots))
         for si in range(len(awake_slots)):
             var r = awake_slots[si]
             ref b = self.bodies[r]
@@ -5181,6 +5515,8 @@ struct PhysicsWorld(Resource, Movable):
             sbodies.wx[si] = b.angular_vel.x
             sbodies.wy[si] = b.angular_vel.y
             sbodies.wz[si] = b.angular_vel.z
+            if ccd_pos_scale[r] < Float32(0.9999):
+                self.solver_workspace.set_pos_scale(si, ccd_pos_scale[r])
 
             if b.motion_mode == BODY_MOTION_KINEMATIC or b.is_static:
                 # Infinite mass in solver (`inv_mass = 0`, `inertia = 0`), zero gravity/damping,
@@ -5194,7 +5530,7 @@ struct PhysicsWorld(Resource, Movable):
             sbodies.inv_mass[si] = b.inv_mass
             sbodies.lin_damp[si] = b.linear_damping
             sbodies.ang_damp[si] = b.angular_damping
-            sbodies.gravity[si] = Float32(0.0) if is_veh[r] else (self.gravity * b.gravity_scale)
+            sbodies.gravity[si] = Float32(0.0) if (is_veh[r] or ccd_grav_done[r]) else (self.gravity * b.gravity_scale)
             sbodies.set_body_inertia(si, b.local_inertia)
 
             # Evaluate external forces, Beaufort water buoyancy/drag, and ForceWorld wind/fields
@@ -5349,9 +5685,17 @@ struct PhysicsWorld(Resource, Movable):
 
         # 6. Convert narrowphase ContactManifolds into solver Manifolds (explicit A->B to B->A normal negation!)
         var solver_manifolds = List[Manifold]()
+        swap(solver_manifolds, self._step_solver_manifolds)
+        solver_manifolds.clear()
         var graph_keys = List[Int]()
+        swap(graph_keys, self._step_graph_keys)
+        graph_keys.clear()
         var graph_ra = List[Int]()
+        swap(graph_ra, self._step_graph_ra)
+        graph_ra.clear()
         var graph_rb = List[Int]()
+        swap(graph_rb, self._step_graph_rb)
+        graph_rb.clear()
 
         for k in range(len(raw_manifolds)):
             var nm = raw_manifolds[k]
@@ -5399,9 +5743,8 @@ struct PhysicsWorld(Resource, Movable):
                 m_a = ra
                 m_b = -1
                 b_moves = False
-                other_id = OTHER_TERRAIN if (
-                    self.bodies[rb].shape == BODY_SHAPE_MESH_BVH8 or self.bodies[rb].shape == BODY_SHAPE_HEIGHTFIELD
-                ) else static_other(rb)
+                # Unique negative ID per static slot (including static meshes & heightfields; zero aliasing!).
+                other_id = static_other(rb)
                 solver_normal = -nm.normal
                 cache_a = self.bodies[ra].id
                 cache_b = other_id
@@ -5409,9 +5752,7 @@ struct PhysicsWorld(Resource, Movable):
                 m_a = rb
                 m_b = -1
                 b_moves = False
-                other_id = OTHER_TERRAIN if (
-                    self.bodies[ra].shape == BODY_SHAPE_MESH_BVH8 or self.bodies[ra].shape == BODY_SHAPE_HEIGHTFIELD
-                ) else static_other(ra)
+                other_id = static_other(ra)
                 solver_normal = nm.normal
                 cache_a = self.bodies[rb].id
                 cache_b = other_id
@@ -5444,39 +5785,50 @@ struct PhysicsWorld(Resource, Movable):
                 scp.speed = max(Float32(0.0), -dv.dot(solver_normal))
                 sm.points.append(scp)
 
-            var pkey = manifold_key(pair_key(cache_a, cache_b), 0)
+            # 63-bit base key reserving 12 low bits for unique manifold ordinal (up to 4096 per pair).
+            var pkey = ((cache_a & 0x1FFFFFF) << 38) | (((cache_b + (1 << 25)) & 0x3FFFFFF) << 12)
             graph_keys.append(pkey)
             graph_ra.append(m_a)
             graph_rb.append(m_b if b_moves else -1)
             solver_manifolds.append(sm^)
 
-        # Sort manifolds deterministically by graph key for ConstraintGraph.assign
+        # Sort manifolds deterministically by unique graph key for ConstraintGraph.assign
         if len(solver_manifolds) > 0:
             var m_order = stable_order(graph_keys)
             var sorted_keys = List[Int](capacity=len(m_order))
             var sorted_ra = List[Int](capacity=len(m_order))
             var sorted_rb = List[Int](capacity=len(m_order))
             var sorted_ms = List[Manifold](capacity=len(m_order))
-            var prev_key = -1
+            var overflow_ms = List[Manifold]()
+            var prev_base = -1
             var ord_sub = 0
             for idx in m_order:
-                var k_val = graph_keys[idx]
-                if len(sorted_keys) > 0 and (k_val >> 2) == (prev_key >> 2):
-                    ord_sub = min(3, ord_sub + 1)
+                var base_k = graph_keys[idx]
+                if len(sorted_keys) > 0 and base_k == prev_base:
+                    ord_sub += 1
                 else:
                     ord_sub = 0
-                prev_key = k_val
-                sorted_keys.append(((k_val >> 2) << 2) | ord_sub)
-                sorted_ra.append(graph_ra[idx])
-                sorted_rb.append(graph_rb[idx])
-                sorted_ms.append(solver_manifolds[idx].copy())
+                prev_base = base_k
+                if ord_sub < 4096:
+                    sorted_keys.append(base_k | ord_sub)
+                    sorted_ra.append(graph_ra[idx])
+                    sorted_rb.append(graph_rb[idx])
+                    sorted_ms.append(solver_manifolds[idx].copy())
+                else:
+                    var om = solver_manifolds[idx].copy()
+                    om.colour = OVERFLOW_COLOUR
+                    overflow_ms.append(om^)
             var colours = self.graph.assign(sorted_keys, sorted_ra, sorted_rb, n_rows)
             for mi in range(len(sorted_ms)):
                 sorted_ms[mi].colour = colours[mi]
+            for oi in range(len(overflow_ms)):
+                sorted_ms.append(overflow_ms[oi].copy())
             solver_manifolds = sorted_ms^
 
         # 7. Build JointRow table for active unbroken joints & SixDofMotorJoints
         var j_rows = List[JointRow]()
+        swap(j_rows, self._step_j_rows)
+        j_rows.clear()
         for ji in range(len(self.joints)):
             if self.joints[ji].broken:
                 continue
@@ -5514,9 +5866,17 @@ struct PhysicsWorld(Resource, Movable):
             j_rows.append(JointRow(ji, sa_idx, sb_idx, self.graph_soft_placeholder(), self.graph_soft_placeholder()))
 
         var s6_indices = List[Int]()
+        swap(s6_indices, self._step_s6_indices)
+        s6_indices.clear()
         var s6_sa = List[Int]()
+        swap(s6_sa, self._step_s6_sa)
+        s6_sa.clear()
         var s6_sb = List[Int]()
+        swap(s6_sb, self._step_s6_sb)
+        s6_sb.clear()
         var broken_s6 = List[Int]()
+        swap(broken_s6, self._step_broken_s6)
+        broken_s6.clear()
         for s6i in range(len(self.six_dof_joints)):
             if self.six_dof_joints[s6i].broken:
                 continue
@@ -5557,7 +5917,7 @@ struct PhysicsWorld(Resource, Movable):
         # 8. Solve soft contacts, joints & SixDofMotorJoints inside substeps (`h = dt / substeps`)
         var solve_res: SolveResult
         if len(s6_indices) == 0:
-            solve_res = solve(
+            solve_res = solve_with_workspace(
                 sbodies,
                 solver_manifolds,
                 self.joints,
@@ -5566,9 +5926,10 @@ struct PhysicsWorld(Resource, Movable):
                 step_dt,
                 pool_address,
                 self.cpus,
+                self.solver_workspace,
             )
         else:
-            solve_res = solve_with_six_dof(
+            solve_res = solve_with_six_dof_workspace(
                 sbodies,
                 solver_manifolds,
                 self.joints,
@@ -5582,9 +5943,10 @@ struct PhysicsWorld(Resource, Movable):
                 step_dt,
                 pool_address,
                 self.cpus,
+                self.solver_workspace,
             )
 
-        # 9. Write back integrated poses & velocities to bodies
+        # 9. Write back integrated poses & velocities to bodies (post-CCD velocity already resolved in solver!)
         for si in range(len(awake_slots)):
             var r = awake_slots[si]
             var kin_moving = self.bodies[r].motion_mode == BODY_MOTION_KINEMATIC and (
@@ -5599,19 +5961,20 @@ struct PhysicsWorld(Resource, Movable):
             self.bodies[r].force_accum = Vec3()
             self.bodies[r].torque_accum = Vec3()
 
-        # Restore unscaled post-impact velocity for CCD-clamped bodies (preserving any solver delta)
-        for ci in range(len(ccd_slots)):
-            var cs = ccd_slots[ci]
-            var vp = ccd_vpost[ci]
-            var rf = ccd_rem[ci]
-            if rf < Float32(0.999) and self.bodies[cs].active and not self.bodies[cs].is_static:
-                var dv_solver = self.bodies[cs].linear_vel - vp * rf
-                self.bodies[cs].linear_vel = vp + dv_solver
-
-        for carry in angular_carry:
-            ref body = self.bodies[carry[0]]
-            body.linear_vel = body.linear_vel + carry[1]
-            body.angular_vel = body.angular_vel + carry[2]
+        # Return persisted workspaces back onto `self` (O(1) pointer move)
+        self.solver_bodies = sbodies^
+        self._step_raw_manifolds = raw_manifolds^
+        self._step_row_to_solver = row_to_solver^
+        self._step_awake_slots = awake_slots^
+        self._step_graph_keys = graph_keys^
+        self._step_graph_ra = graph_ra^
+        self._step_graph_rb = graph_rb^
+        self._step_j_rows = j_rows^
+        self._step_s6_indices = s6_indices^
+        self._step_s6_sa = s6_sa^
+        self._step_s6_sb = s6_sb^
+        self._step_ccd_pos_scale = ccd_pos_scale^
+        self._step_ccd_grav_done = ccd_grav_done^
 
         # 9b. Sync post-solve body poses & velocities back to M2a subsystems
         if len(self.vehicles) > 0 or len(self.aero_bodies) > 0 or len(self.ragdolls) > 0:
@@ -5735,6 +6098,7 @@ struct PhysicsWorld(Resource, Movable):
                 link_rb.append(sb)
 
         self.islands.update_links(link_a, link_b, link_ra, link_rb, body_ids)
+        self._island_index_dirty = True
 
         for fi in range(len(fractured_labels)):
             var fl = fractured_labels[fi]
@@ -5811,11 +6175,14 @@ struct PhysicsWorld(Resource, Movable):
                     self.bodies[i].angular_vel = Vec3()
                     self.events.append(PhysicsEvent(EVENT_SLEEP, self.bodies[i].id, 0))
 
+        self._step_solver_manifolds = solver_manifolds^
+        self._step_broken_s6 = broken_s6^
+
         # 13. Refresh persisted `broadphase_nodes` to post-integration tight bounds for scene queries
         #     O(N) bottom-up refit reuses the BVH8 built in step 3 instead of rebuilding a second SAH BVH8.
         if bp_res.cells > 0:
             self._refit_broadphase()
-        elif killed_any or len(awake_slots) > 0 or len(self.broadphase_nodes) == 0:
+        elif killed_any or len(self._step_awake_slots) > 0 or len(self.broadphase_nodes) == 0:
             self.rebuild_broadphase()
         sort_events(self.events)
 
@@ -6289,6 +6656,8 @@ struct PhysicsWorld(Resource, Movable):
         self.cache.deserialize(r)
         self.islands.deserialize(r)
         self.islands.ensure_rows(len(self.bodies))
+        self._island_index_dirty = True
+        self._bp_topology_dirty = True
         self.islands.splits = r.integer()
         self.islands.merges = r.integer()
         self.graph.deserialize(r)

@@ -737,6 +737,9 @@ struct SolverRun(Movable):
     var settings: SolverSettings
     var cpus: List[Bool]
     var tasks_run: Int
+    var pos_scale_ptr: Int
+    var pos_scale_count: Int
+    var has_pos_scale: Bool
 
     def __init__(out self):
         self.bodies = 0
@@ -756,6 +759,9 @@ struct SolverRun(Movable):
         self.settings = SolverSettings()
         self.cpus = List[Bool]()
         self.tasks_run = 0
+        self.pos_scale_ptr = 0
+        self.pos_scale_count = 0
+        self.has_pos_scale = False
 
     @always_inline
     def word(self, slot: Int) -> Pointer[Atomic[Int64], origin=MutAnyOrigin]:
@@ -773,8 +779,92 @@ def execute_block(run: SolverRun, stage: SolverStage, block: Int):
         for batch in range(first, min(stage.first + stage.batches, first + BODY_BATCHES_PER_BLOCK)):
             if stage.kind == STAGE_INTEGRATE_VELOCITIES:
                 bodies.integrate_velocities(batch, run.h, settings.max_speed, MAX_TURN_PER_SUBSTEP)
-            else:
+            elif not run.has_pos_scale or run.pos_scale_ptr == 0:
                 bodies.integrate_positions(batch, run.h)
+            else:
+                var base = batch * LANES
+                var ps = Pointer[Float32, origin=MutAnyOrigin](unsafe_from_address=run.pos_scale_ptr)
+                var any_scaled = False
+                for l in range(LANES):
+                    var si = base + l
+                    if si < run.pos_scale_count and ps[unsafe_offset=si] < Float32(0.9999):
+                        any_scaled = True
+                        break
+                if not any_scaled:
+                    bodies.integrate_positions(batch, run.h)
+                else:
+                    var px0 = Array[Float32, LANES](fill=0.0)
+                    var py0 = Array[Float32, LANES](fill=0.0)
+                    var pz0 = Array[Float32, LANES](fill=0.0)
+                    var dpx0 = Array[Float32, LANES](fill=0.0)
+                    var dpy0 = Array[Float32, LANES](fill=0.0)
+                    var dpz0 = Array[Float32, LANES](fill=0.0)
+                    var qx0 = Array[Float32, LANES](fill=0.0)
+                    var qy0 = Array[Float32, LANES](fill=0.0)
+                    var qz0 = Array[Float32, LANES](fill=0.0)
+                    var qw0 = Array[Float32, LANES](fill=1.0)
+                    for l in range(LANES):
+                        var si = base + l
+                        if si < bodies.count:
+                            px0[l] = bodies.px[si]
+                            py0[l] = bodies.py[si]
+                            pz0[l] = bodies.pz[si]
+                            dpx0[l] = bodies.dpx[si]
+                            dpy0[l] = bodies.dpy[si]
+                            dpz0[l] = bodies.dpz[si]
+                            qx0[l] = bodies.qx[si]
+                            qy0[l] = bodies.qy[si]
+                            qz0[l] = bodies.qz[si]
+                            qw0[l] = bodies.qw[si]
+                    bodies.integrate_positions(batch, run.h)
+                    for l in range(LANES):
+                        var si = base + l
+                        if si >= bodies.count or si >= run.pos_scale_count:
+                            continue
+                        var s = ps[unsafe_offset=si]
+                        if s >= Float32(0.9999):
+                            continue
+                        if s <= Float32(1.0e-6):
+                            bodies.px[si] = px0[l]
+                            bodies.py[si] = py0[l]
+                            bodies.pz[si] = pz0[l]
+                            bodies.dpx[si] = dpx0[l]
+                            bodies.dpy[si] = dpy0[l]
+                            bodies.dpz[si] = dpz0[l]
+                            bodies.qx[si] = qx0[l]
+                            bodies.qy[si] = qy0[l]
+                            bodies.qz[si] = qz0[l]
+                            bodies.qw[si] = qw0[l]
+                        else:
+                            bodies.px[si] = px0[l] + (bodies.px[si] - px0[l]) * s
+                            bodies.py[si] = py0[l] + (bodies.py[si] - py0[l]) * s
+                            bodies.pz[si] = pz0[l] + (bodies.pz[si] - pz0[l]) * s
+                            bodies.dpx[si] = dpx0[l] + (bodies.dpx[si] - dpx0[l]) * s
+                            bodies.dpy[si] = dpy0[l] + (bodies.dpy[si] - dpy0[l]) * s
+                            bodies.dpz[si] = dpz0[l] + (bodies.dpz[si] - dpz0[l]) * s
+                            var dot_q = (
+                                qx0[l] * bodies.qx[si]
+                                + qy0[l] * bodies.qy[si]
+                                + qz0[l] * bodies.qz[si]
+                                + qw0[l] * bodies.qw[si]
+                            )
+                            var sign_q = Float32(-1.0) if dot_q < Float32(0.0) else Float32(1.0)
+                            var nqx = qx0[l] + (bodies.qx[si] * sign_q - qx0[l]) * s
+                            var nqy = qy0[l] + (bodies.qy[si] * sign_q - qy0[l]) * s
+                            var nqz = qz0[l] + (bodies.qz[si] * sign_q - qz0[l]) * s
+                            var nqw = qw0[l] + (bodies.qw[si] * sign_q - qw0[l]) * s
+                            var nlen = sqrt(nqx * nqx + nqy * nqy + nqz * nqz + nqw * nqw)
+                            if nlen > Float32(1.0e-8):
+                                var inv_l = Float32(1.0) / nlen
+                                bodies.qx[si] = nqx * inv_l
+                                bodies.qy[si] = nqy * inv_l
+                                bodies.qz[si] = nqz * inv_l
+                                bodies.qw[si] = nqw * inv_l
+                            else:
+                                bodies.qx[si] = qx0[l]
+                                bodies.qy[si] = qy0[l]
+                                bodies.qz[si] = qz0[l]
+                                bodies.qw[si] = qw0[l]
         return
 
     if stage.joints_only:
@@ -1133,6 +1223,48 @@ struct SolveResult(Copyable, Movable):
         self.broken_joints = List[Int]()
 
 
+struct SolverWorkspace(Movable):
+    """Persisted solver scratch buffers reused across ticks so `PhysicsWorld.step`
+    avoids per-tick heap allocations for `WideContacts`, colour buckets, stages, and words."""
+    var contacts: WideContacts
+    var serial_list: List[Int]
+    var colour_lists: List[List[Int]]
+    var colour_first: List[Int]
+    var colour_batches: List[Int]
+    var rows: List[JointRow]
+    var broken_indices: List[Int]
+    var run: SolverRun
+    var pos_scale: List[Float32]
+    var has_pos_scale: Bool
+
+    def __init__(out self):
+        self.contacts = WideContacts()
+        self.serial_list = List[Int]()
+        self.colour_lists = List[List[Int]](capacity=GRAPH_COLOURS)
+        for _ in range(GRAPH_COLOURS):
+            self.colour_lists.append(List[Int]())
+        self.colour_first = List[Int](length=GRAPH_COLOURS, fill=0)
+        self.colour_batches = List[Int](length=GRAPH_COLOURS, fill=0)
+        self.rows = List[JointRow]()
+        self.broken_indices = List[Int]()
+        self.run = SolverRun()
+        self.pos_scale = List[Float32]()
+        self.has_pos_scale = False
+
+    def reset_pos_scale(mut self, count: Int):
+        if len(self.pos_scale) < count:
+            self.pos_scale.resize(count, Float32(1.0))
+        for i in range(count):
+            self.pos_scale[i] = Float32(1.0)
+        self.has_pos_scale = False
+
+    def set_pos_scale(mut self, si: Int, scale: Float32):
+        if si >= 0 and si < len(self.pos_scale):
+            self.pos_scale[si] = max(Float32(0.0), min(Float32(1.0), scale))
+            if self.pos_scale[si] < Float32(0.9999):
+                self.has_pos_scale = True
+
+
 def _solve_impl(
     mut bodies: SolverBodies,
     mut manifolds: List[Manifold],
@@ -1148,6 +1280,7 @@ def _solve_impl(
     dt: Float32,
     pool_address: Int,
     cpus: List[Bool],
+    mut ws: SolverWorkspace,
 ) -> SolveResult:
     """Unified Soft-Step solver over loaded bodies, coloured manifolds, standard `Joint`s,
     and optional `SixDofMotorJoint`s solved inside every `h = dt / substeps` substep."""
@@ -1161,43 +1294,39 @@ def _solve_impl(
     var saved_masses = _condition_supported_mass_ratios(bodies, manifolds)
 
     # Batches: overflow serial stage first, then colour by colour, eight manifolds each.
-    var serial_list = List[Int]()
-    var colour_lists = List[List[Int]]()
-    for _ in range(GRAPH_COLOURS):
-        colour_lists.append(List[Int]())
+    ws.serial_list.clear()
+    for c in range(GRAPH_COLOURS):
+        ws.colour_lists[c].clear()
     for index in range(len(manifolds)):
         var colour = manifolds[index].colour
         if colour >= GRAPH_COLOURS or colour < 0:
-            serial_list.append(index)
+            ws.serial_list.append(index)
             result.overflow += 1
         else:
-            colour_lists[colour].append(index)
+            ws.colour_lists[colour].append(index)
     if settings.force_serial:
         for colour in range(GRAPH_COLOURS):
-            for index in colour_lists[colour]:
-                serial_list.append(index)
-            colour_lists[colour].clear()
+            for index in ws.colour_lists[colour]:
+                ws.serial_list.append(index)
+            ws.colour_lists[colour].clear()
 
-    var total = len(serial_list)
+    var total = len(ws.serial_list)
     for colour in range(GRAPH_COLOURS):
-        total += (len(colour_lists[colour]) + LANES - 1) // LANES
-    var contacts = WideContacts()
-    contacts.reset(total, bodies.static_index)
+        total += (len(ws.colour_lists[colour]) + LANES - 1) // LANES
+    ws.contacts.reset(total, bodies.static_index)
     var batch = 0
-    for index in serial_list:
-        contacts.put(
+    for index in ws.serial_list:
+        ws.contacts.put(
             batch, 0, index, manifolds[index], manifolds[index].ia, manifolds[index].ib,
             bodies, soft[0], soft[1], settings.warm_starting, settings.rolling_resistance,
         )
         batch += 1
     var serial_batches = batch
-    var colour_first = List[Int](length=GRAPH_COLOURS, fill=0)
-    var colour_batches = List[Int](length=GRAPH_COLOURS, fill=0)
     for colour in range(GRAPH_COLOURS):
-        colour_first[colour] = batch
+        ws.colour_first[colour] = batch
         var lane = 0
-        for index in colour_lists[colour]:
-            contacts.put(
+        for index in ws.colour_lists[colour]:
+            ws.contacts.put(
                 batch, lane, index, manifolds[index], manifolds[index].ia, manifolds[index].ib,
                 bodies, soft[0], soft[1], settings.warm_starting, settings.rolling_resistance,
             )
@@ -1207,11 +1336,11 @@ def _solve_impl(
                 batch += 1
         if lane > 0:
             batch += 1
-        colour_batches[colour] = batch - colour_first[colour]
+        ws.colour_batches[colour] = batch - ws.colour_first[colour]
     result.batches = batch
 
     # Active unbroken joints softened per joint, solved AFTER coloured contacts.
-    var rows = List[JointRow]()
+    ws.rows.clear()
     var nyquist = Float32(0.25) / h
     for row in joint_rows:
         if row.joint < 0 or row.joint >= len(joints):
@@ -1222,7 +1351,7 @@ def _solve_impl(
         var linear_hertz = min(j.linear_hertz if j.linear_hertz > 0 else JOINT_HERTZ, nyquist)
         var angular_hertz = min(j.angular_hertz if j.angular_hertz > 0 else JOINT_HERTZ, nyquist)
         var damping = j.damping if j.damping > 0 else JOINT_DAMPING_RATIO
-        rows.append(
+        ws.rows.append(
             JointRow(
                 row.joint, row.a, row.b,
                 make_soft(linear_hertz, damping, h),
@@ -1240,55 +1369,64 @@ def _solve_impl(
             joints[row.joint].upper_impulse = 0
             joints[row.joint].swing_impulse = 0
 
-    var broken_indices = List[Int]()
-    var run = SolverRun()
-    run.bodies = Int(Pointer(to=bodies))
-    run.contacts = Int(Pointer(to=contacts))
-    run.joints = Int(Pointer(to=joints)) if len(rows) > 0 else 0
-    run.joint_rows = Int(Pointer(to=rows))
-    run.broken_out = Int(Pointer(to=broken_indices))
-    run.s6_joints = s6_joints_ptr if has_s6 else 0
-    run.s6_indices = s6_indices_ptr
-    run.s6_sa = s6_sa_ptr
-    run.s6_sb = s6_sb_ptr
-    run.broken_s6_out = broken_s6_out_ptr
-    run.h = h
-    run.inv_h = inv_h
-    run.settings = settings
-    run.cpus = cpus.copy()
+    ws.broken_indices.clear()
+    ws.run.bodies = Int(Pointer(to=bodies))
+    ws.run.contacts = Int(Pointer(to=ws.contacts))
+    ws.run.joints = Int(Pointer(to=joints)) if len(ws.rows) > 0 else 0
+    ws.run.joint_rows = Int(Pointer(to=ws.rows))
+    ws.run.broken_out = Int(Pointer(to=ws.broken_indices))
+    ws.run.s6_joints = s6_joints_ptr if has_s6 else 0
+    ws.run.s6_indices = s6_indices_ptr
+    ws.run.s6_sa = s6_sa_ptr
+    ws.run.s6_sb = s6_sb_ptr
+    ws.run.broken_s6_out = broken_s6_out_ptr
+    ws.run.h = h
+    ws.run.inv_h = inv_h
+    ws.run.settings = settings
+    if len(ws.run.cpus) != len(cpus):
+        ws.run.cpus = cpus.copy()
+    ws.run.tasks_run = 0
+    ws.run.has_pos_scale = ws.has_pos_scale and len(ws.pos_scale) > 0
+    ws.run.pos_scale_ptr = Int(ws.pos_scale.unsafe_ptr()) if ws.run.has_pos_scale else 0
+    ws.run.pos_scale_count = len(ws.pos_scale) if ws.run.has_pos_scale else 0
+    ws.run.stages.clear()
 
     var body_batches = bodies.padded // LANES
     var body_blocks = (body_batches + BODY_BATCHES_PER_BLOCK - 1) // BODY_BATCHES_PER_BLOCK
-    var has_joints = len(rows) > 0 or has_s6
+    var has_joints = len(ws.rows) > 0 or has_s6
     var kinds = [STAGE_WARM, STAGE_SOLVE, STAGE_RELAX]
     for _ in range(substeps):
         if body_batches > 0:
-            run.stages.append(SolverStage(STAGE_INTEGRATE_VELOCITIES, 0, body_batches, body_blocks, False, False))
+            ws.run.stages.append(SolverStage(STAGE_INTEGRATE_VELOCITIES, 0, body_batches, body_blocks, False, False))
         for pass_index in range(3):
             var kind = kinds[pass_index]
             if kind == STAGE_RELAX:
                 if body_batches > 0:
-                    run.stages.append(SolverStage(STAGE_INTEGRATE_POSITIONS, 0, body_batches, body_blocks, False, False))
+                    ws.run.stages.append(SolverStage(STAGE_INTEGRATE_POSITIONS, 0, body_batches, body_blocks, False, False))
                 if not settings.relax:
                     continue
             if serial_batches > 0:
-                run.stages.append(SolverStage(kind, 0, serial_batches, 1, True, False))
+                ws.run.stages.append(SolverStage(kind, 0, serial_batches, 1, True, False))
             for colour in range(GRAPH_COLOURS):
-                if colour_batches[colour] > 0:
-                    var blocks = (colour_batches[colour] + CONTACT_BATCHES_PER_BLOCK - 1) // CONTACT_BATCHES_PER_BLOCK
-                    run.stages.append(SolverStage(kind, colour_first[colour], colour_batches[colour], blocks, False, False))
+                if ws.colour_batches[colour] > 0:
+                    var blocks = (ws.colour_batches[colour] + CONTACT_BATCHES_PER_BLOCK - 1) // CONTACT_BATCHES_PER_BLOCK
+                    ws.run.stages.append(SolverStage(kind, ws.colour_first[colour], ws.colour_batches[colour], blocks, False, False))
             if has_joints:
-                run.stages.append(SolverStage(kind, 0, 0, 1, True, True))
+                ws.run.stages.append(SolverStage(kind, 0, 0, 1, True, True))
 
     if serial_batches > 0:
-        run.stages.append(SolverStage(STAGE_RESTITUTION, 0, serial_batches, 1, True, False))
+        ws.run.stages.append(SolverStage(STAGE_RESTITUTION, 0, serial_batches, 1, True, False))
     for colour in range(GRAPH_COLOURS):
-        if colour_batches[colour] > 0:
-            var blocks = (colour_batches[colour] + CONTACT_BATCHES_PER_BLOCK - 1) // CONTACT_BATCHES_PER_BLOCK
-            run.stages.append(SolverStage(STAGE_RESTITUTION, colour_first[colour], colour_batches[colour], blocks, False, False))
+        if ws.colour_batches[colour] > 0:
+            var blocks = (ws.colour_batches[colour] + CONTACT_BATCHES_PER_BLOCK - 1) // CONTACT_BATCHES_PER_BLOCK
+            ws.run.stages.append(SolverStage(STAGE_RESTITUTION, ws.colour_first[colour], ws.colour_batches[colour], blocks, False, False))
 
-    run.words = List[Int64](length=(1 + 2 * len(run.stages)) * SOLVER_WORD_STRIDE, fill=0)
-    result.stages = len(run.stages)
+    var req_words = (1 + 2 * len(ws.run.stages)) * SOLVER_WORD_STRIDE
+    if len(ws.run.words) < req_words:
+        ws.run.words.resize(req_words, 0)
+    for wi in range(req_words):
+        ws.run.words[wi] = 0
+    result.stages = len(ws.run.stages)
 
     var tasks = 1
     var work = result.batches + body_batches
@@ -1297,21 +1435,42 @@ def _solve_impl(
         tasks = max(1, min(tasks, work // 4))
     result.tasks = tasks
     if tasks <= 1:
-        lead(run)
+        lead(ws.run)
     else:
-        run_jobs(pool_address, run_solver_task, Int(Pointer(to=run)), tasks, ZONE_SOLVER)
-    _ = run.tasks_run
+        run_jobs(pool_address, run_solver_task, Int(Pointer(to=ws.run)), tasks, ZONE_SOLVER)
+    _ = ws.run.tasks_run
+    _ = len(ws.pos_scale)
 
-    for b in range(contacts.batches):
+    for b in range(ws.contacts.batches):
         for lane in range(LANES):
-            var index = contacts.manifold[b * LANES + lane]
+            var index = ws.contacts.manifold[b * LANES + lane]
             if index >= 0:
-                contacts.take(b, lane, manifolds[index])
+                ws.contacts.take(b, lane, manifolds[index])
 
     _restore_supported_mass_ratios(bodies, saved_masses)
-    result.broken_joints = broken_indices^
-    _ = len(rows)
+    if len(ws.broken_indices) > 0:
+        result.broken_joints = ws.broken_indices.copy()
+    _ = len(ws.rows)
     return result^
+
+
+def solve_with_workspace(
+    mut bodies: SolverBodies,
+    mut manifolds: List[Manifold],
+    mut joints: List[Joint],
+    joint_rows: List[JointRow],
+    settings: SolverSettings,
+    dt: Float32,
+    pool_address: Int,
+    cpus: List[Bool],
+    mut ws: SolverWorkspace,
+) -> SolveResult:
+    """One tick of the Soft Step reusing a caller-owned `SolverWorkspace`."""
+    return _solve_impl(
+        bodies, manifolds, joints, joint_rows,
+        0, 0, 0, 0, 0, False,
+        settings, dt, pool_address, cpus, ws,
+    )
 
 
 def solve(
@@ -1325,11 +1484,48 @@ def solve(
     cpus: List[Bool],
 ) -> SolveResult:
     """One tick of the Soft Step over the loaded bodies, coloured manifolds, and joints."""
+    var ws = SolverWorkspace()
     return _solve_impl(
         bodies, manifolds, joints, joint_rows,
         0, 0, 0, 0, 0, False,
-        settings, dt, pool_address, cpus,
+        settings, dt, pool_address, cpus, ws,
     )
+
+
+def solve_with_six_dof_workspace(
+    mut bodies: SolverBodies,
+    mut manifolds: List[Manifold],
+    mut joints: List[Joint],
+    joint_rows: List[JointRow],
+    mut six_dof_joints: List[SixDofMotorJoint],
+    s6_indices: List[Int],
+    s6_sa: List[Int],
+    s6_sb: List[Int],
+    mut broken_s6_out: List[Int],
+    settings: SolverSettings,
+    dt: Float32,
+    pool_address: Int,
+    cpus: List[Bool],
+    mut ws: SolverWorkspace,
+) -> SolveResult:
+    """One tick of the Soft Step with `SixDofMotorJoint`s reusing a caller-owned `SolverWorkspace`."""
+    if not settings.warm_starting:
+        for k in range(len(s6_indices)):
+            six_dof_joints[s6_indices[k]].reset_warm_impulses()
+    var res = _solve_impl(
+        bodies, manifolds, joints, joint_rows,
+        Int(Pointer(to=six_dof_joints)),
+        Int(Pointer(to=s6_indices)),
+        Int(Pointer(to=s6_sa)),
+        Int(Pointer(to=s6_sb)),
+        Int(Pointer(to=broken_s6_out)),
+        len(s6_indices) > 0,
+        settings, dt, pool_address, cpus, ws,
+    )
+    _ = len(s6_indices)
+    _ = len(s6_sa)
+    _ = len(s6_sb)
+    return res^
 
 
 def solve_with_six_dof(
@@ -1348,20 +1544,9 @@ def solve_with_six_dof(
     cpus: List[Bool],
 ) -> SolveResult:
     """One tick of the Soft Step with `SixDofMotorJoint`s solved natively inside every substep."""
-    if not settings.warm_starting:
-        for k in range(len(s6_indices)):
-            six_dof_joints[s6_indices[k]].reset_warm_impulses()
-    var res = _solve_impl(
+    var ws = SolverWorkspace()
+    return solve_with_six_dof_workspace(
         bodies, manifolds, joints, joint_rows,
-        Int(Pointer(to=six_dof_joints)),
-        Int(Pointer(to=s6_indices)),
-        Int(Pointer(to=s6_sa)),
-        Int(Pointer(to=s6_sb)),
-        Int(Pointer(to=broken_s6_out)),
-        len(s6_indices) > 0,
-        settings, dt, pool_address, cpus,
+        six_dof_joints, s6_indices, s6_sa, s6_sb, broken_s6_out,
+        settings, dt, pool_address, cpus, ws,
     )
-    _ = len(s6_indices)
-    _ = len(s6_sa)
-    _ = len(s6_sb)
-    return res^

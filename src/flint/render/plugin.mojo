@@ -14,9 +14,19 @@ Provides:
   clears `ui_draw_list`; calls `renderer.shutdown()` deterministically in `STAGE_SHUTDOWN`.
 """
 from std.collections import Dict, List
-from std.math import isfinite, max, min
+from std.math import isfinite, max, min, sqrt
 from flint.anim.plugin import AnimAssetCache, SkeletonComponent
 from flint.anim.pose import SkeletonInstance
+from flint.anim.skinning import (
+    PALETTE_FLOATS,
+    SKIN_LBS,
+    SKIN_COR,
+    SkinDraw,
+    effective_method,
+    fill_palette,
+    matrix_rigid,
+    skin_vertex,
+)
 from flint.assets.model import NativeModel, NativeSkin
 from flint.app.engine_app import (
     EngineApp,
@@ -44,7 +54,7 @@ from flint.render.aaa_clustered_lights import AaaClusterLight
 from flint.render.aaa_gpu_particles import AaaParticleEmitter
 from flint.render.instance_batch import InstanceBatch
 from flint.render.aaa_renderer import AaaSkinnedMeshEntry
-from flint.render.aaa_skinning_rt import DualQuat
+from flint.render.aaa_skinning_rt import DualQuat, BoneSmear
 from flint.render.material_graph import (
     MaterialAsset,
     MAT_DOMAIN_CLEARCOAT,
@@ -983,14 +993,83 @@ def _skinned_primitives(model: NativeModel) -> List[Tuple[Int, Int, Int]]:
     return parts^
 
 
-def _skin_palette(
-    skin: NativeSkin, matrices: List[Mat4], mesh_inverse: Optional[Mat4] = None,
-) -> List[DualQuat]:
-    var palette = List[DualQuat](capacity=len(skin.joints))
-    for j in range(len(skin.joints)):
+def _mat4_inverse(m: Mat4) -> Mat4:
+    """Invert an affine 4x4 column-major transform matrix via 3x3 cofactor expansion."""
+    var c0 = Vec3(m.at(0, 0), m.at(1, 0), m.at(2, 0))
+    var c1 = Vec3(m.at(0, 1), m.at(1, 1), m.at(2, 1))
+    var c2 = Vec3(m.at(0, 2), m.at(1, 2), m.at(2, 2))
+    var t = Vec3(m.at(0, 3), m.at(1, 3), m.at(2, 3))
+    var r0 = c1.cross(c2)
+    var r1 = c2.cross(c0)
+    var r2 = c0.cross(c1)
+    var det = c0.dot(r0)
+    if abs(det) < Float32(1.0e-12):
+        return Mat4()
+    var inv_det = Float32(1.0) / det
+    var ir0 = r0 * inv_det
+    var ir1 = r1 * inv_det
+    var ir2 = r2 * inv_det
+    var inv = Mat4()
+    inv.set(0, 0, ir0.x); inv.set(0, 1, ir0.y); inv.set(0, 2, ir0.z); inv.set(0, 3, -ir0.dot(t))
+    inv.set(1, 0, ir1.x); inv.set(1, 1, ir1.y); inv.set(1, 2, ir1.z); inv.set(1, 3, -ir1.dot(t))
+    inv.set(2, 0, ir2.x); inv.set(2, 1, ir2.y); inv.set(2, 2, ir2.z); inv.set(2, 3, -ir2.dot(t))
+    return inv^
+
+
+def _decompose_joint_affine(joint: Mat4) -> Tuple[DualQuat, BoneSmear, Bool]:
+    """Decomposes an affine joint matrix into `(DualQuat(R, t), BoneSmear(scale, shear), is_rigid)`
+    via Gram-Schmidt QR so GPU `BoneSmear` skinning preserves non-uniform bone scale & shear."""
+    if matrix_rigid(joint):
+        return (DualQuat.from_mat4(joint), BoneSmear(), True)
+    var c0 = Vec3(joint.at(0, 0), joint.at(1, 0), joint.at(2, 0))
+    var c1 = Vec3(joint.at(0, 1), joint.at(1, 1), joint.at(2, 1))
+    var c2 = Vec3(joint.at(0, 2), joint.at(1, 2), joint.at(2, 2))
+    var sx = c0.length()
+    var r0 = c0 * (Float32(1.0) / sx) if sx > Float32(1.0e-6) else Vec3(1.0, 0.0, 0.0)
+    var sh_xy = r0.dot(c1)
+    var u1 = c1 - r0 * sh_xy
+    var sy = u1.length()
+    var r1 = u1 * (Float32(1.0) / sy) if sy > Float32(1.0e-6) else Vec3(0.0, 1.0, 0.0)
+    var sh_xz = r0.dot(c2)
+    var u2 = c2 - r0 * sh_xz - r1 * r1.dot(c2)
+    var sz = u2.length()
+    var r2 = u2 * (Float32(1.0) / sz) if sz > Float32(1.0e-6) else r0.cross(r1).normalized()
+    # Ensure proper right-handed rotation matrix R (det(R) = +1) for DualQuat.
+    if r0.cross(r1).dot(r2) < Float32(0.0):
+        r2 = -r2
+    var r_mat = Mat4()
+    r_mat.values[0] = r0.x; r_mat.values[1] = r0.y; r_mat.values[2] = r0.z; r_mat.values[3] = Float32(0.0)
+    r_mat.values[4] = r1.x; r_mat.values[5] = r1.y; r_mat.values[6] = r1.z; r_mat.values[7] = Float32(0.0)
+    r_mat.values[8] = r2.x; r_mat.values[9] = r2.y; r_mat.values[10] = r2.z; r_mat.values[11] = Float32(0.0)
+    r_mat.values[12] = joint.at(0, 3)
+    r_mat.values[13] = joint.at(1, 3)
+    r_mat.values[14] = joint.at(2, 3)
+    r_mat.values[15] = Float32(1.0)
+    var dq = DualQuat.from_mat4(r_mat)
+    var smear = BoneSmear(Vec3(sx, sy, sz), sh_xy, Vec3(0.0, 0.0, 0.0), sh_xz)
+    return (dq, smear, False)
+
+
+def _skin_palette_affine(
+    skin: NativeSkin,
+    matrices: List[Mat4],
+    mesh_inverse: Optional[Mat4],
+    mut out_dq: List[DualQuat],
+    mut out_smears: List[BoneSmear],
+) -> Bool:
+    """Builds `(DualQuat, BoneSmear)` palettes applying glTF 2.0 `mesh_inverse * world[j] * IBM[j]`.
+    Returns True if all joints are rigid."""
+    out_dq.clear()
+    out_smears.clear()
+    var n_joints = len(skin.joints)
+    out_dq.reserve(n_joints)
+    out_smears.reserve(n_joints)
+    var all_rigid = True
+    for j in range(n_joints):
         var node = skin.joints[j]
         if node < 0 or node >= len(matrices):
-            palette.append(DualQuat())
+            out_dq.append(DualQuat())
+            out_smears.append(BoneSmear())
             continue
         var ibm = Mat4()
         if (j + 1) * 16 <= len(skin.inverse_bind):
@@ -999,39 +1078,167 @@ def _skin_palette(
         var joint = matrices[node].multiply(ibm)
         if mesh_inverse:
             joint = mesh_inverse.value().multiply(joint)
-        palette.append(DualQuat.from_mat4(joint))
+        var dec = _decompose_joint_affine(joint)
+        out_dq.append(dec[0])
+        out_smears.append(dec[1])
+        all_rigid = all_rigid and dec[2]
+    return all_rigid
+
+
+def _skin_palette(
+    skin: NativeSkin, matrices: List[Mat4], mesh_inverse: Optional[Mat4] = None,
+) -> List[DualQuat]:
+    var palette = List[DualQuat](capacity=len(skin.joints))
+    var smears = List[BoneSmear](capacity=len(skin.joints))
+    _ = _skin_palette_affine(skin, matrices, mesh_inverse, palette, smears)
     return palette^
+
+
+def _skin_cpu_mesh_with_palette(
+    mut renderer: ScalableRenderer,
+    skin_entry: AaaSkinnedMeshEntry,
+    skin: NativeSkin,
+    matrices: List[Mat4],
+    mesh_inverse: Optional[Mat4],
+    method: Int,
+    morph_weights: List[Float32],
+):
+    """Exact CPU affine / `SKIN_LBS` / `SKIN_COR` / `SKIN_DQS` skinning path for Tier 0."""
+    var mid = skin_entry.mesh_entry.mesh_id
+    if mid < 0 or mid >= len(renderer.cpu_meshes) or len(skin.joints) == 0:
+        return
+    var bind_opt = renderer.cpu_skin_bind_positions.get(mid)
+    if not bind_opt:
+        return
+    ref bind_pos = bind_opt.value()
+    ref m = renderer.cpu_meshes[mid]
+    var vc = len(bind_pos) // 3
+    if vc <= 0 or len(m.positions) < vc * 3:
+        return
+    var palette = List[Float32](length=len(skin.joints) * PALETTE_FLOATS, fill=Float32(0.0))
+    var draw = SkinDraw()
+    draw.palette = Int(palette.unsafe_ptr())
+    draw.joint_count = len(skin.joints)
+    var rigid = fill_palette(draw.palette, skin, matrices, mesh_inverse)
+    var has_centers = len(m.centers) == vc * 3
+    draw.method = effective_method(method, rigid, has_centers)
+    var rigged = len(m.joints) >= vc * 4 and len(m.weights) >= vc * 4
+    var has_nrm = len(m.normals) >= vc * 3
+    var targets = min(len(morph_weights), min(m.morph_count, len(m.morph_positions) // (vc * 3)))
+    var has_mnrm = targets > 0 and len(m.morph_normals) >= targets * vc * 3
+    var j_base = Int(m.joints.unsafe_ptr())
+    var w_base = Int(m.weights.unsafe_ptr())
+    for vi in range(vc):
+        var p = Vec3(bind_pos[vi * 3], bind_pos[vi * 3 + 1], bind_pos[vi * 3 + 2])
+        var n = Vec3(m.normals[vi * 3], m.normals[vi * 3 + 1], m.normals[vi * 3 + 2]) if has_nrm else Vec3(0.0, 1.0, 0.0)
+        for j in range(targets):
+            var mw = morph_weights[j]
+            if mw == Float32(0.0):
+                continue
+            var offset = (j * vc + vi) * 3
+            p = p + Vec3(m.morph_positions[offset], m.morph_positions[offset + 1], m.morph_positions[offset + 2]) * mw
+            if has_mnrm:
+                n = n + Vec3(m.morph_normals[offset], m.morph_normals[offset + 1], m.morph_normals[offset + 2]) * mw
+        if not rigged:
+            m.positions[vi * 3] = p.x
+            m.positions[vi * 3 + 1] = p.y
+            m.positions[vi * 3 + 2] = p.z
+            continue
+        var center = Vec3(m.centers[vi * 3], m.centers[vi * 3 + 1], m.centers[vi * 3 + 2]) if has_centers else p
+        var res = skin_vertex(draw, p, n, center, j_base + vi * 8, w_base + vi * 16)
+        m.positions[vi * 3 + 0] = res[0].x
+        m.positions[vi * 3 + 1] = res[0].y
+        m.positions[vi * 3 + 2] = res[0].z
+        if has_nrm:
+            m.normals[vi * 3 + 0] = res[1].x
+            m.normals[vi * 3 + 1] = res[1].y
+            m.normals[vi * 3 + 2] = res[1].z
+    _ = len(palette)
 
 
 def _sync_skin_parts(
     parts: List[SkinnedPrimitive], model: NativeModel, skel: SkeletonInstance,
     key: UInt64, mut state: RenderPluginStateResource, mut renderer: ScalableRenderer,
 ):
-    for skin_id in range(len(model.skins)):
-        var cur: List[DualQuat]
-        var prev: List[DualQuat]
-        var preview = state.preview_bone_palettes.get(key)
+    var preview = state.preview_bone_palettes.get(key)
+    var has_prev_mats = len(skel.prev_world_matrices) == len(skel.world_matrices)
+    var cur_dq = List[DualQuat]()
+    var cur_smears = List[BoneSmear]()
+    var prev_dq = List[DualQuat]()
+    var prev_smears = List[BoneSmear]()
+
+    for part in parts:
+        var skin_id = part.skin
+        if skin_id < 0 or skin_id >= len(model.skins):
+            continue
+        var morphs_opt = skel.pose.morphs.get(part.node)
+        var prev_morphs_opt = skel.prev_morphs.get(part.node)
+        var has_cur_morphs = Bool(morphs_opt)
+        var has_prev_morphs = Bool(prev_morphs_opt)
+        var cur_morphs = morphs_opt.value().copy() if has_cur_morphs else List[Float32]()
+        var prev_morphs = (
+            prev_morphs_opt.value().copy()
+            if (has_cur_morphs and has_prev_morphs and skel.has_prev)
+            else List[Float32]()
+        )
+
         if skin_id == 0 and preview:
-            cur = preview.value().copy()
+            var cur = preview.value().copy()
             var previous = state.preview_prev_bone_palettes.get(key)
-            prev = previous.value().copy() if previous else cur.copy()
-        else:
-            ref skin = model.skins[skin_id]
-            cur = _skin_palette(skin, skel.world_matrices)
-            prev = (_skin_palette(skin, skel.prev_world_matrices)
-                    if len(skel.prev_world_matrices) == len(skel.world_matrices) else cur.copy())
-        for part in parts:
-            if part.skin == skin_id:
-                var morphs = skel.pose.morphs.get(part.node)
-                if morphs:
-                    var previous = skel.prev_morphs.get(part.node)
-                    if previous and skel.has_prev:
-                        renderer.update_skinned_mesh_bones(part.entry, cur, prev, True, morphs.value(), previous.value())
-                    else:
-                        renderer.update_skinned_mesh_bones(part.entry, cur, prev, True, morphs.value())
+            var prev = previous.value().copy() if previous else cur.copy()
+            if len(cur_morphs) > 0:
+                if len(prev_morphs) > 0:
+                    renderer.update_skinned_mesh_bones(part.entry, cur, prev, True, cur_morphs, prev_morphs)
                 else:
-                    renderer.update_skinned_mesh_bones(part.entry, cur, prev, defer_to_frame=True)
-                state.skinned_sync_count += 1
+                    renderer.update_skinned_mesh_bones(part.entry, cur, prev, True, cur_morphs)
+            else:
+                renderer.update_skinned_mesh_bones(part.entry, cur, prev, defer_to_frame=True)
+            state.skinned_sync_count += 1
+            continue
+
+        ref skin = model.skins[skin_id]
+        # glTF 2.0 §3.7.3.2: jointMatrix(j) = inverse(globalTransformOfMeshNode) * globalTransform(j) * IBM(j)
+        var mesh_inv: Optional[Mat4] = None
+        if part.node >= 0 and part.node < len(skel.world_matrices):
+            mesh_inv = _mat4_inverse(skel.world_matrices[part.node])
+        var prev_mesh_inv: Optional[Mat4] = None
+        if has_prev_mats and part.node >= 0 and part.node < len(skel.prev_world_matrices):
+            prev_mesh_inv = _mat4_inverse(skel.prev_world_matrices[part.node])
+
+        var cur_rigid = _skin_palette_affine(skin, skel.world_matrices, mesh_inv, cur_dq, cur_smears)
+        var prev_rigid = cur_rigid
+        if has_prev_mats:
+            prev_rigid = _skin_palette_affine(skin, skel.prev_world_matrices, prev_mesh_inv, prev_dq, prev_smears)
+        else:
+            prev_dq = cur_dq.copy()
+            prev_smears = cur_smears.copy()
+
+        var all_rigid = cur_rigid and prev_rigid
+        if renderer.uses_vulkan():
+            if len(cur_morphs) > 0:
+                renderer.gpu_slot[0].update_skinned_mesh_morphs(part.entry, cur_morphs, prev_morphs)
+            if all_rigid:
+                _ = renderer.gpu_slot[0].update_skinned_mesh_bones(
+                    part.entry, cur_dq, prev_dq, invalidate_vsm=False, defer_to_frame=True
+                )
+            else:
+                # Non-uniform bone scale / shear path: upload BoneSmear affine frames + J^-T normals!
+                _ = renderer.gpu_slot[0].update_skinned_mesh_smear(
+                    part.entry, cur_dq, prev_dq, cur_smears, prev_smears, invalidate_vsm=False, defer_to_frame=True
+                )
+        elif (not cur_rigid) or model.skin_method == SKIN_LBS or model.skin_method == SKIN_COR:
+            _skin_cpu_mesh_with_palette(
+                renderer, part.entry, skin, skel.world_matrices, mesh_inv, model.skin_method, cur_morphs
+            )
+        else:
+            if len(cur_morphs) > 0:
+                if len(prev_morphs) > 0:
+                    renderer.update_skinned_mesh_bones(part.entry, cur_dq, prev_dq, True, cur_morphs, prev_morphs)
+                else:
+                    renderer.update_skinned_mesh_bones(part.entry, cur_dq, prev_dq, True, cur_morphs)
+            else:
+                renderer.update_skinned_mesh_bones(part.entry, cur_dq, prev_dq, defer_to_frame=True)
+        state.skinned_sync_count += 1
 
 
 def _fits_skin_parts(renderer: ScalableRenderer, model: NativeModel, sources: List[Tuple[Int, Int, Int]]) -> Bool:
