@@ -1853,11 +1853,17 @@ struct FlintAaaVulkanRenderer(Movable):
             return False
         if needed_bytes <= old_size:
             return True
+        self._retire_pending_frame()
         self.vk.wait_idle()
         for i in range(len(self.frame_fences)):
             self.frame_fences[i] = 0
             self._flush_slot_retirements(i)
+        for i in range(len(self.staging_ring.slot_buffers)):
+            self.staging_ring.reset_slot(self.vk, i)
         self.prev_submitted_fence = 0
+        self.pending_slot = -1
+        self.pending_prof_pairs.clear()
+        self.pending_frame_q = -1
         var new_cap = max(max(65536, old_size * 2), needed_bytes)
         if binding == BIND_AAA_HISTORY:
             new_cap = needed_bytes
@@ -1920,7 +1926,8 @@ struct FlintAaaVulkanRenderer(Movable):
         return True
 
     def _init_vulkan_pipeline(mut self) -> Bool:
-        if not self.vk.initialize(validate=False, need_discrete=False):
+        var want_validate = env_flag("FLINT_VK_VALIDATE") or env_flag("FLINT_VULKAN_VALIDATION")
+        if not self.vk.initialize(validate=want_validate, need_discrete=False):
             return False
         if not self.vk.has_dynamic_rendering or not self.vk.has_descriptor_indexing:
             return False
@@ -2374,10 +2381,13 @@ struct FlintAaaVulkanRenderer(Movable):
             self.swapchain_out_of_date = False
             return True
 
+        self._retire_pending_frame()
         self.vk.wait_idle()
         for i in range(len(self.frame_fences)):
             self.frame_fences[i] = 0
             self._flush_slot_retirements(i)
+        for i in range(len(self.staging_ring.slot_buffers)):
+            self.staging_ring.reset_slot(self.vk, i)
         self.prev_submitted_fence = 0
         for i in range(len(self.slot_has_pending_queries)):
             self.slot_has_pending_queries[i] = False
@@ -6073,7 +6083,6 @@ struct FlintAaaVulkanRenderer(Movable):
         self.staging_ring.reset_slot(self.vk, cur_slot)
         self._flush_slot_retirements(cur_slot)
         self.last_async_compute_submits = 0
-        self._bind_render_graph_persistent_buffers(cur_slot)
         if cur_slot < len(self.slot_has_pending_queries) and self.slot_has_pending_queries[cur_slot]:
             self.slot_has_pending_queries[cur_slot] = False
             var q_pairs = self.slot_prof_pairs[cur_slot].copy()
@@ -6081,6 +6090,56 @@ struct FlintAaaVulkanRenderer(Movable):
             self.slot_prof_pairs[cur_slot].clear()
             self.slot_frame_q[cur_slot] = -1
             self._read_gpu_timings(q_pairs, q_frame)
+
+        var do_readback = capture_readback or force_readback or self.force_readback or (self.vk.swapchain == 0)
+
+        # Acquire swapchain image BEFORE staging or `vkBeginCommandBuffer` so `OUT_OF_DATE`/`SUBOPTIMAL`
+        # triggers swapchain recreation and target resize before recording any GPU work.
+        var skipped_before = self.vk.skipped
+        var img_idx = NO_IMAGE
+        if self.vk.swapchain != 0:
+            if self.vk.swapchain_out_of_date or self.swapchain_out_of_date:
+                self.vk.wait_idle()
+                if not self.vk.robust.device_lost:
+                    _ = self.vk.create_swapchain(
+                        self.vk.swapchain_width,
+                        self.vk.swapchain_height,
+                        prefer_mailbox=self.vk.robust.prefer_mailbox,
+                        prefer_hdr10=self.vk.robust.prefer_hdr10,
+                        old_swapchain=UInt64(self.vk.swapchain),
+                        prefer_immediate=self.vk.robust.prefer_immediate,
+                    )
+                    if (
+                        self.vk.swapchain_width > 0
+                        and self.vk.swapchain_height > 0
+                        and (self.vk.swapchain_width != self.output_w or self.vk.swapchain_height != self.output_h)
+                    ):
+                        _ = self.resize(self.vk.swapchain_width, self.vk.swapchain_height)
+                    self.swapchain_out_of_date = False
+                    self.vk.swapchain_out_of_date = False
+            var sc_before = self.vk.swapchain
+            img_idx = self.vk.acquire_image(cur_slot)
+            if img_idx == NO_IMAGE:
+                self.swapchain_out_of_date = True
+                if (
+                    self.vk.swapchain != 0
+                    and not self.vk.robust.device_lost
+                    and self.vk.swapchain_width > 0
+                    and self.vk.swapchain_height > 0
+                ):
+                    if self.vk.swapchain_width != self.output_w or self.vk.swapchain_height != self.output_h:
+                        _ = self.resize(self.vk.swapchain_width, self.vk.swapchain_height)
+                    if self.vk.swapchain != sc_before:
+                        img_idx = self.vk.acquire_image(cur_slot)
+                        if img_idx != NO_IMAGE:
+                            self.swapchain_out_of_date = self.vk.swapchain_out_of_date
+                if img_idx == NO_IMAGE and not do_readback:
+                    return True
+            elif self.vk.swapchain_out_of_date:
+                self.swapchain_out_of_date = True
+
+        self.staging_ring.reset_slot(self.vk, cur_slot)
+        self._bind_render_graph_persistent_buffers(cur_slot)
         var defer_this = self.deferred_readback and (not capture_readback) and self.vk.swapchain == 0
         if defer_this and cur_slot > 0 and len(self.readback_extra) < cur_slot:
             while len(self.readback_extra) < FRAMES_IN_FLIGHT - 1:
@@ -6095,8 +6154,6 @@ struct FlintAaaVulkanRenderer(Movable):
         self.desc_set = self.desc_sets[cur_slot]
         if self.vk.has_ray_query and len(self.ring_tlas) > cur_slot:
             self.frame_tlas.handle = self.ring_tlas[cur_slot].handle
-
-        var do_readback = capture_readback or force_readback or self.force_readback or (self.vk.swapchain == 0)
 
         # F18 Pre-Resolve: VAT Crowd phase quantization + Terrain Clipmap ring origin snapping
         var vat_eval_tasks = List[_VatEvalDispatch]()
@@ -6826,6 +6883,20 @@ struct FlintAaaVulkanRenderer(Movable):
         var frame_q = (q_base + AAA_QUERY_FRAME_PAIR) if (use_prof and single_cmd_buf) else -1
         var t_record0 = get_time()
         self.last_cpu_vsm_ms = (t_record0 - t_vsm0) * 1000.0
+
+        # Bind swapchain storage-image view BEFORE `vkBeginCommandBuffer` so `self.desc_set` is never mutated
+        # mid-recording (safe even when `descriptorBindingStorageImageUpdateAfterBind` is unsupported).
+        if (
+            self.vk.swapchain != 0
+            and img_idx != NO_IMAGE
+            and self.vk.swapchain_has_storage
+            and self.vk.has_storage_write_without_format
+            and img_idx < len(self.vk.image_views)
+            and self.vk.image_views[img_idx] != 0
+        ):
+            self.vk.write_aaa_storage_image(
+                self.desc_set, self.swapchain_img_binding, self.vk.image_views[img_idx], LAYOUT_GENERAL
+            )
 
         self.last_worklist_meshlets = worklist_count
         self.render_graph.begin_frame()
@@ -8420,11 +8491,6 @@ struct FlintAaaVulkanRenderer(Movable):
         # post-frame `VisBufferGpuPicker` readbacks remain valid without aliasing hazards (`post_alias_img`
         # has no live pass consumer).
 
-        var skipped_before = self.vk.skipped
-        var img_idx = NO_IMAGE
-        if self.vk.swapchain != 0:
-            img_idx = self.vk.acquire_image(cur_slot)
-
         # Upload dirty SDF font atlas and stage UI primitives into DEVICE_LOCAL `buf_post_scratch` BEFORE any render pass
         var prim_cnt = 0
         var prims_word_offset = self.ui_prims_word_offset(cur_slot)
@@ -8543,9 +8609,6 @@ struct FlintAaaVulkanRenderer(Movable):
             )
             if use_storage_direct:
                 direct_used_storage = True
-                self.vk.write_aaa_storage_image(
-                    self.desc_set, self.swapchain_img_binding, self.vk.image_views[img_idx], LAYOUT_GENERAL
-                )
                 self.vk.transition_swapchain_image(
                     cur_slot, img_idx, LAYOUT_GENERAL, PIPELINE_TOP, 0, PIPELINE_COMPUTE, ACCESS_SHADER_WRITE
                 )
@@ -8766,8 +8829,8 @@ struct FlintAaaVulkanRenderer(Movable):
                 )
                 self.frame_fences[cur_slot] = f
                 self.prev_submitted_fence = f
-                if self.vk.skipped > skipped_before:
-                    # `vkQueuePresentKHR` returned `VK_ERROR_OUT_OF_DATE_KHR`: flag swapchain recreation.
+                if self.vk.skipped > skipped_before or self.vk.swapchain_out_of_date:
+                    # `vkQueuePresentKHR` returned `VK_ERROR_OUT_OF_DATE_KHR` or `VK_SUBOPTIMAL_KHR`: flag swapchain recreation.
                     self.swapchain_out_of_date = True
                 if do_readback and f != 0:
                     var ok_w = self.vk.wait(f)

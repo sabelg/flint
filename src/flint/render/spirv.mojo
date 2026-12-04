@@ -1984,7 +1984,8 @@ struct AaaSpirvModule(Movable):
         emit(self.code, OP_MEMORY_BARRIER, s_mem, sem)
 
     def workgroup_barrier(mut self):
-        self.control_barrier(2, 2, 776)
+        # 0x108 = AcquireRelease (0x8) | WorkgroupMemory (0x100); CrossWorkgroupMemory (0x200) is invalid in Vulkan Shader modules.
+        self.control_barrier(2, 2, 264)
 
     # Subgroups
     def subgroup_elect(mut self) -> UInt32:

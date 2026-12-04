@@ -1560,7 +1560,7 @@ struct ShaderDsl(Movable):
         _mod(self.mod_addr)[].workgroup_barrier()
 
     @always_inline
-    def memory_barrier(mut self, mem_scope: UInt32 = 2, mem_semantics: UInt32 = 776):
+    def memory_barrier(mut self, mem_scope: UInt32 = 2, mem_semantics: UInt32 = 264):
         _mod(self.mod_addr)[].memory_barrier(mem_scope, mem_semantics)
 
     @always_inline

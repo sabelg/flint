@@ -28,6 +28,7 @@ from flint.render.aaa_bsdf import (
     AAA_MAT_SSS_BIT,
     AaaMaterial,
 )
+from flint.platform.vulkan import VkSpecConstant
 from flint.render.spirv import AaaSpirvModule, MODEL_GL_COMPUTE
 from flint.render.shader_dsl import (
     BindlessTex2D,
@@ -731,7 +732,8 @@ def compile_surface_material_shader[NodeT: SurfaceMaterialNode](node: NodeT) -> 
     cc_out.set(res.clearcoat)
     dsl.end_if()
 
-    # SpecId 1 (`domain_override`): 0 = standard, 1 = clearcoat, 2 = subsurface skin, 4 = unlit emissive
+    # SpecId 1 (`domain_override`): `MAT_DOMAIN_STANDARD_PBR=0`, `MAT_DOMAIN_SUBSURFACE_SKIN=1`,
+    # `MAT_DOMAIN_CLEARCOAT=3`, `MAT_DOMAIN_UNLIT_UI=6`
     dsl.if_then(spec_mode.eq(dsl.u32(UInt32(MAT_DOMAIN_CLEARCOAT))))
     cc_out.set(max_f(cc_out.get(), dsl.f32(0.5)))
     rough_out.set(clamp_f(rough_out.get() * dsl.f32(0.85), dsl.f32(0.04), dsl.f32(1.0)))
@@ -755,6 +757,17 @@ def compile_surface_material_shader[NodeT: SurfaceMaterialNode](node: NodeT) -> 
     b_out.store_f32(out_idx + UInt32(6), res.opacity)
     b_out.store_f32(out_idx + UInt32(7), abs_f(res.normal_ts.z()))
     return dsl.finish()
+
+
+def surface_material_spec_constants(
+    enable_clearcoat: Bool = True,
+    domain_override: UInt32 = MAT_DOMAIN_STANDARD_PBR,
+) -> List[VkSpecConstant]:
+    """Builds `VkSpecConstant` overrides for `compile_surface_material_shader` (`SpecId 0` & `SpecId 1`)."""
+    var out = List[VkSpecConstant](capacity=2)
+    out.append(VkSpecConstant.from_bool(0, enable_clearcoat))
+    out.append(VkSpecConstant.from_u32(1, domain_override))
+    return out^
 
 
 # ============================================================================
