@@ -131,7 +131,9 @@ def split_assets(take, destination, allow_meshes):
         arrays = []
         for stride in ([4, 4, 4, 1, 4, 4] if version >= 5 else [4, 4, 4, 1, 4]):
             size = uint() * stride
-            arrays.append(memoryview(take)[cursor:cursor+size])
+            if cursor + size > len(take):
+                raise ValueError("Invalid captured mesh array extent")
+            arrays.append(memoryview(take)[cursor:cursor + size])
             cursor += size
         original = memoryview(take)[start:cursor]
         coarse = coarse_heightfield(arrays) if allow_meshes else None

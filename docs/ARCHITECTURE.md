@@ -1,6 +1,6 @@
 # Flint Engine Architecture
 
-A map of `src/flint/` (~240k lines of Mojo 1.2 in 23 packages): what each package does, its key
+A map of `src/flint/` (~307k lines of Mojo 1.2 in 24 packages): what each package does, its key
 types, and how a frame flows through `EngineApp`. Written from the code; where a module docstring
 claims more than the code does, this document follows the code.
 
@@ -30,8 +30,8 @@ Legend: **[Linux]** works only on Linux (raw syscalls, `/dev` nodes, Linux socke
 
 ```mermaid
 flowchart TD
-    Game["Game (examples/*, scaffolded projects)"]
-    Studio["studio, devtools, lab"]
+    Game["Game & Sketches (examples/*, scaffolded projects)"]
+    Studio["studio, sketch, devtools, lab"]
     App["app (EngineApp, Schedule, Resources, plugins host, hot reload)"]
     Gameplay["physics, nav, ai, anim, camera, net, audio, ml, cycles, procedural"]
     Present["render, ui, text"]
@@ -57,9 +57,9 @@ trait from `flint.app`, and many packages import `flint.platform.os` for file I/
 
 | Package | Lines | What it does | Key types / functions |
 | :--- | ---: | :--- | :--- |
-| `core` | 9.9k | Math (`Vec3`, `Quat`, `Mat4`), deterministic trig (`detmath`), stable sort and heaps (`detsort`), the `JobPool` work-stealing job graph, `BlobWriter`/`BlobReader` binary serialization, LZ4, memory accounting (`MemCharge`, `Arena`, `OffsetAllocator`), logging, crash handler, console variables, frame profiler, replays, build stamp. Also the legacy `SimdColumn` ECS tables and `run_parallel_ctx`. | `JobPool`, `run_parallel_ctx`, `BlobWriter`, `lz4_pack`, `ProfileTimeline`, `DevConsole`, `check_flint_version_pin` |
-| `ecs` | 3.8k | ECS v2: hybrid archetype tables (64-row, 64-byte aligned chunks) plus paged sparse sets, per-8-row change ticks, deferred per-worker command buffers with deterministic playback, double-buffered events, binary snapshot/restore and checksums. See [ECS_GUIDE.md](ECS_GUIDE.md). | `World`, `Entity`, `Component`, `ComponentBitSet`, `ParallelCommands`, `Events[T]` |
-| `platform` | 23k | OS layer. Wayland client (xdg-shell, zero-copy fullscreen), X11/XCB, DRM/KMS bare-display output with logind input fallback, Vulkan loader and device setup, PulseAudio client and ALSA, evdev, xkb keymaps, `dlopen` wrapper, file/time/env helpers. **[Linux]** except the pure helper code. | `WaylandWindow` (owns X11/KMS fallbacks), `X11Window`, `KmsWindow`, `VulkanGpu`, `NativeAudio`, `dl_open` |
+| `core` | 10.1k | Math (`Vec3`, `Quat`, `Mat4`), deterministic trig (`detmath`), stable sort and heaps (`detsort`), the `JobPool` work-stealing job graph, `BlobWriter`/`BlobReader` binary serialization, LZ4, memory accounting (`MemCharge`, `Arena`, `OffsetAllocator`), logging, crash handler, console variables, frame profiler, replays, build stamp. Also the legacy `SimdColumn` ECS tables and `run_parallel_ctx`. | `JobPool`, `run_parallel_ctx`, `BlobWriter`, `lz4_pack`, `ProfileTimeline`, `DevConsole`, `check_flint_version_pin` |
+| `ecs` | 4.0k | ECS v2: hybrid archetype tables (64-row, 64-byte aligned chunks) plus paged sparse sets, per-8-row change ticks, deferred per-worker command buffers with deterministic playback, double-buffered events, binary snapshot/restore and checksums. See [ECS_GUIDE.md](ECS_GUIDE.md). | `World`, `Entity`, `Component`, `ComponentBitSet`, `ParallelCommands`, `Events[T]` |
+| `platform` | 25.1k | OS layer. Wayland client (xdg-shell, zero-copy fullscreen), X11/XCB, DRM/KMS bare-display output with logind input fallback, Vulkan loader and device setup, PulseAudio client and ALSA, evdev, xkb keymaps, `dlopen` wrapper, file/time/env helpers. **[Linux]** except the pure helper code. | `WaylandWindow` (owns X11/KMS fallbacks), `X11Window`, `KmsWindow`, `VulkanGpu`, `NativeAudio`, `dl_open` |
 
 Platform notes:
 
@@ -74,32 +74,32 @@ Platform notes:
 
 | Package | Lines | What it does | Key types |
 | :--- | ---: | :--- | :--- |
-| `app` | 2.3k | `EngineApp`: owns `World`, `Resources`, the 8-stage `Schedule` and the `JobPool`; `AppConfig`; `EnginePlugin`; `WindowPlugin`; fixed-timestep `FixedTime`; game flow helpers (`GameFlow`, `Tween`, `SaveSlotStore`); `HotReloadHost` and the `FlintPluginApiV2` C ABI for gameplay `.so` plugins (uses `dlopen`, **[Linux]**). | `EngineApp`, `Schedule`, `Resources`, `HotReloadHost` |
-| `scene` | 3.3k | Transform hierarchy (`LocalTransform`, `GlobalTransform`, `Parent`/`Children`, dirty-chunk cached parallel propagation), `TransformPlugin`, the `SerializableComponent` trait and `ComponentRegistry` codecs, `.flscn` JSON / `.flscnb` LZ4 scenes with migrations, nested prefabs (`.flprefab`), Play-In-Editor snapshots. | `Scene`, `Prefab`, `ComponentRegistry`, `TransformPlugin` |
-| `assets` | 21k | `AssetServer` (mounted `.flpk` v3 packs with mmap, loose directories, generational handles, refcounts, LRU, budgeted mip streaming, async loads, inotify hot reload **[Linux]**), codecs (PNG, JPEG, HDR, KTX2, BC1-7 encoder, GLB 2.0 reader/writer, JSON), asset cooker, meshlet builder, `MeshBuilder`, `.flmat` materials, checkpoints and replay streams. | `AssetServer`, `Handle[T]`, `AssetPlugin`, `write_flpk_v3`, `parse_native_glb` |
+| `app` | 3.4k | `EngineApp`: owns `World`, `Resources`, the 8-stage `Schedule` and the `JobPool`; `AppConfig`; `EnginePlugin`; `WindowPlugin`; `add_game_plugins` (`game_runtime.mojo`); `GameSettings`; fixed-timestep `FixedTime`; game flow helpers (`GameFlow`, `Tween`, `SaveSlotStore`); `HotReloadHost` and the `FlintPluginApiV2` C ABI for gameplay `.so` plugins (uses `dlopen`, **[Linux]**). | `EngineApp`, `Schedule`, `Resources`, `HotReloadHost`, `add_game_plugins` |
+| `scene` | 3.8k | Transform hierarchy (`LocalTransform`, `GlobalTransform`, `Parent`/`Children`, dirty-chunk cached parallel propagation), `TransformPlugin`, the `SerializableComponent` trait and `ComponentRegistry` codecs, `.flscn` JSON / `.flscnb` LZ4 scenes with schema versions, `SceneMigrationRegistry` and opaque unknown-component preservation, nested prefabs (`.flprefab`), Play-In-Editor snapshots. | `Scene`, `Prefab`, `ComponentRegistry`, `SceneMigrationRegistry`, `TransformPlugin` |
+| `assets` | 22.0k | `AssetServer` (mounted `.flpk` v3 packs with mmap, loose directories, generational handles, refcounts, LRU, budgeted mip streaming, async loads, inotify hot reload **[Linux]**), `AssetRef`, codecs (PNG, JPEG, HDR, KTX2, BC1-7 encoder, GLB 2.0 reader/writer, JSON), asset cooker, meshlet builder, `MeshBuilder`, `.flmat` materials, checkpoints and replay streams. | `AssetServer`, `AssetRef`, `Handle[T]`, `AssetPlugin`, `write_flpk_v3`, `parse_native_glb` |
 | `input` | 2.1k | `InputMap` actions and contexts (keys, mouse, pads, deadzone curves, buffering, coyote time, JSON rebinding, deterministic tick packing), evdev gamepads with rumble **[Linux]**, `InputPlugin`. | `InputMap`, `InputContext`, `InputPlugin` |
 
 ### Simulation
 
 | Package | Lines | What it does | Key types |
 | :--- | ---: | :--- | :--- |
-| `physics` | 25k | Rigid bodies (hash-grid and BVH broadphase, GJK/EPA narrowphase, TGS contact solver, XPBD constraints, islands and sleeping, CCD), shapes (sphere, capsule, box, Quickhull convex hull, BVH8 triangle mesh, heightfield, compound with a "V-HACD-lite" decomposition), joints, `CharacterController`, `VehicleChassis` with tires, 6-DoF aero, water buoyancy and wind, `PhysicsPlugin`. | `PhysicsWorld`, `PhysicsPlugin`, `RigidBodyComponent`, `ColliderComponent` |
-| `nav` | 4.5k | Tiled voxel navmesh built from physics geometry (Recast-style voxelization, but polygons come from greedy rectangle decomposition, not Recast's region/contour pipeline), dynamic obstacle carving, off-mesh links, A* with funnel smoothing, ORCA crowd avoidance, `NavPlugin`. | `NavMesh`, `NavPlugin`, `NavAgentComponent` |
-| `ai` | 1.6k | Flattened behavior trees with blackboards and abort modes, utility scoring, `AiPlugin`. | `BehaviorTree`, `UtilityAiScorer`, `AiPlugin` |
-| `anim` | 12.6k | Skinning, poses, `.flanim` state-machine graphs and `.flrig` rigs, motion matching, two-bone and mecha IK, foot planting, spring bones, correctives, ragdoll state machine, bone sockets, combat timing presets, SOMA retargeting, `AnimPlugin`. | `AnimPlugin`, `SkeletonInstance`, `RagdollStateMachine` |
-| `camera` | 0.4k | `CameraRig`: first-person, orbit-follow (spring arm), rail-dolly and free-fly modes. | `CameraRig` |
-| `net` | 11.3k | Non-blocking dual-stack UDP (`recvmmsg`/`sendmmsg` **[Linux]**), bit packing with smallest-three quaternions, reliable/unordered channels with 1180-byte fragmentation, ChaCha20-Poly1305 sessions with cookie handshake, `NetHub`, 4-peer GGPO-style `RollbackSession`, AOI `SnapshotReplicator`, lag compensation, a deterministic `VirtualNetSim` for tests, `NetPlugin`. The crypto is hand-written and has not been externally audited. **[Exp]** for security-sensitive use. | `UdpSocket`, `NetChannel`, `RollbackSession`, `SnapshotReplicator` |
-| `audio` | 5.3k | `AudioServer`: lock-free command ring to a real-time mixing thread, buses, spatial voices with Woodworth ITD HRTF, BS.1770 loudness limiter, QOA codec, BVH8 raycast acoustics with Sabine RT60 estimates, `AudioPlugin`. Output via `flint.platform` PulseAudio/ALSA **[Linux]**; null output when headless. | `AudioServer`, `AudioPlugin`, `AudioEmitterComponent` |
-| `procedural` | 6.2k | Catmull-Clark subdivision, loft/bevel, ArchKit building kit, foliage, fern baking, rigged crowd generation (VAT data for the renderer). | `subd`, `arch_kit`, `crowd_rig` |
+| `physics` | 25.1k | Rigid bodies (hash-grid and BVH broadphase, GJK/EPA narrowphase, TGS contact solver, XPBD constraints, islands and sleeping, CCD), shapes (sphere, capsule, box, Quickhull convex hull, BVH8 triangle mesh, heightfield, compound with a "V-HACD-lite" decomposition), joints, `CharacterController`, `VehicleChassis` with tires, 6-DoF aero, water buoyancy and wind, `PhysicsPlugin`. | `PhysicsWorld`, `PhysicsPlugin`, `RigidBodyComponent`, `ColliderComponent` |
+| `nav` | 6.2k | Tiled voxel navmesh built from physics geometry (Recast-style voxelization, but polygons come from greedy rectangle decomposition, not Recast's region/contour pipeline), dynamic obstacle carving, off-mesh links, A* with funnel smoothing, ORCA crowd avoidance, `NavPlugin`. | `NavMesh`, `NavPlugin`, `NavAgentComponent` |
+| `ai` | 3.0k | Flattened behavior trees with blackboards, serialization, `BehaviorTreeComponent` and abort modes, utility scoring, `AiPlugin`. | `BehaviorTree`, `BehaviorTreeComponent`, `UtilityAiScorer`, `AiPlugin` |
+| `anim` | 14.7k | Skinning, poses, `.flanim` state-machine graphs and `.flrig` rigs, motion matching, two-bone and mecha IK, foot planting, spring bones, correctives, ragdoll state machine, bone sockets, combat timing presets, SOMA retargeting, `AnimPlugin`. | `AnimPlugin`, `SkeletonInstance`, `RagdollStateMachine` |
+| `camera` | 1.0k | `CameraRig`: first-person, orbit-follow (spring arm), rail-dolly and free-fly modes. | `CameraRig` |
+| `net` | 13.3k | Non-blocking dual-stack UDP (`recvmmsg`/`sendmmsg` **[Linux]**), bit packing with smallest-three quaternions, reliable/unordered channels with 1180-byte fragmentation, ChaCha20-Poly1305 sessions with cookie handshake, `NetHub`, 4-peer GGPO-style `RollbackSession`, AOI `SnapshotReplicator`, lag compensation, a deterministic `VirtualNetSim` for tests, `NetPlugin`. The crypto is hand-written and has not been externally audited. **[Exp]** for security-sensitive use. | `UdpSocket`, `NetChannel`, `RollbackSession`, `SnapshotReplicator` |
+| `audio` | 9.4k | `AudioServer`: lock-free command ring to a real-time mixing thread, buses, spatial voices with Woodworth ITD HRTF, BS.1770 loudness limiter, QOA codec, BVH8 raycast acoustics with Sabine RT60 estimates, `AudioPlugin`. Output via `flint.platform` PulseAudio/ALSA **[Linux]**; null output when headless. | `AudioServer`, `AudioPlugin`, `AudioEmitterComponent` |
+| `procedural` | 10.5k | Parametric shapes (`shapes.mojo`), procedural PBR textures (`textures.mojo`), coherent noise (`noise.mojo`), Catmull-Clark subdivision, loft/bevel, ArchKit building kit, foliage, fern baking, rigged crowd generation (VAT data for the renderer). | `shapes`, `textures`, `noise`, `subd`, `arch_kit`, `crowd_rig` |
 | `cycles` | 4.5k | TidalCycles-style live-coding pattern language and synth (`flint.sh cycles`, see [CYCLES.md](CYCLES.md)). | `CyclesEngine` |
-| `ml` | 4.9k | ONNX protobuf loader and CPU interpreter (mmapped weights, SIMD + `JobPool` kernels), MAX GPU matrix products, the MotionBricks SOMA motion-inbetweening runtime and Kimodo text-to-motion helpers. Models are not in the repository (see `licenses/`); the tests skip those parts when the models or a MAX GPU are missing. **[Exp]** | `OnnxModel`, `flint.ml.motionbricks` |
+| `ml` | 16.6k | ONNX protobuf loader and CPU interpreter (mmapped weights, SIMD + `JobPool` kernels), MAX GPU matrix products, MotionBricks SOMA motion-inbetweening, Kimodo text-to-motion, GEM-X monocular video-to-SOMA, RGBMocap, Hi3D geometry refinement, UltraTex material generation, and Trellis2/Pixal3D helpers. Models are not in the repository (see `licenses/`); tests skip weight-dependent paths when models or a MAX GPU are missing. **[Exp]** | `OnnxModel`, `flint.ml.motionbricks`, `flint.ml.gemx`, `flint.ml.rgbmocap` |
 
 ### Presentation
 
 | Package | Lines | What it does | Key types |
 | :--- | ---: | :--- | :--- |
-| `render` | 45k | `ScalableRenderer` with three tiers (below), `RenderWorld` double-buffered extraction from ECS, `RenderPlugin`. CPU path: `SimdCanvas` 8-wide SIMD rasterizer with depth. GPU path: `FlintAaaVulkanRenderer` (Vulkan 1.3, dynamic rendering): meshlet visibility buffer, bindless BC textures, clustered lights, virtual shadow maps, ray-query shadows/reflections/GI with SVGF and ReBLUR-style denoising, TSR, sky/atmosphere, froxel fog, water, glass, GPU particles, NPR cel/outline, render graph barriers. Shaders are emitted as SPIR-V from Mojo (`spirv.mojo`, `shader_dsl.mojo`, `material_graph.mojo` with `OpSpecConstant` specialization). Also FLIP image comparison, debug draw, the GPU SDF UI overlay pass. | `ScalableRenderer`, `RenderPlugin`, `SimdCanvas`, `FlintAaaVulkanRenderer` |
-| `ui` | 9k | Immediate-mode `UiContext` with cached Flexbox layout, `UiDrawList` of GPU SDF primitives (CPU raster fallback), Flexbox layout and `DockSpace`, themes, vector icons, spring-damper animation, HUD helpers. | `UiContext`, `UiDrawList`, `DockSpace` |
+| `render` | 52.1k | `ScalableRenderer` with three tiers (below), `RenderWorld` double-buffered extraction from ECS, `RenderPlugin`. CPU path: `SimdCanvas` 8-wide SIMD rasterizer with depth. GPU path: `FlintAaaVulkanRenderer` (Vulkan 1.3, dynamic rendering): meshlet visibility buffer, bindless BC textures, clustered lights, virtual shadow maps, ray-query shadows/reflections/GI with SVGF and ReBLUR-style denoising, TSR, sky/atmosphere, froxel fog, water, glass, GPU particles, NPR cel/outline, render graph barriers. Shaders are emitted as SPIR-V from Mojo (`spirv.mojo`, `shader_dsl.mojo`, `material_graph.mojo` with `OpSpecConstant` specialization, `surface_shader.mojo` `SurfaceShader`, `stage_material.mojo`). Also FLIP image comparison, debug draw, the GPU SDF UI overlay pass. | `ScalableRenderer`, `RenderPlugin`, `SimdCanvas`, `FlintAaaVulkanRenderer`, `SurfaceShader` |
+| `ui` | 10.9k | Immediate-mode `UiContext` with cached Flexbox layout, `UiDrawList` of GPU SDF primitives (CPU raster fallback), Flexbox layout and `DockSpace`, themes, vector icons, spring-damper animation, HUD helpers. | `UiContext`, `UiDrawList`, `DockSpace` |
 | `text` | 7.4k | TrueType parser, SDF atlas baking, OpenType shaping (GSUB/GPOS subset), UAX #9 bidi, line breaking, rich text, UTF-8. The runtime font atlas type, `SdfFont`, lives in `render/font.mojo`. | `ttf`, `sdf_bake`, `shaper` |
 
 Render tiers (`flint.render.render_world`):
@@ -110,12 +110,13 @@ Render tiers (`flint.render.render_world`):
 | 1 | `RENDER_TIER_1_FORWARD_CLUSTERED` | The same Vulkan renderer with ray tracing, SVGF, ReBLUR, fog, DoF and motion blur switched off. It is not a separate forward renderer. |
 | 2 | `RENDER_TIER_2_AAA_VISBUFFER_RT` | Everything on; ray-traced features only when the device supports `VK_KHR_ray_query`. |
 
-### Tools
+### Authoring & Tools
 
 | Package | Lines | What it does |
 | :--- | ---: | :--- |
-| `studio` | 28k | Flint Studio editor (`examples/studio/main.mojo` is the entry): viewport picking and gizmos, undo/redo, inspector and outliner, Play-In-Editor, command palette, motion/combat/traversal-room editors, profile comparison, embedded TurboMojo IDE (PTY), AI agent panels and "Agent Theatre" visualizations. The agent and IDE features are **[Exp]**. |
-| `devtools` | 8.9k | MCP v2 server (JSON-RPC over stdio and a Unix socket **[Linux]**) used by `flint.sh mcp` and Studio, in-game overlays (`~` console, profiler, memory), ACP client, diff view, compiler diagnostics parser, syntax highlighter, background job runner. |
+| `sketch` | 8.7k | Creative 3D `Stage3D` authoring API (`flint.sketch.stage`), persistent `.so` hot-reload host (`SketchHostContext` in `host.mojo` + thin guest C-ABI bridge in `guest.mojo` / `_bridge.mojo`), camera framing, scatter, strokes, mechanisms, prop physics, and WebGL 2 / Wasm browser scene capture (`browser*.mojo`). |
+| `studio` | 39.1k | Flint Studio editor (`examples/studio/main.mojo` is the entry): viewport picking and gizmos, undo/redo, generic component inspector and outliner, recursive project asset browser, GLB/material import, Play-In-Editor with `STAGE_UPDATE` & `HotReloadHost`, `InputMap` panel, NavMesh bake overlay, command palette, motion/combat/traversal-room editors, profile comparison, embedded TurboMojo IDE (PTY), AI agent panels and "Agent Theatre" visualizations. The agent and IDE features are **[Exp]**. |
+| `devtools` | 13.3k | MCP v2 server (JSON-RPC over stdio and a `0700` Unix socket **[Linux]**) used by `flint.sh mcp` and Studio, in-game `TweakPanel` (F6) and overlays (`~` console, profiler, memory), ACP client, diff view, compiler diagnostics parser, syntax highlighter, background job runner, `O_NOFOLLOW` sandboxed file helpers (`safe_fs.mojo`). |
 | `lab` | 0.5k | `EngineBenchSuite`: p50/p99 timing, dual-run determinism hashing, golden-frame FLIP checks for `labs/lab_*.mojo` (`flint.sh lab`). |
 
 ## 4. A frame through `EngineApp`
@@ -141,9 +142,11 @@ world.advance_tick()
 
 `startup()` compiles the schedule, starts the worker threads and runs `STAGE_STARTUP`;
 `shutdown()` runs `STAGE_SHUTDOWN` and stops the pool. Within a stage, systems are nodes in a
-job graph: edges come from explicit `after_system_id` dependencies and from read/write conflicts on
-`ComponentBitSet`s (and `exclusive=True`), in registration order. A stage with no edges is
-dispatched in one `run_parallel_ctx` call. Resource access is not tracked by the scheduler.
+job graph: edges come from explicit `after_system_id` dependencies, from read/write conflicts on
+`ComponentBitSet`s, and from read/write conflicts on `Resource.RESOURCE_ID` (`res_reads` and
+`res_writes` in `src/flint/app/engine_app.mojo` — W/W, W/R, and R/W overlaps serialize in
+registration order, and systems that declare no component or resource access default to
+`exclusive=True`). A stage with no edges is dispatched in one `run_parallel_ctx` call.
 
 ## 5. Parallel lifetime safety (`run_parallel_ctx`)
 
@@ -192,7 +195,5 @@ game, rewrites imports to `flint.*`, skips files Flint has extended (`FLINT_ENHA
 
 ## 8. Known documentation drift
 
-The README's feature list still names modules that are no longer in the tree
-(`render/gpu_raster.mojo`, `scene_renderer`, `vulkan_backend`, `GpuSceneRenderer`,
-`FlintMcpLiveEndpoint`), and `core/build_info.mojo` refers to `tools/build.sh`, which is now
-`tools/flint.sh` (`write_build_stamp`). Prefer this document and the code.
+`core/build_info.mojo` still refers to `tools/build.sh` in its header docstring; the stamp is now
+written by `tools/flint.sh` (`write_build_stamp`). Prefer this document and the code.

@@ -42,7 +42,8 @@ bash ~/flint/tools/flint.sh new ../my-game
 | Path | Contents |
 | :--- | :--- |
 | `flint.toml` | Project manifest (keys below). `[engine] flint_version` is pinned to `5.0.0+<engine commit>`. |
-| `src/main.mojo` | A complete ~600-line game: reads `flint.toml`, builds an `EngineApp` with `TransformPlugin`, `WindowPlugin` and `InputPlugin`, loads the entry scene and draws it with `SimdCanvas`. A/D or the arrow keys orbit, Esc quits. |
+| `src/main.mojo` | A complete ~620-line game: reads `flint.toml`, enables the crash handler (`AppConfig(..., enable_crash_handler=True)`), mounts `.flpk` + loose `assets/`, installs the full engine plugin stack via `add_game_plugins` (`flint.app.game_runtime`) with `RENDER_TIER_2_AAA_VISBUFFER_RT` (matching Studio's Vulkan renderer, falling back to Tier 0 CPU when headless), loads `entry_scene` via `GameFlow.transition_to_scene`, loads `GameSettings`, wires `TweakPanel` (F6), and supports hot-reloading `gameplay.so` through `HotReloadHost`. |
+| `src/gameplay.mojo` | Hot-reloadable C-ABI gameplay plugin template (`tools/flint.sh gameplay-so` -> `build/gameplay.so`). |
 | `assets/main.flscn` | JSON scene: ground, cube, camera, point light, environment. |
 | `tools/run.sh` | Standalone build-and-run script (finds Flint via `FLINT_ROOT`, `../flint` or `~/flint`). |
 | `pixi.toml` | Mojo 1.2 dependency and a `play` task that runs `tools/run.sh`. |
@@ -63,7 +64,7 @@ its own small TOML reader); the engine library itself only reads `[engine] flint
 | `[project] gameplay_entry`, `gameplay_output` | `gameplay-so` | Hot-reload plugin source / output; defaults `src/gameplay.mojo`, `build/gameplay.so`. |
 | `[engine] flint_version` | flint.sh, `build_info` | Engine pin, e.g. `"5.0.0+1f500fd"`, `">=5.0"`, `"^5"`. See [API_STABILITY.md](API_STABILITY.md). |
 | `[engine] werror`, `deterministic_fp` | flint.sh | `false` drops `--Werror` / `--fp-mode contract=off` for this project. |
-| `[window] title`, `width`, `height`, `vsync` | main.mojo | Passed to `AppConfig` / `WindowPlugin` (`vsync` is parsed but not used by the template). |
+| `[window] title`, `width`, `height`, `vsync` | main.mojo | Passed to `GameSettings` and `GameRuntimeConfig` (`add_game_plugins`) / `WindowPlugin`. |
 | `[physics] fixed_hz` | main.mojo | `AppConfig.fixed_hz` (the `STAGE_FIXED_UPDATE` rate). |
 | `[net] tick_hz`, `max_rollback_ticks`, `mtu_bytes` | main.mojo | Parsed and printed only; the template does not add `NetPlugin`. |
 | `[assets] pack_output` | flint.sh, main.mojo | `.flpk` written by `pack` and mounted at start; default `build/assets.flpk`. `[project] pak_path` / `[assets] pak_path` are legacy fallbacks. |

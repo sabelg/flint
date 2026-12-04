@@ -26,21 +26,19 @@ jobs:
     env:
       FLINT_CI_JOBS: "4"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
-      # pixi.lock is not committed, so cache the environment by pixi.toml instead of letting
-      # setup-pixi key its cache on the lock file.
-      - uses: prefix-dev/setup-pixi@v0.8.1
+      - uses: prefix-dev/setup-pixi@ba3bb36eb2066252b2363392b7739741bb777659 # v0.8.1
         with:
           run-install: false
 
       - name: Cache pixi environment
-        uses: actions/cache@v4
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: |
             .pixi
             ~/.cache/rattler
-          key: pixi-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pixi.toml') }}
+          key: pixi-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pixi.toml', 'pixi.lock') }}
           restore-keys: |
             pixi-${{ runner.os }}-${{ runner.arch }}-
 
@@ -57,7 +55,7 @@ jobs:
 
       - name: Upload suite logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ci-logs
           path: build/ci-logs/
@@ -65,24 +63,25 @@ jobs:
 
   studio:
     name: Studio suites (tools/ci.sh --studio)
-    # The 8 Studio editor-model suites (-O1, headless) and the profile-compare CLI test. A job of
-    # their own: each suite imports the whole editor, so they build in parallel with the CPU job.
+    # The Studio editor-model suites (-O1, headless, including test_studio_agent_hardening)
+    # and the profile-compare CLI test. Each suite imports the whole editor, so they build in
+    # parallel with the CPU job.
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
-      - uses: prefix-dev/setup-pixi@v0.8.1
+      - uses: prefix-dev/setup-pixi@ba3bb36eb2066252b2363392b7739741bb777659 # v0.8.1
         with:
           run-install: false
 
       - name: Cache pixi environment
-        uses: actions/cache@v4
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: |
             .pixi
             ~/.cache/rattler
-          key: pixi-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pixi.toml') }}
+          key: pixi-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pixi.toml', 'pixi.lock') }}
           restore-keys: |
             pixi-${{ runner.os }}-${{ runner.arch }}-
 
@@ -94,34 +93,34 @@ jobs:
 
       - name: Upload suite logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ci-logs-studio
           path: build/ci-logs/
           if-no-files-found: ignore
 
   e2e-studio:
-    name: Studio e2e tiers 2-4 (flint.sh test e2e-studio --extended)
-    # The gate runs tier 1 only; tiers 2-4 (boundary, cross-feature, scenario) add far more
-    # than the gate's budget, so they run here as a job of their own.
+    name: Studio e2e tiers 1-4 (flint.sh test e2e-studio)
+    # Runs Tier 1 first (matching the gate) followed by extended Tiers 2-4 (boundary,
+    # cross-feature, scenario) so every PR exercises Studio E2E end-to-end.
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     env:
       FLINT_STUDIO_E2E_JOBS: "4"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
-      - uses: prefix-dev/setup-pixi@v0.8.1
+      - uses: prefix-dev/setup-pixi@ba3bb36eb2066252b2363392b7739741bb777659 # v0.8.1
         with:
           run-install: false
 
       - name: Cache pixi environment
-        uses: actions/cache@v4
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: |
             .pixi
             ~/.cache/rattler
-          key: pixi-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pixi.toml') }}
+          key: pixi-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pixi.toml', 'pixi.lock') }}
           restore-keys: |
             pixi-${{ runner.os }}-${{ runner.arch }}-
 
@@ -131,8 +130,43 @@ jobs:
       - name: Install lavapipe (software Vulkan)
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
 
+      - name: Run Studio e2e tier 1
+        run: bash tools/flint.sh test e2e-studio --tier 1 --opt -O1 --jobs 4
+
       - name: Run Studio e2e tiers 2-4
         run: bash tools/flint.sh test e2e-studio --extended
+
+  e2e-creative-3d:
+    name: Creative 3D e2e tier 1 (flint.sh test e2e-creative-3d)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      FLINT_CREATIVE_E2E_JOBS: "4"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - uses: prefix-dev/setup-pixi@ba3bb36eb2066252b2363392b7739741bb777659 # v0.8.1
+        with:
+          run-install: false
+
+      - name: Cache pixi environment
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            .pixi
+            ~/.cache/rattler
+          key: pixi-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pixi.toml', 'pixi.lock') }}
+          restore-keys: |
+            pixi-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Install Mojo 1.2 toolchain
+        run: pixi install
+
+      - name: Install lavapipe (software Vulkan)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
+
+      - name: Run Creative 3D e2e tier 1
+        run: bash tools/flint.sh test e2e-creative-3d --tier 1 --opt -O1 --jobs 4
 
   gate:
     name: Full gate (self-hosted GPU)
@@ -141,7 +175,7 @@ jobs:
     runs-on: [self-hosted, linux, gpu]
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
       - name: Install Mojo 1.2 toolchain
         run: pixi install
@@ -154,7 +188,7 @@ jobs:
 
       - name: Upload shots
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: gate-shots
           path: build/shots/
