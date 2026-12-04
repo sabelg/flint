@@ -38,6 +38,7 @@ from flint.sketch._bridge import (
     SKETCH_HOST_API_VERSION,
     SKETCH_HOST_BRIDGE_RES_ID,
     SketchHostBridge,
+    compute_sketch_abi_layout_hash,
 )
 from flint.sketch._models import ModelPlayback
 from flint.sketch.camera import StageCamera
@@ -242,6 +243,8 @@ def _c_begin_stage(
     # rebuilt scene the state it had before the attempted replacement.
     if ctx.initialized_guest_in_load:
         ctx.stage._state().objects.frame_values = ctx.frame_values_before_load.copy()
+        ctx.stage._state().state_i64 = ctx.state_i64_before_load.copy()
+        ctx.stage._state().state_blob = ctx.state_blob_before_load.copy()
     ctx.initialized_guest_in_load = True
 
     if not doing_reload:
@@ -279,6 +282,15 @@ def _c_finish_run(host_ctx: Int) abi("C") -> None:
     if host_ctx != 0:
         _ctx_ptr(host_ctx)[].in_reload = False
         _ctx_ptr(host_ctx)[].building_scene = False
+
+
+def _c_step_frame(host_ctx: Int, dt: Float32) abi("C") -> Int32:
+    if host_ctx == 0:
+        return Int32(0)
+    ref ctx = _ctx_ptr(host_ctx)[unsafe_offset=0]
+    var ok = ctx.stage.step(dt)
+    ctx._sync_ui_tweak_overrides()
+    return Int32(1) if ok else Int32(0)
 
 
 def _c_capture_shot(host_ctx: Int, path_ptr: Pointer[UInt8, ImmutAnyOrigin], path_len: Int) abi("C") -> Int32:
@@ -460,7 +472,9 @@ def _c_scatter(
     var proto = _mesh_from_span(proto_span_ptr)
     var surf = _mesh_from_span(surf_span_ptr)
     var mat = _mat_from_desc(mat_desc_ptr)
-    var hs = _ctx_ptr(host_ctx)[unsafe_offset=0].stage.scatter(
+    ref ctx = _ctx_ptr(host_ctx)[unsafe_offset=0]
+    ctx.pending_scatter_handles.clear()
+    var hs = ctx.stage.scatter(
         proto,
         mat,
         surf,
@@ -476,10 +490,34 @@ def _c_scatter(
         parent=parent,
         cast_shadows=(cast_shadows != 0),
     )
-    var n = min(len(hs), max(0, out_cap))
+    var total = len(hs)
+    var n = min(total, max(0, out_cap))
     if Int(out_handles_ptr) != 0 and n > 0:
         for i in range(n):
             out_handles_ptr[unsafe_offset=i] = hs[i]
+    if total > n:
+        ctx.pending_scatter_handles = hs^
+    return total
+
+
+def _c_scatter_read_handles(
+    host_ctx: Int,
+    offset: Int,
+    out_ptr: Pointer[Int, MutAnyOrigin],
+    max_count: Int,
+) abi("C") -> Int:
+    if host_ctx == 0 or Int(out_ptr) == 0 or offset < 0 or max_count <= 0:
+        return 0
+    ref ctx = _ctx_ptr(host_ctx)[unsafe_offset=0]
+    var total = len(ctx.pending_scatter_handles)
+    if offset >= total:
+        ctx.pending_scatter_handles.clear()
+        return 0
+    var n = min(max_count, total - offset)
+    for i in range(n):
+        out_ptr[unsafe_offset=i] = ctx.pending_scatter_handles[offset + i]
+    if offset + n >= total:
+        ctx.pending_scatter_handles.clear()
     return n
 
 
@@ -1186,14 +1224,67 @@ def _c_tweak_save(host_ctx: Int) abi("C") -> Int32:
     return Int32(1) if _ctx_ptr(host_ctx)[unsafe_offset=0].stage.tweak_save() else Int32(0)
 
 
+def _c_tweak_changed(
+    host_ctx: Int, name_ptr: Pointer[UInt8, ImmutAnyOrigin], name_len: Int
+) abi("C") -> Int32:
+    if host_ctx == 0:
+        return Int32(0)
+    var name = _read_c_str(name_ptr, name_len)
+    return Int32(1) if _ctx_ptr(host_ctx)[unsafe_offset=0].stage.tweak_changed(name) else Int32(0)
+
+
+def _c_state_get_i64(
+    host_ctx: Int, name_ptr: Pointer[UInt8, ImmutAnyOrigin], name_len: Int, default: Int64
+) abi("C") -> Int64:
+    if host_ctx == 0:
+        return default
+    return _ctx_ptr(host_ctx)[unsafe_offset=0].stage.state_get_i64(_read_c_str(name_ptr, name_len), default)
+
+
+def _c_state_set_i64(
+    host_ctx: Int, name_ptr: Pointer[UInt8, ImmutAnyOrigin], name_len: Int, value: Int64
+) abi("C") -> None:
+    if host_ctx != 0:
+        _ctx_ptr(host_ctx)[unsafe_offset=0].stage.state_set_i64(_read_c_str(name_ptr, name_len), value)
+
+
+def _c_state_get_bytes(
+    host_ctx: Int, out_ptr: Pointer[UInt8, MutAnyOrigin], out_cap: Int
+) abi("C") -> Int:
+    if host_ctx == 0:
+        return 0
+    ref blob = _ctx_ptr(host_ctx)[unsafe_offset=0].stage._state().state_blob
+    var total = len(blob)
+    if Int(out_ptr) == 0 or out_cap <= 0:
+        return total
+    var n = min(total, out_cap)
+    for i in range(n):
+        out_ptr[unsafe_offset=i] = blob[i]
+    return n
+
+
+def _c_state_set_bytes(
+    host_ctx: Int, data_ptr: Pointer[UInt8, ImmutAnyOrigin], data_len: Int
+) abi("C") -> None:
+    if host_ctx == 0:
+        return
+    var buf = List[UInt8](capacity=max(0, data_len))
+    if Int(data_ptr) != 0 and data_len > 0:
+        for i in range(data_len):
+            buf.append(data_ptr[unsafe_offset=i])
+    _ctx_ptr(host_ctx)[unsafe_offset=0].stage._state().state_blob = buf^
+
+
 def _build_bridge(host_ctx_addr: Int) -> SketchHostBridge:
     return SketchHostBridge(
         magic=SKETCH_HOST_API_MAGIC,
         version=SKETCH_HOST_API_VERSION,
         struct_size=UInt64(size_of[SketchHostBridge]()),
+        abi_layout_hash=compute_sketch_abi_layout_hash(),
         host_ctx_addr=host_ctx_addr,
         begin_stage=_c_begin_stage,
         finish_run=_c_finish_run,
+        step_frame=_c_step_frame,
         capture_shot=_c_capture_shot,
         set_mood=_c_set_mood,
         get_mood=_c_get_mood,
@@ -1208,6 +1299,7 @@ def _build_bridge(host_ctx_addr: Int) -> SketchHostBridge:
         add=_c_add,
         update_geometry=_c_update_geometry,
         scatter=_c_scatter,
+        scatter_read_handles=_c_scatter_read_handles,
         instances=_c_instances,
         set_pos=_c_set_pos,
         set_rot=_c_set_rot,
@@ -1263,8 +1355,13 @@ def _build_bridge(host_ctx_addr: Int) -> SketchHostBridge:
         tweak_fired=_c_tweak_fired,
         tweak_press=_c_tweak_press,
         tweak_set=_c_tweak_set,
+        tweak_changed=_c_tweak_changed,
         tweak_load=_c_tweak_load,
         tweak_save=_c_tweak_save,
+        state_get_i64=_c_state_get_i64,
+        state_set_i64=_c_state_set_i64,
+        state_get_bytes=_c_state_get_bytes,
+        state_set_bytes=_c_state_set_bytes,
         stroke=_c_stroke,
         paint=_c_paint,
         camera_feed=_c_camera_feed,
@@ -1457,6 +1554,9 @@ struct SketchHostContext(Movable):
     var base_bindless_min: Int
     var overridden_tweaks: Dict[String, Bool]
     var frame_values_before_load: Dict[String, Float32]
+    var state_i64_before_load: Dict[String, Int64]
+    var state_blob_before_load: List[UInt8]
+    var pending_scatter_handles: List[Int]
     var initialized_guest_in_load: Bool
     var _guest_step_status: Int32
     var last_tweak_revision: Int
@@ -1512,6 +1612,9 @@ struct SketchHostContext(Movable):
 
         self.overridden_tweaks = Dict[String, Bool]()
         self.frame_values_before_load = Dict[String, Float32]()
+        self.state_i64_before_load = Dict[String, Int64]()
+        self.state_blob_before_load = List[UInt8]()
+        self.pending_scatter_handles = List[Int]()
         self.initialized_guest_in_load = False
         self._guest_step_status = 0
         self.last_tweak_revision = 0
@@ -1555,6 +1658,7 @@ struct SketchHostContext(Movable):
                 self.overridden_tweaks[t.name] = True
 
     def _reset_scene_and_renderer(mut self):
+        self.pending_scatter_handles.clear()
         self.stage.use_sky_background()
         self.stage.set_camera_controls(True)
         var st_opt = self.stage.app.resources.get_ptr_mut[StageStateResource]()
@@ -1659,6 +1763,8 @@ struct SketchHostContext(Movable):
         var previous_declaration = StageCamera(self.authored_eye, self.authored_target, self.authored_fov)
         var previous_projection = self.authored_projection
         self.frame_values_before_load = self.stage._state().objects.frame_values.copy()
+        self.state_i64_before_load = self.stage._state().state_i64.copy()
+        self.state_blob_before_load = self.stage._state().state_blob.copy()
         self.initialized_guest_in_load = False
         var ok = self.hot_reload.load_or_reload(so_path, self.stage.app.world, self.stage.app.resources)
         if not ok:
@@ -1668,9 +1774,13 @@ struct SketchHostContext(Movable):
             self.authored_fov = previous_declaration.fov_deg
             self.authored_projection = previous_projection
             self.stage._state().objects.frame_values = self.frame_values_before_load.copy()
+            self.stage._state().state_i64 = self.state_i64_before_load.copy()
+            self.stage._state().state_blob = self.state_blob_before_load.copy()
         if (preserve_playback or not ok) and self.initialized_guest_in_load and self.hot_reload.is_loaded():
             self._restore_playback(clocks)
         self.frame_values_before_load.clear()
+        self.state_i64_before_load.clear()
+        self.state_blob_before_load.clear()
         self.initialized_guest_in_load = False
         self.in_reload = False
         self.building_scene = False

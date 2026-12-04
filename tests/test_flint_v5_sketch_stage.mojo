@@ -1243,6 +1243,83 @@ def test_tier5_stage_scatter_hierarchy_and_step_dt_regressions() raises:
     st_dt.app.shutdown()
 
 
+def _ergonomics_frame_cb(mut stage: Stage3D, _dt: Float32):
+    var n = stage.state_get_i64("frame.counter", Int64(0)) + Int64(1)
+    stage.state_set_i64("frame.counter", n)
+    var p = stage.state_get_vec3("mover.pos", Vec3(0.0, 0.0, 0.0))
+    stage.state_set_vec3("mover.pos", Vec3(p.x + Float32(1.0), p.y + Float32(2.0), p.z + Float32(3.0)))
+
+
+def test_wave2c_tweak_ergonomics_and_typed_user_state() raises:
+    var stage = Stage3D("Wave 2C Ergonomics", width=64, height=64, headless=True)
+
+    # 1. tweak_changed, tweak_color, tweak_vec3
+    _ = stage.tweak_number("sun.azimuth", Float32(38.0), Float32(0.0), Float32(360.0), Float32(1.0))
+    _ = stage.tweak_color("mat.tint", Vec3(0.25, 0.50, 0.75))
+    _ = stage.tweak_vec3("rig.offset", Vec3(1.0, -2.0, 3.0), Float32(-10.0), Float32(10.0), Float32(0.1))
+
+    assert_false(stage.tweak_changed("sun.azimuth"), "newly registered tweak must not be dirty")
+    assert_false(stage.tweak_changed("mat.tint"), "newly registered color tweak must not be dirty")
+    assert_false(stage.tweak_changed("rig.offset"), "newly registered vec3 tweak must not be dirty")
+
+    var c0 = stage.tweak_get_color("mat.tint")
+    assert_true(abs(c0.x - Float32(0.25)) < Float32(0.02))
+    assert_true(abs(c0.y - Float32(0.50)) < Float32(0.02))
+    assert_true(abs(c0.z - Float32(0.75)) < Float32(0.02))
+
+    var v0 = stage.tweak_get_vec3("rig.offset")
+    assert_true(abs(v0.x - Float32(1.0)) < Float32(0.05))
+    assert_true(abs(v0.y - Float32(-2.0)) < Float32(0.05))
+    assert_true(abs(v0.z - Float32(3.0)) < Float32(0.05))
+
+    assert_true(stage.tweak_set("sun.azimuth", Float32(120.0)))
+    assert_true(stage.tweak_changed("sun.azimuth"), "changed() must fire once after value change")
+    assert_false(stage.tweak_changed("sun.azimuth"), "changed() must reset after being read")
+
+    assert_true(stage.tweak_set_color("mat.tint", Vec3(0.90, 0.20, 0.10)))
+    assert_true(stage.tweak_changed("mat.tint"), "changed() must detect color channel updates")
+    assert_false(stage.tweak_changed("mat.tint"))
+    var c1 = stage.tweak_get_color("mat.tint")
+    assert_true(abs(c1.x - Float32(0.90)) < Float32(0.02))
+    assert_true(abs(c1.y - Float32(0.20)) < Float32(0.02))
+    assert_true(abs(c1.z - Float32(0.10)) < Float32(0.02))
+
+    assert_true(stage.tweak_set_vec3("rig.offset", Vec3(-4.0, 5.0, -6.0)))
+    assert_true(stage.tweak_changed("rig.offset"), "changed() must detect vec3 axis updates")
+    assert_false(stage.tweak_changed("rig.offset"))
+    var v1 = stage.tweak_get_vec3("rig.offset")
+    assert_true(abs(v1.x - Float32(-4.0)) < Float32(0.05))
+    assert_true(abs(v1.y - Float32(5.0)) < Float32(0.05))
+    assert_true(abs(v1.z - Float32(-6.0)) < Float32(0.05))
+
+    # 2. Typed user state: i64 (exact >2^53), vec3, and raw POD bytes across on_frame steps
+    var big_id = Int64(0x123456789ABCDEF0)
+    stage.state_set_i64("seed.big", big_id)
+    assert_equal(stage.state_get_i64("seed.big", Int64(0)), big_id)
+    assert_equal(stage.state_get_i64("missing.key", Int64(-42)), Int64(-42))
+
+    var blob = List[UInt8]()
+    blob.append(UInt8(0xDE))
+    blob.append(UInt8(0xAD))
+    blob.append(UInt8(0xBE))
+    blob.append(UInt8(0xEF))
+    stage.set_state_bytes(blob)
+    var got_blob = stage.get_state_bytes()
+    assert_equal(len(got_blob), 4)
+    assert_equal(Int(got_blob[0]), 0xDE)
+    assert_equal(Int(got_blob[3]), 0xEF)
+
+    stage.on_frame(_ergonomics_frame_cb)
+    assert_true(stage.step(Float32(1.0 / 60.0)))
+    assert_true(stage.step(Float32(1.0 / 60.0)))
+    assert_equal(stage.state_get_i64("frame.counter", Int64(0)), Int64(2))
+    var pos = stage.state_get_vec3("mover.pos")
+    assert_true(abs(pos.x - Float32(2.0)) < Float32(1e-4))
+    assert_true(abs(pos.y - Float32(4.0)) < Float32(1e-4))
+    assert_true(abs(pos.z - Float32(6.0)) < Float32(1e-4))
+    stage.app.shutdown()
+
+
 def main() raises:
     test_stage_material_and_color_space()
     test_stage_move_safety_and_hierarchy_frame_all()
@@ -1259,4 +1336,5 @@ def main() raises:
     test_stage_mesh_signature_nan_guards_and_bindless_eviction_retry()
     test_stage_transforms_particles_and_extreme_frame_all_guards()
     test_tier5_stage_scatter_hierarchy_and_step_dt_regressions()
+    test_wave2c_tweak_ergonomics_and_typed_user_state()
     print("[PASS] test_flint_v5_sketch_stage")

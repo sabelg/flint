@@ -14,7 +14,6 @@ from std.atomic import Atomic
 from std.collections import Dict, List
 from std.ffi import external_call, _Global
 from std.math import abs, isfinite, max, min, sqrt, tan
-from std.sys import argv
 from flint.sketch.stage_props import StagePropStore
 from flint.app import (
     AppConfig,
@@ -27,7 +26,6 @@ from flint.app import (
 )
 from flint.app.game_runtime import GamePresentPlugin, GamePresentStateResource
 from flint.app.window_plugin import WindowPlugin, WindowStateResource
-from flint.assets.image import write_png
 from flint.assets.jpeg import decode_image_auto
 from flint.platform.os import read_bytes, file_size
 from flint.assets.server import AssetServer
@@ -54,13 +52,11 @@ from flint.ecs.world import (
 from flint.input.plugin import InputPlugin, InputStateResource
 from flint.physics.world import PhysicsWorld
 from flint.procedural.textures import TexCanvas
-from flint.platform.kms import on_virtual_console
-from flint.platform.os import env_flag, env_value, get_time, make_dirs, parent_directory
+from flint.platform.os import env_value, get_time
 from flint.render.aaa_renderer import aaa_camera_basis
 from flint.render.aaa_gpu_particles import AaaParticleEmitter
-from flint.render.aaa_ibl import BakedIblEnvironment, SkyDomeParams, bake_bc6h_ibl_cubemap_and_sh9, bake_hdr_image_ibl_cubemap_and_sh9
+from flint.render.aaa_ibl import BakedIblEnvironment, bake_hdr_image_ibl_cubemap_and_sh9
 from flint.render.aaa_post_tsr import AAA_DISPLAY_AGX_REC709, srgb_u8_to_linear
-from flint.render.aaa_sky_atmosphere import BrunetonAtmosphereParams
 from flint.render.plugin import (
     CameraComponent,
     EnvironmentComponent,
@@ -73,7 +69,6 @@ from flint.render.plugin import (
 from flint.render.render_world import (
     RENDER_TIER_0_HEADLESS_SIMD,
     RENDER_TIER_2_AAA_VISBUFFER_RT,
-    RenderCameraPacket,
     RenderWorld,
     ScalableRenderer,
 )
@@ -101,6 +96,29 @@ from flint.sketch.geometry import line_geometry, point_geometry
 from flint.render.instance_batch import InstanceBatch, valid_instances
 from flint.sketch._strokes import StrokePath, StrokeView, stroke_geometry
 from flint.sketch._scatter_sampler import ScatterPlacement, sample_surface_scatter
+from flint.sketch.stage_camera import (
+    StageMeshBound,
+    clamp_f32_from_f64,
+    compose_world_transform_f64,
+    compute_world_matrix,
+    frame_all_camera,
+    global_transform_is_safe,
+    handle_camera_navigation,
+    set_camera_pose,
+    sync_camera_to_world_and_render,
+)
+from flint.sketch.stage_capture import (
+    detect_cli_and_headless,
+    execute_capture_subframes,
+    resolve_capture_step_time,
+    sync_stage_time_to_renderer,
+)
+from flint.sketch.stage_moods import (
+    apply_env_and_sun,
+    apply_mood_preset,
+    apply_sun_angles,
+    apply_sun_direction_only,
+)
 
 comptime _DEG_TO_RAD: Float32 = 0.017453292519943295
 comptime _RAD_TO_DEG: Float32 = 57.29577951308232
@@ -352,11 +370,7 @@ def _mesh_local_aabb(mesh: NativeMesh) -> Tuple[Vec3, Vec3]:
     return (Vec3(min_x, min_y, min_z), Vec3(max_x, max_y, max_z))
 
 
-@fieldwise_init
-struct _StageMeshBound(Copyable, Movable):
-    var entity: Entity
-    var local_min: Vec3
-    var local_max: Vec3
+comptime _StageMeshBound = StageMeshBound
 
 
 @fieldwise_init
@@ -412,6 +426,8 @@ struct StageStateResource(Resource, Movable):
     var effective_headless: Bool
     var shot_out_path: String
     var shot_written: Bool
+    var state_i64: Dict[String, Int64]
+    var state_blob: List[UInt8]
 
     def __init__(
         out self,
@@ -469,174 +485,8 @@ struct StageStateResource(Resource, Movable):
         self.effective_headless = effective_headless
         self.shot_out_path = shot_out_path
         self.shot_written = False
-
-
-@always_inline
-def _clamp_f32_from_f64(v: Float64, lo: Float64, hi: Float64, fallback: Float32 = 0.0) -> Float32:
-    if not isfinite(v):
-        return fallback
-    return Float32(max(lo, min(hi, v)))
-
-
-@always_inline
-def _global_transform_is_safe(gt: GlobalTransform) -> Bool:
-    for i in range(16):
-        if not isfinite(gt.matrix.values[i]):
-            return False
-    for col in range(3):
-        var cb = col * 4
-        if (
-            abs(gt.matrix.values[cb + 0]) > Float32(1.0e6)
-            or abs(gt.matrix.values[cb + 1]) > Float32(1.0e6)
-            or abs(gt.matrix.values[cb + 2]) > Float32(1.0e6)
-        ):
-            return False
-    if not (_is_finite_v3(gt.translation) and _is_finite_quat(gt.rotation) and _is_finite_v3(gt.scale)):
-        return False
-    if (
-        abs(gt.scale.x) > Float32(1.0e6)
-        or abs(gt.scale.y) > Float32(1.0e6)
-        or abs(gt.scale.z) > Float32(1.0e6)
-    ):
-        return False
-    return True
-
-
-def _compose_world_transform_f64(world: World, entity: Entity) -> GlobalTransform:
-    var chain = List[Entity]()
-    var cur = entity
-    var limit = max(1, world.entity_count() + 1)
-    var steps = 0
-    while not cur.is_null() and steps < limit:
-        chain.append(cur)
-        var p_opt = world.get_ptr[Parent](cur)
-        if not p_opt:
-            break
-        cur = p_opt.value()[unsafe_offset=0].entity
-        steps += 1
-
-    var acc = List[Float64](length=16, fill=0.0)
-    acc[0] = 1.0
-    acc[5] = 1.0
-    acc[10] = 1.0
-    acc[15] = 1.0
-    var world_rot = Quat.identity()
-    var wsx = 1.0
-    var wsy = 1.0
-    var wsz = 1.0
-
-    for i in range(len(chain) - 1, -1, -1):
-        var lt_opt = world.get_ptr[LocalTransform](chain[i])
-        if not lt_opt:
-            continue
-        ref lt = lt_opt.value()[unsafe_offset=0]
-        var tx = Float64(lt.translation.x) if isfinite(lt.translation.x) else 0.0
-        var ty = Float64(lt.translation.y) if isfinite(lt.translation.y) else 0.0
-        var tz = Float64(lt.translation.z) if isfinite(lt.translation.z) else 0.0
-        var sx = max(-1.0e6, min(1.0e6, Float64(lt.scale.x))) if isfinite(lt.scale.x) else 1.0
-        var sy = max(-1.0e6, min(1.0e6, Float64(lt.scale.y))) if isfinite(lt.scale.y) else 1.0
-        var sz = max(-1.0e6, min(1.0e6, Float64(lt.scale.z))) if isfinite(lt.scale.z) else 1.0
-
-        var rq = lt.rotation.normalized() if _is_finite_quat(lt.rotation) else Quat.identity()
-        var qx = Float64(rq.x)
-        var qy = Float64(rq.y)
-        var qz = Float64(rq.z)
-        var qw = Float64(rq.w)
-        var qn2 = qx * qx + qy * qy + qz * qz + qw * qw
-        if not isfinite(qn2) or qn2 <= 1.0e-12:
-            qx = 0.0
-            qy = 0.0
-            qz = 0.0
-            qw = 1.0
-            rq = Quat.identity()
-        else:
-            var inv_qn = 1.0 / sqrt(qn2)
-            qx *= inv_qn
-            qy *= inv_qn
-            qz *= inv_qn
-            qw *= inv_qn
-        world_rot = (world_rot * rq).normalized()
-        if not _is_finite_quat(world_rot):
-            world_rot = Quat.identity()
-        wsx *= sx
-        wsy *= sy
-        wsz *= sz
-
-        var xx = qx * qx
-        var yy = qy * qy
-        var zz = qz * qz
-        var xy = qx * qy
-        var xz = qx * qz
-        var yz = qy * qz
-        var wx = qw * qx
-        var wy = qw * qy
-        var wz = qw * qz
-
-        var loc = List[Float64](length=16, fill=0.0)
-        loc[0] = (1.0 - 2.0 * (yy + zz)) * sx
-        loc[1] = (2.0 * (xy + wz)) * sx
-        loc[2] = (2.0 * (xz - wy)) * sx
-        loc[4] = (2.0 * (xy - wz)) * sy
-        loc[5] = (1.0 - 2.0 * (xx + zz)) * sy
-        loc[6] = (2.0 * (yz + wx)) * sy
-        loc[8] = (2.0 * (xz + wy)) * sz
-        loc[9] = (2.0 * (yz - wx)) * sz
-        loc[10] = (1.0 - 2.0 * (xx + yy)) * sz
-        loc[12] = tx
-        loc[13] = ty
-        loc[14] = tz
-        loc[15] = 1.0
-
-        var nxt = List[Float64](length=16, fill=0.0)
-        for col in range(4):
-            var cb = col * 4
-            for row in range(4):
-                nxt[cb + row] = (
-                    acc[0 + row] * loc[cb + 0]
-                    + acc[4 + row] * loc[cb + 1]
-                    + acc[8 + row] * loc[cb + 2]
-                    + acc[12 + row] * loc[cb + 3]
-                )
-        acc = nxt^
-
-    for col in range(3):
-        var cb = col * 4
-        var c0 = acc[cb + 0]
-        var c1 = acc[cb + 1]
-        var c2 = acc[cb + 2]
-        var clen = sqrt(c0 * c0 + c1 * c1 + c2 * c2)
-        if not isfinite(clen):
-            acc[cb + 0] = 1.0 if col == 0 else 0.0
-            acc[cb + 1] = 1.0 if col == 1 else 0.0
-            acc[cb + 2] = 1.0 if col == 2 else 0.0
-        elif clen > 1.0e6:
-            var s = 1.0e6 / clen
-            acc[cb + 0] = c0 * s
-            acc[cb + 1] = c1 * s
-            acc[cb + 2] = c2 * s
-
-    var out_m = Mat4()
-    for col in range(3):
-        var cb = col * 4
-        out_m.values[cb + 0] = _clamp_f32_from_f64(acc[cb + 0], -1.0e6, 1.0e6)
-        out_m.values[cb + 1] = _clamp_f32_from_f64(acc[cb + 1], -1.0e6, 1.0e6)
-        out_m.values[cb + 2] = _clamp_f32_from_f64(acc[cb + 2], -1.0e6, 1.0e6)
-        out_m.values[cb + 3] = Float32(0.0)
-
-    var wpx = _clamp_f32_from_f64(acc[12], -3.4e38, 3.4e38)
-    var wpy = _clamp_f32_from_f64(acc[13], -3.4e38, 3.4e38)
-    var wpz = _clamp_f32_from_f64(acc[14], -3.4e38, 3.4e38)
-    out_m.values[12] = wpx
-    out_m.values[13] = wpy
-    out_m.values[14] = wpz
-    out_m.values[15] = Float32(1.0)
-
-    var w_scale = Vec3(
-        _clamp_f32_from_f64(wsx, -1.0e6, 1.0e6, Float32(1.0)),
-        _clamp_f32_from_f64(wsy, -1.0e6, 1.0e6, Float32(1.0)),
-        _clamp_f32_from_f64(wsz, -1.0e6, 1.0e6, Float32(1.0)),
-    )
-    return GlobalTransform(out_m^, Vec3(wpx, wpy, wpz), world_rot, w_scale)
+        self.state_i64 = Dict[String, Int64]()
+        self.state_blob = List[UInt8]()
 
 
 def _sys_stage_sanitize_transforms(
@@ -655,13 +505,13 @@ def _sys_stage_sanitize_transforms(
         if not gt_opt:
             continue
         ref gt = gt_opt.value()[unsafe_offset=0]
-        if _global_transform_is_safe(gt):
+        if global_transform_is_safe(gt):
             continue
-        gt = _compose_world_transform_f64(world, e)
+        gt = compose_world_transform_f64(world, e)
 
 
 def _compute_world_matrix(world: World, entity: Entity) -> Mat4:
-    return _compose_world_transform_f64(world, entity).matrix.copy()
+    return compute_world_matrix(world, entity)
 
 
 def _sync_camera_to_world_and_render(
@@ -669,51 +519,16 @@ def _sync_camera_to_world_and_render(
     mut world: World,
     mut rstate: RenderPluginStateResource,
 ):
-    var eye = _finite_v3(state.cam_rig.world_pos, Vec3(0.0, 2.0, 5.0))
-    state.cam_rig.world_pos = eye
-    var fwd = _safe_dir_v3(state.cam_rig.forward(), Vec3(0.0, 0.0, 1.0))
-    var up = _safe_dir_v3(state.cam_rig.up(), Vec3(0.0, 1.0, 0.0))
-    var raw_arm = _finite_f32(state.cam_rig.spring_arm.current_length.value, Float32(8.0))
-    var eff_arm = max(Float32(0.35), min(Float32(800.0), raw_arm))
-    var target = eye + fwd * eff_arm
-    if not _is_finite_v3(target):
-        target = _finite_v3(state.cam_target, Vec3(0.0, 0.5, 0.0))
-    if not _is_finite_v3(target):
-        target = eye
-    var safe_rot = state.cam_rig.world_rot if _is_finite_quat(state.cam_rig.world_rot) else Quat.identity()
-    state.cam_rig.world_rot = safe_rot
-    var safe_fov = max(Float32(15.0), min(Float32(120.0), _finite_f32(state.cam_rig.fov_deg, Float32(55.0))))
-
-    if not state.camera_entity.is_null() and world.is_alive(state.camera_entity):
-        var lt_opt = world.get_ptr_mut[LocalTransform](state.camera_entity)
-        if lt_opt:
-            lt_opt.value()[unsafe_offset=0].translation = eye
-            lt_opt.value()[unsafe_offset=0].rotation = safe_rot
-        var gt_opt = world.get_ptr_mut[GlobalTransform](state.camera_entity)
-        if gt_opt:
-            gt_opt.value()[unsafe_offset=0] = GlobalTransform.from_local(
-                LocalTransform(eye, safe_rot, Vec3(1.0, 1.0, 1.0))
-            )
-        var cam_opt = world.get_ptr_mut[CameraComponent](state.camera_entity)
-        if cam_opt:
-            ref cc = cam_opt.value()[unsafe_offset=0]
-            cc.fov_y_deg = safe_fov
-            cc.near_z = state.cam_near_z
-            cc.far_z = state.cam_far_z
-            cc.exposure = state.cam_exposure
-            cc.look_target_offset = Vec3(0.0, 0.0, 1.0)
-
-    rstate.editor_camera_override = True
-    rstate.has_editor_camera = True
-    rstate.editor_camera = RenderCameraPacket(
-        eye,
-        target,
-        up,
-        safe_fov,
+    sync_camera_to_world_and_render(
+        state.cam_rig,
+        state.cam_target,
         state.cam_near_z,
         state.cam_far_z,
-        state.cam_exposure,
         state.ortho_height,
+        state.cam_exposure,
+        state.camera_entity,
+        world,
+        rstate,
     )
 
 
@@ -725,115 +540,23 @@ def _frame_all_state(
     view_h: Int,
     padding: Float32 = 1.15,
 ):
-    state.camera_explicitly_set = True
-    var has_any = False
-    var lo_x = 0.0
-    var lo_y = 0.0
-    var lo_z = 0.0
-    var hi_x = 0.0
-    var hi_y = 0.0
-    var hi_z = 0.0
-    for i in range(len(state.mesh_bounds)):
-        ref mb = state.mesh_bounds[i]
-        if not world.is_alive(mb.entity):
-            continue
-        var m = _compute_world_matrix(world, mb.entity)
-        var bmin = mb.local_min
-        var bmax = mb.local_max
-        var key = mb.entity.to_bits()
-        if key in rstate.instance_batches:
-            try:
-                var bounds = rstate.instance_batches[key].bounds(bmin, bmax)
-                bmin = bounds[0]
-                bmax = bounds[1]
-            except:
-                continue
-        for cx in range(2):
-            var x = Float64(bmin.x if cx == 0 else bmax.x)
-            for cy in range(2):
-                var y = Float64(bmin.y if cy == 0 else bmax.y)
-                for cz in range(2):
-                    var z = Float64(bmin.z if cz == 0 else bmax.z)
-                    var wx = Float64(m.at(0, 0)) * x + Float64(m.at(0, 1)) * y + Float64(m.at(0, 2)) * z + Float64(m.at(0, 3))
-                    var wy = Float64(m.at(1, 0)) * x + Float64(m.at(1, 1)) * y + Float64(m.at(1, 2)) * z + Float64(m.at(1, 3))
-                    var wz = Float64(m.at(2, 0)) * x + Float64(m.at(2, 1)) * y + Float64(m.at(2, 2)) * z + Float64(m.at(2, 3))
-                    if not (isfinite(wx) and isfinite(wy) and isfinite(wz)):
-                        continue
-                    if not has_any:
-                        lo_x = wx
-                        lo_y = wy
-                        lo_z = wz
-                        hi_x = wx
-                        hi_y = wy
-                        hi_z = wz
-                        has_any = True
-                    else:
-                        if wx < lo_x:
-                            lo_x = wx
-                        elif wx > hi_x:
-                            hi_x = wx
-                        if wy < lo_y:
-                            lo_y = wy
-                        elif wy > hi_y:
-                            hi_y = wy
-                        if wz < lo_z:
-                            lo_z = wz
-                        elif wz > hi_z:
-                            hi_z = wz
-
-    var center = Vec3(0.0, 0.5, 0.0)
-    var arm = Float32(8.0)
-    if has_any:
-        var cx_64 = max(-3.4e38, min(3.4e38, lo_x * 0.5 + hi_x * 0.5))
-        var cy_64 = max(-3.4e38, min(3.4e38, lo_y * 0.5 + hi_y * 0.5))
-        var cz_64 = max(-3.4e38, min(3.4e38, lo_z * 0.5 + hi_z * 0.5))
-        var raw_center = Vec3(Float32(cx_64), Float32(cy_64), Float32(cz_64))
-        center = _finite_v3(raw_center, Vec3(0.0, 0.5, 0.0))
-        var hx_64 = max(0.0, hi_x * 0.5 - lo_x * 0.5)
-        var hy_64 = max(0.0, hi_y * 0.5 - lo_y * 0.5)
-        var hz_64 = max(0.0, hi_z * 0.5 - lo_z * 0.5)
-        state.cam_rig.update(state.dummy_phys, center, Float32(0.0))
-        var cam_fwd = _safe_dir_v3(state.cam_rig.forward(), Vec3(0.0, 0.0, 1.0))
-        var cam_up = _safe_dir_v3(state.cam_rig.up(), Vec3(0.0, 1.0, 0.0))
-        var cam_right = _safe_dir_v3(cam_fwd.cross(cam_up), Vec3(1.0, 0.0, 0.0))
-        var ext_x = (
-            abs(Float64(cam_right.x)) * hx_64
-            + abs(Float64(cam_right.y)) * hy_64
-            + abs(Float64(cam_right.z)) * hz_64
-        )
-        var ext_y = (
-            abs(Float64(cam_up.x)) * hx_64
-            + abs(Float64(cam_up.y)) * hy_64
-            + abs(Float64(cam_up.z)) * hz_64
-        )
-        var ext_z = (
-            abs(Float64(cam_fwd.x)) * hx_64
-            + abs(Float64(cam_fwd.y)) * hy_64
-            + abs(Float64(cam_fwd.z)) * hz_64
-        )
-        var safe_pad = Float64(max(Float32(0.5), padding) if isfinite(padding) else Float32(1.15))
-        var aspect = Float64(max(1, view_w)) / Float64(max(1, view_h))
-        var tan_y = Float64(max(Float32(0.05), tan(state.cam_rig.fov_deg * Float32(0.5) * _DEG_TO_RAD)))
-        var tan_x = max(0.05, tan_y * aspect)
-        if state.ortho_height > 0:
-            state.ortho_height = Float32(max(0.001, min(1e7, 2 * max(ext_y, ext_x / aspect) * safe_pad)))
-        var fit_dist = max(ext_y / tan_y, ext_x / tan_x)
-        var arm_64 = max(0.8, min(800.0, fit_dist * safe_pad + ext_z))
-        arm = Float32(arm_64) if isfinite(arm_64) else Float32(800.0)
-
-    state.cam_target = center
-    state.cam_rig.pivot_spring.value = center
-    state.cam_rig.pivot_spring.velocity = Vec3()
-    state.cam_rig.pivot_initialized = True
-    state.cam_rig.spring_arm.target_length = arm
-    state.cam_rig.spring_arm.current_length.value = arm
-    state.cam_rig.spring_arm.current_length.velocity = Float32(0.0)
-    state.cam_rig.update(state.dummy_phys, center, Float32(0.0))
-    if not _is_finite_v3(state.cam_rig.world_pos):
-        var fb_fwd = _safe_dir_v3(state.cam_rig.forward(), Vec3(0.0, 0.0, 1.0))
-        var fb_eye = center - fb_fwd * arm
-        state.cam_rig.world_pos = _finite_v3(fb_eye, Vec3(0.0, 2.0, 5.0))
-    _sync_camera_to_world_and_render(state, world, rstate)
+    frame_all_camera(
+        state.cam_rig,
+        state.dummy_phys,
+        state.cam_target,
+        state.ortho_height,
+        state.camera_explicitly_set,
+        state.cam_near_z,
+        state.cam_far_z,
+        state.cam_exposure,
+        state.camera_entity,
+        state.mesh_bounds,
+        world,
+        rstate,
+        view_w,
+        view_h,
+        padding=padding,
+    )
 
 
 def _build_particle_emitter(
@@ -1093,98 +816,24 @@ def _sys_stage_update(
             safe_frame_dt = Float32(1.0)
 
         if not panel_used and state.camera_controls:
-            if input.key_pressed(70):  # F -> frame_all()
-                _frame_all_state(state, world, rstate, renderer.width, renderer.height)
-
-            var shift_down = input.key_down(340) or input.key_down(344)
-            var ctrl_down = input.key_down(341) or input.key_down(345)
-            var alt_down = input.key_down(342) or input.key_down(346)
-
-            var dyaw = Float32(0.0)
-            var dpitch = Float32(0.0)
-            var nav_dt = safe_frame_dt if safe_frame_dt > Float32(0.0) else Float32(1.0 / 60.0)
-
-            # Arrow keys orbit
-            if input.key_down(262):
-                dyaw += Float32(80.0) * nav_dt
-            if input.key_down(263):
-                dyaw -= Float32(80.0) * nav_dt
-            if input.key_down(265):
-                dpitch += Float32(65.0) * nav_dt
-            if input.key_down(264):
-                dpitch -= Float32(65.0) * nav_dt
-
-            var dx = input.mouse_delta_x()
-            var dy = input.mouse_delta_y()
-            var arm = max(Float32(0.35), state.cam_rig.spring_arm.target_length)
-
-            # Pan: MMB or Shift+LMB
-            var panning = input.mouse_down(2) or (shift_down and input.mouse_down(0))
-            if panning:
-                var cam_fwd = state.cam_rig.forward()
-                var cam_up = state.cam_rig.up()
-                var cam_right = cam_fwd.cross(cam_up).normalized()
-                var k_pan = arm * Float32(2.0) * tan(state.cam_rig.fov_deg * Float32(0.5) * _DEG_TO_RAD) / Float32(max(1, renderer.height))
-                if state.ortho_height > 0:
-                    k_pan = state.ortho_height / Float32(max(1, renderer.height))
-                var pan = (cam_right * (-dx) + cam_up * dy) * k_pan
-                if isfinite(pan.x) and isfinite(pan.y) and isfinite(pan.z):
-                    state.cam_target = state.cam_target + pan
-                    state.cam_rig.pivot_spring.value = state.cam_target
-                    state.cam_rig.pivot_spring.velocity = Vec3()
-            elif input.mouse_down(0):
-                # Orbit: LMB or Alt+LMB
-                dyaw += dx * Float32(0.28)
-                dpitch += dy * Float32(0.28)
-
-            # Dolly: Mouse wheel or Alt+RMB
-            var wheel = input.mouse_wheel()
-            var dolly = Float32(1.0)
-            if wheel != Float32(0.0) and isfinite(wheel):
-                var cw = max(Float32(-10.0), min(Float32(10.0), wheel))
-                dolly = Float32(0.88) ** cw
-            if alt_down and input.mouse_down(1):
-                dolly *= max(Float32(0.5), min(Float32(2.0), Float32(1.0) + dy * Float32(0.01)))
-            if dolly != Float32(1.0) and state.ortho_height > 0:
-                state.ortho_height = max(Float32(0.001), min(Float32(1e7), state.ortho_height * dolly))
-            elif dolly != Float32(1.0):
-                var new_arm = max(Float32(0.35), min(Float32(800.0), arm * dolly))
-                state.cam_rig.spring_arm.target_length = new_arm
-                state.cam_rig.spring_arm.current_length.value = new_arm
-
-            # WASD / QE target pan
-            if not ctrl_down:
-                var move_f = Float32(0.0)
-                var move_r = Float32(0.0)
-                var move_u = Float32(0.0)
-                if input.key_down(87):
-                    move_f += Float32(1.0)
-                if input.key_down(83):
-                    move_f -= Float32(1.0)
-                if input.key_down(68):
-                    move_r += Float32(1.0)
-                if input.key_down(65):
-                    move_r -= Float32(1.0)
-                if input.key_down(69):
-                    move_u += Float32(1.0)
-                if input.key_down(81):
-                    move_u -= Float32(1.0)
-                if move_f != Float32(0.0) or move_r != Float32(0.0) or move_u != Float32(0.0):
-                    var f_xz = state.cam_rig.forward()
-                    f_xz = Vec3(f_xz.x, Float32(0.0), f_xz.z)
-                    if f_xz.length_squared() > Float32(1e-6):
-                        f_xz = f_xz.normalized()
-                    else:
-                        f_xz = Vec3(0.0, 0.0, -1.0)
-                    var r_xz = f_xz.cross(Vec3(0.0, 1.0, 0.0)).normalized()
-                    var speed = max(Float32(2.0), arm * Float32(0.85))
-                    var delta_p = (f_xz * move_f + r_xz * move_r + Vec3(0.0, 1.0, 0.0) * move_u) * (speed * nav_dt)
-                    state.cam_target = state.cam_target + delta_p
-                    state.cam_rig.pivot_spring.value = state.cam_target
-                    state.cam_rig.pivot_spring.velocity = Vec3()
-
-            if dyaw != Float32(0.0) or dpitch != Float32(0.0):
-                state.cam_rig.rotate_orbit(dyaw, dpitch)
+            handle_camera_navigation(
+                input,
+                state.cam_rig,
+                state.dummy_phys,
+                state.cam_target,
+                state.ortho_height,
+                state.camera_explicitly_set,
+                state.cam_near_z,
+                state.cam_far_z,
+                state.cam_exposure,
+                state.camera_entity,
+                state.mesh_bounds,
+                world,
+                rstate,
+                renderer.width,
+                renderer.height,
+                safe_frame_dt,
+            )
 
     var safe_dt = frame_dt if (isfinite(frame_dt) and frame_dt > Float32(0.0)) else Float32(0.0)
     if safe_dt > Float32(1.0):
@@ -1236,40 +885,7 @@ def _sys_stage_update(
 def _detect_cli_and_headless(
     headless_arg: Bool,
 ) -> Tuple[Bool, Bool, Bool, String]:
-    var shots_mode = False
-    var headless_smoke = False
-    var out_path = String("")
-    var args = argv()
-    var i = 1
-    while i < len(args):
-        var a = String(args[i])
-        if a == "--shots":
-            shots_mode = True
-        elif a == "--headless-smoke":
-            headless_smoke = True
-        elif a == "--out" and i + 1 < len(args):
-            out_path = String(args[i + 1])
-            i += 1
-        elif a.startswith("--out="):
-            out_path = String(a[byte=6:])
-        i += 1
-    if out_path.byte_length() == 0:
-        out_path = (
-            "/tmp/flint_sketch_smoke.png"
-            if (headless_smoke and not shots_mode)
-            else "build/shots/flint_sketch.png"
-        )
-    var no_display = (
-        env_flag("FLINT_HEADLESS")
-        or (
-            env_value("FLINT_BACKEND").byte_length() == 0
-            and env_value("WAYLAND_DISPLAY").byte_length() == 0
-            and env_value("DISPLAY").byte_length() == 0
-            and not on_virtual_console()
-        )
-    )
-    var effective_headless = headless_arg or shots_mode or headless_smoke or no_display
-    return (shots_mode, headless_smoke, effective_headless, out_path^)
+    return detect_cli_and_headless(headless_arg)
 
 
 struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
@@ -1362,19 +978,13 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         var b_loc = self.app.world.bit_for[LocalTransform]()
         var b_gt = self.app.world.bit_for[GlobalTransform]()
         var b_par = self.app.world.bit_for[Parent]()
-        var prop_id = -1
-        ref st_post = self.app.schedule.stages[STAGE_POST_UPDATE].systems
-        for i in range(len(st_post)):
-            if st_post[i].name == "flint.scene.propagate_transforms":
-                prop_id = st_post[i].id
-                break
-        _ = self.app.add_system(
+        _ = self.app.add_system_after_name(
             STAGE_POST_UPDATE,
             "flint.sketch.sanitize_global_transforms",
+            "flint.scene.propagate_transforms",
             _sys_stage_sanitize_transforms,
             reads=b_loc.union(b_par),
             writes=b_gt,
-            after_system_id=prop_id,
             exclusive=False,
         )
 
@@ -1602,6 +1212,38 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
     def state_set(mut self, name: String, value: Float32):
         """Named animation value held by the stage across callbacks and successful guest rebuilds."""
         self._state().objects.frame_values[name] = value
+
+    def state_get_i64(self, name: String, default: Int64 = 0) -> Int64:
+        """Reads an exact 64-bit integer held across `on_frame` callbacks and guest rebuilds."""
+        var st = self.app.resources.get_ptr[StageStateResource]()
+        return st.value()[].state_i64.get(name, default) if st else default
+
+    def state_set_i64(mut self, name: String, value: Int64):
+        """Stores an exact 64-bit integer held across `on_frame` callbacks and guest rebuilds."""
+        self._state().state_i64[name] = value
+
+    def state_get_vec3(self, name: String, default: Vec3 = Vec3()) -> Vec3:
+        """Reads a `Vec3` stored across `on_frame` callbacks and guest rebuilds."""
+        return Vec3(
+            self.state_get(name + ".x", default.x),
+            self.state_get(name + ".y", default.y),
+            self.state_get(name + ".z", default.z),
+        )
+
+    def state_set_vec3(mut self, name: String, value: Vec3):
+        """Stores a `Vec3` across `on_frame` callbacks and guest rebuilds."""
+        self.state_set(name + ".x", value.x)
+        self.state_set(name + ".y", value.y)
+        self.state_set(name + ".z", value.z)
+
+    def get_state_bytes(self) -> List[UInt8]:
+        """Returns a copy of the stage's opaque POD state byte blob (preserved across callbacks & reloads)."""
+        var st = self.app.resources.get_ptr[StageStateResource]()
+        return st.value()[].state_blob.copy() if st else List[UInt8]()
+
+    def set_state_bytes(mut self, data: List[UInt8]):
+        """Replaces the stage's opaque POD state byte blob (preserved across callbacks & reloads)."""
+        self._state().state_blob = data.copy()
 
     def pointer_x(self) -> Float32:
         var inp = self.app.resources.get_ptr[InputStateResource]()
@@ -2359,18 +2001,31 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         ):
             return out_handles^
 
-        var placements = sample_surface_scatter(
-            surface_mesh,
-            count=count,
-            min_dist=min_dist,
-            seed=seed,
-            yaw_jitter=yaw_jitter,
-            scale_min=scale_min,
-            scale_max=scale_max,
-            tilt_max_deg=tilt_max_deg,
-            noise_mask_threshold=noise_mask_threshold,
-            align_normal=align_normal,
-        )
+        var target_total = min(count, 262144)
+        var placements = List[ScatterPlacement]()
+        var remaining = target_total
+        var batch_idx = 0
+        while remaining > 0:
+            var batch_n = min(remaining, 16384)
+            var batch_seed = seed if batch_idx == 0 else (seed + batch_idx * 104729)
+            var batch_p = sample_surface_scatter(
+                surface_mesh,
+                count=batch_n,
+                min_dist=min_dist,
+                seed=batch_seed,
+                yaw_jitter=yaw_jitter,
+                scale_min=scale_min,
+                scale_max=scale_max,
+                tilt_max_deg=tilt_max_deg,
+                noise_mask_threshold=noise_mask_threshold,
+                align_normal=align_normal,
+            )
+            if len(batch_p) == 0:
+                break
+            for bi in range(len(batch_p)):
+                placements.append(batch_p[bi].copy())
+            remaining -= batch_n
+            batch_idx += 1
         if len(placements) == 0:
             return out_handles^
 
@@ -2451,46 +2106,20 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         exposure: Float32,
         turbidity: Float32,
     ):
-        var sdir = _safe_dir_v3(sun_dir, Vec3(0.38, 0.80, -0.46).normalized())
-        var srad = _finite_nonneg_v3(sun_rad, Vec3(1.0, 0.96, 0.88) * Float32(3.2))
-        var safe_ibl = max(Float32(0.0), ibl_intensity) if isfinite(ibl_intensity) else Float32(1.0)
-        var safe_exp = max(Float32(0.05), min(Float32(16.0), exposure)) if isfinite(exposure) else Float32(1.0)
-        var safe_turb = max(Float32(0.5), min(Float32(20.0), turbidity)) if isfinite(turbidity) else Float32(1.35)
-        var az_deg = det_atan2(sdir.x, sdir.z) * _RAD_TO_DEG
-        if az_deg < Float32(0.0):
-            az_deg += Float32(360.0)
-        var horiz = sqrt(max(Float32(1e-8), sdir.x * sdir.x + sdir.z * sdir.z))
-        var el_deg = det_atan2(sdir.y, horiz) * _RAD_TO_DEG
         var st_opt = self.app.resources.get_ptr_mut[StageStateResource]()
         if st_opt:
             ref st = st_opt.value()[unsafe_offset=0]
-            st.cam_exposure = safe_exp
-            st.sun_az_deg = az_deg
-            st.sun_el_deg = el_deg
-            if not st.env_entity.is_null() and self.app.world.is_alive(st.env_entity):
-                var ec_opt = self.app.world.get_ptr_mut[EnvironmentComponent](st.env_entity)
-                if ec_opt:
-                    ref ec = ec_opt.value()[unsafe_offset=0]
-                    ec.sun_dir = sdir
-                    ec.sun_radiance = srad
-                    ec.ibl_intensity = safe_ibl
-                    ec.exposure = safe_exp
-                    ec.turbidity = safe_turb
-                    ec.enabled = True
-        var rw_opt = self.app.resources.get_ptr_mut[RenderWorld]()
-        if rw_opt:
-            ref rw = rw_opt.value()[unsafe_offset=0]
-            rw.sun_dir = sdir
-            rw.sun_radiance = srad
-            rw.ibl_intensity = safe_ibl
-            rw.camera.exposure = safe_exp
-        var rend_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
-        if rend_opt and rend_opt.value()[unsafe_offset=0].uses_vulkan():
-            ref gpu = rend_opt.value()[unsafe_offset=0].gpu_slot[0]
-            gpu.sun_dir = sdir
-            gpu.sun_radiance = srad
-            gpu.ibl_intensity = safe_ibl
-            gpu.exposure = safe_exp
+            var env_e = st.env_entity
+            var exp = st.cam_exposure
+            var az = st.sun_az_deg
+            var el = st.sun_el_deg
+            apply_env_and_sun(
+                self.app.world, self.app.resources, env_e, exp, az, el,
+                sun_dir, sun_rad, ibl_intensity, exposure, turbidity,
+            )
+            st.cam_exposure = exp
+            st.sun_az_deg = az
+            st.sun_el_deg = el
         self._sync_camera_now()
 
     def sun(
@@ -2501,329 +2130,70 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         intensity: Float32 = 3.2,
     ):
         """Sets the directional sun angle (`azimuth_deg`, `elevation_deg`) and HDR radiance."""
-        var cur_az = Float32(38.0)
-        var cur_el = Float32(22.0)
-        var ibl = Float32(1.0)
-        var exp = Float32(1.0)
-        var turb = Float32(1.35)
-        var st_opt = self.app.resources.get_ptr[StageStateResource]()
+        var st_opt = self.app.resources.get_ptr_mut[StageStateResource]()
         if st_opt:
-            ref st_r = st_opt.value()[unsafe_offset=0]
-            if isfinite(st_r.sun_az_deg):
-                cur_az = st_r.sun_az_deg
-            if isfinite(st_r.sun_el_deg):
-                cur_el = st_r.sun_el_deg
-            var ee = st_r.env_entity
-            var ec_opt = self.app.world.get_ptr[EnvironmentComponent](ee)
-            if ec_opt:
-                ibl = ec_opt.value()[unsafe_offset=0].ibl_intensity
-                exp = ec_opt.value()[unsafe_offset=0].exposure
-                turb = ec_opt.value()[unsafe_offset=0].turbidity
-        var safe_az = _finite_f32(azimuth_deg, cur_az)
-        var safe_el = _finite_f32(elevation_deg, cur_el)
-        var az = safe_az * _DEG_TO_RAD
-        var el = safe_el * _DEG_TO_RAD
-        var cos_el = det_cos(el)
-        var sin_el = det_sin(el)
-        var sdir = _safe_dir_v3(Vec3(det_sin(az) * cos_el, sin_el, det_cos(az) * cos_el), Vec3(0.38, 0.80, -0.46).normalized())
-        var safe_col = _finite_nonneg_v3(color, Vec3(1.0, 0.96, 0.88))
-        var safe_int = max(Float32(0.0), intensity) if isfinite(intensity) else Float32(3.2)
-        var srad = _finite_nonneg_v3(safe_col * safe_int, Vec3(1.0, 0.96, 0.88) * Float32(3.2))
-        self._apply_env_and_sun(sdir, srad, ibl, exp, turb)
+            ref st = st_opt.value()[unsafe_offset=0]
+            var env_e = st.env_entity
+            var exp = st.cam_exposure
+            var az = st.sun_az_deg
+            var el = st.sun_el_deg
+            apply_sun_angles(
+                self.app.world, self.app.resources, env_e, exp, az, el,
+                azimuth_deg, elevation_deg, color, intensity,
+            )
+            st.cam_exposure = exp
+            st.sun_az_deg = az
+            st.sun_el_deg = el
+        self._sync_camera_now()
 
     def sun_direction(mut self, azimuth_deg: Float32, elevation_deg: Float32):
         """Updates only the sun direction while preserving active mood sun color, intensity, IBL, and exposure."""
-        var cur_az = Float32(38.0)
-        var cur_el = Float32(22.0)
-        var srad = Vec3(1.0, 0.96, 0.88) * Float32(3.2)
-        var ibl = Float32(1.0)
-        var exp = Float32(1.0)
-        var turb = Float32(1.35)
-        var st_opt = self.app.resources.get_ptr[StageStateResource]()
+        var st_opt = self.app.resources.get_ptr_mut[StageStateResource]()
         if st_opt:
-            ref st_r = st_opt.value()[unsafe_offset=0]
-            if isfinite(st_r.sun_az_deg):
-                cur_az = st_r.sun_az_deg
-            if isfinite(st_r.sun_el_deg):
-                cur_el = st_r.sun_el_deg
-            var ee = st_r.env_entity
-            var ec_opt = self.app.world.get_ptr[EnvironmentComponent](ee)
-            if ec_opt:
-                ref ec = ec_opt.value()[unsafe_offset=0]
-                srad = ec.sun_radiance
-                ibl = ec.ibl_intensity
-                exp = ec.exposure
-                turb = ec.turbidity
-        var safe_az = _finite_f32(azimuth_deg, cur_az)
-        var safe_el = _finite_f32(elevation_deg, cur_el)
-        var az = safe_az * _DEG_TO_RAD
-        var el = safe_el * _DEG_TO_RAD
-        var cos_el = det_cos(el)
-        var sin_el = det_sin(el)
-        var sdir = _safe_dir_v3(Vec3(det_sin(az) * cos_el, sin_el, det_cos(az) * cos_el), Vec3(0.38, 0.80, -0.46).normalized())
-        self._apply_env_and_sun(sdir, srad, ibl, exp, turb)
+            ref st = st_opt.value()[unsafe_offset=0]
+            var env_e = st.env_entity
+            var exp = st.cam_exposure
+            var az = st.sun_az_deg
+            var el = st.sun_el_deg
+            apply_sun_direction_only(
+                self.app.world, self.app.resources, env_e, exp, az, el,
+                azimuth_deg, elevation_deg,
+            )
+            st.cam_exposure = exp
+            st.sun_az_deg = az
+            st.sun_el_deg = el
+        self._sync_camera_now()
 
     def mood(mut self, preset: String):
         """Applies one of 6 curated lighting/atmosphere/post-FX mood presets:
         `golden_hour`, `overcast_studio`, `neon_rain`, `moonlit_fog`, `stylized_meadow`, `void_gallery`."""
-        var key = preset.lower()
-        var eff = key
-        if (
-            key != "golden_hour"
-            and key != "overcast_studio"
-            and key != "neon_rain"
-            and key != "moonlit_fog"
-            and key != "stylized_meadow"
-            and key != "void_gallery"
-        ):
-            eff = String("golden_hour")
-
         var st_opt = self.app.resources.get_ptr_mut[StageStateResource]()
-        var rend_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
-        if not st_opt or not rend_opt:
+        if not st_opt:
             return
-        var has_authored_probe = st_opt.value()[].probe_revision > 0
-        st_opt.value()[unsafe_offset=0].active_mood = eff
-        ref ren = rend_opt.value()[unsafe_offset=0]
-
-        if eff == "overcast_studio":
-            var sdir = Vec3(0.28, 0.88, -0.38).normalized()
-            var atmo = BrunetonAtmosphereParams(
-                sun_dir=sdir,
-                turbidity=Float32(2.2),
-                solar_intensity=Float32(2.4),
-                aerial_km_per_unit=Float32(0.004),
-                cloud_coverage=Float32(0.88),
-                star_intensity=Float32(0.0),
-            )
-            atmo.ground_albedo = Vec3(0.22, 0.22, 0.23)
-            ren.set_bruneton_atmosphere(atmo, enable_aerial=True)
-            ren.sky_top_rgb = 0x7A8794
-            ren.sky_bottom_rgb = 0xBAC4CE
-            if ren.uses_vulkan():
-                ref gpu = ren.gpu_slot[0]
-                gpu.enable_froxel_fog = True
-                gpu.fog_density = Float32(0.004)
-                gpu.fog_height_falloff = Float32(0.04)
-                gpu.fog_anisotropy_g = Float32(0.35)
-                gpu.fog_base_height_y = Float32(0.0)
-                gpu.fog_albedo = Vec3(0.76, 0.80, 0.85)
-                gpu.froxel_far_z = Float32(140.0)
-                gpu.enable_gpu_rain = False
-                gpu.rain_intensity = Float32(0.0)
-                gpu.weather_wetness = Float32(0.0)
-                gpu.wind_velocity = Vec3(0.0, 0.0, 0.0)
-                gpu.bloom_intensity = Float32(0.04)
-                gpu.bloom_threshold = Float32(1.10)
-                gpu.glare_streak_strength = Float32(0.0)
-                gpu.grade_saturation = Float32(0.95)
-                gpu.grade_contrast = Float32(0.98)
-                gpu.camera_lens.vignette_strength = Float32(0.08)
-                gpu.sun_shadow_softness = Float32(0.045)
-            self._apply_env_and_sun(sdir, Vec3(1.35, 1.38, 1.42), Float32(1.35), Float32(1.00), Float32(2.2))
-
-        elif eff == "neon_rain":
-            var sdir = Vec3(-0.32, 0.35, -0.88).normalized()
-            var atmo = BrunetonAtmosphereParams(
-                sun_dir=Vec3(-0.32, -0.15, 0.94).normalized(),
-                turbidity=Float32(1.6),
-                solar_intensity=Float32(0.45),
-                aerial_km_per_unit=Float32(0.005),
-                cloud_coverage=Float32(0.55),
-                star_intensity=Float32(0.0),
-            )
-            atmo.ground_albedo = Vec3(0.02, 0.02, 0.03)
-            ren.set_bruneton_atmosphere(atmo, enable_aerial=False)
-            ren.sky_top_rgb = 0x0B1024
-            ren.sky_bottom_rgb = 0x221638
-            if ren.uses_vulkan():
-                ref gpu = ren.gpu_slot[0]
-                var dome = SkyDomeParams()
-                dome.zenith_rgb = Vec3(0.025, 0.035, 0.085)
-                dome.horizon_rgb = Vec3(0.08, 0.055, 0.14)
-                dome.ground_rgb = Vec3(0.02, 0.02, 0.03)
-                dome.sun_dir = sdir
-                dome.sun_lobe_rgb = Vec3(0.4, 0.5, 0.9)
-                if not has_authored_probe:
-                    var ibl = bake_bc6h_ibl_cubemap_and_sh9(
-                        dome, base_dim=gpu.env_cube_dim, mip_levels=gpu.env_mip_levels
-                    )
-                    gpu.upload_ibl_environment(ibl)
-                gpu.cloud_coverage = Float32(0.55)
-                gpu.star_intensity = Float32(0.0)
-                gpu.enable_aerial_perspective = False
-                gpu.sky_zenith_clear = Vec3(0.025, 0.035, 0.085)
-                gpu.sky_horizon_clear = Vec3(0.09, 0.06, 0.16)
-                gpu.enable_froxel_fog = True
-                gpu.fog_density = Float32(0.014)
-                gpu.fog_height_falloff = Float32(0.09)
-                gpu.fog_anisotropy_g = Float32(0.68)
-                gpu.fog_base_height_y = Float32(0.0)
-                gpu.fog_albedo = Vec3(0.22, 0.28, 0.42)
-                gpu.froxel_far_z = Float32(120.0)
-                gpu.enable_gpu_rain = True
-                gpu.rain_intensity = Float32(0.85)
-                gpu.weather_wetness = Float32(0.92)
-                gpu.wind_velocity = Vec3(1.8, -0.6, 0.9)
-                gpu.bloom_intensity = Float32(0.28)
-                gpu.bloom_threshold = Float32(0.65)
-                gpu.glare_streak_strength = Float32(0.22)
-                gpu.grade_saturation = Float32(1.18)
-                gpu.grade_contrast = Float32(1.12)
-                gpu.camera_lens.vignette_strength = Float32(0.28)
-                gpu.sun_shadow_softness = Float32(0.020)
-            self._apply_env_and_sun(sdir, Vec3(0.28, 0.38, 0.68), Float32(0.48), Float32(1.18), Float32(1.6))
-
-        elif eff == "moonlit_fog":
-            var moon_dir = Vec3(-0.28, 0.44, -0.85).normalized()
-            var atmo = BrunetonAtmosphereParams(
-                sun_dir=Vec3(-0.28, -0.15, 0.95).normalized(),
-                turbidity=Float32(1.10),
-                solar_intensity=Float32(0.85),
-                aerial_km_per_unit=Float32(0.006),
-                cloud_coverage=Float32(0.22),
-                star_intensity=Float32(1.25),
-            )
-            atmo.ground_albedo = Vec3(0.04, 0.05, 0.08)
-            ren.set_bruneton_atmosphere(atmo, enable_aerial=True)
-            ren.sky_top_rgb = 0x081126
-            ren.sky_bottom_rgb = 0x1D2E4D
-            if ren.uses_vulkan():
-                ref gpu = ren.gpu_slot[0]
-                gpu.sky_zenith_clear = Vec3(0.012, 0.020, 0.055)
-                gpu.sky_horizon_clear = Vec3(0.045, 0.065, 0.125)
-                gpu.enable_froxel_fog = True
-                gpu.fog_density = Float32(0.022)
-                gpu.fog_height_falloff = Float32(0.14)
-                gpu.fog_anisotropy_g = Float32(0.76)
-                gpu.fog_base_height_y = Float32(0.0)
-                gpu.fog_albedo = Vec3(0.42, 0.54, 0.78)
-                gpu.froxel_far_z = Float32(110.0)
-                gpu.enable_gpu_rain = False
-                gpu.rain_intensity = Float32(0.0)
-                gpu.weather_wetness = Float32(0.15)
-                gpu.wind_velocity = Vec3(0.0, 0.0, 0.0)
-                gpu.bloom_intensity = Float32(0.16)
-                gpu.bloom_threshold = Float32(0.75)
-                gpu.glare_streak_strength = Float32(0.06)
-                gpu.grade_saturation = Float32(0.88)
-                gpu.grade_contrast = Float32(1.08)
-                gpu.camera_lens.vignette_strength = Float32(0.26)
-                gpu.sun_shadow_softness = Float32(0.015)
-            self._apply_env_and_sun(moon_dir, Vec3(0.42, 0.55, 0.92), Float32(0.42), Float32(1.22), Float32(1.10))
-
-        elif eff == "stylized_meadow":
-            var sdir = Vec3(0.38, 0.76, 0.52).normalized()
-            var atmo = BrunetonAtmosphereParams(
-                sun_dir=sdir,
-                turbidity=Float32(0.85),
-                solar_intensity=Float32(6.2),
-                aerial_km_per_unit=Float32(0.0035),
-                cloud_coverage=Float32(0.42),
-                star_intensity=Float32(0.0),
-            )
-            atmo.ground_albedo = Vec3(0.16, 0.24, 0.12)
-            ren.set_bruneton_atmosphere(atmo, enable_aerial=True)
-            ren.sky_top_rgb = 0x3478C6
-            ren.sky_bottom_rgb = 0xA8D4F5
-            if ren.uses_vulkan():
-                ref gpu = ren.gpu_slot[0]
-                gpu.enable_froxel_fog = True
-                gpu.fog_density = Float32(0.0025)
-                gpu.fog_height_falloff = Float32(0.05)
-                gpu.fog_anisotropy_g = Float32(0.65)
-                gpu.fog_base_height_y = Float32(0.0)
-                gpu.fog_albedo = Vec3(0.75, 0.88, 1.0)
-                gpu.froxel_far_z = Float32(220.0)
-                gpu.enable_gpu_rain = False
-                gpu.rain_intensity = Float32(0.0)
-                gpu.weather_wetness = Float32(0.0)
-                gpu.wind_velocity = Vec3(0.0, 0.0, 0.0)
-                gpu.bloom_intensity = Float32(0.08)
-                gpu.bloom_threshold = Float32(0.95)
-                gpu.glare_streak_strength = Float32(0.0)
-                gpu.grade_saturation = Float32(1.20)
-                gpu.grade_contrast = Float32(1.04)
-                gpu.camera_lens.vignette_strength = Float32(0.10)
-                gpu.sun_shadow_softness = Float32(0.008)
-            self._apply_env_and_sun(sdir, Vec3(3.8, 3.65, 3.35), Float32(1.18), Float32(1.02), Float32(0.85))
-
-        elif eff == "void_gallery":
-            var sdir = Vec3(0.42, 0.74, -0.52).normalized()
-            ren.sky_top_rgb = 0x14161B
-            ren.sky_bottom_rgb = 0x22262E
-            if ren.uses_vulkan():
-                ref gpu = ren.gpu_slot[0]
-                var dome = SkyDomeParams()
-                dome.zenith_rgb = Vec3(0.035, 0.038, 0.045)
-                dome.horizon_rgb = Vec3(0.065, 0.070, 0.082)
-                dome.ground_rgb = Vec3(0.025, 0.025, 0.028)
-                dome.sun_dir = sdir
-                dome.sun_lobe_rgb = Vec3(1.8, 1.75, 1.65)
-                if not has_authored_probe:
-                    var ibl = bake_bc6h_ibl_cubemap_and_sh9(
-                        dome, base_dim=gpu.env_cube_dim, mip_levels=gpu.env_mip_levels
-                    )
-                    gpu.upload_ibl_environment(ibl)
-                gpu.cloud_coverage = Float32(0.0)
-                gpu.star_intensity = Float32(0.0)
-                gpu.enable_aerial_perspective = False
-                gpu.sky_zenith_clear = dome.zenith_rgb
-                gpu.sky_horizon_clear = dome.horizon_rgb
-                gpu.enable_froxel_fog = False
-                gpu.fog_density = Float32(0.0)
-                gpu.enable_gpu_rain = False
-                gpu.rain_intensity = Float32(0.0)
-                gpu.weather_wetness = Float32(0.0)
-                gpu.wind_velocity = Vec3(0.0, 0.0, 0.0)
-                gpu.bloom_intensity = Float32(0.05)
-                gpu.bloom_threshold = Float32(1.05)
-                gpu.glare_streak_strength = Float32(0.0)
-                gpu.grade_saturation = Float32(1.00)
-                gpu.grade_contrast = Float32(1.05)
-                gpu.camera_lens.vignette_strength = Float32(0.22)
-                gpu.sun_shadow_softness = Float32(0.010)
-            self._apply_env_and_sun(sdir, Vec3(2.8, 2.75, 2.65), Float32(0.62), Float32(1.00), Float32(1.0))
-
-        else:
-            # golden_hour (default)
-            var sdir = Vec3(0.45, 0.22, 0.87).normalized()
-            var atmo = BrunetonAtmosphereParams(
-                sun_dir=sdir,
-                turbidity=Float32(1.35),
-                solar_intensity=Float32(7.5),
-                aerial_km_per_unit=Float32(0.008),
-                cloud_coverage=Float32(0.35),
-                star_intensity=Float32(0.0),
-            )
-            atmo.ground_albedo = Vec3(0.20, 0.14, 0.09)
-            ren.set_bruneton_atmosphere(atmo, enable_aerial=True)
-            ren.sky_top_rgb = 0x2B4878
-            ren.sky_bottom_rgb = 0xF29F58
-            if ren.uses_vulkan():
-                ref gpu = ren.gpu_slot[0]
-                gpu.enable_froxel_fog = True
-                gpu.fog_density = Float32(0.0022)
-                gpu.fog_height_falloff = Float32(0.12)
-                gpu.fog_anisotropy_g = Float32(0.78)
-                gpu.fog_base_height_y = Float32(-0.5)
-                gpu.fog_albedo = Vec3(1.0, 0.78, 0.55)
-                gpu.froxel_far_z = Float32(180.0)
-                gpu.enable_gpu_rain = False
-                gpu.rain_intensity = Float32(0.0)
-                gpu.weather_wetness = Float32(0.0)
-                gpu.wind_velocity = Vec3(0.0, 0.0, 0.0)
-                gpu.bloom_intensity = Float32(0.14)
-                gpu.bloom_threshold = Float32(0.85)
-                gpu.glare_streak_strength = Float32(0.08)
-                gpu.grade_saturation = Float32(1.10)
-                gpu.grade_contrast = Float32(1.06)
-                gpu.camera_lens.vignette_strength = Float32(0.18)
-                gpu.sun_shadow_softness = Float32(0.012)
-            self._apply_env_and_sun(sdir, Vec3(4.8, 2.55, 0.95), Float32(1.10), Float32(1.05), Float32(1.35))
-
-        if has_authored_probe and ren.uses_vulkan():
-            ren.gpu_slot[0].upload_ibl_environment(st_opt.value()[].environment_probe)
+        ref st = st_opt.value()[unsafe_offset=0]
+        var env_e = st.env_entity
+        var has_probe = st.probe_revision > 0
+        var active = st.active_mood
+        var exp = st.cam_exposure
+        var az = st.sun_az_deg
+        var el = st.sun_el_deg
+        apply_mood_preset(
+            self.app.world,
+            self.app.resources,
+            env_e,
+            st.environment_probe,
+            has_probe,
+            active,
+            exp,
+            az,
+            el,
+            preset,
+        )
+        st.active_mood = active^
+        st.cam_exposure = exp
+        st.sun_az_deg = az
+        st.sun_el_deg = el
+        self._sync_camera_now()
 
     def point_light(
         mut self,
@@ -2969,32 +2339,22 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         if not st_opt or not rs_opt:
             return
         ref st = st_opt.value()[unsafe_offset=0]
-        var prev_eye = st.cam_rig.world_pos if _is_finite_v3(st.cam_rig.world_pos) else Vec3(0.0, 2.0, 5.0)
-        var prev_tgt = st.cam_target if _is_finite_v3(st.cam_target) else Vec3(0.0, 0.0, 0.0)
-        var safe_eye = _finite_v3(eye, prev_eye)
-        var safe_target = _finite_v3(target, prev_tgt)
-        st.camera_explicitly_set = True
-        st.cam_target = safe_target
-        var safe_fov = max(Float32(15.0), min(Float32(120.0), fov_deg)) if isfinite(fov_deg) else Float32(55.0)
-        var d = safe_target - safe_eye
-        var raw_len = d.length()
-        var dist = max(Float32(0.35), raw_len) if isfinite(raw_len) else Float32(5.0)
-        var fwd = _safe_dir_v3(d, Vec3(0.0, 0.0, 1.0)) if (isfinite(raw_len) and raw_len > Float32(1e-5)) else Vec3(0.0, 0.0, 1.0)
-        var horiz = sqrt(max(Float32(1e-8), fwd.x * fwd.x + fwd.z * fwd.z))
-        st.cam_rig.yaw_deg = det_atan2(fwd.x, fwd.z) * _RAD_TO_DEG
-        st.cam_rig.pitch_deg = det_atan2(-fwd.y, horiz) * _RAD_TO_DEG
-        st.cam_rig.fov_deg = safe_fov
-        st.cam_rig.look_offset = Vec3(0.0, 0.0, 0.0)
-        st.cam_rig.shoulder_offset = Vec3()
-        st.cam_rig.pivot_spring.value = safe_target
-        st.cam_rig.pivot_spring.velocity = Vec3()
-        st.cam_rig.pivot_initialized = True
-        st.cam_rig.spring_arm.target_length = dist
-        st.cam_rig.spring_arm.current_length.value = dist
-        st.cam_rig.spring_arm.current_length.velocity = Float32(0.0)
-        st.cam_rig.fly_pos = safe_eye
-        st.cam_rig.update(st.dummy_phys, safe_target, Float32(0.0))
-        _sync_camera_to_world_and_render(st, self.app.world, rs_opt.value()[unsafe_offset=0])
+        set_camera_pose(
+            st.cam_rig,
+            st.dummy_phys,
+            st.cam_target,
+            st.camera_explicitly_set,
+            st.cam_near_z,
+            st.cam_far_z,
+            st.ortho_height,
+            st.cam_exposure,
+            st.camera_entity,
+            self.app.world,
+            rs_opt.value()[unsafe_offset=0],
+            eye,
+            target,
+            fov_deg=fov_deg,
+        )
 
     def camera_texture(mut self, view: StageCamera, width: Int, height: Int) -> Int:
         """Create a live secondary view for use as a material texture. Uses Vulkan ray queries or depth-tested rasterization."""
@@ -3153,6 +2513,21 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         var tw = self.app.resources.get_ptr_mut[TweakPanel]()
         return tw.value()[unsafe_offset=0].action(name) if tw else -1
 
+    def tweak_color(mut self, name: String, default_rgb: Vec3) -> Int:
+        var tw = self.app.resources.get_ptr_mut[TweakPanel]()
+        return tw.value()[unsafe_offset=0].color(name, default_rgb) if tw else -1
+
+    def tweak_vec3(
+        mut self,
+        name: String,
+        default_v3: Vec3,
+        min_v: Float32 = -10.0,
+        max_v: Float32 = 10.0,
+        step: Float32 = 0.0,
+    ) -> Int:
+        var tw = self.app.resources.get_ptr_mut[TweakPanel]()
+        return tw.value()[unsafe_offset=0].vec3(name, default_v3, min_v, max_v, step) if tw else -1
+
     def tweak_get(self, name: String) -> Float32:
         var tw = self.app.resources.get_ptr[TweakPanel]()
         return tw.value()[unsafe_offset=0].get(name) if tw else Float32(0.0)
@@ -3160,6 +2535,26 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
     def tweak_get_int(self, name: String) -> Int:
         var tw = self.app.resources.get_ptr[TweakPanel]()
         return tw.value()[unsafe_offset=0].get_int(name) if tw else 0
+
+    def tweak_get_color(self, name: String) -> Vec3:
+        var tw = self.app.resources.get_ptr[TweakPanel]()
+        return tw.value()[unsafe_offset=0].get_color(name) if tw else Vec3()
+
+    def tweak_set_color(mut self, name: String, rgb: Vec3) -> Bool:
+        var tw = self.app.resources.get_ptr_mut[TweakPanel]()
+        return tw.value()[unsafe_offset=0].set_color(name, rgb) if tw else False
+
+    def tweak_get_vec3(self, name: String) -> Vec3:
+        var tw = self.app.resources.get_ptr[TweakPanel]()
+        return tw.value()[unsafe_offset=0].get_vec3(name) if tw else Vec3()
+
+    def tweak_set_vec3(mut self, name: String, v: Vec3) -> Bool:
+        var tw = self.app.resources.get_ptr_mut[TweakPanel]()
+        return tw.value()[unsafe_offset=0].set_vec3(name, v) if tw else False
+
+    def tweak_changed(mut self, name: String) -> Bool:
+        var tw = self.app.resources.get_ptr_mut[TweakPanel]()
+        return tw.value()[unsafe_offset=0].changed(name) if tw else False
 
     def tweak_on(self, name: String) -> Bool:
         var tw = self.app.resources.get_ptr[TweakPanel]()
@@ -3199,18 +2594,7 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         self.on_frame(cb)
 
     def _sync_time_to_renderer(mut self):
-        var safe_t = _finite_f32(self.time_sec, Float32(0.0))
-        self.time_sec = safe_t
-        var rw_opt = self.app.resources.get_ptr_mut[RenderWorld]()
-        if rw_opt:
-            rw_opt.value()[unsafe_offset=0].scene_time_sec = safe_t
-        var rend_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
-        if rend_opt:
-            ref ren = rend_opt.value()[unsafe_offset=0]
-            if len(ren.gpu_slot) > 0:
-                ren.gpu_slot[0].image_frame_dt = self.dt
-                ren.gpu_slot[0].external_scene_time_sec = safe_t
-                ren.gpu_slot[0].scene_time_sec = safe_t
+        self.time_sec = sync_stage_time_to_renderer(self.app.resources, self.time_sec, self.dt)
 
     def step(mut self, dt: Float32 = -1.0) -> Bool:
         """Advances the stage by one frame. Returns `False` when the window has been closed."""
@@ -3267,9 +2651,7 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
     def _capture_at(mut self, out_path: String, dt: Float32, sample_time: Float32) -> Bool:
         """Advance once by dt. A nonnegative timeline sample overrides the accumulated stage time."""
         var st_opt = self.app.resources.get_ptr_mut[StageStateResource]()
-        var rend_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
-        var render_state = self.app.resources.get_ptr[RenderPluginStateResource]()
-        if not st_opt or not rend_opt or not render_state:
+        if not st_opt:
             return False
         ref st = st_opt.value()[unsafe_offset=0]
         if not st.camera_explicitly_set:
@@ -3277,51 +2659,21 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         if not self.app.started:
             self.app.startup()
 
-        var step_dt = _clamp_f32_from_f64(Float64(dt), 0.0, 10.0)
-        var next_time = Float64(_finite_f32(self.time_sec, 0.0)) + Float64(step_dt)
-        if isfinite(sample_time) and sample_time >= 0:
-            next_time = Float64(sample_time)
+        var step_pair = resolve_capture_step_time(self.time_sec, dt, sample_time)
+        var step_dt = step_pair[0]
         self.dt = step_dt
-        self.time_sec = _clamp_f32_from_f64(next_time, 0.0, 1.0e12)
+        self.time_sec = step_pair[1]
         st.dt = step_dt
         st.time_sec = self.time_sec
 
         if self._has_frame_cb:
-            st_opt.value()[].frame_context = Int(Pointer(to=self))
-            st_opt.value()[].frame_dispatch = _stage_frame_dispatch
+            st.frame_context = Int(Pointer(to=self))
+            st.frame_dispatch = _stage_frame_dispatch
 
         self._sync_time_to_renderer()
-        ref ren = rend_opt.value()[unsafe_offset=0]
-        ref stats = render_state.value()[]
-        var previous_frames = stats.rendered_frames
-        if ren.uses_vulkan():
-            var prev_tsr = ren.gpu_slot[0].tsr_history_weight
-            var prev_readback = ren.gpu_slot[0].force_readback
-            var prev_commit = ren.gpu_slot[0].commit_image_history
-            for sub in range(5):
-                ren.gpu_slot[0].commit_image_history = sub == 4
-                ren.gpu_slot[0].tsr_history_weight = Float32(0.0) if sub == 0 else Float32(0.80)
-                if sub == 4:
-                    ren.gpu_slot[0].force_readback = True
-                self.app.step_one_frame(step_dt if sub == 0 else Float32(0.0))
-                if not stats.last_render_ok:
-                    break
-            ren.gpu_slot[0].force_readback = prev_readback
-            ren.gpu_slot[0].commit_image_history = prev_commit
-            ren.gpu_slot[0].tsr_history_weight = prev_tsr
-        else:
-            self.app.step_one_frame(step_dt)
+        var ok = execute_capture_subframes(self.app, step_dt, out_path)
         st.frame_context = 0
         st.frame_count += 1
-        if stats.rendered_frames == previous_frames or not stats.last_render_ok:
-            st.shot_written = False
-            return False
-
-        var px = ren.readback_pixels()
-        var pdir = parent_directory(out_path)
-        if pdir.byte_length() > 0 and pdir != ".":
-            _ = make_dirs(pdir)
-        var ok = write_png(out_path, px, ren.width, ren.height)
         st.shot_written = ok
         return ok
 

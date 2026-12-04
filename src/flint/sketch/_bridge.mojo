@@ -3,10 +3,18 @@
 Kept free of heavy engine/renderer/ECS imports so guest `.so` sketches compile in ~1.6-2.1s.
 """
 from std.sys import size_of
+from flint.app.hot_reload import (
+    FLINT_PLUGIN_API_V2_MAGIC,
+    FLINT_PLUGIN_API_VERSION,
+    FlintPluginApiV2,
+)
+from flint.render.aaa_glass import AaaGlassParams
+from flint.render.aaa_npr_cel import AaaCelParams
+from flint.render.material_graph import MaterialAsset
 
 comptime SKETCH_HOST_BRIDGE_RES_ID: UInt64 = UInt64(0x534B4842_52494447)  # "SKHBRIDG"
 comptime SKETCH_HOST_API_MAGIC: UInt32 = 0x534B4831  # "SKH1"
-comptime SKETCH_HOST_API_VERSION: UInt32 = 4
+comptime SKETCH_HOST_API_VERSION: UInt32 = 5
 
 
 @fieldwise_init
@@ -247,7 +255,40 @@ comptime SketchTweakSetFn = def(Int, Pointer[UInt8, ImmutAnyOrigin], Int, Float3
 
 
 from flint.core.math import Vec3
-from flint.sketch._objects_bridge import SketchObjectsBridge
+from flint.sketch._objects_bridge import SketchObjectsBridge, StageHit
+
+
+@always_inline
+def _abi_mix64(h: UInt64, v: UInt64) -> UInt64:
+    return (h ^ v) * UInt64(0x100000001B3)
+
+
+@always_inline
+def compute_sketch_abi_layout_hash() -> UInt64:
+    """Computes a compile-time/runtime ABI layout fingerprint across all bridge and marshaled POD structs."""
+    var h = UInt64(0xCBF29CE484222325)
+    h = _abi_mix64(h, UInt64(SKETCH_HOST_API_MAGIC))
+    h = _abi_mix64(h, UInt64(SKETCH_HOST_API_VERSION))
+    h = _abi_mix64(h, UInt64(size_of[SketchHostBridge]()))
+    h = _abi_mix64(h, UInt64(size_of[SketchObjectsBridge]()))
+    h = _abi_mix64(h, UInt64(size_of[GuestMeshSpan]()))
+    h = _abi_mix64(h, UInt64(size_of[GuestMaterialDesc]()))
+    h = _abi_mix64(h, UInt64(size_of[StageHit]()))
+    h = _abi_mix64(h, UInt64(size_of[MaterialAsset]()))
+    h = _abi_mix64(h, UInt64(size_of[AaaGlassParams]()))
+    h = _abi_mix64(h, UInt64(size_of[AaaCelParams]()))
+    h = _abi_mix64(h, UInt64(size_of[FlintPluginApiV2]()))
+    return h
+
+
+@always_inline
+def validate_plugin_api_v2(api: FlintPluginApiV2) -> Bool:
+    """Validates `FlintPluginApiV2` magic, version, and struct size across the host/guest `.so` boundary."""
+    return (
+        api.magic == FLINT_PLUGIN_API_V2_MAGIC
+        and api.version == FLINT_PLUGIN_API_VERSION
+        and Int(api.struct_size) == size_of[FlintPluginApiV2]()
+    )
 
 
 @fieldwise_init
@@ -257,10 +298,12 @@ struct SketchHostBridge(Copyable, ImplicitlyCopyable, Movable):
     var magic: UInt32
     var version: UInt32
     var struct_size: UInt64
+    var abi_layout_hash: UInt64
     var host_ctx_addr: Int
 
     var begin_stage: SketchBeginStageFn
     var finish_run: SketchFinishRunFn
+    var step_frame: def(Int, Float32) thin abi("C") -> Int32
     var capture_shot: SketchCaptureShotFn
     var set_mood: SketchSetMoodFn
     var get_mood: SketchGetMoodFn
@@ -276,6 +319,7 @@ struct SketchHostBridge(Copyable, ImplicitlyCopyable, Movable):
     var add: SketchAddFn
     var update_geometry: SketchUpdateGeometryFn
     var scatter: SketchScatterFn
+    var scatter_read_handles: def(Int, Int, Pointer[Int, MutAnyOrigin], Int) thin abi("C") -> Int
     var set_pos: SketchSetVec3Fn
     var set_rot: SketchSetVec3Fn
     var set_scale: SketchSetVec3Fn
@@ -328,8 +372,13 @@ struct SketchHostBridge(Copyable, ImplicitlyCopyable, Movable):
     var tweak_fired: SketchTweakStrI32Fn
     var tweak_press: SketchTweakPressFn
     var tweak_set: SketchTweakSetFn
+    var tweak_changed: SketchTweakStrI32Fn
     var tweak_load: SketchGetIntFn
     var tweak_save: SketchGetI32Fn
+    var state_get_i64: def(Int, Pointer[UInt8, ImmutAnyOrigin], Int, Int64) thin abi("C") -> Int64
+    var state_set_i64: def(Int, Pointer[UInt8, ImmutAnyOrigin], Int, Int64) thin abi("C") -> None
+    var state_get_bytes: def(Int, Pointer[UInt8, MutAnyOrigin], Int) thin abi("C") -> Int
+    var state_set_bytes: def(Int, Pointer[UInt8, ImmutAnyOrigin], Int) thin abi("C") -> None
     var stroke: def(Int, Int, Int, Int, Float32, Float32, Int, Int) thin abi("C") -> Int
     var instances: def(Int, Int, Int, Int, Int, Int, Int, Int, Int32) thin abi("C") -> Int
     var crossfade_clip: def(Int, Int, Pointer[UInt8, ImmutAnyOrigin], Int, Float32, Int32) thin abi("C") -> Int32
@@ -349,5 +398,6 @@ struct SketchHostBridge(Copyable, ImplicitlyCopyable, Movable):
             self.magic == SKETCH_HOST_API_MAGIC
             and self.version == SKETCH_HOST_API_VERSION
             and Int(self.struct_size) == size_of[Self]()
+            and self.abi_layout_hash == compute_sketch_abi_layout_hash()
             and self.host_ctx_addr != 0
         )

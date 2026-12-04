@@ -36,46 +36,24 @@ from flint.render.stage_material import (
 from flint.render.surface_shader import SurfaceShader
 from flint.sketch.camera import StageCamera
 from flint.render.sketch_effects import ImageEffectFn, ImageEffectInputs, compile_image_effect
+from flint.app.hot_reload import FLINT_PLUGIN_API_VERSION, FlintPluginApiV2
 from flint.sketch._objects_bridge import StageHit
 from flint.sketch._bridge import (
     GuestMaterialDesc,
     GuestMeshSpan,
     SKETCH_HOST_BRIDGE_RES_ID,
     SketchHostBridge,
+    compute_sketch_abi_layout_hash,
+    validate_plugin_api_v2,
 )
 from flint.sketch.geometry import line_geometry, point_geometry
 from flint.sketch._scatter_sampler import ScatterPlacement, sample_surface_scatter
 
-comptime _GUEST_PLUGIN_API_VERSION: UInt32 = 2
-comptime _GUEST_PLUGIN_API_V2_MAGIC: UInt32 = 0x32415046  # "FPA2"
+comptime _GUEST_PLUGIN_API_VERSION: UInt32 = FLINT_PLUGIN_API_VERSION
 comptime _GUEST_DEFAULT_TIER: UInt32 = 2
-comptime _MAX_GUEST_SCATTER: Int = 16384
+comptime _GUEST_SCATTER_CHUNK: Int = 4096
 
 comptime StageFrameFn = def(mut Stage3D, Float32) thin -> None
-
-
-# Minimal ABI-mirror of FlintPluginApiV2 to look up `SKETCH_HOST_BRIDGE_RES_ID`
-# without pulling `flint.app.hot_reload` / `World` / `EngineApp` into guest compiles.
-comptime _HostGetResFn = def(Int, UInt64) thin abi("C") -> Int
-comptime _HostDummyFn = def() thin abi("C") -> None
-
-
-@fieldwise_init
-struct _GuestPluginApiV2View(Copyable, ImplicitlyCopyable, Movable):
-    var magic: UInt32
-    var version: UInt32
-    var struct_size: UInt64
-    var _f0: _HostDummyFn
-    var _f1: _HostDummyFn
-    var _f2: _HostDummyFn
-    var _f3: _HostDummyFn
-    var _f4: _HostDummyFn
-    var _f5: _HostDummyFn
-    var _f6: _HostDummyFn
-    var _f7: _HostDummyFn
-    var _f8: _HostDummyFn
-    var get_resource_ptr: _HostGetResFn
-
 
 comptime _HOST_SKETCH_CTX_KEY: StaticString = "FLINT_HOST_SKETCH_ACTIVE_CTX"
 
@@ -107,14 +85,22 @@ def _addr_to_fn(addr: Int) -> StageFrameFn:
 def _guest_bind_host(api_ptr: Int, res_ptr: Int, is_reload: Int32) -> Bool:
     if api_ptr == 0 or res_ptr == 0:
         return False
-    ref api = Pointer[_GuestPluginApiV2View, ImmutAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]
-    if api.magic != _GUEST_PLUGIN_API_V2_MAGIC or api.version != _GUEST_PLUGIN_API_VERSION:
+    ref api = Pointer[FlintPluginApiV2, ImmutAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]
+    if not validate_plugin_api_v2(api):
+        print("[Flint Sketch Guest] ERROR: FlintPluginApiV2 ABI mismatch; rejecting guest load.")
         return False
     var bridge_ptr = api.get_resource_ptr(res_ptr, SKETCH_HOST_BRIDGE_RES_ID)
     if bridge_ptr == 0:
         return False
     ref bridge = Pointer[SketchHostBridge, ImmutAnyOrigin](unsafe_from_address=bridge_ptr)[unsafe_offset=0]
     if not bridge.is_valid():
+        print(
+            "[Flint Sketch Guest] ERROR: SketchHostBridge ABI layout hash mismatch (host=",
+            bridge.abi_layout_hash,
+            "guest=",
+            compute_sketch_abi_layout_hash(),
+            "); rejecting guest load.",
+        )
         return False
     var ctx_addr = _ctx_addr()
     if ctx_addr == 0:
@@ -123,6 +109,7 @@ def _guest_bind_host(api_ptr: Int, res_ptr: Int, is_reload: Int32) -> Bool:
     ctx[unsafe_offset=0] = bridge_ptr
     ctx[unsafe_offset=1] = Int(is_reload)
     ctx[unsafe_offset=2] = 0  # clear frame_cb until sketch calls stage.on_frame(...)
+    ctx[unsafe_offset=3] = 0  # clear re-entrancy flag
     return True
 
 
@@ -133,20 +120,24 @@ def _guest_step_host(api_ptr: Int, res_ptr: Int, dt: Float32) -> Int32:
     var ctx = Pointer[Int, MutAnyOrigin](unsafe_from_address=ctx_addr)
     var bridge_ptr = ctx[unsafe_offset=0]
     if bridge_ptr == 0 and api_ptr != 0 and res_ptr != 0:
-        ref api = Pointer[_GuestPluginApiV2View, ImmutAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]
-        if api.magic == _GUEST_PLUGIN_API_V2_MAGIC and api.version == _GUEST_PLUGIN_API_VERSION:
+        ref api = Pointer[FlintPluginApiV2, ImmutAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]
+        if validate_plugin_api_v2(api):
             bridge_ptr = api.get_resource_ptr(res_ptr, SKETCH_HOST_BRIDGE_RES_ID)
             ctx[unsafe_offset=0] = bridge_ptr
     if bridge_ptr == 0:
         return Int32(-2)
+    ref bridge = Pointer[SketchHostBridge, ImmutAnyOrigin](unsafe_from_address=bridge_ptr)[unsafe_offset=0]
+    if not bridge.is_valid():
+        return Int32(-3)
     var cb_addr = ctx[unsafe_offset=2]
     if cb_addr != 0:
-        ref bridge = Pointer[SketchHostBridge, ImmutAnyOrigin](unsafe_from_address=bridge_ptr)[unsafe_offset=0]
         var t = bridge.get_time_sec(bridge.host_ctx_addr)
         var step_dt = dt if dt > Float32(0.0) else bridge.get_dt(bridge.host_ctx_addr)
         var borrowed = Stage3D._borrowed(bridge_ptr, t, step_dt)
         var cb = _addr_to_fn(cb_addr)
+        ctx[unsafe_offset=3] = 1
         cb(borrowed, step_dt)
+        ctx[unsafe_offset=3] = 0
     return Int32(0)
 
 
@@ -155,6 +146,7 @@ def _guest_unload_host():
     if ctx_addr != 0:
         var ctx = Pointer[Int, MutAnyOrigin](unsafe_from_address=ctx_addr)
         ctx[unsafe_offset=2] = 0
+        ctx[unsafe_offset=3] = 0
 
 
 def _fill_mesh_span(mesh: NativeMesh, mut span: GuestMeshSpan):
@@ -405,6 +397,66 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         var sp = _str_span(name)
         self._bridge()[].objects.state_set(self._host_ctx, sp[0], sp[1], value)
         keep(name)
+
+    def state_get_i64(self, name: String, default: Int64 = 0) -> Int64:
+        if not self._valid():
+            return default
+        var sp = _str_span(name)
+        var result = self._bridge()[unsafe_offset=0].state_get_i64(self._host_ctx, sp[0], sp[1], default)
+        keep(name)
+        return result
+
+    def state_set_i64(mut self, name: String, value: Int64):
+        if not self._valid():
+            return
+        var sp = _str_span(name)
+        self._bridge()[unsafe_offset=0].state_set_i64(self._host_ctx, sp[0], sp[1], value)
+        keep(name)
+
+    def state_get_vec3(self, name: String, default: Vec3 = Vec3()) -> Vec3:
+        return Vec3(
+            self.state_get(name + ".x", default.x),
+            self.state_get(name + ".y", default.y),
+            self.state_get(name + ".z", default.z),
+        )
+
+    def state_set_vec3(mut self, name: String, value: Vec3):
+        self.state_set(name + ".x", value.x)
+        self.state_set(name + ".y", value.y)
+        self.state_set(name + ".z", value.z)
+
+    def get_state_bytes(self) -> List[UInt8]:
+        var out = List[UInt8]()
+        if not self._valid():
+            return out^
+        var dummy = UInt8(0)
+        var total = self._bridge()[unsafe_offset=0].state_get_bytes(
+            self._host_ctx, Pointer(to=dummy).unsafe_origin_cast[MutAnyOrigin](), 0
+        )
+        keep(dummy)
+        if total <= 0:
+            return out^
+        out.resize(total, UInt8(0))
+        var got = self._bridge()[unsafe_offset=0].state_get_bytes(
+            self._host_ctx,
+            Pointer[UInt8, MutAnyOrigin](unsafe_from_address=Int(out.unsafe_ptr())),
+            total,
+        )
+        keep(out)
+        if got < total:
+            out.resize(max(0, got), UInt8(0))
+        return out^
+
+    def set_state_bytes(mut self, data: List[UInt8]):
+        if not self._valid():
+            return
+        var dummy = UInt8(0)
+        var ptr = Pointer[UInt8, ImmutAnyOrigin](
+            unsafe_from_address=Int(data.unsafe_ptr()) if len(data) > 0 else Int(Pointer(to=dummy))
+        )
+        self._bridge()[unsafe_offset=0].state_set_bytes(self._host_ctx, ptr, len(data))
+        keep(data)
+        keep(dummy)
 
     def pointer_x(self) -> Float32:
         if not self._valid():
@@ -917,7 +969,7 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         var out_handles = List[Int]()
         if not self._valid() or count <= 0:
             return out_handles^
-        var cap = min(count, _MAX_GUEST_SCATTER)
+        var cap = min(count, _GUEST_SCATTER_CHUNK)
         out_handles.resize(cap, -1)
         var pspan = GuestMeshSpan()
         _fill_mesh_span(mesh_proto, pspan)
@@ -925,7 +977,7 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         _fill_mesh_span(surface_mesh, sspan)
         var mdesc = GuestMaterialDesc()
         _fill_mat_desc(mat, mdesc)
-        var written = self._bridge()[unsafe_offset=0].scatter(
+        var total = self._bridge()[unsafe_offset=0].scatter(
             self._host_ctx,
             Pointer(to=pspan).unsafe_origin_cast[MutAnyOrigin](),
             Pointer(to=mdesc).unsafe_origin_cast[MutAnyOrigin](),
@@ -950,11 +1002,29 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         keep(mesh_proto)
         keep(surface_mesh)
         keep(mat)
+        if total <= 0:
+            out_handles.clear()
+            return out_handles^
+        if total <= cap:
+            if total < len(out_handles):
+                out_handles.resize(total, -1)
+            keep(out_handles)
+            return out_handles^
+        out_handles.resize(total, -1)
+        var offset = cap
+        while offset < total:
+            var chunk = min(_GUEST_SCATTER_CHUNK, total - offset)
+            var got = self._bridge()[unsafe_offset=0].scatter_read_handles(
+                self._host_ctx,
+                offset,
+                Pointer[Int, MutAnyOrigin](unsafe_from_address=Int(out_handles.unsafe_ptr()) + offset * 8),
+                chunk,
+            )
+            if got <= 0:
+                out_handles.resize(offset, -1)
+                break
+            offset += got
         keep(out_handles)
-        if written < 0:
-            written = 0
-        if written < len(out_handles):
-            out_handles.resize(written, -1)
         return out_handles^
 
     def set_pos(mut self, handle: Int, pos: Vec3):
@@ -1218,6 +1288,25 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         keep(name)
         return h
 
+    def tweak_color(mut self, name: String, default_rgb: Vec3) -> Int:
+        var idx = self.tweak_number(name + ".r", default_rgb.x, Float32(0.0), Float32(1.0), Float32(0.01))
+        _ = self.tweak_number(name + ".g", default_rgb.y, Float32(0.0), Float32(1.0), Float32(0.01))
+        _ = self.tweak_number(name + ".b", default_rgb.z, Float32(0.0), Float32(1.0), Float32(0.01))
+        return idx
+
+    def tweak_vec3(
+        mut self,
+        name: String,
+        default_v3: Vec3,
+        min_v: Float32 = -10.0,
+        max_v: Float32 = 10.0,
+        step: Float32 = 0.0,
+    ) -> Int:
+        var idx = self.tweak_number(name + ".x", default_v3.x, min_v, max_v, step)
+        _ = self.tweak_number(name + ".y", default_v3.y, min_v, max_v, step)
+        _ = self.tweak_number(name + ".z", default_v3.z, min_v, max_v, step)
+        return idx
+
     def tweak_get(self, name: String) -> Float32:
         if not self._valid():
             return Float32(0.0)
@@ -1233,6 +1322,40 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         var v = self._bridge()[unsafe_offset=0].tweak_get_int(self._host_ctx, sp[0], sp[1])
         keep(name)
         return v
+
+    def tweak_get_color(self, name: String) -> Vec3:
+        return Vec3(
+            self.tweak_get(name + ".r"),
+            self.tweak_get(name + ".g"),
+            self.tweak_get(name + ".b"),
+        )
+
+    def tweak_set_color(mut self, name: String, rgb: Vec3) -> Bool:
+        var ok_r = self.tweak_set(name + ".r", rgb.x)
+        var ok_g = self.tweak_set(name + ".g", rgb.y)
+        var ok_b = self.tweak_set(name + ".b", rgb.z)
+        return ok_r and ok_g and ok_b
+
+    def tweak_get_vec3(self, name: String) -> Vec3:
+        return Vec3(
+            self.tweak_get(name + ".x"),
+            self.tweak_get(name + ".y"),
+            self.tweak_get(name + ".z"),
+        )
+
+    def tweak_set_vec3(mut self, name: String, v: Vec3) -> Bool:
+        var ok_x = self.tweak_set(name + ".x", v.x)
+        var ok_y = self.tweak_set(name + ".y", v.y)
+        var ok_z = self.tweak_set(name + ".z", v.z)
+        return ok_x and ok_y and ok_z
+
+    def tweak_changed(mut self, name: String) -> Bool:
+        if not self._valid():
+            return False
+        var sp = _str_span(name)
+        var changed = self._bridge()[unsafe_offset=0].tweak_changed(self._host_ctx, sp[0], sp[1]) != 0
+        keep(name)
+        return changed
 
     def tweak_on(self, name: String) -> Bool:
         if not self._valid():
@@ -1302,6 +1425,25 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
     def step_callback(mut self, cb: StageFrameFn):
         self.on_frame(cb)
 
+    def step(mut self, dt: Float32 = -1.0) -> Bool:
+        """Advances the host stage by one frame and runs the registered `on_frame` callback."""
+        if not self._valid():
+            return False
+        var ok = self._bridge()[unsafe_offset=0].step_frame(self._host_ctx, dt) != 0
+        self.time_sec = self._bridge()[unsafe_offset=0].get_time_sec(self._host_ctx)
+        self.dt = self._bridge()[unsafe_offset=0].get_dt(self._host_ctx)
+        if ok:
+            var ctx_addr = _ctx_addr()
+            if ctx_addr != 0:
+                var ctx = Pointer[Int, MutAnyOrigin](unsafe_from_address=ctx_addr)
+                var cb_addr = ctx[unsafe_offset=2]
+                if cb_addr != 0 and ctx[unsafe_offset=3] == 0:
+                    var cb = _addr_to_fn(cb_addr)
+                    ctx[unsafe_offset=3] = 1
+                    cb(self, self.dt)
+                    ctx[unsafe_offset=3] = 0
+        return ok
+
     def capture_shot(mut self, out_path: String) -> Bool:
         if not self._valid():
             return False
@@ -1311,9 +1453,14 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         return ok
 
     def run(mut self, max_frames: Int = 0):
-        _ = max_frames
-        if self._valid():
-            self._bridge()[unsafe_offset=0].finish_run(self._host_ctx)
+        """Steps `max_frames` times when explicitly bounded (`max_frames > 0`), then hands off to host."""
+        if not self._valid():
+            return
+        if max_frames > 0:
+            for _ in range(max_frames):
+                if not self.step(Float32(1.0 / 60.0)):
+                    break
+        self._bridge()[unsafe_offset=0].finish_run(self._host_ctx)
 
 
 def scatter(

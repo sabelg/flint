@@ -23,8 +23,9 @@ from std.ffi import external_call
 from std.math import abs, isfinite
 from std.memory import bitcast
 from std.testing import assert_equal, assert_false, assert_true
-from flint.core.jobs import JobPool
-from flint.core.math import Vec3
+from flint.core.ecs import run_parallel_ctx as ecs_run_parallel_ctx
+from flint.core.jobs import JOB_SLOTS, JobPool, NO_JOB, run_parallel_ctx
+from flint.core.math import Quat, Vec3
 from flint.core.memory import (
     MEM_ENTITIES,
     mem_add,
@@ -906,6 +907,172 @@ def test_task8_schedule_and_resources() raises:
     assert_equal(Int(drop_buf[3]), 0)
 
 
+@fieldwise_init
+struct _ParSumCtx(Movable):
+    var out_ptr: Int
+
+
+def _par_write_worker(ctx_addr: Int, chunk: Int):
+    ref ctx = Pointer[_ParSumCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    var p = Pointer[Int64, MutAnyOrigin](unsafe_from_address=ctx.out_ptr)
+    p[unsafe_offset=chunk] = Int64(chunk + 1)
+
+
+def _noop_job(_ctx: Int, _chunk: Int):
+    pass
+
+
+def _order_log_a(
+    w: Pointer[World, MutAnyOrigin],
+    r: Pointer[Resources, MutAnyOrigin],
+    p: Pointer[JobPool, MutAnyOrigin],
+    c: Pointer[ParallelCommands, MutAnyOrigin],
+    ctx: Int,
+):
+    var base = Pointer[Int64, MutAnyOrigin](unsafe_from_address=ctx)
+    var idx = Int(base[unsafe_offset=0])
+    base[unsafe_offset=1 + idx] = Int64(10)
+    base[unsafe_offset=0] = Int64(idx + 1)
+    _ = w
+    _ = r
+    _ = p
+    _ = c
+
+
+def _order_log_b(
+    w: Pointer[World, MutAnyOrigin],
+    r: Pointer[Resources, MutAnyOrigin],
+    p: Pointer[JobPool, MutAnyOrigin],
+    c: Pointer[ParallelCommands, MutAnyOrigin],
+    ctx: Int,
+):
+    var base = Pointer[Int64, MutAnyOrigin](unsafe_from_address=ctx)
+    var idx = Int(base[unsafe_offset=0])
+    base[unsafe_offset=1 + idx] = Int64(20)
+    base[unsafe_offset=0] = Int64(idx + 1)
+    _ = w
+    _ = r
+    _ = p
+    _ = c
+
+
+def _net_replicate_check_sys(
+    w: Pointer[World, MutAnyOrigin],
+    _r: Pointer[Resources, MutAnyOrigin],
+    _p: Pointer[JobPool, MutAnyOrigin],
+    _c: Pointer[ParallelCommands, MutAnyOrigin],
+    ctx: Int,
+):
+    # Checks that TransformPlugin already propagated GlobalTransform before `flint.net.replicate` ran.
+    var out = Pointer[Int64, MutAnyOrigin](unsafe_from_address=ctx)
+    var e = Entity.from_bits(UInt64(out[unsafe_offset=0]))
+    var gt_opt = w[unsafe_offset=0].get_ptr[GlobalTransform](e)
+    if gt_opt and abs(gt_opt.value()[unsafe_offset=0].translation.x - Float32(7.5)) < Float32(1e-3):
+        out[unsafe_offset=1] = Int64(1)
+    else:
+        out[unsafe_offset=1] = Int64(-1)
+
+
+def test_task9_wave2c_layering_schedule_shear_and_slot_guard() raises:
+    # 1. `run_parallel_ctx` from `flint.core.jobs` AND re-exported from `flint.core.ecs`
+    var pool = JobPool()
+    _ = pool.start(2)
+    var vals1 = List[Int64](length=8, fill=0)
+    var ctx1 = _ParSumCtx(Int(vals1.unsafe_ptr()))
+    run_parallel_ctx(pool, 8, ctx1, _par_write_worker)
+    var vals2 = List[Int64](length=8, fill=0)
+    var ctx2 = _ParSumCtx(Int(vals2.unsafe_ptr()))
+    ecs_run_parallel_ctx(pool, 8, ctx2, _par_write_worker)
+    for i in range(8):
+        assert_equal(Int(vals1[i]), i + 1)
+        assert_equal(Int(vals2[i]), i + 1)
+    pool.stop()
+
+    # 2. Declarative schedule ordering: `add_system_before_name` / `add_system_after_name`
+    var log = List[Int64](length=8, fill=0)
+    var log_addr = Int(log.unsafe_ptr())
+    var app = EngineApp(AppConfig(headless=True, worker_threads=0))
+    var bit0 = BitSet256().with_bit(0)
+    # Register B first, then A declared BEFORE B -> A must execute before B despite reverse registration!
+    _ = app.add_system(STAGE_UPDATE, "sys.second", _order_log_b, writes=bit0, user_ctx=log_addr)
+    _ = app.add_system_before_name(
+        STAGE_UPDATE, "sys.first", "sys.second", _order_log_a, writes=bit0, user_ctx=log_addr
+    )
+    app.run(max_frames=1)
+    assert_equal(Int(log[0]), 2)
+    assert_equal(Int(log[1]), 10, "add_system_before_name must run sys.first before sys.second")
+    assert_equal(Int(log[2]), 20)
+
+    # 3. `TransformPlugin` declaratively precedes `flint.net.replicate` even if registered AFTER it
+    var app_net = EngineApp(AppConfig(headless=True, worker_threads=0))
+    var check_buf = List[Int64](length=4, fill=0)
+    var b_gt = app_net.world.bit_for[GlobalTransform]()
+    _ = app_net.add_system(
+        STAGE_POST_UPDATE,
+        "flint.net.replicate",
+        _net_replicate_check_sys,
+        reads=b_gt,
+        user_ctx=Int(check_buf.unsafe_ptr()),
+    )
+    app_net.add_plugin(TransformPlugin(snapshot_prev_in_fixed=False))
+    var ent = app_net.world.spawn()
+    _ = app_net.world.insert[LocalTransform](ent, LocalTransform(Vec3(7.5, 0.0, 0.0)))
+    _ = app_net.world.insert[GlobalTransform](ent, GlobalTransform())
+    check_buf[0] = Int64(ent.to_bits())
+    app_net.run(max_frames=1)
+    assert_equal(
+        Int(check_buf[1]),
+        1,
+        "TransformPlugin propagate_transforms must precede flint.net.replicate via declarative ordering",
+    )
+
+    # 4. Contradictory name-based ordering cycle is caught cleanly
+    var cyc = Schedule()
+    var s_x = cyc.add_system_before_name(STAGE_UPDATE, "named.x", "named.y", _noop_sys, writes=bit0)
+    var s_y = cyc.add_system_before_name(STAGE_UPDATE, "named.y", "named.x", _noop_sys, writes=bit0)
+    _ = s_x
+    _ = s_y
+    assert_true(cyc.stage_has_cycle(STAGE_UPDATE), "contradictory before_name constraints must report a cycle")
+
+    # 5. `GlobalTransform.compose_child` non-uniform scale + child rotation shear diagnostics
+    var parent_gt = GlobalTransform.from_local(
+        LocalTransform(Vec3(0.0, 0.0, 0.0), Quat.identity(), Vec3(3.0, 1.0, 1.0))
+    )
+    var child_rot = Quat.from_axis_angle(Vec3(0.0, 0.0, 1.0), Float32(0.78539816))  # 45 deg
+    var child_gt = parent_gt.compose_child(LocalTransform(Vec3(1.0, 0.0, 0.0), child_rot, Vec3(1.0, 1.0, 1.0)))
+    assert_true(child_gt.has_non_uniform_scale())
+    assert_true(child_gt.has_shear(), "non-uniform parent scale + rotated child produces matrix shear")
+    var col_s = child_gt.basis_column_scales()
+    # Both rotated X and Y basis vectors of child have length sqrt((3*cos45)^2 + (1*sin45)^2) = sqrt(5) ~ 2.236
+    assert_true(abs(col_s.x - Float32(2.236068)) < Float32(1e-3))
+    assert_true(abs(col_s.y - Float32(2.236068)) < Float32(1e-3))
+    assert_true(abs(col_s.z - Float32(1.0)) < Float32(1e-3))
+    var unrotated = parent_gt.compose_child(LocalTransform(Vec3(1.0, 0.0, 0.0), Quat.identity(), Vec3(2.0, 2.0, 2.0)))
+    assert_false(unrotated.has_shear(), "unrotated child under non-uniform parent must have no shear")
+
+    # 6. `JobPool.create` bounded exhaustion guard (JOB_SLOTS = 1024) returns NO_JOB instead of spinning forever
+    var sp = JobPool()
+    assert_true(sp.allocate())
+    var held = List[Int](capacity=JOB_SLOTS)
+    for _ in range(JOB_SLOTS):
+        var h = sp.create(_noop_job, 0, chunks=1)
+        assert_true(h != NO_JOB)
+        held.append(h)
+    var overflow = sp.create(_noop_job, 0, chunks=1)
+    assert_equal(overflow, NO_JOB, "1025th unsubmitted job must hit bounded guard and return NO_JOB")
+    assert_equal(sp.slot_exhaustions(), 1)
+    # Drain all 1024 jobs cleanly and confirm slot reuse succeeds afterward
+    for i in range(len(held)):
+        sp.submit(held[i])
+    for i in range(len(held)):
+        sp.wait(held[i])
+    var reused = sp.create(_noop_job, 0, chunks=1)
+    assert_true(reused != NO_JOB)
+    sp.submit(reused)
+    sp.wait(reused)
+    sp.stop()
+
+
 def main() raises:
     var pid = Int(external_call["getpid", Int32]())
     var tmp_root = "/tmp/flint_wave1c_hardening_" + String(pid)
@@ -927,6 +1094,8 @@ def main() raises:
     print("  [PASS] Task 7: glb_native & onnx parser safety")
     test_task8_schedule_and_resources()
     print("  [PASS] Task 8: EngineApp Kahn cycle detection, 0-relay fan-out, restore_pods & LIFO teardown")
+    test_task9_wave2c_layering_schedule_shear_and_slot_guard()
+    print("  [PASS] Task 9: Wave 2C run_parallel_ctx layering, declarative name ordering, shear diagnostics & JobPool slot guard")
     var rm_cmd = String("rm -rf ") + tmp_root
     _ = external_call["system", Int32](rm_cmd.as_c_string_span())
-    print("=== ALL 8 WAVE 1C HARDENING TESTS PASSED ===")
+    print("=== ALL 9 HARDENING TESTS PASSED ===")

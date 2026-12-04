@@ -16,9 +16,8 @@ Provides:
 """
 from std.collections import List
 from std.ffi import external_call
-from std.math import isfinite, max, min
-from flint.core.ecs import run_parallel_ctx
-from flint.core.jobs import JobPool
+from std.math import abs, isfinite, max, min, sqrt
+from flint.core.jobs import JobPool, run_parallel_ctx
 from flint.core.math import Vec3, Quat, Mat4
 from flint.core.serial import BlobWriter, BlobReader, fourcc
 from flint.core.transform import trs
@@ -265,6 +264,14 @@ struct GlobalTransform(SerializableComponent):
         return Self(local.to_mat4(), local.translation, local.rotation.normalized(), local.scale)
 
     def compose_child(self, local: LocalTransform) -> Self:
+        """Composes a child `LocalTransform` onto this world `GlobalTransform`.
+
+        `matrix` is the exact affine 4x4 world product (`self.matrix * local.to_mat4()`),
+        preserving full non-uniform scale and any resulting shear. `rotation` and `scale`
+        are fast TRS approximations exact when parent scale is uniform or child rotation
+        is identity; inspect `has_shear()` or `basis_column_scales()` when exact world
+        basis metrics are needed under rotated non-uniform parent scale.
+        """
         var m = self.matrix.multiply(local.to_mat4())
         var world_pos = Vec3(m.at(0, 3), m.at(1, 3), m.at(2, 3))
         var world_rot = (self.rotation * local.rotation).normalized()
@@ -274,6 +281,46 @@ struct GlobalTransform(SerializableComponent):
             self.scale.z * local.scale.z,
         )
         return Self(m^, world_pos, world_rot, world_scale)
+
+    def has_non_uniform_scale(self, eps: Float32 = 1e-4) -> Bool:
+        """Returns True if the stored TRS scale axes differ by more than `eps`."""
+        return (
+            abs(self.scale.x - self.scale.y) > eps
+            or abs(self.scale.y - self.scale.z) > eps
+            or abs(self.scale.z - self.scale.x) > eps
+        )
+
+    def basis_column_scales(self) -> Vec3:
+        """Returns the Euclidean lengths of the 3x3 basis columns of `self.matrix`."""
+        var c0 = Vec3(self.matrix.at(0, 0), self.matrix.at(1, 0), self.matrix.at(2, 0))
+        var c1 = Vec3(self.matrix.at(0, 1), self.matrix.at(1, 1), self.matrix.at(2, 1))
+        var c2 = Vec3(self.matrix.at(0, 2), self.matrix.at(1, 2), self.matrix.at(2, 2))
+        var sx = sqrt(max(Float32(0.0), c0.length_squared()))
+        var sy = sqrt(max(Float32(0.0), c1.length_squared()))
+        var sz = sqrt(max(Float32(0.0), c2.length_squared()))
+        var det = c0.dot(c1.cross(c2))
+        if det < Float32(0.0):
+            sx = -sx
+        return Vec3(sx, sy, sz)
+
+    def has_shear(self, eps: Float32 = 1e-3) -> Bool:
+        """Returns True if the upper-left 3x3 basis of `self.matrix` is non-orthogonal (sheared)."""
+        var c0 = Vec3(self.matrix.at(0, 0), self.matrix.at(1, 0), self.matrix.at(2, 0))
+        var c1 = Vec3(self.matrix.at(0, 1), self.matrix.at(1, 1), self.matrix.at(2, 1))
+        var c2 = Vec3(self.matrix.at(0, 2), self.matrix.at(1, 2), self.matrix.at(2, 2))
+        var l0 = sqrt(max(Float32(0.0), c0.length_squared()))
+        var l1 = sqrt(max(Float32(0.0), c1.length_squared()))
+        var l2 = sqrt(max(Float32(0.0), c2.length_squared()))
+        if l0 > Float32(1e-6) and l1 > Float32(1e-6):
+            if abs(c0.dot(c1)) / (l0 * l1) > eps:
+                return True
+        if l1 > Float32(1e-6) and l2 > Float32(1e-6):
+            if abs(c1.dot(c2)) / (l1 * l2) > eps:
+                return True
+        if l2 > Float32(1e-6) and l0 > Float32(1e-6):
+            if abs(c2.dot(c0)) / (l2 * l0) > eps:
+                return True
+        return False
 
     @always_inline
     def transform_point(self, p: Vec3) -> Vec3:
@@ -1100,14 +1147,6 @@ def _sys_propagate_transforms(
         )
 
 
-def _has_transform_system(app: EngineApp, stage: Int, name: StaticString) -> Bool:
-    ref sys = app.schedule.stages[stage].systems
-    for i in range(len(sys)):
-        if sys[i].name == name:
-            return True
-    return False
-
-
 struct TransformPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
     """Registers transform hierarchy components and parallel propagation systems in `EngineApp`."""
     var snapshot_prev_in_fixed: Bool
@@ -1125,8 +1164,8 @@ struct TransformPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
         var b_par = app.world.bit_for[Parent]()
         var b_dep = app.world.bit_for[HierarchyDepth]()
 
-        if self.snapshot_prev_in_fixed and not _has_transform_system(
-            app, STAGE_FIXED_UPDATE, "flint.scene.snapshot_prev_transforms"
+        if self.snapshot_prev_in_fixed and not app.has_system(
+            STAGE_FIXED_UPDATE, "flint.scene.snapshot_prev_transforms"
         ):
             _ = app.add_system(
                 STAGE_FIXED_UPDATE,
@@ -1139,14 +1178,16 @@ struct TransformPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
 
         # Non-exclusive parallel propagation: defers missing GlobalTransform insertion via
         # ParallelCommands so unrelated STAGE_POST_UPDATE systems can run concurrently.
-        if not _has_transform_system(app, STAGE_POST_UPDATE, "flint.scene.propagate_transforms"):
+        # Declaratively ordered before `flint.net.replicate` regardless of plugin order.
+        if not app.has_system(STAGE_POST_UPDATE, "flint.scene.propagate_transforms"):
             var prop_res_reads = List[UInt64]()
             prop_res_reads.append(WorldTickSyncResource.RESOURCE_ID)
             var prop_res_writes = List[UInt64]()
             prop_res_writes.append(TransformPropagationCache.RESOURCE_ID)
-            var prop_id = app.add_system(
+            _ = app.add_system_before_name(
                 STAGE_POST_UPDATE,
                 "flint.scene.propagate_transforms",
+                "flint.net.replicate",
                 _sys_propagate_transforms,
                 reads=b_loc.union(b_par).union(b_dep),
                 writes=b_gt,
@@ -1154,21 +1195,3 @@ struct TransformPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
                 res_reads=prop_res_reads,
                 res_writes=prop_res_writes,
             )
-            # Ensure `flint.scene.propagate_transforms` precedes `flint.net.replicate` in
-            # `STAGE_POST_UPDATE` even if `NetPlugin` was registered before `TransformPlugin`.
-            ref st_post = app.schedule.stages[STAGE_POST_UPDATE]
-            var found_net_idx = -1
-            for i in range(len(st_post.systems) - 1):
-                if st_post.systems[i].name == "flint.net.replicate":
-                    found_net_idx = i
-                    break
-            if found_net_idx >= 0:
-                var last_idx = len(st_post.systems) - 1
-                var prop_desc = st_post.systems[last_idx].copy()
-                var k = last_idx
-                while k > found_net_idx:
-                    st_post.systems[k] = st_post.systems[k - 1].copy()
-                    k -= 1
-                st_post.systems[found_net_idx] = prop_desc^
-                st_post.systems[found_net_idx + 1].explicit_after.append(prop_id)
-                st_post.dirty = True

@@ -25,8 +25,7 @@ from std.math import isfinite, min, max
 from std.sys import size_of
 from std.time import monotonic
 from flint.core.crash import install_crash_handler
-from flint.core.ecs import run_parallel_ctx
-from flint.core.jobs import JobPool, NO_JOB, default_worker_count
+from flint.core.jobs import JobPool, NO_JOB, default_worker_count, run_parallel_ctx
 from flint.core.profiler import ProfileTimeline, Profiler, ZONE_NONE, profile_ticks
 from flint.core.rng import DetRng
 from flint.ecs.world import (
@@ -499,6 +498,8 @@ struct SystemDescriptor(Copyable, Movable):
     var exclusive: Bool
     var user_ctx: Int
     var explicit_after: List[Int]
+    var explicit_after_names: List[String]
+    var explicit_before_names: List[String]
     var res_reads: List[UInt64]
     var res_writes: List[UInt64]
     var run_when_paused: Bool
@@ -691,6 +692,30 @@ struct _StageGraph(Movable):
                     _bm_set(exp_edges, i, j, words)
                     exp_adj[i].append(j)
                     exp_indeg[j] += 1
+            for k in range(len(self.systems[j].explicit_after_names)):
+                ref target_name = self.systems[j].explicit_after_names[k]
+                for i in range(n):
+                    if self.systems[i].name != target_name:
+                        continue
+                    if i == j:
+                        self._record_cycle_error(List[Int]())
+                        return
+                    if not _bm_test(exp_edges, i, j, words):
+                        _bm_set(exp_edges, i, j, words)
+                        exp_adj[i].append(j)
+                        exp_indeg[j] += 1
+            for k in range(len(self.systems[j].explicit_before_names)):
+                ref target_name = self.systems[j].explicit_before_names[k]
+                for i in range(n):
+                    if self.systems[i].name != target_name:
+                        continue
+                    if i == j:
+                        self._record_cycle_error(List[Int]())
+                        return
+                    if not _bm_test(exp_edges, j, i, words):
+                        _bm_set(exp_edges, j, i, words)
+                        exp_adj[j].append(i)
+                        exp_indeg[i] += 1
 
         var exp_order = _kahn_topo_order(n, exp_adj, exp_indeg)
         if len(exp_order) < n:
@@ -877,6 +902,8 @@ struct Schedule(Movable):
                 is_exclusive,
                 user_ctx,
                 after^,
+                List[String](),
+                List[String](),
                 res_reads.copy(),
                 res_writes.copy(),
                 run_when_paused,
@@ -894,6 +921,116 @@ struct Schedule(Movable):
                 self.stages[stage].systems[i].explicit_after.append(after_system_id)
                 self.stages[stage].dirty = True
                 return
+
+    def has_system(self, stage: Int, name: String) -> Bool:
+        """Returns True if a system with `name` is registered in `stage`."""
+        return self.find_system_id(stage, name) >= 0
+
+    def find_system_id(self, stage: Int, name: String) -> Int:
+        """Returns the ID of the first system matching `name` in `stage`, or `-1`."""
+        if stage < 0 or stage >= NUM_SCHEDULE_STAGES:
+            return -1
+        ref sys = self.stages[stage].systems
+        for i in range(len(sys)):
+            if sys[i].name == name:
+                return sys[i].id
+        return -1
+
+    def order_before_name(mut self, stage: Int, system_id: Int, target_name: String):
+        """Declares that `system_id` must execute before any system named `target_name` in `stage`
+        regardless of plugin or system registration order."""
+        if stage < 0 or stage >= NUM_SCHEDULE_STAGES or target_name.byte_length() == 0:
+            return
+        for i in range(len(self.stages[stage].systems)):
+            if self.stages[stage].systems[i].id == system_id:
+                self.stages[stage].systems[i].explicit_before_names.append(target_name)
+                self.stages[stage].dirty = True
+                return
+
+    def order_after_name(mut self, stage: Int, system_id: Int, target_name: String):
+        """Declares that `system_id` must execute after any system named `target_name` in `stage`
+        regardless of plugin or system registration order."""
+        if stage < 0 or stage >= NUM_SCHEDULE_STAGES or target_name.byte_length() == 0:
+            return
+        for i in range(len(self.stages[stage].systems)):
+            if self.stages[stage].systems[i].id == system_id:
+                self.stages[stage].systems[i].explicit_after_names.append(target_name)
+                self.stages[stage].dirty = True
+                return
+
+    def add_system_before_name(
+        mut self,
+        stage: Int,
+        name: String,
+        before_name: String,
+        fn_ptr: SystemFn,
+        reads: ComponentBitSet = ComponentBitSet(),
+        writes: ComponentBitSet = ComponentBitSet(),
+        exclusive: Bool = False,
+        user_ctx: Int = 0,
+        after_system_id: Int = -1,
+        res_reads: List[UInt64] = List[UInt64](),
+        res_writes: List[UInt64] = List[UInt64](),
+        parallel: Bool = False,
+        run_when_paused: Bool = False,
+        profile_zone: Int = ZONE_NONE,
+    ) -> Int:
+        """Adds a system ordered before any system named `before_name` in `stage`."""
+        var sid = self.add_system(
+            stage,
+            name,
+            fn_ptr,
+            reads,
+            writes,
+            exclusive,
+            user_ctx,
+            after_system_id,
+            res_reads,
+            res_writes,
+            parallel,
+            run_when_paused,
+            profile_zone,
+        )
+        if sid >= 0 and before_name.byte_length() > 0:
+            self.order_before_name(stage, sid, before_name)
+        return sid
+
+    def add_system_after_name(
+        mut self,
+        stage: Int,
+        name: String,
+        after_name: String,
+        fn_ptr: SystemFn,
+        reads: ComponentBitSet = ComponentBitSet(),
+        writes: ComponentBitSet = ComponentBitSet(),
+        exclusive: Bool = False,
+        user_ctx: Int = 0,
+        after_system_id: Int = -1,
+        res_reads: List[UInt64] = List[UInt64](),
+        res_writes: List[UInt64] = List[UInt64](),
+        parallel: Bool = False,
+        run_when_paused: Bool = False,
+        profile_zone: Int = ZONE_NONE,
+    ) -> Int:
+        """Adds a system ordered after any system named `after_name` in `stage`."""
+        var sid = self.add_system(
+            stage,
+            name,
+            fn_ptr,
+            reads,
+            writes,
+            exclusive,
+            user_ctx,
+            after_system_id,
+            res_reads,
+            res_writes,
+            parallel,
+            run_when_paused,
+            profile_zone,
+        )
+        if sid >= 0 and after_name.byte_length() > 0:
+            self.order_after_name(stage, sid, after_name)
+        return sid
 
     def compile_all(mut self):
         for s in range(NUM_SCHEDULE_STAGES):
@@ -1170,6 +1307,92 @@ struct EngineApp(Movable):
         return self.schedule.add_system(
             stage,
             name,
+            fn_ptr,
+            reads,
+            writes,
+            exclusive,
+            user_ctx,
+            after_system_id,
+            res_reads,
+            res_writes,
+            parallel,
+            run_when_paused,
+            zone,
+        )
+
+    def has_system(self, stage: Int, name: String) -> Bool:
+        """Returns True if a system named `name` is registered in `stage`."""
+        return self.schedule.has_system(stage, name)
+
+    def find_system_id(self, stage: Int, name: String) -> Int:
+        """Returns the ID of the first system matching `name` in `stage`, or `-1`."""
+        return self.schedule.find_system_id(stage, name)
+
+    def order_before_name(mut self, stage: Int, system_id: Int, target_name: String):
+        """Declares that `system_id` runs before any system named `target_name` in `stage`."""
+        self.schedule.order_before_name(stage, system_id, target_name)
+
+    def order_after_name(mut self, stage: Int, system_id: Int, target_name: String):
+        """Declares that `system_id` runs after any system named `target_name` in `stage`."""
+        self.schedule.order_after_name(stage, system_id, target_name)
+
+    def add_system_before_name(
+        mut self,
+        stage: Int,
+        name: String,
+        before_name: String,
+        fn_ptr: SystemFn,
+        reads: ComponentBitSet = ComponentBitSet(),
+        writes: ComponentBitSet = ComponentBitSet(),
+        exclusive: Bool = False,
+        user_ctx: Int = 0,
+        after_system_id: Int = -1,
+        res_reads: List[UInt64] = List[UInt64](),
+        res_writes: List[UInt64] = List[UInt64](),
+        parallel: Bool = False,
+        run_when_paused: Bool = False,
+    ) -> Int:
+        """Adds a system ordered before any system named `before_name` in `stage`."""
+        var zone = self.profiler.register_zone(name)
+        return self.schedule.add_system_before_name(
+            stage,
+            name,
+            before_name,
+            fn_ptr,
+            reads,
+            writes,
+            exclusive,
+            user_ctx,
+            after_system_id,
+            res_reads,
+            res_writes,
+            parallel,
+            run_when_paused,
+            zone,
+        )
+
+    def add_system_after_name(
+        mut self,
+        stage: Int,
+        name: String,
+        after_name: String,
+        fn_ptr: SystemFn,
+        reads: ComponentBitSet = ComponentBitSet(),
+        writes: ComponentBitSet = ComponentBitSet(),
+        exclusive: Bool = False,
+        user_ctx: Int = 0,
+        after_system_id: Int = -1,
+        res_reads: List[UInt64] = List[UInt64](),
+        res_writes: List[UInt64] = List[UInt64](),
+        parallel: Bool = False,
+        run_when_paused: Bool = False,
+    ) -> Int:
+        """Adds a system ordered after any system named `after_name` in `stage`."""
+        var zone = self.profiler.register_zone(name)
+        return self.schedule.add_system_after_name(
+            stage,
+            name,
+            after_name,
             fn_ptr,
             reads,
             writes,

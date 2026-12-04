@@ -30,7 +30,8 @@ from flint.render.render_world import (
     RenderWorld,
     ScalableRenderer,
 )
-from flint.sketch.host import SketchHostContext
+from flint.sketch._bridge import compute_sketch_abi_layout_hash
+from flint.sketch.host import SketchHostBridgeResource, SketchHostContext
 from flint.sketch.stage import StageStateResource
 
 
@@ -509,9 +510,128 @@ def test_hot_reload_release_o3_guest_and_scatter() raises:
     _ = external_call["system", Int32](rm_cmd.as_c_string_span())
 
 
+def _parity_guest_source() -> String:
+    var s = String("from flint.core.math import Vec3\n")
+    s += "from flint.procedural.shapes import box, grid\n"
+    s += "from flint.procedural.textures import mat_clay, mat_pbr\n"
+    s += "from flint.sketch.guest import Stage3D, scatter\n\n"
+    s += "def _on_frame(mut stage: Stage3D, _dt: Float32):\n"
+    s += '    var c = stage.state_get_i64("parity.ticks", Int64(0)) + Int64(1)\n'
+    s += '    stage.state_set_i64("parity.ticks", c)\n'
+    s += '    var p = stage.state_get_vec3("parity.pos", Vec3(0.0, 0.0, 0.0))\n'
+    s += '    stage.state_set_vec3("parity.pos", Vec3(p.x + Float32(1.0), p.y, p.z))\n\n'
+    s += "def _flint_user_sketch_main():\n"
+    s += '    var stage = Stage3D("ParityGuest", width=160, height=90, mood="golden_hour", headless=True)\n'
+    s += '    _ = stage.tweak_number("alpha", Float32(1.0), Float32(0.0), Float32(10.0), Float32(0.5))\n'
+    s += '    _ = stage.tweak_color("tint", Vec3(0.2, 0.4, 0.6))\n'
+    s += '    _ = stage.tweak_vec3("offset", Vec3(1.0, 2.0, 3.0), Float32(-10.0), Float32(10.0), Float32(0.5))\n'
+    s += '    var ch0 = 1 if stage.tweak_changed("alpha") else 0\n'
+    s += '    _ = stage.tweak_set("alpha", Float32(3.5))\n'
+    s += '    var ch1 = 1 if stage.tweak_changed("alpha") else 0\n'
+    s += '    var ch2 = 1 if stage.tweak_changed("alpha") else 0\n'
+    s += '    stage.state_set_i64("parity.ch_flags", Int64(ch0 * 100 + ch1 * 10 + ch2))\n'
+    s += '    _ = stage.tweak_set_color("tint", Vec3(0.8, 0.3, 0.1))\n'
+    s += '    var cch = 1 if stage.tweak_changed("tint") else 0\n'
+    s += '    stage.state_set_i64("parity.color_changed", Int64(cch))\n'
+    s += '    _ = stage.tweak_set_vec3("offset", Vec3(-2.0, 4.0, -6.0))\n'
+    s += '    var vch = 1 if stage.tweak_changed("offset") else 0\n'
+    s += '    stage.state_set_i64("parity.vec3_changed", Int64(vch))\n'
+    s += "    var blob = List[UInt8]()\n"
+    s += "    blob.append(UInt8(0xCA))\n"
+    s += "    blob.append(UInt8(0xFE))\n"
+    s += "    blob.append(UInt8(0xBA))\n"
+    s += "    blob.append(UInt8(0xBE))\n"
+    s += "    stage.set_state_bytes(blob)\n"
+    s += "    var rb = stage.get_state_bytes()\n"
+    s += '    stage.state_set_i64("parity.blob_check", Int64(len(rb) * 256 + Int(rb[0])) if len(rb) > 0 else Int64(0))\n'
+    s += '    stage.state_set_i64("parity.big_i64", Int64(0x1122334455667788))\n'
+    s += "    var ground = grid(Float32(40.0), Float32(40.0), 4, 4, True)\n"
+    s += "    var hs = scatter(stage, box(Float32(0.1), Float32(0.1), Float32(0.1)), mat_pbr(Vec3(0.6, 0.7, 0.8), Float32(0.5)), ground, count=16500, min_dist=Float32(0.0), seed=7)\n"
+    s += '    stage.state_set_i64("parity.scatter_len", Int64(len(hs)))\n'
+    s += '    stage.state_set_i64("parity.scatter_last_valid", Int64(1) if (len(hs) == 16500 and hs[16499] >= 0) else Int64(0))\n'
+    s += "    stage.on_frame(_on_frame)\n"
+    s += "    _ = stage.step(Float32(1.0 / 60.0))\n"
+    s += "    stage.run(max_frames=3)\n"
+    return s + _guest_footer_main(False)
+
+
+def test_abi_layout_hash_and_guest_native_parity() raises:
+    var info = _resolve_mojo_and_env()
+    var mojo_bin = info[0]
+    var mojo_prefix = info[1]
+    assert_true(mojo_bin.byte_length() > 0, "mojo compiler binary not found")
+
+    var pid = String(Int(external_call["getpid", Int32]()))
+    var tmp_dir = "/tmp/flint-v5-sketch-hr-parity-" + pid
+    assert_true(make_dirs(tmp_dir))
+
+    var parity_mojo = tmp_dir + "/parity.mojo"
+    var parity_so = tmp_dir + "/parity.so"
+    assert_true(_write_text(parity_mojo, _parity_guest_source()))
+    var tp = _compile_guest_so(mojo_bin, mojo_prefix, parity_mojo, parity_so, "-O0")
+    assert_true(tp > 0.0 and tp < 10.0, "parity guest compile failed or too slow: " + String(tp))
+    print("  [INFO] Parity guest .so -O0 compile time: " + String(tp) + "s")
+
+    var host = SketchHostContext(
+        title="V5 Parity & ABI Test",
+        width=160,
+        height=90,
+        mood="golden_hour",
+        headless=True,
+        tier=RENDER_TIER_0_HEADLESS_SIMD,
+        stage_prefix=tmp_dir + "/hr-parity-stage",
+    )
+
+    # 1. Tampered abi_layout_hash must be rejected cleanly by guest handshake
+    var expected_hash = compute_sketch_abi_layout_hash()
+    assert_true(expected_hash != UInt64(0))
+    var br_opt = host.stage.app.resources.get_ptr_mut[SketchHostBridgeResource]()
+    assert_true(Bool(br_opt))
+    assert_equal(br_opt.value()[unsafe_offset=0].bridge.abi_layout_hash, expected_hash)
+    br_opt.value()[unsafe_offset=0].bridge.abi_layout_hash = expected_hash ^ UInt64(0xFF)
+    assert_false(br_opt.value()[unsafe_offset=0].bridge.is_valid())
+    assert_false(host.load_or_reload(parity_so), "guest must reject tampered abi_layout_hash")
+    br_opt.value()[unsafe_offset=0].bridge.abi_layout_hash = expected_hash
+
+    # 2. Valid ABI hash loads cleanly and exercises full guest/native parity
+    assert_true(host.load_or_reload(parity_so), host.hot_reload.last_error)
+
+    # 1 explicit step() + 3 frames from run(max_frames=3) = 4 ticks
+    assert_equal(host.stage.state_get_i64("parity.ticks"), Int64(4))
+    assert_true(abs(host.stage.state_get_vec3("parity.pos").x - Float32(4.0)) < Float32(1e-4))
+    assert_equal(host.stage.state_get_i64("parity.big_i64"), Int64(0x1122334455667788))
+    assert_equal(host.stage.state_get_i64("parity.blob_check"), Int64(4 * 256 + 0xCA))
+    var got_blob = host.stage.get_state_bytes()
+    assert_equal(len(got_blob), 4)
+    assert_equal(Int(got_blob[3]), 0xBE)
+
+    # Tweak changed/color/vec3 parity
+    assert_equal(host.stage.state_get_i64("parity.ch_flags"), Int64(10))  # ch0=0, ch1=1, ch2=0
+    assert_equal(host.stage.state_get_i64("parity.color_changed"), Int64(1))
+    assert_equal(host.stage.state_get_i64("parity.vec3_changed"), Int64(1))
+    var c = host.stage.tweak_get_color("tint")
+    assert_true(abs(c.x - Float32(0.8)) < Float32(0.02))
+    assert_true(abs(c.y - Float32(0.3)) < Float32(0.02))
+    assert_true(abs(c.z - Float32(0.1)) < Float32(0.02))
+    var v = host.stage.tweak_get_vec3("offset")
+    assert_true(abs(v.x - Float32(-2.0)) < Float32(0.05))
+    assert_true(abs(v.y - Float32(4.0)) < Float32(0.05))
+    assert_true(abs(v.z - Float32(-6.0)) < Float32(0.05))
+
+    # Chunked scatter > 16,384 instances without truncation
+    assert_equal(host.stage.state_get_i64("parity.scatter_len"), Int64(16500))
+    assert_equal(host.stage.state_get_i64("parity.scatter_last_valid"), Int64(1))
+
+    host.shutdown()
+    var rm_cmd = "rm -rf '" + tmp_dir + "'"
+    _ = external_call["system", Int32](rm_cmd.as_c_string_span())
+
+
 def main() raises:
     print("[Flint v5] Sketch Hot-Reload Suite")
     test_hot_reload_host_lifecycle_and_state_preservation()
     print("  [PASS] (1) Guest .so build, HotReloadHost generation bump, camera/TweakPanel preservation, resource reset, rollback & PNG diff")
     test_hot_reload_release_o3_guest_and_scatter()
     print("  [PASS] (2) Release -O3 guest .so add/scatter/register_material load, reload & PNG diff")
+    test_abi_layout_hash_and_guest_native_parity()
+    print("  [PASS] (3) Hashed C-ABI layout rejection & guest/native parity (step, run(max_frames), >16384 scatter, tweaks & typed state)")

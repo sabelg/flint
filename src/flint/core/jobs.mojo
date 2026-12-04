@@ -49,6 +49,7 @@ comptime PROFILER_WORD: Int = STOP_WORD + 1  # shares a line with a word that ne
 comptime WORKERS_WORD: Int = STOP_WORD + 2
 comptime START_GATE_WORD: Int = STOP_WORD + 3
 comptime MAIN_TID_WORD: Int = STOP_WORD + 4
+comptime SLOT_EXHAUSTIONS_WORD: Int = STOP_WORD + 5
 comptime COMPLETED_WORD: Int = CACHE_LINE_WORDS * 4
 comptime HELPED_WORD: Int = CACHE_LINE_WORDS * 5
 comptime THREADS_WORD: Int = CACHE_LINE_WORDS * 6
@@ -112,6 +113,9 @@ comptime STATE_LIVE: Int = 2
 comptime MAX_CHUNKS: Int = 1048575
 comptime TICKET_GENERATIONS: Int = 0x7FFFFF  # keeps the ticket word positive
 comptime SPINS_BEFORE_SLEEP: Int = 64  # low-latency yielding before sleeping on futex
+comptime _SERIAL_SLOT_STALL_SWEEPS: Int = 2
+comptime _ALL_IDLE_SLOT_STALL_SWEEPS: Int = 4
+comptime _MAX_SLOT_STALL_SWEEPS: Int = 2048
 comptime WORKER_STACK_BYTES: Int = 8 << 20  # a simulation tick needs the main thread's stack
 
 comptime SYS_FUTEX: Int = 202 if CompilationTarget.is_x86() else 98
@@ -616,22 +620,72 @@ struct JobPool(Movable):
             return 0
         return Int(self.word(HELPED_WORD)[unsafe_offset=0].load())
 
+    def slot_exhaustions(self) -> Int:
+        """Number of times `create` hit the bounded guard because all `JOB_SLOTS` were occupied."""
+        if self.address == 0:
+            return 0
+        return Int(self.word(SLOT_EXHAUSTIONS_WORD)[unsafe_offset=0].load())
+
     # ---- building the graph ----
 
     def create(self, run: JobBody, context: Int, chunks: Int = 1, zone: Int = ZONE_NONE) -> Int:
-        """Reserve a job. It cannot run until `submit`, so dependencies can be added."""
+        """Reserve a job. It cannot run until `submit`, so dependencies can be added.
+
+        Returns `NO_JOB` (with a diagnostic and incremented `slot_exhaustions()`) if all
+        `JOB_SLOTS` (1024) are occupied and no ready work is draining slots.
+        """
         if self.address == 0:
             return NO_JOB
         var r = self._ref()
         var slot = 0
         var tries = 0
+        var last_completed = self.word(COMPLETED_WORD)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()
+        var stalled_sweeps = 0
+        var all_idle_sweeps = 0
         while True:
             slot = Int(self.word(NEXT_SLOT_WORD)[unsafe_offset=0].fetch_add(1)) & (JOB_SLOTS - 1)
             var state = self.slot_word(slot, SLOT_STATE)[unsafe_offset=0].load()
             if state == Int64(STATE_FREE) and self.slot_word(slot, SLOT_STATE)[unsafe_offset=0].compare_exchange(state, Int64(STATE_BUILDING)):
                 break
             tries += 1
-            if tries % JOB_SLOTS == 0 and not r.help():
+            if tries % JOB_SLOTS == 0:
+                if r.stopping():
+                    _ = self.word(SLOT_EXHAUSTIONS_WORD)[unsafe_offset=0].fetch_add(1)
+                    return NO_JOB
+                if r.help():
+                    stalled_sweeps = 0
+                    all_idle_sweeps = 0
+                    last_completed = self.word(COMPLETED_WORD)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()
+                    continue
+                var cur_completed = self.word(COMPLETED_WORD)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()
+                if cur_completed != last_completed:
+                    last_completed = cur_completed
+                    stalled_sweeps = 0
+                    all_idle_sweeps = 0
+                else:
+                    stalled_sweeps += 1
+                    var n_workers = r.worker_count()
+                    var exhausted = False
+                    if n_workers == 0:
+                        exhausted = stalled_sweeps >= _SERIAL_SLOT_STALL_SWEEPS
+                    else:
+                        var sleepers = Int(self.word(SLEEPERS_WORD)[unsafe_offset=0].load[ordering=Ordering.SEQUENTIAL]())
+                        if sleepers >= n_workers and not r.has_any_work():
+                            all_idle_sweeps += 1
+                        else:
+                            all_idle_sweeps = 0
+                        exhausted = (
+                            all_idle_sweeps >= _ALL_IDLE_SLOT_STALL_SWEEPS
+                            or stalled_sweeps >= _MAX_SLOT_STALL_SWEEPS
+                        )
+                    if exhausted:
+                        _ = self.word(SLOT_EXHAUSTIONS_WORD)[unsafe_offset=0].fetch_add(1)
+                        print(
+                            "[Flint JobPool] ERROR: all",
+                            JOB_SLOTS,
+                            "job slots exhausted with no ready work progressing; returning NO_JOB",
+                        )
+                        return NO_JOB
                 _ = external_call["sched_yield", Int32]()
         var generation = Int(self.slot_word(slot, SLOT_GENERATION)[unsafe_offset=0].load()) + 1
         self.slot_word(slot, SLOT_GENERATION)[unsafe_offset=0].store(Int64(generation))
@@ -711,6 +765,11 @@ struct JobPool(Movable):
                 body(context, chunk)
             return
         var job = self.create(body, context, chunks, zone)
+        if job == NO_JOB:
+            set_sim_float_mode()
+            for chunk in range(chunks):
+                body(context, chunk)
+            return
         self.submit(job)
         self.wait(job)
 
@@ -934,3 +993,20 @@ def run_jobs_affine(pool_address: Int, body: JobBody, context: Int, chunks: Int,
     set_sim_float_mode()
     for chunk in range(chunks):
         body(context, chunk)
+
+
+def run_parallel_ctx[CtxType: Movable](
+    mut pool: JobPool,
+    job_count: Int,
+    mut ctx: CtxType,
+    worker_fn: JobBody,
+):
+    """Dispatches `job_count` parallel jobs while anchoring `ctx` alive across the worker barrier.
+
+    Prevents Mojo's eager ASAP value destruction from freeing stack context structs
+    before worker threads finish reading `ctx_addr`.
+    """
+    var ctx_addr = Int(Pointer(to=ctx))
+    run_jobs_affine(Int(Pointer(to=pool)), worker_fn, ctx_addr, job_count)
+    var keep_alive_anchor = Int(Pointer(to=ctx))
+    _ = keep_alive_anchor

@@ -30,6 +30,7 @@ simulation. A game that feeds a tweak into a tick reads it between ticks, as
 """
 from std.math import abs, isfinite, sqrt
 from flint.app.engine_app import Resource
+from flint.core.math import Vec3
 from flint.ecs.world import comp_hash64
 from flint.platform.input import InputState
 from flint.platform.os import read_bytes, write_bytes
@@ -91,6 +92,7 @@ struct Tweak(Copyable, Movable):
     var max_value: Float32
     var step: Float32
     var options: List[String]
+    var dirty: Bool
 
     def group(self) -> String:
         var dot = self.name.find(".")
@@ -378,26 +380,53 @@ struct TweakPanel(Resource, Movable):
         var lo = min(min_value, max_value)
         var hi = max(min_value, max_value)
         var d = max(lo, min(hi, default))
-        return self._add(Tweak(name, TWEAK_NUMBER, d, d, lo, hi, max(Float32(0), step), List[String]()))
+        return self._add(Tweak(name, TWEAK_NUMBER, d, d, lo, hi, max(Float32(0), step), List[String](), False))
 
     def integer(mut self, name: String, default: Int, min_value: Int, max_value: Int) -> Int:
         var lo = Float32(min(min_value, max_value))
         var hi = Float32(max(min_value, max_value))
         var d = max(lo, min(hi, Float32(default)))
-        return self._add(Tweak(name, TWEAK_INTEGER, d, d, lo, hi, Float32(1), List[String]()))
+        return self._add(Tweak(name, TWEAK_INTEGER, d, d, lo, hi, Float32(1), List[String](), False))
 
     def toggle(mut self, name: String, default: Bool = False) -> Int:
         var d = Float32(1) if default else Float32(0)
-        return self._add(Tweak(name, TWEAK_TOGGLE, d, d, Float32(0), Float32(1), Float32(1), List[String]()))
+        return self._add(Tweak(name, TWEAK_TOGGLE, d, d, Float32(0), Float32(1), Float32(1), List[String](), False))
 
     def choice(mut self, name: String, var options: List[String], default: Int = 0) -> Int:
         var n = max(1, len(options))
         var d = Float32(max(0, min(n - 1, default)))
-        return self._add(Tweak(name, TWEAK_CHOICE, d, d, Float32(0), Float32(n - 1), Float32(1), options^))
+        return self._add(Tweak(name, TWEAK_CHOICE, d, d, Float32(0), Float32(n - 1), Float32(1), options^, False))
 
     def action(mut self, name: String) -> Int:
         """A button. `fired` reads its clicks."""
-        return self._add(Tweak(name, TWEAK_ACTION, Float32(0), Float32(0), Float32(0), Float32(1 << 20), Float32(1), List[String]()))
+        return self._add(Tweak(name, TWEAK_ACTION, Float32(0), Float32(0), Float32(0), Float32(1 << 20), Float32(1), List[String](), False))
+
+    def color(mut self, name: String, default_rgb: Vec3) -> Int:
+        """Registers an RGB `[0, 1]` color as three channel sliders (`<name>.r`, `.g`, `.b`)."""
+        var r = default_rgb.x if isfinite(default_rgb.x) else Float32(1.0)
+        var g = default_rgb.y if isfinite(default_rgb.y) else Float32(1.0)
+        var b = default_rgb.z if isfinite(default_rgb.z) else Float32(1.0)
+        var idx = self.number(name + ".r", r, Float32(0.0), Float32(1.0), Float32(0.01))
+        _ = self.number(name + ".g", g, Float32(0.0), Float32(1.0), Float32(0.01))
+        _ = self.number(name + ".b", b, Float32(0.0), Float32(1.0), Float32(0.01))
+        return idx
+
+    def vec3(
+        mut self,
+        name: String,
+        default_v3: Vec3,
+        min_v: Float32 = -10.0,
+        max_v: Float32 = 10.0,
+        step: Float32 = 0.0,
+    ) -> Int:
+        """Registers a 3D vector as three axis sliders (`<name>.x`, `.y`, `.z`)."""
+        var x = default_v3.x if isfinite(default_v3.x) else Float32(0.0)
+        var y = default_v3.y if isfinite(default_v3.y) else Float32(0.0)
+        var z = default_v3.z if isfinite(default_v3.z) else Float32(0.0)
+        var idx = self.number(name + ".x", x, min_v, max_v, step)
+        _ = self.number(name + ".y", y, min_v, max_v, step)
+        _ = self.number(name + ".z", z, min_v, max_v, step)
+        return idx
 
     def get(self, name: String) -> Float32:
         var i = self.find(name)
@@ -405,6 +434,62 @@ struct TweakPanel(Resource, Movable):
 
     def get_int(self, name: String) -> Int:
         return Int(self.get(name))
+
+    def get_color(self, name: String) -> Vec3:
+        """Reads an RGB color registered with `color(name, ...)`."""
+        return Vec3(self.get(name + ".r"), self.get(name + ".g"), self.get(name + ".b"))
+
+    def set_color(mut self, name: String, rgb: Vec3) -> Bool:
+        """Updates an RGB color registered with `color(name, ...)`."""
+        var ok_r = self.set(name + ".r", rgb.x)
+        var ok_g = self.set(name + ".g", rgb.y)
+        var ok_b = self.set(name + ".b", rgb.z)
+        return ok_r and ok_g and ok_b
+
+    def get_vec3(self, name: String) -> Vec3:
+        """Reads a 3D vector registered with `vec3(name, ...)`."""
+        return Vec3(self.get(name + ".x"), self.get(name + ".y"), self.get(name + ".z"))
+
+    def set_vec3(mut self, name: String, v: Vec3) -> Bool:
+        """Updates a 3D vector registered with `vec3(name, ...)`."""
+        var ok_x = self.set(name + ".x", v.x)
+        var ok_y = self.set(name + ".y", v.y)
+        var ok_z = self.set(name + ".z", v.z)
+        return ok_x and ok_y and ok_z
+
+    def changed(mut self, name: String) -> Bool:
+        """True once after `name` (or any channel of a `color`/`vec3` tweak) changes value."""
+        var i = self.find(name)
+        if i >= 0:
+            var was = self.tweaks[i].dirty
+            self.tweaks[i].dirty = False
+            return was
+        var any_dirty = False
+        var ir = self.find(name + ".r")
+        var ig = self.find(name + ".g")
+        var ib = self.find(name + ".b")
+        if ir >= 0 and self.tweaks[ir].dirty:
+            self.tweaks[ir].dirty = False
+            any_dirty = True
+        if ig >= 0 and self.tweaks[ig].dirty:
+            self.tweaks[ig].dirty = False
+            any_dirty = True
+        if ib >= 0 and self.tweaks[ib].dirty:
+            self.tweaks[ib].dirty = False
+            any_dirty = True
+        var ix = self.find(name + ".x")
+        var iy = self.find(name + ".y")
+        var iz = self.find(name + ".z")
+        if ix >= 0 and self.tweaks[ix].dirty:
+            self.tweaks[ix].dirty = False
+            any_dirty = True
+        if iy >= 0 and self.tweaks[iy].dirty:
+            self.tweaks[iy].dirty = False
+            any_dirty = True
+        if iz >= 0 and self.tweaks[iz].dirty:
+            self.tweaks[iz].dirty = False
+            any_dirty = True
+        return any_dirty
 
     def on(self, name: String) -> Bool:
         return self.get(name) != 0
@@ -456,6 +541,7 @@ struct TweakPanel(Resource, Movable):
                 v = _snap(kind, value, lo, hi, step)
         if v != self.tweaks[index].value:
             self.tweaks[index].value = v
+            self.tweaks[index].dirty = True
             self.revision += 1
         return True
 
