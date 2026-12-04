@@ -776,8 +776,83 @@ def test_unified_mcp_tool_event_and_replay_queue() raises:
 
     var replays = studio.take_mcp_replays()
     assert_equal(len(replays), 1)
+    assert_equal(replays[0].effective_client_key(), 7)
+    assert_equal(replays[0].tool_name, "ecs.spawn_entity")
+    assert_equal(replays[0].params_json, '{"name":"ReplayBox"}')
     assert_equal(len(studio.mcp_replay_queue), 0)
-    assert_equal(len(studio.mcp_replay_tool), 0, "take_mcp_replays clears legacy mirrors too")
+    assert_equal(len(studio.take_mcp_replays()), 0)
+
+
+def test_pie_cloned_world_isolation_and_instant_restore() raises:
+    """PIE runs against a cloned runtime `World` + `PhysicsWorld` while the untouched authoring
+    `World` stays parked and inspectable via `has_isolated_pie_world()` / `authoring_world_hash()`."""
+    var studio = FlintStudioState()
+    var hero_id = studio.spawn_entity("Hero", Vec3(1.0, 4.0, 2.0))
+    var prop_id = studio.spawn_entity("Crate", Vec3(-2.0, 1.5, 0.5))
+    studio.select_entity(hero_id)
+    studio._sync_ecs_and_physics()
+
+    var pre_hash = studio.state_hash()
+    var pre_count = studio.live_entity_count()
+    assert_false(studio.has_isolated_pie_world(), "not isolated before PIE")
+    assert_equal(studio.authoring_world_hash(), pre_hash)
+
+    assert_true(studio.pie_play())
+    assert_true(studio.has_isolated_pie_world(), "PIE activates isolated runtime World")
+    assert_equal(studio.authoring_world_hash(), pre_hash)
+
+    # Heavily mutate runtime PIE world: step simulation, move Hero, despawn Crate, spawn runtime entities
+    assert_equal(studio.pie_step(8), 8)
+    var hero_e = studio.resolve_entity(hero_id)
+    assert_true(hero_e.valid())
+    _ = studio.app.world.insert[LocalTransform](
+        hero_e,
+        LocalTransform(Vec3(99.0, -42.0, 77.0), Quat.identity(), Vec3(3.0, 3.0, 3.0)),
+    )
+    var prop_e = studio.resolve_entity(prop_id)
+    assert_true(prop_e.valid())
+    _ = studio.app.world.despawn(prop_e)
+    var rt_spawn_e = studio.app.world.spawn_empty()
+    _ = studio.app.world.insert[LocalTransform](
+        rt_spawn_e, LocalTransform(Vec3(10.0, 20.0, 30.0), Quat.identity(), Vec3(1.0, 1.0, 1.0))
+    )
+    _ = studio.app.world.insert[StudioEntityMetaComponent](
+        rt_spawn_e, StudioEntityMetaComponent(name="RuntimeOnlyBullet")
+    )
+    studio._sync_compat_view()
+
+    # Runtime world diverged, while parked authoring World hash stayed bit-identical!
+    assert_true(studio.state_hash() != pre_hash, "runtime PIE world must diverge from authoring hash")
+    assert_equal(
+        studio.authoring_world_hash(),
+        pre_hash,
+        "parked authoring World hash must stay bit-identical during PIE mutations",
+    )
+    assert_false(studio.app.world.is_alive(prop_e), "Crate despawned in runtime PIE world")
+    assert_true(
+        studio.pie_authoring_world.value().is_alive(prop_e),
+        "Crate remains alive in untouched parked authoring World",
+    )
+
+    # Stop PIE -> swaps untouched authoring World back instantaneously & releases runtime world
+    assert_true(studio.pie_stop())
+    assert_false(studio.has_isolated_pie_world(), "PIE stop releases isolated backup slot")
+    assert_true(studio.pie.last_restore_verified)
+    assert_equal(studio.state_hash(), pre_hash)
+    assert_equal(studio.authoring_world_hash(), pre_hash)
+    assert_equal(studio.live_entity_count(), pre_count)
+    assert_true(studio.is_alive_id(hero_id))
+    assert_true(studio.is_alive_id(prop_id))
+    assert_true(abs(studio.entities[hero_id].translation.x - Float32(1.0)) < Float32(1.0e-4))
+    assert_true(abs(studio.entities[hero_id].translation.y - Float32(4.0)) < Float32(1.0e-4))
+    assert_equal(studio.selected_entity_id, hero_id)
+
+    # Aborting PIE via new_scene(force=True) also releases the isolated authoring backup cleanly
+    assert_true(studio.pie_play())
+    assert_true(studio.has_isolated_pie_world())
+    assert_true(studio.new_scene(force=True))
+    assert_false(studio.has_isolated_pie_world())
+    assert_false(studio.pie_stop())
 
 
 def main() raises:
@@ -817,4 +892,6 @@ def main() raises:
     print("[PASS] test_dirty_entity_compat_view_refresh")
     test_unified_mcp_tool_event_and_replay_queue()
     print("[PASS] test_unified_mcp_tool_event_and_replay_queue")
+    test_pie_cloned_world_isolation_and_instant_restore()
+    print("[PASS] test_pie_cloned_world_isolation_and_instant_restore")
     print("[PASS] test_studio_scene_integrity: scene data integrity, undo and save hold")

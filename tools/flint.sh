@@ -642,6 +642,9 @@ verify_no_orphan_tests() {
         return 1
     fi
     echo "[Flint] Anti-orphan test check passed (0 unregistered tests/test_*.mojo)."
+    if [[ -f "${ROOT}/tools/flint_cli.py" ]] && command -v python3 >/dev/null 2>&1; then
+        python3 "${ROOT}/tools/flint_cli.py" --check-orphans --e2e-only || return 1
+    fi
     return 0
 }
 
@@ -830,6 +833,17 @@ cmd_test() {
         shift
         resolve_mojo
         MOJO="$MOJO_BIN" bash "${ROOT}/tests/e2e_creative_3d/run_all.sh" "$@"
+    elif [[ "$sub" == "e2e-all" ]]; then
+        shift
+        resolve_mojo
+        MOJO="$MOJO_BIN" python3 "${ROOT}/tools/flint_cli.py" --suite all "$@"
+    elif [[ "$sub" == "e2e-opaque" ]]; then
+        shift
+        resolve_mojo
+        MOJO="$MOJO_BIN" python3 "${ROOT}/tools/flint_cli.py" --suite e2e_opaque "$@"
+    elif [[ "$sub" == "e2e-list" ]]; then
+        shift
+        python3 "${ROOT}/tools/flint_cli.py" --list "$@"
     else
         cmd_build test
         echo "[Flint] Running Flint Engine test suite..."
@@ -3897,6 +3911,9 @@ case "$subcmd" in
         echo "  test [unit|e2e|v5|studio|--check-orphans] Build and run standalone Flint Engine verification suites"
         echo "  test e2e-studio [--all|--extended|runner args]  Studio e2e tiers (gate: 1; --extended: 2-4)"
         echo "  test e2e-creative-3d [runner args]              Creative 3D e2e tiers (tests/e2e_creative_3d)"
+        echo "  test e2e-opaque [--strict|--tier N|--jobs N|--json]  Standalone opaque E2E suite (tests/e2e_opaque)"
+        echo "  test e2e-all [--tier 1|all|--jobs N|--json]     Unified orchestration across all 4 E2E frameworks"
+        echo "  test e2e-list [--suite S|--tier T|--json]       List discovered tests across all 4 E2E frameworks"
         echo "  play                 Launch interactive 'minimal_spark' 2D+3D showcase"
         echo "  sketch <art.mojo>    Hot-reload creative sketch (.so) with persistent window/camera/tweaks"
         echo "  preview <program>    Live preview: rebuild on save and swap window (spark|world|studio|cycles|emberwell|file|dir)"
