@@ -49,6 +49,9 @@ Noise floors are set to at least `1.5 x` the observed min-to-max range (`NOISE_R
 
 ## Accepted Performance Changes
 Add lines in the format `- accept <package> <column|all>: <why>` below when an intentional feature trade-off alters a baseline metric.
+- accept v5-gate rollback_4peer_10000_ticks_p99_ms: Wave 1A P0 security hardening wrapped RollbackSession UDP packets in ChaCha20-Poly1305 AEAD with replay checks (457 ms vs 1500 ms budget).
+- accept v5-gate physics_world_rollback_spoof_auth_p99_ms: Wave 1A P0 security & physics fixes added ChaCha20-Poly1305 AEAD authentication to RollbackSession and fixed inverted arena gravity (12 ms vs 1000 ms budget).
+- accept v5-gate replicator_bandwidth_gate_24kbs_p99_ms: Wave 1A P0 NetChannel/Replicator hardening added decoupled unordered DoS/expiry tracking and per-packet duplicate-eid ghost-resurrection checks (23 ms vs 100 ms budget).
 
 ## Calibration Notes (`render_world_256x192_frame_p99_ms`)
 - Stabilized `labs/lab_render.mojo` sampling (`16` unrecorded warmup frames + `80` measured frames, `0.519s`–`0.544s` total elapsed) and calibrated `render_world_256x192_frame_p99_ms` noise floor (`0.30` -> `0.80 ms`, keeping `budget = 50.00 ms` and `REGRESSION_LIMIT = 0.10` unchanged) across 8 consecutive `-O3` runs on the reference Vulkan + Linux workstation:
