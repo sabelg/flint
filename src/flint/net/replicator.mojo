@@ -31,12 +31,20 @@ comptime DIRTY_VEL: UInt8 = 1 << 2
 comptime DIRTY_STATE: UInt8 = 1 << 3
 comptime DIRTY_ALL: UInt8 = DIRTY_POS | DIRTY_ROT | DIRTY_VEL | DIRTY_STATE
 
-comptime _BASELINE_RING: Int = 32
-comptime _BASELINE_MASK: Int = 31
+comptime _BASELINE_RING: Int = 64
+comptime _BASELINE_MASK: Int = 63
 comptime _REPL_MAGIC: UInt16 = 0x5235  # "5R"
 comptime _MAX_GRID_QUERY_CELLS: Int = 4096
 comptime REPL_EXTRA_SLOTS: Int = 4  # extra POD component payload slots per replicated entity
 comptime REPL_EXTRA_MAX_BYTES: Int = 255
+
+
+@always_inline
+def seq32_gt(a: UInt32, b: UInt32) -> Bool:
+    """RFC-1982 wraparound-safe 32-bit serial number comparison `a > b`."""
+    return ((a > b) and (a - b <= UInt32(0x80000000))) or (
+        (a < b) and (b - a > UInt32(0x80000000))
+    )
 
 
 @always_inline
@@ -709,7 +717,7 @@ struct SnapshotReplicator(Movable):
         var u_seq = UInt32(input_seq & 0xFFFFFFFF)
         if (
             not self.clients[client_id].has_acked_input_seq
-            or u_seq > self.clients[client_id].last_acked_input_seq
+            or seq32_gt(u_seq, self.clients[client_id].last_acked_input_seq)
         ):
             self.clients[client_id].has_acked_input_seq = True
             self.clients[client_id].last_acked_input_seq = u_seq
@@ -1095,7 +1103,7 @@ def stable_sort_entity_ids(mut ids: List[Int]):
 
 
 struct SnapshotClientReceiver(Movable):
-    """Client-side delta snapshot decoder maintaining the matching 32-slot sparse baseline ring."""
+    """Client-side delta snapshot decoder maintaining the matching 64-slot sparse baseline ring."""
     var max_entities: Int
     var world_min: Float32
     var world_max: Float32
@@ -1107,6 +1115,8 @@ struct SnapshotClientReceiver(Movable):
     var _staging_known_eids: List[Int]
     var _decoded_eids: List[Int]
     var _removed_eids: List[Int]
+    var _seen_eid_stamp: List[Int]
+    var _packet_eid_stamp: Int
     var has_decoded_seq: Bool
     var last_decoded_seq: UInt16
     var has_acked_input_seq: Bool
@@ -1150,6 +1160,8 @@ struct SnapshotClientReceiver(Movable):
         self._staging_known_eids = List[Int](capacity=min(64, self.max_entities))
         self._decoded_eids = List[Int](capacity=self.max_entities)
         self._removed_eids = List[Int](capacity=64)
+        self._seen_eid_stamp = List[Int](length=self.max_entities, fill=0)
+        self._packet_eid_stamp = 0
         self.has_decoded_seq = False
         self.last_decoded_seq = 0
         self.has_acked_input_seq = False
@@ -1188,14 +1200,14 @@ struct SnapshotClientReceiver(Movable):
         var snap_seq = r.read_u16()
         var base_seq = r.read_u16()
         var count = Int(r.read_u16())
-        var pkt_acked_input_seq = Int(r.read_u32())
+        var pkt_acked_input_u32 = r.read_u32()
         var has_base = r.read_bool()
         var pkt_has_acked_input = r.read_bool()
         var has_ext = r.read_bool()
         var pkt_server_time = UInt32(0)
         if has_ext:
             pkt_server_time = r.read_u32()
-        if r.overflowed:
+        if r.overflowed or count > self.max_entities:
             return (False, UInt16(0))
 
         # Monotonic RFC-1982 sequence guard: reject stale or duplicate snapshots
@@ -1224,6 +1236,9 @@ struct SnapshotClientReceiver(Movable):
         self._stage_spawned.clear()
         self._spawn_updates.clear()
 
+        self._packet_eid_stamp += 1
+        var eid_stamp = self._packet_eid_stamp
+
         for _ in range(count):
             var eid = r.read_int_bounded(0, self.max_entities - 1)
             var mask = UInt8(r.read_bits(4))
@@ -1232,6 +1247,9 @@ struct SnapshotClientReceiver(Movable):
                 ext_bit = r.read_bool()
             if r.overflowed or eid < 0 or eid >= self.max_entities:
                 return (False, UInt16(0))
+            if self._seen_eid_stamp[eid] == eid_stamp:
+                return (False, UInt16(0))
+            self._seen_eid_stamp[eid] = eid_stamp
 
             if mask == DIRTY_DESTROY and not ext_bit:
                 self._staging_baseline[eid] = _QuantizedEntitySnap()
@@ -1375,10 +1393,13 @@ struct SnapshotClientReceiver(Movable):
         self.last_decoded_seq = snap_seq
         if pkt_has_acked_input and (
             not self.has_acked_input_seq
-            or pkt_acked_input_seq > self.last_acked_input_seq
+            or seq32_gt(
+                pkt_acked_input_u32,
+                UInt32(self.last_acked_input_seq & 0xFFFFFFFF),
+            )
         ):
             self.has_acked_input_seq = True
-            self.last_acked_input_seq = pkt_acked_input_seq
+            self.last_acked_input_seq = Int(pkt_acked_input_u32)
         self.decoded_packets += 1
         return (True, snap_seq)
 
