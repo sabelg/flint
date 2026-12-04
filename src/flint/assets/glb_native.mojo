@@ -76,8 +76,9 @@ struct NativeAccessor(Copyable, Movable):
     def unsigned_value(self, binary: List[UInt8], element: Int, component: Int = 0) -> Int:
         if not self.valid or element < 0 or element >= self.count or component < 0 or component >= self.components:
             return 0
-        var offset = self.offset + element * self.stride + component * self.component_size()
-        if offset < 0 or offset + self.component_size() > len(binary):
+        var csz = self.component_size()
+        var offset = self.offset + element * self.stride + component * csz
+        if offset < 0 or csz > len(binary) or offset > len(binary) - csz:
             return 0
         if self.component_type == 5121:
             return Int(binary[offset])
@@ -90,12 +91,14 @@ struct NativeAccessor(Copyable, Movable):
     def float_value(self, binary: List[UInt8], element: Int, component: Int = 0) -> Float32:
         if not self.valid or element < 0 or element >= self.count or component < 0 or component >= self.components:
             return 0
-        var offset = self.offset + element * self.stride + component * self.component_size()
-        if offset < 0 or offset + self.component_size() > len(binary):
+        var csz = self.component_size()
+        var offset = self.offset + element * self.stride + component * csz
+        if offset < 0 or csz > len(binary) or offset > len(binary) - csz:
             return 0
         if self.component_type == 5126:
             var u = little_u32(binary, offset)
-            return bitcast[DType.float32](UInt32(u))
+            var v = bitcast[DType.float32](UInt32(u))
+            return v if isfinite(v) else Float32(0.0)
         if self.component_type == 5121:
             var value = Float32(binary[offset])
             return value / 255.0 if self.normalized else value
@@ -140,6 +143,15 @@ def load_accessor(document: JsonDocument, index: Int, binary_size: Int) -> Nativ
         return accessor^
     accessor.count = document.integer(document.object_get(node, "count"), 0)
     accessor.component_type = document.integer(document.object_get(node, "componentType"), 0)
+    if (
+        accessor.component_type != 5120
+        and accessor.component_type != 5121
+        and accessor.component_type != 5122
+        and accessor.component_type != 5123
+        and accessor.component_type != 5125
+        and accessor.component_type != 5126
+    ):
+        return accessor^
     accessor.components = component_count(document.text(document.object_get(node, "type")))
     accessor.normalized = document.boolean(document.object_get(node, "normalized"), False)
     var view_index = document.integer(document.object_get(node, "bufferView"), -1)
@@ -147,19 +159,22 @@ def load_accessor(document: JsonDocument, index: Int, binary_size: Int) -> Nativ
     if view < 0 or accessor.count <= 0 or accessor.components <= 0 or accessor.count > binary_size:
         return accessor^
     var view_offset = document.integer(document.object_get(view, "byteOffset"), 0)
-    var local_offset = document.integer(document.object_get(node, "byteOffset"), 0)
-    accessor.offset = view_offset + local_offset
-    accessor.stride = document.integer(document.object_get(view, "byteStride"), accessor.components * accessor.component_size())
-    var element = accessor.components * accessor.component_size()
-    if accessor.stride < element or accessor.stride > binary_size:
-        return accessor^
     var view_length = document.integer(document.object_get(view, "byteLength"), 0)
     if view_offset < 0 or view_length < 0 or view_offset > binary_size or view_length > binary_size - view_offset:
         return accessor^
+    var local_offset = document.integer(document.object_get(node, "byteOffset"), 0)
     if local_offset < 0 or local_offset > view_length:
         return accessor^
-    if local_offset + (accessor.count - 1) * accessor.stride + element > view_length:
+    var element = accessor.components * accessor.component_size()
+    accessor.stride = document.integer(document.object_get(view, "byteStride"), element)
+    if element <= 0 or accessor.stride < element or accessor.stride > binary_size:
         return accessor^
+    var avail = view_length - local_offset
+    if element > avail:
+        return accessor^
+    if accessor.count > 1 and (accessor.count - 1) > (avail - element) // accessor.stride:
+        return accessor^
+    accessor.offset = view_offset + local_offset
     accessor.valid = True
     return accessor^
 
@@ -193,26 +208,42 @@ def _read_skin_attributes(document: JsonDocument, attributes: Int, vertices: Int
     mesh.joints.reserve(4 * vertices)
     for vertex in range(vertices):
         var offset = 4 * vertex
-        for lane in range(4):
-            mesh.joints.append(UInt16(joint_sets[0].unsigned_value(binary, vertex, lane)))
-            mesh.weights.append(weight_sets[0].float_value(binary, vertex, lane))
-        if len(weight_sets) == 1:
-            continue
         var active = 0
         for lane in range(4):
-            active += Int(mesh.weights[offset + lane] > 0)
-        var free_lane = 0
-        for i in range(1, len(weight_sets)):
-            for lane in range(4):
-                var weight = weight_sets[i].float_value(binary, vertex, lane)
-                if weight > 0:
+            var w0 = weight_sets[0].float_value(binary, vertex, lane)
+            if not isfinite(w0) or w0 < Float32(0.0):
+                w0 = Float32(0.0)
+            mesh.joints.append(UInt16(joint_sets[0].unsigned_value(binary, vertex, lane)))
+            mesh.weights.append(w0)
+            if w0 > Float32(0.0):
+                active += 1
+        if len(weight_sets) > 1:
+            for i in range(1, len(weight_sets)):
+                for lane in range(4):
+                    var weight = weight_sets[i].float_value(binary, vertex, lane)
+                    if not isfinite(weight) or weight <= Float32(0.0):
+                        continue
                     active += 1
-                    while free_lane < 4 and mesh.weights[offset + free_lane] > 0:
-                        free_lane += 1
-                    if free_lane < 4:
-                        mesh.weights[offset + free_lane] = weight
-                        mesh.joints[offset + free_lane] = UInt16(joint_sets[i].unsigned_value(binary, vertex, lane))
-                        free_lane += 1
+                    # Keep the top-4 largest influences (preferring empty 0-weight lanes first).
+                    var min_lane = 0
+                    var min_w = mesh.weights[offset]
+                    for k in range(1, 4):
+                        if mesh.weights[offset + k] < min_w:
+                            min_w = mesh.weights[offset + k]
+                            min_lane = k
+                    if weight > min_w:
+                        mesh.weights[offset + min_lane] = weight
+                        mesh.joints[offset + min_lane] = UInt16(joint_sets[i].unsigned_value(binary, vertex, lane))
+        var w_sum = (
+            mesh.weights[offset]
+            + mesh.weights[offset + 1]
+            + mesh.weights[offset + 2]
+            + mesh.weights[offset + 3]
+        )
+        if w_sum > Float32(1.0e-6) and (active > 4 or abs(w_sum - Float32(1.0)) > Float32(1.0e-5)):
+            var inv_sum = Float32(1.0) / w_sum
+            for lane in range(4):
+                mesh.weights[offset + lane] *= inv_sum
         max_influences = max(max_influences, active)
     return True
 
@@ -298,7 +329,7 @@ def _decode_glb_image_node(
     if view >= 0:
         var offset = document.integer(document.object_get(view, "byteOffset"), 0)
         var length = document.integer(document.object_get(view, "byteLength"), 0)
-        if offset >= 0 and length > 0 and length <= len(binary) - offset:
+        if offset >= 0 and length > 0 and offset <= len(binary) and length <= len(binary) - offset:
             var bytes = List[UInt8](length=length, fill=0)
             _ = external_call["memcpy", Int](Int(bytes.unsafe_ptr()), Int(binary.unsafe_ptr()) + offset, length)
             var decoded = decode_image_auto(bytes, 4096)
@@ -311,10 +342,10 @@ def _decode_glb_image_node(
 
 def parse_native_glb(file: List[UInt8], source_path: String = "") -> NativeModel:
     var model = NativeModel()
-    if len(file) < 28 or little_u32(file, 0) != 0x46546C67 or little_u32(file, 4) != 2 or little_u32(file, 8) != len(file):
+    if len(file) < 20 or little_u32(file, 0) != 0x46546C67 or little_u32(file, 4) != 2 or little_u32(file, 8) != len(file):
         return model^
     var json_length = little_u32(file, 12)
-    if json_length <= 0 or little_u32(file, 16) != 0x4E4F534A or 20 + json_length + 8 > len(file):
+    if json_length <= 0 or little_u32(file, 16) != 0x4E4F534A or json_length > len(file) - 20:
         return model^
     var json_bytes = List[UInt8](length=json_length, fill=0)
     _ = external_call["memcpy", Int](Int(json_bytes.unsafe_ptr()), Int(file.unsafe_ptr()) + 20, json_length)
@@ -331,16 +362,22 @@ def parse_native_glb(file: List[UInt8], source_path: String = "") -> NativeModel
         if document.text(document.at(required, ext_index)) == "KHR_texture_transform":
             transform_required = True
     var binary_header = 20 + json_length
-    var binary_length = little_u32(file, binary_header)
-    if binary_length < 0 or little_u32(file, binary_header + 4) != 0x004E4942 or binary_header + 8 + binary_length > len(file):
+    var binary = List[UInt8]()
+    var views = document.object_get(document.root, "bufferViews")
+    if binary_header < len(file):
+        if binary_header > len(file) - 8:
+            return model^
+        var binary_length = little_u32(file, binary_header)
+        if binary_length < 0 or little_u32(file, binary_header + 4) != 0x004E4942 or binary_length > len(file) - binary_header - 8:
+            return model^
+        if binary_length > 0:
+            binary = List[UInt8](length=binary_length, fill=0)
+            _ = external_call["memcpy", Int](Int(binary.unsafe_ptr()), Int(file.unsafe_ptr()) + binary_header + 8, binary_length)
+    elif document.array_size(views) > 0:
         return model^
-    var binary = List[UInt8](length=binary_length, fill=0)
-    if binary_length > 0:
-        _ = external_call["memcpy", Int](Int(binary.unsafe_ptr()), Int(file.unsafe_ptr()) + binary_header + 8, binary_length)
 
     var images = document.object_get(document.root, "images")
     var textures = document.object_get(document.root, "textures")
-    var views = document.object_get(document.root, "bufferViews")
     for texture_index in range(document.array_size(textures)):
         var texture_node = document.at(textures, texture_index)
         var std_source = document.integer(document.object_get(texture_node, "source"), -1)
@@ -365,14 +402,14 @@ def parse_native_glb(file: List[UInt8], source_path: String = "") -> NativeModel
     var primitive_counts = List[Int]()
     for mesh_index in range(document.array_size(meshes)):
         var primitives = document.object_get(document.at(meshes, mesh_index), "primitives")
-        primitive_counts.append(document.array_size(primitives))
+        var accepted_primitives = 0
         var target_names = document.object_get(document.object_get(document.at(meshes, mesh_index), "extras"), "targetNames")
         for index in range(document.array_size(target_names)):
             model.morph_names.append(document.text(document.at(target_names, index)))
         for primitive_index in range(document.array_size(primitives)):
             var primitive = document.at(primitives, primitive_index)
             if document.integer(document.object_get(primitive, "mode"), 4) != 4:
-                return NativeModel()
+                continue
             var attributes = document.object_get(primitive, "attributes")
             var mesh = NativeMesh()
             for i in range(document.array_size(target_names)):
@@ -583,6 +620,8 @@ def parse_native_glb(file: List[UInt8], source_path: String = "") -> NativeModel
                 # Package 3.4: the centers of rotation, once, where the model is read.
                 mesh.centers = compute_cor(mesh.positions, mesh.indices, mesh.joints, mesh.weights)
             model.meshes.append(mesh^)
+            accepted_primitives += 1
+        primitive_counts.append(accepted_primitives)
 
     var nodes = document.object_get(document.root, "nodes")
     for node_index in range(document.array_size(nodes)):
@@ -650,7 +689,7 @@ def parse_native_glb(file: List[UInt8], source_path: String = "") -> NativeModel
         for index in range(document.array_size(joints)):
             skin.joints.append(document.integer(document.at(joints, index), -1))
         var inverse_bind = load_accessor(document, document.integer(document.object_get(source, "inverseBindMatrices"), -1), len(binary))
-        if inverse_bind.valid and inverse_bind.components == 16:
+        if inverse_bind.valid and inverse_bind.components == 16 and inverse_bind.count == len(skin.joints):
             for index in range(inverse_bind.count * 16):
                 skin.inverse_bind.append(inverse_bind.float_value(binary, index // 16, index % 16))
         model.skins.append(skin^)
@@ -682,18 +721,25 @@ def parse_native_glb(file: List[UInt8], source_path: String = "") -> NativeModel
                 channel.interp_mode = 0
             var input = load_accessor(document, document.integer(document.object_get(sampler, "input"), -1), len(binary))
             var output = load_accessor(document, document.integer(document.object_get(sampler, "output"), -1), len(binary))
-            if not input.valid or not output.valid:
+            if not input.valid or not output.valid or input.components != 1:
                 continue
+            var blocks = 3 if channel.interp_mode == 2 else 1
             if channel.path == 3:
                 if channel.node < 0 or channel.node >= len(model.nodes):
                     continue
                 var width = len(model.nodes[channel.node].base_morph_weights)
-                var blocks = 3 if channel.interp_mode == 2 else 1
                 if width <= 0 or output.components != 1 or output.count != input.count * blocks * width:
                     continue
+            else:
+                var expected_comp = 4 if channel.path == 1 else 3
+                if output.components != expected_comp or output.count != input.count * blocks:
+                    continue
             for index in range(input.count):
-                channel.times.append(input.float_value(binary, index))
-                animation.duration = max(animation.duration, input.float_value(binary, index))
+                var t = input.float_value(binary, index)
+                if not isfinite(t) or t < Float32(0.0):
+                    t = Float32(0.0)
+                channel.times.append(t)
+                animation.duration = max(animation.duration, t)
             for index in range(output.count * output.components):
                 channel.values.append(output.float_value(binary, index // output.components, index % output.components))
             animation.channels.append(channel^)

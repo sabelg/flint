@@ -34,6 +34,9 @@ from flint.assets.flpk_v3 import (
     ASSET_KIND_TEXTURE,
     CHUNK_COMP_LZ4,
     CHUNK_COMP_NONE,
+    FLPK_HEADER_BYTES,
+    FLPK_V3_MAGIC,
+    FLPK_V3_VERSION,
     SUB_ID_SOURCE_GLB,
     SUB_ID_FONT_OUTLINES,
     SUB_ID_AUDIO_PAGE_HASHES,
@@ -954,6 +957,66 @@ def _workspace_signature(
     return hash_list(w.data)
 
 
+def _file_stat_tuple(path: String) -> Tuple[Int, Int, Int, Int]:
+    """Returns `(size, mtime_ns, ctime_ns, inode)` from `stat(2)`, or `(-1, 0, 0, 0)` if missing."""
+    if path.byte_length() == 0:
+        return (-1, 0, 0, 0)
+    var owned = path
+    var buf = List[UInt8](length=256, fill=0)
+    if external_call["stat", Int32](owned.as_c_string_span(), buf.unsafe_ptr()) != 0:
+        _ = len(buf)
+        return (-1, 0, 0, 0)
+    var words = Pointer[Int64, origin=MutAnyOrigin](unsafe_from_address=Int(buf.unsafe_ptr()))
+    var ino = Int(words[unsafe_offset=1])    # st_ino at byte 8 (x86_64 & aarch64)
+    var size = Int(words[unsafe_offset=6])   # st_size at byte 48 (x86_64 & aarch64)
+    var mtime = Int(words[unsafe_offset=11]) * 1000000000 + Int(words[unsafe_offset=12])
+    var ctime = Int(words[unsafe_offset=13]) * 1000000000 + Int(words[unsafe_offset=14])
+    _ = len(buf)
+    return (size, mtime, ctime, ino)
+
+
+def _read_u32_le_buf(buf: List[UInt8], off: Int) -> UInt32:
+    return (
+        UInt32(buf[off])
+        | (UInt32(buf[off + 1]) << 8)
+        | (UInt32(buf[off + 2]) << 16)
+        | (UInt32(buf[off + 3]) << 24)
+    )
+
+
+def _read_u64_le_buf(buf: List[UInt8], off: Int) -> UInt64:
+    return UInt64(_read_u32_le_buf(buf, off)) | (UInt64(_read_u32_le_buf(buf, off + 4)) << 32)
+
+
+def _read_flpk_header_crc(path: String, expected_size: Int) -> Tuple[Bool, UInt64]:
+    """Reads only the 64-byte `FlpkV3Header` to verify magic/version/size and extract `toc_crc64`."""
+    if expected_size < FLPK_HEADER_BYTES:
+        return (False, UInt64(0))
+    var fd = open_read(path)
+    if fd < 0:
+        return (False, UInt64(0))
+    var hdr = List[UInt8](length=FLPK_HEADER_BYTES, fill=0)
+    var got = 0
+    while got < FLPK_HEADER_BYTES:
+        var n = Int(
+            external_call["read", Int64](
+                Int32(fd), hdr.unsafe_ptr().unsafe_offset(got), Int64(FLPK_HEADER_BYTES - got)
+            )
+        )
+        if n <= 0:
+            close_fd(fd)
+            return (False, UInt64(0))
+        got += n
+    close_fd(fd)
+    var magic = _read_u32_le_buf(hdr, 0)
+    var ver = _read_u32_le_buf(hdr, 4)
+    var total_bytes = _read_u64_le_buf(hdr, 48)
+    var toc_crc = _read_u64_le_buf(hdr, 56)
+    if magic != FLPK_V3_MAGIC or ver != FLPK_V3_VERSION or total_bytes != UInt64(expected_size):
+        return (False, UInt64(0))
+    return (True, toc_crc)
+
+
 def _matches_workspace(
     full_paths: List[String], rel_paths: List[String], kinds: List[UInt8], page_align: Bool, expected: UInt64
 ) -> Bool:
@@ -1028,47 +1091,116 @@ def cook_workspace(
         rep.elapsed_ms = (get_time() - t0) * 1000.0
         return rep^
 
-    # Match the bytes actually cooked and published, including timestamp-preserving edits.
+    # Fast `(mtime, ctime, size, inode)` + 64B output header-CRC check before reading/hashing
+    # source files or the entire `.flpk` into RAM. Files within the coarse-clock racy-clean window
+    # (50 ms of index write) or `.gltf` files with external references fall back to content hashes.
     var out_u = AssetUuid.from_path(output_flpk)
     var index_path = cache_dir + "/workspace_stamp_" + String(out_u.hi) + "_" + String(out_u.lo) + ".bin"
-    var out_stamp = file_stamp(output_flpk)
-    if (not force_recook) and len(procedural_items) == 0 and out_stamp[0] >= 64:
+    var out_st = _file_stat_tuple(output_flpk)
+    if (not force_recook) and len(procedural_items) == 0 and out_st[0] >= FLPK_HEADER_BYTES:
+        var idx_st = _file_stat_tuple(index_path)
         var idx_raw = read_bytes(index_path)
-        if len(idx_raw) >= 12:
+        if idx_st[0] >= 12 and len(idx_raw) >= 12:
             try:
                 var ir = BlobReader(idx_raw^)
-                if ir.enter(_COOK_INDEX_TAG, 2) != 2:
+                if ir.enter(_COOK_INDEX_TAG, 3) != 3:
                     raise Error("obsolete workspace index")
+                var saved_page_align = ir.boolean()
                 var saved_sig = ir.u64()
                 var saved_pack_size = ir.integer()
+                var saved_pack_mtime = ir.integer()
+                var saved_pack_ctime = ir.integer()
+                var saved_pack_ino = ir.integer()
+                var saved_pack_toc_crc = ir.u64()
                 var saved_pack_hash = ir.u64()
                 var saved_chunks = Int(ir.u32())
                 var saved_cnt = Int(ir.u32())
+                var hdr_chk = _read_flpk_header_crc(output_flpk, out_st[0])
                 if (
                     not ir.failed
-                    and saved_pack_size == out_stamp[0]
+                    and saved_page_align == page_align
+                    and saved_pack_size == out_st[0]
+                    and saved_pack_mtime == out_st[1]
+                    and saved_pack_ctime == out_st[2]
+                    and saved_pack_ino == out_st[3]
+                    and hdr_chk[0]
+                    and hdr_chk[1] == saved_pack_toc_crc
                     and saved_cnt == total_n
-                    and _matches_workspace(full_paths, rel_paths, kinds, page_align, saved_sig)
-                    and saved_pack_hash == hash_list(read_bytes(output_flpk))
                 ):
+                    var idx_time_ns = max(idx_st[1], idx_st[2])
+                    comptime RACY_WINDOW_NS: Int = 50_000_000
+                    var all_stamps_match = True
+                    var needs_src_hash = False
+                    var needs_pack_hash = (
+                        out_st[1] >= idx_time_ns - RACY_WINDOW_NS
+                        or out_st[2] >= idx_time_ns - RACY_WINDOW_NS
+                    )
                     var cached_uuids = List[AssetUuid](capacity=saved_cnt)
                     for i in range(saved_cnt):
                         var u_hi = ir.u64()
                         var u_lo = ir.u64()
-                        if ir.text() != rel_paths[i]:
-                            raise Error("workspace index paths differ")
+                        var saved_rel = ir.text()
+                        var s_sz = ir.integer()
+                        var s_mt = ir.integer()
+                        var s_ct = ir.integer()
+                        var s_in = ir.integer()
+                        var m_sz = ir.integer()
+                        var m_mt = ir.integer()
+                        var m_ct = ir.integer()
+                        var m_in = ir.integer()
+                        if ir.failed or saved_rel != rel_paths[i]:
+                            all_stamps_match = False
+                            break
+                        var cur_s = _file_stat_tuple(full_paths[i])
+                        if (
+                            cur_s[0] != s_sz
+                            or cur_s[1] != s_mt
+                            or cur_s[2] != s_ct
+                            or cur_s[3] != s_in
+                        ):
+                            all_stamps_match = False
+                            break
+                        var cur_m = _file_stat_tuple(full_paths[i] + ".flmeta")
+                        if (
+                            cur_m[0] != m_sz
+                            or cur_m[1] != m_mt
+                            or cur_m[2] != m_ct
+                            or cur_m[3] != m_in
+                        ):
+                            all_stamps_match = False
+                            break
+                        if (
+                            full_paths[i].endswith(".gltf")
+                            or cur_s[1] >= idx_time_ns - RACY_WINDOW_NS
+                            or cur_s[2] >= idx_time_ns - RACY_WINDOW_NS
+                            or (
+                                cur_m[0] >= 0
+                                and (
+                                    cur_m[1] >= idx_time_ns - RACY_WINDOW_NS
+                                    or cur_m[2] >= idx_time_ns - RACY_WINDOW_NS
+                                )
+                            )
+                        ):
+                            needs_src_hash = True
                         cached_uuids.append(AssetUuid(u_hi, u_lo))
                     ir.leave()
-                    if not ir.failed:
-                        rep.uuids = cached_uuids^
-                        rep.rel_paths = rel_paths.copy()
-                        rep.ok = True
-                        rep.cache_hits = total_n
-                        rep.cooked_count = 0
-                        rep.total_chunks = saved_chunks
-                        rep.archive_bytes = out_stamp[0]
-                        rep.elapsed_ms = (get_time() - t0) * 1000.0
-                        return rep^
+                    if all_stamps_match and not ir.failed:
+                        var src_ok = True
+                        if needs_src_hash:
+                            src_ok = _matches_workspace(full_paths, rel_paths, kinds, page_align, saved_sig)
+                        var pack_ok = True
+                        if src_ok and needs_pack_hash:
+                            pack_ok = saved_pack_hash == hash_list(read_bytes(output_flpk))
+                        if src_ok and pack_ok:
+                            rep.uuids = cached_uuids^
+                            rep.rel_paths = rel_paths.copy()
+                            rep.ok = True
+                            rep.cache_hits = total_n
+                            rep.cooked_count = 0
+                            rep.total_chunks = saved_chunks
+                            rep.archive_bytes = out_st[0]
+                            rep.elapsed_ms = (get_time() - t0) * 1000.0
+                            return rep^
             except:
                 pass
 
@@ -1116,15 +1248,26 @@ def cook_workspace(
         return rep^
 
     var flpk_bytes = encode_flpk_v3(all_chunks, page_align=page_align)
+    if len(flpk_bytes) < FLPK_HEADER_BYTES:
+        rep.ok = False
+        rep.elapsed_ms = (get_time() - t0) * 1000.0
+        return rep^
     rep.ok = write_file_durable(output_flpk, flpk_bytes)
     rep.total_chunks = len(all_chunks)
     rep.archive_bytes = len(flpk_bytes)
 
     if rep.ok and len(procedural_items) == 0:
+        var new_out_st = _file_stat_tuple(output_flpk)
+        var out_toc_crc = _read_u64_le_buf(flpk_bytes, 56)
         var iw = BlobWriter()
-        iw.begin(_COOK_INDEX_TAG, 2)
+        iw.begin(_COOK_INDEX_TAG, 3)
+        iw.boolean(page_align)
         iw.u64(_workspace_signature(rel_paths, input_hashes, page_align))
         iw.integer(len(flpk_bytes))
+        iw.integer(new_out_st[1])
+        iw.integer(new_out_st[2])
+        iw.integer(new_out_st[3])
+        iw.u64(out_toc_crc)
         iw.u64(hash_list(flpk_bytes))
         iw.u32(UInt32(rep.total_chunks))
         iw.u32(UInt32(len(rep.uuids)))
@@ -1132,6 +1275,16 @@ def cook_workspace(
             iw.u64(rep.uuids[i].hi)
             iw.u64(rep.uuids[i].lo)
             iw.text(rep.rel_paths[i])
+            var s_st = _file_stat_tuple(full_paths[i])
+            iw.integer(s_st[0])
+            iw.integer(s_st[1])
+            iw.integer(s_st[2])
+            iw.integer(s_st[3])
+            var m_st = _file_stat_tuple(full_paths[i] + ".flmeta")
+            iw.integer(m_st[0])
+            iw.integer(m_st[1])
+            iw.integer(m_st[2])
+            iw.integer(m_st[3])
         iw.end()
         _ = write_file_durable(index_path, iw.data, sync=False)
 

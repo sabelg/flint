@@ -792,10 +792,11 @@ def propagate_transforms_parallel_cached(
                 _ = world.insert[GlobalTransform](e, GlobalTransform.from_local(loc))
         elif cmds_addr != 0:
             ref cmds = Pointer[ParallelCommands, MutAnyOrigin](unsafe_from_address=cmds_addr)[unsafe_offset=0]
+            var lane = pool.current_thread_index()
             for i in range(len(missing_gt)):
                 var e = missing_gt[i]
                 var loc = world.get[LocalTransform](e)
-                cmds.insert[GlobalTransform](0, e, GlobalTransform.from_local(loc))
+                cmds.insert[GlobalTransform](lane, e, GlobalTransform.from_local(loc))
 
     # Clear persistent depth buckets without freeing their backing allocations
     for d in range(len(cache.buckets)):
@@ -816,6 +817,8 @@ def propagate_transforms_parallel_cached(
     )
     var skipped = 0
     var propagated = 0
+    var max_depth_cap = min(MAX_HIERARCHY_DEPTH, max(1, ent_cap))
+    var serial_overflow_bucket = False
     var with_lt_gt = BitSet256().with_bit(tid_local).with_bit(tid_global)
 
     for a in range(len(world.archetypes)):
@@ -867,20 +870,47 @@ def propagate_transforms_parallel_cached(
                         parent_gt_addr = world.get_raw_ptr(par_e, tid_global)
                         parent_idx = Int32(par_e.index)
                         if col_dep >= 0:
-                            var max_depth_cap = min(MAX_HIERARCHY_DEPTH, max(1, ent_cap))
-                            depth = min(
-                                max_depth_cap,
-                                max(
-                                    1,
-                                    Int(
-                                        Pointer[HierarchyDepth, ImmutAnyOrigin](
-                                            unsafe_from_address=world.archetypes[a].chunks[ch].cell_ptr(col_dep, r)
-                                        )[unsafe_offset=0].depth
-                                    ),
-                                ),
+                            var raw_depth = Int(
+                                Pointer[HierarchyDepth, ImmutAnyOrigin](
+                                    unsafe_from_address=world.archetypes[a].chunks[ch].cell_ptr(col_dep, r)
+                                )[unsafe_offset=0].depth
                             )
+                            if raw_depth >= max_depth_cap:
+                                serial_overflow_bucket = True
+                            depth = min(max_depth_cap, max(1, raw_depth))
                         else:
-                            depth = 1
+                            # Compute true ancestor depth by walking the Parent chain so parents
+                            # and grandchildren never land in the same parallel depth bucket.
+                            var computed = 1
+                            var cur = par_e
+                            while computed < max_depth_cap:
+                                var cur_dep_ptr = world.get_raw_ptr(cur, tid_depth) if tid_depth >= 0 else 0
+                                if cur_dep_ptr != 0:
+                                    var cd = Int(
+                                        Pointer[HierarchyDepth, ImmutAnyOrigin](
+                                            unsafe_from_address=cur_dep_ptr
+                                        )[unsafe_offset=0].depth
+                                    )
+                                    if cd > 0:
+                                        if computed + cd >= max_depth_cap:
+                                            serial_overflow_bucket = True
+                                        computed = min(max_depth_cap, computed + cd)
+                                        break
+                                var cur_par_ptr = world.get_raw_ptr(cur, tid_parent)
+                                if cur_par_ptr == 0:
+                                    break
+                                var next_par = Pointer[Parent, ImmutAnyOrigin](
+                                    unsafe_from_address=cur_par_ptr
+                                )[unsafe_offset=0].entity
+                                if not world.is_alive(next_par) or next_par == cur or next_par == e:
+                                    if next_par == cur or next_par == e:
+                                        serial_overflow_bucket = True
+                                    break
+                                computed += 1
+                                cur = next_par
+                            if computed >= max_depth_cap:
+                                serial_overflow_bucket = True
+                            depth = computed
 
                 if depth == 0 and not self_dirty:
                     skipped += 1
@@ -940,7 +970,11 @@ def propagate_transforms_parallel_cached(
         propagated += active_d
         var batches = (active_d + _PROP_BATCH_SIZE - 1) // _PROP_BATCH_SIZE
         var level_ctx = _PropLevelCtx(Int(cache.buckets[d].unsafe_ptr()), active_d, copy_to_prev)
-        run_parallel_ctx(pool, batches, level_ctx, _prop_level_worker)
+        if serial_overflow_bucket and d >= max_depth_cap:
+            for b in range(batches):
+                _prop_level_worker(Int(Pointer(to=level_ctx)), b)
+        else:
+            run_parallel_ctx(pool, batches, level_ctx, _prop_level_worker)
         var anchor_b = len(cache.buckets[d])
         _ = anchor_b
 
@@ -1106,6 +1140,10 @@ struct TransformPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
         # Non-exclusive parallel propagation: defers missing GlobalTransform insertion via
         # ParallelCommands so unrelated STAGE_POST_UPDATE systems can run concurrently.
         if not _has_transform_system(app, STAGE_POST_UPDATE, "flint.scene.propagate_transforms"):
+            var prop_res_reads = List[UInt64]()
+            prop_res_reads.append(WorldTickSyncResource.RESOURCE_ID)
+            var prop_res_writes = List[UInt64]()
+            prop_res_writes.append(TransformPropagationCache.RESOURCE_ID)
             var prop_id = app.add_system(
                 STAGE_POST_UPDATE,
                 "flint.scene.propagate_transforms",
@@ -1113,6 +1151,8 @@ struct TransformPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
                 reads=b_loc.union(b_par).union(b_dep),
                 writes=b_gt,
                 exclusive=False,
+                res_reads=prop_res_reads,
+                res_writes=prop_res_writes,
             )
             # Ensure `flint.scene.propagate_transforms` precedes `flint.net.replicate` in
             # `STAGE_POST_UPDATE` even if `NetPlugin` was registered before `TransformPlugin`.
