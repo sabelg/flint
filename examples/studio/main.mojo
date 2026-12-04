@@ -775,11 +775,12 @@ def _run_studio() raises -> Int:
     var mcp_sock = FlintMcpUnixListener(default_mcp_socket_path())
     if mcp_sock.active and mcp_sock.socket_path.byte_length() > 0:
         studio.agent_runtime.acp.configure_studio_mcp_socket(exe_path, mcp_sock.socket_path)
-    # The Agents panel's AI agent: FLINT_AGENT, then [agent] command in flint.toml, then an ACP agent on PATH.
-    # It starts on the first prompt and reaches the open scene through the MCP socket above.
-    var agent_choice = resolve_agent_from_env(project_root)
+    # The Agents panel's AI agent: FLINT_AGENT, then trusted [agent] command in flint.toml, then an ACP agent on PATH.
+    # Untrusted repo commands in flint.toml are never auto-executed and require explicit trust via trust_project_agent().
+    # It starts on the first prompt via direct execvp (never /bin/sh -c) and reaches the open scene through MCP.
     var agent_root = real_path(project_root)
     var agent_cwd = agent_root[1] if agent_root[0] else project_root
+    var agent_choice = resolve_agent_from_env(agent_cwd)
     _ = make_dirs(agent_cwd + "/build")
     studio.agent_runtime.configure_agent(
         agent_choice,
@@ -789,6 +790,12 @@ def _run_studio() raises -> Int:
         agent_cwd + "/build/flint_agent.log",
     )
     print("[Flint Studio] Agent: " + agent_choice.describe())
+    if agent_choice.has_untrusted_toml():
+        print(
+            "[Flint Studio] Security: ignored untrusted flint.toml [agent] command ("
+            + agent_choice.untrusted_toml_command
+            + "); approve workspace trust explicitly to enable it."
+        )
     var mcp_pool = JobPool()
     _ = mcp_pool.start(2)
     var pending_pick_ctrls = List[Tuple[UInt64, Int]]()  # (pick request id, bit0 Shift-add | bit1 Ctrl-toggle)

@@ -5,21 +5,18 @@ Spec-compliant Model Context Protocol (`2024-11-05` and `2025-06-18`, negotiated
   - **Persistent Non-Blocking Unix Domain Sockets (`FlintMcpUnixListener`)**: Dynamic per-client stream buffers
     with multi-request session persistence and **zero** fixed `mmap` address collisions!
   - **Core Protocol**: `initialize`, `ping`, `notifications/initialized`, `tools/list`, and `tools/call`.
-  - **All 14 Engine / Studio / Asset / Physics / Render AI Tools**:
-    1. `ecs.query_entities`
-    2. `ecs.spawn_entity`
-    3. `ecs.patch_components`
-    4. `ecs.despawn_entity`
-    5. `render.capture_viewport` (with perceptual `flip.mojo` FLIP mean error diff!)
-    6. `render.inspect_gpu_frame`
-    7. `assets.list_and_cook`
-    8. `procedural.generate_asset`
-    9. `physics.step_deterministic`
-    10. `physics.raycast_query`
-    11. `studio.pie_control`
-    12. `studio.undo_redo`
-    13. `render.configure_npr_cel`
-    14. `render.trigger_post_fx`
+  - **All 38 Engine / Studio / Asset / Physics / Render / Creative 3D Art AI Tools**:
+    - ECS & Scene: `ecs.query_entities`, `ecs.spawn_entity`, `ecs.patch_components`, `ecs.despawn_entity`,
+      `entity.set_transform`, `scene.set_entity_enabled`, `scene.save`, `scene.load`, `scene.set_mood`, `scene.batch_apply`
+    - Render & Materials: `render.capture_viewport`, `render.inspect_gpu_frame`, `render.configure_npr_cel`,
+      `render.trigger_post_fx`, `render.set_atmosphere`, `material.assign`, `material.create_procedural`,
+      `light.spawn`, `camera.set_view`
+    - Assets & Procedural: `assets.list_and_cook`, `asset.import`, `asset.list`, `prefab.spawn`,
+      `procedural.generate_asset`, `procedural.create_mesh`
+    - Physics, Nav, Anim & Audio: `physics.step_deterministic`, `physics.raycast_query`,
+      `physics.trigger_events`, `nav.bake`, `nav.query_path`, `anim.set_state`, `audio.play`
+    - Studio, Code & Packaging: `studio.pie_control`, `studio.undo_redo`, `code.build_hot_reload`,
+      `code.build_status`, `code.diagnostics`, `project.package`
 """
 from std.ffi import external_call
 from std.math import abs, cos, isfinite, max, min, sin
@@ -1334,7 +1331,7 @@ def extract_next_mcp_frame(mut buf: List[UInt8]) -> Tuple[Bool, Bool, List[UInt8
 
 
 # ============================================================================
-# 2. Tool Schema Catalog (`tools/list` — All 14 Tools)
+# 2. Tool Schema Catalog (`tools/list` — All 38 Tools)
 # ============================================================================
 
 def _mcp_tools_list_json(structured: Bool = False) -> String:
@@ -1344,8 +1341,8 @@ def _mcp_tools_list_json(structured: Bool = False) -> String:
         '{"tools":['
         + '{"name":"ecs.query_entities","description":"Queries live Studio/ECS entities with optional name or collider filters (visible_only: entities that are both Visible and Enabled).","inputSchema":{"type":"object","properties":{"name_contains":{"type":"string"},"collider":{"type":"string"},"visible_only":{"type":"boolean"}}}},'
         + '{"name":"ecs.spawn_entity","description":"Spawns an entity recorded on the reversible Studio Undo/Redo stack.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"position":{"type":"array"},"rotation":{"type":"array"},"scale":{"type":"array"},"collider":{"type":"string"},"mass":{"type":"number"},"base_color":{"type":"array"},"roughness":{"type":"number"},"metallic":{"type":"number"}}}},'
-        + '{"name":"ecs.patch_components","description":"Patches entity TRS, material, visibility, or physics properties via reversible EditorTransaction.","inputSchema":{"type":"object","required":["entity_id"],"properties":{"entity_id":{"type":"integer"},"name":{"type":"string"},"position":{"type":"array"},"rotation":{"type":"array"},"scale":{"type":"array"},"base_color":{"type":"array"},"roughness":{"type":"number"},"metallic":{"type":"number"},"mass":{"type":"number"},"visible":{"type":"boolean"},"coalesce_key":{"type":"integer"}}}},'
-        + '{"name":"ecs.despawn_entity","description":"Despawns an entity reversibly (restorable via studio.undo_redo).","inputSchema":{"type":"object","required":["entity_id"],"properties":{"entity_id":{"type":"integer"}}}},'
+        + '{"name":"ecs.patch_components","description":"Patches entity TRS, material, visibility, or physics properties via reversible EditorTransaction (target via editor_id or entity_id).","inputSchema":{"type":"object","properties":{"entity_id":{"type":"integer"},"editor_id":{"type":"integer"},"name":{"type":"string"},"position":{"type":"array"},"rotation":{"type":"array"},"scale":{"type":"array"},"base_color":{"type":"array"},"roughness":{"type":"number"},"metallic":{"type":"number"},"mass":{"type":"number"},"visible":{"type":"boolean"},"coalesce_key":{"type":"integer"}}}},'
+        + '{"name":"ecs.despawn_entity","description":"Despawns an entity reversibly (restorable via studio.undo_redo; target via editor_id or entity_id).","inputSchema":{"type":"object","properties":{"entity_id":{"type":"integer"},"editor_id":{"type":"integer"}}}},'
         + '{"name":"render.capture_viewport","description":"Captures a viewport PNG screenshot inside workspace_root and optionally computes perceptual FLIP error against reference_path.","inputSchema":{"type":"object","required":["output_path"],"properties":{"output_path":{"type":"string"},"reference_path":{"type":"string"},"width":{"type":"integer"},"height":{"type":"integer"}}}},'
         + '{"name":"render.inspect_gpu_frame","description":"Returns GPU render-graph pass timings, VRAM aliasing savings, residency streaming stats, and memory watermarks.","inputSchema":{"type":"object","properties":{}}},'
         + '{"name":"assets.list_and_cook","description":"Lists mounted .flpk v3 archives & live AssetServer arenas, and optionally runs incremental parallel cook_workspace inside workspace_root.","inputSchema":{"type":"object","properties":{"source_dir":{"type":"string"},"output_flpk":{"type":"string"},"cache_dir":{"type":"string"},"force_recook":{"type":"boolean"}}}},'
@@ -1354,18 +1351,18 @@ def _mcp_tools_list_json(structured: Bool = False) -> String:
         + '{"name":"physics.raycast_query","description":"Casts a 3D analytical ray against scene colliders (Sphere, OBB Box, Capsule, Bvh8MeshCollider). Give origin+direction, or screen_u/screen_v (0..1 across the Studio scene viewport, as in a viewport capture) to cast from the editor camera through that point.","inputSchema":{"type":"object","properties":{"origin":{"type":"array"},"direction":{"type":"array"},"screen_u":{"type":"number"},"screen_v":{"type":"number"},"max_distance":{"type":"number"}}}},'
         + '{"name":"studio.pie_control","description":"Controls 1-Click Play-In-Editor (play, pause, step, stop) backed by LZ4 checkpoint restoration.","inputSchema":{"type":"object","required":["action"],"properties":{"action":{"type":"string"},"ticks":{"type":"integer"}}}},'
         + '{"name":"studio.undo_redo","description":"Executes algebraic undo or redo transactions on FlintStudioState.","inputSchema":{"type":"object","required":["action"],"properties":{"action":{"type":"string"},"steps":{"type":"integer"}}}},'
-        + '{"name":"render.configure_npr_cel","description":"Configures PBR / NPR Cel / Stylized VFX shading, outlines, rim/SSS/hair-halo, UV-scroll erosion, stepped anime Hz, and volume-preserving smear stretch on an entity with reversible Undo/Redo recording.","inputSchema":{"type":"object","required":["entity_id"],"properties":{"entity_id":{"type":"integer"},"shading_mode":{"type":"string"},"cel_shadow_tint":{"type":"array"},"cel_outline_width_px":{"type":"number"},"cel_outline_color":{"type":"array"},"cel_rim_color":{"type":"array"},"cel_hair_halo":{"type":"number"},"vfx_erosion":{"type":"number"},"vfx_scroll_speed":{"type":"number"},"vfx_core_color":{"type":"array"},"vfx_edge_color":{"type":"array"},"anim_step_hz":{"type":"number"},"smear_stretch":{"type":"number"},"coalesce_key":{"type":"integer"}}}},'
+        + '{"name":"render.configure_npr_cel","description":"Configures PBR / NPR Cel / Stylized VFX shading, outlines, rim/SSS/hair-halo, UV-scroll erosion, stepped anime Hz, and volume-preserving smear stretch on an entity with reversible Undo/Redo recording (target via editor_id or entity_id).","inputSchema":{"type":"object","properties":{"entity_id":{"type":"integer"},"editor_id":{"type":"integer"},"shading_mode":{"type":"string"},"cel_shadow_tint":{"type":"array"},"cel_outline_width_px":{"type":"number"},"cel_outline_color":{"type":"array"},"cel_rim_color":{"type":"array"},"cel_hair_halo":{"type":"number"},"vfx_erosion":{"type":"number"},"vfx_scroll_speed":{"type":"number"},"vfx_core_color":{"type":"array"},"vfx_edge_color":{"type":"array"},"anim_step_hz":{"type":"number"},"smear_stretch":{"type":"number"},"coalesce_key":{"type":"integer"}}}},'
         + '{"name":"render.trigger_post_fx","description":"Sets or clears Manga Impact Frame blend/invert, chromatic-dispersion shockwave ring, and limited-animation SteppedAnimClock hitstop freeze on Studio.","inputSchema":{"type":"object","properties":{"impact_blend":{"type":"number"},"impact_invert":{"type":"boolean"},"shockwave_active":{"type":"boolean"},"shockwave_radius":{"type":"number"},"hitstop_sec":{"type":"number"},"clear":{"type":"boolean"}}}},'
         + '{"name":"scene.save","description":"Saves the live Studio scene (.flscn or .flscnb) inside workspace_root.","inputSchema":{"type":"object","required":["path"],"properties":{"path":{"type":"string"}}}},'
         + '{"name":"scene.load","description":"Loads a Studio scene (.flscn or .flscnb) from inside workspace_root.","inputSchema":{"type":"object","required":["path"],"properties":{"path":{"type":"string"}}}},'
-        + '{"name":"scene.set_entity_enabled","description":"Sets the Enabled flag of an entity (Inspector Enabled: gameplay, colliders and drawing; independent of Visible) with reversible Undo/Redo recording.","inputSchema":{"type":"object","required":["entity_id","enabled"],"properties":{"entity_id":{"type":"integer"},"enabled":{"type":"boolean"},"coalesce_key":{"type":"integer"}}}},'
-        + '{"name":"entity.set_transform","description":"Updates entity position, rotation ([x,y,z,w]), and/or scale with reversible Undo/Redo recording.","inputSchema":{"type":"object","required":["entity_id"],"properties":{"entity_id":{"type":"integer"},"position":{"type":"array"},"rotation":{"type":"array"},"scale":{"type":"array"},"coalesce_key":{"type":"integer"}}}},'
+        + '{"name":"scene.set_entity_enabled","description":"Sets the Enabled flag of an entity (Inspector Enabled: gameplay, colliders and drawing; independent of Visible) with reversible Undo/Redo recording (target via editor_id or entity_id).","inputSchema":{"type":"object","required":["enabled"],"properties":{"entity_id":{"type":"integer"},"editor_id":{"type":"integer"},"enabled":{"type":"boolean"},"coalesce_key":{"type":"integer"}}}},'
+        + '{"name":"entity.set_transform","description":"Updates entity position, rotation ([x,y,z,w]), and/or scale with reversible Undo/Redo recording (target via editor_id or entity_id).","inputSchema":{"type":"object","properties":{"entity_id":{"type":"integer"},"editor_id":{"type":"integer"},"position":{"type":"array"},"rotation":{"type":"array"},"scale":{"type":"array"},"coalesce_key":{"type":"integer"}}}},'
         + '{"name":"asset.import","description":"Validates and imports an asset (.glb, .png, .jpg, .wav, .qoa, .flmat, .flprefab, .flrig, .flanim) into the project workspace.","inputSchema":{"type":"object","properties":{"source_path":{"type":"string"},"src_path":{"type":"string"},"path":{"type":"string"},"dest_path":{"type":"string"},"rel_path":{"type":"string"},"target_path":{"type":"string"}}}},'
         + '{"name":"asset.list","description":"Lists project-relative assets inside workspace_root (default dir: assets).","inputSchema":{"type":"object","properties":{"dir":{"type":"string"}}}},'
-        + '{"name":"material.assign","description":"Parses and assigns a .flmat material asset onto an entity with Undo/Redo support.","inputSchema":{"type":"object","required":["entity_id"],"properties":{"entity_id":{"type":"integer"},"material_path":{"type":"string"},"path":{"type":"string"},"asset_path":{"type":"string"}}}},'
+        + '{"name":"material.assign","description":"Parses and assigns a .flmat material asset onto an entity with Undo/Redo support (target via editor_id or entity_id).","inputSchema":{"type":"object","properties":{"entity_id":{"type":"integer"},"editor_id":{"type":"integer"},"material_path":{"type":"string"},"path":{"type":"string"},"asset_path":{"type":"string"}}}},'
         + '{"name":"prefab.spawn","description":"Instantiates a .flprefab asset into the live Studio scene with Undo/Redo support.","inputSchema":{"type":"object","properties":{"prefab_path":{"type":"string"},"path":{"type":"string"},"asset_path":{"type":"string"},"position":{"type":"array"},"rotation":{"type":"array"},"scale":{"type":"array"}}}},'
-        + '{"name":"physics.trigger_events","description":"Reads PIE trigger enter/stay/exit events emitted since the last query (requires active PIE).","inputSchema":{"type":"object","properties":{"entity_id":{"type":"integer"}}}},'
-        + '{"name":"anim.set_state","description":"Sets animation state/clip on a live entity during active PIE (attaching AnimatorComponent if missing).","inputSchema":{"type":"object","required":["entity_id","state"],"properties":{"entity_id":{"type":"integer"},"state":{"type":"string"},"playing":{"type":"boolean"},"loop":{"type":"boolean"},"speed":{"type":"number"}}}},'
+        + '{"name":"physics.trigger_events","description":"Reads PIE trigger enter/stay/exit events emitted since the last query (requires active PIE).","inputSchema":{"type":"object","properties":{"entity_id":{"type":"integer"},"editor_id":{"type":"integer"}}}},'
+        + '{"name":"anim.set_state","description":"Sets animation state/clip on a live entity during active PIE (attaching AnimatorComponent if missing; target via editor_id or entity_id).","inputSchema":{"type":"object","required":["state"],"properties":{"entity_id":{"type":"integer"},"editor_id":{"type":"integer"},"state":{"type":"string"},"playing":{"type":"boolean"},"loop":{"type":"boolean"},"speed":{"type":"number"}}}},'
         + '{"name":"audio.play","description":"Plays a workspace-sandboxed .wav or .qoa sound via AudioServer during active PIE.","inputSchema":{"type":"object","required":["asset_path"],"properties":{"asset_path":{"type":"string"},"volume":{"type":"number"},"pitch":{"type":"number"},"looping":{"type":"boolean"},"position":{"type":"array"}}}},'
         + '{"name":"nav.query_path","description":"Queries a deterministic NavMesh A* path between start and goal during active PIE (auto-baking NavMesh if needed).","inputSchema":{"type":"object","required":["start","goal"],"properties":{"start":{"type":"array"},"goal":{"type":"array"},"search_radius":{"type":"number"}}}},'
         + '{"name":"project.package","description":"Packages the open Flint project into a self-contained distribution bundle inside workspace_root via tools/flint.sh package.","inputSchema":{"type":"object","properties":{"output_dir":{"type":"string"},"profile":{"type":"string"},"loose_assets":{"type":"boolean"},"target":{"type":"string"}}}},'
@@ -1376,10 +1373,10 @@ def _mcp_tools_list_json(structured: Bool = False) -> String:
         + '{"name":"scene.set_mood","description":"Applies one of 6 curated creative 3D mood presets (golden_hour, overcast_studio, neon_rain, moonlit_fog, stylized_meadow, void_gallery) to sky, IBL, volumetrics, and grading.","inputSchema":{"type":"object","properties":{"mood":{"type":"string"},"preset":{"type":"string"},"name":{"type":"string"}}}},'
         + '{"name":"render.set_atmosphere","description":"Updates sun direction/intensity, fog density, exposure, IBL/ambient intensity, bloom intensity, turbidity, cloud coverage, star intensity, and weather wetness.","inputSchema":{"type":"object","properties":{"sun_azimuth":{"type":"number"},"sun_azimuth_deg":{"type":"number"},"azimuth":{"type":"number"},"sun_elevation":{"type":"number"},"sun_elevation_deg":{"type":"number"},"elevation":{"type":"number"},"sun_intensity":{"type":"number"},"intensity":{"type":"number"},"sun_color":{"type":"array"},"fog_density":{"type":"number"},"density":{"type":"number"},"fog":{"type":"number"},"fog_height_falloff":{"type":"number"},"fog_albedo":{"type":"array"},"exposure":{"type":"number"},"ibl_intensity":{"type":"number"},"ambient_intensity":{"type":"number"},"bloom_intensity":{"type":"number"},"turbidity":{"type":"number"},"cloud_coverage":{"type":"number"},"star_intensity":{"type":"number"},"aerial_perspective":{"type":"boolean"},"rain_intensity":{"type":"number"},"wetness":{"type":"number"}}}},'
         + '{"name":"procedural.create_mesh","description":"Generates a parametric procedural mesh (box, sphere, icosahedron, cylinder, cone, torus, torus_knot, capsule, disc, grid) via flint.procedural.shapes and optionally spawns it into the scene with reversible Undo/Redo.","inputSchema":{"type":"object","properties":{"shape":{"type":"string"},"primitive":{"type":"string"},"preset":{"type":"string"},"kind":{"type":"string"},"type":{"type":"string"},"name":{"type":"string"},"entity_name":{"type":"string"},"position":{"type":"array"},"pos":{"type":"array"},"rotation":{"type":"array"},"scale":{"type":"array"},"size":{"type":"array"},"extents":{"type":"array"},"radius":{"type":"number"},"minor_radius":{"type":"number"},"height":{"type":"number"},"segments":{"type":"integer"},"bevel":{"type":"number"},"smooth":{"type":"boolean"},"material":{"type":"string"},"material_name":{"type":"string"},"base_color":{"type":"array"},"color":{"type":"array"},"roughness":{"type":"number"},"metallic":{"type":"number"},"spawn_in_scene":{"type":"boolean"}}}},'
-        + '{"name":"material.create_procedural","description":"Authors a procedural TexCanvas PBR material or expressive shader material (weathered_stone, wood_grain, wood, brushed_metal, marble, brick, checker, fbm, ridged, voronoi, worley, simplex, gradient, foliage, pbr, emissive, glass, frosted_glass, toon, subsurface, iridescent, clearcoat, clay) and optionally assigns it to an entity.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"id":{"type":"string"},"material_name":{"type":"string"},"preset":{"type":"string"},"pattern":{"type":"string"},"kind":{"type":"string"},"type":{"type":"string"},"color":{"type":"array"},"base_color":{"type":"array"},"secondary_color":{"type":"array"},"roughness":{"type":"number"},"metallic":{"type":"number"},"opacity":{"type":"number"},"emissive":{"type":"array"},"emissive_intensity":{"type":"number"},"intensity":{"type":"number"},"ior":{"type":"number"},"thickness":{"type":"number"},"clearcoat":{"type":"number"},"subsurface":{"type":"number"},"tex_size":{"type":"integer"},"seed":{"type":"integer"},"entity_id":{"type":"integer"}}}},'
+        + '{"name":"material.create_procedural","description":"Authors a procedural TexCanvas PBR material or expressive shader material (weathered_stone, wood_grain, wood, brushed_metal, marble, brick, checker, fbm, ridged, voronoi, worley, simplex, gradient, foliage, pbr, emissive, glass, frosted_glass, toon, subsurface, iridescent, clearcoat, clay) and optionally assigns it to an entity (via editor_id or entity_id).","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"id":{"type":"string"},"material_name":{"type":"string"},"preset":{"type":"string"},"pattern":{"type":"string"},"kind":{"type":"string"},"type":{"type":"string"},"color":{"type":"array"},"base_color":{"type":"array"},"secondary_color":{"type":"array"},"roughness":{"type":"number"},"metallic":{"type":"number"},"opacity":{"type":"number"},"emissive":{"type":"array"},"emissive_intensity":{"type":"number"},"intensity":{"type":"number"},"ior":{"type":"number"},"thickness":{"type":"number"},"clearcoat":{"type":"number"},"subsurface":{"type":"number"},"tex_size":{"type":"integer"},"seed":{"type":"integer"},"entity_id":{"type":"integer"},"editor_id":{"type":"integer"}}}},'
         + '{"name":"light.spawn","description":"Spawns a point, spot, or directional/sun light into the Studio scene with reversible Undo/Redo.","inputSchema":{"type":"object","properties":{"kind":{"type":"string"},"type":{"type":"string"},"light_type":{"type":"string"},"name":{"type":"string"},"position":{"type":"array"},"pos":{"type":"array"},"target":{"type":"array"},"direction":{"type":"array"},"color":{"type":"array"},"intensity":{"type":"number"},"radius":{"type":"number"},"range":{"type":"number"},"inner_deg":{"type":"number"},"outer_deg":{"type":"number"},"cone_angle":{"type":"number"}}}},'
         + '{"name":"camera.set_view","description":"Positions the Studio viewport camera (eye, target, optional fov_deg) with reversible Undo/Redo.","inputSchema":{"type":"object","properties":{"eye":{"type":"array"},"position":{"type":"array"},"pos":{"type":"array"},"target":{"type":"array"},"look_at":{"type":"array"},"center":{"type":"array"},"fov_deg":{"type":"number"},"fov":{"type":"number"}}}},'
-        + '{"name":"scene.batch_apply","description":"Atomically executes a batch of MCP scene/art operations inside a single EditorTransaction and single approval gate, rolling back all changes if any operation fails.","inputSchema":{"type":"object","properties":{"ops":{"type":"array"},"operations":{"type":"array"},"actions":{"type":"array"},"commands":{"type":"array"},"steps":{"type":"array"},"label":{"type":"string"}}}}'
+        + '{"name":"scene.batch_apply","description":"Atomically executes a batch of allowlisted pure in-memory reversible MCP scene/ECS/art mutation operations inside a single EditorTransaction and single approval gate, rolling back all changes if any operation fails.","inputSchema":{"type":"object","properties":{"ops":{"type":"array"},"operations":{"type":"array"},"actions":{"type":"array"},"commands":{"type":"array"},"steps":{"type":"array"},"label":{"type":"string"}}}}'
         + "]}"
     )
     if structured:
@@ -1532,17 +1529,44 @@ struct McpToolEvent(Copyable, Movable):
         self.replay_step_id = 0
 
 
-def _capture_writes_outside_scratch(doc: JsonDocument, args_node: Int) -> Bool:
+def _capture_writes_outside_scratch(
+    workspace_root: String, doc: JsonDocument, args_node: Int
+) -> Bool:
     """A viewport capture into `build/` or `captures/` is a read-only look at the scene; one that
-    writes anywhere else can overwrite project files, so the gate treats it as an edit."""
+    writes anywhere else (or fails workspace path sanitization, e.g. `..` or symlinks) is treated
+    as an edit by the approval gate."""
     var p = String("build/mcp_capture.png")
     if args_node >= 0:
         p = doc.text(doc.object_get(args_node, "output_path"), p)
-    var q = p
-    while q.startswith("./"):
-        var nq = String(q[byte=2 : q.byte_length()])
-        q = nq^
-    return not (q.startswith("build/") or q.startswith("captures/"))
+    try:
+        var san = _sanitize_workspace_rel_and_abs(workspace_root, p, allow_root_dir=False)
+        var rel = san[1]
+        return not (rel.startswith("build/") or rel.startswith("captures/"))
+    except:
+        return True
+
+
+def mcp_tool_allowed_in_batch(tool_name: String) -> Bool:
+    """Strict allowlist of pure in-memory reversible scene/ECS/art mutation tools allowed in `scene.batch_apply`.
+
+    Disk, process, network, PIE, and undo-stack tools (`scene.save`, `scene.load`, `asset.import`,
+    `assets.list_and_cook`, `procedural.generate_asset`, `render.capture_viewport`,
+    `code.build_hot_reload`, `project.package`, `studio.pie_control`, `studio.undo_redo`,
+    `scene.batch_apply`, etc.) are explicitly rejected."""
+    return (
+        tool_name == "ecs.spawn_entity"
+        or tool_name == "ecs.patch_components"
+        or tool_name == "ecs.despawn_entity"
+        or tool_name == "entity.set_transform"
+        or tool_name == "scene.set_entity_enabled"
+        or tool_name == "render.configure_npr_cel"
+        or tool_name == "scene.set_mood"
+        or tool_name == "render.set_atmosphere"
+        or tool_name == "procedural.create_mesh"
+        or tool_name == "material.create_procedural"
+        or tool_name == "light.spawn"
+        or tool_name == "camera.set_view"
+    )
 
 
 def mcp_tool_is_mutating(tool_name: String) -> Bool:
@@ -5522,16 +5546,9 @@ struct McpServerV2(Movable):
                     failed_err = "batch operation missing tool name"
                     break
                 failed_tool = op_tool
-                if (
-                    op_tool == "scene.batch_apply"
-                    or op_tool == "studio.pie_control"
-                    or op_tool == "studio.undo_redo"
-                    or op_tool == "scene.load"
-                    or op_tool == "code.build_hot_reload"
-                    or op_tool == "project.package"
-                ):
+                if not mcp_tool_allowed_in_batch(op_tool):
                     failed_idx = oi
-                    failed_err = "disallowed tool inside scene.batch_apply: " + op_tool
+                    failed_err = "tool not in scene.batch_apply allowlist: " + op_tool
                     break
                 var op_args_node = Self._first_arg_node(doc, op_node, "arguments", "args", "params")
                 if op_args_node >= 0 and doc.nodes[op_args_node].kind != 5:
@@ -5789,7 +5806,8 @@ struct McpServerV2(Movable):
         ren_ptr: Int,
     ) -> String:
         var mutating = mcp_tool_is_mutating(tname) or (
-            tname == "render.capture_viewport" and _capture_writes_outside_scratch(doc, args_node)
+            tname == "render.capture_viewport"
+            and _capture_writes_outside_scratch(self.workspace_root, doc, args_node)
         )
         var ev_seq = self.next_event_seq
         self.next_event_seq += 1

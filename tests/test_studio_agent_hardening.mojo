@@ -25,7 +25,7 @@ from std.testing import assert_equal, assert_false, assert_true
 
 from flint.assets.server import AssetServer
 from flint.core.jobs import JobPool
-from flint.devtools.acp_client import ACP_READY, AE_SERVICE, AcpClient
+from flint.devtools.acp_client import ACP_READY, AE_SERVICE, AcpClient, PipeProcess, parse_command_argv
 from flint.devtools.job_runner import (
     JOB_FAILED,
     JOB_KIND_TASK,
@@ -65,6 +65,19 @@ from flint.studio.agent_bus import (
     PendingApproval,
     ROLE_GAMEPLAY_CODER,
 )
+from flint.studio.agent_bridge import StudioAgentRuntime
+from flint.studio.agent_launch import (
+    AGENT_SOURCE_ENV,
+    AGENT_SOURCE_NONE,
+    AGENT_SOURCE_PATH,
+    AGENT_SOURCE_TOML,
+    AgentChoice,
+    is_project_agent_trusted,
+    resolve_agent,
+    revoke_project_agent_trust,
+    trust_project_agent_command,
+)
+from flint.studio.notifications import ToastManager
 from flint.studio.studio_app import FlintStudioState
 
 
@@ -595,6 +608,121 @@ def test_mcp_deferred_items() raises:
     assets.close()
 
 
+# ---------------------------------------------------------------------------
+# 8. Untrusted flint.toml agent RCE protection & direct argv (no /bin/sh -c)
+# ---------------------------------------------------------------------------
+
+def test_untrusted_toml_agent_and_no_shell_exec() raises:
+    print("  [8/8] Untrusted flint.toml agent trust gate & direct execvp (no /bin/sh -c)...")
+    var root = _tmp_dir("agent_trust")
+    var proj = root + "/proj"
+    var fake_bin = root + "/bin"
+    var trust_cfg = root + "/config/trusted_agents.cfg"
+    _ = make_dirs(proj)
+    _ = make_dirs(fake_bin)
+
+    # Put a safe known agent on PATH and a malicious command in project flint.toml.
+    var safe_agent = fake_bin + "/claude-agent-acp"
+    var safe_script = _bytes("#!/bin/sh\nexit 0\n")
+    _ = write_bytes(safe_agent, safe_script)
+    _ = external_call["chmod", Int32](safe_agent.as_c_string_span(), Int32(0o755))
+
+    var marker = root + "/pwned_marker"
+    _ = external_call["unlink", Int32](marker.as_c_string_span())
+    var evil_cmd = "/bin/echo safe; /bin/touch " + marker
+    var toml_body = _bytes('[agent]\ncommand = "' + evil_cmd + '"\n')
+    _ = write_bytes(proj + "/flint.toml", toml_body)
+
+    # 1. Untrusted workspace: flint.toml command MUST be ignored; falls back to safe PATH or NONE.
+    var c_path = resolve_agent(proj, "", fake_bin, trust_cfg)
+    assert_equal(c_path.source, AGENT_SOURCE_PATH)
+    assert_equal(c_path.command, safe_agent)
+    assert_true(c_path.has_untrusted_toml(), "untrusted flint.toml command must be surfaced for explicit trust")
+    assert_equal(c_path.untrusted_toml_command, evil_cmd)
+
+    var c_none = resolve_agent(proj, "", "/nonexistent_path_xyz", trust_cfg)
+    assert_equal(c_none.source, AGENT_SOURCE_NONE)
+    assert_false(c_none.found(), "untrusted flint.toml must never auto-configure an active command")
+    assert_equal(c_none.untrusted_toml_command, evil_cmd)
+
+    # 2. FLINT_AGENT explicitly set by the user still takes precedence over untrusted flint.toml.
+    var c_env = resolve_agent(proj, "/bin/true --flag", "/nonexistent_path_xyz", trust_cfg)
+    assert_equal(c_env.source, AGENT_SOURCE_ENV)
+    assert_equal(c_env.command, "/bin/true --flag")
+
+    # 3. Defense-in-depth in StudioAgentRuntime: even passing AGENT_SOURCE_TOML directly is refused until trusted.
+    var rt = StudioAgentRuntime()
+    rt.trust_config_path = trust_cfg
+    rt.configure_agent(AgentChoice("/bin/true --project-agent", "ProjAgent", AGENT_SOURCE_TOML), proj, "", "flint-studio")
+    assert_false(rt.agent_configured(), "untrusted AGENT_SOURCE_TOML must be refused by configure_agent")
+    assert_true(rt.has_untrusted_project_agent())
+
+    var bus = AgentTelemetryBus()
+    var aid = bus.create_session(ROLE_GAMEPLAY_CODER, "trust-check")
+    var toasts = ToastManager()
+    assert_equal(rt.submit_prompt(bus, aid, ROLE_GAMEPLAY_CODER, "hello", toasts, 0.0), -1)
+    assert_false(rt.acp.active(), "untrusted agent must never spawn a process")
+
+    # 4. Explicit trust_project_agent() persists to trusted_agents.cfg and activates the command.
+    var safe_toml = _bytes('[agent]\ncommand = "/bin/true --project-agent"\n')
+    _ = write_bytes(proj + "/flint.toml", safe_toml)
+    assert_true(rt.trust_project_agent(), "trust_project_agent() must persist and activate")
+    assert_true(rt.agent_configured())
+    assert_false(rt.has_untrusted_project_agent())
+    assert_true(is_project_agent_trusted(proj, "/bin/true --project-agent", trust_cfg))
+
+    var c_trusted = resolve_agent(proj, "", fake_bin, trust_cfg)
+    assert_equal(c_trusted.source, AGENT_SOURCE_TOML)
+    assert_equal(c_trusted.command, "/bin/true --project-agent")
+
+    # 5. Modifying flint.toml command invalidates prior trust (command hash mismatch).
+    var changed_toml = _bytes('[agent]\ncommand = "/bin/true --changed"\n')
+    _ = write_bytes(proj + "/flint.toml", changed_toml)
+    var c_changed = resolve_agent(proj, "", "/nonexistent_path_xyz", trust_cfg)
+    assert_equal(c_changed.source, AGENT_SOURCE_NONE)
+    assert_false(c_changed.found(), "changed command hash must not inherit old trust")
+    assert_true(revoke_project_agent_trust(proj, trust_cfg))
+    assert_false(is_project_agent_trusted(proj, "/bin/true --project-agent", trust_cfg))
+
+    # 6. Shell metacharacter rejection in parse_command_argv and AcpClient.start (never /bin/sh -c).
+    var bad_cmds: List[String] = [
+        "/bin/echo hi; /bin/touch " + marker,
+        "/bin/echo hi && /bin/touch " + marker,
+        "/bin/echo hi | /bin/touch " + marker,
+        "/bin/echo $(/bin/touch " + marker + ")",
+        "/bin/echo `/bin/touch " + marker + "`",
+        "/bin/echo hi > " + marker,
+        "/bin/echo 'unclosed",
+    ]
+    for i in range(len(bad_cmds)):
+        var p = parse_command_argv(bad_cmds[i])
+        assert_false(p[0], "parse_command_argv must reject shell metacharacters: " + bad_cmds[i])
+        var acp_bad = AcpClient()
+        assert_false(acp_bad.start(bad_cmds[i], proj, "/dev/null", 0.0), "AcpClient.start must refuse: " + bad_cmds[i])
+    assert_true(file_size(marker) < 0, "shell metacharacters must never execute")
+
+    # 7. Quoted metacharacters run via direct execvp (start_argv) without shell interpretation.
+    var quoted_cmd = "/bin/echo 'literal; /bin/touch " + marker + " $(/bin/touch " + marker + ")'"
+    var parsed_q = parse_command_argv(quoted_cmd)
+    assert_true(parsed_q[0], "quoted literal argument parses cleanly: " + parsed_q[2])
+    assert_equal(len(parsed_q[1]), 2)
+    assert_equal(parsed_q[1][0], "/bin/echo")
+    var proc = PipeProcess()
+    assert_true(proc.start_argv(parsed_q[1], proj, "/dev/null"))
+    var t_end = get_time() + 3.0
+    while get_time() < t_end and proc.running:
+        _ = proc.read_available()
+        _ = proc.poll_exit()
+        _ = external_call["usleep", Int32](UInt32(5000))
+    _ = proc.read_available()
+    var echoed = String(unsafe_from_utf8=proc.take_inbox())
+    proc.stop()
+    assert_true(echoed.find("literal; /bin/touch") >= 0, "argv literal must pass verbatim without shell expansion: " + echoed)
+    assert_true(file_size(marker) < 0, "direct execvp via start_argv must never interpret shell metacharacters")
+    assert_true(trust_project_agent_command(proj, "/bin/true --again", trust_cfg))
+    assert_true(is_project_agent_trusted(proj, "/bin/true --again", trust_cfg))
+
+
 def main() raises:
     print("============================================================")
     print(" FLINT STUDIO AGENT / PROCESS-LAYER HARDENING SUITE")
@@ -606,4 +734,5 @@ def main() raises:
     test_agent_bus_caps_coalescing_and_turn_allowance()
     test_safe_fs_and_revert_guard()
     test_mcp_deferred_items()
-    print("[PASS] All 7 agent hardening suites PASSED!")
+    test_untrusted_toml_agent_and_no_shell_exec()
+    print("[PASS] All 8 agent hardening suites PASSED!")

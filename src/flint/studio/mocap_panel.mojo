@@ -292,15 +292,17 @@ def _backend_info_for(state: MocapStudioState) -> MocapBackendInfo:
     var fallback = MocapBackendInfo()
     fallback.id = state.selected_backend
     if state.selected_backend == MOCAP_BACKEND_RTMPOSE_MBERT:
-        fallback.name = String("RTMPose + MotionBERT")
+        fallback.name = String("RTMPose + MotionBERT (Experimental)")
         fallback.license_summary = String("Apache-2.0 / MIT")
         fallback.cache_subdir = String("rtmpose_mbert")
-        fallback.status_detail = String("~/.cache/flint/models/rtmpose_mbert")
+        fallback.status_detail = String("~/.cache/flint/models/rtmpose_mbert [experimental: ONNX runner unavailable]")
+        fallback.runner_available = False
     else:
         fallback.name = String("GEM-X / SOMA-X")
         fallback.license_summary = String("Apache-2.0 / Open")
         fallback.cache_subdir = String("gemx")
         fallback.status_detail = String("~/.cache/flint/models/gemx")
+        fallback.runner_available = True
     fallback.commercial_safe = True
     fallback.weights_present = False
     return fallback^
@@ -663,7 +665,7 @@ def draw_mocap_panel(
         max(Float32(8.0), glide[1] - Float32(20.0)), Float32(2.0),
         theme.accent_primary, True,
     )
-    var seg_names = [String("GEM-X"), String("RTMPose")]
+    var seg_names = [String("GEM-X"), String("RTMPose (Exp)")]
     var seg_ids = [MOCAP_BACKEND_GEMX, MOCAP_BACKEND_RTMPOSE_MBERT]
     for si in range(2):
         var sr = RectF(seg_r.x + Float32(3.0) + Float32(si) * seg_half_w, seg_r.y + Float32(2.0), seg_half_w, seg_r.h - Float32(4.0))
@@ -686,12 +688,21 @@ def draw_mocap_panel(
         )
     y += seg_h + Float32(5.0)
 
-    # Live cache probe pill (`Weights Ready` or `Cache Empty — Demo Active`) + Re-probe button
+    # Live cache probe pill (`Weights Ready`, `Experimental — No Runner`, or `Cache Empty — Demo Active`) + Re-probe button
     var probe_h = Float32(18.0)
     var ref_w = Float32(20.0)
     var ref_r = RectF(inner_x + inner_w - ref_w, y, ref_w, probe_h)
-    var probe_txt = String("Weights Ready") if binfo.weights_present else (String("Cache Empty") + dash_str + String("Demo Active"))
-    var probe_col = theme.status_ok if binfo.weights_present else theme.status_warn
+    var probe_txt: String
+    var probe_col: UInt32
+    if not binfo.runner_available:
+        probe_txt = String("Experimental") + dash_str + String("No Runner")
+        probe_col = theme.status_danger
+    elif binfo.weights_present:
+        probe_txt = String("Weights Ready")
+        probe_col = theme.status_ok
+    else:
+        probe_txt = String("Cache Empty") + dash_str + String("Demo Active")
+        probe_col = theme.status_warn
     var max_pill_w = max(Float32(64.0), inner_w - ref_w - Float32(6.0))
     var probe_disp = ui._truncate_text_ellipsis_styled(probe_txt, max(Float32(24.0), max_pill_w - Float32(20.0)), Float32(10.0), UI_FONT_BOLD)
     _ = _draw_status_badge(ui, inner_x, y, Float32(18.0), probe_disp, probe_col, UI_FONT_BOLD, dot=True)

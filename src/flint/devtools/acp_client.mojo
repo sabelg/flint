@@ -344,8 +344,98 @@ struct JsonRpcMessage(Copyable, Movable):
 
 
 # ============================================================================
-# 2. Non-Blocking Bidirectional POSIX Pipe Process
+# 2. Safe argv Command Parsing & Non-Blocking Bidirectional POSIX Pipe Process
 # ============================================================================
+
+def _is_shell_meta_byte(b: UInt8) -> Bool:
+    # Reject unquoted POSIX shell metacharacters: ; & | ` $ ( ) < >
+    return (
+        b == 59   # ';'
+        or b == 38  # '&'
+        or b == 124 # '|'
+        or b == 96  # '`'
+        or b == 36  # '$'
+        or b == 40  # '('
+        or b == 41  # ')'
+        or b == 60  # '<'
+        or b == 62  # '>'
+    )
+
+
+def parse_command_argv(cmd: String) -> Tuple[Bool, List[String], String]:
+    """Splits a command string into an explicit `argv` list for `execvp` without invoking `/bin/sh`.
+
+    Supports whitespace separation, single quotes `'...'`, double quotes `"..."` (with `\"`/`\\`
+    escapes), and backslash escaping outside quotes. Rejects unclosed quotes, NUL/newline bytes,
+    and unquoted shell metacharacters (`;`, `&`, `|`, backticks, `$`, `(`, `)`, `<`, `>`)."""
+    var raw = cmd.as_bytes()
+    var n = len(raw)
+    var argv = List[String]()
+    var cur = List[UInt8]()
+    var in_token = False
+    var quote: UInt8 = 0  # 0 = none, 39 = single, 34 = double
+    var i = 0
+    while i < n:
+        var b = raw[i]
+        if b == 0 or b == 10 or b == 13:
+            return (False, List[String](), String("command contains forbidden control characters"))
+        if quote == 0:
+            if b == 32 or b == 9:
+                if in_token:
+                    argv.append(String(unsafe_from_utf8=cur))
+                    cur.clear()
+                    in_token = False
+                i += 1
+                continue
+            if _is_shell_meta_byte(b):
+                return (False, List[String](), String("shell metacharacters are not allowed in agent command"))
+            if b == 39 or b == 34:
+                quote = b
+                in_token = True
+                i += 1
+                continue
+            if b == 92:  # '\\'
+                if i + 1 >= n:
+                    return (False, List[String](), String("trailing backslash in agent command"))
+                var nxt = raw[i + 1]
+                if nxt == 0 or nxt == 10 or nxt == 13:
+                    return (False, List[String](), String("command contains forbidden control characters"))
+                cur.append(nxt)
+                in_token = True
+                i += 2
+                continue
+            cur.append(b)
+            in_token = True
+            i += 1
+        elif quote == 39:  # single-quoted literal
+            if b == 39:
+                quote = 0
+            else:
+                cur.append(b)
+            i += 1
+        else:  # double-quoted
+            if b == 34:
+                quote = 0
+                i += 1
+            elif b == 92 and i + 1 < n:
+                var nxt = raw[i + 1]
+                if nxt == 34 or nxt == 92:
+                    cur.append(nxt)
+                    i += 2
+                else:
+                    cur.append(b)
+                    i += 1
+            else:
+                cur.append(b)
+                i += 1
+    if quote != 0:
+        return (False, List[String](), String("unclosed quote in agent command"))
+    if in_token:
+        argv.append(String(unsafe_from_utf8=cur))
+    if len(argv) == 0:
+        return (False, List[String](), String("empty agent command"))
+    return (True, argv^, String())
+
 
 struct PipeProcess(Movable):
     """Non-blocking child process with stdin/stdout pipes and RAII cleanup."""
@@ -949,14 +1039,29 @@ struct AcpClient(Movable):
     def start(
         mut self, cmd: String, cwd: String, stderr_path: String = "/dev/null", now_sec: Float64 = -1.0
     ) -> Bool:
-        """Starts an external ACP agent CLI and sends `initialize`."""
+        """Starts an external ACP agent CLI via direct `execvp` (`start_argv`, never `/bin/sh -c`) and sends `initialize`."""
+        var parsed = parse_command_argv(cmd)
+        if not parsed[0]:
+            self.proc.stop()
+            self.headless_mode = False
+            self._reset_session_state()
+            self.cwd = cwd
+            self._fail("refused ACP agent command (" + parsed[2] + "): " + cmd)
+            return False
+        return self.start_argv(parsed[1], cwd, stderr_path, now_sec)
+
+    def start_argv(
+        mut self, argv: List[String], cwd: String, stderr_path: String = "/dev/null", now_sec: Float64 = -1.0
+    ) -> Bool:
+        """Starts an external ACP agent CLI from an explicit `argv` vector via `execvp` (no shell) and sends `initialize`."""
         self.proc.stop()
         self.headless_mode = False
         self._reset_session_state()
         self.cwd = cwd
         var t = now_sec if now_sec >= 0.0 else get_time()
-        if not self.proc.start_shell("exec " + cmd, cwd, stderr_path):
-            self._fail("failed to start ACP agent: " + cmd)
+        if len(argv) == 0 or not self.proc.start_argv(argv, cwd, stderr_path):
+            var exe = argv[0] if len(argv) > 0 else String("<empty>")
+            self._fail("failed to start ACP agent: " + exe)
             return False
         self._send_initialize(t)
         return True

@@ -4,8 +4,10 @@ Studio talks to agents over ACP (the Agent Client Protocol) and hands each one i
 live MCP v2 socket, so the agent edits the open scene through Studio's own tools.
 The agent is chosen, first match wins, from:
 
-  1. `FLINT_AGENT`, a shell command (`FLINT_AGENT=off` turns agents off);
-  2. `[agent]` `command = "..."` in the project's `flint.toml`;
+  1. `FLINT_AGENT`, a command parsed directly to `argv` (`FLINT_AGENT=off` turns agents off);
+  2. `[agent]` `command = "..."` in the project's `flint.toml`, **ONLY** when the workspace's
+     canonical path and command hash have been explicitly trusted in the user-local trust registry
+     (`$XDG_CONFIG_HOME/flint/trusted_agents.cfg`); untrusted repo commands are never auto-executed;
   3. the first ACP agent found on `PATH`: `claude-agent-acp` or `claude-code-acp`
      (Claude Code), `gemini --experimental-acp` (Gemini CLI), `codex-acp` (Codex),
      `opencode acp` (opencode).
@@ -13,7 +15,17 @@ The agent is chosen, first match wins, from:
 Nothing starts until the first prompt, so an open Studio costs no agent usage.
 """
 from std.ffi import external_call
-from flint.platform.os import env_value, file_size, read_bytes
+from flint.core.log import state_directory
+from flint.net.kex import sha256
+from flint.platform.os import (
+    env_value,
+    file_size,
+    make_dirs,
+    parent_directory,
+    read_bytes,
+    real_path,
+    write_file_durable,
+)
 from flint.studio.agent_bus import (
     ROLE_GAMEPLAY_CODER,
     ROLE_LOOKDEV_ARTIST,
@@ -30,24 +42,207 @@ comptime AGENT_SOURCE_OFF: Int = 4
 comptime _X_OK: Int32 = 1
 
 
-@fieldwise_init
 struct AgentChoice(Copyable, Movable):
     var command: String  # empty when there is no agent to start
     var label: String  # who the panel says is answering, e.g. "Claude Code"
     var source: Int
+    var untrusted_toml_command: String  # repo flint.toml command blocked pending explicit trust
+    var untrusted_toml_label: String
+
+    def __init__(
+        out self,
+        command: String = "",
+        label: String = "",
+        source: Int = AGENT_SOURCE_NONE,
+        untrusted_toml_command: String = "",
+        untrusted_toml_label: String = "",
+    ):
+        self.command = command
+        self.label = label
+        self.source = source
+        self.untrusted_toml_command = untrusted_toml_command
+        self.untrusted_toml_label = untrusted_toml_label
 
     def found(self) -> Bool:
         return self.command.byte_length() > 0
+
+    def has_untrusted_toml(self) -> Bool:
+        return self.untrusted_toml_command.byte_length() > 0
 
     def describe(self) -> String:
         if self.source == AGENT_SOURCE_OFF:
             return "Agents are off (FLINT_AGENT=off)"
         if not self.found():
+            if self.has_untrusted_toml():
+                return (
+                    "Untrusted flint.toml [agent] command blocked ("
+                    + self.untrusted_toml_command
+                    + "). Trust workspace agent explicitly, install claude-agent-acp, or set FLINT_AGENT"
+                )
             return "No ACP agent found. Install claude-agent-acp, or set [agent] command in flint.toml or FLINT_AGENT"
         var where = String("FLINT_AGENT") if self.source == AGENT_SOURCE_ENV else (
-            String("flint.toml") if self.source == AGENT_SOURCE_TOML else String("PATH")
+            String("flint.toml (trusted)") if self.source == AGENT_SOURCE_TOML else String("PATH")
         )
-        return self.label + " (" + self.command + ", from " + where + ")"
+        var desc = self.label + " (" + self.command + ", from " + where + ")"
+        if self.has_untrusted_toml():
+            desc += " [ignored untrusted flint.toml agent command]"
+        return desc^
+
+
+def _hex_sha256(text: String) -> String:
+    var raw = List[UInt8](capacity=text.byte_length())
+    for b in text.as_bytes():
+        raw.append(b)
+    var digest = sha256(raw)
+    comptime HEX = "0123456789abcdef"
+    var hb = HEX.as_bytes()
+    var out = List[UInt8](capacity=64)
+    for i in range(len(digest)):
+        var v = Int(digest[i])
+        out.append(hb[(v >> 4) & 0xF])
+        out.append(hb[v & 0xF])
+    return String(unsafe_from_utf8=out)
+
+
+def _sanitize_single_line(text: String) -> String:
+    var out = List[UInt8](capacity=text.byte_length())
+    for b in text.as_bytes():
+        if b == 10 or b == 13 or b == 9 or b == 0:
+            out.append(UInt8(32))
+        else:
+            out.append(b)
+    return String(unsafe_from_utf8=out)
+
+
+def trusted_agents_config_path() -> String:
+    """User-local persisted trust registry path (`$XDG_CONFIG_HOME/flint/trusted_agents.cfg`,
+    falling back to `$HOME/.config/flint/trusted_agents.cfg` or `state_directory()`)."""
+    var xdg = String(env_value("XDG_CONFIG_HOME").strip())
+    if xdg.byte_length() > 0:
+        return xdg + "/flint/trusted_agents.cfg"
+    var home = String(env_value("HOME").strip())
+    if home.byte_length() > 0:
+        return home + "/.config/flint/trusted_agents.cfg"
+    return state_directory("flint") + "/trusted_agents.cfg"
+
+
+def canonical_project_root(project_root: String) -> String:
+    """Returns the canonical filesystem path for `project_root`."""
+    var root = String(project_root.strip())
+    if root.byte_length() == 0:
+        root = String(".")
+    var rp = real_path(root)
+    var canon = rp[1] if rp[0] else root
+    while canon.byte_length() > 1 and canon.endswith("/"):
+        var trimmed = String(canon[byte = 0 : canon.byte_length() - 1])
+        canon = trimmed^
+    return canon^
+
+
+def agent_command_hash(command: String) -> String:
+    """SHA-256 hex digest of the normalized `[agent] command` string."""
+    return _hex_sha256(String(command.strip()))
+
+
+def workspace_agent_trust_key(project_root: String, command: String) -> Tuple[String, String]:
+    """Returns `(path_sha256_hex, cmd_sha256_hex)` for `(canonical_project_root, command)`."""
+    var canon = canonical_project_root(project_root)
+    var cmd = String(command.strip())
+    return (_hex_sha256(canon), _hex_sha256(cmd))
+
+
+def is_project_agent_trusted(
+    project_root: String,
+    command: String,
+    trust_file: String = "",
+) -> Bool:
+    """Returns True iff `(canonical_project_root(project_root), command)` is persisted in the user's trust registry."""
+    var cmd = String(command.strip())
+    if cmd.byte_length() == 0:
+        return False
+    var cfg_path = trust_file if trust_file.byte_length() > 0 else trusted_agents_config_path()
+    if file_size(cfg_path) <= 0:
+        return False
+    var key = workspace_agent_trust_key(project_root, cmd)
+    var want_path_h = key[0]
+    var want_cmd_h = key[1]
+    var text = String(unsafe_from_utf8=read_bytes(cfg_path))
+    for raw_line in text.split("\n"):
+        var line = String(String(raw_line).strip())
+        if line.byte_length() == 0 or line.startswith("#"):
+            continue
+        var parts = line.split("\t")
+        if len(parts) >= 3 and String(parts[0]) == "v1":
+            if String(parts[1]) == want_path_h and String(parts[2]) == want_cmd_h:
+                return True
+    return False
+
+
+def trust_project_agent_command(
+    project_root: String,
+    command: String,
+    trust_file: String = "",
+) -> Bool:
+    """Explicitly trusts `command` for `project_root` and persists it durably to `trusted_agents.cfg`.
+    Replaces any prior trusted command for the same canonical project path."""
+    var cmd = String(command.strip())
+    if cmd.byte_length() == 0:
+        return False
+    var cfg_path = trust_file if trust_file.byte_length() > 0 else trusted_agents_config_path()
+    var pdir = parent_directory(cfg_path)
+    if pdir.byte_length() > 0 and pdir != ".":
+        _ = make_dirs(pdir)
+    var canon = canonical_project_root(project_root)
+    var key = workspace_agent_trust_key(project_root, cmd)
+    var want_path_h = key[0]
+    var want_cmd_h = key[1]
+
+    var kept = List[String]()
+    if file_size(cfg_path) > 0:
+        var existing = String(unsafe_from_utf8=read_bytes(cfg_path))
+        for raw_line in existing.split("\n"):
+            var line = String(String(raw_line).strip())
+            if line.byte_length() == 0 or line.startswith("#"):
+                continue
+            var parts = line.split("\t")
+            if len(parts) >= 3 and String(parts[0]) == "v1":
+                if String(parts[1]) == want_path_h:
+                    continue
+                kept.append(line)
+
+    var out = String("# Flint Studio trusted workspace [agent] commands (v1)\n")
+    for i in range(len(kept)):
+        out += kept[i] + "\n"
+    out += "v1\t" + want_path_h + "\t" + want_cmd_h + "\t" + _sanitize_single_line(canon) + "\n"
+    var bytes = List[UInt8](out.as_bytes())
+    return write_file_durable(cfg_path, bytes)
+
+
+def revoke_project_agent_trust(
+    project_root: String,
+    trust_file: String = "",
+) -> Bool:
+    """Removes any persisted `[agent] command` trust entry for `project_root`."""
+    var cfg_path = trust_file if trust_file.byte_length() > 0 else trusted_agents_config_path()
+    if file_size(cfg_path) <= 0:
+        return True
+    var want_path_h = _hex_sha256(canonical_project_root(project_root))
+    var kept = List[String]()
+    var existing = String(unsafe_from_utf8=read_bytes(cfg_path))
+    for raw_line in existing.split("\n"):
+        var line = String(String(raw_line).strip())
+        if line.byte_length() == 0 or line.startswith("#"):
+            continue
+        var parts = line.split("\t")
+        if len(parts) >= 3 and String(parts[0]) == "v1":
+            if String(parts[1]) == want_path_h:
+                continue
+            kept.append(line)
+    var out = String("# Flint Studio trusted workspace [agent] commands (v1)\n")
+    for i in range(len(kept)):
+        out += kept[i] + "\n"
+    var bytes = List[UInt8](out.as_bytes())
+    return write_file_durable(cfg_path, bytes)
 
 
 def is_executable(path: String) -> Bool:
@@ -144,28 +339,48 @@ def _label_for(command: String) -> String:
     return exe if exe.byte_length() > 0 else String("Agent")
 
 
-def resolve_agent(project_root: String, env_agent: String, path_env: String) -> AgentChoice:
-    """The agent to start, from the environment, the project's flint.toml, then PATH."""
+def resolve_agent(
+    project_root: String,
+    env_agent: String,
+    path_env: String,
+    trust_file: String = "",
+) -> AgentChoice:
+    """The agent to start, from the environment, trusted project `flint.toml`, then `PATH`.
+
+    Untrusted `[agent] command` entries in `flint.toml` are never returned as the active
+    command; they are surfaced via `untrusted_toml_command` so Studio can prompt for explicit
+    workspace trust while falling back to safe `PATH` discovery."""
     var env = String(env_agent.strip())
     if env == "off" or env == "0" or env == "none":
         return AgentChoice(String(), String(), AGENT_SOURCE_OFF)
     if env.byte_length() > 0:
         return AgentChoice(env, _label_for(env), AGENT_SOURCE_ENV)
+    var untrusted_cmd = String()
+    var untrusted_label = String()
     var toml_path = (project_root if project_root.byte_length() > 0 else String(".")) + "/flint.toml"
     if file_size(toml_path) > 0:
         var cmd = agent_command_from_toml(String(unsafe_from_utf8=read_bytes(toml_path)))
         if cmd.byte_length() > 0:
-            return AgentChoice(cmd, _label_for(cmd), AGENT_SOURCE_TOML)
+            if is_project_agent_trusted(project_root, cmd, trust_file):
+                return AgentChoice(cmd, _label_for(cmd), AGENT_SOURCE_TOML)
+            untrusted_cmd = cmd
+            untrusted_label = _label_for(cmd)
     var agents = known_agents()
     for i in range(len(agents)):
         var found = find_on_path(agents[i][0], path_env)
         if found.byte_length() > 0:
-            return AgentChoice(found + agents[i][1], agents[i][2], AGENT_SOURCE_PATH)
-    return AgentChoice(String(), String(), AGENT_SOURCE_NONE)
+            return AgentChoice(
+                found + agents[i][1],
+                agents[i][2],
+                AGENT_SOURCE_PATH,
+                untrusted_cmd,
+                untrusted_label,
+            )
+    return AgentChoice(String(), String(), AGENT_SOURCE_NONE, untrusted_cmd, untrusted_label)
 
 
-def resolve_agent_from_env(project_root: String) -> AgentChoice:
-    return resolve_agent(project_root, env_value("FLINT_AGENT"), env_value("PATH"))
+def resolve_agent_from_env(project_root: String, trust_file: String = "") -> AgentChoice:
+    return resolve_agent(project_root, env_value("FLINT_AGENT"), env_value("PATH"), trust_file)
 
 
 def role_brief(role: UInt8) -> String:

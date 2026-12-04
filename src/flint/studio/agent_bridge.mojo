@@ -97,7 +97,14 @@ from flint.studio.code_drawer import (
     CODE_MODE_DIFF_UNIFIED,
     CodeDrawer,
 )
-from flint.studio.agent_launch import AgentChoice, session_preamble
+from flint.studio.agent_launch import (
+    AGENT_SOURCE_NONE,
+    AGENT_SOURCE_TOML,
+    AgentChoice,
+    is_project_agent_trusted,
+    session_preamble,
+    trust_project_agent_command,
+)
 from flint.studio.notifications import (
     TOAST_AGENT,
     TOAST_ERROR,
@@ -445,6 +452,7 @@ struct StudioAgentRuntime(Movable):
     var acp: AcpClient
     var acp_agent_id: UInt32
     var acp_command: String
+    var acp_source: Int
     var workspace_root: String
     var mcp_socket_path: String
     var flint_bin_path: String
@@ -456,6 +464,9 @@ struct StudioAgentRuntime(Movable):
     var _last_mcp_toast_sec: Float64
     var agent_label: String  # who answers, e.g. "Claude Code"; empty when no agent is configured
     var stderr_path: String  # the agent's own log, for when it fails to start
+    var pending_untrusted_command: String  # flint.toml [agent] command awaiting explicit user trust
+    var pending_untrusted_label: String
+    var trust_config_path: String  # optional override for trusted_agents.cfg (empty = default)
     var pending_prompt: String  # typed before the agent was ready; sent once it is
     var pending_role: UInt8
     var briefed_session: String  # the ACP session that already had the Studio preamble
@@ -469,6 +480,9 @@ struct StudioAgentRuntime(Movable):
         self.acp = AcpClient()
         self.agent_label = String()
         self.stderr_path = String("/dev/null")
+        self.pending_untrusted_command = String()
+        self.pending_untrusted_label = String()
+        self.trust_config_path = String()
         self.pending_prompt = String()
         self.pending_role = ROLE_SCENE_BUILDER
         self.briefed_session = String()
@@ -479,6 +493,7 @@ struct StudioAgentRuntime(Movable):
         self._swallowed_prompt_id = -1
         self.acp_agent_id = 0
         self.acp_command = String()
+        self.acp_source = AGENT_SOURCE_NONE
         self.workspace_root = String(".")
         self.mcp_socket_path = String()
         self.flint_bin_path = String("flint-studio")
@@ -511,6 +526,11 @@ struct StudioAgentRuntime(Movable):
     ) -> Bool:
         if self.acp_command.byte_length() == 0:
             return False
+        if self.acp_source == AGENT_SOURCE_TOML and not is_project_agent_trusted(
+            self.workspace_root, self.acp_command, self.trust_config_path
+        ):
+            self.acp._fail("untrusted flint.toml [agent] command refused: " + self.acp_command)
+            return False
         var aid = self._ensure_role_session(bus, role)
         self.acp_agent_id = aid
         self.swallow_done = 0
@@ -527,10 +547,57 @@ struct StudioAgentRuntime(Movable):
         flint_bin_path: String,
         stderr_path: String = "/dev/null",
     ):
-        """Remembers which agent to start (see `flint.studio.agent_launch`); it starts on the first prompt."""
-        self.agent_label = choice.label
+        """Remembers which agent to start (see `flint.studio.agent_launch`); it starts on the first prompt.
+
+        Refuses untrusted `AGENT_SOURCE_TOML` commands until explicitly approved via `trust_project_agent()`."""
         self.stderr_path = stderr_path if stderr_path.byte_length() > 0 else String("/dev/null")
-        self.configure_acp(choice.command, workspace_root, mcp_socket_path, flint_bin_path)
+        var eff_root = workspace_root if workspace_root.byte_length() > 0 else String(".")
+        if (
+            choice.source == AGENT_SOURCE_TOML
+            and choice.command.byte_length() > 0
+            and not is_project_agent_trusted(eff_root, choice.command, self.trust_config_path)
+        ):
+            self.agent_label = String()
+            self.acp_source = AGENT_SOURCE_NONE
+            self.pending_untrusted_command = choice.command
+            self.pending_untrusted_label = choice.label
+            self.configure_acp(String(), eff_root, mcp_socket_path, flint_bin_path)
+            return
+        self.agent_label = choice.label
+        self.acp_source = choice.source
+        self.pending_untrusted_command = choice.untrusted_toml_command
+        self.pending_untrusted_label = choice.untrusted_toml_label
+        self.configure_acp(choice.command, eff_root, mcp_socket_path, flint_bin_path)
+
+    def has_untrusted_project_agent(self) -> Bool:
+        return self.pending_untrusted_command.byte_length() > 0
+
+    def trust_project_agent(mut self) -> Bool:
+        """Explicitly approves and persists the workspace's `flint.toml` `[agent] command`, activating it."""
+        if self.pending_untrusted_command.byte_length() == 0:
+            return False
+        if not trust_project_agent_command(
+            self.workspace_root, self.pending_untrusted_command, self.trust_config_path
+        ):
+            return False
+        var cmd = self.pending_untrusted_command
+        var lbl = self.pending_untrusted_label
+        self.pending_untrusted_command = String()
+        self.pending_untrusted_label = String()
+        if self.acp.active():
+            self.acp.stop()
+        self.agent_label = lbl if lbl.byte_length() > 0 else String("Agent")
+        self.acp_source = AGENT_SOURCE_TOML
+        var ws = self.workspace_root
+        var sock = self.mcp_socket_path
+        var bin = self.flint_bin_path
+        self.configure_acp(cmd, ws, sock, bin)
+        return True
+
+    def dismiss_untrusted_project_agent(mut self):
+        """Dismisses the pending untrusted `flint.toml` `[agent] command` without trusting it."""
+        self.pending_untrusted_command = String()
+        self.pending_untrusted_label = String()
 
     def agent_configured(self) -> Bool:
         return self.acp_command.byte_length() > 0
@@ -559,6 +626,22 @@ struct StudioAgentRuntime(Movable):
         if text.byte_length() == 0:
             return -1
         if not self.agent_configured():
+            if self.has_untrusted_project_agent():
+                _ = toasts.push(
+                    TOAST_WARN,
+                    "Untrusted flint.toml agent blocked",
+                    "Trust workspace agent explicitly before running: " + self.pending_untrusted_command,
+                )
+            return -1
+        if self.acp_source == AGENT_SOURCE_TOML and not is_project_agent_trusted(
+            self.workspace_root, self.acp_command, self.trust_config_path
+        ):
+            _ = toasts.push(
+                TOAST_ERROR,
+                "Untrusted flint.toml agent blocked",
+                "Workspace trust is required before running: " + self.acp_command,
+            )
+            bus.end_turn(agent_id, "error", now_sec)
             return -1
         if self.acp.active() and self.acp.state == ACP_READY and not self.acp.busy():
             if self.acp.send_prompt(self._briefed(role, text), now_sec):

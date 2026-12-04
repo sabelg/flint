@@ -3,23 +3,19 @@ from std.math import isfinite
 from flint.assets.model import NativeAnimation, NativeChannel, NativeModel
 from flint.core.ik import shortest_arc_quat
 from flint.core.math import Quat, Vec3
-from flint.ml.gemx import (
-    soma78_joint_names,
-    soma78_parents,
-    soma78_t_pose_orient,
-)
-from flint.ml.motionbricks import (
+from flint.anim.mocap_types import (
     MbClip,
     MbQuat,
     MbSkeleton,
     MbVec3,
     MbXform,
     quat_from_basis,
+    soma78_joint_names,
+    soma78_parents,
+    soma78_t_pose_orient,
+    validate_take,
     world_pose,
 )
-
-
-from flint.ml.take_edit import validate_take
 
 
 def _validate_soma77_take(clip: MbClip) raises:

@@ -117,7 +117,7 @@ from flint.assets.glb_native import parse_native_glb
 from flint.assets.image import decode_png
 from flint.assets.jpeg import decode_image_auto
 from flint.assets.json import JsonDocument, parse_json
-from flint.assets.json_write import json_quote
+from flint.assets.json_write import json_quote, json_text
 from flint.assets.mesh_builder import MeshBuilder
 from flint.assets.model import NativeMesh, NativeModel
 from flint.audio.qoa import decode_qoa
@@ -392,9 +392,15 @@ from flint.studio.gizmo import (
     snap_constrained_delta,
     snap_scalar,
 )
+from flint.ml.gemx import load_frames, png_frame_paths
 from flint.ml.rgbmocap import (
+    MocapBBox,
     export_mocap_take_bvh,
+    export_mocap_take_glb,
+    find_gemx_model_dir,
     mocap_take_to_native_animation,
+    mocap_take_to_native_model,
+    run_gemx_image_sequence,
 )
 from flint.studio.mocap_panel import (
     MocapStudioState,
@@ -4238,7 +4244,13 @@ struct FlintStudioState(Movable):
         var sw = screen_w if screen_w > Float32(100.0) else self._last_screen_w
         var sh = screen_h if screen_h > Float32(100.0) else self._last_screen_h
         var dock_r = RectF(Float32(0.0), STUDIO_HEADER_BAR_H, sw, max(Float32(64.0), sh - STUDIO_HEADER_BAR_H - STUDIO_STATUS_BAR_H))
-        return self.workspace_mgr.apply_preset(preset_id, self.dock, dock_r)
+        var ok = self.workspace_mgr.apply_preset(preset_id, self.dock, dock_r)
+        if ok:
+            self.ui_ctx.cached_rects.clear()
+            self.ui_ctx.cached_scroll_rects.clear()
+            self.ui_ctx.cached_scroll_root_w.clear()
+            self.ui_ctx.cached_rect_epochs.clear()
+        return ok
 
     def wants_keyboard(self) -> Bool:
         return (
@@ -4781,14 +4793,25 @@ struct FlintStudioState(Movable):
     def _trigger_mocap_capture(mut self):
         self.ensure_mocap_initialized()
         var b_idx = max(0, min(len(self.mocap.backends) - 1, self.mocap.selected_backend))
-        var has_weights = len(self.mocap.backends) > 0 and self.mocap.backends[b_idx].weights_present
-        var b_name = self.mocap.backends[b_idx].name if len(self.mocap.backends) > 0 else String("GEM-X")
+        var has_backend = len(self.mocap.backends) > 0
+        var runner_ok = has_backend and self.mocap.backends[b_idx].runner_available
+        var has_weights = has_backend and self.mocap.backends[b_idx].weights_present
+        var b_name = self.mocap.backends[b_idx].name if has_backend else String("GEM-X")
         var jid = self.job_tracker.start_job(
             JOB_KIND_ASSET_IMPORT,
             "RGBMocap: " + b_name,
             cancellable=False,
             always_show_pill=False,
         )
+        if not runner_ok:
+            self.mocap.status_message = b_name + " runner unavailable (experimental — switch to GEM-X or Demo)"
+            _ = self.job_tracker.complete_job(jid, False, "Backend runner unavailable")
+            self.push_toast(
+                b_name + " ONNX runner is experimental/unavailable — switch to GEM-X or click Demo",
+                1,
+                4.0,
+            )
+            return
         if not has_weights:
             self.mocap.status_message = "Cache empty — run python tools/gemx/export.py (demo take active)"
             if not self.mocap.has_take:
@@ -4800,43 +4823,196 @@ struct FlintStudioState(Movable):
                 4.0,
             )
             return
-        self.job_tracker.update_job(jid, Float32(0.5), "Cleaning SOMA-77 take...")
-        if not self.mocap.has_take:
-            self.mocap.load_demo_take()
-        else:
+        var src = String(self.mocap.source_path.strip())
+        if src.byte_length() == 0 or src.startswith("demo://"):
+            self.job_tracker.update_job(jid, Float32(0.5), "Cleaning demo SOMA-77 take...")
+            if not self.mocap.has_take:
+                self.mocap.load_demo_take()
+            else:
+                self.mocap.recompute_cleanup()
+            self.mocap.status_message = (
+                "Cleaned "
+                + String(self.mocap.clean_take.num_frames())
+                + "f demo take (set a PNG frame folder for live GEM-X capture)"
+            )
+            _ = self.job_tracker.complete_job(jid, True, "Demo take cleaned")
+            self.push_toast(
+                "Cleaned demo take ("
+                + String(self.mocap.clean_take.num_frames())
+                + "f) — set a PNG frame folder in Source for live GEM-X capture",
+                0,
+                3.5,
+            )
+            return
+        if not is_directory(src, follow_symlinks=True) or len(png_frame_paths(src)) == 0:
+            self.mocap.status_message = "GEM-X expects a PNG frame folder (no .png files in: " + src + ")"
+            _ = self.job_tracker.complete_job(jid, False, "Source is not a PNG frame folder")
+            self.push_toast(
+                "GEM-X requires a PNG frame folder (ffmpeg -i video.mp4 frames/%05d.png): " + src,
+                1,
+                4.5,
+            )
+            return
+        var model_dir = find_gemx_model_dir()
+        if model_dir.byte_length() == 0:
+            self.mocap.status_message = "GEM-X weights directory not found in cache"
+            _ = self.job_tracker.complete_job(jid, False, "Model weights directory missing")
+            self.push_toast("GEM-X model weights not found on disk — re-probe cache", 2, 4.0)
+            return
+        self.job_tracker.update_job(jid, Float32(0.25), "Running GEM-X on PNG frames...")
+        try:
+            var frames = load_frames(src, limit=120)
+            var fw = frames[0].width
+            var fh = frames[0].height
+            var take = run_gemx_image_sequence(
+                frames, fw, fh, Float32(30.0), model_dir, MocapBBox(), use_gpu=False
+            )
+            take.source_path = src
+            self.mocap.raw_take = take^
+            self.mocap.has_take = self.mocap.raw_take.num_frames() > 0
             self.mocap.recompute_cleanup()
-        self.mocap.status_message = "Cleaned " + String(self.mocap.clean_take.num_frames()) + "f via " + b_name
-        _ = self.job_tracker.complete_job(jid, True, self.mocap.status_message)
-        self.push_toast("RGBMocap capture ready (" + String(self.mocap.clean_take.num_frames()) + " frames)", 0, 3.0)
+            var nf = self.mocap.clean_take.num_frames()
+            self.mocap.status_message = "Captured " + String(nf) + "f via " + b_name + " (" + src + ")"
+            _ = self.job_tracker.complete_job(jid, True, self.mocap.status_message)
+            self.push_toast("GEM-X captured " + String(nf) + " frames from " + src, 0, 3.5)
+        except err:
+            self.mocap.status_message = "GEM-X capture failed: " + String(err)
+            _ = self.job_tracker.complete_job(jid, False, self.mocap.status_message)
+            self.push_toast("GEM-X capture failed: " + String(err), 2, 4.5)
 
     def _apply_mocap_to_selected_entity(mut self) -> Bool:
         self.ensure_mocap_initialized()
         if not self.mocap.has_take or self.mocap.clean_take.num_frames() <= 0:
             self.push_toast("No MoCap take loaded", 1, 2.5)
             return False
-        var clip = mocap_take_to_native_animation(self.mocap.clean_take, name=self.mocap.clean_take.name)
         var nf = self.mocap.clean_take.num_frames()
         var fi = max(0, min(nf - 1, self.mocap.current_frame))
+        var clip_name = (
+            self.mocap.clean_take.name
+            if self.mocap.clean_take.name.byte_length() > 0
+            else String("rgbmocap_take")
+        )
         var target_id = self.selected_entity_id
         if target_id >= 0 and self.is_alive_id(target_id):
             var before = self._capture_world_blob()
             var target_e = self.resolve_entity(target_id)
+            var ename = self.entities[target_id].name if target_id < len(self.entities) else ("Entity #" + String(target_id))
+            if target_e.valid() and self.app.world.has[SkeletonComponent](target_e):
+                var sk_ptr = self.app.world.get_ptr_mut[SkeletonComponent](target_e)
+                var mid = sk_ptr.value()[unsafe_offset=0].model_id if sk_ptr else UInt64(0)
+                if mid == 0:
+                    mid = Self._hash_str_u64("mocap_entity_" + String(target_id))
+                    if sk_ptr:
+                        sk_ptr.value()[unsafe_offset=0].model_id = mid
+                var attached_channels = 0
+                var clip_idx = 0
+                var anim_cache_opt = self.app.resources.get_ptr_mut[AnimAssetCache]()
+                if anim_cache_opt:
+                    ref anim_cache = anim_cache_opt.value()[unsafe_offset=0]
+                    var m_idx = anim_cache.find_model(mid)
+                    if m_idx >= 0:
+                        var nj = self.mocap.clean_take.num_joints()
+                        var node_map = List[Int](capacity=nj)
+                        var matched_named = 0
+                        for j in range(nj):
+                            var jname = self.mocap.clean_take.joint_names[j]
+                            var found_node = -1
+                            for ni in range(len(anim_cache.models[m_idx].nodes)):
+                                if anim_cache.models[m_idx].nodes[ni].name == jname:
+                                    found_node = ni
+                                    matched_named += 1
+                                    break
+                            node_map.append(found_node)
+                        if matched_named == 0 and len(anim_cache.models[m_idx].nodes) > 0:
+                            node_map.clear()
+                            var limit_j = min(nj, len(anim_cache.models[m_idx].nodes))
+                            for j in range(limit_j):
+                                node_map.append(j)
+                        var clip = mocap_take_to_native_animation(
+                            self.mocap.clean_take, node_map, clip_name
+                        )
+                        attached_channels = len(clip.channels)
+                        var replace_idx = -1
+                        for ai in range(len(anim_cache.models[m_idx].animations)):
+                            if anim_cache.models[m_idx].animations[ai].name == clip_name:
+                                replace_idx = ai
+                                break
+                        if replace_idx >= 0:
+                            anim_cache.models[m_idx].animations[replace_idx] = clip^
+                            clip_idx = replace_idx
+                        else:
+                            clip_idx = len(anim_cache.models[m_idx].animations)
+                            anim_cache.models[m_idx].animations.append(clip^)
+                        anim_cache.model_versions[m_idx] += 1
+                    else:
+                        var model = mocap_take_to_native_model(self.mocap.clean_take, clip_name)
+                        attached_channels = len(model.animations[0].channels) if len(model.animations) > 0 else 0
+                        clip_idx = 0
+                        anim_cache.register_model(mid, model^)
+                var ac_ptr = self.app.world.get_ptr_mut[AnimatorComponent](target_e)
+                if ac_ptr:
+                    ac_ptr.value()[unsafe_offset=0].clip_index = clip_idx
+                    ac_ptr.value()[unsafe_offset=0].clip_name = clip_name
+                    ac_ptr.value()[unsafe_offset=0].playing = True
+                    ac_ptr.value()[unsafe_offset=0].loop = True
+                    ac_ptr.value()[unsafe_offset=0].time = Float32(0.0)
+                else:
+                    _ = self.app.world.insert[AnimatorComponent](
+                        target_e,
+                        AnimatorComponent(0, clip_index=clip_idx, clip_name=clip_name, playing=True, loop=True),
+                    )
+                _ = self.commit_ecs_edit(target_id, "Apply RGBMocap Clip", before^)
+                self.mocap.status_message = (
+                    "Attached " + String(attached_channels) + "ch clip '" + clip_name + "' -> " + ename
+                )
+                self.push_toast(
+                    "Attached MoCap clip '"
+                    + clip_name
+                    + "' ("
+                    + String(attached_channels)
+                    + " ch, "
+                    + String(nf)
+                    + "f) to "
+                    + ename,
+                    0,
+                    3.0,
+                )
+                return True
+
             if target_e.valid():
                 var tr_ptr = self.app.world.get_ptr_mut[LocalTransform](target_e)
                 if tr_ptr:
                     tr_ptr.value()[unsafe_offset=0].translation = self.mocap.clean_take.frames[fi].root_pos
-                _ = self.commit_ecs_edit(target_id, "Apply RGBMocap Pose", before^)
-            var ename = self.entities[target_id].name if target_id < len(self.entities) else ("Entity #" + String(target_id))
-            self.mocap.status_message = "Applied " + String(len(clip.channels)) + "ch clip -> " + ename
+                    if len(self.mocap.clean_take.frames[fi].joint_rotations) > 0:
+                        tr_ptr.value()[unsafe_offset=0].rotation = self.mocap.clean_take.frames[fi].joint_rotations[0].normalized()
+                _ = self.commit_ecs_edit(target_id, "Apply RGBMocap Root-Pose Preview", before^)
+            self.mocap.status_message = (
+                "Root-pose preview (frame "
+                + String(fi + 1)
+                + "/"
+                + String(nf)
+                + ", no skeleton) -> "
+                + ename
+            )
             self.push_toast(
-                "Applied MoCap '" + clip.name + "' (" + String(len(clip.channels)) + " ch, " + String(nf) + "f) to " + ename,
-                0,
-                3.0,
+                "Applied root-pose preview to "
+                + ename
+                + " (no SkeletonComponent; rig/GLB required for full skeletal playback)",
+                1,
+                3.5,
             )
             return True
-        self.mocap.status_message = "Prepared " + String(len(clip.channels)) + "ch NativeAnimation (" + String(nf) + "f)"
+
+        var preview_clip = mocap_take_to_native_animation(self.mocap.clean_take, name=clip_name)
+        self.mocap.status_message = (
+            "Prepared " + String(len(preview_clip.channels)) + "ch clip (" + String(nf) + "f) — select an entity"
+        )
         self.push_toast(
-            "Converted MoCap to NativeAnimation (" + String(len(clip.channels)) + " ch, " + String(nf) + "f) — select an entity to apply",
+            "Converted MoCap to NativeAnimation ("
+            + String(len(preview_clip.channels))
+            + " ch, "
+            + String(nf)
+            + "f) — select a rigged entity to attach",
             0,
             3.0,
         )
@@ -4849,21 +5025,31 @@ struct FlintStudioState(Movable):
             return False
         var out_path = String(self.mocap.output_bvh_path.strip())
         if out_path.byte_length() == 0:
-            out_path = "build/mocap_export.bvh"
+            out_path = "build/mocap_export.glb" if as_glb else "build/mocap_export.bvh"
+        if as_glb:
+            if out_path.endswith(".bvh"):
+                out_path = String(out_path[byte = 0 : out_path.byte_length() - 4]) + ".glb"
+            elif not out_path.endswith(".glb"):
+                out_path = out_path + ".glb"
         var pdir = parent_directory(out_path)
         if pdir.byte_length() > 0 and pdir != ".":
             _ = make_dirs(pdir)
         try:
-            export_mocap_take_bvh(self.mocap.clean_take, out_path)
             if as_glb:
-                var clip = mocap_take_to_native_animation(self.mocap.clean_take, name=self.mocap.clean_take.name)
-                self.mocap.status_message = "Exported BVH + " + String(len(clip.channels)) + "ch clip -> " + out_path
+                export_mocap_take_glb(self.mocap.clean_take, out_path)
+                self.mocap.status_message = (
+                    "Exported GLB (" + String(self.mocap.clean_take.num_frames()) + "f) -> " + out_path
+                )
                 self.push_toast(
-                    "Exported cleaned MoCap (" + String(len(clip.channels)) + " ch) -> " + out_path,
+                    "Exported cleaned MoCap GLB ("
+                    + String(self.mocap.clean_take.num_frames())
+                    + "f) -> "
+                    + out_path,
                     0,
                     3.0,
                 )
             else:
+                export_mocap_take_bvh(self.mocap.clean_take, out_path)
                 self.mocap.status_message = "Exported BVH -> " + out_path
                 self.push_toast("Exported cleaned BVH -> " + out_path, 0, 3.0)
             return True
@@ -7359,8 +7545,104 @@ struct FlintStudioState(Movable):
             + "}"
         )
 
+    def _compose_flscn_with_art_json(self, base_bytes: List[UInt8]) -> Tuple[Bool, List[UInt8]]:
+        """Builds a structured `.flscn` JSON object combining parsed scene keys with `art_env` & `art_camera`."""
+        var doc = parse_json(base_bytes)
+        if not doc.valid or doc.root < 0 or doc.nodes[doc.root].kind != 5:
+            return (False, List[UInt8]())
+        ref root_node = doc.nodes[doc.root]
+        var out = String("{\n")
+        var wrote = 0
+        for i in range(len(root_node.keys)):
+            var k = root_node.keys[i]
+            if k == "art_env" or k == "art_camera":
+                continue
+            if wrote > 0:
+                out += ",\n"
+            out += "  " + json_quote(k) + ": " + json_text(doc, root_node.children[i])
+            wrote += 1
+        if wrote > 0:
+            out += ",\n"
+        out += '  "art_env": ' + self.art_env.write_json()
+        out += ',\n  "art_camera": ' + self._art_camera_json() + "\n}\n"
+        var out_bytes = List[UInt8](out.as_bytes())
+        var probe = parse_json(out_bytes)
+        if not probe.valid or probe.root < 0 or probe.nodes[probe.root].kind != 5:
+            return (False, List[UInt8]())
+        return (True, out_bytes^)
+
+    def _apply_art_meta_from_json_nodes(mut self, doc: JsonDocument, env_node: Int, cam_node: Int):
+        if env_node >= 0 and doc.nodes[env_node].kind == 5:
+            self.art_env = StudioArtEnvState.read_json(doc, env_node)
+        else:
+            self.art_env = StudioArtEnvState()
+        if cam_node >= 0 and doc.nodes[cam_node].kind == 5:
+            var eye = _read_finite_vec3_json(doc, doc.object_get(cam_node, "eye"), self.cam_pos)
+            var tgt = _read_finite_vec3_json(doc, doc.object_get(cam_node, "target"), self.cam_target)
+            var fov = _read_finite_f32_json(doc, doc.object_get(cam_node, "fov_deg"), self.fov_y_deg)
+            var cam_lsq = (tgt - eye).length_squared()
+            if isfinite(cam_lsq) and cam_lsq > Float32(1.0e-8):
+                self.fov_y_deg = max(Float32(10.0), min(Float32(150.0), fov))
+                self.look_at(eye, tgt)
+
+    def _compose_flscnb_with_art_meta(self, base_packed: List[UInt8]) -> Tuple[Bool, List[UInt8]]:
+        """Appends a versioned `SART` binary metadata chunk carrying `art_env` and `art_camera` into `.flscnb`."""
+        var raw = lz4_unpack(base_packed)
+        if len(raw) == 0:
+            return (False, List[UInt8]())
+        var mw = BlobWriter()
+        mw.begin(fourcc("SART"), 1)
+        mw.text(self.art_env.write_json())
+        mw.text(self._art_camera_json())
+        mw.end()
+        var combined = List[UInt8](capacity=len(raw) + len(mw.data))
+        for i in range(len(raw)):
+            combined.append(raw[i])
+        for i in range(len(mw.data)):
+            combined.append(mw.data[i])
+        var packed = lz4_pack(combined)
+        if len(packed) == 0:
+            return (False, List[UInt8]())
+        return (True, packed^)
+
+    def _load_art_meta_from_flscnb(mut self, packed: List[UInt8]):
+        """Reads optional trailing `SART` v1 metadata chunk from `.flscnb` (resets `art_env` if absent)."""
+        var unpacked = lz4_unpack(packed)
+        if len(unpacked) == 0:
+            self.art_env = StudioArtEnvState()
+            return
+        var mr = BlobReader(unpacked^)
+        try:
+            _ = mr.skip_blob()  # Skip primary SCENE_BIN_MAGIC chunk
+            var sart_tag = fourcc("SART")
+            if mr.remaining() >= 12 and mr.peek_tag() == sart_tag:
+                _ = mr.enter(sart_tag, 1)
+                var env_str = mr.text()
+                var cam_str = mr.text()
+                mr.leave()
+                var env_bytes = List[UInt8](env_str.as_bytes())
+                var env_doc = parse_json(env_bytes)
+                if env_doc.valid and env_doc.root >= 0 and env_doc.nodes[env_doc.root].kind == 5:
+                    self.art_env = StudioArtEnvState.read_json(env_doc, env_doc.root)
+                else:
+                    self.art_env = StudioArtEnvState()
+                var cam_bytes = List[UInt8](cam_str.as_bytes())
+                var cam_doc = parse_json(cam_bytes)
+                if cam_doc.valid and cam_doc.root >= 0 and cam_doc.nodes[cam_doc.root].kind == 5:
+                    var eye = _read_finite_vec3_json(cam_doc, cam_doc.object_get(cam_doc.root, "eye"), self.cam_pos)
+                    var tgt = _read_finite_vec3_json(cam_doc, cam_doc.object_get(cam_doc.root, "target"), self.cam_target)
+                    var fov = _read_finite_f32_json(cam_doc, cam_doc.object_get(cam_doc.root, "fov_deg"), self.fov_y_deg)
+                    var cam_lsq = (tgt - eye).length_squared()
+                    if isfinite(cam_lsq) and cam_lsq > Float32(1.0e-8):
+                        self.fov_y_deg = max(Float32(10.0), min(Float32(150.0), fov))
+                        self.look_at(eye, tgt)
+                return
+        except:
+            pass
+        self.art_env = StudioArtEnvState()
+
     def save_scene_file(mut self, path: String = "") -> Bool:
-        """Saves the Studio scene via `Scene.save_flscnb_file` (`.flscnb`/`.flscene`) or `Scene.save_flscn_file` (`.flscn`)."""
+        """Saves the Studio scene via `.flscnb`/`.flscene` (with embedded `SART` chunk) or structured `.flscn`."""
         _ = self.commit_pending_flmat_edit()
         if self.agent_bus.time_travel_active:
             # The world on screen is an agent checkpoint being scrubbed, not the user's scene.
@@ -7382,30 +7664,23 @@ struct FlintStudioState(Movable):
         var ok: Bool
         if target.endswith(".flscn"):
             try:
-                var text = self.scene.save_flscn_string(self.app.world, self.registry)
-                var close_idx = text.rfind("}")
-                if close_idx >= 0:
-                    var before = String(text[byte=:close_idx]).rstrip(" \t\r\n")
-                    var combined = (
-                        before
-                        + ',\n  "art_env": '
-                        + self.art_env.write_json()
-                        + ',\n  "art_camera": '
-                        + self._art_camera_json()
-                        + "\n}\n"
-                    )
-                    var out_bytes = List[UInt8](combined.as_bytes())
-                    var probe = parse_json(out_bytes)
-                    if probe.valid:
-                        ok = write_file_durable(target, out_bytes)
-                    else:
-                        ok = False
+                var base_bytes = self.scene.save_flscn_bytes(self.app.world, self.registry)
+                var composed = self._compose_flscn_with_art_json(base_bytes)
+                if composed[0]:
+                    var out_bytes = composed[1].copy()
+                    ok = write_file_durable(target, out_bytes)
                 else:
                     ok = False
             except:
                 ok = False
         else:
-            ok = self.scene.save_flscnb_file(target, self.app.world, self.registry)
+            var base_packed = self.scene.save_flscnb_bytes(self.app.world, self.registry)
+            var composed_b = self._compose_flscnb_with_art_meta(base_packed)
+            if composed_b[0]:
+                var out_packed = composed_b[1].copy()
+                ok = write_file_durable(target, out_packed)
+            else:
+                ok = False
         if not ok:
             self.push_toast("Failed to save scene", 2, 3.5)
             return False  # the old file and any autosave are left untouched
@@ -7653,24 +7928,15 @@ struct FlintStudioState(Movable):
         if is_json:
             var doc = parse_json(raw)
             if doc.valid and doc.root >= 0:
-                var env_node = doc.object_get(doc.root, "art_env")
-                if env_node >= 0 and doc.nodes[env_node].kind == 5:
-                    self.art_env = StudioArtEnvState.read_json(doc, env_node)
-                else:
-                    self.art_env = StudioArtEnvState()
-                var cam_node = doc.object_get(doc.root, "art_camera")
-                if cam_node >= 0 and doc.nodes[cam_node].kind == 5:
-                    var eye = _read_finite_vec3_json(doc, doc.object_get(cam_node, "eye"), self.cam_pos)
-                    var tgt = _read_finite_vec3_json(doc, doc.object_get(cam_node, "target"), self.cam_target)
-                    var fov = _read_finite_f32_json(doc, doc.object_get(cam_node, "fov_deg"), self.fov_y_deg)
-                    var cam_lsq = (tgt - eye).length_squared()
-                    if isfinite(cam_lsq) and cam_lsq > Float32(1.0e-8):
-                        self.fov_y_deg = max(Float32(10.0), min(Float32(150.0), fov))
-                        self.look_at(eye, tgt)
+                self._apply_art_meta_from_json_nodes(
+                    doc,
+                    doc.object_get(doc.root, "art_env"),
+                    doc.object_get(doc.root, "art_camera"),
+                )
             else:
                 self.art_env = StudioArtEnvState()
         else:
-            self.art_env = StudioArtEnvState()
+            self._load_art_meta_from_flscnb(raw)
         self.clear_selection()
         self.clipboard_editor_ids.clear()  # copied ids belonged to the old scene
         if len(self.app.world.entities) > 0 and self.app.world.entities[0].alive:
