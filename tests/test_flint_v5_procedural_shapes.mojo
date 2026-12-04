@@ -7,6 +7,16 @@ from flint.assets.model import NativeMesh
 from flint.core.detmath import infinity, quiet_nan
 from flint.core.math import Vec2, Vec3
 from flint.platform.os import env_flag, read_bytes, remove_file
+from flint.procedural.subd import (
+    build_subd_coaster_car_shell as subd_coaster_compat,
+    build_subd_supercar_body_and_glass as subd_supercar_compat,
+)
+from flint.procedural.subd_showcase import (
+    build_subd_coaster_car_shell,
+    build_subd_spinner_hovercar_body_and_canopy,
+    build_subd_supercar_body_and_glass,
+    build_subd_traffic_vehicle,
+)
 from flint.procedural import (
     bend,
     box,
@@ -963,6 +973,22 @@ def test_tier5_noise_ub_torus_and_tube_var_regressions() raises:
     _assert_mesh_ok(tube_var(cap_pts, _huge_radius_fn, segs=4, sides=6, smooth=True), 20, 20, "tube_var cap 2e38+1e38")
 
 
+def test_subd_showcase_separation_and_reexports() raises:
+    var car_parts = build_subd_supercar_body_and_glass()
+    var car_compat = subd_supercar_compat()
+    assert_true(car_parts[0].triangle_count() > 0 and car_parts[1].triangle_count() > 0)
+    assert_equal(car_parts[0].triangle_count(), car_compat[0].triangle_count())
+    assert_equal(car_parts[1].triangle_count(), car_compat[1].triangle_count())
+    var coaster = build_subd_coaster_car_shell(0)
+    var coaster_compat = subd_coaster_compat(0)
+    assert_true(coaster.triangle_count() > 0)
+    assert_equal(coaster.triangle_count(), coaster_compat.triangle_count())
+    var spinner = build_subd_spinner_hovercar_body_and_canopy()
+    assert_true(spinner[0].triangle_count() > 0 and spinner[1].triangle_count() > 0)
+    var traffic = build_subd_traffic_vehicle(0)
+    assert_true(traffic.triangle_count() > 0)
+
+
 def main() raises:
     test_noise_determinism_and_ranges()
     test_primitives_smooth_flat_uvs_and_bounds()
@@ -973,4 +999,5 @@ def main() raises:
     test_shapes_bend_extreme_span_and_nan_sanitization()
     test_shapes_extreme_bounds_uvs_normal_sanitization_and_scatter_guards()
     test_tier5_noise_ub_torus_and_tube_var_regressions()
+    test_subd_showcase_separation_and_reexports()
     print("[PASS] test_flint_v5_procedural_shapes")

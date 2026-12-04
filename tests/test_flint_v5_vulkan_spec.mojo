@@ -19,6 +19,8 @@ from std.testing import assert_equal, assert_false, assert_true
 from flint.assets.mesh_builder import MeshBuilder
 from flint.core.math import Vec3
 from flint.core.transform import Quat, trs
+from flint.platform.os import read_bytes
+from flint.platform.wayland import WaylandWindow
 from flint.platform.vulkan import (
     ACCESS_HOST_READ,
     ACCESS_SHADER_WRITE,
@@ -385,6 +387,90 @@ def test_hiz_phase1_moving_camera_and_grow_storage_reset() raises:
     print("  [PASS] Phase 1 Hi-Z prev_view_proj depth check & _grow_storage_buffer reset")
 
 
+def _read_self_rss_kb() -> Int:
+    """Reads resident set size (KiB) from Linux `/proc/self/statm` (`field[1] * page_size`)."""
+    var raw = read_bytes("/proc/self/statm")
+    if len(raw) == 0:
+        return 0
+    var field = 0
+    var pages = 0
+    var in_num = False
+    for i in range(len(raw)):
+        var ch = Int(raw[i])
+        if ch >= 48 and ch <= 57:
+            if field == 1:
+                pages = pages * 10 + (ch - 48)
+            in_num = True
+        else:
+            if in_num:
+                field += 1
+                in_num = False
+                if field > 1:
+                    break
+    var pg_sz = Int(external_call["sysconf", Int64](Int32(30)))  # _SC_PAGESIZE = 30 on Linux
+    if pg_sz <= 0:
+        pg_sz = 4096
+    return (pages * pg_sz) // 1024
+
+
+def test_multiframe_allocation_and_rss_stability() raises:
+    # 1. Wayland frame-pacing & scratch-buffer preallocation hygiene check
+    var wl = WaylandWindow()
+    assert_true(len(wl.recv_buf) >= 4096, "WaylandWindow preallocates recv_buf")
+    assert_true(len(wl.recv_iov) == 16 and len(wl.recv_msg) == 56, "WaylandWindow preallocates msghdr scratch")
+    assert_false(wl.presents_on_gpu(), "Unattached WaylandWindow reports presents_on_gpu() == False")
+
+    # 2. Multi-frame Vulkan steady-state allocation & RSS stability (zero steady-state slab/staging/heap leak)
+    var ren = FlintAaaVulkanRenderer(width=128, height=128, tsr_scale=1.0, max_draws=4096, max_instances=256, env_cube_dim=16)
+    if not ren.active:
+        print("  [SKIP] No Vulkan GPU for multi-frame allocation / RSS stability test")
+        ren.shutdown()
+        return
+
+    var m_id = ren.add_material(AaaMaterial(base_color=Vec3(0.7, 0.55, 0.35), roughness=0.45, metallic=0.1))
+    var mb = MeshBuilder()
+    mb.add_beveled_box(Vec3(0.0, 0.0, 0.0), Vec3(1.2, 1.2, 1.2), bevel=0.03)
+    var mesh_e = ren.add_mesh(mb^.finish(), m_id, build_lods=False)
+    assert_true(mesh_e.mesh_id >= 0)
+    assert_equal(len(ren.hiz_mip_views), ren.hiz_mip_levels, "Direct per-mip Hi-Z storage views created")
+    assert_true(ren.prewarm_pso_cache(include_optional=False) >= 8, "prewarm_pso_cache warms core lazy pipelines")
+
+    # Warmup 8 frames so lazy PSOs, VSM pages, and staging ring stabilize
+    for f_w in range(8):
+        var cx = Float32(0.02) * Float32(f_w)
+        ren.begin_frame(Vec3(cx, 0.5, 4.0), Vec3(0.0, 0.0, 0.0), fov_y_deg=60.0)
+        ren.draw_instance(mesh_e.mesh_id, trs(Vec3(0.0, 0.0, 0.0), Quat(), Vec3(1.0, 1.0, 1.0)), material_override=m_id)
+        assert_true(ren.render_frame(capture_readback=True))
+
+    var blocks_before = ren.vk.suballoc_block_count()
+    var live_before = ren.vk.suballoc_live_count()
+    var rss_before_kb = _read_self_rss_kb()
+
+    # Steady-state 60-frame soak
+    for f_i in range(60):
+        var angle_x = Float32(0.01) * Float32((f_i % 10) - 5)
+        ren.begin_frame(Vec3(angle_x, 0.5, 4.0), Vec3(0.0, 0.0, 0.0), fov_y_deg=60.0)
+        ren.draw_instance(mesh_e.mesh_id, trs(Vec3(0.0, 0.0, 0.0), Quat(), Vec3(1.0, 1.0, 1.0)), material_override=m_id)
+        assert_true(ren.render_frame(capture_readback=True))
+        assert_true(ren.last_culled_meshlet_draws > 0)
+
+    var blocks_after = ren.vk.suballoc_block_count()
+    var live_after = ren.vk.suballoc_live_count()
+    var rss_after_kb = _read_self_rss_kb()
+    var rss_delta_kb = rss_after_kb - rss_before_kb
+    assert_equal(blocks_after, blocks_before, "Zero new VulkanMemBlock slabs during 60 steady-state frames")
+    assert_equal(live_after, live_before, "Zero leaked GPU suballocations during 60 steady-state frames")
+    for s_i in range(len(ren.staging_ring.overflow_slabs)):
+        assert_equal(len(ren.staging_ring.overflow_slabs[s_i]), 0, "Zero staging ring overflow slabs in steady state")
+    assert_true(
+        rss_delta_kb < 4096,
+        "Steady-state 60-frame RSS growth bounded < 4 MiB, got delta=" + String(rss_delta_kb) + " KiB",
+    )
+
+    ren.shutdown()
+    print("  [PASS] Multi-frame (60x) steady-state Vulkan slab & RSS stability (delta=" + String(rss_delta_kb) + " KiB)")
+
+
 def main() raises:
     print("=== Flint v5 Wave 1B Vulkan & SPIR-V Spec Correctness Tests ===")
     test_spirv_barrier_semantics_and_validator()
@@ -392,4 +478,5 @@ def main() raises:
     test_slab_separation_granularity_and_eviction()
     test_gpu_spec_constants_and_uab_layout()
     test_hiz_phase1_moving_camera_and_grow_storage_reset()
+    test_multiframe_allocation_and_rss_stability()
     print("=== ALL Wave 1B Vulkan & SPIR-V Spec Tests PASSED ===")

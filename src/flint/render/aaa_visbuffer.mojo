@@ -17,11 +17,19 @@ Architecture:
 """
 from flint.render.spirv import (
     AaaSpirvModule,
+    DECORATION_BINDING,
+    DECORATION_DESCRIPTOR_SET,
+    DIM_2D,
     MODEL_GL_COMPUTE,
     MODEL_VERTEX,
     MODEL_FRAGMENT,
+    OP_DECORATE,
+    OP_TYPE_IMAGE,
+    OP_TYPE_POINTER,
+    OP_VARIABLE,
     STORAGE_INPUT,
     STORAGE_OUTPUT,
+    STORAGE_UNIFORM_CONSTANT,
     OP_LOAD,
     OP_STORE,
     emit,
@@ -32,7 +40,9 @@ comptime BIND_AAA_VERTICES: Int = 0      # AAA_VERTEX_WORDS (12) per vertex
 comptime BIND_AAA_INDICES: Int = 1       # 3 UInt32s per triangle
 comptime BIND_AAA_MESHLETS: Int = 2      # AAA_MESHLET_WORDS (12) per meshlet
 comptime BIND_AAA_INSTANCES: Int = 3     # AAA_INSTANCE_WORDS (40) per instance (cur Mat4 + prev Mat4 + meshlet/skin range)
-comptime BIND_AAA_MATERIALS: Int = 4     # AAA_MATERIAL_WORDS (24) per enterprise BSDF material
+comptime BIND_AAA_MATERIALS: Int = 4     # AAA_MATERIAL_WORDS (28) per enterprise BSDF material
+comptime AAA_VIS_MATERIAL_WORDS: Int = 28
+comptime IMAGE_FORMAT_R32F: UInt32 = 3   # SPIR-V Image Format R32f (mandatory core Vulkan storage image format)
 comptime BIND_AAA_INDIRECT: Int = 5      # Word 0 = atomic draw count; Word 4+ = VkDrawIndirectCommand[N] (4 words each)
 comptime BIND_AAA_GLOBALS: Int = 6       # Camera basis, ViewProj, Light, VSM matrix, SH9 irradiance, flags
 comptime BIND_AAA_HDR_OUT: Int = 7       # Linear RGBA32F (4 floats/pixel) HDR resolve buffer + moments
@@ -422,12 +432,20 @@ def meshlet_cull_shader() -> List[UInt32]:
     var min_occ_z = s.nmin(d0, s.nmin(s.nmin(d1, d2), s.nmin(d3, d4)))
     var is_occluded = s.fgt(min_occ_z, s.fadd(sphere_rev_z, s.float(0.0005)))
     # In Phase 1: append 2-word occluded candidate pair `(inst_idx, ml_id)` into b_candidates
+    # and maintain `VkDispatchIndirectCommand` at words `[1..3]` (`byte offset 4`) for Phase 2!
     s.begin_if(s.logical_and(is_occluded, is_p1))
     var cand_slot = s.atomic_add_word(b_candidates, s.uint(0), s.uint(1))
     s.begin_if(s.ult(cand_slot, max_draws))
     var c_dst = s.iadd(s.uint(4), s.imul(cand_slot, s.uint(2)))
     s.store_word(b_candidates, c_dst, inst_idx)
     s.store_word(b_candidates, s.iadd(c_dst, s.uint(1)), ml_id)
+    s.begin_if(s.ieq(s.bit_and(cand_slot, s.uint(63)), s.uint(0)))
+    _ = s.atomic_add_word(b_candidates, s.uint(1), s.uint(1))
+    s.end_if()
+    s.begin_if(s.ieq(cand_slot, s.uint(0)))
+    s.store_word(b_candidates, s.uint(2), s.uint(1))
+    s.store_word(b_candidates, s.uint(3), s.uint(1))
+    s.end_if()
     s.end_if()
     s.end_if()
     s.return_if(is_occluded)
@@ -575,9 +593,9 @@ def visbuffer_alphamask_vertex_shader() -> List[UInt32]:
     var mat_ov16 = s.bit_and(mat_override, s.uint(0xFFFF))
     var final_mat = s.select_u(s.ieq(mat_ov16, s.uint(0xFFFF)), ml_mat, mat_ov16)
 
-    var m_base = s.imul(final_mat, s.uint(24))
-    var tex_pk = s.load_word(b_materials, s.iadd(m_base, s.uint(23)))
-    var t_alb = s.bit_and(tex_pk, s.uint(0xFF))
+    var m_base = s.imul(final_mat, s.uint(UInt32(AAA_VIS_MATERIAL_WORDS)))
+    var tex_pk_u16 = s.load_word(b_materials, s.iadd(m_base, s.uint(24)))
+    var t_alb = s.bit_and(tex_pk_u16, s.uint(0xFFFF))
 
     var v_base = s.imul(real_vtx, s.uint(12))
     var lpx = s.load_float(b_verts, v_base)
@@ -645,9 +663,9 @@ def visbuffer_alphamask_fragment_shader() -> List[UInt32]:
 
     var packed = s.fresh()
     emit(s.code, OP_LOAD, s.type_uint, packed, in_talb[1])
-    var t_alb = s.bit_and(packed, s.uint(0xFF))
+    var t_alb = s.bit_and(packed, s.uint(0xFFFF))
     var alpha_v = s.fvar(s.float(1.0))
-    s.begin_if(s.ult(t_alb, s.uint(0xFF)))
+    s.begin_if(s.ult(t_alb, s.uint(UInt32(AAA_MAX_BINDLESS))))
     var rgba = s.sample_bindless_grad(
         bindless_arr,
         t_alb,
@@ -840,23 +858,43 @@ def compute_hiz_mip_levels(width: Int, height: Int) -> Int:
     return mips
 
 
-def hiz_depth_downsample_shader() -> List[UInt32]:
-    """Compute Shader (`8x8x1`) building a conservative Reverse-Z min-reduction Hi-Z pyramid (`R32_SFLOAT`).
+def _declare_r32f_storage_mip_views(
+    mut s: AaaSpirvModule,
+    base_binding: Int,
+    count: Int,
+) -> List[Tuple[UInt32, UInt32]]:
+    """Declares `count` mandatory core-Vulkan `R32f` (`IMAGE_FORMAT_R32F = 3`) 2D storage-image bindings."""
+    var img_t = s.fresh()
+    emit(s.globals, OP_TYPE_IMAGE, img_t, s.type_float, DIM_2D, 0, 0, 0, 2, IMAGE_FORMAT_R32F)
+    var ptr_t = s.fresh()
+    emit(s.globals, OP_TYPE_POINTER, ptr_t, STORAGE_UNIFORM_CONSTANT, img_t)
+    var out = List[Tuple[UInt32, UInt32]](capacity=count)
+    for m in range(count):
+        var var_id = s.fresh()
+        emit(s.globals, OP_VARIABLE, ptr_t, var_id, STORAGE_UNIFORM_CONSTANT)
+        emit(s.decorations, OP_DECORATE, var_id, DECORATION_DESCRIPTOR_SET, UInt32(0))
+        emit(s.decorations, OP_DECORATE, var_id, DECORATION_BINDING, UInt32(base_binding + m))
+        s.interface_vars.append(var_id)
+        out.append((img_t, var_id))
+    return out^
+
+
+def hiz_depth_downsample_shader(hiz_mip_binding_base: Int = BIND_AAA_SWAPCHAIN_IMG + 1) -> List[UInt32]:
+    """Compute Shader (`8x8x1`) building a conservative Reverse-Z min-reduction Hi-Z pyramid (`R32_SFLOAT`)
+    directly into per-mip `R32f` storage-image views (`hiz_mip_binding_base + 0..11`, zero buffer-to-image copies!).
     Uses the unified AAA descriptor set:
       - `BIND_AAA_DEPTH_TEX` (`D32_SFLOAT` depth buffer) for `mip_level == 0`
-      - `BIND_AAA_POST_SCRATCH` (contiguous `R32_SFLOAT` mip chain starting at `dst_off`)
+      - `hiz_mip_binding_base + m` (`image2D r32f` per-mip views of `hiz_img` in `LAYOUT_GENERAL`)
     Push constants:
       - `push[0]`: `dst_w`
       - `push[1]`: `dst_h`
       - `push[2]`: `src_w`
       - `push[3]`: `src_h`
-      - `push[4]`: `src_word_offset` (unused when `mip_level == 0`)
-      - `push[5]`: `dst_word_offset`
-      - `push[6]`: `mip_level` (`0` = copy/sample depth -> mip 0; `> 0` = 2x2 conservative min-reduction)
+      - `push[6]`: `mip_level` (`0` = sample depth -> mip 0 storage view; `> 0` = 2x2 conservative min-reduction)
     """
     var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
-    var b_post = s.buffer(BIND_AAA_POST_SCRATCH)
     var depth_samp = s.sampled_image_2d(BIND_AAA_DEPTH_TEX)
+    var hiz_mips = _declare_r32f_storage_mip_views(s, hiz_mip_binding_base, AAA_HIZ_MAX_MIPS)
 
     var px = s.invocation_axis(0)
     var py = s.invocation_axis(1)
@@ -864,18 +902,18 @@ def hiz_depth_downsample_shader() -> List[UInt32]:
     var dst_h = s.push_word(1)
     var src_w = s.push_word(2)
     var src_h = s.push_word(3)
-    var src_off = s.push_word(4)
-    var dst_off = s.push_word(5)
     var mip_level = s.push_word(6)
 
     s.return_if(s.logical_or(s.uge(px, dst_w), s.uge(py, dst_h)))
-    var dst_idx = s.iadd(dst_off, s.iadd(s.imul(py, dst_w), px))
+    var dst_coord = s.uvec2(px, py)
+    var zero_f = s.float(0.0)
+    var one_f = s.float(1.0)
 
     s.begin_if(s.ieq(mip_level, s.uint(0)))
     var u = s.fdiv(s.fadd(s.float_from_uint(px), s.float(0.5)), s.float_from_uint(dst_w))
     var v = s.fdiv(s.fadd(s.float_from_uint(py), s.float(0.5)), s.float_from_uint(dst_h))
-    var d0 = s.extract_f(s.sample_2d_lod(depth_samp, s.vec2(u, v), s.float(0.0)), 0)
-    s.store_float(b_post, dst_idx, d0)
+    var d0 = s.extract_f(s.sample_2d_lod(depth_samp, s.vec2(u, v), zero_f), 0)
+    s.image_write(hiz_mips[0], dst_coord, s.vec4(d0, zero_f, zero_f, one_f))
     s.begin_else()
     var max_sx = s.isub(src_w, s.uint(1))
     var max_sy = s.isub(src_h, s.uint(1))
@@ -883,35 +921,37 @@ def hiz_depth_downsample_shader() -> List[UInt32]:
     var sy0 = s.imul(py, s.uint(2))
     var sx1 = s.umin(s.iadd(sx0, s.uint(1)), max_sx)
     var sy1 = s.umin(s.iadd(sy0, s.uint(1)), max_sy)
-
-    var row0 = s.iadd(src_off, s.imul(sy0, src_w))
-    var row1 = s.iadd(src_off, s.imul(sy1, src_w))
-    var t00 = s.load_float(b_post, s.iadd(row0, sx0))
-    var t10 = s.load_float(b_post, s.iadd(row0, sx1))
-    var t01 = s.load_float(b_post, s.iadd(row1, sx0))
-    var t11 = s.load_float(b_post, s.iadd(row1, sx1))
-    var min_d = s.fvar(s.nmin(s.nmin(t00, t10), s.nmin(t01, t11)))
-
-    # Conservative odd-width / odd-height edge reduction for non-power-of-two resolutions
     var odd_w = s.logical_and(s.ine(s.bit_and(src_w, s.uint(1)), s.uint(0)), s.ieq(px, s.isub(dst_w, s.uint(1))))
     var odd_h = s.logical_and(s.ine(s.bit_and(src_h, s.uint(1)), s.uint(0)), s.ieq(py, s.isub(dst_h, s.uint(1))))
-    s.begin_if(odd_w)
-    var t20 = s.load_float(b_post, s.iadd(row0, max_sx))
-    var t21 = s.load_float(b_post, s.iadd(row1, max_sx))
-    s.store(min_d, s.nmin(s.load_f(min_d), s.nmin(t20, t21)))
-    s.end_if()
-    s.begin_if(odd_h)
-    var row2 = s.iadd(src_off, s.imul(max_sy, src_w))
-    var t02 = s.load_float(b_post, s.iadd(row2, sx0))
-    var t12 = s.load_float(b_post, s.iadd(row2, sx1))
-    s.store(min_d, s.nmin(s.load_f(min_d), s.nmin(t02, t12)))
-    s.begin_if(odd_w)
-    var t22 = s.load_float(b_post, s.iadd(row2, max_sx))
-    s.store(min_d, s.nmin(s.load_f(min_d), t22))
-    s.end_if()
-    s.end_if()
 
-    s.store_float(b_post, dst_idx, s.load_f(min_d))
+    for m in range(1, AAA_HIZ_MAX_MIPS):
+        s.begin_if(s.ieq(mip_level, s.uint(UInt32(m))))
+        var src_img = hiz_mips[m - 1]
+        var dst_img = hiz_mips[m]
+        var t00 = s.extract_f(s.image_read(src_img, s.uvec2(sx0, sy0)), 0)
+        var t10 = s.extract_f(s.image_read(src_img, s.uvec2(sx1, sy0)), 0)
+        var t01 = s.extract_f(s.image_read(src_img, s.uvec2(sx0, sy1)), 0)
+        var t11 = s.extract_f(s.image_read(src_img, s.uvec2(sx1, sy1)), 0)
+        var min_d = s.fvar(s.nmin(s.nmin(t00, t10), s.nmin(t01, t11)))
+
+        # Conservative odd-width / odd-height edge reduction for non-power-of-two resolutions
+        s.begin_if(odd_w)
+        var t20 = s.extract_f(s.image_read(src_img, s.uvec2(max_sx, sy0)), 0)
+        var t21 = s.extract_f(s.image_read(src_img, s.uvec2(max_sx, sy1)), 0)
+        s.store(min_d, s.nmin(s.load_f(min_d), s.nmin(t20, t21)))
+        s.end_if()
+        s.begin_if(odd_h)
+        var t02 = s.extract_f(s.image_read(src_img, s.uvec2(sx0, max_sy)), 0)
+        var t12 = s.extract_f(s.image_read(src_img, s.uvec2(sx1, max_sy)), 0)
+        s.store(min_d, s.nmin(s.load_f(min_d), s.nmin(t02, t12)))
+        s.begin_if(odd_w)
+        var t22 = s.extract_f(s.image_read(src_img, s.uvec2(max_sx, max_sy)), 0)
+        s.store(min_d, s.nmin(s.load_f(min_d), t22))
+        s.end_if()
+        s.end_if()
+
+        s.image_write(dst_img, dst_coord, s.vec4(s.load_f(min_d), zero_f, zero_f, one_f))
+        s.end_if()
     s.end_if()
 
     return s.finish()

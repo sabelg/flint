@@ -6,6 +6,7 @@ for this window: see platform/wayland_bridge.mojo. All this code runs the same t
 """
 from std.ffi import external_call
 from std.math import isfinite
+from std.memory import stack_allocation
 from flint.platform.input import InputState, layout_shortcut_code
 from flint.platform.traits import WindowBackend
 from flint.input.evdev import EvdevHub
@@ -475,6 +476,12 @@ struct WaylandWindow(WindowBackend):
     var text_input_rect_y: Float32
     var text_input_rect_w: Float32
     var text_input_rect_h: Float32
+    # Preallocated socket/event scratch buffers (zero per-frame heap allocations in poll/receive)
+    var recv_buf: List[UInt8]
+    var recv_iov: List[UInt8]
+    var recv_ctrl: List[UInt8]
+    var recv_msg: List[UInt8]
+    var recv_pkt: List[UInt8]
 
     def __init__(out self):
         self.fd = -1
@@ -607,6 +614,11 @@ struct WaylandWindow(WindowBackend):
         self.text_input_rect_y = 0
         self.text_input_rect_w = 1
         self.text_input_rect_h = 1
+        self.recv_buf = List[UInt8](length=16384, fill=0)
+        self.recv_iov = List[UInt8](length=16, fill=0)
+        self.recv_ctrl = List[UInt8](length=272, fill=0)
+        self.recv_msg = List[UInt8](length=56, fill=0)
+        self.recv_pkt = List[UInt8](capacity=256)
 
     def __moveinit__(out self, deinit existing: Self):
         self.fd = existing.fd
@@ -739,6 +751,11 @@ struct WaylandWindow(WindowBackend):
         self.text_input_rect_y = existing.text_input_rect_y
         self.text_input_rect_w = existing.text_input_rect_w
         self.text_input_rect_h = existing.text_input_rect_h
+        self.recv_buf = existing.recv_buf^
+        self.recv_iov = existing.recv_iov^
+        self.recv_ctrl = existing.recv_ctrl^
+        self.recv_msg = existing.recv_msg^
+        self.recv_pkt = existing.recv_pkt^
         existing.fd = -1
         existing.text_input = 0
         existing.text_input_manager = 0
@@ -859,7 +876,26 @@ struct WaylandWindow(WindowBackend):
         var offset = 0
         while offset < len(data):
             var count = Int(external_call["write", Int64](Int32(self.fd), data.unsafe_ptr().unsafe_offset(offset), Int64(len(data) - offset)))
-            if count <= 0:
+            if count < 0:
+                var err = last_errno()
+                if err == EINTR:
+                    continue
+                if err == 11:  # EAGAIN / EWOULDBLOCK: wait briefly for POLLOUT instead of disconnecting
+                    var pfd = stack_allocation[8, UInt8]()
+                    pfd[unsafe_offset=0] = UInt8(self.fd & 255)
+                    pfd[unsafe_offset=1] = UInt8((self.fd >> 8) & 255)
+                    pfd[unsafe_offset=2] = UInt8((self.fd >> 16) & 255)
+                    pfd[unsafe_offset=3] = UInt8((self.fd >> 24) & 255)
+                    pfd[unsafe_offset=4] = UInt8(4)  # POLLOUT
+                    pfd[unsafe_offset=5] = 0
+                    pfd[unsafe_offset=6] = 0
+                    pfd[unsafe_offset=7] = 0
+                    var pr = external_call["poll", Int32](pfd, UInt64(1), Int32(50))
+                    if pr > 0:
+                        continue
+                self.close_requested = True
+                return False
+            if count == 0:
                 self.close_requested = True
                 return False
             offset += count
@@ -916,10 +952,25 @@ struct WaylandWindow(WindowBackend):
     def wait_socket(self, timeout_ms: Int) -> Bool:
         if self.bridge.active():
             return self.bridge.wait(timeout_ms)
-        var descriptor = List[UInt8](length=8, fill=0)
-        wl_put32(descriptor, 0, self.fd)
-        wl_put16(descriptor, 4, 1)
-        return external_call["poll", Int32](descriptor.unsafe_ptr(), UInt64(1), Int32(timeout_ms)) > 0
+        var pfd = stack_allocation[8, UInt8]()
+        pfd[unsafe_offset=0] = UInt8(self.fd & 255)
+        pfd[unsafe_offset=1] = UInt8((self.fd >> 8) & 255)
+        pfd[unsafe_offset=2] = UInt8((self.fd >> 16) & 255)
+        pfd[unsafe_offset=3] = UInt8((self.fd >> 24) & 255)
+        pfd[unsafe_offset=4] = UInt8(1)  # POLLIN
+        pfd[unsafe_offset=5] = 0
+        pfd[unsafe_offset=6] = 0
+        pfd[unsafe_offset=7] = 0
+        var deadline = get_time() + Float64(max(0, timeout_ms)) * 0.001
+        while True:
+            var rem_ms = 0 if timeout_ms <= 0 else max(0, Int((deadline - get_time()) * 1000.0 + 0.5))
+            var res = external_call["poll", Int32](pfd, UInt64(1), Int32(rem_ms))
+            if res > 0:
+                return True
+            if res == 0:
+                return False
+            if last_errno() != EINTR or timeout_ms <= 0 or get_time() >= deadline:
+                return False
 
     def connect_socket(mut self) -> Bool:
         # A compositor disconnect must surface as a write error, not kill the game.
@@ -1213,22 +1264,26 @@ struct WaylandWindow(WindowBackend):
             return
         if self.fd < 0:
             return
-        var buffer = List[UInt8](length=16384, fill=0)
-        var iov = List[UInt8](length=16, fill=0)
-        var control = List[UInt8](length=272, fill=0)
-        var msg = List[UInt8](length=56, fill=0)
+        if len(self.recv_buf) < 16384:
+            self.recv_buf.resize(16384, 0)
+        if len(self.recv_iov) < 16:
+            self.recv_iov.resize(16, 0)
+        if len(self.recv_ctrl) < 272:
+            self.recv_ctrl.resize(272, 0)
+        if len(self.recv_msg) < 56:
+            self.recv_msg.resize(56, 0)
         for _ in range(128):
-            for k in range(len(control)):
-                control[k] = 0
-            for k in range(len(msg)):
-                msg[k] = 0
-            wl_put64(iov, 0, UInt64(buffer.unsafe_ptr()))
-            wl_put64(iov, 8, UInt64(len(buffer)))
-            wl_put64(msg, 16, UInt64(iov.unsafe_ptr()))
-            wl_put64(msg, 24, 1)
-            wl_put64(msg, 32, UInt64(control.unsafe_ptr()))
-            wl_put64(msg, 40, UInt64(len(control)))
-            var count = Int(external_call["recvmsg", Int64](Int32(self.fd), msg.unsafe_ptr(), Int32(64)))  # MSG_DONTWAIT
+            for k in range(len(self.recv_ctrl)):
+                self.recv_ctrl[k] = 0
+            for k in range(len(self.recv_msg)):
+                self.recv_msg[k] = 0
+            wl_put64(self.recv_iov, 0, UInt64(self.recv_buf.unsafe_ptr()))
+            wl_put64(self.recv_iov, 8, UInt64(len(self.recv_buf)))
+            wl_put64(self.recv_msg, 16, UInt64(self.recv_iov.unsafe_ptr()))
+            wl_put64(self.recv_msg, 24, 1)
+            wl_put64(self.recv_msg, 32, UInt64(self.recv_ctrl.unsafe_ptr()))
+            wl_put64(self.recv_msg, 40, UInt64(len(self.recv_ctrl)))
+            var count = Int(external_call["recvmsg", Int64](Int32(self.fd), self.recv_msg.unsafe_ptr(), Int32(64)))  # MSG_DONTWAIT
             if count == 0:
                 self.close_requested = True
                 break
@@ -1236,56 +1291,72 @@ struct WaylandWindow(WindowBackend):
                 if last_errno() == EINTR:
                     continue
                 break
-            for index in range(count):
-                self.incoming.append(buffer[index])
+            var old_len = len(self.incoming)
+            self.incoming.resize(old_len + count, 0)
+            _ = external_call["memcpy", Int](
+                Int(self.incoming.unsafe_ptr().unsafe_offset(old_len)),
+                Int(self.recv_buf.unsafe_ptr()),
+                count,
+            )
             var ctrl_len = 0
             for idx in range(8):
-                ctrl_len |= Int(msg[40 + idx]) << (idx * 8)
+                ctrl_len |= Int(self.recv_msg[40 + idx]) << (idx * 8)
             var off = 0
-            while off + 16 <= ctrl_len and off + 16 <= len(control):
+            while off + 16 <= ctrl_len and off + 16 <= len(self.recv_ctrl):
                 var cmsg_len = 0
                 for idx in range(8):
-                    cmsg_len |= Int(control[off + idx]) << (idx * 8)
-                if cmsg_len < 16 or off + cmsg_len > len(control):
+                    cmsg_len |= Int(self.recv_ctrl[off + idx]) << (idx * 8)
+                if cmsg_len < 16 or off + cmsg_len > len(self.recv_ctrl):
                     break
-                if wl_get32(control, off + 8) == 1 and wl_get32(control, off + 12) == 1:  # SOL_SOCKET, SCM_RIGHTS
+                if wl_get32(self.recv_ctrl, off + 8) == 1 and wl_get32(self.recv_ctrl, off + 12) == 1:  # SOL_SOCKET, SCM_RIGHTS
                     var n_fds = (cmsg_len - 16) // 4
                     for idx in range(n_fds):
-                        self.pending_fds.append(wl_get32(control, off + 16 + idx * 4))
+                        self.pending_fds.append(wl_get32(self.recv_ctrl, off + 16 + idx * 4))
                 off += (cmsg_len + 7) & ~7
-            if count < len(buffer) and ctrl_len == 0:
+            if count < len(self.recv_buf) and ctrl_len == 0:
                 break
-        _ = len(buffer)
-        _ = len(iov)
-        _ = len(control)
-        _ = len(msg)
         self.handle_incoming()
 
     def handle_incoming(mut self):
-        while len(self.incoming) >= 8:
-            var object = wl_get32(self.incoming, 0)
-            var header = wl_get32(self.incoming, 4)
+        var total = len(self.incoming)
+        if total < 8:
+            return
+        var read_pos = 0
+        var pkt = self.recv_pkt^
+        self.recv_pkt = List[UInt8]()
+        var proto_err = False
+        while read_pos + 8 <= total:
+            var object = wl_get32(self.incoming, read_pos)
+            var header = wl_get32(self.incoming, read_pos + 4)
             var opcode = header & 65535
             var size = header >> 16
             if size < 8 or (size & 3) != 0:
                 self.protocol_errors += 1
                 self.last_error = "invalid event header"
                 self.close_requested = True
-                self.incoming.clear()
-                return
-            if len(self.incoming) < size:
+                proto_err = True
                 break
-            var pkt = List[UInt8](length=size, fill=0)
-            for i in range(size):
-                pkt[i] = self.incoming[i]
-            var rem = len(self.incoming) - size
-            if rem == 0:
-                self.incoming.clear()
-            else:
-                for i in range(rem):
-                    self.incoming[i] = self.incoming[size + i]
-                self.incoming.resize(rem, 0)
+            if read_pos + size > total:
+                break
+            pkt.resize(size, 0)
+            _ = external_call["memcpy", Int](
+                Int(pkt.unsafe_ptr()),
+                Int(self.incoming.unsafe_ptr().unsafe_offset(read_pos)),
+                size,
+            )
+            read_pos += size
             self.handle_event(pkt, object, opcode, size)
+        self.recv_pkt = pkt^
+        if proto_err or read_pos >= total:
+            self.incoming.clear()
+        elif read_pos > 0:
+            var rem = total - read_pos
+            _ = external_call["memmove", Int](
+                Int(self.incoming.unsafe_ptr()),
+                Int(self.incoming.unsafe_ptr().unsafe_offset(read_pos)),
+                rem,
+            )
+            self.incoming.resize(rem, 0)
 
     def handle_event(mut self, pkt: List[UInt8], object: Int, opcode: Int, size: Int):
         if object == 1 and opcode == 0:
@@ -1884,6 +1955,9 @@ struct WaylandWindow(WindowBackend):
             prefer_hdr10=prefer_hdr10,
         )
         if self.swapchain.swapchain != 0:
+            # Vulkan swapchain now owns Wayland surface pacing; clear any prior SHM frame callback so
+            # `wait_for_frame()` never stalls waiting on an unissued SHM commit.
+            self.frame_callback = 0
             self.gpu_width = self.swapchain.width
             self.gpu_height = self.swapchain.height
             self.fit_swapchain_to_window()
@@ -1931,14 +2005,25 @@ struct WaylandWindow(WindowBackend):
 
     def wait_for_frame(mut self, max_wait_ms: Int = 20):
         """Paces the render loop against a pending `wl_surface.frame` callback via `poll()`
-        so fast GPU renderers never busy-spin or discard frames between compositor VSyncs."""
+        so fast GPU renderers never busy-spin or discard frames between compositor VSyncs.
+        When a Vulkan swapchain owns GPU presentation (`presents_on_gpu()`), drains pending
+        Wayland events without blocking on SHM frame callbacks (Vulkan WSI paces presentation)."""
         if self.using_kms:
             self.kms.wait_for_frame(max_wait_ms)
+            return
+        if self.presents_on_gpu():
+            if not self.using_x11 and self.fd >= 0:
+                self.receive()
+            self.frame_callback = 0
             return
         if self.using_x11 or self.fd < 0 or self.frame_callback == 0 or max_wait_ms <= 0:
             return
         self.receive()
         if self.frame_callback == 0 or self.close_requested:
+            return
+        if get_time() - self.frame_requested_at >= 0.25:
+            # Compositor withheld callback (e.g. minimized/occluded surface); avoid stalling every frame.
+            self.frame_callback = 0
             return
         var deadline = get_time() + Float64(max_wait_ms) * 0.001
         while self.frame_callback != 0 and not self.close_requested:

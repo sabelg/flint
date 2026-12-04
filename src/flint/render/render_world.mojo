@@ -13,7 +13,7 @@ Architecture:
      entity ID (`Dict[UInt64, Int]`) so newly spawned entities never streak and despawned entities are pruned cleanly.
   4. 3-Tier `ScalableRenderer`:
      - `RENDER_TIER_0_HEADLESS_SIMD` (`0`): Pure-CPU 8-wide SIMD depth-buffered `SimdCanvas` (`<4 MiB`, zero GPU required).
-     - `RENDER_TIER_1_FORWARD_CLUSTERED` (`1`): Fast Direct Clustered Lights + VSM Vulkan profile (zero RT/SVGF/DoF cost).
+     - `RENDER_TIER_1_VISBUFFER_VSM_RASTER` (`1`, alias `RENDER_TIER_1_FORWARD_CLUSTERED`): Fast VisBuffer + Clustered Lights + VSM Raster Vulkan profile (zero RT/SVGF/DoF cost).
      - `RENDER_TIER_2_AAA_VISBUFFER_RT` (`2`): Flagship Meshlet VisBuffer + Hardware `SPV_KHR_ray_query` RT + SVGF +
        4-Cascade Toroidal VSM + FlintTSR + GPU SDF `UiSdfOverlayPass`.
 """
@@ -1004,7 +1004,8 @@ struct RenderExtractor(Copyable, Movable):
 # ============================================================================
 
 comptime RENDER_TIER_0_HEADLESS_SIMD: UInt32 = 0
-comptime RENDER_TIER_1_FORWARD_CLUSTERED: UInt32 = 1
+comptime RENDER_TIER_1_VISBUFFER_VSM_RASTER: UInt32 = 1
+comptime RENDER_TIER_1_FORWARD_CLUSTERED: UInt32 = RENDER_TIER_1_VISBUFFER_VSM_RASTER
 comptime RENDER_TIER_2_AAA_VISBUFFER_RT: UInt32 = 2
 
 
@@ -1152,13 +1153,13 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
             var gpu = FlintAaaVulkanRenderer(
                 width=self.width,
                 height=self.height,
-                tsr_scale=(Float32(1.0) if tier == RENDER_TIER_1_FORWARD_CLUSTERED else tsr_scale),
-                max_draws=(16384 if tier == RENDER_TIER_1_FORWARD_CLUSTERED else 65536),
-                max_instances=(4096 if tier == RENDER_TIER_1_FORWARD_CLUSTERED else 16384),
+                tsr_scale=(Float32(1.0) if tier == RENDER_TIER_1_VISBUFFER_VSM_RASTER else tsr_scale),
+                max_draws=(16384 if tier == RENDER_TIER_1_VISBUFFER_VSM_RASTER else 65536),
+                max_instances=(4096 if tier == RENDER_TIER_1_VISBUFFER_VSM_RASTER else 16384),
                 env_cube_dim=32,
             )
             if gpu.active:
-                if tier == RENDER_TIER_1_FORWARD_CLUSTERED:
+                if tier == RENDER_TIER_1_VISBUFFER_VSM_RASTER:
                     gpu.enable_rt_shadows = False
                     gpu.enable_rt_reflections = False
                     gpu.enable_rt_gi = False
@@ -1183,8 +1184,8 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
     def tier_name(self) -> String:
         if self.tier == RENDER_TIER_2_AAA_VISBUFFER_RT:
             return "Tier2-AAA-VisBuffer-RT"
-        if self.tier == RENDER_TIER_1_FORWARD_CLUSTERED:
-            return "Tier1-Forward-Clustered"
+        if self.tier == RENDER_TIER_1_VISBUFFER_VSM_RASTER:
+            return "Tier1-VisBuffer-VSM-Raster"
         return "Tier0-Headless-SIMD"
 
     @always_inline

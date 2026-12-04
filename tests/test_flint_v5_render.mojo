@@ -80,8 +80,11 @@ from flint.platform.wayland import WaylandWindow
 from flint.render.aaa_bsdf import (
     AAA_MAT_DET_NONE,
     AAA_MAT_INTERIOR_PARALLAX,
+    AAA_MAT_MAX_TEX_ID,
+    AAA_MAT_TEX_NONE_U16,
     AAA_MATERIAL_WORDS,
     AaaMaterial,
+    decode_material_tex_ids_cpu,
     eval_kaplanyan_specular_aa_cpu,
 )
 from flint.render.aaa_clustered_lights import (
@@ -141,11 +144,29 @@ from flint.render.aaa_render_graph import (
     AaaRenderGraph,
     RgResourceAccess,
 )
+from flint.render.aaa_pass_graph import material_asset_to_aaa_16bit
+from flint.render.aaa_pass_staging import (
+    AAA_SURFCACHE_MAX_INSTANCES,
+    AAA_SURFCACHE_MAX_MESH_TRIS,
+    resolve_pso_cache_path,
+)
+from flint.render.aaa_pass_vsm import (
+    vsm_alphamask_fragment_shader_16bit,
+    vsm_alphamask_vertex_shader_16bit,
+)
 from flint.render.aaa_renderer import (
     AAA_DISPLAY_SCRGB_FP16,
     FlintAaaVulkanRenderer,
     LinearStagingRing,
     aaa_pack_scrgb_rgba16f_shader,
+)
+from flint.render.aaa_showcase_effects import (
+    emit_forzatech_road_wetness_spv,
+    emit_parallax_windowbox_spv,
+)
+from flint.render.aaa_visbuffer_shade import (
+    emit_forzatech_road_wetness_spv as compat_road_wetness_spv,
+    emit_parallax_windowbox_spv as compat_parallax_spv,
 )
 from flint.render.aaa_sky_atmosphere import (
     BrunetonAtmosphereParams,
@@ -255,6 +276,7 @@ from flint.render.render_world import (
     DEG_TO_RAD_F32,
     RENDER_TIER_0_HEADLESS_SIMD,
     RENDER_TIER_1_FORWARD_CLUSTERED,
+    RENDER_TIER_1_VISBUFFER_VSM_RASTER,
     RENDER_TIER_2_AAA_VISBUFFER_RT,
     DebugLineBatch,
     DoubleBufferedRenderWorld,
@@ -570,13 +592,14 @@ def test_material_graph_decals_terrain_and_vat():
     var mat_words_rt = MATERIAL_ASSET_WORDS
     _assert(
         mat_words_rt == AAA_MATERIAL_WORDS
-        and mat_words_rt == 24
+        and mat_words_rt == 28
         and len(packed_gpu) == MATERIAL_ASSET_WORDS
         and len(packed_gpu) * 4 == MATERIAL_ASSET_BYTES,
-        "MaterialAsset GPU layout unified with AAA_MATERIAL_WORDS == 24 words (96 bytes)",
+        "MaterialAsset GPU layout unified with AAA_MATERIAL_WORDS == 28 words (112 bytes)",
     )
     var aaa_words = List[UInt32]()
     mat.to_aaa_material().append_words(aaa_words)
+    _assert(len(aaa_words) == AAA_MATERIAL_WORDS, "AaaMaterial appends 28 words (112 bytes)")
     for w_i in range(AAA_MATERIAL_WORDS):
         _assert(packed_gpu[w_i] == aaa_words[w_i], "MaterialAsset.pack_words matches AaaMaterial SSBO word " + String(w_i))
     var unpacked_gpu = MaterialAsset.unpack_words(packed_gpu)
@@ -603,7 +626,7 @@ def test_material_graph_decals_terrain_and_vat():
     unlit_mat.sheen_roughness = Float32(0.42)
     var unlit_words = List[UInt32]()
     unlit_mat.to_aaa_material().append_words(unlit_words)
-    _assert(len(unlit_words) == MATERIAL_ASSET_WORDS and MATERIAL_ASSET_WORDS == 24, "Unlit uses 24 words")
+    _assert(len(unlit_words) == AAA_MATERIAL_WORDS and AAA_MATERIAL_WORDS == 28, "Unlit uses 28 AAA words")
     var unlit_rt = MaterialAsset.unpack_words(unlit_words)
     _assert(unlit_rt.domain == MAT_DOMAIN_UNLIT_UI, "24-word GPU unpack preserves MAT_DOMAIN_UNLIT_UI")
 
@@ -3037,7 +3060,40 @@ def test_v2_spirv_shaders_and_cpu_models():
     m64.detail_normal_tex = 64
     var w64 = List[UInt32]()
     m64.append_words(w64)
-    _assert(((w64[23] >> 24) & UInt32(0x3F)) == AAA_MAT_DET_NONE, "AaaMaterial detail_normal_tex == 64 -> NONE (never 62)")
+    _assert(((w64[23] >> 24) & UInt32(0x3F)) == AAA_MAT_DET_NONE, "AaaMaterial detail_normal_tex == 64 -> legacy word23 NONE")
+
+    # 2b-ii. Full 16-bit bindless texture IDs (`0..4095`, `0xFFFF` unbound) in words [24..25]
+    var m_wide = AaaMaterial()
+    m_wide.albedo_tex = 305
+    m_wide.normal_tex = 1024
+    m_wide.orm_tex = 2048
+    m_wide.detail_normal_tex = 4095
+    var w_wide = List[UInt32]()
+    m_wide.append_words(w_wide)
+    var dec_wide = decode_material_tex_ids_cpu(w_wide)
+    _assert(
+        dec_wide[0] == 305 and dec_wide[1] == 1024 and dec_wide[2] == 2048 and dec_wide[3] == 4095,
+        "16-bit bindless decode preserves (305, 1024, 2048, 4095)",
+    )
+    var m_oob = AaaMaterial()
+    m_oob.albedo_tex = AAA_MAT_MAX_TEX_ID
+    m_oob.normal_tex = -1
+    m_oob.orm_tex = 50000
+    m_oob.detail_normal_tex = AAA_MAT_MAX_TEX_ID
+    var w_oob = List[UInt32]()
+    m_oob.append_words(w_oob)
+    _assert(
+        (w_oob[24] & UInt32(0xFFFF)) == AAA_MAT_TEX_NONE_U16
+        and ((w_oob[24] >> 16) & UInt32(0xFFFF)) == AAA_MAT_TEX_NONE_U16
+        and (w_oob[25] & UInt32(0xFFFF)) == AAA_MAT_TEX_NONE_U16
+        and ((w_oob[25] >> 16) & UInt32(0xFFFF)) == AAA_MAT_TEX_NONE_U16,
+        "Out-of-range (>=4096) or negative texture IDs pack 0xFFFF sentinel",
+    )
+    var dec_oob = decode_material_tex_ids_cpu(w_oob)
+    _assert(
+        dec_oob[0] == -1 and dec_oob[1] == -1 and dec_oob[2] == -1 and dec_oob[3] == -1,
+        "decode_material_tex_ids_cpu maps 0xFFFF to -1",
+    )
 
     var ma_slot = MaterialAsset()
     ma_slot.set_detail_normal_slot(62)
@@ -3965,8 +4021,98 @@ def test_v2_gpu_aaa_pipeline_features():
     var vv_static_sk = hdr_f32_sk[center_base + 5]
     _assert(abs(z_sk - Float32(5.5)) < Float32(0.15), "11e GPU skinning z_lin == 5.5 without bone-0 leak")
     _assert(abs(vu_static_sk) < Float32(1e-5) and abs(vv_static_sk) < Float32(1e-5), "11e static Halton jitter has zero velocity")
+
+    # Wave 2A GPU check (reusing active `ren` to stay well under the <5s runtime ceiling):
+    # Direct per-mip Hi-Z storage-image views + 16-bit bindless texture shading at slot > 300!
+    _assert(len(ren.hiz_mip_views) == ren.hiz_mip_levels and ren.hiz_mip_levels >= 7, "Direct per-mip Hi-Z storage-image views allocated")
+    while len(ren.bindless_images) <= 304:
+        var s_pad = ren.allocate_bindless_texture_slot(4, 4, 1, FORMAT_R8G8B8A8_UNORM)
+        _assert(s_pad >= 0, "allocate_bindless_texture_slot succeeded")
+    var green_rgba = List[UInt8](length=4 * 4 * 4, fill=0)
+    for p in range(16):
+        green_rgba[p * 4 + 0] = UInt8(20)
+        green_rgba[p * 4 + 1] = UInt8(245)
+        green_rgba[p * 4 + 2] = UInt8(20)
+        green_rgba[p * 4 + 3] = UInt8(255)
+    var green_slot = ren.upload_rgba8_texture(green_rgba, 4, 4, srgb=True)
+    _assert(green_slot > 300, "Uploaded bindless texture at slot > 300, got " + String(green_slot))
+    var mat_hi_gpu = AaaMaterial(base_color=Vec3(1.0, 1.0, 1.0), roughness=0.9, metallic=0.0)
+    mat_hi_gpu.albedo_tex = green_slot
+    var mat_hi_id = ren.add_material(mat_hi_gpu)
+    var quad_hi = _make_uv_quad(
+        Vec3(-3.0, -3.0, 2.0), Vec3(3.0, -3.0, 2.0), Vec3(3.0, 3.0, 2.0), Vec3(-3.0, 3.0, 2.0), Vec3(0.0, 0.0, -1.0)
+    )
+    var q_hi_entry = ren.add_mesh(quad_hi, mat_hi_id, build_lods=False)
+    ren.tsr_history_weight = Float32(0.0)
+    ren.bloom_intensity = Float32(0.0)
+    ren.enable_auto_exposure = False
+    ren.sun_dir = Vec3(0.0, 0.0, -1.0)
+    ren.sun_radiance = Vec3(3.0, 3.0, 3.0)
+    ren.ibl_intensity = Float32(0.5)
+    ren.exposure = Float32(1.0)
+    ren.begin_frame(Vec3(0.0, 0.0, -2.0), Vec3(0.0, 0.0, 2.0), fov_y_deg=60.0)
+    ren.draw_instance(q_hi_entry.mesh_id, ident)
+    _assert(ren.render_frame(capture_readback=True), "Wave 2A GPU 16-bit bindless frame rendered")
+    var px_hi = ren.readback_pixels()
+    var c_hi = px_hi[(h // 2) * w + (w // 2)]
+    var cr_hi = Int((c_hi >> 16) & 0xFF)
+    var cg_hi = Int((c_hi >> 8) & 0xFF)
+    var cb_hi = Int(c_hi & 0xFF)
+    _assert(
+        cg_hi > 120 and cg_hi > cr_hi + 50 and cg_hi > cb_hi + 50,
+        "Bindless slot " + String(green_slot) + " (>300) shaded green, got RGB=(" + String(cr_hi) + "," + String(cg_hi) + "," + String(cb_hi) + ")",
+    )
     ren.shutdown()
-    print("[PASS] Suite 14: AAA v2 GPU Pipeline (White-Furnace 12-Lobe, Clearcoat RT, ReBLUR, Splat, Parallax, Wetness, Froxel/Water, TSR v3, Cutout VSM, Nubis, Articulated MV & Wind)")
+    print("[PASS] Suite 14: AAA v2 GPU Pipeline (White-Furnace 12-Lobe, Clearcoat RT, ReBLUR, Splat, Parallax, Wetness, Froxel/Water, TSR v3, Cutout VSM, Nubis, Articulated MV, Wind & 16-Bit Bindless Slot >300)")
+
+
+def test_wave2a_render_scaling_and_modularization():
+    """Wave 2A verification: lifted GI surface-cache caps, configurable PSO cache path, 16-bit VSM SPIR-V,
+    tier rename + backward-compat alias, material adapter & showcase extraction."""
+    # 1. Accurate Tier 1 rename + backward-compatible alias
+    var t1_new = RENDER_TIER_1_VISBUFFER_VSM_RASTER
+    var t1_old = RENDER_TIER_1_FORWARD_CLUSTERED
+    _assert(t1_new == UInt32(1) and t1_old == t1_new, "RENDER_TIER_1_VISBUFFER_VSM_RASTER rename + compat alias")
+    var sr_t1 = ScalableRenderer(t1_new, width=64, height=64)
+    _assert(sr_t1.tier_name() == "Tier1-VisBuffer-VSM-Raster", "Tier 1 name accurately reflects VisBuffer + VSM Raster")
+
+    # 2. Lifted GI surface-cache limits & configurable PSO cache path
+    var sc_max_inst = AAA_SURFCACHE_MAX_INSTANCES
+    var sc_max_tris = AAA_SURFCACHE_MAX_MESH_TRIS
+    _assert(sc_max_inst >= 4096, "GI surface-cache instance cap lifted >= 4,096")
+    _assert(sc_max_tris >= 65536, "GI surface-cache per-mesh tri cap lifted >= 65,536")
+    var pso_path = resolve_pso_cache_path()
+    _assert(pso_path.byte_length() > 0, "resolve_pso_cache_path returns non-empty path")
+
+    # 3. 16-bit VSM alpha-mask SPIR-V shaders & showcase extraction re-export parity
+    var vsm_am_v = vsm_alphamask_vertex_shader_16bit()
+    var vsm_am_f = vsm_alphamask_fragment_shader_16bit()
+    _assert(validate_spirv_module(vsm_am_v).valid, "vsm_alphamask_vertex_shader_16bit valid SPIR-V")
+    _assert(validate_spirv_module(vsm_am_f).valid, "vsm_alphamask_fragment_shader_16bit valid SPIR-V")
+    _assert(len(aaa_deferred_shade_shader(True)) > 100, "deferred shade SPIR-V with extracted showcase helpers valid")
+
+    # 4. material_asset_to_aaa_16bit preserves texture IDs > 300
+    var ma_hi = MaterialAsset(base_color=Vec3(1.0, 1.0, 1.0))
+    ma_hi.albedo_slot = UInt16(350)
+    ma_hi.normal_slot = UInt16(700)
+    ma_hi.orm_slot = UInt16(1200)
+    ma_hi.detail_normal_slot = UInt16(3500)
+    var aaa_hi = material_asset_to_aaa_16bit(ma_hi)
+    _assert(
+        aaa_hi.albedo_tex == 350 and aaa_hi.normal_tex == 700 and aaa_hi.orm_tex == 1200 and aaa_hi.detail_normal_tex == 3500,
+        "material_asset_to_aaa_16bit preserves full 16-bit texture slots",
+    )
+
+    # Reference compat re-exports so --Werror confirms both modules expose identical symbols
+    var _c1 = emit_parallax_windowbox_spv
+    var _c2 = compat_parallax_spv
+    var _c3 = emit_forzatech_road_wetness_spv
+    var _c4 = compat_road_wetness_spv
+    _ = _c1
+    _ = _c2
+    _ = _c3
+    _ = _c4
+    print("[PASS] Suite 15: Wave 2A Modularization (16-Bit VSM SPIR-V, Lifted GI Caps, PSO Cache Path, Tier Rename & Showcase Extraction)")
 
 
 def main():
@@ -3983,6 +4129,7 @@ def main():
     test_f22_raii_ownership_and_wsi_hooks()
     test_v2_spirv_shaders_and_cpu_models()
     test_v2_gpu_aaa_pipeline_features()
+    test_wave2a_render_scaling_and_modularization()
     var dt = get_time() - t0
     print("=== ALL FLINT V5 TRACK 2 RENDER TESTS PASSED in " + String(dt) + "s ===")
     _assert(dt < 5.0, "Test suite exceeded runtime safety ceiling: " + String(dt) + "s")
