@@ -4956,6 +4956,7 @@ struct PhysicsWorld(Resource, Movable):
             var best_toi = Float32(1.0)
             var best_normal = Vec3(0.0, 1.0, 0.0)
             var best_point = p0
+            var best_target_delta = Vec3()
             var best_slot = -1
             var angular_clamp = False
             var angular_hit = SceneCastHit()
@@ -4978,6 +4979,7 @@ struct PhysicsWorld(Resource, Movable):
                     if angular.fraction < best_toi:
                         best_toi = angular.fraction
                         best_slot = slot
+                        best_target_delta = target_delta
                         angular_clamp = True
                         angular_hit = angular
                     continue
@@ -4988,6 +4990,7 @@ struct PhysicsWorld(Resource, Movable):
                     best_toi = hit.fraction
                     best_normal = hit.normal
                     best_point = hit.point
+                    best_target_delta = target_delta
                     best_slot = slot
                     angular_clamp = False
 
@@ -5001,7 +5004,13 @@ struct PhysicsWorld(Resource, Movable):
                 self.bodies[i].pos = p0 + step_vec * best_toi
                 self.bodies[i].rot = (angle_axis(angle * best_toi, axis) * self.bodies[i].rot).normalized()
                 if angular_hit.hit:
+                    var tgt_p0 = self.bodies[best_slot].pos if best_slot >= 0 else Vec3()
+                    var shifted_tgt = best_slot >= 0 and not self.bodies[best_slot].is_static
+                    if shifted_tgt:
+                        self.bodies[best_slot].pos = tgt_p0 + best_target_delta * best_toi
                     self._apply_ccd_impulse(i, best_slot, angular_hit.point, angular_hit.normal)
+                    if shifted_tgt:
+                        self.bodies[best_slot].pos = tgt_p0
                 # Leave post-impact velocity intact for the solver; freeze position integration for this tick.
                 ccd_pos_scale[i] = Float32(0.0)
             elif best_slot >= 0 and best_toi < Float32(1.0):
@@ -5011,12 +5020,17 @@ struct PhysicsWorld(Resource, Movable):
                 self.bodies[i].torque_accum = Vec3()
                 ccd_grav_done[i] = True
                 var n = best_normal.normalized()
-                # Probe the discrete contact manifold slightly into contact so face-to-face
-                # collisions use the manifold centroid rather than a single arbitrary GJK corner.
+                # Evaluate both bodies at their exact TOI poses so manifold probing and
+                # bilateral lever arms (arm_a, arm_b) are accurate for moving targets.
                 var impact_pos = p0 + step_vec * best_toi
+                var tgt_p0 = self.bodies[best_slot].pos
+                var tgt_disp = best_target_delta * best_toi
+                var shifted_tgt = not self.bodies[best_slot].is_static
+                if shifted_tgt:
+                    self.bodies[best_slot].pos = tgt_p0 + tgt_disp
                 self.bodies[i].pos = impact_pos - n * Float32(0.002)
                 var m_hit = self._collide_pair(i, best_slot)
-                var contact_pt = best_point
+                var contact_pt = best_point + tgt_disp
                 if m_hit.has_collision and m_hit.count > 0:
                     var pt_sum = Vec3()
                     for pi in range(m_hit.count):
@@ -5024,6 +5038,8 @@ struct PhysicsWorld(Resource, Movable):
                     contact_pt = pt_sum * (Float32(1.0) / Float32(m_hit.count))
                 self.bodies[i].pos = impact_pos + n * Float32(0.001)
                 self._apply_ccd_impulse(i, best_slot, contact_pt, n)
+                if shifted_tgt:
+                    self.bodies[best_slot].pos = tgt_p0
                 # Freeze position integration for the rest of this tick while resolving
                 # post-impact velocity against contacts & joints inside the solver.
                 ccd_pos_scale[i] = Float32(0.0)

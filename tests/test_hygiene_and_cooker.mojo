@@ -1094,10 +1094,15 @@ def test_f16_build_stamp_freshness_invalidation(tmp_root: String, repo_root: Str
     assert_equal(String(_read_text(m2_stamp_out).strip()), m1_stamp)
     assert_equal(String(_read_text(m2_bin_out).strip()), m1_bin)
 
-    # Case 3: Dirty-tree change (untracked non-ignored file, .mojo untouched) -> rebuilds "<sha1> True"
+    # Case 3a: Dirty-tree change (untracked non-ignored file, .mojo untouched) -> dev build stays Up-to-date (no cache thrash)
     assert_true(_write_text(fake_repo + "/notes.txt", "dirty\n"))
+    var b3a_out = tmp_root + "/f16_b3a.out"
+    assert_equal(_run_sh(build_cmd, b3a_out), 0)
+    assert_true(_read_text(b3a_out).find("[Flint] Up-to-date: build/flint-spark") >= 0)
+
+    # Case 3b: Explicit release/dirty stamp (FLINT_STAMP_DIRTY=1) -> rebuilds "<sha1> True"
     var b3_out = tmp_root + "/f16_b3.out"
-    assert_equal(_run_sh(build_cmd, b3_out), 0)
+    assert_equal(_run_sh("FLINT_STAMP_DIRTY=1 " + build_cmd, b3_out), 0)
     assert_equal(_read_text(b3_out).find("Up-to-date"), -1)
 
     var r3_out = tmp_root + "/f16_r3.out"
