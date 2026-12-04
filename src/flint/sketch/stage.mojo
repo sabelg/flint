@@ -34,7 +34,6 @@ from flint.assets.server import AssetServer
 from flint.sketch._assets import SketchAssetFiles, packed_entry, packed_model_entry
 from flint.render.aaa_skinning_rt import DualQuat
 from flint.render.material_graph import MAT_FLAG_ALPHA_BLEND, MaterialAsset
-from flint.sketch.objects import _compute_world_matrix
 from flint.sketch._models import ModelInstance, ModelSkin, StageModels, node_transform
 from flint.assets.model import NativeMesh
 from flint.sketch.camera import StageCamera
@@ -760,9 +759,6 @@ def _frame_all_state(
                     var wz = Float64(m.at(2, 0)) * x + Float64(m.at(2, 1)) * y + Float64(m.at(2, 2)) * z + Float64(m.at(2, 3))
                     if not (isfinite(wx) and isfinite(wy) and isfinite(wz)):
                         continue
-                    var wx = Float64(wp.x)
-                    var wy = Float64(wp.y)
-                    var wz = Float64(wp.z)
                     if not has_any:
                         lo_x = wx
                         lo_y = wy
@@ -1197,9 +1193,6 @@ def _sys_stage_update(
     _sync_camera_to_world_and_render(state, world, rstate)
 
     var use_vk = renderer.uses_vulkan()
-    var safe_dt = frame_dt if (isfinite(frame_dt) and frame_dt > Float32(0.0)) else Float32(0.0)
-    if safe_dt > Float32(1.0):
-        safe_dt = Float32(1.0)
     for pi in range(len(state.particles)):
         ref entry = state.particles[pi]
         var eff_rate = max(Float32(0.0), min(Float32(500000.0), entry.rate)) if isfinite(entry.rate) else Float32(0.0)
