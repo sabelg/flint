@@ -20,10 +20,11 @@ A game usually has one socket and several peers. `NetHub[T: NetTransport]` owns 
   ChaCha20-Poly1305 keys with HKDF-SHA256 (`flint.net.kex.derive_session_keys`).
 """
 from std.collections import Dict, List
-from flint.net.crypto import AeadKey, StatelessCookieAuth
+from flint.net.crypto import AeadKey, StatelessCookieAuth, constant_time_eq
 from flint.net.kex import (
     X25519_KEY_BYTES,
     derive_session_keys,
+    fill_secure_random,
     is_all_zero,
     verify_connect_token,
     x25519,
@@ -44,8 +45,22 @@ from flint.net.channel import (
 comptime NET_HUB_DEFAULT_MAX_CHANNELS: Int = 256
 comptime NET_HUB_DEFAULT_IDLE_TIMEOUT_MS: Float64 = 30000.0
 comptime _COOKIE_BYTES: Int = 16
-comptime _KX_ECHO_MIN_BYTES: Int = WIRE_HEADER_BYTES + _COOKIE_BYTES + X25519_KEY_BYTES + 1
+comptime _KX_NONCE_BYTES: Int = 16
+comptime _KX_COOKIE_MSG_BYTES: Int = (
+    WIRE_HEADER_BYTES + _COOKIE_BYTES + X25519_KEY_BYTES + _KX_NONCE_BYTES
+)
+comptime _KX_ECHO_MIN_BYTES: Int = (
+    WIRE_HEADER_BYTES
+    + _COOKIE_BYTES
+    + X25519_KEY_BYTES
+    + _KX_NONCE_BYTES
+    + _KX_NONCE_BYTES
+    + 1
+)
 comptime NET_HUB_MAX_TOKEN_BYTES: Int = 255
+comptime _TOKEN_REPLAY_CACHE_MAX: Int = 4096
+comptime _KX_COOKIE_REPLAY_MAX: Int = 4096
+comptime _PENDING_COOKIE_MAX: Int = 32
 
 
 @always_inline
@@ -55,6 +70,44 @@ def _copy_ptr_bytes(base_ptr: Int, off: Int, n: Int) -> List[UInt8]:
     for i in range(n):
         out.append(p[unsafe_offset=i])
     return out^
+
+
+@always_inline
+def _read_u64_le_ptr(base_ptr: Int, off: Int) -> UInt64:
+    var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=base_ptr + off)
+    var v = UInt64(0)
+    for i in range(8):
+        v |= UInt64(p[unsafe_offset=i]) << UInt64(8 * i)
+    return v
+
+
+@always_inline
+def _read_u64_le_list(buf: List[UInt8], off: Int) -> UInt64:
+    var v = UInt64(0)
+    for i in range(8):
+        v |= UInt64(buf[off + i]) << UInt64(8 * i)
+    return v
+
+
+@fieldwise_init
+struct _TokenReplayEntry(Copyable, ImplicitlyCopyable, Movable):
+    var key_lo: UInt64
+    var key_hi: UInt64
+    var is_explicit_nonce: Bool
+    var expire_ms: Float64
+
+
+@fieldwise_init
+struct _KxCookieReplayEntry(Copyable, ImplicitlyCopyable, Movable):
+    var c0: UInt64
+    var c1: UInt64
+    var expire_ms: Float64
+
+
+@fieldwise_init
+struct _PendingCookieEntry(Copyable, ImplicitlyCopyable, Movable):
+    var dst: NetEndpoint
+    var echoes_left: Int
 
 
 struct NetHub[T: NetTransport & Deinitable](Movable):
@@ -86,6 +139,7 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
     var require_token: Bool
     var token_key: List[UInt8]
     var token_protocol_id: UInt32
+    var token_bind_server_pub: Bool
     var tokens_rejected: Int
     var kx_rejected: Int
     var secure_sessions: Int
@@ -94,8 +148,14 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
     var kx_established: Bool
     var kx_dst: NetEndpoint
     var kx_server_public: List[UInt8]
+    var kx_expected_server_public: List[UInt8]
+    var kx_client_nonce: List[UInt8]
+    var kx_server_nonce: List[UInt8]
     var kx_token: List[UInt8]
     var kx_cid: Int
+    var _token_replay_cache: List[_TokenReplayEntry]
+    var _kx_cookie_replay_cache: List[_KxCookieReplayEntry]
+    var _pending_cookie_dsts: List[_PendingCookieEntry]
     var _views: List[DatagramView]
     var _hs_scratch: List[UInt8]
 
@@ -133,6 +193,7 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
         self.require_token = False
         self.token_key = List[UInt8]()
         self.token_protocol_id = 0
+        self.token_bind_server_pub = False
         self.tokens_rejected = 0
         self.kx_rejected = 0
         self.secure_sessions = 0
@@ -141,15 +202,21 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
         self.kx_established = False
         self.kx_dst = NetEndpoint()
         self.kx_server_public = List[UInt8]()
+        self.kx_expected_server_public = List[UInt8]()
+        self.kx_client_nonce = List[UInt8]()
+        self.kx_server_nonce = List[UInt8]()
         self.kx_token = List[UInt8]()
         self.kx_cid = -1
+        self._token_replay_cache = List[_TokenReplayEntry]()
+        self._kx_cookie_replay_cache = List[_KxCookieReplayEntry]()
+        self._pending_cookie_dsts = List[_PendingCookieEntry]()
         self._views = List[DatagramView](capacity=UDP_RING_CAPACITY)
-        self._hs_scratch = List[UInt8](capacity=64)
+        self._hs_scratch = List[UInt8](capacity=128)
 
     def enable_cookie_handshake(
         mut self, secret: AeadKey, bucket_ms: Float64 = 10000.0
     ):
-        """Requires unknown peers to echo a stateless Poly1305 cookie before allocating a slot."""
+        """Requires unknown peers to echo a stateless HMAC-SHA256 cookie before allocating a slot."""
         self.require_cookie = True
         self.cookie_auth = StatelessCookieAuth(secret, bucket_ms)
 
@@ -159,45 +226,77 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
         x25519_private: List[UInt8],
         bucket_ms: Float64 = 10000.0,
     ) -> Bool:
-        """Server: stateless cookie handshake + X25519 key exchange. Every accepted channel gets
-        its own ChaCha20-Poly1305 keys from HKDF-SHA256(client_pub || server_pub, X25519 shared).
-        `x25519_private` is the server's 32-byte static/ephemeral key (`x25519_generate_private()`)."""
-        if len(x25519_private) != X25519_KEY_BYTES:
+        """Server: stateless cookie handshake + X25519 key exchange with per-connection CSPRNG
+        nonces. Every accepted channel gets fresh ChaCha20-Poly1305 keys from
+        HKDF-SHA256(client_pub || server_pub || client_nonce || server_nonce, X25519 shared)."""
+        if len(x25519_private) != X25519_KEY_BYTES or is_all_zero(x25519_private):
+            return False
+        var pub = x25519_public_key(x25519_private)
+        if is_all_zero(pub):
             return False
         self.enable_cookie_handshake(cookie_secret, bucket_ms)
         self.kx_enabled = True
         self.kx_private = x25519_private.copy()
-        self.kx_public = x25519_public_key(x25519_private)
+        self.kx_public = pub^
+        self._kx_cookie_replay_cache.clear()
         return True
 
-    def require_connect_tokens(mut self, token_key: List[UInt8], protocol_id: UInt32):
-        """Server: only admit clients whose handshake echo carries a valid, unexpired HMAC-SHA256
-        connect token (`flint.net.kex.issue_connect_token`) for `protocol_id`. Expiry is checked
-        against the `now_ms` clock passed to `poll()`."""
+    def require_connect_tokens(
+        mut self,
+        token_key: List[UInt8],
+        protocol_id: UInt32,
+        bind_server_pub: Bool = False,
+    ):
+        """Server: only admit clients whose handshake echo carries a valid, unexpired, non-replayed
+        HMAC-SHA256 connect token (`flint.net.kex.issue_connect_token`) for `protocol_id`. When
+        `bind_server_pub=True`, the token MAC must also authenticate this server's X25519 pubkey."""
         self.require_token = True
         self.token_key = token_key.copy()
         self.token_protocol_id = protocol_id
+        self.token_bind_server_pub = bind_server_pub
+        self._token_replay_cache.clear()
 
     def begin_secure_connect(
         mut self,
         dst: NetEndpoint,
         x25519_private: List[UInt8],
         connect_token: List[UInt8] = List[UInt8](),
+        expected_server_pub: List[UInt8] = List[UInt8](),
     ) -> Bool:
         """Client: starts the cookie + X25519 handshake with a `enable_secure_handshake` server.
-        The channel to `dst` is opened (with per-session keys) once the server's cookie arrives;
-        poll until `kx_established`."""
-        if len(x25519_private) != X25519_KEY_BYTES or len(connect_token) > NET_HUB_MAX_TOKEN_BYTES:
+        When `expected_server_pub` (32 bytes) is provided, the server's public key is pinned and
+        any mismatch is rejected before deriving keys or sending the connect token. Fresh CSPRNG
+        nonces ensure reconnections never reuse `(key, nonce=1)`."""
+        if (
+            len(x25519_private) != X25519_KEY_BYTES
+            or is_all_zero(x25519_private)
+            or len(connect_token) > NET_HUB_MAX_TOKEN_BYTES
+        ):
+            return False
+        if len(expected_server_pub) > 0:
+            if (
+                len(expected_server_pub) != X25519_KEY_BYTES
+                or is_all_zero(expected_server_pub)
+            ):
+                return False
+        var pub = x25519_public_key(x25519_private)
+        if is_all_zero(pub):
+            return False
+        var client_nonce = List[UInt8]()
+        if not fill_secure_random(client_nonce, _KX_NONCE_BYTES):
             return False
         self.kx_private = x25519_private.copy()
-        self.kx_public = x25519_public_key(x25519_private)
+        self.kx_public = pub^
         self.kx_token = connect_token.copy()
+        self.kx_expected_server_public = expected_server_pub.copy()
+        self.kx_client_nonce = client_nonce^
+        self.kx_server_nonce = List[UInt8]()
         self.kx_dst = dst
         self.kx_pending = True
         self.kx_established = False
         self.kx_server_public = List[UInt8]()
         self.kx_cid = -1
-        return self.send_handshake_init(dst)
+        return self._send_handshake_init_raw(dst)
 
     def peer_client_id(self, cid: Int) -> UInt64:
         """Server: the `client_id` from the connect token that admitted `cid` (0 when none)."""
@@ -268,6 +367,10 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
             self.alive[cid] = False
             self.last_rx_ms[cid] = -1.0
             _ = self.endpoint_to_cid.pop(ep, -1)
+            if cid == self.kx_cid:
+                self.kx_pending = False
+                self.kx_established = False
+                self.kx_cid = -1
 
     def _evict_idle_channels(mut self, now_ms: Float64):
         if self.idle_timeout_ms <= 0.0:
@@ -282,10 +385,46 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
                 self.alive[i] = False
                 self.last_rx_ms[i] = -1.0
                 _ = self.endpoint_to_cid.pop(ep, -1)
+                if i == self.kx_cid:
+                    self.kx_pending = False
+                    self.kx_established = False
+                    self.kx_cid = -1
                 self.evicted.append(i)
 
-    def send_handshake_init(mut self, dst: NetEndpoint) -> Bool:
-        """Client helper: sends a stateless `CHAN_HANDSHAKE_INIT` probe to a cookie-gated server."""
+    def _record_pending_cookie(mut self, dst: NetEndpoint):
+        for i in range(len(self._pending_cookie_dsts)):
+            if self._pending_cookie_dsts[i].dst == dst:
+                self._pending_cookie_dsts[i].echoes_left = 2
+                return
+        if len(self._pending_cookie_dsts) >= _PENDING_COOKIE_MAX:
+            for i in range(1, len(self._pending_cookie_dsts)):
+                self._pending_cookie_dsts[i - 1] = self._pending_cookie_dsts[i]
+            self._pending_cookie_dsts[len(self._pending_cookie_dsts) - 1] = (
+                _PendingCookieEntry(dst, 2)
+            )
+        else:
+            self._pending_cookie_dsts.append(_PendingCookieEntry(dst, 2))
+
+    def _consume_pending_cookie(mut self, dst: NetEndpoint) -> Bool:
+        for i in range(len(self._pending_cookie_dsts)):
+            if self._pending_cookie_dsts[i].dst == dst:
+                self._pending_cookie_dsts[i].echoes_left -= 1
+                if self._pending_cookie_dsts[i].echoes_left <= 0:
+                    var last = len(self._pending_cookie_dsts) - 1
+                    self._pending_cookie_dsts[i] = self._pending_cookie_dsts[last]
+                    _ = self._pending_cookie_dsts.pop()
+                return True
+        return False
+
+    def _clear_pending_cookie(mut self, dst: NetEndpoint):
+        for i in range(len(self._pending_cookie_dsts)):
+            if self._pending_cookie_dsts[i].dst == dst:
+                var last = len(self._pending_cookie_dsts) - 1
+                self._pending_cookie_dsts[i] = self._pending_cookie_dsts[last]
+                _ = self._pending_cookie_dsts.pop()
+                return
+
+    def _send_handshake_init_raw(mut self, dst: NetEndpoint) -> Bool:
         self._hs_scratch.clear()
         var hdr = PacketWireHeader(WIRE_MAGIC_VER, CHAN_HANDSHAKE_INIT, 0, 0, 0)
         hdr.write_into(self._hs_scratch)
@@ -296,18 +435,34 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
         _ = self.transport.flush_sends()
         return ok
 
+    def send_handshake_init(mut self, dst: NetEndpoint) -> Bool:
+        """Client helper: sends a stateless `CHAN_HANDSHAKE_INIT` probe to a cookie-gated server."""
+        self._record_pending_cookie(dst)
+        return self._send_handshake_init_raw(dst)
+
     def _queue_cookie_reply(mut self, dst: NetEndpoint, now_ms: Float64):
-        var cookie = self.cookie_auth.issue_cookie(dst, now_ms)
         self._hs_scratch.clear()
         var hdr = PacketWireHeader(
             WIRE_MAGIC_VER, CHAN_HANDSHAKE_COOKIE, 0, 0, 0
         )
         hdr.write_into(self._hs_scratch)
-        for i in range(_COOKIE_BYTES):
-            self._hs_scratch.append(cookie[i])
         if self.kx_enabled:
+            var server_nonce = List[UInt8]()
+            if not fill_secure_random(server_nonce, _KX_NONCE_BYTES):
+                return
+            var cookie = self.cookie_auth.issue_cookie_with_nonce(
+                dst, now_ms, server_nonce
+            )
+            for i in range(_COOKIE_BYTES):
+                self._hs_scratch.append(cookie[i])
             for i in range(len(self.kx_public)):
                 self._hs_scratch.append(self.kx_public[i])
+            for i in range(_KX_NONCE_BYTES):
+                self._hs_scratch.append(server_nonce[i])
+        else:
+            var cookie = self.cookie_auth.issue_cookie(dst, now_ms)
+            for i in range(_COOKIE_BYTES):
+                self._hs_scratch.append(cookie[i])
         if self.transport.queue_send_raw(
             dst, Int(self._hs_scratch.unsafe_ptr()), len(self._hs_scratch)
         ):
@@ -324,6 +479,10 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
         if self.kx_pending and dst == self.kx_dst:
             for i in range(len(self.kx_public)):
                 self._hs_scratch.append(self.kx_public[i])
+            for i in range(len(self.kx_server_nonce)):
+                self._hs_scratch.append(self.kx_server_nonce[i])
+            for i in range(len(self.kx_client_nonce)):
+                self._hs_scratch.append(self.kx_client_nonce[i])
             self._hs_scratch.append(UInt8(len(self.kx_token)))
             for i in range(len(self.kx_token)):
                 self._hs_scratch.append(self.kx_token[i])
@@ -332,57 +491,182 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
         )
         _ = len(self._hs_scratch)
 
-    def _client_complete_kx(mut self, dst: NetEndpoint, server_pub: List[UInt8]) -> Bool:
+    def _client_complete_kx(
+        mut self,
+        dst: NetEndpoint,
+        server_pub: List[UInt8],
+        server_nonce: List[UInt8],
+    ) -> Bool:
+        if (
+            len(server_pub) != X25519_KEY_BYTES
+            or len(server_nonce) != _KX_NONCE_BYTES
+            or is_all_zero(server_pub)
+        ):
+            return False
+        if len(self.kx_expected_server_public) == X25519_KEY_BYTES:
+            if not constant_time_eq(server_pub, self.kx_expected_server_public):
+                return False
         if self.kx_established:
             # Re-sent cookie: keep the session (re-keying would reset nonces under the same key).
-            if len(self.kx_server_public) == len(server_pub):
-                var same = True
-                for i in range(len(server_pub)):
-                    if server_pub[i] != self.kx_server_public[i]:
-                        same = False
-                return same
-            return False
+            return constant_time_eq(
+                server_pub, self.kx_server_public
+            ) and constant_time_eq(server_nonce, self.kx_server_nonce)
         var shared = x25519(self.kx_private, server_pub)
         if is_all_zero(shared):
             return False
-        var keys = derive_session_keys(shared, self.kx_public, server_pub)
+        var session_nonce = List[UInt8](capacity=2 * _KX_NONCE_BYTES)
+        for i in range(len(self.kx_client_nonce)):
+            session_nonce.append(self.kx_client_nonce[i])
+        for i in range(len(server_nonce)):
+            session_nonce.append(server_nonce[i])
+        var keys = derive_session_keys(
+            shared, self.kx_public, server_pub, session_nonce
+        )
         var cid = self.connect(dst)
         if cid < 0:
             return False
         self.chans[cid].enable_session_encryption(keys[0], keys[1])
         self.kx_server_public = server_pub.copy()
+        self.kx_server_nonce = server_nonce.copy()
         self.kx_established = True
         self.kx_cid = cid
         self.secure_sessions += 1
         return True
 
+    def _prune_token_replay_cache(mut self, now_ms: Float64):
+        var w = 0
+        for i in range(len(self._token_replay_cache)):
+            if self._token_replay_cache[i].expire_ms > now_ms:
+                self._token_replay_cache[w] = self._token_replay_cache[i]
+                w += 1
+        while len(self._token_replay_cache) > w:
+            _ = self._token_replay_cache.pop()
+
+    def _check_token_replay(
+        mut self,
+        key_lo: UInt64,
+        key_hi: UInt64,
+        is_explicit_nonce: Bool,
+        now_ms: Float64,
+    ) -> Bool:
+        """Returns `True` if the token is fresh and cache has capacity; `False` on replay or saturation."""
+        self._prune_token_replay_cache(now_ms)
+        for i in range(len(self._token_replay_cache)):
+            var e = self._token_replay_cache[i]
+            if (
+                e.is_explicit_nonce == is_explicit_nonce
+                and e.key_lo == key_lo
+                and e.key_hi == key_hi
+            ):
+                return False
+        if len(self._token_replay_cache) >= _TOKEN_REPLAY_CACHE_MAX:
+            return False
+        return True
+
+    def _prune_kx_cookie_replay_cache(mut self, now_ms: Float64):
+        var w = 0
+        for i in range(len(self._kx_cookie_replay_cache)):
+            if self._kx_cookie_replay_cache[i].expire_ms > now_ms:
+                self._kx_cookie_replay_cache[w] = self._kx_cookie_replay_cache[i]
+                w += 1
+        while len(self._kx_cookie_replay_cache) > w:
+            _ = self._kx_cookie_replay_cache.pop()
+
+    def _check_kx_cookie_replay(
+        mut self, c0: UInt64, c1: UInt64, now_ms: Float64
+    ) -> Bool:
+        self._prune_kx_cookie_replay_cache(now_ms)
+        for i in range(len(self._kx_cookie_replay_cache)):
+            var e = self._kx_cookie_replay_cache[i]
+            if e.c0 == c0 and e.c1 == c1:
+                return False
+        if len(self._kx_cookie_replay_cache) >= _KX_COOKIE_REPLAY_MAX:
+            return False
+        return True
+
     def _server_accept_kx(mut self, v: DatagramView, now_ms: Float64) -> Int:
-        """Verified cookie echo carrying `client_pub (32) | token_len (1) | token`: checks the connect
-        token, derives per-session keys and opens the channel. Returns the cid or -1."""
+        """Cookie echo carrying `cookie (16) | client_pub (32) | server_nonce (16) |
+        client_nonce (16) | token_len (1) | token`: verifies cookie bound to `server_nonce`,
+        checks replay caches and connect token, derives per-connection keys and opens the channel."""
         if v.length < _KX_ECHO_MIN_BYTES:
             self.kx_rejected += 1
             return -1
         var pub_off = WIRE_HEADER_BYTES + _COOKIE_BYTES
+        var snonce_off = pub_off + X25519_KEY_BYTES
+        var cnonce_off = snonce_off + _KX_NONCE_BYTES
+        var tok_len_off = cnonce_off + _KX_NONCE_BYTES
         var client_pub = _copy_ptr_bytes(v.data_ptr, pub_off, X25519_KEY_BYTES)
-        var tok_len = Int(v.byte_at(pub_off + X25519_KEY_BYTES))
+        var server_nonce = _copy_ptr_bytes(
+            v.data_ptr, snonce_off, _KX_NONCE_BYTES
+        )
+        var client_nonce = _copy_ptr_bytes(
+            v.data_ptr, cnonce_off, _KX_NONCE_BYTES
+        )
+        var tok_len = Int(v.byte_at(tok_len_off))
         if v.length < _KX_ECHO_MIN_BYTES + tok_len:
             self.kx_rejected += 1
             return -1
+        if not self.cookie_auth.verify_cookie_with_nonce(
+            v.sender, v.data_ptr + WIRE_HEADER_BYTES, now_ms, server_nonce
+        ):
+            self.cookies_rejected += 1
+            return -1
+        var c0 = _read_u64_le_ptr(v.data_ptr, WIRE_HEADER_BYTES)
+        var c1 = _read_u64_le_ptr(v.data_ptr, WIRE_HEADER_BYTES + 8)
+        if not self._check_kx_cookie_replay(c0, c1, now_ms):
+            self.kx_rejected += 1
+            return -1
+
         var client_id = UInt64(0)
+        var tok_key_lo = UInt64(0)
+        var tok_key_hi = UInt64(0)
+        var tok_is_explicit = False
+        var tok_expire_ms = Float64(0.0)
         if self.require_token:
             var token = _copy_ptr_bytes(v.data_ptr, _KX_ECHO_MIN_BYTES, tok_len)
+            var bind_pub = (
+                self.kx_public.copy()
+                if self.token_bind_server_pub
+                else List[UInt8]()
+            )
             var info = verify_connect_token(
-                self.token_key, token, self.token_protocol_id, now_ms
+                self.token_key,
+                token,
+                self.token_protocol_id,
+                now_ms,
+                bind_pub,
             )
             if not info.valid:
                 self.tokens_rejected += 1
                 return -1
+            if info.nonce != UInt64(0):
+                tok_key_lo = info.nonce
+                tok_key_hi = UInt64(0)
+                tok_is_explicit = True
+            else:
+                tok_key_lo = _read_u64_le_list(token, 40)
+                tok_key_hi = _read_u64_le_list(token, 48)
+                tok_is_explicit = False
+            tok_expire_ms = Float64(info.expire_ms)
+            if not self._check_token_replay(
+                tok_key_lo, tok_key_hi, tok_is_explicit, now_ms
+            ):
+                self.tokens_rejected += 1
+                return -1
             client_id = info.client_id
+
         var shared = x25519(self.kx_private, client_pub)
         if is_all_zero(shared):
             self.kx_rejected += 1
             return -1
-        var keys = derive_session_keys(shared, client_pub, self.kx_public)
+        var session_nonce = List[UInt8](capacity=2 * _KX_NONCE_BYTES)
+        for i in range(_KX_NONCE_BYTES):
+            session_nonce.append(client_nonce[i])
+        for i in range(_KX_NONCE_BYTES):
+            session_nonce.append(server_nonce[i])
+        var keys = derive_session_keys(
+            shared, client_pub, self.kx_public, session_nonce
+        )
         var cid = self.connect(v.sender)
         if cid < 0 and self.idle_timeout_ms > 0.0:
             self._evict_idle_channels(now_ms)
@@ -392,6 +676,17 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
         self.chans[cid].enable_session_encryption(keys[1], keys[0])
         self.peer_client_ids[cid] = client_id
         self.secure_sessions += 1
+        self._kx_cookie_replay_cache.append(
+            _KxCookieReplayEntry(
+                c0, c1, now_ms + 2.0 * self.cookie_auth.bucket_ms
+            )
+        )
+        if self.require_token:
+            self._token_replay_cache.append(
+                _TokenReplayEntry(
+                    tok_key_lo, tok_key_hi, tok_is_explicit, tok_expire_ms
+                )
+            )
         return cid
 
     def poll(mut self, now_ms: Float64):
@@ -410,29 +705,40 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
                     continue
                 var kind = v.byte_at(1) & 0x0F
 
-                # Client side: automatically echo stateless server handshake cookies
+                # Client side: echo server handshake cookies ONLY when a handshake to `v.sender` is pending
                 if kind == CHAN_HANDSHAKE_COOKIE:
                     if self.kx_pending and v.sender == self.kx_dst:
-                        if v.length < WIRE_HEADER_BYTES + _COOKIE_BYTES + X25519_KEY_BYTES:
+                        if v.length < _KX_COOKIE_MSG_BYTES:
                             self.kx_rejected += 1
                             continue
+                        var srv_pub = _copy_ptr_bytes(
+                            v.data_ptr,
+                            WIRE_HEADER_BYTES + _COOKIE_BYTES,
+                            X25519_KEY_BYTES,
+                        )
+                        var srv_nonce = _copy_ptr_bytes(
+                            v.data_ptr,
+                            WIRE_HEADER_BYTES + _COOKIE_BYTES + X25519_KEY_BYTES,
+                            _KX_NONCE_BYTES,
+                        )
                         if not self._client_complete_kx(
-                            v.sender,
-                            _copy_ptr_bytes(
-                                v.data_ptr,
-                                WIRE_HEADER_BYTES + _COOKIE_BYTES,
-                                X25519_KEY_BYTES,
-                            ),
+                            v.sender, srv_pub, srv_nonce
                         ):
                             self.kx_rejected += 1
                             continue
                         self._queue_cookie_echo(
                             v.sender, v.data_ptr + WIRE_HEADER_BYTES
                         )
-                    elif v.length >= WIRE_HEADER_BYTES + _COOKIE_BYTES:
+                    elif (
+                        not self.kx_pending
+                        and v.length >= WIRE_HEADER_BYTES + _COOKIE_BYTES
+                        and self._consume_pending_cookie(v.sender)
+                    ):
                         self._queue_cookie_echo(
                             v.sender, v.data_ptr + WIRE_HEADER_BYTES
                         )
+                    else:
+                        self.datagrams_ignored += 1
                     continue
 
                 var cid = self.find(v.sender)
@@ -442,6 +748,15 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
                         continue
                     if self.require_cookie:
                         if kind == CHAN_HANDSHAKE_ECHO:
+                            if self.kx_enabled:
+                                var kx_res = self._server_accept_kx(v, now_ms)
+                                if kx_res >= 0:
+                                    self.accepted.append(kx_res)
+                                    self.last_rx_ms[kx_res] = now_ms
+                                    self.datagrams_routed += 1
+                                else:
+                                    self.datagrams_ignored += 1
+                                continue
                             if (
                                 v.length < WIRE_HEADER_BYTES + _COOKIE_BYTES
                                 or not self.cookie_auth.verify_cookie(
@@ -452,15 +767,6 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
                             ):
                                 self.cookies_rejected += 1
                                 self.datagrams_ignored += 1
-                                continue
-                            if self.kx_enabled:
-                                var kx_res = self._server_accept_kx(v, now_ms)
-                                if kx_res >= 0:
-                                    self.accepted.append(kx_res)
-                                    self.last_rx_ms[kx_res] = now_ms
-                                    self.datagrams_routed += 1
-                                else:
-                                    self.datagrams_ignored += 1
                                 continue
                         else:
                             # Stateless cookie challenge: zero channel slots allocated!
@@ -486,7 +792,15 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
                 ):
                     self.datagrams_routed += 1
                     continue
-                _ = self.chans[cid].ingest_datagram(v, now_ms)
+                if self.chans[cid].ingest_datagram(v, now_ms):
+                    self._clear_pending_cookie(v.sender)
+                    if (
+                        self.kx_pending
+                        and self.kx_established
+                        and cid == self.kx_cid
+                        and v.sender == self.kx_dst
+                    ):
+                        self.kx_pending = False
                 self.datagrams_routed += 1
 
         for i in range(self.count):

@@ -13,233 +13,25 @@ Implements:
 """
 from std.collections import List
 from std.ffi import external_call
-from std.time import monotonic
-from flint.core.detsort import mix64
-from flint.net.crypto import AeadKey
+from flint.net.crypto import (
+    AeadKey,
+    SHA256_BYTES,
+    Sha256,
+    constant_time_eq,
+    hmac_sha256,
+    sha256,
+)
+from flint.platform.os import EINTR, last_errno
 
 comptime X25519_KEY_BYTES: Int = 32
-comptime SHA256_BYTES: Int = 32
 comptime CONNECT_TOKEN_BYTES: Int = 72  # 8 magic+protocol, 8 client_id, 8 expire, 8 user, 8 nonce, 32 mac
 comptime _CONNECT_TOKEN_BODY: Int = 40
 comptime _TOKEN_MAGIC: UInt64 = 0x31544B4354534C46  # "FLSTCKT1"
 
 
 # ---------------------------------------------------------------------------
-# SHA-256
+# HKDF-SHA256 (RFC 5869)
 # ---------------------------------------------------------------------------
-
-def _sha256_k() -> Array[UInt32, 64]:
-    var k = Array[UInt32, 64](fill=UInt32(0))
-    k[0] = 0x428A2F98
-    k[1] = 0x71374491
-    k[2] = 0xB5C0FBCF
-    k[3] = 0xE9B5DBA5
-    k[4] = 0x3956C25B
-    k[5] = 0x59F111F1
-    k[6] = 0x923F82A4
-    k[7] = 0xAB1C5ED5
-    k[8] = 0xD807AA98
-    k[9] = 0x12835B01
-    k[10] = 0x243185BE
-    k[11] = 0x550C7DC3
-    k[12] = 0x72BE5D74
-    k[13] = 0x80DEB1FE
-    k[14] = 0x9BDC06A7
-    k[15] = 0xC19BF174
-    k[16] = 0xE49B69C1
-    k[17] = 0xEFBE4786
-    k[18] = 0x0FC19DC6
-    k[19] = 0x240CA1CC
-    k[20] = 0x2DE92C6F
-    k[21] = 0x4A7484AA
-    k[22] = 0x5CB0A9DC
-    k[23] = 0x76F988DA
-    k[24] = 0x983E5152
-    k[25] = 0xA831C66D
-    k[26] = 0xB00327C8
-    k[27] = 0xBF597FC7
-    k[28] = 0xC6E00BF3
-    k[29] = 0xD5A79147
-    k[30] = 0x06CA6351
-    k[31] = 0x14292967
-    k[32] = 0x27B70A85
-    k[33] = 0x2E1B2138
-    k[34] = 0x4D2C6DFC
-    k[35] = 0x53380D13
-    k[36] = 0x650A7354
-    k[37] = 0x766A0ABB
-    k[38] = 0x81C2C92E
-    k[39] = 0x92722C85
-    k[40] = 0xA2BFE8A1
-    k[41] = 0xA81A664B
-    k[42] = 0xC24B8B70
-    k[43] = 0xC76C51A3
-    k[44] = 0xD192E819
-    k[45] = 0xD6990624
-    k[46] = 0xF40E3585
-    k[47] = 0x106AA070
-    k[48] = 0x19A4C116
-    k[49] = 0x1E376C08
-    k[50] = 0x2748774C
-    k[51] = 0x34B0BCB5
-    k[52] = 0x391C0CB3
-    k[53] = 0x4ED8AA4A
-    k[54] = 0x5B9CCA4F
-    k[55] = 0x682E6FF3
-    k[56] = 0x748F82EE
-    k[57] = 0x78A5636F
-    k[58] = 0x84C87814
-    k[59] = 0x8CC70208
-    k[60] = 0x90BEFFFA
-    k[61] = 0xA4506CEB
-    k[62] = 0xBEF9A3F7
-    k[63] = 0xC67178F2
-    return k^
-
-
-@always_inline
-def _rotr32(x: UInt32, n: UInt32) -> UInt32:
-    return (x >> n) | (x << (UInt32(32) - n))
-
-
-struct Sha256(Copyable, Movable):
-    """Streaming FIPS 180-4 SHA-256."""
-    var h: Array[UInt32, 8]
-    var k: Array[UInt32, 64]
-    var buf: Array[UInt8, 64]
-    var buf_len: Int
-    var total_len: UInt64
-
-    def __init__(out self):
-        self.h = Array[UInt32, 8](fill=UInt32(0))
-        self.h[0] = 0x6A09E667
-        self.h[1] = 0xBB67AE85
-        self.h[2] = 0x3C6EF372
-        self.h[3] = 0xA54FF53A
-        self.h[4] = 0x510E527F
-        self.h[5] = 0x9B05688C
-        self.h[6] = 0x1F83D9AB
-        self.h[7] = 0x5BE0CD19
-        self.k = _sha256_k()
-        self.buf = Array[UInt8, 64](fill=UInt8(0))
-        self.buf_len = 0
-        self.total_len = 0
-
-    def _compress(mut self):
-        var w = Array[UInt32, 64](fill=UInt32(0))
-        for i in range(16):
-            w[i] = (
-                (UInt32(self.buf[i * 4]) << 24)
-                | (UInt32(self.buf[i * 4 + 1]) << 16)
-                | (UInt32(self.buf[i * 4 + 2]) << 8)
-                | UInt32(self.buf[i * 4 + 3])
-            )
-        for i in range(16, 64):
-            var w15 = w[i - 15]
-            var w2 = w[i - 2]
-            var s0 = _rotr32(w15, 7) ^ _rotr32(w15, 18) ^ (w15 >> 3)
-            var s1 = _rotr32(w2, 17) ^ _rotr32(w2, 19) ^ (w2 >> 10)
-            w[i] = w[i - 16] + s0 + w[i - 7] + s1
-        var a = self.h[0]
-        var b = self.h[1]
-        var c = self.h[2]
-        var d = self.h[3]
-        var e = self.h[4]
-        var f = self.h[5]
-        var g = self.h[6]
-        var hh = self.h[7]
-        for i in range(64):
-            var s1 = _rotr32(e, 6) ^ _rotr32(e, 11) ^ _rotr32(e, 25)
-            var ch = (e & f) ^ ((~e) & g)
-            var t1 = hh + s1 + ch + self.k[i] + w[i]
-            var s0 = _rotr32(a, 2) ^ _rotr32(a, 13) ^ _rotr32(a, 22)
-            var maj = (a & b) ^ (a & c) ^ (b & c)
-            var t2 = s0 + maj
-            hh = g
-            g = f
-            f = e
-            e = d + t1
-            d = c
-            c = b
-            b = a
-            a = t1 + t2
-        self.h[0] += a
-        self.h[1] += b
-        self.h[2] += c
-        self.h[3] += d
-        self.h[4] += e
-        self.h[5] += f
-        self.h[6] += g
-        self.h[7] += hh
-
-    @always_inline
-    def update_byte(mut self, v: UInt8):
-        self.buf[self.buf_len] = v
-        self.buf_len += 1
-        self.total_len += 1
-        if self.buf_len == 64:
-            self._compress()
-            self.buf_len = 0
-
-    def update(mut self, data: List[UInt8]):
-        for i in range(len(data)):
-            self.update_byte(data[i])
-
-    def finish(mut self) -> List[UInt8]:
-        var bit_len = self.total_len * 8
-        self.buf[self.buf_len] = 0x80
-        self.buf_len += 1
-        if self.buf_len > 56:
-            while self.buf_len < 64:
-                self.buf[self.buf_len] = 0
-                self.buf_len += 1
-            self._compress()
-            self.buf_len = 0
-        while self.buf_len < 56:
-            self.buf[self.buf_len] = 0
-            self.buf_len += 1
-        for i in range(8):
-            self.buf[56 + i] = UInt8((bit_len >> UInt64(56 - 8 * i)) & 0xFF)
-        self._compress()
-        self.buf_len = 0
-        var out = List[UInt8](capacity=32)
-        for i in range(8):
-            var v = self.h[i]
-            out.append(UInt8((v >> 24) & 0xFF))
-            out.append(UInt8((v >> 16) & 0xFF))
-            out.append(UInt8((v >> 8) & 0xFF))
-            out.append(UInt8(v & 0xFF))
-        return out^
-
-
-def sha256(data: List[UInt8]) -> List[UInt8]:
-    """One-shot SHA-256 digest (32 bytes)."""
-    var s = Sha256()
-    s.update(data)
-    return s.finish()
-
-
-def hmac_sha256(key: List[UInt8], msg: List[UInt8]) -> List[UInt8]:
-    """RFC 2104 HMAC-SHA256 (32-byte tag)."""
-    var k0 = List[UInt8](length=64, fill=UInt8(0))
-    if len(key) > 64:
-        var hk = sha256(key)
-        for i in range(32):
-            k0[i] = hk[i]
-    else:
-        for i in range(len(key)):
-            k0[i] = key[i]
-    var inner = Sha256()
-    for i in range(64):
-        inner.update_byte(k0[i] ^ 0x36)
-    inner.update(msg)
-    var ih = inner.finish()
-    var outer = Sha256()
-    for i in range(64):
-        outer.update_byte(k0[i] ^ 0x5C)
-    outer.update(ih)
-    return outer.finish()
-
 
 def hkdf_extract(salt: List[UInt8], ikm: List[UInt8]) -> List[UInt8]:
     """RFC 5869 HKDF-Extract (empty salt == 32 zero bytes)."""
@@ -275,16 +67,6 @@ def hkdf_sha256(
 ) -> List[UInt8]:
     """RFC 5869 HKDF-SHA256 (extract + expand)."""
     return hkdf_expand(hkdf_extract(salt, ikm), info, length)
-
-
-def constant_time_eq(a: List[UInt8], b: List[UInt8]) -> Bool:
-    """Length-checked constant-time byte comparison."""
-    if len(a) != len(b):
-        return False
-    var diff = UInt8(0)
-    for i in range(len(a)):
-        diff |= a[i] ^ b[i]
-    return diff == 0
 
 
 # ---------------------------------------------------------------------------
@@ -454,24 +236,43 @@ def is_all_zero(data: List[UInt8]) -> Bool:
     return acc == 0
 
 
-def secure_random_bytes(count: Int) -> List[UInt8]:
-    """`count` bytes from the kernel CSPRNG (`getrandom(2)`); falls back to a monotonic-clock
-    mix only if the syscall is unavailable."""
-    var out = List[UInt8](length=max(0, count), fill=UInt8(0))
-    if count <= 0:
-        return out^
-    var got = external_call["getrandom", Int](Int(out.unsafe_ptr()), count, Int32(0))
-    if got != count:
-        var s = UInt64(monotonic())
+def fill_secure_random(mut out: List[UInt8], count: Int) -> Bool:
+    """Fills `out` with `count` bytes from the kernel CSPRNG (`getrandom(2)`), looping on
+    `EINTR` and short reads. Fails closed: zeroes `out` and returns `False` on any error."""
+    out.clear()
+    if count == 0:
+        return True
+    if count < 0:
+        return False
+    out.resize(count, UInt8(0))
+    var base = Int(out.unsafe_ptr())
+    var off = 0
+    while off < count:
+        var got = external_call["getrandom", Int](base + off, count - off, UInt32(0))
+        if got > 0:
+            off += got
+            continue
+        if got < 0 and last_errno() == EINTR:
+            continue
         for i in range(count):
-            s = mix64(s + UInt64(i) * 0x9E3779B97F4A7C15)
-            out[i] = UInt8(s & 0xFF)
+            out[i] = 0
+        out.clear()
+        return False
     _ = len(out)
+    return True
+
+
+def secure_random_bytes(count: Int) raises -> List[UInt8]:
+    """`count` bytes from the kernel CSPRNG (`getrandom(2)`). Loops on `EINTR` and short reads;
+    fails closed by raising an error rather than falling back to weak entropy."""
+    var out = List[UInt8]()
+    if not fill_secure_random(out, count):
+        raise Error("secure_random_bytes: getrandom(2) failed")
     return out^
 
 
-def x25519_generate_private() -> List[UInt8]:
-    """Fresh random 32-byte X25519 private key (clamped by `x25519`)."""
+def x25519_generate_private() raises -> List[UInt8]:
+    """Fresh random 32-byte X25519 private key (clamped by `x25519`). Fails closed on CSPRNG error."""
     return secure_random_bytes(32)
 
 
@@ -486,13 +287,18 @@ def derive_session_keys(
     shared_secret: List[UInt8],
     client_public: List[UInt8],
     server_public: List[UInt8],
+    session_nonce: List[UInt8] = List[UInt8](),
 ) -> Tuple[AeadKey, AeadKey]:
-    """HKDF-SHA256(salt = client_pub || server_pub, ikm = shared) -> (client->server, server->client)."""
-    var salt = List[UInt8](capacity=64)
+    """HKDF-SHA256(salt = client_pub || server_pub || session_nonce, ikm = shared) -> (c2s, s2c)."""
+    var salt = List[UInt8](
+        capacity=len(client_public) + len(server_public) + len(session_nonce)
+    )
     for i in range(len(client_public)):
         salt.append(client_public[i])
     for i in range(len(server_public)):
         salt.append(server_public[i])
+    for i in range(len(session_nonce)):
+        salt.append(session_nonce[i])
     var info_s = String("flint.net.v5 session keys")
     var info = List[UInt8](capacity=info_s.byte_length())
     for i in range(info_s.byte_length()):
@@ -527,6 +333,7 @@ struct ConnectTokenInfo(Copyable, ImplicitlyCopyable, Movable):
     var client_id: UInt64
     var expire_ms: UInt64
     var user_data: UInt64
+    var nonce: UInt64
 
 
 def issue_connect_token(
@@ -536,15 +343,19 @@ def issue_connect_token(
     expire_ms: UInt64,
     user_data: UInt64 = 0,
     nonce: UInt64 = 0,
+    server_public: List[UInt8] = List[UInt8](),
 ) -> List[UInt8]:
-    """Backend side: a `CONNECT_TOKEN_BYTES` token = body || HMAC-SHA256(token_key, body)."""
+    """Backend side: a `CONNECT_TOKEN_BYTES` token = body || HMAC-SHA256(token_key, body [|| server_pub])."""
     var body = List[UInt8](capacity=CONNECT_TOKEN_BYTES)
     _put_u64_le(body, (_TOKEN_MAGIC & 0xFFFFFFFF) | (UInt64(protocol_id) << 32))
     _put_u64_le(body, client_id)
     _put_u64_le(body, expire_ms)
     _put_u64_le(body, user_data)
     _put_u64_le(body, nonce)
-    var mac = hmac_sha256(token_key, body)
+    var mac_input = body.copy()
+    for i in range(len(server_public)):
+        mac_input.append(server_public[i])
+    var mac = hmac_sha256(token_key, mac_input)
     for i in range(len(mac)):
         body.append(mac[i])
     return body^
@@ -555,17 +366,21 @@ def verify_connect_token(
     token: List[UInt8],
     protocol_id: UInt32,
     now_ms: Float64,
+    server_public: List[UInt8] = List[UInt8](),
 ) -> ConnectTokenInfo:
-    """Server side: checks length, MAC (constant time), protocol id and expiry (`now_ms < expire_ms`)."""
-    var bad = ConnectTokenInfo(False, 0, 0, 0, 0)
+    """Server side: checks length, MAC (constant time, optionally bound to `server_public`),
+    protocol id and expiry (`now_ms < expire_ms`)."""
+    var bad = ConnectTokenInfo(False, 0, 0, 0, 0, 0)
     if len(token) != CONNECT_TOKEN_BYTES:
         return bad
-    var body = List[UInt8](capacity=_CONNECT_TOKEN_BODY)
+    var body = List[UInt8](capacity=_CONNECT_TOKEN_BODY + len(server_public))
     var mac = List[UInt8](capacity=32)
     for i in range(_CONNECT_TOKEN_BODY):
         body.append(token[i])
     for i in range(_CONNECT_TOKEN_BODY, CONNECT_TOKEN_BYTES):
         mac.append(token[i])
+    for i in range(len(server_public)):
+        body.append(server_public[i])
     if not constant_time_eq(hmac_sha256(token_key, body), mac):
         return bad
     var w0 = _get_u64_le(body, 0)
@@ -577,4 +392,11 @@ def verify_connect_token(
     var expire = _get_u64_le(body, 16)
     if not (now_ms >= 0.0) or now_ms >= Float64(expire):
         return bad
-    return ConnectTokenInfo(True, proto, _get_u64_le(body, 8), expire, _get_u64_le(body, 24))
+    return ConnectTokenInfo(
+        True,
+        proto,
+        _get_u64_le(body, 8),
+        expire,
+        _get_u64_le(body, 24),
+        _get_u64_le(body, 32),
+    )
