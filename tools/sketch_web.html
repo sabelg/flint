@@ -101,6 +101,46 @@
       .flint-group-controls legend { padding: .2rem .4rem; background: #171b21; }
       .flint-group-controls label { display: flex; justify-content: space-between; align-items: center; gap: .8rem; min-height: 2.5rem; }
       .flint-group-controls input { max-width: 30vw; }
+      .flint-tweak-panel {
+        position: absolute; top: 1rem; right: 1rem; width: min(296px, 84vw);
+        max-height: 72vh; overflow: auto; z-index: 20;
+        border: 1px solid #3c4a4e; border-radius: 10px;
+        background: rgba(15, 21, 25, 0.9); backdrop-filter: blur(8px);
+        color: #ecefed; font: 12.5px/1.35 "DM Sans", system-ui, sans-serif;
+        box-shadow: 0 10px 28px rgba(0, 0, 0, 0.38);
+      }
+      .flint-tweak-header {
+        display: flex; align-items: center; justify-content: space-between; gap: 6px;
+        padding: 8px 10px; border-bottom: 1px solid #2b363a; font-weight: 600;
+      }
+      .flint-tweak-header button {
+        padding: 3px 8px; border-radius: 6px; font-size: 11px;
+        background: #1e2a2f; border: 1px solid #445358;
+      }
+      .flint-tweak-body { padding: 6px 10px 10px; display: flex; flex-direction: column; gap: 6px; }
+      .flint-tweak-panel.collapsed .flint-tweak-body { display: none; }
+      .flint-tweak-group { border: 1px solid #263136; border-radius: 7px; padding: 4px 8px 6px; }
+      .flint-tweak-group summary {
+        cursor: pointer; font-weight: 600; text-transform: capitalize;
+        color: #b7c7c2; padding: 2px 0; user-select: none;
+      }
+      .flint-tweak-row {
+        display: flex; flex-direction: column; gap: 3px; margin-top: 6px;
+      }
+      .flint-tweak-row-inline {
+        display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      }
+      .flint-tweak-val { color: #ff9c4a; font-variant-numeric: tabular-nums; font-size: 11.5px; }
+      .flint-tweak-row input[type="range"] { width: 100%; accent-color: #ff7a1a; }
+      .flint-tweak-row select {
+        background: #1b2529; color: #ecefed; border: 1px solid #445358;
+        border-radius: 5px; padding: 3px 6px; font: inherit;
+      }
+      .flint-tweak-vec3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; }
+      .flint-tweak-vec3 input {
+        width: 100%; background: #1b2529; color: #ecefed;
+        border: 1px solid #3c4a4e; border-radius: 4px; padding: 2px 4px; font: inherit;
+      }
     </style>
   </head>
   <body>
@@ -117,6 +157,8 @@
       </nav>
     </footer>
     <!-- FLINT_PRESENTATION -->
+    <script id="flint-meta" type="application/json">@FLINT_META@</script>
+    <script id="flint-tweaks" type="application/json">@FLINT_TWEAKS@</script>
     <script id="take" type="application/octet-stream" data-codec="deflate">
       @FLINT_SCENE@
     </script>
@@ -124,6 +166,34 @@
     <script>
       "use strict";
       async function openTake() {
+        const RT = window.FlintWebRuntime || globalThis;
+        const {
+          createFlintScene,
+          makeFlintGeometry,
+          createFlintLights,
+          createFlintCamera,
+          createFlintPicker,
+          createFlintTextures,
+          createFlintModels,
+          createFlintShadows,
+          createFlintClips,
+          loadFlintRuntime,
+          createFlintRayQueries,
+          attachFlintViewer,
+          createFlintDrawPlanner,
+          flintSceneryDetail,
+          flintAdaptiveResolution,
+          flintClipPlanes,
+        } = RT;
+        function parseEmbeddedJson(id, fallback) {
+          const el = document.querySelector("#" + id);
+          if (!el) return fallback;
+          const raw = el.textContent.trim();
+          if (!raw || raw.startsWith("@FLINT_")) return fallback;
+          try { return JSON.parse(raw); } catch { return fallback; }
+        }
+        const flintMeta = parseEmbeddedJson("flint-meta", { version: 1, handedness: "right", lookdev: {}, downgrades: [] });
+        const flintTweaksPayload = parseEmbeddedJson("flint-tweaks", { version: 1, controls: [] });
         const take = document.querySelector("#take");
         let bytes = Uint8Array.from(atob(take.textContent), (c) =>
           c.charCodeAt(0),
@@ -202,6 +272,8 @@
     uniform vec2 environment, uvScale, coat;
     uniform vec4 surface;
     uniform vec4 aerialFog;
+    uniform vec4 lookdevToon, lookdevGlass, lookdevWater, lookdevWaterTint, lookdevBloom;
+    uniform vec3 lookdevFogColor;
     uniform sampler2D albedoMap, normalMap, ormMap, emissionMap, occlusionMap;
     uniform float occlusionStrength;
     uniform highp sampler2D sunDepth;
@@ -332,6 +404,20 @@
       if (occlusionStrength>=0.) orm.r=occlusionStrength==0. ? 1. : mix(1.,texture(occlusionMap,occlusionUV).r,occlusionStrength);
       else if (((uvMask & 4)!=0) != ((uvMask & 16)!=0)) orm.r=texture(ormMap,occlusionUV).r;
       float rough=clamp(surface.x*orm.g,.07,1.), metal=clamp(surface.y*orm.b,0.,1.);
+      bool isWater=lookdevWater.x>.5;
+      float waterFoam=0.;
+      if (isWater) {
+        float ws=max(.15,lookdevWater.y), wt=lookdevWater.w;
+        float w1=sin(P.x*ws*2.1+wt*1.9)*cos(P.z*ws*1.7-wt*1.4);
+        float w2=cos((P.x-P.z)*ws*3.3+wt*2.6);
+        vec2 slope=vec2(cos(P.x*ws*2.1+wt*1.9)*ws*.08-sin((P.x-P.z)*ws*3.3+wt*2.6)*ws*.05,
+                        -sin(P.z*ws*1.7-wt*1.4)*ws*.07+sin((P.x-P.z)*ws*3.3+wt*2.6)*ws*.05);
+        n=normalize(vec3(slope.x,1.,slope.y));
+        coatNormal=n;
+        rough=.09; metal=0.;
+        waterFoam=lookdevWater.z*smoothstep(.55,.95,.5+.5*(w1*.6+w2*.4));
+        base=exp(-max(vec3(.02),lookdevWaterTint.rgb)*1.6);
+      }
       vec3 sunDir=normalize(sun);
       float visibility=shadowVisibility(sunDepth,shadowMatrix,shadowStrength,n,sunDir);
       vec3 highlight, coatHighlight;
@@ -357,6 +443,23 @@
       vec3 specular=mix(f0,vec3(1.),pow(1.-clamp(dot(n,v),0.,1.),5.)*pow(1.-rough,4.));
       lit+=radiance*specular*(1.-.63*rough)*orm.r;
       ` : ""}
+      }
+      if (isWater) {
+        float nvW=clamp(dot(n,v),0.,1.);
+        float fresW=.02+.98*pow(1.-nvW,5.);
+        vec3 skyRefl=mix(vec3(.12,.22,.34),vec3(.58,.74,.92),clamp(reflect(-v,n).y*.6+.4,0.,1.));
+        lit=mix(lit*.55+base*.25,skyRefl*max(.35,environment.x)+highlight*1.8,fresW);
+        lit=mix(lit,vec3(.92,.96,.99),waterFoam*.55);
+        alpha=clamp(.52+fresW*.44+waterFoam*.3,0.,1.);
+      }
+      if (lookdevToon.x>0. && !isWater) {
+        float bands=max(2.,lookdevToon.y);
+        float lumaT=dot(lit,vec3(.2126,.7152,.0722));
+        float q=floor(clamp(lumaT,0.,2.)*bands+.35)/bands;
+        vec3 quantized=lit*(max(.14,q)/max(1e-4,lumaT));
+        vec3 coolShadow=mix(vec3(.78,.84,1.02),vec3(1.),smoothstep(.08,.45,lumaT));
+        float rim=pow(1.-clamp(dot(n,v),0.,1.),3.)*lookdevToon.z;
+        lit=mix(lit,quantized*coolShadow+base*rim*max(.3,environment.x),clamp(lookdevToon.x,0.,1.));
       }
       // A dielectric varnish over the textured base. Its smooth interface
       // reflects the light strips separately from the base paint flakes.
@@ -390,17 +493,40 @@
         reflection=reflection*(1.-amount*fresnel)+amount*top;
         lit=lit*(1.-amount*fresnel)+amount*top;
       }
-      vec3 hdr=(lit+emission*pattern*linearColor(texture(emissionMap,(uvMask & 8)!=0 ? uv1 : uv).rgb))*environment.y;
+      float expScale=lookdevBloom.w>0.?lookdevBloom.w:1.;
+      vec3 hdr=(lit+emission*pattern*linearColor(texture(emissionMap,(uvMask & 8)!=0 ? uv1 : uv).rgb))*environment.y*expScale;
+      if (lookdevBloom.x>0.) {
+        vec3 excess=max(hdr-vec3(max(.1,lookdevBloom.y)),vec3(0.));
+        hdr+=excess*lookdevBloom.x*.38;
+      }
       vec3 displayed=displayAgX(hdr);
-      if (blend && probeMaxLod>=0.) {
+      if (lookdevBloom.x>0.) {
+        float hiLuma=max(0.,dot(hdr,vec3(.2126,.7152,.0722))-max(.1,lookdevBloom.y));
+        float halo=1.-exp(-hiLuma*lookdevBloom.x*.35);
+        displayed=min(vec3(1.),displayed+displayed*halo*.22);
+      }
+      if (blend && !isWater && lookdevGlass.x>0.) {
+        float ior=max(1.01,lookdevGlass.y);
+        float r0=(ior-1.)/(ior+1.); r0=r0*r0;
+        float glassF=r0+(1.-r0)*pow(1.-clamp(dot(n,v),0.,1.),5.);
+        vec3 body=displayAgX(max(vec3(0.),hdr-reflection*environment.y*expScale));
+        float effAlpha=clamp(max(alpha,glassF*.85*lookdevGlass.x),0.,1.);
+        displayed=effAlpha*body+(displayed-body)*min(1.,max(alpha,glassF)/.2);
+        alpha=effAlpha;
+      } else if (blend && !isWater && probeMaxLod>=0.) {
         // Thin glazing retains its surface reflection as its body transmits
         // light. Match native's alpha floor, keeping fully clear texels invisible.
-        vec3 body=displayAgX(max(vec3(0.),hdr-reflection*environment.y));
+        vec3 body=displayAgX(max(vec3(0.),hdr-reflection*environment.y*expScale));
         displayed=alpha*body+(displayed-body)*min(1.,alpha/.2);
-      } else if (blend) displayed*=alpha;
+      } else if (blend && !isWater) displayed*=alpha;
+      else if (isWater) displayed*=alpha;
       ${presentation?.atmosphere ? `
       float air=1.-exp(-aerialFog.w*length(eye-P));
       displayed=mix(displayed,aerialFog.rgb*(blend?alpha:1.),air);` : ""}
+      if (lookdevBloom.z>0.) {
+        float ldAir=1.-exp(-lookdevBloom.z*length(eye-P));
+        displayed=mix(displayed,lookdevFogColor*(blend?alpha:1.),ldAir);
+      }
 
       pixel=vec4(displayed,blend?alpha:1.);
     }`;
@@ -417,6 +543,12 @@
             [
               "model",
               "aerialFog",
+              "lookdevToon",
+              "lookdevGlass",
+              "lookdevWater",
+              "lookdevWaterTint",
+              "lookdevBloom",
+              "lookdevFogColor",
               "instanced",
               "eye",
               "forward",
@@ -723,7 +855,111 @@
         const paint = createFlintTextures(gl, textures, capturedImages, frames[0].draws, liveGeometry);
         let modelsChanged = false;
         const models = createFlintModels(importedGeometry, paint, scene, () => { modelsChanged = true; });
-        const shadows = moduleSource ? createFlintShadows(gl, shader) : null;
+        const shadows = createFlintShadows(gl, shader);
+        function computeMeshBounds(mesh) {
+          if (mesh.localBounds) return mesh.localBounds;
+          const pos = mesh.source?.positions;
+          if (!pos || pos.length < 3) return (mesh.localBounds = [-0.5, -0.5, -0.5, 0.5, 0.5, 0.5]);
+          let minX = Infinity, minY = Infinity, minZ = Infinity;
+          let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+          for (let i = 0; i < pos.length; i += 3) {
+            const x = pos[i], y = pos[i + 1], z = pos[i + 2];
+            if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) continue;
+            if (x < minX) minX = x; if (x > maxX) maxX = x;
+            if (y < minY) minY = y; if (y > maxY) maxY = y;
+            if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+          }
+          if (!Number.isFinite(minX)) return (mesh.localBounds = [-0.5, -0.5, -0.5, 0.5, 0.5, 0.5]);
+          return (mesh.localBounds = [minX, minY, minZ, maxX, maxY, maxZ]);
+        }
+        function fitDefaultSunShadow(draws) {
+          if (presentation?.shadows === false) return;
+          let minX = Infinity, minY = Infinity, minZ = Infinity;
+          let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+          let any = false;
+          for (const draw of draws) {
+            if (draw.blend || draw.castsShadow === false) continue;
+            const mesh = geometry[draw.id];
+            if (!mesh) continue;
+            const b = computeMeshBounds(mesh), m = draw.matrix;
+            for (let c = 0; c < 8; c++) {
+              const lx = c & 1 ? b[3] : b[0];
+              const ly = c & 2 ? b[4] : b[1];
+              const lz = c & 4 ? b[5] : b[2];
+              const wx = m[0] * lx + m[4] * ly + m[8] * lz + m[12];
+              const wy = m[1] * lx + m[5] * ly + m[9] * lz + m[13];
+              const wz = m[2] * lx + m[6] * ly + m[10] * lz + m[14];
+              if (!Number.isFinite(wx) || !Number.isFinite(wy) || !Number.isFinite(wz)) continue;
+              if (wx < minX) minX = wx; if (wx > maxX) maxX = wx;
+              if (wy < minY) minY = wy; if (wy > maxY) maxY = wy;
+              if (wz < minZ) minZ = wz; if (wz > maxZ) maxZ = wz;
+              any = true;
+            }
+          }
+          if (!any) return;
+          const cx = 0.5 * (minX + maxX), cy = 0.5 * (minY + maxY), cz = 0.5 * (minZ + maxZ);
+          const halfExtent = Math.max(0.5, 0.55 * Math.hypot(maxX - minX, maxY - minY, maxZ - minZ));
+          const strength = Number.isFinite(presentation?.shadowStrength) ? presentation.shadowStrength : 0.85;
+          shadows.imports.flint_set_sun_shadow(cx, cy, cz, halfExtent, strength);
+        }
+        fitDefaultSunShadow(frames[0].draws);
+        const lookdevState = {
+          toonStrength: flintMeta.lookdev?.toon?.enabled ? 1 : 0,
+          toonBands: flintMeta.lookdev?.toon?.bands ?? 3,
+          toonRim: flintMeta.lookdev?.toon?.rim_strength ?? 0.35,
+          glassEnabled: flintMeta.lookdev?.glass?.enabled ? 1 : 0,
+          glassIor: flintMeta.lookdev?.glass?.ior ?? 1.5,
+          bloomIntensity: flintMeta.lookdev?.bloom?.enabled ? (flintMeta.lookdev.bloom.intensity ?? 0.18) : 0,
+          bloomThreshold: flintMeta.lookdev?.bloom?.threshold ?? 1.0,
+          fogDensity: flintMeta.lookdev?.fog?.enabled ? (flintMeta.lookdev.fog.density ?? 0.01) : 0,
+          fogColor: flintMeta.lookdev?.fog?.color ?? [0.14, 0.19, 0.28],
+          exposureScale: 1,
+          sunScale: 1,
+          waterEnabled: Boolean(flintMeta.lookdev?.water?.enabled),
+          waterLevelY: flintMeta.lookdev?.water?.level_y ?? 0,
+          waterAbsorption: flintMeta.lookdev?.water?.absorption ?? [0.32, 0.075, 0.035],
+          waterWaveScale: flintMeta.lookdev?.water?.wave_scale ?? 1,
+          waterFoam: flintMeta.lookdev?.water?.foam ?? 0.25,
+          waterMinXZ: flintMeta.lookdev?.water?.min_xz ?? [-20, -20],
+          waterMaxXZ: flintMeta.lookdev?.water?.max_xz ?? [20, 20],
+        };
+        let waterDraw = null;
+        if (lookdevState.waterEnabled) {
+          const [x0, z0] = lookdevState.waterMinXZ, [x1, z1] = lookdevState.waterMaxXZ;
+          const wy = lookdevState.waterLevelY;
+          const waterMesh = {
+            indices: 6,
+            vertices: 4,
+            source: {
+              positions: new Float32Array([x0, wy, z0, x1, wy, z0, x1, wy, z1, x0, wy, z1]),
+              normals: new Float32Array([0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0]),
+              uvs: new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]),
+              uvs1: null,
+              colors: null,
+              indices: new Uint32Array([0, 1, 2, 0, 2, 3]),
+            },
+          };
+          uploadMesh(waterMesh);
+          const waterId = geometry.length;
+          geometry.push(waterMesh);
+          waterDraw = {
+            id: waterId,
+            isWater: true,
+            castsShadow: false,
+            matrix: new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]),
+            color: new Float32Array([0.15, 0.42, 0.52]),
+            emission: new Float32Array([0, 0, 0]),
+            surface: new Float32Array([0.08, 0, 0.72, 0]),
+            uvScale: new Float32Array([1, 1]),
+            coat: new Float32Array([0.4, 0.08]),
+            blend: 1,
+            maps: [0, 0, 0, 0],
+            uvMask: 0,
+            specular: 1,
+            sheen: null,
+          };
+        }
+        canvas.dataset.handedness = flintMeta.handedness || "right";
         const spotShadow = createFlintShadows(gl,shader,true);
         if(presentation?.spotShadow){
           const {light,strength=1}=presentation.spotShadow;
@@ -779,6 +1015,225 @@
           distance = Math.max(minDistance, Math.min(maxDistance, from * factor));
         }
         scene.bind(document, runtime?.control);
+        function mountDeclarativeTweaks(payload) {
+          const controls = Array.isArray(payload?.controls) ? payload.controls : [];
+          const values = new Map();
+          const updaters = new Map();
+          function applyBuiltinLookdev(name, val) {
+            if (name === "lighting.exposure" || name === "exposure") lookdevState.exposureScale = Number(val) || 1;
+            else if (name === "lighting.sun_strength" || name === "sun_strength") lookdevState.sunScale = Math.max(0, Number(val));
+            else if (name === "lookdev.toon" || name === "toon") lookdevState.toonStrength = Number(val) ? Number(val) : 0;
+            else if (name === "lookdev.toon_bands") lookdevState.toonBands = Math.max(2, Number(val) || 3);
+            else if (name === "lookdev.bloom" || name === "bloom") lookdevState.bloomIntensity = Math.max(0, Number(val));
+            else if (name === "lookdev.fog" || name === "fog") lookdevState.fogDensity = Math.max(0, Number(val));
+            else if (name === "lookdev.glass_ior") { lookdevState.glassEnabled = 1; lookdevState.glassIor = Math.max(1.01, Number(val) || 1.5); }
+            else if (name === "lookdev.water_waves") lookdevState.waterWaveScale = Math.max(0.1, Number(val) || 1);
+            else if (name === "lookdev.shadows" || name === "lighting.shadows") {
+              const s = typeof val === "boolean" ? (val ? 0.85 : 0) : Math.max(0, Math.min(1, Number(val)));
+              shadows.imports.flint_set_sun_shadow(0, 0, 0, Math.max(0.5, startDistance), s);
+              fitDefaultSunShadow(frames[0].draws);
+              if (s <= 0) shadows.imports.flint_set_sun_shadow(0, 0, 0, 1, 0);
+            }
+          }
+          function dispatchTweak(ctrl, val) {
+            values.set(ctrl.name, val);
+            if (runtime?.control) {
+              if ((ctrl.kind === "color" || ctrl.kind === "vec3") && Array.isArray(val)) {
+                for (let k = 0; k < 3; k++) runtime.control(ctrl.id + k, Number(val[k]) || 0);
+              } else if (ctrl.kind === "toggle") {
+                runtime.control(ctrl.id, val ? 1 : 0);
+              } else {
+                runtime.control(ctrl.id, Number(val) || 0);
+              }
+            }
+            applyBuiltinLookdev(ctrl.name, val);
+            renderedRevision = -1;
+            window.dispatchEvent(new CustomEvent("flint-tweak-change", { detail: { id: ctrl.id, name: ctrl.name, kind: ctrl.kind, value: val } }));
+          }
+          function rgbToHex(rgb) {
+            const c = (n) => Math.max(0, Math.min(255, Math.round((Number(n) || 0) * 255))).toString(16).padStart(2, "0");
+            return "#" + c(rgb[0]) + c(rgb[1]) + c(rgb[2]);
+          }
+          function hexToRgb(hex) {
+            const m = /^#?([0-9a-f]{6})$/i.exec(String(hex || ""));
+            if (!m) return [1, 1, 1];
+            const v = parseInt(m[1], 16);
+            return [((v >> 16) & 255) / 255, ((v >> 8) & 255) / 255, (v & 255) / 255];
+          }
+          for (const ctrl of controls) {
+            values.set(ctrl.name, Array.isArray(ctrl.value) ? ctrl.value.slice() : ctrl.value);
+          }
+          if (controls.length && !presentation?.disableAutoTweaks) {
+            const panel = document.createElement("aside");
+            panel.className = "flint-tweak-panel";
+            panel.setAttribute("aria-label", "Sketch tweaks");
+            const header = document.createElement("div");
+            header.className = "flint-tweak-header";
+            const title = document.createElement("span");
+            title.textContent = "Tweaks";
+            const btns = document.createElement("div");
+            btns.style.display = "flex";
+            btns.style.gap = "4px";
+            const resetBtn = document.createElement("button");
+            resetBtn.type = "button";
+            resetBtn.textContent = "Reset";
+            const toggleBtn = document.createElement("button");
+            toggleBtn.type = "button";
+            toggleBtn.textContent = "Hide";
+            toggleBtn.onclick = () => {
+              const collapsed = panel.classList.toggle("collapsed");
+              toggleBtn.textContent = collapsed ? "Show" : "Hide";
+            };
+            btns.append(resetBtn, toggleBtn);
+            header.append(title, btns);
+            const body = document.createElement("div");
+            body.className = "flint-tweak-body";
+            const byGroup = new Map();
+            for (const ctrl of controls) {
+              const g = ctrl.group || "general";
+              if (!byGroup.has(g)) byGroup.set(g, []);
+              byGroup.get(g).push(ctrl);
+            }
+            for (const [groupName, items] of byGroup) {
+              const details = document.createElement("details");
+              details.className = "flint-tweak-group";
+              details.open = true;
+              const sum = document.createElement("summary");
+              sum.textContent = groupName;
+              details.append(sum);
+              for (const ctrl of items) {
+                const row = document.createElement("div");
+                row.className = "flint-tweak-row";
+                if (ctrl.kind === "toggle") {
+                  const line = document.createElement("label");
+                  line.className = "flint-tweak-row-inline";
+                  const chk = document.createElement("input");
+                  chk.type = "checkbox";
+                  chk.checked = Boolean(ctrl.value);
+                  chk.oninput = () => dispatchTweak(ctrl, chk.checked);
+                  updaters.set(ctrl.name, (v) => { chk.checked = Boolean(v); });
+                  line.append(document.createTextNode(ctrl.label || ctrl.name), chk);
+                  row.append(line);
+                } else if (ctrl.kind === "choice") {
+                  const line = document.createElement("label");
+                  line.className = "flint-tweak-row-inline";
+                  const sel = document.createElement("select");
+                  const opts = Array.isArray(ctrl.options) ? ctrl.options : [];
+                  opts.forEach((opt, idx) => {
+                    const o = document.createElement("option");
+                    o.value = String(idx);
+                    o.textContent = String(opt);
+                    sel.append(o);
+                  });
+                  sel.value = String(Number(ctrl.value) || 0);
+                  sel.onchange = () => dispatchTweak(ctrl, Number(sel.value));
+                  updaters.set(ctrl.name, (v) => { sel.value = String(Number(v) || 0); });
+                  line.append(document.createTextNode(ctrl.label || ctrl.name), sel);
+                  row.append(line);
+                } else if (ctrl.kind === "action") {
+                  const btn = document.createElement("button");
+                  btn.type = "button";
+                  btn.textContent = ctrl.label || ctrl.name;
+                  btn.onclick = () => dispatchTweak(ctrl, (Number(values.get(ctrl.name)) || 0) + 1);
+                  row.append(btn);
+                } else if (ctrl.kind === "color") {
+                  const line = document.createElement("label");
+                  line.className = "flint-tweak-row-inline";
+                  const inp = document.createElement("input");
+                  inp.type = "color";
+                  inp.value = rgbToHex(Array.isArray(ctrl.value) ? ctrl.value : [1, 1, 1]);
+                  inp.oninput = () => dispatchTweak(ctrl, hexToRgb(inp.value));
+                  updaters.set(ctrl.name, (v) => { if (Array.isArray(v)) inp.value = rgbToHex(v); });
+                  line.append(document.createTextNode(ctrl.label || ctrl.name), inp);
+                  row.append(line);
+                } else if (ctrl.kind === "vec3") {
+                  const lbl = document.createElement("span");
+                  lbl.textContent = ctrl.label || ctrl.name;
+                  const grid = document.createElement("div");
+                  grid.className = "flint-tweak-vec3";
+                  const cur = Array.isArray(ctrl.value) ? ctrl.value.slice(0, 3) : [0, 0, 0];
+                  const inputs = [0, 1, 2].map((axis) => {
+                    const inp = document.createElement("input");
+                    inp.type = "number";
+                    inp.min = String(ctrl.min ?? -10);
+                    inp.max = String(ctrl.max ?? 10);
+                    inp.step = String(ctrl.step > 0 ? ctrl.step : 0.1);
+                    inp.value = String(Number(cur[axis] ?? 0).toFixed(2));
+                    inp.oninput = () => {
+                      const next = inputs.map((el) => Number(el.value) || 0);
+                      dispatchTweak(ctrl, next);
+                    };
+                    grid.append(inp);
+                    return inp;
+                  });
+                  updaters.set(ctrl.name, (v) => {
+                    if (Array.isArray(v)) inputs.forEach((el, k) => { el.value = String(Number(v[k] ?? 0).toFixed(2)); });
+                  });
+                  row.append(lbl, grid);
+                } else {
+                  const top = document.createElement("div");
+                  top.className = "flint-tweak-row-inline";
+                  const lbl = document.createElement("span");
+                  lbl.textContent = ctrl.label || ctrl.name;
+                  const readout = document.createElement("span");
+                  readout.className = "flint-tweak-val";
+                  const fmt = (v) => (ctrl.kind === "integer" ? String(Math.round(v)) : Number(v).toFixed(2));
+                  readout.textContent = fmt(ctrl.value ?? 0);
+                  top.append(lbl, readout);
+                  const slider = document.createElement("input");
+                  slider.type = "range";
+                  slider.min = String(ctrl.min ?? 0);
+                  slider.max = String(ctrl.max ?? 1);
+                  slider.step = String(ctrl.kind === "integer" ? 1 : (ctrl.step > 0 ? ctrl.step : (Number(slider.max) - Number(slider.min)) / 200 || 0.01));
+                  slider.value = String(ctrl.value ?? 0);
+                  slider.oninput = () => {
+                    const num = ctrl.kind === "integer" ? Math.round(slider.valueAsNumber) : slider.valueAsNumber;
+                    readout.textContent = fmt(num);
+                    dispatchTweak(ctrl, num);
+                  };
+                  updaters.set(ctrl.name, (v) => {
+                    slider.value = String(v);
+                    readout.textContent = fmt(Number(v));
+                  });
+                  row.append(top, slider);
+                }
+                details.append(row);
+              }
+              body.append(details);
+            }
+            resetBtn.onclick = () => {
+              for (const ctrl of controls) {
+                if (ctrl.kind === "action") continue;
+                const defVal = Array.isArray(ctrl.default) ? ctrl.default.slice() : ctrl.default;
+                updaters.get(ctrl.name)?.(defVal);
+                dispatchTweak(ctrl, defVal);
+              }
+            };
+            panel.append(header, body);
+            document.body.append(panel);
+          }
+          window.flintTweaks = Object.freeze({
+            controls: controls.slice(),
+            list: () => controls.map((c) => c.name),
+            get: (name) => values.get(name),
+            set(name, val) {
+              const ctrl = controls.find((c) => c.name === name);
+              if (!ctrl) return false;
+              updaters.get(name)?.(val);
+              dispatchTweak(ctrl, val);
+              return true;
+            },
+            reset() {
+              for (const ctrl of controls) {
+                if (ctrl.kind === "action") continue;
+                const defVal = Array.isArray(ctrl.default) ? ctrl.default.slice() : ctrl.default;
+                updaters.get(ctrl.name)?.(defVal);
+                dispatchTweak(ctrl, defVal);
+              }
+            },
+          });
+        }
+        mountDeclarativeTweaks(flintTweaksPayload);
         const inspection = presentation?.inspectParts && pick ? new Map() : null;
         function setView(position, center, limits) {
           if (![position,center].every(p=>p?.length===3 && Array.from(p).every(Number.isFinite)))
@@ -986,7 +1441,9 @@
           ];
           const forward = [-sy * cp, -sp, -cy * cp];
           // Flint's Vulkan camera points right along world-up crossed with forward.
-          const handedness = version >= 2 ? -1 : 1;
+          const handedness = Number.isFinite(flintMeta.camera_basis?.handedness)
+            ? flintMeta.camera_basis.handedness
+            : (version >= 2 ? -1 : 1);
           const right = [handedness * cy, 0, -handedness * sy];
           const up = [-sy * sp, cp, -cy * sp];
           const tanHalfFov = Math.tan((fov * Math.PI) / 360);
@@ -994,6 +1451,11 @@
           globalThis.flintAudioCamera?.(cameraEye,forward,up);
           const fog=presentation?.atmosphere;
           if(fog)gl.uniform4f(uniform.aerialFog,...fog.color,fog.density);
+          gl.uniform4f(uniform.lookdevToon, lookdevState.toonStrength, lookdevState.toonBands, lookdevState.toonRim, 0);
+          gl.uniform4f(uniform.lookdevGlass, lookdevState.glassEnabled, lookdevState.glassIor, 0, 0);
+          gl.uniform4f(uniform.lookdevBloom, lookdevState.bloomIntensity, lookdevState.bloomThreshold, lookdevState.fogDensity, lookdevState.exposureScale);
+          gl.uniform3fv(uniform.lookdevFogColor, lookdevState.fogColor);
+          gl.uniform4f(uniform.lookdevWaterTint, lookdevState.waterAbsorption[0], lookdevState.waterAbsorption[1], lookdevState.waterAbsorption[2], lookdevState.waterLevelY);
           gl.uniform3fv(uniform.eye, cameraEye);
           gl.uniform3fv(uniform.forward, forward);
           gl.uniform3fv(uniform.right, right);
@@ -1021,7 +1483,11 @@
           const frameIndex = Math.floor(elapsed * fps) % count,
             frame = frames[frameIndex];
           gl.uniform3fv(uniform.sun, frame.sun);
-          gl.uniform3fv(uniform.sunlight, frame.sunlight);
+          if (lookdevState.sunScale !== 1) {
+            gl.uniform3f(uniform.sunlight, frame.sunlight[0] * lookdevState.sunScale, frame.sunlight[1] * lookdevState.sunScale, frame.sunlight[2] * lookdevState.sunScale);
+          } else {
+            gl.uniform3fv(uniform.sunlight, frame.sunlight);
+          }
           gl.uniform2fv(uniform.environment, frame.environment);
           const probe=probes[frame.probe||0];
           gl.uniform1f(uniform.probeMaxLod,frame.probe?probe.levels-1:-1);
@@ -1077,11 +1543,12 @@
             }).filter(Boolean);
           }
           if (importedDraws.length) draws = draws.concat(importedDraws.map(d => scene.resolve(d)).filter(Boolean));
+          if (waterDraw && lookdevState.waterEnabled) draws = draws.concat([waterDraw]);
           displayed = draws;
           const groupsChanged = renderedRevision !== scene.revision || modelsChanged;
           modelsChanged = false;
           renderedRevision = scene.revision;
-          if (shadows && shadows.enabled && (shadows.dirty || groupsChanged || (shadowChanged ?? (advance || exhibit))))
+          if (shadows && shadows.enabled && (shadows.dirty || frameChanged || groupsChanged || (shadowChanged ?? (advance || exhibit))))
             shadows.render(frame.sun, draws, geometry, textures, program, w, h);
           if (shadows) {
             gl.uniform1f(uniform.shadowStrength, shadows.strength);
@@ -1131,6 +1598,13 @@
             gl.uniform1i(uniform.uvMask, draw.uvMask || 0);
             gl.uniform1i(uniform.hasNormal, draw.maps[1] !== 0);
             gl.uniform1i(uniform.blend, draw.blend);
+            gl.uniform4f(
+              uniform.lookdevWater,
+              draw.isWater ? 1 : 0,
+              lookdevState.waterWaveScale,
+              lookdevState.waterFoam,
+              now * 0.001,
+            );
             for (let i = 0; i < draw.maps.length; i++) {
               const id = draw.maps[i];
               if (boundMaps[i] === id) continue;

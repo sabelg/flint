@@ -1317,6 +1317,17 @@ def test_wave2c_tweak_ergonomics_and_typed_user_state() raises:
     assert_true(abs(pos.x - Float32(2.0)) < Float32(1e-4))
     assert_true(abs(pos.y - Float32(4.0)) < Float32(1e-4))
     assert_true(abs(pos.z - Float32(6.0)) < Float32(1e-4))
+
+    # 3. Export web tweaks JSON and Studio .flscn snapshot directly from Stage3D
+    var tw_json = stage.export_web_tweaks_json()
+    assert_true(tw_json.find('"sun.azimuth"') >= 0)
+    assert_true(tw_json.find('"kind": "color"') >= 0)
+    assert_true(tw_json.find('"kind": "vec3"') >= 0)
+    var pid = Int(external_call["getpid", Int32]())
+    var flscn_out = "build/test_sketch_stage_export_" + String(pid) + ".flscn"
+    assert_true(stage.export_flscn(flscn_out))
+    assert_true(file_size(flscn_out) > 128)
+    _ = remove_file(flscn_out)
     stage.app.shutdown()
 
 

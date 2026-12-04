@@ -32,3 +32,14 @@ from flint.sketch.stage import (
 from flint.sketch.camera import StageCamera
 from flint.render.sketch_effects import ImageEffectFn, ImageEffectInputs
 from flint.sketch._objects_bridge import StageHit
+from flint.sketch.behavior import (
+    BehaviorScene,
+    SketchBehavior,
+    TypedStateSchema,
+    TypedStateSlot,
+    browser_apply_control,
+    browser_behavior_scene,
+    browser_clear_controls,
+    browser_read_control,
+    native_behavior_scene,
+)

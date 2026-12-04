@@ -5,6 +5,7 @@ import ctypes.util
 import os
 from pathlib import Path
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -12,6 +13,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 TRIPLE = b"wasm32-unknown-unknown"
+TRIPLE_STR = "wasm32-unknown-unknown"
 SCENE_IMPORTS = (
     "flint_crossfade_clip flint_set_clip_rate flint_set_rotation flint_set_position flint_set_scale flint_set_color "
     "flint_key_down flint_pointer_down flint_pointer_x flint_pointer_y "
@@ -25,25 +27,218 @@ SCENE_IMPORTS = (
 ).split()
 MATH_IMPORTS = "sin cos tan asin acos atan atan2 pow exp exp2 expm1 log log2 log10 log1p fmod hypot fmin fmax".split()
 
+_FLOAT_LITERAL_BODY = r"f0x[0-9A-Fa-f]{8}\b|[+-](?:inf|qnan|snan|nan)\b|-?\d+\.\d+(?:[Ee][-+]?\d+)?"
+_EXPLICIT_FLOAT_RE = re.compile(r"(?<![A-Za-z0-9_$.])(float\s+)(" + _FLOAT_LITERAL_BODY + r")")
+_F0X_RE = re.compile(r"(?<![A-Za-z0-9_$.])(f0x[0-9A-Fa-f]{8})\b")
+_FLOAT_INST_RE = re.compile(
+    r"^\s*(?:%[^=\s]+\s*=\s*)?(?:(?:fadd|fsub|fmul|fdiv|frem|fneg|fcmp\s+\w+)(?:\s+(?:fast|nnan|ninf|nsz|arcp|contract|afn|reassoc))*|phi)\s+float\b"
+)
+_BARE_FLOAT_LIT_RE = re.compile(r"(?<![A-Za-z0-9_$.])(" + _FLOAT_LITERAL_BODY + r")")
+_STRING_OR_COMMENT_RE = re.compile(r'"(?:\\.|[^"\\])*"|;[^\n]*')
 
-def load_llvm():
+
+def _f32_token_to_llvm_hex(token: str) -> str:
+    """Convert any LLVM 20-24 single-precision literal token into exact IEEE-754 double hex."""
+    cleaned = token.replace("qnan", "nan").replace("snan", "nan")
+    if cleaned.startswith("f0x"):
+        bits = bytes.fromhex(cleaned[3:])
+    else:
+        try:
+            bits = struct.pack(">f", float(cleaned))
+        except OverflowError:
+            bits = struct.pack(">f", float("-inf" if cleaned.startswith("-") else "inf"))
+    (value,) = struct.unpack(">f", bits)
+    return "0x" + struct.pack(">d", value).hex().upper()
+
+
+def _normalize_code_segment(segment: str, *, all_float_operands: bool) -> str:
+    """Normalize unsupported single-precision float literals within a non-string IR code slice."""
+    segment = _EXPLICIT_FLOAT_RE.sub(lambda m: m.group(1) + _f32_token_to_llvm_hex(m.group(2)), segment)
+    segment = _F0X_RE.sub(lambda m: _f32_token_to_llvm_hex(m.group(1)), segment)
+    if all_float_operands:
+        # Stop before trailing metadata attachments (e.g. `, !dbg !12`).
+        meta_idx = segment.find(", !")
+        head = segment if meta_idx < 0 else segment[:meta_idx]
+        tail = "" if meta_idx < 0 else segment[meta_idx:]
+        head = _BARE_FLOAT_LIT_RE.sub(lambda m: _f32_token_to_llvm_hex(m.group(1)), head)
+        segment = head + tail
+    return segment
+
+
+def normalize_ir_line_floats(line: str) -> str:
+    """Single-pass O(N) float literal normalizer that never touches quoted strings or comments."""
+    if not line or line.lstrip().startswith(";"):
+        return line
+    all_float_operands = bool(_FLOAT_INST_RE.match(line))
+    if not all_float_operands and "float" not in line and "f0x" not in line:
+        return line
+    out = []
+    pos = 0
+    for match in _STRING_OR_COMMENT_RE.finditer(line):
+        start, end = match.span()
+        if start > pos:
+            out.append(_normalize_code_segment(line[pos:start], all_float_operands=all_float_operands))
+        out.append(line[start:end])
+        pos = end
+    if pos < len(line):
+        out.append(_normalize_code_segment(line[pos:], all_float_operands=all_float_operands))
+    return "".join(out)
+
+
+def _pixi_bin_dirs(mojo=None):
+    """Return candidate pinned `.pixi/envs/default/bin` directories in priority order."""
+    candidates = []
+    if mojo:
+        candidates.append(Path(mojo).resolve().parent)
+    candidates.append(ROOT / ".pixi" / "envs" / "default" / "bin")
+    # Support git worktrees sharing the parent repository's `.pixi` environment.
+    git_entry = ROOT / ".git"
+    if git_entry.is_file():
+        try:
+            text = git_entry.read_text(encoding="utf-8", errors="ignore")
+            m = re.search(r"gitdir:\s*(.+)", text)
+            if m:
+                gitdir = Path(m.group(1).strip())
+                if not gitdir.is_absolute():
+                    gitdir = (ROOT / gitdir).resolve()
+                common = gitdir / "commondir"
+                if common.is_file():
+                    common_dir = (gitdir / common.read_text(encoding="utf-8").strip()).resolve()
+                    candidates.append(common_dir.parent / ".pixi" / "envs" / "default" / "bin")
+        except OSError:
+            pass
+    seen = set()
+    unique = []
+    for d in candidates:
+        key = str(d)
+        if key not in seen:
+            seen.add(key)
+            unique.append(d)
+    return unique
+
+
+def _resolve_pinned_tool(env_var: str, names, mojo=None, *, fallback_path: bool = False):
+    override = os.environ.get(env_var)
+    if override:
+        p = Path(override)
+        if not (p.is_file() and os.access(p, os.X_OK)):
+            raise ValueError(f"{env_var} points to a missing or non-executable binary: {override}")
+        return p
+    for directory in _pixi_bin_dirs(mojo):
+        for name in names:
+            cand = directory / name
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return cand
+    if fallback_path:
+        for name in names:
+            found = shutil.which(name)
+            if found:
+                return Path(found)
+    return None
+
+
+def resolve_wasm_linker(mojo) -> list[str]:
+    """Locate the pinned WASM linker (`FLINT_WASM_LD`, `.pixi/envs/default/bin/{wasm-ld,lld}`, or PATH)."""
+    tool = _resolve_pinned_tool("FLINT_WASM_LD", ("wasm-ld", "lld"), mojo=mojo, fallback_path=True)
+    if not tool:
+        raise ValueError(
+            "WebAssembly linker not found. Install Mojo via 'pixi install' (providing .pixi/envs/default/bin/lld), "
+            "install 'lld'/'wasm-ld', or set FLINT_WASM_LD=/path/to/wasm-ld."
+        )
+    if tool.name == "lld" or tool.name.startswith("lld-"):
+        return [str(tool), "-flavor", "wasm"]
+    return [str(tool)]
+
+
+def load_llvm(mojo=None):
     library = os.environ.get("FLINT_WEB_LLVM")
-    if not library:
-        for major in range(24, 19, -1):
-            library = ctypes.util.find_library(f"LLVM-{major}")
-            if library:
-                break
-    if not library:
-        raise ValueError("Web export requires libLLVM 20–24 with WebAssembly support. "
-                         "Set FLINT_WEB_LLVM to the shared library path.")
-    return C.CDLL(library)
+    if library:
+        return C.CDLL(library)
+    for bin_dir in _pixi_bin_dirs(mojo):
+        lib_dir = bin_dir.parent / "lib"
+        if lib_dir.is_dir():
+            for major in range(24, 19, -1):
+                for pattern in (f"libLLVM-{major}.so*", f"libLLVM.so.{major}*"):
+                    matches = sorted(lib_dir.glob(pattern))
+                    if matches:
+                        return C.CDLL(str(matches[0]))
+    for major in range(24, 19, -1):
+        found = ctypes.util.find_library(f"LLVM-{major}")
+        if found:
+            return C.CDLL(found)
+    raise ValueError(
+        "WebAssembly backend not found. Provide one of:\n"
+        "  1) Pinned LLVM CLI: .pixi/envs/default/bin/llc (or set FLINT_WASM_LLC=/path/to/llc)\n"
+        "  2) Shared libLLVM 20–24 with WebAssembly target (e.g. 'sudo apt install libllvm20' or set FLINT_WEB_LLVM=/path/to/libLLVM.so)"
+    )
+
+
+def _check_flint_frame_signature_ir(source: str):
+    """Fast IR-level ABI check for `define ... void @flint_frame(float ..., float ...)`."""
+    m = re.search(r"^\s*define\b[^\n]*@flint_frame\(([^)]*)\)", source, re.MULTILINE)
+    if not m:
+        raise ValueError('Export flint_frame(dt: Float32, time: Float32) with abi("C") and no return value.')
+    header_line = m.group(0)
+    params = [p.strip() for p in m.group(1).split(",") if p.strip()]
+    # Return type before `@flint_frame` must be `void`, default C calling convention, and exactly 2 `float` params.
+    before_name = header_line.split("@flint_frame", 1)[0]
+    if not re.search(r"\bvoid\s*$", before_name):
+        raise ValueError('Export flint_frame(dt: Float32, time: Float32) with abi("C") and no return value.')
+    if re.search(r"\b(?:fastcc|coldcc|cc\s+\d+)\b", before_name):
+        raise ValueError('Export flint_frame(dt: Float32, time: Float32) with abi("C") and no return value.')
+    if len(params) != 2 or not all(p.startswith("float") for p in params):
+        raise ValueError('Export flint_frame(dt: Float32, time: Float32) with abi("C") and no return value.')
+
+
+class CliWasmBackend:
+    """Use pinned `llc` (and optional `opt`) from `.pixi/envs/default/bin` or `FLINT_WASM_LLC`."""
+
+    def __init__(self, llc: Path, opt: Path | None = None):
+        self.llc = llc
+        self.opt = opt
+
+    def object(self, source: str, output: Path, *, callback: bool = False):
+        if callback:
+            _check_flint_frame_signature_ir(source)
+        work_dir = output.parent
+        ir_in = work_dir / (output.stem + ".portable.ll")
+        ir_in.write_text(source, encoding="utf-8")
+        target_ir = ir_in
+        if self.opt is not None:
+            ir_opt = work_dir / (output.stem + ".opt.bc")
+            subprocess.run(
+                [
+                    str(self.opt),
+                    f"-mtriple={TRIPLE_STR}",
+                    "-passes=default<O2>",
+                    str(ir_in),
+                    "-o",
+                    str(ir_opt),
+                ],
+                check=True,
+            )
+            target_ir = ir_opt
+        subprocess.run(
+            [
+                str(self.llc),
+                f"-mtriple={TRIPLE_STR}",
+                "-mcpu=generic",
+                "-mattr=+bulk-memory",
+                "-O2",
+                "-filetype=obj",
+                str(target_ir),
+                "-o",
+                str(output),
+            ],
+            check=True,
+        )
 
 
 class WasmBackend:
-    """Use LLVM's C API at build time. The distributed HTML needs only a browser."""
+    """Use LLVM's C API at build time (single-pass IR parse). The distributed HTML needs only a browser."""
 
-    def __init__(self):
-        self.lib = load_llvm()
+    def __init__(self, mojo=None):
+        self.lib = load_llvm(mojo=mojo)
         ptr, string, integer = C.c_void_p, C.c_char_p, C.c_int
         out_ptr, out_msg = C.POINTER(ptr), C.POINTER(string)
         for part in ("TargetInfo", "Target", "TargetMC", "AsmPrinter"):
@@ -89,33 +284,12 @@ class WasmBackend:
         return text
 
     def object(self, source, output, *, callback=False):
-        # LLVM 24 prints round-trippable short decimal f32 constants. Older
-        # IR readers demand that their decimal be exact. Use the diagnostic's
-        # precise token location so f64 operands and string data are untouched.
-        lines = source.splitlines(keepends=True)
-        while True:
-            data = "".join(lines).encode()
-            buffer = self.lib.LLVMCreateMemoryBufferWithMemoryRangeCopy(data, len(data), b"Flint browser module")
-            module, message = C.c_void_p(), C.c_char_p()
-            if not self.lib.LLVMParseIRInContext(self.context, buffer, C.byref(module), C.byref(message)):
-                break
-            diagnostic = self.take_message(message)
-            location = re.match(r"Flint browser module:(\d+):(\d+): error: (?:floating point constant invalid for type|expected value token)", diagnostic)
-            if not location:
-                raise ValueError(diagnostic)
-            row, col = (int(value) - 1 for value in location.groups())
-            # LLVM reports byte offsets, including in front of UTF-8 symbols.
-            prefix = lines[row].encode()[:col].decode()
-            col = len(prefix)
-            literal = re.match(r"f0x[0-9A-Fa-f]{8}\b|[+-](?:inf|qnan)\b|-?\d+\.\d+(?:[Ee][-+]?\d+)?", lines[row][col:])
-            if not literal:
-                raise ValueError(diagnostic)
-            token = literal[0].replace("qnan", "nan")
-            bits = (bytes.fromhex(token[3:]) if token.startswith("f0x")
-                    else struct.pack(">f", float(token)))
-            value, = struct.unpack(">f", bits)
-            exact = "0x" + struct.pack(">d", value).hex().upper()
-            lines[row] = prefix + exact + lines[row][col + literal.end():]
+        # Single-pass parse: `portable_ir` already normalized all float literals in O(N).
+        data = source.encode("utf-8")
+        buffer = self.lib.LLVMCreateMemoryBufferWithMemoryRangeCopy(data, len(data), b"Flint browser module")
+        module, message = C.c_void_p(), C.c_char_p()
+        if self.lib.LLVMParseIRInContext(self.context, buffer, C.byref(module), C.byref(message)):
+            raise ValueError(self.take_message(message))
         try:
             self.emit(module, output, callback)
         finally:
@@ -132,9 +306,13 @@ class WasmBackend:
             raise ValueError(diagnostic)
         if callback:
             frame = self.lib.LLVMGetNamedFunction(module, b"flint_frame")
-            if (not frame or self.lib.LLVMIsDeclaration(frame) or self.lib.LLVMGetFunctionCallConv(frame)
-                    or self.take_message(self.lib.LLVMPrintTypeToString(
-                        self.lib.LLVMGlobalGetValueType(frame))) != "void (float, float)"):
+            if (
+                not frame
+                or self.lib.LLVMIsDeclaration(frame)
+                or self.lib.LLVMGetFunctionCallConv(frame)
+                or self.take_message(self.lib.LLVMPrintTypeToString(self.lib.LLVMGlobalGetValueType(frame)))
+                != "void (float, float)"
+            ):
                 raise ValueError('Export flint_frame(dt: Float32, time: Float32) with abi("C") and no return value.')
         options = self.lib.LLVMCreatePassBuilderOptions()
         error = self.lib.LLVMRunPasses(module, b"default<O2>", self.machine, options)
@@ -148,39 +326,57 @@ class WasmBackend:
             raise ValueError(self.take_message(message))
 
 
+def create_wasm_backend(mojo=None):
+    """Prefer pinned `.pixi/envs/default/bin/llc` (or `FLINT_WASM_LLC`), falling back to `libLLVM`."""
+    llc = _resolve_pinned_tool("FLINT_WASM_LLC", ("llc",), mojo=mojo, fallback_path=False)
+    if llc is not None:
+        opt = _resolve_pinned_tool("FLINT_WASM_OPT", ("opt",), mojo=mojo, fallback_path=False)
+        return CliWasmBackend(llc, opt=opt)
+    return WasmBackend(mojo=mojo)
+
+
 def portable_ir(text):
-    # Ask Mojo to lower for ILP32 with 64-bit alignment. Native CPU attributes
-    # must not reach the WebAssembly instruction selector. Only edit attribute
-    # groups, never user string constants.
-    if 'target triple = "x86_64-unknown-linux-gnux32"' not in text or 'p:32:32' not in text:
+    """Single-pass O(N) deterministic LLVM IR normalizer for wasm32 lowering.
+
+    Strips native CPU target attributes, abort stderr reporting, and LLVM 24-only
+    lifetime/attribute syntax, and pre-converts all single-precision float literals
+    to exact IEEE-754 hex constants so LLVM 20–24 parse the module in one pass.
+    """
+    if 'target triple = "x86_64-unknown-linux-gnux32"' not in text or "p:32:32" not in text:
         raise ValueError("Mojo did not emit the required 32-bit pointer layout.")
     lines = []
     original = text.splitlines()
     used_trap = False
     for index, line in enumerate(original):
+        stripped = line.lstrip()
         # Optional unwraps and bounds failures can report to native stderr before
         # trapping. Preserve the trap in Wasm, where no file descriptors exist.
-        if (line.lstrip().startswith('call void @"std::os::os::_abort_report[') and index + 1 < len(original)
-                and original[index + 1].strip().startswith("call void @llvm.trap()")):
+        if (
+            stripped.startswith('call void @"std::os::os::_abort_report[')
+            and index + 1 < len(original)
+            and original[index + 1].strip().startswith("call void @llvm.trap()")
+        ):
             continue
         # The failed branch of a checked Mojo array access invokes this helper
         # solely to abort with a formatted diagnostic. Retain bounds checks.
-        if line.lstrip().startswith('call void @"std::builtin::debug_assert::_debug_assert_fail_format['):
+        if stripped.startswith('call void @"std::builtin::debug_assert::_debug_assert_fail_format['):
             lines.append("  call void @llvm.trap()")
             used_trap = True
             continue
         # LLVM 24 changed the signature of these optional stack-liveness hints.
         # Omitting them preserves storage lifetime on older code generators.
-        if re.match(r'^\s*(?:declare|(?:(?:tail|notail) )?call) void @llvm\.lifetime\.(?:start|end)\.p\d+\(', line):
+        if re.match(r"^\s*(?:declare|(?:(?:tail|notail) )?call) void @llvm\.lifetime\.(?:start|end)\.p\d+\(", line):
             continue
         if line.startswith("attributes #"):
-            line = re.sub(r'"target-(?:cpu|features)"="[^"]*"', '', line)
+            line = re.sub(r'"target-(?:cpu|features)"="[^"]*"', "", line)
             # Optional optimizer hint introduced after LLVM 20.
-            line = re.sub(r'\bnocreateundeforpoison\b', '', line)
-            line = re.sub(r'\{\s*\}', '{ "target-cpu"="generic" }', line)
+            line = re.sub(r"\bnocreateundeforpoison\b", "", line)
+            line = re.sub(r"\{\s*\}", '{ "target-cpu"="generic" }', line)
+            lines.append(line)
+            continue
         if re.search(r'\basm\s+(?:sideeffect\s+)?"|@llvm\.(?:x86|aarch64)\.', line):
             raise ValueError("The callback uses native assembly or a CPU-specific intrinsic.")
-        lines.append(line)
+        lines.append(normalize_ir_line_floats(line))
     if used_trap and not any(line.startswith("declare void @llvm.trap()") for line in lines):
         lines.append("declare void @llvm.trap()")
     return "\n".join(lines) + "\n"
@@ -188,22 +384,57 @@ def portable_ir(text):
 
 def compile_callback(mojo, source, destination):
     source = source.resolve(strict=True)
-    backend = WasmBackend()
+    backend = create_wasm_backend(mojo=mojo)
+    linker_cmd = resolve_wasm_linker(mojo)
     with tempfile.TemporaryDirectory(prefix="flint-sketch-wasm-") as tmp:
         work = Path(tmp)
         ir = work / "callback.ll"
-        subprocess.run([mojo, "build", source, "-I", ROOT / "src", "-I", source.parent, "-O3",
-                        "--fp-mode", "contract=off", "--Werror", "--target-triple", "x86_64-unknown-linux-gnux32",
-                        "--target-cpu", "x86-64", "--emit", "llvm", "-o", ir], check=True)
+        subprocess.run(
+            [
+                mojo,
+                "build",
+                source,
+                "-I",
+                ROOT / "src",
+                "-I",
+                source.parent,
+                "-O3",
+                "--fp-mode",
+                "contract=off",
+                "--Werror",
+                "--target-triple",
+                "x86_64-unknown-linux-gnux32",
+                "--target-cpu",
+                "x86-64",
+                "--emit",
+                "llvm",
+                "-o",
+                ir,
+            ],
+            check=True,
+        )
         backend.object(portable_ir(ir.read_text()), work / "callback.o", callback=True)
         backend.object(Path(__file__).with_name("sketch_state.ll").read_text(), work / "state.o")
         allowed = SCENE_IMPORTS + MATH_IMPORTS + [name + "f" for name in MATH_IMPORTS]
         (work / "imports").write_text("\n".join(allowed) + "\n")
-        subprocess.run([Path(mojo).resolve().with_name("lld"), "-flavor", "wasm", "--no-entry",
-                        "--export=flint_frame", "--export-if-defined=flint_control",
-                        "--export-if-defined=flint_read", "--export-memory", "--fatal-warnings", "--strip-all",
-                        f"--allow-undefined-file={work / 'imports'}", work / "callback.o", work / "state.o",
-                        "-o", destination], check=True)
+        subprocess.run(
+            [
+                *linker_cmd,
+                "--no-entry",
+                "--export=flint_frame",
+                "--export-if-defined=flint_control",
+                "--export-if-defined=flint_read",
+                "--export-memory",
+                "--fatal-warnings",
+                "--strip-all",
+                f"--allow-undefined-file={work / 'imports'}",
+                work / "callback.o",
+                work / "state.o",
+                "-o",
+                destination,
+            ],
+            check=True,
+        )
 
 
 if __name__ == "__main__":
