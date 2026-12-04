@@ -26,7 +26,7 @@ from flint.platform.input import (
 )
 from flint.render.font import SdfFont
 from flint.text.utf8 import decode_utf8, encode_utf8
-from flint.text.bidi import BIDI_AUTO, BIDI_LTR
+from flint.text.bidi import BIDI_AUTO, BIDI_LTR, resolve_bidi, reorder_line
 from flint.text.shaper import ShapedGlyph
 from flint.text.rich_text import parse_rich, layout_rich, layout_rich_shaped, SPAN_BUTTON
 from flint.ui.animator import (
@@ -322,6 +322,15 @@ struct _TextCacheEntry(Copyable, Movable):
 
 
 @fieldwise_init
+struct _TextVisualSpan(Copyable, ImplicitlyCopyable, Movable):
+    """One visual grapheme/cluster span produced by `TextShaper` / BiDi layout for `text_input`."""
+    var start_cp: Int
+    var end_cp: Int
+    var x0: Float32
+    var x1: Float32
+    var rtl: Bool
+
+
 struct _ScrollScope(Copyable, ImplicitlyCopyable, Movable):
     var id_hash: UInt64
     var flex_idx: Int
@@ -329,6 +338,28 @@ struct _ScrollScope(Copyable, ImplicitlyCopyable, Movable):
     var start_cursor_y: Float32
     var scroll_y: Float32
     var explicit_content_h: Float32
+    var inner_pad: Float32
+    var root_w: Float32
+
+    def __init__(
+        out self,
+        id_hash: UInt64,
+        flex_idx: Int,
+        view_rect: RectF,
+        start_cursor_y: Float32,
+        scroll_y: Float32,
+        explicit_content_h: Float32,
+        inner_pad: Float32 = 4.0,
+        root_w: Float32 = 0.0,
+    ):
+        self.id_hash = id_hash
+        self.flex_idx = flex_idx
+        self.view_rect = view_rect
+        self.start_cursor_y = start_cursor_y
+        self.scroll_y = scroll_y
+        self.explicit_content_h = explicit_content_h
+        self.inner_pad = inner_pad
+        self.root_w = root_w
 
 
 struct UiContext(Movable):
@@ -345,11 +376,16 @@ struct UiContext(Movable):
     # Retain-cached two-pass Flexbox layout
     var flex: FlexTree
     var cached_rects: Dict[UInt64, RectF]
+    var cached_scroll_rects: Dict[UInt64, RectF]
+    var cached_scroll_root_w: Dict[UInt64, Float32]
     var cached_rect_epochs: Dict[UInt64, UInt64]
     var next_frame_ids: List[UInt64]
     var next_frame_flex_idxs: List[Int]
+    var next_frame_scroll_ids: List[UInt64]
     var dock_flex_root_idxs: List[Int]
     var dock_flex_root_rects: List[RectF]
+    var scroll_flex_root_ids: List[UInt64]
+    var scroll_flex_root_origins: List[RectF]  # (view_x, view_y - scroll_y, root_w, solve_h)
     var box_stack: List[_BoxScope]
     var id_stack: List[UInt64]
     var scroll_stack: List[_ScrollScope]
@@ -500,11 +536,16 @@ struct UiContext(Movable):
         self.theme = UiTheme.game_hud() if preset_hud else UiTheme.dark_studio()
         self.flex = FlexTree()
         self.cached_rects = Dict[UInt64, RectF]()
+        self.cached_scroll_rects = Dict[UInt64, RectF]()
+        self.cached_scroll_root_w = Dict[UInt64, Float32]()
         self.cached_rect_epochs = Dict[UInt64, UInt64]()
         self.next_frame_ids = List[UInt64]()
         self.next_frame_flex_idxs = List[Int]()
+        self.next_frame_scroll_ids = List[UInt64]()
         self.dock_flex_root_idxs = List[Int]()
         self.dock_flex_root_rects = List[RectF]()
+        self.scroll_flex_root_ids = List[UInt64]()
+        self.scroll_flex_root_origins = List[RectF]()
         self.box_stack = List[_BoxScope]()
         self.id_stack = List[UInt64]()
         self.scroll_stack = List[_ScrollScope]()
@@ -730,14 +771,55 @@ struct UiContext(Movable):
         dt: Float32 = 1.0 / 60.0,
         input_map: InputMap = InputMap(),
     ):
+        var next_sw = max(Float32(1.0), screen_w if isfinite(screen_w) else Float32(1280.0))
+        var next_sh = max(Float32(1.0), screen_h if isfinite(screen_h) else Float32(720.0))
+        if next_sw != self.screen_w or next_sh != self.screen_h:
+            # Re-solve the previous frame's root FlexTree at the new viewport size before clearing
+            # so root Flexbox items stay resolved with zero 1-frame resize pop, while detached
+            # dock/modal rects (whose bounds depend on DockSpace/centering) re-initialize cleanly.
+            var resolved_root = Dict[UInt64, RectF]()
+            if len(self.flex.nodes) > 0 and len(self.next_frame_ids) > 0:
+                self.flex.nodes[0].style.fixed_w = next_sw
+                self.flex.nodes[0].style.fixed_h = next_sh
+                self.flex.nodes[0].leaf_w = next_sw
+                self.flex.nodes[0].leaf_h = next_sh
+                self.flex.solve(RectF(0.0, 0.0, next_sw, next_sh), 0)
+                for i in range(len(self.next_frame_ids)):
+                    if i < len(self.next_frame_scroll_ids) and self.next_frame_scroll_ids[i] != 0:
+                        continue
+                    var fi = self.next_frame_flex_idxs[i]
+                    if fi >= 0 and fi < len(self.flex.nodes):
+                        # Only keep nodes anchored under root 0 (not detached dock/modal trees).
+                        var cur = fi
+                        var under_root = False
+                        var hops = 0
+                        while cur >= 0 and cur < len(self.flex.nodes) and hops < 128:
+                            if cur == 0:
+                                under_root = True
+                                break
+                            cur = self.flex.nodes[cur].parent
+                            hops += 1
+                        if under_root:
+                            resolved_root[self.next_frame_ids[i]] = self.flex.nodes[fi].rect
+            self.cached_rects.clear()
+            self.cached_scroll_rects.clear()
+            self.cached_scroll_root_w.clear()
+            self.cached_rect_epochs.clear()
+            for item in resolved_root.items():
+                self.cached_rects[item.key] = item.value
+                self.cached_rect_epochs[item.key] = self.frame_epoch
+
         self._in_frame = True
         self.frame_epoch += 1
         self.draw_list.clear()
         self.flex.clear()
         self.next_frame_ids.clear()
         self.next_frame_flex_idxs.clear()
+        self.next_frame_scroll_ids.clear()
         self.dock_flex_root_idxs.clear()
         self.dock_flex_root_rects.clear()
+        self.scroll_flex_root_ids.clear()
+        self.scroll_flex_root_origins.clear()
         self.box_stack.clear()
         self.id_stack.clear()
         self.scroll_stack.clear()
@@ -764,11 +846,6 @@ struct UiContext(Movable):
         self._wheel_tentative = 0
         self._sweep_text_cache()
 
-        var next_sw = max(Float32(1.0), screen_w if isfinite(screen_w) else Float32(1280.0))
-        var next_sh = max(Float32(1.0), screen_h if isfinite(screen_h) else Float32(720.0))
-        if next_sw != self.screen_w or next_sh != self.screen_h:
-            self.cached_rects.clear()
-            self.cached_rect_epochs.clear()
         self.screen_w = next_sw
         self.screen_h = next_sh
         if not isfinite(dt):
@@ -927,7 +1004,8 @@ struct UiContext(Movable):
         self.id_stack.append(UInt64(0xCBF29CE484222325))
 
     def end_frame(mut self):
-        # Solve full FlexTree (+ detached DockSpace panel roots) and retain-cache all solved RectFs for next frame
+        # Solve full FlexTree (+ detached DockSpace panel roots; scroll roots already solved in
+        # `end_scroll_view` against scroll viewport width + unbounded height) and cache solved RectFs.
         if len(self.flex.nodes) > 0:
             self.flex.solve(RectF(0.0, 0.0, self.screen_w, self.screen_h), 0)
             for d_i in range(len(self.dock_flex_root_idxs)):
@@ -935,11 +1013,25 @@ struct UiContext(Movable):
             for i in range(len(self.next_frame_ids)):
                 var wid = self.next_frame_ids[i]
                 var fi = self.next_frame_flex_idxs[i]
+                var sid = self.next_frame_scroll_ids[i] if i < len(self.next_frame_scroll_ids) else UInt64(0)
                 if fi >= 0 and fi < len(self.flex.nodes):
-                    self.cached_rects[wid] = self.flex.nodes[fi].rect
+                    var solved = self.flex.nodes[fi].rect
+                    if sid != 0:
+                        self.cached_scroll_rects[wid] = solved
+                        # Also store screen-space rect in `cached_rects` for hit/layout inspection.
+                        var sx = Float32(0.0)
+                        var sy = Float32(0.0)
+                        for si in range(len(self.scroll_flex_root_ids)):
+                            if self.scroll_flex_root_ids[si] == sid:
+                                sx = self.scroll_flex_root_origins[si].x
+                                sy = self.scroll_flex_root_origins[si].y
+                                break
+                        self.cached_rects[wid] = RectF(sx + solved.x, sy + solved.y, solved.w, solved.h)
+                    else:
+                        self.cached_rects[wid] = solved
                     self.cached_rect_epochs[wid] = self.frame_epoch
 
-        # Frame-epoch GC for unused `cached_rects` and `state_map` entries
+        # Frame-epoch GC for unused `cached_rects`, `cached_scroll_rects`, and `state_map` entries
         var sweep_stride = max(UInt64(1), min(UInt64(30), self.gc_stale_frames))
         if self.frame_epoch > self.gc_stale_frames and (self.frame_epoch % sweep_stride) == 0:
             var cutoff = self.frame_epoch - self.gc_stale_frames
@@ -950,6 +1042,14 @@ struct UiContext(Movable):
             for k in stale_rects:
                 try:
                     _ = self.cached_rects.pop(k)
+                except:
+                    pass
+                try:
+                    _ = self.cached_scroll_rects.pop(k)
+                except:
+                    pass
+                try:
+                    _ = self.cached_scroll_root_w.pop(k)
                 except:
                     pass
                 try:
@@ -1695,22 +1795,60 @@ struct UiContext(Movable):
         st.grow = safe_grow
         var f_idx = self.flex.add_node(parent_flex, st, safe_pw, safe_ph)
         var in_scroll = len(self.scroll_stack) > 0
-        if wid != 0 and not in_scroll:
+        var scroll_flex = in_scroll and self.scroll_stack[len(self.scroll_stack) - 1].flex_idx >= 0
+        var active_scroll_id = self.scroll_stack[len(self.scroll_stack) - 1].id_hash if scroll_flex else UInt64(0)
+        if wid != 0 and (not in_scroll or scroll_flex):
             self.next_frame_ids.append(wid)
             self.next_frame_flex_idxs.append(f_idx)
+            self.next_frame_scroll_ids.append(active_scroll_id)
 
         var scope = self.box_stack[top_i]
-        var r: RectF
-        var cached = self.cached_rects.get(wid)
-        if wid != 0 and cached and not in_scroll:
-            var cr = cached.value()
-            r = RectF(
-                cr.x if isfinite(cr.x) else Float32(0.0),
-                cr.y if isfinite(cr.y) else Float32(0.0),
-                max(Float32(0.0), cr.w) if isfinite(cr.w) else Float32(0.0),
-                max(Float32(0.0), cr.h) if isfinite(cr.h) else Float32(0.0),
-            )
-        else:
+        var r = RectF()
+        var used_flex = False
+        if wid != 0 and scroll_flex:
+            var sc = self.scroll_stack[len(self.scroll_stack) - 1]
+            var prev_rw = self.cached_scroll_root_w.get(active_scroll_id)
+            var width_ok = Bool(prev_rw) and abs(prev_rw.value() - sc.root_w) <= Float32(0.5)
+            var sc_cached = self.cached_scroll_rects.get(wid)
+            if width_ok and sc_cached:
+                var cr = sc_cached.value()
+                var lx = cr.x if isfinite(cr.x) else Float32(0.0)
+                var ly = cr.y if isfinite(cr.y) else Float32(0.0)
+                var lw = max(Float32(0.0), cr.w) if isfinite(cr.w) else Float32(0.0)
+                var lh = max(Float32(0.0), cr.h) if isfinite(cr.h) else Float32(0.0)
+                var rx = sc.view_rect.x + lx
+                var ry = sc.view_rect.y - sc.scroll_y + ly
+                if scope.direction == FLEX_COL:
+                    var indent_x = max(Float32(0.0), scope.cursor_x - (scope.rect.x + scope.pad_r))
+                    if indent_x > Float32(0.5):
+                        rx += indent_x
+                        lw = max(Float32(0.0), lw - indent_x)
+                r = RectF(rx, ry, lw, lh)
+                used_flex = True
+                if scope.direction == FLEX_ROW:
+                    self.box_stack[top_i].cursor_x = max(self.box_stack[top_i].cursor_x, r.right() + scope.gap)
+                else:
+                    self.box_stack[top_i].cursor_y = max(self.box_stack[top_i].cursor_y, r.bottom() + scope.gap)
+        elif wid != 0 and not in_scroll:
+            var cached = self.cached_rects.get(wid)
+            if cached:
+                var cr = cached.value()
+                var cw = max(Float32(0.0), cr.w) if isfinite(cr.w) else Float32(0.0)
+                var ch = max(Float32(0.0), cr.h) if isfinite(cr.h) else Float32(0.0)
+                var cx_c = cr.x if isfinite(cr.x) else Float32(0.0)
+                var cy_c = cr.y if isfinite(cr.y) else Float32(0.0)
+                var size_matches = (
+                    (safe_pw <= Float32(0.0) or abs(cw - safe_pw) <= Float32(0.5))
+                    and (safe_ph <= Float32(0.0) or abs(ch - safe_ph) <= Float32(0.5))
+                )
+                var in_parent = (
+                    scope.rect.w <= Float32(0.0)
+                    or (cx_c >= scope.rect.x - Float32(1.0) and cx_c + cw <= scope.rect.right() + Float32(1.0))
+                )
+                if size_matches and in_parent:
+                    r = RectF(cx_c, cy_c, cw, ch)
+                    used_flex = True
+        if not used_flex:
             var cx = scope.cursor_x if isfinite(scope.cursor_x) else Float32(0.0)
             var cy = scope.cursor_y if isfinite(scope.cursor_y) else Float32(0.0)
             if scope.direction == FLEX_ROW:
@@ -1728,7 +1866,7 @@ struct UiContext(Movable):
                     w = Float32(0.0)
                 r = RectF(cx, cy, w, safe_ph)
                 self.box_stack[top_i].cursor_y = cy + safe_ph + scope.gap
-        if wid != 0 and in_scroll:
+        if wid != 0 and in_scroll and not scroll_flex:
             self.cached_rects[wid] = r
             self.cached_rect_epochs[wid] = self.frame_epoch
         self.last_item_id = wid
@@ -1764,28 +1902,56 @@ struct UiContext(Movable):
         var pref_h = safe_st.fixed_h if safe_st.fixed_h > Float32(0.0) else Float32(0.0)
         var f_idx = self.flex.add_node(parent_flex, safe_st, pref_w, pref_h)
         var in_scroll = len(self.scroll_stack) > 0
-        if not in_scroll:
+        var scroll_flex = in_scroll and self.scroll_stack[len(self.scroll_stack) - 1].flex_idx >= 0
+        var active_scroll_id = self.scroll_stack[len(self.scroll_stack) - 1].id_hash if scroll_flex else UInt64(0)
+        if not in_scroll or scroll_flex:
             self.next_frame_ids.append(wid)
             self.next_frame_flex_idxs.append(f_idx)
+            self.next_frame_scroll_ids.append(active_scroll_id)
 
         var parent_scope = self.box_stack[top_i]
-        var box_rect: RectF
-        var cached = self.cached_rects.get(wid)
-        if cached and not in_scroll:
-            var cr = cached.value()
-            box_rect = RectF(
-                cr.x if isfinite(cr.x) else Float32(0.0),
-                cr.y if isfinite(cr.y) else Float32(0.0),
-                max(Float32(0.0), cr.w) if isfinite(cr.w) else Float32(0.0),
-                max(Float32(0.0), cr.h) if isfinite(cr.h) else Float32(0.0),
-            )
-        else:
+        var box_rect = RectF()
+        var used_flex = False
+        if scroll_flex:
+            var sc = self.scroll_stack[len(self.scroll_stack) - 1]
+            var prev_rw = self.cached_scroll_root_w.get(active_scroll_id)
+            var width_ok = Bool(prev_rw) and abs(prev_rw.value() - sc.root_w) <= Float32(0.5)
+            var sc_cached = self.cached_scroll_rects.get(wid)
+            if width_ok and sc_cached:
+                var cr = sc_cached.value()
+                var lx = cr.x if isfinite(cr.x) else Float32(0.0)
+                var ly = cr.y if isfinite(cr.y) else Float32(0.0)
+                var lw = max(Float32(0.0), cr.w) if isfinite(cr.w) else Float32(0.0)
+                var lh = max(Float32(0.0), cr.h) if isfinite(cr.h) else Float32(0.0)
+                box_rect = RectF(sc.view_rect.x + lx, sc.view_rect.y - sc.scroll_y + ly, lw, lh)
+                used_flex = True
+        elif not in_scroll:
+            var cached = self.cached_rects.get(wid)
+            if cached:
+                var cr = cached.value()
+                var cw = max(Float32(0.0), cr.w) if isfinite(cr.w) else Float32(0.0)
+                var ch = max(Float32(0.0), cr.h) if isfinite(cr.h) else Float32(0.0)
+                var cx_c = cr.x if isfinite(cr.x) else Float32(0.0)
+                var cy_c = cr.y if isfinite(cr.y) else Float32(0.0)
+                var size_matches = (
+                    (safe_st.fixed_w <= Float32(0.0) or abs(cw - safe_st.fixed_w) <= Float32(0.5))
+                    and (safe_st.fixed_h <= Float32(0.0) or abs(ch - safe_st.fixed_h) <= Float32(0.5))
+                )
+                var in_parent = (
+                    parent_scope.rect.w <= Float32(0.0)
+                    or (cx_c >= parent_scope.rect.x - Float32(1.0) and cx_c + cw <= parent_scope.rect.right() + Float32(1.0))
+                )
+                if size_matches and in_parent:
+                    box_rect = RectF(cx_c, cy_c, cw, ch)
+                    used_flex = True
+        if not used_flex:
             var cx = parent_scope.cursor_x if isfinite(parent_scope.cursor_x) else Float32(0.0)
             var cy = parent_scope.cursor_y if isfinite(parent_scope.cursor_y) else Float32(0.0)
             var w = safe_st.fixed_w if safe_st.fixed_w > Float32(0.0) else max(Float32(0.0), parent_scope.rect.right() - parent_scope.pad_r - cx)
             var h: Float32
             if in_scroll:
-                if cached:
+                var cached = self.cached_rects.get(wid)
+                if cached and not scroll_flex:
                     var cr = cached.value()
                     if safe_st.fixed_w <= Float32(0.0) and isfinite(cr.w) and cr.w > Float32(0.0):
                         w = cr.w
@@ -1795,7 +1961,7 @@ struct UiContext(Movable):
             else:
                 h = safe_st.fixed_h if safe_st.fixed_h > Float32(0.0) else max(Float32(0.0), parent_scope.rect.bottom() - parent_scope.pad_b - cy)
             box_rect = RectF(cx, cy, w if isfinite(w) else Float32(0.0), h if isfinite(h) else Float32(0.0))
-        if in_scroll:
+        if in_scroll and not scroll_flex:
             self.cached_rects[wid] = box_rect
             self.cached_rect_epochs[wid] = self.frame_epoch
 
@@ -1822,13 +1988,15 @@ struct UiContext(Movable):
         var finished = self.box_stack.pop()
         _ = self.id_stack.pop()
         var top_i = len(self.box_stack) - 1
+        var in_scroll = len(self.scroll_stack) > 0
+        var scroll_flex = in_scroll and self.scroll_stack[len(self.scroll_stack) - 1].flex_idx >= 0
         var fin_right = finished.rect.right()
         var fin_bottom = finished.rect.bottom()
-        if len(self.scroll_stack) > 0 or finished.rect.w <= Float32(0.0):
+        if in_scroll or finished.rect.w <= Float32(0.0):
             fin_right = max(fin_right, finished.max_x + finished.pad_r)
-        if len(self.scroll_stack) > 0 or finished.rect.h <= Float32(0.0):
+        if in_scroll or finished.rect.h <= Float32(0.0):
             fin_bottom = max(fin_bottom, finished.max_y + finished.pad_b)
-        if len(self.scroll_stack) > 0 and finished.id_hash != 0:
+        if in_scroll and not scroll_flex and finished.id_hash != 0:
             self.cached_rects[finished.id_hash] = RectF(
                 finished.rect.x,
                 finished.rect.y,
@@ -2195,17 +2363,17 @@ struct UiContext(Movable):
 
         var sb_reserve = (self.studio_theme.scrollbar_width + Float32(4.0)) if self.dock_style_v2 else self.theme.scrollbar_width
         var inner_pad = Float32(2.0) if frameless else Float32(4.0)
-        var inner_w = max(Float32(0.0), rect.w - sb_reserve - inner_pad * Float32(2.0))
+        var root_w = max(Float32(0.0), rect.w - sb_reserve)
         var box_st = FlexStyle.col(gap=2.0, pad=inner_pad)
-        box_st.fixed_w = inner_w + inner_pad * Float32(2.0)
-        var f_idx = self.flex.add_node(-1, box_st, inner_w + inner_pad * Float32(2.0), rect.h)
+        box_st.fixed_w = root_w
+        var f_idx = self.flex.add_node(-1, box_st, root_w, Float32(0.0))
 
         var start_y = rect.y + inner_pad - st.scroll_y
         self.box_stack.append(
             _BoxScope(
                 wid,
                 f_idx,
-                RectF(rect.x + inner_pad, rect.y + inner_pad, inner_w, max(Float32(0.0), rect.h - inner_pad * Float32(2.0))),
+                RectF(rect.x, rect.y, root_w, rect.h),
                 rect.x + inner_pad,
                 start_y,
                 FLEX_COL,
@@ -2217,7 +2385,7 @@ struct UiContext(Movable):
             )
         )
         self.id_stack.append(wid)
-        self.scroll_stack.append(_ScrollScope(wid, f_idx, rect, start_y, st.scroll_y, safe_content_h))
+        self.scroll_stack.append(_ScrollScope(wid, f_idx, rect, start_y, st.scroll_y, safe_content_h, inner_pad, root_w))
 
     def end_scroll_view(mut self):
         if len(self.scroll_stack) == 0 or len(self.box_stack) <= 1:
@@ -2229,11 +2397,24 @@ struct UiContext(Movable):
         var span_y = inner_scope.cursor_y - sc.start_cursor_y
         var auto_h = max(Float32(0.0), span_y) if isfinite(span_y) else Float32(0.0)
         var sb_reserve = (self.studio_theme.scrollbar_width + Float32(4.0)) if self.dock_style_v2 else self.theme.scrollbar_width
-        if sc.flex_idx >= 0:
-            var root_w = max(Float32(8.0), sc.view_rect.w - sb_reserve)
-            var root_h = max(sc.view_rect.h, auto_h + Float32(8.0))
-            self.dock_flex_root_idxs.append(sc.flex_idx)
-            self.dock_flex_root_rects.append(RectF(sc.view_rect.x, sc.start_cursor_y - Float32(4.0), root_w, root_h))
+        var flex_content_h = Float32(0.0)
+        if sc.flex_idx >= 0 and sc.flex_idx < len(self.flex.nodes):
+            var root_w = sc.root_w if sc.root_w > Float32(0.0) else max(Float32(8.0), sc.view_rect.w - sb_reserve)
+            # Pass 1: measure against scroll viewport width + unbounded height (no vertical squashing)
+            self.flex.solve(RectF(Float32(0.0), Float32(0.0), root_w, Float32(1.0e6)), sc.flex_idx)
+            var intrinsic_h = self.flex.nodes[sc.flex_idx].measured_h
+            if not isfinite(intrinsic_h) or intrinsic_h < Float32(0.0):
+                intrinsic_h = Float32(0.0)
+            flex_content_h = max(Float32(0.0), intrinsic_h - sc.inner_pad * Float32(2.0))
+            var solve_h = max(sc.view_rect.h, intrinsic_h)
+            # Pass 2: final content-local Flexbox solve so children get exact rects at (0, 0)
+            self.flex.solve(RectF(Float32(0.0), Float32(0.0), root_w, solve_h), sc.flex_idx)
+            self.cached_scroll_root_w[sc.id_hash] = root_w
+            self.scroll_flex_root_ids.append(sc.id_hash)
+            self.scroll_flex_root_origins.append(
+                RectF(sc.view_rect.x, sc.view_rect.y - sc.scroll_y, root_w, solve_h)
+            )
+        auto_h = max(auto_h, flex_content_h)
         # An explicit height is a hint, never a cap: rows laid out past it (gaps, wrapped
         # lines) must stay reachable, so the larger of the two wins.
         var measured_h = (
@@ -2242,7 +2423,7 @@ struct UiContext(Movable):
             else auto_h
         )
         var view_h = sc.view_rect.h if isfinite(sc.view_rect.h) else Float32(0.0)
-        var inner_view_h = max(Float32(0.0), view_h - Float32(8.0))
+        var inner_view_h = max(Float32(0.0), view_h - sc.inner_pad * Float32(2.0))
         var max_scroll = max(Float32(0.0), measured_h - inner_view_h)
         if measured_h <= Float32(0.0) or view_h <= Float32(8.0) or not isfinite(max_scroll):
             max_scroll = Float32(0.0)
@@ -3243,30 +3424,328 @@ struct UiContext(Movable):
         var prefix = encode_utf8(codes, 0, cp)
         return prefix.byte_length()
 
-    def _hit_test_codepoint_x(mut self, codes: List[Int], rel_x: Float32, size_px: Float32) -> Int:
-        """Caret index nearest `rel_x`. Boundaries are measured exactly like the caret and the
-        selection (`_measure_text` of the prefix: shaped clusters, kerning and ligatures
-        included), so a click lands where the caret is then drawn. Binary search: O(log n) measures."""
+    @staticmethod
+    def _is_grapheme_extend(cp: Int) -> Bool:
+        """Unicode UAX #29 Extend / SpacingMark / Variation Selector / Emoji Modifier classes."""
+        if (
+            (cp >= 0x0300 and cp <= 0x036F)
+            or (cp >= 0x1AB0 and cp <= 0x1AFF)
+            or (cp >= 0x1DC0 and cp <= 0x1DFF)
+            or (cp >= 0x20D0 and cp <= 0x20FF)
+            or (cp >= 0xFE20 and cp <= 0xFE2F)
+            or (cp >= 0xFE00 and cp <= 0xFE0F)
+            or (cp >= 0xE0100 and cp <= 0xE01EF)
+            or (cp >= 0x1F3FB and cp <= 0x1F3FF)
+            or (cp >= 0xE0020 and cp <= 0xE007F)
+            or cp == 0x200C
+        ):
+            return True
+        if (
+            (cp >= 0x0591 and cp <= 0x05BD)
+            or cp == 0x05BF
+            or cp == 0x05C1
+            or cp == 0x05C2
+            or cp == 0x05C4
+            or cp == 0x05C5
+            or cp == 0x05C7
+            or (cp >= 0x0610 and cp <= 0x061A)
+            or (cp >= 0x064B and cp <= 0x065F)
+            or cp == 0x0670
+            or (cp >= 0x06D6 and cp <= 0x06DC)
+            or (cp >= 0x06DF and cp <= 0x06E4)
+            or cp == 0x06E7
+            or cp == 0x06E8
+            or (cp >= 0x06EA and cp <= 0x06ED)
+            or (cp >= 0x0900 and cp <= 0x0903)
+            or (cp >= 0x093A and cp <= 0x094F)
+            or (cp >= 0x0951 and cp <= 0x0957)
+            or cp == 0x0962
+            or cp == 0x0963
+            or cp == 0x0E31
+            or (cp >= 0x0E34 and cp <= 0x0E3A)
+            or (cp >= 0x0E47 and cp <= 0x0E4E)
+        ):
+            return True
+        return False
+
+    @staticmethod
+    def _is_regional_indicator(cp: Int) -> Bool:
+        return cp >= 0x1F1E6 and cp <= 0x1F1FF
+
+    @staticmethod
+    def _grapheme_boundaries(codes: List[Int]) -> List[Int]:
+        """Returns sorted codepoint indices `[0, b1, ..., len(codes)]` at extended grapheme boundaries.
+
+        Never splits combining marks, variation selectors, Fitzpatrick modifiers, paired Regional
+        Indicators, CRLF, or ZWJ (`U+200D`) sequences."""
         var n = len(codes)
-        if rel_x <= Float32(0.0) or n == 0 or not isfinite(rel_x):
-            return 0
-        if not self.font.valid:
-            var adv = size_px * Float32(0.56)
-            for i in range(n):
-                if rel_x < (Float32(i) + Float32(0.5)) * adv:
-                    return i
-            return n
-        var lo = 0
-        var hi = n
-        while lo < hi:
-            var m = (lo + hi) // 2
-            var w0 = self._measure_text(encode_utf8(codes, 0, m), size_px) if m > 0 else Float32(0.0)
-            var w1 = self._measure_text(encode_utf8(codes, 0, m + 1), size_px)
-            if rel_x < (w0 + w1) * Float32(0.5):
-                hi = m
+        var bounds = List[Int](capacity=n + 1)
+        bounds.append(0)
+        if n == 0:
+            return bounds^
+        var ri_run = 1 if Self._is_regional_indicator(codes[0]) else 0
+        for i in range(1, n):
+            var prev = codes[i - 1]
+            var cur = codes[i]
+            var join = False
+            if prev == 13 and cur == 10:
+                join = True
+            elif cur == 0x200D or prev == 0x200D:
+                join = True
+            elif Self._is_grapheme_extend(cur):
+                join = True
+            elif Self._is_regional_indicator(cur) and (ri_run % 2 == 1):
+                join = True
+            if not join:
+                bounds.append(i)
+            if Self._is_regional_indicator(cur):
+                ri_run += 1
             else:
-                lo = m + 1
-        return lo
+                ri_run = 0
+        bounds.append(n)
+        return bounds^
+
+    @staticmethod
+    def _prev_grapheme_boundary(codes: List[Int], cp: Int) -> Int:
+        var n = len(codes)
+        var c = max(0, min(n, cp))
+        if c <= 0:
+            return 0
+        var bounds = Self._grapheme_boundaries(codes)
+        var prev = 0
+        for i in range(len(bounds)):
+            if bounds[i] < c:
+                prev = bounds[i]
+            else:
+                break
+        return prev
+
+    @staticmethod
+    def _next_grapheme_boundary(codes: List[Int], cp: Int) -> Int:
+        var n = len(codes)
+        var c = max(0, min(n, cp))
+        if c >= n:
+            return n
+        var bounds = Self._grapheme_boundaries(codes)
+        for i in range(len(bounds)):
+            if bounds[i] > c:
+                return bounds[i]
+        return n
+
+    @staticmethod
+    def _snap_to_grapheme_boundary(codes: List[Int], cp: Int) -> Int:
+        var n = len(codes)
+        var c = max(0, min(n, cp))
+        if c == 0 or c == n:
+            return c
+        var bounds = Self._grapheme_boundaries(codes)
+        var snapped = 0
+        for i in range(len(bounds)):
+            if bounds[i] <= c:
+                snapped = bounds[i]
+            else:
+                break
+        return snapped
+
+    @staticmethod
+    def _grapheme_cluster_range(bounds: List[Int], cp: Int, n: Int) -> Tuple[Int, Int]:
+        var c = max(0, min(max(0, n - 1), cp))
+        for i in range(len(bounds) - 1):
+            if c >= bounds[i] and c < bounds[i + 1]:
+                return (bounds[i], bounds[i + 1])
+        return (c, min(n, c + 1))
+
+    def _layout_text_visual_spans(
+        mut self, text: String, codes: List[Int], size_px: Float32
+    ) -> Tuple[List[_TextVisualSpan], Float32, Bool]:
+        """Builds visual left-to-right grapheme/cluster spans using `TextShaper` (or BiDi fallback).
+
+        Returns `(spans_in_visual_order, total_width_px, base_is_rtl)`."""
+        var n = len(codes)
+        var spans = List[_TextVisualSpan]()
+        if n == 0:
+            return (spans^, Float32(0.0), False)
+        var bounds = Self._grapheme_boundaries(codes)
+        var bidi = resolve_bidi(codes, BIDI_AUTO)
+        var base_is_rtl = (bidi.base_level % 2) == 1
+
+        if self.font.valid and self._uses_shaping():
+            var glyphs: List[ShapedGlyph]
+            var idx = self._text_entry(text, size_px)
+            if idx >= 0 and self._tc_entries[idx].has_glyphs:
+                glyphs = self._tc_entries[idx].glyphs.copy()
+            else:
+                glyphs = self.font.shape_text(text, size_px, BIDI_AUTO)
+
+            if len(glyphs) > 0:
+                # Map each glyph's logical cluster into its enclosing grapheme cluster,
+                # merging consecutive glyphs in the same grapheme cluster and sub-dividing
+                # multi-grapheme ligatures (e.g. `fi`) linearly by grapheme count.
+                var g_count = len(glyphs)
+                var pen_x = Float32(0.0)
+                var gi = 0
+                while gi < g_count:
+                    var cl0 = max(0, min(n - 1, glyphs[gi].cluster))
+                    var gr0 = Self._grapheme_cluster_range(bounds, cl0, n)
+                    var span_lo = gr0[0]
+                    var span_hi = gr0[1]
+                    var is_rtl = glyphs[gi].rtl
+                    var adv = glyphs[gi].x_advance if isfinite(glyphs[gi].x_advance) else Float32(0.0)
+                    gi += 1
+                    while gi < g_count:
+                        var cl_next = max(0, min(n - 1, glyphs[gi].cluster))
+                        var gr_next = Self._grapheme_cluster_range(bounds, cl_next, n)
+                        if gr_next[0] == span_lo and gr_next[1] == span_hi and glyphs[gi].rtl == is_rtl:
+                            var a_n = glyphs[gi].x_advance if isfinite(glyphs[gi].x_advance) else Float32(0.0)
+                            adv += a_n
+                            gi += 1
+                        else:
+                            break
+                    # Check if a GSUB ligature consumed following grapheme clusters within the same run.
+                    if not is_rtl:
+                        var next_start = span_hi
+                        if gi < g_count and not glyphs[gi].rtl:
+                            var ncl = max(0, min(n - 1, glyphs[gi].cluster))
+                            var ngr = Self._grapheme_cluster_range(bounds, ncl, n)
+                            if ngr[0] > span_hi:
+                                # Only expand across contiguous LTR clusters if none of them appear later
+                                var appears_later = False
+                                for kk in range(gi, g_count):
+                                    var kcl = glyphs[kk].cluster
+                                    if kcl >= span_hi and kcl < ngr[0]:
+                                        appears_later = True
+                                        break
+                                if not appears_later:
+                                    next_start = ngr[0]
+                        elif gi == g_count and span_hi < n:
+                            next_start = n
+                        if next_start > span_hi and next_start <= n:
+                            var sub_bounds = List[Int]()
+                            for bi in range(len(bounds) - 1):
+                                if bounds[bi] >= span_lo and bounds[bi + 1] <= next_start:
+                                    sub_bounds.append(bi)
+                            if len(sub_bounds) > 1:
+                                var sub_w = max(Float32(0.0), adv) / Float32(len(sub_bounds))
+                                for sbi in range(len(sub_bounds)):
+                                    var bidx = sub_bounds[sbi]
+                                    spans.append(
+                                        _TextVisualSpan(
+                                            bounds[bidx],
+                                            bounds[bidx + 1],
+                                            pen_x + Float32(sbi) * sub_w,
+                                            pen_x + Float32(sbi + 1) * sub_w,
+                                            False,
+                                        )
+                                    )
+                                pen_x += max(Float32(0.0), adv)
+                                continue
+                    var x0 = pen_x
+                    pen_x += max(Float32(0.0), adv)
+                    spans.append(_TextVisualSpan(span_lo, span_hi, x0, pen_x, is_rtl))
+                return (spans^, pen_x, base_is_rtl)
+
+        # Fallback (baked non-shaper font or headless without TTF): UAX #9 BiDi run order + grapheme clusters.
+        var runs = reorder_line(bidi, 0, n)
+        var pen_x = Float32(0.0)
+        var fallback_adv = size_px * Float32(0.56)
+        for ri in range(len(runs)):
+            var run = runs[ri]
+            var is_rtl = (run.level % 2) == 1
+            var run_clusters = List[Tuple[Int, Int]]()
+            for bi in range(len(bounds) - 1):
+                var g0 = bounds[bi]
+                var g1 = bounds[bi + 1]
+                if g0 >= run.start and g0 < run.end:
+                    run_clusters.append((g0, min(n, max(g1, g0 + 1))))
+            var nc = len(run_clusters)
+            for ci in range(nc):
+                var idx_c = (nc - 1 - ci) if is_rtl else ci
+                var g0 = run_clusters[idx_c][0]
+                var g1 = run_clusters[idx_c][1]
+                var cw: Float32
+                if self.font.valid:
+                    cw = self.font.measure(encode_utf8(codes, g0, g1), size_px)
+                else:
+                    cw = fallback_adv
+                if not isfinite(cw) or cw < Float32(0.0):
+                    cw = Float32(0.0)
+                var x0 = pen_x
+                pen_x += cw
+                spans.append(_TextVisualSpan(g0, g1, x0, pen_x, is_rtl))
+        return (spans^, pen_x, base_is_rtl)
+
+    @staticmethod
+    def _caret_x_for_cp(
+        spans: List[_TextVisualSpan],
+        total_w: Float32,
+        base_is_rtl: Bool,
+        cp: Int,
+        n_codes: Int,
+    ) -> Float32:
+        """Visual X offset for logical codepoint caret `cp` across LTR/RTL BiDi runs."""
+        if len(spans) == 0 or n_codes == 0:
+            return Float32(0.0)
+        var c = max(0, min(n_codes, cp))
+        if c == 0:
+            for i in range(len(spans)):
+                if spans[i].start_cp == 0:
+                    return spans[i].x1 if spans[i].rtl else spans[i].x0
+            return total_w if base_is_rtl else Float32(0.0)
+        if c >= n_codes:
+            for i in range(len(spans)):
+                if spans[i].end_cp == n_codes:
+                    return spans[i].x0 if spans[i].rtl else spans[i].x1
+            return Float32(0.0) if base_is_rtl else total_w
+        # Prefer leading edge of the span containing `c`.
+        for i in range(len(spans)):
+            var sp = spans[i]
+            if c >= sp.start_cp and c < sp.end_cp:
+                if c == sp.start_cp:
+                    return sp.x1 if sp.rtl else sp.x0
+                var frac = Float32(c - sp.start_cp) / Float32(max(1, sp.end_cp - sp.start_cp))
+                if sp.rtl:
+                    return sp.x1 - (sp.x1 - sp.x0) * frac
+                return sp.x0 + (sp.x1 - sp.x0) * frac
+        # Fallback: trailing edge of the span ending at `c`.
+        for i in range(len(spans)):
+            var sp = spans[i]
+            if sp.end_cp == c:
+                return sp.x0 if sp.rtl else sp.x1
+        return Float32(0.0) if base_is_rtl else total_w
+
+    @staticmethod
+    def _hit_test_visual_x(
+        spans: List[_TextVisualSpan],
+        total_w: Float32,
+        base_is_rtl: Bool,
+        rel_x: Float32,
+        n_codes: Int,
+    ) -> Int:
+        """Maps a visual X coordinate inside `text_input` to the nearest logical grapheme boundary."""
+        if len(spans) == 0 or n_codes == 0 or not isfinite(rel_x):
+            return 0
+        if rel_x <= spans[0].x0:
+            return spans[0].end_cp if spans[0].rtl else spans[0].start_cp
+        var last = len(spans) - 1
+        if rel_x >= spans[last].x1:
+            return spans[last].start_cp if spans[last].rtl else spans[last].end_cp
+        for i in range(len(spans)):
+            var sp = spans[i]
+            if rel_x <= sp.x1 or i == last:
+                var mid = (sp.x0 + sp.x1) * Float32(0.5)
+                if sp.rtl:
+                    return sp.end_cp if rel_x < mid else sp.start_cp
+                return sp.start_cp if rel_x < mid else sp.end_cp
+        return n_codes if not base_is_rtl else 0
+
+    def _hit_test_codepoint_x(mut self, codes: List[Int], rel_x: Float32, size_px: Float32) -> Int:
+        """Caret grapheme boundary nearest visual `rel_x` using `TextShaper` + BiDi visual cluster spans."""
+        var n = len(codes)
+        if n == 0 or not isfinite(rel_x):
+            return 0
+        var txt = encode_utf8(codes)
+        var laid = self._layout_text_visual_spans(txt, codes, size_px)
+        return Self._hit_test_visual_x(laid[0], laid[1], laid[2], rel_x, n)
 
     @staticmethod
     def _is_word_cp(cp: Int) -> Bool:
@@ -3373,9 +3852,9 @@ struct UiContext(Movable):
 
         var codes = decode_utf8(text)
         var st = self._get_state(wid)
-        st.cursor_cp = max(0, min(len(codes), st.cursor_cp))
+        st.cursor_cp = Self._snap_to_grapheme_boundary(codes, st.cursor_cp)
         if st.select_anchor_cp >= 0:
-            st.select_anchor_cp = max(0, min(len(codes), st.select_anchor_cp))
+            st.select_anchor_cp = Self._snap_to_grapheme_boundary(codes, st.select_anchor_cp)
 
         var pad_x = r.x + Float32(8.0)
         var inner_w = max(Float32(1.0), r.w - Float32(16.0))
@@ -3398,17 +3877,20 @@ struct UiContext(Movable):
                 self.ime_widget_name = id
                 self._ime_widget_seen = True
 
-        # Mouse click, double-click word select, and drag selection
+        # Mouse click, double-click word select, and drag selection (BiDi + grapheme aware)
         if not blocked:
             if hovered and self.mouse_pressed_l:
                 if self.ime_active and self.ime_widget_id == wid:
                     self.cancel_ime()
-                var hit_cp = self._hit_test_codepoint_x(codes, self.mouse_x - (pad_x - st.scroll_x), font_size)
+                var pre_laid = self._layout_text_visual_spans(text, codes, font_size)
+                var hit_cp = Self._hit_test_visual_x(
+                    pre_laid[0], pre_laid[1], pre_laid[2], self.mouse_x - (pad_x - st.scroll_x), len(codes)
+                )
                 if (self.ui_time_sec - st.last_click_time) <= Float32(0.40) and abs(hit_cp - st.last_click_cp) <= 1 and len(codes) > 0:
-                    var probe_cp = hit_cp - 1 if hit_cp >= len(codes) else hit_cp
+                    var probe_cp = Self._prev_grapheme_boundary(codes, hit_cp) if hit_cp >= len(codes) else hit_cp
                     var wb = Self._word_bounds_at(codes, probe_cp)
-                    st.select_anchor_cp = wb[0]
-                    st.cursor_cp = wb[1]
+                    st.select_anchor_cp = Self._snap_to_grapheme_boundary(codes, wb[0])
+                    st.cursor_cp = Self._snap_to_grapheme_boundary(codes, wb[1])
                     st.drag_selecting = False
                     st.last_click_time = Float32(-10.0)
                 else:
@@ -3423,7 +3905,10 @@ struct UiContext(Movable):
                     st.last_click_time = self.ui_time_sec
                     st.last_click_cp = hit_cp
             elif self.active_id == wid and self.mouse_down_l and not self.mouse_pressed_l and st.drag_selecting:
-                var hit_cp = self._hit_test_codepoint_x(codes, self.mouse_x - (pad_x - st.scroll_x), font_size)
+                var pre_laid = self._layout_text_visual_spans(text, codes, font_size)
+                var hit_cp = Self._hit_test_visual_x(
+                    pre_laid[0], pre_laid[1], pre_laid[2], self.mouse_x - (pad_x - st.scroll_x), len(codes)
+                )
                 st.cursor_cp = hit_cp
             if not self.mouse_down_l:
                 st.drag_selecting = False
@@ -3525,30 +4010,30 @@ struct UiContext(Movable):
                         st.select_anchor_cp = -1
                         edited = True
 
-                # Navigation along codepoint boundaries
+                # Navigation along extended grapheme-cluster boundaries
                 if self.key_left_pressed:
                     if self.key_shift:
                         if st.select_anchor_cp < 0:
                             st.select_anchor_cp = st.cursor_cp
-                        st.cursor_cp = max(0, st.cursor_cp - 1)
+                        st.cursor_cp = Self._prev_grapheme_boundary(codes, st.cursor_cp)
                     elif st.select_anchor_cp >= 0 and st.select_anchor_cp != st.cursor_cp:
                         st.cursor_cp = min(st.cursor_cp, st.select_anchor_cp)
                         st.select_anchor_cp = -1
                     else:
                         st.select_anchor_cp = -1
-                        st.cursor_cp = max(0, st.cursor_cp - 1)
+                        st.cursor_cp = Self._prev_grapheme_boundary(codes, st.cursor_cp)
 
                 if self.key_right_pressed:
                     if self.key_shift:
                         if st.select_anchor_cp < 0:
                             st.select_anchor_cp = st.cursor_cp
-                        st.cursor_cp = min(len(codes), st.cursor_cp + 1)
+                        st.cursor_cp = Self._next_grapheme_boundary(codes, st.cursor_cp)
                     elif st.select_anchor_cp >= 0 and st.select_anchor_cp != st.cursor_cp:
                         st.cursor_cp = max(st.cursor_cp, st.select_anchor_cp)
                         st.select_anchor_cp = -1
                     else:
                         st.select_anchor_cp = -1
-                        st.cursor_cp = min(len(codes), st.cursor_cp + 1)
+                        st.cursor_cp = Self._next_grapheme_boundary(codes, st.cursor_cp)
 
                 if self.key_home_pressed:
                     if self.key_shift and st.select_anchor_cp < 0:
@@ -3564,7 +4049,7 @@ struct UiContext(Movable):
                         st.select_anchor_cp = -1
                     st.cursor_cp = len(codes)
 
-                # Backspace (deletes selection or full multi-byte codepoint before cursor)
+                # Backspace (deletes selection or full grapheme cluster before cursor)
                 if self.key_bs_pressed:
                     if st.select_anchor_cp >= 0 and st.select_anchor_cp != st.cursor_cp:
                         var lo = min(st.cursor_cp, st.select_anchor_cp)
@@ -3574,12 +4059,12 @@ struct UiContext(Movable):
                         st.select_anchor_cp = -1
                         edited = True
                     elif st.cursor_cp > 0:
-                        var del_at = st.cursor_cp - 1
-                        _ = codes.pop(del_at)
-                        st.cursor_cp = del_at
+                        var prev_b = Self._prev_grapheme_boundary(codes, st.cursor_cp)
+                        codes = Self._delete_codepoint_range(codes, prev_b, st.cursor_cp)
+                        st.cursor_cp = prev_b
                         edited = True
 
-                # Forward Delete (deletes selection or full multi-byte codepoint at cursor)
+                # Forward Delete (deletes selection or full grapheme cluster at cursor)
                 if self.key_del_pressed:
                     if st.select_anchor_cp >= 0 and st.select_anchor_cp != st.cursor_cp:
                         var lo = min(st.cursor_cp, st.select_anchor_cp)
@@ -3589,7 +4074,8 @@ struct UiContext(Movable):
                         st.select_anchor_cp = -1
                         edited = True
                     elif st.cursor_cp < len(codes):
-                        _ = codes.pop(st.cursor_cp)
+                        var next_b = Self._next_grapheme_boundary(codes, st.cursor_cp)
+                        codes = Self._delete_codepoint_range(codes, st.cursor_cp, next_b)
                         edited = True
 
                 # Insert UTF-8 text from `input.text_input_utf8`
@@ -3614,19 +4100,24 @@ struct UiContext(Movable):
         if edited:
             text = encode_utf8(codes)
 
-        # Horizontal scroll tracking to keep caret visible
+        # Visual BiDi/Shaper cluster layout & horizontal scroll tracking to keep caret visible
         var show_ime = focused and self.ime_active and self.ime_preedit.byte_length() > 0
         var ime_codes = decode_utf8(self.ime_preedit) if show_ime else List[Int]()
         var ime_cur_cp = max(0, min(len(ime_codes), self.ime_cursor_cp)) if show_ime else 0
+        var laid = self._layout_text_visual_spans(text, codes, font_size)
+        var vis_spans = laid[0].copy()
+        var text_total_w = laid[1]
+        var base_is_rtl = laid[2]
         var prefix_str = encode_utf8(codes, 0, st.cursor_cp)
-        var prefix_w = self._measure_text(prefix_str, font_size)
+        var caret_base_px = Self._caret_x_for_cp(vis_spans, text_total_w, base_is_rtl, st.cursor_cp, len(codes))
+        var prefix_w = self._measure_text(prefix_str, font_size) if show_ime else caret_base_px
         var ime_pre_cur_w = self._measure_text(encode_utf8(ime_codes, 0, ime_cur_cp), font_size) if show_ime else Float32(0.0)
-        var caret_px = prefix_w + ime_pre_cur_w
+        var caret_px = (prefix_w + ime_pre_cur_w) if show_ime else caret_base_px
         if caret_px < st.scroll_x:
             st.scroll_x = caret_px
         elif caret_px > st.scroll_x + inner_w:
             st.scroll_x = caret_px - inner_w
-        var total_render_w = self._measure_text(text, font_size) + (self._measure_text(String(self.ime_preedit), font_size) if show_ime else Float32(0.0))
+        var total_render_w = text_total_w + (self._measure_text(String(self.ime_preedit), font_size) if show_ime else Float32(0.0))
         var max_scroll_x = max(Float32(0.0), total_render_w - inner_w)
         st.scroll_x = max(Float32(0.0), min(max_scroll_x, st.scroll_x))
         if focused:
@@ -3683,9 +4174,52 @@ struct UiContext(Movable):
             if focused and st.select_anchor_cp >= 0 and st.select_anchor_cp != st.cursor_cp:
                 var lo = min(st.cursor_cp, st.select_anchor_cp)
                 var hi = max(st.cursor_cp, st.select_anchor_cp)
-                var x0 = draw_x + self._measure_text(encode_utf8(codes, 0, lo), font_size)
-                var x1 = draw_x + self._measure_text(encode_utf8(codes, 0, hi), font_size)
-                self.draw_list.add_rect(x0, r.y + Float32(3.0), max(Float32(2.0), x1 - x0), r.h - Float32(6.0), self.theme.accent_dim, 2.0)
+                # Coalesce selected visual spans so mixed BiDi (LTR+RTL) selections highlight every run accurately.
+                var run_active = False
+                var run_x0 = Float32(0.0)
+                var run_x1 = Float32(0.0)
+                for si in range(len(vis_spans)):
+                    var sp = vis_spans[si]
+                    var ov_lo = max(lo, sp.start_cp)
+                    var ov_hi = min(hi, sp.end_cp)
+                    if ov_hi > ov_lo:
+                        var sx0 = sp.x0
+                        var sx1 = sp.x1
+                        var span_len = max(1, sp.end_cp - sp.start_cp)
+                        if ov_lo > sp.start_cp or ov_hi < sp.end_cp:
+                            var f0 = Float32(ov_lo - sp.start_cp) / Float32(span_len)
+                            var f1 = Float32(ov_hi - sp.start_cp) / Float32(span_len)
+                            if sp.rtl:
+                                sx1 = sp.x1 - (sp.x1 - sp.x0) * f0
+                                sx0 = sp.x1 - (sp.x1 - sp.x0) * f1
+                            else:
+                                sx0 = sp.x0 + (sp.x1 - sp.x0) * f0
+                                sx1 = sp.x0 + (sp.x1 - sp.x0) * f1
+                        if run_active and abs(sx0 - run_x1) <= Float32(0.75):
+                            run_x1 = max(run_x1, sx1)
+                        else:
+                            if run_active:
+                                self.draw_list.add_rect(
+                                    draw_x + run_x0, r.y + Float32(3.0),
+                                    max(Float32(2.0), run_x1 - run_x0), r.h - Float32(6.0),
+                                    self.theme.accent_dim, 2.0,
+                                )
+                            run_active = True
+                            run_x0 = sx0
+                            run_x1 = sx1
+                    elif run_active:
+                        self.draw_list.add_rect(
+                            draw_x + run_x0, r.y + Float32(3.0),
+                            max(Float32(2.0), run_x1 - run_x0), r.h - Float32(6.0),
+                            self.theme.accent_dim, 2.0,
+                        )
+                        run_active = False
+                if run_active:
+                    self.draw_list.add_rect(
+                        draw_x + run_x0, r.y + Float32(3.0),
+                        max(Float32(2.0), run_x1 - run_x0), r.h - Float32(6.0),
+                        self.theme.accent_dim, 2.0,
+                    )
 
             if (not focused) and self.dock_style_v2 and total_render_w > inner_w:
                 var ell = self._truncate_text_ellipsis_styled(text, inner_w, font_size, UI_FONT_REGULAR)
@@ -3695,7 +4229,7 @@ struct UiContext(Movable):
             if focused:
                 var show_caret = (self.animator.mode == UI_ANIM_INSTANT) or (Int(self.ui_time_sec * Float32(2.0)) % 2 == 0)
                 if show_caret:
-                    var caret_x = draw_x + prefix_w
+                    var caret_x = draw_x + caret_base_px
                     self.draw_list.add_line(caret_x, r.y + Float32(4.0), caret_x, r.bottom() - Float32(4.0), 1.5, self.theme.focus_ring)
 
         self.draw_list.pop_clip()

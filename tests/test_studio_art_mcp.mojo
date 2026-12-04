@@ -7,7 +7,21 @@ from std.testing import assert_equal, assert_false, assert_true
 
 from flint.assets.image import decode_png
 from flint.assets.json import parse_json
+from flint.anim.plugin import AnimAssetCache, AnimatorComponent, SkeletonComponent
+from flint.anim.pose import SkeletonInstance
+from flint.assets.glb_native import parse_native_glb
 from flint.assets.server import AssetServer
+from flint.ml.rgbmocap import MOCAP_BACKEND_RTMPOSE_MBERT
+from flint.platform.input import InputState
+from flint.text.utf8 import encode_utf8
+from flint.ui.context import (
+    UI_KEY_BACKSPACE,
+    UI_KEY_DELETE,
+    UI_KEY_END,
+    UI_KEY_LEFT,
+    UiContext,
+)
+from flint.ui.flexbox_dock import FlexStyle, RectF
 from flint.core.jobs import JobPool
 from flint.devtools.mcp_v2 import (
     MCP_GATE_AUTO,
@@ -1014,6 +1028,366 @@ def test_create_procedural_pbr_and_atmosphere_edge_guards() raises:
     )
 
 
+def test_batch_apply_strict_allowlist_capture_gate_and_editor_id_schema() raises:
+    var ws = _make_tmp_dir("mcp_harden")
+    var studio = FlintStudioState(
+        headless=True,
+        render_tier=RENDER_TIER_0_HEADLESS_SIMD,
+        width=160,
+        height=120,
+        worker_threads=0,
+    )
+    var assets = AssetServer()
+    var pool = JobPool()
+    var mcp = McpServerV2(workspace_root=ws)
+    _mcp_init(mcp, studio, assets, pool)
+
+    # 1. Strict allowlist in scene.batch_apply: disk/process/network/PIE tools are rejected & rolled back.
+    var base_hash = studio.state_hash()
+    var base_cnt = studio.live_entity_count()
+    var disallowed: List[String] = [
+        "scene.save",
+        "asset.import",
+        "assets.list_and_cook",
+        "procedural.generate_asset",
+        "render.capture_viewport",
+        "code.build_hot_reload",
+        "project.package",
+        "scene.load",
+        "studio.pie_control",
+        "studio.undo_redo",
+        "scene.batch_apply",
+        "physics.step_deterministic",
+        "nav.bake",
+    ]
+    for i in range(len(disallowed)):
+        var tool = disallowed[i]
+        var batch = (
+            '{"ops":[{"tool":"procedural.create_mesh","arguments":{"name":"TempBox","shape":"box"}},'
+            + '{"tool":"' + tool + '","arguments":{"path":"build/x.flscn","output_path":"build/x.png","preset":"material_orb"}}]}'
+        )
+        var r = _mcp_call(mcp, studio, assets, pool, 100 + i, "scene.batch_apply", batch)
+        assert_true(r.find('"isError":true') >= 0, "disallowed tool must fail in batch_apply: " + tool + " -> " + r)
+        assert_true(r.find("allowlist") >= 0, "error must cite allowlist for " + tool + ": " + r)
+        assert_equal(studio.live_entity_count(), base_cnt)
+        assert_equal(studio.state_hash(), base_hash)
+    assert_equal(len(studio.undo_stack), 0)
+
+    # 2. _capture_writes_outside_scratch path normalization under MCP_GATE_MUTATING:
+    # clean build/ and captures/ are read-only; traversal (build/../src/x.png) or outside scratch is gated.
+    mcp.set_gate_mode(MCP_GATE_MUTATING)
+    var cap_ok = _mcp_call(
+        mcp, studio, assets, pool, 200, "render.capture_viewport",
+        '{"output_path":"build/safe_shot.png","width":64,"height":64}',
+    )
+    assert_true(_extract_result_ok(cap_ok), "build/ capture must be read-only under MCP_GATE_MUTATING: " + cap_ok)
+
+    var cap_trav = _mcp_call(
+        mcp, studio, assets, pool, 201, "render.capture_viewport",
+        '{"output_path":"build/../src/escape.png","width":64,"height":64}',
+    )
+    assert_true(
+        cap_trav.find("approval_required") >= 0,
+        "build/../src/escape.png traversal must be gated as outside scratch: " + cap_trav,
+    )
+
+    var cap_outside = _mcp_call(
+        mcp, studio, assets, pool, 202, "render.capture_viewport",
+        '{"output_path":"src/overwrite.png","width":64,"height":64}',
+    )
+    assert_true(
+        cap_outside.find("approval_required") >= 0,
+        "src/overwrite.png must be gated as outside scratch: " + cap_outside,
+    )
+
+    # 3. tools/list declares editor_id in inputSchema for all entity-targeting tools.
+    mcp.set_gate_mode(MCP_GATE_AUTO)
+    var list_resp = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":300,"method":"tools/list","params":{}}',
+        studio,
+        assets,
+        pool,
+    )
+    var rb = List[UInt8](list_resp.as_bytes())
+    var ldoc = parse_json(rb)
+    assert_true(ldoc.valid and ldoc.root >= 0, "tools/list must return valid JSON")
+    var res_n = ldoc.object_get(ldoc.root, "result")
+    var tools_n = ldoc.object_get(res_n, "tools")
+    var n_tools = ldoc.array_size(tools_n)
+    assert_true(n_tools >= 38, "expected all 38 tools in tools/list, got " + String(n_tools))
+    var entity_tools: List[String] = [
+        "ecs.patch_components",
+        "ecs.despawn_entity",
+        "render.configure_npr_cel",
+        "scene.set_entity_enabled",
+        "entity.set_transform",
+        "material.assign",
+        "physics.trigger_events",
+        "anim.set_state",
+        "material.create_procedural",
+    ]
+    for ei in range(len(entity_tools)):
+        var want = entity_tools[ei]
+        var found_ed = False
+        for ti in range(n_tools):
+            var tn = ldoc.at(tools_n, ti)
+            if ldoc.text(ldoc.object_get(tn, "name"), "") == want:
+                var schema_n = ldoc.object_get(tn, "inputSchema")
+                var props_n = ldoc.object_get(schema_n, "properties")
+                if props_n >= 0 and ldoc.object_get(props_n, "editor_id") >= 0:
+                    found_ed = True
+                break
+        assert_true(found_ed, "tool inputSchema missing editor_id property: " + want)
+
+
+def test_flscnb_binary_art_env_and_camera_roundtrip() raises:
+    var ws = _make_tmp_dir("flscnb_art")
+    var studio = FlintStudioState(
+        headless=True,
+        render_tier=RENDER_TIER_0_HEADLESS_SIMD,
+        width=160,
+        height=120,
+        worker_threads=0,
+    )
+    var assets = AssetServer()
+    var pool = JobPool()
+    var mcp = McpServerV2(workspace_root=ws)
+    _mcp_init(mcp, studio, assets, pool)
+
+    # Author distinctive mood, atmosphere, entity, and camera state.
+    assert_true(_extract_result_ok(_mcp_call(mcp, studio, assets, pool, 1, "scene.set_mood", '{"mood":"neon_rain"}')))
+    assert_true(_extract_result_ok(_mcp_call(mcp, studio, assets, pool, 2, "render.set_atmosphere", '{"fog_density":0.042,"sun_elevation":18.0}')))
+    assert_true(_extract_result_ok(_mcp_call(mcp, studio, assets, pool, 3, "camera.set_view", '{"eye":[6.0,4.0,8.0],"target":[0.0,1.0,0.0],"fov":42.0}')))
+    assert_true(_extract_result_ok(_mcp_call(mcp, studio, assets, pool, 4, "procedural.create_mesh", '{"name":"BinCube","shape":"box"}')))
+
+    var env_hash = studio.art_env.hash64()
+    var cam_pos = studio.cam_pos
+    var cam_tgt = studio.cam_target
+    var fov = studio.fov_y_deg
+    var cnt = studio.live_entity_count()
+
+    # Save binary .flscnb (embeds SART v1 chunk cleanly after SCENE_BIN_MAGIC).
+    var bin_path = ws + "/art_roundtrip.flscnb"
+    assert_true(_extract_result_ok(_mcp_call(mcp, studio, assets, pool, 5, "scene.save", '{"path":"' + bin_path + '"}')))
+    var raw_bin = read_bytes(bin_path)
+    assert_true(len(raw_bin) > 0)
+
+    # Plain Scene.load_flscnb_bytes still reads the binary scene with zero extra entities.
+    var probe_world = World()
+    studio.registry.ensure_registered_in_world(probe_world)
+    var probe_scene = Scene()
+    var loaded_ents = probe_scene.load_flscnb_bytes(probe_world, studio.registry, raw_bin, clear_existing=True)
+    assert_equal(len(loaded_ents), cnt)
+
+    # Mutate mood + camera, then reload .flscnb and verify exact restoration.
+    assert_true(_extract_result_ok(_mcp_call(mcp, studio, assets, pool, 6, "scene.set_mood", '{"mood":"void_gallery"}')))
+    assert_true(_extract_result_ok(_mcp_call(mcp, studio, assets, pool, 7, "camera.set_view", '{"eye":[-3.0,2.0,-3.0],"target":[1.0,0.0,0.0],"fov":68.0}')))
+    assert_equal(studio.art_env.mood_name, "void_gallery")
+
+    assert_true(_extract_result_ok(_mcp_call(mcp, studio, assets, pool, 8, "scene.load", '{"path":"' + bin_path + '"}')))
+    assert_equal(studio.live_entity_count(), cnt)
+    assert_equal(studio.art_env.mood_name, "neon_rain")
+    assert_equal(studio.art_env.hash64(), env_hash)
+    assert_true((studio.cam_pos - cam_pos).length() < Float32(1e-3))
+    assert_true((studio.cam_target - cam_tgt).length() < Float32(1e-3))
+    assert_true(abs(studio.fov_y_deg - fov) < Float32(1e-3))
+
+    # Legacy plain .flscnb without SART chunk resets art_env.has_override to False.
+    var legacy_bin = ws + "/legacy_plain.flscnb"
+    var legacy_scn = Scene()
+    assert_true(legacy_scn.save_flscnb_file(legacy_bin, studio.app.world, studio.registry))
+    assert_true(_extract_result_ok(_mcp_call(mcp, studio, assets, pool, 9, "scene.load", '{"path":"' + legacy_bin + '"}')))
+    assert_false(studio.art_env.has_override)
+
+    _ = remove_file(bin_path)
+    _ = remove_file(legacy_bin)
+
+
+def test_rgbmocap_studio_workflow_honest() raises:
+    var ws = _make_tmp_dir("mocap_honest")
+    var studio = FlintStudioState(
+        headless=True,
+        render_tier=RENDER_TIER_0_HEADLESS_SIMD,
+        width=160,
+        height=120,
+        worker_threads=0,
+    )
+    studio.ensure_mocap_initialized()
+    assert_true(len(studio.mocap.backends) == 2)
+    assert_true(studio.mocap.backends[0].runner_available, "GEM-X runner is available")
+    assert_false(studio.mocap.backends[1].runner_available, "RTMPose+MotionBERT must be marked runner_available=False")
+    assert_true(studio.mocap.backends[1].status_detail.find("experimental") >= 0)
+
+    # Selecting experimental RTMPose backend refuses capture honestly.
+    studio.mocap.selected_backend = MOCAP_BACKEND_RTMPOSE_MBERT
+    studio._trigger_mocap_capture()
+    assert_true(studio.mocap.status_message.find("unavailable") >= 0, studio.mocap.status_message)
+
+    # Non-rigged entity gets an honest root-pose preview label (never claiming 78 channels attached).
+    studio.mocap.load_demo_take(24, Float32(30.0))
+    var unrigged = studio.spawn_entity("PlainProp")
+    studio.select_entity(unrigged)
+    assert_true(studio._apply_mocap_to_selected_entity())
+    assert_true(
+        studio.mocap.status_message.find("Root-pose preview") >= 0,
+        "non-rigged apply must be labeled as Root-pose preview: " + studio.mocap.status_message,
+    )
+
+    # Rigged entity (with SkeletonComponent) actually attaches AnimatorComponent + AnimAssetCache clip.
+    var rigged = studio.spawn_entity("RiggedHero")
+    var rigged_e = studio.resolve_entity(rigged)
+    var skel = SkeletonInstance(77)
+    _ = studio.app.world.insert[SkeletonComponent](rigged_e, SkeletonComponent(0, skel^, True))
+    studio.select_entity(rigged)
+    assert_true(studio._apply_mocap_to_selected_entity())
+    assert_true(studio.mocap.status_message.find("Attached") >= 0, studio.mocap.status_message)
+    assert_true(studio.app.world.has[AnimatorComponent](rigged_e), "AnimatorComponent must be attached")
+    var sk_ptr = studio.app.world.get_ptr[SkeletonComponent](rigged_e)
+    var ac_cache = studio.app.resources.get_ptr[AnimAssetCache]()
+    assert_true(Bool(sk_ptr) and Bool(ac_cache))
+    var mid = sk_ptr.value()[unsafe_offset=0].model_id
+    assert_true(mid != 0 and ac_cache.value()[unsafe_offset=0].find_model(mid) >= 0, "clip must be registered in AnimAssetCache")
+
+    # GLB export writes a genuine glTF 2.0 .glb binary (never silently writing BVH under .glb).
+    studio.mocap.output_bvh_path = ws + "/take_out.bvh"
+    assert_true(studio._export_mocap_take(as_glb=True))
+    var glb_path = ws + "/take_out.glb"
+    var glb_bytes = read_bytes(glb_path)
+    assert_true(len(glb_bytes) > 64, "GLB export must produce non-empty .glb")
+    assert_true(
+        glb_bytes[0] == 0x67 and glb_bytes[1] == 0x6C and glb_bytes[2] == 0x54 and glb_bytes[3] == 0x46,
+        "GLB must start with glTF magic header",
+    )
+    var parsed_glb = parse_native_glb(glb_bytes)
+    assert_equal(len(parsed_glb.nodes), 77)
+    assert_equal(len(parsed_glb.animations), 1)
+    assert_true(len(parsed_glb.animations[0].channels) >= 77)
+    _ = remove_file(glb_path)
+
+
+def test_ui_scroll_view_flexbox_and_bidi_grapheme_text_input() raises:
+    # 1. Scroll-view Flexbox: grow=1 children inside a FLEX_ROW inside begin_scroll_view
+    #    receive solved FlexTree rects and translate immediately with scroll_y (zero bypass, zero lag).
+    var ui = UiContext()
+    var inp = InputState()
+    var r_a_f2 = RectF()
+    var r_b_f2 = RectF()
+    var r_a_f3 = RectF()
+    for fr in range(3):
+        inp.begin_frame()
+        if fr == 2:
+            inp.move_mouse(60.0, 40.0)
+            inp.wheel = Float32(-1.0)
+        ui.begin_frame(inp, 800.0, 600.0)
+        ui.begin_scroll_view("sv_flex", Float32(320.0), Float32(100.0))
+        ui.begin_box("row_flex", FlexStyle.row(gap=10.0, pad=0.0))
+        var ra = ui._alloc_item_rect(ui.widget_id("child_a"), Float32(0.0), Float32(24.0), grow=Float32(1.0))
+        var rb = ui._alloc_item_rect(ui.widget_id("child_b"), Float32(0.0), Float32(24.0), grow=Float32(1.0))
+        ui.end_box()
+        for k in range(6):
+            _ = ui._alloc_item_rect(ui.widget_id("pad_" + String(k)), Float32(100.0), Float32(28.0))
+        ui.end_scroll_view()
+        ui.end_frame()
+        if fr == 1:
+            r_a_f2 = ra
+            r_b_f2 = rb
+        elif fr == 2:
+            r_a_f3 = ra
+    assert_true(abs(r_a_f2.w - r_b_f2.w) < Float32(1.0), "grow=1 children in scroll_view row must split width equally")
+    assert_true(r_a_f2.w > Float32(100.0), "grow=1 child width must reflect Flexbox solve, got " + String(r_a_f2.w))
+    assert_true(r_b_f2.x >= r_a_f2.right() + Float32(9.0), "FLEX_ROW gap must be honored inside scroll_view")
+    assert_true(r_a_f3.y < r_a_f2.y - Float32(10.0), "scroll wheel must translate FlexTree child rect on the same frame")
+
+    # 2. Grapheme-cluster boundaries in text_input (combining acute + ZWJ emoji sequence).
+    var ui2 = UiContext()
+    var inp2 = InputState()
+    var comb_codes: List[Int] = [0x61, 0x65, 0x0301, 0x62]  # "a" + "e\u0301" + "b"
+    var comb_txt = encode_utf8(comb_codes)
+    inp2.begin_frame()
+    ui2.begin_frame(inp2, 600.0, 400.0)
+    var tid = ui2.widget_id("g_in")
+    ui2.focused_id = tid
+    _ = ui2.text_input("g_in", comb_txt, 260.0)
+    ui2.end_frame()
+    # End -> cursor at 4; Left -> 3 (before 'b'); Left -> 1 (skips entire e+\u0301 cluster!)
+    inp2.begin_frame()
+    inp2.set_key(UI_KEY_END, True)
+    ui2.begin_frame(inp2, 600.0, 400.0)
+    _ = ui2.text_input("g_in", comb_txt, 260.0)
+    ui2.end_frame()
+    assert_equal(ui2.text_cursor_codepoint("g_in"), 4)
+
+    inp2.begin_frame()
+    inp2.set_key(UI_KEY_END, False)
+    inp2.set_key(UI_KEY_LEFT, True)
+    ui2.begin_frame(inp2, 600.0, 400.0)
+    _ = ui2.text_input("g_in", comb_txt, 260.0)
+    ui2.end_frame()
+    assert_equal(ui2.text_cursor_codepoint("g_in"), 3)
+
+    inp2.begin_frame()
+    inp2.set_key(UI_KEY_LEFT, False)
+    ui2.begin_frame(inp2, 600.0, 400.0)
+    _ = ui2.text_input("g_in", comb_txt, 260.0)
+    ui2.end_frame()
+    inp2.begin_frame()
+    inp2.set_key(UI_KEY_LEFT, True)
+    ui2.begin_frame(inp2, 600.0, 400.0)
+    _ = ui2.text_input("g_in", comb_txt, 260.0)
+    ui2.end_frame()
+    assert_equal(ui2.text_cursor_codepoint("g_in"), 1, "Left must not split combining mark cluster e+U+0301")
+
+    # Forward Delete at index 1 deletes the entire e+U+0301 grapheme cluster -> "ab".
+    inp2.begin_frame()
+    inp2.set_key(UI_KEY_LEFT, False)
+    inp2.set_key(UI_KEY_DELETE, True)
+    ui2.begin_frame(inp2, 600.0, 400.0)
+    _ = ui2.text_input("g_in", comb_txt, 260.0)
+    ui2.end_frame()
+    assert_equal(comb_txt, "ab")
+
+    # ZWJ sequence: "x" + woman + ZWJ + rocket + "y" -> Backspace removes entire ZWJ cluster at once.
+    var zwj_codes: List[Int] = [0x78, 0x1F469, 0x200D, 0x1F680, 0x79]
+    var zwj_txt = encode_utf8(zwj_codes)
+    inp2.begin_frame()
+    inp2.set_key(UI_KEY_DELETE, False)
+    inp2.set_key(UI_KEY_END, True)
+    ui2.begin_frame(inp2, 600.0, 400.0)
+    ui2.focused_id = ui2.widget_id("z_in")
+    _ = ui2.text_input("z_in", zwj_txt, 260.0)
+    ui2.end_frame()
+    inp2.begin_frame()
+    inp2.set_key(UI_KEY_END, False)
+    inp2.set_key(UI_KEY_LEFT, True)
+    ui2.begin_frame(inp2, 600.0, 400.0)
+    _ = ui2.text_input("z_in", zwj_txt, 260.0)
+    ui2.end_frame()
+    assert_equal(ui2.text_cursor_codepoint("z_in"), 4)
+    inp2.begin_frame()
+    inp2.set_key(UI_KEY_LEFT, False)
+    inp2.set_key(UI_KEY_BACKSPACE, True)
+    ui2.begin_frame(inp2, 600.0, 400.0)
+    _ = ui2.text_input("z_in", zwj_txt, 260.0)
+    ui2.end_frame()
+    assert_equal(zwj_txt, "xy", "Backspace must delete entire ZWJ cluster without leaving orphan ZWJ")
+
+    # 3. BiDi visual layout & hit-testing (RTL Hebrew "שלום" = 4 codepoints).
+    var rtl_codes: List[Int] = [0x05E9, 0x05DC, 0x05D5, 0x05DD]
+    var rtl_txt = encode_utf8(rtl_codes)
+    var laid = ui2._layout_text_visual_spans(rtl_txt, rtl_codes, Float32(14.0))
+    assert_equal(len(laid[0]), 4)
+    assert_true(laid[2], "Hebrew string must resolve as RTL base direction")
+    assert_true(laid[0][0].rtl and laid[0][0].start_cp == 3, "visual leftmost RTL span must be last logical char")
+    assert_true(laid[0][3].rtl and laid[0][3].start_cp == 0, "visual rightmost RTL span must be first logical char")
+    var cx0 = UiContext._caret_x_for_cp(laid[0], laid[1], laid[2], 0, 4)
+    var cx4 = UiContext._caret_x_for_cp(laid[0], laid[1], laid[2], 4, 4)
+    assert_true(cx0 > cx4, "RTL logical start (0) must be visually right of logical end (4)")
+    var hit_left = UiContext._hit_test_visual_x(laid[0], laid[1], laid[2], Float32(0.5), 4)
+    var hit_right = UiContext._hit_test_visual_x(laid[0], laid[1], laid[2], laid[1] - Float32(0.5), 4)
+    assert_equal(hit_left, 4, "clicking far left of RTL text must hit logical end")
+    assert_equal(hit_right, 0, "clicking far right of RTL text must hit logical start")
+
+
 def main() raises:
     test_art_mcp_tools_registered_and_mutating()
     print("[PASS] test_art_mcp_tools_registered_and_mutating")
@@ -1033,4 +1407,12 @@ def main() raises:
     print("[PASS] test_set_atmosphere_and_param_aliases_adversarial")
     test_create_procedural_pbr_and_atmosphere_edge_guards()
     print("[PASS] test_create_procedural_pbr_and_atmosphere_edge_guards")
-    print("[ALL PASS] M4B Studio Art MCP v2 Regression Suite (9/9)")
+    test_batch_apply_strict_allowlist_capture_gate_and_editor_id_schema()
+    print("[PASS] test_batch_apply_strict_allowlist_capture_gate_and_editor_id_schema")
+    test_flscnb_binary_art_env_and_camera_roundtrip()
+    print("[PASS] test_flscnb_binary_art_env_and_camera_roundtrip")
+    test_rgbmocap_studio_workflow_honest()
+    print("[PASS] test_rgbmocap_studio_workflow_honest")
+    test_ui_scroll_view_flexbox_and_bidi_grapheme_text_input()
+    print("[PASS] test_ui_scroll_view_flexbox_and_bidi_grapheme_text_input")
+    print("[ALL PASS] M4B Studio Art MCP v2 + Wave 1E Regression Suite (13/13)")
