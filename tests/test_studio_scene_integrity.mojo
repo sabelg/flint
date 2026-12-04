@@ -19,17 +19,28 @@ from std.math import abs
 from std.testing import assert_equal, assert_false, assert_true
 
 from flint.core.lz4 import lz4_pack, lz4_unpack
-from flint.core.math import Vec3
+from flint.core.math import Quat, Vec3
+from flint.devtools.mcp_transport import McpToolEvent
 from flint.platform.os import FAULT_SHORT_WRITE, file_size, make_dirs, read_bytes, write_bytes, write_file_durable
 from flint.core.serial import BlobWriter
 from flint.render.plugin import MeshRendererComponent, PointLightComponent
 from flint.nav.plugin import NavAgentComponent
 from flint.scene.scene import Scene
+from flint.scene.transform_hierarchy import LocalTransform
 from flint.studio import FlintStudioState
+from flint.studio.agent_bridge import BridgedMcpEvent
 from flint.studio.agent_bus import APPROVAL_EDITS, ROLE_SCENE_BUILDER, STEP_REVERTED
-from flint.studio.agent_panel import AgentPanelAction, PANEL_ACT_REVERT_STEP
+from flint.studio.agent_panel import AgentPanelAction, PANEL_ACT_APPROVE, PANEL_ACT_REVERT_STEP
 from flint.studio.gizmo import GIZMO_MODE_TRANSLATE, GIZMO_TARGET_PX, gizmo_world_scale, project_world_to_viewport
-from flint.studio.studio_app import MAX_UNDO_BLOB_BYTES, MAX_UNDO_STACK, SPAWN_CARD_POINT_LIGHT, StudioEntityMetaComponent
+from flint.studio.studio_app import (
+    COLLIDER_SPHERE,
+    FIELD_STRING,
+    InspectedField,
+    MAX_UNDO_BLOB_BYTES,
+    MAX_UNDO_STACK,
+    SPAWN_CARD_POINT_LIGHT,
+    StudioEntityMetaComponent,
+)
 from flint.studio.viewport_transform import ViewportTransform
 from flint.ui.flexbox_dock import RectF
 
@@ -623,6 +634,152 @@ def test_undo_byte_budget_evicts_oldest() raises:
     assert_true(studio.redo())
 
 
+def test_single_entity_delta_undo_redo_and_clean_state() raises:
+    """Single-entity transform/name/material edits use compact `EDLT` delta transactions instead of full
+    world LZ4 blobs, preserve exact undo/redo/coalescing/clean-state semantics, and interleave cleanly
+    with full-world structural transactions."""
+    var d = _run_dir("delta_undo")
+    var studio = FlintStudioState()
+    studio.project_root = d
+    var e0 = studio.spawn_entity("Target", Vec3(1.0, 2.0, 3.0))
+    for i in range(8):
+        _ = studio.spawn_entity("Prop_" + String(i), Vec3(Float32(i + 2), 0.0, 0.0))
+    assert_true(studio.save_scene_file(d + "/delta.flscnb"))
+    assert_false(studio.dirty, "saved scene starts clean")
+
+    var saved_hash = studio.state_hash()
+    var spawn_tx_bytes = studio.undo_stack[len(studio.undo_stack) - 1].approx_bytes()
+    var undo_base = len(studio.undo_stack)
+
+    # 1. Single-entity transform edit -> delta transaction
+    assert_true(
+        studio.set_entity_transform(e0, Vec3(10.0, 5.0, -2.0), Quat.identity(), Vec3(2.0, 2.0, 2.0))
+    )
+    assert_true(studio.dirty)
+    assert_equal(len(studio.undo_stack), undo_base + 1)
+    ref tx_xf = studio.undo_stack[len(studio.undo_stack) - 1]
+    assert_true(tx_xf.is_entity_delta, "transform edit must use entity delta")
+    assert_equal(len(tx_xf.before_world_blob), 0, "delta tx must not capture full before_world_blob")
+    assert_equal(len(tx_xf.after_world_blob), 0, "delta tx must not capture full after_world_blob")
+    assert_true(len(tx_xf.before_delta_blob) > 0 and len(tx_xf.after_delta_blob) > 0)
+    assert_true(tx_xf.approx_bytes() < spawn_tx_bytes, "delta tx should be smaller than full world snapshot")
+
+    # 2. Coalesced material slider ticks -> single delta entry
+    var ck = UInt64(9001)
+    for k in range(5):
+        var upd = studio.entities[e0].copy()
+        upd.roughness = Float32(0.15) + Float32(k) * Float32(0.15)
+        upd.base_color = Vec3(Float32(0.2 + Float64(k) * 0.15), Float32(0.5), Float32(0.8))
+        assert_true(studio.commit_node_edit(e0, upd^, "Roughness", coalesce_key=ck))
+    assert_equal(len(studio.undo_stack), undo_base + 2, "slider ticks coalesce into one delta entry")
+    assert_true(studio.undo_stack[len(studio.undo_stack) - 1].is_entity_delta)
+
+    # 3. Single-entity name patch -> delta transaction
+    var name_f = InspectedField("name", FIELD_STRING)
+    name_f.s_val = "RenamedTarget"
+    assert_true(studio.patch_entity_field(e0, "name", name_f))
+    assert_equal(len(studio.undo_stack), undo_base + 3)
+    assert_true(studio.undo_stack[len(studio.undo_stack) - 1].is_entity_delta)
+    assert_equal(studio.entities[e0].name, "RenamedTarget")
+
+    # 4. Structural edit (collider kind change) -> full-world snapshot, interleaved with deltas
+    var col_upd = studio.entities[e0].copy()
+    col_upd.collider_kind = COLLIDER_SPHERE
+    assert_true(studio.commit_node_edit(e0, col_upd^, "Change Collider"))
+    assert_equal(len(studio.undo_stack), undo_base + 4)
+    assert_false(studio.undo_stack[len(studio.undo_stack) - 1].is_entity_delta, "collider edit stays full-world")
+    var after_all_hash = studio.state_hash()
+
+    # Undo all 4 steps -> back to exact saved clean state
+    assert_true(studio.undo())
+    assert_equal(studio.entities[e0].name, "RenamedTarget")
+    assert_true(studio.undo())
+    assert_equal(studio.entities[e0].name, "Target")
+    assert_true(abs(studio.entities[e0].roughness - Float32(0.75)) < Float32(1.0e-4))
+    assert_true(studio.undo())
+    assert_true(abs(studio.entities[e0].translation.x - Float32(10.0)) < Float32(1.0e-4))
+    assert_true(studio.undo())
+    assert_false(studio.dirty, "undoing all delta edits back to save point restores clean state")
+    assert_equal(studio.state_hash(), saved_hash, "state_hash matches saved state bit-for-bit")
+    assert_true(abs(studio.entities[e0].translation.x - Float32(1.0)) < Float32(1.0e-4))
+
+    # Redo all 4 steps -> exact final state
+    for _ in range(4):
+        assert_true(studio.redo())
+    assert_true(studio.dirty)
+    assert_equal(studio.state_hash(), after_all_hash, "redoing all delta+structural edits matches final hash")
+    assert_equal(studio.entities[e0].name, "RenamedTarget")
+    assert_equal(studio.entities[e0].collider_kind, COLLIDER_SPHERE)
+
+
+def test_dirty_entity_compat_view_refresh() raises:
+    """`_sync_compat_view_entity` updates a single entity slot in O(1) and only bumps `scene_version`
+    when outline-visible metadata (name/flags/parent) changes."""
+    var studio = FlintStudioState()
+    var e0 = studio.spawn_entity("Alpha", Vec3(0.0, 0.0, 0.0))
+    var e1 = studio.spawn_entity("Beta", Vec3(5.0, 0.0, 0.0))
+    studio._sync_compat_view()
+    var ver0 = studio.scene_version
+
+    # Mutate LocalTransform directly on e0 and run single-entity sync
+    var ent0 = studio.resolve_entity(e0)
+    _ = studio.app.world.insert[LocalTransform](ent0, LocalTransform(Vec3(7.0, 8.0, 9.0), Quat.identity(), Vec3(1.0, 1.0, 1.0)))
+    studio._sync_compat_view_entity(e0)
+    assert_true(abs(studio.entities[e0].translation.x - Float32(7.0)) < Float32(1.0e-4))
+    assert_true(abs(studio.entities[e1].translation.x - Float32(5.0)) < Float32(1.0e-4))
+    assert_equal(studio.scene_version, ver0, "pure transform refresh must not bump outline scene_version")
+
+    # Mutate StudioEntityMetaComponent name directly on e0 -> bumps scene_version
+    var meta_opt = studio.app.world.get_ptr_mut[StudioEntityMetaComponent](ent0)
+    assert_true(Bool(meta_opt))
+    meta_opt.value()[unsafe_offset=0].name = "AlphaRenamed"
+    studio._sync_compat_view_entity(e0)
+    assert_equal(studio.entities[e0].name, "AlphaRenamed")
+    assert_true(studio.scene_version > ver0, "outline metadata change must bump scene_version")
+
+
+def test_unified_mcp_tool_event_and_replay_queue() raises:
+    """`McpToolEvent` (from `flint.devtools.mcp_transport`) is directly ingested by `FlintStudioState`
+    without bridging, aliases `BridgedMcpEvent`, and drives the unified `mcp_replay_queue`."""
+    var studio = FlintStudioState()
+    var aid = studio.agent_bus.create_session(ROLE_SCENE_BUILDER, "UnifiedAgent", APPROVAL_EDITS)
+
+    var ev = McpToolEvent(
+        seq=UInt64(42),
+        tool_name="ecs.spawn_entity",
+        params_json='{"name":"ReplayBox"}',
+        result_json='{"ok":false,"gated":true}',
+        ok=False,
+        is_mutating=True,
+        blocked_by_gate=True,
+        agent_id=aid,
+    )
+    ev.client_key = 7
+    ev.client_name = "test-client"
+    # Verify BridgedMcpEvent is the exact same unified type as McpToolEvent
+    var evs = List[BridgedMcpEvent]()
+    evs.append(ev^)
+    var n = studio.ingest_mcp_events(evs^)
+    assert_equal(n, 1)
+    assert_equal(len(studio.agent_bus.pending_approvals), 1)
+    var pa_id = studio.agent_bus.pending_approvals[0].approval_id
+    assert_equal(studio.agent_bus.pending_approvals[0].mcp_client_key, 7)
+
+    # Approve -> queues a typed McpToolEvent in mcp_replay_queue
+    var act = AgentPanelAction(PANEL_ACT_APPROVE)
+    act.approval_id = pa_id
+    studio.apply_agent_panel_action(act)
+    assert_equal(len(studio.mcp_replay_queue), 1, "approval queued into unified mcp_replay_queue")
+    assert_equal(studio.mcp_replay_queue[0].effective_client_key(), 7)
+    assert_equal(studio.mcp_replay_queue[0].tool_name, "ecs.spawn_entity")
+    assert_equal(studio.mcp_replay_queue[0].params_json, '{"name":"ReplayBox"}')
+
+    var replays = studio.take_mcp_replays()
+    assert_equal(len(replays), 1)
+    assert_equal(len(studio.mcp_replay_queue), 0)
+    assert_equal(len(studio.mcp_replay_tool), 0, "take_mcp_replays clears legacy mirrors too")
+
+
 def main() raises:
     test_interrupted_write_keeps_old_file()
     print("[PASS] test_interrupted_write_keeps_old_file")
@@ -654,4 +811,10 @@ def main() raises:
     print("[PASS] test_pre_v3_meta_still_loads")
     test_undo_byte_budget_evicts_oldest()
     print("[PASS] test_undo_byte_budget_evicts_oldest")
+    test_single_entity_delta_undo_redo_and_clean_state()
+    print("[PASS] test_single_entity_delta_undo_redo_and_clean_state")
+    test_dirty_entity_compat_view_refresh()
+    print("[PASS] test_dirty_entity_compat_view_refresh")
+    test_unified_mcp_tool_event_and_replay_queue()
+    print("[PASS] test_unified_mcp_tool_event_and_replay_queue")
     print("[PASS] test_studio_scene_integrity: scene data integrity, undo and save hold")
