@@ -19,14 +19,14 @@ Scheduler safety rules:
   participates in the conflict check exactly like component bits.
 - Every system runs inside its own profiler zone (named after the system) when the app profiler is on.
 """
-from std.collections import List
+from std.collections import Dict, List
 from std.ffi import external_call
 from std.math import isfinite, min, max
 from std.sys import size_of
 from std.time import monotonic
 from flint.core.crash import install_crash_handler
 from flint.core.ecs import run_parallel_ctx
-from flint.core.jobs import JobPool, MAX_DEPENDENTS, NO_JOB, default_worker_count
+from flint.core.jobs import JobPool, NO_JOB, default_worker_count
 from flint.core.profiler import ProfileTimeline, Profiler, ZONE_NONE, profile_ticks
 from flint.core.rng import DetRng
 from flint.ecs.world import (
@@ -106,7 +106,7 @@ struct Resources(Movable):
         self.index_vals = List[Int]()
 
     def __deinit__(deinit self):
-        for i in range(len(self.slots)):
+        for i in range(len(self.slots) - 1, -1, -1):
             self.slots[i].drop_value()
             if self.slots[i].ptr != 0:
                 external_call["free", NoneType](self.slots[i].ptr)
@@ -230,12 +230,38 @@ struct Resources(Movable):
             var idx = self.find_index(before.resource_id)
             if idx >= 0:
                 ref now = self.slots[idx]
-                if now.byte_size == before.byte_size and now.ptr != 0:
-                    _ = external_call["memcpy", Int](now.ptr, before.ptr, before.byte_size)
+                if not now.is_pod or now.has_drop:
+                    now.drop_value()
+                    now.has_drop = False
+                    now.is_pod = True
+                    now.drop_fn = _noop_res_drop
+                if (
+                    now.byte_size == before.byte_size
+                    and now.ptr != 0
+                    and (before.byte_size == 0 or before.ptr != 0)
+                ):
+                    if before.byte_size > 0:
+                        _ = external_call["memcpy", Int](now.ptr, before.ptr, before.byte_size)
                 else:
                     # Reuse the owned checkpoint allocation even under memory pressure.
                     swap(now.ptr, before.ptr)
                     swap(now.byte_size, before.byte_size)
+            else:
+                # Re-insert a POD resource that was removed during the failed transition.
+                var new_idx = len(self.slots)
+                self.slots.append(
+                    _ResourceSlot(
+                        before.resource_id,
+                        before.ptr,
+                        before.byte_size,
+                        False,
+                        True,
+                        _noop_res_drop,
+                    )
+                )
+                before.ptr = 0
+                before.byte_size = 0
+                self._index_insert(before.resource_id, new_idx)
 
     def byte_size_of(self, res_id: UInt64) -> Int:
         var idx = self.find_index(res_id)
@@ -493,17 +519,96 @@ struct _CompiledNode(Copyable, Movable):
         self.dependents = copy.dependents.copy()
 
 
+@always_inline
+def _min_heap_push(mut heap: List[Int], val: Int):
+    heap.append(val)
+    var i = len(heap) - 1
+    while i > 0:
+        var p = (i - 1) >> 1
+        if heap[p] <= heap[i]:
+            break
+        var tmp = heap[p]
+        heap[p] = heap[i]
+        heap[i] = tmp
+        i = p
+
+
+@always_inline
+def _min_heap_pop(mut heap: List[Int]) -> Int:
+    var top = heap[0]
+    var last = heap.pop()
+    var n = len(heap)
+    if n > 0:
+        heap[0] = last
+        var i = 0
+        while True:
+            var l = (i << 1) + 1
+            var r = l + 1
+            var sm = i
+            if l < n and heap[l] < heap[sm]:
+                sm = l
+            if r < n and heap[r] < heap[sm]:
+                sm = r
+            if sm == i:
+                break
+            var tmp = heap[i]
+            heap[i] = heap[sm]
+            heap[sm] = tmp
+            i = sm
+    return top
+
+
+@always_inline
+def _bm_test(bm: List[UInt64], row: Int, col: Int, words: Int) -> Bool:
+    return (bm[row * words + (col >> 6)] & (UInt64(1) << UInt64(col & 63))) != 0
+
+
+@always_inline
+def _bm_set(mut bm: List[UInt64], row: Int, col: Int, words: Int):
+    bm[row * words + (col >> 6)] |= UInt64(1) << UInt64(col & 63)
+
+
+@always_inline
+def _bm_or_row(mut bm: List[UInt64], dst_row: Int, src_row: Int, words: Int):
+    var d_off = dst_row * words
+    var s_off = src_row * words
+    for w in range(words):
+        bm[d_off + w] |= bm[s_off + w]
+
+
+def _kahn_topo_order(n: Int, adj: List[List[Int]], indeg_in: List[Int]) -> List[Int]:
+    var indeg = indeg_in.copy()
+    var heap = List[Int](capacity=n)
+    for i in range(n):
+        if indeg[i] == 0:
+            _min_heap_push(heap, i)
+    var order = List[Int](capacity=n)
+    while len(heap) > 0:
+        var u = _min_heap_pop(heap)
+        order.append(u)
+        for e in range(len(adj[u])):
+            var v = adj[u][e]
+            indeg[v] -= 1
+            if indeg[v] == 0:
+                _min_heap_push(heap, v)
+    return order^
+
+
 struct _StageGraph(Movable):
     var systems: List[SystemDescriptor]
     var compiled_nodes: List[_CompiledNode]
     var dirty: Bool
     var relay_count: Int
+    var has_cycle: Bool
+    var compile_error: String
 
     def __init__(out self):
         self.systems = List[SystemDescriptor]()
         self.compiled_nodes = List[_CompiledNode]()
         self.dirty = True
         self.relay_count = 0
+        self.has_cycle = False
+        self.compile_error = String()
 
     @staticmethod
     def _conflicts(a: SystemDescriptor, b: SystemDescriptor) -> Bool:
@@ -523,124 +628,154 @@ struct _StageGraph(Movable):
             return True
         return False
 
+    def _record_cycle_error(mut self, order: List[Int]):
+        var n = len(self.systems)
+        var placed = List[Bool](length=n, fill=False)
+        for i in range(len(order)):
+            placed[order[i]] = True
+        var msg = String("Schedule cycle detected involving systems: ")
+        var first = True
+        for i in range(n):
+            if not placed[i]:
+                if not first:
+                    msg += ", "
+                msg += self.systems[i].name
+                first = False
+        self.has_cycle = True
+        self.compile_error = msg^
+        self.compiled_nodes.clear()
+        self.dirty = False
+        print("[Flint Schedule] ERROR:", self.compile_error)
+
+    def compile_checked(mut self) raises:
+        self.compile()
+        if self.has_cycle:
+            raise Error(self.compile_error)
+
     def compile(mut self):
         if not self.dirty:
             return
         self.compiled_nodes.clear()
         self.relay_count = 0
+        self.has_cycle = False
+        self.compile_error = String()
         var n = len(self.systems)
         if n == 0:
             self.dirty = False
             return
 
-        # Step 1: Build combined dependency graph over 0..n-1 with explicit dependencies taking
-        # precedence and registration-order R/W & W/W conflict edges included before topological sort.
-        var explicit_adj = List[List[Int]](capacity=n)
-        var indegree = List[Int](length=n, fill=0)
-        var step1_reach = List[Bool](length=n * n, fill=False)
+        var words = (n + 63) >> 6
+        var id_to_idx = Dict[Int, Int]()
         for i in range(n):
-            explicit_adj.append(List[Int]())
+            id_to_idx[self.systems[i].id] = i
+
+        # Step 1: Build explicit dependency graph and verify acyclicity via Kahn's algorithm.
+        var exp_adj = List[List[Int]](capacity=n)
+        var exp_indeg = List[Int](length=n, fill=0)
+        var exp_edges = List[UInt64](length=n * words, fill=0)
+        for i in range(n):
+            exp_adj.append(List[Int]())
             self.compiled_nodes.append(_CompiledNode(i))
 
         for j in range(n):
             for k in range(len(self.systems[j].explicit_after)):
                 var target_id = self.systems[j].explicit_after[k]
-                for i in range(n):
-                    if i != j and self.systems[i].id == target_id:
-                        var dup = False
-                        for e in range(len(explicit_adj[i])):
-                            if explicit_adj[i][e] == j:
-                                dup = True
-                                break
-                        if not dup:
-                            explicit_adj[i].append(j)
-                            indegree[j] += 1
-                            step1_reach[i * n + j] = True
-                        break
+                var hit = id_to_idx.get(target_id)
+                if not hit:
+                    continue
+                var i = hit.value()
+                if i == j:
+                    self._record_cycle_error(List[Int]())
+                    return
+                if not _bm_test(exp_edges, i, j, words):
+                    _bm_set(exp_edges, i, j, words)
+                    exp_adj[i].append(j)
+                    exp_indeg[j] += 1
 
-        # Transitive closure of explicit edges so conflict edges never reverse or cycle against them.
-        for mid in range(n):
-            for u in range(n):
-                if step1_reach[u * n + mid]:
-                    for v in range(n):
-                        if step1_reach[mid * n + v]:
-                            step1_reach[u * n + v] = True
+        var exp_order = _kahn_topo_order(n, exp_adj, exp_indeg)
+        if len(exp_order) < n:
+            self._record_cycle_error(exp_order)
+            return
 
-        # Add registration-order conflict edges (i < j) unless j is already ordered before i.
+        # Step 2: Bit-parallel explicit reachability in reverse topological order (O(E * N/64)).
+        var exp_desc = List[UInt64](length=n * words, fill=0)
+        for idx in range(n - 1, -1, -1):
+            var u = exp_order[idx]
+            for e in range(len(exp_adj[u])):
+                var v = exp_adj[u][e]
+                _bm_set(exp_desc, u, v, words)
+                _bm_or_row(exp_desc, u, v, words)
+
+        # Step 3: Combine explicit edges with registration-order conflict edges (i < j) that do
+        # not contradict explicit precedence, then sort via Kahn's algorithm.
+        var comb_adj = List[List[Int]](capacity=n)
+        var comb_indeg = exp_indeg.copy()
+        for i in range(n):
+            comb_adj.append(exp_adj[i].copy())
         for i in range(n):
             for j in range(i + 1, n):
                 if Self._conflicts(self.systems[i], self.systems[j]):
-                    if not step1_reach[j * n + i] and not step1_reach[i * n + j]:
-                        explicit_adj[i].append(j)
-                        indegree[j] += 1
-                        for u in range(n):
-                            if u == i or step1_reach[u * n + i]:
-                                for v in range(n):
-                                    if v == j or step1_reach[j * n + v]:
-                                        step1_reach[u * n + v] = True
+                    if not _bm_test(exp_desc, j, i, words) and not _bm_test(exp_desc, i, j, words):
+                        comb_adj[i].append(j)
+                        comb_indeg[j] += 1
 
-        var order = List[Int](capacity=n)
-        var placed = List[Bool](length=n, fill=False)
-        for _ in range(n):
-            var picked = -1
-            for cand in range(n):
-                if not placed[cand] and indegree[cand] == 0:
-                    picked = cand
-                    break
-            if picked < 0:
-                break
-            placed[picked] = True
-            order.append(picked)
-            for e in range(len(explicit_adj[picked])):
-                var nxt = explicit_adj[picked][e]
-                indegree[nxt] -= 1
+        var order = _kahn_topo_order(n, comb_adj, comb_indeg)
         if len(order) < n:
-            for cand in range(n):
-                if not placed[cand]:
-                    order.append(cand)
+            # Rare diamond interaction between registration-order conflicts and explicit chains:
+            # add conflict edges incrementally with bit-parallel reachability to break any
+            # registration-order reversal cleanly while keeping all explicit edges intact.
+            var dyn_adj = List[List[Int]](capacity=n)
+            var dyn_indeg = exp_indeg.copy()
+            for i in range(n):
+                dyn_adj.append(exp_adj[i].copy())
+            var desc = exp_desc.copy()
+            var anc = List[UInt64](length=n * words, fill=0)
+            for idx in range(n):
+                var u = exp_order[idx]
+                for e in range(len(exp_adj[u])):
+                    var v = exp_adj[u][e]
+                    _bm_set(anc, v, u, words)
+                    _bm_or_row(anc, v, u, words)
+            for i in range(n):
+                for j in range(i + 1, n):
+                    if Self._conflicts(self.systems[i], self.systems[j]):
+                        if not _bm_test(desc, j, i, words) and not _bm_test(desc, i, j, words):
+                            dyn_adj[i].append(j)
+                            dyn_indeg[j] += 1
+                            _bm_set(desc, i, j, words)
+                            _bm_or_row(desc, i, j, words)
+                            _bm_set(anc, j, i, words)
+                            _bm_or_row(anc, j, i, words)
+                            for u in range(n):
+                                if _bm_test(anc, i, u, words):
+                                    _bm_set(desc, u, j, words)
+                                    _bm_or_row(desc, u, j, words)
+                            for v in range(n):
+                                if _bm_test(desc, j, v, words):
+                                    _bm_set(anc, v, i, words)
+                                    _bm_or_row(anc, v, i, words)
+            order = _kahn_topo_order(n, dyn_adj, dyn_indeg)
+            if len(order) < n:
+                self._record_cycle_error(order)
+                return
 
-        # Step 2: Reachability bitmatrix (n x n booleans) in topological order to prune redundant
-        # transitive edges while respecting explicit dependencies and R/W & W/W conflicts.
-        var reach = List[Bool](length=n * n, fill=False)
+        # Step 4: Bit-parallel transitive reduction in topological order (`reach[oj]` holds all
+        # ancestors of `oj` in topological coordinates). JobPool supports dynamic dependent
+        # overflow blocks natively, so no synthetic relay nodes are needed.
+        var reach = List[UInt64](length=n * words, fill=0)
         for oj in range(n):
             var j = order[oj]
             var oi = oj - 1
             while oi >= 0:
                 var i = order[oi]
-                var must_order = Self._conflicts(self.systems[i], self.systems[j])
-                if not must_order:
-                    for k in range(len(self.systems[j].explicit_after)):
-                        if self.systems[j].explicit_after[k] == self.systems[i].id:
-                            must_order = True
-                            break
-                if must_order and not reach[oi * n + oj]:
+                var must_order = _bm_test(exp_edges, i, j, words) or Self._conflicts(
+                    self.systems[i], self.systems[j]
+                )
+                if must_order and not _bm_test(reach, oj, oi, words):
                     self.compiled_nodes[i].dependents.append(j)
-                    reach[oi * n + oj] = True
-                    for o_anc in range(oi):
-                        if reach[o_anc * n + oi]:
-                            reach[o_anc * n + oj] = True
+                    _bm_set(reach, oj, oi, words)
+                    _bm_or_row(reach, oj, oi, words)
                 oi -= 1
-
-        # Automatic JobPool MAX_DEPENDENTS = 16 zero-chunk relay node splitting:
-        # Whenever any node u has > MAX_DEPENDENTS (16) outgoing dependents, keep the first
-        # (MAX_DEPENDENTS - 1) = 15 dependents on u, create a zero-chunk relay node r,
-        # attach u -> r (total 16), and move the remaining dependents onto r (iteratively!).
-        var cursor = 0
-        while cursor < len(self.compiled_nodes):
-            var deg = len(self.compiled_nodes[cursor].dependents)
-            if deg > MAX_DEPENDENTS:
-                var keep = MAX_DEPENDENTS - 1
-                var overflow = List[Int](capacity=deg - keep)
-                for idx in range(keep, deg):
-                    overflow.append(self.compiled_nodes[cursor].dependents[idx])
-                self.compiled_nodes[cursor].dependents.resize(keep, 0)
-                var relay_idx = len(self.compiled_nodes)
-                var relay = _CompiledNode(-1)
-                relay.dependents = overflow^
-                self.compiled_nodes.append(relay^)
-                self.compiled_nodes[cursor].dependents.append(relay_idx)
-                self.relay_count += 1
-            cursor += 1
 
         self.dirty = False
 
@@ -763,6 +898,22 @@ struct Schedule(Movable):
     def compile_all(mut self):
         for s in range(NUM_SCHEDULE_STAGES):
             self.stages[s].compile()
+
+    def compile_all_checked(mut self) raises:
+        for s in range(NUM_SCHEDULE_STAGES):
+            self.stages[s].compile_checked()
+
+    def stage_has_cycle(mut self, stage: Int) -> Bool:
+        if stage < 0 or stage >= NUM_SCHEDULE_STAGES:
+            return False
+        self.stages[stage].compile()
+        return self.stages[stage].has_cycle
+
+    def stage_error(mut self, stage: Int) -> String:
+        if stage < 0 or stage >= NUM_SCHEDULE_STAGES:
+            return String()
+        self.stages[stage].compile()
+        return self.stages[stage].compile_error
 
     def compiled_relay_count(mut self, stage: Int) -> Int:
         if stage < 0 or stage >= NUM_SCHEDULE_STAGES:

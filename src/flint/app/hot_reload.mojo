@@ -12,6 +12,7 @@ from std.collections import List
 from std.ffi import external_call
 from std.math import isfinite, max
 from std.sys import size_of
+from std.sys.info import CompilationTarget
 from flint.core.crash import elf_build_id
 from flint.core.serial import BlobReader, BlobWriter, fourcc
 from flint.ecs.world import (
@@ -25,7 +26,16 @@ from flint.ecs.world import (
 )
 from flint.app.engine_app import Resource, Resources
 from flint.platform.dynlib import dl_open, dl_sym, dl_close, dl_error, RTLD_NOW, RTLD_LOCAL
-from flint.platform.os import close_fd, file_size, get_time, open_path_fd, open_read, remove_file, rename_file
+from flint.platform.os import (
+    close_fd,
+    env_now,
+    file_size,
+    get_time,
+    open_path_fd,
+    open_read,
+    remove_file,
+    rename_file,
+)
 
 comptime FLINT_PLUGIN_API_VERSION: UInt32 = 2
 comptime FLINT_PLUGIN_API_V2_MAGIC: UInt32 = 0x32415046  # "FPA2"
@@ -540,11 +550,127 @@ struct FlintPluginApiV2(Copyable, ImplicitlyCopyable, Movable):
         return tid
 
 
+comptime _HR_O_WRONLY: Int32 = 1
+comptime _HR_O_CREAT: Int32 = 0o100
+comptime _HR_O_EXCL: Int32 = 0o200
+comptime _HR_O_CLOEXEC: Int32 = 0o2000000
+comptime _HR_O_NOFOLLOW: Int32 = 0o400000 if CompilationTarget.is_x86() else 0o100000
+comptime _HR_STAT_MODE_OFF: Int = 24 if CompilationTarget.is_x86() else 16
+comptime _HR_STAT_UID_OFF: Int = 28 if CompilationTarget.is_x86() else 24
+comptime _HR_S_IFMT: UInt32 = 0o170000
+comptime _HR_S_IFDIR: UInt32 = 0o040000
+
+
+def _lstat_mode_uid(path: String) -> Tuple[Bool, UInt32, UInt32]:
+    if path.byte_length() == 0:
+        return (False, UInt32(0), UInt32(0))
+    var owned = path
+    var buf = List[UInt8](length=256, fill=0)
+    if external_call["lstat", Int32](owned.as_c_string_span(), buf.unsafe_ptr()) != 0:
+        _ = len(buf)
+        return (False, UInt32(0), UInt32(0))
+    var base = Int(buf.unsafe_ptr())
+    var mode = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=base + _HR_STAT_MODE_OFF)[unsafe_offset=0]
+    var uid = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=base + _HR_STAT_UID_OFF)[unsafe_offset=0]
+    _ = len(buf)
+    return (True, mode, uid)
+
+
+def _is_private_dir(path: String, my_uid: UInt32) -> Bool:
+    var st = _lstat_mode_uid(path)
+    if not st[0]:
+        return False
+    return (st[1] & _HR_S_IFMT) == _HR_S_IFDIR and st[2] == my_uid and (st[1] & UInt32(0o077)) == UInt32(0)
+
+
+def _mkdir_dir_if_missing(path: String, mode: Int32) -> Bool:
+    var owned = path
+    var rc = external_call["mkdirat", Int32](Int32(-100), owned.as_c_string_span(), mode)
+    if rc == 0:
+        return True
+    var err_ptr = external_call["__errno_location", Pointer[Int32, origin=MutAnyOrigin]]()
+    return Int(err_ptr[unsafe_offset=0]) == 17  # EEXIST
+
+
+def _ensure_private_dir(path: String, my_uid: UInt32) -> Bool:
+    if not _mkdir_dir_if_missing(path, Int32(0o700)):
+        return False
+    var st = _lstat_mode_uid(path)
+    if not st[0] or (st[1] & _HR_S_IFMT) != _HR_S_IFDIR or st[2] != my_uid:
+        return False
+    if (st[1] & UInt32(0o077)) != UInt32(0) or (st[1] & UInt32(0o700)) != UInt32(0o700):
+        var owned = path
+        if external_call["chmod", Int32](owned.as_c_string_span(), UInt32(0o700)) != 0:
+            return False
+    return _is_private_dir(path, my_uid)
+
+
+def _strip_trailing_slash(path: String) -> String:
+    var cur = path
+    while cur.byte_length() > 1 and cur.endswith("/"):
+        var trimmed = String(cur[byte=0 : cur.byte_length() - 1])
+        cur = trimmed^
+    return cur^
+
+
+def _ensure_private_hotreload_dir() -> String:
+    """Returns a verified `0700` user-private staging directory (`$XDG_RUNTIME_DIR/flint-<uid>/hotreload`
+    or `$HOME/.cache/flint/hotreload`, never world-writable `/tmp`)."""
+    var my_uid = external_call["getuid", UInt32]()
+    var xdg = _strip_trailing_slash(env_now("XDG_RUNTIME_DIR"))
+    if xdg.byte_length() > 1 and xdg.startswith("/") and xdg != "/tmp" and not xdg.startswith("/tmp/"):
+        var xst = _lstat_mode_uid(xdg)
+        if xst[0] and (xst[1] & _HR_S_IFMT) == _HR_S_IFDIR:
+            var parent = xdg + "/flint-" + String(Int(my_uid))
+            var leaf = parent + "/hotreload"
+            if _ensure_private_dir(parent, my_uid) and _ensure_private_dir(leaf, my_uid):
+                return leaf^
+    var home = _strip_trailing_slash(env_now("HOME"))
+    if home.byte_length() > 1 and home.startswith("/") and home != "/tmp" and not home.startswith("/tmp/"):
+        var hst = _lstat_mode_uid(home)
+        if hst[0] and (hst[1] & _HR_S_IFMT) == _HR_S_IFDIR:
+            var cache = home + "/.cache"
+            if _mkdir_dir_if_missing(cache, Int32(0o700)):
+                var cst = _lstat_mode_uid(cache)
+                if cst[0] and (cst[1] & _HR_S_IFMT) == _HR_S_IFDIR:
+                    var parent = cache + "/flint"
+                    var leaf = parent + "/hotreload"
+                    if _ensure_private_dir(parent, my_uid) and _ensure_private_dir(leaf, my_uid):
+                        return leaf^
+    return String("")
+
+
+def _sanitize_stage_basename(raw_prefix: String) -> String:
+    var slash = raw_prefix.rfind("/")
+    var name = String(raw_prefix[byte=slash + 1 : raw_prefix.byte_length()]) if slash >= 0 else raw_prefix
+    if name.byte_length() == 0 or name == "." or name == ".." or name.find("..") >= 0:
+        return String("flint-hotreload-gen")
+    return name^
+
+
+def _resolve_safe_stage_prefix(raw_prefix: String) -> String:
+    var my_uid = external_call["getuid", UInt32]()
+    if raw_prefix.byte_length() > 0 and raw_prefix != "/tmp" and not raw_prefix.startswith("/tmp/"):
+        var slash = raw_prefix.rfind("/")
+        if slash > 0:
+            var parent = String(raw_prefix[byte=0:slash])
+            if _is_private_dir(parent, my_uid):
+                return raw_prefix
+    var priv_dir = _ensure_private_hotreload_dir()
+    if priv_dir.byte_length() == 0:
+        return String("")
+    return priv_dir + "/" + _sanitize_stage_basename(raw_prefix)
+
+
 def _copy_file_fast(src_path: String, dst_path: String, mut build_id: String) -> Bool:
     var rfd = open_read(src_path)
     if rfd < 0:
         return False
-    var wfd = open_path_fd(dst_path, Int32(1 | 64 | 512), Int32(493))
+    var wfd = open_path_fd(
+        dst_path,
+        _HR_O_WRONLY | _HR_O_CREAT | _HR_O_EXCL | _HR_O_NOFOLLOW | _HR_O_CLOEXEC,
+        Int32(0o700),
+    )
     if wfd < 0:
         close_fd(rfd)
         return False
@@ -574,6 +700,9 @@ def _copy_file_fast(src_path: String, dst_path: String, mut build_id: String) ->
             off += w
         if not ok:
             break
+    if ok:
+        if external_call["fchmod", Int32](Int32(wfd), UInt32(0o700)) != 0:
+            ok = False
     buf.clear()
     close_fd(wfd)
     close_fd(rfd)
@@ -602,7 +731,7 @@ struct HotReloadHost(Movable):
 
     def __init__(
         out self,
-        stage_prefix: String = "/tmp/flint-hotreload-gen",
+        stage_prefix: String = "",
         allow_v1: Bool = False,
     ):
         self.api_v1_box = List[FlintPluginApiV1](capacity=1)
@@ -678,8 +807,12 @@ struct HotReloadHost(Movable):
         var pid = Int(external_call["getpid", Int32]())
         # Unique staged path per attempt: a failed attempt's path may still be cached by the dynamic
         # loader (libraries that cannot really unload), so a retry must never reuse it.
+        var safe_prefix = _resolve_safe_stage_prefix(self.stage_prefix)
+        if safe_prefix.byte_length() == 0:
+            self.last_error = "failed to prepare 0700 user-private hot-reload staging directory"
+            return False
         self.stage_counter += 1
-        var staged = self.stage_prefix + "-" + String(pid) + "-" + String(self.stage_counter) + ".so"
+        var staged = safe_prefix + "-" + String(pid) + "-" + String(self.stage_counter) + ".so"
         var build_id = String()
         if not _copy_file_fast(so_path, staged, build_id):
             self.last_error = "failed to stage shared library from " + so_path
