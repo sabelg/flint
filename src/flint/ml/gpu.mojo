@@ -545,6 +545,9 @@ struct GpuMatmul(Movable):
     var pool: List[DeviceBuffer[DType.float32]]   # device-resident activations (`alloc` / `release`)
     var pool_cap: List[Int]
     var pool_used: List[Bool]
+    var ext_ptrs: Dict[Int, Int]                  # externally bound GPU pointers (`bind_external`)
+    var ext_caps: Dict[Int, Int]
+    var next_ext_slot: Int
     var downloads: Int
     var uploads: Int
 
@@ -571,6 +574,9 @@ struct GpuMatmul(Movable):
         self.pool = List[DeviceBuffer[DType.float32]]()
         self.pool_cap = List[Int]()
         self.pool_used = List[Bool]()
+        self.ext_ptrs = Dict[Int, Int]()
+        self.ext_caps = Dict[Int, Int]()
+        self.next_ext_slot = -1
         self.downloads = 0
         self.uploads = 0
 
@@ -761,8 +767,40 @@ struct GpuMatmul(Movable):
         self.pool_used[best] = True
         return best
 
+    def bind_external(mut self, slot: Int, dev_ptr: FP, n: Int) raises:
+        """Bind an external GPU buffer (`SharedGpuBuffer` / zero-copy Vulkan interop) at `slot`."""
+        var addr = Int(dev_ptr)
+        if addr == 0 or n <= 0:
+            raise Error("GpuMatmul.bind_external: invalid device pointer or element count")
+        self.ext_ptrs[slot] = addr
+        self.ext_caps[slot] = n
+
+    def alloc_external_slot(mut self, dev_ptr: FP, n: Int) raises -> Int:
+        """Allocate a fresh non-colliding negative slot ID and bind `dev_ptr` (`n` floats)."""
+        var slot = self.next_ext_slot
+        self.next_ext_slot -= 1
+        self.bind_external(slot, dev_ptr, n)
+        return slot
+
+    def unbind_external(mut self, slot: Int):
+        """Detach an externally bound buffer slot without freeing the underlying memory."""
+        if slot in self.ext_ptrs:
+            _ = self.ext_ptrs.pop(slot, 0)
+        if slot in self.ext_caps:
+            _ = self.ext_caps.pop(slot, 0)
+
+    def is_external(self, slot: Int) -> Bool:
+        return slot in self.ext_ptrs
+
+    def external_capacity(self, slot: Int) -> Int:
+        var cap = self.ext_caps.get(slot)
+        return cap.value() if cap else 0
+
     def release(mut self, slot: Int):
         """Returns a pooled buffer; later kernels on the in-order stream may reuse it safely."""
+        if slot in self.ext_ptrs:
+            self.unbind_external(slot)
+            return
         if slot >= 0 and slot < len(self.pool_used):
             self.pool_used[slot] = False
 
@@ -770,6 +808,9 @@ struct GpuMatmul(Movable):
         self.ctx.synchronize()
 
     def ptr(self, slot: Int) -> FP:
+        var ext = self.ext_ptrs.get(slot)
+        if ext:
+            return FP(unsafe_from_address=ext.value())
         return _dptr(self.pool[slot])
 
     def wptr(self, w: Int) -> FP:
