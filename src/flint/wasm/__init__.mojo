@@ -1,0 +1,46 @@
+"""Freestanding Zero-Allocation Pure-Mojo WASM World Runtime (`flint.wasm`).
+
+Provides a zero-malloc Arena-ECS + 6-DOF rigid-body/vehicle/character dynamics kernel
+and mobile/gamepad/gyro input ABI compiling identically on native Linux/macOS/Windows
+and freestanding `wasm32-unknown-unknown` via `tools/sketch_wasm.py --mode world-runtime`.
+"""
+from flint.wasm.world_runtime import (
+    WASM_COMP_CHARACTER,
+    WASM_COMP_COLLIDER,
+    WASM_COMP_RENDER,
+    WASM_COMP_RIGIDBODY,
+    WASM_COMP_TRANSFORM,
+    WASM_COMP_VEHICLE,
+    WASM_MAX_ENTITIES,
+    WASM_MAX_JOINTS,
+    WASM_MAX_TOUCHES,
+    WASM_MAX_VEHICLES,
+    WASM_SHAPE_BOX,
+    WASM_SHAPE_CAPSULE,
+    WASM_SHAPE_NONE,
+    WASM_SHAPE_SPHERE,
+    WASM_SLAB_FLOATS_PER_ENTITY,
+    WasmInputState,
+    WasmJoint,
+    WasmVehicle,
+    WasmWorldRuntime,
+    flint_world_add_joint,
+    flint_world_alive_count,
+    flint_world_apply_impulse,
+    flint_world_attach_vehicle,
+    flint_world_despawn,
+    flint_world_get_body_pos,
+    flint_world_get_body_rot,
+    flint_world_init,
+    flint_world_set_input,
+    flint_world_set_touch,
+    flint_world_set_vehicle_input,
+    flint_world_set_velocity,
+    flint_world_set_virtual_stick,
+    flint_world_size,
+    flint_world_spawn_body,
+    flint_world_state_hash,
+    flint_world_step,
+    flint_world_sync_transform_count,
+    flint_world_sync_transforms_ptr,
+)

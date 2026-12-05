@@ -27,6 +27,9 @@ function buildEmbedUrl(source, options = {}) {
   const url = new URL(source, base);
   if (options.controls) url.searchParams.set("controls", String(options.controls));
   if (options.tweaks) url.searchParams.set("tweaks", String(options.tweaks));
+  if (options.room) url.searchParams.set("room", String(options.room));
+  if (options.relay) url.searchParams.set("relay", String(options.relay));
+  if (options.backend) url.searchParams.set("flintBackend", String(options.backend));
   const hashParts = [];
   if (url.hash && url.hash.length > 1) hashParts.push(url.hash.slice(1));
   if (options.remix === true || options.remix === "true") {
@@ -56,9 +59,12 @@ export function mountFlint(
     tweaks = null,
     remix = null,
     ghost = null,
+    room = null,
+    relay = null,
+    backend = null,
   } = {},
 ) {
-  const url = buildEmbedUrl(source, { controls, tweaks, remix, ghost });
+  const url = buildEmbedUrl(source, { controls, tweaks, remix, ghost, room, relay, backend });
   const sameOrigin =
     crossOrigin !== true &&
     typeof location !== "undefined" &&
@@ -83,6 +89,8 @@ export function mountFlint(
     pick: new Set(),
     "tweak-change": new Set(),
     "ghost-pose": new Set(),
+    "room-state": new Set(),
+    "room-peer": new Set(),
   };
 
   function rpcCall(method, args = []) {
@@ -296,6 +304,10 @@ export function mountFlint(
     loadGhost: (...args) => dispatch("loadGhost", ...args),
     clearGhost: () => dispatch("clearGhost"),
     getGhostState: () => dispatch("getGhostState"),
+    joinRoom: (...args) => dispatch("joinRoom", ...args),
+    leaveRoom: () => dispatch("leaveRoom"),
+    getRoomState: () => dispatch("getRoomState"),
+    getBackend: () => dispatch("getBackend"),
     onPick(callback) {
       if (typeof callback !== "function") throw TypeError("Expected a pick callback");
       if (readyApi) {
@@ -381,6 +393,9 @@ export class FlintStageElement extends BaseHTMLElement {
       "tweaks",
       "remix",
       "ghost",
+      "room",
+      "relay",
+      "backend",
       "pause-offscreen",
       "loading",
     ];
@@ -535,6 +550,14 @@ export class FlintStageElement extends BaseHTMLElement {
       Promise.resolve(this._viewer.loadGhost(newValue)).catch(() => {});
       return;
     }
+    if (name === "room" && this._viewer) {
+      if (newValue) {
+        Promise.resolve(this._viewer.joinRoom(newValue, this.getAttribute("relay") || undefined)).catch(() => {});
+      } else {
+        Promise.resolve(this._viewer.leaveRoom()).catch(() => {});
+      }
+      return;
+    }
     if (name === "src" && this._mounted) {
       this._teardownViewer();
       this._bootViewer();
@@ -587,6 +610,9 @@ export class FlintStageElement extends BaseHTMLElement {
       tweaks: this.getAttribute("tweaks"),
       remix: remixAttr,
       ghost: this.getAttribute("ghost"),
+      room: this.getAttribute("room"),
+      relay: this.getAttribute("relay"),
+      backend: this.getAttribute("backend"),
     });
     this._viewer = viewer;
 
@@ -654,6 +680,22 @@ export class FlintStageElement extends BaseHTMLElement {
 
   loadGhost(payload) {
     return this.call("loadGhost", payload);
+  }
+
+  joinRoom(code, relayUrl) {
+    return this.call("joinRoom", code, relayUrl);
+  }
+
+  leaveRoom() {
+    return this.call("leaveRoom");
+  }
+
+  getRoomState() {
+    return this.call("getRoomState");
+  }
+
+  getBackend() {
+    return this.call("getBackend");
   }
 
   dispose() {

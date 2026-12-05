@@ -210,6 +210,7 @@
           createFlintRayQueries,
           attachFlintViewer,
           createFlintAudioWorklet,
+          createFlintWebGPURenderer,
           createFlintDrawPlanner,
           flintSceneryDetail,
           flintAdaptiveResolution,
@@ -247,7 +248,7 @@
           return values;
         }
         const version = uint();
-        if (version < 1 || version > 6)
+        if (version < 1 || version > 7)
           throw Error("This preview needs a newer viewer.");
         const fps = uint(),
           count = uint(),
@@ -257,6 +258,29 @@
         const canvas = document.querySelector("canvas");
         const presentation = window.flintPresentation;
         const retainFrame = Boolean(presentation?.retainFrame);
+        const urlParams = new URLSearchParams(location.search);
+        const preferredBackend = (urlParams.get("flintBackend") || "auto").toLowerCase();
+        // Probe Tier-1 WebGPU renderer (consuming emit_wgsl() custom shaders, HDR bloom, 3D LUT,
+        // stylized post & WASM transform slab); seamlessly fall back to Tier-0 WebGL2 when absent.
+        let webgpuRenderer = null;
+        if (preferredBackend !== "webgl2" && typeof createFlintWebGPURenderer === "function") {
+          try {
+            const probeCanvas = document.createElement("canvas");
+            webgpuRenderer = await createFlintWebGPURenderer(probeCanvas, {
+              preferredBackend,
+              customShaders: Array.isArray(flintMeta.custom_shaders) ? flintMeta.custom_shaders : [],
+              onDeviceLost: () => {
+                canvas.dataset.renderBackend = "webgl2";
+                webgpuRenderer = null;
+              },
+            });
+          } catch (wgpuErr) {
+            console.warn("[Flint WebGPU] Tier-1 probe failed; falling back to WebGL2 Tier-0:", wgpuErr);
+            webgpuRenderer = null;
+          }
+        }
+        canvas.dataset.renderBackend = webgpuRenderer ? "webgpu" : "webgl2";
+        window.flintWebGPURenderer = webgpuRenderer;
         const gl = canvas.getContext("webgl2", {
           alpha: true,
           antialias: presentation?.antialias ?? true,
@@ -853,6 +877,39 @@
             gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
           }
         }
+        function decodeF16(bits) {
+          const s = (bits & 0x8000) ? -1 : 1;
+          const e = (bits >> 10) & 0x1F;
+          const m = bits & 0x03FF;
+          if (e === 0) return s * (m / 1024) * Math.pow(2, -14);
+          if (e === 31) return m ? NaN : s * Infinity;
+          return s * (1 + m / 1024) * Math.pow(2, e - 15);
+        }
+        function decodeOctNormalsI16(i16Arr) {
+          const verts = i16Arr.length >> 1;
+          const out = new Float32Array(verts * 3);
+          for (let i = 0; i < verts; i++) {
+            let ox = Math.max(-1, Math.min(1, i16Arr[i * 2] / 32767));
+            let oy = Math.max(-1, Math.min(1, i16Arr[i * 2 + 1] / 32767));
+            const oz = 1 - Math.abs(ox) - Math.abs(oy);
+            if (oz < 0) {
+              const sx = ox >= 0 ? 1 : -1, sy = oy >= 0 ? 1 : -1;
+              const nx = (1 - Math.abs(oy)) * sx;
+              const ny = (1 - Math.abs(ox)) * sy;
+              ox = nx; oy = ny;
+            }
+            const inv = 1 / Math.max(1e-8, Math.hypot(ox, oy, oz));
+            out[i * 3 + 0] = ox * inv;
+            out[i * 3 + 1] = oy * inv;
+            out[i * 3 + 2] = oz * inv;
+          }
+          return out;
+        }
+        function decodeF16Array(u16Arr) {
+          const out = new Float32Array(u16Arr.length);
+          for (let i = 0; i < u16Arr.length; i++) out[i] = decodeF16(u16Arr[i]);
+          return out;
+        }
         function readMesh(buffer, start) {
           const view = new DataView(buffer);
           let offset = start;
@@ -863,11 +920,14 @@
             offset += count * Type.BYTES_PER_ELEMENT;
             return values;
           }
-          const positions = column(Float32Array), normals = column(Float32Array);
-          const uvs = version >= 2 ? column(Float32Array) : null;
+          const meshFlags = version >= 7 ? (() => { const f = view.getUint32(offset, true); offset += 4; return f; })() : 0;
+          const positions = column(Float32Array);
+          const normals = (meshFlags & 1) ? decodeOctNormalsI16(column(Int16Array)) : column(Float32Array);
+          const uvs = version >= 2 ? ((meshFlags & 2) ? decodeF16Array(column(Uint16Array)) : column(Float32Array)) : null;
           const colors = version >= 2 ? column(Uint8Array) : null;
-          const indices = column(Uint32Array);
-          const uvs1 = version >= 5 ? column(Float32Array) : null;
+          const rawIndices = (meshFlags & 4) ? column(Uint16Array) : column(Uint32Array);
+          const indices = (meshFlags & 4) ? Uint32Array.from(rawIndices) : rawIndices;
+          const uvs1 = version >= 5 ? ((meshFlags & 2) ? decodeF16Array(column(Uint16Array)) : column(Float32Array)) : null;
           const source = {positions,normals,uvs,uvs1,colors:colors?.length ? colors : null,
             indices:indices.length ? indices : null};
           return {mesh:{indices:indices.length,vertices:positions.length/3,source}, offset};
@@ -1038,7 +1098,8 @@
               coat,
               blend,
               maps: [uint(), uint(), uint(), uint()], uvMask: version >= 5 ? uint() : 0,
-              castsShadow, specular: version>=6 ? floats(1)[0] : 1, sheen: version>=6 ? floats(4) : null, owner, path,
+              castsShadow, specular: version>=6 ? floats(1)[0] : 1, sheen: version>=6 ? floats(4) : null,
+              customShaderId: version>=7 ? (uint() | 0) : -1, owner, path,
             };
           });
           return { ...env, draws };
@@ -1226,12 +1287,95 @@
           recordSample: (t, x, y, z, yaw) => window.flintGhost?.recordSample(t, x, y, z, yaw),
           sampleAt: (t) => window.flintGhost?.sampleAt(t) ?? null,
         };
+        // Zero-dependency RFC 6455 WebSocket + RTCDataChannel browser crossplay room client
+        function createFlintRoomClient() {
+          let ws = null;
+          let rtcPc = null;
+          let rtcChan = null;
+          const rxQueue = [];
+          const state = { room: "", relay: "", connected: false, connecting: false, rtcActive: false, peerId: -1, peers: 0 };
+          function emitState() {
+            window.dispatchEvent(new CustomEvent("flint-room-state", { detail: { ...state } }));
+          }
+          function leave() {
+            try { rtcChan?.close(); } catch {}
+            try { rtcPc?.close(); } catch {}
+            try { ws?.close(); } catch {}
+            ws = null; rtcPc = null; rtcChan = null;
+            state.connected = false; state.connecting = false; state.rtcActive = false; state.peerId = -1; state.peers = 0;
+            emitState();
+          }
+          function join(roomCode, relayUrl) {
+            const cleanCode = String(roomCode || "").trim().toUpperCase();
+            if (!cleanCode) return state;
+            leave();
+            state.room = cleanCode;
+            state.relay = relayUrl || (location.protocol === "https:" ? "wss://" : "ws://") + (location.host || "localhost:7778") + "/ws";
+            state.connecting = true;
+            emitState();
+            if (typeof WebSocket === "undefined") return state;
+            try {
+              const target = new URL(state.relay, location.href);
+              target.searchParams.set("room", cleanCode);
+              ws = new WebSocket(target.toString());
+              ws.binaryType = "arraybuffer";
+              ws.onopen = () => {
+                state.connected = true;
+                state.connecting = false;
+                ws.send(JSON.stringify({ type: "join", room: cleanCode }));
+                emitState();
+              };
+              ws.onmessage = (ev) => {
+                if (ev.data instanceof ArrayBuffer) {
+                  rxQueue.push(new Uint8Array(ev.data));
+                } else if (typeof ev.data === "string") {
+                  try {
+                    const sig = JSON.parse(ev.data);
+                    if (sig.type === "roster" && Number.isFinite(sig.peerId)) {
+                      state.peerId = sig.peerId | 0;
+                      state.peers = sig.peers | 0;
+                      emitState();
+                    } else if ((sig.type === "offer" || sig.type === "answer" || sig.type === "ice") && typeof RTCPeerConnection === "function") {
+                      window.dispatchEvent(new CustomEvent("flint-room-peer", { detail: sig }));
+                    }
+                  } catch {}
+                }
+              };
+              ws.onclose = () => {
+                state.connected = false; state.connecting = false; state.rtcActive = false;
+                emitState();
+              };
+            } catch {
+              state.connecting = false;
+              emitState();
+            }
+            return state;
+          }
+          return {
+            join,
+            leave,
+            poll: () => rxQueue.length,
+            sendBinary(bytes) {
+              if (rtcChan && rtcChan.readyState === "open") { rtcChan.send(bytes); return true; }
+              if (ws && ws.readyState === WebSocket.OPEN) { ws.send(bytes); return true; }
+              return false;
+            },
+            recvBinary: () => (rxQueue.length ? rxQueue.shift() : null),
+            getState: () => ({ ...state }),
+          };
+        }
+        const roomClient = createFlintRoomClient();
+        window.flintRoomClient = roomClient;
+        const initialRoomParam = urlParams.get("room");
+        if (initialRoomParam) {
+          roomClient.join(initialRoomParam, urlParams.get("relay") || undefined);
+        }
         const clipSource = document.querySelector("#flint-clips");
         const clips = clipSource ? await createFlintClips(clipSource, frames[0].draws, liveGeometry) : null;
         const runtime = moduleSource
           ? await loadFlintRuntime(moduleSource, canvas, {
               scene, clips, geometry: liveGeometry, lights: liveLights, camera: liveCamera, pick, paint, shadows, spotShadow,
-              ghost: ghostRuntimeProxy, audioWorklet,
+              ghost: ghostRuntimeProxy, audioWorklet, roomClient, webgpu: webgpuRenderer,
             })
           : null;
         if (runtime) {
@@ -2044,6 +2188,10 @@
             loadGhost: loadGhostPayload,
             clearGhost: clearGhostPayload,
             getGhostState: () => window.flintGhost.getState(),
+            joinRoom: (code, relayUrl) => roomClient.join(code, relayUrl),
+            leaveRoom: () => roomClient.leave(),
+            getRoomState: () => roomClient.getState(),
+            getBackend: () => ({ backend: webgpuRenderer ? "webgpu" : "webgl2", tier: webgpuRenderer ? 1 : 0, stats: webgpuRenderer?.getStats?.() || null }),
             resources:()=>({...models.resources(),...importedGeometry.resources(),...paint.resources()}),
             pickAt(u, v) {
               const ray = liveCamera.rayAt(u,v);
@@ -2539,7 +2687,14 @@
         }
         async function refineAssets() {
           let meshes = 0, texturesLoaded = 0;
+          const isMobileCap = (typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches) ||
+            (typeof navigator !== "undefined" && Number.isFinite(navigator.deviceMemory) && navigator.deviceMemory <= 4);
+          const hasMobileSlot = new Set(upgrades.filter((u) => u.kind === "texture" && u.tier === "mobile").map((u) => u.slot));
           for (const item of upgrades) {
+            if (item.kind === "texture") {
+              if (isMobileCap && item.tier === "desktop" && hasMobileSlot.has(item.slot)) continue;
+              if (!isMobileCap && item.tier === "mobile") continue;
+            }
             const {slot, kind, w, h, url} = item;
             try {
               const response = await fetch(url);

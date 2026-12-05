@@ -1,0 +1,1008 @@
+"""Zero-Boilerplate Multiplayer Room Kit (`flint.net.room`).
+
+Provides:
+- `RoomCode`: 6-character deterministic Crockford Base32 room code (`"K7M-4QP"`,
+  5 data characters + 1 Mod-32 check character), HKDF-SHA256-derived `session_token`
+  and 256-bit ChaCha20-Poly1305 `room_aead_key`.
+- `RelayedTransport[T]`: implements `trait NetTransport`, combining direct UDP NAT
+  hole-punching (`NATPunchProbe`) with zero-drop `RelayForwardHeader` relay fallback.
+- `RoomDirectoryRelay[T]`: lightweight pure-Mojo room directory & relay server handling
+  `ROOM_MSG_CREATE`, `ROOM_MSG_JOIN`, `ROOM_MSG_ROSTER`, `ROOM_MSG_HOST_ELECT`, and
+  TTL-bounded `RelayForwardHeader` datagram forwarding.
+- `RoomSession[T]`: 10-line zero-boilerplate `host` / `join` / `poll` API wrapping
+  `NetHub` + relay rendezvous + roster discovery + deterministic Host Migration
+  (`host_epoch`, lowest-RTT/lowest-`peer_id` election, confirmed snapshot re-anchoring).
+- `VirtualNetPieHarness`: 4-peer deterministic `VirtualNetSim` PIE harness with
+  `NET_PROFILE_LAN`, `NET_PROFILE_4G_JITTER`, and `NET_PROFILE_WIFI_LOSS` presets.
+"""
+from std.collections import List
+from std.ffi import external_call
+from std.math import max, min
+from flint.core.detsort import mix64
+from flint.net.crypto import AeadKey
+from flint.net.kex import hkdf_sha256, sha256
+from flint.net.relay import (
+    NATPunchProbe,
+    PUNCH_STATE_DIRECT,
+    PUNCH_STATE_RELAY_FALLBACK,
+    RELAY_FLAG_DATA,
+    RELAY_FLAG_KEEPALIVE,
+    RELAY_FLAG_REGISTER,
+    RELAY_HEADER_BYTES,
+    RELAY_WIRE_MAGIC,
+    RelayForwardHeader,
+)
+from flint.net.socket_udp import (
+    DatagramView,
+    NetEndpoint,
+    NetTransport,
+    UDP_MAX_DATAGRAM_BYTES,
+    UDP_RING_CAPACITY,
+)
+from flint.net.virtual_sim import (
+    JITTER_TRIANGULAR,
+    JITTER_UNIFORM,
+    VirtualEndpoint,
+    VirtualNetSim,
+)
+
+comptime ROOM_WIRE_MAGIC: UInt32 = 0x47354D52  # LE "RM5G"
+comptime ROOM_CTRL_HEADER_BYTES: Int = 20
+comptime ROOM_MAX_PEERS: Int = 8
+comptime ROOM_MAX_ROOMS: Int = 64
+
+comptime ROOM_MSG_CREATE: UInt8 = 1
+comptime ROOM_MSG_JOIN: UInt8 = 2
+comptime ROOM_MSG_ROSTER: UInt8 = 3
+comptime ROOM_MSG_HEARTBEAT: UInt8 = 4
+comptime ROOM_MSG_HOST_ELECT: UInt8 = 5
+comptime ROOM_MSG_DATA: UInt8 = 6
+comptime ROOM_MSG_SNAPSHOT_ANCHOR: UInt8 = 7
+
+comptime ROOM_DEFAULT_HOST_TIMEOUT_MS: Float64 = 2500.0
+comptime ROOM_DEFAULT_HEARTBEAT_INTERVAL_MS: Float64 = 120.0
+
+comptime NET_PROFILE_LAN: Int = 0
+comptime NET_PROFILE_4G_JITTER: Int = 1
+comptime NET_PROFILE_WIFI_LOSS: Int = 2
+
+
+@always_inline
+def _rm_u16_le(ptr: Int, off: Int) -> UInt16:
+    var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=ptr + off)
+    return UInt16(p[unsafe_offset=0]) | (UInt16(p[unsafe_offset=1]) << 8)
+
+
+@always_inline
+def _rm_u32_le(ptr: Int, off: Int) -> UInt32:
+    return Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=ptr + off).unsafe_load[alignment=1]()
+
+
+@always_inline
+def _rm_u64_le(ptr: Int, off: Int) -> UInt64:
+    return Pointer[UInt64, ImmutAnyOrigin](unsafe_from_address=ptr + off).unsafe_load[alignment=1]()
+
+
+@always_inline
+def _rm_put_u16_le(mut out: List[UInt8], v: UInt16):
+    out.append(UInt8(v & 0xFF))
+    out.append(UInt8((v >> 8) & 0xFF))
+
+
+@always_inline
+def _rm_put_u32_le(mut out: List[UInt8], v: UInt32):
+    out.append(UInt8(v & 0xFF))
+    out.append(UInt8((v >> 8) & 0xFF))
+    out.append(UInt8((v >> 16) & 0xFF))
+    out.append(UInt8((v >> 24) & 0xFF))
+
+
+@always_inline
+def _rm_put_u64_le(mut out: List[UInt8], v: UInt64):
+    for s in range(8):
+        out.append(UInt8((v >> UInt64(s * 8)) & UInt64(0xFF)))
+
+
+@always_inline
+def _rm_put_ep(mut out: List[UInt8], ep: NetEndpoint):
+    _rm_put_u64_le(out, ep.addr_hi)
+    _rm_put_u64_le(out, ep.addr_lo)
+    _rm_put_u16_le(out, ep.port)
+    _rm_put_u32_le(out, ep.scope_id)
+
+
+@always_inline
+def _rm_get_ep(ptr: Int, off: Int) -> NetEndpoint:
+    return NetEndpoint(
+        _rm_u64_le(ptr, off),
+        _rm_u64_le(ptr, off + 8),
+        _rm_u16_le(ptr, off + 16),
+        _rm_u32_le(ptr, off + 18),
+    )
+
+
+@always_inline
+def _crockford_encode_char(val: Int) -> UInt8:
+    # "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+    var v = val & 31
+    if v < 10:
+        return UInt8(48 + v)
+    if v < 18:
+        return UInt8(65 + (v - 10))  # A..H
+    if v < 20:
+        return UInt8(74 + (v - 18))  # J, K
+    if v < 22:
+        return UInt8(77 + (v - 20))  # M, N
+    if v < 27:
+        return UInt8(80 + (v - 22))  # P, Q, R, S, T
+    return UInt8(86 + (v - 27))      # V, W, X, Y, Z
+
+
+@always_inline
+def _crockford_decode_char(b: UInt8) -> Int:
+    var c = Int(b)
+    if c >= 97 and c <= 122:
+        c -= 32  # uppercase
+    if c == 79:  # 'O' -> '0'
+        return 0
+    if c == 73 or c == 76:  # 'I'/'L' -> '1'
+        return 1
+    if c >= 48 and c <= 57:
+        return c - 48
+    if c >= 65 and c <= 72:  # A..H
+        return 10 + (c - 65)
+    if c == 74 or c == 75:   # J, K
+        return 18 + (c - 74)
+    if c == 77 or c == 78:   # M, N
+        return 20 + (c - 77)
+    if c >= 80 and c <= 84:  # P..T
+        return 22 + (c - 80)
+    if c >= 86 and c <= 90:  # V..Z
+        return 27 + (c - 86)
+    return -1
+
+
+@always_inline
+def _room_check_symbol(d0: Int, d1: Int, d2: Int, d3: Int, d4: Int) -> Int:
+    return (d0 * 7 + d1 * 11 + d2 * 13 + d3 * 17 + d4 * 19 + 5) & 31
+
+
+struct RoomCode(Copyable, ImplicitlyCopyable, Movable, Equatable):
+    """6-character Crockford Base32 room code (`XXX-XXX`, 5 data symbols + 1 check symbol)."""
+    var raw_value: UInt32  # lower 25 bits = 5 base32 symbols, bits 25..29 = check symbol
+
+    def __init__(out self, raw_value: UInt32 = 0):
+        self.raw_value = raw_value
+
+    def __eq__(self, other: Self) -> Bool:
+        return self.raw_value == other.raw_value
+
+    def __ne__(self, other: Self) -> Bool:
+        return self.raw_value != other.raw_value
+
+    @staticmethod
+    def from_seed(seed: UInt64) -> Self:
+        """Deterministically generates a valid 6-char Crockford Base32 room code."""
+        var mixed = mix64(seed ^ UInt64(0x464C4E54524F4F4D))
+        var d0 = Int(mixed & 31)
+        var d1 = Int((mixed >> 5) & 31)
+        var d2 = Int((mixed >> 10) & 31)
+        var d3 = Int((mixed >> 15) & 31)
+        var d4 = Int((mixed >> 20) & 31)
+        var chk = _room_check_symbol(d0, d1, d2, d3, d4)
+        var packed = (
+            UInt32(d0)
+            | (UInt32(d1) << 5)
+            | (UInt32(d2) << 10)
+            | (UInt32(d3) << 15)
+            | (UInt32(d4) << 20)
+            | (UInt32(chk) << 25)
+        )
+        return Self(packed)
+
+    @staticmethod
+    def parse(text: String) -> Tuple[Bool, Self]:
+        """Parses a 6-character Crockford Base32 room code (`K7M-4QP` or `K7M4QP`)."""
+        var syms = Array[Int, 6](fill=0)
+        var count = 0
+        var span = text.as_bytes()
+        for i in range(len(span)):
+            var b = span[i]
+            if b == UInt8(45) or b == UInt8(32):  # '-' or ' '
+                continue
+            if count >= 6:
+                return (False, Self())
+            var v = _crockford_decode_char(b)
+            if v < 0:
+                return (False, Self())
+            syms[count] = v
+            count += 1
+        if count != 6:
+            return (False, Self())
+        var expected = _room_check_symbol(syms[0], syms[1], syms[2], syms[3], syms[4])
+        if syms[5] != expected:
+            return (False, Self())
+        var packed = (
+            UInt32(syms[0])
+            | (UInt32(syms[1]) << 5)
+            | (UInt32(syms[2]) << 10)
+            | (UInt32(syms[3]) << 15)
+            | (UInt32(syms[4]) << 20)
+            | (UInt32(syms[5]) << 25)
+        )
+        return (True, Self(packed))
+
+    def to_compact(self) -> String:
+        var out = List[UInt8](capacity=6)
+        for i in range(6):
+            var sym = Int((self.raw_value >> UInt32(i * 5)) & UInt32(31))
+            out.append(_crockford_encode_char(sym))
+        return String(unsafe_from_utf8=out)
+
+    def to_string(self) -> String:
+        var out = List[UInt8](capacity=7)
+        for i in range(3):
+            out.append(_crockford_encode_char(Int((self.raw_value >> UInt32(i * 5)) & UInt32(31))))
+        out.append(UInt8(45))  # '-'
+        for i in range(3, 6):
+            out.append(_crockford_encode_char(Int((self.raw_value >> UInt32(i * 5)) & UInt32(31))))
+        return String(unsafe_from_utf8=out)
+
+    def session_token(self) -> UInt64:
+        """Derives a deterministic 64-bit relay `session_token` from the room code via SHA-256."""
+        var ikm = List[UInt8](capacity=12)
+        ikm.append(UInt8(70)); ikm.append(UInt8(76)); ikm.append(UInt8(82)); ikm.append(UInt8(77))  # FLRM
+        _rm_put_u32_le(ikm, self.raw_value)
+        var digest = sha256(ikm)
+        var tok = _rm_u64_le(Int(digest.unsafe_ptr()), 0)
+        _ = len(digest)
+        return tok if tok != 0 else UInt64(1)
+
+    def room_aead_key(self) -> AeadKey:
+        """Derives a deterministic 256-bit ChaCha20-Poly1305 room key via HKDF-SHA256."""
+        var salt = List[UInt8](capacity=8)
+        for b in String("FLINT-RM").as_bytes():
+            salt.append(b)
+        var ikm = List[UInt8](capacity=8)
+        _rm_put_u32_le(ikm, self.raw_value)
+        _rm_put_u32_le(ikm, self.raw_value ^ UInt32(0xA5A55A5A))
+        var info = List[UInt8](capacity=10)
+        for b in String("room-aead5").as_bytes():
+            info.append(b)
+        var derived = hkdf_sha256(salt, ikm, info, 32)
+        var base = Int(derived.unsafe_ptr())
+        var key = AeadKey(
+            _rm_u32_le(base, 0),
+            _rm_u32_le(base, 4),
+            _rm_u32_le(base, 8),
+            _rm_u32_le(base, 12),
+            _rm_u32_le(base, 16),
+            _rm_u32_le(base, 20),
+            _rm_u32_le(base, 24),
+            _rm_u32_le(base, 28),
+        )
+        _ = len(derived)
+        return key
+
+
+@fieldwise_init
+struct RoomPeerEntry(Copyable, ImplicitlyCopyable, Movable):
+    var active: Bool
+    var peer_id: Int
+    var endpoint: NetEndpoint
+    var last_seen_ms: Float64
+    var rtt_ms: Float64
+    var is_host: Bool
+
+    def __init__(out self):
+        self.active = False
+        self.peer_id = -1
+        self.endpoint = NetEndpoint()
+        self.last_seen_ms = 0.0
+        self.rtt_ms = 20.0
+        self.is_host = False
+
+
+struct RelayedTransport[T: NetTransport & Deinitable](NetTransport):
+    """Polymorphic `NetTransport` combining `NATPunchProbe` direct UDP with automatic `RelayForwardHeader` fallback."""
+    var inner: Self.T
+    var relay_endpoint: NetEndpoint
+    var session_token: UInt64
+    var local_peer_id: Int
+    var peer_endpoints: Array[NetEndpoint, ROOM_MAX_PEERS]
+    var peer_active: Array[UInt8, ROOM_MAX_PEERS]
+    var peer_direct: Array[UInt8, ROOM_MAX_PEERS]
+    var punch_probes: List[NATPunchProbe]
+    var seq: UInt16
+    var rx_scratch: List[UInt8]
+    var rx_offsets: List[Int]
+    var rx_lengths: List[Int]
+    var rx_senders: List[NetEndpoint]
+    var tx_buf: List[UInt8]
+    var relayed_packets_sent: Int
+    var direct_packets_sent: Int
+
+    def __init__(
+        out self,
+        var inner: Self.T,
+        relay_endpoint: NetEndpoint,
+        session_token: UInt64,
+        local_peer_id: Int,
+    ):
+        self.inner = inner^
+        self.relay_endpoint = relay_endpoint
+        self.session_token = session_token
+        self.local_peer_id = local_peer_id
+        self.peer_endpoints = Array[NetEndpoint, ROOM_MAX_PEERS](fill=NetEndpoint())
+        self.peer_active = Array[UInt8, ROOM_MAX_PEERS](fill=0)
+        self.peer_direct = Array[UInt8, ROOM_MAX_PEERS](fill=0)
+        self.punch_probes = List[NATPunchProbe](capacity=ROOM_MAX_PEERS)
+        for _ in range(ROOM_MAX_PEERS):
+            self.punch_probes.append(NATPunchProbe())
+        self.seq = 0
+        self.rx_scratch = List[UInt8](capacity=UDP_RING_CAPACITY * UDP_MAX_DATAGRAM_BYTES)
+        self.rx_offsets = List[Int](capacity=UDP_RING_CAPACITY)
+        self.rx_lengths = List[Int](capacity=UDP_RING_CAPACITY)
+        self.rx_senders = List[NetEndpoint](capacity=UDP_RING_CAPACITY)
+        self.tx_buf = List[UInt8](capacity=UDP_MAX_DATAGRAM_BYTES)
+        self.relayed_packets_sent = 0
+        self.direct_packets_sent = 0
+
+    def local_endpoint(self) -> NetEndpoint:
+        return self.inner.local_endpoint()
+
+    def register_peer(mut self, peer_id: Int, ep: NetEndpoint, direct_ready: Bool = False):
+        if peer_id < 0 or peer_id >= ROOM_MAX_PEERS:
+            return
+        self.peer_endpoints[peer_id] = ep
+        self.peer_active[peer_id] = UInt8(1)
+        self.peer_direct[peer_id] = UInt8(1) if direct_ready else UInt8(0)
+
+    def _find_peer_by_ep(self, ep: NetEndpoint) -> Int:
+        for i in range(ROOM_MAX_PEERS):
+            if self.peer_active[i] != 0 and self.peer_endpoints[i] == ep:
+                return i
+        return -1
+
+    def begin_nat_punch(mut self, peer_id: Int, now_ms: Float64):
+        if peer_id < 0 or peer_id >= ROOM_MAX_PEERS or self.peer_active[peer_id] == 0:
+            return
+        self.punch_probes[peer_id].start(
+            self.peer_endpoints[peer_id],
+            self.session_token,
+            self.local_peer_id,
+            peer_id,
+            now_ms,
+        )
+
+    def poll_nat_probes(mut self, now_ms: Float64):
+        for i in range(ROOM_MAX_PEERS):
+            if self.peer_active[i] == 0:
+                continue
+            self.punch_probes[i].poll(self.inner, now_ms)
+            if self.punch_probes[i].state == PUNCH_STATE_DIRECT:
+                self.peer_direct[i] = UInt8(1)
+            elif self.punch_probes[i].state == PUNCH_STATE_RELAY_FALLBACK:
+                self.peer_direct[i] = UInt8(0)
+
+    def send_raw(mut self, dst: NetEndpoint, data_ptr: Int, length: Int) -> Bool:
+        if data_ptr == 0 or length <= 0:
+            return False
+        var pid = self._find_peer_by_ep(dst)
+        if pid >= 0 and self.peer_direct[pid] != 0:
+            self.direct_packets_sent += 1
+            return self.inner.send_raw(dst, data_ptr, length)
+        if pid >= 0 and self.relay_endpoint.port != 0:
+            self.seq += 1
+            var hdr = RelayForwardHeader(
+                session_token=self.session_token,
+                src_peer=self.local_peer_id,
+                dst_peer=pid,
+                flags=RELAY_FLAG_DATA,
+                seq=self.seq,
+                hop_ttl=1,
+            )
+            self.tx_buf.clear()
+            self.tx_buf.resize(unsafe_uninit_length=RELAY_HEADER_BYTES + length)
+            hdr.write_into(self.tx_buf)
+            _ = external_call["memcpy", Int](
+                Int(self.tx_buf.unsafe_ptr()) + RELAY_HEADER_BYTES,
+                data_ptr,
+                Int64(length),
+            )
+            var ok = self.inner.send_raw(
+                self.relay_endpoint, Int(self.tx_buf.unsafe_ptr()), len(self.tx_buf)
+            )
+            _ = len(self.tx_buf)
+            if ok:
+                self.relayed_packets_sent += 1
+            return ok
+        self.direct_packets_sent += 1
+        return self.inner.send_raw(dst, data_ptr, length)
+
+    def queue_send_raw(mut self, dst: NetEndpoint, data_ptr: Int, length: Int) -> Bool:
+        return self.send_raw(dst, data_ptr, length)
+
+    def flush_sends(mut self) -> Int:
+        return self.inner.flush_sends()
+
+    def recv_batch(mut self, mut out_views: List[DatagramView]) -> Int:
+        out_views.clear()
+        var raw_views = List[DatagramView](capacity=UDP_RING_CAPACITY)
+        var n = self.inner.recv_batch(raw_views)
+        if n <= 0:
+            return 0
+        self.rx_scratch.clear()
+        self.rx_offsets.clear()
+        self.rx_lengths.clear()
+        self.rx_senders.clear()
+        for i in range(n):
+            var v = raw_views[i]
+            if v.length >= RELAY_HEADER_BYTES:
+                var parsed = RelayForwardHeader.parse_from_ptr(v.data_ptr, v.length)
+                if parsed[0] and parsed[1].session_token == self.session_token and parsed[1].flags == RELAY_FLAG_DATA:
+                    var src_pid = parsed[1].src_peer
+                    var payload_len = v.length - RELAY_HEADER_BYTES
+                    if payload_len > 0:
+                        var off = len(self.rx_scratch)
+                        self.rx_scratch.resize(unsafe_uninit_length=off + payload_len)
+                        _ = external_call["memcpy", Int](
+                            Int(self.rx_scratch.unsafe_ptr()) + off,
+                            v.data_ptr + RELAY_HEADER_BYTES,
+                            Int64(payload_len),
+                        )
+                        var ep = self.peer_endpoints[src_pid] if (src_pid >= 0 and src_pid < ROOM_MAX_PEERS and self.peer_active[src_pid] != 0) else v.sender
+                        self.rx_offsets.append(off)
+                        self.rx_lengths.append(payload_len)
+                        self.rx_senders.append(ep)
+                    continue
+            var off = len(self.rx_scratch)
+            self.rx_scratch.resize(unsafe_uninit_length=off + v.length)
+            if v.length > 0:
+                _ = external_call["memcpy", Int](
+                    Int(self.rx_scratch.unsafe_ptr()) + off,
+                    v.data_ptr,
+                    Int64(v.length),
+                )
+            self.rx_offsets.append(off)
+            self.rx_lengths.append(v.length)
+            self.rx_senders.append(v.sender)
+        var base_ptr = Int(self.rx_scratch.unsafe_ptr())
+        for i in range(len(self.rx_offsets)):
+            var dv = DatagramView()
+            dv.sender = self.rx_senders[i]
+            dv.data_ptr = base_ptr + self.rx_offsets[i]
+            dv.length = self.rx_lengths[i]
+            out_views.append(dv)
+        return len(out_views)
+
+
+struct _DirectoryRoom(Copyable, Movable):
+    var active: Bool
+    var session_token: UInt64
+    var room_code_raw: UInt32
+    var host_peer_id: Int
+    var host_epoch: UInt32
+    var roster_seq: UInt32
+    var max_peers: Int
+    var peers: Array[RoomPeerEntry, ROOM_MAX_PEERS]
+
+    def __init__(out self):
+        self.active = False
+        self.session_token = 0
+        self.room_code_raw = 0
+        self.host_peer_id = 0
+        self.host_epoch = 1
+        self.roster_seq = 0
+        self.max_peers = ROOM_MAX_PEERS
+        self.peers = Array[RoomPeerEntry, ROOM_MAX_PEERS](fill=RoomPeerEntry())
+
+
+struct RoomDirectoryRelay[T: NetTransport & Deinitable](Movable):
+    """Self-hostable pure-Mojo room directory & zero-drop datagram relay."""
+    var transport: Self.T
+    var rooms: List[_DirectoryRoom]
+    var rx_views: List[DatagramView]
+    var packets_forwarded: Int
+    var rooms_created: Int
+
+    def __init__(out self, var transport: Self.T):
+        self.transport = transport^
+        self.rooms = List[_DirectoryRoom](capacity=ROOM_MAX_ROOMS)
+        for _ in range(ROOM_MAX_ROOMS):
+            self.rooms.append(_DirectoryRoom())
+        self.rx_views = List[DatagramView](capacity=UDP_RING_CAPACITY)
+        self.packets_forwarded = 0
+        self.rooms_created = 0
+
+    def local_endpoint(self) -> NetEndpoint:
+        return self.transport.local_endpoint()
+
+    def _find_room(self, session_token: UInt64) -> Int:
+        for i in range(len(self.rooms)):
+            if self.rooms[i].active and self.rooms[i].session_token == session_token:
+                return i
+        return -1
+
+    def _alloc_room(mut self, session_token: UInt64, room_raw: UInt32) -> Int:
+        for i in range(len(self.rooms)):
+            if not self.rooms[i].active:
+                self.rooms[i] = _DirectoryRoom()
+                self.rooms[i].active = True
+                self.rooms[i].session_token = session_token
+                self.rooms[i].room_code_raw = room_raw
+                self.rooms_created += 1
+                return i
+        return -1
+
+    def _broadcast_roster(mut self, ridx: Int):
+        self.rooms[ridx].roster_seq += 1
+        var count = 0
+        for p in range(ROOM_MAX_PEERS):
+            if self.rooms[ridx].peers[p].active:
+                count += 1
+        var pkt = List[UInt8](capacity=ROOM_CTRL_HEADER_BYTES + 4 + count * 24)
+        _rm_put_u32_le(pkt, ROOM_WIRE_MAGIC)
+        _rm_put_u64_le(pkt, self.rooms[ridx].session_token)
+        pkt.append(ROOM_MSG_ROSTER)
+        pkt.append(UInt8(self.rooms[ridx].host_peer_id & 0xFF))
+        _rm_put_u16_le(pkt, UInt16(count))
+        _rm_put_u32_le(pkt, self.rooms[ridx].host_epoch)
+        _rm_put_u32_le(pkt, self.rooms[ridx].roster_seq)
+        for p in range(ROOM_MAX_PEERS):
+            if self.rooms[ridx].peers[p].active:
+                pkt.append(UInt8(p & 0xFF))
+                pkt.append(UInt8(1 if p == self.rooms[ridx].host_peer_id else 0))
+                _rm_put_ep(pkt, self.rooms[ridx].peers[p].endpoint)
+        for p in range(ROOM_MAX_PEERS):
+            if self.rooms[ridx].peers[p].active:
+                _ = self.transport.send_raw(
+                    self.rooms[ridx].peers[p].endpoint,
+                    Int(pkt.unsafe_ptr()),
+                    len(pkt),
+                )
+        _ = len(pkt)
+
+    def poll(mut self, now_ms: Float64) -> Int:
+        var n = self.transport.recv_batch(self.rx_views)
+        var handled = 0
+        for i in range(n):
+            var v = self.rx_views[i]
+            if v.length >= RELAY_HEADER_BYTES:
+                var parsed = RelayForwardHeader.parse_from_ptr(v.data_ptr, v.length)
+                if parsed[0]:
+                    var hdr = parsed[1]
+                    var ridx = self._find_room(hdr.session_token)
+                    if ridx >= 0 and hdr.flags == RELAY_FLAG_DATA and hdr.hop_ttl > 0:
+                        if hdr.dst_peer == 255:
+                            # Broadcast to all other peers in the room
+                            for p in range(ROOM_MAX_PEERS):
+                                if p != hdr.src_peer and self.rooms[ridx].peers[p].active:
+                                    _ = self.transport.send_raw(
+                                        self.rooms[ridx].peers[p].endpoint,
+                                        v.data_ptr,
+                                        v.length,
+                                    )
+                                    self.packets_forwarded += 1
+                        elif hdr.dst_peer >= 0 and hdr.dst_peer < ROOM_MAX_PEERS and self.rooms[ridx].peers[hdr.dst_peer].active:
+                            _ = self.transport.send_raw(
+                                self.rooms[ridx].peers[hdr.dst_peer].endpoint,
+                                v.data_ptr,
+                                v.length,
+                            )
+                            self.packets_forwarded += 1
+                        handled += 1
+                    continue
+
+            if v.length < ROOM_CTRL_HEADER_BYTES:
+                continue
+            if _rm_u32_le(v.data_ptr, 0) != ROOM_WIRE_MAGIC:
+                continue
+            var tok = _rm_u64_le(v.data_ptr, 4)
+            var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=v.data_ptr)
+            var msg_kind = p[unsafe_offset=12]
+            var sender_pid = Int(p[unsafe_offset=13])
+            var epoch = _rm_u32_le(v.data_ptr, 16)
+
+            if msg_kind == ROOM_MSG_CREATE:
+                var ridx = self._find_room(tok)
+                if ridx < 0:
+                    ridx = self._alloc_room(tok, epoch)
+                if ridx >= 0:
+                    self.rooms[ridx].host_peer_id = 0
+                    self.rooms[ridx].host_epoch = 1
+                    self.rooms[ridx].peers[0] = RoomPeerEntry(True, 0, v.sender, now_ms, 0.0, True)
+                    self._broadcast_roster(ridx)
+                    handled += 1
+            elif msg_kind == ROOM_MSG_JOIN:
+                var ridx = self._find_room(tok)
+                if ridx >= 0:
+                    var assigned = -1
+                    # Check if endpoint already registered
+                    for slot in range(ROOM_MAX_PEERS):
+                        if self.rooms[ridx].peers[slot].active and self.rooms[ridx].peers[slot].endpoint == v.sender:
+                            assigned = slot
+                            break
+                    if assigned < 0:
+                        if sender_pid >= 0 and sender_pid < ROOM_MAX_PEERS and not self.rooms[ridx].peers[sender_pid].active:
+                            assigned = sender_pid
+                        else:
+                            for slot in range(ROOM_MAX_PEERS):
+                                if not self.rooms[ridx].peers[slot].active:
+                                    assigned = slot
+                                    break
+                    if assigned >= 0:
+                        self.rooms[ridx].peers[assigned] = RoomPeerEntry(
+                            True, assigned, v.sender, now_ms, 0.0, assigned == self.rooms[ridx].host_peer_id
+                        )
+                        self._broadcast_roster(ridx)
+                        handled += 1
+            elif msg_kind == ROOM_MSG_HOST_ELECT:
+                var ridx = self._find_room(tok)
+                if ridx >= 0 and epoch > self.rooms[ridx].host_epoch:
+                    self.rooms[ridx].host_epoch = epoch
+                    self.rooms[ridx].host_peer_id = sender_pid
+                    for slot in range(ROOM_MAX_PEERS):
+                        if self.rooms[ridx].peers[slot].active:
+                            self.rooms[ridx].peers[slot].is_host = (slot == sender_pid)
+                    # Relay host-elect announcement to all peers in room
+                    for slot in range(ROOM_MAX_PEERS):
+                        if self.rooms[ridx].peers[slot].active and slot != sender_pid:
+                            _ = self.transport.send_raw(
+                                self.rooms[ridx].peers[slot].endpoint,
+                                v.data_ptr,
+                                v.length,
+                            )
+                    self._broadcast_roster(ridx)
+                    handled += 1
+            elif msg_kind == ROOM_MSG_HEARTBEAT or msg_kind == ROOM_MSG_DATA or msg_kind == ROOM_MSG_SNAPSHOT_ANCHOR:
+                var ridx = self._find_room(tok)
+                if ridx >= 0:
+                    if sender_pid >= 0 and sender_pid < ROOM_MAX_PEERS and self.rooms[ridx].peers[sender_pid].active:
+                        self.rooms[ridx].peers[sender_pid].last_seen_ms = now_ms
+                    for slot in range(ROOM_MAX_PEERS):
+                        if self.rooms[ridx].peers[slot].active and slot != sender_pid:
+                            _ = self.transport.send_raw(
+                                self.rooms[ridx].peers[slot].endpoint,
+                                v.data_ptr,
+                                v.length,
+                            )
+                            self.packets_forwarded += 1
+                    handled += 1
+        return handled
+
+
+@fieldwise_init
+struct RoomMessage(Copyable, Movable):
+    var sender_peer_id: Int
+    var payload: List[UInt8]
+
+
+struct RoomSession[T: NetTransport & Deinitable](Movable):
+    """Zero-boilerplate multiplayer Room session with 6-char codes, relay rendezvous & deterministic Host Migration."""
+    var transport: Self.T
+    var relay_endpoint: NetEndpoint
+    var room_code: RoomCode
+    var session_token: UInt64
+    var room_key: AeadKey
+    var local_peer_id: Int
+    var host_peer_id: Int
+    var host_epoch: UInt32
+    var roster_seq: UInt32
+    var is_host: Bool
+    var connected: Bool
+    var muted: Bool
+    var peers: Array[RoomPeerEntry, ROOM_MAX_PEERS]
+    var host_timeout_ms: Float64
+    var heartbeat_interval_ms: Float64
+    var last_heartbeat_sent_ms: Float64
+    var last_host_heard_ms: Float64
+    var last_confirmed_tick: UInt32
+    var last_state_hash: UInt64
+    var last_snapshot_blob: List[UInt8]
+    var migrations_completed: Int
+    var inbox: List[RoomMessage]
+    var rx_views: List[DatagramView]
+
+    def __init__(
+        out self,
+        var transport: Self.T,
+        relay_endpoint: NetEndpoint,
+        room_code: RoomCode,
+        is_host: Bool,
+        desired_peer_id: Int = -1,
+        host_timeout_ms: Float64 = ROOM_DEFAULT_HOST_TIMEOUT_MS,
+    ):
+        self.transport = transport^
+        self.relay_endpoint = relay_endpoint
+        self.room_code = room_code
+        self.session_token = room_code.session_token()
+        self.room_key = room_code.room_aead_key()
+        self.local_peer_id = 0 if is_host else desired_peer_id
+        self.host_peer_id = 0
+        self.host_epoch = 1
+        self.roster_seq = 0
+        self.is_host = is_host
+        self.connected = False
+        self.muted = False
+        self.peers = Array[RoomPeerEntry, ROOM_MAX_PEERS](fill=RoomPeerEntry())
+        self.host_timeout_ms = host_timeout_ms
+        self.heartbeat_interval_ms = ROOM_DEFAULT_HEARTBEAT_INTERVAL_MS
+        self.last_heartbeat_sent_ms = -10000.0
+        self.last_host_heard_ms = 0.0
+        self.last_confirmed_tick = 0
+        self.last_state_hash = 0
+        self.last_snapshot_blob = List[UInt8]()
+        self.migrations_completed = 0
+        self.inbox = List[RoomMessage]()
+        self.rx_views = List[DatagramView](capacity=UDP_RING_CAPACITY)
+
+        if is_host:
+            self.peers[0] = RoomPeerEntry(True, 0, self.transport.local_endpoint(), 0.0, 0.0, True)
+
+    @staticmethod
+    def host(
+        var transport: Self.T,
+        relay_endpoint: NetEndpoint,
+        seed: UInt64,
+        host_timeout_ms: Float64 = ROOM_DEFAULT_HOST_TIMEOUT_MS,
+    ) -> Self:
+        var code = RoomCode.from_seed(seed)
+        var sess = Self(transport^, relay_endpoint, code, True, 0, host_timeout_ms)
+        sess._send_ctrl(ROOM_MSG_CREATE, code.raw_value)
+        return sess^
+
+    @staticmethod
+    def join(
+        var transport: Self.T,
+        relay_endpoint: NetEndpoint,
+        code: RoomCode,
+        desired_peer_id: Int = -1,
+        host_timeout_ms: Float64 = ROOM_DEFAULT_HOST_TIMEOUT_MS,
+    ) -> Self:
+        var sess = Self(transport^, relay_endpoint, code, False, desired_peer_id, host_timeout_ms)
+        sess._send_ctrl(ROOM_MSG_JOIN, 0)
+        return sess^
+
+    def _send_ctrl(mut self, kind: UInt8, u32_arg: UInt32):
+        if self.muted:
+            return
+        var pkt = List[UInt8](capacity=ROOM_CTRL_HEADER_BYTES)
+        _rm_put_u32_le(pkt, ROOM_WIRE_MAGIC)
+        _rm_put_u64_le(pkt, self.session_token)
+        pkt.append(kind)
+        var pid_byte = UInt8(self.local_peer_id & 0xFF) if self.local_peer_id >= 0 else UInt8(0xFF)
+        pkt.append(pid_byte)
+        _rm_put_u16_le(pkt, UInt16(0))
+        _rm_put_u32_le(pkt, u32_arg)
+        _ = self.transport.send_raw(self.relay_endpoint, Int(pkt.unsafe_ptr()), len(pkt))
+        _ = len(pkt)
+
+    def broadcast_data(mut self, payload: List[UInt8]) -> Bool:
+        if self.muted or self.local_peer_id < 0:
+            return False
+        var pkt = List[UInt8](capacity=ROOM_CTRL_HEADER_BYTES + len(payload))
+        _rm_put_u32_le(pkt, ROOM_WIRE_MAGIC)
+        _rm_put_u64_le(pkt, self.session_token)
+        pkt.append(ROOM_MSG_DATA)
+        pkt.append(UInt8(self.local_peer_id & 0xFF))
+        _rm_put_u16_le(pkt, UInt16(len(payload) & 0xFFFF))
+        _rm_put_u32_le(pkt, self.host_epoch)
+        for i in range(len(payload)):
+            pkt.append(payload[i])
+        var ok = self.transport.send_raw(self.relay_endpoint, Int(pkt.unsafe_ptr()), len(pkt))
+        _ = len(pkt)
+        return ok
+
+    def record_confirmed_snapshot(mut self, tick: UInt32, state_hash: UInt64, snapshot: List[UInt8]):
+        self.last_confirmed_tick = tick
+        self.last_state_hash = state_hash
+        self.last_snapshot_blob = snapshot.copy()
+
+    def active_peer_count(self) -> Int:
+        var cnt = 0
+        for i in range(ROOM_MAX_PEERS):
+            if self.peers[i].active:
+                cnt += 1
+        return cnt
+
+    def _elect_next_host(self) -> Int:
+        """Deterministically chooses the lowest-`peer_id` active survivor (excluding timed-out host)."""
+        for i in range(ROOM_MAX_PEERS):
+            if self.peers[i].active and i != self.host_peer_id:
+                return i
+        return self.local_peer_id
+
+    def _broadcast_host_election(mut self, new_epoch: UInt32):
+        var pkt = List[UInt8](capacity=ROOM_CTRL_HEADER_BYTES + 12)
+        _rm_put_u32_le(pkt, ROOM_WIRE_MAGIC)
+        _rm_put_u64_le(pkt, self.session_token)
+        pkt.append(ROOM_MSG_HOST_ELECT)
+        pkt.append(UInt8(self.local_peer_id & 0xFF))
+        _rm_put_u16_le(pkt, UInt16(0))
+        _rm_put_u32_le(pkt, new_epoch)
+        _rm_put_u32_le(pkt, self.last_confirmed_tick)
+        _rm_put_u64_le(pkt, self.last_state_hash)
+        _ = self.transport.send_raw(self.relay_endpoint, Int(pkt.unsafe_ptr()), len(pkt))
+        _ = len(pkt)
+
+    def poll(mut self, now_ms: Float64):
+        if self.muted:
+            return
+        # Retry create/join until initial roster confirms connection (resilient to jitter/loss)
+        if not self.connected and (now_ms - self.last_heartbeat_sent_ms) >= self.heartbeat_interval_ms:
+            if self.is_host:
+                self._send_ctrl(ROOM_MSG_CREATE, self.room_code.raw_value)
+            else:
+                self._send_ctrl(ROOM_MSG_JOIN, 0)
+            self.last_heartbeat_sent_ms = now_ms
+        # Periodic heartbeat once connected
+        if self.connected and (now_ms - self.last_heartbeat_sent_ms) >= self.heartbeat_interval_ms:
+            self._send_ctrl(ROOM_MSG_HEARTBEAT, self.host_epoch)
+            self.last_heartbeat_sent_ms = now_ms
+
+        var n = self.transport.recv_batch(self.rx_views)
+        var my_ep = self.transport.local_endpoint()
+        for i in range(n):
+            var v = self.rx_views[i]
+            if v.length < ROOM_CTRL_HEADER_BYTES:
+                continue
+            if _rm_u32_le(v.data_ptr, 0) != ROOM_WIRE_MAGIC:
+                continue
+            var tok = _rm_u64_le(v.data_ptr, 4)
+            if tok != self.session_token:
+                continue
+            var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=v.data_ptr)
+            var kind = p[unsafe_offset=12]
+            var arg_pid = Int(p[unsafe_offset=13])
+            var extra_u16 = Int(_rm_u16_le(v.data_ptr, 14))
+            var epoch = _rm_u32_le(v.data_ptr, 16)
+
+            if kind == ROOM_MSG_ROSTER:
+                if v.length < ROOM_CTRL_HEADER_BYTES + 4:
+                    continue
+                var rseq = _rm_u32_le(v.data_ptr, ROOM_CTRL_HEADER_BYTES)
+                if rseq < self.roster_seq:
+                    continue
+                self.roster_seq = rseq
+                var count = extra_u16
+                if epoch > self.host_epoch:
+                    self.migrations_completed += 1
+                    self.last_host_heard_ms = now_ms
+                if epoch >= self.host_epoch:
+                    self.host_epoch = epoch
+                    self.host_peer_id = arg_pid
+                var off = ROOM_CTRL_HEADER_BYTES + 4
+                for slot in range(ROOM_MAX_PEERS):
+                    self.peers[slot].active = False
+                for _ in range(count):
+                    if off + 24 > v.length:
+                        break
+                    var pid = Int(p[unsafe_offset=off])
+                    var is_h = p[unsafe_offset=off + 1] != 0
+                    var ep = _rm_get_ep(v.data_ptr, off + 2)
+                    off += 24
+                    if pid >= 0 and pid < ROOM_MAX_PEERS:
+                        self.peers[pid] = RoomPeerEntry(True, pid, ep, now_ms, 0.0, is_h)
+                        if ep == my_ep:
+                            self.local_peer_id = pid
+                            self.connected = True
+                self.is_host = (self.local_peer_id == self.host_peer_id)
+                if self.last_host_heard_ms == 0.0:
+                    self.last_host_heard_ms = now_ms
+            elif kind == ROOM_MSG_HEARTBEAT:
+                if arg_pid >= 0 and arg_pid < ROOM_MAX_PEERS and self.peers[arg_pid].active:
+                    self.peers[arg_pid].last_seen_ms = now_ms
+                if arg_pid == self.host_peer_id:
+                    self.last_host_heard_ms = now_ms
+            elif kind == ROOM_MSG_HOST_ELECT:
+                if epoch > self.host_epoch:
+                    var old_host = self.host_peer_id
+                    if old_host >= 0 and old_host < ROOM_MAX_PEERS:
+                        self.peers[old_host].active = False
+                    self.host_epoch = epoch
+                    self.host_peer_id = arg_pid
+                    self.is_host = (self.local_peer_id == arg_pid)
+                    self.last_host_heard_ms = now_ms
+                    self.migrations_completed += 1
+                    if v.length >= ROOM_CTRL_HEADER_BYTES + 12:
+                        self.last_confirmed_tick = _rm_u32_le(v.data_ptr, ROOM_CTRL_HEADER_BYTES)
+                        self.last_state_hash = _rm_u64_le(v.data_ptr, ROOM_CTRL_HEADER_BYTES + 4)
+            elif kind == ROOM_MSG_DATA:
+                if arg_pid == self.host_peer_id:
+                    self.last_host_heard_ms = now_ms
+                var payload_len = min(extra_u16, v.length - ROOM_CTRL_HEADER_BYTES)
+                var data = List[UInt8](capacity=payload_len)
+                for b in range(payload_len):
+                    data.append(p[unsafe_offset=ROOM_CTRL_HEADER_BYTES + b])
+                self.inbox.append(RoomMessage(arg_pid, data^))
+
+        # Check host timeout & trigger deterministic Host Migration
+        if self.connected and not self.is_host and (now_ms - self.last_host_heard_ms) > self.host_timeout_ms:
+            var old_host = self.host_peer_id
+            var elected = self._elect_next_host()
+            if elected >= 0 and elected == self.local_peer_id:
+                if old_host >= 0 and old_host < ROOM_MAX_PEERS:
+                    self.peers[old_host].active = False
+                self.host_epoch += 1
+                self.host_peer_id = self.local_peer_id
+                self.is_host = True
+                self.last_host_heard_ms = now_ms
+                self.migrations_completed += 1
+                self._broadcast_host_election(self.host_epoch)
+
+    def drain_messages(mut self) -> List[RoomMessage]:
+        var out = List[RoomMessage]()
+        swap(out, self.inbox)
+        return out^
+
+
+struct VirtualNetPieHarness(Movable):
+    """4-peer deterministic `VirtualNetSim` PIE harness for room join, state sync & host migration tests."""
+    var sim: VirtualNetSim
+    var relay: RoomDirectoryRelay[VirtualEndpoint]
+    var peers: List[RoomSession[VirtualEndpoint]]
+    var peer_checksums: Array[UInt64, ROOM_MAX_PEERS]
+    var profile: Int
+
+    def __init__(
+        out self,
+        peer_count: Int = 4,
+        profile: Int = NET_PROFILE_LAN,
+        seed: UInt64 = UInt64(0x50494534),
+        host_timeout_ms: Float64 = 600.0,
+    ):
+        var latency = 2.0
+        var jitter = 0.5
+        var loss = 0.0
+        if profile == NET_PROFILE_4G_JITTER:
+            latency = 28.0
+            jitter = 18.0
+            loss = 0.02
+        elif profile == NET_PROFILE_WIFI_LOSS:
+            latency = 12.0
+            jitter = 8.0
+            loss = 0.04
+        self.profile = profile
+        self.sim = VirtualNetSim(
+            seed=seed,
+            one_way_latency_ms=latency,
+            jitter_ms=jitter,
+            loss_rate=loss,
+            dup_rate=0.0,
+            mtu_bytes=1200,
+            jitter_mode=JITTER_TRIANGULAR if profile != NET_PROFILE_LAN else JITTER_UNIFORM,
+        )
+        var relay_ep_tr = self.sim.create_ipv4_peer(99, 7777)
+        var relay_addr = relay_ep_tr.local_endpoint()
+        self.relay = RoomDirectoryRelay[VirtualEndpoint](relay_ep_tr^)
+        self.peers = List[RoomSession[VirtualEndpoint]](capacity=peer_count)
+        self.peer_checksums = Array[UInt64, ROOM_MAX_PEERS](fill=0)
+
+        var clamped_n = max(2, min(ROOM_MAX_PEERS, peer_count))
+        var host_tr = self.sim.create_ipv4_peer(0, 9000)
+        var host_sess = RoomSession[VirtualEndpoint].host(
+            host_tr^, relay_addr, seed, host_timeout_ms
+        )
+        var room_code = host_sess.room_code
+        self.peers.append(host_sess^)
+        for i in range(1, clamped_n):
+            var p_tr = self.sim.create_ipv4_peer(i, 9000)
+            var p_sess = RoomSession[VirtualEndpoint].join(
+                p_tr^, relay_addr, room_code, i, host_timeout_ms
+            )
+            self.peers.append(p_sess^)
+
+    def step_ms(mut self, delta_ms: Float64):
+        self.sim.advance_ms(delta_ms)
+        var now = self.sim.now_ms()
+        _ = self.relay.poll(now)
+        for i in range(len(self.peers)):
+            self.peers[i].poll(now)
+
+    def kill_host(mut self):
+        """Simulates sudden host disconnect (laptop lid close) to trigger deterministic Host Migration."""
+        for i in range(len(self.peers)):
+            if self.peers[i].is_host:
+                self.peers[i].muted = True
+                break

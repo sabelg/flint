@@ -26,6 +26,7 @@ CORE_RUNTIME_FILES = (
     "sketch_edits.js",
     "sketch_embed_bridge.js",
     "sketch_audio_worklet.js",
+    "sketch_webgpu.js",
 )
 
 PUBLIC_RUNTIME_SYMBOLS = (
@@ -45,6 +46,11 @@ PUBLIC_RUNTIME_SYMBOLS = (
     "createFlintWalkControls",
     "createFlintSpatialAudio",
     "createFlintAudioWorklet",
+    "createFlintWebGPURenderer",
+    "probeWebGPUBackend",
+    "buildWebGPUSurfaceModule",
+    "parseCubeLut3D",
+    "unpackWasmTransformSlab",
     "flintAudioCamera",
     "createFlintLights",
     "loadFlintRuntime",
@@ -55,6 +61,10 @@ PUBLIC_RUNTIME_SYMBOLS = (
 COMPAT_WINDOW_SYMBOLS = (
     "createFlintSpatialAudio",
     "createFlintAudioWorklet",
+    "createFlintWebGPURenderer",
+    "probeWebGPUBackend",
+    "buildWebGPUSurfaceModule",
+    "parseCubeLut3D",
     "createFlintWalkControls",
     "flintAudioCamera",
     "FlintSceneEdits",
@@ -161,8 +171,33 @@ def _is_custom_shader_downgrade(item) -> bool:
     return False
 
 
-def resolve_custom_shaders(meta: dict, custom_shader_path: Path | None = None) -> dict:
-    """Injects optional GLSL ES 3.00 custom shaders and clears DOWNGRADE_CUSTOM_SHADER when present."""
+def _has_custom_wgsl(meta: dict) -> bool:
+    """Returns True when metadata carries at least one non-empty WGSL snippet (from `emit_wgsl()`)."""
+    direct = meta.get("custom_shader_wgsl")
+    if isinstance(direct, str) and direct.strip():
+        return True
+    shaders = meta.get("custom_shaders")
+    if isinstance(shaders, list):
+        for entry in shaders:
+            if isinstance(entry, dict):
+                code = entry.get("wgsl") or ""
+                if isinstance(code, str) and code.strip():
+                    return True
+    elif isinstance(shaders, dict):
+        for entry in shaders.values():
+            if isinstance(entry, dict):
+                code = entry.get("wgsl") or ""
+                if isinstance(code, str) and code.strip():
+                    return True
+    return False
+
+
+def resolve_custom_shaders(
+    meta: dict,
+    custom_shader_path: Path | None = None,
+    custom_wgsl_path: Path | None = None,
+) -> dict:
+    """Injects optional GLSL ES 3.00 and WGSL custom shaders and updates native parity flags."""
     updated = dict(meta)
     if custom_shader_path is not None:
         glsl_src = custom_shader_path.read_text(encoding="utf-8").strip()
@@ -172,10 +207,23 @@ def resolve_custom_shaders(meta: dict, custom_shader_path: Path | None = None) -
             updated["custom_shaders"] = shaders
             if not updated.get("custom_shader_glsl"):
                 updated["custom_shader_glsl"] = glsl_src
+    if custom_wgsl_path is not None:
+        wgsl_src = custom_wgsl_path.read_text(encoding="utf-8").strip()
+        if wgsl_src:
+            shaders = list(updated.get("custom_shaders") or [])
+            if shaders and isinstance(shaders[-1], dict) and not shaders[-1].get("wgsl"):
+                shaders[-1] = dict(shaders[-1], wgsl=wgsl_src)
+            else:
+                shaders.append({"id": len(shaders), "name": custom_wgsl_path.stem, "wgsl": wgsl_src})
+            updated["custom_shaders"] = shaders
+            if not updated.get("custom_shader_wgsl"):
+                updated["custom_shader_wgsl"] = wgsl_src
     if _has_custom_glsl_es300(updated):
         downgrades = updated.get("downgrades") or []
         updated["downgrades"] = [item for item in downgrades if not _is_custom_shader_downgrade(item)]
         updated["custom_shader_native_webgl2"] = True
+    if _has_custom_wgsl(updated):
+        updated["custom_shader_native_webgpu"] = True
     return updated
 
 
@@ -263,7 +311,11 @@ def main(argv=None):
     parser.add_argument("--og-url", default="", help="Canonical OpenGraph URL.")
     parser.add_argument("--embed-origins", default="*", help="Comma-separated allowed parent origins for <flint-stage> RPC.")
     parser.add_argument("--custom-shader", type=Path, default=None, help="Optional GLSL ES 3.00 custom surface shader snippet file.")
+    parser.add_argument("--custom-wgsl", type=Path, default=None, help="Optional WGSL custom surface shader snippet file (from emit_wgsl()).")
     parser.add_argument("--audio-wasm", type=Path, default=None, help="Optional compiled wasm32 AudioWorklet .wasm module to embed.")
+    parser.add_argument("--world-wasm", type=Path, default=None, help="Optional compiled wasm32 6-DOF WorldRuntime .wasm module to embed.")
+    parser.add_argument("--room", default="", help="Optional 6-char multiplayer room code for <flint-stage room=...>.")
+    parser.add_argument("--relay", default="", help="Optional WebSocket relay URL for crossplay rooms.")
     parser.add_argument("--write-manifest", action="store_true", help="Write sidecar <stem>.publish.json metadata.")
     args = parser.parse_args(argv)
     source, destination, entry = args.source, args.destination, args.entry
@@ -272,7 +324,7 @@ def main(argv=None):
     title = html.escape(raw_title)
     template = Path(__file__).with_suffix(".html").read_text(encoding="utf-8")
     take = source.read_bytes()
-    meta = resolve_custom_shaders(_load_meta(source), args.custom_shader)
+    meta = resolve_custom_shaders(_load_meta(source), args.custom_shader, args.custom_wgsl)
     assets = []
     wasm = args.runtime.read_bytes() if args.runtime else b""
     # A guest can synchronously clone original texels on its first frame.
@@ -309,6 +361,12 @@ def main(argv=None):
         page = page.replace(
             "<!-- FLINT_WASM_RUNTIME -->",
             f'<script id="flint-audio-wasm" type="application/octet-stream">{audio_b64}</script>\n<!-- FLINT_WASM_RUNTIME -->',
+        )
+    if args.world_wasm and args.world_wasm.is_file():
+        world_b64 = base64.b64encode(args.world_wasm.read_bytes()).decode("ascii")
+        page = page.replace(
+            "<!-- FLINT_WASM_RUNTIME -->",
+            f'<script id="flint-world-wasm" type="application/octet-stream">{world_b64}</script>\n<!-- FLINT_WASM_RUNTIME -->',
         )
     if args.runtime:
         module = base64.b64encode(wasm).decode("ascii")
@@ -377,6 +435,8 @@ def main(argv=None):
             destination.name,
             poster=og_image_resolved or None,
             title=raw_title,
+            room=args.room or None,
+            relay=args.relay or None,
         )
         write_hosted_manifest(
             destination,

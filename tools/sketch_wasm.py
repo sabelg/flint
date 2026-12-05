@@ -24,7 +24,12 @@ SCENE_IMPORTS = (
     "flint_set_positions flint_set_uvs flint_set_vertex_colors flint_set_triangles flint_pick_ray "
     "flint_create_texture flint_clone_albedo_texture flint_set_albedo_texture flint_texture_extent "
     "flint_fill_texture_rect flint_write_texture_region flint_remove_texture "
-    "flint_ghost_record flint_ghost_sample flint_audio_note_on flint_audio_set_param"
+    "flint_ghost_record flint_ghost_sample flint_audio_note_on flint_audio_set_param "
+    "flint_gamepad_connected flint_gamepad_axis flint_gamepad_button flint_gamepad_rumble "
+    "flint_touch_count flint_touch_x flint_touch_y flint_touch_id "
+    "flint_virtual_stick_x flint_virtual_stick_y flint_enable_virtual_controls "
+    "flint_gyro_quat flint_haptic_pulse "
+    "flint_net_join_room flint_net_poll flint_net_send flint_net_recv flint_net_peer_id flint_net_state"
 ).split()
 MATH_IMPORTS = "sin cos tan asin acos atan atan2 pow exp exp2 expm1 log log2 log10 log1p fmod hypot fmin fmax fma".split()
 AUDIO_EXTRA_MATH_IMPORTS = "sqrt floor ceil fabs copysign trunc round rint".split()
@@ -41,6 +46,27 @@ AUDIO_WORKLET_OPTIONAL_EXPORTS = (
     "flint_audio_clear_pattern",
     "flint_audio_add_step",
     "flint_audio_foley_hit",
+)
+WORLD_RUNTIME_EXPORTS = (
+    "flint_world_size",
+    "flint_world_init",
+    "flint_world_spawn_body",
+    "flint_world_despawn",
+    "flint_world_set_velocity",
+    "flint_world_apply_impulse",
+    "flint_world_attach_vehicle",
+    "flint_world_set_vehicle_input",
+    "flint_world_add_joint",
+    "flint_world_set_input",
+    "flint_world_set_virtual_stick",
+    "flint_world_set_touch",
+    "flint_world_step",
+    "flint_world_sync_transforms_ptr",
+    "flint_world_sync_transform_count",
+    "flint_world_state_hash",
+    "flint_world_alive_count",
+    "flint_world_get_body_pos",
+    "flint_world_get_body_rot",
 )
 
 _FLOAT_LITERAL_BODY = r"f0x[0-9A-Fa-f]{8}\b|[+-](?:inf|qnan|snan|nan)\b|-?\d+\.\d+(?:[Ee][-+]?\d+)?"
@@ -470,6 +496,9 @@ def compile_callback(mojo, source, destination):
                 "--export=flint_frame",
                 "--export-if-defined=flint_control",
                 "--export-if-defined=flint_read",
+                "--export-if-defined=flint_sync_transforms_ptr",
+                "--export-if-defined=flint_sync_transform_count",
+                "--export=__heap_base",
                 "--export-memory",
                 "--fatal-warnings",
                 "--strip-all",
@@ -550,11 +579,77 @@ def compile_audio_worklet(mojo, source: Path, destination: Path):
         subprocess.run(link_args, check=True)
 
 
+def _check_world_runtime_exports_ir(source: str):
+    """IR-level ABI check verifying required `flint_world_*` C-ABI exports exist."""
+    for sym in WORLD_RUNTIME_EXPORTS:
+        if not re.search(rf"^\s*define\b[^\n]*@{re.escape(sym)}\(", source, re.MULTILINE):
+            raise ValueError(f'World runtime module must export {sym} with abi("C").')
+
+
+def compile_world_runtime(mojo, source: Path, destination: Path):
+    """Compiles `src/flint/wasm/world_runtime.mojo` into a freestanding `wasm32` world runtime `.wasm`."""
+    source = Path(source).resolve(strict=True)
+    destination = Path(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    backend = create_wasm_backend(mojo=mojo)
+    linker_cmd = resolve_wasm_linker(mojo)
+    mojo_env = _mojo_subprocess_env(mojo)
+    with tempfile.TemporaryDirectory(prefix="flint-world-wasm-") as tmp:
+        work = Path(tmp)
+        ir = work / "world_runtime.ll"
+        subprocess.run(
+            [
+                str(mojo),
+                "build",
+                str(source),
+                "-I",
+                str(ROOT / "src"),
+                "-I",
+                str(source.parent),
+                "-O3",
+                "--fp-mode",
+                "contract=off",
+                "--Werror",
+                "--target-triple",
+                "x86_64-unknown-linux-gnux32",
+                "--target-cpu",
+                "x86-64",
+                "--emit",
+                "llvm",
+                "-o",
+                str(ir),
+            ],
+            env=mojo_env,
+            check=True,
+        )
+        ir_text = portable_ir(ir.read_text(encoding="utf-8"))
+        _check_world_runtime_exports_ir(ir_text)
+        backend.object(ir_text, work / "world_runtime.o", callback=False)
+        math_syms = MATH_IMPORTS + AUDIO_EXTRA_MATH_IMPORTS
+        allowed = math_syms + [name + "f" for name in math_syms]
+        (work / "imports").write_text("\n".join(allowed) + "\n", encoding="utf-8")
+        link_args = [
+            *linker_cmd,
+            "--no-entry",
+            "--gc-sections",
+            "--export-memory",
+            "--export=__heap_base",
+            *[f"--export={sym}" for sym in WORLD_RUNTIME_EXPORTS],
+            "--fatal-warnings",
+            "--strip-all",
+            f"--allow-undefined-file={work / 'imports'}",
+            str(work / "world_runtime.o"),
+            "-o",
+            str(destination),
+        ]
+        subprocess.run(link_args, check=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--mode",
-        choices=("sketch", "audio-worklet"),
+        choices=("sketch", "audio-worklet", "world-runtime"),
         default="sketch",
         help="Compilation target mode (default: sketch).",
     )
@@ -565,6 +660,8 @@ if __name__ == "__main__":
     try:
         if args.mode == "audio-worklet":
             compile_audio_worklet(args.mojo, args.source, args.destination)
+        elif args.mode == "world-runtime":
+            compile_world_runtime(args.mojo, args.source, args.destination)
         else:
             compile_callback(args.mojo, args.source, args.destination)
     except (AttributeError, OSError, ValueError, subprocess.CalledProcessError) as error:

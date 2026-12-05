@@ -22,6 +22,180 @@ FLRP_VERSION_V4 = 4
 FLRP_FLAG_QUANTIZED = 1
 FLRP_FLAG_HAS_TRACK_NAMES = 2
 
+SCENE_V7_VERSION = 7
+SCENE_V7_CHUNK_MAGIC = b"FLC7"
+MESH_FLAG_OCT_NORMALS = 1 << 0
+MESH_FLAG_F16_UVS = 1 << 1
+MESH_FLAG_U16_INDICES = 1 << 2
+MOBILE_DEFAULT_TEXTURE_CAP = 256
+MOBILE_VRAM_BUDGET_MB = 128
+
+
+def encode_octahedral_normal_i16(nx: float, ny: float, nz: float) -> tuple[int, int]:
+    """Encodes a unit 3D normal into 2x int16 octahedral coordinates (4 B vs 12 B)."""
+    inv_l1 = abs(nx) + abs(ny) + abs(nz)
+    if inv_l1 < 1e-8:
+        return (0, 0)
+    ox = nx / inv_l1
+    oy = ny / inv_l1
+    if nz < 0.0:
+        sx = 1.0 if ox >= 0.0 else -1.0
+        sy = 1.0 if oy >= 0.0 else -1.0
+        ox, oy = (1.0 - abs(oy)) * sx, (1.0 - abs(ox)) * sy
+    qx = max(-32767, min(32767, int(round(ox * 32767.0))))
+    qy = max(-32767, min(32767, int(round(oy * 32767.0))))
+    return (qx, qy)
+
+
+def decode_octahedral_normal_i16(qx: int, qy: int) -> tuple[float, float, float]:
+    """Decodes 2x int16 octahedral coordinates back into a normalized 3D normal."""
+    ox = max(-1.0, min(1.0, qx / 32767.0))
+    oy = max(-1.0, min(1.0, qy / 32767.0))
+    nz = 1.0 - abs(ox) - abs(oy)
+    if nz < 0.0:
+        sx = 1.0 if ox >= 0.0 else -1.0
+        sy = 1.0 if oy >= 0.0 else -1.0
+        ox, oy = (1.0 - abs(oy)) * sx, (1.0 - abs(ox)) * sy
+    ln = math.sqrt(ox * ox + oy * oy + nz * nz)
+    if ln < 1e-8:
+        return (0.0, 1.0, 0.0)
+    return (ox / ln, oy / ln, nz / ln)
+
+
+def pack_scene_v7_mesh(
+    positions: bytes,
+    normals: bytes,
+    uvs: bytes,
+    colors: bytes,
+    indices: bytes,
+    uvs1: bytes = b"",
+    *,
+    quantize: bool = True,
+) -> bytes:
+    """Packs a Scene v7 mesh with optional octahedral int16 normals, float16 UVs, and uint16 indices."""
+    vcount = len(positions) // 12
+    icount = len(indices) // 4
+    flags = 0
+    if quantize and len(normals) == vcount * 12:
+        flags |= MESH_FLAG_OCT_NORMALS
+    if quantize and len(uvs) == vcount * 8 and vcount > 0:
+        flags |= MESH_FLAG_F16_UVS
+    if quantize and icount > 0 and vcount <= 65535:
+        flags |= MESH_FLAG_U16_INDICES
+
+    out = bytearray()
+    out.extend(struct.pack("<I", flags))
+    # Positions: f32 count + raw f32
+    out.extend(struct.pack("<I", len(positions) // 4))
+    out.extend(positions)
+    # Normals
+    if flags & MESH_FLAG_OCT_NORMALS:
+        out.extend(struct.pack("<I", vcount * 2))
+        for i in range(vcount):
+            nx, ny, nz = struct.unpack_from("<fff", normals, i * 12)
+            qx, qy = encode_octahedral_normal_i16(nx, ny, nz)
+            out.extend(struct.pack("<hh", qx, qy))
+    else:
+        out.extend(struct.pack("<I", len(normals) // 4))
+        out.extend(normals)
+    # UV0
+    if flags & MESH_FLAG_F16_UVS:
+        out.extend(struct.pack("<I", vcount * 2))
+        for i in range(vcount):
+            u, v = struct.unpack_from("<ff", uvs, i * 8)
+            out.extend(struct.pack("<ee", u, v))
+    else:
+        out.extend(struct.pack("<I", len(uvs) // 4))
+        out.extend(uvs)
+    # Colors (uint8 count)
+    out.extend(struct.pack("<I", len(colors)))
+    out.extend(colors)
+    # Indices
+    if flags & MESH_FLAG_U16_INDICES:
+        out.extend(struct.pack("<I", icount))
+        for i in range(icount):
+            (idx,) = struct.unpack_from("<I", indices, i * 4)
+            out.extend(struct.pack("<H", idx & 0xFFFF))
+    else:
+        out.extend(struct.pack("<I", icount))
+        out.extend(indices)
+    # UV1
+    if flags & MESH_FLAG_F16_UVS and len(uvs1) == vcount * 8:
+        out.extend(struct.pack("<I", vcount * 2))
+        for i in range(vcount):
+            u, v = struct.unpack_from("<ff", uvs1, i * 8)
+            out.extend(struct.pack("<ee", u, v))
+    else:
+        out.extend(struct.pack("<I", len(uvs1) // 4))
+        out.extend(uvs1)
+    return bytes(out)
+
+
+def unpack_scene_v7_mesh(data: bytes | memoryview, offset: int = 0) -> tuple[dict, int]:
+    """Unpacks a compact Scene v7 mesh back into decoded float32/uint32 geometry arrays."""
+    cur = offset
+    (flags,) = struct.unpack_from("<I", data, cur); cur += 4
+    (pos_cnt,) = struct.unpack_from("<I", data, cur); cur += 4
+    positions = bytes(data[cur : cur + pos_cnt * 4]); cur += pos_cnt * 4
+
+    (norm_cnt,) = struct.unpack_from("<I", data, cur); cur += 4
+    if flags & MESH_FLAG_OCT_NORMALS:
+        n_verts = norm_cnt // 2
+        norm_buf = bytearray(n_verts * 12)
+        for i in range(n_verts):
+            qx, qy = struct.unpack_from("<hh", data, cur); cur += 4
+            nx, ny, nz = decode_octahedral_normal_i16(qx, qy)
+            struct.pack_into("<fff", norm_buf, i * 12, nx, ny, nz)
+        normals = bytes(norm_buf)
+    else:
+        normals = bytes(data[cur : cur + norm_cnt * 4]); cur += norm_cnt * 4
+
+    (uv_cnt,) = struct.unpack_from("<I", data, cur); cur += 4
+    if flags & MESH_FLAG_F16_UVS:
+        uv_buf = bytearray(uv_cnt * 4)
+        for i in range(uv_cnt):
+            (val,) = struct.unpack_from("<e", data, cur); cur += 2
+            struct.pack_into("<f", uv_buf, i * 4, val)
+        uvs = bytes(uv_buf)
+    else:
+        uvs = bytes(data[cur : cur + uv_cnt * 4]); cur += uv_cnt * 4
+
+    (col_cnt,) = struct.unpack_from("<I", data, cur); cur += 4
+    colors = bytes(data[cur : cur + col_cnt]); cur += col_cnt
+
+    (idx_cnt,) = struct.unpack_from("<I", data, cur); cur += 4
+    if flags & MESH_FLAG_U16_INDICES:
+        idx_buf = bytearray(idx_cnt * 4)
+        for i in range(idx_cnt):
+            (val,) = struct.unpack_from("<H", data, cur); cur += 2
+            struct.pack_into("<I", idx_buf, i * 4, val)
+        indices = bytes(idx_buf)
+    else:
+        indices = bytes(data[cur : cur + idx_cnt * 4]); cur += idx_cnt * 4
+
+    (uv1_cnt,) = struct.unpack_from("<I", data, cur); cur += 4
+    if flags & MESH_FLAG_F16_UVS and uv1_cnt > 0:
+        uv1_buf = bytearray(uv1_cnt * 4)
+        for i in range(uv1_cnt):
+            (val,) = struct.unpack_from("<e", data, cur); cur += 2
+            struct.pack_into("<f", uv1_buf, i * 4, val)
+        uvs1 = bytes(uv1_buf)
+    else:
+        uvs1 = bytes(data[cur : cur + uv1_cnt * 4]); cur += uv1_cnt * 4
+
+    return (
+        {
+            "flags": flags,
+            "positions": positions,
+            "normals": normals,
+            "uvs": uvs,
+            "colors": colors,
+            "indices": indices,
+            "uvs1": uvs1,
+        },
+        cur,
+    )
+
 
 def has_wasm_imports(module):
     # Any guest with imports may access vertex or triangle IDs on its first frame.
@@ -122,11 +296,11 @@ def write_payload(source, directory):
     return quote(directory.name) + "/" + filename
 
 
-def split_assets(take, destination, allow_meshes):
+def split_assets(take, destination, allow_meshes, *, mobile_cap: int = MOBILE_DEFAULT_TEXTURE_CAP):
     version = struct.unpack_from("<I", take)[0]
     if version == 1:
         return take, []
-    if version not in (2, 3, 4, 5, 6):
+    if version not in (2, 3, 4, 5, 6, 7):
         raise ValueError(f"Unsupported hosted scene version {version}")
     cursor = 44
 
@@ -142,18 +316,26 @@ def split_assets(take, destination, allow_meshes):
     directory = destination.with_name(destination.stem + ".assets")
     for slot in range(mesh_count):
         start = cursor
+        if version == SCENE_V7_VERSION:
+            mesh_flags = uint()
+            norm_stride = 2 if (mesh_flags & MESH_FLAG_OCT_NORMALS) else 4
+            uv_stride = 2 if (mesh_flags & MESH_FLAG_F16_UVS) else 4
+            idx_stride = 2 if (mesh_flags & MESH_FLAG_U16_INDICES) else 4
+            strides = [4, norm_stride, uv_stride, 1, idx_stride, uv_stride]
+        else:
+            strides = [4, 4, 4, 1, 4, 4] if version >= 5 else [4, 4, 4, 1, 4]
         arrays = []
-        for stride in ([4, 4, 4, 1, 4, 4] if version >= 5 else [4, 4, 4, 1, 4]):
+        for stride in strides:
             size = uint() * stride
             if cursor + size > len(take):
                 raise ValueError("Invalid captured mesh array extent")
             arrays.append(memoryview(take)[cursor:cursor + size])
             cursor += size
         original = memoryview(take)[start:cursor]
-        coarse = coarse_heightfield(arrays) if allow_meshes else None
+        coarse = coarse_heightfield(arrays) if (allow_meshes and version < SCENE_V7_VERSION) else None
         result.extend(coarse if coarse is not None else original)
         if coarse is not None:
-            assets.append({"kind":"mesh", "slot":slot, "size":len(original), "url":write_payload(original,directory)})
+            assets.append({"kind":"mesh", "slot":slot, "tier":"desktop", "size":len(original), "url":write_payload(original,directory)})
 
     count = uint()
     result.extend(struct.pack("<I",count))
@@ -172,7 +354,19 @@ def split_assets(take, destination, allow_meshes):
         w, h = max(1, round(64*width/longest)), max(1, round(64*height/longest))
         result.extend(struct.pack("<II", w, h))
         result.extend(preview_pixels(pixels, width, height, w, h))
-        assets.append({"kind":"texture", "slot":slot, "w":width, "h":height, "url":write_payload(pixels,directory)})
+        if mobile_cap and longest > mobile_cap:
+            mw = max(1, round(mobile_cap * width / longest))
+            mh = max(1, round(mobile_cap * height / longest))
+            mobile_rgba = preview_pixels(pixels, width, height, mw, mh)
+            assets.append({
+                "kind": "texture",
+                "slot": slot,
+                "tier": "mobile",
+                "w": mw,
+                "h": mh,
+                "url": write_payload(mobile_rgba, directory),
+            })
+        assets.append({"kind":"texture", "slot":slot, "tier":"desktop", "w":width, "h":height, "url":write_payload(pixels,directory)})
     result.extend(take[cursor:])
     return result, assets
 
@@ -477,6 +671,9 @@ def build_embed_snippet(
     remix: bool = True,
     pause_offscreen: bool = True,
     ghost: str | None = None,
+    room: str | None = None,
+    relay: str | None = None,
+    backend: str | None = None,
 ) -> str:
     """Generates a copy-pasteable zero-npm `<flint-stage>` HTML embed snippet."""
     attrs = [f'src="{html.escape(src_url, quote=True)}"']
@@ -490,6 +687,12 @@ def build_embed_snippet(
         attrs.append("remix")
     if ghost:
         attrs.append(f'ghost="{html.escape(ghost, quote=True)}"')
+    if room:
+        attrs.append(f'room="{html.escape(room, quote=True)}"')
+    if relay:
+        attrs.append(f'relay="{html.escape(relay, quote=True)}"')
+    if backend:
+        attrs.append(f'backend="{html.escape(backend, quote=True)}"')
     if pause_offscreen:
         attrs.append("pause-offscreen")
     attrs.append('loading="lazy"')
@@ -510,13 +713,17 @@ def write_hosted_manifest(
     manifest_path = destination.with_name(destination.stem + ".publish.json")
     payload = {
         "version": 1,
+        "scene_format_max": SCENE_V7_VERSION,
         "title": title,
         "entry_html": destination.name,
         "og_image": og_image or "",
         "streamed_assets": assets,
         "streamed_asset_count": len(assets),
+        "mobile_vram_budget_mb": MOBILE_VRAM_BUDGET_MB,
         "downgrades": meta.get("downgrades") or [],
         "custom_shader_native_webgl2": bool(meta.get("custom_shader_native_webgl2", False)),
+        "custom_shader_native_webgpu": bool(meta.get("custom_shader_native_webgpu", False)),
+        "webgpu_tier1": True,
         "embed_snippet": embed_snippet,
     }
     manifest_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")

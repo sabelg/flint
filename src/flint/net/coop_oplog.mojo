@@ -1,0 +1,710 @@
+"""Compact Causal `EDLT` v2 Op-Log & CRDT/LWW Merge Engine (`flint.net.coop_oplog`).
+
+Enables Figma-like simultaneous Human + AI Agent 3D Studio co-editing without MB-scale
+world snapshot blobs:
+  - `HybridLogicalClock` (`ms: UInt64`, `ctr: UInt16`, `peer_id: UInt16`) with strict
+    total order (`(ms, ctr, peer_id)`).
+  - Collision-free 64-bit entity IDs: `(UInt64(peer_id) << 48) | (local_seq & 0xFFFFFFFFFFFF)`.
+  - Compact binary `EDLT` v2 ops (~40-250 B per op, well inside the 1180 B IPv6 MTU):
+    `EDLT_OP_SPAWN`, `EDLT_OP_DESPAWN`, `EDLT_OP_REPARENT`, `EDLT_OP_PATCH_TRANSFORM`,
+    `EDLT_OP_PATCH_MATERIAL`, `EDLT_OP_PATCH_META`, `EDLT_OP_ENV_PATCH`, `EDLT_OP_TWEAK_SET`.
+  - `CoopOpLog`: per-field LWW HLC registers (simultaneous Human transform + AI material
+    edits on the same entity merge without losing either), OR-Set spawn/despawn tombstones,
+    deterministic cycle-rejection for concurrent `REPARENT`, order-independent `state_hash()`,
+    late-join `ops_since(hlc)`, MTU-bounded batching (`<= 1180 B`), and 20 Hz `CoopPeerPresence`.
+"""
+from std.collections import Dict, List
+from std.math import max
+from std.memory import bitcast
+from flint.core.math import Quat, Vec3
+from flint.core.serial import fourcc
+
+comptime EDLT_V2_FOURCC: UInt32 = fourcc("EDLT")
+comptime EDLT_V2_VERSION: UInt8 = 2
+comptime EDLT_V2_MTU_BYTES: Int = 1180
+
+comptime EDLT_OP_SPAWN: UInt8 = 1
+comptime EDLT_OP_DESPAWN: UInt8 = 2
+comptime EDLT_OP_REPARENT: UInt8 = 3
+comptime EDLT_OP_PATCH_TRANSFORM: UInt8 = 4
+comptime EDLT_OP_PATCH_MATERIAL: UInt8 = 5
+comptime EDLT_OP_PATCH_META: UInt8 = 6
+comptime EDLT_OP_ENV_PATCH: UInt8 = 7
+comptime EDLT_OP_TWEAK_SET: UInt8 = 8
+
+comptime ACTOR_HUMAN: UInt8 = 0
+comptime ACTOR_AI_AGENT: UInt8 = 1
+
+comptime FIELD_MASK_POS: UInt32 = 1 << 0
+comptime FIELD_MASK_ROT: UInt32 = 1 << 1
+comptime FIELD_MASK_SCALE: UInt32 = 1 << 2
+comptime FIELD_MASK_TRANSFORM_ALL: UInt32 = FIELD_MASK_POS | FIELD_MASK_ROT | FIELD_MASK_SCALE
+comptime FIELD_MASK_MAT_ALL: UInt32 = 1 << 3
+
+
+@always_inline
+def make_coop_editor_id(peer_id: UInt16, local_seq: UInt64) -> UInt64:
+    """Allocates a globally collision-free 64-bit `(peer_id_16 << 48) | local_seq_48` ID."""
+    return (UInt64(peer_id) << UInt64(48)) | (local_seq & UInt64(0x0000FFFFFFFFFFFF))
+
+
+@always_inline
+def coop_editor_id_peer(editor_id: UInt64) -> UInt16:
+    return UInt16((editor_id >> UInt64(48)) & UInt64(0xFFFF))
+
+
+@always_inline
+def coop_editor_id_seq(editor_id: UInt64) -> UInt64:
+    return editor_id & UInt64(0x0000FFFFFFFFFFFF)
+
+
+@always_inline
+def _co_put_u16_le(mut out: List[UInt8], v: UInt16):
+    out.append(UInt8(v & 0xFF))
+    out.append(UInt8((v >> 8) & 0xFF))
+
+
+@always_inline
+def _co_put_u32_le(mut out: List[UInt8], v: UInt32):
+    out.append(UInt8(v & 0xFF))
+    out.append(UInt8((v >> 8) & 0xFF))
+    out.append(UInt8((v >> 16) & 0xFF))
+    out.append(UInt8((v >> 24) & 0xFF))
+
+
+@always_inline
+def _co_put_u64_le(mut out: List[UInt8], v: UInt64):
+    for s in range(8):
+        out.append(UInt8((v >> UInt64(s * 8)) & UInt64(0xFF)))
+
+
+@always_inline
+def _co_put_f32_le(mut out: List[UInt8], v: Float32):
+    var clean = Float32(0.0) if v == Float32(0.0) else v
+    _co_put_u32_le(out, bitcast[DType.uint32](clean))
+
+
+@always_inline
+def _co_get_u16_le(buf: List[UInt8], off: Int) -> UInt16:
+    return UInt16(buf[off]) | (UInt16(buf[off + 1]) << 8)
+
+
+@always_inline
+def _co_get_u32_le(buf: List[UInt8], off: Int) -> UInt32:
+    return (
+        UInt32(buf[off])
+        | (UInt32(buf[off + 1]) << 8)
+        | (UInt32(buf[off + 2]) << 16)
+        | (UInt32(buf[off + 3]) << 24)
+    )
+
+
+@always_inline
+def _co_get_u64_le(buf: List[UInt8], off: Int) -> UInt64:
+    var v = UInt64(0)
+    for s in range(8):
+        v |= UInt64(buf[off + s]) << UInt64(s * 8)
+    return v
+
+
+@always_inline
+def _co_get_f32_le(buf: List[UInt8], off: Int) -> Float32:
+    return bitcast[DType.float32](_co_get_u32_le(buf, off))
+
+
+@always_inline
+def _fnv64_u64(h: UInt64, v: UInt64) -> UInt64:
+    var out = h
+    for s in range(8):
+        out ^= (v >> UInt64(s * 8)) & UInt64(0xFF)
+        out *= UInt64(1099511628211)
+    return out
+
+
+@always_inline
+def _fnv64_f32(h: UInt64, v: Float32) -> UInt64:
+    var clean = Float32(0.0) if v == Float32(0.0) else v
+    return _fnv64_u64(h, UInt64(bitcast[DType.uint32](clean)))
+
+
+@fieldwise_init
+struct HybridLogicalClock(Copyable, ImplicitlyCopyable, Movable, Equatable):
+    """Hybrid Logical Clock `(ms, ctr, peer_id)` with strict deterministic total order."""
+    var ms: UInt64
+    var ctr: UInt16
+    var peer_id: UInt16
+
+    def __init__(out self, peer_id: UInt16 = 0):
+        self.ms = 0
+        self.ctr = 0
+        self.peer_id = peer_id
+
+    @always_inline
+    def compare(self, other: Self) -> Int:
+        if self.ms != other.ms:
+            return -1 if self.ms < other.ms else 1
+        if self.ctr != other.ctr:
+            return -1 if self.ctr < other.ctr else 1
+        if self.peer_id != other.peer_id:
+            return -1 if self.peer_id < other.peer_id else 1
+        return 0
+
+    def __eq__(self, other: Self) -> Bool:
+        return self.compare(other) == 0
+
+    def __ne__(self, other: Self) -> Bool:
+        return self.compare(other) != 0
+
+    def __lt__(self, other: Self) -> Bool:
+        return self.compare(other) < 0
+
+    def __le__(self, other: Self) -> Bool:
+        return self.compare(other) <= 0
+
+    def __gt__(self, other: Self) -> Bool:
+        return self.compare(other) > 0
+
+    def __ge__(self, other: Self) -> Bool:
+        return self.compare(other) >= 0
+
+    def tick_local(mut self, physical_ms: UInt64) -> Self:
+        if physical_ms > self.ms:
+            self.ms = physical_ms
+            self.ctr = 0
+        else:
+            self.ctr += 1
+        return self
+
+    def observe_remote(mut self, remote: Self, physical_ms: UInt64) -> Self:
+        var prev_ms = self.ms
+        var next_ms = max(prev_ms, max(remote.ms, physical_ms))
+        if next_ms == prev_ms and next_ms == remote.ms:
+            self.ctr = max(self.ctr, remote.ctr) + 1
+        elif next_ms == prev_ms:
+            self.ctr += 1
+        elif next_ms == remote.ms:
+            self.ctr = remote.ctr + 1
+        else:
+            self.ctr = 0
+        self.ms = next_ms
+        return self
+
+
+@fieldwise_init
+struct CoopOp(Copyable, Movable):
+    """Single compact causal `EDLT` v2 operation (~40-250 B serialized)."""
+    var hlc: HybridLogicalClock
+    var op_kind: UInt8
+    var actor_kind: UInt8
+    var entity_id: UInt64
+    var parent_id: UInt64
+    var field_mask: UInt32
+    var payload: List[UInt8]
+
+    def __init__(out self):
+        self.hlc = HybridLogicalClock()
+        self.op_kind = EDLT_OP_PATCH_TRANSFORM
+        self.actor_kind = ACTOR_HUMAN
+        self.entity_id = 0
+        self.parent_id = 0
+        self.field_mask = 0
+        self.payload = List[UInt8]()
+
+
+def encode_transform_payload(pos: Vec3, rot: Quat, scale: Vec3) -> List[UInt8]:
+    """Packs TRS (`Vec3` + `Quat` + `Vec3`) into 40 bytes."""
+    var out = List[UInt8](capacity=40)
+    _co_put_f32_le(out, pos.x); _co_put_f32_le(out, pos.y); _co_put_f32_le(out, pos.z)
+    _co_put_f32_le(out, rot.x); _co_put_f32_le(out, rot.y); _co_put_f32_le(out, rot.z); _co_put_f32_le(out, rot.w)
+    _co_put_f32_le(out, scale.x); _co_put_f32_le(out, scale.y); _co_put_f32_le(out, scale.z)
+    return out^
+
+
+def decode_transform_payload(payload: List[UInt8]) -> Tuple[Bool, Vec3, Quat, Vec3]:
+    if len(payload) < 40:
+        return (False, Vec3(), Quat(), Vec3(1.0, 1.0, 1.0))
+    var pos = Vec3(_co_get_f32_le(payload, 0), _co_get_f32_le(payload, 4), _co_get_f32_le(payload, 8))
+    var rot = Quat(
+        _co_get_f32_le(payload, 12),
+        _co_get_f32_le(payload, 16),
+        _co_get_f32_le(payload, 20),
+        _co_get_f32_le(payload, 24),
+    )
+    var scale = Vec3(_co_get_f32_le(payload, 28), _co_get_f32_le(payload, 32), _co_get_f32_le(payload, 36))
+    return (True, pos, rot, scale)
+
+
+def encode_material_payload(
+    base_color: Vec3, roughness: Float32, metallic: Float32, emissive: Vec3, opacity: Float32 = 1.0
+) -> List[UInt8]:
+    """Packs PBR material override into 36 bytes."""
+    var out = List[UInt8](capacity=36)
+    _co_put_f32_le(out, base_color.x); _co_put_f32_le(out, base_color.y); _co_put_f32_le(out, base_color.z)
+    _co_put_f32_le(out, roughness)
+    _co_put_f32_le(out, metallic)
+    _co_put_f32_le(out, emissive.x); _co_put_f32_le(out, emissive.y); _co_put_f32_le(out, emissive.z)
+    _co_put_f32_le(out, opacity)
+    return out^
+
+
+def decode_material_payload(payload: List[UInt8]) -> Tuple[Bool, Vec3, Float32, Float32, Vec3, Float32]:
+    if len(payload) < 36:
+        return (False, Vec3(0.8, 0.8, 0.8), 0.5, 0.0, Vec3(), 1.0)
+    var col = Vec3(_co_get_f32_le(payload, 0), _co_get_f32_le(payload, 4), _co_get_f32_le(payload, 8))
+    var rough = _co_get_f32_le(payload, 12)
+    var metal = _co_get_f32_le(payload, 16)
+    var emis = Vec3(_co_get_f32_le(payload, 20), _co_get_f32_le(payload, 24), _co_get_f32_le(payload, 28))
+    var opac = _co_get_f32_le(payload, 32)
+    return (True, col, rough, metal, emis, opac)
+
+
+def encode_edlt_v2(op: CoopOp) -> List[UInt8]:
+    """Encodes a single causal `EDLT` v2 op into 40-byte header + compact payload (~40-250 B)."""
+    var plen = len(op.payload)
+    var out = List[UInt8](capacity=41 + plen)
+    _co_put_u32_le(out, EDLT_V2_FOURCC)
+    out.append(EDLT_V2_VERSION)
+    out.append(op.op_kind)
+    out.append(op.actor_kind)
+    _co_put_u16_le(out, UInt16(plen & 0xFFFF))
+    _co_put_u64_le(out, op.hlc.ms)
+    _co_put_u16_le(out, op.hlc.ctr)
+    _co_put_u16_le(out, op.hlc.peer_id)
+    _co_put_u64_le(out, op.entity_id)
+    _co_put_u64_le(out, op.parent_id)
+    _co_put_u32_le(out, op.field_mask)
+    for i in range(plen):
+        out.append(op.payload[i])
+    return out^
+
+
+def decode_edlt_v2(buf: List[UInt8], offset: Int = 0) -> Tuple[Bool, CoopOp, Int]:
+    """Decodes a compact causal `EDLT` v2 op starting at `offset`, returning `(ok, op, consumed)`."""
+    if len(buf) - offset < 41:
+        return (False, CoopOp(), 0)
+    if _co_get_u32_le(buf, offset) != EDLT_V2_FOURCC:
+        return (False, CoopOp(), 0)
+    if buf[offset + 4] != EDLT_V2_VERSION:
+        return (False, CoopOp(), 0)
+    var op_kind = buf[offset + 5]
+    var actor_kind = buf[offset + 6]
+    var plen = Int(_co_get_u16_le(buf, offset + 7))
+    if len(buf) - offset < 41 + plen:
+        return (False, CoopOp(), 0)
+    var hlc = HybridLogicalClock(
+        _co_get_u64_le(buf, offset + 9),
+        _co_get_u16_le(buf, offset + 17),
+        _co_get_u16_le(buf, offset + 19),
+    )
+    var eid = _co_get_u64_le(buf, offset + 21)
+    var pid = _co_get_u64_le(buf, offset + 29)
+    var fmask = _co_get_u32_le(buf, offset + 37)
+    var payload = List[UInt8](capacity=plen)
+    for i in range(plen):
+        payload.append(buf[offset + 41 + i])
+    return (True, CoopOp(hlc, op_kind, actor_kind, eid, pid, fmask, payload^), 41 + plen)
+
+
+def encode_edlt_v2_batch(ops: List[CoopOp], max_bytes: Int = EDLT_V2_MTU_BYTES) -> Tuple[List[UInt8], Int]:
+    """Packs as many `EDLT` v2 ops as fit within `max_bytes` (default 1180 B IPv6 MTU)."""
+    var out = List[UInt8](capacity=min(max_bytes, 1200))
+    _co_put_u16_le(out, UInt16(0))  # placeholder count
+    var packed = 0
+    for i in range(len(ops)):
+        var enc = encode_edlt_v2(ops[i])
+        if len(out) + len(enc) > max_bytes:
+            break
+        for k in range(len(enc)):
+            out.append(enc[k])
+        packed += 1
+    out[0] = UInt8(packed & 0xFF)
+    out[1] = UInt8((packed >> 8) & 0xFF)
+    return (out^, packed)
+
+
+def decode_edlt_v2_batch(buf: List[UInt8]) -> List[CoopOp]:
+    var ops = List[CoopOp]()
+    if len(buf) < 2:
+        return ops^
+    var count = Int(_co_get_u16_le(buf, 0))
+    var off = 2
+    for _ in range(count):
+        var res = decode_edlt_v2(buf, off)
+        if not res[0]:
+            break
+        ops.append(res[1].copy())
+        off += res[2]
+    return ops^
+
+
+@fieldwise_init
+struct CoopEntityState(Copyable, Movable):
+    """Per-entity CRDT/LWW state with independent per-component HLC registers."""
+    var entity_id: UInt64
+    var alive: Bool
+    var spawn_hlc: HybridLogicalClock
+    var despawn_hlc: HybridLogicalClock
+    var parent_id: UInt64
+    var parent_hlc: HybridLogicalClock
+
+    var pos: Vec3
+    var rot: Quat
+    var scale: Vec3
+    var transform_hlc: HybridLogicalClock
+
+    var base_color: Vec3
+    var roughness: Float32
+    var metallic: Float32
+    var emissive: Vec3
+    var opacity: Float32
+    var material_hlc: HybridLogicalClock
+
+    var meta_name: String
+    var meta_hlc: HybridLogicalClock
+
+    def __init__(out self, entity_id: UInt64 = 0):
+        self.entity_id = entity_id
+        self.alive = False
+        self.spawn_hlc = HybridLogicalClock()
+        self.despawn_hlc = HybridLogicalClock()
+        self.parent_id = 0
+        self.parent_hlc = HybridLogicalClock()
+        self.pos = Vec3()
+        self.rot = Quat()
+        self.scale = Vec3(1.0, 1.0, 1.0)
+        self.transform_hlc = HybridLogicalClock()
+        self.base_color = Vec3(0.8, 0.8, 0.8)
+        self.roughness = 0.5
+        self.metallic = 0.0
+        self.emissive = Vec3()
+        self.opacity = 1.0
+        self.material_hlc = HybridLogicalClock()
+        self.meta_name = String()
+        self.meta_hlc = HybridLogicalClock()
+
+
+@fieldwise_init
+struct CoopPeerPresence(Copyable, ImplicitlyCopyable, Movable):
+    """20 Hz remote Human / AI viewport presence heartbeat (~56 B binary)."""
+    var peer_id: UInt16
+    var actor_kind: UInt8
+    var cam_eye: Vec3
+    var cam_target: Vec3
+    var fov_y_deg: Float32
+    var selected_entity_id: UInt64
+    var gizmo_pos: Vec3
+
+    def __init__(out self):
+        self.peer_id = 0
+        self.actor_kind = ACTOR_HUMAN
+        self.cam_eye = Vec3(0.0, 2.0, 5.0)
+        self.cam_target = Vec3()
+        self.fov_y_deg = 52.0
+        self.selected_entity_id = 0
+        self.gizmo_pos = Vec3()
+
+    def encode_bytes(self) -> List[UInt8]:
+        var out = List[UInt8](capacity=51)
+        _co_put_u16_le(out, self.peer_id)
+        out.append(self.actor_kind)
+        _co_put_f32_le(out, self.cam_eye.x); _co_put_f32_le(out, self.cam_eye.y); _co_put_f32_le(out, self.cam_eye.z)
+        _co_put_f32_le(out, self.cam_target.x); _co_put_f32_le(out, self.cam_target.y); _co_put_f32_le(out, self.cam_target.z)
+        _co_put_f32_le(out, self.fov_y_deg)
+        _co_put_u64_le(out, self.selected_entity_id)
+        _co_put_f32_le(out, self.gizmo_pos.x); _co_put_f32_le(out, self.gizmo_pos.y); _co_put_f32_le(out, self.gizmo_pos.z)
+        return out^
+
+    @staticmethod
+    def decode_bytes(buf: List[UInt8]) -> Tuple[Bool, Self]:
+        if len(buf) < 51:
+            return (False, Self())
+        var p = Self()
+        p.peer_id = _co_get_u16_le(buf, 0)
+        p.actor_kind = buf[2]
+        p.cam_eye = Vec3(_co_get_f32_le(buf, 3), _co_get_f32_le(buf, 7), _co_get_f32_le(buf, 11))
+        p.cam_target = Vec3(_co_get_f32_le(buf, 15), _co_get_f32_le(buf, 19), _co_get_f32_le(buf, 23))
+        p.fov_y_deg = _co_get_f32_le(buf, 27)
+        p.selected_entity_id = _co_get_u64_le(buf, 31)
+        p.gizmo_pos = Vec3(_co_get_f32_le(buf, 39), _co_get_f32_le(buf, 43), _co_get_f32_le(buf, 47))
+        return (True, p)
+
+
+struct CoopOpLog(Movable):
+    """Causal `EDLT` v2 op-log & deterministic CRDT/LWW state replicator for Human + AI co-editing."""
+    var peer_id: UInt16
+    var actor_kind: UInt8
+    var clock: HybridLogicalClock
+    var local_seq: UInt64
+    var entities: List[CoopEntityState]
+    var log: List[CoopOp]
+    var tweaks_keys: List[String]
+    var tweaks_vals: List[Float32]
+    var tweaks_hlc: List[HybridLogicalClock]
+    var applied_count: Int
+    var duplicate_count: Int
+    var cycles_rejected: Int
+
+    def __init__(out self, peer_id: UInt16, actor_kind: UInt8 = ACTOR_HUMAN):
+        self.peer_id = peer_id
+        self.actor_kind = actor_kind
+        self.clock = HybridLogicalClock(peer_id)
+        self.local_seq = 0
+        self.entities = List[CoopEntityState]()
+        self.log = List[CoopOp]()
+        self.tweaks_keys = List[String]()
+        self.tweaks_vals = List[Float32]()
+        self.tweaks_hlc = List[HybridLogicalClock]()
+        self.applied_count = 0
+        self.duplicate_count = 0
+        self.cycles_rejected = 0
+
+    def alloc_entity_id(mut self) -> UInt64:
+        self.local_seq += 1
+        return make_coop_editor_id(self.peer_id, self.local_seq)
+
+    def _find_entity_idx(self, entity_id: UInt64) -> Int:
+        for i in range(len(self.entities)):
+            if self.entities[i].entity_id == entity_id:
+                return i
+        return -1
+
+    def _ensure_entity_idx(mut self, entity_id: UInt64) -> Int:
+        var idx = self._find_entity_idx(entity_id)
+        if idx >= 0:
+            return idx
+        self.entities.append(CoopEntityState(entity_id))
+        return len(self.entities) - 1
+
+    def _already_logged(self, op: CoopOp) -> Bool:
+        for i in range(len(self.log)):
+            if self.log[i].hlc == op.hlc and self.log[i].entity_id == op.entity_id and self.log[i].op_kind == op.op_kind:
+                return True
+        return False
+
+    def _recompute_reparents_acyclic(mut self):
+        """Deterministically replays all logged `REPARENT` ops in descending HLC order,
+        keeping higher-HLC edges and rejecting cycle-forming lower-HLC edges so every peer
+        converges to the exact same acyclic hierarchy regardless of network arrival order."""
+        # Reset parents to root before deterministic HLC replay
+        for i in range(len(self.entities)):
+            self.entities[i].parent_id = 0
+            self.entities[i].parent_hlc = HybridLogicalClock()
+
+        # Collect indices of REPARENT ops
+        var rep_indices = List[Int]()
+        for i in range(len(self.log)):
+            if self.log[i].op_kind == EDLT_OP_REPARENT:
+                rep_indices.append(i)
+        # Insertion sort descending by HLC so highest-HLC reparent wins on concurrent cycle
+        for i in range(1, len(rep_indices)):
+            var key = rep_indices[i]
+            var j = i - 1
+            while j >= 0 and self.log[rep_indices[j]].hlc < self.log[key].hlc:
+                rep_indices[j + 1] = rep_indices[j]
+                j -= 1
+            rep_indices[j + 1] = key
+
+        for k in range(len(rep_indices)):
+            var op_idx = rep_indices[k]
+            var eid = self.log[op_idx].entity_id
+            var new_pid = self.log[op_idx].parent_id
+            var op_hlc = self.log[op_idx].hlc
+            var eidx = self._find_entity_idx(eid)
+            if eidx < 0:
+                continue
+            # Already assigned by an even newer HLC op for this same child?
+            if self.entities[eidx].parent_hlc >= op_hlc:
+                continue
+            # Check if `new_pid` reaches `eid` (would form a cycle!)
+            var creates_cycle = (new_pid == eid)
+            var cur = new_pid
+            var steps = 0
+            while not creates_cycle and cur != 0 and steps <= len(self.entities):
+                if cur == eid:
+                    creates_cycle = True
+                    break
+                var pidx = self._find_entity_idx(cur)
+                if pidx < 0:
+                    break
+                cur = self.entities[pidx].parent_id
+                steps += 1
+            if creates_cycle:
+                self.cycles_rejected += 1
+                continue
+            self.entities[eidx].parent_id = new_pid
+            self.entities[eidx].parent_hlc = op_hlc
+
+    def apply_op(mut self, op: CoopOp, physical_ms: UInt64 = 0) -> Bool:
+        """Applies a local or remote `EDLT` v2 op idempotently & commutatively."""
+        if self._already_logged(op):
+            self.duplicate_count += 1
+            return False
+
+        if op.hlc.peer_id != self.peer_id:
+            _ = self.clock.observe_remote(op.hlc, physical_ms)
+        self.log.append(op.copy())
+        self.applied_count += 1
+
+        if op.op_kind == EDLT_OP_TWEAK_SET:
+            # Payload: u16 key_len + key_utf8 + f32 val
+            if len(op.payload) >= 6:
+                var klen = Int(_co_get_u16_le(op.payload, 0))
+                if len(op.payload) >= 2 + klen + 4:
+                    var kb = List[UInt8](capacity=klen)
+                    for i in range(klen):
+                        kb.append(op.payload[2 + i])
+                    var kstr = String(unsafe_from_utf8=kb)
+                    var val = _co_get_f32_le(op.payload, 2 + klen)
+                    var found = -1
+                    for i in range(len(self.tweaks_keys)):
+                        if self.tweaks_keys[i] == kstr:
+                            found = i
+                            break
+                    if found < 0:
+                        self.tweaks_keys.append(kstr)
+                        self.tweaks_vals.append(val)
+                        self.tweaks_hlc.append(op.hlc)
+                    elif op.hlc > self.tweaks_hlc[found]:
+                        self.tweaks_vals[found] = val
+                        self.tweaks_hlc[found] = op.hlc
+            return True
+
+        var idx = self._ensure_entity_idx(op.entity_id)
+        if op.op_kind == EDLT_OP_SPAWN:
+            if op.hlc > self.entities[idx].spawn_hlc:
+                self.entities[idx].spawn_hlc = op.hlc
+            self.entities[idx].alive = self.entities[idx].spawn_hlc > self.entities[idx].despawn_hlc
+            if len(op.payload) >= 40 and op.hlc > self.entities[idx].transform_hlc:
+                var tr = decode_transform_payload(op.payload)
+                if tr[0]:
+                    self.entities[idx].pos = tr[1]
+                    self.entities[idx].rot = tr[2]
+                    self.entities[idx].scale = tr[3]
+                    self.entities[idx].transform_hlc = op.hlc
+        elif op.op_kind == EDLT_OP_DESPAWN:
+            if op.hlc > self.entities[idx].despawn_hlc:
+                self.entities[idx].despawn_hlc = op.hlc
+            self.entities[idx].alive = self.entities[idx].spawn_hlc > self.entities[idx].despawn_hlc
+        elif op.op_kind == EDLT_OP_REPARENT:
+            self._recompute_reparents_acyclic()
+        elif op.op_kind == EDLT_OP_PATCH_TRANSFORM:
+            if op.hlc > self.entities[idx].transform_hlc:
+                var tr = decode_transform_payload(op.payload)
+                if tr[0]:
+                    self.entities[idx].pos = tr[1]
+                    self.entities[idx].rot = tr[2]
+                    self.entities[idx].scale = tr[3]
+                    self.entities[idx].transform_hlc = op.hlc
+        elif op.op_kind == EDLT_OP_PATCH_MATERIAL:
+            if op.hlc > self.entities[idx].material_hlc:
+                var mt = decode_material_payload(op.payload)
+                if mt[0]:
+                    self.entities[idx].base_color = mt[1]
+                    self.entities[idx].roughness = mt[2]
+                    self.entities[idx].metallic = mt[3]
+                    self.entities[idx].emissive = mt[4]
+                    self.entities[idx].opacity = mt[5]
+                    self.entities[idx].material_hlc = op.hlc
+        elif op.op_kind == EDLT_OP_PATCH_META:
+            if op.hlc > self.entities[idx].meta_hlc:
+                var nb = op.payload.copy()
+                self.entities[idx].meta_name = String(unsafe_from_utf8=nb)
+                self.entities[idx].meta_hlc = op.hlc
+        return True
+
+    def emit_spawn(
+        mut self,
+        physical_ms: UInt64,
+        pos: Vec3 = Vec3(),
+        rot: Quat = Quat(),
+        scale: Vec3 = Vec3(1.0, 1.0, 1.0),
+    ) -> CoopOp:
+        var eid = self.alloc_entity_id()
+        var ts = self.clock.tick_local(physical_ms)
+        var op = CoopOp(ts, EDLT_OP_SPAWN, self.actor_kind, eid, 0, FIELD_MASK_TRANSFORM_ALL, encode_transform_payload(pos, rot, scale))
+        _ = self.apply_op(op, physical_ms)
+        return op^
+
+    def emit_despawn(mut self, entity_id: UInt64, physical_ms: UInt64) -> CoopOp:
+        var ts = self.clock.tick_local(physical_ms)
+        var op = CoopOp(ts, EDLT_OP_DESPAWN, self.actor_kind, entity_id, 0, 0, List[UInt8]())
+        _ = self.apply_op(op, physical_ms)
+        return op^
+
+    def emit_reparent(mut self, entity_id: UInt64, parent_id: UInt64, physical_ms: UInt64) -> CoopOp:
+        var ts = self.clock.tick_local(physical_ms)
+        var op = CoopOp(ts, EDLT_OP_REPARENT, self.actor_kind, entity_id, parent_id, 0, List[UInt8]())
+        _ = self.apply_op(op, physical_ms)
+        return op^
+
+    def emit_patch_transform(
+        mut self, entity_id: UInt64, pos: Vec3, rot: Quat, scale: Vec3, physical_ms: UInt64
+    ) -> CoopOp:
+        var ts = self.clock.tick_local(physical_ms)
+        var op = CoopOp(ts, EDLT_OP_PATCH_TRANSFORM, self.actor_kind, entity_id, 0, FIELD_MASK_TRANSFORM_ALL, encode_transform_payload(pos, rot, scale))
+        _ = self.apply_op(op, physical_ms)
+        return op^
+
+    def emit_patch_material(
+        mut self,
+        entity_id: UInt64,
+        base_color: Vec3,
+        roughness: Float32,
+        metallic: Float32,
+        emissive: Vec3,
+        opacity: Float32,
+        physical_ms: UInt64,
+    ) -> CoopOp:
+        var ts = self.clock.tick_local(physical_ms)
+        var op = CoopOp(
+            ts,
+            EDLT_OP_PATCH_MATERIAL,
+            self.actor_kind,
+            entity_id,
+            0,
+            FIELD_MASK_MAT_ALL,
+            encode_material_payload(base_color, roughness, metallic, emissive, opacity),
+        )
+        _ = self.apply_op(op, physical_ms)
+        return op^
+
+    def ops_since(self, since_hlc: HybridLogicalClock) -> List[CoopOp]:
+        var out = List[CoopOp]()
+        for i in range(len(self.log)):
+            if self.log[i].hlc > since_hlc:
+                out.append(self.log[i].copy())
+        return out^
+
+    def get_entity(self, entity_id: UInt64) -> Tuple[Bool, CoopEntityState]:
+        var idx = self._find_entity_idx(entity_id)
+        if idx < 0:
+            return (False, CoopEntityState())
+        return (True, self.entities[idx].copy())
+
+    def state_hash(self) -> UInt64:
+        """Order-independent canonical FNV-1a 64-bit hash across all entities sorted by `entity_id`."""
+        var order = List[Int](capacity=len(self.entities))
+        for i in range(len(self.entities)):
+            order.append(i)
+        # Insertion sort ascending by entity_id
+        for i in range(1, len(order)):
+            var key = order[i]
+            var j = i - 1
+            while j >= 0 and self.entities[order[j]].entity_id > self.entities[key].entity_id:
+                order[j + 1] = order[j]
+                j -= 1
+            order[j + 1] = key
+
+        var h = UInt64(14695981039346656037)
+        for k in range(len(order)):
+            ref e = self.entities[order[k]]
+            h = _fnv64_u64(h, e.entity_id)
+            h = _fnv64_u64(h, UInt64(1) if e.alive else UInt64(0))
+            h = _fnv64_u64(h, e.parent_id)
+            h = _fnv64_f32(h, e.pos.x); h = _fnv64_f32(h, e.pos.y); h = _fnv64_f32(h, e.pos.z)
+            h = _fnv64_f32(h, e.rot.x); h = _fnv64_f32(h, e.rot.y); h = _fnv64_f32(h, e.rot.z); h = _fnv64_f32(h, e.rot.w)
+            h = _fnv64_f32(h, e.scale.x); h = _fnv64_f32(h, e.scale.y); h = _fnv64_f32(h, e.scale.z)
+            h = _fnv64_f32(h, e.base_color.x); h = _fnv64_f32(h, e.base_color.y); h = _fnv64_f32(h, e.base_color.z)
+            h = _fnv64_f32(h, e.roughness); h = _fnv64_f32(h, e.metallic); h = _fnv64_f32(h, e.opacity)
+            h = _fnv64_f32(h, e.emissive.x); h = _fnv64_f32(h, e.emissive.y); h = _fnv64_f32(h, e.emissive.z)
+        return h

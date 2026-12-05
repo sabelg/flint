@@ -13,9 +13,25 @@ Standalone undo/redo subsystem extracted from `studio_app.mojo` (zero dependency
 from std.collections import Dict
 from std.math import min
 from flint.core.lz4 import lz4_pack, lz4_packed_raw_size
-from flint.core.math import Vec3
+from flint.core.math import Quat, Vec3
 from flint.core.serial import BlobReader, BlobWriter, fourcc
 from flint.ecs.world import Entity, World
+from flint.net.coop_oplog import (
+    ACTOR_HUMAN,
+    CoopOp,
+    EDLT_OP_PATCH_MATERIAL,
+    EDLT_OP_PATCH_TRANSFORM,
+    EDLT_V2_VERSION,
+    FIELD_MASK_MAT_ALL,
+    FIELD_MASK_TRANSFORM_ALL,
+    HybridLogicalClock,
+    decode_edlt_v2,
+    decode_material_payload,
+    decode_transform_payload,
+    encode_edlt_v2,
+    encode_material_payload,
+    encode_transform_payload,
+)
 from flint.render.plugin import MaterialOverrideComponent, MeshRendererComponent
 from flint.scene.transform_hierarchy import LocalTransform, SerializableComponent
 from flint.studio.studio_scene_io import StudioArtEnvState, _copy_str_u64_dict
@@ -29,6 +45,7 @@ comptime TX_BATCH_EDIT: Int = 5
 comptime MAX_UNDO_STACK: Int = 512
 comptime MAX_UNDO_BLOB_BYTES: Int = 64 * 1024 * 1024
 comptime ENTITY_DELTA_FOURCC: UInt32 = fourcc("EDLT")
+comptime ENTITY_DELTA_VERSION_V2: UInt32 = UInt32(EDLT_V2_VERSION)
 
 
 struct EditorTransaction(Copyable, Movable):
@@ -71,6 +88,13 @@ struct EditorTransaction(Copyable, Movable):
     var next_fov_y_deg: Float32
     var prev_art_env: StudioArtEnvState
     var next_art_env: StudioArtEnvState
+    # Causal EDLT v2 co-editing metadata (backwards-compatible defaults for single-user undo)
+    var peer_id: UInt16
+    var hlc_ms: UInt64
+    var hlc_ctr: UInt16
+    var coop_entity_id: UInt64
+    var before_edlt_v2_op: List[UInt8]
+    var after_edlt_v2_op: List[UInt8]
 
     def __init__(out self, op: Int = TX_PATCH_ENTITY, entity_id: Int = 0, label: String = "Edit"):
         self.op = op
@@ -107,6 +131,12 @@ struct EditorTransaction(Copyable, Movable):
         self.next_fov_y_deg = Float32(52.0)
         self.prev_art_env = StudioArtEnvState()
         self.next_art_env = StudioArtEnvState()
+        self.peer_id = UInt16(0)
+        self.hlc_ms = UInt64(0)
+        self.hlc_ctr = UInt16(0)
+        self.coop_entity_id = UInt64(0)
+        self.before_edlt_v2_op = List[UInt8]()
+        self.after_edlt_v2_op = List[UInt8]()
 
     def __init__(out self, *, copy: Self):
         self.op = copy.op
@@ -143,6 +173,12 @@ struct EditorTransaction(Copyable, Movable):
         self.next_fov_y_deg = copy.next_fov_y_deg
         self.prev_art_env = copy.prev_art_env.copy()
         self.next_art_env = copy.next_art_env.copy()
+        self.peer_id = copy.peer_id
+        self.hlc_ms = copy.hlc_ms
+        self.hlc_ctr = copy.hlc_ctr
+        self.coop_entity_id = copy.coop_entity_id
+        self.before_edlt_v2_op = copy.before_edlt_v2_op.copy()
+        self.after_edlt_v2_op = copy.after_edlt_v2_op.copy()
 
     def approx_bytes(self) -> Int:
         return (
@@ -150,6 +186,8 @@ struct EditorTransaction(Copyable, Movable):
             + len(self.after_world_blob)
             + len(self.before_delta_blob)
             + len(self.after_delta_blob)
+            + len(self.before_edlt_v2_op)
+            + len(self.after_edlt_v2_op)
             + 128
         )
 
@@ -288,3 +326,124 @@ def restore_entity_delta_blob[
         return not r.failed
     except:
         return False
+
+
+# ============================================================================
+# Causal `EDLT` v2 Co-Editing & Per-Peer Selective Undo Hooks
+# ============================================================================
+
+def stamp_transaction_hlc(
+    mut tx: EditorTransaction,
+    hlc: HybridLogicalClock,
+    coop_entity_id: UInt64,
+    before_op: CoopOp,
+    after_op: CoopOp,
+):
+    """Attaches causal `EDLT` v2 HLC metadata and compact binary before/after ops to `tx`."""
+    tx.peer_id = hlc.peer_id
+    tx.hlc_ms = hlc.ms
+    tx.hlc_ctr = hlc.ctr
+    tx.coop_entity_id = coop_entity_id
+    tx.before_edlt_v2_op = encode_edlt_v2(before_op)
+    tx.after_edlt_v2_op = encode_edlt_v2(after_op)
+
+
+def pop_selective_peer_undo(
+    mut undo_stack: List[EditorTransaction],
+    local_peer_id: UInt16,
+) -> Tuple[Bool, EditorTransaction]:
+    """Figma-style per-peer selective undo: removes and returns the newest transaction authored
+    by `local_peer_id` without rolling back intervening teammate or AI agent edits."""
+    var target_idx = -1
+    for i in range(len(undo_stack) - 1, -1, -1):
+        if undo_stack[i].peer_id == local_peer_id:
+            target_idx = i
+            break
+    if target_idx < 0:
+        return (False, EditorTransaction())
+    var chosen = undo_stack[target_idx].copy()
+    for i in range(target_idx + 1, len(undo_stack)):
+        undo_stack.swap_elements(i - 1, i)
+    _ = undo_stack.pop()
+    return (True, chosen^)
+
+
+def make_inverse_edlt_v2_op(tx: EditorTransaction, new_hlc: HybridLogicalClock) -> Tuple[Bool, CoopOp]:
+    """Emits an inverse causal `EDLT` v2 op stamped with a fresh HLC from `tx.before_edlt_v2_op`."""
+    if len(tx.before_edlt_v2_op) == 0:
+        return (False, CoopOp())
+    var dec = decode_edlt_v2(tx.before_edlt_v2_op, 0)
+    if not dec[0]:
+        return (False, CoopOp())
+    var inv = dec[1].copy()
+    inv.hlc = new_hlc
+    return (True, inv^)
+
+
+def capture_edlt_v2_transform_op(
+    world: World,
+    e: Entity,
+    coop_entity_id: UInt64,
+    hlc: HybridLogicalClock,
+    actor_kind: UInt8 = ACTOR_HUMAN,
+) -> Tuple[Bool, CoopOp]:
+    """Captures an entity's `LocalTransform` as a compact (~81 B) causal `EDLT` v2 transform op."""
+    if not e.valid() or not world.is_alive(e):
+        return (False, CoopOp())
+    var tp = world.get_ptr[LocalTransform](e)
+    if not tp:
+        return (False, CoopOp())
+    ref tr = tp.value()[unsafe_offset=0]
+    var payload = encode_transform_payload(tr.translation, tr.rotation, tr.scale)
+    return (
+        True,
+        CoopOp(hlc, EDLT_OP_PATCH_TRANSFORM, actor_kind, coop_entity_id, 0, FIELD_MASK_TRANSFORM_ALL, payload^),
+    )
+
+
+def capture_edlt_v2_material_op(
+    world: World,
+    e: Entity,
+    coop_entity_id: UInt64,
+    hlc: HybridLogicalClock,
+    actor_kind: UInt8 = ACTOR_HUMAN,
+) -> Tuple[Bool, CoopOp]:
+    """Captures an entity's `MaterialOverrideComponent` as a compact (~77 B) causal `EDLT` v2 op."""
+    if not e.valid() or not world.is_alive(e):
+        return (False, CoopOp())
+    var mp = world.get_ptr[MaterialOverrideComponent](e)
+    if not mp:
+        return (False, CoopOp())
+    ref mat = mp.value()[unsafe_offset=0]
+    var payload = encode_material_payload(mat.base_color, mat.roughness, mat.metallic, mat.emissive, mat.opacity)
+    return (
+        True,
+        CoopOp(hlc, EDLT_OP_PATCH_MATERIAL, actor_kind, coop_entity_id, 0, FIELD_MASK_MAT_ALL, payload^),
+    )
+
+
+def apply_coop_edlt_v2_to_world(mut world: World, e: Entity, op: CoopOp) -> Bool:
+    """Applies a causal `EDLT` v2 transform or material op directly into a live Studio ECS `World`."""
+    if not e.valid() or not world.is_alive(e):
+        return False
+    if op.op_kind == EDLT_OP_PATCH_TRANSFORM:
+        var dec = decode_transform_payload(op.payload)
+        if not dec[0]:
+            return False
+        _ = world.insert[LocalTransform](e, LocalTransform(dec[1], dec[2], dec[3]))
+        return True
+    if op.op_kind == EDLT_OP_PATCH_MATERIAL:
+        var dec = decode_material_payload(op.payload)
+        if not dec[0]:
+            return False
+        var mp = world.get_ptr[MaterialOverrideComponent](e)
+        var mat = mp.value()[unsafe_offset=0].copy() if mp else MaterialOverrideComponent()
+        mat.base_color = dec[1]
+        mat.roughness = dec[2]
+        mat.metallic = dec[3]
+        mat.emissive = dec[4]
+        mat.opacity = dec[5]
+        mat.enabled = True
+        _ = world.insert[MaterialOverrideComponent](e, mat^)
+        return True
+    return False
