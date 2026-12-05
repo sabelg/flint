@@ -1,0 +1,1243 @@
+"""Freestanding Zero-Allocation Pure-Mojo WASM `AudioWorklet` Render Kernel (`flint.audio.wasm_worklet`).
+
+Compiles cleanly both natively and to freestanding `wasm32` linear memory with
+zero heap allocations, zero OS syscalls, and exact 128-sample Web Audio quanta:
+  - `WasmAudioEngine`: fixed-capacity POD audio kernel combining Flint's pure-Mojo
+    `Cycles` voice synth & pattern sequencer, `CytomicSVF`, `ModalResonator`,
+    4x4 Unitary Householder FDN reverb (matching `StereoReverbFDN` prime delays
+    `1499, 1877, 2237, 2683`), and zero-alloc 5:1 QOA streaming (`QoaLms` /
+    `QoaStreamCursor` slice decoder).
+  - C-ABI `@export` entry points:
+      `flint_audio_engine_size`, `flint_audio_init`, `flint_audio_render_128`,
+      `flint_audio_note_on`, `flint_audio_set_param`, `flint_audio_feed_qoa`,
+      `flint_audio_get_telemetry`.
+"""
+from std.collections import List
+from std.math import abs, cos, exp, floor, isfinite, log10, max, min, sin, sqrt
+from std.sys import size_of
+from flint.platform.dsp import (
+    CytomicSVF,
+    DSP_PI,
+    DSP_TAU,
+    ModalResonator,
+    equal_power_gains,
+    hash_white_noise,
+    poly_blep_pulse,
+    poly_blep_saw,
+    soft_clip_tanh,
+    tube_saturate,
+)
+from flint.audio.qoa import QOA_MAGIC, QOA_SLICE_LEN, QoaLms
+from flint.cycles.pattern import CyclesEventTrigger
+
+comptime WASM_QUANTUM_FRAMES: Int = 128
+comptime WASM_MAX_VOICES: Int = 16
+comptime WASM_MAX_PATTERN_STEPS: Int = 64
+comptime WASM_QOA_BUF_BYTES: Int = 65536
+comptime WASM_TELEM_FLOATS: Int = 16
+
+# Built-in voice kinds (aligned with `flint.cycles.synth`)
+comptime WASM_VOICE_NONE: Int = 0
+comptime WASM_VOICE_BD: Int = 1
+comptime WASM_VOICE_SN: Int = 2
+comptime WASM_VOICE_HH: Int = 3
+comptime WASM_VOICE_OH: Int = 4
+comptime WASM_VOICE_CP: Int = 5
+comptime WASM_VOICE_BELL: Int = 10
+comptime WASM_VOICE_MODAL: Int = 12
+comptime WASM_VOICE_SINE: Int = 20
+comptime WASM_VOICE_SAW: Int = 21
+comptime WASM_VOICE_SQUARE: Int = 22
+comptime WASM_VOICE_TRI: Int = 23
+comptime WASM_VOICE_BASS: Int = 25
+comptime WASM_VOICE_FM: Int = 28
+comptime WASM_VOICE_NOISE: Int = 29
+
+# Parameter IDs for `flint_audio_set_param`
+comptime WASM_PARAM_MASTER_GAIN: Int = 0
+comptime WASM_PARAM_CPS: Int = 1
+comptime WASM_PARAM_CUTOFF_HZ: Int = 2
+comptime WASM_PARAM_RESONANCE: Int = 3
+comptime WASM_PARAM_REVERB_WET: Int = 4
+comptime WASM_PARAM_REVERB_FEEDBACK: Int = 5
+comptime WASM_PARAM_REVERB_DAMP: Int = 6
+comptime WASM_PARAM_PATTERN_ENABLED: Int = 7
+comptime WASM_PARAM_QOA_GAIN: Int = 8
+comptime WASM_PARAM_CTRL_BASE: Int = 16  # 16..31 -> reactive ctrl[0..15]
+
+# Telemetry float indices returned by `flint_audio_get_telemetry`
+comptime WASM_TELEM_BPM_PHASE: Int = 0
+comptime WASM_TELEM_CYCLE_PHASE: Int = 1
+comptime WASM_TELEM_BEAT_PULSE: Int = 2
+comptime WASM_TELEM_BAR_INDEX: Int = 3
+comptime WASM_TELEM_KICK_ENV: Int = 4
+comptime WASM_TELEM_SNARE_ENV: Int = 5
+comptime WASM_TELEM_HAT_ENV: Int = 6
+comptime WASM_TELEM_SUB_BAND: Int = 7
+comptime WASM_TELEM_MID_BAND: Int = 8
+comptime WASM_TELEM_HIGH_BAND: Int = 9
+comptime WASM_TELEM_RMS: Int = 10
+comptime WASM_TELEM_PEAK: Int = 11
+comptime WASM_TELEM_LUFS_APPROX: Int = 12
+comptime WASM_TELEM_ACTIVE_VOICES: Int = 13
+comptime WASM_TELEM_QOA_PLAYING: Int = 14
+comptime WASM_TELEM_QUANTUMS: Int = 15
+
+
+@always_inline
+def _w_clamp(v: Float32, lo: Float32, hi: Float32, fallback: Float32) -> Float32:
+    if not isfinite(v):
+        return fallback
+    return max(lo, min(hi, v))
+
+
+@always_inline
+def _w_wrap01(p: Float32) -> Float32:
+    if not isfinite(p):
+        return Float32(0.0)
+    return p - floor(p)
+
+
+@always_inline
+def _w_midi_or_hz(v: Float32) -> Float32:
+    """Interprets values <= 127.0 as MIDI note numbers (69 = 440 Hz) and > 127.0 as direct Hz."""
+    if not isfinite(v) or v <= Float32(0.0):
+        return Float32(261.6256)
+    if v <= Float32(127.0):
+        return Float32(440.0) * exp((v - Float32(69.0)) * Float32(0.057762265))
+    return min(Float32(18000.0), v)
+
+
+@always_inline
+def _w_qoa_scalefactor(sf: Int) -> Int:
+    var tab = Array[Int, 16](fill=0)
+    tab[0] = 1; tab[1] = 7; tab[2] = 21; tab[3] = 45
+    tab[4] = 84; tab[5] = 138; tab[6] = 211; tab[7] = 304
+    tab[8] = 421; tab[9] = 562; tab[10] = 731; tab[11] = 928
+    tab[12] = 1157; tab[13] = 1419; tab[14] = 1715; tab[15] = 2048
+    return tab[sf & 15]
+
+
+@always_inline
+def _w_qoa_dequant(sf: Int, qr: Int) -> Int:
+    var s = _w_qoa_scalefactor(sf)
+    var q = qr & 7
+    var mag_idx = q >> 1
+    var d: Int
+    if mag_idx == 0:
+        d = (s * 3 + 2) >> 2
+    elif mag_idx == 1:
+        d = (s * 5 + 1) >> 1
+    elif mag_idx == 2:
+        d = (s * 9 + 1) >> 1
+    else:
+        d = s * 7
+    return -d if (q & 1) != 0 else d
+
+
+@always_inline
+def _w_clamp_i16(v: Int) -> Int:
+    if v < -32768:
+        return -32768
+    if v > 32767:
+        return 32767
+    return v
+
+
+def wasm_voice_kind_from_name(name: String) -> Int:
+    """Maps a `Cycles` sound name to a freestanding `WASM_VOICE_*` id."""
+    if name == "bd" or name == "kick" or name == "808bd":
+        return WASM_VOICE_BD
+    if name == "sn" or name == "snare" or name == "sd":
+        return WASM_VOICE_SN
+    if name == "hh" or name == "hc" or name == "hat":
+        return WASM_VOICE_HH
+    if name == "oh" or name == "ho":
+        return WASM_VOICE_OH
+    if name == "cp" or name == "clap":
+        return WASM_VOICE_CP
+    if name == "bell" or name == "gong":
+        return WASM_VOICE_BELL
+    if name == "modal" or name == "wood" or name == "metal" or name == "glass":
+        return WASM_VOICE_MODAL
+    if name == "saw" or name == "supersaw" or name == "lead":
+        return WASM_VOICE_SAW
+    if name == "square" or name == "pulse":
+        return WASM_VOICE_SQUARE
+    if name == "tri" or name == "triangle":
+        return WASM_VOICE_TRI
+    if name == "bass" or name == "acid":
+        return WASM_VOICE_BASS
+    if name == "fm" or name == "epiano" or name == "rhodes":
+        return WASM_VOICE_FM
+    if name == "noise" or name == "white":
+        return WASM_VOICE_NOISE
+    return WASM_VOICE_SINE
+
+
+@fieldwise_init
+struct WasmPatternStep(Copyable, ImplicitlyCopyable, Movable):
+    """Fixed-size scheduled `Cycles` onset step evaluated with zero allocations."""
+    var active: Bool
+    var cycle_pos: Float32  # normalized in [0, period_cycles)
+    var voice_kind: Int
+    var midi_or_hz: Float32
+    var velocity: Float32
+    var pan: Float32
+    var duration_sec: Float32
+
+    def __init__(out self):
+        self.active = False
+        self.cycle_pos = 0.0
+        self.voice_kind = WASM_VOICE_NONE
+        self.midi_or_hz = 60.0
+        self.velocity = 0.8
+        self.pan = 0.0
+        self.duration_sec = 0.25
+
+
+struct WasmSynthVoice(Copyable, Movable):
+    """Zero-allocation freestanding Cycles + ModalResonator + CytomicSVF voice."""
+    var active: Bool
+    var kind: Int
+    var t: Int
+    var gate: Int
+    var release: Int
+    var life: Int
+    var freq: Float32
+    var amp: Float32
+    var gain_l: Float32
+    var gain_r: Float32
+    var room_send: Float32
+    var phase0: Float32
+    var phase1: Float32
+    var svf: CytomicSVF
+    var modes: Array[ModalResonator, 6]
+    var mode_count: Int
+    var noise_seed: Int
+
+    def __init__(out self):
+        self.active = False
+        self.kind = WASM_VOICE_NONE
+        self.t = 0
+        self.gate = 0
+        self.release = 1
+        self.life = 0
+        self.freq = 261.6256
+        self.amp = 0.0
+        self.gain_l = 0.7071
+        self.gain_r = 0.7071
+        self.room_send = 0.18
+        self.phase0 = 0.0
+        self.phase1 = 0.0
+        self.svf = CytomicSVF()
+        self.modes = Array[ModalResonator, 6](fill=ModalResonator())
+        self.mode_count = 0
+        self.noise_seed = 0
+
+    def trigger(
+        mut self,
+        kind: Int,
+        midi_or_hz: Float32,
+        velocity: Float32,
+        pan: Float32,
+        duration_sec: Float32,
+        sample_rate: Float32,
+        cutoff_hz: Float32,
+        resonance: Float32,
+        seed: Int,
+    ):
+        var sr = _w_clamp(sample_rate, 8000.0, 192000.0, 48000.0)
+        var vel = _w_clamp(velocity, 0.01, 2.0, 0.8)
+        var dur = _w_clamp(duration_sec, 0.02, 8.0, 0.25)
+        var f = _w_midi_or_hz(midi_or_hz)
+        var pg = equal_power_gains(_w_clamp(pan, -1.0, 1.0, 0.0))
+
+        self.active = True
+        self.kind = kind
+        self.t = 0
+        self.freq = f
+        self.amp = vel * Float32(0.48)
+        self.gain_l = pg[0]
+        self.gain_r = pg[1]
+        self.room_send = Float32(0.22) if (kind >= WASM_VOICE_SINE or kind == WASM_VOICE_BELL or kind == WASM_VOICE_MODAL) else Float32(0.10)
+        self.phase0 = 0.0
+        self.phase1 = 0.0
+        self.noise_seed = seed
+        self.mode_count = 0
+
+        var q = Float32(0.707) + _w_clamp(resonance, 0.0, 1.0, 0.15) * Float32(10.0)
+        var fc = _w_clamp(cutoff_hz, 80.0, sr * Float32(0.45), 6000.0)
+        self.svf = CytomicSVF(fc, q, sr)
+
+        if kind == WASM_VOICE_BD:
+            self.life = Int(Float32(0.55) * sr)
+            self.gate = self.life
+            self.release = 1
+        elif kind == WASM_VOICE_SN:
+            self.life = Int(Float32(0.30) * sr)
+            self.gate = self.life
+            self.release = 1
+            self.svf.set_params(1800.0, 1.1, sr)
+        elif kind == WASM_VOICE_HH:
+            self.life = Int(Float32(0.10) * sr)
+            self.gate = self.life
+            self.release = 1
+            self.svf.set_params(7500.0, 0.85, sr)
+        elif kind == WASM_VOICE_OH:
+            self.life = Int(Float32(0.45) * sr)
+            self.gate = self.life
+            self.release = 1
+            self.svf.set_params(7000.0, 0.85, sr)
+        elif kind == WASM_VOICE_CP:
+            self.life = Int(Float32(0.28) * sr)
+            self.gate = self.life
+            self.release = 1
+            self.svf.set_params(1250.0, 2.2, sr)
+        elif kind == WASM_VOICE_BELL or kind == WASM_VOICE_MODAL:
+            var ratios = Array[Float32, 6](fill=1.0)
+            ratios[0] = 1.000; ratios[1] = 1.583; ratios[2] = 2.241
+            ratios[3] = 2.917; ratios[4] = 3.762; ratios[5] = 4.614
+            var gains = Array[Float32, 6](fill=1.0)
+            gains[0] = 1.00; gains[1] = 0.72; gains[2] = 0.54
+            gains[3] = 0.38; gains[4] = 0.28; gains[5] = 0.18
+            var base_tau = Float32(1.1) if kind == WASM_VOICE_BELL else max(Float32(0.08), dur)
+            for i in range(6):
+                var tau = base_tau / (Float32(1.0) + Float32(i) * Float32(0.45))
+                self.modes[i] = ModalResonator(f * ratios[i], tau, gains[i], sr)
+            self.mode_count = 6
+            self.life = Int(min(Float32(2.8), base_tau * Float32(4.2)) * sr)
+            self.gate = self.life
+            self.release = 1
+        else:
+            self.gate = max(64, Int(dur * sr))
+            self.release = max(64, Int(Float32(0.08) * sr))
+            self.life = self.gate + self.release
+            if kind == WASM_VOICE_BASS:
+                self.svf.set_params(min(fc, Float32(1200.0)), max(q, Float32(3.2)), sr)
+
+    @always_inline
+    def _env(self, sr: Float32) -> Float32:
+        var att = max(Float32(1.0), Float32(0.003) * sr)
+        var level = Float32(1.0)
+        if Float32(self.t) < att:
+            level = Float32(self.t) / att
+        if self.t >= self.gate:
+            var r = Float32(self.t - self.gate) / Float32(max(1, self.release))
+            var rem = max(Float32(0.0), Float32(1.0) - r)
+            level *= rem * rem
+        return level
+
+    @always_inline
+    def step(mut self, sr: Float32) -> Float32:
+        if not self.active:
+            return Float32(0.0)
+        var ts = Float32(self.t) / sr
+        var k = self.kind
+        var noise = hash_white_noise(self.noise_seed + self.t * 3 + 17)
+        var x = Float32(0.0)
+
+        if k == WASM_VOICE_BD:
+            var f = Float32(48.0) + Float32(125.0) * exp(-ts * Float32(32.0))
+            self.phase0 = _w_wrap01(self.phase0 + f / sr)
+            x = sin(self.phase0 * DSP_TAU) * exp(-ts * Float32(6.5)) + noise * exp(-ts * Float32(340.0)) * Float32(0.32)
+            x = tube_saturate(x * Float32(1.25), Float32(1.4)) * Float32(1.4)
+        elif k == WASM_VOICE_SN:
+            var f = Float32(185.0) * (Float32(1.0) + Float32(0.4) * exp(-ts * Float32(55.0)))
+            self.phase0 = _w_wrap01(self.phase0 + f / sr)
+            var tone = sin(self.phase0 * DSP_TAU) * exp(-ts * Float32(22.0)) * Float32(0.55)
+            _ = self.svf.process(noise)
+            var rattle = (self.svf.hp + self.svf.bp * Float32(0.6)) * exp(-ts * Float32(13.0)) * Float32(0.9)
+            x = tube_saturate(tone + rattle, Float32(1.2))
+        elif k == WASM_VOICE_HH or k == WASM_VOICE_OH:
+            var metal = Float32(0.0)
+            var p1 = _w_wrap01(Float32(self.t) * Float32(410.6) / sr)
+            var p2 = _w_wrap01(Float32(self.t) * Float32(608.8) / sr)
+            var p3 = _w_wrap01(Float32(self.t) * Float32(739.2) / sr)
+            var p4 = _w_wrap01(Float32(self.t) * Float32(1045.4) / sr)
+            metal += Float32(1.0) if p1 < Float32(0.5) else Float32(-1.0)
+            metal += Float32(1.0) if p2 < Float32(0.5) else Float32(-1.0)
+            metal += Float32(1.0) if p3 < Float32(0.5) else Float32(-1.0)
+            metal += Float32(1.0) if p4 < Float32(0.5) else Float32(-1.0)
+            _ = self.svf.process(metal * Float32(0.14) + noise * Float32(0.5))
+            var decay = Float32(46.0) if k == WASM_VOICE_HH else Float32(7.0)
+            x = self.svf.hp * exp(-ts * decay) * Float32(1.3)
+        elif k == WASM_VOICE_CP:
+            var env = Float32(0.0)
+            for i in range(3):
+                var tt = ts - Float32(i) * Float32(0.011)
+                if tt >= Float32(0.0):
+                    env += exp(-tt * Float32(190.0))
+            if ts > Float32(0.022):
+                env += exp(-(ts - Float32(0.022)) * Float32(16.0)) * Float32(0.55)
+            _ = self.svf.process(noise)
+            x = self.svf.bp * env * Float32(1.5)
+        elif k == WASM_VOICE_BELL or k == WASM_VOICE_MODAL:
+            var exc = Float32(1.0) if self.t < 4 else Float32(0.0)
+            for i in range(self.mode_count):
+                x += self.modes[i].step(exc)
+            x *= Float32(1.8)
+        elif k == WASM_VOICE_SAW or k == WASM_VOICE_BASS:
+            var dt = self.freq / sr
+            self.phase0 = _w_wrap01(self.phase0 + dt)
+            x = poly_blep_saw(self.phase0, dt)
+            if k == WASM_VOICE_BASS and self.t % 16 == 0:
+                var sweep = Float32(160.0) + Float32(2200.0) * exp(-ts * Float32(10.0))
+                self.svf.set_params(sweep, Float32(3.8), sr)
+            x = self.svf.process(x) * self._env(sr) * Float32(0.85)
+        elif k == WASM_VOICE_SQUARE:
+            var dt = self.freq / sr
+            self.phase0 = _w_wrap01(self.phase0 + dt)
+            x = self.svf.process(poly_blep_pulse(self.phase0, dt, 0.5)) * self._env(sr) * Float32(0.65)
+        elif k == WASM_VOICE_TRI:
+            self.phase0 = _w_wrap01(self.phase0 + self.freq / sr)
+            x = (Float32(1.0) - Float32(4.0) * abs(self.phase0 - Float32(0.5))) * self._env(sr)
+        elif k == WASM_VOICE_FM:
+            self.phase0 = _w_wrap01(self.phase0 + self.freq / sr)
+            self.phase1 = _w_wrap01(self.phase1 + self.freq * Float32(2.0) / sr)
+            var idx = Float32(0.6) + Float32(2.4) * exp(-ts * Float32(5.0))
+            x = sin(self.phase0 * DSP_TAU + sin(self.phase1 * DSP_TAU) * idx) * exp(-ts * Float32(1.4)) * self._env(sr) * Float32(0.75)
+        elif k == WASM_VOICE_NOISE:
+            x = self.svf.process(noise) * self._env(sr) * Float32(0.45)
+        else:
+            # WASM_VOICE_SINE
+            self.phase0 = _w_wrap01(self.phase0 + self.freq / sr)
+            x = sin(self.phase0 * DSP_TAU) * self._env(sr)
+
+        self.t += 1
+        if self.t >= self.life:
+            self.active = False
+        var out = x * self.amp
+        return out if isfinite(out) else Float32(0.0)
+
+
+struct WasmFdnReverb(Copyable, Movable):
+    """Zero-allocation inline 4x4 Unitary Householder FDN reverb matching `StereoReverbFDN`
+    mutually-prime delay lines (`1499, 1877, 2237, 2683`) with zipper-free parameter slewing."""
+    var line0: Array[Float32, 1499]
+    var line1: Array[Float32, 1877]
+    var line2: Array[Float32, 2237]
+    var line3: Array[Float32, 2683]
+    var idx0: Int
+    var idx1: Int
+    var idx2: Int
+    var idx3: Int
+    var lp0: Float32
+    var lp1: Float32
+    var lp2: Float32
+    var lp3: Float32
+    var feedback: Float32
+    var target_feedback: Float32
+    var damp: Float32
+    var target_damp: Float32
+    var wet: Float32
+    var target_wet: Float32
+
+    def __init__(out self):
+        self.line0 = Array[Float32, 1499](fill=0.0)
+        self.line1 = Array[Float32, 1877](fill=0.0)
+        self.line2 = Array[Float32, 2237](fill=0.0)
+        self.line3 = Array[Float32, 2683](fill=0.0)
+        self.idx0 = 0
+        self.idx1 = 0
+        self.idx2 = 0
+        self.idx3 = 0
+        self.lp0 = 0.0
+        self.lp1 = 0.0
+        self.lp2 = 0.0
+        self.lp3 = 0.0
+        self.feedback = 0.74
+        self.target_feedback = 0.74
+        self.damp = 0.34
+        self.target_damp = 0.34
+        self.wet = 0.24
+        self.target_wet = 0.24
+
+    def reset(mut self):
+        for i in range(1499):
+            self.line0[i] = 0.0
+        for i in range(1877):
+            self.line1[i] = 0.0
+        for i in range(2237):
+            self.line2[i] = 0.0
+        for i in range(2683):
+            self.line3[i] = 0.0
+        self.idx0 = 0
+        self.idx1 = 0
+        self.idx2 = 0
+        self.idx3 = 0
+        self.lp0 = 0.0
+        self.lp1 = 0.0
+        self.lp2 = 0.0
+        self.lp3 = 0.0
+        self.feedback = 0.74
+        self.target_feedback = 0.74
+        self.damp = 0.34
+        self.target_damp = 0.34
+        self.wet = 0.24
+        self.target_wet = 0.24
+
+    @always_inline
+    def process_send(mut self, send_l: Float32, send_r: Float32) -> Tuple[Float32, Float32]:
+        var slew = Float32(0.001)
+        self.feedback += (self.target_feedback - self.feedback) * slew
+        self.damp += (self.target_damp - self.damp) * slew
+        self.wet += (self.target_wet - self.wet) * slew
+
+        var sl = send_l if isfinite(send_l) else Float32(0.0)
+        var sr = send_r if isfinite(send_r) else Float32(0.0)
+        var d0 = self.line0[self.idx0]
+        var d1 = self.line1[self.idx1]
+        var d2 = self.line2[self.idx2]
+        var d3 = self.line3[self.idx3]
+
+        self.lp0 += (d0 - self.lp0) * self.damp
+        self.lp1 += (d1 - self.lp1) * self.damp
+        self.lp2 += (d2 - self.lp2) * self.damp
+        self.lp3 += (d3 - self.lp3) * self.damp
+
+        var half_sum = (self.lp0 + self.lp1 + self.lp2 + self.lp3) * Float32(0.5)
+        var fb = self.feedback
+        var n0 = sl * Float32(0.5) + (self.lp0 - half_sum) * fb
+        var n1 = sr * Float32(0.5) + (self.lp1 - half_sum) * fb
+        var n2 = (sl - sr) * Float32(0.35) + (self.lp2 - half_sum) * fb
+        var n3 = (sl + sr) * Float32(0.35) + (self.lp3 - half_sum) * fb
+
+        self.line0[self.idx0] = n0 if isfinite(n0) else Float32(0.0)
+        self.line1[self.idx1] = n1 if isfinite(n1) else Float32(0.0)
+        self.line2[self.idx2] = n2 if isfinite(n2) else Float32(0.0)
+        self.line3[self.idx3] = n3 if isfinite(n3) else Float32(0.0)
+
+        self.idx0 += 1
+        if self.idx0 >= 1499:
+            self.idx0 = 0
+        self.idx1 += 1
+        if self.idx1 >= 1877:
+            self.idx1 = 0
+        self.idx2 += 1
+        if self.idx2 >= 2237:
+            self.idx2 = 0
+        self.idx3 += 1
+        if self.idx3 >= 2683:
+            self.idx3 = 0
+
+        var wl = (d0 + d2 - d3 * Float32(0.35)) * Float32(0.45) * self.wet
+        var wr = (d1 - d2 * Float32(0.35) + d3) * Float32(0.45) * self.wet
+        return (wl if isfinite(wl) else Float32(0.0), wr if isfinite(wr) else Float32(0.0))
+
+
+struct WasmQoaStream(Copyable, Movable):
+    """Zero-allocation streaming 5:1 QOA decoder matching `QoaStreamCursor`,
+    backed by an inline fixed-capacity byte buffer for freestanding WASM execution."""
+    var buf: Array[UInt8, WASM_QOA_BUF_BYTES]
+    var buf_len: Int
+    var valid: Bool
+    var playing: Bool
+    var looping: Bool
+    var gain: Float32
+    var channels: Int
+    var sample_rate: Int
+    var total_frames: Int
+    var current_sample_frame: Int
+    var frame_end_offset: Int
+    var slice_byte_offset: Int
+    var frame_samples_remaining: Int
+    var slice_cache: Array[Int16, QOA_SLICE_LEN * 2]
+    var slice_cache_pos: Int
+    var slice_cache_len: Int
+    var lms: Array[QoaLms, 2]
+    var resample_acc: Float32
+    var last_l: Float32
+    var last_r: Float32
+
+    def __init__(out self):
+        self.buf = Array[UInt8, WASM_QOA_BUF_BYTES](fill=0)
+        self.buf_len = 0
+        self.valid = False
+        self.playing = False
+        self.looping = False
+        self.gain = 1.0
+        self.channels = 0
+        self.sample_rate = 48000
+        self.total_frames = 0
+        self.current_sample_frame = 0
+        self.frame_end_offset = 8
+        self.slice_byte_offset = 8
+        self.frame_samples_remaining = 0
+        self.slice_cache = Array[Int16, QOA_SLICE_LEN * 2](fill=0)
+        self.slice_cache_pos = 0
+        self.slice_cache_len = 0
+        self.lms = Array[QoaLms, 2](fill=QoaLms())
+        self.resample_acc = 0.0
+        self.last_l = 0.0
+        self.last_r = 0.0
+
+    def reset(mut self):
+        self.buf_len = 0
+        self.valid = False
+        self.playing = False
+        self.looping = False
+        self.gain = 1.0
+        self.channels = 0
+        self.sample_rate = 48000
+        self.total_frames = 0
+        self.current_sample_frame = 0
+        self.frame_end_offset = 8
+        self.slice_byte_offset = 8
+        self.frame_samples_remaining = 0
+        self.slice_cache_pos = 0
+        self.slice_cache_len = 0
+        self.lms[0] = QoaLms()
+        self.lms[1] = QoaLms()
+        self.resample_acc = 0.0
+        self.last_l = 0.0
+        self.last_r = 0.0
+
+    @always_inline
+    def _be16_u(self, off: Int) -> Int:
+        return (Int(self.buf[off]) << 8) | Int(self.buf[off + 1])
+
+    @always_inline
+    def _be16_s(self, off: Int) -> Int:
+        var u = self._be16_u(off)
+        return u - 65536 if u >= 32768 else u
+
+    @always_inline
+    def _be32(self, off: Int) -> UInt32:
+        return (
+            (UInt32(self.buf[off]) << 24)
+            | (UInt32(self.buf[off + 1]) << 16)
+            | (UInt32(self.buf[off + 2]) << 8)
+            | UInt32(self.buf[off + 3])
+        )
+
+    @always_inline
+    def _be64(self, off: Int) -> UInt64:
+        return (
+            (UInt64(self.buf[off]) << 56)
+            | (UInt64(self.buf[off + 1]) << 48)
+            | (UInt64(self.buf[off + 2]) << 40)
+            | (UInt64(self.buf[off + 3]) << 32)
+            | (UInt64(self.buf[off + 4]) << 24)
+            | (UInt64(self.buf[off + 5]) << 16)
+            | (UInt64(self.buf[off + 6]) << 8)
+            | UInt64(self.buf[off + 7])
+        )
+
+    def _load_frame_header(mut self, byte_off: Int) -> Bool:
+        if byte_off + 8 + self.channels * 16 > self.buf_len:
+            return False
+        var ch = Int(self.buf[byte_off])
+        var fsamples = self._be16_u(byte_off + 4)
+        var fsize = self._be16_u(byte_off + 6)
+        if ch != self.channels or fsamples <= 0 or fsize < 8 + ch * 16 or byte_off + fsize > self.buf_len:
+            return False
+        var need_slices = (fsamples + QOA_SLICE_LEN - 1) // QOA_SLICE_LEN
+        if fsize < 8 + ch * 16 + need_slices * ch * 8:
+            return False
+        var hp = byte_off + 8
+        for c in range(ch):
+            self.lms[c].h0 = self._be16_s(hp + 0)
+            self.lms[c].h1 = self._be16_s(hp + 2)
+            self.lms[c].h2 = self._be16_s(hp + 4)
+            self.lms[c].h3 = self._be16_s(hp + 6)
+            self.lms[c].w0 = self._be16_s(hp + 8)
+            self.lms[c].w1 = self._be16_s(hp + 10)
+            self.lms[c].w2 = self._be16_s(hp + 12)
+            self.lms[c].w3 = self._be16_s(hp + 14)
+            hp += 16
+        self.frame_end_offset = byte_off + fsize
+        self.slice_byte_offset = hp
+        self.frame_samples_remaining = fsamples
+        self.slice_cache_pos = 0
+        self.slice_cache_len = 0
+        return True
+
+    def _decode_one_slice(mut self) -> Bool:
+        if self.channels <= 0:
+            return False
+        if self.frame_samples_remaining <= 0:
+            if self.current_sample_frame >= self.total_frames:
+                return False
+            if not self._load_frame_header(self.slice_byte_offset):
+                return False
+        var ch = self.channels
+        if self.slice_byte_offset + ch * 8 > self.frame_end_offset or self.slice_byte_offset + ch * 8 > self.buf_len:
+            return False
+        var slice_len = min(QOA_SLICE_LEN, self.frame_samples_remaining)
+        var sp = self.slice_byte_offset
+        for c in range(ch):
+            var slice_bits = self._be64(sp)
+            sp += 8
+            var sf = Int((slice_bits >> 60) & 0x0F)
+            var shift = 57
+            for k in range(slice_len):
+                var qr = Int((slice_bits >> UInt64(shift)) & 0x07)
+                shift -= 3
+                var predicted = self.lms[c].predict()
+                var dequantized = _w_qoa_dequant(sf, qr)
+                var r = _w_clamp_i16(predicted + dequantized)
+                self.lms[c].update(r, dequantized)
+                self.slice_cache[k * ch + c] = Int16(r)
+        self.slice_byte_offset = sp
+        self.frame_samples_remaining -= slice_len
+        self.slice_cache_pos = 0
+        self.slice_cache_len = slice_len
+        return True
+
+    def _open_loaded(mut self, gain: Float32, looping: Bool) -> Bool:
+        self.valid = False
+        self.playing = False
+        if self.buf_len < 16 or self._be32(0) != QOA_MAGIC:
+            return False
+        var total = Int(self._be32(4))
+        var ch = Int(self.buf[8])
+        var sr = (Int(self.buf[9]) << 16) | (Int(self.buf[10]) << 8) | Int(self.buf[11])
+        if total <= 0 or ch < 1 or ch > 2 or sr <= 0:
+            return False
+        self.channels = ch
+        self.sample_rate = sr
+        self.total_frames = total
+        self.current_sample_frame = 0
+        self.gain = _w_clamp(gain, 0.0, 4.0, 1.0)
+        self.looping = looping
+        self.resample_acc = 0.0
+        self.last_l = 0.0
+        self.last_r = 0.0
+        if not self._load_frame_header(8):
+            return False
+        self.valid = True
+        self.playing = True
+        return True
+
+    def feed_ptr(mut self, data_ptr: Int, byte_len: Int, gain: Float32 = 1.0, looping: Bool = False) -> Bool:
+        if data_ptr == 0 or byte_len < 16 or byte_len > WASM_QOA_BUF_BYTES:
+            return False
+        var src = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=data_ptr)
+        for i in range(byte_len):
+            self.buf[i] = src[unsafe_offset=i]
+        self.buf_len = byte_len
+        return self._open_loaded(gain, looping)
+
+    def feed_bytes(mut self, data: List[UInt8], gain: Float32 = 1.0, looping: Bool = False) -> Bool:
+        var n = len(data)
+        if n < 16 or n > WASM_QOA_BUF_BYTES:
+            return False
+        for i in range(n):
+            self.buf[i] = data[i]
+        self.buf_len = n
+        return self._open_loaded(gain, looping)
+
+    @always_inline
+    def _advance_one_source_frame(mut self) -> Bool:
+        if self.current_sample_frame >= self.total_frames:
+            if not self.looping:
+                self.playing = False
+                self.last_l = 0.0
+                self.last_r = 0.0
+                return False
+            self.current_sample_frame = 0
+            if not self._load_frame_header(8):
+                self.playing = False
+                return False
+        if self.slice_cache_pos >= self.slice_cache_len:
+            if not self._decode_one_slice():
+                self.playing = False
+                return False
+        var base = self.slice_cache_pos * self.channels
+        var inv = Float32(1.0 / 32768.0)
+        var sl = Float32(self.slice_cache[base]) * inv
+        var sr_s = Float32(self.slice_cache[base + 1]) * inv if self.channels > 1 else sl
+        self.last_l = sl
+        self.last_r = sr_s
+        self.slice_cache_pos += 1
+        self.current_sample_frame += 1
+        return True
+
+    @always_inline
+    def next_stereo(mut self, target_sr: Float32) -> Tuple[Float32, Float32]:
+        if not self.valid or not self.playing:
+            return (Float32(0.0), Float32(0.0))
+        var step = Float32(self.sample_rate) / max(Float32(8000.0), target_sr)
+        if self.current_sample_frame == 0 and self.slice_cache_pos == 0 and self.slice_cache_len == 0:
+            if not self._advance_one_source_frame():
+                return (Float32(0.0), Float32(0.0))
+        var out_l = self.last_l * self.gain
+        var out_r = self.last_r * self.gain
+        self.resample_acc += step
+        while self.resample_acc >= Float32(1.0) and self.playing:
+            self.resample_acc -= Float32(1.0)
+            _ = self._advance_one_source_frame()
+        return (out_l, out_r)
+
+
+struct WasmAudioEngine(Copyable, Movable):
+    """Freestanding zero-allocation 128-sample Web Audio `AudioWorklet` render kernel."""
+    var sample_rate: Float32
+    var master_gain: Float32
+    var cps: Float32
+    var cutoff_hz: Float32
+    var resonance: Float32
+    var pattern_enabled: Bool
+    var pattern_period_cycles: Float32
+    var pattern_step_count: Int
+    var pattern_steps: Array[WasmPatternStep, WASM_MAX_PATTERN_STEPS]
+    var voices: Array[WasmSynthVoice, WASM_MAX_VOICES]
+    var reverb: WasmFdnReverb
+    var qoa: WasmQoaStream
+    var ctrl: Array[Float32, 16]
+    var sub_svf: CytomicSVF
+    var high_svf: CytomicSVF
+    var cycle_pos: Float64
+    var last_beat_idx: Int
+    var quantums_rendered: Int
+    var seed_counter: Int
+    var kick_env: Float32
+    var snare_env: Float32
+    var hat_env: Float32
+    var beat_pulse: Float32
+    var sub_band: Float32
+    var mid_band: Float32
+    var high_band: Float32
+    var rms_level: Float32
+    var peak_level: Float32
+    var lufs_approx: Float32
+    var telemetry: Array[Float32, WASM_TELEM_FLOATS]
+
+    def __init__(out self, sample_rate: Float32 = 48000.0):
+        var sr = _w_clamp(sample_rate, 8000.0, 192000.0, 48000.0)
+        self.sample_rate = sr
+        self.master_gain = 0.85
+        self.cps = 0.5
+        self.cutoff_hz = 6500.0
+        self.resonance = 0.15
+        self.pattern_enabled = False
+        self.pattern_period_cycles = 1.0
+        self.pattern_step_count = 0
+        self.pattern_steps = Array[WasmPatternStep, WASM_MAX_PATTERN_STEPS](fill=WasmPatternStep())
+        self.voices = Array[WasmSynthVoice, WASM_MAX_VOICES](fill=WasmSynthVoice())
+        self.reverb = WasmFdnReverb()
+        self.qoa = WasmQoaStream()
+        self.ctrl = Array[Float32, 16](fill=0.0)
+        self.sub_svf = CytomicSVF(120.0, 0.707, sr)
+        self.high_svf = CytomicSVF(2400.0, 0.707, sr)
+        self.cycle_pos = 0.0
+        self.last_beat_idx = -1
+        self.quantums_rendered = 0
+        self.seed_counter = 1
+        self.kick_env = 0.0
+        self.snare_env = 0.0
+        self.hat_env = 0.0
+        self.beat_pulse = 0.0
+        self.sub_band = 0.0
+        self.mid_band = 0.0
+        self.high_band = 0.0
+        self.rms_level = 0.0
+        self.peak_level = 0.0
+        self.lufs_approx = -100.0
+        self.telemetry = Array[Float32, WASM_TELEM_FLOATS](fill=0.0)
+        self.telemetry[WASM_TELEM_LUFS_APPROX] = -100.0
+
+    def reset(mut self, sample_rate: Float32 = 48000.0):
+        """In-place zero-allocation initializer safe on zeroed WASM linear memory."""
+        var sr = _w_clamp(sample_rate, 8000.0, 192000.0, 48000.0)
+        self.sample_rate = sr
+        self.master_gain = 0.85
+        self.cps = 0.5
+        self.cutoff_hz = 6500.0
+        self.resonance = 0.15
+        self.pattern_enabled = False
+        self.pattern_period_cycles = 1.0
+        self.pattern_step_count = 0
+        for i in range(WASM_MAX_PATTERN_STEPS):
+            self.pattern_steps[i] = WasmPatternStep()
+        for i in range(WASM_MAX_VOICES):
+            self.voices[i] = WasmSynthVoice()
+        self.reverb.reset()
+        self.qoa.reset()
+        for i in range(16):
+            self.ctrl[i] = 0.0
+        self.sub_svf = CytomicSVF(120.0, 0.707, sr)
+        self.high_svf = CytomicSVF(2400.0, 0.707, sr)
+        self.cycle_pos = 0.0
+        self.last_beat_idx = -1
+        self.quantums_rendered = 0
+        self.seed_counter = 1
+        self.kick_env = 0.0
+        self.snare_env = 0.0
+        self.hat_env = 0.0
+        self.beat_pulse = 0.0
+        self.sub_band = 0.0
+        self.mid_band = 0.0
+        self.high_band = 0.0
+        self.rms_level = 0.0
+        self.peak_level = 0.0
+        self.lufs_approx = -100.0
+        for i in range(WASM_TELEM_FLOATS):
+            self.telemetry[i] = 0.0
+        self.telemetry[WASM_TELEM_LUFS_APPROX] = -100.0
+
+    def clear_pattern(mut self):
+        self.pattern_step_count = 0
+        self.pattern_enabled = False
+        for i in range(WASM_MAX_PATTERN_STEPS):
+            self.pattern_steps[i].active = False
+
+    def add_pattern_step(
+        mut self,
+        cycle_pos: Float32,
+        voice_kind: Int,
+        midi_or_hz: Float32 = 60.0,
+        velocity: Float32 = 0.85,
+        pan: Float32 = 0.0,
+        duration_sec: Float32 = 0.25,
+    ) -> Int:
+        if self.pattern_step_count >= WASM_MAX_PATTERN_STEPS:
+            return -1
+        var idx = self.pattern_step_count
+        self.pattern_steps[idx] = WasmPatternStep(
+            True,
+            max(Float32(0.0), cycle_pos),
+            voice_kind,
+            midi_or_hz,
+            _w_clamp(velocity, 0.01, 2.0, 0.85),
+            _w_clamp(pan, -1.0, 1.0, 0.0),
+            _w_clamp(duration_sec, 0.02, 4.0, 0.25),
+        )
+        self.pattern_step_count += 1
+        self.pattern_enabled = True
+        return idx
+
+    def load_cycles_triggers(
+        mut self, triggers: List[CyclesEventTrigger], period_cycles: Float32 = 1.0
+    ) -> Int:
+        """Packs `flint.cycles.pattern` onset triggers into the fixed zero-alloc step table."""
+        self.clear_pattern()
+        self.pattern_period_cycles = max(Float32(0.25), period_cycles) if isfinite(period_cycles) else Float32(1.0)
+        var added = 0
+        for i in range(len(triggers)):
+            if added >= WASM_MAX_PATTERN_STEPS:
+                break
+            ref tr = triggers[i]
+            var vk = wasm_voice_kind_from_name(tr.sound)
+            var midi = Float32(60.0) + tr.note
+            var dur_s = Float32(tr.duration_cycles) / max(Float32(0.05), self.cps)
+            if self.add_pattern_step(
+                Float32(tr.cycle_pos),
+                vk,
+                midi,
+                tr.gain,
+                tr.pan * Float32(2.0) - Float32(1.0),
+                dur_s,
+            ) >= 0:
+                added += 1
+        return added
+
+    def note_on(
+        mut self,
+        voice_kind: Int,
+        midi_or_hz: Float32 = 60.0,
+        velocity: Float32 = 0.85,
+        pan: Float32 = 0.0,
+        duration_sec: Float32 = 0.3,
+    ) -> Int:
+        var slot = -1
+        var oldest_t = -1
+        var oldest_slot = 0
+        for i in range(WASM_MAX_VOICES):
+            if not self.voices[i].active:
+                slot = i
+                break
+            if self.voices[i].t > oldest_t:
+                oldest_t = self.voices[i].t
+                oldest_slot = i
+        if slot < 0:
+            slot = oldest_slot
+
+        var cut_mod = self.cutoff_hz * max(Float32(0.15), Float32(1.0) + self.ctrl[0] * Float32(1.2))
+        self.seed_counter += 1
+        self.voices[slot].trigger(
+            voice_kind,
+            midi_or_hz,
+            velocity,
+            pan,
+            duration_sec,
+            self.sample_rate,
+            cut_mod,
+            self.resonance,
+            self.seed_counter * 101 + slot * 17,
+        )
+        var v_env = min(Float32(1.0), max(Float32(0.0), velocity))
+        if voice_kind == WASM_VOICE_BD:
+            self.kick_env = max(self.kick_env, v_env)
+        elif voice_kind == WASM_VOICE_SN or voice_kind == WASM_VOICE_CP:
+            self.snare_env = max(self.snare_env, v_env)
+        elif voice_kind == WASM_VOICE_HH or voice_kind == WASM_VOICE_OH:
+            self.hat_env = max(self.hat_env, v_env)
+        return slot
+
+    def set_param(mut self, param_id: Int, value: Float32) -> Bool:
+        if not isfinite(value):
+            return False
+        if param_id == WASM_PARAM_MASTER_GAIN:
+            self.master_gain = _w_clamp(value, 0.0, 2.0, 0.85)
+            return True
+        if param_id == WASM_PARAM_CPS:
+            self.cps = _w_clamp(value, 0.05, 16.0, 0.5)
+            return True
+        if param_id == WASM_PARAM_CUTOFF_HZ:
+            self.cutoff_hz = _w_clamp(value, 60.0, self.sample_rate * Float32(0.45), 6500.0)
+            return True
+        if param_id == WASM_PARAM_RESONANCE:
+            self.resonance = _w_clamp(value, 0.0, 0.98, 0.15)
+            return True
+        if param_id == WASM_PARAM_REVERB_WET:
+            self.reverb.target_wet = _w_clamp(value, 0.0, 1.5, 0.24)
+            return True
+        if param_id == WASM_PARAM_REVERB_FEEDBACK:
+            self.reverb.target_feedback = _w_clamp(value, 0.1, 0.93, 0.74)
+            return True
+        if param_id == WASM_PARAM_REVERB_DAMP:
+            self.reverb.target_damp = _w_clamp(value, 0.05, 0.95, 0.34)
+            return True
+        if param_id == WASM_PARAM_PATTERN_ENABLED:
+            self.pattern_enabled = value > Float32(0.5)
+            return True
+        if param_id == WASM_PARAM_QOA_GAIN:
+            self.qoa.gain = _w_clamp(value, 0.0, 4.0, 1.0)
+            return True
+        if param_id >= WASM_PARAM_CTRL_BASE and param_id < WASM_PARAM_CTRL_BASE + 16:
+            self.ctrl[param_id - WASM_PARAM_CTRL_BASE] = _w_clamp(value, -4.0, 4.0, 0.0)
+            return True
+        return False
+
+    def _trigger_pattern_window(mut self, cyc0: Float64, cyc1: Float64):
+        if not self.pattern_enabled or self.pattern_step_count <= 0:
+            return
+        var period = Float64(max(Float32(0.25), self.pattern_period_cycles))
+        var p0 = cyc0 - floor(cyc0 / period) * period
+        var p1 = cyc1 - floor(cyc1 / period) * period
+        var wraps = (cyc1 - cyc0) >= period or p1 < p0
+        for i in range(self.pattern_step_count):
+            ref st = self.pattern_steps[i]
+            if not st.active:
+                continue
+            var sp = Float64(st.cycle_pos)
+            var hit = (sp >= p0 and sp < p1) if not wraps else (sp >= p0 or sp < p1)
+            if hit:
+                _ = self.note_on(
+                    st.voice_kind, st.midi_or_hz, st.velocity, st.pan, st.duration_sec
+                )
+
+    def render_128_ptr(mut self, out_l_ptr: Int, out_r_ptr: Int) -> Int:
+        """Zero-allocation 128-sample Web Audio quantum render directly into raw float buffers."""
+        if out_l_ptr == 0 or out_r_ptr == 0:
+            return 0
+        var out_l = Pointer[Float32, MutAnyOrigin](unsafe_from_address=out_l_ptr)
+        var out_r = Pointer[Float32, MutAnyOrigin](unsafe_from_address=out_r_ptr)
+
+        var dt_cycles = Float64(WASM_QUANTUM_FRAMES) * Float64(self.cps) / Float64(self.sample_rate)
+        var cyc_start = self.cycle_pos
+        var cyc_end = cyc_start + dt_cycles
+        self._trigger_pattern_window(cyc_start, cyc_end)
+        self.cycle_pos = cyc_end
+
+        var sr = self.sample_rate
+        var sub_sq = Float32(0.0)
+        var mid_sq = Float32(0.0)
+        var high_sq = Float32(0.0)
+        var rms_sq = Float32(0.0)
+        var pk = Float32(0.0)
+
+        for f in range(WASM_QUANTUM_FRAMES):
+            var mix_l = Float32(0.0)
+            var mix_r = Float32(0.0)
+            var rev_l = Float32(0.0)
+            var rev_r = Float32(0.0)
+
+            for vi in range(WASM_MAX_VOICES):
+                if self.voices[vi].active:
+                    var s = self.voices[vi].step(sr)
+                    var vl = s * self.voices[vi].gain_l
+                    var vr = s * self.voices[vi].gain_r
+                    mix_l += vl
+                    mix_r += vr
+                    var rs = self.voices[vi].room_send
+                    rev_l += vl * rs
+                    rev_r += vr * rs
+
+            if self.qoa.playing:
+                var qs = self.qoa.next_stereo(sr)
+                mix_l += qs[0]
+                mix_r += qs[1]
+                rev_l += qs[0] * Float32(0.12)
+                rev_r += qs[1] * Float32(0.12)
+
+            var wet = self.reverb.process_send(rev_l, rev_r)
+            var fl = soft_clip_tanh((mix_l + wet[0]) * self.master_gain)
+            var fr = soft_clip_tanh((mix_r + wet[1]) * self.master_gain)
+            if not isfinite(fl):
+                fl = Float32(0.0)
+            if not isfinite(fr):
+                fr = Float32(0.0)
+            out_l[unsafe_offset=f] = fl
+            out_r[unsafe_offset=f] = fr
+
+            var mono = (fl + fr) * Float32(0.5)
+            var sub_s = self.sub_svf.process(mono)
+            var rem = mono - sub_s
+            _ = self.high_svf.process(rem)
+            var mid_s = self.high_svf.lp
+            var high_s = self.high_svf.hp
+            sub_sq += sub_s * sub_s
+            mid_sq += mid_s * mid_s
+            high_sq += high_s * high_s
+            rms_sq += Float32(0.5) * (fl * fl + fr * fr)
+            var a = max(abs(fl), abs(fr))
+            if a > pk:
+                pk = a
+
+        # Update telemetry snapshot (zero alloc)
+        var inv = Float32(1.0 / Float64(WASM_QUANTUM_FRAMES))
+        var dt_sec = Float32(WASM_QUANTUM_FRAMES) / sr
+        var decay_fast = exp(-dt_sec * Float32(9.5))
+        var decay_med = exp(-dt_sec * Float32(6.5))
+        self.kick_env *= decay_med
+        self.snare_env *= decay_fast
+        self.hat_env *= exp(-dt_sec * Float32(15.0))
+        self.beat_pulse *= decay_fast
+
+        var beat_f = self.cycle_pos * 4.0
+        var beat_i = Int(floor(beat_f))
+        if beat_i != self.last_beat_idx:
+            self.last_beat_idx = beat_i
+            self.beat_pulse = Float32(1.0)
+
+        var q_sub = sqrt(max(Float32(0.0), sub_sq * inv))
+        var q_mid = sqrt(max(Float32(0.0), mid_sq * inv))
+        var q_high = sqrt(max(Float32(0.0), high_sq * inv))
+        var q_rms = sqrt(max(Float32(0.0), rms_sq * inv))
+        self.sub_band = max(q_sub, self.sub_band * Float32(0.75) + q_sub * Float32(0.25))
+        self.mid_band = max(q_mid, self.mid_band * Float32(0.75) + q_mid * Float32(0.25))
+        self.high_band = max(q_high, self.high_band * Float32(0.75) + q_high * Float32(0.25))
+        self.rms_level = self.rms_level * Float32(0.6) + q_rms * Float32(0.4)
+        self.peak_level = max(pk, self.peak_level * Float32(0.72))
+        self.lufs_approx = (
+            Float32(20.0 * log10(Float64(self.rms_level))) - Float32(0.691)
+            if self.rms_level > Float32(1.0e-5)
+            else Float32(-100.0)
+        )
+
+        var active_v = 0
+        for vi in range(WASM_MAX_VOICES):
+            if self.voices[vi].active:
+                active_v += 1
+
+        self.quantums_rendered += 1
+        var cyc_floor = floor(self.cycle_pos)
+        self.telemetry[WASM_TELEM_BPM_PHASE] = Float32(beat_f - floor(beat_f))
+        self.telemetry[WASM_TELEM_CYCLE_PHASE] = Float32(self.cycle_pos - cyc_floor)
+        self.telemetry[WASM_TELEM_BEAT_PULSE] = self.beat_pulse
+        self.telemetry[WASM_TELEM_BAR_INDEX] = Float32(cyc_floor)
+        self.telemetry[WASM_TELEM_KICK_ENV] = self.kick_env
+        self.telemetry[WASM_TELEM_SNARE_ENV] = self.snare_env
+        self.telemetry[WASM_TELEM_HAT_ENV] = self.hat_env
+        self.telemetry[WASM_TELEM_SUB_BAND] = self.sub_band
+        self.telemetry[WASM_TELEM_MID_BAND] = self.mid_band
+        self.telemetry[WASM_TELEM_HIGH_BAND] = self.high_band
+        self.telemetry[WASM_TELEM_RMS] = self.rms_level
+        self.telemetry[WASM_TELEM_PEAK] = self.peak_level
+        self.telemetry[WASM_TELEM_LUFS_APPROX] = self.lufs_approx
+        self.telemetry[WASM_TELEM_ACTIVE_VOICES] = Float32(active_v)
+        self.telemetry[WASM_TELEM_QOA_PLAYING] = Float32(1.0) if self.qoa.playing else Float32(0.0)
+        self.telemetry[WASM_TELEM_QUANTUMS] = Float32(self.quantums_rendered)
+        return WASM_QUANTUM_FRAMES
+
+    def render_128(mut self, mut out_l: List[Float32], mut out_r: List[Float32]) -> Int:
+        """Convenience Mojo wrapper rendering one 128-sample quantum into `List[Float32]` buffers."""
+        if len(out_l) < WASM_QUANTUM_FRAMES:
+            out_l.resize(WASM_QUANTUM_FRAMES, 0.0)
+        if len(out_r) < WASM_QUANTUM_FRAMES:
+            out_r.resize(WASM_QUANTUM_FRAMES, 0.0)
+        return self.render_128_ptr(Int(out_l.unsafe_ptr()), Int(out_r.unsafe_ptr()))
+
+
+# ==============================================================================
+# C-ABI WASM AudioWorklet Exports (Zero Allocation, Freestanding)
+# ==============================================================================
+
+@export("flint_audio_engine_size")
+def flint_audio_engine_size() abi("C") -> Int32:
+    """Returns exact byte size of `WasmAudioEngine` for WASM linear-memory placement."""
+    return Int32(size_of[WasmAudioEngine]())
+
+
+@export("flint_audio_init")
+def flint_audio_init(engine_ptr: Int, sample_rate: Float32) abi("C") -> Int32:
+    """Initializes a `WasmAudioEngine` in-place at `engine_ptr`."""
+    if engine_ptr == 0:
+        return Int32(-1)
+    ref eng = Pointer[WasmAudioEngine, MutAnyOrigin](unsafe_from_address=engine_ptr)[unsafe_offset=0]
+    eng.reset(sample_rate)
+    return Int32(0)
+
+
+@export("flint_audio_render_128")
+def flint_audio_render_128(engine_ptr: Int, out_l_ptr: Int, out_r_ptr: Int) abi("C") -> Int32:
+    """Renders exactly 128 stereo frames into `out_l_ptr` and `out_r_ptr`."""
+    if engine_ptr == 0 or out_l_ptr == 0 or out_r_ptr == 0:
+        return Int32(-1)
+    ref eng = Pointer[WasmAudioEngine, MutAnyOrigin](unsafe_from_address=engine_ptr)[unsafe_offset=0]
+    return Int32(eng.render_128_ptr(out_l_ptr, out_r_ptr))
+
+
+@export("flint_audio_note_on")
+def flint_audio_note_on(
+    engine_ptr: Int,
+    voice_kind: Int32,
+    midi_or_hz: Float32,
+    velocity: Float32,
+    pan: Float32,
+    duration_sec: Float32,
+) abi("C") -> Int32:
+    """Triggers a synth, drum, or modal voice in `WasmAudioEngine`."""
+    if engine_ptr == 0:
+        return Int32(-1)
+    ref eng = Pointer[WasmAudioEngine, MutAnyOrigin](unsafe_from_address=engine_ptr)[unsafe_offset=0]
+    return Int32(eng.note_on(Int(voice_kind), midi_or_hz, velocity, pan, duration_sec))
+
+
+@export("flint_audio_set_param")
+def flint_audio_set_param(engine_ptr: Int, param_id: Int32, value: Float32) abi("C") -> Int32:
+    """Updates a live audio or `Cycles` control parameter."""
+    if engine_ptr == 0:
+        return Int32(-1)
+    ref eng = Pointer[WasmAudioEngine, MutAnyOrigin](unsafe_from_address=engine_ptr)[unsafe_offset=0]
+    return Int32(0) if eng.set_param(Int(param_id), value) else Int32(-2)
+
+
+@export("flint_audio_feed_qoa")
+def flint_audio_feed_qoa(
+    engine_ptr: Int, data_ptr: Int, byte_len: Int32, gain: Float32, looping: Int32
+) abi("C") -> Int32:
+    """Loads a 5:1 compressed QOA stream into `WasmAudioEngine` for zero-alloc streaming decode."""
+    if engine_ptr == 0 or data_ptr == 0 or byte_len < 16:
+        return Int32(-1)
+    ref eng = Pointer[WasmAudioEngine, MutAnyOrigin](unsafe_from_address=engine_ptr)[unsafe_offset=0]
+    var ok = eng.qoa.feed_ptr(data_ptr, Int(byte_len), gain, looping != 0)
+    return Int32(0) if ok else Int32(-2)
+
+
+@export("flint_audio_get_telemetry")
+def flint_audio_get_telemetry(
+    engine_ptr: Int, out_telem_ptr: Int, max_floats: Int32
+) abi("C") -> Int32:
+    """Copies up to 16 beat-sync, spectral band, drum envelope & LUFS floats into `out_telem_ptr`."""
+    if engine_ptr == 0 or out_telem_ptr == 0 or max_floats <= 0:
+        return Int32(-1)
+    ref eng = Pointer[WasmAudioEngine, ImmutAnyOrigin](unsafe_from_address=engine_ptr)[unsafe_offset=0]
+    var dst = Pointer[Float32, MutAnyOrigin](unsafe_from_address=out_telem_ptr)
+    var count = min(WASM_TELEM_FLOATS, Int(max_floats))
+    for i in range(count):
+        dst[unsafe_offset=i] = eng.telemetry[i]
+    return Int32(count)

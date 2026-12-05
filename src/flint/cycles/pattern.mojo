@@ -228,7 +228,9 @@ comptime P_COARSE: Int = 18
 comptime P_BEGIN: Int = 19
 comptime P_END: Int = 20
 comptime P_SUSTAIN: Int = 21
-comptime P_COUNT: Int = 22
+comptime P_CTRL: Int = 22
+comptime P_CTRL_AMT: Int = 23
+comptime P_COUNT: Int = 24
 comptime P_SOUND: Int = 100  # pseudo id: the `s` string
 
 
@@ -280,6 +282,10 @@ def param_id(name: String) -> Int:
         return P_END
     if name == "sustain" or name == "sus":
         return P_SUSTAIN
+    if name == "ctrl":
+        return P_CTRL
+    if name == "ctrlamt" or name == "ctrl_amt":
+        return P_CTRL_AMT
     return -1
 
 
@@ -288,6 +294,7 @@ def param_name(id: Int) -> String:
         "n", "note", "gain", "pan", "speed", "cutoff", "resonance", "hcutoff",
         "room", "size", "shape", "crush", "legato", "attack", "release", "delay",
         "delaytime", "delayfeedback", "coarse", "begin", "end", "sustain",
+        "ctrl", "ctrlamt",
     ]
     if id == P_SOUND:
         return "s"
@@ -2293,3 +2300,68 @@ def mini(text: String) raises -> Pattern:
     var pat = Pattern()
     pat.root = parse_mini(text, pat)
     return pat^
+
+
+@fieldwise_init
+struct CyclesEventTrigger(Copyable, Movable):
+    """Normalized onset event extracted from a `Cycles` pattern for SoundBank, foley & WASM bridges."""
+    var cycle_pos: Float64
+    var duration_cycles: Float64
+    var sound: String
+    var note: Float32
+    var gain: Float32
+    var pan: Float32
+    var cutoff_hz: Float32
+    var ctrl_slot: Int
+    var ctrl_amount: Float32
+
+    def __init__(out self):
+        self.cycle_pos = 0.0
+        self.duration_cycles = 0.25
+        self.sound = String()
+        self.note = 0.0
+        self.gain = 1.0
+        self.pan = 0.5
+        self.cutoff_hz = -1.0
+        self.ctrl_slot = -1
+        self.ctrl_amount = 0.0
+
+
+def extract_cycle_triggers(
+    pat: Pattern, root: Int, begin: Frac, end: Frac
+) -> List[CyclesEventTrigger]:
+    """Extracts sorted onset triggers in `[begin, end)` for reactive audio/foley bridges."""
+    var raw = pat.query_node(root, begin, end)
+    var out = List[CyclesEventTrigger]()
+    for i in range(len(raw)):
+        if not raw[i].has_onset():
+            continue
+        ref p = raw[i].value
+        if p.raw:
+            continue
+        var trig = CyclesEventTrigger()
+        trig.cycle_pos = raw[i].whole_b.to_float()
+        trig.duration_cycles = max(0.01, (raw[i].whole_e - raw[i].whole_b).to_float())
+        trig.sound = p.sound if p.has_sound else String("sine")
+        var note_v = p.get(P_NOTE, 0.0) + p.get(P_N, 0.0)
+        trig.note = Float32(note_v) if isfinite(note_v) else Float32(0.0)
+        var gain_v = p.get(P_GAIN, 1.0)
+        trig.gain = Float32(max(0.0, min(8.0, gain_v))) if isfinite(gain_v) else Float32(1.0)
+        var pan_v = p.get(P_PAN, 0.5)
+        trig.pan = Float32(max(0.0, min(1.0, pan_v))) if isfinite(pan_v) else Float32(0.5)
+        if p.has(P_CUTOFF) and isfinite(p.vals[P_CUTOFF]):
+            trig.cutoff_hz = Float32(max(20.0, min(20000.0, p.vals[P_CUTOFF])))
+        if p.has(P_CTRL) and isfinite(p.vals[P_CTRL]):
+            trig.ctrl_slot = max(0, min(15, Int(floor(p.vals[P_CTRL]))))
+            var amt_v = p.get(P_CTRL_AMT, 1.0)
+            trig.ctrl_amount = Float32(max(-4.0, min(4.0, amt_v))) if isfinite(amt_v) else Float32(1.0)
+        out.append(trig^)
+    # Deterministic insertion sort by `cycle_pos`
+    for i in range(1, len(out)):
+        var key = out[i].copy()
+        var j = i - 1
+        while j >= 0 and key.cycle_pos < out[j].cycle_pos:
+            out[j + 1] = out[j].copy()
+            j -= 1
+        out[j + 1] = key^
+    return out^

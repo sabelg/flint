@@ -19,6 +19,7 @@ from std.math import exp, abs, isfinite
 from flint.core.math import Vec3
 from flint.assets.json import JsonDocument, parse_json
 from flint.audio.attenuation import AttenuationPreset, attenuation_curve_from_name
+from flint.audio.foley import ModalFoleyBank, FOLEY_MAT_WATER
 from flint.audio.server import (
     AudioServer,
     SoundHandle,
@@ -29,6 +30,7 @@ from flint.audio.server import (
     BUS_AMBIENCE,
     BUS_UI,
 )
+from flint.cycles.pattern import CyclesEventTrigger, Frac, Pattern, extract_cycle_triggers
 
 comptime CONTAINER_SINGLE: Int = 0
 comptime CONTAINER_RANDOM: Int = 1
@@ -39,6 +41,9 @@ comptime RTPC_VOLUME: Int = 0
 comptime RTPC_VOLUME_DB: Int = 1
 comptime RTPC_PITCH: Int = 2
 comptime RTPC_LOWPASS: Int = 3
+comptime RTPC_CYCLES_CTRL: Int = 4
+comptime RTPC_STEM_GAIN: Int = 5
+comptime RTPC_CYCLES_CPS: Int = 6
 
 comptime _MAX_EVENT_DEPTH: Int = 8
 
@@ -62,6 +67,12 @@ def rtpc_target_from_name(name: String) -> Int:
         return RTPC_LOWPASS
     if name == "volume":
         return RTPC_VOLUME
+    if name == "cycles_ctrl":
+        return RTPC_CYCLES_CTRL
+    if name == "stem_gain":
+        return RTPC_STEM_GAIN
+    if name == "cycles_cps":
+        return RTPC_CYCLES_CPS
     return -1
 
 
@@ -756,3 +767,188 @@ struct SoundBank(Movable):
                     snap.set_gain(bid, Float32(doc.number(doc.nodes[bmap].children[k], 1.0)))
             _ = self.add_snapshot(snap^)
         return loaded
+
+
+# ==============================================================================
+# Reactive Cycles <-> SoundBank & Modal Foley Bridge
+# ==============================================================================
+
+@fieldwise_init
+struct _CyclesEventRoute(Copyable, Movable):
+    var pattern_sound: String
+    var event_name: String
+    var pos: Vec3
+
+
+@fieldwise_init
+struct _CyclesFoleyRoute(Copyable, Movable):
+    var pattern_sound: String
+    var material_id: Int
+    var base_impulse: Float32
+    var base_mass_kg: Float32
+
+
+@fieldwise_init
+struct _CyclesRtpcRoute(Copyable, Movable):
+    var param_name: String
+    var target: Int
+    var stem_idx: Int
+    var ctrl_slot: Int
+    var curve: ParamCurve
+
+
+struct CyclesSoundBankBridge(Movable):
+    """Bridges `flint.cycles` pattern onset events into `SoundBank` events and
+    `ModalFoleyBank` physical foley triggers, and forwards slewed `GameParameter`
+    RTPC curves to live `CyclesStemNode` controls on `AudioServer`."""
+    var event_routes: List[_CyclesEventRoute]
+    var foley_routes: List[_CyclesFoleyRoute]
+    var rtpc_routes: List[_CyclesRtpcRoute]
+    var total_sound_triggers: Int
+    var total_foley_triggers: Int
+    var total_rtpc_updates: Int
+
+    def __init__(out self):
+        self.event_routes = List[_CyclesEventRoute]()
+        self.foley_routes = List[_CyclesFoleyRoute]()
+        self.rtpc_routes = List[_CyclesRtpcRoute]()
+        self.total_sound_triggers = 0
+        self.total_foley_triggers = 0
+        self.total_rtpc_updates = 0
+
+    def bind_sound_event(
+        mut self, pattern_sound: String, event_name: String, pos: Vec3 = Vec3()
+    ):
+        """Routes a `Cycles` pattern sound token (e.g. `'bd'`, `'hit'`) to a `SoundBank` event."""
+        for i in range(len(self.event_routes)):
+            if self.event_routes[i].pattern_sound == pattern_sound:
+                self.event_routes[i].event_name = event_name
+                self.event_routes[i].pos = pos
+                return
+        self.event_routes.append(_CyclesEventRoute(pattern_sound, event_name, pos))
+
+    def bind_foley_trigger(
+        mut self,
+        pattern_sound: String,
+        material_id: Int,
+        base_impulse: Float32 = 4.0,
+        base_mass_kg: Float32 = 1.0,
+    ):
+        """Routes a `Cycles` pattern sound token to a zero-WAV SIMD8 `ModalFoleyBank` hit/splash."""
+        for i in range(len(self.foley_routes)):
+            if self.foley_routes[i].pattern_sound == pattern_sound:
+                self.foley_routes[i].material_id = material_id
+                self.foley_routes[i].base_impulse = max(Float32(0.1), base_impulse)
+                self.foley_routes[i].base_mass_kg = max(Float32(0.05), base_mass_kg)
+                return
+        self.foley_routes.append(
+            _CyclesFoleyRoute(
+                pattern_sound,
+                material_id,
+                max(Float32(0.1), base_impulse),
+                max(Float32(0.05), base_mass_kg),
+            )
+        )
+
+    def bind_param_to_cycles(
+        mut self,
+        param_name: String,
+        target: Int,
+        stem_idx: Int,
+        ctrl_slot: Int,
+        var curve: ParamCurve,
+    ):
+        """Maps a `SoundBank` `GameParameter` through `curve` onto a live `CyclesStemNode` target
+        (`RTPC_CYCLES_CTRL`, `RTPC_STEM_GAIN`, or `RTPC_CYCLES_CPS`)."""
+        self.rtpc_routes.append(
+            _CyclesRtpcRoute(param_name, target, stem_idx, ctrl_slot, curve^)
+        )
+
+    def sync_rtpcs(mut self, bank: SoundBank, server: AudioServer) -> Int:
+        """Evaluates bound `GameParameter`s and pushes live `Cycles` RTPC updates to `AudioServer`."""
+        var pushed = 0
+        for i in range(len(self.rtpc_routes)):
+            ref r = self.rtpc_routes[i]
+            var pi = bank.find_parameter(r.param_name)
+            if pi < 0:
+                continue
+            var y = r.curve.evaluate(bank.params[pi].value)
+            if not isfinite(y):
+                continue
+            if r.target == RTPC_CYCLES_CTRL:
+                if server.set_cycles_ctrl(r.stem_idx, r.ctrl_slot, y):
+                    pushed += 1
+            elif r.target == RTPC_STEM_GAIN:
+                if server.set_cycles_stem_params(r.stem_idx, max(Float32(0.0), y), -1.0, -1.0):
+                    pushed += 1
+            elif r.target == RTPC_CYCLES_CPS:
+                if y > Float32(0.01) and server.set_cycles_stem_params(r.stem_idx, -1.0, y, -1.0):
+                    pushed += 1
+        self.total_rtpc_updates += pushed
+        return pushed
+
+    def step_triggers(
+        mut self,
+        mut bank: SoundBank,
+        mut server: AudioServer,
+        mut foley: ModalFoleyBank,
+        triggers: List[CyclesEventTrigger],
+    ) -> Int:
+        """Dispatches normalized `CyclesEventTrigger`s into bound `SoundBank` events & `ModalFoleyBank`."""
+        var dispatched = 0
+        for ti in range(len(triggers)):
+            ref trig = triggers[ti]
+            # 1. SoundBank event bindings
+            for ei in range(len(self.event_routes)):
+                if self.event_routes[ei].pattern_sound == trig.sound:
+                    var h = bank.post_event(
+                        server, self.event_routes[ei].event_name, self.event_routes[ei].pos
+                    )
+                    if h.is_valid():
+                        var pitch_ratio = exp(trig.note * Float32(0.057762265))  # 2^(note/12)
+                        _ = server.set_voice_params(
+                            h,
+                            max(Float32(0.01), trig.gain),
+                            max(Float32(0.1), min(Float32(8.0), pitch_ratio)),
+                            trig.cutoff_hz,
+                        )
+                        self.total_sound_triggers += 1
+                        dispatched += 1
+            # 2. ModalFoleyBank bindings
+            for fi in range(len(self.foley_routes)):
+                if self.foley_routes[fi].pattern_sound == trig.sound:
+                    var impulse = self.foley_routes[fi].base_impulse * max(Float32(0.05), trig.gain)
+                    # Note shifts effective mass inversely so higher notes pitch higher naturally
+                    var note_mass_scale = exp(-trig.note * Float32(0.1732868))  # 2^(-3*note/12)
+                    var eff_mass = max(Float32(0.05), self.foley_routes[fi].base_mass_kg * note_mass_scale)
+                    var pan = trig.pan * Float32(2.0) - Float32(1.0)
+                    var slot: Int
+                    if self.foley_routes[fi].material_id == FOLEY_MAT_WATER:
+                        slot = foley.trigger_splash(impulse, Float32(2.0) + impulse * Float32(0.5), eff_mass, pan)
+                    else:
+                        slot = foley.trigger_impact(
+                            self.foley_routes[fi].material_id,
+                            impulse,
+                            Float32(1.5) + impulse * Float32(0.4),
+                            eff_mass,
+                            pan,
+                        )
+                    if slot >= 0:
+                        self.total_foley_triggers += 1
+                        dispatched += 1
+        return dispatched
+
+    def step_pattern(
+        mut self,
+        mut bank: SoundBank,
+        mut server: AudioServer,
+        mut foley: ModalFoleyBank,
+        pat: Pattern,
+        root: Int,
+        begin: Frac,
+        end: Frac,
+    ) -> Int:
+        """Queries `[begin, end)` on `pat`, syncs RTPC routes, and dispatches SoundBank + foley triggers."""
+        _ = self.sync_rtpcs(bank, server)
+        var trigs = extract_cycle_triggers(pat, root, begin, end)
+        return self.step_triggers(bank, server, foley, trigs)

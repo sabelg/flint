@@ -22,7 +22,7 @@ from flint.platform.os import env_value, list_directory, file_stamp, write_bytes
 from flint.cycles.pattern import (
     Frac, Params, Event, P_N, P_NOTE, P_GAIN, P_PAN, P_SPEED, P_CUTOFF, P_RESONANCE, P_HCUTOFF, P_ROOM, P_SIZE,
     P_SHAPE, P_CRUSH, P_LEGATO, P_ATTACK, P_RELEASE, P_DELAY, P_DELAYTIME, P_DELAYFB, P_COARSE, P_BEGIN, P_END,
-    P_SUSTAIN,
+    P_SUSTAIN, P_CTRL, P_CTRL_AMT,
 )
 from flint.cycles.script import Program, run_program
 
@@ -295,6 +295,15 @@ struct CyclesEngine(Movable):
     var missing: List[String]
     var events_played: Int
     var max_voices: Int
+    # Lock-free reactive control bank & beat/drum envelopes
+    var ctrl_slots: Array[Float32, 16]
+    var live_gain_scale: Float32
+    var live_cutoff_scale: Float32
+    var kick_env: Float32
+    var snare_env: Float32
+    var hat_env: Float32
+    var beat_pulse: Float32
+    var last_beat_idx: Int
 
     def __init__(out self, sample_rate: Int = 48000):
         var sr_safe = 48000 if sample_rate <= 0 else min(sample_rate, 384000)
@@ -317,6 +326,51 @@ struct CyclesEngine(Movable):
         self.missing = List[String]()
         self.events_played = 0
         self.max_voices = 96
+        self.ctrl_slots = Array[Float32, 16](fill=0.0)
+        self.live_gain_scale = 1.0
+        self.live_cutoff_scale = 1.0
+        self.kick_env = 0.0
+        self.snare_env = 0.0
+        self.hat_env = 0.0
+        self.beat_pulse = 0.0
+        self.last_beat_idx = -1
+
+    def set_ctrl(mut self, slot: Int, value: Float32):
+        """Updates one reactive control slot (`0..15`) with zero heap allocation."""
+        if slot < 0 or slot >= 16 or not isfinite(value):
+            return
+        self.ctrl_slots[slot] = max(Float32(-4.0), min(Float32(4.0), value))
+
+    def get_ctrl(self, slot: Int) -> Float32:
+        if slot < 0 or slot >= 16:
+            return Float32(0.0)
+        return self.ctrl_slots[slot]
+
+    def set_live_modulation(mut self, gain_scale: Float32 = -1.0, cutoff_scale: Float32 = -1.0):
+        """Sets live stem gain / filter cutoff multipliers (negative values leave unchanged)."""
+        if isfinite(gain_scale) and gain_scale >= Float32(0.0):
+            self.live_gain_scale = min(Float32(4.0), gain_scale)
+        if isfinite(cutoff_scale) and cutoff_scale > Float32(0.0):
+            self.live_cutoff_scale = max(Float32(0.05), min(Float32(8.0), cutoff_scale))
+
+    def advance_envelopes(mut self, frames: Int):
+        """Advances beat pulse and kick/snare/hat envelopes over `frames` samples."""
+        if frames <= 0:
+            return
+        var dt = Float32(frames) / self.sr
+        var decay_fast = exp(-dt * Float32(9.5))
+        var decay_med = exp(-dt * Float32(6.5))
+        var decay_hat = exp(-dt * Float32(16.0))
+        self.kick_env *= decay_med
+        self.snare_env *= decay_fast
+        self.hat_env *= decay_hat
+        self.beat_pulse *= decay_fast
+        var beat_f = self.now().to_float() * 4.0
+        if isfinite(beat_f):
+            var beat_i = Int(floor(beat_f))
+            if beat_i != self.last_beat_idx:
+                self.last_beat_idx = beat_i
+                self.beat_pulse = Float32(1.0)
 
     # ---- program & clock
 
@@ -429,7 +483,13 @@ struct CyclesEngine(Movable):
         var v = Voice(kind)
         v.wait = offset
         v.noise_seed = Int(ev.whole_b.num * 7919 + ev.whole_b.den * 104729 + self.events_played * 31)
-        var gain = Float32(Self._fin_clamp_f64(p.get(P_GAIN, 1.0), 0.0, 16.0, 1.0))
+        var gain = Float32(Self._fin_clamp_f64(p.get(P_GAIN, 1.0), 0.0, 16.0, 1.0)) * self.live_gain_scale
+        var ctrl_mod = Float32(0.0)
+        if p.has(P_CTRL) and isfinite(p.vals[P_CTRL]):
+            var cslot = Self._safe_int_f64(floor(p.vals[P_CTRL]), 0, 15, 0)
+            var camt = Float32(Self._fin_clamp_f64(p.get(P_CTRL_AMT, 1.0), -4.0, 4.0, 1.0))
+            ctrl_mod = self.ctrl_slots[cslot] * camt
+            gain = max(Float32(0.0), gain * (Float32(1.0) + ctrl_mod * Float32(0.35)))
         v.amp = gain * gain * 0.42
         var pan = Float32(Self._fin_clamp_f64(p.get(P_PAN, 0.5), 0.0, 1.0, 0.5))
         var g = equal_power_gains(pan * 2.0 - 1.0)
@@ -449,9 +509,14 @@ struct CyclesEngine(Movable):
         var res_norm = Self._fin_clamp_f64(p.get(P_RESONANCE, 0.0), 0.0, 1.0, 0.0)
         var q = Float32(0.707 + res_norm * 14.0)
         v.res_q = q
+        var cutoff_mult = self.live_cutoff_scale * max(Float32(0.15), Float32(1.0) + ctrl_mod * Float32(1.5))
         if p.has(P_CUTOFF) and isfinite(p.vals[P_CUTOFF]):
             v.use_lp = True
-            v.cutoff = Float32(max(20.0, min(Float64(self.sr) * 0.45, p.vals[P_CUTOFF])))
+            v.cutoff = Float32(max(20.0, min(Float64(self.sr) * 0.45, p.vals[P_CUTOFF] * Float64(cutoff_mult))))
+            v.lp.set_params(v.cutoff, q, self.sr)
+        elif abs(cutoff_mult - Float32(1.0)) > Float32(0.01):
+            v.use_lp = True
+            v.cutoff = max(Float32(80.0), min(self.sr * Float32(0.45), Float32(4200.0) * cutoff_mult))
             v.lp.set_params(v.cutoff, q, self.sr)
         if p.has(P_HCUTOFF) and isfinite(p.vals[P_HCUTOFF]):
             v.use_hp = True
@@ -509,6 +574,14 @@ struct CyclesEngine(Movable):
             v.release = Self._safe_int_f32(rel_sec * sr, 1, MAX_WAV_FRAMES, 1)
             v.life = v.gate + v.release
             self._init_synth(v, kind)
+        # Track kick/snare/hat transient envelopes for beat-sync reactive telemetry
+        var trig_amp = min(Float32(1.0), gain)
+        if kind == VK_BD or kind == VK_TIMPANI:
+            self.kick_env = max(self.kick_env, trig_amp)
+        elif kind == VK_SN or kind == VK_CP or kind == VK_RIM:
+            self.snare_env = max(self.snare_env, trig_amp)
+        elif kind == VK_HH or kind == VK_OH or kind == VK_CRASH or kind == VK_CB:
+            self.hat_env = max(self.hat_env, trig_amp)
         self.voices.append(v^)
         self.events_played += 1
 
@@ -808,6 +881,7 @@ struct CyclesEngine(Movable):
             out[f * 2] = soft_clip_tanh((out[f * 2] + wet[0] * 1.4 + dl) * self.master)
             out[f * 2 + 1] = soft_clip_tanh((out[f * 2 + 1] + wet[1] * 1.4 + dr) * self.master)
         self.frames_since += frames
+        self.advance_envelopes(frames)
         return out^
 
     def render_i16(mut self, frames: Int) -> List[Int16]:

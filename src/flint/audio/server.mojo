@@ -50,7 +50,7 @@ from flint.cycles.pattern import Event, Frac
 from flint.cycles.synth import CyclesEngine, Voice, VK_NONE
 from flint.cycles.script import Program, run_program
 from flint.audio.qoa import QoaAsset, QoaStreamCursor
-from flint.audio.acoustics import CLEAR_CUTOFF_HZ
+from flint.audio.acoustics import CLEAR_CUTOFF_HZ, RoomProbeResult
 from flint.audio.attenuation import AttenuationPreset
 from flint.audio.vorbis import is_ogg_vorbis, decode_ogg_vorbis
 from flint.audio.stream import (
@@ -147,6 +147,8 @@ comptime ACMD_SET_VOICE_PARAMS: UInt32 = 19
 comptime CMD_INSTALL_ATTEN: UInt32 = 20
 comptime ACMD_SET_EMITTER_ATTEN: UInt32 = 21
 comptime ACMD_SEEK_STREAM: UInt32 = 22
+comptime ACMD_SET_CYCLES_CTRL: UInt32 = 23
+comptime ACMD_SET_CYCLES_STEM_PARAMS: UInt32 = 24
 
 # Output backends (published in telemetry `_TELEM_BACKEND`)
 comptime AUDIO_BACKEND_NONE: Int = 0
@@ -1319,6 +1321,7 @@ struct CyclesStemNode(Movable):
             out_lr[f * 2 + 1] = soft_clip_tanh((out_lr[f * 2 + 1] + wet[1] * Float32(1.4) + dr) * eng.master)
 
         eng.frames_since += frames
+        eng.advance_envelopes(frames)
 
     def mix_into_bus(mut self, mut bus_lr: List[Float32], frames: Int):
         if not self.active or frames <= 0:
@@ -1398,7 +1401,58 @@ comptime _TELEM_FAULT_INJECT: Int = 72
 comptime _TELEM_STREAM_UNDERRUNS: Int = 80
 comptime _TELEM_DEVICE_LOST: Int = 88
 comptime _TELEM_RECONNECT_STATE: Int = 96
-comptime _TELEM_SLAB_BYTES: Int = 128
+comptime _TELEM_BPM_PHASE: Int = 104
+comptime _TELEM_CYCLE_PHASE: Int = 112
+comptime _TELEM_BEAT_PULSE: Int = 120
+comptime _TELEM_BAR_INDEX: Int = 128
+comptime _TELEM_KICK_ENV: Int = 136
+comptime _TELEM_SNARE_ENV: Int = 144
+comptime _TELEM_HAT_ENV: Int = 152
+comptime _TELEM_SUB_BAND: Int = 160
+comptime _TELEM_MID_BAND: Int = 168
+comptime _TELEM_HIGH_BAND: Int = 176
+comptime _TELEM_RMS_LEVEL: Int = 184
+comptime _TELEM_PEAK_LEVEL: Int = 192
+comptime _TELEM_ACTIVE_RT60: Int = 200
+comptime _TELEM_SLAB_BYTES: Int = 256
+
+
+@fieldwise_init
+struct AudioReactiveTelemetry(Copyable, ImplicitlyCopyable, Movable):
+    """Lock-free beat-sync, spectral band, drum envelope & loudness snapshot for shaders,
+    particles, gameplay, and TweakPanel UI."""
+    var bpm_phase: Float32
+    var cycle_phase: Float32
+    var beat_pulse: Float32
+    var bar_index: Int
+    var kick_env: Float32
+    var snare_env: Float32
+    var hat_env: Float32
+    var sub_band: Float32
+    var mid_band: Float32
+    var high_band: Float32
+    var rms_level: Float32
+    var peak_level: Float32
+    var momentary_lufs: Float32
+    var integrated_lufs: Float32
+    var active_rt60_sec: Float32
+
+    def __init__(out self):
+        self.bpm_phase = 0.0
+        self.cycle_phase = 0.0
+        self.beat_pulse = 0.0
+        self.bar_index = 0
+        self.kick_env = 0.0
+        self.snare_env = 0.0
+        self.hat_env = 0.0
+        self.sub_band = 0.0
+        self.mid_band = 0.0
+        self.high_band = 0.0
+        self.rms_level = 0.0
+        self.peak_level = 0.0
+        self.momentary_lufs = -100.0
+        self.integrated_lufs = -100.0
+        self.active_rt60_sec = 0.18
 
 comptime _RECONNECT_IDLE: Int64 = 0
 comptime _RECONNECT_REQUESTED: Int64 = 1
@@ -1536,11 +1590,34 @@ struct AudioRtEngine(Movable):
     var topo_stack_phase: List[Int]
     var reverb_zones: List[StereoReverbFDN]
     var aux_gains: Array[Float32, AUX_REVERB_ZONES]
+    var reverb_target_fb: Array[Float32, AUX_REVERB_ZONES]
+    var reverb_target_damp: Array[Float32, AUX_REVERB_ZONES]
+    var reverb_target_wet: Array[Float32, AUX_REVERB_ZONES]
+    var reverb_slew_coeff: Float32
+    var active_rt60_local: Float32
     var aux_send_l: List[Float32]
     var aux_send_r: List[Float32]
     var cycles_stem: List[CyclesStemNode]
     var lufs_meter: KWeightedLufsMeter
     var limiter: TruePeakLimiter
+
+    # Lock-free reactive beat-sync & 3-band spectral telemetry DSP
+    var telem_sub_svf: CytomicSVF
+    var telem_high_svf: CytomicSVF
+    var telem_bpm_phase_local: Float32
+    var telem_cycle_phase_local: Float32
+    var telem_beat_pulse_local: Float32
+    var telem_bar_index_local: Int
+    var telem_kick_env_local: Float32
+    var telem_snare_env_local: Float32
+    var telem_hat_env_local: Float32
+    var telem_sub_band_local: Float32
+    var telem_mid_band_local: Float32
+    var telem_high_band_local: Float32
+    var telem_rms_local: Float32
+    var telem_peak_local: Float32
+    var telem_fallback_beat_idx: Int
+    var telem_sample_clock: Int64
 
     var dc_enabled: Bool
     var dc_x_l: Float32
@@ -1642,6 +1719,20 @@ struct AudioRtEngine(Movable):
         self.reverb_zones.append(StereoReverbFDN(0.89, 0.20))
         self.reverb_zones.append(StereoReverbFDN(0.74, 0.34))
         self.aux_gains = Array[Float32, AUX_REVERB_ZONES](fill=0.35)
+        self.reverb_target_fb = Array[Float32, AUX_REVERB_ZONES](fill=0.74)
+        self.reverb_target_fb[0] = 0.58
+        self.reverb_target_fb[1] = 0.84
+        self.reverb_target_fb[2] = 0.89
+        self.reverb_target_fb[3] = 0.74
+        self.reverb_target_damp = Array[Float32, AUX_REVERB_ZONES](fill=0.34)
+        self.reverb_target_damp[0] = 0.48
+        self.reverb_target_damp[1] = 0.28
+        self.reverb_target_damp[2] = 0.20
+        self.reverb_target_damp[3] = 0.34
+        self.reverb_target_wet = Array[Float32, AUX_REVERB_ZONES](fill=0.35)
+        # Smooth ~35 ms per-sample one-pole parameter slew eliminates zipper noise on room probes
+        self.reverb_slew_coeff = Float32(1.0) - exp(Float32(-1.0) / max(Float32(1.0), Float32(0.035) * self.sr_f))
+        self.active_rt60_local = 0.18
         self.aux_send_l = List[Float32](
             length=AUX_REVERB_ZONES * MAX_QUANTUM_FRAMES, fill=0.0
         )
@@ -1652,6 +1743,23 @@ struct AudioRtEngine(Movable):
         self.cycles_stem = List[CyclesStemNode](capacity=MAX_CYCLES_STEMS)
         self.lufs_meter = KWeightedLufsMeter(self.sample_rate)
         self.limiter = TruePeakLimiter(-0.1, 80.0, self.sr_f)
+
+        self.telem_sub_svf = CytomicSVF(120.0, 0.707, self.sr_f)
+        self.telem_high_svf = CytomicSVF(2400.0, 0.707, self.sr_f)
+        self.telem_bpm_phase_local = 0.0
+        self.telem_cycle_phase_local = 0.0
+        self.telem_beat_pulse_local = 0.0
+        self.telem_bar_index_local = 0
+        self.telem_kick_env_local = 0.0
+        self.telem_snare_env_local = 0.0
+        self.telem_hat_env_local = 0.0
+        self.telem_sub_band_local = 0.0
+        self.telem_mid_band_local = 0.0
+        self.telem_high_band_local = 0.0
+        self.telem_rms_local = 0.0
+        self.telem_peak_local = 0.0
+        self.telem_fallback_beat_idx = -1
+        self.telem_sample_clock = 0
 
         self.dc_enabled = True
         self.dc_x_l = 0.0
@@ -1753,6 +1861,45 @@ struct AudioRtEngine(Movable):
         self._telem_ptr(_TELEM_MUSIC_DUCK_ENV)[unsafe_offset=0].store(duck_bits)
         self._telem_ptr(_TELEM_STREAM_UNDERRUNS)[unsafe_offset=0].store(
             Int64(self.stream_underruns_local)
+        )
+        self._telem_ptr(_TELEM_BPM_PHASE)[unsafe_offset=0].store(
+            Int64(bitcast[DType.uint32](self.telem_bpm_phase_local))
+        )
+        self._telem_ptr(_TELEM_CYCLE_PHASE)[unsafe_offset=0].store(
+            Int64(bitcast[DType.uint32](self.telem_cycle_phase_local))
+        )
+        self._telem_ptr(_TELEM_BEAT_PULSE)[unsafe_offset=0].store(
+            Int64(bitcast[DType.uint32](self.telem_beat_pulse_local))
+        )
+        self._telem_ptr(_TELEM_BAR_INDEX)[unsafe_offset=0].store(
+            Int64(self.telem_bar_index_local)
+        )
+        self._telem_ptr(_TELEM_KICK_ENV)[unsafe_offset=0].store(
+            Int64(bitcast[DType.uint32](self.telem_kick_env_local))
+        )
+        self._telem_ptr(_TELEM_SNARE_ENV)[unsafe_offset=0].store(
+            Int64(bitcast[DType.uint32](self.telem_snare_env_local))
+        )
+        self._telem_ptr(_TELEM_HAT_ENV)[unsafe_offset=0].store(
+            Int64(bitcast[DType.uint32](self.telem_hat_env_local))
+        )
+        self._telem_ptr(_TELEM_SUB_BAND)[unsafe_offset=0].store(
+            Int64(bitcast[DType.uint32](self.telem_sub_band_local))
+        )
+        self._telem_ptr(_TELEM_MID_BAND)[unsafe_offset=0].store(
+            Int64(bitcast[DType.uint32](self.telem_mid_band_local))
+        )
+        self._telem_ptr(_TELEM_HIGH_BAND)[unsafe_offset=0].store(
+            Int64(bitcast[DType.uint32](self.telem_high_band_local))
+        )
+        self._telem_ptr(_TELEM_RMS_LEVEL)[unsafe_offset=0].store(
+            Int64(bitcast[DType.uint32](self.telem_rms_local))
+        )
+        self._telem_ptr(_TELEM_PEAK_LEVEL)[unsafe_offset=0].store(
+            Int64(bitcast[DType.uint32](self.telem_peak_local))
+        )
+        self._telem_ptr(_TELEM_ACTIVE_RT60)[unsafe_offset=0].store(
+            Int64(bitcast[DType.uint32](self.active_rt60_local))
         )
 
     def rebuild_topology(mut self):
@@ -1988,7 +2135,9 @@ struct AudioRtEngine(Movable):
                 elif sub == _MASTER_CFG_AUX_GAIN:
                     var z = Int(cmd.slot)
                     if z >= 0 and z < AUX_REVERB_ZONES:
-                        self.aux_gains[z] = max(Float32(0.0), cmd.p0)
+                        var g = max(Float32(0.0), cmd.p0)
+                        self.aux_gains[z] = g
+                        self.reverb_target_wet[z] = g
                 elif sub == _MASTER_CFG_LIMITER_CEIL:
                     self.limiter.set_ceiling_db(cmd.p0)
             elif k == CMD_ADD_STEM:
@@ -2213,15 +2362,46 @@ struct AudioRtEngine(Movable):
                     self.buses[b].gain = max(Float32(0.0), cmd.p0)
             elif k == ACMD_SET_ROOM_PROBE:
                 var z = max(0, min(AUX_REVERB_ZONES - 1, Int(cmd.slot)))
-                self.reverb_zones[z].feedback = max(
-                    Float32(0.1), min(Float32(0.93), cmd.p0)
-                )
-                self.reverb_zones[z].damp = max(
-                    Float32(0.05), min(Float32(0.95), cmd.p1)
-                )
-                self.aux_gains[z] = max(
-                    Float32(0.0), min(Float32(1.5), cmd.p2)
-                )
+                var fb_in = cmd.p0 if isfinite(cmd.p0) else self.reverb_target_fb[z]
+                var dp_in = cmd.p1 if isfinite(cmd.p1) else self.reverb_target_damp[z]
+                var wt_in = cmd.p2 if isfinite(cmd.p2) else self.reverb_target_wet[z]
+                var tgt_fb = max(Float32(0.1), min(Float32(0.93), fb_in))
+                var tgt_dp = max(Float32(0.05), min(Float32(0.95), dp_in))
+                var tgt_wt = max(Float32(0.0), min(Float32(1.5), wt_in))
+                self.reverb_target_fb[z] = tgt_fb
+                self.reverb_target_damp[z] = tgt_dp
+                self.reverb_target_wet[z] = tgt_wt
+                if isfinite(cmd.p3) and cmd.p3 > Float32(0.0):
+                    self.active_rt60_local = max(Float32(0.05), min(Float32(12.0), cmd.p3))
+                else:
+                    # Estimate RT60 from FDN feedback: g = exp(-6.907755 * 0.0432 / RT60)
+                    var ln_fb = log10(Float64(max(Float32(0.05), tgt_fb))) * 2.302585093
+                    if ln_fb < -1.0e-5:
+                        self.active_rt60_local = Float32(max(0.08, min(12.0, -0.298415 / ln_fb)))
+            elif k == ACMD_SET_CYCLES_CTRL:
+                var stem_i = Int(cmd.slot)
+                var cslot = Int(cmd.flags)
+                var cval = cmd.p0
+                if stem_i < 0:
+                    for si in range(len(self.cycles_stem)):
+                        self.cycles_stem[si].engine_a.set_ctrl(cslot, cval)
+                        self.cycles_stem[si].engine_b.set_ctrl(cslot, cval)
+                elif stem_i < len(self.cycles_stem):
+                    self.cycles_stem[stem_i].engine_a.set_ctrl(cslot, cval)
+                    self.cycles_stem[stem_i].engine_b.set_ctrl(cslot, cval)
+            elif k == ACMD_SET_CYCLES_STEM_PARAMS:
+                var stem_i = Int(cmd.slot)
+                for si in range(len(self.cycles_stem)):
+                    if stem_i >= 0 and si != stem_i:
+                        continue
+                    if isfinite(cmd.p0) and cmd.p0 >= Float32(0.0):
+                        self.cycles_stem[si].gain = min(Float32(4.0), cmd.p0)
+                    if isfinite(cmd.p1) and cmd.p1 > Float32(0.0):
+                        self.cycles_stem[si].engine_a.set_cps(Float64(cmd.p1))
+                        self.cycles_stem[si].engine_b.set_cps(Float64(cmd.p1))
+                    if isfinite(cmd.p2) and cmd.p2 > Float32(0.0):
+                        self.cycles_stem[si].engine_a.set_live_modulation(-1.0, cmd.p2)
+                        self.cycles_stem[si].engine_b.set_live_modulation(-1.0, cmd.p2)
             elif k == ACMD_STOP_ALL and cmd.p0 > Float32(1.0e-4) and isfinite(cmd.p0):
                 var rate = Float32(1.0) / max(Float32(1.0), cmd.p0 * self.sr_f)
                 for i in range(MAX_LOGICAL_EMITTERS):
@@ -3066,12 +3246,24 @@ struct AudioRtEngine(Movable):
         for po_i in range(len(self.post_order)):
             var b = self.post_order[po_i]
             if b == BUS_MASTER:
+                var rev_slew = self.reverb_slew_coeff
                 for z in range(AUX_REVERB_ZONES):
                     var z_off = z * MAX_QUANTUM_FRAMES
-                    var zg = self.aux_gains[z]
-                    if zg <= Float32(1.0e-5):
+                    var tgt_fb = self.reverb_target_fb[z]
+                    var tgt_dp = self.reverb_target_damp[z]
+                    var tgt_wt = self.reverb_target_wet[z]
+                    if self.aux_gains[z] <= Float32(1.0e-5) and tgt_wt <= Float32(1.0e-5):
+                        # Still smoothly track feedback/damp even when wet send is muted
+                        var blk_slew = min(Float32(1.0), rev_slew * Float32(n_frames))
+                        self.reverb_zones[z].feedback += (tgt_fb - self.reverb_zones[z].feedback) * blk_slew
+                        self.reverb_zones[z].damp += (tgt_dp - self.reverb_zones[z].damp) * blk_slew
                         continue
                     for f in range(n_frames):
+                        # Smooth per-sample Sabine RT60 / damp / wet slew (zero zipper noise)
+                        self.reverb_zones[z].feedback += (tgt_fb - self.reverb_zones[z].feedback) * rev_slew
+                        self.reverb_zones[z].damp += (tgt_dp - self.reverb_zones[z].damp) * rev_slew
+                        self.aux_gains[z] += (tgt_wt - self.aux_gains[z]) * rev_slew
+                        var zg = self.aux_gains[z]
                         var sl = self.aux_send_l[z_off + f]
                         var sr = self.aux_send_r[z_off + f]
                         var wet = self.reverb_zones[z].process_send(sl, sr)
@@ -3215,6 +3407,11 @@ struct AudioRtEngine(Movable):
                         self.buses[parent].buf_lr[i] += self.buses[b].buf_lr[i]
 
         var dc_r = Float32(0.9995)
+        var sub_sq = Float32(0.0)
+        var mid_sq = Float32(0.0)
+        var high_sq = Float32(0.0)
+        var master_sq = Float32(0.0)
+        var master_pk = Float32(0.0)
         for f in range(n_frames):
             var ml = self.buses[BUS_MASTER].buf_lr[f * 2]
             var mr = self.buses[BUS_MASTER].buf_lr[f * 2 + 1]
@@ -3245,6 +3442,77 @@ struct AudioRtEngine(Movable):
                 fr = 0.0
             out_lr[f * 2] = fl
             out_lr[f * 2 + 1] = fr
+
+            var mono = (fl + fr) * Float32(0.5)
+            var sub_s = self.telem_sub_svf.process(mono)
+            var rem = mono - sub_s
+            _ = self.telem_high_svf.process(rem)
+            var mid_s = self.telem_high_svf.lp
+            var high_s = self.telem_high_svf.hp
+            sub_sq += sub_s * sub_s
+            mid_sq += mid_s * mid_s
+            high_sq += high_s * high_s
+            master_sq += Float32(0.5) * (fl * fl + fr * fr)
+            var pk = max(abs(fl), abs(fr))
+            if pk > master_pk:
+                master_pk = pk
+
+        var q_sub = sqrt(max(Float32(0.0), sub_sq * inv_frames))
+        var q_mid = sqrt(max(Float32(0.0), mid_sq * inv_frames))
+        var q_high = sqrt(max(Float32(0.0), high_sq * inv_frames))
+        var q_rms = sqrt(max(Float32(0.0), master_sq * inv_frames))
+        # Fast attack / smooth release spectral & loudness telemetry envelopes
+        self.telem_sub_band_local = max(q_sub, self.telem_sub_band_local * Float32(0.75) + q_sub * Float32(0.25))
+        self.telem_mid_band_local = max(q_mid, self.telem_mid_band_local * Float32(0.75) + q_mid * Float32(0.25))
+        self.telem_high_band_local = max(q_high, self.telem_high_band_local * Float32(0.75) + q_high * Float32(0.25))
+        self.telem_rms_local = self.telem_rms_local * Float32(0.6) + q_rms * Float32(0.4)
+        self.telem_peak_local = max(master_pk, self.telem_peak_local * Float32(0.72))
+
+        self.telem_sample_clock += Int64(n_frames)
+        var found_stem = False
+        var max_kick = Float32(0.0)
+        var max_snare = Float32(0.0)
+        var max_hat = Float32(0.0)
+        var max_pulse = Float32(0.0)
+        for si in range(len(self.cycles_stem)):
+            if not self.cycles_stem[si].active:
+                continue
+            ref eng = self.cycles_stem[si].engine_a
+            if not found_stem:
+                found_stem = True
+                var cyc = eng.now().to_float()
+                if isfinite(cyc):
+                    var cyc_floor = floor(cyc)
+                    self.telem_bar_index_local = Int(cyc_floor)
+                    self.telem_cycle_phase_local = Float32(cyc - cyc_floor)
+                    var beat_f = cyc * 4.0
+                    self.telem_bpm_phase_local = Float32(beat_f - floor(beat_f))
+            max_kick = max(max_kick, eng.kick_env)
+            max_snare = max(max_snare, eng.snare_env)
+            max_hat = max(max_hat, eng.hat_env)
+            max_pulse = max(max_pulse, eng.beat_pulse)
+        if found_stem:
+            self.telem_kick_env_local = max_kick
+            self.telem_snare_env_local = max_snare
+            self.telem_hat_env_local = max_hat
+            self.telem_beat_pulse_local = max_pulse
+        else:
+            # Fallback 120 BPM master clock (0.5 cycles/sec, 2 beats/sec)
+            var t_sec = Float64(self.telem_sample_clock) / Float64(self.sample_rate)
+            var cyc = t_sec * 0.5
+            var beat_f = cyc * 4.0
+            self.telem_bar_index_local = Int(floor(cyc))
+            self.telem_cycle_phase_local = Float32(cyc - floor(cyc))
+            self.telem_bpm_phase_local = Float32(beat_f - floor(beat_f))
+            var beat_i = Int(floor(beat_f))
+            if beat_i != self.telem_fallback_beat_idx:
+                self.telem_fallback_beat_idx = beat_i
+                self.telem_beat_pulse_local = Float32(1.0)
+            else:
+                self.telem_beat_pulse_local *= exp(-Float32(n_frames) / self.sr_f * Float32(8.0))
+            self.telem_kick_env_local = max(self.telem_sub_band_local, self.telem_kick_env_local * Float32(0.82))
+            self.telem_snare_env_local = max(self.telem_mid_band_local, self.telem_snare_env_local * Float32(0.80))
+            self.telem_hat_env_local = max(self.telem_high_band_local, self.telem_hat_env_local * Float32(0.75))
 
         self._release_dead_streams()
         self.quantums_rendered_local += 1
@@ -3757,6 +4025,117 @@ struct AudioServer(Resource, Movable):
             & 0xFFFFFFFF
         )
         return bitcast[DType.float32](bits)
+
+    @always_inline
+    def _read_telem_f32(self, byte_off: Int, fallback: Float32 = 0.0) -> Float32:
+        if self.rt_core_addr == 0:
+            return fallback
+        var bits = UInt32(
+            self._rt_core()[]._telem_ptr(byte_off)[unsafe_offset=0].load()
+            & 0xFFFFFFFF
+        )
+        return bitcast[DType.float32](bits)
+
+    def reactive_telemetry(self) -> AudioReactiveTelemetry:
+        """Reads a lock-free beat-sync, spectral band, drum envelope & LUFS telemetry snapshot."""
+        var out = AudioReactiveTelemetry()
+        if self.rt_core_addr == 0:
+            return out
+        out.bpm_phase = self._read_telem_f32(_TELEM_BPM_PHASE, 0.0)
+        out.cycle_phase = self._read_telem_f32(_TELEM_CYCLE_PHASE, 0.0)
+        out.beat_pulse = self._read_telem_f32(_TELEM_BEAT_PULSE, 0.0)
+        out.bar_index = Int(
+            self._rt_core()[]._telem_ptr(_TELEM_BAR_INDEX)[unsafe_offset=0].load()
+        )
+        out.kick_env = self._read_telem_f32(_TELEM_KICK_ENV, 0.0)
+        out.snare_env = self._read_telem_f32(_TELEM_SNARE_ENV, 0.0)
+        out.hat_env = self._read_telem_f32(_TELEM_HAT_ENV, 0.0)
+        out.sub_band = self._read_telem_f32(_TELEM_SUB_BAND, 0.0)
+        out.mid_band = self._read_telem_f32(_TELEM_MID_BAND, 0.0)
+        out.high_band = self._read_telem_f32(_TELEM_HIGH_BAND, 0.0)
+        out.rms_level = self._read_telem_f32(_TELEM_RMS_LEVEL, 0.0)
+        out.peak_level = self._read_telem_f32(_TELEM_PEAK_LEVEL, 0.0)
+        out.momentary_lufs = self.momentary_lufs()
+        out.integrated_lufs = self.integrated_lufs()
+        out.active_rt60_sec = self._read_telem_f32(_TELEM_ACTIVE_RT60, 0.18)
+        return out
+
+    def set_room_probe(
+        self,
+        zone: Int,
+        feedback: Float32,
+        damp: Float32,
+        wet_gain: Float32,
+        rt60_sec: Float32 = 0.0,
+    ) -> Bool:
+        """Queues a smooth, zero-zipper Sabine RT60 room-probe update (`ACMD_SET_ROOM_PROBE`)
+        to `StereoReverbFDN` aux zone `zone`."""
+        if self.rt_core_addr == 0:
+            return False
+        var cmd = AudioCmd()
+        cmd.kind = ACMD_SET_ROOM_PROBE
+        cmd.slot = Int32(max(0, min(AUX_REVERB_ZONES - 1, zone)))
+        cmd.p0 = feedback
+        cmd.p1 = damp
+        cmd.p2 = wet_gain
+        cmd.p3 = rt60_sec
+        return self._rt_core()[].cmd_ring.push(cmd)
+
+    def apply_room_probe_result(
+        self, probe: RoomProbeResult, zone: Int = 3, damp: Float32 = -1.0
+    ) -> Bool:
+        """Applies a `probe_room_sabine_rt60` `RoomProbeResult` smoothly to a reverb aux zone."""
+        var target_damp = damp
+        if not isfinite(target_damp) or target_damp < Float32(0.0):
+            # Larger, more reflective enclosures have less HF damping (brighter tails)
+            var enc = max(Float32(0.0), min(Float32(1.0), probe.enclosure_factor))
+            target_damp = max(Float32(0.14), min(Float32(0.72), Float32(0.58) - enc * Float32(0.32)))
+        return self.set_room_probe(
+            zone,
+            probe.fdn_feedback,
+            target_damp,
+            probe.wet_send,
+            probe.sabine_rt60_sec,
+        )
+
+    def reverb_zone_params(self, zone: Int) -> Tuple[Float32, Float32, Float32]:
+        """Snapshot of live smoothed `(feedback, damp, wet_gain)` for aux zone `zone`."""
+        if self.rt_core_addr == 0:
+            return (Float32(0.0), Float32(0.0), Float32(0.0))
+        var z = max(0, min(AUX_REVERB_ZONES - 1, zone))
+        ref core = self._rt_core()[]
+        return (core.reverb_zones[z].feedback, core.reverb_zones[z].damp, core.aux_gains[z])
+
+    def set_cycles_ctrl(self, stem_idx: Int, ctrl_slot: Int, value: Float32) -> Bool:
+        """Updates a lock-free reactive control float (`ctrl_slot` in `0..15`) on a `CyclesStemNode`
+        (`stem_idx < 0` broadcasts to all stems)."""
+        if self.rt_core_addr == 0 or ctrl_slot < 0 or ctrl_slot >= 16:
+            return False
+        var cmd = AudioCmd()
+        cmd.kind = ACMD_SET_CYCLES_CTRL
+        cmd.slot = Int32(stem_idx)
+        cmd.flags = UInt32(ctrl_slot)
+        cmd.p0 = value
+        return self._rt_core()[].cmd_ring.push(cmd)
+
+    def set_cycles_stem_params(
+        self,
+        stem_idx: Int,
+        gain: Float32 = -1.0,
+        cps: Float32 = -1.0,
+        cutoff_scale: Float32 = -1.0,
+    ) -> Bool:
+        """Updates live stem `gain`, tempo `cps`, and filter `cutoff_scale` without re-parsing
+        (negative values leave a parameter unchanged; `stem_idx < 0` broadcasts to all stems)."""
+        if self.rt_core_addr == 0:
+            return False
+        var cmd = AudioCmd()
+        cmd.kind = ACMD_SET_CYCLES_STEM_PARAMS
+        cmd.slot = Int32(stem_idx)
+        cmd.p0 = gain
+        cmd.p1 = cps
+        cmd.p2 = cutoff_scale
+        return self._rt_core()[].cmd_ring.push(cmd)
 
     # ---- Race-Free Asset Registration (`CMD_INSTALL_CLIP`) ----
 
