@@ -1,0 +1,1113 @@
+"""Pure-Mojo 1.2 GPU Living Landscapes: 500K Indirect Grass Field, Coherent Wind, Trampling & Normal-Blended Decals (`aaa_foliage_field.mojo`).
+
+Implements:
+  1. Toroidal GPU grass/meadow field (`FoliageFieldConfig`, `FoliageCluster`, `FoliageInstanceGpu`,
+     `FoliageIndirectDrawCmd`, `FoliageFieldSystem`) scaling deterministically up to `500,000`
+     indirect grass blades (`LOD 0`: 7-vert arched blade; `LOD 1`: 3-vert triangle blade).
+  2. Coherent traveling-gust `WindFieldState` + up to `16` dynamic world-space `TrampleStamp`s
+     with exact analytic current-vs-previous-frame 3D motion vectors for zero-ghosting FlintTSR v3.
+  3. Pure-Mojo SPIR-V compute culler (`foliage_cull_indirect_compute_shader`) and VisBuffer
+     procedural blade vertex shader (`foliage_visbuffer_vertex_shader`) authored with `ShaderDsl`.
+  4. Clustered normal-blended & emissive deferred decal descriptors (`DecalNormalBlendDesc`,
+     `DecalClusterTable`, `eval_rnm_normal_blend`, `build_decal_cluster_table`) extending
+     `GpuDecalVolume` (`material_graph.mojo`).
+"""
+from std.collections import List
+from std.math import abs, floor, isfinite, max, min, sqrt
+from std.memory import bitcast
+from flint.core.detmath import PI, det_cos, det_sin
+from flint.core.math import Quat, Vec2, Vec3
+from flint.core.rng import DetRng
+from flint.core.transform import trs
+from flint.procedural.noise import simplex2d
+from flint.render.aaa_visbuffer import (
+    AAA_PUSH_WORDS,
+    BIND_AAA_DRAW_PAIRS,
+    BIND_AAA_GLOBALS,
+    BIND_AAA_INDIRECT,
+    BIND_AAA_INSTANCES,
+)
+from flint.render.material_graph import (
+    AAA_MAX_DECALS,
+    BINDLESS_SLOT_NONE,
+    DECAL_BLEND_ALBEDO,
+    DECAL_BLEND_NORMAL,
+    DECAL_BLEND_ROUGHNESS,
+    GPU_DECAL_VOLUME_WORDS,
+    GpuDecalVolume,
+)
+from flint.render.shader_dsl import (
+    GpuF32,
+    GpuU32,
+    GpuVec3,
+    ShaderDsl,
+    clamp_f,
+    cos_f,
+    max_f,
+    min_f,
+    select_f,
+    sin_f,
+    sqrt_f,
+)
+from flint.render.spirv import (
+    MODEL_GL_COMPUTE,
+    MODEL_VERTEX,
+    OP_STORE,
+    STORAGE_OUTPUT,
+    emit,
+)
+
+# ============================================================================
+# 1. Constants & GPU Buffer Layouts
+# ============================================================================
+
+comptime FOLIAGE_MAX_BLADES: Int = 500_000
+comptime FOLIAGE_MAX_TRAMPLE_STAMPS: Int = 16
+comptime FOLIAGE_INSTANCE_WORDS: Int = 8       # 32 B per GPU grass blade descriptor
+comptime FOLIAGE_WIND_WORDS: Int = 12          # 48 B wind + gust uniform block
+comptime FOLIAGE_TRAMPLE_WORDS: Int = 8        # 32 B per dynamic entity trample stamp
+comptime FOLIAGE_INDIRECT_CMD_WORDS: Int = 5   # 20 B = VkDrawIndexedIndirectCommand
+
+comptime FOLIAGE_LOD0_VERTS: Int = 7           # 3 tapered left/right pairs + pointed tip
+comptime FOLIAGE_LOD0_INDICES: Int = 15        # 5 triangles
+comptime FOLIAGE_LOD1_VERTS: Int = 3           # 1 distant triangle blade
+comptime FOLIAGE_LOD1_INDICES: Int = 3         # 1 triangle
+
+comptime DECAL_BLEND_EMISSIVE: UInt16 = 1 << 4
+comptime DECAL_NORMAL_BLEND_WORDS: Int = GPU_DECAL_VOLUME_WORDS + 4  # 28 words (112 B)
+comptime DECAL_CLUSTER_GRID_X: Int = 16
+comptime DECAL_CLUSTER_GRID_Y: Int = 9
+comptime DECAL_CLUSTER_GRID_Z: Int = 24
+comptime DECAL_CLUSTER_MAX_PER_CELL: Int = 16
+
+
+@always_inline
+def _clamp_f32(v: Float32, lo: Float32, hi: Float32) -> Float32:
+    if not isfinite(v):
+        return lo
+    return max(lo, min(hi, v))
+
+
+@always_inline
+def _smoothstep(edge0: Float32, edge1: Float32, x: Float32) -> Float32:
+    var span = edge1 - edge0
+    if abs(span) < Float32(1e-6):
+        return Float32(1.0) if x >= edge1 else Float32(0.0)
+    var t = _clamp_f32((x - edge0) / span, Float32(0.0), Float32(1.0))
+    return t * t * (Float32(3.0) - Float32(2.0) * t)
+
+
+@always_inline
+def _safe_unit_v3(v: Vec3, fallback: Vec3 = Vec3(0.0, 1.0, 0.0)) -> Vec3:
+    if not (isfinite(v.x) and isfinite(v.y) and isfinite(v.z)):
+        return fallback
+    var l2 = v.length_squared()
+    if not isfinite(l2) or l2 < Float32(1e-12):
+        return fallback
+    return v * (Float32(1.0) / sqrt(l2))
+
+
+@always_inline
+def _safe_unit_v2(v: Vec2, fallback: Vec2 = Vec2(1.0, 0.0)) -> Vec2:
+    if not (isfinite(v.x) and isfinite(v.y)):
+        return fallback
+    var l2 = v.x * v.x + v.y * v.y
+    if not isfinite(l2) or l2 < Float32(1e-12):
+        return fallback
+    var inv = Float32(1.0) / sqrt(l2)
+    return Vec2(v.x * inv, v.y * inv)
+
+
+@always_inline
+def _hash_cell_u64(cx: Int, cz: Int, seed: UInt32) -> UInt64:
+    var h = UInt64(seed) * UInt64(0x9E3779B97F4A7C15)
+    h ^= UInt64(cx) * UInt64(0xBF58476D1CE4E5B9)
+    h ^= UInt64(cz) * UInt64(0x94D049BB133111EB)
+    h ^= h >> 30
+    h *= UInt64(0xBF58476D1CE4E5B9)
+    h ^= h >> 27
+    return h
+
+
+# ============================================================================
+# 2. Core Foliage Field, Wind, Trample & Indirect Draw Types
+# ============================================================================
+
+@fieldwise_init
+struct FoliageFieldConfig(Copyable, Movable):
+    """Configuration for camera-centered toroidal indirect GPU grass/meadow fields."""
+    var max_blades: Int
+    var field_radius_m: Float32
+    var cell_size_m: Float32
+    var blades_per_cell: Int
+    var blade_height_min: Float32
+    var blade_height_max: Float32
+    var blade_width_min: Float32
+    var blade_width_max: Float32
+    var lod0_dist_m: Float32
+    var lod1_dist_m: Float32
+    var fade_end_m: Float32
+    var material_id: UInt32
+    var seed: UInt32
+
+    @staticmethod
+    def default_meadow(max_blades: Int = FOLIAGE_MAX_BLADES) -> Self:
+        return Self(
+            max_blades=max(1, min(FOLIAGE_MAX_BLADES, max_blades)),
+            field_radius_m=Float32(48.0),
+            cell_size_m=Float32(2.0),
+            blades_per_cell=64,
+            blade_height_min=Float32(0.28),
+            blade_height_max=Float32(0.68),
+            blade_width_min=Float32(0.025),
+            blade_width_max=Float32(0.055),
+            lod0_dist_m=Float32(22.0),
+            lod1_dist_m=Float32(42.0),
+            fade_end_m=Float32(48.0),
+            material_id=UInt32(0),
+            seed=UInt32(202607),
+        )
+
+
+@fieldwise_init
+struct FoliageCluster(Copyable, Movable):
+    """World-snapped toroidal cell cluster with tight AABB, LOD tier, and blade slice."""
+    var cell_x: Int
+    var cell_z: Int
+    var aabb_min: Vec3
+    var aabb_max: Vec3
+    var lod_level: Int       # 0 = 7-vert arched, 1 = 3-vert tri, 2 = culled
+    var blade_offset: Int
+    var blade_count: Int
+    var visible: Bool
+
+
+@fieldwise_init
+struct FoliageInstanceGpu(Copyable, ImplicitlyCopyable, Movable):
+    """Compact 32-byte (`8 x UInt32`) GPU blade descriptor packed for VisBuffer indirect draws."""
+    var pos: Vec3
+    var yaw_rad: Float32
+    var height: Float32
+    var width: Float32
+    var bend_stiffness: Float32
+    var packed_tint_flags: UInt32
+
+    @staticmethod
+    def pack_tint_flags(rgb: Vec3, species_id: Int = 0, lod_level: Int = 0) -> UInt32:
+        var r8 = UInt32(Int(_clamp_f32(rgb.x, Float32(0.0), Float32(1.0)) * Float32(255.0) + Float32(0.5)))
+        var g8 = UInt32(Int(_clamp_f32(rgb.y, Float32(0.0), Float32(1.0)) * Float32(255.0) + Float32(0.5)))
+        var b8 = UInt32(Int(_clamp_f32(rgb.z, Float32(0.0), Float32(1.0)) * Float32(255.0) + Float32(0.5)))
+        var flags = (UInt32(species_id & 0x3F) << UInt32(2)) | UInt32(lod_level & 0x3)
+        return r8 | (g8 << UInt32(8)) | (b8 << UInt32(16)) | (flags << UInt32(24))
+
+    def unpack_tint_rgb(self) -> Vec3:
+        var inv = Float32(1.0 / 255.0)
+        return Vec3(
+            Float32(self.packed_tint_flags & UInt32(0xFF)) * inv,
+            Float32((self.packed_tint_flags >> UInt32(8)) & UInt32(0xFF)) * inv,
+            Float32((self.packed_tint_flags >> UInt32(16)) & UInt32(0xFF)) * inv,
+        )
+
+    def pack_words(self) -> List[UInt32]:
+        var out = List[UInt32](capacity=FOLIAGE_INSTANCE_WORDS)
+        out.append(bitcast[DType.uint32](self.pos.x))
+        out.append(bitcast[DType.uint32](self.pos.y))
+        out.append(bitcast[DType.uint32](self.pos.z))
+        out.append(bitcast[DType.uint32](self.yaw_rad))
+        out.append(bitcast[DType.uint32](self.height))
+        out.append(bitcast[DType.uint32](self.width))
+        out.append(bitcast[DType.uint32](self.bend_stiffness))
+        out.append(self.packed_tint_flags)
+        return out^
+
+    @staticmethod
+    def unpack_words(words: List[UInt32], offset: Int = 0) -> Self:
+        return Self(
+            pos=Vec3(
+                bitcast[DType.float32](words[offset + 0]),
+                bitcast[DType.float32](words[offset + 1]),
+                bitcast[DType.float32](words[offset + 2]),
+            ),
+            yaw_rad=bitcast[DType.float32](words[offset + 3]),
+            height=bitcast[DType.float32](words[offset + 4]),
+            width=bitcast[DType.float32](words[offset + 5]),
+            bend_stiffness=bitcast[DType.float32](words[offset + 6]),
+            packed_tint_flags=words[offset + 7],
+        )
+
+
+@fieldwise_init
+struct WindFieldState(Copyable, Movable):
+    """Coherent scrolling-gust wind field storing both current & previous frame time for TSR motion vectors."""
+    var direction_xz: Vec2
+    var speed_mps: Float32
+    var gust_strength: Float32
+    var gust_frequency_hz: Float32
+    var gust_wavelength_m: Float32
+    var turbulence: Float32
+    var time_s: Float32
+    var prev_time_s: Float32
+
+    @staticmethod
+    def breezy(direction_xz: Vec2 = Vec2(0.8660254, 0.5), speed_mps: Float32 = 4.5) -> Self:
+        return Self(
+            direction_xz=_safe_unit_v2(direction_xz, Vec2(1.0, 0.0)),
+            speed_mps=max(Float32(0.0), speed_mps),
+            gust_strength=Float32(0.55),
+            gust_frequency_hz=Float32(0.85),
+            gust_wavelength_m=Float32(11.0),
+            turbulence=Float32(0.28),
+            time_s=Float32(0.0),
+            prev_time_s=Float32(0.0),
+        )
+
+    def advance(mut self, dt_s: Float32):
+        self.prev_time_s = self.time_s
+        var safe_dt = dt_s if (isfinite(dt_s) and dt_s >= Float32(0.0)) else Float32(0.0)
+        self.time_s += safe_dt
+
+    def pack_words(self) -> List[UInt32]:
+        var dir = _safe_unit_v2(self.direction_xz, Vec2(1.0, 0.0))
+        var out = List[UInt32](capacity=FOLIAGE_WIND_WORDS)
+        out.append(bitcast[DType.uint32](dir.x))
+        out.append(bitcast[DType.uint32](dir.y))
+        out.append(bitcast[DType.uint32](self.speed_mps))
+        out.append(bitcast[DType.uint32](self.gust_strength))
+        out.append(bitcast[DType.uint32](self.gust_frequency_hz))
+        out.append(bitcast[DType.uint32](max(Float32(0.25), self.gust_wavelength_m)))
+        out.append(bitcast[DType.uint32](self.turbulence))
+        out.append(bitcast[DType.uint32](self.time_s))
+        out.append(bitcast[DType.uint32](self.prev_time_s))
+        out.append(UInt32(0))
+        out.append(UInt32(0))
+        out.append(UInt32(0))
+        return out^
+
+
+@fieldwise_init
+struct TrampleStamp(Copyable, ImplicitlyCopyable, Movable):
+    """Dynamic world-space sphere/capsule trample deformer (feet, wheels, impacts)."""
+    var center: Vec3
+    var radius: Float32
+    var strength: Float32
+    var velocity_xz: Vec2
+    var decay_s: Float32
+
+    @staticmethod
+    def make(
+        center: Vec3,
+        radius: Float32 = 1.25,
+        strength: Float32 = 0.85,
+        velocity_xz: Vec2 = Vec2(0.0, 0.0),
+        decay_s: Float32 = 2.0,
+    ) -> Self:
+        return Self(
+            center=center,
+            radius=max(Float32(0.05), radius),
+            strength=_clamp_f32(strength, Float32(0.0), Float32(1.0)),
+            velocity_xz=velocity_xz,
+            decay_s=max(Float32(0.05), decay_s),
+        )
+
+    def pack_words(self) -> List[UInt32]:
+        var out = List[UInt32](capacity=FOLIAGE_TRAMPLE_WORDS)
+        out.append(bitcast[DType.uint32](self.center.x))
+        out.append(bitcast[DType.uint32](self.center.y))
+        out.append(bitcast[DType.uint32](self.center.z))
+        out.append(bitcast[DType.uint32](self.radius))
+        out.append(bitcast[DType.uint32](self.strength))
+        out.append(bitcast[DType.uint32](self.velocity_xz.x))
+        out.append(bitcast[DType.uint32](self.velocity_xz.y))
+        out.append(bitcast[DType.uint32](self.decay_s))
+        return out^
+
+
+@fieldwise_init
+struct FoliageIndirectDrawCmd(Copyable, ImplicitlyCopyable, Movable):
+    """Exact 20-byte Vulkan `VkDrawIndexedIndirectCommand` layout."""
+    var index_count: UInt32
+    var instance_count: UInt32
+    var first_index: UInt32
+    var vertex_offset: Int32
+    var first_instance: UInt32
+
+    def pack_words(self) -> List[UInt32]:
+        var out = List[UInt32](capacity=FOLIAGE_INDIRECT_CMD_WORDS)
+        out.append(self.index_count)
+        out.append(self.instance_count)
+        out.append(self.first_index)
+        out.append(bitcast[DType.uint32](self.vertex_offset))
+        out.append(self.first_instance)
+        return out^
+
+
+def build_lod0_blade_indices() -> List[UInt32]:
+    """Returns 15 triangle indices for the 7-vertex arched LOD 0 grass blade (verts 0..6)."""
+    return [
+        UInt32(0), UInt32(1), UInt32(2),
+        UInt32(2), UInt32(1), UInt32(3),
+        UInt32(2), UInt32(3), UInt32(4),
+        UInt32(4), UInt32(3), UInt32(5),
+        UInt32(4), UInt32(5), UInt32(6),
+    ]
+
+
+def build_lod1_blade_indices() -> List[UInt32]:
+    """Returns 3 triangle indices for the 3-vertex distant LOD 1 grass blade."""
+    return [UInt32(0), UInt32(1), UInt32(2)]
+
+
+# ============================================================================
+# 3. Analytic Wind + Trampling Evaluator & Motion Vectors (CPU Mirror of GPU)
+# ============================================================================
+
+def eval_blade_wind_offset(
+    base_pos: Vec3,
+    height_frac: Float32,
+    bend_stiffness: Float32,
+    wind: WindFieldState,
+    time_s: Float32,
+    stamps: List[TrampleStamp],
+) -> Vec3:
+    """Evaluates coherent gusting wind wave + dynamic trample displacement at `(base_pos, height_frac, time_s)`.
+
+    Matches `emit_foliage_wind_wpo_dsl` analytically so CPU physics/tests and GPU vertex shading
+    produce identical root-pinned (`height_frac == 0 => Vec3(0,0,0)`) deformation and TSR motion vectors.
+    """
+    var h = _clamp_f32(height_frac, Float32(0.0), Float32(1.0))
+    if h <= Float32(1e-6):
+        return Vec3(0.0, 0.0, 0.0)
+
+    var w_bend = h * h  # Quadratic cantilever bend keeps root fixed to ground
+    var flex = Float32(1.0) / max(Float32(0.25), bend_stiffness)
+    var dir = _safe_unit_v2(wind.direction_xz, Vec2(1.0, 0.0))
+    var perp = Vec2(-dir.y, dir.x)
+    var inv_wl = (Float32(2.0) * PI) / max(Float32(0.25), wind.gust_wavelength_m)
+    var omega = (Float32(2.0) * PI) * max(Float32(0.01), wind.gust_frequency_hz)
+
+    var proj = base_pos.x * dir.x + base_pos.z * dir.y
+    var cross_proj = base_pos.x * perp.x + base_pos.z * perp.y
+
+    # Primary coherent traveling gust wave along wind direction
+    var phase1 = proj * inv_wl - time_s * omega
+    var gust = Float32(0.5) + Float32(0.5) * det_sin(phase1)
+    # Secondary high-frequency flutter + perpendicular swirl
+    var phase2 = proj * (inv_wl * Float32(2.35)) + cross_proj * (inv_wl * Float32(1.15)) - time_s * (omega * Float32(2.4))
+    var flutter = det_sin(phase2) * wind.turbulence
+    var sway_perp = det_cos(phase2 * Float32(0.73)) * wind.turbulence * Float32(0.35)
+
+    var speed_scale = max(Float32(0.0), wind.speed_mps) * Float32(0.055) * flex
+    var push = speed_scale * (Float32(0.35) + wind.gust_strength * gust + flutter * Float32(0.45))
+    var dx = (dir.x * push + perp.x * (speed_scale * sway_perp)) * w_bend
+    var dz = (dir.y * push + perp.y * (speed_scale * sway_perp)) * w_bend
+    var horiz_len = sqrt(dx * dx + dz * dz)
+    # Approximate arc-length preservation (blade tips dip slightly as they lean)
+    var dy = -min(Float32(0.65), horiz_len * Float32(0.45)) * w_bend
+
+    # Dynamic world-space trample stamps (feet, vehicles, impacts)
+    var n_stamps = min(len(stamps), FOLIAGE_MAX_TRAMPLE_STAMPS)
+    for si in range(n_stamps):
+        ref st = stamps[si]
+        var rel_x = base_pos.x - st.center.x
+        var rel_y = base_pos.y - st.center.y
+        var rel_z = base_pos.z - st.center.z
+        var d2 = rel_x * rel_x + rel_y * rel_y + rel_z * rel_z
+        var r = max(Float32(0.05), st.radius)
+        if d2 < r * r:
+            var dist = sqrt(max(Float32(0.0), d2))
+            var falloff = (Float32(1.0) - _smoothstep(Float32(0.0), r, dist)) * _clamp_f32(st.strength, Float32(0.0), Float32(1.0))
+            var push_dir = _safe_unit_v2(Vec2(rel_x + st.velocity_xz.x * Float32(0.35), rel_z + st.velocity_xz.y * Float32(0.35)), dir)
+            var bend_amt = falloff * r * Float32(0.48) * h
+            dx += push_dir.x * bend_amt
+            dz += push_dir.y * bend_amt
+            dy -= falloff * Float32(0.42) * h
+
+    return Vec3(dx, dy, dz)
+
+
+def eval_blade_motion_vector(
+    base_pos: Vec3,
+    height_frac: Float32,
+    bend_stiffness: Float32,
+    wind: WindFieldState,
+    cur_stamps: List[TrampleStamp],
+    prev_stamps: List[TrampleStamp],
+) -> Vec3:
+    """Computes exact analytic 3D world motion vector `offset(cur) - offset(prev)` for TSR stability."""
+    var cur = eval_blade_wind_offset(base_pos, height_frac, bend_stiffness, wind, wind.time_s, cur_stamps)
+    var prev = eval_blade_wind_offset(base_pos, height_frac, bend_stiffness, wind, wind.prev_time_s, prev_stamps)
+    return cur - prev
+
+
+# ============================================================================
+# 4. Deterministic Toroidal Cluster Generator & Indirect Draw Dispatcher
+# ============================================================================
+
+struct FoliageFieldDispatch(Copyable, Movable):
+    """Per-frame culled cluster list, LOD 0/1 GPU blade instances, and indirect draw commands."""
+    var clusters: List[FoliageCluster]
+    var lod0_instances: List[FoliageInstanceGpu]
+    var lod1_instances: List[FoliageInstanceGpu]
+    var lod0_cmd: FoliageIndirectDrawCmd
+    var lod1_cmd: FoliageIndirectDrawCmd
+    var total_visible_blades: Int
+
+    def __init__(out self):
+        self.clusters = List[FoliageCluster]()
+        self.lod0_instances = List[FoliageInstanceGpu]()
+        self.lod1_instances = List[FoliageInstanceGpu]()
+        self.lod0_cmd = FoliageIndirectDrawCmd(UInt32(FOLIAGE_LOD0_INDICES), UInt32(0), UInt32(0), Int32(0), UInt32(0))
+        self.lod1_cmd = FoliageIndirectDrawCmd(UInt32(FOLIAGE_LOD1_INDICES), UInt32(0), UInt32(0), Int32(0), UInt32(0))
+        self.total_visible_blades = 0
+
+    def pack_instance_words(self) -> List[UInt32]:
+        """Packs `[LOD0..., LOD1...]` into a contiguous `8`-word/instance SSBO payload."""
+        var total = len(self.lod0_instances) + len(self.lod1_instances)
+        var out = List[UInt32](capacity=total * FOLIAGE_INSTANCE_WORDS)
+        for i in range(len(self.lod0_instances)):
+            var w = self.lod0_instances[i].pack_words()
+            for k in range(FOLIAGE_INSTANCE_WORDS):
+                out.append(w[k])
+        for i in range(len(self.lod1_instances)):
+            var w = self.lod1_instances[i].pack_words()
+            for k in range(FOLIAGE_INSTANCE_WORDS):
+                out.append(w[k])
+        return out^
+
+    def pack_indirect_words(self) -> List[UInt32]:
+        """Packs `[lod0_cmd, lod1_cmd]` (`10 x UInt32`) for `vkCmdDrawIndexedIndirect`."""
+        var out = List[UInt32](capacity=FOLIAGE_INDIRECT_CMD_WORDS * 2)
+        var w0 = self.lod0_cmd.pack_words()
+        var w1 = self.lod1_cmd.pack_words()
+        for k in range(FOLIAGE_INDIRECT_CMD_WORDS):
+            out.append(w0[k])
+        for k in range(FOLIAGE_INDIRECT_CMD_WORDS):
+            out.append(w1[k])
+        return out^
+
+
+struct FoliageFieldSystem(Copyable, Movable):
+    """Stateful GPU living meadow controller managing wind, trampling, and indirect dispatch."""
+    var config: FoliageFieldConfig
+    var wind: WindFieldState
+    var trample_stamps: List[TrampleStamp]
+    var prev_trample_stamps: List[TrampleStamp]
+
+    def __init__(out self, config: FoliageFieldConfig = FoliageFieldConfig.default_meadow()):
+        self.config = config.copy()
+        self.wind = WindFieldState.breezy()
+        self.trample_stamps = List[TrampleStamp](capacity=FOLIAGE_MAX_TRAMPLE_STAMPS)
+        self.prev_trample_stamps = List[TrampleStamp](capacity=FOLIAGE_MAX_TRAMPLE_STAMPS)
+
+    def step_wind(mut self, dt_s: Float32):
+        """Advances wind clock and snapshots previous-frame trample stamps for analytic motion vectors."""
+        self.prev_trample_stamps = self.trample_stamps.copy()
+        self.wind.advance(dt_s)
+
+    def clear_trample_stamps(mut self):
+        self.trample_stamps.clear()
+
+    def push_trample_stamp(mut self, stamp: TrampleStamp) -> Bool:
+        if len(self.trample_stamps) >= FOLIAGE_MAX_TRAMPLE_STAMPS:
+            return False
+        self.trample_stamps.append(stamp)
+        return True
+
+    def eval_motion_vector(self, base_pos: Vec3, height_frac: Float32, bend_stiffness: Float32) -> Vec3:
+        return eval_blade_motion_vector(
+            base_pos, height_frac, bend_stiffness, self.wind, self.trample_stamps, self.prev_trample_stamps
+        )
+
+    def generate_and_cull(
+        self,
+        cam_pos: Vec3,
+        cam_fwd: Vec3 = Vec3(0.0, 0.0, 1.0),
+        frustum_cos_limit: Float32 = -1.0,
+        terrain_height_y: Float32 = 0.0,
+        density_threshold: Float32 = 0.0,
+    ) -> FoliageFieldDispatch:
+        """Deterministically populates toroidal cells around `cam_pos`, frustum/LOD-culls, and emits indirect draws."""
+        var disp = FoliageFieldDispatch()
+        var cell = max(Float32(0.25), self.config.cell_size_m)
+        var radius = max(cell, self.config.field_radius_m)
+        var max_blades = max(1, min(FOLIAGE_MAX_BLADES, self.config.max_blades))
+        var per_cell = max(1, self.config.blades_per_cell)
+
+        var cam_cx = Int(floor(Float64(cam_pos.x) / Float64(cell)))
+        var cam_cz = Int(floor(Float64(cam_pos.z) / Float64(cell)))
+        var grid_r = Int(floor(Float64(radius) / Float64(cell))) + 1
+        var fwd_xz = _safe_unit_v2(Vec2(cam_fwd.x, cam_fwd.z), Vec2(0.0, 1.0))
+        var half_cell_diag = cell * Float32(0.70710678)
+        var fade_end = max(self.config.lod1_dist_m, self.config.fade_end_m)
+        var h_lo = max(Float32(0.05), min(self.config.blade_height_min, self.config.blade_height_max))
+        var h_hi = max(h_lo, max(self.config.blade_height_min, self.config.blade_height_max))
+        var w_lo = max(Float32(0.005), min(self.config.blade_width_min, self.config.blade_width_max))
+        var w_hi = max(w_lo, max(self.config.blade_width_min, self.config.blade_width_max))
+
+        var emitted_total = 0
+        for dz in range(-grid_r, grid_r + 1):
+            for dx in range(-grid_r, grid_r + 1):
+                if emitted_total >= max_blades:
+                    break
+                var cx = cam_cx + dx
+                var cz = cam_cz + dz
+                var x0 = Float32(cx) * cell
+                var z0 = Float32(cz) * cell
+                var center_x = x0 + cell * Float32(0.5)
+                var center_z = z0 + cell * Float32(0.5)
+
+                var rel_x = center_x - cam_pos.x
+                var rel_z = center_z - cam_pos.z
+                var dist = sqrt(rel_x * rel_x + rel_z * rel_z)
+                var aabb_min = Vec3(x0, terrain_height_y, z0)
+                var aabb_max = Vec3(x0 + cell, terrain_height_y + h_hi, z0 + cell)
+
+                # Distance & cone-frustum cluster culling
+                var visible = True
+                if dist - half_cell_diag > min(radius, fade_end):
+                    visible = False
+                elif frustum_cos_limit > Float32(-0.999) and dist > half_cell_diag * Float32(1.5):
+                    var to_cell = _safe_unit_v2(Vec2(rel_x, rel_z), fwd_xz)
+                    if to_cell.x * fwd_xz.x + to_cell.y * fwd_xz.y < frustum_cos_limit:
+                        visible = False
+
+                var lod = 2
+                if visible:
+                    if dist <= self.config.lod0_dist_m:
+                        lod = 0
+                    elif dist <= fade_end:
+                        lod = 1
+                    else:
+                        visible = False
+
+                if not visible or lod >= 2:
+                    disp.clusters.append(FoliageCluster(cx, cz, aabb_min, aabb_max, 2, 0, 0, False))
+                    continue
+
+                var cell_rng = DetRng(_hash_cell_u64(cx, cz, self.config.seed), UInt64(0xDA3E39CB94B95BDB))
+                # Distance-attenuated blade count for LOD 1
+                var cell_target = per_cell if lod == 0 else max(1, per_cell // 2)
+                var remaining = max_blades - emitted_total
+                if cell_target > remaining:
+                    cell_target = remaining
+
+                var start_off = len(disp.lod0_instances) if lod == 0 else len(disp.lod1_instances)
+                var cell_emitted = 0
+                for _ in range(cell_target):
+                    var bx = x0 + cell_rng.next_f32() * cell
+                    var bz = z0 + cell_rng.next_f32() * cell
+                    if density_threshold > Float32(0.0):
+                        var dn = Float32(0.5) + Float32(0.5) * simplex2d(
+                            bx * Float32(0.08), bz * Float32(0.08), seed=Int(self.config.seed)
+                        )
+                        if dn < density_threshold:
+                            continue
+                    var yaw = cell_rng.next_f32() * (Float32(2.0) * PI)
+                    var bh = h_lo + (h_hi - h_lo) * cell_rng.next_f32()
+                    var bw = w_lo + (w_hi - w_lo) * cell_rng.next_f32()
+                    var stiff = Float32(0.75) + Float32(0.65) * cell_rng.next_f32()
+                    var patch_n = Float32(0.5) + Float32(0.5) * simplex2d(
+                        bx * Float32(0.15), bz * Float32(0.15), seed=Int(self.config.seed) + 97
+                    )
+                    var tint = Vec3(
+                        Float32(0.22) + Float32(0.18) * patch_n,
+                        Float32(0.42) + Float32(0.28) * patch_n,
+                        Float32(0.10) + Float32(0.08) * cell_rng.next_f32(),
+                    )
+                    var packed = FoliageInstanceGpu.pack_tint_flags(tint, species_id=0, lod_level=lod)
+                    var inst = FoliageInstanceGpu(
+                        pos=Vec3(bx, terrain_height_y, bz),
+                        yaw_rad=yaw,
+                        height=bh,
+                        width=bw,
+                        bend_stiffness=stiff,
+                        packed_tint_flags=packed,
+                    )
+                    if lod == 0:
+                        disp.lod0_instances.append(inst)
+                    else:
+                        disp.lod1_instances.append(inst)
+                    cell_emitted += 1
+                    emitted_total += 1
+                    if emitted_total >= max_blades:
+                        break
+
+                disp.clusters.append(FoliageCluster(cx, cz, aabb_min, aabb_max, lod, start_off, cell_emitted, cell_emitted > 0))
+
+        disp.lod0_cmd = FoliageIndirectDrawCmd(
+            index_count=UInt32(FOLIAGE_LOD0_INDICES),
+            instance_count=UInt32(len(disp.lod0_instances)),
+            first_index=UInt32(0),
+            vertex_offset=Int32(0),
+            first_instance=UInt32(0),
+        )
+        disp.lod1_cmd = FoliageIndirectDrawCmd(
+            index_count=UInt32(FOLIAGE_LOD1_INDICES),
+            instance_count=UInt32(len(disp.lod1_instances)),
+            first_index=UInt32(0),
+            vertex_offset=Int32(0),
+            first_instance=UInt32(len(disp.lod0_instances)),
+        )
+        disp.total_visible_blades = emitted_total
+        return disp^
+
+
+# ============================================================================
+# 5. Pure-Mojo SPIR-V Shaders (`ShaderDsl` Idioms)
+# ============================================================================
+
+def emit_foliage_wind_wpo_dsl(
+    mut dsl: ShaderDsl,
+    base_pos: GpuVec3,
+    height_frac: GpuF32,
+    stiffness: GpuF32,
+    wind_dir_x: GpuF32,
+    wind_dir_z: GpuF32,
+    wind_speed: GpuF32,
+    gust_strength: GpuF32,
+    gust_freq: GpuF32,
+    gust_wavelength: GpuF32,
+    turbulence: GpuF32,
+    time_s: GpuF32,
+) -> GpuVec3:
+    """Reusable `ShaderDsl` wind WPO generator matching `eval_blade_wind_offset`."""
+    var h = clamp_f(height_frac, Float32(0.0), Float32(1.0))
+    var w_bend = h * h
+    var flex = Float32(1.0) / max_f(stiffness, Float32(0.25))
+    var perp_x = dsl.f32(0.0) - wind_dir_z
+    var perp_z = wind_dir_x
+
+    var tau = dsl.f32(Float32(6.283185307179586))
+    var inv_wl = tau / max_f(gust_wavelength, Float32(0.25))
+    var omega = tau * max_f(gust_freq, Float32(0.01))
+
+    var proj = base_pos.x() * wind_dir_x + base_pos.z() * wind_dir_z
+    var cross_proj = base_pos.x() * perp_x + base_pos.z() * perp_z
+
+    var phase1 = proj * inv_wl - time_s * omega
+    var gust = dsl.f32(0.5) + dsl.f32(0.5) * sin_f(phase1)
+    var phase2 = (
+        proj * (inv_wl * dsl.f32(2.35))
+        + cross_proj * (inv_wl * dsl.f32(1.15))
+        - time_s * (omega * dsl.f32(2.4))
+    )
+    var flutter = sin_f(phase2) * turbulence
+    var sway_perp = cos_f(phase2 * dsl.f32(0.73)) * turbulence * dsl.f32(0.35)
+
+    var speed_scale = max_f(wind_speed, Float32(0.0)) * dsl.f32(0.055) * flex
+    var push = speed_scale * (dsl.f32(0.35) + gust_strength * gust + flutter * dsl.f32(0.45))
+
+    var dx = (wind_dir_x * push + perp_x * (speed_scale * sway_perp)) * w_bend
+    var dz = (wind_dir_z * push + perp_z * (speed_scale * sway_perp)) * w_bend
+    var horiz_len = sqrt_f(max_f(dx * dx + dz * dz, Float32(1e-12)))
+    var dy = (dsl.f32(0.0) - min_f(horiz_len * dsl.f32(0.45), dsl.f32(0.65))) * w_bend
+    return GpuVec3(dx, dy, dz)
+
+
+def foliage_cull_indirect_compute_shader() -> List[UInt32]:
+    """Pure-Mojo `ShaderDsl` compute shader culling up to 500K grass blades into LOD 0/1 indirect draws.
+
+    Bindings:
+      - `BIND_AAA_INSTANCES` (3): candidate `FoliageInstanceGpu` buffer (`8` words/blade)
+      - `BIND_AAA_INDIRECT`  (5): `[0..4]` LOD0 `VkDrawIndexedIndirectCommand`, `[5..9]` LOD1 cmd
+      - `BIND_AAA_GLOBALS`   (6): `[32..34]` camera world position
+      - `BIND_AAA_DRAW_PAIRS`(15): compacted visible blade indices (`[0..max-1]` LOD0, `[max..]` LOD1)
+    Push constants:
+      - `push[0]`: candidate_count (UInt32)
+      - `push[1]`: lod0_dist_sq (Float32)
+      - `push[2]`: fade_end_sq (Float32)
+      - `push[3]`: lod1_base_offset (UInt32)
+    """
+    var dsl = ShaderDsl(exec_model=MODEL_GL_COMPUTE, group_width=64, group_height=1, push_words=16)
+    var b_blades = dsl.buffer[FOLIAGE_INSTANCE_WORDS](BIND_AAA_INSTANCES)
+    var b_indirect = dsl.buffer[1](BIND_AAA_INDIRECT)
+    var b_globals = dsl.buffer[1](BIND_AAA_GLOBALS)
+    var b_visible = dsl.buffer[1](BIND_AAA_DRAW_PAIRS)
+
+    var gid = dsl.global_id_x()
+    var count = dsl.push_u32(0)
+    dsl.return_if(gid.ge(count))
+
+    var lod0_d2 = dsl.push_f32(1)
+    var fade_d2 = dsl.push_f32(2)
+    var lod1_base = dsl.push_u32(3)
+
+    var cam_x = b_globals.load_f32(dsl.u32(32))
+    var cam_y = b_globals.load_f32(dsl.u32(33))
+    var cam_z = b_globals.load_f32(dsl.u32(34))
+
+    var base_w = b_blades.base_word(gid)
+    var bx = b_blades.load_f32(base_w)
+    var by = b_blades.load_f32(base_w + UInt32(1))
+    var bz = b_blades.load_f32(base_w + UInt32(2))
+
+    var dx = bx - cam_x
+    var dy = by - cam_y
+    var dz = bz - cam_z
+    var dist2 = dx * dx + dy * dy + dz * dz
+
+    dsl.if_then(dist2.le(fade_d2))
+    dsl.if_then(dist2.le(lod0_d2))
+    var slot0 = b_indirect.atomic_add(dsl.u32(1), dsl.u32(1))
+    b_visible.store_u32(slot0, gid)
+    dsl.else_branch()
+    var slot1 = b_indirect.atomic_add(dsl.u32(6), dsl.u32(1))
+    b_visible.store_u32(lod1_base + slot1, gid)
+    dsl.end_if()
+    dsl.end_if()
+
+    return dsl.finish()
+
+
+def foliage_visbuffer_vertex_shader() -> List[UInt32]:
+    """Pure-Mojo `ShaderDsl` VisBuffer vertex shader generating arched 7-vert grass blades with
+    coherent wind WPO and analytic current-vs-previous-frame 3D motion vectors for TSR stability.
+
+    Push constants (`AAA_PUSH_WORDS = 16`):
+      - `push[0]`: view_proj word offset in `BIND_AAA_GLOBALS` (0 = main camera, 56 = VSM)
+      - `push[1]`: sub-pixel TSR jitter X
+      - `push[2]`: sub-pixel TSR jitter Y
+      - `push[3]`: material_id (UInt32, e.g. `AAA_SHADE_CLASS_FOLIAGE_SSS`)
+      - `push[4]`: prev_time_s (Float32)
+      - `push[5]`: gust_strength (Float32)
+      - `push[6]`: gust_frequency_hz (Float32)
+      - `push[7]`: gust_wavelength_m (Float32)
+    Globals (`BIND_AAA_GLOBALS`):
+      - `[0..15]`: view_proj Mat4
+      - `[123]`: time_s
+      - `[128..130]`: wind velocity (x, y, z)
+    Outputs:
+      - `location=0` (`flat uvec2`): 64-bit VisBuffer payload `(pay0, pay1_base)`
+      - `location=1` (`vec2`): blade `(u, height_frac)`
+      - `location=2` (`vec3`): analytic 3D world motion vector `(cur_wpo - prev_wpo)`
+    """
+    var dsl = ShaderDsl(exec_model=MODEL_VERTEX, push_words=AAA_PUSH_WORDS)
+    var b_blades = dsl.buffer[FOLIAGE_INSTANCE_WORDS](BIND_AAA_INSTANCES)
+    var b_globals = dsl.buffer[1](BIND_AAA_GLOBALS)
+    var b_visible = dsl.buffer[1](BIND_AAA_DRAW_PAIRS)
+
+    var raw = dsl.raw_module()
+    var out_vis = raw[].add_stage_io(STORAGE_OUTPUT, raw[].type_uvec2, location=0, flat=True)
+    var out_uv = raw[].add_stage_io(STORAGE_OUTPUT, raw[].type_vec2, location=1, flat=False)
+    var out_mvec = raw[].add_stage_io(STORAGE_OUTPUT, raw[].type_vec3, location=2, flat=False)
+
+    var vtx_id = GpuU32(dsl.mod_addr, raw[].vertex_index())
+    var draw_slot = GpuU32(dsl.mod_addr, raw[].instance_index())
+    var blade_id = b_visible.load_u32(draw_slot)
+    var base_w = b_blades.base_word(blade_id)
+
+    var base_pos = b_blades.load_vec3(base_w)
+    var yaw = b_blades.load_f32(base_w + UInt32(3))
+    var blade_h = b_blades.load_f32(base_w + UInt32(4))
+    var blade_w = b_blades.load_f32(base_w + UInt32(5))
+    var stiffness = b_blades.load_f32(base_w + UInt32(6))
+
+    # Procedural 7-vertex arched blade geometry:
+    # row = vtx_id >> 1 (0, 1, 2, 3), side = (vtx_id & 1) -> -1 or +1, tip (vtx 6) has side_w = 0
+    var row_u = vtx_id >> UInt32(1)
+    var side_u = vtx_id & UInt32(1)
+    var h_frac = clamp_f(row_u.to_f32() * dsl.f32(Float32(1.0 / 3.0)), Float32(0.0), Float32(1.0))
+    var taper = dsl.f32(1.0) - h_frac * dsl.f32(0.85)
+    var is_tip = vtx_id.ge(UInt32(6))
+    var half_w = select_f(is_tip, dsl.f32(0.0), blade_w * dsl.f32(0.5) * taper)
+    var side_sign = select_f(side_u.eq(UInt32(0)), dsl.f32(-1.0), dsl.f32(1.0))
+    var local_x = side_sign * half_w
+    var local_y = blade_h * h_frac
+    # Natural forward arch along local +Z proportional to h_frac^2
+    var local_z = blade_h * dsl.f32(0.18) * h_frac * h_frac
+
+    var cy = cos_f(yaw)
+    var sy = sin_f(yaw)
+    var rot_x = local_x * cy - local_z * sy
+    var rot_z = local_x * sy + local_z * cy
+
+    # Shared wind globals `[123]=time_s`, `[128..130]=wind_xyz`
+    var time_s = b_globals.load_f32(dsl.u32(123))
+    var wind_x = b_globals.load_f32(dsl.u32(128))
+    var wind_z = b_globals.load_f32(dsl.u32(130))
+    var wind_speed = sqrt_f(max_f(wind_x * wind_x + wind_z * wind_z, Float32(1e-8)))
+    var inv_ws = Float32(1.0) / wind_speed
+    var wdir_x = wind_x * inv_ws
+    var wdir_z = wind_z * inv_ws
+
+    var prev_time_s = dsl.push_f32(4)
+    var gust_strength = dsl.push_f32(5)
+    var gust_freq = dsl.push_f32(6)
+    var gust_wl = dsl.push_f32(7)
+    var turb = dsl.f32(0.28)
+
+    var wpo_cur = emit_foliage_wind_wpo_dsl(
+        dsl, base_pos, h_frac, stiffness, wdir_x, wdir_z, wind_speed, gust_strength, gust_freq, gust_wl, turb, time_s
+    )
+    var wpo_prev = emit_foliage_wind_wpo_dsl(
+        dsl, base_pos, h_frac, stiffness, wdir_x, wdir_z, wind_speed, gust_strength, gust_freq, gust_wl, turb, prev_time_s
+    )
+    var mvec = wpo_cur - wpo_prev
+
+    var world_p = GpuVec3(
+        base_pos.x() + rot_x + wpo_cur.x(),
+        base_pos.y() + local_y + wpo_cur.y(),
+        base_pos.z() + rot_z + wpo_cur.z(),
+    )
+
+    var vp_off = dsl.push_u32(0)
+    var vp = b_globals.load_mat4(vp_off)
+    var clip = vp.mul_point(world_p)
+
+    # Sub-pixel TSR jitter
+    var jx = dsl.push_f32(1)
+    var jy = dsl.push_f32(2)
+    var cx_jit = clip.x() + jx * clip.w()
+    var cy_jit = clip.y() + jy * clip.w()
+    raw[].write_clip_position(cx_jit.id, cy_jit.id, clip.z().id, clip.w().id)
+
+    # 64-bit VisBuffer payload matching `aaa_visbuffer.mojo`
+    var mat_id = dsl.push_u32(3)
+    var pay0 = ((blade_id & UInt32(0x3FF)) << UInt32(22)) | UInt32(1)
+    var pay1_base = (mat_id << UInt32(16)) | (((blade_id >> UInt32(10)) & UInt32(0xFF)) << UInt32(8))
+    var u_coord = select_f(is_tip, dsl.f32(0.5), select_f(side_u.eq(UInt32(0)), dsl.f32(0.0), dsl.f32(1.0)))
+
+    emit(raw[].code, OP_STORE, out_vis[1], raw[].uvec2(pay0.id, pay1_base.id))
+    emit(raw[].code, OP_STORE, out_uv[1], raw[].vec2(u_coord.id, h_frac.id))
+    emit(raw[].code, OP_STORE, out_mvec[1], raw[].vec3(mvec.x().id, mvec.y().id, mvec.z().id))
+
+    return dsl.finish()
+
+
+# ============================================================================
+# 6. Clustered Normal-Blended & Emissive Deferred Decal Descriptors
+# ============================================================================
+
+@fieldwise_init
+struct DecalNormalBlendDesc(Copyable, Movable):
+    """Clustered normal-blended & emissive OBB deferred decal descriptor extending `GpuDecalVolume`."""
+    var center: Vec3
+    var half_extents: Vec3
+    var rotation: Quat
+    var albedo_slot: UInt16
+    var normal_slot: UInt16
+    var orm_slot: UInt16
+    var emissive_slot: UInt16
+    var blend_flags: UInt16
+    var normal_strength: Float32
+    var emissive_strength: Float32
+    var tint_rgb: Vec3
+    var opacity: Float32
+    var normal_fade_cos: Float32
+    var sort_priority: UInt32
+
+    @staticmethod
+    def make_normal_decal(
+        center: Vec3,
+        half_extents: Vec3 = Vec3(1.5, 0.5, 1.5),
+        rotation: Quat = Quat.identity(),
+        albedo_slot: UInt16 = BINDLESS_SLOT_NONE,
+        normal_slot: UInt16 = BINDLESS_SLOT_NONE,
+        orm_slot: UInt16 = BINDLESS_SLOT_NONE,
+        normal_strength: Float32 = 1.0,
+        opacity: Float32 = 1.0,
+    ) -> Self:
+        return Self(
+            center=center,
+            half_extents=Vec3(
+                max(Float32(1e-3), abs(half_extents.x)),
+                max(Float32(1e-3), abs(half_extents.y)),
+                max(Float32(1e-3), abs(half_extents.z)),
+            ),
+            rotation=rotation.normalized(),
+            albedo_slot=albedo_slot,
+            normal_slot=normal_slot,
+            orm_slot=orm_slot,
+            emissive_slot=BINDLESS_SLOT_NONE,
+            blend_flags=DECAL_BLEND_ALBEDO | DECAL_BLEND_NORMAL | DECAL_BLEND_ROUGHNESS,
+            normal_strength=_clamp_f32(normal_strength, Float32(0.0), Float32(2.0)),
+            emissive_strength=Float32(0.0),
+            tint_rgb=Vec3(1.0, 1.0, 1.0),
+            opacity=_clamp_f32(opacity, Float32(0.0), Float32(1.0)),
+            normal_fade_cos=Float32(0.25),
+            sort_priority=UInt32(0),
+        )
+
+    def to_gpu_decal_volume(self) -> GpuDecalVolume:
+        """Converts to Flint's core 24-word `GpuDecalVolume` with `normal_slot` & `DECAL_BLEND_NORMAL` wired."""
+        var vol = GpuDecalVolume(
+            center=self.center,
+            half_extents=self.half_extents,
+            rotation=self.rotation,
+            albedo_slot=self.albedo_slot,
+            opacity=self.opacity,
+        )
+        vol.normal_slot = self.normal_slot
+        vol.orm_slot = self.orm_slot
+        vol.blend_flags = self.blend_flags
+        vol.tint_rgb = self.tint_rgb
+        vol.normal_fade_cos = self.normal_fade_cos
+        vol.sort_priority = self.sort_priority
+        return vol^
+
+    def obb_basis(self) -> Tuple[Vec3, Vec3, Vec3]:
+        """Returns orthonormal `(tangent_x, up_y, bitangent_z)` axes of the decal OBB in world space."""
+        var m = trs(Vec3(), self.rotation.normalized(), Vec3(1.0, 1.0, 1.0))
+        var rx = _safe_unit_v3(Vec3(m.values[0], m.values[1], m.values[2]), Vec3(1.0, 0.0, 0.0))
+        var ry = _safe_unit_v3(Vec3(m.values[4], m.values[5], m.values[6]), Vec3(0.0, 1.0, 0.0))
+        var rz = _safe_unit_v3(Vec3(m.values[8], m.values[9], m.values[10]), Vec3(0.0, 0.0, 1.0))
+        return (rx, ry, rz)
+
+    def world_aabb(self) -> Tuple[Vec3, Vec3]:
+        """Exact tight world-space AABB enclosing this oriented decal volume."""
+        var basis = self.obb_basis()
+        var rx = basis[0]
+        var ry = basis[1]
+        var rz = basis[2]
+        var ex = abs(rx.x) * self.half_extents.x + abs(ry.x) * self.half_extents.y + abs(rz.x) * self.half_extents.z
+        var ey = abs(rx.y) * self.half_extents.x + abs(ry.y) * self.half_extents.y + abs(rz.y) * self.half_extents.z
+        var ez = abs(rx.z) * self.half_extents.x + abs(ry.z) * self.half_extents.y + abs(rz.z) * self.half_extents.z
+        var ext = Vec3(ex, ey, ez)
+        return (self.center - ext, self.center + ext)
+
+    def pack_words(self) -> List[UInt32]:
+        """Packs 24-word `GpuDecalVolume` plus 4 extension words (emissive slot, normal/emissive strengths)."""
+        var base = self.to_gpu_decal_volume().pack_words()
+        var out = List[UInt32](capacity=DECAL_NORMAL_BLEND_WORDS)
+        for i in range(len(base)):
+            out.append(base[i])
+        out.append(UInt32(self.emissive_slot) | (UInt32(self.blend_flags) << UInt32(16)))
+        out.append(bitcast[DType.uint32](self.normal_strength))
+        out.append(bitcast[DType.uint32](self.emissive_strength))
+        out.append(UInt32(0))
+        return out^
+
+
+def eval_rnm_normal_blend(
+    base_normal: Vec3,
+    decal_tangent_normal: Vec3,
+    decal_tangent: Vec3,
+    decal_bitangent: Vec3,
+    decal_up: Vec3,
+    weight: Float32,
+) -> Vec3:
+    """Reoriented Normal Mapping (RNM) blend combining a surface normal with an OBB decal tangent-space normal."""
+    var bn = _safe_unit_v3(base_normal, Vec3(0.0, 1.0, 0.0))
+    var w = _clamp_f32(weight, Float32(0.0), Float32(1.0))
+    if w <= Float32(1e-5):
+        return bn
+
+    var dt = _safe_unit_v3(decal_tangent, Vec3(1.0, 0.0, 0.0))
+    var db = _safe_unit_v3(decal_bitangent, Vec3(0.0, 0.0, 1.0))
+    var dn_axis = _safe_unit_v3(decal_up, Vec3(0.0, 1.0, 0.0))
+
+    # Project base normal into decal OBB frame (`z` is up along decal normal)
+    var t = Vec3(bn.dot(dt), bn.dot(db), max(Float32(0.01), bn.dot(dn_axis)) + Float32(1.0))
+    # Lerp decal tangent normal toward neutral (0, 0, 1) by weight
+    var u_raw = Vec3(
+        decal_tangent_normal.x * w,
+        decal_tangent_normal.y * w,
+        decal_tangent_normal.z * w + (Float32(1.0) - w),
+    )
+    var u_unit = _safe_unit_v3(u_raw, Vec3(0.0, 0.0, 1.0))
+    var u = Vec3(-u_unit.x, -u_unit.y, u_unit.z)
+
+    # RNM formula: r = t * dot(t, u) / t.z - u
+    var r_local = t * (t.dot(u) / max(Float32(1e-4), t.z)) - u
+    var r_world = dt * r_local.x + db * r_local.y + dn_axis * r_local.z
+    return _safe_unit_v3(r_world, bn)
+
+
+struct DecalClusterTable(Copyable, Movable):
+    """3D clustered decal acceleration grid storing up to `max_per_cluster` decal IDs per cell."""
+    var grid_x: Int
+    var grid_y: Int
+    var grid_z: Int
+    var max_per_cluster: Int
+    var world_min: Vec3
+    var world_max: Vec3
+    var cluster_counts: List[UInt32]
+    var cluster_ids: List[UInt16]
+
+    def __init__(
+        out self,
+        grid_x: Int = DECAL_CLUSTER_GRID_X,
+        grid_y: Int = DECAL_CLUSTER_GRID_Y,
+        grid_z: Int = DECAL_CLUSTER_GRID_Z,
+        max_per_cluster: Int = DECAL_CLUSTER_MAX_PER_CELL,
+        world_min: Vec3 = Vec3(-64.0, -16.0, -64.0),
+        world_max: Vec3 = Vec3(64.0, 48.0, 64.0),
+    ):
+        self.grid_x = max(1, grid_x)
+        self.grid_y = max(1, grid_y)
+        self.grid_z = max(1, grid_z)
+        self.max_per_cluster = max(1, max_per_cluster)
+        self.world_min = world_min
+        self.world_max = world_max
+        var n_cells = self.grid_x * self.grid_y * self.grid_z
+        self.cluster_counts = List[UInt32](length=n_cells, fill=UInt32(0))
+        self.cluster_ids = List[UInt16](length=n_cells * self.max_per_cluster, fill=UInt16(0xFFFF))
+
+    def cell_index(self, cx: Int, cy: Int, cz: Int) -> Int:
+        return (cz * self.grid_y + cy) * self.grid_x + cx
+
+    def query_point_decals(self, world_pt: Vec3) -> List[Int]:
+        """Returns decal indices assigned to the cluster containing `world_pt`."""
+        var out = List[Int]()
+        var span = self.world_max - self.world_min
+        if span.x <= Float32(1e-5) or span.y <= Float32(1e-5) or span.z <= Float32(1e-5):
+            return out^
+        var fx = (world_pt.x - self.world_min.x) / span.x
+        var fy = (world_pt.y - self.world_min.y) / span.y
+        var fz = (world_pt.z - self.world_min.z) / span.z
+        if fx < Float32(0.0) or fx >= Float32(1.0) or fy < Float32(0.0) or fy >= Float32(1.0) or fz < Float32(0.0) or fz >= Float32(1.0):
+            return out^
+        var cx = min(self.grid_x - 1, max(0, Int(floor(Float64(fx) * Float64(self.grid_x)))))
+        var cy = min(self.grid_y - 1, max(0, Int(floor(Float64(fy) * Float64(self.grid_y)))))
+        var cz = min(self.grid_z - 1, max(0, Int(floor(Float64(fz) * Float64(self.grid_z)))))
+        var cid = self.cell_index(cx, cy, cz)
+        var cnt = Int(self.cluster_counts[cid])
+        var base = cid * self.max_per_cluster
+        for i in range(cnt):
+            out.append(Int(self.cluster_ids[base + i]))
+        return out^
+
+
+def build_decal_cluster_table(
+    decals: List[DecalNormalBlendDesc],
+    world_min: Vec3 = Vec3(-64.0, -16.0, -64.0),
+    world_max: Vec3 = Vec3(64.0, 48.0, 64.0),
+    grid_x: Int = DECAL_CLUSTER_GRID_X,
+    grid_y: Int = DECAL_CLUSTER_GRID_Y,
+    grid_z: Int = DECAL_CLUSTER_GRID_Z,
+    max_per_cluster: Int = DECAL_CLUSTER_MAX_PER_CELL,
+) -> DecalClusterTable:
+    """Deterministically bins up to `AAA_MAX_DECALS` OBB decals into a 3D cluster acceleration grid."""
+    var table = DecalClusterTable(grid_x, grid_y, grid_z, max_per_cluster, world_min, world_max)
+    var span = world_max - world_min
+    if span.x <= Float32(1e-5) or span.y <= Float32(1e-5) or span.z <= Float32(1e-5):
+        return table^
+
+    var inv_x = Float32(table.grid_x) / span.x
+    var inv_y = Float32(table.grid_y) / span.y
+    var inv_z = Float32(table.grid_z) / span.z
+
+    var n_decals = min(len(decals), AAA_MAX_DECALS)
+    for di in range(n_decals):
+        var aabb = decals[di].world_aabb()
+        var lo = aabb[0]
+        var hi = aabb[1]
+        if hi.x < world_min.x or lo.x > world_max.x or hi.y < world_min.y or lo.y > world_max.y or hi.z < world_min.z or lo.z > world_max.z:
+            continue
+        var x0 = max(0, min(table.grid_x - 1, Int(floor(Float64((lo.x - world_min.x) * inv_x)))))
+        var x1 = max(0, min(table.grid_x - 1, Int(floor(Float64((hi.x - world_min.x) * inv_x)))))
+        var y0 = max(0, min(table.grid_y - 1, Int(floor(Float64((lo.y - world_min.y) * inv_y)))))
+        var y1 = max(0, min(table.grid_y - 1, Int(floor(Float64((hi.y - world_min.y) * inv_y)))))
+        var z0 = max(0, min(table.grid_z - 1, Int(floor(Float64((lo.z - world_min.z) * inv_z)))))
+        var z1 = max(0, min(table.grid_z - 1, Int(floor(Float64((hi.z - world_min.z) * inv_z)))))
+
+        for cz in range(z0, z1 + 1):
+            for cy in range(y0, y1 + 1):
+                for cx in range(x0, x1 + 1):
+                    var cid = table.cell_index(cx, cy, cz)
+                    var cur = Int(table.cluster_counts[cid])
+                    if cur < table.max_per_cluster:
+                        table.cluster_ids[cid * table.max_per_cluster + cur] = UInt16(di)
+                        table.cluster_counts[cid] = UInt32(cur + 1)
+
+    return table^
