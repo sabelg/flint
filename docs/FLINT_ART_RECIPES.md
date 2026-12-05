@@ -542,7 +542,14 @@ Build the gallery with `bash examples/art_gallery/build.sh --hosted` and serve t
 
 The regular `--web` export produces a single offline HTML file. `--web-hosted` places content-addressed detail files in a sibling `.assets` directory. Deploy both together. The hosted first view contains the complete object list, preview textures and coarser meshes for eligible dense square heightfields. Once the viewer draws, it fetches the original meshes and textures. A hosted skinned character can start playing its clip while higher-resolution textures download. Sketches that clone original pixels keep full-resolution textures at startup. Sketches with guest imports keep the original mesh topology at startup.
 
-The gallery includes the browser module `flint-viewer.mjs`. Host the module, page and sketches on the same HTTP origin. Give the container a height. Each mount has its own camera, overlay and rendering context.
+The gallery includes the zero-dependency browser module `flint-viewer.mjs`, which provides both the `<flint-stage>` Custom Element and the `mountFlint(...)` API. Same-origin embeds connect synchronously; **cross-origin embeds** (GitHub Pages, blogs, Notion, itch.io) connect automatically over `MessageChannel` RPC v2 without requiring `SharedArrayBuffer` or COOP/COEP headers. Give the container a height (or set `aspect="16/9"`). Each mount has its own camera, overlay, and rendering context, and automatically pauses offscreen via `IntersectionObserver` when `pause-offscreen` is set.
+
+```html
+<script type="module" src="./flint-viewer.mjs"></script>
+<flint-stage src="./group-controls.html" poster="./og-preview.png" aspect="16/9" remix pause-offscreen loading="lazy"></flint-stage>
+```
+
+Programmatic embedding with `mountFlint(...)` works across both same-origin and cross-origin iframes:
 
 ```js
 import {mountFlint} from "./flint-viewer.mjs";
@@ -557,6 +564,13 @@ exhibit.setOpacity("Core", 0.65);
 unsubscribe();
 exhibit.dispose();
 ```
+
+### Share `#remix=` states, `.flrp` V4 `#ghost=` replays, custom GLSL ES 3.00 shaders & `wasm32` AudioWorklet
+
+- **Zero-backend `#remix=` & `#ghost=` URLs**: Click **Copy Remix Link** to encode the live camera orbit and F6 tweak values in `#remix=...`, or pass a unified `.flrp` V4 replay (`flint.assets.flrp_ghost` / `FlintReplayStream` / `RollbackSession.export_ghost_hash()`) in `#ghost=z.<token>` (<= 16 KB) to race a hologram ghost with shortest-arc yaw interpolation and live `deltaSec = ghostElapsed - playerElapsed` splits. Freestanding WASM sketches can record and sample ghosts directly via `flint_ghost_record` / `flint_ghost_sample`.
+- **Native WebGL 2 Custom `SurfaceShader` Export**: `SurfaceShader.compile_glsl_es300(include_version_header=False)` emits the exact 22-field `FlintSurfaceIn` / 9-field `FlintSurfaceOut` + `u_flint_params[4]` ABI consumed by `tools/sketch_web.html`, automatically clearing `DOWNGRADE_CUSTOM_SHADER` in `.meta.json` and `sketch_web.py`.
+- **Freestanding `wasm32` AudioWorklet**: Compile `src/flint/audio/wasm_worklet.mojo` to a ~31 KB zero-dependency `.wasm` synthesizer/QOA module via `python3 tools/sketch_wasm.py --mode audio-worklet "$(which mojo)" src/flint/audio/wasm_worklet.mojo build/audio_worklet.wasm`, and embed it with `tools/sketch_web.py --audio-wasm build/audio_worklet.wasm` (or `flint publish web --audio-wasm ...`).
+- **One-Command Publishing**: Run `flint publish web --project .` to build hosted HTML, OpenGraph preview PNG (`og-preview.png`), `flint-viewer.mjs`, `<flint-stage>` `embed-snippet.html`, and `publish-manifest.json`.
 
 The v1 module also exposes `find(name, index)`, `setVisible(name, visible)`, `setView(position, target, limits)`, `pickAt(u, v)`, and `resize(width, height)`. Screen coordinates use the unit square from the canvas’s top left. Pick results include the rendered handle, authored names, triangle, world point and distance. A mount fills its container by default. `resize` takes CSS pixels. A host can build selection tools from these calls without editing the sketch template.
 

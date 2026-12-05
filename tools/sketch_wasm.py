@@ -23,18 +23,42 @@ SCENE_IMPORTS = (
     "flint_add_point_light flint_set_point_light flint_remove_point_light flint_set_sun_shadow flint_set_spot_shadow flint_set_spot_pose flint_set_spot_radiance flint_set_controls flint_find_draw flint_group_control flint_orbit_controls "
     "flint_set_positions flint_set_uvs flint_set_vertex_colors flint_set_triangles flint_pick_ray "
     "flint_create_texture flint_clone_albedo_texture flint_set_albedo_texture flint_texture_extent "
-    "flint_fill_texture_rect flint_write_texture_region flint_remove_texture"
+    "flint_fill_texture_rect flint_write_texture_region flint_remove_texture "
+    "flint_ghost_record flint_ghost_sample flint_audio_note_on flint_audio_set_param"
 ).split()
-MATH_IMPORTS = "sin cos tan asin acos atan atan2 pow exp exp2 expm1 log log2 log10 log1p fmod hypot fmin fmax".split()
+MATH_IMPORTS = "sin cos tan asin acos atan atan2 pow exp exp2 expm1 log log2 log10 log1p fmod hypot fmin fmax fma".split()
+AUDIO_EXTRA_MATH_IMPORTS = "sqrt floor ceil fabs copysign trunc round rint".split()
+AUDIO_WORKLET_EXPORTS = (
+    "flint_audio_engine_size",
+    "flint_audio_init",
+    "flint_audio_render_128",
+    "flint_audio_note_on",
+    "flint_audio_set_param",
+    "flint_audio_feed_qoa",
+    "flint_audio_get_telemetry",
+)
+AUDIO_WORKLET_OPTIONAL_EXPORTS = (
+    "flint_audio_clear_pattern",
+    "flint_audio_add_step",
+    "flint_audio_foley_hit",
+)
 
 _FLOAT_LITERAL_BODY = r"f0x[0-9A-Fa-f]{8}\b|[+-](?:inf|qnan|snan|nan)\b|-?\d+\.\d+(?:[Ee][-+]?\d+)?"
 _EXPLICIT_FLOAT_RE = re.compile(r"(?<![A-Za-z0-9_$.])(float\s+)(" + _FLOAT_LITERAL_BODY + r")")
+_F0X_DOUBLE_RE = re.compile(r"(?<![A-Za-z0-9_$.])f(0x[0-9A-Fa-f]{16})\b")
+_INF_NAN_RE = re.compile(r"(?<![A-Za-z0-9_$.])([+-])(inf|qnan|snan|nan)\b")
 _F0X_RE = re.compile(r"(?<![A-Za-z0-9_$.])(f0x[0-9A-Fa-f]{8})\b")
 _FLOAT_INST_RE = re.compile(
     r"^\s*(?:%[^=\s]+\s*=\s*)?(?:(?:fadd|fsub|fmul|fdiv|frem|fneg|fcmp\s+\w+)(?:\s+(?:fast|nnan|ninf|nsz|arcp|contract|afn|reassoc))*|phi)\s+float\b"
 )
 _BARE_FLOAT_LIT_RE = re.compile(r"(?<![A-Za-z0-9_$.])(" + _FLOAT_LITERAL_BODY + r")")
 _STRING_OR_COMMENT_RE = re.compile(r'"(?:\\.|[^"\\])*"|;[^\n]*')
+
+
+def _inf_nan_to_llvm_hex(sign: str, kind: str) -> str:
+    if kind == "inf":
+        return "0xFFF0000000000000" if sign == "-" else "0x7FF0000000000000"
+    return "0xFFF8000000000000" if sign == "-" else "0x7FF8000000000000"
 
 
 def _f32_token_to_llvm_hex(token: str) -> str:
@@ -52,9 +76,11 @@ def _f32_token_to_llvm_hex(token: str) -> str:
 
 
 def _normalize_code_segment(segment: str, *, all_float_operands: bool) -> str:
-    """Normalize unsupported single-precision float literals within a non-string IR code slice."""
+    """Normalize unsupported single/double-precision float literals within a non-string IR code slice."""
+    segment = _F0X_DOUBLE_RE.sub(lambda m: m.group(1).upper().replace("0X", "0x"), segment)
     segment = _EXPLICIT_FLOAT_RE.sub(lambda m: m.group(1) + _f32_token_to_llvm_hex(m.group(2)), segment)
     segment = _F0X_RE.sub(lambda m: _f32_token_to_llvm_hex(m.group(1)), segment)
+    segment = _INF_NAN_RE.sub(lambda m: _inf_nan_to_llvm_hex(m.group(1), m.group(2)), segment)
     if all_float_operands:
         # Stop before trailing metadata attachments (e.g. `, !dbg !12`).
         meta_idx = segment.find(", !")
@@ -70,7 +96,7 @@ def normalize_ir_line_floats(line: str) -> str:
     if not line or line.lstrip().startswith(";"):
         return line
     all_float_operands = bool(_FLOAT_INST_RE.match(line))
-    if not all_float_operands and "float" not in line and "f0x" not in line:
+    if not all_float_operands and "float" not in line and "f0x" not in line and "inf" not in line and "nan" not in line:
         return line
     out = []
     pos = 0
@@ -382,10 +408,29 @@ def portable_ir(text):
     return "\n".join(lines) + "\n"
 
 
+def _mojo_subprocess_env(mojo) -> dict[str, str]:
+    """Ensure MODULAR_HOME and LD_LIBRARY_PATH are set when invoking a pixi/conda mojo binary directly."""
+    env = os.environ.copy()
+    mojo_path = Path(str(mojo)).resolve()
+    if mojo_path.parent.name == "bin":
+        prefix = mojo_path.parent.parent
+        share_max = prefix / "share" / "max"
+        lib_dir = prefix / "lib"
+        if share_max.is_dir() and not env.get("MODULAR_HOME"):
+            env["MODULAR_HOME"] = str(share_max)
+        if lib_dir.is_dir():
+            prev = env.get("LD_LIBRARY_PATH", "")
+            lib_s = str(lib_dir)
+            if lib_s not in prev.split(":"):
+                env["LD_LIBRARY_PATH"] = f"{lib_s}:{prev}" if prev else lib_s
+    return env
+
+
 def compile_callback(mojo, source, destination):
     source = source.resolve(strict=True)
     backend = create_wasm_backend(mojo=mojo)
     linker_cmd = resolve_wasm_linker(mojo)
+    mojo_env = _mojo_subprocess_env(mojo)
     with tempfile.TemporaryDirectory(prefix="flint-sketch-wasm-") as tmp:
         work = Path(tmp)
         ir = work / "callback.ll"
@@ -411,6 +456,7 @@ def compile_callback(mojo, source, destination):
                 "-o",
                 ir,
             ],
+            env=mojo_env,
             check=True,
         )
         backend.object(portable_ir(ir.read_text()), work / "callback.o", callback=True)
@@ -437,13 +483,89 @@ def compile_callback(mojo, source, destination):
         )
 
 
+def _check_audio_worklet_exports_ir(source: str):
+    """IR-level ABI check verifying required `flint_audio_*` C-ABI exports exist."""
+    for sym in AUDIO_WORKLET_EXPORTS:
+        if not re.search(rf"^\s*define\b[^\n]*@{re.escape(sym)}\(", source, re.MULTILINE):
+            raise ValueError(f'AudioWorklet module must export {sym} with abi("C").')
+
+
+def compile_audio_worklet(mojo, source: Path, destination: Path):
+    """Compiles `src/flint/audio/wasm_worklet.mojo` into a freestanding `wasm32` AudioWorklet `.wasm`."""
+    source = source.resolve(strict=True)
+    destination = Path(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    backend = create_wasm_backend(mojo=mojo)
+    linker_cmd = resolve_wasm_linker(mojo)
+    mojo_env = _mojo_subprocess_env(mojo)
+    with tempfile.TemporaryDirectory(prefix="flint-audio-wasm-") as tmp:
+        work = Path(tmp)
+        ir = work / "audio_worklet.ll"
+        subprocess.run(
+            [
+                str(mojo),
+                "build",
+                str(source),
+                "-I",
+                str(ROOT / "src"),
+                "-I",
+                str(source.parent),
+                "-O3",
+                "--fp-mode",
+                "contract=off",
+                "--Werror",
+                "--target-triple",
+                "x86_64-unknown-linux-gnux32",
+                "--target-cpu",
+                "x86-64",
+                "--emit",
+                "llvm",
+                "-o",
+                str(ir),
+            ],
+            env=mojo_env,
+            check=True,
+        )
+        ir_text = portable_ir(ir.read_text(encoding="utf-8"))
+        _check_audio_worklet_exports_ir(ir_text)
+        backend.object(ir_text, work / "audio_worklet.o", callback=False)
+        math_syms = MATH_IMPORTS + AUDIO_EXTRA_MATH_IMPORTS
+        allowed = math_syms + [name + "f" for name in math_syms]
+        (work / "imports").write_text("\n".join(allowed) + "\n", encoding="utf-8")
+        link_args = [
+            *linker_cmd,
+            "--no-entry",
+            "--gc-sections",
+            "--export-memory",
+            "--export=__heap_base",
+            *[f"--export={sym}" for sym in AUDIO_WORKLET_EXPORTS],
+            *[f"--export-if-defined={sym}" for sym in AUDIO_WORKLET_OPTIONAL_EXPORTS],
+            "--fatal-warnings",
+            "--strip-all",
+            f"--allow-undefined-file={work / 'imports'}",
+            str(work / "audio_worklet.o"),
+            "-o",
+            str(destination),
+        ]
+        subprocess.run(link_args, check=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--mode",
+        choices=("sketch", "audio-worklet"),
+        default="sketch",
+        help="Compilation target mode (default: sketch).",
+    )
     parser.add_argument("mojo")
     parser.add_argument("source", type=Path)
     parser.add_argument("destination", type=Path)
     args = parser.parse_args()
     try:
-        compile_callback(args.mojo, args.source, args.destination)
+        if args.mode == "audio-worklet":
+            compile_audio_worklet(args.mojo, args.source, args.destination)
+        else:
+            compile_callback(args.mojo, args.source, args.destination)
     except (AttributeError, OSError, ValueError, subprocess.CalledProcessError) as error:
         sys.exit(f"[Flint Web Runtime] {error}")

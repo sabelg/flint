@@ -26,6 +26,7 @@ if str(TOOLS) not in sys.path:
 
 import flint_cli
 import sketch_hosted
+import sketch_wasm
 import sketch_web
 
 
@@ -76,10 +77,123 @@ class TestFlintCliTemplatesAndDoctor(unittest.TestCase):
                 zed_cfg = json.loads((proj / ".zed/settings.json").read_text(encoding="utf-8"))
                 self.assertEqual(zed_cfg["context_servers"]["flint"]["command"]["path"], "flint")
 
-            # plugin-kit specific manifest
+            # plugin-kit specific manifest & studio-game valid v2 .flscn + src/main.mojo
             self.assertTrue((base / "demo-plugin-kit" / "flint-pkg.toml").is_file())
-            self.assertTrue((base / "demo-studio-game" / "assets" / "main.flscn").is_file())
+            studio_flscn = json.loads((base / "demo-studio-game" / "assets" / "main.flscn").read_text(encoding="utf-8"))
+            self.assertEqual(studio_flscn["format"], "flscn")
+            self.assertEqual(studio_flscn["version"], 2)
+            self.assertTrue((base / "demo-studio-game" / "src" / "main.mojo").is_file())
             self.assertTrue((base / "demo-web-interactive" / "behavior.mojo").is_file())
+
+    def test_all_five_templates_compile_with_mojo_werror(self):
+        """Compiles EVERY `flint new --template` starter under `-I src -I tests -O1 --fp-mode contract=off --Werror`."""
+        mojo_bin, mojo_env = flint_cli._resolve_mojo_env(ROOT)
+        flint_cli._ensure_build_stamp(mojo_bin, mojo_env, ROOT)
+
+        with tempfile.TemporaryDirectory(prefix="flint-tmpl-build-") as tmp:
+            base = Path(tmp)
+            for tmpl in flint_cli.PROJECT_TEMPLATES:
+                proj = base / f"compile-{tmpl}"
+                flint_cli.scaffold_project(proj, template=tmpl, sdk_root=ROOT)
+                if tmpl == "sketch":
+                    entry = proj / "main.mojo"
+                    extra_inc = [str(proj)]
+                elif tmpl == "web-interactive":
+                    entry = proj / "main.mojo"
+                    extra_inc = [str(proj)]
+                elif tmpl == "studio-game":
+                    entry = proj / "src" / "main.mojo"
+                    extra_inc = [str(proj / "src")]
+                elif tmpl == "multiplayer-sandbox":
+                    entry = proj / "src" / "main.mojo"
+                    extra_inc = [str(proj / "src")]
+                else:  # plugin-kit
+                    entry = proj / "tests" / "test_plugin.mojo"
+                    extra_inc = [str(proj / "src")]
+
+                out_bin = base / f"bin-{tmpl}"
+                cmd = [
+                    mojo_bin,
+                    "build",
+                    str(entry),
+                    "-o",
+                    str(out_bin),
+                    "-I",
+                    str(ROOT / "src"),
+                    "-I",
+                    str(ROOT / "tests"),
+                    *[tok for inc in extra_inc for tok in ("-I", inc)],
+                    "-O1",
+                    "--fp-mode",
+                    "contract=off",
+                    "--Werror",
+                ]
+                res = subprocess.run(cmd, env=mojo_env, capture_output=True, text=True, check=False)
+                self.assertEqual(
+                    res.returncode,
+                    0,
+                    f"Template '{tmpl}' failed mojo build --Werror:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}",
+                )
+                self.assertTrue(out_bin.is_file(), f"Expected compiled binary for template '{tmpl}'")
+
+                if tmpl == "studio-game":
+                    gp_so = base / "gameplay.so"
+                    gp_cmd = [
+                        mojo_bin,
+                        "build",
+                        str(proj / "src" / "gameplay.mojo"),
+                        "--emit",
+                        "shared-lib",
+                        "-o",
+                        str(gp_so),
+                        "-I",
+                        str(ROOT / "src"),
+                        "-I",
+                        str(ROOT / "tests"),
+                        "-O1",
+                        "--fp-mode",
+                        "contract=off",
+                        "--Werror",
+                    ]
+                    gp_res = subprocess.run(gp_cmd, env=mojo_env, capture_output=True, text=True, check=False)
+                    self.assertEqual(gp_res.returncode, 0, f"studio-game gameplay.mojo failed:\n{gp_res.stderr}")
+                elif tmpl == "web-interactive":
+                    beh_wasm = base / "behavior.wasm"
+                    sketch_wasm.compile_callback(mojo_bin, proj / "behavior.mojo", beh_wasm)
+                    self.assertTrue(beh_wasm.is_file() and beh_wasm.stat().st_size > 100)
+                elif tmpl in ("multiplayer-sandbox", "plugin-kit"):
+                    run_res = subprocess.run([str(out_bin)], env=mojo_env, capture_output=True, text=True, check=False)
+                    self.assertEqual(run_res.returncode, 0, f"Template '{tmpl}' binary run failed:\n{run_res.stderr}")
+
+    def test_cli_dispatch_and_install_sh(self):
+        # Verify delegated engine subcommands are recognized and routed cleanly
+        for sub in ("sketch", "studio", "mcp", "lab", "gate"):
+            self.assertIn(sub, flint_cli.DELEGATED_FLINT_SH_COMMANDS)
+        rc_help = flint_cli.main(["help"])
+        self.assertEqual(rc_help, 0)
+        rc_ver = flint_cli.main(["version"])
+        self.assertEqual(rc_ver, 0)
+
+        install_sh = TOOLS / "install.sh"
+        self.assertTrue(install_sh.is_file())
+        self.assertTrue(bool(install_sh.stat().st_mode & stat.S_IXUSR))
+        chk = subprocess.run(["bash", "-n", str(install_sh)], capture_output=True, text=True, check=False)
+        self.assertEqual(chk.returncode, 0, chk.stderr)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix = Path(tmp) / "local"
+            res = subprocess.run(
+                ["bash", str(install_sh), "--from-checkout", str(ROOT), "--prefix", str(prefix)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            installed_bin = prefix / "bin" / "flint"
+            self.assertTrue(installed_bin.is_file())
+            ver_out = subprocess.run([str(installed_bin), "version"], capture_output=True, text=True, check=False)
+            self.assertEqual(ver_out.returncode, 0, ver_out.stderr)
+            self.assertIn("flint 5.", ver_out.stdout)
 
     def test_new_refuses_non_empty_without_force(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -251,6 +365,121 @@ class TestWebPublishingRemixGhostCustomShader(unittest.TestCase):
         with self.assertRaises(ValueError):
             sketch_hosted.encode_ghost_hash(b"X" * (sketch_hosted.MAX_GHOST_BYTES + 1))
 
+        # Unified .flrp V4 multi-track binary + JSON envelope + shortest-arc yaw + split delta
+        tracks = [
+            {"name": "peer_0", "samples": samples},
+            {"name": "peer_1", "samples": [(0.0, 0.0, 1.0, 2.0, 3.04), (1.0, 10.0, 1.0, 2.0, -3.04)]},
+        ]
+        v4_bin = sketch_hosted.encode_flrp_v4(tracks, fps=10, seed=77, quantized=True)
+        v4_dec = sketch_hosted.decode_flrp_ghost(v4_bin)
+        self.assertEqual(v4_dec["version"], 4)
+        self.assertEqual(len(v4_dec["tracks"]), 2)
+        self.assertEqual(v4_dec["tracks"][1]["name"], "peer_1")
+
+        v4_json = sketch_hosted.encode_flrp_json_envelope(tracks, fps=10, seed=77)
+        v4_json_dec = sketch_hosted.decode_flrp_ghost(v4_json)
+        self.assertEqual(v4_json_dec["version"], 4)
+        self.assertEqual(len(v4_json_dec["tracks"]), 2)
+
+        # Shortest-arc yaw across +/-pi & split delta = ghostElapsed - playerElapsed
+        split_ahead = sketch_hosted.sample_ghost_split(tracks[1]["samples"], 0.5, player_pos=(5.0, 1.0, 2.0), player_elapsed=0.35)
+        self.assertIsNotNone(split_ahead)
+        self.assertGreater(abs(split_ahead["yaw"]), 2.8)
+        self.assertAlmostEqual(split_ahead["deltaSec"], 0.15, places=2)
+        split_behind = sketch_hosted.sample_ghost_split(tracks[1]["samples"], 0.7, player_pos=(5.0, 1.0, 2.0), player_elapsed=0.70)
+        self.assertAlmostEqual(split_behind["deltaSec"], -0.20, places=2)
+
+    def test_wasm32_audio_worklet_compile_and_bundle(self):
+        """Compiles `src/flint/audio/wasm_worklet.mojo` to real `wasm32`, runs it in Node, and bundles in `sketch_web.py`."""
+        mojo_bin, _mojo_env = flint_cli._resolve_mojo_env(ROOT)
+        with tempfile.TemporaryDirectory(prefix="flint-audio-wasm-test-") as tmp:
+            base = Path(tmp)
+            wasm_out = base / "audio_worklet.wasm"
+            sketch_wasm.compile_audio_worklet(
+                mojo_bin,
+                ROOT / "src" / "flint" / "audio" / "wasm_worklet.mojo",
+                wasm_out,
+            )
+            self.assertTrue(wasm_out.is_file())
+            self.assertGreater(wasm_out.stat().st_size, 4096)
+
+            # Verify sketch_web.py bundles sketch_audio_worklet.js, embeds --audio-wasm, and copies flint-viewer.mjs
+            scene = base / "audio_demo.bin"
+            scene.write_bytes(_make_minimal_scene_v6())
+            out_html = base / "web" / "index.html"
+            sketch_web.main(
+                [
+                    str(scene),
+                    str(out_html),
+                    str(base / "audio_demo.mojo"),
+                    "--hosted",
+                    "--write-manifest",
+                    "--audio-wasm",
+                    str(wasm_out),
+                ]
+            )
+            html_out = out_html.read_text(encoding="utf-8")
+            self.assertIn('id="flint-audio-wasm"', html_out)
+            self.assertIn("createFlintAudioWorklet", html_out)
+            self.assertIn("__heap_base", html_out)
+            self.assertTrue((out_html.parent / "flint-viewer.mjs").is_file())
+
+            node = shutil.which("node")
+            if node:
+                probe = (
+                    'const fs = require("fs");\n'
+                    f'const bytes = fs.readFileSync({json.dumps(str(wasm_out))});\n'
+                    'const m = Math;\n'
+                    'const ops = {\n'
+                    '  sin: m.sin, cos: m.cos, tan: m.tan, asin: m.asin, acos: m.acos, atan: m.atan, atan2: m.atan2,\n'
+                    '  pow: m.pow, exp: m.exp, exp2: x => m.pow(2, x), expm1: m.expm1, log: m.log, log2: m.log2,\n'
+                    '  log10: m.log10, log1p: m.log1p, sqrt: m.sqrt, floor: m.floor, ceil: m.ceil, fabs: m.abs,\n'
+                    '  fmod: (a, b) => a % b, hypot: m.hypot, fmin: m.min, fmax: m.max,\n'
+                    '  copysign: (x, y) => (y < 0 || (y === 0 && 1/y < 0) ? -m.abs(x) : m.abs(x)),\n'
+                    '  fma: (a, b, c) => a * b + c, trunc: m.trunc, round: m.round, rint: m.round,\n'
+                    '};\n'
+                    'const env = {};\n'
+                    'for (const [k, fn] of Object.entries(ops)) env[k] = env[k + "f"] = fn;\n'
+                    'WebAssembly.instantiate(bytes, { env }).then(({ instance }) => {\n'
+                    '  const ex = instance.exports;\n'
+                    '  const engBytes = ex.flint_audio_engine_size();\n'
+                    '  const heapBase = Number(ex.__heap_base.value);\n'
+                    '  const baseOffset = ((Math.max(65536, heapBase) + 63) & ~63);\n'
+                    '  const alignedEng = (engBytes + 63) & ~63;\n'
+                    '  const needed = baseOffset + alignedEng + 128*4*2 + 16*4 + 4096;\n'
+                    '  if (needed > ex.memory.buffer.byteLength) ex.memory.grow(Math.ceil((needed - ex.memory.buffer.byteLength)/65536));\n'
+                    '  if (ex.flint_audio_init(baseOffset, 48000.0) !== 0) process.exit(2);\n'
+                    '  ex.flint_audio_note_on(baseOffset, 10, 60.0, 0.9, 0.0, 0.4);\n'
+                    '  const outL = baseOffset + alignedEng, outR = outL + 512;\n'
+                    '  if (ex.flint_audio_render_128(baseOffset, outL, outR) !== 128) process.exit(3);\n'
+                    '  const pcmL = new Float32Array(ex.memory.buffer, outL, 128);\n'
+                    '  let peak = 0;\n'
+                    '  for (let i = 0; i < 128; i++) {\n'
+                    '    if (!Number.isFinite(pcmL[i])) process.exit(4);\n'
+                    '    peak = Math.max(peak, Math.abs(pcmL[i]));\n'
+                    '  }\n'
+                    '  if (peak <= 0.001) process.exit(5);\n'
+                    '  console.log("WASM_AUDIO_OK", peak.toFixed(4));\n'
+                    '});\n'
+                )
+                proc = subprocess.run([node, "-e", probe], capture_output=True, text=True, check=False)
+                self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+                self.assertIn("WASM_AUDIO_OK", proc.stdout)
+
+    def test_publish_web_without_scene_builds_real_html(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            proj = base / "auto-web-proj"
+            flint_cli.scaffold_project(proj, template="studio-game", sdk_root=ROOT)
+            out = base / "dist-web"
+            rep = flint_cli.publish_project("web", project_dir=proj, out_dir=out, dry_run=False)
+            self.assertTrue(rep["ok"])
+            self.assertTrue((out / "index.html").is_file())
+            self.assertIn("<canvas", (out / "index.html").read_text(encoding="utf-8"))
+            self.assertTrue((out / "og-preview.png").is_file())
+            self.assertTrue((out / "embed-snippet.html").is_file())
+            self.assertTrue((out / "flint-viewer.mjs").is_file())
+
     def test_sketch_web_clears_custom_shader_downgrade_and_emits_og(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
@@ -325,12 +554,69 @@ class TestWebPublishingRemixGhostCustomShader(unittest.TestCase):
             self.assertNotIn("DOWNGRADE_CUSTOM_SHADER", remaining_codes)
             self.assertIn("DOWNGRADE_PARTICLES", remaining_codes)
 
+    def test_sketch_web_v2_transpiler_glsl_es300_abi_splice(self):
+        """Verifies `shader_transpile.mojo`'s 22-field FlintSurfaceIn / 9-field FlintSurfaceOut splices without collision."""
+        v2_snippet = (
+            "// Flint Engine v5 ShaderDsl v2 -> GLSL ES 3.00 (shader: v2_irid)\n"
+            "uniform vec4 u_flint_params[4];\n"
+            "struct FlintSurfaceIn {\n"
+            "    vec3 world_pos; vec3 local_pos; vec3 normal; vec2 uv; vec2 ddx_uv; vec2 ddy_uv;\n"
+            "    vec3 view_dir; float time; vec3 color; vec3 values;\n"
+            "    bool has_texture; bool has_normal_tex; bool has_orm_tex; bool has_detail_tex;\n"
+            "    uint albedo_tex; uint normal_tex; uint orm_tex; uint detail_tex;\n"
+            "    float vertex_ao; uint instance_id; uint material_id; vec3 camera_pos;\n"
+            "};\n"
+            "struct FlintSurfaceOut {\n"
+            "    vec3 base_color; vec3 normal_ts; float roughness; float metallic;\n"
+            "    vec3 emissive; float opacity; float clearcoat; float clearcoat_roughness; vec3 world_pos_offset;\n"
+            "};\n"
+            "FlintSurfaceOut flint_default_surface_out() {\n"
+            "    FlintSurfaceOut o; o.base_color = vec3(0.8); o.normal_ts = vec3(0.0,0.0,1.0);\n"
+            "    o.roughness = 0.5; o.metallic = 0.0; o.emissive = vec3(0.0); o.opacity = 1.0;\n"
+            "    o.clearcoat = 0.0; o.clearcoat_roughness = 0.1; o.world_pos_offset = vec3(0.0); return o;\n"
+            "}\n"
+            "FlintSurfaceOut flint_eval_surface(FlintSurfaceIn inp) {\n"
+            "    FlintSurfaceOut o = flint_default_surface_out();\n"
+            "    o.base_color = inp.color;\n"
+            "    o.emissive = vec3(u_flint_params[0].x);\n"
+            "    return o;\n"
+            "}\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            scene = base / "v2.bin"
+            scene.write_bytes(_make_minimal_scene_v6())
+            Path(str(scene) + ".meta.json").write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "downgrades": [{"code": "DOWNGRADE_CUSTOM_SHADER", "feature": "custom-shader"}],
+                        "custom_shaders": [{"id": 0, "name": "v2_irid", "glsl_es300": v2_snippet, "params": [0.25] + [0.0] * 15}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            out_html = base / "v2.html"
+            sketch_web.main([str(scene), str(out_html), str(base / "v2.mojo"), "--write-manifest"])
+            html_out = out_html.read_text(encoding="utf-8")
+            self.assertIn("u_flint_params[4]", html_out)
+            self.assertIn("csOut.emissive", html_out)
+            self.assertIn("csOut.opacity", html_out)
+            manifest = json.loads((base / "v2.publish.json").read_text(encoding="utf-8"))
+            self.assertTrue(manifest["custom_shader_native_webgl2"])
+            self.assertEqual(manifest["downgrades"], [])
+
     def test_js_syntax_and_flint_stage_module_with_node(self):
         node = shutil.which("node")
         if not node:
             self.skipTest("node not installed")
 
-        for js_path in (TOOLS / "flint-viewer.mjs", TOOLS / "sketch_embed_bridge.js"):
+        for js_path in (
+            TOOLS / "flint-viewer.mjs",
+            TOOLS / "sketch_embed_bridge.js",
+            TOOLS / "sketch_audio_worklet.js",
+            TOOLS / "sketch_runtime.js",
+        ):
             proc = subprocess.run([node, "--check", str(js_path)], capture_output=True, text=True, check=False)
             self.assertEqual(proc.returncode, 0, f"node --check failed for {js_path}: {proc.stderr}")
 
@@ -377,6 +663,9 @@ class TestCiWorkflows(unittest.TestCase):
         self.assertIn("aarch64", release_yml)
         self.assertIn("SHA256SUMS.txt", release_yml)
         self.assertIn("gh release create", release_yml)
+        self.assertIn("bash tools/flint.sh build studio", release_yml)
+        self.assertIn("examples/sketch_host", release_yml)
+        self.assertIn("examples/studio", release_yml)
 
 
 if __name__ == "__main__":

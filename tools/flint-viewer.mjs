@@ -29,8 +29,10 @@ function buildEmbedUrl(source, options = {}) {
   if (options.tweaks) url.searchParams.set("tweaks", String(options.tweaks));
   const hashParts = [];
   if (url.hash && url.hash.length > 1) hashParts.push(url.hash.slice(1));
-  if (options.remix && !hashParts.some((p) => p.startsWith("remix="))) {
-    if (typeof options.remix === "string" && options.remix.length > 0 && options.remix !== "true") {
+  if (options.remix === true || options.remix === "true") {
+    url.searchParams.set("remix", "1");
+  } else if (options.remix && !hashParts.some((p) => p.startsWith("remix="))) {
+    if (typeof options.remix === "string" && options.remix.length > 0) {
       hashParts.push("remix=" + encodeURIComponent(options.remix));
     }
   }

@@ -209,6 +209,7 @@
           loadFlintRuntime,
           createFlintRayQueries,
           attachFlintViewer,
+          createFlintAudioWorklet,
           createFlintDrawPlanner,
           flintSceneryDetail,
           flintAdaptiveResolution,
@@ -284,10 +285,10 @@
     layout(location=2) in vec2 uv; layout(location=3) in vec4 vertexColor; layout(location=8) in vec2 uv1;
     layout(location=4) in mat4 instanceMatrix; uniform bool instanced;
     uniform mat4 model; uniform vec3 eye, forward, right, up; uniform vec4 lens;
-    out vec3 N; out vec3 P; out vec2 UV; out vec2 UV1; out vec4 tint;
+    out vec3 N; out vec3 P; out vec3 localP; out vec2 UV; out vec2 UV1; out vec4 tint;
     void main() {
       mat4 world = instanced ? instanceMatrix : model;
-      UV=uv; UV1=uv1; tint=vertexColor; P=(world*vec4(position,1.)).xyz; N=transpose(inverse(mat3(world)))*normal;
+      localP=position; UV=uv; UV1=uv1; tint=vertexColor; P=(world*vec4(position,1.)).xyz; N=transpose(inverse(mat3(world)))*normal;
       vec3 q=P-eye; float depth=dot(q,forward);
       float w=lens.z>0.?1.:depth;
       float height=lens.z>0.?lens.z:lens.x;
@@ -295,34 +296,76 @@
       gl_Position=vec4(dot(q,right)/(height*lens.y),dot(q,up)/height,z,w);
     }`;
         function buildFragmentShaderSource(customSnippet = "") {
-          const hasCustom = Boolean(customSnippet && customSnippet.trim());
-          return `#version 300 es
-    precision highp float;
-    in vec3 N; in vec3 P; in vec2 UV; in vec2 UV1; in vec4 tint; out vec4 pixel;
-    uniform vec3 color, emission, eye, sun, sunlight;
-    uniform vec2 environment, uvScale, coat;
-    uniform vec4 surface;
-    uniform vec4 aerialFog;
-    uniform vec4 lookdevToon, lookdevGlass, lookdevWater, lookdevWaterTint, lookdevBloom;
-    uniform vec3 lookdevFogColor;
-    uniform float u_customTime;
-    uniform vec3 u_customValues;
-    uniform sampler2D albedoMap, normalMap, ormMap, emissionMap, occlusionMap;
-    uniform float occlusionStrength;
-    uniform highp sampler2D sunDepth;
-    uniform mat4 shadowMatrix;
-    uniform float shadowStrength, spotStrength, probeMaxLod, specularFactor;
-    uniform int spotShadowRow;
-    uniform mat4 spotMatrix;
-    uniform highp sampler2D spotDepth;
-    uniform highp samplerCube envProbe;
-    uniform vec3 irradianceSH[9];
-    uniform vec4 sheen;
-    uniform highp sampler2D lights;
-    uniform int lightCount, uvMask;
-    uniform bool hasNormal, blend;
-    const float PI=3.14159265;
-    ${hasCustom ? `
+          const cleanedSnippet = String(customSnippet || "")
+            .replace(/^\s*#version\s+300\s+es\s*$/gm, "")
+            .replace(/^\s*precision\s+(?:highp|mediump|lowp)\s+(?:float|int)\s*;\s*$/gm, "")
+            .trim();
+          const hasCustom = Boolean(cleanedSnippet);
+          const declaresStructs = /\bstruct\s+FlintSurfaceIn\b/.test(cleanedSnippet);
+          const declaresParams = /\buniform\s+vec4\s+u_flint_params\b/.test(cleanedSnippet);
+          const declaresAlbedoTex = /\buniform\s+sampler2D\s+u_flint_albedo_tex\b/.test(cleanedSnippet);
+          const usesAlbedoTex = /\bu_flint_albedo_tex\b/.test(cleanedSnippet);
+          const isV2Abi =
+            declaresStructs ||
+            /\b(?:u_flint_params|flint_default_surface_out)\b/.test(cleanedSnippet) ||
+            /\.(?:emissive|opacity|normal_ts|clearcoat|world_pos_offset|local_pos|ddx_uv)\b/.test(cleanedSnippet);
+          const v2Prelude = `${declaresParams ? "" : "uniform vec4 u_flint_params[4];\n"}${
+            usesAlbedoTex && !declaresAlbedoTex ? "uniform sampler2D u_flint_albedo_tex;\n" : ""
+          }${
+            declaresStructs
+              ? ""
+              : `
+    struct FlintSurfaceIn {
+      vec3 world_pos;
+      vec3 local_pos;
+      vec3 normal;
+      vec2 uv;
+      vec2 ddx_uv;
+      vec2 ddy_uv;
+      vec3 view_dir;
+      float time;
+      vec3 color;
+      vec3 values;
+      bool has_texture;
+      bool has_normal_tex;
+      bool has_orm_tex;
+      bool has_detail_tex;
+      uint albedo_tex;
+      uint normal_tex;
+      uint orm_tex;
+      uint detail_tex;
+      float vertex_ao;
+      uint instance_id;
+      uint material_id;
+      vec3 camera_pos;
+    };
+    struct FlintSurfaceOut {
+      vec3 base_color;
+      vec3 normal_ts;
+      float roughness;
+      float metallic;
+      vec3 emissive;
+      float opacity;
+      float clearcoat;
+      float clearcoat_roughness;
+      vec3 world_pos_offset;
+    };
+    FlintSurfaceOut flint_default_surface_out() {
+      FlintSurfaceOut o;
+      o.base_color = vec3(0.8);
+      o.normal_ts = vec3(0.0, 0.0, 1.0);
+      o.roughness = 0.5;
+      o.metallic = 0.0;
+      o.emissive = vec3(0.0);
+      o.opacity = 1.0;
+      o.clearcoat = 0.0;
+      o.clearcoat_roughness = 0.1;
+      o.world_pos_offset = vec3(0.0);
+      return o;
+    }
+    `
+          }`;
+          const legacyPrelude = `
     struct FlintSurfaceIn {
       vec3 world_pos;
       vec3 normal;
@@ -339,8 +382,36 @@
       vec3 emission;
       float alpha;
     };
-    ${customSnippet}
-    ` : ""}
+    `;
+          return `#version 300 es
+    precision highp float;
+    precision highp int;
+    in vec3 N; in vec3 P; in vec3 localP; in vec2 UV; in vec2 UV1; in vec4 tint; out vec4 pixel;
+    uniform vec3 color, emission, eye, sun, sunlight;
+    uniform vec2 environment, uvScale, coat;
+    uniform vec4 surface;
+    uniform vec4 aerialFog;
+    uniform vec4 lookdevToon, lookdevGlass, lookdevWater, lookdevWaterTint, lookdevBloom;
+    uniform vec3 lookdevFogColor;
+    uniform float u_customTime;
+    uniform vec3 u_customValues;
+    uniform int u_materialId;
+    uniform sampler2D albedoMap, normalMap, ormMap, emissionMap, occlusionMap;
+    uniform float occlusionStrength;
+    uniform highp sampler2D sunDepth;
+    uniform mat4 shadowMatrix;
+    uniform float shadowStrength, spotStrength, probeMaxLod, specularFactor;
+    uniform int spotShadowRow;
+    uniform mat4 spotMatrix;
+    uniform highp sampler2D spotDepth;
+    uniform highp samplerCube envProbe;
+    uniform vec3 irradianceSH[9];
+    uniform vec4 sheen;
+    uniform highp sampler2D lights;
+    uniform int lightCount, uvMask;
+    uniform bool hasAlbedo, hasNormal, hasOrm, blend;
+    const float PI=3.14159265;
+    ${hasCustom ? `${isV2Abi ? v2Prelude : legacyPrelude}\n${cleanedSnippet}\n` : ""}
     ${presentation?.studioLighting ? `
     float sq(float x) { return x*x; }
     vec3 studioRadiance(vec3 refl, float rough) {
@@ -457,7 +528,46 @@
       else if (((uvMask & 4)!=0) != ((uvMask & 16)!=0)) orm.r=texture(ormMap,occlusionUV).r;
       float rough=clamp(surface.x*orm.g,.07,1.), metal=clamp(surface.y*orm.b,0.,1.);
       vec3 customEmission=vec3(0.);
-      ${hasCustom ? `
+      vec2 effectiveCoat=coat;
+      ${hasCustom ? (isV2Abi ? `
+      FlintSurfaceIn csIn;
+      csIn.world_pos=P;
+      csIn.local_pos=localP;
+      csIn.normal=n;
+      csIn.uv=uv;
+      csIn.ddx_uv=dFdx(uv);
+      csIn.ddy_uv=dFdy(uv);
+      csIn.view_dir=v;
+      csIn.time=u_customTime;
+      csIn.color=base;
+      csIn.values=u_customValues;
+      csIn.has_texture=hasAlbedo;
+      csIn.has_normal_tex=hasNormal;
+      csIn.has_orm_tex=hasOrm;
+      csIn.has_detail_tex=false;
+      csIn.albedo_tex=0u;
+      csIn.normal_tex=0u;
+      csIn.orm_tex=0u;
+      csIn.detail_tex=0u;
+      csIn.vertex_ao=orm.r;
+      csIn.instance_id=0u;
+      csIn.material_id=uint(max(0,u_materialId));
+      csIn.camera_pos=eye;
+      FlintSurfaceOut csOut=flint_eval_surface(csIn);
+      base=max(vec3(0.),csOut.base_color);
+      rough=clamp(csOut.roughness,.07,1.);
+      metal=clamp(csOut.metallic,0.,1.);
+      customEmission=max(vec3(0.),csOut.emissive);
+      alpha=clamp(csOut.opacity,0.,1.);
+      if(csOut.clearcoat>0.) effectiveCoat=vec2(clamp(csOut.clearcoat,0.,1.),clamp(csOut.clearcoat_roughness,.07,1.));
+      if(length(csOut.normal_ts.xy)>1e-4) {
+        vec3 upRef=abs(n.y)<.99?vec3(0.,1.,0.):vec3(1.,0.,0.);
+        vec3 tanX=normalize(cross(upRef,n));
+        vec3 tanY=cross(n,tanX);
+        n=normalize(mat3(tanX,tanY,n)*normalize(csOut.normal_ts));
+      }
+      if(alpha<surface.w) discard;
+      ` : `
       FlintSurfaceOut csOut=flint_eval_surface(FlintSurfaceIn(P,n,uv,v,u_customTime,base,u_customValues));
       base=max(vec3(0.),csOut.base_color);
       rough=clamp(csOut.roughness,.07,1.);
@@ -465,7 +575,7 @@
       customEmission=max(vec3(0.),csOut.emission);
       alpha=clamp(csOut.alpha,0.,1.);
       if(alpha<surface.w) discard;
-      ` : ""}
+      `) : ""}
       bool isWater=lookdevWater.x>.5;
       float waterFoam=0.;
       if (isWater) {
@@ -525,8 +635,8 @@
       }
       // A dielectric varnish over the textured base. Its smooth interface
       // reflects the light strips separately from the base paint flakes.
-      float amount=clamp(coat.x,0.,1.);
-      float coatRough=clamp(coat.y,.07,1.);
+      float amount=clamp(effectiveCoat.x,0.,1.);
+      float coatRough=clamp(effectiveCoat.y,.07,1.);
       vec3 top=vec3(0.);
       if(amount>0.) {
         top=visibility*directLight(coatNormal,sunDir,v,sunlight,vec3(0.),coatRough,0.,1.,coatHighlight);
@@ -604,6 +714,9 @@
           "lookdevFogColor",
           "u_customTime",
           "u_customValues",
+          "u_flint_params[0]",
+          "u_flint_albedo_tex",
+          "u_materialId",
           "instanced",
           "eye",
           "forward",
@@ -639,9 +752,25 @@
           "spotDepth",
           "spotStrength",
           "spotShadowRow",
+          "hasAlbedo",
           "hasNormal",
+          "hasOrm",
           "blend",
         ];
+        function resolveCustomShaderParams() {
+          const out = new Float32Array(16);
+          const list = Array.isArray(flintMeta.custom_shaders) ? flintMeta.custom_shaders : [];
+          const first = list[0];
+          const params = first && Array.isArray(first.params) ? first.params : (Array.isArray(flintMeta.custom_shader_params) ? flintMeta.custom_shader_params : null);
+          if (params) {
+            for (let i = 0; i < Math.min(16, params.length); i++) {
+              const v = Number(params[i]);
+              out[i] = Number.isFinite(v) ? v : 0;
+            }
+          }
+          return out;
+        }
+        const customShaderParams = resolveCustomShaderParams();
         function resolveDefaultCustomShaderSnippet() {
           if (typeof flintMeta.custom_shader_glsl === "string" && flintMeta.custom_shader_glsl.trim()) {
             return flintMeta.custom_shader_glsl.trim();
@@ -824,6 +953,7 @@
           gl.activeTexture(gl.TEXTURE0);
           capturedImages.forEach(({w,h,rgba}, i) => { textures[i] = texture(w,h,rgba); });
           ["albedoMap","normalMap","ormMap","emissionMap"].forEach((name,i) => gl.uniform1i(uniform[name],i));
+          if (uniform.u_flint_albedo_tex) gl.uniform1i(uniform.u_flint_albedo_tex, 0);
           gl.uniform1i(uniform.occlusionMap,8);
           gl.activeTexture(gl.TEXTURE8);
           gl.bindTexture(gl.TEXTURE_2D,textures[0]);
@@ -1076,11 +1206,32 @@
           const {light,strength=1}=presentation.spotShadow;
           spotShadow.selectSpot(light,strength);
         }
+        const audioWasmSource = document.querySelector("#flint-audio-wasm");
+        let audioWorklet = null;
+        if (audioWasmSource && typeof createFlintAudioWorklet === "function") {
+          const audioB64 = audioWasmSource.textContent.trim();
+          if (audioB64) {
+            audioWorklet = createFlintAudioWorklet({ wasmBase64: audioB64 });
+            window.flintAudioWorklet = audioWorklet;
+            window.flintAudioTelemetry = audioWorklet.getTelemetry();
+            audioWorklet.onTelemetry((telem) => {
+              window.flintAudioTelemetry = telem;
+            });
+            const wakeAudio = () => { audioWorklet.wake().catch(() => {}); };
+            window.addEventListener("pointerdown", wakeAudio, { once: true });
+            window.addEventListener("keydown", wakeAudio, { once: true });
+          }
+        }
+        const ghostRuntimeProxy = {
+          recordSample: (t, x, y, z, yaw) => window.flintGhost?.recordSample(t, x, y, z, yaw),
+          sampleAt: (t) => window.flintGhost?.sampleAt(t) ?? null,
+        };
         const clipSource = document.querySelector("#flint-clips");
         const clips = clipSource ? await createFlintClips(clipSource, frames[0].draws, liveGeometry) : null;
         const runtime = moduleSource
           ? await loadFlintRuntime(moduleSource, canvas, {
               scene, clips, geometry: liveGeometry, lights: liveLights, camera: liveCamera, pick, paint, shadows, spotShadow,
+              ghost: ghostRuntimeProxy, audioWorklet,
             })
           : null;
         if (runtime) {
@@ -1541,6 +1692,35 @@
         let activeGhostToken = "";
         let ghostRecording = false;
         let ghostRecordedSamples = [];
+        let lastPlayerPose = null;
+
+        function decodeFlrpSamples(dv, bytesLen, off, sampleCount, quantized) {
+          const samples = [];
+          if (quantized) {
+            let tMs = 0;
+            for (let i = 0; i < sampleCount && off + 10 <= bytesLen; i++) {
+              tMs += dv.getUint16(off, true);
+              const x = dv.getInt16(off + 2, true) / 256;
+              const y = dv.getInt16(off + 4, true) / 256;
+              const z = dv.getInt16(off + 6, true) / 256;
+              const gyaw = dv.getInt16(off + 8, true) / 4096;
+              samples.push([tMs / 1000, x, y, z, gyaw]);
+              off += 10;
+            }
+          } else {
+            for (let i = 0; i < sampleCount && off + 20 <= bytesLen; i++) {
+              samples.push([
+                dv.getFloat32(off, true),
+                dv.getFloat32(off + 4, true),
+                dv.getFloat32(off + 8, true),
+                dv.getFloat32(off + 12, true),
+                dv.getFloat32(off + 16, true),
+              ]);
+              off += 20;
+            }
+          }
+          return { samples, offset: off };
+        }
 
         async function decodeFlrpToken(token) {
           const clean = String(token || "").trim();
@@ -1556,7 +1736,7 @@
             rawBytes = b64urlDecodeBytes(clean);
           }
           if (rawBytes.byteLength > MAX_GHOST_BYTES) throw Error("Ghost replay exceeds 16 KB URL cap");
-          // Binary FLRP v1 magic: "FLRP" (0x46 0x4C 0x52 0x50)
+          // Binary FLRP v1/v4 magic: "FLRP" (0x46 0x4C 0x52 0x50)
           if (
             rawBytes.byteLength >= 16 &&
             rawBytes[0] === 0x46 &&
@@ -1568,38 +1748,45 @@
             const ver = dv.getUint16(4, true);
             const flags = dv.getUint16(6, true);
             const tickHz = dv.getUint16(8, true);
-            const sampleCount = dv.getUint16(10, true);
+            const count = dv.getUint16(10, true);
             const seed = dv.getUint32(12, true);
-            if (ver !== 1) throw Error("Unsupported FLRP version " + ver);
-            const samples = [];
-            let off = 16;
-            if (flags & 1) {
-              let tMs = 0;
-              for (let i = 0; i < sampleCount && off + 10 <= rawBytes.byteLength; i++) {
-                tMs += dv.getUint16(off, true);
-                const x = dv.getInt16(off + 2, true) / 256;
-                const y = dv.getInt16(off + 4, true) / 256;
-                const z = dv.getInt16(off + 6, true) / 256;
-                const gyaw = dv.getInt16(off + 8, true) / 4096;
-                samples.push([tMs / 1000, x, y, z, gyaw]);
-                off += 10;
-              }
-            } else {
-              for (let i = 0; i < sampleCount && off + 20 <= rawBytes.byteLength; i++) {
-                samples.push([
-                  dv.getFloat32(off, true),
-                  dv.getFloat32(off + 4, true),
-                  dv.getFloat32(off + 8, true),
-                  dv.getFloat32(off + 12, true),
-                  dv.getFloat32(off + 16, true),
-                ]);
-                off += 20;
-              }
+            const quantized = Boolean(flags & 1);
+            if (ver === 1) {
+              const { samples } = decodeFlrpSamples(dv, rawBytes.byteLength, 16, count, quantized);
+              return { format: "flrp", version: 1, fps: tickHz, seed, samples, tracks: [{ name: "ghost", samples }] };
             }
-            return { format: "flrp", version: ver, fps: tickHz, seed, samples };
+            if (ver === 4) {
+              const dec = new TextDecoder();
+              let off = 16;
+              const tracks = [];
+              for (let ti = 0; ti < count && off + 4 <= rawBytes.byteLength; ti++) {
+                const nameLen = dv.getUint16(off, true);
+                const sampleCount = dv.getUint16(off + 2, true);
+                off += 4;
+                const nameBytes = rawBytes.subarray(off, Math.min(rawBytes.byteLength, off + nameLen));
+                const name = dec.decode(nameBytes);
+                off += nameLen;
+                const res = decodeFlrpSamples(dv, rawBytes.byteLength, off, sampleCount, quantized);
+                off = res.offset;
+                tracks.push({ name: name || `ghost_${ti}`, samples: res.samples });
+              }
+              return {
+                format: "flrp",
+                version: 4,
+                fps: tickHz,
+                seed,
+                tracks,
+                samples: tracks[0]?.samples || [],
+              };
+            }
+            throw Error("Unsupported FLRP version " + ver);
           }
           const parsed = JSON.parse(new TextDecoder().decode(rawBytes));
-          if (!parsed || !Array.isArray(parsed.samples)) throw Error("Invalid FLRP ghost payload");
+          if (!parsed || typeof parsed !== "object") throw Error("Invalid FLRP ghost payload");
+          if (Array.isArray(parsed.tracks) && parsed.tracks.length && !Array.isArray(parsed.samples)) {
+            parsed.samples = parsed.tracks[0]?.samples || [];
+          }
+          if (!Array.isArray(parsed.samples)) throw Error("Invalid FLRP ghost payload");
           return parsed;
         }
 
@@ -1630,7 +1817,45 @@
           return out;
         }
 
-        function sampleGhostAt(ghost, timeSec) {
+        async function encodeGhostTokenCompressed(rawBytes) {
+          const fallback = "r." + b64urlEncodeBytes(rawBytes);
+          if (typeof CompressionStream !== "function") return fallback;
+          try {
+            const stream = new Blob([rawBytes]).stream().pipeThrough(new CompressionStream("deflate"));
+            const comp = new Uint8Array(await new Response(stream).arrayBuffer());
+            if (comp.byteLength < rawBytes.byteLength) {
+              return "z." + b64urlEncodeBytes(comp);
+            }
+          } catch {}
+          return fallback;
+        }
+
+        function wrapAnglePi(rad) {
+          return Math.atan2(Math.sin(rad), Math.cos(rad));
+        }
+
+        function projectGhostElapsed(rows, px, py, pz, fallbackTime) {
+          if (!rows || rows.length < 2) return fallbackTime;
+          let bestDistSq = Infinity;
+          let bestTime = fallbackTime;
+          for (let i = 0; i < rows.length - 1; i++) {
+            const a = rows[i], b = rows[i + 1];
+            const dx = b[1] - a[1], dy = b[2] - a[2], dz = b[3] - a[3];
+            const lenSq = dx * dx + dy * dy + dz * dz;
+            const s = lenSq > 1e-8
+              ? Math.max(0, Math.min(1, ((px - a[1]) * dx + (py - a[2]) * dy + (pz - a[3]) * dz) / lenSq))
+              : 0;
+            const cx = a[1] + dx * s, cy = a[2] + dy * s, cz = a[3] + dz * s;
+            const dSq = (px - cx) ** 2 + (py - cy) ** 2 + (pz - cz) ** 2;
+            if (dSq < bestDistSq) {
+              bestDistSq = dSq;
+              bestTime = a[0] + (b[0] - a[0]) * s;
+            }
+          }
+          return bestTime;
+        }
+
+        function sampleGhostAt(ghost, timeSec, playerPose = null) {
           const rows = ghost?.samples;
           if (!rows || !rows.length) return null;
           const duration = Math.max(0.001, rows[rows.length - 1][0]);
@@ -1644,14 +1869,24 @@
           const a = rows[lo], b = rows[Math.min(rows.length - 1, lo + 1)];
           const span = Math.max(1e-5, b[0] - a[0]);
           const u = Math.max(0, Math.min(1, (t - a[0]) / span));
+          const gyaw = a[4] + wrapAnglePi(b[4] - a[4]) * u;
+          const refPose = playerPose || lastPlayerPose;
+          let ghostElapsed = t;
+          let playerElapsed = t;
+          if (refPose && Number.isFinite(refPose.x) && Number.isFinite(refPose.y) && Number.isFinite(refPose.z)) {
+            ghostElapsed = projectGhostElapsed(rows, refPose.x, refPose.y, refPose.z, t);
+            playerElapsed = Number.isFinite(refPose.elapsed) ? refPose.elapsed : t;
+          }
           return {
             time: t,
             duration,
             x: a[1] + (b[1] - a[1]) * u,
             y: a[2] + (b[2] - a[2]) * u,
             z: a[3] + (b[3] - a[3]) * u,
-            yaw: a[4] + (b[4] - a[4]) * u,
-            deltaSec: t - duration,
+            yaw: gyaw,
+            ghostElapsed,
+            playerElapsed,
+            deltaSec: ghostElapsed - playerElapsed,
           };
         }
 
@@ -1679,7 +1914,8 @@
             activeGhostToken = tok;
           } else if (typeof input === "object" && Array.isArray(input.samples)) {
             activeGhost = input;
-            activeGhostToken = "r." + b64urlEncodeBytes(encodeFlrpBinary(input.samples, input.fps || 10, input.seed || 0));
+            const bin = encodeFlrpBinary(input.samples, input.fps || 10, input.seed || 0);
+            activeGhostToken = await encodeGhostTokenCompressed(bin);
           }
           syncGhostHud();
           renderedRevision = -1;
@@ -1710,21 +1946,37 @@
           load: loadGhostPayload,
           clear: clearGhostPayload,
           encodeBinary: encodeFlrpBinary,
+          encodeCompressed: encodeGhostTokenCompressed,
           decodeToken: decodeFlrpToken,
-          sampleAt: (t) => sampleGhostAt(activeGhost, t),
+          sampleAt: (t, playerPose = null) => sampleGhostAt(activeGhost, t, playerPose),
+          setPlayerPose(elapsedSec, x, y, z, yaw = 0) {
+            lastPlayerPose = { elapsed: Number(elapsedSec) || 0, x: Number(x) || 0, y: Number(y) || 0, z: Number(z) || 0, yaw: Number(yaw) || 0 };
+          },
           startRecording() {
             ghostRecording = true;
             ghostRecordedSamples = [];
           },
           recordSample(t, x, y, z, gyaw = 0) {
+            lastPlayerPose = { elapsed: Number(t) || 0, x: Number(x) || 0, y: Number(y) || 0, z: Number(z) || 0, yaw: Number(gyaw) || 0 };
             if (!ghostRecording) return;
             ghostRecordedSamples.push([t, x, y, z, gyaw]);
           },
           stopRecording(fps = 10) {
             ghostRecording = false;
             const bin = encodeFlrpBinary(ghostRecordedSamples, fps, 0);
-            activeGhost = { format: "flrp", version: 1, fps, seed: 0, samples: ghostRecordedSamples.slice() };
+            activeGhost = { format: "flrp", version: 4, fps, seed: 0, samples: ghostRecordedSamples.slice(), tracks: [{ name: "player", samples: ghostRecordedSamples.slice() }] };
             activeGhostToken = "r." + b64urlEncodeBytes(bin);
+            encodeGhostTokenCompressed(bin).then((tok) => {
+              if (activeGhost && tok) activeGhostToken = tok;
+            }).catch(() => {});
+            syncGhostHud();
+            return activeGhostToken;
+          },
+          async stopRecordingAsync(fps = 10) {
+            ghostRecording = false;
+            const bin = encodeFlrpBinary(ghostRecordedSamples, fps, 0);
+            activeGhost = { format: "flrp", version: 4, fps, seed: 0, samples: ghostRecordedSamples.slice(), tracks: [{ name: "player", samples: ghostRecordedSamples.slice() }] };
+            activeGhostToken = await encodeGhostTokenCompressed(bin);
             syncGhostHud();
             return activeGhostToken;
           },
@@ -1737,7 +1989,7 @@
             const base = location.href.split("#")[0];
             return base + this.exportHash();
           },
-          getState: () => activeGhost ? { samples: activeGhost.samples.length, fps: activeGhost.fps, token: activeGhostToken } : null,
+          getState: () => activeGhost ? { samples: activeGhost.samples.length, fps: activeGhost.fps, token: activeGhostToken, version: activeGhost.version || 4 } : null,
         });
 
         const remixBtn = document.querySelector("#remix-link");
@@ -1993,6 +2245,7 @@
           gl.uniform4f(uniform.lookdevWaterTint, lookdevState.waterAbsorption[0], lookdevState.waterAbsorption[1], lookdevState.waterAbsorption[2], lookdevState.waterLevelY);
           if (uniform.u_customTime) gl.uniform1f(uniform.u_customTime, elapsed || now * 0.001);
           if (uniform.u_customValues) gl.uniform3f(uniform.u_customValues, lookdevState.exposureScale, lookdevState.sunScale, lookdevState.bloomIntensity);
+          if (uniform["u_flint_params[0]"]) gl.uniform4fv(uniform["u_flint_params[0]"], customShaderParams);
           gl.uniform3fv(uniform.eye, cameraEye);
           gl.uniform3fv(uniform.forward, forward);
           gl.uniform3fv(uniform.right, right);
@@ -2096,8 +2349,8 @@
               if (ghostDeltaEl) {
                 const sign = pose.deltaSec >= 0 ? "+" : "";
                 ghostDeltaEl.textContent = `Δ ${sign}${pose.deltaSec.toFixed(2)}s`;
-                ghostDeltaEl.classList.toggle("ahead", pose.deltaSec <= 0);
-                ghostDeltaEl.classList.toggle("behind", pose.deltaSec > 0);
+                ghostDeltaEl.classList.toggle("ahead", pose.deltaSec >= 0);
+                ghostDeltaEl.classList.toggle("behind", pose.deltaSec < 0);
               }
               window.dispatchEvent(new CustomEvent("flint-ghost-pose", { detail: pose }));
             }
@@ -2154,7 +2407,10 @@
             else gl.uniform4f(uniform.sheen,0,0,0,.5);
             gl.uniform1f(uniform.occlusionStrength,draw.occlusionStrength??-1);
             gl.uniform1i(uniform.uvMask, draw.uvMask || 0);
+            if (uniform.hasAlbedo) gl.uniform1i(uniform.hasAlbedo, draw.maps[0] !== 0);
             gl.uniform1i(uniform.hasNormal, draw.maps[1] !== 0);
+            if (uniform.hasOrm) gl.uniform1i(uniform.hasOrm, draw.maps[2] !== 0);
+            if (uniform.u_materialId) gl.uniform1i(uniform.u_materialId, draw.handle ?? 0);
             gl.uniform1i(uniform.blend, draw.blend);
             gl.uniform4f(
               uniform.lookdevWater,

@@ -17,6 +17,8 @@ from std.collections import List
 from std.ffi import external_call
 from std.math import abs, max, min, sqrt
 from std.time import monotonic
+from flint.assets.flrp_ghost import GhostTrack, MAX_GHOST_URL_BYTES
+from flint.assets.replay_stream import FlintReplayStream
 from flint.core.detmath import (
     det_cos,
     det_exp,
@@ -500,6 +502,13 @@ struct RollbackSession[InputT: RollbackInput](Movable):
     var punch_upgrades: Int
     var punch_fallbacks: Int
 
+    # Unified `.flrp` V4 replay & ghost recording
+    var replay_enabled: Bool
+    var replay_keyframe_interval: Int
+    var replay_last_recorded_tick: Int
+    var replay_stream: FlintReplayStream
+    var _replay_input_writer: BitWriter
+
     @staticmethod
     def generate_session_secret() raises -> List[UInt8]:
         """Generates a fresh 32-byte per-match CSPRNG secret (`getrandom(2)`)."""
@@ -648,6 +657,12 @@ struct RollbackSession[InputT: RollbackInput](Movable):
         self.direct_packets_received = 0
         self.punch_upgrades = 0
         self.punch_fallbacks = 0
+
+        self.replay_enabled = False
+        self.replay_keyframe_interval = 60
+        self.replay_last_recorded_tick = -1
+        self.replay_stream = FlintReplayStream()
+        self._replay_input_writer = BitWriter(64)
 
         # Pre-seed deterministic neutral inputs for initial delay ticks `[0 .. input_delay_ticks - 1]`
         var neutral_canon = self._canonicalize_input(Self.InputT())
@@ -880,6 +895,90 @@ struct RollbackSession[InputT: RollbackInput](Movable):
                 self._verify_checksum_pair(
                     p, tick, h, self.remote_checksum_hash[r_idx]
                 )
+
+        if self.replay_enabled and tick > self.replay_last_recorded_tick:
+            self._record_confirmed_tick_to_replay(tick)
+
+    def _record_confirmed_tick_to_replay(mut self, tick: Int):
+        """Appends canonical confirmed per-peer inputs and periodic keyframes into `.flrp` V4."""
+        self._replay_input_writer.clear()
+        for p in range(self.num_peers):
+            var inp = self._predict_or_auth_input(p, tick)
+            inp.encode_bits(self._replay_input_writer)
+        self._replay_input_writer.flush_align()
+        var dt_sec = Float32(self.tick_dt_ms / 1000.0)
+        self.replay_stream.record_tick(dt_sec, self._replay_input_writer.data)
+        if (
+            self.replay_keyframe_interval > 0
+            and tick > 0
+            and (tick % self.replay_keyframe_interval) == 0
+        ):
+            var after_slot = (tick + 1) & ROLLBACK_SNAPSHOT_MASK
+            if self.snapshots[after_slot].tick == tick + 1:
+                self.replay_stream.add_keyframe(
+                    tick + 1, self.snapshots[after_slot].writer
+                )
+        self.replay_last_recorded_tick = tick
+
+    def begin_replay_recording[
+        WorldT: RollbackWorld
+    ](
+        mut self,
+        app_name: String,
+        world: WorldT,
+        keyframe_interval: Int = 60,
+        ghost_fps: Int = 10,
+        seed: UInt32 = 0,
+    ):
+        """Starts recording confirmed rollback ticks, keyframes, and per-peer ghost tracks into `.flrp` V4."""
+        var init_writer = BlobWriter()
+        world.save_snapshot(init_writer)
+        self.replay_stream.begin_recording(app_name, init_writer)
+        for p in range(self.num_peers):
+            _ = self.replay_stream.add_ghost_track(
+                GhostTrack("peer_" + String(p), ghost_fps, seed)
+            )
+        self.replay_keyframe_interval = max(0, keyframe_interval)
+        self.replay_last_recorded_tick = -1
+        self.replay_enabled = True
+
+    def record_replay_ghost_pose(
+        mut self, peer_id: Int, pos: Vec3, yaw: Float32
+    ):
+        """Records a player pose sample into peer `peer_id`'s `.flrp` V4 ghost track."""
+        if not self.replay_enabled:
+            return
+        if peer_id < 0 or peer_id >= self.replay_stream.ghost_track_count():
+            return
+        var t_sec = Float32(
+            Float64(self.current_tick) * (self.tick_dt_ms / 1000.0)
+        )
+        self.replay_stream.record_ghost_pose(peer_id, t_sec, pos, yaw)
+
+    def finish_replay_recording[
+        WorldT: RollbackWorld
+    ](mut self, world: WorldT) -> UInt64:
+        """Finalizes the `.flrp` V4 stream with the authoritative final state checksum."""
+        var final_writer = BlobWriter()
+        world.save_snapshot(final_writer)
+        var h = self.replay_stream.finish_recording(final_writer)
+        self.replay_enabled = False
+        return h
+
+    def export_replay_bytes(self) -> List[UInt8]:
+        """Returns LZ4-packed `.flrp` V4 binary bytes for storage or replay verification."""
+        return self.replay_stream.pack_bytes()
+
+    def export_ghost_hash(
+        self,
+        peer_id: Int = 0,
+        max_bytes: Int = MAX_GHOST_URL_BYTES,
+        quantized: Bool = True,
+    ) raises -> String:
+        """Exports a `<16 KB` shareable browser `#ghost=` hash (`peer_id < 0` exports all peers as V4)."""
+        return self.replay_stream.export_ghost_hash(
+            peer_id, max_bytes=max_bytes, quantized=quantized
+        )
 
     def _advance_confirmed_ticks(mut self):
         var min_peer = self.current_tick - 1

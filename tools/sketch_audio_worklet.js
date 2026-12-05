@@ -86,18 +86,26 @@ class FlintWasmAudioProcessor extends AudioWorkletProcessor {
 
   _mathImports() {
     const m = Math;
-    return {
-      env: {
-        sin: m.sin, cos: m.cos, tan: m.tan,
-        asin: m.asin, acos: m.acos, atan: m.atan, atan2: m.atan2,
-        pow: m.pow, exp: m.exp, exp2: (x) => m.pow(2, x), expm1: m.expm1,
-        log: m.log, log2: m.log2, log10: m.log10, log1p: m.log1p,
-        sqrt: m.sqrt, floor: m.floor, ceil: m.ceil, fabs: m.abs,
-        fmod: (a, b) => a % b, hypot: m.hypot, fmin: m.min, fmax: m.max,
-        sinf: m.sin, cosf: m.cos, tanf: m.tan, expf: m.exp, logf: m.log,
-        log10f: m.log10, sqrtf: m.sqrt, floorf: m.floor, fabsf: m.abs,
-      },
+    const fmod = (a, b) => a % b;
+    const exp2 = (x) => m.pow(2, x);
+    const copysign = (x, y) => (y < 0 || (y === 0 && 1 / y < 0) ? -m.abs(x) : m.abs(x));
+    const fmin = (x, y) => (Number.isNaN(x) ? y : Number.isNaN(y) ? x : m.min(x, y));
+    const fmax = (x, y) => (Number.isNaN(x) ? y : Number.isNaN(y) ? x : m.max(x, y));
+    const ops = {
+      sin: m.sin, cos: m.cos, tan: m.tan,
+      asin: m.asin, acos: m.acos, atan: m.atan, atan2: m.atan2,
+      pow: m.pow, exp: m.exp, exp2, expm1: m.expm1,
+      log: m.log, log2: m.log2, log10: m.log10, log1p: m.log1p,
+      sqrt: m.sqrt, floor: m.floor, ceil: m.ceil, fabs: m.abs,
+      fmod, hypot: m.hypot, fmin, fmax, copysign,
+      fma: (a, b, c) => a * b + c,
+      trunc: m.trunc, round: m.round, rint: m.round,
     };
+    const env = {};
+    for (const [k, fn] of Object.entries(ops)) {
+      env[k] = env[k + "f"] = fn;
+    }
+    return { env };
   }
 
   async _initWasm(wasmBytes, wasmModule) {
@@ -129,7 +137,10 @@ class FlintWasmAudioProcessor extends AudioWorkletProcessor {
         ? (ex.flint_audio_engine_size() | 0)
         : 262144;
       const alignedEng = (engBytes + 63) & ~63;
-      const baseOffset = 65536;
+      const rawHeapBase = ex.__heap_base !== undefined && ex.__heap_base !== null
+        ? (typeof ex.__heap_base === "number" ? ex.__heap_base : Number(ex.__heap_base.value))
+        : 65536;
+      const baseOffset = ((Math.max(65536, Number.isFinite(rawHeapBase) ? (rawHeapBase | 0) : 65536) + 63) & ~63);
       const outBytes = 128 * 4;
       const telemBytes = 16 * 4;
       const needed = baseOffset + alignedEng + outBytes * 2 + telemBytes + this.qoaStagingCap + 4096;

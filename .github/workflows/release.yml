@@ -65,7 +65,7 @@ jobs:
       - name: Build precompiled Flint SDK binaries (--Werror)
         run: |
           mkdir -p build/release-bin
-          bash tools/flint.sh studio --build-only || true
+          bash tools/flint.sh build studio
           if [[ -x build/flint-studio ]]; then
             cp build/flint-studio build/release-bin/flint-studio
           fi
@@ -79,9 +79,16 @@ jobs:
         run: |
           STAGE="build/flint-sdk-${SDK_VERSION}-linux-${SDK_ARCH}"
           rm -rf "$STAGE"
-          mkdir -p "$STAGE/bin" "$STAGE/src" "$STAGE/tools"
+          mkdir -p "$STAGE/bin" "$STAGE/src" "$STAGE/tools" "$STAGE/examples/sketches/learn"
           cp -R src/flint "$STAGE/src/flint"
           cp -R tools/* "$STAGE/tools/"
+          cp -R examples/sketch_host "$STAGE/examples/sketch_host"
+          cp -R examples/studio "$STAGE/examples/studio"
+          if [[ -f examples/sketches/learn/first_cube.mojo ]]; then
+            cp examples/sketches/learn/first_cube.mojo "$STAGE/examples/sketches/learn/"
+          fi
+          if [[ -f pixi.toml ]]; then cp pixi.toml "$STAGE/"; fi
+          if [[ -f pixi.lock ]]; then cp pixi.lock "$STAGE/"; fi
           if [[ -d build/release-bin ]]; then
             cp -a build/release-bin/* "$STAGE/bin/" 2>/dev/null || true
           fi
@@ -92,6 +99,7 @@ jobs:
           exec python3 "$HERE/tools/flint_cli.py" "$@"
           EOF
           chmod +x "$STAGE/bin/flint"
+          "$STAGE/bin/flint" version
           for doc in LICENSE README.md CHANGELOG.md; do
             if [[ -f "$doc" ]]; then cp "$doc" "$STAGE/"; fi
           done

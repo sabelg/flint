@@ -1,28 +1,30 @@
 # Getting Started
 
-From a fresh checkout to a running game, a Studio session and a release bundle. Every command
-below is a `tools/flint.sh` subcommand; run `bash tools/flint.sh` with no arguments for the list.
+From a fresh checkout (or Linux SDK tarball) to a running 3D sketch, a Flint Studio session, a web `<flint-stage>` bundle, and a native release package in under 60 seconds.
 
 ## 1. Requirements
 
 - **Linux, x86_64 or aarch64.** `pixi.toml` only lists `linux-64` and `linux-aarch64`. Windows is
-  reached through a WSL2 bundle (see [Packaging](#7-packaging)); the macOS and Win32 backends in
-  `src/flint/platform/` are not wired into `WindowPlugin` and are untested.
+  reached through a WSL2 bundle (see [Packaging](#7-packaging)); browser `<flint-stage>` WebGL2/WASM
+  bundles reach macOS, Windows, and mobile visitors with zero install.
 - **[Pixi](https://pixi.sh)**, which installs Mojo `>=1.2,<1.3` and `max-core` (used by `flint.ml`
-  for GPU matrix products). A `mojo` 1.2 on `PATH`, or `MOJO=/path/to/mojo`, also works.
+  for GPU kernels). A `mojo` 1.2 on `PATH`, or `MOJO=/path/to/mojo`, also works.
 - **Optional:** a Wayland or X11 session (or a text console for DRM/KMS) for windows, a Vulkan
   driver for the GPU renderer, PulseAudio/PipeWire or ALSA for sound. Without them Flint runs
   headless and renders with the CPU `SimdCanvas` (render tier 0).
 
-## 2. Install and check the toolchain
+## 2. Install the global `flint` CLI & check prerequisites
 
 ```bash
 git clone <flint-repo> ~/flint && cd ~/flint
-pixi install                      # creates .pixi/envs/default with Mojo 1.2
-bash tools/flint.sh doctor        # Mojo, Vulkan ICDs, Wayland/X11/KMS, audio, evdev, inotify
-bash tools/flint.sh play          # build + run examples/minimal_spark (build/flint-spark)
-bash tools/flint.sh shot          # headless PNG -> build/shots/flint_spark.png
+pixi install                              # creates .pixi/envs/default with Mojo 1.2
+bash tools/install.sh --from-checkout .   # installs ~/.local/bin/flint (or --from-release v5.0.0)
+flint doctor --fix                        # checks Mojo 1.2, Vulkan ICD, inotify, chrpath, ACP agents + fix commands
+flint play                                # build + run examples/minimal_spark (build/flint-spark)
+flint shot                                # headless PNG -> build/shots/flint_spark.png
 ```
+
+`flint` (`tools/flint_cli.py`) handles `new`, `publish`, `doctor`, and `version` natively and delegates `sketch`, `studio`, `mcp`, `run`, `build`, `play`, `preview`, `package`, `pack`, `lab`, `test`, `gate`, `cycles`, and `kms` to `tools/flint.sh`.
 
 `flint.sh` finds Mojo in `.pixi/envs/default`, then `../.pixi/envs/default`, then
 `~/.pixi/envs/turbomojo`, then `PATH`. Binaries go to `build/` and are rebuilt only when a `.mojo`
@@ -31,7 +33,19 @@ file under `src/` (or the program's own tree) is newer; `FLINT_FORCE_BUILD=1` fo
 Every build uses `-O3 --fp-mode contract=off --Werror`. `FLINT_WERROR=0` and
 `FLINT_DETERMINISTIC_FP=0` turn the last two off for a local experiment; the gate does not.
 
-## 3. Create a game
+## 3. Create a project (`flint new --template`)
+
+`flint new` scaffolds 5 compiling pure-Mojo templates — every template auto-generates VS Code (`.vscode/settings.json`, `.vscode/tasks.json`), Zed (`.zed/settings.json`), TurboMojo (`.turbomojo.toml`), and AI agent MCP (`.mcp.json`) workspace configs:
+
+```bash
+flint new ../my-sketch --template sketch                 # Creative 3D Stage3D sketch + F6 tweaks
+flint new ../my-web --template web-interactive           # Dual-target Vulkan + freestanding WASM32 behavior
+flint new ../my-game --template studio-game              # Full EngineApp + v2 .flscn + hot-reloadable gameplay.so
+flint new ../my-arena --template multiplayer-sandbox     # 2-peer GGPO RollbackSession + VirtualNetSim
+flint new ../my-kit --template plugin-kit                # Reusable EnginePlugin package (flint-pkg.toml)
+```
+
+For the classic standalone `tools/flint.sh new` game template:
 
 ```bash
 bash ~/flint/tools/flint.sh new ../my-game
@@ -119,7 +133,20 @@ bash ~/flint/tools/flint.sh gameplay-so            # -O1; --fast/--debug = -O0, 
 The `.so` is written atomically to `[project] gameplay_output`; the game loads or swaps it with
 `HotReloadHost.load_or_reload`.
 
-## 7. Packaging
+## 7. Packaging & Multi-Target Publishing
+
+Publish to the web (`<flint-stage>`, OpenGraph preview card, `#remix=`/`#ghost=` `.flrp` V4, optional `wasm32` AudioWorklet) or native Linux / Steam Deck / itch.io targets with `flint publish`:
+
+```bash
+flint publish web --project .                                        # hosted HTML, og-preview.png, flint-viewer.mjs, embed-snippet.html
+flint publish web --project . --single-file --ghost run.flrp         # offline single-file HTML + #ghost= embed
+flint publish steamdeck --project . --ssh deck@steamdeck.local       # Gamescope 1280x800 launcher + Steam Input VDF
+flint publish appimage --project .                                   # AppDir + .desktop + AppRun
+flint publish flatpak --project .                                    # org.freedesktop.Platform manifest
+flint publish itch --project . --itch-user creator --itch-game demo  # .itch.toml + butler push plan
+```
+
+For low-level native `.flpk` asset packs and release bundles:
 
 ```bash
 bash ~/flint/tools/flint.sh pack            # assets/ -> [assets] pack_output (.flpk)

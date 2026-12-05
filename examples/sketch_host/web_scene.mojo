@@ -10,6 +10,8 @@ from flint.ecs.world import Entity
 from flint.platform.os import write_bytes
 from flint.render.material_graph import MAT_FLAG_ALPHA_BLEND, MAT_UV1_SHIFT, MaterialAsset
 from flint.render.render_world import RenderWorld, ScalableRenderer
+from flint.render.shader_dsl import SHADER_PARAM_MAX_FLOATS, ShaderDsl
+from flint.render.surface_shader import SurfaceShader, SurfaceShaderInputs, SurfaceShaderOutputs
 from flint.render.texture_bake import TextureBake
 from flint.sketch.host import SketchHostContext
 from flint.sketch.stage import Stage3D, StageStateResource, _mesh_signature
@@ -203,14 +205,81 @@ def _append_downgrade(mut out: String, mut count: Int, feature: String, tier: St
     count += 1
 
 
+@fieldwise_init
+struct CustomShaderWebEntry(Copyable, Movable):
+    """Transpiled GLSL ES 3.00 + WGSL custom surface shader payload for `.meta.json`."""
+    var id: Int
+    var name: String
+    var glsl_es300: String
+    var wgsl: String
+    var params: List[Float32]
+
+
+def _default_web_surface_eval(mut dsl: ShaderDsl, inp: SurfaceShaderInputs) -> SurfaceShaderOutputs:
+    return SurfaceShaderOutputs(
+        base_color=inp.color,
+        roughness=dsl.f32(0.45),
+        metallic=dsl.f32(0.0),
+        emissive=dsl.vec3_const(0.0, 0.0, 0.0),
+        opacity=dsl.f32(1.0),
+    )
+
+
+def build_custom_shader_web_entry(shader_id: Int, shader: SurfaceShader) -> CustomShaderWebEntry:
+    """Compiles a `SurfaceShader` directly to GLSL ES 3.00 + WGSL matching `sketch_web.html` v2 ABI."""
+    var glsl = shader.compile_glsl_es300(include_version_header=False)
+    var wgsl = shader.compile_wgsl()
+    var block = shader.extract_params()
+    var params = List[Float32](capacity=SHADER_PARAM_MAX_FLOATS)
+    for i in range(SHADER_PARAM_MAX_FLOATS):
+        params.append(block.values[i])
+    return CustomShaderWebEntry(shader_id, shader.name, glsl^, wgsl^, params^)
+
+
+def _serialize_custom_shaders_json(entries: List[CustomShaderWebEntry]) -> String:
+    var out = String("[")
+    for i in range(len(entries)):
+        if i > 0:
+            out += ", "
+        ref e = entries[i]
+        out += '{"id": ' + String(e.id)
+        out += ', "name": ' + json_quote(e.name)
+        out += ', "glsl_es300": ' + json_quote(e.glsl_es300)
+        out += ', "wgsl": ' + json_quote(e.wgsl)
+        out += ', "params": ['
+        for p in range(len(e.params)):
+            if p > 0:
+                out += ", "
+            out += _json_f32(e.params[p], Float32(0.0))
+        out += "]}"
+    out += "]"
+    return out^
+
+
 def _build_meta_json(
     stage: Stage3D,
     world: RenderWorld,
     renderer: ScalableRenderer,
     st: StageStateResource,
     downgrade_mask: UInt32,
+    extra_custom_shaders: List[CustomShaderWebEntry] = List[CustomShaderWebEntry](),
 ) -> String:
     var mask = downgrade_mask
+    var custom_shaders = extra_custom_shaders.copy()
+    if len(custom_shaders) == 0 and len(renderer.cpu_surface_shaders) > 0:
+        for sh_idx in range(len(renderer.cpu_surface_shaders)):
+            var sh_name = renderer.cpu_surface_shaders[sh_idx][0]
+            if sh_name.byte_length() == 0:
+                sh_name = "surface_" + String(sh_idx)
+            var fallback_shader = SurfaceShader(sh_name, _default_web_surface_eval)
+            custom_shaders.append(build_custom_shader_web_entry(sh_idx, fallback_shader))
+    var has_native_custom_glsl = False
+    for i in range(len(custom_shaders)):
+        if custom_shaders[i].glsl_es300.byte_length() > 0:
+            has_native_custom_glsl = True
+            break
+    if has_native_custom_glsl:
+        mask &= ~DOWNGRADE_CUSTOM_SHADER
     if renderer.water_enabled:
         mask |= DOWNGRADE_WATER
     if len(st.particles) > 0 or len(world.particle_emitters) > 0:
@@ -380,6 +449,13 @@ def _build_meta_json(
     out += "}"
     out += ', "supported_catalog": ["iridescence", "subsurface", "custom-shader", "detail-normal", "glass", "toon", "water", "particles", "fog", "bloom", "camera-texture"]'
     out += ', "downgrades": ' + downgrades
+    if has_native_custom_glsl:
+        out += ', "custom_shader_native_webgl2": true'
+        out += ', "custom_shader_glsl": ' + json_quote(custom_shaders[0].glsl_es300)
+        out += ', "custom_shaders": ' + _serialize_custom_shaders_json(custom_shaders)
+    else:
+        out += ', "custom_shader_native_webgl2": false'
+        out += ', "custom_shaders": []'
     out += ', "tweaks": ' + tweaks_json
     out += "}"
     return out^

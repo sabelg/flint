@@ -1020,6 +1020,29 @@ PROJECT_TEMPLATES = (
 )
 PUBLISH_TARGETS = ("web", "steamdeck", "appimage", "flatpak", "itch")
 CLI_SUBCOMMANDS = ("new", "publish", "doctor", "version")
+DELEGATED_FLINT_SH_COMMANDS = (
+    "sketch",
+    "studio",
+    "mcp",
+    "lab",
+    "gate",
+    "build",
+    "run",
+    "play",
+    "preview",
+    "package",
+    "pack",
+    "test",
+    "cycles",
+    "kms",
+    "kms3d",
+    "shot",
+    "world",
+    "gameplay-so",
+    "character-course",
+    "fern",
+    "sync",
+)
 
 
 def _slugify(name: str) -> str:
@@ -1146,18 +1169,32 @@ def _template_files(
     )
 
     if template == "sketch":
+        sketch_toml = base_toml.replace(
+            f'template = "{template}"\n',
+            f'template = "{template}"\nentry = "main.mojo"\n',
+        )
         return {
-            "flint.toml": base_toml,
+            "flint.toml": sketch_toml,
             "main.mojo": (
                 f'"""{title} — Flint v5 Creative 3D Sketch (`sketch` template)."""\n'
-                "from flint.sketch.stage import Stage3D\n"
-                "from flint.core.math import Vec3\n\n\n"
+                "from flint.core.math import Vec3\n"
+                "from flint.procedural.shapes import box, sphere\n"
+                "from flint.procedural.textures import mat_pbr\n"
+                "from flint.sketch import Stage3D\n\n\n"
+                "def animate(mut stage: Stage3D, dt: Float32):\n"
+                '    var hero = stage.find("hero")\n'
+                '    var angle = stage.state_get("angle") + dt * stage.tweak_get("spin")\n'
+                '    stage.state_set("angle", angle)\n'
+                "    stage.set_rot(hero, Vec3(0.0, angle, 0.0))\n\n\n"
                 "def main():\n"
-                f'    var stage = Stage3D("{title}")\n'
-                '    stage.tweak_float("lighting.exposure", "Exposure", 1.0, 0.25, 3.0)\n'
-                '    stage.tweak_float("lookdev.bloom", "Bloom", 0.18, 0.0, 1.0)\n'
-                "    _ = stage.add_sphere(Vec3(0.0, 1.0, 0.0), 0.9)\n"
-                "    _ = stage.add_ground(24.0)\n"
+                f'    var stage = Stage3D("{title}", mood="overcast_studio")\n'
+                "    var coral = mat_pbr(Vec3(0.85, 0.28, 0.14), roughness=0.35)\n"
+                "    var floor_mat = mat_pbr(Vec3(0.18, 0.22, 0.26), roughness=0.85)\n"
+                '    _ = stage.add(sphere(0.9), coral, pos=Vec3(0.0, 0.9, 0.0), name="hero")\n'
+                '    _ = stage.add(box(24.0, 0.2, 24.0), floor_mat, pos=Vec3(0.0, -0.1, 0.0), name="ground")\n'
+                '    _ = stage.tweak_number("spin", 35.0, -180.0, 180.0, 1.0)\n'
+                "    stage.set_camera(Vec3(3.2, 2.2, 4.2), Vec3(0.0, 0.7, 0.0))\n"
+                "    stage.on_frame(animate)\n"
                 "    stage.run()\n"
             ),
             "README.md": (
@@ -1172,86 +1209,247 @@ def _template_files(
         }
 
     if template == "web-interactive":
+        web_toml = base_toml.replace(
+            f'template = "{template}"\n',
+            f'template = "{template}"\nentry = "main.mojo"\nbehavior = "behavior.mojo"\n',
+        )
         return {
-            "flint.toml": base_toml,
+            "flint.toml": web_toml,
             "behavior.mojo": (
-                f'"""{title} — Target-portable Native + WASM32 SketchBehavior."""\n'
-                "from flint.core.math import Vec3\n\n\n"
-                "@fieldwise_init\n"
-                "struct OrbitState(Copyable, Movable):\n"
-                "    var phase: Float32\n"
-                "    var speed: Float32\n\n"
-                "    @staticmethod\n"
-                "    def initial() -> OrbitState:\n"
-                "        return OrbitState(Float32(0.0), Float32(1.2))\n\n"
-                "    def step(mut self, dt: Float32) -> Vec3:\n"
-                "        self.phase += dt * self.speed\n"
-                "        return Vec3(self.phase, Float32(1.0), Float32(0.0))\n"
+                f'"""{title} — Target-portable Freestanding WASM32 Sketch Behavior (`--web-runtime`)."""\n'
+                "from flint.sketch.browser import (\n"
+                "    find_draw,\n"
+                "    orbit_controls,\n"
+                "    set_rotation,\n"
+                "    state_get,\n"
+                "    state_get_int,\n"
+                "    state_set,\n"
+                "    state_set_int,\n"
+                ")\n\n\n"
+                '@export("flint_control")\n'
+                'def flint_control(key: Int32, value: Float32) abi("C"):\n'
+                "    if key == 0:\n"
+                "        state_set(1, value)\n\n\n"
+                '@export("flint_read")\n'
+                'def flint_read(key: Int32) abi("C") -> Float32:\n'
+                "    return state_get(Int(key))\n\n\n"
+                '@export("flint_frame")\n'
+                'def flint_frame(dt: Float32, time: Float32) abi("C"):\n'
+                "    _ = time\n"
+                "    if state_get_int(0) == 0:\n"
+                "        orbit_controls()\n"
+                '        state_set_int(2, find_draw("hero"))\n'
+                "        state_set(1, Float32(45.0))\n"
+                "        state_set_int(0, 1)\n"
+                "    var speed = state_get(1)\n"
+                "    var angle = state_get(3) + dt * speed\n"
+                "    state_set(3, angle)\n"
+                "    var hero = state_get_int(2)\n"
+                "    if hero >= 0:\n"
+                "        set_rotation(hero, Float32(0.0), angle, Float32(0.0))\n"
             ),
             "main.mojo": (
                 f'"""{title} — Dual-Target Native Vulkan + Browser WebGL2/WASM Interactive Sketch."""\n'
-                "from behavior import OrbitState\n"
-                "from flint.sketch.stage import Stage3D\n"
-                "from flint.core.math import Vec3\n\n\n"
+                "from flint.core.math import Vec3\n"
+                "from flint.procedural.shapes import box, sphere\n"
+                "from flint.procedural.textures import mat_pbr\n"
+                "from flint.sketch import Stage3D\n\n\n"
+                "def animate(mut stage: Stage3D, dt: Float32):\n"
+                '    var hero = stage.find("hero")\n'
+                '    var angle = stage.state_get("angle") + dt * stage.tweak_get("spin")\n'
+                '    stage.state_set("angle", angle)\n'
+                "    stage.set_rot(hero, Vec3(0.0, angle, 0.0))\n\n\n"
                 "def main():\n"
-                f'    var stage = Stage3D("{title}")\n'
-                "    var state = OrbitState.initial()\n"
-                "    _ = state.step(Float32(0.016))\n"
-                '    stage.tweak_float("orbit.speed", "Orbit Speed", 1.2, 0.0, 5.0)\n'
-                "    _ = stage.add_sphere(Vec3(0.0, 1.0, 0.0), 0.8)\n"
+                f'    var stage = Stage3D("{title}", mood="overcast_studio")\n'
+                "    var orb = mat_pbr(Vec3(0.20, 0.68, 0.88), roughness=0.25, metallic=0.2)\n"
+                "    var floor_mat = mat_pbr(Vec3(0.16, 0.20, 0.24), roughness=0.82)\n"
+                '    _ = stage.add(sphere(0.8), orb, pos=Vec3(0.0, 0.85, 0.0), name="hero")\n'
+                '    _ = stage.add(box(20.0, 0.2, 20.0), floor_mat, pos=Vec3(0.0, -0.1, 0.0), name="ground")\n'
+                '    _ = stage.tweak_number("spin", 45.0, -180.0, 180.0, 1.0)\n'
+                "    stage.set_camera(Vec3(3.0, 2.0, 4.0), Vec3(0.0, 0.7, 0.0))\n"
+                "    stage.on_frame(animate)\n"
                 "    stage.run()\n"
             ),
             "README.md": (
                 f"# {title}\n\n"
                 "Created with `flint new --template web-interactive`.\n\n"
-                "Supports zero-npm offline & hosted WebGL2 + freestanding WASM publishing.\n"
+                "Supports zero-npm offline & hosted WebGL2 + freestanding WASM publishing (`flint publish web --project .`).\n"
             ),
         }
 
     if template == "studio-game":
+        studio_toml = base_toml.replace(
+            f'template = "{template}"\n',
+            (
+                f'template = "{template}"\n'
+                'entry = "src/main.mojo"\n'
+                'entry_scene = "assets/main.flscn"\n'
+                'gameplay_entry = "src/gameplay.mojo"\n'
+                'gameplay_output = "build/gameplay.so"\n'
+            ),
+        )
         scene_json = json.dumps(
             {
-                "version": 1,
-                "name": title,
+                "format": "flscn",
+                "version": 2,
+                "name": "main",
                 "entities": [
-                    {"name": "MainCamera", "position": [0.0, 3.0, 8.0], "target": [0.0, 1.0, 0.0]},
-                    {"name": "SunLight", "direction": [-0.4, -0.8, -0.4], "intensity": 3.0},
-                    {"name": "HeroProp", "position": [0.0, 0.5, 0.0], "scale": [1.0, 1.0, 1.0]},
+                    {
+                        "slot": 0,
+                        "parent": -1,
+                        "components": {
+                            "LocalTransform": {"translation": [0.0, -0.5, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [16.0, 1.0, 16.0]},
+                            "GlobalTransform": {"translation": [0.0, -0.5, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [16.0, 1.0, 16.0]},
+                            "RigidBodyComponent": {"motion_mode": 0, "mass": 0.0, "can_sleep": True},
+                            "ColliderComponent": {"shape": 2, "half_extents": [8.0, 0.5, 8.0], "is_trigger": False},
+                            "MeshRendererComponent": {"mesh_id": 0, "material_id": 0, "cast_shadows": True, "visible": True},
+                            "MaterialOverrideComponent": {"material_id": 0, "base_color": [0.18, 0.24, 0.34], "roughness": 0.82, "metallic": 0.05, "enabled": True},
+                            "StudioEntityMetaComponent": {"name": "Ground", "enabled": True},
+                        },
+                    },
+                    {
+                        "slot": 1,
+                        "parent": -1,
+                        "components": {
+                            "LocalTransform": {"translation": [0.0, 1.2, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.1, 1.1, 1.1]},
+                            "GlobalTransform": {"translation": [0.0, 1.2, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.1, 1.1, 1.1]},
+                            "RigidBodyComponent": {"motion_mode": 2, "mass": 1.0, "can_sleep": True},
+                            "ColliderComponent": {"shape": 2, "half_extents": [0.55, 0.55, 0.55], "is_trigger": False},
+                            "MeshRendererComponent": {"mesh_id": 0, "material_id": 0, "cast_shadows": True, "visible": True},
+                            "MaterialOverrideComponent": {"material_id": 0, "base_color": [0.95, 0.58, 0.16], "roughness": 0.28, "metallic": 0.25, "enabled": True},
+                            "StudioEntityMetaComponent": {"name": "HeroProp", "enabled": True},
+                        },
+                    },
+                    {
+                        "slot": 2,
+                        "parent": -1,
+                        "components": {
+                            "LocalTransform": {"translation": [6.0, 3.6, 6.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0]},
+                            "GlobalTransform": {"translation": [6.0, 3.6, 6.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0]},
+                            "CameraComponent": {"fov_y_deg": 55.0, "near_z": 0.10, "far_z": 250.0, "exposure": 1.0, "active": True, "look_target_offset": [-6.0, -2.6, -6.0]},
+                            "AudioListenerComponent": {"active": True},
+                            "StudioEntityMetaComponent": {"name": "MainCamera", "enabled": True},
+                        },
+                    },
+                    {
+                        "slot": 3,
+                        "parent": -1,
+                        "components": {
+                            "LocalTransform": {"translation": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0]},
+                            "GlobalTransform": {"translation": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0]},
+                            "EnvironmentComponent": {"sun_dir": [0.378803, 0.797480, -0.458551], "sun_radiance": [3.2, 3.0, 2.7], "exposure": 1.0, "ibl_intensity": 1.0, "turbidity": 2.5, "enabled": True},
+                            "StudioEntityMetaComponent": {"name": "Environment", "enabled": True},
+                        },
+                    },
                 ],
             },
             indent=2,
         ) + "\n"
         return {
-            "flint.toml": base_toml,
+            "flint.toml": studio_toml,
             "assets/main.flscn": scene_json,
+            "src/main.mojo": (
+                f'"""{title} — Standalone Flint Engine v5 Game Entrypoint (`studio-game` template)."""\n'
+                "from flint.app import AppConfig, EngineApp\n"
+                "from flint.app.game_runtime import GameRuntimeConfig, add_game_plugins, register_game_codecs\n"
+                "from flint.render.render_world import RENDER_TIER_2_AAA_VISBUFFER_RT\n"
+                "from flint.scene import ComponentRegistry\n\n\n"
+                "def main():\n"
+                f'    var cfg = AppConfig(title="{title}", headless=True, fixed_hz=Float32(60.0))\n'
+                "    var app = EngineApp(cfg^)\n"
+                "    add_game_plugins(\n"
+                "        app,\n"
+                "        GameRuntimeConfig(\n"
+                f'            title="{title}",\n'
+                "            width=1280,\n"
+                "            height=720,\n"
+                "            headless=True,\n"
+                "            render_tier=RENDER_TIER_2_AAA_VISBUFFER_RT,\n"
+                "            hot_reload_assets=False,\n"
+                "        ),\n"
+                "    )\n"
+                "    var reg = ComponentRegistry()\n"
+                "    register_game_codecs(reg)\n"
+                "    app.startup()\n"
+                "    app.step_one_frame(Float32(1.0 / 60.0))\n"
+                "    app.shutdown()\n"
+            ),
             "src/gameplay.mojo": (
                 f'"""{title} — Hot-Reloadable Studio Gameplay Module (`FlintPluginApiV2`)."""\n'
-                "from flint.core.math import Vec3\n\n\n"
-                "@fieldwise_init\n"
-                "struct GameplayState(Copyable, Movable):\n"
-                "    var tick: Int\n"
-                "    var player_pos: Vec3\n\n"
-                "    def update(mut self, dt: Float32):\n"
-                "        self.tick += 1\n"
-                "        self.player_pos.y = Float32(0.5) + dt * Float32(0.0)\n"
+                "from flint.app.hot_reload import FLINT_PLUGIN_API_VERSION, FlintPluginApiV2\n\n\n"
+                '@export("flint_plugin_api_version")\n'
+                'def flint_plugin_api_version() abi("C") -> UInt32:\n'
+                "    return FLINT_PLUGIN_API_VERSION\n\n\n"
+                '@export("flint_plugin_on_load")\n'
+                'def flint_plugin_on_load(api_ptr: Int, world_ptr: Int, res_ptr: Int, is_reload: Int32) abi("C") -> Int32:\n'
+                "    _ = res_ptr\n"
+                "    _ = is_reload\n"
+                "    if api_ptr == 0 or world_ptr == 0:\n"
+                "        return Int32(-1)\n"
+                "    ref api = Pointer[FlintPluginApiV2, ImmutAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]\n"
+                "    if not api.is_valid():\n"
+                "        return Int32(-2)\n"
+                "    return Int32(0)\n\n\n"
+                '@export("flint_plugin_on_step")\n'
+                'def flint_plugin_on_step(api_ptr: Int, world_ptr: Int, res_ptr: Int, dt: Float32) abi("C") -> Int32:\n'
+                "    _ = res_ptr\n"
+                "    _ = dt\n"
+                "    if api_ptr == 0 or world_ptr == 0:\n"
+                "        return Int32(-1)\n"
+                "    return Int32(1)\n\n\n"
+                '@export("flint_plugin_on_unload")\n'
+                'def flint_plugin_on_unload(_api_ptr: Int, _world_ptr: Int, _res_ptr: Int, _is_reload: Int32) abi("C") -> None:\n'
+                "    pass\n"
             ),
             "README.md": (
                 f"# {title}\n\n"
                 "Created with `flint new --template studio-game`.\n\n"
-                "Open in Flint Studio (`flint studio`) or attach an ACP agent via `.mcp.json`.\n"
+                "Open in Flint Studio (`flint studio`), build gameplay `.so` (`flint gameplay-so`), or attach an ACP agent via `.mcp.json`.\n"
             ),
         }
 
     if template == "multiplayer-sandbox":
+        mp_toml = base_toml.replace(
+            f'template = "{template}"\n',
+            f'template = "{template}"\nentry = "src/main.mojo"\n',
+        )
         return {
-            "flint.toml": base_toml,
+            "flint.toml": mp_toml,
             "src/main.mojo": (
-                f'"""{title} — Deterministic Rollback Multiplayer Sandbox."""\n'
-                "from flint.net.rollback import RollbackSession\n\n\n"
+                f'"""{title} — Deterministic 2-Peer GGPO Rollback Multiplayer Sandbox."""\n'
+                "from flint.net.rollback import (\n"
+                "    PhysicsRollbackAdapter,\n"
+                "    PhysicsRollbackInput,\n"
+                "    RollbackSession,\n"
+                ")\n"
+                "from flint.net.socket_udp import NetEndpoint\n"
+                "from flint.net.virtual_sim import VirtualNetSim\n\n\n"
                 "def main():\n"
-                "    var session = RollbackSession(2, 0, 8)\n"
-                '    print("Flint multiplayer sandbox initialized; peers=2, max_rollback=8")\n'
-                "    _ = session\n"
+                "    var sim = VirtualNetSim(seed=42)\n"
+                "    var ep0 = sim.create_ipv4_peer(0, 7700)\n"
+                "    var ep1 = sim.create_ipv4_peer(1, 7701)\n"
+                "    var peers = List[NetEndpoint]()\n"
+                "    peers.append(ep0.local_endpoint())\n"
+                "    peers.append(ep1.local_endpoint())\n\n"
+                "    var world0 = PhysicsRollbackAdapter.create_arena(num_peers=2)\n"
+                "    var world1 = PhysicsRollbackAdapter.create_arena(num_peers=2)\n"
+                "    var s0 = RollbackSession[PhysicsRollbackInput](\n"
+                "        local_peer_id=0, peer_endpoints=peers, input_delay_ticks=2, max_rollback_ticks=8\n"
+                "    )\n"
+                "    var s1 = RollbackSession[PhysicsRollbackInput](\n"
+                "        local_peer_id=1, peer_endpoints=peers, input_delay_ticks=2, max_rollback_ticks=8\n"
+                "    )\n"
+                "    s0.enable_rift_pacing = False\n"
+                "    s1.enable_rift_pacing = False\n"
+                "    s0.bind_world(world0)\n"
+                "    s1.bind_world(world1)\n\n"
+                "    var move_in = PhysicsRollbackInput(1.5, 0.0, 0.5, 0.0, 0)\n"
+                "    for _ in range(16):\n"
+                "        var now = sim.now_ms()\n"
+                "        _ = s0.step_frame(move_in, world0, ep0, now)\n"
+                "        _ = s1.step_frame(move_in, world1, ep1, now)\n"
+                "        sim.advance_ms(1000.0 / 60.0)\n"
+                '    print("Flint multiplayer sandbox synced; confirmed_tick=", s0.confirmed_tick, "desync=", s0.desync_detected)\n'
             ),
             "README.md": (
                 f"# {title}\n\n"
@@ -1281,16 +1479,21 @@ def _template_files(
             "    var enabled: Bool\n\n"
             "    def name(self) -> String:\n"
             f'        return "{kebab}"\n\n'
-            "    def build(mut self, mut app: EngineApp):\n"
-            "        _ = app\n"
+            "    def build(self, mut app: EngineApp):\n"
+            "        if not self.enabled:\n"
+            "            return\n"
+            "        _ = app.config.fixed_hz\n"
         ),
         "tests/test_plugin.mojo": (
             f'"""Smoke test for {kebab} plugin kit."""\n'
+            "from flint.app.engine_app import AppConfig, EngineApp\n"
             f"from {slug}.plugin import KitPlugin\n"
             "from std.testing import assert_equal\n\n\n"
             "def main() raises:\n"
             "    var p = KitPlugin(True)\n"
             f'    assert_equal(p.name(), "{kebab}")\n'
+            "    var app = EngineApp(AppConfig(headless=True))\n"
+            "    app.add_plugin(p)\n"
         ),
         "README.md": (
             f"# {title}\n\n"
@@ -1545,6 +1748,8 @@ def publish_project(
     og_image: str = "",
     og_description: str = "",
     og_url: str = "",
+    ghost: str = "",
+    audio_wasm: Optional[Path] = None,
     deploy: str = "none",
     ssh_target: str = "",
     remote_dir: str = "",
@@ -1581,7 +1786,7 @@ def publish_project(
         tools_dir = str(root / "tools")
         if tools_dir not in sys.path:
             sys.path.insert(0, tools_dir)
-        from sketch_hosted import build_embed_snippet
+        from sketch_hosted import build_embed_snippet, encode_ghost_hash
 
         og_path = dest / "og-preview.png"
         if og_image and Path(og_image).is_file():
@@ -1601,32 +1806,102 @@ def publish_project(
             shutil.copy2(viewer_src, viewer_dst)
             artifacts.append(str(viewer_dst))
 
+        resolved_ghost = ""
+        if ghost.strip():
+            gp = Path(ghost.strip())
+            if gp.is_file():
+                resolved_ghost = encode_ghost_hash(gp.read_bytes())
+            else:
+                resolved_ghost = ghost.strip().lstrip("#")
+                if resolved_ghost.startswith("ghost="):
+                    resolved_ghost = resolved_ghost[len("ghost="):]
+
+        if entry_file is not None:
+            resolved_entry = entry_file
+        elif proj_sec.get("entry") and (proj / proj_sec["entry"]).is_file():
+            resolved_entry = proj / proj_sec["entry"]
+        elif (proj / "main.mojo").is_file():
+            resolved_entry = proj / "main.mojo"
+        elif (proj / "src" / "main.mojo").is_file():
+            resolved_entry = proj / "src" / "main.mojo"
+        else:
+            resolved_entry = proj / "main.mojo"
+
         entry_html = dest / "index.html"
-        if scene_bin is not None and scene_bin.is_file():
-            resolved_entry = entry_file if entry_file is not None else (proj / "main.mojo")
-            web_cmd = [
-                sys.executable,
-                str(root / "tools" / "sketch_web.py"),
-                str(scene_bin),
-                str(entry_html),
-                str(resolved_entry),
-                "--og-image",
-                og_ref,
-                "--og-description",
-                og_description or web_sec.get("og_description", ""),
-                "--write-manifest",
-            ]
-            if og_url:
-                web_cmd.extend(["--og-url", og_url])
-            if hosted:
-                web_cmd.append("--hosted")
-            commands.append(web_cmd)
-            if not dry_run:
-                res = subprocess.run(web_cmd, capture_output=True, text=True, check=False)
-                executed.append({"cmd": web_cmd, "returncode": res.returncode})
-                if res.returncode != 0:
-                    raise RuntimeError(f"sketch_web.py failed: {res.stderr or res.stdout}")
-                artifacts.append(str(entry_html))
+        effective_scene = scene_bin if (scene_bin is not None and scene_bin.is_file()) else None
+        temp_scene_path: Optional[Path] = None
+
+        if effective_scene is None:
+            is_stage_sketch = False
+            if resolved_entry.is_file():
+                try:
+                    is_stage_sketch = "Stage3D" in resolved_entry.read_text(encoding="utf-8", errors="ignore")
+                except OSError:
+                    is_stage_sketch = False
+            flint_sh = root / "tools" / "flint.sh"
+            if is_stage_sketch and flint_sh.is_file():
+                sketch_cmd = [
+                    "bash",
+                    str(flint_sh),
+                    "sketch",
+                    str(resolved_entry),
+                    "--release",
+                    "--web-hosted" if hosted else "--web",
+                    "--out",
+                    str(entry_html),
+                ]
+                beh = resolved_entry.parent / "behavior.mojo"
+                if beh.is_file():
+                    sketch_cmd.extend(["--web-runtime", str(beh)])
+                commands.append(sketch_cmd)
+                if not dry_run:
+                    res = subprocess.run(sketch_cmd, cwd=str(proj), capture_output=True, text=True, check=False)
+                    executed.append({"cmd": sketch_cmd, "returncode": res.returncode})
+                    if res.returncode == 0 and entry_html.is_file():
+                        artifacts.append(str(entry_html))
+            if not entry_html.is_file() and not dry_run:
+                # Guarantee a real, playable WebGL2 HTML bundle via sketch_web.py even without a prebaked scene.bin.
+                minimal_v6 = bytearray()
+                minimal_v6.extend(struct.pack("<III", 6, 24, 1))
+                minimal_v6.extend(struct.pack("<8f", 0.0, 2.0, 5.0, 0.0, 0.0, 0.0, 55.0, 0.0))
+                minimal_v6.extend(struct.pack("<III", 0, 0, 0))
+                minimal_v6.extend(struct.pack("<8f4I", -0.5, 0.9, 0.7, 3.0, 3.0, 3.0, 1.0, 1.0, 0x102030, 0x081018, 0, 0))
+                minimal_v6.extend(struct.pack("<I", 0))
+                minimal_v6.extend(struct.pack("<II", 0, 0))
+                temp_scene_path = dest / ".flint-preview-scene.bin"
+                temp_scene_path.write_bytes(bytes(minimal_v6))
+                effective_scene = temp_scene_path
+
+        try:
+            if effective_scene is not None and effective_scene.is_file():
+                web_cmd = [
+                    sys.executable,
+                    str(root / "tools" / "sketch_web.py"),
+                    str(effective_scene),
+                    str(entry_html),
+                    str(resolved_entry),
+                    "--og-image",
+                    og_ref,
+                    "--og-description",
+                    og_description or web_sec.get("og_description", ""),
+                    "--write-manifest",
+                ]
+                if og_url:
+                    web_cmd.extend(["--og-url", og_url])
+                if audio_wasm is not None and audio_wasm.is_file():
+                    web_cmd.extend(["--audio-wasm", str(audio_wasm)])
+                if hosted:
+                    web_cmd.append("--hosted")
+                commands.append(web_cmd)
+                if not dry_run:
+                    res = subprocess.run(web_cmd, capture_output=True, text=True, check=False)
+                    executed.append({"cmd": web_cmd, "returncode": res.returncode})
+                    if res.returncode != 0:
+                        raise RuntimeError(f"sketch_web.py failed: {res.stderr or res.stdout}")
+                    artifacts.append(str(entry_html))
+        finally:
+            if temp_scene_path is not None:
+                temp_scene_path.unlink(missing_ok=True)
 
         snippet = build_embed_snippet(
             "./index.html",
@@ -1636,6 +1911,7 @@ def publish_project(
             title=title,
             remix=True,
             pause_offscreen=True,
+            ghost=resolved_ghost or None,
         )
         snippet_path = dest / "embed-snippet.html"
         _write_text_file(snippet_path, snippet + "\n")
@@ -1654,6 +1930,8 @@ def publish_project(
             "hosted": hosted,
             "og_image": og_ref,
             "og_description": og_description or web_sec.get("og_description", ""),
+            "ghost": resolved_ghost,
+            "audio_wasm": str(audio_wasm) if (audio_wasm is not None and audio_wasm.is_file()) else "",
             "embed_snippet": snippet,
             "deploy": deploy,
             "dry_run": dry_run,
@@ -1911,6 +2189,8 @@ def _cmd_publish(argv: Sequence[str]) -> int:
     p.add_argument("--og-image", default="", help="For web: OpenGraph preview PNG path or URL.")
     p.add_argument("--og-description", default="", help="For web: OpenGraph description.")
     p.add_argument("--og-url", default="", help="For web: canonical OpenGraph URL.")
+    p.add_argument("--ghost", default="", help="For web: optional .flrp file or #ghost= token for embed snippet.")
+    p.add_argument("--audio-wasm", type=Path, default=None, help="For web: optional compiled wasm32 AudioWorklet .wasm module.")
     p.add_argument("--deploy", default="none", choices=("none", "gh-pages", "cloudflare"), help="Optional web deploy target.")
     p.add_argument("--ssh", default="", help="For steamdeck: SSH destination (e.g. deck@steamdeck).")
     p.add_argument("--remote-dir", default="", help="For steamdeck: remote deployment directory.")
@@ -1935,6 +2215,8 @@ def _cmd_publish(argv: Sequence[str]) -> int:
             og_image=args.og_image,
             og_description=args.og_description,
             og_url=args.og_url,
+            ghost=args.ghost,
+            audio_wasm=args.audio_wasm,
             deploy=args.deploy,
             ssh_target=args.ssh,
             remote_dir=args.remote_dir,
@@ -2109,6 +2391,17 @@ def _cmd_doctor(argv: Sequence[str]) -> int:
     return 0
 
 
+def _delegate_flint_sh(subcommand: str, rest: Sequence[str], root: Path = ROOT) -> int:
+    """Delegates engine lifecycle commands (`sketch`, `studio`, `mcp`, `lab`, `gate`, etc.) to `tools/flint.sh`."""
+    flint_sh = root / "tools" / "flint.sh"
+    if not flint_sh.is_file():
+        sys.stderr.write(f"[flint] ERROR: Missing {flint_sh}; cannot run '{subcommand}'.\n")
+        return 1
+    cmd = ["bash", str(flint_sh), subcommand, *rest]
+    res = subprocess.run(cmd, check=False)
+    return int(res.returncode)
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv and raw_argv[0] in CLI_SUBCOMMANDS:
@@ -2123,6 +2416,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if sub == "version":
             print(f"flint {FLINT_CLI_VERSION}")
             return 0
+    if raw_argv and raw_argv[0] in DELEGATED_FLINT_SH_COMMANDS:
+        return _delegate_flint_sh(raw_argv[0], raw_argv[1:], root=ROOT)
+    if raw_argv and raw_argv[0] == "help":
+        print(f"Flint Engine v{FLINT_CLI_VERSION} Global CLI")
+        print("Native commands:   " + ", ".join(CLI_SUBCOMMANDS))
+        print("Engine commands:   " + ", ".join(DELEGATED_FLINT_SH_COMMANDS))
+        print("E2E test runner:   --list | --check-orphans | --suite <name> | --tier <1..5|all>")
+        return 0
 
     parser = build_parser()
     args = parser.parse_args(_normalize_argv(raw_argv))

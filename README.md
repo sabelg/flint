@@ -1,30 +1,44 @@
-# Flint Engine
+# Flint Engine v5
 
-**Flint** (`flint`) is a standalone, **zero-C-dependency**, pure **Mojo 1.2** 2D & 3D game engine and Creative 3D authoring platform (~307k LOC across 24 packages under `src/flint/`).
+**Flint** (`flint`) is a standalone, **zero-C-dependency**, pure **Mojo 1.2** 2D & 3D game engine, AI-native Studio, and Creative 3D authoring platform (~336k+ LOC across 24 packages under `src/flint/`).
 
-Every subsystem — from direct Wayland/X11/DRM-KMS windowing, PipeWire/PulseAudio & ALSA audio, `futex` work-stealing job graphs, generational hybrid archetype/sparse-set ECS (`flint.ecs`), TrueType/OpenType SDF font baking, glTF 2.0 PBR & skeletal animation, XPBD/TGS physics solvers, Recast-style NavMesh & ORCA crowds, and LDR-FLIP perceptual image diffing, all the way down to **Vulkan 1.3 dynamic rendering with hand-emitted SPIR-V shaders (`flint.render`)** and **Creative 3D `Stage3D` sketching (`flint.sketch`)** — is written in 100% pure Mojo.
+Every subsystem — from direct Wayland/X11/DRM-KMS windowing, PipeWire/PulseAudio & ALSA audio, `futex` work-stealing job graphs, generational hybrid archetype/sparse-set ECS (`flint.ecs`), TrueType/OpenType SDF font baking, glTF 2.0 PBR & skeletal animation, XPBD/TGS physics solvers, Recast-style NavMesh & ORCA crowds, and LDR-FLIP perceptual image diffing, all the way down to **Vulkan 1.3 dynamic rendering with hand-emitted SPIR-V shaders (`flint.render`)**, **pure-Mojo WGSL / GLSL ES 3.00 transpilation**, **freestanding `wasm32` WebGL2 + AudioWorklet publishing**, and **MAX GPU neural-graphics & physical-AI kernels (`flint.ml`)** — is written in 100% pure Mojo.
 
 ---
 
-## Highlights
+## 60-Second Onboarding (`flint` Global CLI)
 
-- **Creative 3D & `Stage3D` Sketching (`flint.sketch`, Track B)**:
-  - Author interactive 3D scenes, procedural geometry, PBR/glass/cel/custom `SurfaceShader` materials (`flint.render.surface_shader`), and live `TweakPanel` (F6) controls in compact Mojo sketches.
-  - Sub-second `.so` hot-reload via `SketchHostContext` (`flint.sketch.host`) that preserves window, camera pose, and tweak overrides across saves, plus single-file offline WebGL 2 / WebAssembly export (`--web`, `--web-preview`, `--web-runtime`, `--web-hosted`) and live browser streaming (`--web-live`).
-- **Pure Mojo 1.2, Zero Wrapper Libraries**: No GLFW, SDL, OpenGL, glslang, shaderc, miniaudio, freetype, ENet, or Box2D/Jolt C++ wrappers.
-- **Scalable 3-Tier Rendering (`flint.render.render_world.ScalableRenderer`)**:
-  - **Tier 0 (`SimdCanvas`, `flint.render.simd_canvas`)**: 8-wide SIMD CPU software rasterizer with depth buffer for instant startup, GPU-less CI, and deterministic headless PNG screenshots.
-  - **Tier 1 / Tier 2 (`FlintAaaVulkanRenderer`, `flint.render.aaa_renderer`)**: Native Vulkan 1.3 dynamic renderer with meshlet visibility buffer, bindless BCn textures, clustered lighting, virtual shadow maps (VSM), hardware ray-query shadows/reflections/GI with SVGF & ReBLUR denoising, TSR, atmosphere, froxel fog, water, glass, NPR cel/outline, GPU particles, GPU SDF UI, and a Mojo-to-SPIR-V material/shader pipeline (`spirv.mojo`, `shader_dsl.mojo`, `material_graph.mojo`, `surface_shader.mojo`).
-- **Native Asset Pipeline, `.flpk` VFS & Replays (`flint.assets`, `flint.procedural`)**:
-  - Procedural shapes, textures, noise, SubD, loft/bevel, ArchKit, foliage, and rigged crowds (`flint.procedural`), glTF 2.0 `.glb` reader/writer (`glb_native`, `glb_writer`), `.flmat` shared materials, mmap `.flpk` v3 packager (`tools/flint.sh pack`), incremental SHA-256 cooker, LZ4 checkpoints, and deterministic input replay streams.
-- **Spatial Audio & Live Pattern Synth (`flint.audio`, `flint.cycles`, `flint.platform.audio`)**:
-  - Multithreaded lock-free `AudioServer` with Woodworth HRTF, QOA 5:1 codec, BVH8 raycast acoustics/Sabine RT60, BS.1770 LUFS limiter, direct PipeWire/PulseAudio + ALSA output, and TidalCycles-style live coding (`flint.sh cycles`).
-- **Native Mojo ML & Asset Authoring (`flint.ml`)**:
-  - Pure-Mojo ONNX loader/interpreter with MAX `max.gpu` matrix products, MotionBricks SOMA motion inbetweening, GEM-X & RGBMocap pipelines, **Hi3D geometry refinement** ([examples/hi3d/README.md](examples/hi3d/README.md)), and **UltraTex material generation** ([examples/ultratex/README.md](examples/ultratex/README.md)).
-- **Flint Studio, DevTools & MCP v2 (`flint.studio`, `flint.devtools`)**:
-  - Visual scene editor (`tools/flint.sh studio`), in-game `TweakPanel` (`F6`), `~` `DevConsole`, `F2` profiler, `F3` memory inspector, `inotify` hot reload, `LDR-FLIP` perceptual diffing, and an `AF_UNIX`/stdio **MCP v2** JSON-RPC server (`flint.devtools.mcp_v2`).
-- **Standalone Zero-Leak Gate (`tools/sync_from_deepsong.sh`)**:
-  - Enforces strict engine/game separation (`0` `gameplay.*` or `world.*` imports in `src/flint/`).
+Install the global `flint` command from this checkout (or a GitHub Release SDK tarball) and publish your first interactive 3D web experience in 3 commands:
+
+```bash
+pixi install
+bash tools/install.sh --from-checkout .   # installs ~/.local/bin/flint
+flint doctor --fix                        # checks Mojo 1.2, Vulkan ICD, inotify, chrpath & ACP agents
+
+flint new ../my-demo --template sketch    # templates: sketch | web-interactive | studio-game | multiplayer-sandbox | plugin-kit
+cd ../my-demo
+flint sketch main.mojo                    # sub-second .so hot-reload Vulkan 3D window (F6 tweaks)
+flint publish web --project .             # builds hosted HTML, OG card, <flint-stage> snippet & manifest
+```
+
+---
+
+## Highlights & v5 Superpowers
+
+- **Closed-Loop AI-Native Studio & MCP v2 (`flint.studio`, `flint.devtools`)**:
+  - Visual editor (`flint studio`), in-game `TweakPanel` (`F6`), `~` `DevConsole`, `F2` profiler, `F3` memory inspector, `inotify` hot reload, `LDR-FLIP` perceptual diffing, and an `AF_UNIX`/stdio **MCP v2** JSON-RPC server (`flint mcp`) with inline base64 PNG `render.capture_multiview` + Set-of-Mark badges, `scene.inspect_semantic`, deterministic `scene.solve_layout`, `tweaks.list`/`tweaks.set`, live `flint://` resources, and 100×-realtime `pie.run_playtest`.
+- **ShaderDsl v2 Multi-Target Transpiler & Stylized Lookdev (`flint.render`)**:
+  - Author inline pure-Mojo `SurfaceShader` materials compiling zero-dependency to native **Vulkan SPIR-V**, **WGSL**, and **GLSL ES 3.00** (`shader_transpile.mojo`), with 16-bit bindless textures (`0..4095`), live `ShaderParamBlock` UBOs, 32³ Adobe `.cube` 3D LUTs (`aaa_post_tsr.mojo`), and expressive crease-ink, anisotropic Kuwahara, cross-hatch & halftone passes (`sketch_effects.mojo`).
+- **Zero-NPM Browser Publishing, `<flint-stage>` & Unified `.flrp` V4 Ghosts (`flint.sketch`, `flint.assets.flrp_ghost`)**:
+  - Cross-origin `<flint-stage>` Web Component (`tools/flint-viewer.mjs`) over `MessageChannel` RPC v2 with `IntersectionObserver` offscreen pausing, client-side `#remix=` camera/tweak links, unified `.flrp` V4 binary + JSON-envelope `#ghost=` replay racing (shared across `RollbackSession`, `FlintReplayStream`, and browser HUD), pure-Mojo LZW GIF89a turntables (`stage_capture.mojo`), and multi-target `flint publish web|steamdeck|appimage|flatpak|itch`.
+- **Zero-WAV Spatial Audio, SIMD8 Modal Foley & Real `wasm32` AudioWorklet (`flint.audio`, `flint.cycles`)**:
+  - Multithreaded lock-free `AudioServer` with Woodworth HRTF, QOA 5:1 codec, BVH8 raycast acoustics / slewed Sabine RT60 room probes, BS.1770 LUFS limiter, SIMD8 `ModalFoleyBank` (`foley.mojo`), reactive `Cycles` live-coding synth (`flint cycles`), and freestanding `wasm32` `AudioWorklet` synthesis (`src/flint/audio/wasm_worklet.mojo` compiled via `tools/sketch_wasm.py --mode audio-worklet`, zero COOP/COEP headers).
+- **Living Worlds Procedural PCG & GPU Foliage (`flint.procedural`, `flint.render`)**:
+  - SDF CSG with QEF Dual Contouring (`sdf.mojo`), slope/altitude/moisture `biome_scatter.mojo`, procedural AO/cavity/wetness `weathering.mojo`, 500K indirect GPU foliage (`aaa_foliage_field.mojo`), SubD/ArchKit/loft-bevel/rigged crowds, glTF 2.0 `.glb` reader/writer, `.flmat`, and mmap `.flpk` v3 VFS.
+- **Native Mojo + MAX GPU Superpowers (`flint.ml`, `flint.anim`)**:
+  - Pure-Mojo ONNX runtime + MAX `max.gpu` kernels, Vulkan ↔ MAX GPU external memory/timeline interop (`vk_interop.mojo`), Online Neural Radiance Cache (`neural_nrc.mojo`), differentiable photo-to-PBR material fitting (`diff_material.mojo`), `FlintGym` batched RL environments (`flintgym.mojo`), MotionBricks SOMA neural inbetweening (`neural_motion.mojo`), GEM-X, RGBMocap, **Hi3D** ([examples/hi3d/README.md](examples/hi3d/README.md)), and **UltraTex** ([examples/ultratex/README.md](examples/ultratex/README.md)).
+- **Pure Mojo 1.2, Zero Wrapper Libraries & Standalone Gate**:
+  - Zero C/C++ wrapper libraries (no GLFW, SDL, OpenGL, shaderc, miniaudio, freetype, ENet, or Box2D/Jolt), strict `-O3 --fp-mode contract=off --Werror` gate (`flint gate`), and `0` downstream game imports in `src/flint/`.
 
 ---
 
@@ -177,7 +191,7 @@ The Windows WSL2 bundle includes `Play-WSL.cmd`. Run it on a Windows machine wit
 
 ## Repository Layout
 
-`src/flint/` contains **24** pure-Mojo packages (~307k LOC; see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the complete map):
+`src/flint/` contains **24** pure-Mojo packages (~336k+ LOC; see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the complete map):
 
 | Path | Purpose |
 | :--- | :--- |
@@ -186,18 +200,18 @@ The Windows WSL2 bundle includes `Play-WSL.cmd`. Run it on a Windows machine wit
 | `src/flint/app/` | `EngineApp`, 8-stage `Schedule` (component + resource conflict tracking), `Resources`, `GameFlow`, `HotReloadHost`, `FlintPluginApiV2` |
 | `src/flint/platform/` | Direct Wayland, X11, DRM/KMS, Vulkan 1.3 loader, `evdev` gamepads, PipeWire/PulseAudio + ALSA `NativeAudio` |
 | `src/flint/scene/` | Transform hierarchy, `ComponentRegistry` codecs, `.flscn`/`.flscnb` scenes with migrations, nested `.flprefab` |
-| `src/flint/assets/` | `AssetServer`, `.flpk` v3 mmap VFS, JSON/PNG/JPEG/HDR/KTX2/BCn/glTF 2.0 codecs, `.flmat`, incremental cooker, `inotify` watcher |
-| `src/flint/render/` | `ScalableRenderer` (`SimdCanvas` Tier 0 + `FlintAaaVulkanRenderer` Vulkan 1.3 VisBuffer/RT/VSM/TSR/SVGF), SPIR-V emitters, `SurfaceShader`, `LDR-FLIP` |
-| `src/flint/sketch/` | Creative 3D `Stage3D`, `SketchHostContext`, `.so` hot-reload guest bridge, WebGL 2 / Wasm export helpers |
-| `src/flint/procedural/` | Parametric `shapes`, `textures`, `noise`, `subd`, `loft_bevel`, `arch_kit`, `foliage`, `crowd_rig` |
-| `src/flint/physics/`, `nav/`, `ai/`, `anim/`, `camera/` | XPBD/TGS rigid bodies, convex/heightfield colliders, Recast-style `NavMesh` & ORCA crowds, `BehaviorTree`, `.flanim`/IK/ragdoll, `CameraRig` |
-| `src/flint/audio/`, `cycles/`, `net/`, `ml/` | Spatial `AudioServer` (HRTF, QOA, RT60), `CyclesEngine`, dual-stack UDP/rollback netcode, ONNX/MAX GPU/MotionBricks/GEM-X/RGBMocap/Hi3D/UltraTex |
+| `src/flint/assets/` | `AssetServer`, `.flpk` v3 mmap VFS, JSON/PNG/JPEG/HDR/KTX2/BCn/glTF 2.0 codecs, `.flmat`, `.flrp` V4 unified replay/ghost codec (`flrp_ghost`, `replay_stream`), incremental cooker, `inotify` watcher |
+| `src/flint/render/` | `ScalableRenderer` (`SimdCanvas` Tier 0 + `FlintAaaVulkanRenderer` Vulkan 1.3 VisBuffer/RT/VSM/TSR/SVGF), SPIR-V/WGSL/GLSL ES 3.00 transpiler (`shader_transpile`), `SurfaceShader`, 32³ `.cube` LUTs, stylized Kuwahara/ink/hatch (`sketch_effects`), 500K GPU foliage (`aaa_foliage_field`), `LDR-FLIP` |
+| `src/flint/sketch/` | Creative 3D `Stage3D`, `SketchHostContext`, `.so` hot-reload guest bridge, pure-Mojo LZW GIF89a turntable & A/B split capture (`stage_capture`), WebGL 2 / Wasm export helpers |
+| `src/flint/procedural/` | Parametric `shapes`, `textures`, `noise`, `sdf` (CSG + QEF Dual Contouring), `biome_scatter`, `weathering`, `layout_solver`, `subd`, `loft_bevel`, `arch_kit`, `foliage`, `crowd_rig` |
+| `src/flint/physics/`, `nav/`, `ai/`, `anim/`, `camera/` | XPBD/TGS rigid bodies, convex/heightfield colliders, Recast-style `NavMesh` & ORCA crowds, `BehaviorTree`, `.flanim`/IK/ragdoll/`neural_motion`, `CameraRig` |
+| `src/flint/audio/`, `cycles/`, `net/`, `ml/` | Spatial `AudioServer` (HRTF, QOA, RT60), SIMD8 `foley`, freestanding `wasm_worklet`, `CyclesEngine`, dual-stack UDP/GGPO `RollbackSession` + `.flrp` V4, ONNX/MAX GPU `vk_interop`/`neural_nrc`/`diff_material`/`flintgym`/MotionBricks/GEM-X/RGBMocap/Hi3D/UltraTex |
 | `src/flint/ui/`, `text/`, `input/` | Flexbox `UiContext` & `DockSpace`, TrueType/OpenType SDF text shaping, `InputMap` actions & contexts |
-| `src/flint/studio/`, `devtools/`, `lab/` | Flint Studio visual editor, `TweakPanel` (F6), MCP v2 server (`flint.devtools.mcp_v2`), `EngineBenchSuite` |
+| `src/flint/studio/`, `devtools/`, `lab/` | Flint Studio visual editor, `TweakPanel` (F6), closed-loop MCP v2 server (`flint.devtools.mcp_v2`), `EngineBenchSuite` |
 | `examples/minimal_spark/` | Flagship ~718-line 3D crystal + 2,048 parallel SIMD depth-sprite + audio + DevTools showcase |
-| [Character course](examples/character_course/README.md) | Play or capture full-body locomotion, moving-deck foot placement and ragdoll recovery with `bash tools/flint.sh character-course` |
-| `tests/` | Unit, E2E, v5 subsystem, Studio, and Creative 3D verification suites (`bash tools/flint.sh test` / `tools/ci.sh`) |
-| `tools/` | `flint.sh` unified CLI, `ci.sh` CI runner, `sketch_web.py`/`sketch_hosted.py` web exporters, `sync_from_deepsong.sh` |
+| [Character course](examples/character_course/README.md) | Play or capture full-body locomotion, moving-deck foot placement and ragdoll recovery with `flint character-course` |
+| `tests/` | Unit, E2E, v5 subsystem, Studio, and Creative 3D verification suites (`flint test` / `tools/ci.sh`) |
+| `tools/` | `flint_cli.py` global CLI, `install.sh` installer, `flint.sh` lifecycle runner, `sketch_wasm.py` (sketch + `audio-worklet` wasm32 compiler), `sketch_web.py`/`sketch_hosted.py`/`flint-viewer.mjs`/`sketch_audio_worklet.js` |
 
 ---
 

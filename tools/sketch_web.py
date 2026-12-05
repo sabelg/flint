@@ -25,6 +25,7 @@ CORE_RUNTIME_FILES = (
     "sketch_walk.js",
     "sketch_edits.js",
     "sketch_embed_bridge.js",
+    "sketch_audio_worklet.js",
 )
 
 PUBLIC_RUNTIME_SYMBOLS = (
@@ -43,6 +44,7 @@ PUBLIC_RUNTIME_SYMBOLS = (
     "attachFlintViewer",
     "createFlintWalkControls",
     "createFlintSpatialAudio",
+    "createFlintAudioWorklet",
     "flintAudioCamera",
     "createFlintLights",
     "loadFlintRuntime",
@@ -52,6 +54,7 @@ PUBLIC_RUNTIME_SYMBOLS = (
 
 COMPAT_WINDOW_SYMBOLS = (
     "createFlintSpatialAudio",
+    "createFlintAudioWorklet",
     "createFlintWalkControls",
     "flintAudioCamera",
     "FlintSceneEdits",
@@ -260,6 +263,7 @@ def main(argv=None):
     parser.add_argument("--og-url", default="", help="Canonical OpenGraph URL.")
     parser.add_argument("--embed-origins", default="*", help="Comma-separated allowed parent origins for <flint-stage> RPC.")
     parser.add_argument("--custom-shader", type=Path, default=None, help="Optional GLSL ES 3.00 custom surface shader snippet file.")
+    parser.add_argument("--audio-wasm", type=Path, default=None, help="Optional compiled wasm32 AudioWorklet .wasm module to embed.")
     parser.add_argument("--write-manifest", action="store_true", help="Write sidecar <stem>.publish.json metadata.")
     args = parser.parse_args(argv)
     source, destination, entry = args.source, args.destination, args.entry
@@ -299,6 +303,12 @@ def main(argv=None):
             "<!-- FLINT_WASM_RUNTIME -->",
             f'<script id="flint-clips" type="application/octet-stream">{encoded}</script>\n'
             f"<script>{player}</script>\n<!-- FLINT_WASM_RUNTIME -->",
+        )
+    if args.audio_wasm and args.audio_wasm.is_file():
+        audio_b64 = base64.b64encode(args.audio_wasm.read_bytes()).decode("ascii")
+        page = page.replace(
+            "<!-- FLINT_WASM_RUNTIME -->",
+            f'<script id="flint-audio-wasm" type="application/octet-stream">{audio_b64}</script>\n<!-- FLINT_WASM_RUNTIME -->',
         )
     if args.runtime:
         module = base64.b64encode(wasm).decode("ascii")
@@ -358,6 +368,11 @@ def main(argv=None):
     _print_downgrade_manifest(meta)
     if args.write_manifest:
         from sketch_hosted import build_embed_snippet, write_hosted_manifest
+        if args.hosted:
+            viewer_src = Path(__file__).with_name("flint-viewer.mjs")
+            viewer_dst = destination.parent / "flint-viewer.mjs"
+            if viewer_src.is_file() and (not viewer_dst.exists() or viewer_src.resolve() != viewer_dst.resolve()):
+                shutil.copy2(viewer_src, viewer_dst)
         snippet = build_embed_snippet(
             destination.name,
             poster=og_image_resolved or None,

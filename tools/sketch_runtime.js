@@ -1,5 +1,5 @@
 // Browser imports for the freestanding Mojo sketch callback.
-async function loadFlintRuntime(moduleSource, canvas, {scene, clips, geometry, lights, camera, pick, paint, shadows, spotShadow}) {
+async function loadFlintRuntime(moduleSource, canvas, {scene, clips, geometry, lights, camera, pick, paint, shadows, spotShadow, ghost, audioWorklet}) {
   const edits = new Map();
   const keys = new Set();
   let pointerX = -1,
@@ -105,6 +105,48 @@ async function loadFlintRuntime(moduleSource, canvas, {scene, clips, geometry, l
     flint_pointer_down: () => Number(pressed),
     flint_pointer_x: () => pointerX,
     flint_pointer_y: () => pointerY,
+    flint_ghost_record: (t, x, y, z, yaw) => {
+      const controller = ghost || globalThis.flintGhost;
+      if (
+        !controller ||
+        typeof controller.recordSample !== "function" ||
+        ![t, x, y, z, yaw].every(Number.isFinite)
+      ) {
+        return 0;
+      }
+      controller.recordSample(t, x, y, z, yaw);
+      return 1;
+    },
+    flint_ghost_sample: (t, outPtr) => {
+      const controller = ghost || globalThis.flintGhost;
+      if (!controller || typeof controller.sampleAt !== "function" || !Number.isFinite(t)) {
+        return 0;
+      }
+      const pose = controller.sampleAt(t);
+      if (!pose) return 0;
+      const addr = outPtr >>> 0;
+      const buffer = instance.exports.memory.buffer;
+      if (addr === 0 || (addr & 3) !== 0 || addr + 20 > buffer.byteLength) return 0;
+      const out = new Float32Array(buffer, addr, 5);
+      out[0] = pose.x;
+      out[1] = pose.y;
+      out[2] = pose.z;
+      out[3] = pose.yaw;
+      out[4] = pose.deltaSec;
+      return 1;
+    },
+    flint_audio_note_on: (voiceKind, midiOrHz, velocity, pan, durationSec) => {
+      const worklet = audioWorklet || globalThis.flintAudioWorklet;
+      if (!worklet || typeof worklet.noteOn !== "function") return 0;
+      worklet.noteOn(voiceKind | 0, midiOrHz, velocity, pan, durationSec);
+      return 1;
+    },
+    flint_audio_set_param: (paramId, value) => {
+      const worklet = audioWorklet || globalThis.flintAudioWorklet;
+      if (!worklet || typeof worklet.setParam !== "function") return 0;
+      worklet.setParam(paramId | 0, value);
+      return 1;
+    },
   };
   // LLVM emits these scalar libc symbols for Mojo's math functions on wasm32.
   // WebAssembly performs f32 parameter and result conversion at the import boundary.
@@ -130,6 +172,7 @@ async function loadFlintRuntime(moduleSource, canvas, {scene, clips, geometry, l
     fmax: (x, y) =>
       Number.isNaN(x) ? y : Number.isNaN(y) ? x : Math.max(x, y),
     hypot: Math.hypot,
+    fma: (a, b, c) => a * b + c,
   };
   for (const [name, operation] of Object.entries(math)) {
     env[name] = env[name + "f"] = operation;

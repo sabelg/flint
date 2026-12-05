@@ -18,7 +18,9 @@ from urllib.parse import quote
 MAX_GHOST_BYTES = 16384
 FLRP_MAGIC = b"FLRP"
 FLRP_VERSION = 1
+FLRP_VERSION_V4 = 4
 FLRP_FLAG_QUANTIZED = 1
+FLRP_FLAG_HAS_TRACK_NAMES = 2
 
 
 def has_wasm_imports(module):
@@ -211,14 +213,7 @@ def decode_remix_hash(hash_value: str) -> dict:
     return data
 
 
-def encode_flrp_ghost(samples, *, fps: int = 10, seed: int = 0, quantized: bool = True) -> bytes:
-    """Encodes ghost pose samples `(time_sec, x, y, z, yaw)` into compact binary `.flrp` v1."""
-    rows = list(samples)
-    if len(rows) > 65535:
-        raise ValueError("FLRP v1 supports at most 65535 samples")
-    flags = FLRP_FLAG_QUANTIZED if quantized else 0
-    out = bytearray()
-    out.extend(struct.pack("<4sHHHHI", FLRP_MAGIC, FLRP_VERSION, flags, max(1, int(fps)), len(rows), int(seed) & 0xFFFFFFFF))
+def _encode_flrp_samples(out: bytearray, rows, *, quantized: bool) -> None:
     if quantized:
         prev_t_ms = 0
         for idx, row in enumerate(rows):
@@ -235,21 +230,11 @@ def encode_flrp_ghost(samples, *, fps: int = 10, seed: int = 0, quantized: bool 
         for row in rows:
             t_sec, x, y, z, yaw = (float(row[0]), float(row[1]), float(row[2]), float(row[3]), float(row[4]))
             out.extend(struct.pack("<5f", t_sec, x, y, z, yaw))
-    if len(out) > MAX_GHOST_BYTES:
-        raise ValueError(f"FLRP ghost payload exceeds URL cap ({len(out)} > {MAX_GHOST_BYTES} bytes)")
-    return bytes(out)
 
 
-def decode_flrp_ghost(data: bytes) -> dict:
-    """Decodes a binary `.flrp` v1 ghost replay payload."""
-    if len(data) < 16:
-        raise ValueError("FLRP payload too short")
-    magic, version, flags, tick_hz, count, seed = struct.unpack_from("<4sHHHHI", data, 0)
-    if magic != FLRP_MAGIC or version != FLRP_VERSION:
-        raise ValueError(f"Unsupported FLRP header: {magic!r} v{version}")
-    cursor = 16
+def _decode_flrp_samples(data: bytes, cursor: int, count: int, *, quantized: bool) -> tuple[list, int]:
     samples = []
-    if flags & FLRP_FLAG_QUANTIZED:
+    if quantized:
         if cursor + count * 10 > len(data):
             raise ValueError("Truncated quantized FLRP payload")
         cur_ms = 0
@@ -264,13 +249,189 @@ def decode_flrp_ghost(data: bytes) -> dict:
         for _ in range(count):
             samples.append(list(struct.unpack_from("<5f", data, cursor)))
             cursor += 20
+    return samples, cursor
+
+
+def encode_flrp_ghost(samples, *, fps: int = 10, seed: int = 0, quantized: bool = True) -> bytes:
+    """Encodes ghost pose samples `(time_sec, x, y, z, yaw)` into compact binary `.flrp` v1."""
+    rows = list(samples)
+    if len(rows) > 65535:
+        raise ValueError("FLRP v1 supports at most 65535 samples")
+    flags = FLRP_FLAG_QUANTIZED if quantized else 0
+    out = bytearray()
+    out.extend(struct.pack("<4sHHHHI", FLRP_MAGIC, FLRP_VERSION, flags, max(1, int(fps)), len(rows), int(seed) & 0xFFFFFFFF))
+    _encode_flrp_samples(out, rows, quantized=quantized)
+    if len(out) > MAX_GHOST_BYTES:
+        raise ValueError(f"FLRP ghost payload exceeds URL cap ({len(out)} > {MAX_GHOST_BYTES} bytes)")
+    return bytes(out)
+
+
+def encode_flrp_v4(tracks, *, fps: int = 10, seed: int = 0, quantized: bool = True) -> bytes:
+    """Encodes 1..4 named ghost pose tracks into unified binary `.flrp` V4."""
+    track_list = list(tracks)
+    if len(track_list) > 65535:
+        raise ValueError("FLRP v4 supports at most 65535 tracks")
+    flags = (FLRP_FLAG_QUANTIZED if quantized else 0) | FLRP_FLAG_HAS_TRACK_NAMES
+    out = bytearray()
+    out.extend(struct.pack("<4sHHHHI", FLRP_MAGIC, FLRP_VERSION_V4, flags, max(1, int(fps)), len(track_list), int(seed) & 0xFFFFFFFF))
+    for idx, track in enumerate(track_list):
+        if isinstance(track, dict):
+            name = str(track.get("name", f"ghost_{idx}"))
+            rows = list(track.get("samples") or [])
+        else:
+            name = f"ghost_{idx}"
+            rows = list(track)
+        name_bytes = name.encode("utf-8")[:255]
+        if len(rows) > 65535:
+            raise ValueError("FLRP v4 track exceeds 65535 samples")
+        out.extend(struct.pack("<HH", len(name_bytes), len(rows)))
+        out.extend(name_bytes)
+        _encode_flrp_samples(out, rows, quantized=quantized)
+    if len(out) > MAX_GHOST_BYTES:
+        raise ValueError(f"FLRP v4 ghost payload exceeds URL cap ({len(out)} > {MAX_GHOST_BYTES} bytes)")
+    return bytes(out)
+
+
+def encode_flrp_json_envelope(tracks, *, fps: int = 10, seed: int = 0) -> bytes:
+    """Encodes unified `.flrp` V4 JSON envelope shared with native Mojo & browser viewer."""
+    norm_tracks = []
+    for idx, track in enumerate(tracks):
+        if isinstance(track, dict):
+            name = str(track.get("name", f"ghost_{idx}"))
+            rows = [[round(float(v), 5) for v in row[:5]] for row in (track.get("samples") or [])]
+        else:
+            name = f"ghost_{idx}"
+            rows = [[round(float(v), 5) for v in row[:5]] for row in track]
+        norm_tracks.append({"name": name, "samples": rows})
+    payload = {
+        "format": "flrp",
+        "version": FLRP_VERSION_V4,
+        "fps": max(1, int(fps)),
+        "seed": int(seed) & 0xFFFFFFFF,
+        "tracks": norm_tracks,
+        "samples": norm_tracks[0]["samples"] if norm_tracks else [],
+    }
+    raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    if len(raw) > MAX_GHOST_BYTES:
+        raise ValueError(f"FLRP JSON envelope exceeds URL cap ({len(raw)} > {MAX_GHOST_BYTES} bytes)")
+    return raw
+
+
+def decode_flrp_ghost(data: bytes) -> dict:
+    """Decodes binary `.flrp` v1/v4 or `.flrp` JSON-envelope ghost replay payloads."""
+    stripped = data.lstrip()
+    if stripped.startswith(b"{"):
+        obj = json.loads(stripped.decode("utf-8"))
+        if not isinstance(obj, dict) or str(obj.get("format", "flrp")).lower() != "flrp":
+            raise ValueError("Invalid FLRP JSON envelope")
+        tracks = obj.get("tracks")
+        if isinstance(tracks, list) and tracks:
+            primary = tracks[0].get("samples", []) if isinstance(tracks[0], dict) else []
+        else:
+            primary = obj.get("samples") or []
+            tracks = [{"name": "ghost", "samples": primary}]
+        return {
+            "format": "flrp",
+            "version": int(obj.get("version", FLRP_VERSION_V4)),
+            "flags": 0,
+            "fps": int(obj.get("fps", 10)),
+            "seed": int(obj.get("seed", 0)),
+            "samples": primary,
+            "tracks": tracks,
+        }
+    if len(data) < 16:
+        raise ValueError("FLRP payload too short")
+    magic, version, flags, tick_hz, count, seed = struct.unpack_from("<4sHHHHI", data, 0)
+    if magic != FLRP_MAGIC or version not in (FLRP_VERSION, FLRP_VERSION_V4):
+        raise ValueError(f"Unsupported FLRP header: {magic!r} v{version}")
+    cursor = 16
+    quantized = bool(flags & FLRP_FLAG_QUANTIZED)
+    if version == FLRP_VERSION:
+        samples, cursor = _decode_flrp_samples(data, cursor, count, quantized=quantized)
+        return {
+            "format": "flrp",
+            "version": version,
+            "flags": flags,
+            "fps": tick_hz,
+            "seed": seed,
+            "samples": samples,
+            "tracks": [{"name": "ghost", "samples": samples}],
+        }
+    tracks = []
+    for _ in range(count):
+        if cursor + 4 > len(data):
+            raise ValueError("Truncated FLRP v4 track header")
+        name_len, sample_count = struct.unpack_from("<HH", data, cursor)
+        cursor += 4
+        if cursor + name_len > len(data):
+            raise ValueError("Truncated FLRP v4 track name")
+        name = data[cursor : cursor + name_len].decode("utf-8", errors="replace")
+        cursor += name_len
+        t_samples, cursor = _decode_flrp_samples(data, cursor, sample_count, quantized=quantized)
+        tracks.append({"name": name, "samples": t_samples})
     return {
         "format": "flrp",
         "version": version,
         "flags": flags,
         "fps": tick_hz,
         "seed": seed,
-        "samples": samples,
+        "samples": tracks[0]["samples"] if tracks else [],
+        "tracks": tracks,
+    }
+
+
+def wrap_angle_pi(rad: float) -> float:
+    """Wraps an angle delta in radians into [-pi, pi] for shortest-arc interpolation."""
+    return math.atan2(math.sin(rad), math.cos(rad))
+
+
+def sample_ghost_split(samples, time_sec: float, player_pos=None, player_elapsed: float | None = None) -> dict | None:
+    """Samples a ghost track with shortest-arc yaw interpolation and `deltaSec = ghostElapsed - playerElapsed`."""
+    rows = list(samples or [])
+    if not rows:
+        return None
+    duration = max(0.001, float(rows[-1][0]))
+    t = float(time_sec) % duration
+    lo, hi = 0, len(rows) - 1
+    while lo + 1 < hi:
+        mid = (lo + hi) >> 1
+        if float(rows[mid][0]) <= t:
+            lo = mid
+        else:
+            hi = mid
+    a = rows[lo]
+    b = rows[min(len(rows) - 1, lo + 1)]
+    span = max(1e-5, float(b[0]) - float(a[0]))
+    u = max(0.0, min(1.0, (t - float(a[0])) / span))
+    yaw = float(a[4]) + wrap_angle_pi(float(b[4]) - float(a[4])) * u
+    ghost_elapsed = t
+    if player_pos is not None and len(rows) >= 2:
+        px, py, pz = float(player_pos[0]), float(player_pos[1]), float(player_pos[2])
+        best_d2 = float("inf")
+        best_t = t
+        for i in range(len(rows) - 1):
+            ax, ay, az = float(rows[i][1]), float(rows[i][2]), float(rows[i][3])
+            bx, by, bz = float(rows[i + 1][1]), float(rows[i + 1][2]), float(rows[i + 1][3])
+            dx, dy, dz = bx - ax, by - ay, bz - az
+            len2 = dx * dx + dy * dy + dz * dz
+            s = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy + (pz - az) * dz) / len2)) if len2 > 1e-8 else 0.0
+            cx, cy, cz = ax + dx * s, ay + dy * s, az + dz * s
+            d2 = (px - cx) ** 2 + (py - cy) ** 2 + (pz - cz) ** 2
+            if d2 < best_d2:
+                best_d2 = d2
+                best_t = float(rows[i][0]) + (float(rows[i + 1][0]) - float(rows[i][0])) * s
+        ghost_elapsed = best_t
+    p_elapsed = float(player_elapsed) if player_elapsed is not None else t
+    return {
+        "time": t,
+        "duration": duration,
+        "x": float(a[1]) + (float(b[1]) - float(a[1])) * u,
+        "y": float(a[2]) + (float(b[2]) - float(a[2])) * u,
+        "z": float(a[3]) + (float(b[3]) - float(a[3])) * u,
+        "yaw": yaw,
+        "ghostElapsed": ghost_elapsed,
+        "playerElapsed": p_elapsed,
+        "deltaSec": ghost_elapsed - p_elapsed,
     }
 
 
