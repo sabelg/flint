@@ -1,5 +1,12 @@
-"""Split a hosted take into an immediately usable preview and immutable texture levels."""
+"""Split a hosted take into an immediately usable preview and immutable texture levels.
+
+Also provides hosted embed snippet generation, sidecar publish manifests, and
+URL-hash `#remix=` / `#ghost=` (`.flrp`) encoding helpers for zero-backend sharing.
+"""
+import base64
 import hashlib
+import html
+import json
 import math
 import os
 import struct
@@ -7,6 +14,11 @@ import tempfile
 import zlib
 from pathlib import Path
 from urllib.parse import quote
+
+MAX_GHOST_BYTES = 16384
+FLRP_MAGIC = b"FLRP"
+FLRP_VERSION = 1
+FLRP_FLAG_QUANTIZED = 1
 
 
 def has_wasm_imports(module):
@@ -161,3 +173,190 @@ def split_assets(take, destination, allow_meshes):
         assets.append({"kind":"texture", "slot":slot, "w":width, "h":height, "url":write_payload(pixels,directory)})
     result.extend(take[cursor:])
     return result, assets
+
+
+def _b64url_encode(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _b64url_decode(encoded: str) -> bytes:
+    cleaned = encoded.strip()
+    pad = (-len(cleaned)) % 4
+    return base64.urlsafe_b64decode((cleaned + ("=" * pad)).encode("ascii"))
+
+
+def encode_remix_hash(payload: dict) -> str:
+    """Encodes a client-side `#remix=` tweak/camera state dictionary as compact base64url."""
+    if not isinstance(payload, dict):
+        raise ValueError("Remix payload must be a JSON object")
+    canonical = dict(payload)
+    canonical.setdefault("v", 1)
+    raw = json.dumps(canonical, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    return _b64url_encode(raw)
+
+
+def decode_remix_hash(hash_value: str) -> dict:
+    """Decodes a `#remix=` URL hash value (accepts optional `#remix=` or `remix=` prefix)."""
+    token = hash_value.strip()
+    if token.startswith("#"):
+        token = token[1:]
+    if "remix=" in token:
+        for part in token.split("&"):
+            if part.startswith("remix="):
+                token = part[len("remix="):]
+                break
+    data = json.loads(_b64url_decode(token).decode("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("Decoded remix payload is not an object")
+    return data
+
+
+def encode_flrp_ghost(samples, *, fps: int = 10, seed: int = 0, quantized: bool = True) -> bytes:
+    """Encodes ghost pose samples `(time_sec, x, y, z, yaw)` into compact binary `.flrp` v1."""
+    rows = list(samples)
+    if len(rows) > 65535:
+        raise ValueError("FLRP v1 supports at most 65535 samples")
+    flags = FLRP_FLAG_QUANTIZED if quantized else 0
+    out = bytearray()
+    out.extend(struct.pack("<4sHHHHI", FLRP_MAGIC, FLRP_VERSION, flags, max(1, int(fps)), len(rows), int(seed) & 0xFFFFFFFF))
+    if quantized:
+        prev_t_ms = 0
+        for idx, row in enumerate(rows):
+            t_sec, x, y, z, yaw = (float(row[0]), float(row[1]), float(row[2]), float(row[3]), float(row[4]))
+            t_ms = max(0, int(round(t_sec * 1000.0)))
+            dt_ms = t_ms if idx == 0 else max(0, min(65535, t_ms - prev_t_ms))
+            prev_t_ms = t_ms
+            qx = max(-32768, min(32767, int(round(x * 256.0))))
+            qy = max(-32768, min(32767, int(round(y * 256.0))))
+            qz = max(-32768, min(32767, int(round(z * 256.0))))
+            qyaw = max(-32768, min(32767, int(round(yaw * 4096.0))))
+            out.extend(struct.pack("<Hhhhh", dt_ms, qx, qy, qz, qyaw))
+    else:
+        for row in rows:
+            t_sec, x, y, z, yaw = (float(row[0]), float(row[1]), float(row[2]), float(row[3]), float(row[4]))
+            out.extend(struct.pack("<5f", t_sec, x, y, z, yaw))
+    if len(out) > MAX_GHOST_BYTES:
+        raise ValueError(f"FLRP ghost payload exceeds URL cap ({len(out)} > {MAX_GHOST_BYTES} bytes)")
+    return bytes(out)
+
+
+def decode_flrp_ghost(data: bytes) -> dict:
+    """Decodes a binary `.flrp` v1 ghost replay payload."""
+    if len(data) < 16:
+        raise ValueError("FLRP payload too short")
+    magic, version, flags, tick_hz, count, seed = struct.unpack_from("<4sHHHHI", data, 0)
+    if magic != FLRP_MAGIC or version != FLRP_VERSION:
+        raise ValueError(f"Unsupported FLRP header: {magic!r} v{version}")
+    cursor = 16
+    samples = []
+    if flags & FLRP_FLAG_QUANTIZED:
+        if cursor + count * 10 > len(data):
+            raise ValueError("Truncated quantized FLRP payload")
+        cur_ms = 0
+        for _ in range(count):
+            dt_ms, qx, qy, qz, qyaw = struct.unpack_from("<Hhhhh", data, cursor)
+            cursor += 10
+            cur_ms += dt_ms
+            samples.append([cur_ms / 1000.0, qx / 256.0, qy / 256.0, qz / 256.0, qyaw / 4096.0])
+    else:
+        if cursor + count * 20 > len(data):
+            raise ValueError("Truncated float FLRP payload")
+        for _ in range(count):
+            samples.append(list(struct.unpack_from("<5f", data, cursor)))
+            cursor += 20
+    return {
+        "format": "flrp",
+        "version": version,
+        "flags": flags,
+        "fps": tick_hz,
+        "seed": seed,
+        "samples": samples,
+    }
+
+
+def encode_ghost_hash(flrp_bytes: bytes) -> str:
+    """Encodes `.flrp` bytes into a compact URL-safe `#ghost=` hash value (<= 16 KB raw)."""
+    if len(flrp_bytes) > MAX_GHOST_BYTES:
+        raise ValueError(f"FLRP ghost exceeds {MAX_GHOST_BYTES} byte URL limit")
+    compressed = zlib.compress(flrp_bytes, level=9)
+    # Prefix 'z.' when deflate saves bytes, else 'r.' for raw bytes.
+    if len(compressed) < len(flrp_bytes):
+        return "z." + _b64url_encode(compressed)
+    return "r." + _b64url_encode(flrp_bytes)
+
+
+def decode_ghost_hash(hash_value: str) -> bytes:
+    """Decodes a `#ghost=` URL hash value back into raw `.flrp` bytes."""
+    token = hash_value.strip()
+    if token.startswith("#"):
+        token = token[1:]
+    if "ghost=" in token:
+        for part in token.split("&"):
+            if part.startswith("ghost="):
+                token = part[len("ghost="):]
+                break
+    if token.startswith("z."):
+        raw = zlib.decompress(_b64url_decode(token[2:]))
+    elif token.startswith("r."):
+        raw = _b64url_decode(token[2:])
+    else:
+        raw = _b64url_decode(token)
+    if len(raw) > MAX_GHOST_BYTES:
+        raise ValueError(f"Decoded FLRP ghost exceeds {MAX_GHOST_BYTES} byte limit")
+    return raw
+
+
+def build_embed_snippet(
+    src_url: str,
+    *,
+    viewer_script: str = "./flint-viewer.mjs",
+    poster: str | None = None,
+    aspect: str = "16/9",
+    title: str | None = None,
+    remix: bool = True,
+    pause_offscreen: bool = True,
+    ghost: str | None = None,
+) -> str:
+    """Generates a copy-pasteable zero-npm `<flint-stage>` HTML embed snippet."""
+    attrs = [f'src="{html.escape(src_url, quote=True)}"']
+    if poster:
+        attrs.append(f'poster="{html.escape(poster, quote=True)}"')
+    if aspect:
+        attrs.append(f'aspect="{html.escape(aspect, quote=True)}"')
+    if title:
+        attrs.append(f'title="{html.escape(title, quote=True)}"')
+    if remix:
+        attrs.append("remix")
+    if ghost:
+        attrs.append(f'ghost="{html.escape(ghost, quote=True)}"')
+    if pause_offscreen:
+        attrs.append("pause-offscreen")
+    attrs.append('loading="lazy"')
+    script_src = html.escape(viewer_script, quote=True)
+    return f'<script type="module" src="{script_src}"></script>\n<flint-stage {" ".join(attrs)}></flint-stage>'
+
+
+def write_hosted_manifest(
+    destination: Path,
+    *,
+    assets: list,
+    meta: dict,
+    title: str = "",
+    og_image: str | None = None,
+    embed_snippet: str = "",
+) -> Path:
+    """Writes a sidecar `<stem>.publish.json` manifest describing the hosted web package."""
+    manifest_path = destination.with_name(destination.stem + ".publish.json")
+    payload = {
+        "version": 1,
+        "title": title,
+        "entry_html": destination.name,
+        "og_image": og_image or "",
+        "streamed_assets": assets,
+        "streamed_asset_count": len(assets),
+        "downgrades": meta.get("downgrades") or [],
+        "custom_shader_native_webgl2": bool(meta.get("custom_shader_native_webgl2", False)),
+        "embed_snippet": embed_snippet,
+    }
+    manifest_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return manifest_path

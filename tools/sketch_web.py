@@ -5,6 +5,7 @@ import html
 import json
 import os
 import re
+import shutil
 import tempfile
 import zlib
 from pathlib import Path
@@ -124,19 +125,120 @@ def _load_meta(source: Path) -> dict:
     return default_meta
 
 
+def _has_custom_glsl_es300(meta: dict) -> bool:
+    """Returns True when metadata carries at least one non-empty GLSL ES 3.00 snippet."""
+    direct = meta.get("custom_shader_glsl")
+    if isinstance(direct, str) and direct.strip():
+        return True
+    shaders = meta.get("custom_shaders")
+    if isinstance(shaders, list):
+        for entry in shaders:
+            if isinstance(entry, dict):
+                code = entry.get("glsl_es300") or entry.get("glsl") or ""
+                if isinstance(code, str) and code.strip():
+                    return True
+    elif isinstance(shaders, dict):
+        for entry in shaders.values():
+            if isinstance(entry, str) and entry.strip():
+                return True
+            if isinstance(entry, dict):
+                code = entry.get("glsl_es300") or entry.get("glsl") or ""
+                if isinstance(code, str) and code.strip():
+                    return True
+    return False
+
+
+def _is_custom_shader_downgrade(item) -> bool:
+    if isinstance(item, str):
+        return item.strip().upper() == "DOWNGRADE_CUSTOM_SHADER" or item.strip().lower() == "custom-shader"
+    if isinstance(item, dict):
+        code = str(item.get("code", "")).strip().upper()
+        feat = str(item.get("feature", "")).strip().lower()
+        return code == "DOWNGRADE_CUSTOM_SHADER" or feat in ("custom-shader", "custom_shader", "downgrade_custom_shader")
+    return False
+
+
+def resolve_custom_shaders(meta: dict, custom_shader_path: Path | None = None) -> dict:
+    """Injects optional GLSL ES 3.00 custom shaders and clears DOWNGRADE_CUSTOM_SHADER when present."""
+    updated = dict(meta)
+    if custom_shader_path is not None:
+        glsl_src = custom_shader_path.read_text(encoding="utf-8").strip()
+        if glsl_src:
+            shaders = list(updated.get("custom_shaders") or [])
+            shaders.append({"id": 0, "name": custom_shader_path.stem, "glsl_es300": glsl_src})
+            updated["custom_shaders"] = shaders
+            if not updated.get("custom_shader_glsl"):
+                updated["custom_shader_glsl"] = glsl_src
+    if _has_custom_glsl_es300(updated):
+        downgrades = updated.get("downgrades") or []
+        updated["downgrades"] = [item for item in downgrades if not _is_custom_shader_downgrade(item)]
+        updated["custom_shader_native_webgl2"] = True
+    return updated
+
+
+def build_opengraph_tags(
+    title: str,
+    description: str = "",
+    og_image: str = "",
+    og_url: str = "",
+) -> str:
+    """Builds escaped OpenGraph and Twitter Card meta tags for social preview cards."""
+    safe_title = html.escape(title, quote=True)
+    desc_text = description.strip() or f"{title} — Interactive 3D WebGL2 + WASM experience built with Flint Engine v5."
+    safe_desc = html.escape(desc_text, quote=True)
+    lines = [
+        '    <meta property="og:type" content="website" />',
+        f'    <meta property="og:title" content="{safe_title}" />',
+        f'    <meta property="og:description" content="{safe_desc}" />',
+    ]
+    if og_url.strip():
+        lines.append(f'    <meta property="og:url" content="{html.escape(og_url.strip(), quote=True)}" />')
+    if og_image.strip():
+        safe_img = html.escape(og_image.strip(), quote=True)
+        lines.append(f'    <meta property="og:image" content="{safe_img}" />')
+        lines.append('    <meta name="twitter:card" content="summary_large_image" />')
+        lines.append(f'    <meta name="twitter:image" content="{safe_img}" />')
+    else:
+        lines.append('    <meta name="twitter:card" content="summary" />')
+    lines.append(f'    <meta name="twitter:title" content="{safe_title}" />')
+    lines.append(f'    <meta name="twitter:description" content="{safe_desc}" />')
+    return "\n".join(lines)
+
+
+def _prepare_og_image(og_image_arg: str | None, destination: Path) -> str:
+    """Resolves `--og-image` URL or copies a local image alongside `destination`."""
+    if not og_image_arg:
+        return ""
+    raw = og_image_arg.strip()
+    if not raw:
+        return ""
+    if raw.startswith(("http://", "https://", "data:")):
+        return raw
+    candidate = Path(raw)
+    if candidate.is_file():
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        target_name = candidate.name
+        target_path = destination.parent / target_name
+        if candidate.resolve() != target_path.resolve():
+            shutil.copy2(candidate, target_path)
+        return target_name
+    return raw
+
+
 def _print_downgrade_manifest(meta: dict) -> None:
     downgrades = meta.get("downgrades") or []
     tweaks = (meta.get("tweaks") or {}).get("controls") or []
     handedness = meta.get("handedness", "right")
+    custom_note = ", custom_glsl_es300=native" if meta.get("custom_shader_native_webgl2") else ""
     if not downgrades:
         print(
             f"[Flint Sketch Web] Feature manifest: handedness={handedness}, "
-            f"tweaks={len(tweaks)}, downgrades=0 (full WebGL2 parity)."
+            f"tweaks={len(tweaks)}{custom_note}, downgrades=0 (full WebGL2 parity)."
         )
         return
     print(
         f"[Flint Sketch Web] Feature manifest: handedness={handedness}, "
-        f"tweaks={len(tweaks)}, downgrades={len(downgrades)}:"
+        f"tweaks={len(tweaks)}{custom_note}, downgrades={len(downgrades)}:"
     )
     for item in downgrades:
         if isinstance(item, dict):
@@ -146,20 +248,27 @@ def _print_downgrade_manifest(meta: dict) -> None:
             print(f"  - {feat} ({tier}): {reason}")
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("source", "destination", "entry"):
         parser.add_argument(key, type=Path)
     parser.add_argument("runtime", type=Path, nargs="?")
     parser.add_argument("--ui", type=Path)
     parser.add_argument("--hosted", action="store_true")
-    args = parser.parse_args()
+    parser.add_argument("--og-image", default="", help="OpenGraph/Twitter preview image path or URL.")
+    parser.add_argument("--og-description", default="", help="OpenGraph/Twitter card description.")
+    parser.add_argument("--og-url", default="", help="Canonical OpenGraph URL.")
+    parser.add_argument("--embed-origins", default="*", help="Comma-separated allowed parent origins for <flint-stage> RPC.")
+    parser.add_argument("--custom-shader", type=Path, default=None, help="Optional GLSL ES 3.00 custom surface shader snippet file.")
+    parser.add_argument("--write-manifest", action="store_true", help="Write sidecar <stem>.publish.json metadata.")
+    args = parser.parse_args(argv)
     source, destination, entry = args.source, args.destination, args.entry
     name = entry.parent.name if entry.stem == "main" else entry.stem
-    title = html.escape(name.replace("_", " ").replace("-", " ").title())
-    template = Path(__file__).with_suffix(".html").read_text()
+    raw_title = name.replace("_", " ").replace("-", " ").title()
+    title = html.escape(raw_title)
+    template = Path(__file__).with_suffix(".html").read_text(encoding="utf-8")
     take = source.read_bytes()
-    meta = _load_meta(source)
+    meta = resolve_custom_shaders(_load_meta(source), args.custom_shader)
     assets = []
     wasm = args.runtime.read_bytes() if args.runtime else b""
     # A guest can synchronously clone original texels on its first frame.
@@ -169,11 +278,19 @@ def main():
         # Clip skinning, morph weights and pointer hits depend on authored vertex
         # and triangle IDs. These guests can still refine their textures.
         take, assets = split_assets(take, destination, not has_wasm_imports(wasm))
+    og_image_resolved = _prepare_og_image(args.og_image or meta.get("og_image", ""), destination)
+    og_desc = args.og_description or str(meta.get("og_description", ""))
+    og_url = args.og_url or str(meta.get("og_url", ""))
+    og_tags = build_opengraph_tags(raw_title, og_desc, og_image_resolved, og_url)
+    embed_origins = html.escape((args.embed_origins or "*").strip() or "*", quote=True)
+
     page = template.replace("@FLINT_SCENE@", base64.b64encode(zlib.compress(take)).decode("ascii"))
     page = page.replace("@FLINT_STREAMED_ASSETS@", json.dumps(assets, separators=(",", ":")))
     page = page.replace("@FLINT_META@", _safe_script_json(meta))
     page = page.replace("@FLINT_TWEAKS@", _safe_script_json(meta.get("tweaks") or {"version": 1, "controls": []}))
     page = page.replace("@FLINT_TITLE@", title)
+    page = page.replace("@FLINT_OG_META@", og_tags)
+    page = page.replace("@FLINT_EMBED_ORIGINS@", embed_origins)
     if b"flint_crossfade_clip" in wasm:
         clips = Path(str(source) + ".clips").read_bytes()
         encoded = base64.b64encode(zlib.compress(clips)).decode("ascii")
@@ -239,6 +356,21 @@ def main():
         if temp is not None:
             temp.unlink(missing_ok=True)
     _print_downgrade_manifest(meta)
+    if args.write_manifest:
+        from sketch_hosted import build_embed_snippet, write_hosted_manifest
+        snippet = build_embed_snippet(
+            destination.name,
+            poster=og_image_resolved or None,
+            title=raw_title,
+        )
+        write_hosted_manifest(
+            destination,
+            assets=assets,
+            meta=meta,
+            title=raw_title,
+            og_image=og_image_resolved or None,
+            embed_snippet=snippet,
+        )
     print(f"[Flint Sketch] Browser preview written to {destination}")
 
 

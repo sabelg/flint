@@ -2,9 +2,11 @@
 <html lang="en">
   <head>
     <meta name="flint-viewer-api" content="1">
+    <meta name="flint-embed-origins" content="@FLINT_EMBED_ORIGINS@">
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
     <title>@FLINT_TITLE@ · Flint</title>
+@FLINT_OG_META@
     <style>
       * {
         box-sizing: border-box;
@@ -141,6 +143,26 @@
         width: 100%; background: #1b2529; color: #ecefed;
         border: 1px solid #3c4a4e; border-radius: 4px; padding: 2px 4px; font: inherit;
       }
+      .flint-ghost-hud {
+        position: absolute; top: 1rem; left: 50%; transform: translateX(-50%);
+        z-index: 25; display: none; align-items: center; gap: 10px;
+        padding: 6px 14px; border-radius: 999px;
+        background: rgba(10, 26, 34, 0.86); border: 1px solid rgba(56, 214, 255, 0.55);
+        color: #d9f7ff; font: 600 12.5px/1.2 "DM Sans", system-ui, sans-serif;
+        font-variant-numeric: tabular-nums; backdrop-filter: blur(8px);
+        box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+      }
+      .flint-ghost-hud.active { display: flex; }
+      .flint-ghost-dot {
+        width: 8px; height: 8px; border-radius: 50%; background: #38d6ff;
+        box-shadow: 0 0 8px #38d6ff;
+      }
+      .flint-ghost-delta.ahead { color: #5ef2a5; }
+      .flint-ghost-delta.behind { color: #ff9c4a; }
+      .flint-ghost-hud button {
+        padding: 3px 9px; font-size: 11px; border-radius: 999px;
+        background: rgba(24, 52, 64, 0.9); border-color: rgba(56, 214, 255, 0.45);
+      }
     </style>
   </head>
   <body>
@@ -149,11 +171,18 @@
       tabindex="0"
     ></canvas>
     <h1>@FLINT_TITLE@</h1>
+    <div id="flint-ghost-hud" class="flint-ghost-hud" role="status" aria-live="polite">
+      <span class="flint-ghost-dot"></span>
+      <span id="flint-ghost-label">Ghost Race</span>
+      <span id="flint-ghost-delta" class="flint-ghost-delta">Δ 0.00s</span>
+      <button id="flint-ghost-copy" type="button">Copy Ghost Link</button>
+      <button id="flint-ghost-clear" type="button">Clear</button>
+    </div>
     <p id="error" role="alert"></p>
     <footer>
       <span>Drag to orbit · Scroll to zoom</span>
       <nav>
-        <button id="play">Pause</button><button id="reset">Reset view</button>
+        <button id="play">Pause</button><button id="reset">Reset view</button><button id="remix-link" type="button">Copy Remix Link</button>
       </nav>
     </footer>
     <!-- FLINT_PRESENTATION -->
@@ -265,7 +294,9 @@
       float z=lens.z>0.?2.*depth/lens.w-1.:(depth*(lens.w+.01)-.02*lens.w)/(lens.w-.01);
       gl_Position=vec4(dot(q,right)/(height*lens.y),dot(q,up)/height,z,w);
     }`;
-        const fs = `#version 300 es
+        function buildFragmentShaderSource(customSnippet = "") {
+          const hasCustom = Boolean(customSnippet && customSnippet.trim());
+          return `#version 300 es
     precision highp float;
     in vec3 N; in vec3 P; in vec2 UV; in vec2 UV1; in vec4 tint; out vec4 pixel;
     uniform vec3 color, emission, eye, sun, sunlight;
@@ -274,6 +305,8 @@
     uniform vec4 aerialFog;
     uniform vec4 lookdevToon, lookdevGlass, lookdevWater, lookdevWaterTint, lookdevBloom;
     uniform vec3 lookdevFogColor;
+    uniform float u_customTime;
+    uniform vec3 u_customValues;
     uniform sampler2D albedoMap, normalMap, ormMap, emissionMap, occlusionMap;
     uniform float occlusionStrength;
     uniform highp sampler2D sunDepth;
@@ -289,6 +322,25 @@
     uniform int lightCount, uvMask;
     uniform bool hasNormal, blend;
     const float PI=3.14159265;
+    ${hasCustom ? `
+    struct FlintSurfaceIn {
+      vec3 world_pos;
+      vec3 normal;
+      vec2 uv;
+      vec3 view_dir;
+      float time;
+      vec3 color;
+      vec3 values;
+    };
+    struct FlintSurfaceOut {
+      vec3 base_color;
+      float roughness;
+      float metallic;
+      vec3 emission;
+      float alpha;
+    };
+    ${customSnippet}
+    ` : ""}
     ${presentation?.studioLighting ? `
     float sq(float x) { return x*x; }
     vec3 studioRadiance(vec3 refl, float rough) {
@@ -404,6 +456,16 @@
       if (occlusionStrength>=0.) orm.r=occlusionStrength==0. ? 1. : mix(1.,texture(occlusionMap,occlusionUV).r,occlusionStrength);
       else if (((uvMask & 4)!=0) != ((uvMask & 16)!=0)) orm.r=texture(ormMap,occlusionUV).r;
       float rough=clamp(surface.x*orm.g,.07,1.), metal=clamp(surface.y*orm.b,0.,1.);
+      vec3 customEmission=vec3(0.);
+      ${hasCustom ? `
+      FlintSurfaceOut csOut=flint_eval_surface(FlintSurfaceIn(P,n,uv,v,u_customTime,base,u_customValues));
+      base=max(vec3(0.),csOut.base_color);
+      rough=clamp(csOut.roughness,.07,1.);
+      metal=clamp(csOut.metallic,0.,1.);
+      customEmission=max(vec3(0.),csOut.emission);
+      alpha=clamp(csOut.alpha,0.,1.);
+      if(alpha<surface.w) discard;
+      ` : ""}
       bool isWater=lookdevWater.x>.5;
       float waterFoam=0.;
       if (isWater) {
@@ -494,7 +556,7 @@
         lit=lit*(1.-amount*fresnel)+amount*top;
       }
       float expScale=lookdevBloom.w>0.?lookdevBloom.w:1.;
-      vec3 hdr=(lit+emission*pattern*linearColor(texture(emissionMap,(uvMask & 8)!=0 ? uv1 : uv).rgb))*environment.y*expScale;
+      vec3 hdr=(lit+customEmission+emission*pattern*linearColor(texture(emissionMap,(uvMask & 8)!=0 ? uv1 : uv).rgb))*environment.y*expScale;
       if (lookdevBloom.x>0.) {
         vec3 excess=max(hdr-vec3(max(.1,lookdevBloom.y)),vec3(0.));
         hdr+=excess*lookdevBloom.x*.38;
@@ -530,54 +592,103 @@
 
       pixel=vec4(displayed,blend?alpha:1.);
     }`;
-        let program, uniform;
+        }
+        const UNIFORM_NAMES = [
+          "model",
+          "aerialFog",
+          "lookdevToon",
+          "lookdevGlass",
+          "lookdevWater",
+          "lookdevWaterTint",
+          "lookdevBloom",
+          "lookdevFogColor",
+          "u_customTime",
+          "u_customValues",
+          "instanced",
+          "eye",
+          "forward",
+          "right",
+          "up",
+          "lens",
+          "color",
+          "emission",
+          "sun",
+          "sunlight",
+          "environment",
+          "uvScale",
+          "coat",
+          "uvMask",
+          "surface",
+          "albedoMap",
+          "normalMap",
+          "ormMap",
+          "occlusionMap",
+          "occlusionStrength",
+          "emissionMap",
+          "lights",
+          "lightCount",
+          "sunDepth",
+          "shadowMatrix",
+          "shadowStrength",
+          "envProbe",
+          "probeMaxLod",
+          "irradianceSH[0]",
+          "specularFactor",
+          "sheen",
+          "spotMatrix",
+          "spotDepth",
+          "spotStrength",
+          "spotShadowRow",
+          "hasNormal",
+          "blend",
+        ];
+        function resolveDefaultCustomShaderSnippet() {
+          if (typeof flintMeta.custom_shader_glsl === "string" && flintMeta.custom_shader_glsl.trim()) {
+            return flintMeta.custom_shader_glsl.trim();
+          }
+          if (Array.isArray(flintMeta.custom_shaders)) {
+            for (const entry of flintMeta.custom_shaders) {
+              const code = entry?.glsl_es300 || entry?.glsl || "";
+              if (typeof code === "string" && code.trim()) return code.trim();
+            }
+          } else if (flintMeta.custom_shaders && typeof flintMeta.custom_shaders === "object") {
+            for (const entry of Object.values(flintMeta.custom_shaders)) {
+              const code = typeof entry === "string" ? entry : (entry?.glsl_es300 || entry?.glsl || "");
+              if (typeof code === "string" && code.trim()) return code.trim();
+            }
+          }
+          return "";
+        }
+        const customShaderSnippet = resolveDefaultCustomShaderSnippet();
+        let program, uniform, customShaderActive = false;
+        function compileProgramWithSnippet(snippet) {
+          const prog = gl.createProgram();
+          gl.attachShader(prog, shader(gl.VERTEX_SHADER, vs));
+          gl.attachShader(prog, shader(gl.FRAGMENT_SHADER, buildFragmentShaderSource(snippet)));
+          gl.linkProgram(prog);
+          if (!gl.getProgramParameter(prog, gl.LINK_STATUS))
+            throw Error(gl.getProgramInfoLog(prog));
+          const locMap = Object.fromEntries(UNIFORM_NAMES.map((k) => [k, gl.getUniformLocation(prog, k)]));
+          return { prog, locMap };
+        }
         function installProgram() {
-          program = gl.createProgram();
-          gl.attachShader(program, shader(gl.VERTEX_SHADER, vs));
-          gl.attachShader(program, shader(gl.FRAGMENT_SHADER, fs));
-          gl.linkProgram(program);
-          if (!gl.getProgramParameter(program, gl.LINK_STATUS))
-            throw Error(gl.getProgramInfoLog(program));
+          let built;
+          customShaderActive = false;
+          if (customShaderSnippet) {
+            try {
+              built = compileProgramWithSnippet(customShaderSnippet);
+              customShaderActive = true;
+            } catch (err) {
+              console.warn("[Flint WebGL2] Custom GLSL ES 3.00 shader compile failed; falling back to default PBR:", err);
+              built = compileProgramWithSnippet("");
+            }
+          } else {
+            built = compileProgramWithSnippet("");
+          }
+          program = built.prog;
+          uniform = built.locMap;
           gl.useProgram(program);
-          uniform = Object.fromEntries(
-            [
-              "model",
-              "aerialFog",
-              "lookdevToon",
-              "lookdevGlass",
-              "lookdevWater",
-              "lookdevWaterTint",
-              "lookdevBloom",
-              "lookdevFogColor",
-              "instanced",
-              "eye",
-              "forward",
-              "right",
-              "up",
-              "lens",
-              "color",
-              "emission",
-              "sun",
-              "sunlight",
-              "environment",
-              "uvScale",
-              "coat",
-              "uvMask",
-              "surface",
-              "albedoMap",
-              "normalMap",
-              "ormMap","occlusionMap","occlusionStrength",
-              "emissionMap",
-              "lights",
-              "lightCount",
-              "sunDepth",
-              "shadowMatrix",
-              "shadowStrength","envProbe","probeMaxLod","irradianceSH[0]","specularFactor","sheen",
-              "spotMatrix","spotDepth","spotStrength","spotShadowRow",
-              "hasNormal",
-              "blend",
-            ].map((k) => [k, gl.getUniformLocation(program, k)]),
-          );
+          canvas.dataset.customShader = customShaderActive ? "native-webgl2" : "none";
         }
         installProgram();
         function attribute(mesh, loc, values, size = 3, type = gl.FLOAT) {
@@ -1014,6 +1125,9 @@
         function zoom(factor, from = distance) {
           distance = Math.max(minDistance, Math.min(maxDistance, from * factor));
         }
+        let lastView, renderedRevision = -1;
+        let frameRequest, lastDrawTime = 0, lastCaptureTime = -Infinity;
+        let suspended = false, snapshotPending = false;
         scene.bind(document, runtime?.control);
         function mountDeclarativeTweaks(payload) {
           const controls = Array.isArray(payload?.controls) ? payload.controls : [];
@@ -1233,7 +1347,21 @@
             },
           });
         }
-        mountDeclarativeTweaks(flintTweaksPayload);
+        const viewerOptions = new URLSearchParams(location.search);
+        const tweaksParam = (viewerOptions.get("tweaks") || "").toLowerCase();
+        const controlsParam = (viewerOptions.get("controls") || "").toLowerCase();
+        if (tweaksParam === "hidden") {
+          if (presentation && typeof presentation === "object") presentation.disableAutoTweaks = true;
+        }
+        mountDeclarativeTweaks(tweaksParam === "hidden" ? { version: 1, controls: [] } : flintTweaksPayload);
+        if (tweaksParam === "collapsed") {
+          const panelEl = document.querySelector(".flint-tweak-panel");
+          if (panelEl) panelEl.classList.add("collapsed");
+        }
+        if (controlsParam === "none") {
+          const footerEl = document.querySelector("footer");
+          if (footerEl) footerEl.style.display = "none";
+        }
         const inspection = presentation?.inspectParts && pick ? new Map() : null;
         function setView(position, center, limits) {
           if (![position,center].every(p=>p?.length===3 && Array.from(p).every(Number.isFinite)))
@@ -1249,10 +1377,421 @@
           pitch=Math.asin(d[1]/distance);
           target.set(center);
         }
-        let displayed = [], viewerReady = false;
+        // --- Client-side #remix= & #ghost= (.flrp) URL-hash sharing ---
+        const MAX_GHOST_BYTES = 16384;
+        function b64urlEncodeBytes(bytesArr) {
+          let bin = "";
+          for (let i = 0; i < bytesArr.length; i++) bin += String.fromCharCode(bytesArr[i]);
+          return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+        }
+        function b64urlDecodeBytes(str) {
+          const cleaned = String(str || "").trim().replace(/-/g, "+").replace(/_/g, "/");
+          const pad = (4 - (cleaned.length % 4)) % 4;
+          const bin = atob(cleaned + "=".repeat(pad));
+          const out = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+          return out;
+        }
+        function parseHashParams(rawHash = location.hash) {
+          const out = new Map();
+          const trimmed = String(rawHash || "").replace(/^#/, "");
+          if (!trimmed) return out;
+          for (const part of trimmed.split("&")) {
+            const eq = part.indexOf("=");
+            if (eq > 0) out.set(part.slice(0, eq), decodeURIComponent(part.slice(eq + 1)));
+          }
+          return out;
+        }
+        function formatHashParams(map) {
+          const parts = [];
+          for (const [k, v] of map.entries()) {
+            if (v !== undefined && v !== null && String(v).length > 0) parts.push(`${k}=${v}`);
+          }
+          return parts.length ? "#" + parts.join("&") : "";
+        }
+        function getCameraState() {
+          return {
+            yaw: Number(yaw.toFixed(4)),
+            pitch: Number(pitch.toFixed(4)),
+            distance: Number(distance.toFixed(4)),
+            target: [
+              Number(target[0].toFixed(4)),
+              Number(target[1].toFixed(4)),
+              Number(target[2].toFixed(4)),
+            ],
+          };
+        }
+        function buildRemixPayload() {
+          const tweaksObj = {};
+          if (window.flintTweaks) {
+            for (const ctrl of window.flintTweaks.controls) {
+              if (ctrl.kind === "action") continue;
+              const cur = window.flintTweaks.get(ctrl.name);
+              if (cur !== undefined) tweaksObj[ctrl.name] = cur;
+            }
+          }
+          return {
+            v: 1,
+            c: [
+              Number(yaw.toFixed(4)),
+              Number(pitch.toFixed(4)),
+              Number(distance.toFixed(4)),
+              Number(target[0].toFixed(4)),
+              Number(target[1].toFixed(4)),
+              Number(target[2].toFixed(4)),
+            ],
+            t: tweaksObj,
+          };
+        }
+        function encodeRemixState(payload = buildRemixPayload()) {
+          const bytesUtf8 = new TextEncoder().encode(JSON.stringify(payload));
+          return b64urlEncodeBytes(bytesUtf8);
+        }
+        function applyRemixState(token) {
+          if (!token) return false;
+          try {
+            const raw = new TextDecoder().decode(b64urlDecodeBytes(token));
+            const obj = JSON.parse(raw);
+            if (!obj || typeof obj !== "object") return false;
+            if (Array.isArray(obj.c) && obj.c.length >= 6 && obj.c.every(Number.isFinite)) {
+              yaw = obj.c[0];
+              pitch = Math.max(-1.53, Math.min(1.53, obj.c[1]));
+              distance = Math.max(minDistance, Math.min(maxDistance, obj.c[2]));
+              target[0] = obj.c[3];
+              target[1] = obj.c[4];
+              target[2] = obj.c[5];
+              lastView = null;
+            }
+            const tmap = obj.t && typeof obj.t === "object" ? obj.t : (obj.tweaks && typeof obj.tweaks === "object" ? obj.tweaks : null);
+            if (tmap && window.flintTweaks) {
+              for (const [k, v] of Object.entries(tmap)) window.flintTweaks.set(k, v);
+            }
+            renderedRevision = -1;
+            return true;
+          } catch (err) {
+            console.warn("[Flint Remix] Failed to parse #remix hash:", err);
+            return false;
+          }
+        }
+        function getRemixHash() {
+          const map = parseHashParams();
+          map.set("remix", encodeRemixState());
+          return formatHashParams(map);
+        }
+        function applyRemixHash(hashStr) {
+          const map = parseHashParams(hashStr);
+          const token = map.get("remix") || map.get("flint-tweaks") || (String(hashStr || "").includes("=") ? "" : String(hashStr || ""));
+          return applyRemixState(token);
+        }
+        // --- #ghost= .flrp replay codec + hologram ghost-race overlay ---
+        const ghostMesh = {
+          indices: 24,
+          vertices: 6,
+          source: {
+            positions: new Float32Array([
+              0, 0.9, 0,
+              0.32, 0.35, 0,
+              0, 0.35, 0.32,
+              -0.32, 0.35, 0,
+              0, 0.35, -0.32,
+              0, -0.15, 0,
+            ]),
+            normals: new Float32Array([
+              0, 1, 0,
+              1, 0.2, 0,
+              0, 0.2, 1,
+              -1, 0.2, 0,
+              0, 0.2, -1,
+              0, -1, 0,
+            ]),
+            uvs: new Float32Array([0.5, 1, 0, 0.5, 0.5, 0.5, 1, 0.5, 0.5, 0.5, 0.5, 0]),
+            uvs1: null,
+            colors: null,
+            indices: new Uint32Array([
+              0, 1, 2, 0, 2, 3, 0, 3, 4, 0, 4, 1,
+              5, 2, 1, 5, 3, 2, 5, 4, 3, 5, 1, 4,
+            ]),
+          },
+        };
+        uploadMesh(ghostMesh);
+        const ghostMeshId = geometry.length;
+        geometry.push(ghostMesh);
+        const ghostDraw = {
+          id: ghostMeshId,
+          isGhost: true,
+          castsShadow: false,
+          matrix: new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]),
+          color: new Float32Array([0.15, 0.85, 1.0]),
+          emission: new Float32Array([0.35, 1.45, 1.9]),
+          surface: new Float32Array([0.2, 0.0, 0.52, 0.0]),
+          uvScale: new Float32Array([1, 1]),
+          coat: new Float32Array([0.2, 0.1]),
+          blend: 1,
+          maps: [0, 0, 0, 0],
+          uvMask: 0,
+          specular: 1,
+          sheen: null,
+        };
+        const ghostHudEl = document.querySelector("#flint-ghost-hud");
+        const ghostLabelEl = document.querySelector("#flint-ghost-label");
+        const ghostDeltaEl = document.querySelector("#flint-ghost-delta");
+        const ghostCopyBtn = document.querySelector("#flint-ghost-copy");
+        const ghostClearBtn = document.querySelector("#flint-ghost-clear");
+        let activeGhost = null;
+        let activeGhostToken = "";
+        let ghostRecording = false;
+        let ghostRecordedSamples = [];
+
+        async function decodeFlrpToken(token) {
+          const clean = String(token || "").trim();
+          if (!clean) return null;
+          let rawBytes;
+          if (clean.startsWith("z.")) {
+            const comp = b64urlDecodeBytes(clean.slice(2));
+            const stream = new Blob([comp]).stream().pipeThrough(new DecompressionStream("deflate"));
+            rawBytes = new Uint8Array(await new Response(stream).arrayBuffer());
+          } else if (clean.startsWith("r.")) {
+            rawBytes = b64urlDecodeBytes(clean.slice(2));
+          } else {
+            rawBytes = b64urlDecodeBytes(clean);
+          }
+          if (rawBytes.byteLength > MAX_GHOST_BYTES) throw Error("Ghost replay exceeds 16 KB URL cap");
+          // Binary FLRP v1 magic: "FLRP" (0x46 0x4C 0x52 0x50)
+          if (
+            rawBytes.byteLength >= 16 &&
+            rawBytes[0] === 0x46 &&
+            rawBytes[1] === 0x4c &&
+            rawBytes[2] === 0x52 &&
+            rawBytes[3] === 0x50
+          ) {
+            const dv = new DataView(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength);
+            const ver = dv.getUint16(4, true);
+            const flags = dv.getUint16(6, true);
+            const tickHz = dv.getUint16(8, true);
+            const sampleCount = dv.getUint16(10, true);
+            const seed = dv.getUint32(12, true);
+            if (ver !== 1) throw Error("Unsupported FLRP version " + ver);
+            const samples = [];
+            let off = 16;
+            if (flags & 1) {
+              let tMs = 0;
+              for (let i = 0; i < sampleCount && off + 10 <= rawBytes.byteLength; i++) {
+                tMs += dv.getUint16(off, true);
+                const x = dv.getInt16(off + 2, true) / 256;
+                const y = dv.getInt16(off + 4, true) / 256;
+                const z = dv.getInt16(off + 6, true) / 256;
+                const gyaw = dv.getInt16(off + 8, true) / 4096;
+                samples.push([tMs / 1000, x, y, z, gyaw]);
+                off += 10;
+              }
+            } else {
+              for (let i = 0; i < sampleCount && off + 20 <= rawBytes.byteLength; i++) {
+                samples.push([
+                  dv.getFloat32(off, true),
+                  dv.getFloat32(off + 4, true),
+                  dv.getFloat32(off + 8, true),
+                  dv.getFloat32(off + 12, true),
+                  dv.getFloat32(off + 16, true),
+                ]);
+                off += 20;
+              }
+            }
+            return { format: "flrp", version: ver, fps: tickHz, seed, samples };
+          }
+          const parsed = JSON.parse(new TextDecoder().decode(rawBytes));
+          if (!parsed || !Array.isArray(parsed.samples)) throw Error("Invalid FLRP ghost payload");
+          return parsed;
+        }
+
+        function encodeFlrpBinary(samples, fps = 10, seed = 0) {
+          const rows = Array.isArray(samples) ? samples.slice(0, 1600) : [];
+          const out = new Uint8Array(16 + rows.length * 10);
+          const dv = new DataView(out.buffer);
+          out[0] = 0x46; out[1] = 0x4c; out[2] = 0x52; out[3] = 0x50;
+          dv.setUint16(4, 1, true);
+          dv.setUint16(6, 1, true);
+          dv.setUint16(8, Math.max(1, Math.round(fps)), true);
+          dv.setUint16(10, rows.length, true);
+          dv.setUint32(12, seed >>> 0, true);
+          let prevMs = 0;
+          let off = 16;
+          for (let i = 0; i < rows.length; i++) {
+            const [t, x, y, z, gyaw] = rows[i];
+            const ms = Math.max(0, Math.round((Number(t) || 0) * 1000));
+            const dtMs = i === 0 ? ms : Math.max(0, Math.min(65535, ms - prevMs));
+            prevMs = ms;
+            dv.setUint16(off, dtMs, true);
+            dv.setInt16(off + 2, Math.max(-32768, Math.min(32767, Math.round((Number(x) || 0) * 256))), true);
+            dv.setInt16(off + 4, Math.max(-32768, Math.min(32767, Math.round((Number(y) || 0) * 256))), true);
+            dv.setInt16(off + 6, Math.max(-32768, Math.min(32767, Math.round((Number(z) || 0) * 256))), true);
+            dv.setInt16(off + 8, Math.max(-32768, Math.min(32767, Math.round((Number(gyaw) || 0) * 4096))), true);
+            off += 10;
+          }
+          return out;
+        }
+
+        function sampleGhostAt(ghost, timeSec) {
+          const rows = ghost?.samples;
+          if (!rows || !rows.length) return null;
+          const duration = Math.max(0.001, rows[rows.length - 1][0]);
+          const t = timeSec % duration;
+          let lo = 0, hi = rows.length - 1;
+          while (lo + 1 < hi) {
+            const mid = (lo + hi) >> 1;
+            if (rows[mid][0] <= t) lo = mid;
+            else hi = mid;
+          }
+          const a = rows[lo], b = rows[Math.min(rows.length - 1, lo + 1)];
+          const span = Math.max(1e-5, b[0] - a[0]);
+          const u = Math.max(0, Math.min(1, (t - a[0]) / span));
+          return {
+            time: t,
+            duration,
+            x: a[1] + (b[1] - a[1]) * u,
+            y: a[2] + (b[2] - a[2]) * u,
+            z: a[3] + (b[3] - a[3]) * u,
+            yaw: a[4] + (b[4] - a[4]) * u,
+            deltaSec: t - duration,
+          };
+        }
+
+        function syncGhostHud() {
+          if (!ghostHudEl) return;
+          if (activeGhost && activeGhost.samples.length) {
+            ghostHudEl.classList.add("active");
+            if (ghostLabelEl) ghostLabelEl.textContent = `Ghost (${activeGhost.samples.length} pts)`;
+          } else {
+            ghostHudEl.classList.remove("active");
+          }
+        }
+
+        async function loadGhostPayload(input) {
+          if (!input) {
+            activeGhost = null;
+            activeGhostToken = "";
+            syncGhostHud();
+            return null;
+          }
+          if (typeof input === "string") {
+            const map = parseHashParams(input);
+            const tok = map.get("ghost") || input.replace(/^#/, "");
+            activeGhost = await decodeFlrpToken(tok);
+            activeGhostToken = tok;
+          } else if (typeof input === "object" && Array.isArray(input.samples)) {
+            activeGhost = input;
+            activeGhostToken = "r." + b64urlEncodeBytes(encodeFlrpBinary(input.samples, input.fps || 10, input.seed || 0));
+          }
+          syncGhostHud();
+          renderedRevision = -1;
+          return activeGhost;
+        }
+
+        function clearGhostPayload() {
+          activeGhost = null;
+          activeGhostToken = "";
+          syncGhostHud();
+          renderedRevision = -1;
+        }
+
+        function copyTextFeedback(btn, text, origLabel) {
+          const done = () => {
+            if (!btn) return;
+            btn.textContent = "Copied!";
+            setTimeout(() => { btn.textContent = origLabel; }, 1600);
+          };
+          if (navigator.clipboard?.writeText) {
+            navigator.clipboard.writeText(text).then(done).catch(done);
+          } else {
+            done();
+          }
+        }
+
+        window.flintGhost = Object.freeze({
+          load: loadGhostPayload,
+          clear: clearGhostPayload,
+          encodeBinary: encodeFlrpBinary,
+          decodeToken: decodeFlrpToken,
+          sampleAt: (t) => sampleGhostAt(activeGhost, t),
+          startRecording() {
+            ghostRecording = true;
+            ghostRecordedSamples = [];
+          },
+          recordSample(t, x, y, z, gyaw = 0) {
+            if (!ghostRecording) return;
+            ghostRecordedSamples.push([t, x, y, z, gyaw]);
+          },
+          stopRecording(fps = 10) {
+            ghostRecording = false;
+            const bin = encodeFlrpBinary(ghostRecordedSamples, fps, 0);
+            activeGhost = { format: "flrp", version: 1, fps, seed: 0, samples: ghostRecordedSamples.slice() };
+            activeGhostToken = "r." + b64urlEncodeBytes(bin);
+            syncGhostHud();
+            return activeGhostToken;
+          },
+          exportHash() {
+            const map = parseHashParams();
+            if (activeGhostToken) map.set("ghost", activeGhostToken);
+            return formatHashParams(map);
+          },
+          exportUrl() {
+            const base = location.href.split("#")[0];
+            return base + this.exportHash();
+          },
+          getState: () => activeGhost ? { samples: activeGhost.samples.length, fps: activeGhost.fps, token: activeGhostToken } : null,
+        });
+
+        const remixBtn = document.querySelector("#remix-link");
+        if (remixBtn) {
+          remixBtn.onclick = () => {
+            const hash = getRemixHash();
+            try { history.replaceState(null, "", hash); } catch {}
+            const fullUrl = location.href.split("#")[0] + hash;
+            copyTextFeedback(remixBtn, fullUrl, "Copy Remix Link");
+          };
+        }
+        if (ghostCopyBtn) {
+          ghostCopyBtn.onclick = () => {
+            const url = window.flintGhost.exportUrl();
+            copyTextFeedback(ghostCopyBtn, url, "Copy Ghost Link");
+          };
+        }
+        if (ghostClearBtn) {
+          ghostClearBtn.onclick = () => clearGhostPayload();
+        }
+        function applyUrlHashNow() {
+          const map = parseHashParams();
+          const remixTok = map.get("remix") || map.get("flint-tweaks");
+          if (remixTok) applyRemixState(remixTok);
+          const ghostTok = map.get("ghost");
+          if (ghostTok) loadGhostPayload(ghostTok).catch((err) => console.warn("[Flint Ghost] Invalid #ghost hash:", err));
+        }
+        applyUrlHashNow();
+        window.addEventListener("hashchange", applyUrlHashNow);
+
+        let displayed = [], viewerReady = false, externalPaused = false;
         const queryMesh = createFlintRayQueries(geometry);
+        function setExternalPaused(nextPaused) {
+          const want = Boolean(nextPaused);
+          if (externalPaused === want) return;
+          externalPaused = want;
+          if (externalPaused) {
+            cancelAnimationFrame(frameRequest);
+            previous = null;
+          } else if (!suspended && !gl.isContextLost()) {
+            previous = null;
+            frameRequest = requestAnimationFrame(render);
+          }
+        }
         function publishViewer() {
           attachFlintViewer({canvas, scene, setView, loadModel:models.loadModel,
+            setPaused: setExternalPaused,
+            getPaused: () => externalPaused,
+            getCameraState,
+            getRemixHash,
+            applyRemixHash,
+            loadGhost: loadGhostPayload,
+            clearGhost: clearGhostPayload,
+            getGhostState: () => window.flintGhost.getState(),
             resources:()=>({...models.resources(),...importedGeometry.resources(),...paint.resources()}),
             pickAt(u, v) {
               const ray = liveCamera.rayAt(u,v);
@@ -1362,9 +1901,6 @@
         };
         gl.enable(gl.DEPTH_TEST);
         gl.clearColor(0, 0, 0, 0);
-        let lastView, renderedRevision = -1;
-        let frameRequest, lastDrawTime = 0, lastCaptureTime = -Infinity;
-        let suspended = false, snapshotPending = false;
         const snapshot = retainFrame ? document.createElement("canvas") : null;
         function rememberFrame(now) {
           if (!snapshot || gl.isContextLost()) return;
@@ -1384,7 +1920,6 @@
         const planner = createFlintDrawPlanner(gl);
         const sceneryDetail=flintSceneryDetail(presentation?.detailLevels,geometry,uploadMesh);
         const stats = canvas.flintStats = {contextLosses:startupLosses};
-        const viewerOptions = new URLSearchParams(location.search);
         const probeFrames = viewerOptions.has("flintProbe");
         const qualityMode = viewerOptions.get("flintQuality");
         const adaptive = flintAdaptiveResolution(qualityMode==="auto" || (qualityMode!=="fixed" && matchMedia("(pointer:coarse)").matches));
@@ -1396,7 +1931,7 @@
         }
         let lastReport = -Infinity;
         function render(now) {
-          if (suspended || gl.isContextLost()) return;
+          if (suspended || externalPaused || gl.isContextLost()) return;
           const dt = playing && previous !== null ? (now - previous) / 1000 : 0;
           const frameMs = previous === null ? 0 : now-previous;
           previous = now;
@@ -1456,6 +1991,8 @@
           gl.uniform4f(uniform.lookdevBloom, lookdevState.bloomIntensity, lookdevState.bloomThreshold, lookdevState.fogDensity, lookdevState.exposureScale);
           gl.uniform3fv(uniform.lookdevFogColor, lookdevState.fogColor);
           gl.uniform4f(uniform.lookdevWaterTint, lookdevState.waterAbsorption[0], lookdevState.waterAbsorption[1], lookdevState.waterAbsorption[2], lookdevState.waterLevelY);
+          if (uniform.u_customTime) gl.uniform1f(uniform.u_customTime, elapsed || now * 0.001);
+          if (uniform.u_customValues) gl.uniform3f(uniform.u_customValues, lookdevState.exposureScale, lookdevState.sunScale, lookdevState.bloomIntensity);
           gl.uniform3fv(uniform.eye, cameraEye);
           gl.uniform3fv(uniform.forward, forward);
           gl.uniform3fv(uniform.right, right);
@@ -1544,6 +2081,27 @@
           }
           if (importedDraws.length) draws = draws.concat(importedDraws.map(d => scene.resolve(d)).filter(Boolean));
           if (waterDraw && lookdevState.waterEnabled) draws = draws.concat([waterDraw]);
+          if (activeGhost && activeGhost.samples.length) {
+            const pose = sampleGhostAt(activeGhost, elapsed || now * 0.001);
+            if (pose) {
+              const c = Math.cos(pose.yaw), s = Math.sin(pose.yaw);
+              const bob = Math.sin(now * 0.005) * 0.06;
+              ghostDraw.matrix.set([
+                c, 0, -s, 0,
+                0, 1, 0, 0,
+                s, 0, c, 0,
+                pose.x, pose.y + bob, pose.z, 1,
+              ]);
+              draws = draws.concat([ghostDraw]);
+              if (ghostDeltaEl) {
+                const sign = pose.deltaSec >= 0 ? "+" : "";
+                ghostDeltaEl.textContent = `Δ ${sign}${pose.deltaSec.toFixed(2)}s`;
+                ghostDeltaEl.classList.toggle("ahead", pose.deltaSec <= 0);
+                ghostDeltaEl.classList.toggle("behind", pose.deltaSec > 0);
+              }
+              window.dispatchEvent(new CustomEvent("flint-ghost-pose", { detail: pose }));
+            }
+          }
           displayed = draws;
           const groupsChanged = renderedRevision !== scene.revision || modelsChanged;
           modelsChanged = false;

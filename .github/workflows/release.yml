@@ -1,0 +1,146 @@
+name: Release Flint Engine v5 SDK
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "SemVer release version (e.g. v5.0.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-sdk:
+    name: Build Linux ${{ matrix.arch }} SDK tarball
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - uses: prefix-dev/setup-pixi@ba3bb36eb2066252b2363392b7739741bb777659 # v0.8.1
+        with:
+          run-install: false
+
+      - name: Cache pixi environment
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            .pixi
+            ~/.cache/rattler
+          key: pixi-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('pixi.toml', 'pixi.lock') }}
+          restore-keys: |
+            pixi-${{ runner.os }}-${{ matrix.arch }}-
+
+      - name: Install Mojo 1.2 toolchain
+        run: pixi install
+
+      - name: Install system build dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 chrpath
+
+      - name: Determine release version
+        id: meta
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            VER="${{ inputs.version }}"
+          else
+            VER="${GITHUB_REF_NAME}"
+          fi
+          VER="${VER#v}"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Build precompiled Flint SDK binaries (--Werror)
+        run: |
+          mkdir -p build/release-bin
+          bash tools/flint.sh studio --build-only || true
+          if [[ -x build/flint-studio ]]; then
+            cp build/flint-studio build/release-bin/flint-studio
+          fi
+          pixi run mojo build tools/gate_verify.mojo -o build/release-bin/flint-verify \
+            -I src -O3 --fp-mode contract=off --Werror
+
+      - name: Package SDK tarball
+        env:
+          SDK_VERSION: ${{ steps.meta.outputs.version }}
+          SDK_ARCH: ${{ matrix.arch }}
+        run: |
+          STAGE="build/flint-sdk-${SDK_VERSION}-linux-${SDK_ARCH}"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/bin" "$STAGE/src" "$STAGE/tools"
+          cp -R src/flint "$STAGE/src/flint"
+          cp -R tools/* "$STAGE/tools/"
+          if [[ -d build/release-bin ]]; then
+            cp -a build/release-bin/* "$STAGE/bin/" 2>/dev/null || true
+          fi
+          cat > "$STAGE/bin/flint" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+          exec python3 "$HERE/tools/flint_cli.py" "$@"
+          EOF
+          chmod +x "$STAGE/bin/flint"
+          for doc in LICENSE README.md CHANGELOG.md; do
+            if [[ -f "$doc" ]]; then cp "$doc" "$STAGE/"; fi
+          done
+          python3 - "$STAGE/sdk-manifest.json" "$SDK_VERSION" "$SDK_ARCH" <<'PYEOF'
+          import json, sys
+          from pathlib import Path
+          out, ver, arch = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+          out.write_text(json.dumps({
+              "name": "flint-sdk",
+              "version": ver,
+              "os": "linux",
+              "arch": arch,
+              "entrypoint": "bin/flint",
+              "include_dir": "src",
+          }, indent=2) + "\n", encoding="utf-8")
+          PYEOF
+          mkdir -p dist
+          TARBALL="dist/flint-sdk-${SDK_VERSION}-linux-${SDK_ARCH}.tar.gz"
+          tar -C build -czf "$TARBALL" "flint-sdk-${SDK_VERSION}-linux-${SDK_ARCH}"
+          (cd dist && sha256sum "flint-sdk-${SDK_VERSION}-linux-${SDK_ARCH}.tar.gz" > "flint-sdk-${SDK_VERSION}-linux-${SDK_ARCH}.tar.gz.sha256")
+
+      - name: Upload SDK tarball artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: flint-sdk-linux-${{ matrix.arch }}
+          path: dist/
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-sdk
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download SDK artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Consolidate SHA256SUMS
+        run: |
+          cd release-assets
+          cat *.sha256 > SHA256SUMS.txt
+          ls -lh
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" release-assets/* \
+            --title "Flint Engine ${GITHUB_REF_NAME}" \
+            --generate-notes
