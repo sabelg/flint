@@ -38,9 +38,12 @@ from flint.audio.acoustics import (
     AcousticMaterialTable,
     AcousticOcclusionResult,
     CLEAR_CUTOFF_HZ,
+    RoomProbeResult,
     evaluate_emitter_acoustics,
+    probe_room_sabine_rt60,
 )
-from flint.audio.server import AudioServer, BUS_SFX, SoundHandle
+from flint.audio.foley import FOLEY_MAT_STONE, FOLEY_MAT_WATER
+from flint.audio.server import AUX_REVERB_ZONES, AudioServer, BUS_SFX, SoundHandle
 from flint.core.jobs import JobPool
 from flint.core.math import Vec3
 from flint.core.serial import BlobReader, BlobWriter, fourcc
@@ -52,7 +55,8 @@ from flint.ecs.world import (
     comp_hash64,
 )
 from flint.physics.bvh import Bvh8MeshCollider
-from flint.physics.plugin import RigidBodyComponent
+from flint.physics.events import EVENT_HIT, EVENT_JOINT_BREAK, EVENT_WATER_ENTER
+from flint.physics.plugin import PhysicsEventsResource, PhysicsSyncStateResource, RigidBodyComponent
 from flint.physics.world import PhysicsWorld, SceneCastHit
 from flint.scene.scene import ComponentRegistry
 from flint.scene.transform_hierarchy import GlobalTransform, SerializableComponent
@@ -150,6 +154,23 @@ struct AudioSyncStateResource(Resource, Movable):
     var occlusion_every_n: Int
     var occlusion_frame: Int
     var occlusion_queries: Int
+    # Live Sabine RT60 room probe state (`ACMD_SET_ROOM_PROBE`)
+    var room_probe_enabled: Bool
+    var room_probe_every_n: Int
+    var room_probe_frame: Int
+    var room_probe_count: Int
+    var dynamic_reverb_zone: Int
+    var last_room_probe_pos: Vec3
+    var has_room_probe_pos: Bool
+    var last_room_probe: RoomProbeResult
+    # Live Physics -> SIMD8 Modal Foley bridge state
+    var physics_foley_enabled: Bool
+    var foley_event_cursor: Int
+    var foley_cooldown_sec: Float32
+    var foley_pair_cooldowns: Dict[UInt64, Float32]
+    var foley_impacts_triggered: Int
+    var foley_splashes_triggered: Int
+    var foley_continuous_updates: Int
 
     def __init__(out self, headless: Bool = False):
         self.headless = headless
@@ -165,6 +186,21 @@ struct AudioSyncStateResource(Resource, Movable):
         self.occlusion_every_n = 4
         self.occlusion_frame = 0
         self.occlusion_queries = 0
+        self.room_probe_enabled = True
+        self.room_probe_every_n = 8
+        self.room_probe_frame = 0
+        self.room_probe_count = 0
+        self.dynamic_reverb_zone = 3
+        self.last_room_probe_pos = Vec3()
+        self.has_room_probe_pos = False
+        self.last_room_probe = RoomProbeResult()
+        self.physics_foley_enabled = True
+        self.foley_event_cursor = 0
+        self.foley_cooldown_sec = Float32(0.045)
+        self.foley_pair_cooldowns = Dict[UInt64, Float32]()
+        self.foley_impacts_triggered = 0
+        self.foley_splashes_triggered = 0
+        self.foley_continuous_updates = 0
 
     def set_occlusion_geometry(mut self, var bvh: Bvh8MeshCollider):
         """Uses a static acoustic mesh for emitter occlusion (takes precedence over physics)."""
@@ -473,20 +509,83 @@ struct AudioEmitterComponent(SerializableComponent):
         return out^
 
 
+struct FoleyMaterialComponent(SerializableComponent, ImplicitlyCopyable):
+    """Acoustic material profile attaching zero-WAV SIMD8 modal foley to a physics entity."""
+    comptime COMPONENT_ID: UInt64 = comp_hash64("flint.audio.FoleyMaterialComponent")
+    comptime STORAGE_MODE: Int = STORAGE_TABLE
+    comptime SCHEMA_NAME: StaticString = "FoleyMaterialComponent"
+    comptime SCHEMA_FOURCC: UInt32 = fourcc("AFOL")
+    comptime SCHEMA_VERSION: Int = 1
+
+    var material_id: Int
+    var mass_override_kg: Float32
+    var scrape_gain: Float32
+    var enabled: Bool
+
+    def __init__(
+        out self,
+        material_id: Int = FOLEY_MAT_STONE,
+        mass_override_kg: Float32 = 0.0,
+        scrape_gain: Float32 = 1.0,
+        enabled: Bool = True,
+    ):
+        self.material_id = material_id
+        self.mass_override_kg = mass_override_kg
+        self.scrape_gain = scrape_gain
+        self.enabled = enabled
+
+    def write_bin(self, mut out: BlobWriter):
+        out.integer(self.material_id)
+        out.f32(self.mass_override_kg)
+        out.f32(self.scrape_gain)
+        out.boolean(self.enabled)
+
+    @staticmethod
+    def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
+        _ = version
+        var mid = reader.integer()
+        var mo = reader.f32()
+        var sg = reader.f32()
+        var en = reader.boolean()
+        if reader.failed:
+            raise Error("FoleyMaterialComponent: truncated blob")
+        return Self(mid, mo, sg, en)
+
+    def write_json(self) -> String:
+        return (
+            "{\"material_id\": " + String(self.material_id)
+            + ", \"mass_override_kg\": " + _f32_s(self.mass_override_kg)
+            + ", \"scrape_gain\": " + _f32_s(self.scrape_gain)
+            + ", \"enabled\": " + ("true" if self.enabled else "false")
+            + "}"
+        )
+
+    @staticmethod
+    def read_json(doc: JsonDocument, node: Int) raises -> Self:
+        return Self(
+            material_id=doc.integer(doc.object_get(node, "material_id"), FOLEY_MAT_STONE),
+            mass_override_kg=Float32(doc.number(doc.object_get(node, "mass_override_kg"), 0.0)),
+            scrape_gain=Float32(doc.number(doc.object_get(node, "scrape_gain"), 1.0)),
+            enabled=doc.boolean(doc.object_get(node, "enabled"), True),
+        )
+
+
 # ---------------------------------------------------------------------------
 # Registration
 # ---------------------------------------------------------------------------
 
 def register_audio_components(mut world: World):
-    """Idempotently registers `AudioListenerComponent` and `AudioEmitterComponent`."""
+    """Idempotently registers `AudioListenerComponent`, `AudioEmitterComponent`, and `FoleyMaterialComponent`."""
     _register_audio_bin_hooks[AudioListenerComponent](world)
     _register_non_trivial_audio[AudioEmitterComponent](world)
+    _register_audio_bin_hooks[FoleyMaterialComponent](world)
 
 
 def register_audio_codecs(mut reg: ComponentRegistry):
     """Registers audio `SerializableComponent` codecs on `ComponentRegistry`."""
     reg.register[AudioListenerComponent]()
     reg.register[AudioEmitterComponent]()
+    reg.register[FoleyMaterialComponent]()
 
 
 # ---------------------------------------------------------------------------
@@ -546,6 +645,126 @@ def evaluate_physics_occlusion(
     res.occlusion_gain = max(Float32(0.01), exp(-total_db * Float32(0.11512925465)))
     res.occlusion_cutoff_hz = max(Float32(220.0), CLEAR_CUTOFF_HZ * exp(-total_db * Float32(0.165)))
     return res^
+
+
+def probe_physics_room_sabine_rt60(
+    physics: PhysicsWorld,
+    materials: AcousticMaterialTable,
+    listener_pos: Vec3,
+    ignore_body: Int = -1,
+    max_dist: Float32 = 50.0,
+) -> RoomProbeResult:
+    """Casts 6 cardinal rays `(±X, ±Y, ±Z)` through `PhysicsWorld` from `listener_pos` to
+    estimate enclosure volume `V`, material-weighted absorption `A`, and Sabine `RT60`."""
+    var out = RoomProbeResult()
+    if not (isfinite(listener_pos.x) and isfinite(listener_pos.y) and isfinite(listener_pos.z)):
+        return out^
+    var safe_max = max(Float32(0.35), min(Float32(1.0e6), max_dist)) if isfinite(max_dist) else Float32(50.0)
+    var dirs = List[Vec3](capacity=6)
+    dirs.append(Vec3(1.0, 0.0, 0.0))
+    dirs.append(Vec3(-1.0, 0.0, 0.0))
+    dirs.append(Vec3(0.0, 1.0, 0.0))
+    dirs.append(Vec3(0.0, -1.0, 0.0))
+    dirs.append(Vec3(0.0, 0.0, 1.0))
+    dirs.append(Vec3(0.0, 0.0, -1.0))
+
+    var dists = List[Float32](length=6, fill=safe_max)
+    var alphas = List[Float32](length=6, fill=Float32(1.0))
+    var hits = 0
+    var dist_sum = Float64(0.0)
+
+    for i in range(6):
+        var ray_hits = physics.raycast_all(listener_pos, dirs[i], safe_max)
+        var best_t = safe_max + Float32(1.0)
+        var best_mat = UInt16(0)
+        var found = False
+        for hi in range(len(ray_hits)):
+            ref rh = ray_hits[hi]
+            if rh.body_id == ignore_body:
+                continue
+            if isfinite(rh.distance) and rh.distance > Float32(0.05) and rh.distance < best_t:
+                best_t = rh.distance
+                best_mat = UInt16(rh.material_id) if (rh.material_id >= 0 and rh.material_id < 65536) else UInt16(0)
+                found = True
+        if found:
+            hits += 1
+            var d = max(Float32(0.35), min(safe_max, best_t))
+            dists[i] = d
+            dist_sum += Float64(d)
+            var mat = materials.get(best_mat)
+            var ab = mat.absorption_mid if isfinite(mat.absorption_mid) else Float32(0.5)
+            alphas[i] = max(Float32(0.02), min(Float32(0.99), ab))
+        else:
+            dist_sum += Float64(safe_max)
+
+    out.hit_count = hits
+    out.enclosure_factor = Float32(hits) / Float32(6.0)
+    out.mean_distance_m = Float32(dist_sum / 6.0)
+    if hits == 0:
+        return out^
+
+    var wx64 = max(1.0, Float64(dists[0]) + Float64(dists[1]))
+    var wy64 = max(1.0, Float64(dists[2]) + Float64(dists[3]))
+    var wz64 = max(1.0, Float64(dists[4]) + Float64(dists[5]))
+    var vol64 = wx64 * wy64 * wz64
+    out.estimated_volume_m3 = Float32(min(3.4e38, vol64)) if isfinite(vol64) else Float32(3.4e38)
+
+    var area_yz64 = wy64 * wz64
+    var area_xz64 = wx64 * wz64
+    var area_xy64 = wx64 * wy64
+    var total_abs64 = (
+        area_yz64 * (Float64(alphas[0]) + Float64(alphas[1]))
+        + area_xz64 * (Float64(alphas[2]) + Float64(alphas[3]))
+        + area_xy64 * (Float64(alphas[4]) + Float64(alphas[5]))
+    )
+    var rt60_64 = 0.161 * vol64 / max(0.1, total_abs64)
+    out.sabine_rt60_sec = Float32(max(0.08, min(6.5, rt60_64))) if isfinite(rt60_64) else Float32(6.5)
+    var tau_mean = Float32(0.0432)
+    var fb = exp(Float32(-6.907755) * tau_mean / out.sabine_rt60_sec)
+    out.fdn_feedback = max(Float32(0.25), min(Float32(0.93), fb))
+    out.wet_send = Float32(0.05) + out.enclosure_factor * Float32(0.28)
+    return out^
+
+
+def _resolve_foley_profile(
+    world: World,
+    phys_sync_opt: Optional[Pointer[PhysicsSyncStateResource, ImmutAnyOrigin]],
+    physics_opt: Optional[Pointer[PhysicsWorld, ImmutAnyOrigin]],
+    body_id: Int,
+) -> Tuple[Int, Float32, Float32, Bool]:
+    """Resolves `(material_id, mass_kg, scrape_gain, enabled)` for `body_id`."""
+    var mat_id = FOLEY_MAT_STONE
+    var mass = Float32(1.0)
+    var scrape_gain = Float32(1.0)
+    var enabled = True
+    if physics_opt and body_id >= 0:
+        ref phys = physics_opt.value()[unsafe_offset=0]
+        var slot = phys.find_slot_by_id(body_id)
+        if slot >= 0 and slot < len(phys.bodies):
+            if phys.bodies[slot].mass > Float32(0.0):
+                mass = phys.bodies[slot].mass
+    if phys_sync_opt and body_id >= 0:
+        ref psync = phys_sync_opt.value()[unsafe_offset=0]
+        var ent_opt = psync.body_to_entity.get(body_id)
+        if ent_opt:
+            var e = Entity.from_bits(ent_opt.value())
+            if world.is_alive(e):
+                var fm_opt = world.get_ptr[FoleyMaterialComponent](e)
+                if fm_opt:
+                    ref fm = fm_opt.value()[unsafe_offset=0]
+                    mat_id = fm.material_id
+                    if fm.mass_override_kg > Float32(0.0):
+                        mass = fm.mass_override_kg
+                    scrape_gain = fm.scrape_gain
+                    enabled = fm.enabled
+    return (mat_id, mass, scrape_gain, enabled)
+
+
+@always_inline
+def _foley_pair_key(a: Int, b: Int) -> UInt64:
+    var lo = min(a, b)
+    var hi = max(a, b)
+    return (UInt64(lo & 0xFFFFFFFF) << UInt64(32)) | UInt64(hi & 0xFFFFFFFF)
 
 
 # ---------------------------------------------------------------------------
@@ -682,17 +901,46 @@ def _sys_audio_sync(
         sync.has_prev_listener = False
         sync.prev_listener_bits = 0
 
-    # 2. Sync AudioEmitterComponents (optionally refreshing physics occlusion this frame)
-    var do_phys_occ = False
+    # 2. Live Sabine RT60 room probe (`ACMD_SET_ROOM_PROBE` every 8 frames or >0.35m movement)
+    var phys_opt = resources.get_ptr[PhysicsWorld]()
     var listener_body = -1
+    if has_listener:
+        var lrb = world.get_ptr[RigidBodyComponent](best_listener)
+        if lrb:
+            listener_body = lrb.value()[unsafe_offset=0].body_id
+        var lis_wants_probe = sync.room_probe_enabled
+        var lc_probe_opt = world.get_ptr[AudioListenerComponent](best_listener)
+        if lc_probe_opt and lc_probe_opt.value()[unsafe_offset=0].enable_room_probe:
+            lis_wants_probe = True
+        if lis_wants_probe and (len(sync.occlusion_bvh) > 0 or Bool(phys_opt)):
+            var moved_enough = (not sync.has_room_probe_pos) or (
+                (listener_pos - sync.last_room_probe_pos).length() > Float32(0.35)
+            )
+            var due_frame = (sync.room_probe_frame % max(1, sync.room_probe_every_n)) == 0
+            sync.room_probe_frame += 1
+            if moved_enough or due_frame:
+                var probe = (
+                    probe_room_sabine_rt60(sync.occlusion_bvh[0], sync.material_table, listener_pos)
+                    if len(sync.occlusion_bvh) > 0
+                    else probe_physics_room_sabine_rt60(
+                        phys_opt.value()[unsafe_offset=0],
+                        sync.material_table,
+                        listener_pos,
+                        listener_body,
+                    )
+                )
+                sync.last_room_probe = probe
+                sync.last_room_probe_pos = listener_pos
+                sync.has_room_probe_pos = True
+                sync.room_probe_count += 1
+                _ = server.apply_room_probe_result(probe, zone=sync.dynamic_reverb_zone)
+
+    # 3. Sync AudioEmitterComponents (optionally refreshing physics occlusion this frame)
+    var do_phys_occ = False
     if sync.physics_occlusion and has_listener and len(sync.occlusion_bvh) == 0:
         if sync.occlusion_frame % max(1, sync.occlusion_every_n) == 0 and resources.has[PhysicsWorld]():
             do_phys_occ = True
-            var lrb = world.get_ptr[RigidBodyComponent](best_listener)
-            if lrb:
-                listener_body = lrb.value()[unsafe_offset=0].body_id
         sync.occlusion_frame += 1
-    var phys_opt = resources.get_ptr[PhysicsWorld]()
     var e_mask = world.bit_for[AudioEmitterComponent]().union(world.bit_for[GlobalTransform]())
     var e_entities = world.query_entities(e_mask)
     for i in range(len(e_entities)):
@@ -841,6 +1089,117 @@ def _sys_audio_sync(
                 _ = server.stop_sound(em.handle)
                 em.handle = SoundHandle()
 
+    # 4. Live Physics -> SIMD8 Modal Foley bridge (`PhysicsEventsResource` & `CachedContact` streams)
+    if sync.physics_foley_enabled:
+        # Decay active per-pair impact cooldowns
+        var expired_keys = List[UInt64]()
+        for kv in sync.foley_pair_cooldowns.items():
+            var rem = kv.value - dt
+            if rem <= Float32(0.0):
+                expired_keys.append(kv.key)
+            else:
+                sync.foley_pair_cooldowns[kv.key] = rem
+        for ki in range(len(expired_keys)):
+            _ = sync.foley_pair_cooldowns.pop(expired_keys[ki], Float32(0.0))
+
+        var phys_sync_opt = resources.get_ptr[PhysicsSyncStateResource]()
+        var pev_opt = resources.get_ptr[PhysicsEventsResource]()
+        if pev_opt:
+            var new_events = pev_opt.value()[unsafe_offset=0].events.read_since(sync.foley_event_cursor)
+            for ei in range(len(new_events)):
+                ref ev = new_events[ei]
+                if ev.kind == EVENT_WATER_ENTER:
+                    var prof = _resolve_foley_profile(world, phys_sync_opt, phys_opt, ev.a)
+                    if prof[3]:
+                        var pkey = _foley_pair_key(ev.a, ev.b)
+                        if server.trigger_foley_splash(
+                            max(Float32(0.25), ev.impulse),
+                            max(Float32(0.5), ev.speed),
+                            prof[1],
+                            ev.point,
+                            has_listener,
+                            Float32(0.0),
+                            pkey,
+                        ):
+                            sync.foley_splashes_triggered += 1
+                elif ev.kind == EVENT_HIT or ev.kind == EVENT_JOINT_BREAK:
+                    var pkey = _foley_pair_key(ev.a, ev.b)
+                    if ev.kind == EVENT_HIT and pkey in sync.foley_pair_cooldowns:
+                        continue
+                    var prof_a = _resolve_foley_profile(world, phys_sync_opt, phys_opt, ev.a)
+                    var prof_b = _resolve_foley_profile(world, phys_sync_opt, phys_opt, ev.b)
+                    if not prof_a[3] and not prof_b[3]:
+                        continue
+                    var imp = max(Float32(2.5), ev.impulse) if ev.kind == EVENT_JOINT_BREAK else ev.impulse
+                    if imp < Float32(0.18) and ev.speed < Float32(0.35):
+                        continue
+                    var spd = max(Float32(4.0), ev.speed) if ev.kind == EVENT_JOINT_BREAK else ev.speed
+                    var mass = prof_a[1] * (Float32(0.6) if ev.kind == EVENT_JOINT_BREAK else Float32(1.0))
+                    if server.trigger_foley_impact(
+                        prof_a[0],
+                        imp,
+                        spd,
+                        mass,
+                        ev.point,
+                        has_listener,
+                        Float32(0.0),
+                        prof_b[0],
+                        pkey,
+                    ):
+                        sync.foley_impacts_triggered += 1
+                        sync.foley_pair_cooldowns[pkey] = sync.foley_cooldown_sec
+
+        if phys_opt:
+            ref phys = phys_opt.value()[unsafe_offset=0]
+            var n_contacts = min(len(phys.cache.entries), 64)
+            for ci in range(n_contacts):
+                ref cc = phys.cache.entries[ci]
+                if cc.impulse <= Float32(0.02):
+                    continue
+                var slot_a = phys.find_slot_by_id(cc.a)
+                var slot_b = phys.find_slot_by_id(cc.b)
+                var va = phys.bodies[slot_a].linear_vel if (slot_a >= 0 and slot_a < len(phys.bodies)) else Vec3()
+                var vb = phys.bodies[slot_b].linear_vel if (slot_b >= 0 and slot_b < len(phys.bodies)) else Vec3()
+                var wa = phys.bodies[slot_a].angular_vel if (slot_a >= 0 and slot_a < len(phys.bodies)) else Vec3()
+                var wb = phys.bodies[slot_b].angular_vel if (slot_b >= 0 and slot_b < len(phys.bodies)) else Vec3()
+                var rel_v = va - vb
+                var vn = cc.normal * rel_v.dot(cc.normal)
+                var slide_spd = (rel_v - vn).length()
+                var roll_ang = max(wa.length(), wb.length())
+                var prof_a = _resolve_foley_profile(world, phys_sync_opt, phys_opt, cc.a)
+                if not prof_a[3]:
+                    continue
+                var c_pos = cc.anchor
+                if slot_b >= 0 and slot_b < len(phys.bodies):
+                    c_pos = phys.bodies[slot_b].pos + phys.bodies[slot_b].rot.rotate(cc.anchor)
+                elif slot_a >= 0 and slot_a < len(phys.bodies):
+                    c_pos = phys.bodies[slot_a].pos
+                var ckey = (UInt64(cc.id & 0xFFFFFFFF) << UInt64(16)) ^ _foley_pair_key(cc.a, cc.b)
+                if slide_spd >= Float32(0.15) and prof_a[2] > Float32(0.01):
+                    if server.update_foley_continuous(
+                        ckey,
+                        prof_a[0],
+                        cc.impulse * prof_a[2],
+                        slide_spd,
+                        False,
+                        prof_a[1],
+                        c_pos,
+                        has_listener,
+                    ):
+                        sync.foley_continuous_updates += 1
+                if roll_ang >= Float32(0.35) and prof_a[2] > Float32(0.01):
+                    if server.update_foley_continuous(
+                        ckey ^ UInt64(0x9011),
+                        prof_a[0],
+                        cc.impulse * prof_a[2],
+                        roll_ang,
+                        True,
+                        prof_a[1],
+                        c_pos,
+                        has_listener,
+                    ):
+                        sync.foley_continuous_updates += 1
+
 
 def _sys_audio_shutdown(
     _world_ptr: Pointer[World, MutAnyOrigin],
@@ -912,6 +1271,7 @@ struct AudioPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
         var b_gt = app.world.bit_for[GlobalTransform]()
         var b_lis = app.world.bit_for[AudioListenerComponent]()
         var b_emt = app.world.bit_for[AudioEmitterComponent]()
+        var b_fol = app.world.bit_for[FoleyMaterialComponent]()
 
         if not _has_audio_system(app, STAGE_STARTUP, "flint.audio.startup"):
             _ = app.add_system(
@@ -925,7 +1285,7 @@ struct AudioPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
                 STAGE_LAST,
                 "flint.audio.sync",
                 _sys_audio_sync,
-                reads=b_gt,
+                reads=b_gt.union(b_fol),
                 writes=b_lis.union(b_emt),
                 exclusive=True,
             )

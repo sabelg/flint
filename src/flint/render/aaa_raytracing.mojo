@@ -39,14 +39,20 @@ from flint.platform.vulkan import (
 )
 from flint.render.spirv import AaaSpirvModule
 from flint.render.aaa_visbuffer import (
-    emit_alpha_cutoff,
     AAA_INSTANCE_WORDS,
+    AAA_MAX_BINDLESS,
+    emit_alpha_cutoff,
     emit_mat4_mul_dir,
     emit_mat4_mul_point,
     emit_vec3_dot,
     emit_vec3_normalize,
 )
-from flint.render.aaa_bsdf import AAA_MATERIAL_WORDS, AAA_MAT_DET_NONE, AAA_MAT_INTERIOR_PARALLAX
+from flint.render.aaa_bsdf import (
+    AAA_MATERIAL_WORDS,
+    AAA_MAT_DET_NONE,
+    AAA_MAT_INTERIOR_PARALLAX,
+    emit_decode_material_tex_ids,
+)
 from flint.render.aaa_vsm import emit_sample_vsm_depth
 from flint.render.aaa_ibl import emit_eval_sh9_irradiance
 
@@ -476,13 +482,13 @@ def _emit_rt_candidate_alpha_loop(
         var c_mat = s.bit_and(c_w39, s.uint(0xFFFF))
         var c_mbase = s.imul(c_mat, s.uint(UInt32(AAA_MATERIAL_WORDS)))
         var c_raw_sf = s.load_float(b_materials, s.iadd(c_mbase, s.uint(3)))
-        var c_tex_pk = s.load_word(b_materials, s.iadd(c_mbase, s.uint(23)))
-        var c_talb = s.bit_and(c_tex_pk, s.uint(0xFF))
+        var c_tex_ids = emit_decode_material_tex_ids(s, b_materials, c_mbase)
+        var c_talb = c_tex_ids[0]
 
         var threshold = emit_alpha_cutoff(s, c_w39)
         var fully_cut = s.logical_and(s.flt(c_raw_sf, s.float(0.0)), s.fgt(threshold, s.float(1.0)))
         var pass_alpha = s.uvar(s.select_u(fully_cut, s.uint(0), s.uint(1)))
-        s.begin_if(s.logical_and(s.flt(c_raw_sf, s.float(0.0)), s.ult(c_talb, s.uint(0xFF))))
+        s.begin_if(s.logical_and(s.flt(c_raw_sf, s.float(0.0)), s.ult(c_talb, s.uint(UInt32(AAA_MAX_BINDLESS)))))
         var c_ioff = s.iadd(c_fidx, s.imul(c_prim, s.uint(3)))
         var c_v0 = s.imul(s.load_word(b_indices, c_ioff), s.uint(12))
         var c_v1 = s.imul(s.load_word(b_indices, s.iadd(c_ioff, s.uint(1))), s.uint(12))
@@ -1039,9 +1045,10 @@ def emit_rt_textured_hit_shade(
     var hit_ao_v = s.fvar(s.float(1.0))
 
     var tex_pk = s.load_word(b_materials, s.iadd(m_base, s.uint(23)))
-    var t_alb = s.bit_and(tex_pk, s.uint(0xFF))
-    var t_orm = s.bit_and(s.shr(tex_pk, s.uint(16)), s.uint(0xFF))
-    var t_det = s.bit_and(s.shr(tex_pk, s.uint(24)), s.uint(AAA_MAT_DET_NONE))
+    var tex_ids = emit_decode_material_tex_ids(s, b_materials, m_base)
+    var t_alb = tex_ids[0]
+    var t_orm = tex_ids[2]
+    var t_det = tex_ids[3]
     var has_int_para = s.ine(s.bit_and(tex_pk, s.uint(AAA_MAT_INTERIOR_PARALLAX)), s.uint(0))
     var hit_uv_v2 = s.vec2(hit_u, hit_v)
 
@@ -1053,7 +1060,7 @@ def emit_rt_textured_hit_shade(
     var meta2 = s.load_word(b_verts, s.iadd(v2_off, s.uint(11)))
     var is_splat = s.ine(s.bit_and(meta0, s.uint(2)), s.uint(0))
 
-    s.begin_if(s.logical_and(is_splat, s.ult(t_alb, s.uint(250))))
+    s.begin_if(s.logical_and(is_splat, s.ult(t_alb, s.uint(UInt32(AAA_MAX_BINDLESS - 6)))))
     var inv255 = s.float(1.0 / 255.0)
     var ws = s.fmul(s.fma(s.float_from_uint(s.bit_and(s.shr(meta0, s.uint(8)), s.uint(0xFF))), b0, s.fma(s.float_from_uint(s.bit_and(s.shr(meta1, s.uint(8)), s.uint(0xFF))), b1, s.fmul(s.float_from_uint(s.bit_and(s.shr(meta2, s.uint(8)), s.uint(0xFF))), b2))), inv255)
     var wr = s.fmul(s.fma(s.float_from_uint(s.bit_and(s.shr(meta0, s.uint(16)), s.uint(0xFF))), b0, s.fma(s.float_from_uint(s.bit_and(s.shr(meta1, s.uint(16)), s.uint(0xFF))), b1, s.fmul(s.float_from_uint(s.bit_and(s.shr(meta2, s.uint(16)), s.uint(0xFF))), b2))), inv255)
@@ -1086,7 +1093,7 @@ def emit_rt_textured_hit_shade(
     s.store(em_g_v, s.fmul(s.load_f(em_g_v), vc_g))
     s.store(em_b_v, s.fmul(s.load_f(em_b_v), vc_b))
 
-    s.begin_if(s.ult(t_alb, s.uint(0xFF)))
+    s.begin_if(s.ult(t_alb, s.uint(UInt32(AAA_MAX_BINDLESS))))
     var s_alb = s.sample_bindless_lod(bindless_arr, t_alb, hit_uv_v2, hit_lod)
     var tx_r = s.extract_f(s_alb, 0)
     var tx_g = s.extract_f(s_alb, 1)
@@ -1100,7 +1107,7 @@ def emit_rt_textured_hit_shade(
     s.end_if()
     s.end_if()
 
-    s.begin_if(s.ult(t_orm, s.uint(0xFF)))
+    s.begin_if(s.ult(t_orm, s.uint(UInt32(AAA_MAX_BINDLESS))))
     var s_orm = s.sample_bindless_lod(bindless_arr, t_orm, hit_uv_v2, hit_lod)
     s.store(hit_ao_v, s.extract_f(s_orm, 0))
     s.store(hit_rough_v, s.nclamp(s.fmul(s.load_f(hit_rough_v), s.extract_f(s_orm, 1)), s.float(0.04), s.float(1.0)))
@@ -1117,7 +1124,7 @@ def emit_rt_textured_hit_shade(
     var kb = s.fma(s.float(0.52), warm_t, s.float(0.48))
     var room_int_r = s.fma(wsuite[3], s.float(1.4), s.float(1.1))
     var room_str = s.fvar(room_int_r)
-    s.begin_if(s.ult(t_det, s.uint(AAA_MAT_DET_NONE)))
+    s.begin_if(s.ult(t_det, s.uint(UInt32(AAA_MAX_BINDLESS))))
     var acol = s.float_from_uint(s.bit_and(wsuite[4], s.uint(3)))
     var arow = s.float_from_uint(s.bit_and(s.shr(wsuite[4], s.uint(2)), s.uint(3)))
     var au = s.fmul(s.fadd(acol, s.nclamp(s.fract(hit_u), s.float(0.05), s.float(0.95))), s.float(0.25))
@@ -1246,7 +1253,7 @@ def emit_rt_textured_hit_shade(
     var scg = s.load_float(b_surfcache, s.iadd(sc_w, s.uint(1)))
     var scb = s.load_float(b_surfcache, s.iadd(sc_w, s.uint(2)))
     # Preserve multi-bounce indirect bleeding while keeping crisp per-pixel BC7 textures on mirrors
-    var b_weight = s.select_f(s.ult(t_alb, s.uint(0xFF)), s.float(0.25), s.float(1.0))
+    var b_weight = s.select_f(s.ult(t_alb, s.uint(UInt32(AAA_MAX_BINDLESS))), s.float(0.25), s.float(1.0))
     var exc_r = s.nmax(s.float(0.0), s.fsub(s.fsub(scr, em_r), s.load_f(tot_diff_r)))
     var exc_g = s.nmax(s.float(0.0), s.fsub(s.fsub(scg, em_g), s.load_f(tot_diff_g)))
     var exc_b = s.nmax(s.float(0.0), s.fsub(s.fsub(scb, em_b), s.load_f(tot_diff_b)))

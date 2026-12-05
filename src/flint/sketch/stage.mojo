@@ -38,14 +38,29 @@ from flint.platform.os import (
     read_bytes,
     write_file_durable,
 )
+from flint.audio.server import AudioReactiveTelemetry, AudioServer
 from flint.assets.server import AssetServer
 from flint.sketch._assets import SketchAssetFiles, packed_entry, packed_model_entry
+from flint.render.aaa_bsdf import AAA_MAT_MAX_TEX_ID
+from flint.render.aaa_foliage_field import (
+    DecalNormalBlendDesc,
+    FoliageFieldDispatch,
+    FoliageFieldSystem,
+)
 from flint.render.aaa_skinning_rt import DualQuat
+from flint.render.aaa_visbuffer import AAA_MAX_BINDLESS
 from flint.render.material_graph import MAT_FLAG_ALPHA_BLEND, MaterialAsset
 from flint.sketch._models import ModelInstance, ModelSkin, StageModels, node_transform
 from flint.assets.model import NativeMesh
 from flint.sketch.camera import StageCamera
-from flint.render.sketch_effects import ImageEffectFn, ImageEffectInputs, compile_image_effect, CameraFeed
+from flint.render.shader_dsl import ShaderParamBlock
+from flint.render.sketch_effects import (
+    CameraFeed,
+    ImageEffectFn,
+    ImageEffectInputs,
+    StylizedLookdevConfig,
+    compile_image_effect,
+)
 from flint.camera.rig import CAM_MODE_ORBIT_FOLLOW, CameraRig
 from flint.core.detmath import PI, det_atan2, det_cos, det_sin
 from flint.core.jobs import JobPool
@@ -68,12 +83,21 @@ from flint.ecs.world import (
     comp_hash64,
 )
 from flint.input.plugin import InputPlugin, InputStateResource
+from flint.physics.plugin import ClothMeshComponent, RopeChainComponent
 from flint.physics.world import PhysicsWorld
+from flint.procedural.biome_scatter import BiomeScatterGraph, BiomeScatterResult
+from flint.procedural.sdf import SdfDcConfig, SdfGraph, contour_sdf
 from flint.procedural.textures import TexCanvas
+from flint.procedural.weathering import WeatheringAnalysis, WeatheringConfig, analyze_mesh_weathering
 from flint.render.aaa_renderer import aaa_camera_basis
 from flint.render.aaa_gpu_particles import AaaParticleEmitter
 from flint.render.aaa_ibl import BakedIblEnvironment, bake_hdr_image_ibl_cubemap_and_sh9
-from flint.render.aaa_post_tsr import AAA_DISPLAY_AGX_REC709, srgb_u8_to_linear
+from flint.render.aaa_post_tsr import (
+    AAA_DISPLAY_AGX_REC709,
+    CubeLut3D,
+    make_lut3d_preset,
+    srgb_u8_to_linear,
+)
 from flint.render.plugin import (
     CameraComponent,
     EnvironmentComponent,
@@ -90,6 +114,8 @@ from flint.render.render_world import (
     RENDER_TIER_2_AAA_VISBUFFER_RT,
     RenderWorld,
     ScalableRenderer,
+    build_cloth_native_mesh,
+    build_rope_native_mesh,
 )
 from flint.render.stage_material import (
     STAGE_MAT_CEL,
@@ -127,10 +153,14 @@ from flint.sketch.stage_camera import (
     sync_camera_to_world_and_render,
 )
 from flint.sketch.stage_capture import (
+    TurntableConfig,
+    capture_turntable_frames,
     detect_cli_and_headless,
     execute_capture_subframes,
+    execute_capture_subframes_pixels,
     resolve_capture_step_time,
     sync_stage_time_to_renderer,
+    write_ab_comparison_png,
 )
 from flint.sketch.stage_moods import (
     apply_env_and_sun,
@@ -1441,7 +1471,7 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
             rgba.append(UInt8(c))
             rgba.append(UInt8(c >> 24))
         if create:
-            slot = gpu.upload_rgba8_texture(rgba, w, h, max_slot=255, srgb=True)
+            slot = gpu.upload_rgba8_texture(rgba, w, h, max_slot=AAA_MAX_BINDLESS, srgb=True)
             if slot >= 0:
                 slots[name] = (slot, gpu.bindless_slot_generations[slot])
         elif not gpu.update_rgba8_region(slot, x, y, w, h, rgba):
@@ -1559,7 +1589,7 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
     ) -> Bool:
         """Change a registered custom material's inputs while keeping its shader program."""
         ref ren = self.app.resources.get_ptr_mut[ScalableRenderer]().value()[]
-        if ren.surface_shader_id_for_material(material_id) < 0 or texture < -1 or texture > 254:
+        if ren.surface_shader_id_for_material(material_id) < 0 or texture < -1 or texture >= AAA_MAT_MAX_TEX_ID:
             return False
         if texture >= 0 and (not ren.uses_vulkan() or texture >= len(ren.gpu_slot[0].bindless_images)):
             return False
@@ -1570,6 +1600,92 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         ren.update_material_asset_deferred(material_id, asset)
         self._forget_cached_material(material_id)
         return True
+
+    def set_surface_shader_params_by_id(mut self, shader_id: Int, params: ShaderParamBlock) -> Bool:
+        """Streams updated typed 16-float `ShaderParamBlock` UBO values into `ring_globals[3839..4095]`."""
+        var rend_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
+        if not rend_opt:
+            return False
+        return rend_opt.value()[unsafe_offset=0].set_surface_shader_params(shader_id, params)
+
+    def set_surface_shader_params(mut self, mat: StageMaterial, params: ShaderParamBlock) -> Bool:
+        """Streams updated typed 16-float `ShaderParamBlock` UBO values for a registered `StageMaterial`."""
+        var sh_id = mat.shader_id
+        if sh_id < 0 and mat.mat_id >= 0:
+            var rend_opt = self.app.resources.get_ptr[ScalableRenderer]()
+            if rend_opt:
+                sh_id = rend_opt.value()[unsafe_offset=0].surface_shader_id_for_material(mat.mat_id)
+        return self.set_surface_shader_params_by_id(sh_id, params)
+
+    def set_audio_telemetry(mut self, telem: AudioReactiveTelemetry):
+        """Uploads live `AudioReactiveTelemetry` into `BIND_AAA_GLOBALS[3816..3831]` (`u_audio[4]`)."""
+        var rend_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
+        if rend_opt:
+            rend_opt.value()[unsafe_offset=0].set_audio_telemetry(telem)
+
+    def sync_audio_telemetry(mut self, server: AudioServer):
+        """Reads live `AudioReactiveTelemetry` from `AudioServer` and streams it into `u_audio[4]`."""
+        self.set_audio_telemetry(server.latest_telemetry())
+
+    def set_lut3d(mut self, lut: CubeLut3D, intensity: Float32 = 1.0) -> Int:
+        """Uploads a `32^3` `.cube` 3D LUT and enables opt-in post-OETF display grading."""
+        var rend_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
+        if not rend_opt:
+            return -1
+        return rend_opt.value()[unsafe_offset=0].set_lut3d(lut, intensity)
+
+    def set_lut3d_preset(mut self, preset_name: String, intensity: Float32 = 1.0) -> Int:
+        """Enables a built-in `.cube` 3D LUT preset (`kodak_2383`, `fuji_eterna`, `amber_teal`, `nordic_frost`, `noir_gold`)."""
+        return self.set_lut3d(make_lut3d_preset(preset_name), intensity)
+
+    def clear_lut3d(mut self):
+        """Disables post-OETF `.cube` 3D LUT grading."""
+        var rend_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
+        if rend_opt:
+            rend_opt.value()[unsafe_offset=0].clear_lut3d()
+
+    def set_cdl_grade(
+        mut self,
+        slope: Vec3 = Vec3(1.0, 1.0, 1.0),
+        offset: Vec3 = Vec3(0.0, 0.0, 0.0),
+        power: Vec3 = Vec3(1.0, 1.0, 1.0),
+        enabled: Bool = True,
+    ):
+        """Configures opt-in pre-tonemap ASC-CDL primary color grading."""
+        var rend_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
+        if rend_opt:
+            rend_opt.value()[unsafe_offset=0].set_cdl_grade(slope, offset, power, enabled)
+
+    def set_stylized_lookdev(mut self, cfg: StylizedLookdevConfig):
+        """Configures opt-in stylized post-process passes (`flags=0` keeps default renders bit-exact)."""
+        var rend_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
+        if rend_opt:
+            rend_opt.value()[unsafe_offset=0].set_stylized_lookdev(cfg)
+
+    def set_foliage_field(mut self, disp: FoliageFieldDispatch, sys: FoliageFieldSystem) -> Int:
+        """Uploads GPU-driven indirect foliage blades & trample stamps for live rendering on `Stage3D`."""
+        var rend_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
+        if not rend_opt:
+            return 0
+        return rend_opt.value()[unsafe_offset=0].upload_foliage_dispatch(disp, sys)
+
+    def update_foliage_tramples(mut self, sys: FoliageFieldSystem):
+        """Updates dynamic `TrampleStamp` world positions on the live GPU foliage buffer."""
+        var rend_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
+        if rend_opt:
+            rend_opt.value()[unsafe_offset=0].update_foliage_tramples(sys)
+
+    def clear_foliage_field(mut self):
+        """Disables the live GPU foliage field pass."""
+        var rend_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
+        if rend_opt:
+            rend_opt.value()[unsafe_offset=0].clear_foliage_field()
+
+    def add_normal_decal(mut self, desc: DecalNormalBlendDesc):
+        """Queues a normal-blended (RNM) and/or emissive OBB decal for the current frame."""
+        var rend_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
+        if rend_opt:
+            rend_opt.value()[unsafe_offset=0].add_normal_decal(desc)
 
     def update_material(mut self, mat: StageMaterial) -> Bool:
         """Edits a shared PBR or glass material in place, including its painted surface and glass optics."""
@@ -1816,6 +1932,7 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
                 mat.pending_shader_spv,
                 mat.pending_shader_spv_rt,
                 eff_asset,
+                mat.shader_params,
             )[0]
         else:
             mat_id = ren.register_material(eff_asset)
@@ -1944,6 +2061,147 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         if not p_ent.is_null():
             _ = set_parent(self.app.world, e, p_ent)
         return st.objects.append(st.handles, e, name)
+
+    def add_sdf(
+        mut self,
+        graph: SdfGraph,
+        cfg: SdfDcConfig,
+        mat: StageMaterial,
+        pos: Vec3 = Vec3(0.0, 0.0, 0.0),
+        rot_deg: Vec3 = Vec3(0.0, 0.0, 0.0),
+        scale: Vec3 = Vec3(1.0, 1.0, 1.0),
+        parent: Int = -1,
+        cast_shadows: Bool = True,
+        name: String = "sdf_mesh",
+        apply_weathering: Bool = False,
+        weathering_cfg: WeatheringConfig = WeatheringConfig.default(),
+    ) -> Int:
+        """Extracts a watertight QEF Dual-Contoured mesh from `graph` and adds it to the stage
+        (optionally applying curvature/cavity/moss weathering splat weights)."""
+        var mesh = contour_sdf(graph, cfg)
+        if mesh.vertex_count() < 3 or mesh.triangle_count() <= 0:
+            return -1
+        if apply_weathering:
+            var analysis = analyze_mesh_weathering(mesh, weathering_cfg)
+            var splats = analysis.to_splat_weights_u24()
+            return self.add_splat_mesh(
+                mesh, splats, mat, pos=pos, rot_deg=rot_deg, scale=scale, parent=parent, cast_shadows=cast_shadows, name=name
+            )
+        return self.add(mesh, mat, pos=pos, rot_deg=rot_deg, scale=scale, parent=parent, cast_shadows=cast_shadows, name=name)
+
+    def add_splat_mesh(
+        mut self,
+        mesh: NativeMesh,
+        splat_weights_u24: List[UInt32],
+        mat: StageMaterial,
+        pos: Vec3 = Vec3(0.0, 0.0, 0.0),
+        rot_deg: Vec3 = Vec3(0.0, 0.0, 0.0),
+        scale: Vec3 = Vec3(1.0, 1.0, 1.0),
+        parent: Int = -1,
+        cast_shadows: Bool = True,
+        name: String = "splat_mesh",
+    ) -> Int:
+        """Uploads a 4-layer splat-weighted `NativeMesh` (e.g. `WeatheringAnalysis.to_splat_weights_u24()`) and spawns it."""
+        var mat_id = self._resolve_material(mat)
+        var rend_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
+        var st_opt = self.app.resources.get_ptr_mut[StageStateResource]()
+        if not rend_opt or not st_opt:
+            return -1
+        var mesh_id = rend_opt.value()[unsafe_offset=0].add_splat_mesh(
+            mesh, max(0, mat_id), splat_weights_u24, build_lods=False
+        )
+        if mesh_id < 0:
+            return -1
+        var safe_pos = _finite_v3(pos, Vec3(0.0, 0.0, 0.0))
+        var safe_rot = _finite_v3(rot_deg, Vec3(0.0, 0.0, 0.0))
+        var q = _safe_quat_from_euler_deg(safe_rot, Quat.identity())
+        var safe_scale = _safe_scale_v3(scale, Vec3(1.0, 1.0, 1.0))
+        var lt = LocalTransform(safe_pos, q, safe_scale)
+        var e = self.app.world.spawn()
+        _ = self.app.world.insert[LocalTransform](e, lt)
+        _ = self.app.world.insert[GlobalTransform](e, GlobalTransform.from_local(lt))
+        _ = self.app.world.insert[MeshRendererComponent](
+            e, MeshRendererComponent(mesh_id=mesh_id, material_id=mat_id, cast_shadows=cast_shadows, visible=True)
+        )
+        ref st = st_opt.value()[unsafe_offset=0]
+        var p_ent = self.entity_of(parent)
+        if not p_ent.is_null():
+            _ = set_parent(self.app.world, e, p_ent)
+        if not p_ent.is_null() and not st.objects.visible(self.app.world, p_ent):
+            self.app.world.get_ptr_mut[MeshRendererComponent](e).value()[].visible = False
+        var bounds = _mesh_local_aabb(mesh)
+        st.mesh_bounds.append(_StageMeshBound(e, bounds[0], bounds[1]))
+        return st.objects.append(st.handles, e, name)
+
+    def scatter_biome(
+        mut self,
+        graph: BiomeScatterGraph,
+        surface_mesh: NativeMesh,
+        layer_meshes: List[NativeMesh],
+        layer_mats: List[StageMaterial],
+        parent: Int = -1,
+        cast_shadows: Bool = True,
+    ) -> Tuple[List[Int], BiomeScatterResult]:
+        """Evaluates `BiomeScatterGraph` on `surface_mesh` and spawns one GPU-batched `instances()` root per layer."""
+        var res = graph.evaluate(surface_mesh)
+        var roots = List[Int]()
+        var n_layers = min(len(graph.layers), min(len(layer_meshes), len(layer_mats)))
+        for li in range(n_layers):
+            var mats_list = List[Mat4]()
+            for ii in range(len(res.instances)):
+                if res.instances[ii].layer_id == li:
+                    mats_list.append(res.instances[ii].to_mat4())
+            if len(mats_list) > 0:
+                var h = self.instances(
+                    layer_meshes[li], layer_mats[li], mats_list, parent=parent, cast_shadows=cast_shadows
+                )
+                roots.append(h)
+            else:
+                roots.append(-1)
+        return (roots^, res^)
+
+    def add_xpbd_cloth(
+        mut self,
+        cloth: ClothMeshComponent,
+        mat: StageMaterial,
+        parent: Int = -1,
+        cast_shadows: Bool = True,
+        name: String = "xpbd_cloth",
+    ) -> Int:
+        """Meshes a `ClothMeshComponent` and spawns a live-updatable cloth object on `Stage3D`."""
+        var nm = build_cloth_native_mesh(cloth.mesh, cloth.grid_cols, cloth.grid_rows)
+        if nm.vertex_count() < 3 or nm.triangle_count() <= 0:
+            return -1
+        return self.add(nm, mat, parent=parent, cast_shadows=cast_shadows, name=name)
+
+    def update_xpbd_cloth(mut self, handle: Int, cloth: ClothMeshComponent) -> Bool:
+        """Updates a `Stage3D` cloth object's vertices & normals in-place from a simulated `ClothMeshComponent`."""
+        var nm = build_cloth_native_mesh(cloth.mesh, cloth.grid_cols, cloth.grid_rows)
+        if nm.vertex_count() < 3:
+            return False
+        return self.update_geometry(handle, nm)
+
+    def add_xpbd_rope(
+        mut self,
+        rope: RopeChainComponent,
+        mat: StageMaterial,
+        sides: Int = 6,
+        parent: Int = -1,
+        cast_shadows: Bool = True,
+        name: String = "xpbd_rope",
+    ) -> Int:
+        """Sweeps a `RopeChainComponent` into a closed tube mesh and spawns it on `Stage3D`."""
+        var nm = build_rope_native_mesh(rope.chain, rope.visual_radius, sides)
+        if nm.vertex_count() < 3 or nm.triangle_count() <= 0:
+            return -1
+        return self.add(nm, mat, parent=parent, cast_shadows=cast_shadows, name=name)
+
+    def update_xpbd_rope(mut self, handle: Int, rope: RopeChainComponent, sides: Int = 6) -> Bool:
+        """Updates a `Stage3D` rope object's vertices & normals in-place from a simulated `RopeChainComponent`."""
+        var nm = build_rope_native_mesh(rope.chain, rope.visual_radius, sides)
+        if nm.vertex_count() < 3:
+            return False
+        return self.update_geometry(handle, nm)
 
     def add(
         mut self,
@@ -3089,6 +3347,71 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
     def capture_shot(mut self, out_path: String) -> Bool:
         """Renders and writes a PNG screenshot to `out_path` (`5` TSR subframes on Vulkan, `1` on Tier 0)."""
         return self._capture_at(out_path, 1.0 / 60.0, -1.0)
+
+    def capture_pixels(mut self, dt: Float32 = 1.0 / 60.0) -> Tuple[Bool, List[UInt32], Int, Int]:
+        """Renders 5 TSR subframes on Vulkan (or 1 on Tier 0) and returns `(ok, argb_pixels, width, height)`."""
+        var st_opt = self.app.resources.get_ptr_mut[StageStateResource]()
+        if not st_opt:
+            return (False, List[UInt32](), 0, 0)
+        ref st = st_opt.value()[unsafe_offset=0]
+        if not st.camera_explicitly_set:
+            self.frame_all()
+        if not self.app.started:
+            self.app.startup()
+        var step_pair = resolve_capture_step_time(self.time_sec, dt, -1.0)
+        self.dt = step_pair[0]
+        self.time_sec = step_pair[1]
+        st.dt = step_pair[0]
+        st.time_sec = step_pair[1]
+        if self._has_frame_cb:
+            st.frame_context = Int(Pointer(to=self))
+            st.frame_dispatch = _stage_frame_dispatch
+        self._sync_time_to_renderer()
+        var cap = execute_capture_subframes_pixels(self.app, step_pair[0])
+        st.frame_context = 0
+        st.frame_count += 1
+        return cap^
+
+    def capture_turntable_gif(
+        mut self,
+        gif_path: String,
+        cfg: TurntableConfig = TurntableConfig.default(),
+        out_dir: String = "",
+    ) -> Bool:
+        """Captures a deterministic multi-angle TSR orbit burst and writes a pure-Mojo animated GIF89a."""
+        var st_opt = self.app.resources.get_ptr_mut[StageStateResource]()
+        if not st_opt:
+            return False
+        if not st_opt.value()[unsafe_offset=0].camera_explicitly_set:
+            self.frame_all()
+        if not self.app.started:
+            self.app.startup()
+        if self._has_frame_cb:
+            st_opt.value()[unsafe_offset=0].frame_context = Int(Pointer(to=self))
+            st_opt.value()[unsafe_offset=0].frame_dispatch = _stage_frame_dispatch
+        self._sync_time_to_renderer()
+        var res = capture_turntable_frames(self.app, cfg, out_dir=out_dir, gif_path=gif_path)
+        st_opt.value()[unsafe_offset=0].frame_context = 0
+        return res[0]
+
+    def capture_ab_comparison(
+        mut self,
+        out_path: String,
+        pixels_a: List[UInt32],
+        pixels_b: List[UInt32],
+        split_ratio: Float32 = 0.5,
+        divider_width: Int = 2,
+    ) -> Bool:
+        """Writes a side-by-side A/B split-wipe comparison PNG (`left=A`, `right=B`)."""
+        return write_ab_comparison_png(
+            out_path,
+            pixels_a,
+            pixels_b,
+            self.width(),
+            self.height(),
+            split_ratio=split_ratio,
+            divider_width=divider_width,
+        )
 
     def _capture_at(mut self, out_path: String, dt: Float32, sample_time: Float32) -> Bool:
         """Advance once by dt. A nonnegative timeline sample overrides the accumulated stage time."""

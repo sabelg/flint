@@ -1472,14 +1472,22 @@ def aaa_display_tonemap_shader() -> List[UInt32]:
       - Optional Cockpit Windshield Refractive Raindrops (`b_globals[126] > 0.001`)
       - Physical `EV100` / Bounded Auto-Exposure + `cos^4(theta)` Lens Vignette
       - `AgX Rec.709` (`+5.5 EV` shoulder + `t0=0.018` shadow toe + Purkinje desat) | `HDR10 PQ` | `Linear sRGB`
+      - Opt-in post-OETF `32^3` `.cube` 3D LUT lookup (`b_globals[3832..3834]`, bypassed when flags == 0)
     Push[0]=out_w, Push[1]=out_h, Push[2]=out_ldr_off, Push[3]=display_mode,
     Push[4..7]=bloom mip, Push[8]=saturation - 1, Push[9]=contrast - 1 (display grade, SDR only).
     """
-    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
+    var s = AaaSpirvModule(
+        MODEL_GL_COMPUTE,
+        group_width=8,
+        group_height=8,
+        push_words=AAA_PUSH_WORDS,
+        enable_bindless=True,
+    )
     var b_globals = s.buffer(BIND_AAA_GLOBALS)
     var b_hdr = s.buffer(BIND_AAA_HDR_OUT)
     var b_hist = s.buffer(BIND_AAA_HISTORY)
     var b_post = s.buffer(BIND_AAA_POST_SCRATCH)
+    var bindless_arr = s.bindless_sampled_array_2d(BIND_AAA_BINDLESS_TEX, AAA_MAX_BINDLESS)
 
     var dx = s.invocation_axis(0)
     var dy = s.invocation_axis(1)
@@ -1656,6 +1664,21 @@ def aaa_display_tonemap_shader() -> List[UInt32]:
     s.end_if()
     var graded = _emit_display_grade(s, s.load_f(dr), s.load_f(dg), s.load_f(db), grade_sat, grade_con)
     s.store(dr, graded[0]); s.store(dg, graded[1]); s.store(db, graded[2])
+    # Opt-in Post-OETF 32^3 .cube 3D LUT (b_globals[3832..3834]); untouched when flags == 0
+    var lut_flags = s.load_word(b_globals, s.uint(UInt32(AAA_GLOBALS_LUT3D_FLAGS_WORD)))
+    var lut_slot = s.load_word(b_globals, s.uint(UInt32(AAA_GLOBALS_LUT3D_SLOT_WORD)))
+    var lut_int = s.nclamp(s.load_float(b_globals, s.uint(UInt32(AAA_GLOBALS_LUT3D_INTENSITY_WORD))), s.float(0.0), s.float(1.0))
+    var do_lut = s.logical_and(
+        s.ine(s.bit_and(lut_flags, s.uint(UInt32(LUT3D_FLAG_ENABLE))), s.uint(0)),
+        s.logical_and(s.ult(lut_slot, s.uint(UInt32(AAA_MAX_BINDLESS))), s.fgt(lut_int, s.float(0.0001))),
+    )
+    s.begin_if(do_lut)
+    var cur_r = s.load_f(dr); var cur_g = s.load_f(dg); var cur_b = s.load_f(db)
+    var lut_c = emit_sample_lut3d_32_spv(s, bindless_arr, lut_slot, cur_r, cur_g, cur_b)
+    s.store(dr, s.nclamp(s.fma(s.fsub(lut_c[0], cur_r), lut_int, cur_r), s.float(0.0), s.float(1.0)))
+    s.store(dg, s.nclamp(s.fma(s.fsub(lut_c[1], cur_g), lut_int, cur_g), s.float(0.0), s.float(1.0)))
+    s.store(db, s.nclamp(s.fma(s.fsub(lut_c[2], cur_b), lut_int, cur_b), s.float(0.0), s.float(1.0)))
+    s.end_if()
     var ur = s.umin(s.uint(255), s.saturate_uint(s.fma(s.load_f(dr), s.float(255.0), s.float(0.5))))
     var ug = s.umin(s.uint(255), s.saturate_uint(s.fma(s.load_f(dg), s.float(255.0), s.float(0.5))))
     var ub = s.umin(s.uint(255), s.saturate_uint(s.fma(s.load_f(db), s.float(255.0), s.float(0.5))))
@@ -1674,11 +1697,13 @@ def aaa_display_tonemap_direct_shader(swapchain_binding: Int = BIND_AAA_SWAPCHAI
         group_width=8,
         group_height=8,
         push_words=AAA_PUSH_WORDS,
+        enable_bindless=True,
         enable_storage_image_without_format=True,
     )
     var b_globals = s.buffer(BIND_AAA_GLOBALS)
     var b_hdr = s.buffer(BIND_AAA_HDR_OUT)
     var b_post = s.buffer(BIND_AAA_POST_SCRATCH)
+    var bindless_arr = s.bindless_sampled_array_2d(BIND_AAA_BINDLESS_TEX, AAA_MAX_BINDLESS)
     var swap_img = s.storage_image_2d(swapchain_binding, format=IMAGE_FORMAT_UNKNOWN)
 
     var dx = s.invocation_axis(0)
@@ -1754,9 +1779,27 @@ def aaa_display_tonemap_direct_shader(swapchain_binding: Int = BIND_AAA_SWAPCHAI
     s.store(dr, agx[0]); s.store(dg, agx[1]); s.store(db, agx[2])
     s.end_if()
     var graded = _emit_display_grade(s, s.load_f(dr), s.load_f(dg), s.load_f(db), grade_sat, grade_con)
-    s.store(out_r, s.nclamp(graded[0], s.float(0.0), s.float(1.0)))
-    s.store(out_g, s.nclamp(graded[1], s.float(0.0), s.float(1.0)))
-    s.store(out_b, s.nclamp(graded[2], s.float(0.0), s.float(1.0)))
+    s.store(dr, s.nclamp(graded[0], s.float(0.0), s.float(1.0)))
+    s.store(dg, s.nclamp(graded[1], s.float(0.0), s.float(1.0)))
+    s.store(db, s.nclamp(graded[2], s.float(0.0), s.float(1.0)))
+    # Opt-in Post-OETF 32^3 .cube 3D LUT (b_globals[3832..3834]); untouched when flags == 0
+    var lut_flags = s.load_word(b_globals, s.uint(UInt32(AAA_GLOBALS_LUT3D_FLAGS_WORD)))
+    var lut_slot = s.load_word(b_globals, s.uint(UInt32(AAA_GLOBALS_LUT3D_SLOT_WORD)))
+    var lut_int = s.nclamp(s.load_float(b_globals, s.uint(UInt32(AAA_GLOBALS_LUT3D_INTENSITY_WORD))), s.float(0.0), s.float(1.0))
+    var do_lut = s.logical_and(
+        s.ine(s.bit_and(lut_flags, s.uint(UInt32(LUT3D_FLAG_ENABLE))), s.uint(0)),
+        s.logical_and(s.ult(lut_slot, s.uint(UInt32(AAA_MAX_BINDLESS))), s.fgt(lut_int, s.float(0.0001))),
+    )
+    s.begin_if(do_lut)
+    var cur_r = s.load_f(dr); var cur_g = s.load_f(dg); var cur_b = s.load_f(db)
+    var lut_c = emit_sample_lut3d_32_spv(s, bindless_arr, lut_slot, cur_r, cur_g, cur_b)
+    s.store(dr, s.nclamp(s.fma(s.fsub(lut_c[0], cur_r), lut_int, cur_r), s.float(0.0), s.float(1.0)))
+    s.store(dg, s.nclamp(s.fma(s.fsub(lut_c[1], cur_g), lut_int, cur_g), s.float(0.0), s.float(1.0)))
+    s.store(db, s.nclamp(s.fma(s.fsub(lut_c[2], cur_b), lut_int, cur_b), s.float(0.0), s.float(1.0)))
+    s.end_if()
+    s.store(out_r, s.load_f(dr))
+    s.store(out_g, s.load_f(dg))
+    s.store(out_b, s.load_f(db))
     s.end_if()
 
     s.image_write(swap_img, s.uvec2(dx, dy), s.vec4(s.load_f(out_r), s.load_f(out_g), s.load_f(out_b), s.float(1.0)))
@@ -1981,6 +2024,9 @@ comptime LUT3D_ATLAS_HEIGHT: Int = 32
 comptime AAA_GLOBALS_LUT_GRADE_WORD: Int = 3824
 comptime LUT3D_FLAG_ENABLE: UInt32 = 1
 comptime LUT3D_FLAG_CDL_ENABLE: UInt32 = 2
+comptime AAA_GLOBALS_LUT3D_FLAGS_WORD: Int = 3832
+comptime AAA_GLOBALS_LUT3D_SLOT_WORD: Int = 3833
+comptime AAA_GLOBALS_LUT3D_INTENSITY_WORD: Int = 3834
 
 
 @always_inline

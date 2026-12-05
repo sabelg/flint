@@ -188,23 +188,55 @@ def _param_access_glsl(slot: Int) -> String:
     return "u_flint_params[" + String(vec_idx) + "]." + comp
 
 
-def _input_expr(label: String, is_wgsl: Bool) -> String:
+def _audio_access_wgsl(slot: Int) -> String:
+    var clamped = max(0, min(15, slot))
+    var vec_idx = clamped // 4
+    var comp = _comp_swizzle(UInt32(clamped % 4))
+    return "flint_audio.data[" + String(vec_idx) + "u]." + comp
+
+
+def _audio_access_glsl(slot: Int) -> String:
+    var clamped = max(0, min(15, slot))
+    var vec_idx = clamped // 4
+    var comp = _comp_swizzle(UInt32(clamped % 4))
+    return "u_audio[" + String(vec_idx) + "]." + comp
+
+
+def _parse_audio_slot(label: String) -> Int:
+    if not label.startswith("u_audio_"):
+        return -1
+    var n = label.byte_length()
+    if n <= 8:
+        return -1
+    var val = 0
+    for i in range(8, n):
+        var b = label.as_bytes()[i]
+        if b < 48 or b > 57:
+            return -1
+        val = val * 10 + Int(b - 48)
+    return val if (val >= 0 and val < 16) else -1
+
+
+def _ir_uses_audio(ir: ShaderIrGraph) -> Bool:
+    for i in range(len(ir.insts)):
+        if ir.insts[i].op == IR_OP_INPUT and _parse_audio_slot(ir.insts[i].label) >= 0:
+            return True
+    return False
+
+
+def _input_expr(label: String, is_wgsl: Bool, glsl_web_abi: Bool = True) -> String:
     """Maps symbolic `SurfaceShaderInputs` IR names to `inp.<field>` expressions."""
+    var audio_slot = _parse_audio_slot(label)
+    if audio_slot >= 0:
+        return _audio_access_wgsl(audio_slot) if is_wgsl else _audio_access_glsl(audio_slot)
     if label == "world_pos.x": return String("inp.world_pos.x")
     if label == "world_pos.y": return String("inp.world_pos.y")
     if label == "world_pos.z": return String("inp.world_pos.z")
-    if label == "local_pos.x": return String("inp.local_pos.x")
-    if label == "local_pos.y": return String("inp.local_pos.y")
-    if label == "local_pos.z": return String("inp.local_pos.z")
     if label == "normal.x": return String("inp.normal.x")
     if label == "normal.y": return String("inp.normal.y")
     if label == "normal.z": return String("inp.normal.z")
     if label == "uv.x": return String("inp.uv.x")
     if label == "uv.y": return String("inp.uv.y")
-    if label == "ddx_uv.x": return String("inp.ddx_uv.x")
-    if label == "ddx_uv.y": return String("inp.ddx_uv.y")
-    if label == "ddy_uv.x": return String("inp.ddy_uv.x")
-    if label == "ddy_uv.y": return String("inp.ddy_uv.y")
     if label == "view_dir.x": return String("inp.view_dir.x")
     if label == "view_dir.y": return String("inp.view_dir.y")
     if label == "view_dir.z": return String("inp.view_dir.z")
@@ -215,6 +247,38 @@ def _input_expr(label: String, is_wgsl: Bool) -> String:
     if label == "values.x": return String("inp.values.x")
     if label == "values.y": return String("inp.values.y")
     if label == "values.z": return String("inp.values.z")
+    if (not is_wgsl) and glsl_web_abi:
+        # Exact `tools/sketch_web.html` 7-field `FlintSurfaceIn` ABI compatibility
+        if label == "local_pos.x": return String("inp.world_pos.x")
+        if label == "local_pos.y": return String("inp.world_pos.y")
+        if label == "local_pos.z": return String("inp.world_pos.z")
+        if label == "ddx_uv.x": return String("dFdx(inp.uv).x")
+        if label == "ddx_uv.y": return String("dFdx(inp.uv).y")
+        if label == "ddy_uv.x": return String("dFdy(inp.uv).x")
+        if label == "ddy_uv.y": return String("dFdy(inp.uv).y")
+        if label == "has_texture": return String("false")
+        if label == "has_normal_tex": return String("false")
+        if label == "has_orm_tex": return String("false")
+        if label == "has_detail_tex": return String("false")
+        if label == "albedo_tex": return String("0u")
+        if label == "normal_tex": return String("0u")
+        if label == "orm_tex": return String("0u")
+        if label == "detail_tex": return String("0u")
+        if label == "vertex_ao": return String("1.0")
+        if label == "instance_id": return String("0u")
+        if label == "material_id": return String("0u")
+        if label == "camera_pos.x": return String("(inp.world_pos.x + inp.view_dir.x)")
+        if label == "camera_pos.y": return String("(inp.world_pos.y + inp.view_dir.y)")
+        if label == "camera_pos.z": return String("(inp.world_pos.z + inp.view_dir.z)")
+        if label == "tex_slot": return String("0u")
+        return String("0.0")
+    if label == "local_pos.x": return String("inp.local_pos.x")
+    if label == "local_pos.y": return String("inp.local_pos.y")
+    if label == "local_pos.z": return String("inp.local_pos.z")
+    if label == "ddx_uv.x": return String("inp.ddx_uv.x")
+    if label == "ddx_uv.y": return String("inp.ddx_uv.y")
+    if label == "ddy_uv.x": return String("inp.ddy_uv.x")
+    if label == "ddy_uv.y": return String("inp.ddy_uv.y")
     if label == "has_texture": return String("inp.has_texture")
     if label == "has_normal_tex": return String("inp.has_normal_tex")
     if label == "has_orm_tex": return String("inp.has_orm_tex")
@@ -230,8 +294,6 @@ def _input_expr(label: String, is_wgsl: Bool) -> String:
     if label == "camera_pos.y": return String("inp.camera_pos.y")
     if label == "camera_pos.z": return String("inp.camera_pos.z")
     if label == "tex_slot": return String("inp.albedo_tex")
-    if is_wgsl:
-        return String("0.0")
     return String("0.0")
 
 
@@ -406,6 +468,11 @@ def emit_surface_wgsl(ir: ShaderIrGraph) -> String:
     s += "    data: array<vec4<f32>, 4>,\n"
     s += "};\n"
     s += "@group(1) @binding(0) var<uniform> flint_params: FlintShaderParams;\n"
+    if _ir_uses_audio(ir):
+        s += "struct FlintAudioTelemetry {\n"
+        s += "    data: array<vec4<f32>, 4>,\n"
+        s += "};\n"
+        s += "@group(1) @binding(3) var<uniform> flint_audio: FlintAudioTelemetry;\n"
     if ir.uses_texture:
         s += "@group(1) @binding(1) var flint_albedo_tex: texture_2d<f32>;\n"
         s += "@group(1) @binding(2) var flint_sampler: sampler;\n"
@@ -714,8 +781,15 @@ def _emit_glsl_inst(ins: ShaderIrInst, indent: Int) -> String:
     return pad + ty + " " + res + " = " + rhs + ";\n"
 
 
-def emit_surface_glsl_es300(ir: ShaderIrGraph, include_version_header: Bool = True) -> String:
-    """Emits a complete, deterministic GLSL ES 3.00 surface evaluation unit from `ShaderIrGraph`."""
+def emit_surface_glsl_es300(
+    ir: ShaderIrGraph,
+    include_version_header: Bool = True,
+    emit_struct_defs: Bool = True,
+) -> String:
+    """Emits a complete, deterministic GLSL ES 3.00 surface evaluation unit from `ShaderIrGraph`,
+    strictly matching `tools/sketch_web.html`'s `FlintSurfaceIn`/`FlintSurfaceOut` ABI.
+    When `include_version_header=False` (host splice mode) or `emit_struct_defs=False`, duplicate
+    `struct FlintSurfaceIn`/`FlintSurfaceOut` definitions are omitted so the snippet splices cleanly."""
     var s = String("")
     if include_version_header:
         s += "#version 300 es\n"
@@ -727,59 +801,63 @@ def emit_surface_glsl_es300(ir: ShaderIrGraph, include_version_header: Bool = Tr
         s += "// param[" + String(sp.slot) + "] " + sp.name + " (" + sp.kind_name() + ")\n"
 
     s += "uniform vec4 u_flint_params[4];\n"
+    if _ir_uses_audio(ir):
+        s += "uniform vec4 u_audio[4];\n"
     if ir.uses_texture:
         s += "uniform sampler2D u_flint_albedo_tex;\n"
 
-    s += "\nstruct FlintSurfaceIn {\n"
-    s += "    vec3 world_pos;\n"
-    s += "    vec3 local_pos;\n"
-    s += "    vec3 normal;\n"
-    s += "    vec2 uv;\n"
-    s += "    vec2 ddx_uv;\n"
-    s += "    vec2 ddy_uv;\n"
-    s += "    vec3 view_dir;\n"
-    s += "    float time;\n"
-    s += "    vec3 color;\n"
-    s += "    vec3 values;\n"
-    s += "    bool has_texture;\n"
-    s += "    bool has_normal_tex;\n"
-    s += "    bool has_orm_tex;\n"
-    s += "    bool has_detail_tex;\n"
-    s += "    uint albedo_tex;\n"
-    s += "    uint normal_tex;\n"
-    s += "    uint orm_tex;\n"
-    s += "    uint detail_tex;\n"
-    s += "    float vertex_ao;\n"
-    s += "    uint instance_id;\n"
-    s += "    uint material_id;\n"
-    s += "    vec3 camera_pos;\n"
-    s += "};\n\n"
+    var should_emit_structs = emit_struct_defs and include_version_header
+    if should_emit_structs:
+        s += "\nstruct FlintSurfaceIn {\n"
+        s += "    vec3 world_pos;\n"
+        s += "    vec3 local_pos;\n"
+        s += "    vec3 normal;\n"
+        s += "    vec2 uv;\n"
+        s += "    vec2 ddx_uv;\n"
+        s += "    vec2 ddy_uv;\n"
+        s += "    vec3 view_dir;\n"
+        s += "    float time;\n"
+        s += "    vec3 color;\n"
+        s += "    vec3 values;\n"
+        s += "    bool has_texture;\n"
+        s += "    bool has_normal_tex;\n"
+        s += "    bool has_orm_tex;\n"
+        s += "    bool has_detail_tex;\n"
+        s += "    uint albedo_tex;\n"
+        s += "    uint normal_tex;\n"
+        s += "    uint orm_tex;\n"
+        s += "    uint detail_tex;\n"
+        s += "    float vertex_ao;\n"
+        s += "    uint instance_id;\n"
+        s += "    uint material_id;\n"
+        s += "    vec3 camera_pos;\n"
+        s += "};\n\n"
 
-    s += "struct FlintSurfaceOut {\n"
-    s += "    vec3 base_color;\n"
-    s += "    vec3 normal_ts;\n"
-    s += "    float roughness;\n"
-    s += "    float metallic;\n"
-    s += "    vec3 emissive;\n"
-    s += "    float opacity;\n"
-    s += "    float clearcoat;\n"
-    s += "    float clearcoat_roughness;\n"
-    s += "    vec3 world_pos_offset;\n"
-    s += "};\n\n"
+        s += "struct FlintSurfaceOut {\n"
+        s += "    vec3 base_color;\n"
+        s += "    vec3 normal_ts;\n"
+        s += "    float roughness;\n"
+        s += "    float metallic;\n"
+        s += "    vec3 emissive;\n"
+        s += "    float opacity;\n"
+        s += "    float clearcoat;\n"
+        s += "    float clearcoat_roughness;\n"
+        s += "    vec3 world_pos_offset;\n"
+        s += "};\n\n"
 
-    s += "FlintSurfaceOut flint_default_surface_out() {\n"
-    s += "    FlintSurfaceOut o;\n"
-    s += "    o.base_color = vec3(0.8, 0.8, 0.8);\n"
-    s += "    o.normal_ts = vec3(0.0, 0.0, 1.0);\n"
-    s += "    o.roughness = 0.5;\n"
-    s += "    o.metallic = 0.0;\n"
-    s += "    o.emissive = vec3(0.0, 0.0, 0.0);\n"
-    s += "    o.opacity = 1.0;\n"
-    s += "    o.clearcoat = 0.0;\n"
-    s += "    o.clearcoat_roughness = 0.1;\n"
-    s += "    o.world_pos_offset = vec3(0.0, 0.0, 0.0);\n"
-    s += "    return o;\n"
-    s += "}\n\n"
+        s += "FlintSurfaceOut flint_default_surface_out() {\n"
+        s += "    FlintSurfaceOut o;\n"
+        s += "    o.base_color = vec3(0.8, 0.8, 0.8);\n"
+        s += "    o.normal_ts = vec3(0.0, 0.0, 1.0);\n"
+        s += "    o.roughness = 0.5;\n"
+        s += "    o.metallic = 0.0;\n"
+        s += "    o.emissive = vec3(0.0, 0.0, 0.0);\n"
+        s += "    o.opacity = 1.0;\n"
+        s += "    o.clearcoat = 0.0;\n"
+        s += "    o.clearcoat_roughness = 0.1;\n"
+        s += "    o.world_pos_offset = vec3(0.0, 0.0, 0.0);\n"
+        s += "    return o;\n"
+        s += "}\n\n"
 
     s += "FlintSurfaceOut flint_eval_surface(FlintSurfaceIn inp) {\n"
 
@@ -787,7 +865,7 @@ def emit_surface_glsl_es300(ir: ShaderIrGraph, include_version_header: Bool = Tr
     for i in range(len(ir.insts)):
         ref ins = ir.insts[i]
         if ins.op == IR_OP_INPUT:
-            s += "    " + _glsl_type(ins.result_type) + " " + _ssa(ins.result_id) + " = " + _input_expr(ins.label, False) + ";\n"
+            s += "    " + _glsl_type(ins.result_type) + " " + _ssa(ins.result_id) + " = " + _input_expr(ins.label, False, False) + ";\n"
         elif ins.op == IR_OP_PARAM_F32:
             s += "    float " + _ssa(ins.result_id) + " = " + _param_access_glsl(Int(ins.const_u32)) + "; // " + ins.label + "\n"
         elif ins.op == IR_OP_CONST_F32:
@@ -824,7 +902,7 @@ def emit_surface_glsl_es300(ir: ShaderIrGraph, include_version_header: Bool = Tr
         if op == IR_OP_IF_BEGIN or op == IR_OP_ELSE or op == IR_OP_LOOP_BEGIN:
             indent += 1
 
-    # Pass 3: Pack outputs into FlintSurfaceOut.
+    # Pass 3: Pack outputs into unified v2 `FlintSurfaceOut` ABI (matching `tools/sketch_web.html`).
     var out_map = Dict[String, UInt32]()
     for i in range(len(ir.outputs)):
         out_map[ir.outputs[i].name] = ir.outputs[i].id
@@ -863,22 +941,30 @@ def emit_surface_glsl_es300(ir: ShaderIrGraph, include_version_header: Bool = Tr
     s += "    out_surf.clearcoat = clamp(" + _lookup_out(out_map, "clearcoat", "0.0") + ", 0.0, 1.0);\n"
     s += "    out_surf.clearcoat_roughness = clamp(" + _lookup_out(out_map, "clearcoat_roughness", "0.1") + ", 0.04, 1.0);\n"
     s += (
-        "    out_surf.world_pos_offset = clamp(vec3("
+        "    out_surf.world_pos_offset = vec3("
         + _lookup_out(out_map, "world_pos_offset.x", "0.0")
         + ", "
         + _lookup_out(out_map, "world_pos_offset.y", "0.0")
         + ", "
         + _lookup_out(out_map, "world_pos_offset.z", "0.0")
-        + "), vec3(-1000.0), vec3(1000.0));\n"
+        + ");\n"
     )
     s += "    return out_surf;\n"
     s += "}\n"
     return s^
 
 
-def emit_glsl_es300(ir: ShaderIrGraph, include_version_header: Bool = True) -> String:
+def emit_glsl_es300(
+    ir: ShaderIrGraph,
+    include_version_header: Bool = True,
+    emit_struct_defs: Bool = True,
+) -> String:
     """Direct GLSL ES 3.00 multi-target entry point for `ShaderDsl` / `SurfaceShader` SSA IR."""
-    return emit_surface_glsl_es300(ir, include_version_header=include_version_header)
+    return emit_surface_glsl_es300(
+        ir,
+        include_version_header=include_version_header,
+        emit_struct_defs=emit_struct_defs,
+    )
 
 
 # ============================================================================

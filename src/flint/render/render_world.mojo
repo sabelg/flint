@@ -28,15 +28,28 @@ from flint.render.texture_bake import TextureBake
 from flint.core.math import Mat4, Vec3
 from flint.core.transform import Quat
 from flint.app.engine_app import Resource
-from flint.ecs.world import comp_hash64
+from flint.audio.server import AudioReactiveTelemetry
+from flint.ecs.world import Entity, World, comp_hash64
+from flint.physics.plugin import ClothMeshComponent, RopeChainComponent
+from flint.physics.xpbd import ParticleChain, ParticleMesh
 from flint.platform.os import close_fd, env_flag, open_path_fd
 from flint.platform.wayland import WaylandWindow
+from flint.render.aaa_bsdf import AAA_MAT_MAX_TEX_ID
 from flint.render.aaa_clustered_lights import AAA_LIGHT_POINT, AAA_LIGHT_SPOT, AaaClusterLight
+from flint.render.aaa_foliage_field import (
+    DecalNormalBlendDesc,
+    FoliageFieldDispatch,
+    FoliageFieldSystem,
+)
 from flint.render.aaa_glass import AaaGlassParams
 from flint.render.aaa_gpu_particles import AaaParticleEmitter
 from flint.render.aaa_npr_cel import AAA_CEL_NO_OUTLINE_MAT, AaaCelParams
 from flint.render.aaa_sky_atmosphere import BrunetonAtmosphereParams, BrunetonSkyLuts
+from flint.render.aaa_visbuffer import AAA_MAX_BINDLESS
 from flint.render.cpu_particles import CpuParticles
+from flint.render.aaa_post_tsr import CubeLut3D
+from flint.render.shader_dsl import ShaderParamBlock
+from flint.render.sketch_effects import StylizedLookdevConfig
 from flint.render.aaa_renderer import (
     AAA_DISPLAY_AGX_REC709,
     AaaDrawInstance,
@@ -1082,6 +1095,9 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
     var cpu_material_cel: Dict[Int, AaaCelParams]
     var cpu_surface_shaders: List[Tuple[String, Int]]
     var cpu_surface_shader_spv: List[List[UInt32]]
+    var cpu_surface_shader_params: List[ShaderParamBlock]
+    var xpbd_cloth_mesh_ids: Dict[UInt64, Int]
+    var xpbd_rope_mesh_ids: Dict[UInt64, Int]
     var texture_bake: TextureBake
     var proc_tex_cache: Dict[UInt64, Tuple[Int, UInt64]]
     var solid_background: Vec3
@@ -1134,6 +1150,9 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
         self.cpu_material_cel = Dict[Int, AaaCelParams]()
         self.cpu_surface_shaders = List[Tuple[String, Int]]()
         self.cpu_surface_shader_spv = List[List[UInt32]]()
+        self.cpu_surface_shader_params = List[ShaderParamBlock]()
+        self.xpbd_cloth_mesh_ids = Dict[UInt64, Int]()
+        self.xpbd_rope_mesh_ids = Dict[UInt64, Int]()
         self.texture_bake = TextureBake()
         self.proc_tex_cache = Dict[UInt64, Tuple[Int, UInt64]]()
         self.solid_background = Vec3(-1, -1, -1)
@@ -1239,17 +1258,17 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
         generate_mips: Bool = True,
     ) -> Int:
         """Tier-safe bindless BC7 texture uploader. Returns `-1` on Tier 0, invalid dimensions/lengths,
-        or if the `AaaMaterial` 8-bit PBR bindless slot budget (`0..254`, `255 = NONE`) is exhausted."""
+        or if the 16-bit bindless slot budget (`0..AAA_MAX_BINDLESS-1`) is exhausted."""
         if w <= 0 or h <= 0 or len(pixels_argb) < w * h:
             return -1
         if self.texture_bake.enabled:
             return self.texture_bake.add(pixels_argb, w, h)
         if not self.uses_vulkan():
             return -1
-        if not self.gpu_slot[0]._has_bindless_capacity(1, 255):
+        if not self.gpu_slot[0]._has_bindless_capacity(1, AAA_MAX_BINDLESS):
             return -1
         return self.gpu_slot[0].upload_bc7_texture(
-            pixels_argb, w, h, srgb=srgb, generate_mips=generate_mips, max_slot=255
+            pixels_argb, w, h, srgb=srgb, generate_mips=generate_mips, max_slot=AAA_MAX_BINDLESS
         )
 
     def upload_bc5_normal_texture(
@@ -1260,31 +1279,31 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
         generate_mips: Bool = True,
     ) -> Int:
         """Tier-safe bindless BC5 tangent-normal texture uploader. Returns `-1` on Tier 0, invalid
-        dimensions/lengths, or if the `AaaMaterial` 8-bit PBR bindless slot budget (`0..254`, `255 = NONE`) is exhausted."""
+        dimensions/lengths, or if the 16-bit bindless slot budget (`0..AAA_MAX_BINDLESS-1`) is exhausted."""
         if w <= 0 or h <= 0 or len(normals) < w * h:
             return -1
         if not self.uses_vulkan():
             return -1
-        if not self.gpu_slot[0]._has_bindless_capacity(1, 255):
+        if not self.gpu_slot[0]._has_bindless_capacity(1, AAA_MAX_BINDLESS):
             return -1
         return self.gpu_slot[0].upload_bc5_normal_texture(
-            normals, w, h, generate_mips=generate_mips, max_slot=255
+            normals, w, h, generate_mips=generate_mips, max_slot=AAA_MAX_BINDLESS
         )
 
     def upload_rgba8_texture(mut self, rgba8: List[UInt8], w: Int, h: Int) -> Int:
         """Tier-safe raw `RGBA8_UNORM` bindless texture uploader. Returns `-1` on Tier 0, invalid
-        dimensions/lengths, or if the `AaaMaterial` 8-bit PBR bindless slot budget (`0..254`, `255 = NONE`) is exhausted."""
+        dimensions/lengths, or if the 16-bit bindless slot budget (`0..AAA_MAX_BINDLESS-1`) is exhausted."""
         if w <= 0 or h <= 0 or w > 16384 or h > 16384 or w > 40_000_000 // h or len(rgba8) < w * h * 4:
             return -1
         if not self.uses_vulkan():
             return -1
-        if not self.gpu_slot[0]._has_bindless_capacity(1, 255):
+        if not self.gpu_slot[0]._has_bindless_capacity(1, AAA_MAX_BINDLESS):
             return -1
-        return self.gpu_slot[0].upload_rgba8_texture(rgba8, w, h, max_slot=255)
+        return self.gpu_slot[0].upload_rgba8_texture(rgba8, w, h, max_slot=AAA_MAX_BINDLESS)
 
     def upload_bc6h_texture(mut self, hdr_pixels: List[Vec3], width: Int, height: Int) -> Int:
         """Tier-safe bindless BC6H HDR texture uploader. Returns `-1` on Tier 0, invalid dimensions/lengths,
-        or if the `AaaMaterial` 8-bit PBR bindless slot budget (`0..254`, `255 = NONE`) is exhausted."""
+        or if the 16-bit bindless slot budget (`0..AAA_MAX_BINDLESS-1`) is exhausted."""
         if (
             width <= 0
             or height <= 0
@@ -1296,9 +1315,9 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
             return -1
         if not self.uses_vulkan():
             return -1
-        if not self.gpu_slot[0]._has_bindless_capacity(1, 255):
+        if not self.gpu_slot[0]._has_bindless_capacity(1, AAA_MAX_BINDLESS):
             return -1
-        return self.gpu_slot[0].upload_bc6h_texture(hdr_pixels, width, height, max_slot=255)
+        return self.gpu_slot[0].upload_bc6h_texture(hdr_pixels, width, height, max_slot=AAA_MAX_BINDLESS)
 
     def upload_toksvig_normal_orm(
         mut self,
@@ -1309,15 +1328,15 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
         toksvig_scale: Float32 = 1.0,
     ) -> Tuple[Int, Int]:
         """Tier-safe coupled BC5 normal + Toksvig-filtered BC7 ORM uploader. Returns `(-1, -1)` on
-        Tier 0, invalid dimensions/lengths, or if fewer than 2 slots remain in the `AaaMaterial` 8-bit (`0..254`) budget."""
+        Tier 0, invalid dimensions/lengths, or if fewer than 2 slots remain in the 16-bit bindless budget."""
         if w <= 0 or h <= 0 or len(normals) < w * h or len(orm_argb) < w * h:
             return (-1, -1)
         if not self.uses_vulkan():
             return (-1, -1)
-        if not self.gpu_slot[0]._has_bindless_capacity(2, 255):
+        if not self.gpu_slot[0]._has_bindless_capacity(2, AAA_MAX_BINDLESS):
             return (-1, -1)
         return self.gpu_slot[0].upload_toksvig_normal_orm(
-            normals, orm_argb, w, h, toksvig_scale=toksvig_scale, max_slot=255
+            normals, orm_argb, w, h, toksvig_scale=toksvig_scale, max_slot=AAA_MAX_BINDLESS
         )
 
     def upload_procedural_texture(
@@ -1329,7 +1348,7 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
         srgb: Bool = True,
         generate_mips: Bool = True,
     ) -> Int:
-        """Uploads a procedural `0xAARRGGBB` texture with per-renderer content/kind/sRGB caching (`0..254`).
+        """Uploads a procedural `0xAARRGGBB` texture with per-renderer content/kind/sRGB caching (`0..4095`).
         Never caches `-1` and verifies live monotonic bindless slot generation on cache hits."""
         if w <= 0 or h <= 0 or w > 16384 or h > 16384 or w > 40_000_000 // h or len(pixels_argb) < w * h:
             return -1
@@ -1357,7 +1376,7 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
             var c_gen = cached.value()[1]
             if (
                 c_slot >= 0
-                and c_slot <= 254
+                and c_slot < AAA_MAT_MAX_TEX_ID
                 and c_slot < len(self.gpu_slot[0].bindless_images)
                 and c_slot < len(self.gpu_slot[0].bindless_slot_generations)
                 and c_gen != 0
@@ -1382,7 +1401,7 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
 
         if (
             slot >= 0
-            and slot <= 254
+            and slot < AAA_MAT_MAX_TEX_ID
             and slot < len(self.gpu_slot[0].bindless_images)
             and slot < len(self.gpu_slot[0].bindless_slot_generations)
         ):
@@ -1460,6 +1479,7 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
         spv: List[UInt32],
         spv_rt: List[UInt32] = List[UInt32](),
         asset: MaterialAsset = MaterialAsset(),
+        params: ShaderParamBlock = ShaderParamBlock(),
     ) -> Tuple[Int, Int]:
         """Registers a custom `SurfaceShader` SPIR-V pipeline and creates a material bound to it.
         Returns `(mat_id, shader_id)` on both Vulkan and Tier-0 SIMD fallback."""
@@ -1469,11 +1489,13 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
             if self.cpu_surface_shaders[i][0] == name and self.cpu_surface_shader_spv[i] == eff_spv:
                 var next_mat = asset.copy()
                 next_mat.custom_shader_id = i
+                if params.used_floats > 0:
+                    _ = self.set_surface_shader_params(i, params)
                 return (self.register_material(next_mat), i)
         if self.uses_vulkan():
             if not validate_spirv_module(eff_spv).valid:
                 return (-1, -1)
-            var reg = self.gpu_slot[0].register_surface_shader_spirv(name, eff_spv, asset.to_aaa_material())
+            var reg = self.gpu_slot[0].register_surface_shader_spirv(name, eff_spv, asset.to_aaa_material(), params)
             var mat_id = reg[0]
             var sh_id = reg[1]
             if mat_id < 0 or sh_id < 0:
@@ -1487,8 +1509,11 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
                 self.cpu_surface_shaders.append((String(), -1))
             while len(self.cpu_surface_shader_spv) <= sh_id:
                 self.cpu_surface_shader_spv.append(List[UInt32]())
+            while len(self.cpu_surface_shader_params) <= sh_id:
+                self.cpu_surface_shader_params.append(ShaderParamBlock())
             self.cpu_surface_shaders[sh_id] = (name, mat_id)
             self.cpu_surface_shader_spv[sh_id] = eff_spv.copy()
+            self.cpu_surface_shader_params[sh_id] = params.copy()
             return (mat_id, sh_id)
 
         if not validate_spirv_module(spv).valid:
@@ -1500,12 +1525,112 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
         self.materials.append(a_copy^)
         self.cpu_surface_shaders.append((name, mat_id))
         self.cpu_surface_shader_spv.append(spv.copy())
+        self.cpu_surface_shader_params.append(params.copy())
         return (mat_id, sh_id)
 
     def register_surface_shader(mut self, shader: SurfaceShader) -> Int:
         var spv = shader.compile_spirv(enable_ray_query=False, use_tile_list=True)
         var spv_rt = shader.compile_spirv(enable_ray_query=True, use_tile_list=True)
-        return self.register_surface_shader_material_spirv(shader.name, spv, spv_rt)[1]
+        return self.register_surface_shader_material_spirv(
+            shader.name, spv, spv_rt, MaterialAsset(), shader.extract_params()
+        )[1]
+
+    def set_surface_shader_params(mut self, shader_id: Int, params: ShaderParamBlock) -> Bool:
+        """Streams updated typed 16-float `ShaderParamBlock` UBO values into `ring_globals[3839..4095]`."""
+        if shader_id < 0:
+            return False
+        while len(self.cpu_surface_shader_params) <= shader_id:
+            self.cpu_surface_shader_params.append(ShaderParamBlock())
+        self.cpu_surface_shader_params[shader_id] = params.copy()
+        if self.uses_vulkan():
+            return self.gpu_slot[0].set_surface_shader_params(shader_id, params)
+        return shader_id < len(self.cpu_surface_shaders)
+
+    def set_audio_telemetry(mut self, telem: AudioReactiveTelemetry):
+        """Forwards live `AudioReactiveTelemetry` into `BIND_AAA_GLOBALS[3816..3831]` (`u_audio[4]`)."""
+        if self.uses_vulkan():
+            self.gpu_slot[0].set_audio_telemetry(telem)
+
+    def set_audio_telemetry_raw(mut self, words: List[Float32]):
+        """Forwards raw 16-float audio telemetry into `BIND_AAA_GLOBALS[3816..3831]` (`u_audio[4]`)."""
+        if self.uses_vulkan():
+            self.gpu_slot[0].set_audio_telemetry_raw(words)
+
+    def set_lut3d(mut self, lut: CubeLut3D, intensity: Float32 = 1.0) -> Int:
+        """Uploads a `32^3` `.cube` 3D LUT and enables opt-in post-OETF display grading."""
+        if not self.uses_vulkan():
+            return -1
+        return self.gpu_slot[0].set_lut3d(lut, intensity)
+
+    def clear_lut3d(mut self):
+        """Disables post-OETF `.cube` 3D LUT grading (restoring bit-exact default display output)."""
+        if self.uses_vulkan():
+            self.gpu_slot[0].clear_lut3d()
+
+    def set_cdl_grade(
+        mut self,
+        slope: Vec3 = Vec3(1.0, 1.0, 1.0),
+        offset: Vec3 = Vec3(0.0, 0.0, 0.0),
+        power: Vec3 = Vec3(1.0, 1.0, 1.0),
+        enabled: Bool = True,
+    ):
+        """Configures opt-in pre-tonemap ASC-CDL primary grading."""
+        if self.uses_vulkan():
+            self.gpu_slot[0].set_cdl_grade(slope, offset, power, enabled)
+
+    def set_stylized_lookdev(mut self, cfg: StylizedLookdevConfig):
+        """Configures opt-in stylized lookdev passes (`flags=0` keeps golden renders bit-exact)."""
+        if self.uses_vulkan():
+            self.gpu_slot[0].set_stylized_lookdev(cfg)
+
+    def upload_foliage_dispatch(mut self, disp: FoliageFieldDispatch, sys: FoliageFieldSystem) -> Int:
+        """Uploads GPU-driven indirect foliage blades & trample stamps for live rendering."""
+        if not self.uses_vulkan():
+            return 0
+        return self.gpu_slot[0].upload_foliage_dispatch(disp, sys)
+
+    def update_foliage_tramples(mut self, sys: FoliageFieldSystem):
+        """Updates dynamic `TrampleStamp` world positions on the live foliage GPU buffer."""
+        if self.uses_vulkan():
+            self.gpu_slot[0].update_foliage_tramples(sys)
+
+    def clear_foliage_field(mut self):
+        """Disables the live GPU foliage field pass."""
+        if self.uses_vulkan():
+            self.gpu_slot[0].clear_foliage_field()
+
+    def add_normal_decal(mut self, desc: DecalNormalBlendDesc):
+        """Queues a normal-blended (RNM) and/or emissive OBB decal for the current frame."""
+        if self.uses_vulkan():
+            self.gpu_slot[0].add_normal_decal(desc)
+
+    def rebuild_decal_clusters(
+        mut self,
+        decals: List[DecalNormalBlendDesc],
+        world_min: Vec3 = Vec3(-64.0, -16.0, -64.0),
+        world_max: Vec3 = Vec3(64.0, 48.0, 64.0),
+    ):
+        """Rebuilds the 3D `DecalClusterTable` and queues normal/emissive decals."""
+        if self.uses_vulkan():
+            self.gpu_slot[0].rebuild_decal_clusters(decals, world_min, world_max)
+
+    def add_splat_mesh(
+        mut self,
+        mesh: NativeMesh,
+        mat_id: Int,
+        splat_weights_u24: List[UInt32] = List[UInt32](),
+        build_lods: Bool = False,
+    ) -> Int:
+        """Registers a 4-layer splat-weighted mesh (e.g. `WeatheringAnalysis.to_splat_weights_u24()`)."""
+        if self.uses_vulkan():
+            var entry = self.gpu_slot[0].add_splat_mesh(mesh, mat_id, splat_weights_u24, build_lods=build_lods)
+            while len(self.cpu_meshes) < entry.mesh_id:
+                self.cpu_meshes.append(NativeMesh())
+                self.cpu_mesh_materials.append(0)
+            self.cpu_meshes.append(mesh.copy())
+            self.cpu_mesh_materials.append(mat_id)
+            return entry.mesh_id
+        return self.register_mesh(mesh, mat_id, build_lods=build_lods)
 
     def hotswap_surface_shader_spirv(
         mut self,
@@ -1649,6 +1774,9 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
                 var sh_spv = self.cpu_surface_shader_spv[sh_i].copy()
                 var sh_pipe = gpu.vk.create_aaa_compute_pipeline(gpu.pipe_layout, sh_spv)
                 gpu.surface_shaders.append(AaaSurfaceShaderEntry(sh_name, sh_pipe, sh_spv^))
+                var sh_params = self.cpu_surface_shader_params[sh_i].copy() if sh_i < len(self.cpu_surface_shader_params) else ShaderParamBlock()
+                gpu.surface_shader_params.append(sh_params.copy())
+                gpu.surface_shader_params_live.append(sh_params.used_floats > 0)
                 if sh_name.byte_length() > 0:
                     gpu.surface_shader_name_to_id[sh_name] = sh_i
 
@@ -1749,6 +1877,7 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
             self.cpu_material_cel.clear()
             self.cpu_surface_shaders.clear()
             self.cpu_surface_shader_spv.clear()
+            self.cpu_surface_shader_params.clear()
         else:
             var drop_g = List[Int]()
             for g_it in self.cpu_material_glass.items():
@@ -1768,8 +1897,12 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
                     _ = self.cpu_surface_shaders.pop()
                     if last_idx < len(self.cpu_surface_shader_spv):
                         _ = self.cpu_surface_shader_spv.pop()
+                    if last_idx < len(self.cpu_surface_shader_params):
+                        _ = self.cpu_surface_shader_params.pop()
                 else:
                     break
+        self.xpbd_cloth_mesh_ids.clear()
+        self.xpbd_rope_mesh_ids.clear()
         self.proc_tex_cache.clear()
         self.texture_bake.clear()
         self.cpu_particles.particles.clear()
@@ -2901,6 +3034,133 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
             _ = self.resize(rw, rh)
         return ok
 
+    def sync_xpbd_cloth_and_ropes(
+        mut self,
+        world: World,
+        mut rw: RenderWorld,
+        default_cloth_mat_id: Int = 0,
+        default_rope_mat_id: Int = 0,
+    ) -> Int:
+        """Meshes all live XPBD `ClothMeshComponent` and `RopeChainComponent` entities in `world`,
+        updates their GPU/CPU vertices in-place (zero slot leaks), prunes despawned slots, and
+        submits identity-transform `RenderInstancePacket`s into `rw`. Returns number of synced meshes."""
+        var seen_cloth = Dict[UInt64, Bool]()
+        var seen_rope = Dict[UInt64, Bool]()
+        var synced = 0
+        var ident = Mat4()
+
+        for idx in range(len(world.entities)):
+            if not world.entities[idx].alive:
+                continue
+            var ent = Entity(UInt32(idx), world.entities[idx].generation)
+            var ebits = ent.to_bits()
+
+            var cloth_opt = world.get_ptr[ClothMeshComponent](ent)
+            if cloth_opt:
+                ref cloth = cloth_opt.value()[unsafe_offset=0]
+                if cloth.mesh.count() >= 3:
+                    var nm = build_cloth_native_mesh(cloth.mesh, cloth.grid_cols, cloth.grid_rows)
+                    if nm.vertex_count() >= 3 and nm.triangle_count() >= 1:
+                        var mat_id = max(0, default_cloth_mat_id)
+                        var mid = self._upsert_dynamic_xpbd_mesh(False, ebits, nm, mat_id)
+                        if mid >= 0:
+                            seen_cloth[ebits] = True
+                            rw.instances.append(
+                                RenderInstancePacket(
+                                    ebits ^ UInt64(0xC107000000000001),
+                                    mid,
+                                    ident,
+                                    ident,
+                                    mat_id,
+                                    Float32(1.0),
+                                    False,
+                                    True,
+                                )
+                            )
+                            synced += 1
+
+            var rope_opt = world.get_ptr[RopeChainComponent](ent)
+            if rope_opt:
+                ref rope = rope_opt.value()[unsafe_offset=0]
+                if rope.chain.count() >= 2:
+                    var nm = build_rope_native_mesh(rope.chain, rope.visual_radius, 6)
+                    if nm.vertex_count() >= 3 and nm.triangle_count() >= 1:
+                        var mat_id = max(0, default_rope_mat_id)
+                        var mid = self._upsert_dynamic_xpbd_mesh(True, ebits, nm, mat_id)
+                        if mid >= 0:
+                            seen_rope[ebits] = True
+                            rw.instances.append(
+                                RenderInstancePacket(
+                                    ebits ^ UInt64(0xB0BE000000000001),
+                                    mid,
+                                    ident,
+                                    ident,
+                                    mat_id,
+                                    Float32(1.0),
+                                    False,
+                                    True,
+                                )
+                            )
+                            synced += 1
+
+        # Prune despawned cloth/rope dynamic mesh entries
+        var dead_cloth = List[UInt64]()
+        for kv in self.xpbd_cloth_mesh_ids.items():
+            if kv.key not in seen_cloth:
+                dead_cloth.append(kv.key)
+        for k in dead_cloth:
+            var mid = self.xpbd_cloth_mesh_ids.pop(k, -1)
+            if mid >= 0 and self.uses_vulkan():
+                _ = self.gpu_slot[0].remove_mesh(mid)
+            if mid >= 0 and mid < len(self.cpu_meshes):
+                self.cpu_meshes[mid] = NativeMesh()
+
+        var dead_rope = List[UInt64]()
+        for kv in self.xpbd_rope_mesh_ids.items():
+            if kv.key not in seen_rope:
+                dead_rope.append(kv.key)
+        for k in dead_rope:
+            var mid = self.xpbd_rope_mesh_ids.pop(k, -1)
+            if mid >= 0 and self.uses_vulkan():
+                _ = self.gpu_slot[0].remove_mesh(mid)
+            if mid >= 0 and mid < len(self.cpu_meshes):
+                self.cpu_meshes[mid] = NativeMesh()
+
+        return synced
+
+    def _upsert_dynamic_xpbd_mesh(
+        mut self,
+        is_rope: Bool,
+        entity_bits: UInt64,
+        mesh: NativeMesh,
+        mat_id: Int,
+    ) -> Int:
+        var existing = self.xpbd_rope_mesh_ids.get(entity_bits) if is_rope else self.xpbd_cloth_mesh_ids.get(entity_bits)
+        if existing:
+            var mid = existing.value()
+            if mid >= 0 and mid < len(self.cpu_meshes):
+                ref old = self.cpu_meshes[mid]
+                if len(old.positions) == len(mesh.positions) and len(old.indices) == len(mesh.indices):
+                    if self.uses_vulkan():
+                        var ok = self.gpu_slot[0].update_sketch_vertices(
+                            mid, mesh, mesh.bounds_center, max(Float32(0.05), mesh.bounds_radius)
+                        )
+                        if ok:
+                            self.cpu_meshes[mid] = mesh.copy()
+                            return mid
+                    else:
+                        self.cpu_meshes[mid] = mesh.copy()
+                        return mid
+            if mid >= 0 and self.uses_vulkan():
+                _ = self.gpu_slot[0].remove_mesh(mid)
+        var new_mid = self.register_mesh(mesh, mat_id, build_lods=False)
+        if new_mid >= 0:
+            if is_rope:
+                self.xpbd_rope_mesh_ids[entity_bits] = new_mid
+            else:
+                self.xpbd_cloth_mesh_ids[entity_bits] = new_mid
+        return new_mid
+
     def readback_pixels(self) -> List[UInt32]:
         if self.uses_vulkan():
             return self.gpu_slot[0].readback_pixels()
@@ -2914,3 +3174,243 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
 
     def __deinit__(deinit self):
         self.shutdown()
+
+
+# ============================================================================
+# 5. XPBD Cloth & Rope Dynamic Mesh Builders (W8 Live Soft-Body Rendering)
+# ============================================================================
+
+def _finalize_dynamic_mesh_bounds(mut nm: NativeMesh):
+    var vc = len(nm.positions) // 3
+    if vc <= 0:
+        nm.bounds_center = Vec3()
+        nm.bounds_radius = Float32(0.01)
+        nm.bounds_verts = 0
+        return
+    var bmin = Vec3(nm.positions[0], nm.positions[1], nm.positions[2])
+    var bmax = bmin
+    for i in range(1, vc):
+        var px = nm.positions[i * 3 + 0]
+        var py = nm.positions[i * 3 + 1]
+        var pz = nm.positions[i * 3 + 2]
+        bmin = Vec3(min(bmin.x, px), min(bmin.y, py), min(bmin.z, pz))
+        bmax = Vec3(max(bmax.x, px), max(bmax.y, py), max(bmax.z, pz))
+    var cen = (bmin + bmax) * Float32(0.5)
+    var rad = max(Float32(0.05), (bmax - cen).length() + Float32(0.02))
+    nm.bounds_center = cen
+    nm.bounds_radius = rad
+    nm.bounds_verts = vc
+
+
+def build_cloth_native_mesh(
+    mesh: ParticleMesh,
+    cols: Int = 0,
+    rows: Int = 0,
+) -> NativeMesh:
+    """Triangulates a live XPBD `ParticleMesh` into a double-sided smooth-normal `NativeMesh`.
+    If `cols`/`rows` are zero, infers a square grid when `count()` is a perfect square, otherwise
+    synthesizes ribbon quads along XPBD links."""
+    var nm = NativeMesh()
+    nm.double_sided = True
+    var n = mesh.count()
+    if n < 3:
+        return nm^
+
+    var nc = cols
+    var nr = rows
+    if nc < 2 or nr < 2 or nc * nr > n:
+        var s = Int(sqrt(Float32(n)) + Float32(0.5))
+        if s >= 2 and s * s == n:
+            nc = s
+            nr = s
+
+    if nc >= 2 and nr >= 2 and nc * nr <= n:
+        var grid_n = nc * nr
+        # Compute smooth averaged vertex normals for the front side
+        var nrm_acc = List[Vec3](length=grid_n, fill=Vec3())
+        for r in range(nr - 1):
+            for c in range(nc - 1):
+                var i00 = r * nc + c
+                var i10 = i00 + 1
+                var i01 = i00 + nc
+                var i11 = i01 + 1
+                var p00 = mesh.position[i00]
+                var p10 = mesh.position[i10]
+                var p01 = mesh.position[i01]
+                var p11 = mesh.position[i11]
+                var fn0 = (p01 - p00).cross(p10 - p00)
+                var fn1 = (p11 - p10).cross(p01 - p10)
+                nrm_acc[i00] = nrm_acc[i00] + fn0
+                nrm_acc[i01] = nrm_acc[i01] + fn0 + fn1
+                nrm_acc[i10] = nrm_acc[i10] + fn0 + fn1
+                nrm_acc[i11] = nrm_acc[i11] + fn1
+
+        # Emit front vertices [0..grid_n-1] and back vertices [grid_n..2*grid_n-1]
+        nm.positions.reserve(grid_n * 6)
+        nm.normals.reserve(grid_n * 6)
+        nm.texcoords.reserve(grid_n * 4)
+        var inv_c = Float32(1.0) / Float32(nc - 1)
+        var inv_r = Float32(1.0) / Float32(nr - 1)
+        for side in range(2):
+            var sgn = Float32(1.0) if side == 0 else Float32(-1.0)
+            for r in range(nr):
+                for c in range(nc):
+                    var idx = r * nc + c
+                    var p = mesh.position[idx]
+                    var nv = nrm_acc[idx]
+                    var nl2 = nv.length_squared()
+                    var nrm = (nv * (Float32(1.0) / sqrt(nl2))) if nl2 > Float32(1e-10) else Vec3(0.0, 0.0, 1.0)
+                    nrm = nrm * sgn
+                    nm.positions.append(p.x)
+                    nm.positions.append(p.y)
+                    nm.positions.append(p.z)
+                    nm.normals.append(nrm.x)
+                    nm.normals.append(nrm.y)
+                    nm.normals.append(nrm.z)
+                    nm.texcoords.append(Float32(c) * inv_c)
+                    nm.texcoords.append(Float32(r) * inv_r)
+
+        var quad_cnt = (nc - 1) * (nr - 1)
+        nm.indices.reserve(quad_cnt * 12)
+        for r in range(nr - 1):
+            for c in range(nc - 1):
+                var i00 = r * nc + c
+                var i10 = i00 + 1
+                var i01 = i00 + nc
+                var i11 = i01 + 1
+                # Front face
+                nm.indices.append(i00); nm.indices.append(i01); nm.indices.append(i10)
+                nm.indices.append(i10); nm.indices.append(i01); nm.indices.append(i11)
+                # Back face (reversed winding, flipped normals)
+                var b00 = grid_n + i00
+                var b10 = grid_n + i10
+                var b01 = grid_n + i01
+                var b11 = grid_n + i11
+                nm.indices.append(b00); nm.indices.append(b10); nm.indices.append(b01)
+                nm.indices.append(b10); nm.indices.append(b11); nm.indices.append(b01)
+        _finalize_dynamic_mesh_bounds(nm)
+        return nm^
+
+    # Fallback: emit narrow ribbon quads along every XPBD link for non-grid topologies
+    var n_links = mesh.links()
+    for k in range(n_links):
+        var a = mesh.link_a[k]
+        var b = mesh.link_b[k]
+        if a < 0 or b < 0 or a >= n or b >= n:
+            continue
+        var pa = mesh.position[a]
+        var pb = mesh.position[b]
+        var d = pb - pa
+        if d.length_squared() < Float32(1e-8):
+            continue
+        var dir = d.normalized()
+        var side_v = perpendicular(dir) * Float32(0.025)
+        var nrm = dir.cross(side_v).normalized()
+        var v0 = len(nm.positions) // 3
+        var pts = [pa - side_v, pa + side_v, pb + side_v, pb - side_v]
+        for pi in range(4):
+            nm.positions.append(pts[pi].x)
+            nm.positions.append(pts[pi].y)
+            nm.positions.append(pts[pi].z)
+            nm.normals.append(nrm.x)
+            nm.normals.append(nrm.y)
+            nm.normals.append(nrm.z)
+            nm.texcoords.append(Float32(pi & 1))
+            nm.texcoords.append(Float32(pi >> 1))
+        nm.indices.append(v0); nm.indices.append(v0 + 1); nm.indices.append(v0 + 2)
+        nm.indices.append(v0); nm.indices.append(v0 + 2); nm.indices.append(v0 + 3)
+    _finalize_dynamic_mesh_bounds(nm)
+    return nm^
+
+
+def build_rope_native_mesh(
+    chain: ParticleChain,
+    radius: Float32 = 0.04,
+    sides: Int = 6,
+) -> NativeMesh:
+    """Sweeps a parallel-transport closed tube along a live XPBD `ParticleChain`."""
+    var nm = NativeMesh()
+    var n = chain.count()
+    if n < 2:
+        return nm^
+    var segs = max(4, min(16, sides))
+    var r = max(Float32(0.004), radius)
+
+    # Compute smooth tangents and parallel-transport normal/binormal frames
+    var tangents = List[Vec3](capacity=n)
+    for i in range(n):
+        var t: Vec3
+        if i == 0:
+            t = chain.position[1] - chain.position[0]
+        elif i == n - 1:
+            t = chain.position[n - 1] - chain.position[n - 2]
+        else:
+            t = chain.position[i + 1] - chain.position[i - 1]
+        var tl2 = t.length_squared()
+        tangents.append((t * (Float32(1.0) / sqrt(tl2))) if tl2 > Float32(1e-10) else Vec3(0.0, -1.0, 0.0))
+
+    var cur_n = perpendicular(tangents[0])
+    var step_ang = Float32(2.0) * Float32(pi) / Float32(segs)
+    var inv_n = Float32(1.0) / Float32(n - 1)
+    var inv_s = Float32(1.0) / Float32(segs)
+
+    nm.positions.reserve((n * segs + 2) * 3)
+    nm.normals.reserve((n * segs + 2) * 3)
+    nm.texcoords.reserve((n * segs + 2) * 2)
+
+    for i in range(n):
+        var ti = tangents[i]
+        if i > 0:
+            # Parallel-transport previous normal onto plane perpendicular to ti
+            var proj = cur_n - ti * cur_n.dot(ti)
+            var pl2 = proj.length_squared()
+            cur_n = (proj * (Float32(1.0) / sqrt(pl2))) if pl2 > Float32(1e-8) else perpendicular(ti)
+        var cur_b = ti.cross(cur_n).normalized()
+        var p = chain.position[i]
+        var v_coord = Float32(i) * inv_n
+        for s in range(segs):
+            var a = Float32(s) * step_ang
+            var rad_n = (cur_n * cos(a) + cur_b * sin(a)).normalized()
+            var vp = p + rad_n * r
+            nm.positions.append(vp.x)
+            nm.positions.append(vp.y)
+            nm.positions.append(vp.z)
+            nm.normals.append(rad_n.x)
+            nm.normals.append(rad_n.y)
+            nm.normals.append(rad_n.z)
+            nm.texcoords.append(Float32(s) * inv_s)
+            nm.texcoords.append(v_coord)
+
+    # Tube wall quads
+    nm.indices.reserve(((n - 1) * segs * 2 + segs * 2) * 3)
+    for i in range(n - 1):
+        var row0 = i * segs
+        var row1 = (i + 1) * segs
+        for s in range(segs):
+            var sn = (s + 1) % segs
+            nm.indices.append(row0 + s); nm.indices.append(row1 + s); nm.indices.append(row1 + sn)
+            nm.indices.append(row0 + s); nm.indices.append(row1 + sn); nm.indices.append(row0 + sn)
+
+    # End caps
+    var c0_idx = n * segs
+    var p0 = chain.position[0]
+    var n0 = -tangents[0]
+    nm.positions.append(p0.x); nm.positions.append(p0.y); nm.positions.append(p0.z)
+    nm.normals.append(n0.x); nm.normals.append(n0.y); nm.normals.append(n0.z)
+    nm.texcoords.append(Float32(0.5)); nm.texcoords.append(Float32(0.0))
+
+    var c1_idx = c0_idx + 1
+    var p1 = chain.position[n - 1]
+    var n1 = tangents[n - 1]
+    nm.positions.append(p1.x); nm.positions.append(p1.y); nm.positions.append(p1.z)
+    nm.normals.append(n1.x); nm.normals.append(n1.y); nm.normals.append(n1.z)
+    nm.texcoords.append(Float32(0.5)); nm.texcoords.append(Float32(1.0))
+
+    var last_row = (n - 1) * segs
+    for s in range(segs):
+        var sn = (s + 1) % segs
+        nm.indices.append(c0_idx); nm.indices.append(sn); nm.indices.append(s)
+        nm.indices.append(c1_idx); nm.indices.append(last_row + s); nm.indices.append(last_row + sn)
+
+    _finalize_dynamic_mesh_bounds(nm)
+    return nm^

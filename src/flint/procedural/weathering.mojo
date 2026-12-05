@@ -164,6 +164,40 @@ struct WeatheringAnalysis(Copyable, Movable):
     def vertex_count(self) -> Int:
         return len(self.mean_curvature)
 
+    def to_splat_weights_u24(self) -> List[UInt32]:
+        """Packs per-vertex normalized 4-layer PBR weathering weights into 24-bit words for
+        `MeshletStore.append_splat_mesh` / `AaaRenderer.add_splat_mesh`:
+          - bits `[0..7]`: `edge_wear_weight` (layer 1)
+          - bits `[8..15]`: `cavity_dirt_weight` (layer 2)
+          - bits `[16..23]`: `moss_snow_weight` (layer 3)
+        Layer 0 (`base_weight`) is reconstructed on the GPU as `max(0, 1 - (w1 + w2 + w3))`."""
+        var vc = len(self.material_weights)
+        var out = List[UInt32](capacity=vc)
+        for vi in range(vc):
+            var mw = self.material_weights[vi]
+            var w1 = UInt32(_to_u8(mw.edge_wear_weight))
+            var w2 = UInt32(_to_u8(mw.cavity_dirt_weight))
+            var w3 = UInt32(_to_u8(mw.moss_snow_weight))
+            # Clamp sum <= 255 so base layer remains non-negative under GPU reconstruction
+            var sum123 = w1 + w2 + w3
+            if sum123 > UInt32(255):
+                var scale = Float32(255.0) / Float32(sum123)
+                w1 = UInt32(Int(Float32(w1) * scale))
+                w2 = UInt32(Int(Float32(w2) * scale))
+                w3 = min(UInt32(255) - w1 - w2, UInt32(Int(Float32(w3) * scale)))
+            out.append((w1 & UInt32(0xFF)) | ((w2 & UInt32(0xFF)) << UInt32(8)) | ((w3 & UInt32(0xFF)) << UInt32(16)))
+        return out^
+
+    def apply_damp_ao(self, mut mesh: NativeMesh, damp_darken: Float32 = 0.25):
+        """Folds `ambient_occlusion` and `ground_damp` into `mesh.ao` for splat-mesh rendering."""
+        var vc = min(mesh.vertex_count(), len(self.ambient_occlusion))
+        if len(mesh.ao) < vc:
+            mesh.ao = List[UInt8](length=vc, fill=UInt8(255))
+        var dd = _clamp01(damp_darken)
+        for vi in range(vc):
+            var damp_factor = Float32(1.0) - self.ground_damp[vi] * dd
+            mesh.ao[vi] = _to_u8(self.ambient_occlusion[vi] * damp_factor)
+
 
 struct _WeldedTopology(Movable):
     var orig_to_weld: List[Int]

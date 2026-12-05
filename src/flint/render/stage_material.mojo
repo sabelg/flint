@@ -17,6 +17,7 @@ from flint.render.material_graph import (
     MAT_FLAG_EMISSIVE_BLOOM,
     MaterialAsset,
 )
+from flint.render.shader_dsl import ShaderParamBlock
 from flint.render.surface_shader import SurfaceShader
 
 comptime STAGE_MAT_PBR: Int = 0
@@ -70,6 +71,8 @@ struct StageMaterial(Copyable, Movable):
     var pending_orm_h: Int
     var pending_shader_spv: List[UInt32]
     var pending_shader_spv_rt: List[UInt32]
+    var shader_params: ShaderParamBlock
+    var has_shader_params: Bool
 
     def __init__(out self):
         self.kind = STAGE_MAT_PBR
@@ -91,6 +94,8 @@ struct StageMaterial(Copyable, Movable):
         self.pending_orm_h = 0
         self.pending_shader_spv = List[UInt32]()
         self.pending_shader_spv_rt = List[UInt32]()
+        self.shader_params = ShaderParamBlock()
+        self.has_shader_params = False
 
     def __init__(out self, asset: MaterialAsset):
         self.kind = STAGE_MAT_PBR
@@ -112,6 +117,8 @@ struct StageMaterial(Copyable, Movable):
         self.pending_orm_h = 0
         self.pending_shader_spv = List[UInt32]()
         self.pending_shader_spv_rt = List[UInt32]()
+        self.shader_params = ShaderParamBlock()
+        self.has_shader_params = False
 
     @staticmethod
     def from_asset(asset: MaterialAsset) -> StageMaterial:
@@ -263,6 +270,7 @@ struct StageMaterial(Copyable, Movable):
     def surface_shader(
         shader: SurfaceShader, color: Vec3 = Vec3(0.8, 0.8, 0.8),
         values: Vec3 = Vec3(), texture: Int = -1,
+        params: ShaderParamBlock = ShaderParamBlock(),
     ) -> StageMaterial:
         var out = StageMaterial()
         out.kind = STAGE_MAT_SURFACE_SHADER
@@ -272,6 +280,14 @@ struct StageMaterial(Copyable, Movable):
         out.shader_name = shader.name
         out.pending_shader_spv = shader.compile_spirv(enable_ray_query=False, use_tile_list=True)
         out.pending_shader_spv_rt = shader.compile_spirv(enable_ray_query=True, use_tile_list=True)
+        if params.used_floats > 0:
+            out.shader_params = params.copy()
+            out.has_shader_params = True
+        else:
+            var extracted = shader.extract_params()
+            if extracted.used_floats > 0:
+                out.shader_params = extracted^
+                out.has_shader_params = True
         return out^
 
 

@@ -57,10 +57,12 @@ from flint.render.material_graph import (
     AAA_GLOBALS_DECAL_TABLE_WORD,
     AAA_MAX_DECALS,
     DECAL_BLEND_ALBEDO,
+    DECAL_BLEND_NORMAL,
     DECAL_BLEND_ROUGHNESS,
     DECAL_BLEND_STAIN_MULTIPLY,
     GPU_DECAL_VOLUME_WORDS,
 )
+from flint.render.aaa_foliage_field import DECAL_BLEND_EMISSIVE
 from flint.render.aaa_post_tsr import AAA_POST_BLOOM_BASE
 from flint.render.aaa_ibl import emit_eval_sh9_irradiance
 from flint.render.aaa_raytracing import (
@@ -1061,6 +1063,7 @@ def emit_visbuffer_shade_lighting_and_output(
     var d_w16 = s.load_word(b_globals, s.iadd(d_off, s.uint(16)))
     var d_w17 = s.load_word(b_globals, s.iadd(d_off, s.uint(17)))
     var d_alb_slot = s.bit_and(d_w16, s.uint(0xFFFF))
+    var d_nrm_slot = s.shr(d_w16, s.uint(16))
     var d_orm_slot = s.bit_and(d_w17, s.uint(0xFFFF))
     var d_flags = s.shr(d_w17, s.uint(16))
 
@@ -1098,6 +1101,63 @@ def emit_visbuffer_shade_lighting_and_output(
     )
     var d_orm = s.sample_bindless_lod(bindless_arr, d_orm_slot, d_uv, s.float(0.0))
     s.store(rough, s.nclamp(s.fma(s.load_f(rough), inv_dw, s.fmul(s.extract_f(d_orm, 1), dw)), s.float(0.04), s.float(1.0)))
+    s.end_if()
+
+    # Reoriented Normal Mapping (RNM) Decal Normal Blending (`DECAL_BLEND_NORMAL`)
+    s.begin_if(
+        s.logical_and(
+            s.ine(s.bit_and(d_flags, s.uint(UInt32(DECAL_BLEND_NORMAL))), s.uint(0)),
+            s.ult(d_nrm_slot, s.uint(UInt32(AAA_MAX_BINDLESS))),
+        )
+    )
+    var d_ntex = s.sample_bindless_lod(bindless_arr, d_nrm_slot, d_uv, s.float(0.0))
+    var d_tnx = s.fma(s.extract_f(d_ntex, 0), s.float(2.0), s.float(-1.0))
+    var d_tny = s.fma(s.extract_f(d_ntex, 1), s.float(2.0), s.float(-1.0))
+    var d_tnz = s.fsqrt(s.nmax(s.float(0.01), s.fsub(s.float(1.0), s.fma(d_tnx, d_tnx, s.fmul(d_tny, d_tny)))))
+    var d_tan = emit_vec3_normalize(
+        s,
+        s.load_float(b_globals, s.iadd(d_off, s.uint(0))),
+        s.load_float(b_globals, s.iadd(d_off, s.uint(4))),
+        s.load_float(b_globals, s.iadd(d_off, s.uint(8))),
+    )
+    var d_bitan = emit_vec3_normalize(
+        s,
+        s.load_float(b_globals, s.iadd(d_off, s.uint(2))),
+        s.load_float(b_globals, s.iadd(d_off, s.uint(6))),
+        s.load_float(b_globals, s.iadd(d_off, s.uint(10))),
+    )
+    var dn_bnx = s.load_f(nx_v); var dn_bny = s.load_f(ny_v); var dn_bnz = s.load_f(nz_v)
+    var rnm_tx = emit_vec3_dot(s, dn_bnx, dn_bny, dn_bnz, d_tan[0], d_tan[1], d_tan[2])
+    var rnm_ty = emit_vec3_dot(s, dn_bnx, dn_bny, dn_bnz, d_bitan[0], d_bitan[1], d_bitan[2])
+    var rnm_tz = s.fadd(s.nmax(s.float(0.01), emit_vec3_dot(s, dn_bnx, dn_bny, dn_bnz, d_up[0], d_up[1], d_up[2])), s.float(1.0))
+    var u_raw = emit_vec3_normalize(
+        s,
+        s.fmul(d_tnx, dw),
+        s.fmul(d_tny, dw),
+        s.fma(d_tnz, dw, inv_dw),
+    )
+    var rnm_ux = s.fneg(u_raw[0]); var rnm_uy = s.fneg(u_raw[1]); var rnm_uz = u_raw[2]
+    var rnm_dot = s.fdiv(
+        emit_vec3_dot(s, rnm_tx, rnm_ty, rnm_tz, rnm_ux, rnm_uy, rnm_uz),
+        s.nmax(s.float(1e-4), rnm_tz),
+    )
+    var rl_x = s.fsub(s.fmul(rnm_tx, rnm_dot), rnm_ux)
+    var rl_y = s.fsub(s.fmul(rnm_ty, rnm_dot), rnm_uy)
+    var rl_z = s.fsub(s.fmul(rnm_tz, rnm_dot), rnm_uz)
+    var rw_n = emit_vec3_normalize(
+        s,
+        s.fma(d_tan[0], rl_x, s.fma(d_bitan[0], rl_y, s.fmul(d_up[0], rl_z))),
+        s.fma(d_tan[1], rl_x, s.fma(d_bitan[1], rl_y, s.fmul(d_up[1], rl_z))),
+        s.fma(d_tan[2], rl_x, s.fma(d_bitan[2], rl_y, s.fmul(d_up[2], rl_z))),
+    )
+    s.store(nx_v, rw_n[0]); s.store(ny_v, rw_n[1]); s.store(nz_v, rw_n[2])
+    s.end_if()
+
+    # Emissive Decal Additive Blending (`DECAL_BLEND_EMISSIVE`)
+    s.begin_if(s.ine(s.bit_and(d_flags, s.uint(UInt32(DECAL_BLEND_EMISSIVE))), s.uint(0)))
+    s.store(em_r_v, s.fma(s.load_f(d_r), dw, s.load_f(em_r_v)))
+    s.store(em_g_v, s.fma(s.load_f(d_g), dw, s.load_f(em_g_v)))
+    s.store(em_b_v, s.fma(s.load_f(d_b), dw, s.load_f(em_b_v)))
     s.end_if()
 
     s.end_if()

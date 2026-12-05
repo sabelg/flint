@@ -52,6 +52,7 @@ from flint.cycles.script import Program, run_program
 from flint.audio.qoa import QoaAsset, QoaStreamCursor
 from flint.audio.acoustics import CLEAR_CUTOFF_HZ, RoomProbeResult
 from flint.audio.attenuation import AttenuationPreset
+from flint.audio.foley import FOLEY_MAT_STONE, ModalFoleyBank
 from flint.audio.vorbis import is_ogg_vorbis, decode_ogg_vorbis
 from flint.audio.stream import (
     AudioStreamPool,
@@ -149,6 +150,9 @@ comptime ACMD_SET_EMITTER_ATTEN: UInt32 = 21
 comptime ACMD_SEEK_STREAM: UInt32 = 22
 comptime ACMD_SET_CYCLES_CTRL: UInt32 = 23
 comptime ACMD_SET_CYCLES_STEM_PARAMS: UInt32 = 24
+comptime ACMD_FOLEY_IMPACT: UInt32 = 25
+comptime ACMD_FOLEY_CONTINUOUS: UInt32 = 26
+comptime ACMD_FOLEY_SPLASH: UInt32 = 27
 
 # Output backends (published in telemetry `_TELEM_BACKEND`)
 comptime AUDIO_BACKEND_NONE: Int = 0
@@ -1598,6 +1602,10 @@ struct AudioRtEngine(Movable):
     var aux_send_l: List[Float32]
     var aux_send_r: List[Float32]
     var cycles_stem: List[CyclesStemNode]
+    var foley_bank: ModalFoleyBank
+    var foley_reverb_send: Float32
+    var foley_reverb_zone: Int
+    var foley_bus_id: Int
     var lufs_meter: KWeightedLufsMeter
     var limiter: TruePeakLimiter
 
@@ -1741,6 +1749,10 @@ struct AudioRtEngine(Movable):
         )
 
         self.cycles_stem = List[CyclesStemNode](capacity=MAX_CYCLES_STEMS)
+        self.foley_bank = ModalFoleyBank(self.sr_f)
+        self.foley_reverb_send = Float32(0.22)
+        self.foley_reverb_zone = 3
+        self.foley_bus_id = BUS_SFX
         self.lufs_meter = KWeightedLufsMeter(self.sample_rate)
         self.limiter = TruePeakLimiter(-0.1, 80.0, self.sr_f)
 
@@ -2402,6 +2414,80 @@ struct AudioRtEngine(Movable):
                     if isfinite(cmd.p2) and cmd.p2 > Float32(0.0):
                         self.cycles_stem[si].engine_a.set_live_modulation(-1.0, cmd.p2)
                         self.cycles_stem[si].engine_b.set_live_modulation(-1.0, cmd.p2)
+            elif k == ACMD_FOLEY_IMPACT:
+                var mat_id = Int(cmd.slot)
+                var other_mat = Int(cmd.asset_id)
+                var imp = cmd.p0 if isfinite(cmd.p0) else Float32(0.0)
+                var spd = cmd.p1 if isfinite(cmd.p1) else Float32(2.0)
+                var mass = cmd.p2 if (isfinite(cmd.p2) and cmd.p2 > Float32(0.0)) else Float32(1.0)
+                var pan = cmd.p3 if isfinite(cmd.p3) else Float32(0.0)
+                var dist_atten = Float32(1.0)
+                if (cmd.flags & UInt32(1)) != 0:
+                    var wp = Vec3(cmd.p4, cmd.p5, cmd.p6)
+                    var dvec = wp - self.listener_pos
+                    var dist = sqrt(dvec.x * dvec.x + dvec.y * dvec.y + dvec.z * dvec.z)
+                    if dist > Float32(1.0e-3):
+                        var dir = dvec * (Float32(1.0) / dist)
+                        var hrtf = compute_woodworth_hrtf(
+                            wp,
+                            Vec3(),
+                            self.listener_pos,
+                            self.listener_vel,
+                            self.listener_fwd,
+                            self.listener_right,
+                            self.listener_up,
+                            self.sr_f,
+                            Float32(1.5),
+                            Float32(60.0),
+                        )
+                        var gain_sum = max(Float32(1.0e-4), hrtf.gain_l + hrtf.gain_r)
+                        pan = max(Float32(-1.0), min(Float32(1.0), (hrtf.gain_r - hrtf.gain_l) / gain_sum + dir.dot(self.listener_right) * Float32(0.5)))
+                        dist_atten = max(Float32(0.0), min(Float32(1.0), Float32(1.5) / max(Float32(1.5), dist)))
+                if dist_atten > Float32(1.0e-3):
+                    var pkey = UInt64(cmd.generation)
+                    _ = self.foley_bank.trigger_impact(
+                        mat_id, imp * dist_atten, spd, mass, pan, other_mat, pkey
+                    )
+            elif k == ACMD_FOLEY_CONTINUOUS:
+                var mat_id = Int(cmd.slot)
+                var norm_imp = cmd.p0 if isfinite(cmd.p0) else Float32(0.0)
+                var spd = cmd.p1 if isfinite(cmd.p1) else Float32(0.0)
+                var mass = cmd.p2 if (isfinite(cmd.p2) and cmd.p2 > Float32(0.0)) else Float32(1.0)
+                var pan = cmd.p3 if isfinite(cmd.p3) else Float32(0.0)
+                var dist_atten = Float32(1.0)
+                if (cmd.flags & UInt32(1)) != 0:
+                    var wp = Vec3(cmd.p4, cmd.p5, cmd.p6)
+                    var dvec = wp - self.listener_pos
+                    var dist = sqrt(dvec.x * dvec.x + dvec.y * dvec.y + dvec.z * dvec.z)
+                    if dist > Float32(1.0e-3):
+                        var dir = dvec * (Float32(1.0) / dist)
+                        pan = max(Float32(-1.0), min(Float32(1.0), dir.dot(self.listener_right)))
+                        dist_atten = max(Float32(0.0), min(Float32(1.0), Float32(1.5) / max(Float32(1.5), dist)))
+                if dist_atten > Float32(1.0e-3):
+                    var ckey = UInt64(cmd.generation)
+                    var is_roll = (cmd.flags & UInt32(2)) != 0
+                    if is_roll:
+                        _ = self.foley_bank.update_roll(ckey, mat_id, norm_imp * dist_atten, spd, mass, pan)
+                    else:
+                        _ = self.foley_bank.update_scrape(ckey, mat_id, norm_imp * dist_atten, spd, mass, pan)
+            elif k == ACMD_FOLEY_SPLASH:
+                var imp = cmd.p0 if isfinite(cmd.p0) else Float32(0.0)
+                var spd = cmd.p1 if isfinite(cmd.p1) else Float32(3.0)
+                var mass = cmd.p2 if (isfinite(cmd.p2) and cmd.p2 > Float32(0.0)) else Float32(1.0)
+                var pan = cmd.p3 if isfinite(cmd.p3) else Float32(0.0)
+                var dist_atten = Float32(1.0)
+                if (cmd.flags & UInt32(1)) != 0:
+                    var wp = Vec3(cmd.p4, cmd.p5, cmd.p6)
+                    var dvec = wp - self.listener_pos
+                    var dist = sqrt(dvec.x * dvec.x + dvec.y * dvec.y + dvec.z * dvec.z)
+                    if dist > Float32(1.0e-3):
+                        var dir = dvec * (Float32(1.0) / dist)
+                        pan = max(Float32(-1.0), min(Float32(1.0), dir.dot(self.listener_right)))
+                        dist_atten = max(Float32(0.0), min(Float32(1.0), Float32(1.8) / max(Float32(1.8), dist)))
+                if dist_atten > Float32(1.0e-3):
+                    _ = self.foley_bank.trigger_splash(
+                        imp * dist_atten, spd, mass, pan, UInt64(cmd.generation)
+                    )
             elif k == ACMD_STOP_ALL and cmd.p0 > Float32(1.0e-4) and isfinite(cmd.p0):
                 var rate = Float32(1.0) / max(Float32(1.0), cmd.p0 * self.sr_f)
                 for i in range(MAX_LOGICAL_EMITTERS):
@@ -3241,6 +3327,20 @@ struct AudioRtEngine(Movable):
         for si in range(len(self.cycles_stem)):
             var sb = max(0, min(n_buses - 1, self.cycles_stem[si].bus_id))
             self.cycles_stem[si].mix_into_bus(self.buses[sb].buf_lr, n_frames)
+
+        # Mix zero-WAV SIMD8 Modal Foley into BUS_SFX + dynamic Sabine reverb aux zone
+        if self.foley_bank.active_impact_count() > 0 or self.foley_bank.active_continuous_count() > 0:
+            var fb = max(0, min(n_buses - 1, self.foley_bus_id))
+            var fz = max(0, min(AUX_REVERB_ZONES - 1, self.foley_reverb_zone))
+            var fz_off = fz * MAX_QUANTUM_FRAMES
+            var frev = max(Float32(0.0), min(Float32(1.0), self.foley_reverb_send))
+            for f in range(n_frames):
+                var flr = self.foley_bank.render_sample()
+                self.buses[fb].buf_lr[f * 2] += flr[0]
+                self.buses[fb].buf_lr[f * 2 + 1] += flr[1]
+                if frev > Float32(1.0e-4):
+                    self.aux_send_l[fz_off + f] += flr[0] * frev
+                    self.aux_send_r[fz_off + f] += flr[1] * frev
 
         var eq_active_eps = Float32(1.0e-5)
         for po_i in range(len(self.post_order)):
@@ -4136,6 +4236,104 @@ struct AudioServer(Resource, Movable):
         cmd.p1 = cps
         cmd.p2 = cutoff_scale
         return self._rt_core()[].cmd_ring.push(cmd)
+
+    # ---- Lock-Free SIMD8 Modal Foley Bus (`ACMD_FOLEY_*`) ----
+
+    def trigger_foley_impact(
+        self,
+        material_id: Int,
+        impulse: Float32,
+        rel_speed: Float32 = 2.0,
+        mass_kg: Float32 = 1.0,
+        world_pos: Vec3 = Vec3(),
+        spatial: Bool = False,
+        pan: Float32 = 0.0,
+        other_material_id: Int = -1,
+        pair_key: UInt64 = 0,
+    ) -> Bool:
+        """Queues a zero-WAV SIMD8 modal foley impact into `AudioRtEngine` (`BUS_SFX`)."""
+        if self.rt_core_addr == 0:
+            return False
+        var cmd = AudioCmd()
+        cmd.kind = ACMD_FOLEY_IMPACT
+        cmd.slot = Int32(material_id)
+        cmd.asset_id = Int32(other_material_id)
+        cmd.flags = UInt32(1) if spatial else UInt32(0)
+        cmd.generation = UInt32(pair_key & UInt64(0xFFFFFFFF))
+        cmd.p0 = impulse
+        cmd.p1 = rel_speed
+        cmd.p2 = mass_kg
+        cmd.p3 = pan
+        cmd.p4 = world_pos.x
+        cmd.p5 = world_pos.y
+        cmd.p6 = world_pos.z
+        return self._rt_core()[].cmd_ring.push(cmd)
+
+    def update_foley_continuous(
+        self,
+        contact_key: UInt64,
+        material_id: Int,
+        normal_impulse: Float32,
+        speed: Float32,
+        is_roll: Bool = False,
+        mass_kg: Float32 = 1.0,
+        world_pos: Vec3 = Vec3(),
+        spatial: Bool = False,
+        pan: Float32 = 0.0,
+    ) -> Bool:
+        """Queues a continuous tangential scrape or angular roll foley update into `AudioRtEngine`."""
+        if self.rt_core_addr == 0:
+            return False
+        var cmd = AudioCmd()
+        cmd.kind = ACMD_FOLEY_CONTINUOUS
+        cmd.slot = Int32(material_id)
+        cmd.flags = (UInt32(1) if spatial else UInt32(0)) | (UInt32(2) if is_roll else UInt32(0))
+        cmd.generation = UInt32(contact_key & UInt64(0xFFFFFFFF))
+        cmd.p0 = normal_impulse
+        cmd.p1 = speed
+        cmd.p2 = mass_kg
+        cmd.p3 = pan
+        cmd.p4 = world_pos.x
+        cmd.p5 = world_pos.y
+        cmd.p6 = world_pos.z
+        return self._rt_core()[].cmd_ring.push(cmd)
+
+    def trigger_foley_splash(
+        self,
+        impulse: Float32,
+        entry_speed: Float32 = 3.0,
+        mass_kg: Float32 = 1.0,
+        world_pos: Vec3 = Vec3(),
+        spatial: Bool = False,
+        pan: Float32 = 0.0,
+        pair_key: UInt64 = 0,
+    ) -> Bool:
+        """Queues a Minnaert-bubble + spray water splash into `AudioRtEngine`."""
+        if self.rt_core_addr == 0:
+            return False
+        var cmd = AudioCmd()
+        cmd.kind = ACMD_FOLEY_SPLASH
+        cmd.flags = UInt32(1) if spatial else UInt32(0)
+        cmd.generation = UInt32(pair_key & UInt64(0xFFFFFFFF))
+        cmd.p0 = impulse
+        cmd.p1 = entry_speed
+        cmd.p2 = mass_kg
+        cmd.p3 = pan
+        cmd.p4 = world_pos.x
+        cmd.p5 = world_pos.y
+        cmd.p6 = world_pos.z
+        return self._rt_core()[].cmd_ring.push(cmd)
+
+    def foley_active_voices(self) -> Int:
+        if self.rt_core_addr == 0:
+            return 0
+        ref fb = self._rt_core()[].foley_bank
+        return fb.active_impact_count() + fb.active_continuous_count()
+
+    def foley_trigger_count(self) -> Int:
+        if self.rt_core_addr == 0:
+            return 0
+        return self._rt_core()[].foley_bank.trigger_count
 
     # ---- Race-Free Asset Registration (`CMD_INSTALL_CLIP`) ----
 

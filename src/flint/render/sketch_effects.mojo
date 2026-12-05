@@ -429,6 +429,25 @@ def _clamp_pixel_offset(coord: GpuU32, limit: GpuU32, delta: Int) -> GpuU32:
 
 
 @always_inline
+def _clamp_pixel_offset_dyn(coord: GpuU32, limit: GpuU32, step: GpuU32, neg: Bool) -> GpuU32:
+    var mod_addr = coord.mod_addr
+    var m = Pointer[AaaSpirvModule, MutAnyOrigin](unsafe_from_address=mod_addr)
+    var max_c = limit - UInt32(1)
+    if neg:
+        return GpuU32(mod_addr, m[].select_u(coord.ge(step).id, (coord - step).id, m[].uint(0)))
+    return min_u(max_c, coord + step)
+
+
+@always_inline
+def _map_output_to_vis_coord(coord: GpuU32, out_dim: GpuU32, vis_dim: GpuU32) -> GpuU32:
+    """Maps native-output pixel `(px, py)` into VisBuffer `(render_w, render_h)` safely under TSR upscaling."""
+    var m = Pointer[AaaSpirvModule, MutAnyOrigin](unsafe_from_address=coord.mod_addr)
+    var max_v = vis_dim - UInt32(1)
+    var mapped = GpuU32(coord.mod_addr, m[].udiv((coord * vis_dim).id, out_dim.id))
+    return min_u(max_v, mapped)
+
+
+@always_inline
 def _reconstruct_normal_from_xy(nx: GpuF32, ny: GpuF32) -> GpuVec3:
     var nz = sqrt_f(max_f(Float32(1.0) - nx * nx - ny * ny, Float32(1e-5)))
     return GpuVec3(nx, ny, nz).normalized()
@@ -448,6 +467,8 @@ struct PostPassInputs(Copyable, ImplicitlyCopyable, Movable):
     var py: GpuU32
     var width: GpuU32
     var height: GpuU32
+    var vis_width: GpuU32
+    var vis_height: GpuU32
     var flags: GpuU32
     var _src_post: BufferRef[1]
     var _vis_samp_type: UInt32
@@ -471,16 +492,16 @@ struct PostPassInputs(Copyable, ImplicitlyCopyable, Movable):
         return _reconstruct_normal_from_xy(nx, ny)
 
     def sample_object_id_offset(self, dx: Int, dy: Int) -> GpuU32:
-        var sx = _clamp_pixel_offset(self.px, self.width, dx)
-        var sy = _clamp_pixel_offset(self.py, self.height, dy)
+        var sx = _map_output_to_vis_coord(_clamp_pixel_offset(self.px, self.width, dx), self.width, self.vis_width)
+        var sy = _map_output_to_vis_coord(_clamp_pixel_offset(self.py, self.height, dy), self.height, self.vis_height)
         var m = Pointer[AaaSpirvModule, MutAnyOrigin](unsafe_from_address=self.px.mod_addr)
         var vis_uv4 = m[].texel_fetch_u2d((self._vis_samp_type, self._vis_var_id), m[].uvec2(sx.id, sy.id), m[].uint(0))
         var vis0 = m[].extract_u(vis_uv4, 0)
         return GpuU32(self.px.mod_addr, m[].shr(vis0, m[].uint(16)))
 
     def sample_material_id_offset(self, dx: Int, dy: Int) -> GpuU32:
-        var sx = _clamp_pixel_offset(self.px, self.width, dx)
-        var sy = _clamp_pixel_offset(self.py, self.height, dy)
+        var sx = _map_output_to_vis_coord(_clamp_pixel_offset(self.px, self.width, dx), self.width, self.vis_width)
+        var sy = _map_output_to_vis_coord(_clamp_pixel_offset(self.py, self.height, dy), self.height, self.vis_height)
         var m = Pointer[AaaSpirvModule, MutAnyOrigin](unsafe_from_address=self.px.mod_addr)
         var vis_uv4 = m[].texel_fetch_u2d((self._vis_samp_type, self._vis_var_id), m[].uvec2(sx.id, sy.id), m[].uint(0))
         var vis1 = m[].extract_u(vis_uv4, 1)
@@ -492,7 +513,8 @@ comptime PostPassFn = def(mut ShaderDsl, PostPassInputs) thin -> GpuVec3
 
 def compile_post_pass(pass_fn: PostPassFn) -> List[UInt32]:
     """Compiles a neighborhood + G-buffer-aware post pass reading ping-pong HDR (`BIND_AAA_POST_SCRATCH`)
-    and `BIND_AAA_VIS_TEX`, writing to `BIND_AAA_HDR_OUT`."""
+    and `BIND_AAA_VIS_TEX` (safely mapped across TSR upscaling via optional `Push[11..12]=render_w,render_h`),
+    writing to `BIND_AAA_HDR_OUT`."""
     var d = ShaderDsl(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
     var b_hdr = d.buffer[8](BIND_AAA_HDR_OUT)
     var b_post = d.buffer[1](BIND_AAA_POST_SCRATCH)
@@ -505,6 +527,12 @@ def compile_post_pass(pass_fn: PostPassFn) -> List[UInt32]:
     var flags = d.push_u32(2)
     d.return_if(px.ge(w) | py.ge(h))
 
+    var m = d.raw_module()
+    var rw_raw = d.push_u32(11)
+    var rh_raw = d.push_u32(12)
+    var vis_w = GpuU32(d.mod_addr, m[].select_u(rw_raw.ne(UInt32(0)).id, rw_raw.id, w.id))
+    var vis_h = GpuU32(d.mod_addr, m[].select_u(rh_raw.ne(UInt32(0)).id, rh_raw.id, h.id))
+
     var pix = py * w + px
     var src_off = pix * UInt32(8) + UInt32(AAA_POST_BLOOM_BASE)
     var col = b_post.load_vec3(src_off)
@@ -514,8 +542,9 @@ def compile_post_pass(pass_fn: PostPassFn) -> List[UInt32]:
         b_post.load_f32(src_off + UInt32(7)),
     )
 
-    var m = d.raw_module()
-    var vis_uv4 = m[].texel_fetch_u2d(vis_pair, m[].uvec2(px.id, py.id), m[].uint(0))
+    var vx = _map_output_to_vis_coord(px, w, vis_w)
+    var vy = _map_output_to_vis_coord(py, h, vis_h)
+    var vis_uv4 = m[].texel_fetch_u2d(vis_pair, m[].uvec2(vx.id, vy.id), m[].uint(0))
     var obj_id = GpuU32(d.mod_addr, m[].shr(m[].extract_u(vis_uv4, 0), m[].uint(16)))
     var mat_id = GpuU32(d.mod_addr, m[].shr(m[].extract_u(vis_uv4, 1), m[].uint(16)))
 
@@ -536,6 +565,8 @@ def compile_post_pass(pass_fn: PostPassFn) -> List[UInt32]:
         py,
         w,
         h,
+        vis_w,
+        vis_h,
         flags,
         b_post,
         vis_pair[0],
@@ -550,7 +581,8 @@ def stylized_crease_ink_shader() -> List[UInt32]:
     """Opt-in Screen-Space Depth + Normal + VisBuffer-ID Crease & Silhouette Ink Outline Pass.
     Early-outs untouched when `(Push[2] & STYLIZED_FX_CREASE_INK) == 0` so default renders are bit-exact!
     Push[0]=w, Push[1]=h, Push[2]=flags, Push[3]=strength (0..1), Push[4]=depth_thresh,
-    Push[5]=normal_thresh, Push[6]=thickness_px, Push[7..9]=ink_rgb, Push[10]=use_visbuffer_id (0|1)."""
+    Push[5]=normal_thresh, Push[6]=thickness_px (1..6), Push[7..9]=ink_rgb, Push[10]=use_visbuffer_id (0|1),
+    Push[11]=render_w (0->w), Push[12]=render_h (0->h)."""
     var d = ShaderDsl(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
     var b_hdr = d.buffer[8](BIND_AAA_HDR_OUT)
     var b_post = d.buffer[1](BIND_AAA_POST_SCRATCH)
@@ -569,10 +601,18 @@ def stylized_crease_ink_shader() -> List[UInt32]:
         | py.ge(h)
     )
 
+    var m = d.raw_module()
     var depth_th = max_f(d.push_f32(4), Float32(0.005))
     var norm_th = max_f(d.push_f32(5), Float32(0.05))
+    var thickness_f = clamp_f(d.push_f32(6), Float32(1.0), Float32(6.0))
+    var step_px_raw = GpuU32(d.mod_addr, m[].saturate_uint((thickness_f + Float32(0.5)).id))
+    var step_px = GpuU32(d.mod_addr, m[].select_u(step_px_raw.ne(UInt32(0)).id, step_px_raw.id, m[].uint(1)))
     var ink_rgb = d.vec3(d.push_f32(7), d.push_f32(8), d.push_f32(9))
     var use_vis_id = d.push_u32(10).ne(UInt32(0))
+    var rw_raw = d.push_u32(11)
+    var rh_raw = d.push_u32(12)
+    var vis_w = GpuU32(d.mod_addr, m[].select_u(rw_raw.ne(UInt32(0)).id, rw_raw.id, w.id))
+    var vis_h = GpuU32(d.mod_addr, m[].select_u(rh_raw.ne(UInt32(0)).id, rh_raw.id, h.id))
 
     var pix = py * w + px
     var c_off = pix * UInt32(8) + UInt32(AAA_POST_BLOOM_BASE)
@@ -583,10 +623,10 @@ def stylized_crease_ink_shader() -> List[UInt32]:
         b_post.load_f32(c_off + UInt32(7)),
     )
 
-    var x_l = _clamp_pixel_offset(px, w, -1)
-    var x_r = _clamp_pixel_offset(px, w, 1)
-    var y_u = _clamp_pixel_offset(py, h, -1)
-    var y_d = _clamp_pixel_offset(py, h, 1)
+    var x_l = _clamp_pixel_offset_dyn(px, w, step_px, True)
+    var x_r = _clamp_pixel_offset_dyn(px, w, step_px, False)
+    var y_u = _clamp_pixel_offset_dyn(py, h, step_px, True)
+    var y_d = _clamp_pixel_offset_dyn(py, h, step_px, False)
 
     var o_l = (py * w + x_l) * UInt32(8) + UInt32(AAA_POST_BLOOM_BASE)
     var o_r = (py * w + x_r) * UInt32(8) + UInt32(AAA_POST_BLOOM_BASE)
@@ -615,13 +655,16 @@ def stylized_crease_ink_shader() -> List[UInt32]:
     )
     var norm_edge = smoothstep(norm_th, norm_th * Float32(2.2), max_f(max_f(dn_lr, dn_ud), dn_c))
 
-    # 3. VisBuffer Object-ID & Material-ID silhouette edge
+    # 3. VisBuffer Object-ID & Material-ID silhouette edge (TSR-safe render-res coordinate mapping)
     var id_edge_var = d.var_f32_const(0.0)
     d.if_then(use_vis_id)
-    var m = d.raw_module()
-    var vc = m[].texel_fetch_u2d(vis_pair, m[].uvec2(px.id, py.id), m[].uint(0))
-    var vr = m[].texel_fetch_u2d(vis_pair, m[].uvec2(x_r.id, py.id), m[].uint(0))
-    var vd = m[].texel_fetch_u2d(vis_pair, m[].uvec2(px.id, y_d.id), m[].uint(0))
+    var vx_c = _map_output_to_vis_coord(px, w, vis_w)
+    var vy_c = _map_output_to_vis_coord(py, h, vis_h)
+    var vx_r = _map_output_to_vis_coord(x_r, w, vis_w)
+    var vy_d = _map_output_to_vis_coord(y_d, h, vis_h)
+    var vc = m[].texel_fetch_u2d(vis_pair, m[].uvec2(vx_c.id, vy_c.id), m[].uint(0))
+    var vr = m[].texel_fetch_u2d(vis_pair, m[].uvec2(vx_r.id, vy_c.id), m[].uint(0))
+    var vd = m[].texel_fetch_u2d(vis_pair, m[].uvec2(vx_c.id, vy_d.id), m[].uint(0))
     var obj_c = GpuU32(d.mod_addr, m[].shr(m[].extract_u(vc, 0), m[].uint(16)))
     var obj_r = GpuU32(d.mod_addr, m[].shr(m[].extract_u(vr, 0), m[].uint(16)))
     var obj_d = GpuU32(d.mod_addr, m[].shr(m[].extract_u(vd, 0), m[].uint(16)))

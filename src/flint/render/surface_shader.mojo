@@ -601,7 +601,13 @@ struct SurfaceShader(Copyable, Movable):
         var ir = self.compile_ir()
         return emit_surface_wgsl(ir)
 
-    def compile_glsl_es300(self, include_version_header: Bool = True) -> String:
+    def compile_glsl_es300(
+        self, include_version_header: Bool = True, emit_struct_defs: Bool = True
+    ) -> String:
         """Compiles this `SurfaceShader` directly to GLSL ES 3.00 with zero external C++ compilers."""
         var ir = self.compile_ir()
-        return emit_surface_glsl_es300(ir, include_version_header=include_version_header)
+        return emit_surface_glsl_es300(
+            ir,
+            include_version_header=include_version_header,
+            emit_struct_defs=emit_struct_defs,
+        )

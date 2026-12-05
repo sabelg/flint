@@ -26,9 +26,19 @@ from flint.render.aaa_post_tsr import (
     AAA_POST_BLOOM_BASE,
     AAA_POST_BLOOM_MIPS,
     AaaPhysicalCamera,
+    LUT3D_FLAG_CDL_ENABLE,
     bloom_mip_word_offset,
     dof_scratch_word_offset,
 )
+from flint.render.sketch_effects import (
+    STYLIZED_FX_CREASE_INK,
+    STYLIZED_FX_CROSS_HATCH,
+    STYLIZED_FX_HALFTONE,
+    STYLIZED_FX_KUWAHARA,
+    STYLIZED_FX_NONE,
+    StylizedLookdevConfig,
+)
+from flint.core.math import Vec3
 
 
 def record_tsr_resolve_pass(
@@ -486,3 +496,184 @@ def record_auto_exposure_pass(
     )
     if use_prof and q_ae + 1 < q_limit:
         vk.write_timestamp(cur_slot, q_ae + 1, PIPELINE_BOTTOM)
+
+
+def record_lut3d_grade_pass(
+    mut vk: VulkanGpu,
+    cur_slot: Int,
+    pipe_lut3d_grade: Int,
+    pipe_layout: Int,
+    desc_set: Int,
+    output_w: Int,
+    output_h: Int,
+    cdl_flags: UInt32,
+    lut_slot: Int,
+    lut_intensity: Float32,
+    cdl_slope: Vec3,
+    cdl_offset: Vec3,
+    cdl_power: Vec3,
+    mut push_scratch: List[UInt32],
+    use_prof: Bool,
+    mut next_q: Int,
+    q_limit: Int,
+    mut prof_pairs: List[Tuple[String, Int]],
+):
+    """Records opt-in Pre-Tonemap ASC-CDL / HDR LUT Grading Pass (`zero-cost early-out when cdl_flags == 0`)."""
+    if cdl_flags == UInt32(0) or pipe_lut3d_grade == 0:
+        return
+    var q_lg = next_q
+    if use_prof and q_lg + 1 < q_limit:
+        vk.write_timestamp(cur_slot, q_lg, PIPELINE_TOP)
+        next_q += 2
+        prof_pairs.append((String("Lut3dCdlGrade"), q_lg))
+    zero_push_scratch(push_scratch)
+    push_scratch[0] = UInt32(output_w)
+    push_scratch[1] = UInt32(output_h)
+    push_scratch[2] = cdl_flags
+    push_scratch[3] = UInt32(max(0, lut_slot)) if lut_slot >= 0 else UInt32(0xFFFF)
+    push_scratch[4] = bitcast[DType.uint32](lut_intensity)
+    push_scratch[5] = bitcast[DType.uint32](cdl_slope.x)
+    push_scratch[6] = bitcast[DType.uint32](cdl_slope.y)
+    push_scratch[7] = bitcast[DType.uint32](cdl_slope.z)
+    push_scratch[8] = bitcast[DType.uint32](cdl_offset.x)
+    push_scratch[9] = bitcast[DType.uint32](cdl_offset.y)
+    push_scratch[10] = bitcast[DType.uint32](cdl_offset.z)
+    push_scratch[11] = bitcast[DType.uint32](cdl_power.x)
+    push_scratch[12] = bitcast[DType.uint32](cdl_power.y)
+    push_scratch[13] = bitcast[DType.uint32](cdl_power.z)
+    vk.dispatch_aaa(
+        cur_slot,
+        pipe_lut3d_grade,
+        pipe_layout,
+        desc_set,
+        push_scratch,
+        (output_w + 7) // 8,
+        (output_h + 7) // 8,
+    )
+    vk.memory_barrier2(
+        cur_slot,
+        PIPELINE_COMPUTE,
+        Int(ACCESS_SHADER_WRITE),
+        PIPELINE_COMPUTE,
+        Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
+    )
+    if use_prof and q_lg + 1 < q_limit:
+        vk.write_timestamp(cur_slot, q_lg + 1, PIPELINE_BOTTOM)
+
+
+def record_stylized_lookdev_passes(
+    mut vk: VulkanGpu,
+    cur_slot: Int,
+    pipe_kuwahara: Int,
+    pipe_crease_ink: Int,
+    pipe_hatch_halftone: Int,
+    pipe_layout: Int,
+    desc_set: Int,
+    buf_hdr_out: GpuBuffer,
+    buf_post_scratch: GpuBuffer,
+    render_w: Int,
+    render_h: Int,
+    output_w: Int,
+    output_h: Int,
+    cfg: StylizedLookdevConfig,
+    mut push_scratch: List[UInt32],
+    use_prof: Bool,
+    mut next_q: Int,
+    q_limit: Int,
+    mut prof_pairs: List[Tuple[String, Int]],
+):
+    """Records opt-in Stylized Lookdev Chain (`Kuwahara -> Crease Ink -> Cross-Hatch/Halftone`)
+    ping-ponging `buf_hdr_out <-> buf_post_scratch[AAA_POST_BLOOM_BASE]`.
+    Zero-cost early-out when `cfg.flags == 0` so default golden renders stay bit-exact!"""
+    var fx_mask = (
+        STYLIZED_FX_KUWAHARA
+        | STYLIZED_FX_CREASE_INK
+        | STYLIZED_FX_CROSS_HATCH
+        | STYLIZED_FX_HALFTONE
+    )
+    if (cfg.flags & fx_mask) == STYLIZED_FX_NONE:
+        return
+    var copy_bytes = output_w * output_h * 8 * 4
+    var gx = (output_w + 7) // 8
+    var gy = (output_h + 7) // 8
+
+    # 1. Anisotropic Kuwahara painterly filter
+    if cfg.has_flag(STYLIZED_FX_KUWAHARA) and pipe_kuwahara != 0 and cfg.kuwahara_strength > Float32(0.001):
+        var q_k = next_q
+        if use_prof and q_k + 1 < q_limit:
+            vk.write_timestamp(cur_slot, q_k, PIPELINE_TOP)
+            next_q += 2
+            prof_pairs.append((String("StylizedKuwahara"), q_k))
+        vk.memory_barrier2(cur_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_READ))
+        vk.copy_buffer(cur_slot, buf_hdr_out, 0, buf_post_scratch, AAA_POST_BLOOM_BASE * 4, copy_bytes)
+        vk.memory_barrier2(cur_slot, PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE))
+        zero_push_scratch(push_scratch)
+        push_scratch[0] = UInt32(output_w)
+        push_scratch[1] = UInt32(output_h)
+        push_scratch[2] = cfg.flags
+        push_scratch[3] = bitcast[DType.uint32](cfg.kuwahara_strength)
+        push_scratch[4] = bitcast[DType.uint32](Float32(cfg.kuwahara_radius_px))
+        push_scratch[5] = bitcast[DType.uint32](cfg.kuwahara_anisotropy)
+        push_scratch[6] = bitcast[DType.uint32](cfg.kuwahara_sharpness)
+        vk.dispatch_aaa(cur_slot, pipe_kuwahara, pipe_layout, desc_set, push_scratch, gx, gy)
+        vk.memory_barrier2(cur_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE))
+        if use_prof and q_k + 1 < q_limit:
+            vk.write_timestamp(cur_slot, q_k + 1, PIPELINE_BOTTOM)
+
+    # 2. Screen-Space Depth + Normal + VisBuffer-ID Crease & Silhouette Ink
+    if cfg.has_flag(STYLIZED_FX_CREASE_INK) and pipe_crease_ink != 0 and cfg.ink_strength > Float32(0.001):
+        var q_i = next_q
+        if use_prof and q_i + 1 < q_limit:
+            vk.write_timestamp(cur_slot, q_i, PIPELINE_TOP)
+            next_q += 2
+            prof_pairs.append((String("StylizedCreaseInk"), q_i))
+        vk.memory_barrier2(cur_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_READ))
+        vk.copy_buffer(cur_slot, buf_hdr_out, 0, buf_post_scratch, AAA_POST_BLOOM_BASE * 4, copy_bytes)
+        vk.memory_barrier2(cur_slot, PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE))
+        zero_push_scratch(push_scratch)
+        push_scratch[0] = UInt32(output_w)
+        push_scratch[1] = UInt32(output_h)
+        push_scratch[2] = cfg.flags
+        push_scratch[3] = bitcast[DType.uint32](cfg.ink_strength)
+        push_scratch[4] = bitcast[DType.uint32](cfg.ink_depth_thresh)
+        push_scratch[5] = bitcast[DType.uint32](cfg.ink_normal_thresh)
+        push_scratch[6] = bitcast[DType.uint32](cfg.ink_thickness_px)
+        push_scratch[7] = bitcast[DType.uint32](cfg.ink_color.x)
+        push_scratch[8] = bitcast[DType.uint32](cfg.ink_color.y)
+        push_scratch[9] = bitcast[DType.uint32](cfg.ink_color.z)
+        push_scratch[10] = UInt32(1) if cfg.ink_use_visbuffer_id else UInt32(0)
+        push_scratch[11] = UInt32(render_w)
+        push_scratch[12] = UInt32(render_h)
+        vk.dispatch_aaa(cur_slot, pipe_crease_ink, pipe_layout, desc_set, push_scratch, gx, gy)
+        vk.memory_barrier2(cur_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE))
+        if use_prof and q_i + 1 < q_limit:
+            vk.write_timestamp(cur_slot, q_i + 1, PIPELINE_BOTTOM)
+
+    # 3. Cross-Hatching & Rotated Ben-Day Halftone
+    if (
+        (cfg.has_flag(STYLIZED_FX_CROSS_HATCH) or cfg.has_flag(STYLIZED_FX_HALFTONE))
+        and pipe_hatch_halftone != 0
+    ):
+        var q_h = next_q
+        if use_prof and q_h + 1 < q_limit:
+            vk.write_timestamp(cur_slot, q_h, PIPELINE_TOP)
+            next_q += 2
+            prof_pairs.append((String("StylizedHatchHalftone"), q_h))
+        vk.memory_barrier2(cur_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_READ))
+        vk.copy_buffer(cur_slot, buf_hdr_out, 0, buf_post_scratch, AAA_POST_BLOOM_BASE * 4, copy_bytes)
+        vk.memory_barrier2(cur_slot, PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE))
+        zero_push_scratch(push_scratch)
+        push_scratch[0] = UInt32(output_w)
+        push_scratch[1] = UInt32(output_h)
+        push_scratch[2] = cfg.flags
+        push_scratch[3] = bitcast[DType.uint32](cfg.hatch_strength)
+        push_scratch[4] = bitcast[DType.uint32](cfg.hatch_density)
+        push_scratch[5] = bitcast[DType.uint32](cfg.halftone_strength)
+        push_scratch[6] = bitcast[DType.uint32](cfg.halftone_dot_scale)
+        push_scratch[7] = bitcast[DType.uint32](cfg.paper_tint.x)
+        push_scratch[8] = bitcast[DType.uint32](cfg.paper_tint.y)
+        push_scratch[9] = bitcast[DType.uint32](cfg.paper_tint.z)
+        vk.dispatch_aaa(cur_slot, pipe_hatch_halftone, pipe_layout, desc_set, push_scratch, gx, gy)
+        vk.memory_barrier2(cur_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE))
+        if use_prof and q_h + 1 < q_limit:
+            vk.write_timestamp(cur_slot, q_h + 1, PIPELINE_BOTTOM)

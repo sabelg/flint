@@ -390,13 +390,57 @@ from flint.render.aaa_post_tsr import (
     aaa_display_tonemap_direct_shader,
     aaa_display_tonemap_shader,
     aaa_luminance_histogram_shader,
+    aaa_lut3d_grade_shader,
     aaa_motion_blur_shader,
     aaa_tsr_v3_resolve_shader,
+    AAA_GLOBALS_LUT3D_FLAGS_WORD,
+    AAA_GLOBALS_LUT3D_INTENSITY_WORD,
+    AAA_GLOBALS_LUT3D_SLOT_WORD,
+    CubeLut3D,
+    LUT3D_FLAG_CDL_ENABLE,
+    LUT3D_FLAG_ENABLE,
     bloom_mip_word_offset,
     dof_scratch_word_offset,
     halton_2_3_jitter_px,
+    make_lut3d_preset,
     srgb_u8_to_linear,
     tsr_v2_and_display_shader,
+)
+from flint.audio.server import AudioReactiveTelemetry
+from flint.render.shader_dsl import (
+    AAA_GLOBALS_AUDIO_TELEMETRY_WORD,
+    AAA_GLOBALS_SHADER_PARAMS_MASK_WORD,
+    AAA_GLOBALS_SHADER_PARAMS_WORD,
+    SHADER_PARAM_MAX_FLOATS,
+    SHADER_PARAM_MAX_SLOTS,
+    ShaderParamBlock,
+)
+from flint.render.aaa_foliage_field import (
+    BIND_FOLIAGE_BLADES,
+    BIND_FOLIAGE_GLOBALS,
+    BIND_FOLIAGE_HDR_OUT,
+    BIND_FOLIAGE_INDIRECT,
+    BIND_FOLIAGE_TRAMPLES,
+    BIND_FOLIAGE_VISIBLE,
+    FOLIAGE_INDIRECT_CMD_WORDS,
+    FOLIAGE_INSTANCE_WORDS,
+    FOLIAGE_LOD0_INDICES,
+    FOLIAGE_LOD1_INDICES,
+    FOLIAGE_MAX_BLADES,
+    FOLIAGE_MAX_TRAMPLE_STAMPS,
+    FOLIAGE_STORAGE_COUNT,
+    FOLIAGE_TRAMPLE_WORDS,
+    DecalClusterTable,
+    DecalNormalBlendDesc,
+    FoliageFieldDispatch,
+    FoliageFieldSystem,
+    WindFieldState,
+    build_decal_cluster_table,
+    build_lod0_blade_indices,
+    build_lod1_blade_indices,
+    foliage_cull_indirect_compute_shader,
+    foliage_forward_fragment_shader,
+    foliage_forward_vertex_shader,
 )
 from flint.render.aaa_render_graph import (
     AaaGpuPassTiming,
@@ -468,9 +512,23 @@ from flint.render.aaa_pass_post import (
     record_auto_exposure_pass,
     record_bloom_pass,
     record_bokeh_dof_pass,
+    record_lut3d_grade_pass,
     record_motion_blur_pass,
     record_npr_post_fx_pass,
+    record_stylized_lookdev_passes,
     record_tsr_resolve_pass,
+)
+from flint.render.sketch_effects import (
+    STYLIZED_FX_CREASE_INK,
+    STYLIZED_FX_CROSS_HATCH,
+    STYLIZED_FX_HALFTONE,
+    STYLIZED_FX_KUWAHARA,
+    STYLIZED_FX_LUT3D,
+    STYLIZED_FX_NONE,
+    StylizedLookdevConfig,
+    stylized_crease_ink_shader,
+    stylized_hatch_halftone_shader,
+    stylized_kuwahara_painterly_shader,
 )
 from flint.render.aaa_pass_present import (
     record_display_tonemap_and_ui_pass,
@@ -706,7 +764,45 @@ struct FlintAaaVulkanRenderer(Movable):
     var free_outline_mat_ids: List[Int]
     var vfx_materials: List[AaaStylizedVfxParams]
     var surface_shaders: List[AaaSurfaceShaderEntry]
+    var surface_shader_params: List[ShaderParamBlock]
+    var surface_shader_params_live: List[Bool]
     var surface_shader_name_to_id: Dict[String, Int]
+    # Live Audio-Reactive Telemetry (`BIND_AAA_GLOBALS[3816..3831]` -> `u_audio[4]`)
+    var audio_telemetry_words: List[Float32]
+    # Opt-in Post-OETF 32^3 `.cube` 3D LUT, Pre-Tonemap ASC-CDL & Stylized Lookdev Passes
+    var stylized_lookdev: StylizedLookdevConfig
+    var lut3d_slot: Int
+    var lut3d_intensity: Float32
+    var lut3d_flags: UInt32
+    var lut3d_cdl_slope: Vec3
+    var lut3d_cdl_offset: Vec3
+    var lut3d_cdl_power: Vec3
+    var pipe_lut3d_grade: Int
+    var pipe_stylized_kuwahara: Int
+    var pipe_stylized_crease_ink: Int
+    var pipe_stylized_hatch_halftone: Int
+    # Dedicated 500K Indirect GPU Foliage Field (zero Set 0 collision!) & Clustered RNM Decals
+    var foliage_dsl: Int
+    var foliage_pipe_layout: Int
+    var foliage_desc_pool: Int
+    var foliage_desc_sets: List[Int]
+    var pipe_foliage_cull: Int
+    var pipe_foliage_fwd_gfx: Int
+    var buf_foliage_blades: GpuBuffer
+    var buf_foliage_indirect: GpuBuffer
+    var buf_foliage_visible: GpuBuffer
+    var buf_foliage_tramples: GpuBuffer
+    var buf_foliage_idx_lod0: GpuBuffer
+    var buf_foliage_idx_lod1: GpuBuffer
+    var foliage_blade_count: Int
+    var foliage_blade_cap: Int
+    var foliage_lod0_dist_sq: Float32
+    var foliage_fade_end_sq: Float32
+    var foliage_wind: WindFieldState
+    var foliage_prev_time_s: Float32
+    var foliage_trample_words: List[UInt32]
+    var foliage_tramples_dirty: Bool
+    var decal_cluster_table: DecalClusterTable
     var camera_feeds: List[CameraFeed]
     var pipe_camera_feed: Int
     var pipe_camera_raster: Int
@@ -1157,7 +1253,44 @@ struct FlintAaaVulkanRenderer(Movable):
         self.free_outline_mat_ids = List[Int]()
         self.vfx_materials = List[AaaStylizedVfxParams]()
         self.surface_shaders = List[AaaSurfaceShaderEntry]()
+        self.surface_shader_params = List[ShaderParamBlock]()
+        self.surface_shader_params_live = List[Bool]()
         self.surface_shader_name_to_id = Dict[String, Int]()
+        self.audio_telemetry_words = List[Float32](length=16, fill=Float32(0.0))
+        self.stylized_lookdev = StylizedLookdevConfig()
+        self.lut3d_slot = -1
+        self.lut3d_intensity = Float32(0.0)
+        self.lut3d_flags = UInt32(0)
+        self.lut3d_cdl_slope = Vec3(1.0, 1.0, 1.0)
+        self.lut3d_cdl_offset = Vec3(0.0, 0.0, 0.0)
+        self.lut3d_cdl_power = Vec3(1.0, 1.0, 1.0)
+        self.pipe_lut3d_grade = 0
+        self.pipe_stylized_kuwahara = 0
+        self.pipe_stylized_crease_ink = 0
+        self.pipe_stylized_hatch_halftone = 0
+        self.foliage_dsl = 0
+        self.foliage_pipe_layout = 0
+        self.foliage_desc_pool = 0
+        self.foliage_desc_sets = List[Int]()
+        self.pipe_foliage_cull = 0
+        self.pipe_foliage_fwd_gfx = 0
+        self.buf_foliage_blades = GpuBuffer()
+        self.buf_foliage_indirect = GpuBuffer()
+        self.buf_foliage_visible = GpuBuffer()
+        self.buf_foliage_tramples = GpuBuffer()
+        self.buf_foliage_idx_lod0 = GpuBuffer()
+        self.buf_foliage_idx_lod1 = GpuBuffer()
+        self.foliage_blade_count = 0
+        self.foliage_blade_cap = 0
+        self.foliage_lod0_dist_sq = Float32(18.0 * 18.0)
+        self.foliage_fade_end_sq = Float32(60.0 * 60.0)
+        self.foliage_wind = WindFieldState.breezy()
+        self.foliage_prev_time_s = Float32(0.0)
+        self.foliage_trample_words = List[UInt32](
+            length=1 + FOLIAGE_MAX_TRAMPLE_STAMPS * FOLIAGE_TRAMPLE_WORDS, fill=UInt32(0)
+        )
+        self.foliage_tramples_dirty = False
+        self.decal_cluster_table = DecalClusterTable()
         self.camera_feeds = List[CameraFeed]()
         self.pipe_camera_feed = 0
         self.pipe_camera_raster = 0
@@ -3209,6 +3342,7 @@ struct FlintAaaVulkanRenderer(Movable):
         name: String,
         spv: List[UInt32],
         mat: AaaMaterial = AaaMaterial(),
+        params: ShaderParamBlock = ShaderParamBlock(),
     ) -> Tuple[Int, Int]:
         """Registers a custom `SurfaceShader` SPIR-V pipeline and creates a material bound to it.
         Returns `(mat_id, shader_id)` or `(-1, -1)` on invalid SPIR-V / inactive renderer."""
@@ -3227,9 +3361,125 @@ struct FlintAaaVulkanRenderer(Movable):
             self.vk.destroy_pipeline(pipe)
             return (-1, -1)
         self.surface_shaders.append(AaaSurfaceShaderEntry(name, pipe, spv.copy()))
+        self.surface_shader_params.append(params.copy())
+        self.surface_shader_params_live.append(params.used_floats > 0)
         if name.byte_length() > 0:
             self.surface_shader_name_to_id[name] = shader_id
         return (mat_id, shader_id)
+
+    def set_surface_shader_params(mut self, shader_id: Int, params: ShaderParamBlock) -> Bool:
+        """Updates live 16-float `ShaderParamBlock` UBO values streamed into `ring_globals[3839..4095]`."""
+        if shader_id < 0 or shader_id >= len(self.surface_shaders):
+            return False
+        while len(self.surface_shader_params) <= shader_id:
+            self.surface_shader_params.append(ShaderParamBlock())
+        while len(self.surface_shader_params_live) <= shader_id:
+            self.surface_shader_params_live.append(False)
+        self.surface_shader_params[shader_id] = params.copy()
+        self.surface_shader_params_live[shader_id] = True
+        return True
+
+    def set_audio_telemetry(mut self, telem: AudioReactiveTelemetry):
+        """Packs live `AudioReactiveTelemetry` into `BIND_AAA_GLOBALS[3816..3831]` (`u_audio[4]`)."""
+        if len(self.audio_telemetry_words) < 16:
+            self.audio_telemetry_words = List[Float32](length=16, fill=Float32(0.0))
+        self.audio_telemetry_words[0] = telem.bpm_phase
+        self.audio_telemetry_words[1] = telem.cycle_phase
+        self.audio_telemetry_words[2] = telem.beat_pulse
+        self.audio_telemetry_words[3] = Float32(telem.bar_index)
+        self.audio_telemetry_words[4] = telem.kick_env
+        self.audio_telemetry_words[5] = telem.snare_env
+        self.audio_telemetry_words[6] = telem.hat_env
+        self.audio_telemetry_words[7] = telem.rms_level
+        self.audio_telemetry_words[8] = telem.sub_band
+        self.audio_telemetry_words[9] = telem.mid_band
+        self.audio_telemetry_words[10] = telem.high_band
+        self.audio_telemetry_words[11] = telem.peak_level
+        self.audio_telemetry_words[12] = telem.momentary_lufs
+        self.audio_telemetry_words[13] = telem.integrated_lufs
+        self.audio_telemetry_words[14] = telem.active_rt60_sec
+        self.audio_telemetry_words[15] = Float32(1.0)
+
+    def set_audio_telemetry_raw(mut self, words: List[Float32]):
+        """Sets raw 16-float `u_audio[4]` telemetry words for `BIND_AAA_GLOBALS[3816..3831]`."""
+        if len(self.audio_telemetry_words) < 16:
+            self.audio_telemetry_words = List[Float32](length=16, fill=Float32(0.0))
+        var n = min(16, len(words))
+        for i in range(n):
+            self.audio_telemetry_words[i] = words[i]
+
+    def set_lut3d(mut self, lut: CubeLut3D, intensity: Float32 = 1.0) -> Int:
+        """Uploads a `32^3` `.cube` 3D LUT as a `1024x32` linear-clamp bindless strip and enables post-OETF display grading."""
+        if not self.active or self.vk.device == 0 or not lut.valid:
+            return -1
+        var desc = lut.build_upload_desc_32()
+        var slot = self.upload_rgba8_texture(
+            desc.rgba8_pixels,
+            desc.atlas_width,
+            desc.atlas_height,
+            max_slot=AAA_MAX_BINDLESS,
+            srgb=False,
+        )
+        if slot < 0:
+            return -1
+        self.lut3d_slot = slot
+        self.lut3d_intensity = max(Float32(0.0), min(Float32(1.0), intensity))
+        self.lut3d_flags |= LUT3D_FLAG_ENABLE
+        return slot
+
+    def clear_lut3d(mut self):
+        """Disables post-OETF `.cube` 3D LUT grading (restoring bit-exact default display output)."""
+        self.lut3d_flags &= ~LUT3D_FLAG_ENABLE
+        self.lut3d_intensity = Float32(0.0)
+        self.lut3d_slot = -1
+
+    def set_cdl_grade(
+        mut self,
+        slope: Vec3 = Vec3(1.0, 1.0, 1.0),
+        offset: Vec3 = Vec3(0.0, 0.0, 0.0),
+        power: Vec3 = Vec3(1.0, 1.0, 1.0),
+        enabled: Bool = True,
+    ):
+        """Configures opt-in pre-tonemap ASC-CDL primary grading (`LUT3D_FLAG_CDL_ENABLE`)."""
+        self.lut3d_cdl_slope = slope
+        self.lut3d_cdl_offset = offset
+        self.lut3d_cdl_power = power
+        if enabled:
+            self.lut3d_flags |= LUT3D_FLAG_CDL_ENABLE
+        else:
+            self.lut3d_flags &= ~LUT3D_FLAG_CDL_ENABLE
+
+    def set_stylized_lookdev(mut self, cfg: StylizedLookdevConfig):
+        """Applies opt-in stylized lookdev configuration (`flags=0` keeps golden renders bit-exact)."""
+        self.stylized_lookdev = cfg.copy()
+        if cfg.has_flag(STYLIZED_FX_LUT3D) and cfg.lut_intensity > Float32(0.001):
+            if cfg.lut_slot >= 0 and cfg.lut_slot < AAA_MAX_BINDLESS:
+                self.lut3d_slot = cfg.lut_slot
+                self.lut3d_intensity = max(Float32(0.0), min(Float32(1.0), cfg.lut_intensity))
+                self.lut3d_flags |= LUT3D_FLAG_ENABLE
+            elif cfg.lut_preset.byte_length() > 0 and cfg.lut_preset != "identity":
+                var preset_lut = make_lut3d_preset(cfg.lut_preset)
+                var slot = self.set_lut3d(preset_lut, cfg.lut_intensity)
+                if slot >= 0:
+                    self.stylized_lookdev.lut_slot = slot
+        elif not cfg.has_flag(STYLIZED_FX_LUT3D) and self.lut3d_slot < 0:
+            self.lut3d_flags &= ~LUT3D_FLAG_ENABLE
+
+    def add_normal_decal(mut self, desc: DecalNormalBlendDesc):
+        """Queues a normal-blended (RNM) and/or emissive OBB deferred decal for the current frame."""
+        if len(self.frame_decals) < AAA_MAX_DECALS:
+            self.frame_decals.append(desc.to_gpu_decal_volume())
+
+    def rebuild_decal_clusters(
+        mut self,
+        decals: List[DecalNormalBlendDesc],
+        world_min: Vec3 = Vec3(-64.0, -16.0, -64.0),
+        world_max: Vec3 = Vec3(64.0, 48.0, 64.0),
+    ):
+        """Rebuilds the 3D `DecalClusterTable` and queues all normal/emissive decals into `frame_decals`."""
+        self.decal_cluster_table = build_decal_cluster_table(decals, world_min, world_max)
+        for i in range(len(decals)):
+            self.add_normal_decal(decals[i])
 
     def hotswap_surface_shader_spirv(mut self, shader_id: Int, spv: List[UInt32]) -> Bool:
         """Compiles and swaps a live `SurfaceShader` pipeline without disturbing other scene resources."""
@@ -4822,6 +5072,328 @@ struct FlintAaaVulkanRenderer(Movable):
             )
         return self.pipe_npr_post_fx
 
+    def _ensure_lut3d_pipeline(mut self) -> Int:
+        if self.pipe_lut3d_grade == 0:
+            self.pipe_lut3d_grade = self.vk.create_aaa_compute_pipeline(
+                self.pipe_layout, aaa_lut3d_grade_shader()
+            )
+        return self.pipe_lut3d_grade
+
+    def _ensure_stylized_lookdev_pipelines(mut self):
+        if self.stylized_lookdev.has_flag(STYLIZED_FX_KUWAHARA) and self.pipe_stylized_kuwahara == 0:
+            self.pipe_stylized_kuwahara = self.vk.create_aaa_compute_pipeline(
+                self.pipe_layout, stylized_kuwahara_painterly_shader()
+            )
+        if self.stylized_lookdev.has_flag(STYLIZED_FX_CREASE_INK) and self.pipe_stylized_crease_ink == 0:
+            self.pipe_stylized_crease_ink = self.vk.create_aaa_compute_pipeline(
+                self.pipe_layout, stylized_crease_ink_shader()
+            )
+        if (
+            (self.stylized_lookdev.has_flag(STYLIZED_FX_CROSS_HATCH) or self.stylized_lookdev.has_flag(STYLIZED_FX_HALFTONE))
+            and self.pipe_stylized_hatch_halftone == 0
+        ):
+            self.pipe_stylized_hatch_halftone = self.vk.create_aaa_compute_pipeline(
+                self.pipe_layout, stylized_hatch_halftone_shader()
+            )
+
+    def _ensure_foliage_resources(mut self, min_blades: Int) -> Bool:
+        """Lazily initializes dedicated non-colliding foliage descriptor sets, pipelines, and GPU buffers."""
+        if not self.active or self.vk.device == 0:
+            return False
+        if self.foliage_pipe_layout == 0:
+            var fl = self.vk.create_aaa_layouts(
+                FOLIAGE_STORAGE_COUNT, 0, 0, False, AAA_PUSH_BYTES, storage_image_count=0
+            )
+            self.foliage_dsl = fl[0]
+            self.foliage_pipe_layout = fl[1]
+            if self.foliage_dsl == 0 or self.foliage_pipe_layout == 0:
+                return False
+            var ps = self.vk.allocate_aaa_descriptor_sets(
+                self.foliage_dsl, FRAMES_IN_FLIGHT, FOLIAGE_STORAGE_COUNT, 0, 0, False, storage_image_count=0
+            )
+            self.foliage_desc_pool = ps[0]
+            self.foliage_desc_sets = ps[1].copy()
+            if len(self.foliage_desc_sets) < FRAMES_IN_FLIGHT:
+                return False
+        if self.pipe_foliage_cull == 0:
+            self.pipe_foliage_cull = self.vk.create_aaa_compute_pipeline(
+                self.foliage_pipe_layout, foliage_cull_indirect_compute_shader()
+            )
+        if self.pipe_foliage_fwd_gfx == 0:
+            self.pipe_foliage_fwd_gfx = self.vk.create_graphics_pipeline(
+                self.foliage_pipe_layout,
+                foliage_forward_vertex_shader(),
+                foliage_forward_fragment_shader(),
+                has_color=False,
+                color_format=0,
+                depth_format=FORMAT_D32_SFLOAT,
+                depth_test=True,
+                depth_write=True,
+                depth_compare=COMPARE_GREATER_OR_EQUAL,
+                cull_mode=CULL_MODE_NONE,
+                front_face=FRONT_FACE_CW,
+            )
+        if self.pipe_foliage_cull == 0 or self.pipe_foliage_fwd_gfx == 0:
+            return False
+
+        # Allocate static LOD0 (15 indices) & LOD1 (3 indices) index buffers once
+        if self.buf_foliage_idx_lod0.size == 0:
+            var idx0 = build_lod0_blade_indices()
+            self.buf_foliage_idx_lod0 = self.vk.create_buffer_bda(
+                len(idx0) * 4, extra_usage=BUFFER_USAGE_INDEX, host_visible=True
+            )
+            if self.buf_foliage_idx_lod0.cpu_address != 0:
+                var dst0 = Pointer[UInt32, origin=MutAnyOrigin](unsafe_from_address=self.buf_foliage_idx_lod0.cpu_address)
+                for ii in range(len(idx0)):
+                    dst0[unsafe_offset=ii] = idx0[ii]
+        if self.buf_foliage_idx_lod1.size == 0:
+            var idx1 = build_lod1_blade_indices()
+            self.buf_foliage_idx_lod1 = self.vk.create_buffer_bda(
+                len(idx1) * 4, extra_usage=BUFFER_USAGE_INDEX, host_visible=True
+            )
+            if self.buf_foliage_idx_lod1.cpu_address != 0:
+                var dst1 = Pointer[UInt32, origin=MutAnyOrigin](unsafe_from_address=self.buf_foliage_idx_lod1.cpu_address)
+                for ii in range(len(idx1)):
+                    dst1[unsafe_offset=ii] = idx1[ii]
+        if self.buf_foliage_indirect.size == 0:
+            self.buf_foliage_indirect = self.vk.create_buffer(FOLIAGE_INDIRECT_CMD_WORDS * 2 * 4, local=True)
+        if self.buf_foliage_tramples.size == 0:
+            var t_words = 1 + FOLIAGE_MAX_TRAMPLE_STAMPS * FOLIAGE_TRAMPLE_WORDS
+            var t_bytes = t_words * 4
+            self.buf_foliage_tramples = self.vk.create_buffer(t_bytes, local=True)
+            if self.buf_foliage_tramples.cpu_address != 0:
+                var tp = Pointer[UInt32, origin=MutAnyOrigin](unsafe_from_address=self.buf_foliage_tramples.cpu_address)
+                for ti in range(t_words):
+                    tp[unsafe_offset=ti] = UInt32(0)
+
+        var need_cap = max(1024, min(FOLIAGE_MAX_BLADES, min_blades))
+        if need_cap > self.foliage_blade_cap:
+            self._wait_all_in_flight()
+            if self.buf_foliage_blades.size > 0:
+                self.vk.destroy_buffer(self.buf_foliage_blades)
+            if self.buf_foliage_visible.size > 0:
+                self.vk.destroy_buffer(self.buf_foliage_visible)
+            var grown = min(FOLIAGE_MAX_BLADES, max(need_cap, self.foliage_blade_cap * 2))
+            self.buf_foliage_blades = self.vk.create_buffer(grown * FOLIAGE_INSTANCE_WORDS * 4, local=True)
+            self.buf_foliage_visible = self.vk.create_buffer_device_local(grown * 2 * 4)
+            if self.buf_foliage_blades.size == 0 or self.buf_foliage_visible.size == 0:
+                return False
+            self.foliage_blade_cap = grown
+
+        self._sync_foliage_descriptors()
+        return True
+
+    def _sync_foliage_descriptors(mut self):
+        if len(self.foliage_desc_sets) < FRAMES_IN_FLIGHT:
+            return
+        for s in range(FRAMES_IN_FLIGHT):
+            var ds = self.foliage_desc_sets[s]
+            if self.buf_foliage_blades.size > 0:
+                self.vk.write_descriptor(ds, BIND_FOLIAGE_BLADES, self.buf_foliage_blades)
+            if self.buf_foliage_indirect.size > 0:
+                self.vk.write_descriptor(ds, BIND_FOLIAGE_INDIRECT, self.buf_foliage_indirect)
+            if self.buf_foliage_visible.size > 0:
+                self.vk.write_descriptor(ds, BIND_FOLIAGE_VISIBLE, self.buf_foliage_visible)
+            if self.buf_foliage_tramples.size > 0:
+                self.vk.write_descriptor(ds, BIND_FOLIAGE_TRAMPLES, self.buf_foliage_tramples)
+            if s < len(self.ring_globals) and self.ring_globals[s].size > 0:
+                self.vk.write_descriptor(ds, BIND_FOLIAGE_GLOBALS, self.ring_globals[s])
+            if self.buf_hdr_out.size > 0:
+                self.vk.write_descriptor(ds, BIND_FOLIAGE_HDR_OUT, self.buf_hdr_out)
+
+    def upload_foliage_dispatch(mut self, disp: FoliageFieldDispatch, sys: FoliageFieldSystem) -> Int:
+        """Uploads up to 500K grass blades from `FoliageFieldDispatch` + wind/trample state to GPU."""
+        var total = min(FOLIAGE_MAX_BLADES, len(disp.lod0_instances) + len(disp.lod1_instances))
+        if total <= 0:
+            self.foliage_blade_count = 0
+            return 0
+        if not self._ensure_foliage_resources(total):
+            return 0
+        var words = disp.pack_instance_words()
+        var upload_words = min(len(words), self.foliage_blade_cap * FOLIAGE_INSTANCE_WORDS)
+        if upload_words > 0 and self.buf_foliage_blades.cpu_address != 0:
+            self._wait_all_in_flight()
+            _ = external_call["memcpy", Int](
+                self.buf_foliage_blades.cpu_address, Int(words.unsafe_ptr()), upload_words * 4
+            )
+            _ = len(words)
+        self.foliage_blade_count = upload_words // FOLIAGE_INSTANCE_WORDS
+        var lod0_d = max(Float32(2.0), sys.config.lod0_dist_m)
+        var fade_d = max(lod0_d, sys.config.fade_end_m)
+        self.foliage_lod0_dist_sq = lod0_d * lod0_d
+        self.foliage_fade_end_sq = fade_d * fade_d
+        self.foliage_wind = sys.wind.copy()
+        self.update_foliage_tramples(sys)
+        return self.foliage_blade_count
+
+    def update_foliage_tramples(mut self, sys: FoliageFieldSystem):
+        """Updates live GPU wind & dynamic entity `TrampleStamp` SSBO for the active foliage field."""
+        self.foliage_wind = sys.wind.copy()
+        self.foliage_trample_words = sys.pack_tramples_words()
+        self.foliage_tramples_dirty = True
+
+    def clear_foliage_field(mut self):
+        self.foliage_blade_count = 0
+
+    def _record_foliage_field_pass(
+        mut self,
+        cur_slot: Int,
+        eff_time: Float32,
+        jx: Float32,
+        jy: Float32,
+        use_prof: Bool,
+        mut next_q: Int,
+        q_limit: Int,
+        mut prof_pairs: List[Tuple[String, Int]],
+    ):
+        """Records GPU indirect 500K grass culling + forward-deferred HDR+Depth+Velocity draw."""
+        if self.foliage_blade_count <= 0 or self.pipe_foliage_cull == 0 or self.pipe_foliage_fwd_gfx == 0:
+            return
+        if cur_slot >= len(self.foliage_desc_sets):
+            return
+        # Ensure BIND_FOLIAGE_HDR_OUT stays synced if buf_hdr_out was resized
+        if self.buf_hdr_out.size > 0:
+            self.vk.write_descriptor(self.foliage_desc_sets[cur_slot], BIND_FOLIAGE_HDR_OUT, self.buf_hdr_out)
+
+        var q_fol = next_q
+        if use_prof and q_fol + 1 < q_limit:
+            self.vk.write_timestamp(cur_slot, q_fol, PIPELINE_TOP)
+            next_q += 2
+            prof_pairs.append((String("FoliageField500K"), q_fol))
+
+        # Refresh trample stamps if dirty
+        if self.foliage_tramples_dirty and self.buf_foliage_tramples.cpu_address != 0:
+            var tb = min(len(self.foliage_trample_words) * 4, self.buf_foliage_tramples.size)
+            _ = external_call["memcpy", Int](
+                self.buf_foliage_tramples.cpu_address, Int(self.foliage_trample_words.unsafe_ptr()), tb
+            )
+            self.foliage_tramples_dirty = False
+
+        # Reset indirect command instance counts directly into staging ring (zero ASAP-destructor risk)
+        var sl_cmd = self.staging_ring.alloc(self.vk, cur_slot, 40, 16)
+        if sl_cmd.size == 40 and sl_cmd.cpu_address != 0:
+            var cp = Pointer[UInt32, origin=MutAnyOrigin](unsafe_from_address=sl_cmd.cpu_address)
+            cp[unsafe_offset=0] = UInt32(FOLIAGE_LOD0_INDICES)
+            cp[unsafe_offset=1] = UInt32(0)
+            cp[unsafe_offset=2] = UInt32(0)
+            cp[unsafe_offset=3] = UInt32(0)
+            cp[unsafe_offset=4] = UInt32(0)
+            cp[unsafe_offset=5] = UInt32(FOLIAGE_LOD1_INDICES)
+            cp[unsafe_offset=6] = UInt32(0)
+            cp[unsafe_offset=7] = UInt32(0)
+            cp[unsafe_offset=8] = UInt32(0)
+            cp[unsafe_offset=9] = UInt32(0)
+            self.staging_ring.record_copy(self.vk, cur_slot, cur_slot, sl_cmd, self.buf_foliage_indirect, 0, 40)
+            self.vk.memory_barrier2(
+                cur_slot,
+                PIPELINE_TRANSFER,
+                Int(ACCESS_TRANSFER_WRITE),
+                PIPELINE_COMPUTE,
+                Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
+            )
+
+        var f_ds = self.foliage_desc_sets[cur_slot]
+        var lod1_base = self.foliage_blade_cap
+        # 1. GPU Compute Frustum + Distance LOD Cull
+        zero_push_scratch(self.push_scratch)
+        self.push_scratch[0] = UInt32(self.foliage_blade_count)
+        self.push_scratch[1] = bitcast[DType.uint32](self.foliage_lod0_dist_sq)
+        self.push_scratch[2] = bitcast[DType.uint32](self.foliage_fade_end_sq)
+        self.push_scratch[3] = UInt32(lod1_base)
+        self.push_scratch[4] = UInt32(1)  # enable clip-space frustum culling
+        self.vk.dispatch_aaa(
+            cur_slot,
+            self.pipe_foliage_cull,
+            self.foliage_pipe_layout,
+            f_ds,
+            self.push_scratch,
+            (self.foliage_blade_count + 63) // 64,
+            1,
+        )
+
+        # Barrier: Cull write -> Indirect draw & vertex shader read; Depth image -> Depth attachment
+        self.vk.memory_barrier2(
+            cur_slot,
+            PIPELINE_COMPUTE,
+            Int(ACCESS_SHADER_WRITE),
+            PIPELINE_DRAW_INDIRECT | PIPELINE_VERTEX_SHADER | PIPELINE_FRAGMENT_SHADER,
+            Int(ACCESS_INDIRECT_READ | ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
+        )
+        self.vk.transition_image(
+            cur_slot,
+            self.depth_img,
+            LAYOUT_DEPTH_ATTACHMENT,
+            PIPELINE_COMPUTE,
+            ACCESS_SHADER_READ,
+            PIPELINE_EARLY_FRAGMENT_TESTS,
+            ACCESS_DEPTH_ATTACHMENT_READ | ACCESS_DEPTH_ATTACHMENT_WRITE,
+        )
+
+        # 2. Forward-Deferred HDR+Depth+Velocity Indirect Grass Rasterization (LOD0 + LOD1)
+        self.vk.begin_rendering(
+            cur_slot,
+            0,
+            0,
+            self.render_w,
+            self.render_h,
+            False,
+            0,
+            False,
+            0,
+            0,
+            True,
+            self.depth_img.view,
+            False,
+            0.0,
+        )
+        self.vk.set_viewport_and_scissor(cur_slot, 0, 0, self.render_w, self.render_h, flip_y=True)
+        zero_push_scratch(self.push_scratch)
+        self.push_scratch[0] = UInt32(0)  # main view_proj offset in globals
+        self.push_scratch[1] = bitcast[DType.uint32](jx)
+        self.push_scratch[2] = bitcast[DType.uint32](jy)
+        self.push_scratch[3] = UInt32(0)  # LOD0 (7-vert arched blade)
+        self.push_scratch[4] = bitcast[DType.uint32](self.foliage_prev_time_s)
+        self.push_scratch[5] = bitcast[DType.uint32](self.foliage_wind.gust_strength)
+        self.push_scratch[6] = bitcast[DType.uint32](self.foliage_wind.gust_frequency_hz)
+        self.push_scratch[7] = bitcast[DType.uint32](self.foliage_wind.gust_wavelength_m)
+        self.push_scratch[8] = UInt32(self.render_w)
+        self.push_scratch[9] = UInt32(self.render_h)
+        self.push_scratch[10] = UInt32(0)  # LOD0 visible offset
+        self.vk.bind_graphics_pipeline(
+            cur_slot, self.pipe_foliage_fwd_gfx, self.foliage_pipe_layout, f_ds, self.push_scratch
+        )
+        self.vk.bind_index_buffer(cur_slot, self.buf_foliage_idx_lod0, 0, INDEX_TYPE_UINT32)
+        self.vk.draw_indexed_indirect(cur_slot, self.buf_foliage_indirect, 0, 1, 20)
+
+        # LOD1 distant triangle blades
+        self.vk.set_push_word(cur_slot, self.foliage_pipe_layout, 3, UInt32(1))
+        self.vk.set_push_word(cur_slot, self.foliage_pipe_layout, 10, UInt32(lod1_base))
+        self.vk.bind_index_buffer(cur_slot, self.buf_foliage_idx_lod1, 0, INDEX_TYPE_UINT32)
+        self.vk.draw_indexed_indirect(cur_slot, self.buf_foliage_indirect, 20, 1, 20)
+
+        self.vk.end_rendering(cur_slot)
+
+        # Transition depth back to SHADER_READ_ONLY + sync buf_hdr_out for SVGF/TSR
+        self.vk.transition_image(
+            cur_slot,
+            self.depth_img,
+            LAYOUT_SHADER_READ_ONLY,
+            PIPELINE_LATE_FRAGMENT_TESTS,
+            ACCESS_DEPTH_ATTACHMENT_WRITE,
+            PIPELINE_COMPUTE,
+            ACCESS_SHADER_READ,
+        )
+        self.vk.memory_barrier2(
+            cur_slot,
+            PIPELINE_FRAGMENT_SHADER,
+            Int(ACCESS_SHADER_WRITE),
+            PIPELINE_COMPUTE,
+            Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
+        )
+        self.foliage_prev_time_s = eff_time
+        if use_prof and q_fol + 1 < q_limit:
+            self.vk.write_timestamp(cur_slot, q_fol + 1, PIPELINE_BOTTOM)
+
     def _ensure_bokeh_dof_pipeline(mut self) -> Int:
         if self.pipe_bokeh_dof == 0:
             self.pipe_bokeh_dof = self.vk.create_aaa_compute_pipeline(
@@ -6047,6 +6619,31 @@ struct FlintAaaVulkanRenderer(Movable):
         else:
             put32(g_addr + AAA_GLOBALS_TERRAIN_META_WORD * 4, UInt32(0))
 
+        # Live Audio-Reactive Telemetry (`BIND_AAA_GLOBALS[3816..3831]` -> `u_audio[4]`)
+        for ai in range(min(16, len(self.audio_telemetry_words))):
+            put_float(g_addr + (AAA_GLOBALS_AUDIO_TELEMETRY_WORD + ai) * 4, self.audio_telemetry_words[ai])
+
+        # Opt-in Post-OETF 32^3 `.cube` 3D LUT (`BIND_AAA_GLOBALS[3832..3834]`, 0 by default -> bit-exact goldens)
+        var eff_lut_flags = UInt32(0) if self.furnace_white_dome else (self.lut3d_flags & LUT3D_FLAG_ENABLE)
+        put32(g_addr + AAA_GLOBALS_LUT3D_FLAGS_WORD * 4, eff_lut_flags)
+        put32(
+            g_addr + AAA_GLOBALS_LUT3D_SLOT_WORD * 4,
+            UInt32(self.lut3d_slot) if self.lut3d_slot >= 0 else UInt32(0xFFFF),
+        )
+        put_float(g_addr + AAA_GLOBALS_LUT3D_INTENSITY_WORD * 4, self.lut3d_intensity)
+
+        # Live `ShaderParamBlock` UBOs (`BIND_AAA_GLOBALS[3839..4095]` — NEVER zeroed when active!)
+        var param_mask: UInt32 = UInt32(0)
+        var n_sh_slots = min(SHADER_PARAM_MAX_SLOTS, min(len(self.surface_shader_params), len(self.surface_shader_params_live)))
+        for sh_i in range(n_sh_slots):
+            if self.surface_shader_params_live[sh_i]:
+                param_mask |= UInt32(1) << UInt32(sh_i)
+                var p_words = self.surface_shader_params[sh_i].pack_words()
+                var base_p = AAA_GLOBALS_SHADER_PARAMS_WORD + sh_i * SHADER_PARAM_MAX_FLOATS
+                for pw in range(min(SHADER_PARAM_MAX_FLOATS, len(p_words))):
+                    put32(g_addr + (base_p + pw) * 4, p_words[pw])
+        put32(g_addr + AAA_GLOBALS_SHADER_PARAMS_MASK_WORD * 4, param_mask)
+
         # Mirror first 4096 bytes into host-visible shadow `self.buf_globals` for `studio/picking.mojo`
         if self.buf_globals.cpu_address != 0 and g_addr != 0:
             _ = external_call["memcpy", Int](
@@ -6989,6 +7586,12 @@ struct FlintAaaVulkanRenderer(Movable):
             self.vk.write_timestamp(cur_slot, q_sh + 1, PIPELINE_BOTTOM)
         self.render_graph.emit_pass_barriers(self.vk, cur_slot, 4)
 
+        # Opt-in 500K Indirect GPU Foliage Field (Forward-Deferred HDR+Depth+Velocity; skipped when blade_count == 0)
+        if self.foliage_blade_count > 0 and not self.furnace_white_dome:
+            self._record_foliage_field_pass(
+                cur_slot, eff_time, jx_clip, jy_clip, use_prof, next_q, q_limit, prof_pairs
+            )
+
         # `SVGF` Temporal Reprojection + Moments Variance Edge-Stopping `À-Trous` Denoiser
         if run_svgf:
             self._ensure_svgf_pipelines()
@@ -7269,6 +7872,56 @@ struct FlintAaaVulkanRenderer(Movable):
                 q_limit,
                 prof_pairs,
             )
+
+        # Opt-in Stylized Lookdev Passes (`Kuwahara -> Crease Ink -> Cross-Hatch/Halftone`; zero-cost when flags == 0)
+        if self.stylized_lookdev.is_active() and not self.furnace_white_dome:
+            self._ensure_stylized_lookdev_pipelines()
+            record_stylized_lookdev_passes(
+                self.vk,
+                cur_slot,
+                self.pipe_stylized_kuwahara,
+                self.pipe_stylized_crease_ink,
+                self.pipe_stylized_hatch_halftone,
+                self.pipe_layout,
+                self.desc_set,
+                self.buf_hdr_out,
+                self.buf_post_scratch,
+                self.render_w,
+                self.render_h,
+                self.output_w,
+                self.output_h,
+                self.stylized_lookdev,
+                self.push_scratch,
+                use_prof,
+                next_q,
+                q_limit,
+                prof_pairs,
+            )
+
+        # Opt-in Pre-Tonemap ASC-CDL Primary Grade (`LUT3D_FLAG_CDL_ENABLE`; zero-cost when disabled)
+        var cdl_only_flags = self.lut3d_flags & LUT3D_FLAG_CDL_ENABLE
+        if cdl_only_flags != UInt32(0) and not self.furnace_white_dome:
+            if self._ensure_lut3d_pipeline() != 0:
+                record_lut3d_grade_pass(
+                    self.vk,
+                    cur_slot,
+                    self.pipe_lut3d_grade,
+                    self.pipe_layout,
+                    self.desc_set,
+                    self.output_w,
+                    self.output_h,
+                    cdl_only_flags,
+                    self.lut3d_slot,
+                    Float32(0.0),
+                    self.lut3d_cdl_slope,
+                    self.lut3d_cdl_offset,
+                    self.lut3d_cdl_power,
+                    self.push_scratch,
+                    use_prof,
+                    next_q,
+                    q_limit,
+                    prof_pairs,
+                )
 
         # Energy-Conserving 5-Mip Dual-Kawase + Starburst/Anamorphic HDR Bloom at Native `output_w x output_h`!
         var has_saved_bloom_mip = False
@@ -8119,6 +8772,8 @@ struct FlintAaaVulkanRenderer(Movable):
         var vfx = self.vfx_materials.copy()
         var free_outline = self.free_outline_mat_ids.copy()
         var saved_shaders = List[Tuple[String, List[UInt32]]]()
+        var saved_shader_params = self.surface_shader_params.copy()
+        var saved_shader_params_live = self.surface_shader_params_live.copy()
         for sh_i in range(len(self.surface_shaders)):
             saved_shaders.append((self.surface_shaders[sh_i].name, self.surface_shaders[sh_i].spv.copy()))
         var skinned = self.skinned_mesh_flags.copy()
@@ -8181,6 +8836,12 @@ struct FlintAaaVulkanRenderer(Movable):
             var sh_spv = saved_shaders[sh_i][1].copy()
             var rec_pipe = fresh.vk.create_aaa_compute_pipeline(fresh.pipe_layout, sh_spv)
             fresh.surface_shaders.append(AaaSurfaceShaderEntry(sh_name, rec_pipe, sh_spv^))
+            fresh.surface_shader_params.append(
+                saved_shader_params[sh_i].copy() if sh_i < len(saved_shader_params) else ShaderParamBlock()
+            )
+            fresh.surface_shader_params_live.append(
+                saved_shader_params_live[sh_i] if sh_i < len(saved_shader_params_live) else False
+            )
             if sh_name.byte_length() > 0:
                 fresh.surface_shader_name_to_id[sh_name] = sh_i
 
@@ -8770,6 +9431,50 @@ struct FlintAaaVulkanRenderer(Movable):
         if self.pipe_npr_post_fx != 0:
             self.vk.destroy_pipeline(self.pipe_npr_post_fx)
             self.pipe_npr_post_fx = 0
+        if self.pipe_lut3d_grade != 0:
+            self.vk.destroy_pipeline(self.pipe_lut3d_grade)
+            self.pipe_lut3d_grade = 0
+        if self.pipe_stylized_kuwahara != 0:
+            self.vk.destroy_pipeline(self.pipe_stylized_kuwahara)
+            self.pipe_stylized_kuwahara = 0
+        if self.pipe_stylized_crease_ink != 0:
+            self.vk.destroy_pipeline(self.pipe_stylized_crease_ink)
+            self.pipe_stylized_crease_ink = 0
+        if self.pipe_stylized_hatch_halftone != 0:
+            self.vk.destroy_pipeline(self.pipe_stylized_hatch_halftone)
+            self.pipe_stylized_hatch_halftone = 0
+        if self.pipe_foliage_cull != 0:
+            self.vk.destroy_pipeline(self.pipe_foliage_cull)
+            self.pipe_foliage_cull = 0
+        if self.pipe_foliage_fwd_gfx != 0:
+            self.vk.destroy_pipeline(self.pipe_foliage_fwd_gfx)
+            self.pipe_foliage_fwd_gfx = 0
+        if self.foliage_desc_pool != 0 or self.foliage_dsl != 0 or self.foliage_pipe_layout != 0:
+            self.vk.destroy_aaa_descriptors(self.foliage_desc_pool, self.foliage_dsl, self.foliage_pipe_layout)
+            self.foliage_desc_pool = 0
+            self.foliage_dsl = 0
+            self.foliage_pipe_layout = 0
+            self.foliage_desc_sets.clear()
+        if self.buf_foliage_blades.size > 0:
+            self.vk.destroy_buffer(self.buf_foliage_blades)
+            self.buf_foliage_blades = GpuBuffer()
+        if self.buf_foliage_indirect.size > 0:
+            self.vk.destroy_buffer(self.buf_foliage_indirect)
+            self.buf_foliage_indirect = GpuBuffer()
+        if self.buf_foliage_visible.size > 0:
+            self.vk.destroy_buffer(self.buf_foliage_visible)
+            self.buf_foliage_visible = GpuBuffer()
+        if self.buf_foliage_tramples.size > 0:
+            self.vk.destroy_buffer(self.buf_foliage_tramples)
+            self.buf_foliage_tramples = GpuBuffer()
+        if self.buf_foliage_idx_lod0.size > 0:
+            self.vk.destroy_buffer(self.buf_foliage_idx_lod0)
+            self.buf_foliage_idx_lod0 = GpuBuffer()
+        if self.buf_foliage_idx_lod1.size > 0:
+            self.vk.destroy_buffer(self.buf_foliage_idx_lod1)
+            self.buf_foliage_idx_lod1 = GpuBuffer()
+        self.foliage_blade_count = 0
+        self.foliage_blade_cap = 0
         if self.pipe_ui_overlay != 0:
             self.vk.destroy_pipeline(self.pipe_ui_overlay)
             self.pipe_ui_overlay = 0

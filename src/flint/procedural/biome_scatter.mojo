@@ -290,50 +290,63 @@ struct _SurfaceSample(Copyable, ImplicitlyCopyable, Movable):
 struct _SpatialObstacleHash(Movable):
     var cell_size: Float64
     var inv_cell: Float64
+    var max_inserted_radius: Float32
     var positions: List[Vec3]
     var radii: List[Float32]
+    var owner_tags: List[Int]
     var grid: Dict[UInt64, List[Int]]
 
     def __init__(out self, cell_size: Float32):
         self.cell_size = max(0.25, Float64(cell_size))
         self.inv_cell = 1.0 / self.cell_size
+        self.max_inserted_radius = Float32(0.0)
         self.positions = List[Vec3]()
         self.radii = List[Float32]()
+        self.owner_tags = List[Int]()
         self.grid = Dict[UInt64, List[Int]]()
 
     def _coord(self, v: Float32) -> Int:
         var f = Float64(v) * self.inv_cell
         return Int(floor(max(-4.0e18, min(4.0e18, f)))) if isfinite(f) else 0
 
-    def is_blocked(self, p: Vec3, query_radius: Float32) -> Bool:
+    def is_blocked(self, p: Vec3, query_radius: Float32, ignore_tag: Int = -1) -> Bool:
         if len(self.positions) == 0:
             return False
         var ix = self._coord(p.x)
         var iy = self._coord(p.y)
         var iz = self._coord(p.z)
-        var span = max(1, Int(floor(Float64(query_radius) * self.inv_cell)) + 1)
-        var clamped_span = min(span, 3)
+        var reach = max(Float32(0.0), query_radius) + self.max_inserted_radius
+        var span = max(1, Int(floor(Float64(reach) * self.inv_cell)) + 1)
+        var clamped_span = min(span, 12)
         for dz in range(-clamped_span, clamped_span + 1):
-            for dy in range(-1, 2):
+            for dy in range(-clamped_span, clamped_span + 1):
                 for dx in range(-clamped_span, clamped_span + 1):
                     var k = _cell_key_3d(ix + dx, iy + dy, iz + dz)
-                    var opt = self.grid.get(k)
-                    if opt:
-                        var bucket = opt.value().copy()
-                        for bi in range(len(bucket)):
-                            var idx = bucket[bi]
-                            var min_d = Float64(query_radius + self.radii[idx])
-                            var ddx = Float64(p.x) - Float64(self.positions[idx].x)
-                            var ddy = Float64(p.y) - Float64(self.positions[idx].y)
-                            var ddz = Float64(p.z) - Float64(self.positions[idx].z)
-                            if ddx * ddx + ddy * ddy + ddz * ddz < min_d * min_d:
-                                return True
+                    if k in self.grid:
+                        try:
+                            ref bucket = self.grid[k]
+                            for bi in range(len(bucket)):
+                                var idx = bucket[bi]
+                                if ignore_tag >= 0 and self.owner_tags[idx] == ignore_tag:
+                                    continue
+                                var min_d = Float64(query_radius + self.radii[idx])
+                                var ddx = Float64(p.x) - Float64(self.positions[idx].x)
+                                var ddy = Float64(p.y) - Float64(self.positions[idx].y)
+                                var ddz = Float64(p.z) - Float64(self.positions[idx].z)
+                                if ddx * ddx + ddy * ddy + ddz * ddz < min_d * min_d:
+                                    return True
+                        except:
+                            pass
         return False
 
-    def insert(mut self, p: Vec3, radius: Float32):
+    def insert(mut self, p: Vec3, radius: Float32, owner_tag: Int = -1):
         var idx = len(self.positions)
+        var r = max(Float32(0.0), radius)
+        if r > self.max_inserted_radius:
+            self.max_inserted_radius = r
         self.positions.append(p)
-        self.radii.append(max(Float32(0.0), radius))
+        self.radii.append(r)
+        self.owner_tags.append(owner_tag)
         var k = _cell_key_3d(self._coord(p.x), self._coord(p.y), self._coord(p.z))
         if k in self.grid:
             try:
@@ -738,7 +751,11 @@ struct BiomeScatterGraph(Copyable, Movable):
                         if rule.exclusion_radius > Float32(0.0):
                             if own_hash.is_blocked(sample.pos, rule.exclusion_radius * Float32(0.5)):
                                 continue
-                        if global_obstacles.is_blocked(sample.pos, rule.exclusion_radius * Float32(0.5)):
+                        # Exclude this child's own parent trunk from global_obstacles so the tighter
+                        # parent trunk clearance check above is not silently overridden.
+                        if global_obstacles.is_blocked(
+                            sample.pos, rule.exclusion_radius * Float32(0.5), ignore_tag=parent_global_idx
+                        ):
                             continue
 
                         var inst = _make_biome_instance(
@@ -748,9 +765,9 @@ struct BiomeScatterGraph(Copyable, Movable):
                         result.instances.append(inst^)
                         layer_instance_indices[li].append(out_idx)
                         if rule.exclusion_radius > Float32(0.0):
-                            own_hash.insert(sample.pos, rule.exclusion_radius * Float32(0.5))
+                            own_hash.insert(sample.pos, rule.exclusion_radius * Float32(0.5), owner_tag=out_idx)
                         if rule.blocks_other_layers and rule.exclusion_radius > Float32(0.0):
-                            global_obstacles.insert(sample.pos, rule.exclusion_radius * Float32(0.5))
+                            global_obstacles.insert(sample.pos, rule.exclusion_radius * Float32(0.5), owner_tag=out_idx)
                         placed_for_parent += 1
                         placed_in_layer += 1
             else:
@@ -774,9 +791,9 @@ struct BiomeScatterGraph(Copyable, Movable):
                     result.instances.append(inst^)
                     layer_instance_indices[li].append(out_idx)
                     if rule.exclusion_radius > Float32(0.0):
-                        own_hash.insert(sample.pos, rule.exclusion_radius * Float32(0.5))
+                        own_hash.insert(sample.pos, rule.exclusion_radius * Float32(0.5), owner_tag=out_idx)
                     if rule.blocks_other_layers and rule.exclusion_radius > Float32(0.0):
-                        global_obstacles.insert(sample.pos, rule.exclusion_radius * Float32(0.5))
+                        global_obstacles.insert(sample.pos, rule.exclusion_radius * Float32(0.5), owner_tag=out_idx)
                     placed_in_layer += 1
 
             result.layer_counts[li] = placed_in_layer

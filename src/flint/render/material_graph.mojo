@@ -25,6 +25,7 @@ from flint.render.aaa_bsdf import (
     AAA_MATERIAL_WORDS,
     AAA_MAT_DET_NONE,
     AAA_MAT_INTERIOR_PARALLAX,
+    AAA_MAT_MAX_TEX_ID,
     AAA_MAT_SSS_BIT,
     AaaMaterial,
 )
@@ -250,11 +251,7 @@ struct MaterialAsset(Copyable, Movable):
 
     @always_inline
     def set_detail_normal_slot(mut self, slot: Int):
-        self.detail_normal_slot = (
-            UInt16(slot)
-            if (slot >= 0 and slot < Int(AAA_MAT_DET_NONE))
-            else BINDLESS_SLOT_NONE
-        )
+        self.detail_normal_slot = UInt16(min(Int(BINDLESS_SLOT_MAX), slot)) if slot >= 0 else BINDLESS_SLOT_NONE
 
     def append_words(self, mut out: List[UInt32]):
         """Appends exact `24 x UInt32` (`96` bytes = `AAA_MATERIAL_WORDS`) unified GPU SSBO material representation."""
@@ -489,22 +486,22 @@ struct MaterialAsset(Copyable, Movable):
         out.subsurface_amount = max(Float32(0.0), min(Float32(1.0), self.subsurface_amount)) if isfinite(self.subsurface_amount) else Float32(0.0)
         out.albedo_tex = (
             Int(self.albedo_slot)
-            if (self.albedo_slot != BINDLESS_SLOT_NONE and Int(self.albedo_slot) < 255)
+            if (self.albedo_slot != BINDLESS_SLOT_NONE and Int(self.albedo_slot) < AAA_MAT_MAX_TEX_ID)
             else -1
         )
         out.normal_tex = (
             Int(self.normal_slot)
-            if (self.normal_slot != BINDLESS_SLOT_NONE and Int(self.normal_slot) < 255)
+            if (self.normal_slot != BINDLESS_SLOT_NONE and Int(self.normal_slot) < AAA_MAT_MAX_TEX_ID)
             else -1
         )
         out.orm_tex = (
             Int(self.orm_slot)
-            if (self.orm_slot != BINDLESS_SLOT_NONE and Int(self.orm_slot) < 255)
+            if (self.orm_slot != BINDLESS_SLOT_NONE and Int(self.orm_slot) < AAA_MAT_MAX_TEX_ID)
             else -1
         )
         out.detail_normal_tex = (
             Int(self.detail_normal_slot)
-            if (self.detail_normal_slot != BINDLESS_SLOT_NONE and Int(self.detail_normal_slot) < Int(AAA_MAT_DET_NONE))
+            if (self.detail_normal_slot != BINDLESS_SLOT_NONE and Int(self.detail_normal_slot) < AAA_MAT_MAX_TEX_ID)
             else -1
         )
         out.interior_parallax_enabled = (self.flags & MAT_FLAG_INTERIOR_PARALLAX) != 0

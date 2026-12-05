@@ -49,7 +49,7 @@ from flint.physics.events import PhysicsEvent
 from flint.physics.filter import CAT_ALL, CAT_DEBRIS, CAT_PROP_PIECE, CAT_SENSOR, CollisionFilter
 from flint.physics.joints import JOINT_WELD, JOINT_WORLD, JointDef
 from flint.physics.narrowphase import ConvexHull
-from flint.physics.shapes_v5 import SixDofMotorJoint
+from flint.physics.shapes_v5 import CompoundShape, HeightfieldCollider, SixDofMotorJoint
 from flint.physics.vehicle import VehicleChassis
 from flint.physics.world import (
     BODY_MOTION_DYNAMIC,
@@ -57,7 +57,9 @@ from flint.physics.world import (
     BODY_MOTION_STATIC,
     BODY_SHAPE_BOX,
     BODY_SHAPE_CAPSULE,
+    BODY_SHAPE_COMPOUND,
     BODY_SHAPE_CONVEX_HULL,
+    BODY_SHAPE_HEIGHTFIELD,
     BODY_SHAPE_SPHERE,
     PhysicsWorld,
     TRIGGER_ENTER,
@@ -69,7 +71,7 @@ from flint.physics.world import (
     TriggerVolume,
     compute_shape_inertia,
 )
-from flint.physics.xpbd import ParticleMesh, RigidAttachment
+from flint.physics.xpbd import ParticleChain, ParticleMesh, RigidAttachment
 from flint.scene.scene import ComponentRegistry
 from flint.scene.transform_hierarchy import (
     GlobalTransform,
@@ -310,6 +312,15 @@ struct _TrackedClothSync(Copyable, ImplicitlyCopyable, Movable):
         self.cloth_slot = cloth_slot
 
 
+struct _TrackedRopeSync(Copyable, ImplicitlyCopyable, Movable):
+    var entity_bits: UInt64
+    var chain_slot: Int
+
+    def __init__(out self, entity_bits: UInt64 = 0, chain_slot: Int = -1):
+        self.entity_bits = entity_bits
+        self.chain_slot = chain_slot
+
+
 struct _TrackedTriggerSync(Copyable, ImplicitlyCopyable, Movable):
     var entity_bits: UInt64
     var trigger_id: Int
@@ -370,6 +381,7 @@ struct PhysicsSyncStateResource(Resource, Movable):
     var tracked_vehicles: List[_TrackedVehicleSync]
     var tracked_aeros: List[_TrackedAeroSync]
     var tracked_cloths: List[_TrackedClothSync]
+    var tracked_ropes: List[_TrackedRopeSync]
     var tracked_triggers: List[_TrackedTriggerSync]
     var tracked_joints: List[_TrackedJointSync]
     var tracked_kccs: List[_TrackedKccSync]
@@ -382,6 +394,7 @@ struct PhysicsSyncStateResource(Resource, Movable):
         self.tracked_vehicles = List[_TrackedVehicleSync]()
         self.tracked_aeros = List[_TrackedAeroSync]()
         self.tracked_cloths = List[_TrackedClothSync]()
+        self.tracked_ropes = List[_TrackedRopeSync]()
         self.tracked_triggers = List[_TrackedTriggerSync]()
         self.tracked_joints = List[_TrackedJointSync]()
         self.tracked_kccs = List[_TrackedKccSync]()
@@ -508,6 +521,14 @@ struct PhysicsSyncStateResource(Resource, Movable):
                 self.tracked_cloths[i].cloth_slot = cloth_slot
                 return
         self.tracked_cloths.append(_TrackedClothSync(bits, cloth_slot))
+
+    def record_rope(mut self, entity: Entity, chain_slot: Int):
+        var bits = entity.to_bits()
+        for i in range(len(self.tracked_ropes)):
+            if self.tracked_ropes[i].entity_bits == bits:
+                self.tracked_ropes[i].chain_slot = chain_slot
+                return
+        self.tracked_ropes.append(_TrackedRopeSync(bits, chain_slot))
 
     def record_trigger(mut self, entity: Entity, trigger_id: Int):
         var bits = entity.to_bits()
@@ -763,12 +784,12 @@ struct RigidBodyComponent(SerializableComponent, ImplicitlyCopyable):
 
 
 struct ColliderComponent(SerializableComponent):
-    """Collider shape schema (`Sphere`, `Capsule`, `Box`, `ConvexHull`) or `TriggerVolume`."""
+    """Collider shape schema (`Sphere`, `Capsule`, `Box`, `ConvexHull`, `Compound`, `Heightfield`) or `TriggerVolume`."""
     comptime COMPONENT_ID: UInt64 = comp_hash64("flint.physics.ColliderComponent")
     comptime STORAGE_MODE: Int = STORAGE_TABLE
     comptime SCHEMA_NAME: StaticString = "ColliderComponent"
     comptime SCHEMA_FOURCC: UInt32 = fourcc("PCOL")
-    comptime SCHEMA_VERSION: Int = 1
+    comptime SCHEMA_VERSION: Int = 2
 
     var shape: Int
     var radius: Float32
@@ -780,6 +801,8 @@ struct ColliderComponent(SerializableComponent):
     var filter: CollisionFilter
     var points: List[Vec3]
     var trigger_id: Int
+    var compound_shape: CompoundShape
+    var heightfield_collider: HeightfieldCollider
 
     def __init__(
         out self,
@@ -803,6 +826,8 @@ struct ColliderComponent(SerializableComponent):
         self.filter = filter
         self.points = List[Vec3]()
         self.trigger_id = trigger_id
+        self.compound_shape = CompoundShape()
+        self.heightfield_collider = HeightfieldCollider()
 
     @staticmethod
     def sphere(radius: Float32 = 0.5, is_trigger: Bool = False) -> Self:
@@ -838,6 +863,37 @@ struct ColliderComponent(SerializableComponent):
         c.points = points.copy()
         return c^
 
+    @staticmethod
+    def compound(cs: CompoundShape) -> Self:
+        var aabb0 = cs.tight_aabb(Vec3(), Quat())
+        var he = (aabb0[1] - aabb0[0]) * Float32(0.5)
+        var safe_he = Vec3(
+            max(Float32(0.02), he.x),
+            max(Float32(0.02), he.y),
+            max(Float32(0.02), he.z),
+        )
+        var c = Self(
+            shape=BODY_SHAPE_COMPOUND,
+            radius=safe_he.length(),
+            half_extents=safe_he,
+        )
+        c.compound_shape = cs.copy()
+        return c^
+
+    @staticmethod
+    def heightfield(hf: HeightfieldCollider) -> Self:
+        var wx = Float32(max(1, hf.nx - 1)) * hf.cell_size * Float32(0.5)
+        var wz = Float32(max(1, hf.nz - 1)) * hf.cell_size * Float32(0.5)
+        var wy = max(Float32(0.5), (hf.max_y - hf.min_y) * Float32(0.5))
+        var he = Vec3(max(Float32(0.5), wx), wy, max(Float32(0.5), wz))
+        var c = Self(
+            shape=BODY_SHAPE_HEIGHTFIELD,
+            radius=he.length(),
+            half_extents=he,
+        )
+        c.heightfield_collider = hf.copy()
+        return c^
+
     def write_bin(self, mut out: BlobWriter):
         out.integer(self.shape)
         out.f32(self.radius)
@@ -851,10 +907,28 @@ struct ColliderComponent(SerializableComponent):
         for i in range(len(self.points)):
             out.vec3(self.points[i])
         out.integer(self.trigger_id)
+        # Version 2 extension: optional compound & heightfield payloads
+        var has_comp = (self.shape == BODY_SHAPE_COMPOUND) and (len(self.compound_shape.children) > 0)
+        out.boolean(has_comp)
+        if has_comp:
+            self.compound_shape.serialize(out)
+        var has_hf = (self.shape == BODY_SHAPE_HEIGHTFIELD) and (self.heightfield_collider.nx >= 2 and self.heightfield_collider.nz >= 2)
+        out.boolean(has_hf)
+        if has_hf:
+            ref hf = self.heightfield_collider
+            out.integer(hf.nx)
+            out.integer(hf.nz)
+            out.vec3(hf.origin)
+            out.f32(hf.cell_size)
+            out.f32(hf.min_y)
+            out.f32(hf.y_scale)
+            out.integer(Int(hf.material_id))
+            out.integer(len(hf.heights_u16))
+            for i in range(len(hf.heights_u16)):
+                out.integer(Int(hf.heights_u16[i]))
 
     @staticmethod
     def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
-        _ = version
         var sh = reader.integer()
         var rad = reader.f32()
         var hh = reader.f32()
@@ -874,6 +948,32 @@ struct ColliderComponent(SerializableComponent):
             raise Error("ColliderComponent: truncated blob")
         var out = Self(sh, rad, hh, he, off, rot, trig, filt, -1)
         out.points = pts^
+        if version >= 2 and reader.offset < reader.limit():
+            var has_comp = reader.boolean()
+            if has_comp:
+                out.compound_shape = CompoundShape.deserialize(reader)
+            var has_hf = reader.boolean()
+            if has_hf:
+                var nx = reader.integer()
+                var nz = reader.integer()
+                var orig = reader.vec3()
+                var cs = reader.f32()
+                var min_y = reader.f32()
+                var y_sc = reader.f32()
+                var mat_id = UInt16(reader.integer() & 0xFFFF)
+                var nh = reader.integer()
+                if reader.failed or nh < 0 or nh > 1 << 24 or nh > max(0, reader.limit() - reader.offset) // 2:
+                    raise Error("ColliderComponent: invalid heightfield sample count")
+                var hf_floats = List[Float32](capacity=nh)
+                for _ in range(nh):
+                    var q = reader.integer()
+                    hf_floats.append(min_y + Float32(q & 0xFFFF) * y_sc)
+                if not reader.failed and nx >= 2 and nz >= 2 and nh >= nx * nz:
+                    out.heightfield_collider = HeightfieldCollider.build(
+                        hf_floats, nx, nz, orig, cs, mat_id
+                    )
+            if reader.failed:
+                raise Error("ColliderComponent: truncated v2 blob")
         return out^
 
     def write_json(self) -> String:
@@ -1381,7 +1481,7 @@ struct ClothMeshComponent(SerializableComponent):
     comptime STORAGE_MODE: Int = STORAGE_TABLE
     comptime SCHEMA_NAME: StaticString = "ClothMeshComponent"
     comptime SCHEMA_FOURCC: UInt32 = fourcc("PCLT")
-    comptime SCHEMA_VERSION: Int = 1
+    comptime SCHEMA_VERSION: Int = 2
 
     var mesh: ParticleMesh
     var attachments: List[RigidAttachment]
@@ -1390,6 +1490,8 @@ struct ClothMeshComponent(SerializableComponent):
     var filter: CollisionFilter
     var wind: Vec3
     var cloth_slot: Int
+    var grid_cols: Int
+    var grid_rows: Int
 
     def __init__(
         out self,
@@ -1400,6 +1502,8 @@ struct ClothMeshComponent(SerializableComponent):
         filter: CollisionFilter = CollisionFilter(),
         wind: Vec3 = Vec3(),
         cloth_slot: Int = -1,
+        grid_cols: Int = 0,
+        grid_rows: Int = 0,
     ):
         self.mesh = mesh^
         self.attachments = attachments^
@@ -1408,6 +1512,8 @@ struct ClothMeshComponent(SerializableComponent):
         self.filter = filter
         self.wind = wind
         self.cloth_slot = cloth_slot
+        self.grid_cols = max(0, grid_cols)
+        self.grid_rows = max(0, grid_rows)
 
     def __init__(out self):
         self.mesh = ParticleMesh()
@@ -1417,6 +1523,52 @@ struct ClothMeshComponent(SerializableComponent):
         self.filter = CollisionFilter()
         self.wind = Vec3()
         self.cloth_slot = -1
+        self.grid_cols = 0
+        self.grid_rows = 0
+
+    @staticmethod
+    def banner(
+        origin: Vec3,
+        width: Float32 = 1.4,
+        height: Float32 = 2.0,
+        cols: Int = 8,
+        rows: Int = 10,
+        mass_per_node: Float32 = 0.08,
+        compliance: Float32 = 0.0005,
+        pin_top_row: Bool = True,
+        wind: Vec3 = Vec3(0.0, 0.0, 0.0),
+    ) -> Self:
+        """Builds a regular grid XPBD cloth banner hanging down `-Y` from `origin` along `+X`."""
+        var nc = max(2, cols)
+        var nr = max(2, rows)
+        var pm = ParticleMesh()
+        pm.damping = Float32(0.45)
+        pm.wind_drag = Float32(1.85)
+        pm.gravity_scale = Float32(1.0)
+        var dx = width / Float32(nc - 1)
+        var dy = height / Float32(nr - 1)
+        for r in range(nr):
+            for c in range(nc):
+                var px = origin.x + (Float32(c) - Float32(nc - 1) * Float32(0.5)) * dx
+                var py = origin.y - Float32(r) * dy
+                var pz = origin.z
+                var m = Float32(0.0) if (pin_top_row and r == 0) else mass_per_node
+                _ = pm.add_particle(Vec3(px, py, pz), m, Float32(0.03))
+        for r in range(nr):
+            for c in range(nc):
+                var idx = r * nc + c
+                if c + 1 < nc:
+                    pm.add_link(idx, idx + 1, compliance)
+                if r + 1 < nr:
+                    pm.add_link(idx, idx + nc, compliance)
+                if c + 1 < nc and r + 1 < nr:
+                    pm.add_link(idx, idx + nc + 1, compliance * Float32(2.0))
+                    pm.add_link(idx + 1, idx + nc, compliance * Float32(2.0))
+                if c + 2 < nc:
+                    pm.add_link(idx, idx + 2, compliance * Float32(4.0))
+                if r + 2 < nr:
+                    pm.add_link(idx, idx + 2 * nc, compliance * Float32(4.0))
+        return Self(pm^, wind=wind, grid_cols=nc, grid_rows=nr)
 
     def write_bin(self, mut out: BlobWriter):
         self.mesh.serialize(out)
@@ -1428,10 +1580,11 @@ struct ClothMeshComponent(SerializableComponent):
         _write_filter(out, self.filter)
         out.vec3(self.wind)
         out.integer(self.cloth_slot)
+        out.integer(self.grid_cols)
+        out.integer(self.grid_rows)
 
     @staticmethod
     def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
-        _ = version
         var m = ParticleMesh()
         m.deserialize(reader)
         var na = reader.integer()
@@ -1447,9 +1600,14 @@ struct ClothMeshComponent(SerializableComponent):
         var filt = _read_filter(reader)
         var w = reader.vec3()
         _ = reader.integer()
+        var gc = 0
+        var gr = 0
+        if version >= 2:
+            gc = reader.integer()
+            gr = reader.integer()
         if reader.failed:
             raise Error("ClothMeshComponent: truncated blob")
-        return Self(m^, atts^, sub, iters, filt, w, -1)
+        return Self(m^, atts^, sub, iters, filt, w, -1, gc, gr)
 
     def write_json(self) -> String:
         return (
@@ -1457,6 +1615,8 @@ struct ClothMeshComponent(SerializableComponent):
             + ", \"iterations\": " + String(self.iterations)
             + ", \"wind\": " + _vec3_json(self.wind)
             + ", \"particles\": " + String(self.mesh.count())
+            + ", \"grid_cols\": " + String(self.grid_cols)
+            + ", \"grid_rows\": " + String(self.grid_rows)
             + "}"
         )
 
@@ -1466,6 +1626,133 @@ struct ClothMeshComponent(SerializableComponent):
         out.substeps = doc.integer(doc.object_get(node, "substeps"), 4)
         out.iterations = doc.integer(doc.object_get(node, "iterations"), 2)
         out.wind = _read_vec3_json(doc, doc.object_get(node, "wind"), Vec3())
+        out.grid_cols = doc.integer(doc.object_get(node, "grid_cols"), 0)
+        out.grid_rows = doc.integer(doc.object_get(node, "grid_rows"), 0)
+        return out^
+
+
+struct RopeChainComponent(SerializableComponent):
+    """XPBD `ParticleChain` + `RigidAttachment` rope/cable component coupled into `PhysicsWorld`."""
+    comptime COMPONENT_ID: UInt64 = comp_hash64("flint.physics.RopeChainComponent")
+    comptime STORAGE_MODE: Int = STORAGE_TABLE
+    comptime SCHEMA_NAME: StaticString = "RopeChainComponent"
+    comptime SCHEMA_FOURCC: UInt32 = fourcc("PRPE")
+    comptime SCHEMA_VERSION: Int = 1
+
+    var chain: ParticleChain
+    var attachments: List[RigidAttachment]
+    var substeps: Int
+    var iterations: Int
+    var filter: CollisionFilter
+    var wind: Vec3
+    var visual_radius: Float32
+    var chain_slot: Int
+
+    def __init__(
+        out self,
+        var chain: ParticleChain,
+        var attachments: List[RigidAttachment] = List[RigidAttachment](),
+        substeps: Int = 4,
+        iterations: Int = 2,
+        filter: CollisionFilter = CollisionFilter(),
+        wind: Vec3 = Vec3(),
+        visual_radius: Float32 = 0.04,
+        chain_slot: Int = -1,
+    ):
+        self.chain = chain^
+        self.attachments = attachments^
+        self.substeps = substeps
+        self.iterations = iterations
+        self.filter = filter
+        self.wind = wind
+        self.visual_radius = max(Float32(0.005), visual_radius)
+        self.chain_slot = chain_slot
+
+    def __init__(out self):
+        self.chain = ParticleChain()
+        self.attachments = List[RigidAttachment]()
+        self.substeps = 4
+        self.iterations = 2
+        self.filter = CollisionFilter()
+        self.wind = Vec3()
+        self.visual_radius = Float32(0.04)
+        self.chain_slot = -1
+
+    @staticmethod
+    def between(
+        start: Vec3,
+        end: Vec3,
+        segments: Int = 10,
+        radius: Float32 = 0.04,
+        mass_per_node: Float32 = 0.15,
+        pin_start: Bool = True,
+        pin_end: Bool = False,
+        compliance: Float32 = 0.0,
+        wind: Vec3 = Vec3(),
+    ) -> Self:
+        var n_nodes = max(2, segments) + 1
+        var chain = ParticleChain.line(start, end, n_nodes, mass_per_node)
+        chain.compliance = compliance
+        chain.damping = Float32(0.35)
+        chain.wind_drag = Float32(1.2)
+        if pin_start:
+            chain.pin(0, start)
+        if pin_end:
+            chain.pin(n_nodes - 1, end)
+        return Self(chain^, wind=wind, visual_radius=radius)
+
+    def write_bin(self, mut out: BlobWriter):
+        self.chain.serialize(out)
+        out.integer(len(self.attachments))
+        for i in range(len(self.attachments)):
+            self.attachments[i].serialize(out)
+        out.integer(self.substeps)
+        out.integer(self.iterations)
+        _write_filter(out, self.filter)
+        out.vec3(self.wind)
+        out.f32(self.visual_radius)
+        out.integer(self.chain_slot)
+
+    @staticmethod
+    def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
+        _ = version
+        var ch = ParticleChain()
+        ch.deserialize(reader)
+        var na = reader.integer()
+        if reader.failed or na < 0 or na > 1 << 16 or na > max(0, reader.limit() - reader.offset) // 52:
+            raise Error("RopeChainComponent: invalid attachment count")
+        var atts = List[RigidAttachment](capacity=na)
+        for _ in range(na):
+            var a = RigidAttachment(0, -1, Vec3())
+            a.deserialize(reader)
+            atts.append(a)
+        var sub = reader.integer()
+        var iters = reader.integer()
+        var filt = _read_filter(reader)
+        var w = reader.vec3()
+        var vr = reader.f32()
+        _ = reader.integer()
+        if reader.failed:
+            raise Error("RopeChainComponent: truncated blob")
+        return Self(ch^, atts^, sub, iters, filt, w, vr, -1)
+
+    def write_json(self) -> String:
+        return (
+            "{\"substeps\": " + String(self.substeps)
+            + ", \"iterations\": " + String(self.iterations)
+            + ", \"wind\": " + _vec3_json(self.wind)
+            + ", \"visual_radius\": " + _f32_s(self.visual_radius)
+            + ", \"particles\": " + String(self.chain.count())
+            + "}"
+        )
+
+    @staticmethod
+    def read_json(doc: JsonDocument, node: Int) raises -> Self:
+        var out = Self()
+        out.substeps = doc.integer(doc.object_get(node, "substeps"), 4)
+        out.iterations = doc.integer(doc.object_get(node, "iterations"), 2)
+        out.wind = _read_vec3_json(doc, doc.object_get(node, "wind"), Vec3())
+        out.visual_radius = Float32(doc.number(doc.object_get(node, "visual_radius"), 0.04))
         return out^
 
 
@@ -1474,7 +1761,7 @@ struct ClothMeshComponent(SerializableComponent):
 # ---------------------------------------------------------------------------
 
 def register_physics_components(mut world: World):
-    """Idempotently registers all 7 physics components + binary hooks for non-trivial/handle-bearing structs."""
+    """Idempotently registers all 8 physics components + binary hooks for non-trivial/handle-bearing structs."""
     _register_phys_bin_hooks[RigidBodyComponent](world)
     _register_non_trivial_phys[ColliderComponent](world)
     _register_phys_bin_hooks[JointComponent](world)
@@ -1482,10 +1769,11 @@ def register_physics_components(mut world: World):
     _register_non_trivial_phys[VehicleComponent](world)
     _register_phys_bin_hooks[Aero6DofComponent](world)
     _register_non_trivial_phys[ClothMeshComponent](world)
+    _register_non_trivial_phys[RopeChainComponent](world)
 
 
 def register_physics_codecs(mut reg: ComponentRegistry):
-    """Registers all 7 physics `SerializableComponent` codecs on `ComponentRegistry`."""
+    """Registers all 8 physics `SerializableComponent` codecs on `ComponentRegistry`."""
     reg.register[RigidBodyComponent]()
     reg.register[ColliderComponent]()
     reg.register[JointComponent]()
@@ -1493,6 +1781,7 @@ def register_physics_codecs(mut reg: ComponentRegistry):
     reg.register[VehicleComponent]()
     reg.register[Aero6DofComponent]()
     reg.register[ClothMeshComponent]()
+    reg.register[RopeChainComponent]()
 
 
 # ---------------------------------------------------------------------------
@@ -1610,6 +1899,36 @@ def _sync_body_collider(
                 else:
                     b.local_inertia = compute_shape_inertia(BODY_SHAPE_BOX, eff_mass, 0.0, 0.0, he)
                 b.wind_area_over_mass = (Float32(4.0) * he.x * he.y) / eff_mass
+        elif col.shape == BODY_SHAPE_COMPOUND and len(col.compound_shape.children) > 0:
+            var c_idx = len(physics.compounds)
+            physics.compounds.append(col.compound_shape.copy())
+            var aabb0 = col.compound_shape.tight_aabb(Vec3(), Quat())
+            var he = (aabb0[1] - aabb0[0]) * Float32(0.5)
+            var safe_he = Vec3(
+                max(Float32(0.02), he.x),
+                max(Float32(0.02), he.y),
+                max(Float32(0.02), he.z),
+            )
+            ref b = physics.bodies[slot]
+            b.shape = BODY_SHAPE_COMPOUND
+            b.shape_index = c_idx
+            b.half_extents = safe_he
+            b.radius = safe_he.length()
+            if is_dyn:
+                b.local_inertia = compute_shape_inertia(BODY_SHAPE_BOX, eff_mass, 0.0, 0.0, safe_he)
+                b.wind_area_over_mass = (Float32(4.0) * safe_he.x * safe_he.y) / eff_mass
+        elif col.shape == BODY_SHAPE_HEIGHTFIELD and col.heightfield_collider.nx >= 2 and col.heightfield_collider.nz >= 2:
+            var hf_idx = len(physics.heightfields)
+            physics.heightfields.append(col.heightfield_collider.copy())
+            ref b = physics.bodies[slot]
+            b.shape = BODY_SHAPE_HEIGHTFIELD
+            b.shape_index = hf_idx
+            b.is_static = True
+            b.motion_mode = BODY_MOTION_STATIC
+            b.mass = Float32(0.0)
+            b.inv_mass = Float32(0.0)
+            b.local_inertia = Vec3()
+            b.awake = False
         else:
             ref b = physics.bodies[slot]
             b.shape = BODY_SHAPE_BOX
@@ -1727,6 +2046,10 @@ def _materialize_rigid_body(
         elif col.shape == BODY_SHAPE_CONVEX_HULL and len(col.points) >= 4:
             var hull = ConvexHull.build_quickhull(col.points)
             slot = physics.add_convex_hull(w_pos, hull, eff_mass, w_rot, rb.friction, rb.restitution, eff_filter)
+        elif col.shape == BODY_SHAPE_COMPOUND and len(col.compound_shape.children) > 0:
+            slot = physics.add_compound(w_pos, col.compound_shape, eff_mass, w_rot, rb.friction, rb.restitution, eff_filter)
+        elif col.shape == BODY_SHAPE_HEIGHTFIELD and col.heightfield_collider.nx >= 2 and col.heightfield_collider.nz >= 2:
+            slot = physics.add_heightfield(col.heightfield_collider, w_pos, w_rot, rb.friction, rb.restitution, eff_filter)
         else:
             slot = physics.add_box(w_pos, col.half_extents, eff_mass, w_rot, rb.friction, rb.restitution, eff_filter)
     else:
@@ -1890,6 +2213,23 @@ def _sys_physics_pre_update(
         else:
             keep_cloths.append(tc)
     sync.tracked_cloths = keep_cloths^
+
+    var keep_ropes = List[_TrackedRopeSync]()
+    for i in range(len(sync.tracked_ropes)):
+        var tr = sync.tracked_ropes[i]
+        var e = Entity.from_bits(tr.entity_bits)
+        var rc_opt = world.get_ptr[RopeChainComponent](e)
+        var alive_r = (
+            world.is_alive(e)
+            and Bool(rc_opt)
+            and rc_opt.value()[unsafe_offset=0].chain_slot == tr.chain_slot
+        )
+        if not alive_r:
+            if tr.chain_slot >= 0 and tr.chain_slot < len(physics.xpbd_chains):
+                physics.xpbd_chains[tr.chain_slot].active = False
+        else:
+            keep_ropes.append(tr)
+    sync.tracked_ropes = keep_ropes^
 
     var keep_kccs = List[_TrackedKccSync]()
     for i in range(len(sync.tracked_kccs)):
@@ -2239,7 +2579,7 @@ def _sys_physics_pre_update(
             if ac.aero_slot >= 0:
                 sync.record_aero(e, ac.aero_slot, bid)
 
-    # 7. Materialize ClothMeshComponents
+    # 7. Materialize ClothMeshComponents & RopeChainComponents
     var cloth_mask = world.bit_for[ClothMeshComponent]()
     var cloth_entities = world.query_entities(cloth_mask)
     for i in range(len(cloth_entities)):
@@ -2262,6 +2602,29 @@ def _sys_physics_pre_update(
             )
             if cc.cloth_slot >= 0:
                 sync.record_cloth(e, cc.cloth_slot)
+
+    var rope_mask = world.bit_for[RopeChainComponent]()
+    var rope_entities = world.query_entities(rope_mask)
+    for i in range(len(rope_entities)):
+        var e = rope_entities[i]
+        var rc_opt = world.get_ptr_mut[RopeChainComponent](e)
+        if not rc_opt:
+            continue
+        ref rc = rc_opt.value()[unsafe_offset=0]
+        if (
+            rc.chain_slot < 0
+            or rc.chain_slot >= len(physics.xpbd_chains)
+            or (not physics.xpbd_chains[rc.chain_slot].active)
+        ):
+            rc.chain_slot = physics.add_cloth_chain(
+                rc.chain.copy(),
+                rc.attachments,
+                rc.substeps,
+                rc.iterations,
+                rc.filter,
+            )
+            if rc.chain_slot >= 0:
+                sync.record_rope(e, rc.chain_slot)
 
     # 8. Materialize & sync CharacterControllerComponent trigger proxies
     var kcc_mask = world.bit_for[CharacterControllerComponent]()
@@ -2418,6 +2781,17 @@ def _sys_physics_fixed_step(
                 var wind_list = List[Vec3](length=n_p, fill=cc.wind)
                 physics.set_xpbd_mesh_wind(cc.cloth_slot, wind_list)
 
+    var rope_mask = world.bit_for[RopeChainComponent]()
+    var rope_entities = world.query_entities(rope_mask)
+    for i in range(len(rope_entities)):
+        var rc_opt = world.get_ptr[RopeChainComponent](rope_entities[i])
+        if rc_opt and rc_opt.value()[unsafe_offset=0].chain_slot >= 0:
+            ref rc = rc_opt.value()[unsafe_offset=0]
+            var n_p = rc.chain.count()
+            if n_p > 0:
+                var wind_list = List[Vec3](length=n_p, fill=rc.wind)
+                physics.set_xpbd_chain_wind(rc.chain_slot, wind_list)
+
     # 3. Step PhysicsWorld (with JobPool acceleration)
     physics.step(dt, Int(pool_ptr))
 
@@ -2474,6 +2848,13 @@ def _sys_physics_fixed_step(
         if cc_opt and cc_opt.value()[unsafe_offset=0].cloth_slot >= 0:
             ref cc = cc_opt.value()[unsafe_offset=0]
             cc.mesh = physics.cloth_mesh(cc.cloth_slot)
+
+    for i in range(len(rope_entities)):
+        var e = rope_entities[i]
+        var rc_opt = world.get_ptr_mut[RopeChainComponent](e)
+        if rc_opt and rc_opt.value()[unsafe_offset=0].chain_slot >= 0:
+            ref rc = rc_opt.value()[unsafe_offset=0]
+            rc.chain = physics.cloth_chain(rc.chain_slot)
 
     # 5. Drain PhysicsEvents & TriggerEvents into ECS Events buffers
     var pev_opt = resources.get_ptr_mut[PhysicsEventsResource]()
@@ -2538,9 +2919,10 @@ struct PhysicsPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
         var b_veh = app.world.bit_for[VehicleComponent]()
         var b_aero = app.world.bit_for[Aero6DofComponent]()
         var b_cloth = app.world.bit_for[ClothMeshComponent]()
+        var b_rope = app.world.bit_for[RopeChainComponent]()
         var all_phys = (
             b_lt.union(b_rb).union(b_col).union(b_jnt)
-            .union(b_kcc).union(b_veh).union(b_aero).union(b_cloth)
+            .union(b_kcc).union(b_veh).union(b_aero).union(b_cloth).union(b_rope)
         )
 
         _ = app.add_system(

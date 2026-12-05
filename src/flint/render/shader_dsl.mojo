@@ -102,6 +102,7 @@ comptime SHADER_PARAM_MAX_SLOTS: Int = 16
 comptime SHADER_PARAM_KIND_FLOAT: Int = 0
 comptime SHADER_PARAM_KIND_VEC3: Int = 1
 comptime SHADER_PARAM_KIND_COLOR: Int = 2
+comptime AAA_GLOBALS_AUDIO_TELEMETRY_WORD: Int = 3816  # 16 audio telemetry floats (`u_audio[4]`) [3816..3831]
 comptime AAA_GLOBALS_SHADER_PARAMS_MASK_WORD: Int = 3839
 comptime AAA_GLOBALS_SHADER_PARAMS_WORD: Int = 3840  # 16 custom shader slots x 16 floats [3840..4095]
 
@@ -2859,6 +2860,70 @@ struct ShaderDsl(Movable):
         var gg = self._emit_param_slot_f32(slot + 1 if slot >= 0 else -1, dg, name + ".g")
         var gb = self._emit_param_slot_f32(slot + 2 if slot >= 0 else -1, db, name + ".b")
         return GpuVec3(gr, gg, gb)
+
+    # ---- Audio-Reactive Telemetry Accessors (`BIND_AAA_GLOBALS[3816..3831]` / `u_audio[4]`) ----
+
+    def _emit_audio_slot_f32(mut self, slot: Int) -> GpuF32:
+        var m = _mod(self.mod_addr)
+        var clamped = max(0, min(15, slot))
+        if self._param_mode == _PARAM_MODE_IR_CAPTURE:
+            var id = m[].fresh()
+            self._ir_inputs.append(ShaderIrInput(id, "u_audio_" + String(clamped), IR_TYPE_F32, -1))
+            return GpuF32(self.mod_addr, id)
+        if self._param_mode == _PARAM_MODE_SPIRV_GLOBALS and self._param_globals_buf != 0:
+            var word_idx = UInt32(AAA_GLOBALS_AUDIO_TELEMETRY_WORD + clamped)
+            return GpuF32(self.mod_addr, m[].load_float(self._param_globals_buf, m[].uint(word_idx)))
+        return GpuF32(self.mod_addr, m[].float(0.0))
+
+    def audio_bpm_phase(mut self) -> GpuF32:
+        return self._emit_audio_slot_f32(0)
+
+    def audio_cycle_phase(mut self) -> GpuF32:
+        return self._emit_audio_slot_f32(1)
+
+    def audio_beat_pulse(mut self) -> GpuF32:
+        return self._emit_audio_slot_f32(2)
+
+    def audio_bar_index(mut self) -> GpuF32:
+        return self._emit_audio_slot_f32(3)
+
+    def audio_kick(mut self) -> GpuF32:
+        return self._emit_audio_slot_f32(4)
+
+    def audio_snare(mut self) -> GpuF32:
+        return self._emit_audio_slot_f32(5)
+
+    def audio_hat(mut self) -> GpuF32:
+        return self._emit_audio_slot_f32(6)
+
+    def audio_rms(mut self) -> GpuF32:
+        return self._emit_audio_slot_f32(7)
+
+    def audio_bands(mut self) -> GpuVec3:
+        """Returns `(sub_band, mid_band, high_band)` live spectral energy from `u_audio[2].xyz`."""
+        return GpuVec3(
+            self._emit_audio_slot_f32(8),
+            self._emit_audio_slot_f32(9),
+            self._emit_audio_slot_f32(10),
+        )
+
+    def audio_peak(mut self) -> GpuF32:
+        return self._emit_audio_slot_f32(11)
+
+    def audio_lufs(mut self) -> GpuF32:
+        return self._emit_audio_slot_f32(12)
+
+    def audio_rt60(mut self) -> GpuF32:
+        return self._emit_audio_slot_f32(14)
+
+    def audio_vec4(mut self, idx: Int) -> GpuVec4:
+        var base = max(0, min(3, idx)) * 4
+        return GpuVec4(
+            self._emit_audio_slot_f32(base + 0),
+            self._emit_audio_slot_f32(base + 1),
+            self._emit_audio_slot_f32(base + 2),
+            self._emit_audio_slot_f32(base + 3),
+        )
 
     def param_block(self) -> ShaderParamBlock:
         return self._param_block.copy()

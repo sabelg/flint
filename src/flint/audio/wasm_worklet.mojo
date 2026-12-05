@@ -1241,3 +1241,102 @@ def flint_audio_get_telemetry(
     for i in range(count):
         dst[unsafe_offset=i] = eng.telemetry[i]
     return Int32(count)
+
+
+@export("flint_audio_clear_pattern")
+def flint_audio_clear_pattern(engine_ptr: Int, period_cycles: Float32) abi("C") -> Int32:
+    """Clears the zero-alloc Cycles pattern step table and sets its loop period in cycles."""
+    if engine_ptr == 0:
+        return Int32(-1)
+    ref eng = Pointer[WasmAudioEngine, MutAnyOrigin](unsafe_from_address=engine_ptr)[unsafe_offset=0]
+    eng.clear_pattern()
+    if isfinite(period_cycles) and period_cycles >= Float32(0.25):
+        eng.pattern_period_cycles = period_cycles
+    else:
+        eng.pattern_period_cycles = Float32(1.0)
+    return Int32(0)
+
+
+@export("flint_audio_add_step")
+def flint_audio_add_step(
+    engine_ptr: Int,
+    cycle_pos: Float32,
+    voice_kind: Int32,
+    midi_or_hz: Float32,
+    velocity: Float32,
+    pan: Float32,
+    duration_sec: Float32,
+) abi("C") -> Int32:
+    """Appends one freestanding Cycles pattern step without allocating `List`/`String`."""
+    if engine_ptr == 0:
+        return Int32(-1)
+    ref eng = Pointer[WasmAudioEngine, MutAnyOrigin](unsafe_from_address=engine_ptr)[unsafe_offset=0]
+    return Int32(
+        eng.add_pattern_step(
+            cycle_pos,
+            Int(voice_kind),
+            midi_or_hz,
+            velocity,
+            pan,
+            duration_sec,
+        )
+    )
+
+
+@export("flint_audio_foley_hit")
+def flint_audio_foley_hit(
+    engine_ptr: Int,
+    material_id: Int32,
+    impulse: Float32,
+    mass_kg: Float32,
+    pan: Float32,
+) abi("C") -> Int32:
+    """Triggers a freestanding modal foley impact scaled by material, impulse, and mass."""
+    if engine_ptr == 0:
+        return Int32(-1)
+    ref eng = Pointer[WasmAudioEngine, MutAnyOrigin](unsafe_from_address=engine_ptr)[unsafe_offset=0]
+    var imp = _w_clamp(impulse, 0.0, 200.0, 0.0)
+    if imp <= Float32(0.01):
+        return Int32(-2)
+    var mass = _w_clamp(mass_kg, 0.05, 500.0, 1.0)
+    var m_id = Int(material_id)
+    # Material-specific fundamental frequency (Hz) and decay duration (s) matching ModalFoleyBank presets
+    var base_hz = Float32(280.0)
+    var dur_s = Float32(0.24)
+    if m_id == 0:  # wood
+        base_hz = Float32(220.0); dur_s = Float32(0.18)
+    elif m_id == 1:  # steel
+        base_hz = Float32(620.0); dur_s = Float32(0.65)
+    elif m_id == 2:  # stone
+        base_hz = Float32(190.0); dur_s = Float32(0.14)
+    elif m_id == 3:  # glass
+        base_hz = Float32(980.0); dur_s = Float32(0.55)
+    elif m_id == 4:  # ceramic
+        base_hz = Float32(740.0); dur_s = Float32(0.32)
+    elif m_id == 5:  # foliage
+        base_hz = Float32(140.0); dur_s = Float32(0.11)
+    elif m_id == 6:  # water
+        base_hz = Float32(420.0); dur_s = Float32(0.35)
+    elif m_id == 7:  # cloth
+        base_hz = Float32(115.0); dur_s = Float32(0.09)
+    # Mass pitch scaling: f ~ m^(-0.28)
+    var pitch_scale = exp(-Float32(0.28) * log_approx_f32(mass))
+    var hz = _w_clamp(base_hz * pitch_scale, 45.0, 4800.0, base_hz)
+    var vel = _w_clamp(imp / (imp + Float32(3.5)), 0.05, 1.5, 0.5)
+    return Int32(eng.note_on(WASM_VOICE_MODAL, hz, vel, _w_clamp(pan, -1.0, 1.0, 0.0), dur_s))
+
+
+@always_inline
+def log_approx_f32(x: Float32) -> Float32:
+    """Zero-libm deterministic natural log approximation for freestanding WASM (`x > 0`)."""
+    var v = max(Float32(1e-5), x)
+    var k = Float32(0.0)
+    while v > Float32(2.0):
+        v *= Float32(0.5)
+        k += Float32(0.69314718)
+    while v < Float32(0.5):
+        v *= Float32(2.0)
+        k -= Float32(0.69314718)
+    var y = (v - Float32(1.0)) / (v + Float32(1.0))
+    var y2 = y * y
+    return k + Float32(2.0) * y * (Float32(1.0) + y2 * (Float32(0.33333334) + y2 * Float32(0.2)))
