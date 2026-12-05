@@ -11,7 +11,9 @@ pool of device buffers (`alloc` / `release`), so a chain of GPU ops never touche
 from std.collections import Dict
 from std.ffi import external_call
 from std.math import exp, erf, tanh, sqrt
+from std.sys import is_nvidia_gpu
 from max.gpu import global_idx, thread_idx, block_idx, barrier
+from max.gpu.compute.mma import mma
 from max.gpu.memory import AddressSpace
 from max.gpu.host import DeviceContext, DeviceBuffer, HostBuffer
 from max.gpu.host._nvidia_cuda import CUDA
@@ -547,6 +549,138 @@ def _dptr(buf: DeviceBuffer[DType.float32]) -> Pointer[Float32, MutAnyOrigin]:
     return Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(buf.unsafe_ptr()))
 
 
+@always_inline
+def _dptr_bf16(buf: DeviceBuffer[DType.bfloat16]) -> Pointer[BFloat16, MutAnyOrigin]:
+    return Pointer[BFloat16, MutAnyOrigin](unsafe_from_address=Int(buf.unsafe_ptr()))
+
+
+comptime TC_ACT_NONE: Int32 = 0
+comptime TC_ACT_RELU: Int32 = 1
+comptime TC_ACT_TANH: Int32 = 2
+
+
+def _mm_tc_mma_kernel[
+    TRANS_B: Bool,
+](
+    a: FP,
+    b: FP,
+    c: FP,
+    bias: FP,
+    m_i: Int32,
+    k_i: Int32,
+    n_i: Int32,
+    has_bias: Int32,
+    act_mode: Int32,
+):
+    """Warp-cooperative BF16 Tensor-Core `mma` GEMM (`16x8x16` per warp) with optional bias & activation.
+
+    Computes `C[m, n] = act(A[m, k] @ B[k, n] + bias[n])` when `TRANS_B == False`,
+    or `C[m, n] = act(A[m, k] @ B[n, k]^T + bias[n])` when `TRANS_B == True`.
+    Executes hardware `max.gpu.compute.mma` on NVIDIA GPUs and falls back cleanly on non-NVIDIA targets.
+    """
+    var m = Int(m_i)
+    var k = Int(k_i)
+    var n = Int(n_i)
+    var thread = Int(global_idx.x)
+    var lane = thread % 32
+    var tile = thread // 32
+    var tiles_n = (n + 7) // 8
+    var row = 16 * (tile // tiles_n)
+    var col = 8 * (tile % tiles_n)
+    if row >= m:
+        return
+
+    comptime if is_nvidia_gpu():
+        var acc = SIMD[DType.float32, 4](0)
+        var group = lane // 4
+        var pair = 2 * (lane % 4)
+        for first in range(0, k, 16):
+            var af = SIMD[DType.bfloat16, 8](0)
+            var bf = SIMD[DType.bfloat16, 4](0)
+            comptime for j in range(8):
+                var r = row + group + 8 * ((j // 2) % 2)
+                var inner = first + pair + (j % 2) + 8 * (j // 4)
+                if r < m and inner < k:
+                    af[j] = BFloat16(a.unsafe_offset(r * k + inner).unsafe_load())
+            comptime for j in range(4):
+                var inner = first + pair + (j % 2) + 8 * (j // 2)
+                var cc = col + group
+                if cc < n and inner < k:
+                    comptime if TRANS_B:
+                        bf[j] = BFloat16(b.unsafe_offset(cc * k + inner).unsafe_load())
+                    else:
+                        bf[j] = BFloat16(b.unsafe_offset(inner * n + cc).unsafe_load())
+            var prev = acc
+            mma(acc, af, bf, prev)
+        comptime for j in range(4):
+            var r = row + group + 8 * (j // 2)
+            var cc = col + pair + (j % 2)
+            if r < m and cc < n:
+                var v = acc[j]
+                if has_bias != 0:
+                    v += bias.unsafe_offset(cc).unsafe_load()
+                if act_mode == TC_ACT_RELU:
+                    v = max(Float32(0.0), v)
+                elif act_mode == TC_ACT_TANH:
+                    v = tanh(v)
+                c.unsafe_offset(r * n + cc).unsafe_store(v)
+    else:
+        for j in range(lane, 128, 32):
+            var r = row + j // 8
+            var cc = col + j % 8
+            if r < m and cc < n:
+                var acc_s: Float32 = 0.0
+                for kk in range(k):
+                    var av = a.unsafe_offset(r * k + kk).unsafe_load()
+                    var bv: Float32
+                    comptime if TRANS_B:
+                        bv = b.unsafe_offset(cc * k + kk).unsafe_load()
+                    else:
+                        bv = b.unsafe_offset(kk * n + cc).unsafe_load()
+                    acc_s += av * bv
+                if has_bias != 0:
+                    acc_s += bias.unsafe_offset(cc).unsafe_load()
+                if act_mode == TC_ACT_RELU:
+                    acc_s = max(Float32(0.0), acc_s)
+                elif act_mode == TC_ACT_TANH:
+                    acc_s = tanh(acc_s)
+                c.unsafe_offset(r * n + cc).unsafe_store(acc_s)
+
+
+def launch_tc_matmul_dev[
+    TRANS_B: Bool = False,
+](
+    ctx: DeviceContext,
+    pa: FP,
+    pb: FP,
+    pc: FP,
+    pbias: FP,
+    has_bias: Bool,
+    m: Int,
+    k: Int,
+    n: Int,
+    act_mode: Int32 = TC_ACT_NONE,
+) raises:
+    """Launch BF16 Tensor-Core `mma` GEMM on `ctx` with zero host round-trips."""
+    if m <= 0 or k <= 0 or n <= 0:
+        return
+    var warps = ((m + 15) // 16) * ((n + 7) // 8)
+    var threads = warps * 32
+    ctx.enqueue_function[_mm_tc_mma_kernel[TRANS_B]](
+        pa,
+        pb,
+        pc,
+        pbias,
+        Int32(m),
+        Int32(k),
+        Int32(n),
+        Int32(1 if has_bias else 0),
+        act_mode,
+        grid_dim=(threads + 127) // 128,
+        block_dim=128,
+    )
+
+
 struct GpuMatmul(Movable):
     """Resident weights on one MAX `DeviceContext`, keyed by (value id, transposed)."""
     var ctx: DeviceContext
@@ -562,6 +696,7 @@ struct GpuMatmul(Movable):
     var dev_c: DeviceBuffer[DType.float32]
     var dev_p: DeviceBuffer[DType.float32]
     var products: Int
+    var tc_products: Int
     var att_cap: Int
     var cap_i: Int
     var host_i: HostBuffer[DType.float32]
@@ -594,6 +729,7 @@ struct GpuMatmul(Movable):
         self.dev_c = self.ctx.enqueue_create_buffer[DType.float32](self.cap_c)
         self.dev_p = self.ctx.enqueue_create_buffer[DType.float32](self.cap_p)
         self.products = 0
+        self.tc_products = 0
         self.att_cap = 0
         self.cap_i = 1 << 16
         self.host_i = self.ctx.enqueue_create_host_buffer[DType.float32](self.cap_i)
@@ -902,6 +1038,25 @@ struct GpuMatmul(Movable):
             hb = True
         self._launch_mm(pa, _dptr(self.buffers[w]), pc, pb, hb, m, k, n)
         self.products += 1
+
+    def matmul_tc_dev[
+        TRANS_B: Bool = False,
+    ](
+        mut self,
+        pa: FP,
+        pb: FP,
+        pc: FP,
+        pbias: FP,
+        has_bias: Bool,
+        m: Int,
+        k: Int,
+        n: Int,
+        act_mode: Int32 = TC_ACT_NONE,
+    ) raises:
+        """Tensor-Core `mma` device-resident GEMM `C[m, n] = act(A @ B + bias)` on `self.ctx`."""
+        launch_tc_matmul_dev[TRANS_B](self.ctx, pa, pb, pc, pbias, has_bias, m, k, n, act_mode)
+        self.products += 1
+        self.tc_products += 1
 
     def gather_matmul_dev(mut self, px: FP, cin: Int, idx: List[Float32], m: Int, slots: Int, w: Int,
                           pc: FP, n: Int) raises:

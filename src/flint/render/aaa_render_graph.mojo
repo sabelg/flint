@@ -45,6 +45,7 @@ from flint.platform.vulkan import (
 
 comptime RG_QUEUE_GRAPHICS: Int = 0
 comptime RG_QUEUE_ASYNC_COMPUTE: Int = 1
+comptime RG_QUEUE_MAX_COMPUTE: Int = 2  # External MAX GPU Tensor-Core compute queue (`SharedGpuTimeline`)
 
 comptime RG_USAGE_COMPUTE_READ: Int = 0
 comptime RG_USAGE_COMPUTE_WRITE: Int = 1
@@ -52,6 +53,8 @@ comptime RG_USAGE_INDIRECT_ARGS: Int = 2
 comptime RG_USAGE_COLOR_ATT_WRITE: Int = 3
 comptime RG_USAGE_DEPTH_ATT_WRITE: Int = 4
 comptime RG_USAGE_FRAGMENT_READ: Int = 5
+comptime RG_USAGE_MAX_READ: Int = 6
+comptime RG_USAGE_MAX_WRITE: Int = 7
 
 comptime RG_UNIT_BYTES: Int = 256
 
@@ -219,6 +222,10 @@ def _usage_to_vk_stage_access(usage: Int) -> Tuple[Int, Int, Bool]:
             Int(ACCESS_DEPTH_ATTACHMENT_READ | ACCESS_DEPTH_ATTACHMENT_WRITE),
             True,
         )
+    if usage == RG_USAGE_MAX_WRITE:
+        return (PIPELINE_ALL_COMMANDS, Int(ACCESS_MEMORY_WRITE), True)
+    if usage == RG_USAGE_MAX_READ:
+        return (PIPELINE_ALL_COMMANDS, Int(ACCESS_MEMORY_READ), False)
     return (PIPELINE_FRAGMENT_SHADER, Int(ACCESS_SHADER_READ), False)
 
 
@@ -249,6 +256,8 @@ struct AaaRenderGraph(Movable):
     var buffer_memory_type_bits: UInt32
     var image_memory_type_bits: UInt32
     var async_compute_pass_count: Int
+    var max_compute_pass_count: Int
+    var max_handoff_count: Int
     var barriers_emitted_last_frame: Int
     var buffer_barriers_emitted_last_frame: Int
     var aliasing_barriers_compiled: Int
@@ -267,6 +276,8 @@ struct AaaRenderGraph(Movable):
         self.buffer_memory_type_bits = 0xFFFFFFFF
         self.image_memory_type_bits = 0xFFFFFFFF
         self.async_compute_pass_count = 0
+        self.max_compute_pass_count = 0
+        self.max_handoff_count = 0
         self.barriers_emitted_last_frame = 0
         self.buffer_barriers_emitted_last_frame = 0
         self.aliasing_barriers_compiled = 0
@@ -312,6 +323,76 @@ struct AaaRenderGraph(Movable):
         self.passes.append(node^)
         return pid
 
+    def add_max_compute_pass(mut self, name: String, accesses: List[RgResourceAccess]) -> Int:
+        """Schedule a MAX GPU Tensor-Core compute pass (`RG_QUEUE_MAX_COMPUTE`) synchronized via `SharedGpuTimeline`."""
+        return self.add_pass(name, accesses, RG_QUEUE_MAX_COMPUTE)
+
+    def has_max_compute_handoff(self, pass_index: Int) -> Bool:
+        """Returns True if `pass_index` requires a cross-API Vulkan <-> MAX GPU `SharedGpuTimeline` handoff."""
+        for b in self.barriers:
+            if b.pass_index == pass_index and b.cross_queue_handoff:
+                return True
+        return False
+
+    def add_opt_in_neural_lighting_passes(
+        mut self,
+        enable_restir_di: Bool,
+        enable_restir_gi: Bool,
+        enable_neural_nrc: Bool,
+        hdr_rid: Int,
+        surfcache_rid: Int,
+        clusters_rid: Int,
+        nrc_queries_rid: Int,
+        nrc_radiance_rid: Int,
+        nrc_train_rid: Int,
+        restir_di_rid: Int,
+        restir_gi_rid: Int,
+    ) -> Tuple[Int, Int, Int]:
+        """Register opt-in Spatio-Temporal ReSTIR DI/GI & MAX GPU TC-NRC passes into `AaaRenderGraph`.
+
+        Strictly no-op (returns `(-1, -1, -1)`) when all three opt-in flags are False so baseline
+        golden renders incur zero extra passes or barriers.
+        """
+        var p_di = -1
+        var p_gi = -1
+        var p_nrc = -1
+        if enable_restir_di and restir_di_rid >= 0 and clusters_rid >= 0:
+            var acc_di = List[RgResourceAccess]()
+            acc_di.append(RgResourceAccess(clusters_rid, RG_USAGE_COMPUTE_READ))
+            acc_di.append(RgResourceAccess(restir_di_rid, RG_USAGE_COMPUTE_WRITE))
+            if hdr_rid >= 0:
+                acc_di.append(RgResourceAccess(hdr_rid, RG_USAGE_COMPUTE_WRITE))
+            p_di = self.add_pass("ReSTIR_DI_SpatioTemporal", acc_di, RG_QUEUE_GRAPHICS)
+
+        if (enable_restir_gi or enable_neural_nrc) and nrc_queries_rid >= 0:
+            var acc_gen = List[RgResourceAccess]()
+            if surfcache_rid >= 0:
+                acc_gen.append(RgResourceAccess(surfcache_rid, RG_USAGE_COMPUTE_READ))
+            acc_gen.append(RgResourceAccess(nrc_queries_rid, RG_USAGE_COMPUTE_WRITE))
+            if nrc_train_rid >= 0:
+                acc_gen.append(RgResourceAccess(nrc_train_rid, RG_USAGE_COMPUTE_WRITE))
+            if restir_gi_rid >= 0:
+                acc_gen.append(RgResourceAccess(restir_gi_rid, RG_USAGE_COMPUTE_WRITE))
+            p_gi = self.add_pass("ReSTIR_GI_And_NRC_Export", acc_gen, RG_QUEUE_GRAPHICS)
+
+        if enable_neural_nrc and nrc_queries_rid >= 0 and nrc_radiance_rid >= 0:
+            var acc_max = List[RgResourceAccess]()
+            acc_max.append(RgResourceAccess(nrc_queries_rid, RG_USAGE_MAX_READ))
+            if nrc_train_rid >= 0:
+                acc_max.append(RgResourceAccess(nrc_train_rid, RG_USAGE_MAX_READ))
+            acc_max.append(RgResourceAccess(nrc_radiance_rid, RG_USAGE_MAX_WRITE))
+            p_nrc = self.add_max_compute_pass("MAX_TC_NRC_OnlineTrainAndInfer", acc_max)
+
+            if hdr_rid >= 0:
+                var acc_merge = List[RgResourceAccess]()
+                acc_merge.append(RgResourceAccess(nrc_radiance_rid, RG_USAGE_COMPUTE_READ))
+                if restir_gi_rid >= 0:
+                    acc_merge.append(RgResourceAccess(restir_gi_rid, RG_USAGE_COMPUTE_WRITE))
+                acc_merge.append(RgResourceAccess(hdr_rid, RG_USAGE_COMPUTE_WRITE))
+                _ = self.add_pass("ReSTIR_GI_NRC_Merge", acc_merge, RG_QUEUE_GRAPHICS)
+
+        return (p_di, p_gi, p_nrc)
+
     def compile(mut self, heap_capacity_bytes: Int = 256 * 1024 * 1024) -> Bool:
         """Computes live intervals, aliases transient memory in `O(1)` via `OffsetAllocator`,
         and synthesizes minimal `VK_KHR_synchronization2` hazard barriers + async queue syncs!"""
@@ -323,6 +404,8 @@ struct AaaRenderGraph(Movable):
         self.buffer_memory_type_bits = 0xFFFFFFFF
         self.image_memory_type_bits = 0xFFFFFFFF
         self.async_compute_pass_count = 0
+        self.max_compute_pass_count = 0
+        self.max_handoff_count = 0
         self.aliasing_barriers_compiled = 0
 
         for r in range(len(self.resources)):
@@ -333,6 +416,8 @@ struct AaaRenderGraph(Movable):
         for p_idx in range(len(self.passes)):
             if self.passes[p_idx].queue_kind == RG_QUEUE_ASYNC_COMPUTE:
                 self.async_compute_pass_count += 1
+            elif self.passes[p_idx].queue_kind == RG_QUEUE_MAX_COMPUTE:
+                self.max_compute_pass_count += 1
             for acc in self.passes[p_idx].accesses:
                 var rid = acc.resource_id
                 if rid < 0 or rid >= len(self.resources):
@@ -477,8 +562,10 @@ struct AaaRenderGraph(Movable):
         var last_write_queue = List[Int](length=len(self.resources), fill=RG_QUEUE_GRAPHICS)
         var synced_stages_q0 = List[Int](length=len(self.resources), fill=0)
         var synced_stages_q1 = List[Int](length=len(self.resources), fill=0)
+        var synced_stages_q2 = List[Int](length=len(self.resources), fill=0)
         var read_stages_q0 = List[Int](length=len(self.resources), fill=0)
         var read_stages_q1 = List[Int](length=len(self.resources), fill=0)
+        var read_stages_q2 = List[Int](length=len(self.resources), fill=0)
         var last_layout = List[UInt32](length=len(self.resources), fill=LAYOUT_SHADER_READ_ONLY)
 
         for p_idx in range(len(self.passes)):
@@ -497,8 +584,11 @@ struct AaaRenderGraph(Movable):
                 var r_b_sz = (self.resources[rid].bind_size if self.resources[rid].bind_size > 0 else self.resources[rid].size_bytes) if not is_img else 0
 
                 if is_wr:
-                    if read_stages_q0[rid] != 0 or read_stages_q1[rid] != 0:
+                    if read_stages_q0[rid] != 0 or read_stages_q1[rid] != 0 or read_stages_q2[rid] != 0:
                         if read_stages_q0[rid] != 0:
+                            var xq0 = RG_QUEUE_GRAPHICS != cur_q
+                            if xq0 and cur_q == RG_QUEUE_MAX_COMPUTE:
+                                self.max_handoff_count += 1
                             self.barriers.append(
                                 RgBarrierRecord(
                                     p_idx,
@@ -507,7 +597,7 @@ struct AaaRenderGraph(Movable):
                                     0,
                                     dst_st,
                                     dst_ac,
-                                    RG_QUEUE_GRAPHICS != cur_q,
+                                    xq0,
                                     is_img,
                                     prev_layout,
                                     tgt_layout,
@@ -518,6 +608,9 @@ struct AaaRenderGraph(Movable):
                                 )
                             )
                         if read_stages_q1[rid] != 0:
+                            var xq1 = RG_QUEUE_ASYNC_COMPUTE != cur_q
+                            if xq1 and cur_q == RG_QUEUE_MAX_COMPUTE:
+                                self.max_handoff_count += 1
                             self.barriers.append(
                                 RgBarrierRecord(
                                     p_idx,
@@ -526,7 +619,29 @@ struct AaaRenderGraph(Movable):
                                     0,
                                     dst_st,
                                     dst_ac,
-                                    RG_QUEUE_ASYNC_COMPUTE != cur_q,
+                                    xq1,
+                                    is_img,
+                                    prev_layout,
+                                    tgt_layout,
+                                    False,
+                                    r_vk_buf,
+                                    r_b_off,
+                                    r_b_sz,
+                                )
+                            )
+                        if read_stages_q2[rid] != 0:
+                            var xq2 = RG_QUEUE_MAX_COMPUTE != cur_q
+                            if xq2:
+                                self.max_handoff_count += 1
+                            self.barriers.append(
+                                RgBarrierRecord(
+                                    p_idx,
+                                    rid,
+                                    read_stages_q2[rid],
+                                    0,
+                                    dst_st,
+                                    dst_ac,
+                                    xq2,
                                     is_img,
                                     prev_layout,
                                     tgt_layout,
@@ -537,6 +652,9 @@ struct AaaRenderGraph(Movable):
                                 )
                             )
                     elif last_write_stage[rid] != 0:
+                        var xqw = last_write_queue[rid] != cur_q
+                        if xqw and (last_write_queue[rid] == RG_QUEUE_MAX_COMPUTE or cur_q == RG_QUEUE_MAX_COMPUTE):
+                            self.max_handoff_count += 1
                         self.barriers.append(
                             RgBarrierRecord(
                                 p_idx,
@@ -545,7 +663,7 @@ struct AaaRenderGraph(Movable):
                                 last_write_access[rid],
                                 dst_st,
                                 dst_ac,
-                                last_write_queue[rid] != cur_q,
+                                xqw,
                                 is_img,
                                 prev_layout,
                                 tgt_layout,
@@ -577,8 +695,10 @@ struct AaaRenderGraph(Movable):
                         last_layout[rid] = tgt_layout
                     synced_stages_q0[rid] = 0
                     synced_stages_q1[rid] = 0
+                    synced_stages_q2[rid] = 0
                     read_stages_q0[rid] = 0
                     read_stages_q1[rid] = 0
+                    read_stages_q2[rid] = 0
                 else:
                     if last_write_stage[rid] != 0:
                         var need_barrier = False
@@ -586,11 +706,18 @@ struct AaaRenderGraph(Movable):
                             if (synced_stages_q0[rid] & dst_st) != dst_st:
                                 need_barrier = True
                                 synced_stages_q0[rid] |= dst_st
-                        else:
+                        elif cur_q == RG_QUEUE_ASYNC_COMPUTE:
                             if (synced_stages_q1[rid] & dst_st) != dst_st:
                                 need_barrier = True
                                 synced_stages_q1[rid] |= dst_st
+                        else:
+                            if (synced_stages_q2[rid] & dst_st) != dst_st:
+                                need_barrier = True
+                                synced_stages_q2[rid] |= dst_st
                         if need_barrier:
+                            var xqr = last_write_queue[rid] != cur_q
+                            if xqr and (last_write_queue[rid] == RG_QUEUE_MAX_COMPUTE or cur_q == RG_QUEUE_MAX_COMPUTE):
+                                self.max_handoff_count += 1
                             self.barriers.append(
                                 RgBarrierRecord(
                                     p_idx,
@@ -599,7 +726,7 @@ struct AaaRenderGraph(Movable):
                                     last_write_access[rid],
                                     dst_st,
                                     dst_ac,
-                                    last_write_queue[rid] != cur_q,
+                                    xqr,
                                     is_img,
                                     prev_layout,
                                     tgt_layout,
@@ -613,8 +740,10 @@ struct AaaRenderGraph(Movable):
                         last_layout[rid] = tgt_layout
                     if cur_q == RG_QUEUE_GRAPHICS:
                         read_stages_q0[rid] |= dst_st
-                    else:
+                    elif cur_q == RG_QUEUE_ASYNC_COMPUTE:
                         read_stages_q1[rid] |= dst_st
+                    else:
+                        read_stages_q2[rid] |= dst_st
 
         return True
 

@@ -15,7 +15,8 @@ Implements a 100% Pure-Mojo spherical-planet physical atmosphere:
 from std.math import atan2, cos, exp, floor, isfinite, max, min, sin, sqrt
 from flint.core.math import Vec3
 from flint.assets.bc_compress import encode_bc6h_hdr
-from flint.render.spirv import AaaSpirvModule
+from flint.render.spirv import AaaSpirvModule, MODEL_GL_COMPUTE
+from flint.render.aaa_visbuffer import AAA_PUSH_WORDS, BIND_AAA_GLOBALS, BIND_AAA_POST_SCRATCH
 from flint.render.aaa_ibl import (
     BakedIblEnvironment,
     _importance_sample_ggx,
@@ -1210,3 +1211,218 @@ def bake_bruneton_sky_ibl(
             res.mip_face_bytes.append(encode_bc6h_hdr(face_hdr, m_dim, m_dim))
 
     return res^
+
+
+# ============================================================================
+# Coupled Volumetric Cloud-Shadow Projection Map (CPU + GPU Compute SPIR-V)
+# ============================================================================
+
+comptime CLOUD_SHADOW_DEFAULT_DIM: Int = 256
+comptime AAA_GLOBALS_CLOUD_SHADOW_WORD: Int = 608  # +0: origin_x, +1: origin_z, +2: inv_extent, +3: strength
+
+
+struct CloudShadowMap(Copyable, Movable):
+    """Orthographic sun-projected volumetric cloud transmittance shadow map (`[0.08..1.0]`)."""
+
+    var dim: Int
+    var world_center_x: Float32
+    var world_center_z: Float32
+    var world_extent_m: Float32
+    var sun_dir: Vec3
+    var coverage: Float32
+    var wind_offset_m: Vec3
+    var transmittance: List[Float32]
+
+    def __init__(
+        out self,
+        dim: Int = 128,
+        world_center_x: Float32 = 0.0,
+        world_center_z: Float32 = 0.0,
+        world_extent_m: Float32 = 1024.0,
+    ):
+        var d = max(8, dim)
+        self.dim = d
+        self.world_center_x = world_center_x
+        self.world_center_z = world_center_z
+        self.world_extent_m = max(Float32(16.0), world_extent_m)
+        self.sun_dir = Vec3(0.35, 0.78, -0.52).normalized()
+        self.coverage = Float32(0.0)
+        self.wind_offset_m = Vec3(0.0, 0.0, 0.0)
+        self.transmittance = List[Float32](length=d * d, fill=Float32(1.0))
+
+    def sample_world(self, wx: Float32, wy: Float32, wz: Float32) -> Float32:
+        """Sample bilinear orthographic cloud shadow transmittance projected along `sun_dir`."""
+        if self.coverage <= Float32(0.01) or self.dim <= 0 or len(self.transmittance) < self.dim * self.dim:
+            return Float32(1.0)
+        var sy = max(Float32(0.12), self.sun_dir.y)
+        # Project ground point `(wx, wy, wz)` along sun ray to reference plane `y = 0`
+        var t_proj = -wy / sy
+        var px = wx + self.sun_dir.x * t_proj
+        var pz = wz + self.sun_dir.z * t_proj
+        var half_ext = self.world_extent_m * Float32(0.5)
+        var u = (px - (self.world_center_x - half_ext)) / self.world_extent_m
+        var v = (pz - (self.world_center_z - half_ext)) / self.world_extent_m
+        if u < Float32(0.0) or u > Float32(1.0) or v < Float32(0.0) or v > Float32(1.0):
+            return Float32(1.0)
+        var fx = u * Float32(self.dim - 1)
+        var fz = v * Float32(self.dim - 1)
+        var x0 = max(0, min(self.dim - 1, Int(floor(fx))))
+        var z0 = max(0, min(self.dim - 1, Int(floor(fz))))
+        var x1 = min(self.dim - 1, x0 + 1)
+        var z1 = min(self.dim - 1, z0 + 1)
+        var tx = fx - Float32(x0)
+        var tz = fz - Float32(z0)
+        var t00 = self.transmittance[z0 * self.dim + x0]
+        var t10 = self.transmittance[z0 * self.dim + x1]
+        var t01 = self.transmittance[z1 * self.dim + x0]
+        var t11 = self.transmittance[z1 * self.dim + x1]
+        var r0 = t00 + (t10 - t00) * tx
+        var r1 = t01 + (t11 - t01) * tx
+        return max(Float32(0.08), min(Float32(1.0), r0 + (r1 - r0) * tz))
+
+
+def bake_cloud_shadow_map_cpu(
+    params: BrunetonAtmosphereParams,
+    dim: Int = 128,
+    world_center_x: Float32 = 0.0,
+    world_center_z: Float32 = 0.0,
+    world_extent_m: Float32 = 1024.0,
+    steps: Int = 6,
+) -> CloudShadowMap:
+    """Integrate volumetric Nubis cloud optical depth along `params.sun_dir` into an orthographic shadow map."""
+    var out = CloudShadowMap(dim, world_center_x, world_center_z, world_extent_m)
+    out.sun_dir = params.sun_dir.normalized()
+    out.coverage = params.cloud_coverage
+    out.wind_offset_m = params.cloud_wind_offset
+    if params.cloud_coverage <= Float32(0.01):
+        return out^
+
+    var d = out.dim
+    var half_ext = out.world_extent_m * Float32(0.5)
+    var sy = max(Float32(0.14), out.sun_dir.y)
+    var cloud_bot_km = Float32(1.45)
+    var cloud_thick_km = Float32(2.50)
+    var n_steps = max(2, steps)
+    var ds_km = (cloud_thick_km / sy) / Float32(n_steps)
+
+    for gz in range(d):
+        var v = (Float32(gz) + Float32(0.5)) / Float32(d)
+        var wz_m = (world_center_z - half_ext) + v * out.world_extent_m
+        for gx in range(d):
+            var u = (Float32(gx) + Float32(0.5)) / Float32(d)
+            var wx_m = (world_center_x - half_ext) + u * out.world_extent_m
+            var t0_km = cloud_bot_km / sy
+            var tau = Float32(0.0)
+            for si in range(n_steps):
+                var h_fr = (Float32(si) + Float32(0.5)) / Float32(n_steps)
+                var dist_km = t0_km + (Float32(si) + Float32(0.5)) * ds_km
+                var pos_km = Vec3(
+                    wx_m * Float32(0.001) + out.sun_dir.x * dist_km,
+                    cloud_bot_km + h_fr * cloud_thick_km,
+                    wz_m * Float32(0.001) + out.sun_dir.z * dist_km,
+                )
+                tau += eval_nubis_cloud_density_cpu(pos_km, h_fr, params.cloud_coverage, params.cloud_wind_offset) * ds_km
+            var tr = exp(-tau * Float32(0.85))
+            out.transmittance[gz * d + gx] = max(Float32(0.08), min(Float32(1.0), tr))
+    return out^
+
+
+def cloud_shadow_map_compute_shader() -> List[UInt32]:
+    """GPU Compute Shader (`group = 8 x 8`) generating a live orthographic volumetric cloud shadow map.
+
+    Push[0]=dim, Push[1]=dst_off (in `BIND_AAA_POST_SCRATCH`), Push[2]=world_origin_x_f32,
+    Push[3]=world_origin_z_f32, Push[4]=world_extent_m_f32.
+    """
+    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
+    var b_globals = s.buffer(BIND_AAA_GLOBALS)
+    var b_post = s.buffer(BIND_AAA_POST_SCRATCH)
+
+    var gx = s.invocation_axis(0)
+    var gz = s.invocation_axis(1)
+    var dim_u = s.push_word(0)
+    var dst_off = s.push_word(1)
+    var org_x = s.push_float(2)
+    var org_z = s.push_float(3)
+    var extent_m = s.nmax(s.float(16.0), s.push_float(4))
+    s.return_if(s.logical_or(s.uge(gx, dim_u), s.uge(gz, dim_u)))
+
+    var cov = s.load_float(b_globals, s.uint(156))
+    var tr_out = s.fvar(s.float(1.0))
+
+    s.begin_if(s.fgt(cov, s.float(0.01)))
+    var sun_x = s.load_float(b_globals, s.uint(48))
+    var sun_y = s.nmax(s.float(0.14), s.load_float(b_globals, s.uint(49)))
+    var sun_z = s.load_float(b_globals, s.uint(50))
+    var wx_off = s.load_float(b_globals, s.uint(157))
+    var wy_off = s.load_float(b_globals, s.uint(158))
+    var wz_off = s.load_float(b_globals, s.uint(159))
+
+    var fdim = s.float_from_uint(dim_u)
+    var u = s.fdiv(s.fadd(s.float_from_uint(gx), s.float(0.5)), fdim)
+    var v = s.fdiv(s.fadd(s.float_from_uint(gz), s.float(0.5)), fdim)
+    var wx_km = s.fmul(s.fma(u, extent_m, org_x), s.float(0.001))
+    var wz_km = s.fmul(s.fma(v, extent_m, org_z), s.float(0.001))
+    var t0_km = s.fdiv(s.float(1.45), sun_y)
+    var ds_km = s.fdiv(s.fdiv(s.float(2.50), sun_y), s.float(6.0))
+    var tau = s.fvar(s.float(0.0))
+
+    for si in range(6):
+        var h_fr = s.float((Float32(si) + Float32(0.5)) / Float32(6.0))
+        var dist_km = s.fma(s.float(Float32(si) + Float32(0.5)), ds_km, t0_km)
+        var px_km = s.fma(sun_x, dist_km, wx_km)
+        var py_km = s.fma(h_fr, s.float(2.50), s.float(1.45))
+        var pz_km = s.fma(sun_z, dist_km, wz_km)
+        var d_c = _emit_nubis_cloud_density_spv(s, px_km, py_km, pz_km, h_fr, cov, wx_off, wy_off, wz_off)
+        s.store(tau, s.fma(d_c, ds_km, s.load_f(tau)))
+
+    var tr = s.nclamp(s.exp2(s.fmul(s.load_f(tau), s.float(-1.2263))), s.float(0.08), s.float(1.0))
+    s.store(tr_out, tr)
+    s.end_if()
+
+    var idx = s.iadd(dst_off, s.iadd(s.imul(gz, dim_u), gx))
+    s.store_float(b_post, idx, s.load_f(tr_out))
+    return s.finish()
+
+
+def emit_sample_cloud_shadow_spv(
+    mut s: AaaSpirvModule,
+    b_globals: UInt32,
+    b_shadow: UInt32,
+    shadow_base: UInt32,
+    shadow_dim: UInt32,
+    wx: UInt32,
+    wy: UInt32,
+    wz: UInt32,
+) -> UInt32:
+    """Sample coupled volumetric cloud shadow transmittance `[0.08..1.0]` in any lighting/water/froxel shader.
+
+    Returns `1.0` untouched when `b_globals[AAA_GLOBALS_CLOUD_SHADOW_WORD + 3] <= 0.001`.
+    """
+    var strength = s.load_float(b_globals, s.uint(UInt32(AAA_GLOBALS_CLOUD_SHADOW_WORD + 3)))
+    var out = s.fvar(s.float(1.0))
+    s.begin_if(s.fgt(strength, s.float(0.001)))
+    var org_x = s.load_float(b_globals, s.uint(UInt32(AAA_GLOBALS_CLOUD_SHADOW_WORD + 0)))
+    var org_z = s.load_float(b_globals, s.uint(UInt32(AAA_GLOBALS_CLOUD_SHADOW_WORD + 1)))
+    var inv_ext = s.load_float(b_globals, s.uint(UInt32(AAA_GLOBALS_CLOUD_SHADOW_WORD + 2)))
+    var sun_x = s.load_float(b_globals, s.uint(48))
+    var sun_y = s.nmax(s.float(0.14), s.load_float(b_globals, s.uint(49)))
+    var sun_z = s.load_float(b_globals, s.uint(50))
+    var t_p = s.fdiv(s.fneg(wy), sun_y)
+    var px = s.fma(sun_x, t_p, wx)
+    var pz = s.fma(sun_z, t_p, wz)
+    var u = s.fmul(s.fsub(px, org_x), inv_ext)
+    var v = s.fmul(s.fsub(pz, org_z), inv_ext)
+    var in_r = s.logical_and(
+        s.logical_and(s.fge(u, s.float(0.0)), s.fle(u, s.float(1.0))),
+        s.logical_and(s.fge(v, s.float(0.0)), s.fle(v, s.float(1.0))),
+    )
+    s.begin_if(in_r)
+    var fmax = s.fsub(s.float_from_uint(shadow_dim), s.float(1.0))
+    var ix = s.saturate_uint(s.fmul(u, fmax))
+    var iz = s.saturate_uint(s.fmul(v, fmax))
+    var raw_tr = s.load_float(b_shadow, s.iadd(shadow_base, s.iadd(s.imul(iz, shadow_dim), ix)))
+    var blended = s.fma(s.fsub(raw_tr, s.float(1.0)), s.nclamp(strength, s.float(0.0), s.float(1.0)), s.float(1.0))
+    s.store(out, s.nclamp(blended, s.float(0.08), s.float(1.0)))
+    s.end_if()
+    s.end_if()
+    return s.load_f(out)

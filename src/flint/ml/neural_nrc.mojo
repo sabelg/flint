@@ -13,15 +13,20 @@ for online self-supervised global illumination caching:
 - MAX GPU batch inference kernel (`_nrc_infer_gpu_kernel` / `infer_batch_gpu`) + deterministic CPU path.
 """
 
+from std.atomic import Atomic
 from std.collections import List
 from std.ffi import external_call
 from std.math import exp, floor, isfinite, log, max, min, sqrt
-from std.memory import stack_allocation
+from std.memory import stack_allocation, unsafe_stack_allocation
+from std.sys import is_nvidia_gpu
 from std.utils import StaticTuple
-from max.gpu import global_idx
+from max.gpu import barrier, block_idx, global_idx, thread_idx
+from max.gpu.compute.mma import mma
 from max.gpu.host import DeviceBuffer, DeviceContext, HostBuffer
+from max.gpu.memory import AddressSpace
 from flint.core.math import Vec3
-from flint.ml.gpu import FP, _dptr, max_stream_handle
+from flint.ml.gpu import FP, TC_ACT_NONE, _dptr, launch_tc_matmul_dev, max_stream_handle
+from flint.ml.vk_interop import SharedGpuBuffer, SharedGpuTimeline
 
 # ---------------------------------------------------------------------------
 # NRC Architecture Constants
@@ -155,6 +160,33 @@ def unpack_radiance_f32(buf: List[Float32]) -> List[Vec3]:
     var out = List[Vec3](capacity=n)
     for i in range(n):
         out.append(Vec3(buf[i * 3], buf[i * 3 + 1], buf[i * 3 + 2]))
+    return out^
+
+
+comptime NRC_TRAIN_SAMPLE_STRIDE: Int = 14
+
+
+def pack_train_samples_f32(samples: List[NrcTrainSample]) -> List[Float32]:
+    """Pack training suffixes into `[N * 14]` float32 (`pos3, norm3, view3, rough, tgt_rgb3, weight`)."""
+    var n = len(samples)
+    var out = List[Float32](length=n * NRC_TRAIN_SAMPLE_STRIDE, fill=Float32(0.0))
+    for i in range(n):
+        var b = i * NRC_TRAIN_SAMPLE_STRIDE
+        var q = samples[i].query
+        out[b + 0] = q.pos.x
+        out[b + 1] = q.pos.y
+        out[b + 2] = q.pos.z
+        out[b + 3] = q.normal.x
+        out[b + 4] = q.normal.y
+        out[b + 5] = q.normal.z
+        out[b + 6] = q.view_dir.x
+        out[b + 7] = q.view_dir.y
+        out[b + 8] = q.view_dir.z
+        out[b + 9] = q.roughness
+        out[b + 10] = samples[i].target_rgb.x
+        out[b + 11] = samples[i].target_rgb.y
+        out[b + 12] = samples[i].target_rgb.z
+        out[b + 13] = samples[i].weight
     return out^
 
 
@@ -340,6 +372,432 @@ def _nrc_infer_gpu_kernel(
 
 
 # ---------------------------------------------------------------------------
+# Tensor-Core `mma` Fully-Fused TC-NRC Forward & GPU-Resident Training Kernels
+# ---------------------------------------------------------------------------
+
+comptime NRC_TC_TILE_ROWS: Int = 64
+comptime NRC_TC_THREADS: Int = 128
+
+
+@always_inline
+def _tc_fused_hidden_layer(
+    tid: Int,
+    sm_in: Pointer[BFloat16, MutUntrackedOrigin, address_space=AddressSpace.SHARED],
+    sm_out: Pointer[BFloat16, MutUntrackedOrigin, address_space=AddressSpace.SHARED],
+    sm_w: Pointer[BFloat16, MutUntrackedOrigin, address_space=AddressSpace.SHARED],
+    mlp_params: FP,
+    w_off: Int,
+    b_off: Int,
+):
+    """Execute one 64x64 hidden layer + ReLU inside shared memory using warp `mma` Tensor Cores."""
+    # Cooperatively stage W[64, 64] as BF16 into shared memory (32 elements/thread * 128 threads = 4096).
+    for step in range(32):
+        var idx = tid * 32 + step
+        sm_w[unsafe_offset=idx] = BFloat16(mlp_params.unsafe_offset(w_off + idx).unsafe_load())
+    barrier()
+
+    var w_id = tid // 32
+    var lane = tid % 32
+    var row = w_id * 16
+
+    comptime if is_nvidia_gpu():
+        var group = lane // 4
+        var pair = 2 * (lane % 4)
+        for col_tile in range(8):
+            var col = col_tile * 8
+            var acc = SIMD[DType.float32, 4](0)
+            for first in range(0, 64, 16):
+                var af = SIMD[DType.bfloat16, 8](0)
+                var bf = SIMD[DType.bfloat16, 4](0)
+                comptime for j in range(8):
+                    var r = row + group + 8 * ((j // 2) % 2)
+                    var inner = first + pair + (j % 2) + 8 * (j // 4)
+                    af[j] = sm_in[unsafe_offset=r * 64 + inner]
+                comptime for j in range(4):
+                    var inner = first + pair + (j % 2) + 8 * (j // 2)
+                    var cc = col + group
+                    bf[j] = sm_w[unsafe_offset=cc * 64 + inner]
+                var prev = acc
+                mma(acc, af, bf, prev)
+            comptime for j in range(4):
+                var r = row + group + 8 * (j // 2)
+                var cc = col + pair + (j % 2)
+                var v = acc[j] + mlp_params.unsafe_offset(b_off + cc).unsafe_load()
+                sm_out[unsafe_offset=r * 64 + cc] = BFloat16(max(Float32(0.0), v))
+    else:
+        for col_tile in range(8):
+            var col = col_tile * 8
+            for j in range(lane, 128, 32):
+                var r = row + j // 8
+                var cc = col + j % 8
+                var acc_s = mlp_params.unsafe_offset(b_off + cc).unsafe_load()
+                for kk in range(64):
+                    acc_s += Float32(sm_in[unsafe_offset=r * 64 + kk]) * Float32(sm_w[unsafe_offset=cc * 64 + kk])
+                sm_out[unsafe_offset=r * 64 + cc] = BFloat16(max(Float32(0.0), acc_s))
+    barrier()
+
+
+def _nrc_tc_infer_gpu_kernel(
+    queries: FP,     # [N * 10]
+    hash_table: FP,  # [16 * hash_size * 2]
+    mlp_params: FP,  # [NRC_MLP_PARAM_COUNT]
+    out_rgb: FP,     # [N * 3]
+    num_queries: Int32,
+    hash_size: Int32,
+    bbox_min_x: Float32,
+    bbox_min_y: Float32,
+    bbox_min_z: Float32,
+    inv_extent_x: Float32,
+    inv_extent_y: Float32,
+    inv_extent_z: Float32,
+    base_res: Float32,
+    growth: Float32,
+):
+    """Fully-fused 64-query warp-cooperative Tensor-Core `mma` TC-NRC inference kernel.
+
+    All 3 hidden layers (64->64->64->64) run entirely in shared memory via BF16 `mma`
+    16x8x16 Tensor Core instructions with zero intermediate activation VRAM traffic.
+    """
+    var tid = Int(thread_idx.x)
+    var block_row = Int(block_idx.x) * NRC_TC_TILE_ROWS
+    var nq = Int(num_queries)
+
+    var sm_a = unsafe_stack_allocation[NRC_TC_TILE_ROWS * 64, BFloat16, address_space=AddressSpace.SHARED]()
+    var sm_b = unsafe_stack_allocation[NRC_TC_TILE_ROWS * 64, BFloat16, address_space=AddressSpace.SHARED]()
+    var sm_w = unsafe_stack_allocation[64 * 64, BFloat16, address_space=AddressSpace.SHARED]()
+
+    # Stage 0: Encode 64 queries (16-level spatial hash + 32-dim SH9/roughness aux) into `sm_a`.
+    if tid < NRC_TC_TILE_ROWS:
+        var q_idx = block_row + tid
+        var dst_row = tid * 64
+        if q_idx < nq:
+            var qb = q_idx * 10
+            var px = _clamp((queries.unsafe_offset(qb).unsafe_load() - bbox_min_x) * inv_extent_x, Float32(0.0), Float32(0.9999))
+            var py = _clamp((queries.unsafe_offset(qb + 1).unsafe_load() - bbox_min_y) * inv_extent_y, Float32(0.0), Float32(0.9999))
+            var pz = _clamp((queries.unsafe_offset(qb + 2).unsafe_load() - bbox_min_z) * inv_extent_z, Float32(0.0), Float32(0.9999))
+            var nx = queries.unsafe_offset(qb + 3).unsafe_load()
+            var ny = queries.unsafe_offset(qb + 4).unsafe_load()
+            var nz = queries.unsafe_offset(qb + 5).unsafe_load()
+            var vx = queries.unsafe_offset(qb + 6).unsafe_load()
+            var vy = queries.unsafe_offset(qb + 7).unsafe_load()
+            var vz = queries.unsafe_offset(qb + 8).unsafe_load()
+            var rough = queries.unsafe_offset(qb + 9).unsafe_load()
+            var a0 = stack_allocation[NRC_INPUT_DIM, Float32]()
+            var a0p = FP(unsafe_from_address=Int(a0))
+            _encode_hash_grid_sample(px, py, pz, hash_table, Int(hash_size), base_res, growth, a0p)
+            _encode_aux_features(px, py, pz, nx, ny, nz, vx, vy, vz, rough, a0p.unsafe_offset(NRC_HASH_FEAT_DIM))
+            for i in range(NRC_INPUT_DIM):
+                sm_a[unsafe_offset=dst_row + i] = BFloat16(a0[unsafe_offset=i])
+        else:
+            for i in range(NRC_INPUT_DIM):
+                sm_a[unsafe_offset=dst_row + i] = BFloat16(0.0)
+    barrier()
+
+    # Stages 1..3: Fused Tensor-Core `mma` hidden layers in shared memory (zero VRAM writes).
+    _tc_fused_hidden_layer(tid, sm_a, sm_b, sm_w, mlp_params, _OFF_W0, _OFF_B0)
+    _tc_fused_hidden_layer(tid, sm_b, sm_a, sm_w, mlp_params, _OFF_W1, _OFF_B1)
+    _tc_fused_hidden_layer(tid, sm_a, sm_b, sm_w, mlp_params, _OFF_W2, _OFF_B2)
+
+    # Stage 4: Output projection 64 -> 3 + softplus non-negative RGB irradiance.
+    if tid < NRC_TC_TILE_ROWS:
+        var q_idx = block_row + tid
+        if q_idx < nq:
+            var src_row = tid * 64
+            var ob = q_idx * 3
+            for o in range(NRC_OUTPUT_DIM):
+                var acc = mlp_params.unsafe_offset(_OFF_B3 + o).unsafe_load()
+                var wb = _OFF_W3 + o * NRC_HIDDEN_DIM
+                for i in range(NRC_HIDDEN_DIM):
+                    acc += mlp_params.unsafe_offset(wb + i).unsafe_load() * Float32(sm_b[unsafe_offset=src_row + i])
+                out_rgb.unsafe_offset(ob + o).unsafe_store(_softplus(acc))
+
+
+def _nrc_zero_f32_gpu_kernel(buf: FP, n: Int32):
+    var i = Int(global_idx.x)
+    if i < Int(n):
+        buf.unsafe_offset(i).unsafe_store(Float32(0.0))
+
+
+def _nrc_encode_train_gpu_kernel(
+    samples: FP,     # [N * 14]
+    hash_table: FP,  # [16 * hash_size * 2]
+    out_a0: FP,      # [N * 64]
+    num_samples: Int32,
+    hash_size: Int32,
+    bbox_min_x: Float32,
+    bbox_min_y: Float32,
+    bbox_min_z: Float32,
+    inv_extent_x: Float32,
+    inv_extent_y: Float32,
+    inv_extent_z: Float32,
+    base_res: Float32,
+    growth: Float32,
+):
+    var s = Int(global_idx.x)
+    if s >= Int(num_samples):
+        return
+    var sb = s * NRC_TRAIN_SAMPLE_STRIDE
+    var px = _clamp((samples.unsafe_offset(sb).unsafe_load() - bbox_min_x) * inv_extent_x, Float32(0.0), Float32(0.9999))
+    var py = _clamp((samples.unsafe_offset(sb + 1).unsafe_load() - bbox_min_y) * inv_extent_y, Float32(0.0), Float32(0.9999))
+    var pz = _clamp((samples.unsafe_offset(sb + 2).unsafe_load() - bbox_min_z) * inv_extent_z, Float32(0.0), Float32(0.9999))
+    var nx = samples.unsafe_offset(sb + 3).unsafe_load()
+    var ny = samples.unsafe_offset(sb + 4).unsafe_load()
+    var nz = samples.unsafe_offset(sb + 5).unsafe_load()
+    var vx = samples.unsafe_offset(sb + 6).unsafe_load()
+    var vy = samples.unsafe_offset(sb + 7).unsafe_load()
+    var vz = samples.unsafe_offset(sb + 8).unsafe_load()
+    var rough = samples.unsafe_offset(sb + 9).unsafe_load()
+    var dst = out_a0.unsafe_offset(s * NRC_INPUT_DIM)
+    _encode_hash_grid_sample(px, py, pz, hash_table, Int(hash_size), base_res, growth, dst)
+    _encode_aux_features(px, py, pz, nx, ny, nz, vx, vy, vz, rough, dst.unsafe_offset(NRC_HASH_FEAT_DIM))
+
+
+def _nrc_relu_fwd_gpu_kernel(z_in: FP, a_out: FP, n: Int32):
+    var i = Int(global_idx.x)
+    if i < Int(n):
+        a_out.unsafe_offset(i).unsafe_store(max(Float32(0.0), z_in.unsafe_offset(i).unsafe_load()))
+
+
+def _nrc_out_loss_bwd_gpu_kernel(
+    a3: FP,          # [N * 64]
+    mlp_params: FP,  # [NRC_MLP_PARAM_COUNT]
+    samples: FP,     # [N * 14]
+    out_da3: FP,     # [N * 64]
+    out_dz4: FP,     # [N * 3]
+    out_loss: FP,    # [N] per-sample MSE
+    num_samples: Int32,
+):
+    """Layer 3 forward (64->3 + softplus), MSE loss, and exact Layer 3 activation gradient `dA3`."""
+    var s = Int(global_idx.x)
+    var n = Int(num_samples)
+    if s >= n:
+        return
+    var sb = s * NRC_TRAIN_SAMPLE_STRIDE
+    var tgt_r = samples.unsafe_offset(sb + 10).unsafe_load()
+    var tgt_g = samples.unsafe_offset(sb + 11).unsafe_load()
+    var tgt_b = samples.unsafe_offset(sb + 12).unsafe_load()
+    var sw = max(Float32(0.0), samples.unsafe_offset(sb + 13).unsafe_load())
+    var inv_n = Float32(1.0) / Float32(max(1, n))
+    var ab = s * NRC_HIDDEN_DIM
+
+    var z4_0 = mlp_params.unsafe_offset(_OFF_B3 + 0).unsafe_load()
+    var z4_1 = mlp_params.unsafe_offset(_OFF_B3 + 1).unsafe_load()
+    var z4_2 = mlp_params.unsafe_offset(_OFF_B3 + 2).unsafe_load()
+    for i in range(NRC_HIDDEN_DIM):
+        var av = a3.unsafe_offset(ab + i).unsafe_load()
+        z4_0 += mlp_params.unsafe_offset(_OFF_W3 + 0 * NRC_HIDDEN_DIM + i).unsafe_load() * av
+        z4_1 += mlp_params.unsafe_offset(_OFF_W3 + 1 * NRC_HIDDEN_DIM + i).unsafe_load() * av
+        z4_2 += mlp_params.unsafe_offset(_OFF_W3 + 2 * NRC_HIDDEN_DIM + i).unsafe_load() * av
+
+    var p0 = _softplus(z4_0)
+    var p1 = _softplus(z4_1)
+    var p2 = _softplus(z4_2)
+    var e0 = p0 - tgt_r
+    var e1 = p1 - tgt_g
+    var e2 = p2 - tgt_b
+    out_loss.unsafe_offset(s).unsafe_store((e0 * e0 + e1 * e1 + e2 * e2) * (Float32(1.0) / Float32(3.0)) * inv_n)
+
+    var gscale = (Float32(2.0) / Float32(3.0)) * inv_n * sw
+    var g0 = e0 * gscale * _softplus_grad(z4_0)
+    var g1 = e1 * gscale * _softplus_grad(z4_1)
+    var g2 = e2 * gscale * _softplus_grad(z4_2)
+    out_dz4.unsafe_offset(s * 3 + 0).unsafe_store(g0)
+    out_dz4.unsafe_offset(s * 3 + 1).unsafe_store(g1)
+    out_dz4.unsafe_offset(s * 3 + 2).unsafe_store(g2)
+
+    for i in range(NRC_HIDDEN_DIM):
+        var da = (
+            g0 * mlp_params.unsafe_offset(_OFF_W3 + 0 * NRC_HIDDEN_DIM + i).unsafe_load()
+            + g1 * mlp_params.unsafe_offset(_OFF_W3 + 1 * NRC_HIDDEN_DIM + i).unsafe_load()
+            + g2 * mlp_params.unsafe_offset(_OFF_W3 + 2 * NRC_HIDDEN_DIM + i).unsafe_load()
+        )
+        out_da3.unsafe_offset(ab + i).unsafe_store(da)
+
+
+def _nrc_relu_bwd_gpu_kernel(da_in: FP, z_in: FP, dz_out: FP, n: Int32):
+    var i = Int(global_idx.x)
+    if i < Int(n):
+        var zv = z_in.unsafe_offset(i).unsafe_load()
+        dz_out.unsafe_offset(i).unsafe_store(da_in.unsafe_offset(i).unsafe_load() if zv > Float32(0.0) else Float32(0.0))
+
+
+def _nrc_tc_grad_w_gpu_kernel(
+    dz: FP,     # [B, M]
+    a_in: FP,   # [B, N]
+    dw_out: FP, # [M, N]
+    b_i: Int32,
+    m_i: Int32,
+    n_i: Int32,
+):
+    """Warp-cooperative BF16 Tensor-Core `mma` weight gradient `dW[M, N] = dZ[B, M]^T @ A[B, N]`."""
+    var b = Int(b_i)
+    var m = Int(m_i)
+    var n = Int(n_i)
+    var thread = Int(global_idx.x)
+    var lane = thread % 32
+    var tile = thread // 32
+    var tiles_n = (n + 7) // 8
+    var row = 16 * (tile // tiles_n)
+    var col = 8 * (tile % tiles_n)
+    if row >= m:
+        return
+
+    comptime if is_nvidia_gpu():
+        var acc = SIMD[DType.float32, 4](0)
+        var group = lane // 4
+        var pair = 2 * (lane % 4)
+        for first in range(0, b, 16):
+            var af = SIMD[DType.bfloat16, 8](0)
+            var bf = SIMD[DType.bfloat16, 4](0)
+            comptime for j in range(8):
+                var r = row + group + 8 * ((j // 2) % 2)
+                var inner = first + pair + (j % 2) + 8 * (j // 4)
+                if r < m and inner < b:
+                    af[j] = BFloat16(dz.unsafe_offset(inner * m + r).unsafe_load())
+            comptime for j in range(4):
+                var inner = first + pair + (j % 2) + 8 * (j // 2)
+                var cc = col + group
+                if cc < n and inner < b:
+                    bf[j] = BFloat16(a_in.unsafe_offset(inner * n + cc).unsafe_load())
+            var prev = acc
+            mma(acc, af, bf, prev)
+        comptime for j in range(4):
+            var r = row + group + 8 * (j // 2)
+            var cc = col + pair + (j % 2)
+            if r < m and cc < n:
+                dw_out.unsafe_offset(r * n + cc).unsafe_store(acc[j])
+    else:
+        for j in range(lane, 128, 32):
+            var r = row + j // 8
+            var cc = col + j % 8
+            if r < m and cc < n:
+                var s: Float32 = 0.0
+                for kk in range(b):
+                    s += dz.unsafe_offset(kk * m + r).unsafe_load() * a_in.unsafe_offset(kk * n + cc).unsafe_load()
+                dw_out.unsafe_offset(r * n + cc).unsafe_store(s)
+
+
+def _nrc_reduce_bias_gpu_kernel(dz: FP, db_out: FP, b_i: Int32, cols_i: Int32):
+    var col = Int(global_idx.x)
+    var cols = Int(cols_i)
+    if col >= cols:
+        return
+    var acc: Float32 = 0.0
+    var b = Int(b_i)
+    for r in range(b):
+        acc += dz.unsafe_offset(r * cols + col).unsafe_load()
+    db_out.unsafe_offset(col).unsafe_store(acc)
+
+
+def _nrc_reduce_loss_gpu_kernel(per_sample: FP, out_scalar: FP, n_i: Int32):
+    if Int(global_idx.x) != 0:
+        return
+    var acc: Float32 = 0.0
+    for i in range(Int(n_i)):
+        acc += per_sample.unsafe_offset(i).unsafe_load()
+    out_scalar.unsafe_offset(0).unsafe_store(acc)
+
+
+def _nrc_hash_grad_scatter_gpu_kernel(
+    samples: FP,    # [N * 14]
+    da0: FP,        # [N * 64]
+    hash_grad: FP,  # [16 * hash_size * 2]
+    num_samples: Int32,
+    hash_size: Int32,
+    bbox_min_x: Float32,
+    bbox_min_y: Float32,
+    bbox_min_z: Float32,
+    inv_extent_x: Float32,
+    inv_extent_y: Float32,
+    inv_extent_z: Float32,
+    base_res: Float32,
+    growth: Float32,
+):
+    """Atomic GPU trilinear gradient scatter from `dA0[:, 0..31]` into the 16-level spatial hash grid."""
+    var s = Int(global_idx.x)
+    if s >= Int(num_samples):
+        return
+    var sb = s * NRC_TRAIN_SAMPLE_STRIDE
+    var px = _clamp((samples.unsafe_offset(sb).unsafe_load() - bbox_min_x) * inv_extent_x, Float32(0.0), Float32(0.9999))
+    var py = _clamp((samples.unsafe_offset(sb + 1).unsafe_load() - bbox_min_y) * inv_extent_y, Float32(0.0), Float32(0.9999))
+    var pz = _clamp((samples.unsafe_offset(sb + 2).unsafe_load() - bbox_min_z) * inv_extent_z, Float32(0.0), Float32(0.9999))
+    var hs = Int(hash_size)
+    var level_stride = hs * NRC_FEATURES_PER_LEVEL
+    var res = base_res
+    var g_base = s * NRC_INPUT_DIM
+
+    for lvl in range(NRC_NUM_LEVELS):
+        var r = floor(res)
+        var sx = px * r
+        var sy = py * r
+        var sz = pz * r
+        var x0 = Int(floor(sx))
+        var y0 = Int(floor(sy))
+        var z0 = Int(floor(sz))
+        var fx = sx - Float32(x0)
+        var fy = sy - Float32(y0)
+        var fz = sz - Float32(z0)
+        var wx0 = Float32(1.0) - fx
+        var wy0 = Float32(1.0) - fy
+        var wz0 = Float32(1.0) - fz
+        var g0 = da0.unsafe_offset(g_base + lvl * 2).unsafe_load()
+        var g1 = da0.unsafe_offset(g_base + lvl * 2 + 1).unsafe_load()
+        var lbase = lvl * level_stride
+        for dz in range(2):
+            var wz = wz0 if dz == 0 else fz
+            for dy in range(2):
+                var wy = wy0 if dy == 0 else fy
+                for dx in range(2):
+                    var wx = wx0 if dx == 0 else fx
+                    var w = wx * wy * wz
+                    var h = _spatial_hash(x0 + dx, y0 + dy, z0 + dz, hs)
+                    var off0 = lbase + h * NRC_FEATURES_PER_LEVEL
+                    _ = Pointer[Atomic[Float32], MutAnyOrigin](
+                        unsafe_from_address=Int(hash_grad.unsafe_offset(off0))
+                    )[unsafe_offset=0].fetch_add(w * g0)
+                    _ = Pointer[Atomic[Float32], MutAnyOrigin](
+                        unsafe_from_address=Int(hash_grad.unsafe_offset(off0 + 1))
+                    )[unsafe_offset=0].fetch_add(w * g1)
+        res *= growth
+
+
+def _nrc_adam_ema_gpu_kernel(
+    w_live: FP,
+    w_ema: FP,
+    m_buf: FP,
+    v_buf: FP,
+    grad_buf: FP,
+    n_i: Int32,
+    lr: Float32,
+    inv_b1: Float32,
+    inv_b2: Float32,
+    ema_decay: Float32,
+    skip_zero_grad: Int32,
+):
+    """GPU-resident Adam + EMA weight update (dense for MLP, sparse-skipping for spatial hash grid)."""
+    var i = Int(global_idx.x)
+    if i >= Int(n_i):
+        return
+    var g_raw = grad_buf.unsafe_offset(i).unsafe_load()
+    if skip_zero_grad != 0 and g_raw == Float32(0.0):
+        return
+    var g = _clamp(g_raw, Float32(-10.0), Float32(10.0))
+    var beta1: Float32 = 0.9
+    var beta2: Float32 = 0.99
+    var eps: Float32 = 1.0e-8
+    var m = beta1 * m_buf.unsafe_offset(i).unsafe_load() + (Float32(1.0) - beta1) * g
+    var v = beta2 * v_buf.unsafe_offset(i).unsafe_load() + (Float32(1.0) - beta2) * g * g
+    m_buf.unsafe_offset(i).unsafe_store(m)
+    v_buf.unsafe_offset(i).unsafe_store(v)
+    var updated = w_live.unsafe_offset(i).unsafe_load() - lr * (m * inv_b1) / (sqrt(v * inv_b2) + eps)
+    w_live.unsafe_offset(i).unsafe_store(updated)
+    var prev_ema = w_ema.unsafe_offset(i).unsafe_load()
+    w_ema.unsafe_offset(i).unsafe_store(ema_decay * prev_ema + (Float32(1.0) - ema_decay) * updated)
+    if skip_zero_grad != 0:
+        grad_buf.unsafe_offset(i).unsafe_store(Float32(0.0))
+
+
+# ---------------------------------------------------------------------------
 # NeuralRadianceCache: Online Self-Supervised Training + EMA + Scene-Cut Reset
 # ---------------------------------------------------------------------------
 
@@ -376,17 +834,48 @@ struct NeuralRadianceCache(Movable):
     var gpu_ctx: Optional[DeviceContext]
     var gpu_stream: Int
     var d_hash: Optional[DeviceBuffer[DType.float32]]
+    var d_hash_ema: Optional[DeviceBuffer[DType.float32]]
     var d_mlp: Optional[DeviceBuffer[DType.float32]]
+    var d_mlp_ema: Optional[DeviceBuffer[DType.float32]]
+    var d_mlp_m: Optional[DeviceBuffer[DType.float32]]
+    var d_mlp_v: Optional[DeviceBuffer[DType.float32]]
+    var d_mlp_grad: Optional[DeviceBuffer[DType.float32]]
+    var d_hash_m: Optional[DeviceBuffer[DType.float32]]
+    var d_hash_v: Optional[DeviceBuffer[DType.float32]]
+    var d_hash_grad: Optional[DeviceBuffer[DType.float32]]
     var h_hash: Optional[HostBuffer[DType.float32]]
     var h_mlp: Optional[HostBuffer[DType.float32]]
     var d_q: Optional[DeviceBuffer[DType.float32]]
     var d_out: Optional[DeviceBuffer[DType.float32]]
     var h_q: Optional[HostBuffer[DType.float32]]
     var h_out: Optional[HostBuffer[DType.float32]]
+    var d_train_samples: Optional[DeviceBuffer[DType.float32]]
+    var h_train_samples: Optional[HostBuffer[DType.float32]]
+    var d_a0: Optional[DeviceBuffer[DType.float32]]
+    var d_z1: Optional[DeviceBuffer[DType.float32]]
+    var d_a1: Optional[DeviceBuffer[DType.float32]]
+    var d_z2: Optional[DeviceBuffer[DType.float32]]
+    var d_a2: Optional[DeviceBuffer[DType.float32]]
+    var d_z3: Optional[DeviceBuffer[DType.float32]]
+    var d_a3: Optional[DeviceBuffer[DType.float32]]
+    var d_da3: Optional[DeviceBuffer[DType.float32]]
+    var d_dz4: Optional[DeviceBuffer[DType.float32]]
+    var d_dz3: Optional[DeviceBuffer[DType.float32]]
+    var d_da2: Optional[DeviceBuffer[DType.float32]]
+    var d_dz2: Optional[DeviceBuffer[DType.float32]]
+    var d_da1: Optional[DeviceBuffer[DType.float32]]
+    var d_dz1: Optional[DeviceBuffer[DType.float32]]
+    var d_da0: Optional[DeviceBuffer[DType.float32]]
+    var d_loss_vec: Optional[DeviceBuffer[DType.float32]]
+    var d_loss_scalar: Optional[DeviceBuffer[DType.float32]]
+    var h_loss_scalar: Optional[HostBuffer[DType.float32]]
     var gpu_q_cap: Int
+    var gpu_train_cap: Int
     var gpu_weights_dirty: Bool
     var gpu_weights_ema: Bool
     var gpu_weight_uploads: Int
+    var tc_infer_dispatches: Int
+    var gpu_train_steps: Int
 
     def __init__(
         out self,
@@ -426,33 +915,93 @@ struct NeuralRadianceCache(Movable):
         self.gpu_ctx = None
         self.gpu_stream = 0
         self.d_hash = None
+        self.d_hash_ema = None
         self.d_mlp = None
+        self.d_mlp_ema = None
+        self.d_mlp_m = None
+        self.d_mlp_v = None
+        self.d_mlp_grad = None
+        self.d_hash_m = None
+        self.d_hash_v = None
+        self.d_hash_grad = None
         self.h_hash = None
         self.h_mlp = None
         self.d_q = None
         self.d_out = None
         self.h_q = None
         self.h_out = None
+        self.d_train_samples = None
+        self.h_train_samples = None
+        self.d_a0 = None
+        self.d_z1 = None
+        self.d_a1 = None
+        self.d_z2 = None
+        self.d_a2 = None
+        self.d_z3 = None
+        self.d_a3 = None
+        self.d_da3 = None
+        self.d_dz4 = None
+        self.d_dz3 = None
+        self.d_da2 = None
+        self.d_dz2 = None
+        self.d_da1 = None
+        self.d_dz1 = None
+        self.d_da0 = None
+        self.d_loss_vec = None
+        self.d_loss_scalar = None
+        self.h_loss_scalar = None
         self.gpu_q_cap = 0
+        self.gpu_train_cap = 0
         self.gpu_weights_dirty = True
         self.gpu_weights_ema = True
         self.gpu_weight_uploads = 0
+        self.tc_infer_dispatches = 0
+        self.gpu_train_steps = 0
 
         self._init_weights(seed)
 
     def attach_gpu_context(mut self, ctx: DeviceContext):
-        """Attach a shared persistent MAX GPU `DeviceContext` (reused across all GPU inference calls)."""
+        """Attach a shared persistent MAX GPU `DeviceContext` (reused across all GPU inference/train calls)."""
         self.gpu_ctx = ctx
         self.gpu_stream = max_stream_handle(ctx)
         self.d_hash = None
+        self.d_hash_ema = None
         self.d_mlp = None
+        self.d_mlp_ema = None
+        self.d_mlp_m = None
+        self.d_mlp_v = None
+        self.d_mlp_grad = None
+        self.d_hash_m = None
+        self.d_hash_v = None
+        self.d_hash_grad = None
         self.h_hash = None
         self.h_mlp = None
         self.d_q = None
         self.d_out = None
         self.h_q = None
         self.h_out = None
+        self.d_train_samples = None
+        self.h_train_samples = None
+        self.d_a0 = None
+        self.d_z1 = None
+        self.d_a1 = None
+        self.d_z2 = None
+        self.d_a2 = None
+        self.d_z3 = None
+        self.d_a3 = None
+        self.d_da3 = None
+        self.d_dz4 = None
+        self.d_dz3 = None
+        self.d_da2 = None
+        self.d_dz2 = None
+        self.d_da1 = None
+        self.d_dz1 = None
+        self.d_da0 = None
+        self.d_loss_vec = None
+        self.d_loss_scalar = None
+        self.h_loss_scalar = None
         self.gpu_q_cap = 0
+        self.gpu_train_cap = 0
         self.gpu_weights_dirty = True
 
     def stream_handle(self) -> Int:
@@ -580,23 +1129,91 @@ struct NeuralRadianceCache(Movable):
             self.gpu_ctx = ctx^
         ref ctx = self.gpu_ctx.value()
         var htotal = len(self.hash_live)
-        if not self.d_hash or not self.d_mlp:
+        if not self.d_hash or not self.d_mlp or not self.d_hash_ema or not self.d_mlp_ema:
             self.h_hash = ctx.enqueue_create_host_buffer[DType.float32](htotal)
             self.h_mlp = ctx.enqueue_create_host_buffer[DType.float32](NRC_MLP_PARAM_COUNT)
             self.d_hash = ctx.enqueue_create_buffer[DType.float32](htotal)
+            self.d_hash_ema = ctx.enqueue_create_buffer[DType.float32](htotal)
             self.d_mlp = ctx.enqueue_create_buffer[DType.float32](NRC_MLP_PARAM_COUNT)
+            self.d_mlp_ema = ctx.enqueue_create_buffer[DType.float32](NRC_MLP_PARAM_COUNT)
+            self.d_mlp_m = ctx.enqueue_create_buffer[DType.float32](NRC_MLP_PARAM_COUNT)
+            self.d_mlp_v = ctx.enqueue_create_buffer[DType.float32](NRC_MLP_PARAM_COUNT)
+            self.d_mlp_grad = ctx.enqueue_create_buffer[DType.float32](NRC_MLP_PARAM_COUNT)
+            self.d_hash_m = ctx.enqueue_create_buffer[DType.float32](htotal)
+            self.d_hash_v = ctx.enqueue_create_buffer[DType.float32](htotal)
+            self.d_hash_grad = ctx.enqueue_create_buffer[DType.float32](htotal)
             ctx.synchronize()
             self.gpu_weights_dirty = True
-        if self.gpu_weights_dirty or self.gpu_weights_ema != use_ema:
-            var hash_src = Int(self.hash_ema.unsafe_ptr() if use_ema else self.hash_live.unsafe_ptr())
-            var mlp_src = Int(self.mlp_ema.unsafe_ptr() if use_ema else self.mlp_live.unsafe_ptr())
-            _ = external_call["memcpy", Int](Int(self.h_hash.value().unsafe_ptr()), hash_src, htotal * 4)
-            _ = external_call["memcpy", Int](Int(self.h_mlp.value().unsafe_ptr()), mlp_src, NRC_MLP_PARAM_COUNT * 4)
+        if self.gpu_weights_dirty:
+            _ = external_call["memcpy", Int](
+                Int(self.h_hash.value().unsafe_ptr()), Int(self.hash_live.unsafe_ptr()), htotal * 4
+            )
+            _ = external_call["memcpy", Int](
+                Int(self.h_mlp.value().unsafe_ptr()), Int(self.mlp_live.unsafe_ptr()), NRC_MLP_PARAM_COUNT * 4
+            )
             ctx.enqueue_copy(self.d_hash.value(), self.h_hash.value())
             ctx.enqueue_copy(self.d_mlp.value(), self.h_mlp.value())
+            ctx.synchronize()
+            _ = external_call["memcpy", Int](
+                Int(self.h_hash.value().unsafe_ptr()), Int(self.hash_ema.unsafe_ptr()), htotal * 4
+            )
+            _ = external_call["memcpy", Int](
+                Int(self.h_mlp.value().unsafe_ptr()), Int(self.mlp_ema.unsafe_ptr()), NRC_MLP_PARAM_COUNT * 4
+            )
+            ctx.enqueue_copy(self.d_hash_ema.value(), self.h_hash.value())
+            ctx.enqueue_copy(self.d_mlp_ema.value(), self.h_mlp.value())
+            var b = 256
+            ctx.enqueue_function[_nrc_zero_f32_gpu_kernel](
+                _dptr(self.d_mlp_m.value()), Int32(NRC_MLP_PARAM_COUNT),
+                grid_dim=(NRC_MLP_PARAM_COUNT + b - 1) // b, block_dim=b,
+            )
+            ctx.enqueue_function[_nrc_zero_f32_gpu_kernel](
+                _dptr(self.d_mlp_v.value()), Int32(NRC_MLP_PARAM_COUNT),
+                grid_dim=(NRC_MLP_PARAM_COUNT + b - 1) // b, block_dim=b,
+            )
+            ctx.enqueue_function[_nrc_zero_f32_gpu_kernel](
+                _dptr(self.d_hash_m.value()), Int32(htotal),
+                grid_dim=(htotal + b - 1) // b, block_dim=b,
+            )
+            ctx.enqueue_function[_nrc_zero_f32_gpu_kernel](
+                _dptr(self.d_hash_v.value()), Int32(htotal),
+                grid_dim=(htotal + b - 1) // b, block_dim=b,
+            )
+            ctx.enqueue_function[_nrc_zero_f32_gpu_kernel](
+                _dptr(self.d_hash_grad.value()), Int32(htotal),
+                grid_dim=(htotal + b - 1) // b, block_dim=b,
+            )
             self.gpu_weights_dirty = False
             self.gpu_weights_ema = use_ema
             self.gpu_weight_uploads += 1
+
+    def _ensure_gpu_train_scratch(mut self, batch_n: Int) raises:
+        ref ctx = self.gpu_ctx.value()
+        if batch_n <= self.gpu_train_cap and self.d_a0 and self.d_loss_scalar:
+            return
+        var cap = max(batch_n, 256)
+        self.gpu_train_cap = cap
+        self.h_train_samples = ctx.enqueue_create_host_buffer[DType.float32](cap * NRC_TRAIN_SAMPLE_STRIDE)
+        self.d_train_samples = ctx.enqueue_create_buffer[DType.float32](cap * NRC_TRAIN_SAMPLE_STRIDE)
+        self.d_a0 = ctx.enqueue_create_buffer[DType.float32](cap * NRC_INPUT_DIM)
+        self.d_z1 = ctx.enqueue_create_buffer[DType.float32](cap * NRC_HIDDEN_DIM)
+        self.d_a1 = ctx.enqueue_create_buffer[DType.float32](cap * NRC_HIDDEN_DIM)
+        self.d_z2 = ctx.enqueue_create_buffer[DType.float32](cap * NRC_HIDDEN_DIM)
+        self.d_a2 = ctx.enqueue_create_buffer[DType.float32](cap * NRC_HIDDEN_DIM)
+        self.d_z3 = ctx.enqueue_create_buffer[DType.float32](cap * NRC_HIDDEN_DIM)
+        self.d_a3 = ctx.enqueue_create_buffer[DType.float32](cap * NRC_HIDDEN_DIM)
+        self.d_da3 = ctx.enqueue_create_buffer[DType.float32](cap * NRC_HIDDEN_DIM)
+        self.d_dz4 = ctx.enqueue_create_buffer[DType.float32](cap * NRC_OUTPUT_DIM)
+        self.d_dz3 = ctx.enqueue_create_buffer[DType.float32](cap * NRC_HIDDEN_DIM)
+        self.d_da2 = ctx.enqueue_create_buffer[DType.float32](cap * NRC_HIDDEN_DIM)
+        self.d_dz2 = ctx.enqueue_create_buffer[DType.float32](cap * NRC_HIDDEN_DIM)
+        self.d_da1 = ctx.enqueue_create_buffer[DType.float32](cap * NRC_HIDDEN_DIM)
+        self.d_dz1 = ctx.enqueue_create_buffer[DType.float32](cap * NRC_HIDDEN_DIM)
+        self.d_da0 = ctx.enqueue_create_buffer[DType.float32](cap * NRC_INPUT_DIM)
+        self.d_loss_vec = ctx.enqueue_create_buffer[DType.float32](cap)
+        self.d_loss_scalar = ctx.enqueue_create_buffer[DType.float32](1)
+        self.h_loss_scalar = ctx.enqueue_create_host_buffer[DType.float32](1)
+        ctx.synchronize()
 
     def infer_device_buffers_gpu(
         mut self,
@@ -605,8 +1222,10 @@ struct NeuralRadianceCache(Movable):
         n: Int,
         use_ema: Bool = True,
         sync: Bool = False,
+        use_tensor_cores: Bool = False,
     ) raises:
-        """Run `_nrc_infer_gpu_kernel` directly on GPU device pointers (zero-copy `SharedGpuBuffer` compatible)."""
+        """Run NRC inference directly on GPU device pointers (zero-copy `SharedGpuBuffer` compatible).
+        Pass `use_tensor_cores=True` (or call `infer_device_buffers_tc_gpu`) for the fused BF16 `mma` kernel."""
         if n <= 0:
             return
         self._ensure_gpu_weights(use_ema)
@@ -614,30 +1233,70 @@ struct NeuralRadianceCache(Movable):
         var ex = max(Float32(1.0e-3), self.bbox_max.x - self.bbox_min.x)
         var ey = max(Float32(1.0e-3), self.bbox_max.y - self.bbox_min.y)
         var ez = max(Float32(1.0e-3), self.bbox_max.z - self.bbox_min.z)
-        var block = 128
-        var grid = (n + block - 1) // block
-        ctx.enqueue_function[_nrc_infer_gpu_kernel](
-            d_queries,
-            _dptr(self.d_hash.value()),
-            _dptr(self.d_mlp.value()),
-            d_out,
-            Int32(n),
-            Int32(self.hash_size),
-            self.bbox_min.x,
-            self.bbox_min.y,
-            self.bbox_min.z,
-            Float32(1.0) / ex,
-            Float32(1.0) / ey,
-            Float32(1.0) / ez,
-            self.base_res,
-            self.growth,
-            grid_dim=grid,
-            block_dim=block,
-        )
+        var h_ptr = _dptr(self.d_hash_ema.value()) if use_ema else _dptr(self.d_hash.value())
+        var m_ptr = _dptr(self.d_mlp_ema.value()) if use_ema else _dptr(self.d_mlp.value())
+        if use_tensor_cores:
+            var tiles = (n + NRC_TC_TILE_ROWS - 1) // NRC_TC_TILE_ROWS
+            ctx.enqueue_function[_nrc_tc_infer_gpu_kernel](
+                d_queries,
+                h_ptr,
+                m_ptr,
+                d_out,
+                Int32(n),
+                Int32(self.hash_size),
+                self.bbox_min.x,
+                self.bbox_min.y,
+                self.bbox_min.z,
+                Float32(1.0) / ex,
+                Float32(1.0) / ey,
+                Float32(1.0) / ez,
+                self.base_res,
+                self.growth,
+                grid_dim=tiles,
+                block_dim=NRC_TC_THREADS,
+            )
+            self.tc_infer_dispatches += 1
+        else:
+            var block = 128
+            var grid = (n + block - 1) // block
+            ctx.enqueue_function[_nrc_infer_gpu_kernel](
+                d_queries,
+                h_ptr,
+                m_ptr,
+                d_out,
+                Int32(n),
+                Int32(self.hash_size),
+                self.bbox_min.x,
+                self.bbox_min.y,
+                self.bbox_min.z,
+                Float32(1.0) / ex,
+                Float32(1.0) / ey,
+                Float32(1.0) / ez,
+                self.base_res,
+                self.growth,
+                grid_dim=grid,
+                block_dim=block,
+            )
         if sync:
             ctx.synchronize()
 
-    def infer_batch_gpu(mut self, queries: List[NrcQuery], use_ema: Bool = True) raises -> List[Vec3]:
+    def infer_device_buffers_tc_gpu(
+        mut self,
+        d_queries: FP,
+        d_out: FP,
+        n: Int,
+        use_ema: Bool = True,
+        sync: Bool = False,
+    ) raises:
+        """Run fully-fused BF16 Tensor-Core `mma` TC-NRC inference directly on GPU VRAM pointers."""
+        self.infer_device_buffers_gpu(d_queries, d_out, n, use_ema=use_ema, sync=sync, use_tensor_cores=True)
+
+    def infer_batch_gpu(
+        mut self,
+        queries: List[NrcQuery],
+        use_ema: Bool = True,
+        use_tensor_cores: Bool = False,
+    ) raises -> List[Vec3]:
         """Batch MAX GPU inference reusing the persistent shared `DeviceContext` and resident weights."""
         var n = len(queries)
         if n == 0:
@@ -661,7 +1320,14 @@ struct NeuralRadianceCache(Movable):
             self.d_q.value().create_sub_buffer[DType.float32](0, n * 10),
             self.h_q.value().create_sub_buffer[DType.float32](0, n * 10),
         )
-        self.infer_device_buffers_gpu(_dptr(self.d_q.value()), _dptr(self.d_out.value()), n, use_ema=use_ema, sync=False)
+        self.infer_device_buffers_gpu(
+            _dptr(self.d_q.value()),
+            _dptr(self.d_out.value()),
+            n,
+            use_ema=use_ema,
+            sync=False,
+            use_tensor_cores=use_tensor_cores,
+        )
         ctx.enqueue_copy(
             self.h_out.value().create_sub_buffer[DType.float32](0, n * 3),
             self.d_out.value().create_sub_buffer[DType.float32](0, n * 3),
@@ -673,6 +1339,280 @@ struct NeuralRadianceCache(Movable):
         for i in range(n):
             out.append(Vec3(h_out[i * 3], h_out[i * 3 + 1], h_out[i * 3 + 2]))
         return out^
+
+    def infer_batch_tc_gpu(mut self, queries: List[NrcQuery], use_ema: Bool = True) raises -> List[Vec3]:
+        """Batch fully-fused BF16 Tensor-Core `mma` TC-NRC inference on MAX GPU."""
+        return self.infer_batch_gpu(queries, use_ema=use_ema, use_tensor_cores=True)
+
+    def train_device_buffers_tc_gpu(
+        mut self,
+        d_samples: FP,
+        n: Int,
+        lr: Float32 = 1.0e-2,
+        sync: Bool = False,
+    ) raises:
+        """100% GPU-resident Tensor-Core `mma` forward + backward + atomic hash scatter + Adam/EMA step.
+
+        Executes directly on GPU VRAM (`SharedGpuBuffer` compatible) with zero host copies.
+        """
+        if n <= 0:
+            return
+        self._ensure_gpu_weights(use_ema=False)
+        self._ensure_gpu_train_scratch(n)
+        ref ctx = self.gpu_ctx.value()
+
+        self.step += 1
+        self.gpu_train_steps += 1
+        var ex = max(Float32(1.0e-3), self.bbox_max.x - self.bbox_min.x)
+        var ey = max(Float32(1.0e-3), self.bbox_max.y - self.bbox_min.y)
+        var ez = max(Float32(1.0e-3), self.bbox_max.z - self.bbox_min.z)
+        var inv_ex = Float32(1.0) / ex
+        var inv_ey = Float32(1.0) / ey
+        var inv_ez = Float32(1.0) / ez
+
+        var h_live = _dptr(self.d_hash.value())
+        var h_ema = _dptr(self.d_hash_ema.value())
+        var m_live = _dptr(self.d_mlp.value())
+        var m_ema = _dptr(self.d_mlp_ema.value())
+        var m_grad = _dptr(self.d_mlp_grad.value())
+        var p_a0 = _dptr(self.d_a0.value())
+        var p_z1 = _dptr(self.d_z1.value())
+        var p_a1 = _dptr(self.d_a1.value())
+        var p_z2 = _dptr(self.d_z2.value())
+        var p_a2 = _dptr(self.d_a2.value())
+        var p_z3 = _dptr(self.d_z3.value())
+        var p_a3 = _dptr(self.d_a3.value())
+        var p_da3 = _dptr(self.d_da3.value())
+        var p_dz4 = _dptr(self.d_dz4.value())
+        var p_dz3 = _dptr(self.d_dz3.value())
+        var p_da2 = _dptr(self.d_da2.value())
+        var p_dz2 = _dptr(self.d_dz2.value())
+        var p_da1 = _dptr(self.d_da1.value())
+        var p_dz1 = _dptr(self.d_dz1.value())
+        var p_da0 = _dptr(self.d_da0.value())
+        var p_loss_v = _dptr(self.d_loss_vec.value())
+        var p_loss_s = _dptr(self.d_loss_scalar.value())
+
+        var blk = 128
+        var n_hid_elems = n * NRC_HIDDEN_DIM
+        var grid_s = (n + blk - 1) // blk
+        var grid_h = (n_hid_elems + blk - 1) // blk
+
+        # 1. Encode 16-level spatial hash + 32-dim SH9/roughness aux features on GPU
+        ctx.enqueue_function[_nrc_encode_train_gpu_kernel](
+            d_samples, h_live, p_a0, Int32(n), Int32(self.hash_size),
+            self.bbox_min.x, self.bbox_min.y, self.bbox_min.z,
+            inv_ex, inv_ey, inv_ez, self.base_res, self.growth,
+            grid_dim=grid_s, block_dim=blk,
+        )
+
+        # 2. Forward Layers 0..2 on Tensor Cores (`mma` BF16) + ReLU
+        launch_tc_matmul_dev[True](
+            ctx, p_a0, m_live.unsafe_offset(_OFF_W0), p_z1, m_live.unsafe_offset(_OFF_B0),
+            True, n, NRC_INPUT_DIM, NRC_HIDDEN_DIM, TC_ACT_NONE,
+        )
+        ctx.enqueue_function[_nrc_relu_fwd_gpu_kernel](p_z1, p_a1, Int32(n_hid_elems), grid_dim=grid_h, block_dim=blk)
+
+        launch_tc_matmul_dev[True](
+            ctx, p_a1, m_live.unsafe_offset(_OFF_W1), p_z2, m_live.unsafe_offset(_OFF_B1),
+            True, n, NRC_HIDDEN_DIM, NRC_HIDDEN_DIM, TC_ACT_NONE,
+        )
+        ctx.enqueue_function[_nrc_relu_fwd_gpu_kernel](p_z2, p_a2, Int32(n_hid_elems), grid_dim=grid_h, block_dim=blk)
+
+        launch_tc_matmul_dev[True](
+            ctx, p_a2, m_live.unsafe_offset(_OFF_W2), p_z3, m_live.unsafe_offset(_OFF_B2),
+            True, n, NRC_HIDDEN_DIM, NRC_HIDDEN_DIM, TC_ACT_NONE,
+        )
+        ctx.enqueue_function[_nrc_relu_fwd_gpu_kernel](p_z3, p_a3, Int32(n_hid_elems), grid_dim=grid_h, block_dim=blk)
+
+        # 3. Output layer 64->3 + MSE loss + dZ4 + dA3
+        ctx.enqueue_function[_nrc_out_loss_bwd_gpu_kernel](
+            p_a3, m_live, d_samples, p_da3, p_dz4, p_loss_v, Int32(n),
+            grid_dim=grid_s, block_dim=blk,
+        )
+        ctx.enqueue_function[_nrc_reduce_loss_gpu_kernel](p_loss_v, p_loss_s, Int32(n), grid_dim=1, block_dim=1)
+
+        # 4. Backward Layer 3 (`dW3 = dZ4^T @ A3`, `dB3 = sum(dZ4)`) via Tensor Cores
+        var w3_warps = ((NRC_OUTPUT_DIM + 15) // 16) * ((NRC_HIDDEN_DIM + 7) // 8)
+        ctx.enqueue_function[_nrc_tc_grad_w_gpu_kernel](
+            p_dz4, p_a3, m_grad.unsafe_offset(_OFF_W3), Int32(n), Int32(NRC_OUTPUT_DIM), Int32(NRC_HIDDEN_DIM),
+            grid_dim=(w3_warps * 32 + 127) // 128, block_dim=128,
+        )
+        ctx.enqueue_function[_nrc_reduce_bias_gpu_kernel](
+            p_dz4, m_grad.unsafe_offset(_OFF_B3), Int32(n), Int32(NRC_OUTPUT_DIM), grid_dim=1, block_dim=32,
+        )
+
+        # 5. Backward Layer 2 (`dZ3 = dA3 * (Z3 > 0)`, `dW2 = dZ3^T @ A2`, `dA2 = dZ3 @ W2`)
+        var h_warps = ((NRC_HIDDEN_DIM + 15) // 16) * ((NRC_HIDDEN_DIM + 7) // 8)
+        var h_grid_w = (h_warps * 32 + 127) // 128
+        ctx.enqueue_function[_nrc_relu_bwd_gpu_kernel](p_da3, p_z3, p_dz3, Int32(n_hid_elems), grid_dim=grid_h, block_dim=blk)
+        ctx.enqueue_function[_nrc_tc_grad_w_gpu_kernel](
+            p_dz3, p_a2, m_grad.unsafe_offset(_OFF_W2), Int32(n), Int32(NRC_HIDDEN_DIM), Int32(NRC_HIDDEN_DIM),
+            grid_dim=h_grid_w, block_dim=128,
+        )
+        ctx.enqueue_function[_nrc_reduce_bias_gpu_kernel](
+            p_dz3, m_grad.unsafe_offset(_OFF_B2), Int32(n), Int32(NRC_HIDDEN_DIM), grid_dim=1, block_dim=64,
+        )
+        launch_tc_matmul_dev[False](
+            ctx, p_dz3, m_live.unsafe_offset(_OFF_W2), p_da2, p_da2, False, n, NRC_HIDDEN_DIM, NRC_HIDDEN_DIM, TC_ACT_NONE,
+        )
+
+        # 6. Backward Layer 1 (`dZ2 = dA2 * (Z2 > 0)`, `dW1 = dZ2^T @ A1`, `dA1 = dZ2 @ W1`)
+        ctx.enqueue_function[_nrc_relu_bwd_gpu_kernel](p_da2, p_z2, p_dz2, Int32(n_hid_elems), grid_dim=grid_h, block_dim=blk)
+        ctx.enqueue_function[_nrc_tc_grad_w_gpu_kernel](
+            p_dz2, p_a1, m_grad.unsafe_offset(_OFF_W1), Int32(n), Int32(NRC_HIDDEN_DIM), Int32(NRC_HIDDEN_DIM),
+            grid_dim=h_grid_w, block_dim=128,
+        )
+        ctx.enqueue_function[_nrc_reduce_bias_gpu_kernel](
+            p_dz2, m_grad.unsafe_offset(_OFF_B1), Int32(n), Int32(NRC_HIDDEN_DIM), grid_dim=1, block_dim=64,
+        )
+        launch_tc_matmul_dev[False](
+            ctx, p_dz2, m_live.unsafe_offset(_OFF_W1), p_da1, p_da1, False, n, NRC_HIDDEN_DIM, NRC_HIDDEN_DIM, TC_ACT_NONE,
+        )
+
+        # 7. Backward Layer 0 (`dZ1 = dA1 * (Z1 > 0)`, `dW0 = dZ1^T @ A0`, `dA0 = dZ1 @ W0`)
+        ctx.enqueue_function[_nrc_relu_bwd_gpu_kernel](p_da1, p_z1, p_dz1, Int32(n_hid_elems), grid_dim=grid_h, block_dim=blk)
+        ctx.enqueue_function[_nrc_tc_grad_w_gpu_kernel](
+            p_dz1, p_a0, m_grad.unsafe_offset(_OFF_W0), Int32(n), Int32(NRC_HIDDEN_DIM), Int32(NRC_INPUT_DIM),
+            grid_dim=h_grid_w, block_dim=128,
+        )
+        ctx.enqueue_function[_nrc_reduce_bias_gpu_kernel](
+            p_dz1, m_grad.unsafe_offset(_OFF_B0), Int32(n), Int32(NRC_HIDDEN_DIM), grid_dim=1, block_dim=64,
+        )
+        launch_tc_matmul_dev[False](
+            ctx, p_dz1, m_live.unsafe_offset(_OFF_W0), p_da0, p_da0, False, n, NRC_HIDDEN_DIM, NRC_INPUT_DIM, TC_ACT_NONE,
+        )
+
+        # 8. Atomic GPU trilinear gradient scatter into 16-level spatial hash grid
+        ctx.enqueue_function[_nrc_hash_grad_scatter_gpu_kernel](
+            d_samples, p_da0, _dptr(self.d_hash_grad.value()), Int32(n), Int32(self.hash_size),
+            self.bbox_min.x, self.bbox_min.y, self.bbox_min.z,
+            inv_ex, inv_ey, inv_ez, self.base_res, self.growth,
+            grid_dim=grid_s, block_dim=blk,
+        )
+
+        # 9. GPU-resident Adam + EMA update for MLP weights and touched hash-grid entries
+        var beta1: Float32 = 0.9
+        var beta2: Float32 = 0.99
+        var b1_pow = Float32(1.0)
+        var b2_pow = Float32(1.0)
+        for _ in range(min(self.step, 1000)):
+            b1_pow *= beta1
+            b2_pow *= beta2
+        var inv_b1 = Float32(1.0) / max(Float32(1.0e-6), Float32(1.0) - b1_pow)
+        var inv_b2 = Float32(1.0) / max(Float32(1.0e-6), Float32(1.0) - b2_pow)
+
+        var ub = 256
+        ctx.enqueue_function[_nrc_adam_ema_gpu_kernel](
+            m_live, m_ema, _dptr(self.d_mlp_m.value()), _dptr(self.d_mlp_v.value()), m_grad,
+            Int32(NRC_MLP_PARAM_COUNT), lr, inv_b1, inv_b2, self.ema_decay, Int32(0),
+            grid_dim=(NRC_MLP_PARAM_COUNT + ub - 1) // ub, block_dim=ub,
+        )
+        var htotal = len(self.hash_live)
+        ctx.enqueue_function[_nrc_adam_ema_gpu_kernel](
+            h_live, h_ema, _dptr(self.d_hash_m.value()), _dptr(self.d_hash_v.value()), _dptr(self.d_hash_grad.value()),
+            Int32(htotal), lr * Float32(2.0), inv_b1, inv_b2, self.ema_decay, Int32(1),
+            grid_dim=(htotal + ub - 1) // ub, block_dim=ub,
+        )
+        if sync:
+            ctx.synchronize()
+
+    def train_step_tc_gpu(
+        mut self,
+        samples: List[NrcTrainSample],
+        lr: Float32 = 1.0e-2,
+    ) raises -> Float32:
+        """Upload sparse suffix batch and run one 100% GPU-resident Tensor-Core online Adam step; returns MSE."""
+        var n = len(samples)
+        if n == 0:
+            return Float32(0.0)
+        var packed = pack_train_samples_f32(samples)
+        self._ensure_gpu_weights(use_ema=False)
+        self._ensure_gpu_train_scratch(n)
+        ref ctx = self.gpu_ctx.value()
+        _ = external_call["memcpy", Int](
+            Int(self.h_train_samples.value().unsafe_ptr()),
+            Int(packed.unsafe_ptr()),
+            n * NRC_TRAIN_SAMPLE_STRIDE * 4,
+        )
+        var _ka_packed = Int(Pointer(to=packed))
+        _ = _ka_packed
+        ctx.enqueue_copy(
+            self.d_train_samples.value().create_sub_buffer[DType.float32](0, n * NRC_TRAIN_SAMPLE_STRIDE),
+            self.h_train_samples.value().create_sub_buffer[DType.float32](0, n * NRC_TRAIN_SAMPLE_STRIDE),
+        )
+        self.train_device_buffers_tc_gpu(_dptr(self.d_train_samples.value()), n, lr=lr, sync=False)
+        ctx.enqueue_copy(self.h_loss_scalar.value(), self.d_loss_scalar.value())
+        ctx.synchronize()
+        return self.h_loss_scalar.value()[0]
+
+    def sync_gpu_weights_to_host(mut self) raises:
+        """Download GPU-resident live & EMA weights back to host lists (for checkpointing/CPU parity)."""
+        if not self.gpu_ctx or not self.d_hash or not self.d_mlp or not self.d_hash_ema or not self.d_mlp_ema:
+            return
+        ref ctx = self.gpu_ctx.value()
+        var htotal = len(self.hash_live)
+        ctx.enqueue_copy(self.h_hash.value(), self.d_hash.value())
+        ctx.enqueue_copy(self.h_mlp.value(), self.d_mlp.value())
+        ctx.synchronize()
+        _ = external_call["memcpy", Int](
+            Int(self.hash_live.unsafe_ptr()), Int(self.h_hash.value().unsafe_ptr()), htotal * 4
+        )
+        _ = external_call["memcpy", Int](
+            Int(self.mlp_live.unsafe_ptr()), Int(self.h_mlp.value().unsafe_ptr()), NRC_MLP_PARAM_COUNT * 4
+        )
+        ctx.enqueue_copy(self.h_hash.value(), self.d_hash_ema.value())
+        ctx.enqueue_copy(self.h_mlp.value(), self.d_mlp_ema.value())
+        ctx.synchronize()
+        _ = external_call["memcpy", Int](
+            Int(self.hash_ema.unsafe_ptr()), Int(self.h_hash.value().unsafe_ptr()), htotal * 4
+        )
+        _ = external_call["memcpy", Int](
+            Int(self.mlp_ema.unsafe_ptr()), Int(self.h_mlp.value().unsafe_ptr()), NRC_MLP_PARAM_COUNT * 4
+        )
+
+    def execute_frame_zero_copy(
+        mut self,
+        mut timeline: SharedGpuTimeline,
+        wait_value: UInt64,
+        signal_value: UInt64,
+        queries_buf: SharedGpuBuffer,
+        num_queries: Int,
+        radiance_out_buf: SharedGpuBuffer,
+        train_suffix_buf: SharedGpuBuffer,
+        num_train_samples: Int,
+        lr: Float32 = 1.0e-2,
+        train_iters: Int = 1,
+    ) raises -> Bool:
+        """Full zero-copy per-frame TC-NRC pass synchronized with Vulkan via `SharedGpuTimeline`.
+
+        Waits on `wait_value` on MAX GPU's stream, executes `train_iters` GPU-resident Tensor-Core
+        Adam steps on `train_suffix_buf`, runs fully-fused Tensor-Core inference from `queries_buf`
+        into `radiance_out_buf`, and signals `signal_value` for Vulkan SVGF/ReSTIR GI consumption.
+        """
+        self._ensure_gpu_weights(use_ema=True)
+        var st = self.gpu_stream if self.gpu_stream != 0 else -1
+        if wait_value > UInt64(0):
+            _ = timeline.wait_on_max(wait_value, stream=st)
+        if num_train_samples > 0:
+            for _ in range(max(1, train_iters)):
+                self.train_device_buffers_tc_gpu(
+                    train_suffix_buf.max_device_ptr(),
+                    num_train_samples,
+                    lr=lr,
+                    sync=False,
+                )
+        if num_queries > 0:
+            self.infer_device_buffers_tc_gpu(
+                queries_buf.max_device_ptr(),
+                radiance_out_buf.max_device_ptr(),
+                num_queries,
+                use_ema=True,
+                sync=False,
+            )
+        if signal_value > UInt64(0):
+            return timeline.signal_from_max(signal_value, stream=st)
+        return True
 
     def train_step(
         mut self,

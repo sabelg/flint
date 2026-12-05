@@ -32,6 +32,18 @@ from flint.render.aaa_spec_reblur import (
     spec_reblur_hist_pong_offset,
     spec_reblur_scratch_offset,
 )
+from flint.render.aaa_clustered_lights import (
+    RESTIR_DI_INITIAL_CANDIDATES,
+    restir_di_reservoir_ping_offset,
+    restir_di_reservoir_pong_offset,
+)
+from flint.render.aaa_gi_svgf import (
+    AAA_FLAG_NEURAL_NRC,
+    AAA_FLAG_RESTIR_DI,
+    AAA_FLAG_RESTIR_GI,
+    restir_gi_reservoir_ping_offset,
+    restir_gi_reservoir_pong_offset,
+)
 
 
 def record_surface_cache_pass(
@@ -434,3 +446,191 @@ def record_spec_reblur_pass(
         )
     if use_prof and q_rb + 1 < q_limit:
         vk.write_timestamp(cur_slot, q_rb + 1, PIPELINE_BOTTOM)
+
+
+def record_restir_di_passes(
+    mut vk: VulkanGpu,
+    cur_slot: Int,
+    r_flags: UInt32,
+    pipe_initial: Int,
+    pipe_temporal: Int,
+    pipe_spatial: Int,
+    pipe_layout: Int,
+    desc_set: Int,
+    render_w: Int,
+    render_h: Int,
+    max_pix: Int,
+    frame_index: Int,
+    camera_cut: Bool,
+    mut push_scratch: List[UInt32],
+    use_prof: Bool,
+    mut next_q: Int,
+    q_limit: Int,
+    mut prof_pairs: List[Tuple[String, Int]],
+    num_candidates: Int = RESTIR_DI_INITIAL_CANDIDATES,
+    spatial_radius_px: Float32 = 12.0,
+) -> Bool:
+    """Opt-in Spatio-Temporal ReSTIR DI pass chain (Initial RIS -> Temporal Reuse -> Pairwise-MIS Spatial).
+
+    Strictly no-op (returns False) unless `(r_flags & AAA_FLAG_RESTIR_DI) != 0` and pipelines are bound,
+    keeping default golden renders bit-exact.
+    """
+    if (r_flags & AAA_FLAG_RESTIR_DI) == UInt32(0) or pipe_initial == 0:
+        return False
+    var q_di = next_q
+    if use_prof and q_di + 1 < q_limit:
+        vk.write_timestamp(cur_slot, q_di, PIPELINE_TOP)
+        next_q += 2
+        prof_pairs.append((String("ReSTIR_DI_SpatioTemporal"), q_di))
+
+    var ping = restir_di_reservoir_ping_offset(max_pix)
+    var pong = restir_di_reservoir_pong_offset(max_pix)
+    var cur_in = ping if (frame_index & 1) == 0 else pong
+    var prev_in = pong if (frame_index & 1) == 0 else ping
+    var eff_frame = 0 if camera_cut else frame_index
+    var gx = (render_w + 7) // 8
+    var gy = (render_h + 7) // 8
+
+    # 1. Initial M=32 RIS + RT visibility verification
+    zero_push_scratch(push_scratch)
+    push_scratch[0] = UInt32(render_w)
+    push_scratch[1] = UInt32(render_h)
+    push_scratch[2] = UInt32(cur_in)
+    push_scratch[3] = UInt32(eff_frame)
+    push_scratch[4] = UInt32(max(1, num_candidates))
+    vk.dispatch_aaa(cur_slot, pipe_initial, pipe_layout, desc_set, push_scratch, gx, gy)
+    vk.memory_barrier2(
+        cur_slot,
+        PIPELINE_COMPUTE,
+        Int(ACCESS_SHADER_WRITE),
+        PIPELINE_COMPUTE,
+        Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
+    )
+
+    # 2. Motion-vector Temporal Reuse (clamped M <= 20)
+    if pipe_temporal != 0:
+        zero_push_scratch(push_scratch)
+        push_scratch[0] = UInt32(render_w)
+        push_scratch[1] = UInt32(render_h)
+        push_scratch[2] = UInt32(cur_in)
+        push_scratch[3] = UInt32(prev_in)
+        push_scratch[4] = UInt32(cur_in)
+        push_scratch[5] = UInt32(eff_frame)
+        vk.dispatch_aaa(cur_slot, pipe_temporal, pipe_layout, desc_set, push_scratch, gx, gy)
+        vk.memory_barrier2(
+            cur_slot,
+            PIPELINE_COMPUTE,
+            Int(ACCESS_SHADER_WRITE),
+            PIPELINE_COMPUTE,
+            Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
+        )
+
+    # 3. 5-Tap Low-Discrepancy Pairwise-MIS Spatial Reuse
+    if pipe_spatial != 0:
+        zero_push_scratch(push_scratch)
+        push_scratch[0] = UInt32(render_w)
+        push_scratch[1] = UInt32(render_h)
+        push_scratch[2] = UInt32(cur_in)
+        push_scratch[3] = UInt32(prev_in)
+        push_scratch[4] = UInt32(eff_frame)
+        push_scratch[5] = bitcast[DType.uint32](spatial_radius_px)
+        vk.dispatch_aaa(cur_slot, pipe_spatial, pipe_layout, desc_set, push_scratch, gx, gy)
+        vk.memory_barrier2(
+            cur_slot,
+            PIPELINE_COMPUTE,
+            Int(ACCESS_SHADER_WRITE),
+            PIPELINE_COMPUTE,
+            Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
+        )
+
+    if use_prof and q_di + 1 < q_limit:
+        vk.write_timestamp(cur_slot, q_di + 1, PIPELINE_BOTTOM)
+    return True
+
+
+def record_restir_gi_nrc_passes(
+    mut vk: VulkanGpu,
+    cur_slot: Int,
+    r_flags: UInt32,
+    pipe_gi_sample: Int,
+    pipe_gi_merge: Int,
+    pipe_layout: Int,
+    desc_set: Int,
+    render_w: Int,
+    render_h: Int,
+    max_pix: Int,
+    frame_index: Int,
+    camera_cut: Bool,
+    nrc_query_off: Int,
+    nrc_train_off: Int,
+    nrc_rad_off: Int,
+    nrc_blend: Float32,
+    mut push_scratch: List[UInt32],
+    use_prof: Bool,
+    mut next_q: Int,
+    q_limit: Int,
+    mut prof_pairs: List[Tuple[String, Int]],
+) -> Bool:
+    """Opt-in Spatio-Temporal ReSTIR GI + MAX GPU TC-NRC Export & Merge pass hook.
+
+    Strictly no-op (returns False) unless `(r_flags & (AAA_FLAG_RESTIR_GI | AAA_FLAG_NEURAL_NRC)) != 0`,
+    keeping baseline Cornell/open-world/spark goldens bit-exact.
+    """
+    var active = (r_flags & (AAA_FLAG_RESTIR_GI | AAA_FLAG_NEURAL_NRC)) != UInt32(0)
+    if not active or pipe_gi_sample == 0:
+        return False
+
+    var q_gi = next_q
+    if use_prof and q_gi + 1 < q_limit:
+        vk.write_timestamp(cur_slot, q_gi, PIPELINE_TOP)
+        next_q += 2
+        prof_pairs.append((String("ReSTIR_GI_And_TC_NRC"), q_gi))
+
+    var ping = restir_gi_reservoir_ping_offset(max_pix)
+    var pong = restir_gi_reservoir_pong_offset(max_pix)
+    var cur_in = ping if (frame_index & 1) == 0 else pong
+    var prev_in = pong if (frame_index & 1) == 0 else ping
+    var eff_frame = 0 if camera_cut else frame_index
+    var gx = (render_w + 7) // 8
+    var gy = (render_h + 7) // 8
+
+    # 1. Trace secondary bounce + export TC-NRC queries & 2% training suffixes
+    zero_push_scratch(push_scratch)
+    push_scratch[0] = UInt32(render_w)
+    push_scratch[1] = UInt32(render_h)
+    push_scratch[2] = UInt32(cur_in)
+    push_scratch[3] = UInt32(nrc_query_off)
+    push_scratch[4] = UInt32(nrc_train_off)
+    push_scratch[5] = UInt32(eff_frame)
+    vk.dispatch_aaa(cur_slot, pipe_gi_sample, pipe_layout, desc_set, push_scratch, gx, gy)
+    vk.memory_barrier2(
+        cur_slot,
+        PIPELINE_COMPUTE,
+        Int(ACCESS_SHADER_WRITE),
+        PIPELINE_COMPUTE,
+        Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
+    )
+
+    # 2. Spatio-temporal GI reservoir reuse + TC-NRC radiance merge ahead of SVGF
+    if pipe_gi_merge != 0:
+        zero_push_scratch(push_scratch)
+        push_scratch[0] = UInt32(render_w)
+        push_scratch[1] = UInt32(render_h)
+        push_scratch[2] = UInt32(cur_in)
+        push_scratch[3] = UInt32(prev_in)
+        push_scratch[4] = UInt32(cur_in)
+        push_scratch[5] = UInt32(nrc_rad_off)
+        push_scratch[6] = UInt32(eff_frame)
+        push_scratch[7] = bitcast[DType.uint32](nrc_blend)
+        vk.dispatch_aaa(cur_slot, pipe_gi_merge, pipe_layout, desc_set, push_scratch, gx, gy)
+        vk.memory_barrier2(
+            cur_slot,
+            PIPELINE_COMPUTE,
+            Int(ACCESS_SHADER_WRITE),
+            PIPELINE_COMPUTE,
+            Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
+        )
+
+    if use_prof and q_gi + 1 < q_limit:
+        vk.write_timestamp(cur_slot, q_gi + 1, PIPELINE_BOTTOM)
+    return True

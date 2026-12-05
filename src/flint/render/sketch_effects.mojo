@@ -1,13 +1,15 @@
 """GPU image effects, neighborhood/G-buffer stylized lookdev passes, and camera views."""
-from std.math import isfinite, max, min
+from std.math import abs, isfinite, max, min, sin
+from flint.assets.json import JsonDocument, parse_json
 from flint.core.math import Vec3
 from flint.devtools.tweaks import TweakPanel
+from flint.platform.os import read_bytes, write_bytes
 from flint.render.aaa_visbuffer import (
     AAA_BACKGROUND_WORD, AAA_INSTANCE_WORDS, AAA_MAX_BINDLESS, AAA_PUSH_WORDS, BIND_AAA_BINDLESS_TEX, BIND_AAA_CLUSTERS,
     BIND_AAA_ENV_CUBE, BIND_AAA_GLOBALS, BIND_AAA_HDR_OUT, BIND_AAA_HISTORY,
     BIND_AAA_INDICES, BIND_AAA_INSTANCES, BIND_AAA_MATERIALS, BIND_AAA_POST_SCRATCH,
     BIND_AAA_SURFCACHE, BIND_AAA_TLAS, BIND_AAA_VERTICES, BIND_AAA_VIS_TEX, BIND_AAA_VSM_TABLE,
-    BIND_AAA_VSM_TEX, emit_mat4_mul_dir, emit_mat4_mul_point, emit_vec3_dot, emit_vec3_normalize,
+    BIND_AAA_VSM_TEX, emit_camera_ray, emit_mat4_mul_dir, emit_mat4_mul_point, emit_vec3_dot, emit_vec3_normalize,
 )
 from flint.render.aaa_raytracing import emit_rt_textured_hit_shade
 from flint.render.aaa_post_tsr import AAA_POST_BLOOM_BASE
@@ -252,6 +254,9 @@ comptime STYLIZED_FX_KUWAHARA: UInt32 = 2
 comptime STYLIZED_FX_CROSS_HATCH: UInt32 = 4
 comptime STYLIZED_FX_HALFTONE: UInt32 = 8
 comptime STYLIZED_FX_LUT3D: UInt32 = 16
+comptime STYLIZED_FX_OBJECT_ANCHORED_HATCH: UInt32 = 32
+comptime STYLIZED_FX_CHROMATIC_SHADOW: UInt32 = 64
+comptime FLOOK_SCHEMA_VERSION: Int = 2
 
 
 struct StylizedLookdevConfig(Copyable, Movable):
@@ -860,3 +865,339 @@ def stylized_hatch_halftone_shader() -> List[UInt32]:
     var out_rgb = base_rgb * paper_tint * shade_var.get()
     b_hdr.store_vec3(b_hdr.base_word(pix), out_rgb)
     return d.finish()
+
+
+# ============================================================================
+# Stylized Lookdev 2.0: Zero-Swimming Triplanar Object-Anchored Hatching & `.flook`
+# ============================================================================
+
+
+@always_inline
+def _smoothstep_f32(e0: Float32, e1: Float32, x: Float32) -> Float32:
+    var t = max(Float32(0.0), min(Float32(1.0), (x - e0) / (e1 - e0)))
+    return t * t * (Float32(3.0) - Float32(2.0) * t)
+
+
+def eval_triplanar_object_hatch_cpu(
+    world_pos: Vec3,
+    world_normal: Vec3,
+    luma_linear: Float32,
+    hatch_scale: Float32 = 14.0,
+) -> Float32:
+    """View-invariant triplanar world/object-anchored 3-tier cross-hatching (zero shower-door swimming).
+
+    Returns ink coverage in `[0..1]`; depends strictly on 3D surface position, surface normal, and tone,
+    NOT on screen pixel coordinates `(px, py)`.
+    """
+    var n = world_normal.normalized()
+    var ax = abs(n.x) * abs(n.x) * abs(n.x) * abs(n.x)
+    var ay = abs(n.y) * abs(n.y) * abs(n.y) * abs(n.y)
+    var az = abs(n.z) * abs(n.z) * abs(n.z) * abs(n.z)
+    var inv_w = Float32(1.0) / max(Float32(1.0e-5), ax + ay + az)
+    var wx = ax * inv_w
+    var wy = ay * inv_w
+    var wz = az * inv_w
+
+    var tone = max(Float32(0.0), luma_linear) / (Float32(1.0) + max(Float32(0.0), luma_linear))
+    var sc = max(Float32(1.0), hatch_scale)
+
+    def _plane_hatch(u: Float32, v: Float32, t: Float32, f: Float32) -> Float32:
+        var l0 = abs(sin((u + v) * f))
+        var l1 = abs(sin((u - v) * f))
+        var l2 = abs(sin(v * f * Float32(1.25)))
+        var m0 = _smoothstep_f32(Float32(0.65), Float32(0.35), t) * _smoothstep_f32(Float32(0.28), Float32(0.10), l0)
+        var m1 = _smoothstep_f32(Float32(0.45), Float32(0.20), t) * _smoothstep_f32(Float32(0.26), Float32(0.10), l1)
+        var m2 = _smoothstep_f32(Float32(0.26), Float32(0.08), t) * _smoothstep_f32(Float32(0.24), Float32(0.08), l2)
+        return max(m0, max(m1, m2))
+
+    var h_yz = _plane_hatch(world_pos.z, world_pos.y, tone, sc)
+    var h_xz = _plane_hatch(world_pos.x, world_pos.z, tone, sc)
+    var h_xy = _plane_hatch(world_pos.x, world_pos.y, tone, sc)
+    return max(Float32(0.0), min(Float32(1.0), wx * h_yz + wy * h_xz + wz * h_xy))
+
+
+def stylized_object_anchored_hatch_shader() -> List[UInt32]:
+    """Stylized Lookdev 2.0: Zero-Swimming Triplanar World/Object-Anchored Hatching & Chromatic Shadow Pass.
+
+    Reconstructs 3D world position from `BIND_AAA_GLOBALS` + linear depth and evaluates normal-weighted
+    triplanar Tonal Art Map strokes so hatching stays anchored to 3D forms during camera orbits.
+    Early-outs untouched when `(Push[2] & (STYLIZED_FX_OBJECT_ANCHORED_HATCH | STYLIZED_FX_CHROMATIC_SHADOW)) == 0`.
+    Push[0]=w, Push[1]=h, Push[2]=flags, Push[3]=hatch_strength, Push[4]=triplanar_scale,
+    Push[5..7]=shadow_tint_rgb, Push[8]=shadow_tint_strength, Push[9..11]=ink_rgb.
+    """
+    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
+    var b_globals = s.buffer(BIND_AAA_GLOBALS)
+    var b_hdr = s.buffer(BIND_AAA_HDR_OUT)
+    var b_post = s.buffer(BIND_AAA_POST_SCRATCH)
+
+    var px = s.invocation_axis(0)
+    var py = s.invocation_axis(1)
+    var w_u = s.push_word(0)
+    var h_u = s.push_word(1)
+    var flags = s.push_word(2)
+    var active_mask = s.uint(STYLIZED_FX_OBJECT_ANCHORED_HATCH | STYLIZED_FX_CHROMATIC_SHADOW)
+    s.return_if(
+        s.logical_or(
+            s.ieq(s.bit_and(flags, active_mask), s.uint(0)),
+            s.logical_or(s.uge(px, w_u), s.uge(py, h_u)),
+        )
+    )
+
+    var hatch_str = s.nclamp(s.push_float(3), s.float(0.0), s.float(1.0))
+    var hatch_sc = s.nmax(s.float(1.0), s.push_float(4))
+    var sh_r = s.push_float(5)
+    var sh_g = s.push_float(6)
+    var sh_b = s.push_float(7)
+    var sh_str = s.nclamp(s.push_float(8), s.float(0.0), s.float(1.0))
+    var ink_r = s.push_float(9)
+    var ink_g = s.push_float(10)
+    var ink_b = s.push_float(11)
+
+    var pix = s.iadd(s.imul(py, w_u), px)
+    var src_off = s.iadd(s.imul(pix, s.uint(8)), s.uint(UInt32(AAA_POST_BLOOM_BASE)))
+    var cr = s.load_float(b_post, src_off)
+    var cg = s.load_float(b_post, s.iadd(src_off, s.uint(1)))
+    var cb = s.load_float(b_post, s.iadd(src_off, s.uint(2)))
+    var cz = s.load_float(b_post, s.iadd(src_off, s.uint(3)))
+    var out_r = s.fvar(cr)
+    var out_g = s.fvar(cg)
+    var out_b = s.fvar(cb)
+
+    s.begin_if(s.flt(cz, s.float(1e5)))
+    var nx = s.load_float(b_post, s.iadd(src_off, s.uint(6)))
+    var ny = s.load_float(b_post, s.iadd(src_off, s.uint(7)))
+    var nz = s.fsqrt(s.nmax(s.float(1e-5), s.fsub(s.float(1.0), s.fma(nx, nx, s.fmul(ny, ny)))))
+
+    var fw = s.float_from_uint(w_u)
+    var fh = s.float_from_uint(h_u)
+    var ndc_x = s.fsub(s.fmul(s.fdiv(s.fadd(s.float_from_uint(px), s.float(0.5)), fw), s.float(2.0)), s.float(1.0))
+    var ndc_y = s.fsub(s.float(1.0), s.fmul(s.fdiv(s.fadd(s.float_from_uint(py), s.float(0.5)), fh), s.float(2.0)))
+    var ray = emit_camera_ray(s, b_globals, ndc_x, ndc_y)
+    var fwd_x = s.load_float(b_globals, s.uint(36))
+    var fwd_y = s.load_float(b_globals, s.uint(37))
+    var fwd_z = s.load_float(b_globals, s.uint(38))
+    var cos_fwd = s.nmax(s.float(0.05), emit_vec3_dot(s, ray.direction[0], ray.direction[1], ray.direction[2], fwd_x, fwd_y, fwd_z))
+    var t_hit = s.fdiv(cz, cos_fwd)
+    var wx_p = s.fma(ray.direction[0], t_hit, ray.origin[0])
+    var wy_p = s.fma(ray.direction[1], t_hit, ray.origin[1])
+    var wz_p = s.fma(ray.direction[2], t_hit, ray.origin[2])
+
+    var luma = s.nmax(s.float(0.0), s.fma(cr, s.float(0.2126), s.fma(cg, s.float(0.7152), s.fmul(cb, s.float(0.0722)))))
+    var tone = s.fdiv(luma, s.fadd(s.float(1.0), luma))
+
+    # 1. Chromatic shadow ramp (cool violet/teal shadow tinting without muddying highlights)
+    s.begin_if(s.logical_and(s.ine(s.bit_and(flags, s.uint(STYLIZED_FX_CHROMATIC_SHADOW)), s.uint(0)), s.fgt(sh_str, s.float(0.001))))
+    var sh_w = s.fmul(s.nclamp(s.fsub(s.float(1.0), s.fmul(tone, s.float(2.2))), s.float(0.0), s.float(1.0)), sh_str)
+    s.store(out_r, s.fma(s.fsub(s.fmul(s.load_f(out_r), sh_r), s.load_f(out_r)), sh_w, s.load_f(out_r)))
+    s.store(out_g, s.fma(s.fsub(s.fmul(s.load_f(out_g), sh_g), s.load_f(out_g)), sh_w, s.load_f(out_g)))
+    s.store(out_b, s.fma(s.fsub(s.fmul(s.load_f(out_b), sh_b), s.load_f(out_b)), sh_w, s.load_f(out_b)))
+    s.end_if()
+
+    # 2. Zero-swimming world/object-anchored triplanar hatching
+    s.begin_if(s.logical_and(s.ine(s.bit_and(flags, s.uint(STYLIZED_FX_OBJECT_ANCHORED_HATCH)), s.uint(0)), s.fgt(hatch_str, s.float(0.001))))
+    var ax2 = s.fmul(nx, nx); var ax4 = s.fmul(ax2, ax2)
+    var ay2 = s.fmul(ny, ny); var ay4 = s.fmul(ay2, ay2)
+    var az2 = s.fmul(nz, nz); var az4 = s.fmul(az2, az2)
+    var inv_tw = s.fdiv(s.float(1.0), s.nmax(s.float(1e-5), s.fadd(ax4, s.fadd(ay4, az4))))
+    var tx_w = s.fmul(ax4, inv_tw)
+    var ty_w = s.fmul(ay4, inv_tw)
+    var tz_w = s.fmul(az4, inv_tw)
+
+    var s_yz = s.fabs(s.fsin(s.fmul(s.fadd(wz_p, wy_p), hatch_sc)))
+    var s_xz = s.fabs(s.fsin(s.fmul(s.fadd(wx_p, wz_p), hatch_sc)))
+    var s_xy = s.fabs(s.fsin(s.fmul(s.fadd(wx_p, wy_p), hatch_sc)))
+    var c_yz = s.fabs(s.fsin(s.fmul(s.fsub(wz_p, wy_p), hatch_sc)))
+    var c_xz = s.fabs(s.fsin(s.fmul(s.fsub(wx_p, wz_p), hatch_sc)))
+    var c_xy = s.fabs(s.fsin(s.fmul(s.fsub(wx_p, wy_p), hatch_sc)))
+
+    var line0 = s.fma(tx_w, s_yz, s.fma(ty_w, s_xz, s.fmul(tz_w, s_xy)))
+    var line1 = s.fma(tx_w, c_yz, s.fma(ty_w, c_xz, s.fmul(tz_w, c_xy)))
+    var dark0 = s.nclamp(s.fmul(s.fsub(s.float(0.62), tone), s.float(3.0)), s.float(0.0), s.float(1.0))
+    var dark1 = s.nclamp(s.fmul(s.fsub(s.float(0.38), tone), s.float(3.5)), s.float(0.0), s.float(1.0))
+    var stroke0 = s.fmul(dark0, s.nclamp(s.fmul(s.fsub(s.float(0.28), line0), s.float(5.5)), s.float(0.0), s.float(1.0)))
+    var stroke1 = s.fmul(dark1, s.nclamp(s.fmul(s.fsub(s.float(0.26), line1), s.float(5.5)), s.float(0.0), s.float(1.0)))
+    var cov = s.fmul(s.nmax(stroke0, stroke1), hatch_str)
+    s.store(out_r, s.fma(s.fsub(ink_r, s.load_f(out_r)), cov, s.load_f(out_r)))
+    s.store(out_g, s.fma(s.fsub(ink_g, s.load_f(out_g)), cov, s.load_f(out_g)))
+    s.store(out_b, s.fma(s.fsub(ink_b, s.load_f(out_b)), cov, s.load_f(out_b)))
+    s.end_if()
+    s.end_if()
+
+    var dst_base = s.imul(pix, s.uint(8))
+    s.store_float(b_hdr, dst_base, s.load_f(out_r))
+    s.store_float(b_hdr, s.iadd(dst_base, s.uint(1)), s.load_f(out_g))
+    s.store_float(b_hdr, s.iadd(dst_base, s.uint(2)), s.load_f(out_b))
+    return s.finish()
+
+
+struct FlookLookdevProfile(Copyable, Movable):
+    """Portable `<4 KB` `.flook` Stylized Lookdev 2.0 Profile (Native Vulkan + WebGPU/WebGL2 parity)."""
+
+    var version: Int
+    var name: String
+    var tonemapper: String
+    var exposure_bias: Float32
+    var config: StylizedLookdevConfig
+    var object_hatch_scale: Float32
+    var shadow_tint: Vec3
+    var shadow_tint_strength: Float32
+    var rim_tint: Vec3
+    var selective_kuwahara_mask: UInt32
+    var lut_cube_path: String
+
+    def __init__(out self, name: String = "default"):
+        self.version = FLOOK_SCHEMA_VERSION
+        self.name = name
+        self.tonemapper = String("agx")
+        self.exposure_bias = Float32(0.0)
+        self.config = StylizedLookdevConfig()
+        self.object_hatch_scale = Float32(14.0)
+        self.shadow_tint = Vec3(0.68, 0.62, 0.92)
+        self.shadow_tint_strength = Float32(0.0)
+        self.rim_tint = Vec3(1.0, 0.94, 0.84)
+        self.selective_kuwahara_mask = UInt32(0xFFFFFFFF)
+        self.lut_cube_path = String("")
+
+    @staticmethod
+    def preset_spiderverse_halftone() -> Self:
+        var p = Self("spiderverse_halftone")
+        p.tonemapper = String("agx")
+        p.config = StylizedLookdevConfig.preset_comic_halftone()
+        p.config.enable(STYLIZED_FX_OBJECT_ANCHORED_HATCH | STYLIZED_FX_CHROMATIC_SHADOW)
+        p.object_hatch_scale = Float32(16.0)
+        p.shadow_tint = Vec3(0.58, 0.45, 0.88)
+        p.shadow_tint_strength = Float32(0.45)
+        p.rim_tint = Vec3(1.0, 0.55, 0.78)
+        return p^
+
+    @staticmethod
+    def preset_arcane_painterly() -> Self:
+        var p = Self("arcane_painterly")
+        p.tonemapper = String("aces")
+        p.config = StylizedLookdevConfig.preset_ghibli_watercolor()
+        p.config.enable(STYLIZED_FX_OBJECT_ANCHORED_HATCH | STYLIZED_FX_CHROMATIC_SHADOW)
+        p.object_hatch_scale = Float32(11.0)
+        p.shadow_tint = Vec3(0.48, 0.62, 0.86)
+        p.shadow_tint_strength = Float32(0.55)
+        p.selective_kuwahara_mask = UInt32(0xFFFF00FF)
+        return p^
+
+    def to_flook_json(self) -> String:
+        """Serialize into a portable `<4 KB` `.flook` JSON lookdev document."""
+        var c = self.config.copy()
+        return (
+            "{\"format\":\"flook\",\"version\":" + String(self.version)
+            + ",\"name\":\"" + self.name
+            + "\",\"tonemapper\":\"" + self.tonemapper
+            + "\",\"exposure_bias\":" + String(Float64(self.exposure_bias))
+            + ",\"flags\":" + String(Int(c.flags))
+            + ",\"ink_color\":[" + String(Float64(c.ink_color.x)) + "," + String(Float64(c.ink_color.y)) + "," + String(Float64(c.ink_color.z)) + "]"
+            + ",\"ink_thickness_px\":" + String(Float64(c.ink_thickness_px))
+            + ",\"ink_depth_thresh\":" + String(Float64(c.ink_depth_thresh))
+            + ",\"ink_normal_thresh\":" + String(Float64(c.ink_normal_thresh))
+            + ",\"ink_strength\":" + String(Float64(c.ink_strength))
+            + ",\"ink_use_visbuffer_id\":" + ("true" if c.ink_use_visbuffer_id else "false")
+            + ",\"kuwahara_radius_px\":" + String(c.kuwahara_radius_px)
+            + ",\"kuwahara_anisotropy\":" + String(Float64(c.kuwahara_anisotropy))
+            + ",\"kuwahara_sharpness\":" + String(Float64(c.kuwahara_sharpness))
+            + ",\"kuwahara_strength\":" + String(Float64(c.kuwahara_strength))
+            + ",\"hatch_density\":" + String(Float64(c.hatch_density))
+            + ",\"hatch_strength\":" + String(Float64(c.hatch_strength))
+            + ",\"halftone_dot_scale\":" + String(Float64(c.halftone_dot_scale))
+            + ",\"halftone_strength\":" + String(Float64(c.halftone_strength))
+            + ",\"paper_tint\":[" + String(Float64(c.paper_tint.x)) + "," + String(Float64(c.paper_tint.y)) + "," + String(Float64(c.paper_tint.z)) + "]"
+            + ",\"lut_preset\":\"" + c.lut_preset
+            + "\",\"lut_intensity\":" + String(Float64(c.lut_intensity))
+            + ",\"lut_cube_path\":\"" + self.lut_cube_path
+            + "\",\"object_hatch_scale\":" + String(Float64(self.object_hatch_scale))
+            + ",\"shadow_tint\":[" + String(Float64(self.shadow_tint.x)) + "," + String(Float64(self.shadow_tint.y)) + "," + String(Float64(self.shadow_tint.z)) + "]"
+            + ",\"shadow_tint_strength\":" + String(Float64(self.shadow_tint_strength))
+            + ",\"rim_tint\":[" + String(Float64(self.rim_tint.x)) + "," + String(Float64(self.rim_tint.y)) + "," + String(Float64(self.rim_tint.z)) + "]"
+            + ",\"selective_kuwahara_mask\":" + String(Int(self.selective_kuwahara_mask))
+            + "}"
+        )
+
+    @staticmethod
+    def from_flook_json(text: String) raises -> FlookLookdevProfile:
+        """Parse a portable `.flook` JSON string into a `FlookLookdevProfile`."""
+        var raw = text.as_bytes()
+        var buf = List[UInt8](capacity=len(raw))
+        for i in range(len(raw)):
+            buf.append(raw[i])
+        var doc = parse_json(buf)
+        if not doc.valid or doc.root < 0:
+            raise Error("FlookLookdevProfile.from_flook_json: invalid JSON")
+        var fmt = doc.text(doc.object_get(doc.root, "format"), "")
+        if fmt != "flook":
+            raise Error("FlookLookdevProfile.from_flook_json: missing format='flook'")
+
+        def _read_vec3(d: JsonDocument, parent: Int, key: String, fallback: Vec3) -> Vec3:
+            var n = d.object_get(parent, key)
+            if n < 0 or d.array_size(n) < 3:
+                return fallback
+            return Vec3(
+                Float32(d.number(d.at(n, 0), Float64(fallback.x))),
+                Float32(d.number(d.at(n, 1), Float64(fallback.y))),
+                Float32(d.number(d.at(n, 2), Float64(fallback.z))),
+            )
+
+        var p = FlookLookdevProfile(doc.text(doc.object_get(doc.root, "name"), "unnamed"))
+        p.version = doc.integer(doc.object_get(doc.root, "version"), FLOOK_SCHEMA_VERSION)
+        p.tonemapper = doc.text(doc.object_get(doc.root, "tonemapper"), "agx")
+        p.exposure_bias = Float32(doc.number(doc.object_get(doc.root, "exposure_bias"), 0.0))
+        p.config.flags = UInt32(max(0, doc.integer(doc.object_get(doc.root, "flags"), 0)))
+        p.config.ink_color = _read_vec3(doc, doc.root, "ink_color", p.config.ink_color)
+        p.config.ink_thickness_px = Float32(doc.number(doc.object_get(doc.root, "ink_thickness_px"), 1.0))
+        p.config.ink_depth_thresh = Float32(doc.number(doc.object_get(doc.root, "ink_depth_thresh"), 0.06))
+        p.config.ink_normal_thresh = Float32(doc.number(doc.object_get(doc.root, "ink_normal_thresh"), 0.35))
+        p.config.ink_strength = Float32(doc.number(doc.object_get(doc.root, "ink_strength"), 0.85))
+        p.config.ink_use_visbuffer_id = doc.boolean(doc.object_get(doc.root, "ink_use_visbuffer_id"), True)
+        p.config.kuwahara_radius_px = doc.integer(doc.object_get(doc.root, "kuwahara_radius_px"), 3)
+        p.config.kuwahara_anisotropy = Float32(doc.number(doc.object_get(doc.root, "kuwahara_anisotropy"), 0.65))
+        p.config.kuwahara_sharpness = Float32(doc.number(doc.object_get(doc.root, "kuwahara_sharpness"), 8.0))
+        p.config.kuwahara_strength = Float32(doc.number(doc.object_get(doc.root, "kuwahara_strength"), 0.85))
+        p.config.hatch_density = Float32(doc.number(doc.object_get(doc.root, "hatch_density"), 0.55))
+        p.config.hatch_strength = Float32(doc.number(doc.object_get(doc.root, "hatch_strength"), 0.45))
+        p.config.halftone_dot_scale = Float32(doc.number(doc.object_get(doc.root, "halftone_dot_scale"), 6.0))
+        p.config.halftone_strength = Float32(doc.number(doc.object_get(doc.root, "halftone_strength"), 0.40))
+        p.config.paper_tint = _read_vec3(doc, doc.root, "paper_tint", p.config.paper_tint)
+        p.config.lut_preset = doc.text(doc.object_get(doc.root, "lut_preset"), "identity")
+        p.config.lut_intensity = Float32(doc.number(doc.object_get(doc.root, "lut_intensity"), 0.0))
+        p.lut_cube_path = doc.text(doc.object_get(doc.root, "lut_cube_path"), "")
+        p.object_hatch_scale = Float32(doc.number(doc.object_get(doc.root, "object_hatch_scale"), 14.0))
+        p.shadow_tint = _read_vec3(doc, doc.root, "shadow_tint", p.shadow_tint)
+        p.shadow_tint_strength = Float32(doc.number(doc.object_get(doc.root, "shadow_tint_strength"), 0.0))
+        p.rim_tint = _read_vec3(doc, doc.root, "rim_tint", p.rim_tint)
+        p.selective_kuwahara_mask = UInt32(doc.integer(doc.object_get(doc.root, "selective_kuwahara_mask"), Int(0xFFFFFFFF)))
+        return p^
+
+    def save_flook(self, path: String) raises:
+        var s = self.to_flook_json()
+        var raw = s.as_bytes()
+        var out = List[UInt8](capacity=len(raw))
+        for i in range(len(raw)):
+            out.append(raw[i])
+        if not write_bytes(path, out):
+            raise Error("FlookLookdevProfile.save_flook: failed to write " + path)
+
+    @staticmethod
+    def load_flook(path: String) raises -> FlookLookdevProfile:
+        var raw = read_bytes(path)
+        if len(raw) == 0:
+            raise Error("FlookLookdevProfile.load_flook: empty or missing file " + path)
+        return FlookLookdevProfile.from_flook_json(String(unsafe_from_utf8=raw))
+
+    def to_web_uniform_json(self) -> String:
+        """Emit compact flat uniform payload for WebGPU/WebGL2 `<flint-stage>` post-FX parity."""
+        var c = self.config.copy()
+        return (
+            "{\"u_lookdev_flags\":" + String(Int(c.flags))
+            + ",\"u_ink_params\":[" + String(Float64(c.ink_strength)) + "," + String(Float64(c.ink_thickness_px))
+            + "," + String(Float64(c.ink_depth_thresh)) + "," + String(Float64(c.ink_normal_thresh)) + "]"
+            + ",\"u_hatch_params\":[" + String(Float64(c.hatch_strength)) + "," + String(Float64(self.object_hatch_scale))
+            + "," + String(Float64(c.halftone_strength)) + "," + String(Float64(c.halftone_dot_scale)) + "]"
+            + ",\"u_shadow_tint\":[" + String(Float64(self.shadow_tint.x)) + "," + String(Float64(self.shadow_tint.y))
+            + "," + String(Float64(self.shadow_tint.z)) + "," + String(Float64(self.shadow_tint_strength)) + "]"
+            + ",\"u_lut_intensity\":" + String(Float64(c.lut_intensity))
+            + ",\"tonemapper\":\"" + self.tonemapper + "\"}"
+        )

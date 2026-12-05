@@ -10,9 +10,10 @@ post-`SVGF`/`ReBLUR` dielectric water pass (`IOR = 1.333`, `F0 = 0.020`):
   - Hardware `SPV_KHR_ray_query` textured reflection (`emit_rt_textured_hit_shade`) + GGX sun glints
   - Breaking shoreline & bridge-piling lace foam (`d_perp < 0.35m`), writing TSR reactive mask to `b_oit`!
 """
-from std.math import cos, exp, max, min, sin, sqrt
+from std.math import cos, exp, floor, log, max, min, sin, sqrt
 from flint.core.math import Vec3
 from flint.render.spirv import AaaSpirvModule, MODEL_GL_COMPUTE
+from flint.render.aaa_sky_atmosphere import emit_sample_cloud_shadow_spv
 from flint.render.aaa_visbuffer import (
     emit_camera_ray, emit_projection_scale,
     AAA_MAX_BINDLESS,
@@ -579,4 +580,489 @@ def aaa_water_refract_shader(enable_ray_query: Bool) -> List[UInt32]:
     # Mark dynamic wave surface reactive mask for `FlintTSR v3`
     var react_slot = s.iadd(s.uint(UInt32(AAA_OIT_REACTIVE_BASE_WORDS)), pix_idx)
     s.store_float(b_oit, react_slot, s.float(0.28))
+    return s.finish()
+
+
+# ============================================================================
+# Coupled Multi-Cascade JONSWAP/Stockham FFT Ocean & Shoreline Wetness (Bet F)
+# ============================================================================
+
+comptime OCEAN_FFT_TWO_PI: Float32 = 6.28318530
+comptime OCEAN_FFT_GRAVITY: Float32 = 9.81
+
+
+@always_inline
+def _ocean_rng_f01(mut state: UInt32) -> Float32:
+    state = state * UInt32(747796405) + UInt32(2891336453)
+    var wd = ((state >> ((state >> UInt32(28)) + UInt32(4))) ^ state) * UInt32(277803737)
+    var res = (wd >> UInt32(22)) ^ wd
+    return Float32(res & UInt32(0x00FFFFFF)) / Float32(16777216.0)
+
+
+@always_inline
+def _ocean_gauss(mut state: UInt32) -> Tuple[Float32, Float32]:
+    var u1 = max(Float32(1.0e-6), _ocean_rng_f01(state))
+    var u2 = _ocean_rng_f01(state)
+    var r = sqrt(Float32(-2.0) * log(u1))
+    return (r * cos(OCEAN_FFT_TWO_PI * u2), r * sin(OCEAN_FFT_TWO_PI * u2))
+
+
+@fieldwise_init
+struct FftOceanConfig(Copyable, ImplicitlyCopyable, Movable):
+    """Wind-coupled multi-cascade JONSWAP/Phillips FFT ocean & shoreline wetness configuration."""
+    var wind_speed_mps: Float32
+    var wind_dir_x: Float32
+    var wind_dir_z: Float32
+    var cascade0_length_m: Float32
+    var cascade1_length_m: Float32
+    var choppiness: Float32
+    var foam_jacobian_thresh: Float32
+    var rain_intensity: Float32
+    var shoreline_wet_band_m: Float32
+
+    @staticmethod
+    def default_swell() -> Self:
+        return Self(
+            Float32(11.0),
+            Float32(0.82),
+            Float32(0.57),
+            Float32(180.0),
+            Float32(24.0),
+            Float32(1.15),
+            Float32(0.62),
+            Float32(0.0),
+            Float32(1.25),
+        )
+
+
+def _radix2_ifft_1d_cpu(mut re: List[Float32], mut im: List[Float32], n: Int):
+    """In-place radix-2 inverse FFT (bit-reversal + butterfly stages, unnormalized)."""
+    var j = 0
+    for i in range(n):
+        if i < j:
+            var tr = re[i]; re[i] = re[j]; re[j] = tr
+            var ti = im[i]; im[i] = im[j]; im[j] = ti
+        var bit = n >> 1
+        while bit > 0 and (j & bit) != 0:
+            j ^= bit
+            bit >>= 1
+        j |= bit
+
+    var length = 2
+    while length <= n:
+        var half = length >> 1
+        var ang_step = OCEAN_FFT_TWO_PI / Float32(length)
+        var start = 0
+        while start < n:
+            for k in range(half):
+                var ang = ang_step * Float32(k)
+                var wr = cos(ang)
+                var wi = sin(ang)
+                var u_i = start + k
+                var v_i = start + k + half
+                var vr = re[v_i] * wr - im[v_i] * wi
+                var vi = re[v_i] * wi + im[v_i] * wr
+                re[v_i] = re[u_i] - vr
+                im[v_i] = im[u_i] - vi
+                re[u_i] = re[u_i] + vr
+                im[u_i] = im[u_i] + vi
+            start += length
+        length <<= 1
+
+
+def _ifft_2d_cpu(mut re: List[Float32], mut im: List[Float32], n: Int):
+    var row_r = List[Float32](length=n, fill=Float32(0.0))
+    var row_i = List[Float32](length=n, fill=Float32(0.0))
+    for y in range(n):
+        var base = y * n
+        for x in range(n):
+            row_r[x] = re[base + x]
+            row_i[x] = im[base + x]
+        _radix2_ifft_1d_cpu(row_r, row_i, n)
+        for x in range(n):
+            re[base + x] = row_r[x]
+            im[base + x] = row_i[x]
+    for x in range(n):
+        for y in range(n):
+            row_r[y] = re[y * n + x]
+            row_i[y] = im[y * n + x]
+        _radix2_ifft_1d_cpu(row_r, row_i, n)
+        var inv_n2 = Float32(1.0) / Float32(n * n)
+        for y in range(n):
+            var sign = Float32(-1.0) if (((x + y) & 1) != 0) else Float32(1.0)
+            re[y * n + x] = row_r[y] * sign * inv_n2
+            im[y * n + x] = row_i[y] * sign * inv_n2
+
+
+struct FftOceanCascade(Copyable, Movable):
+    """Single power-of-2 JONSWAP/Phillips FFT ocean cascade (`height`, `slope_x`, `slope_z`, `foam`)."""
+    var n: Int
+    var length_m: Float32
+    var h0_re: List[Float32]
+    var h0_im: List[Float32]
+    var omega: List[Float32]
+    var height: List[Float32]
+    var slope_x: List[Float32]
+    var slope_z: List[Float32]
+    var jacobian_foam: List[Float32]
+
+    def __init__(out self, n: Int = 32, length_m: Float32 = 180.0):
+        var p2 = 8
+        while p2 * 2 <= max(8, n) and p2 < 256:
+            p2 *= 2
+        self.n = p2
+        self.length_m = max(Float32(2.0), length_m)
+        var tot = p2 * p2
+        self.h0_re = List[Float32](length=tot, fill=Float32(0.0))
+        self.h0_im = List[Float32](length=tot, fill=Float32(0.0))
+        self.omega = List[Float32](length=tot, fill=Float32(0.0))
+        self.height = List[Float32](length=tot, fill=Float32(0.0))
+        self.slope_x = List[Float32](length=tot, fill=Float32(0.0))
+        self.slope_z = List[Float32](length=tot, fill=Float32(0.0))
+        self.jacobian_foam = List[Float32](length=tot, fill=Float32(0.0))
+
+    def init_spectrum(mut self, cfg: FftOceanConfig, seed: UInt32 = 0x0CEAA001):
+        """Initialize directional Phillips/JONSWAP wave spectrum `H0(k)` coupled to wind speed & direction."""
+        var n = self.n
+        var rng = seed if seed != 0 else UInt32(1)
+        var wlen = sqrt(cfg.wind_dir_x * cfg.wind_dir_x + cfg.wind_dir_z * cfg.wind_dir_z + Float32(1.0e-6))
+        var wdx = cfg.wind_dir_x / wlen
+        var wdz = cfg.wind_dir_z / wlen
+        var v = max(Float32(0.5), cfg.wind_speed_mps)
+        var l_max = (v * v) / OCEAN_FFT_GRAVITY
+        var damp = self.length_m * Float32(0.0015)
+        var amp_scale = Float32(0.018) * Float32(n)
+
+        for my in range(n):
+            var ky = OCEAN_FFT_TWO_PI * Float32(my - n // 2) / self.length_m
+            for mx in range(n):
+                var kx = OCEAN_FFT_TWO_PI * Float32(mx - n // 2) / self.length_m
+                var k2 = kx * kx + ky * ky
+                var idx = my * n + mx
+                if k2 < Float32(1.0e-6):
+                    self.h0_re[idx] = Float32(0.0)
+                    self.h0_im[idx] = Float32(0.0)
+                    self.omega[idx] = Float32(0.0)
+                    continue
+                var k = sqrt(k2)
+                var kdotw = (kx * wdx + ky * wdz) / k
+                var phillips = (
+                    amp_scale
+                    * exp(-Float32(1.0) / (k2 * l_max * l_max))
+                    / (k2 * k2)
+                    * (kdotw * kdotw)
+                    * exp(-k2 * damp * damp)
+                )
+                if kdotw < Float32(0.0):
+                    phillips *= Float32(0.25)
+                var s_amp = sqrt(max(Float32(0.0), phillips) * Float32(0.5))
+                var g = _ocean_gauss(rng)
+                self.h0_re[idx] = g[0] * s_amp
+                self.h0_im[idx] = g[1] * s_amp
+                self.omega[idx] = sqrt(OCEAN_FFT_GRAVITY * k)
+
+    def step_fft_cpu(mut self, time_s: Float32, choppiness: Float32 = 1.15, foam_thresh: Float32 = 0.62):
+        """Evaluate dispersion `H(k, t)` and execute 2D inverse FFTs for height, slopes, and Jacobian foam."""
+        var n = self.n
+        var tot = n * n
+        var h_re = List[Float32](length=tot, fill=Float32(0.0))
+        var h_im = List[Float32](length=tot, fill=Float32(0.0))
+        var sx_re = List[Float32](length=tot, fill=Float32(0.0))
+        var sx_im = List[Float32](length=tot, fill=Float32(0.0))
+        var sz_re = List[Float32](length=tot, fill=Float32(0.0))
+        var sz_im = List[Float32](length=tot, fill=Float32(0.0))
+        var jxx_re = List[Float32](length=tot, fill=Float32(0.0))
+        var jxx_im = List[Float32](length=tot, fill=Float32(0.0))
+        var jzz_re = List[Float32](length=tot, fill=Float32(0.0))
+        var jzz_im = List[Float32](length=tot, fill=Float32(0.0))
+
+        for my in range(n):
+            var ky = OCEAN_FFT_TWO_PI * Float32(my - n // 2) / self.length_m
+            var neg_y = (n - my) % n
+            for mx in range(n):
+                var kx = OCEAN_FFT_TWO_PI * Float32(mx - n // 2) / self.length_m
+                var neg_x = (n - mx) % n
+                var idx = my * n + mx
+                var neg_idx = neg_y * n + neg_x
+                var wt = self.omega[idx] * time_s
+                var cw = cos(wt)
+                var sw = sin(wt)
+                # H(k,t) = H0(k) e^{iwt} + conj(H0(-k)) e^{-iwt}
+                var a_re = self.h0_re[idx] * cw - self.h0_im[idx] * sw
+                var a_im = self.h0_re[idx] * sw + self.h0_im[idx] * cw
+                var b_re = self.h0_re[neg_idx] * cw - self.h0_im[neg_idx] * sw
+                var b_im = -self.h0_re[neg_idx] * sw - self.h0_im[neg_idx] * cw
+                var hr = a_re + b_re
+                var hi = a_im + b_im
+                h_re[idx] = hr
+                h_im[idx] = hi
+                # Slope spectra: i * k * H(k, t)
+                sx_re[idx] = -kx * hi
+                sx_im[idx] = kx * hr
+                sz_re[idx] = -ky * hi
+                sz_im[idx] = ky * hr
+                # Horizontal displacement derivative spectra for Jacobian folding foam
+                var k = sqrt(kx * kx + ky * ky + Float32(1.0e-6))
+                jxx_re[idx] = -(kx * kx / k) * hr
+                jxx_im[idx] = -(kx * kx / k) * hi
+                jzz_re[idx] = -(ky * ky / k) * hr
+                jzz_im[idx] = -(ky * ky / k) * hi
+
+        _ifft_2d_cpu(h_re, h_im, n)
+        _ifft_2d_cpu(sx_re, sx_im, n)
+        _ifft_2d_cpu(sz_re, sz_im, n)
+        _ifft_2d_cpu(jxx_re, jxx_im, n)
+        _ifft_2d_cpu(jzz_re, jzz_im, n)
+
+        for i in range(tot):
+            self.height[i] = h_re[i]
+            self.slope_x[i] = sx_re[i]
+            self.slope_z[i] = sz_re[i]
+            var jac = (Float32(1.0) + choppiness * jxx_re[i]) * (Float32(1.0) + choppiness * jzz_re[i])
+            self.jacobian_foam[i] = max(Float32(0.0), min(Float32(1.0), (foam_thresh - jac) * Float32(2.2)))
+
+    def sample_world(self, wx: Float32, wz: Float32) -> Tuple[Float32, Float32, Float32, Float32]:
+        """Bilinear wrap lookup `(height, slope_x, slope_z, foam)` at world `(wx, wz)`."""
+        var u = wx / self.length_m
+        var v = wz / self.length_m
+        u = u - floor(u)
+        v = v - floor(v)
+        var fx = u * Float32(self.n)
+        var fz = v * Float32(self.n)
+        var x0 = Int(floor(fx)) % self.n
+        var z0 = Int(floor(fz)) % self.n
+        var x1 = (x0 + 1) % self.n
+        var z1 = (z0 + 1) % self.n
+        var tx = fx - floor(fx)
+        var tz = fz - floor(fz)
+
+        def _bilerp(buf: List[Float32], nn: Int, a0: Int, b0: Int, a1: Int, b1: Int, rx: Float32, rz: Float32) -> Float32:
+            var v00 = buf[b0 * nn + a0]
+            var v10 = buf[b0 * nn + a1]
+            var v01 = buf[b1 * nn + a0]
+            var v11 = buf[b1 * nn + a1]
+            var r0 = v00 + (v10 - v00) * rx
+            var r1 = v01 + (v11 - v01) * rx
+            return r0 + (r1 - r0) * rz
+
+        return (
+            _bilerp(self.height, self.n, x0, z0, x1, z1, tx, tz),
+            _bilerp(self.slope_x, self.n, x0, z0, x1, z1, tx, tz),
+            _bilerp(self.slope_z, self.n, x0, z0, x1, z1, tx, tz),
+            _bilerp(self.jacobian_foam, self.n, x0, z0, x1, z1, tx, tz),
+        )
+
+
+struct MultiCascadeFftOcean(Copyable, Movable):
+    """2-Cascade Coupled Wind-Driven FFT Ocean (180m Deep Swell + 24m Chop) + Cloud Shadow Coupling."""
+    var config: FftOceanConfig
+    var cascade0: FftOceanCascade
+    var cascade1: FftOceanCascade
+
+    def __init__(out self, cfg: FftOceanConfig = FftOceanConfig.default_swell(), grid_n: Int = 32):
+        self.config = cfg
+        self.cascade0 = FftOceanCascade(grid_n, cfg.cascade0_length_m)
+        self.cascade1 = FftOceanCascade(grid_n, cfg.cascade1_length_m)
+        self.cascade0.init_spectrum(cfg, UInt32(0x0CEAA001))
+        self.cascade1.init_spectrum(cfg, UInt32(0x0CEAA002))
+
+    def step_cpu(mut self, time_s: Float32):
+        self.cascade0.step_fft_cpu(time_s, self.config.choppiness, self.config.foam_jacobian_thresh)
+        self.cascade1.step_fft_cpu(time_s, self.config.choppiness * Float32(0.8), self.config.foam_jacobian_thresh)
+
+    def sample_surface_cpu(
+        self,
+        wx: Float32,
+        wz: Float32,
+        cloud_shadow_tr: Float32 = 1.0,
+    ) -> Tuple[Float32, Vec3, Float32, Float32]:
+        """Return `(height_m, unit_normal, whitecap_foam_01, coupled_sun_visibility)` at `(wx, wz)`."""
+        var s0 = self.cascade0.sample_world(wx, wz)
+        var s1 = self.cascade1.sample_world(wx, wz)
+        var h = s0[0] + s1[0] * Float32(0.35)
+        var sx = s0[1] + s1[1] * Float32(0.55)
+        var sz = s0[2] + s1[2] * Float32(0.55)
+        var nrm = Vec3(-sx, Float32(1.0), -sz).normalized()
+        var foam = max(Float32(0.0), min(Float32(1.0), max(s0[3], s1[3] * Float32(0.85))))
+        var sun_vis = max(Float32(0.08), min(Float32(1.0), cloud_shadow_tr))
+        return (h, nrm, foam, sun_vis)
+
+
+def eval_shoreline_wetness_cpu(
+    surface_y: Float32,
+    water_y: Float32,
+    wave_surge_h: Float32,
+    surface_ny: Float32,
+    base_roughness: Float32,
+    rain_intensity: Float32 = 0.0,
+    wet_band_m: Float32 = 1.25,
+) -> Tuple[Float32, Float32, Float32]:
+    """Compute coupled shoreline splash/capillary + rain wetness `(wetness_01, albedo_darken, out_roughness)`.
+
+    Porous rock/sand near the waterline or under rain darkens by up to 45% (internal reflection trapping)
+    and drops roughness toward glassy `0.08` for crisp sky/sun reflections.
+    """
+    var eff_water_y = water_y + max(Float32(0.0), wave_surge_h)
+    var h_above = surface_y - eff_water_y
+    var shore_w = Float32(0.0)
+    if h_above <= Float32(0.0):
+        shore_w = Float32(1.0)
+    elif h_above < max(Float32(0.05), wet_band_m):
+        var t = Float32(1.0) - h_above / max(Float32(0.05), wet_band_m)
+        shore_w = t * t * (Float32(3.0) - Float32(2.0) * t)
+    var up_mask = max(Float32(0.0), min(Float32(1.0), (surface_ny - Float32(0.15)) / Float32(0.65)))
+    var rain_w = max(Float32(0.0), min(Float32(1.0), rain_intensity * Float32(0.95) * up_mask))
+    var wetness = max(Float32(0.0), min(Float32(1.0), max(shore_w, rain_w)))
+    var albedo_darken = Float32(1.0) - Float32(0.45) * wetness
+    var rough_out = base_roughness * (Float32(1.0) - wetness) + Float32(0.08) * wetness
+    return (wetness, albedo_darken, max(Float32(0.04), min(Float32(1.0), rough_out)))
+
+
+def ocean_fft_spectrum_time_shader() -> List[UInt32]:
+    """GPU Compute Shader (`group = 8 x 8`): Time-advance JONSWAP/Phillips spectrum `H(k, t)` -> `H, dHdx, dHdz`.
+
+    Push[0]=N (power-of-2), Push[1]=src_h0_off (4 words/texel: h0_re, h0_im, omega, pad),
+    Push[2]=dst_spec_off (2 words/texel: re, im), Push[3]=time_s_f32, Push[4]=patch_length_m_f32.
+    """
+    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
+    var b_post = s.buffer(BIND_AAA_POST_SCRATCH)
+    var mx = s.invocation_axis(0)
+    var my = s.invocation_axis(1)
+    var n_u = s.push_word(0)
+    var src_off = s.push_word(1)
+    var dst_off = s.push_word(2)
+    var time_s = s.push_float(3)
+    s.return_if(s.logical_or(s.uge(mx, n_u), s.uge(my, n_u)))
+
+    var neg_x = s.umod(s.isub(n_u, mx), n_u)
+    var neg_y = s.umod(s.isub(n_u, my), n_u)
+    var idx = s.iadd(s.imul(my, n_u), mx)
+    var nidx = s.iadd(s.imul(neg_y, n_u), neg_x)
+
+    var s0 = s.iadd(src_off, s.imul(idx, s.uint(4)))
+    var s1 = s.iadd(src_off, s.imul(nidx, s.uint(4)))
+    var h0r = s.load_float(b_post, s0)
+    var h0i = s.load_float(b_post, s.iadd(s0, s.uint(1)))
+    var om = s.load_float(b_post, s.iadd(s0, s.uint(2)))
+    var nh0r = s.load_float(b_post, s1)
+    var nh0i = s.load_float(b_post, s.iadd(s1, s.uint(1)))
+
+    var wt = s.fmul(om, time_s)
+    var cw = s.fcos(wt)
+    var sw = s.fsin(wt)
+    var ar = s.fsub(s.fmul(h0r, cw), s.fmul(h0i, sw))
+    var ai = s.fma(h0r, sw, s.fmul(h0i, cw))
+    var br = s.fsub(s.fmul(nh0r, cw), s.fmul(nh0i, sw))
+    var bi = s.fneg(s.fma(nh0r, sw, s.fmul(nh0i, cw)))
+
+    var d0 = s.iadd(dst_off, s.imul(idx, s.uint(2)))
+    s.store_float(b_post, d0, s.fadd(ar, br))
+    s.store_float(b_post, s.iadd(d0, s.uint(1)), s.fadd(ai, bi))
+    return s.finish()
+
+
+def ocean_fft_butterfly_1d_shader() -> List[UInt32]:
+    """GPU Compute Shader (`group = 8 x 8`): Stockham Radix-2 1D Inverse FFT Butterfly Stage.
+
+    Push[0]=N, Push[1]=src_off, Push[2]=dst_off, Push[3]=stage_stride (1,2,4..N/2), Push[4]=is_vertical (0|1).
+    """
+    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
+    var b_post = s.buffer(BIND_AAA_POST_SCRATCH)
+    var gx = s.invocation_axis(0)
+    var gy = s.invocation_axis(1)
+    var n_u = s.push_word(0)
+    var src_off = s.push_word(1)
+    var dst_off = s.push_word(2)
+    var stride = s.push_word(3)
+    var is_vert = s.ine(s.push_word(4), s.uint(0))
+    s.return_if(s.logical_or(s.uge(gx, n_u), s.uge(gy, n_u)))
+
+    var half_n = s.shr(n_u, s.uint(1))
+    var coord = s.select_u(is_vert, gy, gx)
+    var other = s.select_u(is_vert, gx, gy)
+    var k = s.umod(coord, stride)
+    var span = s.shl(stride, s.uint(1))
+    var block = s.udiv(coord, span)
+    var in_lo = s.iadd(s.imul(block, stride), k)
+    var in_hi = s.iadd(in_lo, half_n)
+    var is_upper = s.uge(s.umod(coord, span), stride)
+
+    var idx0 = s.select_u(is_vert, s.iadd(s.imul(in_lo, n_u), other), s.iadd(s.imul(other, n_u), in_lo))
+    var idx1 = s.select_u(is_vert, s.iadd(s.imul(in_hi, n_u), other), s.iadd(s.imul(other, n_u), in_hi))
+    var p0 = s.iadd(src_off, s.imul(idx0, s.uint(2)))
+    var p1 = s.iadd(src_off, s.imul(idx1, s.uint(2)))
+    var ar = s.load_float(b_post, p0)
+    var ai = s.load_float(b_post, s.iadd(p0, s.uint(1)))
+    var br = s.load_float(b_post, p1)
+    var bi = s.load_float(b_post, s.iadd(p1, s.uint(1)))
+
+    var ang = s.fdiv(s.fmul(s.float(OCEAN_FFT_TWO_PI), s.float_from_uint(k)), s.float_from_uint(span))
+    var wr = s.fcos(ang)
+    var wi = s.fsin(ang)
+    var tr = s.fsub(s.fmul(br, wr), s.fmul(bi, wi))
+    var ti = s.fma(br, wi, s.fmul(bi, wr))
+    var out_r = s.select_f(is_upper, s.fsub(ar, tr), s.fadd(ar, tr))
+    var out_i = s.select_f(is_upper, s.fsub(ai, ti), s.fadd(ai, ti))
+
+    var out_idx = s.iadd(s.imul(gy, n_u), gx)
+    var dp = s.iadd(dst_off, s.imul(out_idx, s.uint(2)))
+    s.store_float(b_post, dp, out_r)
+    s.store_float(b_post, s.iadd(dp, s.uint(1)), out_i)
+    return s.finish()
+
+
+def ocean_cloud_coupled_wetness_shader() -> List[UInt32]:
+    """GPU Compute Shader (`group = 8 x 8`): Couples Cloud Shadow Map + Shoreline/Rain Wetness into HDR Surface.
+
+    Push[0]=w, Push[1]=h, Push[2]=cloud_shadow_off (in POST_SCRATCH), Push[3]=cloud_shadow_dim,
+    Push[4]=wet_band_m_f32.
+    """
+    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
+    var b_globals = s.buffer(BIND_AAA_GLOBALS)
+    var b_hdr = s.buffer(BIND_AAA_HDR_OUT)
+    var b_post = s.buffer(BIND_AAA_POST_SCRATCH)
+
+    var px = s.invocation_axis(0)
+    var py = s.invocation_axis(1)
+    var w_u = s.push_word(0)
+    var h_u = s.push_word(1)
+    var sh_off = s.push_word(2)
+    var sh_dim = s.push_word(3)
+    var wet_band = s.nmax(s.float(0.05), s.push_float(4))
+    s.return_if(s.logical_or(s.uge(px, w_u), s.uge(py, h_u)))
+
+    var pix = s.iadd(s.imul(py, w_u), px)
+    var hb = s.imul(pix, s.uint(8))
+    var cz = s.load_float(b_hdr, s.iadd(hb, s.uint(3)))
+    s.return_if(s.fge(cz, s.float(1e5)))
+
+    var fw = s.float_from_uint(w_u)
+    var fh = s.float_from_uint(h_u)
+    var ndc_x = s.fsub(s.fmul(s.fdiv(s.fadd(s.float_from_uint(px), s.float(0.5)), fw), s.float(2.0)), s.float(1.0))
+    var ndc_y = s.fsub(s.float(1.0), s.fmul(s.fdiv(s.fadd(s.float_from_uint(py), s.float(0.5)), fh), s.float(2.0)))
+    var ray = emit_camera_ray(s, b_globals, ndc_x, ndc_y)
+    var fwd_x = s.load_float(b_globals, s.uint(36))
+    var fwd_y = s.load_float(b_globals, s.uint(37))
+    var fwd_z = s.load_float(b_globals, s.uint(38))
+    var cos_fwd = s.nmax(s.float(0.05), emit_vec3_dot(s, ray.direction[0], ray.direction[1], ray.direction[2], fwd_x, fwd_y, fwd_z))
+    var t_hit = s.fdiv(cz, cos_fwd)
+    var wx = s.fma(ray.direction[0], t_hit, ray.origin[0])
+    var wy = s.fma(ray.direction[1], t_hit, ray.origin[1])
+    var wz = s.fma(ray.direction[2], t_hit, ray.origin[2])
+
+    var cloud_tr = emit_sample_cloud_shadow_spv(s, b_globals, b_post, sh_off, sh_dim, wx, wy, wz)
+    var water_y = s.load_float(b_globals, s.uint(140))
+    var rain_int = s.load_float(b_globals, s.uint(125))
+    var ny = s.load_float(b_hdr, s.iadd(hb, s.uint(7)))
+    var h_above = s.nmax(s.float(0.0), s.fsub(wy, water_y))
+    var t_sh = s.nclamp(s.fsub(s.float(1.0), s.fdiv(h_above, wet_band)), s.float(0.0), s.float(1.0))
+    var shore_w = s.fmul(s.fmul(t_sh, t_sh), s.fma(t_sh, s.float(-2.0), s.float(3.0)))
+    var rain_w = s.nclamp(s.fmul(rain_int, s.nmax(s.float(0.0), ny)), s.float(0.0), s.float(1.0))
+    var wet = s.nmax(shore_w, rain_w)
+    var darken = s.fma(wet, s.float(-0.45), s.float(1.0))
+    var mod_factor = s.fmul(cloud_tr, darken)
+
+    s.store_float(b_hdr, hb, s.fmul(s.load_float(b_hdr, hb), mod_factor))
+    s.store_float(b_hdr, s.iadd(hb, s.uint(1)), s.fmul(s.load_float(b_hdr, s.iadd(hb, s.uint(1))), mod_factor))
+    s.store_float(b_hdr, s.iadd(hb, s.uint(2)), s.fmul(s.load_float(b_hdr, s.iadd(hb, s.uint(2))), mod_factor))
     return s.finish()

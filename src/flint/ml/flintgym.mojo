@@ -18,14 +18,17 @@ from std.collections import List
 from std.ffi import external_call
 from std.math import abs, cos, exp, isfinite, log, max, min, sin, sqrt, tanh
 from std.memory import bitcast
+from std.sys import is_nvidia_gpu
 from max.gpu import global_idx
+from max.gpu.compute.mma import mma
 from max.gpu.host import DeviceBuffer, DeviceContext, HostBuffer
 from flint.app.engine_app import EngineApp, EnginePlugin
 from flint.assets.json import JsonDocument, parse_json
 from flint.core.serial import BlobReader, BlobWriter, fourcc
 from flint.ecs.world import STORAGE_TABLE, World, comp_hash64
-from flint.ml.gpu import FP, _dptr, max_stream_handle
+from flint.ml.gpu import FP, TC_ACT_NONE, TC_ACT_TANH, _dptr, launch_tc_matmul_dev, max_stream_handle
 from flint.ml.safetensors import SafeTensorWeights
+from flint.ml.vk_interop import SharedGpuBuffer, SharedGpuTimeline
 from flint.platform.os import write_bytes
 from flint.scene.scene import ComponentRegistry
 from flint.scene.transform_hierarchy import SerializableComponent
@@ -1628,4 +1631,1353 @@ struct PpoAmpTrainer(Movable):
         comp.b1 = self.actor.b1.copy()
         comp.w2 = self.actor.w2.copy()
         comp.b2 = self.actor.b2.copy()
+        return comp^
+
+
+# ============================================================================
+# FlintGym v2: GPU-Resident 4,096-Arena Articulated Active Ragdolls,
+# Tensor-Core PPO/AMP Training & Zero-Copy `BIND_AAA_INSTANCES` Export
+# ============================================================================
+
+comptime GYM_V2_NUM_LIMBS: Int = 15   # Pelvis, Spine, Chest, Head, L/R Arm+ForeArm, L/R Thigh+Shin+Foot, Guide
+comptime GYM_V2_ACT_DIM: Int = 15     # 15 active-PD articulated joint motors
+comptime GYM_V2_OBS_DIM: Int = 48     # h, vel3, quat4, angvel3, 15*j_ang, 15*j_vel, 4*contacts, 3*target = 48
+comptime GYM_V2_HIDDEN: Int = 64      # Tensor-Core `mma` 16x8x16 aligned
+comptime GYM_V2_AAA_INSTANCE_WORDS: Int = 40  # Exact `BIND_AAA_INSTANCES` 160-byte stride
+
+
+@always_inline
+def _step_articulated_env(
+    env: Int,
+    dt: Float32,
+    substeps: Int,
+    target_vx: Float32,
+    max_steps: Int,
+    px: FP, py: FP, pz: FP,
+    vx: FP, vy: FP, vz: FP,
+    qx: FP, qy: FP, qz: FP, qw: FP,
+    wx: FP, wy: FP, wz: FP,
+    prev_px: FP, prev_py: FP, prev_pz: FP,
+    prev_qx: FP, prev_qy: FP, prev_qz: FP, prev_qw: FP,
+    j_ang: FP,       # [N_ENVS * 15]
+    j_vel: FP,       # [N_ENVS * 15]
+    prev_j_ang: FP,  # [N_ENVS * 15]
+    dr_mass_scale: FP,  # [N_ENVS] domain randomization mass multiplier
+    dr_friction: FP,    # [N_ENVS] domain randomization ground friction
+    actions: FP,        # [N_ENVS * 15]
+    step_cnt: FP,       # [N_ENVS]
+    obs_out: FP,        # [N_ENVS * 48]
+    rew_out: FP,        # [N_ENVS]
+    done_out: FP,       # [N_ENVS]
+):
+    """Single-source Soft-Step v4 15-DOF articulated active-PD humanoid ragdoll physics step.
+
+    Aligned with `ArticulatedLimbDef` (`flint.anim.ragdoll`):
+      - 15 active-PD limb joints (pelvis/spine/chest/head, L/R shoulder+elbow, L/R hip+knee+ankle)
+      - Soft-Step v4 compliant ground contacts & Coulomb friction with per-env domain randomization
+      - Explicit previous-frame pose snapshot for exact zero-copy `BIND_AAA_INSTANCES` motion vectors
+    """
+    var h = dt / Float32(max(1, substeps))
+    var m_scale = max(Float32(0.5), dr_mass_scale.unsafe_offset(env).unsafe_load())
+    var friction = max(Float32(0.2), dr_friction.unsafe_offset(env).unsafe_load())
+    var mass = Float32(68.0) * m_scale
+    var inv_mass = Float32(1.0) / mass
+    var inv_ix = Float32(1.0) / (Float32(7.5) * m_scale)
+    var inv_iy = Float32(1.0) / (Float32(5.0) * m_scale)
+    var inv_iz = Float32(1.0) / (Float32(7.5) * m_scale)
+    var gravity: Float32 = -9.81
+    var kp: Float32 = 160.0
+    var kd: Float32 = 18.0
+    var max_torque: Float32 = 120.0
+    var j_inv_i: Float32 = 1.0 / 1.4
+    var bias_rate, mass_coeff, _ = _softstep_coefficients(Float32(30.0), Float32(1.0), h)
+
+    var x = px.unsafe_offset(env).unsafe_load()
+    var y = py.unsafe_offset(env).unsafe_load()
+    var z = pz.unsafe_offset(env).unsafe_load()
+    var lx = vx.unsafe_offset(env).unsafe_load()
+    var ly = vy.unsafe_offset(env).unsafe_load()
+    var lz = vz.unsafe_offset(env).unsafe_load()
+    var rqx = qx.unsafe_offset(env).unsafe_load()
+    var rqy = qy.unsafe_offset(env).unsafe_load()
+    var rqz = qz.unsafe_offset(env).unsafe_load()
+    var rqw = qw.unsafe_offset(env).unsafe_load()
+    var awx = wx.unsafe_offset(env).unsafe_load()
+    var awy = wy.unsafe_offset(env).unsafe_load()
+    var awz = wz.unsafe_offset(env).unsafe_load()
+
+    # Snapshot previous-frame root & joint pose for exact TSR/SVGF motion vectors
+    prev_px.unsafe_offset(env).unsafe_store(x)
+    prev_py.unsafe_offset(env).unsafe_store(y)
+    prev_pz.unsafe_offset(env).unsafe_store(z)
+    prev_qx.unsafe_offset(env).unsafe_store(rqx)
+    prev_qy.unsafe_offset(env).unsafe_store(rqy)
+    prev_qz.unsafe_offset(env).unsafe_store(rqz)
+    prev_qw.unsafe_offset(env).unsafe_store(rqw)
+
+    var jb = env * GYM_V2_NUM_LIMBS
+    for j in range(GYM_V2_NUM_LIMBS):
+        prev_j_ang.unsafe_offset(jb + j).unsafe_store(j_ang.unsafe_offset(jb + j).unsafe_load())
+
+    var energy_cost: Float32 = 0.0
+    var l_foot_c: Float32 = 0.0
+    var r_foot_c: Float32 = 0.0
+    var l_hand_c: Float32 = 0.0
+    var r_hand_c: Float32 = 0.0
+
+    for _ in range(max(1, substeps)):
+        # 1. Integrate all 15 active-PD limb joint motors with anatomical range clamping
+        var stride_t: Float32 = 0.0
+        var lift_t: Float32 = 0.0
+        var pitch_t: Float32 = 0.0
+        var roll_t: Float32 = 0.0
+
+        for j in range(GYM_V2_NUM_LIMBS):
+            var ja = j_ang.unsafe_offset(jb + j).unsafe_load()
+            var jv = j_vel.unsafe_offset(jb + j).unsafe_load()
+            var act = _clamp(actions.unsafe_offset(jb + j).unsafe_load(), Float32(-1.4), Float32(1.4))
+            var tq = _clamp(kp * (act - ja) - kd * jv, -max_torque, max_torque)
+            jv = _clamp(jv + h * j_inv_i * tq, Float32(-18.0), Float32(18.0))
+            ja = _clamp(ja + h * jv, Float32(-1.8), Float32(1.8))
+            j_ang.unsafe_offset(jb + j).unsafe_store(ja)
+            j_vel.unsafe_offset(jb + j).unsafe_store(jv)
+            energy_cost += tq * tq * Float32(2.0e-6)
+            # Couple leg/hip/knee/ankle torques into ground reaction & torso balance
+            if j == 8 or j == 9:
+                stride_t += tq * Float32(0.85)
+                lift_t += tq * Float32(1.1)
+            elif j == 11 or j == 12:
+                stride_t -= tq * Float32(0.85)
+                lift_t += tq * Float32(1.1)
+            elif j == 1 or j == 2:
+                pitch_t += tq * Float32(0.18)
+            elif j == 4 or j == 6:
+                roll_t += tq * Float32(0.12)
+
+        # 2. Forward-kinematics foot & hand ground contact heights
+        var l_hip = j_ang.unsafe_offset(jb + 8).unsafe_load()
+        var l_knee = j_ang.unsafe_offset(jb + 9).unsafe_load()
+        var r_hip = j_ang.unsafe_offset(jb + 11).unsafe_load()
+        var r_knee = j_ang.unsafe_offset(jb + 12).unsafe_load()
+        var l_leg_h = Float32(0.44) * cos(l_hip) + Float32(0.42) * cos(l_hip + l_knee) + Float32(0.08)
+        var r_leg_h = Float32(0.44) * cos(r_hip) + Float32(0.42) * cos(r_hip + r_knee) + Float32(0.08)
+        l_foot_c = Float32(1.0) if (y - l_leg_h <= Float32(0.03)) else Float32(0.0)
+        r_foot_c = Float32(1.0) if (y - r_leg_h <= Float32(0.03)) else Float32(0.0)
+        l_hand_c = Float32(1.0) if (y < Float32(0.55)) else Float32(0.0)
+        r_hand_c = Float32(1.0) if (y < Float32(0.55)) else Float32(0.0)
+        var any_foot = l_foot_c > Float32(0.5) or r_foot_c > Float32(0.5)
+
+        ly += h * gravity
+        if any_foot:
+            var lift_f = max(Float32(0.0), mass * Float32(9.81) + lift_t * Float32(1.8))
+            lx += h * inv_mass * stride_t
+            ly += h * inv_mass * lift_f
+            awx += h * inv_ix * (roll_t - rqx * Float32(18.0) - awx * Float32(4.0))
+            awz += h * inv_iz * (pitch_t - rqz * Float32(18.0) - awz * Float32(4.0))
+        else:
+            awx += h * inv_ix * (-awx * Float32(0.9))
+            awz += h * inv_iz * (-awz * Float32(0.9))
+        awy += h * inv_iy * (-awy * Float32(2.2))
+
+        # 3. Soft-Step v4 ground plane contact & coupled Coulomb friction
+        var min_foot_y = min(y - l_leg_h, y - r_leg_h)
+        var pen = max(Float32(0.0), max(Float32(0.42) - y, -min_foot_y))
+        if pen > Float32(0.0) or (y <= Float32(0.45) and ly < Float32(0.0)):
+            var jn = max(Float32(0.0), mass_coeff * (bias_rate * pen - ly) / inv_mass)
+            ly += jn * inv_mass
+            var vt_mag = sqrt(lx * lx + lz * lz + Float32(1.0e-8))
+            var jt = min(friction * jn, vt_mag / inv_mass)
+            var scale_t = max(Float32(0.0), Float32(1.0) - (jt * inv_mass) / vt_mag)
+            lx *= scale_t
+            lz *= scale_t
+
+        lx = _clamp(lx * (Float32(1.0) - Float32(0.14) * h), Float32(-14.0), Float32(14.0))
+        ly = _clamp(ly * (Float32(1.0) - Float32(0.10) * h), Float32(-14.0), Float32(14.0))
+        lz = _clamp(lz * (Float32(1.0) - Float32(0.14) * h), Float32(-14.0), Float32(14.0))
+        x += h * lx
+        y = max(Float32(0.35), y + h * ly)
+        z += h * lz
+
+        # 4. Multiplicative delta-quaternion integration
+        var dqx = Float32(0.5) * h * (awx * rqw + awy * rqz - awz * rqy)
+        var dqy = Float32(0.5) * h * (awy * rqw + awz * rqx - awx * rqz)
+        var dqz = Float32(0.5) * h * (awz * rqw + awx * rqy - awy * rqx)
+        var dqw = Float32(0.5) * h * (-awx * rqx - awy * rqy - awz * rqz)
+        rqx += dqx
+        rqy += dqy
+        rqz += dqz
+        rqw += dqw
+        var inv_q = Float32(1.0) / sqrt(rqx * rqx + rqy * rqy + rqz * rqz + rqw * rqw + Float32(1.0e-8))
+        rqx *= inv_q
+        rqy *= inv_q
+        rqz *= inv_q
+        rqw *= inv_q
+
+    var upright = _clamp(Float32(1.0) - Float32(2.0) * (rqx * rqx + rqz * rqz), Float32(0.0), Float32(1.0))
+    var height_score = exp(-Float32(4.0) * (y - Float32(0.94)) * (y - Float32(0.94)))
+    var vel_err = lx - target_vx
+    var vel_score = exp(-Float32(1.0) * vel_err * vel_err)
+    var reward = Float32(0.45) * upright + Float32(0.35) * height_score + Float32(0.55) * vel_score - energy_cost
+
+    var sc = step_cnt.unsafe_offset(env).unsafe_load() + Float32(1.0)
+    var fallen = y < Float32(0.48) or upright < Float32(0.35)
+    var timeout = sc >= Float32(max_steps)
+    var done = Float32(1.0) if (fallen or timeout) else Float32(0.0)
+
+    if fallen or timeout:
+        var phase = Float32((env * 29) % 37) * Float32(0.01)
+        x = Float32(0.0)
+        y = Float32(0.94)
+        z = Float32(0.0)
+        lx = Float32(0.25) + phase
+        ly = Float32(0.0)
+        lz = Float32(0.0)
+        rqx = Float32(0.0)
+        rqy = Float32(0.0)
+        rqz = Float32(0.0)
+        rqw = Float32(1.0)
+        awx = Float32(0.0)
+        awy = Float32(0.0)
+        awz = Float32(0.0)
+        for j in range(GYM_V2_NUM_LIMBS):
+            var init_a = phase if (j % 2 == 0) else -phase
+            j_ang.unsafe_offset(jb + j).unsafe_store(init_a)
+            j_vel.unsafe_offset(jb + j).unsafe_store(Float32(0.0))
+        sc = Float32(0.0)
+
+    px.unsafe_offset(env).unsafe_store(x)
+    py.unsafe_offset(env).unsafe_store(y)
+    pz.unsafe_offset(env).unsafe_store(z)
+    vx.unsafe_offset(env).unsafe_store(lx)
+    vy.unsafe_offset(env).unsafe_store(ly)
+    vz.unsafe_offset(env).unsafe_store(lz)
+    qx.unsafe_offset(env).unsafe_store(rqx)
+    qy.unsafe_offset(env).unsafe_store(rqy)
+    qz.unsafe_offset(env).unsafe_store(rqz)
+    qw.unsafe_offset(env).unsafe_store(rqw)
+    wx.unsafe_offset(env).unsafe_store(awx)
+    wy.unsafe_offset(env).unsafe_store(awy)
+    wz.unsafe_offset(env).unsafe_store(awz)
+    step_cnt.unsafe_offset(env).unsafe_store(sc)
+
+    # Write 48-dim canonical articulated observation vector
+    var ob = env * GYM_V2_OBS_DIM
+    obs_out.unsafe_offset(ob + 0).unsafe_store(y)
+    obs_out.unsafe_offset(ob + 1).unsafe_store(lx * Float32(0.25))
+    obs_out.unsafe_offset(ob + 2).unsafe_store(ly * Float32(0.25))
+    obs_out.unsafe_offset(ob + 3).unsafe_store(lz * Float32(0.25))
+    obs_out.unsafe_offset(ob + 4).unsafe_store(rqx)
+    obs_out.unsafe_offset(ob + 5).unsafe_store(rqy)
+    obs_out.unsafe_offset(ob + 6).unsafe_store(rqz)
+    obs_out.unsafe_offset(ob + 7).unsafe_store(rqw)
+    obs_out.unsafe_offset(ob + 8).unsafe_store(awx * Float32(0.2))
+    obs_out.unsafe_offset(ob + 9).unsafe_store(awy * Float32(0.2))
+    obs_out.unsafe_offset(ob + 10).unsafe_store(awz * Float32(0.2))
+    for j in range(GYM_V2_NUM_LIMBS):
+        obs_out.unsafe_offset(ob + 11 + j).unsafe_store(j_ang.unsafe_offset(jb + j).unsafe_load())
+        obs_out.unsafe_offset(ob + 26 + j).unsafe_store(j_vel.unsafe_offset(jb + j).unsafe_load() * Float32(0.1))
+    obs_out.unsafe_offset(ob + 41).unsafe_store(l_foot_c)
+    obs_out.unsafe_offset(ob + 42).unsafe_store(r_foot_c)
+    obs_out.unsafe_offset(ob + 43).unsafe_store(l_hand_c)
+    obs_out.unsafe_offset(ob + 44).unsafe_store(r_hand_c)
+    obs_out.unsafe_offset(ob + 45).unsafe_store(target_vx * Float32(0.25))
+    obs_out.unsafe_offset(ob + 46).unsafe_store(upright)
+    obs_out.unsafe_offset(ob + 47).unsafe_store(Float32(1.0))
+
+    rew_out.unsafe_offset(env).unsafe_store(reward)
+    done_out.unsafe_offset(env).unsafe_store(done)
+
+
+def _flintgym_v2_step_gpu_kernel(
+    num_envs: Int32,
+    dt: Float32,
+    substeps: Int32,
+    target_vx: Float32,
+    max_steps: Int32,
+    px: FP, py: FP, pz: FP,
+    vx: FP, vy: FP, vz: FP,
+    qx: FP, qy: FP, qz: FP, qw: FP,
+    wx: FP, wy: FP, wz: FP,
+    prev_px: FP, prev_py: FP, prev_pz: FP,
+    prev_qx: FP, prev_qy: FP, prev_qz: FP, prev_qw: FP,
+    j_ang: FP, j_vel: FP, prev_j_ang: FP,
+    dr_mass: FP, dr_fric: FP,
+    actions: FP, step_cnt: FP,
+    obs_out: FP, rew_out: FP, done_out: FP,
+):
+    var env = Int(global_idx.x)
+    if env >= Int(num_envs):
+        return
+    _step_articulated_env(
+        env, dt, Int(substeps), target_vx, Int(max_steps),
+        px, py, pz, vx, vy, vz, qx, qy, qz, qw, wx, wy, wz,
+        prev_px, prev_py, prev_pz, prev_qx, prev_qy, prev_qz, prev_qw,
+        j_ang, j_vel, prev_j_ang, dr_mass, dr_fric,
+        actions, step_cnt, obs_out, rew_out, done_out,
+    )
+
+
+@always_inline
+def _write_limb_mat4(
+    dst: FP,
+    base_word: Int,
+    tx: Float32, ty: Float32, tz: Float32,
+    qx: Float32, qy: Float32, qz: Float32, qw: Float32,
+    sx: Float32, sy: Float32, sz: Float32,
+):
+    """Write column-major 4x4 TRS matrix matching `BIND_AAA_INSTANCES[0..15]` / `[16..31]`."""
+    var xx = qx * qx
+    var yy = qy * qy
+    var zz = qz * qz
+    var xy = qx * qy
+    var xz = qx * qz
+    var yz = qy * qz
+    var wx = qw * qx
+    var wy = qw * qy
+    var wz = qw * qz
+    # Col 0
+    dst.unsafe_offset(base_word + 0).unsafe_store((Float32(1.0) - Float32(2.0) * (yy + zz)) * sx)
+    dst.unsafe_offset(base_word + 1).unsafe_store((Float32(2.0) * (xy + wz)) * sx)
+    dst.unsafe_offset(base_word + 2).unsafe_store((Float32(2.0) * (xz - wy)) * sx)
+    dst.unsafe_offset(base_word + 3).unsafe_store(Float32(0.0))
+    # Col 1
+    dst.unsafe_offset(base_word + 4).unsafe_store((Float32(2.0) * (xy - wz)) * sy)
+    dst.unsafe_offset(base_word + 5).unsafe_store((Float32(1.0) - Float32(2.0) * (xx + zz)) * sy)
+    dst.unsafe_offset(base_word + 6).unsafe_store((Float32(2.0) * (yz + wx)) * sy)
+    dst.unsafe_offset(base_word + 7).unsafe_store(Float32(0.0))
+    # Col 2
+    dst.unsafe_offset(base_word + 8).unsafe_store((Float32(2.0) * (xz + wy)) * sz)
+    dst.unsafe_offset(base_word + 9).unsafe_store((Float32(2.0) * (yz - wx)) * sz)
+    dst.unsafe_offset(base_word + 10).unsafe_store((Float32(1.0) - Float32(2.0) * (xx + yy)) * sz)
+    dst.unsafe_offset(base_word + 11).unsafe_store(Float32(0.0))
+    # Col 3 (translation)
+    dst.unsafe_offset(base_word + 12).unsafe_store(tx)
+    dst.unsafe_offset(base_word + 13).unsafe_store(ty)
+    dst.unsafe_offset(base_word + 14).unsafe_store(tz)
+    dst.unsafe_offset(base_word + 15).unsafe_store(Float32(1.0))
+
+
+@always_inline
+def _limb_local_offset(limb: Int, ang: Float32) -> Tuple[Float32, Float32, Float32, Float32, Float32, Float32]:
+    """Return `(ox, oy, oz, sx, sy, sz)` anatomical capsule offset & scale for articulated limb `0..14`."""
+    if limb == 0:
+        return (Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.18), Float32(0.14), Float32(0.14))
+    if limb == 1:
+        return (Float32(0.0), Float32(0.20), Float32(0.0), Float32(0.16), Float32(0.18), Float32(0.13))
+    if limb == 2:
+        return (Float32(0.0), Float32(0.42), Float32(0.0), Float32(0.20), Float32(0.20), Float32(0.15))
+    if limb == 3:
+        return (Float32(0.0), Float32(0.68), Float32(0.0), Float32(0.12), Float32(0.13), Float32(0.12))
+    if limb == 4:
+        return (Float32(-0.24) + Float32(0.08) * sin(ang), Float32(0.38), Float32(0.0), Float32(0.07), Float32(0.18), Float32(0.07))
+    if limb == 5:
+        return (Float32(-0.26) + Float32(0.14) * sin(ang), Float32(0.14), Float32(0.06), Float32(0.06), Float32(0.16), Float32(0.06))
+    if limb == 6:
+        return (Float32(0.24) + Float32(0.08) * sin(ang), Float32(0.38), Float32(0.0), Float32(0.07), Float32(0.18), Float32(0.07))
+    if limb == 7:
+        return (Float32(0.26) + Float32(0.14) * sin(ang), Float32(0.14), Float32(0.06), Float32(0.06), Float32(0.16), Float32(0.06))
+    if limb == 8:
+        return (Float32(-0.11), Float32(-0.24), Float32(0.18) * sin(ang), Float32(0.09), Float32(0.22), Float32(0.09))
+    if limb == 9:
+        return (Float32(-0.11), Float32(-0.62), Float32(0.24) * sin(ang), Float32(0.07), Float32(0.21), Float32(0.07))
+    if limb == 10:
+        return (Float32(-0.11), Float32(-0.88), Float32(0.08) + Float32(0.24) * sin(ang), Float32(0.07), Float32(0.05), Float32(0.13))
+    if limb == 11:
+        return (Float32(0.11), Float32(-0.24), Float32(0.18) * sin(ang), Float32(0.09), Float32(0.22), Float32(0.09))
+    if limb == 12:
+        return (Float32(0.11), Float32(-0.62), Float32(0.24) * sin(ang), Float32(0.07), Float32(0.21), Float32(0.07))
+    if limb == 13:
+        return (Float32(0.11), Float32(-0.88), Float32(0.08) + Float32(0.24) * sin(ang), Float32(0.07), Float32(0.05), Float32(0.13))
+    return (Float32(0.0), Float32(0.86), Float32(0.0), Float32(0.05), Float32(0.05), Float32(0.05))
+
+
+def _flintgym_pack_aaa_instances_gpu_kernel(
+    num_envs: Int32,
+    arena_cols: Int32,
+    arena_spacing: Float32,
+    first_meshlet: UInt32,
+    meshlet_count: UInt32,
+    material_id: UInt32,
+    mesh_first_vertex: UInt32,
+    first_index: UInt32,
+    px: FP, py: FP, pz: FP,
+    qx: FP, qy: FP, qz: FP, qw: FP,
+    prev_px: FP, prev_py: FP, prev_pz: FP,
+    prev_qx: FP, prev_qy: FP, prev_qz: FP, prev_qw: FP,
+    j_ang: FP, prev_j_ang: FP,
+    instances_out: FP,  # [num_envs * 15 * 40] exact `BIND_AAA_INSTANCES` layout
+):
+    """Zero-copy MAX GPU scatter writing `[num_envs * 15, 40]` `AaaInstance` words directly to Vulkan VRAM."""
+    var idx = Int(global_idx.x)
+    var total = Int(num_envs) * GYM_V2_NUM_LIMBS
+    if idx >= total:
+        return
+    var env = idx // GYM_V2_NUM_LIMBS
+    var limb = idx % GYM_V2_NUM_LIMBS
+    var cols = max(1, Int(arena_cols))
+    var gx = Float32(env % cols) * arena_spacing
+    var gz = Float32(env // cols) * arena_spacing
+
+    var ja = j_ang.unsafe_offset(env * GYM_V2_NUM_LIMBS + limb).unsafe_load()
+    var pja = prev_j_ang.unsafe_offset(env * GYM_V2_NUM_LIMBS + limb).unsafe_load()
+    var cur_l = _limb_local_offset(limb, ja)
+    var prev_l = _limb_local_offset(limb, pja)
+
+    var base = idx * GYM_V2_AAA_INSTANCE_WORDS
+    _write_limb_mat4(
+        instances_out, base,
+        gx + px.unsafe_offset(env).unsafe_load() + cur_l[0],
+        py.unsafe_offset(env).unsafe_load() + cur_l[1],
+        gz + pz.unsafe_offset(env).unsafe_load() + cur_l[2],
+        qx.unsafe_offset(env).unsafe_load(),
+        qy.unsafe_offset(env).unsafe_load(),
+        qz.unsafe_offset(env).unsafe_load(),
+        qw.unsafe_offset(env).unsafe_load(),
+        cur_l[3], cur_l[4], cur_l[5],
+    )
+    _write_limb_mat4(
+        instances_out, base + 16,
+        gx + prev_px.unsafe_offset(env).unsafe_load() + prev_l[0],
+        prev_py.unsafe_offset(env).unsafe_load() + prev_l[1],
+        gz + prev_pz.unsafe_offset(env).unsafe_load() + prev_l[2],
+        prev_qx.unsafe_offset(env).unsafe_load(),
+        prev_qy.unsafe_offset(env).unsafe_load(),
+        prev_qz.unsafe_offset(env).unsafe_load(),
+        prev_qw.unsafe_offset(env).unsafe_load(),
+        prev_l[3], prev_l[4], prev_l[5],
+    )
+    var u_out = Pointer[UInt32, MutAnyOrigin](unsafe_from_address=Int(instances_out))
+    u_out.unsafe_offset(base + 32).unsafe_store(first_meshlet)
+    u_out.unsafe_offset(base + 33).unsafe_store(meshlet_count)
+    u_out.unsafe_offset(base + 34).unsafe_store(material_id & UInt32(0xFFFF))
+    var max_s = max(cur_l[3], max(cur_l[4], cur_l[5]))
+    instances_out.unsafe_offset(base + 35).unsafe_store(max_s)
+    u_out.unsafe_offset(base + 36).unsafe_store(UInt32(0))
+    u_out.unsafe_offset(base + 37).unsafe_store(mesh_first_vertex)
+    u_out.unsafe_offset(base + 38).unsafe_store(first_index)
+    u_out.unsafe_offset(base + 39).unsafe_store(material_id & UInt32(0xFFFF))
+
+
+struct BatchedArticulatedWorld(Movable):
+    """FlintGym v2: GPU-Resident 4,096-Arena 15-DOF Articulated Active-PD Ragdoll Simulation.
+
+    Zero host<->device round-trips during GPU rollouts; direct zero-copy `BIND_AAA_INSTANCES` export.
+    """
+    var num_envs: Int
+    var dt: Float32
+    var substeps: Int
+    var target_vx: Float32
+    var max_episode_steps: Int
+    var total_env_steps: Int
+    var gpu_step_dispatches: Int
+    var instance_export_count: Int
+
+    # Host mirrors (initialized once, optionally synced on demand)
+    var px: List[Float32]; var py: List[Float32]; var pz: List[Float32]
+    var vx: List[Float32]; var vy: List[Float32]; var vz: List[Float32]
+    var qx: List[Float32]; var qy: List[Float32]; var qz: List[Float32]; var qw: List[Float32]
+    var wx: List[Float32]; var wy: List[Float32]; var wz: List[Float32]
+    var prev_px: List[Float32]; var prev_py: List[Float32]; var prev_pz: List[Float32]
+    var prev_qx: List[Float32]; var prev_qy: List[Float32]; var prev_qz: List[Float32]; var prev_qw: List[Float32]
+    var j_ang: List[Float32]; var j_vel: List[Float32]; var prev_j_ang: List[Float32]
+    var dr_mass: List[Float32]; var dr_fric: List[Float32]
+    var step_cnt: List[Float32]
+    var obs: List[Float32]; var rewards: List[Float32]; var dones: List[Float32]
+
+    # Persistent GPU-resident DeviceBuffers on shared `DeviceContext`
+    var gpu_ctx: Optional[DeviceContext]
+    var gpu_stream: Int
+    var gpu_ready: Bool
+    var d_px: Optional[DeviceBuffer[DType.float32]]; var d_py: Optional[DeviceBuffer[DType.float32]]; var d_pz: Optional[DeviceBuffer[DType.float32]]
+    var d_vx: Optional[DeviceBuffer[DType.float32]]; var d_vy: Optional[DeviceBuffer[DType.float32]]; var d_vz: Optional[DeviceBuffer[DType.float32]]
+    var d_qx: Optional[DeviceBuffer[DType.float32]]; var d_qy: Optional[DeviceBuffer[DType.float32]]; var d_qz: Optional[DeviceBuffer[DType.float32]]; var d_qw: Optional[DeviceBuffer[DType.float32]]
+    var d_wx: Optional[DeviceBuffer[DType.float32]]; var d_wy: Optional[DeviceBuffer[DType.float32]]; var d_wz: Optional[DeviceBuffer[DType.float32]]
+    var d_ppx: Optional[DeviceBuffer[DType.float32]]; var d_ppy: Optional[DeviceBuffer[DType.float32]]; var d_ppz: Optional[DeviceBuffer[DType.float32]]
+    var d_pqx: Optional[DeviceBuffer[DType.float32]]; var d_pqy: Optional[DeviceBuffer[DType.float32]]; var d_pqz: Optional[DeviceBuffer[DType.float32]]; var d_pqw: Optional[DeviceBuffer[DType.float32]]
+    var d_ja: Optional[DeviceBuffer[DType.float32]]; var d_jv: Optional[DeviceBuffer[DType.float32]]; var d_pja: Optional[DeviceBuffer[DType.float32]]
+    var d_drm: Optional[DeviceBuffer[DType.float32]]; var d_drf: Optional[DeviceBuffer[DType.float32]]
+    var d_sc: Optional[DeviceBuffer[DType.float32]]
+    var d_obs: Optional[DeviceBuffer[DType.float32]]; var d_rew: Optional[DeviceBuffer[DType.float32]]; var d_done: Optional[DeviceBuffer[DType.float32]]
+
+    def __init__(
+        out self,
+        num_envs: Int = 4096,
+        dt: Float32 = 1.0 / 60.0,
+        substeps: Int = 2,
+        target_vx: Float32 = 1.8,
+        max_episode_steps: Int = 300,
+    ):
+        var ne = max(1, num_envs)
+        self.num_envs = ne
+        self.dt = dt
+        self.substeps = max(1, substeps)
+        self.target_vx = target_vx
+        self.max_episode_steps = max(16, max_episode_steps)
+        self.total_env_steps = 0
+        self.gpu_step_dispatches = 0
+        self.instance_export_count = 0
+
+        self.px = List[Float32](length=ne, fill=Float32(0.0))
+        self.py = List[Float32](length=ne, fill=Float32(0.94))
+        self.pz = List[Float32](length=ne, fill=Float32(0.0))
+        self.vx = List[Float32](length=ne, fill=Float32(0.25))
+        self.vy = List[Float32](length=ne, fill=Float32(0.0))
+        self.vz = List[Float32](length=ne, fill=Float32(0.0))
+        self.qx = List[Float32](length=ne, fill=Float32(0.0))
+        self.qy = List[Float32](length=ne, fill=Float32(0.0))
+        self.qz = List[Float32](length=ne, fill=Float32(0.0))
+        self.qw = List[Float32](length=ne, fill=Float32(1.0))
+        self.wx = List[Float32](length=ne, fill=Float32(0.0))
+        self.wy = List[Float32](length=ne, fill=Float32(0.0))
+        self.wz = List[Float32](length=ne, fill=Float32(0.0))
+        self.prev_px = List[Float32](length=ne, fill=Float32(0.0))
+        self.prev_py = List[Float32](length=ne, fill=Float32(0.94))
+        self.prev_pz = List[Float32](length=ne, fill=Float32(0.0))
+        self.prev_qx = List[Float32](length=ne, fill=Float32(0.0))
+        self.prev_qy = List[Float32](length=ne, fill=Float32(0.0))
+        self.prev_qz = List[Float32](length=ne, fill=Float32(0.0))
+        self.prev_qw = List[Float32](length=ne, fill=Float32(1.0))
+        self.j_ang = List[Float32](length=ne * GYM_V2_NUM_LIMBS, fill=Float32(0.0))
+        self.j_vel = List[Float32](length=ne * GYM_V2_NUM_LIMBS, fill=Float32(0.0))
+        self.prev_j_ang = List[Float32](length=ne * GYM_V2_NUM_LIMBS, fill=Float32(0.0))
+        self.dr_mass = List[Float32](length=ne, fill=Float32(1.0))
+        self.dr_fric = List[Float32](length=ne, fill=Float32(0.85))
+        self.step_cnt = List[Float32](length=ne, fill=Float32(0.0))
+        self.obs = List[Float32](length=ne * GYM_V2_OBS_DIM, fill=Float32(0.0))
+        self.rewards = List[Float32](length=ne, fill=Float32(0.0))
+        self.dones = List[Float32](length=ne, fill=Float32(0.0))
+
+        self.gpu_ctx = None
+        self.gpu_stream = 0
+        self.gpu_ready = False
+        self.d_px = None; self.d_py = None; self.d_pz = None
+        self.d_vx = None; self.d_vy = None; self.d_vz = None
+        self.d_qx = None; self.d_qy = None; self.d_qz = None; self.d_qw = None
+        self.d_wx = None; self.d_wy = None; self.d_wz = None
+        self.d_ppx = None; self.d_ppy = None; self.d_ppz = None
+        self.d_pqx = None; self.d_pqy = None; self.d_pqz = None; self.d_pqw = None
+        self.d_ja = None; self.d_jv = None; self.d_pja = None
+        self.d_drm = None; self.d_drf = None
+        self.d_sc = None
+        self.d_obs = None; self.d_rew = None; self.d_done = None
+        self.reset_all()
+
+    def attach_gpu_context(mut self, ctx: DeviceContext):
+        self.gpu_ctx = ctx
+        self.gpu_stream = max_stream_handle(ctx)
+        self.gpu_ready = False
+
+    def reset_all(mut self, seed: UInt32 = 0x5EED4096):
+        var rng = seed if seed != 0 else UInt32(1)
+        for e in range(self.num_envs):
+            var phase = Float32((e * 29) % 37) * Float32(0.01)
+            self.px[e] = Float32(0.0); self.py[e] = Float32(0.94); self.pz[e] = Float32(0.0)
+            self.prev_px[e] = Float32(0.0); self.prev_py[e] = Float32(0.94); self.prev_pz[e] = Float32(0.0)
+            self.vx[e] = Float32(0.25) + phase; self.vy[e] = Float32(0.0); self.vz[e] = Float32(0.0)
+            self.qx[e] = Float32(0.0); self.qy[e] = Float32(0.0); self.qz[e] = Float32(0.0); self.qw[e] = Float32(1.0)
+            self.prev_qx[e] = Float32(0.0); self.prev_qy[e] = Float32(0.0); self.prev_qz[e] = Float32(0.0); self.prev_qw[e] = Float32(1.0)
+            self.wx[e] = Float32(0.0); self.wy[e] = Float32(0.0); self.wz[e] = Float32(0.0)
+            # Per-env domain randomization: mass +/- 15%, friction [0.65..1.15]
+            self.dr_mass[e] = Float32(0.85) + Float32(0.30) * _xorshift32(rng)
+            self.dr_fric[e] = Float32(0.65) + Float32(0.50) * _xorshift32(rng)
+            self.step_cnt[e] = Float32(0.0)
+            var jb = e * GYM_V2_NUM_LIMBS
+            for j in range(GYM_V2_NUM_LIMBS):
+                var a = phase if (j % 2 == 0) else -phase
+                self.j_ang[jb + j] = a
+                self.prev_j_ang[jb + j] = a
+                self.j_vel[jb + j] = Float32(0.0)
+            var ob = e * GYM_V2_OBS_DIM
+            for k in range(GYM_V2_OBS_DIM):
+                self.obs[ob + k] = Float32(0.0)
+            self.obs[ob + 0] = self.py[e]
+            self.obs[ob + 1] = self.vx[e] * Float32(0.25)
+            self.obs[ob + 7] = Float32(1.0)
+            self.obs[ob + 45] = self.target_vx * Float32(0.25)
+            self.obs[ob + 46] = Float32(1.0)
+            self.obs[ob + 47] = Float32(1.0)
+        self.gpu_ready = False
+
+    def ensure_gpu_resident(mut self) raises:
+        """Allocate and upload all 4,096-arena SoA buffers ONCE onto the persistent MAX GPU `DeviceContext`."""
+        if not self.gpu_ctx:
+            var ctx = DeviceContext()
+            self.gpu_stream = max_stream_handle(ctx)
+            self.gpu_ctx = ctx^
+        if self.gpu_ready:
+            return
+        ref ctx = self.gpu_ctx.value()
+        var ne = self.num_envs
+
+        def _up(c: DeviceContext, src: List[Float32]) raises -> DeviceBuffer[DType.float32]:
+            var db = c.enqueue_create_buffer[DType.float32](len(src))
+            with db.map_to_host() as hb:
+                _ = external_call["memcpy", Int](Int(hb.unsafe_ptr()), Int(src.unsafe_ptr()), len(src) * 4)
+            return db^
+
+        self.d_px = _up(ctx, self.px); self.d_py = _up(ctx, self.py); self.d_pz = _up(ctx, self.pz)
+        self.d_vx = _up(ctx, self.vx); self.d_vy = _up(ctx, self.vy); self.d_vz = _up(ctx, self.vz)
+        self.d_qx = _up(ctx, self.qx); self.d_qy = _up(ctx, self.qy); self.d_qz = _up(ctx, self.qz); self.d_qw = _up(ctx, self.qw)
+        self.d_wx = _up(ctx, self.wx); self.d_wy = _up(ctx, self.wy); self.d_wz = _up(ctx, self.wz)
+        self.d_ppx = _up(ctx, self.prev_px); self.d_ppy = _up(ctx, self.prev_py); self.d_ppz = _up(ctx, self.prev_pz)
+        self.d_pqx = _up(ctx, self.prev_qx); self.d_pqy = _up(ctx, self.prev_qy); self.d_pqz = _up(ctx, self.prev_qz); self.d_pqw = _up(ctx, self.prev_qw)
+        self.d_ja = _up(ctx, self.j_ang); self.d_jv = _up(ctx, self.j_vel); self.d_pja = _up(ctx, self.prev_j_ang)
+        self.d_drm = _up(ctx, self.dr_mass); self.d_drf = _up(ctx, self.dr_fric)
+        self.d_sc = _up(ctx, self.step_cnt)
+        self.d_obs = _up(ctx, self.obs)
+        self.d_rew = ctx.enqueue_create_buffer[DType.float32](ne)
+        self.d_done = ctx.enqueue_create_buffer[DType.float32](ne)
+        ctx.synchronize()
+        self.gpu_ready = True
+
+    def obs_device_ptr(self) -> FP:
+        return _dptr(self.d_obs.value())
+
+    def rew_device_ptr(self) -> FP:
+        return _dptr(self.d_rew.value())
+
+    def done_device_ptr(self) -> FP:
+        return _dptr(self.d_done.value())
+
+    def step_gpu_resident(mut self, d_actions: FP, sync: Bool = False) raises:
+        """Advance all `num_envs` articulated ragdoll arenas on MAX GPU with ZERO host round-trips!"""
+        self.ensure_gpu_resident()
+        ref ctx = self.gpu_ctx.value()
+        var ne = self.num_envs
+        var blk = 128
+        ctx.enqueue_function[_flintgym_v2_step_gpu_kernel](
+            Int32(ne), self.dt, Int32(self.substeps), self.target_vx, Int32(self.max_episode_steps),
+            _dptr(self.d_px.value()), _dptr(self.d_py.value()), _dptr(self.d_pz.value()),
+            _dptr(self.d_vx.value()), _dptr(self.d_vy.value()), _dptr(self.d_vz.value()),
+            _dptr(self.d_qx.value()), _dptr(self.d_qy.value()), _dptr(self.d_qz.value()), _dptr(self.d_qw.value()),
+            _dptr(self.d_wx.value()), _dptr(self.d_wy.value()), _dptr(self.d_wz.value()),
+            _dptr(self.d_ppx.value()), _dptr(self.d_ppy.value()), _dptr(self.d_ppz.value()),
+            _dptr(self.d_pqx.value()), _dptr(self.d_pqy.value()), _dptr(self.d_pqz.value()), _dptr(self.d_pqw.value()),
+            _dptr(self.d_ja.value()), _dptr(self.d_jv.value()), _dptr(self.d_pja.value()),
+            _dptr(self.d_drm.value()), _dptr(self.d_drf.value()),
+            d_actions, _dptr(self.d_sc.value()),
+            _dptr(self.d_obs.value()), _dptr(self.d_rew.value()), _dptr(self.d_done.value()),
+            grid_dim=(ne + blk - 1) // blk,
+            block_dim=blk,
+        )
+        if sync:
+            ctx.synchronize()
+        self.total_env_steps += ne
+        self.gpu_step_dispatches += 1
+
+    def export_aaa_instances_gpu(
+        mut self,
+        instances_buf: SharedGpuBuffer,
+        arena_cols: Int = 64,
+        arena_spacing: Float32 = 3.0,
+        first_meshlet: UInt32 = 0,
+        meshlet_count: UInt32 = 1,
+        material_id: UInt32 = 0,
+        mesh_first_vertex: UInt32 = 0,
+        first_index: UInt32 = 0,
+        sync: Bool = False,
+    ) raises -> Int:
+        """Zero-copy GPU scatter of `[num_envs * 15, 40]` `AaaInstance` words directly into `SharedGpuBuffer`."""
+        self.ensure_gpu_resident()
+        var max_inst = instances_buf.num_floats // GYM_V2_AAA_INSTANCE_WORDS
+        var envs_fit = min(self.num_envs, max_inst // GYM_V2_NUM_LIMBS)
+        if envs_fit <= 0:
+            return 0
+        ref ctx = self.gpu_ctx.value()
+        var total_inst = envs_fit * GYM_V2_NUM_LIMBS
+        var blk = 128
+        ctx.enqueue_function[_flintgym_pack_aaa_instances_gpu_kernel](
+            Int32(envs_fit), Int32(max(1, arena_cols)), arena_spacing,
+            first_meshlet, meshlet_count, material_id, mesh_first_vertex, first_index,
+            _dptr(self.d_px.value()), _dptr(self.d_py.value()), _dptr(self.d_pz.value()),
+            _dptr(self.d_qx.value()), _dptr(self.d_qy.value()), _dptr(self.d_qz.value()), _dptr(self.d_qw.value()),
+            _dptr(self.d_ppx.value()), _dptr(self.d_ppy.value()), _dptr(self.d_ppz.value()),
+            _dptr(self.d_pqx.value()), _dptr(self.d_pqy.value()), _dptr(self.d_pqz.value()), _dptr(self.d_pqw.value()),
+            _dptr(self.d_ja.value()), _dptr(self.d_pja.value()),
+            instances_buf.max_device_ptr(),
+            grid_dim=(total_inst + blk - 1) // blk,
+            block_dim=blk,
+        )
+        if sync:
+            ctx.synchronize()
+        self.instance_export_count = total_inst
+        return total_inst
+
+
+# ---------------------------------------------------------------------------
+# FlintGym v2 GPU-Resident Tensor-Core PPO + AMP Kernels & Trainer
+# ---------------------------------------------------------------------------
+
+
+def _gym_v2_sample_actions_gpu_kernel(
+    mean_act: FP,   # [NE, ACT]
+    log_std: FP,    # [ACT]
+    out_act: FP,    # [NE, ACT]
+    out_lp: FP,     # [NE]
+    num_envs: Int32,
+    act_dim: Int32,
+    seed: UInt32,
+):
+    var e = Int(global_idx.x)
+    if e >= Int(num_envs):
+        return
+    var ad = Int(act_dim)
+    var rng = seed ^ UInt32(e * 747796405 + 2891336453)
+    var lp: Float32 = 0.0
+    var base = e * ad
+    for a in range(ad):
+        var ls = _clamp(log_std.unsafe_offset(a).unsafe_load(), Float32(-2.0), Float32(0.5))
+        var std = exp(ls)
+        var mu = mean_act.unsafe_offset(base + a).unsafe_load()
+        var eps = _rand_normal(rng)
+        var act = _clamp(mu + std * eps, Float32(-1.4), Float32(1.4))
+        out_act.unsafe_offset(base + a).unsafe_store(act)
+        var diff = (act - mu) / std
+        lp += Float32(-0.5) * diff * diff - ls - _LOG_SQRT_2PI
+    out_lp.unsafe_offset(e).unsafe_store(lp)
+
+
+def _gym_v2_copy_slice_gpu_kernel(src: FP, dst: FP, n: Int32):
+    var i = Int(global_idx.x)
+    if i < Int(n):
+        dst.unsafe_offset(i).unsafe_store(src.unsafe_offset(i).unsafe_load())
+
+
+def _gym_v2_pack_amp_pairs_gpu_kernel(obs0: FP, obs1: FP, pairs_out: FP, n_rows: Int32, obs_dim: Int32):
+    var r = Int(global_idx.x)
+    if r >= Int(n_rows):
+        return
+    var od = Int(obs_dim)
+    var dst = r * od * 2
+    var src = r * od
+    for k in range(od):
+        pairs_out.unsafe_offset(dst + k).unsafe_store(obs0.unsafe_offset(src + k).unsafe_load())
+        pairs_out.unsafe_offset(dst + od + k).unsafe_store(obs1.unsafe_offset(src + k).unsafe_load())
+
+
+def _gym_v2_amp_reward_gpu_kernel(disc_logits: FP, amp_rew_out: FP, n: Int32):
+    var i = Int(global_idx.x)
+    if i >= Int(n):
+        return
+    var d = disc_logits.unsafe_offset(i).unsafe_load() - Float32(1.0)
+    amp_rew_out.unsafe_offset(i).unsafe_store(max(Float32(0.0), Float32(1.0) - Float32(0.25) * d * d))
+
+
+def _gym_v2_gae_gpu_kernel(
+    task_r: FP, amp_r: FP, dones: FP, vals: FP, last_vals: FP,
+    adv_out: FP, ret_out: FP,
+    horizon: Int32, num_envs: Int32,
+    gamma: Float32, lam: Float32, task_w: Float32, amp_w: Float32,
+):
+    var e = Int(global_idx.x)
+    var ne = Int(num_envs)
+    if e >= ne:
+        return
+    var h = Int(horizon)
+    var gae: Float32 = 0.0
+    for step_rev in range(h):
+        var t = h - 1 - step_rev
+        var idx = t * ne + e
+        var not_done = Float32(1.0) - dones.unsafe_offset(idx).unsafe_load()
+        var next_v = last_vals.unsafe_offset(e).unsafe_load() if t == h - 1 else vals.unsafe_offset((t + 1) * ne + e).unsafe_load()
+        var r = task_w * task_r.unsafe_offset(idx).unsafe_load() + amp_w * amp_r.unsafe_offset(idx).unsafe_load()
+        var v = vals.unsafe_offset(idx).unsafe_load()
+        var delta = r + gamma * next_v * not_done - v
+        gae = delta + gamma * lam * not_done * gae
+        adv_out.unsafe_offset(idx).unsafe_store(gae)
+        ret_out.unsafe_offset(idx).unsafe_store(gae + v)
+
+
+def _gym_v2_ppo_bwd_gpu_kernel(
+    mean_act: FP,     # [N, ACT]
+    actions: FP,      # [N, ACT]
+    old_lp: FP,       # [N]
+    adv: FP,          # [N]
+    log_std: FP,      # [ACT]
+    vals: FP,         # [N]
+    returns: FP,      # [N]
+    d_act_out: FP,    # [N, ACT]
+    d_val_out: FP,    # [N]
+    p_loss_vec: FP,   # [N]
+    v_loss_vec: FP,   # [N]
+    n_i: Int32,
+    act_dim: Int32,
+    clip_eps: Float32,
+):
+    var idx = Int(global_idx.x)
+    var n = Int(n_i)
+    if idx >= n:
+        return
+    var ad = Int(act_dim)
+    var inv_n = Float32(1.0) / Float32(max(1, n))
+    var base = idx * ad
+    var new_lp: Float32 = 0.0
+    for a in range(ad):
+        var ls = _clamp(log_std.unsafe_offset(a).unsafe_load(), Float32(-2.0), Float32(0.5))
+        var std = exp(ls)
+        var diff = (actions.unsafe_offset(base + a).unsafe_load() - mean_act.unsafe_offset(base + a).unsafe_load()) / std
+        new_lp += Float32(-0.5) * diff * diff - ls - _LOG_SQRT_2PI
+    var lr = _clamp(new_lp - old_lp.unsafe_offset(idx).unsafe_load(), Float32(-6.0), Float32(6.0))
+    var ratio = exp(lr)
+    var a_val = _clamp(adv.unsafe_offset(idx).unsafe_load(), Float32(-8.0), Float32(8.0))
+    var s1 = ratio * a_val
+    var s2 = _clamp(ratio, Float32(1.0) - clip_eps, Float32(1.0) + clip_eps) * a_val
+    p_loss_vec.unsafe_offset(idx).unsafe_store(-min(s1, s2) * inv_n)
+    var active = Float32(1.0) if s1 <= s2 else Float32(0.0)
+    var d_lp = -active * ratio * a_val * inv_n
+    for a in range(ad):
+        var ls = _clamp(log_std.unsafe_offset(a).unsafe_load(), Float32(-2.0), Float32(0.5))
+        var inv_var = exp(Float32(-2.0) * ls)
+        var diff = actions.unsafe_offset(base + a).unsafe_load() - mean_act.unsafe_offset(base + a).unsafe_load()
+        d_act_out.unsafe_offset(base + a).unsafe_store(d_lp * diff * inv_var)
+    var ve = vals.unsafe_offset(idx).unsafe_load() - returns.unsafe_offset(idx).unsafe_load()
+    v_loss_vec.unsafe_offset(idx).unsafe_store(Float32(0.5) * ve * ve * inv_n)
+    d_val_out.unsafe_offset(idx).unsafe_store(ve * inv_n)
+
+
+def _gym_v2_lsgan_bwd_gpu_kernel(
+    logits: FP,
+    target_val: Float32,
+    d_out: FP,
+    loss_vec: FP,
+    n_i: Int32,
+):
+    var i = Int(global_idx.x)
+    var n = Int(n_i)
+    if i >= n:
+        return
+    var inv_n = Float32(1.0) / Float32(max(1, n))
+    var err = logits.unsafe_offset(i).unsafe_load() - target_val
+    loss_vec.unsafe_offset(i).unsafe_store(Float32(0.5) * err * err * inv_n)
+    d_out.unsafe_offset(i).unsafe_store(err * inv_n)
+
+
+def _gym_v2_tanh_bwd_gpu_kernel(da_in: FP, h_val: FP, dz_out: FP, n: Int32):
+    var i = Int(global_idx.x)
+    if i < Int(n):
+        var hv = h_val.unsafe_offset(i).unsafe_load()
+        dz_out.unsafe_offset(i).unsafe_store(da_in.unsafe_offset(i).unsafe_load() * (Float32(1.0) - hv * hv))
+
+
+def _gym_v2_tc_grad_w_gpu_kernel(dz: FP, a_in: FP, dw_out: FP, b_i: Int32, m_i: Int32, n_i: Int32):
+    """BF16 Tensor-Core `mma` weight gradient `dW[M, N] = dZ[B, M]^T @ A[B, N]`."""
+    var b = Int(b_i)
+    var m = Int(m_i)
+    var n = Int(n_i)
+    var thread = Int(global_idx.x)
+    var lane = thread % 32
+    var tile = thread // 32
+    var tiles_n = (n + 7) // 8
+    var row = 16 * (tile // tiles_n)
+    var col = 8 * (tile % tiles_n)
+    if row >= m:
+        return
+    comptime if is_nvidia_gpu():
+        var acc = SIMD[DType.float32, 4](0)
+        var group = lane // 4
+        var pair = 2 * (lane % 4)
+        for first in range(0, b, 16):
+            var af = SIMD[DType.bfloat16, 8](0)
+            var bf = SIMD[DType.bfloat16, 4](0)
+            comptime for j in range(8):
+                var r = row + group + 8 * ((j // 2) % 2)
+                var inner = first + pair + (j % 2) + 8 * (j // 4)
+                if r < m and inner < b:
+                    af[j] = BFloat16(dz.unsafe_offset(inner * m + r).unsafe_load())
+            comptime for j in range(4):
+                var inner = first + pair + (j % 2) + 8 * (j // 2)
+                var cc = col + group
+                if cc < n and inner < b:
+                    bf[j] = BFloat16(a_in.unsafe_offset(inner * n + cc).unsafe_load())
+            var prev = acc
+            mma(acc, af, bf, prev)
+        comptime for j in range(4):
+            var r = row + group + 8 * (j // 2)
+            var cc = col + pair + (j % 2)
+            if r < m and cc < n:
+                dw_out.unsafe_offset(r * n + cc).unsafe_store(acc[j])
+    else:
+        for j in range(lane, 128, 32):
+            var r = row + j // 8
+            var cc = col + j % 8
+            if r < m and cc < n:
+                var s: Float32 = 0.0
+                for kk in range(b):
+                    s += dz.unsafe_offset(kk * m + r).unsafe_load() * a_in.unsafe_offset(kk * n + cc).unsafe_load()
+                dw_out.unsafe_offset(r * n + cc).unsafe_store(s)
+
+
+def _gym_v2_reduce_bias_gpu_kernel(dz: FP, db_out: FP, b_i: Int32, cols_i: Int32):
+    var c = Int(global_idx.x)
+    var cols = Int(cols_i)
+    if c >= cols:
+        return
+    var s: Float32 = 0.0
+    for r in range(Int(b_i)):
+        s += dz.unsafe_offset(r * cols + c).unsafe_load()
+    db_out.unsafe_offset(c).unsafe_store(s)
+
+
+def _gym_v2_adam_gpu_kernel(w: FP, g: FP, m_buf: FP, v_buf: FP, n_i: Int32, lr: Float32, inv_b1: Float32, inv_b2: Float32, wd: Float32):
+    var i = Int(global_idx.x)
+    if i >= Int(n_i):
+        return
+    var wv = w.unsafe_offset(i).unsafe_load()
+    var gv = _clamp(g.unsafe_offset(i).unsafe_load(), Float32(-5.0), Float32(5.0)) + wd * wv
+    var mv = Float32(0.9) * m_buf.unsafe_offset(i).unsafe_load() + Float32(0.1) * gv
+    var vv = Float32(0.999) * v_buf.unsafe_offset(i).unsafe_load() + Float32(0.001) * gv * gv
+    m_buf.unsafe_offset(i).unsafe_store(mv)
+    v_buf.unsafe_offset(i).unsafe_store(vv)
+    w.unsafe_offset(i).unsafe_store(wv - lr * (mv * inv_b1) / (sqrt(vv * inv_b2) + Float32(1.0e-8)))
+
+
+def _gym_v2_reduce_sum_gpu_kernel(vec: FP, out_slot: FP, slot_idx: Int32, n_i: Int32, scale: Float32):
+    if Int(global_idx.x) != 0:
+        return
+    var acc: Float32 = 0.0
+    for i in range(Int(n_i)):
+        acc += vec.unsafe_offset(i).unsafe_load()
+    out_slot.unsafe_offset(Int(slot_idx)).unsafe_store(acc * scale)
+
+
+struct _GpuMlp3(Movable):
+    """100% GPU-resident 3-layer Tanh MLP (`in -> 64 -> 64 -> out`) trained via Tensor-Core `mma`."""
+    var in_dim: Int
+    var hid_dim: Int
+    var out_dim: Int
+    var adam_step: Int
+    var d_w0: DeviceBuffer[DType.float32]; var d_b0: DeviceBuffer[DType.float32]
+    var d_w1: DeviceBuffer[DType.float32]; var d_b1: DeviceBuffer[DType.float32]
+    var d_w2: DeviceBuffer[DType.float32]; var d_b2: DeviceBuffer[DType.float32]
+    var d_gw0: DeviceBuffer[DType.float32]; var d_gb0: DeviceBuffer[DType.float32]
+    var d_gw1: DeviceBuffer[DType.float32]; var d_gb1: DeviceBuffer[DType.float32]
+    var d_gw2: DeviceBuffer[DType.float32]; var d_gb2: DeviceBuffer[DType.float32]
+    var d_mw0: DeviceBuffer[DType.float32]; var d_vw0: DeviceBuffer[DType.float32]
+    var d_mb0: DeviceBuffer[DType.float32]; var d_vb0: DeviceBuffer[DType.float32]
+    var d_mw1: DeviceBuffer[DType.float32]; var d_vw1: DeviceBuffer[DType.float32]
+    var d_mb1: DeviceBuffer[DType.float32]; var d_vb1: DeviceBuffer[DType.float32]
+    var d_mw2: DeviceBuffer[DType.float32]; var d_vw2: DeviceBuffer[DType.float32]
+    var d_mb2: DeviceBuffer[DType.float32]; var d_vb2: DeviceBuffer[DType.float32]
+
+    def __init__(out self, ctx: DeviceContext, in_dim: Int, hid_dim: Int, out_dim: Int, seed: UInt32) raises:
+        self.in_dim = in_dim
+        self.hid_dim = hid_dim
+        self.out_dim = out_dim
+        self.adam_step = 0
+        var cpu = _Mlp3(in_dim, hid_dim, out_dim, seed)
+
+        def _up(c: DeviceContext, src: List[Float32]) raises -> DeviceBuffer[DType.float32]:
+            var db = c.enqueue_create_buffer[DType.float32](len(src))
+            with db.map_to_host() as hb:
+                _ = external_call["memcpy", Int](Int(hb.unsafe_ptr()), Int(src.unsafe_ptr()), len(src) * 4)
+            return db^
+
+        def _zeros(c: DeviceContext, n: Int) raises -> DeviceBuffer[DType.float32]:
+            var db = c.enqueue_create_buffer[DType.float32](n)
+            with db.map_to_host() as hb:
+                for i in range(n):
+                    hb[i] = Float32(0.0)
+            return db^
+
+        self.d_w0 = _up(ctx, cpu.w0); self.d_b0 = _up(ctx, cpu.b0)
+        self.d_w1 = _up(ctx, cpu.w1); self.d_b1 = _up(ctx, cpu.b1)
+        self.d_w2 = _up(ctx, cpu.w2); self.d_b2 = _up(ctx, cpu.b2)
+        self.d_gw0 = _zeros(ctx, len(cpu.w0)); self.d_gb0 = _zeros(ctx, len(cpu.b0))
+        self.d_gw1 = _zeros(ctx, len(cpu.w1)); self.d_gb1 = _zeros(ctx, len(cpu.b1))
+        self.d_gw2 = _zeros(ctx, len(cpu.w2)); self.d_gb2 = _zeros(ctx, len(cpu.b2))
+        self.d_mw0 = _zeros(ctx, len(cpu.w0)); self.d_vw0 = _zeros(ctx, len(cpu.w0))
+        self.d_mb0 = _zeros(ctx, len(cpu.b0)); self.d_vb0 = _zeros(ctx, len(cpu.b0))
+        self.d_mw1 = _zeros(ctx, len(cpu.w1)); self.d_vw1 = _zeros(ctx, len(cpu.w1))
+        self.d_mb1 = _zeros(ctx, len(cpu.b1)); self.d_vb1 = _zeros(ctx, len(cpu.b1))
+        self.d_mw2 = _zeros(ctx, len(cpu.w2)); self.d_vw2 = _zeros(ctx, len(cpu.w2))
+        self.d_mb2 = _zeros(ctx, len(cpu.b2)); self.d_vb2 = _zeros(ctx, len(cpu.b2))
+
+    def forward_tc_gpu(self, ctx: DeviceContext, x: FP, h0: FP, h1: FP, y_out: FP, batch: Int) raises:
+        launch_tc_matmul_dev[True](ctx, x, _dptr(self.d_w0), h0, _dptr(self.d_b0), True, batch, self.in_dim, self.hid_dim, TC_ACT_TANH)
+        launch_tc_matmul_dev[True](ctx, h0, _dptr(self.d_w1), h1, _dptr(self.d_b1), True, batch, self.hid_dim, self.hid_dim, TC_ACT_TANH)
+        launch_tc_matmul_dev[True](ctx, h1, _dptr(self.d_w2), y_out, _dptr(self.d_b2), True, batch, self.hid_dim, self.out_dim, TC_ACT_NONE)
+
+    def backward_and_adam_tc_gpu(
+        mut self,
+        ctx: DeviceContext,
+        x: FP,
+        h0: FP,
+        h1: FP,
+        d_out: FP,
+        d_h1: FP,
+        d_z1: FP,
+        d_h0: FP,
+        d_z0: FP,
+        batch: Int,
+        lr: Float32,
+        wd: Float32 = 0.0,
+    ) raises:
+        var blk = 128
+        var w2_warps = ((self.out_dim + 15) // 16) * ((self.hid_dim + 7) // 8)
+        ctx.enqueue_function[_gym_v2_tc_grad_w_gpu_kernel](
+            d_out, h1, _dptr(self.d_gw2), Int32(batch), Int32(self.out_dim), Int32(self.hid_dim),
+            grid_dim=(w2_warps * 32 + 127) // 128, block_dim=128,
+        )
+        ctx.enqueue_function[_gym_v2_reduce_bias_gpu_kernel](
+            d_out, _dptr(self.d_gb2), Int32(batch), Int32(self.out_dim), grid_dim=1, block_dim=64,
+        )
+        launch_tc_matmul_dev[False](ctx, d_out, _dptr(self.d_w2), d_h1, d_h1, False, batch, self.out_dim, self.hid_dim, TC_ACT_NONE)
+        ctx.enqueue_function[_gym_v2_tanh_bwd_gpu_kernel](
+            d_h1, h1, d_z1, Int32(batch * self.hid_dim), grid_dim=(batch * self.hid_dim + blk - 1) // blk, block_dim=blk,
+        )
+
+        var w1_warps = ((self.hid_dim + 15) // 16) * ((self.hid_dim + 7) // 8)
+        ctx.enqueue_function[_gym_v2_tc_grad_w_gpu_kernel](
+            d_z1, h0, _dptr(self.d_gw1), Int32(batch), Int32(self.hid_dim), Int32(self.hid_dim),
+            grid_dim=(w1_warps * 32 + 127) // 128, block_dim=128,
+        )
+        ctx.enqueue_function[_gym_v2_reduce_bias_gpu_kernel](
+            d_z1, _dptr(self.d_gb1), Int32(batch), Int32(self.hid_dim), grid_dim=1, block_dim=64,
+        )
+        launch_tc_matmul_dev[False](ctx, d_z1, _dptr(self.d_w1), d_h0, d_h0, False, batch, self.hid_dim, self.hid_dim, TC_ACT_NONE)
+        ctx.enqueue_function[_gym_v2_tanh_bwd_gpu_kernel](
+            d_h0, h0, d_z0, Int32(batch * self.hid_dim), grid_dim=(batch * self.hid_dim + blk - 1) // blk, block_dim=blk,
+        )
+
+        var w0_warps = ((self.hid_dim + 15) // 16) * ((self.in_dim + 7) // 8)
+        ctx.enqueue_function[_gym_v2_tc_grad_w_gpu_kernel](
+            d_z0, x, _dptr(self.d_gw0), Int32(batch), Int32(self.hid_dim), Int32(self.in_dim),
+            grid_dim=(w0_warps * 32 + 127) // 128, block_dim=128,
+        )
+        ctx.enqueue_function[_gym_v2_reduce_bias_gpu_kernel](
+            d_z0, _dptr(self.d_gb0), Int32(batch), Int32(self.hid_dim), grid_dim=1, block_dim=64,
+        )
+
+        self.adam_step += 1
+        var b1p: Float32 = 1.0
+        var b2p: Float32 = 1.0
+        for _ in range(min(self.adam_step, 500)):
+            b1p *= Float32(0.9)
+            b2p *= Float32(0.999)
+        var ib1 = Float32(1.0) / max(Float32(1.0e-6), Float32(1.0) - b1p)
+        var ib2 = Float32(1.0) / max(Float32(1.0e-6), Float32(1.0) - b2p)
+
+        def _adam(c: DeviceContext, w: FP, g: FP, m: FP, v: FP, sz: Int, l: Float32, i1: Float32, i2: Float32, wdec: Float32) raises:
+            c.enqueue_function[_gym_v2_adam_gpu_kernel](
+                w, g, m, v, Int32(sz), l, i1, i2, wdec, grid_dim=(sz + 127) // 128, block_dim=128,
+            )
+
+        _adam(ctx, _dptr(self.d_w0), _dptr(self.d_gw0), _dptr(self.d_mw0), _dptr(self.d_vw0), self.hid_dim * self.in_dim, lr, ib1, ib2, wd)
+        _adam(ctx, _dptr(self.d_b0), _dptr(self.d_gb0), _dptr(self.d_mb0), _dptr(self.d_vb0), self.hid_dim, lr, ib1, ib2, Float32(0.0))
+        _adam(ctx, _dptr(self.d_w1), _dptr(self.d_gw1), _dptr(self.d_mw1), _dptr(self.d_vw1), self.hid_dim * self.hid_dim, lr, ib1, ib2, wd)
+        _adam(ctx, _dptr(self.d_b1), _dptr(self.d_gb1), _dptr(self.d_mb1), _dptr(self.d_vb1), self.hid_dim, lr, ib1, ib2, Float32(0.0))
+        _adam(ctx, _dptr(self.d_w2), _dptr(self.d_gw2), _dptr(self.d_mw2), _dptr(self.d_vw2), self.out_dim * self.hid_dim, lr, ib1, ib2, wd)
+        _adam(ctx, _dptr(self.d_b2), _dptr(self.d_gb2), _dptr(self.d_mb2), _dptr(self.d_vb2), self.out_dim, lr, ib1, ib2, Float32(0.0))
+
+
+struct GpuPpoAmpTrainer(Movable):
+    """FlintGym v2: 100% GPU-Resident Tensor-Core PPO + AMP Trainer (zero host round-trips during training!)."""
+    var ctx: DeviceContext
+    var num_envs: Int
+    var horizon: Int
+    var obs_dim: Int
+    var act_dim: Int
+    var hid_dim: Int
+    var actor: _GpuMlp3
+    var critic: _GpuMlp3
+    var amp_disc: _GpuMlp3
+    var d_log_std: DeviceBuffer[DType.float32]
+    # GPU-resident rollout & scratch buffers
+    var d_r_obs: DeviceBuffer[DType.float32]
+    var d_r_next_obs: DeviceBuffer[DType.float32]
+    var d_r_act: DeviceBuffer[DType.float32]
+    var d_r_lp: DeviceBuffer[DType.float32]
+    var d_r_rew: DeviceBuffer[DType.float32]
+    var d_r_amp_rew: DeviceBuffer[DType.float32]
+    var d_r_done: DeviceBuffer[DType.float32]
+    var d_r_val: DeviceBuffer[DType.float32]
+    var d_r_adv: DeviceBuffer[DType.float32]
+    var d_r_ret: DeviceBuffer[DType.float32]
+    var d_step_mean_act: DeviceBuffer[DType.float32]
+    var d_step_act: DeviceBuffer[DType.float32]
+    var d_step_pairs: DeviceBuffer[DType.float32]
+    var d_step_disc: DeviceBuffer[DType.float32]
+    var d_last_val: DeviceBuffer[DType.float32]
+    var d_h0: DeviceBuffer[DType.float32]
+    var d_h1: DeviceBuffer[DType.float32]
+    var d_dh1: DeviceBuffer[DType.float32]
+    var d_dz1: DeviceBuffer[DType.float32]
+    var d_dh0: DeviceBuffer[DType.float32]
+    var d_dz0: DeviceBuffer[DType.float32]
+    var d_pred_act: DeviceBuffer[DType.float32]
+    var d_pred_val: DeviceBuffer[DType.float32]
+    var d_dact: DeviceBuffer[DType.float32]
+    var d_dval: DeviceBuffer[DType.float32]
+    var d_ploss: DeviceBuffer[DType.float32]
+    var d_vloss: DeviceBuffer[DType.float32]
+    var d_amp_ref: Optional[DeviceBuffer[DType.float32]]
+    var amp_ref_count: Int
+    var d_summary: DeviceBuffer[DType.float32]
+    var h_summary: HostBuffer[DType.float32]
+    var lr_actor: Float32
+    var lr_critic: Float32
+    var lr_disc: Float32
+    var clip_eps: Float32
+    var iteration: Int
+    var host_roundtrips_during_train: Int
+
+    def __init__(
+        out self,
+        ctx: DeviceContext,
+        num_envs: Int = 4096,
+        horizon: Int = 8,
+        obs_dim: Int = GYM_V2_OBS_DIM,
+        act_dim: Int = GYM_V2_ACT_DIM,
+        hid_dim: Int = GYM_V2_HIDDEN,
+        lr_actor: Float32 = 1.5e-3,
+        lr_critic: Float32 = 3.0e-3,
+        lr_disc: Float32 = 1.5e-3,
+        clip_eps: Float32 = 0.2,
+        seed: UInt32 = 0xF1176702,
+    ) raises:
+        self.ctx = ctx
+        self.num_envs = max(1, num_envs)
+        self.horizon = max(1, horizon)
+        self.obs_dim = obs_dim
+        self.act_dim = act_dim
+        self.hid_dim = hid_dim
+        self.actor = _GpuMlp3(ctx, obs_dim, hid_dim, act_dim, seed)
+        self.critic = _GpuMlp3(ctx, obs_dim, hid_dim, 1, seed ^ UInt32(0x1111))
+        self.amp_disc = _GpuMlp3(ctx, obs_dim * 2, hid_dim, 1, seed ^ UInt32(0x2222))
+        self.d_log_std = ctx.enqueue_create_buffer[DType.float32](act_dim)
+        with self.d_log_std.map_to_host() as hb:
+            for a in range(act_dim):
+                hb[a] = Float32(-0.5)
+
+        var total = self.horizon * self.num_envs
+        self.d_r_obs = ctx.enqueue_create_buffer[DType.float32](total * obs_dim)
+        self.d_r_next_obs = ctx.enqueue_create_buffer[DType.float32](total * obs_dim)
+        self.d_r_act = ctx.enqueue_create_buffer[DType.float32](total * act_dim)
+        self.d_r_lp = ctx.enqueue_create_buffer[DType.float32](total)
+        self.d_r_rew = ctx.enqueue_create_buffer[DType.float32](total)
+        self.d_r_amp_rew = ctx.enqueue_create_buffer[DType.float32](total)
+        self.d_r_done = ctx.enqueue_create_buffer[DType.float32](total)
+        self.d_r_val = ctx.enqueue_create_buffer[DType.float32](total)
+        self.d_r_adv = ctx.enqueue_create_buffer[DType.float32](total)
+        self.d_r_ret = ctx.enqueue_create_buffer[DType.float32](total)
+        self.d_step_mean_act = ctx.enqueue_create_buffer[DType.float32](self.num_envs * act_dim)
+        self.d_step_act = ctx.enqueue_create_buffer[DType.float32](self.num_envs * act_dim)
+        self.d_step_pairs = ctx.enqueue_create_buffer[DType.float32](max(total, self.num_envs) * obs_dim * 2)
+        self.d_step_disc = ctx.enqueue_create_buffer[DType.float32](max(total, self.num_envs))
+        self.d_last_val = ctx.enqueue_create_buffer[DType.float32](self.num_envs)
+
+        self.d_h0 = ctx.enqueue_create_buffer[DType.float32](total * hid_dim)
+        self.d_h1 = ctx.enqueue_create_buffer[DType.float32](total * hid_dim)
+        self.d_dh1 = ctx.enqueue_create_buffer[DType.float32](total * hid_dim)
+        self.d_dz1 = ctx.enqueue_create_buffer[DType.float32](total * hid_dim)
+        self.d_dh0 = ctx.enqueue_create_buffer[DType.float32](total * hid_dim)
+        self.d_dz0 = ctx.enqueue_create_buffer[DType.float32](total * hid_dim)
+        self.d_pred_act = ctx.enqueue_create_buffer[DType.float32](total * act_dim)
+        self.d_pred_val = ctx.enqueue_create_buffer[DType.float32](total)
+        self.d_dact = ctx.enqueue_create_buffer[DType.float32](total * act_dim)
+        self.d_dval = ctx.enqueue_create_buffer[DType.float32](total)
+        self.d_ploss = ctx.enqueue_create_buffer[DType.float32](total)
+        self.d_vloss = ctx.enqueue_create_buffer[DType.float32](total)
+        self.d_amp_ref = None
+        self.amp_ref_count = 0
+        self.d_summary = ctx.enqueue_create_buffer[DType.float32](5)
+        self.h_summary = ctx.enqueue_create_host_buffer[DType.float32](5)
+        self.lr_actor = lr_actor
+        self.lr_critic = lr_critic
+        self.lr_disc = lr_disc
+        self.clip_eps = clip_eps
+        self.iteration = 0
+        self.host_roundtrips_during_train = 0
+        ctx.synchronize()
+
+    def upload_amp_reference(mut self, amp_ref_transitions: List[Float32]) raises -> Int:
+        """Upload SOMA-77 AMP expert transitions `[N * 2 * obs_dim]` ONCE into persistent GPU VRAM."""
+        var pair_dim = self.obs_dim * 2
+        var n_ref = len(amp_ref_transitions) // pair_dim
+        if n_ref <= 0:
+            return 0
+        var db = self.ctx.enqueue_create_buffer[DType.float32](n_ref * pair_dim)
+        with db.map_to_host() as hb:
+            _ = external_call["memcpy", Int](
+                Int(hb.unsafe_ptr()), Int(amp_ref_transitions.unsafe_ptr()), n_ref * pair_dim * 4
+            )
+        self.d_amp_ref = db^
+        self.amp_ref_count = n_ref
+        return n_ref
+
+    def train_iteration_gpu(
+        mut self,
+        mut world: BatchedArticulatedWorld,
+        epochs: Int = 2,
+    ) raises -> GymTrainMetrics:
+        """Run one complete GPU-resident rollout + GAE + Tensor-Core PPO/AMP update across all arenas!
+
+        Performs ZERO host<->device transfers during rollouts and PPO/AMP gradient updates; only reads
+        back 5 scalar summary metrics at the end of the iteration.
+        """
+        world.ensure_gpu_resident()
+        self.iteration += 1
+        var ne = self.num_envs
+        var h = self.horizon
+        var od = self.obs_dim
+        var ad = self.act_dim
+        var total = h * ne
+        var blk = 128
+
+        # 1. GPU-Resident Rollout Loop (ZERO host transfers!)
+        for t in range(h):
+            var obs_t = _dptr(self.d_r_obs).unsafe_offset(t * ne * od)
+            var next_obs_t = _dptr(self.d_r_next_obs).unsafe_offset(t * ne * od)
+            var act_t = _dptr(self.d_r_act).unsafe_offset(t * ne * ad)
+            var lp_t = _dptr(self.d_r_lp).unsafe_offset(t * ne)
+            var rew_t = _dptr(self.d_r_rew).unsafe_offset(t * ne)
+            var amp_t = _dptr(self.d_r_amp_rew).unsafe_offset(t * ne)
+            var done_t = _dptr(self.d_r_done).unsafe_offset(t * ne)
+            var val_t = _dptr(self.d_r_val).unsafe_offset(t * ne)
+
+            # Copy current world obs -> rollout[t]
+            self.ctx.enqueue_function[_gym_v2_copy_slice_gpu_kernel](
+                world.obs_device_ptr(), obs_t, Int32(ne * od),
+                grid_dim=(ne * od + blk - 1) // blk, block_dim=blk,
+            )
+            # Tensor-Core Actor & Critic forward on GPU
+            self.actor.forward_tc_gpu(self.ctx, obs_t, _dptr(self.d_h0), _dptr(self.d_h1), _dptr(self.d_step_mean_act), ne)
+            self.critic.forward_tc_gpu(self.ctx, obs_t, _dptr(self.d_h0), _dptr(self.d_h1), val_t, ne)
+
+            # Sample Gaussian actions on GPU
+            var step_seed = UInt32(self.iteration * 65537 + t * 997 + 13)
+            self.ctx.enqueue_function[_gym_v2_sample_actions_gpu_kernel](
+                _dptr(self.d_step_mean_act), _dptr(self.d_log_std), act_t, lp_t,
+                Int32(ne), Int32(ad), step_seed,
+                grid_dim=(ne + blk - 1) // blk, block_dim=blk,
+            )
+            # Step 4,096 articulated ragdoll arenas on GPU (zero host copies!)
+            world.step_gpu_resident(act_t, sync=False)
+
+            # Copy next_obs, rewards, dones into rollout[t]
+            self.ctx.enqueue_function[_gym_v2_copy_slice_gpu_kernel](
+                world.obs_device_ptr(), next_obs_t, Int32(ne * od),
+                grid_dim=(ne * od + blk - 1) // blk, block_dim=blk,
+            )
+            self.ctx.enqueue_function[_gym_v2_copy_slice_gpu_kernel](
+                world.rew_device_ptr(), rew_t, Int32(ne),
+                grid_dim=(ne + blk - 1) // blk, block_dim=blk,
+            )
+            self.ctx.enqueue_function[_gym_v2_copy_slice_gpu_kernel](
+                world.done_device_ptr(), done_t, Int32(ne),
+                grid_dim=(ne + blk - 1) // blk, block_dim=blk,
+            )
+            # Score AMP style reward on Tensor Cores
+            self.ctx.enqueue_function[_gym_v2_pack_amp_pairs_gpu_kernel](
+                obs_t, next_obs_t, _dptr(self.d_step_pairs), Int32(ne), Int32(od),
+                grid_dim=(ne + blk - 1) // blk, block_dim=blk,
+            )
+            self.amp_disc.forward_tc_gpu(
+                self.ctx, _dptr(self.d_step_pairs), _dptr(self.d_h0), _dptr(self.d_h1), _dptr(self.d_step_disc), ne,
+            )
+            self.ctx.enqueue_function[_gym_v2_amp_reward_gpu_kernel](
+                _dptr(self.d_step_disc), amp_t, Int32(ne),
+                grid_dim=(ne + blk - 1) // blk, block_dim=blk,
+            )
+
+        # 2. Bootstrap final critic value + GPU GAE
+        self.critic.forward_tc_gpu(self.ctx, world.obs_device_ptr(), _dptr(self.d_h0), _dptr(self.d_h1), _dptr(self.d_last_val), ne)
+        self.ctx.enqueue_function[_gym_v2_gae_gpu_kernel](
+            _dptr(self.d_r_rew), _dptr(self.d_r_amp_rew), _dptr(self.d_r_done),
+            _dptr(self.d_r_val), _dptr(self.d_last_val),
+            _dptr(self.d_r_adv), _dptr(self.d_r_ret),
+            Int32(h), Int32(ne), Float32(0.99), Float32(0.95), Float32(0.7), Float32(0.3),
+            grid_dim=(ne + blk - 1) // blk, block_dim=blk,
+        )
+
+        # 3. GPU Tensor-Core PPO Actor + Critic Epochs (ZERO host transfers!)
+        for _ in range(max(1, epochs)):
+            self.actor.forward_tc_gpu(self.ctx, _dptr(self.d_r_obs), _dptr(self.d_h0), _dptr(self.d_h1), _dptr(self.d_pred_act), total)
+            self.critic.forward_tc_gpu(self.ctx, _dptr(self.d_r_obs), _dptr(self.d_dh0), _dptr(self.d_dh1), _dptr(self.d_pred_val), total)
+            self.ctx.enqueue_function[_gym_v2_ppo_bwd_gpu_kernel](
+                _dptr(self.d_pred_act), _dptr(self.d_r_act), _dptr(self.d_r_lp), _dptr(self.d_r_adv),
+                _dptr(self.d_log_std), _dptr(self.d_pred_val), _dptr(self.d_r_ret),
+                _dptr(self.d_dact), _dptr(self.d_dval), _dptr(self.d_ploss), _dptr(self.d_vloss),
+                Int32(total), Int32(ad), self.clip_eps,
+                grid_dim=(total + blk - 1) // blk, block_dim=blk,
+            )
+            self.actor.backward_and_adam_tc_gpu(
+                self.ctx, _dptr(self.d_r_obs), _dptr(self.d_h0), _dptr(self.d_h1),
+                _dptr(self.d_dact), _dptr(self.d_dh1), _dptr(self.d_dz1), _dptr(self.d_dh0), _dptr(self.d_dz0),
+                total, self.lr_actor,
+            )
+            # Re-run critic forward to populate h0/h1 cleanly before critic backward
+            self.critic.forward_tc_gpu(self.ctx, _dptr(self.d_r_obs), _dptr(self.d_h0), _dptr(self.d_h1), _dptr(self.d_pred_val), total)
+            self.critic.backward_and_adam_tc_gpu(
+                self.ctx, _dptr(self.d_r_obs), _dptr(self.d_h0), _dptr(self.d_h1),
+                _dptr(self.d_dval), _dptr(self.d_dh1), _dptr(self.d_dz1), _dptr(self.d_dh0), _dptr(self.d_dz0),
+                total, self.lr_critic,
+            )
+
+        # 4. GPU Tensor-Core AMP Discriminator LSGAN Update (Expert +1 vs Policy -1)
+        var disc_batch = min(total, max(16, self.amp_ref_count))
+        if self.d_amp_ref and self.amp_ref_count > 0:
+            var n_ref = min(self.amp_ref_count, total)
+            # Expert (+1.0)
+            self.amp_disc.forward_tc_gpu(self.ctx, _dptr(self.d_amp_ref.value()), _dptr(self.d_h0), _dptr(self.d_h1), _dptr(self.d_step_disc), n_ref)
+            self.ctx.enqueue_function[_gym_v2_lsgan_bwd_gpu_kernel](
+                _dptr(self.d_step_disc), Float32(1.0), _dptr(self.d_dval), _dptr(self.d_step_disc), Int32(n_ref),
+                grid_dim=(n_ref + blk - 1) // blk, block_dim=blk,
+            )
+            self.amp_disc.backward_and_adam_tc_gpu(
+                self.ctx, _dptr(self.d_amp_ref.value()), _dptr(self.d_h0), _dptr(self.d_h1),
+                _dptr(self.d_dval), _dptr(self.d_dh1), _dptr(self.d_dz1), _dptr(self.d_dh0), _dptr(self.d_dz0),
+                n_ref, self.lr_disc, Float32(1.0e-3),
+            )
+            # Policy (-1.0)
+            self.ctx.enqueue_function[_gym_v2_pack_amp_pairs_gpu_kernel](
+                _dptr(self.d_r_obs), _dptr(self.d_r_next_obs), _dptr(self.d_step_pairs), Int32(disc_batch), Int32(od),
+                grid_dim=(disc_batch + blk - 1) // blk, block_dim=blk,
+            )
+            self.amp_disc.forward_tc_gpu(self.ctx, _dptr(self.d_step_pairs), _dptr(self.d_h0), _dptr(self.d_h1), _dptr(self.d_step_disc), disc_batch)
+            self.ctx.enqueue_function[_gym_v2_lsgan_bwd_gpu_kernel](
+                _dptr(self.d_step_disc), Float32(-1.0), _dptr(self.d_dval), _dptr(self.d_step_disc), Int32(disc_batch),
+                grid_dim=(disc_batch + blk - 1) // blk, block_dim=blk,
+            )
+            self.amp_disc.backward_and_adam_tc_gpu(
+                self.ctx, _dptr(self.d_step_pairs), _dptr(self.d_h0), _dptr(self.d_h1),
+                _dptr(self.d_dval), _dptr(self.d_dh1), _dptr(self.d_dz1), _dptr(self.d_dh0), _dptr(self.d_dz0),
+                disc_batch, self.lr_disc, Float32(1.0e-3),
+            )
+
+        # 5. Reduce 5 summary scalars on GPU -> single 20-byte host copy
+        var inv_tot = Float32(1.0) / Float32(max(1, total))
+        self.ctx.enqueue_function[_gym_v2_reduce_sum_gpu_kernel](_dptr(self.d_r_rew), _dptr(self.d_summary), Int32(0), Int32(total), inv_tot, grid_dim=1, block_dim=1)
+        self.ctx.enqueue_function[_gym_v2_reduce_sum_gpu_kernel](_dptr(self.d_r_amp_rew), _dptr(self.d_summary), Int32(1), Int32(total), inv_tot, grid_dim=1, block_dim=1)
+        self.ctx.enqueue_function[_gym_v2_reduce_sum_gpu_kernel](_dptr(self.d_ploss), _dptr(self.d_summary), Int32(2), Int32(total), Float32(1.0), grid_dim=1, block_dim=1)
+        self.ctx.enqueue_function[_gym_v2_reduce_sum_gpu_kernel](_dptr(self.d_vloss), _dptr(self.d_summary), Int32(3), Int32(total), Float32(1.0), grid_dim=1, block_dim=1)
+        self.ctx.enqueue_function[_gym_v2_reduce_sum_gpu_kernel](_dptr(self.d_step_disc), _dptr(self.d_summary), Int32(4), Int32(max(1, disc_batch)), Float32(1.0), grid_dim=1, block_dim=1)
+        self.ctx.enqueue_copy(self.h_summary, self.d_summary)
+        self.ctx.synchronize()
+
+        return GymTrainMetrics(
+            self.iteration,
+            self.h_summary[0],
+            self.h_summary[1],
+            self.h_summary[2],
+            self.h_summary[3],
+            self.h_summary[4],
+            Float32(0.0),
+            world.total_env_steps,
+        )
+
+    def export_policy_component(self) raises -> NeuralPolicyComponent:
+        """Download trained GPU Actor weights into a compact `<100 KB` `.safetensors`-ready `NeuralPolicyComponent`."""
+        var comp = NeuralPolicyComponent(self.obs_dim, self.hid_dim, self.act_dim)
+
+        def _dl(db: DeviceBuffer[DType.float32], mut dst: List[Float32]) raises:
+            with db.map_to_host() as hb:
+                _ = external_call["memcpy", Int](Int(dst.unsafe_ptr()), Int(hb.unsafe_ptr()), len(dst) * 4)
+
+        _dl(self.actor.d_w0, comp.w0)
+        _dl(self.actor.d_b0, comp.b0)
+        _dl(self.actor.d_w1, comp.w1)
+        _dl(self.actor.d_b1, comp.b1)
+        _dl(self.actor.d_w2, comp.w2)
+        _dl(self.actor.d_b2, comp.b2)
         return comp^
