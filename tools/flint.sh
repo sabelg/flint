@@ -1473,11 +1473,21 @@ cmd_gate() {
         echo "[Flint Gate] Running tools/test_web_dx_publish.py..."
         python3 -m unittest "${ROOT}/tools/test_web_dx_publish.py"
     fi
+    if [[ -f "${ROOT}/tools/test_bet_g_webgpu.py" ]] && command -v python3 >/dev/null 2>&1; then
+        echo "[Flint Gate] Running tools/test_bet_g_webgpu.py..."
+        python3 -m unittest "${ROOT}/tools/test_bet_g_webgpu.py"
+    fi
+    if [[ -f "${ROOT}/tools/sketch_live.py" ]] && command -v python3 >/dev/null 2>&1; then
+        echo "[Flint Gate] Syntax-checking tools/sketch_live.py..."
+        python3 -m py_compile "${ROOT}/tools/sketch_live.py"
+    fi
     if [[ -f "${ROOT}/tools/sketch_audio_worklet.js" ]] && command -v node >/dev/null 2>&1; then
-        echo "[Flint Gate] Syntax-checking JS assets (sketch_audio_worklet.js, flint-viewer.mjs, sketch_embed_bridge.js)..."
+        echo "[Flint Gate] Syntax-checking JS assets (sketch_audio_worklet.js, flint-viewer.mjs, sketch_embed_bridge.js, sketch_webgpu.js, ide_companion/extension.js)..."
         node --check "${ROOT}/tools/sketch_audio_worklet.js"
         node --check "${ROOT}/tools/flint-viewer.mjs"
         node --check "${ROOT}/tools/sketch_embed_bridge.js"
+        [[ ! -f "${ROOT}/tools/sketch_webgpu.js" ]] || node --check "${ROOT}/tools/sketch_webgpu.js"
+        [[ ! -f "${ROOT}/tools/ide_companion/extension.js" ]] || node --check "${ROOT}/tools/ide_companion/extension.js"
     fi
     # With a GPU on this machine, GPU-only test blocks must run, not print SKIP and pass.
     if [[ -z "${FLINT_REQUIRE_GPU:-}" ]] && gpu_present; then

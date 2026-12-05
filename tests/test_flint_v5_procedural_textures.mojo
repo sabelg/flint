@@ -8,6 +8,8 @@ from flint.assets.model import NativeMesh
 from flint.core.detmath import infinity, quiet_nan
 from flint.core.math import Vec2, Vec3
 from flint.platform.os import env_flag, read_bytes, remove_file
+from flint.platform.vulkan import VulkanImage
+from flint.render.aaa_visbuffer import AAA_MAX_BINDLESS
 from flint.procedural import (
     TEX_KIND_ALBEDO,
     TEX_KIND_NORMAL,
@@ -284,29 +286,41 @@ def test_bindless_gpu_upload_budget_and_invalidation() raises:
         assert_equal(s1, -1)
         assert_equal(s2, -1)
 
-    # Saturate remaining 255-slot budget
+    # Verify 16-bit bindless slots (>= 255) work and saturate full `AAA_MAX_BINDLESS` (4096) budget
     var ren_ptr = stage_a.app.resources.get_ptr_mut[ScalableRenderer]()
     assert_true(Bool(ren_ptr))
     ref ren = ren_ptr.value()[unsafe_offset=0]
     var on_vk = ren.uses_vulkan()
+    if on_vk:
+        while len(ren.gpu_slot[0].bindless_images) < 255:
+            ren.gpu_slot[0].bindless_images.append(VulkanImage())
+            ren.gpu_slot[0]._ensure_bindless_meta(len(ren.gpu_slot[0].bindless_images) - 1)
+        var c255 = TexCanvas(4, 4)
+        c255.fill_rect(0, 0, 4, 4, 0xFF33AA77)
+        var s255 = c255.upload(stage_a)
+        assert_equal(s255, 255, "16-bit bindless table must accept slot 255")
+        while len(ren.gpu_slot[0].bindless_images) < AAA_MAX_BINDLESS - 12:
+            ren.gpu_slot[0].bindless_images.append(VulkanImage())
+            ren.gpu_slot[0]._ensure_bindless_meta(len(ren.gpu_slot[0].bindless_images) - 1)
     var accepted = 0
     var rejected = 0
-    for i in range(265):
+    for i in range(24):
         var c = TexCanvas(4, 4)
-        var r = UInt32((i * 41) & 0xFF)
-        var g = UInt32(((i * 83) ^ (i >> 8)) & 0xFF)
-        var b = UInt32(((i * 19) + (i // 16)) & 0xFF)
+        var r = UInt32(((i + 1) * 41) & 0xFF)
+        var g = UInt32((((i + 1) * 83) ^ ((i + 1) >> 8)) & 0xFF)
+        var b = UInt32((((i + 1) * 19) + ((i + 1) // 16)) & 0xFF)
         var col = UInt32(0xFF000000) | (r << 16) | (g << 8) | b
         c.fill_rect(0, 0, 4, 4, col)
         var slot = c.upload(stage_a)
         if slot >= 0:
-            assert_true(slot <= 254)
+            assert_true(slot < AAA_MAX_BINDLESS)
             accepted += 1
         else:
             rejected += 1
     if on_vk:
-        assert_equal(len(ren.gpu_slot[0].bindless_images), 255)
-        assert_true(rejected >= 10)
+        assert_equal(len(ren.gpu_slot[0].bindless_images), AAA_MAX_BINDLESS)
+        assert_equal(accepted, 12)
+        assert_equal(rejected, 12)
         # -1 must NEVER be cached
         var overflow = TexCanvas(4, 4)
         overflow.fill_rect(0, 0, 4, 4, 0xFF123456)
@@ -318,7 +332,7 @@ def test_bindless_gpu_upload_budget_and_invalidation() raises:
     var stage_b = Stage3D("Tex Budget B", width=160, height=120, headless=True)
     var s_b = tex.upload(stage_b)
     if stage_b.uses_vulkan():
-        assert_true(s_b >= 0 and s_b <= 254)
+        assert_true(s_b >= 0 and s_b < AAA_MAX_BINDLESS)
     else:
         assert_equal(s_b, -1)
     stage_b.app.shutdown()
@@ -585,7 +599,7 @@ def test_aba_eviction_reuse_and_cross_stage_material_isolation() raises:
         assert_true(Bool(ren_ptr))
         ref ren = ren_ptr.value()[unsafe_offset=0]
         var idx = 0
-        while len(ren.gpu_slot[0].bindless_images) < 255 and idx < 300:
+        while len(ren.gpu_slot[0].bindless_images) < 16 and idx < 32:
             var filler = TexCanvas(4, 4)
             var r = UInt32(((idx * 37) + 13) & 0xFF)
             var g = UInt32(((idx * 73) + 29) & 0xFF)
@@ -593,8 +607,11 @@ def test_aba_eviction_reuse_and_cross_stage_material_isolation() raises:
             filler.fill_rect(0, 0, 4, 4, UInt32(0xFF000000) | (r << 16) | (g << 8) | b)
             _ = filler.upload_albedo(stage_imm)
             idx += 1
-        assert_equal(len(ren.gpu_slot[0].bindless_images), 255)
-        assert_equal(len(ren.gpu_slot[0].bindless_slot_generations), 255)
+        while len(ren.gpu_slot[0].bindless_images) < AAA_MAX_BINDLESS:
+            ren.gpu_slot[0].bindless_images.append(VulkanImage())
+            ren.gpu_slot[0]._ensure_bindless_meta(len(ren.gpu_slot[0].bindless_images) - 1)
+        assert_equal(len(ren.gpu_slot[0].bindless_images), AAA_MAX_BINDLESS)
+        assert_equal(len(ren.gpu_slot[0].bindless_slot_generations), AAA_MAX_BINDLESS)
 
         ren.gpu_slot[0].evict_bindless_texture_slot(s_red)
         assert_equal(ren.gpu_slot[0].bindless_slot_generations[s_red], UInt64(0))
@@ -603,7 +620,7 @@ def test_aba_eviction_reuse_and_cross_stage_material_isolation() raises:
         assert_equal(s_blue, s_red, "blue_c should reuse evicted slot s_red")
         assert_true(ren.gpu_slot[0].bindless_slot_generations[s_blue] != UInt64(0))
 
-        # With all 255 slots occupied, re-uploading evicted red_c must return -1 (not alias s_blue)
+        # With all AAA_MAX_BINDLESS slots occupied, re-uploading evicted red_c must return -1 (not alias s_blue)
         var s_red_sat = red_c.upload_albedo(stage_imm)
         assert_equal(s_red_sat, -1, "evicted red_c must not alias reused slot when saturated")
 
@@ -611,7 +628,7 @@ def test_aba_eviction_reuse_and_cross_stage_material_isolation() raises:
         var s_other = 3 if s_blue != 3 else 4
         ren.gpu_slot[0].evict_bindless_texture_slot(s_other)
         var s_red_again = red_c.upload_albedo(stage_imm)
-        assert_true(s_red_again >= 2 and s_red_again <= 254 and s_red_again != s_blue)
+        assert_true(s_red_again >= 2 and s_red_again < AAA_MAX_BINDLESS and s_red_again != s_blue)
         assert_equal(len(ren.gpu_slot[0].bindless_images), len(ren.gpu_slot[0].bindless_slot_generations))
 
         var p_imm = "/tmp/test_flint_v5_aba_imm.png"

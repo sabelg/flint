@@ -3098,17 +3098,32 @@ def test_v2_spirv_shaders_and_cpu_models():
     var ma_slot = MaterialAsset()
     ma_slot.set_detail_normal_slot(62)
     _assert(ma_slot.detail_normal_slot == UInt16(62), "set_detail_normal_slot(62) accepts 62")
-    ma_slot.set_detail_normal_slot(63)
-    _assert(ma_slot.detail_normal_slot == BINDLESS_SLOT_NONE, "set_detail_normal_slot(63) -> NONE")
-    ma_slot.set_detail_normal_slot(64)
-    _assert(ma_slot.detail_normal_slot == BINDLESS_SLOT_NONE, "set_detail_normal_slot(64) -> NONE")
-    ma_slot.detail_normal_slot = UInt16(64)
-    ma_slot.albedo_slot = UInt16(256)
+    ma_slot.set_detail_normal_slot(4095)
+    _assert(ma_slot.detail_normal_slot == UInt16(4095), "set_detail_normal_slot(4095) accepts 16-bit slot 4095")
+    ma_slot.set_detail_normal_slot(-1)
+    _assert(ma_slot.detail_normal_slot == BINDLESS_SLOT_NONE, "set_detail_normal_slot(-1) -> NONE")
+    ma_slot.detail_normal_slot = UInt16(2048)
+    ma_slot.albedo_slot = UInt16(305)
+    var ma_aaa_wide = ma_slot.to_aaa_material()
+    _assert(
+        ma_aaa_wide.detail_normal_tex == 2048 and ma_aaa_wide.albedo_tex == 305,
+        "to_aaa_material preserves in-range 16-bit bindless slots",
+    )
+    var ma_pk_wide = ma_slot.pack_words()
+    var ma_dec_wide = decode_material_tex_ids_cpu(ma_pk_wide)
+    _assert(
+        ma_dec_wide[0] == 305 and ma_dec_wide[3] == 2048,
+        "MaterialAsset pack_words preserves 16-bit bindless slots in words [24..25]",
+    )
+    ma_slot.detail_normal_slot = UInt16(AAA_MAT_MAX_TEX_ID)
+    ma_slot.albedo_slot = UInt16(AAA_MAT_MAX_TEX_ID)
     var ma_aaa = ma_slot.to_aaa_material()
-    _assert(ma_aaa.detail_normal_tex == -1 and ma_aaa.albedo_tex == -1, "to_aaa_material normalizes out-of-range slots to -1")
+    _assert(ma_aaa.detail_normal_tex == -1 and ma_aaa.albedo_tex == -1, "to_aaa_material normalizes out-of-range (>=4096) slots to -1")
     var ma_pk = ma_slot.pack_words()
-    _assert((ma_pk[23] & UInt32(0xFF)) == UInt32(0xFF), "MaterialAsset albedo_slot=256 packs 0xFF")
-    _assert(((ma_pk[23] >> 24) & UInt32(0x3F)) == AAA_MAT_DET_NONE, "MaterialAsset detail_normal_slot=64 packs AAA_MAT_DET_NONE")
+    _assert((ma_pk[23] & UInt32(0xFF)) == UInt32(0xFF), "MaterialAsset albedo_slot=4096 packs legacy 0xFF")
+    _assert(((ma_pk[23] >> 24) & UInt32(0x3F)) == AAA_MAT_DET_NONE, "MaterialAsset detail_normal_slot=4096 packs legacy AAA_MAT_DET_NONE")
+    _assert((ma_pk[24] & UInt32(0xFFFF)) == AAA_MAT_TEX_NONE_U16, "MaterialAsset albedo_slot=4096 packs 16-bit 0xFFFF")
+    _assert(((ma_pk[25] >> 16) & UInt32(0xFFFF)) == AAA_MAT_TEX_NONE_U16, "MaterialAsset detail_normal_slot=4096 packs 16-bit 0xFFFF")
     var ma_unp = MaterialAsset.unpack_words(ma_pk)
     _assert(ma_unp.detail_normal_slot == BINDLESS_SLOT_NONE and ma_unp.albedo_slot == BINDLESS_SLOT_NONE, "unpack_words returns NONE for out-of-range slots")
 

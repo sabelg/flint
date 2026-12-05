@@ -12,10 +12,12 @@ from flint.core.math import Vec3
 from flint.devtools.tweaks import TWEAK_KEY_TOGGLE, TweakPanel
 from flint.input.plugin import InputStateResource
 from flint.platform.os import env_flag, file_size, read_bytes, remove_file
+from flint.platform.vulkan import VulkanImage
 from flint.render.aaa_glass import AaaGlassParams
 from flint.render.aaa_ibl import BakedIblEnvironment, bake_hdr_image_ibl_cubemap_and_sh9
 from flint.render.aaa_npr_cel import AaaCelParams
 from flint.render.aaa_post_tsr import AAA_DISPLAY_LINEAR_SRGB
+from flint.render.aaa_visbuffer import AAA_MAX_BINDLESS
 from flint.render.material_graph import BINDLESS_SLOT_NONE, MaterialAsset
 from flint.render.plugin import EnvironmentComponent
 from flint.render.render_world import (
@@ -572,18 +574,23 @@ def test_tier2_texture_upload_guards_and_glass_slots() raises:
         assert_true(abs(ren.gpu_slot[0].materials[gid].detail_uv_scale - Float32(16.0)) < Float32(1e-5))
         assert_true(abs(ren.gpu_slot[0].materials[gid].clearcoat - Float32(0.85)) < Float32(1e-5))
 
-        # 255-slot budget guard
+        # 16-bit bindless budget guard (`0..AAA_MAX_BINDLESS-1`, 4096 total slots)
         var px1 = List[UInt8](length=4, fill=255)
-        while len(ren.gpu_slot[0].bindless_images) < 254:
-            var slot = ren.upload_rgba8_texture(px1, 1, 1)
-            assert_true(slot >= 0 and slot < 255)
-        assert_equal(len(ren.gpu_slot[0].bindless_images), 254)
+        while len(ren.gpu_slot[0].bindless_images) < 255:
+            ren.gpu_slot[0].bindless_images.append(VulkanImage())
+            ren.gpu_slot[0]._ensure_bindless_meta(len(ren.gpu_slot[0].bindless_images) - 1)
+        var s_255 = ren.upload_rgba8_texture(px1, 1, 1)
+        assert_equal(s_255, 255)
+        while len(ren.gpu_slot[0].bindless_images) < AAA_MAX_BINDLESS - 1:
+            ren.gpu_slot[0].bindless_images.append(VulkanImage())
+            ren.gpu_slot[0]._ensure_bindless_meta(len(ren.gpu_slot[0].bindless_images) - 1)
+        assert_equal(len(ren.gpu_slot[0].bindless_images), AAA_MAX_BINDLESS - 1)
 
         var tok_full = ren.upload_toksvig_normal_orm(nrm_ok, px_ok, 4, 4)
         assert_equal(tok_full[0], -1)
         assert_equal(tok_full[1], -1)
 
-        # build_native_mesh_material respects < 255 budget (slot 254 allocated, emissive capped out)
+        # build_native_mesh_material respects < AAA_MAX_BINDLESS budget (last slot allocated, emissive capped out)
         var nmod = NativeModel()
         var nt0 = NativeTexture()
         nt0.width = 4
@@ -599,19 +606,18 @@ def test_tier2_texture_upload_guards_and_glass_slots() raises:
         nm.texture = 0
         nm.emissive_texture = 1
         var built_mat = ren.build_native_mesh_material(nm, nmod)
-        assert_equal(Int(built_mat.albedo_slot), 254)
+        assert_equal(Int(built_mat.albedo_slot), AAA_MAX_BINDLESS - 1)
         assert_equal(built_mat.emissive_slot, BINDLESS_SLOT_NONE)
-        assert_equal(len(ren.gpu_slot[0].bindless_images), 255)
+        assert_equal(len(ren.gpu_slot[0].bindless_images), AAA_MAX_BINDLESS)
 
         assert_equal(ren.upload_bc7_texture(px_ok, 4, 4), -1)
         assert_equal(ren.upload_bc5_normal_texture(nrm_ok, 4, 4), -1)
         assert_equal(ren.upload_rgba8_texture(rgba_ok, 4, 4), -1)
         assert_equal(ren.upload_bc6h_texture(hdr_ok, 4, 4), -1)
-        var tok_255 = ren.upload_toksvig_normal_orm(nrm_ok, px_ok, 4, 4)
-        assert_equal(tok_255[0], -1)
-        assert_equal(tok_255[1], -1)
-        # Direct FlintAaaVulkanRenderer.upload_bc6h_texture still supports slots >= 255 up to AAA_MAX_BINDLESS
-        assert_equal(ren.gpu_slot[0].upload_bc6h_texture(hdr_ok, 4, 4), 255)
+        var tok_max = ren.upload_toksvig_normal_orm(nrm_ok, px_ok, 4, 4)
+        assert_equal(tok_max[0], -1)
+        assert_equal(tok_max[1], -1)
+        assert_equal(ren.gpu_slot[0].upload_bc6h_texture(hdr_ok, 4, 4), -1)
     ren.shutdown()
 
 
@@ -1069,13 +1075,16 @@ def test_stage_mesh_signature_nan_guards_and_bindless_eviction_retry() raises:
     if stage_ev.uses_vulkan():
         ref ren_ev = stage_ev.app.resources.get_ptr_mut[ScalableRenderer]().value()[unsafe_offset=0]
         var idx = 0
-        while len(ren_ev.gpu_slot[0].bindless_images) < 255 and idx < 300:
+        while len(ren_ev.gpu_slot[0].bindless_images) < 16 and idx < 32:
             var px_fill = List[UInt32](
                 length=16,
                 fill=UInt32(0xFF000000) | (UInt32((idx * 37) & 0xFF) << 16) | (UInt32((idx * 73) & 0xFF) << 8) | UInt32((idx * 19) & 0xFF),
             )
             _ = ren_ev.upload_procedural_texture(px_fill, 4, 4, 0, srgb=True, generate_mips=True)
             idx += 1
+        while len(ren_ev.gpu_slot[0].bindless_images) < AAA_MAX_BINDLESS:
+            ren_ev.gpu_slot[0].bindless_images.append(VulkanImage())
+            ren_ev.gpu_slot[0]._ensure_bindless_meta(len(ren_ev.gpu_slot[0].bindless_images) - 1)
 
         var mat_val = StageMaterial.pbr(Vec3(1.0, 1.0, 1.0))
         mat_val.pending_albedo_px = List[UInt32](length=64, fill=UInt32(0xFFFF0000))

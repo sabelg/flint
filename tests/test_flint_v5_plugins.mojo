@@ -920,7 +920,7 @@ def test_plugin_idempotency_transform_ticks_and_generic_ids() raises:
     assert_equal(len(app.schedule.stages[STAGE_FIRST].systems), 3)
     assert_equal(len(app.schedule.stages[STAGE_PRE_UPDATE].systems), 2)
     assert_equal(len(app.schedule.stages[STAGE_FIXED_UPDATE].systems), 3)
-    assert_equal(len(app.schedule.stages[STAGE_UPDATE].systems), 4)
+    assert_equal(len(app.schedule.stages[STAGE_UPDATE].systems), 5)
     assert_equal(len(app.schedule.stages[STAGE_POST_UPDATE].systems), 2)
     assert_equal(len(app.schedule.stages[STAGE_LAST].systems), 2)
     assert_equal(len(app.schedule.stages[STAGE_SHUTDOWN].systems), 5)
