@@ -1462,6 +1462,16 @@ cmd_gate() {
     echo "============================================================"
     cmd_sync --verify
     verify_no_orphan_tests
+    if [[ -f "${ROOT}/tools/test_web_dx_publish.py" ]] && command -v python3 >/dev/null 2>&1; then
+        echo "[Flint Gate] Running tools/test_web_dx_publish.py..."
+        python3 -m unittest "${ROOT}/tools/test_web_dx_publish.py"
+    fi
+    if [[ -f "${ROOT}/tools/sketch_audio_worklet.js" ]] && command -v node >/dev/null 2>&1; then
+        echo "[Flint Gate] Syntax-checking JS assets (sketch_audio_worklet.js, flint-viewer.mjs, sketch_embed_bridge.js)..."
+        node --check "${ROOT}/tools/sketch_audio_worklet.js"
+        node --check "${ROOT}/tools/flint-viewer.mjs"
+        node --check "${ROOT}/tools/sketch_embed_bridge.js"
+    fi
     # With a GPU on this machine, GPU-only test blocks must run, not print SKIP and pass.
     if [[ -z "${FLINT_REQUIRE_GPU:-}" ]] && gpu_present; then
         export FLINT_REQUIRE_GPU=1
