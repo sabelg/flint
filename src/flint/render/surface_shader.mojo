@@ -1,12 +1,22 @@
-"""High-Level Inline `SurfaceShader` API (`surface_shader.mojo`).
+"""High-Level Inline `SurfaceShader` v2 API (`surface_shader.mojo`).
 
-Compiles pure-Mojo `ShaderDsl` surface shaders directly into AAA Deferred VisBuffer
-compute SPIR-V modules with PBR multi-lobe BSDF, VSM/RT shadows, clustered+LTC lights,
-SH9+RT GI, cubemap+RT reflections, clearcoat, aerial perspective, and live hot-swap.
+Compiles pure-Mojo `ShaderDsl` surface shaders directly into:
+  1. AAA Deferred VisBuffer compute SPIR-V 1.5 modules (full 16-bit bindless texture
+     slots `0..4095`, analytic ray-differential `sample_grad`, typed 16-float
+     `ShaderParamBlock`, PBR multi-lobe BSDF, VSM/RT shadows, clustered+LTC lights,
+     SH9+RT GI, cubemap+RT reflections, clearcoat, aerial perspective, live hot-swap),
+  2. Clean inspectable structured SSA IR (`ShaderIrGraph`),
+  3. Direct **WGSL** (`compile_wgsl`) and **GLSL ES 3.00** (`compile_glsl_es300`) with
+     zero C++ `shaderc`/`naga`/`Slang` dependencies.
 """
+from std.utils import StaticTuple
 from flint.render.spirv import MODEL_GL_COMPUTE
-from flint.render.aaa_bsdf import AAA_MATERIAL_WORDS
-from flint.render.aaa_visbuffer import AAA_PUSH_WORDS
+from flint.render.aaa_bsdf import (
+    AAA_MATERIAL_WORDS,
+    AAA_MAT_MAX_TEX_ID,
+    emit_decode_material_tex_ids,
+)
+from flint.render.aaa_visbuffer import AAA_MAX_BINDLESS, AAA_PUSH_WORDS
 from flint.render.aaa_visbuffer_shade import (
     AAA_SHADE_CLASS_CUSTOM,
     emit_visbuffer_shade_lighting_and_output,
@@ -14,19 +24,33 @@ from flint.render.aaa_visbuffer_shade import (
 )
 from flint.render.material_graph import SurfaceMaterialOutputs
 from flint.render.shader_dsl import (
+    BINDLESS_MAX_SLOTS,
+    BINDLESS_TEX_NONE_U16,
+    IR_TYPE_F32,
+    SHADER_PARAM_MAX_FLOATS,
     BindlessTex2D,
     GpuBool,
     GpuF32,
     GpuU32,
     GpuVec2,
     GpuVec3,
+    GpuVec4,
     ShaderDsl,
+    ShaderIrGraph,
+    ShaderIrOutput,
+    ShaderParamBlock,
     clamp_f,
     dot,
     max_f,
     select_vec3,
+    select_vec4,
     sqrt_f,
 )
+from flint.render.shader_transpile import emit_surface_glsl_es300, emit_surface_wgsl
+
+comptime SURFACE_SHADING_PBR_STANDARD: Int = 0
+comptime SURFACE_SHADING_PBR_MULTILOBE: Int = 1
+comptime SURFACE_SHADING_UNLIT: Int = 2
 
 
 @always_inline
@@ -52,11 +76,88 @@ struct SurfaceShaderInputs(Copyable, ImplicitlyCopyable, Movable):
     var has_texture: GpuBool
     var _texture: BindlessTex2D
     var _slot: GpuU32
+    # ShaderDsl v2 inputs (16-bit bindless slots, ray-differential gradients & metadata)
+    var ddx_uv: GpuVec2
+    var ddy_uv: GpuVec2
+    var albedo_tex: GpuU32
+    var normal_tex: GpuU32
+    var orm_tex: GpuU32
+    var detail_tex: GpuU32
+    var has_normal_tex: GpuBool
+    var has_orm_tex: GpuBool
+    var has_detail_tex: GpuBool
+    var vertex_ao: GpuF32
+    var instance_id: GpuU32
+    var material_id: GpuU32
+    var camera_pos: GpuVec3
+    var _param_ids: StaticTuple[UInt32, SHADER_PARAM_MAX_FLOATS]
 
     def sample_texture(self, uv: GpuVec2, lod: GpuF32) -> GpuVec3:
-        """Read this material's texture. An unbound map samples the white fallback."""
+        """Read this material's 16-bit bindless albedo texture at explicit LOD. Unbound returns white."""
         var white = lod * Float32(0) + Float32(1)
-        return select_vec3(self.has_texture, self._texture.sample_lod(self._slot, uv, lod).xyz(), GpuVec3(white, white, white))
+        return select_vec3(
+            self.has_texture,
+            self._texture.sample_lod(self._slot, uv, lod).xyz(),
+            GpuVec3(white, white, white),
+        )
+
+    def sample_grad(self, uv: GpuVec2) -> GpuVec3:
+        """Read this material's 16-bit bindless albedo texture using exact VisBuffer ray-differential gradients."""
+        var white = self.time * Float32(0) + Float32(1)
+        return select_vec3(
+            self.has_texture,
+            self._texture.sample_grad(self._slot, uv, self.ddx_uv, self.ddy_uv).xyz(),
+            GpuVec3(white, white, white),
+        )
+
+    def sample_grad(self, uv: GpuVec2, ddx: GpuVec2, ddy: GpuVec2) -> GpuVec3:
+        """Read this material's 16-bit bindless albedo texture with explicit `ddx`/`ddy` gradients."""
+        var white = self.time * Float32(0) + Float32(1)
+        return select_vec3(
+            self.has_texture,
+            self._texture.sample_grad(self._slot, uv, ddx, ddy).xyz(),
+            GpuVec3(white, white, white),
+        )
+
+    def sample_slot_grad(self, slot: GpuU32, uv: GpuVec2) -> GpuVec4:
+        """Samples any 16-bit bindless texture slot (`0..4095`) using analytic ray-differential gradients."""
+        var one = self.time * Float32(0) + Float32(1)
+        return self._texture.sample_grad_checked(
+            slot, uv, self.ddx_uv, self.ddy_uv, GpuVec4(one, one, one, one)
+        )
+
+    def sample_slot_grad(self, slot: GpuU32, uv: GpuVec2, ddx: GpuVec2, ddy: GpuVec2) -> GpuVec4:
+        """Samples any 16-bit bindless texture slot (`0..4095`) with explicit `ddx`/`ddy` gradients."""
+        var one = self.time * Float32(0) + Float32(1)
+        return self._texture.sample_grad_checked(
+            slot, uv, ddx, ddy, GpuVec4(one, one, one, one)
+        )
+
+    def sample_slot_lod(self, slot: GpuU32, uv: GpuVec2, lod: GpuF32) -> GpuVec4:
+        """Samples any 16-bit bindless texture slot (`0..4095`) at explicit LOD."""
+        var one = lod * Float32(0) + Float32(1)
+        return self._texture.sample_lod_checked(
+            slot, uv, lod, GpuVec4(one, one, one, one)
+        )
+
+    def param_f32(self, slot: Int) -> GpuF32:
+        """Reads a pre-bound float from the 16-float `ShaderParamBlock` by slot index `[0..15]`."""
+        var clamped = max(0, min(SHADER_PARAM_MAX_FLOATS - 1, slot))
+        return GpuF32(self.time.mod_addr, self._param_ids[clamped])
+
+    def param_vec3(self, slot: Int) -> GpuVec3:
+        """Reads 3 contiguous floats from the 16-float `ShaderParamBlock` starting at `slot`."""
+        var s0 = max(0, min(SHADER_PARAM_MAX_FLOATS - 3, slot))
+        return GpuVec3(
+            self.time.mod_addr,
+            self._param_ids[s0],
+            self._param_ids[s0 + 1],
+            self._param_ids[s0 + 2],
+        )
+
+    def param_color(self, slot: Int) -> GpuVec3:
+        """Reads an RGB color (3 contiguous floats) from the 16-float `ShaderParamBlock`."""
+        return self.param_vec3(slot)
 
 
 struct SurfaceShaderOutputs(Copyable, ImplicitlyCopyable, Movable):
@@ -128,23 +229,44 @@ def _fallback_mat_eval_fn(mut dsl: ShaderDsl, _inp: SurfaceShaderInputs) -> Surf
 
 
 struct SurfaceShader(Copyable, Movable):
-    """Pure-Mojo custom surface shader compiled to SPIR-V for Flint's AAA VisBuffer pipeline."""
+    """Pure-Mojo custom surface shader compiled to SPIR-V 1.5, SSA IR, WGSL, and GLSL ES 3.00."""
     var name: String
     var _eval_fn: SurfaceShaderEvalFn
     var _mat_eval_fn: SurfaceShaderMatEvalFn
     var _uses_mat_outputs: Bool
+    var shading_model: Int
+    var params: ShaderParamBlock
 
-    def __init__(out self, name: String, eval_fn: SurfaceShaderEvalFn):
+    def __init__(
+        out self,
+        name: String,
+        eval_fn: SurfaceShaderEvalFn,
+        shading_model: Int = SURFACE_SHADING_PBR_STANDARD,
+    ):
         self.name = name
         self._eval_fn = eval_fn
         self._mat_eval_fn = _fallback_mat_eval_fn
         self._uses_mat_outputs = False
+        self.shading_model = shading_model
+        self.params = ShaderParamBlock()
 
-    def __init__(out self, name: String, eval_fn: SurfaceShaderMatEvalFn):
+    def __init__(
+        out self,
+        name: String,
+        eval_fn: SurfaceShaderMatEvalFn,
+        shading_model: Int = SURFACE_SHADING_PBR_STANDARD,
+    ):
         self.name = name
         self._eval_fn = _fallback_eval_fn
         self._mat_eval_fn = eval_fn
         self._uses_mat_outputs = True
+        self.shading_model = shading_model
+        self.params = ShaderParamBlock()
+
+    def with_params(self, params: ShaderParamBlock) -> Self:
+        var out = self.copy()
+        out.params = params.copy()
+        return out^
 
     def compile_spirv(
         self,
@@ -166,18 +288,46 @@ struct SurfaceShader(Copyable, Movable):
             use_tile_list=use_tile_list,
             custom_shader_push_check=True,
         )
+        var shader_slot_id = dsl.raw_module()[].push_word(9)
+        dsl.configure_spirv_param_source(pre.b_globals, shader_slot_id, self.params)
+
+        var param_ids = StaticTuple[UInt32, SHADER_PARAM_MAX_FLOATS](0)
+        for p_i in range(SHADER_PARAM_MAX_FLOATS):
+            var p_val = dsl._emit_param_slot_f32(p_i, self.params.values[p_i], "param_" + String(p_i))
+            param_ids[p_i] = p_val.id
+
         ref mod = dsl.raw_module()[]
         var mb = mod.imul(pre.mat_id, mod.uint(UInt32(AAA_MATERIAL_WORDS)))
-        var color = GpuVec3(dsl.mod_addr, mod.load_float(pre.b_materials, mb),
+        var color = GpuVec3(
+            dsl.mod_addr,
+            mod.load_float(pre.b_materials, mb),
             mod.load_float(pre.b_materials, mod.iadd(mb, mod.uint(1))),
-            mod.load_float(pre.b_materials, mod.iadd(mb, mod.uint(2))))
-        # The standard sheen lobe is unused by custom shade programs; its signed
-        # float3 carries three artist parameters without changing the GPU ABI.
-        var values = GpuVec3(dsl.mod_addr,
+            mod.load_float(pre.b_materials, mod.iadd(mb, mod.uint(2))),
+        )
+        # Preserve legacy `values` float3 from sheen_color words [16..18] for backward compatibility.
+        var values = GpuVec3(
+            dsl.mod_addr,
             mod.load_float(pre.b_materials, mod.iadd(mb, mod.uint(16))),
             mod.load_float(pre.b_materials, mod.iadd(mb, mod.uint(17))),
-            mod.load_float(pre.b_materials, mod.iadd(mb, mod.uint(18))))
-        var slot = mod.bit_and(mod.load_word(pre.b_materials, mod.iadd(mb, mod.uint(23))), mod.uint(255))
+            mod.load_float(pre.b_materials, mod.iadd(mb, mod.uint(18))),
+        )
+
+        # Full 16-bit bindless texture slot decode (`0..4095`, `0xFFFF = unbound`), lifting the 8-bit cap!
+        var tex_ids = emit_decode_material_tex_ids(mod, pre.b_materials, mb)
+        var max_tex_u = mod.uint(UInt32(AAA_MAT_MAX_TEX_ID))
+        var has_alb = mod.ult(tex_ids[0], max_tex_u)
+        var has_nrm = mod.ult(tex_ids[1], max_tex_u)
+        var has_orm = mod.ult(tex_ids[2], max_tex_u)
+        var has_det = mod.ult(tex_ids[3], max_tex_u)
+        var safe_alb = mod.select_u(has_alb, tex_ids[0], mod.uint(0))
+
+        var cam_pos = GpuVec3(
+            dsl.mod_addr,
+            mod.load_float(pre.b_globals, mod.uint(32)),
+            mod.load_float(pre.b_globals, mod.uint(33)),
+            mod.load_float(pre.b_globals, mod.uint(34)),
+        )
+
         var inp = SurfaceShaderInputs(
             world_pos=GpuVec3(dsl.mod_addr, pre.wx, pre.wy, pre.wz),
             local_pos=GpuVec3(dsl.mod_addr, pre.cur_loc_x, pre.cur_loc_y, pre.cur_loc_z),
@@ -185,9 +335,25 @@ struct SurfaceShader(Copyable, Movable):
             uv=GpuVec2(dsl.mod_addr, pre.uv_u, pre.uv_v),
             view_dir=GpuVec3(dsl.mod_addr, pre.vx, pre.vy, pre.vz),
             time=GpuF32(dsl.mod_addr, pre.time_sec),
-            color=color, values=values, has_texture=GpuBool(dsl.mod_addr, mod.ine(slot, mod.uint(255))),
+            color=color,
+            values=values,
+            has_texture=GpuBool(dsl.mod_addr, has_alb),
             _texture=BindlessTex2D(dsl.mod_addr, pre.bindless_arr[0], pre.bindless_arr[1]),
-            _slot=GpuU32(dsl.mod_addr, mod.select_u(mod.ieq(slot, mod.uint(255)), mod.uint(0), slot)),
+            _slot=GpuU32(dsl.mod_addr, safe_alb),
+            ddx_uv=GpuVec2(dsl.mod_addr, pre.ddx_u, pre.ddx_v),
+            ddy_uv=GpuVec2(dsl.mod_addr, pre.ddy_u, pre.ddy_v),
+            albedo_tex=GpuU32(dsl.mod_addr, tex_ids[0]),
+            normal_tex=GpuU32(dsl.mod_addr, tex_ids[1]),
+            orm_tex=GpuU32(dsl.mod_addr, tex_ids[2]),
+            detail_tex=GpuU32(dsl.mod_addr, tex_ids[3]),
+            has_normal_tex=GpuBool(dsl.mod_addr, has_nrm),
+            has_orm_tex=GpuBool(dsl.mod_addr, has_orm),
+            has_detail_tex=GpuBool(dsl.mod_addr, has_det),
+            vertex_ao=GpuF32(dsl.mod_addr, pre.vtx_ao),
+            instance_id=GpuU32(dsl.mod_addr, pre.inst_id),
+            material_id=GpuU32(dsl.mod_addr, pre.mat_id),
+            camera_pos=cam_pos,
+            _param_ids=param_ids,
         )
         var mat_out = (
             self._mat_eval_fn(dsl, inp)
@@ -224,6 +390,20 @@ struct SurfaceShader(Copyable, Movable):
         var eff_wy = m[].fadd(pre.wy, wpo_y.id)
         var eff_wz = m[].fadd(pre.wz, wpo_z.id)
 
+        if self.shading_model == SURFACE_SHADING_UNLIT:
+            var out_r = m[].fadd(bc_r.id, em_r.id)
+            var out_g = m[].fadd(bc_g.id, em_g.id)
+            var out_b = m[].fadd(bc_b.id, em_b.id)
+            m[].store_float(pre.b_hdr, pre.out_pix_base, out_r)
+            m[].store_float(pre.b_hdr, m[].iadd(pre.out_pix_base, m[].uint(1)), out_g)
+            m[].store_float(pre.b_hdr, m[].iadd(pre.out_pix_base, m[].uint(2)), out_b)
+            m[].store_float(pre.b_hdr, m[].iadd(pre.out_pix_base, m[].uint(3)), pre.z_lin)
+            m[].store_float(pre.b_hdr, m[].iadd(pre.out_pix_base, m[].uint(4)), pre.vel_u)
+            m[].store_float(pre.b_hdr, m[].iadd(pre.out_pix_base, m[].uint(5)), pre.vel_v)
+            m[].store_float(pre.b_hdr, m[].iadd(pre.out_pix_base, m[].uint(6)), pre.wn_geom[0])
+            m[].store_float(pre.b_hdr, m[].iadd(pre.out_pix_base, m[].uint(7)), pre.wn_geom[1])
+            return dsl.finish()
+
         var alb_r_v = m[].fvar(bc_r.id)
         var alb_g_v = m[].fvar(bc_g.id)
         var alb_b_v = m[].fvar(bc_b.id)
@@ -243,6 +423,7 @@ struct SurfaceShader(Copyable, Movable):
         var zero_f = m[].float(0.0)
         var one_f = m[].float(1.0)
         var false_b = m[].ieq(m[].uint(1), m[].uint(0))
+        var multilobe = self.shading_model == SURFACE_SHADING_PBR_MULTILOBE
 
         emit_visbuffer_shade_lighting_and_output(
             m[],
@@ -284,10 +465,143 @@ struct SurfaceShader(Copyable, Movable):
             enable_ray_query=enable_ray_query,
             is_all=False,
             emit_clearcoat=True,
-            emit_iridescence=False,
-            emit_sheen=False,
-            emit_sss=False,
+            emit_iridescence=multilobe,
+            emit_sheen=multilobe,
+            emit_sss=multilobe,
             emit_wetness=False,
             emit_parallax=False,
         )
         return dsl.finish()
+
+    def compile_ir(self) -> ShaderIrGraph:
+        """Captures this `SurfaceShader` into clean, inspectable structured SSA IR without Vulkan VisBuffer boilerplate."""
+        var dsl = ShaderDsl(
+            MODEL_GL_COMPUTE,
+            group_width=8,
+            group_height=8,
+            push_words=0,
+            enable_bindless=True,
+        )
+        dsl.configure_ir_param_capture(self.params)
+        var bindless = dsl.bindless_tex2d(0, AAA_MAX_BINDLESS)
+
+        var wx = dsl.declare_ir_input_f32("world_pos.x")
+        var wy = dsl.declare_ir_input_f32("world_pos.y")
+        var wz = dsl.declare_ir_input_f32("world_pos.z")
+        var lx = dsl.declare_ir_input_f32("local_pos.x")
+        var ly = dsl.declare_ir_input_f32("local_pos.y")
+        var lz = dsl.declare_ir_input_f32("local_pos.z")
+        var nx = dsl.declare_ir_input_f32("normal.x")
+        var ny = dsl.declare_ir_input_f32("normal.y")
+        var nz = dsl.declare_ir_input_f32("normal.z")
+        var uv_u = dsl.declare_ir_input_f32("uv.x")
+        var uv_v = dsl.declare_ir_input_f32("uv.y")
+        var ddx_u = dsl.declare_ir_input_f32("ddx_uv.x")
+        var ddx_v = dsl.declare_ir_input_f32("ddx_uv.y")
+        var ddy_u = dsl.declare_ir_input_f32("ddy_uv.x")
+        var ddy_v = dsl.declare_ir_input_f32("ddy_uv.y")
+        var vx = dsl.declare_ir_input_f32("view_dir.x")
+        var vy = dsl.declare_ir_input_f32("view_dir.y")
+        var vz = dsl.declare_ir_input_f32("view_dir.z")
+        var t_sec = dsl.declare_ir_input_f32("time")
+        var cr = dsl.declare_ir_input_f32("color.x")
+        var cg = dsl.declare_ir_input_f32("color.y")
+        var cb = dsl.declare_ir_input_f32("color.z")
+        var val_x = dsl.declare_ir_input_f32("values.x")
+        var val_y = dsl.declare_ir_input_f32("values.y")
+        var val_z = dsl.declare_ir_input_f32("values.z")
+        var has_tex = dsl.declare_ir_input_bool("has_texture")
+        var has_nrm = dsl.declare_ir_input_bool("has_normal_tex")
+        var has_orm = dsl.declare_ir_input_bool("has_orm_tex")
+        var has_det = dsl.declare_ir_input_bool("has_detail_tex")
+        var alb_slot = dsl.declare_ir_input_u32("albedo_tex")
+        var nrm_slot = dsl.declare_ir_input_u32("normal_tex")
+        var orm_slot = dsl.declare_ir_input_u32("orm_tex")
+        var det_slot = dsl.declare_ir_input_u32("detail_tex")
+        var vtx_ao = dsl.declare_ir_input_f32("vertex_ao")
+        var inst_id = dsl.declare_ir_input_u32("instance_id")
+        var mat_id = dsl.declare_ir_input_u32("material_id")
+        var cam_x = dsl.declare_ir_input_f32("camera_pos.x")
+        var cam_y = dsl.declare_ir_input_f32("camera_pos.y")
+        var cam_z = dsl.declare_ir_input_f32("camera_pos.z")
+
+        var param_ids = StaticTuple[UInt32, SHADER_PARAM_MAX_FLOATS](0)
+        for p_i in range(SHADER_PARAM_MAX_FLOATS):
+            var pv = dsl._emit_param_slot_f32(p_i, self.params.values[p_i], "param_" + String(p_i))
+            param_ids[p_i] = pv.id
+
+        var inp = SurfaceShaderInputs(
+            world_pos=GpuVec3(wx, wy, wz),
+            local_pos=GpuVec3(lx, ly, lz),
+            normal=GpuVec3(nx, ny, nz),
+            uv=GpuVec2(uv_u, uv_v),
+            view_dir=GpuVec3(vx, vy, vz),
+            time=t_sec,
+            color=GpuVec3(cr, cg, cb),
+            values=GpuVec3(val_x, val_y, val_z),
+            has_texture=has_tex,
+            _texture=bindless,
+            _slot=alb_slot,
+            ddx_uv=GpuVec2(ddx_u, ddx_v),
+            ddy_uv=GpuVec2(ddy_u, ddy_v),
+            albedo_tex=alb_slot,
+            normal_tex=nrm_slot,
+            orm_tex=orm_slot,
+            detail_tex=det_slot,
+            has_normal_tex=has_nrm,
+            has_orm_tex=has_orm,
+            has_detail_tex=has_det,
+            vertex_ao=vtx_ao,
+            instance_id=inst_id,
+            material_id=mat_id,
+            camera_pos=GpuVec3(cam_x, cam_y, cam_z),
+            _param_ids=param_ids,
+        )
+
+        var raw_has_wpo: Bool
+        var mat_out: SurfaceMaterialOutputs
+        if self._uses_mat_outputs:
+            mat_out = self._mat_eval_fn(dsl, inp)
+            raw_has_wpo = True
+        else:
+            var out_s = self._eval_fn(dsl, inp)
+            raw_has_wpo = out_s.world_pos_offset.mod_addr != 0
+            mat_out = out_s.to_material_outputs(dsl)
+
+        var outs = List[ShaderIrOutput]()
+        outs.append(ShaderIrOutput("base_color.x", mat_out.base_color.x_id, IR_TYPE_F32))
+        outs.append(ShaderIrOutput("base_color.y", mat_out.base_color.y_id, IR_TYPE_F32))
+        outs.append(ShaderIrOutput("base_color.z", mat_out.base_color.z_id, IR_TYPE_F32))
+        outs.append(ShaderIrOutput("normal_ts.x", mat_out.normal_ts.x_id, IR_TYPE_F32))
+        outs.append(ShaderIrOutput("normal_ts.y", mat_out.normal_ts.y_id, IR_TYPE_F32))
+        outs.append(ShaderIrOutput("normal_ts.z", mat_out.normal_ts.z_id, IR_TYPE_F32))
+        outs.append(ShaderIrOutput("roughness", mat_out.roughness.id, IR_TYPE_F32))
+        outs.append(ShaderIrOutput("metallic", mat_out.metallic.id, IR_TYPE_F32))
+        outs.append(ShaderIrOutput("emissive.x", mat_out.emissive.x_id, IR_TYPE_F32))
+        outs.append(ShaderIrOutput("emissive.y", mat_out.emissive.y_id, IR_TYPE_F32))
+        outs.append(ShaderIrOutput("emissive.z", mat_out.emissive.z_id, IR_TYPE_F32))
+        outs.append(ShaderIrOutput("opacity", mat_out.opacity.id, IR_TYPE_F32))
+        outs.append(ShaderIrOutput("clearcoat", mat_out.clearcoat.id, IR_TYPE_F32))
+        outs.append(ShaderIrOutput("clearcoat_roughness", mat_out.clearcoat_roughness.id, IR_TYPE_F32))
+        outs.append(ShaderIrOutput("world_pos_offset.x", mat_out.world_pos_offset.x_id, IR_TYPE_F32))
+        outs.append(ShaderIrOutput("world_pos_offset.y", mat_out.world_pos_offset.y_id, IR_TYPE_F32))
+        outs.append(ShaderIrOutput("world_pos_offset.z", mat_out.world_pos_offset.z_id, IR_TYPE_F32))
+
+        var ir = dsl.build_ir(self.name, outs)
+        ir.uses_wpo = raw_has_wpo
+        return ir^
+
+    def extract_params(self) -> ShaderParamBlock:
+        """Extracts all typed parameters declared by this shader for `TweakPanel` & MCP reflection."""
+        var ir = self.compile_ir()
+        return ir.params.copy()
+
+    def compile_wgsl(self) -> String:
+        """Compiles this `SurfaceShader` directly to WGSL with zero external C++ compilers."""
+        var ir = self.compile_ir()
+        return emit_surface_wgsl(ir)
+
+    def compile_glsl_es300(self, include_version_header: Bool = True) -> String:
+        """Compiles this `SurfaceShader` directly to GLSL ES 3.00 with zero external C++ compilers."""
+        var ir = self.compile_ir()
+        return emit_surface_glsl_es300(ir, include_version_header=include_version_header)

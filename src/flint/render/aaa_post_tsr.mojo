@@ -18,8 +18,10 @@ from flint.render.spirv import (
     emit,
 )
 from flint.render.shader_dsl import (
+    BINDLESS_MAX_SLOTS,
     GpuF32,
     GpuU32,
+    GpuVec2,
     GpuVec3,
     ShaderDsl,
     abs_f,
@@ -33,12 +35,16 @@ from flint.render.shader_dsl import (
     max_f,
     min_f,
     min_u,
+    mix_vec3,
+    pow_f,
     select_f,
     sin_f,
 )
 from flint.render.aaa_visbuffer import (
+    AAA_MAX_BINDLESS,
     AAA_ORTHO_HEIGHT_WORD,
     AAA_PUSH_WORDS,
+    BIND_AAA_BINDLESS_TEX,
     BIND_AAA_GLOBALS,
     BIND_AAA_HDR_OUT,
     BIND_AAA_HISTORY,
@@ -1962,3 +1968,567 @@ def macbeth_colorchecker_24_srgb() -> List[UInt32]:
     p.append(0xFFBB5695); p.append(0xFF0885A1); p.append(0xFFF3F3F2); p.append(0xFFC8C8C8)
     p.append(0xFFA0A0A0); p.append(0xFF7A7A79); p.append(0xFF555555); p.append(0xFF343434)
     return p^
+
+
+# ============================================================================
+# 5. Pure-Mojo Adobe `.cube` 3D LUT Parser, `32^3` Trilinear/Tetrahedral
+#    Sampler, Upload Descriptor, Built-In Artistic LUTs & Opt-In GPU Pass
+# ============================================================================
+
+comptime LUT3D_DEFAULT_SIZE: Int = 32
+comptime LUT3D_ATLAS_WIDTH: Int = 1024  # 32 * 32 horizontal B-slice strip
+comptime LUT3D_ATLAS_HEIGHT: Int = 32
+comptime AAA_GLOBALS_LUT_GRADE_WORD: Int = 3824
+comptime LUT3D_FLAG_ENABLE: UInt32 = 1
+comptime LUT3D_FLAG_CDL_ENABLE: UInt32 = 2
+
+
+@always_inline
+def _clamp01_lut(v: Float32) -> Float32:
+    if not isfinite(v):
+        return Float32(0.0)
+    return max(Float32(0.0), min(Float32(1.0), v))
+
+
+@always_inline
+def _lut_u8(v: Float32) -> UInt8:
+    return UInt8(max(0, min(255, Int(_clamp01_lut(v) * Float32(255.0) + Float32(0.5)))))
+
+
+struct Lut3DUploadDesc(Copyable, Movable):
+    """GPU upload descriptor for a `size^3` 3D LUT packed as a `(size*size) x size` 2D strip
+    for zero-new-binding upload into `BIND_AAA_BINDLESS_TEX` (e.g. `1024x32` RGBA8 / RGBA16F)."""
+    var size: Int
+    var atlas_width: Int
+    var atlas_height: Int
+    var rgba8_pixels: List[UInt8]
+    var rgba32f_pixels: List[Float32]
+
+    def __init__(out self, size: Int = LUT3D_DEFAULT_SIZE):
+        var s = max(2, size)
+        self.size = s
+        self.atlas_width = s * s
+        self.atlas_height = s
+        self.rgba8_pixels = List[UInt8]()
+        self.rgba32f_pixels = List[Float32]()
+
+
+struct CubeLut3D(Copyable, Movable):
+    """Pure-Mojo Adobe `.cube` 3D LUT (`R`-fastest, `G`-middle, `B`-slowest ordering)."""
+    var title: String
+    var size: Int
+    var domain_min: Vec3
+    var domain_max: Vec3
+    var entries: List[Vec3]
+    var valid: Bool
+    var error: String
+
+    def __init__(out self, title: String = "Identity", size: Int = LUT3D_DEFAULT_SIZE):
+        self.title = title
+        self.size = size
+        self.domain_min = Vec3(0.0, 0.0, 0.0)
+        self.domain_max = Vec3(1.0, 1.0, 1.0)
+        self.entries = List[Vec3]()
+        self.valid = False
+        self.error = String("")
+
+    @always_inline
+    def at(self, r: Int, g: Int, b: Int) -> Vec3:
+        if not self.valid or self.size <= 0:
+            return Vec3(0.0, 0.0, 0.0)
+        var s = self.size
+        var cr = max(0, min(s - 1, r))
+        var cg = max(0, min(s - 1, g))
+        var cb = max(0, min(s - 1, b))
+        return self.entries[cr + cg * s + cb * s * s]
+
+    def _norm_domain(self, rgb: Vec3) -> Vec3:
+        var span_r = max(Float32(1e-6), self.domain_max.x - self.domain_min.x)
+        var span_g = max(Float32(1e-6), self.domain_max.y - self.domain_min.y)
+        var span_b = max(Float32(1e-6), self.domain_max.z - self.domain_min.z)
+        return Vec3(
+            _clamp01_lut((rgb.x - self.domain_min.x) / span_r),
+            _clamp01_lut((rgb.y - self.domain_min.y) / span_g),
+            _clamp01_lut((rgb.z - self.domain_min.z) / span_b),
+        )
+
+    def sample_trilinear(self, rgb: Vec3) -> Vec3:
+        """Exact 8-corner trilinear interpolation over the 3D LUT lattice."""
+        if not self.valid or self.size < 2 or len(self.entries) != self.size * self.size * self.size:
+            return Vec3(_clamp01_lut(rgb.x), _clamp01_lut(rgb.y), _clamp01_lut(rgb.z))
+        var uvw = self._norm_domain(rgb)
+        var scale = Float32(self.size - 1)
+        var fx = uvw.x * scale
+        var fy = uvw.y * scale
+        var fz = uvw.z * scale
+        var x0 = max(0, min(self.size - 1, Int(fx)))
+        var y0 = max(0, min(self.size - 1, Int(fy)))
+        var z0 = max(0, min(self.size - 1, Int(fz)))
+        var x1 = min(self.size - 1, x0 + 1)
+        var y1 = min(self.size - 1, y0 + 1)
+        var z1 = min(self.size - 1, z0 + 1)
+        var tx = max(Float32(0.0), min(Float32(1.0), fx - Float32(x0)))
+        var ty = max(Float32(0.0), min(Float32(1.0), fy - Float32(y0)))
+        var tz = max(Float32(0.0), min(Float32(1.0), fz - Float32(z0)))
+
+        var c000 = self.at(x0, y0, z0)
+        var c100 = self.at(x1, y0, z0)
+        var c010 = self.at(x0, y1, z0)
+        var c110 = self.at(x1, y1, z0)
+        var c001 = self.at(x0, y0, z1)
+        var c101 = self.at(x1, y0, z1)
+        var c011 = self.at(x0, y1, z1)
+        var c111 = self.at(x1, y1, z1)
+
+        var c00 = c000 + (c100 - c000) * tx
+        var c10 = c010 + (c110 - c010) * tx
+        var c01 = c001 + (c101 - c001) * tx
+        var c11 = c011 + (c111 - c011) * tx
+        var c0 = c00 + (c10 - c00) * ty
+        var c1 = c01 + (c11 - c01) * ty
+        return c0 + (c1 - c0) * tz
+
+    def sample_tetrahedral(self, rgb: Vec3) -> Vec3:
+        """Exact 6-simplex tetrahedral interpolation (zero diagonal banding artifacts)."""
+        if not self.valid or self.size < 2 or len(self.entries) != self.size * self.size * self.size:
+            return Vec3(_clamp01_lut(rgb.x), _clamp01_lut(rgb.y), _clamp01_lut(rgb.z))
+        var uvw = self._norm_domain(rgb)
+        var scale = Float32(self.size - 1)
+        var fx = uvw.x * scale
+        var fy = uvw.y * scale
+        var fz = uvw.z * scale
+        var x0 = max(0, min(self.size - 1, Int(fx)))
+        var y0 = max(0, min(self.size - 1, Int(fy)))
+        var z0 = max(0, min(self.size - 1, Int(fz)))
+        var x1 = min(self.size - 1, x0 + 1)
+        var y1 = min(self.size - 1, y0 + 1)
+        var z1 = min(self.size - 1, z0 + 1)
+        var dx = max(Float32(0.0), min(Float32(1.0), fx - Float32(x0)))
+        var dy = max(Float32(0.0), min(Float32(1.0), fy - Float32(y0)))
+        var dz = max(Float32(0.0), min(Float32(1.0), fz - Float32(z0)))
+
+        var c000 = self.at(x0, y0, z0)
+        var c111 = self.at(x1, y1, z1)
+        if dx >= dy:
+            if dy >= dz:
+                var c100 = self.at(x1, y0, z0)
+                var c110 = self.at(x1, y1, z0)
+                return c000 + (c100 - c000) * dx + (c110 - c100) * dy + (c111 - c110) * dz
+            elif dx >= dz:
+                var c100 = self.at(x1, y0, z0)
+                var c101 = self.at(x1, y0, z1)
+                return c000 + (c100 - c000) * dx + (c111 - c101) * dy + (c101 - c100) * dz
+            else:
+                var c001 = self.at(x0, y0, z1)
+                var c101 = self.at(x1, y0, z1)
+                return c000 + (c101 - c001) * dx + (c111 - c101) * dy + (c001 - c000) * dz
+        else:
+            if dz >= dy:
+                var c001 = self.at(x0, y0, z1)
+                var c011 = self.at(x0, y1, z1)
+                return c000 + (c111 - c011) * dx + (c011 - c001) * dy + (c001 - c000) * dz
+            elif dz >= dx:
+                var c010 = self.at(x0, y1, z0)
+                var c011 = self.at(x0, y1, z1)
+                return c000 + (c111 - c011) * dx + (c010 - c000) * dy + (c011 - c010) * dz
+            else:
+                var c010 = self.at(x0, y1, z0)
+                var c110 = self.at(x1, y1, z0)
+                return c000 + (c110 - c010) * dx + (c010 - c000) * dy + (c111 - c110) * dz
+
+    def resample(self, target_size: Int = LUT3D_DEFAULT_SIZE) -> CubeLut3D:
+        """Resamples any valid `N^3` `.cube` LUT into an exact `target_size^3` lattice (e.g. `32^3`)."""
+        var ts = max(2, min(64, target_size))
+        var out = CubeLut3D(self.title, ts)
+        if not self.valid:
+            out.error = self.error
+            return out^
+        var inv = Float32(1.0) / Float32(ts - 1)
+        out.entries = List[Vec3](capacity=ts * ts * ts)
+        for b in range(ts):
+            var fb = Float32(b) * inv
+            for g in range(ts):
+                var fg = Float32(g) * inv
+                for r in range(ts):
+                    var fr = Float32(r) * inv
+                    var dom_rgb = Vec3(
+                        self.domain_min.x + (self.domain_max.x - self.domain_min.x) * fr,
+                        self.domain_min.y + (self.domain_max.y - self.domain_min.y) * fg,
+                        self.domain_min.z + (self.domain_max.z - self.domain_min.z) * fb,
+                    )
+                    out.entries.append(self.sample_trilinear(dom_rgb))
+        out.valid = True
+        return out^
+
+    def build_upload_desc_32(self) -> Lut3DUploadDesc:
+        """Builds a `1024x32` (`32^3` B-slice horizontal strip) GPU upload descriptor."""
+        var lut32 = self.copy() if (self.valid and self.size == LUT3D_DEFAULT_SIZE) else self.resample(LUT3D_DEFAULT_SIZE)
+        var desc = Lut3DUploadDesc(LUT3D_DEFAULT_SIZE)
+        var w = desc.atlas_width
+        var h = desc.atlas_height
+        desc.rgba8_pixels = List[UInt8](length=w * h * 4, fill=0)
+        desc.rgba32f_pixels = List[Float32](length=w * h * 4, fill=Float32(0.0))
+        if not lut32.valid:
+            return desc^
+        for y in range(h):
+            for b in range(LUT3D_DEFAULT_SIZE):
+                for r in range(LUT3D_DEFAULT_SIZE):
+                    var x = b * LUT3D_DEFAULT_SIZE + r
+                    var c = lut32.at(r, y, b)
+                    var off = (y * w + x) * 4
+                    desc.rgba8_pixels[off] = _lut_u8(c.x)
+                    desc.rgba8_pixels[off + 1] = _lut_u8(c.y)
+                    desc.rgba8_pixels[off + 2] = _lut_u8(c.z)
+                    desc.rgba8_pixels[off + 3] = UInt8(255)
+                    desc.rgba32f_pixels[off] = _clamp01_lut(c.x)
+                    desc.rgba32f_pixels[off + 1] = _clamp01_lut(c.y)
+                    desc.rgba32f_pixels[off + 2] = _clamp01_lut(c.z)
+                    desc.rgba32f_pixels[off + 3] = Float32(1.0)
+        return desc^
+
+
+def _split_ws_tokens(line: String) -> List[String]:
+    var out = List[String]()
+    var b = line.as_bytes()
+    var n = len(b)
+    var i = 0
+    while i < n:
+        while i < n and (b[i] == 32 or b[i] == 9 or b[i] == 13):
+            i += 1
+        var start = i
+        while i < n and b[i] != 32 and b[i] != 9 and b[i] != 13:
+            i += 1
+        if i > start:
+            out.append(String(line[byte=start:i]))
+    return out^
+
+
+def parse_cube_lut_3d(text: String) -> CubeLut3D:
+    """Pure-Mojo Adobe `.cube` 3D LUT parser (`TITLE`, `LUT_3D_SIZE`, `DOMAIN_MIN`/`MAX`, RGB triples)."""
+    var lut = CubeLut3D("Untitled", 0)
+    var expected_count = 0
+    for raw_line in text.split("\n"):
+        var line = String(String(raw_line).strip())
+        if line.byte_length() == 0 or line.startswith("#"):
+            continue
+        var hash_pos = line.find("#")
+        if hash_pos >= 0:
+            line = String(String(line[byte=0:hash_pos]).strip())
+            if line.byte_length() == 0:
+                continue
+        if line.startswith("TITLE"):
+            var rest = String(String(line[byte=5:]).strip())
+            if rest.byte_length() >= 2 and rest.startswith('"') and rest.endswith('"'):
+                var unquoted = String(rest[byte = 1 : rest.byte_length() - 1])
+                rest = unquoted^
+            lut.title = rest
+            continue
+        var toks = _split_ws_tokens(line)
+        if len(toks) == 0:
+            continue
+        var kw = toks[0]
+        if kw == "LUT_1D_SIZE":
+            lut.error = String("1D .cube LUTs are not supported; expected LUT_3D_SIZE")
+            return lut^
+        if kw == "LUT_3D_SIZE":
+            if len(toks) < 2:
+                lut.error = String("LUT_3D_SIZE missing integer dimension")
+                return lut^
+            try:
+                var sz = Int(toks[1])
+                if sz < 2 or sz > 129:
+                    lut.error = String("LUT_3D_SIZE out of range [2..129]")
+                    return lut^
+                lut.size = sz
+                expected_count = sz * sz * sz
+                lut.entries = List[Vec3](capacity=expected_count)
+            except:
+                lut.error = String("invalid LUT_3D_SIZE integer")
+                return lut^
+            continue
+        if kw == "DOMAIN_MIN":
+            if len(toks) < 4:
+                lut.error = String("DOMAIN_MIN requires 3 floats")
+                return lut^
+            try:
+                lut.domain_min = Vec3(Float32(Float64(toks[1])), Float32(Float64(toks[2])), Float32(Float64(toks[3])))
+            except:
+                lut.error = String("invalid DOMAIN_MIN float")
+                return lut^
+            continue
+        if kw == "DOMAIN_MAX":
+            if len(toks) < 4:
+                lut.error = String("DOMAIN_MAX requires 3 floats")
+                return lut^
+            try:
+                lut.domain_max = Vec3(Float32(Float64(toks[1])), Float32(Float64(toks[2])), Float32(Float64(toks[3])))
+            except:
+                lut.error = String("invalid DOMAIN_MAX float")
+                return lut^
+            continue
+        if len(toks) >= 3:
+            try:
+                var r = Float32(Float64(toks[0]))
+                var g = Float32(Float64(toks[1]))
+                var b = Float32(Float64(toks[2]))
+                if not (isfinite(r) and isfinite(g) and isfinite(b)):
+                    lut.error = String("non-finite RGB entry in .cube LUT")
+                    return lut^
+                lut.entries.append(Vec3(r, g, b))
+            except:
+                lut.error = String("malformed line in .cube LUT: ") + line
+                return lut^
+        else:
+            lut.error = String("malformed line in .cube LUT: ") + line
+            return lut^
+
+    if lut.size < 2:
+        lut.error = String("missing LUT_3D_SIZE header")
+        return lut^
+    if len(lut.entries) != expected_count:
+        lut.error = (
+            String("entry count mismatch: expected ")
+            + String(expected_count)
+            + ", got "
+            + String(len(lut.entries))
+        )
+        return lut^
+    if (
+        lut.domain_max.x <= lut.domain_min.x
+        or lut.domain_max.y <= lut.domain_min.y
+        or lut.domain_max.z <= lut.domain_min.z
+    ):
+        lut.error = String("DOMAIN_MAX must exceed DOMAIN_MIN on all axes")
+        return lut^
+    lut.valid = True
+    return lut^
+
+
+def serialize_cube_lut_3d(lut: CubeLut3D) -> String:
+    """Serializes a `CubeLut3D` to standard Adobe `.cube` text format."""
+    var out = String('TITLE "') + lut.title + '"\n'
+    out += "LUT_3D_SIZE " + String(lut.size) + "\n"
+    out += (
+        "DOMAIN_MIN "
+        + String(Float64(lut.domain_min.x))
+        + " "
+        + String(Float64(lut.domain_min.y))
+        + " "
+        + String(Float64(lut.domain_min.z))
+        + "\n"
+    )
+    out += (
+        "DOMAIN_MAX "
+        + String(Float64(lut.domain_max.x))
+        + " "
+        + String(Float64(lut.domain_max.y))
+        + " "
+        + String(Float64(lut.domain_max.z))
+        + "\n"
+    )
+    for i in range(len(lut.entries)):
+        ref e = lut.entries[i]
+        out += String(Float64(e.x)) + " " + String(Float64(e.y)) + " " + String(Float64(e.z)) + "\n"
+    return out^
+
+
+@always_inline
+def _smoothstep_cpu(e0: Float32, e1: Float32, x: Float32) -> Float32:
+    var t = _clamp01_lut((x - e0) / max(Float32(1e-6), e1 - e0))
+    return t * t * (Float32(3.0) - Float32(2.0) * t)
+
+
+def make_lut3d_identity(size: Int = LUT3D_DEFAULT_SIZE) -> CubeLut3D:
+    """Zero-asset exact identity `size^3` 3D LUT."""
+    var s = max(2, min(64, size))
+    var lut = CubeLut3D("Flint Identity", s)
+    var inv = Float32(1.0) / Float32(s - 1)
+    lut.entries = List[Vec3](capacity=s * s * s)
+    for b in range(s):
+        var fb = Float32(b) * inv
+        for g in range(s):
+            var fg = Float32(g) * inv
+            for r in range(s):
+                lut.entries.append(Vec3(Float32(r) * inv, fg, fb))
+    lut.valid = True
+    return lut^
+
+
+def make_lut3d_cinematic_teal_orange(size: Int = LUT3D_DEFAULT_SIZE) -> CubeLut3D:
+    """Zero-asset blockbuster teal-shadow / warm-amber-highlight cinematic `32^3` 3D LUT."""
+    var s = max(2, min(64, size))
+    var lut = CubeLut3D("Flint Cinematic Teal-Orange", s)
+    var inv = Float32(1.0) / Float32(s - 1)
+    lut.entries = List[Vec3](capacity=s * s * s)
+    for b in range(s):
+        var fb = Float32(b) * inv
+        for g in range(s):
+            var fg = Float32(g) * inv
+            for r in range(s):
+                var fr = Float32(r) * inv
+                var luma = fr * Float32(0.2126) + fg * Float32(0.7152) + fb * Float32(0.0722)
+                var shadow_w = Float32(1.0) - _smoothstep_cpu(Float32(0.05), Float32(0.55), luma)
+                var hi_w = _smoothstep_cpu(Float32(0.35), Float32(0.95), luma)
+                # Subtle S-curve contrast around 0.5
+                var cr = _clamp01_lut(fr + (fr - Float32(0.5)) * Float32(0.14) - shadow_w * Float32(0.09) + hi_w * Float32(0.10))
+                var cg = _clamp01_lut(fg + (fg - Float32(0.5)) * Float32(0.10) + shadow_w * Float32(0.03) + hi_w * Float32(0.03))
+                var cb = _clamp01_lut(fb + (fb - Float32(0.5)) * Float32(0.12) + shadow_w * Float32(0.11) - hi_w * Float32(0.10))
+                lut.entries.append(Vec3(cr, cg, cb))
+    lut.valid = True
+    return lut^
+
+
+def make_lut3d_warm_filmic(size: Int = LUT3D_DEFAULT_SIZE) -> CubeLut3D:
+    """Zero-asset Kodak 2383-inspired warm filmic print `32^3` 3D LUT."""
+    var s = max(2, min(64, size))
+    var lut = CubeLut3D("Flint Warm Filmic", s)
+    var inv = Float32(1.0) / Float32(s - 1)
+    lut.entries = List[Vec3](capacity=s * s * s)
+    for b in range(s):
+        var fb = Float32(b) * inv
+        for g in range(s):
+            var fg = Float32(g) * inv
+            for r in range(s):
+                var fr = Float32(r) * inv
+                var luma = fr * Float32(0.2126) + fg * Float32(0.7152) + fb * Float32(0.0722)
+                var toe_lift = Float32(0.025) * (Float32(1.0) - luma) * (Float32(1.0) - luma)
+                var warm = _smoothstep_cpu(Float32(0.20), Float32(0.90), luma)
+                var sr = _clamp01_lut(fr * Float32(1.04) + toe_lift + warm * Float32(0.05))
+                var sg = _clamp01_lut(fg * Float32(1.00) + toe_lift * Float32(0.95) + warm * Float32(0.015))
+                var sb = _clamp01_lut(fb * Float32(0.92) + toe_lift * Float32(0.85) - warm * Float32(0.045))
+                lut.entries.append(Vec3(sr, sg, sb))
+    lut.valid = True
+    return lut^
+
+
+def make_lut3d_anime_pastel(size: Int = LUT3D_DEFAULT_SIZE) -> CubeLut3D:
+    """Zero-asset airy pastel anime / Ghibli look `32^3` 3D LUT."""
+    var s = max(2, min(64, size))
+    var lut = CubeLut3D("Flint Anime Pastel", s)
+    var inv = Float32(1.0) / Float32(s - 1)
+    lut.entries = List[Vec3](capacity=s * s * s)
+    for b in range(s):
+        var fb = Float32(b) * inv
+        for g in range(s):
+            var fg = Float32(g) * inv
+            for r in range(s):
+                var fr = Float32(r) * inv
+                var luma = fr * Float32(0.2126) + fg * Float32(0.7152) + fb * Float32(0.0722)
+                var lift = Float32(0.06) * (Float32(1.0) - luma)
+                # Gentle pastel chroma boost + luminous sky-cyan lift
+                var sat = Float32(1.12)
+                var pr = _clamp01_lut(luma + (fr - luma) * sat + lift * Float32(1.05))
+                var pg = _clamp01_lut(luma + (fg - luma) * sat + lift * Float32(1.02))
+                var pb = _clamp01_lut(luma + (fb - luma) * sat + lift * Float32(1.12) + _smoothstep_cpu(Float32(0.55), Float32(1.0), luma) * Float32(0.04))
+                lut.entries.append(Vec3(pr, pg, pb))
+    lut.valid = True
+    return lut^
+
+
+def make_lut3d_preset(name: String, size: Int = LUT3D_DEFAULT_SIZE) -> CubeLut3D:
+    """Creates a built-in zero-asset `32^3` 3D LUT by preset name."""
+    if name == "teal_orange" or name == "cinematic_teal_orange":
+        return make_lut3d_cinematic_teal_orange(size)
+    if name == "warm_filmic" or name == "kodak_2383":
+        return make_lut3d_warm_filmic(size)
+    if name == "anime_pastel" or name == "ghibli_pastel":
+        return make_lut3d_anime_pastel(size)
+    return make_lut3d_identity(size)
+
+
+def emit_sample_lut3d_32_spv(
+    mut s: AaaSpirvModule,
+    bindless_arr: Tuple[UInt32, UInt32],
+    lut_slot: UInt32,
+    r: UInt32,
+    g: UInt32,
+    b: UInt32,
+) -> Tuple[UInt32, UInt32, UInt32]:
+    """SPIR-V trilinear `32^3` 3D LUT lookup on a `1024x32` 2D strip in `BIND_AAA_BINDLESS_TEX`."""
+    var cr = s.nclamp(r, s.float(0.0), s.float(1.0))
+    var cg = s.nclamp(g, s.float(0.0), s.float(1.0))
+    var cb = s.nclamp(b, s.float(0.0), s.float(1.0))
+
+    var b_scaled = s.fmul(cb, s.float(31.0))
+    var slice0 = s.ffloor(b_scaled)
+    var slice1 = s.nmin(s.float(31.0), s.fadd(slice0, s.float(1.0)))
+    var b_frac = s.nclamp(s.fsub(b_scaled, slice0), s.float(0.0), s.float(1.0))
+
+    var u_in_slice = s.fma(cr, s.float(31.0), s.float(0.5))
+    var u0 = s.fmul(s.fma(slice0, s.float(32.0), u_in_slice), s.float(1.0 / 1024.0))
+    var u1 = s.fmul(s.fma(slice1, s.float(32.0), u_in_slice), s.float(1.0 / 1024.0))
+    var v_coord = s.fmul(s.fma(cg, s.float(31.0), s.float(0.5)), s.float(1.0 / 32.0))
+
+    var t0 = s.sample_bindless_lod(bindless_arr, lut_slot, s.vec2(u0, v_coord), s.float(0.0))
+    var t1 = s.sample_bindless_lod(bindless_arr, lut_slot, s.vec2(u1, v_coord), s.float(0.0))
+
+    var r0 = s.extract_f(t0, 0); var g0 = s.extract_f(t0, 1); var b0 = s.extract_f(t0, 2)
+    var r1 = s.extract_f(t1, 0); var g1 = s.extract_f(t1, 1); var b1 = s.extract_f(t1, 2)
+    var out_r = s.fma(s.fsub(r1, r0), b_frac, r0)
+    var out_g = s.fma(s.fsub(g1, g0), b_frac, g0)
+    var out_b = s.fma(s.fsub(b1, b0), b_frac, b0)
+    return (out_r, out_g, out_b)
+
+
+def aaa_lut3d_grade_shader() -> List[UInt32]:
+    """Opt-in GPU `32^3` `.cube` 3D LUT + ASC-CDL (Slope/Offset/Power) Lookdev Grading Compute Pass.
+    Strictly opt-in: early-outs untouched when `Push[2] == 0` so default golden renders are bit-exact!
+    Push[0]=w, Push[1]=h, Push[2]=flags (bit0=LUT3D, bit1=ASC-CDL), Push[3]=lut_bindless_slot (16-bit),
+    Push[4]=lut_intensity (0..1), Push[5..7]=cdl_slope_rgb, Push[8..10]=cdl_offset_rgb, Push[11..13]=cdl_power_rgb."""
+    var dsl = ShaderDsl(
+        MODEL_GL_COMPUTE,
+        group_width=8,
+        group_height=8,
+        push_words=AAA_PUSH_WORDS,
+        enable_bindless=True,
+    )
+    var b_hdr = dsl.buffer[8](BIND_AAA_HDR_OUT)
+    var bindless = dsl.bindless_tex2d(BIND_AAA_BINDLESS_TEX, AAA_MAX_BINDLESS)
+
+    var px = dsl.global_id_x()
+    var py = dsl.global_id_y()
+    var w_u = dsl.push_u32(0)
+    var h_u = dsl.push_u32(1)
+    var flags = dsl.push_u32(2)
+    dsl.return_if(flags.eq(UInt32(0)) | px.ge(w_u) | py.ge(h_u))
+
+    var lut_slot = dsl.push_u32(3)
+    var lut_intensity = clamp_f(dsl.push_f32(4), Float32(0.0), Float32(1.0))
+
+    var base = b_hdr.base_word(py * w_u + px)
+    var rgb_var = dsl.var_vec3(b_hdr.load_vec3(base))
+
+    # Optional ASC-CDL primary grade (Slope / Offset / Power)
+    dsl.if_then((flags & LUT3D_FLAG_CDL_ENABLE).ne(UInt32(0)))
+    var c0 = rgb_var.get()
+    var sl = dsl.vec3(max_f(dsl.push_f32(5), Float32(0.0)), max_f(dsl.push_f32(6), Float32(0.0)), max_f(dsl.push_f32(7), Float32(0.0)))
+    var of = dsl.vec3(dsl.push_f32(8), dsl.push_f32(9), dsl.push_f32(10))
+    var pw = dsl.vec3(max_f(dsl.push_f32(11), Float32(0.05)), max_f(dsl.push_f32(12), Float32(0.05)), max_f(dsl.push_f32(13), Float32(0.05)))
+    var gr = pow_f(max_f(c0.x() * sl.x() + of.x(), Float32(1e-6)), pw.x())
+    var gg = pow_f(max_f(c0.y() * sl.y() + of.y(), Float32(1e-6)), pw.y())
+    var gb = pow_f(max_f(c0.z() * sl.z() + of.z(), Float32(1e-6)), pw.z())
+    rgb_var.set(dsl.vec3(gr, gg, gb))
+    dsl.end_if()
+
+    # Optional 32^3 Trilinear 3D LUT via 16-bit bindless 1024x32 strip
+    dsl.if_then((flags & LUT3D_FLAG_ENABLE).ne(UInt32(0)) & lut_slot.lt(BINDLESS_MAX_SLOTS) & lut_intensity.gt(Float32(0.0001)))
+    var c1 = rgb_var.get()
+    # Reinhard soft-compress HDR into [0,1] LUT domain, then restore highlight energy cleanly
+    var max_c = max_f(c1.x(), max_f(c1.y(), max_f(c1.z(), Float32(1e-5))))
+    var comp = Float32(1.0) / (Float32(1.0) + max_c)
+    var lut_in = c1 * comp
+    var m = dsl.raw_module()
+    var sampled = emit_sample_lut3d_32_spv(
+        m[],
+        (bindless.elem_ptr_type, bindless.array_var_id),
+        lut_slot.id,
+        lut_in.x().id,
+        lut_in.y().id,
+        lut_in.z().id,
+    )
+    var graded_c = GpuVec3(dsl.mod_addr, sampled[0], sampled[1], sampled[2]) * (Float32(1.0) / max_f(comp, Float32(1e-4)))
+    rgb_var.set(mix_vec3(c1, graded_c, lut_intensity))
+    dsl.end_if()
+
+    b_hdr.store_vec3(base, rgb_var.get())
+    return dsl.finish()
