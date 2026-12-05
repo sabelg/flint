@@ -41,6 +41,8 @@ comptime PANEL_AGENTS: String = "Agents"
 comptime PANEL_CODE_DRAWER: String = "CodeDrawer"
 comptime PANEL_INPUT_MAP: String = "InputMap"
 comptime PANEL_MOCAP: String = "MoCap"
+comptime PANEL_PROFILER: String = "Profiler"
+comptime PANEL_TIMELINE: String = "Timeline"
 
 comptime DEFAULT_CHECKPOINT_CAP: Int = 256
 
@@ -87,6 +89,15 @@ def _str_list3(a: String, b: String, c: String) -> List[String]:
     return out^
 
 
+def _str_list4(a: String, b: String, c: String, d_s: String) -> List[String]:
+    var out = List[String](capacity=4)
+    out.append(a)
+    out.append(b)
+    out.append(c)
+    out.append(d_s)
+    return out^
+
+
 def _str_list5(a: String, b: String, c: String, d_s: String, e: String) -> List[String]:
     var out = List[String](capacity=5)
     out.append(a)
@@ -97,14 +108,18 @@ def _str_list5(a: String, b: String, c: String, d_s: String, e: String) -> List[
     return out^
 
 
-def _str_list6(a: String, b: String, c: String, d_s: String, e: String, f: String) -> List[String]:
-    var out = List[String](capacity=6)
+def _str_list8(
+    a: String, b: String, c: String, d_s: String, e: String, f: String, g: String, h: String
+) -> List[String]:
+    var out = List[String](capacity=8)
     out.append(a)
     out.append(b)
     out.append(c)
     out.append(d_s)
     out.append(e)
     out.append(f)
+    out.append(g)
+    out.append(h)
     return out^
 
 
@@ -123,7 +138,7 @@ def build_workspace_dockspace(preset_id: Int, dock_style_v2: Bool = True) -> Doc
     var vp = _add_dual_viewport(d)
 
     if preset_id == WORKSPACE_AGENT_STUDIO:
-        # Left Hierarchy (17%) | Center (Viewport 70% / CodeDrawer+Assets 30%) | Right Agents+Inspector+MoCap (32%)
+        # Left Hierarchy (17%) | Center (Viewport 70% / CodeDrawer+Assets+Timeline+Profiler 30%) | Right Agents+Inspector+MoCap (32%)
         var s_left = d.split_node(
             vp, DOCK_SPLIT_H, Float32(0.17), _str_list2(PANEL_HIERARCHY, PANEL_OUTLINER), place_new_first=True
         )
@@ -134,18 +149,22 @@ def build_workspace_dockspace(preset_id: Int, dock_style_v2: Bool = True) -> Doc
             s_right[0],
             DOCK_SPLIT_V,
             Float32(0.70),
-            _str_list3(PANEL_CODE_DRAWER, PANEL_ASSET_BROWSER, PANEL_INPUT_MAP),
+            _str_list5(PANEL_CODE_DRAWER, PANEL_ASSET_BROWSER, PANEL_TIMELINE, PANEL_PROFILER, PANEL_INPUT_MAP),
             place_new_first=False,
         )
         return d^
 
     if preset_id == WORKSPACE_CODE_SCENE:
-        # Left Hierarchy+Assets (15%) | Live 3D Viewport (35%) | CodeDrawer (29%) | Inspector+Agents+MoCap (21%, >=260px @ 1280w)
+        # Left Hierarchy+Assets (15%) | Live 3D Viewport (35%) | CodeDrawer+Timeline+Profiler+InputMap (29%) | Inspector+Agents+MoCap (21%, >=260px @ 1280w)
         var s_left = d.split_node(
             vp, DOCK_SPLIT_H, Float32(0.15), _str_list2(PANEL_HIERARCHY, PANEL_ASSET_BROWSER), place_new_first=True
         )
         var s_code = d.split_node(
-            s_left[1], DOCK_SPLIT_H, Float32(0.412), _str_list2(PANEL_CODE_DRAWER, PANEL_INPUT_MAP), place_new_first=False
+            s_left[1],
+            DOCK_SPLIT_H,
+            Float32(0.412),
+            _str_list4(PANEL_CODE_DRAWER, PANEL_TIMELINE, PANEL_PROFILER, PANEL_INPUT_MAP),
+            place_new_first=False,
         )
         _ = d.split_node(
             s_code[1], DOCK_SPLIT_H, Float32(0.58), _str_list3(PANEL_INSPECTOR, PANEL_AGENTS, PANEL_MOCAP), place_new_first=False
@@ -164,7 +183,7 @@ def build_workspace_dockspace(preset_id: Int, dock_style_v2: Bool = True) -> Doc
             s_right[0],
             DOCK_SPLIT_V,
             Float32(0.78),
-            _str_list3(PANEL_ASSET_BROWSER, PANEL_CODE_DRAWER, PANEL_INPUT_MAP),
+            _str_list5(PANEL_ASSET_BROWSER, PANEL_TIMELINE, PANEL_PROFILER, PANEL_CODE_DRAWER, PANEL_INPUT_MAP),
             place_new_first=False,
         )
         if dock_style_v2 and s_bot[1] >= 0:
@@ -177,7 +196,16 @@ def build_workspace_dockspace(preset_id: Int, dock_style_v2: Bool = True) -> Doc
             vp,
             DOCK_SPLIT_V,
             Float32(0.92),
-            _str_list6(PANEL_ASSET_BROWSER, PANEL_HIERARCHY, PANEL_INSPECTOR, PANEL_AGENTS, PANEL_CODE_DRAWER, PANEL_MOCAP),
+            _str_list8(
+                PANEL_ASSET_BROWSER,
+                PANEL_PROFILER,
+                PANEL_TIMELINE,
+                PANEL_HIERARCHY,
+                PANEL_INSPECTOR,
+                PANEL_AGENTS,
+                PANEL_CODE_DRAWER,
+                PANEL_MOCAP,
+            ),
             place_new_first=False,
         )
         if dock_style_v2 and s_bot[1] >= 0:
@@ -185,7 +213,7 @@ def build_workspace_dockspace(preset_id: Int, dock_style_v2: Bool = True) -> Doc
         return d^
 
     # Default: WORKSPACE_EDIT
-    # Left Hierarchy (19%) | Center (Viewport 73% / AssetBrowser+CodeDrawer+InputMap 27%) | Right Inspector+Agents+MoCap (23.9%)
+    # Left Hierarchy (19%) | Center (Viewport 73% / AssetBrowser+Timeline+Profiler+CodeDrawer+InputMap 27%) | Right Inspector+Agents+MoCap (23.9%)
     var s_left = d.split_node(
         vp, DOCK_SPLIT_H, Float32(0.19), _str_list2(PANEL_HIERARCHY, PANEL_OUTLINER), place_new_first=True
     )
@@ -196,7 +224,7 @@ def build_workspace_dockspace(preset_id: Int, dock_style_v2: Bool = True) -> Doc
         s_right[0],
         DOCK_SPLIT_V,
         Float32(0.73),
-        _str_list3(PANEL_ASSET_BROWSER, PANEL_CODE_DRAWER, PANEL_INPUT_MAP),
+        _str_list5(PANEL_ASSET_BROWSER, PANEL_TIMELINE, PANEL_PROFILER, PANEL_CODE_DRAWER, PANEL_INPUT_MAP),
         place_new_first=False,
     )
     return d^

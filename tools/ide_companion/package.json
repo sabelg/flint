@@ -1,0 +1,68 @@
+{
+  "name": "flint-engine-companion",
+  "displayName": "Flint Engine v5 Companion",
+  "description": "Docked live hot-reload Vulkan 1.3 viewport, inline F6 tweaks, click-to-source bridge, and zero-config Mojo LSP + MCP v2 integration for VS Code & Cursor.",
+  "version": "5.0.0",
+  "publisher": "flint-engine",
+  "license": "Apache-2.0",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Visualization",
+    "Programming Languages",
+    "Debuggers"
+  ],
+  "activationEvents": [
+    "workspaceContains:flint.toml",
+    "onLanguage:mojo",
+    "onCommand:flint.openLiveViewport",
+    "onCommand:flint.configureWorkspace"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "flint.openLiveViewport",
+        "title": "Flint: Open Docked Live Vulkan Viewport"
+      },
+      {
+        "command": "flint.configureWorkspace",
+        "title": "Flint: Auto-Configure Mojo LSP & MCP v2"
+      },
+      {
+        "command": "flint.openLocation",
+        "title": "Flint: Open Source Location from Bridge"
+      },
+      {
+        "command": "flint.stopLiveViewport",
+        "title": "Flint: Stop Live Vulkan Bridge"
+      }
+    ],
+    "configuration": {
+      "title": "Flint Engine v5",
+      "properties": {
+        "flint.pythonPath": {
+          "type": "string",
+          "default": "python3",
+          "description": "Python 3 executable used to run tools/sketch_live.py."
+        },
+        "flint.hostBinary": {
+          "type": "string",
+          "default": "build/flint-sketch-host",
+          "description": "Path to the native Flint sketch host binary relative to workspace root."
+        },
+        "flint.bridgePort": {
+          "type": "number",
+          "default": 0,
+          "description": "Loopback port for tools/sketch_live.py (0 = automatic ephemeral port)."
+        },
+        "flint.autoConfigureMcp": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically configure .mcp.json and Mojo LSP include paths on activation."
+        }
+      }
+    }
+  }
+}

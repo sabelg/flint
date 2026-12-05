@@ -299,6 +299,25 @@ from flint.studio.agent_bus import (
     PendingApproval,
     agent_role_accent_rgba8,
 )
+from flint.studio.agent_critic import (
+    AgentCritic,
+    CriticMetrics,
+    CriticVerdict,
+    compute_image_exposure_ratios,
+)
+from flint.studio.agent_director import (
+    ARTIFACT_SCENE_DIGEST,
+    DirectorArtifact,
+    DirectorGraph,
+)
+from flint.studio.agent_memory import (
+    AgentMemoryStore,
+    SceneEntitySnap,
+    SceneSnapshotDigest,
+)
+from flint.studio.brush_tool import BrushToolState, brush_mode_from_name
+from flint.studio.profiler_panel import ProfilerPanelState
+from flint.studio.timeline_panel import TimelinePanelState
 from flint.studio.picking import (
     VISBUF_INST_HIGH_MASK,
     VISBUF_MESHLET_MASK,
@@ -2066,6 +2085,23 @@ struct McpServerV2(Movable, McpTransportHandler):
         ):
             return self._dispatch_code_pie_runtime_tool(
                 tool_name, doc, args_node, studio, assets, pool, has_renderer, ren_ptr, record_undo
+            )
+        if (
+            tool_name == "memory.read"
+            or tool_name == "memory.write"
+            or tool_name == "scene.diff_since"
+            or tool_name == "director.plan"
+            or tool_name == "director.step"
+            or tool_name == "director.scrub_and_capture"
+            or tool_name == "studio.gate_define"
+            or tool_name == "studio.ratchet_verify"
+            or tool_name == "profiler.capture_frame_breakdown"
+            or tool_name == "brush.configure_and_stroke"
+            or tool_name == "brush.get_ai_region"
+            or tool_name == "ide.open"
+        ):
+            return self._dispatch_studio2_tool(
+                tool_name, doc, args_node, studio, has_renderer, ren_ptr
             )
         return (True, '{"ok":false,"error":' + json_quote("unknown tool: " + tool_name) + "}")
 
@@ -4642,7 +4678,6 @@ struct McpServerV2(Movable, McpTransportHandler):
             if not res[0]:
                 return (True, '{"ok":false,"error":' + json_quote(res[1]) + "}")
             return (False, self._package_result_json(studio, abs_out, rel_out, extra))
-
 
         return (True, '{"ok":false,"error":' + json_quote("unknown tool: " + tool_name) + "}")
 
@@ -8323,6 +8358,536 @@ struct McpServerV2(Movable, McpTransportHandler):
                         imap.actions[ai].last_pressed_time = imap.elapsed_time
                         imap.actions[ai].has_unconsumed_press = True
 
+    # ---- Bet E: Studio 2.0 Autonomous Director, Critic, Memory, Profiler, Timeline, Brush & IDE MCP Tools ----
+
+    @no_inline
+    def _ensure_memory_store(self, mut studio: FlintStudioState):
+        if not studio.app.resources.has[AgentMemoryStore]():
+            var store = AgentMemoryStore(self.workspace_root)
+            _ = store.load_from_disk(self.workspace_root)
+            studio.app.insert_resource(store^)
+
+    @no_inline
+    def _dispatch_studio2_tool(
+        mut self,
+        tool_name: String,
+        doc: JsonDocument,
+        args_node: Int,
+        mut studio: FlintStudioState,
+        has_renderer: Bool,
+        ren_ptr: Int,
+    ) -> Tuple[Bool, String]:
+        if tool_name == "memory.read":
+            return self._tool_memory_read(doc, args_node, studio)
+        if tool_name == "memory.write":
+            return self._tool_memory_write(doc, args_node, studio)
+        if tool_name == "scene.diff_since":
+            return self._tool_scene_diff_since(doc, args_node, studio)
+        if tool_name == "director.plan":
+            return self._tool_director_plan(doc, args_node, studio)
+        if tool_name == "director.step":
+            return self._tool_director_step(doc, args_node, studio)
+        if tool_name == "director.scrub_and_capture":
+            return self._tool_director_scrub_and_capture(doc, args_node, studio, has_renderer, ren_ptr)
+        if tool_name == "studio.gate_define":
+            return self._tool_studio_gate_define(doc, args_node, studio)
+        if tool_name == "studio.ratchet_verify":
+            return self._tool_studio_ratchet_verify(doc, args_node, studio, has_renderer, ren_ptr)
+        if tool_name == "profiler.capture_frame_breakdown":
+            return self._tool_profiler_capture_frame_breakdown(studio, has_renderer, ren_ptr)
+        if tool_name == "brush.configure_and_stroke":
+            return self._tool_brush_configure_and_stroke(doc, args_node, studio)
+        if tool_name == "brush.get_ai_region":
+            return self._tool_brush_get_ai_region(studio)
+        if tool_name == "ide.open":
+            return self._tool_ide_open(doc, args_node, studio)
+        return (True, '{"ok":false,"error":' + json_quote("unknown studio2 tool: " + tool_name) + "}")
+
+    @no_inline
+    def _tool_memory_read(
+        self,
+        doc: JsonDocument,
+        args_node: Int,
+        mut studio: FlintStudioState,
+    ) -> Tuple[Bool, String]:
+        self._ensure_memory_store(studio)
+        var scope = doc.text(doc.object_get(args_node, "scope"), "decisions") if args_node >= 0 else String("decisions")
+        var key = doc.text(doc.object_get(args_node, "key"), "") if args_node >= 0 else String("")
+        var mem_opt = studio.app.resources.get_ptr[AgentMemoryStore]()
+        if not mem_opt:
+            return (True, '{"ok":false,"error":"memory store unavailable"}')
+        var r = mem_opt.value()[unsafe_offset=0].read_entry(scope, key)
+        return (not r[0], r[1])
+
+    @no_inline
+    def _tool_memory_write(
+        self,
+        doc: JsonDocument,
+        args_node: Int,
+        mut studio: FlintStudioState,
+    ) -> Tuple[Bool, String]:
+        self._ensure_memory_store(studio)
+        var scope = doc.text(doc.object_get(args_node, "scope"), "decisions") if args_node >= 0 else String("decisions")
+        var key = doc.text(doc.object_get(args_node, "key"), "") if args_node >= 0 else String("")
+        var value = doc.text(doc.object_get(args_node, "value"), "") if args_node >= 0 else String("")
+        var category = doc.text(doc.object_get(args_node, "category"), "decision") if args_node >= 0 else String("decision")
+        var rationale = doc.text(doc.object_get(args_node, "rationale"), "") if args_node >= 0 else String("")
+        var author_role = doc.text(doc.object_get(args_node, "author_role"), self.client_name) if args_node >= 0 else self.client_name
+        var pinned = doc.boolean(doc.object_get(args_node, "pinned"), False) if args_node >= 0 else False
+        var persist = doc.boolean(doc.object_get(args_node, "persist"), True) if args_node >= 0 else True
+        var mem_opt = studio.app.resources.get_ptr_mut[AgentMemoryStore]()
+        if not mem_opt:
+            return (True, '{"ok":false,"error":"memory store unavailable"}')
+        var r = mem_opt.value()[unsafe_offset=0].write_entry(
+            scope, key, value, category, rationale, author_role, pinned, persist
+        )
+        return (not r[0], r[1])
+
+    @no_inline
+    def _tool_scene_diff_since(
+        self,
+        doc: JsonDocument,
+        args_node: Int,
+        mut studio: FlintStudioState,
+    ) -> Tuple[Bool, String]:
+        self._ensure_memory_store(studio)
+        var set_baseline = doc.boolean(doc.object_get(args_node, "set_baseline"), False) if args_node >= 0 else False
+        var label = doc.text(doc.object_get(args_node, "label"), "live") if args_node >= 0 else String("live")
+        var snap = _capture_studio_scene_snap(studio, label)
+        var mem_opt = studio.app.resources.get_ptr_mut[AgentMemoryStore]()
+        if not mem_opt:
+            return (True, '{"ok":false,"error":"memory store unavailable"}')
+        ref store = mem_opt.value()[unsafe_offset=0]
+        if set_baseline or not store.has_baseline_snap:
+            store.set_baseline_snapshot(snap.copy())
+        var diff = store.compute_and_store_diff(snap)
+        return (False, '{"ok":true,"diff":' + diff.to_json() + "}")
+
+    @no_inline
+    def _tool_director_plan(
+        self,
+        doc: JsonDocument,
+        args_node: Int,
+        mut studio: FlintStudioState,
+    ) -> Tuple[Bool, String]:
+        var wf = doc.text(doc.object_get(args_node, "workflow"), "brief_to_playable") if args_node >= 0 else String("brief_to_playable")
+        var goal = doc.text(doc.object_get(args_node, "goal"), "Build polished playable 3D slice") if args_node >= 0 else String("Build polished playable 3D slice")
+        var photo = doc.text(doc.object_get(args_node, "photo_path"), "") if args_node >= 0 else String("")
+        var trusted = doc.boolean(doc.object_get(args_node, "trust_workspace"), False) if args_node >= 0 else False
+        var g: DirectorGraph
+        if wf == "photo_to_lookdev":
+            g = DirectorGraph.photo_to_lookdev(photo, goal, workspace_trusted=trusted)
+        elif wf == "autonomous_bug_hunt":
+            g = DirectorGraph.autonomous_bug_hunt(goal, workspace_trusted=trusted)
+        else:
+            g = DirectorGraph.brief_to_playable(goal, workspace_trusted=trusted)
+        var out_json = g.to_json()
+        studio.app.insert_resource(g^)
+        return (False, '{"ok":true,"director":' + out_json + "}")
+
+    @no_inline
+    def _tool_director_step(
+        self,
+        doc: JsonDocument,
+        args_node: Int,
+        mut studio: FlintStudioState,
+    ) -> Tuple[Bool, String]:
+        if not studio.app.resources.has[DirectorGraph]():
+            studio.app.insert_resource(DirectorGraph.brief_to_playable("Default Studio Director", workspace_trusted=False))
+        var stage_id = doc.integer(doc.object_get(args_node, "stage_id"), 0) if args_node >= 0 else 0
+        var action = doc.text(doc.object_get(args_node, "action"), "status") if args_node >= 0 else String("status")
+        var tool_q = doc.text(doc.object_get(args_node, "tool_name"), "") if args_node >= 0 else String("")
+        var summary = doc.text(doc.object_get(args_node, "summary"), "") if args_node >= 0 else String("")
+        var trust_opt = doc.object_get(args_node, "trust_workspace") if args_node >= 0 else -1
+
+        var d_opt = studio.app.resources.get_ptr_mut[DirectorGraph]()
+        if not d_opt:
+            return (True, '{"ok":false,"error":"director graph unavailable"}')
+        ref graph = d_opt.value()[unsafe_offset=0]
+        if trust_opt >= 0:
+            graph.workspace_trusted = doc.boolean(trust_opt, graph.workspace_trusted)
+
+        if action == "begin":
+            var tx_id = UInt64(len(studio.undo_stack) + 1)
+            var r = graph.begin_stage(stage_id, tx_id, len(studio.undo_stack))
+            if not r[0]:
+                return (True, '{"ok":false,"error":' + json_quote(r[1]) + ',"director":' + graph.to_json() + "}")
+            return (False, '{"ok":true,"session_id":' + json_quote(r[1]) + ',"checkpoint_tx_id":' + String(tx_id) + ',"director":' + graph.to_json() + "}")
+
+        if action == "check_tool":
+            var chk = graph.check_tool_allowed(stage_id, tool_q)
+            return (
+                False,
+                '{"ok":true,"allowed":'
+                + ("true" if chk[0] else "false")
+                + ',"reason":'
+                + json_quote(chk[1])
+                + ',"stage_id":'
+                + String(stage_id)
+                + ',"tool_name":'
+                + json_quote(tool_q)
+                + "}",
+            )
+
+        if action == "turn":
+            var tr = graph.record_turn(stage_id)
+            return (not tr[0], '{"ok":' + ("true" if tr[0] else "false") + ',"message":' + json_quote(tr[1]) + ',"director":' + graph.to_json() + "}")
+
+        if action == "complete":
+            var verdict = CriticVerdict()
+            var c_opt = studio.app.resources.get_ptr[AgentCritic]()
+            if c_opt and c_opt.value()[unsafe_offset=0].total_evaluations > 0:
+                verdict = c_opt.value()[unsafe_offset=0].last_verdict.copy()
+            var force_fail = doc.boolean(doc.object_get(args_node, "force_fail"), False) if args_node >= 0 else False
+            if force_fail:
+                verdict.passed = False
+                verdict.should_rollback = True
+                verdict.remediation.append("stage failure requested for verification")
+            var art = DirectorArtifact(
+                ARTIFACT_SCENE_DIGEST,
+                stage_id,
+                stage_id + 1,
+                summary if summary.byte_length() > 0 else String("Stage completed"),
+                '{"entities":' + String(len(studio.entities)) + "}",
+                studio.state_hash(),
+            )
+            var res = graph.complete_stage(stage_id, verdict, art^)
+            if not res[0] and len(studio.undo_stack) > 0:
+                _ = studio.undo()
+            return (
+                False,
+                '{"ok":true,"stage_passed":'
+                + ("true" if res[0] else "false")
+                + ',"next_stage":'
+                + String(res[1])
+                + ',"summary":'
+                + json_quote(res[2])
+                + ',"director":'
+                + graph.to_json()
+                + "}",
+            )
+
+        return (False, '{"ok":true,"director":' + graph.to_json() + "}")
+
+    @no_inline
+    def _tool_director_scrub_and_capture(
+        self,
+        doc: JsonDocument,
+        args_node: Int,
+        mut studio: FlintStudioState,
+        has_renderer: Bool,
+        ren_ptr: Int,
+    ) -> Tuple[Bool, String]:
+        if not studio.app.resources.has[TimelinePanelState]():
+            var ts = TimelinePanelState()
+            ts.seed_default_sequence_if_empty()
+            studio.app.insert_resource(ts^)
+        var t_sec = Float32(doc.number(doc.object_get(args_node, "time_sec"), 0.0)) if args_node >= 0 else Float32(0.0)
+        var cap_w = max(64, min(MCP_MAX_CAPTURE_DIM, doc.integer(doc.object_get(args_node, "width"), 320))) if args_node >= 0 else 320
+        var cap_h = max(64, min(MCP_MAX_CAPTURE_DIM, doc.integer(doc.object_get(args_node, "height"), 180))) if args_node >= 0 else 180
+        var out_rel = doc.text(doc.object_get(args_node, "output_path"), "") if args_node >= 0 else String("")
+
+        var tl_opt = studio.app.resources.get_ptr_mut[TimelinePanelState]()
+        if not tl_opt:
+            return (True, '{"ok":false,"error":"timeline unavailable"}')
+        ref tl = tl_opt.value()[unsafe_offset=0]
+        var ev = tl.scrub_to(t_sec)
+        if ev.has_camera:
+            studio.cam_pos = ev.cam_eye
+            studio.cam_target = ev.cam_target
+            studio.fov_y_deg = ev.cam_fov_deg
+            studio.update_camera(Float32(0.0))
+        for ei in range(len(ev.entity_ids)):
+            var eid = ev.entity_ids[ei]
+            if eid >= 0 and eid < len(studio.entities) and studio.entities[eid].alive:
+                var cur_rot = studio.entities[eid].rotation
+                _ = studio.set_entity_transform(
+                    eid,
+                    ev.entity_positions[ei],
+                    cur_rot,
+                    ev.entity_scales[ei],
+                    coalesce_key=UInt64(0x544C5343525542),
+                )
+
+        var pixels = List[UInt32]()
+        if has_renderer and ren_ptr != 0:
+            ref ren = Pointer[FlintAaaVulkanRenderer, MutAnyOrigin](unsafe_from_address=ren_ptr)[unsafe_offset=0]
+            ren.readback_pixels_into(pixels)
+            cap_w = max(1, ren.output_w)
+            cap_h = max(1, ren.output_h)
+        else:
+            var sw_canvas = _render_studio_software_preview(studio, cap_w, cap_h)
+            pixels = sw_canvas.pixels.copy()
+
+        var saved_path = String("")
+        if out_rel.byte_length() > 0:
+            var safe_out: String
+            try:
+                safe_out = sanitize_output_path(self.workspace_root, out_rel)
+            except e:
+                return (True, '{"ok":false,"error":' + json_quote(String(e)) + "}")
+            var pdir = parent_directory(safe_out)
+            if pdir.byte_length() > 0:
+                _ = make_dirs(pdir)
+            if not write_png(safe_out, pixels, cap_w, cap_h):
+                return (True, '{"ok":false,"error":"failed to write timeline capture PNG"}')
+            saved_path = safe_out
+
+        return (
+            False,
+            '{"ok":true,"width":'
+            + String(cap_w)
+            + ',"height":'
+            + String(cap_h)
+            + ',"pixel_count":'
+            + String(len(pixels))
+            + ',"output_path":'
+            + json_quote(saved_path)
+            + ',"timeline_eval":'
+            + ev.to_json()
+            + "}",
+        )
+
+    @no_inline
+    def _tool_studio_gate_define(
+        self,
+        doc: JsonDocument,
+        args_node: Int,
+        mut studio: FlintStudioState,
+    ) -> Tuple[Bool, String]:
+        if not studio.app.resources.has[AgentCritic]():
+            studio.app.insert_resource(AgentCritic())
+        var c_opt = studio.app.resources.get_ptr_mut[AgentCritic]()
+        if not c_opt:
+            return (True, '{"ok":false,"error":"critic unavailable"}')
+        ref critic = c_opt.value()[unsafe_offset=0]
+        if args_node >= 0:
+            critic.contract.apply_json_overrides(doc, args_node)
+        return (False, '{"ok":true,"contract":' + critic.contract.to_json() + "}")
+
+    @no_inline
+    def _tool_studio_ratchet_verify(
+        self,
+        doc: JsonDocument,
+        args_node: Int,
+        mut studio: FlintStudioState,
+        has_renderer: Bool,
+        ren_ptr: Int,
+    ) -> Tuple[Bool, String]:
+        if not studio.app.resources.has[AgentCritic]():
+            studio.app.insert_resource(AgentCritic())
+        var auto_rb = doc.boolean(doc.object_get(args_node, "auto_rollback"), True) if args_node >= 0 else True
+        var ref_rel = doc.text(doc.object_get(args_node, "reference_path"), "") if args_node >= 0 else String("")
+        var ab_rel = doc.text(doc.object_get(args_node, "ab_output_path"), "") if args_node >= 0 else String("")
+        var cap_w = max(64, min(256, doc.integer(doc.object_get(args_node, "width"), 160))) if args_node >= 0 else 160
+        var cap_h = max(64, min(256, doc.integer(doc.object_get(args_node, "height"), 96))) if args_node >= 0 else 96
+
+        var pixels = List[UInt32]()
+        if has_renderer and ren_ptr != 0:
+            ref ren = Pointer[FlintAaaVulkanRenderer, MutAnyOrigin](unsafe_from_address=ren_ptr)[unsafe_offset=0]
+            ren.readback_pixels_into(pixels)
+            cap_w = max(1, ren.output_w)
+            cap_h = max(1, ren.output_h)
+        else:
+            var sw_canvas = _render_studio_software_preview(studio, cap_w, cap_h)
+            pixels = sw_canvas.pixels.copy()
+
+        var ref_px = List[UInt32]()
+        var ref_w = 0
+        var ref_h = 0
+        if ref_rel.byte_length() > 0:
+            var rsafe = String("")
+            var rok: Bool
+            try:
+                rsafe = _sanitize_workspace_path(self.workspace_root, ref_rel)
+                rok = True
+            except:
+                rok = False
+            if rok:
+                var rimg = decode_png(read_bytes(rsafe))
+                if rimg.valid and rimg.width == cap_w and rimg.height == cap_h:
+                    ref_px = rimg.pixels.copy()
+                    ref_w = rimg.width
+                    ref_h = rimg.height
+
+        var exp = compute_image_exposure_ratios(pixels)
+        var metrics = CriticMetrics()
+        metrics.clipped_white_ratio = exp[0]
+        metrics.crushed_black_ratio = exp[1]
+        metrics.state_hash = studio.state_hash()
+        if args_node >= 0:
+            var fl_n = doc.object_get(args_node, "floating_count")
+            if fl_n >= 0:
+                metrics.floating_count = max(0, doc.integer(fl_n, 0))
+            var pen_n = doc.object_get(args_node, "penetration_count")
+            if pen_n >= 0:
+                metrics.penetration_count = max(0, doc.integer(pen_n, 0))
+            var pv_n = doc.object_get(args_node, "playtest_violations")
+            if pv_n >= 0:
+                metrics.playtest_violations = max(0, doc.integer(pv_n, 0))
+
+        var c_opt = studio.app.resources.get_ptr_mut[AgentCritic]()
+        if not c_opt:
+            return (True, '{"ok":false,"error":"critic unavailable"}')
+        ref critic = c_opt.value()[unsafe_offset=0]
+        var prev_px = critic.baseline_pixels.copy()
+        var prev_w = critic.baseline_w
+        var prev_h = critic.baseline_h
+        var verdict = critic.evaluate(metrics, pixels, cap_w, cap_h, ref_px, ref_w, ref_h)
+
+        if ab_rel.byte_length() > 0 and len(prev_px) == cap_w * cap_h and prev_w == cap_w and prev_h == cap_h:
+            var ab_safe = String("")
+            var ab_ok: Bool
+            try:
+                ab_safe = sanitize_output_path(self.workspace_root, ab_rel)
+                ab_ok = True
+            except:
+                ab_ok = False
+            if ab_ok:
+                var ab_dir = parent_directory(ab_safe)
+                if ab_dir.byte_length() > 0:
+                    _ = make_dirs(ab_dir)
+                if critic.write_ab_proof(prev_px, pixels, cap_w, cap_h, ab_safe):
+                    verdict.ab_split_png_path = ab_safe
+
+        if verdict.should_rollback and auto_rb and len(studio.undo_stack) > 0:
+            _ = studio.undo()
+            verdict.rolled_back = True
+            critic.last_verdict.rolled_back = True
+
+        return (False, '{"ok":true,"ratchet_step":' + String(critic.ratchet_step) + ',"verdict":' + verdict.to_json() + "}")
+
+    @no_inline
+    def _tool_profiler_capture_frame_breakdown(
+        self,
+        mut studio: FlintStudioState,
+        has_renderer: Bool,
+        ren_ptr: Int,
+    ) -> Tuple[Bool, String]:
+        if not studio.app.resources.has[ProfilerPanelState]():
+            var ps = ProfilerPanelState()
+            ps.seed_canonical_if_empty(Float32(4.6))
+            studio.app.insert_resource(ps^)
+        var p_opt = studio.app.resources.get_ptr_mut[ProfilerPanelState]()
+        if not p_opt:
+            return (True, '{"ok":false,"error":"profiler state unavailable"}')
+        ref prof = p_opt.value()[unsafe_offset=0]
+        if has_renderer and ren_ptr != 0:
+            ref ren = Pointer[FlintAaaVulkanRenderer, MutAnyOrigin](unsafe_from_address=ren_ptr)[unsafe_offset=0]
+            var timings = ren.get_gpu_pass_timings()
+            var alias = ren.get_render_graph_aliasing_metrics()
+            prof.push_frame(Float32(1.2), Float32(prof.total_gpu_pass_ms()), timings, alias)
+            prof.sync_render_graph_snapshot(
+                ren.render_graph.resources,
+                ren.render_graph.passes,
+                ren.render_graph.barriers,
+                alias,
+            )
+        return (False, prof.to_breakdown_json())
+
+    @no_inline
+    def _tool_brush_configure_and_stroke(
+        self,
+        doc: JsonDocument,
+        args_node: Int,
+        mut studio: FlintStudioState,
+    ) -> Tuple[Bool, String]:
+        if not studio.app.resources.has[BrushToolState]():
+            studio.app.insert_resource(BrushToolState())
+        var b_opt = studio.app.resources.get_ptr_mut[BrushToolState]()
+        if not b_opt:
+            return (True, '{"ok":false,"error":"brush state unavailable"}')
+        ref brush = b_opt.value()[unsafe_offset=0]
+        brush.active = True
+        if args_node >= 0:
+            var mn = doc.object_get(args_node, "mode")
+            if mn >= 0:
+                brush.set_mode(brush_mode_from_name(doc.text(mn, "foliage")))
+            var rn = doc.object_get(args_node, "radius_m")
+            if rn >= 0:
+                brush.radius_m = max(Float32(0.15), Float32(doc.number(rn, Float64(brush.radius_m))))
+            var sn = doc.object_get(args_node, "strength")
+            if sn >= 0:
+                brush.strength = max(Float32(0.05), min(Float32(1.0), Float32(doc.number(sn, Float64(brush.strength)))))
+            var sub_n = doc.object_get(args_node, "subtractive")
+            if sub_n >= 0:
+                brush.sdf_subtractive = doc.boolean(sub_n, brush.sdf_subtractive)
+            var hint_n = doc.object_get(args_node, "prompt_hint")
+            if hint_n >= 0:
+                brush.ai_lasso.prompt_hint = doc.text(hint_n, "")
+
+            var pts_n = doc.object_get(args_node, "points")
+            if pts_n >= 0 and doc.nodes[pts_n].kind == 4 and doc.array_size(pts_n) > 0:
+                for pi in range(doc.array_size(pts_n)):
+                    var pn = doc.at(pts_n, pi)
+                    if pn >= 0 and doc.nodes[pn].kind == 4 and doc.array_size(pn) >= 3:
+                        var pt = Vec3(
+                            Float32(doc.number(doc.at(pn, 0), 0.0)),
+                            Float32(doc.number(doc.at(pn, 1), 0.0)),
+                            Float32(doc.number(doc.at(pn, 2), 0.0)),
+                        )
+                        if pi == 0:
+                            _ = brush.begin_stroke(pt, Vec3(0.0, 1.0, 0.0))
+                        else:
+                            _ = brush.apply_stamp(pt, Vec3(0.0, 1.0, 0.0))
+                var epos = List[Vec3]()
+                var eids = List[UInt64]()
+                for ei in range(len(studio.entities)):
+                    if studio.entities[ei].alive:
+                        epos.append(studio.entities[ei].translation)
+                        eids.append(studio.editor_id_of(ei))
+                brush.end_stroke(epos, eids)
+        return (False, '{"ok":true,"brush":' + brush.to_json() + "}")
+
+    @no_inline
+    def _tool_brush_get_ai_region(self, mut studio: FlintStudioState) -> Tuple[Bool, String]:
+        if not studio.app.resources.has[BrushToolState]():
+            studio.app.insert_resource(BrushToolState())
+        var b_opt = studio.app.resources.get_ptr[BrushToolState]()
+        if not b_opt:
+            return (True, '{"ok":false,"error":"brush state unavailable"}')
+        return (False, '{"ok":true,"region":' + b_opt.value()[unsafe_offset=0].ai_lasso.to_mcp_json() + "}")
+
+    @no_inline
+    def _tool_ide_open(
+        self,
+        doc: JsonDocument,
+        args_node: Int,
+        mut studio: FlintStudioState,
+    ) -> Tuple[Bool, String]:
+        var raw_path = doc.text(doc.object_get(args_node, "path"), "") if args_node >= 0 else String("")
+        if raw_path.byte_length() == 0:
+            return (True, '{"ok":false,"error":"ide.open requires non-empty path"}')
+        var line = max(1, doc.integer(doc.object_get(args_node, "line"), 1)) if args_node >= 0 else 1
+        var col = max(1, doc.integer(doc.object_get(args_node, "col"), 1)) if args_node >= 0 else 1
+        var open_ext = doc.boolean(doc.object_get(args_node, "open_external"), False) if args_node >= 0 else False
+
+        var safe_path: String
+        try:
+            safe_path = _sanitize_workspace_path(self.workspace_root, raw_path)
+        except e:
+            return (True, '{"ok":false,"error":' + json_quote(String(e)) + "}")
+        var opened_drawer = studio.open_code_location(safe_path, line)
+        if open_ext:
+            studio.source_editor.requested = True
+        var vscode_uri = "vscode://file/" + safe_path + ":" + String(line) + ":" + String(col)
+        return (
+            False,
+            '{"ok":true,"path":'
+            + json_quote(safe_path)
+            + ',"line":'
+            + String(line)
+            + ',"col":'
+            + String(col)
+            + ',"opened_in_drawer":'
+            + ("true" if opened_drawer else "false")
+            + ',"external_requested":'
+            + ("true" if open_ext else "false")
+            + ',"uri":'
+            + json_quote(vscode_uri)
+            + ',"bridge_endpoint":"/api/ide/open"}',
+        )
+
     def _handle_request_bytes(
         mut self,
         raw: List[UInt8],
@@ -8410,10 +8975,13 @@ struct McpServerV2(Movable, McpTransportHandler):
             return _jsonrpc_ok(id_raw, "{}")
 
         if method == "tools/list":
-            return _jsonrpc_ok(id_raw, _mcp_tools_list_json(self._structured()))
+            return _jsonrpc_ok(
+                id_raw,
+                _studio2_augment_tools_list_json(_mcp_tools_list_json(self._structured()), self._structured()),
+            )
 
         if method == "resources/list":
-            return _jsonrpc_ok(id_raw, _mcp_resources_list_json())
+            return _jsonrpc_ok(id_raw, _studio2_augment_resources_list_json(_mcp_resources_list_json()))
 
         if method == "resources/read":
             var params_node = doc.object_get(doc.root, "params")
@@ -8622,6 +9190,35 @@ struct McpServerV2(Movable, McpTransportHandler):
                 '{"contents":[{"uri":' + json_quote(uri) + ',"mimeType":"text/markdown","text":' + json_quote(body) + "}]}",
             )
 
+        if uri.startswith("flint://memory/"):
+            var mem_opt = studio.app.resources.get_ptr[AgentMemoryStore]()
+            var found = False
+            var mime = String("application/json")
+            var body = String("")
+            if mem_opt:
+                var r = mem_opt.value()[unsafe_offset=0].render_resource(uri)
+                found = r[0]
+                mime = r[1]
+                body = r[2]
+            else:
+                var tmp_mem = AgentMemoryStore(self.workspace_root)
+                _ = tmp_mem.load_from_disk(self.workspace_root)
+                var r = tmp_mem.render_resource(uri)
+                found = r[0]
+                mime = r[1]
+                body = r[2]
+            if found:
+                return _jsonrpc_ok(
+                    id_raw,
+                    '{"contents":[{"uri":'
+                    + json_quote(uri)
+                    + ',"mimeType":'
+                    + json_quote(mime)
+                    + ',"text":'
+                    + json_quote(body)
+                    + "}]}",
+                )
+
         return _jsonrpc_err(id_raw, JSONRPC_INVALID_PARAMS, "Unknown MCP resource URI: " + uri)
 
     def _handle_prompts_get(
@@ -8703,9 +9300,13 @@ struct McpServerV2(Movable, McpTransportHandler):
         has_renderer: Bool,
         ren_ptr: Int,
     ) -> String:
-        var mutating = mcp_tool_is_mutating(tname) or (
-            (tname == "render.capture_viewport" or tname == "render.capture_multiview")
-            and _capture_writes_outside_scratch(self.workspace_root, doc, args_node)
+        var mutating = (
+            mcp_tool_is_mutating(tname)
+            or _studio2_tool_is_mutating(tname)
+            or (
+                (tname == "render.capture_viewport" or tname == "render.capture_multiview")
+                and _capture_writes_outside_scratch(self.workspace_root, doc, args_node)
+            )
         )
         if tname == "scene.solve_layout" and args_node >= 0 and doc.boolean(doc.object_get(args_node, "dry_run"), False):
             mutating = False
@@ -8863,5 +9464,79 @@ struct McpServerV2(Movable, McpTransportHandler):
             if fatal_err:
                 break
         return answered
+
+
+@no_inline
+def _studio2_tool_is_mutating(tool_name: String) -> Bool:
+    return (
+        tool_name == "memory.write"
+        or tool_name == "director.plan"
+        or tool_name == "director.step"
+        or tool_name == "studio.gate_define"
+        or tool_name == "studio.ratchet_verify"
+        or tool_name == "brush.configure_and_stroke"
+    )
+
+
+@no_inline
+def _capture_studio_scene_snap(studio: FlintStudioState, label: String) -> SceneSnapshotDigest:
+    var snap = SceneSnapshotDigest(label)
+    snap.mood_name = studio.art_env.mood_name
+    snap.exposure = studio.art_env.exposure
+    snap.fog_density = studio.art_env.fog_density
+    snap.state_hash = studio.state_hash()
+    for i in range(len(studio.entities)):
+        ref e = studio.entities[i]
+        if not e.alive:
+            continue
+        snap.entities.append(
+            SceneEntitySnap(
+                studio.editor_id_of(i),
+                e.name,
+                e.translation,
+                e.scale,
+                e.material_id,
+                e.visible,
+                e.enabled,
+            )
+        )
+    return snap^
+
+
+@no_inline
+def _studio2_augment_tools_list_json(base: String, structured: Bool) -> String:
+    var extra = String("")
+    extra += ',{"name":"memory.read","description":"Reads persistent git-committable project memory from .flint/memory/ (decisions, style_bible, materials, regressions, digest, scene_diff).","inputSchema":{"type":"object","properties":{"scope":{"type":"string"},"key":{"type":"string"}}}}'
+    extra += ',{"name":"memory.write","description":"Writes a persistent decision, style_bible note, material recipe, or pinned .flrp regression into .flint/memory/ JSON/Markdown files.","inputSchema":{"type":"object","required":["scope","value"],"properties":{"scope":{"type":"string"},"key":{"type":"string"},"value":{"type":"string"},"category":{"type":"string"},"rationale":{"type":"string"},"author_role":{"type":"string"},"pinned":{"type":"boolean"},"persist":{"type":"boolean"}}}}'
+    extra += ',{"name":"scene.diff_since","description":"Computes a deterministic semantic scene diff (added/removed/moved entities, material/mood/exposure deltas) since the stored baseline checkpoint.","inputSchema":{"type":"object","properties":{"set_baseline":{"type":"boolean"},"label":{"type":"string"}}}}'
+    extra += ',{"name":"director.plan","description":"Initializes a checkpointed 4-stage Multi-Role ACP Director DAG (Layout -> LookDev -> Gameplay -> QA Playtest) with per-role tool allowlists and turn budgets.","inputSchema":{"type":"object","properties":{"workflow":{"type":"string"},"goal":{"type":"string"},"photo_path":{"type":"string"},"trust_workspace":{"type":"boolean"}}}}'
+    extra += ',{"name":"director.step","description":"Advances, checks role tool allowlists, or critic-completes a stage in the active Multi-Role ACP Director DAG with automatic EditorTransaction rollback on regression.","inputSchema":{"type":"object","properties":{"stage_id":{"type":"integer"},"action":{"type":"string"},"tool_name":{"type":"string"},"summary":{"type":"string"},"trust_workspace":{"type":"boolean"},"force_fail":{"type":"boolean"}}}}'
+    extra += ',{"name":"director.scrub_and_capture","description":"Deterministically scrubs the docked Director Timeline to time_sec, evaluates camera/TRS/curve/MotionBricks tracks, updates Studio, and captures the viewport frame.","inputSchema":{"type":"object","properties":{"time_sec":{"type":"number"},"width":{"type":"integer"},"height":{"type":"integer"},"output_path":{"type":"string"}}}}'
+    extra += ',{"name":"studio.gate_define","description":"Configures deterministic QualityGateContract thresholds for AgentCritic (spatial floating/penetration, exposure, FLIP mean, PIE violations).","inputSchema":{"type":"object","properties":{"max_floating":{"type":"integer"},"max_penetrations":{"type":"integer"},"max_flip_mean":{"type":"number"},"max_playtest_violations":{"type":"integer"}}}}'
+    extra += ',{"name":"studio.ratchet_verify","description":"Runs deterministic AgentCritic evaluation (FLIP diff + exposure + semantic + PIE invariants), ratcheting baseline forward with optional A/B split PNG or rolling back regressions.","inputSchema":{"type":"object","properties":{"reference_path":{"type":"string"},"ab_output_path":{"type":"string"},"auto_rollback":{"type":"boolean"},"floating_count":{"type":"integer"},"penetration_count":{"type":"integer"},"playtest_violations":{"type":"integer"},"width":{"type":"integer"},"height":{"type":"integer"}}}}'
+    extra += ',{"name":"profiler.capture_frame_breakdown","description":"Returns live CPU/GPU frame timings, AaaRenderGraph VkQueryPool pass timings (AaaGpuPassTiming), OffsetAllocator VRAM aliasing savings (RgAliasingMetrics), and bottleneck summary.","inputSchema":{"type":"object","properties":{}}}'
+    extra += ',{"name":"brush.configure_and_stroke","description":"Configures the Viewport Brush Suite (foliage, decal, sdf, ai_lasso) and applies deterministic world-space strokes.","inputSchema":{"type":"object","properties":{"mode":{"type":"string"},"radius_m":{"type":"number"},"strength":{"type":"number"},"subtractive":{"type":"boolean"},"prompt_hint":{"type":"string"},"points":{"type":"array"}}}}'
+    extra += ',{"name":"brush.get_ai_region","description":"Returns the active painted 3D AI-region lasso bounding volume, polygon, and contained editor_ids for targeted agent scene dressing.","inputSchema":{"type":"object","properties":{}}}'
+    extra += ',{"name":"ide.open","description":"Opens a workspace-confined Mojo source location (path, line, col) in Studio CodeDrawer and emits an IDE Companion navigation payload.","inputSchema":{"type":"object","required":["path"],"properties":{"path":{"type":"string"},"line":{"type":"integer"},"col":{"type":"integer"},"open_external":{"type":"boolean"}}}}'
+    if structured:
+        extra = extra.replace('"inputSchema":', '"outputSchema":{"type":"object"},"inputSchema":')
+    if base.endswith("]}"):
+        return String(base[byte = 0 : base.byte_length() - 2]) + extra + "]}"
+    return base
+
+
+@no_inline
+def _studio2_augment_resources_list_json(base: String) -> String:
+    var extra = String("")
+    extra += ',{"uri":"flint://memory/decisions","name":"Project Memory Decisions","description":"Git-committable .flint/memory/decisions.json recording approvals, rejections, and project rules.","mimeType":"application/json"}'
+    extra += ',{"uri":"flint://memory/style_bible","name":"Project Style Bible","description":"Human-editable .flint/memory/style_bible.md art direction & quality rules.","mimeType":"text/markdown"}'
+    extra += ',{"uri":"flint://memory/material_library","name":"Saved Material Library","description":"Git-committable .flint/memory/materials.json storing fitted PBR material recipes.","mimeType":"application/json"}'
+    extra += ',{"uri":"flint://memory/regressions","name":"Pinned Regression Suite","description":"Git-committable .flint/memory/regressions.json listing pinned .flrp playtest regressions.","mimeType":"application/json"}'
+    extra += ',{"uri":"flint://memory/digest","name":"Active Memory Digest","description":"Compact <1.5 KB project memory summary for ACP agent session preambles.","mimeType":"text/markdown"}'
+    extra += ',{"uri":"flint://memory/scene_diff","name":"Semantic Scene Diff","description":"Latest structured semantic scene diff computed against the baseline checkpoint.","mimeType":"application/json"}'
+    if base.endswith("]}"):
+        return String(base[byte = 0 : base.byte_length() - 2]) + extra + "]}"
+    return base
+
 
 

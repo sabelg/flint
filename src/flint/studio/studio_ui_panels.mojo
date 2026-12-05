@@ -217,6 +217,11 @@ from flint.studio.studio_scene_io import (
     _studio_pod_write_u8,
     scene_display_name,
 )
+from flint.render.aaa_render_graph import AaaGpuPassTiming, RgAliasingMetrics
+from flint.studio.agent_critic import AgentCritic
+from flint.studio.brush_tool import BrushToolState, draw_brush_viewport_overlay
+from flint.studio.profiler_panel import PROF_ACT_SEND_TO_AGENT, ProfilerPanelState, draw_profiler_panel
+from flint.studio.timeline_panel import TimelinePanelState, draw_timeline_panel
 from flint.studio.studio_workspace import (
     PANEL_AGENTS,
     PANEL_ASSET_BROWSER,
@@ -225,7 +230,9 @@ from flint.studio.studio_workspace import (
     PANEL_INPUT_MAP,
     PANEL_INSPECTOR,
     PANEL_MOCAP,
+    PANEL_PROFILER,
     PANEL_SCENE_VIEWPORT,
+    PANEL_TIMELINE,
     WorkspacePresetManager,
 )
 from flint.studio.viewport_hud import (
@@ -245,8 +252,10 @@ from flint.studio.viewport_hud import (
     HDR_ACT_WORKSPACE_PICKER,
     STUDIO_HEADER_BAR_H,
     STUDIO_STATUS_BAR_H,
+    VHUD_ACT_BRUSH_MODE,
     VHUD_ACT_CAM_MODE,
     VHUD_ACT_NONE,
+    VHUD_ACT_OPEN_PROFILER,
     VHUD_ACT_PIE_EJECT,
     VHUD_ACT_PIE_PAUSE,
     VHUD_ACT_PIE_PLAY,
@@ -261,6 +270,7 @@ from flint.studio.viewport_hud import (
     VHUD_ACT_TOGGLE_PERF,
     VHUD_ACT_TOGGLE_SNAP,
     VHUD_ACT_TOGGLE_SPACE,
+    VHUD_ACT_TOOL_BRUSH,
     VHUD_ACT_TOOL_MOVE,
     VHUD_ACT_TOOL_ROTATE,
     VHUD_ACT_TOOL_SCALE,
@@ -268,6 +278,7 @@ from flint.studio.viewport_hud import (
     VHUD_PIE_PAUSED,
     VHUD_PIE_PLAYING,
     VHUD_PIE_STOPPED,
+    VHUD_TOOL_BRUSH,
     VHUD_TOOL_MOVE,
     VHUD_TOOL_ROTATE,
     VHUD_TOOL_SCALE,
@@ -1261,6 +1272,86 @@ def emit_studio_ui_draw_list(
             studio.studio_theme,
         )
 
+    # Ensure Studio 2.0 live ECS resources (`ProfilerPanelState`, `TimelinePanelState`, `BrushToolState`)
+    if not studio.app.resources.has[ProfilerPanelState]():
+        var ps = ProfilerPanelState()
+        ps.seed_canonical_if_empty(Float32(gpu_ms) if gpu_ms > 0.1 else Float32(4.6))
+        studio.app.insert_resource(ps^)
+    if not studio.app.resources.has[TimelinePanelState]():
+        var ts = TimelinePanelState()
+        ts.seed_default_sequence_if_empty()
+        studio.app.insert_resource(ts^)
+    if not studio.app.resources.has[BrushToolState]():
+        studio.app.insert_resource(BrushToolState())
+
+    # Feed live frame timing into docked ProfilerPanelState
+    var prof_opt = studio.app.resources.get_ptr_mut[ProfilerPanelState]()
+    if prof_opt:
+        ref prof = prof_opt.value()[unsafe_offset=0]
+        var empty_passes = List[AaaGpuPassTiming]()
+        var empty_alias = RgAliasingMetrics(0, 0, 0, Float32(0.0), 0, 0)
+        prof.push_frame(Float32(dt * Float32(1000.0)), Float32(gpu_ms), empty_passes, empty_alias)
+
+    var brush_active = False
+    var brush_mode_cur = 0
+    var brush_opt = studio.app.resources.get_ptr_mut[BrushToolState]()
+    if brush_opt:
+        ref bstate = brush_opt.value()[unsafe_offset=0]
+        brush_active = bstate.active
+        brush_mode_cur = bstate.mode
+        if bstate.active and vp.w > Float32(40.0) and vp.h > Float32(40.0):
+            if vp.contains(studio.ui_ctx.mouse_x, studio.ui_ctx.mouse_y) and (not overlay_blocked):
+                var bray = vxf.ray_logical(
+                    studio.ui_ctx.mouse_x,
+                    studio.ui_ctx.mouse_y,
+                    studio.cam_pos,
+                    studio.cam_fwd,
+                    studio.cam_right,
+                    studio.cam_up,
+                    studio.fov_y_deg,
+                )
+                var bhit = studio.raycast_scene(bray.origin, bray.dir, Float32(250.0))
+                if bhit.hit:
+                    bstate.hover_valid = True
+                    bstate.hover_pos = bhit.point
+                    bstate.hover_normal = bhit.normal
+                elif abs(bray.dir.y) > Float32(1.0e-4):
+                    var t_g = (studio.ground_plane_y - bray.origin.y) / bray.dir.y
+                    if t_g > Float32(0.0) and t_g < Float32(250.0):
+                        bstate.hover_valid = True
+                        bstate.hover_pos = bray.origin + bray.dir * t_g
+                        bstate.hover_normal = Vec3(0.0, 1.0, 0.0)
+                if bstate.hover_valid and studio.ui_ctx.mouse_pressed_l:
+                    _ = bstate.begin_stroke(bstate.hover_pos, bstate.hover_normal)
+                elif bstate.hover_valid and bstate.stroking and studio.ui_ctx.mouse_down_l:
+                    _ = bstate.apply_stamp(bstate.hover_pos, bstate.hover_normal)
+                elif bstate.stroking and (not studio.ui_ctx.mouse_down_l):
+                    var epos = List[Vec3]()
+                    var eids = List[UInt64]()
+                    for ei in range(len(studio.entities)):
+                        if studio.entities[ei].alive:
+                            epos.append(studio.entities[ei].translation)
+                            eids.append(studio.editor_id_of(ei))
+                    bstate.end_stroke(epos, eids)
+            draw_brush_viewport_overlay(
+                studio.ui_ctx.draw_list,
+                font_slot,
+                studio.ui_ctx.font,
+                studio.studio_theme,
+                vp,
+                bstate,
+                studio.cam_pos,
+                studio.cam_fwd,
+                studio.cam_right,
+                studio.cam_up,
+                studio.fov_y_deg,
+            )
+
+    var qg_status = -1
+    var critic_opt = studio.app.resources.get_ptr[AgentCritic]()
+    if critic_opt and critic_opt.value()[unsafe_offset=0].total_evaluations > 0:
+        qg_status = critic_opt.value()[unsafe_offset=0].last_verdict.worst_status()
+
     # Floating 4-Cluster Translucent Viewport HUD + 3D OrientationGizmo + GPU Sparkline
     if studio.anim_mode == UI_ANIM_INSTANT and studio.viewport_hud.ring_count == 0:
         var base_ms = Float32(gpu_ms) if gpu_ms > 0.1 else Float32(4.2)
@@ -1272,12 +1363,16 @@ def emit_studio_ui_draw_list(
         else (VHUD_PIE_PAUSED if studio.pie.mode == PIE_PAUSED else VHUD_PIE_STOPPED)
     )
     var vhud_tool = (
-        VHUD_TOOL_ROTATE
-        if studio.gizmo_mode == GIZMO_MODE_ROTATE
+        VHUD_TOOL_BRUSH
+        if brush_active
         else (
-            VHUD_TOOL_SCALE
-            if studio.gizmo_mode == GIZMO_MODE_SCALE
-            else (VHUD_TOOL_SELECT if studio.gizmo_mode == GIZMO_MODE_SELECT else VHUD_TOOL_MOVE)
+            VHUD_TOOL_ROTATE
+            if studio.gizmo_mode == GIZMO_MODE_ROTATE
+            else (
+                VHUD_TOOL_SCALE
+                if studio.gizmo_mode == GIZMO_MODE_SCALE
+                else (VHUD_TOOL_SELECT if studio.gizmo_mode == GIZMO_MODE_SELECT else VHUD_TOOL_MOVE)
+            )
         )
     )
     var vhud_act = studio.viewport_hud.draw(
@@ -1309,15 +1404,34 @@ def emit_studio_ui_draw_list(
         studio.ui_ctx.mouse_pressed_l and (not overlay_blocked),
         play_workspace=(studio.workspace_mgr.active_preset == WORKSPACE_PLAY),
         pie_tweaks_open=(studio.pie.mode != PIE_STOPPED and studio.pie_tweaks.visible),
+        brush_mode=brush_mode_cur,
+        quality_gate_status=qg_status,
     )
     if vhud_act.kind == VHUD_ACT_TOOL_SELECT:
+        if brush_opt:
+            brush_opt.value()[unsafe_offset=0].active = False
         _ = studio.execute_palette_command(PAL_CMD_TOOL_SELECT)
     elif vhud_act.kind == VHUD_ACT_TOOL_MOVE:
+        if brush_opt:
+            brush_opt.value()[unsafe_offset=0].active = False
         studio.gizmo_mode = GIZMO_MODE_TRANSLATE
     elif vhud_act.kind == VHUD_ACT_TOOL_ROTATE:
+        if brush_opt:
+            brush_opt.value()[unsafe_offset=0].active = False
         studio.gizmo_mode = GIZMO_MODE_ROTATE
     elif vhud_act.kind == VHUD_ACT_TOOL_SCALE:
+        if brush_opt:
+            brush_opt.value()[unsafe_offset=0].active = False
         studio.gizmo_mode = GIZMO_MODE_SCALE
+    elif vhud_act.kind == VHUD_ACT_TOOL_BRUSH:
+        if brush_opt:
+            brush_opt.value()[unsafe_offset=0].active = not brush_opt.value()[unsafe_offset=0].active
+    elif vhud_act.kind == VHUD_ACT_BRUSH_MODE:
+        if brush_opt:
+            brush_opt.value()[unsafe_offset=0].set_mode(vhud_act.brush_mode)
+    elif vhud_act.kind == VHUD_ACT_OPEN_PROFILER:
+        studio.viewport_hud.perf_expanded = False
+        _ = WorkspacePresetManager.ensure_panel_visible(studio.dock, PANEL_PROFILER)
     elif vhud_act.kind == VHUD_ACT_TOGGLE_SPACE:
         studio.toggle_gizmo_space()
     elif vhud_act.kind == VHUD_ACT_TOGGLE_SNAP:
@@ -2879,6 +2993,69 @@ def emit_studio_ui_draw_list(
             a_fix.role = ROLE_GAMEPLAY_CODER
             a_fix.text = "Fix diagnostic in " + cd_act.path + ":" + String(cd_act.line) + " — " + cd_act.message
             studio.apply_agent_panel_action(a_fix)
+        studio.ui_ctx.end_dock_panel()
+
+    if studio.ui_ctx.begin_dock_panel(studio.dock, PANEL_PROFILER):
+        var prof_info = studio.dock.find_panel(PANEL_PROFILER)
+        var p_ptr = studio.app.resources.get_ptr_mut[ProfilerPanelState]()
+        if p_ptr:
+            var p_act = draw_profiler_panel(
+                studio.ui_ctx,
+                p_ptr.value()[unsafe_offset=0],
+                prof_info[3],
+                studio.studio_theme,
+            )
+            if p_act.kind == PROF_ACT_SEND_TO_AGENT:
+                _ = studio.apply_workspace_preset(WORKSPACE_AGENT_STUDIO, sw, sh)
+                var a_prof = AgentPanelAction(PANEL_ACT_RUN_PROMPT)
+                a_prof.role = ROLE_GAMEPLAY_CODER
+                a_prof.text = "Optimize GPU frame bottleneck: " + p_act.bottleneck_summary
+                studio.apply_agent_panel_action(a_prof)
+        studio.ui_ctx.end_dock_panel()
+
+    if studio.ui_ctx.begin_dock_panel(studio.dock, PANEL_TIMELINE):
+        var tl_info = studio.dock.find_panel(PANEL_TIMELINE)
+        var tl_ptr = studio.app.resources.get_ptr_mut[TimelinePanelState]()
+        if tl_ptr:
+            ref tstate = tl_ptr.value()[unsafe_offset=0]
+            var tl_act = draw_timeline_panel(
+                studio.ui_ctx,
+                tstate,
+                tl_info[3],
+                studio.studio_theme,
+            )
+            if tl_act.scrubbed or (tstate.playing and studio.anim_mode != UI_ANIM_INSTANT):
+                var ev = (
+                    tstate.scrub_to(tl_act.scrub_time_sec)
+                    if tl_act.scrubbed
+                    else tstate.step_playback(dt)
+                )
+                if ev.has_camera:
+                    studio.cam_pos = ev.cam_eye
+                    studio.cam_target = ev.cam_target
+                    studio.fov_y_deg = ev.cam_fov_deg
+                    studio.update_camera(Float32(0.0))
+                for ei in range(len(ev.entity_ids)):
+                    var eid = ev.entity_ids[ei]
+                    if eid >= 0 and eid < len(studio.entities) and studio.entities[eid].alive:
+                        var cur_rot = studio.entities[eid].rotation
+                        _ = studio.set_entity_transform(
+                            eid,
+                            ev.entity_positions[ei],
+                            cur_rot,
+                            ev.entity_scales[ei],
+                            coalesce_key=UInt64(0x544C5343525542),
+                        )
+                if tl_act.scrubbed and tstate.pie_sync and studio.pie.mode == PIE_PAUSED:
+                    _ = studio.pie_step(1, Float32(1.0) / Float32(max(1, tstate.fps)))
+            if tl_act.synthesize_requested:
+                var synth_ok = False
+                for ti in range(len(tstate.tracks)):
+                    if len(tstate.tracks[ti].clips) > 0:
+                        synth_ok = tstate.synthesize_motionbricks_clip(ti, 0)
+                        break
+                if synth_ok:
+                    studio.push_toast("Synthesized MotionBricks neural transition clip", 0, 2.2)
         studio.ui_ctx.end_dock_panel()
 
     if studio.ui_ctx.begin_dock_panel(studio.dock, "CameraRig"):

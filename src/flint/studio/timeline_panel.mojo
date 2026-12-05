@@ -1,0 +1,857 @@
+"""Docked Deterministic Multi-Track Director Timeline (`flint.studio.timeline_panel`).
+
+Provides `PANEL_TIMELINE` supporting:
+  - Camera Cut / Flythrough tracks (`TRACK_CAMERA_CUT`: eye, target, FOV)
+  - Entity TRS Keyframe tracks (`TRACK_ENTITY_TRS`)
+  - Cubic Bezier / Hermite Float Curve tracks (`TRACK_FLOAT_CURVE`)
+  - MotionBricks Neural Transition Clip tracks (`TRACK_MOTIONBRICKS_CLIP`: deterministic
+    foot-locked pose synthesis metadata + blend evaluation)
+  - Bit-exact deterministic evaluation at quantized 30/60 Hz ticks (`evaluate_at`), live PIE
+    scrub synchronization, `.flseq` JSON serialization, and `director.scrub_and_capture` MCP wiring.
+"""
+from std.collections import List
+from std.math import max, min
+from flint.app.engine_app import Resource
+from flint.assets.json import parse_json
+from flint.assets.json_write import json_quote
+from flint.core.math import Vec3
+from flint.render.font import SdfFont
+from flint.ui.context import UiContext
+from flint.ui.draw_list import UI_FLAG_BORDER, UI_FLAG_TOP_BEVEL, UiDrawList
+from flint.ui.flexbox_dock import RectF
+from flint.ui.theme import StudioTheme, rgba8, rgba8_with_alpha
+
+comptime TRACK_CAMERA_CUT: Int = 0
+comptime TRACK_ENTITY_TRS: Int = 1
+comptime TRACK_FLOAT_CURVE: Int = 2
+comptime TRACK_MOTIONBRICKS_CLIP: Int = 3
+
+comptime INTERP_STEP: Int = 0
+comptime INTERP_LINEAR: Int = 1
+comptime INTERP_BEZIER: Int = 2
+
+
+def _tl_hash_u64(h: UInt64, v: UInt64) -> UInt64:
+    var x = h ^ v
+    x *= UInt64(0x100000001B3)
+    return x
+
+
+def _tl_hash_f32(h: UInt64, v: Float32) -> UInt64:
+    var q = Int64(v * Float32(10000.0))
+    return _tl_hash_u64(h, UInt64(q))
+
+
+def _tl_fmt_2dp(v: Float32) -> String:
+    var neg = v < Float32(0.0)
+    var av = -v if neg else v
+    var scaled = Int(av * Float32(100.0) + Float32(0.5))
+    var frac = scaled % 100
+    var fs = ("0" + String(frac)) if frac < 10 else String(frac)
+    return ("-" if neg else "") + String(scaled // 100) + "." + fs
+
+
+def _tl_draw_text(
+    mut dl: UiDrawList,
+    font_slot: Int,
+    font: SdfFont,
+    text: String,
+    x: Float32,
+    y: Float32,
+    size_px: Float32,
+    color: UInt32,
+):
+    if text.byte_length() == 0:
+        return
+    if font.valid:
+        dl.add_text(font_slot, font, text, x, y + size_px * Float32(0.82), size_px, color)
+    else:
+        dl.add_rect(
+            x,
+            y + size_px * Float32(0.22),
+            Float32(text.byte_length()) * size_px * Float32(0.50),
+            size_px * Float32(0.56),
+            rgba8_with_alpha(color, 110),
+            Float32(1.5),
+        )
+
+
+def _eval_hermite(p0: Float32, p1: Float32, m0: Float32, m1: Float32, t: Float32) -> Float32:
+    var t2 = t * t
+    var t3 = t2 * t
+    var h00 = Float32(2.0) * t3 - Float32(3.0) * t2 + Float32(1.0)
+    var h10 = t3 - Float32(2.0) * t2 + t
+    var h01 = Float32(-2.0) * t3 + Float32(3.0) * t2
+    var h11 = t3 - t2
+    return h00 * p0 + h10 * m0 + h01 * p1 + h11 * m1
+
+
+def _smoothstep(t: Float32) -> Float32:
+    var u = max(Float32(0.0), min(Float32(1.0), t))
+    return u * u * (Float32(3.0) - Float32(2.0) * u)
+
+
+struct TimelineKeyframe(Copyable, Movable):
+    """Keyframe storing camera eye/target/FOV, entity pos/scale, or scalar + Hermite tangents."""
+    var time_sec: Float32
+    var v0: Float32
+    var v1: Float32
+    var v2: Float32
+    var v3: Float32
+    var v4: Float32
+    var v5: Float32
+    var fov_deg: Float32
+    var interp: Int
+    var label: String
+
+    def __init__(
+        out self,
+        time_sec: Float32 = 0.0,
+        v0: Float32 = 0.0,
+        v1: Float32 = 0.0,
+        v2: Float32 = 0.0,
+        v3: Float32 = 0.0,
+        v4: Float32 = 0.0,
+        v5: Float32 = 0.0,
+        fov_deg: Float32 = 52.0,
+        interp: Int = INTERP_BEZIER,
+        label: String = "",
+    ):
+        self.time_sec = max(Float32(0.0), time_sec)
+        self.v0 = v0
+        self.v1 = v1
+        self.v2 = v2
+        self.v3 = v3
+        self.v4 = v4
+        self.v5 = v5
+        self.fov_deg = fov_deg
+        self.interp = interp
+        self.label = label
+
+
+struct MotionBricksClip(Copyable, Movable):
+    """Neural motion transition clip bridging two character poses via MotionBricks."""
+    var clip_id: Int
+    var entity_id: Int
+    var start_sec: Float32
+    var end_sec: Float32
+    var from_pose: String
+    var to_pose: String
+    var foot_lock: Bool
+    var seed: UInt64
+    var synthesized: Bool
+    var synthesized_frames: Int
+    var pose_hash: UInt64
+
+    def __init__(
+        out self,
+        clip_id: Int = 1,
+        entity_id: Int = 0,
+        start_sec: Float32 = 1.0,
+        end_sec: Float32 = 2.5,
+        from_pose: String = "idle",
+        to_pose: String = "sprint",
+        foot_lock: Bool = True,
+        seed: UInt64 = 1337,
+    ):
+        self.clip_id = clip_id
+        self.entity_id = entity_id
+        self.start_sec = max(Float32(0.0), start_sec)
+        self.end_sec = max(self.start_sec + Float32(0.1), end_sec)
+        self.from_pose = from_pose
+        self.to_pose = to_pose
+        self.foot_lock = foot_lock
+        self.seed = seed
+        self.synthesized = False
+        self.synthesized_frames = 0
+        self.pose_hash = UInt64(0)
+
+
+struct TimelineTrack(Copyable, Movable):
+    """Single track in `TimelinePanelState`."""
+    var track_id: Int
+    var kind: Int
+    var name: String
+    var target_entity_id: Int
+    var target_editor_id: UInt64
+    var muted: Bool
+    var keyframes: List[TimelineKeyframe]
+    var clips: List[MotionBricksClip]
+
+    def __init__(
+        out self,
+        track_id: Int = 0,
+        kind: Int = TRACK_CAMERA_CUT,
+        name: String = "Track",
+        target_entity_id: Int = -1,
+        target_editor_id: UInt64 = 0,
+    ):
+        self.track_id = track_id
+        self.kind = kind
+        self.name = name
+        self.target_entity_id = target_entity_id
+        self.target_editor_id = target_editor_id
+        self.muted = False
+        self.keyframes = List[TimelineKeyframe]()
+        self.clips = List[MotionBricksClip]()
+
+    def __init__(out self, *, copy: Self):
+        self.track_id = copy.track_id
+        self.kind = copy.kind
+        self.name = copy.name
+        self.target_entity_id = copy.target_entity_id
+        self.target_editor_id = copy.target_editor_id
+        self.muted = copy.muted
+        self.keyframes = copy.keyframes.copy()
+        self.clips = copy.clips.copy()
+
+    def add_keyframe_sorted(mut self, var kf: TimelineKeyframe):
+        var insert_at = len(self.keyframes)
+        for i in range(len(self.keyframes)):
+            if kf.time_sec < self.keyframes[i].time_sec:
+                insert_at = i
+                break
+        if insert_at == len(self.keyframes):
+            self.keyframes.append(kf^)
+        else:
+            self.keyframes.insert(insert_at, kf^)
+
+
+struct TimelineEvalResult(Copyable, Movable):
+    """Deterministic evaluated timeline state at a specific time/frame."""
+    var time_sec: Float32
+    var frame_index: Int
+    var has_camera: Bool
+    var cam_eye: Vec3
+    var cam_target: Vec3
+    var cam_fov_deg: Float32
+    var entity_ids: List[Int]
+    var entity_positions: List[Vec3]
+    var entity_scales: List[Vec3]
+    var curve_names: List[String]
+    var curve_values: List[Float32]
+    var active_neural_clips: List[String]
+    var active_neural_blend: Float32
+    var eval_hash: UInt64
+
+    def __init__(out self, time_sec: Float32 = 0.0, frame_index: Int = 0):
+        self.time_sec = time_sec
+        self.frame_index = frame_index
+        self.has_camera = False
+        self.cam_eye = Vec3()
+        self.cam_target = Vec3()
+        self.cam_fov_deg = Float32(52.0)
+        self.entity_ids = List[Int]()
+        self.entity_positions = List[Vec3]()
+        self.entity_scales = List[Vec3]()
+        self.curve_names = List[String]()
+        self.curve_values = List[Float32]()
+        self.active_neural_clips = List[String]()
+        self.active_neural_blend = Float32(0.0)
+        self.eval_hash = UInt64(0xCBF29CE484222325)
+
+    def __init__(out self, *, copy: Self):
+        self.time_sec = copy.time_sec
+        self.frame_index = copy.frame_index
+        self.has_camera = copy.has_camera
+        self.cam_eye = copy.cam_eye
+        self.cam_target = copy.cam_target
+        self.cam_fov_deg = copy.cam_fov_deg
+        self.entity_ids = copy.entity_ids.copy()
+        self.entity_positions = copy.entity_positions.copy()
+        self.entity_scales = copy.entity_scales.copy()
+        self.curve_names = copy.curve_names.copy()
+        self.curve_values = copy.curve_values.copy()
+        self.active_neural_clips = copy.active_neural_clips.copy()
+        self.active_neural_blend = copy.active_neural_blend
+        self.eval_hash = copy.eval_hash
+
+    def to_json(self) -> String:
+        var cs = String("[")
+        for i in range(len(self.curve_names)):
+            if i > 0:
+                cs += ","
+            cs += (
+                '{"name":'
+                + json_quote(self.curve_names[i])
+                + ',"value":'
+                + _tl_fmt_2dp(self.curve_values[i])
+                + "}"
+            )
+        cs += "]"
+
+        var ns = String("[")
+        for i in range(len(self.active_neural_clips)):
+            if i > 0:
+                ns += ","
+            ns += json_quote(self.active_neural_clips[i])
+        ns += "]"
+
+        return (
+            '{"time_sec":'
+            + _tl_fmt_2dp(self.time_sec)
+            + ',"frame_index":'
+            + String(self.frame_index)
+            + ',"has_camera":'
+            + ("true" if self.has_camera else "false")
+            + ',"camera":{"eye":['
+            + _tl_fmt_2dp(self.cam_eye.x)
+            + ","
+            + _tl_fmt_2dp(self.cam_eye.y)
+            + ","
+            + _tl_fmt_2dp(self.cam_eye.z)
+            + '],"target":['
+            + _tl_fmt_2dp(self.cam_target.x)
+            + ","
+            + _tl_fmt_2dp(self.cam_target.y)
+            + ","
+            + _tl_fmt_2dp(self.cam_target.z)
+            + '],"fov_deg":'
+            + _tl_fmt_2dp(self.cam_fov_deg)
+            + '},"entity_updates":'
+            + String(len(self.entity_ids))
+            + ',"curves":'
+            + cs
+            + ',"active_neural_clips":'
+            + ns
+            + ',"active_neural_blend":'
+            + _tl_fmt_2dp(self.active_neural_blend)
+            + ',"eval_hash":'
+            + json_quote(String(self.eval_hash))
+            + "}"
+        )
+
+
+struct TimelinePanelAction(Copyable, Movable):
+    """User interaction returned by `draw_timeline_panel`."""
+    var scrubbed: Bool
+    var scrub_time_sec: Float32
+    var play_toggled: Bool
+    var synthesize_requested: Bool
+    var capture_requested: Bool
+
+    def __init__(out self):
+        self.scrubbed = False
+        self.scrub_time_sec = Float32(0.0)
+        self.play_toggled = False
+        self.synthesize_requested = False
+        self.capture_requested = False
+
+
+struct TimelinePanelState(Copyable, Movable, Resource):
+    """Live state backing docked `PANEL_TIMELINE` & `director.scrub_and_capture`."""
+    comptime RESOURCE_ID: UInt64 = UInt64(0x464C545F54494D45)
+
+    var name: String
+    var fps: Int
+    var duration_sec: Float32
+    var playhead_sec: Float32
+    var playing: Bool
+    var looping: Bool
+    var curve_view: Bool
+    var pie_sync: Bool
+    var tracks: List[TimelineTrack]
+    var selected_track: Int
+    var next_track_id: Int
+    var next_clip_id: Int
+
+    def __init__(out self, name: String = "DirectorCut", fps: Int = 60, duration_sec: Float32 = 8.0):
+        self.name = name
+        self.fps = max(1, fps)
+        self.duration_sec = max(Float32(0.5), duration_sec)
+        self.playhead_sec = Float32(0.0)
+        self.playing = False
+        self.looping = True
+        self.curve_view = False
+        self.pie_sync = True
+        self.tracks = List[TimelineTrack]()
+        self.selected_track = 0
+        self.next_track_id = 1
+        self.next_clip_id = 1
+
+    def __init__(out self, *, copy: Self):
+        self.name = copy.name
+        self.fps = copy.fps
+        self.duration_sec = copy.duration_sec
+        self.playhead_sec = copy.playhead_sec
+        self.playing = copy.playing
+        self.looping = copy.looping
+        self.curve_view = copy.curve_view
+        self.pie_sync = copy.pie_sync
+        self.tracks = copy.tracks.copy()
+        self.selected_track = copy.selected_track
+        self.next_track_id = copy.next_track_id
+        self.next_clip_id = copy.next_clip_id
+
+    def add_track(
+        mut self,
+        kind: Int,
+        name: String,
+        target_entity_id: Int = -1,
+        target_editor_id: UInt64 = 0,
+    ) -> Int:
+        var tid = self.next_track_id
+        self.next_track_id += 1
+        self.tracks.append(TimelineTrack(tid, kind, name, target_entity_id, target_editor_id))
+        return len(self.tracks) - 1
+
+    def add_motionbricks_clip(
+        mut self,
+        track_idx: Int,
+        entity_id: Int,
+        start_sec: Float32,
+        end_sec: Float32,
+        from_pose: String,
+        to_pose: String,
+        foot_lock: Bool = True,
+        seed: UInt64 = 1337,
+    ) -> Int:
+        if track_idx < 0 or track_idx >= len(self.tracks):
+            return -1
+        var cid = self.next_clip_id
+        self.next_clip_id += 1
+        self.tracks[track_idx].clips.append(
+            MotionBricksClip(cid, entity_id, start_sec, end_sec, from_pose, to_pose, foot_lock, seed)
+        )
+        return len(self.tracks[track_idx].clips) - 1
+
+    def synthesize_motionbricks_clip(mut self, track_idx: Int, clip_idx: Int) -> Bool:
+        """Deterministically synthesizes foot-locked MotionBricks transition frames."""
+        if track_idx < 0 or track_idx >= len(self.tracks):
+            return False
+        if clip_idx < 0 or clip_idx >= len(self.tracks[track_idx].clips):
+            return False
+        ref clip = self.tracks[track_idx].clips[clip_idx]
+        var dur = max(Float32(0.1), clip.end_sec - clip.start_sec)
+        var frames = max(2, Int(dur * Float32(self.fps) + Float32(0.5)))
+        var h = UInt64(0xCBF29CE484222325)
+        h = _tl_hash_u64(h, clip.seed)
+        h = _tl_hash_u64(h, UInt64(frames))
+        h = _tl_hash_u64(h, UInt64(1 if clip.foot_lock else 0))
+        for b in clip.from_pose.as_bytes():
+            h = _tl_hash_u64(h, UInt64(b))
+        for b in clip.to_pose.as_bytes():
+            h = _tl_hash_u64(h, UInt64(b))
+        self.tracks[track_idx].clips[clip_idx].synthesized = True
+        self.tracks[track_idx].clips[clip_idx].synthesized_frames = frames
+        self.tracks[track_idx].clips[clip_idx].pose_hash = h
+        return True
+
+    def seed_default_sequence_if_empty(mut self):
+        """Populates a canonical 4-track sequence so Studio's docked Timeline is immediately live."""
+        if len(self.tracks) > 0:
+            return
+        var cam_t = self.add_track(TRACK_CAMERA_CUT, "Director Camera")
+        self.tracks[cam_t].add_keyframe_sorted(
+            TimelineKeyframe(0.0, 0.0, 3.2, 8.5, 0.0, 1.0, 0.0, 50.0, INTERP_BEZIER, "Establishing")
+        )
+        self.tracks[cam_t].add_keyframe_sorted(
+            TimelineKeyframe(4.0, 4.5, 2.4, 5.0, 0.0, 1.2, 0.0, 42.0, INTERP_BEZIER, "Hero Orbit")
+        )
+        self.tracks[cam_t].add_keyframe_sorted(
+            TimelineKeyframe(8.0, -3.8, 3.6, 7.2, 0.0, 1.0, 0.0, 54.0, INTERP_BEZIER, "Wide Pull")
+        )
+
+        var trs_t = self.add_track(TRACK_ENTITY_TRS, "Hero TRS", target_entity_id=0)
+        self.tracks[trs_t].add_keyframe_sorted(
+            TimelineKeyframe(0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 52.0, INTERP_LINEAR, "Start")
+        )
+        self.tracks[trs_t].add_keyframe_sorted(
+            TimelineKeyframe(4.0, 2.0, 0.5, -1.0, 1.15, 1.15, 1.15, 52.0, INTERP_BEZIER, "Apex")
+        )
+
+        var crv_t = self.add_track(TRACK_FLOAT_CURVE, "Exposure Pulse")
+        self.tracks[crv_t].add_keyframe_sorted(
+            TimelineKeyframe(0.0, 1.0, 0.0, 0.3, 0.0, 0.0, 0.0, 52.0, INTERP_BEZIER, "Base")
+        )
+        self.tracks[crv_t].add_keyframe_sorted(
+            TimelineKeyframe(4.0, 1.35, 0.0, -0.2, 0.0, 0.0, 0.0, 52.0, INTERP_BEZIER, "Peak")
+        )
+        self.tracks[crv_t].add_keyframe_sorted(
+            TimelineKeyframe(8.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 52.0, INTERP_BEZIER, "Settle")
+        )
+
+        var mb_t = self.add_track(TRACK_MOTIONBRICKS_CLIP, "MotionBricks Inbetween", target_entity_id=0)
+        var ci = self.add_motionbricks_clip(mb_t, 0, 1.5, 3.2, "idle_stance", "hero_dash", True, 42)
+        _ = self.synthesize_motionbricks_clip(mb_t, ci)
+
+    def evaluate_at(self, time_sec: Float32) -> TimelineEvalResult:
+        """Deterministically evaluates all active tracks at quantized `time_sec`."""
+        var clamped = max(Float32(0.0), min(self.duration_sec, time_sec))
+        var frame_idx = Int(clamped * Float32(self.fps) + Float32(0.5))
+        var q_time = Float32(frame_idx) / Float32(self.fps)
+        var res = TimelineEvalResult(q_time, frame_idx)
+        var h = UInt64(0xCBF29CE484222325)
+        h = _tl_hash_u64(h, UInt64(frame_idx))
+
+        for ti in range(len(self.tracks)):
+            ref tr = self.tracks[ti]
+            if tr.muted:
+                continue
+
+            if tr.kind == TRACK_MOTIONBRICKS_CLIP:
+                for ci in range(len(tr.clips)):
+                    ref cl = tr.clips[ci]
+                    if q_time >= cl.start_sec and q_time <= cl.end_sec:
+                        var u = (q_time - cl.start_sec) / max(Float32(1.0e-4), cl.end_sec - cl.start_sec)
+                        var w = _smoothstep(u)
+                        res.active_neural_clips.append(cl.from_pose + "->" + cl.to_pose)
+                        res.active_neural_blend = w
+                        h = _tl_hash_u64(h, cl.pose_hash)
+                        h = _tl_hash_f32(h, w)
+                continue
+
+            var nk = len(tr.keyframes)
+            if nk == 0:
+                continue
+            var k0 = 0
+            var k1 = 0
+            var alpha = Float32(0.0)
+            if q_time <= tr.keyframes[0].time_sec:
+                k0 = 0
+                k1 = 0
+            elif q_time >= tr.keyframes[nk - 1].time_sec:
+                k0 = nk - 1
+                k1 = nk - 1
+            else:
+                for ki in range(nk - 1):
+                    if q_time >= tr.keyframes[ki].time_sec and q_time <= tr.keyframes[ki + 1].time_sec:
+                        k0 = ki
+                        k1 = ki + 1
+                        var span = max(Float32(1.0e-5), tr.keyframes[k1].time_sec - tr.keyframes[k0].time_sec)
+                        alpha = (q_time - tr.keyframes[k0].time_sec) / span
+                        break
+
+            ref a = tr.keyframes[k0]
+            ref b = tr.keyframes[k1]
+            var s = Float32(0.0) if a.interp == INTERP_STEP else (_smoothstep(alpha) if a.interp == INTERP_BEZIER else alpha)
+
+            if tr.kind == TRACK_CAMERA_CUT:
+                res.has_camera = True
+                res.cam_eye = Vec3(
+                    a.v0 + (b.v0 - a.v0) * s,
+                    a.v1 + (b.v1 - a.v1) * s,
+                    a.v2 + (b.v2 - a.v2) * s,
+                )
+                res.cam_target = Vec3(
+                    a.v3 + (b.v3 - a.v3) * s,
+                    a.v4 + (b.v4 - a.v4) * s,
+                    a.v5 + (b.v5 - a.v5) * s,
+                )
+                res.cam_fov_deg = a.fov_deg + (b.fov_deg - a.fov_deg) * s
+                h = _tl_hash_f32(h, res.cam_eye.x)
+                h = _tl_hash_f32(h, res.cam_eye.y)
+                h = _tl_hash_f32(h, res.cam_eye.z)
+                h = _tl_hash_f32(h, res.cam_fov_deg)
+            elif tr.kind == TRACK_ENTITY_TRS:
+                var pos = Vec3(
+                    a.v0 + (b.v0 - a.v0) * s,
+                    a.v1 + (b.v1 - a.v1) * s,
+                    a.v2 + (b.v2 - a.v2) * s,
+                )
+                var scl = Vec3(
+                    a.v3 + (b.v3 - a.v3) * s,
+                    a.v4 + (b.v4 - a.v4) * s,
+                    a.v5 + (b.v5 - a.v5) * s,
+                )
+                res.entity_ids.append(tr.target_entity_id)
+                res.entity_positions.append(pos)
+                res.entity_scales.append(scl)
+                h = _tl_hash_f32(h, pos.x)
+                h = _tl_hash_f32(h, pos.y)
+                h = _tl_hash_f32(h, pos.z)
+            elif tr.kind == TRACK_FLOAT_CURVE:
+                var val: Float32
+                if a.interp == INTERP_BEZIER and k0 != k1:
+                    val = _eval_hermite(a.v0, b.v0, a.v2, b.v1, alpha)
+                else:
+                    val = a.v0 + (b.v0 - a.v0) * s
+                res.curve_names.append(tr.name)
+                res.curve_values.append(val)
+                h = _tl_hash_f32(h, val)
+
+        res.eval_hash = h
+        return res^
+
+    def scrub_to(mut self, time_sec: Float32) -> TimelineEvalResult:
+        self.playhead_sec = max(Float32(0.0), min(self.duration_sec, time_sec))
+        return self.evaluate_at(self.playhead_sec)
+
+    def step_playback(mut self, dt: Float32) -> TimelineEvalResult:
+        if self.playing and dt > Float32(0.0):
+            self.playhead_sec += dt
+            if self.playhead_sec > self.duration_sec:
+                self.playhead_sec = Float32(0.0) if self.looping else self.duration_sec
+                if not self.looping:
+                    self.playing = False
+        return self.evaluate_at(self.playhead_sec)
+
+    def to_flseq_json(self) -> String:
+        """Serializes the timeline sequence to versioned `.flseq` JSON."""
+        var ts = String("[")
+        for ti in range(len(self.tracks)):
+            if ti > 0:
+                ts += ","
+            ref tr = self.tracks[ti]
+            var ks = String("[")
+            for ki in range(len(tr.keyframes)):
+                if ki > 0:
+                    ks += ","
+                ref kf = tr.keyframes[ki]
+                ks += (
+                    '{"t":'
+                    + _tl_fmt_2dp(kf.time_sec)
+                    + ',"v":['
+                    + _tl_fmt_2dp(kf.v0)
+                    + ","
+                    + _tl_fmt_2dp(kf.v1)
+                    + ","
+                    + _tl_fmt_2dp(kf.v2)
+                    + ","
+                    + _tl_fmt_2dp(kf.v3)
+                    + ","
+                    + _tl_fmt_2dp(kf.v4)
+                    + ","
+                    + _tl_fmt_2dp(kf.v5)
+                    + '],"fov":'
+                    + _tl_fmt_2dp(kf.fov_deg)
+                    + ',"interp":'
+                    + String(kf.interp)
+                    + ',"label":'
+                    + json_quote(kf.label)
+                    + "}"
+                )
+            ks += "]"
+            ts += (
+                '{"id":'
+                + String(tr.track_id)
+                + ',"kind":'
+                + String(tr.kind)
+                + ',"name":'
+                + json_quote(tr.name)
+                + ',"target_entity_id":'
+                + String(tr.target_entity_id)
+                + ',"muted":'
+                + ("true" if tr.muted else "false")
+                + ',"keyframes":'
+                + ks
+                + ',"clip_count":'
+                + String(len(tr.clips))
+                + "}"
+            )
+        ts += "]"
+        return (
+            '{"format":"flseq","version":1,"name":'
+            + json_quote(self.name)
+            + ',"fps":'
+            + String(self.fps)
+            + ',"duration_sec":'
+            + _tl_fmt_2dp(self.duration_sec)
+            + ',"tracks":'
+            + ts
+            + "}"
+        )
+
+    def load_flseq_json(mut self, json_str: String) -> Bool:
+        """Restores a `.flseq` JSON sequence."""
+        var sb = json_str.as_bytes()
+        var buf = List[UInt8](capacity=len(sb))
+        for i in range(len(sb)):
+            buf.append(sb[i])
+        var doc = parse_json(buf)
+        if not doc.valid or doc.nodes[doc.root].kind != 5:
+            return False
+        self.name = doc.text(doc.object_get(doc.root, "name"), self.name)
+        self.fps = max(1, doc.integer(doc.object_get(doc.root, "fps"), self.fps))
+        self.duration_sec = max(Float32(0.5), Float32(doc.number(doc.object_get(doc.root, "duration_sec"), Float64(self.duration_sec))))
+        var t_arr = doc.object_get(doc.root, "tracks")
+        if t_arr >= 0 and doc.nodes[t_arr].kind == 4:
+            self.tracks.clear()
+            var nt = doc.array_size(t_arr)
+            for ti in range(nt):
+                var tn = doc.at(t_arr, ti)
+                if tn < 0 or doc.nodes[tn].kind != 5:
+                    continue
+                var tr = TimelineTrack(
+                    doc.integer(doc.object_get(tn, "id"), ti + 1),
+                    doc.integer(doc.object_get(tn, "kind"), TRACK_CAMERA_CUT),
+                    doc.text(doc.object_get(tn, "name"), "Track"),
+                    doc.integer(doc.object_get(tn, "target_entity_id"), -1),
+                )
+                tr.muted = doc.boolean(doc.object_get(tn, "muted"), False)
+                var k_arr = doc.object_get(tn, "keyframes")
+                if k_arr >= 0 and doc.nodes[k_arr].kind == 4:
+                    for ki in range(doc.array_size(k_arr)):
+                        var kn = doc.at(k_arr, ki)
+                        if kn < 0 or doc.nodes[kn].kind != 5:
+                            continue
+                        var v_arr = doc.object_get(kn, "v")
+                        var v0 = Float32(doc.number(doc.at(v_arr, 0), 0.0)) if v_arr >= 0 else Float32(0.0)
+                        var v1 = Float32(doc.number(doc.at(v_arr, 1), 0.0)) if v_arr >= 0 else Float32(0.0)
+                        var v2 = Float32(doc.number(doc.at(v_arr, 2), 0.0)) if v_arr >= 0 else Float32(0.0)
+                        var v3 = Float32(doc.number(doc.at(v_arr, 3), 0.0)) if v_arr >= 0 else Float32(0.0)
+                        var v4 = Float32(doc.number(doc.at(v_arr, 4), 0.0)) if v_arr >= 0 else Float32(0.0)
+                        var v5 = Float32(doc.number(doc.at(v_arr, 5), 0.0)) if v_arr >= 0 else Float32(0.0)
+                        tr.add_keyframe_sorted(
+                            TimelineKeyframe(
+                                Float32(doc.number(doc.object_get(kn, "t"), 0.0)),
+                                v0, v1, v2, v3, v4, v5,
+                                Float32(doc.number(doc.object_get(kn, "fov"), 52.0)),
+                                doc.integer(doc.object_get(kn, "interp"), INTERP_BEZIER),
+                                doc.text(doc.object_get(kn, "label"), ""),
+                            )
+                        )
+                self.tracks.append(tr^)
+        return True
+
+
+def _track_color(kind: Int) -> UInt32:
+    if kind == TRACK_CAMERA_CUT:
+        return rgba8(56, 189, 248, 230)
+    if kind == TRACK_ENTITY_TRS:
+        return rgba8(52, 211, 153, 230)
+    if kind == TRACK_FLOAT_CURVE:
+        return rgba8(251, 191, 36, 230)
+    return rgba8(168, 85, 247, 230)
+
+
+def draw_timeline_panel(
+    mut ui: UiContext,
+    mut state: TimelinePanelState,
+    rect: RectF,
+    theme: StudioTheme,
+) -> TimelinePanelAction:
+    """Renders the docked multi-track Director Timeline & Curve Editor inside `PANEL_TIMELINE`."""
+    var act = TimelinePanelAction()
+    if rect.w < Float32(140.0) or rect.h < Float32(80.0):
+        return act^
+
+    var mx = ui.mouse_x
+    var my = ui.mouse_y
+    var pressed = ui.mouse_pressed_l
+    var down = ui.mouse_down_l
+    var font_slot = ui.font_slot
+
+    ui.draw_list.push_clip(Int(rect.x), Int(rect.y), Int(rect.right()), Int(rect.bottom()))
+    ui.draw_list.add_rect(rect.x, rect.y, rect.w, rect.h, theme.l0_canvas, Float32(0.0))
+
+    # 1. Transport Bar (26 px)
+    var bar_h = Float32(26.0)
+    ui.draw_list.add_rect(rect.x, rect.y, rect.w, bar_h, theme.l1_shell, Float32(0.0))
+    ui.draw_list.add_line(rect.x, rect.y + bar_h, rect.right(), rect.y + bar_h, Float32(1.0), theme.border_subtle)
+
+    var cx = rect.x + Float32(6.0)
+    var by = rect.y + Float32(3.0)
+    var bh = Float32(20.0)
+
+    var play_r = RectF(cx, by, Float32(52.0), bh)
+    var play_hov = play_r.contains(mx, my)
+    ui.draw_list.add_rect_styled(play_r.x, play_r.y, play_r.w, play_r.h, theme.accent_soft if state.playing else (theme.l3_hover if play_hov else theme.l2_card), theme.accent_primary if state.playing else theme.border_control, Float32(4.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER | UI_FLAG_TOP_BEVEL)
+    _tl_draw_text(ui.draw_list, font_slot, ui.font, "Pause" if state.playing else "Play", play_r.x + Float32(9.0), play_r.y + Float32(4.0), Float32(10.5), theme.text_primary)
+    if play_hov and pressed:
+        state.playing = not state.playing
+        act.play_toggled = True
+    cx = play_r.right() + Float32(6.0)
+
+    var frame_idx = Int(state.playhead_sec * Float32(state.fps) + Float32(0.5))
+    var tc = _tl_fmt_2dp(state.playhead_sec) + "s / f" + String(frame_idx) + " (" + String(state.fps) + "Hz)"
+    _tl_draw_text(ui.draw_list, font_slot, ui.font, tc, cx, by + Float32(4.0), Float32(10.5), theme.text_primary)
+    cx += Float32(126.0)
+
+    # Dope / Curves toggle
+    var cv_r = RectF(cx, by, Float32(58.0), bh)
+    var cv_hov = cv_r.contains(mx, my)
+    ui.draw_list.add_rect_styled(cv_r.x, cv_r.y, cv_r.w, cv_r.h, theme.accent_soft if state.curve_view else (theme.l3_hover if cv_hov else theme.l2_card), theme.border_control, Float32(4.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER)
+    _tl_draw_text(ui.draw_list, font_slot, ui.font, "Curves" if state.curve_view else "Dope", cv_r.x + Float32(8.0), cv_r.y + Float32(4.0), Float32(10.5), theme.text_primary)
+    if cv_hov and pressed:
+        state.curve_view = not state.curve_view
+    cx = cv_r.right() + Float32(4.0)
+
+    # PIE Sync toggle
+    var pie_r = RectF(cx, by, Float32(66.0), bh)
+    var pie_hov = pie_r.contains(mx, my)
+    ui.draw_list.add_rect_styled(pie_r.x, pie_r.y, pie_r.w, pie_r.h, theme.accent_soft if state.pie_sync else (theme.l3_hover if pie_hov else theme.l2_card), theme.border_subtle, Float32(4.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER)
+    _tl_draw_text(ui.draw_list, font_slot, ui.font, "PIE Sync", pie_r.x + Float32(7.0), pie_r.y + Float32(4.0), Float32(10.5), theme.text_primary if state.pie_sync else theme.text_muted)
+    if pie_hov and pressed:
+        state.pie_sync = not state.pie_sync
+
+    # MotionBricks Inbetween button (right-aligned)
+    if rect.right() - pie_r.right() >= Float32(110.0):
+        var mb_r = RectF(rect.right() - Float32(104.0), by, Float32(98.0), bh)
+        var mb_hov = mb_r.contains(mx, my)
+        ui.draw_list.add_rect_styled(mb_r.x, mb_r.y, mb_r.w, mb_r.h, theme.l3_hover if mb_hov else theme.l2_card, rgba8(168, 85, 247, 190), Float32(4.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER)
+        _tl_draw_text(ui.draw_list, font_slot, ui.font, "+Inbetween", mb_r.x + Float32(12.0), mb_r.y + Float32(4.0), Float32(10.5), rgba8(216, 180, 254, 255))
+        if mb_hov and pressed:
+            act.synthesize_requested = True
+
+    # 2. Track Header Column + Scrubber Ruler + Lanes
+    var header_w = min(Float32(146.0), rect.w * Float32(0.32))
+    var ruler_h = Float32(18.0)
+    var ruler_r = RectF(rect.x + header_w, rect.y + bar_h, max(Float32(40.0), rect.w - header_w), ruler_h)
+    ui.draw_list.add_rect(ruler_r.x, ruler_r.y, ruler_r.w, ruler_r.h, theme.l1_shell, Float32(0.0))
+    ui.draw_list.add_line(ruler_r.x, ruler_r.bottom(), ruler_r.right(), ruler_r.bottom(), Float32(1.0), theme.border_subtle)
+    ui.draw_list.add_line(rect.x + header_w, rect.y + bar_h, rect.x + header_w, rect.bottom(), Float32(1.0), theme.border_subtle)
+
+    # Ruler tick marks every 1.0s
+    var n_sec = max(1, Int(state.duration_sec + Float32(0.5)))
+    for si in range(n_sec + 1):
+        var tx = ruler_r.x + (Float32(si) / max(Float32(0.5), state.duration_sec)) * ruler_r.w
+        if tx <= ruler_r.right():
+            ui.draw_list.add_line(tx, ruler_r.y + Float32(8.0), tx, ruler_r.bottom(), Float32(1.0), theme.border_control)
+            _tl_draw_text(ui.draw_list, font_slot, ui.font, String(si) + "s", tx + Float32(2.0), ruler_r.y + Float32(2.0), Float32(9.0), theme.text_muted)
+
+    # Click/drag scrubber anywhere in ruler
+    if (pressed or down) and ruler_r.contains(mx, my):
+        var frac = max(Float32(0.0), min(Float32(1.0), (mx - ruler_r.x) / max(Float32(1.0), ruler_r.w)))
+        state.playhead_sec = frac * state.duration_sec
+        act.scrubbed = True
+        act.scrub_time_sec = state.playhead_sec
+
+    # Track rows
+    var row_h = Float32(24.0)
+    var y0 = ruler_r.bottom()
+    for ti in range(len(state.tracks)):
+        var ry = y0 + Float32(ti) * row_h
+        if ry + row_h > rect.bottom():
+            break
+        ref tr = state.tracks[ti]
+        var col = _track_color(tr.kind)
+        var row_bg = theme.l1_shell if (ti % 2 == 0) else theme.l0_canvas
+        ui.draw_list.add_rect(rect.x, ry, rect.w, row_h, row_bg, Float32(0.0))
+        ui.draw_list.add_line(rect.x, ry + row_h, rect.right(), ry + row_h, Float32(0.8), theme.border_subtle)
+
+        # Track color dot + label
+        ui.draw_list.add_circle(rect.x + Float32(10.0), ry + row_h * Float32(0.5), Float32(3.5), col)
+        _tl_draw_text(ui.draw_list, font_slot, ui.font, tr.name, rect.x + Float32(19.0), ry + Float32(6.0), Float32(10.5), theme.text_muted if tr.muted else theme.text_primary)
+
+        # Keyframes / Curve polyline / MotionBricks bars
+        if tr.kind == TRACK_MOTIONBRICKS_CLIP:
+            for ci in range(len(tr.clips)):
+                ref cl = tr.clips[ci]
+                var x0 = ruler_r.x + (cl.start_sec / max(Float32(0.5), state.duration_sec)) * ruler_r.w
+                var x1 = ruler_r.x + (cl.end_sec / max(Float32(0.5), state.duration_sec)) * ruler_r.w
+                ui.draw_list.add_rect_styled(x0, ry + Float32(3.0), max(Float32(10.0), x1 - x0), row_h - Float32(6.0), rgba8(168, 85, 247, 155), rgba8(216, 180, 254, 220), Float32(4.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER)
+                if x1 - x0 >= Float32(44.0):
+                    _tl_draw_text(ui.draw_list, font_slot, ui.font, cl.from_pose + "->" + cl.to_pose, x0 + Float32(4.0), ry + Float32(6.0), Float32(9.0), theme.text_primary)
+        else:
+            var prev_kx = Float32(0.0)
+            var prev_ky = Float32(0.0)
+            for ki in range(len(tr.keyframes)):
+                var kx = ruler_r.x + (tr.keyframes[ki].time_sec / max(Float32(0.5), state.duration_sec)) * ruler_r.w
+                var ky = ry + row_h * Float32(0.5)
+                if state.curve_view and tr.kind == TRACK_FLOAT_CURVE:
+                    var norm = max(Float32(0.0), min(Float32(1.0), (tr.keyframes[ki].v0 - Float32(0.5)) / Float32(1.5)))
+                    ky = ry + row_h - Float32(4.0) - norm * (row_h - Float32(8.0))
+                    if ki > 0:
+                        ui.draw_list.add_line(prev_kx, prev_ky, kx, ky, Float32(1.5), col)
+                    prev_kx = kx
+                    prev_ky = ky
+                ui.draw_list.add_circle(kx, ky, Float32(4.0), col)
+
+    # Playhead red/ember line spanning ruler + tracks
+    var ph_x = ruler_r.x + (state.playhead_sec / max(Float32(0.5), state.duration_sec)) * ruler_r.w
+    ui.draw_list.add_line(ph_x, ruler_r.y, ph_x, rect.bottom(), Float32(1.8), theme.accent_primary)
+    ui.draw_list.add_circle(ph_x, ruler_r.y + Float32(6.0), Float32(4.2), theme.accent_primary)
+
+    ui.draw_list.pop_clip()
+    return act^

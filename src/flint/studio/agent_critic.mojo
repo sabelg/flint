@@ -1,0 +1,621 @@
+"""Deterministic Self-Healing Critic & FLIP/Invariant Ratchet (`flint.studio.agent_critic`).
+
+Evaluates every visual, spatial, and gameplay edit deterministically:
+  - Spatial health: floating props, solid penetrations, NavMesh walkability.
+  - Visual quality: exposure clipping, crushed blacks, rule-of-thirds framing, and
+    real perceptual FLIP diff (`flint.render.flip`) against baseline/reference pixels.
+  - Gameplay invariants: 100x PIE playtest violations & deterministic state-hash checks.
+  - Monotonic ratchet: advances baseline + emits A/B split proof (`stage_capture.mojo`)
+    on pass; signals automatic `EditorTransaction` rollback + prioritized remediation
+    (with offending `editor_id`s) on any regression.
+"""
+from std.collections import List
+from std.math import abs, max, min
+from flint.app.engine_app import Resource
+from flint.assets.json import JsonDocument
+from flint.assets.json_write import json_quote
+from flint.render.flip import flip_error_map, flip_heat_image, flip_mean
+from flint.sketch.stage_capture import compose_ab_split_pixels, write_ab_comparison_png
+
+comptime GATE_STATUS_GREEN: Int = 0
+comptime GATE_STATUS_AMBER: Int = 1
+comptime GATE_STATUS_RED: Int = 2
+
+
+def gate_status_label(status: Int) -> String:
+    if status == GATE_STATUS_GREEN:
+        return "green"
+    if status == GATE_STATUS_AMBER:
+        return "amber"
+    return "red"
+
+
+def _critic_fmt_f64(v: Float64) -> String:
+    var neg = v < 0.0
+    var av = -v if neg else v
+    var scaled = Int(av * 10000.0 + 0.5)
+    var whole = scaled // 10000
+    var frac = scaled % 10000
+    var fs = String(frac)
+    if frac < 10:
+        fs = "000" + fs
+    elif frac < 100:
+        fs = "00" + fs
+    elif frac < 1000:
+        fs = "0" + fs
+    return ("-" if neg else "") + String(whole) + "." + fs
+
+
+struct QualityGateContract(Copyable, Movable):
+    """Hard & soft deterministic quality thresholds enforced by `AgentCritic`."""
+    var max_floating: Int
+    var max_penetrations: Int
+    var min_nav_walkable_ratio: Float32
+    var max_clipped_white_ratio: Float32
+    var max_crushed_black_ratio: Float32
+    var max_hero_thirds_offset: Float32
+    var max_flip_mean: Float64
+    var require_flip_non_regression: Bool
+    var flip_regression_tolerance: Float64
+    var max_playtest_violations: Int
+    var require_deterministic_hash: Bool
+    var max_web_parity_flip: Float64
+
+    def __init__(out self):
+        self.max_floating = 0
+        self.max_penetrations = 0
+        self.min_nav_walkable_ratio = Float32(0.85)
+        self.max_clipped_white_ratio = Float32(0.08)
+        self.max_crushed_black_ratio = Float32(0.30)
+        self.max_hero_thirds_offset = Float32(0.32)
+        self.max_flip_mean = Float64(0.15)
+        self.require_flip_non_regression = True
+        self.flip_regression_tolerance = Float64(0.005)
+        self.max_playtest_violations = 0
+        self.require_deterministic_hash = True
+        self.max_web_parity_flip = Float64(0.08)
+
+    def apply_json_overrides(mut self, doc: JsonDocument, node: Int):
+        if node < 0 or doc.nodes[node].kind != 5:
+            return
+        var n_fl = doc.object_get(node, "max_floating")
+        if n_fl >= 0:
+            self.max_floating = max(0, doc.integer(n_fl, self.max_floating))
+        var n_pen = doc.object_get(node, "max_penetrations")
+        if n_pen >= 0:
+            self.max_penetrations = max(0, doc.integer(n_pen, self.max_penetrations))
+        var n_nav = doc.object_get(node, "min_nav_walkable_ratio")
+        if n_nav >= 0:
+            self.min_nav_walkable_ratio = Float32(
+                max(0.0, min(1.0, doc.number(n_nav, Float64(self.min_nav_walkable_ratio))))
+            )
+        var n_cw = doc.object_get(node, "max_clipped_white_ratio")
+        if n_cw >= 0:
+            self.max_clipped_white_ratio = Float32(
+                max(0.0, min(1.0, doc.number(n_cw, Float64(self.max_clipped_white_ratio))))
+            )
+        var n_cb = doc.object_get(node, "max_crushed_black_ratio")
+        if n_cb >= 0:
+            self.max_crushed_black_ratio = Float32(
+                max(0.0, min(1.0, doc.number(n_cb, Float64(self.max_crushed_black_ratio))))
+            )
+        var n_hero = doc.object_get(node, "max_hero_thirds_offset")
+        if n_hero >= 0:
+            self.max_hero_thirds_offset = Float32(
+                max(0.0, min(1.0, doc.number(n_hero, Float64(self.max_hero_thirds_offset))))
+            )
+        var n_flip = doc.object_get(node, "max_flip_mean")
+        if n_flip >= 0:
+            self.max_flip_mean = max(0.0, min(1.0, doc.number(n_flip, self.max_flip_mean)))
+        var n_nr = doc.object_get(node, "require_flip_non_regression")
+        if n_nr >= 0:
+            self.require_flip_non_regression = doc.boolean(n_nr, self.require_flip_non_regression)
+        var n_pv = doc.object_get(node, "max_playtest_violations")
+        if n_pv >= 0:
+            self.max_playtest_violations = max(0, doc.integer(n_pv, self.max_playtest_violations))
+        var n_wp = doc.object_get(node, "max_web_parity_flip")
+        if n_wp >= 0:
+            self.max_web_parity_flip = max(0.0, min(1.0, doc.number(n_wp, self.max_web_parity_flip)))
+
+    def to_json(self) -> String:
+        return (
+            '{"max_floating":'
+            + String(self.max_floating)
+            + ',"max_penetrations":'
+            + String(self.max_penetrations)
+            + ',"min_nav_walkable_ratio":'
+            + _critic_fmt_f64(Float64(self.min_nav_walkable_ratio))
+            + ',"max_clipped_white_ratio":'
+            + _critic_fmt_f64(Float64(self.max_clipped_white_ratio))
+            + ',"max_crushed_black_ratio":'
+            + _critic_fmt_f64(Float64(self.max_crushed_black_ratio))
+            + ',"max_hero_thirds_offset":'
+            + _critic_fmt_f64(Float64(self.max_hero_thirds_offset))
+            + ',"max_flip_mean":'
+            + _critic_fmt_f64(self.max_flip_mean)
+            + ',"require_flip_non_regression":'
+            + ("true" if self.require_flip_non_regression else "false")
+            + ',"max_playtest_violations":'
+            + String(self.max_playtest_violations)
+            + ',"max_web_parity_flip":'
+            + _critic_fmt_f64(self.max_web_parity_flip)
+            + "}"
+        )
+
+
+struct CriticMetrics(Copyable, Movable):
+    """Measured spatial, visual, and gameplay invariants for a single critic pass."""
+    var floating_count: Int
+    var penetration_count: Int
+    var nav_walkable_ratio: Float32
+    var clipped_white_ratio: Float32
+    var crushed_black_ratio: Float32
+    var hero_thirds_offset: Float32
+    var has_flip: Bool
+    var flip_mean: Float64
+    var playtest_violations: Int
+    var state_hash: UInt64
+    var expected_hash: UInt64
+    var has_web_parity: Bool
+    var web_parity_flip: Float64
+    var offending_editor_ids: List[UInt64]
+    var offending_reasons: List[String]
+
+    def __init__(out self):
+        self.floating_count = 0
+        self.penetration_count = 0
+        self.nav_walkable_ratio = Float32(1.0)
+        self.clipped_white_ratio = Float32(0.0)
+        self.crushed_black_ratio = Float32(0.0)
+        self.hero_thirds_offset = Float32(0.1)
+        self.has_flip = False
+        self.flip_mean = Float64(0.0)
+        self.playtest_violations = 0
+        self.state_hash = UInt64(0)
+        self.expected_hash = UInt64(0)
+        self.has_web_parity = False
+        self.web_parity_flip = Float64(0.0)
+        self.offending_editor_ids = List[UInt64]()
+        self.offending_reasons = List[String]()
+
+    def __init__(out self, *, copy: Self):
+        self.floating_count = copy.floating_count
+        self.penetration_count = copy.penetration_count
+        self.nav_walkable_ratio = copy.nav_walkable_ratio
+        self.clipped_white_ratio = copy.clipped_white_ratio
+        self.crushed_black_ratio = copy.crushed_black_ratio
+        self.hero_thirds_offset = copy.hero_thirds_offset
+        self.has_flip = copy.has_flip
+        self.flip_mean = copy.flip_mean
+        self.playtest_violations = copy.playtest_violations
+        self.state_hash = copy.state_hash
+        self.expected_hash = copy.expected_hash
+        self.has_web_parity = copy.has_web_parity
+        self.web_parity_flip = copy.web_parity_flip
+        self.offending_editor_ids = copy.offending_editor_ids.copy()
+        self.offending_reasons = copy.offending_reasons.copy()
+
+    def add_offender(mut self, editor_id: UInt64, reason: String):
+        self.offending_editor_ids.append(editor_id)
+        self.offending_reasons.append(reason)
+
+
+struct CriticVerdict(Copyable, Movable):
+    """Deterministic ratchet result + prioritized remediation payload."""
+    var passed: Bool
+    var ratchet_advanced: Bool
+    var should_rollback: Bool
+    var rolled_back: Bool
+    var spatial_status: Int
+    var visual_status: Int
+    var gameplay_status: Int
+    var web_status: Int
+    var flip_mean: Float64
+    var flip_delta: Float64
+    var health_score: Float64
+    var remediation: List[String]
+    var offending_editor_ids: List[UInt64]
+    var ab_split_png_path: String
+
+    def __init__(out self):
+        self.passed = True
+        self.ratchet_advanced = False
+        self.should_rollback = False
+        self.rolled_back = False
+        self.spatial_status = GATE_STATUS_GREEN
+        self.visual_status = GATE_STATUS_GREEN
+        self.gameplay_status = GATE_STATUS_GREEN
+        self.web_status = GATE_STATUS_GREEN
+        self.flip_mean = Float64(0.0)
+        self.flip_delta = Float64(0.0)
+        self.health_score = Float64(1.0)
+        self.remediation = List[String]()
+        self.offending_editor_ids = List[UInt64]()
+        self.ab_split_png_path = ""
+
+    def __init__(out self, *, copy: Self):
+        self.passed = copy.passed
+        self.ratchet_advanced = copy.ratchet_advanced
+        self.should_rollback = copy.should_rollback
+        self.rolled_back = copy.rolled_back
+        self.spatial_status = copy.spatial_status
+        self.visual_status = copy.visual_status
+        self.gameplay_status = copy.gameplay_status
+        self.web_status = copy.web_status
+        self.flip_mean = copy.flip_mean
+        self.flip_delta = copy.flip_delta
+        self.health_score = copy.health_score
+        self.remediation = copy.remediation.copy()
+        self.offending_editor_ids = copy.offending_editor_ids.copy()
+        self.ab_split_png_path = copy.ab_split_png_path
+
+    def worst_status(self) -> Int:
+        return max(
+            max(self.spatial_status, self.visual_status),
+            max(self.gameplay_status, self.web_status),
+        )
+
+    def to_json(self) -> String:
+        var rem_s = String("[")
+        for i in range(len(self.remediation)):
+            if i > 0:
+                rem_s += ","
+            rem_s += json_quote(self.remediation[i])
+        rem_s += "]"
+
+        var off_s = String("[")
+        for i in range(len(self.offending_editor_ids)):
+            if i > 0:
+                off_s += ","
+            off_s += String(self.offending_editor_ids[i])
+        off_s += "]"
+
+        return (
+            '{"passed":'
+            + ("true" if self.passed else "false")
+            + ',"ratchet_advanced":'
+            + ("true" if self.ratchet_advanced else "false")
+            + ',"should_rollback":'
+            + ("true" if self.should_rollback else "false")
+            + ',"rolled_back":'
+            + ("true" if self.rolled_back else "false")
+            + ',"gates":{"spatial":'
+            + json_quote(gate_status_label(self.spatial_status))
+            + ',"visual":'
+            + json_quote(gate_status_label(self.visual_status))
+            + ',"gameplay":'
+            + json_quote(gate_status_label(self.gameplay_status))
+            + ',"web_parity":'
+            + json_quote(gate_status_label(self.web_status))
+            + '},"flip_mean":'
+            + _critic_fmt_f64(self.flip_mean)
+            + ',"flip_delta":'
+            + _critic_fmt_f64(self.flip_delta)
+            + ',"health_score":'
+            + _critic_fmt_f64(self.health_score)
+            + ',"offending_editor_ids":'
+            + off_s
+            + ',"remediation":'
+            + rem_s
+            + ',"ab_split_png_path":'
+            + json_quote(self.ab_split_png_path)
+            + "}"
+        )
+
+
+def compute_image_exposure_ratios(pixels: List[UInt32]) -> Tuple[Float32, Float32]:
+    """Computes `(clipped_white_ratio, crushed_black_ratio)` for an ARGB8888 image."""
+    var n = len(pixels)
+    if n == 0:
+        return (Float32(0.0), Float32(0.0))
+    var clipped = 0
+    var crushed = 0
+    for i in range(n):
+        var px = pixels[i]
+        var r = Int((px >> 16) & UInt32(0xFF))
+        var g = Int((px >> 8) & UInt32(0xFF))
+        var b = Int(px & UInt32(0xFF))
+        if r >= 250 and g >= 250 and b >= 250:
+            clipped += 1
+        elif r <= 6 and g <= 6 and b <= 6:
+            crushed += 1
+    var inv = Float32(1.0) / Float32(n)
+    return (Float32(clipped) * inv, Float32(crushed) * inv)
+
+
+struct AgentCritic(Copyable, Movable, Resource):
+    """Stateful monotonic quality ratchet and deterministic self-healing critic."""
+    comptime RESOURCE_ID: UInt64 = UInt64(0x464C545F43524954)
+
+    var contract: QualityGateContract
+    var has_baseline: Bool
+    var baseline_flip_mean: Float64
+    var baseline_health_score: Float64
+    var baseline_state_hash: UInt64
+    var baseline_pixels: List[UInt32]
+    var baseline_w: Int
+    var baseline_h: Int
+    var ratchet_step: Int
+    var total_evaluations: Int
+    var total_rollbacks: Int
+    var last_verdict: CriticVerdict
+    var last_flip_heatmap: List[UInt32]
+
+    def __init__(out self):
+        self.contract = QualityGateContract()
+        self.has_baseline = False
+        self.baseline_flip_mean = Float64(0.0)
+        self.baseline_health_score = Float64(0.0)
+        self.baseline_state_hash = UInt64(0)
+        self.baseline_pixels = List[UInt32]()
+        self.baseline_w = 0
+        self.baseline_h = 0
+        self.ratchet_step = 0
+        self.total_evaluations = 0
+        self.total_rollbacks = 0
+        self.last_verdict = CriticVerdict()
+        self.last_flip_heatmap = List[UInt32]()
+
+    def __init__(out self, *, copy: Self):
+        self.contract = copy.contract.copy()
+        self.has_baseline = copy.has_baseline
+        self.baseline_flip_mean = copy.baseline_flip_mean
+        self.baseline_health_score = copy.baseline_health_score
+        self.baseline_state_hash = copy.baseline_state_hash
+        self.baseline_pixels = copy.baseline_pixels.copy()
+        self.baseline_w = copy.baseline_w
+        self.baseline_h = copy.baseline_h
+        self.ratchet_step = copy.ratchet_step
+        self.total_evaluations = copy.total_evaluations
+        self.total_rollbacks = copy.total_rollbacks
+        self.last_verdict = copy.last_verdict.copy()
+        self.last_flip_heatmap = copy.last_flip_heatmap.copy()
+
+    def set_baseline_pixels(mut self, pixels: List[UInt32], w: Int, h: Int, state_hash: UInt64 = 0):
+        self.baseline_pixels = pixels.copy()
+        self.baseline_w = w
+        self.baseline_h = h
+        self.baseline_state_hash = state_hash
+        self.has_baseline = True
+
+    def evaluate(
+        mut self,
+        metrics: CriticMetrics,
+        current_pixels: List[UInt32] = List[UInt32](),
+        w: Int = 0,
+        h: Int = 0,
+        reference_pixels: List[UInt32] = List[UInt32](),
+        ref_w: Int = 0,
+        ref_h: Int = 0,
+    ) -> CriticVerdict:
+        """Evaluates metrics + optional FLIP diff, advancing or rejecting the ratchet."""
+        self.total_evaluations += 1
+        var v = CriticVerdict()
+        v.offending_editor_ids = metrics.offending_editor_ids.copy()
+
+        # 1. Compute real FLIP error map when pixels + reference/baseline are available
+        var flip_val = metrics.flip_mean
+        var has_flip = metrics.has_flip
+        self.last_flip_heatmap.clear()
+        if len(current_pixels) > 0 and w > 0 and h > 0:
+            if len(reference_pixels) == w * h and ref_w == w and ref_h == h:
+                var err_map = flip_error_map(reference_pixels, current_pixels, w, h)
+                flip_val = flip_mean(err_map)
+                self.last_flip_heatmap = flip_heat_image(err_map)
+                has_flip = True
+            elif self.has_baseline and len(self.baseline_pixels) == w * h and self.baseline_w == w and self.baseline_h == h:
+                var err_map = flip_error_map(self.baseline_pixels, current_pixels, w, h)
+                if not has_flip:
+                    flip_val = flip_mean(err_map)
+                    has_flip = True
+                self.last_flip_heatmap = flip_heat_image(err_map)
+
+        v.flip_mean = flip_val if has_flip else Float64(0.0)
+        if self.has_baseline and has_flip:
+            v.flip_delta = v.flip_mean - self.baseline_flip_mean
+
+        # 2. Spatial hard gates
+        if metrics.floating_count > self.contract.max_floating:
+            v.spatial_status = GATE_STATUS_RED
+            v.passed = False
+            v.remediation.append(
+                "Spatial: "
+                + String(metrics.floating_count)
+                + " floating entities exceed limit "
+                + String(self.contract.max_floating)
+                + " -> run scene.solve_layout(drop_to_surface)"
+            )
+        if metrics.penetration_count > self.contract.max_penetrations:
+            v.spatial_status = GATE_STATUS_RED
+            v.passed = False
+            v.remediation.append(
+                "Spatial: "
+                + String(metrics.penetration_count)
+                + " solid penetrations exceed limit "
+                + String(self.contract.max_penetrations)
+                + " -> resolve with scene.solve_layout(no_overlap)"
+            )
+        if metrics.nav_walkable_ratio < self.contract.min_nav_walkable_ratio:
+            if v.spatial_status < GATE_STATUS_AMBER:
+                v.spatial_status = GATE_STATUS_AMBER
+            if metrics.nav_walkable_ratio < self.contract.min_nav_walkable_ratio * Float32(0.75):
+                v.spatial_status = GATE_STATUS_RED
+                v.passed = False
+            v.remediation.append(
+                "Navigation: walkable ratio "
+                + _critic_fmt_f64(Float64(metrics.nav_walkable_ratio))
+                + " below target "
+                + _critic_fmt_f64(Float64(self.contract.min_nav_walkable_ratio))
+            )
+
+        # 3. Visual hard & soft gates
+        if metrics.clipped_white_ratio > self.contract.max_clipped_white_ratio:
+            v.visual_status = GATE_STATUS_RED
+            v.passed = False
+            v.remediation.append(
+                "Visual: clipped white ratio "
+                + _critic_fmt_f64(Float64(metrics.clipped_white_ratio))
+                + " > "
+                + _critic_fmt_f64(Float64(self.contract.max_clipped_white_ratio))
+                + " -> reduce exposure or key light intensity"
+            )
+        if metrics.crushed_black_ratio > self.contract.max_crushed_black_ratio:
+            v.visual_status = GATE_STATUS_RED
+            v.passed = False
+            v.remediation.append(
+                "Visual: crushed black ratio "
+                + _critic_fmt_f64(Float64(metrics.crushed_black_ratio))
+                + " > "
+                + _critic_fmt_f64(Float64(self.contract.max_crushed_black_ratio))
+                + " -> raise ambient fill or shadow lift"
+            )
+        if metrics.hero_thirds_offset > self.contract.max_hero_thirds_offset:
+            if v.visual_status < GATE_STATUS_AMBER:
+                v.visual_status = GATE_STATUS_AMBER
+            v.remediation.append(
+                "Framing: hero thirds offset "
+                + _critic_fmt_f64(Float64(metrics.hero_thirds_offset))
+                + " > "
+                + _critic_fmt_f64(Float64(self.contract.max_hero_thirds_offset))
+            )
+        if has_flip:
+            if flip_val > self.contract.max_flip_mean:
+                v.visual_status = GATE_STATUS_RED
+                v.passed = False
+                v.remediation.append(
+                    "Visual FLIP: mean error "
+                    + _critic_fmt_f64(flip_val)
+                    + " exceeds max_flip_mean "
+                    + _critic_fmt_f64(self.contract.max_flip_mean)
+                )
+            elif (
+                self.has_baseline
+                and self.contract.require_flip_non_regression
+                and self.baseline_flip_mean > 0.0
+                and flip_val > self.baseline_flip_mean + self.contract.flip_regression_tolerance
+            ):
+                v.visual_status = GATE_STATUS_RED
+                v.passed = False
+                v.remediation.append(
+                    "Visual FLIP regression: "
+                    + _critic_fmt_f64(flip_val)
+                    + " regressed past baseline "
+                    + _critic_fmt_f64(self.baseline_flip_mean)
+                )
+
+        # 4. Gameplay PIE invariants
+        if metrics.playtest_violations > self.contract.max_playtest_violations:
+            v.gameplay_status = GATE_STATUS_RED
+            v.passed = False
+            v.remediation.append(
+                "Gameplay PIE: "
+                + String(metrics.playtest_violations)
+                + " playtest invariant violations -> inspect .flrp repro"
+            )
+        if (
+            self.contract.require_deterministic_hash
+            and metrics.expected_hash != UInt64(0)
+            and metrics.state_hash != UInt64(0)
+            and metrics.state_hash != metrics.expected_hash
+        ):
+            v.gameplay_status = GATE_STATUS_RED
+            v.passed = False
+            v.remediation.append(
+                "Determinism: state hash mismatch ("
+                + String(metrics.state_hash)
+                + " != expected "
+                + String(metrics.expected_hash)
+                + ")"
+            )
+
+        # 5. Web parity gate
+        if metrics.has_web_parity and metrics.web_parity_flip > self.contract.max_web_parity_flip:
+            v.web_status = GATE_STATUS_RED
+            v.passed = False
+            v.remediation.append(
+                "Web parity: native-vs-web FLIP "
+                + _critic_fmt_f64(metrics.web_parity_flip)
+                + " > "
+                + _critic_fmt_f64(self.contract.max_web_parity_flip)
+            )
+
+        # Attach specific entity remediation hints
+        for oi in range(min(len(metrics.offending_editor_ids), len(metrics.offending_reasons))):
+            v.remediation.append(
+                "Entity ["
+                + String(metrics.offending_editor_ids[oi])
+                + "]: "
+                + metrics.offending_reasons[oi]
+            )
+
+        # Composite health score in [0, 1]
+        var pen = (
+            Float64(metrics.floating_count) * 0.15
+            + Float64(metrics.penetration_count) * 0.20
+            + Float64(metrics.playtest_violations) * 0.25
+            + Float64(metrics.clipped_white_ratio) * 0.5
+            + (flip_val if has_flip else 0.0)
+        )
+        v.health_score = max(0.0, min(1.0, 1.0 - pen))
+
+        # 6. Ratchet decision: advance baseline on pass, request rollback on regression
+        if v.passed:
+            v.ratchet_advanced = True
+            v.should_rollback = False
+            self.ratchet_step += 1
+            self.has_baseline = True
+            if has_flip:
+                self.baseline_flip_mean = flip_val
+            self.baseline_health_score = v.health_score
+            if metrics.state_hash != UInt64(0):
+                self.baseline_state_hash = metrics.state_hash
+            if len(current_pixels) > 0 and w > 0 and h > 0:
+                self.baseline_pixels = current_pixels.copy()
+                self.baseline_w = w
+                self.baseline_h = h
+        else:
+            v.ratchet_advanced = False
+            v.should_rollback = True
+            self.total_rollbacks += 1
+
+        self.last_verdict = v.copy()
+        return v^
+
+    def write_ab_proof(
+        mut self,
+        before_pixels: List[UInt32],
+        after_pixels: List[UInt32],
+        w: Int,
+        h: Int,
+        out_path: String,
+        split_ratio: Float32 = 0.5,
+    ) -> Bool:
+        """Writes a crisp before/after A/B split comparison PNG using `stage_capture.mojo`."""
+        if w <= 0 or h <= 0 or len(before_pixels) < w * h or len(after_pixels) < w * h:
+            return False
+        var ok = write_ab_comparison_png(
+            out_path, before_pixels, after_pixels, w, h, split_ratio=split_ratio
+        )
+        if ok:
+            self.last_verdict.ab_split_png_path = out_path
+        return ok
+
+    def compose_ab_preview(
+        self,
+        before_pixels: List[UInt32],
+        after_pixels: List[UInt32],
+        w: Int,
+        h: Int,
+        split_ratio: Float32 = 0.5,
+    ) -> List[UInt32]:
+        """Returns composed A/B split ARGB8888 pixels for inline MCP responses."""
+        return compose_ab_split_pixels(before_pixels, after_pixels, w, h, split_ratio=split_ratio)
+
+    def gate_pill_summary(self) -> Tuple[Int, Int, Int, Int]:
+        """Returns `(spatial, visual, gameplay, web)` status codes for `ViewportHud`."""
+        return (
+            self.last_verdict.spatial_status,
+            self.last_verdict.visual_status,
+            self.last_verdict.gameplay_status,
+            self.last_verdict.web_status,
+        )

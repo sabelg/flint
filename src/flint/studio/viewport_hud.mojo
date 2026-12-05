@@ -104,6 +104,9 @@ comptime VHUD_ACT_TOGGLE_PERF: Int = 16
 comptime VHUD_ACT_SNAP_VIEW: Int = 17
 comptime VHUD_ACT_TOGGLE_ORTHO: Int = 18
 comptime VHUD_ACT_PIE_TWEAKS: Int = 19
+comptime VHUD_ACT_TOOL_BRUSH: Int = 20
+comptime VHUD_ACT_OPEN_PROFILER: Int = 21
+comptime VHUD_ACT_BRUSH_MODE: Int = 22
 
 comptime VHUD_PIE_STOPPED: Int = 0
 comptime VHUD_PIE_PLAYING: Int = 1
@@ -113,6 +116,7 @@ comptime VHUD_TOOL_SELECT: Int = -1
 comptime VHUD_TOOL_MOVE: Int = 0
 comptime VHUD_TOOL_ROTATE: Int = 1
 comptime VHUD_TOOL_SCALE: Int = 2
+comptime VHUD_TOOL_BRUSH: Int = 3
 
 comptime GPU_SPARKLINE_SAMPLES: Int = 60
 
@@ -235,6 +239,26 @@ def _draw_hud_text_cy(
                 rgba8_scale_alpha(color, Float32(0.42)),
                 Float32(2.0),
             )
+
+
+def _draw_brush_icon(
+    mut dl: UiDrawList,
+    x: Float32,
+    y: Float32,
+    s: Float32,
+    color: UInt32,
+    stroke: Float32 = 1.4,
+):
+    """Vector brush nib glyph for `VHUD_TOOL_BRUSH`."""
+    dl.add_line(
+        x + s * Float32(0.22),
+        y + s * Float32(0.76),
+        x + s * Float32(0.78),
+        y + s * Float32(0.20),
+        stroke,
+        color,
+    )
+    dl.add_circle(x + s * Float32(0.24), y + s * Float32(0.76), s * Float32(0.16), color)
 
 
 def _draw_navmesh_icon(
@@ -923,16 +947,23 @@ struct StudioHeaderBar(Copyable, Movable):
 # 2. Floating Translucent Viewport Overlay HUD (4 Clusters + 3D OrientationGizmo)
 # ============================================================================
 
-@fieldwise_init
 struct ViewportHudAction(Copyable, ImplicitlyCopyable, Movable):
     var kind: Int
     var snap_dir: Vec3
     var snap_axis_index: Int  # 0=+X, 1=-X, 2=+Y, 3=-Y, 4=+Z, 5=-Z
+    var brush_mode: Int
 
     def __init__(out self):
         self.kind = VHUD_ACT_NONE
         self.snap_dir = Vec3()
         self.snap_axis_index = -1
+        self.brush_mode = 0
+
+    def __init__(out self, kind: Int, snap_dir: Vec3, snap_axis_index: Int, brush_mode: Int = 0):
+        self.kind = kind
+        self.snap_dir = snap_dir
+        self.snap_axis_index = snap_axis_index
+        self.brush_mode = brush_mode
 
 
 struct _AxisProj(Copyable, ImplicitlyCopyable, Movable):
@@ -1114,6 +1145,8 @@ struct ViewportHud(Copyable, Movable):
         mouse_pressed: Bool,
         play_workspace: Bool = False,
         pie_tweaks_open: Bool = False,
+        brush_mode: Int = 0,
+        quality_gate_status: Int = -1,
     ) -> ViewportHudAction:
         """Emits the floating viewport HUD clusters + PIE viewport border and returns any action."""
         var action = ViewportHudAction()
@@ -1167,22 +1200,28 @@ struct ViewportHud(Copyable, Movable):
         var row_gap = Float32(5.0) if compact_tier < 2 else Float32(3.0)
         var max_top_bottom = vp.y + inset
 
-        # ---- 1. Top-Left Cluster: Transform (Q/W/E/R) + Space + Snap (hidden in live non-ejected PIE) ----
+        # ---- 1. Top-Left Cluster: Transform (Q/W/E/R/B) + Space + Snap (hidden in live non-ejected PIE) ----
         var tl_r = RectF(vp.x + inset, vp.y + inset, Float32(0.0), Float32(0.0))
         if not hide_edit_chrome:
-            var sp_w = Float32(46.0) if compact_tier == 0 else (Float32(20.0) if compact_tier == 1 else Float32(48.0))
+            var sp_w = Float32(41.0) if compact_tier == 0 else (Float32(19.0) if compact_tier == 1 else Float32(43.0))
             var sn_txt = _fmt_f32_2dp(grid_snap_m) + "m"
-            var sn_w = Float32(55.0) if compact_tier == 0 else (Float32(20.0) if compact_tier == 1 else Float32(56.0))
+            var sn_w = Float32(49.0) if compact_tier == 0 else (Float32(19.0) if compact_tier == 1 else Float32(50.0))
             var t_gap = Float32(1.5)
-            var tl_w = Float32(4.0) + Float32(4.0) * btn_sz + Float32(3.0) * t_gap + Float32(8.0) + sp_w + Float32(3.0) + sn_w + Float32(4.0)
+            var tl_w = Float32(4.0) + Float32(5.0) * btn_sz + Float32(4.0) * t_gap + Float32(7.0) + sp_w + Float32(3.0) + sn_w + Float32(4.0)
             tl_r = RectF(vp.x + inset, vp.y + inset, tl_w, pill_h)
             self.hit_rects.append(tl_r)
             max_top_bottom = max(max_top_bottom, tl_r.bottom())
 
             _draw_hud_glass_pill(dl, theme, tl_r, theme.radius_md, Float32(1.0), theme.border_strong)
 
-            # Sliding active highlight behind Q/W/E/R
-            var tool_slot = 0 if gizmo_mode == VHUD_TOOL_SELECT else (1 if gizmo_mode == VHUD_TOOL_MOVE else (2 if gizmo_mode == VHUD_TOOL_ROTATE else 3))
+            # Sliding active highlight behind Q/W/E/R/B
+            var tool_slot = (
+                0 if gizmo_mode == VHUD_TOOL_SELECT
+                else (
+                    1 if gizmo_mode == VHUD_TOOL_MOVE
+                    else (2 if gizmo_mode == VHUD_TOOL_ROTATE else (4 if gizmo_mode == VHUD_TOOL_BRUSH else 3))
+                )
+            )
             var btn_y = tl_r.y + btn_pad_y
             var base_x = tl_r.x + Float32(4.0)
             var tool_tgt_x = base_x + Float32(tool_slot) * (btn_sz + t_gap)
@@ -1220,8 +1259,24 @@ struct ViewportHud(Copyable, Movable):
                 ):
                     action.kind = tool_acts[ti]
 
+            # 5th tool slot: `VHUD_TOOL_BRUSH` (B)
+            var brush_r = RectF(base_x + Float32(4.0) * (btn_sz + t_gap), btn_y, btn_sz, btn_sz)
+            var brush_hov = brush_r.contains(mouse_x, mouse_y)
+            var brush_act = tool_slot == 4
+            if brush_hov and not brush_act:
+                dl.add_rect(brush_r.x, brush_r.y, brush_r.w, brush_r.h, rgba8_with_alpha(theme.l3_hover, 180), theme.radius_xs)
+            _draw_brush_icon(
+                dl,
+                brush_r.center_x() - Float32(6.0),
+                brush_r.center_y() - Float32(6.0),
+                Float32(12.0),
+                theme.accent_primary if brush_act else (theme.text_primary if brush_hov else theme.text_secondary),
+            )
+            if brush_hov and mouse_pressed:
+                action.kind = VHUD_ACT_TOOL_BRUSH
+
             # Hairline divider + World/Local raised toggle chip
-            var div1_x = base_x + Float32(4.0) * btn_sz + Float32(3.0) * t_gap + Float32(3.5)
+            var div1_x = base_x + Float32(5.0) * btn_sz + Float32(4.0) * t_gap + Float32(3.0)
             dl.add_line(div1_x, tl_r.y + Float32(6.0), div1_x, tl_r.bottom() - Float32(6.0), Float32(1.0), theme.border_subtle)
 
             var sp_r = RectF(div1_x + Float32(4.5), btn_y, sp_w, btn_sz)
@@ -1544,15 +1599,26 @@ struct ViewportHud(Copyable, Movable):
                 self.perf_expanded = not self.perf_expanded
                 action.kind = VHUD_ACT_TOGGLE_PERF
 
-            # Optional expanded perf breakdown tooltip
+            # Optional expanded perf breakdown tooltip + `[Open Profiler]` action
             if self.perf_expanded:
-                var pop_r = RectF(tr_r.right() - Float32(168.0), tr_r.bottom() + Float32(6.0), Float32(168.0), Float32(52.0))
+                var pop_r = RectF(tr_r.right() - Float32(168.0), tr_r.bottom() + Float32(6.0), Float32(168.0), Float32(74.0))
                 self.hit_rects.append(pop_r)
                 max_top_bottom = max(max_top_bottom, pop_r.bottom())
                 _draw_hud_glass_pill(dl, theme, pop_r, theme.radius_sm, Float32(1.0), theme.border_strong)
                 var fps = Float32(1000.0) / max(Float32(0.1), cur_ms) if cur_ms > Float32(0.01) else Float32(0.0)
-                _draw_hud_text_cy(dl, font_slot, font, "GPU Frame: " + _fmt_f32_2dp(cur_ms) + " ms", pop_r.x + Float32(10.0), pop_r.y + Float32(16.0), Float32(11.0), theme.text_primary)
-                _draw_hud_text_cy(dl, font_slot, font, "Est. FPS: " + _fmt_f32_1dp(fps) + " (" + String(n_pts) + "f)", pop_r.x + Float32(10.0), pop_r.y + Float32(36.0), Float32(10.5), theme.text_secondary)
+                _draw_hud_text_cy(dl, font_slot, font, "GPU Frame: " + _fmt_f32_2dp(cur_ms) + " ms", pop_r.x + Float32(10.0), pop_r.y + Float32(14.0), Float32(11.0), theme.text_primary)
+                _draw_hud_text_cy(dl, font_slot, font, "Est. FPS: " + _fmt_f32_1dp(fps) + " (" + String(n_pts) + "f)", pop_r.x + Float32(10.0), pop_r.y + Float32(32.0), Float32(10.5), theme.text_secondary)
+                var prof_btn = RectF(pop_r.x + Float32(8.0), pop_r.y + Float32(46.0), pop_r.w - Float32(16.0), Float32(20.0))
+                var prof_hov = prof_btn.contains(mouse_x, mouse_y)
+                dl.add_rect_styled(
+                    prof_btn.x, prof_btn.y, prof_btn.w, prof_btn.h,
+                    theme.l3_hover if prof_hov else theme.accent_soft,
+                    rgba8_with_alpha(theme.accent_primary, 180),
+                    theme.radius_xs, Float32(1.0), Float32(1.0), UI_FLAG_BORDER,
+                )
+                _draw_hud_text_cy(dl, font_slot, font, "Open Profiler Panel", prof_btn.x + Float32(22.0), prof_btn.center_y(), Float32(10.0), theme.accent_primary)
+                if prof_hov and mouse_pressed:
+                    action.kind = VHUD_ACT_OPEN_PROFILER
 
         self.reserved_top_px = max(Float32(48.0), max_top_bottom - vp.y + Float32(8.0))
 
@@ -1778,6 +1844,45 @@ struct ViewportHud(Copyable, Movable):
                         Float32(10.0),
                         rgba8_scale_alpha(theme.accent_primary if is_delta else theme.text_secondary, br_alpha),
                     )
+
+        # ---- 5. Optional Brush Mode Sub-Pill (`VHUD_TOOL_BRUSH`) & Quality Gate Pill ----
+        if (not hide_edit_chrome) and gizmo_mode == VHUD_TOOL_BRUSH and tl_r.w > Float32(0.0):
+            var bm_w = Float32(218.0)
+            var bm_h = Float32(24.0)
+            var bm_r = RectF(tl_r.x, tl_r.bottom() + row_gap, bm_w, bm_h)
+            if bm_r.right() <= vp.right() - inset and bm_r.bottom() <= vp.bottom() - inset:
+                self.hit_rects.append(bm_r)
+                _draw_hud_glass_pill(dl, theme, bm_r, theme.radius_sm, Float32(1.0), theme.accent_primary)
+                var bm_labels = List[String](capacity=4)
+                bm_labels.append("Foliage")
+                bm_labels.append("Decal")
+                bm_labels.append("SDF")
+                bm_labels.append("AI Lasso")
+                var bx = bm_r.x + Float32(4.0)
+                for bi in range(4):
+                    var bw = Float32(52.0) if bi == 0 else (Float32(46.0) if bi == 1 else (Float32(38.0) if bi == 2 else Float32(62.0)))
+                    var item_r = RectF(bx, bm_r.y + Float32(3.0), bw, bm_h - Float32(6.0))
+                    var is_act = brush_mode == bi
+                    var is_hov = item_r.contains(mouse_x, mouse_y)
+                    if is_act:
+                        dl.add_rect_styled(item_r.x, item_r.y, item_r.w, item_r.h, theme.accent_soft, rgba8_with_alpha(theme.accent_primary, 180), theme.radius_xs, Float32(1.0), Float32(1.0), UI_FLAG_BORDER)
+                    elif is_hov:
+                        dl.add_rect(item_r.x, item_r.y, item_r.w, item_r.h, rgba8_with_alpha(theme.l3_hover, 160), theme.radius_xs)
+                    _draw_hud_text_cy(dl, font_slot, font, bm_labels[bi], item_r.x + Float32(5.0), item_r.center_y(), Float32(9.5), theme.accent_primary if is_act else theme.text_secondary)
+                    if is_hov and mouse_pressed:
+                        action.kind = VHUD_ACT_BRUSH_MODE
+                        action.brush_mode = bi
+                    bx += bw + Float32(3.0)
+
+        if quality_gate_status >= 0 and (not hide_edit_chrome):
+            var qg_col = theme.play_mode if quality_gate_status == 0 else (theme.status_warn if quality_gate_status == 1 else theme.status_danger)
+            var qg_txt = "GATE PASS" if quality_gate_status == 0 else ("GATE WARN" if quality_gate_status == 1 else "GATE FAIL")
+            var qg_r = RectF(vp.x + inset, vp.bottom() - Float32(28.0), Float32(84.0), Float32(20.0))
+            if qg_r.right() < giz_box.x - Float32(8.0):
+                self.hit_rects.append(qg_r)
+                _draw_hud_glass_pill(dl, theme, qg_r, Float32(10.0), Float32(0.95), rgba8_with_alpha(qg_col, 180))
+                dl.add_circle(qg_r.x + Float32(10.0), qg_r.center_y(), Float32(3.2), qg_col)
+                _draw_hud_text_cy(dl, font_slot, font, qg_txt, qg_r.x + Float32(18.0), qg_r.center_y(), Float32(9.5), theme.text_primary)
 
         dl.pop_clip()
         return action

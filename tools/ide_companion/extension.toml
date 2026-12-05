@@ -1,0 +1,22 @@
+id = "flint-engine"
+name = "Flint Engine v5 Companion"
+description = "Mojo LSP configuration, Flint Studio MCP v2 context server, and live hot-reload Vulkan viewport bridge for Zed."
+version = "5.0.0"
+schema_version = 1
+authors = ["Flint Engine Contributors"]
+repository = "https://github.com/flint-engine/flint"
+
+[language_servers.mojo]
+name = "Mojo Language Server (Flint)"
+languages = ["Mojo"]
+
+[context_servers.flint-studio-mcp]
+name = "Flint Studio MCP v2"
+source = "custom"
+command = "bash"
+args = ["tools/flint.sh", "studio", "--mcp-stdio"]
+
+[tasks.flint_live_viewport]
+label = "Flint: Live Vulkan Bridge"
+command = "python3"
+args = ["tools/sketch_live.py", "build/flint-sketch-host", "$ZED_FILE", "--ide-bridge", "--workspace-root", "$ZED_WORKTREE_ROOT"]
