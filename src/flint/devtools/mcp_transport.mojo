@@ -33,6 +33,7 @@ from flint.platform.os import (
 
 comptime MCP_PROTOCOL_VERSION = "2024-11-05"
 comptime MAX_MCP_MESSAGE_BYTES: Int = 4 * 1024 * 1024  # 4 MiB per-client / per-frame cap
+comptime MAX_MCP_INLINE_IMAGE_BYTES: Int = 2 * 1024 * 1024  # 2 MiB raw PNG cap (~2.67 MiB b64, well below 4 MiB)
 comptime MAX_MCP_HEADER_BYTES: Int = 8 * 1024          # 8 KiB max header before \r\n\r\n
 
 comptime JSONRPC_PARSE_ERROR: Int = -32700
@@ -672,9 +673,98 @@ def _jsonrpc_err(id_raw: String, code: Int, message: String) -> String:
     )
 
 
-def _mcp_tool_result(payload_json: String, is_error: Bool = False, structured: Bool = True) -> String:
-    """A `tools/call` result. `structured` (negotiated version >= 2025-06-18) adds `structuredContent`."""
-    var out = '{"content":[{"type":"text","text":' + json_quote(payload_json) + "}]"
+def base64_encode(data: Span[UInt8, _]) -> String:
+    """Pure-Mojo RFC 4648 base64 encoder with `=` padding."""
+    var n = len(data)
+    if n == 0:
+        return String("")
+    comptime B64_TABLE = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    var tbl = B64_TABLE.as_bytes()
+    var out_len = ((n + 2) // 3) * 4
+    var out = List[UInt8](capacity=out_len)
+    var i = 0
+    while i + 3 <= n:
+        var b0 = Int(data[i])
+        var b1 = Int(data[i + 1])
+        var b2 = Int(data[i + 2])
+        var triple = (b0 << 16) | (b1 << 8) | b2
+        out.append(tbl[(triple >> 18) & 0x3F])
+        out.append(tbl[(triple >> 12) & 0x3F])
+        out.append(tbl[(triple >> 6) & 0x3F])
+        out.append(tbl[triple & 0x3F])
+        i += 3
+    var rem = n - i
+    if rem == 1:
+        var b0 = Int(data[i])
+        out.append(tbl[(b0 >> 2) & 0x3F])
+        out.append(tbl[(b0 & 0x03) << 4])
+        out.append(UInt8(61))  # '='
+        out.append(UInt8(61))  # '='
+    elif rem == 2:
+        var b0 = Int(data[i])
+        var b1 = Int(data[i + 1])
+        var pair = (b0 << 8) | b1
+        out.append(tbl[(pair >> 10) & 0x3F])
+        out.append(tbl[(pair >> 4) & 0x3F])
+        out.append(tbl[(pair & 0x0F) << 2])
+        out.append(UInt8(61))  # '='
+    return String(unsafe_from_utf8=out)
+
+
+def base64_encode_list(data: List[UInt8]) -> String:
+    """Pure-Mojo RFC 4648 base64 encoder for `List[UInt8]`."""
+    return base64_encode(Span(data))
+
+
+def _mcp_tool_result(
+    payload_json: String,
+    is_error: Bool = False,
+    structured: Bool = True,
+    inline_image_b64: String = "",
+    inline_mime: String = "image/png",
+) -> String:
+    """A `tools/call` result. `structured` (negotiated version >= 2025-06-18) adds `structuredContent`.
+    When `inline_image_b64` is non-empty and fits safely below `MAX_MCP_MESSAGE_BYTES`, emits a native
+    MCP multimodal `image` content block alongside the text & structured JSON payload."""
+    var quoted = json_quote(payload_json)
+    var out = '{"content":[{"type":"text","text":' + quoted + "}"
+    var base_overhead = out.byte_length() + (payload_json.byte_length() + 24 if structured else 0) + 128
+    var max_budget = MAX_MCP_MESSAGE_BYTES - 65536
+    if inline_image_b64.byte_length() > 0:
+        var mime = inline_mime if inline_mime.byte_length() > 0 else String("image/png")
+        var img_block = ',{"type":"image","data":' + json_quote(inline_image_b64) + ',"mimeType":' + json_quote(mime) + "}"
+        if base_overhead + img_block.byte_length() <= max_budget:
+            out += img_block
+    out += "]"
+    if structured:
+        out += ',"structuredContent":' + payload_json
+    return out + ',"isError":' + ("true" if is_error else "false") + "}"
+
+
+def _mcp_tool_result_with_images(
+    payload_json: String,
+    is_error: Bool,
+    structured: Bool,
+    inline_images_b64: List[String],
+    inline_images_mime: List[String],
+) -> String:
+    """A `tools/call` result attaching zero or more inline MCP `image` blocks, strictly bounded well
+    below `MAX_MCP_MESSAGE_BYTES`."""
+    if len(inline_images_b64) == 0:
+        return _mcp_tool_result(payload_json, is_error=is_error, structured=structured)
+    var quoted = json_quote(payload_json)
+    var out = '{"content":[{"type":"text","text":' + quoted + "}"
+    var tail_bytes = (payload_json.byte_length() + 32 if structured else 0) + 64
+    var max_budget = MAX_MCP_MESSAGE_BYTES - 65536
+    for i in range(len(inline_images_b64)):
+        ref b64 = inline_images_b64[i]
+        if b64.byte_length() == 0:
+            continue
+        var mime = inline_images_mime[i] if i < len(inline_images_mime) and inline_images_mime[i].byte_length() > 0 else String("image/png")
+        var img_block = ',{"type":"image","data":' + json_quote(b64) + ',"mimeType":' + json_quote(mime) + "}"
+        if out.byte_length() + img_block.byte_length() + tail_bytes <= max_budget:
+            out += img_block
+    out += "]"
     if structured:
         out += ',"structuredContent":' + payload_json
     return out + ',"isError":' + ("true" if is_error else "false") + "}"
@@ -1173,51 +1263,80 @@ def extract_next_mcp_frame(mut buf: List[UInt8]) -> Tuple[Bool, Bool, List[UInt8
 def _mcp_tools_list_json(structured: Bool = False) -> String:
     """The static tool catalog; `structured` (>= 2025-06-18) declares an object `outputSchema` per tool,
     matching the `structuredContent` object every tool result then carries."""
-    var out = (
-        '{"tools":['
-        + '{"name":"ecs.query_entities","description":"Queries live Studio/ECS entities with optional name or collider filters (visible_only: entities that are both Visible and Enabled).","inputSchema":{"type":"object","properties":{"name_contains":{"type":"string"},"collider":{"type":"string"},"visible_only":{"type":"boolean"}}}},'
-        + '{"name":"ecs.spawn_entity","description":"Spawns an entity recorded on the reversible Studio Undo/Redo stack.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"position":{"type":"array"},"rotation":{"type":"array"},"scale":{"type":"array"},"collider":{"type":"string"},"mass":{"type":"number"},"base_color":{"type":"array"},"roughness":{"type":"number"},"metallic":{"type":"number"}}}},'
-        + '{"name":"ecs.patch_components","description":"Patches entity TRS, material, visibility, or physics properties via reversible EditorTransaction (target via editor_id or entity_id).","inputSchema":{"type":"object","properties":{"entity_id":{"type":"integer"},"editor_id":{"type":"integer"},"name":{"type":"string"},"position":{"type":"array"},"rotation":{"type":"array"},"scale":{"type":"array"},"base_color":{"type":"array"},"roughness":{"type":"number"},"metallic":{"type":"number"},"mass":{"type":"number"},"visible":{"type":"boolean"},"coalesce_key":{"type":"integer"}}}},'
-        + '{"name":"ecs.despawn_entity","description":"Despawns an entity reversibly (restorable via studio.undo_redo; target via editor_id or entity_id).","inputSchema":{"type":"object","properties":{"entity_id":{"type":"integer"},"editor_id":{"type":"integer"}}}},'
-        + '{"name":"render.capture_viewport","description":"Captures a viewport PNG screenshot inside workspace_root and optionally computes perceptual FLIP error against reference_path.","inputSchema":{"type":"object","required":["output_path"],"properties":{"output_path":{"type":"string"},"reference_path":{"type":"string"},"width":{"type":"integer"},"height":{"type":"integer"}}}},'
-        + '{"name":"render.inspect_gpu_frame","description":"Returns GPU render-graph pass timings, VRAM aliasing savings, residency streaming stats, and memory watermarks.","inputSchema":{"type":"object","properties":{}}},'
-        + '{"name":"assets.list_and_cook","description":"Lists mounted .flpk v3 archives & live AssetServer arenas, and optionally runs incremental parallel cook_workspace inside workspace_root.","inputSchema":{"type":"object","properties":{"source_dir":{"type":"string"},"output_flpk":{"type":"string"},"cache_dir":{"type":"string"},"force_recook":{"type":"boolean"}}}},'
-        + '{"name":"procedural.generate_asset","description":"Generates a Procedural Forge asset (material_orb, catmull_torus, colonnade, reference_grid, foliage_sample, oak, bollard) and bakes .glb inside workspace_root.","inputSchema":{"type":"object","required":["preset"],"properties":{"preset":{"type":"string"},"output_glb_path":{"type":"string"},"seed":{"type":"integer"},"spawn_in_scene":{"type":"boolean"},"position":{"type":"array"}}}},'
-        + '{"name":"physics.step_deterministic","description":"Advances deterministic IEEE-754 rigid-body physics for N fixed ticks (optional sandboxed output_path checkpoint).","inputSchema":{"type":"object","properties":{"ticks":{"type":"integer"},"dt":{"type":"number"},"output_path":{"type":"string"}}}},'
-        + '{"name":"physics.raycast_query","description":"Casts a 3D analytical ray against scene colliders (Sphere, OBB Box, Capsule, Bvh8MeshCollider). Give origin+direction, or screen_u/screen_v (0..1 across the Studio scene viewport, as in a viewport capture) to cast from the editor camera through that point.","inputSchema":{"type":"object","properties":{"origin":{"type":"array"},"direction":{"type":"array"},"screen_u":{"type":"number"},"screen_v":{"type":"number"},"max_distance":{"type":"number"}}}},'
-        + '{"name":"studio.pie_control","description":"Controls 1-Click Play-In-Editor (play, pause, step, stop) backed by LZ4 checkpoint restoration.","inputSchema":{"type":"object","required":["action"],"properties":{"action":{"type":"string"},"ticks":{"type":"integer"}}}},'
-        + '{"name":"studio.undo_redo","description":"Executes algebraic undo or redo transactions on FlintStudioState.","inputSchema":{"type":"object","required":["action"],"properties":{"action":{"type":"string"},"steps":{"type":"integer"}}}},'
-        + '{"name":"render.configure_npr_cel","description":"Configures PBR / NPR Cel / Stylized VFX shading, outlines, rim/SSS/hair-halo, UV-scroll erosion, stepped anime Hz, and volume-preserving smear stretch on an entity with reversible Undo/Redo recording (target via editor_id or entity_id).","inputSchema":{"type":"object","properties":{"entity_id":{"type":"integer"},"editor_id":{"type":"integer"},"shading_mode":{"type":"string"},"cel_shadow_tint":{"type":"array"},"cel_outline_width_px":{"type":"number"},"cel_outline_color":{"type":"array"},"cel_rim_color":{"type":"array"},"cel_hair_halo":{"type":"number"},"vfx_erosion":{"type":"number"},"vfx_scroll_speed":{"type":"number"},"vfx_core_color":{"type":"array"},"vfx_edge_color":{"type":"array"},"anim_step_hz":{"type":"number"},"smear_stretch":{"type":"number"},"coalesce_key":{"type":"integer"}}}},'
-        + '{"name":"render.trigger_post_fx","description":"Sets or clears Manga Impact Frame blend/invert, chromatic-dispersion shockwave ring, and limited-animation SteppedAnimClock hitstop freeze on Studio.","inputSchema":{"type":"object","properties":{"impact_blend":{"type":"number"},"impact_invert":{"type":"boolean"},"shockwave_active":{"type":"boolean"},"shockwave_radius":{"type":"number"},"hitstop_sec":{"type":"number"},"clear":{"type":"boolean"}}}},'
-        + '{"name":"scene.save","description":"Saves the live Studio scene (.flscn or .flscnb) inside workspace_root.","inputSchema":{"type":"object","required":["path"],"properties":{"path":{"type":"string"}}}},'
-        + '{"name":"scene.load","description":"Loads a Studio scene (.flscn or .flscnb) from inside workspace_root.","inputSchema":{"type":"object","required":["path"],"properties":{"path":{"type":"string"}}}},'
-        + '{"name":"scene.set_entity_enabled","description":"Sets the Enabled flag of an entity (Inspector Enabled: gameplay, colliders and drawing; independent of Visible) with reversible Undo/Redo recording (target via editor_id or entity_id).","inputSchema":{"type":"object","required":["enabled"],"properties":{"entity_id":{"type":"integer"},"editor_id":{"type":"integer"},"enabled":{"type":"boolean"},"coalesce_key":{"type":"integer"}}}},'
-        + '{"name":"entity.set_transform","description":"Updates entity position, rotation ([x,y,z,w]), and/or scale with reversible Undo/Redo recording (target via editor_id or entity_id).","inputSchema":{"type":"object","properties":{"entity_id":{"type":"integer"},"editor_id":{"type":"integer"},"position":{"type":"array"},"rotation":{"type":"array"},"scale":{"type":"array"},"coalesce_key":{"type":"integer"}}}},'
-        + '{"name":"asset.import","description":"Validates and imports an asset (.glb, .png, .jpg, .wav, .qoa, .flmat, .flprefab, .flrig, .flanim) into the project workspace.","inputSchema":{"type":"object","properties":{"source_path":{"type":"string"},"src_path":{"type":"string"},"path":{"type":"string"},"dest_path":{"type":"string"},"rel_path":{"type":"string"},"target_path":{"type":"string"}}}},'
-        + '{"name":"asset.list","description":"Lists project-relative assets inside workspace_root (default dir: assets).","inputSchema":{"type":"object","properties":{"dir":{"type":"string"}}}},'
-        + '{"name":"material.assign","description":"Parses and assigns a .flmat material asset onto an entity with Undo/Redo support (target via editor_id or entity_id).","inputSchema":{"type":"object","properties":{"entity_id":{"type":"integer"},"editor_id":{"type":"integer"},"material_path":{"type":"string"},"path":{"type":"string"},"asset_path":{"type":"string"}}}},'
-        + '{"name":"prefab.spawn","description":"Instantiates a .flprefab asset into the live Studio scene with Undo/Redo support.","inputSchema":{"type":"object","properties":{"prefab_path":{"type":"string"},"path":{"type":"string"},"asset_path":{"type":"string"},"position":{"type":"array"},"rotation":{"type":"array"},"scale":{"type":"array"}}}},'
-        + '{"name":"physics.trigger_events","description":"Reads PIE trigger enter/stay/exit events emitted since the last query (requires active PIE).","inputSchema":{"type":"object","properties":{"entity_id":{"type":"integer"},"editor_id":{"type":"integer"}}}},'
-        + '{"name":"anim.set_state","description":"Sets animation state/clip on a live entity during active PIE (attaching AnimatorComponent if missing; target via editor_id or entity_id).","inputSchema":{"type":"object","required":["state"],"properties":{"entity_id":{"type":"integer"},"editor_id":{"type":"integer"},"state":{"type":"string"},"playing":{"type":"boolean"},"loop":{"type":"boolean"},"speed":{"type":"number"}}}},'
-        + '{"name":"audio.play","description":"Plays a workspace-sandboxed .wav or .qoa sound via AudioServer during active PIE.","inputSchema":{"type":"object","required":["asset_path"],"properties":{"asset_path":{"type":"string"},"volume":{"type":"number"},"pitch":{"type":"number"},"looping":{"type":"boolean"},"position":{"type":"array"}}}},'
-        + '{"name":"nav.query_path","description":"Queries a deterministic NavMesh A* path between start and goal during active PIE (auto-baking NavMesh if needed).","inputSchema":{"type":"object","required":["start","goal"],"properties":{"start":{"type":"array"},"goal":{"type":"array"},"search_radius":{"type":"number"}}}},'
-        + '{"name":"project.package","description":"Packages the open Flint project into a self-contained distribution bundle inside workspace_root via tools/flint.sh package.","inputSchema":{"type":"object","properties":{"output_dir":{"type":"string"},"profile":{"type":"string"},"loose_assets":{"type":"boolean"},"target":{"type":"string"}}}},'
-        + '{"name":"code.build_hot_reload","description":"Compiles project gameplay Mojo code into a shared library inside workspace_root, parses compiler diagnostics, and hot-reloads it via HotReloadHost without resetting World state.","inputSchema":{"type":"object","properties":{"entry_path":{"type":"string"},"output_so":{"type":"string"},"reload_only":{"type":"boolean"},"opt_level":{"type":"string"},"compiler":{"type":"string"},"async":{"type":"boolean"}}}},'
-        + '{"name":"code.build_status","description":"Polls an async code.build_hot_reload (socket clients build async by default). Returns pending:true until the build finishes, then the build result and hot-reload outcome.","inputSchema":{"type":"object","required":["build_id"],"properties":{"build_id":{"type":"integer"}}}},'
-        + '{"name":"code.diagnostics","description":"Returns merged Mojo LSP, build, test, and agent diagnostics currently tracked by Studio.","inputSchema":{"type":"object","properties":{"file":{"type":"string"},"severity":{"type":"string"},"max_items":{"type":"integer"}}}},'
-        + '{"name":"nav.bake","description":"Rebuilds the deterministic scene NavMesh from live static colliders and returns baked polygon count.","inputSchema":{"type":"object","properties":{}}},'
-        + '{"name":"scene.set_mood","description":"Applies one of 6 curated creative 3D mood presets (golden_hour, overcast_studio, neon_rain, moonlit_fog, stylized_meadow, void_gallery) to sky, IBL, volumetrics, and grading.","inputSchema":{"type":"object","properties":{"mood":{"type":"string"},"preset":{"type":"string"},"name":{"type":"string"}}}},'
-        + '{"name":"render.set_atmosphere","description":"Updates sun direction/intensity, fog density, exposure, IBL/ambient intensity, bloom intensity, turbidity, cloud coverage, star intensity, and weather wetness.","inputSchema":{"type":"object","properties":{"sun_azimuth":{"type":"number"},"sun_azimuth_deg":{"type":"number"},"azimuth":{"type":"number"},"sun_elevation":{"type":"number"},"sun_elevation_deg":{"type":"number"},"elevation":{"type":"number"},"sun_intensity":{"type":"number"},"intensity":{"type":"number"},"sun_color":{"type":"array"},"fog_density":{"type":"number"},"density":{"type":"number"},"fog":{"type":"number"},"fog_height_falloff":{"type":"number"},"fog_albedo":{"type":"array"},"exposure":{"type":"number"},"ibl_intensity":{"type":"number"},"ambient_intensity":{"type":"number"},"bloom_intensity":{"type":"number"},"turbidity":{"type":"number"},"cloud_coverage":{"type":"number"},"star_intensity":{"type":"number"},"aerial_perspective":{"type":"boolean"},"rain_intensity":{"type":"number"},"wetness":{"type":"number"}}}},'
-        + '{"name":"procedural.create_mesh","description":"Generates a parametric procedural mesh (box, sphere, icosahedron, cylinder, cone, torus, torus_knot, capsule, disc, grid) via flint.procedural.shapes and optionally spawns it into the scene with reversible Undo/Redo.","inputSchema":{"type":"object","properties":{"shape":{"type":"string"},"primitive":{"type":"string"},"preset":{"type":"string"},"kind":{"type":"string"},"type":{"type":"string"},"name":{"type":"string"},"entity_name":{"type":"string"},"position":{"type":"array"},"pos":{"type":"array"},"rotation":{"type":"array"},"scale":{"type":"array"},"size":{"type":"array"},"extents":{"type":"array"},"radius":{"type":"number"},"minor_radius":{"type":"number"},"height":{"type":"number"},"segments":{"type":"integer"},"bevel":{"type":"number"},"smooth":{"type":"boolean"},"material":{"type":"string"},"material_name":{"type":"string"},"base_color":{"type":"array"},"color":{"type":"array"},"roughness":{"type":"number"},"metallic":{"type":"number"},"spawn_in_scene":{"type":"boolean"}}}},'
-        + '{"name":"material.create_procedural","description":"Authors a procedural TexCanvas PBR material or expressive shader material (weathered_stone, wood_grain, wood, brushed_metal, marble, brick, checker, fbm, ridged, voronoi, worley, simplex, gradient, foliage, pbr, emissive, glass, frosted_glass, toon, subsurface, iridescent, clearcoat, clay) and optionally assigns it to an entity (via editor_id or entity_id).","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"id":{"type":"string"},"material_name":{"type":"string"},"preset":{"type":"string"},"pattern":{"type":"string"},"kind":{"type":"string"},"type":{"type":"string"},"color":{"type":"array"},"base_color":{"type":"array"},"secondary_color":{"type":"array"},"roughness":{"type":"number"},"metallic":{"type":"number"},"opacity":{"type":"number"},"emissive":{"type":"array"},"emissive_intensity":{"type":"number"},"intensity":{"type":"number"},"ior":{"type":"number"},"thickness":{"type":"number"},"clearcoat":{"type":"number"},"subsurface":{"type":"number"},"tex_size":{"type":"integer"},"seed":{"type":"integer"},"entity_id":{"type":"integer"},"editor_id":{"type":"integer"}}}},'
-        + '{"name":"light.spawn","description":"Spawns a point, spot, or directional/sun light into the Studio scene with reversible Undo/Redo.","inputSchema":{"type":"object","properties":{"kind":{"type":"string"},"type":{"type":"string"},"light_type":{"type":"string"},"name":{"type":"string"},"position":{"type":"array"},"pos":{"type":"array"},"target":{"type":"array"},"direction":{"type":"array"},"color":{"type":"array"},"intensity":{"type":"number"},"radius":{"type":"number"},"range":{"type":"number"},"inner_deg":{"type":"number"},"outer_deg":{"type":"number"},"cone_angle":{"type":"number"}}}},'
-        + '{"name":"camera.set_view","description":"Positions the Studio viewport camera (eye, target, optional fov_deg) with reversible Undo/Redo.","inputSchema":{"type":"object","properties":{"eye":{"type":"array"},"position":{"type":"array"},"pos":{"type":"array"},"target":{"type":"array"},"look_at":{"type":"array"},"center":{"type":"array"},"fov_deg":{"type":"number"},"fov":{"type":"number"}}}},'
-        + '{"name":"scene.batch_apply","description":"Atomically executes a batch of allowlisted pure in-memory reversible MCP scene/ECS/art mutation operations inside a single EditorTransaction and single approval gate, rolling back all changes if any operation fails.","inputSchema":{"type":"object","properties":{"ops":{"type":"array"},"operations":{"type":"array"},"actions":{"type":"array"},"commands":{"type":"array"},"steps":{"type":"array"},"label":{"type":"string"}}}}'
-        + "]}"
-    )
+    var out = String('{"tools":[')
+    out += '{"name":"ecs.query_entities","description":"Queries live Studio/ECS entities with optional name or collider filters (visible_only: entities that are both Visible and Enabled).","inputSchema":{"type":"object","properties":{"name_contains":{"type":"string"},"collider":{"type":"string"},"visible_only":{"type":"boolean"}}}},'
+    out += '{"name":"ecs.spawn_entity","description":"Spawns an entity recorded on the reversible Studio Undo/Redo stack.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"position":{"type":"array"},"rotation":{"type":"array"},"scale":{"type":"array"},"collider":{"type":"string"},"mass":{"type":"number"},"base_color":{"type":"array"},"roughness":{"type":"number"},"metallic":{"type":"number"}}}},'
+    out += '{"name":"ecs.patch_components","description":"Patches entity TRS, material, visibility, or physics properties via reversible EditorTransaction (target via editor_id or entity_id).","inputSchema":{"type":"object","properties":{"entity_id":{"type":"integer"},"editor_id":{"type":"integer"},"name":{"type":"string"},"position":{"type":"array"},"rotation":{"type":"array"},"scale":{"type":"array"},"base_color":{"type":"array"},"roughness":{"type":"number"},"metallic":{"type":"number"},"mass":{"type":"number"},"visible":{"type":"boolean"},"coalesce_key":{"type":"integer"}}}},'
+    out += '{"name":"ecs.despawn_entity","description":"Despawns an entity reversibly (restorable via studio.undo_redo; target via editor_id or entity_id).","inputSchema":{"type":"object","properties":{"entity_id":{"type":"integer"},"editor_id":{"type":"integer"}}}},'
+    out += '{"name":"render.capture_viewport","description":"Captures a viewport PNG screenshot inside workspace_root, optionally computes perceptual FLIP error against reference_path, and optionally embeds an inline MCP image block (inline_image: true).","inputSchema":{"type":"object","required":["output_path"],"properties":{"output_path":{"type":"string"},"reference_path":{"type":"string"},"width":{"type":"integer"},"height":{"type":"integer"},"inline_image":{"type":"boolean"}}}},'
+    out += '{"name":"render.capture_multiview","description":"Read-only multi-angle visual self-critique capture (hero, turntable_4, closeup, ortho_top, or explicit views[]) with atomic camera restore, labeled SimdCanvas contact sheet, VisBuffer Set-of-Mark [editor_id] callouts, optional FLIP magma diff panel, objective exposure/framing/coverage telemetry, and inline MCP image block.","inputSchema":{"type":"object","properties":{"preset":{"type":"string"},"views":{"type":"array"},"editor_id":{"type":"integer"},"entity_id":{"type":"integer"},"output_path":{"type":"string"},"reference_path":{"type":"string"},"width":{"type":"integer"},"height":{"type":"integer"},"annotate_som":{"type":"boolean"},"inline_image":{"type":"boolean"}}}},'
+    out += '{"name":"scene.inspect_semantic","description":"Read-only semantic scene health audit returning world AABBs, downward PhysicsWorld.raycast grounding/floating (>2 cm) diagnostics, overlap_aabb interpenetrations, symbolic pairwise spatial relations, camera frustum coverage, dominant light irradiance, and NavMesh walkability.","inputSchema":{"type":"object","properties":{"focus_editor_id":{"type":"integer"},"focus_entity_id":{"type":"integer"},"radius_m":{"type":"number"},"max_entities":{"type":"integer"},"max_relations":{"type":"integer"}}}},'
+    out += '{"name":"ecs.inspect_components","description":"Read-only inspection of all ComponentRegistry codecs (built-in and game POD schemas) attached to an entity (target via editor_id or entity_id).","inputSchema":{"type":"object","properties":{"entity_id":{"type":"integer"},"editor_id":{"type":"integer"}}}},'
+    out += '{"name":"tweaks.list","description":"Read-only listing of all registered F6 TweakPanel sliders, toggles, choices, and actions with live values, ranges, and defaults.","inputSchema":{"type":"object","properties":{"group":{"type":"string"}}}},'
+    out += '{"name":"tweaks.set","description":"Updates a live F6 TweakPanel value (number, integer, toggle, choice, action press, or reset) and optionally saves tweaks.cfg.","inputSchema":{"type":"object","required":["name"],"properties":{"name":{"type":"string"},"value":{},"press":{"type":"boolean"},"reset":{"type":"boolean"},"save":{"type":"boolean"}}}},'
+    out += '{"name":"scene.solve_layout","description":"Deterministic seeded spatial constraint & layout solver (on_top_of, flush_against, drop_to_surface, face_target, distance_range, line_of_sight, no_overlap, keep_walkable_corridor via NavMesh; arrangements ring_around, grid_on, along_path, scatter_on; optional cloned-PhysicsWorld settle_ticks; dry_run ghost preview in AgentTheatre3D).","inputSchema":{"type":"object","properties":{"seed":{"type":"integer"},"dry_run":{"type":"boolean"},"settle_ticks":{"type":"integer"},"targets":{"type":"array"},"entity_ids":{"type":"array"},"editor_ids":{"type":"array"},"arrangement":{"type":"object"},"constraints":{"type":"array"}}}},'
+    out += '{"name":"pie.inject_input","description":"Injects named InputMap actions (pressed, axis_1d, axis_2d) or raw key/pointer events into the active cloned-World PIE session and advances deterministic pie_step ticks.","inputSchema":{"type":"object","properties":{"action":{"type":"string"},"pressed":{"type":"boolean"},"axis_1d":{"type":"number"},"axis_2d":{"type":"array"},"key":{"type":"integer"},"mouse_button":{"type":"integer"},"mouse_delta":{"type":"array"},"hold_ticks":{"type":"integer"},"step_ticks":{"type":"boolean"}}}},'
+    out += '{"name":"pie.run_playtest","description":"Runs a 100x-realtime deterministic scripted or NavMesh-guided autonomous playtest inside an isolated cloned PIE session, evaluates per-tick invariants (no_fall_below_y, no_nan_state, max_penetration_m, trigger_reached, stagnation_stuck_ticks, component_check), writes a .flrp repro and ProblemStore diagnostics, and atomically restores the authoring scene via pie_stop().","inputSchema":{"type":"object","properties":{"player_entity_id":{"type":"integer"},"player_editor_id":{"type":"integer"},"player_name":{"type":"string"},"mode":{"type":"string"},"max_ticks":{"type":"integer"},"dt":{"type":"number"},"seed":{"type":"integer"},"move_speed":{"type":"number"},"script":{"type":"array"},"goal":{"type":"array"},"goal_position":{"type":"array"},"goal_entity_id":{"type":"integer"},"goal_editor_id":{"type":"integer"},"invariants":{"type":"object"},"replay_path":{"type":"string"},"capture_on_failure":{"type":"boolean"},"inline_image":{"type":"boolean"}}}},'
+    out += '{"name":"render.inspect_gpu_frame","description":"Returns GPU render-graph pass timings, VRAM aliasing savings, residency streaming stats, and memory watermarks.","inputSchema":{"type":"object","properties":{}}},'
+    out += '{"name":"assets.list_and_cook","description":"Lists mounted .flpk v3 archives & live AssetServer arenas, and optionally runs incremental parallel cook_workspace inside workspace_root.","inputSchema":{"type":"object","properties":{"source_dir":{"type":"string"},"output_flpk":{"type":"string"},"cache_dir":{"type":"string"},"force_recook":{"type":"boolean"}}}},'
+    out += '{"name":"procedural.generate_asset","description":"Generates a Procedural Forge asset (material_orb, catmull_torus, colonnade, reference_grid, foliage_sample, oak, bollard) and bakes .glb inside workspace_root.","inputSchema":{"type":"object","required":["preset"],"properties":{"preset":{"type":"string"},"output_glb_path":{"type":"string"},"seed":{"type":"integer"},"spawn_in_scene":{"type":"boolean"},"position":{"type":"array"}}}},'
+    out += '{"name":"physics.step_deterministic","description":"Advances deterministic IEEE-754 rigid-body physics for N fixed ticks (optional sandboxed output_path checkpoint).","inputSchema":{"type":"object","properties":{"ticks":{"type":"integer"},"dt":{"type":"number"},"output_path":{"type":"string"}}}},'
+    out += '{"name":"physics.raycast_query","description":"Casts a 3D analytical ray against scene colliders (Sphere, OBB Box, Capsule, Bvh8MeshCollider). Give origin+direction, or screen_u/screen_v (0..1 across the Studio scene viewport, as in a viewport capture) to cast from the editor camera through that point.","inputSchema":{"type":"object","properties":{"origin":{"type":"array"},"direction":{"type":"array"},"screen_u":{"type":"number"},"screen_v":{"type":"number"},"max_distance":{"type":"number"}}}},'
+    out += '{"name":"studio.pie_control","description":"Controls 1-Click Play-In-Editor (play, pause, step, stop) backed by LZ4 checkpoint restoration.","inputSchema":{"type":"object","required":["action"],"properties":{"action":{"type":"string"},"ticks":{"type":"integer"}}}},'
+    out += '{"name":"studio.undo_redo","description":"Executes algebraic undo or redo transactions on FlintStudioState.","inputSchema":{"type":"object","required":["action"],"properties":{"action":{"type":"string"},"steps":{"type":"integer"}}}},'
+    out += '{"name":"render.configure_npr_cel","description":"Configures PBR / NPR Cel / Stylized VFX shading, outlines, rim/SSS/hair-halo, UV-scroll erosion, stepped anime Hz, and volume-preserving smear stretch on an entity with reversible Undo/Redo recording (target via editor_id or entity_id).","inputSchema":{"type":"object","properties":{"entity_id":{"type":"integer"},"editor_id":{"type":"integer"},"shading_mode":{"type":"string"},"cel_shadow_tint":{"type":"array"},"cel_outline_width_px":{"type":"number"},"cel_outline_color":{"type":"array"},"cel_rim_color":{"type":"array"},"cel_hair_halo":{"type":"number"},"vfx_erosion":{"type":"number"},"vfx_scroll_speed":{"type":"number"},"vfx_core_color":{"type":"array"},"vfx_edge_color":{"type":"array"},"anim_step_hz":{"type":"number"},"smear_stretch":{"type":"number"},"coalesce_key":{"type":"integer"}}}},'
+    out += '{"name":"render.trigger_post_fx","description":"Sets or clears Manga Impact Frame blend/invert, chromatic-dispersion shockwave ring, and limited-animation SteppedAnimClock hitstop freeze on Studio.","inputSchema":{"type":"object","properties":{"impact_blend":{"type":"number"},"impact_invert":{"type":"boolean"},"shockwave_active":{"type":"boolean"},"shockwave_radius":{"type":"number"},"hitstop_sec":{"type":"number"},"clear":{"type":"boolean"}}}},'
+    out += '{"name":"scene.save","description":"Saves the live Studio scene (.flscn or .flscnb) inside workspace_root.","inputSchema":{"type":"object","required":["path"],"properties":{"path":{"type":"string"}}}},'
+    out += '{"name":"scene.load","description":"Loads a Studio scene (.flscn or .flscnb) from inside workspace_root.","inputSchema":{"type":"object","required":["path"],"properties":{"path":{"type":"string"}}}},'
+    out += '{"name":"scene.set_entity_enabled","description":"Sets the Enabled flag of an entity (Inspector Enabled: gameplay, colliders and drawing; independent of Visible) with reversible Undo/Redo recording (target via editor_id or entity_id).","inputSchema":{"type":"object","required":["enabled"],"properties":{"entity_id":{"type":"integer"},"editor_id":{"type":"integer"},"enabled":{"type":"boolean"},"coalesce_key":{"type":"integer"}}}},'
+    out += '{"name":"entity.set_transform","description":"Updates entity position, rotation ([x,y,z,w]), and/or scale with reversible Undo/Redo recording (target via editor_id or entity_id).","inputSchema":{"type":"object","properties":{"entity_id":{"type":"integer"},"editor_id":{"type":"integer"},"position":{"type":"array"},"rotation":{"type":"array"},"scale":{"type":"array"},"coalesce_key":{"type":"integer"}}}},'
+    out += '{"name":"asset.import","description":"Validates and imports an asset (.glb, .png, .jpg, .wav, .qoa, .flmat, .flprefab, .flrig, .flanim) into the project workspace.","inputSchema":{"type":"object","properties":{"source_path":{"type":"string"},"src_path":{"type":"string"},"path":{"type":"string"},"dest_path":{"type":"string"},"rel_path":{"type":"string"},"target_path":{"type":"string"}}}},'
+    out += '{"name":"asset.list","description":"Lists project-relative assets inside workspace_root (default dir: assets).","inputSchema":{"type":"object","properties":{"dir":{"type":"string"}}}},'
+    out += '{"name":"material.assign","description":"Parses and assigns a .flmat material asset onto an entity with Undo/Redo support (target via editor_id or entity_id).","inputSchema":{"type":"object","properties":{"entity_id":{"type":"integer"},"editor_id":{"type":"integer"},"material_path":{"type":"string"},"path":{"type":"string"},"asset_path":{"type":"string"}}}},'
+    out += '{"name":"prefab.spawn","description":"Instantiates a .flprefab asset into the live Studio scene with Undo/Redo support.","inputSchema":{"type":"object","properties":{"prefab_path":{"type":"string"},"path":{"type":"string"},"asset_path":{"type":"string"},"position":{"type":"array"},"rotation":{"type":"array"},"scale":{"type":"array"}}}},'
+    out += '{"name":"physics.trigger_events","description":"Reads PIE trigger enter/stay/exit events emitted since the last query (requires active PIE).","inputSchema":{"type":"object","properties":{"entity_id":{"type":"integer"},"editor_id":{"type":"integer"}}}},'
+    out += '{"name":"anim.set_state","description":"Sets animation state/clip on a live entity during active PIE (attaching AnimatorComponent if missing; target via editor_id or entity_id).","inputSchema":{"type":"object","required":["state"],"properties":{"entity_id":{"type":"integer"},"editor_id":{"type":"integer"},"state":{"type":"string"},"playing":{"type":"boolean"},"loop":{"type":"boolean"},"speed":{"type":"number"}}}},'
+    out += '{"name":"audio.play","description":"Plays a workspace-sandboxed .wav or .qoa sound via AudioServer during active PIE.","inputSchema":{"type":"object","required":["asset_path"],"properties":{"asset_path":{"type":"string"},"volume":{"type":"number"},"pitch":{"type":"number"},"looping":{"type":"boolean"},"position":{"type":"array"}}}},'
+    out += '{"name":"nav.query_path","description":"Queries a deterministic NavMesh A* path between start and goal during active PIE (auto-baking NavMesh if needed).","inputSchema":{"type":"object","required":["start","goal"],"properties":{"start":{"type":"array"},"goal":{"type":"array"},"search_radius":{"type":"number"}}}},'
+    out += '{"name":"project.package","description":"Packages the open Flint project into a self-contained distribution bundle inside workspace_root via tools/flint.sh package.","inputSchema":{"type":"object","properties":{"output_dir":{"type":"string"},"profile":{"type":"string"},"loose_assets":{"type":"boolean"},"target":{"type":"string"}}}},'
+    out += '{"name":"code.build_hot_reload","description":"Compiles project gameplay Mojo code into a shared library inside workspace_root, parses compiler diagnostics, and hot-reloads it via HotReloadHost without resetting World state.","inputSchema":{"type":"object","properties":{"entry_path":{"type":"string"},"output_so":{"type":"string"},"reload_only":{"type":"boolean"},"opt_level":{"type":"string"},"compiler":{"type":"string"},"async":{"type":"boolean"}}}},'
+    out += '{"name":"code.build_status","description":"Polls an async code.build_hot_reload (socket clients build async by default). Returns pending:true until the build finishes, then the build result and hot-reload outcome.","inputSchema":{"type":"object","required":["build_id"],"properties":{"build_id":{"type":"integer"}}}},'
+    out += '{"name":"code.diagnostics","description":"Returns merged Mojo LSP, build, test, and agent diagnostics currently tracked by Studio.","inputSchema":{"type":"object","properties":{"file":{"type":"string"},"severity":{"type":"string"},"max_items":{"type":"integer"}}}},'
+    out += '{"name":"nav.bake","description":"Rebuilds the deterministic scene NavMesh from live static colliders and returns baked polygon count.","inputSchema":{"type":"object","properties":{}}},'
+    out += '{"name":"scene.set_mood","description":"Applies one of 6 curated creative 3D mood presets (golden_hour, overcast_studio, neon_rain, moonlit_fog, stylized_meadow, void_gallery) to sky, IBL, volumetrics, and grading.","inputSchema":{"type":"object","properties":{"mood":{"type":"string"},"preset":{"type":"string"},"name":{"type":"string"}}}},'
+    out += '{"name":"render.set_atmosphere","description":"Updates sun direction/intensity, fog density, exposure, IBL/ambient intensity, bloom intensity, turbidity, cloud coverage, star intensity, and weather wetness.","inputSchema":{"type":"object","properties":{"sun_azimuth":{"type":"number"},"sun_azimuth_deg":{"type":"number"},"azimuth":{"type":"number"},"sun_elevation":{"type":"number"},"sun_elevation_deg":{"type":"number"},"elevation":{"type":"number"},"sun_intensity":{"type":"number"},"intensity":{"type":"number"},"sun_color":{"type":"array"},"fog_density":{"type":"number"},"density":{"type":"number"},"fog":{"type":"number"},"fog_height_falloff":{"type":"number"},"fog_albedo":{"type":"array"},"exposure":{"type":"number"},"ibl_intensity":{"type":"number"},"ambient_intensity":{"type":"number"},"bloom_intensity":{"type":"number"},"turbidity":{"type":"number"},"cloud_coverage":{"type":"number"},"star_intensity":{"type":"number"},"aerial_perspective":{"type":"boolean"},"rain_intensity":{"type":"number"},"wetness":{"type":"number"}}}},'
+    out += '{"name":"procedural.create_mesh","description":"Generates a parametric procedural mesh (box, sphere, icosahedron, cylinder, cone, torus, torus_knot, capsule, disc, grid) via flint.procedural.shapes and optionally spawns it into the scene with reversible Undo/Redo.","inputSchema":{"type":"object","properties":{"shape":{"type":"string"},"primitive":{"type":"string"},"preset":{"type":"string"},"kind":{"type":"string"},"type":{"type":"string"},"name":{"type":"string"},"entity_name":{"type":"string"},"position":{"type":"array"},"pos":{"type":"array"},"rotation":{"type":"array"},"scale":{"type":"array"},"size":{"type":"array"},"extents":{"type":"array"},"radius":{"type":"number"},"minor_radius":{"type":"number"},"height":{"type":"number"},"segments":{"type":"integer"},"bevel":{"type":"number"},"smooth":{"type":"boolean"},"material":{"type":"string"},"material_name":{"type":"string"},"base_color":{"type":"array"},"color":{"type":"array"},"roughness":{"type":"number"},"metallic":{"type":"number"},"spawn_in_scene":{"type":"boolean"}}}},'
+    out += '{"name":"material.create_procedural","description":"Authors a procedural TexCanvas PBR material or expressive shader material (weathered_stone, wood_grain, wood, brushed_metal, marble, brick, checker, fbm, ridged, voronoi, worley, simplex, gradient, foliage, pbr, emissive, glass, frosted_glass, toon, subsurface, iridescent, clearcoat, clay) and optionally assigns it to an entity (via editor_id or entity_id).","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"id":{"type":"string"},"material_name":{"type":"string"},"preset":{"type":"string"},"pattern":{"type":"string"},"kind":{"type":"string"},"type":{"type":"string"},"color":{"type":"array"},"base_color":{"type":"array"},"secondary_color":{"type":"array"},"roughness":{"type":"number"},"metallic":{"type":"number"},"opacity":{"type":"number"},"emissive":{"type":"array"},"emissive_intensity":{"type":"number"},"intensity":{"type":"number"},"ior":{"type":"number"},"thickness":{"type":"number"},"clearcoat":{"type":"number"},"subsurface":{"type":"number"},"tex_size":{"type":"integer"},"seed":{"type":"integer"},"entity_id":{"type":"integer"},"editor_id":{"type":"integer"}}}},'
+    out += '{"name":"light.spawn","description":"Spawns a point, spot, or directional/sun light into the Studio scene with reversible Undo/Redo.","inputSchema":{"type":"object","properties":{"kind":{"type":"string"},"type":{"type":"string"},"light_type":{"type":"string"},"name":{"type":"string"},"position":{"type":"array"},"pos":{"type":"array"},"target":{"type":"array"},"direction":{"type":"array"},"color":{"type":"array"},"intensity":{"type":"number"},"radius":{"type":"number"},"range":{"type":"number"},"inner_deg":{"type":"number"},"outer_deg":{"type":"number"},"cone_angle":{"type":"number"}}}},'
+    out += '{"name":"camera.set_view","description":"Positions the Studio viewport camera (eye, target, optional fov_deg) with reversible Undo/Redo.","inputSchema":{"type":"object","properties":{"eye":{"type":"array"},"position":{"type":"array"},"pos":{"type":"array"},"target":{"type":"array"},"look_at":{"type":"array"},"center":{"type":"array"},"fov_deg":{"type":"number"},"fov":{"type":"number"}}}},'
+    out += '{"name":"scene.batch_apply","description":"Atomically executes a batch of allowlisted pure in-memory reversible MCP scene/ECS/art mutation operations inside a single EditorTransaction and single approval gate, rolling back all changes if any operation fails.","inputSchema":{"type":"object","properties":{"ops":{"type":"array"},"operations":{"type":"array"},"actions":{"type":"array"},"commands":{"type":"array"},"steps":{"type":"array"},"label":{"type":"string"}}}}'
+    out += "]}"
     if structured:
         return out.replace('"inputSchema":', '"outputSchema":{"type":"object"},"inputSchema":')
     return out^
+
+
+def _mcp_resources_list_json() -> String:
+    """Live MCP `resources/list` catalog exposing `flint://` scene, project schema, and art recipes URIs."""
+    return (
+        '{"resources":['
+        + '{"uri":"flint://scene/digest","name":"Live Scene Digest","description":"Compact semantic scene summary: entity counts, bounds, mood, atmosphere, camera, active lights, NavMesh status, and spatial health alerts.","mimeType":"application/json"},'
+        + '{"uri":"flint://project/schema","name":"Project Schema","description":"Registered ComponentRegistry codecs (built-in and POD), InputMap actions & contexts, TweakPanel keys, and workspace asset summary.","mimeType":"application/json"},'
+        + '{"uri":"flint://docs/art_recipes","name":"Flint Art Recipes","description":"Section-indexed docs/FLINT_ART_RECIPES.md cookbook for Stage3D, procedural shapes/textures, SurfaceShader, and Studio MCP art workflows.","mimeType":"text/markdown"}'
+        + "]}"
+    )
+
+
+def _mcp_prompts_list_json() -> String:
+    """Live MCP `prompts/list` catalog of hydrated closed-loop authoring & QA templates."""
+    return (
+        '{"prompts":['
+        + '{"name":"compose-scene","description":"Compose and ground a 3D scene using declarative layout solving (scene.solve_layout), semantic health audit, and multiview visual verification.","arguments":[{"name":"theme","description":"Scene theme or brief","required":false},{"name":"style","description":"Visual style (pbr, npr_cel, stylized_meadow, neon_rain, etc.)","required":false}]},'
+        + '{"name":"lookdev-audit","description":"Audit lighting, exposure, framing, materials, and F6 tweaks using render.capture_multiview Set-of-Mark telemetry and FLIP diffs.","arguments":[{"name":"focus_entity","description":"Optional entity name or editor_id to focus closeup lookdev on","required":false},{"name":"mood","description":"Target mood preset","required":false}]},'
+        + '{"name":"debug-gameplay","description":"Diagnose gameplay, physics, trigger, and NavMesh bugs with 100x-realtime pie.run_playtest, .flrp repros, and code.diagnostics.","arguments":[{"name":"symptom","description":"Bug description or failing invariant","required":false},{"name":"target_entity","description":"Optional entity name or editor_id under test","required":false}]},'
+        + '{"name":"web-export","description":"Prepare and verify a scene for zero-npm single-file WebGL2+WASM export and visual parity.","arguments":[{"name":"title","description":"Project or showcase title","required":false},{"name":"profile","description":"Target export profile","required":false}]}'
+        + "]}"
+    )
 
 
 
@@ -1319,12 +1438,16 @@ struct McpToolEvent(Copyable, Movable):
 def _capture_writes_outside_scratch(
     workspace_root: String, doc: JsonDocument, args_node: Int
 ) -> Bool:
-    """A viewport capture into `build/` or `captures/` is a read-only look at the scene; one that
-    writes anywhere else (or fails workspace path sanitization, e.g. `..` or symlinks) is treated
-    as an edit by the approval gate."""
+    """A viewport capture into `build/` or `captures/` (or inline-only with empty `output_path`) is a
+    read-only look at the scene; one that writes anywhere else (or fails workspace path sanitization,
+    e.g. `..` or symlinks) is treated as an edit by the approval gate."""
     var p = String("build/mcp_capture.png")
     if args_node >= 0:
-        p = doc.text(doc.object_get(args_node, "output_path"), p)
+        var p_node = doc.object_get(args_node, "output_path")
+        if p_node >= 0:
+            p = doc.text(p_node, "")
+            if p.byte_length() == 0:
+                return False
     try:
         var san = _sanitize_workspace_rel_and_abs(workspace_root, p, allow_root_dir=False)
         var rel = san[1]
@@ -1353,6 +1476,7 @@ def mcp_tool_allowed_in_batch(tool_name: String) -> Bool:
         or tool_name == "material.create_procedural"
         or tool_name == "light.spawn"
         or tool_name == "camera.set_view"
+        or tool_name == "scene.solve_layout"
     )
 
 
@@ -1360,7 +1484,11 @@ def mcp_tool_is_mutating(tool_name: String) -> Bool:
     """Returns False for pure read-only inspection tools and True for scene/code/runtime mutations."""
     if (
         tool_name == "ecs.query_entities"
+        or tool_name == "ecs.inspect_components"
+        or tool_name == "scene.inspect_semantic"
+        or tool_name == "tweaks.list"
         or tool_name == "render.capture_viewport"
+        or tool_name == "render.capture_multiview"
         or tool_name == "render.inspect_gpu_frame"
         or tool_name == "physics.raycast_query"
         or tool_name == "asset.list"

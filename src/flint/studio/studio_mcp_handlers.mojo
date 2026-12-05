@@ -13,7 +13,7 @@ Studio-side MCP v2 implementation layered *above* `flint.devtools.mcp_transport`
 """
 from std.collections import Dict
 from std.ffi import external_call
-from std.math import abs, cos, isfinite, max, min, sin
+from std.math import abs, cos, isfinite, max, min, sin, sqrt, tan
 from flint.anim.flanim_ecs import load_flanim_bytes
 from flint.anim.flrig import load_flrig_bytes
 from flint.anim.plugin import AnimAssetCache, AnimatorComponent, SkeletonComponent
@@ -24,7 +24,7 @@ from flint.assets.flmat import FlmatAsset, load_flmat_bytes
 from flint.assets.flpk_v3 import ASSET_KIND_AUDIO, ASSET_KIND_MESH, ASSET_KIND_RAW, ASSET_KIND_TEXTURE
 from flint.assets.glb_native import parse_native_glb
 from flint.assets.glb_writer import encode_native_glb
-from flint.assets.image import decode_png, write_png
+from flint.assets.image import decode_png, encode_png, write_png
 from flint.assets.jpeg import decode_image_auto
 from flint.assets.json import JsonDocument, parse_json
 from flint.assets.json_write import json_quote, json_text
@@ -37,6 +37,7 @@ from flint.core.detmath import det_asin, det_atan2, det_cos, det_sin
 from flint.core.jobs import JobPool, default_worker_count
 from flint.core.math import Quat, Vec3
 from flint.core.memory import W_CPU_LIVE, W_VRAM_LIVE, mem_total
+from flint.core.replay import ReplayBlob, encode_checks, encode_header, write_input
 from flint.core.serial import BlobWriter
 from flint.devtools.job_runner import JOB_KIND_COOK, JOB_KIND_TASK, JOB_SUCCEEDED, JobRunner
 from flint.devtools.mcp_transport import (
@@ -45,6 +46,7 @@ from flint.devtools.mcp_transport import (
     JSONRPC_INVALID_REQUEST,
     JSONRPC_METHOD_NOT_FOUND,
     JSONRPC_PARSE_ERROR,
+    MAX_MCP_INLINE_IMAGE_BYTES,
     MAX_MCP_MESSAGE_BYTES,
     MAX_MCP_TOOL_EVENTS,
     MCP_APPROVED_REPLAY_TTL_SEC,
@@ -93,7 +95,10 @@ from flint.devtools.mcp_transport import (
     _jsonrpc_err,
     _jsonrpc_ok,
     _lstat_mode_uid,
+    _mcp_prompts_list_json,
+    _mcp_resources_list_json,
     _mcp_tool_result,
+    _mcp_tool_result_with_images,
     _mcp_tools_list_json,
     _normalize_abs_lexical,
     _parse_finite_f32_arg,
@@ -108,6 +113,7 @@ from flint.devtools.mcp_transport import (
     _sanitize_workspace_rel_and_abs,
     _split_and_reject_dotdot,
     _strip_trailing_slashes,
+    base64_encode_list,
     encode_mcp_frame,
     mcp_call_fingerprint,
     mcp_consume_once_grant,
@@ -128,6 +134,7 @@ from flint.devtools.problems import (
     DIAG_ERROR,
     DIAG_INFO,
     DIAG_SRC_BUILD,
+    DIAG_SRC_TEST,
     DIAG_WARNING,
     Diagnostic,
     ProblemFilter,
@@ -145,9 +152,26 @@ from flint.devtools.safe_fs import (
     resolve_confined_path,
     write_confined_durable_bytes,
 )
+from flint.devtools.tweaks import (
+    TWEAK_ACTION,
+    TWEAK_CHOICE,
+    TWEAK_INTEGER,
+    TWEAK_NUMBER,
+    TWEAK_TOGGLE,
+    TweakPanel,
+)
 from flint.ecs.world import Entity
+from flint.input.input_map import (
+    ACTION_AXIS1D,
+    ACTION_AXIS2D,
+    ACTION_BOOL,
+    BIND_KEY,
+    InputMap,
+)
+from flint.input.plugin import InputStateResource
 from flint.nav.plugin import NavPluginStateResource
-from flint.physics.world import TRIGGER_ENTER, TRIGGER_EXIT, TRIGGER_STAY
+from flint.physics.plugin import PhysicsSyncStateResource
+from flint.physics.world import TRIGGER_ENTER, TRIGGER_EXIT, TRIGGER_STAY, PhysicsWorld
 from flint.platform.audio import decode_wav
 from flint.platform.os import (
     env_now,
@@ -162,6 +186,26 @@ from flint.platform.os import (
     parent_directory,
     read_bytes,
     write_bytes,
+)
+from flint.procedural.layout_solver import (
+    ARRANGE_ALONG_PATH,
+    ARRANGE_GRID_ON,
+    ARRANGE_NONE,
+    ARRANGE_RING_AROUND,
+    ARRANGE_SCATTER_ON,
+    CONSTRAINT_DISTANCE_RANGE,
+    CONSTRAINT_DROP_TO_SURFACE,
+    CONSTRAINT_FACE_TARGET,
+    CONSTRAINT_FLUSH_AGAINST,
+    CONSTRAINT_KEEP_WALKABLE_CORRIDOR,
+    CONSTRAINT_LINE_OF_SIGHT,
+    CONSTRAINT_NO_OVERLAP,
+    CONSTRAINT_ON_TOP_OF,
+    LayoutArrangement,
+    LayoutConstraint,
+    LayoutEntityProxy,
+    face_from_string,
+    solve_layout,
 )
 from flint.procedural.shapes import (
     box as proc_box,
@@ -189,7 +233,7 @@ from flint.procedural.textures import (
 )
 from flint.render.aaa_npr_vfx import AaaImpactFrameParams, AaaShockwaveRing
 from flint.render.aaa_renderer import FlintAaaVulkanRenderer
-from flint.render.flip import flip_error_map, flip_mean
+from flint.render.flip import flip_error_map, flip_heat_image, flip_mean
 from flint.render.material_graph import MaterialAsset
 from flint.render.plugin import (
     EnvironmentComponent,
@@ -203,6 +247,15 @@ from flint.render.simd_canvas import Camera3D, SimdCanvas, pack_argb
 from flint.render.stage_material import STAGE_MAT_CEL, STAGE_MAT_GLASS, STAGE_MAT_PBR, StageMaterial
 from flint.scene.scene import Prefab, PrefabInstanceComponent, load_flprefab_bytes
 from flint.scene.transform_hierarchy import GlobalTransform, LocalTransform, PrevGlobalTransform
+from flint.studio.agent_bus import (
+    APPROVAL_SRC_MCP_TOOL,
+    GHOST_TRANSFORM,
+    ROLE_SCENE_BUILDER,
+    AgentGhostPreview,
+    PendingApproval,
+    agent_role_accent_rgba8,
+)
+from flint.studio.picking import VisBufferGpuPicker, decode_visbuffer_pick, encode_visbuffer_words
 from flint.studio.studio_app import (
     COLLIDER_BOX,
     COLLIDER_CAPSULE,
@@ -349,6 +402,587 @@ def _render_studio_software_preview(studio: FlintStudioState, width: Int, height
     return canvas^
 
 
+# ============================================================================
+# 3b. Closed-Loop AI Helpers: World AABBs, Frustum, Set-of-Mark & Telemetry
+# ============================================================================
+
+def _entity_local_bounds(studio: FlintStudioState, eid: Int) -> Tuple[Vec3, Vec3]:
+    """Returns exact `(local_min, local_max)` from mesh vertex bounds when present, else collider extents."""
+    ref ent = studio.entities[eid]
+    var he = Vec3(
+        max(Float32(0.05), abs(ent.collider_half_extents.x)),
+        max(Float32(0.05), abs(ent.collider_half_extents.y)),
+        max(Float32(0.05), abs(ent.collider_half_extents.z)),
+    )
+    var rend_opt = studio.app.resources.get_ptr[ScalableRenderer]()
+    if rend_opt and ent.mesh_id >= 0 and ent.mesh_id < len(rend_opt.value()[unsafe_offset=0].cpu_meshes):
+        ref cm = rend_opt.value()[unsafe_offset=0].cpu_meshes[ent.mesh_id]
+        var vc = cm.vertex_count()
+        if vc > 0 and len(cm.positions) >= vc * 3:
+            var lo = Vec3(cm.positions[0], cm.positions[1], cm.positions[2])
+            var hi = lo
+            var all_fin = isfinite(lo.x) and isfinite(lo.y) and isfinite(lo.z)
+            if all_fin:
+                for vi in range(1, vc):
+                    var px = cm.positions[vi * 3 + 0]
+                    var py = cm.positions[vi * 3 + 1]
+                    var pz = cm.positions[vi * 3 + 2]
+                    if not (isfinite(px) and isfinite(py) and isfinite(pz)):
+                        all_fin = False
+                        break
+                    if px < lo.x: lo.x = px
+                    if px > hi.x: hi.x = px
+                    if py < lo.y: lo.y = py
+                    if py > hi.y: hi.y = py
+                    if pz < lo.z: lo.z = pz
+                    if pz > hi.z: hi.z = pz
+                if all_fin and (hi.x - lo.x > Float32(1.0e-4) or hi.y - lo.y > Float32(1.0e-4) or hi.z - lo.z > Float32(1.0e-4)):
+                    return (lo, hi)
+    return (-he, he)
+
+
+def _entity_world_aabb(studio: FlintStudioState, eid: Int) -> Tuple[Vec3, Vec3, Vec3]:
+    """Returns `(world_min, world_max, local_half_extents)` for entity `eid`."""
+    ref ent = studio.entities[eid]
+    var lb = _entity_local_bounds(studio, eid)
+    var lmin = lb[0]
+    var lmax = lb[1]
+    var lhe = Vec3(
+        max(Float32(0.05), (lmax.x - lmin.x) * Float32(0.5)),
+        max(Float32(0.05), (lmax.y - lmin.y) * Float32(0.5)),
+        max(Float32(0.05), (lmax.z - lmin.z) * Float32(0.5)),
+    )
+    var sx = ent.scale.x
+    var sy = ent.scale.y
+    var sz = ent.scale.z
+    var xs = [lmin.x * sx, lmax.x * sx]
+    var ys = [lmin.y * sy, lmax.y * sy]
+    var zs = [lmin.z * sz, lmax.z * sz]
+    var first = True
+    var wmin = ent.translation
+    var wmax = ent.translation
+    for ix in range(2):
+        for iy in range(2):
+            for iz in range(2):
+                var wp = ent.translation + ent.rotation.rotate(Vec3(xs[ix], ys[iy], zs[iz]))
+                if first:
+                    wmin = wp
+                    wmax = wp
+                    first = False
+                else:
+                    if wp.x < wmin.x: wmin.x = wp.x
+                    if wp.y < wmin.y: wmin.y = wp.y
+                    if wp.z < wmin.z: wmin.z = wp.z
+                    if wp.x > wmax.x: wmax.x = wp.x
+                    if wp.y > wmax.y: wmax.y = wp.y
+                    if wp.z > wmax.z: wmax.z = wp.z
+    return (wmin, wmax, lhe)
+
+
+def _scene_world_bounds(studio: FlintStudioState, focus_eid: Int = -1) -> Tuple[Vec3, Vec3]:
+    """Computes tight `(min, max)` bounds of `focus_eid` (if valid) or all live visible entities."""
+    if focus_eid >= 0 and focus_eid < len(studio.entities) and studio.entities[focus_eid].alive:
+        var ab = _entity_world_aabb(studio, focus_eid)
+        return (ab[0], ab[1])
+    var first = True
+    var smin = Vec3(-1.0, 0.0, -1.0)
+    var smax = Vec3(1.0, 2.0, 1.0)
+    for i in range(len(studio.entities)):
+        ref e = studio.entities[i]
+        if not e.alive or not e.visible or not e.enabled:
+            continue
+        var ab = _entity_world_aabb(studio, i)
+        if first:
+            smin = ab[0]
+            smax = ab[1]
+            first = False
+        else:
+            smin = Vec3(min(smin.x, ab[0].x), min(smin.y, ab[0].y), min(smin.z, ab[0].z))
+            smax = Vec3(max(smax.x, ab[1].x), max(smax.y, ab[1].y), max(smax.z, ab[1].z))
+    return (smin, smax)
+
+
+def _project_point_cam(
+    pt: Vec3,
+    cam_pos: Vec3,
+    cam_fwd: Vec3,
+    cam_right: Vec3,
+    cam_up: Vec3,
+    fov_y_deg: Float32,
+    aspect: Float32,
+) -> Tuple[Float32, Float32, Float32]:
+    """Projects `pt` into normalized viewport `(u, v, z_view)` with `u, v in [0, 1]` on screen."""
+    var rel = pt - cam_pos
+    var zv = rel.dot(cam_fwd)
+    var xv = rel.dot(cam_right)
+    var yv = rel.dot(cam_up)
+    var denom = zv if zv > Float32(0.01) else Float32(0.01)
+    var tan_y = max(Float32(0.05), tan(fov_y_deg * Float32(0.01745329252 * 0.5)))
+    var tan_x = tan_y * max(Float32(0.1), aspect)
+    var ndc_x = xv / (denom * tan_x)
+    var ndc_y = yv / (denom * tan_y)
+    var u = ndc_x * Float32(0.5) + Float32(0.5)
+    var v = Float32(0.5) - ndc_y * Float32(0.5)
+    return (u, v, zv)
+
+
+def _project_aabb_screen(
+    aabb_min: Vec3,
+    aabb_max: Vec3,
+    cam_pos: Vec3,
+    cam_fwd: Vec3,
+    cam_right: Vec3,
+    cam_up: Vec3,
+    fov_y_deg: Float32,
+    width: Int,
+    height: Int,
+) -> Tuple[Bool, Bool, Float32, Float32, Float32, Float32, Float32, Float32, Float32]:
+    """Returns `(in_frustum, near_clipped, u0, v0, u1, v1, center_u, center_v, area_pct)`."""
+    var aspect = Float32(max(1, width)) / Float32(max(1, height))
+    var near_z = Float32(0.15)
+    var any_in_front = False
+    var any_behind = False
+    var u0 = Float32(10.0)
+    var v0 = Float32(10.0)
+    var u1 = Float32(-10.0)
+    var v1 = Float32(-10.0)
+    var xs = [aabb_min.x, aabb_max.x]
+    var ys = [aabb_min.y, aabb_max.y]
+    var zs = [aabb_min.z, aabb_max.z]
+    for ix in range(2):
+        for iy in range(2):
+            for iz in range(2):
+                var pr = _project_point_cam(
+                    Vec3(xs[ix], ys[iy], zs[iz]), cam_pos, cam_fwd, cam_right, cam_up, fov_y_deg, aspect
+                )
+                if pr[2] >= near_z:
+                    any_in_front = True
+                else:
+                    any_behind = True
+                if pr[0] < u0: u0 = pr[0]
+                if pr[0] > u1: u1 = pr[0]
+                if pr[1] < v0: v0 = pr[1]
+                if pr[1] > v1: v1 = pr[1]
+    var c = (aabb_min + aabb_max) * Float32(0.5)
+    var pc = _project_point_cam(c, cam_pos, cam_fwd, cam_right, cam_up, fov_y_deg, aspect)
+    var cu0 = max(Float32(0.0), min(Float32(1.0), u0))
+    var cv0 = max(Float32(0.0), min(Float32(1.0), v0))
+    var cu1 = max(Float32(0.0), min(Float32(1.0), u1))
+    var cv1 = max(Float32(0.0), min(Float32(1.0), v1))
+    var area_pct = Float32(0.0)
+    var in_frustum = any_in_front and cu1 > cu0 and cv1 > cv0
+    if in_frustum:
+        area_pct = (cu1 - cu0) * (cv1 - cv0) * Float32(100.0)
+    var near_clipped = any_in_front and any_behind and in_frustum
+    return (in_frustum, near_clipped, cu0, cv0, cu1, cv1, pc[0], pc[1], area_pct)
+
+
+def _analyze_frame_telemetry(
+    pixels: List[UInt32],
+    width: Int,
+    height: Int,
+    hero_u: Float32,
+    hero_v: Float32,
+    has_hero: Bool,
+) -> Tuple[Float64, Float64, Float64, Float64, Float64, Float64, Float64, Float64, Float64, Float64]:
+    """Single-pass <2 ms visual telemetry:
+    `(luma_p05, luma_p50, luma_p95, luma_mean, clipped_white_ratio, crushed_black_ratio,
+      sat_mean, sat_spread, edge_contrast_ratio, hero_thirds_offset)`."""
+    var n = min(len(pixels), max(0, width) * max(0, height))
+    if n <= 0 or width <= 0 or height <= 0:
+        return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+
+    var hist = Array[Int, 256](fill=0)
+    var luma_sum = Float64(0.0)
+    var sat_sum = Float64(0.0)
+    var sat_sq_sum = Float64(0.0)
+    var clipped_white = 0
+    var crushed_black = 0
+    var edge_sum = Float64(0.0)
+    var edge_cnt = 0
+
+    for y in range(height):
+        var row = y * width
+        for x in range(width):
+            var p = pixels[row + x]
+            var r = Int((p >> 16) & 0xFF)
+            var g = Int((p >> 8) & 0xFF)
+            var b = Int(p & 0xFF)
+            var mx = max(r, max(g, b))
+            var mn = min(r, min(g, b))
+            if mx >= 252:
+                clipped_white += 1
+            if mx <= 5:
+                crushed_black += 1
+            # Rec. 709 integer-scaled luma in [0..255]
+            var lum_i = (54 * r + 183 * g + 19 * b) >> 8
+            hist[max(0, min(255, lum_i))] += 1
+            luma_sum += Float64(lum_i) / 255.0
+            var sat = Float64(mx - mn) / Float64(mx) if mx > 0 else 0.0
+            sat_sum += sat
+            sat_sq_sum += sat * sat
+            if x + 1 < width and y + 1 < height and ((x & 1) == 0) and ((y & 1) == 0):
+                var pr = pixels[row + x + 1]
+                var pd = pixels[(y + 1) * width + x]
+                var lr = (54 * Int((pr >> 16) & 0xFF) + 183 * Int((pr >> 8) & 0xFF) + 19 * Int(pr & 0xFF)) >> 8
+                var ld = (54 * Int((pd >> 16) & 0xFF) + 183 * Int((pd >> 8) & 0xFF) + 19 * Int(pd & 0xFF)) >> 8
+                edge_sum += Float64(abs(lum_i - lr) + abs(lum_i - ld)) / 510.0
+                edge_cnt += 1
+
+    var inv_n = 1.0 / Float64(n)
+    var t05 = max(1, (n * 5) // 100)
+    var t50 = max(1, (n * 50) // 100)
+    var t95 = max(1, (n * 95) // 100)
+    var acc = 0
+    var p05 = 0.0
+    var p50 = 0.0
+    var p95 = 0.0
+    var got05 = False
+    var got50 = False
+    for bi in range(256):
+        acc += hist[bi]
+        if not got05 and acc >= t05:
+            p05 = Float64(bi) / 255.0
+            got05 = True
+        if not got50 and acc >= t50:
+            p50 = Float64(bi) / 255.0
+            got50 = True
+        if acc >= t95:
+            p95 = Float64(bi) / 255.0
+            break
+
+    var luma_mean = luma_sum * inv_n
+    var sat_mean = sat_sum * inv_n
+    var sat_var = max(0.0, sat_sq_sum * inv_n - sat_mean * sat_mean)
+    var sat_spread = sqrt(sat_var)
+    var edge_contrast = edge_sum / Float64(max(1, edge_cnt))
+    var thirds_off = 0.0
+    if has_hero and isfinite(hero_u) and isfinite(hero_v):
+        var best_d = 10.0
+        var tu = [1.0 / 3.0, 2.0 / 3.0]
+        var tv = [1.0 / 3.0, 2.0 / 3.0]
+        for iu in range(2):
+            for iv in range(2):
+                var du = Float64(hero_u) - tu[iu]
+                var dv = Float64(hero_v) - tv[iv]
+                best_d = min(best_d, sqrt(du * du + dv * dv))
+        thirds_off = best_d
+
+    return (
+        p05,
+        p50,
+        p95,
+        luma_mean,
+        Float64(clipped_white) * inv_n,
+        Float64(crushed_black) * inv_n,
+        sat_mean,
+        sat_spread,
+        edge_contrast,
+        thirds_off,
+    )
+
+
+def _blit_pixels_into_canvas(
+    mut canvas: SimdCanvas,
+    pixels: List[UInt32],
+    src_w: Int,
+    src_h: Int,
+    dst_x: Int,
+    dst_y: Int,
+    dst_w: Int,
+    dst_h: Int,
+):
+    """Blits `pixels` (`src_w x src_h`) into `canvas` at `(dst_x, dst_y, dst_w, dst_h)` with clean scaling."""
+    if src_w <= 0 or src_h <= 0 or dst_w <= 0 or dst_h <= 0 or len(pixels) < src_w * src_h:
+        return
+    for dy in range(dst_h):
+        var cy = dst_y + dy
+        if cy < 0 or cy >= canvas.height:
+            continue
+        var sy = min(src_h - 1, (dy * src_h) // dst_h)
+        var srow = sy * src_w
+        var drow = cy * canvas.width
+        for dx in range(dst_w):
+            var cx = dst_x + dx
+            if cx < 0 or cx >= canvas.width:
+                continue
+            var sx = min(src_w - 1, (dx * src_w) // dst_w)
+            canvas.pixels[drow + cx] = pixels[srow + sx] | UInt32(0xFF000000)
+
+
+def _resolve_entity_ref(
+    studio: FlintStudioState,
+    doc: JsonDocument,
+    node: Int,
+    id_key: String = "entity_id",
+    ed_key: String = "editor_id",
+) -> Int:
+    """Resolves an entity slot preferring stable `editor_id` over legacy `entity_id`."""
+    if node < 0 or node >= len(doc.nodes) or doc.nodes[node].kind != 5:
+        return -1
+    var ed_n = doc.object_get(node, ed_key)
+    if ed_n >= 0:
+        var ep = _parse_strict_json_int(doc, ed_n)
+        if ep[0] and ep[1] > 0:
+            return studio.slot_for_editor_id(UInt64(ep[1]))
+    var id_n = doc.object_get(node, id_key)
+    if id_n >= 0:
+        var ip = _parse_strict_json_int(doc, id_n)
+        if ip[0] and studio.is_alive_id(ip[1]):
+            return ip[1]
+    return -1
+
+
+def _tweak_kind_name(kind: Int) -> String:
+    if kind == TWEAK_NUMBER:
+        return "number"
+    if kind == TWEAK_INTEGER:
+        return "integer"
+    if kind == TWEAK_TOGGLE:
+        return "toggle"
+    if kind == TWEAK_CHOICE:
+        return "choice"
+    if kind == TWEAK_ACTION:
+        return "action"
+    return "unknown"
+
+
+def _append_tweaks_from_panel(
+    panel: TweakPanel,
+    source_tag: String,
+    group_filter: String,
+    mut seen_names: List[String],
+    mut items_json: String,
+    mut count: Int,
+):
+    for i in range(len(panel.tweaks)):
+        ref t = panel.tweaks[i]
+        if t.name in seen_names:
+            continue
+        var grp = t.group()
+        if group_filter.byte_length() > 0 and grp != group_filter:
+            continue
+        seen_names.append(t.name)
+        if count > 0:
+            items_json += ","
+        var opts_json = String("[")
+        for oi in range(len(t.options)):
+            if oi > 0:
+                opts_json += ","
+            opts_json += json_quote(t.options[oi])
+        opts_json += "]"
+        items_json += (
+            '{"name":' + json_quote(t.name)
+            + ',"group":' + json_quote(grp)
+            + ',"kind":' + json_quote(_tweak_kind_name(t.kind))
+            + ',"value":' + _fmt_json_f64(Float64(t.value))
+            + ',"shown_value":' + json_quote(t.shown_value())
+            + ',"default":' + _fmt_json_f64(Float64(t.default))
+            + ',"min":' + _fmt_json_f64(Float64(t.min_value))
+            + ',"max":' + _fmt_json_f64(Float64(t.max_value))
+            + ',"step":' + _fmt_json_f64(Float64(t.step))
+            + ',"options":' + opts_json
+            + ',"dirty":' + ("true" if t.dirty else "false")
+            + ',"source":' + json_quote(source_tag) + "}"
+        )
+        count += 1
+
+
+def _extract_markdown_section(md: String, section_query: String) -> String:
+    """Returns a section-indexed table of contents + requested section (or full doc when `section_query` is empty)."""
+    var q = String(section_query.strip()).lower()
+    var lines = md.split("\n")
+    var toc = String("# Flint Art Recipes — Section Index\n")
+    var section_body = String("")
+    var in_match = False
+    for i in range(len(lines)):
+        var ln = String(lines[i])
+        if ln.startswith("## "):
+            var heading = String(ln[byte=3:ln.byte_length()])
+            toc += "- " + heading + "\n"
+            if q.byte_length() > 0:
+                in_match = heading.lower().find(q) >= 0
+        if in_match:
+            section_body += ln + "\n"
+    if q.byte_length() > 0 and section_body.byte_length() > 0:
+        return toc + "\n" + section_body
+    if md.byte_length() > 24000:
+        return toc + "\n" + String(md[byte=0:24000]) + "\n... (use flint://docs/art_recipes#<section> to read a specific section)\n"
+    return toc + "\n" + md
+
+
+def _entity_unoccluded_in_view(
+    studio: FlintStudioState,
+    eid: Int,
+    cam_pos: Vec3,
+    cam_fwd: Vec3,
+    cam_right: Vec3,
+    cam_up: Vec3,
+    fov_y_deg: Float32,
+    tile_w: Int,
+    tile_h: Int,
+    su: Float32,
+    sv: Float32,
+    has_renderer: Bool,
+    ren_ptr: Int,
+    inst_to_ent: List[Int],
+) -> Bool:
+    """Checks entity visibility at `(su, sv)` using VisBuffer `picking.mojo` on active Vulkan, or raycast fallback."""
+    if su < Float32(0.0) or su > Float32(1.0) or sv < Float32(0.0) or sv > Float32(1.0):
+        return False
+    # Exercise VisBuffer pick decoding directly when Vulkan renderer has a valid VisBuffer
+    if has_renderer and ren_ptr != 0:
+        ref ren = Pointer[FlintAaaVulkanRenderer, MutAnyOrigin](unsafe_from_address=ren_ptr)[unsafe_offset=0]
+        if ren.active and ren.vis_img.image != 0 and ren.depth_img.image != 0:
+            var px = max(0, min(ren.output_w - 1, Int(su * Float32(ren.output_w))))
+            var py = max(0, min(ren.output_h - 1, Int(sv * Float32(ren.output_h))))
+            var picker = VisBufferGpuPicker()
+            var pick = picker.pick_viewport(ren, px, py, inst_to_ent)
+            picker.shutdown(ren)
+            if pick.hit:
+                return pick.entity_id == eid
+    # Software / headless VisBuffer-consistent visibility check via exact raycast from tile camera
+    var aspect = Float32(max(1, tile_w)) / Float32(max(1, tile_h))
+    var tan_y = max(Float32(0.05), tan(fov_y_deg * Float32(0.01745329252 * 0.5)))
+    var tan_x = tan_y * aspect
+    var ndc_x = su * Float32(2.0) - Float32(1.0)
+    var ndc_y = Float32(1.0) - sv * Float32(2.0)
+    var rdir = (cam_fwd + cam_right * (ndc_x * tan_x) + cam_up * (ndc_y * tan_y)).normalized()
+    var hit = studio.raycast_scene(cam_pos, rdir, Float32(500.0))
+    if hit.hit and hit.entity_id >= 0:
+        if hit.entity_id == eid:
+            # Verify 40-bit VisBuffer roundtrip encoding/decoding consistency (`picking.mojo`)
+            var enc = encode_visbuffer_words(eid, 0, max(0, studio.entities[eid].material_id), 0)
+            var d32 = Float32(0.15) / max(Float32(0.15), hit.distance)
+            var dec = decode_visbuffer_pick(
+                Int(su * Float32(tile_w)),
+                Int(sv * Float32(tile_h)),
+                enc[0],
+                enc[1],
+                d32,
+                tile_w,
+                tile_h,
+                cam_pos,
+                cam_fwd,
+                cam_right,
+                cam_up,
+                fov_y_deg,
+                Float32(0.15),
+            )
+            return dec.hit and dec.entity_id == eid
+        return False
+    return True
+
+
+def _annotate_tile_som(
+    mut canvas: SimdCanvas,
+    ox: Int,
+    oy: Int,
+    tw: Int,
+    th: Int,
+    studio: FlintStudioState,
+    cam_pos: Vec3,
+    cam_fwd: Vec3,
+    cam_right: Vec3,
+    cam_up: Vec3,
+    fov_y_deg: Float32,
+    draw_badges: Bool,
+    has_renderer: Bool,
+    ren_ptr: Int,
+    mut som_json: String,
+    mut som_count: Int,
+    mut cov_json: String,
+    mut cov_count: Int,
+    mut warnings: List[String],
+) -> Tuple[Bool, Float32, Float32]:
+    """Draws Set-of-Mark `[editor_id]` badges for unoccluded entities and collects screen-coverage telemetry.
+    Returns `(has_hero, hero_u, hero_v)` for rule-of-thirds framing telemetry."""
+    var inst_to_ent = List[Int]()
+    var inst_to_bits = List[UInt64]()
+    if has_renderer and ren_ptr != 0:
+        studio.fill_render_instance_entity_maps(inst_to_ent, inst_to_bits)
+
+    var placed_x = List[Int]()
+    var placed_y = List[Int]()
+    var has_hero = False
+    var hero_u = Float32(0.5)
+    var hero_v = Float32(0.5)
+    var best_area = Float32(-1.0)
+
+    for i in range(len(studio.entities)):
+        ref e = studio.entities[i]
+        if not e.alive or not e.visible or not e.enabled:
+            continue
+        var ab = _entity_world_aabb(studio, i)
+        var pr = _project_aabb_screen(ab[0], ab[1], cam_pos, cam_fwd, cam_right, cam_up, fov_y_deg, tw, th)
+        var in_frustum = pr[0]
+        var near_clipped = pr[1]
+        var cu = pr[6]
+        var cv = pr[7]
+        var area_pct = pr[8]
+        var ed_id = studio.editor_id_of(i)
+
+        if not in_frustum:
+            warnings.append("entity_out_of_frustum:" + e.name)
+        if near_clipped:
+            warnings.append("entity_near_clipped:" + e.name)
+
+        var unoccluded = False
+        if in_frustum:
+            unoccluded = _entity_unoccluded_in_view(
+                studio, i, cam_pos, cam_fwd, cam_right, cam_up, fov_y_deg, tw, th, cu, cv, has_renderer, ren_ptr, inst_to_ent
+            )
+
+        if cov_count > 0:
+            cov_json += ","
+        cov_json += (
+            '{"entity_id":' + String(i)
+            + ',"editor_id":' + String(ed_id)
+            + ',"name":' + json_quote(e.name)
+            + ',"in_frustum":' + ("true" if in_frustum else "false")
+            + ',"near_clipped":' + ("true" if near_clipped else "false")
+            + ',"unoccluded":' + ("true" if unoccluded else "false")
+            + ',"screen_area_pct":' + _fmt_json_f64(Float64(area_pct))
+            + ',"screen_bbox":[' + _fmt_json_f64(Float64(pr[2])) + "," + _fmt_json_f64(Float64(pr[3])) + ","
+            + _fmt_json_f64(Float64(pr[4])) + "," + _fmt_json_f64(Float64(pr[5])) + "]}"
+        )
+        cov_count += 1
+
+        if in_frustum and area_pct > best_area:
+            best_area = area_pct
+            has_hero = True
+            hero_u = cu
+            hero_v = cv
+
+        if in_frustum and unoccluded:
+            if som_count > 0:
+                som_json += ","
+            som_json += (
+                '{"editor_id":' + String(ed_id)
+                + ',"entity_id":' + String(i)
+                + ',"name":' + json_quote(e.name)
+                + ',"screen_u":' + _fmt_json_f64(Float64(cu))
+                + ',"screen_v":' + _fmt_json_f64(Float64(cv))
+                + ',"screen_area_pct":' + _fmt_json_f64(Float64(area_pct)) + "}"
+            )
+            som_count += 1
+            if draw_badges:
+                var badge = "[" + String(ed_id) + "]"
+                var bw = badge.byte_length() * 6 + 6
+                var bh = 11
+                var bx = ox + max(2, min(tw - bw - 2, Int(cu * Float32(tw)) - bw // 2))
+                var by = oy + max(16, min(th - bh - 2, Int(cv * Float32(th)) - bh // 2))
+                # Simple overlap avoidance against previous badges
+                for pi in range(len(placed_x)):
+                    if abs(bx - placed_x[pi]) < bw and abs(by - placed_y[pi]) < bh + 2:
+                        by = min(oy + th - bh - 2, placed_y[pi] + bh + 2)
+                placed_x.append(bx)
+                placed_y.append(by)
+                canvas.draw_rect(bx, by, bw, bh, UInt32(0xFF0E1420))
+                canvas.draw_text(bx + 3, by + 2, badge, UInt32(0xFFFACC15), scale=1, shadow=False)
+
+    return (has_hero, hero_u, hero_v)
+
 
 struct McpServerV2(Movable, McpTransportHandler):
     var initialized: Bool
@@ -417,6 +1051,9 @@ struct McpServerV2(Movable, McpTransportHandler):
     `FLINT_MCP_IMPORT_DIRS`). Everything else outside the workspace is refused."""
     var suppress_stdio_on_gpu_init: Bool
     """True in `--mcp-stdio` so lazy headless Vulkan initialization silences fd 1/2."""
+    var _last_inline_images_b64: List[String]
+    var _last_inline_images_mime: List[String]
+    """Transient inline MCP `image` content blocks populated by visual/playtest tools during a single call."""
 
     def __init__(out self, workspace_root: String = ".", auth_token: String = ""):
         self.initialized = False
@@ -466,10 +1103,29 @@ struct McpServerV2(Movable, McpTransportHandler):
         self.cook_helper_exe = String()
         self.import_allow_dirs = List[String]()
         self.suppress_stdio_on_gpu_init = False
+        self._last_inline_images_b64 = List[String]()
+        self._last_inline_images_mime = List[String]()
         var env_dirs = env_value("FLINT_MCP_IMPORT_DIRS")
         if env_dirs.byte_length() > 0:
             for part in env_dirs.split(":"):
                 self.allow_import_dir(String(part))
+
+    def _attach_inline_png(mut self, png_bytes: List[UInt8]) -> Bool:
+        """Encodes `png_bytes` as base64 and attaches an inline MCP `image/png` block if within cap."""
+        if len(png_bytes) == 0 or len(png_bytes) > MAX_MCP_INLINE_IMAGE_BYTES:
+            return False
+        var total_b64 = 0
+        for i in range(len(self._last_inline_images_b64)):
+            total_b64 += self._last_inline_images_b64[i].byte_length()
+        var est_b64 = ((len(png_bytes) + 2) // 3) * 4
+        if total_b64 + est_b64 > (MAX_MCP_MESSAGE_BYTES - 262144):
+            return False
+        var b64 = base64_encode_list(png_bytes)
+        if b64.byte_length() == 0:
+            return False
+        self._last_inline_images_b64.append(b64^)
+        self._last_inline_images_mime.append(String("image/png"))
+        return True
 
     def allow_import_dir(mut self, dir_path: String):
         """Lets `asset.import` read source files below `dir_path` (absolute; symlinks never followed)."""
@@ -1149,6 +1805,7 @@ struct McpServerV2(Movable, McpTransportHandler):
     ) -> Tuple[Bool, String]:
         if (
             tool_name == "ecs.query_entities"
+            or tool_name == "ecs.inspect_components"
             or tool_name == "ecs.spawn_entity"
             or tool_name == "ecs.patch_components"
             or tool_name == "ecs.despawn_entity"
@@ -1157,12 +1814,15 @@ struct McpServerV2(Movable, McpTransportHandler):
             or tool_name == "scene.set_entity_enabled"
             or tool_name == "entity.set_transform"
             or tool_name == "scene.batch_apply"
+            or tool_name == "scene.inspect_semantic"
+            or tool_name == "scene.solve_layout"
         ):
             return self._dispatch_ecs_scene_tool(
                 tool_name, doc, args_node, studio, assets, pool, has_renderer, ren_ptr, record_undo
             )
         if (
             tool_name == "render.capture_viewport"
+            or tool_name == "render.capture_multiview"
             or tool_name == "render.inspect_gpu_frame"
             or tool_name == "render.configure_npr_cel"
             or tool_name == "render.trigger_post_fx"
@@ -1196,7 +1856,11 @@ struct McpServerV2(Movable, McpTransportHandler):
             or tool_name == "nav.query_path"
             or tool_name == "anim.set_state"
             or tool_name == "audio.play"
+            or tool_name == "tweaks.list"
+            or tool_name == "tweaks.set"
             or tool_name == "studio.pie_control"
+            or tool_name == "pie.inject_input"
+            or tool_name == "pie.run_playtest"
             or tool_name == "studio.undo_redo"
             or tool_name == "code.build_hot_reload"
             or tool_name == "code.build_status"
@@ -1697,6 +2361,13 @@ struct McpServerV2(Movable, McpTransportHandler):
             )
 
 
+        if tool_name == "ecs.inspect_components":
+            return self._tool_ecs_inspect_components(doc, args_node, studio)
+        if tool_name == "scene.inspect_semantic":
+            return self._tool_scene_inspect_semantic(doc, args_node, studio)
+        if tool_name == "scene.solve_layout":
+            return self._tool_scene_solve_layout(doc, args_node, studio, record_undo)
+
         return (True, '{"ok":false,"error":' + json_quote("unknown tool: " + tool_name) + "}")
 
     def _dispatch_art_procedural_tool(
@@ -1774,6 +2445,12 @@ struct McpServerV2(Movable, McpTransportHandler):
             if not wrote:
                 return (True, '{"ok":false,"error":"failed to write viewport PNG"}')
 
+            var inline_img = doc.boolean(doc.object_get(args_node, "inline_image") if args_node >= 0 else -1, False)
+            var attached_inline = False
+            if inline_img:
+                var png_bytes = encode_png(pixels, cap_w, cap_h)
+                attached_inline = self._attach_inline_png(png_bytes)
+
             var flip_val = Float64(-1.0)
             var has_flip = False
             if ref_path.byte_length() > 0:
@@ -1787,10 +2464,14 @@ struct McpServerV2(Movable, McpTransportHandler):
                 '{"ok":true,"output_path":' + json_quote(out_path)
                 + ',"width":' + String(cap_w)
                 + ',"height":' + String(cap_h)
+                + ',"inline_image_attached":' + ("true" if attached_inline else "false")
                 + ',"has_flip_diff":' + ("true" if has_flip else "false")
                 + ',"flip_mean":' + _fmt_json_f64(max(Float64(0.0), flip_val)) + "}",
             )
 
+
+        if tool_name == "render.capture_multiview":
+            return self._tool_render_capture_multiview(doc, args_node, studio, assets, has_renderer, ren_ptr)
 
         # 6. render.inspect_gpu_frame
         if tool_name == "render.inspect_gpu_frame":
@@ -4499,7 +5180,1893 @@ struct McpServerV2(Movable, McpTransportHandler):
             )
 
 
+        if tool_name == "tweaks.list":
+            return self._tool_tweaks_list(doc, args_node, studio)
+        if tool_name == "tweaks.set":
+            return self._tool_tweaks_set(doc, args_node, studio)
+        if tool_name == "pie.inject_input":
+            return self._tool_pie_inject_input(doc, args_node, studio)
+        if tool_name == "pie.run_playtest":
+            return self._tool_pie_run_playtest(doc, args_node, studio)
+
         return (True, '{"ok":false,"error":' + json_quote("unknown tool: " + tool_name) + "}")
+
+    @no_inline
+    def _tool_ecs_inspect_components(self, doc: JsonDocument, args_node: Int, studio: FlintStudioState) -> Tuple[Bool, String]:
+        var eid = _resolve_entity_ref(studio, doc, args_node, "entity_id", "editor_id")
+        if eid < 0 or not studio.is_alive_id(eid):
+            return (True, '{"ok":false,"error":"invalid or non-existent entity_id / editor_id"}')
+        var ent = studio.resolve_entity(eid)
+        if not ent.valid() or not studio.app.world.is_alive(ent):
+            return (True, '{"ok":false,"error":"entity is not alive in ECS world"}')
+        var sorted_idx = studio.registry.sorted_entry_indices()
+        var comps_json = String("{")
+        var pod_names_json = String("[")
+        var comp_cnt = 0
+        var pod_cnt = 0
+        for si in range(len(sorted_idx)):
+            var ridx = sorted_idx[si]
+            if not studio.registry.has_on_entity(ridx, studio.app.world, ent):
+                continue
+            var cjson = String("")
+            if not studio.registry.write_entity_json(ridx, studio.app.world, ent, cjson):
+                continue
+            ref entry = studio.registry.entries[ridx]
+            if comp_cnt > 0:
+                comps_json += ","
+            comps_json += json_quote(entry.schema_name) + ":" + (cjson if cjson.byte_length() > 0 else String("{}"))
+            comp_cnt += 1
+            if entry.is_pod:
+                if pod_cnt > 0:
+                    pod_names_json += ","
+                pod_names_json += json_quote(entry.schema_name)
+                pod_cnt += 1
+        comps_json += "}"
+        pod_names_json += "]"
+        return (
+            False,
+            '{"ok":true,"entity_id":' + String(eid)
+            + ',"editor_id":' + String(studio.editor_id_of(eid))
+            + ',"name":' + json_quote(studio.entities[eid].name)
+            + ',"visible":' + ("true" if studio.entities[eid].visible else "false")
+            + ',"enabled":' + ("true" if studio.entities[eid].enabled else "false")
+            + ',"component_count":' + String(comp_cnt)
+            + ',"pod_components":' + pod_names_json
+            + ',"components":' + comps_json + "}",
+        )
+
+
+
+    @no_inline
+    def _tool_scene_inspect_semantic(self, doc: JsonDocument, args_node: Int, studio: FlintStudioState) -> Tuple[Bool, String]:
+        var focus_eid = _resolve_entity_ref(studio, doc, args_node, "focus_entity_id", "focus_editor_id")
+        if focus_eid < 0:
+            focus_eid = _resolve_entity_ref(studio, doc, args_node, "entity_id", "editor_id")
+        var rad_r = _parse_finite_f32_arg(doc, doc.object_get(args_node, "radius_m") if args_node >= 0 else -1, Float32(50.0))
+        if not rad_r[0] or rad_r[1] <= Float32(0.0):
+            return (True, '{"ok":false,"error":"radius_m must be a positive finite number"}')
+        var radius_m = rad_r[1]
+        var max_ents = max(1, min(256, doc.integer(doc.object_get(args_node, "max_entities") if args_node >= 0 else -1, 64)))
+        var max_rels = max(0, min(512, doc.integer(doc.object_get(args_node, "max_relations") if args_node >= 0 else -1, 128)))
+
+        var phys_opt = studio.app.resources.get_ptr[PhysicsWorld]()
+        var sync_opt = studio.app.resources.get_ptr[PhysicsSyncStateResource]()
+        var nav_opt = studio.app.resources.get_ptr[NavPluginStateResource]()
+        var has_nav = Bool(nav_opt) and nav_opt.value()[unsafe_offset=0].navmesh.poly_count() > 0
+
+        # Collect live light emitters for irradiance estimation
+        var light_pos = List[Vec3]()
+        var light_rad = List[Float32]()
+        var light_pow = List[Float32]()
+        for li in range(len(studio.entities)):
+            if not studio.entities[li].alive or not studio.entities[li].enabled:
+                continue
+            var le = studio.resolve_entity(li)
+            if not le.valid():
+                continue
+            var pl_opt = studio.app.world.get_ptr[PointLightComponent](le)
+            if pl_opt and pl_opt.value()[unsafe_offset=0].enabled:
+                ref pl = pl_opt.value()[unsafe_offset=0]
+                var lum = Float32(0.2126) * pl.radiance.x + Float32(0.7152) * pl.radiance.y + Float32(0.0722) * pl.radiance.z
+                light_pos.append(studio.entities[li].translation)
+                light_rad.append(max(Float32(0.5), pl.radius))
+                light_pow.append(max(Float32(0.0), lum))
+            var sl_opt = studio.app.world.get_ptr[SpotLightComponent](le)
+            if sl_opt and sl_opt.value()[unsafe_offset=0].enabled:
+                ref sl = sl_opt.value()[unsafe_offset=0]
+                var lum = Float32(0.2126) * sl.radiance.x + Float32(0.7152) * sl.radiance.y + Float32(0.0722) * sl.radiance.z
+                light_pos.append(studio.entities[li].translation)
+                light_rad.append(max(Float32(0.5), sl.range))
+                light_pow.append(max(Float32(0.0), lum))
+
+        var sun_lum = (
+            Float32(0.2126) * studio.art_env.sun_radiance.x
+            + Float32(0.7152) * studio.art_env.sun_radiance.y
+            + Float32(0.0722) * studio.art_env.sun_radiance.z
+        )
+        var amb_irrad = max(Float32(0.0), sun_lum * Float32(0.35) + studio.art_env.ibl_intensity * Float32(0.5))
+
+        var focus_center = studio.entities[focus_eid].translation if (focus_eid >= 0 and studio.is_alive_id(focus_eid)) else Vec3()
+        var has_focus = focus_eid >= 0 and studio.is_alive_id(focus_eid)
+
+        # Gather scoped live entities & world AABBs
+        var eids = List[Int]()
+        var aabb_mins = List[Vec3]()
+        var aabb_maxs = List[Vec3]()
+        var body_ids = List[Int]()
+        var body_to_eid = Dict[Int, Int]()
+
+        for i in range(len(studio.entities)):
+            ref e = studio.entities[i]
+            if not e.alive or not e.enabled:
+                continue
+            if has_focus and (e.translation - focus_center).length() > radius_m:
+                continue
+            if len(eids) >= max_ents:
+                break
+            var ab = _entity_world_aabb(studio, i)
+            var bid = -1
+            if sync_opt:
+                var ent_h = studio.resolve_entity(i)
+                if ent_h.valid():
+                    var s_opt = sync_opt.value()[unsafe_offset=0].entity_to_slot.get(ent_h.to_bits())
+                    if s_opt and s_opt.value() >= 0 and s_opt.value() < len(sync_opt.value()[unsafe_offset=0].tracked):
+                        bid = sync_opt.value()[unsafe_offset=0].tracked[s_opt.value()].body_id
+            if bid >= 0:
+                body_to_eid[bid] = i
+            eids.append(i)
+            aabb_mins.append(ab[0])
+            aabb_maxs.append(ab[1])
+            body_ids.append(bid)
+
+        var floating_count = 0
+        var buried_count = 0
+        var off_frustum_count = 0
+        var unlit_count = 0
+        var nav_walkable_count = 0
+
+        var ents_json = String("[")
+        for k in range(len(eids)):
+            var eid = eids[k]
+            ref e = studio.entities[eid]
+            var ed_id = studio.editor_id_of(eid)
+            var lo = aabb_mins[k]
+            var hi = aabb_maxs[k]
+            var sz = hi - lo
+            var ctr = (lo + hi) * Float32(0.5)
+            var self_bid = body_ids[k]
+
+            # Downward grounding audit via PhysicsWorld.raycast + proxy/ground check
+            var ray_origin = Vec3(ctr.x, lo.y + Float32(0.02), ctr.z)
+            var best_gap = Float32(1.0e9)
+            var rest_eid = -1
+            var rest_name = String("")
+            if phys_opt:
+                var phit = phys_opt.value()[unsafe_offset=0].raycast(
+                    ray_origin, Vec3(0.0, -1.0, 0.0), Float32(500.0), ignore_body_id=self_bid
+                )
+                if phit.hit:
+                    var g = max(Float32(0.0), phit.distance - Float32(0.02))
+                    if g < best_gap:
+                        best_gap = g
+                        if phit.body_id == studio._ground_body_id:
+                            rest_eid = -2
+                            rest_name = "__ground_plane__"
+                        else:
+                            var mapped = body_to_eid.get(phit.body_id, -1)
+                            rest_eid = mapped
+                            rest_name = studio.entities[mapped].name if (mapped >= 0 and studio.is_alive_id(mapped)) else String("physics_body")
+            # Check other entities' top faces in case colliders are disabled or proxy-only
+            for j in range(len(eids)):
+                if j == k:
+                    continue
+                var olo = aabb_mins[j]
+                var ohi = aabb_maxs[j]
+                if ctr.x >= olo.x and ctr.x <= ohi.x and ctr.z >= olo.z and ctr.z <= ohi.z:
+                    if ohi.y <= lo.y + Float32(0.025):
+                        var g = max(Float32(0.0), lo.y - ohi.y)
+                        if g < best_gap:
+                            best_gap = g
+                            rest_eid = eids[j]
+                            rest_name = studio.entities[eids[j]].name
+            if studio.has_ground_plane and studio.ground_plane_y <= lo.y + Float32(0.025):
+                var gg = max(Float32(0.0), lo.y - studio.ground_plane_y)
+                if gg < best_gap:
+                    best_gap = gg
+                    rest_eid = -2
+                    rest_name = "__ground_plane__"
+
+            var ent_h = studio.resolve_entity(eid)
+            var is_light = ent_h.valid() and (
+                studio.app.world.has[PointLightComponent](ent_h) or studio.app.world.has[SpotLightComponent](ent_h)
+            )
+            var has_support = best_gap < Float32(1.0e8)
+            var gap_out = best_gap if has_support else Float32(-1.0)
+            var is_floating = (not is_light) and ((not has_support) or best_gap > Float32(0.02))
+            var is_buried = (not is_light) and studio.has_ground_plane and (lo.y < studio.ground_plane_y - Float32(0.02))
+            if is_floating:
+                floating_count += 1
+            if is_buried:
+                buried_count += 1
+
+            # Frustum coverage
+            var pr = _project_aabb_screen(
+                lo, hi, studio.cam_pos, studio.cam_fwd, studio.cam_right, studio.cam_up, studio.fov_y_deg, 1280, 720
+            )
+            if not pr[0] and e.visible:
+                off_frustum_count += 1
+
+            # Dominant light irradiance estimate
+            var irrad = amb_irrad
+            for li in range(len(light_pos)):
+                var d = (ctr - light_pos[li]).length()
+                if d <= light_rad[li] * Float32(1.5):
+                    var atten = Float32(1.0) / (Float32(1.0) + d * d)
+                    irrad += light_pow[li] * atten
+            var is_unlit = (not is_light) and e.visible and irrad < Float32(0.05)
+            if is_unlit:
+                unlit_count += 1
+
+            # NavMesh walkability
+            var nav_walkable = False
+            var nav_poly = -1
+            var nav_pt = Vec3(ctr.x, lo.y, ctr.z)
+            if has_nav:
+                var np = nav_opt.value()[unsafe_offset=0].navmesh.find_nearest_poly(Vec3(ctr.x, lo.y, ctr.z), Float32(2.5))
+                nav_poly = np[0]
+                nav_pt = np[1]
+                nav_walkable = nav_poly >= 0
+                if nav_walkable:
+                    nav_walkable_count += 1
+
+            var rest_ed = studio.editor_id_of(rest_eid) if (rest_eid >= 0 and studio.is_alive_id(rest_eid)) else UInt64(0)
+            if k > 0:
+                ents_json += ","
+            ents_json += (
+                '{"entity_id":' + String(eid)
+                + ',"editor_id":' + String(ed_id)
+                + ',"name":' + json_quote(e.name)
+                + ',"aabb_min":' + _fmt_vec3_json(lo)
+                + ',"aabb_max":' + _fmt_vec3_json(hi)
+                + ',"aabb_size":' + _fmt_vec3_json(sz)
+                + ',"resting_on_entity_id":' + String(rest_eid)
+                + ',"resting_on_editor_id":' + String(rest_ed)
+                + ',"resting_on_name":' + json_quote(rest_name)
+                + ',"ground_gap_m":' + _fmt_json_f64(Float64(gap_out))
+                + ',"floating":' + ("true" if is_floating else "false")
+                + ',"buried":' + ("true" if is_buried else "false")
+                + ',"in_frustum":' + ("true" if pr[0] else "false")
+                + ',"near_clipped":' + ("true" if pr[1] else "false")
+                + ',"screen_bbox":[' + _fmt_json_f64(Float64(pr[2])) + "," + _fmt_json_f64(Float64(pr[3])) + ","
+                + _fmt_json_f64(Float64(pr[4])) + "," + _fmt_json_f64(Float64(pr[5])) + "]"
+                + ',"screen_area_pct":' + _fmt_json_f64(Float64(pr[8]))
+                + ',"irradiance":' + _fmt_json_f64(Float64(irrad))
+                + ',"unlit":' + ("true" if is_unlit else "false")
+                + ',"nav_walkable":' + ("true" if nav_walkable else "false")
+                + ',"nav_poly_id":' + String(nav_poly)
+                + ',"nav_nearest_pos":' + _fmt_vec3_json(nav_pt) + "}"
+            )
+        ents_json += "]"
+
+        # Interpenetration diagnostics (PhysicsWorld.overlap_aabb + exact AABB overlap depth)
+        var pens_json = String("[")
+        var pen_cnt = 0
+        for i in range(len(eids)):
+            # Query broadphase overlap_aabb when physics world is present
+            var phys_overlaps = List[Int]()
+            if phys_opt:
+                phys_overlaps = phys_opt.value()[unsafe_offset=0].overlap_aabb(
+                    aabb_mins[i], aabb_maxs[i], ignore_body_id=body_ids[i]
+                )
+            _ = len(phys_overlaps)
+            for j in range(i + 1, len(eids)):
+                var ox = min(aabb_maxs[i].x, aabb_maxs[j].x) - max(aabb_mins[i].x, aabb_mins[j].x)
+                var oy = min(aabb_maxs[i].y, aabb_maxs[j].y) - max(aabb_mins[i].y, aabb_mins[j].y)
+                var oz = min(aabb_maxs[i].z, aabb_maxs[j].z) - max(aabb_mins[i].z, aabb_mins[j].z)
+                if ox > Float32(0.005) and oy > Float32(0.005) and oz > Float32(0.005):
+                    var depth = min(ox, min(oy, oz))
+                    var vol = ox * oy * oz
+                    if pen_cnt > 0:
+                        pens_json += ","
+                    pens_json += (
+                        '{"a_entity_id":' + String(eids[i])
+                        + ',"a_editor_id":' + String(studio.editor_id_of(eids[i]))
+                        + ',"a_name":' + json_quote(studio.entities[eids[i]].name)
+                        + ',"b_entity_id":' + String(eids[j])
+                        + ',"b_editor_id":' + String(studio.editor_id_of(eids[j]))
+                        + ',"b_name":' + json_quote(studio.entities[eids[j]].name)
+                        + ',"depth_m":' + _fmt_json_f64(Float64(depth))
+                        + ',"overlap_volume_m3":' + _fmt_json_f64(Float64(vol)) + "}"
+                    )
+                    pen_cnt += 1
+        pens_json += "]"
+
+        # Pairwise symbolic spatial relations
+        var rels_json = String("[")
+        var rel_cnt = 0
+        for i in range(len(eids)):
+            if rel_cnt >= max_rels:
+                break
+            var ca = (aabb_mins[i] + aabb_maxs[i]) * Float32(0.5)
+            for j in range(i + 1, len(eids)):
+                if rel_cnt >= max_rels:
+                    break
+                var cb = (aabb_mins[j] + aabb_maxs[j]) * Float32(0.5)
+                var dist = (ca - cb).length()
+                if dist > radius_m:
+                    continue
+                var tags = List[String]()
+                var xz_ov = (
+                    aabb_maxs[i].x >= aabb_mins[j].x and aabb_mins[i].x <= aabb_maxs[j].x
+                    and aabb_maxs[i].z >= aabb_mins[j].z and aabb_mins[i].z <= aabb_maxs[j].z
+                )
+                if xz_ov and abs(aabb_mins[i].y - aabb_maxs[j].y) <= Float32(0.05):
+                    tags.append(String("on_top_of"))
+                elif xz_ov and abs(aabb_mins[j].y - aabb_maxs[i].y) <= Float32(0.05):
+                    tags.append(String("supports"))
+                if (
+                    aabb_mins[i].x >= aabb_mins[j].x and aabb_maxs[i].x <= aabb_maxs[j].x
+                    and aabb_mins[i].y >= aabb_mins[j].y and aabb_maxs[i].y <= aabb_maxs[j].y
+                    and aabb_mins[i].z >= aabb_mins[j].z and aabb_maxs[i].z <= aabb_maxs[j].z
+                ):
+                    tags.append(String("inside_bounds"))
+                var cam_dx = (ca - cb).dot(studio.cam_right)
+                var cam_dz = (ca - cb).dot(studio.cam_fwd)
+                if cam_dx < Float32(-0.1):
+                    tags.append(String("camera_left_of"))
+                elif cam_dx > Float32(0.1):
+                    tags.append(String("camera_right_of"))
+                if cam_dz < Float32(-0.1):
+                    tags.append(String("camera_in_front_of"))
+                elif cam_dz > Float32(0.1):
+                    tags.append(String("camera_behind"))
+                var tjson = String("[")
+                for ti in range(len(tags)):
+                    if ti > 0:
+                        tjson += ","
+                    tjson += json_quote(tags[ti])
+                tjson += "]"
+                if rel_cnt > 0:
+                    rels_json += ","
+                rels_json += (
+                    '{"a_entity_id":' + String(eids[i])
+                    + ',"a_editor_id":' + String(studio.editor_id_of(eids[i]))
+                    + ',"a_name":' + json_quote(studio.entities[eids[i]].name)
+                    + ',"b_entity_id":' + String(eids[j])
+                    + ',"b_editor_id":' + String(studio.editor_id_of(eids[j]))
+                    + ',"b_name":' + json_quote(studio.entities[eids[j]].name)
+                    + ',"distance_m":' + _fmt_json_f64(Float64(dist))
+                    + ',"relations":' + tjson + "}"
+                )
+                rel_cnt += 1
+        rels_json += "]"
+
+        return (
+            False,
+            '{"ok":true,"entity_count":' + String(len(eids))
+            + ',"floating_count":' + String(floating_count)
+            + ',"buried_count":' + String(buried_count)
+            + ',"penetration_count":' + String(pen_cnt)
+            + ',"off_frustum_count":' + String(off_frustum_count)
+            + ',"unlit_count":' + String(unlit_count)
+            + ',"navmesh_baked":' + ("true" if has_nav else "false")
+            + ',"nav_walkable_count":' + String(nav_walkable_count)
+            + ',"entities":' + ents_json
+            + ',"penetrations":' + pens_json
+            + ',"relations":' + rels_json
+            + ',"state_hash":' + json_quote(String(studio.state_hash())) + "}",
+        )
+
+
+
+    @no_inline
+    def _tool_scene_solve_layout(
+        mut self, doc: JsonDocument, args_node: Int, mut studio: FlintStudioState, record_undo: Bool
+    ) -> Tuple[Bool, String]:
+        var dry_run = doc.boolean(doc.object_get(args_node, "dry_run") if args_node >= 0 else -1, False)
+        if not dry_run and studio.pie.mode != PIE_STOPPED:
+            return (True, '{"ok":false,"error":"scene.solve_layout requires PIE to be stopped unless dry_run=true"}')
+        var seed = max(1, doc.integer(doc.object_get(args_node, "seed") if args_node >= 0 else -1, 1))
+        var settle_ticks = max(0, min(120, doc.integer(doc.object_get(args_node, "settle_ticks") if args_node >= 0 else -1, 0)))
+
+        # Resolve movable target entity slots
+        var movable_eids = List[Int]()
+        var ed_arr = doc.object_get(args_node, "editor_ids") if args_node >= 0 else -1
+        if ed_arr >= 0 and doc.nodes[ed_arr].kind == 4:
+            for i in range(doc.array_size(ed_arr)):
+                var ep = _parse_strict_json_int(doc, doc.at(ed_arr, i))
+                if ep[0] and ep[1] > 0:
+                    var sl = studio.slot_for_editor_id(UInt64(ep[1]))
+                    if sl >= 0 and sl not in movable_eids:
+                        movable_eids.append(sl)
+        var id_arr = Self._first_arg_node(doc, args_node, "entity_ids", "targets")
+        if id_arr >= 0 and doc.nodes[id_arr].kind == 4:
+            for i in range(doc.array_size(id_arr)):
+                var it = doc.at(id_arr, i)
+                if doc.nodes[it].kind == 2:
+                    var ip = _parse_strict_json_int(doc, it)
+                    if ip[0]:
+                        if studio.is_alive_id(ip[1]) and ip[1] not in movable_eids:
+                            movable_eids.append(ip[1])
+                        else:
+                            var sl = studio.slot_for_editor_id(UInt64(max(0, ip[1])))
+                            if sl >= 0 and sl not in movable_eids:
+                                movable_eids.append(sl)
+                elif doc.nodes[it].kind == 5:
+                    var sl = _resolve_entity_ref(studio, doc, it, "entity_id", "editor_id")
+                    if sl >= 0 and sl not in movable_eids:
+                        movable_eids.append(sl)
+        if len(movable_eids) == 0:
+            var single = _resolve_entity_ref(studio, doc, args_node, "entity_id", "editor_id")
+            if single >= 0:
+                movable_eids.append(single)
+        if len(movable_eids) == 0:
+            return (True, '{"ok":false,"error":"at least one movable target in targets, entity_ids, or editor_ids is required"}')
+
+        # Parse arrangement
+        var arr = LayoutArrangement()
+        var arr_node = doc.object_get(args_node, "arrangement") if args_node >= 0 else -1
+        var surf_mesh_ptr = 0
+        if arr_node >= 0 and doc.nodes[arr_node].kind == 5:
+            var ak = String(Self._first_str_arg5(doc, arr_node, "kind", "type", "mode").strip()).lower()
+            if ak == "ring_around":
+                arr.kind = ARRANGE_RING_AROUND
+            elif ak == "grid_on":
+                arr.kind = ARRANGE_GRID_ON
+            elif ak == "along_path":
+                arr.kind = ARRANGE_ALONG_PATH
+            elif ak == "scatter_on":
+                arr.kind = ARRANGE_SCATTER_ON
+            arr.target_entity_id = _resolve_entity_ref(studio, doc, arr_node, "target_entity_id", "target_editor_id")
+            if arr.target_entity_id < 0:
+                arr.target_entity_id = _resolve_entity_ref(studio, doc, arr_node, "surface_entity_id", "surface_editor_id")
+            var cn = Self._first_arg_node(doc, arr_node, "center", "origin")
+            if cn >= 0:
+                var cr = _parse_vec3_arg(doc, cn, Vec3())
+                if cr[0]:
+                    arr.center = cr[1]
+                    arr.has_center = True
+            arr.radius_m = _parse_finite_f32_arg(doc, doc.object_get(arr_node, "radius_m"), Float32(3.0))[1]
+            if doc.object_get(arr_node, "radius") >= 0:
+                arr.radius_m = _parse_finite_f32_arg(doc, doc.object_get(arr_node, "radius"), arr.radius_m)[1]
+            arr.start_angle_deg = _parse_finite_f32_arg(doc, doc.object_get(arr_node, "start_angle_deg"), Float32(0.0))[1]
+            arr.face_inward = doc.boolean(doc.object_get(arr_node, "face_inward"), True)
+            arr.cols = doc.integer(doc.object_get(arr_node, "cols"), 0)
+            arr.rows = doc.integer(doc.object_get(arr_node, "rows"), 0)
+            arr.spacing_x = _parse_finite_f32_arg(doc, doc.object_get(arr_node, "spacing_x"), Float32(1.5))[1]
+            arr.spacing_z = _parse_finite_f32_arg(doc, doc.object_get(arr_node, "spacing_z"), Float32(1.5))[1]
+            arr.margin_m = _parse_finite_f32_arg(doc, doc.object_get(arr_node, "margin_m"), Float32(0.0))[1]
+            arr.align_tangent = doc.boolean(doc.object_get(arr_node, "align_tangent"), True)
+            arr.min_dist = _parse_finite_f32_arg(doc, doc.object_get(arr_node, "min_dist"), Float32(0.75))[1]
+            arr.align_normal = doc.boolean(doc.object_get(arr_node, "align_normal"), False)
+            arr.yaw_jitter = _parse_finite_f32_arg(doc, doc.object_get(arr_node, "yaw_jitter"), Float32(180.0))[1]
+            var wp_n = doc.object_get(arr_node, "waypoints")
+            if wp_n >= 0 and doc.nodes[wp_n].kind == 4:
+                for wi in range(doc.array_size(wp_n)):
+                    var wr = _parse_vec3_arg(doc, doc.at(wp_n, wi), Vec3())
+                    if wr[0]:
+                        arr.waypoints.append(wr[1])
+            if arr.kind == ARRANGE_SCATTER_ON and arr.target_entity_id >= 0 and studio.is_alive_id(arr.target_entity_id):
+                var rend_opt = studio.app.resources.get_ptr[ScalableRenderer]()
+                var smid = studio.entities[arr.target_entity_id].mesh_id
+                if rend_opt and smid >= 0 and smid < len(rend_opt.value()[unsafe_offset=0].cpu_meshes):
+                    surf_mesh_ptr = Int(Pointer(to=rend_opt.value()[unsafe_offset=0].cpu_meshes[smid]))
+
+        # Parse constraints array
+        var constraints = List[LayoutConstraint]()
+        var cs_node = doc.object_get(args_node, "constraints") if args_node >= 0 else -1
+        if cs_node >= 0 and doc.nodes[cs_node].kind == 4:
+            for ci in range(doc.array_size(cs_node)):
+                var cn = doc.at(cs_node, ci)
+                if cn < 0 or doc.nodes[cn].kind != 5:
+                    continue
+                var ck = String(Self._first_str_arg5(doc, cn, "kind", "type").strip()).lower()
+                var sub_eid = _resolve_entity_ref(studio, doc, cn, "subject_entity_id", "subject_editor_id")
+                if sub_eid < 0:
+                    sub_eid = _resolve_entity_ref(studio, doc, cn, "entity_id", "editor_id")
+                var tgt_eid = _resolve_entity_ref(studio, doc, cn, "target_entity_id", "target_editor_id")
+                var tpos_n = Self._first_arg_node(doc, cn, "target_pos", "from", "target")
+                var tpos_r = _parse_vec3_arg(doc, tpos_n, Vec3())
+                var has_tpos = tpos_n >= 0 and doc.nodes[tpos_n].kind == 4 and tpos_r[0]
+                if ck == "on_top_of":
+                    var mg = _parse_finite_f32_arg(doc, doc.object_get(cn, "margin_m"), Float32(0.0))[1]
+                    var an = doc.boolean(doc.object_get(cn, "align_normal"), False)
+                    constraints.append(LayoutConstraint.on_top_of(tgt_eid, sub_eid, mg, an))
+                elif ck == "flush_against":
+                    var face = face_from_string(doc.text(doc.object_get(cn, "face"), "+x"))
+                    var off = _parse_finite_f32_arg(doc, doc.object_get(cn, "offset_m"), Float32(0.0))[1]
+                    constraints.append(LayoutConstraint.flush_against(tgt_eid, face, off, sub_eid))
+                elif ck == "drop_to_surface":
+                    var md = _parse_finite_f32_arg(doc, doc.object_get(cn, "max_drop_m"), Float32(25.0))[1]
+                    var mg = _parse_finite_f32_arg(doc, doc.object_get(cn, "margin_m"), Float32(0.0))[1]
+                    constraints.append(LayoutConstraint.drop_to_surface(md, mg, sub_eid))
+                elif ck == "face_target":
+                    var yo = doc.boolean(doc.object_get(cn, "yaw_only"), True)
+                    constraints.append(LayoutConstraint.face_target(tgt_eid, tpos_r[1], has_tpos, sub_eid, yo))
+                elif ck == "distance_range":
+                    var mn = _parse_finite_f32_arg(doc, doc.object_get(cn, "min_m"), Float32(0.0))[1]
+                    var mx = _parse_finite_f32_arg(doc, doc.object_get(cn, "max_m"), Float32(10.0))[1]
+                    constraints.append(LayoutConstraint.distance_range(mn, mx, tgt_eid, tpos_r[1], has_tpos, sub_eid))
+                elif ck == "line_of_sight":
+                    var wv = doc.boolean(doc.object_get(cn, "want_visible"), True)
+                    var from_eid = _resolve_entity_ref(studio, doc, cn, "from_entity_id", "from_editor_id")
+                    if from_eid < 0:
+                        from_eid = tgt_eid
+                    constraints.append(LayoutConstraint.line_of_sight(from_eid, tpos_r[1], has_tpos, wv, sub_eid))
+                elif ck == "no_overlap":
+                    var clr = _parse_finite_f32_arg(doc, doc.object_get(cn, "clearance_m"), Float32(0.02))[1]
+                    constraints.append(LayoutConstraint.no_overlap(clr, sub_eid))
+                elif ck == "keep_walkable_corridor":
+                    var sp_r = _parse_vec3_arg(doc, doc.object_get(cn, "start"), Vec3(0.0, 0.0, -5.0))
+                    var gp_r = _parse_vec3_arg(doc, doc.object_get(cn, "goal"), Vec3(0.0, 0.0, 5.0))
+                    var wd = _parse_finite_f32_arg(doc, doc.object_get(cn, "width_m"), Float32(1.5))[1]
+                    constraints.append(LayoutConstraint.keep_walkable_corridor(sp_r[1], gp_r[1], wd))
+
+        # Build proxy list from all live enabled entities
+        var proxies = List[LayoutEntityProxy]()
+        var sync_opt = studio.app.resources.get_ptr[PhysicsSyncStateResource]()
+        for i in range(len(studio.entities)):
+            ref e = studio.entities[i]
+            if not e.alive or not e.enabled:
+                continue
+            var ab = _entity_world_aabb(studio, i)
+            var bid = -1
+            if sync_opt:
+                var eh = studio.resolve_entity(i)
+                if eh.valid():
+                    var s_opt = sync_opt.value()[unsafe_offset=0].entity_to_slot.get(eh.to_bits())
+                    if s_opt and s_opt.value() >= 0 and s_opt.value() < len(sync_opt.value()[unsafe_offset=0].tracked):
+                        bid = sync_opt.value()[unsafe_offset=0].tracked[s_opt.value()].body_id
+            proxies.append(
+                LayoutEntityProxy(
+                    entity_id=i,
+                    editor_id=studio.editor_id_of(i),
+                    name=e.name,
+                    position=e.translation,
+                    rotation=e.rotation,
+                    scale=e.scale,
+                    local_half_extents=ab[2],
+                    mass=e.mass,
+                    movable=(i in movable_eids),
+                    physics_body_id=bid,
+                )
+            )
+
+        var phys_ptr = 0
+        var p_opt = studio.app.resources.get_ptr[PhysicsWorld]()
+        if p_opt:
+            phys_ptr = Int(p_opt.value())
+        var nav_ptr = 0
+        var n_opt = studio.app.resources.get_ptr[NavPluginStateResource]()
+        if n_opt and n_opt.value()[unsafe_offset=0].navmesh.poly_count() > 0:
+            nav_ptr = Int(Pointer(to=n_opt.value()[unsafe_offset=0].navmesh))
+
+        var solved = solve_layout(
+            proxies,
+            constraints,
+            arrangement=arr,
+            seed=seed,
+            settle_ticks=settle_ticks,
+            ground_plane_y=studio.ground_plane_y,
+            has_ground_plane=studio.has_ground_plane,
+            gravity_y=studio.gravity.y,
+            physics_ptr=phys_ptr,
+            navmesh_ptr=nav_ptr,
+            surface_mesh_ptr=surf_mesh_ptr,
+        )
+
+        var ghost_count = 0
+        if dry_run:
+            # Clear prior layout preview ghosts, then push pulsing AgentGhostPreview wireframes into AgentTheatre3D
+            var aid = studio.agent_bus.ensure_external_mcp_session()
+            var accent = agent_role_accent_rgba8(ROLE_SCENE_BUILDER)
+            for pi in range(len(studio.agent_bus.pending_approvals)):
+                if studio.agent_bus.pending_approvals[pi].title.startswith("Layout Preview:"):
+                    studio.agent_bus.pending_approvals[pi].resolved = True
+            for ti in range(len(solved.transforms)):
+                ref st = solved.transforms[ti]
+                var pa = PendingApproval(
+                    approval_id=0,
+                    agent_id=aid,
+                    step_id=0,
+                    source=APPROVAL_SRC_MCP_TOOL,
+                    title="Layout Preview: " + st.name,
+                    summary="scene.solve_layout dry_run preview",
+                )
+                pa.tool_name = String("scene.solve_layout")
+                pa.ghost = AgentGhostPreview(
+                    kind=GHOST_TRANSFORM,
+                    agent_id=aid,
+                    step_id=0,
+                    entity_id=st.entity_id,
+                    label=st.name,
+                    target_pos=st.position,
+                    target_rot=st.rotation,
+                    half_extents=st.half_extents,
+                    accent_rgba8=accent,
+                    from_pos=st.prev_position,
+                    has_from_pos=True,
+                )
+                pa.ghost.editor_id = st.editor_id
+                if studio.agent_bus.queue_approval(pa^) > 0:
+                    ghost_count += 1
+        else:
+            # Clear any layout preview ghosts and commit all solved transforms in ONE EditorTransaction
+            for pi in range(len(studio.agent_bus.pending_approvals)):
+                if studio.agent_bus.pending_approvals[pi].title.startswith("Layout Preview:"):
+                    studio.agent_bus.pending_approvals[pi].resolved = True
+            var before_blob = studio._capture_world_blob() if record_undo else List[UInt8]()
+            var prev_ids = studio.selected_entity_ids.copy()
+            var prev_primary = studio.selected_entity_id
+            var prev_anchor = studio.selection_anchor_id
+            var aff = List[Int]()
+            var prev_suppress = studio._suppress_undo_record
+            studio._suppress_undo_record = True
+            for ti in range(len(solved.transforms)):
+                ref st = solved.transforms[ti]
+                _ = studio.set_entity_transform(st.entity_id, st.position, st.rotation, st.scale)
+                aff.append(st.entity_id)
+            studio._suppress_undo_record = prev_suppress
+            studio._sync_ecs_and_physics()
+            studio.invalidate_capture_cache()
+            if record_undo and len(aff) > 0:
+                studio._record_world_tx(
+                    TX_BATCH_EDIT,
+                    aff[0],
+                    aff^,
+                    before_blob^,
+                    prev_ids,
+                    prev_primary,
+                    prev_anchor,
+                    "Solve Layout (" + String(len(solved.transforms)) + " entities)",
+                )
+
+        var xforms_json = String("[")
+        var eids_json = String("[")
+        for ti in range(len(solved.transforms)):
+            ref st = solved.transforms[ti]
+            if ti > 0:
+                xforms_json += ","
+                eids_json += ","
+            eids_json += String(st.entity_id)
+            xforms_json += (
+                '{"entity_id":' + String(st.entity_id)
+                + ',"editor_id":' + String(st.editor_id)
+                + ',"name":' + json_quote(st.name)
+                + ',"prev_position":' + _fmt_vec3_json(st.prev_position)
+                + ',"position":' + _fmt_vec3_json(st.position)
+                + ',"rotation":' + _fmt_quat_json(st.rotation)
+                + ',"scale":' + _fmt_vec3_json(st.scale) + "}"
+            )
+        xforms_json += "]"
+        eids_json += "]"
+
+        var scores_json = String("[")
+        for si in range(len(solved.scores)):
+            ref sc = solved.scores[si]
+            if si > 0:
+                scores_json += ","
+            scores_json += (
+                '{"constraint_index":' + String(sc.constraint_index)
+                + ',"kind":' + json_quote(sc.kind)
+                + ',"entity_id":' + String(sc.subject_entity_id)
+                + ',"score":' + _fmt_json_f64(Float64(sc.score))
+                + ',"satisfied":' + ("true" if sc.satisfied else "false")
+                + ',"explanation":' + json_quote(sc.explanation) + "}"
+            )
+        scores_json += "]"
+
+        var conf_json = String("[")
+        for ci in range(len(solved.conflicts)):
+            if ci > 0:
+                conf_json += ","
+            conf_json += json_quote(solved.conflicts[ci])
+        conf_json += "]"
+
+        return (
+            False,
+            '{"ok":true,"dry_run":' + ("true" if dry_run else "false")
+            + ',"seed":' + String(seed)
+            + ',"overall_score":' + _fmt_json_f64(Float64(solved.overall_score))
+            + ',"iterations":' + String(solved.iterations)
+            + ',"settled_ticks":' + String(solved.settled_ticks)
+            + ',"corridor_clear":' + ("true" if solved.corridor_clear else "false")
+            + ',"ghost_preview_count":' + String(ghost_count)
+            + ',"entity_ids":' + eids_json
+            + ',"transforms":' + xforms_json
+            + ',"scores":' + scores_json
+            + ',"conflicts":' + conf_json
+            + ',"undo_depth":' + String(len(studio.undo_stack))
+            + ',"state_hash":' + json_quote(String(studio.state_hash())) + "}",
+        )
+
+
+
+    @no_inline
+    def _tool_render_capture_multiview(
+        mut self,
+        doc: JsonDocument,
+        args_node: Int,
+        mut studio: FlintStudioState,
+        mut assets: AssetServer,
+        has_renderer: Bool,
+        ren_ptr: Int,
+    ) -> Tuple[Bool, String]:
+        var preset = String(doc.text(doc.object_get(args_node, "preset") if args_node >= 0 else -1, "turntable_4").strip()).lower()
+        var raw_out_path = doc.text(doc.object_get(args_node, "output_path") if args_node >= 0 else -1, "")
+        var raw_ref_path = doc.text(doc.object_get(args_node, "reference_path") if args_node >= 0 else -1, "")
+        var req_w = max(128, min(1536, doc.integer(doc.object_get(args_node, "width") if args_node >= 0 else -1, 768)))
+        var req_h = max(96, min(1024, doc.integer(doc.object_get(args_node, "height") if args_node >= 0 else -1, 432)))
+        var annotate_som = doc.boolean(doc.object_get(args_node, "annotate_som") if args_node >= 0 else -1, True)
+        var inline_img = doc.boolean(doc.object_get(args_node, "inline_image") if args_node >= 0 else -1, True)
+        var focus_eid = _resolve_entity_ref(studio, doc, args_node, "entity_id", "editor_id")
+
+        var out_path = String("")
+        if raw_out_path.byte_length() > 0:
+            if not FlintStudioState._ascii_lower(raw_out_path).endswith(".png"):
+                return (True, '{"ok":false,"error":"output_path must be a .png file"}')
+            try:
+                out_path = sanitize_output_path(self.workspace_root, raw_out_path)
+            except e:
+                return (True, '{"ok":false,"error":' + json_quote("sandbox rejected output_path: " + String(e)) + "}")
+
+        var ref_path = String("")
+        if raw_ref_path.byte_length() > 0:
+            try:
+                ref_path = sanitize_output_path(self.workspace_root, raw_ref_path)
+            except e:
+                return (True, '{"ok":false,"error":' + json_quote("sandbox rejected reference_path: " + String(e)) + "}")
+
+        # Build camera view list
+        var v_labels = List[String]()
+        var v_eyes = List[Vec3]()
+        var v_targets = List[Vec3]()
+        var v_fovs = List[Float32]()
+
+        var views_node = doc.object_get(args_node, "views") if args_node >= 0 else -1
+        if views_node >= 0 and doc.nodes[views_node].kind == 4 and doc.array_size(views_node) > 0:
+            var nv = min(8, doc.array_size(views_node))
+            for vi in range(nv):
+                var vn = doc.at(views_node, vi)
+                if vn < 0 or doc.nodes[vn].kind != 5:
+                    continue
+                var lbl = doc.text(doc.object_get(vn, "label"), "VIEW_" + String(vi + 1))
+                var er = _parse_vec3_arg(doc, Self._first_arg_node(doc, vn, "eye", "position", "pos"), studio.cam_pos)
+                var tr = _parse_vec3_arg(doc, Self._first_arg_node(doc, vn, "target", "look_at"), studio.cam_target)
+                var fr = _parse_finite_f32_arg(doc, Self._first_arg_node(doc, vn, "fov_deg", "fov"), studio.fov_y_deg)
+                if not (er[0] and tr[0] and fr[0]):
+                    return (True, '{"ok":false,"error":"invalid view eye/target/fov_deg"}')
+                v_labels.append(lbl)
+                v_eyes.append(er[1])
+                v_targets.append(tr[1])
+                v_fovs.append(max(Float32(15.0), min(Float32(120.0), fr[1])))
+        else:
+            var bnd = _scene_world_bounds(studio, focus_eid)
+            var bctr = (bnd[0] + bnd[1]) * Float32(0.5)
+            var bext = (bnd[1] - bnd[0]) * Float32(0.5)
+            var brad = max(Float32(0.75), bext.length())
+            var fov = max(Float32(25.0), min(Float32(90.0), studio.fov_y_deg))
+            var half_fov_rad = fov * Float32(0.01745329252 * 0.5)
+            var frame_dist = max(Float32(1.8), (brad / max(Float32(0.15), tan(half_fov_rad))) * Float32(1.35))
+
+            if preset == "hero":
+                if focus_eid >= 0:
+                    var eye_h = bctr + Vec3(frame_dist * Float32(0.72), frame_dist * Float32(0.38), frame_dist * Float32(0.72))
+                    v_labels.append(String("HERO"))
+                    v_eyes.append(eye_h)
+                    v_targets.append(bctr)
+                    v_fovs.append(fov)
+                else:
+                    v_labels.append(String("HERO"))
+                    v_eyes.append(studio.cam_pos)
+                    v_targets.append(studio.cam_target)
+                    v_fovs.append(studio.fov_y_deg)
+            elif preset == "closeup":
+                var cd = max(Float32(1.2), frame_dist * Float32(0.72))
+                v_labels.append(String("CLOSEUP"))
+                v_eyes.append(bctr + Vec3(cd * Float32(0.55), cd * Float32(0.28), cd * Float32(0.80)))
+                v_targets.append(bctr)
+                v_fovs.append(Float32(42.0))
+            elif preset == "ortho_top":
+                var td = max(Float32(3.0), frame_dist * Float32(1.4))
+                v_labels.append(String("ORTHO_TOP"))
+                v_eyes.append(bctr + Vec3(Float32(0.0), td, Float32(0.08)))
+                v_targets.append(bctr)
+                v_fovs.append(Float32(35.0))
+            elif preset == "turntable_4":
+                var d = frame_dist
+                v_labels.append(String("FRONT"))
+                v_eyes.append(bctr + Vec3(Float32(0.0), d * Float32(0.32), d))
+                v_targets.append(bctr)
+                v_fovs.append(fov)
+
+                v_labels.append(String("RIGHT"))
+                v_eyes.append(bctr + Vec3(d, d * Float32(0.32), Float32(0.0)))
+                v_targets.append(bctr)
+                v_fovs.append(fov)
+
+                v_labels.append(String("BACK"))
+                v_eyes.append(bctr + Vec3(Float32(0.0), d * Float32(0.32), -d))
+                v_targets.append(bctr)
+                v_fovs.append(fov)
+
+                v_labels.append(String("LEFT+TOP"))
+                v_eyes.append(bctr + Vec3(-d * Float32(0.82), d * Float32(0.75), d * Float32(0.25)))
+                v_targets.append(bctr)
+                v_fovs.append(fov)
+            else:
+                return (True, '{"ok":false,"error":' + json_quote("unknown capture_multiview preset: " + preset) + "}")
+
+        var n_views = len(v_labels)
+        if n_views == 0:
+            return (True, '{"ok":false,"error":"no valid views to capture"}')
+
+        # Save camera & editor state atomically (zero undo / zero dirty mutation)
+        var saved_cam_pos = studio.cam_pos
+        var saved_cam_target = studio.cam_target
+        var saved_cam_fwd = studio.cam_fwd
+        var saved_cam_right = studio.cam_right
+        var saved_cam_up = studio.cam_up
+        var saved_fov = studio.fov_y_deg
+        var saved_dirty = studio.dirty
+        var saved_undo_len = len(studio.undo_stack)
+
+        # Determine contact sheet grid layout
+        var cols = 1 if n_views == 1 else 2
+        var rows = (n_views + cols - 1) // cols
+        var tile_w = max(64, req_w // cols)
+        var tile_h = max(64, req_h // rows)
+
+        # Optional FLIP reference image (decoded before compositing so we know whether to append a diff panel)
+        var has_flip = False
+        var flip_val = Float64(0.0)
+        var flip_heat_px = List[UInt32]()
+        var ref_w = 0
+        var ref_h = 0
+        var ref_pixels = List[UInt32]()
+        if ref_path.byte_length() > 0:
+            var ref_img = decode_png(read_bytes(ref_path), 4096)
+            if ref_img.valid and ref_img.width > 0 and ref_img.height > 0:
+                ref_w = ref_img.width
+                ref_h = ref_img.height
+                ref_pixels = ref_img.pixels.copy()
+
+        var sheet_cols = cols + (1 if len(ref_pixels) > 0 and n_views == 1 else 0)
+        var sheet_rows = rows + (1 if len(ref_pixels) > 0 and n_views > 1 else 0)
+        var sheet_w = min(1536, tile_w * sheet_cols)
+        var sheet_h = min(1024, tile_h * sheet_rows)
+        var sheet = SimdCanvas(sheet_w, sheet_h)
+        sheet.clear(UInt32(0xFF0E1420))
+
+        var views_json = String("[")
+        var primary_pixels = List[UInt32]()
+        var primary_w = tile_w
+        var primary_h = tile_h
+        var primary_has_hero = False
+        var primary_hero_u = Float32(0.5)
+        var primary_hero_v = Float32(0.5)
+        var cov_json = String("[")
+        var cov_count = 0
+        var all_warnings = List[String]()
+        var total_som_marks = 0
+
+        for vi in range(n_views):
+            studio.fov_y_deg = v_fovs[vi]
+            studio.look_at(v_eyes[vi], v_targets[vi])
+            studio._sync_art_camera_to_render_plugin()
+            studio.invalidate_capture_cache()
+
+            var cap_w = tile_w
+            var cap_h = tile_h
+            var px: List[UInt32]
+            if has_renderer and ren_ptr != 0:
+                ref ren = Pointer[FlintAaaVulkanRenderer, MutAnyOrigin](unsafe_from_address=ren_ptr)[unsafe_offset=0]
+                if ren.active:
+                    var prev_force_rb = ren.force_readback
+                    var prev_tsr_w = ren.tsr_history_weight
+                    ren.force_readback = True
+                    ren.tsr_history_weight = Float32(0.0)
+                    cap_w = ren.output_w
+                    cap_h = ren.output_h
+                    studio.render_editor_frame(cap_w, cap_h, mounted_packs=len(assets.mounts), mcp_clients=1)
+                    ren.flush_deferred_frame()
+                    ren.force_readback = prev_force_rb
+                    ren.tsr_history_weight = prev_tsr_w
+                    px = ren.readback_pixels()
+                else:
+                    var cres = studio.render_viewport_capture(tile_w, tile_h, suppress_stdio=self.suppress_stdio_on_gpu_init)
+                    cap_w = cres[0]; cap_h = cres[1]; px = cres[2].copy()
+            else:
+                var cres = studio.render_viewport_capture(tile_w, tile_h, suppress_stdio=self.suppress_stdio_on_gpu_init)
+                cap_w = cres[0]; cap_h = cres[1]; px = cres[2].copy()
+
+            var col_i = vi % cols
+            var row_i = vi // cols
+            var ox = col_i * tile_w
+            var oy = row_i * tile_h
+            _blit_pixels_into_canvas(sheet, px, cap_w, cap_h, ox, oy, tile_w, tile_h)
+
+            # Tile border & crisp header label pill
+            var lbl = v_labels[vi]
+            var pill_w = min(tile_w - 4, lbl.byte_length() * 6 + 10)
+            sheet.draw_rect(ox + 2, oy + 2, pill_w, 12, UInt32(0xFF0A101A))
+            sheet.draw_text(ox + 6, oy + 4, lbl, UInt32(0xFF38BDF8), scale=1, shadow=False)
+
+            var som_json = String("[")
+            var som_cnt = 0
+            var tile_cov = String("")
+            var tile_cov_cnt = 0
+            var hero_info = _annotate_tile_som(
+                sheet,
+                ox,
+                oy,
+                tile_w,
+                tile_h,
+                studio,
+                studio.cam_pos,
+                studio.cam_fwd,
+                studio.cam_right,
+                studio.cam_up,
+                studio.fov_y_deg,
+                annotate_som,
+                has_renderer,
+                ren_ptr,
+                som_json,
+                som_cnt,
+                tile_cov,
+                tile_cov_cnt,
+                all_warnings,
+            )
+            som_json += "]"
+            total_som_marks += som_cnt
+
+            if vi == 0:
+                primary_pixels = px.copy()
+                primary_w = cap_w
+                primary_h = cap_h
+                primary_has_hero = hero_info[0]
+                primary_hero_u = hero_info[1]
+                primary_hero_v = hero_info[2]
+                cov_json = "[" + tile_cov + "]"
+                cov_count = tile_cov_cnt
+
+            if vi > 0:
+                views_json += ","
+            views_json += (
+                '{"label":' + json_quote(lbl)
+                + ',"eye":' + _fmt_vec3_json(studio.cam_pos)
+                + ',"target":' + _fmt_vec3_json(studio.cam_target)
+                + ',"fov_deg":' + _fmt_json_f64(Float64(studio.fov_y_deg))
+                + ',"som_count":' + String(som_cnt)
+                + ',"som_marks":' + som_json + "}"
+            )
+        views_json += "]"
+
+        # Atomic camera & dirty restore (no undo entry created!)
+        studio.fov_y_deg = saved_fov
+        studio.look_at(saved_cam_pos, saved_cam_target)
+        studio.cam_fwd = saved_cam_fwd
+        studio.cam_right = saved_cam_right
+        studio.cam_up = saved_cam_up
+        studio._sync_art_camera_to_render_plugin()
+        studio.dirty = saved_dirty
+        studio.invalidate_capture_cache()
+        _ = saved_undo_len
+
+        # Single-pass <2 ms visual telemetry over primary capture
+        var t_tel0 = get_time()
+        var tel = _analyze_frame_telemetry(
+            primary_pixels, primary_w, primary_h, primary_hero_u, primary_hero_v, primary_has_hero
+        )
+        var tel_ms = max(0.0, (get_time() - t_tel0) * 1000.0)
+        if tel[4] > 0.08:
+            all_warnings.append(String("overexposed_highlights"))
+        if tel[5] > 0.35:
+            all_warnings.append(String("crushed_shadows"))
+
+        # Optional FLIP perceptual diff heatmap panel against `reference_path`
+        if len(ref_pixels) > 0:
+            # Compare primary view (resized to reference dims if needed) against reference_path
+            var cmp_w = ref_w
+            var cmp_h = ref_h
+            var cmp_px = List[UInt32](length=cmp_w * cmp_h, fill=UInt32(0xFF000000))
+            if primary_w == cmp_w and primary_h == cmp_h and len(primary_pixels) >= cmp_w * cmp_h:
+                for pi in range(cmp_w * cmp_h):
+                    cmp_px[pi] = primary_pixels[pi]
+            elif primary_w > 0 and primary_h > 0 and len(primary_pixels) >= primary_w * primary_h:
+                for cy in range(cmp_h):
+                    var sy = min(primary_h - 1, (cy * primary_h) // cmp_h)
+                    for cx in range(cmp_w):
+                        var sx = min(primary_w - 1, (cx * primary_w) // cmp_w)
+                        cmp_px[cy * cmp_w + cx] = primary_pixels[sy * primary_w + sx]
+            var err_map = flip_error_map(ref_pixels, cmp_px, cmp_w, cmp_h)
+            if len(err_map) == cmp_w * cmp_h:
+                flip_val = flip_mean(err_map)
+                flip_heat_px = flip_heat_image(err_map)
+                has_flip = True
+                var fx = tile_w if n_views == 1 else 0
+                var fy = 0 if n_views == 1 else rows * tile_h
+                _blit_pixels_into_canvas(sheet, flip_heat_px, cmp_w, cmp_h, fx, fy, tile_w, tile_h)
+                sheet.draw_rect(fx + 2, fy + 2, 104, 12, UInt32(0xFF0A101A))
+                sheet.draw_text(fx + 6, fy + 4, "FLIP DIFF", UInt32(0xFFF59E0B), scale=1, shadow=False)
+
+        var png_bytes = encode_png(sheet.pixels, sheet.width, sheet.height)
+        if out_path.byte_length() > 0:
+            var out_parent = parent_directory(out_path)
+            if out_parent.byte_length() > 0 and out_parent != ".":
+                _ = make_dirs(out_parent)
+            if not write_bytes(out_path, png_bytes):
+                return (True, '{"ok":false,"error":"failed to write multiview PNG"}')
+
+        var attached_inline = False
+        if inline_img:
+            attached_inline = self._attach_inline_png(png_bytes)
+
+        var warn_json = String("[")
+        var seen_w = List[String]()
+        var w_cnt = 0
+        for wi in range(len(all_warnings)):
+            if all_warnings[wi] in seen_w:
+                continue
+            seen_w.append(all_warnings[wi])
+            if w_cnt > 0:
+                warn_json += ","
+            warn_json += json_quote(all_warnings[wi])
+            w_cnt += 1
+        warn_json += "]"
+
+        return (
+            False,
+            '{"ok":true,"preset":' + json_quote(preset)
+            + ',"view_count":' + String(n_views)
+            + ',"width":' + String(sheet.width)
+            + ',"height":' + String(sheet.height)
+            + ',"png_bytes":' + String(len(png_bytes))
+            + ',"output_path":' + json_quote(out_path)
+            + ',"inline_image_attached":' + ("true" if attached_inline else "false")
+            + ',"annotate_som":' + ("true" if annotate_som else "false")
+            + ',"som_mark_count":' + String(total_som_marks)
+            + ',"has_flip_diff":' + ("true" if has_flip else "false")
+            + ',"flip_mean":' + _fmt_json_f64(max(Float64(0.0), flip_val))
+            + ',"camera_restored":true'
+            + ',"telemetry":{'
+            + '"telemetry_ms":' + _fmt_json_f64(tel_ms)
+            + ',"luminance_p05":' + _fmt_json_f64(tel[0])
+            + ',"luminance_p50":' + _fmt_json_f64(tel[1])
+            + ',"luminance_p95":' + _fmt_json_f64(tel[2])
+            + ',"luminance_mean":' + _fmt_json_f64(tel[3])
+            + ',"clipped_white_ratio":' + _fmt_json_f64(tel[4])
+            + ',"crushed_black_ratio":' + _fmt_json_f64(tel[5])
+            + ',"saturation_mean":' + _fmt_json_f64(tel[6])
+            + ',"saturation_spread":' + _fmt_json_f64(tel[7])
+            + ',"edge_contrast_ratio":' + _fmt_json_f64(tel[8])
+            + ',"hero_thirds_offset":' + _fmt_json_f64(tel[9])
+            + ',"entity_coverage_count":' + String(cov_count)
+            + ',"per_entity_coverage":' + cov_json
+            + ',"warnings":' + warn_json
+            + '}'
+            + ',"views":' + views_json + "}",
+        )
+
+
+
+    @no_inline
+    def _tool_tweaks_list(self, doc: JsonDocument, args_node: Int, studio: FlintStudioState) -> Tuple[Bool, String]:
+        var group_filter = doc.text(doc.object_get(args_node, "group") if args_node >= 0 else -1, "")
+        var items_json = String("[")
+        var seen = List[String]()
+        var cnt = 0
+        var res_tp = studio.app.resources.get_ptr[TweakPanel]()
+        if res_tp:
+            _append_tweaks_from_panel(res_tp.value()[unsafe_offset=0], "world_resource", group_filter, seen, items_json, cnt)
+        _append_tweaks_from_panel(studio.pie_tweaks, "studio_pie", group_filter, seen, items_json, cnt)
+        items_json += "]"
+        var rev = res_tp.value()[unsafe_offset=0].revision if res_tp else studio.pie_tweaks.revision
+        return (
+            False,
+            '{"ok":true,"count":' + String(cnt)
+            + ',"revision":' + String(rev)
+            + ',"tweaks":' + items_json + "}",
+        )
+
+
+
+    @no_inline
+    def _tool_tweaks_set(mut self, doc: JsonDocument, args_node: Int, mut studio: FlintStudioState) -> Tuple[Bool, String]:
+        var tname = doc.text(doc.object_get(args_node, "name") if args_node >= 0 else -1, "")
+        if tname.byte_length() == 0:
+            return (True, '{"ok":false,"error":"tweak name string is required"}')
+        var do_reset = doc.boolean(doc.object_get(args_node, "reset") if args_node >= 0 else -1, False)
+        var do_press = doc.boolean(doc.object_get(args_node, "press") if args_node >= 0 else -1, False)
+        var do_save = doc.boolean(doc.object_get(args_node, "save") if args_node >= 0 else -1, False)
+        var val_node = doc.object_get(args_node, "value") if args_node >= 0 else -1
+
+        var res_tp = studio.app.resources.get_ptr_mut[TweakPanel]()
+        var in_res = Bool(res_tp) and res_tp.value()[unsafe_offset=0].find(tname) >= 0
+        var in_pie = studio.pie_tweaks.find(tname) >= 0
+        if not in_res and not in_pie:
+            return (True, '{"ok":false,"error":' + json_quote("unknown tweak: " + tname) + "}")
+
+        var updated_ok = False
+        var out_val = Float32(0.0)
+        var out_shown = String("")
+        var out_rev = 0
+
+        # Apply helper over whichever panel owns the tweak (world resource takes precedence, mirrored to pie_tweaks if present)
+        for pass_i in range(2):
+            if pass_i == 0 and not in_res:
+                continue
+            if pass_i == 1 and not in_pie:
+                continue
+            var tp_ptr = Int(res_tp.value()) if pass_i == 0 else Int(Pointer(to=studio.pie_tweaks))
+            ref tp = Pointer[TweakPanel, MutAnyOrigin](unsafe_from_address=tp_ptr)[unsafe_offset=0]
+            var idx = tp.find(tname)
+            if idx < 0:
+                continue
+            var kind = tp.tweaks[idx].kind
+            if do_reset:
+                tp.reset(tname)
+                updated_ok = True
+            elif do_press or kind == TWEAK_ACTION:
+                if kind != TWEAK_ACTION:
+                    return (True, '{"ok":false,"error":"press=true is only valid for action tweaks"}')
+                tp.press(tname)
+                updated_ok = True
+            else:
+                if val_node < 0:
+                    return (True, '{"ok":false,"error":"value, press, or reset is required"}')
+                var knd = doc.nodes[val_node].kind
+                if kind == TWEAK_TOGGLE and knd == 1:
+                    updated_ok = tp.set_index(idx, Float32(1.0) if doc.boolean(val_node) else Float32(0.0))
+                elif kind == TWEAK_CHOICE and knd == 3:
+                    var opt_s = doc.text(val_node, "")
+                    var picked = -1
+                    for oi in range(len(tp.tweaks[idx].options)):
+                        if tp.tweaks[idx].options[oi] == opt_s:
+                            picked = oi
+                            break
+                    if picked < 0:
+                        return (True, '{"ok":false,"error":' + json_quote("invalid choice option: " + opt_s) + "}")
+                    updated_ok = tp.set_index(idx, Float32(picked))
+                elif knd == 2:
+                    var fr = _parse_finite_f32_arg(doc, val_node, Float32(0.0))
+                    if not fr[0]:
+                        return (True, '{"ok":false,"error":"non-finite tweak value"}')
+                    updated_ok = tp.set_index(idx, fr[1])
+                else:
+                    return (True, '{"ok":false,"error":"incompatible value type for tweak"}')
+            out_val = tp.tweaks[idx].value
+            out_shown = tp.tweaks[idx].shown_value()
+            out_rev = tp.revision
+            if do_save:
+                try:
+                    var save_p = sanitize_output_path(self.workspace_root, tp.path if tp.path.byte_length() > 0 else String("tweaks.cfg"))
+                    tp.path = save_p
+                    _ = tp.save()
+                except:
+                    pass
+
+        if not updated_ok:
+            return (True, '{"ok":false,"error":"failed to update tweak"}')
+        return (
+            False,
+            '{"ok":true,"name":' + json_quote(tname)
+            + ',"value":' + _fmt_json_f64(Float64(out_val))
+            + ',"shown_value":' + json_quote(out_shown)
+            + ',"revision":' + String(out_rev)
+            + ',"state_hash":' + json_quote(String(studio.state_hash())) + "}",
+        )
+
+
+
+    @no_inline
+    def _tool_pie_inject_input(mut self, doc: JsonDocument, args_node: Int, mut studio: FlintStudioState) -> Tuple[Bool, String]:
+        if studio.pie.mode == PIE_STOPPED:
+            return (True, '{"ok":false,"error":"pie.inject_input requires an active PIE session (PIE is stopped)"}')
+        var action = doc.text(doc.object_get(args_node, "action") if args_node >= 0 else -1, "")
+        var pressed = doc.boolean(doc.object_get(args_node, "pressed") if args_node >= 0 else -1, True)
+        var a1_node = doc.object_get(args_node, "axis_1d") if args_node >= 0 else -1
+        var a2_node = doc.object_get(args_node, "axis_2d") if args_node >= 0 else -1
+        var key_node = doc.object_get(args_node, "key") if args_node >= 0 else -1
+        var mb_node = doc.object_get(args_node, "mouse_button") if args_node >= 0 else -1
+        var md_node = doc.object_get(args_node, "mouse_delta") if args_node >= 0 else -1
+        var hold_ticks = max(1, min(600, doc.integer(doc.object_get(args_node, "hold_ticks") if args_node >= 0 else -1, 1)))
+        var do_step = doc.boolean(doc.object_get(args_node, "step_ticks") if args_node >= 0 else -1, True)
+
+        var has_a1 = a1_node >= 0
+        var a1_val = Float32(0.0)
+        if has_a1:
+            var a1r = _parse_finite_f32_arg(doc, a1_node, Float32(0.0))
+            if not a1r[0]:
+                return (True, '{"ok":false,"error":"invalid axis_1d"}')
+            a1_val = a1r[1]
+
+        var has_a2 = a2_node >= 0
+        var a2_x = Float32(0.0)
+        var a2_y = Float32(0.0)
+        if has_a2:
+            if doc.nodes[a2_node].kind != 4 or doc.array_size(a2_node) != 2:
+                return (True, '{"ok":false,"error":"axis_2d must be a 2-element numeric array [x, y]"}')
+            var r0 = _parse_finite_f32_arg(doc, doc.at(a2_node, 0), Float32(0.0))
+            var r1 = _parse_finite_f32_arg(doc, doc.at(a2_node, 1), Float32(0.0))
+            if not (r0[0] and r1[0]):
+                return (True, '{"ok":false,"error":"axis_2d values must be finite numbers"}')
+            a2_x = r0[1]
+            a2_y = r1[1]
+
+        var key_code = -1
+        if key_node >= 0:
+            var kp = _parse_strict_json_int(doc, key_node)
+            if not kp[0] or kp[1] < 0 or kp[1] >= 512:
+                return (True, '{"ok":false,"error":"key must be an integer in 0..511"}')
+            key_code = kp[1]
+
+        var mouse_btn = -1
+        if mb_node >= 0:
+            var mp = _parse_strict_json_int(doc, mb_node)
+            if not mp[0] or mp[1] < 0 or mp[1] > 2:
+                return (True, '{"ok":false,"error":"mouse_button must be 0, 1, or 2"}')
+            mouse_btn = mp[1]
+
+        var has_md = md_node >= 0
+        var mdx = Float32(0.0)
+        var mdy = Float32(0.0)
+        if has_md:
+            if doc.nodes[md_node].kind != 4 or doc.array_size(md_node) != 2:
+                return (True, '{"ok":false,"error":"mouse_delta must be [dx, dy]"}')
+            mdx = _parse_finite_f32_arg(doc, doc.at(md_node, 0), Float32(0.0))[1]
+            mdy = _parse_finite_f32_arg(doc, doc.at(md_node, 1), Float32(0.0))[1]
+
+        if action.byte_length() == 0 and key_code < 0 and mouse_btn < 0 and not has_md:
+            return (True, '{"ok":false,"error":"at least one of action, key, mouse_button, or mouse_delta is required"}')
+
+        if not studio.app.resources.has[InputStateResource]():
+            studio.app.insert_resource[InputStateResource](InputStateResource())
+        if not studio.app.resources.has[InputMap]():
+            studio.app.insert_resource[InputMap](InputMap())
+
+        var ticks_adv = 0
+        var dt = Float32(1.0 / 60.0)
+        var loops = hold_ticks if do_step else 1
+        for tk in range(loops):
+            self._inject_pie_input_frame(
+                studio,
+                action,
+                pressed,
+                has_a1,
+                a1_val,
+                has_a2,
+                a2_x,
+                a2_y,
+                key_code,
+                mouse_btn,
+                has_md,
+                mdx,
+                mdy,
+                is_first=(tk == 0),
+                dt=dt,
+            )
+            if do_step:
+                ticks_adv += studio.pie_step(1, dt)
+
+        return (
+            False,
+            '{"ok":true,"action":' + json_quote(action)
+            + ',"pressed":' + ("true" if pressed else "false")
+            + ',"hold_ticks":' + String(hold_ticks)
+            + ',"ticks_advanced":' + String(ticks_adv)
+            + ',"pie_ticks_simulated":' + String(studio.pie.ticks_simulated)
+            + ',"state_hash":' + json_quote(String(studio.state_hash())) + "}",
+        )
+
+
+
+    @no_inline
+    def _tool_pie_run_playtest(mut self, doc: JsonDocument, args_node: Int, mut studio: FlintStudioState) -> Tuple[Bool, String]:
+        if studio.pie.mode != PIE_STOPPED:
+            return (True, '{"ok":false,"error":"pie.run_playtest requires PIE to be stopped so it can run an isolated session and restore cleanly"}')
+        var max_ticks = max(1, min(6000, doc.integer(doc.object_get(args_node, "max_ticks") if args_node >= 0 else -1, 300)))
+        var dt_r = _parse_finite_f32_arg(doc, doc.object_get(args_node, "dt") if args_node >= 0 else -1, Float32(1.0 / 60.0))
+        if not dt_r[0] or dt_r[1] <= Float32(0.0):
+            return (True, '{"ok":false,"error":"dt must be a positive finite number"}')
+        var dt = max(Float32(0.001), min(Float32(0.1), dt_r[1]))
+        var seed = max(1, doc.integer(doc.object_get(args_node, "seed") if args_node >= 0 else -1, 1))
+        var move_speed = max(
+            Float32(0.25),
+            min(Float32(30.0), _parse_finite_f32_arg(doc, doc.object_get(args_node, "move_speed") if args_node >= 0 else -1, Float32(4.0))[1]),
+        )
+        var raw_mode = String(doc.text(doc.object_get(args_node, "mode") if args_node >= 0 else -1, "").strip()).lower()
+        var cap_on_fail = doc.boolean(doc.object_get(args_node, "capture_on_failure") if args_node >= 0 else -1, True)
+        var inline_img = doc.boolean(doc.object_get(args_node, "inline_image") if args_node >= 0 else -1, False)
+
+        var raw_replay_path = doc.text(doc.object_get(args_node, "replay_path") if args_node >= 0 else -1, "build/playtest_repro.flrp")
+        var replay_abs = String("")
+        if raw_replay_path.byte_length() > 0:
+            try:
+                replay_abs = sanitize_output_path(self.workspace_root, raw_replay_path)
+            except e:
+                return (True, '{"ok":false,"error":' + json_quote("sandbox rejected replay_path: " + String(e)) + "}")
+
+        # Resolve player entity before starting PIE
+        var player_eid = _resolve_entity_ref(studio, doc, args_node, "player_entity_id", "player_editor_id")
+        var player_name_req = doc.text(doc.object_get(args_node, "player_name") if args_node >= 0 else -1, "")
+        if player_eid < 0 and player_name_req.byte_length() > 0:
+            for i in range(len(studio.entities)):
+                if studio.entities[i].alive and studio.entities[i].name == player_name_req:
+                    player_eid = i
+                    break
+        if player_eid < 0:
+            for i in range(len(studio.entities)):
+                if studio.entities[i].alive and FlintStudioState._ascii_lower(studio.entities[i].name).find("player") >= 0:
+                    player_eid = i
+                    break
+        if player_eid < 0:
+            for i in range(len(studio.entities)):
+                if studio.entities[i].alive and studio.entities[i].mass > Float32(0.0):
+                    player_eid = i
+                    break
+        if player_eid < 0:
+            for i in range(len(studio.entities)):
+                if studio.entities[i].alive:
+                    player_eid = i
+                    break
+
+        # Resolve goal position for navigate_to mode
+        var has_goal = False
+        var goal_pos = Vec3()
+        var goal_eid = _resolve_entity_ref(studio, doc, args_node, "goal_entity_id", "goal_editor_id")
+        if goal_eid >= 0 and studio.is_alive_id(goal_eid):
+            goal_pos = studio.entities[goal_eid].translation
+            has_goal = True
+        else:
+            var gn = Self._first_arg_node(doc, args_node, "goal", "goal_position")
+            if gn >= 0:
+                var gr = _parse_vec3_arg(doc, gn, Vec3())
+                if gr[0]:
+                    goal_pos = gr[1]
+                    has_goal = True
+
+        var script_node = doc.object_get(args_node, "script") if args_node >= 0 else -1
+        var mode = raw_mode
+        if mode.byte_length() == 0:
+            if has_goal:
+                mode = String("navigate_to")
+            elif script_node >= 0:
+                mode = String("scripted")
+            else:
+                mode = String("scripted")
+
+        # Parse invariants
+        var inv_node = doc.object_get(args_node, "invariants") if args_node >= 0 else -1
+        var check_fall = False
+        var min_fall_y = Float32(-10.0)
+        var check_nan = True
+        var check_pen = False
+        var max_pen_m = Float32(0.15)
+        var check_stuck = False
+        var stuck_limit = 60
+        var check_trigger = False
+        var trig_target_name = String("")
+        var trig_target_eid = -1
+        var trig_within_ticks = max_ticks
+        var check_comp = False
+        var comp_eid = -1
+        var comp_name = String("")
+        var comp_field = String("")
+        var comp_op = String("==")
+        var comp_val_num = Float64(0.0)
+        var comp_val_is_num = False
+        var comp_val_str = String("")
+
+        if inv_node >= 0 and doc.nodes[inv_node].kind == 5:
+            var fy_n = doc.object_get(inv_node, "no_fall_below_y")
+            if fy_n >= 0:
+                var fyr = _parse_finite_f32_arg(doc, fy_n, Float32(-10.0))
+                if fyr[0]:
+                    check_fall = True
+                    min_fall_y = fyr[1]
+            check_nan = doc.boolean(doc.object_get(inv_node, "no_nan_state"), True)
+            var mp_n = doc.object_get(inv_node, "max_penetration_m")
+            if mp_n >= 0:
+                var mpr = _parse_finite_f32_arg(doc, mp_n, Float32(0.15))
+                if mpr[0]:
+                    check_pen = True
+                    max_pen_m = max(Float32(0.001), mpr[1])
+            var st_n = doc.object_get(inv_node, "stagnation_stuck_ticks")
+            if st_n >= 0:
+                var stp = _parse_strict_json_int(doc, st_n)
+                if stp[0] and stp[1] > 0:
+                    check_stuck = True
+                    stuck_limit = stp[1]
+            var tr_n = doc.object_get(inv_node, "trigger_reached")
+            if tr_n >= 0:
+                check_trigger = True
+                if doc.nodes[tr_n].kind == 3:
+                    trig_target_name = doc.text(tr_n, "")
+                elif doc.nodes[tr_n].kind == 5:
+                    trig_target_name = doc.text(doc.object_get(tr_n, "name"), "")
+                    trig_target_eid = _resolve_entity_ref(studio, doc, tr_n, "entity_id", "editor_id")
+                    trig_within_ticks = max(1, doc.integer(doc.object_get(tr_n, "within_ticks"), max_ticks))
+            var cc_n = doc.object_get(inv_node, "component_check")
+            if cc_n >= 0 and doc.nodes[cc_n].kind == 5:
+                comp_eid = _resolve_entity_ref(studio, doc, cc_n, "entity_id", "editor_id")
+                if comp_eid < 0:
+                    comp_eid = player_eid
+                comp_name = doc.text(doc.object_get(cc_n, "component"), "")
+                comp_field = doc.text(doc.object_get(cc_n, "field"), "")
+                comp_op = doc.text(doc.object_get(cc_n, "op"), "==")
+                var cv_n = doc.object_get(cc_n, "value")
+                if cv_n >= 0 and comp_name.byte_length() > 0 and comp_field.byte_length() > 0:
+                    check_comp = True
+                    if doc.nodes[cv_n].kind == 2:
+                        comp_val_is_num = True
+                        comp_val_num = doc.nodes[cv_n].number
+                    else:
+                        comp_val_str = doc.text(cv_n, "")
+
+        # Parse scripted actions into flat arrays for zero-overhead 100x-realtime stepping
+        var sc_start = List[Int]()
+        var sc_end = List[Int]()
+        var sc_action = List[String]()
+        var sc_pressed = List[Bool]()
+        var sc_has_a1 = List[Bool]()
+        var sc_a1 = List[Float32]()
+        var sc_has_a2 = List[Bool]()
+        var sc_a2x = List[Float32]()
+        var sc_a2y = List[Float32]()
+        var sc_key = List[Int]()
+        var sc_has_vel = List[Bool]()
+        var sc_vel = List[Vec3]()
+        if script_node >= 0 and doc.nodes[script_node].kind == 4:
+            for si in range(doc.array_size(script_node)):
+                var sn = doc.at(script_node, si)
+                if sn < 0 or doc.nodes[sn].kind != 5:
+                    continue
+                var st_t = max(0, doc.integer(doc.object_get(sn, "start_tick"), 0))
+                var ht_t = max(1, doc.integer(doc.object_get(sn, "hold_ticks"), 1))
+                sc_start.append(st_t)
+                sc_end.append(st_t + ht_t)
+                sc_action.append(doc.text(doc.object_get(sn, "action"), ""))
+                sc_pressed.append(doc.boolean(doc.object_get(sn, "pressed"), True))
+                var a1n = doc.object_get(sn, "axis_1d")
+                sc_has_a1.append(a1n >= 0)
+                sc_a1.append(_parse_finite_f32_arg(doc, a1n, Float32(0.0))[1])
+                var a2n = doc.object_get(sn, "axis_2d")
+                var ok_a2 = a2n >= 0 and doc.nodes[a2n].kind == 4 and doc.array_size(a2n) == 2
+                sc_has_a2.append(ok_a2)
+                sc_a2x.append(_parse_finite_f32_arg(doc, doc.at(a2n, 0), Float32(0.0))[1] if ok_a2 else Float32(0.0))
+                sc_a2y.append(_parse_finite_f32_arg(doc, doc.at(a2n, 1), Float32(0.0))[1] if ok_a2 else Float32(0.0))
+                sc_key.append(doc.integer(doc.object_get(sn, "key"), -1))
+                var vn = doc.object_get(sn, "velocity")
+                var vr = _parse_vec3_arg(doc, vn, Vec3())
+                sc_has_vel.append(vn >= 0 and vr[0])
+                sc_vel.append(vr[1])
+
+        # Start isolated cloned PIE session
+        var t_start = get_time()
+        if not studio.pie_play():
+            return (True, '{"ok":false,"error":"pie_play failed to start isolated playtest"}')
+        var pre_hash = studio.pie.pre_play_hash
+        self.trigger_event_cursor = studio._pie_trigger_buffer.total_seq
+        if not studio.app.resources.has[InputStateResource]():
+            studio.app.insert_resource[InputStateResource](InputStateResource())
+        if not studio.app.resources.has[InputMap]():
+            studio.app.insert_resource[InputMap](InputMap())
+
+        # Plan NavMesh waypoints if navigate_to / explore_reachable
+        var nav_wps = List[Vec3]()
+        var nav_wp_idx = 0
+        if (mode == "navigate_to" or mode == "explore_reachable") and player_eid >= 0 and studio.is_alive_id(player_eid):
+            var nav_opt = studio.app.resources.get_ptr[NavPluginStateResource]()
+            if not nav_opt or not nav_opt.value()[unsafe_offset=0].baked or nav_opt.value()[unsafe_offset=0].navmesh.poly_count() == 0:
+                _ = studio.bake_navmesh()
+                nav_opt = studio.app.resources.get_ptr[NavPluginStateResource]()
+            var start_p = studio.entities[player_eid].translation
+            var tgt_p = goal_pos if has_goal else (start_p + Vec3(Float32(4.0), Float32(0.0), Float32(0.0)))
+            if nav_opt and nav_opt.value()[unsafe_offset=0].navmesh.poly_count() > 0:
+                var np = nav_opt.value()[unsafe_offset=0].navmesh.find_path(start_p, tgt_p, Float32(10.0))
+                if np.found and len(np.waypoints) > 0:
+                    for wi in range(len(np.waypoints)):
+                        nav_wps.append(np.waypoints[wi])
+            if len(nav_wps) == 0:
+                nav_wps.append(tgt_p)
+
+        # Prepare deterministic .flrp replay header + tick stream
+        var meta_json = (
+            '{"tool":"pie.run_playtest","mode":' + json_quote(mode)
+            + ',"seed":' + String(seed)
+            + ',"max_ticks":' + String(max_ticks)
+            + ',"pre_hash":' + json_quote(String(pre_hash)) + "}"
+        )
+        var meta_bytes = List[UInt8](capacity=meta_json.byte_length())
+        for b in meta_json.as_bytes():
+            meta_bytes.append(b)
+        var blobs = List[ReplayBlob]()
+        blobs.append(ReplayBlob("playtest_meta.json", meta_bytes^))
+        var replay_bytes = encode_header(0, 0, blobs)
+
+        var violations = List[String]()
+        var viol_diags = List[Diagnostic]()
+        var trigger_hit = False
+        var trigger_hit_tick = -1
+        var nav_goal_reached = False
+        var stuck_counter = 0
+        var prev_player_pos = studio.entities[player_eid].translation if (player_eid >= 0 and studio.is_alive_id(player_eid)) else Vec3()
+        var ticks_run = 0
+        var has_plugin = studio.hot_reload_host.is_loaded()
+        var fail_png_path = String("")
+        var fail_inline_attached = False
+
+        for tk in range(max_ticks):
+            var actively_moving = False
+
+            # Apply any active scripted entries for this tick
+            for si in range(len(sc_start)):
+                if tk >= sc_start[si] and tk < sc_end[si]:
+                    if sc_action[si].byte_length() > 0 or sc_key[si] >= 0:
+                        self._inject_pie_input_frame(
+                            studio,
+                            sc_action[si],
+                            sc_pressed[si],
+                            sc_has_a1[si],
+                            sc_a1[si],
+                            sc_has_a2[si],
+                            sc_a2x[si],
+                            sc_a2y[si],
+                            sc_key[si],
+                            -1,
+                            False,
+                            Float32(0.0),
+                            Float32(0.0),
+                            is_first=(tk == sc_start[si]),
+                            dt=dt,
+                        )
+                        actively_moving = True
+                    if sc_has_vel[si] and player_eid >= 0 and studio.is_alive_id(player_eid):
+                        var nd = studio.entities[player_eid].copy()
+                        nd.translation = nd.translation + sc_vel[si] * dt
+                        _ = studio.set_entity_transform(player_eid, nd.translation, nd.rotation, nd.scale)
+                        actively_moving = True
+
+            # Autonomous NavMesh-guided steering
+            if (mode == "navigate_to" or mode == "explore_reachable") and player_eid >= 0 and studio.is_alive_id(player_eid) and nav_wp_idx < len(nav_wps):
+                var ppos = studio.entities[player_eid].translation
+                var wp = nav_wps[nav_wp_idx]
+                var dx = wp.x - ppos.x
+                var dz = wp.z - ppos.z
+                var d_xz = sqrt(dx * dx + dz * dz)
+                if d_xz < Float32(0.35):
+                    nav_wp_idx += 1
+                    if nav_wp_idx >= len(nav_wps):
+                        nav_goal_reached = True
+                else:
+                    var ux = dx / d_xz
+                    var uz = dz / d_xz
+                    actively_moving = True
+                    self._inject_pie_input_frame(
+                        studio, "move", True, False, Float32(0.0), True, ux, uz, -1, -1, False, Float32(0.0), Float32(0.0), is_first=(tk == 0), dt=dt
+                    )
+                    if not has_plugin:
+                        var step_dist = min(d_xz, move_speed * dt)
+                        var cand_pos = Vec3(ppos.x + ux * step_dist, ppos.y, ppos.z + uz * step_dist)
+                        # Check static obstacle collision along movement ray so geometry traps/walls block the bot!
+                        var obs_hit = studio.raycast_scene(
+                            ppos + Vec3(0.0, Float32(0.25), 0.0),
+                            Vec3(ux, Float32(0.0), uz),
+                            step_dist + max(Float32(0.2), studio.entities[player_eid].collider_half_extents.x),
+                        )
+                        var blocked = (
+                            obs_hit.hit
+                            and obs_hit.entity_id >= 0
+                            and obs_hit.entity_id != player_eid
+                            and obs_hit.entity_id != goal_eid
+                            and obs_hit.entity_id != trig_target_eid
+                            and not studio.entities[obs_hit.entity_id].is_trigger
+                        )
+                        if not blocked:
+                            var prot = studio.entities[player_eid].rotation
+                            var pscl = studio.entities[player_eid].scale
+                            _ = studio.set_entity_transform(player_eid, cand_pos, prot, pscl)
+
+            # Advance 1 deterministic PIE tick
+            _ = studio.pie_step(1, dt)
+            ticks_run += 1
+
+            # Record tick input + state checksum into .flrp stream
+            var in_opt = studio.app.resources.get_ptr[InputStateResource]()
+            if in_opt:
+                write_input(replay_bytes, in_opt.value()[unsafe_offset=0].input)
+            var chk = List[UInt64](capacity=8)
+            var cur_hash = studio.state_hash()
+            chk.append(cur_hash)
+            for _ in range(7):
+                chk.append(UInt64(ticks_run))
+            encode_checks(replay_bytes, chk)
+
+            # Evaluate per-tick invariants
+            if check_nan:
+                for ei in range(len(studio.entities)):
+                    ref e = studio.entities[ei]
+                    if not e.alive:
+                        continue
+                    if not (
+                        isfinite(e.translation.x) and isfinite(e.translation.y) and isfinite(e.translation.z)
+                        and isfinite(e.rotation.x) and isfinite(e.rotation.y) and isfinite(e.rotation.z) and isfinite(e.rotation.w)
+                        and isfinite(e.scale.x) and isfinite(e.scale.y) and isfinite(e.scale.z)
+                    ):
+                        var msg = "no_nan_state violated at tick " + String(ticks_run) + " on entity " + e.name
+                        violations.append(msg)
+                        viol_diags.append(Diagnostic(DIAG_SRC_TEST, DIAG_ERROR, replay_abs, ticks_run, 1, msg))
+                        break
+
+            if check_fall and len(violations) == 0:
+                for ei in range(len(studio.entities)):
+                    ref e = studio.entities[ei]
+                    if not e.alive or (ei != player_eid and e.mass <= Float32(0.0)):
+                        continue
+                    if e.translation.y < min_fall_y:
+                        var msg = "no_fall_below_y violated at tick " + String(ticks_run) + ": " + e.name + " y=" + String(e.translation.y) + " < " + String(min_fall_y)
+                        violations.append(msg)
+                        viol_diags.append(Diagnostic(DIAG_SRC_TEST, DIAG_ERROR, replay_abs, ticks_run, 1, msg))
+                        break
+
+            if check_pen and len(violations) == 0 and player_eid >= 0 and studio.is_alive_id(player_eid):
+                var pab = _entity_world_aabb(studio, player_eid)
+                for ei in range(len(studio.entities)):
+                    if ei == player_eid or not studio.entities[ei].alive or not studio.entities[ei].enabled or studio.entities[ei].is_trigger:
+                        continue
+                    var oab = _entity_world_aabb(studio, ei)
+                    var ox = min(pab[1].x, oab[1].x) - max(pab[0].x, oab[0].x)
+                    var oy = min(pab[1].y, oab[1].y) - max(pab[0].y, oab[0].y)
+                    var oz = min(pab[1].z, oab[1].z) - max(pab[0].z, oab[0].z)
+                    if ox > Float32(0.0) and oy > Float32(0.0) and oz > Float32(0.0):
+                        var depth = min(ox, min(oy, oz))
+                        if depth > max_pen_m:
+                            var msg = "max_penetration_m violated at tick " + String(ticks_run) + ": depth=" + String(depth) + "m > " + String(max_pen_m) + "m with " + studio.entities[ei].name
+                            violations.append(msg)
+                            viol_diags.append(Diagnostic(DIAG_SRC_TEST, DIAG_ERROR, replay_abs, ticks_run, 1, msg))
+                            break
+
+            if check_trigger and not trigger_hit:
+                studio._capture_pie_trigger_events()
+                var evs = studio._pie_trigger_buffer.read_since(self.trigger_event_cursor)
+                for evi in range(len(evs)):
+                    var teid = evs[evi].trigger_entity_id
+                    if trig_target_eid >= 0 and teid == trig_target_eid:
+                        trigger_hit = True
+                        trigger_hit_tick = ticks_run
+                    elif trig_target_name.byte_length() > 0 and teid >= 0 and studio.is_alive_id(teid) and studio.entities[teid].name == trig_target_name:
+                        trigger_hit = True
+                        trigger_hit_tick = ticks_run
+                    elif trig_target_eid < 0 and trig_target_name.byte_length() == 0:
+                        trigger_hit = True
+                        trigger_hit_tick = ticks_run
+                # Also check direct AABB trigger volume intersection for deterministic playtest triggers
+                if not trigger_hit and player_eid >= 0 and studio.is_alive_id(player_eid):
+                    var pab = _entity_world_aabb(studio, player_eid)
+                    for ei in range(len(studio.entities)):
+                        if ei == player_eid or not studio.entities[ei].alive or not studio.entities[ei].enabled:
+                            continue
+                        var matches_t = (
+                            (trig_target_eid >= 0 and ei == trig_target_eid)
+                            or (trig_target_name.byte_length() > 0 and studio.entities[ei].name == trig_target_name)
+                            or (trig_target_eid < 0 and trig_target_name.byte_length() == 0 and studio.entities[ei].is_trigger)
+                        )
+                        if not matches_t:
+                            continue
+                        var oab = _entity_world_aabb(studio, ei)
+                        if (
+                            pab[1].x >= oab[0].x and pab[0].x <= oab[1].x
+                            and pab[1].y >= oab[0].y and pab[0].y <= oab[1].y
+                            and pab[1].z >= oab[0].z and pab[0].z <= oab[1].z
+                        ):
+                            trigger_hit = True
+                            trigger_hit_tick = ticks_run
+                            break
+
+            if check_stuck and len(violations) == 0 and player_eid >= 0 and studio.is_alive_id(player_eid):
+                var cur_p = studio.entities[player_eid].translation
+                var moved = (cur_p - prev_player_pos).length()
+                prev_player_pos = cur_p
+                if actively_moving and moved < Float32(0.02):
+                    stuck_counter += 1
+                    if stuck_counter >= stuck_limit:
+                        var msg = "stagnation_stuck_ticks violated at tick " + String(ticks_run) + ": player stuck for " + String(stuck_counter) + " ticks"
+                        violations.append(msg)
+                        viol_diags.append(Diagnostic(DIAG_SRC_TEST, DIAG_ERROR, replay_abs, ticks_run, 1, msg))
+                else:
+                    stuck_counter = 0
+
+            if len(violations) > 0:
+                break
+            if mode == "navigate_to" and nav_goal_reached and (not check_trigger or trigger_hit):
+                break
+
+        # End-of-run invariants
+        if check_trigger and (not trigger_hit or trigger_hit_tick > trig_within_ticks):
+            var msg = "trigger_reached violated: target not reached within " + String(trig_within_ticks) + " ticks"
+            violations.append(msg)
+            viol_diags.append(Diagnostic(DIAG_SRC_TEST, DIAG_ERROR, replay_abs, ticks_run, 1, msg))
+
+        if check_comp and comp_eid >= 0 and studio.is_alive_id(comp_eid):
+            var ent_c = studio.resolve_entity(comp_eid)
+            var ridx = studio.registry.find_by_name(comp_name)
+            var comp_ok = False
+            if ent_c.valid() and ridx >= 0 and studio.registry.has_on_entity(ridx, studio.app.world, ent_c):
+                var cjs = String("")
+                if studio.registry.write_entity_json(ridx, studio.app.world, ent_c, cjs):
+                    var cb = List[UInt8](capacity=cjs.byte_length())
+                    for b in cjs.as_bytes():
+                        cb.append(b)
+                    var cdoc = parse_json(cb)
+                    if cdoc.valid and cdoc.root >= 0:
+                        var field_n = cdoc.object_get(cdoc.root, comp_field)
+                        if field_n >= 0:
+                            if comp_val_is_num and cdoc.nodes[field_n].kind == 2:
+                                var actual = cdoc.nodes[field_n].number
+                                if comp_op == "==": comp_ok = abs(actual - comp_val_num) <= 1.0e-4
+                                elif comp_op == "!=": comp_ok = abs(actual - comp_val_num) > 1.0e-4
+                                elif comp_op == ">": comp_ok = actual > comp_val_num
+                                elif comp_op == ">=": comp_ok = actual >= comp_val_num
+                                elif comp_op == "<": comp_ok = actual < comp_val_num
+                                elif comp_op == "<=": comp_ok = actual <= comp_val_num
+                            else:
+                                var actual_s = cdoc.text(field_n, "")
+                                comp_ok = (actual_s == comp_val_str) if comp_op == "==" else (actual_s != comp_val_str)
+            if not comp_ok:
+                var msg = "component_check violated on " + comp_name + "." + comp_field
+                violations.append(msg)
+                viol_diags.append(Diagnostic(DIAG_SRC_TEST, DIAG_ERROR, replay_abs, ticks_run, 1, msg))
+
+        var end_hash = studio.state_hash()
+        var passed = len(violations) == 0
+
+        # Capture failure PNG before pie_stop() so the failure state is visible!
+        if not passed and cap_on_fail:
+            var fc = studio.render_viewport_capture(384, 216, suppress_stdio=self.suppress_stdio_on_gpu_init)
+            var fcanvas = SimdCanvas(fc[0], fc[1])
+            _blit_pixels_into_canvas(fcanvas, fc[2], fc[0], fc[1], 0, 0, fc[0], fc[1])
+            fcanvas.draw_rect(4, 4, min(fc[0] - 8, 180), 14, UInt32(0xFF7F1D1D))
+            fcanvas.draw_text(8, 6, "PLAYTEST FAIL T=" + String(ticks_run), UInt32(0xFFFEF08A), scale=1, shadow=False)
+            var fpng = encode_png(fcanvas.pixels, fcanvas.width, fcanvas.height)
+            if replay_abs.byte_length() > 0:
+                fail_png_path = replay_abs + ".fail.png"
+                var fdir = parent_directory(fail_png_path)
+                if fdir.byte_length() > 0 and fdir != ".":
+                    _ = make_dirs(fdir)
+                _ = write_bytes(fail_png_path, fpng)
+            if inline_img:
+                fail_inline_attached = self._attach_inline_png(fpng)
+
+        # Write deterministic .flrp repro file
+        var wrote_replay = False
+        if replay_abs.byte_length() > 0:
+            var rdir = parent_directory(replay_abs)
+            if rdir.byte_length() > 0 and rdir != ".":
+                _ = make_dirs(rdir)
+            wrote_replay = write_bytes(replay_abs, replay_bytes)
+
+        # Record diagnostics into ProblemStore (`code.diagnostics`)
+        self.diagnostics_store.replace_source(DIAG_SRC_TEST, viol_diags)
+
+        # Atomically restore untouched authoring scene via `pie_stop()`
+        var restored_exact: Bool
+        try:
+            restored_exact = studio.pie_stop()
+        except:
+            restored_exact = False
+        self.trigger_event_cursor = studio._pie_trigger_buffer.total_seq
+        studio.invalidate_capture_cache()
+
+        var elapsed_ms = max(0.01, (get_time() - t_start) * 1000.0)
+        var sim_ms = Float64(ticks_run) * Float64(dt) * 1000.0
+        var speedup = sim_ms / elapsed_ms
+
+        var vjson = String("[")
+        for vi in range(len(violations)):
+            if vi > 0:
+                vjson += ","
+            vjson += json_quote(violations[vi])
+        vjson += "]"
+
+        return (
+            False,
+            '{"ok":true,"passed":' + ("true" if passed else "false")
+            + ',"mode":' + json_quote(mode)
+            + ',"ticks_simulated":' + String(ticks_run)
+            + ',"elapsed_ms":' + _fmt_json_f64(elapsed_ms)
+            + ',"realtime_speedup":' + _fmt_json_f64(speedup)
+            + ',"nav_goal_reached":' + ("true" if nav_goal_reached else "false")
+            + ',"trigger_reached":' + ("true" if trigger_hit else "false")
+            + ',"trigger_reached_tick":' + String(trigger_hit_tick)
+            + ',"violation_count":' + String(len(violations))
+            + ',"violations":' + vjson
+            + ',"replay_written":' + ("true" if wrote_replay else "false")
+            + ',"replay_path":' + json_quote(replay_abs)
+            + ',"replay_bytes":' + String(len(replay_bytes))
+            + ',"failure_png_path":' + json_quote(fail_png_path)
+            + ',"inline_image_attached":' + ("true" if fail_inline_attached else "false")
+            + ',"restored_exact":' + ("true" if restored_exact else "false")
+            + ',"pre_hash":' + json_quote(String(pre_hash))
+            + ',"end_hash":' + json_quote(String(end_hash))
+            + ',"state_hash":' + json_quote(String(studio.state_hash())) + "}",
+        )
+
+
+
+    def _inject_pie_input_frame(
+        self,
+        mut studio: FlintStudioState,
+        action: String,
+        pressed: Bool,
+        has_a1: Bool,
+        a1_val: Float32,
+        has_a2: Bool,
+        a2_x: Float32,
+        a2_y: Float32,
+        key_code: Int,
+        mouse_btn: Int,
+        has_md: Bool,
+        mdx: Float32,
+        mdy: Float32,
+        is_first: Bool,
+        dt: Float32,
+    ):
+        """Injects one tick of InputMap action and/or raw key/pointer input into PIE `InputStateResource` & `InputMap`."""
+        var in_opt = studio.app.resources.get_ptr_mut[InputStateResource]()
+        if in_opt:
+            ref ist = in_opt.value()[unsafe_offset=0].input
+            if key_code >= 0 and key_code < len(ist.keys):
+                ist.keys[key_code] = pressed
+                ist.pressed[key_code] = pressed and is_first
+                ist.released[key_code] = not pressed
+            if mouse_btn >= 0 and mouse_btn < len(ist.mouse):
+                ist.mouse[mouse_btn] = pressed
+                ist.mouse_pressed_state[mouse_btn] = pressed and is_first
+                ist.mouse_released_state[mouse_btn] = not pressed
+            if has_md:
+                ist.delta_x = mdx
+                ist.delta_y = mdy
+            # Also press any physical key bound to `action` in Studio's InputMap
+            if action.byte_length() > 0:
+                for ci in range(len(studio.input_map.contexts)):
+                    ref ctx = studio.input_map.contexts[ci]
+                    for bi in range(len(ctx.bindings)):
+                        ref b = ctx.bindings[bi]
+                        if b.action_name == action and b.source_kind == BIND_KEY and b.code >= 0 and b.code < len(ist.keys):
+                            ist.keys[b.code] = pressed
+                            ist.pressed[b.code] = pressed and is_first
+                            ist.released[b.code] = not pressed
+
+        var act_kind = ACTION_AXIS2D if has_a2 else (ACTION_AXIS1D if has_a1 else ACTION_BOOL)
+        var map_opt = studio.app.resources.get_ptr_mut[InputMap]()
+        for pass_i in range(2):
+            if pass_i == 0 and not map_opt:
+                continue
+            var mptr = Int(map_opt.value()) if pass_i == 0 else Int(Pointer(to=studio.input_map))
+            ref imap = Pointer[InputMap, MutAnyOrigin](unsafe_from_address=mptr)[unsafe_offset=0]
+            if in_opt:
+                imap.update(in_opt.value()[unsafe_offset=0].input, dt)
+            if action.byte_length() > 0:
+                var ai = imap._action_index(action)
+                if ai < 0:
+                    ai = imap.register_action(action, act_kind)
+                if ai >= 0 and ai < len(imap.actions):
+                    imap.actions[ai].down = pressed or has_a1 or has_a2
+                    imap.actions[ai].pressed = (pressed or has_a1 or has_a2) and is_first
+                    imap.actions[ai].released = (not pressed) and (not has_a1) and (not has_a2)
+                    if has_a2:
+                        imap.actions[ai].value_x = a2_x
+                        imap.actions[ai].value_y = a2_y
+                    elif has_a1:
+                        imap.actions[ai].value_x = a1_val
+                        imap.actions[ai].value_y = Float32(0.0)
+                    else:
+                        imap.actions[ai].value_x = Float32(1.0) if pressed else Float32(0.0)
+                        imap.actions[ai].value_y = Float32(0.0)
+                    if imap.actions[ai].pressed:
+                        imap.actions[ai].last_pressed_time = imap.elapsed_time
+                        imap.actions[ai].has_unconsumed_press = True
 
     def _handle_request_bytes(
         mut self,
@@ -4575,10 +7142,10 @@ struct McpServerV2(Movable, McpTransportHandler):
                 if pv >= 0 and doc.nodes[pv].kind == 3:
                     want_ver = doc.text(pv)
             self.protocol_version = negotiate_mcp_protocol_version(want_ver)
-            # The tool list is static, so no `notifications/tools/list_changed` is ever sent.
+            # The tool/resource/prompt catalogs are live-backed; listChanged notifications are unused.
             var init_res = (
                 '{"protocolVersion":' + json_quote(self.protocol_version)
-                + ',"capabilities":{"tools":{"listChanged":false}}'
+                + ',"capabilities":{"tools":{"listChanged":false},"resources":{"subscribe":false,"listChanged":false},"prompts":{"listChanged":false}}'
                 + ',"serverInfo":{"name":"flint-engine-mcp-v2","version":"5.0.0","build":'
                 + json_quote(build_stamp()) + "}}"
             )
@@ -4589,6 +7156,31 @@ struct McpServerV2(Movable, McpTransportHandler):
 
         if method == "tools/list":
             return _jsonrpc_ok(id_raw, _mcp_tools_list_json(self._structured()))
+
+        if method == "resources/list":
+            return _jsonrpc_ok(id_raw, _mcp_resources_list_json())
+
+        if method == "resources/read":
+            var params_node = doc.object_get(doc.root, "params")
+            if params_node < 0 or doc.nodes[params_node].kind != 5:
+                return _jsonrpc_err(id_raw, JSONRPC_INVALID_PARAMS, "resources/read requires params object")
+            var uri = doc.text(doc.object_get(params_node, "uri"), "")
+            if uri.byte_length() == 0:
+                return _jsonrpc_err(id_raw, JSONRPC_INVALID_PARAMS, "resources/read requires uri string")
+            return self._handle_resources_read(id_raw, uri, studio, assets)
+
+        if method == "prompts/list":
+            return _jsonrpc_ok(id_raw, _mcp_prompts_list_json())
+
+        if method == "prompts/get":
+            var params_node = doc.object_get(doc.root, "params")
+            if params_node < 0 or doc.nodes[params_node].kind != 5:
+                return _jsonrpc_err(id_raw, JSONRPC_INVALID_PARAMS, "prompts/get requires params object")
+            var pname = doc.text(doc.object_get(params_node, "name"), "")
+            if pname.byte_length() == 0:
+                return _jsonrpc_err(id_raw, JSONRPC_INVALID_PARAMS, "prompts/get requires prompt name")
+            var pargs = doc.object_get(params_node, "arguments")
+            return self._handle_prompts_get(id_raw, pname, doc, pargs, studio)
 
         if method == "tools/call":
             var params_node = doc.object_get(doc.root, "params")
@@ -4641,6 +7233,208 @@ struct McpServerV2(Movable, McpTransportHandler):
 
         return _jsonrpc_err(id_raw, JSONRPC_METHOD_NOT_FOUND, "Method not found: " + method)
 
+    def _handle_resources_read(
+        self,
+        id_raw: String,
+        uri: String,
+        studio: FlintStudioState,
+        assets: AssetServer,
+    ) -> String:
+        """Serves live `flint://scene/digest`, `flint://project/schema`, and `flint://docs/art_recipes`."""
+        if uri == "flint://scene/digest":
+            var bnd = _scene_world_bounds(studio, -1)
+            var live_cnt = 0
+            var vis_cnt = 0
+            var light_cnt = 0
+            var ents_brief = String("[")
+            for i in range(len(studio.entities)):
+                ref e = studio.entities[i]
+                if not e.alive:
+                    continue
+                live_cnt += 1
+                if e.visible and e.enabled:
+                    vis_cnt += 1
+                var eh = studio.resolve_entity(i)
+                if eh.valid() and (
+                    studio.app.world.has[PointLightComponent](eh)
+                    or studio.app.world.has[SpotLightComponent](eh)
+                ):
+                    light_cnt += 1
+                if live_cnt <= 32:
+                    if live_cnt > 1:
+                        ents_brief += ","
+                    ents_brief += (
+                        '{"editor_id":' + String(studio.editor_id_of(i))
+                        + ',"entity_id":' + String(i)
+                        + ',"name":' + json_quote(e.name)
+                        + ',"position":' + _fmt_vec3_json(e.translation) + "}"
+                    )
+            ents_brief += "]"
+            var nav_opt = studio.app.resources.get_ptr[NavPluginStateResource]()
+            var nav_polys = nav_opt.value()[unsafe_offset=0].navmesh.poly_count() if nav_opt else 0
+            var digest = (
+                '{"live_entities":' + String(live_cnt)
+                + ',"visible_entities":' + String(vis_cnt)
+                + ',"light_count":' + String(light_cnt)
+                + ',"mood":' + json_quote(studio.art_env.mood_name)
+                + ',"exposure":' + _fmt_json_f64(Float64(studio.art_env.exposure))
+                + ',"fog_density":' + _fmt_json_f64(Float64(studio.art_env.fog_density))
+                + ',"camera":{"eye":' + _fmt_vec3_json(studio.cam_pos)
+                + ',"target":' + _fmt_vec3_json(studio.cam_target)
+                + ',"fov_deg":' + _fmt_json_f64(Float64(studio.fov_y_deg)) + "}"
+                + ',"bounds_min":' + _fmt_vec3_json(bnd[0])
+                + ',"bounds_max":' + _fmt_vec3_json(bnd[1])
+                + ',"navmesh_polys":' + String(nav_polys)
+                + ',"state_hash":' + json_quote(String(studio.state_hash()))
+                + ',"entities":' + ents_brief + "}"
+            )
+            return _jsonrpc_ok(
+                id_raw,
+                '{"contents":[{"uri":' + json_quote(uri) + ',"mimeType":"application/json","text":' + json_quote(digest) + "}]}",
+            )
+
+        if uri == "flint://project/schema":
+            var comps_json = String("[")
+            var sorted_idx = studio.registry.sorted_entry_indices()
+            for si in range(len(sorted_idx)):
+                ref entry = studio.registry.entries[sorted_idx[si]]
+                if si > 0:
+                    comps_json += ","
+                comps_json += (
+                    '{"name":' + json_quote(entry.schema_name)
+                    + ',"is_pod":' + ("true" if entry.is_pod else "false")
+                    + ',"version":' + String(entry.schema_version) + "}"
+                )
+            comps_json += "]"
+
+            var acts_json = String("[")
+            for ai in range(len(studio.input_map.actions)):
+                if ai > 0:
+                    acts_json += ","
+                acts_json += json_quote(studio.input_map.actions[ai].name)
+            acts_json += "]"
+
+            var ctxs_json = String("[")
+            for ci in range(len(studio.input_map.contexts)):
+                if ci > 0:
+                    ctxs_json += ","
+                ctxs_json += json_quote(studio.input_map.contexts[ci].name)
+            ctxs_json += "]"
+
+            var tweaks_json = String("[")
+            var seen_tw = List[String]()
+            var tw_cnt = 0
+            var res_tp = studio.app.resources.get_ptr[TweakPanel]()
+            if res_tp:
+                _append_tweaks_from_panel(res_tp.value()[unsafe_offset=0], "world_resource", "", seen_tw, tweaks_json, tw_cnt)
+            _append_tweaks_from_panel(studio.pie_tweaks, "studio_pie", "", seen_tw, tweaks_json, tw_cnt)
+            tweaks_json += "]"
+
+            var schema_json = (
+                '{"components":' + comps_json
+                + ',"input_actions":' + acts_json
+                + ',"input_contexts":' + ctxs_json
+                + ',"tweaks":' + tweaks_json
+                + ',"mounted_archives":' + String(len(assets.mounts))
+                + ',"live_meshes":' + String(assets.meshes.live_count)
+                + ',"live_textures":' + String(assets.textures.live_count) + "}"
+            )
+            return _jsonrpc_ok(
+                id_raw,
+                '{"contents":[{"uri":' + json_quote(uri) + ',"mimeType":"application/json","text":' + json_quote(schema_json) + "}]}",
+            )
+
+        if uri == "flint://docs/art_recipes" or uri.startswith("flint://docs/art_recipes#"):
+            var section_q = String("")
+            var hash_pos = uri.find("#")
+            if hash_pos >= 0 and hash_pos + 1 < uri.byte_length():
+                section_q = String(uri[byte = hash_pos + 1 : uri.byte_length()])
+            var doc_bytes = read_bytes(self.workspace_root + "/docs/FLINT_ART_RECIPES.md")
+            if len(doc_bytes) == 0:
+                var launcher = _resolve_flint_launcher_path()
+                if launcher.byte_length() > 0:
+                    var eng_root = parent_directory(parent_directory(launcher))
+                    doc_bytes = read_bytes(eng_root + "/docs/FLINT_ART_RECIPES.md")
+            if len(doc_bytes) == 0:
+                doc_bytes = read_bytes("docs/FLINT_ART_RECIPES.md")
+            var body = (
+                _extract_markdown_section(String(unsafe_from_utf8=doc_bytes), section_q)
+                if len(doc_bytes) > 0
+                else String("# Flint Art Recipes\nUse scene.set_mood, procedural.create_mesh, material.create_procedural, light.spawn, scene.solve_layout, and render.capture_multiview.\n")
+            )
+            return _jsonrpc_ok(
+                id_raw,
+                '{"contents":[{"uri":' + json_quote(uri) + ',"mimeType":"text/markdown","text":' + json_quote(body) + "}]}",
+            )
+
+        return _jsonrpc_err(id_raw, JSONRPC_INVALID_PARAMS, "Unknown MCP resource URI: " + uri)
+
+    def _handle_prompts_get(
+        self,
+        id_raw: String,
+        pname: String,
+        doc: JsonDocument,
+        args_node: Int,
+        studio: FlintStudioState,
+    ) -> String:
+        """Hydrates live task prompt templates (`compose-scene`, `lookdev-audit`, `debug-gameplay`, `web-export`)."""
+        var live_cnt = studio.live_entity_count()
+        var mood_cur = studio.art_env.mood_name if studio.art_env.mood_name.byte_length() > 0 else String("default")
+        var desc: String
+        var text: String
+
+        if pname == "compose-scene":
+            var theme = doc.text(doc.object_get(args_node, "theme") if args_node >= 0 else -1, "architectural courtyard")
+            var style = doc.text(doc.object_get(args_node, "style") if args_node >= 0 else -1, mood_cur)
+            desc = "Compose and ground a 3D scene with declarative layout solving and multiview critique"
+            text = (
+                "Compose a 3D scene for theme '" + theme + "' in style '" + style + "' "
+                + "(current live entities: " + String(live_cnt) + "). "
+                + "1) Read flint://scene/digest and flint://docs/art_recipes. "
+                + "2) Spawn procedural meshes, materials, and lights atomically via scene.batch_apply. "
+                + "3) Ground and arrange props declaratively with scene.solve_layout (preview dry_run:true, then commit with settle_ticks). "
+                + "4) Run scene.inspect_semantic until floating_count==0 and penetration_count==0, then verify with render.capture_multiview."
+            )
+        elif pname == "lookdev-audit":
+            var focus = doc.text(doc.object_get(args_node, "focus_entity") if args_node >= 0 else -1, "scene")
+            var mood = doc.text(doc.object_get(args_node, "mood") if args_node >= 0 else -1, mood_cur)
+            desc = "Closed-loop lookdev exposure, framing, material, and FLIP diff audit"
+            text = (
+                "Perform a lookdev audit focused on '" + focus + "' (mood: '" + mood + "', live entities: " + String(live_cnt) + "). "
+                + "1) Capture a 4-angle turnaround via render.capture_multiview (preset='turntable_4', annotate_som=true, inline_image=true). "
+                + "2) Inspect luminance p05/p50/p95, clipped_white_ratio, crushed_black_ratio, and hero_thirds_offset telemetry. "
+                + "3) Tune lighting/atmosphere/materials and F6 tweaks (tweaks.list / tweaks.set). "
+                + "4) Re-capture with reference_path to verify FLIP improvement."
+            )
+        elif pname == "debug-gameplay":
+            var symptom = doc.text(doc.object_get(args_node, "symptom") if args_node >= 0 else -1, "verify gameplay invariants")
+            var target = doc.text(doc.object_get(args_node, "target_entity") if args_node >= 0 else -1, "Player")
+            desc = "100x-realtime autonomous PIE playtest and invariant debugging"
+            text = (
+                "Debug gameplay issue '" + symptom + "' for target '" + target + "' (live entities: " + String(live_cnt) + "). "
+                + "1) Inspect flint://project/schema and ecs.inspect_components on the target entity. "
+                + "2) Run pie.run_playtest with invariants (no_fall_below_y, no_nan_state, max_penetration_m, trigger_reached, stagnation_stuck_ticks) to capture a deterministic .flrp repro. "
+                + "3) Check code.diagnostics, fix gameplay code if authorized via code.build_hot_reload, and re-run pie.run_playtest to prove 0 violations."
+            )
+        elif pname == "web-export":
+            var title = doc.text(doc.object_get(args_node, "title") if args_node >= 0 else -1, "Flint Showcase")
+            var profile = doc.text(doc.object_get(args_node, "profile") if args_node >= 0 else -1, "web")
+            desc = "Verify scene readiness for zero-npm single-file WebGL2+WASM publishing"
+            text = (
+                "Prepare '" + title + "' for profile '" + profile + "' (live entities: " + String(live_cnt) + "). "
+                + "1) Audit grounding and frustum framing with scene.inspect_semantic and render.capture_multiview. "
+                + "2) Check tweaks.list and flint://project/schema for portable controls. "
+                + "3) Save the scene via scene.save and run the single-file WebGL2+WASM export pipeline."
+            )
+        else:
+            return _jsonrpc_err(id_raw, JSONRPC_INVALID_PARAMS, "Unknown MCP prompt: " + pname)
+
+        var res = (
+            '{"description":' + json_quote(desc)
+            + ',"messages":[{"role":"user","content":{"type":"text","text":' + json_quote(text) + "}}]}"
+        )
+        return _jsonrpc_ok(id_raw, res)
+
     def _finish_tool_call(
         mut self,
         id_raw: String,
@@ -4655,9 +7449,11 @@ struct McpServerV2(Movable, McpTransportHandler):
         ren_ptr: Int,
     ) -> String:
         var mutating = mcp_tool_is_mutating(tname) or (
-            tname == "render.capture_viewport"
+            (tname == "render.capture_viewport" or tname == "render.capture_multiview")
             and _capture_writes_outside_scratch(self.workspace_root, doc, args_node)
         )
+        if tname == "scene.solve_layout" and args_node >= 0 and doc.boolean(doc.object_get(args_node, "dry_run"), False):
+            mutating = False
         var ev_seq = self.next_event_seq
         self.next_event_seq += 1
 
@@ -4692,6 +7488,8 @@ struct McpServerV2(Movable, McpTransportHandler):
             return _jsonrpc_ok(id_raw, _mcp_tool_result(blocked_json, is_error=True, structured=self._structured()))
 
         var t0 = get_time()
+        self._last_inline_images_b64.clear()
+        self._last_inline_images_mime.clear()
         # Undo entries made by this call are tagged with the calling agent (Phase 6 origin): socket
         # clients map to their own agent session, the in-process / stdio client to -1 ("external").
         var prev_origin = studio._active_tx_agent_id
@@ -4718,7 +7516,16 @@ struct McpServerV2(Movable, McpTransportHandler):
         ev.replay_step_id = self._replay_step_id
         ev.affected_entities = _extract_affected_entities(doc, args_node, outcome[1])
         self._record_tool_event(ev^)
-        return _jsonrpc_ok(id_raw, _mcp_tool_result(outcome[1], is_error=outcome[0], structured=self._structured()))
+        var res_json = _mcp_tool_result_with_images(
+            outcome[1],
+            is_error=outcome[0],
+            structured=self._structured(),
+            inline_images_b64=self._last_inline_images_b64,
+            inline_images_mime=self._last_inline_images_mime,
+        )
+        self._last_inline_images_b64.clear()
+        self._last_inline_images_mime.clear()
+        return _jsonrpc_ok(id_raw, res_json)
 
     def handle_jsonrpc(
         mut self,

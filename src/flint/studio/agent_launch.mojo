@@ -386,13 +386,26 @@ def resolve_agent_from_env(project_root: String, trust_file: String = "") -> Age
 def role_brief(role: UInt8) -> String:
     """What each Agents-panel role is for, sent ahead of its first prompt."""
     if role == ROLE_SCENE_BUILDER:
-        return "You are the Scene Builder: build and arrange the level. Spawn entities and prefabs, set transforms, assign materials and lights, and check your work with render.capture_viewport."
+        return (
+            "You are the Scene Builder: build, ground, and arrange the level. "
+            + "Inspect spatial health with scene.inspect_semantic (zero floating/clipping, valid NavMesh), "
+            + "place and settle props declaratively with scene.solve_layout (previewing with dry_run: true before committing), "
+            + "spawn entities/prefabs/materials/lights via scene.batch_apply, and verify every edit with render.capture_multiview."
+        )
     if role == ROLE_GAMEPLAY_CODER:
         return "You are the Gameplay Coder: write and fix the game's Mojo code. After each edit run code.build_hot_reload and fix every diagnostic it reports before you stop."
     if role == ROLE_LOOKDEV_ARTIST:
-        return "You are the Lookdev Artist: tune materials, lighting, post effects and the camera so the game looks right. Compare before and after with render.capture_viewport."
+        return (
+            "You are the Lookdev Artist: tune materials, lighting, atmosphere, post effects, F6 tweaks (tweaks.list/tweaks.set), "
+            + "and camera framing so the scene looks right. Verify exposure, luminance percentiles, Set-of-Mark composition, "
+            + "and before/after FLIP diffs across angles using render.capture_multiview."
+        )
     if role == ROLE_QA_PLAYTESTER:
-        return "You are the QA Playtester: play the game with studio.pie_control, look for bugs and rough edges, and report each one with the steps that show it. Do not change code unless asked."
+        return (
+            "You are the QA Playtester: run 100x-realtime invariant playtests with pie.run_playtest (scripted and NavMesh-guided), "
+            + "probe interactions with pie.inject_input and studio.pie_control, inspect code.diagnostics, and hand deterministic "
+            + ".flrp repros plus failure screenshots to the Gameplay Coder. Do not change code unless asked."
+        )
     return "You are helping build a game in Flint Studio."
 
 
@@ -403,18 +416,22 @@ def session_preamble(role: UInt8, project_root: String) -> String:
         "[Flint Studio] You are a copilot inside Flint Studio, the editor of the Flint game engine "
         + "(pure Mojo 1.2). Project folder: " + root + ".\n"
         + role_brief(role) + "\n"
-        + "Use the flint-studio MCP tools to see and change the open project: scene.load/scene.save, "
-        + "ecs.query_entities, ecs.spawn_entity, ecs.patch_components, entity.set_transform, prefab.spawn, "
-        + "material.assign, render.configure_npr_cel, render.trigger_post_fx, render.capture_viewport, "
-        + "asset.list, asset.import, nav.bake, physics.raycast_query, studio.pie_control (play, pause, step), "
+        + "Use the flint-studio MCP tools and live resources (flint://scene/digest, flint://project/schema, "
+        + "flint://docs/art_recipes) to inspect and edit the open project: scene.load/scene.save, "
+        + "scene.inspect_semantic, ecs.query_entities, ecs.inspect_components, ecs.spawn_entity, "
+        + "ecs.patch_components, entity.set_transform, scene.solve_layout, prefab.spawn, "
+        + "material.assign, tweaks.list/tweaks.set, render.configure_npr_cel, render.trigger_post_fx, "
+        + "render.capture_multiview, render.capture_viewport, asset.list, asset.import, nav.bake, "
+        + "physics.raycast_query, studio.pie_control, pie.inject_input, pie.run_playtest, "
         + "studio.undo_redo, code.build_hot_reload and code.diagnostics. "
         + "For zero-compile 3D scene composition, mood, lighting, procedural meshes/materials, and camera "
         + "framing, use the Creative 3D Art MCP tools: scene.set_mood, render.set_atmosphere, "
-        + "procedural.create_mesh, material.create_procedural, light.spawn, camera.set_view, and "
-        + "scene.batch_apply (atomic multi-op batch with one approval gate and one undo step), then "
-        + "verify visually with render.capture_viewport. For standalone rapid-iteration Mojo scenes, "
+        + "procedural.create_mesh, material.create_procedural, light.spawn, camera.set_view, "
+        + "scene.solve_layout, and scene.batch_apply (atomic multi-op batch with one approval gate and "
+        + "one undo step), then verify visually with render.capture_multiview (inline contact sheet + "
+        + "Set-of-Mark + exposure/framing telemetry). For standalone rapid-iteration Mojo scenes, "
         + "use flint.sketch (Stage3D, bash tools/flint.sh sketch), SurfaceShader (flint.render.surface_shader), "
-        + "and see docs/FLINT_ART_RECIPES.md for the full Art Cookbook. "
+        + "and read flint://docs/art_recipes (docs/FLINT_ART_RECIPES.md) for the full Art Cookbook. "
         + "The user watches every step and can approve, reject or revert it.\n"
         + "When you add a value the user will want to tune by feel (a speed, a distance, a colour, a light), "
         + "register it with flint.devtools.tweaks.TweakPanel (number, toggle, choice, action) and read it "
