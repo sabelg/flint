@@ -8,7 +8,7 @@ Provides geometry-driven 3D acoustic propagation over `Bvh8MeshCollider`:
   - 6-ray listener room-enclosure Sabine `RT60 = 0.161 * V / A` probe driving FDN reverb decay
 """
 from std.collections import List
-from std.math import sqrt, exp, abs, isfinite
+from std.math import sqrt, exp, abs, isfinite, max, min, acos
 from flint.core.math import Vec3
 from flint.physics.bvh import Bvh8MeshCollider
 
@@ -91,6 +91,8 @@ struct AcousticOcclusionResult(Copyable, ImplicitlyCopyable, Movable):
     var transmission_loss_db: Float32
     var occlusion_gain: Float32
     var occlusion_cutoff_hz: Float32
+    var virtual_source_pos: Vec3
+    var bend_angle_rad: Float32
 
     def __init__(out self):
         self.direct_blocked = False
@@ -102,6 +104,8 @@ struct AcousticOcclusionResult(Copyable, ImplicitlyCopyable, Movable):
         self.transmission_loss_db = 0.0
         self.occlusion_gain = 1.0
         self.occlusion_cutoff_hz = CLEAR_CUTOFF_HZ
+        self.virtual_source_pos = Vec3()
+        self.bend_angle_rad = 0.0
 
 
 @fieldwise_init
@@ -150,6 +154,7 @@ def evaluate_emitter_acoustics(
     aperture fan around the line-of-sight midpoint to distinguish narrow pillar
     obstruction from sealed-room wall occlusion."""
     var res = AcousticOcclusionResult()
+    res.virtual_source_pos = emitter_pos
     var delta = emitter_pos - listener_pos
     var dist = delta.length()
     if dist <= Float32(0.08) or len(bvh.nodes) == 0 or bvh.root_node < 0:
@@ -196,6 +201,9 @@ def evaluate_emitter_acoustics(
     offsets[3] = v * (-rad)
 
     var open_fan = 0
+    var wp_sum = Vec3()
+    var wp_w_sum = Float32(0.0)
+    var bend_sum = Float32(0.0)
     for k in range(4):
         var waypoint = mid + offsets[k]
         var seg1 = waypoint - listener_pos
@@ -213,6 +221,11 @@ def evaluate_emitter_acoustics(
             var h2 = bvh.raycast(waypoint - d2 * eps, d2, len2)
             if not h2.hit:
                 open_fan += 1
+                var inv_path = Float32(1.0) / max(Float32(0.05), len1 + len2)
+                wp_sum = wp_sum + waypoint * inv_path
+                wp_w_sum += inv_path
+                var cos_b = max(Float32(-1.0), min(Float32(1.0), d1.dot(d2)))
+                bend_sum += acos(cos_b) * inv_path
 
     res.fan_open_rays = open_fan
     res.portal_openness = Float32(open_fan) * Float32(0.25)
@@ -225,7 +238,16 @@ def evaluate_emitter_acoustics(
         res.transmission_loss_db = grazing_block * Float32(2.0)
         res.occlusion_gain = _db_to_linear(-res.transmission_loss_db)
         res.occlusion_cutoff_hz = CLEAR_CUTOFF_HZ - grazing_block * Float32(3500.0)
+        res.virtual_source_pos = emitter_pos
+        res.bend_angle_rad = 0.0
         return res^
+
+    if wp_w_sum > Float32(1.0e-6):
+        res.virtual_source_pos = wp_sum * (Float32(1.0) / wp_w_sum)
+        res.bend_angle_rad = bend_sum / wp_w_sum
+    else:
+        res.virtual_source_pos = emitter_pos
+        res.bend_angle_rad = 0.0
 
     # Direct line of sight is blocked:
     # - High portal_openness (e.g. 3..4 fan rays open) => narrow pillar OBSTRUCTION (diffraction wraps around)
@@ -329,3 +351,150 @@ def probe_room_sabine_rt60(
     out.fdn_feedback = max(Float32(0.25), min(Float32(0.93), fb))
     out.wet_send = Float32(0.05) + out.enclosure_factor * Float32(0.28)
     return out^
+
+
+# ---------------------------------------------------------------------------
+# Dynamic Acoustic Portal Diffraction
+# ---------------------------------------------------------------------------
+
+
+struct AcousticPortal(Copyable, ImplicitlyCopyable, Movable):
+    """Dynamic doorway, window, or corridor opening for UTD acoustic diffraction."""
+    var center: Vec3
+    var normal: Vec3
+    var half_width: Float32
+    var half_height: Float32
+    var openness: Float32  # 0.0 = closed, 1.0 = fully open
+
+    def __init__(
+        out self,
+        center: Vec3 = Vec3(),
+        normal: Vec3 = Vec3(0.0, 0.0, 1.0),
+        half_width: Float32 = 0.85,
+        half_height: Float32 = 1.15,
+        openness: Float32 = 1.0,
+    ):
+        self.center = center
+        self.normal = normal.normalized() if normal.length_squared() > Float32(1.0e-8) else Vec3(0.0, 0.0, 1.0)
+        self.half_width = max(Float32(0.05), half_width)
+        self.half_height = max(Float32(0.05), half_height)
+        self.openness = max(Float32(0.0), min(Float32(1.0), openness if isfinite(openness) else Float32(1.0)))
+
+    def closest_point_in_opening(self, target: Vec3) -> Vec3:
+        var basis = _orthonormal_basis(self.normal)
+        var u = basis[0]
+        var v = basis[1]
+        var rel = target - self.center
+        var du = max(-self.half_width * self.openness, min(self.half_width * self.openness, rel.dot(u)))
+        var dv = max(-self.half_height * self.openness, min(self.half_height * self.openness, rel.dot(v)))
+        return self.center + u * du + v * dv
+
+
+@fieldwise_init
+struct PortalDiffractionResult(Copyable, ImplicitlyCopyable, Movable):
+    """Acoustic diffraction path, virtual arrival direction, attenuation, and HF cutoff through portals."""
+    var direct_blocked: Bool
+    var portal_index: Int
+    var virtual_source_pos: Vec3
+    var direct_dist: Float32
+    var diffracted_path_dist: Float32
+    var bend_angle_rad: Float32
+    var attenuation_db: Float32
+    var diffraction_gain: Float32
+    var diffraction_cutoff_hz: Float32
+
+    def __init__(out self):
+        self.direct_blocked = False
+        self.portal_index = -1
+        self.virtual_source_pos = Vec3()
+        self.direct_dist = 0.0
+        self.diffracted_path_dist = 0.0
+        self.bend_angle_rad = 0.0
+        self.attenuation_db = 0.0
+        self.diffraction_gain = 1.0
+        self.diffraction_cutoff_hz = CLEAR_CUTOFF_HZ
+
+
+def evaluate_portal_diffraction(
+    bvh: Bvh8MeshCollider,
+    materials: AcousticMaterialTable,
+    portals: List[AcousticPortal],
+    listener_pos: Vec3,
+    emitter_pos: Vec3,
+) -> PortalDiffractionResult:
+    """Computes lowest-loss diffracted acoustic path through dynamic `AcousticPortal`s when direct
+    line-of-sight is blocked, shifting `virtual_source_pos` to the open portal and computing
+    UTD bend-angle + excess-path attenuation and high-frequency low-pass rolloff."""
+    var res = PortalDiffractionResult()
+    res.virtual_source_pos = emitter_pos
+    var delta = emitter_pos - listener_pos
+    var direct_d = delta.length()
+    res.direct_dist = direct_d
+    res.diffracted_path_dist = direct_d
+    if direct_d <= Float32(0.08):
+        return res
+
+    var direct_dir = delta * (Float32(1.0) / direct_d)
+    var eps = Float32(0.025)
+    var has_bvh = len(bvh.nodes) > 0 and bvh.root_node >= 0
+    var direct_hit = has_bvh and bvh.raycast(listener_pos + direct_dir * eps, direct_dir, max(Float32(0.01), direct_d - Float32(2.0) * eps)).hit
+    res.direct_blocked = direct_hit
+    if not direct_hit:
+        return res
+
+    # Baseline sealed-wall direct transmission fallback
+    var occ = evaluate_emitter_acoustics(bvh, materials, listener_pos, emitter_pos)
+    var best_db = occ.transmission_loss_db
+    res.attenuation_db = best_db
+    res.diffraction_gain = occ.occlusion_gain
+    res.diffraction_cutoff_hz = occ.occlusion_cutoff_hz
+    res.virtual_source_pos = occ.virtual_source_pos
+    res.bend_angle_rad = occ.bend_angle_rad
+
+    # Evaluate each dynamic portal opening for a lower-loss diffracted path
+    var mid = (listener_pos + emitter_pos) * Float32(0.5)
+    for i in range(len(portals)):
+        var p = portals[i]
+        if p.openness <= Float32(0.01):
+            continue
+        var wp = p.closest_point_in_opening(mid)
+        var s1 = wp - listener_pos
+        var d1 = s1.length()
+        var s2 = emitter_pos - wp
+        var d2 = s2.length()
+        if d1 <= eps * Float32(2.0) or d2 <= eps * Float32(2.0):
+            continue
+        var u1 = s1 * (Float32(1.0) / d1)
+        var u2 = s2 * (Float32(1.0) / d2)
+        if has_bvh:
+            var b1 = bvh.raycast(listener_pos + u1 * eps, u1, max(Float32(0.01), d1 - Float32(2.0) * eps))
+            if b1.hit:
+                continue
+            var b2 = bvh.raycast(wp + u2 * eps, u2, max(Float32(0.01), d2 - Float32(2.0) * eps))
+            if b2.hit:
+                continue
+
+        # UTD-inspired diffraction loss: bend angle + excess path length + partial door openness
+        var cos_b = max(Float32(-1.0), min(Float32(1.0), u1.dot(u2)))
+        var bend = acos(cos_b)
+        var path_d = d1 + d2
+        var excess_ratio = max(Float32(0.0), (path_d - direct_d) / max(Float32(0.25), direct_d))
+        var bend_db = bend * Float32(3.8)
+        var path_db = min(Float32(14.0), excess_ratio * Float32(8.0))
+        var closure_db = (Float32(1.0) - p.openness) * Float32(18.0)
+        var total_db = bend_db + path_db + closure_db
+
+        if total_db < best_db:
+            best_db = total_db
+            res.portal_index = i
+            res.virtual_source_pos = wp
+            res.diffracted_path_dist = path_d
+            res.bend_angle_rad = bend
+            res.attenuation_db = total_db
+            res.diffraction_gain = max(Float32(0.01), _db_to_linear(-total_db))
+            res.diffraction_cutoff_hz = max(
+                Float32(380.0),
+                CLEAR_CUTOFF_HZ * exp(-bend * Float32(0.85) - (Float32(1.0) - p.openness) * Float32(1.8)),
+            )
+
+    return res
