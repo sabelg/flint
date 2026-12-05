@@ -28,6 +28,7 @@ from flint.app.window_plugin import WindowPlugin, WindowStateResource
 from flint.assets.asset_plugin import AssetPlugin
 from flint.assets.mesh_builder import MeshBuilder
 from flint.audio.plugin import AudioPlugin, register_audio_codecs
+from flint.camera.plugin import CameraPlugin, register_camera_codecs
 from flint.core.jobs import JobPool
 from flint.core.math import Vec3
 from flint.ecs.world import ParallelCommands, World, comp_hash64
@@ -92,6 +93,7 @@ def add_game_plugins(mut app: EngineApp, cfg: GameRuntimeConfig):
     app.add_plugin(AiPlugin())
     app.add_plugin(AudioPlugin(headless=cfg.headless))
     app.add_plugin(AnimPlugin())
+    app.add_plugin(CameraPlugin())
     app.add_plugin(RenderPlugin(tier=cfg.render_tier, width=cfg.width, height=cfg.height))
     app.add_plugin(GamePresentPlugin(vsync=cfg.vsync))
 
@@ -104,6 +106,7 @@ def register_game_codecs(mut reg: ComponentRegistry):
     register_ai_codecs(reg)
     register_audio_codecs(reg)
     register_anim_codecs(reg)
+    register_camera_codecs(reg)
 
 
 struct GamePresentStateResource(Resource, Movable):

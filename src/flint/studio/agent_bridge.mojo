@@ -171,8 +171,16 @@ def _extract_path_from_location(loc: String) -> String:
 
 
 def _ghost_kind_for_mcp_tool(tool_name: String) -> UInt8:
-    if tool_name == "procedural.create_mesh":
+    if (
+        tool_name == "procedural.create_mesh"
+        or tool_name == "procedural.eval_sdf"
+        or tool_name == "procedural.biome_scatter"
+    ):
         return GHOST_SPAWN
+    if tool_name == "scene.solve_layout":
+        return GHOST_TRANSFORM
+    if tool_name == "shader.compile_and_hotswap" or tool_name == "studio.fit_material_from_image":
+        return GHOST_MATERIAL
     var act = action_kind_from_mcp_tool(tool_name)
     if act == ACT_ENTITY_SPAWN:
         return GHOST_SPAWN
@@ -253,6 +261,55 @@ def _summarize_mcp_event(ev: McpToolEvent, pdoc: JsonDocument, rdoc: JsonDocumen
             if on >= 0 and pdoc.nodes[on].kind == 4:
                 ops_n = pdoc.array_size(on)
         return "Batch Apply (" + String(max(0, ops_n)) + " ops)" if ops_n >= 0 else String("Batch Apply")
+    # Bet A Closed-Loop AI tools
+    if ev.tool_name == "render.capture_multiview":
+        var pr = pdoc.text(pdoc.object_get(pdoc.root, "preset"), "turntable_4") if pdoc.valid else String("turntable_4")
+        return "Multiview (" + pr + ")"
+    if ev.tool_name == "scene.inspect_semantic":
+        return "Semantic Audit"
+    if ev.tool_name == "ecs.inspect_components":
+        return "Inspect Components #" + String(eid) if eid >= 0 else String("Inspect Components")
+    if ev.tool_name == "scene.solve_layout":
+        var dry = pdoc.boolean(pdoc.object_get(pdoc.root, "dry_run"), False) if pdoc.valid else False
+        return "Preview Layout" if dry else "Solve Layout"
+    if ev.tool_name == "tweaks.list":
+        return "List Tweaks"
+    if ev.tool_name == "tweaks.set":
+        var tn = pdoc.text(pdoc.object_get(pdoc.root, "name"), "tweak") if pdoc.valid else String("tweak")
+        return "Tweak " + tn
+    if ev.tool_name == "pie.inject_input":
+        var act = pdoc.text(pdoc.object_get(pdoc.root, "action"), "input") if pdoc.valid else String("input")
+        return "PIE Input: " + act
+    if ev.tool_name == "pie.run_playtest":
+        var md = pdoc.text(pdoc.object_get(pdoc.root, "mode"), "scripted") if pdoc.valid else String("scripted")
+        return "Playtest (" + md + ")"
+    # Bet B/C/D Supertools
+    if ev.tool_name == "shader.compile_and_hotswap":
+        var sp = pdoc.text(pdoc.object_get(pdoc.root, "preset"), "shader") if pdoc.valid else String("shader")
+        return "Hot-Swap Shader: " + sp
+    if ev.tool_name == "render.set_stylized_post":
+        var lp = pdoc.text(pdoc.object_get(pdoc.root, "preset"), "") if pdoc.valid else String("")
+        if lp.byte_length() == 0 and pdoc.valid:
+            lp = pdoc.text(pdoc.object_get(pdoc.root, "lut_preset"), "post")
+        return "Stylized Post: " + (lp if lp.byte_length() > 0 else String("custom"))
+    if ev.tool_name == "render.capture_turntable_gif":
+        var op = pdoc.text(pdoc.object_get(pdoc.root, "output_path"), "turntable.gif") if pdoc.valid else String("turntable.gif")
+        return "Turntable GIF " + op
+    if ev.tool_name == "studio.publish_web":
+        var tgt = pdoc.text(pdoc.object_get(pdoc.root, "target"), "web") if pdoc.valid else String("web")
+        return "Publish " + tgt
+    if ev.tool_name == "procedural.eval_sdf":
+        var sn = name if name.byte_length() > 0 else (
+            pdoc.text(pdoc.object_get(pdoc.root, "preset"), "sdf") if pdoc.valid else String("sdf")
+        )
+        return "SDF Sculpt: " + (sn if sn.byte_length() > 0 else String("mesh"))
+    if ev.tool_name == "procedural.biome_scatter":
+        return "Biome Scatter"
+    if ev.tool_name == "studio.fit_material_from_image":
+        var mn = name if name.byte_length() > 0 else String("photo")
+        return "Fit PBR: " + mn
+    if ev.tool_name == "studio.preview_neural_transition":
+        return "Neural Transition"
     return ev.tool_name
 
 
@@ -418,6 +475,9 @@ struct StudioAgentRuntime(Movable):
     var pending_prompt: String  # typed before the agent was ready; sent once it is
     var pending_role: UInt8
     var briefed_session: String  # the ACP session that already had the Studio preamble
+    var briefed_role: UInt8  # the Studio role last briefed in `briefed_session` (255 = unbriefed)
+    var active_role: UInt8  # currently selected Studio role
+    var role_session_ids: List[String]  # per-role tracked ACP session IDs (5 slots: 0..4)
     var followup_agents: List[UInt32]  # prompts queued while a turn ran, sent in order after it
     var followup_roles: List[UInt8]
     var followup_texts: List[String]
@@ -434,6 +494,11 @@ struct StudioAgentRuntime(Movable):
         self.pending_prompt = String()
         self.pending_role = ROLE_SCENE_BUILDER
         self.briefed_session = String()
+        self.briefed_role = UInt8(255)
+        self.active_role = ROLE_SCENE_BUILDER
+        self.role_session_ids = List[String](capacity=5)
+        for _ in range(5):
+            self.role_session_ids.append(String())
         self.followup_agents = List[UInt32]()
         self.followup_roles = List[UInt8]()
         self.followup_texts = List[String]()
@@ -550,11 +615,29 @@ struct StudioAgentRuntime(Movable):
     def agent_configured(self) -> Bool:
         return self.acp_command.byte_length() > 0
 
+    def current_briefed_role(self) -> UInt8:
+        return self.briefed_role
+
+    def switch_role(mut self, role: UInt8):
+        """Updates active Studio role and marks re-brief required whenever switching between the 4 roles."""
+        self.active_role = role
+        if self.briefed_role != role:
+            self.briefed_session = String()
+
     def _briefed(mut self, role: UInt8, text: String) -> String:
-        """The prompt with Studio's preamble in front, the first time in each ACP session."""
-        if self.acp.session_id.byte_length() > 0 and self.acp.session_id == self.briefed_session:
+        """The prompt with Studio's role preamble in front on first prompt of a session or whenever role changes."""
+        self.active_role = role
+        if (
+            self.acp.session_id.byte_length() > 0
+            and self.acp.session_id == self.briefed_session
+            and self.briefed_role == role
+        ):
             return text
         self.briefed_session = self.acp.session_id
+        self.briefed_role = role
+        var r_idx = Int(role)
+        if r_idx >= 0 and r_idx < len(self.role_session_ids):
+            self.role_session_ids[r_idx] = self.acp.session_id
         return session_preamble(role, self.workspace_root) + text
 
     def submit_prompt(
@@ -594,6 +677,9 @@ struct StudioAgentRuntime(Movable):
         if self.acp.active() and self.acp.state == ACP_READY and not self.acp.busy():
             if self.acp.send_prompt(self._briefed(role, text), now_sec):
                 self.acp_agent_id = agent_id
+                var s_idx = bus.find_session_index(agent_id)
+                if s_idx >= 0 and self.acp.session_id.byte_length() > 0:
+                    bus.sessions[s_idx].acp_session_id = self.acp.session_id
                 return 1
         if self.acp.active() and self.acp.busy() and (queue_if_busy or (self.swallow_done > 0 and self.pending_prompt.byte_length() == 0)):
             self.acp_agent_id = agent_id
@@ -711,6 +797,9 @@ struct StudioAgentRuntime(Movable):
         """Starts an in-memory headless ACP session for deterministic tests without spawning a subprocess."""
         var aid = self._ensure_role_session(bus, role)
         self.acp_agent_id = aid
+        self.active_role = role
+        self.briefed_session = String()
+        self.briefed_role = UInt8(255)
         self.swallow_done = 0
         self._swallowed_prompt_id = -1
         self.workspace_root = cwd

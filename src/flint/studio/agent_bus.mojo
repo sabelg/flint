@@ -192,7 +192,7 @@ def action_kind_label(kind: UInt8) -> String:
 def action_kind_from_mcp_tool(tool_name: String) -> UInt8:
     if tool_name == "ecs.spawn_entity" or tool_name == "prefab.spawn":
         return ACT_ENTITY_SPAWN
-    if tool_name == "entity.set_transform":
+    if tool_name == "entity.set_transform" or tool_name == "scene.solve_layout":
         return ACT_ENTITY_TRANSFORM
     if (
         tool_name == "ecs.patch_components"
@@ -206,12 +206,16 @@ def action_kind_from_mcp_tool(tool_name: String) -> UInt8:
         tool_name == "material.assign"
         or tool_name == "render.configure_npr_cel"
         or tool_name == "material.create_procedural"
+        or tool_name == "tweaks.set"
+        or tool_name == "shader.compile_and_hotswap"
+        or tool_name == "studio.fit_material_from_image"
     ):
         return ACT_MATERIAL_STYLE
     if (
         tool_name == "render.trigger_post_fx"
         or tool_name == "scene.set_mood"
         or tool_name == "render.set_atmosphere"
+        or tool_name == "render.set_stylized_post"
         or tool_name == "light.spawn"
         or tool_name == "camera.set_view"
     ):
@@ -224,13 +228,27 @@ def action_kind_from_mcp_tool(tool_name: String) -> UInt8:
         or tool_name == "physics.trigger_events"
         or tool_name == "anim.set_state"
         or tool_name == "audio.play"
+        or tool_name == "pie.inject_input"
+        or tool_name == "pie.run_playtest"
+        or tool_name == "studio.preview_neural_transition"
     ):
         return ACT_PIE_CONTROL
-    if tool_name == "render.capture_viewport" or tool_name == "render.inspect_gpu_frame":
+    if (
+        tool_name == "render.capture_viewport"
+        or tool_name == "render.capture_multiview"
+        or tool_name == "render.capture_turntable_gif"
+        or tool_name == "render.inspect_gpu_frame"
+        or tool_name == "scene.inspect_semantic"
+        or tool_name == "ecs.inspect_components"
+        or tool_name == "tweaks.list"
+    ):
         return ACT_VIEWPORT_CAPTURE
     if (
         tool_name == "procedural.generate_asset"
         or tool_name == "procedural.create_mesh"
+        or tool_name == "procedural.eval_sdf"
+        or tool_name == "procedural.biome_scatter"
+        or tool_name == "studio.publish_web"
         or tool_name == "assets.list_and_cook"
         or tool_name == "asset.import"
         or tool_name == "asset.list"
@@ -760,6 +778,7 @@ struct AgentTelemetryBus(Copyable, Movable):
     var sessions: List[AgentSession]
     var selected_agent_id: UInt32
     var pending_approvals: List[PendingApproval]
+    var preview_ghosts: List[AgentGhostPreview]
     var trails: List[AgentTrailMark]
 
     var next_agent_id: UInt32
@@ -798,6 +817,7 @@ struct AgentTelemetryBus(Copyable, Movable):
         self.sessions = List[AgentSession]()
         self.selected_agent_id = 0
         self.pending_approvals = List[PendingApproval]()
+        self.preview_ghosts = List[AgentGhostPreview]()
         self.trails = List[AgentTrailMark]()
 
         self.next_agent_id = 1
@@ -830,6 +850,14 @@ struct AgentTelemetryBus(Copyable, Movable):
         self.theatre_time_sec = Float32(0.0)
 
     # ---- Session Management ----
+
+    def clear_preview_ghosts(mut self):
+        self.preview_ghosts.clear()
+        self.event_seq += 1
+
+    def add_preview_ghost(mut self, var ghost: AgentGhostPreview):
+        self.preview_ghosts.append(ghost^)
+        self.event_seq += 1
 
     def create_session(
         mut self,

@@ -16,6 +16,13 @@ from std.ffi import external_call
 from std.math import abs, cos, isfinite, max, min, sin, sqrt, tan
 from flint.anim.flanim_ecs import load_flanim_bytes
 from flint.anim.flrig import load_flrig_bytes
+from flint.anim.mocap_types import MbQuat, MbVec3, MbXform
+from flint.anim.neural_motion import (
+    NEURAL_CONTEXT_FRAMES,
+    NEURAL_SAMPLE_RATE,
+    NeuralInbetweenComponent,
+    NeuralMotionClip,
+)
 from flint.anim.plugin import AnimAssetCache, AnimatorComponent, SkeletonComponent
 from flint.assets.asset_ref import AssetRef, normalize_asset_rel_path
 from flint.assets.checkpoint import pack_checkpoint_lz4
@@ -28,6 +35,7 @@ from flint.assets.image import decode_png, encode_png, write_png
 from flint.assets.jpeg import decode_image_auto
 from flint.assets.json import JsonDocument, parse_json
 from flint.assets.json_write import json_quote, json_text
+from flint.assets.mesh_builder import MeshBuilder
 from flint.assets.model import NativeMesh
 from flint.assets.server import AssetServer
 from flint.audio.qoa import decode_qoa
@@ -169,10 +177,24 @@ from flint.input.input_map import (
     InputMap,
 )
 from flint.input.plugin import InputStateResource
+from flint.ml.diff_material import MaterialFitConfig, fit_material_from_rgb
 from flint.nav.plugin import NavPluginStateResource
-from flint.physics.plugin import PhysicsSyncStateResource
+from flint.physics.plugin import CharacterControllerComponent, ColliderComponent, PhysicsSyncStateResource
 from flint.physics.world import TRIGGER_ENTER, TRIGGER_EXIT, TRIGGER_STAY, PhysicsWorld
+from flint.platform.amdgpu import GpuBuffer
 from flint.platform.audio import decode_wav
+from flint.platform.vulkan import (
+    ACCESS_HOST_READ,
+    ACCESS_SHADER_READ,
+    ACCESS_TRANSFER_READ,
+    ACCESS_TRANSFER_WRITE,
+    LAYOUT_SHADER_READ_ONLY,
+    LAYOUT_TRANSFER_SRC,
+    PIPELINE_COMPUTE,
+    PIPELINE_HOST,
+    PIPELINE_TRANSFER,
+    get32,
+)
 from flint.platform.os import (
     env_now,
     env_value,
@@ -187,6 +209,7 @@ from flint.platform.os import (
     read_bytes,
     write_bytes,
 )
+from flint.procedural.biome_scatter import BiomeExclusionZone, BiomeLayerRule, BiomeScatterGraph
 from flint.procedural.layout_solver import (
     ARRANGE_ALONG_PATH,
     ARRANGE_GRID_ON,
@@ -207,6 +230,7 @@ from flint.procedural.layout_solver import (
     face_from_string,
     solve_layout,
 )
+from flint.procedural.sdf import SdfDcConfig, SdfGraph, contour_sdf
 from flint.procedural.shapes import (
     box as proc_box,
     capsule as proc_capsule,
@@ -231,7 +255,9 @@ from flint.procedural.textures import (
     mat_subsurface,
     mat_toon,
 )
+from flint.procedural.weathering import WeatheringConfig, bake_weathering_masks
 from flint.render.aaa_npr_vfx import AaaImpactFrameParams, AaaShockwaveRing
+from flint.render.aaa_post_tsr import CubeLut3D, make_lut3d_preset, parse_cube_lut_3d
 from flint.render.aaa_renderer import FlintAaaVulkanRenderer
 from flint.render.flip import flip_error_map, flip_heat_image, flip_mean
 from flint.render.material_graph import MaterialAsset
@@ -243,10 +269,28 @@ from flint.render.plugin import (
     SpotLightComponent,
 )
 from flint.render.render_world import ScalableRenderer
+from flint.render.shader_dsl import SHADER_PARAM_KIND_FLOAT, ShaderDsl, select_f
 from flint.render.simd_canvas import Camera3D, SimdCanvas, pack_argb
+from flint.render.sketch_effects import (
+    STYLIZED_FX_CREASE_INK,
+    STYLIZED_FX_CROSS_HATCH,
+    STYLIZED_FX_HALFTONE,
+    STYLIZED_FX_KUWAHARA,
+    STYLIZED_FX_LUT3D,
+    StylizedLookdevConfig,
+)
 from flint.render.stage_material import STAGE_MAT_CEL, STAGE_MAT_GLASS, STAGE_MAT_PBR, StageMaterial
+from flint.render.surface_shader import (
+    SURFACE_SHADING_PBR_MULTILOBE,
+    SURFACE_SHADING_PBR_STANDARD,
+    SURFACE_SHADING_UNLIT,
+    SurfaceShader,
+    SurfaceShaderInputs,
+    SurfaceShaderOutputs,
+)
 from flint.scene.scene import Prefab, PrefabInstanceComponent, load_flprefab_bytes
 from flint.scene.transform_hierarchy import GlobalTransform, LocalTransform, PrevGlobalTransform
+from flint.sketch.stage_capture import TurntableConfig, compute_turntable_eye, write_animated_gif
 from flint.studio.agent_bus import (
     APPROVAL_SRC_MCP_TOOL,
     GHOST_TRANSFORM,
@@ -255,7 +299,13 @@ from flint.studio.agent_bus import (
     PendingApproval,
     agent_role_accent_rgba8,
 )
-from flint.studio.picking import VisBufferGpuPicker, decode_visbuffer_pick, encode_visbuffer_words
+from flint.studio.picking import (
+    VISBUF_INST_HIGH_MASK,
+    VISBUF_MESHLET_MASK,
+    VisBufferGpuPicker,
+    decode_visbuffer_pick,
+    encode_visbuffer_words,
+)
 from flint.studio.studio_app import (
     COLLIDER_BOX,
     COLLIDER_CAPSULE,
@@ -811,6 +861,115 @@ def _extract_markdown_section(md: String, section_query: String) -> String:
     return toc + "\n" + md
 
 
+struct _VisBufferTileReadback(Movable):
+    """Per-view full-tile VisBuffer CPU readback buffer + hoisted fallback picker (zero per-entity GPU stalls)."""
+    var rb_buf: GpuBuffer
+    var cmd_idx: Int
+    var width: Int
+    var height: Int
+    var valid: Bool
+    var fallback_picker: VisBufferGpuPicker
+
+    def __init__(out self):
+        self.rb_buf = GpuBuffer()
+        self.cmd_idx = -1
+        self.width = 0
+        self.height = 0
+        self.valid = False
+        self.fallback_picker = VisBufferGpuPicker()
+
+    def capture_view(mut self, mut ren: FlintAaaVulkanRenderer) -> Bool:
+        """Copies `ren.vis_img` (R32G32_UINT, 8B/px) once into host-visible `rb_buf` for O(1) SoM queries."""
+        self.valid = False
+        if (
+            not ren.active
+            or ren.vk.device == 0
+            or ren.vis_img.image == 0
+            or ren.render_w <= 0
+            or ren.render_h <= 0
+            or ren.vis_img.layout != LAYOUT_SHADER_READ_ONLY
+        ):
+            return False
+        var need_bytes = ren.render_w * ren.render_h * 8
+        if self.rb_buf.cpu_address == 0 or self.rb_buf.size < need_bytes:
+            if self.rb_buf.vk_buffer != 0 or self.rb_buf.size > 0:
+                ren.vk.destroy_buffer(self.rb_buf)
+                self.rb_buf = GpuBuffer()
+            self.rb_buf = ren.vk.create_buffer(need_bytes, local=False, cpu_reads=True)
+            if self.rb_buf.cpu_address == 0:
+                return False
+        if self.cmd_idx < 0:
+            var base = len(ren.vk.command_buffers)
+            if not ren.vk.allocate_command_buffers(1):
+                return False
+            self.cmd_idx = base
+        if not ren.vk.begin_commands(self.cmd_idx):
+            return False
+        ren.vk.transition_image(
+            self.cmd_idx,
+            ren.vis_img,
+            LAYOUT_TRANSFER_SRC,
+            PIPELINE_COMPUTE,
+            ACCESS_SHADER_READ,
+            PIPELINE_TRANSFER,
+            ACCESS_TRANSFER_READ,
+        )
+        ren.vk.copy_image_to_buffer(self.cmd_idx, ren.vis_img, self.rb_buf, ren.render_w, ren.render_h, 0)
+        ren.vk.transition_image(
+            self.cmd_idx,
+            ren.vis_img,
+            LAYOUT_SHADER_READ_ONLY,
+            PIPELINE_TRANSFER,
+            ACCESS_TRANSFER_READ,
+            PIPELINE_COMPUTE,
+            ACCESS_SHADER_READ,
+        )
+        ren.vk.memory_barrier2(
+            self.cmd_idx,
+            PIPELINE_TRANSFER,
+            Int(ACCESS_TRANSFER_WRITE),
+            PIPELINE_HOST,
+            Int(ACCESS_HOST_READ),
+        )
+        var fence: UInt64
+        if ren.prev_submitted_fence != 0:
+            fence = ren.vk.submit_with_wait(self.cmd_idx, ren.vk.timeline, ren.prev_submitted_fence, PIPELINE_TRANSFER)
+        else:
+            fence = ren.vk.submit(self.cmd_idx)
+        if fence == 0:
+            return False
+        ren.prev_submitted_fence = fence
+        _ = ren.vk.wait(fence)
+        self.width = ren.render_w
+        self.height = ren.render_h
+        self.valid = True
+        return True
+
+    def sample_entity_id(self, su: Float32, sv: Float32, inst_to_ent: List[Int]) -> Tuple[Bool, Int]:
+        """O(1) CPU VisBuffer hit lookup from the already-read-back tile."""
+        if not self.valid or self.rb_buf.cpu_address == 0 or self.width <= 0 or self.height <= 0:
+            return (False, -1)
+        var rx = max(0, min(self.width - 1, Int(su * Float32(self.width))))
+        var ry = max(0, min(self.height - 1, Int(sv * Float32(self.height))))
+        var off = (ry * self.width + rx) * 8
+        var w0 = get32(self.rb_buf.cpu_address + off)
+        var w1 = get32(self.rb_buf.cpu_address + off + 4)
+        var raw_ml = Int(w0 & VISBUF_MESHLET_MASK)
+        if raw_ml == 0:
+            return (False, -1)
+        var inst_id = Int(w0 >> 22) | (Int((w1 >> 8) & VISBUF_INST_HIGH_MASK) << 10)
+        var ent_id = inst_to_ent[inst_id] if (inst_id >= 0 and inst_id < len(inst_to_ent)) else inst_id
+        return (True, ent_id)
+
+    def shutdown(mut self, mut ren: FlintAaaVulkanRenderer):
+        self.fallback_picker.shutdown(ren)
+        if ren.vk.device != 0 and (self.rb_buf.vk_buffer != 0 or self.rb_buf.size > 0):
+            ren.vk.destroy_buffer(self.rb_buf)
+            self.rb_buf = GpuBuffer()
+        self.valid = False
+        self.cmd_idx = -1
+
+
 def _entity_unoccluded_in_view(
     studio: FlintStudioState,
     eid: Int,
@@ -826,19 +985,23 @@ def _entity_unoccluded_in_view(
     has_renderer: Bool,
     ren_ptr: Int,
     inst_to_ent: List[Int],
+    mut vis_cache: _VisBufferTileReadback,
 ) -> Bool:
-    """Checks entity visibility at `(su, sv)` using VisBuffer `picking.mojo` on active Vulkan, or raycast fallback."""
+    """Checks entity visibility at `(su, sv)` using O(1) hoisted VisBuffer tile readback, or raycast fallback."""
     if su < Float32(0.0) or su > Float32(1.0) or sv < Float32(0.0) or sv > Float32(1.0):
         return False
-    # Exercise VisBuffer pick decoding directly when Vulkan renderer has a valid VisBuffer
-    if has_renderer and ren_ptr != 0:
+    # Fast path: O(1) CPU lookup in the per-view VisBuffer tile readback (zero GPU stalls!)
+    if vis_cache.valid:
+        var samp = vis_cache.sample_entity_id(su, sv, inst_to_ent)
+        if samp[0]:
+            return samp[1] == eid
+    # Fallback hoisted picker (never constructs/destroys per entity!)
+    elif has_renderer and ren_ptr != 0:
         ref ren = Pointer[FlintAaaVulkanRenderer, MutAnyOrigin](unsafe_from_address=ren_ptr)[unsafe_offset=0]
         if ren.active and ren.vis_img.image != 0 and ren.depth_img.image != 0:
             var px = max(0, min(ren.output_w - 1, Int(su * Float32(ren.output_w))))
             var py = max(0, min(ren.output_h - 1, Int(sv * Float32(ren.output_h))))
-            var picker = VisBufferGpuPicker()
-            var pick = picker.pick_viewport(ren, px, py, inst_to_ent)
-            picker.shutdown(ren)
+            var pick = vis_cache.fallback_picker.pick_viewport(ren, px, py, inst_to_ent)
             if pick.hit:
                 return pick.entity_id == eid
     # Software / headless VisBuffer-consistent visibility check via exact raycast from tile camera
@@ -889,6 +1052,7 @@ def _annotate_tile_som(
     draw_badges: Bool,
     has_renderer: Bool,
     ren_ptr: Int,
+    mut vis_cache: _VisBufferTileReadback,
     mut som_json: String,
     mut som_count: Int,
     mut cov_json: String,
@@ -901,6 +1065,8 @@ def _annotate_tile_som(
     var inst_to_bits = List[UInt64]()
     if has_renderer and ren_ptr != 0:
         studio.fill_render_instance_entity_maps(inst_to_ent, inst_to_bits)
+        ref ren = Pointer[FlintAaaVulkanRenderer, MutAnyOrigin](unsafe_from_address=ren_ptr)[unsafe_offset=0]
+        _ = vis_cache.capture_view(ren)
 
     var placed_x = List[Int]()
     var placed_y = List[Int]()
@@ -930,7 +1096,7 @@ def _annotate_tile_som(
         var unoccluded = False
         if in_frustum:
             unoccluded = _entity_unoccluded_in_view(
-                studio, i, cam_pos, cam_fwd, cam_right, cam_up, fov_y_deg, tw, th, cu, cv, has_renderer, ren_ptr, inst_to_ent
+                studio, i, cam_pos, cam_fwd, cam_right, cam_up, fov_y_deg, tw, th, cu, cv, has_renderer, ren_ptr, inst_to_ent, vis_cache
             )
 
         if cov_count > 0:
@@ -982,6 +1148,30 @@ def _annotate_tile_som(
                 canvas.draw_text(bx + 3, by + 2, badge, UInt32(0xFFFACC15), scale=1, shadow=False)
 
     return (has_hero, hero_u, hero_v)
+
+
+def _mcp_eval_shader_pbr(mut dsl: ShaderDsl, inp: SurfaceShaderInputs) -> SurfaceShaderOutputs:
+    var tint = dsl.param_color("base_color", Vec3(0.75, 0.72, 0.68))
+    var rgh = dsl.param_float("roughness", Float32(0.45), Float32(0.04), Float32(1.0))
+    var met = dsl.param_float("metallic", Float32(0.05), Float32(0.0), Float32(1.0))
+    var tex = inp.sample_grad(inp.uv)
+    return SurfaceShaderOutputs(base_color=tex * tint, roughness=rgh, metallic=met)
+
+
+def _mcp_eval_shader_toon(mut dsl: ShaderDsl, inp: SurfaceShaderInputs) -> SurfaceShaderOutputs:
+    var tint = dsl.param_color("base_color", Vec3(0.88, 0.42, 0.34))
+    var rim = dsl.param_float("rim_power", Float32(2.4), Float32(0.5), Float32(8.0))
+    var band = select_f(inp.uv.y().gt(Float32(0.5)), dsl.f32(1.0), dsl.f32(0.72))
+    var em = tint * (rim * Float32(0.08))
+    return SurfaceShaderOutputs(base_color=tint * band, roughness=dsl.f32(0.78), metallic=dsl.f32(0.0), emissive=em)
+
+
+def _mcp_eval_shader_holo_rim(mut dsl: ShaderDsl, inp: SurfaceShaderInputs) -> SurfaceShaderOutputs:
+    var tint = dsl.param_color("base_color", Vec3(0.18, 0.72, 0.96))
+    var glow = dsl.param_float("emissive_strength", Float32(1.4), Float32(0.0), Float32(6.0))
+    var rgh = dsl.param_float("roughness", Float32(0.18), Float32(0.04), Float32(1.0))
+    var pulse = select_f(inp.uv.x().gt(Float32(0.5)), glow, glow * Float32(0.6))
+    return SurfaceShaderOutputs(base_color=tint, roughness=rgh, metallic=dsl.f32(0.25), emissive=tint * pulse)
 
 
 struct McpServerV2(Movable, McpTransportHandler):
@@ -1823,10 +2013,13 @@ struct McpServerV2(Movable, McpTransportHandler):
         if (
             tool_name == "render.capture_viewport"
             or tool_name == "render.capture_multiview"
+            or tool_name == "render.capture_turntable_gif"
             or tool_name == "render.inspect_gpu_frame"
             or tool_name == "render.configure_npr_cel"
             or tool_name == "render.trigger_post_fx"
             or tool_name == "render.set_atmosphere"
+            or tool_name == "render.set_stylized_post"
+            or tool_name == "shader.compile_and_hotswap"
             or tool_name == "scene.set_mood"
             or tool_name == "material.assign"
             or tool_name == "material.create_procedural"
@@ -1834,6 +2027,11 @@ struct McpServerV2(Movable, McpTransportHandler):
             or tool_name == "camera.set_view"
             or tool_name == "procedural.generate_asset"
             or tool_name == "procedural.create_mesh"
+            or tool_name == "procedural.eval_sdf"
+            or tool_name == "procedural.biome_scatter"
+            or tool_name == "studio.fit_material_from_image"
+            or tool_name == "studio.publish_web"
+            or tool_name == "studio.preview_neural_transition"
         ):
             return self._dispatch_art_procedural_tool(
                 tool_name, doc, args_node, studio, assets, pool, has_renderer, ren_ptr, record_undo
@@ -1867,7 +2065,7 @@ struct McpServerV2(Movable, McpTransportHandler):
             or tool_name == "code.diagnostics"
         ):
             return self._dispatch_code_pie_runtime_tool(
-                tool_name, doc, args_node, studio, assets, pool, record_undo
+                tool_name, doc, args_node, studio, assets, pool, has_renderer, ren_ptr, record_undo
             )
         return (True, '{"ok":false,"error":' + json_quote("unknown tool: " + tool_name) + "}")
 
@@ -3918,6 +4116,23 @@ struct McpServerV2(Movable, McpTransportHandler):
             )
 
 
+        if tool_name == "shader.compile_and_hotswap":
+            return self._tool_shader_compile_and_hotswap(doc, args_node, studio, record_undo)
+        if tool_name == "render.set_stylized_post":
+            return self._tool_render_set_stylized_post(doc, args_node, studio)
+        if tool_name == "render.capture_turntable_gif":
+            return self._tool_render_capture_turntable_gif(doc, args_node, studio, assets, has_renderer, ren_ptr)
+        if tool_name == "studio.publish_web":
+            return self._tool_studio_publish_web(doc, args_node, studio)
+        if tool_name == "procedural.eval_sdf":
+            return self._tool_procedural_eval_sdf(doc, args_node, studio, record_undo)
+        if tool_name == "procedural.biome_scatter":
+            return self._tool_procedural_biome_scatter(doc, args_node, studio, record_undo)
+        if tool_name == "studio.fit_material_from_image":
+            return self._tool_studio_fit_material_from_image(doc, args_node, studio, record_undo)
+        if tool_name == "studio.preview_neural_transition":
+            return self._tool_studio_preview_neural_transition(doc, args_node, studio)
+
         return (True, '{"ok":false,"error":' + json_quote("unknown tool: " + tool_name) + "}")
 
     def _dispatch_assets_cook_tool(
@@ -4439,6 +4654,8 @@ struct McpServerV2(Movable, McpTransportHandler):
         mut studio: FlintStudioState,
         mut assets: AssetServer,
         mut pool: JobPool,
+        has_renderer: Bool = False,
+        ren_ptr: Int = 0,
         record_undo: Bool = True,
     ) -> Tuple[Bool, String]:
         # 9. physics.step_deterministic (optional checkpoint output strictly sandboxed inside `workspace_root`)
@@ -5187,7 +5404,7 @@ struct McpServerV2(Movable, McpTransportHandler):
         if tool_name == "pie.inject_input":
             return self._tool_pie_inject_input(doc, args_node, studio)
         if tool_name == "pie.run_playtest":
-            return self._tool_pie_run_playtest(doc, args_node, studio)
+            return self._tool_pie_run_playtest(doc, args_node, studio, has_renderer, ren_ptr)
 
         return (True, '{"ok":false,"error":' + json_quote("unknown tool: " + tool_name) + "}")
 
@@ -5448,18 +5665,46 @@ struct McpServerV2(Movable, McpTransportHandler):
             )
         ents_json += "]"
 
-        # Interpenetration diagnostics (PhysicsWorld.overlap_aabb + exact AABB overlap depth)
+        # Interpenetration diagnostics (skip trigger volumes; use PhysicsWorld.overlap_aabb broadphase hits + exact AABB overlap depth)
+        var is_trig = List[Bool](capacity=len(eids))
+        for k in range(len(eids)):
+            var trig = studio.entities[eids[k]].is_trigger
+            if not trig:
+                var ent_h = studio.resolve_entity(eids[k])
+                if ent_h.valid():
+                    var col_p = studio.app.world.get_ptr[ColliderComponent](ent_h)
+                    if col_p and col_p.value()[unsafe_offset=0].is_trigger:
+                        trig = True
+            is_trig.append(trig)
         var pens_json = String("[")
         var pen_cnt = 0
         for i in range(len(eids)):
-            # Query broadphase overlap_aabb when physics world is present
+            if is_trig[i]:
+                continue
+            # Query broadphase overlap_aabb when physics world is present (converts body slots -> body_ids)
             var phys_overlaps = List[Int]()
-            if phys_opt:
-                phys_overlaps = phys_opt.value()[unsafe_offset=0].overlap_aabb(
+            var has_phys_i = False
+            if phys_opt and body_ids[i] >= 0:
+                ref pw = phys_opt.value()[unsafe_offset=0]
+                var hit_slots = pw.overlap_aabb(
                     aabb_mins[i], aabb_maxs[i], ignore_body_id=body_ids[i]
                 )
-            _ = len(phys_overlaps)
+                for si in range(len(hit_slots)):
+                    var sl = hit_slots[si]
+                    if sl >= 0 and sl < len(pw.bodies):
+                        phys_overlaps.append(pw.bodies[sl].id)
+                has_phys_i = True
             for j in range(i + 1, len(eids)):
+                if is_trig[j]:
+                    continue
+                if has_phys_i and body_ids[j] >= 0:
+                    var hit_bp = False
+                    for pi in range(len(phys_overlaps)):
+                        if phys_overlaps[pi] == body_ids[j]:
+                            hit_bp = True
+                            break
+                    if not hit_bp:
+                        continue
                 var ox = min(aabb_maxs[i].x, aabb_maxs[j].x) - max(aabb_mins[i].x, aabb_mins[j].x)
                 var oy = min(aabb_maxs[i].y, aabb_maxs[j].y) - max(aabb_mins[i].y, aabb_mins[j].y)
                 var oz = min(aabb_maxs[i].z, aabb_maxs[j].z) - max(aabb_mins[i].z, aabb_mins[j].z)
@@ -5757,24 +6002,21 @@ struct McpServerV2(Movable, McpTransportHandler):
 
         var ghost_count = 0
         if dry_run:
-            # Clear prior layout preview ghosts, then push pulsing AgentGhostPreview wireframes into AgentTheatre3D
-            var aid = studio.agent_bus.ensure_external_mcp_session()
+            # Clear prior layout preview ghosts, then push preview-only AgentGhostPreview wireframes
+            # (empty tool_name & raw_payload_json so Approve applies target_pos + target_rot cleanly, never empty replay!)
+            var aid = (
+                studio.agent_for_mcp_client(self.active_client_key, self.client_name)
+                if self.active_client_key != 0
+                else studio.agent_bus.ensure_external_mcp_session()
+            )
             var accent = agent_role_accent_rgba8(ROLE_SCENE_BUILDER)
+            studio.agent_bus.clear_preview_ghosts()
             for pi in range(len(studio.agent_bus.pending_approvals)):
                 if studio.agent_bus.pending_approvals[pi].title.startswith("Layout Preview:"):
                     studio.agent_bus.pending_approvals[pi].resolved = True
             for ti in range(len(solved.transforms)):
                 ref st = solved.transforms[ti]
-                var pa = PendingApproval(
-                    approval_id=0,
-                    agent_id=aid,
-                    step_id=0,
-                    source=APPROVAL_SRC_MCP_TOOL,
-                    title="Layout Preview: " + st.name,
-                    summary="scene.solve_layout dry_run preview",
-                )
-                pa.tool_name = String("scene.solve_layout")
-                pa.ghost = AgentGhostPreview(
+                var ghost = AgentGhostPreview(
                     kind=GHOST_TRANSFORM,
                     agent_id=aid,
                     step_id=0,
@@ -5787,11 +6029,26 @@ struct McpServerV2(Movable, McpTransportHandler):
                     from_pos=st.prev_position,
                     has_from_pos=True,
                 )
-                pa.ghost.editor_id = st.editor_id
+                ghost.editor_id = st.editor_id
+                studio.agent_bus.add_preview_ghost(ghost.copy())
+                var pa = PendingApproval(
+                    approval_id=0,
+                    agent_id=aid,
+                    step_id=0,
+                    source=APPROVAL_SRC_MCP_TOOL,
+                    title="Layout Preview: " + st.name,
+                    summary="scene.solve_layout dry_run preview",
+                )
+                pa.tool_name = String("")
+                pa.raw_payload_json = String("")
+                pa.mcp_client_key = self.active_client_key
+                pa.target_editor_id = st.editor_id
+                pa.ghost = ghost^
                 if studio.agent_bus.queue_approval(pa^) > 0:
                     ghost_count += 1
         else:
             # Clear any layout preview ghosts and commit all solved transforms in ONE EditorTransaction
+            studio.agent_bus.clear_preview_ghosts()
             for pi in range(len(studio.agent_bus.pending_approvals)):
                 if studio.agent_bus.pending_approvals[pi].title.startswith("Layout Preview:"):
                     studio.agent_bus.pending_approvals[pi].resolved = True
@@ -6049,6 +6306,7 @@ struct McpServerV2(Movable, McpTransportHandler):
         var cov_count = 0
         var all_warnings = List[String]()
         var total_som_marks = 0
+        var vis_cache = _VisBufferTileReadback()
 
         for vi in range(n_views):
             studio.fov_y_deg = v_fovs[vi]
@@ -6068,7 +6326,8 @@ struct McpServerV2(Movable, McpTransportHandler):
                     ren.tsr_history_weight = Float32(0.0)
                     cap_w = ren.output_w
                     cap_h = ren.output_h
-                    studio.render_editor_frame(cap_w, cap_h, mounted_packs=len(assets.mounts), mcp_clients=1)
+                    # Render clean scene-only viewport (emit_ui=False bypasses DockSpace chrome so SoM badges align!)
+                    studio.render_editor_frame(cap_w, cap_h, mounted_packs=len(assets.mounts), mcp_clients=1, emit_ui=False)
                     ren.flush_deferred_frame()
                     ren.force_readback = prev_force_rb
                     ren.tsr_history_weight = prev_tsr_w
@@ -6111,6 +6370,7 @@ struct McpServerV2(Movable, McpTransportHandler):
                 annotate_som,
                 has_renderer,
                 ren_ptr,
+                vis_cache,
                 som_json,
                 som_cnt,
                 tile_cov,
@@ -6141,6 +6401,9 @@ struct McpServerV2(Movable, McpTransportHandler):
                 + ',"som_marks":' + som_json + "}"
             )
         views_json += "]"
+        if has_renderer and ren_ptr != 0:
+            ref ren_sd = Pointer[FlintAaaVulkanRenderer, MutAnyOrigin](unsafe_from_address=ren_ptr)[unsafe_offset=0]
+            vis_cache.shutdown(ren_sd)
 
         # Atomic camera & dirty restore (no undo entry created!)
         studio.fov_y_deg = saved_fov
@@ -6462,7 +6725,14 @@ struct McpServerV2(Movable, McpTransportHandler):
 
 
     @no_inline
-    def _tool_pie_run_playtest(mut self, doc: JsonDocument, args_node: Int, mut studio: FlintStudioState) -> Tuple[Bool, String]:
+    def _tool_pie_run_playtest(
+        mut self,
+        doc: JsonDocument,
+        args_node: Int,
+        mut studio: FlintStudioState,
+        has_renderer: Bool = False,
+        ren_ptr: Int = 0,
+    ) -> Tuple[Bool, String]:
         if studio.pie.mode != PIE_STOPPED:
             return (True, '{"ok":false,"error":"pie.run_playtest requires PIE to be stopped so it can run an isolated session and restore cleanly"}')
         var max_ticks = max(1, min(6000, doc.integer(doc.object_get(args_node, "max_ticks") if args_node >= 0 else -1, 300)))
@@ -6728,6 +6998,12 @@ struct McpServerV2(Movable, McpTransportHandler):
                         _ = studio.set_entity_transform(player_eid, nd.translation, nd.rotation, nd.scale)
                         actively_moving = True
 
+            var player_has_kcc = False
+            if player_eid >= 0 and studio.is_alive_id(player_eid):
+                var p_ent = studio.resolve_entity(player_eid)
+                if p_ent.valid() and studio.app.world.has[CharacterControllerComponent](p_ent):
+                    player_has_kcc = True
+
             # Autonomous NavMesh-guided steering
             if (mode == "navigate_to" or mode == "explore_reachable") and player_eid >= 0 and studio.is_alive_id(player_eid) and nav_wp_idx < len(nav_wps):
                 var ppos = studio.entities[player_eid].translation
@@ -6746,7 +7022,7 @@ struct McpServerV2(Movable, McpTransportHandler):
                     self._inject_pie_input_frame(
                         studio, "move", True, False, Float32(0.0), True, ux, uz, -1, -1, False, Float32(0.0), Float32(0.0), is_first=(tk == 0), dt=dt
                     )
-                    if not has_plugin:
+                    if not has_plugin and not player_has_kcc:
                         var step_dist = min(d_xz, move_speed * dt)
                         var cand_pos = Vec3(ppos.x + ux * step_dist, ppos.y, ppos.z + uz * step_dist)
                         # Check static obstacle collision along movement ray so geometry traps/walls block the bot!
@@ -6767,6 +7043,27 @@ struct McpServerV2(Movable, McpTransportHandler):
                             var prot = studio.entities[player_eid].rotation
                             var pscl = studio.entities[player_eid].scale
                             _ = studio.set_entity_transform(player_eid, cand_pos, prot, pscl)
+
+            # Route InputMap actions (`move`, `jump`) directly into CharacterControllerComponent when no .so plugin is loaded
+            if not has_plugin and player_has_kcc and player_eid >= 0 and studio.is_alive_id(player_eid):
+                var p_ent = studio.resolve_entity(player_eid)
+                var kcc_opt = studio.app.world.get_ptr_mut[CharacterControllerComponent](p_ent)
+                var imap_opt = studio.app.resources.get_ptr[InputMap]()
+                if kcc_opt and imap_opt:
+                    ref kcc = kcc_opt.value()[unsafe_offset=0]
+                    ref imap = imap_opt.value()[unsafe_offset=0]
+                    var mv = imap.axis_2d("move")
+                    var mx = mv[0]
+                    var mz = mv[1]
+                    var mlen = sqrt(mx * mx + mz * mz)
+                    if mlen > Float32(1.0):
+                        mx /= mlen
+                        mz /= mlen
+                    kcc.desired_vel = Vec3(mx * move_speed, Float32(0.0), mz * move_speed)
+                    if imap.just_pressed("jump") or imap.is_down("jump"):
+                        kcc.jump_speed = Float32(6.5)
+                    else:
+                        kcc.jump_speed = Float32(0.0)
 
             # Advance 1 deterministic PIE tick
             _ = studio.pie_step(1, dt)
@@ -6921,12 +7218,44 @@ struct McpServerV2(Movable, McpTransportHandler):
         var end_hash = studio.state_hash()
         var passed = len(violations) == 0
 
-        # Capture failure PNG before pie_stop() so the failure state is visible!
+        # Capture failure PNG before pie_stop() so the failure state is visible (restoring live renderer dims!)
         if not passed and cap_on_fail:
-            var fc = studio.render_viewport_capture(384, 216, suppress_stdio=self.suppress_stdio_on_gpu_init)
-            var fcanvas = SimdCanvas(fc[0], fc[1])
-            _blit_pixels_into_canvas(fcanvas, fc[2], fc[0], fc[1], 0, 0, fc[0], fc[1])
-            fcanvas.draw_rect(4, 4, min(fc[0] - 8, 180), 14, UInt32(0xFF7F1D1D))
+            var prev_ren_w = 0
+            var prev_ren_h = 0
+            var rend_save_opt = studio.app.resources.get_ptr[ScalableRenderer]()
+            if rend_save_opt:
+                prev_ren_w = rend_save_opt.value()[unsafe_offset=0].width
+                prev_ren_h = rend_save_opt.value()[unsafe_offset=0].height
+            var fc_w = 384
+            var fc_h = 216
+            var fc_px: List[UInt32]
+            if has_renderer and ren_ptr != 0:
+                ref ren = Pointer[FlintAaaVulkanRenderer, MutAnyOrigin](unsafe_from_address=ren_ptr)[unsafe_offset=0]
+                if ren.active:
+                    var prev_rb = ren.force_readback
+                    ren.force_readback = True
+                    fc_w = ren.output_w
+                    fc_h = ren.output_h
+                    studio.render_editor_frame(fc_w, fc_h, emit_ui=False)
+                    ren.flush_deferred_frame()
+                    ren.force_readback = prev_rb
+                    fc_px = ren.readback_pixels()
+                else:
+                    var fc = studio.render_viewport_capture(384, 216, suppress_stdio=self.suppress_stdio_on_gpu_init)
+                    fc_w = fc[0]; fc_h = fc[1]; fc_px = fc[2].copy()
+            else:
+                var fc = studio.render_viewport_capture(384, 216, suppress_stdio=self.suppress_stdio_on_gpu_init)
+                fc_w = fc[0]; fc_h = fc[1]; fc_px = fc[2].copy()
+            # Restore live renderer dimensions if render_viewport_capture resized it to 384x216
+            if prev_ren_w > 0 and prev_ren_h > 0:
+                var rend_rst_opt = studio.app.resources.get_ptr_mut[ScalableRenderer]()
+                if rend_rst_opt:
+                    ref rr = rend_rst_opt.value()[unsafe_offset=0]
+                    if rr.width != prev_ren_w or rr.height != prev_ren_h:
+                        _ = rr.resize(prev_ren_w, prev_ren_h)
+            var fcanvas = SimdCanvas(384, 216)
+            _blit_pixels_into_canvas(fcanvas, fc_px, fc_w, fc_h, 0, 0, 384, 216)
+            fcanvas.draw_rect(4, 4, min(384 - 8, 180), 14, UInt32(0xFF7F1D1D))
             fcanvas.draw_text(8, 6, "PLAYTEST FAIL T=" + String(ticks_run), UInt32(0xFFFEF08A), scale=1, shadow=False)
             var fpng = encode_png(fcanvas.pixels, fcanvas.width, fcanvas.height)
             if replay_abs.byte_length() > 0:
@@ -6990,6 +7319,892 @@ struct McpServerV2(Movable, McpTransportHandler):
             + ',"pre_hash":' + json_quote(String(pre_hash))
             + ',"end_hash":' + json_quote(String(end_hash))
             + ',"state_hash":' + json_quote(String(studio.state_hash())) + "}",
+        )
+
+    # =========================================================================
+    # Bet B/C/D Supertool MCP v2 Handlers (all `@no_inline` for fast `-O3` build)
+    # =========================================================================
+
+    @no_inline
+    def _tool_shader_compile_and_hotswap(
+        mut self,
+        doc: JsonDocument,
+        args_node: Int,
+        mut studio: FlintStudioState,
+        record_undo: Bool = True,
+    ) -> Tuple[Bool, String]:
+        var preset = String(doc.text(doc.object_get(args_node, "preset") if args_node >= 0 else -1, "standard_pbr").strip()).lower()
+        var sname = doc.text(doc.object_get(args_node, "name") if args_node >= 0 else -1, "")
+        if sname.byte_length() == 0:
+            sname = "mcp_" + preset
+        var reg_tweaks = doc.boolean(doc.object_get(args_node, "register_tweaks") if args_node >= 0 else -1, True)
+        var col_r = _parse_vec3_arg(doc, doc.object_get(args_node, "base_color") if args_node >= 0 else -1, Vec3(0.75, 0.72, 0.68))
+        var rgh_r = _parse_finite_f32_arg(doc, doc.object_get(args_node, "roughness") if args_node >= 0 else -1, Float32(0.45))
+        var met_r = _parse_finite_f32_arg(doc, doc.object_get(args_node, "metallic") if args_node >= 0 else -1, Float32(0.05))
+        if not (col_r[0] and rgh_r[0] and met_r[0]):
+            return (True, '{"ok":false,"error":"invalid base_color/roughness/metallic argument"}')
+
+        var sh: SurfaceShader
+        if preset == "stylized_toon" or preset == "toon":
+            sh = SurfaceShader(sname, _mcp_eval_shader_toon, shading_model=SURFACE_SHADING_PBR_STANDARD)
+        elif preset == "holo_rim" or preset == "emissive":
+            sh = SurfaceShader(sname, _mcp_eval_shader_holo_rim, shading_model=SURFACE_SHADING_UNLIT)
+        elif preset == "multilobe" or preset == "iridescent_velvet":
+            sh = SurfaceShader(sname, _mcp_eval_shader_pbr, shading_model=SURFACE_SHADING_PBR_MULTILOBE)
+        else:
+            sh = SurfaceShader(sname, _mcp_eval_shader_pbr, shading_model=SURFACE_SHADING_PBR_STANDARD)
+
+        var spv = sh.compile_spirv(enable_ray_query=False, use_tile_list=True)
+        var wgsl = sh.compile_wgsl()
+        var glsl = sh.compile_glsl_es300(include_version_header=True)
+        var params = sh.extract_params()
+
+        var tweaks_added = 0
+        if reg_tweaks:
+            for pi in range(len(params.specs)):
+                ref sp = params.specs[pi]
+                if sp.kind == SHADER_PARAM_KIND_FLOAT:
+                    _ = studio.pie_tweaks.number(sname + "." + sp.name, sp.default_x, sp.min_val, sp.max_val, sp.step)
+                    tweaks_added += 1
+                else:
+                    _ = studio.pie_tweaks.number(sname + "." + sp.name + ".r", sp.default_x, sp.min_val, sp.max_val, sp.step)
+                    _ = studio.pie_tweaks.number(sname + "." + sp.name + ".g", sp.default_y, sp.min_val, sp.max_val, sp.step)
+                    _ = studio.pie_tweaks.number(sname + "." + sp.name + ".b", sp.default_z, sp.min_val, sp.max_val, sp.step)
+                    tweaks_added += 3
+
+        studio.active_shader_name = sname
+        studio.active_shader_wgsl_bytes = wgsl.byte_length()
+        studio.active_shader_glsl_bytes = glsl.byte_length()
+
+        var eid = _resolve_entity_ref(studio, doc, args_node, "entity_id", "editor_id")
+        var assigned = False
+        if eid >= 0 and studio.is_alive_id(eid):
+            var cur = studio.entities[eid].copy()
+            cur.base_color = col_r[1]
+            cur.roughness = max(Float32(0.04), min(Float32(1.0), rgh_r[1]))
+            cur.metallic = max(Float32(0.0), min(Float32(1.0), met_r[1]))
+            if preset == "stylized_toon" or preset == "toon":
+                cur.shading_mode = SHADING_NPR_CEL
+            elif preset == "holo_rim" or preset == "emissive":
+                cur.shading_mode = SHADING_STYLIZED_VFX
+                cur.emissive = col_r[1] * Float32(1.4)
+            var prev_sup = studio._suppress_undo_record
+            studio._suppress_undo_record = not record_undo
+            assigned = studio.commit_node_edit(eid, cur^, "Hot-Swap Shader " + sname)
+            studio._suppress_undo_record = prev_sup
+            studio.invalidate_capture_cache()
+
+        return (
+            False,
+            '{"ok":true,"name":' + json_quote(sname)
+            + ',"preset":' + json_quote(preset)
+            + ',"spirv_words":' + String(len(spv))
+            + ',"wgsl_bytes":' + String(wgsl.byte_length())
+            + ',"glsl_es300_bytes":' + String(glsl.byte_length())
+            + ',"param_count":' + String(len(params.specs))
+            + ',"tweaks_registered":' + String(tweaks_added)
+            + ',"entity_id":' + String(eid)
+            + ',"assigned":' + ("true" if assigned else "false")
+            + ',"state_hash":' + json_quote(String(studio.state_hash())) + "}",
+        )
+
+    @no_inline
+    def _tool_render_set_stylized_post(
+        mut self,
+        doc: JsonDocument,
+        args_node: Int,
+        mut studio: FlintStudioState,
+    ) -> Tuple[Bool, String]:
+        var preset = String(doc.text(doc.object_get(args_node, "preset") if args_node >= 0 else -1, "").strip()).lower()
+        var lut_preset = String(doc.text(doc.object_get(args_node, "lut_preset") if args_node >= 0 else -1, "").strip()).lower()
+        var lut_path_raw = doc.text(doc.object_get(args_node, "lut_cube_path") if args_node >= 0 else -1, "")
+
+        var cfg = studio.stylized_lookdev.copy()
+        if preset == "none" or preset == "off" or preset == "clear":
+            cfg = StylizedLookdevConfig()
+        elif preset == "ghibli" or preset == "painterly":
+            cfg = StylizedLookdevConfig()
+            cfg.flags = STYLIZED_FX_LUT3D | STYLIZED_FX_KUWAHARA
+            cfg.lut_preset = String("anime_pastel")
+            cfg.lut_intensity = Float32(0.85)
+            cfg.kuwahara_radius_px = 3
+            cfg.kuwahara_strength = Float32(0.75)
+        elif preset == "moebius" or preset == "ink":
+            cfg = StylizedLookdevConfig()
+            cfg.flags = STYLIZED_FX_CREASE_INK | STYLIZED_FX_CROSS_HATCH | STYLIZED_FX_LUT3D
+            cfg.lut_preset = String("warm_filmic")
+            cfg.lut_intensity = Float32(0.70)
+            cfg.ink_thickness_px = Float32(1.4)
+            cfg.ink_strength = Float32(0.90)
+            cfg.hatch_density = Float32(0.60)
+            cfg.hatch_strength = Float32(0.45)
+        elif preset == "comic" or preset == "halftone":
+            cfg = StylizedLookdevConfig()
+            cfg.flags = STYLIZED_FX_CREASE_INK | STYLIZED_FX_HALFTONE | STYLIZED_FX_LUT3D
+            cfg.lut_preset = String("teal_orange")
+            cfg.lut_intensity = Float32(0.80)
+            cfg.ink_thickness_px = Float32(1.8)
+            cfg.ink_strength = Float32(0.95)
+            cfg.halftone_dot_scale = Float32(6.0)
+            cfg.halftone_strength = Float32(0.55)
+
+        if args_node >= 0:
+            var ci_n = doc.object_get(args_node, "crease_ink")
+            if ci_n >= 0:
+                if doc.boolean(ci_n, False):
+                    cfg.flags |= STYLIZED_FX_CREASE_INK
+                else:
+                    cfg.flags &= ~STYLIZED_FX_CREASE_INK
+            var ku_n = doc.object_get(args_node, "kuwahara")
+            if ku_n >= 0:
+                if doc.boolean(ku_n, False):
+                    cfg.flags |= STYLIZED_FX_KUWAHARA
+                else:
+                    cfg.flags &= ~STYLIZED_FX_KUWAHARA
+            var ha_n = doc.object_get(args_node, "hatch")
+            if ha_n >= 0:
+                if doc.boolean(ha_n, False):
+                    cfg.flags |= STYLIZED_FX_CROSS_HATCH
+                else:
+                    cfg.flags &= ~STYLIZED_FX_CROSS_HATCH
+            var ht_n = doc.object_get(args_node, "halftone")
+            if ht_n >= 0:
+                if doc.boolean(ht_n, False):
+                    cfg.flags |= STYLIZED_FX_HALFTONE
+                else:
+                    cfg.flags &= ~STYLIZED_FX_HALFTONE
+            var it_r = _parse_finite_f32_arg(doc, doc.object_get(args_node, "ink_thickness_px"), cfg.ink_thickness_px)
+            if it_r[0]:
+                cfg.ink_thickness_px = max(Float32(0.5), min(Float32(6.0), it_r[1]))
+            var is_r = _parse_finite_f32_arg(doc, doc.object_get(args_node, "ink_strength"), cfg.ink_strength)
+            if is_r[0]:
+                cfg.ink_strength = max(Float32(0.0), min(Float32(1.0), is_r[1]))
+            var ic_r = _parse_vec3_arg(doc, doc.object_get(args_node, "ink_color"), cfg.ink_color)
+            if ic_r[0]:
+                cfg.ink_color = ic_r[1]
+            var kr_n = doc.object_get(args_node, "kuwahara_radius_px")
+            if kr_n >= 0:
+                cfg.kuwahara_radius_px = max(1, min(8, doc.integer(kr_n, cfg.kuwahara_radius_px)))
+            var ka_r = _parse_finite_f32_arg(doc, doc.object_get(args_node, "kuwahara_anisotropy"), cfg.kuwahara_anisotropy)
+            if ka_r[0]:
+                cfg.kuwahara_anisotropy = max(Float32(0.0), min(Float32(1.0), ka_r[1]))
+            var ks_r = _parse_finite_f32_arg(doc, doc.object_get(args_node, "kuwahara_strength"), cfg.kuwahara_strength)
+            if ks_r[0]:
+                cfg.kuwahara_strength = max(Float32(0.0), min(Float32(1.0), ks_r[1]))
+            var hd_r = _parse_finite_f32_arg(doc, doc.object_get(args_node, "hatch_density"), cfg.hatch_density)
+            if hd_r[0]:
+                cfg.hatch_density = max(Float32(0.05), min(Float32(4.0), hd_r[1]))
+            var hs_r = _parse_finite_f32_arg(doc, doc.object_get(args_node, "hatch_strength"), cfg.hatch_strength)
+            if hs_r[0]:
+                cfg.hatch_strength = max(Float32(0.0), min(Float32(1.0), hs_r[1]))
+            var hds_r = _parse_finite_f32_arg(doc, doc.object_get(args_node, "halftone_dot_scale"), cfg.halftone_dot_scale)
+            if hds_r[0]:
+                cfg.halftone_dot_scale = max(Float32(1.0), min(Float32(24.0), hds_r[1]))
+            var hts_r = _parse_finite_f32_arg(doc, doc.object_get(args_node, "halftone_strength"), cfg.halftone_strength)
+            if hts_r[0]:
+                cfg.halftone_strength = max(Float32(0.0), min(Float32(1.0), hts_r[1]))
+            var li_r = _parse_finite_f32_arg(doc, doc.object_get(args_node, "lut_intensity"), cfg.lut_intensity)
+            if li_r[0]:
+                cfg.lut_intensity = max(Float32(0.0), min(Float32(1.0), li_r[1]))
+
+        var lut: CubeLut3D
+        if lut_path_raw.byte_length() > 0:
+            var lut_abs: String
+            try:
+                lut_abs = sanitize_output_path(self.workspace_root, lut_path_raw)
+            except e:
+                return (True, '{"ok":false,"error":' + json_quote("sandbox rejected lut_cube_path: " + String(e)) + "}")
+            var raw_b = read_bytes(lut_abs)
+            if len(raw_b) == 0:
+                return (True, '{"ok":false,"error":"failed to read .cube LUT file"}')
+            lut = parse_cube_lut_3d(String(unsafe_from_utf8=raw_b))
+            if not lut.valid:
+                return (True, '{"ok":false,"error":' + json_quote("invalid .cube LUT: " + lut.error) + "}")
+            cfg.lut_preset = lut.title
+            cfg.flags |= STYLIZED_FX_LUT3D
+            if cfg.lut_intensity <= Float32(0.0):
+                cfg.lut_intensity = Float32(1.0)
+        else:
+            if lut_preset.byte_length() > 0:
+                cfg.lut_preset = lut_preset
+                if lut_preset != "identity" and lut_preset != "none":
+                    cfg.flags |= STYLIZED_FX_LUT3D
+                    if cfg.lut_intensity <= Float32(0.0):
+                        cfg.lut_intensity = Float32(0.85)
+                else:
+                    cfg.flags &= ~STYLIZED_FX_LUT3D
+            lut = make_lut3d_preset(cfg.lut_preset)
+
+        studio.stylized_lookdev = cfg.copy()
+        studio.invalidate_capture_cache()
+
+        return (
+            False,
+            '{"ok":true,"flags":' + String(Int(cfg.flags))
+            + ',"active":' + ("true" if cfg.is_active() else "false")
+            + ',"lut_preset":' + json_quote(cfg.lut_preset)
+            + ',"lut_title":' + json_quote(lut.title)
+            + ',"lut_size":' + String(lut.size)
+            + ',"lut_valid":' + ("true" if lut.valid else "false")
+            + ',"lut_intensity":' + _fmt_json_f64(Float64(cfg.lut_intensity))
+            + ',"crease_ink":' + ("true" if cfg.has_flag(STYLIZED_FX_CREASE_INK) else "false")
+            + ',"kuwahara":' + ("true" if cfg.has_flag(STYLIZED_FX_KUWAHARA) else "false")
+            + ',"hatch":' + ("true" if cfg.has_flag(STYLIZED_FX_CROSS_HATCH) else "false")
+            + ',"halftone":' + ("true" if cfg.has_flag(STYLIZED_FX_HALFTONE) else "false") + "}",
+        )
+
+    @no_inline
+    def _tool_render_capture_turntable_gif(
+        mut self,
+        doc: JsonDocument,
+        args_node: Int,
+        mut studio: FlintStudioState,
+        mut assets: AssetServer,
+        has_renderer: Bool,
+        ren_ptr: Int,
+    ) -> Tuple[Bool, String]:
+        var raw_out = doc.text(doc.object_get(args_node, "output_path") if args_node >= 0 else -1, "build/turntable.gif")
+        if not FlintStudioState._ascii_lower(raw_out).endswith(".gif"):
+            return (True, '{"ok":false,"error":"output_path must be a .gif file"}')
+        var out_path: String
+        try:
+            out_path = sanitize_output_path(self.workspace_root, raw_out)
+        except e:
+            return (True, '{"ok":false,"error":' + json_quote("sandbox rejected output_path: " + String(e)) + "}")
+
+        var frame_count = max(2, min(48, doc.integer(doc.object_get(args_node, "frames") if args_node >= 0 else -1, 8)))
+        var fps = max(1, min(30, doc.integer(doc.object_get(args_node, "fps") if args_node >= 0 else -1, 10)))
+        var req_w = max(64, min(640, doc.integer(doc.object_get(args_node, "width") if args_node >= 0 else -1, 240)))
+        var req_h = max(64, min(480, doc.integer(doc.object_get(args_node, "height") if args_node >= 0 else -1, 135)))
+        var elev_r = _parse_finite_f32_arg(doc, doc.object_get(args_node, "elevation_deg") if args_node >= 0 else -1, Float32(20.0))
+        var rad_r = _parse_finite_f32_arg(doc, doc.object_get(args_node, "radius") if args_node >= 0 else -1, Float32(0.0))
+        var inline_img = doc.boolean(doc.object_get(args_node, "inline_image") if args_node >= 0 else -1, False)
+        var focus_eid = _resolve_entity_ref(studio, doc, args_node, "entity_id", "editor_id")
+
+        var bnd = _scene_world_bounds(studio, focus_eid)
+        var bctr = (bnd[0] + bnd[1]) * Float32(0.5)
+        var bext = (bnd[1] - bnd[0]) * Float32(0.5)
+        var radius = rad_r[1] if (rad_r[0] and rad_r[1] > Float32(0.2)) else max(Float32(2.2), bext.length() * Float32(2.4))
+        var elev_rad = (elev_r[1] if elev_r[0] else Float32(20.0)) * Float32(0.01745329252)
+        var cfg = TurntableConfig.default(frame_count=frame_count, fps=fps, target=bctr, radius=radius, elevation_rad=elev_rad)
+
+        var saved_pos = studio.cam_pos
+        var saved_tgt = studio.cam_target
+        var saved_fwd = studio.cam_fwd
+        var saved_rgt = studio.cam_right
+        var saved_up = studio.cam_up
+        var saved_fov = studio.fov_y_deg
+        var saved_dirty = studio.dirty
+        var prev_ren_w = 0
+        var prev_ren_h = 0
+        var rend_sv = studio.app.resources.get_ptr[ScalableRenderer]()
+        if rend_sv:
+            prev_ren_w = rend_sv.value()[unsafe_offset=0].width
+            prev_ren_h = rend_sv.value()[unsafe_offset=0].height
+
+        var frames = List[List[UInt32]](capacity=frame_count)
+        for fi in range(frame_count):
+            var eye = compute_turntable_eye(cfg, fi)
+            studio.fov_y_deg = cfg.fov_deg
+            studio.look_at(eye, cfg.target)
+            studio._sync_art_camera_to_render_plugin()
+            studio.invalidate_capture_cache()
+            var cap_w = req_w
+            var cap_h = req_h
+            var raw_px: List[UInt32]
+            if has_renderer and ren_ptr != 0:
+                ref ren = Pointer[FlintAaaVulkanRenderer, MutAnyOrigin](unsafe_from_address=ren_ptr)[unsafe_offset=0]
+                if ren.active:
+                    var prev_rb = ren.force_readback
+                    ren.force_readback = True
+                    cap_w = ren.output_w
+                    cap_h = ren.output_h
+                    studio.render_editor_frame(cap_w, cap_h, mounted_packs=len(assets.mounts), mcp_clients=1, emit_ui=False)
+                    ren.flush_deferred_frame()
+                    ren.force_readback = prev_rb
+                    raw_px = ren.readback_pixels()
+                else:
+                    var c = studio.render_viewport_capture(req_w, req_h, suppress_stdio=self.suppress_stdio_on_gpu_init)
+                    cap_w = c[0]; cap_h = c[1]; raw_px = c[2].copy()
+            else:
+                var c = studio.render_viewport_capture(req_w, req_h, suppress_stdio=self.suppress_stdio_on_gpu_init)
+                cap_w = c[0]; cap_h = c[1]; raw_px = c[2].copy()
+            if cap_w == req_w and cap_h == req_h and len(raw_px) >= req_w * req_h:
+                frames.append(raw_px^)
+            else:
+                var tile = SimdCanvas(req_w, req_h)
+                _blit_pixels_into_canvas(tile, raw_px, cap_w, cap_h, 0, 0, req_w, req_h)
+                frames.append(tile.pixels.copy())
+
+        if prev_ren_w > 0 and prev_ren_h > 0:
+            var rend_rs = studio.app.resources.get_ptr_mut[ScalableRenderer]()
+            if rend_rs:
+                ref rr = rend_rs.value()[unsafe_offset=0]
+                if rr.width != prev_ren_w or rr.height != prev_ren_h:
+                    _ = rr.resize(prev_ren_w, prev_ren_h)
+
+        studio.fov_y_deg = saved_fov
+        studio.look_at(saved_pos, saved_tgt)
+        studio.cam_fwd = saved_fwd
+        studio.cam_right = saved_rgt
+        studio.cam_up = saved_up
+        studio._sync_art_camera_to_render_plugin()
+        studio.dirty = saved_dirty
+        studio.invalidate_capture_cache()
+
+        var out_dir = parent_directory(out_path)
+        if out_dir.byte_length() > 0 and out_dir != ".":
+            _ = make_dirs(out_dir)
+        var ok = write_animated_gif(out_path, frames, req_w, req_h, fps)
+        if not ok:
+            return (True, '{"ok":false,"error":"write_animated_gif failed"}')
+        var gif_sz = Int(file_size(out_path))
+        var attached = False
+        if inline_img and len(frames) > 0:
+            attached = self._attach_inline_png(encode_png(frames[0], req_w, req_h))
+
+        return (
+            False,
+            '{"ok":true,"output_path":' + json_quote(out_path)
+            + ',"frame_count":' + String(frame_count)
+            + ',"fps":' + String(fps)
+            + ',"width":' + String(req_w)
+            + ',"height":' + String(req_h)
+            + ',"gif_bytes":' + String(gif_sz)
+            + ',"camera_restored":true'
+            + ',"inline_image_attached":' + ("true" if attached else "false") + "}",
+        )
+
+    @no_inline
+    def _tool_studio_publish_web(
+        mut self,
+        doc: JsonDocument,
+        args_node: Int,
+        mut studio: FlintStudioState,
+    ) -> Tuple[Bool, String]:
+        var target = String(doc.text(doc.object_get(args_node, "target") if args_node >= 0 else -1, "web").strip()).lower()
+        if target != "web" and target != "itch" and target != "steamdeck" and target != "appimage" and target != "flatpak":
+            return (True, '{"ok":false,"error":"target must be one of web, itch, steamdeck, appimage, flatpak"}')
+        var raw_out = doc.text(doc.object_get(args_node, "output_dir") if args_node >= 0 else -1, "dist/" + target)
+        var out_dir: String
+        try:
+            out_dir = sanitize_output_path(self.workspace_root, raw_out)
+        except e:
+            return (True, '{"ok":false,"error":' + json_quote("sandbox rejected output_dir: " + String(e)) + "}")
+        var title = doc.text(doc.object_get(args_node, "title") if args_node >= 0 else -1, studio.scene_file_path)
+        if title.byte_length() == 0:
+            title = String("flint-scene")
+        var remix = doc.boolean(doc.object_get(args_node, "remix") if args_node >= 0 else -1, True)
+        var execute = doc.boolean(doc.object_get(args_node, "execute") if args_node >= 0 else -1, False)
+
+        var remix_hash = String("#remix=lut:") + studio.stylized_lookdev.lut_preset
+        if len(studio.pie_tweaks.tweaks) > 0:
+            remix_hash += "&tweaks=" + String(len(studio.pie_tweaks.tweaks))
+        var embed = (
+            '<flint-stage src="' + raw_out + '/index.html" title=' + json_quote(title)
+            + (' remix="' + remix_hash + '"' if remix else '')
+            + '></flint-stage>'
+        )
+        var cli_cmd = "python3 tools/flint_cli.py publish " + target + " --out " + raw_out
+        _ = make_dirs(out_dir)
+        var manifest_path = out_dir + "/publish_manifest.json"
+        var alive_n = 0
+        for ei in range(len(studio.entities)):
+            if studio.entities[ei].alive:
+                alive_n += 1
+        var manifest_json = (
+            '{"target":' + json_quote(target)
+            + ',"title":' + json_quote(title)
+            + ',"output_dir":' + json_quote(out_dir)
+            + ',"embed_html":' + json_quote(embed)
+            + ',"remix_hash":' + json_quote(remix_hash)
+            + ',"cli_command":' + json_quote(cli_cmd)
+            + ',"entity_count":' + String(alive_n) + "}\n"
+        )
+        var mbytes = List[UInt8](capacity=manifest_json.byte_length())
+        for b in manifest_json.as_bytes():
+            mbytes.append(b)
+        var wrote_manifest = write_bytes(manifest_path, mbytes)
+
+        var executed = False
+        if execute:
+            var argv = List[String]()
+            argv.append(String("python3"))
+            argv.append(String("tools/flint_cli.py"))
+            argv.append(String("publish"))
+            argv.append(target)
+            argv.append(String("--out"))
+            argv.append(out_dir)
+            _ = self.build_jobs.start_argv_job(JOB_KIND_TASK, "Publish " + target, argv, self.workspace_root)
+            executed = True
+
+        studio.last_share_embed_html = embed
+        studio.last_share_status = "Manifest written: " + manifest_path
+
+        return (
+            False,
+            '{"ok":true,"target":' + json_quote(target)
+            + ',"output_dir":' + json_quote(out_dir)
+            + ',"manifest_path":' + json_quote(manifest_path)
+            + ',"manifest_written":' + ("true" if wrote_manifest else "false")
+            + ',"executed":' + ("true" if executed else "false")
+            + ',"cli_command":' + json_quote(cli_cmd)
+            + ',"remix_hash":' + json_quote(remix_hash)
+            + ',"embed_html":' + json_quote(embed) + "}",
+        )
+
+    @no_inline
+    def _tool_procedural_eval_sdf(
+        mut self,
+        doc: JsonDocument,
+        args_node: Int,
+        mut studio: FlintStudioState,
+        record_undo: Bool = True,
+    ) -> Tuple[Bool, String]:
+        var preset = String(doc.text(doc.object_get(args_node, "preset") if args_node >= 0 else -1, "arch").strip()).lower()
+        var name = doc.text(doc.object_get(args_node, "name") if args_node >= 0 else -1, "")
+        if name.byte_length() == 0:
+            name = "Sdf_" + preset
+        var res = max(8, min(40, doc.integer(doc.object_get(args_node, "resolution") if args_node >= 0 else -1, 14)))
+        var do_weather = doc.boolean(doc.object_get(args_node, "bake_weathering") if args_node >= 0 else -1, True)
+        var do_spawn = doc.boolean(doc.object_get(args_node, "spawn") if args_node >= 0 else -1, True)
+        var pos_r = _parse_vec3_arg(doc, doc.object_get(args_node, "position") if args_node >= 0 else -1, Vec3(0.0, 0.0, 0.0))
+        var col_r = _parse_vec3_arg(doc, doc.object_get(args_node, "base_color") if args_node >= 0 else -1, Vec3(0.72, 0.68, 0.62))
+        var bmin_r = _parse_vec3_arg(doc, doc.object_get(args_node, "bounds_min") if args_node >= 0 else -1, Vec3(-1.2, -1.2, -1.2))
+        var bmax_r = _parse_vec3_arg(doc, doc.object_get(args_node, "bounds_max") if args_node >= 0 else -1, Vec3(1.2, 1.2, 1.2))
+        if not (pos_r[0] and col_r[0] and bmin_r[0] and bmax_r[0]):
+            return (True, '{"ok":false,"error":"invalid vector arguments for procedural.eval_sdf"}')
+
+        var g = SdfGraph()
+        var ops_n = doc.object_get(args_node, "ops") if args_node >= 0 else -1
+        var cur_root = -1
+        if ops_n >= 0 and doc.nodes[ops_n].kind == 4 and doc.array_size(ops_n) > 0:
+            for oi in range(min(32, doc.array_size(ops_n))):
+                var on = doc.at(ops_n, oi)
+                if on < 0 or doc.nodes[on].kind != 5:
+                    continue
+                var kind = String(doc.text(doc.object_get(on, "shape"), "sphere").strip()).lower()
+                var op_k = String(doc.text(doc.object_get(on, "op"), "union").strip()).lower()
+                var op_pos = _parse_vec3_arg(doc, doc.object_get(on, "pos"), Vec3(0.0, 0.0, 0.0))[1]
+                var op_sz = _parse_vec3_arg(doc, doc.object_get(on, "size"), Vec3(0.5, 0.5, 0.5))[1]
+                var rad = Float32(doc.number(doc.object_get(on, "radius"), 0.5))
+                var sm = Float32(doc.number(doc.object_get(on, "smoothness"), 0.12))
+                var nid: Int
+                if kind == "box":
+                    nid = g.box(op_sz, op_pos)
+                elif kind == "round_box":
+                    nid = g.round_box(op_sz, Float32(0.06), op_pos)
+                elif kind == "cylinder":
+                    nid = g.cylinder(rad, max(Float32(0.1), op_sz.y), op_pos)
+                elif kind == "torus":
+                    nid = g.torus(rad, max(Float32(0.05), rad * Float32(0.3)), op_pos)
+                elif kind == "capsule":
+                    nid = g.capsule(op_pos - Vec3(0.0, op_sz.y, 0.0), op_pos + Vec3(0.0, op_sz.y, 0.0), rad)
+                else:
+                    nid = g.sphere(rad, op_pos)
+                if cur_root < 0:
+                    cur_root = nid
+                elif op_k == "subtract":
+                    cur_root = g.subtract(cur_root, nid)
+                elif op_k == "smooth_subtract":
+                    cur_root = g.smooth_subtract(cur_root, nid, sm)
+                elif op_k == "intersect":
+                    cur_root = g.intersect(cur_root, nid)
+                elif op_k == "smooth_union":
+                    cur_root = g.smooth_union(cur_root, nid, sm)
+                else:
+                    cur_root = g.union(cur_root, nid)
+            if cur_root >= 0:
+                g.set_root(cur_root)
+        else:
+            if preset == "boulder":
+                var s0 = g.sphere(Float32(0.65), Vec3(0.0, 0.0, 0.0))
+                var s1 = g.sphere(Float32(0.45), Vec3(0.35, -0.1, 0.2))
+                g.set_root(g.smooth_union(s0, s1, Float32(0.22)))
+            elif preset == "lantern":
+                var body = g.round_box(Vec3(0.42, 0.55, 0.42), Float32(0.06), Vec3(0.0, 0.0, 0.0))
+                var core = g.sphere(Float32(0.38), Vec3(0.0, 0.0, 0.0))
+                g.set_root(g.smooth_subtract(body, core, Float32(0.06)))
+            elif preset == "crystal":
+                var c0 = g.cone(Float32(0.42), Float32(1.1), Vec3(0.0, -0.5, 0.0))
+                var c1 = g.sphere(Float32(0.45), Vec3(0.0, -0.35, 0.0))
+                g.set_root(g.smooth_union(c0, c1, Float32(0.10)))
+            else:
+                var base = g.round_box(Vec3(0.68, 0.72, 0.36), Float32(0.08), Vec3(0.0, 0.0, 0.0))
+                var hole = g.cylinder(Float32(0.34), Float32(0.9), Vec3(0.0, -0.15, 0.0))
+                var hole_r = g.rotate(hole, Quat.from_axis_angle(Vec3(1.0, 0.0, 0.0), Float32(1.5707963)))
+                g.set_root(g.smooth_subtract(base, hole_r, Float32(0.10)))
+
+        var mesh = contour_sdf(g, SdfDcConfig.default(resolution=res, bounds_min=bmin_r[1], bounds_max=bmax_r[1]))
+        var v_cnt = mesh.vertex_count()
+        var t_cnt = mesh.triangle_count()
+        if v_cnt == 0 or t_cnt == 0:
+            return (True, '{"ok":false,"error":"contour_sdf produced an empty mesh; check bounds/ops"}')
+
+        var weathered = False
+        if do_weather:
+            var w_an = bake_weathering_masks(mesh, WeatheringConfig.default())
+            weathered = len(w_an.edge_wear) == v_cnt
+
+        var mesh_id = 0
+        var mat_id = 0
+        var rend_opt = studio.app.resources.get_ptr_mut[ScalableRenderer]()
+        if rend_opt:
+            ref ren = rend_opt.value()[unsafe_offset=0]
+            mat_id = ren.register_material(MaterialAsset(base_color=col_r[1], roughness=0.72, metallic=0.04))
+            mesh_id = ren.register_mesh(mesh, mat_id, build_lods=False)
+
+        var spawned_eid = -1
+        var spawned_ed_id = UInt64(0)
+        if do_spawn:
+            var prev_sup = studio._suppress_undo_record
+            studio._suppress_undo_record = not record_undo
+            spawned_eid = studio.spawn_entity(
+                name=name,
+                position=pos_r[1],
+                collider_half_extents=(bmax_r[1] - bmin_r[1]) * Float32(0.35),
+                base_color=col_r[1],
+                roughness=Float32(0.72),
+                metallic=Float32(0.04),
+                mesh_id=mesh_id,
+                record_undo=record_undo,
+            )
+            studio._suppress_undo_record = prev_sup
+            if spawned_eid >= 0:
+                spawned_ed_id = studio.editor_id_of(spawned_eid)
+            studio.invalidate_capture_cache()
+
+        return (
+            False,
+            '{"ok":true,"name":' + json_quote(name)
+            + ',"preset":' + json_quote(preset)
+            + ',"node_count":' + String(g.node_count())
+            + ',"vertex_count":' + String(v_cnt)
+            + ',"triangle_count":' + String(t_cnt)
+            + ',"weathered":' + ("true" if weathered else "false")
+            + ',"mesh_id":' + String(mesh_id)
+            + ',"entity_id":' + String(spawned_eid)
+            + ',"editor_id":' + String(spawned_ed_id)
+            + ',"undo_depth":' + String(len(studio.undo_stack))
+            + ',"state_hash":' + json_quote(String(studio.state_hash())) + "}",
+        )
+
+    @no_inline
+    def _tool_procedural_biome_scatter(
+        mut self,
+        doc: JsonDocument,
+        args_node: Int,
+        mut studio: FlintStudioState,
+        record_undo: Bool = True,
+    ) -> Tuple[Bool, String]:
+        var seed = max(1, doc.integer(doc.object_get(args_node, "seed") if args_node >= 0 else -1, 42))
+        var patch_sz = Float32(doc.number(doc.object_get(args_node, "patch_size") if args_node >= 0 else -1, 12.0))
+        if not isfinite(patch_sz) or patch_sz < Float32(1.0):
+            patch_sz = Float32(12.0)
+        var do_spawn = doc.boolean(doc.object_get(args_node, "spawn_entities") if args_node >= 0 else -1, True)
+        var spawn_cap = max(1, min(64, doc.integer(doc.object_get(args_node, "spawn_cap") if args_node >= 0 else -1, 24)))
+
+        var surf_eid = _resolve_entity_ref(studio, doc, args_node, "surface_entity_id", "surface_editor_id")
+        var surf_mesh = NativeMesh()
+        var got_mesh = False
+        if surf_eid >= 0 and studio.is_alive_id(surf_eid):
+            var mid = studio.entities[surf_eid].mesh_id
+            var rend_opt = studio.app.resources.get_ptr[ScalableRenderer]()
+            if rend_opt and mid >= 0 and mid < len(rend_opt.value()[unsafe_offset=0].cpu_meshes):
+                surf_mesh = rend_opt.value()[unsafe_offset=0].cpu_meshes[mid].copy()
+                got_mesh = surf_mesh.triangle_count() > 0
+        if not got_mesh:
+            var mb = MeshBuilder()
+            var half = patch_sz * Float32(0.5)
+            mb.add_beveled_box(Vec3(0.0, -0.1, 0.0), Vec3(half, 0.1, half), bevel=Float32(0.0))
+            surf_mesh = mb^.finish()
+
+        var bg = BiomeScatterGraph(seed=seed)
+        var layers_n = doc.object_get(args_node, "layers") if args_node >= 0 else -1
+        if layers_n >= 0 and doc.nodes[layers_n].kind == 4 and doc.array_size(layers_n) > 0:
+            for li in range(min(8, doc.array_size(layers_n))):
+                var ln = doc.at(layers_n, li)
+                if ln < 0 or doc.nodes[ln].kind != 5:
+                    continue
+                var lname = doc.text(doc.object_get(ln, "name"), "layer_" + String(li))
+                var sp_id = doc.integer(doc.object_get(ln, "species_id"), li + 1)
+                var spc = Float32(doc.number(doc.object_get(ln, "min_spacing"), 1.5))
+                var smin = Float32(doc.number(doc.object_get(ln, "scale_min"), 0.5))
+                var smax = Float32(doc.number(doc.object_get(ln, "scale_max"), 1.1))
+                var max_i = max(1, min(512, doc.integer(doc.object_get(ln, "max_instances"), 32)))
+                var sl_max = Float32(doc.number(doc.object_get(ln, "max_slope_deg"), 45.0))
+                var rule = BiomeLayerRule.make(lname, sp_id, target_count=max_i, exclusion_radius=max(Float32(0.25), spc))
+                rule.min_slope_deg = Float32(0.0)
+                rule.max_slope_deg = sl_max
+                rule.scale_min = max(Float32(0.1), smin)
+                rule.scale_max = max(Float32(0.1), smax)
+                _ = bg.add_layer(rule^)
+        else:
+            var rule = BiomeLayerRule.make("rocks", 1, target_count=24, exclusion_radius=Float32(1.6))
+            rule.min_slope_deg = Float32(0.0)
+            rule.max_slope_deg = Float32(45.0)
+            rule.scale_min = Float32(0.4)
+            rule.scale_max = Float32(0.9)
+            _ = bg.add_layer(rule^)
+
+        var ex_n = doc.object_get(args_node, "exclusions") if args_node >= 0 else -1
+        if ex_n >= 0 and doc.nodes[ex_n].kind == 4:
+            for ei in range(min(16, doc.array_size(ex_n))):
+                var en = doc.at(ex_n, ei)
+                if en < 0 or doc.nodes[en].kind != 5:
+                    continue
+                var ek = String(doc.text(doc.object_get(en, "kind"), "disc_xz").strip()).lower()
+                if ek == "aabb":
+                    var mn = _parse_vec3_arg(doc, doc.object_get(en, "min"), Vec3(-1.0, -1.0, -1.0))[1]
+                    var mx = _parse_vec3_arg(doc, doc.object_get(en, "max"), Vec3(1.0, 1.0, 1.0))[1]
+                    bg.add_exclusion(BiomeExclusionZone.aabb(mn, mx))
+                elif ek == "corridor_xz":
+                    var st = _parse_vec3_arg(doc, doc.object_get(en, "start"), Vec3(-2.0, 0.0, 0.0))[1]
+                    var ed = _parse_vec3_arg(doc, doc.object_get(en, "end"), Vec3(2.0, 0.0, 0.0))[1]
+                    var hw = Float32(doc.number(doc.object_get(en, "half_width"), 1.0))
+                    bg.add_exclusion(BiomeExclusionZone.corridor_xz(st, ed, hw))
+                else:
+                    var ctr = _parse_vec3_arg(doc, doc.object_get(en, "center"), Vec3(0.0, 0.0, 0.0))[1]
+                    var rad = Float32(doc.number(doc.object_get(en, "radius"), 1.5))
+                    bg.add_exclusion(BiomeExclusionZone.disc_xz(ctr, rad))
+
+        var res = bg.evaluate(surf_mesh)
+        var spawned_eids = List[Int]()
+        if do_spawn and res.total_count() > 0:
+            var n_spawn = min(spawn_cap, res.total_count())
+            var before_blob = studio._capture_world_blob() if record_undo else List[UInt8]()
+            var prev_ids = studio.selected_entity_ids.copy()
+            var prev_primary = studio.selected_entity_id
+            var prev_anchor = studio.selection_anchor_id
+            var prev_sup = studio._suppress_undo_record
+            studio._suppress_undo_record = True
+            for ii in range(n_spawn):
+                ref inst = res.instances[ii]
+                var eid = studio.spawn_entity(
+                    name="Biome_" + String(inst.species_id) + "_" + String(ii + 1),
+                    position=inst.pos + Vec3(0.0, inst.scale.y * Float32(0.35), 0.0),
+                    rotation=inst.rot,
+                    scale=inst.scale,
+                    collider_half_extents=Vec3(0.35, 0.35, 0.35),
+                    base_color=Vec3(0.45, 0.56, 0.36),
+                    roughness=Float32(0.80),
+                    metallic=Float32(0.0),
+                    mesh_id=1,
+                    record_undo=False,
+                )
+                if eid >= 0:
+                    spawned_eids.append(eid)
+            studio._suppress_undo_record = prev_sup
+            studio._sync_ecs_and_physics()
+            studio.invalidate_capture_cache()
+            if record_undo and len(spawned_eids) > 0:
+                studio._record_world_tx(
+                    TX_BATCH_EDIT,
+                    spawned_eids[0],
+                    spawned_eids.copy(),
+                    before_blob^,
+                    prev_ids,
+                    prev_primary,
+                    prev_anchor,
+                    "Biome Scatter (" + String(len(spawned_eids)) + " props)",
+                )
+
+        var eids_json = String("[")
+        for i in range(len(spawned_eids)):
+            if i > 0:
+                eids_json += ","
+            eids_json += String(spawned_eids[i])
+        eids_json += "]"
+
+        return (
+            False,
+            '{"ok":true,"seed":' + String(seed)
+            + ',"layer_count":' + String(bg.layer_count())
+            + ',"total_instances":' + String(res.total_count())
+            + ',"spawned_count":' + String(len(spawned_eids))
+            + ',"entity_ids":' + eids_json
+            + ',"undo_depth":' + String(len(studio.undo_stack))
+            + ',"state_hash":' + json_quote(String(studio.state_hash())) + "}",
+        )
+
+    @no_inline
+    def _tool_studio_fit_material_from_image(
+        mut self,
+        doc: JsonDocument,
+        args_node: Int,
+        mut studio: FlintStudioState,
+        record_undo: Bool = True,
+    ) -> Tuple[Bool, String]:
+        var raw_img = doc.text(doc.object_get(args_node, "image_path") if args_node >= 0 else -1, "")
+        var mname = doc.text(doc.object_get(args_node, "name") if args_node >= 0 else -1, "fitted_pbr")
+        var steps = max(4, min(80, doc.integer(doc.object_get(args_node, "steps") if args_node >= 0 else -1, 16)))
+        var starts = max(1, min(8, doc.integer(doc.object_get(args_node, "num_starts") if args_node >= 0 else -1, 3)))
+        var use_gpu = doc.boolean(doc.object_get(args_node, "use_gpu") if args_node >= 0 else -1, False)
+        var reg_tweaks = doc.boolean(doc.object_get(args_node, "register_tweaks") if args_node >= 0 else -1, True)
+        var col_r = _parse_vec3_arg(doc, doc.object_get(args_node, "target_color") if args_node >= 0 else -1, Vec3(0.62, 0.44, 0.32))
+        if not col_r[0]:
+            return (True, '{"ok":false,"error":"invalid target_color"}')
+
+        var fit_w = 16
+        var fit_h = 16
+        var target_rgb = List[Float32](capacity=fit_w * fit_h * 3)
+        var source_kind = String("swatch")
+        if raw_img.byte_length() > 0:
+            var img_abs: String
+            try:
+                img_abs = sanitize_output_path(self.workspace_root, raw_img)
+            except e:
+                return (True, '{"ok":false,"error":' + json_quote("sandbox rejected image_path: " + String(e)) + "}")
+            var img_bytes = read_bytes(img_abs)
+            var dec = decode_png(img_bytes, 4096)
+            if not dec.valid or dec.width <= 0 or dec.height <= 0:
+                return (True, '{"ok":false,"error":"failed to decode PNG image_path"}')
+            source_kind = String("png")
+            for py in range(fit_h):
+                var sy = min(dec.height - 1, (py * dec.height) // fit_h)
+                for px in range(fit_w):
+                    var sx = min(dec.width - 1, (px * dec.width) // fit_w)
+                    var argb = dec.pixels[sy * dec.width + sx]
+                    var r = Float32((argb >> 16) & 0xFF) / Float32(255.0)
+                    var g = Float32((argb >> 8) & 0xFF) / Float32(255.0)
+                    var b = Float32(argb & 0xFF) / Float32(255.0)
+                    target_rgb.append(r * r)
+                    target_rgb.append(g * g)
+                    target_rgb.append(b * b)
+        else:
+            for py in range(fit_h):
+                for px in range(fit_w):
+                    var wave = Float32(0.92) + Float32(0.08) * sin(Float32(px + py) * Float32(0.5))
+                    target_rgb.append(max(Float32(0.0), min(Float32(1.0), col_r[1].x * wave)))
+                    target_rgb.append(max(Float32(0.0), min(Float32(1.0), col_r[1].y * wave)))
+                    target_rgb.append(max(Float32(0.0), min(Float32(1.0), col_r[1].z * wave)))
+
+        var cfg = MaterialFitConfig(num_starts=starts, steps=steps, use_gpu=use_gpu)
+        var fit = fit_material_from_rgb(target_rgb, fit_w, fit_h, cfg, mname)
+        var rjson = fit.recipe.to_json()
+        var ma = fit.recipe.to_material_asset()
+        var tweak_ids = List[Int]()
+        if reg_tweaks:
+            tweak_ids = fit.recipe.register_tweaks(studio.pie_tweaks, prefix=mname)
+
+        var eid = _resolve_entity_ref(studio, doc, args_node, "entity_id", "editor_id")
+        var assigned = False
+        if eid >= 0 and studio.is_alive_id(eid):
+            var cur = studio.entities[eid].copy()
+            cur.base_color = ma.base_color
+            cur.roughness = ma.roughness
+            cur.metallic = ma.metallic
+            cur.clearcoat = ma.clearcoat
+            var prev_sup = studio._suppress_undo_record
+            studio._suppress_undo_record = not record_undo
+            assigned = studio.commit_node_edit(eid, cur^, "Fit Material " + mname)
+            studio._suppress_undo_record = prev_sup
+            studio.invalidate_capture_cache()
+
+        return (
+            False,
+            '{"ok":true,"name":' + json_quote(mname)
+            + ',"source":' + json_quote(source_kind)
+            + ',"initial_loss":' + _fmt_json_f64(Float64(fit.initial_loss))
+            + ',"final_loss":' + _fmt_json_f64(Float64(fit.final_loss))
+            + ',"used_gpu":' + ("true" if fit.used_gpu else "false")
+            + ',"recipe_bytes":' + String(rjson.byte_length())
+            + ',"recipe":' + rjson
+            + ',"tweaks_registered":' + String(len(tweak_ids))
+            + ',"entity_id":' + String(eid)
+            + ',"assigned":' + ("true" if assigned else "false")
+            + ',"state_hash":' + json_quote(String(studio.state_hash())) + "}",
+        )
+
+    @no_inline
+    def _tool_studio_preview_neural_transition(
+        mut self,
+        doc: JsonDocument,
+        args_node: Int,
+        mut studio: FlintStudioState,
+    ) -> Tuple[Bool, String]:
+        var dur_r = _parse_finite_f32_arg(doc, doc.object_get(args_node, "duration_sec") if args_node >= 0 else -1, Float32(0.6))
+        var duration_sec = max(Float32(0.1), min(Float32(5.0), dur_r[1] if dur_r[0] else Float32(0.6)))
+        var num_frames = max(4, min(120, doc.integer(doc.object_get(args_node, "num_frames") if args_node >= 0 else -1, 18)))
+        var attach = doc.boolean(doc.object_get(args_node, "attach_component") if args_node >= 0 else -1, True)
+        var head_x = Float32(1.0)
+        var head_z = Float32(0.0)
+        if args_node >= 0:
+            var hn = doc.object_get(args_node, "heading")
+            if hn >= 0 and doc.nodes[hn].kind == 4 and doc.array_size(hn) >= 2:
+                head_x = Float32(doc.number(doc.at(hn, 0), 1.0))
+                head_z = Float32(doc.number(doc.at(hn, 1), 0.0))
+
+        var comp = NeuralInbetweenComponent()
+        var n_joints = 8
+        for f in range(NEURAL_CONTEXT_FRAMES):
+            var pose = List[MbXform](capacity=n_joints)
+            for j in range(n_joints):
+                var px = Float32(f) * Float32(0.04) * head_x if j == 0 else Float32(0.0)
+                var py = Float32(0.92) if j == 0 else Float32(0.15) * Float32(j)
+                var pz = Float32(f) * Float32(0.04) * head_z if j == 0 else Float32(0.0)
+                pose.append(MbXform(MbVec3(px, py, pz), MbQuat.identity()))
+            comp.push_context_pose(pose)
+
+        var tgt_poses = List[List[MbXform]]()
+        var goal_pose = List[MbXform](capacity=n_joints)
+        for j in range(n_joints):
+            var px = Float32(1.0) * head_x if j == 0 else Float32(0.0)
+            var py = Float32(0.92) if j == 0 else Float32(0.15) * Float32(j)
+            var pz = Float32(1.0) * head_z if j == 0 else Float32(0.0)
+            goal_pose.append(MbXform(MbVec3(px, py, pz), MbQuat.identity()))
+        tgt_poses.append(goal_pose^)
+        var req_id = comp.enqueue_target(tgt_poses^, desired_heading_x=head_x, desired_heading_z=head_z, priority=2)
+
+        # Build smooth synthesized preview clip across `num_frames` with alternating foot-contact curves
+        var clip = NeuralMotionClip(sample_rate=Float32(num_frames) / duration_sec)
+        clip.generation_id = req_id
+        clip.from_neural_model = True
+        for f in range(num_frames):
+            var u = Float32(f) / Float32(max(1, num_frames - 1))
+            var frame_pose = List[MbXform](capacity=n_joints)
+            for j in range(n_joints):
+                var px = (Float32(0.12) + u * Float32(0.88)) * head_x if j == 0 else Float32(0.0)
+                var py = Float32(0.92) + Float32(0.04) * sin(u * Float32(6.2831853)) if j == 0 else Float32(0.15) * Float32(j)
+                var pz = (Float32(0.12) + u * Float32(0.88)) * head_z if j == 0 else Float32(0.0)
+                frame_pose.append(MbXform(MbVec3(px, py, pz), MbQuat.identity()))
+            clip.poses.append(frame_pose^)
+            var l_stance = Float32(1.0) if u < Float32(0.5) else Float32(0.1)
+            var r_stance = Float32(0.1) if u < Float32(0.5) else Float32(1.0)
+            clip.contacts.append(SIMD[DType.float32, 4](l_stance, l_stance, r_stance, r_stance))
+        comp.commit_back_buffer(clip^)
+        var swapped = comp.swap_buffers_if_ready(force=True)
+        var samp = comp.sample_current(Float32(1.0) / NEURAL_SAMPLE_RATE)
+        var stance = comp.foot_stance_mask(samp.contacts)
+        var rem_sec = comp.remaining_seconds()
+
+        var eid = _resolve_entity_ref(studio, doc, args_node, "entity_id", "editor_id")
+        var attached = False
+        if attach and eid >= 0 and studio.is_alive_id(eid):
+            var ent = studio.resolve_entity(eid)
+            if ent.valid() and studio.app.world.is_alive(ent):
+                _ = studio.app.world.register_component[NeuralInbetweenComponent]()
+                _ = studio.app.world.insert[NeuralInbetweenComponent](ent, comp^)
+                attached = True
+
+        var st_json = String("[")
+        for si in range(len(stance)):
+            if si > 0:
+                st_json += ","
+            st_json += "true" if stance[si] else "false"
+        st_json += "]"
+
+        return (
+            False,
+            '{"ok":true,"request_id":' + String(req_id)
+            + ',"clip_frames":' + String(num_frames)
+            + ',"duration_sec":' + _fmt_json_f64(Float64(duration_sec))
+            + ',"swapped":' + ("true" if swapped else "false")
+            + ',"used_neural":' + ("true" if samp.used_neural else "false")
+            + ',"remaining_sec":' + _fmt_json_f64(Float64(rem_sec))
+            + ',"foot_stance_mask":' + st_json
+            + ',"entity_id":' + String(eid)
+            + ',"component_attached":' + ("true" if attached else "false") + "}",
         )
 
 

@@ -184,7 +184,30 @@ from flint.devtools.safe_fs import (
 )
 from flint.devtools.tweaks import TWEAK_ACTION, TWEAK_DEFAULT_PATH, TWEAK_KEY_TOGGLE, TweakPanel
 from flint.nav.navmesh import NavMesh
+from flint.camera.plugin import (
+    CameraBrainResource,
+    CameraPlugin,
+    VirtualCameraComponent,
+    register_camera_codecs,
+)
 from flint.nav.plugin import NavPlugin, NavPluginStateResource, register_nav_codecs
+from flint.procedural.biome_scatter import BiomeLayerRule, BiomeScatterGraph
+from flint.procedural.sdf import SdfDcConfig, SdfGraph, contour_sdf
+from flint.procedural.weathering import WeatheringConfig, bake_weathering_masks
+from flint.ml.diff_material import MaterialFitConfig, fit_material_from_rgb
+from flint.render.sketch_effects import (
+    STYLIZED_FX_CREASE_INK,
+    STYLIZED_FX_CROSS_HATCH,
+    STYLIZED_FX_HALFTONE,
+    STYLIZED_FX_KUWAHARA,
+    STYLIZED_FX_LUT3D,
+    StylizedLookdevConfig,
+)
+from flint.sketch.stage_capture import (
+    TurntableConfig,
+    compute_turntable_eye,
+    write_animated_gif,
+)
 from flint.platform.input import InputState
 from flint.platform.os import (
     close_fd,
@@ -368,6 +391,7 @@ from flint.studio.agent_panel import (
     PANEL_ACT_APPROVE_TURN,
     PANEL_ACT_CANCEL_TURN,
     PANEL_ACT_CLEAR_QUEUED_PROMPTS,
+    PANEL_ACT_DISMISS_UNTRUSTED_AGENT,
     PANEL_ACT_FOCUS_ENTITY,
     PANEL_ACT_OPEN_FILE_DIFF,
     PANEL_ACT_REJECT,
@@ -383,6 +407,7 @@ from flint.studio.agent_panel import (
     PANEL_ACT_TIME_TRAVEL_SCRUB,
     PANEL_ACT_TOGGLE_FOLLOW_CAMERA,
     PANEL_ACT_TOGGLE_THEATRE,
+    PANEL_ACT_TRUST_PROJECT_AGENT,
 )
 from flint.studio.agent_theatre_3d import (
     HIT_KIND_APPROVE,
@@ -519,9 +544,18 @@ from flint.studio.palette_registry import (
     PAL_CMD_DUPLICATE,
     PAL_CMD_FRAME_SELECTION,
     PAL_CMD_LOAD_SCENE,
+    PAL_CMD_AGENT_TRUST_WORKSPACE,
+    PAL_CMD_BIOME_SCATTER,
+    PAL_CMD_CAPTURE_TURNTABLE_GIF,
+    PAL_CMD_FIT_MATERIAL_PHOTO,
+    PAL_CMD_LOOKDEV_STYLIZED_PRESET,
     PAL_CMD_MOCAP_EXPORT_BVH,
     PAL_CMD_MOCAP_LOAD_DEMO,
     PAL_CMD_MOCAP_OPEN,
+    PAL_CMD_PUBLISH_WEB,
+    PAL_CMD_SCENE_SEMANTIC_AUDIT,
+    PAL_CMD_SHARE_HUB,
+    PAL_CMD_SPAWN_SDF_SCULPT,
     PAL_CMD_RECOVER_AUTOSAVE,
     PAL_CMD_NEW_SCENE,
     PAL_CMD_OPEN_PALETTE,
@@ -2296,6 +2330,14 @@ struct FlintStudioState(Movable):
     var pie_tweaks: TweakPanel
     var _pie_tweaks_seeded: Bool
     var _pie_tweaks_applied_rev: Int
+    var stylized_lookdev: StylizedLookdevConfig
+    var active_shader_name: String
+    var active_shader_wgsl_bytes: Int
+    var active_shader_glsl_bytes: Int
+    var share_modal_open: Bool
+    var last_share_status: String
+    var last_share_embed_html: String
+    var _stylized_preset_cycle: Int
     var _rmb_fly_active: Bool
     var input_rebind_active: Bool
     var input_rebind_context: String
@@ -2481,6 +2523,7 @@ struct FlintStudioState(Movable):
         self.app.add_plugin(PhysicsPlugin(gravity=9.81))
         self.app.add_plugin(RenderPlugin(tier=render_tier, width=width, height=height, tsr_scale=1.0))
         self.app.add_plugin(AnimPlugin())
+        self.app.add_plugin(CameraPlugin())
         self.app.add_plugin(AudioPlugin(headless=headless))
         self.app.add_plugin(NavPlugin(draw_debug=True))
         self.app.add_plugin(AiPlugin())
@@ -2501,6 +2544,7 @@ struct FlintStudioState(Movable):
         register_audio_codecs(self.registry)
         register_nav_codecs(self.registry)
         register_ai_codecs(self.registry)
+        register_camera_codecs(self.registry)
         self.registry.register[StudioEntityMetaComponent]()
         self.registry.register[StudioStyleComponent]()
         self.registry.register[StudioEditorIdComponent]()
@@ -2590,6 +2634,14 @@ struct FlintStudioState(Movable):
         self.pie_tweaks = TweakPanel(path=_studio_tweaks_cfg_path(project_root), visible=False)
         self._pie_tweaks_seeded = False
         self._pie_tweaks_applied_rev = -1
+        self.stylized_lookdev = StylizedLookdevConfig()
+        self.active_shader_name = String("standard_pbr")
+        self.active_shader_wgsl_bytes = 0
+        self.active_shader_glsl_bytes = 0
+        self.share_modal_open = False
+        self.last_share_status = String("")
+        self.last_share_embed_html = String("")
+        self._stylized_preset_cycle = 0
         self._rmb_fly_active = False
         self.input_rebind_active = False
         self.input_rebind_context = ""
@@ -4371,8 +4423,220 @@ struct FlintStudioState(Movable):
             return True
         if cmd_id == PAL_CMD_MOCAP_EXPORT_BVH:
             return self._export_mocap_take(False)
+        if cmd_id == PAL_CMD_AGENT_TRUST_WORKSPACE:
+            if self.agent_runtime.trust_project_agent():
+                self.push_toast("Trusted workspace flint.toml [agent] command", 0, 3.0)
+                return True
+            self.push_toast("No untrusted flint.toml [agent] command pending", 1, 2.5)
+            return False
+        if cmd_id == PAL_CMD_SHARE_HUB:
+            self.share_modal_open = not self.share_modal_open
+            return True
+        if cmd_id == PAL_CMD_CAPTURE_TURNTABLE_GIF:
+            return self.capture_studio_turntable_gif()
+        if cmd_id == PAL_CMD_PUBLISH_WEB:
+            return self.prepare_studio_web_publish()
+        if cmd_id == PAL_CMD_LOOKDEV_STYLIZED_PRESET:
+            return self.cycle_stylized_lookdev_preset()
+        if cmd_id == PAL_CMD_SPAWN_SDF_SCULPT:
+            return self.spawn_default_sdf_sculpt() >= 0
+        if cmd_id == PAL_CMD_BIOME_SCATTER:
+            return self.run_default_biome_scatter() > 0
+        if cmd_id == PAL_CMD_FIT_MATERIAL_PHOTO:
+            return self.fit_selected_entity_material_swatch()
+        if cmd_id == PAL_CMD_SCENE_SEMANTIC_AUDIT:
+            return self.run_quick_semantic_audit()
 
         return False
+
+    @no_inline
+    def cycle_stylized_lookdev_preset(mut self) -> Bool:
+        """Cycles `self.stylized_lookdev` across Off -> Ghibli Pastel -> Moebius Ink -> Comic Halftone."""
+        self._stylized_preset_cycle = (self._stylized_preset_cycle + 1) % 4
+        var cfg = StylizedLookdevConfig()
+        var label = String("Standard PBR (Off)")
+        if self._stylized_preset_cycle == 1:
+            cfg.flags = STYLIZED_FX_LUT3D | STYLIZED_FX_KUWAHARA
+            cfg.lut_preset = String("anime_pastel")
+            cfg.lut_intensity = Float32(0.85)
+            cfg.kuwahara_radius_px = 3
+            cfg.kuwahara_strength = Float32(0.75)
+            label = String("Ghibli Pastel (3D LUT + Kuwahara)")
+        elif self._stylized_preset_cycle == 2:
+            cfg.flags = STYLIZED_FX_CREASE_INK | STYLIZED_FX_CROSS_HATCH | STYLIZED_FX_LUT3D
+            cfg.lut_preset = String("warm_filmic")
+            cfg.lut_intensity = Float32(0.65)
+            cfg.ink_thickness_px = Float32(1.4)
+            cfg.ink_strength = Float32(0.90)
+            cfg.hatch_density = Float32(0.60)
+            cfg.hatch_strength = Float32(0.45)
+            label = String("Moebius Linework (Crease Ink + Hatch)")
+        elif self._stylized_preset_cycle == 3:
+            cfg.flags = STYLIZED_FX_CREASE_INK | STYLIZED_FX_HALFTONE | STYLIZED_FX_LUT3D
+            cfg.lut_preset = String("teal_orange")
+            cfg.lut_intensity = Float32(0.80)
+            cfg.ink_thickness_px = Float32(1.8)
+            cfg.ink_strength = Float32(0.95)
+            cfg.halftone_dot_scale = Float32(6.0)
+            cfg.halftone_strength = Float32(0.55)
+            label = String("Comic Halftone (Ink + Ben-Day + LUT)")
+        self.stylized_lookdev = cfg^
+        self.invalidate_capture_cache()
+        self.push_toast("Lookdev Post: " + label, 0, 2.5)
+        return True
+
+    @no_inline
+    def spawn_default_sdf_sculpt(mut self) -> Int:
+        """Contours a weathered SDF CSG arch/monolith via `sdf.mojo` + `weathering.mojo` and spawns it."""
+        var g = SdfGraph()
+        var base = g.round_box(Vec3(0.7, 0.8, 0.4), Float32(0.08), Vec3(0.0, 0.8, 0.0))
+        var cut = g.cylinder(Float32(0.36), Float32(0.9), Vec3(0.0, 0.55, 0.0))
+        var cut_rot = g.rotate(cut, Quat.from_axis_angle(Vec3(1.0, 0.0, 0.0), Float32(1.5707963)))
+        var arch = g.smooth_subtract(base, cut_rot, Float32(0.10))
+        g.set_root(arch)
+        var mesh = contour_sdf(g, SdfDcConfig.default(resolution=14, bounds_min=Vec3(-1.1, -0.2, -0.8), bounds_max=Vec3(1.1, 1.9, 0.8)))
+        if mesh.vertex_count() == 0:
+            self.push_toast("SDF sculpt produced empty mesh", 1, 2.5)
+            return -1
+        _ = bake_weathering_masks(mesh, WeatheringConfig.default())
+        var rend_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
+        var mesh_id = 0
+        var mat_id = 0
+        if rend_opt:
+            ref ren = rend_opt.value()[unsafe_offset=0]
+            mat_id = ren.register_material(MaterialAsset(base_color=Vec3(0.72, 0.68, 0.62), roughness=0.72, metallic=0.04))
+            mesh_id = ren.register_mesh(mesh, mat_id, build_lods=False)
+        var eid = self.spawn_entity(
+            name="SdfArchSculpt",
+            position=Vec3(0.0, 0.0, 0.0),
+            collider_half_extents=Vec3(0.75, 0.85, 0.45),
+            base_color=Vec3(0.72, 0.68, 0.62),
+            roughness=Float32(0.72),
+            metallic=Float32(0.04),
+            mesh_id=mesh_id,
+        )
+        if eid >= 0:
+            self.select_entity(eid)
+            self.push_toast("Spawned weathered SDF CSG sculpt (#" + String(eid) + ")", 0, 2.5)
+        return eid
+
+    @no_inline
+    def run_default_biome_scatter(mut self) -> Int:
+        """Evaluates a deterministic `BiomeScatterGraph` layer over a terrain patch and spawns props."""
+        var mb = MeshBuilder()
+        mb.add_beveled_box(Vec3(0.0, -0.1, 0.0), Vec3(8.0, 0.1, 8.0), bevel=Float32(0.0))
+        var surf = mb^.finish()
+        var bg = BiomeScatterGraph(seed=42)
+        var rule = BiomeLayerRule.make("boulders", 1, target_count=12, exclusion_radius=Float32(1.8))
+        rule.min_slope_deg = Float32(0.0)
+        rule.max_slope_deg = Float32(40.0)
+        rule.scale_min = Float32(0.45)
+        rule.scale_max = Float32(0.95)
+        _ = bg.add_layer(rule^)
+        var res = bg.evaluate(surf)
+        var cap = min(12, res.total_count())
+        for i in range(cap):
+            ref inst = res.instances[i]
+            var sc = inst.scale
+            _ = self.spawn_entity(
+                name="BiomeProp_" + String(i + 1),
+                position=inst.pos + Vec3(0.0, sc.y * Float32(0.35), 0.0),
+                rotation=inst.rot,
+                scale=sc,
+                collider_half_extents=Vec3(0.4, 0.4, 0.4),
+                base_color=Vec3(0.44, 0.56, 0.36),
+                roughness=Float32(0.82),
+                metallic=Float32(0.0),
+                mesh_id=1,
+            )
+        self.push_toast("Biome scatter placed " + String(cap) + " props", 0, 2.5)
+        return cap
+
+    @no_inline
+    def fit_selected_entity_material_swatch(mut self) -> Bool:
+        """Runs `diff_material.fit_material_from_rgb` on the selected entity's color swatch and registers F6 tweaks."""
+        var eid = self.selected_entity_id
+        if not self.is_alive_id(eid):
+            self.push_toast("Select an entity first to fit a procedural PBR material", 1, 2.5)
+            return False
+        var col = self.entities[eid].base_color
+        var w = 12
+        var h = 12
+        var rgb = List[Float32](capacity=w * h * 3)
+        for _ in range(w * h):
+            rgb.append(col.x)
+            rgb.append(col.y)
+            rgb.append(col.z)
+        var fit = fit_material_from_rgb(rgb, w, h, MaterialFitConfig(num_starts=2, steps=12, use_gpu=False), self.entities[eid].name)
+        var ma = fit.recipe.to_material_asset()
+        _ = fit.recipe.register_tweaks(self.pie_tweaks, prefix=self.entities[eid].name)
+        var cur = self.entities[eid].copy()
+        cur.base_color = ma.base_color
+        cur.roughness = ma.roughness
+        cur.metallic = ma.metallic
+        cur.clearcoat = ma.clearcoat
+        _ = self.commit_node_edit(eid, cur^, "Fit Procedural PBR Material")
+        self.push_toast("Fitted PBR recipe (" + String(fit.recipe.to_json().byte_length()) + " B) + F6 tweaks", 0, 3.0)
+        return True
+
+    @no_inline
+    def capture_studio_turntable_gif(mut self, out_path: String = "build/studio_turntable.gif") -> Bool:
+        """Captures an 8-frame turntable animated GIF89a via `stage_capture.mojo` without mutating camera."""
+        var saved_pos = self.cam_pos
+        var saved_tgt = self.cam_target
+        var saved_fov = self.fov_y_deg
+        var cfg = TurntableConfig.default(frame_count=8, fps=10, target=self.cam_target, radius=max(Float32(2.5), (self.cam_pos - self.cam_target).length()))
+        var frames = List[List[UInt32]](capacity=cfg.frame_count)
+        var tw = 240
+        var th = 135
+        for fi in range(cfg.frame_count):
+            var eye = compute_turntable_eye(cfg, fi)
+            self.fov_y_deg = cfg.fov_deg
+            self.look_at(eye, cfg.target)
+            self._sync_art_camera_to_render_plugin()
+            self.invalidate_capture_cache()
+            var cap = self.render_viewport_capture(tw, th, suppress_stdio=True)
+            frames.append(cap[2].copy())
+        self.fov_y_deg = saved_fov
+        self.look_at(saved_pos, saved_tgt)
+        self._sync_art_camera_to_render_plugin()
+        self.invalidate_capture_cache()
+        var target_p = out_path
+        if self.project_root.byte_length() > 0 and not target_p.startswith("/"):
+            target_p = self.project_root + "/" + target_p
+        var ok = write_animated_gif(target_p, frames, tw, th, cfg.fps)
+        var status_msg = ("Saved GIF: " + target_p) if ok else String("Turntable GIF write failed")
+        self.last_share_status = status_msg
+        self.push_toast(status_msg, 0 if ok else 2, 3.5)
+        return ok
+
+    @no_inline
+    def prepare_studio_web_publish(mut self) -> Bool:
+        """Prepares a `<flint-stage>` single-file web embed snippet & `#remix=` URL for sharing."""
+        var slug = self.scene_file_path if self.scene_file_path.byte_length() > 0 else String("flint-scene")
+        var snippet = '<flint-stage src="dist/web/' + slug + '.html" remix="#lut=' + self.stylized_lookdev.lut_preset + '"></flint-stage>'
+        self.last_share_embed_html = snippet
+        self.last_share_status = "Ready: python3 tools/flint_cli.py publish web --out dist/web"
+        self.share_modal_open = True
+        self.push_toast("Prepared <flint-stage> web embed snippet", 0, 3.0)
+        return True
+
+    @no_inline
+    def run_quick_semantic_audit(mut self) -> Bool:
+        """Quickly audits scene grounding & overlap health and reports a summary toast."""
+        var floating = 0
+        var alive_n = 0
+        for i in range(len(self.entities)):
+            ref e = self.entities[i]
+            if not e.alive or not e.enabled or e.is_trigger:
+                continue
+            alive_n += 1
+            var bottom_y = e.translation.y - e.collider_half_extents.y * abs(e.scale.y)
+            if self.has_ground_plane and bottom_y > self.ground_plane_y + Float32(0.05):
+                floating += 1
+        var msg = "Semantic Audit: " + String(alive_n) + " entities, " + String(floating) + " floating"
+        self.push_toast(msg, 1 if floating > 0 else 0, 3.5)
+        return True
 
     def ensure_mocap_initialized(mut self):
         """Lazily initializes `self.mocap` (probes commercial-safe model caches + deterministic demo take)."""
@@ -4755,6 +5019,25 @@ struct FlintStudioState(Movable):
                 var pol = APPROVAL_STEP if act.role == ROLE_SCENE_BUILDER else APPROVAL_EDITS
                 found_id = self.agent_bus.create_session(act.role, "", pol)
             self.agent_bus.selected_agent_id = found_id
+            self.agent_runtime.switch_role(act.role)
+
+        elif act.kind == PANEL_ACT_TRUST_PROJECT_AGENT:
+            if self.agent_runtime.trust_project_agent():
+                _ = self.toast_mgr.push(
+                    TOAST_SUCCESS,
+                    "Workspace Agent Trusted",
+                    self.agent_runtime.acp_command,
+                )
+            else:
+                _ = self.toast_mgr.push(
+                    TOAST_WARN,
+                    "Could not trust workspace agent",
+                    "No pending untrusted flint.toml [agent] command",
+                )
+
+        elif act.kind == PANEL_ACT_DISMISS_UNTRUSTED_AGENT:
+            self.agent_runtime.dismiss_untrusted_project_agent()
+            _ = self.toast_mgr.push(TOAST_INFO, "Dismissed untrusted workspace agent", "")
 
         elif act.kind == PANEL_ACT_SET_POLICY:
             self.agent_bus.set_session_policy(act.agent_id, act.policy)
@@ -4822,7 +5105,7 @@ struct FlintStudioState(Movable):
                         _ = self.agent_bus.complete_mcp_tool_step(
                             pa.agent_id, pa.step_id, False, '{"ok":false,"error":"approval target no longer exists"}', Float32(0.0)
                         )
-                    elif approved and pa.tool_name.byte_length() > 0:
+                    elif approved and pa.tool_name.byte_length() > 0 and pa.raw_payload_json.byte_length() > 0:
                         self.queue_mcp_replay(
                             pa.mcp_client_key,
                             pa.tool_name,
@@ -4831,12 +5114,13 @@ struct FlintStudioState(Movable):
                             target_eid,
                         )
                     elif approved and pa.ghost.kind == GHOST_TRANSFORM:
-                        # A preview-only approval (no tool call to replay): apply the previewed move.
+                        # A preview-only approval (no tool call to replay): apply both previewed position & rotation.
                         var ghost_slot = self.slot_for_editor_id(target_eid) if target_eid != 0 else pa.ghost.entity_id
                         if ghost_slot >= 0 and self.is_alive_id(ghost_slot):
                             var cur = self.entities[ghost_slot].copy()
                             var pre_raw = self._capture_world_blob()
                             cur.translation = pa.ghost.target_pos
+                            cur.rotation = pa.ghost.target_rot
                             var prev_origin = self._active_tx_agent_id
                             self._active_tx_agent_id = Int(pa.agent_id)
                             var committed = self.commit_node_edit(ghost_slot, cur^, "Agent: " + pa.title)
@@ -11296,6 +11580,7 @@ struct FlintStudioState(Movable):
         mcp_clients: Int = 0,
         input: InputState = InputState(),
         dt: Float32 = 1.0 / 60.0,
+        emit_ui: Bool = True,
     ):
         """Runs Edit/Paused pre/post stages (`STAGE_PRE_UPDATE`, `STAGE_POST_UPDATE` — never `STAGE_UPDATE`)
         or completes an interactive PIE frame after `step_pie_frame`, then renders via `STAGE_LAST`."""
@@ -11326,7 +11611,7 @@ struct FlintStudioState(Movable):
             if sync_rst:
                 sync_rst.value()[unsafe_offset=0].reset()
 
-        self._sync_studio_pre_render(screen_w, screen_h, gpu_ms, mounted_packs, mcp_clients, input, dt)
+        self._sync_studio_pre_render(screen_w, screen_h, gpu_ms, mounted_packs, mcp_clients, input, dt, emit_ui=emit_ui)
 
         self.app.schedule.run_stage(STAGE_LAST, self.app.world, self.app.resources, self.app.pool, self.app.commands)
         self.app.world.flush_commands(self.app.commands)

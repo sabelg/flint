@@ -125,6 +125,8 @@ comptime PANEL_ACT_STEER: UInt8 = 16  # stop the running turn and send this inst
 comptime PANEL_ACT_QUEUE_PROMPT: UInt8 = 17  # send this once the running turn ends
 comptime PANEL_ACT_REMOVE_QUEUED_PROMPT: UInt8 = 18  # remove queued follow-up at `step_index`
 comptime PANEL_ACT_CLEAR_QUEUED_PROMPTS: UInt8 = 19  # clear all queued follow-ups
+comptime PANEL_ACT_TRUST_PROJECT_AGENT: UInt8 = 20  # approve pending untrusted flint.toml [agent] command
+comptime PANEL_ACT_DISMISS_UNTRUSTED_AGENT: UInt8 = 21  # dismiss pending untrusted flint.toml [agent] warning
 
 comptime _KEY_ENTER: Int = 257
 comptime _KEY_BACKSPACE: Int = 259
@@ -337,6 +339,15 @@ struct AgentMissionControlPanel(Copyable, Movable):
     var _last_seen_step_count: Int
     var _scrubber_dragging: Bool
     var _caret_blink_sec: Float32
+    var trust_banner_visible: Bool
+    var trust_btn_x: Float32
+    var trust_btn_y: Float32
+    var trust_btn_w: Float32
+    var trust_btn_h: Float32
+    var dismiss_btn_x: Float32
+    var dismiss_btn_y: Float32
+    var dismiss_btn_w: Float32
+    var dismiss_btn_h: Float32
 
     def __init__(out self):
         self.prompt_text = String()
@@ -352,6 +363,15 @@ struct AgentMissionControlPanel(Copyable, Movable):
         self._last_seen_step_count = 0
         self._scrubber_dragging = False
         self._caret_blink_sec = Float32(0.0)
+        self.trust_banner_visible = False
+        self.trust_btn_x = Float32(0.0)
+        self.trust_btn_y = Float32(0.0)
+        self.trust_btn_w = Float32(0.0)
+        self.trust_btn_h = Float32(0.0)
+        self.dismiss_btn_x = Float32(0.0)
+        self.dismiss_btn_y = Float32(0.0)
+        self.dismiss_btn_w = Float32(0.0)
+        self.dismiss_btn_h = Float32(0.0)
 
     def wants_keyboard(self) -> Bool:
         return self.prompt_focused
@@ -392,6 +412,8 @@ struct AgentMissionControlPanel(Copyable, Movable):
         mono_font_slot: Int = -1,
         mono_font: SdfFont = SdfFont(),
         queued_prompts: List[String] = List[String](),
+        untrusted_command: String = String(""),
+        untrusted_label: String = String(""),
     ) -> List[AgentPanelAction]:
         """Renders the complete Agent Mission Control UI inside `(panel_x, panel_y, panel_w, panel_h)`
         and returns any triggered `AgentPanelAction`s for `studio_app.mojo` to execute."""
@@ -827,6 +849,101 @@ struct AgentMissionControlPanel(Copyable, Movable):
                         actions.append(rm_act^)
 
                 y += q_card_h + Float32(6.0)
+
+        # --------------------------------------------------------------------
+        # SECTION 3c: Untrusted Workspace Agent Approval Banner (`trust_project_agent()`)
+        # --------------------------------------------------------------------
+        self.trust_banner_visible = False
+        if untrusted_command.byte_length() > 0:
+            self.trust_banner_visible = True
+            var tb_h = Float32(62.0)
+            dl.add_card_surface(
+                inner_x, y, inner_w, tb_h,
+                rgba8_with_alpha(theme.status_warn, 28),
+                rgba8_with_alpha(theme.status_warn, 195),
+                theme.radius_sm, Float32(1.2), top_bevel=True, drop_shadow=False,
+            )
+            dl.add_accent_bar(
+                inner_x + Float32(3.0), y + Float32(5.0),
+                Float32(3.0), tb_h - Float32(10.0), theme.status_warn, pill=True,
+            )
+            draw_studio_icon(
+                dl, ICON_WARN,
+                inner_x + Float32(11.0), y + Float32(6.0), Float32(12.0),
+                theme.status_warn, Float32(1.5),
+            )
+            var hdr_lbl = (
+                "Untrusted flint.toml agent (" + untrusted_label + ")"
+                if untrusted_label.byte_length() > 0
+                else String("Untrusted flint.toml [agent] command")
+            )
+            var max_th = max(12, Int((inner_w - Float32(32.0)) / Float32(6.2)))
+            _draw_text_safe(
+                dl, b_slot, bold_font if use_bold else font,
+                _truncate_text(hdr_lbl, max_th),
+                inner_x + Float32(26.0), y + Float32(5.0), Float32(10.8),
+                theme.status_warn,
+            )
+            var max_tc = max(12, Int((inner_w - Float32(22.0)) / Float32(5.9)))
+            _draw_text_safe(
+                dl, m_slot, mono_font if use_mono else font,
+                _truncate_text(untrusted_command, max_tc),
+                inner_x + Float32(12.0), y + Float32(20.0), Float32(10.0),
+                theme.text_primary,
+            )
+            var btn_y = y + Float32(36.0)
+            var btn_h = Float32(20.0)
+            var dis_w = Float32(60.0)
+            var tr_w = max(Float32(96.0), inner_w - dis_w - Float32(20.0))
+            var tr_x = inner_x + Float32(10.0)
+            var dis_x = tr_x + tr_w + Float32(6.0)
+            self.trust_btn_x = tr_x
+            self.trust_btn_y = btn_y
+            self.trust_btn_w = tr_w
+            self.trust_btn_h = btn_h
+            self.dismiss_btn_x = dis_x
+            self.dismiss_btn_y = btn_y
+            self.dismiss_btn_w = dis_w
+            self.dismiss_btn_h = btn_h
+            var tr_hov = _hit_rect(mx, my, tr_x, btn_y, tr_w, btn_h)
+            var dis_hov = _hit_rect(mx, my, dis_x, btn_y, dis_w, btn_h)
+            dl.add_card_surface(
+                tr_x, btn_y, tr_w, btn_h,
+                rgba8_with_alpha(theme.status_warn, 245 if tr_hov else 215),
+                theme.status_warn,
+                theme.radius_xs, Float32(1.0), top_bevel=True, drop_shadow=False,
+            )
+            var tr_txt = String("Trust Workspace Agent")
+            var tr_tw = _measure_safe(bold_font if use_bold else font, tr_txt, Float32(10.5))
+            _draw_text_mid(
+                dl, b_slot, bold_font if use_bold else font,
+                tr_txt, tr_x + max(Float32(6.0), (tr_w - tr_tw) * Float32(0.5)),
+                btn_y, btn_h, Float32(10.5), theme.text_on_accent,
+            )
+            dl.add_card_surface(
+                dis_x, btn_y, dis_w, btn_h,
+                theme.l3_hover if dis_hov else theme.l3_raised,
+                theme.border_strong if dis_hov else theme.border_control,
+                theme.radius_xs, Float32(1.0), top_bevel=True, drop_shadow=False,
+            )
+            var dis_txt = String("Dismiss")
+            var dis_tw = _measure_safe(font, dis_txt, Float32(10.5))
+            _draw_text_mid(
+                dl, font_slot, font,
+                dis_txt, dis_x + max(Float32(4.0), (dis_w - dis_tw) * Float32(0.5)),
+                btn_y, btn_h, Float32(10.5),
+                theme.text_primary if dis_hov else theme.text_secondary,
+            )
+            if click and tr_hov:
+                var ta = AgentPanelAction(PANEL_ACT_TRUST_PROJECT_AGENT)
+                ta.agent_id = active_agent_id
+                ta.text = untrusted_command
+                actions.append(ta^)
+            elif click and dis_hov:
+                var da = AgentPanelAction(PANEL_ACT_DISMISS_UNTRUSTED_AGENT)
+                da.agent_id = active_agent_id
+                actions.append(da^)
+            y += tb_h + Float32(6.0)
 
         # --------------------------------------------------------------------
         # SECTION 4: Live Status Bar (`PRIM_ARC` spinner + unified [Follow] & [Theatre])

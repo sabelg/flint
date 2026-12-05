@@ -81,6 +81,7 @@ comptime HDR_ACT_WIN_MAXIMIZE: Int = 9
 comptime HDR_ACT_WIN_CLOSE: Int = 10
 comptime HDR_ACT_WIN_DRAG_MOVE: Int = 11
 comptime HDR_ACT_WORKSPACE_PICKER: Int = 12
+comptime HDR_ACT_SHARE: Int = 13
 
 # Viewport HUD Actions
 comptime VHUD_ACT_NONE: Int = 0
@@ -595,6 +596,21 @@ struct StudioHeaderBar(Copyable, Movable):
             _draw_hud_text_cy(dl, font_slot, font, "Build", bld_r.x + Float32(18.0), cy, Float32(11.5), theme.text_primary)
             if bld_hov and mouse_pressed:
                 action = HeaderBarAction(HDR_ACT_BUILD, 0)
+            rx -= Float32(6.0)
+
+            # 1b. [Share] quick action pill (Turntable GIF & <flint-stage> Web Publish Hub)
+            var shr_txt_w = _measure_text_hud(font, "Share", Float32(11.5))
+            var shr_w = max(Float32(54.0), shr_txt_w + Float32(20.0))
+            rx -= shr_w
+            var shr_r = RectF(rx, cy - Float32(12.0), shr_w, Float32(24.0))
+            var shr_hov = shr_r.contains(mouse_x, mouse_y)
+            var shr_ht = anim.drive_widget(_hud_hash(UInt64(0x48445206), "share"), shr_hov, shr_hov and mouse_down, False)
+            var shr_bg = lerp_rgba8(rgba8_with_alpha(theme.accent_primary, 36), rgba8_with_alpha(theme.accent_primary, 72), shr_ht[0])
+            var shr_bdr = rgba8_with_alpha(theme.accent_primary, 185 if shr_hov else 120)
+            dl.add_rect_styled(shr_r.x, shr_r.y, shr_r.w, shr_r.h, shr_bg, shr_bdr, theme.radius_sm, Float32(1.0), Float32(1.0), UI_FLAG_BORDER | UI_FLAG_TOP_BEVEL)
+            _draw_hud_text_cy(dl, font_slot, font, "Share", shr_r.center_x() - shr_txt_w * Float32(0.5), cy, Float32(11.5), theme.text_primary)
+            if shr_hov and mouse_pressed:
+                action = HeaderBarAction(HDR_ACT_SHARE, 0)
             rx -= Float32(6.0)
 
             # 2. Save button chip (secondary; dimmed when PIE active)

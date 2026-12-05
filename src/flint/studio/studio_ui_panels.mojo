@@ -125,7 +125,11 @@ from flint.studio.palette import (
 from flint.studio.palette_registry import (
     PAL_CMD_AGENT_TOGGLE_PANEL,
     PAL_CMD_BAKE_NAVMESH,
+    PAL_CMD_BIOME_SCATTER,
     PAL_CMD_BUILD_HOT_RELOAD,
+    PAL_CMD_CAPTURE_TURNTABLE_GIF,
+    PAL_CMD_FIT_MATERIAL_PHOTO,
+    PAL_CMD_LOOKDEV_STYLIZED_PRESET,
     PAL_CMD_NEW_SCENE,
     PAL_CMD_OPEN_PALETTE,
     PAL_CMD_OPEN_QUICK_SPAWN,
@@ -135,10 +139,13 @@ from flint.studio.palette_registry import (
     PAL_CMD_PIE_STEP,
     PAL_CMD_PIE_STOP,
     PAL_CMD_PIE_TWEAKS,
+    PAL_CMD_PUBLISH_WEB,
     PAL_CMD_SAVE_SCENE,
+    PAL_CMD_SHARE_HUB,
     PAL_CMD_SNAP_VIEW_FRONT,
     PAL_CMD_SNAP_VIEW_RIGHT,
     PAL_CMD_SNAP_VIEW_TOP,
+    PAL_CMD_SPAWN_SDF_SCULPT,
     PAL_CMD_THEME_CYCLE,
     PAL_CMD_TOGGLE_COLLIDER_OVERLAY,
     PAL_CMD_TOGGLE_GIZMO_SPACE,
@@ -228,6 +235,7 @@ from flint.studio.viewport_hud import (
     HDR_ACT_MENU,
     HDR_ACT_NONE,
     HDR_ACT_SAVE,
+    HDR_ACT_SHARE,
     HDR_ACT_THEME_CYCLE,
     HDR_ACT_WIN_CLOSE,
     HDR_ACT_WIN_DRAG_MOVE,
@@ -827,7 +835,36 @@ def _emit_status_bar(mut studio: FlintStudioState, sw: Float32, sh: Float32):
 
 
 def _emit_studio_modals(mut studio: FlintStudioState):
-    """File (Open / Save As), Console, Keyboard shortcuts and first-run Welcome dialogs."""
+    """File (Open / Save As), Share & Procedural Hub, Console, Keyboard shortcuts and first-run Welcome dialogs."""
+    if studio.share_modal_open and not studio.confirm_modal_open:
+        if studio.ui_ctx.begin_modal("share_hub_modal", "Share & Supertools Hub", Float32(520.0), Float32(310.0), studio.share_modal_open):
+            studio.ui_ctx.label("Export playable <flint-stage> embeds, GIF turntables & procedural worlds:", studio.studio_theme.text_secondary)
+            studio.ui_ctx.begin_box("share_hub_row1", FlexStyle.row(gap=8.0, pad=2.0))
+            if studio.ui_ctx.button("share_gif_btn", "Capture Turntable GIF", 156.0, 26.0):
+                _ = studio.execute_palette_command(PAL_CMD_CAPTURE_TURNTABLE_GIF)
+            if studio.ui_ctx.button("share_web_btn", "Publish <flint-stage>", 156.0, 26.0):
+                _ = studio.execute_palette_command(PAL_CMD_PUBLISH_WEB)
+            if studio.ui_ctx.button("share_lut_btn", "Cycle Lookdev LUT", 156.0, 26.0):
+                _ = studio.execute_palette_command(PAL_CMD_LOOKDEV_STYLIZED_PRESET)
+            studio.ui_ctx.end_box()
+            studio.ui_ctx.begin_box("share_hub_row2", FlexStyle.row(gap=8.0, pad=2.0))
+            if studio.ui_ctx.button("share_sdf_btn", "Spawn SDF Sculpt", 156.0, 26.0):
+                _ = studio.execute_palette_command(PAL_CMD_SPAWN_SDF_SCULPT)
+            if studio.ui_ctx.button("share_biome_btn", "Run Biome Scatter", 156.0, 26.0):
+                _ = studio.execute_palette_command(PAL_CMD_BIOME_SCATTER)
+            if studio.ui_ctx.button("share_pbr_btn", "Fit Photo -> PBR", 156.0, 26.0):
+                _ = studio.execute_palette_command(PAL_CMD_FIT_MATERIAL_PHOTO)
+            studio.ui_ctx.end_box()
+            var lut_info = "Stylized Post LUT: " + studio.stylized_lookdev.lut_preset + " (flags=" + String(Int(studio.stylized_lookdev.flags)) + ")"
+            studio.ui_ctx.label(lut_info, studio.studio_theme.accent_primary)
+            if studio.last_share_status.byte_length() > 0:
+                studio.ui_ctx.label(studio.last_share_status, studio.studio_theme.text_primary)
+            if studio.last_share_embed_html.byte_length() > 0:
+                studio.ui_ctx.label(studio.last_share_embed_html, studio.studio_theme.text_muted)
+            if studio.ui_ctx.button("share_close_btn", "Close", 96.0, 24.0):
+                studio.share_modal_open = False
+            studio.ui_ctx.end_modal()
+
     if studio.file_modal_open and not studio.confirm_modal_open:
         var title = String("Save Scene As") if studio.file_modal_save_as else String("Open Scene")
         if studio.ui_ctx.begin_modal("file_modal", title, Float32(520.0), Float32(330.0), studio.file_modal_open):
@@ -1060,6 +1097,8 @@ def emit_studio_ui_draw_list(
         studio.set_studio_theme((studio.studio_theme_idx + 1) % 4)
     elif hdr_act.kind == HDR_ACT_SAVE:
         _ = studio.execute_palette_command(PAL_CMD_SAVE_SCENE)
+    elif hdr_act.kind == HDR_ACT_SHARE:
+        _ = studio.execute_palette_command(PAL_CMD_SHARE_HUB)
     elif hdr_act.kind == HDR_ACT_BUILD:
         _ = studio.execute_palette_command(PAL_CMD_BUILD_HOT_RELOAD)
     elif hdr_act.kind == HDR_ACT_MENU:
@@ -1706,6 +1745,10 @@ def emit_studio_ui_draw_list(
                     if studio.ui_ctx.slider_float_v2("mat_sss", "Subsurface", cur.subsurface, Float32(0.0), Float32(1.0), w=sub_w):
                         changed = True
                     studio.ui_ctx.tree_pop()
+                if studio.ui_ctx.button("mat_fit_photo_pbr", "Fit Photo -> PBR (DiffMat)", cw, 22.0):
+                    _ = studio.execute_palette_command(PAL_CMD_FIT_MATERIAL_PHOTO)
+                if studio.ui_ctx.button("mat_cycle_lookdev", "Lookdev Post: " + studio.stylized_lookdev.lut_preset, cw, 22.0):
+                    _ = studio.execute_palette_command(PAL_CMD_LOOKDEV_STYLIZED_PRESET)
                 _end_insp_card_body(studio.ui_ctx, mat_card[0], mat_card[1], Float32(6.0))
             else:
                 studio.ui_ctx.box_stack[len(studio.ui_ctx.box_stack) - 1].cursor_y += Float32(4.0)
@@ -2722,6 +2765,8 @@ def emit_studio_ui_draw_list(
             mono_font_slot=studio.ui_ctx.font_mono_slot,
             mono_font=studio.ui_ctx.font_mono,
             queued_prompts=studio.agent_runtime.followup_texts,
+            untrusted_command=studio.agent_runtime.pending_untrusted_command,
+            untrusted_label=studio.agent_runtime.pending_untrusted_label,
         )
         if studio.agent_panel.hovered_entity_id >= 0 and studio.is_alive_id(studio.agent_panel.hovered_entity_id):
             var hid = studio.agent_panel.hovered_entity_id

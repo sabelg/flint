@@ -166,11 +166,22 @@ comptime PAL_CMD_AGENT_REJECT_STEP: Int = 509
 comptime PAL_CMD_AGENT_PAUSE_RESUME: Int = 510
 comptime PAL_CMD_AGENT_REVERT_LAST_STEP: Int = 511
 comptime PAL_CMD_AGENT_EXIT_TIME_TRAVEL: Int = 512
+comptime PAL_CMD_AGENT_TRUST_WORKSPACE: Int = 513
 
 # RGBMocap Studio (530..539)
 comptime PAL_CMD_MOCAP_OPEN: Int = 530
 comptime PAL_CMD_MOCAP_LOAD_DEMO: Int = 531
 comptime PAL_CMD_MOCAP_EXPORT_BVH: Int = 532
+
+# Bet B/C/D Share, Lookdev, Procedural SDF/Biome & AI Supertools (540..569)
+comptime PAL_CMD_SHARE_HUB: Int = 540
+comptime PAL_CMD_CAPTURE_TURNTABLE_GIF: Int = 541
+comptime PAL_CMD_PUBLISH_WEB: Int = 542
+comptime PAL_CMD_LOOKDEV_STYLIZED_PRESET: Int = 543
+comptime PAL_CMD_SPAWN_SDF_SCULPT: Int = 544
+comptime PAL_CMD_BIOME_SCATTER: Int = 545
+comptime PAL_CMD_FIT_MATERIAL_PHOTO: Int = 546
+comptime PAL_CMD_SCENE_SEMANTIC_AUDIT: Int = 547
 
 # Chord-only utility actions
 comptime PAL_CMD_OPEN_PALETTE: Int = 600
@@ -357,6 +368,17 @@ def populate_studio_palette(
     pal.add_item(PaletteItem(PALETTE_ITEM_AGENT, PAL_CMD_AGENT_PAUSE_RESUME, "Agent: Pause / Resume Run", "Agent Studio", "", ICON_PAUSE, "agent:pause", False, True, "AI Agent Pause Resume Execution"))
     pal.add_item(PaletteItem(PALETTE_ITEM_AGENT, PAL_CMD_AGENT_REVERT_LAST_STEP, "Agent: Revert Last Step", "Agent Studio", "", ICON_REVERT, "agent:revert", True, True, "AI Agent Undo Revert Last Step Checkpoint"))
     pal.add_item(PaletteItem(PALETTE_ITEM_AGENT, PAL_CMD_AGENT_EXIT_TIME_TRAVEL, "Agent: Return to Live Tip", "Agent Studio", "", ICON_CLOCK, "agent:live", False, True, "AI Agent Exit Time Travel Scrubber Live"))
+    pal.add_item(PaletteItem(PALETTE_ITEM_AGENT, PAL_CMD_AGENT_TRUST_WORKSPACE, "Agent: Trust Workspace flint.toml Agent", "Agent Studio", "", ICON_CHECK, "agent:trust_workspace", False, True, "AI Agent Trust Workspace flint.toml Custom Command Security"))
+
+    # ---- Share, Lookdev & Procedural Supertools (Bet B/C/D) ----
+    pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_SHARE_HUB, "Share: Open Web & Turntable GIF Hub", "Share", "", ICON_WORLD, "cmd:share_hub", False, True, "Share Hub Publish Web flint-stage Turntable GIF Export"))
+    pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_CAPTURE_TURNTABLE_GIF, "Share: Capture Turntable GIF", "Share", "", ICON_CAMERA, "cmd:turntable_gif", False, True, "Share Capture Animated Turntable GIF89a Showcase"))
+    pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_PUBLISH_WEB, "Share: Publish <flint-stage> Web Build", "Share", "", ICON_WORLD, "cmd:publish_web", False, True, "Share Publish Single File WebGL2 WASM flint-stage Remix"))
+    pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_LOOKDEV_STYLIZED_PRESET, "Lookdev: Cycle Stylized Post / 3D LUT Preset", "Lookdev", "", ICON_MATERIAL, "cmd:stylized_post", False, True, "Lookdev Stylized Post Process LUT Ghibli Moebius Comic Kuwahara Crease Ink"))
+    pal.add_item(PaletteItem(PALETTE_ITEM_SPAWN, PAL_CMD_SPAWN_SDF_SCULPT, "Procedural: Spawn SDF CSG Sculpt", "Procedural", "", ICON_CUBE, "spawn:sdf_sculpt", True, True, "Procedural SDF CSG Dual Contouring Sculpt Weathered Mesh"))
+    pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_BIOME_SCATTER, "Procedural: Run Biome Scatter Pass", "Procedural", "", ICON_FOLIAGE, "cmd:biome_scatter", True, True, "Procedural Biome Scatter Foliage Rocks Trees Poisson Disk"))
+    pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_FIT_MATERIAL_PHOTO, "Material: Fit Procedural PBR from Swatch / Photo", "Lookdev", "", ICON_MATERIAL, "cmd:fit_material", True, has_selection, "Material Fit Differentiable PBR Recipe Photo Image Swatch"))
+    pal.add_item(PaletteItem(PALETTE_ITEM_AGENT, PAL_CMD_SCENE_SEMANTIC_AUDIT, "AI: Run Semantic Scene Health Audit", "Agent Studio", "", ICON_EYE, "agent:semantic_audit", False, True, "AI Semantic Scene Health Audit Floating Penetrations Grounding"))
 
     # ---- RGBMocap Studio ----
     pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_MOCAP_OPEN, "MoCap: Open RGBMocap Studio", "MoCap", "", ICON_CAMERA, "mocap:open", False, True, "MoCap RGBMocap Video Motion Capture GEM-X SOMA Skeleton Panel"))

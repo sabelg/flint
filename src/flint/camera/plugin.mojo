@@ -11,7 +11,7 @@ target entity `GlobalTransform`s (falling back to `LocalTransform`) into the bra
 `FrameTime.delta_seconds`.
 """
 from std.collections import Dict, List
-from std.math import isfinite
+from std.math import isfinite, max
 from flint.app.engine_app import (
     EngineApp,
     EnginePlugin,
@@ -20,12 +20,16 @@ from flint.app.engine_app import (
     Resources,
     STAGE_POST_UPDATE,
 )
+from flint.assets.json import JsonDocument
 from flint.core.jobs import JobPool
 from flint.core.math import Vec3, Quat
 from flint.core.detmath import det_atan2
-from flint.ecs.world import Component, Entity, ParallelCommands, STORAGE_TABLE, World, comp_hash64
+from flint.core.serial import BlobReader, BlobWriter, fourcc
+from flint.ecs.world import Entity, ParallelCommands, STORAGE_TABLE, World, comp_hash64
 from flint.physics.world import PhysicsWorld
-from flint.scene.transform_hierarchy import GlobalTransform, LocalTransform
+from flint.render.render_world import RenderCameraPacket, RenderWorld
+from flint.scene.scene import ComponentRegistry
+from flint.scene.transform_hierarchy import GlobalTransform, LocalTransform, SerializableComponent
 from flint.camera.vcam import (
     VirtualCamera,
     CameraBrain,
@@ -35,10 +39,33 @@ from flint.camera.vcam import (
 )
 
 
-struct VirtualCameraComponent(Component, Copyable, ImplicitlyCopyable, Movable):
+@always_inline
+def _cam_f32_s(v: Float32) -> String:
+    return String(Float64(v))
+
+
+def _cam_vec3_json(v: Vec3) -> String:
+    return "[" + _cam_f32_s(v.x) + ", " + _cam_f32_s(v.y) + ", " + _cam_f32_s(v.z) + "]"
+
+
+def _cam_read_vec3_json(doc: JsonDocument, node: Int, fallback: Vec3 = Vec3()) -> Vec3:
+    if doc.array_size(node) < 3:
+        return fallback
+    return Vec3(
+        Float32(doc.number(doc.at(node, 0), Float64(fallback.x))),
+        Float32(doc.number(doc.at(node, 1), Float64(fallback.y))),
+        Float32(doc.number(doc.at(node, 2), Float64(fallback.z))),
+    )
+
+
+struct VirtualCameraComponent(SerializableComponent, ImplicitlyCopyable):
     """Virtual camera shot attached to an entity (FIXED vcams use the entity's own transform)."""
     comptime COMPONENT_ID: UInt64 = comp_hash64("flint.camera.VirtualCameraComponent")
     comptime STORAGE_MODE: Int = STORAGE_TABLE
+    comptime SCHEMA_NAME: StaticString = "VirtualCameraComponent"
+    comptime SCHEMA_FOURCC: UInt32 = fourcc("VCAM")
+    comptime SCHEMA_VERSION: Int = 1
+
     var priority: Int
     var mode: UInt8
     var enabled: Bool
@@ -67,6 +94,85 @@ struct VirtualCameraComponent(Component, Copyable, ImplicitlyCopyable, Movable):
         self.look_offset = Vec3(0.0, 1.5, 0.0)
         self.follow_yaw_from_target = True
         self.vcam_id = -1
+
+    def write_bin(self, mut out: BlobWriter):
+        out.integer(self.priority)
+        out.u8(self.mode)
+        out.boolean(self.enabled)
+        out.u64(self.follow_entity)
+        out.u64(self.lock_entity)
+        out.f32(self.blend_in_time)
+        out.f32(self.fov_deg)
+        out.f32(self.distance)
+        out.f32(self.pitch_deg)
+        out.f32(self.yaw_deg)
+        out.vec3(self.look_offset)
+        out.boolean(self.follow_yaw_from_target)
+
+    @staticmethod
+    def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
+        _ = version
+        var prio = reader.integer()
+        var mode = reader.u8()
+        var en = reader.boolean()
+        var fol = reader.u64()
+        var lck = reader.u64()
+        var bt = reader.f32()
+        var fov = reader.f32()
+        var dist = reader.f32()
+        var pitch = reader.f32()
+        var yaw = reader.f32()
+        var loff = reader.vec3()
+        var fyaw = reader.boolean()
+        if reader.failed:
+            raise Error("VirtualCameraComponent: truncated blob")
+        var out = Self(mode, prio, fol)
+        out.enabled = en
+        out.lock_entity = lck
+        out.blend_in_time = bt
+        out.fov_deg = fov
+        out.distance = dist
+        out.pitch_deg = pitch
+        out.yaw_deg = yaw
+        out.look_offset = loff
+        out.follow_yaw_from_target = fyaw
+        out.vcam_id = -1
+        return out
+
+    def write_json(self) -> String:
+        return (
+            "{\"priority\": " + String(self.priority)
+            + ", \"mode\": " + String(Int(self.mode))
+            + ", \"enabled\": " + ("true" if self.enabled else "false")
+            + ", \"follow_entity\": " + String(self.follow_entity)
+            + ", \"lock_entity\": " + String(self.lock_entity)
+            + ", \"blend_in_time\": " + _cam_f32_s(self.blend_in_time)
+            + ", \"fov_deg\": " + _cam_f32_s(self.fov_deg)
+            + ", \"distance\": " + _cam_f32_s(self.distance)
+            + ", \"pitch_deg\": " + _cam_f32_s(self.pitch_deg)
+            + ", \"yaw_deg\": " + _cam_f32_s(self.yaw_deg)
+            + ", \"look_offset\": " + _cam_vec3_json(self.look_offset)
+            + ", \"follow_yaw_from_target\": " + ("true" if self.follow_yaw_from_target else "false")
+            + "}"
+        )
+
+    @staticmethod
+    def read_json(doc: JsonDocument, node: Int) raises -> Self:
+        var prio = doc.integer(doc.object_get(node, "priority"), 0)
+        var mode = UInt8(max(0, doc.integer(doc.object_get(node, "mode"), Int(VCAM_FOLLOW))))
+        var fol = UInt64(max(0, doc.integer(doc.object_get(node, "follow_entity"), 0)))
+        var out = Self(mode, prio, fol)
+        out.enabled = doc.boolean(doc.object_get(node, "enabled"), True)
+        out.lock_entity = UInt64(max(0, doc.integer(doc.object_get(node, "lock_entity"), 0)))
+        out.blend_in_time = Float32(doc.number(doc.object_get(node, "blend_in_time"), 0.5))
+        out.fov_deg = Float32(doc.number(doc.object_get(node, "fov_deg"), 65.0))
+        out.distance = Float32(doc.number(doc.object_get(node, "distance"), 4.5))
+        out.pitch_deg = Float32(doc.number(doc.object_get(node, "pitch_deg"), 15.0))
+        out.yaw_deg = Float32(doc.number(doc.object_get(node, "yaw_deg"), 0.0))
+        out.look_offset = _cam_read_vec3_json(doc, doc.object_get(node, "look_offset"), Vec3(0.0, 1.5, 0.0))
+        out.follow_yaw_from_target = doc.boolean(doc.object_get(node, "follow_yaw_from_target"), True)
+        out.vcam_id = -1
+        return out
 
 
 struct CameraBrainResource(Resource, Movable):
@@ -195,6 +301,29 @@ def _sys_camera_brain(
     else:
         st.brain.update(st.fallback_world, dt)
 
+    # Sync active blended CameraBrain pose into RenderWorld when at least one vcam is enabled
+    if st.brain.active_id >= 0:
+        var rw_opt = resources.get_ptr_mut[RenderWorld]()
+        if rw_opt:
+            var eye = st.brain.pos
+            var fwd = st.brain.rot.rotate(Vec3(0.0, 0.0, 1.0))
+            if fwd.length_squared() < Float32(1.0e-6):
+                fwd = Vec3(0.0, 0.0, 1.0)
+            var up = st.brain.rot.rotate(Vec3(0.0, 1.0, 0.0)).normalized()
+            if up.length_squared() < Float32(1.0e-6):
+                up = Vec3(0.0, 1.0, 0.0)
+            var fov = st.brain.fov_deg if (isfinite(st.brain.fov_deg) and st.brain.fov_deg > Float32(1.0)) else Float32(65.0)
+            ref prev_cam = rw_opt.value()[unsafe_offset=0].camera
+            rw_opt.value()[unsafe_offset=0].camera = RenderCameraPacket(
+                eye,
+                eye + fwd.normalized() * Float32(10.0),
+                up,
+                fov,
+                prev_cam.near_z,
+                prev_cam.far_z,
+                prev_cam.exposure,
+            )
+
 
 def _has_camera_system(app: EngineApp, stage: Int, name: StaticString) -> Bool:
     ref sys = app.schedule.stages[stage].systems
@@ -206,6 +335,11 @@ def _has_camera_system(app: EngineApp, stage: Int, name: StaticString) -> Bool:
 
 def register_camera_components(mut world: World):
     _ = world.register_component[VirtualCameraComponent]()
+
+
+def register_camera_codecs(mut reg: ComponentRegistry):
+    """Registers `VirtualCameraComponent` binary/JSON codecs on `ComponentRegistry`."""
+    reg.register[VirtualCameraComponent]()
 
 
 struct CameraPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):

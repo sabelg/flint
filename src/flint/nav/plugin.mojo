@@ -34,7 +34,13 @@ from flint.ecs.world import (
     World,
     comp_hash64,
 )
-from flint.nav.navmesh import NavMesh, NavMeshConfig
+from flint.nav.navmesh import (
+    OBSTACLE_BOX,
+    OBSTACLE_CYLINDER,
+    NavMesh,
+    NavMeshConfig,
+    NavObstacle,
+)
 from flint.nav.orca import CrowdNavBridge, CrowdSimulator
 from flint.physics.narrowphase import ConvexHull
 from flint.physics.plugin import ColliderComponent, RigidBodyComponent
@@ -91,6 +97,9 @@ struct NavPluginStateResource(Resource, Movable):
     var draw_debug: Bool
     var last_poly_count: Int
     var entity_to_bridge: Dict[UInt64, Int]
+    var entity_to_obstacle: Dict[UInt64, Int]
+    var entity_obstacle_cache: Dict[UInt64, NavObstacle]
+    var next_obstacle_id: Int
 
     def __init__(out self, draw_debug: Bool = True):
         self.navmesh = NavMesh()
@@ -100,6 +109,9 @@ struct NavPluginStateResource(Resource, Movable):
         self.draw_debug = draw_debug
         self.last_poly_count = 0
         self.entity_to_bridge = Dict[UInt64, Int]()
+        self.entity_to_obstacle = Dict[UInt64, Int]()
+        self.entity_obstacle_cache = Dict[UInt64, NavObstacle]()
+        self.next_obstacle_id = 1
 
     def bake_from_physics(
         mut self,
@@ -110,6 +122,8 @@ struct NavPluginStateResource(Resource, Movable):
         self.crowd = CrowdSimulator()
         self.bridge = CrowdNavBridge()
         self.entity_to_bridge.clear()
+        self.entity_to_obstacle.clear()
+        self.entity_obstacle_cache.clear()
         self.last_poly_count = self.navmesh.poly_count()
         self.baked = self.last_poly_count > 0
         return self.last_poly_count
@@ -353,20 +367,100 @@ struct NavAgentComponent(SerializableComponent, ImplicitlyCopyable):
         return Self(gl, hg, ms, rad, ar, wr, en, -1, -1)
 
 
+struct NavObstacleComponent(SerializableComponent, ImplicitlyCopyable):
+    """Dynamic NavMesh carving obstacle synced automatically to `NavMesh.add_obstacle`/`update_obstacle`."""
+    comptime COMPONENT_ID: UInt64 = comp_hash64("flint.nav.NavObstacleComponent")
+    comptime STORAGE_MODE: Int = STORAGE_TABLE
+    comptime SCHEMA_NAME: StaticString = "NavObstacleComponent"
+    comptime SCHEMA_FOURCC: UInt32 = fourcc("NAVO")
+    comptime SCHEMA_VERSION: Int = 1
+
+    var shape: UInt8
+    var half_extents: Vec3
+    var radius: Float32
+    var half_height: Float32
+    var active: Bool
+    var obstacle_id: Int
+
+    def __init__(
+        out self,
+        shape: UInt8 = OBSTACLE_BOX,
+        half_extents: Vec3 = Vec3(0.5, 0.5, 0.5),
+        radius: Float32 = 0.5,
+        half_height: Float32 = 0.5,
+        active: Bool = True,
+        obstacle_id: Int = -1,
+    ):
+        self.shape = shape
+        self.half_extents = half_extents
+        self.radius = radius
+        self.half_height = half_height
+        self.active = active
+        self.obstacle_id = obstacle_id
+
+    @staticmethod
+    def box(half_extents: Vec3 = Vec3(0.5, 0.5, 0.5), active: Bool = True) -> Self:
+        return Self(OBSTACLE_BOX, half_extents, half_extents.length(), half_extents.y, active, -1)
+
+    @staticmethod
+    def cylinder(radius: Float32 = 0.5, half_height: Float32 = 0.75, active: Bool = True) -> Self:
+        return Self(OBSTACLE_CYLINDER, Vec3(radius, half_height, radius), radius, half_height, active, -1)
+
+    def write_bin(self, mut out: BlobWriter):
+        out.u8(self.shape)
+        out.vec3(self.half_extents)
+        out.f32(self.radius)
+        out.f32(self.half_height)
+        out.boolean(self.active)
+
+    @staticmethod
+    def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
+        _ = version
+        var sh = reader.u8()
+        var he = reader.vec3()
+        var rad = reader.f32()
+        var hh = reader.f32()
+        var act = reader.boolean()
+        if reader.failed:
+            raise Error("NavObstacleComponent: truncated blob")
+        return Self(sh, he, rad, hh, act, -1)
+
+    def write_json(self) -> String:
+        return (
+            "{\"shape\": " + String(Int(self.shape))
+            + ", \"half_extents\": " + _vec3_json(self.half_extents)
+            + ", \"radius\": " + _f32_s(self.radius)
+            + ", \"half_height\": " + _f32_s(self.half_height)
+            + ", \"active\": " + ("true" if self.active else "false")
+            + "}"
+        )
+
+    @staticmethod
+    def read_json(doc: JsonDocument, node: Int) raises -> Self:
+        var sh = UInt8(max(0, doc.integer(doc.object_get(node, "shape"), Int(OBSTACLE_BOX))))
+        var he = _read_vec3_json(doc, doc.object_get(node, "half_extents"), Vec3(0.5, 0.5, 0.5))
+        var rad = Float32(doc.number(doc.object_get(node, "radius"), 0.5))
+        var hh = Float32(doc.number(doc.object_get(node, "half_height"), 0.5))
+        var act = doc.boolean(doc.object_get(node, "active"), True)
+        return Self(sh, he, rad, hh, act, -1)
+
+
 # ---------------------------------------------------------------------------
 # Registration & Bake Helpers
 # ---------------------------------------------------------------------------
 
 def register_nav_components(mut world: World):
-    """Idempotently registers `NavMeshComponent` and `NavAgentComponent` on `world`."""
+    """Idempotently registers `NavMeshComponent`, `NavAgentComponent`, and `NavObstacleComponent` on `world`."""
     _ = world.register_component[NavMeshComponent]()
     _ = world.register_component[NavAgentComponent]()
+    _ = world.register_component[NavObstacleComponent]()
 
 
 def register_nav_codecs(mut reg: ComponentRegistry):
-    """Registers `NavMeshComponent` and `NavAgentComponent` codecs on `ComponentRegistry`."""
+    """Registers `NavMeshComponent`, `NavAgentComponent`, and `NavObstacleComponent` codecs on `ComponentRegistry`."""
     reg.register[NavMeshComponent]()
     reg.register[NavAgentComponent]()
+    reg.register[NavObstacleComponent]()
 
 
 def _build_physics_world_from_ecs(mut world: World) -> PhysicsWorld:
@@ -472,6 +566,95 @@ def _sys_nav_crowd_step(
 
     if not state.baked or state.navmesh.poly_count() == 0:
         return
+
+    # Reconcile dynamic NavObstacleComponent carving against live transforms
+    var obs_removed = List[UInt64]()
+    for bits in state.entity_to_obstacle.keys():
+        var e = Entity.from_bits(bits)
+        var oc = world.get_ptr_mut[NavObstacleComponent](e)
+        if oc and oc.value()[].active and world.is_alive(e):
+            continue
+        if oc:
+            oc.value()[].obstacle_id = -1
+        obs_removed.append(bits)
+    for bits in obs_removed:
+        var oid = state.entity_to_obstacle.pop(bits, -1)
+        _ = state.entity_obstacle_cache.pop(bits, NavObstacle.box(-1, Vec3(), Vec3(0.5, 0.5, 0.5)))
+        if oid >= 0:
+            state.navmesh.remove_obstacle(oid)
+
+    var obs_mask = world.bit_for[NavObstacleComponent]()
+    var obs_ents = world.query_entities(obs_mask)
+    for oi in range(len(obs_ents)):
+        var oe = obs_ents[oi]
+        var oc_opt = world.get_ptr_mut[NavObstacleComponent](oe)
+        if not oc_opt:
+            continue
+        ref oc = oc_opt.value()[unsafe_offset=0]
+        if not oc.active:
+            continue
+        var bits = oe.to_bits()
+        var opos = Vec3()
+        var orot = Quat.identity()
+        var gt_opt = world.get_ptr[GlobalTransform](oe)
+        if gt_opt:
+            opos = gt_opt.value()[unsafe_offset=0].translation
+            orot = gt_opt.value()[unsafe_offset=0].rotation
+        else:
+            var lt_opt = world.get_ptr[LocalTransform](oe)
+            if lt_opt:
+                opos = lt_opt.value()[unsafe_offset=0].translation
+                orot = lt_opt.value()[unsafe_offset=0].rotation
+        var existing_id = state.entity_to_obstacle.get(bits)
+        var oid: Int
+        var is_new = False
+        if existing_id:
+            oid = existing_id.value()
+        else:
+            oid = state.next_obstacle_id
+            state.next_obstacle_id += 1
+            state.entity_to_obstacle[bits] = oid
+            is_new = True
+        oc.obstacle_id = oid
+        var obs: NavObstacle
+        if oc.shape == OBSTACLE_CYLINDER:
+            obs = NavObstacle.cylinder(
+                oid,
+                opos,
+                max(Float32(0.05), oc.radius if isfinite(oc.radius) else Float32(0.5)),
+                max(Float32(0.05), oc.half_height if isfinite(oc.half_height) else Float32(0.5)),
+            )
+        else:
+            var he = Vec3(
+                max(Float32(0.05), oc.half_extents.x if isfinite(oc.half_extents.x) else Float32(0.5)),
+                max(Float32(0.05), oc.half_extents.y if isfinite(oc.half_extents.y) else Float32(0.5)),
+                max(Float32(0.05), oc.half_extents.z if isfinite(oc.half_extents.z) else Float32(0.5)),
+            )
+            obs = NavObstacle.box(oid, opos, he, orot)
+        obs.active = oc.active
+        if is_new:
+            _ = state.navmesh.add_obstacle(obs)
+            state.entity_obstacle_cache[bits] = obs
+        else:
+            var cached = state.entity_obstacle_cache.get(bits)
+            var dirty_obs = True
+            if cached:
+                var prev = cached.value()
+                var pos_d2 = (prev.pos - obs.pos).length_squared()
+                var he_d2 = (prev.half_extents - obs.half_extents).length_squared()
+                var rot_dot = abs(prev.rot.x * obs.rot.x + prev.rot.y * obs.rot.y + prev.rot.z * obs.rot.z + prev.rot.w * obs.rot.w)
+                dirty_obs = (
+                    prev.active != obs.active
+                    or prev.shape != obs.shape
+                    or pos_d2 > Float32(1.0e-5)
+                    or he_d2 > Float32(1.0e-5)
+                    or abs(prev.radius - obs.radius) > Float32(1.0e-4)
+                    or abs(prev.half_height - obs.half_height) > Float32(1.0e-4)
+                    or rot_dot < Float32(0.9999)
+                )
+            if dirty_obs:
+                state.navmesh.update_obstacle(obs)
+                state.entity_obstacle_cache[bits] = obs
 
     var dt = Float32(1.0 / 60.0)
     var fix_opt = resources.get_ptr[FixedTime]()
@@ -610,6 +793,7 @@ struct NavPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
         var b_gt = app.world.bit_for[GlobalTransform]()
         var b_nm = app.world.bit_for[NavMeshComponent]()
         var b_ag = app.world.bit_for[NavAgentComponent]()
+        var b_ob = app.world.bit_for[NavObstacleComponent]()
 
         if not _has_nav_system(app, STAGE_FIXED_UPDATE, "flint.nav.crowd_step"):
             _ = app.add_system(
@@ -617,7 +801,7 @@ struct NavPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
                 "flint.nav.crowd_step",
                 _sys_nav_crowd_step,
                 reads=b_nm,
-                writes=b_ag.union(b_lt).union(b_gt),
+                writes=b_ag.union(b_ob).union(b_lt).union(b_gt),
                 exclusive=True,
             )
         if not _has_nav_system(app, STAGE_POST_UPDATE, "flint.nav.debug_extract"):
