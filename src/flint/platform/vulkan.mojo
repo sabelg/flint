@@ -91,9 +91,17 @@ comptime TYPE_TIMELINE_SEMAPHORE_FEATURES: UInt32 = 1000207000
 comptime TYPE_SEMAPHORE_TYPE_CREATE_INFO: UInt32 = 1000207002
 comptime TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO: UInt32 = 1000207003
 comptime TYPE_SEMAPHORE_WAIT_INFO: UInt32 = 1000207004
+comptime TYPE_SEMAPHORE_SIGNAL_INFO: UInt32 = 1000207005
 comptime TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO: UInt32 = 1000072000
 comptime TYPE_EXPORT_MEMORY_ALLOCATE_INFO: UInt32 = 1000072002
 comptime TYPE_MEMORY_GET_FD_INFO: UInt32 = 1000074002
+comptime TYPE_EXPORT_SEMAPHORE_CREATE_INFO: UInt32 = 1000077000
+comptime TYPE_SEMAPHORE_GET_FD_INFO: UInt32 = 1000079001
+comptime TYPE_MEMORY_DEDICATED_ALLOCATE_INFO: UInt32 = 1000127001
+comptime TYPE_PHYSICAL_DEVICE_PROPERTIES_2: UInt32 = 1000059001
+comptime TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO: UInt32 = 1000071002
+comptime TYPE_EXTERNAL_BUFFER_PROPERTIES: UInt32 = 1000071003
+comptime TYPE_PHYSICAL_DEVICE_ID_PROPERTIES: UInt32 = 1000071004
 comptime TYPE_CALIBRATED_TIMESTAMP_INFO: UInt32 = 1000184000
 
 comptime DEVICE_TYPE_INTEGRATED: UInt32 = 1
@@ -127,7 +135,11 @@ comptime QUERY_TIMESTAMP: UInt32 = 2
 comptime QUERY_RESULT_64: Int = 1
 comptime TIME_DOMAIN_DEVICE: UInt32 = 0
 comptime SEMAPHORE_TIMELINE: UInt32 = 1
+comptime HANDLE_OPAQUE_FD: UInt32 = 0x1
 comptime HANDLE_DMA_BUF: UInt32 = 0x200
+comptime SEMAPHORE_HANDLE_OPAQUE_FD: UInt32 = 0x1
+comptime EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT: UInt32 = 0x1
+comptime EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT: UInt32 = 0x2
 comptime SEVERITY_WARNING: UInt32 = 0x100
 comptime SEVERITY_ERROR: UInt32 = 0x1000
 comptime MESSAGE_ALL: UInt32 = 0x7
@@ -928,6 +940,8 @@ struct VulkanGpu(Movable):
     var timestamps: Bool
     var max_buffer: Int
     var buffer_image_granularity: Int
+    var has_external_memory_fd: Bool
+    var has_external_semaphore_fd: Bool
     var has_dma_buf: Bool
     var has_calibration: Bool
     var has_swapchain: Bool
@@ -1007,6 +1021,8 @@ struct VulkanGpu(Movable):
     var fn_bind_buffer_memory: Int
     var fn_map_memory: Int
     var fn_get_memory_fd: Int
+    var fn_get_semaphore_fd: Int
+    var fn_signal_semaphore: Int
     var fn_begin_commands: Int
     var fn_end_commands: Int
     var fn_reset_commands: Int
@@ -1055,6 +1071,8 @@ struct VulkanGpu(Movable):
         self.timestamps = False
         self.max_buffer = 0
         self.buffer_image_granularity = 1
+        self.has_external_memory_fd = False
+        self.has_external_semaphore_fd = False
         self.has_dma_buf = False
         self.has_calibration = False
         self.has_swapchain = False
@@ -1130,6 +1148,8 @@ struct VulkanGpu(Movable):
         self.fn_bind_buffer_memory = 0
         self.fn_map_memory = 0
         self.fn_get_memory_fd = 0
+        self.fn_get_semaphore_fd = 0
+        self.fn_signal_semaphore = 0
         self.fn_begin_commands = 0
         self.fn_end_commands = 0
         self.fn_reset_commands = 0
@@ -1164,6 +1184,8 @@ struct VulkanGpu(Movable):
         self.timestamps = existing.timestamps
         self.max_buffer = existing.max_buffer
         self.buffer_image_granularity = existing.buffer_image_granularity
+        self.has_external_memory_fd = existing.has_external_memory_fd
+        self.has_external_semaphore_fd = existing.has_external_semaphore_fd
         self.has_dma_buf = existing.has_dma_buf
         self.has_calibration = existing.has_calibration
         self.has_swapchain = existing.has_swapchain
@@ -1230,6 +1252,8 @@ struct VulkanGpu(Movable):
         self.fn_bind_buffer_memory = existing.fn_bind_buffer_memory
         self.fn_map_memory = existing.fn_map_memory
         self.fn_get_memory_fd = existing.fn_get_memory_fd
+        self.fn_get_semaphore_fd = existing.fn_get_semaphore_fd
+        self.fn_signal_semaphore = existing.fn_signal_semaphore
         self.fn_begin_commands = existing.fn_begin_commands
         self.fn_end_commands = existing.fn_end_commands
         self.fn_reset_commands = existing.fn_reset_commands
@@ -1812,10 +1836,15 @@ struct VulkanGpu(Movable):
     def create_device(mut self) -> Bool:
         var offered = self.device_extensions()
         var extensions = List[String]()
-        if "VK_KHR_external_memory_fd" in offered and "VK_EXT_external_memory_dma_buf" in offered:
+        if "VK_KHR_external_memory_fd" in offered:
             extensions.append("VK_KHR_external_memory_fd")
-            extensions.append("VK_EXT_external_memory_dma_buf")
-            self.has_dma_buf = True
+            self.has_external_memory_fd = True
+            if "VK_EXT_external_memory_dma_buf" in offered:
+                extensions.append("VK_EXT_external_memory_dma_buf")
+                self.has_dma_buf = True
+        if "VK_KHR_external_semaphore_fd" in offered:
+            extensions.append("VK_KHR_external_semaphore_fd")
+            self.has_external_semaphore_fd = True
         var calibration = "vkGetCalibratedTimestampsKHR"
         if "VK_KHR_calibrated_timestamps" in offered:
             extensions.append("VK_KHR_calibrated_timestamps")
@@ -1997,9 +2026,12 @@ struct VulkanGpu(Movable):
         self.fn_get_query_results = self.device_call("vkGetQueryPoolResults")
         self.fn_queue_submit = self.device_call("vkQueueSubmit")
         self.fn_wait_semaphores = self.device_call("vkWaitSemaphores")
+        self.fn_signal_semaphore = self.device_call("vkSignalSemaphore")
         self.fn_update_descriptors = self.device_call("vkUpdateDescriptorSets")
-        if self.has_dma_buf:
+        if self.has_external_memory_fd:
             self.fn_get_memory_fd = self.device_call("vkGetMemoryFdKHR")
+        if self.has_external_semaphore_fd:
+            self.fn_get_semaphore_fd = self.device_call("vkGetSemaphoreFdKHR")
         if self.ctrl_ptr != 0:
             ref ctrl = _vk_ctrl_ptr(self.ctrl_ptr)[unsafe_offset=0]
             ctrl.fn_destroy_buffer = self.fn_destroy_buffer
@@ -2676,6 +2708,344 @@ struct VulkanGpu(Movable):
             _ = self.fail("vkGetMemoryFdKHR failed")
             return -1
         return Int(Int32(get32(slot)))
+
+    def query_device_uuid(mut self) -> List[UInt8]:
+        """Return the 16-byte `VkPhysicalDeviceIDProperties.deviceUUID`, or empty if unavailable."""
+        var out = List[UInt8]()
+        if self.instance == 0 or self.physical == 0:
+            return out^
+        var fn_props2 = self.instance_call("vkGetPhysicalDeviceProperties2")
+        if fn_props2 == 0:
+            return out^
+        var saved = self.mark()
+        var id_props = self.scratch(64)
+        put32(id_props, TYPE_PHYSICAL_DEVICE_ID_PROPERTIES)
+        put64(id_props + 8, 0)
+        var props2 = self.scratch(840)
+        put32(props2, TYPE_PHYSICAL_DEVICE_PROPERTIES_2)
+        put64(props2 + 8, id_props)
+        _ = call2(fn_props2, self.physical, props2)
+        var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=id_props + 16)
+        for i in range(16):
+            out.append(p[unsafe_offset=i])
+        self.reset_to(saved)
+        return out^
+
+    def create_buffer_exportable_opaque_fd(
+        mut self,
+        size: Int,
+        mut out_dedicated: Bool,
+        mut out_alloc_bytes: Int,
+        prefer_host_visible: Bool = True,
+        cpu_reads: Bool = True,
+        concurrent: Bool = False,
+    ) -> GpuBuffer:
+        """Allocate a dedicated `VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT` GPU buffer for zero-copy
+        CUDA/HIP interop.
+
+        Sets `out_dedicated` and `out_alloc_bytes` and returns the allocated `GpuBuffer`
+        (`vk_buffer == 0` on failure). Uses `VkMemoryDedicatedAllocateInfo` so CUDA/HIP can import
+        via `OPAQUE_FD` cleanly without DMA-BUF mismatches.
+        """
+        out_dedicated = False
+        out_alloc_bytes = 0
+        if not self.has_external_memory_fd or self.device == 0 or size <= 0:
+            return GpuBuffer()
+        self.rewind()
+        var rounded = max(4096, (size + 4095) & ~4095)
+
+        # Query external buffer properties for OPAQUE_FD (best-effort)
+        var require_dedicated = True
+        var fn_ext_props = self.instance_call("vkGetPhysicalDeviceExternalBufferProperties")
+        if fn_ext_props != 0:
+            var ext_info = self.scratch(32)
+            put32(ext_info, TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO)
+            put32(ext_info + 16, 0)
+            put32(ext_info + 20, BUFFER_USAGE)
+            put32(ext_info + 24, HANDLE_OPAQUE_FD)
+            var ext_props = self.scratch(32)
+            put32(ext_props, TYPE_EXTERNAL_BUFFER_PROPERTIES)
+            _ = call3(fn_ext_props, self.physical, ext_info, ext_props)
+            var feat = get32(ext_props + 16)
+            if (feat & EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) == 0:
+                return GpuBuffer()
+            require_dedicated = True
+
+        var external = self.scratch(24)
+        put32(external, TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO)
+        put64(external + 8, 0)
+        put32(external + 16, HANDLE_OPAQUE_FD)
+
+        var info = self.scratch(56)
+        put32(info, TYPE_BUFFER_CREATE_INFO)
+        put64(info + 8, external)
+        put64(info + 24, rounded)
+        put32(info + 32, BUFFER_USAGE)
+        self._populate_queue_sharing(info, 36, 40, 48, concurrent)
+        var slot = self.scratch(8)
+        if call4(self.fn_create_buffer, self.device, info, 0, slot) != SUCCESS:
+            _ = self.fail("vkCreateBuffer (OPAQUE_FD) failed")
+            return GpuBuffer()
+        var buffer = get64(slot)
+
+        var requirements = self.scratch(24)
+        _ = call3(self.fn_get_buffer_requirements, self.device, buffer, requirements)
+        var needed = max(rounded, get64(requirements))
+        var allowed = get32(requirements + 16)
+        var host = MEMORY_HOST_VISIBLE | MEMORY_HOST_COHERENT
+        var extras = ~(MEMORY_DEVICE_LOCAL | MEMORY_HOST_VISIBLE | MEMORY_HOST_COHERENT | MEMORY_HOST_CACHED)
+
+        var mt = -1
+        var map_host = False
+        if prefer_host_visible:
+            # 1. Best: DEVICE_LOCAL + HOST_VISIBLE + HOST_COHERENT (+ CACHED if cpu_reads)
+            if cpu_reads:
+                mt = self.memory_type(allowed, MEMORY_DEVICE_LOCAL | host | MEMORY_HOST_CACHED, extras)
+            if mt < 0:
+                mt = self.memory_type(allowed, MEMORY_DEVICE_LOCAL | host, extras)
+            if mt >= 0:
+                map_host = True
+        if mt < 0:
+            # 2. Pure DEVICE_LOCAL VRAM (discrete GPU without ReBAR)
+            mt = self.memory_type(allowed, MEMORY_DEVICE_LOCAL, extras | MEMORY_HOST_VISIBLE)
+            if mt < 0:
+                mt = self.memory_type(allowed, MEMORY_DEVICE_LOCAL, extras)
+            if mt >= 0:
+                map_host = prefer_host_visible and self._is_memory_type_host_visible(mt)
+        if mt < 0 and prefer_host_visible:
+            # 3. Host-visible coherent fallback
+            mt = self.memory_type(allowed, host, extras)
+            if mt >= 0:
+                map_host = True
+        if mt < 0:
+            _ = call3(self.fn_destroy_buffer, self.device, buffer, 0)
+            _ = self.fail("no compatible memory type for OPAQUE_FD buffer")
+            return GpuBuffer()
+
+        # Chain VkExportMemoryAllocateInfo -> VkMemoryDedicatedAllocateInfo
+        var dedicated_info = 0
+        if require_dedicated:
+            dedicated_info = self.scratch(32)
+            put32(dedicated_info, TYPE_MEMORY_DEDICATED_ALLOCATE_INFO)
+            put64(dedicated_info + 8, 0)
+            put64(dedicated_info + 16, 0)
+            put64(dedicated_info + 24, buffer)
+        var export_info = self.scratch(24)
+        put32(export_info, TYPE_EXPORT_MEMORY_ALLOCATE_INFO)
+        put64(export_info + 8, dedicated_info)
+        put32(export_info + 16, HANDLE_OPAQUE_FD)
+
+        var memory = self.allocation(needed, mt, export_info)
+        if memory == 0 and require_dedicated:
+            # Retry without dedicated info if driver prefers non-dedicated export
+            put64(export_info + 8, 0)
+            require_dedicated = False
+            memory = self.allocation(needed, mt, export_info)
+        if memory == 0:
+            _ = call3(self.fn_destroy_buffer, self.device, buffer, 0)
+            _ = self.fail("vkAllocateMemory (OPAQUE_FD) failed")
+            return GpuBuffer()
+
+        var cpu_addr = 0
+        if map_host:
+            var map_slot = self.scratch(8)
+            if call6(self.fn_map_memory, self.device, memory, 0, WHOLE_SIZE, 0, map_slot) == SUCCESS:
+                cpu_addr = get64(map_slot)
+
+        if call4(self.fn_bind_buffer_memory, self.device, buffer, memory, 0) != SUCCESS:
+            _ = call3(self.fn_destroy_buffer, self.device, buffer, 0)
+            _ = call3(self.fn_free_memory, self.device, memory, 0)
+            _ = self.fail("vkBindBufferMemory (OPAQUE_FD) failed")
+            return GpuBuffer()
+
+        var mapped = GpuBuffer(0, rounded, 0, cpu_addr)
+        mapped.vk_buffer = buffer
+        mapped.vk_memory = memory
+        mapped.vk_memory_offset = 0
+        mapped.vk_suballoc_block = -1
+        mapped.vk_suballoc_meta = OA_UNUSED
+        mapped.vram = self._is_memory_type_device_local(mt)
+        self._attach_vk_buf_state(mapped)
+        out_dedicated = require_dedicated
+        out_alloc_bytes = needed
+        return mapped^
+
+    def export_buffer_opaque_fd(mut self, buffer: GpuBuffer) -> Int:
+        """Export an OPAQUE_FD buffer as a POSIX file descriptor (`VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT`)."""
+        if not self.has_external_memory_fd or self.fn_get_memory_fd == 0 or buffer.vk_memory == 0:
+            return -1
+        var saved = self.mark()
+        var info = self.scratch(32)
+        put32(info, TYPE_MEMORY_GET_FD_INFO)
+        put64(info + 8, 0)
+        put64(info + 16, buffer.vk_memory)
+        put32(info + 24, HANDLE_OPAQUE_FD)
+        var slot = self.scratch(8)
+        var rc = call3(self.fn_get_memory_fd, self.device, info, slot)
+        var fd = Int(Int32(get32(slot))) if rc == SUCCESS else -1
+        self.reset_to(saved)
+        return fd
+
+    def create_exportable_timeline_semaphore(mut self, initial_value: UInt64 = 0) -> Int:
+        """Create a Vulkan timeline semaphore exportable as `VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT`."""
+        if not self.has_external_semaphore_fd or self.device == 0:
+            return 0
+        var saved = self.mark()
+        var export_info = self.scratch(24)
+        put32(export_info, TYPE_EXPORT_SEMAPHORE_CREATE_INFO)
+        put64(export_info + 8, 0)
+        put32(export_info + 16, SEMAPHORE_HANDLE_OPAQUE_FD)
+
+        var kind = self.scratch(32)
+        put32(kind, TYPE_SEMAPHORE_TYPE_CREATE_INFO)
+        put64(kind + 8, export_info)
+        put32(kind + 16, SEMAPHORE_TIMELINE)
+        put64(kind + 24, Int(initial_value))
+
+        var info = self.scratch(24)
+        put32(info, TYPE_SEMAPHORE_CREATE_INFO)
+        put64(info + 8, kind)
+
+        var slot = self.scratch(8)
+        var rc = call4(self.device_call("vkCreateSemaphore"), self.device, info, 0, slot)
+        var sem = get64(slot) if rc == SUCCESS else 0
+        self.reset_to(saved)
+        return sem
+
+    def export_timeline_semaphore_fd(mut self, semaphore: Int) -> Int:
+        """Export a timeline semaphore as an `OPAQUE_FD` POSIX file descriptor via `vkGetSemaphoreFdKHR`."""
+        if not self.has_external_semaphore_fd or self.fn_get_semaphore_fd == 0 or semaphore == 0:
+            return -1
+        var saved = self.mark()
+        var info = self.scratch(32)
+        put32(info, TYPE_SEMAPHORE_GET_FD_INFO)
+        put64(info + 8, 0)
+        put64(info + 16, semaphore)
+        put32(info + 24, SEMAPHORE_HANDLE_OPAQUE_FD)
+        var slot = self.scratch(8)
+        var rc = call3(self.fn_get_semaphore_fd, self.device, info, slot)
+        var fd = Int(Int32(get32(slot))) if rc == SUCCESS else -1
+        self.reset_to(saved)
+        return fd
+
+    def destroy_semaphore(mut self, semaphore: Int):
+        """Destroy a `VkSemaphore` handle created by `create_exportable_timeline_semaphore` / `create_binary_semaphore`."""
+        if self.device != 0 and semaphore != 0:
+            _ = call3(self.device_call("vkDestroySemaphore"), self.device, semaphore, 0)
+
+    def signal_timeline_semaphore(mut self, semaphore: Int, value: UInt64) -> Bool:
+        """Host-signal a Vulkan timeline semaphore to `value` via `vkSignalSemaphore`."""
+        if self.device == 0 or semaphore == 0 or self.fn_signal_semaphore == 0 or self.robust.device_lost:
+            return False
+        var saved = self.mark()
+        var info = self.scratch(32)
+        put32(info, TYPE_SEMAPHORE_SIGNAL_INFO)
+        put64(info + 8, 0)
+        put64(info + 16, semaphore)
+        put64(info + 24, Int(value))
+        var rc = call2(self.fn_signal_semaphore, self.device, info)
+        self.reset_to(saved)
+        return rc == SUCCESS
+
+    def wait_timeline_semaphore(
+        mut self,
+        semaphore: Int,
+        value: UInt64,
+        timeout_ns: UInt64 = WAIT_TIMEOUT_NS,
+    ) -> Bool:
+        """Host-wait on a Vulkan timeline semaphore reaching `value` via `vkWaitSemaphores`."""
+        if self.device == 0 or semaphore == 0 or self.fn_wait_semaphores == 0 or self.robust.device_lost:
+            return False
+        var saved = self.mark()
+        var semaphores = self.scratch(8)
+        put64(semaphores, semaphore)
+        var values = self.scratch(8)
+        put64(values, Int(value))
+        var info = self.scratch(40)
+        put32(info, TYPE_SEMAPHORE_WAIT_INFO)
+        put32(info + 20, 1)
+        put64(info + 24, semaphores)
+        put64(info + 32, values)
+        var rc = call3(self.fn_wait_semaphores, self.device, info, timeout_ns)
+        self.reset_to(saved)
+        return rc == SUCCESS
+
+    def get_timeline_semaphore_value(mut self, semaphore: Int) -> UInt64:
+        """Query the current counter value of a Vulkan timeline semaphore."""
+        if self.device == 0 or semaphore == 0 or self.robust.device_lost:
+            return 0
+        var get_value = self.device_call("vkGetSemaphoreCounterValue")
+        if get_value == 0:
+            return 0
+        var saved = self.mark()
+        var slot = self.scratch(8)
+        put64(slot, 0)
+        var rc = call3(get_value, self.device, semaphore, slot)
+        var v = UInt64(get64(slot)) if rc == SUCCESS else UInt64(0)
+        self.reset_to(saved)
+        return v
+
+    def submit_with_external_sync(
+        mut self,
+        frame: Int,
+        wait_semaphore: Int = 0,
+        wait_value: UInt64 = 0,
+        wait_stage: Int = PIPELINE_COMPUTE | PIPELINE_TRANSFER,
+        signal_semaphore: Int = 0,
+        signal_value: UInt64 = 0,
+    ) -> UInt64:
+        """End command buffer `frame` and submit on `self.queue`, optionally waiting on an external
+        timeline semaphore and/or signaling an external timeline semaphore alongside `self.timeline`."""
+        if wait_semaphore == 0 and signal_semaphore == 0:
+            return self.submit(frame)
+        if self._submit_blocked():
+            return 0
+        if not self.check(call1(self.fn_end_commands, self.command_buffers[frame]), "vkEndCommandBuffer"):
+            return 0
+        self.rewind()
+        var value = self.next_signal
+        var commands = self.scratch(8)
+        put64(commands, self.command_buffers[frame])
+
+        var w_cnt = 1 if wait_semaphore != 0 else 0
+        var waits = self.scratch(8)
+        var stages = self.scratch(4)
+        var wait_vals = self.scratch(8)
+        if wait_semaphore != 0:
+            put64(waits, wait_semaphore)
+            put32(stages, UInt32(wait_stage))
+            put64(wait_vals, Int(wait_value))
+
+        var s_cnt = 2 if signal_semaphore != 0 else 1
+        var sigs = self.scratch(16)
+        var sig_vals = self.scratch(16)
+        put64(sigs, self.timeline)
+        put64(sig_vals, Int(value))
+        if signal_semaphore != 0:
+            put64(sigs + 8, signal_semaphore)
+            put64(sig_vals + 8, Int(signal_value))
+
+        var tl_info = self.scratch(48)
+        put32(tl_info, TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO)
+        put32(tl_info + 16, UInt32(w_cnt))
+        put64(tl_info + 24, wait_vals if w_cnt > 0 else 0)
+        put32(tl_info + 32, UInt32(s_cnt))
+        put64(tl_info + 40, sig_vals)
+
+        var info = self.scratch(72)
+        put32(info, TYPE_SUBMIT_INFO)
+        put64(info + 8, tl_info)
+        put32(info + 16, UInt32(w_cnt))
+        put64(info + 24, waits if w_cnt > 0 else 0)
+        put64(info + 32, stages if w_cnt > 0 else 0)
+        put32(info + 40, 1)
+        put64(info + 48, commands)
+        put32(info + 56, UInt32(s_cnt))
+        put64(info + 64, sigs)
+        if not self.check(call4(self.fn_queue_submit, self.queue, 1, info, 0), "vkQueueSubmit (external sync)"):
+            return 0
+        self.next_signal += 1
+        return value
 
     # Pipelines.
 

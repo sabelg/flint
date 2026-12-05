@@ -1,19 +1,22 @@
-"""Async MotionBricks + MAX GPU Bridge into `flint.anim.neural_motion` (`flint.ml.neural_motion_bridge`).
+"""Async MotionBricks Bridge into `flint.anim.neural_motion` (`flint.ml.neural_motion_bridge`).
 
-Connects `flint.ml.motionbricks.MotionBricks` (and optional resident `GpuMatmul` stream)
-to the pure-anim `NeuralInbetweenComponent` without leaking any `flint.ml` dependency into
-`src/flint/anim/`:
+Connects `flint.ml.motionbricks.MotionBricks` to the pure-anim `NeuralInbetweenComponent` without
+leaking any `flint.ml` dependency into `src/flint/anim/`:
+- Heap-pins `MotionBricks` in a fixed-capacity 1-slot heap box (`model_box`) and pre-allocates
+  an N-slot fixed-capacity `_AsyncJobBox` ring (`box_store`) so moving `MotionBricksWorker` NEVER
+  invalidates raw pointers passed to background `JobPool` workers.
 - Uses real `MotionBricks` ONNX inference when `mmm_v6_soma_fp32.onnx` weights are present.
 - Automatically falls back to deterministic procedural SOMA inbetweening (cubic Hermite root
   trajectory + `quat_slerp` joint interpolation + physically plausible 4-channel heel/toe
   contact curves) when weights are absent so headless / CI / WebGL2 environments work seamlessly.
-- Supports both non-blocking background execution on Flint's `JobPool` (`submit_async`,
-  `poll_and_commit`, `wait_and_commit`) and deterministic synchronous stepping (`pump_sync`).
+- Supports multi-entity concurrent non-blocking execution on Flint's `JobPool` (`submit_async`,
+  `poll_and_commit`, `wait_and_commit`, `submit_for_entity`, `poll_for_entity`), deterministic
+  synchronous stepping (`pump_sync`), and `MotionBricksBridgeResource` for ECS world pumping.
 """
 
 from std.atomic import Atomic, Ordering
 from std.collections import List
-from std.math import abs, cos, max, min, sin, sqrt
+from std.math import abs, cos, max, min, sin
 from flint.anim.mocap_types import (
     MbQuat,
     MbSkeleton,
@@ -30,8 +33,9 @@ from flint.anim.neural_motion import (
     NeuralMotionClip,
     NeuralTargetRequest,
 )
+from flint.app.engine_app import Resource
 from flint.core.jobs import JOB_PRIO_LOW, NO_JOB, JobPool
-from flint.ml.gpu import GpuMatmul
+from flint.ecs.world import Entity, World, comp_hash64
 from flint.ml.motionbricks import (
     MB_MAX_TOKENS,
     MB_MIN_TOKENS,
@@ -47,6 +51,7 @@ comptime WORKER_IDLE: Int64 = 0
 comptime WORKER_RUNNING: Int64 = 1
 comptime WORKER_READY: Int64 = 2
 comptime WORKER_ERROR: Int64 = 3
+comptime DEFAULT_WORKER_SLOTS: Int = 8
 
 
 @always_inline
@@ -218,21 +223,25 @@ def synthesize_procedural_inbetween(
 
 
 struct _AsyncJobBox(Movable):
-    """Heap-allocated state shared between main thread and low-priority `JobPool` worker."""
+    """Heap-pinned job state shared between main thread and low-priority `JobPool` worker."""
 
     var status: Atomic[Int64]
+    var owner_entity_bits: UInt64
+    var active_job: Int
     var context_poses: List[List[MbXform]]
     var target_poses: List[List[MbXform]]
     var cfg: MbConfig
     var generation_id: UInt64
     var fallback_frames: Int
     var use_neural: Bool
-    var model_ptr: Int  # raw address of MotionBricks when `use_neural == True`
+    var model_ptr: Int  # stable heap-pinned address of MotionBricks in `model_box[0]`
     var result_clip: NeuralMotionClip
     var last_error: String
 
     def __init__(out self):
         self.status = Atomic[Int64](WORKER_IDLE)
+        self.owner_entity_bits = 0
+        self.active_job = NO_JOB
         self.context_poses = List[List[MbXform]]()
         self.target_poses = List[List[MbXform]]()
         self.cfg = MbConfig()
@@ -269,50 +278,71 @@ def _run_motionbricks_job(ctx_addr: Int, _chunk: Int):
 
 
 # ---------------------------------------------------------------------------
-# MotionBricksWorker: Async Bridge into NeuralInbetweenComponent
+# MotionBricksWorker: Move-Safe Multi-Slot Async Bridge
 # ---------------------------------------------------------------------------
 
 
 struct MotionBricksWorker(Movable):
-    """Bridges `MotionBricks` (+ optional MAX GPU `GpuMatmul`) into `NeuralInbetweenComponent`."""
+    """Move-safe async bridge from `MotionBricks` into `NeuralInbetweenComponent`.
+
+    Both `model_box` (1-slot fixed heap storage for `MotionBricks`) and `box_store` (N-slot fixed
+    heap storage for `_AsyncJobBox`) are heap-pinned at construction and never reallocated, so
+    moving `MotionBricksWorker` never dangles pointers held by in-flight `JobPool` workers.
+    """
 
     var skeleton: MbSkeleton
-    var model: Optional[MotionBricks]
-    var gpu_stream: Optional[GpuMatmul]
+    var model_box: List[MotionBricks]  # Heap-pinned 0-or-1-element box (address invariant across moves!)
     var has_weights: Bool
     var using_gpu: Bool
     var default_fallback_frames: Int
-    var box_store: List[_AsyncJobBox]
-    var active_job: Int
+    var max_slots: Int
+    var box_store: List[_AsyncJobBox]  # Fixed-capacity N-slot ring (never resized after __init__)
     var next_generation_id: UInt64
     var jobs_submitted: Int
     var jobs_completed: Int
     var neural_generations: Int
     var fallback_generations: Int
 
-    def __init__(out self, skeleton: MbSkeleton, fallback_frames: Int = 26):
+    def __init__(
+        out self,
+        skeleton: MbSkeleton,
+        fallback_frames: Int = 26,
+        max_slots: Int = DEFAULT_WORKER_SLOTS,
+    ):
         self.skeleton = skeleton.copy()
-        self.model = None
-        self.gpu_stream = None
+        self.model_box = List[MotionBricks](capacity=1)
         self.has_weights = False
         self.using_gpu = False
         self.default_fallback_frames = max(6, min(58, fallback_frames))
-        self.box_store = List[_AsyncJobBox](capacity=1)
-        self.box_store.append(_AsyncJobBox())
-        self.active_job = NO_JOB
+        var slots = max(1, min(64, max_slots))
+        self.max_slots = slots
+        self.box_store = List[_AsyncJobBox](capacity=slots)
+        for _ in range(slots):
+            self.box_store.append(_AsyncJobBox())
         self.next_generation_id = 1
         self.jobs_submitted = 0
         self.jobs_completed = 0
         self.neural_generations = 0
         self.fallback_generations = 0
 
-    def _box_addr(self) -> Int:
-        return Int(self.box_store.unsafe_ptr()) if len(self.box_store) > 0 else 0
+    def model_addr(self) -> Int:
+        """Stable heap address of the pinned `MotionBricks` instance (0 when weights are absent)."""
+        return Int(self.model_box.unsafe_ptr()) if len(self.model_box) > 0 else 0
+
+    def box_addr(self, slot: Int = 0) -> Int:
+        """Stable heap address of `_AsyncJobBox[slot]` (invariant across moves of `MotionBricksWorker`)."""
+        if slot < 0 or slot >= len(self.box_store):
+            return 0
+        return Int(Pointer(to=self.box_store[slot]))
 
     @staticmethod
-    def procedural(skeleton: MbSkeleton, fallback_frames: Int = 26) -> MotionBricksWorker:
+    def procedural(
+        skeleton: MbSkeleton,
+        fallback_frames: Int = 26,
+        max_slots: Int = DEFAULT_WORKER_SLOTS,
+    ) -> MotionBricksWorker:
         """Create a deterministic procedural-fallback worker (zero external weights required)."""
-        return MotionBricksWorker(skeleton, fallback_frames)
+        return MotionBricksWorker(skeleton, fallback_frames, max_slots)
 
     @staticmethod
     def load(
@@ -320,42 +350,56 @@ struct MotionBricksWorker(Movable):
         skeleton: MbSkeleton,
         use_gpu: Bool = True,
         fallback_frames: Int = 26,
+        max_slots: Int = DEFAULT_WORKER_SLOTS,
     ) -> MotionBricksWorker:
-        """Load `MotionBricks` ONNX weights if present; gracefully fall back to procedural mode if absent."""
-        var worker = MotionBricksWorker(skeleton, fallback_frames)
+        """Load `MotionBricks` ONNX weights into heap-pinned storage; gracefully fall back if absent."""
+        var worker = MotionBricksWorker(skeleton, fallback_frames, max_slots)
         if onnx_path.byte_length() > 0 and file_size(onnx_path) > 0:
             try:
                 var mb = MotionBricks.load(onnx_path, skeleton, gpu=use_gpu)
                 var dev_name = mb.device()
                 worker.using_gpu = dev_name.byte_length() > 0 and dev_name != "cpu"
-                worker.model = mb^
+                worker.model_box.append(mb^)
                 worker.has_weights = True
                 return worker^
             except:
-                worker.model = None
                 worker.has_weights = False
-                worker.using_gpu = False
-        if use_gpu:
-            try:
-                worker.gpu_stream = GpuMatmul()
-                worker.using_gpu = True
-            except:
-                worker.gpu_stream = None
                 worker.using_gpu = False
         return worker^
 
-    def is_busy(self) -> Bool:
-        if len(self.box_store) == 0:
+    def is_slot_busy(self, slot: Int) -> Bool:
+        if slot < 0 or slot >= len(self.box_store):
             return False
-        return self.box_store[0].status.load[ordering=Ordering.ACQUIRE]() == WORKER_RUNNING
+        return self.box_store[slot].status.load[ordering=Ordering.ACQUIRE]() == WORKER_RUNNING
+
+    def is_slot_ready(self, slot: Int) -> Bool:
+        if slot < 0 or slot >= len(self.box_store):
+            return False
+        return self.box_store[slot].status.load[ordering=Ordering.ACQUIRE]() == WORKER_READY
+
+    def is_busy(self) -> Bool:
+        return self.is_slot_busy(0)
 
     def is_ready(self) -> Bool:
-        if len(self.box_store) == 0:
-            return False
-        return self.box_store[0].status.load[ordering=Ordering.ACQUIRE]() == WORKER_READY
+        return self.is_slot_ready(0)
 
-    def _prepare_job(mut self, mut comp: NeuralInbetweenComponent) -> Bool:
-        if len(self.box_store) == 0 or self.is_busy() or self.is_ready():
+    def _find_entity_slot(self, entity_bits: UInt64) -> Int:
+        for s in range(len(self.box_store)):
+            var st = self.box_store[s].status.load[ordering=Ordering.ACQUIRE]()
+            if st != WORKER_IDLE and self.box_store[s].owner_entity_bits == entity_bits:
+                return s
+        return -1
+
+    def _find_free_slot(self) -> Int:
+        for s in range(len(self.box_store)):
+            if self.box_store[s].status.load[ordering=Ordering.ACQUIRE]() == WORKER_IDLE:
+                return s
+        return -1
+
+    def _prepare_slot(mut self, slot: Int, entity_bits: UInt64, mut comp: NeuralInbetweenComponent) -> Bool:
+        if slot < 0 or slot >= len(self.box_store):
+            return False
+        if self.is_slot_busy(slot) or self.is_slot_ready(slot):
             return False
         if not comp.needs_refill():
             return False
@@ -363,7 +407,9 @@ struct MotionBricksWorker(Movable):
         if not req_opt:
             return False
         var req = req_opt.take()
-        ref box = self.box_store[0]
+        var pinned_model = self.model_addr()
+        ref box = self.box_store[slot]
+        box.owner_entity_bits = entity_bits
         box.context_poses = comp.ordered_context()
         box.target_poses = req.target_poses.copy()
         box.cfg = MbConfig()
@@ -373,53 +419,19 @@ struct MotionBricksWorker(Movable):
         box.generation_id = self.next_generation_id
         self.next_generation_id += 1
         box.fallback_frames = self.default_fallback_frames
-        box.use_neural = self.has_weights and Bool(self.model)
-        if box.use_neural:
-            box.model_ptr = Int(Pointer(to=self.model.value()))
-        else:
-            box.model_ptr = 0
+        box.use_neural = self.has_weights and pinned_model != 0
+        box.model_ptr = pinned_model if box.use_neural else 0
         box.status.store[ordering=Ordering.RELEASE](WORKER_RUNNING)
         self.jobs_submitted += 1
         return True
 
-    def submit_async(mut self, mut pool: JobPool, mut comp: NeuralInbetweenComponent) -> Bool:
-        """If `comp.needs_refill()`, dispatch an async low-priority `JobPool` task."""
-        if not self._prepare_job(comp):
+    def _finish_slot_commit(mut self, slot: Int, mut comp: NeuralInbetweenComponent) -> Bool:
+        if slot < 0 or slot >= len(self.box_store):
             return False
-        var handle = pool.create(_run_motionbricks_job, self._box_addr(), chunks=1)
-        self.active_job = handle
-        pool.submit(handle, priority=JOB_PRIO_LOW)
-        return True
-
-    def poll_and_commit(mut self, mut pool: JobPool, mut comp: NeuralInbetweenComponent) -> Bool:
-        """Non-blocking poll: when async generation completes, commit to `comp` back buffer."""
-        if len(self.box_store) == 0 or not self.is_ready():
-            return False
-        if self.active_job != NO_JOB:
-            pool.wait(self.active_job)
-            self.active_job = NO_JOB
-        return self._finish_commit(comp)
-
-    def wait_and_commit(mut self, mut pool: JobPool, mut comp: NeuralInbetweenComponent) -> Bool:
-        """Block until any in-flight async job finishes and commit its clip to `comp`."""
-        if self.active_job != NO_JOB:
-            pool.wait(self.active_job)
-            self.active_job = NO_JOB
-        if not self.is_ready():
-            return False
-        return self._finish_commit(comp)
-
-    def pump_sync(mut self, mut comp: NeuralInbetweenComponent) -> Bool:
-        """Synchronous refill helper (ideal for headless deterministic testing)."""
-        if not self._prepare_job(comp):
-            return False
-        _run_motionbricks_job(self._box_addr(), 0)
-        return self._finish_commit(comp)
-
-    def _finish_commit(mut self, mut comp: NeuralInbetweenComponent) -> Bool:
-        ref box = self.box_store[0]
+        ref box = self.box_store[slot]
         var clip = box.result_clip.copy()
         box.result_clip = NeuralMotionClip()
+        box.owner_entity_bits = 0
         box.status.store[ordering=Ordering.RELEASE](WORKER_IDLE)
         self.jobs_completed += 1
         if clip.from_neural_model:
@@ -428,3 +440,140 @@ struct MotionBricksWorker(Movable):
             self.fallback_generations += 1
         comp.commit_back_buffer(clip^)
         return True
+
+    # --- Single-character convenience API (slot 0) ---
+
+    def submit_async(mut self, mut pool: JobPool, mut comp: NeuralInbetweenComponent) -> Bool:
+        """If `comp.needs_refill()`, dispatch an async low-priority `JobPool` task on slot 0."""
+        if not self._prepare_slot(0, 0, comp):
+            return False
+        var handle = pool.create(_run_motionbricks_job, self.box_addr(0), chunks=1)
+        self.box_store[0].active_job = handle
+        pool.submit(handle, priority=JOB_PRIO_LOW)
+        return True
+
+    def poll_and_commit(mut self, mut pool: JobPool, mut comp: NeuralInbetweenComponent) -> Bool:
+        """Non-blocking poll on slot 0: when async generation completes, commit to `comp` back buffer."""
+        if len(self.box_store) == 0 or not self.is_slot_ready(0):
+            return False
+        if self.box_store[0].active_job != NO_JOB:
+            pool.wait(self.box_store[0].active_job)
+            self.box_store[0].active_job = NO_JOB
+        return self._finish_slot_commit(0, comp)
+
+    def wait_and_commit(mut self, mut pool: JobPool, mut comp: NeuralInbetweenComponent) -> Bool:
+        """Block until slot 0's in-flight async job finishes and commit its clip to `comp`."""
+        if len(self.box_store) == 0:
+            return False
+        if self.box_store[0].active_job != NO_JOB:
+            pool.wait(self.box_store[0].active_job)
+            self.box_store[0].active_job = NO_JOB
+        if not self.is_slot_ready(0):
+            return False
+        return self._finish_slot_commit(0, comp)
+
+    def pump_sync(mut self, mut comp: NeuralInbetweenComponent) -> Bool:
+        """Synchronous refill helper (ideal for headless deterministic testing)."""
+        if not self._prepare_slot(0, 0, comp):
+            return False
+        _run_motionbricks_job(self.box_addr(0), 0)
+        return self._finish_slot_commit(0, comp)
+
+    # --- Multi-entity N-slot concurrent API ---
+
+    def submit_for_entity(
+        mut self,
+        mut pool: JobPool,
+        entity_bits: UInt64,
+        mut comp: NeuralInbetweenComponent,
+    ) -> Bool:
+        """Dispatch an async generation job for `entity_bits` into any free slot."""
+        if self._find_entity_slot(entity_bits) >= 0:
+            return False
+        var slot = self._find_free_slot()
+        if slot < 0:
+            return False
+        if not self._prepare_slot(slot, entity_bits, comp):
+            return False
+        var handle = pool.create(_run_motionbricks_job, self.box_addr(slot), chunks=1)
+        self.box_store[slot].active_job = handle
+        pool.submit(handle, priority=JOB_PRIO_LOW)
+        return True
+
+    def poll_for_entity(
+        mut self,
+        mut pool: JobPool,
+        entity_bits: UInt64,
+        mut comp: NeuralInbetweenComponent,
+    ) -> Bool:
+        """Non-blocking commit of a completed generation belonging to `entity_bits`."""
+        var slot = self._find_entity_slot(entity_bits)
+        if slot < 0 or not self.is_slot_ready(slot):
+            return False
+        if self.box_store[slot].active_job != NO_JOB:
+            pool.wait(self.box_store[slot].active_job)
+            self.box_store[slot].active_job = NO_JOB
+        return self._finish_slot_commit(slot, comp)
+
+    def wait_for_entity(
+        mut self,
+        mut pool: JobPool,
+        entity_bits: UInt64,
+        mut comp: NeuralInbetweenComponent,
+    ) -> Bool:
+        """Block until `entity_bits`'s in-flight generation finishes and commit its clip."""
+        var slot = self._find_entity_slot(entity_bits)
+        if slot < 0:
+            return False
+        if self.box_store[slot].active_job != NO_JOB:
+            pool.wait(self.box_store[slot].active_job)
+            self.box_store[slot].active_job = NO_JOB
+        if not self.is_slot_ready(slot):
+            return False
+        return self._finish_slot_commit(slot, comp)
+
+    def wait_all(mut self, mut pool: JobPool):
+        """Drain all in-flight `JobPool` jobs cleanly before shutdown."""
+        for s in range(len(self.box_store)):
+            if self.box_store[s].active_job != NO_JOB:
+                pool.wait(self.box_store[s].active_job)
+                self.box_store[s].active_job = NO_JOB
+
+
+# ---------------------------------------------------------------------------
+# ECS Resource Wrapper (Opt-In ML Bridge; keeps flint.anim 100% ML-free)
+# ---------------------------------------------------------------------------
+
+
+struct MotionBricksBridgeResource(Resource):
+    """ECS `Resource` pumping all `NeuralInbetweenComponent` entities via `MotionBricksWorker`."""
+
+    comptime RESOURCE_ID: UInt64 = comp_hash64("flint.ml.MotionBricksBridgeResource")
+    var worker: MotionBricksWorker
+
+    def __init__(out self, var worker: MotionBricksWorker):
+        self.worker = worker^
+
+    def pump_world(mut self, mut world: World, mut pool: JobPool, sync_fallback: Bool = False) -> Int:
+        """Poll ready clips and submit new async refills for all `NeuralInbetweenComponent` entities."""
+        var mask = world.bit_for[NeuralInbetweenComponent]()
+        var entities = world.query_entities(mask)
+        var committed = 0
+        for i in range(len(entities)):
+            var e = entities[i]
+            var bits = e.to_bits()
+            var nm_opt = world.get_ptr_mut[NeuralInbetweenComponent](e)
+            if not nm_opt:
+                continue
+            ref nm = nm_opt.value()[unsafe_offset=0]
+            if not nm.enabled:
+                continue
+            if self.worker.poll_for_entity(pool, bits, nm):
+                committed += 1
+            if nm.needs_refill():
+                if sync_fallback or pool.workers <= 0:
+                    if self.worker.pump_sync(nm):
+                        committed += 1
+                else:
+                    _ = self.worker.submit_for_entity(pool, bits, nm)
+        return committed

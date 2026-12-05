@@ -21,7 +21,7 @@ from std.utils import StaticTuple
 from max.gpu import global_idx
 from max.gpu.host import DeviceBuffer, DeviceContext, HostBuffer
 from flint.core.math import Vec3
-from flint.ml.gpu import FP, _dptr
+from flint.ml.gpu import FP, _dptr, max_stream_handle
 
 # ---------------------------------------------------------------------------
 # NRC Architecture Constants
@@ -372,6 +372,22 @@ struct NeuralRadianceCache(Movable):
     var hash_steps: List[Int]
     var stamp_counter: Int
 
+    # Persistent shared MAX GPU DeviceContext & resident buffers (no per-call DeviceContext creation)
+    var gpu_ctx: Optional[DeviceContext]
+    var gpu_stream: Int
+    var d_hash: Optional[DeviceBuffer[DType.float32]]
+    var d_mlp: Optional[DeviceBuffer[DType.float32]]
+    var h_hash: Optional[HostBuffer[DType.float32]]
+    var h_mlp: Optional[HostBuffer[DType.float32]]
+    var d_q: Optional[DeviceBuffer[DType.float32]]
+    var d_out: Optional[DeviceBuffer[DType.float32]]
+    var h_q: Optional[HostBuffer[DType.float32]]
+    var h_out: Optional[HostBuffer[DType.float32]]
+    var gpu_q_cap: Int
+    var gpu_weights_dirty: Bool
+    var gpu_weights_ema: Bool
+    var gpu_weight_uploads: Int
+
     def __init__(
         out self,
         hash_size: Int = NRC_DEFAULT_HASH_SIZE,
@@ -407,7 +423,40 @@ struct NeuralRadianceCache(Movable):
         self.hash_steps = List[Int](length=htotal, fill=0)
         self.stamp_counter = 0
 
+        self.gpu_ctx = None
+        self.gpu_stream = 0
+        self.d_hash = None
+        self.d_mlp = None
+        self.h_hash = None
+        self.h_mlp = None
+        self.d_q = None
+        self.d_out = None
+        self.h_q = None
+        self.h_out = None
+        self.gpu_q_cap = 0
+        self.gpu_weights_dirty = True
+        self.gpu_weights_ema = True
+        self.gpu_weight_uploads = 0
+
         self._init_weights(seed)
+
+    def attach_gpu_context(mut self, ctx: DeviceContext):
+        """Attach a shared persistent MAX GPU `DeviceContext` (reused across all GPU inference calls)."""
+        self.gpu_ctx = ctx
+        self.gpu_stream = max_stream_handle(ctx)
+        self.d_hash = None
+        self.d_mlp = None
+        self.h_hash = None
+        self.h_mlp = None
+        self.d_q = None
+        self.d_out = None
+        self.h_q = None
+        self.h_out = None
+        self.gpu_q_cap = 0
+        self.gpu_weights_dirty = True
+
+    def stream_handle(self) -> Int:
+        return self.gpu_stream
 
     def _init_weights(mut self, seed: UInt32):
         var rng = seed if seed != 0 else UInt32(0x13579BDF)
@@ -442,6 +491,7 @@ struct NeuralRadianceCache(Movable):
             self.mlp_ema[i] = v
         self.step = 0
         self.stamp_counter = 0
+        self.gpu_weights_dirty = True
 
     def reset_on_scene_cut(mut self, seed: UInt32 = 0x5EED1234):
         """Instant cache wipe on camera/scene cut so stale GI never ghosts across cuts."""
@@ -523,47 +573,54 @@ struct NeuralRadianceCache(Movable):
             out.append(self.infer_single(queries[i], use_ema=use_ema))
         return out^
 
-    def infer_batch_gpu(self, queries: List[NrcQuery], use_ema: Bool = True) raises -> List[Vec3]:
-        """Batch MAX GPU inference executing `_nrc_infer_gpu_kernel` on `DeviceContext`."""
-        var n = len(queries)
-        if n == 0:
-            return List[Vec3]()
-        var packed = pack_queries_f32(queries)
-        var ctx = DeviceContext()
+    def _ensure_gpu_weights(mut self, use_ema: Bool) raises:
+        if not self.gpu_ctx:
+            var ctx = DeviceContext()
+            self.gpu_stream = max_stream_handle(ctx)
+            self.gpu_ctx = ctx^
+        ref ctx = self.gpu_ctx.value()
         var htotal = len(self.hash_live)
+        if not self.d_hash or not self.d_mlp:
+            self.h_hash = ctx.enqueue_create_host_buffer[DType.float32](htotal)
+            self.h_mlp = ctx.enqueue_create_host_buffer[DType.float32](NRC_MLP_PARAM_COUNT)
+            self.d_hash = ctx.enqueue_create_buffer[DType.float32](htotal)
+            self.d_mlp = ctx.enqueue_create_buffer[DType.float32](NRC_MLP_PARAM_COUNT)
+            ctx.synchronize()
+            self.gpu_weights_dirty = True
+        if self.gpu_weights_dirty or self.gpu_weights_ema != use_ema:
+            var hash_src = Int(self.hash_ema.unsafe_ptr() if use_ema else self.hash_live.unsafe_ptr())
+            var mlp_src = Int(self.mlp_ema.unsafe_ptr() if use_ema else self.mlp_live.unsafe_ptr())
+            _ = external_call["memcpy", Int](Int(self.h_hash.value().unsafe_ptr()), hash_src, htotal * 4)
+            _ = external_call["memcpy", Int](Int(self.h_mlp.value().unsafe_ptr()), mlp_src, NRC_MLP_PARAM_COUNT * 4)
+            ctx.enqueue_copy(self.d_hash.value(), self.h_hash.value())
+            ctx.enqueue_copy(self.d_mlp.value(), self.h_mlp.value())
+            self.gpu_weights_dirty = False
+            self.gpu_weights_ema = use_ema
+            self.gpu_weight_uploads += 1
 
-        var h_q = ctx.enqueue_create_host_buffer[DType.float32](n * 10)
-        var h_hash = ctx.enqueue_create_host_buffer[DType.float32](htotal)
-        var h_mlp = ctx.enqueue_create_host_buffer[DType.float32](NRC_MLP_PARAM_COUNT)
-        var h_out = ctx.enqueue_create_host_buffer[DType.float32](n * 3)
-        var d_q = ctx.enqueue_create_buffer[DType.float32](n * 10)
-        var d_hash = ctx.enqueue_create_buffer[DType.float32](htotal)
-        var d_mlp = ctx.enqueue_create_buffer[DType.float32](NRC_MLP_PARAM_COUNT)
-        var d_out = ctx.enqueue_create_buffer[DType.float32](n * 3)
-        ctx.synchronize()
-
-        _ = external_call["memcpy", Int](Int(h_q.unsafe_ptr()), Int(packed.unsafe_ptr()), n * 10 * 4)
-        var _ka_packed = Int(Pointer(to=packed))
-        _ = _ka_packed
-        var hash_src = Int(self.hash_ema.unsafe_ptr() if use_ema else self.hash_live.unsafe_ptr())
-        var mlp_src = Int(self.mlp_ema.unsafe_ptr() if use_ema else self.mlp_live.unsafe_ptr())
-        _ = external_call["memcpy", Int](Int(h_hash.unsafe_ptr()), hash_src, htotal * 4)
-        _ = external_call["memcpy", Int](Int(h_mlp.unsafe_ptr()), mlp_src, NRC_MLP_PARAM_COUNT * 4)
-
-        ctx.enqueue_copy(d_q, h_q)
-        ctx.enqueue_copy(d_hash, h_hash)
-        ctx.enqueue_copy(d_mlp, h_mlp)
-
+    def infer_device_buffers_gpu(
+        mut self,
+        d_queries: FP,
+        d_out: FP,
+        n: Int,
+        use_ema: Bool = True,
+        sync: Bool = False,
+    ) raises:
+        """Run `_nrc_infer_gpu_kernel` directly on GPU device pointers (zero-copy `SharedGpuBuffer` compatible)."""
+        if n <= 0:
+            return
+        self._ensure_gpu_weights(use_ema)
+        ref ctx = self.gpu_ctx.value()
         var ex = max(Float32(1.0e-3), self.bbox_max.x - self.bbox_min.x)
         var ey = max(Float32(1.0e-3), self.bbox_max.y - self.bbox_min.y)
         var ez = max(Float32(1.0e-3), self.bbox_max.z - self.bbox_min.z)
         var block = 128
         var grid = (n + block - 1) // block
         ctx.enqueue_function[_nrc_infer_gpu_kernel](
-            _dptr(d_q),
-            _dptr(d_hash),
-            _dptr(d_mlp),
-            _dptr(d_out),
+            d_queries,
+            _dptr(self.d_hash.value()),
+            _dptr(self.d_mlp.value()),
+            d_out,
             Int32(n),
             Int32(self.hash_size),
             self.bbox_min.x,
@@ -577,9 +634,41 @@ struct NeuralRadianceCache(Movable):
             grid_dim=grid,
             block_dim=block,
         )
-        ctx.enqueue_copy(h_out, d_out)
+        if sync:
+            ctx.synchronize()
+
+    def infer_batch_gpu(mut self, queries: List[NrcQuery], use_ema: Bool = True) raises -> List[Vec3]:
+        """Batch MAX GPU inference reusing the persistent shared `DeviceContext` and resident weights."""
+        var n = len(queries)
+        if n == 0:
+            return List[Vec3]()
+        var packed = pack_queries_f32(queries)
+        self._ensure_gpu_weights(use_ema)
+        ref ctx = self.gpu_ctx.value()
+        if n > self.gpu_q_cap or not self.d_q or not self.d_out:
+            self.gpu_q_cap = max(n, 64)
+            self.h_q = ctx.enqueue_create_host_buffer[DType.float32](self.gpu_q_cap * 10)
+            self.h_out = ctx.enqueue_create_host_buffer[DType.float32](self.gpu_q_cap * 3)
+            self.d_q = ctx.enqueue_create_buffer[DType.float32](self.gpu_q_cap * 10)
+            self.d_out = ctx.enqueue_create_buffer[DType.float32](self.gpu_q_cap * 3)
+            ctx.synchronize()
+
+        _ = external_call["memcpy", Int](Int(self.h_q.value().unsafe_ptr()), Int(packed.unsafe_ptr()), n * 10 * 4)
+        var _ka_packed = Int(Pointer(to=packed))
+        _ = _ka_packed
+
+        ctx.enqueue_copy(
+            self.d_q.value().create_sub_buffer[DType.float32](0, n * 10),
+            self.h_q.value().create_sub_buffer[DType.float32](0, n * 10),
+        )
+        self.infer_device_buffers_gpu(_dptr(self.d_q.value()), _dptr(self.d_out.value()), n, use_ema=use_ema, sync=False)
+        ctx.enqueue_copy(
+            self.h_out.value().create_sub_buffer[DType.float32](0, n * 3),
+            self.d_out.value().create_sub_buffer[DType.float32](0, n * 3),
+        )
         ctx.synchronize()
 
+        ref h_out = self.h_out.value()
         var out = List[Vec3](capacity=n)
         for i in range(n):
             out.append(Vec3(h_out[i * 3], h_out[i * 3 + 1], h_out[i * 3 + 2]))
@@ -597,6 +686,7 @@ struct NeuralRadianceCache(Movable):
 
         self.step += 1
         self.stamp_counter += 1
+        self.gpu_weights_dirty = True
         var cur_stamp = self.stamp_counter
         var inv_batch = Float32(1.0) / Float32(batch_n)
 

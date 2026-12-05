@@ -1,25 +1,35 @@
 """Differentiable Photo-to-Procedural PBR Material Inverse Fitter (`flint.ml.diff_material`).
 
-Pure-Mojo 1.2 differentiable procedural PBR basis + analytic GGX forward/backward gradients,
-multi-start Adam optimizer (MAX GPU + deterministic CPU backend), and `<2 KB`
-`ProceduralMaterialRecipe` exporting directly to `TexCanvas`, `MaterialAsset`, and F6 `TweakPanel`:
-- 32-parameter continuous procedural genome (`GENOME_DIM = 32`):
-  - Tileable FBM, ridged noise, smooth-min Voronoi, anisotropic brushed streaks, smooth brick/tile
-  - Sobel height-to-normal (`normal_strength`), 3-stop color ramp, roughness/metallic curves, clearcoat
-- Analytic reverse-mode GGX + height-field gradients (`eval_render_and_grad`)
-- Multi-start Adam with cosine LR annealing (`fit_material_from_rgb`) on MAX GPU or deterministic CPU
-- `<2 KB` JSON serializer (`to_json` / `from_json`) + direct `TexCanvas` / `MaterialAsset` / `TweakPanel` export.
+Pure-Mojo 1.2 differentiable procedural PBR basis + full 32-parameter analytic GGX/height
+forward/backward kernels, batched multi-start Adam optimizer running end-to-end on a persistent
+MAX GPU `DeviceContext` (with deterministic CPU fallback), pure-Mojo PNG/JPEG photo loading, and
+`<2 KB` `ProceduralMaterialRecipe` exporting directly to `TexCanvas`, `MaterialAsset`, and F6
+`TweakPanel`:
+- 32-parameter continuous procedural genome (`GENOME_DIM = 32`), ALL 32 parameters unfrozen and
+  smoothly differentiated analytically (including `P_FBM_FREQ`, `P_RIDGED_FREQ`, `P_VORONOI_FREQ`,
+  `P_STREAK_ANISO`, `P_BRICK_COLS`, `P_BRICK_ROWS`, `P_MORTAR_WIDTH`, plus full GGX `dD/dr` + `dG/dr`).
+- Batched MAX GPU forward + analytic-backward shared-memory reduction (`_diff_material_grad_gpu_kernel`)
+  + GPU-resident Adam (`_diff_material_adam_gpu_kernel`) executing all starts simultaneously on a
+  shared persistent `DeviceContext`.
+- Pure-Mojo PNG & JPEG photo loader (`load_image_rgb_linear`, `fit_material_from_image_file`).
+- `<2 KB` JSON serializer (`to_json` / `from_json`) + direct `TexCanvas` / `MaterialAsset` / `TweakPanel`.
 """
 
 from std.collections import List
 from std.ffi import external_call
 from std.math import abs, cos, exp, floor, isfinite, log, max, min, sin, sqrt
-from max.gpu import global_idx
+from std.memory import stack_allocation
+from std.utils import StaticTuple
+from max.gpu import barrier, block_idx, global_idx, thread_idx
 from max.gpu.host import DeviceBuffer, DeviceContext, HostBuffer
+from max.gpu.memory import AddressSpace
+from flint.assets.image import NativeImage, decode_png, srgb_u8_to_linear
+from flint.assets.jpeg import decode_jpeg
 from flint.assets.json import parse_json
 from flint.core.math import Vec3
 from flint.devtools.tweaks import TweakPanel
-from flint.ml.gpu import FP, _dptr
+from flint.ml.gpu import FP, _dptr, max_stream_handle
+from flint.platform.os import read_bytes
 from flint.procedural.textures import (
     TEX_KIND_ALBEDO,
     TEX_KIND_NORMAL,
@@ -41,6 +51,7 @@ from flint.render.material_graph import (
 comptime GENOME_DIM: Int = 32
 comptime PI_F32: Float32 = 3.14159265
 comptime TWO_PI_F32: Float32 = 6.28318530
+comptime _GPU_GRAD_BLOCK: Int = 128
 
 comptime P_BASE_SCALE: Int = 0
 comptime P_FBM_WEIGHT: Int = 1
@@ -113,50 +124,66 @@ def _hash2(ix: Int, iy: Int, period: Int) -> Float32:
 
 
 @always_inline
-def _periodic_value_noise(u: Float32, v: Float32, period_f: Float32) -> Float32:
-    """Seamlessly tileable smooth C2 periodic value noise on `[0, 1)^2`."""
-    var p = max(2, Int(floor(period_f + Float32(0.5))))
-    var pf = Float32(p)
+def _periodic_value_noise_int(u: Float32, v: Float32, p: Int) -> Float32:
+    """Seamlessly tileable C2 periodic value noise at integer period `p`."""
+    var pp = max(2, p)
+    var pf = Float32(pp)
     var x = (u - floor(u)) * pf
     var y = (v - floor(v)) * pf
     var x0 = Int(floor(x))
     var y0 = Int(floor(y))
     var fx = x - Float32(x0)
     var fy = y - Float32(y0)
-    # Quintic smoothstep
     var sx = fx * fx * fx * (fx * (fx * Float32(6.0) - Float32(15.0)) + Float32(10.0))
     var sy = fy * fy * fy * (fy * (fy * Float32(6.0) - Float32(15.0)) + Float32(10.0))
-    var n00 = _hash2(x0, y0, p)
-    var n10 = _hash2(x0 + 1, y0, p)
-    var n01 = _hash2(x0, y0 + 1, p)
-    var n11 = _hash2(x0 + 1, y0 + 1, p)
+    var n00 = _hash2(x0, y0, pp)
+    var n10 = _hash2(x0 + 1, y0, pp)
+    var n01 = _hash2(x0, y0 + 1, pp)
+    var n11 = _hash2(x0 + 1, y0 + 1, pp)
     var nx0 = n00 + (n10 - n00) * sx
     var nx1 = n01 + (n11 - n01) * sx
     return nx0 + (nx1 - nx0) * sy
 
 
 @always_inline
-def _eval_basis_fbm(u: Float32, v: Float32, freq: Float32) -> Float32:
-    var f0 = max(Float32(2.0), min(Float32(24.0), freq))
-    var a0 = _periodic_value_noise(u, v, f0)
-    var a1 = _periodic_value_noise(u + Float32(0.17), v + Float32(0.31), f0 * Float32(2.0))
-    var a2 = _periodic_value_noise(u + Float32(0.43), v + Float32(0.19), f0 * Float32(4.0))
-    return (a0 * Float32(0.5714286) + a1 * Float32(0.2857143) + a2 * Float32(0.1428571))
+def _periodic_value_noise_val_deriv(u: Float32, v: Float32, period_f: Float32) -> Tuple[Float32, Float32]:
+    """Smoothly differentiable tileable periodic value noise returning `(value, d_val / d_period)`."""
+    var pf = _clamp(period_f, Float32(2.0), Float32(48.0))
+    var p0 = Int(floor(pf))
+    var frac = pf - Float32(p0)
+    var n0 = _periodic_value_noise_int(u, v, p0)
+    var n1 = _periodic_value_noise_int(u, v, p0 + 1)
+    return n0 + (n1 - n0) * frac, n1 - n0
 
 
 @always_inline
-def _eval_basis_ridged(u: Float32, v: Float32, freq: Float32) -> Float32:
-    var f = _eval_basis_fbm(u + Float32(0.29), v + Float32(0.61), freq)
+def _eval_basis_fbm_wd(u: Float32, v: Float32, freq: Float32) -> Tuple[Float32, Float32]:
+    """Differentiable 3-octave tileable FBM returning `(val, d_val / d_freq)`."""
+    var f0 = _clamp(freq, Float32(2.0), Float32(12.0))
+    var a0, d0 = _periodic_value_noise_val_deriv(u, v, f0)
+    var a1, d1 = _periodic_value_noise_val_deriv(u + Float32(0.17), v + Float32(0.31), f0 * Float32(2.0))
+    var a2, d2 = _periodic_value_noise_val_deriv(u + Float32(0.43), v + Float32(0.19), f0 * Float32(4.0))
+    var val = a0 * Float32(0.5714286) + a1 * Float32(0.2857143) + a2 * Float32(0.1428571)
+    var df = d0 * Float32(0.5714286) + d1 * Float32(0.5714286) + d2 * Float32(0.5714284)
+    return val, df
+
+
+@always_inline
+def _eval_basis_ridged_wd(u: Float32, v: Float32, freq: Float32) -> Tuple[Float32, Float32]:
+    """Differentiable ridged multifractal returning `(val, d_val / d_freq)`."""
+    var f, df = _eval_basis_fbm_wd(u + Float32(0.29), v + Float32(0.61), freq)
     var centered = Float32(2.0) * f - Float32(1.0)
     var smooth_abs = sqrt(centered * centered + Float32(1.0e-3))
-    return _clamp(Float32(1.0) - smooth_abs, Float32(0.0), Float32(1.0))
+    var val = _clamp(Float32(1.0) - smooth_abs, Float32(0.0), Float32(1.0))
+    var dval_df = -(Float32(2.0) * centered / smooth_abs)
+    return val, dval_df * df
 
 
 @always_inline
-def _eval_basis_voronoi(u: Float32, v: Float32, freq: Float32) -> Float32:
-    """Smooth-min tileable Voronoi cellular distance in `[0, 1]`."""
-    var p = max(2, min(16, Int(floor(freq + Float32(0.5)))))
-    var pf = Float32(p)
+def _eval_basis_voronoi_int(u: Float32, v: Float32, p: Int) -> Float32:
+    """Smooth-min tileable Voronoi cellular distance at integer frequency `p`."""
+    var pp = max(2, min(16, p))
+    var pf = Float32(pp)
     var x = (u - floor(u)) * pf
     var y = (v - floor(v)) * pf
     var ix = Int(floor(x))
@@ -167,8 +194,8 @@ def _eval_basis_voronoi(u: Float32, v: Float32, freq: Float32) -> Float32:
         for dx in range(-1, 2):
             var cx = ix + dx
             var cy = iy + dy
-            var jx = Float32(cx) + Float32(0.15) + Float32(0.70) * _hash2(cx * 3 + 7, cy * 5 + 11, p * 7 + 1)
-            var jy = Float32(cy) + Float32(0.15) + Float32(0.70) * _hash2(cx * 11 + 13, cy * 7 + 17, p * 11 + 1)
+            var jx = Float32(cx) + Float32(0.15) + Float32(0.70) * _hash2(cx * 3 + 7, cy * 5 + 11, pp * 7 + 1)
+            var jy = Float32(cy) + Float32(0.15) + Float32(0.70) * _hash2(cx * 11 + 13, cy * 7 + 17, pp * 11 + 1)
             var ddx = x - jx
             var ddy = y - jy
             var dist = sqrt(ddx * ddx + ddy * ddy + Float32(1.0e-4))
@@ -178,31 +205,88 @@ def _eval_basis_voronoi(u: Float32, v: Float32, freq: Float32) -> Float32:
 
 
 @always_inline
-def _eval_basis_streaks(u: Float32, v: Float32, aniso: Float32) -> Float32:
-    """Tileable anisotropic brushed-metal / wood streaks."""
-    var k_u = max(Float32(1.0), min(Float32(16.0), aniso))
-    var wave1 = Float32(0.5) + Float32(0.5) * sin(TWO_PI_F32 * (v * Float32(6.0) + Float32(0.12) * sin(TWO_PI_F32 * u * k_u)))
-    var wave2 = Float32(0.5) + Float32(0.5) * cos(TWO_PI_F32 * (v * Float32(12.0) + Float32(0.08) * cos(TWO_PI_F32 * u * Float32(2.0))))
-    var fine = _periodic_value_noise(u, v * Float32(4.0), Float32(6.0))
-    return Float32(0.45) * wave1 + Float32(0.30) * wave2 + Float32(0.25) * fine
+def _eval_basis_voronoi_wd(u: Float32, v: Float32, freq: Float32) -> Tuple[Float32, Float32]:
+    """Smoothly differentiable tileable Voronoi returning `(val, d_val / d_freq)`."""
+    var f = _clamp(freq, Float32(2.0), Float32(12.0))
+    var p0 = Int(floor(f))
+    var frac = f - Float32(p0)
+    var v0 = _eval_basis_voronoi_int(u, v, p0)
+    var v1 = _eval_basis_voronoi_int(u, v, p0 + 1)
+    return v0 + (v1 - v0) * frac, v1 - v0
 
 
 @always_inline
-def _eval_basis_brick(u: Float32, v: Float32, cols: Float32, rows: Float32, mortar: Float32) -> Float32:
-    """Smooth differentiable staggered brick/tile height field."""
-    var c = max(Float32(2.0), min(Float32(12.0), floor(cols + Float32(0.5))))
-    var r = max(Float32(2.0), min(Float32(12.0), floor(rows + Float32(0.5))))
-    var m = _clamp(mortar, Float32(0.02), Float32(0.25))
-    var vy = (v - floor(v)) * r
+def _eval_basis_streaks_wd(u: Float32, v: Float32, aniso: Float32) -> Tuple[Float32, Float32]:
+    """Tileable anisotropic brushed-metal / wood streaks returning `(val, d_val / d_aniso)`."""
+    var k_u = _clamp(aniso, Float32(1.0), Float32(10.0))
+    var inner = TWO_PI_F32 * u * k_u
+    var arg1 = TWO_PI_F32 * (v * Float32(6.0) + Float32(0.12) * sin(inner))
+    var wave1 = Float32(0.5) + Float32(0.5) * sin(arg1)
+    var wave2 = Float32(0.5) + Float32(0.5) * cos(TWO_PI_F32 * (v * Float32(12.0) + Float32(0.08) * cos(TWO_PI_F32 * u * Float32(2.0))))
+    var fine = _periodic_value_noise_int(u, v * Float32(4.0), 6)
+    var val = Float32(0.45) * wave1 + Float32(0.30) * wave2 + Float32(0.25) * fine
+    var d_wave1 = Float32(0.5) * cos(arg1) * TWO_PI_F32 * Float32(0.12) * cos(inner) * TWO_PI_F32 * u
+    return val, Float32(0.45) * d_wave1
+
+
+@always_inline
+def _eval_basis_brick_int_wd(
+    u: Float32,
+    v: Float32,
+    c: Int,
+    r: Int,
+    m: Float32,
+) -> Tuple[Float32, Float32]:
+    """Differentiable brick cell at integer `(c, r)` returning `(val, d_val / d_mortar)`."""
+    var cf = Float32(max(2, min(12, c)))
+    var rf = Float32(max(2, min(12, r)))
+    var vy = (v - floor(v)) * rf
     var row_idx = Int(floor(vy))
     var fy = vy - Float32(row_idx)
     var shift = Float32(0.5) if (row_idx & 1) != 0 else Float32(0.0)
-    var ux = (u - floor(u)) * c + shift
+    var ux = (u - floor(u)) * cf + shift
     var fx = ux - floor(ux)
     var sharp: Float32 = 36.0
-    var mx = _sigmoid((fx - m) * sharp) * _sigmoid((Float32(1.0) - m - fx) * sharp)
-    var my = _sigmoid((fy - m) * sharp) * _sigmoid((Float32(1.0) - m - fy) * sharp)
-    return mx * my
+    var sx0 = _sigmoid((fx - m) * sharp)
+    var sx1 = _sigmoid((Float32(1.0) - m - fx) * sharp)
+    var sy0 = _sigmoid((fy - m) * sharp)
+    var sy1 = _sigmoid((Float32(1.0) - m - fy) * sharp)
+    var mx = sx0 * sx1
+    var my = sy0 * sy1
+    var dmx_dm = -sharp * (sx0 * (Float32(1.0) - sx0) * sx1 + sx0 * sx1 * (Float32(1.0) - sx1))
+    var dmy_dm = -sharp * (sy0 * (Float32(1.0) - sy0) * sy1 + sy0 * sy1 * (Float32(1.0) - sy1))
+    return mx * my, dmx_dm * my + mx * dmy_dm
+
+
+@always_inline
+def _eval_basis_brick_wd(
+    u: Float32,
+    v: Float32,
+    cols: Float32,
+    rows: Float32,
+    mortar: Float32,
+) -> Tuple[Float32, Float32, Float32, Float32]:
+    """Smoothly differentiable staggered brick returning `(val, d/d_cols, d/d_rows, d/d_mortar)`."""
+    var cf = _clamp(cols, Float32(2.0), Float32(10.0))
+    var rf = _clamp(rows, Float32(2.0), Float32(10.0))
+    var m = _clamp(mortar, Float32(0.03), Float32(0.22))
+    var c0 = Int(floor(cf))
+    var r0 = Int(floor(rf))
+    var fc = cf - Float32(c0)
+    var fr = rf - Float32(r0)
+    var b00, dm00 = _eval_basis_brick_int_wd(u, v, c0, r0, m)
+    var b10, dm10 = _eval_basis_brick_int_wd(u, v, c0 + 1, r0, m)
+    var b01, dm01 = _eval_basis_brick_int_wd(u, v, c0, r0 + 1, m)
+    var b11, dm11 = _eval_basis_brick_int_wd(u, v, c0 + 1, r0 + 1, m)
+    var b0 = b00 + (b10 - b00) * fc
+    var b1 = b01 + (b11 - b01) * fc
+    var val = b0 + (b1 - b0) * fr
+    var d_cols = (b10 - b00) * (Float32(1.0) - fr) + (b11 - b01) * fr
+    var d_rows = b1 - b0
+    var dm0 = dm00 + (dm10 - dm00) * fc
+    var dm1 = dm01 + (dm11 - dm01) * fc
+    var d_mortar = dm0 + (dm1 - dm0) * fr
+    return val, d_cols, d_rows, d_mortar
 
 
 # ---------------------------------------------------------------------------
@@ -210,6 +294,7 @@ def _eval_basis_brick(u: Float32, v: Float32, cols: Float32, rows: Float32, mort
 # ---------------------------------------------------------------------------
 
 
+@always_inline
 def _param_lo(idx: Int) -> Float32:
     if idx == P_BASE_SCALE:
         return Float32(0.5)
@@ -246,6 +331,7 @@ def _param_lo(idx: Int) -> Float32:
     return Float32(0.0)
 
 
+@always_inline
 def _param_hi(idx: Int) -> Float32:
     if idx == P_BASE_SCALE:
         return Float32(4.0)
@@ -293,11 +379,11 @@ def _eval_height_raw(theta: FP, u: Float32, v: Float32) -> Float32:
     var w_str = theta.unsafe_offset(P_STREAK_WEIGHT).unsafe_load()
     var w_brk = theta.unsafe_offset(P_BRICK_WEIGHT).unsafe_load()
 
-    var b_fbm = _eval_basis_fbm(su, sv, theta.unsafe_offset(P_FBM_FREQ).unsafe_load())
-    var b_rid = _eval_basis_ridged(su, sv, theta.unsafe_offset(P_RIDGED_FREQ).unsafe_load())
-    var b_vor = _eval_basis_voronoi(su, sv, theta.unsafe_offset(P_VORONOI_FREQ).unsafe_load())
-    var b_str = _eval_basis_streaks(su, sv, theta.unsafe_offset(P_STREAK_ANISO).unsafe_load())
-    var b_brk = _eval_basis_brick(
+    var b_fbm, _ = _eval_basis_fbm_wd(su, sv, theta.unsafe_offset(P_FBM_FREQ).unsafe_load())
+    var b_rid, _ = _eval_basis_ridged_wd(su, sv, theta.unsafe_offset(P_RIDGED_FREQ).unsafe_load())
+    var b_vor, _ = _eval_basis_voronoi_wd(su, sv, theta.unsafe_offset(P_VORONOI_FREQ).unsafe_load())
+    var b_str, _ = _eval_basis_streaks_wd(su, sv, theta.unsafe_offset(P_STREAK_ANISO).unsafe_load())
+    var b_brk, _, _, _ = _eval_basis_brick_wd(
         su,
         sv,
         theta.unsafe_offset(P_BRICK_COLS).unsafe_load(),
@@ -335,7 +421,6 @@ def _eval_pbr_at_uv(
     var ny = -dhy * inv_n
     var nz = inv_n
 
-    # 3-stop smooth color ramp
     var mid_p = _clamp(theta.unsafe_offset(P_RAMP_MID_POS).unsafe_load(), Float32(0.15), Float32(0.85))
     var t_lo = _clamp(h / mid_p, Float32(0.0), Float32(1.0))
     var t_hi = _clamp((h - mid_p) / (Float32(1.0) - mid_p), Float32(0.0), Float32(1.0))
@@ -396,10 +481,8 @@ def _eval_ggx_shaded(
     ambient: Float32,
 ) -> Tuple[Float32, Float32, Float32]:
     """Differentiable Cook-Torrance GGX microfacet + Lambert + clearcoat forward evaluation."""
-    # View vector V = (0, 0, 1) (orthographic photo plane)
     var ndotl = max(Float32(0.0), nx * lx + ny * ly + nz * lz)
     var ndotv = max(Float32(1.0e-3), nz)
-    # Half vector H = normalize(L + V)
     var hx = lx
     var hy = ly
     var hz = lz + Float32(1.0)
@@ -410,19 +493,16 @@ def _eval_ggx_shaded(
     var ndoth = max(Float32(0.0), nx * hx + ny * hy + nz * hz)
     var vdoth = max(Float32(0.0), hz)
 
-    # GGX NDF D
     var a = rough * rough
     var a2 = a * a
     var denom = ndoth * ndoth * (a2 - Float32(1.0)) + Float32(1.0)
     var D = a2 / (PI_F32 * denom * denom + Float32(1.0e-5))
 
-    # Smith-Schlick GGX geometry G
     var k = (rough + Float32(1.0)) * (rough + Float32(1.0)) * Float32(0.125)
     var g_v = ndotv / (ndotv * (Float32(1.0) - k) + k)
     var g_l = ndotl / (ndotl * (Float32(1.0) - k) + k + Float32(1.0e-5))
     var G = g_v * g_l
 
-    # Fresnel-Schlick F
     var one_m_vh = Float32(1.0) - vdoth
     var f5 = one_m_vh * one_m_vh * one_m_vh * one_m_vh * one_m_vh
     var f0_r = Float32(0.04) * (Float32(1.0) - metal) + alb_r * metal
@@ -436,7 +516,6 @@ def _eval_ggx_shaded(
     var spec_scale = (D * G) / spec_denom
     var diff_scale = (Float32(1.0) - metal) / PI_F32
 
-    # Clearcoat lobe (fixed roughness = 0.12)
     var ca2: Float32 = 0.00020736
     var cden = ndoth * ndoth * (ca2 - Float32(1.0)) + Float32(1.0)
     var c_spec = coat * Float32(0.25) * (ca2 / (PI_F32 * cden * cden + Float32(1.0e-5)))
@@ -477,15 +556,326 @@ def _eval_ggx_pixel(
 
 
 # ---------------------------------------------------------------------------
-# MAX GPU Batched Forward Loss + Gradient Kernel
+# Unified Full 32-Parameter Analytic Forward + Reverse-Mode Kernel Body
+# (Single source executed identically on MAX GPU and CPU fallback!)
 # ---------------------------------------------------------------------------
 
 
-def _diff_material_eval_gpu_kernel(
+@always_inline
+def _accum_pixel_forward_and_grad(
+    theta: FP,
+    u: Float32,
+    v: Float32,
+    step: Float32,
+    tr: Float32,
+    tg: Float32,
+    tb: Float32,
+    lx: Float32,
+    ly: Float32,
+    lz: Float32,
+    light_int: Float32,
+    ambient: Float32,
+    inv_npix: Float32,
+    mut g: StaticTuple[Float32, GENOME_DIM],
+) -> Float32:
+    """Fused forward PBR/GGX evaluation + full 32-parameter analytic reverse-mode gradient accumulation."""
+    var scale = theta.unsafe_offset(P_BASE_SCALE).unsafe_load()
+    var su = u * scale
+    var sv = v * scale
+    var w_fbm = theta.unsafe_offset(P_FBM_WEIGHT).unsafe_load()
+    var w_rid = theta.unsafe_offset(P_RIDGED_WEIGHT).unsafe_load()
+    var w_vor = theta.unsafe_offset(P_VORONOI_WEIGHT).unsafe_load()
+    var w_str = theta.unsafe_offset(P_STREAK_WEIGHT).unsafe_load()
+    var w_brk = theta.unsafe_offset(P_BRICK_WEIGHT).unsafe_load()
+
+    var b_fbm, db_fbm_df = _eval_basis_fbm_wd(su, sv, theta.unsafe_offset(P_FBM_FREQ).unsafe_load())
+    var b_rid, db_rid_df = _eval_basis_ridged_wd(su, sv, theta.unsafe_offset(P_RIDGED_FREQ).unsafe_load())
+    var b_vor, db_vor_df = _eval_basis_voronoi_wd(su, sv, theta.unsafe_offset(P_VORONOI_FREQ).unsafe_load())
+    var b_str, db_str_da = _eval_basis_streaks_wd(su, sv, theta.unsafe_offset(P_STREAK_ANISO).unsafe_load())
+    var b_brk, db_brk_dc, db_brk_dr, db_brk_dm = _eval_basis_brick_wd(
+        su,
+        sv,
+        theta.unsafe_offset(P_BRICK_COLS).unsafe_load(),
+        theta.unsafe_offset(P_BRICK_ROWS).unsafe_load(),
+        theta.unsafe_offset(P_MORTAR_WIDTH).unsafe_load(),
+    )
+
+    var w_sum = w_fbm + w_rid + w_vor + w_str + w_brk + Float32(1.0e-4)
+    var inv_wsum = Float32(1.0) / w_sum
+    var h_mix = (w_fbm * b_fbm + w_rid * b_rid + w_vor * b_vor + w_str * b_str + w_brk * b_brk) * inv_wsum
+    var contrast = theta.unsafe_offset(P_HEIGHT_CONTRAST).unsafe_load()
+    var bias = theta.unsafe_offset(P_HEIGHT_BIAS).unsafe_load()
+    var wear = theta.unsafe_offset(P_WEAR).unsafe_load()
+    var h_lin = (h_mix - Float32(0.5)) * contrast + Float32(0.5) + bias - wear * Float32(0.15) * (Float32(1.0) - b_rid)
+    var h = _sigmoid((h_lin - Float32(0.5)) * Float32(4.0))
+
+    # Neighboring heights for Sobel normal AND scale spatial derivative
+    var hx_p = _eval_height_raw(theta, u + step, v)
+    var hx_m = _eval_height_raw(theta, u - step, v)
+    var hy_p = _eval_height_raw(theta, u, v + step)
+    var hy_m = _eval_height_raw(theta, u, v - step)
+    var nstr = theta.unsafe_offset(P_NORMAL_STRENGTH).unsafe_load()
+    var dx_raw = (hx_p - hx_m) * Float32(0.5)
+    var dy_raw = (hy_p - hy_m) * Float32(0.5)
+    var dhx = dx_raw * nstr
+    var dhy = dy_raw * nstr
+    var n_sq = dhx * dhx + dhy * dhy + Float32(1.0)
+    var inv_n = Float32(1.0) / sqrt(n_sq)
+    var nx = -dhx * inv_n
+    var ny = -dhy * inv_n
+    var nz = inv_n
+
+    # 3-stop color ramp
+    var mid_p = _clamp(theta.unsafe_offset(P_RAMP_MID_POS).unsafe_load(), Float32(0.15), Float32(0.85))
+    var c0r = theta.unsafe_offset(P_COL_LOW_R).unsafe_load()
+    var c0g = theta.unsafe_offset(P_COL_LOW_G).unsafe_load()
+    var c0b = theta.unsafe_offset(P_COL_LOW_B).unsafe_load()
+    var c1r = theta.unsafe_offset(P_COL_MID_R).unsafe_load()
+    var c1g = theta.unsafe_offset(P_COL_MID_G).unsafe_load()
+    var c1b = theta.unsafe_offset(P_COL_MID_B).unsafe_load()
+    var c2r = theta.unsafe_offset(P_COL_HIGH_R).unsafe_load()
+    var c2g = theta.unsafe_offset(P_COL_HIGH_G).unsafe_load()
+    var c2b = theta.unsafe_offset(P_COL_HIGH_B).unsafe_load()
+
+    var ar: Float32
+    var ag: Float32
+    var ab: Float32
+    var dar_dh: Float32
+    var dag_dh: Float32
+    var dab_dh: Float32
+    var dar_dmid: Float32
+    var dag_dmid: Float32
+    var dab_dmid: Float32
+    var t_ramp: Float32
+    var is_lo = h <= mid_p
+    if is_lo:
+        t_ramp = _clamp(h / mid_p, Float32(0.0), Float32(1.0))
+        ar = c0r + (c1r - c0r) * t_ramp
+        ag = c0g + (c1g - c0g) * t_ramp
+        ab = c0b + (c1b - c0b) * t_ramp
+        var inv_m = Float32(1.0) / mid_p
+        dar_dh = (c1r - c0r) * inv_m
+        dag_dh = (c1g - c0g) * inv_m
+        dab_dh = (c1b - c0b) * inv_m
+        var dt_dmid = -h * inv_m * inv_m
+        dar_dmid = (c1r - c0r) * dt_dmid
+        dag_dmid = (c1g - c0g) * dt_dmid
+        dab_dmid = (c1b - c0b) * dt_dmid
+    else:
+        var om = Float32(1.0) - mid_p
+        var inv_om = Float32(1.0) / om
+        t_ramp = _clamp((h - mid_p) * inv_om, Float32(0.0), Float32(1.0))
+        ar = c1r + (c2r - c1r) * t_ramp
+        ag = c1g + (c2g - c1g) * t_ramp
+        ab = c1b + (c2b - c1b) * t_ramp
+        dar_dh = (c2r - c1r) * inv_om
+        dag_dh = (c2g - c1g) * inv_om
+        dab_dh = (c2b - c1b) * inv_om
+        var dt_dmid = (h - Float32(1.0)) * inv_om * inv_om
+        dar_dmid = (c2r - c1r) * dt_dmid
+        dag_dmid = (c2g - c1g) * dt_dmid
+        dab_dmid = (c2b - c1b) * dt_dmid
+
+    var r_slope = theta.unsafe_offset(P_ROUGH_SLOPE).unsafe_load()
+    var m_slope = theta.unsafe_offset(P_METAL_SLOPE).unsafe_load()
+    var rough_raw = theta.unsafe_offset(P_ROUGH_BASE).unsafe_load() + r_slope * (h - Float32(0.5)) + wear * Float32(0.18)
+    var rough = _clamp(rough_raw, Float32(0.05), Float32(0.98))
+    var metal_raw = theta.unsafe_offset(P_METAL_BASE).unsafe_load() + m_slope * (h - Float32(0.5))
+    var metal = _clamp(metal_raw, Float32(0.0), Float32(1.0))
+    var coat = _clamp(theta.unsafe_offset(P_CLEARCOAT).unsafe_load(), Float32(0.0), Float32(1.0))
+
+    # Forward GGX
+    var ndotl_raw = nx * lx + ny * ly + nz * lz
+    var ndotl = max(Float32(0.0), ndotl_raw)
+    var ndotv = max(Float32(1.0e-3), nz)
+    var hx = lx
+    var hy = ly
+    var hz = lz + Float32(1.0)
+    var inv_h_len = Float32(1.0) / sqrt(hx * hx + hy * hy + hz * hz + Float32(1.0e-6))
+    hx *= inv_h_len
+    hy *= inv_h_len
+    hz *= inv_h_len
+    var ndoth_raw = nx * hx + ny * hy + nz * hz
+    var ndoth = max(Float32(0.0), ndoth_raw)
+    var vdoth = max(Float32(0.0), hz)
+    var one_m_vh = Float32(1.0) - vdoth
+    var f5 = one_m_vh * one_m_vh * one_m_vh * one_m_vh * one_m_vh
+
+    var a = rough * rough
+    var a2 = a * a
+    var denom = ndoth * ndoth * (a2 - Float32(1.0)) + Float32(1.0)
+    var d_den = PI_F32 * denom * denom + Float32(1.0e-5)
+    var D = a2 / d_den
+
+    var k = (rough + Float32(1.0)) * (rough + Float32(1.0)) * Float32(0.125)
+    var gv_den = ndotv * (Float32(1.0) - k) + k
+    var gl_den = ndotl * (Float32(1.0) - k) + k + Float32(1.0e-5)
+    var g_v = ndotv / gv_den
+    var g_l = ndotl / gl_den
+    var G = g_v * g_l
+
+    var f0_r = Float32(0.04) * (Float32(1.0) - metal) + ar * metal
+    var f0_g = Float32(0.04) * (Float32(1.0) - metal) + ag * metal
+    var f0_b = Float32(0.04) * (Float32(1.0) - metal) + ab * metal
+    var fr_r = f0_r + (Float32(1.0) - f0_r) * f5
+    var fr_g = f0_g + (Float32(1.0) - f0_g) * f5
+    var fr_b = f0_b + (Float32(1.0) - f0_b) * f5
+
+    var spec_denom = max(Float32(4.0) * ndotv * ndotl, Float32(1.0e-3))
+    var spec_scale = (D * G) / spec_denom
+    var diff_scale = (Float32(1.0) - metal) / PI_F32
+
+    var ca2: Float32 = 0.00020736
+    var cden = ndoth * ndoth * (ca2 - Float32(1.0)) + Float32(1.0)
+    var c_den_full = PI_F32 * cden * cden + Float32(1.0e-5)
+    var c_ndf = ca2 / c_den_full
+    var c_spec = coat * Float32(0.25) * c_ndf
+
+    var rad = light_int * ndotl
+    var term_r = diff_scale * ar * (Float32(1.0) - fr_r) + spec_scale * fr_r + c_spec
+    var term_g = diff_scale * ag * (Float32(1.0) - fr_g) + spec_scale * fr_g + c_spec
+    var term_b = diff_scale * ab * (Float32(1.0) - fr_b) + spec_scale * fr_b + c_spec
+    var rr = _clamp(ambient * ar + rad * term_r, Float32(0.0), Float32(1.0))
+    var gg = _clamp(ambient * ag + rad * term_g, Float32(0.0), Float32(1.0))
+    var bb = _clamp(ambient * ab + rad * term_b, Float32(0.0), Float32(1.0))
+
+    # Per-pixel Charbonnier L1 loss
+    var dr = rr - tr
+    var dg = gg - tg
+    var db = bb - tb
+    var eps: Float32 = 1.0e-4
+    var sr = sqrt(dr * dr + eps)
+    var sg = sqrt(dg * dg + eps)
+    var sb = sqrt(db * db + eps)
+    var pix_loss = (sr + sg + sb) / Float32(3.0)
+
+    var scale_g = inv_npix / Float32(3.0)
+    var dL_dr = (dr / sr) * scale_g
+    var dL_dg = (dg / sg) * scale_g
+    var dL_db = (db / sb) * scale_g
+
+    # --- Backward: Albedo -> Color Ramp + ramp_mid_pos + dL/dh ---
+    var d_ar = ambient + rad * (diff_scale * (Float32(1.0) - fr_r) + (spec_scale - diff_scale * ar) * metal * (Float32(1.0) - f5))
+    var d_ag = ambient + rad * (diff_scale * (Float32(1.0) - fr_g) + (spec_scale - diff_scale * ag) * metal * (Float32(1.0) - f5))
+    var d_ab = ambient + rad * (diff_scale * (Float32(1.0) - fr_b) + (spec_scale - diff_scale * ab) * metal * (Float32(1.0) - f5))
+    var g_ar = dL_dr * d_ar
+    var g_ag = dL_dg * d_ag
+    var g_ab = dL_db * d_ab
+
+    if is_lo:
+        g[P_COL_LOW_R] += g_ar * (Float32(1.0) - t_ramp)
+        g[P_COL_LOW_G] += g_ag * (Float32(1.0) - t_ramp)
+        g[P_COL_LOW_B] += g_ab * (Float32(1.0) - t_ramp)
+        g[P_COL_MID_R] += g_ar * t_ramp
+        g[P_COL_MID_G] += g_ag * t_ramp
+        g[P_COL_MID_B] += g_ab * t_ramp
+    else:
+        g[P_COL_MID_R] += g_ar * (Float32(1.0) - t_ramp)
+        g[P_COL_MID_G] += g_ag * (Float32(1.0) - t_ramp)
+        g[P_COL_MID_B] += g_ab * (Float32(1.0) - t_ramp)
+        g[P_COL_HIGH_R] += g_ar * t_ramp
+        g[P_COL_HIGH_G] += g_ag * t_ramp
+        g[P_COL_HIGH_B] += g_ab * t_ramp
+
+    g[P_RAMP_MID_POS] += g_ar * dar_dmid + g_ag * dag_dmid + g_ab * dab_dmid
+
+    # --- Backward: Roughness (full analytic dD/dr + dG/dr!) ---
+    var da2_dr = Float32(4.0) * rough * rough * rough
+    var dD_da2 = (denom - Float32(2.0) * a2 * ndoth * ndoth) / (PI_F32 * denom * denom * denom + Float32(1.0e-5))
+    var dD_dr = dD_da2 * da2_dr
+    var dk_dr = (rough + Float32(1.0)) * Float32(0.25)
+    var dgv_dk = -ndotv * (Float32(1.0) - ndotv) / (gv_den * gv_den)
+    var dgl_dk = -ndotl * (Float32(1.0) - ndotl) / (gl_den * gl_den)
+    var dG_dr = (dgv_dk * g_l + g_v * dgl_dk) * dk_dr
+    var dSpec_dr = (dD_dr * G + D * dG_dr) / spec_denom
+    var g_rough = rad * dSpec_dr * (dL_dr * fr_r + dL_dg * fr_g + dL_db * fr_b)
+    g[P_ROUGH_BASE] += g_rough
+    g[P_ROUGH_SLOPE] += g_rough * (h - Float32(0.5))
+    g[P_WEAR] += g_rough * Float32(0.18)
+
+    # --- Backward: Metallic ---
+    var dfr_dm_r = (ar - Float32(0.04)) * (Float32(1.0) - f5)
+    var dfr_dm_g = (ag - Float32(0.04)) * (Float32(1.0) - f5)
+    var dfr_dm_b = (ab - Float32(0.04)) * (Float32(1.0) - f5)
+    var g_metal = rad * (
+        dL_dr * (-ar * (Float32(1.0) - fr_r) / PI_F32 + (spec_scale - diff_scale * ar) * dfr_dm_r)
+        + dL_dg * (-ag * (Float32(1.0) - fr_g) / PI_F32 + (spec_scale - diff_scale * ag) * dfr_dm_g)
+        + dL_db * (-ab * (Float32(1.0) - fr_b) / PI_F32 + (spec_scale - diff_scale * ab) * dfr_dm_b)
+    )
+    g[P_METAL_BASE] += g_metal
+    g[P_METAL_SLOPE] += g_metal * (h - Float32(0.5))
+
+    # --- Backward: Clearcoat ---
+    var d_coat = rad * Float32(0.25) * c_ndf
+    g[P_CLEARCOAT] += d_coat * (dL_dr + dL_dg + dL_db)
+
+    # --- Backward: Surface Normal (nx, ny, nz) -> P_NORMAL_STRENGTH ---
+    var g_spec_fr = rad * (dL_dr * fr_r + dL_dg * fr_g + dL_db * fr_b)
+    var dD_dndoth = -Float32(4.0) * a2 * ndoth * (a2 - Float32(1.0)) / (PI_F32 * denom * denom * denom + Float32(1.0e-5))
+    var dc_dndoth = -coat * Float32(0.25) * Float32(4.0) * ca2 * ndoth * (ca2 - Float32(1.0)) / (PI_F32 * cden * cden * cden + Float32(1.0e-5))
+    var dL_dndoth = (g_spec_fr * (dD_dndoth * G / spec_denom) + rad * (dL_dr + dL_dg + dL_db) * dc_dndoth) if (ndoth_raw > Float32(0.0)) else Float32(0.0)
+    var dL_dndotl = (light_int * (dL_dr * term_r + dL_dg * term_g + dL_db * term_b)) if (ndotl_raw > Float32(0.0)) else Float32(0.0)
+
+    var g_nx = dL_dndotl * lx + dL_dndoth * hx
+    var g_ny = dL_dndotl * ly + dL_dndoth * hy
+    var g_nz = dL_dndotl * lz + dL_dndoth * hz
+    var inv_n3 = inv_n * inv_n * inv_n
+    var dL_ddhx = -g_nx * inv_n + (g_nx * dhx + g_ny * dhy - g_nz) * dhx * inv_n3
+    var dL_ddhy = -g_ny * inv_n + (g_nx * dhx + g_ny * dhy - g_nz) * dhy * inv_n3
+    g[P_NORMAL_STRENGTH] += dL_ddhx * dx_raw + dL_ddhy * dy_raw
+
+    # --- Backward: Height `h` -> ALL height-basis weights, frequencies, brick, mortar, scale ---
+    var g_h = (
+        g_ar * dar_dh + g_ag * dag_dh + g_ab * dab_dh
+        + g_rough * r_slope
+        + g_metal * m_slope
+    )
+    var g_hlin = g_h * Float32(4.0) * h * (Float32(1.0) - h)
+    g[P_HEIGHT_CONTRAST] += g_hlin * (h_mix - Float32(0.5))
+    g[P_HEIGHT_BIAS] += g_hlin
+    g[P_WEAR] += g_hlin * (-Float32(0.15) * (Float32(1.0) - b_rid))
+
+    var g_hmix = g_hlin * contrast
+    g[P_FBM_WEIGHT] += g_hmix * (b_fbm - h_mix) * inv_wsum
+    g[P_RIDGED_WEIGHT] += g_hmix * (b_rid - h_mix) * inv_wsum
+    g[P_VORONOI_WEIGHT] += g_hmix * (b_vor - h_mix) * inv_wsum
+    g[P_STREAK_WEIGHT] += g_hmix * (b_str - h_mix) * inv_wsum
+    g[P_BRICK_WEIGHT] += g_hmix * (b_brk - h_mix) * inv_wsum
+
+    var g_bfbm = g_hmix * w_fbm * inv_wsum
+    var g_brid = g_hmix * w_rid * inv_wsum + g_hlin * wear * Float32(0.15)
+    var g_bvor = g_hmix * w_vor * inv_wsum
+    var g_bstr = g_hmix * w_str * inv_wsum
+    var g_bbrk = g_hmix * w_brk * inv_wsum
+
+    # ALL 7 previously-frozen parameters differentiated analytically!
+    g[P_FBM_FREQ] += g_bfbm * db_fbm_df
+    g[P_RIDGED_FREQ] += g_brid * db_rid_df
+    g[P_VORONOI_FREQ] += g_bvor * db_vor_df
+    g[P_STREAK_ANISO] += g_bstr * db_str_da
+    g[P_BRICK_COLS] += g_bbrk * db_brk_dc
+    g[P_BRICK_ROWS] += g_bbrk * db_brk_dr
+    g[P_MORTAR_WIDTH] += g_bbrk * db_brk_dm
+
+    # Base scale analytic spatial chain rule: d(h(u*s, v*s))/ds = (u * dh/du + v * dh/dv) / s
+    var safe_scale = max(Float32(0.25), scale)
+    var dh_du = dx_raw / max(Float32(1.0e-4), step)
+    var dh_dv = dy_raw / max(Float32(1.0e-4), step)
+    g[P_BASE_SCALE] += g_h * (u * dh_du + v * dh_dv) / safe_scale
+
+    return pix_loss
+
+
+# ---------------------------------------------------------------------------
+# MAX GPU Batched Forward + Analytic-Backward + Adam Kernels
+# ---------------------------------------------------------------------------
+
+
+def _diff_material_grad_gpu_kernel(
     theta_batch: FP,  # [num_starts, GENOME_DIM]
     target_rgb: FP,   # [W * H * 3]
-    out_rgb: FP,      # [num_starts, W * H * 3]
-    out_loss: FP,     # [num_starts, W * H]
+    out_loss: FP,     # [num_starts]
+    out_grad: FP,     # [num_starts, GENOME_DIM]
     num_starts: Int32,
     width: Int32,
     height: Int32,
@@ -495,38 +885,116 @@ def _diff_material_eval_gpu_kernel(
     light_int: Float32,
     ambient: Float32,
 ):
-    """Evaluate batched procedural GGX rendering & per-pixel Charbonnier L1 loss on MAX GPU."""
+    """Fused MAX GPU forward + full 32-parameter analytic backward with shared-memory reduction.
+
+    Grid: `num_starts` blocks, Block: `_GPU_GRAD_BLOCK` (128) threads.
+    Each block evaluates all `W * H` pixels for candidate start `s = block_idx.x` and reduces
+    loss + all 32 gradients deterministically in shared memory with zero atomics.
+    """
+    var s = Int(block_idx.x)
+    if s >= Int(num_starts):
+        return
+    var tid = Int(thread_idx.x)
+    var w = Int(width)
+    var h = Int(height)
+    var npix = w * h
+    var inv_npix = Float32(1.0) / Float32(max(1, npix))
+    var step = Float32(1.0) / Float32(max(w, h))
+    var tptr = theta_batch.unsafe_offset(s * GENOME_DIM)
+
+    var local_g = StaticTuple[Float32, GENOME_DIM](fill=Float32(0.0))
+    var local_loss: Float32 = 0.0
+
+    var pix = tid
+    while pix < npix:
+        var px = pix % w
+        var py = pix // w
+        var u = (Float32(px) + Float32(0.5)) / Float32(w)
+        var v = (Float32(py) + Float32(0.5)) / Float32(h)
+        var tb = pix * 3
+        var tr = target_rgb.unsafe_offset(tb).unsafe_load()
+        var tg = target_rgb.unsafe_offset(tb + 1).unsafe_load()
+        var tbv = target_rgb.unsafe_offset(tb + 2).unsafe_load()
+        local_loss += _accum_pixel_forward_and_grad(
+            tptr, u, v, step, tr, tg, tbv, lx, ly, lz, light_int, ambient, inv_npix, local_g
+        )
+        pix += _GPU_GRAD_BLOCK
+
+    # Shared-memory reduction for loss and all 32 gradient lanes (128 * 33 * 4 B = 16.9 KiB)
+    var sh_loss = stack_allocation[_GPU_GRAD_BLOCK, Float32, address_space=AddressSpace.SHARED]()
+    var sh_grad = stack_allocation[_GPU_GRAD_BLOCK * GENOME_DIM, Float32, address_space=AddressSpace.SHARED]()
+
+    sh_loss[unsafe_offset=tid] = local_loss * inv_npix
+    comptime for k in range(GENOME_DIM):
+        sh_grad[unsafe_offset=k * _GPU_GRAD_BLOCK + tid] = local_g[k]
+    barrier()
+
+    var stride = _GPU_GRAD_BLOCK // 2
+    while stride > 0:
+        if tid < stride:
+            sh_loss[unsafe_offset=tid] += sh_loss[unsafe_offset=tid + stride]
+            comptime for k in range(GENOME_DIM):
+                var off = k * _GPU_GRAD_BLOCK + tid
+                sh_grad[unsafe_offset=off] += sh_grad[unsafe_offset=off + stride]
+        barrier()
+        stride //= 2
+
+    if tid == 0:
+        out_loss.unsafe_offset(s).unsafe_store(sh_loss[unsafe_offset=0])
+    if tid < GENOME_DIM:
+        out_grad.unsafe_offset(s * GENOME_DIM + tid).unsafe_store(sh_grad[unsafe_offset=tid * _GPU_GRAD_BLOCK])
+
+
+def _diff_material_adam_gpu_kernel(
+    theta_batch: FP,  # [num_starts, GENOME_DIM]
+    grad_batch: FP,   # [num_starts, GENOME_DIM]
+    m1_batch: FP,     # [num_starts, GENOME_DIM]
+    m2_batch: FP,     # [num_starts, GENOME_DIM]
+    loss_batch: FP,   # [num_starts]
+    best_loss: FP,    # [num_starts]
+    best_theta: FP,   # [num_starts, GENOME_DIM]
+    num_starts: Int32,
+    lr_t: Float32,
+    inv_b1: Float32,
+    inv_b2: Float32,
+    do_update: Int32,
+):
+    """GPU-resident batched Adam step + per-start best-checkpoint tracker across all 32 params."""
     var tid = Int(global_idx.x)
-    var npix = Int(width) * Int(height)
-    var total = Int(num_starts) * npix
+    var total = Int(num_starts) * GENOME_DIM
     if tid >= total:
         return
-    var s = tid // npix
-    var pix = tid % npix
-    var px = pix % Int(width)
-    var py = pix // Int(width)
-    var u = (Float32(px) + Float32(0.5)) / Float32(width)
-    var v = (Float32(py) + Float32(0.5)) / Float32(height)
-    var step = Float32(1.0) / Float32(max(Int(width), Int(height)))
-    var tptr = theta_batch.unsafe_offset(s * GENOME_DIM)
-    var rr, gg, bb = _eval_ggx_pixel(tptr, u, v, step, lx, ly, lz, light_int, ambient)
+    var s = tid // GENOME_DIM
+    var k = tid % GENOME_DIM
 
-    var ob = (s * npix + pix) * 3
-    out_rgb.unsafe_offset(ob).unsafe_store(rr)
-    out_rgb.unsafe_offset(ob + 1).unsafe_store(gg)
-    out_rgb.unsafe_offset(ob + 2).unsafe_store(bb)
+    var cur_loss = loss_batch.unsafe_offset(s).unsafe_load()
+    var prev_best = best_loss.unsafe_offset(s).unsafe_load()
+    var cur_theta = theta_batch.unsafe_offset(tid).unsafe_load()
+    if cur_loss < prev_best:
+        best_theta.unsafe_offset(tid).unsafe_store(cur_theta)
+        if k == 0:
+            best_loss.unsafe_offset(s).unsafe_store(cur_loss)
 
-    var tb = pix * 3
-    var dr = rr - target_rgb.unsafe_offset(tb).unsafe_load()
-    var dg = gg - target_rgb.unsafe_offset(tb + 1).unsafe_load()
-    var db = bb - target_rgb.unsafe_offset(tb + 2).unsafe_load()
-    var eps: Float32 = 1.0e-4
-    var loss = (sqrt(dr * dr + eps) + sqrt(dg * dg + eps) + sqrt(db * db + eps)) / Float32(3.0)
-    out_loss.unsafe_offset(tid).unsafe_store(loss)
+    if do_update == 0:
+        return
+
+    var beta1: Float32 = 0.9
+    var beta2: Float32 = 0.999
+    var adam_eps: Float32 = 1.0e-7
+    var gk = _clamp(grad_batch.unsafe_offset(tid).unsafe_load(), Float32(-4.0), Float32(4.0))
+    var m1 = beta1 * m1_batch.unsafe_offset(tid).unsafe_load() + (Float32(1.0) - beta1) * gk
+    var m2 = beta2 * m2_batch.unsafe_offset(tid).unsafe_load() + (Float32(1.0) - beta2) * gk * gk
+    m1_batch.unsafe_offset(tid).unsafe_store(m1)
+    m2_batch.unsafe_offset(tid).unsafe_store(m2)
+    var mh = m1 * inv_b1
+    var vh = m2 * inv_b2
+    var upd = lr_t * mh / (sqrt(vh) + adam_eps)
+    var nxt = _clamp(cur_theta - upd, _param_lo(k), _param_hi(k))
+    theta_batch.unsafe_offset(tid).unsafe_store(nxt)
 
 
 # ---------------------------------------------------------------------------
-# Analytic Reverse-Mode Gradient through GGX + Color Ramp + Height Basis
+# CPU Analytic Reverse-Mode Reference (exact parity with GPU kernel)
 # ---------------------------------------------------------------------------
 
 
@@ -542,226 +1010,130 @@ def _eval_loss_and_grad_cpu(
     ambient: Float32,
     mut grad: List[Float32],
 ) -> Float32:
-    """Compute hybrid Charbonnier-L1 + texture-stats loss and analytic/exact gradients w.r.t. `theta`."""
+    """Compute Charbonnier-L1 loss and exact analytic gradients for ALL 32 genome parameters on CPU."""
     var npix = width * height
     var inv_npix = Float32(1.0) / Float32(max(1, npix))
     var step = Float32(1.0) / Float32(max(width, height))
-    var eps: Float32 = 1.0e-4
-
-    for i in range(GENOME_DIM):
-        grad[i] = Float32(0.0)
-
     var tptr = FP(unsafe_from_address=Int(theta.unsafe_ptr()))
+    var acc_g = StaticTuple[Float32, GENOME_DIM](fill=Float32(0.0))
+    var loss_acc: Float32 = 0.0
 
-    # Precompute target mean RGB for global texture statistics term
-    var t_mean_r: Float32 = 0.0
-    var t_mean_g: Float32 = 0.0
-    var t_mean_b: Float32 = 0.0
-    for i in range(npix):
-        t_mean_r += target_rgb[i * 3]
-        t_mean_g += target_rgb[i * 3 + 1]
-        t_mean_b += target_rgb[i * 3 + 2]
-    t_mean_r *= inv_npix
-    t_mean_g *= inv_npix
-    t_mean_b *= inv_npix
-
-    var pred = List[Float32](length=npix * 3, fill=Float32(0.0))
-    var p_mean_r: Float32 = 0.0
-    var p_mean_g: Float32 = 0.0
-    var p_mean_b: Float32 = 0.0
-    var l1_loss: Float32 = 0.0
-
-    # Forward pass + direct analytic gradients for shading / color / roughness / metallic / clearcoat
     for py in range(height):
         var v = (Float32(py) + Float32(0.5)) / Float32(height)
         for px in range(width):
             var u = (Float32(px) + Float32(0.5)) / Float32(width)
-            var idx = py * width + px
-            var h, ar, ag, ab, nx, ny, nz, rough, metal, coat = _eval_pbr_at_uv(tptr, u, v, step)
-            var rr, gg, bb = _eval_ggx_shaded(ar, ag, ab, nx, ny, nz, rough, metal, coat, lx, ly, lz, light_int, ambient)
-            pred[idx * 3] = rr
-            pred[idx * 3 + 1] = gg
-            pred[idx * 3 + 2] = bb
-            p_mean_r += rr
-            p_mean_g += gg
-            p_mean_b += bb
-
-            var dr = rr - target_rgb[idx * 3]
-            var dg = gg - target_rgb[idx * 3 + 1]
-            var db = bb - target_rgb[idx * 3 + 2]
-            var sr = sqrt(dr * dr + eps)
-            var sg = sqrt(dg * dg + eps)
-            var sb = sqrt(db * db + eps)
-            l1_loss += (sr + sg + sb) / Float32(3.0)
-
-            var scale_g = inv_npix / Float32(3.0)
-            var dL_dr = (dr / sr) * scale_g
-            var dL_dg = (dg / sg) * scale_g
-            var dL_db = (db / sb) * scale_g
-
-            # Analytic reverse-mode through GGX shading w.r.t. albedo, roughness, metallic, clearcoat
-            var ndotl = max(Float32(0.0), nx * lx + ny * ly + nz * lz)
-            var ndotv = max(Float32(1.0e-3), nz)
-            var hx = lx
-            var hy = ly
-            var hz = lz + Float32(1.0)
-            var inv_h = Float32(1.0) / sqrt(hx * hx + hy * hy + hz * hz + Float32(1.0e-6))
-            hx *= inv_h
-            hy *= inv_h
-            hz *= inv_h
-            var ndoth = max(Float32(0.0), nx * hx + ny * hy + nz * hz)
-            var vdoth = max(Float32(0.0), hz)
-            var one_m_vh = Float32(1.0) - vdoth
-            var f5 = one_m_vh * one_m_vh * one_m_vh * one_m_vh * one_m_vh
-            var a = rough * rough
-            var a2 = a * a
-            var denom = ndoth * ndoth * (a2 - Float32(1.0)) + Float32(1.0)
-            var D = a2 / (PI_F32 * denom * denom + Float32(1.0e-5))
-            var k = (rough + Float32(1.0)) * (rough + Float32(1.0)) * Float32(0.125)
-            var g_v = ndotv / (ndotv * (Float32(1.0) - k) + k)
-            var g_l = ndotl / (ndotl * (Float32(1.0) - k) + k + Float32(1.0e-5))
-            var G = g_v * g_l
-            var spec_scale = (D * G) / max(Float32(4.0) * ndotv * ndotl, Float32(1.0e-3))
-            var diff_scale = (Float32(1.0) - metal) / PI_F32
-            var rad = light_int * ndotl
-            var f0_r = Float32(0.04) * (Float32(1.0) - metal) + ar * metal
-            var f0_g = Float32(0.04) * (Float32(1.0) - metal) + ag * metal
-            var f0_b = Float32(0.04) * (Float32(1.0) - metal) + ab * metal
-            var fr_r = f0_r + (Float32(1.0) - f0_r) * f5
-            var fr_g = f0_g + (Float32(1.0) - f0_g) * f5
-            var fr_b = f0_b + (Float32(1.0) - f0_b) * f5
-
-            # d(out_c) / d(alb_c)
-            var d_ar = ambient + rad * (diff_scale * (Float32(1.0) - fr_r) + (spec_scale - diff_scale * ar) * metal * (Float32(1.0) - f5))
-            var d_ag = ambient + rad * (diff_scale * (Float32(1.0) - fr_g) + (spec_scale - diff_scale * ag) * metal * (Float32(1.0) - f5))
-            var d_ab = ambient + rad * (diff_scale * (Float32(1.0) - fr_b) + (spec_scale - diff_scale * ab) * metal * (Float32(1.0) - f5))
-            var g_ar = dL_dr * d_ar
-            var g_ag = dL_dg * d_ag
-            var g_ab = dL_db * d_ab
-
-            # Backprop through 3-stop color ramp
-            var mid_p = _clamp(theta[P_RAMP_MID_POS], Float32(0.15), Float32(0.85))
-            if h <= mid_p:
-                var t = _clamp(h / mid_p, Float32(0.0), Float32(1.0))
-                grad[P_COL_LOW_R] += g_ar * (Float32(1.0) - t)
-                grad[P_COL_LOW_G] += g_ag * (Float32(1.0) - t)
-                grad[P_COL_LOW_B] += g_ab * (Float32(1.0) - t)
-                grad[P_COL_MID_R] += g_ar * t
-                grad[P_COL_MID_G] += g_ag * t
-                grad[P_COL_MID_B] += g_ab * t
-            else:
-                var t = _clamp((h - mid_p) / (Float32(1.0) - mid_p), Float32(0.0), Float32(1.0))
-                grad[P_COL_MID_R] += g_ar * (Float32(1.0) - t)
-                grad[P_COL_MID_G] += g_ag * (Float32(1.0) - t)
-                grad[P_COL_MID_B] += g_ab * (Float32(1.0) - t)
-                grad[P_COL_HIGH_R] += g_ar * t
-                grad[P_COL_HIGH_G] += g_ag * t
-                grad[P_COL_HIGH_B] += g_ab * t
-
-            # Analytic dD/d(rough) via chain rule: a2 = rough^4 -> da2/dr = 4*rough^3
-            var da2_dr = Float32(4.0) * rough * rough * rough
-            var dD_da2 = (denom - Float32(2.0) * a2 * ndoth * ndoth) / (PI_F32 * denom * denom * denom + Float32(1.0e-5))
-            var dSpec_dr = (dD_da2 * da2_dr * G) / max(Float32(4.0) * ndotv * ndotl, Float32(1.0e-3))
-            var g_rough = rad * dSpec_dr * (dL_dr * fr_r + dL_dg * fr_g + dL_db * fr_b)
-            grad[P_ROUGH_BASE] += g_rough
-            grad[P_ROUGH_SLOPE] += g_rough * (h - Float32(0.5))
-
-            # Analytic d(out)/d(metal)
-            var dfr_dm_r = (ar - Float32(0.04)) * (Float32(1.0) - f5)
-            var dfr_dm_g = (ag - Float32(0.04)) * (Float32(1.0) - f5)
-            var dfr_dm_b = (ab - Float32(0.04)) * (Float32(1.0) - f5)
-            var g_metal = rad * (
-                dL_dr * (-ar * (Float32(1.0) - fr_r) / PI_F32 + (spec_scale - diff_scale * ar) * dfr_dm_r)
-                + dL_dg * (-ag * (Float32(1.0) - fr_g) / PI_F32 + (spec_scale - diff_scale * ag) * dfr_dm_g)
-                + dL_db * (-ab * (Float32(1.0) - fr_b) / PI_F32 + (spec_scale - diff_scale * ab) * dfr_dm_b)
+            var idx = (py * width + px) * 3
+            loss_acc += _accum_pixel_forward_and_grad(
+                tptr,
+                u,
+                v,
+                step,
+                target_rgb[idx],
+                target_rgb[idx + 1],
+                target_rgb[idx + 2],
+                lx,
+                ly,
+                lz,
+                light_int,
+                ambient,
+                inv_npix,
+                acc_g,
             )
-            grad[P_METAL_BASE] += g_metal
-            grad[P_METAL_SLOPE] += g_metal * (h - Float32(0.5))
 
-            # Analytic d(out)/d(clearcoat)
-            var ca2: Float32 = 0.00020736
-            var cden = ndoth * ndoth * (ca2 - Float32(1.0)) + Float32(1.0)
-            var d_coat = rad * Float32(0.25) * (ca2 / (PI_F32 * cden * cden + Float32(1.0e-5)))
-            grad[P_CLEARCOAT] += d_coat * (dL_dr + dL_dg + dL_db)
-
-    p_mean_r *= inv_npix
-    p_mean_g *= inv_npix
-    p_mean_b *= inv_npix
-    l1_loss *= inv_npix
-
-    var mean_loss = (
-        abs(p_mean_r - t_mean_r) + abs(p_mean_g - t_mean_g) + abs(p_mean_b - t_mean_b)
-    ) * Float32(0.25)
-
-    # Exact central-difference gradients for spatial/structural parameters (weights, contrast, bias, normal, wear, ramp_mid)
-    var struct_params: List[Int] = [
-        P_BASE_SCALE,
-        P_FBM_WEIGHT,
-        P_RIDGED_WEIGHT,
-        P_VORONOI_WEIGHT,
-        P_STREAK_WEIGHT,
-        P_BRICK_WEIGHT,
-        P_HEIGHT_CONTRAST,
-        P_HEIGHT_BIAS,
-        P_NORMAL_STRENGTH,
-        P_RAMP_MID_POS,
-        P_WEAR,
-    ]
-    var tmp = theta.copy()
-    var fd_eps: Float32 = 1.0e-2
-    var stride = max(1, npix // 64)
-    for pi in range(len(struct_params)):
-        var k = struct_params[pi]
-        var orig = tmp[k]
-        var lo = _param_lo(k)
-        var hi = _param_hi(k)
-        var vp = min(hi, orig + fd_eps)
-        var vm = max(lo, orig - fd_eps)
-        var span = vp - vm
-        if span <= Float32(1.0e-5):
-            continue
-        tmp[k] = vp
-        var lp = _eval_subsampled_loss(tmp, target_rgb, width, height, stride, lx, ly, lz, light_int, ambient)
-        tmp[k] = vm
-        var lm = _eval_subsampled_loss(tmp, target_rgb, width, height, stride, lx, ly, lz, light_int, ambient)
-        tmp[k] = orig
-        grad[k] = (lp - lm) / span
-
-    return l1_loss + mean_loss
+    var _ka_theta = Int(Pointer(to=theta))
+    _ = _ka_theta
+    for k in range(GENOME_DIM):
+        grad[k] = acc_g[k]
+    return loss_acc * inv_npix
 
 
-def _eval_subsampled_loss(
-    theta: List[Float32],
+def eval_analytic_grad(
+    recipe: ProceduralMaterialRecipe,
     target_rgb: List[Float32],
     width: Int,
     height: Int,
-    stride: Int,
-    lx: Float32,
-    ly: Float32,
-    lz: Float32,
-    light_int: Float32,
-    ambient: Float32,
+    mut out_grad: List[Float32],
+    light_dir: Vec3 = Vec3(0.35, 0.45, 0.82),
+    light_intensity: Float32 = 1.35,
+    ambient: Float32 = 0.25,
 ) -> Float32:
-    var npix = width * height
-    var step = Float32(1.0) / Float32(max(width, height))
-    var tptr = FP(unsafe_from_address=Int(theta.unsafe_ptr()))
-    var eps: Float32 = 1.0e-4
-    var acc: Float32 = 0.0
-    var count = 0
-    var idx = 0
-    while idx < npix:
-        var px = idx % width
-        var py = idx // width
-        var u = (Float32(px) + Float32(0.5)) / Float32(width)
-        var v = (Float32(py) + Float32(0.5)) / Float32(height)
-        var rr, gg, bb = _eval_ggx_pixel(tptr, u, v, step, lx, ly, lz, light_int, ambient)
-        var dr = rr - target_rgb[idx * 3]
-        var dg = gg - target_rgb[idx * 3 + 1]
-        var db = bb - target_rgb[idx * 3 + 2]
-        acc += (sqrt(dr * dr + eps) + sqrt(dg * dg + eps) + sqrt(db * db + eps)) / Float32(3.0)
-        count += 1
-        idx += stride
-    return acc / Float32(max(1, count))
+    """Public helper writing `out_grad[32]` and returning loss for unit testing and inspection."""
+    var l = light_dir.normalized()
+    if len(out_grad) != GENOME_DIM:
+        out_grad = List[Float32](length=GENOME_DIM, fill=Float32(0.0))
+    return _eval_loss_and_grad_cpu(
+        recipe.params, target_rgb, width, height, l.x, l.y, l.z, light_intensity, ambient, out_grad
+    )
+
+
+# ---------------------------------------------------------------------------
+# Pure-Mojo PNG & JPEG Image File Loader for Reference Photos
+# ---------------------------------------------------------------------------
+
+
+def load_image_rgb_linear(
+    path: String,
+    mut out_width: Int,
+    mut out_height: Int,
+    max_size: Int = 64,
+) raises -> List[Float32]:
+    """Load a PNG or JPEG reference photo using pure-Mojo decoders and convert to linear RGB `[0, 1]`.
+
+    Box-downsamples oversized photos to fit within `max_size x max_size` for fast inverse fitting.
+    """
+    var raw = read_bytes(path)
+    if len(raw) < 8:
+        raise Error("load_image_rgb_linear: file missing or too small: " + path)
+
+    var img: NativeImage
+    if raw[0] == 0x89 and raw[1] == 0x50 and raw[2] == 0x4E and raw[3] == 0x47:
+        img = decode_png(raw, maximum_size=2048)
+    elif raw[0] == 0xFF and raw[1] == 0xD8:
+        img = decode_jpeg(raw, maximum_size=2048)
+    else:
+        raise Error("load_image_rgb_linear: unsupported image format (expected PNG or JPEG): " + path)
+
+    if not img.valid or img.width <= 0 or img.height <= 0 or len(img.pixels) < img.width * img.height:
+        raise Error("load_image_rgb_linear: failed to decode image: " + path)
+
+    var cap = max(4, max_size)
+    var out_w = img.width
+    var out_h = img.height
+    if out_w > cap or out_h > cap:
+        if out_w >= out_h:
+            out_h = max(1, (out_h * cap) // out_w)
+            out_w = cap
+        else:
+            out_w = max(1, (out_w * cap) // out_h)
+            out_h = cap
+
+    var rgb = List[Float32](length=out_w * out_h * 3, fill=Float32(0.0))
+    for oy in range(out_h):
+        var sy0 = (oy * img.height) // out_h
+        var sy1 = max(sy0 + 1, ((oy + 1) * img.height) // out_h)
+        for ox in range(out_w):
+            var sx0 = (ox * img.width) // out_w
+            var sx1 = max(sx0 + 1, ((ox + 1) * img.width) // out_w)
+            var ar: Float32 = 0.0
+            var ag: Float32 = 0.0
+            var ab: Float32 = 0.0
+            var cnt = 0
+            for sy in range(sy0, min(img.height, sy1)):
+                var row = sy * img.width
+                for sx in range(sx0, min(img.width, sx1)):
+                    var p = img.pixels[row + sx]
+                    ar += srgb_u8_to_linear(Int((p >> UInt32(16)) & UInt32(0xFF)))
+                    ag += srgb_u8_to_linear(Int((p >> UInt32(8)) & UInt32(0xFF)))
+                    ab += srgb_u8_to_linear(Int(p & UInt32(0xFF)))
+                    cnt += 1
+            var inv_c = Float32(1.0) / Float32(max(1, cnt))
+            var dst = (oy * out_w + ox) * 3
+            rgb[dst] = ar * inv_c
+            rgb[dst + 1] = ag * inv_c
+            rgb[dst + 2] = ab * inv_c
+    out_width = out_w
+    out_height = out_h
+    return rgb^
 
 
 # ---------------------------------------------------------------------------
@@ -973,7 +1345,7 @@ struct ProceduralMaterialRecipe(Copyable, Movable):
 
 
 # ---------------------------------------------------------------------------
-# Diverse Preset Initializers & Multi-Start Adam Inverse Fitter
+# Diverse Preset Initializers & Multi-Start GPU/CPU Adam Inverse Fitter
 # ---------------------------------------------------------------------------
 
 
@@ -981,12 +1353,12 @@ def _default_genome(seed_preset: Int) -> List[Float32]:
     """Generate diverse initial procedural PBR genomes for multi-start optimization."""
     var p = List[Float32](length=GENOME_DIM, fill=Float32(0.0))
     p[P_BASE_SCALE] = Float32(1.0)
-    p[P_FBM_FREQ] = Float32(4.0)
-    p[P_RIDGED_FREQ] = Float32(4.0)
-    p[P_VORONOI_FREQ] = Float32(4.0)
+    p[P_FBM_FREQ] = Float32(4.25)
+    p[P_RIDGED_FREQ] = Float32(4.25)
+    p[P_VORONOI_FREQ] = Float32(4.25)
     p[P_STREAK_ANISO] = Float32(4.0)
-    p[P_BRICK_COLS] = Float32(4.0)
-    p[P_BRICK_ROWS] = Float32(4.0)
+    p[P_BRICK_COLS] = Float32(4.25)
+    p[P_BRICK_ROWS] = Float32(4.25)
     p[P_MORTAR_WIDTH] = Float32(0.08)
     p[P_HEIGHT_CONTRAST] = Float32(1.0)
     p[P_HEIGHT_BIAS] = Float32(0.0)
@@ -999,7 +1371,6 @@ def _default_genome(seed_preset: Int) -> List[Float32]:
 
     var kind = seed_preset % 5
     if kind == 0:
-        # Stone / cobblestone
         p[P_FBM_WEIGHT] = Float32(0.6)
         p[P_RIDGED_WEIGHT] = Float32(0.3)
         p[P_VORONOI_WEIGHT] = Float32(0.5)
@@ -1015,7 +1386,6 @@ def _default_genome(seed_preset: Int) -> List[Float32]:
         p[P_ROUGH_BASE] = Float32(0.72)
         p[P_METAL_BASE] = Float32(0.02)
     elif kind == 1:
-        # Brushed metal / titanium
         p[P_FBM_WEIGHT] = Float32(0.2)
         p[P_STREAK_WEIGHT] = Float32(0.9)
         p[P_COL_LOW_R] = Float32(0.45)
@@ -1030,7 +1400,6 @@ def _default_genome(seed_preset: Int) -> List[Float32]:
         p[P_ROUGH_BASE] = Float32(0.28)
         p[P_METAL_BASE] = Float32(0.88)
     elif kind == 2:
-        # Terracotta brick / masonry
         p[P_FBM_WEIGHT] = Float32(0.3)
         p[P_BRICK_WEIGHT] = Float32(0.9)
         p[P_COL_LOW_R] = Float32(0.35)
@@ -1045,7 +1414,6 @@ def _default_genome(seed_preset: Int) -> List[Float32]:
         p[P_ROUGH_BASE] = Float32(0.78)
         p[P_METAL_BASE] = Float32(0.0)
     elif kind == 3:
-        # Weathered copper / organic moss
         p[P_FBM_WEIGHT] = Float32(0.5)
         p[P_RIDGED_WEIGHT] = Float32(0.6)
         p[P_COL_LOW_R] = Float32(0.18)
@@ -1060,7 +1428,6 @@ def _default_genome(seed_preset: Int) -> List[Float32]:
         p[P_ROUGH_BASE] = Float32(0.45)
         p[P_METAL_BASE] = Float32(0.65)
     else:
-        # Neutral smooth dielectric
         p[P_FBM_WEIGHT] = Float32(0.8)
         p[P_COL_LOW_R] = Float32(0.30)
         p[P_COL_LOW_G] = Float32(0.30)
@@ -1110,6 +1477,8 @@ struct MaterialFitResult(Copyable, Movable):
     var final_loss: Float32
     var loss_history: List[Float32]
     var used_gpu: Bool
+    var used_gpu_backward: Bool
+    var gpu_stream: Int
 
     def __init__(
         out self,
@@ -1118,75 +1487,182 @@ struct MaterialFitResult(Copyable, Movable):
         final_loss: Float32,
         var loss_history: List[Float32],
         used_gpu: Bool,
+        used_gpu_backward: Bool = False,
+        gpu_stream: Int = 0,
     ):
         self.recipe = recipe^
         self.initial_loss = initial_loss
         self.final_loss = final_loss
         self.loss_history = loss_history^
         self.used_gpu = used_gpu
+        self.used_gpu_backward = used_gpu_backward
+        self.gpu_stream = gpu_stream
 
 
-def _score_starts_gpu(
+def _fit_batched_gpu(
+    ctx: DeviceContext,
     starts: List[List[Float32]],
     target_rgb: List[Float32],
     width: Int,
     height: Int,
-    lx: Float32,
-    ly: Float32,
-    lz: Float32,
-    light_int: Float32,
-    ambient: Float32,
-) raises -> List[Float32]:
-    """Batch-evaluate all candidate starts simultaneously on MAX GPU."""
+    cfg: MaterialFitConfig,
+    name: String,
+) raises -> MaterialFitResult:
+    """Execute ALL multi-start forward + analytic-backward + Adam iterations on MAX GPU."""
     var ns = len(starts)
     var npix = width * height
-    var ctx = DeviceContext()
+    var l = cfg.light_dir.normalized()
+    var stream_h = max_stream_handle(ctx)
+
     var h_theta = ctx.enqueue_create_host_buffer[DType.float32](ns * GENOME_DIM)
     var h_target = ctx.enqueue_create_host_buffer[DType.float32](npix * 3)
-    var h_loss = ctx.enqueue_create_host_buffer[DType.float32](ns * npix)
+    var h_zeros = ctx.enqueue_create_host_buffer[DType.float32](ns * GENOME_DIM)
+    var h_init_best = ctx.enqueue_create_host_buffer[DType.float32](ns)
+    var h_loss = ctx.enqueue_create_host_buffer[DType.float32](ns)
+
     var d_theta = ctx.enqueue_create_buffer[DType.float32](ns * GENOME_DIM)
+    var d_grad = ctx.enqueue_create_buffer[DType.float32](ns * GENOME_DIM)
+    var d_m1 = ctx.enqueue_create_buffer[DType.float32](ns * GENOME_DIM)
+    var d_m2 = ctx.enqueue_create_buffer[DType.float32](ns * GENOME_DIM)
+    var d_best_theta = ctx.enqueue_create_buffer[DType.float32](ns * GENOME_DIM)
+    var d_best_loss = ctx.enqueue_create_buffer[DType.float32](ns)
+    var d_loss = ctx.enqueue_create_buffer[DType.float32](ns)
     var d_target = ctx.enqueue_create_buffer[DType.float32](npix * 3)
-    var d_rgb = ctx.enqueue_create_buffer[DType.float32](ns * npix * 3)
-    var d_loss = ctx.enqueue_create_buffer[DType.float32](ns * npix)
     ctx.synchronize()
 
     for s in range(ns):
+        h_init_best[s] = Float32(1.0e9)
         for k in range(GENOME_DIM):
             h_theta[s * GENOME_DIM + k] = starts[s][k]
+            h_zeros[s * GENOME_DIM + k] = Float32(0.0)
     _ = external_call["memcpy", Int](Int(h_target.unsafe_ptr()), Int(target_rgb.unsafe_ptr()), npix * 3 * 4)
+
     ctx.enqueue_copy(d_theta, h_theta)
+    ctx.enqueue_copy(d_best_theta, h_theta)
+    ctx.enqueue_copy(d_m1, h_zeros)
+    ctx.enqueue_copy(d_m2, h_zeros)
+    ctx.enqueue_copy(d_best_loss, h_init_best)
     ctx.enqueue_copy(d_target, h_target)
 
-    var total = ns * npix
-    var block = 256
-    var grid = (total + block - 1) // block
-    ctx.enqueue_function[_diff_material_eval_gpu_kernel](
+    var adam_total = ns * GENOME_DIM
+    var adam_block = 32
+    var adam_grid = (adam_total + adam_block - 1) // adam_block
+
+    var beta1: Float32 = 0.9
+    var beta2: Float32 = 0.999
+    var b1_t: Float32 = 1.0
+    var b2_t: Float32 = 1.0
+
+    # Initial forward + analytic backward on GPU
+    ctx.enqueue_function[_diff_material_grad_gpu_kernel](
         _dptr(d_theta),
         _dptr(d_target),
-        _dptr(d_rgb),
         _dptr(d_loss),
+        _dptr(d_grad),
         Int32(ns),
         Int32(width),
         Int32(height),
-        lx,
-        ly,
-        lz,
-        light_int,
-        ambient,
-        grid_dim=grid,
-        block_dim=block,
+        l.x,
+        l.y,
+        l.z,
+        cfg.light_intensity,
+        cfg.ambient,
+        grid_dim=ns,
+        block_dim=_GPU_GRAD_BLOCK,
     )
     ctx.enqueue_copy(h_loss, d_loss)
     ctx.synchronize()
 
-    var scores = List[Float32](capacity=ns)
-    for s in range(ns):
-        var sum_l: Float32 = 0.0
-        var base = s * npix
-        for i in range(npix):
-            sum_l += h_loss[base + i]
-        scores.append(sum_l / Float32(max(1, npix)))
-    return scores^
+    var init_loss = h_loss[0]
+    for s in range(1, ns):
+        if h_loss[s] < init_loss:
+            init_loss = h_loss[s]
+    var history = List[Float32](capacity=cfg.steps + 1)
+    history.append(init_loss)
+
+    # Full batched Adam optimization loop resident on MAX GPU (zero host copies per step!)
+    for step_idx in range(cfg.steps):
+        var prog = Float32(step_idx) / Float32(max(1, cfg.steps))
+        var lr_t = cfg.lr * (Float32(0.15) + Float32(0.85) * Float32(0.5) * (Float32(1.0) + cos(PI_F32 * prog)))
+        b1_t *= beta1
+        b2_t *= beta2
+        var inv_b1 = Float32(1.0) / (Float32(1.0) - b1_t)
+        var inv_b2 = Float32(1.0) / (Float32(1.0) - b2_t)
+
+        ctx.enqueue_function[_diff_material_adam_gpu_kernel](
+            _dptr(d_theta),
+            _dptr(d_grad),
+            _dptr(d_m1),
+            _dptr(d_m2),
+            _dptr(d_loss),
+            _dptr(d_best_loss),
+            _dptr(d_best_theta),
+            Int32(ns),
+            lr_t,
+            inv_b1,
+            inv_b2,
+            Int32(1),
+            grid_dim=adam_grid,
+            block_dim=adam_block,
+        )
+        ctx.enqueue_function[_diff_material_grad_gpu_kernel](
+            _dptr(d_theta),
+            _dptr(d_target),
+            _dptr(d_loss),
+            _dptr(d_grad),
+            Int32(ns),
+            Int32(width),
+            Int32(height),
+            l.x,
+            l.y,
+            l.z,
+            cfg.light_intensity,
+            cfg.ambient,
+            grid_dim=ns,
+            block_dim=_GPU_GRAD_BLOCK,
+        )
+
+    # Record final best checkpoint
+    ctx.enqueue_function[_diff_material_adam_gpu_kernel](
+        _dptr(d_theta),
+        _dptr(d_grad),
+        _dptr(d_m1),
+        _dptr(d_m2),
+        _dptr(d_loss),
+        _dptr(d_best_loss),
+        _dptr(d_best_theta),
+        Int32(ns),
+        Float32(0.0),
+        Float32(1.0),
+        Float32(1.0),
+        Int32(0),
+        grid_dim=adam_grid,
+        block_dim=adam_block,
+    )
+    ctx.enqueue_copy(h_loss, d_best_loss)
+    ctx.enqueue_copy(h_theta, d_best_theta)
+    ctx.synchronize()
+
+    var best_s = 0
+    for s in range(1, ns):
+        if h_loss[s] < h_loss[best_s]:
+            best_s = s
+    var best_loss = h_loss[best_s]
+    history.append(best_loss)
+
+    var best_theta = List[Float32](capacity=GENOME_DIM)
+    for k in range(GENOME_DIM):
+        best_theta.append(h_theta[best_s * GENOME_DIM + k])
+
+    return MaterialFitResult(
+        ProceduralMaterialRecipe(name, best_theta^),
+        init_loss,
+        best_loss,
+        history^,
+        True,
+        True,
+        stream_h,
+    )
 
 
 def fit_material_from_rgb(
@@ -1195,43 +1671,41 @@ def fit_material_from_rgb(
     height: Int,
     cfg: MaterialFitConfig = MaterialFitConfig(),
     name: String = "fitted_pbr",
+    shared_ctx: Optional[DeviceContext] = None,
 ) -> MaterialFitResult:
-    """Inverse-fit a compact 32-param `ProceduralMaterialRecipe` to a target linear RGB photo."""
-    var l = cfg.light_dir.normalized()
+    """Inverse-fit a compact 32-param `ProceduralMaterialRecipe` to a target linear RGB photo.
+
+    When `cfg.use_gpu` is True (or `shared_ctx` is provided), executes the entire batched
+    multi-start forward + 32-param analytic-backward + Adam loop on the MAX GPU `DeviceContext`,
+    with deterministic CPU fallback when no GPU is available.
+    """
     var starts = List[List[Float32]](capacity=cfg.num_starts)
     for s in range(cfg.num_starts):
         starts.append(_default_genome(s))
 
-    # 1. Evaluate multi-start initial candidates (MAX GPU batch when enabled, else CPU)
-    var used_gpu = False
-    var scores = List[Float32]()
     if cfg.use_gpu:
         try:
-            scores = _score_starts_gpu(
-                starts, target_rgb, width, height, l.x, l.y, l.z, cfg.light_intensity, cfg.ambient
-            )
-            used_gpu = True
+            if shared_ctx:
+                return _fit_batched_gpu(shared_ctx.value(), starts, target_rgb, width, height, cfg, name)
+            var ctx = DeviceContext()
+            return _fit_batched_gpu(ctx, starts, target_rgb, width, height, cfg, name)
         except:
-            used_gpu = False
-            scores = List[Float32]()
+            pass
 
-    if len(scores) != cfg.num_starts:
-        scores = List[Float32](capacity=cfg.num_starts)
-        for s in range(cfg.num_starts):
-            scores.append(
-                _eval_subsampled_loss(
-                    starts[s], target_rgb, width, height, 1, l.x, l.y, l.z, cfg.light_intensity, cfg.ambient
-                )
-            )
-
+    # Deterministic CPU fallback with the exact same 32-param analytic reverse-mode equations
+    var l = cfg.light_dir.normalized()
+    var grad = List[Float32](length=GENOME_DIM, fill=Float32(0.0))
     var best_start = 0
-    for s in range(1, cfg.num_starts):
-        if scores[s] < scores[best_start]:
+    var best_init_score = Float32(1.0e9)
+    for s in range(cfg.num_starts):
+        var sc = _eval_loss_and_grad_cpu(
+            starts[s], target_rgb, width, height, l.x, l.y, l.z, cfg.light_intensity, cfg.ambient, grad
+        )
+        if sc < best_init_score:
+            best_init_score = sc
             best_start = s
 
-    # 2. Run Adam with cosine annealing on the winning candidate
     var theta = starts[best_start].copy()
-    var grad = List[Float32](length=GENOME_DIM, fill=Float32(0.0))
     var m1 = List[Float32](length=GENOME_DIM, fill=Float32(0.0))
     var m2 = List[Float32](length=GENOME_DIM, fill=Float32(0.0))
     var beta1: Float32 = 0.9
@@ -1278,5 +1752,21 @@ def fit_material_from_rgb(
         init_loss,
         best_loss,
         history^,
-        used_gpu,
+        False,
+        False,
+        0,
     )
+
+
+def fit_material_from_image_file(
+    path: String,
+    cfg: MaterialFitConfig = MaterialFitConfig(num_starts=5, steps=35, lr=0.07, use_gpu=True),
+    name: String = "photo_pbr",
+    fit_size: Int = 32,
+    shared_ctx: Optional[DeviceContext] = None,
+) raises -> MaterialFitResult:
+    """Load a real PNG or JPEG reference photo and fit a `<2 KB` `ProceduralMaterialRecipe`."""
+    var w = 0
+    var h = 0
+    var rgb = load_image_rgb_linear(path, w, h, max_size=fit_size)
+    return fit_material_from_rgb(rgb, w, h, cfg, name, shared_ctx=shared_ctx)

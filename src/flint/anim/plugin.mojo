@@ -24,6 +24,7 @@ from flint.anim.flanim_ecs import (
     solve_foot_plant_world,
 )
 from flint.anim.graph import AnimGraphDef, Condition
+from flint.anim.neural_motion import NeuralInbetweenComponent
 from flint.anim.pose import Pose, SkeletonInstance, blend_into, sample_pose
 from flint.anim.procedural import DEG, FootPlantSolver, Placement
 from flint.anim.sync import ClipEventInfo, ClipInfo, FiredEvent
@@ -1002,16 +1003,17 @@ def _bone_socket_resolve_slots(world_addr: Int, entity: Entity, spawned_addr: In
 # ---------------------------------------------------------------------------
 
 def register_anim_components(mut world: World):
-    """Idempotently registers all 5 animation components + custom binary snapshot hooks."""
+    """Idempotently registers all 6 animation components + custom binary snapshot hooks."""
     _register_non_trivial_anim[SkeletonComponent](world)
     _register_non_trivial_anim[AnimatorComponent](world)
     _register_non_trivial_anim[RagdollComponent](world)
     _register_non_trivial_anim[BoneSocketComponent](world)
     _register_non_trivial_anim[RigComponent](world)
+    _register_non_trivial_anim[NeuralInbetweenComponent](world)
 
 
 def register_anim_codecs(mut reg: ComponentRegistry):
-    """Registers all 5 animation `SerializableComponent` codecs on `ComponentRegistry`."""
+    """Registers all 6 animation `SerializableComponent` codecs on `ComponentRegistry`."""
     reg.register[SkeletonComponent]()
     reg.register[AnimatorComponent]()
     reg.register[RagdollComponent]()
@@ -1022,6 +1024,7 @@ def register_anim_codecs(mut reg: ComponentRegistry):
         _bone_socket_resolve_slots,
     )
     reg.register[RigComponent]()
+    reg.register[NeuralInbetweenComponent]()
 
 
 # ---------------------------------------------------------------------------
@@ -1448,6 +1451,73 @@ def _sys_anim_update(
         sk.skeleton.update_matrices(model)
 
 
+def _sys_anim_neural_motion(
+    world_ptr: Pointer[World, MutAnyOrigin],
+    res_ptr: Pointer[Resources, MutAnyOrigin],
+    _pool_ptr: Pointer[JobPool, MutAnyOrigin],
+    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
+    _ctx: Int,
+):
+    """Evaluate `NeuralInbetweenComponent` poses (or graceful `Inertializer` fallback) into skeletons."""
+    ref world = world_ptr[unsafe_offset=0]
+    ref resources = res_ptr[unsafe_offset=0]
+    var cache_opt = resources.get_ptr[AnimAssetCache]()
+    if not cache_opt:
+        return
+    ref cache = cache_opt.value()[unsafe_offset=0]
+
+    var dt = Float32(1.0 / 60.0)
+    var ft_opt = resources.get_ptr[FrameTime]()
+    if ft_opt:
+        dt = max(Float32(1.0e-5), ft_opt.value()[unsafe_offset=0].delta_seconds)
+
+    var mask = world.bit_for[SkeletonComponent]().union(world.bit_for[NeuralInbetweenComponent]())
+    var entities = world.query_entities(mask)
+    for i in range(len(entities)):
+        var e = entities[i]
+        var sk_opt = world.get_ptr_mut[SkeletonComponent](e)
+        var nm_opt = world.get_ptr_mut[NeuralInbetweenComponent](e)
+        if not sk_opt or not nm_opt:
+            continue
+        ref sk = sk_opt.value()[unsafe_offset=0]
+        ref nm = nm_opt.value()[unsafe_offset=0]
+        if not nm.enabled:
+            continue
+        var m_idx = cache.find_model(sk.model_id)
+        if m_idx < 0:
+            continue
+        ref model = cache.models[m_idx]
+        if sk.dirty_topology:
+            sk.skeleton.ensure_topology(model)
+            sk.dirty_topology = False
+
+        nm.resolve_joint_map(model, sk.model_id)
+
+        var fallback_pose = Pose()
+        var ac_opt = world.get_ptr_mut[AnimatorComponent](e)
+        if ac_opt and ac_opt.value()[unsafe_offset=0].animator.pose.count() == len(model.nodes):
+            fallback_pose = ac_opt.value()[unsafe_offset=0].animator.pose.copy()
+        else:
+            fallback_pose.rest(model)
+
+        var out_pose = fallback_pose.copy()
+        var contacts, used_neural = nm.evaluate_with_fallback(
+            dt,
+            fallback_pose,
+            fallback_pose,
+            nm.joint_to_node,
+            out_pose,
+        )
+        sk.skeleton.apply_pose(out_pose, model)
+        sk.skeleton.update_matrices(model)
+        if ac_opt:
+            ref ac = ac_opt.value()[unsafe_offset=0]
+            ac.animator.pose.assign(out_pose)
+            if used_neural:
+                var stance = nm.foot_stance_mask(contacts)
+                ac.foot_in_stance = stance^
+
+
 def _sys_anim_foot_plant(
     world_ptr: Pointer[World, MutAnyOrigin],
     res_ptr: Pointer[Resources, MutAnyOrigin],
@@ -1489,6 +1559,22 @@ def _sys_anim_foot_plant(
             ac.foot_plant.reset()
             continue
         var placement = _placement_from_world(world, e)
+        var nm_opt = world.get_ptr[NeuralInbetweenComponent](e)
+        if nm_opt and nm_opt.value()[unsafe_offset=0].enabled and nm_opt.value()[unsafe_offset=0].last_used_neural:
+            ref nm = nm_opt.value()[unsafe_offset=0]
+            var neural_stance = nm.foot_stance_mask(nm.last_contacts)
+            ac.foot_in_stance = neural_stance.copy()
+            _ = solve_foot_plant_world(
+                ac.foot_plant,
+                physics,
+                sk.skeleton,
+                cache.models[m_idx],
+                placement,
+                neural_stance,
+                dt,
+                ignore_body_id=ac.ignore_body_id,
+            )
+            continue
         _ = solve_foot_plant_world(
             ac.foot_plant,
             physics,
@@ -1587,6 +1673,19 @@ def _sys_anim_ragdoll(
             anim_pose.rest(model)
 
         var placement = _placement_from_world(world, e)
+        var nm_opt = world.get_ptr[NeuralInbetweenComponent](e)
+        if nm_opt and nm_opt.value()[unsafe_offset=0].enabled:
+            ref nm = nm_opt.value()[unsafe_offset=0]
+            if nm.last_used_neural and len(nm.last_mb_pose) > 0:
+                nm.drive_active_pd_ragdoll(
+                    rc.state_machine.ragdoll,
+                    nm.last_mb_pose,
+                    anim_pose,
+                    nm.joint_to_node,
+                    placement.yaw * DEG,
+                )
+            if nm.last_out_pose.count() == len(model.nodes):
+                anim_pose = nm.last_out_pose.copy()
         # CRITICAL: step_world=False because PhysicsPlugin already stepped PhysicsWorld in STAGE_FIXED_UPDATE!
         rc.state_machine.update_world(
             physics,
@@ -1705,7 +1804,8 @@ struct AnimPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
         var b_anim = app.world.bit_for[AnimatorComponent]()
         var b_rag = app.world.bit_for[RagdollComponent]()
         var b_sock = app.world.bit_for[BoneSocketComponent]()
-        var all_anim = b_lt.union(b_skel).union(b_anim).union(b_rag).union(b_sock)
+        var b_neural = app.world.bit_for[NeuralInbetweenComponent]()
+        var all_anim = b_lt.union(b_skel).union(b_anim).union(b_rag).union(b_sock).union(b_neural)
 
         if not _has_anim_system(app, STAGE_PRE_UPDATE, "flint.anim.ragdoll_cleanup"):
             _ = app.add_system(
@@ -1730,6 +1830,15 @@ struct AnimPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
             writes=all_anim,
             exclusive=True,
         )
+        var id_neural = app.add_system(
+            STAGE_UPDATE,
+            "flint.anim.neural_motion",
+            _sys_anim_neural_motion,
+            reads=all_anim,
+            writes=b_skel.union(b_anim).union(b_neural),
+            exclusive=True,
+            after_system_id=id_anim,
+        )
         var id_rag = app.add_system(
             STAGE_UPDATE,
             "flint.anim.ragdoll",
@@ -1737,7 +1846,7 @@ struct AnimPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
             reads=all_anim,
             writes=b_skel.union(b_rag).union(b_lt),
             exclusive=True,
-            after_system_id=id_anim,
+            after_system_id=id_neural,
         )
         var id_ik = app.add_system(
             STAGE_UPDATE,

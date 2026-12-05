@@ -16,7 +16,7 @@ Strictly decoupled from `flint.ml` (zero ML/GPU imports in `flint.anim.*`):
 Connect to live inference or procedural synthesis via `flint.ml.neural_motion_bridge.MotionBricksWorker`.
 """
 
-from std.collections import List
+from std.collections import Dict, List
 from std.math import floor, isfinite, max, min
 from flint.anim.mocap_types import (
     MbQuat,
@@ -24,11 +24,13 @@ from flint.anim.mocap_types import (
     MbXform,
     _lerp3,
     quat_slerp,
+    soma_joint_names,
 )
 from flint.anim.pose import Inertializer, Pose, SkeletonInstance, blend_into
 from flint.anim.procedural import FootPlantSolver, Placement
 from flint.anim.ragdoll import ArticulatedRagdoll
-from flint.assets.gltf import NativeModel
+from flint.anim.soma_retarget import mapped_bone
+from flint.assets.model import NativeModel
 from flint.assets.json import JsonDocument
 from flint.core.math import Quat, Vec3
 from flint.core.serial import BlobReader, BlobWriter, fourcc
@@ -201,7 +203,7 @@ struct NeuralInbetweenComponent(SerializableComponent):
     comptime STORAGE_MODE: Int = STORAGE_TABLE
     comptime SCHEMA_NAME: StaticString = "NeuralInbetweenComponent"
     comptime SCHEMA_FOURCC: UInt32 = fourcc("ANMB")
-    comptime SCHEMA_VERSION: Int = 1
+    comptime SCHEMA_VERSION: Int = 2
 
     # 1. 4-frame SOMA context ring buffer
     var context_ring: List[List[MbXform]]
@@ -228,12 +230,16 @@ struct NeuralInbetweenComponent(SerializableComponent):
     var ragdoll_blend_weight: Float32
     var active_pd_motor_scale: Float32
 
-    # 6. Graceful Inertializer fallback state
+    # 6. Graceful Inertializer fallback state & cached SOMA -> NativeModel node mapping
     var fallback_inertializer: Inertializer
     var fallback_halflife: Float32
     var fallback_active: Bool
     var last_used_neural: Bool
     var completed_swaps: Int
+    var joint_to_node: List[Int]
+    var joint_map_model_id: UInt64
+    var last_mb_pose: List[MbXform]
+    var last_out_pose: Pose
 
     def __init__(
         out self,
@@ -271,6 +277,40 @@ struct NeuralInbetweenComponent(SerializableComponent):
         self.fallback_active = True
         self.last_used_neural = False
         self.completed_swaps = 0
+        self.joint_to_node = List[Int]()
+        self.joint_map_model_id = 0
+        self.last_mb_pose = List[MbXform]()
+        self.last_out_pose = Pose()
+
+    def resolve_joint_map(mut self, model: NativeModel, model_id: UInt64 = 0):
+        """Resolve and cache SOMA-30 joint -> `NativeModel` node indices (pure `flint.anim`)."""
+        if len(self.joint_to_node) > 0 and self.joint_map_model_id == model_id and model_id != 0:
+            return
+        var names = soma_joint_names()
+        var aliases = Dict[String, String]()
+        var mapped = List[Int](capacity=len(names))
+        var hits = 0
+        for j in range(len(names)):
+            var idx = -1
+            try:
+                idx = mapped_bone(model, names[j], aliases)
+            except:
+                # Direct node name match fallback for non-Mixamo skeletons
+                for ni in range(len(model.nodes)):
+                    if model.nodes[ni].name == names[j]:
+                        idx = ni
+                        break
+            if idx >= 0:
+                hits += 1
+            mapped.append(idx)
+        if hits == 0:
+            # Synthetic/unnamed rig fallback: 1:1 joint-to-node index mapping
+            mapped.clear()
+            var n = min(len(names), len(model.nodes))
+            for j in range(n):
+                mapped.append(j)
+        self.joint_to_node = mapped^
+        self.joint_map_model_id = model_id
 
     # --- 4-frame SOMA context ring buffer ---
 
@@ -486,6 +526,7 @@ struct NeuralInbetweenComponent(SerializableComponent):
         var was_neural = self.last_used_neural
         var sampled = self.sample_current(dt)
         if sampled.used_neural:
+            self.last_mb_pose = sampled.pose.copy()
             var neural_pose = mb_pose_to_anim_pose(sampled.pose, fallback_target, joint_to_node)
             var switching = not was_neural
             out_pose.assign(neural_pose)
@@ -496,9 +537,11 @@ struct NeuralInbetweenComponent(SerializableComponent):
                 self.fallback_halflife,
                 dt,
             )
+            self.last_out_pose = out_pose.copy()
             return sampled.contacts, True
 
         # Graceful fallback to Inertializer with zero discontinuity
+        self.last_mb_pose.clear()
         var switching_to_fallback = was_neural
         out_pose.assign(fallback_target)
         self.fallback_inertializer.apply(
@@ -508,6 +551,7 @@ struct NeuralInbetweenComponent(SerializableComponent):
             self.fallback_halflife,
             dt,
         )
+        self.last_out_pose = out_pose.copy()
         return SIMD[DType.float32, 4](0.0), False
 
     # --- SerializableComponent Codec ---
@@ -520,6 +564,9 @@ struct NeuralInbetweenComponent(SerializableComponent):
         out.f32(self.active_pd_motor_scale)
         out.f32(self.fallback_halflife)
         out.f32(self.playback_time)
+        out.integer(len(self.joint_to_node))
+        for i in range(len(self.joint_to_node)):
+            out.integer(self.joint_to_node[i])
 
     @staticmethod
     def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
@@ -534,10 +581,18 @@ struct NeuralInbetweenComponent(SerializableComponent):
             raise Error("NeuralInbetweenComponent: truncated blob")
         var comp = Self(en, lw, ct, rw, ms, hl)
         comp.playback_time = max(Float32(0.0), pt) if isfinite(pt) else Float32(0.0)
+        if version >= 2:
+            var map_len = reader.integer()
+            if reader.failed or map_len < 0 or map_len > 256:
+                raise Error("NeuralInbetweenComponent: invalid joint_to_node length")
+            for _ in range(map_len):
+                comp.joint_to_node.append(reader.integer())
+            if reader.failed:
+                raise Error("NeuralInbetweenComponent: truncated joint_to_node")
         return comp^
 
     def write_json(self) -> String:
-        return (
+        var s = (
             "{\"enabled\": "
             + ("true" if self.enabled else "false")
             + ", \"low_water_seconds\": "
@@ -550,8 +605,14 @@ struct NeuralInbetweenComponent(SerializableComponent):
             + String(Float64(self.active_pd_motor_scale))
             + ", \"fallback_halflife\": "
             + String(Float64(self.fallback_halflife))
-            + "}"
+            + ", \"joint_to_node\": ["
         )
+        for i in range(len(self.joint_to_node)):
+            if i > 0:
+                s += ", "
+            s += String(self.joint_to_node[i])
+        s += "]}"
+        return s^
 
     @staticmethod
     def read_json(doc: JsonDocument, node: Int) raises -> Self:
@@ -567,4 +628,10 @@ struct NeuralInbetweenComponent(SerializableComponent):
         var rw = Float32(doc.number(rw_n, 1.0)) if rw_n >= 0 else Float32(1.0)
         var ms = Float32(doc.number(ms_n, 1.0)) if ms_n >= 0 else Float32(1.0)
         var hl = Float32(doc.number(hl_n, 0.12)) if hl_n >= 0 else Float32(0.12)
-        return Self(en, lw, ct, rw, ms, hl)
+        var comp = Self(en, lw, ct, rw, ms, hl)
+        var map_n = doc.object_get(node, "joint_to_node")
+        if map_n >= 0:
+            var n = doc.array_size(map_n)
+            for i in range(n):
+                comp.joint_to_node.append(doc.integer(doc.at(map_n, i), -1))
+        return comp^

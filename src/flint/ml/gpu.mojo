@@ -14,8 +14,34 @@ from std.math import exp, erf, tanh, sqrt
 from max.gpu import global_idx, thread_idx, block_idx, barrier
 from max.gpu.memory import AddressSpace
 from max.gpu.host import DeviceContext, DeviceBuffer, HostBuffer
+from max.gpu.host._nvidia_cuda import CUDA
+from max.gpu.host._amdgpu_hip import HIP
 from std.memory import stack_allocation
 from flint.ml.tensor import fptr_at, bf16_round
+
+
+def max_stream_handle(ctx: DeviceContext) -> Int:
+    """Return the underlying raw CUDA (`CUstream`) or HIP (`hipStream_t`) stream handle for `ctx`, or 0."""
+    try:
+        var api = ctx.api()
+        var st = ctx.stream()
+        if api == "cuda":
+            var cu_s = CUDA(st)
+            return Int(cu_s.value()) if cu_s else 0
+        if api == "hip":
+            var hip_s = HIP(st)
+            return Int(hip_s.value()) if hip_s else 0
+    except:
+        pass
+    return 0
+
+
+def try_create_max_context() -> Optional[DeviceContext]:
+    """Attempt to initialize a persistent MAX GPU `DeviceContext` (returns `None` when no GPU is present)."""
+    try:
+        return DeviceContext()
+    except:
+        return None
 
 comptime BLOCK: Int = 128
 comptime ROWS: Int = 8
@@ -552,7 +578,10 @@ struct GpuMatmul(Movable):
     var uploads: Int
 
     def __init__(out self) raises:
-        self.ctx = DeviceContext()
+        self = Self(DeviceContext())
+
+    def __init__(out self, ctx: DeviceContext) raises:
+        self.ctx = ctx
         self.weights = Dict[Int, Int]()
         self.buffers = List[DeviceBuffer[DType.float32]]()
         self.uploaded_bytes = 0
@@ -579,6 +608,19 @@ struct GpuMatmul(Movable):
         self.next_ext_slot = -1
         self.downloads = 0
         self.uploads = 0
+
+    @staticmethod
+    def from_context(ctx: DeviceContext) raises -> GpuMatmul:
+        """Create a `GpuMatmul` sharing an existing persistent MAX `DeviceContext` and stream."""
+        return GpuMatmul(ctx)
+
+    def context(self) -> DeviceContext:
+        """Return a shared handle to this `GpuMatmul`'s persistent MAX `DeviceContext`."""
+        return self.ctx
+
+    def stream_handle(self) -> Int:
+        """Return the underlying raw CUDA/HIP stream pointer for cross-API semaphore sync."""
+        return max_stream_handle(self.ctx)
 
     def attention(mut self, q: Int, k: Int, v: Int, o: Int, X: Int, L: Int, S: Int, H: Int, D: Int,
                   scale: Float32) raises -> Bool:

@@ -20,12 +20,14 @@ from std.math import abs, cos, exp, isfinite, log, max, min, sin, sqrt, tanh
 from std.memory import bitcast
 from max.gpu import global_idx
 from max.gpu.host import DeviceBuffer, DeviceContext, HostBuffer
+from flint.app.engine_app import EngineApp, EnginePlugin
 from flint.assets.json import JsonDocument, parse_json
 from flint.core.serial import BlobReader, BlobWriter, fourcc
-from flint.ecs.world import STORAGE_TABLE, comp_hash64
-from flint.ml.gpu import FP, _dptr
+from flint.ecs.world import STORAGE_TABLE, World, comp_hash64
+from flint.ml.gpu import FP, _dptr, max_stream_handle
 from flint.ml.safetensors import SafeTensorWeights
 from flint.platform.os import write_bytes
+from flint.scene.scene import ComponentRegistry
 from flint.scene.transform_hierarchy import SerializableComponent
 
 # ---------------------------------------------------------------------------
@@ -370,6 +372,33 @@ struct BatchedRigidWorld(Movable):
     var rewards: List[Float32]
     var dones: List[Float32]
 
+    # Persistent shared MAX GPU DeviceContext & resident device buffers (zero per-step DeviceContext alloc!)
+    var gpu_ctx: Optional[DeviceContext]
+    var gpu_stream: Int
+    var gpu_buffers_ready: Bool
+    var gpu_state_dirty: Bool
+    var gpu_ctx_creations: Int
+    var d_px: Optional[DeviceBuffer[DType.float32]]
+    var d_py: Optional[DeviceBuffer[DType.float32]]
+    var d_pz: Optional[DeviceBuffer[DType.float32]]
+    var d_vx: Optional[DeviceBuffer[DType.float32]]
+    var d_vy: Optional[DeviceBuffer[DType.float32]]
+    var d_vz: Optional[DeviceBuffer[DType.float32]]
+    var d_qx: Optional[DeviceBuffer[DType.float32]]
+    var d_qy: Optional[DeviceBuffer[DType.float32]]
+    var d_qz: Optional[DeviceBuffer[DType.float32]]
+    var d_qw: Optional[DeviceBuffer[DType.float32]]
+    var d_wx: Optional[DeviceBuffer[DType.float32]]
+    var d_wy: Optional[DeviceBuffer[DType.float32]]
+    var d_wz: Optional[DeviceBuffer[DType.float32]]
+    var d_ja: Optional[DeviceBuffer[DType.float32]]
+    var d_jv: Optional[DeviceBuffer[DType.float32]]
+    var d_act: Optional[DeviceBuffer[DType.float32]]
+    var d_sc: Optional[DeviceBuffer[DType.float32]]
+    var d_obs: Optional[DeviceBuffer[DType.float32]]
+    var d_rew: Optional[DeviceBuffer[DType.float32]]
+    var d_done: Optional[DeviceBuffer[DType.float32]]
+
     def __init__(
         out self,
         num_envs: Int = 64,
@@ -405,7 +434,43 @@ struct BatchedRigidWorld(Movable):
         self.obs = List[Float32](length=ne * GYM_OBS_DIM, fill=Float32(0.0))
         self.rewards = List[Float32](length=ne, fill=Float32(0.0))
         self.dones = List[Float32](length=ne, fill=Float32(0.0))
+
+        self.gpu_ctx = None
+        self.gpu_stream = 0
+        self.gpu_buffers_ready = False
+        self.gpu_state_dirty = True
+        self.gpu_ctx_creations = 0
+        self.d_px = None
+        self.d_py = None
+        self.d_pz = None
+        self.d_vx = None
+        self.d_vy = None
+        self.d_vz = None
+        self.d_qx = None
+        self.d_qy = None
+        self.d_qz = None
+        self.d_qw = None
+        self.d_wx = None
+        self.d_wy = None
+        self.d_wz = None
+        self.d_ja = None
+        self.d_jv = None
+        self.d_act = None
+        self.d_sc = None
+        self.d_obs = None
+        self.d_rew = None
+        self.d_done = None
         self.reset_all()
+
+    def attach_gpu_context(mut self, ctx: DeviceContext):
+        """Attach a shared persistent MAX GPU `DeviceContext` (reused across all `step_gpu` calls)."""
+        self.gpu_ctx = ctx
+        self.gpu_stream = max_stream_handle(ctx)
+        self.gpu_buffers_ready = False
+        self.gpu_state_dirty = True
+
+    def stream_handle(self) -> Int:
+        return self.gpu_stream
 
     def reset_all(mut self):
         for e in range(self.num_envs):
@@ -444,6 +509,7 @@ struct BatchedRigidWorld(Movable):
                 self.obs[ob + k] = Float32(0.0)
             self.rewards[e] = Float32(0.0)
             self.dones[e] = Float32(0.0)
+        self.gpu_state_dirty = True
 
     def step_cpu(mut self, actions: List[Float32]):
         """Advance all `num_envs` environments by one control step on CPU."""
@@ -476,78 +542,111 @@ struct BatchedRigidWorld(Movable):
             )
         self.total_env_steps += self.num_envs
 
-    def step_gpu(mut self, actions: List[Float32]) raises:
-        """Advance all `num_envs` environments simultaneously on MAX GPU using the exact same equations."""
+    def _ensure_gpu_buffers(mut self) raises:
+        if not self.gpu_ctx:
+            var ctx = DeviceContext()
+            self.gpu_stream = max_stream_handle(ctx)
+            self.gpu_ctx = ctx^
+            self.gpu_ctx_creations += 1
+        if self.gpu_buffers_ready:
+            return
+        ref ctx = self.gpu_ctx.value()
         var ne = self.num_envs
-        var ctx = DeviceContext()
+        self.d_px = ctx.enqueue_create_buffer[DType.float32](ne)
+        self.d_py = ctx.enqueue_create_buffer[DType.float32](ne)
+        self.d_pz = ctx.enqueue_create_buffer[DType.float32](ne)
+        self.d_vx = ctx.enqueue_create_buffer[DType.float32](ne)
+        self.d_vy = ctx.enqueue_create_buffer[DType.float32](ne)
+        self.d_vz = ctx.enqueue_create_buffer[DType.float32](ne)
+        self.d_qx = ctx.enqueue_create_buffer[DType.float32](ne)
+        self.d_qy = ctx.enqueue_create_buffer[DType.float32](ne)
+        self.d_qz = ctx.enqueue_create_buffer[DType.float32](ne)
+        self.d_qw = ctx.enqueue_create_buffer[DType.float32](ne)
+        self.d_wx = ctx.enqueue_create_buffer[DType.float32](ne)
+        self.d_wy = ctx.enqueue_create_buffer[DType.float32](ne)
+        self.d_wz = ctx.enqueue_create_buffer[DType.float32](ne)
+        self.d_ja = ctx.enqueue_create_buffer[DType.float32](ne * GYM_NUM_JOINTS)
+        self.d_jv = ctx.enqueue_create_buffer[DType.float32](ne * GYM_NUM_JOINTS)
+        self.d_act = ctx.enqueue_create_buffer[DType.float32](ne * GYM_ACT_DIM)
+        self.d_sc = ctx.enqueue_create_buffer[DType.float32](ne)
+        self.d_obs = ctx.enqueue_create_buffer[DType.float32](ne * GYM_OBS_DIM)
+        self.d_rew = ctx.enqueue_create_buffer[DType.float32](ne)
+        self.d_done = ctx.enqueue_create_buffer[DType.float32](ne)
+        ctx.synchronize()
+        self.gpu_buffers_ready = True
+        self.gpu_state_dirty = True
 
-        def _up(mut c: DeviceContext, src: List[Float32]) raises -> DeviceBuffer[DType.float32]:
+    def step_gpu(mut self, actions: List[Float32]) raises:
+        """Advance all `num_envs` environments simultaneously on the persistent MAX GPU `DeviceContext`."""
+        var ne = self.num_envs
+        self._ensure_gpu_buffers()
+        ref ctx = self.gpu_ctx.value()
+
+        def _copy_in(mut db: DeviceBuffer[DType.float32], src: List[Float32]) raises:
             var n = len(src)
-            var db = c.enqueue_create_buffer[DType.float32](n)
             with db.map_to_host() as hb:
                 _ = external_call["memcpy", Int](Int(hb.unsafe_ptr()), Int(src.unsafe_ptr()), n * 4)
-            return db^
 
-        def _down(mut c: DeviceContext, db: DeviceBuffer[DType.float32], mut dst: List[Float32]) raises:
+        def _copy_out(db: DeviceBuffer[DType.float32], mut dst: List[Float32]) raises:
             var n = len(dst)
             with db.map_to_host() as hb:
                 _ = external_call["memcpy", Int](Int(dst.unsafe_ptr()), Int(hb.unsafe_ptr()), n * 4)
 
-        var d_px = _up(ctx, self.px)
-        var d_py = _up(ctx, self.py)
-        var d_pz = _up(ctx, self.pz)
-        var d_vx = _up(ctx, self.vx)
-        var d_vy = _up(ctx, self.vy)
-        var d_vz = _up(ctx, self.vz)
-        var d_qx = _up(ctx, self.qx)
-        var d_qy = _up(ctx, self.qy)
-        var d_qz = _up(ctx, self.qz)
-        var d_qw = _up(ctx, self.qw)
-        var d_wx = _up(ctx, self.wx)
-        var d_wy = _up(ctx, self.wy)
-        var d_wz = _up(ctx, self.wz)
-        var d_ja = _up(ctx, self.j_ang)
-        var d_jv = _up(ctx, self.j_vel)
-        var d_act = _up(ctx, actions)
-        var d_sc = _up(ctx, self.step_cnt)
-        var d_obs = ctx.enqueue_create_buffer[DType.float32](ne * GYM_OBS_DIM)
-        var d_rew = ctx.enqueue_create_buffer[DType.float32](ne)
-        var d_done = ctx.enqueue_create_buffer[DType.float32](ne)
+        if self.gpu_state_dirty:
+            _copy_in(self.d_px.value(), self.px)
+            _copy_in(self.d_py.value(), self.py)
+            _copy_in(self.d_pz.value(), self.pz)
+            _copy_in(self.d_vx.value(), self.vx)
+            _copy_in(self.d_vy.value(), self.vy)
+            _copy_in(self.d_vz.value(), self.vz)
+            _copy_in(self.d_qx.value(), self.qx)
+            _copy_in(self.d_qy.value(), self.qy)
+            _copy_in(self.d_qz.value(), self.qz)
+            _copy_in(self.d_qw.value(), self.qw)
+            _copy_in(self.d_wx.value(), self.wx)
+            _copy_in(self.d_wy.value(), self.wy)
+            _copy_in(self.d_wz.value(), self.wz)
+            _copy_in(self.d_ja.value(), self.j_ang)
+            _copy_in(self.d_jv.value(), self.j_vel)
+            _copy_in(self.d_sc.value(), self.step_cnt)
+            self.gpu_state_dirty = False
+
+        _copy_in(self.d_act.value(), actions)
 
         var block = 128
         var grid = (ne + block - 1) // block
         ctx.enqueue_function[_flintgym_step_gpu_kernel](
             Int32(ne), self.dt, Int32(self.substeps), self.target_vx, Int32(self.max_episode_steps),
-            _dptr(d_px), _dptr(d_py), _dptr(d_pz),
-            _dptr(d_vx), _dptr(d_vy), _dptr(d_vz),
-            _dptr(d_qx), _dptr(d_qy), _dptr(d_qz), _dptr(d_qw),
-            _dptr(d_wx), _dptr(d_wy), _dptr(d_wz),
-            _dptr(d_ja), _dptr(d_jv), _dptr(d_act), _dptr(d_sc),
-            _dptr(d_obs), _dptr(d_rew), _dptr(d_done),
+            _dptr(self.d_px.value()), _dptr(self.d_py.value()), _dptr(self.d_pz.value()),
+            _dptr(self.d_vx.value()), _dptr(self.d_vy.value()), _dptr(self.d_vz.value()),
+            _dptr(self.d_qx.value()), _dptr(self.d_qy.value()), _dptr(self.d_qz.value()), _dptr(self.d_qw.value()),
+            _dptr(self.d_wx.value()), _dptr(self.d_wy.value()), _dptr(self.d_wz.value()),
+            _dptr(self.d_ja.value()), _dptr(self.d_jv.value()), _dptr(self.d_act.value()), _dptr(self.d_sc.value()),
+            _dptr(self.d_obs.value()), _dptr(self.d_rew.value()), _dptr(self.d_done.value()),
             grid_dim=grid,
             block_dim=block,
         )
         ctx.synchronize()
 
-        _down(ctx, d_px, self.px)
-        _down(ctx, d_py, self.py)
-        _down(ctx, d_pz, self.pz)
-        _down(ctx, d_vx, self.vx)
-        _down(ctx, d_vy, self.vy)
-        _down(ctx, d_vz, self.vz)
-        _down(ctx, d_qx, self.qx)
-        _down(ctx, d_qy, self.qy)
-        _down(ctx, d_qz, self.qz)
-        _down(ctx, d_qw, self.qw)
-        _down(ctx, d_wx, self.wx)
-        _down(ctx, d_wy, self.wy)
-        _down(ctx, d_wz, self.wz)
-        _down(ctx, d_ja, self.j_ang)
-        _down(ctx, d_jv, self.j_vel)
-        _down(ctx, d_sc, self.step_cnt)
-        _down(ctx, d_obs, self.obs)
-        _down(ctx, d_rew, self.rewards)
-        _down(ctx, d_done, self.dones)
+        _copy_out(self.d_px.value(), self.px)
+        _copy_out(self.d_py.value(), self.py)
+        _copy_out(self.d_pz.value(), self.pz)
+        _copy_out(self.d_vx.value(), self.vx)
+        _copy_out(self.d_vy.value(), self.vy)
+        _copy_out(self.d_vz.value(), self.vz)
+        _copy_out(self.d_qx.value(), self.qx)
+        _copy_out(self.d_qy.value(), self.qy)
+        _copy_out(self.d_qz.value(), self.qz)
+        _copy_out(self.d_qw.value(), self.qw)
+        _copy_out(self.d_wx.value(), self.wx)
+        _copy_out(self.d_wy.value(), self.wy)
+        _copy_out(self.d_wz.value(), self.wz)
+        _copy_out(self.d_ja.value(), self.j_ang)
+        _copy_out(self.d_jv.value(), self.j_vel)
+        _copy_out(self.d_sc.value(), self.step_cnt)
+        _copy_out(self.d_obs.value(), self.obs)
+        _copy_out(self.d_rew.value(), self.rewards)
+        _copy_out(self.d_done.value(), self.dones)
         self.total_env_steps += ne
 
 
@@ -1075,6 +1174,15 @@ struct NeuralPolicyComponent(SerializableComponent):
         return comp^
 
     def write_json(self) -> String:
+        def _f32_arr(xs: List[Float32]) -> String:
+            var out = String("[")
+            for i in range(len(xs)):
+                if i > 0:
+                    out += ","
+                out += String(Float64(xs[i]))
+            out += "]"
+            return out^
+
         return (
             "{\"enabled\":"
             + ("true" if self.enabled else "false")
@@ -1082,6 +1190,12 @@ struct NeuralPolicyComponent(SerializableComponent):
             + ",\"hid_dim\":" + String(self.hid_dim)
             + ",\"act_dim\":" + String(self.act_dim)
             + ",\"params\":" + String(self.param_count())
+            + ",\"w0\":" + _f32_arr(self.w0)
+            + ",\"b0\":" + _f32_arr(self.b0)
+            + ",\"w1\":" + _f32_arr(self.w1)
+            + ",\"b1\":" + _f32_arr(self.b1)
+            + ",\"w2\":" + _f32_arr(self.w2)
+            + ",\"b2\":" + _f32_arr(self.b2)
             + "}"
         )
 
@@ -1091,9 +1205,80 @@ struct NeuralPolicyComponent(SerializableComponent):
         var hd = doc.integer(doc.object_get(node, "hid_dim"), GYM_DEFAULT_HIDDEN)
         var ad = doc.integer(doc.object_get(node, "act_dim"), GYM_ACT_DIM)
         var en = doc.boolean(doc.object_get(node, "enabled"), True)
+        if od <= 0 or hd <= 0 or ad <= 0 or od > 512 or hd > 512 or ad > 128:
+            raise Error("NeuralPolicyComponent.read_json: invalid dimensions")
         var comp = Self(od, hd, ad)
         comp.enabled = en
+
+        def _read_arr(d: JsonDocument, parent: Int, key: String, mut dst: List[Float32]):
+            var arr_n = d.object_get(parent, key)
+            if arr_n < 0:
+                return
+            var n = min(len(dst), d.array_size(arr_n))
+            for i in range(n):
+                dst[i] = Float32(d.number(d.at(arr_n, i), 0.0))
+
+        _read_arr(doc, node, "w0", comp.w0)
+        _read_arr(doc, node, "b0", comp.b0)
+        _read_arr(doc, node, "w1", comp.w1)
+        _read_arr(doc, node, "b1", comp.b1)
+        _read_arr(doc, node, "w2", comp.w2)
+        _read_arr(doc, node, "b2", comp.b2)
         return comp^
+
+
+# ---------------------------------------------------------------------------
+# ECS Component & ComponentRegistry Registration (W8)
+# ---------------------------------------------------------------------------
+
+
+def _policy_bin_write(comp_addr: Int, writer_addr: Int):
+    ref comp = Pointer[NeuralPolicyComponent, ImmutAnyOrigin](unsafe_from_address=comp_addr)[unsafe_offset=0]
+    ref out = Pointer[BlobWriter, MutAnyOrigin](unsafe_from_address=writer_addr)[unsafe_offset=0]
+    out.begin(NeuralPolicyComponent.SCHEMA_FOURCC, NeuralPolicyComponent.SCHEMA_VERSION)
+    comp.write_bin(out)
+    out.end()
+
+
+def _policy_bin_read(comp_addr: Int, reader_addr: Int) -> Bool:
+    ref reader = Pointer[BlobReader, MutAnyOrigin](unsafe_from_address=reader_addr)[unsafe_offset=0]
+    try:
+        var ver = reader.enter(NeuralPolicyComponent.SCHEMA_FOURCC, NeuralPolicyComponent.SCHEMA_VERSION)
+        var val = NeuralPolicyComponent.read_bin(reader, ver)
+        reader.leave()
+        var dst = Pointer[NeuralPolicyComponent, MutAnyOrigin](unsafe_from_address=comp_addr)
+        __get_address_as_uninit_lvalue(dst._mlir_value) = val^
+        return True
+    except:
+        return False
+
+
+def register_neural_policy_component(mut world: World):
+    """Idempotently register `NeuralPolicyComponent` and its custom binary snapshot hooks on `world`."""
+    var tid = world.register_component[NeuralPolicyComponent]()
+    if tid >= 0 and not world.components[tid].has_custom_bin:
+        world.set_component_binary_hooks(tid, _policy_bin_write, _policy_bin_read)
+
+
+def register_neural_policy_codec(mut reg: ComponentRegistry):
+    """Register `NeuralPolicyComponent`'s binary & JSON serialization codecs on `ComponentRegistry`."""
+    reg.register[NeuralPolicyComponent]()
+
+
+def register_flintgym_components(mut world: World, mut reg: ComponentRegistry):
+    """Register `NeuralPolicyComponent` in both ECS `World` and `ComponentRegistry`."""
+    register_neural_policy_component(world)
+    register_neural_policy_codec(reg)
+
+
+struct NeuralPolicyPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
+    """Opt-in `EnginePlugin` registering `NeuralPolicyComponent` in `EngineApp.world`."""
+
+    def __init__(out self):
+        pass
+
+    def build(self, mut app: EngineApp):
+        register_neural_policy_component(app.world)
 
 
 # ---------------------------------------------------------------------------
