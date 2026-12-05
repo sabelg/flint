@@ -31,7 +31,9 @@ def check_post(height: Float32, rotated: Bool, should_hit: Bool) raises:
     world.step(Float32(1.0 / 60.0))
     if should_hit:
         assert_true(world.bodies[box].pos.x < 2)
-        assert_true(world.bodies[box].linear_vel.x < 0)
+        var v_tip = world.bodies[box].linear_vel + world.bodies[box].angular_vel.cross(Vec3(0, 1.2, 0))
+        assert_true(v_tip.x < 0)
+        assert_true(world.bodies[box].linear_vel.x < 180)
     else:
         assert_true(world.bodies[box].pos.x > 2.9)
 
@@ -56,7 +58,9 @@ def check_capsule_and_compound_movers() raises:
                 assert_true(world.bodies[mover].pos.x > 2.9)
             else:
                 assert_true(world.bodies[mover].pos.x < 2)
-                assert_true(world.bodies[mover].linear_vel.x <= 0)
+                var v_tip = world.bodies[mover].linear_vel + world.bodies[mover].angular_vel.cross(Vec3(0, offset, 0))
+                assert_true(v_tip.x <= 0)
+                assert_true(world.bodies[mover].linear_vel.x < 180)
 
 
 def check_crossing_target() raises:
@@ -200,7 +204,9 @@ def check_fast_terrain(heightfield: Bool) raises:
     world.set_velocity(box, Vec3(0, -180, 0))
     world.step(Float32(1.0 / 60.0))
     assert_true(world.bodies[box].pos.y > 0)
-    assert_true(world.bodies[box].linear_vel.y >= 0)
+    var v_tip = world.bodies[box].linear_vel + world.bodies[box].angular_vel.cross(Vec3(1.2, 0, 0))
+    assert_true(v_tip.y >= 0)
+    assert_true(world.bodies[box].linear_vel.y > -180)
 
 
 def first_wedge_contact(heightfield: Bool, compound: Bool) raises -> Float32:

@@ -1,10 +1,15 @@
 # Pixi & Mojo toolchain artifacts
 .pixi/
 .gemini/
-pixi.lock
+.claude/
+.codex-attachments/
+chrome-profile/
+chrome.log
 *.egg-info
+*.pyc
 __pycache__/
 build/
 saves/
 dist/
+.flint/
 src/flint/core/build_stamp.mojo

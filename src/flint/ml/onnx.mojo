@@ -13,7 +13,8 @@ from std.math import isfinite
 from std.time import perf_counter_ns
 from std.ffi import external_call
 from flint.core.jobs import JobPool, default_worker_count
-from flint.platform.os import open_read, close_fd, write_bytes
+from flint.devtools.safe_fs import SAFE_FS_OK, _O_RDONLY, open_beneath, resolve_confined_path
+from flint.platform.os import _fstat_regular_size, open_read, close_fd, write_bytes
 from std.collections import Optional
 from flint.ml.protobuf import PbReader, WIRE_LEN
 from flint.ml.gpu import GpuMatmul, FP, gpu_binary_supported, gpu_unary_supported, GU_BF16
@@ -66,6 +67,7 @@ comptime OP_EINSUM: Int = 34
 comptime OP_BATCH_NORM: Int = 35
 comptime OP_UNARY: Int = 100   # + U_* code
 comptime OP_BINARY: Int = 200  # + B_* code
+comptime MAX_TENSOR_BYTES: Int = 1 << 34  # 16 GiB overflow ceiling for tensor byte-size math
 
 
 def op_code(name: String) -> Int:
@@ -224,20 +226,24 @@ struct ExternalData(Movable):
             if self.names[k] == location:
                 f = k
         if f < 0:
-            var path = self.dir + location
-            var fd = open_read(path)
-            if fd < 0:
-                raise Error("ONNX: cannot open external data " + path)
-            var size = Int(external_call["lseek", Int64](Int32(fd), Int64(0), Int32(2)))
+            var cp = resolve_confined_path(self.dir, location, allow_hidden=True)
+            var opened = open_beneath(cp, _O_RDONLY)
+            var fd = opened[0]
+            if opened[1] != SAFE_FS_OK or fd < 0:
+                raise Error("ONNX: cannot open external data " + location)
+            var size = _fstat_regular_size(fd)
+            if size <= 0:
+                close_fd(fd)
+                raise Error("ONNX: empty or non-regular external data " + location)
             var addr = external_call["mmap", Int](Int(0), Int64(size), Int32(1), Int32(2), Int32(fd), Int64(0))
             close_fd(fd)
             if addr == 0 or addr == -1:
-                raise Error("ONNX: cannot map " + path)
+                raise Error("ONNX: cannot map " + location)
             self.names.append(location)
             self.addrs.append(addr)
             self.sizes.append(size)
             f = len(self.names) - 1
-        if offset < 0 or length < 0 or offset + length > self.sizes[f]:
+        if offset < 0 or length < 0 or length > self.sizes[f] or offset > self.sizes[f] - length:
             raise Error("ONNX: external data range outside " + location)
         return self.addrs[f] + offset
 
@@ -304,11 +310,13 @@ def _parse_tensor_ext(mut r: PbReader, mut ext: ExternalData) raises -> Tuple[St
     var n = numel_of(dims)
     if n < 0:
         raise Error("ONNX: tensor shape overflow for " + name)
+    var elem_width = 4 if dtype == DT_F32 or dtype == DT_I32 else (8 if dtype == DT_I64 else 1)
+    if n > MAX_TENSOR_BYTES // elem_width:
+        raise Error("ONNX: tensor byte size overflow for " + name)
     if external:
         if ext.dir.byte_length() == 0 or location.byte_length() == 0:
             raise Error("ONNX: external tensor data is not supported here (" + name + ")")
-        var width = 4 if dtype == DT_F32 or dtype == DT_I32 else (8 if dtype == DT_I64 else 1)
-        var nbytes = n * width
+        var nbytes = n * elem_width
         if ext_length >= 0 and ext_length != nbytes:
             raise Error("ONNX: external size mismatch for " + name)
         raw_start = ext.span(location, ext_offset, nbytes)
@@ -448,7 +456,10 @@ struct OnnxModel(Movable):
         var fd = open_read(path)
         if fd < 0:
             raise Error("ONNX: cannot open " + path)
-        var size = Int(external_call["lseek", Int64](Int32(fd), Int64(0), Int32(2)))
+        var size = _fstat_regular_size(fd)
+        if size <= 0:
+            close_fd(fd)
+            raise Error("ONNX: empty or non-regular model " + path)
         # PROT_READ = 1, MAP_PRIVATE = 2
         var addr = external_call["mmap", Int](Int(0), Int64(size), Int32(1), Int32(2), Int32(fd), Int64(0))
         close_fd(fd)

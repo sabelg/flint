@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sunset Farm terrain profile</title>
+<style>
+body{font:1rem/1.5 system-ui,sans-serif;margin:0;background:#101820;color:#faf1dc}main{max-width:68rem;margin:auto;padding:1rem}h1{font:2.5rem Georgia,serif}#farm{height:min(62vh,36rem)}button,select{font:inherit;padding:.4rem}svg{width:100%;height:8rem;background:#182b30}p{margin:.6rem 0}
+</style></head><body><main><h1>Sunset Farm terrain profile</h1><div id="farm"></div>
+<p>Sample 128 points along a 300 m east–west line across the farm’s walking surface.</p>
+<label>Query engine <select id="engine"><option value="cpu">CPU</option><option value="webgpu">WebGPU if available</option></select></label>
+<button id="sample" disabled>Measure profile</button>
+<p id="result" role="status">Loading farm…</p><svg viewBox="0 0 512 100" preserveAspectRatio="none" role="img" aria-label="Ground height along survey line"><path id="profile" fill="none" stroke="#fbcb80" stroke-width="2"/></svg>
+<script type="module">
+import {mountFlint} from "./flint-viewer.mjs";
+const viewer = mountFlint(document.querySelector("#farm"), "sunset-farm.html", {title:"Explore Sunset Farm"});
+const sample = document.querySelector("#sample"), result = document.querySelector("#result");
+try { await viewer.ready; sample.disabled = false; result.textContent = "Ready to measure."; }
+catch(error) {result.textContent=error.message;}
+sample.onclick = async () => {
+  sample.disabled = true;
+  try {
+    const rays=Array.from({length:128},(_,i)=>[-110+300*i/127,150,11.35,0,-1,0]);
+    const start=performance.now();
+    const reply=await viewer.raycastMeshBatch("Walking surface",rays,{backend:document.querySelector("#engine").value});
+    const meters=Array.from(reply.distances,d=>d>=0?150-d:null);
+    const hits=meters.filter(Number.isFinite);
+    if (!hits.length) throw Error("Survey line missed the walking surface");
+    const low=Math.min(...hits), high=Math.max(...hits);
+    const path=meters.map((height,i)=>height===null?"":(i===0 || meters[i-1]===null?"M":"L")+
+      (512*i/127).toFixed(2)+" "+(93-86*(height-low)/Math.max(.01,high-low)).toFixed(2)).join(" ");
+    document.querySelector("#profile").setAttribute("d",path);
+    result.textContent=hits.length+" samples · "+(high-low).toFixed(2)+" m relief · "+reply.backend+
+      " · "+Math.round(performance.now()-start)+" ms"+(reply.fallback?" · "+reply.fallback:"");
+  } catch(error) {result.textContent=error.message;}
+  finally {sample.disabled=false;}
+};
+</script></main></body></html>

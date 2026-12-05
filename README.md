@@ -1,40 +1,80 @@
 # Flint Engine
 
-**Flint** (`flint`) is a standalone, **zero-C-dependency**, pure **Mojo 1.2** 2D & 3D game engine.
+**Flint** (`flint`) is a standalone, **zero-C-dependency**, pure **Mojo 1.2** 2D & 3D game engine and Creative 3D authoring platform (~307k LOC across 24 packages under `src/flint/`).
 
-Every subsystem — from direct Wayland/XDG-shell sockets, PipeWire/PulseAudio & ALSA `ioctl` audio, `futex` work-stealing job graphs, 8-wide SIMD Structure-of-Arrays (SoA) ECS, TrueType SDF font baking, glTF 2.0 PBR & skeletal animation, XPBD/TGS physics solvers, and LDR-FLIP perceptual image diffing, all the way down to **hand-emitted Radeon RDNA GFX11/GFX12 machine code (`AMDGPU`) and Vulkan 1.2 SPIR-V 1.3 (`Kernel`)** — is written in 100% pure Mojo.
+Every subsystem — from direct Wayland/X11/DRM-KMS windowing, PipeWire/PulseAudio & ALSA audio, `futex` work-stealing job graphs, generational hybrid archetype/sparse-set ECS (`flint.ecs`), TrueType/OpenType SDF font baking, glTF 2.0 PBR & skeletal animation, XPBD/TGS physics solvers, Recast-style NavMesh & ORCA crowds, and LDR-FLIP perceptual image diffing, all the way down to **Vulkan 1.3 dynamic rendering with hand-emitted SPIR-V shaders (`flint.render`)** and **Creative 3D `Stage3D` sketching (`flint.sketch`)** — is written in 100% pure Mojo.
 
 ---
 
 ## Highlights
 
-- **Pure Mojo 1.2, Zero Wrapper Libraries**: No GLFW, SDL, OpenGL, glslang, shaderc, miniaudio, freetype, or Box2D/Jolt C++ wrappers.
-- **Unified 2D + 3D Rendering**:
-  - **`SimdCanvas` (`flint.render.simd_canvas`)**: Sub-4 MiB 8-wide SIMD software rasterizer & depth-buffered sprite/3D mesh/beam compositor (`Camera3D` perspective + `blit_sprite_simd`) for instant startup, laptop efficiency, and deterministic headless CI screenshots.
-- **Dual-GPU Compute & PBR Raster (`flint.render.kernel`, `gpu_raster`, `vulkan_backend`, `amdgpu`, `scene_renderer`)**:
-  - Write compute kernels once in Mojo (`Kernel`) and emit **both** native AMD RDNA GFX11/GFX12 ISA dwords and Vulkan SPIR-V 1.3 modules.
-  - Full `GpuSceneRenderer` parity across Vulkan SPIR-V, AMDGPU GFX11/GFX12 ISA, and CPU PBR: Cook-Torrance GGX microfacet specular, Schlick Fresnel, soft-penumbra sphere shadows, GPU directional planar mesh/model shadows (`draw_planar_shadow_mesh` / `draw_planar_shadow_model`), 48 tiled dynamic point lights, AgX filmic tonemapping, 5-tap Gaussian + 2x2 bilinear HDR bloom, 3D ribbons/plumes, `draw_colossal_beam_3d`, and volumetric `draw_cloud_deck`.
-- **Native GLB 2.0 Forge, `.flpk` Asset Packager & `.flrp` Replay Streams (`flint.assets`)**:
-  - Parametric curved `MeshBuilder`, binary glTF 2.0 `.glb` writer/loader (`glb_writer`, `glb_native`), single-file `.flpk` VFS packager (`write_flpk_pack`, `tools/flint.sh pack`), LZ4 + FNV-64 binary state checkpoints (`checkpoint.mojo`), and deterministic per-tick input replay streams (`replay_stream.mojo`).
-- **Concert-Pitch Music + Procedural Audio Mixer (`flint.platform.audio`)**:
-  - Direct PipeWire/PulseAudio + ALSA `NativeAudio` mixer with `BUS_MUSIC` concert-pitch stereo loops (`set_music_clip`), velocity-following ambient bus, `BUS_SPEECH` radio/comms, and 8-voice priority SFX.
-- **First-Class DevTools & AI Agent LiveLink (`flint.devtools`)**:
-  - Live drop-down `~` `DevConsole` (`ConsoleVars` tab-completion), `F2` frame/zone profiler HUD, `F3` `MemCharge` CPU/VRAM budget inspector, generic `inotify` `AssetWatcher`, `LDR-FLIP` perceptual regression testing, and a non-blocking `AF_UNIX` `FlintMcpLiveEndpoint` socket server.
-- **Continuous Upstream Harvesting (`tools/sync_from_deepsong.sh`)**:
-  - Cleanly syncs battle-tested game-agnostic pure-Mojo primitives from `Deepsong`, rewrites namespaces to `flint.*`, applies Flint VFS/input/glyph enrichments, and enforces a strict **Zero-Game-Leak Gate** (`0` `gameplay.*` or `world.*` imports).
+- **Creative 3D & `Stage3D` Sketching (`flint.sketch`, Track B)**:
+  - Author interactive 3D scenes, procedural geometry, PBR/glass/cel/custom `SurfaceShader` materials (`flint.render.surface_shader`), and live `TweakPanel` (F6) controls in compact Mojo sketches.
+  - Sub-second `.so` hot-reload via `SketchHostContext` (`flint.sketch.host`) that preserves window, camera pose, and tweak overrides across saves, plus single-file offline WebGL 2 / WebAssembly export (`--web`, `--web-preview`, `--web-runtime`, `--web-hosted`) and live browser streaming (`--web-live`).
+- **Pure Mojo 1.2, Zero Wrapper Libraries**: No GLFW, SDL, OpenGL, glslang, shaderc, miniaudio, freetype, ENet, or Box2D/Jolt C++ wrappers.
+- **Scalable 3-Tier Rendering (`flint.render.render_world.ScalableRenderer`)**:
+  - **Tier 0 (`SimdCanvas`, `flint.render.simd_canvas`)**: 8-wide SIMD CPU software rasterizer with depth buffer for instant startup, GPU-less CI, and deterministic headless PNG screenshots.
+  - **Tier 1 / Tier 2 (`FlintAaaVulkanRenderer`, `flint.render.aaa_renderer`)**: Native Vulkan 1.3 dynamic renderer with meshlet visibility buffer, bindless BCn textures, clustered lighting, virtual shadow maps (VSM), hardware ray-query shadows/reflections/GI with SVGF & ReBLUR denoising, TSR, atmosphere, froxel fog, water, glass, NPR cel/outline, GPU particles, GPU SDF UI, and a Mojo-to-SPIR-V material/shader pipeline (`spirv.mojo`, `shader_dsl.mojo`, `material_graph.mojo`, `surface_shader.mojo`).
+- **Native Asset Pipeline, `.flpk` VFS & Replays (`flint.assets`, `flint.procedural`)**:
+  - Procedural shapes, textures, noise, SubD, loft/bevel, ArchKit, foliage, and rigged crowds (`flint.procedural`), glTF 2.0 `.glb` reader/writer (`glb_native`, `glb_writer`), `.flmat` shared materials, mmap `.flpk` v3 packager (`tools/flint.sh pack`), incremental SHA-256 cooker, LZ4 checkpoints, and deterministic input replay streams.
+- **Spatial Audio & Live Pattern Synth (`flint.audio`, `flint.cycles`, `flint.platform.audio`)**:
+  - Multithreaded lock-free `AudioServer` with Woodworth HRTF, QOA 5:1 codec, BVH8 raycast acoustics/Sabine RT60, BS.1770 LUFS limiter, direct PipeWire/PulseAudio + ALSA output, and TidalCycles-style live coding (`flint.sh cycles`).
+- **Native Mojo ML & Asset Authoring (`flint.ml`)**:
+  - Pure-Mojo ONNX loader/interpreter with MAX `max.gpu` matrix products, MotionBricks SOMA motion inbetweening, GEM-X & RGBMocap pipelines, **Hi3D geometry refinement** ([examples/hi3d/README.md](examples/hi3d/README.md)), and **UltraTex material generation** ([examples/ultratex/README.md](examples/ultratex/README.md)).
+- **Flint Studio, DevTools & MCP v2 (`flint.studio`, `flint.devtools`)**:
+  - Visual scene editor (`tools/flint.sh studio`), in-game `TweakPanel` (`F6`), `~` `DevConsole`, `F2` profiler, `F3` memory inspector, `inotify` hot reload, `LDR-FLIP` perceptual diffing, and an `AF_UNIX`/stdio **MCP v2** JSON-RPC server (`flint.devtools.mcp_v2`).
+- **Standalone Zero-Leak Gate (`tools/sync_from_deepsong.sh`)**:
+  - Enforces strict engine/game separation (`0` `gameplay.*` or `world.*` imports in `src/flint/`).
 
 ---
 
 ## Quickstart
 
 ### Prerequisites
-- Linux x86_64 (Wayland desktop for live window; any headless Linux container for `test` / `shot` / `gate`)
+- Linux `x86_64` or `aarch64` (Wayland, X11, or DRM/KMS console for live windows; any headless Linux container for `test` / `shot` / `gate`)
 - [Pixi](https://pixi.sh) (installs Mojo `>=1.2.0,<1.3` automatically) or `mojo` 1.2 on `PATH`
 
-```bash
-# Install Mojo 1.2 toolchain (first time on a new machine)
-pixi install
+### Make a first 3D sketch
 
+From the engine checkout, create a spinning cube and open its live window.
+
+```bash
+pixi install
+bash tools/flint.sh sketch --new ../my-sketch/cube.mojo
+bash tools/flint.sh sketch ../my-sketch/cube.mojo
+```
+
+Press **F6** to change the spin speed. Edit the cube’s colour or bevel in your editor and save to see the result. To capture a picture in a headless session, append `--shots --out cube.png` to the launch command.
+
+For grouping, mouse picking and a palette in a separate module, run `bash tools/flint.sh sketch examples/sketches/learn/miniature_car.mojo` and click the body. [Miniature car source](examples/sketches/learn/miniature_car.mojo) · [Creative 3D cookbook](docs/FLINT_ART_RECIPES.md)
+
+For a complete animated artwork, run `bash tools/flint.sh sketch examples/sketches/pelagic_lantern/main.mojo`. The two medusae use painted glass, tapered strokes and a live pulse control. The example includes a four-second film and its frame capture command. [Pelagic Lantern](examples/sketches/pelagic_lantern/README.md)
+
+To share an orbitable artwork as a single HTML file, bake Orrery of Tides and open the result in a WebGL 2 browser.
+
+```bash
+bash tools/flint.sh sketch examples/sketches/orrery_of_tides.mojo --web-preview --frames 96 --fps 24 --out build/web/orrery-of-tides.html
+```
+
+For an artwork that responds to input offline, export Tidal Loom. Its Mojo callback runs as WebAssembly inside the HTML. Press **B** to change the tide, or hold the pointer over the sculpture to fold the enamel vanes. [Tidal Loom](examples/sketches/tidal_loom/README.md)
+
+```bash
+bash tools/flint.sh sketch examples/sketches/tidal_loom/main.mojo --web-runtime examples/sketches/tidal_loom/behavior.mojo --out build/web/tidal-loom.html --release
+```
+
+Ember Bloom animates 33 enamel petals in the browser. Hold the pointer to open the flower. Shift-drag to paint gold onto a petal and watch the mark follow its folds and shadow. [Ember Bloom source and export command](examples/sketches/ember_bloom/README.md) · [Browser art recipes](docs/FLINT_ART_RECIPES.md#paint-where-the-pointer-hits)
+
+To paint directly on a native Vulkan sketch from your browser, run the command below and open the local URL it prints. Drag across the pot to paint. Edits to the Mojo source hot-reload into the same session.
+
+```bash
+bash tools/flint.sh sketch examples/sketches/painted_vessel.mojo --web-live
+```
+
+Build the [Flint Art Gallery](examples/art_gallery) with `bash examples/art_gallery/build.sh` and open `build/art-gallery/index.html`. The [Hilux workshop](examples/sketches/hilux_2005) includes part inspection, a rolling road and diagnostic cases. The [farm terrain example](examples/sketches/farm_terrain) includes a downloadable field simulator and its height and land-use data. The [Sunset Farm walkthrough](examples/sketches/sunset_farm) recreates a documented Amherst market farm with measured terrain, mapped buildings and individually editable beds and trees.
+
+### Run the engine and its verification suite
+
+```bash
 # Run the full verification gate (Zero-Leak check + build + 5 subsystem test suites + headless PNG)
 bash tools/flint.sh gate
 
@@ -59,7 +99,7 @@ Run `bash tools/flint.sh studio` to open the editor. Use the workspace tabs acro
 
 To open the project in its own graphical IDE window, run `bash ~/flint/tools/flint.sh studio --ide-gui` from the game directory. You can append a file or `FILE:LINE:COLUMN`. Build the desktop frontend with `pixi run build-gui` in the TurboMojo checkout. Flint looks for `tmide-gui` on PATH or in `~/IDE/build`. Set `FLINT_TURBOMOJO_GUI` to select another build.
 
-Click **TurboMojo [F8]** in the Studio toolbar or press **F8**. TurboMojo opens inside the Studio window. Press **F2** to save, or **Ctrl+F8** to return to the scene. Press **F8** from the scene to resume the same buffer, including unsaved edits. Inside TurboMojo, **F8** runs the current configuration. From a game directory, it opens the `[project] entry` in `flint.toml`. The motion editor and Shrike's combat and gallery rehearsals open their own Mojo entry points.
+Click **TurboMojo [F8]** in the Studio toolbar or press **F8**. TurboMojo opens inside the Studio window. Press **F2** to save, or **Ctrl+F8** to return to the scene. Press **F8** from the scene to resume the same buffer, including unsaved edits. Inside TurboMojo, **F8** runs the current configuration. From a game directory, it opens the `[project] entry` in `flint.toml`. The motion, combat, and room rehearsal editors open their own Mojo entry points.
 
 ```bash
 bash ~/flint/tools/flint.sh studio --ide
@@ -68,7 +108,7 @@ bash ~/flint/tools/flint.sh studio --ide src/main.mojo:40:5
 
 The command runs in the current interactive terminal. Later requests for the same project reuse its Studio IDE session. Flint finds `tmide` on PATH or in `~/IDE/build/tmide`. Set `FLINT_TURBOMOJO` to another executable path if needed. The standalone launcher uses GNOME Terminal or `x-terminal-emulator` when invoked without an interactive terminal.
 
-Flint supplies its Mojo toolchain and links `build/flint-ide/engine-src` to the engine source for games with a `flint.toml`. To enable compiler and language-server imports, add `include_paths = ["src", "build/flint-ide/engine-src"]` under `[tools]` in the game's `.turbomojo.toml`. Shrike includes this configuration. [TurboMojo on GitHub](https://github.com/sabelg/turbomojo)
+Flint supplies its Mojo toolchain and links `build/flint-ide/engine-src` to the engine source for games with a `flint.toml`. To enable compiler and language-server imports, add `include_paths = ["src", "build/flint-ide/engine-src"]` under `[tools]` in the game's `.turbomojo.toml`. [TurboMojo on GitHub](https://github.com/sabelg/turbomojo)
 
 Launch Studio from a Flint game directory and choose **Tools → Move Library**, or run `bash ~/flint/tools/flint.sh studio --moves` directly. The scene menu bar groups file operations, edits, transforms, playback, and project tools. Press **F10** to open it, use the arrows and **Enter** to choose a command, or **Esc** to dismiss it. Select a project move, open its motion or combat editor, or launch a room that uses the preset.
 
@@ -97,19 +137,19 @@ In gameplay, load a `MotionSequence` and bind one `MotionPlayer` per actor to it
 
 ## Rehearse a combat encounter
 
-From a game with a `[studio] combat_entry` in its `flint.toml`, run `bash ~/flint/tools/flint.sh studio --combat path/to/move.combat.json`. The entry point supplies the game simulation, camera, rendering and reset. Shrike's Warden plunge is a playable example.
+From a game with a `[studio] combat_entry` in its `flint.toml`, run `bash ~/flint/tools/flint.sh studio --combat path/to/move.combat.json`. The entry point supplies the game simulation, camera, rendering and reset.
 
 `flint.anim.combat_timing.CombatTiming` loads and saves version 1 presets with integer `fps`, `impact`, `close`, `chain` and `end` fields and a positive `reach` in world units. Damage opens at `impact` and ends just before `close`. Follow-ups open at `chain` and end just before `end`. Pass the elapsed animation frame to `active` and `can_chain` on each simulation step. The game applies damage once per target. `flint.studio.combat_editor.CombatTimeline` handles frame scrubbing, dragging and keyboard nudges against the same preset.
 
 ## Place a traversal room
 
-A game can register a Mojo `room_entry` under `[studio]` and launch it with `studio --room path/to/gallery.room.json`. `flint.studio.traversal_room.TraversalRoom` stores a lip transform and local landing, takeoff and defender markers alongside references to motion and combat presets. The landing is relative to the lip in all three axes. Takeoff and defender use the lip's horizontal position and yaw and store height from the ground. Shrike's gallery editor uses these placements to draw a platform, play either exit, review recorded simulation ticks and save a second layout with the same animations.
+A game can register a Mojo `room_entry` under `[studio]` and launch it with `studio --room path/to/gallery.room.json`. `flint.studio.traversal_room.TraversalRoom` stores a lip transform and local landing, takeoff and defender markers alongside references to motion and combat presets. The landing is relative to the lip in all three axes. Takeoff and defender use the lip's horizontal position and yaw and store height from the ground. A project's room editor uses these placements to draw a platform, play either exit, review recorded simulation ticks and save alternate layouts with the same animations.
 
 ## Compare performance captures
 
 From a game directory, use `bash ~/flint/tools/flint.sh studio --compare before.json after.json` to open two completed Flint Trace Event files. Click the graph to inspect the same frame index in both runs. A and B jump to each run's slowest frame. Up and Down select CPU scopes or GPU passes. Use `--text` for per-zone means, 95th percentiles, deltas in milliseconds and sample counts, or `--shot comparison.png` for a saved view.
 
-For a listening development game, run `studio --capture path/to/live.trace.json` from the same filesystem, or `studio --capture --ssh user@device /absolute/device/live.trace.json local.trace.json` over an existing SSH connection. The game writes the trace on its own clock. Studio retrieves it after completion. Shrike supplies a working producer through `--profile-live`.
+For a listening development game, run `studio --capture path/to/live.trace.json` from the same filesystem, or `studio --capture --ssh user@device /absolute/device/live.trace.json local.trace.json` over an existing SSH connection. The game writes the trace on its own clock. Studio retrieves it after completion.
 
 A frame includes its pacing wait. “Frame less pace” subtracts the explicit wait and includes render submission and synchronization. Repeated scopes in a frame are summed. Statistics use frames that contain the scope. A missing GPU timestamp is excluded. A scene scope can contain skinning work and overlap the GPU, so these rows should be read individually. Use the same rehearsal, machine, resolution and settings when comparing builds.
 
@@ -133,22 +173,34 @@ loose_assets = true
 
 For private Linux crash symbols, build with `bash tools/flint.sh package --out dist/game --symbols ../game-symbols`. Keep the private directory and the matching bundle for each release. The package records the installed executable and gameplay library SHA-256 digests in `MANIFEST.txt`. The private archive indexes separate line tables by those digests. To resolve a saved stack, run `python3 tools/symbolize_release.py crash.txt dist/game/bin/GAME ../game-symbols`. For a gameplay frame, supply `dist/game/lib/gameplay.so` and `--mapped-path PATH` using the staged gameplay path printed under `maps` in the report. The build ID identifies the staged generation after the player exits.
 
-The Windows WSL2 bundle includes `Play-WSL.cmd`. Run it on a Windows machine with a configured WSL2 Linux distribution, GUI support and a working Vulkan driver inside that distribution for 3D games. A matching Linux CPU architecture uses the bundled player. On other architectures the launcher uses Pixi in WSL to compile the bundled sources and caches the executable. Pass `--verify` to Shrike's launcher for a headless mission check. Use `FLINT_WSL_REBUILD=1 bash run-wsl.sh --verify` inside Linux to exercise the source-build path.
+The Windows WSL2 bundle includes `Play-WSL.cmd`. Run it on a Windows machine with a configured WSL2 Linux distribution, GUI support and a working Vulkan driver inside that distribution for 3D games. A matching Linux CPU architecture uses the bundled player. On other architectures the launcher uses Pixi in WSL to compile the bundled sources and caches the executable. Use `FLINT_WSL_REBUILD=1 bash run-wsl.sh --headless-smoke` inside Linux to exercise the source-build path.
 
 ## Repository Layout
 
+`src/flint/` contains **24** pure-Mojo packages (~307k LOC; see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the complete map):
+
 | Path | Purpose |
 | :--- | :--- |
-| `src/flint/core/` | Math, deterministic RNG/trig, `JobPool`, `MemCharge`/`Arena`, `OffsetAllocator`, `BlobWriter`, `LZ4`, `ecs.mojo`, `DevConsole`, `Profiler` |
-| `src/flint/platform/` | Direct Wayland client, `evdev` gamepads, PipeWire/PulseAudio + ALSA `NativeAudio` (with raised-cosine ambient drone), Vulkan loader, `AMDGPU` DRM, RDNA ISA assembler |
-| `src/flint/assets/` | `.flpk` mmap VFS, strict JSON DOM/writer, PNG/TGA/HDR codecs, glTF 2.0 loader, BCn GPU compressor, `inotify` `AssetWatcher` |
-| `src/flint/text/` | Pure-Mojo TrueType `.ttf` parser, multi-range SDF atlas baker, UTF-8 typesetter, kinetic `lettering` |
-| `src/flint/ui/` | Retained UI widget tree, focus navigation, input prompt glyphs, subtitles |
-| `src/flint/render/` | `SimdCanvas` (2D depth sprites + 3D lit triangles/lines), write-once `Kernel` (Radeon ISA + SPIR-V 1.3), PBR shaders, TAA, bloom, GTAO, `LDR-FLIP` |
-| `src/flint/physics/` | Parallel hash-grid `Broadphase`, sleeping `Islands`, GJK/EPA `Convex`, TGS contact `Solver`, XPBD constraints, raycasts |
-| `src/flint/anim/` | TRS `Skeleton`, animation clip sampling & blending, Two-Bone `IK`, procedural `Spring` |
-| `src/flint/devtools/` | `FlintDevOverlays` (`~` Console, `F2` Profiler, `F3` Memory) & `Flint MCP` JSON responder |
-| [Character course](examples/character_course/README.md) | Play or capture full-body locomotion, moving-deck foot placement and ragdoll recovery with `bash tools/flint.sh character-course`. |
-| `examples/minimal_spark/` | Flagship `< 180`-line 3D crystal + 2,048 parallel SIMD depth-sprite + audio + DevTools showcase |
-| `tests/test_flint.mojo` | Pure-Mojo engine verification suite (ECS/LZ4, 1T-vs-7T JobPool determinism, OffsetAllocator, Dual-GPU ISA+SPIR-V codegen, Broadphase + FLIP + MCP) |
-| `tools/` | `flint.sh` unified CLI & `sync_from_deepsong.sh` upstream library harvester |
+| `src/flint/core/` | Math, `detmath`/`detsort`, `JobPool`, `MemCharge`/`Arena`, `OffsetAllocator`, `BlobWriter`, `LZ4`, `DevConsole`, `Profiler`, crash handler, replays |
+| `src/flint/ecs/` | Hybrid archetype + paged sparse-set `World`, deferred `ParallelCommands`, double-buffered `Events[T]`, binary snapshots |
+| `src/flint/app/` | `EngineApp`, 8-stage `Schedule` (component + resource conflict tracking), `Resources`, `GameFlow`, `HotReloadHost`, `FlintPluginApiV2` |
+| `src/flint/platform/` | Direct Wayland, X11, DRM/KMS, Vulkan 1.3 loader, `evdev` gamepads, PipeWire/PulseAudio + ALSA `NativeAudio` |
+| `src/flint/scene/` | Transform hierarchy, `ComponentRegistry` codecs, `.flscn`/`.flscnb` scenes with migrations, nested `.flprefab` |
+| `src/flint/assets/` | `AssetServer`, `.flpk` v3 mmap VFS, JSON/PNG/JPEG/HDR/KTX2/BCn/glTF 2.0 codecs, `.flmat`, incremental cooker, `inotify` watcher |
+| `src/flint/render/` | `ScalableRenderer` (`SimdCanvas` Tier 0 + `FlintAaaVulkanRenderer` Vulkan 1.3 VisBuffer/RT/VSM/TSR/SVGF), SPIR-V emitters, `SurfaceShader`, `LDR-FLIP` |
+| `src/flint/sketch/` | Creative 3D `Stage3D`, `SketchHostContext`, `.so` hot-reload guest bridge, WebGL 2 / Wasm export helpers |
+| `src/flint/procedural/` | Parametric `shapes`, `textures`, `noise`, `subd`, `loft_bevel`, `arch_kit`, `foliage`, `crowd_rig` |
+| `src/flint/physics/`, `nav/`, `ai/`, `anim/`, `camera/` | XPBD/TGS rigid bodies, convex/heightfield colliders, Recast-style `NavMesh` & ORCA crowds, `BehaviorTree`, `.flanim`/IK/ragdoll, `CameraRig` |
+| `src/flint/audio/`, `cycles/`, `net/`, `ml/` | Spatial `AudioServer` (HRTF, QOA, RT60), `CyclesEngine`, dual-stack UDP/rollback netcode, ONNX/MAX GPU/MotionBricks/GEM-X/RGBMocap/Hi3D/UltraTex |
+| `src/flint/ui/`, `text/`, `input/` | Flexbox `UiContext` & `DockSpace`, TrueType/OpenType SDF text shaping, `InputMap` actions & contexts |
+| `src/flint/studio/`, `devtools/`, `lab/` | Flint Studio visual editor, `TweakPanel` (F6), MCP v2 server (`flint.devtools.mcp_v2`), `EngineBenchSuite` |
+| `examples/minimal_spark/` | Flagship ~718-line 3D crystal + 2,048 parallel SIMD depth-sprite + audio + DevTools showcase |
+| [Character course](examples/character_course/README.md) | Play or capture full-body locomotion, moving-deck foot placement and ragdoll recovery with `bash tools/flint.sh character-course` |
+| `tests/` | Unit, E2E, v5 subsystem, Studio, and Creative 3D verification suites (`bash tools/flint.sh test` / `tools/ci.sh`) |
+| `tools/` | `flint.sh` unified CLI, `ci.sh` CI runner, `sketch_web.py`/`sketch_hosted.py` web exporters, `sync_from_deepsong.sh` |
+
+---
+
+## License
+
+Flint Engine is licensed under the **Apache License 2.0 with LLVM Exception**. See [LICENSE](LICENSE) for full terms and [licenses/](licenses/) for third-party model/asset notices.

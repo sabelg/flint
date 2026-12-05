@@ -24,7 +24,7 @@ from flint.anim.flanim_ecs import (
     solve_foot_plant_world,
 )
 from flint.anim.graph import AnimGraphDef, Condition
-from flint.anim.pose import Pose, SkeletonInstance, sample_pose
+from flint.anim.pose import Pose, SkeletonInstance, blend_into, sample_pose
 from flint.anim.procedural import DEG, FootPlantSolver, Placement
 from flint.anim.sync import ClipEventInfo, ClipInfo, FiredEvent
 from flint.app.engine_app import (
@@ -41,6 +41,7 @@ from flint.assets.asset_ref import AssetRef
 from flint.assets.json import JsonDocument
 from flint.assets.json_write import json_quote
 from flint.assets.model import NativeModel
+from flint.core.ecs import run_parallel_ctx
 from flint.core.detmath import det_atan2
 from flint.core.ik import angle_axis
 from flint.core.jobs import JobPool
@@ -402,6 +403,9 @@ struct AnimatorComponent(SerializableComponent):
     var loop: Bool
     var time: Float32
     var speed: Float32
+    # Runtime-only previous fixed-step pose for render-rate KCC interpolation
+    var prev_fixed_pose: Pose
+    var has_prev_fixed_pose: Bool
 
     def __init__(
         out self,
@@ -439,6 +443,8 @@ struct AnimatorComponent(SerializableComponent):
         self.loop = loop
         self.time = time
         self.speed = speed
+        self.prev_fixed_pose = Pose()
+        self.has_prev_fixed_pose = False
 
     def write_bin(self, mut out: BlobWriter):
         out.u64(self.graph_id)
@@ -1187,6 +1193,87 @@ def _bind_cached_graph(mut ac: AnimatorComponent, cache: AnimAssetCache, model_s
     ac.bound = False
 
 
+@fieldwise_init
+struct _AnimWorkItem(Copyable, ImplicitlyCopyable, Movable):
+    var entity: Entity
+    var sk_addr: Int
+    var ac_addr: Int
+    var kcc_addr: Int
+    var model_idx: Int
+    var eff_dt: Float32
+    var dt: Float32
+    var fixed_root: Bool
+    var fixed_pass: Int
+    var interp_alpha: Float32
+    var direct_cidx: Int
+    var configured: Bool
+
+
+@fieldwise_init
+struct _AnimParallelShared(Copyable, ImplicitlyCopyable, Movable):
+    var items_addr: Int
+    var models_addr: Int
+    var item_count: Int
+
+
+def _eval_anim_work_item(item: _AnimWorkItem, models: List[NativeModel]):
+    ref sk = Pointer[SkeletonComponent, MutAnyOrigin](unsafe_from_address=item.sk_addr)[unsafe_offset=0]
+    ref ac = Pointer[AnimatorComponent, MutAnyOrigin](unsafe_from_address=item.ac_addr)[unsafe_offset=0]
+    ref model = models[item.model_idx]
+
+    if item.configured:
+        if item.fixed_root and item.fixed_pass == 0:
+            # Interpolate between previous and current fixed-step poses for render-rate KCC smoothness.
+            if ac.animator.pose.count() == 0:
+                ac.animator.evaluate_paused(model, item.model_idx)
+            if (
+                ac.has_prev_fixed_pose
+                and ac.prev_fixed_pose.count() == ac.animator.pose.count()
+                and item.interp_alpha < Float32(0.9999)
+            ):
+                sk.skeleton.pose.assign(ac.prev_fixed_pose)
+                blend_into(sk.skeleton.pose, ac.animator.pose, item.interp_alpha)
+                sk.skeleton.update_matrices(model)
+            else:
+                ac.animator.apply_to_skeleton(sk.skeleton, model)
+            return
+        if item.fixed_pass != 0 and ac.animator.pose.count() > 0:
+            ac.prev_fixed_pose.assign(ac.animator.pose)
+            ac.has_prev_fixed_pose = True
+        if item.eff_dt > Float32(0.0):
+            ac.animator.update(model, item.model_idx, item.eff_dt)
+        else:
+            ac.animator.evaluate_paused(model, item.model_idx)
+        if item.fixed_pass == 0:
+            ac.animator.apply_to_skeleton(sk.skeleton, model)
+        ac.bound = True
+    else:
+        if item.direct_cidx >= 0:
+            if ac.playing:
+                ac.time += item.dt * ac.speed
+            var dur = model.animations[item.direct_cidx].duration
+            var sample_t = ac.time
+            if ac.loop and dur > Float32(1.0e-5):
+                sample_t = ac.time - Float32(Int(ac.time / dur)) * dur
+                if sample_t < Float32(0.0):
+                    sample_t += dur
+            sample_pose(model, item.direct_cidx, sample_t, ac.animator.pose)
+            sk.skeleton.apply_pose(ac.animator.pose, model)
+            ac.bound = True
+        sk.skeleton.update_matrices(model)
+
+
+def _run_anim_parallel_job(context: Int, job_idx: Int):
+    ref shared = Pointer[_AnimParallelShared, MutAnyOrigin](unsafe_from_address=context)[unsafe_offset=0]
+    ref items = Pointer[List[_AnimWorkItem], MutAnyOrigin](unsafe_from_address=shared.items_addr)[unsafe_offset=0]
+    ref models = Pointer[List[NativeModel], MutAnyOrigin](unsafe_from_address=shared.models_addr)[unsafe_offset=0]
+    comptime _ANIM_ITEMS_PER_JOB: Int = 4
+    var first = job_idx * _ANIM_ITEMS_PER_JOB
+    var end = min(shared.item_count, first + _ANIM_ITEMS_PER_JOB)
+    for k in range(first, end):
+        _eval_anim_work_item(items[k], models)
+
+
 def _sys_anim_update(
     world_ptr: Pointer[World, MutAnyOrigin],
     res_ptr: Pointer[Resources, MutAnyOrigin],
@@ -1207,8 +1294,15 @@ def _sys_anim_update(
     if ft_opt:
         dt = max(Float32(0.0), ft_opt.value()[unsafe_offset=0].delta_seconds)
 
+    var interp_alpha = Float32(1.0)
+    var fixed_opt = resources.get_ptr[FixedTime]()
+    if fixed_opt:
+        var a = fixed_opt.value()[unsafe_offset=0].overstep_alpha
+        if isfinite(a):
+            interp_alpha = max(Float32(0.0), min(Float32(1.0), a))
+
     if fixed_pass != 0:
-        dt = resources.get_ptr[FixedTime]().value()[].dt
+        dt = fixed_opt.value()[].dt
 
     var controller_system = resources.has[PhysicsSyncStateResource]()
     var skel_mask = world.bit_for[SkeletonComponent]()
@@ -1218,6 +1312,9 @@ def _sys_anim_update(
     if fixed_pass != 0:
         animated = animated.union(world.bit_for[CharacterControllerComponent]())
     var anim_entities = world.query_entities(animated)
+
+    # Phase 1 (serial): bind graphs, ensure topology, snapshot prev matrices, gather disjoint work items.
+    var work_items = List[_AnimWorkItem](capacity=len(anim_entities))
     for i in range(len(anim_entities)):
         var e = anim_entities[i]
         var sk_opt = world.get_ptr_mut[SkeletonComponent](e)
@@ -1244,6 +1341,7 @@ def _sys_anim_update(
             ac.animator = Animator()
             ac.bound_graph_slot = -1
             ac.bound = False
+            ac.has_prev_fixed_pose = False
 
         if sk.dirty_topology:
             sk.skeleton.ensure_topology(model)
@@ -1251,47 +1349,16 @@ def _sys_anim_update(
 
         if fixed_pass == 0:
             sk.skeleton.snapshot_prev_matrices()
-        if ac.animator.configured():
-            if fixed_root and fixed_pass == 0:
-                # A display frame can contain zero or several simulation ticks.
-                # Rebuild the base pose before applying this frame's procedural layers.
-                if ac.animator.pose.count() == 0:
-                    ac.animator.evaluate_paused(model, m_idx)
-                ac.animator.apply_to_skeleton(sk.skeleton, model)
-                continue
-            var eff_dt = Float32(0.0)
+
+        var configured = ac.animator.configured()
+        var eff_dt = Float32(0.0)
+        var direct_cidx = -1
+        if configured:
             if ac.playing and isfinite(ac.speed) and ac.speed > Float32(0.0):
                 eff_dt = dt * ac.speed
-            if eff_dt > Float32(0.0):
-                ac.animator.update(model, m_idx, eff_dt)
-            else:
-                ac.animator.evaluate_paused(model, m_idx)
-            if fixed_pass == 0:
-                ac.animator.apply_to_skeleton(sk.skeleton, model)
-            ac.bound = True
-            if ev_opt:
-                ref ev_res = ev_opt.value()[unsafe_offset=0].events
-                for ei in range(len(ac.animator.events)):
-                    _ = ev_res.send(AnimEventRecord(e, ac.animator.events[ei]))
-            if fixed_pass != 0:
-                var rag = world.get_ptr[RagdollComponent](e)
-                if not rag or rag.value()[].state_machine.state == RAGDOLL_SM_ANIMATED:
-                    kcc.value()[].root_motion_local = ac.animator.root_delta
-                    kcc.value()[].root_motion_yaw = ac.animator.root_yaw_delta
-            elif ac.apply_root_motion:
-                var lt_opt = world.get_ptr_mut[LocalTransform](e)
-                if lt_opt:
-                    ref lt = lt_opt.value()[unsafe_offset=0]
-                    lt.translation = lt.translation + lt.rotation.rotate(ac.animator.root_delta)
-                    if abs(ac.animator.root_yaw_delta) > Float32(1.0e-6):
-                        var dq = angle_axis(ac.animator.root_yaw_delta, Vec3(0.0, 1.0, 0.0))
-                        lt.rotation = (dq * lt.rotation).normalized()
         else:
-            # A scene graph that failed name resolution must never silently
-            # animate an unrelated numbered clip from the replacement GLB.
             if fixed_pass != 0 or ac.bound_graph_slot >= 0:
                 continue
-            var direct_cidx = -1
             if ac.clip_index >= 0 and ac.clip_index < len(model.animations):
                 direct_cidx = ac.clip_index
             elif ac.clip_name.byte_length() > 0 and len(model.animations) > 0:
@@ -1300,19 +1367,64 @@ def _sys_anim_update(
                     if model.animations[ci].name == ac.clip_name or _ascii_lower(model.animations[ci].name) == target_lower:
                         direct_cidx = ci
                         break
-            if direct_cidx >= 0:
-                if ac.playing:
-                    ac.time += dt * ac.speed
-                var dur = model.animations[direct_cidx].duration
-                var sample_t = ac.time
-                if ac.loop and dur > Float32(1.0e-5):
-                    sample_t = ac.time - Float32(Int(ac.time / dur)) * dur
-                    if sample_t < Float32(0.0):
-                        sample_t += dur
-                sample_pose(model, direct_cidx, sample_t, ac.animator.pose)
-                sk.skeleton.apply_pose(ac.animator.pose, model)
-                ac.bound = True
-            sk.skeleton.update_matrices(model)
+
+        work_items.append(
+            _AnimWorkItem(
+                e,
+                Int(sk_opt.value()),
+                Int(ac_opt.value()),
+                Int(kcc.value()) if kcc else 0,
+                m_idx,
+                eff_dt,
+                dt,
+                Bool(fixed_root),
+                fixed_pass,
+                interp_alpha,
+                direct_cidx,
+                configured,
+            )
+        )
+
+    # Phase 2 (parallel over JobPool when enough animated rigs are active, else inline serial).
+    var n_work = len(work_items)
+    if n_work >= 8 and _pool_ptr[unsafe_offset=0].workers > 0:
+        comptime _ANIM_ITEMS_PER_JOB: Int = 4
+        var n_jobs = (n_work + _ANIM_ITEMS_PER_JOB - 1) // _ANIM_ITEMS_PER_JOB
+        var shared = _AnimParallelShared(
+            Int(Pointer(to=work_items)),
+            Int(Pointer(to=cache.models)),
+            n_work,
+        )
+        run_parallel_ctx(_pool_ptr[unsafe_offset=0], n_jobs, shared, _run_anim_parallel_job)
+        _ = shared.item_count
+    else:
+        for k in range(n_work):
+            _eval_anim_work_item(work_items[k], cache.models)
+
+    # Phase 3 (serial, deterministic entity order): emit AnimEvents & apply root motion.
+    for k in range(n_work):
+        ref item = work_items[k]
+        if not item.configured or (item.fixed_root and item.fixed_pass == 0):
+            continue
+        ref ac = Pointer[AnimatorComponent, MutAnyOrigin](unsafe_from_address=item.ac_addr)[unsafe_offset=0]
+        if ev_opt:
+            ref ev_res = ev_opt.value()[unsafe_offset=0].events
+            for ei in range(len(ac.animator.events)):
+                _ = ev_res.send(AnimEventRecord(item.entity, ac.animator.events[ei]))
+        if item.fixed_pass != 0:
+            var rag = world.get_ptr[RagdollComponent](item.entity)
+            if item.kcc_addr != 0 and (not rag or rag.value()[].state_machine.state == RAGDOLL_SM_ANIMATED):
+                ref kcc_c = Pointer[CharacterControllerComponent, MutAnyOrigin](unsafe_from_address=item.kcc_addr)[unsafe_offset=0]
+                kcc_c.root_motion_local = ac.animator.root_delta
+                kcc_c.root_motion_yaw = ac.animator.root_yaw_delta
+        elif ac.apply_root_motion:
+            var lt_opt = world.get_ptr_mut[LocalTransform](item.entity)
+            if lt_opt:
+                ref lt = lt_opt.value()[unsafe_offset=0]
+                lt.translation = lt.translation + lt.rotation.rotate(ac.animator.root_delta)
+                if abs(ac.animator.root_yaw_delta) > Float32(1.0e-6):
+                    var dq = angle_axis(ac.animator.root_yaw_delta, Vec3(0.0, 1.0, 0.0))
+                    lt.rotation = (dq * lt.rotation).normalized()
 
     if fixed_pass != 0:
         return

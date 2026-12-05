@@ -16,6 +16,7 @@ slot, so one family of call helpers taking Int fits all of them.
 """
 from std.collections import Dict
 from std.ffi import external_call
+from std.memory import bitcast
 from std.sys.info import size_of
 from flint.core.offset_allocator import OffsetAllocator, OffsetAllocation, OA_UNUSED
 from flint.platform.dynlib import dl_open, dl_sym, dl_close
@@ -134,6 +135,7 @@ comptime MESSAGE_ALL: UInt32 = 0x7
 comptime LIMITS_OFFSET: Int = 296
 comptime LIMIT_MAX_STORAGE_RANGE: Int = LIMITS_OFFSET + 28
 comptime LIMIT_MAX_PUSH: Int = LIMITS_OFFSET + 32
+comptime LIMIT_BUFFER_IMAGE_GRANULARITY: Int = LIMITS_OFFSET + 48
 comptime LIMIT_TIMESTAMP_COMPUTE: Int = LIMITS_OFFSET + 420
 comptime LIMIT_TIMESTAMP_PERIOD: Int = LIMITS_OFFSET + 424
 comptime DEVICE_PROPERTIES_BYTES: Int = 824
@@ -228,6 +230,7 @@ comptime TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR: UInt32 = 1000150020
 comptime TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR: UInt32 = 1000348013
 
 comptime FORMAT_R8G8B8A8_UNORM: UInt32 = 37
+comptime FORMAT_R8G8B8A8_SRGB: UInt32 = 43
 comptime FORMAT_R16G16_SFLOAT: UInt32 = 83
 comptime FORMAT_R16G16B16A16_SFLOAT: UInt32 = 97
 comptime FORMAT_R32_UINT: UInt32 = 98
@@ -338,6 +341,25 @@ def put_float(address: Int, value: Float32):
 
 
 @fieldwise_init
+struct VkSpecConstant(Copyable, ImplicitlyCopyable, Movable):
+    """Single 32-bit SPIR-V `OpSpecConstant` override (`SpecId` -> `UInt32` / `VkBool32` / bitcast `Float32`)."""
+    var constant_id: UInt32
+    var value: UInt32
+
+    @staticmethod
+    def from_bool(constant_id: UInt32, value: Bool) -> Self:
+        return Self(constant_id, UInt32(1) if value else UInt32(0))
+
+    @staticmethod
+    def from_u32(constant_id: UInt32, value: UInt32) -> Self:
+        return Self(constant_id, value)
+
+    @staticmethod
+    def from_f32(constant_id: UInt32, value: Float32) -> Self:
+        return Self(constant_id, bitcast[DType.uint32](value))
+
+
+@fieldwise_init
 struct VkMemReq(Copyable, ImplicitlyCopyable, Movable):
     var size: Int
     var alignment: Int
@@ -350,12 +372,14 @@ struct VkMemReq(Copyable, ImplicitlyCopyable, Movable):
 
 
 struct VulkanMemBlock(Movable):
-    """64 MiB `VkDeviceMemory` slab sub-allocated via `OffsetAllocator` (4 KiB units)."""
+    """64 MiB `VkDeviceMemory` slab sub-allocated via `OffsetAllocator` (keyed by memoryTypeIndex, BDA, and tiling)."""
     var memory: Int
     var memory_type_index: Int
     var size_bytes: Int
     var mapped_ptr: Int
     var bda: Bool
+    var is_optimal_image: Bool
+    var unit_bytes: Int
     var allocator: OffsetAllocator
     var live_allocs: Int
     var device: Int
@@ -372,13 +396,18 @@ struct VulkanMemBlock(Movable):
         device: Int = 0,
         fn_free_memory: Int = 0,
         ctrl_ptr: Int = 0,
+        is_optimal_image: Bool = False,
+        unit_bytes: Int = VK_SUBALLOC_UNIT_BYTES,
     ):
+        var eff_unit = unit_bytes if unit_bytes > 0 else VK_SUBALLOC_UNIT_BYTES
         self.memory = memory
         self.memory_type_index = memory_type_index
         self.size_bytes = size_bytes
         self.mapped_ptr = mapped_ptr
         self.bda = bda
-        self.allocator = OffsetAllocator(UInt32(size_bytes // VK_SUBALLOC_UNIT_BYTES), 8192)
+        self.is_optimal_image = is_optimal_image
+        self.unit_bytes = eff_unit
+        self.allocator = OffsetAllocator(UInt32(max(1, size_bytes // eff_unit)), 8192)
         self.live_allocs = 0
         self.device = device
         self.fn_free_memory = fn_free_memory
@@ -392,6 +421,8 @@ struct VulkanMemBlock(Movable):
         self.size_bytes = existing.size_bytes
         self.mapped_ptr = existing.mapped_ptr
         self.bda = existing.bda
+        self.is_optimal_image = existing.is_optimal_image
+        self.unit_bytes = existing.unit_bytes
         self.allocator = existing.allocator^
         self.live_allocs = existing.live_allocs
         self.device = existing.device
@@ -466,10 +497,52 @@ def _vk_ctrl_subfree(mut ctrl: _VkDeviceControlBlock, vk_memory: Int, block_idx:
     if block_idx >= 0 and block_idx < len(ctrl.mem_blocks):
         var addr = ctrl.mem_blocks[block_idx]
         if addr != 0:
+            var blk_mt = 0
+            var blk_bda = False
+            var blk_opt = False
+            var is_empty = False
             ref blk = _vk_block_ptr(addr)[unsafe_offset=0]
-            blk.allocator.free(OffsetAllocation(UInt32(byte_offset // VK_SUBALLOC_UNIT_BYTES), oa_meta))
+            var unit = blk.unit_bytes if blk.unit_bytes > 0 else VK_SUBALLOC_UNIT_BYTES
+            blk.allocator.free(OffsetAllocation(UInt32(byte_offset // unit), oa_meta))
             if blk.live_allocs > 0:
                 blk.live_allocs -= 1
+            if blk.live_allocs == 0:
+                blk_mt = blk.memory_type_index
+                blk_bda = blk.bda
+                blk_opt = blk.is_optimal_image
+                is_empty = True
+            if is_empty:
+                # Retain at most 1 warm empty slab per `(memory_type_index, bda, is_optimal_image)` bucket;
+                # release any additional empty slabs immediately so VRAM eviction returns driver memory.
+                var has_other_warm = False
+                for other_idx in range(len(ctrl.mem_blocks)):
+                    if other_idx == block_idx:
+                        continue
+                    var other_addr = ctrl.mem_blocks[other_idx]
+                    if other_addr == 0:
+                        continue
+                    ref other = _vk_block_ptr(other_addr)[unsafe_offset=0]
+                    if (
+                        other.live_allocs == 0
+                        and other.memory_type_index == blk_mt
+                        and other.bda == blk_bda
+                        and other.is_optimal_image == blk_opt
+                    ):
+                        has_other_warm = True
+                        break
+                if has_other_warm:
+                    ctrl.mem_blocks[block_idx] = 0
+                    var p = _vk_block_ptr(addr)
+                    var owned_blk = __get_address_as_owned_value(p._mlir_value)
+                    if owned_blk.memory != 0 and ctrl.device != 0 and ctrl.fn_free_memory != 0:
+                        _ = call3(ctrl.fn_free_memory, ctrl.device, owned_blk.memory, 0)
+                    owned_blk.memory = 0
+                    owned_blk.device = 0
+                    if owned_blk.ctrl_ptr != 0:
+                        owned_blk.ctrl_ptr = 0
+                        ctrl.ref_count -= 1
+                    _ = owned_blk^
+                    external_call["free", NoneType](addr)
         return
     if vk_memory != 0 and ctrl.device != 0 and ctrl.fn_free_memory != 0:
         _ = call3(ctrl.fn_free_memory, ctrl.device, vk_memory, 0)
@@ -854,6 +927,7 @@ struct VulkanGpu(Movable):
     var timestamp_period: Float64
     var timestamps: Bool
     var max_buffer: Int
+    var buffer_image_granularity: Int
     var has_dma_buf: Bool
     var has_calibration: Bool
     var has_swapchain: Bool
@@ -877,6 +951,7 @@ struct VulkanGpu(Movable):
     var has_draw_indirect_first_instance: Bool
     var has_storage_read_without_format: Bool
     var has_storage_write_without_format: Bool
+    var has_storage_image_uab: Bool
     var has_ray_query: Bool
     var timeline: Int
     # The side queue, for work beside the frames (GPU meshing): a compute-only
@@ -911,6 +986,7 @@ struct VulkanGpu(Movable):
     var swapchain_usage_flags: UInt32
     var swapchain_has_storage: Bool
     var swapchain_has_color_attachment: Bool
+    var swapchain_out_of_date: Bool
     var is_hdr: Bool
     var images: List[Int]
     var image_views: List[Int]
@@ -978,6 +1054,7 @@ struct VulkanGpu(Movable):
         self.timestamp_period = 0
         self.timestamps = False
         self.max_buffer = 0
+        self.buffer_image_granularity = 1
         self.has_dma_buf = False
         self.has_calibration = False
         self.has_swapchain = False
@@ -1001,6 +1078,7 @@ struct VulkanGpu(Movable):
         self.has_draw_indirect_first_instance = False
         self.has_storage_read_without_format = False
         self.has_storage_write_without_format = False
+        self.has_storage_image_uab = False
         self.has_ray_query = False
         self.timeline = 0
         self.side_family = 0
@@ -1032,6 +1110,7 @@ struct VulkanGpu(Movable):
         self.swapchain_usage_flags = 0
         self.swapchain_has_storage = False
         self.swapchain_has_color_attachment = False
+        self.swapchain_out_of_date = False
         self.is_hdr = False
         self.images = List[Int]()
         self.image_views = List[Int]()
@@ -1084,6 +1163,7 @@ struct VulkanGpu(Movable):
         self.timestamp_period = existing.timestamp_period
         self.timestamps = existing.timestamps
         self.max_buffer = existing.max_buffer
+        self.buffer_image_granularity = existing.buffer_image_granularity
         self.has_dma_buf = existing.has_dma_buf
         self.has_calibration = existing.has_calibration
         self.has_swapchain = existing.has_swapchain
@@ -1107,6 +1187,7 @@ struct VulkanGpu(Movable):
         self.has_draw_indirect_first_instance = existing.has_draw_indirect_first_instance
         self.has_storage_read_without_format = existing.has_storage_read_without_format
         self.has_storage_write_without_format = existing.has_storage_write_without_format
+        self.has_storage_image_uab = existing.has_storage_image_uab
         self.has_ray_query = existing.has_ray_query
         self.timeline = existing.timeline
         self.side_family = existing.side_family
@@ -1135,6 +1216,7 @@ struct VulkanGpu(Movable):
         self.swapchain_usage_flags = existing.swapchain_usage_flags
         self.swapchain_has_storage = existing.swapchain_has_storage
         self.swapchain_has_color_attachment = existing.swapchain_has_color_attachment
+        self.swapchain_out_of_date = existing.swapchain_out_of_date
         self.is_hdr = existing.is_hdr
         self.presented = existing.presented
         self.skipped = existing.skipped
@@ -1283,6 +1365,7 @@ struct VulkanGpu(Movable):
         var usages = List[Int](length=heap_count, fill=0)
         var from_driver = False
         if self.robust.has_memory_budget and self.physical != 0 and self.instance != 0:
+            var saved = self.mark()
             var get2 = self.instance_call("vkGetPhysicalDeviceMemoryProperties2")
             if get2 != 0:
                 var props = self.scratch(MEMORY_PROPERTIES_2_BYTES)
@@ -1295,6 +1378,7 @@ struct VulkanGpu(Movable):
                     budgets[h] = get64(bud + 16 + h * 8)
                     usages[h] = get64(bud + 16 + 128 + h * 8)
                 from_driver = True
+            self.reset_to(saved)
         for h in range(heap_count):
             var b = VkHeapBudget()
             b.heap_index = h
@@ -1340,15 +1424,19 @@ struct VulkanGpu(Movable):
         """The main timeline's completed value (non-blocking; 0 if unknown)."""
         if self.device == 0 or self.timeline == 0 or self.robust.device_lost:
             return 0
+        var saved = self.mark()
         var get_value = self.device_call("vkGetSemaphoreCounterValue")
         if get_value == 0:
+            self.reset_to(saved)
             return 0
         var slot = self.scratch(8)
         var result = call3(get_value, self.device, self.timeline, slot)
+        var val = UInt64(get64(slot))
+        self.reset_to(saved)
         if result != SUCCESS:
             _ = self.robust.note_result(result, "vkGetSemaphoreCounterValue")
             return 0
-        return UInt64(get64(slot))
+        return val
 
     def allocate_extra_command_buffers(mut self, count: Int) -> Int:
         """More primary command buffers on the main queue's pool, appended to `command_buffers`;
@@ -1396,6 +1484,19 @@ struct VulkanGpu(Movable):
         self.arena_used += rounded
         _ = external_call["memset", Int](address, Int32(0), rounded)
         return address
+
+    def mark(self) -> Tuple[Int, Int]:
+        """Captures the current scratch arena & overflow watermark for a scoped `reset_to()`."""
+        return (self.arena_used, len(self.overflow_slabs))
+
+    def reset_to(mut self, saved: Tuple[Int, Int]):
+        """Rewinds scratch allocations back to a prior `mark()` without clobbering outer scratch memory."""
+        self.arena_used = max(0, min(saved[0], self.arena_used))
+        var target_overflow = max(0, min(saved[1], len(self.overflow_slabs)))
+        while len(self.overflow_slabs) > target_overflow:
+            var slab = self.overflow_slabs.pop()
+            if slab != 0:
+                external_call["free", NoneType](slab)
 
     def rewind(mut self):
         self.arena_used = 0
@@ -1583,7 +1684,7 @@ struct VulkanGpu(Movable):
             extensions.append("VK_EXT_acquire_drm_display")
             self.has_display_surface = True
         var layers = List[String]()
-        var checked = validate or env_flag("FLINT_VULKAN_VALIDATION")
+        var checked = validate or env_flag("FLINT_VULKAN_VALIDATION") or env_flag("FLINT_VK_VALIDATE")
         if checked:
             if not self.layer_available(VALIDATION_LAYER):
                 return self.fail("the validation layers are not installed: sudo apt install vulkan-validationlayers")
@@ -1665,6 +1766,8 @@ struct VulkanGpu(Movable):
                 self.timestamps = get32(properties + LIMIT_TIMESTAMP_COMPUTE) != 0
                 self.timestamp_period = Float64(get_float(properties + LIMIT_TIMESTAMP_PERIOD))
                 self.max_buffer = Int(get32(properties + LIMIT_MAX_STORAGE_RANGE))
+                var gran = get64(properties + LIMIT_BUFFER_IMAGE_GRANULARITY)
+                self.buffer_image_granularity = gran if gran > 0 else 1
         if best_rank == 0:
             return self.fail("no Vulkan 1.2 GPU")
         if need_discrete and self.device_type != DEVICE_TYPE_DISCRETE:
@@ -1807,6 +1910,7 @@ struct VulkanGpu(Movable):
             put32(vk12 + 52, get32(q_vk12 + 52))   # descriptorIndexing
             put32(vk12 + 72, get32(q_vk12 + 72))   # shaderSampledImageArrayNonUniformIndexing
             put32(vk12 + 100, get32(q_vk12 + 100)) # descriptorBindingSampledImageUpdateAfterBind
+            put32(vk12 + 104, get32(q_vk12 + 104)) # descriptorBindingStorageImageUpdateAfterBind
             put32(vk12 + 108, get32(q_vk12 + 108)) # descriptorBindingStorageBufferUpdateAfterBind
             put32(vk12 + 124, get32(q_vk12 + 124)) # descriptorBindingPartiallyBound
             put32(vk12 + 132, get32(q_vk12 + 132)) # runtimeDescriptorArray
@@ -1816,6 +1920,7 @@ struct VulkanGpu(Movable):
 
             self.has_draw_indirect_count = get32(vk12 + 20) != 0
             self.has_descriptor_indexing = get32(vk12 + 52) != 0 and get32(vk12 + 72) != 0
+            self.has_storage_image_uab = get32(vk12 + 104) != 0
             self.has_bda = get32(vk12 + 168) != 0
 
             # Vulkan 1.3 features
@@ -2153,7 +2258,12 @@ struct VulkanGpu(Movable):
     def suballoc_block_count(self) -> Int:
         if self.ctrl_ptr == 0:
             return 0
-        return len(_vk_ctrl_ptr(self.ctrl_ptr)[unsafe_offset=0].mem_blocks)
+        var count = 0
+        ref blocks = _vk_ctrl_ptr(self.ctrl_ptr)[unsafe_offset=0].mem_blocks
+        for addr in blocks:
+            if addr != 0:
+                count += 1
+        return count
 
     def suballoc_live_count(self) -> Int:
         if self.ctrl_ptr == 0:
@@ -2205,9 +2315,11 @@ struct VulkanGpu(Movable):
         map_host: Bool,
         bda: Bool,
         next_struct: Int,
+        is_optimal_image: Bool = False,
     ) -> Tuple[Int, Int, Int, Int, UInt32]:
-        """Sub-allocates from 64 MiB per-(memoryTypeIndex, bda) `OffsetAllocator` slabs,
-        falling back to dedicated `vkAllocateMemory` for >32 MiB or special-flag allocations.
+        """Sub-allocates from 64 MiB per-(memoryTypeIndex, bda, is_optimal_image) `OffsetAllocator` slabs,
+        keeping linear buffers and optimal-tiling images on separate slabs to satisfy `bufferImageGranularity`
+        and falling back to dedicated `vkAllocateMemory` for >32 MiB or special-flag allocations.
         Returns `(vk_memory, byte_offset, cpu_mapped_addr, block_idx, oa_meta)`."""
         if self.ctrl_ptr == 0:
             return (0, 0, 0, -1, OA_UNUSED)
@@ -2219,30 +2331,37 @@ struct VulkanGpu(Movable):
         if self._soft_allocation_refused(size, type_index):
             return (0, 0, 0, -1, OA_UNUSED)  # optional allocation over the VRAM budget
         ref blocks = _vk_ctrl_ptr(self.ctrl_ptr)[unsafe_offset=0].mem_blocks
+        var unit_bytes = VK_SUBALLOC_UNIT_BYTES
+        if is_optimal_image and self.buffer_image_granularity > unit_bytes:
+            unit_bytes = self.buffer_image_granularity
         var can_suballoc = (
             size <= VK_SUBALLOC_DEDICATED_THRESHOLD
-            and alignment <= VK_SUBALLOC_UNIT_BYTES
+            and alignment <= unit_bytes
+            and unit_bytes <= (VK_SUBALLOC_FALLBACK_BLOCK_BYTES // 16)
             and (next_struct == 0 or bda)
         )
         if can_suballoc:
-            var units = UInt32(max(1, (size + VK_SUBALLOC_UNIT_BYTES - 1) // VK_SUBALLOC_UNIT_BYTES))
             for bi in range(len(blocks)):
                 var addr = blocks[bi]
                 if addr == 0:
                     continue
                 ref blk = _vk_block_ptr(addr)[unsafe_offset=0]
-                if blk.memory_type_index != type_index or blk.bda != bda:
+                if blk.memory_type_index != type_index or blk.bda != bda or blk.is_optimal_image != is_optimal_image:
+                    continue
+                var blk_unit = blk.unit_bytes if blk.unit_bytes > 0 else VK_SUBALLOC_UNIT_BYTES
+                if alignment > blk_unit:
                     continue
                 if map_host and blk.mapped_ptr == 0:
                     continue
+                var units = UInt32(max(1, (size + blk_unit - 1) // blk_unit))
                 var alloc = blk.allocator.allocate(units)
                 if alloc.ok():
                     blk.live_allocs += 1
-                    var byte_off = Int(alloc.offset) * VK_SUBALLOC_UNIT_BYTES
+                    var byte_off = Int(alloc.offset) * blk_unit
                     var cpu_ptr = (blk.mapped_ptr + byte_off) if (map_host and blk.mapped_ptr != 0) else 0
                     return (blk.memory, byte_off, cpu_ptr, bi, alloc.metadata)
 
-            # Allocate a new 64 MiB (or 16 MiB fallback) slab for this memoryTypeIndex
+            # Allocate a new 64 MiB (or 16 MiB fallback) slab for this (memoryTypeIndex, bda, is_optimal_image) bucket
             var blk_next = 0
             if bda:
                 blk_next = self.scratch(24)
@@ -2266,15 +2385,32 @@ struct VulkanGpu(Movable):
                     var raw = external_call["calloc", Int](Int(1), max(64, size_of[VulkanMemBlock]()))
                     var p = _vk_block_ptr(raw)
                     __get_address_as_uninit_lvalue(p._mlir_value) = VulkanMemBlock(
-                        blk_mem, type_index, blk_size, mapped, bda, self.device, self.fn_free_memory, self.ctrl_ptr
+                        blk_mem,
+                        type_index,
+                        blk_size,
+                        mapped,
+                        bda,
+                        self.device,
+                        self.fn_free_memory,
+                        self.ctrl_ptr,
+                        is_optimal_image,
+                        unit_bytes,
                     )
-                    var bi = len(blocks)
-                    blocks.append(raw)
+                    var bi = -1
+                    for slot_i in range(len(blocks)):
+                        if blocks[slot_i] == 0:
+                            bi = slot_i
+                            blocks[slot_i] = raw
+                            break
+                    if bi < 0:
+                        bi = len(blocks)
+                        blocks.append(raw)
                     ref blk = _vk_block_ptr(raw)[unsafe_offset=0]
+                    var units = UInt32(max(1, (size + unit_bytes - 1) // unit_bytes))
                     var alloc = blk.allocator.allocate(units)
                     if alloc.ok():
                         blk.live_allocs += 1
-                        var byte_off = Int(alloc.offset) * VK_SUBALLOC_UNIT_BYTES
+                        var byte_off = Int(alloc.offset) * unit_bytes
                         var cpu_ptr = (blk.mapped_ptr + byte_off) if (map_host and blk.mapped_ptr != 0) else 0
                         return (blk.memory, byte_off, cpu_ptr, bi, alloc.metadata)
 
@@ -2813,12 +2949,14 @@ struct VulkanGpu(Movable):
     # Presentation through VK_KHR_wayland_surface.
 
     def create_binary_semaphore(mut self) -> Int:
+        var saved = self.mark()
         var info = self.scratch(24)
         put32(info, TYPE_SEMAPHORE_CREATE_INFO)
         var slot = self.scratch(8)
-        if call4(self.device_call("vkCreateSemaphore"), self.device, info, 0, slot) != SUCCESS:
-            return 0
-        return get64(slot)
+        var ok = call4(self.device_call("vkCreateSemaphore"), self.device, info, 0, slot) == SUCCESS
+        var sem = get64(slot) if ok else 0
+        self.reset_to(saved)
+        return sem
 
     def create_surface(mut self, display: Int, wayland_surface: Int, frames: Int) -> Bool:
         """Make a Vulkan surface of this libwayland surface, and check we can present to it."""
@@ -3144,7 +3282,7 @@ struct VulkanGpu(Movable):
         )
 
     def create_image_view(mut self, img: Int, format: UInt32, aspect: UInt32 = ASPECT_COLOR) -> Int:
-        self.rewind()
+        var saved = self.mark()
         var view_info = self.scratch(80)
         put32(view_info, TYPE_IMAGE_VIEW_CREATE_INFO)
         put64(view_info + 24, img)
@@ -3156,9 +3294,12 @@ struct VulkanGpu(Movable):
         put32(view_info + 68, 0)
         put32(view_info + 72, 1)
         var slot = self.scratch(8)
-        if not self.check(call4(self.device_call("vkCreateImageView"), self.device, view_info, 0, slot), "vkCreateImageView"):
+        var res = call4(self.device_call("vkCreateImageView"), self.device, view_info, 0, slot)
+        var view = get64(slot)
+        self.reset_to(saved)
+        if not self.check(res, "vkCreateImageView"):
             return 0
-        return get64(slot)
+        return view
 
     def destroy_image_view(mut self, view: Int):
         if view != 0:
@@ -3183,6 +3324,16 @@ struct VulkanGpu(Movable):
         var capabilities = self.scratch(52)
         if not self.check(call3(self.instance_call("vkGetPhysicalDeviceSurfaceCapabilitiesKHR"), self.physical, self.surface, capabilities), "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"):
             return False
+        var min_img_count = get32(capabilities)
+        var max_img_count = get32(capabilities + 4)
+        var cur_w = get32(capabilities + 8)
+        var cur_h = get32(capabilities + 12)
+        var min_w = get32(capabilities + 16)
+        var min_h = get32(capabilities + 20)
+        var max_w = get32(capabilities + 24)
+        var max_h = get32(capabilities + 28)
+        var current_transform = get32(capabilities + 40)
+        var supported_composite_alpha = get32(capabilities + 44)
         var sup_usages = get32(capabilities + 48)
         if (sup_usages & IMAGE_USAGE_TRANSFER_TARGET) == 0:
             return self.fail("swapchain images cannot be copied to")
@@ -3256,18 +3407,28 @@ struct VulkanGpu(Movable):
             chosen_present_mode = PRESENT_MAILBOX
         self.swapchain_present_mode = chosen_present_mode
 
-        var minimum = get32(capabilities)
-        var maximum = get32(capabilities + 4)
+        var minimum = min_img_count
+        var maximum = max_img_count
         var wanted = max(minimum, UInt32(3) if chosen_present_mode == PRESENT_MAILBOX else UInt32(2))
         var eff_images = min(wanted, maximum) if maximum != 0 else wanted
 
-        var cur_w = get32(capabilities + 8)
-        var cur_h = get32(capabilities + 12)
-        var final_w = UInt32(width)
-        var final_h = UInt32(height)
+        var final_w = UInt32(max(0, width))
+        var final_h = UInt32(max(0, height))
         if cur_w != 0xFFFFFFFF and cur_h != 0xFFFFFFFF:
             final_w = cur_w
             final_h = cur_h
+        else:
+            # The surface takes any size within [minImageExtent, maxImageExtent].
+            final_w = max(final_w, min_w)
+            final_h = max(final_h, min_h)
+            if max_w > 0:
+                final_w = min(final_w, max_w)
+            if max_h > 0:
+                final_h = min(final_h, max_h)
+        if final_w == 0 or final_h == 0:
+            # Minimized (a zero current extent): a swapchain cannot be made. Keep the old one; the next
+            # resize or OUT_OF_DATE once the window is visible again recreates it.
+            return self.fail("surface extent is zero (window minimized); swapchain kept")
 
         var usage_flags = IMAGE_USAGE_TRANSFER_TARGET | (sup_usages & IMAGE_USAGE_COLOR_ATTACHMENT)
         if (sup_usages & IMAGE_USAGE_STORAGE) != 0:
@@ -3289,9 +3450,15 @@ struct VulkanGpu(Movable):
         put32(info + 48, final_h)
         put32(info + 52, 1)
         put32(info + 56, usage_flags)
-        put32(info + 80, get32(capabilities + 40))
-        var alphas = get32(capabilities + 44)
-        put32(info + 84, COMPOSITE_OPAQUE if (alphas & COMPOSITE_OPAQUE) != 0 else (alphas & (~alphas + 1)))
+        put32(info + 80, current_transform)
+        var composite_alpha = (
+            COMPOSITE_OPAQUE
+            if (supported_composite_alpha & COMPOSITE_OPAQUE) != 0
+            else (supported_composite_alpha & (~supported_composite_alpha + 1))
+        )
+        if composite_alpha == 0:
+            composite_alpha = COMPOSITE_OPAQUE
+        put32(info + 84, composite_alpha)
         put32(info + 88, chosen_present_mode)
         put32(info + 92, 1)
         put64(info + 96, prev_sc)
@@ -3300,6 +3467,7 @@ struct VulkanGpu(Movable):
             return False
         var replaced = self.swapchain
         self.swapchain = get64(slot)
+        self.swapchain_out_of_date = False
         if len(self.image_views) > 0:
             for v_idx in range(len(self.image_views)):
                 self.destroy_image_view(self.image_views[v_idx])
@@ -3311,10 +3479,11 @@ struct VulkanGpu(Movable):
         self.swapchain_width = Int(final_w)
         self.swapchain_height = Int(final_h)
         var list_images = self.device_call("vkGetSwapchainImagesKHR")
-        _ = call4(list_images, self.device, self.swapchain, count_slot, 0)
-        var image_count = Int(get32(count_slot))
-        var images = self.scratch(image_count * 8)
-        if not self.check(call4(list_images, self.device, self.swapchain, count_slot, images), "vkGetSwapchainImagesKHR"):
+        var img_count_slot = self.scratch(8)
+        _ = call4(list_images, self.device, self.swapchain, img_count_slot, 0)
+        var image_count = Int(get32(img_count_slot))
+        var images = self.scratch(max(1, image_count) * 8)
+        if not self.check(call4(list_images, self.device, self.swapchain, img_count_slot, images), "vkGetSwapchainImagesKHR"):
             return False
         self.images.clear()
         self.swapchain_image_layouts.clear()
@@ -3331,10 +3500,12 @@ struct VulkanGpu(Movable):
     def get_format_optimal_features(mut self, format: UInt32) -> UInt32:
         if self.physical == 0 or self.instance == 0:
             return 0
-        self.rewind()
+        var saved = self.mark()
         var props = self.scratch(16)
         _ = call3(self.instance_call("vkGetPhysicalDeviceFormatProperties"), self.physical, Int(format), props)
-        return get32(props + 4)  # optimalTilingFeatures
+        var features = get32(props + 4)  # optimalTilingFeatures
+        self.reset_to(saved)
+        return features
 
     def transition_swapchain_image(
         mut self,
@@ -3362,13 +3533,25 @@ struct VulkanGpu(Movable):
         self.rewind()
         var slot = self.scratch(8)
         var result = call6(self.device_call("vkAcquireNextImageKHR"), self.device, self.swapchain, ACQUIRE_TIMEOUT_NS, self.acquire_semaphores[frame], 0, slot)
-        if result == SUCCESS or result == SUBOPTIMAL:
+        if result == SUCCESS:
+            return Int(get32(slot))
+        if result == SUBOPTIMAL:
+            self.swapchain_out_of_date = True
             return Int(get32(slot))
         self.skipped += 1
         if result == ERROR_OUT_OF_DATE:
+            self.swapchain_out_of_date = True
             self.wait_idle()
             if not self.robust.device_lost:
-                _ = self.create_swapchain(self.swapchain_width, self.swapchain_height)
+                # Same present mode and HDR choice as before, replacing (not leaking) the old swapchain.
+                _ = self.create_swapchain(
+                    self.swapchain_width,
+                    self.swapchain_height,
+                    prefer_mailbox=self.robust.prefer_mailbox,
+                    prefer_hdr10=self.robust.prefer_hdr10,
+                    old_swapchain=UInt64(self.swapchain),
+                    prefer_immediate=self.robust.prefer_immediate,
+                )
         elif result != TIMEOUT and result != NOT_READY:
             _ = self.robust.note_result(result, "vkAcquireNextImageKHR")
             self.error = "vkAcquireNextImageKHR returned " + String(result)
@@ -3424,6 +3607,8 @@ struct VulkanGpu(Movable):
         put32(region + 52, 1)
         _ = call6(self.device_call("vkCmdCopyBufferToImage"), self.command_buffers[frame], source.vk_buffer, self.images[image], Int(LAYOUT_TRANSFER_TARGET), 1, region)
         self.image_barrier(frame, image, LAYOUT_TRANSFER_TARGET, LAYOUT_PRESENT, PIPELINE_TRANSFER, ACCESS_TRANSFER_WRITE, PIPELINE_BOTTOM, 0)
+        if image >= 0 and image < len(self.swapchain_image_layouts):
+            self.swapchain_image_layouts[image] = LAYOUT_PRESENT
 
     def submit_and_present(
         mut self,
@@ -3502,10 +3687,14 @@ struct VulkanGpu(Movable):
             put64(times_info + 24, timing)
             put64(present + 8, times_info)
         var result = call2(self.device_call("vkQueuePresentKHR"), self.queue, present)
-        if result == SUCCESS or result == SUBOPTIMAL:
+        if result == SUCCESS:
             self.presented += 1
+        elif result == SUBOPTIMAL:
+            self.presented += 1
+            self.swapchain_out_of_date = True
         elif result == ERROR_OUT_OF_DATE:
             self.skipped += 1
+            self.swapchain_out_of_date = True
         else:
             _ = self.robust.note_result(result, "vkQueuePresentKHR")
             self.error = "vkQueuePresentKHR returned " + String(result)
@@ -3563,6 +3752,7 @@ struct VulkanGpu(Movable):
         if self.swapchain != 0:
             _ = call3(self.device_call("vkDestroySwapchainKHR"), self.device, self.swapchain, 0)
             self.swapchain = 0
+        self.swapchain_out_of_date = False
         self.rewind()
         var destroy = self.device_call("vkDestroySemaphore")
         for semaphore in self.acquire_semaphores:
@@ -3817,7 +4007,7 @@ struct VulkanGpu(Movable):
             _ = call3(self.device_call("vkDestroyImage"), self.device, img, 0)
             _ = self.fail("no memory type for VkImage")
             return out^
-        var mem_res = self._suballoc_memory(needed, align, mt, False, False, 0)
+        var mem_res = self._suballoc_memory(needed, align, mt, False, False, 0, is_optimal_image=True)
         var mem = mem_res[0]
         var mem_off = mem_res[1]
         var blk_idx = mem_res[3]
@@ -4361,13 +4551,16 @@ struct VulkanGpu(Movable):
             put32(flags_arr + b * 4, DESCRIPTOR_BINDING_PARTIALLY_BOUND)
             b += 1
 
+        var storage_img_flags = DESCRIPTOR_BINDING_PARTIALLY_BOUND | (
+            DESCRIPTOR_BINDING_UPDATE_AFTER_BIND if self.has_storage_image_uab else UInt32(0)
+        )
         for _ in range(storage_image_count):
             var e = table + b * 24
             put32(e, UInt32(b))
             put32(e + 4, DESCRIPTOR_STORAGE_IMAGE)
             put32(e + 8, 1)
             put32(e + 12, STAGE_COMPUTE_SHADER)
-            put32(flags_arr + b * 4, DESCRIPTOR_BINDING_PARTIALLY_BOUND | DESCRIPTOR_BINDING_UPDATE_AFTER_BIND)
+            put32(flags_arr + b * 4, storage_img_flags)
             b += 1
 
         var bind_flags_info = self.scratch(32)
@@ -4568,7 +4761,33 @@ struct VulkanGpu(Movable):
         put32(write + 36, DESCRIPTOR_ACCELERATION_STRUCTURE_KHR)
         _ = call5(self.fn_update_descriptors, self.device, 1, write, 0, 0)
 
-    def create_aaa_compute_pipeline(mut self, pipeline_layout: Int, code: List[UInt32]) -> Int:
+    def _build_specialization_info(mut self, spec_constants: List[VkSpecConstant]) -> Int:
+        """Builds `VkSpecializationInfo` + `VkSpecializationMapEntry[]` + packed 32-bit data in scratch memory.
+        Returns 0 when `spec_constants` is empty."""
+        var n = len(spec_constants)
+        if n == 0:
+            return 0
+        var entries = self.scratch(n * 16)
+        var data = self.scratch(n * 4)
+        for i in range(n):
+            var e = entries + i * 16
+            put32(e + 0, spec_constants[i].constant_id)  # constantID
+            put32(e + 4, UInt32(i * 4))                  # offset
+            put64(e + 8, 4)                              # size (size_t)
+            put32(data + i * 4, spec_constants[i].value)
+        var spec_info = self.scratch(32)
+        put32(spec_info + 0, UInt32(n))                  # mapEntryCount
+        put64(spec_info + 8, entries)                    # pMapEntries
+        put64(spec_info + 16, n * 4)                     # dataSize (size_t)
+        put64(spec_info + 24, data)                      # pData
+        return spec_info
+
+    def create_aaa_compute_pipeline(
+        mut self,
+        pipeline_layout: Int,
+        code: List[UInt32],
+        spec_constants: List[VkSpecConstant] = List[VkSpecConstant](),
+    ) -> Int:
         self.rewind()
         var module_info = self.scratch(40)
         put32(module_info, TYPE_SHADER_MODULE_CREATE_INFO)
@@ -4578,12 +4797,14 @@ struct VulkanGpu(Movable):
         if not self.check(call4(self.device_call("vkCreateShaderModule"), self.device, module_info, 0, slot), "vkCreateShaderModule(AAA-Comp)"):
             return 0
         var module = get64(slot)
+        var spec_ptr = self._build_specialization_info(spec_constants)
         var info = self.scratch(96)
         put32(info, TYPE_COMPUTE_PIPELINE_CREATE_INFO)
         put32(info + 24, TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO)
         put32(info + 44, STAGE_COMPUTE_SHADER)
         put64(info + 48, module)
         put64(info + 56, self.text("main"))
+        put64(info + 64, spec_ptr)
         put64(info + 72, pipeline_layout)
         put32(info + 88, 0xFFFFFFFF)
         var result = call6(self.device_call("vkCreateComputePipelines"), self.device, self.pipeline_cache, 1, info, 0, slot)
@@ -4609,6 +4830,8 @@ struct VulkanGpu(Movable):
         cull_mode: UInt32 = CULL_MODE_NONE,
         front_face: UInt32 = FRONT_FACE_CCW,
         alpha_blend: Bool = False,
+        vert_spec_constants: List[VkSpecConstant] = List[VkSpecConstant](),
+        frag_spec_constants: List[VkSpecConstant] = List[VkSpecConstant](),
     ) -> Int:
         """Creates a Vulkan 1.3 `VK_KHR_dynamic_rendering` hardware graphics pipeline (Vertex + optional Fragment)."""
         self.rewind()
@@ -4634,17 +4857,21 @@ struct VulkanGpu(Movable):
             f_mod = get64(slot)
 
         var entry_main = self.text("main")
+        var v_spec_ptr = self._build_specialization_info(vert_spec_constants)
+        var f_spec_ptr = self._build_specialization_info(frag_spec_constants) if use_frag else 0
         var stage_count = 2 if use_frag else 1
         var stages = self.scratch(stage_count * 48)
         put32(stages, TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO)
         put32(stages + 20, STAGE_VERTEX_SHADER)
         put64(stages + 24, v_mod)
         put64(stages + 32, entry_main)
+        put64(stages + 40, v_spec_ptr)
         if use_frag:
             put32(stages + 48, TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO)
             put32(stages + 48 + 20, STAGE_FRAGMENT_SHADER)
             put64(stages + 48 + 24, f_mod)
             put64(stages + 48 + 32, entry_main)
+            put64(stages + 48 + 40, f_spec_ptr)
 
         var vi = self.scratch(48)
         put32(vi, TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO)
@@ -4816,6 +5043,8 @@ struct VulkanGpu(Movable):
         depth_view: Int,
         clear_depth: Bool,
         depth_clear_val: Float32 = 0.0,
+        clear_u2: UInt32 = 0,
+        clear_u3: UInt32 = 0,
     ):
         self.rewind()
         var color_att = self.scratch(72)
@@ -4827,6 +5056,8 @@ struct VulkanGpu(Movable):
             put32(color_att + 48, STORE_OP_STORE)
             put32(color_att + 52, clear_u0)
             put32(color_att + 56, clear_u1)
+            put32(color_att + 60, clear_u2)
+            put32(color_att + 64, clear_u3)
 
         var depth_att = self.scratch(72)
         if has_depth:
@@ -4978,6 +5209,20 @@ struct VulkanGpu(Movable):
             buffer.vk_buffer,
             offset,
             Int(index_type),
+        )
+
+    def set_push_word(mut self, frame: Int, pipeline_layout: Int, word: Int, value: UInt32):
+        self.rewind()
+        var addr = self.scratch(4)
+        put32(addr, value)
+        var stages = Int(STAGE_VERTEX_SHADER | STAGE_FRAGMENT_SHADER | STAGE_COMPUTE_SHADER)
+        _ = call6(self.fn_push_constants, self.command_buffers[frame], pipeline_layout, stages, word * 4, 4, addr)
+
+    def draw_indexed(mut self, frame: Int, index_count: Int, instance_count: Int, first_index: Int, first_instance: Int):
+        self.rewind()
+        _ = call6(
+            self.device_call("vkCmdDrawIndexed"), self.command_buffers[frame],
+            index_count, instance_count, first_index, 0, first_instance,
         )
 
     def draw_indexed_indirect(
@@ -5248,9 +5493,11 @@ struct VulkanGpu(Movable):
         index_addr: UInt64,
         triangle_count: Int,
         scratch_buf: GpuBuffer,
+        rebuild_static: Bool = False,
+        opaque: Bool = True,
     ):
         """Records an in-place `VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR` refit of `accel`
-        after GPU Dual-Quaternion skinning deforms `vertex_addr` (`0` host allocations)."""
+        after a vertex edit. Static BLASes use a rebuild in the existing allocation."""
         if not self.has_ray_query or accel.handle == 0 or triangle_count <= 0 or scratch_buf.size == 0:
             return
         var scratch_addr = (self.buffer_device_address(scratch_buf) + 255) & ~UInt64(255)
@@ -5265,14 +5512,14 @@ struct VulkanGpu(Movable):
         put32(geom + 24 + 40, UInt32(max_vertex))
         put32(geom + 24 + 44, INDEX_TYPE_UINT32)
         put64(geom + 24 + 48, Int(index_addr))
-        put32(geom + 88, GEOMETRY_OPAQUE_BIT_KHR)
+        put32(geom + 88, GEOMETRY_OPAQUE_BIT_KHR if opaque else UInt32(0))
 
         var binfo = self.scratch(80)
         put32(binfo, TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR)
         put32(binfo + 16, AS_TYPE_BOTTOM_LEVEL_KHR)
-        put32(binfo + 20, BUILD_AS_PREFER_FAST_TRACE_KHR | BUILD_AS_ALLOW_UPDATE_KHR)
-        put32(binfo + 24, BUILD_AS_MODE_UPDATE_KHR)
-        put64(binfo + 32, accel.handle)
+        put32(binfo + 20, BUILD_AS_PREFER_FAST_TRACE_KHR | (UInt32(0) if rebuild_static else BUILD_AS_ALLOW_UPDATE_KHR))
+        put32(binfo + 24, BUILD_AS_MODE_BUILD_KHR if rebuild_static else BUILD_AS_MODE_UPDATE_KHR)
+        put64(binfo + 32, 0 if rebuild_static else accel.handle)
         put64(binfo + 40, accel.handle)
         put32(binfo + 48, 1)
         put64(binfo + 56, geom)

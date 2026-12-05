@@ -12,7 +12,7 @@
   - `physics` & `nav`: XPBD/TGS rigid bodies, `VehicleChassis`, `CharacterController`, Quickhull/V-HACD convex decomposition, heightfields, Recast `NavMesh`, and SIMD8 ORCA crowds.
   - `anim`, `ai` & `camera`: `.flanim` state machines, bone sockets, `RagdollStateMachine`, foot-plant IK, `BehaviorTree`, `UtilityAiScorer`, and spring-arm `CameraRig`.
   - `audio` & `cycles`: Pure-Mojo QOA 5:1 codec, BVH8 raycast acoustics/Sabine RT60, multithreaded `AudioServer` with Woodworth HRTF & BS.1770 LUFS limiter, and `cycles` live pattern synth.
-  - `assets`, `procedural`, `ui`, `studio` & `devtools`: Incremental `AssetServer`, `.flpk` mmap VFS, SubD/ArchKit procedural kits, Flexbox `DockSpace`, `Flint Studio` visual editor, and MCP v2 server.
+  - `assets`, `procedural`, `ui`, `studio` & `devtools`: Incremental `AssetServer`, `.flpk` mmap VFS, SubD/ArchKit procedural kits, Flexbox `DockSpace`, `Flint Studio` visual editor, MCP v2 server, and the in-game `TweakPanel` (F6: a game's own sliders, toggles, choices and buttons, saved to `tweaks.cfg`, with A/B compare). Studio's Agents panel starts a real ACP agent on the first prompt (`FLINT_AGENT`, then `[agent] command` in `flint.toml`, then `claude-agent-acp`/`gemini --experimental-acp`/`codex-acp` on `PATH`; see `flint.studio.agent_launch`) and hands it the live MCP v2 socket.
   - `ml`: Pure-Mojo ONNX loader/interpreter (mmapped zero-copy weights, SIMD + `JobPool` CPU kernels) with MAX `max.gpu` matrix products on the GPU, the MotionBricks SOMA motion-inbetweening runtime (`flint.ml.motionbricks`), GEM-X monocular video to SOMA motion (`flint.ml.gemx`), and the commercial-safe RGBMocap pipeline (`flint.ml.rgbmocap`; models and clips stay outside the repo, see `licenses/`).
   - `net` & `lab`: Dual-stack IPv6/IPv4-mapped non-blocking `UdpSocket`, `BitWriter`/`BitReader` (32-bit Smallest-Three `Quat`), deterministic `VirtualNetSim`, reliable-ordered `NetChannel` (`1180 B` MTU fragmentation), 4-peer GGPO `RollbackSession`, AOI `SnapshotReplicator`, and `EngineBenchSuite` (`flint.lab`).
 
@@ -31,7 +31,8 @@ bash tools/flint.sh doctor                           # Check Mojo 1.2, Vulkan IC
 bash tools/flint.sh lab <physics|anim|render|audio_ui|net|all> [--fast]  # Compile & run <2s subsystem labs (-O1 with --fast)
 bash tools/flint.sh studio [--headless-smoke|--mcp-stdio]                # Build & launch Flint Studio visual editor / MCP v2 host
 bash tools/flint.sh gate                             # Standalone zero-leak + --Werror build + unit/e2e/v5 tests + headless PNG
-bash tools/flint.sh test [unit|e2e|v5]               # Run standalone unit, E2E, or v5 subsystem verification suites
+bash tools/flint.sh test [unit|e2e|v5|studio]        # Run standalone unit, E2E, v5 subsystem, or Studio regression suites
+bash tools/flint.sh test e2e-studio --extended       # Studio e2e tiers 2-4 (the gate runs tier 1; CI e2e-studio job runs these)
 bash tools/flint.sh play                             # Run interactive minimal_spark 2D+3D showcase
 bash tools/flint.sh preview <spark|world|studio|dir> # Live preview: rebuild on .mojo save and hot-swap window
 bash tools/flint.sh kms [--probe]                    # Bare-display DRM/KMS demo from a text console (no X11/Wayland)

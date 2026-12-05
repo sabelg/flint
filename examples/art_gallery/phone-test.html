@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#122722"><title>Phone graphics test · Flint</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#122722;color:#f3f3de;font:1rem/1.5 system-ui,sans-serif}main{max-width:40rem;margin:8vh auto;padding:1rem clamp(1rem,5vw,3rem)}a{color:#f6cc86}h1{font:normal clamp(2.6rem,8vw,4rem)/1.05 Georgia,serif;margin:1.2rem 0}.tools{display:flex;gap:.6rem;flex-wrap:wrap}button{background:#eed6a4;color:#1c322a;border:0;border-radius:.5rem;padding:.7rem 1rem;font:650 1rem system-ui;cursor:pointer}button.secondary{color:#f4f5dd;background:#334c42}button:focus-visible,a:focus-visible{outline:3px solid #fff;outline-offset:2px}[hidden]{display:none!important}
+#scene{position:fixed;inset:0}#scene iframe{pointer-events:none}body.running main{position:fixed;bottom:max(.8rem,env(safe-area-inset-bottom));left:50%;transform:translateX(-50%);width:min(92%,32rem);padding:.75rem 1rem;background:#142b25f5;border:1px solid #658177;border-radius:.65rem;margin:0}body.running .intro{display:none}#status{margin:.5rem 0;font-weight:600}#results{padding:0;list-style:none}#results li{padding:.55rem 0;border-bottom:1px solid #486458}details{margin:1rem 0}pre{font:.79rem/1.4 monospace;white-space:pre-wrap;overflow-wrap:anywhere;max-height:20rem;overflow:auto}
+</style></head><body>
+<div id="scene"></div><main><div class="intro"><a href="./">Flint Art Gallery</a><h1>Phone graphics test</h1>
+<p>Watch a fast orbit around the Hilux and a walk through Maroon’s Glade. Then switch apps and come back to check graphics recovery.</p><label>Test length <select id="length"><option value="quick">Quick check</option><option value="minute">60-second walk</option><option value="release">Release check · creek to mill</option><option value="repeat">10 orbit and resume checks</option></select></label></div>
+<p id="status" role="status">About 15 seconds of motion. Results stay on this device.</p>
+<div class="tools"><button id="start">Run phone test</button><button id="mark" class="secondary" hidden>I saw a black screen</button><button id="skip" class="secondary" hidden>Skip app switch</button><button id="stop" class="secondary" hidden>Stop test</button></div>
+<section id="resultsPanel" hidden><h2>Test results</h2><ul id="results"></ul><p id="comparison" hidden></p><button id="baseline" class="secondary" hidden>Use this run as baseline</button>
+<p>Images are sampled from the 3D canvas while it draws. A display or browser overlay can still turn black between samples. Use the observation button if you see that happen.</p>
+<label><input id="observed" type="checkbox"> I saw a black screen during this run</label><details><summary>Report details</summary><pre id="report"></pre></details>
+<div class="tools"><button id="copy" class="secondary">Copy report</button><button id="save" class="secondary">Save JSON</button></div></section>
+</main><script type="module" src="./phone-test.mjs"></script></body></html>

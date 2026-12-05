@@ -16,6 +16,7 @@ Implements:
      - Streamable `BC7`/`BC5`/`BC6H` mip sub-chunks (`sub_id = 0` mip-tail + `sub_id = 1..15` high-res mips)
      - `sub_id = 16` (`SUB_ID_BVH8_COLLIDER`) pre-built `Bvh8MeshCollider` static collider slab.
 """
+from std.collections import Dict
 from std.ffi import external_call
 from std.math import isfinite
 from std.memory import bitcast
@@ -32,7 +33,7 @@ from flint.assets.meshlet import (
     MeshletCluster,
 )
 from flint.physics.bvh import Bvh8MeshCollider, Bvh8Node, MeshTriangle
-from flint.platform.os import close_fd, file_stamp, open_read, read_bytes, write_bytes, write_file_durable
+from flint.platform.os import _fstat_regular_size, close_fd, open_read, read_bytes, write_bytes, write_file_durable
 
 # ============================================================================
 # 1. Constants & Asset Kinds
@@ -51,6 +52,8 @@ comptime FLPK_MAX_UNCOMPRESSED_BYTES: UInt64 = 1_073_741_824  # 1 GiB
 comptime FLPK_EMPTY_SLOT_SENTINEL: UInt32 = 0xFFFFFFFF
 
 comptime FLPK_FLAG_PAGE_ALIGNED: UInt32 = 1 << 0
+comptime FLPK_FLAG_WIDE_STR_POOL: UInt32 = 1 << 1
+comptime FLPK_MAX_PATH_BYTES: Int = 65535
 
 comptime CHUNK_COMP_NONE: UInt8 = 0
 comptime CHUNK_COMP_LZ4: UInt8 = 1
@@ -74,7 +77,8 @@ comptime SUB_ID_FONT_OUTLINES: UInt16 = 20
 comptime SUB_ID_AUDIO_PAGE_HASHES: UInt16 = 19
 comptime AUDIO_STREAM_PAGE_BYTES: Int = 65536
 comptime SUB_ID_RIG: UInt16 = 17
-comptime SUB_ID_ANIMATED_GLB: UInt16 = 18  # Skin weights, motion channels, and authored clip events.
+comptime SUB_ID_SOURCE_GLB: UInt16 = 18  # Original authored scene, node hierarchy, materials, and clips.
+comptime SUB_ID_ANIMATED_GLB: UInt16 = SUB_ID_SOURCE_GLB
 
 comptime COOKED_MESH_SLAB_MAGIC: UInt32 = 0x48534D46  # "FMSH"
 comptime COOKED_TEX_SLAB_MAGIC: UInt32 = 0x58455446   # "FTEX"
@@ -671,30 +675,73 @@ def _range_within(offset: Int, length: Int, total_size: Int) -> Bool:
 
 def encode_flpk_v3(chunks: List[FlpkBuildChunk], page_align: Bool = True) -> List[UInt8]:
     """Packs `chunks` into a zero-parse `.flpk` v3 image with O(1) Robin-Hood UUID & Path tables,
-    64B/4096B aligned payload slabs, optional LZ4 compression, and ECMA-182 CRC64 checksums."""
+    64B/4096B aligned payload slabs, optional LZ4 compression, and ECMA-182 CRC64 checksums.
+    Returns an empty list if limits (`FLPK_MAX_ENTRIES`, `FLPK_MAX_HASH_CAP`, string pool) are exceeded."""
     var n = len(chunks)
+    if UInt64(n) > FLPK_MAX_ENTRIES:
+        return List[UInt8]()
     var hcap = 0 if n == 0 else 16
     while n > 0 and hcap < max(16, n * 2):
+        if UInt64(hcap) > FLPK_MAX_HASH_CAP // 2:
+            return List[UInt8]()
         hcap <<= 1
+    if UInt64(hcap) > FLPK_MAX_HASH_CAP:
+        return List[UInt8]()
     var hmask = (hcap - 1) if hcap > 0 else 0
 
-    # Prepare stored payloads & string pool
+    # Measure deduplicated string pool to decide between classic compact v3 (<= 1 MiB) and wide mode.
+    var seen_paths = Dict[String, UInt32]()
+    var compact_bytes = 0
+    var wide_bytes = 0
+    var max_path_len = 0
+    for i in range(n):
+        ref p = chunks[i].rel_path
+        var plen = p.byte_length()
+        if plen > FLPK_MAX_PATH_BYTES:
+            return List[UInt8]()
+        if plen > max_path_len:
+            max_path_len = plen
+        if not seen_paths.get(p):
+            seen_paths[p] = UInt32(0)
+            compact_bytes += plen
+            wide_bytes += 4 + plen
+
+    var wide_str = (compact_bytes > 0xFFFFF) or (max_path_len > 4095)
+    if wide_str and UInt64(wide_bytes) > UInt64(0xFFFFFFFF):
+        return List[UInt8]()
+
+    # Prepare stored payloads & deduplicated string pool
     var stored_slabs = List[List[UInt8]](capacity=n)
     var comp_modes = List[UInt8](capacity=n)
-    var str_pool = List[UInt8]()
+    var str_pool = List[UInt8](capacity=wide_bytes if wide_str else compact_bytes)
     var str_packed = List[UInt32](capacity=n)
+    var path_offsets = Dict[String, UInt32]()
 
     for i in range(n):
         ref ch = chunks[i]
-        var p_off = len(str_pool)
-        var pb = ch.rel_path.as_bytes()
-        var p_len = min(4095, len(pb))
-        if p_off + p_len <= 0xFFFFF:
-            for k in range(p_len):
-                str_pool.append(pb[k])
-            str_packed.append(UInt32(p_off & 0xFFFFF) | (UInt32(p_len & 0xFFF) << 20))
+        var cached_off = path_offsets.get(ch.rel_path)
+        if cached_off:
+            str_packed.append(cached_off.value())
         else:
-            str_packed.append(0)
+            var p_off = len(str_pool)
+            var pb = ch.rel_path.as_bytes()
+            var p_len = len(pb)
+            var packed: UInt32
+            if wide_str:
+                if UInt64(p_off) + UInt64(4 + p_len) > UInt64(0xFFFFFFFF):
+                    return List[UInt8]()
+                _put_u32_le(str_pool, UInt32(p_len))
+                for k in range(p_len):
+                    str_pool.append(pb[k])
+                packed = UInt32(p_off)
+            else:
+                if p_off + p_len > 0xFFFFF or p_len > 4095:
+                    return List[UInt8]()
+                for k in range(p_len):
+                    str_pool.append(pb[k])
+                packed = UInt32(p_off & 0xFFFFF) | (UInt32(p_len & 0xFFF) << 20)
+            path_offsets[ch.rel_path] = packed
+            str_packed.append(packed)
 
         if ch.compression == CHUNK_COMP_LZ4 and len(ch.raw_payload) >= 64:
             var lz = lz4_compress(ch.raw_payload)
@@ -781,10 +828,13 @@ def encode_flpk_v3(chunks: List[FlpkBuildChunk], page_align: Bool = True) -> Lis
             pk_psl += 1
 
     # Emit header [0..64] (with placeholder toc_crc64 at [56..64])
+    var hdr_flags = (FLPK_FLAG_PAGE_ALIGNED if page_align else UInt32(0)) | (
+        FLPK_FLAG_WIDE_STR_POOL if wide_str else UInt32(0)
+    )
     var out = List[UInt8](capacity=total_bytes)
     _put_u32_le(out, FLPK_V3_MAGIC)
     _put_u32_le(out, FLPK_V3_VERSION)
-    _put_u32_le(out, FLPK_FLAG_PAGE_ALIGNED if page_align else UInt32(0))
+    _put_u32_le(out, hdr_flags)
     _put_u32_le(out, UInt32(n))
     _put_u64_le(out, UInt64(toc_off))
     _put_u64_le(out, UInt64(uuid_tbl_off))
@@ -851,6 +901,8 @@ def encode_flpk_v3(chunks: List[FlpkBuildChunk], page_align: Bool = True) -> Lis
 
 def write_flpk_v3(output_path: String, chunks: List[FlpkBuildChunk], page_align: Bool = True) -> Bool:
     var img = encode_flpk_v3(chunks, page_align)
+    if len(img) < FLPK_HEADER_BYTES:
+        return False
     return write_bytes(output_path, img)
 
 
@@ -907,16 +959,17 @@ struct FlpkV3MappedArchive(Movable):
     def open(pack_path: String) -> Self:
         var arch = Self()
         arch.path = pack_path
-        var st = file_stamp(pack_path)
-        if st[0] < FLPK_HEADER_BYTES:
-            arch.error_note = "file missing or smaller than 64B FlpkV3Header"
-            return arch^
-        arch.size = st[0]
         arch.fd = open_read(pack_path)
         if arch.fd < 0:
-            arch.size = 0
             arch.error_note = "open_read failed"
             return arch^
+        var fsize = _fstat_regular_size(arch.fd)
+        if fsize < FLPK_HEADER_BYTES:
+            close_fd(arch.fd)
+            arch.fd = -1
+            arch.error_note = "file missing, non-regular, or smaller than 64B FlpkV3Header"
+            return arch^
+        arch.size = fsize
         # PROT_READ = 1, MAP_PRIVATE = 2
         var ptr = external_call["mmap", Int](Int(0), Int64(arch.size), Int32(1), Int32(2), Int32(arch.fd), Int64(0))
         if ptr == 0 or ptr == -1:
@@ -1054,11 +1107,21 @@ struct FlpkV3MappedArchive(Movable):
                 self.error_note = "CHUNK_COMP_NONE entry has mismatched compressed/uncompressed sizes"
                 return
 
-            var s_off = UInt64(p_str & 0xFFFFF)
-            var s_len = UInt64((p_str >> 20) & 0xFFF)
-            if not _range_within_u64(s_off, s_len, str_bytes):
-                self.error_note = "TOC entry string pool slice out of bounds"
-                return
+            if (h.flags & FLPK_FLAG_WIDE_STR_POOL) != 0:
+                var w_off = UInt64(p_str)
+                if not _range_within_u64(w_off, 4, str_bytes):
+                    self.error_note = "TOC entry wide string pool header out of bounds"
+                    return
+                var w_len = UInt64(_ptr_u32(self.addr + Int(str_off + w_off), 0))
+                if not _range_within_u64(w_off + 4, w_len, str_bytes):
+                    self.error_note = "TOC entry wide string pool slice out of bounds"
+                    return
+            else:
+                var s_off = UInt64(p_str & 0xFFFFF)
+                var s_len = UInt64((p_str >> 20) & 0xFFF)
+                if not _range_within_u64(s_off, s_len, str_bytes):
+                    self.error_note = "TOC entry string pool slice out of bounds"
+                    return
 
         # Validate every Robin-Hood UUID & Path hash slot index (< entry_count or empty 0xFFFFFFFF)!
         var hcap = Int(hcap_u64)
@@ -1121,13 +1184,22 @@ struct FlpkV3MappedArchive(Movable):
         if not self.valid or self.addr == 0 or toc_idx < 0 or toc_idx >= self.entry_count:
             return String()
         var e = self.toc_entry(toc_idx)
-        var off = UInt64(e.path_str_offset & 0xFFFFF)
-        var slen = UInt64((e.path_str_offset >> 20) & 0xFFF)
         var str_bytes = UInt64(self.header.string_pool_bytes)
-        if slen == 0 or not _range_within_u64(off, slen, str_bytes):
-            return String()
         var str_pool_off = self.header.path_table_offset + UInt64(self.header.hash_table_capacity) * UInt64(FLPK_PATH_SLOT_BYTES)
         if not _range_within_u64(str_pool_off, str_bytes, UInt64(self.size)):
+            return String()
+        var off: UInt64
+        var slen: UInt64
+        if (self.header.flags & FLPK_FLAG_WIDE_STR_POOL) != 0:
+            var hdr_off = UInt64(e.path_str_offset)
+            if not _range_within_u64(hdr_off, 4, str_bytes):
+                return String()
+            slen = UInt64(_ptr_u32(self.addr + Int(str_pool_off + hdr_off), 0))
+            off = hdr_off + 4
+        else:
+            off = UInt64(e.path_str_offset & 0xFFFFF)
+            slen = UInt64((e.path_str_offset >> 20) & 0xFFF)
+        if slen == 0 or not _range_within_u64(off, slen, str_bytes):
             return String()
         var str_base = self.addr + Int(str_pool_off + off)
         var n_len = Int(slen)

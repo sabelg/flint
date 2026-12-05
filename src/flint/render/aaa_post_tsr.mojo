@@ -37,6 +37,7 @@ from flint.render.shader_dsl import (
     sin_f,
 )
 from flint.render.aaa_visbuffer import (
+    AAA_ORTHO_HEIGHT_WORD,
     AAA_PUSH_WORDS,
     BIND_AAA_GLOBALS,
     BIND_AAA_HDR_OUT,
@@ -894,7 +895,7 @@ def tsr_v2_and_display_shader() -> List[UInt32]:
     var tan_y_v = s.load_float(b_globals, s.uint(43))
     var nx_v = s.fmul(s.fma(uv_u, s.float(2.0), s.float(-1.0)), tan_x_v)
     var ny_v = s.fmul(s.fma(uv_v, s.float(2.0), s.float(-1.0)), tan_y_v)
-    var cos2_th = s.fdiv(s.float(1.0), s.fadd(s.float(1.0), s.fma(nx_v, nx_v, s.fmul(ny_v, ny_v))))
+    var cos2_th = s.select_f(s.fgt(s.load_float(b_globals, s.uint(UInt32(AAA_ORTHO_HEIGHT_WORD))), s.float(0.0)), s.float(1.0), s.fdiv(s.float(1.0), s.fadd(s.float(1.0), s.fma(nx_v, nx_v, s.fmul(ny_v, ny_v)))))
     var cos4_th = s.fmul(cos2_th, cos2_th)
     var vig_mul = s.fma(s.fsub(cos4_th, s.float(1.0)), vig_str, s.float(1.0))
     var exposure = s.fmul(eff_exp, vig_mul)
@@ -1617,7 +1618,7 @@ def aaa_display_tonemap_shader() -> List[UInt32]:
     var tan_y_v = s.load_float(b_globals, s.uint(43))
     var nx_v = s.fmul(s.fma(uv_u, s.float(2.0), s.float(-1.0)), tan_x_v)
     var ny_v = s.fmul(s.fma(uv_v, s.float(2.0), s.float(-1.0)), tan_y_v)
-    var cos2_th = s.fdiv(s.float(1.0), s.fadd(s.float(1.0), s.fma(nx_v, nx_v, s.fmul(ny_v, ny_v))))
+    var cos2_th = s.select_f(s.fgt(s.load_float(b_globals, s.uint(UInt32(AAA_ORTHO_HEIGHT_WORD))), s.float(0.0)), s.float(1.0), s.fdiv(s.float(1.0), s.fadd(s.float(1.0), s.fma(nx_v, nx_v, s.fmul(ny_v, ny_v)))))
     var cos4_th = s.fmul(cos2_th, cos2_th)
     var vig_mul = s.fma(s.fsub(cos4_th, s.float(1.0)), vig_str, s.float(1.0))
     var exposure = s.fmul(eff_exp, vig_mul)
@@ -1715,7 +1716,7 @@ def aaa_display_tonemap_direct_shader(swapchain_binding: Int = BIND_AAA_SWAPCHAI
     var tan_y_v = s.load_float(b_globals, s.uint(43))
     var nx_v = s.fmul(s.fma(uv_u, s.float(2.0), s.float(-1.0)), tan_x_v)
     var ny_v = s.fmul(s.fma(uv_v, s.float(2.0), s.float(-1.0)), tan_y_v)
-    var cos2_th = s.fdiv(s.float(1.0), s.fadd(s.float(1.0), s.fma(nx_v, nx_v, s.fmul(ny_v, ny_v))))
+    var cos2_th = s.select_f(s.fgt(s.load_float(b_globals, s.uint(UInt32(AAA_ORTHO_HEIGHT_WORD))), s.float(0.0)), s.float(1.0), s.fdiv(s.float(1.0), s.fadd(s.float(1.0), s.fma(nx_v, nx_v, s.fmul(ny_v, ny_v)))))
     var cos4_th = s.fmul(cos2_th, cos2_th)
     var vig_mul = s.fma(s.fsub(cos4_th, s.float(1.0)), vig_str, s.float(1.0))
     var exposure = s.fmul(eff_exp, vig_mul)
@@ -1805,7 +1806,7 @@ def aaa_display_present_fragment_shader() -> List[UInt32]:
     var tan_y_v = s.load_float(b_globals, s.uint(43))
     var nx_v = s.fmul(s.fma(uv_u, s.float(2.0), s.float(-1.0)), tan_x_v)
     var ny_v = s.fmul(s.fma(uv_v, s.float(2.0), s.float(-1.0)), tan_y_v)
-    var cos2_th = s.fdiv(s.float(1.0), s.fadd(s.float(1.0), s.fma(nx_v, nx_v, s.fmul(ny_v, ny_v))))
+    var cos2_th = s.select_f(s.fgt(s.load_float(b_globals, s.uint(UInt32(AAA_ORTHO_HEIGHT_WORD))), s.float(0.0)), s.float(1.0), s.fdiv(s.float(1.0), s.fadd(s.float(1.0), s.fma(nx_v, nx_v, s.fmul(ny_v, ny_v)))))
     var cos4_th = s.fmul(cos2_th, cos2_th)
     var vig_mul = s.fma(s.fsub(cos4_th, s.float(1.0)), vig_str, s.float(1.0))
     var exposure = s.fmul(eff_exp, vig_mul)

@@ -10,7 +10,8 @@ After the opaque frame is shaded and denoised, `aaa_glass_refract_shader` runs o
   1. refract the camera ray into the surface (Snell, `IOR`),
   2. trace it against glass only (`SPV_KHR_ray_query`, mask `0x80`) to find where it leaves the body
      (no hit = a thin sheet: the ray goes straight through),
-  3. refract out through the exit surface's interpolated normal (total internal reflection mirrors it),
+  3. shade an opaque inclusion before that exit, or refract out through the exit surface's
+     interpolated normal (total internal reflection mirrors it),
   4. shade what it reaches with `emit_rt_textured_hit_shade` (or the sky cube on a miss),
   5. absorb along the path (Beer-Lambert from `tint` and `density`) and add
      `(1 - F) * (1 - opacity) * transmittance * background` to the pixel; `F` is Schlick's Fresnel.
@@ -21,9 +22,10 @@ Without ray tracing (no hardware ray queries, or no RT feature enabled this fram
 and glass shows only its surface: reflections over a body of color `tint * opacity`.
 Glass seen through glass shows only the nearer surface's refraction (the background ray skips glass).
 """
-from std.math import exp, log, max, min, sqrt
+from std.math import exp, isfinite, log, max, min, sqrt
 from std.memory import bitcast
 from flint.core.math import Vec3
+from flint.render.aaa_bsdf import AaaMaterial
 from flint.render.spirv import AaaSpirvModule, MODEL_GL_COMPUTE
 from flint.render.aaa_visbuffer import (
     AAA_INSTANCE_WORDS,
@@ -52,7 +54,9 @@ from flint.render.aaa_visbuffer import (
 from flint.render.aaa_raytracing import (
     AAA_RT_MASK_GLASS,
     AAA_RT_MASK_OPAQUE,
+    RAY_FLAG_NONE_KHR,
     RAY_FLAG_OPAQUE_KHR,
+    _emit_rt_candidate_alpha_loop,
     emit_rt_textured_hit_shade,
 )
 from flint.render.aaa_rt_shadow import emit_pixel_camera_ray, emit_visbuffer_surface
@@ -89,15 +93,31 @@ struct AaaGlassParams(Copyable, Movable):
         roughness: Float32 = 0.04,
     ):
         self.material_id = material_id
-        self.ior = max(Float32(1.0), min(Float32(3.0), ior))
+        var safe_ior = ior if isfinite(ior) else Float32(1.5)
+        var safe_tx = tint.x if isfinite(tint.x) else Float32(1.0)
+        var safe_ty = tint.y if isfinite(tint.y) else Float32(1.0)
+        var safe_tz = tint.z if isfinite(tint.z) else Float32(1.0)
+        var safe_op = opacity if isfinite(opacity) else Float32(0.0)
+        var safe_den = density if isfinite(density) else Float32(1.0)
+        var safe_rgh = roughness if isfinite(roughness) else Float32(0.04)
+        self.ior = max(Float32(1.0), min(Float32(3.0), safe_ior))
         self.tint = Vec3(
-            max(Float32(0.0), min(Float32(1.0), tint.x)),
-            max(Float32(0.0), min(Float32(1.0), tint.y)),
-            max(Float32(0.0), min(Float32(1.0), tint.z)),
+            max(Float32(0.0), min(Float32(1.0), safe_tx)),
+            max(Float32(0.0), min(Float32(1.0), safe_ty)),
+            max(Float32(0.0), min(Float32(1.0), safe_tz)),
         )
-        self.opacity = max(Float32(0.0), min(Float32(1.0), opacity))
-        self.density = max(Float32(0.0), density)
-        self.roughness = max(Float32(0.02), min(Float32(1.0), roughness))
+        self.opacity = max(Float32(0.0), min(Float32(1.0), safe_op))
+        self.density = max(Float32(0.0), safe_den)
+        self.roughness = max(Float32(0.02), min(Float32(1.0), safe_rgh))
+
+    def surface_material(self, var mat: AaaMaterial) -> AaaMaterial:
+        """Apply the dielectric interface while preserving painted surface detail and emission."""
+        mat.base_color = self.tint * self.opacity
+        mat.roughness = self.roughness
+        mat.metallic = 0
+        mat.specular_factor = 1
+        mat.opacity = 1  # the refraction pass applies glass opacity
+        return mat^
 
     def append_words(self, mut out: List[UInt32]):
         out.append(UInt32(self.material_id & 0xFFFF))
@@ -275,6 +295,7 @@ def aaa_glass_refract_shader() -> List[UInt32]:
     var t2y = s.fvar(dy)
     var t2z = s.fvar(dz)
     var path_l = s.fvar(s.float(0.0))
+    var exit_distance = s.fvar(s.float(0.0))
     var rq = s.ray_query_var()
     s.ray_query_init(rq, tlas_var, s.uint(RAY_FLAG_OPAQUE_KHR), s.uint(AAA_RT_MASK_GLASS), s.vec3(s.load_f(ex), s.load_f(ey), s.load_f(ez)), s.float(0.0005), s.vec3(t1[0], t1[1], t1[2]), s.float(50.0))
     s.begin_loop()
@@ -282,6 +303,21 @@ def aaa_glass_refract_shader() -> List[UInt32]:
     s.end_loop()
     s.begin_if(s.ine(s.ray_query_committed_type(rq), s.uint(0)))
     var t_hit = s.ray_query_committed_t(rq)
+    # An inclusion can interrupt the refracted ray before it reaches the back
+    # surface. Honor alpha cutouts with the same candidate test as final shading.
+    var interior = s.ray_query_var()
+    s.ray_query_init(
+        interior, tlas_var, s.uint(RAY_FLAG_NONE_KHR), s.uint(AAA_RT_MASK_OPAQUE),
+        s.vec3(s.load_f(ex), s.load_f(ey), s.load_f(ez)), s.float(0.0005),
+        s.vec3(t1[0], t1[1], t1[2]), t_hit,
+    )
+    _emit_rt_candidate_alpha_loop(s, interior, b_verts, b_indices, b_instances, b_materials, bindless_arr)
+    s.begin_if(s.ine(s.ray_query_committed_type(interior), s.uint(0)))
+    s.store(t2x, t1[0])
+    s.store(t2y, t1[1])
+    s.store(t2z, t1[2])
+    s.store(path_l, s.ray_query_committed_t(interior))
+    s.begin_else()
     var h_inst = s.ray_query_committed_instance_id(rq)
     var h_prim = s.ray_query_committed_prim_index(rq)
     var h_bary = s.ray_query_committed_barycentrics(rq)
@@ -316,6 +352,8 @@ def aaa_glass_refract_shader() -> List[UInt32]:
     s.store(t2y, t2[1])
     s.store(t2z, t2[2])
     s.store(path_l, t_hit)
+    s.store(exit_distance, t_hit)
+    s.end_if()
     s.end_if()
 
     # 3. What the light that leaves the glass sees: RT-shaded scene, or the sky
@@ -341,8 +379,8 @@ def aaa_glass_refract_shader() -> List[UInt32]:
         bindless_arr,
         s.load_f(ex), s.load_f(ey), s.load_f(ez),
         bx, by, bz,
-        s.float(0.001), s.float(300.0),
-        s.fadd(cam_d, s.load_f(path_l)), s.fmul(rough, rough),
+        s.float(0.0005), s.float(300.0),
+        s.fadd(cam_d, s.load_f(exit_distance)), s.fmul(rough, rough),
         s.fmul(s.extract_f(env, 0), ibl_int), s.fmul(s.extract_f(env, 1), ibl_int), s.fmul(s.extract_f(env, 2), ibl_int),
         cull_mask=AAA_RT_MASK_OPAQUE,
         prefer_rt_sun_shadow=True,

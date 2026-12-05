@@ -26,10 +26,12 @@ Zero external `.glb` / font / texture files. Executes end-to-end in `<2.0s` veri
 """
 from std.collections import List
 from std.ffi import external_call
-from std.math import abs, cos, max, min, sin, sqrt
+from std.math import abs, cos, isfinite, max, min, sin, sqrt
 from std.memory import bitcast
 from std.sys.info import size_of
+from flint.assets.bc_compress import decode_bc6h_hdr
 from flint.assets.flpk_v3 import AssetUuid
+from flint.assets.hdr_image import HdrImage
 from flint.assets.mesh_builder import MeshBuilder
 from flint.assets.server import AssetServer
 from flint.assets.model import (
@@ -78,8 +80,11 @@ from flint.platform.wayland import WaylandWindow
 from flint.render.aaa_bsdf import (
     AAA_MAT_DET_NONE,
     AAA_MAT_INTERIOR_PARALLAX,
+    AAA_MAT_MAX_TEX_ID,
+    AAA_MAT_TEX_NONE_U16,
     AAA_MATERIAL_WORDS,
     AaaMaterial,
+    decode_material_tex_ids_cpu,
     eval_kaplanyan_specular_aa_cpu,
 )
 from flint.render.aaa_clustered_lights import (
@@ -109,6 +114,7 @@ from flint.render.aaa_gi_svgf import (
     eval_cofactor_gram_schmidt_tbn_cpu,
     surface_cache_update_shader,
 )
+from flint.render.aaa_npr_cel import AaaCelParams
 from flint.render.aaa_npr_vfx import visbuffer_alphamask_vfx_fragment_shader
 from flint.render.aaa_oit_volumetrics import (
     AaaVolumetricPlume,
@@ -138,11 +144,29 @@ from flint.render.aaa_render_graph import (
     AaaRenderGraph,
     RgResourceAccess,
 )
+from flint.render.aaa_pass_graph import material_asset_to_aaa_16bit
+from flint.render.aaa_pass_staging import (
+    AAA_SURFCACHE_MAX_INSTANCES,
+    AAA_SURFCACHE_MAX_MESH_TRIS,
+    resolve_pso_cache_path,
+)
+from flint.render.aaa_pass_vsm import (
+    vsm_alphamask_fragment_shader_16bit,
+    vsm_alphamask_vertex_shader_16bit,
+)
 from flint.render.aaa_renderer import (
     AAA_DISPLAY_SCRGB_FP16,
     FlintAaaVulkanRenderer,
     LinearStagingRing,
     aaa_pack_scrgb_rgba16f_shader,
+)
+from flint.render.aaa_showcase_effects import (
+    emit_forzatech_road_wetness_spv,
+    emit_parallax_windowbox_spv,
+)
+from flint.render.aaa_visbuffer_shade import (
+    emit_forzatech_road_wetness_spv as compat_road_wetness_spv,
+    emit_parallax_windowbox_spv as compat_parallax_spv,
 )
 from flint.render.aaa_sky_atmosphere import (
     BrunetonAtmosphereParams,
@@ -189,7 +213,7 @@ from flint.render.aaa_gpu_particles import (
     AAA_MAX_PARTICLES_PER_TILE,
 )
 from flint.render.aaa_rt_shadow import penumbra_radius_px_cpu, rt_sun_shadow_filter_shader, rt_sun_shadow_trace_shader
-from flint.render.aaa_ibl import SkyDomeParams, bake_bc6h_ibl_cubemap_and_sh9
+from flint.render.aaa_ibl import SkyDomeParams, bake_bc6h_ibl_cubemap_and_sh9, bake_hdr_image_ibl_cubemap_and_sh9
 from flint.render.aaa_skinning_rt import AAA_SKIN_MAX_VERTS, DualQuat
 from flint.render.aaa_water import (
     aaa_water_refract_shader,
@@ -252,11 +276,14 @@ from flint.render.render_world import (
     DEG_TO_RAD_F32,
     RENDER_TIER_0_HEADLESS_SIMD,
     RENDER_TIER_1_FORWARD_CLUSTERED,
+    RENDER_TIER_1_VISBUFFER_VSM_RASTER,
     RENDER_TIER_2_AAA_VISBUFFER_RT,
     DebugLineBatch,
     DoubleBufferedRenderWorld,
     RenderCameraPacket,
     RenderExtractor,
+    RenderInstancePacket,
+    RenderWorld,
     ScalableRenderer,
     TerrainClipmapPacket,
     make_rh_look_at,
@@ -565,13 +592,14 @@ def test_material_graph_decals_terrain_and_vat():
     var mat_words_rt = MATERIAL_ASSET_WORDS
     _assert(
         mat_words_rt == AAA_MATERIAL_WORDS
-        and mat_words_rt == 24
+        and mat_words_rt == 28
         and len(packed_gpu) == MATERIAL_ASSET_WORDS
         and len(packed_gpu) * 4 == MATERIAL_ASSET_BYTES,
-        "MaterialAsset GPU layout unified with AAA_MATERIAL_WORDS == 24 words (96 bytes)",
+        "MaterialAsset GPU layout unified with AAA_MATERIAL_WORDS == 28 words (112 bytes)",
     )
     var aaa_words = List[UInt32]()
     mat.to_aaa_material().append_words(aaa_words)
+    _assert(len(aaa_words) == AAA_MATERIAL_WORDS, "AaaMaterial appends 28 words (112 bytes)")
     for w_i in range(AAA_MATERIAL_WORDS):
         _assert(packed_gpu[w_i] == aaa_words[w_i], "MaterialAsset.pack_words matches AaaMaterial SSBO word " + String(w_i))
     var unpacked_gpu = MaterialAsset.unpack_words(packed_gpu)
@@ -598,7 +626,7 @@ def test_material_graph_decals_terrain_and_vat():
     unlit_mat.sheen_roughness = Float32(0.42)
     var unlit_words = List[UInt32]()
     unlit_mat.to_aaa_material().append_words(unlit_words)
-    _assert(len(unlit_words) == MATERIAL_ASSET_WORDS and MATERIAL_ASSET_WORDS == 24, "Unlit uses 24 words")
+    _assert(len(unlit_words) == AAA_MATERIAL_WORDS and AAA_MATERIAL_WORDS == 28, "Unlit uses 28 AAA words")
     var unlit_rt = MaterialAsset.unpack_words(unlit_words)
     _assert(unlit_rt.domain == MAT_DOMAIN_UNLIT_UI, "24-word GPU unpack preserves MAT_DOMAIN_UNLIT_UI")
 
@@ -828,6 +856,220 @@ def test_swapchain_render_world_and_tier0():
     tier0.shutdown()
 
     print("[PASS] Suite 3: SwapchainSurface, RH -Z/Reverse-Z, DebugLineBatch, RenderExtractor & Tier 0 SIMD")
+
+
+def test_tier0_cluster_lights_physics():
+    # 1. Monotonic distance falloff, exact sRGB unlit baseline preservation, & zero contribution for d >= radius (Karis window)
+    var base_gray = pack_argb(128, 128, 128, 255)
+    var base_white = pack_argb(255, 255, 255, 255)
+    var nrm = Vec3(0.0, 1.0, 0.0)
+    var cen = Vec3(0.0, 0.0, 0.0)
+    var no_lights = List[AaaClusterLight]()
+    var col_unlit_gray = ScalableRenderer._apply_cluster_lights_tier0(base_gray, cen, nrm, no_lights, Float32(1.0))
+    var col_unlit_white = ScalableRenderer._apply_cluster_lights_tier0(base_white, cen, nrm, no_lights, Float32(1.0))
+    _assert(col_unlit_gray == base_gray, "Tier 0 empty cluster lights preserves base_gray (128) identically")
+    _assert(col_unlit_white == base_white, "Tier 0 empty cluster lights preserves base_white (255) identically")
+
+    def _r_ch(c: UInt32) -> Int:
+        return Int((c >> 16) & 0xFF)
+
+    def _g_ch(c: UInt32) -> Int:
+        return Int((c >> 8) & 0xFF)
+
+    def _b_ch(c: UInt32) -> Int:
+        return Int(c & 0xFF)
+
+    var dists = [Float32(1.5), Float32(3.0), Float32(5.0), Float32(7.5)]
+    var r_vals = List[Int]()
+    for di in range(len(dists)):
+        var ls = List[AaaClusterLight]()
+        ls.append(AaaClusterLight.point(Vec3(0.0, dists[di], 0.0), Vec3(36.0, 24.0, 12.0), Float32(10.0)))
+        var col = ScalableRenderer._apply_cluster_lights_tier0(base_gray, cen, nrm, ls, Float32(1.0))
+        r_vals.append(_r_ch(col))
+    _assert(
+        r_vals[0] > r_vals[1] and r_vals[1] > r_vals[2] and r_vals[2] > r_vals[3] and r_vals[3] > _r_ch(base_gray),
+        "Tier 0 point light attenuation is strictly monotonic inside radius",
+    )
+
+    var ls_at_rad = List[AaaClusterLight]()
+    ls_at_rad.append(AaaClusterLight.point(Vec3(0.0, 10.0, 0.0), Vec3(18.0, 12.0, 6.0), Float32(10.0)))
+    var col_at_rad = ScalableRenderer._apply_cluster_lights_tier0(base_gray, cen, nrm, ls_at_rad, Float32(1.0))
+    var ls_beyond = List[AaaClusterLight]()
+    ls_beyond.append(AaaClusterLight.point(Vec3(0.0, 15.0, 0.0), Vec3(18.0, 12.0, 6.0), Float32(10.0)))
+    var col_beyond = ScalableRenderer._apply_cluster_lights_tier0(base_gray, cen, nrm, ls_beyond, Float32(1.0))
+    _assert(col_at_rad == base_gray and col_beyond == base_gray, "Tier 0 point light gives zero contribution at/beyond d >= radius")
+
+    # 2. Perpendicular face (ndotl == 0) gets zero contribution (no 0.15 floor)
+    var ls_perp = List[AaaClusterLight]()
+    ls_perp.append(AaaClusterLight.point(Vec3(3.0, 0.0, 0.0), Vec3(20.0, 20.0, 20.0), Float32(10.0)))
+    var col_perp = ScalableRenderer._apply_cluster_lights_tier0(base_gray, cen, nrm, ls_perp, Float32(1.0))
+    _assert(col_perp == base_gray, "Tier 0 cluster light has zero contribution when ndotl == 0 (no 0.15 floor)")
+
+    # 3. Spot cone attenuation inside vs penumbra vs outside cone (quadratic spot_w^2)
+    var ls_spot = List[AaaClusterLight]()
+    ls_spot.append(
+        AaaClusterLight.spot(
+            pos=Vec3(0.0, 4.0, 0.0),
+            direction=Vec3(0.0, -1.0, 0.0),
+            radiance=Vec3(20.0, 20.0, 20.0),
+            radius=Float32(12.0),
+            inner_deg=Float32(15.0),
+            outer_deg=Float32(30.0),
+        )
+    )
+    # Keep constant distance d=4.0m from light while varying cone angle (0 deg, ~22.5 deg, 45 deg)
+    var deg2rad = Float32(3.14159265 / 180.0)
+    var ang_mid = Float32(22.5) * deg2rad
+    var ang_out = Float32(45.0) * deg2rad
+    var pt_in = Vec3(0.0, 0.0, 0.0)
+    var pt_mid = Vec3(Float32(4.0) * sin(ang_mid), Float32(4.0) * (Float32(1.0) - cos(ang_mid)), 0.0)
+    var pt_out = Vec3(Float32(4.0) * sin(ang_out), Float32(4.0) * (Float32(1.0) - cos(ang_out)), 0.0)
+    var c_spot_in = ScalableRenderer._apply_cluster_lights_tier0(base_gray, pt_in, nrm, ls_spot, Float32(1.0))
+    var c_spot_mid = ScalableRenderer._apply_cluster_lights_tier0(base_gray, pt_mid, nrm, ls_spot, Float32(1.0))
+    var c_spot_out = ScalableRenderer._apply_cluster_lights_tier0(base_gray, pt_out, nrm, ls_spot, Float32(1.0))
+    _assert(
+        _r_ch(c_spot_in) > _r_ch(c_spot_mid) and _r_ch(c_spot_mid) > _r_ch(c_spot_out) and c_spot_out == base_gray,
+        "Tier 0 spot light attenuates smoothly from inner cone to penumbra and is zero outside outer cone",
+    )
+
+    # 4. Saturated materials preserve hue (no channel-clipping hue collapse) under moderate & bright/overlapping lights
+    var emerald = pack_argb(74, 210, 149, 255)
+    var amber = pack_argb(255, 159, 56, 255)
+    var ls_spark = List[AaaClusterLight]()
+    ls_spark.append(AaaClusterLight.point(Vec3(3.2, 4.8, 3.0), Vec3(12.0, 9.5, 6.5), Float32(24.0)))
+    var em_lit = ScalableRenderer._apply_cluster_lights_tier0(emerald, Vec3(0.0, 1.5, 0.0), Vec3(0.5, 0.7, 0.5), ls_spark, Float32(1.0))
+    var am_lit = ScalableRenderer._apply_cluster_lights_tier0(amber, Vec3(0.0, 1.5, 0.0), Vec3(-0.5, 0.7, 0.5), ls_spark, Float32(1.0))
+    _assert(
+        _g_ch(em_lit) > _b_ch(em_lit) and _b_ch(em_lit) > _r_ch(em_lit) and (_g_ch(em_lit) - _r_ch(em_lit)) >= 100,
+        "Tier 0 emerald hue preserved under point light without whiteout",
+    )
+    _assert(
+        _r_ch(am_lit) > _g_ch(am_lit) and _g_ch(am_lit) > _b_ch(am_lit) and (_r_ch(am_lit) - _g_ch(am_lit)) >= 70 and (_g_ch(am_lit) - _b_ch(am_lit)) >= 80,
+        "Tier 0 amber hue preserved under point light without yellow collapse",
+    )
+
+    var ls_bright = List[AaaClusterLight]()
+    ls_bright.append(AaaClusterLight.point(Vec3(0.0, 4.0, 0.0), Vec3(25.0, 25.0, 25.0), Float32(12.0)))
+    var am_bright = ScalableRenderer._apply_cluster_lights_tier0(amber, cen, nrm, ls_bright, Float32(1.0))
+    _assert(
+        _r_ch(am_bright) > _g_ch(am_bright) and _g_ch(am_bright) > _b_ch(am_bright) and (_r_ch(am_bright) - _b_ch(am_bright)) >= 100,
+        "Tier 0 saturated amber resists channel-clipping hue collapse under bright light",
+    )
+
+    # 4b. Regression tests for Inf/huge normals, corrupted spot lights, radius <= 0, >16 light culling, & 16x bright overlap
+    var pos_inf = bitcast[DType.float32](UInt32(0x7F800000))
+    var neg_inf = bitcast[DType.float32](UInt32(0xFF800000))
+    var quiet_nan = bitcast[DType.float32](UInt32(0x7FC00000))
+
+    var ls_nrm_test = List[AaaClusterLight]()
+    ls_nrm_test.append(AaaClusterLight.point(Vec3(0.0, 3.0, 0.0), Vec3(18.0, 18.0, 18.0), Float32(10.0)))
+    var col_inf_nrm = ScalableRenderer._apply_cluster_lights_tier0(base_gray, cen, Vec3(pos_inf, 0.0, 0.0), ls_nrm_test, Float32(1.0))
+    _assert(_r_ch(col_inf_nrm) > _r_ch(base_gray), "Tier 0 +Inf normal falls back cleanly without black NaN collapse")
+
+    var ls_huge_nrm = List[AaaClusterLight]()
+    ls_huge_nrm.append(AaaClusterLight.point(Vec3(3.0, 0.0, 0.0), Vec3(18.0, 18.0, 18.0), Float32(10.0)))
+    var col_huge_nrm = ScalableRenderer._apply_cluster_lights_tier0(base_gray, cen, Vec3(Float32(1e20), 0.0, 0.0), ls_huge_nrm, Float32(1.0))
+    _assert(_r_ch(col_huge_nrm) > _r_ch(base_gray), "Tier 0 huge finite normal (1e20) scales before normalize without Inf/NaN collapse")
+
+    var bad_spot_axis = AaaClusterLight.spot(Vec3(0.0, 3.0, 0.0), Vec3(0.0, -1.0, 0.0), Vec3(40.0, 40.0, 40.0), Float32(10.0))
+    bad_spot_axis.axis_u = Vec3(0.0, neg_inf, 0.0)
+    var ls_bad_spot_axis = List[AaaClusterLight]()
+    ls_bad_spot_axis.append(bad_spot_axis^)
+    _assert(
+        ScalableRenderer._apply_cluster_lights_tier0(base_gray, cen, nrm, ls_bad_spot_axis, Float32(1.0)) == base_gray,
+        "Tier 0 spot light with -Inf axis_u is skipped without 360-deg blowout",
+    )
+
+    var bad_spot_p0 = AaaClusterLight.spot(Vec3(0.0, 3.0, 0.0), Vec3(0.0, -1.0, 0.0), Vec3(40.0, 40.0, 40.0), Float32(10.0))
+    bad_spot_p0.param0 = quiet_nan
+    var ls_bad_spot_p0 = List[AaaClusterLight]()
+    ls_bad_spot_p0.append(bad_spot_p0^)
+    _assert(
+        ScalableRenderer._apply_cluster_lights_tier0(base_gray, cen, nrm, ls_bad_spot_p0, Float32(1.0)) == base_gray,
+        "Tier 0 spot light with NaN param0 is skipped without 360-deg blowout",
+    )
+
+    var bad_spot_rad = AaaClusterLight.spot(Vec3(0.0, 3.0, 0.0), Vec3(0.0, -1.0, 0.0), Vec3(40.0, 40.0, 40.0), Float32(10.0))
+    bad_spot_rad.radius = pos_inf
+    var ls_bad_spot_rad = List[AaaClusterLight]()
+    ls_bad_spot_rad.append(bad_spot_rad^)
+    _assert(
+        ScalableRenderer._apply_cluster_lights_tier0(base_gray, cen, nrm, ls_bad_spot_rad, Float32(1.0)) == base_gray,
+        "Tier 0 spot light with +Inf radius is skipped cleanly",
+    )
+
+    var l_rad0 = AaaClusterLight.point(Vec3(0.0, 0.05, 0.0), Vec3(50.0, 50.0, 50.0), Float32(1.0))
+    l_rad0.radius = Float32(0.0)
+    var ls_rad0 = List[AaaClusterLight]()
+    ls_rad0.append(l_rad0^)
+    _assert(
+        ScalableRenderer._apply_cluster_lights_tier0(base_gray, cen, nrm, ls_rad0, Float32(1.0)) == base_gray,
+        "Tier 0 point light with radius=0.0 produces zero illumination at dist=0.05",
+    )
+
+    var l_rad_neg = AaaClusterLight.point(Vec3(0.0, 0.05, 0.0), Vec3(50.0, 50.0, 50.0), Float32(1.0))
+    l_rad_neg.radius = Float32(-5.0)
+    var ls_rad_neg = List[AaaClusterLight]()
+    ls_rad_neg.append(l_rad_neg^)
+    _assert(
+        ScalableRenderer._apply_cluster_lights_tier0(base_gray, cen, nrm, ls_rad_neg, Float32(1.0)) == base_gray,
+        "Tier 0 point light with radius=-5.0 produces zero illumination at dist=0.05",
+    )
+
+    var ls_17 = List[AaaClusterLight]()
+    for _ in range(16):
+        ls_17.append(AaaClusterLight.point(Vec3(0.0, 50.0, 0.0), Vec3(40.0, 40.0, 40.0), Float32(5.0)))
+    ls_17.append(AaaClusterLight.point(Vec3(0.0, 1.5, 0.0), Vec3(30.0, 20.0, 10.0), Float32(10.0)))
+    var col_17 = ScalableRenderer._apply_cluster_lights_tier0(base_gray, cen, nrm, ls_17, Float32(1.0))
+    _assert(_r_ch(col_17) > _r_ch(base_gray), "Tier 0 culls out-of-range lights before enforcing 16 active light cap (light #17 illuminates)")
+
+    var ls_16_white = List[AaaClusterLight]()
+    for _ in range(16):
+        ls_16_white.append(AaaClusterLight.point(Vec3(0.0, 2.0, 0.0), Vec3(40.0, 40.0, 40.0), Float32(10.0)))
+    var am_16_white = ScalableRenderer._apply_cluster_lights_tier0(amber, cen, nrm, ls_16_white, Float32(1.0))
+    _assert(
+        _r_ch(am_16_white) > _g_ch(am_16_white) and _g_ch(am_16_white) > _b_ch(am_16_white) and _b_ch(am_16_white) < 128,
+        "Tier 0 16 bright white lights on amber preserve amber chromaticity without whiteout",
+    )
+
+    var ls_16_orange = List[AaaClusterLight]()
+    for _ in range(16):
+        ls_16_orange.append(AaaClusterLight.point(Vec3(0.0, 2.0, 0.0), Vec3(50.0, 10.0, 0.0), Float32(10.0)))
+    var wh_16_orange = ScalableRenderer._apply_cluster_lights_tier0(base_white, cen, nrm, ls_16_orange, Float32(1.0))
+    _assert(
+        _r_ch(wh_16_orange) > _g_ch(wh_16_orange) and _g_ch(wh_16_orange) < 200,
+        "Tier 0 16 5:1 Red:Green bright lights on white preserve orange-red hue without yellow clipping",
+    )
+
+    # 5. End-to-end Tier 0 ScalableRenderer rasterization confirms 0 lights == dead/far light (no global darkening) & in-range brightens
+    var tier0_l = ScalableRenderer(RENDER_TIER_0_HEADLESS_SIMD, width=64, height=64)
+    var mat_l = tier0_l.register_material(MaterialAsset(base_color=Vec3(0.4, 0.4, 0.4)))
+    var mb_q = MeshBuilder()
+    mb_q.add_beveled_box(Vec3(0.0, 0.0, 0.0), Vec3(1.5, 1.5, 0.4))
+    var mesh_q = tier0_l.register_mesh(mb_q^.finish(), mat_l)
+    var rw_l = RenderWorld()
+    rw_l.camera = RenderCameraPacket(eye=Vec3(0.0, 0.0, 3.5), target=Vec3(0.0, 0.0, 0.0))
+    var inst_l = RenderInstancePacket(entity_id=UInt64(1), mesh_id=mesh_q, material_id=mat_l, world_mat=Mat4(), prev_world_mat=Mat4())
+    rw_l.instances.append(inst_l^)
+    var empty_ui = UiDrawList()
+    _assert(tier0_l.render_world(rw_l, empty_ui, capture_readback=True), "Tier 0 0-light render_world succeeded")
+    var px_zero = tier0_l.readback_pixels()[32 * 64 + 32]
+    rw_l.cluster_lights.append(AaaClusterLight.point(Vec3(0.0, 0.0, 3.0), Vec3(18.0, 12.0, 6.0), Float32(6.0)))
+    _assert(tier0_l.render_world(rw_l, empty_ui, capture_readback=True), "Tier 0 lit render_world succeeded")
+    var px_in = tier0_l.readback_pixels()[32 * 64 + 32]
+    rw_l.cluster_lights.clear()
+    rw_l.cluster_lights.append(AaaClusterLight.point(Vec3(0.0, 0.0, 12.0), Vec3(18.0, 12.0, 6.0), Float32(6.0)))
+    _assert(tier0_l.render_world(rw_l, empty_ui, capture_readback=True), "Tier 0 out-of-range render_world succeeded")
+    var px_out = tier0_l.readback_pixels()[32 * 64 + 32]
+    rw_l.cluster_lights.clear()
+    rw_l.cluster_lights.append(AaaClusterLight.point(Vec3(0.0, 0.0, 3.0), Vec3(0.0, 0.0, 0.0), Float32(6.0)))
+    _assert(tier0_l.render_world(rw_l, empty_ui, capture_readback=True), "Tier 0 zero-intensity render_world succeeded")
+    var px_dead = tier0_l.readback_pixels()[32 * 64 + 32]
+    _assert(_r_ch(px_in) > _r_ch(px_out), "Tier 0 ScalableRenderer pixel brighter with in-range point light than out-of-range")
+    _assert(px_out == px_zero, "Tier 0 ScalableRenderer far-away light matches 0-light scene identically")
+    _assert(px_dead == px_zero, "Tier 0 ScalableRenderer zero-intensity light matches 0-light scene identically")
+    tier0_l.shutdown()
+    print("[PASS] Suite 3b: Tier 0 Cluster Lights Karis Attenuation, Spot Cone & Linear-Space Hue Preservation")
 
 
 # ============================================================================
@@ -2612,11 +2854,16 @@ def test_f15_f16_f19_staging_aliasing_growth_and_direct_present(mut ren: FlintAa
         grow_e.mesh_id >= 0 and ren.vk.error == "",
         "M3c slot1: add_mesh while frame_fences[1] != 0 failed (" + ren.vk.error + ")",
     )
+    # `add_mesh` uploads and builds the BLAS through the async upload queue with its own staging + scratch
+    # (retired by timeline value), so it neither waits for the in-flight slot nor touches the shared scratch.
+    _assert(grow_e.lod_count > 0, "M3c slot1: add_mesh(24k tris) produced no LODs (allocation failure)")
+    _assert(ren.frame_fences[1] != 0, "M3c slot1: add_mesh(24k tris) must not stall on the in-flight slot")
     if ren.vk.has_ray_query:
         _assert(
             ren.gpu_robust.uploads.submitted == uploads_before + 1 and ren.buf_as_scratch.size == scratch_before
             and ren.mesh_blas[grow_e.mesh_id].handle != 0,
-            "M3c slot1: mesh upload submits an independent BLAS build and preserves frame scratch",
+            "M3c slot1: mesh upload must submit an independent BLAS build and preserve frame scratch (shared "
+            + String(scratch_before) + " -> " + String(ren.buf_as_scratch.size) + ")",
         )
 
     # 3) upload_ibl_environment while frame_fences[1] != 0
@@ -2785,6 +3032,143 @@ def test_v2_spirv_shaders_and_cpu_models():
     _assert(((words[23] >> 24) & AAA_MAT_DET_NONE) == UInt32(12), "AaaMaterial packs detail_normal_tex")
     _assert((words[23] & UInt32(0x80000000)) != 0, "AaaMaterial packs road_wetness_mode")
     _assert(bitcast[DType.float32](words[11]) < Float32(-43.9), "AaaMaterial packs detail_uv_scale")
+
+    # 2b. AaaMaterial & MaterialAsset slot boundary guards (62/63/64 and 254/255/256)
+    var m62 = AaaMaterial()
+    m62.detail_normal_tex = 62
+    m62.albedo_tex = 254
+    m62.normal_tex = 254
+    m62.orm_tex = 254
+    var w62 = List[UInt32]()
+    m62.append_words(w62)
+    _assert(((w62[23] >> 24) & UInt32(0x3F)) == UInt32(62), "AaaMaterial preserves detail_normal_tex == 62")
+    _assert((w62[23] & UInt32(0xFF)) == UInt32(254), "AaaMaterial preserves albedo_tex == 254")
+
+    var m63 = AaaMaterial()
+    m63.detail_normal_tex = 63
+    m63.albedo_tex = 255
+    m63.normal_tex = 256
+    m63.orm_tex = 300
+    var w63 = List[UInt32]()
+    m63.append_words(w63)
+    _assert(((w63[23] >> 24) & UInt32(0x3F)) == AAA_MAT_DET_NONE, "AaaMaterial detail_normal_tex == 63 -> NONE")
+    _assert((w63[23] & UInt32(0xFF)) == UInt32(0xFF), "AaaMaterial albedo_tex == 255 -> NONE")
+    _assert(((w63[23] >> 8) & UInt32(0xFF)) == UInt32(0xFF), "AaaMaterial normal_tex == 256 -> NONE (no wrap)")
+    _assert(((w63[23] >> 16) & UInt32(0xFF)) == UInt32(0xFF), "AaaMaterial orm_tex == 300 -> NONE (no wrap)")
+
+    var m64 = AaaMaterial()
+    m64.detail_normal_tex = 64
+    var w64 = List[UInt32]()
+    m64.append_words(w64)
+    _assert(((w64[23] >> 24) & UInt32(0x3F)) == AAA_MAT_DET_NONE, "AaaMaterial detail_normal_tex == 64 -> legacy word23 NONE")
+
+    # 2b-ii. Full 16-bit bindless texture IDs (`0..4095`, `0xFFFF` unbound) in words [24..25]
+    var m_wide = AaaMaterial()
+    m_wide.albedo_tex = 305
+    m_wide.normal_tex = 1024
+    m_wide.orm_tex = 2048
+    m_wide.detail_normal_tex = 4095
+    var w_wide = List[UInt32]()
+    m_wide.append_words(w_wide)
+    var dec_wide = decode_material_tex_ids_cpu(w_wide)
+    _assert(
+        dec_wide[0] == 305 and dec_wide[1] == 1024 and dec_wide[2] == 2048 and dec_wide[3] == 4095,
+        "16-bit bindless decode preserves (305, 1024, 2048, 4095)",
+    )
+    var m_oob = AaaMaterial()
+    m_oob.albedo_tex = AAA_MAT_MAX_TEX_ID
+    m_oob.normal_tex = -1
+    m_oob.orm_tex = 50000
+    m_oob.detail_normal_tex = AAA_MAT_MAX_TEX_ID
+    var w_oob = List[UInt32]()
+    m_oob.append_words(w_oob)
+    _assert(
+        (w_oob[24] & UInt32(0xFFFF)) == AAA_MAT_TEX_NONE_U16
+        and ((w_oob[24] >> 16) & UInt32(0xFFFF)) == AAA_MAT_TEX_NONE_U16
+        and (w_oob[25] & UInt32(0xFFFF)) == AAA_MAT_TEX_NONE_U16
+        and ((w_oob[25] >> 16) & UInt32(0xFFFF)) == AAA_MAT_TEX_NONE_U16,
+        "Out-of-range (>=4096) or negative texture IDs pack 0xFFFF sentinel",
+    )
+    var dec_oob = decode_material_tex_ids_cpu(w_oob)
+    _assert(
+        dec_oob[0] == -1 and dec_oob[1] == -1 and dec_oob[2] == -1 and dec_oob[3] == -1,
+        "decode_material_tex_ids_cpu maps 0xFFFF to -1",
+    )
+
+    var ma_slot = MaterialAsset()
+    ma_slot.set_detail_normal_slot(62)
+    _assert(ma_slot.detail_normal_slot == UInt16(62), "set_detail_normal_slot(62) accepts 62")
+    ma_slot.set_detail_normal_slot(63)
+    _assert(ma_slot.detail_normal_slot == BINDLESS_SLOT_NONE, "set_detail_normal_slot(63) -> NONE")
+    ma_slot.set_detail_normal_slot(64)
+    _assert(ma_slot.detail_normal_slot == BINDLESS_SLOT_NONE, "set_detail_normal_slot(64) -> NONE")
+    ma_slot.detail_normal_slot = UInt16(64)
+    ma_slot.albedo_slot = UInt16(256)
+    var ma_aaa = ma_slot.to_aaa_material()
+    _assert(ma_aaa.detail_normal_tex == -1 and ma_aaa.albedo_tex == -1, "to_aaa_material normalizes out-of-range slots to -1")
+    var ma_pk = ma_slot.pack_words()
+    _assert((ma_pk[23] & UInt32(0xFF)) == UInt32(0xFF), "MaterialAsset albedo_slot=256 packs 0xFF")
+    _assert(((ma_pk[23] >> 24) & UInt32(0x3F)) == AAA_MAT_DET_NONE, "MaterialAsset detail_normal_slot=64 packs AAA_MAT_DET_NONE")
+    var ma_unp = MaterialAsset.unpack_words(ma_pk)
+    _assert(ma_unp.detail_normal_slot == BINDLESS_SLOT_NONE and ma_unp.albedo_slot == BINDLESS_SLOT_NONE, "unpack_words returns NONE for out-of-range slots")
+
+    # 2c. AaaGlassParams & AaaCelParams NaN sanitization
+    var nan_f = bitcast[DType.float32](UInt32(0x7FC00000))
+    var g_nan = AaaGlassParams(
+        0,
+        ior=nan_f,
+        tint=Vec3(nan_f, Float32(0.5), nan_f),
+        opacity=nan_f,
+        density=nan_f,
+        roughness=nan_f,
+    )
+    _assert(
+        abs(g_nan.ior - Float32(1.5)) < Float32(1e-5)
+        and abs(g_nan.tint.x - Float32(1.0)) < Float32(1e-5)
+        and abs(g_nan.tint.y - Float32(0.5)) < Float32(1e-5)
+        and abs(g_nan.opacity) < Float32(1e-5)
+        and abs(g_nan.density - Float32(1.0)) < Float32(1e-5)
+        and abs(g_nan.roughness - Float32(0.04)) < Float32(1e-5),
+        "AaaGlassParams sanitizes NaN to defaults",
+    )
+    var c_nan = AaaCelParams(
+        0,
+        shadow_threshold=nan_f,
+        outline_width_px=nan_f,
+        ambient_floor=nan_f,
+        custom_light_dir=Vec3(nan_f, nan_f, nan_f),
+        custom_light_intensity=nan_f,
+    )
+    _assert(
+        abs(c_nan.shadow_threshold - Float32(0.50)) < Float32(1e-5)
+        and abs(c_nan.outline_width_px - Float32(2.0)) < Float32(1e-5)
+        and abs(c_nan.ambient_floor - Float32(0.28)) < Float32(1e-5)
+        and isfinite(c_nan.custom_light_dir.x)
+        and abs(c_nan.custom_light_intensity - Float32(1.0)) < Float32(1e-5),
+        "AaaCelParams sanitizes NaN to defaults",
+    )
+
+    # 2d. IBL bake_hdr_image_ibl_cubemap_and_sh9 1.7e38 SH9 finiteness & ggx_samples=0 / dim<=0 clamping
+    var huge_hdr = HdrImage()
+    huge_hdr.valid = True
+    huge_hdr.width = 8
+    huge_hdr.height = 4
+    huge_hdr.pixels = List[Vec3](length=32, fill=Vec3(Float32(1.7e38), Float32(1.7e38), Float32(1.7e38)))
+    var huge_ibl = bake_hdr_image_ibl_cubemap_and_sh9(huge_hdr, base_dim=0, mip_levels=0, ggx_samples=0)
+    _assert(huge_ibl.base_dim >= 4 and huge_ibl.mip_levels >= 1 and len(huge_ibl.mip_face_bytes) == huge_ibl.mip_levels * 6, "IBL clamps base_dim<=0 and mip_levels<=0")
+    for k in range(9):
+        _assert(
+            isfinite(huge_ibl.sh9[k].x) and isfinite(huge_ibl.sh9[k].y) and isfinite(huge_ibl.sh9[k].z),
+            "IBL SH9 remains finite on 1.7e38 HDR input",
+        )
+    var bright_hdr = HdrImage()
+    bright_hdr.valid = True
+    bright_hdr.width = 8
+    bright_hdr.height = 4
+    bright_hdr.pixels = List[Vec3](length=32, fill=Vec3(Float32(4.0), Float32(2.0), Float32(1.0)))
+    var ggx0_ibl = bake_hdr_image_ibl_cubemap_and_sh9(bright_hdr, base_dim=8, mip_levels=2, ggx_samples=0)
+    var dec_m1 = decode_bc6h_hdr(ggx0_ibl.mip_face_bytes[6], 4, 4)
+    _assert(len(dec_m1) == 16 and dec_m1[0].x > Float32(1.0), "IBL ggx_samples=0 clamps to 1 and bakes non-black mip 1")
 
     # Kaplanyan Specular AA
     var kap = eval_kaplanyan_specular_aa_cpu(
@@ -3637,8 +4021,98 @@ def test_v2_gpu_aaa_pipeline_features():
     var vv_static_sk = hdr_f32_sk[center_base + 5]
     _assert(abs(z_sk - Float32(5.5)) < Float32(0.15), "11e GPU skinning z_lin == 5.5 without bone-0 leak")
     _assert(abs(vu_static_sk) < Float32(1e-5) and abs(vv_static_sk) < Float32(1e-5), "11e static Halton jitter has zero velocity")
+
+    # Wave 2A GPU check (reusing active `ren` to stay well under the <5s runtime ceiling):
+    # Direct per-mip Hi-Z storage-image views + 16-bit bindless texture shading at slot > 300!
+    _assert(len(ren.hiz_mip_views) == ren.hiz_mip_levels and ren.hiz_mip_levels >= 7, "Direct per-mip Hi-Z storage-image views allocated")
+    while len(ren.bindless_images) <= 304:
+        var s_pad = ren.allocate_bindless_texture_slot(4, 4, 1, FORMAT_R8G8B8A8_UNORM)
+        _assert(s_pad >= 0, "allocate_bindless_texture_slot succeeded")
+    var green_rgba = List[UInt8](length=4 * 4 * 4, fill=0)
+    for p in range(16):
+        green_rgba[p * 4 + 0] = UInt8(20)
+        green_rgba[p * 4 + 1] = UInt8(245)
+        green_rgba[p * 4 + 2] = UInt8(20)
+        green_rgba[p * 4 + 3] = UInt8(255)
+    var green_slot = ren.upload_rgba8_texture(green_rgba, 4, 4, srgb=True)
+    _assert(green_slot > 300, "Uploaded bindless texture at slot > 300, got " + String(green_slot))
+    var mat_hi_gpu = AaaMaterial(base_color=Vec3(1.0, 1.0, 1.0), roughness=0.9, metallic=0.0)
+    mat_hi_gpu.albedo_tex = green_slot
+    var mat_hi_id = ren.add_material(mat_hi_gpu)
+    var quad_hi = _make_uv_quad(
+        Vec3(-3.0, -3.0, 2.0), Vec3(3.0, -3.0, 2.0), Vec3(3.0, 3.0, 2.0), Vec3(-3.0, 3.0, 2.0), Vec3(0.0, 0.0, -1.0)
+    )
+    var q_hi_entry = ren.add_mesh(quad_hi, mat_hi_id, build_lods=False)
+    ren.tsr_history_weight = Float32(0.0)
+    ren.bloom_intensity = Float32(0.0)
+    ren.enable_auto_exposure = False
+    ren.sun_dir = Vec3(0.0, 0.0, -1.0)
+    ren.sun_radiance = Vec3(3.0, 3.0, 3.0)
+    ren.ibl_intensity = Float32(0.5)
+    ren.exposure = Float32(1.0)
+    ren.begin_frame(Vec3(0.0, 0.0, -2.0), Vec3(0.0, 0.0, 2.0), fov_y_deg=60.0)
+    ren.draw_instance(q_hi_entry.mesh_id, ident)
+    _assert(ren.render_frame(capture_readback=True), "Wave 2A GPU 16-bit bindless frame rendered")
+    var px_hi = ren.readback_pixels()
+    var c_hi = px_hi[(h // 2) * w + (w // 2)]
+    var cr_hi = Int((c_hi >> 16) & 0xFF)
+    var cg_hi = Int((c_hi >> 8) & 0xFF)
+    var cb_hi = Int(c_hi & 0xFF)
+    _assert(
+        cg_hi > 120 and cg_hi > cr_hi + 50 and cg_hi > cb_hi + 50,
+        "Bindless slot " + String(green_slot) + " (>300) shaded green, got RGB=(" + String(cr_hi) + "," + String(cg_hi) + "," + String(cb_hi) + ")",
+    )
     ren.shutdown()
-    print("[PASS] Suite 14: AAA v2 GPU Pipeline (White-Furnace 12-Lobe, Clearcoat RT, ReBLUR, Splat, Parallax, Wetness, Froxel/Water, TSR v3, Cutout VSM, Nubis, Articulated MV & Wind)")
+    print("[PASS] Suite 14: AAA v2 GPU Pipeline (White-Furnace 12-Lobe, Clearcoat RT, ReBLUR, Splat, Parallax, Wetness, Froxel/Water, TSR v3, Cutout VSM, Nubis, Articulated MV, Wind & 16-Bit Bindless Slot >300)")
+
+
+def test_wave2a_render_scaling_and_modularization():
+    """Wave 2A verification: lifted GI surface-cache caps, configurable PSO cache path, 16-bit VSM SPIR-V,
+    tier rename + backward-compat alias, material adapter & showcase extraction."""
+    # 1. Accurate Tier 1 rename + backward-compatible alias
+    var t1_new = RENDER_TIER_1_VISBUFFER_VSM_RASTER
+    var t1_old = RENDER_TIER_1_FORWARD_CLUSTERED
+    _assert(t1_new == UInt32(1) and t1_old == t1_new, "RENDER_TIER_1_VISBUFFER_VSM_RASTER rename + compat alias")
+    var sr_t1 = ScalableRenderer(t1_new, width=64, height=64)
+    _assert(sr_t1.tier_name() == "Tier1-VisBuffer-VSM-Raster", "Tier 1 name accurately reflects VisBuffer + VSM Raster")
+
+    # 2. Lifted GI surface-cache limits & configurable PSO cache path
+    var sc_max_inst = AAA_SURFCACHE_MAX_INSTANCES
+    var sc_max_tris = AAA_SURFCACHE_MAX_MESH_TRIS
+    _assert(sc_max_inst >= 4096, "GI surface-cache instance cap lifted >= 4,096")
+    _assert(sc_max_tris >= 65536, "GI surface-cache per-mesh tri cap lifted >= 65,536")
+    var pso_path = resolve_pso_cache_path()
+    _assert(pso_path.byte_length() > 0, "resolve_pso_cache_path returns non-empty path")
+
+    # 3. 16-bit VSM alpha-mask SPIR-V shaders & showcase extraction re-export parity
+    var vsm_am_v = vsm_alphamask_vertex_shader_16bit()
+    var vsm_am_f = vsm_alphamask_fragment_shader_16bit()
+    _assert(validate_spirv_module(vsm_am_v).valid, "vsm_alphamask_vertex_shader_16bit valid SPIR-V")
+    _assert(validate_spirv_module(vsm_am_f).valid, "vsm_alphamask_fragment_shader_16bit valid SPIR-V")
+    _assert(len(aaa_deferred_shade_shader(True)) > 100, "deferred shade SPIR-V with extracted showcase helpers valid")
+
+    # 4. material_asset_to_aaa_16bit preserves texture IDs > 300
+    var ma_hi = MaterialAsset(base_color=Vec3(1.0, 1.0, 1.0))
+    ma_hi.albedo_slot = UInt16(350)
+    ma_hi.normal_slot = UInt16(700)
+    ma_hi.orm_slot = UInt16(1200)
+    ma_hi.detail_normal_slot = UInt16(3500)
+    var aaa_hi = material_asset_to_aaa_16bit(ma_hi)
+    _assert(
+        aaa_hi.albedo_tex == 350 and aaa_hi.normal_tex == 700 and aaa_hi.orm_tex == 1200 and aaa_hi.detail_normal_tex == 3500,
+        "material_asset_to_aaa_16bit preserves full 16-bit texture slots",
+    )
+
+    # Reference compat re-exports so --Werror confirms both modules expose identical symbols
+    var _c1 = emit_parallax_windowbox_spv
+    var _c2 = compat_parallax_spv
+    var _c3 = emit_forzatech_road_wetness_spv
+    var _c4 = compat_road_wetness_spv
+    _ = _c1
+    _ = _c2
+    _ = _c3
+    _ = _c4
+    print("[PASS] Suite 15: Wave 2A Modularization (16-Bit VSM SPIR-V, Lifted GI Caps, PSO Cache Path, Tier Rename & Showcase Extraction)")
 
 
 def main():
@@ -3647,6 +4121,7 @@ def main():
     test_spirv_spec_constants_and_shaders()
     test_material_graph_decals_terrain_and_vat()
     test_swapchain_render_world_and_tier0()
+    test_tier0_cluster_lights_physics()
     test_gpu_ui_and_aaa_metropolis()
     test_gpu_ui_polygons()
     test_multi_cascade_vsm_gpu_shading()
@@ -3654,6 +4129,7 @@ def main():
     test_f22_raii_ownership_and_wsi_hooks()
     test_v2_spirv_shaders_and_cpu_models()
     test_v2_gpu_aaa_pipeline_features()
+    test_wave2a_render_scaling_and_modularization()
     var dt = get_time() - t0
     print("=== ALL FLINT V5 TRACK 2 RENDER TESTS PASSED in " + String(dt) + "s ===")
     _assert(dt < 5.0, "Test suite exceeded runtime safety ceiling: " + String(dt) + "s")

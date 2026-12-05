@@ -19,6 +19,7 @@ second ray against glass only scales the light by `b_globals[AAA_GLOBALS_GLASS_S
 from std.math import cos, sin, sqrt
 from flint.render.spirv import AaaSpirvModule, MODEL_GL_COMPUTE
 from flint.render.aaa_visbuffer import (
+    emit_camera_ray,
     AAA_INSTANCE_WORDS,
     AAA_PUSH_WORDS,
     AAA_MAX_BINDLESS,
@@ -92,33 +93,15 @@ def emit_pixel_camera_ray(
 ) -> Tuple[UInt32, UInt32, UInt32, UInt32, UInt32, UInt32]:
     """Camera position and the unit ray through the TSR-jittered pixel center, exactly as the deferred
     shade pass builds it. Returns `(cam_x, cam_y, cam_z, dir_x, dir_y, dir_z)`."""
-    var cam_x = s.load_float(b_globals, s.uint(32))
-    var cam_y = s.load_float(b_globals, s.uint(33))
-    var cam_z = s.load_float(b_globals, s.uint(34))
-    var fwd_x = s.load_float(b_globals, s.uint(36))
-    var fwd_y = s.load_float(b_globals, s.uint(37))
-    var fwd_z = s.load_float(b_globals, s.uint(38))
-    var tan_x = s.load_float(b_globals, s.uint(39))
-    var rgt_x = s.load_float(b_globals, s.uint(40))
-    var rgt_y = s.load_float(b_globals, s.uint(41))
-    var rgt_z = s.load_float(b_globals, s.uint(42))
-    var tan_y = s.load_float(b_globals, s.uint(43))
-    var up_x = s.load_float(b_globals, s.uint(44))
-    var up_y = s.load_float(b_globals, s.uint(45))
-    var up_z = s.load_float(b_globals, s.uint(46))
     var jit_x = s.load_float(b_globals, s.uint(101))
     var jit_y = s.load_float(b_globals, s.uint(102))
     var fx0 = s.fsub(s.fadd(s.float_from_uint(px), s.float(0.5)), s.fmul(jit_x, s.fmul(fw, s.float(0.5))))
     var fy0 = s.fadd(s.fadd(s.float_from_uint(py), s.float(0.5)), s.fmul(jit_y, s.fmul(fh, s.float(0.5))))
     var ndc_x = s.fsub(s.fmul(s.fdiv(fx0, fw), s.float(2.0)), s.float(1.0))
     var ndc_y = s.fsub(s.float(1.0), s.fmul(s.fdiv(fy0, fh), s.float(2.0)))
-    var rd = emit_vec3_normalize(
-        s,
-        s.fma(rgt_x, s.fmul(ndc_x, tan_x), s.fma(up_x, s.fmul(ndc_y, tan_y), fwd_x)),
-        s.fma(rgt_y, s.fmul(ndc_x, tan_x), s.fma(up_y, s.fmul(ndc_y, tan_y), fwd_y)),
-        s.fma(rgt_z, s.fmul(ndc_x, tan_x), s.fma(up_z, s.fmul(ndc_y, tan_y), fwd_z)),
-    )
-    return (cam_x, cam_y, cam_z, rd[0], rd[1], rd[2])
+    var camera_ray = emit_camera_ray(s, b_globals, ndc_x, ndc_y)
+    var rd = camera_ray.direction
+    return (camera_ray.origin[0], camera_ray.origin[1], camera_ray.origin[2], rd[0], rd[1], rd[2])
 
 
 def emit_visbuffer_surface(

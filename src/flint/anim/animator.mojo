@@ -161,6 +161,7 @@ struct Animator(Copyable, Movable):
     var root_delta: Vec3
     var root_yaw_delta: Float32
     var extract_root_yaw: Bool
+    var extract_vertical_root_motion: Bool
     var root_travel: Vec3
     var last_root: Vec3
     var last_root_yaw: Float32
@@ -215,6 +216,7 @@ struct Animator(Copyable, Movable):
         self.root_delta = Vec3()
         self.root_yaw_delta = 0
         self.extract_root_yaw = False
+        self.extract_vertical_root_motion = False
         self.root_travel = Vec3()
         self.last_root = Vec3()
         self.last_root_yaw = 0
@@ -769,12 +771,17 @@ struct Animator(Copyable, Movable):
     def root_motion(mut self, model: NativeModel, restarted: Bool):
         if self.root_node < 0 or self.root_node >= self.pose.count():
             return
-        var mode = self.graph.states[self.state].root_motion
+        ref st = self.graph.states[self.state]
+        var mode = st.root_motion
         var root = self.pose.t[self.root_node]
         var root_yaw = _quat_yaw(self.pose.r[self.root_node])
         if mode == ROOT_EXTRACT and not restarted:
             var active_clip = self.clip_of_state()
-            if active_clip >= 0 and active_clip < len(model.animations) and self.graph.states[self.state].clip >= 0:
+            var raw_delta = Vec3()
+            var raw_yaw = Float32(0.0)
+            var handled = False
+
+            if active_clip >= 0 and active_clip < len(model.animations) and st.clip >= 0:
                 var extracted = extract_root_motion(
                     model,
                     active_clip,
@@ -785,25 +792,73 @@ struct Animator(Copyable, Movable):
                     self.root_scratch_a,
                     self.root_scratch_b,
                 )
-                self.root_delta = Vec3(extracted[0].x, Float32(0.0), extracted[0].z)
-                self.root_yaw_delta = extracted[1]
-            elif self.last_looped > 0 and active_clip >= 0 and active_clip < len(model.animations):
-                var extracted_blend = extract_root_motion(
-                    model,
-                    active_clip,
-                    self.prev_clip_time,
-                    self.clip_time,
-                    self.last_looped,
-                    self.root_node,
-                    self.root_scratch_a,
-                    self.root_scratch_b,
-                )
-                self.root_delta = Vec3(extracted_blend[0].x, Float32(0.0), extracted_blend[0].z)
-                self.root_yaw_delta = extracted_blend[1]
-            else:
-                var delta = root - self.last_root
-                self.root_delta = Vec3(delta.x, Float32(0.0), delta.z)
-                self.root_yaw_delta = _wrap_rad(root_yaw - self.last_root_yaw)
+                raw_delta = extracted[0]
+                raw_yaw = extracted[1]
+                handled = True
+            elif st.blend_2d >= 0 and st.blend_2d < len(self.graph.blend_spaces_2d):
+                ref space2d = self.graph.blend_spaces_2d[st.blend_2d]
+                var lead2d = self.leader if self.leader >= 0 else (space2d.samples[0].clip if len(space2d.samples) > 0 else -1)
+                if lead2d >= 0 and lead2d < len(self.tracks):
+                    var sum_d = Vec3()
+                    var sum_yaw = Float32(0.0)
+                    var sum_w = Float32(0.0)
+                    for idx in range(len(space2d.samples)):
+                        var w = self.weights[idx] if idx < len(self.weights) else Float32(0.0)
+                        if w <= Float32(0.0001):
+                            continue
+                        var clip = space2d.samples[idx].clip
+                        if clip < 0 or clip >= len(model.animations):
+                            continue
+                        var t0 = self.sample_time(clip, lead2d, self.prev_phase, space2d.sync)
+                        var t1 = self.sample_time(clip, lead2d, self.phase, space2d.sync)
+                        var ext = extract_root_motion(
+                            model, clip, t0, t1, self.last_looped, self.root_node,
+                            self.root_scratch_a, self.root_scratch_b,
+                        )
+                        sum_d = sum_d + ext[0] * w
+                        sum_yaw += ext[1] * w
+                        sum_w += w
+                    if sum_w > Float32(1.0e-5):
+                        var inv_w = Float32(1.0) / sum_w
+                        raw_delta = sum_d * inv_w
+                        raw_yaw = sum_yaw * inv_w
+                        handled = True
+            elif st.blend >= 0 and st.blend < len(self.graph.blend_spaces):
+                ref space1d = self.graph.blend_spaces[st.blend]
+                var lead1d = self.leader if self.leader >= 0 else (space1d.samples[0].clip if len(space1d.samples) > 0 else -1)
+                if lead1d >= 0 and lead1d < len(self.tracks):
+                    var sum_d = Vec3()
+                    var sum_yaw = Float32(0.0)
+                    var sum_w = Float32(0.0)
+                    for idx in range(len(space1d.samples)):
+                        var w = self.weights[idx] if idx < len(self.weights) else Float32(0.0)
+                        if w <= Float32(0.0001):
+                            continue
+                        var clip = space1d.samples[idx].clip
+                        if clip < 0 or clip >= len(model.animations):
+                            continue
+                        var t0 = self.sample_time(clip, lead1d, self.prev_phase, space1d.sync)
+                        var t1 = self.sample_time(clip, lead1d, self.phase, space1d.sync)
+                        var ext = extract_root_motion(
+                            model, clip, t0, t1, self.last_looped, self.root_node,
+                            self.root_scratch_a, self.root_scratch_b,
+                        )
+                        sum_d = sum_d + ext[0] * w
+                        sum_yaw += ext[1] * w
+                        sum_w += w
+                    if sum_w > Float32(1.0e-5):
+                        var inv_w = Float32(1.0) / sum_w
+                        raw_delta = sum_d * inv_w
+                        raw_yaw = sum_yaw * inv_w
+                        handled = True
+
+            if not handled:
+                raw_delta = root - self.last_root
+                raw_yaw = _wrap_rad(root_yaw - self.last_root_yaw)
+
+            var dy = raw_delta.y if self.extract_vertical_root_motion else Float32(0.0)
+            self.root_delta = Vec3(raw_delta.x, dy, raw_delta.z)
+            self.root_yaw_delta = raw_yaw
             self.root_travel = self.root_travel + self.root_delta
         if restarted:
             self.root_travel = Vec3()
@@ -812,7 +867,9 @@ struct Animator(Copyable, Movable):
         self.last_root_yaw = root_yaw
         if mode == ROOT_STRIP or mode == ROOT_EXTRACT:
             var base = model.nodes[self.root_node].base_translation
-            self.pose.t[self.root_node] = Vec3(base.x, root.y, base.z)
+            self.pose.t[self.root_node] = (
+                base if self.extract_vertical_root_motion else Vec3(base.x, root.y, base.z)
+            )
             if self.extract_root_yaw:
                 var base_yaw = _quat_yaw(model.nodes[self.root_node].base_rotation)
                 var strip_q = Quat(0.0, det_sin((base_yaw - root_yaw) * Float32(0.5)), 0.0, det_cos((base_yaw - root_yaw) * Float32(0.5)))

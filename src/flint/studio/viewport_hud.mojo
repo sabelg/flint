@@ -57,6 +57,8 @@ from flint.ui.theme import (
 
 # Unified Header Bar geometry & Workspace Presets
 comptime STUDIO_HEADER_BAR_H: Float32 = 40.0
+comptime STUDIO_STATUS_BAR_H: Float32 = 22.0
+"""Bottom status bar: scene file + unsaved mark, selection, tool state, last message (click = console)."""
 
 comptime WORKSPACE_EDIT: Int = 0
 comptime WORKSPACE_AGENT_STUDIO: Int = 1
@@ -100,6 +102,7 @@ comptime VHUD_ACT_TOGGLE_GRID: Int = 15
 comptime VHUD_ACT_TOGGLE_PERF: Int = 16
 comptime VHUD_ACT_SNAP_VIEW: Int = 17
 comptime VHUD_ACT_TOGGLE_ORTHO: Int = 18
+comptime VHUD_ACT_PIE_TWEAKS: Int = 19
 
 comptime VHUD_PIE_STOPPED: Int = 0
 comptime VHUD_PIE_PLAYING: Int = 1
@@ -1094,6 +1097,7 @@ struct ViewportHud(Copyable, Movable):
         mouse_down: Bool,
         mouse_pressed: Bool,
         play_workspace: Bool = False,
+        pie_tweaks_open: Bool = False,
     ) -> ViewportHudAction:
         """Emits the floating viewport HUD clusters + PIE viewport border and returns any action."""
         var action = ViewportHudAction()
@@ -1238,8 +1242,17 @@ struct ViewportHud(Copyable, Movable):
         var badge_txt_w = _measure_text_hud(font, badge_txt, Float32(10.0))
         var badge_w = max(Float32(42.0) if compact_tier != 2 else Float32(45.0), badge_txt_w + Float32(21.0))
         var ej_w = Float32(54.0) if pie_mode != VHUD_PIE_STOPPED else Float32(0.0)
+        var tw_w = Float32(50.0) if (pie_mode != VHUD_PIE_STOPPED and vp.w >= Float32(420.0)) else Float32(0.0)
         var t_step = btn_sz + Float32(1.5)
-        var tc_w = Float32(4.5) + Float32(4.0) * t_step + Float32(4.0) + badge_w + (Float32(4.5) + ej_w if ej_w > Float32(0.0) else Float32(0.0)) + Float32(4.5)
+        var tc_w = (
+            Float32(4.5)
+            + Float32(4.0) * t_step
+            + Float32(4.0)
+            + badge_w
+            + (Float32(4.5) + ej_w if ej_w > Float32(0.0) else Float32(0.0))
+            + (Float32(4.0) + tw_w if tw_w > Float32(0.0) else Float32(0.0))
+            + Float32(4.5)
+        )
 
         var tc_ideal_x = vp.center_x() - tc_w * Float32(0.5)
         var tc_x = tc_ideal_x if hide_edit_chrome else max(tl_r.right() + Float32(6.0), tc_ideal_x)
@@ -1326,6 +1339,16 @@ struct ViewportHud(Copyable, Movable):
                 _draw_hud_text_cy(dl, font_slot, font, "Eject", ej_r.x + Float32(18.0), ej_r.center_y(), Float32(10.5), ej_col)
                 if ej_hov and mouse_pressed:
                     action.kind = VHUD_ACT_PIE_EJECT
+                if tw_w > Float32(0.0):
+                    var tw_r = RectF(ej_r.right() + Float32(4.0), transport_y, tw_w, btn_sz)
+                    var tw_hov = tw_r.contains(mouse_x, mouse_y)
+                    var tw_bg = theme.accent_soft if pie_tweaks_open else (theme.l3_hover if tw_hov else theme.l2_card)
+                    var tw_bdr = rgba8_with_alpha(theme.accent_primary, 160) if pie_tweaks_open else (theme.border_strong if tw_hov else theme.border_control)
+                    dl.add_rect_styled(tw_r.x, tw_r.y, tw_r.w, tw_r.h, tw_bg, tw_bdr, theme.radius_xs, Float32(1.0), Float32(1.0), UI_FLAG_BORDER | UI_FLAG_TOP_BEVEL)
+                    var tw_col = theme.accent_primary if pie_tweaks_open else theme.text_primary
+                    _draw_hud_text_cy(dl, font_slot, font, "Tweaks", tw_r.x + Float32(6.0), tw_r.center_y(), Float32(10.5), tw_col)
+                    if tw_hov and mouse_pressed:
+                        action.kind = VHUD_ACT_PIE_TWEAKS
 
         # ---- 3. Top-Right Cluster: Camera / Overlays / Area-Filled 60-Frame GPU Sparkline ----
         var show_spark_graph = (compact_tier != 1) or hide_edit_chrome

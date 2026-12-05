@@ -12,7 +12,7 @@ from std.math import isfinite, sqrt
 from flint.core.detmath import det_acos, det_cos, PI
 from flint.core.ik import dot, ortho_fallback, safe_normalized, shortest_arc_quat
 from flint.core.math import Quat, Vec3
-from flint.ml.rgbmocap import (
+from flint.anim.mocap_types import (
     MocapTake,
     SOMA77_LEFT_ARM,
     SOMA77_LEFT_FOOT,

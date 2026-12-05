@@ -306,7 +306,7 @@ struct Params(Copyable, Movable):
     var has_num: Bool
     var sound: String
     var has_sound: Bool
-    var vals: List[Float64]
+    var vals: Array[Float64, P_COUNT]
     var mask: Int
 
     def __init__(out self):
@@ -316,7 +316,7 @@ struct Params(Copyable, Movable):
         self.has_num = False
         self.sound = String()
         self.has_sound = False
-        self.vals = List[Float64](length=P_COUNT, fill=0.0)
+        self.vals = Array[Float64, P_COUNT](fill=0.0)
         self.mask = 0
 
     def has(self, id: Int) -> Bool:
@@ -1228,6 +1228,45 @@ struct Pattern(Copyable, Movable):
         var out = List[Event]()
         self.query_into(id, begin, end, out)
         return out^
+
+    def query_node_into(self, id: Int, begin: Frac, end: Frac, mut out: List[Event]):
+        """Appends events for node `id` in `[begin, end)` into caller-owned `out`."""
+        self.query_into(id, begin, end, out)
+
+    def prebake_onsets_into(
+        self,
+        roots: List[Int],
+        num_cycles: Int,
+        mut out: List[Event],
+        max_events: Int = 4096,
+    ):
+        """Evaluates and flattens onset events across `[0, num_cycles)` for all track roots,
+        sorted monotonically by `whole_b` so RT playback can scan with zero heap allocations."""
+        out.clear()
+        var cyc_n = max(1, num_cycles)
+        var cap = max(1, max_events)
+        var begin = Frac(0, 1)
+        var end = Frac.of(cyc_n)
+        var scratch = List[Event]()
+        for ti in range(len(roots)):
+            scratch.clear()
+            self.query_into(roots[ti], begin, end, scratch)
+            for i in range(len(scratch)):
+                if len(out) >= cap:
+                    break
+                if scratch[i].has_onset() and scratch[i].whole_b >= begin and scratch[i].whole_b < end:
+                    out.append(scratch[i].copy())
+            if len(out) >= cap:
+                break
+        # Stable insertion sort by `whole_b` (small N, deterministic order across tracks).
+        var n = len(out)
+        for i in range(1, n):
+            var key = out[i].copy()
+            var j = i - 1
+            while j >= 0 and key.whole_b < out[j].whole_b:
+                out[j + 1] = out[j].copy()
+                j -= 1
+            out[j + 1] = key^
 
     def onsets(self, begin: Frac, end: Frac) -> List[Event]:
         """Events that start inside [begin, end) — what a scheduler plays."""

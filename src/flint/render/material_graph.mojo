@@ -28,6 +28,7 @@ from flint.render.aaa_bsdf import (
     AAA_MAT_SSS_BIT,
     AaaMaterial,
 )
+from flint.platform.vulkan import VkSpecConstant
 from flint.render.spirv import AaaSpirvModule, MODEL_GL_COMPUTE
 from flint.render.shader_dsl import (
     BindlessTex2D,
@@ -78,6 +79,8 @@ comptime MAT_DOMAIN_DEFERRED_DECAL: UInt32 = 5
 comptime MAT_DOMAIN_UNLIT_UI: UInt32 = 6
 
 # Explicit Material Bitflags (`MAT_FLAG_*`)
+# glTF UV selectors for base, normal, metal/rough, emissive and occlusion.
+comptime MAT_UV1_SHIFT: UInt32 = 13
 comptime MAT_FLAG_NONE: UInt32 = 0
 comptime MAT_FLAG_ALPHA_MASKED: UInt32 = 1 << 0
 comptime MAT_FLAG_DOUBLE_SIDED: UInt32 = 1 << 1
@@ -91,6 +94,7 @@ comptime MAT_FLAG_VAT_CROWD: UInt32 = 1 << 8
 comptime MAT_FLAG_TERRAIN_SPLAT: UInt32 = 1 << 9
 comptime MAT_FLAG_EMISSIVE_BLOOM: UInt32 = 1 << 10
 comptime MAT_FLAG_RECEIVE_DECALS: UInt32 = 1 << 11
+comptime MAT_FLAG_ALPHA_BLEND: UInt32 = 1 << 12  # sorted forward blended pass (`opacity`), skips the VisBuffer
 
 
 @always_inline
@@ -182,6 +186,7 @@ struct MaterialAsset(Copyable, Movable):
     var vat_nrm_slot: UInt16
     var uv_scale_x: Float32
     var uv_scale_y: Float32
+    var custom_shader_id: Int
 
     def __init__(
         out self,
@@ -225,6 +230,7 @@ struct MaterialAsset(Copyable, Movable):
         self.vat_nrm_slot = BINDLESS_SLOT_NONE
         self.uv_scale_x = Float32(1.0)
         self.uv_scale_y = Float32(1.0)
+        self.custom_shader_id = -1
 
     @always_inline
     def set_albedo_slot(mut self, slot: Int):
@@ -241,6 +247,14 @@ struct MaterialAsset(Copyable, Movable):
     @always_inline
     def set_emissive_slot(mut self, slot: Int):
         self.emissive_slot = UInt16(min(Int(BINDLESS_SLOT_MAX), slot)) if slot >= 0 else BINDLESS_SLOT_NONE
+
+    @always_inline
+    def set_detail_normal_slot(mut self, slot: Int):
+        self.detail_normal_slot = (
+            UInt16(slot)
+            if (slot >= 0 and slot < Int(AAA_MAT_DET_NONE))
+            else BINDLESS_SLOT_NONE
+        )
 
     def append_words(self, mut out: List[UInt32]):
         """Appends exact `24 x UInt32` (`96` bytes = `AAA_MATERIAL_WORDS`) unified GPU SSBO material representation."""
@@ -290,7 +304,13 @@ struct MaterialAsset(Copyable, Movable):
             m.flags |= MAT_FLAG_ROAD_WETNESS
         m.detail_normal_strength = bitcast[DType.float32](words[offset + 12])
         m.iridescence = bitcast[DType.float32](words[offset + 13])
-        m.iridescence_thickness_nm = bitcast[DType.float32](words[offset + 14])
+        var enc_w14 = bitcast[DType.float32](words[offset + 14])
+        if enc_w14 < Float32(0.0):
+            m.custom_shader_id = max(0, Int(-enc_w14 + Float32(0.5)) - 1)
+            m.iridescence_thickness_nm = Float32(380.0)
+        else:
+            m.custom_shader_id = -1
+            m.iridescence_thickness_nm = enc_w14
         m.iridescence_ior = bitcast[DType.float32](words[offset + 15])
         m.sheen_color = Vec3(
             bitcast[DType.float32](words[offset + 16]),
@@ -467,16 +487,33 @@ struct MaterialAsset(Copyable, Movable):
             self.subsurface_color.z if isfinite(self.subsurface_color.z) else Float32(0.2),
         )
         out.subsurface_amount = max(Float32(0.0), min(Float32(1.0), self.subsurface_amount)) if isfinite(self.subsurface_amount) else Float32(0.0)
-        out.albedo_tex = Int(self.albedo_slot) if self.albedo_slot != BINDLESS_SLOT_NONE else -1
-        out.normal_tex = Int(self.normal_slot) if self.normal_slot != BINDLESS_SLOT_NONE else -1
-        out.orm_tex = Int(self.orm_slot) if self.orm_slot != BINDLESS_SLOT_NONE else -1
-        out.detail_normal_tex = Int(self.detail_normal_slot) if self.detail_normal_slot != BINDLESS_SLOT_NONE else -1
+        out.albedo_tex = (
+            Int(self.albedo_slot)
+            if (self.albedo_slot != BINDLESS_SLOT_NONE and Int(self.albedo_slot) < 255)
+            else -1
+        )
+        out.normal_tex = (
+            Int(self.normal_slot)
+            if (self.normal_slot != BINDLESS_SLOT_NONE and Int(self.normal_slot) < 255)
+            else -1
+        )
+        out.orm_tex = (
+            Int(self.orm_slot)
+            if (self.orm_slot != BINDLESS_SLOT_NONE and Int(self.orm_slot) < 255)
+            else -1
+        )
+        out.detail_normal_tex = (
+            Int(self.detail_normal_slot)
+            if (self.detail_normal_slot != BINDLESS_SLOT_NONE and Int(self.detail_normal_slot) < Int(AAA_MAT_DET_NONE))
+            else -1
+        )
         out.interior_parallax_enabled = (self.flags & MAT_FLAG_INTERIOR_PARALLAX) != 0
         out.road_wetness_mode = (self.flags & MAT_FLAG_ROAD_WETNESS) != 0
         out.unlit = (self.domain == MAT_DOMAIN_UNLIT_UI)
         out.two_sided_foliage = (self.domain == MAT_DOMAIN_TWO_SIDED_FOLIAGE) or ((self.flags & MAT_FLAG_DOUBLE_SIDED) != 0)
         var safe_cutoff = self.alpha_cutoff if isfinite(self.alpha_cutoff) else Float32(0.0)
         out.alpha_cutoff = max(Float32(0), min(Float32(1), safe_cutoff))
+        out.custom_shader_id = self.custom_shader_id
         return out^
 
 
@@ -488,6 +525,7 @@ struct MaterialAsset(Copyable, Movable):
 struct SurfaceMaterialInputs(Copyable, ImplicitlyCopyable, Movable):
     var uv: GpuVec2
     var world_pos: GpuVec3
+    var local_pos: GpuVec3
     var world_normal: GpuVec3
     var view_dir: GpuVec3
     var time_sec: GpuF32
@@ -678,6 +716,7 @@ def compile_surface_material_shader[NodeT: SurfaceMaterialNode](node: NodeT) -> 
     var inputs = SurfaceMaterialInputs(
         dsl.vec2(u, v),
         dsl.vec3(u * wy_scale, (dsl.f32(1.0) - v) * wy_scale, dsl.f32(0.0)),
+        dsl.vec3(u - Float32(0.5), Float32(0.5) - v, dsl.f32(0.0)),
         dsl.vec3_const(0.0, 1.0, 0.0),
         dsl.vec3_const(0.0, 0.0, 1.0),
         time_s,
@@ -693,7 +732,8 @@ def compile_surface_material_shader[NodeT: SurfaceMaterialNode](node: NodeT) -> 
     cc_out.set(res.clearcoat)
     dsl.end_if()
 
-    # SpecId 1 (`domain_override`): 0 = standard, 1 = clearcoat, 2 = subsurface skin, 4 = unlit emissive
+    # SpecId 1 (`domain_override`): `MAT_DOMAIN_STANDARD_PBR=0`, `MAT_DOMAIN_SUBSURFACE_SKIN=1`,
+    # `MAT_DOMAIN_CLEARCOAT=3`, `MAT_DOMAIN_UNLIT_UI=6`
     dsl.if_then(spec_mode.eq(dsl.u32(UInt32(MAT_DOMAIN_CLEARCOAT))))
     cc_out.set(max_f(cc_out.get(), dsl.f32(0.5)))
     rough_out.set(clamp_f(rough_out.get() * dsl.f32(0.85), dsl.f32(0.04), dsl.f32(1.0)))
@@ -719,14 +759,28 @@ def compile_surface_material_shader[NodeT: SurfaceMaterialNode](node: NodeT) -> 
     return dsl.finish()
 
 
+def surface_material_spec_constants(
+    enable_clearcoat: Bool = True,
+    domain_override: UInt32 = MAT_DOMAIN_STANDARD_PBR,
+) -> List[VkSpecConstant]:
+    """Builds `VkSpecConstant` overrides for `compile_surface_material_shader` (`SpecId 0` & `SpecId 1`)."""
+    var out = List[VkSpecConstant](capacity=2)
+    out.append(VkSpecConstant.from_bool(0, enable_clearcoat))
+    out.append(VkSpecConstant.from_u32(1, domain_override))
+    return out^
+
+
 # ============================================================================
 # 3. `GpuDecalVolume` (96-Byte / 24-Word OBB Deferred Decal Volume)
 # ============================================================================
 
 comptime GPU_DECAL_VOLUME_WORDS: Int = 24
-comptime AAA_MAX_DECALS: Int = 32
+comptime AAA_MAX_DECALS: Int = 256
 comptime AAA_GLOBALS_DECAL_COUNT_WORD: Int = 3008
-comptime AAA_GLOBALS_DECAL_TABLE_WORD: Int = 3016  # 32 * 24 = 768 words: [3016 .. 3783] in ring-buffered buf_globals
+# The decal table moved past the fixed globals block: 256 * 24 = 6144 words `[4096 .. 10239]` of ring-buffered
+# buf_globals (the old `[3016 .. 3783]` range stays reserved).
+comptime AAA_GLOBALS_DECAL_TABLE_WORD: Int = 4096
+comptime AAA_GLOBALS_TOTAL_WORDS: Int = AAA_GLOBALS_DECAL_TABLE_WORD + AAA_MAX_DECALS * GPU_DECAL_VOLUME_WORDS  # 10240
 
 comptime DECAL_BLEND_ALBEDO: UInt16 = 1 << 0
 comptime DECAL_BLEND_NORMAL: UInt16 = 1 << 1

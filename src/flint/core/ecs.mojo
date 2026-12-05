@@ -1,16 +1,18 @@
-"""Flint Data-Oriented ECS: Generational Handles, Dynamic Archetypes, 8-Wide SIMD SoA Columns & Safe Parallel Jobs.
+"""Flint Legacy Data-Oriented ECS Storage & Compatibility Re-Exports (`flint.core.ecs`).
 
-Provides:
+DEPRECATED (legacy storage): New engine subsystems and gameplay code should use
+`flint.ecs.world` (`World`, `Entity`, `Component`, `ParallelCommands`) for entity/component
+storage and import `run_parallel_ctx` directly from `flint.core.jobs`.
+
+Retained for backward compatibility with existing callers and tests:
 - `FLINT_MAGIC` (`"FLNT"` = `0x544E4C46`) container identifier
-- `ArchetypeRegistry`: game-defined entity archetype names (no hardcoded player/enemy kinds)
-- `EntityHandle` & `ArchetypeSlots`: deterministic lowest-free row allocator with deferred tick commit
-- `SimdColumn[dtype]`: 8-lane SIMD-padded Structure-of-Arrays column with `MemCharge` & `BlobWriter` I/O
-- `run_parallel_ctx`: lifetime-safe wrapper over `JobPool.run_jobs` preventing Mojo ASAP destruction
+- `ArchetypeRegistry`, `EntityHandle`, `ArchetypeSlots`, `EntityCommandBuffer`, `SimdColumn[dtype]`
+- `run_parallel_ctx`: re-exported from `flint.core.jobs`
 """
 from std.atomic import Atomic
 from std.ffi import external_call
 from std.sys import size_of
-from flint.core.jobs import JobPool, JobBody, run_jobs_affine
+from flint.core.jobs import JobPool, JobBody, run_jobs_affine, run_parallel_ctx
 from flint.core.memory import MemCharge, MEM_ENTITIES
 from flint.core.serial import BlobWriter, BlobReader, fourcc
 
@@ -34,7 +36,7 @@ def _next_slot_gen(g: UInt32) -> UInt32:
 
 @fieldwise_init
 struct EntityHandle(Copyable, ImplicitlyCopyable, Movable, Equatable):
-    """64-bit packable generational entity handle: archetype (8b) | row (32b) | generation (24b)."""
+    """DEPRECATED: Use `flint.ecs.world.Entity`. 64-bit packable generational entity handle."""
     var archetype: Int
     var row: Int
     var generation: UInt32
@@ -78,7 +80,7 @@ struct EntityHandle(Copyable, ImplicitlyCopyable, Movable, Equatable):
 
 
 struct ArchetypeRegistry(Copyable, Movable):
-    """Maps game-defined archetype IDs (1..255) to human-readable debug names."""
+    """DEPRECATED: Use `flint.ecs.world.World`. Maps game-defined archetype IDs (1..255) to debug names."""
     var names: List[String]
 
     def __init__(out self):
@@ -123,7 +125,7 @@ def _trailing_zeros_64(val: UInt64) -> Int:
 
 
 struct ArchetypeSlots(Movable):
-    """Deterministic lowest-free row pool with chunked bitset O(1) allocation and deferred tick commit."""
+    """DEPRECATED: Use `flint.ecs.world.World`. Legacy lowest-free row pool with chunked bitset allocation."""
     var archetype: Int
     var capacity: Int
     var state: List[UInt8]
@@ -346,7 +348,7 @@ struct EcbCommand(Copyable, Movable):
 
 
 struct EntityCommandBuffer(Movable):
-    """Thread-safe deferred command buffer for parallel worker entity mutation."""
+    """DEPRECATED: Use `flint.ecs.world.ParallelCommands`. Legacy deferred command buffer."""
     var commands: List[EcbCommand]
     var _lock_buf: List[Int64]
     var next_seq: Int
@@ -423,7 +425,7 @@ struct EntityCommandBuffer(Movable):
 
 
 struct SimdColumn[dtype: DType](Movable):
-    """8-lane SIMD-padded SoA column with automatic MemCharge RAM tracking and binary persistence."""
+    """DEPRECATED: Use `flint.ecs.world.World` table columns. Legacy 8-lane SIMD-padded SoA column."""
     var data: List[Scalar[Self.dtype]]
     var capacity: Int
     var charge: MemCharge
@@ -501,20 +503,3 @@ struct SimdColumn[dtype: DType](Movable):
         for b in range(byte_len):
             ptr[unsafe_offset=b] = r.u8()
         return not r.failed
-
-
-def run_parallel_ctx[CtxType: Movable](
-    mut pool: JobPool,
-    job_count: Int,
-    mut ctx: CtxType,
-    worker_fn: JobBody,
-):
-    """Dispatches `job_count` parallel jobs while anchoring `ctx` alive across the worker barrier.
-
-    Prevents Mojo's eager ASAP value destruction from freeing stack context structs
-    before worker threads finish reading `ctx_addr`.
-    """
-    var ctx_addr = Int(Pointer(to=ctx))
-    run_jobs_affine(Int(Pointer(to=pool)), worker_fn, ctx_addr, job_count)
-    var keep_alive_anchor = Int(Pointer(to=ctx))
-    _ = keep_alive_anchor

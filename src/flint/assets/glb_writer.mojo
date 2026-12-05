@@ -5,7 +5,7 @@ from flint.core.math import Vec3
 from flint.assets.image import encode_png, srgb_u8_to_linear
 from flint.assets.jpeg import encode_jpeg_baseline
 from flint.assets.json_write import json_quote
-from flint.assets.model import NativeModel, NativeMesh, NativeNode
+from flint.assets.model import INTERP_CUBICSPLINE, INTERP_LINEAR, INTERP_STEP, NativeAnimation, NativeModel, NativeMesh
 
 
 def append_u32_le(mut out: List[UInt8], value: Int):
@@ -32,26 +32,125 @@ def fmt_f32(value: Float32) -> String:
     return String(Float64(value))
 
 
-@fieldwise_init
-struct PrimExportIds(Copyable, ImplicitlyCopyable, Movable):
-    var pos_acc: Int
-    var norm_acc: Int
-    var tang_acc: Int
-    var uv_acc: Int
-    var uv1_acc: Int
-    var col_acc: Int
-    var idx_acc: Int
-    var mat_idx: Int
+def _append_accessor(
+    mut binary: List[UInt8], mut views: List[String], mut accessors: List[String],
+    view_base: Int, accessor_base: Int, values: List[Float32], count: Int,
+    kind: String, bounds: String = "", target: Int = 0,
+) -> Int:
+    pad4(binary)
+    var offset = len(binary)
+    for value in values:
+        append_f32_le(binary, value)
+    var view = view_base + len(views)
+    views.append('{"buffer":0,"byteOffset":' + String(offset)
+                 + ',"byteLength":' + String(len(binary) - offset)
+                 + (',"target":' + String(target) if target else String()) + "}")
+    var index = accessor_base + len(accessors)
+    accessors.append('{"bufferView":' + String(view) + ',"componentType":5126,"count":'
+                     + String(count) + ',"type":' + json_quote(kind) + bounds + "}")
+    return index
+
+
+def animation_json(
+    mut binary: List[UInt8], mut views: List[String], mut accessors: List[String],
+    view_base: Int, accessor_base: Int, anim: NativeAnimation, node_count: Int, name: String,
+) raises -> String:
+    var channels = List[String]()
+    var samplers = List[String]()
+    if not anim.channels:
+        raise Error("Animation has no channels")
+    if not isfinite(anim.duration) or anim.duration < Float32(0.0):
+        raise Error("Animation duration must be finite and non-negative")
+    var first_time_accessor = -1
+    var clip_end = Float32(0)
+    for i in range(len(anim.channels)):
+        ref ch = anim.channels[i]
+        if ch.node < 0 or ch.node >= node_count or ch.path < 0 or ch.path > 3:
+            raise Error("Invalid animation target at channel " + String(i))
+        if not ch.times:
+            raise Error("Animation channel has no keys")
+        var previous = Float32(-1)
+        for t in ch.times:
+            if not isfinite(t) or t < 0 or t <= previous:
+                raise Error("Animation key times must be finite, non-negative and increasing")
+            previous = t
+        clip_end = max(clip_end, previous)
+        var mode = INTERP_STEP if ch.step else ch.interp_mode
+        if mode != INTERP_LINEAR and mode != INTERP_STEP and mode != INTERP_CUBICSPLINE:
+            raise Error("Unknown animation interpolation")
+        if mode == INTERP_CUBICSPLINE and len(ch.times) < 2:
+            raise Error("Cubic animation channels need at least two keys")
+        var output_count = len(ch.times) * (3 if mode == INTERP_CUBICSPLINE else 1)
+        if ch.components() == 0 or len(ch.values) != output_count * ch.components():
+            raise Error("Animation value count does not match key times and interpolation")
+        for v in ch.values:
+            if not isfinite(v):
+                raise Error("Animation channel values must be finite")
+
+        # Uniform retarget bakes share one input accessor. Edited tracks can use their own grid.
+        var time_accessor = first_time_accessor
+        if i == 0 or ch.times != anim.channels[0].times:
+            var bounds = ',"min":[' + String(Float64(ch.times[0])) + '],"max":[' + String(Float64(previous)) + "]"
+            time_accessor = _append_accessor(binary, views, accessors, view_base, accessor_base,
+                ch.times, len(ch.times), "SCALAR", bounds)
+            if i == 0:
+                first_time_accessor = time_accessor
+        var value_accessor = _append_accessor(binary, views, accessors, view_base, accessor_base,
+            ch.values, len(ch.values) if ch.path == 3 else output_count,
+            "SCALAR" if ch.path == 3 else ("VEC4" if ch.path == 1 else "VEC3"))
+        var interpolation = "CUBICSPLINE" if mode == INTERP_CUBICSPLINE else ("STEP" if mode == INTERP_STEP else "LINEAR")
+        samplers.append('{"input":' + String(time_accessor) + ',"output":' + String(value_accessor)
+                        + ',"interpolation":' + json_quote(interpolation) + "}")
+        var path = "translation" if ch.path == 0 else ("rotation" if ch.path == 1 else ("scale" if ch.path == 2 else "weights"))
+        channels.append('{"sampler":' + String(i) + ',"target":{"node":' + String(ch.node)
+                        + ',"path":' + json_quote(path) + "}}")
+    if not isfinite(anim.ground_speed) or anim.ground_speed < 0:
+        raise Error("Animation ground speed must be finite and non-negative")
+    # An edited clip can hold its last pose beyond the final keyframe.
+    var duration = max(anim.duration, clip_end)
+    var events = List[String]()
+    for event in anim.events:
+        if not event.kind or not isfinite(event.time) or event.time < 0 or event.time > duration:
+            raise Error("Animation marker needs a kind and a time inside the clip")
+        events.append('{"kind":' + json_quote(event.kind) + ',"arg":' + json_quote(event.arg)
+                      + ',"time":' + String(Float64(event.time)) + "}")
+    return ('{"name":' + json_quote(name) + ',"samplers":[' + ",".join(samplers)
+                    + '],"channels":[' + ",".join(channels) + '],"extras":{"duration":' + fmt_f32(duration) + ',"loop":'
+                    + ("true" if anim.loop else "false") + ',"speed":' + String(Float64(anim.ground_speed))
+                    + ',"events":[' + ",".join(events) + "]}}")
+
+
+def _morph_mesh_properties(source: NativeMesh, model: NativeModel) -> String:
+    var count = source.morph_count
+    if not count:
+        return ""
+    var names = source.morph_names.copy()
+    if not names and len(model.morph_names) == count:
+        names = model.morph_names.copy()
+    var properties = String()
+    if len(names) == count:
+        var quoted = List[String]()
+        for name in names:
+            quoted.append(json_quote(name))
+        properties += ',"extras":{"targetNames":[' + ",".join(quoted) + "]}"
+    # A per-node rest weight overrides this mesh-level default on import.
+    if len(model.morph_weights) == count:
+        var defaults = List[String]()
+        for weight in model.morph_weights:
+            defaults.append(fmt_f32(weight))
+        properties += ',"weights":[' + ",".join(defaults) + "]"
+    return properties^
 
 
 def encode_native_glb(mut model: NativeModel, jpeg_texture_mask: UInt64 = 0) -> List[UInt8]:
-    """Serialize a NativeModel (meshes, nodes, PBR materials, PNG/JPEG textures) into a standard GLB 2.0 binary."""
+    """Serialize a NativeModel (meshes, nodes, materials, textures, skins, morphs and animations) into a standard GLB 2.0 binary."""
     var bin_data = List[UInt8]()
     var buffer_views = List[String]()
     var accessors = List[String]()
     var images_json = List[String]()
     var textures_json = List[String]()
     var materials_json = List[String]()
+    var extensions_used = Dict[String, Bool]()
 
     # 1. Embed textures as lossless RGBA PNG or baseline YCbCr JPEG bufferViews
     for tex_idx in range(len(model.textures)):
@@ -80,12 +179,12 @@ def encode_native_glb(mut model: NativeModel, jpeg_texture_mask: UInt64 = 0) -> 
         textures_json.append('{"source": ' + String(img_idx) + "}")
 
     # 2. Serialize each NativeMesh's vertex attributes, indices, and PBR material
-    var prim_exports = List[PrimExportIds]()
+    var prim_exports = List[String]()
     for m_idx in range(len(model.meshes)):
         ref mesh = model.meshes[m_idx]
         var vcount = mesh.vertex_count()
         if vcount <= 0:
-            prim_exports.append(PrimExportIds(-1, -1, -1, -1, -1, -1, -1, -1))
+            prim_exports.append("")
             continue
 
         # POSITION (VEC3 float32 + min/max)
@@ -261,9 +360,9 @@ def encode_native_glb(mut model: NativeModel, jpeg_texture_mask: UInt64 = 0) -> 
             + ', "roughnessFactor": ' + fmt_f32(mesh.roughness)
         )
         if mesh.texture >= 0 and mesh.texture < len(textures_json):
-            pbr_str += ', "baseColorTexture": {"index": ' + String(mesh.texture) + "}"
+            pbr_str += ', "baseColorTexture": {"index": ' + String(mesh.texture) + ', "texCoord": ' + String(mesh.base_texcoord) + "}"
         if mesh.orm_texture >= 0 and mesh.orm_texture < len(textures_json):
-            pbr_str += ', "metallicRoughnessTexture": {"index": ' + String(mesh.orm_texture) + "}"
+            pbr_str += ', "metallicRoughnessTexture": {"index": ' + String(mesh.orm_texture) + ', "texCoord": ' + String(mesh.metal_rough_texcoord) + "}"
         pbr_str += "}"
 
         var alpha_str = "BLEND" if mesh.alpha_mode == 2 else ("MASK" if mesh.alpha_mode == 1 else "OPAQUE")
@@ -272,10 +371,12 @@ def encode_native_glb(mut model: NativeModel, jpeg_texture_mask: UInt64 = 0) -> 
             + ', "alphaMode": ' + json_quote(alpha_str)
             + ', "doubleSided": ' + ("true" if mesh.double_sided else "false")
         )
+        if mesh.material_name:
+            mat_str += ', "name": ' + json_quote(mesh.material_name)
         if mesh.alpha_mode == 1:
             mat_str += ', "alphaCutoff": ' + fmt_f32(mesh.alpha_cutoff)
         if mesh.normal_orm_texture >= 0 and mesh.normal_orm_texture < len(textures_json):
-            mat_str += ', "normalTexture": {"index": ' + String(mesh.normal_orm_texture) + "}"
+            mat_str += ', "normalTexture": {"index": ' + String(mesh.normal_orm_texture) + ', "texCoord": ' + String(mesh.normal_texcoord) + "}"
         if mesh.occlusion_texture >= 0 and mesh.occlusion_texture < len(textures_json):
             mat_str += (
                 ', "occlusionTexture": {"index": ' + String(mesh.occlusion_texture)
@@ -294,21 +395,26 @@ def encode_native_glb(mut model: NativeModel, jpeg_texture_mask: UInt64 = 0) -> 
             var norm_ef = ef * (min(Float32(1.0), mesh.emissive_strength) / em_max)
             mat_str += ', "emissiveFactor": [' + fmt_f32(norm_ef.x) + ", " + fmt_f32(norm_ef.y) + ", " + fmt_f32(norm_ef.z) + "]"
             if mesh.emissive_strength > 1.0:
+                extensions_used["KHR_materials_emissive_strength"] = True
                 ext_parts.append('"KHR_materials_emissive_strength": {"emissiveStrength": ' + fmt_f32(mesh.emissive_strength) + "}")
         if mesh.clearcoat > 0.0001 or abs(mesh.clearcoat_roughness - Float32(0.08)) > 0.0001:
+            extensions_used["KHR_materials_clearcoat"] = True
             ext_parts.append(
                 '"KHR_materials_clearcoat": {"clearcoatFactor": ' + fmt_f32(mesh.clearcoat)
                 + ', "clearcoatRoughnessFactor": ' + fmt_f32(mesh.clearcoat_roughness) + "}"
             )
         if abs(mesh.specular_factor - Float32(1.0)) > 0.0001:
+            extensions_used["KHR_materials_specular"] = True
             ext_parts.append('"KHR_materials_specular": {"specularFactor": ' + fmt_f32(mesh.specular_factor) + "}")
         if mesh.iridescence > 0.0001:
+            extensions_used["KHR_materials_iridescence"] = True
             ext_parts.append(
                 '"KHR_materials_iridescence": {"iridescenceFactor": ' + fmt_f32(mesh.iridescence)
                 + ', "iridescenceIor": ' + fmt_f32(mesh.iridescence_ior)
                 + ', "iridescenceThicknessMaximum": ' + fmt_f32(mesh.iridescence_thickness_nm) + "}"
             )
         if mesh.sheen_color.x > 0.0001 or mesh.sheen_color.y > 0.0001 or mesh.sheen_color.z > 0.0001:
+            extensions_used["KHR_materials_sheen"] = True
             ext_parts.append(
                 '"KHR_materials_sheen": {"sheenColorFactor": ['
                 + fmt_f32(mesh.sheen_color.x) + ", " + fmt_f32(mesh.sheen_color.y) + ", " + fmt_f32(mesh.sheen_color.z)
@@ -325,64 +431,122 @@ def encode_native_glb(mut model: NativeModel, jpeg_texture_mask: UInt64 = 0) -> 
         var mat_idx = len(materials_json)
         materials_json.append(mat_str)
 
-        prim_exports.append(PrimExportIds(pos_acc, norm_acc, tang_acc, uv_acc, uv1_acc, col_acc, idx_acc, mat_idx))
+        var attrs = '"POSITION":' + String(pos_acc) + ',"NORMAL":' + String(norm_acc) + ',"TEXCOORD_0":' + String(uv_acc)
+        if tang_acc >= 0:
+            attrs += ',"TANGENT":' + String(tang_acc)
+        if uv1_acc >= 0:
+            attrs += ',"TEXCOORD_1":' + String(uv1_acc)
+        if col_acc >= 0:
+            attrs += ',"COLOR_0":' + String(col_acc)
+        if mesh.joints or mesh.weights:
+            if len(mesh.joints) != vcount * 4 or len(mesh.weights) != vcount * 4:
+                print("[Flint GLB] Incomplete joint indices or weights on primitive", m_idx)
+                return List[UInt8]()
+            pad4(bin_data)
+            var offset = len(bin_data)
+            for joint in mesh.joints:
+                bin_data.append(UInt8(joint & 255))
+                bin_data.append(UInt8(joint >> 8))
+            var view = len(buffer_views)
+            buffer_views.append('{"buffer":0,"byteOffset":' + String(offset) + ',"byteLength":'
+                                + String(len(bin_data) - offset) + ',"target":34962}')
+            attrs += ',"JOINTS_0":' + String(len(accessors))
+            accessors.append('{"bufferView":' + String(view) + ',"componentType":5123,"count":'
+                             + String(vcount) + ',"type":"VEC4"}')
+            attrs += ',"WEIGHTS_0":' + String(_append_accessor(
+                bin_data, buffer_views, accessors, 0, 0, mesh.weights, vcount, "VEC4", target=34962))
+        var prim = '{"attributes":{' + attrs + '},"indices":' + String(idx_acc) + ',"material":' + String(mat_idx)
+        if mesh.morph_count:
+            var stride = vcount * 3
+            var size = stride * mesh.morph_count
+            if (not mesh.morph_positions and not mesh.morph_normals
+                    or (mesh.morph_positions and len(mesh.morph_positions) != size)
+                    or (mesh.morph_normals and len(mesh.morph_normals) != size)):
+                print("[Flint GLB] Incomplete morph deltas on primitive", m_idx)
+                return List[UInt8]()
+            var targets = List[String]()
+            for j in range(mesh.morph_count):
+                var start = j * stride
+                var attributes = List[String]()
+                if mesh.morph_positions:
+                    var positions = List[Float32](mesh.morph_positions[start:start + stride])
+                    var low = List[String]()
+                    var high = List[String]()
+                    for axis in range(3):
+                        var lo = positions[axis]
+                        var hi = lo
+                        for k in range(axis, stride, 3):
+                            lo = min(lo, positions[k])
+                            hi = max(hi, positions[k])
+                        low.append(fmt_f32(lo))
+                        high.append(fmt_f32(hi))
+                    var bounds = ',"min":[' + ",".join(low) + '],"max":[' + ",".join(high) + "]"
+                    var index = _append_accessor(bin_data, buffer_views, accessors, 0, 0, positions, vcount, "VEC3", bounds, 34962)
+                    attributes.append('"POSITION":' + String(index))
+                if mesh.morph_normals:
+                    var normals = List[Float32](mesh.morph_normals[start:start + stride])
+                    var normal_index = _append_accessor(bin_data, buffer_views, accessors, 0, 0,
+                                                        normals, vcount, "VEC3", target=34962)
+                    attributes.append('"NORMAL":' + String(normal_index))
+                targets.append("{" + ",".join(attributes) + "}")
+            prim += ',"targets":[' + ",".join(targets) + "]"
+        prim_exports.append(prim + "}")
 
-    # Helper to format a primitive JSON string
     var gltf_meshes_json = List[String]()
     var nodes_json = List[String]()
     var roots_json = List[Int]()
+    var mesh_groups = Dict[String, Int]()
 
     if len(model.nodes) == 0:
-        var prims_str = String("[")
-        var first_p = True
-        for m_idx in range(len(prim_exports)):
-            var pe = prim_exports[m_idx]
-            if pe.pos_acc < 0:
+        # Separate synthetic mesh nodes when procedural primitives have different morph sets.
+        var groups = List[List[String]]()
+        var group_index = Dict[String, Int]()
+        var group_names = List[String]()
+        for i in range(len(prim_exports)):
+            if not prim_exports[i]:
                 continue
-            if not first_p:
-                prims_str += ", "
-            first_p = False
-            var attrs = '"POSITION": ' + String(pe.pos_acc) + ', "NORMAL": ' + String(pe.norm_acc) + ', "TEXCOORD_0": ' + String(pe.uv_acc)
-            if pe.tang_acc >= 0:
-                attrs += ', "TANGENT": ' + String(pe.tang_acc)
-            if pe.uv1_acc >= 0:
-                attrs += ', "TEXCOORD_1": ' + String(pe.uv1_acc)
-            if pe.col_acc >= 0:
-                attrs += ', "COLOR_0": ' + String(pe.col_acc)
-            prims_str += '{"attributes": {' + attrs + '}, "indices": ' + String(pe.idx_acc) + ', "material": ' + String(pe.mat_idx) + ', "mode": 4}'
-        prims_str += "]"
-        gltf_meshes_json.append('{"primitives": ' + prims_str + "}")
-        nodes_json.append('{"name": "root", "mesh": 0}')
-        roots_json.append(0)
+            ref source = model.meshes[i]
+            var names = _morph_mesh_properties(source, model)
+            var key = String(source.morph_count) + names
+            var index = group_index.get(key, -1)
+            if index < 0:
+                index = len(groups)
+                group_index[key] = index
+                groups.append(List[String]())
+                group_names.append(names)
+            groups[index].append(prim_exports[i])
+        for i in range(len(groups)):
+            gltf_meshes_json.append('{"primitives":[' + ",".join(groups[i]) + "]" + group_names[i] + "}")
+            nodes_json.append('{"name":"root","mesh":' + String(len(nodes_json)) + "}")
+            roots_json.append(len(nodes_json) - 1)
     else:
         for n_idx in range(len(model.nodes)):
             ref node = model.nodes[n_idx]
             var gltf_mesh_id = -1
-            var node_prims = List[Int]()
-            if len(node.mesh_indices) > 0:
-                for mi in node.mesh_indices:
-                    if mi >= 0 and mi < len(prim_exports) and prim_exports[mi].pos_acc >= 0:
-                        node_prims.append(mi)
-            elif node.mesh >= 0 and node.mesh < len(prim_exports) and prim_exports[node.mesh].pos_acc >= 0:
-                node_prims.append(node.mesh)
-
-            if len(node_prims) > 0:
-                var prims_str = String("[")
-                for p_i in range(len(node_prims)):
-                    if p_i > 0:
-                        prims_str += ", "
-                    var pe = prim_exports[node_prims[p_i]]
-                    var attrs = '"POSITION": ' + String(pe.pos_acc) + ', "NORMAL": ' + String(pe.norm_acc) + ', "TEXCOORD_0": ' + String(pe.uv_acc)
-                    if pe.tang_acc >= 0:
-                        attrs += ', "TANGENT": ' + String(pe.tang_acc)
-                    if pe.uv1_acc >= 0:
-                        attrs += ', "TEXCOORD_1": ' + String(pe.uv1_acc)
-                    if pe.col_acc >= 0:
-                        attrs += ', "COLOR_0": ' + String(pe.col_acc)
-                    prims_str += '{"attributes": {' + attrs + '}, "indices": ' + String(pe.idx_acc) + ', "material": ' + String(pe.mat_idx) + ', "mode": 4}'
-                prims_str += "]"
-                gltf_mesh_id = len(gltf_meshes_json)
-                gltf_meshes_json.append('{"name": ' + json_quote(node.name) + ', "primitives": ' + prims_str + "}")
+            var indices = node.mesh_indices.copy()
+            if not indices and node.mesh >= 0:
+                indices.append(node.mesh)
+            var ids = List[String]()
+            var primitives = List[String]()
+            var first_primitive = -1
+            for mi in indices:
+                if mi >= 0 and mi < len(prim_exports) and prim_exports[mi]:
+                    if first_primitive < 0:
+                        first_primitive = mi
+                    if model.meshes[mi].morph_count != model.meshes[first_primitive].morph_count:
+                        print("[Flint GLB] Morph count differs between primitives of node", n_idx)
+                        return List[UInt8]()
+                    ids.append(String(mi))
+                    primitives.append(prim_exports[mi])
+            if primitives:
+                var key = ",".join(ids)
+                if key not in mesh_groups:
+                    ref source = model.meshes[first_primitive]
+                    var names = _morph_mesh_properties(source, model)
+                    mesh_groups[key] = len(gltf_meshes_json)
+                    gltf_meshes_json.append('{"name":' + json_quote(node.name) + ',"primitives":['
+                                            + ",".join(primitives) + "]" + names + "}")
+                gltf_mesh_id = mesh_groups.get(key, -1)
 
             var n_str = '{"name": ' + json_quote(node.name)
             if node.has_matrix:
@@ -393,11 +557,33 @@ def encode_native_glb(mut model: NativeModel, jpeg_texture_mask: UInt64 = 0) -> 
                     n_str += fmt_f32(node.matrix.values[m_i])
                 n_str += "]"
             else:
-                n_str += ', "translation": [' + fmt_f32(node.translation.x) + ", " + fmt_f32(node.translation.y) + ", " + fmt_f32(node.translation.z) + "]"
-                n_str += ', "rotation": [' + fmt_f32(node.rotation.x) + ", " + fmt_f32(node.rotation.y) + ", " + fmt_f32(node.rotation.z) + ", " + fmt_f32(node.rotation.w) + "]"
-                n_str += ', "scale": [' + fmt_f32(node.scale.x) + ", " + fmt_f32(node.scale.y) + ", " + fmt_f32(node.scale.z) + "]"
+                # A preview may have posed the rig. Keep its authored rest TRS so
+                # switching to a clip that omits a track restores that property.
+                var posed = model.active_animation >= 0
+                var translation = node.base_translation if posed else node.translation
+                var rotation = node.base_rotation if posed else node.rotation
+                var scale = node.base_scale if posed else node.scale
+                n_str += ', "translation": [' + fmt_f32(translation.x) + ", " + fmt_f32(translation.y) + ", " + fmt_f32(translation.z) + "]"
+                n_str += ', "rotation": [' + fmt_f32(rotation.x) + ", " + fmt_f32(rotation.y) + ", " + fmt_f32(rotation.z) + ", " + fmt_f32(rotation.w) + "]"
+                n_str += ', "scale": [' + fmt_f32(scale.x) + ", " + fmt_f32(scale.y) + ", " + fmt_f32(scale.z) + "]"
             if gltf_mesh_id >= 0:
                 n_str += ', "mesh": ' + String(gltf_mesh_id)
+                if node.skin >= 0:
+                    if node.skin >= len(model.skins):
+                        print("[Flint GLB] Missing skin on node", n_idx)
+                        return List[UInt8]()
+                    n_str += ',"skin":' + String(node.skin)
+                var weights = node.base_morph_weights.copy()
+                if node.morph_weights and (model.active_animation < 0 or not weights):
+                    weights = node.morph_weights.copy()
+                if weights:
+                    if len(weights) != model.meshes[first_primitive].morph_count:
+                        print("[Flint GLB] Morph weight count differs from targets on node", n_idx)
+                        return List[UInt8]()
+                    var values = List[String]()
+                    for value in weights:
+                        values.append(fmt_f32(value))
+                    n_str += ',"weights":[' + ",".join(values) + "]"
             if len(node.children) > 0:
                 n_str += ', "children": ['
                 for c_i in range(len(node.children)):
@@ -414,6 +600,30 @@ def encode_native_glb(mut model: NativeModel, jpeg_texture_mask: UInt64 = 0) -> 
         else:
             roots_json.append(0)
 
+    var skins = List[String]()
+    for skin in model.skins:
+        if not skin.joints or (skin.inverse_bind and len(skin.inverse_bind) != len(skin.joints) * 16):
+            print("[Flint GLB] A skin needs joints and one inverse bind matrix per joint when provided")
+            return List[UInt8]()
+        var joints = List[String]()
+        for joint in skin.joints:
+            if joint < 0 or joint >= len(model.nodes):
+                print("[Flint GLB] Skin refers to missing joint node", joint)
+                return List[UInt8]()
+            joints.append(String(joint))
+        var details = '{"joints":[' + ",".join(joints) + "]"
+        if skin.inverse_bind:
+            details += ',"inverseBindMatrices":' + String(_append_accessor(
+                bin_data, buffer_views, accessors, 0, 0, skin.inverse_bind, len(skin.joints), "MAT4"))
+        skins.append(details + "}")
+    var animations = List[String]()
+    for animation in model.animations:
+        try:
+            animations.append(animation_json(bin_data, buffer_views, accessors, 0, 0, animation,
+                                              len(model.nodes), animation.name))
+        except err:
+            print("[Flint GLB] Cannot encode animation", animation.name, err)
+            return List[UInt8]()
     pad4(bin_data, 0)
 
     var json = String('{"asset": {"version": "2.0", "generator": "Flint Pure-Mojo GLB Writer"}, "scene": 0, "scenes": [{"nodes": [')
@@ -444,22 +654,22 @@ def encode_native_glb(mut model: NativeModel, jpeg_texture_mask: UInt64 = 0) -> 
                 json += ", "
             json += textures_json[i]
         json += "]"
-    json += ', "materials": ['
-    for i in range(len(materials_json)):
-        if i > 0:
-            json += ", "
-        json += materials_json[i]
-    json += '], "meshes": ['
-    for i in range(len(gltf_meshes_json)):
-        if i > 0:
-            json += ", "
-        json += gltf_meshes_json[i]
-    json += '], "nodes": ['
-    for i in range(len(nodes_json)):
-        if i > 0:
-            json += ", "
-        json += nodes_json[i]
-    json += "]}"
+    if materials_json:
+        json += ', "materials": [' + ",".join(materials_json) + "]"
+    if gltf_meshes_json:
+        json += ', "meshes": [' + ",".join(gltf_meshes_json) + "]"
+    if nodes_json:
+        json += ', "nodes": [' + ",".join(nodes_json) + "]"
+    if extensions_used:
+        var keys = List[String]()
+        for key in extensions_used:
+            keys.append(json_quote(key))
+        json += ',"extensionsUsed":[' + ",".join(keys) + "]"
+    if skins:
+        json += ',"skins":[' + ",".join(skins) + "]"
+    if animations:
+        json += ',"animations":[' + ",".join(animations) + "]"
+    json += "}"
 
     var json_bytes = List[UInt8]()
     for b in json.as_bytes():
@@ -487,4 +697,4 @@ def encode_native_glb(mut model: NativeModel, jpeg_texture_mask: UInt64 = 0) -> 
 
 def write_native_glb(path: String, mut model: NativeModel) -> Bool:
     var bytes = encode_native_glb(model)
-    return write_bytes(path, bytes)
+    return Bool(len(bytes)) and write_bytes(path, bytes)

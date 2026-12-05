@@ -21,6 +21,7 @@ from std.memory import bitcast
 from flint.core.math import Vec3
 from flint.render.spirv import AaaSpirvModule, MODEL_GL_COMPUTE
 from flint.render.aaa_visbuffer import (
+    emit_projection_scale,
     AAA_PUSH_WORDS,
     BIND_AAA_GLOBALS,
     BIND_AAA_HDR_OUT,
@@ -589,8 +590,8 @@ def gpu_particle_sim_and_bin_shader() -> List[UInt32]:
     s.begin_if(s.fgt(vz_c, near_z))
     var vx_c = emit_vec3_dot(s, rx_c, ry_c, rz_c, rgt_x, rgt_y, rgt_z)
     var vy_c = emit_vec3_dot(s, rx_c, ry_c, rz_c, up_x, up_y, up_z)
-    var u_sc = s.fma(s.fdiv(vx_c, s.fmul(vz_c, tan_x)), s.float(0.5), s.float(0.5))
-    var v_sc = s.fma(s.fneg(s.fdiv(vy_c, s.fmul(vz_c, tan_y))), s.float(0.5), s.float(0.5))
+    var u_sc = s.fma(s.fdiv(vx_c, s.fmul(emit_projection_scale(s, b_globals, vz_c), tan_x)), s.float(0.5), s.float(0.5))
+    var v_sc = s.fma(s.fneg(s.fdiv(vy_c, s.fmul(emit_projection_scale(s, b_globals, vz_c), tan_y))), s.float(0.5), s.float(0.5))
 
     # Screen-depth restitution bounce for sparks hitting walls/tracks/wet road (`arch == 0`)
     var in_scr = s.logical_and(
@@ -628,7 +629,7 @@ def gpu_particle_sim_and_bin_shader() -> List[UInt32]:
     var life_t = s.nclamp(s.fdiv(age, s.nmax(s.float(1e-3), life)), s.float(0.0), s.float(1.0))
     var gen_rad = s.fma(s.fsub(s.unpack_f16x2(s.load_word(b_oit, s.iadd(p_off, s.uint(13))))[1], p_size), life_t, p_size)
     var eff_rad_m = s.select_f(is_gen, gen_rad, s.select_f(is_mist, s.fmul(p_size, s.fma(life_t, s.float(1.15), s.float(0.65))), p_size))
-    var px_per_m = s.fdiv(fh, s.nmax(s.float(0.05), s.fmul(s.float(2.0), s.fmul(vz_c, tan_y))))
+    var px_per_m = s.fdiv(fh, s.nmax(s.float(0.05), s.fmul(s.float(2.0), s.fmul(emit_projection_scale(s, b_globals, vz_c), tan_y))))
     var rad_px = s.nclamp(s.fmul(eff_rad_m, px_per_m), s.float(1.5), s.float(30.0))
 
     # Include velocity streak tail in screen-space bounding box for `SPARK_STREAK (0)` & `EXHAUST_PLASMA (3)`
@@ -647,8 +648,8 @@ def gpu_particle_sim_and_bin_shader() -> List[UInt32]:
     var tvz = s.nmax(near_z, emit_vec3_dot(s, trx, try_v, trz, fwd_x, fwd_y, fwd_z))
     var tvx = emit_vec3_dot(s, trx, try_v, trz, rgt_x, rgt_y, rgt_z)
     var tvy = emit_vec3_dot(s, trx, try_v, trz, up_x, up_y, up_z)
-    var tu_s = s.fma(s.fdiv(tvx, s.fmul(tvz, tan_x)), s.float(0.5), s.float(0.5))
-    var tv_s = s.fma(s.fneg(s.fdiv(tvy, s.fmul(tvz, tan_y))), s.float(0.5), s.float(0.5))
+    var tu_s = s.fma(s.fdiv(tvx, s.fmul(emit_projection_scale(s, b_globals, tvz), tan_x)), s.float(0.5), s.float(0.5))
+    var tv_s = s.fma(s.fneg(s.fdiv(tvy, s.fmul(emit_projection_scale(s, b_globals, tvz), tan_y))), s.float(0.5), s.float(0.5))
     # Cap screen tail length to 42 px so tile span stays compact
     var dx_tl = s.nclamp(s.fsub( s.fmul(tu_s, fw), cx_px), s.float(-42.0), s.float(42.0))
     var dy_tl = s.nclamp(s.fsub( s.fmul(tv_s, fh), cy_px), s.float(-42.0), s.float(42.0))
@@ -802,10 +803,10 @@ def gpu_particle_tile_composite_shader() -> List[UInt32]:
     var vz_p = s.nmax(near_z, emit_vec3_dot(s, rx_p, ry_p, rz_p, fwd_x, fwd_y, fwd_z))
     var vx_p = emit_vec3_dot(s, rx_p, ry_p, rz_p, rgt_x, rgt_y, rgt_z)
     var vy_p = emit_vec3_dot(s, rx_p, ry_p, rz_p, up_x, up_y, up_z)
-    var cx_s = s.fmul(s.fma(s.fdiv(vx_p, s.fmul(vz_p, tan_x)), s.float(0.5), s.float(0.5)), fw)
-    var cy_s = s.fmul(s.fma(s.fneg(s.fdiv(vy_p, s.fmul(vz_p, tan_y))), s.float(0.5), s.float(0.5)), fh)
+    var cx_s = s.fmul(s.fma(s.fdiv(vx_p, s.fmul(emit_projection_scale(s, b_globals, vz_p), tan_x)), s.float(0.5), s.float(0.5)), fw)
+    var cy_s = s.fmul(s.fma(s.fneg(s.fdiv(vy_p, s.fmul(emit_projection_scale(s, b_globals, vz_p), tan_y))), s.float(0.5), s.float(0.5)), fh)
 
-    var px_per_m = s.fdiv(fh, s.nmax(s.float(0.05), s.fmul(s.float(2.0), s.fmul(vz_p, tan_y))))
+    var px_per_m = s.fdiv(fh, s.nmax(s.float(0.05), s.fmul(s.float(2.0), s.fmul(emit_projection_scale(s, b_globals, vz_p), tan_y))))
     var rad_px = s.nclamp(s.fmul(eff_rad_m, px_per_m), s.float(1.35), s.float(30.0))
 
     var tx_s = s.fvar(cx_s)
@@ -821,8 +822,8 @@ def gpu_particle_tile_composite_shader() -> List[UInt32]:
     var tvz = s.nmax(near_z, emit_vec3_dot(s, trx, try_v, trz, fwd_x, fwd_y, fwd_z))
     var tvx = emit_vec3_dot(s, trx, try_v, trz, rgt_x, rgt_y, rgt_z)
     var tvy = emit_vec3_dot(s, trx, try_v, trz, up_x, up_y, up_z)
-    var tu_p = s.fmul(s.fma(s.fdiv(tvx, s.fmul(tvz, tan_x)), s.float(0.5), s.float(0.5)), fw)
-    var tv_p = s.fmul(s.fma(s.fneg(s.fdiv(tvy, s.fmul(tvz, tan_y))), s.float(0.5), s.float(0.5)), fh)
+    var tu_p = s.fmul(s.fma(s.fdiv(tvx, s.fmul(emit_projection_scale(s, b_globals, tvz), tan_x)), s.float(0.5), s.float(0.5)), fw)
+    var tv_p = s.fmul(s.fma(s.fneg(s.fdiv(tvy, s.fmul(emit_projection_scale(s, b_globals, tvz), tan_y))), s.float(0.5), s.float(0.5)), fh)
     var dx_tl = s.nclamp(s.fsub(tu_p, cx_s), s.float(-42.0), s.float(42.0))
     var dy_tl = s.nclamp(s.fsub(tv_p, cy_s), s.float(-42.0), s.float(42.0))
     s.store(tx_s, s.fadd(cx_s, dx_tl))

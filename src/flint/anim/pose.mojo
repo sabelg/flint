@@ -354,8 +354,45 @@ struct SkeletonInstance(Copyable, Movable):
             guard += 1
         return rot.normalized()
 
-    def offset_node(mut self, node: Int, model_delta: Vec3, model: NativeModel):
-        """Moves a joint in `self.pose` by a model-space offset without mutating `model`."""
+    def pose_global_position(self, node: Int) -> Vec3:
+        """Model-space joint position computed directly from `self.pose` + `self.parents`
+        (including parent scales) without requiring a full `update_matrices()` pass."""
+        if node < 0 or node >= self.pose.count():
+            return Vec3()
+        var pos = Vec3()
+        var cur = node
+        var guard = 0
+        while cur >= 0 and guard < 128:
+            var s = self.pose.s[cur]
+            pos = Vec3(pos.x * s.x, pos.y * s.y, pos.z * s.z)
+            pos = self.pose.t[cur] + self.pose.r[cur].rotate(pos)
+            cur = self.parents[cur] if cur < len(self.parents) else -1
+            guard += 1
+        return pos
+
+    def global_scale(self, node: Int) -> Vec3:
+        """Accumulated world scale of `node` computed directly from `self.pose.s` + `self.parents`."""
+        if node < 0 or node >= self.pose.count():
+            return Vec3(1.0, 1.0, 1.0)
+        var sc = Vec3(1.0, 1.0, 1.0)
+        var cur = node
+        var guard = 0
+        while cur >= 0 and guard < 128:
+            var s = self.pose.s[cur]
+            sc = Vec3(sc.x * s.x, sc.y * s.y, sc.z * s.z)
+            cur = self.parents[cur] if cur < len(self.parents) else -1
+            guard += 1
+        return sc
+
+    def offset_node(
+        mut self,
+        node: Int,
+        model_delta: Vec3,
+        model: NativeModel,
+        update_mats: Bool = True,
+    ):
+        """Moves a joint in `self.pose` by a model-space offset (accounting for parent world
+        rotation and parent world scale) without mutating `model`."""
         self.ensure_topology(model)
         if node < 0 or node >= self.node_count:
             return
@@ -363,10 +400,23 @@ struct SkeletonInstance(Copyable, Movable):
         var local = model_delta
         if parent >= 0:
             local = self.global_rotation(parent).conjugate().rotate(model_delta)
+            var pscale = self.global_scale(parent)
+            local = Vec3(
+                local.x / pscale.x if abs(pscale.x) > Float32(1.0e-6) else local.x,
+                local.y / pscale.y if abs(pscale.y) > Float32(1.0e-6) else local.y,
+                local.z / pscale.z if abs(pscale.z) > Float32(1.0e-6) else local.z,
+            )
         self.pose.t[node] = self.pose.t[node] + local
-        self.update_matrices(model)
+        if update_mats:
+            self.update_matrices(model)
 
-    def rotate_node_model(mut self, node: Int, rotation: Quat, model: NativeModel):
+    def rotate_node_model(
+        mut self,
+        node: Int,
+        rotation: Quat,
+        model: NativeModel,
+        update_mats: Bool = True,
+    ):
         """Turns a joint in `self.pose` by a model-space rotation without mutating `model`."""
         self.ensure_topology(model)
         if node < 0 or node >= self.node_count:
@@ -375,7 +425,8 @@ struct SkeletonInstance(Copyable, Movable):
         var parent_rot = self.global_rotation(parent) if parent >= 0 else Quat()
         var local_delta = parent_rot.conjugate().multiply(rotation).multiply(parent_rot)
         self.pose.r[node] = local_delta.multiply(self.pose.r[node]).normalized()
-        self.update_matrices(model)
+        if update_mats:
+            self.update_matrices(model)
 
     def solve_two_bone(
         mut self,
@@ -386,14 +437,15 @@ struct SkeletonInstance(Copyable, Movable):
         pole_pos: Vec3,
         model: NativeModel,
         weight: Float32 = 1.0,
+        update_mats: Bool = True,
     ):
         """Solves pole-tracked two-bone IK directly on `self.pose` without mutating `model`."""
         self.ensure_topology(model)
         if upper < 0 or middle < 0 or end < 0 or weight <= Float32(0.0):
             return
-        var a = self.global_position(upper)
-        var b = self.global_position(middle)
-        var c = self.global_position(end)
+        var a = self.pose_global_position(upper)
+        var b = self.pose_global_position(middle)
+        var c = self.pose_global_position(end)
         var goal = c + (target - c) * min(Float32(1.0), weight)
         var res = solve_two_bone_pole(
             a, b, c, goal, pole_pos,
@@ -402,7 +454,8 @@ struct SkeletonInstance(Copyable, Movable):
         )
         self.pose.r[upper] = self.pose.r[upper].multiply(res[0]).normalized()
         self.pose.r[middle] = self.pose.r[middle].multiply(res[1]).normalized()
-        self.update_matrices(model)
+        if update_mats:
+            self.update_matrices(model)
 
 
 def write_pose(mut model: NativeModel, pose: Pose):

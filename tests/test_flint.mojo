@@ -12,6 +12,8 @@ Verifies:
 """
 from std.ffi import external_call
 from std.testing import assert_equal, assert_true
+from test_glb_rig_roundtrip import test_glb_rig_roundtrip
+from test_sketch_prop_physics import test_sketch_prop_physics
 from flint.core.math import Vec3
 from flint.core.ecs import (
     FLINT_MAGIC, EntityHandle, ArchetypeRegistry, ArchetypeSlots, SimdColumn, run_parallel_ctx,
@@ -264,6 +266,7 @@ def test_write_once_dual_gpu_kernel_codegen() raises:
 
 
 def test_broadphase_canvas_and_flip() raises:
+    test_sketch_prop_physics()
     var bp = BroadphaseInput()
     var filt = CollisionFilter()
     bp.add(Vec3(0.0, 0.0, 0.0), Vec3(2.0, 2.0, 2.0), True, True, filt)
@@ -292,6 +295,7 @@ def test_broadphase_canvas_and_flip() raises:
 
 
 def test_glb_pbr_and_ttf() raises:
+    test_glb_rig_roundtrip()
     # 1. Build a multi-node curved PBR NativeModel with RGBA texture and round-trip through GLB 2.0
     var model = NativeModel()
     var tex = NativeTexture()

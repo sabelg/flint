@@ -137,22 +137,10 @@ def default_budget_mib(tag: Int) -> Float32:
 # The mapping (dynamic OS allocation via lock-free global control block)
 # ---------------------------------------------------------------------------
 
-def _memory_on_exit(ctrl: Int) abi("C"):
-    if ctrl == 0:
-        return
-    var base_ptr = Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=ctrl)
-    while True:
-        var cur = base_ptr[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()
-        if cur == 0:
-            break
-        var expected = cur
-        if base_ptr[unsafe_offset=0].compare_exchange[
-            failure_ordering=Ordering.RELAXED, success_ordering=Ordering.SEQUENTIAL
-        ](expected, Int64(0)):
-            external_call["free", NoneType](Int(cur))
-            break
-    external_call["free", NoneType](ctrl)
-
+# Control block layout (64B aligned, process-immortal so worker threads and late
+# destructors can never hit a use-after-free during shutdown or process teardown):
+#   slot 0 (offset 0): active_base (0 = shut down, 1 = installing, >1 = published base)
+#   slot 1 (offset 8): backing_blk (16 KiB counter block, allocated once and retained)
 
 def _init_memory_ctrl() -> Int:
     var ctrl = external_call["aligned_alloc", Int](Int(64), Int(64))
@@ -161,7 +149,6 @@ def _init_memory_ctrl() -> Int:
     var p = Pointer[Int64, origin=MutAnyOrigin](unsafe_from_address=ctrl)
     for i in range(8):
         p[unsafe_offset=i] = 0
-    _ = external_call["__cxa_atexit", Int32](_memory_on_exit, ctrl, Int(0))
     return ctrl
 
 
@@ -192,7 +179,22 @@ def memory_base() -> Int:
     var ctrl = _memory_ctrl_addr()
     if ctrl == 0:
         return 0
-    return Int(Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=ctrl)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+    var v = Int(
+        Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=ctrl)[
+            unsafe_offset=0
+        ].load[ordering=Ordering.ACQUIRE]()
+    )
+    return v if v > 1 else 0
+
+
+@always_inline
+def _mem_word_at(base: Int, offset: Int) -> Pointer[Atomic[Int64], origin=MutAnyOrigin]:
+    return Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=base + offset)
+
+
+@always_inline
+def _tag_word_at(base: Int, tag: Int, field: Int) -> Pointer[Atomic[Int64], origin=MutAnyOrigin]:
+    return _mem_word_at(base, W_TAGS + tag * TAG_STRIDE + field)
 
 
 @always_inline
@@ -210,7 +212,7 @@ def memory_ready() -> Bool:
     var base = memory_base()
     if base == 0:
         return False
-    var magic = Int(Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=base + W_MAGIC)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+    var magic = Int(_mem_word_at(base, W_MAGIC)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
     return magic == MEMORY_MAGIC or magic == 0
 
 
@@ -219,41 +221,51 @@ def memory_install() -> Bool:
     var ctrl = _memory_ctrl_addr_or_create()
     if ctrl == 0:
         return False
-    var base_ptr = Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=ctrl)
-    var existing = Int(base_ptr[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
-    if existing != 0:
-        var magic = Int(Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=existing + W_MAGIC)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
-        return magic == MEMORY_MAGIC or magic == 0
-    var blk = external_call["aligned_alloc", Int](Int(64), Int(MEMORY_BYTES))
-    if blk == 0:
-        return False
-    var p = Pointer[Int64, origin=MutAnyOrigin](unsafe_from_address=blk)
-    for i in range(MEMORY_BYTES // 8):
-        p[unsafe_offset=i] = 0
-    Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=blk + W_MAGIC)[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(MEMORY_MAGIC))
-    var expected = Int64(0)
-    if not base_ptr[unsafe_offset=0].compare_exchange[
-        failure_ordering=Ordering.RELAXED, success_ordering=Ordering.SEQUENTIAL
-    ](expected, Int64(blk)):
-        external_call["free", NoneType](blk)
-    return memory_ready()
+    var active_ptr = Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=ctrl)
+    var backing_ptr = Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=ctrl + 8)
+    while True:
+        var cur = Int(active_ptr[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+        if cur > 1:
+            var magic = Int(_mem_word_at(cur, W_MAGIC)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+            return magic == MEMORY_MAGIC or magic == 0
+        if cur == 1:
+            continue
+        var expected = Int64(0)
+        if active_ptr[unsafe_offset=0].compare_exchange[
+            failure_ordering=Ordering.RELAXED, success_ordering=Ordering.SEQUENTIAL
+        ](expected, Int64(1)):
+            var blk = Int(backing_ptr[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+            if blk == 0:
+                blk = external_call["aligned_alloc", Int](Int(64), Int(MEMORY_BYTES))
+                if blk == 0:
+                    active_ptr[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(0))
+                    return False
+                backing_ptr[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(blk))
+            var p = Pointer[Int64, origin=MutAnyOrigin](unsafe_from_address=blk)
+            for i in range(MEMORY_BYTES // 8):
+                p[unsafe_offset=i] = 0
+            _mem_word_at(blk, W_MAGIC)[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(MEMORY_MAGIC))
+            active_ptr[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(blk))
+            return True
 
 
 def memory_shutdown():
-    """Free the process memory tracker early (idempotent with __cxa_atexit)."""
+    """Disables the process memory tracker without freeing the immortal control/counter blocks,
+    so concurrent worker threads and late destructors never suffer a use-after-free."""
     var ctrl = _memory_ctrl_addr()
     if ctrl == 0:
         return
-    var base_ptr = Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=ctrl)
+    var active_ptr = Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=ctrl)
     while True:
-        var cur = base_ptr[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()
+        var cur = active_ptr[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()
         if cur == 0:
             return
+        if cur == 1:
+            continue
         var expected = cur
-        if base_ptr[unsafe_offset=0].compare_exchange[
+        if active_ptr[unsafe_offset=0].compare_exchange[
             failure_ordering=Ordering.RELAXED, success_ordering=Ordering.SEQUENTIAL
         ](expected, Int64(0)):
-            external_call["free", NoneType](Int(cur))
             return
 
 
@@ -314,9 +326,12 @@ def mem_add_domain(vram: Bool, delta: Int):
 
 
 def mem_get(tag: Int, field: Int) -> Int:
-    if tag < 0 or tag >= MEM_TAGS or not memory_ready():
+    if tag < 0 or tag >= MEM_TAGS:
         return 0
-    return Int(tag_word(tag, field)[unsafe_offset=0].load())
+    var base = memory_base()
+    if base == 0:
+        return 0
+    return Int(_tag_word_at(base, tag, field)[unsafe_offset=0].load())
 
 
 def mem_live(tag: Int) -> Int:
@@ -333,19 +348,21 @@ def mem_count(tag: Int) -> Int:
 
 def mem_total(offset: Int) -> Int:
     """W_CPU_LIVE, W_CPU_PEAK, W_GPU_LIVE, ... or 0 untracked."""
-    if not memory_ready():
+    var base = memory_base()
+    if base == 0:
         return 0
-    return Int(mem_word(offset)[unsafe_offset=0].load())
+    return Int(_mem_word_at(base, offset)[unsafe_offset=0].load())
 
 
 def mem_reset_peaks():
     """Every peak back to what is live now: the start of a measured stretch."""
-    if not memory_ready():
+    var base = memory_base()
+    if base == 0:
         return
     for tag in range(MEM_TAGS):
-        tag_word(tag, T_PEAK)[unsafe_offset=0].store(tag_word(tag, T_LIVE)[unsafe_offset=0].load())
+        _tag_word_at(base, tag, T_PEAK)[unsafe_offset=0].store(_tag_word_at(base, tag, T_LIVE)[unsafe_offset=0].load())
     for offset in [W_CPU_LIVE, W_GPU_LIVE, W_VRAM_LIVE, W_GTT_LIVE]:
-        mem_word(offset + 8)[unsafe_offset=0].store(mem_word(offset)[unsafe_offset=0].load())
+        _mem_word_at(base, offset + 8)[unsafe_offset=0].store(_mem_word_at(base, offset)[unsafe_offset=0].load())
 
 
 # ---------------------------------------------------------------------------
@@ -354,7 +371,9 @@ def mem_reset_peaks():
 
 def mem_set_budget(tag: Int, bytes: Int):
     if tag >= 0 and tag < MEM_TAGS and memory_install():
-        tag_word(tag, T_BUDGET)[unsafe_offset=0].store(Int64(max(0, bytes)))
+        var base = memory_base()
+        if base != 0:
+            _tag_word_at(base, tag, T_BUDGET)[unsafe_offset=0].store(Int64(max(0, bytes)))
 
 
 def mem_budget(tag: Int) -> Int:
@@ -370,18 +389,21 @@ def memory_check_budgets() -> List[Int]:
     """Tags that went over their budget since the last check (each crossing is
     reported once, until the tag is back under). Main thread, once per frame."""
     var crossed = List[Int]()
-    if not memory_ready():
+    var base = memory_base()
+    if base == 0:
         return crossed^
     for tag in range(MEM_TAGS):
-        var over = mem_over_budget(tag)
-        var was = tag_word(tag, T_OVER)[unsafe_offset=0].load() != 0
+        var budget = Int(_tag_word_at(base, tag, T_BUDGET)[unsafe_offset=0].load())
+        var live = Int(_tag_word_at(base, tag, T_LIVE)[unsafe_offset=0].load())
+        var over = budget > 0 and live > budget
+        var was = _tag_word_at(base, tag, T_OVER)[unsafe_offset=0].load() != 0
         if over and not was:
-            tag_word(tag, T_OVER)[unsafe_offset=0].store(1)
-            _ = tag_word(tag, T_BREACHES)[unsafe_offset=0].fetch_add(1)
-            _ = mem_word(W_BREACHES)[unsafe_offset=0].fetch_add(1)
+            _tag_word_at(base, tag, T_OVER)[unsafe_offset=0].store(1)
+            _ = _tag_word_at(base, tag, T_BREACHES)[unsafe_offset=0].fetch_add(1)
+            _ = _mem_word_at(base, W_BREACHES)[unsafe_offset=0].fetch_add(1)
             crossed.append(tag)
         elif not over and was:
-            tag_word(tag, T_OVER)[unsafe_offset=0].store(0)
+            _tag_word_at(base, tag, T_OVER)[unsafe_offset=0].store(0)
     return crossed^
 
 

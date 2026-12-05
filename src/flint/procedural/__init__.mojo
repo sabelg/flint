@@ -5,8 +5,54 @@ Re-exports all public procedural modeling primitives across:
   - `loft_bevel`: Beveled 2D extrusions, lathed 5-spoke wheels/brakes, and Wang Double-Reflection RMF spline lofts
   - `foliage`: `512x512` botanical alpha-cutout leaf/needle/frond atlases, fissured bark, gnarled trees & understory shrubs
   - `crowd_rig`: 3-submesh `16`-bone rigged SubD `Cyber-Enforcer` mech & `12`-pose multi-tone humanoid crowd bank
-  - `arch_kit`: Clean back-wall `4x4` WindowBox atlas, `8` `512x512` cyber billboards & emissive-split urban kits.
+  - `arch_kit`: Clean back-wall `4x4` WindowBox atlas, `8` `512x512` cyber billboards & emissive-split urban kits
+  - `noise`: Pure-Mojo deterministic `simplex2d`/`3d`, `fbm`, `ridged`, `voronoi`, `worley`
+  - `shapes`: Parametric primitives, spline/profile generators, and mesh sculpting/composition ops
+  - `textures`: `TexCanvas`, pattern/noise generators, PBR map baking, 1-call upload & `mat_*` presets.
 """
+from flint.procedural.noise import (
+    simplex2d,
+    simplex3d,
+    fbm2d,
+    fbm3d,
+    fbm,
+    ridged2d,
+    ridged3d,
+    ridged,
+    voronoi2d,
+    voronoi3d,
+    voronoi,
+    worley2d,
+    worley3d,
+    worley,
+)
+from flint.procedural.shapes import (
+    HeightFn,
+    TubeRadiusFn,
+    DisplaceFn,
+    box,
+    sphere,
+    icosahedron,
+    cylinder,
+    cone,
+    torus,
+    torus_knot,
+    capsule,
+    disc,
+    grid,
+    lathe,
+    extrude,
+    tube,
+    tube_var,
+    heightfield,
+    displace,
+    twist,
+    bend,
+    taper,
+    merge,
+    recompute_normals,
+    subdivide,
+)
 from flint.procedural.subd import (
     SubdCage,
     creased_subdivide,
@@ -62,4 +108,21 @@ from flint.procedural.arch_kit import (
     build_street_bollard_and_grate_parts,
     build_transit_shelter,
     build_transit_shelter_parts,
+)
+from flint.procedural.textures import (
+    TEX_KIND_ALBEDO,
+    TEX_KIND_NORMAL,
+    TEX_KIND_ORM,
+    BakedPbrMaps,
+    TexCanvas,
+    bake_pbr_maps,
+    height_to_normal,
+    mat_clay,
+    mat_clearcoat,
+    mat_emissive,
+    mat_glass,
+    mat_iridescent,
+    mat_pbr,
+    mat_subsurface,
+    mat_toon,
 )

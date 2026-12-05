@@ -29,6 +29,10 @@ comptime WIRE_FLAG_ENCRYPTED: UInt8 = 0x40
 comptime IPV6_SAFE_MTU_BYTES: Int = 1180
 comptime MAX_FRAGMENT_PAYLOAD_BYTES: Int = 1024
 comptime MAX_RELIABLE_FRAG_COUNT: Int = 4096
+comptime MAX_UNORDERED_FRAG_COUNT: Int = 64
+comptime MAX_UNORDERED_ASSEMBLIES: Int = 16
+comptime MAX_UNORDERED_ASSEMBLY_BYTES: Int = 256 * 1024
+comptime UNORDERED_ASSEMBLY_IDLE_MS: Float64 = 5000.0
 comptime MAX_RELIABLE_MESSAGE_BYTES: Int = 4 * 1024 * 1024
 comptime MAX_INCOMING_RELIABLE_MESSAGES: Int = 256
 comptime MAX_INCOMING_RELIABLE_BYTES: Int = 8 * 1024 * 1024
@@ -43,8 +47,9 @@ comptime CHAN_HANDSHAKE_INIT: UInt8 = 5
 comptime CHAN_HANDSHAKE_COOKIE: UInt8 = 6
 comptime CHAN_HANDSHAKE_ECHO: UInt8 = 7
 
-comptime _SENT_TRACK_SIZE: Int = 256
-comptime _RELIABLE_WINDOW: Int = 256
+comptime _SENT_TRACK_SIZE: Int = 1024
+comptime _RELIABLE_WINDOW: Int = 128
+comptime _RELIABLE_MAX_IN_FLIGHT: Int = 64  # Matches 64-bit SACK coverage (cum_ack + 1..64)
 comptime _FRAG_HEADER_BYTES: Int = 14
 
 
@@ -139,6 +144,7 @@ struct _SentPacketRecord(Copyable, ImplicitlyCopyable, Movable):
     var acked: Bool
     var sent_time_ms: Float64
     var has_rel_frag: Bool
+    var is_unord_frag: Bool
     var rel_seq: UInt16
 
     def __init__(out self):
@@ -147,6 +153,7 @@ struct _SentPacketRecord(Copyable, ImplicitlyCopyable, Movable):
         self.acked = False
         self.sent_time_ms = 0.0
         self.has_rel_frag = False
+        self.is_unord_frag = False
         self.rel_seq = 0
 
 
@@ -200,7 +207,9 @@ struct _UnorderedAssembly(Copyable, Movable):
     var frag_count: UInt16
     var received_count: Int
     var total_bytes: Int
-    var frag_got: List[Bool]
+    var last_rx_ms: Float64
+    var frag_mask: UInt64
+    var frag_indices: List[UInt16]
     var frag_data: List[List[UInt8]]
 
     def __init__(out self):
@@ -209,8 +218,21 @@ struct _UnorderedAssembly(Copyable, Movable):
         self.frag_count = 0
         self.received_count = 0
         self.total_bytes = 0
-        self.frag_got = List[Bool]()
+        self.last_rx_ms = 0.0
+        self.frag_mask = 0
+        self.frag_indices = List[UInt16]()
         self.frag_data = List[List[UInt8]]()
+
+    def clear_slot(mut self):
+        self.active = False
+        self.msg_id = 0
+        self.frag_count = 0
+        self.received_count = 0
+        self.total_bytes = 0
+        self.last_rx_ms = 0.0
+        self.frag_mask = 0
+        self.frag_indices.clear()
+        self.frag_data.clear()
 
 
 struct NetChannel(Movable):
@@ -236,6 +258,7 @@ struct NetChannel(Movable):
     # Optional ChaCha20-Poly1305 AEAD with 64-bit replay-protected nonces
     var crypto_enabled: Bool
     var aead_key: AeadKey
+    var aead_rx_key: AeadKey
     var tx_nonce: UInt64
     var rx_replay: ReplayWindow64
     var crypto_auth_failures: Int
@@ -255,7 +278,7 @@ struct NetChannel(Movable):
     var incoming_unreliable_raw: List[List[UInt8]]
     var incoming_unreliable_raw_head: Int
 
-    # Reliable-ordered & unordered sliding window & fragmentation state
+    # Reliable-ordered sliding window & fragmentation state
     var next_msg_id: UInt16
     var next_send_rel_seq: UInt16
     var oldest_unacked_rel_seq: UInt16
@@ -268,10 +291,23 @@ struct NetChannel(Movable):
     var incoming_reliable: List[List[UInt8]]
     var incoming_reliable_head: Int
     var incoming_reliable_bytes: Int
+
+    # Independent reliable-unordered sequence/window track (never HoL-blocked by ordered stalls)
+    var next_unord_msg_id: UInt16
+    var next_send_unord_seq: UInt16
+    var oldest_unacked_unord_seq: UInt16
+    var out_unord_frags: List[_ReliableOutFrag]
+    var pending_unord_queue: List[_ReliableOutFrag]
+    var pending_unord_head: Int
+
+    var next_expected_unord_seq: UInt16
+    var in_unord_received: List[Bool]
+    var in_unord_seqs: List[UInt16]
     var incoming_reliable_unordered: List[List[UInt8]]
     var incoming_reliable_unordered_head: Int
     var incoming_reliable_unordered_bytes: Int
     var unordered_assemblies: List[_UnorderedAssembly]
+    var unordered_assembly_bytes: Int
     var needs_ack_flush: Bool
 
     # Reassembly staging for current head message
@@ -313,6 +349,7 @@ struct NetChannel(Movable):
 
         self.crypto_enabled = False
         self.aead_key = AeadKey()
+        self.aead_rx_key = AeadKey()
         self.tx_nonce = 1
         self.rx_replay = ReplayWindow64()
         self.crypto_auth_failures = 0
@@ -352,10 +389,23 @@ struct NetChannel(Movable):
         self.incoming_reliable = List[List[UInt8]]()
         self.incoming_reliable_head = 0
         self.incoming_reliable_bytes = 0
+
+        self.next_unord_msg_id = 0
+        self.next_send_unord_seq = 0
+        self.oldest_unacked_unord_seq = 0
+        self.out_unord_frags = List[_ReliableOutFrag]()
+        for _ in range(_RELIABLE_WINDOW):
+            self.out_unord_frags.append(_ReliableOutFrag())
+        self.pending_unord_queue = List[_ReliableOutFrag]()
+        self.pending_unord_head = 0
+        self.next_expected_unord_seq = 0
+        self.in_unord_received = List[Bool](length=_RELIABLE_WINDOW, fill=False)
+        self.in_unord_seqs = List[UInt16](length=_RELIABLE_WINDOW, fill=UInt16(0))
         self.incoming_reliable_unordered = List[List[UInt8]]()
         self.incoming_reliable_unordered_head = 0
         self.incoming_reliable_unordered_bytes = 0
         self.unordered_assemblies = List[_UnorderedAssembly]()
+        self.unordered_assembly_bytes = 0
         self.needs_ack_flush = False
 
         self.assembling_active = False
@@ -376,6 +426,16 @@ struct NetChannel(Movable):
         """Enables ChaCha20-Poly1305 AEAD encryption with 64-bit replay-protected nonces."""
         self.crypto_enabled = True
         self.aead_key = key
+        self.aead_rx_key = key
+        self.tx_nonce = 1
+        self.rx_replay.reset()
+
+    def enable_session_encryption(mut self, tx_key: AeadKey, rx_key: AeadKey):
+        """Enables AEAD with distinct per-direction keys (X25519 + HKDF session keys), so the two
+        directions never share a (key, nonce) pair."""
+        self.crypto_enabled = True
+        self.aead_key = tx_key
+        self.aead_rx_key = rx_key
         self.tx_nonce = 1
         self.rx_replay.reset()
 
@@ -399,6 +459,7 @@ struct NetChannel(Movable):
         now_ms: Float64,
         has_rel: Bool = False,
         rel_seq: UInt16 = 0,
+        is_unord: Bool = False,
     ):
         var slot = Int(wire_seq) & (_SENT_TRACK_SIZE - 1)
         self.sent_records[slot] = _SentPacketRecord()
@@ -409,6 +470,7 @@ struct NetChannel(Movable):
         self.sent_records[slot].acked = False
         self.sent_records[slot].sent_time_ms = now_ms
         self.sent_records[slot].has_rel_frag = has_rel
+        self.sent_records[slot].is_unord_frag = is_unord
         self.sent_records[slot].rel_seq = rel_seq
 
     def _update_rtt(mut self, sample_ms: Float64):
@@ -438,7 +500,10 @@ struct NetChannel(Movable):
             if isfinite(now_ms) and isfinite(self.sent_records[slot].sent_time_ms):
                 self._update_rtt(now_ms - self.sent_records[slot].sent_time_ms)
             if self.sent_records[slot].has_rel_frag:
-                self._mark_rel_seq_acked(self.sent_records[slot].rel_seq)
+                if self.sent_records[slot].is_unord_frag:
+                    self._mark_unord_seq_acked(self.sent_records[slot].rel_seq)
+                else:
+                    self._mark_rel_seq_acked(self.sent_records[slot].rel_seq)
 
     def _mark_rel_seq_acked(mut self, rseq: UInt16):
         var idx = Int(rseq) & (_RELIABLE_WINDOW - 1)
@@ -449,7 +514,7 @@ struct NetChannel(Movable):
             if not self.out_frags[idx].acked:
                 self.out_frags[idx].acked = True
                 # AIMD congestion window growth (slow start -> congestion avoidance)
-                var max_cwnd = Float64(_RELIABLE_WINDOW - 8)
+                var max_cwnd = Float64(_RELIABLE_MAX_IN_FLIGHT)
                 if self.cwnd < self.ssthresh:
                     self.cwnd = min(max_cwnd, self.cwnd + 1.0)
                 else:
@@ -474,6 +539,39 @@ struct NetChannel(Movable):
                 break
         self._promote_pending_frags()
 
+    def _mark_unord_seq_acked(mut self, useq: UInt16):
+        var idx = Int(useq) & (_RELIABLE_WINDOW - 1)
+        if (
+            self.out_unord_frags[idx].active
+            and self.out_unord_frags[idx].rel_seq == useq
+        ):
+            if not self.out_unord_frags[idx].acked:
+                self.out_unord_frags[idx].acked = True
+                var max_cwnd = Float64(_RELIABLE_MAX_IN_FLIGHT)
+                if self.cwnd < self.ssthresh:
+                    self.cwnd = min(max_cwnd, self.cwnd + 1.0)
+                else:
+                    self.cwnd = min(max_cwnd, self.cwnd + 1.0 / max(1.0, self.cwnd))
+        while True:
+            var head_idx = Int(self.oldest_unacked_unord_seq) & (
+                _RELIABLE_WINDOW - 1
+            )
+            if (
+                self.out_unord_frags[head_idx].active
+                and self.out_unord_frags[head_idx].rel_seq
+                == self.oldest_unacked_unord_seq
+                and self.out_unord_frags[head_idx].acked
+            ):
+                self.out_unord_frags[head_idx].active = False
+                self.out_unord_frags[head_idx].acked = False
+                self.out_unord_frags[head_idx].payload.clear()
+                self.oldest_unacked_unord_seq = UInt16(
+                    (Int(self.oldest_unacked_unord_seq) + 1) & 0xFFFF
+                )
+            else:
+                break
+        self._promote_pending_unord_frags()
+
     def _process_remote_acks(
         mut self, ack: UInt16, ack_bits: UInt64, now_ms: Float64
     ):
@@ -484,7 +582,7 @@ struct NetChannel(Movable):
                 self._mark_wire_seq_acked(past_seq, now_ms)
 
     def _record_remote_wire_seq(mut self, seq: UInt16) -> Bool:
-        """Updates the 65-packet `recv_ack_bits` window; returns `False` if duplicate `seq`."""
+        """Updates the 65-packet `recv_ack_bits` window; returns `False` if duplicate or `age > 64`."""
         if not self.has_remote_wire_seq:
             self.has_remote_wire_seq = True
             self.remote_wire_seq = seq
@@ -507,12 +605,14 @@ struct NetChannel(Movable):
             return True
         else:
             var age = Int((Int(self.remote_wire_seq) - Int(seq)) & 0xFFFF)
-            if age >= 1 and age <= 64:
-                var mask = UInt64(1) << UInt64(age - 1)
-                if (self.recv_ack_bits & mask) != 0:
-                    self.duplicate_packets_ignored += 1
-                    return False
-                self.recv_ack_bits |= mask
+            if age < 1 or age > 64:
+                self.duplicate_packets_ignored += 1
+                return False
+            var mask = UInt64(1) << UInt64(age - 1)
+            if (self.recv_ack_bits & mask) != 0:
+                self.duplicate_packets_ignored += 1
+                return False
+            self.recv_ack_bits |= mask
             return True
 
     def _rel_recv_sack_bits(self) -> UInt64:
@@ -521,6 +621,15 @@ struct NetChannel(Movable):
             var s = UInt16((Int(self.next_expected_rel_seq) + 1 + k) & 0xFFFF)
             var slot = Int(s) & (_RELIABLE_WINDOW - 1)
             if self.in_frags[slot].received and self.in_frags[slot].rel_seq == s:
+                bits |= UInt64(1) << UInt64(k)
+        return bits
+
+    def _unord_recv_sack_bits(self) -> UInt64:
+        var bits = UInt64(0)
+        for k in range(64):
+            var s = UInt16((Int(self.next_expected_unord_seq) + 1 + k) & 0xFFFF)
+            var slot = Int(s) & (_RELIABLE_WINDOW - 1)
+            if self.in_unord_received[slot] and self.in_unord_seqs[slot] == s:
                 bits |= UInt64(1) << UInt64(k)
         return bits
 
@@ -550,12 +659,37 @@ struct NetChannel(Movable):
                 if seq_gt(self.next_send_rel_seq, rseq):
                     self._mark_rel_seq_acked(rseq)
 
+    def _process_unord_sack(
+        mut self, cum_unord_ack: UInt16, unord_sack_bits: UInt64
+    ):
+        if seq_gt(cum_unord_ack, self.next_send_unord_seq):
+            return
+        while (
+            seq_gt(cum_unord_ack, self.oldest_unacked_unord_seq)
+            and seq_gt(self.next_send_unord_seq, self.oldest_unacked_unord_seq)
+        ):
+            var prev = self.oldest_unacked_unord_seq
+            var head_idx = Int(prev) & (_RELIABLE_WINDOW - 1)
+            if (
+                not self.out_unord_frags[head_idx].active
+                or self.out_unord_frags[head_idx].rel_seq != prev
+            ):
+                break
+            self._mark_unord_seq_acked(prev)
+            if self.oldest_unacked_unord_seq == prev:
+                break
+        for k in range(64):
+            if ((unord_sack_bits >> UInt64(k)) & UInt64(1)) != 0:
+                var useq = UInt16((Int(cum_unord_ack) + 1 + k) & 0xFFFF)
+                if seq_gt(self.next_send_unord_seq, useq):
+                    self._mark_unord_seq_acked(useq)
+
     def _promote_pending_frags(mut self):
         while self.pending_out_head < len(self.pending_out_queue):
             var in_window = seq_diff(
                 self.next_send_rel_seq, self.oldest_unacked_rel_seq
             )
-            if in_window >= (_RELIABLE_WINDOW - 8):
+            if in_window >= _RELIABLE_MAX_IN_FLIGHT:
                 break
             var frag = self.pending_out_queue[self.pending_out_head].copy()
             self.pending_out_queue[self.pending_out_head].payload.clear()
@@ -586,6 +720,43 @@ struct NetChannel(Movable):
             while len(self.pending_out_queue) > rem:
                 _ = self.pending_out_queue.pop()
             self.pending_out_head = 0
+
+    def _promote_pending_unord_frags(mut self):
+        while self.pending_unord_head < len(self.pending_unord_queue):
+            var in_window = seq_diff(
+                self.next_send_unord_seq, self.oldest_unacked_unord_seq
+            )
+            if in_window >= _RELIABLE_MAX_IN_FLIGHT:
+                break
+            var frag = self.pending_unord_queue[self.pending_unord_head].copy()
+            self.pending_unord_queue[self.pending_unord_head].payload.clear()
+            self.pending_unord_head += 1
+
+            var useq = self.next_send_unord_seq
+            self.next_send_unord_seq = UInt16(
+                (Int(self.next_send_unord_seq) + 1) & 0xFFFF
+            )
+            frag.rel_seq = useq
+            frag.active = True
+            frag.acked = False
+            var slot = Int(useq) & (_RELIABLE_WINDOW - 1)
+            self.out_unord_frags[slot] = frag^
+
+        if self.pending_unord_head >= len(self.pending_unord_queue):
+            self.pending_unord_queue.clear()
+            self.pending_unord_head = 0
+        elif (
+            self.pending_unord_head >= 64
+            and self.pending_unord_head * 2 >= len(self.pending_unord_queue)
+        ):
+            var rem = len(self.pending_unord_queue) - self.pending_unord_head
+            for i in range(rem):
+                self.pending_unord_queue[i] = self.pending_unord_queue[
+                    self.pending_unord_head + i
+                ].copy()
+            while len(self.pending_unord_queue) > rem:
+                _ = self.pending_unord_queue.pop()
+            self.pending_unord_head = 0
 
     def _emit_tx_scratch[
         TransT: NetTransport
@@ -708,11 +879,28 @@ struct NetChannel(Movable):
             return False
         var total = len(message)
         var frag_count = max(1, (total + max_chunk - 1) // max_chunk)
-        if frag_count > MAX_RELIABLE_FRAG_COUNT or total > MAX_RELIABLE_MESSAGE_BYTES:
-            return False
+        if unordered:
+            if (
+                frag_count > MAX_UNORDERED_FRAG_COUNT
+                or total > MAX_UNORDERED_ASSEMBLY_BYTES
+            ):
+                return False
+        else:
+            if (
+                frag_count > MAX_RELIABLE_FRAG_COUNT
+                or total > MAX_RELIABLE_MESSAGE_BYTES
+            ):
+                return False
 
-        var msg_id = self.next_msg_id
-        self.next_msg_id = UInt16((Int(self.next_msg_id) + 1) & 0xFFFF)
+        var msg_id: UInt16
+        if unordered:
+            msg_id = self.next_unord_msg_id
+            self.next_unord_msg_id = UInt16(
+                (Int(self.next_unord_msg_id) + 1) & 0xFFFF
+            )
+        else:
+            msg_id = self.next_msg_id
+            self.next_msg_id = UInt16((Int(self.next_msg_id) + 1) & 0xFFFF)
 
         for f in range(frag_count):
             var start = f * max_chunk
@@ -725,9 +913,15 @@ struct NetChannel(Movable):
             frag.payload = List[UInt8](capacity=max(1, end - start))
             for k in range(start, end):
                 frag.payload.append(message[k])
-            self.pending_out_queue.append(frag^)
+            if unordered:
+                self.pending_unord_queue.append(frag^)
+            else:
+                self.pending_out_queue.append(frag^)
 
-        self._promote_pending_frags()
+        if unordered:
+            self._promote_pending_unord_frags()
+        else:
+            self._promote_pending_frags()
         return True
 
     def send_reliable(mut self, message: List[UInt8]) -> Bool:
@@ -736,21 +930,17 @@ struct NetChannel(Movable):
         return self._queue_reliable_impl(message, False)
 
     def send_reliable_unordered(mut self, message: List[UInt8]) -> Bool:
-        """Queues a reliable-unordered message delivered immediately on arrival without HoL blocking."""
+        """Queues a reliable-unordered message on an independent sequence/window track so ordered
+        stalls never HoL-block unordered delivery."""
         return self._queue_reliable_impl(message, True)
 
     def _send_one_reliable_frag[
         TransT: NetTransport
     ](mut self, slot: Int, mut transport: TransT, now_ms: Float64) -> Bool:
         self.tx_scratch.clear()
-        var chan_kind = (
-            CHAN_RELIABLE_UNORDERED
-            if self.out_frags[slot].unordered
-            else CHAN_RELIABLE_ORDERED
-        )
-        var hdr = self._make_header(chan_kind)
+        var hdr = self._make_header(CHAN_RELIABLE_ORDERED)
         hdr.write_into(self.tx_scratch)
-        # Piggyback reliable cumulative + selective ACK + fragment metadata (`20` bytes)
+        # Piggyback ordered cumulative + selective ACK + fragment metadata (`20` bytes)
         _put_u16(self.tx_scratch, self.next_expected_rel_seq)
         _put_u64(self.tx_scratch, self._rel_recv_sack_bits())
         _put_u16(self.tx_scratch, self.out_frags[slot].rel_seq)
@@ -768,7 +958,39 @@ struct NetChannel(Movable):
         if isfinite(now_ms):
             self.out_frags[slot].last_sent_ms = now_ms
         self._record_sent_packet(
-            hdr.seq, now_ms, True, self.out_frags[slot].rel_seq
+            hdr.seq, now_ms, True, self.out_frags[slot].rel_seq, False
+        )
+        var ok = self._emit_tx_scratch(transport, False)
+        if ok:
+            self.packets_sent += 1
+            self.needs_ack_flush = False
+        return ok
+
+    def _send_one_unord_frag[
+        TransT: NetTransport
+    ](mut self, slot: Int, mut transport: TransT, now_ms: Float64) -> Bool:
+        self.tx_scratch.clear()
+        var hdr = self._make_header(CHAN_RELIABLE_UNORDERED)
+        hdr.write_into(self.tx_scratch)
+        # Piggyback unordered cumulative + selective ACK + fragment metadata (`20` bytes)
+        _put_u16(self.tx_scratch, self.next_expected_unord_seq)
+        _put_u64(self.tx_scratch, self._unord_recv_sack_bits())
+        _put_u16(self.tx_scratch, self.out_unord_frags[slot].rel_seq)
+        _put_u16(self.tx_scratch, self.out_unord_frags[slot].msg_id)
+        _put_u16(self.tx_scratch, self.out_unord_frags[slot].frag_idx)
+        _put_u16(self.tx_scratch, self.out_unord_frags[slot].frag_count)
+        var plen = len(self.out_unord_frags[slot].payload)
+        _put_u16(self.tx_scratch, UInt16(plen))
+        for i in range(plen):
+            self.tx_scratch.append(self.out_unord_frags[slot].payload[i])
+
+        if self.out_unord_frags[slot].send_count > 0:
+            self.retransmissions += 1
+        self.out_unord_frags[slot].send_count += 1
+        if isfinite(now_ms):
+            self.out_unord_frags[slot].last_sent_ms = now_ms
+        self._record_sent_packet(
+            hdr.seq, now_ms, True, self.out_unord_frags[slot].rel_seq, True
         )
         var ok = self._emit_tx_scratch(transport, False)
         if ok:
@@ -784,10 +1006,51 @@ struct NetChannel(Movable):
         hdr.write_into(self.tx_scratch)
         _put_u16(self.tx_scratch, self.next_expected_rel_seq)
         _put_u64(self.tx_scratch, self._rel_recv_sack_bits())
+        _put_u16(self.tx_scratch, self.next_expected_unord_seq)
+        _put_u64(self.tx_scratch, self._unord_recv_sack_bits())
         self._record_sent_packet(hdr.seq, now_ms)
         if self._emit_tx_scratch(transport, False):
             self.packets_sent += 1
         self.needs_ack_flush = False
+
+    def _free_unordered_slot(mut self, slot: Int):
+        if slot < 0 or slot >= len(self.unordered_assemblies):
+            return
+        if self.unordered_assemblies[slot].active:
+            self.unordered_assembly_bytes = max(
+                0,
+                self.unordered_assembly_bytes
+                - self.unordered_assemblies[slot].total_bytes,
+            )
+            self.unordered_assemblies[slot].clear_slot()
+
+    def _expire_unordered_assemblies(mut self, now_ms: Float64):
+        if not isfinite(now_ms):
+            return
+        for i in range(len(self.unordered_assemblies)):
+            if self.unordered_assemblies[i].active:
+                var last_t = self.unordered_assemblies[i].last_rx_ms
+                if (
+                    isfinite(last_t)
+                    and (now_ms - last_t) >= UNORDERED_ASSEMBLY_IDLE_MS
+                ):
+                    self._free_unordered_slot(i)
+
+    def _evict_lru_unordered_assembly(mut self, exclude_slot: Int) -> Int:
+        """Evicts the least-recently-updated active unordered assembly slot (excluding
+        `exclude_slot`). Returns the freed slot index, or `-1` if none could be evicted."""
+        var victim = -1
+        var oldest_ms = Float64(1.0e300)
+        for i in range(len(self.unordered_assemblies)):
+            if i == exclude_slot or not self.unordered_assemblies[i].active:
+                continue
+            var t = self.unordered_assemblies[i].last_rx_ms
+            if victim < 0 or t < oldest_ms:
+                victim = i
+                oldest_ms = t
+        if victim >= 0:
+            self._free_unordered_slot(victim)
+        return victim
 
     def _deliver_unordered_frag(
         mut self,
@@ -796,29 +1059,46 @@ struct NetChannel(Movable):
         frag_cnt: UInt16,
         payload_ptr: Int,
         plen: Int,
-    ):
+        now_ms: Float64,
+    ) -> Bool:
+        """Processes one unordered fragment with idle expiry, LRU eviction, lazy storage, and
+        strict byte caps. Returns `True` iff accepted (safe to ACK); `False` when rejected."""
+        self._expire_unordered_assemblies(now_ms)
+        if (
+            frag_cnt == 0
+            or Int(frag_cnt) > MAX_UNORDERED_FRAG_COUNT
+            or frag_idx >= frag_cnt
+            or plen < 0
+        ):
+            return False
+
         var live_u = (
             len(self.incoming_reliable_unordered)
             - self.incoming_reliable_unordered_head
         )
         if frag_cnt == 1:
             if (
-                live_u < MAX_INCOMING_RELIABLE_MESSAGES
-                and self.incoming_reliable_unordered_bytes + plen
-                <= MAX_INCOMING_RELIABLE_BYTES
+                live_u >= MAX_INCOMING_RELIABLE_MESSAGES
+                or self.incoming_reliable_unordered_bytes + plen
+                > MAX_INCOMING_RELIABLE_BYTES
             ):
-                var out = List[UInt8](capacity=max(1, plen))
-                if plen > 0:
-                    out.resize(unsafe_uninit_length=plen)
-                    _ = external_call["memcpy", Int](
-                        Int(out.unsafe_ptr()), payload_ptr, Int64(plen)
-                    )
-                self.incoming_reliable_unordered.append(out^)
-                self.incoming_reliable_unordered_bytes += plen
-            return
+                return False
+            var out = List[UInt8](capacity=max(1, plen))
+            if plen > 0:
+                out.resize(unsafe_uninit_length=plen)
+                _ = external_call["memcpy", Int](
+                    Int(out.unsafe_ptr()), payload_ptr, Int64(plen)
+                )
+            self.incoming_reliable_unordered.append(out^)
+            self.incoming_reliable_unordered_bytes += plen
+            return True
 
-        # Multi-fragment unordered reassembly (capped to 16 concurrent unordered messages)
+        if plen > MAX_UNORDERED_ASSEMBLY_BYTES:
+            return False
+
+        var safe_now = now_ms if isfinite(now_ms) else 0.0
         var slot = -1
+        var is_new_slot = False
         for i in range(len(self.unordered_assemblies)):
             if (
                 self.unordered_assemblies[i].active
@@ -828,65 +1108,109 @@ struct NetChannel(Movable):
                 slot = i
                 break
         if slot < 0:
+            is_new_slot = True
             for i in range(len(self.unordered_assemblies)):
                 if not self.unordered_assemblies[i].active:
                     slot = i
                     break
             if slot < 0:
-                if len(self.unordered_assemblies) >= 16:
-                    return
-                self.unordered_assemblies.append(_UnorderedAssembly())
-                slot = len(self.unordered_assemblies) - 1
+                if len(self.unordered_assemblies) < MAX_UNORDERED_ASSEMBLIES:
+                    self.unordered_assemblies.append(_UnorderedAssembly())
+                    slot = len(self.unordered_assemblies) - 1
+                else:
+                    slot = self._evict_lru_unordered_assembly(-1)
+                    if slot < 0:
+                        return False
+
+        var bit = UInt64(1) << UInt64(frag_idx)
+        if not is_new_slot and (self.unordered_assemblies[slot].frag_mask & bit) != 0:
+            self.unordered_assemblies[slot].last_rx_ms = safe_now
+            return True
+
+        var cur_msg_bytes = (
+            0 if is_new_slot else self.unordered_assemblies[slot].total_bytes
+        )
+        if (
+            cur_msg_bytes + plen > MAX_RELIABLE_MESSAGE_BYTES
+            or cur_msg_bytes + plen > MAX_UNORDERED_ASSEMBLY_BYTES
+        ):
+            if not is_new_slot:
+                self._free_unordered_slot(slot)
+            return False
+
+        var cur_received = (
+            0 if is_new_slot else self.unordered_assemblies[slot].received_count
+        )
+        var will_complete = cur_received + 1 >= Int(frag_cnt)
+        if will_complete:
+            var total_out = cur_msg_bytes + plen
+            if (
+                live_u >= MAX_INCOMING_RELIABLE_MESSAGES
+                or self.incoming_reliable_unordered_bytes + total_out
+                > MAX_INCOMING_RELIABLE_BYTES
+            ):
+                return False
+
+        # Enforce total in-flight unordered assembly byte cap via LRU eviction of other slots
+        while self.unordered_assembly_bytes + plen > MAX_UNORDERED_ASSEMBLY_BYTES:
+            var victim = self._evict_lru_unordered_assembly(
+                -1 if is_new_slot else slot
+            )
+            if victim < 0:
+                return False
+
+        if is_new_slot:
+            self.unordered_assemblies[slot].clear_slot()
             self.unordered_assemblies[slot].active = True
             self.unordered_assemblies[slot].msg_id = msg_id
             self.unordered_assemblies[slot].frag_count = frag_cnt
-            self.unordered_assemblies[slot].received_count = 0
-            self.unordered_assemblies[slot].total_bytes = 0
-            self.unordered_assemblies[slot].frag_got = List[Bool](
-                length=Int(frag_cnt), fill=False
-            )
-            self.unordered_assemblies[slot].frag_data = List[List[UInt8]]()
-            for _ in range(Int(frag_cnt)):
-                self.unordered_assemblies[slot].frag_data.append(List[UInt8]())
 
-        var idx = Int(frag_idx)
-        if self.unordered_assemblies[slot].frag_got[idx]:
-            return
-        if (
-            self.unordered_assemblies[slot].total_bytes + plen
-            > MAX_RELIABLE_MESSAGE_BYTES
-        ):
-            self.unordered_assemblies[slot].active = False
-            self.unordered_assemblies[slot].frag_got.clear()
-            self.unordered_assemblies[slot].frag_data.clear()
-            return
         var frag_buf = List[UInt8](capacity=max(1, plen))
         if plen > 0:
             frag_buf.resize(unsafe_uninit_length=plen)
             _ = external_call["memcpy", Int](
                 Int(frag_buf.unsafe_ptr()), payload_ptr, Int64(plen)
             )
-        self.unordered_assemblies[slot].frag_data[idx] = frag_buf^
-        self.unordered_assemblies[slot].frag_got[idx] = True
+        self.unordered_assemblies[slot].frag_indices.append(frag_idx)
+        self.unordered_assemblies[slot].frag_data.append(frag_buf^)
+        self.unordered_assemblies[slot].frag_mask |= bit
         self.unordered_assemblies[slot].received_count += 1
         self.unordered_assemblies[slot].total_bytes += plen
+        self.unordered_assemblies[slot].last_rx_ms = safe_now
+        self.unordered_assembly_bytes += plen
 
         if self.unordered_assemblies[slot].received_count >= Int(frag_cnt):
             var total = self.unordered_assemblies[slot].total_bytes
+            var n_frags = Int(frag_cnt)
+            var idx_map = Array[Int, MAX_UNORDERED_FRAG_COUNT](fill=-1)
+            for j in range(len(self.unordered_assemblies[slot].frag_indices)):
+                var fi = Int(self.unordered_assemblies[slot].frag_indices[j])
+                if fi >= 0 and fi < MAX_UNORDERED_FRAG_COUNT:
+                    idx_map[fi] = j
+            var full = List[UInt8](capacity=max(1, total))
+            for f in range(n_frags):
+                var pos = idx_map[f]
+                if pos >= 0:
+                    ref chunk = self.unordered_assemblies[slot].frag_data[pos]
+                    for b in range(len(chunk)):
+                        full.append(chunk[b])
+            self.incoming_reliable_unordered.append(full^)
+            self.incoming_reliable_unordered_bytes += total
+            self._free_unordered_slot(slot)
+        return True
+
+    def _drain_unordered_window(mut self):
+        while True:
+            var slot = Int(self.next_expected_unord_seq) & (_RELIABLE_WINDOW - 1)
             if (
-                live_u < MAX_INCOMING_RELIABLE_MESSAGES
-                and self.incoming_reliable_unordered_bytes + total
-                <= MAX_INCOMING_RELIABLE_BYTES
+                not self.in_unord_received[slot]
+                or self.in_unord_seqs[slot] != self.next_expected_unord_seq
             ):
-                var full = List[UInt8](capacity=max(1, total))
-                for f in range(Int(frag_cnt)):
-                    for b in range(len(self.unordered_assemblies[slot].frag_data[f])):
-                        full.append(self.unordered_assemblies[slot].frag_data[f][b])
-                self.incoming_reliable_unordered.append(full^)
-                self.incoming_reliable_unordered_bytes += total
-            self.unordered_assemblies[slot].active = False
-            self.unordered_assemblies[slot].frag_got.clear()
-            self.unordered_assemblies[slot].frag_data.clear()
+                break
+            self.in_unord_received[slot] = False
+            self.next_expected_unord_seq = UInt16(
+                (Int(self.next_expected_unord_seq) + 1) & 0xFFFF
+            )
 
     def _drain_ordered_reassembly(mut self):
         while True:
@@ -897,60 +1221,59 @@ struct NetChannel(Movable):
             ):
                 break
 
-            if not self.in_frags[slot].unordered:
-                var f_msg = self.in_frags[slot].msg_id
-                var f_idx = self.in_frags[slot].frag_idx
-                var f_cnt = self.in_frags[slot].frag_count
+            var f_msg = self.in_frags[slot].msg_id
+            var f_idx = self.in_frags[slot].frag_idx
+            var f_cnt = self.in_frags[slot].frag_count
 
-                if f_idx == 0:
-                    if f_cnt > 0 and Int(f_cnt) <= MAX_RELIABLE_FRAG_COUNT:
-                        self.assembling_active = True
-                        self.assembling_msg_id = f_msg
-                        self.assembling_expected_idx = 0
-                        self.assembling_frag_count = f_cnt
-                        self.assembling_bytes.clear()
-                    else:
-                        self.assembling_active = False
-                        self.assembling_bytes.clear()
+            if f_idx == 0:
+                if f_cnt > 0 and Int(f_cnt) <= MAX_RELIABLE_FRAG_COUNT:
+                    self.assembling_active = True
+                    self.assembling_msg_id = f_msg
+                    self.assembling_expected_idx = 0
+                    self.assembling_frag_count = f_cnt
+                    self.assembling_bytes.clear()
+                else:
+                    self.assembling_active = False
+                    self.assembling_bytes.clear()
 
+            if (
+                self.assembling_active
+                and self.assembling_msg_id == f_msg
+                and self.assembling_expected_idx == f_idx
+            ):
+                var frag_len = len(self.in_frags[slot].payload)
                 if (
-                    self.assembling_active
-                    and self.assembling_msg_id == f_msg
-                    and self.assembling_expected_idx == f_idx
+                    len(self.assembling_bytes) + frag_len
+                    > MAX_RELIABLE_MESSAGE_BYTES
                 ):
-                    var frag_len = len(self.in_frags[slot].payload)
+                    self.assembling_bytes.clear()
+                    self.assembling_active = False
+                else:
+                    for b in range(frag_len):
+                        self.assembling_bytes.append(
+                            self.in_frags[slot].payload[b]
+                        )
+                    self.assembling_expected_idx += 1
                     if (
-                        len(self.assembling_bytes) + frag_len
-                        > MAX_RELIABLE_MESSAGE_BYTES
+                        self.assembling_expected_idx
+                        >= self.assembling_frag_count
                     ):
+                        var msg_bytes = len(self.assembling_bytes)
+                        var live_r = (
+                            len(self.incoming_reliable)
+                            - self.incoming_reliable_head
+                        )
+                        if (
+                            live_r < MAX_INCOMING_RELIABLE_MESSAGES
+                            and self.incoming_reliable_bytes + msg_bytes
+                            <= MAX_INCOMING_RELIABLE_BYTES
+                        ):
+                            self.incoming_reliable.append(
+                                self.assembling_bytes.copy()
+                            )
+                            self.incoming_reliable_bytes += msg_bytes
                         self.assembling_bytes.clear()
                         self.assembling_active = False
-                    else:
-                        for b in range(frag_len):
-                            self.assembling_bytes.append(
-                                self.in_frags[slot].payload[b]
-                            )
-                        self.assembling_expected_idx += 1
-                        if (
-                            self.assembling_expected_idx
-                            >= self.assembling_frag_count
-                        ):
-                            var msg_bytes = len(self.assembling_bytes)
-                            var live_r = (
-                                len(self.incoming_reliable)
-                                - self.incoming_reliable_head
-                            )
-                            if (
-                                live_r < MAX_INCOMING_RELIABLE_MESSAGES
-                                and self.incoming_reliable_bytes + msg_bytes
-                                <= MAX_INCOMING_RELIABLE_BYTES
-                            ):
-                                self.incoming_reliable.append(
-                                    self.assembling_bytes.copy()
-                                )
-                                self.incoming_reliable_bytes += msg_bytes
-                            self.assembling_bytes.clear()
-                            self.assembling_active = False
 
             self.in_frags[slot].received = False
             self.in_frags[slot].unordered = False
@@ -984,7 +1307,7 @@ struct NetChannel(Movable):
             var n1 = UInt32(nonce & 0xFFFFFFFF)
             var n2 = UInt32(nonce >> 32)
             var ok_dec = aead_open_raw(
-                self.aead_key,
+                self.aead_rx_key,
                 UInt32(0),
                 n1,
                 n2,
@@ -1014,10 +1337,10 @@ struct NetChannel(Movable):
         if (hdr.chan_flags & WIRE_FLAG_HAS_REMOTE_SEQ) != 0:
             self._process_remote_acks(hdr.ack, hdr.ack_bits, now_ms)
 
-        var is_fresh_wire = self._record_remote_wire_seq(hdr.seq)
         var kind = hdr.chan_flags & 0x0F
 
         if kind == CHAN_UNRELIABLE_RAW:
+            var is_fresh_wire = self._record_remote_wire_seq(hdr.seq)
             if not is_fresh_wire:
                 _ = len(self._decrypt_scratch)
                 return True
@@ -1041,6 +1364,7 @@ struct NetChannel(Movable):
             return True
 
         if kind == CHAN_UNRELIABLE_SEQUENCED:
+            var is_fresh_wire = self._record_remote_wire_seq(hdr.seq)
             if not is_fresh_wire or body_len < 2:
                 _ = len(self._decrypt_scratch)
                 return True
@@ -1071,14 +1395,19 @@ struct NetChannel(Movable):
             return True
 
         if kind == CHAN_ACK_HEARTBEAT:
+            _ = self._record_remote_wire_seq(hdr.seq)
             if body_len >= 10:
                 var cum_ack = _get_u16_ptr(body_ptr, 0)
                 var sack_bits = _get_u64_ptr(body_ptr, 2)
                 self._process_rel_sack(cum_ack, sack_bits)
+            if body_len >= 20:
+                var cum_uack = _get_u16_ptr(body_ptr, 10)
+                var usack_bits = _get_u64_ptr(body_ptr, 12)
+                self._process_unord_sack(cum_uack, usack_bits)
             _ = len(self._decrypt_scratch)
             return True
 
-        if kind == CHAN_RELIABLE_ORDERED or kind == CHAN_RELIABLE_UNORDERED:
+        if kind == CHAN_RELIABLE_ORDERED:
             if body_len < 20:
                 _ = len(self._decrypt_scratch)
                 return False
@@ -1100,10 +1429,13 @@ struct NetChannel(Movable):
             var sack_bits = _get_u64_ptr(body_ptr, 2)
             self._process_rel_sack(cum_ack, sack_bits)
 
-            self.needs_ack_flush = True
-            # Ignore already-delivered or far-future fragments outside window
             var ahead = seq_diff(rseq, self.next_expected_rel_seq)
-            if ahead < 0 or ahead >= (_RELIABLE_WINDOW - 8):
+            if ahead > _RELIABLE_MAX_IN_FLIGHT:
+                _ = len(self._decrypt_scratch)
+                return True
+            _ = self._record_remote_wire_seq(hdr.seq)
+            self.needs_ack_flush = True
+            if ahead < 0:
                 _ = len(self._decrypt_scratch)
                 return True
 
@@ -1112,19 +1444,14 @@ struct NetChannel(Movable):
                 not self.in_frags[slot].received
                 or self.in_frags[slot].rel_seq != rseq
             ):
-                var is_unordered = kind == CHAN_RELIABLE_UNORDERED
                 self.in_frags[slot].received = True
-                self.in_frags[slot].unordered = is_unordered
+                self.in_frags[slot].unordered = False
                 self.in_frags[slot].rel_seq = rseq
                 self.in_frags[slot].msg_id = msg_id
                 self.in_frags[slot].frag_idx = frag_idx
                 self.in_frags[slot].frag_count = frag_cnt
                 self.in_frags[slot].payload.clear()
-                if is_unordered:
-                    self._deliver_unordered_frag(
-                        msg_id, frag_idx, frag_cnt, body_ptr + 20, plen
-                    )
-                elif plen > 0:
+                if plen > 0:
                     self.in_frags[slot].payload.reserve(plen)
                     self.in_frags[slot].payload.resize(
                         unsafe_uninit_length=plen
@@ -1138,6 +1465,64 @@ struct NetChannel(Movable):
             _ = len(self._decrypt_scratch)
             return True
 
+        if kind == CHAN_RELIABLE_UNORDERED:
+            if body_len < 20:
+                _ = len(self._decrypt_scratch)
+                return False
+            var useq = _get_u16_ptr(body_ptr, 10)
+            var msg_id = _get_u16_ptr(body_ptr, 12)
+            var frag_idx = _get_u16_ptr(body_ptr, 14)
+            var frag_cnt = _get_u16_ptr(body_ptr, 16)
+            var plen = Int(_get_u16_ptr(body_ptr, 18))
+            if (
+                20 + plen > body_len
+                or frag_cnt == 0
+                or Int(frag_cnt) > MAX_UNORDERED_FRAG_COUNT
+                or frag_idx >= frag_cnt
+            ):
+                _ = len(self._decrypt_scratch)
+                return False
+
+            var cum_uack = _get_u16_ptr(body_ptr, 0)
+            var usack_bits = _get_u64_ptr(body_ptr, 2)
+            self._process_unord_sack(cum_uack, usack_bits)
+
+            var ahead = seq_diff(useq, self.next_expected_unord_seq)
+            if ahead > _RELIABLE_MAX_IN_FLIGHT:
+                _ = len(self._decrypt_scratch)
+                return True
+            if ahead < 0:
+                _ = self._record_remote_wire_seq(hdr.seq)
+                self.needs_ack_flush = True
+                _ = len(self._decrypt_scratch)
+                return True
+
+            var slot = Int(useq) & (_RELIABLE_WINDOW - 1)
+            if (
+                self.in_unord_received[slot]
+                and self.in_unord_seqs[slot] == useq
+            ):
+                _ = self._record_remote_wire_seq(hdr.seq)
+                self.needs_ack_flush = True
+                _ = len(self._decrypt_scratch)
+                return True
+
+            # Only mark received & ACK if unordered delivery/reassembly actually accepted it!
+            var accepted = self._deliver_unordered_frag(
+                msg_id, frag_idx, frag_cnt, body_ptr + 20, plen, now_ms
+            )
+            if not accepted:
+                _ = len(self._decrypt_scratch)
+                return False
+            _ = self._record_remote_wire_seq(hdr.seq)
+            self.needs_ack_flush = True
+            self.in_unord_received[slot] = True
+            self.in_unord_seqs[slot] = useq
+            self._drain_unordered_window()
+            _ = len(self._decrypt_scratch)
+            return True
+
+        _ = self._record_remote_wire_seq(hdr.seq)
         _ = len(self._decrypt_scratch)
         return True
 
@@ -1150,8 +1535,8 @@ struct NetChannel(Movable):
         drain_transport: Bool = True,
         flush_transport: Bool = True,
     ):
-        """Polls incoming datagrams, advances sliding window with AIMD + exponential RTO backoff,
-        and transmits due fragments/ACKs."""
+        """Polls incoming datagrams, expires idle unordered assemblies, advances ordered &
+        unordered sliding windows with AIMD + exponential RTO backoff, and transmits due fragments/ACKs."""
         self.newly_acked_wire_seqs.clear()
         if drain_transport:
             while True:
@@ -1163,17 +1548,19 @@ struct NetChannel(Movable):
                     if view_item.sender == self.peer_endpoint:
                         _ = self.ingest_datagram(view_item, now_ms)
 
+        self._expire_unordered_assemblies(now_ms)
         self._promote_pending_frags()
+        self._promote_pending_unord_frags()
 
-        # Transmit unsent or exponentially-backed-off RTO-expired reliable fragments within cwnd
-        var cwnd_cap = max(1, Int(self.cwnd))
-        var budget = min(32, cwnd_cap)
-        var span = seq_diff(
+        # 1. Transmit ordered reliable fragments within cwnd
+        var cwnd_cap = max(1, min(_RELIABLE_MAX_IN_FLIGHT, Int(self.cwnd)))
+        var budget_ord = min(32, cwnd_cap)
+        var span_ord = seq_diff(
             self.next_send_rel_seq, self.oldest_unacked_rel_seq
         )
-        var in_flight = 0
-        for off in range(max(0, span)):
-            if budget <= 0:
+        var in_flight_ord = 0
+        for off in range(max(0, span_ord)):
+            if budget_ord <= 0:
                 break
             var rseq = UInt16(
                 (Int(self.oldest_unacked_rel_seq) + off) & 0xFFFF
@@ -1197,17 +1584,62 @@ struct NetChannel(Movable):
                     )
                 )
                 if not due:
-                    in_flight += 1
+                    in_flight_ord += 1
                     continue
-                if not is_retx and in_flight >= cwnd_cap:
+                if not is_retx and in_flight_ord >= cwnd_cap:
                     continue
                 if is_retx and isfinite(now_ms) and (now_ms - self._last_loss_ms) >= self.rto_ms:
                     self.ssthresh = max(2.0, self.cwnd * 0.5)
                     self.cwnd = max(2.0, self.ssthresh)
                     self._last_loss_ms = now_ms
                 if self._send_one_reliable_frag(slot, transport, now_ms):
-                    budget -= 1
-                    in_flight += 1
+                    budget_ord -= 1
+                    in_flight_ord += 1
+
+        # 2. Independently transmit unordered reliable fragments (never HoL-blocked by ordered stalls)
+        var unord_cwnd = max(4, cwnd_cap)
+        var budget_unord = min(32, unord_cwnd)
+        var span_unord = seq_diff(
+            self.next_send_unord_seq, self.oldest_unacked_unord_seq
+        )
+        var in_flight_unord = 0
+        for off in range(max(0, span_unord)):
+            if budget_unord <= 0:
+                break
+            var useq = UInt16(
+                (Int(self.oldest_unacked_unord_seq) + off) & 0xFFFF
+            )
+            var slot = Int(useq) & (_RELIABLE_WINDOW - 1)
+            if (
+                self.out_unord_frags[slot].active
+                and self.out_unord_frags[slot].rel_seq == useq
+                and not self.out_unord_frags[slot].acked
+            ):
+                var sc = self.out_unord_frags[slot].send_count
+                var is_retx = sc > 0
+                var backoff_shift = min(4, max(0, sc - 1))
+                var eff_rto = min(4000.0, self.rto_ms * Float64(1 << backoff_shift))
+                var due = (
+                    not is_retx
+                    or (
+                        isfinite(now_ms)
+                        and isfinite(self.out_unord_frags[slot].last_sent_ms)
+                        and (now_ms - self.out_unord_frags[slot].last_sent_ms)
+                        >= eff_rto
+                    )
+                )
+                if not due:
+                    in_flight_unord += 1
+                    continue
+                if not is_retx and in_flight_unord >= unord_cwnd:
+                    continue
+                if is_retx and isfinite(now_ms) and (now_ms - self._last_loss_ms) >= self.rto_ms:
+                    self.ssthresh = max(2.0, self.cwnd * 0.5)
+                    self.cwnd = max(2.0, self.ssthresh)
+                    self._last_loss_ms = now_ms
+                if self._send_one_unord_frag(slot, transport, now_ms):
+                    budget_unord -= 1
+                    in_flight_unord += 1
 
         if self.needs_ack_flush:
             self._send_ack_heartbeat(transport, now_ms)
@@ -1275,4 +1707,6 @@ struct NetChannel(Movable):
         return (
             self.pending_out_head >= len(self.pending_out_queue)
             and self.oldest_unacked_rel_seq == self.next_send_rel_seq
+            and self.pending_unord_head >= len(self.pending_unord_queue)
+            and self.oldest_unacked_unord_seq == self.next_send_unord_seq
         )

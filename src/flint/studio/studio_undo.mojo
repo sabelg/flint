@@ -1,0 +1,290 @@
+"""Flint Studio Undo/Redo Stack, Budget Eviction & Per-Entity Delta Transactions (`studio_undo.mojo`).
+
+Standalone undo/redo subsystem extracted from `studio_app.mojo` (zero dependency on `FlintStudioState`):
+  - `TX_*` op codes, `MAX_UNDO_STACK`, `MAX_UNDO_BLOB_BYTES`, `ENTITY_DELTA_FOURCC`.
+  - `EditorTransaction` supporting both full LZ4 world snapshots (for structural / spawn / despawn /
+    reparent / load / bulk operations) and lightweight per-entity delta blobs (`EDLT` v1) for
+    single-entity transform, name, and material slider edits.
+  - LZ4 undo blob packing (`pack_undo_blob`), in-place front eviction (`drop_undo_front`),
+    total history byte accounting (`undo_history_bytes_of`), and save-point-preserving budget
+    enforcement (`enforce_undo_budget`).
+  - Generic single-entity delta capture & restore (`capture_entity_delta_blob`, `restore_entity_delta_blob`).
+"""
+from std.collections import Dict
+from std.math import min
+from flint.core.lz4 import lz4_pack, lz4_packed_raw_size
+from flint.core.math import Vec3
+from flint.core.serial import BlobReader, BlobWriter, fourcc
+from flint.ecs.world import Entity, World
+from flint.render.plugin import MaterialOverrideComponent, MeshRendererComponent
+from flint.scene.transform_hierarchy import LocalTransform, SerializableComponent
+from flint.studio.studio_scene_io import StudioArtEnvState, _copy_str_u64_dict
+
+comptime TX_SPAWN_ENTITY: Int = 1
+comptime TX_DESPAWN_ENTITY: Int = 2
+comptime TX_PATCH_ENTITY: Int = 3
+comptime TX_REPARENT_ENTITY: Int = 4
+comptime TX_BATCH_EDIT: Int = 5
+
+comptime MAX_UNDO_STACK: Int = 512
+comptime MAX_UNDO_BLOB_BYTES: Int = 64 * 1024 * 1024
+comptime ENTITY_DELTA_FOURCC: UInt32 = fourcc("EDLT")
+
+
+struct EditorTransaction(Copyable, Movable):
+    var op: Int
+    var entity_id: Int
+    var affected_ids: List[Int]
+    var before_world_blob: List[UInt8]
+    var after_world_blob: List[UInt8]
+    var is_entity_delta: Bool
+    """True when this transaction stores a lightweight single-entity `EDLT` delta instead of full world blobs."""
+    var before_delta_blob: List[UInt8]
+    var after_delta_blob: List[UInt8]
+    var prev_selected_id: Int
+    var next_selected_id: Int
+    var prev_selected_ids: List[Int]
+    var next_selected_ids: List[Int]
+    var prev_anchor_id: Int
+    var next_anchor_id: Int
+    var coalesce_key: UInt64
+    var label: String
+    var external_mat_reload_epochs: Dict[String, UInt64]
+    var tx_id: UInt64
+    var agent_id: Int
+    var step_id: UInt64
+    var changes_scene_path: Bool
+    """A scene load: undo / redo also switch `scene_file_path`, so a save after undoing a load writes
+    the scene the user is looking at to *its* file, never over the file that was loaded."""
+    var prev_scene_path: String
+    var next_scene_path: String
+    var prev_saved_tx_id: UInt64
+    """The save point before a load, so undoing the load knows whether the old file is clean again."""
+    var load_leaves_clean: Bool
+    """A plain load (not an autosave recovery) leaves the scene matching its file, so redo is clean."""
+    var changes_art_view: Bool
+    var prev_cam_pos: Vec3
+    var prev_cam_target: Vec3
+    var prev_fov_y_deg: Float32
+    var next_cam_pos: Vec3
+    var next_cam_target: Vec3
+    var next_fov_y_deg: Float32
+    var prev_art_env: StudioArtEnvState
+    var next_art_env: StudioArtEnvState
+
+    def __init__(out self, op: Int = TX_PATCH_ENTITY, entity_id: Int = 0, label: String = "Edit"):
+        self.op = op
+        self.entity_id = entity_id
+        self.affected_ids = List[Int]()
+        self.before_world_blob = List[UInt8]()
+        self.after_world_blob = List[UInt8]()
+        self.is_entity_delta = False
+        self.before_delta_blob = List[UInt8]()
+        self.after_delta_blob = List[UInt8]()
+        self.prev_selected_id = -1
+        self.next_selected_id = -1
+        self.prev_selected_ids = List[Int]()
+        self.next_selected_ids = List[Int]()
+        self.prev_anchor_id = -1
+        self.next_anchor_id = -1
+        self.coalesce_key = 0
+        self.label = label
+        self.external_mat_reload_epochs = Dict[String, UInt64]()
+        self.tx_id = UInt64(0)
+        self.agent_id = 0
+        self.step_id = UInt64(0)
+        self.changes_scene_path = False
+        self.prev_scene_path = String()
+        self.next_scene_path = String()
+        self.prev_saved_tx_id = UInt64(0xFFFFFFFFFFFFFFFF)
+        self.load_leaves_clean = False
+        self.changes_art_view = False
+        self.prev_cam_pos = Vec3()
+        self.prev_cam_target = Vec3()
+        self.prev_fov_y_deg = Float32(52.0)
+        self.next_cam_pos = Vec3()
+        self.next_cam_target = Vec3()
+        self.next_fov_y_deg = Float32(52.0)
+        self.prev_art_env = StudioArtEnvState()
+        self.next_art_env = StudioArtEnvState()
+
+    def __init__(out self, *, copy: Self):
+        self.op = copy.op
+        self.entity_id = copy.entity_id
+        self.affected_ids = copy.affected_ids.copy()
+        self.before_world_blob = copy.before_world_blob.copy()
+        self.after_world_blob = copy.after_world_blob.copy()
+        self.is_entity_delta = copy.is_entity_delta
+        self.before_delta_blob = copy.before_delta_blob.copy()
+        self.after_delta_blob = copy.after_delta_blob.copy()
+        self.prev_selected_id = copy.prev_selected_id
+        self.next_selected_id = copy.next_selected_id
+        self.prev_selected_ids = copy.prev_selected_ids.copy()
+        self.next_selected_ids = copy.next_selected_ids.copy()
+        self.prev_anchor_id = copy.prev_anchor_id
+        self.next_anchor_id = copy.next_anchor_id
+        self.coalesce_key = copy.coalesce_key
+        self.label = copy.label
+        self.external_mat_reload_epochs = _copy_str_u64_dict(copy.external_mat_reload_epochs)
+        self.tx_id = copy.tx_id
+        self.agent_id = copy.agent_id
+        self.step_id = copy.step_id
+        self.changes_scene_path = copy.changes_scene_path
+        self.prev_scene_path = copy.prev_scene_path
+        self.next_scene_path = copy.next_scene_path
+        self.prev_saved_tx_id = copy.prev_saved_tx_id
+        self.load_leaves_clean = copy.load_leaves_clean
+        self.changes_art_view = copy.changes_art_view
+        self.prev_cam_pos = copy.prev_cam_pos
+        self.prev_cam_target = copy.prev_cam_target
+        self.prev_fov_y_deg = copy.prev_fov_y_deg
+        self.next_cam_pos = copy.next_cam_pos
+        self.next_cam_target = copy.next_cam_target
+        self.next_fov_y_deg = copy.next_fov_y_deg
+        self.prev_art_env = copy.prev_art_env.copy()
+        self.next_art_env = copy.next_art_env.copy()
+
+    def approx_bytes(self) -> Int:
+        return (
+            len(self.before_world_blob)
+            + len(self.after_world_blob)
+            + len(self.before_delta_blob)
+            + len(self.after_delta_blob)
+            + 128
+        )
+
+
+def pack_undo_blob(var raw: List[UInt8]) -> List[UInt8]:
+    """Undo keeps two world blobs per step; LZ4-packing them (with an integrity hash) cuts undo memory
+    several-fold. Already-packed and tiny blobs are kept as they are."""
+    if len(raw) < 1024 or lz4_packed_raw_size(raw) >= 0:
+        return raw^
+    var packed = lz4_pack(raw)
+    if len(packed) >= len(raw):
+        return raw^
+    return packed^
+
+
+def undo_history_bytes_of(
+    undo_stack: List[EditorTransaction],
+    redo_stack: List[EditorTransaction],
+) -> Int:
+    """Approximate bytes held by undo *and* redo history."""
+    var total = 0
+    for i in range(len(undo_stack)):
+        total += undo_stack[i].approx_bytes()
+    for i in range(len(redo_stack)):
+        total += redo_stack[i].approx_bytes()
+    return total
+
+
+def drop_undo_front(mut stack: List[EditorTransaction], n: Int):
+    """Removes the `n` oldest entries in place: entries are moved down (swapped), never deep-copied."""
+    if n <= 0:
+        return
+    var count = len(stack)
+    for i in range(n, count):
+        stack.swap_elements(i - n, i)
+    for _ in range(min(n, count)):
+        _ = stack.pop()
+
+
+def enforce_undo_budget(
+    mut undo_stack: List[EditorTransaction],
+    mut redo_stack: List[EditorTransaction],
+    budget_bytes: Int,
+    mut saved_tx_id: UInt64,
+):
+    """Keeps history within `MAX_UNDO_STACK` entries and `budget_bytes` (undo + redo), evicting
+    the oldest undo entries first, then the furthest redo entries. The newest undo entry is always
+    kept. When the saved state's entry is evicted, the save point moves to wherever it is still
+    reachable (the bottom of the stack), or becomes unreachable so undo never fakes a clean scene."""
+    var total = undo_history_bytes_of(undo_stack, redo_stack)
+    var n = len(undo_stack)
+    var drop = 0
+    while n - drop > 1 and (n - drop > MAX_UNDO_STACK or total > budget_bytes):
+        total -= undo_stack[drop].approx_bytes()
+        drop += 1
+    if drop > 0:
+        var last_dropped = undo_stack[drop - 1].tx_id
+        var saved_dropped = saved_tx_id == UInt64(0)
+        for k in range(drop):
+            if undo_stack[k].tx_id == saved_tx_id:
+                saved_dropped = True
+        if saved_tx_id == last_dropped:
+            saved_tx_id = UInt64(0)  # the empty-undo state *is* the saved one now
+        elif saved_dropped:
+            saved_tx_id = UInt64(0xFFFFFFFFFFFFFFFF)
+        drop_undo_front(undo_stack, drop)
+    var rdrop = 0
+    while rdrop < len(redo_stack) and total > budget_bytes:
+        total -= redo_stack[rdrop].approx_bytes()
+        rdrop += 1
+    drop_undo_front(redo_stack, rdrop)
+
+
+def _write_opt_comp[C: SerializableComponent](world: World, e: Entity, mut w: BlobWriter):
+    var p = world.get_ptr[C](e)
+    if p:
+        w.u8(UInt8(1))
+        w.begin(C.SCHEMA_FOURCC, C.SCHEMA_VERSION)
+        p.value()[unsafe_offset=0].write_bin(w)
+        w.end()
+    else:
+        w.u8(UInt8(0))
+
+
+def _restore_opt_comp[C: SerializableComponent](mut world: World, e: Entity, mut r: BlobReader) raises:
+    var present = r.u8()
+    if r.failed:
+        raise Error("Truncated entity delta component presence")
+    if present != UInt8(0):
+        var ver = r.enter(C.SCHEMA_FOURCC, C.SCHEMA_VERSION)
+        var comp = C.read_bin(r, ver)
+        r.leave()
+        _ = world.insert[C](e, comp^)
+    else:
+        if world.has[C](e):
+            _ = world.remove[C](e)
+
+
+def capture_entity_delta_blob[
+    MetaT: SerializableComponent,
+    StyleT: SerializableComponent,
+](world: World, e: Entity) -> List[UInt8]:
+    """Serializes the single-entity editable component state (`LocalTransform`, `MeshRendererComponent`,
+    `MaterialOverrideComponent`, `MetaT`, `StyleT`) into a compact `EDLT` v1 blob (~150-300 bytes)."""
+    if not e.valid() or not world.is_alive(e):
+        return List[UInt8]()
+    var w = BlobWriter()
+    w.begin(ENTITY_DELTA_FOURCC, 1)
+    _write_opt_comp[LocalTransform](world, e, w)
+    _write_opt_comp[MeshRendererComponent](world, e, w)
+    _write_opt_comp[MaterialOverrideComponent](world, e, w)
+    _write_opt_comp[MetaT](world, e, w)
+    _write_opt_comp[StyleT](world, e, w)
+    w.end()
+    var out = List[UInt8]()
+    swap(out, w.data)
+    return out^
+
+
+def restore_entity_delta_blob[
+    MetaT: SerializableComponent,
+    StyleT: SerializableComponent,
+](mut world: World, e: Entity, data: List[UInt8]) -> Bool:
+    """Restores a single entity's editable components from an `EDLT` v1 delta blob."""
+    if len(data) == 0 or not e.valid() or not world.is_alive(e):
+        return False
+    var r = BlobReader(data.copy())
+    try:
+        _ = r.enter(ENTITY_DELTA_FOURCC, 1)
+        _restore_opt_comp[LocalTransform](world, e, r)
+        _restore_opt_comp[MeshRendererComponent](world, e, r)
+        _restore_opt_comp[MaterialOverrideComponent](world, e, r)
+        _restore_opt_comp[MetaT](world, e, r)
+        _restore_opt_comp[StyleT](world, e, r)
+        r.leave()
+        return not r.failed
+    except:
+        return False

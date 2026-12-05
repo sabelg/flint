@@ -14,6 +14,7 @@ from std.math import cos, exp, max, min, sin, sqrt
 from flint.core.math import Vec3
 from flint.render.spirv import AaaSpirvModule, MODEL_GL_COMPUTE
 from flint.render.aaa_visbuffer import (
+    emit_camera_ray, emit_projection_scale,
     AAA_MAX_BINDLESS,
     AAA_PUSH_WORDS,
     BIND_AAA_BINDLESS_TEX,
@@ -161,24 +162,13 @@ def aaa_water_refract_shader(enable_ray_query: Bool) -> List[UInt32]:
     var copy_off = s.push_word(2)
     s.return_if(s.logical_or(s.uge(px, w_u), s.uge(py, h_u)))
 
-    var cam_x = s.load_float(b_globals, s.uint(32))
-    var cam_y = s.load_float(b_globals, s.uint(33))
-    var cam_z = s.load_float(b_globals, s.uint(34))
     var fwd_x = s.load_float(b_globals, s.uint(36))
     var fwd_y = s.load_float(b_globals, s.uint(37))
     var fwd_z = s.load_float(b_globals, s.uint(38))
-    var tan_x = s.load_float(b_globals, s.uint(39))
-    var rgt_x = s.load_float(b_globals, s.uint(40))
-    var rgt_y = s.load_float(b_globals, s.uint(41))
-    var rgt_z = s.load_float(b_globals, s.uint(42))
     var tan_y = s.load_float(b_globals, s.uint(43))
-    var up_x = s.load_float(b_globals, s.uint(44))
-    var up_y = s.load_float(b_globals, s.uint(45))
-    var up_z = s.load_float(b_globals, s.uint(46))
 
     var water_y = s.load_float(b_globals, s.uint(140))
-    # Only active when camera is above water plane
-    s.return_if(s.fle(cam_y, s.fadd(water_y, s.float(0.02))))
+
 
     var fw = s.float_from_uint(w_u)
     var fh = s.float_from_uint(h_u)
@@ -189,25 +179,22 @@ def aaa_water_refract_shader(enable_ray_query: Bool) -> List[UInt32]:
     var ndc_x = s.fsub(s.fmul(s.fdiv(fx0, fw), s.float(2.0)), s.float(1.0))
     var ndc_y = s.fsub(s.float(1.0), s.fmul(s.fdiv(fy0, fh), s.float(2.0)))
 
-    var rd = emit_vec3_normalize(
-        s,
-        s.fma(rgt_x, s.fmul(ndc_x, tan_x), s.fma(up_x, s.fmul(ndc_y, tan_y), fwd_x)),
-        s.fma(rgt_y, s.fmul(ndc_x, tan_x), s.fma(up_y, s.fmul(ndc_y, tan_y), fwd_y)),
-        s.fma(rgt_z, s.fmul(ndc_x, tan_x), s.fma(up_z, s.fmul(ndc_y, tan_y), fwd_z)),
-    )
+    var camera_ray = emit_camera_ray(s, b_globals, ndc_x, ndc_y)
+    var rd = camera_ray.direction
+    s.return_if(s.fle(camera_ray.origin[1], s.fadd(water_y, s.float(0.02))))
     s.return_if(s.fge(rd[1], s.float(-1e-4)))
 
     var pix_idx = s.iadd(s.imul(py, w_u), px)
     var c_src_base = s.iadd(copy_off, s.imul(pix_idx, s.uint(8)))
     var z_bed = s.load_float(b_post, s.iadd(c_src_base, s.uint(3)))
 
-    var t_water = s.fdiv(s.fsub(water_y, cam_y), rd[1])
+    var t_water = s.fdiv(s.fsub(water_y, camera_ray.origin[1]), rd[1])
     var cos_fwd = s.nmax(s.float(0.02), emit_vec3_dot(s, rd[0], rd[1], rd[2], fwd_x, fwd_y, fwd_z))
     var z_water = s.fmul(t_water, cos_fwd)
     s.return_if(s.logical_or(s.fle(t_water, s.float(0.05)), s.fge(z_water, z_bed)))
 
-    var wx = s.fma(rd[0], t_water, cam_x)
-    var wz = s.fma(rd[2], t_water, cam_z)
+    var wx = s.fma(rd[0], t_water, camera_ray.origin[0])
+    var wz = s.fma(rd[2], t_water, camera_ray.origin[2])
     var bmin_x = s.load_float(b_globals, s.uint(144))
     var bmin_z = s.load_float(b_globals, s.uint(145))
     var bmax_x = s.load_float(b_globals, s.uint(146))
@@ -243,7 +230,7 @@ def aaa_water_refract_shader(enable_ray_query: Bool) -> List[UInt32]:
     var dx_px = s.nmax(
         s.float(0.02),
         s.fdiv(
-            s.fdiv(s.fmul(s.float(2.0), s.fmul(t_water, tan_y)), fh),
+            s.fdiv(s.fmul(s.float(2.0), s.fmul(emit_projection_scale(s, b_globals, t_water), tan_y)), fh),
             s.nmax(s.float(0.06), s.fneg(rd[1])),
         ),
     )
@@ -356,8 +343,8 @@ def aaa_water_refract_shader(enable_ray_query: Bool) -> List[UInt32]:
 
     # 3. Procedural Voronoi Shallow Sun Caustics on Lakebed (`z_bed < 1e5 && d_perp < 6.0m`)
     s.begin_if(s.logical_and(s.flt(use_z_bed, s.float(1e5)), s.flt(d_perp, s.float(6.0))))
-    var bx_ca = s.fma(rd[0], s.fadd(t_water, eff_under), s.fma(nw[0], s.float(0.35), cam_x))
-    var bz_ca = s.fma(rd[2], s.fadd(t_water, eff_under), s.fma(nw[2], s.float(0.35), cam_z))
+    var bx_ca = s.fma(rd[0], s.fadd(t_water, eff_under), s.fma(nw[0], s.float(0.35), camera_ray.origin[0]))
+    var bz_ca = s.fma(rd[2], s.fadd(t_water, eff_under), s.fma(nw[2], s.float(0.35), camera_ray.origin[2]))
     var caust = _emit_voronoi_caustics_spv(s, bx_ca, bz_ca, time_s)
     var ca_win = s.fmul(
         s.exp2(s.fmul(d_perp, s.float(-0.65))),

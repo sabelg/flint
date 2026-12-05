@@ -301,6 +301,15 @@ struct GpuF32(Copyable, ImplicitlyCopyable, Movable):
         return GpuBool(self.mod_addr, m[].fge(self.id, m[].float(rhs)))
 
     @always_inline
+    def le(self, rhs: Self) -> GpuBool:
+        return GpuBool(self.mod_addr, _mod(self.mod_addr)[].fle(self.id, rhs.id))
+
+    @always_inline
+    def le(self, rhs: Float32) -> GpuBool:
+        var m = _mod(self.mod_addr)
+        return GpuBool(self.mod_addr, m[].fle(self.id, m[].float(rhs)))
+
+    @always_inline
     def saturate_u32(self) -> GpuU32:
         return GpuU32(self.mod_addr, _mod(self.mod_addr)[].saturate_uint(self.id))
 
@@ -353,9 +362,26 @@ struct GpuVec2(Copyable, ImplicitlyCopyable, Movable):
         return Self(self.x() * s, self.y() * s)
 
     @always_inline
+    def __rmul__(self, s: GpuF32) -> Self:
+        return Self(self.x() * s, self.y() * s)
+
+    @always_inline
+    def __rmul__(self, s: Float32) -> Self:
+        return Self(self.x() * s, self.y() * s)
+
+    @always_inline
     def dot(self, rhs: Self) -> GpuF32:
         var m = _mod(self.mod_addr)
         return GpuF32(self.mod_addr, m[].fma(self.x_id, rhs.x_id, m[].fmul(self.y_id, rhs.y_id)))
+
+    @always_inline
+    def length_squared(self) -> GpuF32:
+        return self.dot(self)
+
+    @always_inline
+    def length(self) -> GpuF32:
+        var m = _mod(self.mod_addr)
+        return GpuF32(self.mod_addr, m[].fsqrt(m[].nmax(m[].float(0.0), self.dot(self).id)))
 
     @always_inline
     def to_spv(self) -> UInt32:
@@ -426,6 +452,11 @@ struct GpuVec3(Copyable, ImplicitlyCopyable, Movable):
 
     @always_inline
     def __truediv__(self, s: GpuF32) -> Self:
+        var inv = Float32(1.0) / s
+        return self * inv
+
+    @always_inline
+    def __truediv__(self, s: Float32) -> Self:
         var inv = Float32(1.0) / s
         return self * inv
 
@@ -862,6 +893,11 @@ def length(v: GpuVec3) -> GpuF32:
 
 
 @always_inline
+def length(v: GpuVec2) -> GpuF32:
+    return v.length()
+
+
+@always_inline
 def fma_f(a: GpuF32, b: GpuF32, c: GpuF32) -> GpuF32:
     return GpuF32(a.mod_addr, _mod(a.mod_addr)[].fma(a.id, b.id, c.id))
 
@@ -1001,6 +1037,355 @@ def select_vec3(cond: GpuBool, yes: GpuVec3, no: GpuVec3) -> GpuVec3:
         select_f(cond, yes.y(), no.y()),
         select_f(cond, yes.z(), no.z()),
     )
+
+
+@always_inline
+def _cell_and_fract_1024(v: GpuF32) -> Tuple[GpuU32, GpuF32]:
+    var w = max_f(v - floor_f(v * Float32(1.0 / 1024.0)) * Float32(1024.0), Float32(0.0))
+    var fl = floor_f(w)
+    var f = clamp_f(w - fl, Float32(0.0), Float32(1.0))
+    var c = fl.saturate_u32() & UInt32(1023)
+    return (c, f)
+
+
+@always_inline
+def _hash_u32_mix(h_in: GpuU32) -> GpuU32:
+    var h = h_in ^ (h_in >> UInt32(16))
+    h = h * UInt32(0x85EBCA6B)
+    h = h ^ (h >> UInt32(13))
+    h = h * UInt32(0xC2B2AE35)
+    h = h ^ (h >> UInt32(16))
+    return h
+
+
+@always_inline
+def _hash3_f01(ix: GpuU32, iy: GpuU32, iz: GpuU32, seed: UInt32 = 0x9E3779B9) -> GpuF32:
+    var h = _hash_u32_mix(
+        (ix * UInt32(0x85EBCA6B)) ^ (iy * UInt32(0xC2B2AE35)) ^ (iz * UInt32(0x165667B1)) ^ seed
+    )
+    return (h & UInt32(0x00FFFFFF)).to_f32() * Float32(1.0 / 16777216.0)
+
+
+@always_inline
+def smoothstep(edge0: GpuF32, edge1: GpuF32, x: GpuF32) -> GpuF32:
+    var m = _mod(x.mod_addr)
+    var diff = edge1 - edge0
+    var is_deg = abs_f(diff).lt(Float32(1e-6))
+    var safe_diff = select_f(is_deg, GpuF32(x.mod_addr, m[].float(1.0)), diff)
+    var t = saturate((x - edge0) / safe_diff)
+    var sm = t * t * (Float32(3.0) - Float32(2.0) * t)
+    var deg = select_f(
+        x.ge(edge1),
+        GpuF32(x.mod_addr, m[].float(1.0)),
+        GpuF32(x.mod_addr, m[].float(0.0)),
+    )
+    return select_f(is_deg, deg, sm)
+
+
+@always_inline
+def smoothstep(mut dsl: ShaderDsl, edge0: GpuF32, edge1: GpuF32, x: GpuF32) -> GpuF32:
+    return smoothstep(edge0, edge1, x)
+
+
+@always_inline
+def smoothstep(edge0: Float32, edge1: Float32, x: GpuF32) -> GpuF32:
+    var m = _mod(x.mod_addr)
+    return smoothstep(GpuF32(x.mod_addr, m[].float(edge0)), GpuF32(x.mod_addr, m[].float(edge1)), x)
+
+
+@always_inline
+def smoothstep(mut dsl: ShaderDsl, edge0: Float32, edge1: Float32, x: GpuF32) -> GpuF32:
+    return smoothstep(dsl.f32(edge0), dsl.f32(edge1), x)
+
+
+@always_inline
+def fresnel(normal: GpuVec3, view_dir: GpuVec3, power: GpuF32) -> GpuF32:
+    var m = _mod(normal.mod_addr)
+    var zero = GpuF32(normal.mod_addr, m[].float(0.0))
+    var ndv = saturate(dot(normalize(normal), normalize(view_dir)))
+    var base = max_f(Float32(1.0) - ndv, Float32(0.0))
+    var safe_base = max_f(base, Float32(1e-6))
+    var safe_pow = max_f(power, Float32(1e-3))
+    var res = pow_f(safe_base, safe_pow)
+    return select_f(base.lt(Float32(1e-5)), zero, res)
+
+
+@always_inline
+def fresnel(normal: GpuVec3, view_dir: GpuVec3, power: Float32 = 5.0) -> GpuF32:
+    var m = _mod(normal.mod_addr)
+    return fresnel(normal, view_dir, GpuF32(normal.mod_addr, m[].float(power)))
+
+
+@always_inline
+def fresnel(mut dsl: ShaderDsl, normal: GpuVec3, view_dir: GpuVec3, power: GpuF32) -> GpuF32:
+    return fresnel(normal, view_dir, power)
+
+
+@always_inline
+def fresnel(mut dsl: ShaderDsl, normal: GpuVec3, view_dir: GpuVec3, power: Float32 = 5.0) -> GpuF32:
+    return fresnel(normal, view_dir, dsl.f32(power))
+
+
+@always_inline
+def cosine_palette(t: GpuF32, a: GpuVec3, b: GpuVec3, c: GpuVec3, d: GpuVec3) -> GpuVec3:
+    var phase = (c * t + d) * Float32(6.28318530718)
+    var cs = GpuVec3(cos_f(phase.x()), cos_f(phase.y()), cos_f(phase.z()))
+    return a + b * cs
+
+
+@always_inline
+def cosine_palette(mut dsl: ShaderDsl, t: GpuF32, a: GpuVec3, b: GpuVec3, c: GpuVec3, d: GpuVec3) -> GpuVec3:
+    return cosine_palette(t, a, b, c, d)
+
+
+def noise3d(pos: GpuVec3) -> GpuF32:
+    var cx_fx = _cell_and_fract_1024(pos.x())
+    var cy_fy = _cell_and_fract_1024(pos.y())
+    var cz_fz = _cell_and_fract_1024(pos.z())
+    var ix0 = cx_fx[0]
+    var iy0 = cy_fy[0]
+    var iz0 = cz_fz[0]
+    var ix1 = (ix0 + UInt32(1)) & UInt32(1023)
+    var iy1 = (iy0 + UInt32(1)) & UInt32(1023)
+    var iz1 = (iz0 + UInt32(1)) & UInt32(1023)
+    var fx = cx_fx[1]
+    var fy = cy_fy[1]
+    var fz = cz_fz[1]
+    var ux = fx * fx * (Float32(3.0) - Float32(2.0) * fx)
+    var uy = fy * fy * (Float32(3.0) - Float32(2.0) * fy)
+    var uz = fz * fz * (Float32(3.0) - Float32(2.0) * fz)
+
+    var n000 = _hash3_f01(ix0, iy0, iz0)
+    var n100 = _hash3_f01(ix1, iy0, iz0)
+    var n010 = _hash3_f01(ix0, iy1, iz0)
+    var n110 = _hash3_f01(ix1, iy1, iz0)
+    var n001 = _hash3_f01(ix0, iy0, iz1)
+    var n101 = _hash3_f01(ix1, iy0, iz1)
+    var n011 = _hash3_f01(ix0, iy1, iz1)
+    var n111 = _hash3_f01(ix1, iy1, iz1)
+
+    var nx00 = mix(n000, n100, ux)
+    var nx10 = mix(n010, n110, ux)
+    var nx01 = mix(n001, n101, ux)
+    var nx11 = mix(n011, n111, ux)
+    var nxy0 = mix(nx00, nx10, uy)
+    var nxy1 = mix(nx01, nx11, uy)
+    var val = mix(nxy0, nxy1, uz)
+    return val * Float32(2.0) - Float32(1.0)
+
+
+@always_inline
+def noise3d(mut dsl: ShaderDsl, pos: GpuVec3) -> GpuF32:
+    return noise3d(pos)
+
+
+def fbm(pos: GpuVec3, octaves: Int = 4, lacunarity: Float32 = 2.0, gain: Float32 = 0.5) -> GpuF32:
+    var n_oct = max(1, min(8, octaves))
+    var m = _mod(pos.mod_addr)
+    var sum_v = GpuF32(pos.mod_addr, m[].float(0.0))
+    var amp = Float32(1.0)
+    var amp_sum = Float32(0.0)
+    var p = pos
+    for o in range(n_oct):
+        var off = Float32(o) * Float32(19.31)
+        var p_off = p + GpuVec3(
+            GpuF32(pos.mod_addr, m[].float(off)),
+            GpuF32(pos.mod_addr, m[].float(off * Float32(0.73))),
+            GpuF32(pos.mod_addr, m[].float(off * Float32(1.17))),
+        )
+        sum_v = sum_v + noise3d(p_off) * amp
+        amp_sum += amp
+        amp *= gain
+        p = p * lacunarity
+    var inv_amp = Float32(1.0) / max(Float32(1e-5), amp_sum)
+    return sum_v * inv_amp
+
+
+@always_inline
+def fbm(
+    mut dsl: ShaderDsl,
+    pos: GpuVec3,
+    octaves: Int = 4,
+    lacunarity: Float32 = 2.0,
+    gain: Float32 = 0.5,
+) -> GpuF32:
+    return fbm(pos, octaves=octaves, lacunarity=lacunarity, gain=gain)
+
+
+def voronoi(uv: GpuVec2) -> GpuF32:
+    var m = _mod(uv.mod_addr)
+    var cx_fx = _cell_and_fract_1024(uv.x())
+    var cy_fy = _cell_and_fract_1024(uv.y())
+    var ix = cx_fx[0]
+    var iy = cy_fy[0]
+    var fx = cx_fx[1]
+    var fy = cy_fy[1]
+    var iz = GpuU32(uv.mod_addr, m[].uint(0))
+    var min_d2 = GpuF32(uv.mod_addr, m[].float(8.0))
+    for dy in range(-1, 2):
+        var ny = (iy + UInt32(1024 + dy)) & UInt32(1023)
+        var base_y = Float32(dy)
+        for dx in range(-1, 2):
+            var nx = (ix + UInt32(1024 + dx)) & UInt32(1023)
+            var base_x = Float32(dx)
+            var jx = _hash3_f01(nx, ny, iz, UInt32(0x9E3779B9))
+            var jy = _hash3_f01(nx, ny, iz, UInt32(0x85EBCA6B))
+            var rx = GpuF32(uv.mod_addr, m[].float(base_x)) + jx - fx
+            var ry = GpuF32(uv.mod_addr, m[].float(base_y)) + jy - fy
+            var d2 = rx * rx + ry * ry
+            min_d2 = min_f(min_d2, d2)
+    return sqrt_f(max_f(min_d2, Float32(0.0)))
+
+
+@always_inline
+def voronoi(mut dsl: ShaderDsl, uv: GpuVec2) -> GpuF32:
+    return voronoi(uv)
+
+
+def voronoi(pos: GpuVec3) -> GpuF32:
+    var m = _mod(pos.mod_addr)
+    var cx_fx = _cell_and_fract_1024(pos.x())
+    var cy_fy = _cell_and_fract_1024(pos.y())
+    var cz_fz = _cell_and_fract_1024(pos.z())
+    var ix = cx_fx[0]
+    var iy = cy_fy[0]
+    var iz = cz_fz[0]
+    var fx = cx_fx[1]
+    var fy = cy_fy[1]
+    var fz = cz_fz[1]
+    var min_d2 = GpuF32(pos.mod_addr, m[].float(12.0))
+    for dz in range(-1, 2):
+        var nz = (iz + UInt32(1024 + dz)) & UInt32(1023)
+        var base_z = Float32(dz)
+        for dy in range(-1, 2):
+            var ny = (iy + UInt32(1024 + dy)) & UInt32(1023)
+            var base_y = Float32(dy)
+            for dx in range(-1, 2):
+                var nx = (ix + UInt32(1024 + dx)) & UInt32(1023)
+                var base_x = Float32(dx)
+                var jx = _hash3_f01(nx, ny, nz, UInt32(0x9E3779B9))
+                var jy = _hash3_f01(nx, ny, nz, UInt32(0x85EBCA6B))
+                var jz = _hash3_f01(nx, ny, nz, UInt32(0xC2B2AE35))
+                var rx = GpuF32(pos.mod_addr, m[].float(base_x)) + jx - fx
+                var ry = GpuF32(pos.mod_addr, m[].float(base_y)) + jy - fy
+                var rz = GpuF32(pos.mod_addr, m[].float(base_z)) + jz - fz
+                var d2 = rx * rx + ry * ry + rz * rz
+                min_d2 = min_f(min_d2, d2)
+    return sqrt_f(max_f(min_d2, Float32(0.0)))
+
+
+@always_inline
+def voronoi(mut dsl: ShaderDsl, pos: GpuVec3) -> GpuF32:
+    return voronoi(pos)
+
+
+@always_inline
+def _triplanar_weights(normal: GpuVec3) -> GpuVec3:
+    var m = _mod(normal.mod_addr)
+    var ax = abs_f(normal.x())
+    var ay = abs_f(normal.y())
+    var az = abs_f(normal.z())
+    var px = ax * ax * ax * ax
+    var py = ay * ay * ay * ay
+    var pz = az * az * az * az
+    var w_sum = px + py + pz
+    var is_zero = w_sum.lt(Float32(1e-5))
+    var third = GpuF32(normal.mod_addr, m[].float(Float32(1.0 / 3.0)))
+    var safe_sum = select_f(is_zero, GpuF32(normal.mod_addr, m[].float(1.0)), w_sum)
+    var inv = Float32(1.0) / safe_sum
+    var wx = select_f(is_zero, third, px * inv)
+    var wy = select_f(is_zero, third, py * inv)
+    var wz = select_f(is_zero, third, pz * inv)
+    return GpuVec3(wx, wy, wz)
+
+
+def triplanar(
+    bindless: BindlessTex2D,
+    tex_idx: GpuU32,
+    world_pos: GpuVec3,
+    normal: GpuVec3,
+    scale: GpuF32,
+) -> GpuVec4:
+    var m = _mod(world_pos.mod_addr)
+    var w = _triplanar_weights(normal)
+    var p = world_pos * scale
+    var zero_lod = GpuF32(world_pos.mod_addr, m[].float(0.0))
+    var sx = bindless.sample_lod(tex_idx, GpuVec2(p.z(), p.y()), zero_lod)
+    var sy = bindless.sample_lod(tex_idx, GpuVec2(p.x(), p.z()), zero_lod)
+    var sz = bindless.sample_lod(tex_idx, GpuVec2(p.x(), p.y()), zero_lod)
+    return sx * w.x() + sy * w.y() + sz * w.z()
+
+
+@always_inline
+def triplanar(
+    bindless: BindlessTex2D,
+    tex_idx: GpuU32,
+    world_pos: GpuVec3,
+    normal: GpuVec3,
+    scale: Float32 = 1.0,
+) -> GpuVec4:
+    var m = _mod(world_pos.mod_addr)
+    return triplanar(bindless, tex_idx, world_pos, normal, GpuF32(world_pos.mod_addr, m[].float(scale)))
+
+
+@always_inline
+def triplanar(
+    mut dsl: ShaderDsl,
+    bindless: BindlessTex2D,
+    tex_idx: GpuU32,
+    world_pos: GpuVec3,
+    normal: GpuVec3,
+    scale: GpuF32,
+) -> GpuVec4:
+    return triplanar(bindless, tex_idx, world_pos, normal, scale)
+
+
+@always_inline
+def triplanar(
+    mut dsl: ShaderDsl,
+    bindless: BindlessTex2D,
+    tex_idx: GpuU32,
+    world_pos: GpuVec3,
+    normal: GpuVec3,
+    scale: Float32 = 1.0,
+) -> GpuVec4:
+    return triplanar(bindless, tex_idx, world_pos, normal, dsl.f32(scale))
+
+
+def triplanar(pos: GpuVec3, normal: GpuVec3, scale: GpuF32) -> GpuF32:
+    var m = _mod(pos.mod_addr)
+    var w = _triplanar_weights(normal)
+    var p = pos * scale
+    var nx = noise3d(GpuVec3(p.z(), p.y(), GpuF32(pos.mod_addr, m[].float(11.3))))
+    var ny = noise3d(GpuVec3(p.x(), p.z(), GpuF32(pos.mod_addr, m[].float(27.7))))
+    var nz = noise3d(GpuVec3(p.x(), p.y(), GpuF32(pos.mod_addr, m[].float(43.1))))
+    return nx * w.x() + ny * w.y() + nz * w.z()
+
+
+@always_inline
+def triplanar(pos: GpuVec3, normal: GpuVec3, scale: Float32 = 1.0) -> GpuF32:
+    var m = _mod(pos.mod_addr)
+    return triplanar(pos, normal, GpuF32(pos.mod_addr, m[].float(scale)))
+
+
+@always_inline
+def triplanar(
+    mut dsl: ShaderDsl,
+    pos: GpuVec3,
+    normal: GpuVec3,
+    scale: GpuF32,
+) -> GpuF32:
+    return triplanar(pos, normal, scale)
+
+
+@always_inline
+def triplanar(
+    mut dsl: ShaderDsl,
+    pos: GpuVec3,
+    normal: GpuVec3,
+    scale: Float32 = 1.0,
+) -> GpuF32:
+    return triplanar(pos, normal, dsl.f32(scale))
 
 
 # ============================================================================
@@ -1175,7 +1560,7 @@ struct ShaderDsl(Movable):
         _mod(self.mod_addr)[].workgroup_barrier()
 
     @always_inline
-    def memory_barrier(mut self, mem_scope: UInt32 = 2, mem_semantics: UInt32 = 776):
+    def memory_barrier(mut self, mem_scope: UInt32 = 2, mem_semantics: UInt32 = 264):
         _mod(self.mod_addr)[].memory_barrier(mem_scope, mem_semantics)
 
     @always_inline

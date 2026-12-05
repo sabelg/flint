@@ -23,6 +23,7 @@ from flint.studio.gizmo import (
     GIZMO_MODE_ROTATE,
     GIZMO_MODE_SCALE,
     GIZMO_MODE_TRANSLATE,
+    GIZMO_TARGET_PX,
     GIZMO_PLANE_XY,
     GIZMO_PLANE_XZ,
     GIZMO_PLANE_YZ,
@@ -41,6 +42,7 @@ from flint.studio.gizmo import (
     snap_angle,
     snap_angle_deg,
     snap_scalar,
+    snap_constrained_delta,
     snap_translation,
 )
 from flint.studio.studio_app import (
@@ -71,6 +73,7 @@ from flint.studio.studio_app import (
     FieldVisitor,
     FlintStudioState,
     HierarchyRow,
+    HierarchyRowCache,
     Inspectable,
     InspectedField,
     PieSession,
@@ -240,8 +243,26 @@ from flint.studio.agent_bridge import (
     ScriptedDemoState,
     StudioAgentRuntime,
 )
+from flint.studio.agent_launch import (
+    AGENT_SOURCE_ENV,
+    AGENT_SOURCE_NONE,
+    AGENT_SOURCE_OFF,
+    AGENT_SOURCE_PATH,
+    AGENT_SOURCE_TOML,
+    AgentChoice,
+    agent_command_from_toml,
+    find_on_path,
+    is_executable,
+    known_agents,
+    resolve_agent,
+    resolve_agent_from_env,
+    role_brief,
+    session_preamble,
+)
 from flint.studio.code_drawer import (
     CodeDrawer,
     CodeDrawerAction,
     CodeTab,
 )
+from flint.studio.viewport_transform import ViewportTransform
+from flint.studio.studio_app import EntityRef, StudioEditorIdComponent

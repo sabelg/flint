@@ -32,7 +32,7 @@ def main() raises:
     log_info(LOG_CORE, "probe_ok")
     _ = flush_log()
 MOJO
-    if ! "$MOJO_BIN" build -I "${ROOT}/src" -O3 --fp-mode contract=off --Werror "$probe_src" -o "$probe_bin" >/dev/null 2>&1; then
+    if ! "$MOJO_BIN" build -I "${ROOT}/src" "${E2E_MOJO_OPT:--O3}" --fp-mode contract=off --Werror "$probe_src" -o "$probe_bin" >/dev/null 2>&1; then
         fail_test "t2_r1_flint_state_dir_ignores_legacy_sd" "failed to compile env_probe.mojo"
         return
     fi
@@ -156,7 +156,12 @@ test_t2_pack_cook_empty_nonexistent_unsupported_and_zero_byte() {
         fail_test "t2_r1_pack_cook_empty_nonexistent_unsupported_and_zero_byte" "mixed.flpk missing valid.json or zero.flscn"
         return
     fi
-    if "$pack_bin" --inspect "$mixed_flpk" | grep -Fq "scratch.tmp"; then
+    local mixed_inspect
+    if ! mixed_inspect="$("$pack_bin" --inspect "$mixed_flpk" 2>&1)"; then
+        fail_test "t2_r1_pack_cook_empty_nonexistent_unsupported_and_zero_byte" "flint-pack --inspect failed: $mixed_inspect"
+        return
+    fi
+    if grep -Fq "scratch.tmp" <<<"$mixed_inspect"; then
         fail_test "t2_r1_pack_cook_empty_nonexistent_unsupported_and_zero_byte" "mixed.flpk unexpectedly included scratch.tmp"
         return
     fi
@@ -363,7 +368,12 @@ PY
         fail_test "t2_r1_cook_cache_invalidation_on_edit_and_delete" "re-cook after delete failed"
         return
     fi
-    if "$pack_bin" --inspect "$flpk" | grep -Fq "b.flmat"; then
+    local del_inspect
+    if ! del_inspect="$("$pack_bin" --inspect "$flpk" 2>&1)"; then
+        fail_test "t2_r1_cook_cache_invalidation_on_edit_and_delete" "flint-pack --inspect failed after delete: $del_inspect"
+        return
+    fi
+    if grep -Fq "b.flmat" <<<"$del_inspect"; then
         fail_test "t2_r1_cook_cache_invalidation_on_edit_and_delete" "deleted b.flmat still present in archive"
         return
     fi

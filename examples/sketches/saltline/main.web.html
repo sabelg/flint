@@ -1,0 +1,166 @@
+<style>
+body{background:#253939;font-family:"Barlow","Arial",sans-serif;color:#fff8e5}body>h1,body>footer{display:none}body>canvas{cursor:default;background:linear-gradient(#87b4ba 0%,#cee1ce 37%,#f7d9ad 63%,#dec6a9 86%)!important}
+#race{position:fixed;inset:0;pointer-events:none;--lime:#ddff57;--ink:#152628;font-variant-numeric:tabular-nums;isolation:isolate;user-select:none}
+#race *{box-sizing:border-box}#race [hidden]{display:none!important}#race button{pointer-events:auto;touch-action:none;font:700 14px "Barlow",Arial,sans-serif;border-radius:4px;color:var(--ink);background:var(--lime);border:0;cursor:pointer}
+#race button:focus-visible{outline:3px solid white;outline-offset:3px}
+#race .mono{font:600 11px "IBM Plex Mono",ui-monospace,monospace;letter-spacing:.12em;text-transform:uppercase}
+#race header{position:absolute;inset:0 0 auto;display:flex;align-items:center;justify-content:space-between;padding:clamp(17px,3vw,38px);background:linear-gradient(#142e3180,transparent);z-index:2}
+#race .brand{display:flex;align-items:center;gap:9px;font:bold italic clamp(18px,2.5vw,27px)/1 Arial,sans-serif;letter-spacing:-.075em;color:#fffbea;text-shadow:0 1px 12px #17313266}
+#race .mark{width:30px;height:19px;background:repeating-linear-gradient(105deg,var(--lime) 0 6px,transparent 6px 10px);transform:skew(-13deg)}
+#race .rail{display:flex;align-items:center;gap:12px}
+#race .smallBtn{background:#182e31db;color:#fff9de;padding:10px 14px;border:1px solid #d7e2cb66}
+#race .veil{position:absolute;inset:0;background:linear-gradient(90deg,#142e30ee 0%,#132d30cc 21%,#142c3070 41%,transparent 67%);z-index:-1}
+#brief{position:absolute;left:clamp(20px,5vw,84px);top:49%;width:min(480px,46vw);transform:translateY(-50%)}
+#brief .mono{color:var(--lime)}#brief h2{font:bold italic clamp(55px,7.1vw,122px)/.85 "Archivo Narrow","Arial Narrow",Arial,sans-serif;letter-spacing:-.085em;margin:15px 0 22px;text-transform:uppercase}
+#brief p{max-width:33ch;font-size:clamp(14px,1.4vw,19px);line-height:1.42;color:#f2f1df;margin:0 0 22px}
+#race .launch{min-width:160px;padding:14px 22px;text-align:left;font-size:16px;box-shadow:0 4px 16px #06101232}#race .launch span{float:right;margin-left:20px}
+#guide{position:absolute;left:clamp(20px,5vw,84px);bottom:clamp(16px,4vh,50px);display:flex;gap:15px;color:#f9f7e5;font-size:12px}
+#guide kbd{display:inline-block;background:#173033c9;border:1px solid #c5cfc178;color:white;border-radius:3px;padding:4px 5px;font:600 11px ui-monospace,monospace}
+#lapbox{position:absolute;top:85px;left:clamp(18px,3vw,44px);display:flex;align-items:center;gap:17px;background:#162b2ce8;border-left:4px solid var(--lime);padding:10px 15px}
+#lapbox b{display:block;font:bold italic 26px/1.2 Arial,sans-serif}#lapbox small,#dash small{display:block;color:#cedccc;font:600 10px ui-monospace,monospace;letter-spacing:.08em}
+#mapbox{position:absolute;right:clamp(17px,3vw,40px);top:81px;background:#1a3031d4;border-radius:5px;padding:6px}#courseMap{width:116px;height:96px}
+#centerCall{position:absolute;top:30%;width:100%;text-align:center;color:var(--lime);font:bold italic clamp(44px,9vw,110px)/1 Arial;text-shadow:0 3px 22px #101e27}
+#dash{position:absolute;bottom:clamp(17px,4vw,40px);right:clamp(17px,3vw,40px);padding:14px 18px;background:#172b2def;border-top:3px solid var(--lime);width:177px}
+#dash strong{font:bold italic 52px/.96 Arial;letter-spacing:-.08em}#dash em{font:600 10px ui-monospace,monospace;color:#e5dcc9;margin-left:7px}#chargeBar{height:5px;background:#52615a;margin:11px 0 4px}#chargeBar i{height:100%;display:block;background:var(--lime);transform-origin:left}
+#notice{position:absolute;left:50%;bottom:20%;transform:translateX(-50%);color:var(--lime);font:bold italic 18px Arial;text-shadow:0 2px 8px #152327}
+#touch{display:none;position:absolute;bottom:max(15px,env(safe-area-inset-bottom));left:13px;right:13px;justify-content:space-between;gap:8px}
+#touch>div{display:flex;gap:7px}#touch button{min-width:54px;height:52px;background:#152c30de;color:#fffdda;border:1px solid #b8cfbe8c}#touch button[data-key="boost"]{background:var(--lime);color:#152628}#touch button.active{background:#ec8056;color:#142529}
+@media(pointer:coarse),(max-width:680px){#race[data-driving="yes"] #touch{display:flex}#guide{display:none}#dash{bottom:80px;width:140px;padding:9px 13px}#dash strong{font-size:36px}#lapbox{top:62px}#mapbox{top:60px}#courseMap{width:90px;height:75px}}
+@media(max-width:610px) and (orientation:portrait){#brief{left:21px;top:auto;bottom:5.5%;width:90%;transform:none}#brief h2{font-size:57px;margin:8px 0 11px}#brief p{font-size:14px;max-width:32ch;margin:0 0 13px}#race .veil{background:linear-gradient(0deg,#112a2ef7 0%,#142c30c2 28%,transparent 66%)}#lapbox{gap:11px;padding:7px 9px}#lapbox b{font-size:21px}}
+@media(max-height:480px){#brief{top:54%}#brief h2{font-size:48px;margin:6px 0 9px}#brief p{font-size:13px;margin-bottom:9px}#race .launch{padding:9px 15px}#guide{display:none}#mapbox{top:56px}#dash{padding:6px 10px}#lapbox{top:55px}#touch button{height:44px}}
+#race[data-thrust="boost"] #dash{border-color:#65ffe1}#race[data-thrust="boost"] #speed,#race[data-thrust="boost"] #notice{color:#89ffe7}
+</style>
+<section id="race" aria-label="Saltline racing">
+ <header><div class="brand"><i class="mark" aria-hidden="true"></i>SALTLINE</div><div class="rail"><button class="smallBtn" id="sound" aria-pressed="false">Sound off</button><time class="mono" id="clock" hidden>0:00.00</time><button class="smallBtn" id="pauseRace" hidden>Pause</button></div></header>
+ <div class="veil"></div>
+ <section id="brief"><div class="mono" id="event">Anti-gravity grand prix</div><h2 id="headline">Quarry<br>Circuit</h2><p id="description">Beat three pilots over three laps. Take the mint boost lanes and airbrake into the tight turns.</p><button id="launch" class="launch" disabled>Loading…</button> <button class="smallBtn" id="restart" hidden>Restart</button></section>
+ <div id="guide"><span><kbd>A</kbd> <kbd>D</kbd> Steer</span><span><kbd>S</kbd> Airbrake</span><span><kbd>SPACE</kbd> Boost</span></div>
+ <div id="lapbox" hidden><div><small>POSITION</small><b id="rank">4/4</b></div><div><small>LAP</small><b id="lap">1/3</b></div></div>
+ <div id="mapbox" hidden><canvas id="courseMap" width="232" height="192" aria-label="Circuit map and race positions"></canvas></div>
+ <div id="centerCall" aria-live="polite"></div><div id="notice"></div>
+ <div id="dash" hidden><strong id="speed">0</strong><em>KM/H</em><div id="chargeBar"><i></i></div><small id="energy">BOOST READY</small></div>
+ <div id="touch" hidden><div><button data-key="left" aria-label="Steer left">◀</button><button data-key="right" aria-label="Steer right">▶</button></div><div><button data-key="brake">Brake</button><button data-key="boost">Boost</button></div></div>
+</section>
+<script>
+window.flintPresentation={maxPixelRatio:1.35,retainFrame:true,mount({canvas,control,read,setView,resume}){
+ const el=id=>document.getElementById(id), race=el("race"), launch=el("launch");
+ canvas.setAttribute("aria-label","Saltline anti-gravity racing circuit");
+ const keys=new Set(), touches=new Map(), map=el("courseMap").getContext("2d");
+ const TAU=Math.PI*2, course=Array.from({length:96},(_,i)=>[read(64+2*i),read(65+2*i)]);
+ const groups=["lapbox","mapbox","dash","clock","pauseRace","touch"];
+ let previous=-1,lastHud=-100,dirty=true,best=0;
+ try{best=Number(localStorage.getItem("flint.saltline.best-lap.v1"))||0}catch{}
+ function stamp(s){const cs=Math.floor(s*100);return Math.floor(cs/6000)+":"+String(Math.floor(cs/100)%60).padStart(2,"0")+"."+String(cs%100).padStart(2,"0")}
+ let audio, motor, harmonic, filter, gain, master, sound=false;
+ let lastBeat=0,lastLap=0,hadBoost=false,hadContact=false,hadPad=false;
+ const soundButton=el("sound");
+ soundButton.onclick=async()=>{
+   try{
+     if(!audio){
+       audio=new AudioContext();motor=audio.createOscillator();harmonic=audio.createOscillator();
+       filter=audio.createBiquadFilter();gain=audio.createGain();gain.gain.value=0;
+       motor.type="sawtooth";harmonic.type="triangle";filter.type="lowpass";
+       master=audio.createGain();master.gain.value=0;master.connect(audio.destination);
+       motor.connect(filter);harmonic.connect(filter);filter.connect(gain);gain.connect(master);
+       motor.start();harmonic.start();
+     }
+     await audio.resume();sound=!sound;master.gain.setTargetAtTime(sound?1:0,audio.currentTime,.015);soundButton.setAttribute("aria-pressed",String(sound));
+     soundButton.textContent=sound?"Sound on":"Sound off";engine(read(0));canvas.focus({preventScroll:true});
+   }catch{soundButton.textContent="Audio unavailable";soundButton.disabled=true}
+ };
+ function engine(p){
+   if(!audio)return;
+   const s=read(2),t=audio.currentTime,boost=read(7)>0;
+   motor.frequency.setTargetAtTime(42+s*.9,t,.07);harmonic.frequency.setTargetAtTime(86+s*1.8+(boost?12:0),t,.07);
+   filter.frequency.setTargetAtTime(160+s*(boost?11:6),t,.07);
+   gain.gain.setTargetAtTime(sound&&(p===1||p===2)?(boost?.031:.021):0,t,.025);
+ }
+ function tone(type,from,to,duration,volume,delay=0){
+   if(!sound||!audio)return;
+   const start=audio.currentTime+delay, end=start+duration;
+   const osc=audio.createOscillator(),env=audio.createGain();osc.type=type;
+   osc.frequency.setValueAtTime(from,start);osc.frequency.exponentialRampToValueAtTime(to,end);
+   env.gain.setValueAtTime(.0001,start);env.gain.exponentialRampToValueAtTime(volume,start+.008);
+   env.gain.exponentialRampToValueAtTime(.0001,end);osc.connect(env);env.connect(master);
+   osc.onended=()=>{osc.disconnect();env.disconnect()};osc.start(start);osc.stop(end+.01);
+ }
+ function cues(p,prior){
+   const beat=Math.ceil(read(10)),lap=Math.floor(read(3)/TAU),boost=read(7)>0,pad=read(15)>0,contact=read(14)>0;
+   if(p===1&&beat!==lastBeat&&prior!==4)tone("sine",430,410,.13,.09);
+   if(p===2){
+     if(prior===1)tone("sine",760,960,.29,.10);
+     if(pad&&!hadPad){tone("sine",495,740,.12,.075);tone("sine",740,990,.18,.07,.09)}
+     else if(boost&&!hadBoost)tone("triangle",140,670,.32,.055);
+     if(contact&&!hadContact)tone("sawtooth",105,37,.15,.065);
+     if(lap>lastLap)tone("sine",680,920,.23,.07);
+   }
+   if(p===3&&prior!==3){
+     for(const [i,n] of [523,659,784].entries())tone("triangle",n,n,.26,.075,i*.11);
+   }
+   lastBeat=beat;lastLap=lap;hadBoost=boost;hadPad=pad;hadContact=contact;
+ }
+ function active(action){return keys.has(action)||Array.from(touches.values()).includes(action)}
+ function inputs(){control(1,Number(active("right"))-Number(active("left")));control(2,Number(active("brake")));
+   for(const b of el("touch").querySelectorAll("button"))b.classList.toggle("active",active(b.dataset.key));}
+ function release(){held.clear();keys.clear();touches.clear();inputs()}
+ function pause(){const p=read(0);if(p===1||p===2||p===4){release();control(4,1);resume();dirty=true}}
+ function start(){lastBeat=0;release();control(0,1);resume();dirty=true;canvas.focus({preventScroll:true})}
+ if(best>0)el("description").append(" Personal best "+stamp(best)+".");
+ launch.disabled=false; launch.textContent="Start race  →";launch.onclick=()=>read(0)===4?pause():start();
+ el("pauseRace").onclick=pause;el("restart").onclick=start;
+ const keymap={ArrowLeft:"left",KeyA:"left",ArrowRight:"right",KeyD:"right",ArrowDown:"brake",KeyS:"brake",Space:"boost"};
+ const held=new Set();
+ function keyboard(e,down){
+   const p=read(0);
+   if(down&&!e.repeat&&(e.code==="Escape"||e.code==="KeyP")){pause();return}
+   if(down&&e.code==="Enter"&&(p===0||p===3||p===4)&&e.target.tagName!=="BUTTON"){e.preventDefault();launch.click();return}
+   const k=keymap[e.code];if(!k||p!==1&&p!==2)return;
+   e.preventDefault();if(down){if(e.repeat)return;held.add(e.code);if(k==="boost")control(3,1)}else held.delete(e.code);
+   keys.clear();for(const code of held)keys.add(keymap[code]);inputs();
+ }
+ window.addEventListener("keydown",e=>keyboard(e,true));window.addEventListener("keyup",e=>keyboard(e,false));
+ for(const b of el("touch").querySelectorAll("button")){
+   b.onpointerdown=e=>{e.preventDefault();b.setPointerCapture(e.pointerId);touches.set(e.pointerId,b.dataset.key);inputs();if(b.dataset.key==="boost")control(3,1)};
+   b.onlostpointercapture=b.onpointerup=b.onpointercancel=e=>{touches.delete(e.pointerId);inputs()};
+ }
+ function interrupt(){release();if([1,2].includes(read(0)))pause();engine(4)}
+ window.addEventListener("blur",interrupt);document.addEventListener("visibilitychange",()=>{if(document.hidden)interrupt()});
+ function drawMap(){
+   map.clearRect(0,0,232,192);map.strokeStyle="#a8b4a6";map.lineWidth=4;map.lineJoin="round";map.beginPath();
+   course.forEach(([x,z],i)=>{const px=116+x*.76,py=96+z*.72;i?map.lineTo(px,py):map.moveTo(px,py)});map.closePath();map.stroke();
+   for(let sector=0;sector<4;sector++){
+     const [x,z]=course[sector*24], [bx,bz]=course[sector*24+10];
+     map.fillStyle=sector===0?"#fff5da":"#dfa47b";map.fillRect(113+x*.76,93+z*.72,6,6);
+     map.fillStyle="#63e2d6";map.fillRect(114+bx*.76,94+bz*.72,4,4);
+   }
+   for(const [slot,color] of [[30,"#68d1d3"],[31,"#ffc969"],[32,"#b891ea"],[3,"#e3ff54"]]){
+     const f=(read(slot)/TAU*96)%96,i=Math.floor(f),n=(i+1)%96,u=f-i;
+     const x=course[i][0]*(1-u)+course[n][0]*u,z=course[i][1]*(1-u)+course[n][1]*u;
+     map.fillStyle=color;map.strokeStyle="#203133";map.lineWidth=2;map.beginPath();map.arc(116+x*.76,96+z*.72,slot===3?6:4.2,0,TAU);map.fill();map.stroke();
+   }
+ }
+ return {needsRender:()=>dirty||previous!==read(0)||previous===1||previous===2,update(now){
+   dirty=false;const p=read(0),drive=p===1||p===2,changed=p!==previous;
+   const eye=[read(20),read(21),read(22)],target=[read(23),read(24),read(25)];
+   if(p===0){eye[0]-=2;eye[1]+=.9;eye[2]-=5;target[2]+=1.7}
+   setView(eye,target);
+   const prior=previous;
+   if(changed){
+     if(!drive)release();race.dataset.driving=drive?"yes":"no";
+     for(const id of groups)el(id).hidden=!drive;
+     el("brief").hidden=drive;race.querySelector(".veil").hidden=drive;el("guide").hidden=p!==0;el("restart").hidden=p!==4;
+     if(p===3){const t=read(12);if(t>0&&(!best||t<best)){best=t;try{localStorage.setItem("flint.saltline.best-lap.v1",String(t))}catch{}}
+       el("event").textContent="Race complete";el("headline").textContent=["","First place","Second place","Third place","Fourth place"][read(13)];
+       el("description").textContent="Race "+stamp(read(1))+" · Best lap "+stamp(t)+" · Personal best "+stamp(best);launch.textContent="Race again  →";}
+     if(p===4){el("event").textContent="Quarry circuit";el("headline").textContent="Paused";el("description").textContent="Lap "+Math.min(3,1+Math.floor(read(3)/TAU))+" of 3 · Race time "+stamp(read(1));launch.textContent="Resume  →"}
+     previous=p;
+   }
+   if(!changed&&now-lastHud<55)return;lastHud=now;engine(p);cues(p,prior);
+   race.dataset.thrust=p===2&&read(7)>0?"boost":"idle";
+   el("centerCall").textContent=p===1?Math.max(1,Math.ceil(read(10))):p===2&&read(1)<.7?"GO":"";
+   el("notice").textContent=p!==2?"":read(15)>0?"BOOST LANE":read(14)>.35?"CONTACT":read(7)>0?"BOOST":"";
+   if(drive){el("clock").textContent=stamp(read(1));el("rank").textContent=read(13)+"/4";el("lap").textContent=Math.min(3,1+Math.floor(read(3)/TAU))+"/3";el("speed").textContent=Math.round(read(2)*3.6);
+     el("chargeBar").firstElementChild.style.transform="scaleX("+read(6)+")";el("energy").textContent=read(6)>=.55?"BOOST READY":"CHARGING";drawMap();}
+ }};
+}};
+</script>
