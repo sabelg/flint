@@ -4481,6 +4481,13 @@ struct FlintStudioState(Movable):
             cfg.halftone_strength = Float32(0.55)
             label = String("Comic Halftone (Ink + Ben-Day + LUT)")
         self.stylized_lookdev = cfg^
+        var rend_post_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
+        if rend_post_opt:
+            ref rpost = rend_post_opt.value()[unsafe_offset=0]
+            if not self.stylized_lookdev.has_flag(STYLIZED_FX_LUT3D):
+                rpost.clear_lut3d()
+                self.stylized_lookdev.lut_slot = -1
+            rpost.set_stylized_lookdev(self.stylized_lookdev)
         self.invalidate_capture_cache()
         self.push_toast("Lookdev Post: " + label, 0, 2.5)
         return True

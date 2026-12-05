@@ -7376,6 +7376,31 @@ struct McpServerV2(Movable, McpTransportHandler):
         studio.active_shader_wgsl_bytes = wgsl.byte_length()
         studio.active_shader_glsl_bytes = glsl.byte_length()
 
+        # Cross-lane W2<->W3 live Vulkan/Tier-0 surface shader hot-swap & param binding
+        var renderer_hotswapped = False
+        var renderer_shader_id = -1
+        var rend_sh_opt = studio.app.resources.get_ptr_mut[ScalableRenderer]()
+        if rend_sh_opt:
+            ref rsh = rend_sh_opt.value()[unsafe_offset=0]
+            var spv_rt = sh.compile_spirv(enable_ray_query=True, use_tile_list=True) if rsh.uses_vulkan() else List[UInt32]()
+            if rsh.hotswap_surface_shader_spirv(sname, spv, spv_rt):
+                renderer_hotswapped = True
+                for si in range(len(rsh.cpu_surface_shaders)):
+                    if rsh.cpu_surface_shaders[si][0] == sname:
+                        renderer_shader_id = si
+                        break
+            else:
+                var reg_mat = MaterialAsset(
+                    base_color=col_r[1],
+                    roughness=max(Float32(0.04), min(Float32(1.0), rgh_r[1])),
+                    metallic=max(Float32(0.0), min(Float32(1.0), met_r[1])),
+                )
+                var reg_pair = rsh.register_surface_shader_material_spirv(sname, spv, spv_rt, reg_mat, params)
+                renderer_shader_id = reg_pair[1]
+                renderer_hotswapped = renderer_shader_id >= 0
+            if renderer_shader_id >= 0:
+                _ = rsh.set_surface_shader_params(renderer_shader_id, params)
+
         var eid = _resolve_entity_ref(studio, doc, args_node, "entity_id", "editor_id")
         var assigned = False
         if eid >= 0 and studio.is_alive_id(eid):
@@ -7403,6 +7428,8 @@ struct McpServerV2(Movable, McpTransportHandler):
             + ',"glsl_es300_bytes":' + String(glsl.byte_length())
             + ',"param_count":' + String(len(params.specs))
             + ',"tweaks_registered":' + String(tweaks_added)
+            + ',"shader_id":' + String(renderer_shader_id)
+            + ',"renderer_hotswapped":' + ("true" if renderer_hotswapped else "false")
             + ',"entity_id":' + String(eid)
             + ',"assigned":' + ("true" if assigned else "false")
             + ',"state_hash":' + json_quote(String(studio.state_hash())) + "}",
@@ -7534,6 +7561,19 @@ struct McpServerV2(Movable, McpTransportHandler):
                 else:
                     cfg.flags &= ~STYLIZED_FX_LUT3D
             lut = make_lut3d_preset(cfg.lut_preset)
+
+        # Cross-lane W2<->W3: push stylized lookdev + 3D LUT directly to live ScalableRenderer
+        var rend_post_opt = studio.app.resources.get_ptr_mut[ScalableRenderer]()
+        if rend_post_opt:
+            ref rpost = rend_post_opt.value()[unsafe_offset=0]
+            if not cfg.has_flag(STYLIZED_FX_LUT3D):
+                rpost.clear_lut3d()
+                cfg.lut_slot = -1
+            elif lut_path_raw.byte_length() > 0:
+                var custom_slot = rpost.set_lut3d(lut, cfg.lut_intensity)
+                if custom_slot >= 0:
+                    cfg.lut_slot = custom_slot
+            rpost.set_stylized_lookdev(cfg)
 
         studio.stylized_lookdev = cfg.copy()
         studio.invalidate_capture_cache()

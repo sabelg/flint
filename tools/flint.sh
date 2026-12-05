@@ -468,6 +468,13 @@ cmd_build() {
             build_labels+=("examples/sketches/07_surface_shader_gallery.mojo -> build/flint-sketch-07")
         fi
     fi
+    if [[ "$target" == "all" || "$target" == "sketch_09" || "$target" == "sketches" ]]; then
+        if [[ -f "${ROOT}/examples/sketches/09_living_worlds.mojo" ]]; then
+            build_srcs+=("${ROOT}/examples/sketches/09_living_worlds.mojo")
+            build_outs+=("${ROOT}/build/flint-sketch-09")
+            build_labels+=("examples/sketches/09_living_worlds.mojo -> build/flint-sketch-09")
+        fi
+    fi
     if [[ "$target" == "all" || "$target" == "test" || "$target" == "unit" ]]; then
         build_srcs+=("${ROOT}/tests/test_flint.mojo" "${ROOT}/tests/test_embedded_ide.mojo" "${ROOT}/tests/test_hygiene_and_cooker.mojo")
         build_outs+=("${ROOT}/build/flint-test" "${ROOT}/build/flint-embedded-ide-test" "${ROOT}/build/flint-hygiene-cooker-test")
@@ -1523,6 +1530,9 @@ cmd_gate() {
     rm -f "${ROOT}/build/shots/p5_07_surface_shader_gallery.png"
     "${ROOT}/build/flint-sketch-07" --shots --out "${ROOT}/build/shots/p5_07_surface_shader_gallery.png"
     [[ -s "${ROOT}/build/shots/p5_07_surface_shader_gallery.png" ]] || { echo "[Flint Gate] ERROR: 07_surface_shader_gallery did not write non-empty build/shots/p5_07_surface_shader_gallery.png" >&2; return 1; }
+    rm -f "${ROOT}/build/shots/p5_09_living_worlds.png"
+    "${ROOT}/build/flint-sketch-09" --shots --out "${ROOT}/build/shots/p5_09_living_worlds.png"
+    [[ -s "${ROOT}/build/shots/p5_09_living_worlds.png" ]] || { echo "[Flint Gate] ERROR: 09_living_worlds did not write non-empty build/shots/p5_09_living_worlds.png" >&2; return 1; }
     "${ROOT}/build/flint-e2e"
     "${ROOT}/build/flint-cycles-test"
     run_v5_suites
