@@ -306,8 +306,12 @@ def test_16bit_bindless_and_transpiler_abi() raises:
     assert_true(glsl_full.find("uniform vec4 u_audio[4];") >= 0)
     assert_true(glsl_full.find("FlintSurfaceOut flint_eval_surface(FlintSurfaceIn inp)") >= 0)
 
-    # Splice mode for `tools/sketch_web.html` omits duplicate struct & helper declarations
-    var glsl_splice = sh.compile_glsl_es300(include_version_header=False)
+    # Default headerless mode preserves struct defs (compatible with W1 sketch_web.html declaresStructs);
+    # explicit `emit_struct_defs=False` omits duplicate struct & helper declarations.
+    var glsl_nohdr = sh.compile_glsl_es300(include_version_header=False)
+    assert_true(glsl_nohdr.find("struct FlintSurfaceIn") >= 0)
+    assert_true(glsl_nohdr.find("struct FlintSurfaceOut") >= 0)
+    var glsl_splice = sh.compile_glsl_es300(include_version_header=False, emit_struct_defs=False)
     assert_true(glsl_splice.find("struct FlintSurfaceIn") < 0)
     assert_true(glsl_splice.find("struct FlintSurfaceOut") < 0)
     assert_true(glsl_splice.find("uniform vec4 u_audio[4];") >= 0)

@@ -787,9 +787,9 @@ def emit_surface_glsl_es300(
     emit_struct_defs: Bool = True,
 ) -> String:
     """Emits a complete, deterministic GLSL ES 3.00 surface evaluation unit from `ShaderIrGraph`,
-    strictly matching `tools/sketch_web.html`'s `FlintSurfaceIn`/`FlintSurfaceOut` ABI.
-    When `include_version_header=False` (host splice mode) or `emit_struct_defs=False`, duplicate
-    `struct FlintSurfaceIn`/`FlintSurfaceOut` definitions are omitted so the snippet splices cleanly."""
+    strictly matching `tools/sketch_web.html`'s v2 `FlintSurfaceIn`/`FlintSurfaceOut` ABI.
+    Pass `emit_struct_defs=False` to omit `struct FlintSurfaceIn`/`FlintSurfaceOut` and
+    `flint_default_surface_out()` when splicing into a host that pre-declares them."""
     var s = String("")
     if include_version_header:
         s += "#version 300 es\n"
@@ -806,7 +806,7 @@ def emit_surface_glsl_es300(
     if ir.uses_texture:
         s += "uniform sampler2D u_flint_albedo_tex;\n"
 
-    var should_emit_structs = emit_struct_defs and include_version_header
+    var should_emit_structs = emit_struct_defs
     if should_emit_structs:
         s += "\nstruct FlintSurfaceIn {\n"
         s += "    vec3 world_pos;\n"
