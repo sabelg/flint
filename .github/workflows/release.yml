@@ -119,7 +119,21 @@ jobs:
           mkdir -p dist
           TARBALL="dist/flint-sdk-${SDK_VERSION}-linux-${SDK_ARCH}.tar.gz"
           tar -C build -czf "$TARBALL" "flint-sdk-${SDK_VERSION}-linux-${SDK_ARCH}"
-          (cd dist && sha256sum "flint-sdk-${SDK_VERSION}-linux-${SDK_ARCH}.tar.gz" > "flint-sdk-${SDK_VERSION}-linux-${SDK_ARCH}.tar.gz.sha256")
+          cp "$TARBALL" "dist/flint-sdk-latest-linux-${SDK_ARCH}.tar.gz"
+          (
+            cd dist
+            sha256sum "flint-sdk-${SDK_VERSION}-linux-${SDK_ARCH}.tar.gz" > "flint-sdk-${SDK_VERSION}-linux-${SDK_ARCH}.tar.gz.sha256"
+            sha256sum "flint-sdk-latest-linux-${SDK_ARCH}.tar.gz" > "flint-sdk-latest-linux-${SDK_ARCH}.tar.gz.sha256"
+          )
+
+      - name: Package IDE Companion .vsix (zero-npm stdlib packager)
+        if: matrix.arch == 'x86_64'
+        env:
+          SDK_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          VSIX_OUT="dist/flint-engine-companion-${SDK_VERSION}.vsix"
+          python3 tools/flint_cli.py vsix --version "${SDK_VERSION}" --out "$VSIX_OUT" --json
+          (cd dist && sha256sum "flint-engine-companion-${SDK_VERSION}.vsix" > "flint-engine-companion-${SDK_VERSION}.vsix.sha256")
 
       - name: Upload SDK tarball artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

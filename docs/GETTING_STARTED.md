@@ -24,7 +24,33 @@ flint play                                # build + run examples/minimal_spark (
 flint shot                                # headless PNG -> build/shots/flint_spark.png
 ```
 
-`flint` (`tools/flint_cli.py`) handles `new`, `publish`, `doctor`, and `version` natively and delegates `sketch`, `studio`, `mcp`, `run`, `build`, `play`, `preview`, `package`, `pack`, `lab`, `test`, `gate`, `cycles`, and `kms` to `tools/flint.sh`.
+`flint` (`tools/flint_cli.py`) handles `new`, `pkg`, `publish`, `vsix`, `relay`, `doctor`, `sdk-root`, and `version` natively and delegates `sketch`, `studio`, `mcp`, `run`, `build`, `play`, `preview`, `package`, `pack`, `lab`, `test`, `gate`, `cycles`, and `kms` to `tools/flint.sh`.
+
+## 2.5 Flagship 3D Vertical Slice: Cinderfall Keep (`examples/cinderfall/`)
+
+Run the canonical pure-Mojo 3D action-adventure vertical slice uniting eroded `WorldRecipeGraph` fjord terrain, spline bridge, `WfcGrid3D` keep, SDF cliff arches, 500K road/river-excluded GPU grass, `.flook` lookdev, `GameplayPlugin` melee combat/dialogue/quests/save-slots, `ParkourSolver`, Voronoi `DestructibleComponent` wall breaches, `<2`-frame `StreamingNavTileCache` enemy assault pathfinding, tearable XPBD banners & grapple ropes, FOA/portal spatial audio, and F6 `TweakPanel`:
+
+```bash
+pixi run mojo build examples/cinderfall/main.mojo -o build/flint-cinderfall \
+    -I src -I examples/cinderfall -O3 --fp-mode contract=off --Werror
+FLINT_REQUIRE_GPU=1 ./build/flint-cinderfall --shots --out build/shots/cinderfall_keep.png
+./build/flint-cinderfall --headless-smoke
+```
+
+## 2.6 Pure-Mojo Package Registry & Lockfile (`flint pkg`)
+
+Install verified, zero-C-dependency pure-Mojo kits from the 6 seeded official `flint-kits`, local `path:<dir>` workspaces, or decentralized `git+https://...@tag` repositories with deterministic SHA-256 `flint-lock.toml` verification:
+
+```bash
+flint pkg search                                        # list 6 official pure-Mojo flint-kits
+flint pkg add kit-stylized-shaders --project ../my-game # install + update flint-pkg.toml & flint-lock.toml
+flint pkg add kit-character-locomotion --project ../my-game
+flint pkg update --project ../my-game                   # refresh lockfile SHA-256 digests
+flint pkg verify --project ../my-game                   # SHA-256 + zero-C-dep + mojo --Werror check
+flint pkg remove kit-stylized-shaders --project ../my-game
+```
+
+Official seeded kits: `kit-stylized-shaders`, `kit-vehicle-arcade`, `kit-character-locomotion`, `kit-voxel-blocks`, `kit-cycles-packs`, and `kit-mcp-director`.
 
 `flint.sh` finds Mojo in `.pixi/envs/default`, then `../.pixi/envs/default`, then
 `~/.pixi/envs/turbomojo`, then `PATH`. Binaries go to `build/` and are rebuilt only when a `.mojo`
@@ -140,10 +166,12 @@ Publish to the web (`<flint-stage>`, OpenGraph preview card, `#remix=`/`#ghost=`
 ```bash
 flint publish web --project .                                        # hosted HTML, og-preview.png, flint-viewer.mjs, embed-snippet.html
 flint publish web --project . --single-file --ghost run.flrp         # offline single-file HTML + #ghost= embed
+flint publish pwa --project .                                        # offline PWA: manifest.webmanifest, sw.js, IndexedDB inventory_save bridge
 flint publish steamdeck --project . --ssh deck@steamdeck.local       # Gamescope 1280x800 launcher + Steam Input VDF
 flint publish appimage --project .                                   # AppDir + .desktop + AppRun
 flint publish flatpak --project .                                    # org.freedesktop.Platform manifest
-flint publish itch --project . --itch-user creator --itch-game demo  # .itch.toml + butler push plan
+flint publish itch --project . --itch-user creator --itch-game demo  # dual HTML5 (PWA zip) + Linux zip + .itch.toml + butler push plan
+flint vsix --out dist/flint-engine-companion-5.0.0.vsix              # zero-npm VS Code / Open VSX .vsix archive
 ```
 
 For low-level native `.flpk` asset packs and release bundles:

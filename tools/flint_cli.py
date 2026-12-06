@@ -1019,8 +1019,8 @@ PROJECT_TEMPLATES = (
     "multiplayer-sandbox",
     "plugin-kit",
 )
-PUBLISH_TARGETS = ("web", "steamdeck", "appimage", "flatpak", "itch")
-CLI_SUBCOMMANDS = ("new", "publish", "relay", "doctor", "version")
+PUBLISH_TARGETS = ("web", "pwa", "steamdeck", "appimage", "flatpak", "itch")
+CLI_SUBCOMMANDS = ("new", "pkg", "publish", "vsix", "relay", "doctor", "sdk-root", "version")
 DELEGATED_FLINT_SH_COMMANDS = (
     "sketch",
     "studio",
@@ -1734,6 +1734,182 @@ def _build_steam_input_vdf(app_title: str, slug: str) -> str:
     )
 
 
+def _emit_pwa_bundle(
+    dest: Path,
+    title: str,
+    kebab: str,
+    app_ver: str,
+    entry_html: Path,
+) -> List[str]:
+    """Emits PWA `manifest.webmanifest`, offline `sw.js`, IndexedDB `inventory_save` bridge
+    `flint-idb-save.js`, and mobile icons, wiring them cleanly into `index.html`."""
+    out_files: List[str] = []
+
+    icon192 = dest / "icon-192.png"
+    icon512 = dest / "icon-512.png"
+    _generate_card_png(icon192, 192, 192)
+    _generate_card_png(icon512, 512, 512)
+    out_files.extend([str(icon192), str(icon512)])
+
+    manifest_obj = {
+        "name": title,
+        "short_name": title[:24],
+        "id": f"/{kebab}/",
+        "start_url": "./index.html",
+        "scope": "./",
+        "display": "standalone",
+        "orientation": "landscape",
+        "background_color": "#081416",
+        "theme_color": "#ff8a2b",
+        "description": f"{title} — Flint Engine v5 WebGPU/WASM Offline-Capable PWA",
+        "icons": [
+            {"src": "./icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"},
+            {"src": "./icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"},
+        ],
+    }
+    wm_path = dest / "manifest.webmanifest"
+    _write_text_file(wm_path, json.dumps(manifest_obj, indent=2) + "\n")
+    out_files.append(str(wm_path))
+
+    sw_js = (
+        f'// Flint Engine v5 Offline Service Worker (zero COOP/COEP required)\n'
+        f'const CACHE_NAME = "flint-{kebab}-v{app_ver}";\n'
+        'const CORE_ASSETS = [\n'
+        '  "./",\n'
+        '  "./index.html",\n'
+        '  "./manifest.webmanifest",\n'
+        '  "./flint-idb-save.js",\n'
+        '  "./flint-viewer.mjs",\n'
+        '  "./icon-192.png",\n'
+        '  "./icon-512.png",\n'
+        '  "./og-preview.png"\n'
+        '];\n'
+        'self.addEventListener("install", (event) => {\n'
+        '  event.waitUntil(\n'
+        '    caches.open(CACHE_NAME).then((cache) => cache.addAll(CORE_ASSETS).catch(() => undefined))\n'
+        '  );\n'
+        '  self.skipWaiting();\n'
+        '});\n'
+        'self.addEventListener("activate", (event) => {\n'
+        '  event.waitUntil(\n'
+        '    caches.keys().then((keys) =>\n'
+        '      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))\n'
+        '    )\n'
+        '  );\n'
+        '  self.clients.claim();\n'
+        '});\n'
+        'self.addEventListener("fetch", (event) => {\n'
+        '  if (event.request.method !== "GET") return;\n'
+        '  event.respondWith(\n'
+        '    caches.match(event.request).then((cached) => {\n'
+        '      if (cached) return cached;\n'
+        '      return fetch(event.request).then((resp) => {\n'
+        '        if (resp && resp.status === 200 && resp.type === "basic") {\n'
+        '          const clone = resp.clone();\n'
+        '          caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone));\n'
+        '        }\n'
+        '        return resp;\n'
+        '      });\n'
+        '    })\n'
+        '  );\n'
+        '});\n'
+    )
+    sw_path = dest / "sw.js"
+    _write_text_file(sw_path, sw_js)
+    out_files.append(str(sw_path))
+
+    idb_js = (
+        f'// Flint Engine v5 IndexedDB `inventory_save` Bridge (`SaveSlotManager` parity)\n'
+        '(function (global) {\n'
+        f'  const DB_NAME = "flint_inventory_save_{kebab}";\n'
+        '  const STORE_NAME = "save_slots";\n'
+        '  const DB_VERSION = 1;\n'
+        '  function openDb() {\n'
+        '    return new Promise((resolve, reject) => {\n'
+        '      if (typeof indexedDB === "undefined") {\n'
+        '        reject(new Error("IndexedDB unavailable"));\n'
+        '        return;\n'
+        '      }\n'
+        '      const req = indexedDB.open(DB_NAME, DB_VERSION);\n'
+        '      req.onupgradeneeded = () => {\n'
+        '        const db = req.result;\n'
+        '        if (!db.objectStoreNames.contains(STORE_NAME)) {\n'
+        '          db.createObjectStore(STORE_NAME, { keyPath: "slot" });\n'
+        '        }\n'
+        '      };\n'
+        '      req.onsuccess = () => resolve(req.result);\n'
+        '      req.onerror = () => reject(req.error);\n'
+        '    });\n'
+        '  }\n'
+        '  async function saveSlot(slot, payloadHexOrBytes, meta) {\n'
+        '    const db = await openDb();\n'
+        '    return new Promise((resolve, reject) => {\n'
+        '      const tx = db.transaction(STORE_NAME, "readwrite");\n'
+        '      const record = {\n'
+        '        slot: String(slot),\n'
+        '        payload: payloadHexOrBytes,\n'
+        '        meta: meta || {},\n'
+        '        updatedAt: Date.now()\n'
+        '      };\n'
+        '      tx.objectStore(STORE_NAME).put(record);\n'
+        '      tx.oncomplete = () => resolve(record);\n'
+        '      tx.onerror = () => reject(tx.error);\n'
+        '    });\n'
+        '  }\n'
+        '  async function loadSlot(slot) {\n'
+        '    const db = await openDb();\n'
+        '    return new Promise((resolve, reject) => {\n'
+        '      const tx = db.transaction(STORE_NAME, "readonly");\n'
+        '      const req = tx.objectStore(STORE_NAME).get(String(slot));\n'
+        '      req.onsuccess = () => resolve(req.result || null);\n'
+        '      req.onerror = () => reject(req.error);\n'
+        '    });\n'
+        '  }\n'
+        '  async function listSlots() {\n'
+        '    const db = await openDb();\n'
+        '    return new Promise((resolve, reject) => {\n'
+        '      const tx = db.transaction(STORE_NAME, "readonly");\n'
+        '      const req = tx.objectStore(STORE_NAME).getAllKeys();\n'
+        '      req.onsuccess = () => resolve(req.result || []);\n'
+        '      req.onerror = () => reject(req.error);\n'
+        '    });\n'
+        '  }\n'
+        '  async function deleteSlot(slot) {\n'
+        '    const db = await openDb();\n'
+        '    return new Promise((resolve, reject) => {\n'
+        '      const tx = db.transaction(STORE_NAME, "readwrite");\n'
+        '      tx.objectStore(STORE_NAME).delete(String(slot));\n'
+        '      tx.oncomplete = () => resolve(true);\n'
+        '      tx.onerror = () => reject(tx.error);\n'
+        '    });\n'
+        '  }\n'
+        '  global.FlintInventorySave = { DB_NAME, STORE_NAME, saveSlot, loadSlot, listSlots, deleteSlot };\n'
+        '})(typeof window !== "undefined" ? window : globalThis);\n'
+    )
+    idb_path = dest / "flint-idb-save.js"
+    _write_text_file(idb_path, idb_js)
+    out_files.append(str(idb_path))
+
+    if entry_html.is_file():
+        html = entry_html.read_text(encoding="utf-8", errors="ignore")
+        head_inject = (
+            '<link rel="manifest" href="./manifest.webmanifest">\n'
+            '<meta name="theme-color" content="#ff8a2b">\n'
+            '<meta name="mobile-web-app-capable" content="yes">\n'
+            '<meta name="apple-mobile-web-app-capable" content="yes">\n'
+            '<script src="./flint-idb-save.js"></script>\n'
+            '<script>if ("serviceWorker" in navigator) { window.addEventListener("load", () => { navigator.serviceWorker.register("./sw.js").catch(() => {}); }); }</script>\n'
+        )
+        if "manifest.webmanifest" not in html:
+            if "</head>" in html:
+                html = html.replace("</head>", head_inject + "</head>", 1)
+            else:
+                html = head_inject + html
+            entry_html.write_text(html, encoding="utf-8")
+
+    return out_files
+
+
 def publish_project(
     target: str,
     *,
@@ -1744,6 +1920,7 @@ def publish_project(
     version: str = "",
     dry_run: bool = False,
     hosted: bool = True,
+    pwa: bool = False,
     scene_bin: Optional[Path] = None,
     entry_file: Optional[Path] = None,
     og_image: str = "",
@@ -1787,7 +1964,8 @@ def publish_project(
     commands: List[List[str]] = []
     executed: List[Dict[str, Any]] = []
 
-    if target == "web":
+    if target in ("web", "pwa"):
+        enable_pwa = pwa or (target == "pwa")
         tools_dir = str(root / "tools")
         if tools_dir not in sys.path:
             sys.path.insert(0, tools_dir)
@@ -1930,17 +2108,26 @@ def publish_project(
         _write_text_file(snippet_path, snippet + "\n")
         artifacts.append(str(snippet_path))
 
+        pwa_files: List[str] = []
+        if enable_pwa:
+            pwa_files = _emit_pwa_bundle(dest, title, kebab, app_ver, entry_html)
+            artifacts.extend(pwa_files)
+
         if deploy == "gh-pages":
             commands.append(["gh", "pages", "deploy", str(dest)])
         elif deploy == "cloudflare":
             commands.append(["wrangler", "pages", "deploy", str(dest), "--project-name", kebab])
 
         manifest = {
-            "target": "web",
+            "target": target,
             "name": kebab,
             "title": title,
             "version": app_ver,
             "hosted": hosted,
+            "pwa": enable_pwa,
+            "pwa_manifest": "manifest.webmanifest" if enable_pwa else "",
+            "service_worker": "sw.js" if enable_pwa else "",
+            "idb_save_bridge": "flint-idb-save.js" if enable_pwa else "",
             "og_image": og_ref,
             "og_description": og_description or web_sec.get("og_description", ""),
             "ghost": resolved_ghost,
@@ -2142,11 +2329,11 @@ def publish_project(
         artifacts.append(str(mpath))
         return {"ok": True, "target": target, "out_dir": str(dest), "artifacts": artifacts, "commands": commands, "executed": executed, "manifest": manifest}
 
-    # itch — builds a real HTML5 WebGPU+WASM bundle & zips it for itch.io / butler
+    # itch — builds a complete dual HTML5 (WebGPU+WASM+PWA) + Linux bundle & zips both for itch.io / butler
     itch_toml = (
         "[[actions]]\n"
         f'name = "play"\n'
-        f'path = "bin/{slug}"\n'
+        f'path = "run.sh"\n'
         'platform = "linux"\n\n'
         "[[actions]]\n"
         'name = "web"\n'
@@ -2173,6 +2360,7 @@ def publish_project(
             version=app_ver,
             dry_run=dry_run,
             hosted=hosted,
+            pwa=True,
             scene_bin=scene_bin,
             entry_file=entry_file,
             og_image=og_image,
@@ -2197,9 +2385,68 @@ def publish_project(
             artifacts.append(str(html5_zip))
         artifacts.append(str(html5_dir / "index.html"))
 
+    linux_dir = dest / "linux"
+    linux_zip = dest / f"{kebab}-{app_ver}-linux.zip"
+    linux_zip_built = False
+    if "linux" in channels:
+        (linux_dir / "bin").mkdir(parents=True, exist_ok=True)
+        (linux_dir / "lib").mkdir(parents=True, exist_ok=True)
+        linux_itch_toml = (
+            "[[actions]]\n"
+            'name = "play"\n'
+            'path = "run.sh"\n'
+            'platform = "linux"\n'
+        )
+        _write_text_file(linux_dir / ".itch.toml", linux_itch_toml)
+        run_sh = (
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            'HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"\n'
+            'export LD_LIBRARY_PATH="$HERE/lib:${LD_LIBRARY_PATH:-}"\n'
+            f'exec "$HERE/bin/{slug}" "$@"\n'
+        )
+        run_sh_path = linux_dir / "run.sh"
+        _write_text_file(run_sh_path, run_sh, executable=True)
+        if (proj / "flint.toml").is_file():
+            shutil.copy2(proj / "flint.toml", linux_dir / "flint.toml")
+        # Stage prebuilt binary if present in project build/ or dist/
+        staged_bin = False
+        for cand in (
+            proj / "build" / kebab,
+            proj / "build" / slug,
+            proj / "dist" / kebab / "bin" / kebab,
+            proj / "dist" / kebab / "bin" / slug,
+        ):
+            if cand.is_file() and os.access(cand, os.X_OK):
+                shutil.copy2(cand, linux_dir / "bin" / slug)
+                os.chmod(linux_dir / "bin" / slug, 0o755)
+                staged_bin = True
+                break
+        linux_manifest_txt = (
+            f"name={kebab}\n"
+            f"version={app_ver}\n"
+            f"platform=linux\n"
+            f"entrypoint=bin/{slug}\n"
+            f"binary_staged={'true' if staged_bin else 'false'}\n"
+        )
+        _write_text_file(linux_dir / "MANIFEST.txt", linux_manifest_txt)
+        artifacts.append(str(run_sh_path))
+        if not dry_run:
+            with zipfile.ZipFile(linux_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for file_path in sorted(linux_dir.rglob("*")):
+                    if file_path.is_file():
+                        zf.write(file_path, arcname=file_path.relative_to(linux_dir).as_posix())
+            linux_zip_built = True
+            artifacts.append(str(linux_zip))
+
     butler_cmds: List[List[str]] = []
     for ch in channels:
-        push_src = str(html5_zip if (ch == "html5" and html5_zip_built) else (html5_dir if ch == "html5" else dest))
+        if ch == "html5":
+            push_src = str(html5_zip if html5_zip_built else html5_dir)
+        elif ch == "linux":
+            push_src = str(linux_zip if linux_zip_built else linux_dir)
+        else:
+            push_src = str(dest)
         cmd = ["butler", "push", push_src, f"{butler_target}:{ch}", "--userversion", app_ver]
         butler_cmds.append(cmd)
         commands.append(cmd)
@@ -2219,6 +2466,8 @@ def publish_project(
         "butler_target": butler_target,
         "html5_dir": "web" if "html5" in channels else "",
         "html5_zip": html5_zip.name if html5_zip_built else "",
+        "linux_dir": "linux" if "linux" in channels else "",
+        "linux_zip": linux_zip.name if linux_zip_built else "",
         "dry_run": dry_run,
         "commands": commands,
     }
@@ -2241,6 +2490,7 @@ def _cmd_publish(argv: Sequence[str]) -> int:
     p.add_argument("--version", default="", help="Override application version.")
     p.add_argument("--dry-run", action="store_true", help="Emit manifests/scripts and print commands without pushing.")
     p.add_argument("--single-file", action="store_true", help="For web: single offline HTML instead of hosted streaming.")
+    p.add_argument("--pwa", action="store_true", help="For web: also emit PWA manifest.webmanifest, offline sw.js, and IndexedDB inventory_save bridge.")
     p.add_argument("--scene", type=Path, default=None, help="For web: pre-baked scene.bin to bundle.")
     p.add_argument("--entry", type=Path, default=None, help="For web: sketch entry .mojo file.")
     p.add_argument("--og-image", default="", help="For web: OpenGraph preview PNG path or URL.")
@@ -2271,6 +2521,7 @@ def _cmd_publish(argv: Sequence[str]) -> int:
             version=args.version,
             dry_run=args.dry_run,
             hosted=not args.single_file,
+            pwa=args.pwa or (args.target == "pwa"),
             scene_bin=args.scene,
             entry_file=args.entry,
             og_image=args.og_image,
@@ -2526,6 +2777,46 @@ def _delegate_flint_sh(subcommand: str, rest: Sequence[str], root: Path = ROOT) 
     return int(res.returncode)
 
 
+def _cmd_pkg(argv: Sequence[str]) -> int:
+    """Delegates `flint pkg <add|remove|update|search|verify>` to `tools/flint_pkg.py`."""
+    tools_dir = str(ROOT / "tools")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    import flint_pkg
+    return int(flint_pkg.main(argv))
+
+
+def _cmd_vsix(argv: Sequence[str]) -> int:
+    """Packages `tools/ide_companion/` into a zero-npm `.vsix` VS Code / Open VSX extension archive."""
+    p = argparse.ArgumentParser(
+        prog="flint vsix",
+        description="Package tools/ide_companion/ into a verified .vsix archive (stdlib-only, zero npm).",
+    )
+    p.add_argument("--source", type=Path, default=ROOT / "tools" / "ide_companion", help="IDE companion directory.")
+    p.add_argument("--out", "-o", type=Path, default=None, help="Output .vsix file path.")
+    p.add_argument("--version", default="", help="Optional SemVer override for extension manifest.")
+    p.add_argument("--json", action="store_true", help="Emit JSON summary.")
+    args = p.parse_args(argv)
+
+    tools_dir = str(ROOT / "tools")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    import flint_pkg
+
+    ver_tag = args.version.strip() or FLINT_CLI_VERSION
+    out_path = args.out if args.out is not None else (ROOT / "dist" / f"flint-engine-companion-{ver_tag}.vsix")
+    try:
+        rep = flint_pkg.package_vsix(args.source, out_path, version_override=args.version)
+    except Exception as exc:
+        sys.stderr.write(f"[flint vsix] ERROR: {exc}\n")
+        return 1
+    if args.json:
+        print(json.dumps(rep, indent=2))
+    else:
+        print(f"[flint vsix] Packaged {rep['vsix_path']} ({rep['size_bytes']} bytes, sha256={rep['sha256'][:16]}...)")
+    return 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv and raw_argv[0] in CLI_SUBCOMMANDS:
@@ -2533,12 +2824,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         rest = raw_argv[1:]
         if sub == "new":
             return _cmd_new(rest)
+        if sub == "pkg":
+            return _cmd_pkg(rest)
         if sub == "publish":
             return _cmd_publish(rest)
+        if sub == "vsix":
+            return _cmd_vsix(rest)
         if sub == "relay":
             return _cmd_relay(rest)
         if sub == "doctor":
             return _cmd_doctor(rest)
+        if sub == "sdk-root":
+            print(str(ROOT))
+            return 0
         if sub == "version":
             print(f"flint {FLINT_CLI_VERSION}")
             return 0

@@ -1,0 +1,1168 @@
+#!/usr/bin/env python3
+"""Pure-Mojo Decentralized Package Registry, Lockfile & VSIX Packager (`tools/flint_pkg.py`).
+
+100% stdlib-only Python 3.8+ (zero npm, zero Cargo, zero vcpkg, zero C/C++ wrapper deps).
+Implements:
+  - `flint pkg search`  — Search 6 seeded official pure-Mojo `flint-kits` or a local/JSON registry.
+  - `flint pkg add`     — Install a kit (seeded official, `path:<dir>`, or `git+<url>[@ref]`) into
+                          `.flint/packages/<name>/`, update `flint-pkg.toml` + SHA-256 `flint-lock.toml`,
+                          and regenerate `.flint/packages/flint_kits_registry.mojo`.
+  - `flint pkg remove`  — Remove an installed package and prune `flint-pkg.toml` + `flint-lock.toml`.
+  - `flint pkg update`  — Re-resolve installed packages and refresh SHA-256 `flint-lock.toml` digests.
+  - `flint pkg verify`  — Verify SHA-256 lockfile integrity, enforce `zero_c_deps = true` (zero
+                          forbidden C/C++ wrappers or native blobs), and compile-verify kits under
+                          `mojo build -I src -I .flint/packages -O1 --fp-mode contract=off --Werror`.
+  - `package_vsix()`    — Zero-npm stdlib ZIP packager for `tools/ide_companion/` -> `.vsix`.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import zipfile
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+from xml.sax.saxutils import escape as xml_escape
+
+ROOT = Path(__file__).resolve().parent.parent
+LOCKFILE_NAME = "flint-lock.toml"
+MANIFEST_NAME = "flint-pkg.toml"
+
+# Forbidden C/C++ wrapper libraries & FFI artifacts when `zero_c_deps = true`
+FORBIDDEN_C_DEP_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    ("SDL/GLFW/OpenGL", re.compile(r"\b(libSDL|SDL2|SDL3|glfw3?|libGL|glew|glad)\b", re.IGNORECASE)),
+    ("C++ Physics (Box2D/Jolt/PhysX/Bullet)", re.compile(r"\b(box2d|joltphysics|physx|btBullet|libbullet)\b", re.IGNORECASE)),
+    ("C++ Audio (FMOD/Wwise/miniaudio)", re.compile(r"\b(fmod|wwise|miniaudio|openal)\b", re.IGNORECASE)),
+    ("C++ Mesh/Nav (Assimp/Recast/Detour)", re.compile(r"\b(libassimp|assimp|RecastDetour|libdetour)\b", re.IGNORECASE)),
+    ("C++ UI/Net (ImGui/ENet/OpenSSL/libgit2)", re.compile(r"\b(cimgui|dear_imgui|libenet|libssl|libcrypto|libgit2)\b", re.IGNORECASE)),
+    ("C++ Shader/Font (shaderc/freetype)", re.compile(r"\b(libshaderc|shaderc_compile|libfreetype|FT_Init_FreeType)\b", re.IGNORECASE)),
+    ("External C FFI call", re.compile(r"\bexternal_call\s*\[", re.IGNORECASE)),
+    ("Raw dlopen C wrapper", re.compile(r"\bOwnedDLHandle\s*\(\s*[\"'][^\"']*(sdl|glfw|fmod|physx|jolt|assimp|imgui|enet|ssl)", re.IGNORECASE)),
+)
+
+FORBIDDEN_NATIVE_EXTENSIONS = frozenset({".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".so", ".a", ".dylib", ".dll", ".lib"})
+FORBIDDEN_BUILD_FILES = frozenset({"CMakeLists.txt", "Makefile", "Cargo.toml", "package.json", "vcpkg.json", "meson.build"})
+
+
+# ---------------------------------------------------------------------------
+# 6 Seeded Official Pure-Mojo `flint-kits` Manifests
+# ---------------------------------------------------------------------------
+
+OFFICIAL_FLINT_KITS: Dict[str, Dict[str, Any]] = {
+    "kit-stylized-shaders": {
+        "name": "kit-stylized-shaders",
+        "version": "5.0.0",
+        "license": "Apache-2.0",
+        "flint_version": ">=5.0.0",
+        "zero_c_deps": True,
+        "targets": ["native", "webgpu", "studio"],
+        "entry": "src/kit_stylized_shaders.mojo",
+        "description": "Portable .flook lookdev presets, ShaderDsl v2 painterly/ink/halftone surfaces, and SPIR-V/WGSL parity helpers.",
+        "tags": ["shaders", "lookdev", "flook", "stylized", "wgsl"],
+        "exports_plugins": ["StylizedShadersKit"],
+        "source": "official://flint-kits/kit-stylized-shaders@5.0.0",
+        "mojo_source": '''"""Official Flint Kit: `kit-stylized-shaders` (100% Pure Mojo 1.2)."""
+from flint.core.math import Vec3
+from flint.render.sketch_effects import (
+    FlookLookdevProfile,
+    STYLIZED_FX_CHROMATIC_SHADOW,
+    STYLIZED_FX_CREASE_INK,
+    STYLIZED_FX_OBJECT_ANCHORED_HATCH,
+)
+
+
+def make_nordic_ink_flook(ink_strength: Float32 = 0.45) -> FlookLookdevProfile:
+    var p = FlookLookdevProfile("kit_nordic_ink")
+    p.config.flags = STYLIZED_FX_CREASE_INK | STYLIZED_FX_OBJECT_ANCHORED_HATCH | STYLIZED_FX_CHROMATIC_SHADOW
+    p.config.ink_strength = ink_strength
+    p.shadow_tint = Vec3(0.36, 0.48, 0.78)
+    p.shadow_tint_strength = Float32(0.35)
+    p.rim_tint = Vec3(1.0, 0.72, 0.38)
+    return p^
+
+
+def kit_verify_self() -> Bool:
+    var p = make_nordic_ink_flook()
+    var js = p.to_flook_json()
+    return js.byte_length() > 64 and js.byte_length() < 4096
+''',
+    },
+    "kit-vehicle-arcade": {
+        "name": "kit-vehicle-arcade",
+        "version": "5.0.0",
+        "license": "Apache-2.0",
+        "flint_version": ">=5.0.0",
+        "zero_c_deps": True,
+        "targets": ["native", "wasm", "studio"],
+        "entry": "src/kit_vehicle_arcade.mojo",
+        "description": "Arcade-sim Ackermann VehicleChassis tuning presets, drift assist, and biome surface grip curves.",
+        "tags": ["vehicle", "physics", "drift", "arcade", "racing"],
+        "exports_plugins": ["VehicleArcadeKit"],
+        "source": "official://flint-kits/kit-vehicle-arcade@5.0.0",
+        "mojo_source": '''"""Official Flint Kit: `kit-vehicle-arcade` (100% Pure Mojo 1.2)."""
+from std.math import max, min
+from flint.core.math import Vec3
+
+
+@fieldwise_init
+struct ArcadeDriftConfig(Copyable, ImplicitlyCopyable, Movable):
+    var max_steer_rad: Float32
+    var handbrake_slip_mult: Float32
+    var counter_steer_assist: Float32
+    var mud_grip_mult: Float32
+
+    @staticmethod
+    def scout_buggy() -> Self:
+        return Self(Float32(0.58), Float32(1.45), Float32(0.35), Float32(0.68))
+
+
+def compute_arcade_drift_yaw(steer_input: Float32, speed_mps: Float32, handbrake: Bool, cfg: ArcadeDriftConfig) -> Float32:
+    var clamped = max(Float32(-1.0), min(Float32(1.0), steer_input))
+    var slip = cfg.handbrake_slip_mult if handbrake else Float32(1.0)
+    return clamped * cfg.max_steer_rad * slip * min(Float32(1.0), speed_mps / Float32(12.0))
+
+
+def kit_verify_self() -> Bool:
+    var cfg = ArcadeDriftConfig.scout_buggy()
+    var yaw = compute_arcade_drift_yaw(Float32(0.8), Float32(10.0), True, cfg)
+    return yaw > Float32(0.1)
+''',
+    },
+    "kit-character-locomotion": {
+        "name": "kit-character-locomotion",
+        "version": "5.0.0",
+        "license": "Apache-2.0",
+        "flint_version": ">=5.0.0",
+        "zero_c_deps": True,
+        "targets": ["native", "studio"],
+        "entry": "src/kit_character_locomotion.mojo",
+        "description": "Coyote-time + jump-buffered character locomotion presets wired to ParkourSolver vaults, mantles, and wall-runs.",
+        "tags": ["character", "parkour", "traversal", "locomotion"],
+        "exports_plugins": ["CharacterLocomotionKit"],
+        "source": "official://flint-kits/kit-character-locomotion@5.0.0",
+        "mojo_source": '''"""Official Flint Kit: `kit-character-locomotion` (100% Pure Mojo 1.2)."""
+from flint.traversal.parkour import ParkourConfig, ParkourSolver
+
+
+def make_agile_parkour_solver() -> ParkourSolver:
+    var cfg = ParkourConfig()
+    cfg.min_vault_height = Float32(0.45)
+    cfg.max_vault_height = Float32(1.40)
+    cfg.max_ledge_height = Float32(2.75)
+    cfg.vault_duration = Float32(0.36)
+    return ParkourSolver(cfg)
+
+
+def kit_verify_self() -> Bool:
+    var s = make_agile_parkour_solver()
+    return s.cfg.max_ledge_height > Float32(2.0) and not s.active
+''',
+    },
+    "kit-voxel-blocks": {
+        "name": "kit-voxel-blocks",
+        "version": "5.0.0",
+        "license": "Apache-2.0",
+        "flint_version": ">=5.0.0",
+        "zero_c_deps": True,
+        "targets": ["native", "wasm", "studio"],
+        "entry": "src/kit_voxel_blocks.mojo",
+        "description": "Pure-Mojo SDF Dual-Contouring block builder & watertight Voronoi destructible masonry helpers.",
+        "tags": ["voxel", "sdf", "destruction", "procedural", "blocks"],
+        "exports_plugins": ["VoxelBlocksKit"],
+        "source": "official://flint-kits/kit-voxel-blocks@5.0.0",
+        "mojo_source": '''"""Official Flint Kit: `kit-voxel-blocks` (100% Pure Mojo 1.2)."""
+from flint.core.math import Vec3
+from flint.procedural.sdf import SdfDcConfig, SdfGraph, contour_sdf
+
+
+def build_sculpted_block_mesh(size: Float32 = 1.0) -> Int:
+    var g = SdfGraph()
+    var b = g.round_box(Vec3(size * Float32(0.5), size * Float32(0.5), size * Float32(0.5)), radius=Float32(0.08))
+    var cut = g.sphere(size * Float32(0.28), Vec3(0.0, size * Float32(0.35), 0.0))
+    g.set_root(g.smooth_subtract(b, cut, Float32(0.05)))
+    var cfg = SdfDcConfig.default(Vec3(-size, -size, -size), Vec3(size, size, size), resolution=10)
+    var mesh = contour_sdf(g, cfg)
+    return mesh.vertex_count()
+
+
+def kit_verify_self() -> Bool:
+    return build_sculpted_block_mesh(Float32(1.0)) > 0
+''',
+    },
+    "kit-cycles-packs": {
+        "name": "kit-cycles-packs",
+        "version": "5.0.0",
+        "license": "Apache-2.0",
+        "flint_version": ">=5.0.0",
+        "zero_c_deps": True,
+        "targets": ["native", "wasm", "studio"],
+        "entry": "src/kit_cycles_packs.mojo",
+        "description": "Zero-WAV Cycles live pattern packs, FOA coastal/forest BiomeWeatherState presets, and modal foley palettes.",
+        "tags": ["audio", "cycles", "synth", "foa", "soundscape"],
+        "exports_plugins": ["CyclesPacksKit"],
+        "source": "official://flint-kits/kit-cycles-packs@5.0.0",
+        "mojo_source": '''"""Official Flint Kit: `kit-cycles-packs` (100% Pure Mojo 1.2)."""
+from flint.audio.biome_soundscape import BiomeWeatherState
+from flint.audio.foley import FOLEY_MAT_STONE
+from flint.core.math import Vec3
+
+
+def make_fjord_storm_weather() -> BiomeWeatherState:
+    var w = BiomeWeatherState()
+    w.wind_speed_mps = Float32(14.0)
+    w.wind_dir = Vec3(0.8, 0.0, 0.6).normalized()
+    w.gustiness = Float32(0.65)
+    w.rain_intensity = Float32(0.55)
+    w.wetness = Float32(0.75)
+    w.surface_material_id = FOLEY_MAT_STONE
+    return w
+
+
+def kit_verify_self() -> Bool:
+    var w = make_fjord_storm_weather()
+    return w.wind_speed_mps > Float32(10.0) and w.rain_intensity > Float32(0.5)
+''',
+    },
+    "kit-mcp-director": {
+        "name": "kit-mcp-director",
+        "version": "5.0.0",
+        "license": "Apache-2.0",
+        "flint_version": ">=5.0.0",
+        "zero_c_deps": True,
+        "targets": ["native", "studio"],
+        "entry": "src/kit_mcp_director.mojo",
+        "description": "Closed-loop ACP Director stage templates, quality-gate budget presets, and .flint/memory/ checklists.",
+        "tags": ["mcp", "acp", "director", "ai", "studio"],
+        "exports_plugins": ["McpDirectorKit"],
+        "source": "official://flint-kits/kit-mcp-director@5.0.0",
+        "mojo_source": '''"""Official Flint Kit: `kit-mcp-director` (100% Pure Mojo 1.2)."""
+
+
+@fieldwise_init
+struct DirectorStagePreset(Copyable, Movable):
+    var stage_name: String
+    var role: String
+    var max_turns: Int
+    var max_flip_error: Float32
+
+    @staticmethod
+    def vertical_slice_gate() -> Self:
+        return Self("vertical_slice_verify", "critic", 6, Float32(0.08))
+
+
+def kit_verify_self() -> Bool:
+    var p = DirectorStagePreset.vertical_slice_gate()
+    return p.max_turns == 6 and p.max_flip_error < Float32(0.1)
+''',
+    },
+}
+
+
+# ---------------------------------------------------------------------------
+# Minimal TOML Helpers & Deterministic SHA-256 Tree Digest
+# ---------------------------------------------------------------------------
+
+def _toml_quote(s: str) -> str:
+    escaped = s.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def _toml_list(items: Sequence[str]) -> str:
+    return "[" + ", ".join(_toml_quote(str(x)) for x in items) + "]"
+
+
+def compute_tree_sha256(directory: Path) -> str:
+    """Computes a deterministic SHA-256 over all files in `directory` (excluding `.git`)."""
+    h = hashlib.sha256()
+    base = directory.resolve()
+    files: List[Path] = []
+    for dirpath, dirnames, filenames in os.walk(base):
+        dirnames[:] = sorted(d for d in dirnames if d not in (".git", "__pycache__", ".pixi"))
+        for fn in sorted(filenames):
+            p = Path(dirpath) / fn
+            if p.is_file():
+                files.append(p)
+    files.sort(key=lambda p: p.relative_to(base).as_posix())
+    for p in files:
+        rel = p.relative_to(base).as_posix().encode("utf-8")
+        data = p.read_bytes()
+        h.update(rel)
+        h.update(b"\x00")
+        h.update(str(len(data)).encode("ascii"))
+        h.update(b"\x00")
+        h.update(data)
+        h.update(b"\n")
+    return h.hexdigest()
+
+
+def parse_flint_pkg_toml(path: Path) -> Dict[str, Any]:
+    """Parses `flint-pkg.toml` into structured package metadata and `[dependencies]`."""
+    out: Dict[str, Any] = {
+        "package": {},
+        "dependencies": {},
+        "exports": {},
+    }
+    if not path.is_file():
+        return out
+    cur = ""
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            cur = line[1:-1].strip()
+            out.setdefault(cur, {})
+            continue
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        key = k.strip()
+        val_raw = v.strip()
+        val: Any = val_raw
+        if val_raw.lower() == "true":
+            val = True
+        elif val_raw.lower() == "false":
+            val = False
+        elif val_raw.startswith("[") and val_raw.endswith("]"):
+            inner = val_raw[1:-1].strip()
+            if not inner:
+                val = []
+            else:
+                val = [tok.strip().strip('"').strip("'") for tok in inner.split(",") if tok.strip()]
+        elif len(val_raw) >= 2 and val_raw[0] == val_raw[-1] and val_raw[0] in ('"', "'"):
+            val = val_raw[1:-1]
+        out.setdefault(cur, {})[key] = val
+    return out
+
+
+def write_flint_pkg_toml(path: Path, data: Dict[str, Any]) -> None:
+    """Writes a clean canonical `flint-pkg.toml` manifest."""
+    pkg = data.get("package", {})
+    deps = data.get("dependencies", {})
+    exports = data.get("exports", {})
+
+    lines: List[str] = ["[package]"]
+    ordered_pkg_keys = ("name", "version", "license", "flint_version", "zero_c_deps", "targets", "entry", "description")
+    emitted = set()
+    for k in ordered_pkg_keys:
+        if k in pkg:
+            emitted.add(k)
+            v = pkg[k]
+            if isinstance(v, bool):
+                lines.append(f"{k} = {'true' if v else 'false'}")
+            elif isinstance(v, list):
+                lines.append(f"{k} = {_toml_list(v)}")
+            else:
+                lines.append(f"{k} = {_toml_quote(str(v))}")
+    for k in sorted(pkg.keys()):
+        if k not in emitted:
+            v = pkg[k]
+            if isinstance(v, bool):
+                lines.append(f"{k} = {'true' if v else 'false'}")
+            elif isinstance(v, list):
+                lines.append(f"{k} = {_toml_list(v)}")
+            else:
+                lines.append(f"{k} = {_toml_quote(str(v))}")
+
+    if exports:
+        lines.append("")
+        lines.append("[exports]")
+        for k in sorted(exports.keys()):
+            v = exports[k]
+            if isinstance(v, list):
+                lines.append(f"{k} = {_toml_list(v)}")
+            else:
+                lines.append(f"{k} = {_toml_quote(str(v))}")
+
+    lines.append("")
+    lines.append("[dependencies]")
+    for k in sorted(deps.keys()):
+        lines.append(f"{k} = {_toml_quote(str(deps[k]))}")
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def parse_lockfile(path: Path) -> Dict[str, Any]:
+    """Parses `flint-lock.toml` into `{"lock_version": 1, "packages": [...]}`."""
+    result: Dict[str, Any] = {"lock_version": 1, "packages": []}
+    if not path.is_file():
+        return result
+    cur_pkg: Optional[Dict[str, Any]] = None
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line == "[[package]]":
+            if cur_pkg is not None:
+                result["packages"].append(cur_pkg)
+            cur_pkg = {}
+            continue
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        key = k.strip()
+        val_raw = v.strip()
+        val: Any = val_raw
+        if val_raw.lower() == "true":
+            val = True
+        elif val_raw.lower() == "false":
+            val = False
+        elif val_raw.isdigit():
+            val = int(val_raw)
+        elif val_raw.startswith("[") and val_raw.endswith("]"):
+            inner = val_raw[1:-1].strip()
+            val = [tok.strip().strip('"').strip("'") for tok in inner.split(",") if tok.strip()] if inner else []
+        elif len(val_raw) >= 2 and val_raw[0] == val_raw[-1] and val_raw[0] in ('"', "'"):
+            val = val_raw[1:-1]
+        if cur_pkg is None:
+            result[key] = val
+        else:
+            cur_pkg[key] = val
+    if cur_pkg is not None:
+        result["packages"].append(cur_pkg)
+    return result
+
+
+def write_lockfile(path: Path, packages: Sequence[Dict[str, Any]]) -> None:
+    """Writes deterministic SHA-256 `flint-lock.toml` sorted by package name."""
+    sorted_pkgs = sorted(packages, key=lambda p: str(p.get("name", "")))
+    lines = [
+        "# Generated by `flint pkg` — deterministic SHA-256 lockfile (do not hand-edit).",
+        "lock_version = 1",
+    ]
+    for pkg in sorted_pkgs:
+        lines.append("")
+        lines.append("[[package]]")
+        lines.append(f"name = {_toml_quote(str(pkg['name']))}")
+        lines.append(f"version = {_toml_quote(str(pkg.get('version', '0.1.0')))}")
+        lines.append(f"source = {_toml_quote(str(pkg.get('source', '')))}")
+        lines.append(f"sha256 = {_toml_quote(str(pkg.get('sha256', '')))}")
+        lines.append(f"zero_c_deps = {'true' if pkg.get('zero_c_deps', True) else 'false'}")
+        lines.append(f"entry = {_toml_quote(str(pkg.get('entry', '')))}")
+        lines.append(f"targets = {_toml_list(pkg.get('targets', ['native']))}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Zero-C-Dep Static Audit
+# ---------------------------------------------------------------------------
+
+def check_zero_c_deps(pkg_dir: Path) -> Dict[str, Any]:
+    """Audits a package directory to guarantee 100% pure Mojo with zero C/C++ wrappers."""
+    violations: List[str] = []
+    manifest_path = pkg_dir / MANIFEST_NAME
+    if manifest_path.is_file():
+        m = parse_flint_pkg_toml(manifest_path)
+        if m.get("package", {}).get("zero_c_deps") is False:
+            violations.append("flint-pkg.toml explicitly sets zero_c_deps = false")
+
+    for dirpath, dirnames, filenames in os.walk(pkg_dir):
+        dirnames[:] = sorted(d for d in dirnames if d not in (".git", "__pycache__"))
+        for fn in sorted(filenames):
+            p = Path(dirpath) / fn
+            rel = p.relative_to(pkg_dir).as_posix()
+            if fn in FORBIDDEN_BUILD_FILES:
+                violations.append(f"Forbidden native/external build file: {rel}")
+            if p.suffix.lower() in FORBIDDEN_NATIVE_EXTENSIONS:
+                violations.append(f"Forbidden C/C++/native wrapper artifact: {rel}")
+            if p.suffix.lower() == ".mojo":
+                txt = p.read_text(encoding="utf-8", errors="ignore")
+                for label, rx in FORBIDDEN_C_DEP_PATTERNS:
+                    if rx.search(txt):
+                        violations.append(f"{rel}: forbidden {label} reference")
+    return {
+        "ok": len(violations) == 0,
+        "violations": violations,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Registry Loading, Search, Materialization & Lockfile Operations
+# ---------------------------------------------------------------------------
+
+def load_registry_index(registry_path: Optional[Path] = None) -> Dict[str, Dict[str, Any]]:
+    """Loads the 6 official seeded pure-Mojo `flint-kits` merged with any decentralized JSON index."""
+    index: Dict[str, Dict[str, Any]] = {}
+    for k, v in OFFICIAL_FLINT_KITS.items():
+        index[k] = dict(v)
+
+    extra_path = registry_path
+    if extra_path is None and os.environ.get("FLINT_PKG_REGISTRY"):
+        extra_path = Path(os.environ["FLINT_PKG_REGISTRY"])
+    if extra_path is not None and extra_path.is_file():
+        raw = json.loads(extra_path.read_text(encoding="utf-8"))
+        entries = raw.get("packages", raw) if isinstance(raw, dict) else raw
+        if isinstance(entries, list):
+            for entry in entries:
+                if isinstance(entry, dict) and entry.get("name"):
+                    index[str(entry["name"])] = dict(entry)
+        elif isinstance(entries, dict):
+            for name, entry in entries.items():
+                if isinstance(entry, dict):
+                    e = dict(entry)
+                    e.setdefault("name", str(name))
+                    index[str(name)] = e
+    return index
+
+
+def search_packages(query: str = "", registry_path: Optional[Path] = None) -> List[Dict[str, Any]]:
+    """Searches official seeded `flint-kits` and any decentralized registry index."""
+    q = query.strip().lower()
+    idx = load_registry_index(registry_path)
+    matches: List[Dict[str, Any]] = []
+    for name in sorted(idx.keys()):
+        item = idx[name]
+        hay = " ".join(
+            [
+                str(item.get("name", "")),
+                str(item.get("description", "")),
+                " ".join(str(t) for t in item.get("tags", [])),
+            ]
+        ).lower()
+        if not q or q in hay:
+            matches.append(
+                {
+                    "name": item["name"],
+                    "version": item.get("version", "5.0.0"),
+                    "license": item.get("license", "Apache-2.0"),
+                    "zero_c_deps": bool(item.get("zero_c_deps", True)),
+                    "targets": list(item.get("targets", ["native"])),
+                    "description": item.get("description", ""),
+                    "source": item.get("source", ""),
+                }
+            )
+    return matches
+
+
+def _materialize_official_kit(kit: Dict[str, Any], dest_dir: Path) -> None:
+    if dest_dir.exists():
+        shutil.rmtree(dest_dir)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    entry_rel = str(kit.get("entry", f"src/{kit['name'].replace('-', '_')}.mojo"))
+    entry_path = dest_dir / entry_rel
+    entry_path.parent.mkdir(parents=True, exist_ok=True)
+    entry_path.write_text(str(kit["mojo_source"]), encoding="utf-8")
+
+    write_flint_pkg_toml(
+        dest_dir / MANIFEST_NAME,
+        {
+            "package": {
+                "name": kit["name"],
+                "version": kit.get("version", "5.0.0"),
+                "license": kit.get("license", "Apache-2.0"),
+                "flint_version": kit.get("flint_version", ">=5.0.0"),
+                "zero_c_deps": True,
+                "targets": kit.get("targets", ["native"]),
+                "entry": entry_rel,
+                "description": kit.get("description", ""),
+            },
+            "exports": {
+                "plugins": kit.get("exports_plugins", []),
+            },
+            "dependencies": {},
+        },
+    )
+
+
+def _regenerate_kits_registry_mojo(project_dir: Path, locked_pkgs: Sequence[Dict[str, Any]]) -> Path:
+    """Generates `.flint/packages/flint_kits_registry.mojo` listing installed kits."""
+    reg_path = project_dir / ".flint" / "packages" / "flint_kits_registry.mojo"
+    reg_path.parent.mkdir(parents=True, exist_ok=True)
+    names = sorted(str(p["name"]) for p in locked_pkgs)
+    lines = [
+        '"""Auto-generated by `flint pkg` — installed pure-Mojo Flint Kits manifest."""',
+        "from std.collections import List",
+        "",
+        f"comptime INSTALLED_FLINT_KIT_COUNT: Int = {len(names)}",
+        "",
+        "def installed_flint_kit_names() -> List[String]:",
+        "    var out = List[String]()",
+    ]
+    for n in names:
+        lines.append(f'    out.append(String("{n}"))')
+    lines.append("    return out^")
+    reg_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return reg_path
+
+
+def _ensure_project_manifest(project_dir: Path) -> Dict[str, Any]:
+    mpath = project_dir / MANIFEST_NAME
+    if mpath.is_file():
+        return parse_flint_pkg_toml(mpath)
+    data = {
+        "package": {
+            "name": project_dir.resolve().name,
+            "version": "0.1.0",
+            "license": "Apache-2.0",
+            "flint_version": ">=5.0.0",
+            "zero_c_deps": True,
+        },
+        "dependencies": {},
+    }
+    write_flint_pkg_toml(mpath, data)
+    return data
+
+
+def _install_from_spec(
+    project_dir: Path,
+    spec: str,
+    *,
+    registry_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Resolves and installs one package from official kits, `path:<dir>`, or `git+<url>[@ref]`."""
+    pkgs_dir = project_dir / ".flint" / "packages"
+    pkgs_dir.mkdir(parents=True, exist_ok=True)
+    idx = load_registry_index(registry_path)
+
+    # 1. Local path spec (`path:/abs/or/rel` or existing directory)
+    local_dir: Optional[Path] = None
+    if spec.startswith("path:"):
+        local_dir = Path(spec[len("path:"):]).expanduser()
+        if not local_dir.is_absolute():
+            local_dir = (project_dir / local_dir).resolve()
+    elif Path(spec).expanduser().is_dir():
+        local_dir = Path(spec).expanduser().resolve()
+
+    if local_dir is not None:
+        if not local_dir.is_dir():
+            raise FileNotFoundError(f"Local package directory not found: {local_dir}")
+        meta = parse_flint_pkg_toml(local_dir / MANIFEST_NAME)
+        pkg_sec = meta.get("package", {})
+        name = str(pkg_sec.get("name") or local_dir.name)
+        version = str(pkg_sec.get("version") or "0.1.0")
+        entry = str(pkg_sec.get("entry") or "")
+        targets = pkg_sec.get("targets", ["native"])
+        if not isinstance(targets, list):
+            targets = [str(targets)]
+        dest = pkgs_dir / name
+        if dest.exists():
+            shutil.rmtree(dest)
+        shutil.copytree(local_dir, dest, ignore=shutil.ignore_patterns(".git", "__pycache__", ".pixi", "build"))
+        audit = check_zero_c_deps(dest)
+        if not audit["ok"]:
+            shutil.rmtree(dest, ignore_errors=True)
+            raise ValueError(f"Package '{name}' failed zero_c_deps check: {'; '.join(audit['violations'])}")
+        sha = compute_tree_sha256(dest)
+        return {
+            "name": name,
+            "version": version,
+            "source": f"path:{local_dir}",
+            "sha256": sha,
+            "zero_c_deps": True,
+            "entry": entry,
+            "targets": targets,
+            "install_dir": str(dest),
+        }
+
+    # 2. Git URL spec (`git+https://...[@tag]`, `git+file://...[@ref]`)
+    if spec.startswith("git+"):
+        url_body = spec[len("git+"):]
+        ref = ""
+        if "@" in url_body and not url_body.endswith("@"):
+            url_part, ref_part = url_body.rsplit("@", 1)
+            if "://" in url_part or url_part.startswith("/"):
+                url_body, ref = url_part, ref_part
+        with tempfile.TemporaryDirectory(prefix="flint-pkg-git-") as tmp:
+            clone_dir = Path(tmp) / "repo"
+            cmd = ["git", "clone", "--depth", "1"]
+            if ref:
+                cmd.extend(["--branch", ref])
+            cmd.extend([url_body, str(clone_dir)])
+            res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if res.returncode != 0:
+                raise RuntimeError(f"git clone failed for '{spec}': {res.stderr.strip()}")
+            meta = parse_flint_pkg_toml(clone_dir / MANIFEST_NAME)
+            pkg_sec = meta.get("package", {})
+            name = str(pkg_sec.get("name") or Path(url_body.rstrip("/")).stem)
+            version = str(pkg_sec.get("version") or (ref or "0.1.0"))
+            entry = str(pkg_sec.get("entry") or "")
+            targets = pkg_sec.get("targets", ["native"])
+            if not isinstance(targets, list):
+                targets = [str(targets)]
+            dest = pkgs_dir / name
+            if dest.exists():
+                shutil.rmtree(dest)
+            shutil.copytree(clone_dir, dest, ignore=shutil.ignore_patterns(".git", "__pycache__"))
+            audit = check_zero_c_deps(dest)
+            if not audit["ok"]:
+                shutil.rmtree(dest, ignore_errors=True)
+                raise ValueError(f"Package '{name}' failed zero_c_deps check: {'; '.join(audit['violations'])}")
+            sha = compute_tree_sha256(dest)
+            return {
+                "name": name,
+                "version": version,
+                "source": spec,
+                "sha256": sha,
+                "zero_c_deps": True,
+                "entry": entry,
+                "targets": targets,
+                "install_dir": str(dest),
+            }
+
+    # 3. Official seeded `flint-kits` or decentralized registry entry
+    pkg_name = spec.split("@", 1)[0].strip()
+    if pkg_name not in idx:
+        available = ", ".join(sorted(idx.keys()))
+        raise KeyError(f"Unknown Flint package '{spec}'. Available official kits: {available}")
+    kit = idx[pkg_name]
+    dest = pkgs_dir / pkg_name
+    if "mojo_source" in kit:
+        _materialize_official_kit(kit, dest)
+    elif kit.get("path"):
+        return _install_from_spec(project_dir, f"path:{kit['path']}", registry_path=registry_path)
+    elif kit.get("git"):
+        return _install_from_spec(project_dir, f"git+{kit['git']}", registry_path=registry_path)
+    else:
+        raise ValueError(f"Registry entry '{pkg_name}' lacks 'mojo_source', 'path', or 'git'.")
+
+    audit = check_zero_c_deps(dest)
+    if not audit["ok"]:
+        shutil.rmtree(dest, ignore_errors=True)
+        raise ValueError(f"Kit '{pkg_name}' failed zero_c_deps check: {'; '.join(audit['violations'])}")
+    sha = compute_tree_sha256(dest)
+    return {
+        "name": pkg_name,
+        "version": str(kit.get("version", "5.0.0")),
+        "source": str(kit.get("source", f"official://flint-kits/{pkg_name}@{kit.get('version', '5.0.0')}")),
+        "sha256": sha,
+        "zero_c_deps": True,
+        "entry": str(kit.get("entry", "")),
+        "targets": list(kit.get("targets", ["native"])),
+        "install_dir": str(dest),
+    }
+
+
+def pkg_add(
+    project_dir: Path,
+    spec: str,
+    *,
+    registry_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    proj = project_dir.resolve()
+    manifest = _ensure_project_manifest(proj)
+    installed = _install_from_spec(proj, spec, registry_path=registry_path)
+
+    manifest.setdefault("dependencies", {})[installed["name"]] = (
+        installed["source"] if (spec.startswith("path:") or spec.startswith("git+")) else installed["version"]
+    )
+    write_flint_pkg_toml(proj / MANIFEST_NAME, manifest)
+
+    lock_path = proj / LOCKFILE_NAME
+    lock = parse_lockfile(lock_path)
+    pkgs = [p for p in lock.get("packages", []) if p.get("name") != installed["name"]]
+    pkgs.append(
+        {
+            "name": installed["name"],
+            "version": installed["version"],
+            "source": installed["source"],
+            "sha256": installed["sha256"],
+            "zero_c_deps": True,
+            "entry": installed["entry"],
+            "targets": installed["targets"],
+        }
+    )
+    write_lockfile(lock_path, pkgs)
+    reg_mojo = _regenerate_kits_registry_mojo(proj, pkgs)
+    return {
+        "ok": True,
+        "action": "add",
+        "package": installed,
+        "lockfile": str(lock_path),
+        "registry_mojo": str(reg_mojo),
+    }
+
+
+def pkg_remove(project_dir: Path, name: str) -> Dict[str, Any]:
+    proj = project_dir.resolve()
+    dest = proj / ".flint" / "packages" / name
+    removed_dir = False
+    if dest.exists():
+        shutil.rmtree(dest)
+        removed_dir = True
+
+    mpath = proj / MANIFEST_NAME
+    if mpath.is_file():
+        manifest = parse_flint_pkg_toml(mpath)
+        manifest.setdefault("dependencies", {}).pop(name, None)
+        write_flint_pkg_toml(mpath, manifest)
+
+    lock_path = proj / LOCKFILE_NAME
+    lock = parse_lockfile(lock_path)
+    before = len(lock.get("packages", []))
+    pkgs = [p for p in lock.get("packages", []) if p.get("name") != name]
+    write_lockfile(lock_path, pkgs)
+    reg_mojo = _regenerate_kits_registry_mojo(proj, pkgs)
+    return {
+        "ok": removed_dir or (len(pkgs) < before),
+        "action": "remove",
+        "name": name,
+        "removed_dir": removed_dir,
+        "remaining": len(pkgs),
+        "registry_mojo": str(reg_mojo),
+    }
+
+
+def pkg_update(
+    project_dir: Path,
+    name: str = "",
+    *,
+    registry_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    proj = project_dir.resolve()
+    lock_path = proj / LOCKFILE_NAME
+    lock = parse_lockfile(lock_path)
+    existing = list(lock.get("packages", []))
+    updated: List[Dict[str, Any]] = []
+    new_lock_entries: List[Dict[str, Any]] = []
+
+    for entry in existing:
+        pname = str(entry.get("name", ""))
+        if name and pname != name:
+            new_lock_entries.append(entry)
+            continue
+        src = str(entry.get("source", ""))
+        spec = src if (src.startswith("path:") or src.startswith("git+")) else pname
+        rec = _install_from_spec(proj, spec, registry_path=registry_path)
+        updated.append(rec)
+        new_lock_entries.append(
+            {
+                "name": rec["name"],
+                "version": rec["version"],
+                "source": rec["source"],
+                "sha256": rec["sha256"],
+                "zero_c_deps": True,
+                "entry": rec["entry"],
+                "targets": rec["targets"],
+            }
+        )
+
+    write_lockfile(lock_path, new_lock_entries)
+    _regenerate_kits_registry_mojo(proj, new_lock_entries)
+    return {
+        "ok": True,
+        "action": "update",
+        "updated_count": len(updated),
+        "updated": [u["name"] for u in updated],
+        "lockfile": str(lock_path),
+    }
+
+
+def _resolve_mojo_for_pkg(root: Path = ROOT) -> Tuple[Optional[str], Dict[str, str]]:
+    tools_dir = str(root / "tools")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    try:
+        import flint_cli
+        return flint_cli._resolve_mojo_env(root)
+    except Exception:
+        return (None, os.environ.copy())
+
+
+def pkg_verify(
+    project_dir: Path,
+    *,
+    name: str = "",
+    compile_werror: bool = True,
+    root: Path = ROOT,
+) -> Dict[str, Any]:
+    """Verifies SHA-256 lockfile digests, `zero_c_deps` compliance, and `--Werror` Mojo compilation."""
+    proj = project_dir.resolve()
+    lock_path = proj / LOCKFILE_NAME
+    if not lock_path.is_file():
+        return {"ok": False, "error": f"Missing {LOCKFILE_NAME} in {proj}", "results": []}
+
+    lock = parse_lockfile(lock_path)
+    mojo_bin: Optional[str] = None
+    mojo_env: Dict[str, str] = os.environ.copy()
+    if compile_werror:
+        mojo_bin, mojo_env = _resolve_mojo_for_pkg(root)
+
+    results: List[Dict[str, Any]] = []
+    all_ok = True
+
+    for entry in lock.get("packages", []):
+        pname = str(entry.get("name", ""))
+        if name and pname != name:
+            continue
+        pdir = proj / ".flint" / "packages" / pname
+        errors: List[str] = []
+        sha_ok = False
+        zero_c_ok = False
+        compile_ok = True
+
+        if not pdir.is_dir():
+            errors.append(f"Package directory missing: {pdir}")
+        else:
+            actual_sha = compute_tree_sha256(pdir)
+            expected_sha = str(entry.get("sha256", ""))
+            sha_ok = (actual_sha == expected_sha and len(expected_sha) == 64)
+            if not sha_ok:
+                errors.append(f"SHA-256 mismatch: expected {expected_sha[:16]}..., got {actual_sha[:16]}...")
+
+            audit = check_zero_c_deps(pdir)
+            zero_c_ok = bool(audit["ok"])
+            if not zero_c_ok:
+                errors.extend(audit["violations"])
+
+            entry_rel = str(entry.get("entry", ""))
+            entry_file = (pdir / entry_rel) if entry_rel else None
+            if compile_werror and entry_file is not None and entry_file.is_file():
+                if mojo_bin is None:
+                    compile_ok = False
+                    errors.append("Mojo 1.2 compiler not found for --Werror verification")
+                else:
+                    with tempfile.TemporaryDirectory(prefix="flint-pkg-verify-") as tmp:
+                        harness = Path(tmp) / "verify_kit.mojo"
+                        out_bin = Path(tmp) / "verify_kit"
+                        mod_stem = entry_file.stem
+                        harness.write_text(
+                            f"from {mod_stem} import kit_verify_self\n"
+                            "def main() raises:\n"
+                            "    if not kit_verify_self():\n"
+                            '        raise Error("kit_verify_self failed")\n',
+                            encoding="utf-8",
+                        )
+                        cmd = [
+                            mojo_bin,
+                            "build",
+                            str(harness),
+                            "-o",
+                            str(out_bin),
+                            "-I",
+                            str(root / "src"),
+                            "-I",
+                            str(entry_file.parent),
+                            "-O1",
+                            "--fp-mode",
+                            "contract=off",
+                            "--Werror",
+                        ]
+                        res = subprocess.run(cmd, env=mojo_env, capture_output=True, text=True, check=False)
+                        if res.returncode != 0:
+                            compile_ok = False
+                            errors.append(f"--Werror compile failed: {(res.stderr or res.stdout).strip()[:400]}")
+                        else:
+                            run_r = subprocess.run([str(out_bin)], env=mojo_env, capture_output=True, text=True, check=False)
+                            if run_r.returncode != 0:
+                                compile_ok = False
+                                errors.append(f"kit_verify_self runtime failed: {(run_r.stderr or run_r.stdout).strip()[:200]}")
+
+        pkg_ok = sha_ok and zero_c_ok and compile_ok and len(errors) == 0
+        if not pkg_ok:
+            all_ok = False
+        results.append(
+            {
+                "name": pname,
+                "version": str(entry.get("version", "")),
+                "ok": pkg_ok,
+                "sha256_ok": sha_ok,
+                "zero_c_deps_ok": zero_c_ok,
+                "werror_compile_ok": compile_ok,
+                "errors": errors,
+            }
+        )
+
+    return {
+        "ok": all_ok and len(results) > 0,
+        "action": "verify",
+        "verified_count": len(results),
+        "results": results,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python `.vsix` Packaging Helper (Zero npm / Zero vsce!)
+# ---------------------------------------------------------------------------
+
+def package_vsix(
+    ide_companion_dir: Path,
+    out_vsix: Path,
+    *,
+    version_override: str = "",
+) -> Dict[str, Any]:
+    """Packages `tools/ide_companion/` into a valid Open VSX / VS Code `.vsix` ZIP archive
+    using 100% Python stdlib (zero npm/vsce dependency) and emits its SHA-256 digest."""
+    src_dir = ide_companion_dir.resolve()
+    pkg_json_path = src_dir / "package.json"
+    if not pkg_json_path.is_file():
+        raise FileNotFoundError(f"Missing package.json in {src_dir}")
+
+    pkg_meta = json.loads(pkg_json_path.read_text(encoding="utf-8"))
+    ext_name = str(pkg_meta.get("name", "flint-engine-companion"))
+    publisher = str(pkg_meta.get("publisher", "flint-engine"))
+    display_name = str(pkg_meta.get("displayName", "Flint Engine v5 Companion"))
+    description = str(pkg_meta.get("description", "Flint Engine v5 IDE Companion"))
+    version = version_override.strip() or str(pkg_meta.get("version", "5.0.0"))
+    license_id = str(pkg_meta.get("license", "Apache-2.0"))
+
+    if version_override.strip():
+        pkg_meta["version"] = version
+
+    content_types_xml = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">\n'
+        '  <Default Extension=".json" ContentType="application/json"/>\n'
+        '  <Default Extension=".js" ContentType="application/javascript"/>\n'
+        '  <Default Extension=".md" ContentType="text/markdown"/>\n'
+        '  <Default Extension=".toml" ContentType="text/plain"/>\n'
+        '  <Default Extension=".vsixmanifest" ContentType="text/xml"/>\n'
+        "</Types>\n"
+    )
+
+    vsix_manifest_xml = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<PackageManifest Version="2.0.0" xmlns="http://schemas.microsoft.com/developer/vsx-schema/2011">\n'
+        "  <Metadata>\n"
+        f'    <Identity Language="en-US" Id="{xml_escape(ext_name)}" Version="{xml_escape(version)}" Publisher="{xml_escape(publisher)}"/>\n'
+        f"    <DisplayName>{xml_escape(display_name)}</DisplayName>\n"
+        f"    <Description xml:space=\"preserve\">{xml_escape(description)}</Description>\n"
+        f"    <License>{xml_escape(license_id)}</License>\n"
+        "    <Categories>Visualization,Programming Languages,Debuggers</Categories>\n"
+        "  </Metadata>\n"
+        "  <Installation>\n"
+        '    <InstallationTarget Id="Microsoft.VisualStudio.Code"/>\n'
+        "  </Installation>\n"
+        "  <Dependencies/>\n"
+        "  <Assets>\n"
+        '    <Asset Type="Microsoft.VisualStudio.Code.Manifest" Path="extension/package.json" Addressable="true"/>\n'
+        '    <Asset Type="Microsoft.VisualStudio.Services.Content.Details" Path="extension/README.md" Addressable="true"/>\n'
+        "  </Assets>\n"
+        "</PackageManifest>\n"
+    )
+
+    dest = out_vsix.resolve()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    packaged_files: List[str] = []
+
+    with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", content_types_xml)
+        zf.writestr("extension.vsixmanifest", vsix_manifest_xml)
+        packaged_files.extend(["[Content_Types].xml", "extension.vsixmanifest"])
+
+        for file_path in sorted(src_dir.rglob("*")):
+            if not file_path.is_file():
+                continue
+            rel = file_path.relative_to(src_dir).as_posix()
+            arc = f"extension/{rel}"
+            if rel == "package.json":
+                zf.writestr(arc, json.dumps(pkg_meta, indent=2) + "\n")
+            else:
+                zf.write(file_path, arcname=arc)
+            packaged_files.append(arc)
+
+    sha256 = hashlib.sha256(dest.read_bytes()).hexdigest()
+    return {
+        "ok": True,
+        "vsix_path": str(dest),
+        "publisher": publisher,
+        "name": ext_name,
+        "version": version,
+        "size_bytes": dest.stat().st_size,
+        "sha256": sha256,
+        "files": packaged_files,
+    }
+
+
+# ---------------------------------------------------------------------------
+# CLI Entrypoint (`flint pkg <add|remove|update|search|verify>`)
+# ---------------------------------------------------------------------------
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    p = argparse.ArgumentParser(
+        prog="flint pkg",
+        description="Pure-Mojo decentralized package registry, SHA-256 lockfile & zero-C-dep verifier.",
+    )
+    sub = p.add_subparsers(dest="command", required=True)
+
+    p_search = sub.add_parser("search", help="Search seeded official flint-kits or a decentralized registry.")
+    p_search.add_argument("query", nargs="?", default="", help="Optional keyword filter.")
+    p_search.add_argument("--registry", type=Path, default=None, help="Optional local JSON registry index.")
+    p_search.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    p_add = sub.add_parser("add", help="Install a kit/package and update flint-pkg.toml + flint-lock.toml.")
+    p_add.add_argument("spec", help="Kit name (e.g. kit-stylized-shaders), path:<dir>, or git+<url>[@ref].")
+    p_add.add_argument("--project", "-p", type=Path, default=Path("."), help="Target project directory.")
+    p_add.add_argument("--registry", type=Path, default=None, help="Optional local JSON registry index.")
+    p_add.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    p_rm = sub.add_parser("remove", help="Remove an installed package and update flint-lock.toml.")
+    p_rm.add_argument("name", help="Installed package name.")
+    p_rm.add_argument("--project", "-p", type=Path, default=Path("."), help="Target project directory.")
+    p_rm.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    p_up = sub.add_parser("update", help="Re-resolve packages and refresh SHA-256 flint-lock.toml.")
+    p_up.add_argument("name", nargs="?", default="", help="Optional single package name to update.")
+    p_up.add_argument("--project", "-p", type=Path, default=Path("."), help="Target project directory.")
+    p_up.add_argument("--registry", type=Path, default=None, help="Optional local JSON registry index.")
+    p_up.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    p_ver = sub.add_parser("verify", help="Verify SHA-256 lockfile, zero-C-deps, and --Werror compilation.")
+    p_ver.add_argument("name", nargs="?", default="", help="Optional single package name to verify.")
+    p_ver.add_argument("--project", "-p", type=Path, default=Path("."), help="Target project directory.")
+    p_ver.add_argument("--skip-compile", action="store_true", help="Skip mojo build --Werror compile check.")
+    p_ver.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    args = p.parse_args(argv)
+    try:
+        if args.command == "search":
+            hits = search_packages(args.query, registry_path=args.registry)
+            if args.json:
+                print(json.dumps({"ok": True, "count": len(hits), "packages": hits}, indent=2))
+            else:
+                for h in hits:
+                    print(f"  {h['name']:<26} v{h['version']:<7} [zero-C] {h['description']}")
+            return 0
+
+        if args.command == "add":
+            rep = pkg_add(args.project, args.spec, registry_path=args.registry)
+            if args.json:
+                print(json.dumps(rep, indent=2))
+            else:
+                pkg = rep["package"]
+                print(f"[flint pkg] Added {pkg['name']}@{pkg['version']} (sha256={pkg['sha256'][:16]}...)")
+            return 0
+
+        if args.command == "remove":
+            rep = pkg_remove(args.project, args.name)
+            if args.json:
+                print(json.dumps(rep, indent=2))
+            else:
+                print(f"[flint pkg] Removed {args.name} (remaining={rep['remaining']})")
+            return 0 if rep["ok"] else 1
+
+        if args.command == "update":
+            rep = pkg_update(args.project, args.name, registry_path=args.registry)
+            if args.json:
+                print(json.dumps(rep, indent=2))
+            else:
+                print(f"[flint pkg] Updated {rep['updated_count']} package(s) -> {rep['lockfile']}")
+            return 0
+
+        if args.command == "verify":
+            rep = pkg_verify(args.project, name=args.name, compile_werror=not args.skip_compile)
+            if args.json:
+                print(json.dumps(rep, indent=2))
+            else:
+                for r in rep.get("results", []):
+                    tag = "PASS" if r["ok"] else "FAIL"
+                    print(f"  [{tag}] {r['name']}@{r['version']} sha256={r['sha256_ok']} zero_c={r['zero_c_deps_ok']} werror={r['werror_compile_ok']}")
+                    for e in r.get("errors", []):
+                        print(f"        ! {e}")
+            return 0 if rep["ok"] else 1
+    except Exception as exc:
+        sys.stderr.write(f"[flint pkg] ERROR: {exc}\n")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
