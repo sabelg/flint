@@ -419,6 +419,13 @@ cmd_build() {
         build_outs+=("${ROOT}/build/flint-pack")
         build_labels+=("examples/pack_cli/main.mojo -> build/flint-pack")
     fi
+    if [[ "$target" == "all" || "$target" == "relay" ]]; then
+        if [[ -f "${ROOT}/examples/relay/main.mojo" ]]; then
+            build_srcs+=("${ROOT}/examples/relay/main.mojo")
+            build_outs+=("${ROOT}/build/flint-relay")
+            build_labels+=("examples/relay/main.mojo -> build/flint-relay")
+        fi
+    fi
     if [[ "$target" == "all" || "$target" == "sketch_01" || "$target" == "sketches" ]]; then
         if [[ -f "${ROOT}/examples/sketches/01_hello_stage.mojo" ]]; then
             build_srcs+=("${ROOT}/examples/sketches/01_hello_stage.mojo")
@@ -650,7 +657,7 @@ verify_no_orphan_tests() {
     fi
     echo "[Flint] Anti-orphan test check passed (0 unregistered tests/test_*.mojo)."
     if [[ -f "${ROOT}/tools/flint_cli.py" ]] && command -v python3 >/dev/null 2>&1; then
-        python3 "${ROOT}/tools/flint_cli.py" --check-orphans --e2e-only || return 1
+        python3 "${ROOT}/tools/flint_cli.py" --check-orphans || return 1
     fi
     return 0
 }
@@ -1463,12 +1470,28 @@ cmd_character_course() {
     "${ROOT}/build/${binary}" "$@"
 }
 
+cmd_relay() {
+    cmd_build relay
+    exec "${ROOT}/build/flint-relay" "$@"
+}
+
 cmd_gate() {
     echo "============================================================"
     echo " FLINT ENGINE STANDALONE VERIFICATION GATE"
     echo "============================================================"
     cmd_sync --verify
     verify_no_orphan_tests
+    echo "[Flint Gate] Verifying zero flint.ml imports in non-ML core subsystems..."
+    if grep -rnE '^[[:space:]]*(from|import)[[:space:]]+flint\.ml\b' \
+        "${ROOT}/src/flint/anim" \
+        "${ROOT}/src/flint/procedural" \
+        "${ROOT}/src/flint/gameplay" \
+        "${ROOT}/src/flint/traversal" \
+        "${ROOT}/src/flint/physics" \
+        "${ROOT}/src/flint/audio" 2>/dev/null; then
+        echo "[Flint Gate] ERROR: Disallowed flint.ml import found in non-ML subsystem!" >&2
+        return 1
+    fi
     if [[ -f "${ROOT}/tools/test_web_dx_publish.py" ]] && command -v python3 >/dev/null 2>&1; then
         echo "[Flint Gate] Running tools/test_web_dx_publish.py..."
         python3 -m unittest "${ROOT}/tools/test_web_dx_publish.py"
@@ -1477,30 +1500,46 @@ cmd_gate() {
         echo "[Flint Gate] Running tools/test_bet_g_webgpu.py..."
         python3 -m unittest "${ROOT}/tools/test_bet_g_webgpu.py"
     fi
+    if [[ -f "${ROOT}/examples/art_gallery/build.sh" ]]; then
+        echo "[Flint Gate] Syntax-checking examples/art_gallery/build.sh..."
+        bash -n "${ROOT}/examples/art_gallery/build.sh"
+    fi
     if [[ -f "${ROOT}/tools/sketch_live.py" ]] && command -v python3 >/dev/null 2>&1; then
         echo "[Flint Gate] Syntax-checking tools/sketch_live.py..."
         python3 -m py_compile "${ROOT}/tools/sketch_live.py"
     fi
-    if [[ -f "${ROOT}/tools/sketch_audio_worklet.js" ]] && command -v node >/dev/null 2>&1; then
-        echo "[Flint Gate] Syntax-checking JS assets (sketch_audio_worklet.js, flint-viewer.mjs, sketch_embed_bridge.js, sketch_webgpu.js, ide_companion/extension.js)..."
-        node --check "${ROOT}/tools/sketch_audio_worklet.js"
-        node --check "${ROOT}/tools/flint-viewer.mjs"
-        node --check "${ROOT}/tools/sketch_embed_bridge.js"
-        [[ ! -f "${ROOT}/tools/sketch_webgpu.js" ]] || node --check "${ROOT}/tools/sketch_webgpu.js"
-        [[ ! -f "${ROOT}/tools/ide_companion/extension.js" ]] || node --check "${ROOT}/tools/ide_companion/extension.js"
+    if command -v node >/dev/null 2>&1; then
+        echo "[Flint Gate] Syntax-checking all JS/MJS assets across tools/ and examples/..."
+        local js_file
+        while IFS= read -r js_file; do
+            [[ -n "$js_file" ]] || continue
+            node --check "$js_file"
+        done < <(find "${ROOT}/tools" "${ROOT}/examples" -maxdepth 4 \( -name '*.js' -o -name '*.mjs' \) | sort)
     fi
     # With a GPU on this machine, GPU-only test blocks must run, not print SKIP and pass.
     if [[ -z "${FLINT_REQUIRE_GPU:-}" ]] && gpu_present; then
         export FLINT_REQUIRE_GPU=1
     fi
     echo "[Flint Gate] FLINT_REQUIRE_GPU=${FLINT_REQUIRE_GPU:-0}"
-    # Explicitly verify sketch_host + 01_hello_stage compile cleanly under --Werror
-    # so broken stage.mojo merges fail fast before the full build.
+    # Explicitly verify sketch_host, 01_hello_stage, and relay compile cleanly under --Werror
+    # so broken stage/net merges fail fast before the full build.
     cmd_build sketch_host
     cmd_build sketch_01
+    cmd_build relay
     [[ -x "${ROOT}/build/flint-sketch-host" ]] || { echo "[Flint Gate] ERROR: build/flint-sketch-host was not built" >&2; return 1; }
     [[ -x "${ROOT}/build/flint-sketch-01" ]] || { echo "[Flint Gate] ERROR: build/flint-sketch-01 was not built" >&2; return 1; }
+    [[ -x "${ROOT}/build/flint-relay" ]] || { echo "[Flint Gate] ERROR: build/flint-relay was not built" >&2; return 1; }
+    echo "[Flint Gate] Live-CLI check: flint-relay --udp-port 0 --ws-port 0 --ws-bridge --max-ticks 5..."
+    "${ROOT}/build/flint-relay" --udp-port 0 --ws-port 0 --ws-bridge --max-ticks 5
     cmd_build all
+    local w2_suite
+    for w2_suite in \
+        test_flint_v5_bet_w2a_studio \
+        test_flint_v5_bet_w2b_render_maxgpu \
+        test_flint_v5_bet_w2c_web_net \
+        test_flint_v5_bet_w2d_pcg_game_audio; do
+        [[ -x "${ROOT}/build/v5/${w2_suite}" ]] || { echo "[Flint Gate] ERROR: Live-Runtime suite build/v5/${w2_suite} missing from cmd_build all" >&2; return 1; }
+    done
     "${ROOT}/build/flint-test"
     "${ROOT}/build/flint-embedded-ide-test"
     "${ROOT}/build/flint-hygiene-cooker-test"
@@ -3431,6 +3470,7 @@ cmd_sketch() {
     local fast_flag=0
     local shots_mode=0
     local frame_count="" fps="" web_preview=0 web_live=0 web_port="" web_runtime="" web_ui="" web_auto=0 web_hosted=0
+    local web_audio_wasm="" web_world_wasm="" web_custom_wgsl="" web_custom_shader="" web_room="" web_relay=""
     local headless_smoke=0
     local headless_arg=0
     local out_arg=""
@@ -3469,6 +3509,12 @@ cmd_sketch() {
                 echo "  --web                Export a sketch and its companion behavior and controls"
                 echo "  --web-hosted         Stream full textures and dense terrain after the first view"
                 echo "  --web-ui FILE        Include browser controls (default: adjacent <sketch>.web.html)"
+                echo "  --audio-wasm FILE    Embed compiled wasm32 AudioWorklet .wasm module in web export"
+                echo "  --world-wasm FILE    Embed compiled wasm32 6-DOF WorldRuntime .wasm module in web export"
+                echo "  --custom-wgsl FILE   Embed WGSL custom surface shader snippet in web export"
+                echo "  --custom-shader FILE Embed GLSL ES 3.00 custom surface shader snippet in web export"
+                echo "  --room CODE          Multiplayer room code for <flint-stage room=...> web export"
+                echo "  --relay URL          WebSocket crossplay relay URL for web export"
                 echo "  --web-preview        Bake geometry, maps, lights and motion into an HTML file (--out, --frames, --fps)"
                 echo "  --out <path>         PNG path for stills, new or empty directory for --frames"
                 echo "                       Sequence default: build/shots/flint_sketch_frames"
@@ -3511,6 +3557,68 @@ cmd_sketch() {
                 if [[ ! -f "$web_ui" ]]; then
                     echo "[Flint Sketch] ERROR: --web-ui requires an HTML fragment file." >&2
                     return 1
+                fi
+                ;;
+            --audio-wasm|--audio-wasm=*)
+                if [[ "$1" == --audio-wasm ]]; then
+                    web_audio_wasm="${2:-}"; shift; [[ $# -eq 0 ]] || shift
+                else
+                    web_audio_wasm="${1#*=}"; shift
+                fi
+                [[ "$web_audio_wasm" == /* || -z "$web_audio_wasm" ]] || web_audio_wasm="$CALLER_PWD/$web_audio_wasm"
+                if [[ ! -f "$web_audio_wasm" ]]; then
+                    echo "[Flint Sketch] ERROR: --audio-wasm file not found: $web_audio_wasm" >&2
+                    return 1
+                fi
+                ;;
+            --world-wasm|--world-wasm=*)
+                if [[ "$1" == --world-wasm ]]; then
+                    web_world_wasm="${2:-}"; shift; [[ $# -eq 0 ]] || shift
+                else
+                    web_world_wasm="${1#*=}"; shift
+                fi
+                [[ "$web_world_wasm" == /* || -z "$web_world_wasm" ]] || web_world_wasm="$CALLER_PWD/$web_world_wasm"
+                if [[ ! -f "$web_world_wasm" ]]; then
+                    echo "[Flint Sketch] ERROR: --world-wasm file not found: $web_world_wasm" >&2
+                    return 1
+                fi
+                ;;
+            --custom-wgsl|--custom-wgsl=*)
+                if [[ "$1" == --custom-wgsl ]]; then
+                    web_custom_wgsl="${2:-}"; shift; [[ $# -eq 0 ]] || shift
+                else
+                    web_custom_wgsl="${1#*=}"; shift
+                fi
+                [[ "$web_custom_wgsl" == /* || -z "$web_custom_wgsl" ]] || web_custom_wgsl="$CALLER_PWD/$web_custom_wgsl"
+                if [[ ! -f "$web_custom_wgsl" ]]; then
+                    echo "[Flint Sketch] ERROR: --custom-wgsl file not found: $web_custom_wgsl" >&2
+                    return 1
+                fi
+                ;;
+            --custom-shader|--custom-shader=*)
+                if [[ "$1" == --custom-shader ]]; then
+                    web_custom_shader="${2:-}"; shift; [[ $# -eq 0 ]] || shift
+                else
+                    web_custom_shader="${1#*=}"; shift
+                fi
+                [[ "$web_custom_shader" == /* || -z "$web_custom_shader" ]] || web_custom_shader="$CALLER_PWD/$web_custom_shader"
+                if [[ ! -f "$web_custom_shader" ]]; then
+                    echo "[Flint Sketch] ERROR: --custom-shader file not found: $web_custom_shader" >&2
+                    return 1
+                fi
+                ;;
+            --room|--room=*)
+                if [[ "$1" == --room ]]; then
+                    web_room="${2:-}"; shift; [[ $# -eq 0 ]] || shift
+                else
+                    web_room="${1#*=}"; shift
+                fi
+                ;;
+            --relay|--relay=*)
+                if [[ "$1" == --relay ]]; then
+                    web_relay="${2:-}"; shift; [[ $# -eq 0 ]] || shift
+                else
+                    web_relay="${1#*=}"; shift
                 fi
                 ;;
             --web-preview) web_preview=1; shift ;;
@@ -3705,6 +3813,24 @@ cmd_sketch() {
     fi
     if [[ -n "$web_ui" ]]; then
         wasm_args+=(--ui "$web_ui")
+    fi
+    if [[ -n "$web_audio_wasm" ]]; then
+        wasm_args+=(--audio-wasm "$web_audio_wasm")
+    fi
+    if [[ -n "$web_world_wasm" ]]; then
+        wasm_args+=(--world-wasm "$web_world_wasm")
+    fi
+    if [[ -n "$web_custom_wgsl" ]]; then
+        wasm_args+=(--custom-wgsl "$web_custom_wgsl")
+    fi
+    if [[ -n "$web_custom_shader" ]]; then
+        wasm_args+=(--custom-shader "$web_custom_shader")
+    fi
+    if [[ -n "$web_room" ]]; then
+        wasm_args+=(--room "$web_room")
+    fi
+    if [[ -n "$web_relay" ]]; then
+        wasm_args+=(--relay "$web_relay")
     fi
 
     local fp_args=()
@@ -3905,6 +4031,7 @@ case "$subcmd" in
         ;;
     pack)    cmd_pack "$@" ;;
     package) cmd_package "$@" ;;
+    relay)   cmd_relay "$@" ;;
     test)    cmd_test "$@" ;;
     lab)     cmd_lab "$@" ;;
     studio)  cmd_studio "$@" ;;
@@ -3956,6 +4083,7 @@ case "$subcmd" in
         echo "  cycles live|render|query ... Pure-Mojo TidalCycles-style live coding (docs/CYCLES.md)"
         echo "  pack <out.flpk> <files...> Bundle loose assets into a single .flpk VFS archive"
         echo "  package [out_dir] [...]    Build a self-contained release bundle (bin/, lib/, assets.flpk, flint.toml, run.sh)"
+        echo "  relay [--udp-port N] [--ws-port N] [--ws-bridge] [--max-ticks N]  Run pure-Mojo UDP room relay & RFC 6455 WS bridge"
         echo "  shot                 Render deterministic headless PNG to build/shots/flint_spark.png"
         echo "  sync [deepsong_dir]  Harvest latest pure-Mojo libraries from Deepsong & run Zero-Leak Gate"
         echo "  gate                 Run full standalone verification gate (sync + build + unit/e2e/v5 + shot)"

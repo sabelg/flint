@@ -362,6 +362,7 @@ from flint.studio.studio_undo import (
     TX_REPARENT_ENTITY,
     TX_SPAWN_ENTITY,
     EditorTransaction,
+    StudioCoopBridge,
     capture_entity_delta_blob,
     drop_undo_front,
     enforce_undo_budget,
@@ -443,6 +444,7 @@ from flint.studio.agent_theatre_3d import (
     TheatrePillHit,
     emit_agent_viewport_3d_overlays,
     emit_agent_viewport_hud_overlays_with_font,
+    emit_coop_peer_3d_overlays,
 )
 from flint.devtools.job_runner import JOB_SUCCEEDED, JobRunner
 from flint.devtools.problems import DIAG_ERROR as CODE_DIAG_ERROR
@@ -2502,6 +2504,7 @@ struct FlintStudioState(Movable):
     var inspector_state: InspectorPanelState
     var asset_browser_state: AssetBrowserPanelState
     var agent_bus: AgentTelemetryBus
+    var coop_bridge: StudioCoopBridge
     var agent_panel: AgentMissionControlPanel
     var agent_runtime: StudioAgentRuntime
     var agent_checkpoints: AgentCheckpointLog
@@ -2741,6 +2744,7 @@ struct FlintStudioState(Movable):
         self.inspector_state = InspectorPanelState()
         self.asset_browser_state = AssetBrowserPanelState()
         self.agent_bus = AgentTelemetryBus()
+        self.coop_bridge = StudioCoopBridge(UInt16(1))
         self.agent_panel = AgentMissionControlPanel()
         self.agent_runtime = StudioAgentRuntime()
         self.agent_runtime.workspace_root = project_root
@@ -5748,6 +5752,14 @@ struct FlintStudioState(Movable):
             self._agent_turn_history_mark = self._user_history_seq
             return True
         return False
+
+    def ingest_coop_batch(mut self, batch_bytes: List[UInt8]) -> Int:
+        """Applies a remote causal `EDLT` v2 co-op batch directly into Studio's live ECS world."""
+        var now_ms = UInt64(max(0, Int(self.ui_time_sec * Float32(1000.0))))
+        var applied = self.coop_bridge.ingest_remote_batch(self.app.world, batch_bytes, now_ms)
+        if applied > 0:
+            self.invalidate_capture_cache()
+        return applied
 
     def run_live_critic_check(mut self, auto_rollback: Bool = True) -> Bool:
         """Runs live `AgentCritic.evaluate()` from real scene semantic health + exposure; rolls back multi-step on fail."""
@@ -12001,14 +12013,21 @@ struct FlintStudioState(Movable):
             if nav_res:
                 nav_res.value()[unsafe_offset=0].draw_debug = self.show_navmesh_overlay
 
-            if self.agent_bus.has_active_visuals():
+            if self.agent_bus.has_active_visuals() or len(self.coop_bridge.remote_peers) > 0:
                 var rw_ag = self.app.resources.get_ptr_mut[RenderWorld]()
                 if rw_ag:
-                    _ = emit_agent_viewport_3d_overlays(
-                        self.agent_bus,
-                        rw_ag.value()[unsafe_offset=0].overlay_lines,
-                        self.ui_time_sec,
-                    )
+                    if self.agent_bus.has_active_visuals():
+                        _ = emit_agent_viewport_3d_overlays(
+                            self.agent_bus,
+                            rw_ag.value()[unsafe_offset=0].overlay_lines,
+                            self.ui_time_sec,
+                        )
+                    if len(self.coop_bridge.remote_peers) > 0:
+                        _ = emit_coop_peer_3d_overlays(
+                            self.coop_bridge.remote_peers,
+                            rw_ag.value()[unsafe_offset=0].overlay_lines,
+                            self.ui_time_sec,
+                        )
 
             if self.show_collider_overlay:
                 var rw_col = self.app.resources.get_ptr_mut[RenderWorld]()

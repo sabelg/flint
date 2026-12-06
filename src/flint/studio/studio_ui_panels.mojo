@@ -83,6 +83,7 @@ from flint.studio.agent_theatre_3d import (
     TheatrePillHit,
     emit_agent_viewport_3d_overlays,
     emit_agent_viewport_hud_overlays_with_font,
+    emit_coop_peer_hud_overlays,
 )
 from flint.studio.code_drawer import (
     BUILD_STATUS_BUILDING,
@@ -1258,6 +1259,23 @@ def emit_studio_ui_draw_list(
                         studio.agent_bus.selected_agent_id = hit.agent_id
                         _ = WorkspacePresetManager.ensure_panel_visible(studio.dock, PANEL_AGENTS)
                     break
+
+    # Causal EDLT v2 Co-Op Remote Collaborator HUD Pills (zero overhead when no remote peers are connected)
+    if len(studio.coop_bridge.remote_peers) > 0 and vp.w > Float32(40.0) and vp.h > Float32(40.0):
+        var coop_vp_mat = vxf.hud_view_proj(
+            studio.cam_pos, studio.cam_fwd, studio.cam_right, studio.cam_up, studio.fov_y_deg, studio.near_z, Float32(1000.0)
+        )
+        _ = emit_coop_peer_hud_overlays(
+            studio.coop_bridge.remote_peers,
+            studio.ui_ctx.draw_list,
+            coop_vp_mat,
+            vp.x,
+            vp.y,
+            vp.w,
+            vp.h,
+            studio.ui_time_sec,
+            studio.studio_theme,
+        )
 
     # RGBMocap 3D Viewport Overlay (SOMA skeleton, camera frustum & ground contact rings — ONLY when MoCap tab is active!)
     var mocap_tab_info = studio.dock.find_panel(PANEL_MOCAP)
