@@ -13,7 +13,7 @@ Features:
 """
 from std.collections import List
 from std.math import abs, isfinite, max, min
-from flint.core.math import Vec3
+from flint.core.math import Quat, Vec3
 from flint.core.lz4 import hash_list
 from flint.core.serial import BlobReader, BlobWriter, fourcc
 from flint.assets.model import NativeMesh
@@ -23,6 +23,7 @@ from flint.physics.shapes_v5 import CompoundShape, HeightfieldCollider
 from flint.procedural.sdf import (
     SdfDcConfig,
     SdfGraph,
+    SdfNode,
     contour_sdf,
     decompose_sdf_convex_hulls,
 )
@@ -42,13 +43,16 @@ from flint.procedural.terrain_graph import (
     SplineCarveResult,
     SplineNetworkGraph,
     TerrainField,
+    TerrainSpline,
     ThermalErosionConfig,
 )
 from flint.procedural.grammar_wfc import (
     WfcGrid3D,
     WfcSolveResult,
+    WfcTileDef,
     WfcTileSet,
     build_wfc_settlement_mesh,
+    build_wfc_settlement_mesh_on_terrain,
 )
 
 comptime RECIPE_OP_TERRAIN: Int = 0
@@ -260,6 +264,7 @@ struct RecipeCache(Copyable, Movable):
 struct WorldRecipeOutput(Copyable, Movable):
     """Aggregated living-world outputs produced by `WorldRecipeGraph.evaluate`."""
     var terrain_mesh: NativeMesh
+    var terrain_field: TerrainField
     var road_mesh: NativeMesh
     var river_mesh: NativeMesh
     var bridge_mesh: NativeMesh
@@ -269,6 +274,9 @@ struct WorldRecipeOutput(Copyable, Movable):
     var sdf_hulls: CompoundShape
     var scatter_result: BiomeScatterResult
     var weathering_splats: List[UInt32]
+    var terrain_splats: List[UInt32]
+    var sdf_splats: List[UInt32]
+    var settlement_splats: List[UInt32]
     var exclusion_zones: List[BiomeExclusionZone]
     var eval_order: List[Int]
     var nodes_recomputed: Int
@@ -277,6 +285,7 @@ struct WorldRecipeOutput(Copyable, Movable):
 
     def __init__(out self):
         self.terrain_mesh = NativeMesh()
+        self.terrain_field = TerrainField()
         self.road_mesh = NativeMesh()
         self.river_mesh = NativeMesh()
         self.bridge_mesh = NativeMesh()
@@ -286,6 +295,9 @@ struct WorldRecipeOutput(Copyable, Movable):
         self.sdf_hulls = CompoundShape()
         self.scatter_result = BiomeScatterResult()
         self.weathering_splats = List[UInt32]()
+        self.terrain_splats = List[UInt32]()
+        self.sdf_splats = List[UInt32]()
+        self.settlement_splats = List[UInt32]()
         self.exclusion_zones = List[BiomeExclusionZone]()
         self.eval_order = List[Int]()
         self.nodes_recomputed = 0
@@ -429,6 +441,15 @@ struct WorldRecipeGraph(Copyable, Movable):
                 bw.integer(lr.species_id)
                 bw.integer(lr.target_count)
                 bw.f32(lr.exclusion_radius)
+        elif op_kind == RECIPE_OP_WFC_SETTLEMENT:
+            bw.integer(len(self.wfc_tileset.tiles))
+            for i in range(len(self.wfc_tileset.tiles)):
+                ref td = self.wfc_tileset.tiles[i]
+                bw.integer(td.tile_id)
+                bw.integer(td.role)
+                bw.f32(td.weight)
+                for f in range(6):
+                    bw.integer(td.sockets[f])
         return hash_list(bw.data)
 
     def _find_upstream_op(self, node: WorldRecipeNode, target_op: Int) -> Int:
@@ -476,28 +497,45 @@ struct WorldRecipeGraph(Copyable, Movable):
             var op = self.nodes[nid].op_kind
             if op == RECIPE_OP_TERRAIN:
                 out.terrain_mesh = self.cache.entries[nid].mesh.copy()
+                out.terrain_field = self.cache.entries[nid].terrain.copy()
                 out.heightfield = self.cache.entries[nid].heightfield.copy()
-                out.weathering_splats = self.cache.entries[nid].splat_u24.copy()
+                out.terrain_splats = self.cache.entries[nid].splat_u24.copy()
+                if len(out.weathering_splats) == 0:
+                    out.weathering_splats = self.cache.entries[nid].splat_u24.copy()
             elif op == RECIPE_OP_SPLINE_CARVE:
                 out.terrain_mesh = self.cache.entries[nid].mesh.copy()
+                out.terrain_field = self.cache.entries[nid].terrain.copy()
                 out.road_mesh = self.cache.entries[nid].spline_result.road_mesh.copy()
                 out.river_mesh = self.cache.entries[nid].spline_result.river_water_mesh.copy()
                 out.bridge_mesh = self.cache.entries[nid].spline_result.bridge_mesh.copy()
                 out.bridge_count = self.cache.entries[nid].spline_result.bridge_count
                 out.heightfield = self.cache.entries[nid].heightfield.copy()
+                out.terrain_splats = self.cache.entries[nid].splat_u24.copy()
                 for z_i in range(len(self.cache.entries[nid].exclusion_zones)):
                     out.exclusion_zones.append(self.cache.entries[nid].exclusion_zones[z_i].copy())
             elif op == RECIPE_OP_SDF_PROP:
                 out.sdf_prop_mesh = self.cache.entries[nid].mesh.copy()
                 out.sdf_hulls = self.cache.entries[nid].sdf_hulls.copy()
+                if len(self.cache.entries[nid].splat_u24) > 0:
+                    out.sdf_splats = self.cache.entries[nid].splat_u24.copy()
             elif op == RECIPE_OP_WFC_SETTLEMENT:
                 out.settlement_mesh = self.cache.entries[nid].mesh.copy()
+                if len(self.cache.entries[nid].splat_u24) > 0:
+                    out.settlement_splats = self.cache.entries[nid].splat_u24.copy()
                 for z_i in range(len(self.cache.entries[nid].exclusion_zones)):
                     out.exclusion_zones.append(self.cache.entries[nid].exclusion_zones[z_i].copy())
             elif op == RECIPE_OP_BIOME_SCATTER:
                 out.scatter_result = self.cache.entries[nid].scatter_result.copy()
             elif op == RECIPE_OP_WEATHERING:
                 out.weathering_splats = self.cache.entries[nid].splat_u24.copy()
+                # Also tag matching target-specific splats without overwriting terrain_splats
+                for k in range(len(self.nodes[nid].inputs)):
+                    var src = self.nodes[nid].inputs[k]
+                    if src >= 0 and src < n:
+                        if self.nodes[src].op_kind == RECIPE_OP_SDF_PROP:
+                            out.sdf_splats = self.cache.entries[nid].splat_u24.copy()
+                        elif self.nodes[src].op_kind == RECIPE_OP_WFC_SETTLEMENT:
+                            out.settlement_splats = self.cache.entries[nid].splat_u24.copy()
 
         return out^
 
@@ -517,7 +555,12 @@ struct WorldRecipeGraph(Copyable, Movable):
             var freq = nd.get_param("frequency", 0.03)
             var droplets = max(0, Int(nd.get_param("erosion_droplets", 400.0)))
             var thermal_iters = max(0, Int(nd.get_param("thermal_iters", 4.0)))
-            var tf = TerrainField.from_procedural_noise(nx, nx, cell_size, height_scale, freq, 0.35, nd.seed)
+            var ox = nd.get_param("origin_x", 0.0)
+            var oy = nd.get_param("origin_y", 0.0)
+            var oz = nd.get_param("origin_z", 0.0)
+            var tf = TerrainField.from_procedural_noise(
+                nx, nx, cell_size, height_scale, freq, 0.35, nd.seed, Vec3(ox, oy, oz)
+            )
             if droplets > 0:
                 var hcfg = HydraulicErosionConfig()
                 hcfg.num_droplets = droplets
@@ -558,6 +601,8 @@ struct WorldRecipeGraph(Copyable, Movable):
             )
             var m = contour_sdf(g, dc)
             art.sdf_hulls = decompose_sdf_convex_hulls(m, max_hulls=4, voxel_res=10)
+            var w_an = analyze_mesh_weathering(m, WeatheringConfig.default(0.0))
+            art.splat_u24 = w_an.to_splat_weights_u24()
             art.mesh = m^
 
         elif nd.op_kind == RECIPE_OP_WFC_SETTLEMENT:
@@ -565,10 +610,35 @@ struct WorldRecipeGraph(Copyable, Movable):
             var gy = max(1, min(4, Int(nd.get_param("grid_y", 2.0))))
             var gz = max(2, min(12, Int(nd.get_param("grid_z", 4.0))))
             var cs = max(Float32(2.0), nd.get_param("cell_size", 5.0))
+            var sh = max(Float32(2.2), nd.get_param("story_height", 3.6))
+            var ox = nd.get_param("origin_x", 0.0)
+            var oz = nd.get_param("origin_z", 0.0)
+            var max_slope = nd.get_param("max_slope", 0.85)
             var wfc = WfcGrid3D(gx, gy, gz, self.wfc_tileset)
             var wres = wfc.solve(nd.seed, 256)
-            art.mesh = build_wfc_settlement_mesh(wfc, wres, Vec3(), cs, 3.6)
-            art.exclusion_zones = wfc.to_exclusion_zones(wres, Vec3(), cs, 3.6)
+            # Sample upstream carved/eroded TerrainField elevation & slope when available!
+            var terrain_src = self._find_upstream_op(nd, RECIPE_OP_SPLINE_CARVE)
+            if terrain_src < 0:
+                terrain_src = self._find_upstream_op(nd, RECIPE_OP_TERRAIN)
+            if terrain_src < 0:
+                # Fallback: check any earlier evaluated terrain node in cache
+                for ci in range(nid):
+                    if self.cache.entries[ci].valid and (
+                        self.nodes[ci].op_kind == RECIPE_OP_SPLINE_CARVE
+                        or self.nodes[ci].op_kind == RECIPE_OP_TERRAIN
+                    ):
+                        terrain_src = ci
+            if terrain_src >= 0 and self.cache.entries[terrain_src].terrain.nx >= 4:
+                ref tf = self.cache.entries[terrain_src].terrain
+                var settle_orig = Vec3(ox, tf.origin.y, oz)
+                art.mesh = build_wfc_settlement_mesh_on_terrain(wfc, wres, tf, settle_orig, cs, sh, max_slope)
+                art.exclusion_zones = wfc.to_exclusion_zones_on_terrain(wres, tf, settle_orig, cs, sh, max_slope)
+            else:
+                art.mesh = build_wfc_settlement_mesh(wfc, wres, Vec3(ox, 0.0, oz), cs, sh)
+                art.exclusion_zones = wfc.to_exclusion_zones(wres, Vec3(ox, 0.0, oz), cs, sh)
+            if art.mesh.vertex_count() > 0:
+                var sw = analyze_mesh_weathering(art.mesh, WeatheringConfig.default(0.0))
+                art.splat_u24 = sw.to_splat_weights_u24()
             art.wfc_result = wres^
 
         elif nd.op_kind == RECIPE_OP_BIOME_SCATTER:
@@ -613,11 +683,14 @@ struct WorldRecipeGraph(Copyable, Movable):
         self.cache.entries[nid] = art^
 
     # ------------------------------------------------------------------
-    # JSON (.flrecipe) & Versioned Binary Serialization
+    # Lossless JSON (.flrecipe) & Versioned Binary Serialization
     # ------------------------------------------------------------------
 
     def to_json(self) -> String:
-        var out = String('{"flint_recipe":1,"nodes":[')
+        def _v3j(v: Vec3) -> String:
+            return "[" + String(Float64(v.x)) + "," + String(Float64(v.y)) + "," + String(Float64(v.z)) + "]"
+
+        var out = String('{"flint_recipe":2,"extra_content_salt":') + String(self.extra_content_salt) + ',"nodes":['
         for i in range(len(self.nodes)):
             if i > 0:
                 out += ","
@@ -644,11 +717,122 @@ struct WorldRecipeGraph(Copyable, Movable):
                 out += ',"max":' + String(Float64(p.max_val))
                 out += ',"step":' + String(Float64(p.step)) + "}"
             out += "]}"
+
+        # Serialize SplineNetworkGraph
+        out += '],"splines":['
+        for i in range(len(self.splines.splines)):
+            if i > 0:
+                out += ","
+            ref sp = self.splines.splines[i]
+            out += '{"id":' + String(sp.id)
+            out += ',"kind":' + String(sp.kind)
+            out += ',"half_width":' + String(Float64(sp.half_width))
+            out += ',"shoulder_width":' + String(Float64(sp.shoulder_width))
+            out += ',"carve_depth":' + String(Float64(sp.carve_depth))
+            out += ',"bank_angle_rad":' + String(Float64(sp.bank_angle_rad))
+            out += ',"bridge_clearance":' + String(Float64(sp.bridge_clearance))
+            out += ',"subdivisions":' + String(sp.subdivisions)
+            out += ',"control_points":['
+            for k in range(len(sp.control_points)):
+                if k > 0:
+                    out += ","
+                out += _v3j(sp.control_points[k])
+            out += "]}"
+
+        # Serialize SdfGraph
+        out += '],"sdf_graph":{"root":' + String(self.sdf_graph.root) + ',"nodes":['
+        for i in range(len(self.sdf_graph.nodes)):
+            if i > 0:
+                out += ","
+            ref sn = self.sdf_graph.nodes[i]
+            out += '{"kind":' + String(sn.kind)
+            out += ',"child_a":' + String(sn.child_a)
+            out += ',"child_b":' + String(sn.child_b)
+            out += ',"p0":' + _v3j(sn.p0)
+            out += ',"p1":' + _v3j(sn.p1)
+            out += ',"rot_inv":[' + String(Float64(sn.rot_inv.x)) + "," + String(Float64(sn.rot_inv.y)) + "," + String(Float64(sn.rot_inv.z)) + "," + String(Float64(sn.rot_inv.w)) + "]"
+            out += ',"s0":' + String(Float64(sn.s0))
+            out += ',"s1":' + String(Float64(sn.s1))
+            out += ',"s2":' + String(Float64(sn.s2))
+            out += ',"i0":' + String(sn.i0)
+            out += ',"i1":' + String(sn.i1)
+            out += ',"material_id":' + String(sn.material_id)
+            out += ',"color":' + _v3j(sn.color) + "}"
+
+        # Serialize BiomeLayerRule list
+        out += ']},"biome_layers":['
+        for i in range(len(self.biome_layers)):
+            if i > 0:
+                out += ","
+            ref lr = self.biome_layers[i]
+            out += '{"name":' + _escape_json_str(lr.name)
+            out += ',"species_id":' + String(lr.species_id)
+            out += ',"target_count":' + String(lr.target_count)
+            out += ',"parent_layer_id":' + String(lr.parent_layer_id)
+            out += ',"children_per_parent_min":' + String(lr.children_per_parent_min)
+            out += ',"children_per_parent_max":' + String(lr.children_per_parent_max)
+            out += ',"cluster_radius_min":' + String(Float64(lr.cluster_radius_min))
+            out += ',"cluster_radius_max":' + String(Float64(lr.cluster_radius_max))
+            out += ',"require_parent_shade":' + ("true" if lr.require_parent_shade else "false")
+            out += ',"exclusion_radius":' + String(Float64(lr.exclusion_radius))
+            out += ',"canopy_radius":' + String(Float64(lr.canopy_radius))
+            out += ',"blocks_other_layers":' + ("true" if lr.blocks_other_layers else "false")
+            out += ',"min_altitude":' + String(Float64(lr.min_altitude))
+            out += ',"max_altitude":' + String(Float64(lr.max_altitude))
+            out += ',"min_slope_deg":' + String(Float64(lr.min_slope_deg))
+            out += ',"max_slope_deg":' + String(Float64(lr.max_slope_deg))
+            out += ',"use_aspect_mask":' + ("true" if lr.use_aspect_mask else "false")
+            out += ',"preferred_aspect_deg":' + String(Float64(lr.preferred_aspect_deg))
+            out += ',"aspect_tolerance_deg":' + String(Float64(lr.aspect_tolerance_deg))
+            out += ',"moisture_min":' + String(Float64(lr.moisture_min))
+            out += ',"moisture_max":' + String(Float64(lr.moisture_max))
+            out += ',"noise_scale":' + String(Float64(lr.noise_scale))
+            out += ',"noise_octaves":' + String(lr.noise_octaves)
+            out += ',"noise_seed_offset":' + String(lr.noise_seed_offset)
+            out += ',"min_curvature":' + String(Float64(lr.min_curvature))
+            out += ',"max_curvature":' + String(Float64(lr.max_curvature))
+            out += ',"align_normal":' + ("true" if lr.align_normal else "false")
+            out += ',"normal_align_strength":' + String(Float64(lr.normal_align_strength))
+            out += ',"yaw_jitter_deg":' + String(Float64(lr.yaw_jitter_deg))
+            out += ',"tilt_max_deg":' + String(Float64(lr.tilt_max_deg))
+            out += ',"scale_min":' + String(Float64(lr.scale_min))
+            out += ',"scale_max":' + String(Float64(lr.scale_max))
+            out += ',"vertical_scale_jitter":' + String(Float64(lr.vertical_scale_jitter))
+            out += ',"tint_min":' + _v3j(lr.tint_min)
+            out += ',"tint_max":' + _v3j(lr.tint_max) + "}"
+
+        # Serialize WfcTileSet
+        out += '],"wfc_tileset":['
+        for i in range(len(self.wfc_tileset.tiles)):
+            if i > 0:
+                out += ","
+            ref td = self.wfc_tileset.tiles[i]
+            out += '{"tile_id":' + String(td.tile_id)
+            out += ',"name":' + _escape_json_str(td.name)
+            out += ',"sockets":['
+            for f in range(6):
+                if f > 0:
+                    out += ","
+                out += String(td.sockets[f])
+            out += '],"weight":' + String(Float64(td.weight))
+            out += ',"walkable":' + ("true" if td.walkable else "false")
+            out += ',"requires_support":' + ("true" if td.requires_support else "false")
+            out += ',"rot_y_steps":' + String(td.rot_y_steps)
+            out += ',"role":' + String(td.role) + "}"
         out += "]}"
         return out
 
     @staticmethod
     def from_json(json_text: String) raises -> Self:
+        def _read_v3(d: JsonDocument, n: Int, fb: Vec3 = Vec3()) -> Vec3:
+            if n < 0 or d.array_size(n) < 3:
+                return fb
+            return Vec3(
+                Float32(d.number(d.at(n, 0), Float64(fb.x))),
+                Float32(d.number(d.at(n, 1), Float64(fb.y))),
+                Float32(d.number(d.at(n, 2), Float64(fb.z))),
+            )
+
         var raw = List[UInt8](capacity=json_text.byte_length())
         for b in json_text.as_bytes():
             raw.append(b)
@@ -656,6 +840,8 @@ struct WorldRecipeGraph(Copyable, Movable):
         if not doc.valid:
             raise Error("Invalid WorldRecipeGraph JSON")
         var g = Self()
+        g.extra_content_salt = doc.u64(doc.object_get(doc.root, "extra_content_salt"), UInt64(0))
+
         var nodes_arr = doc.object_get(doc.root, "nodes")
         var n_nodes = doc.array_size(nodes_arr)
         for i in range(n_nodes):
@@ -682,6 +868,140 @@ struct WorldRecipeGraph(Copyable, Movable):
                 if pname.byte_length() > 0:
                     nd.params.append(RecipeParam.make(pname, pval, pmin, pmax, pstep))
             g.nodes.append(nd^)
+
+        # Restore SplineNetworkGraph
+        var sp_arr = doc.object_get(doc.root, "splines")
+        if sp_arr >= 0:
+            g.splines.splines.clear()
+            for i in range(doc.array_size(sp_arr)):
+                var so = doc.at(sp_arr, i)
+                var cps = List[Vec3]()
+                var cp_arr = doc.object_get(so, "control_points")
+                for k in range(doc.array_size(cp_arr)):
+                    cps.append(_read_v3(doc, doc.at(cp_arr, k)))
+                g.splines.splines.append(
+                    TerrainSpline(
+                        id=doc.integer(doc.object_get(so, "id"), i),
+                        kind=doc.integer(doc.object_get(so, "kind"), 0),
+                        control_points=cps^,
+                        half_width=Float32(doc.number(doc.object_get(so, "half_width"), 2.5)),
+                        shoulder_width=Float32(doc.number(doc.object_get(so, "shoulder_width"), 2.0)),
+                        carve_depth=Float32(doc.number(doc.object_get(so, "carve_depth"), 0.0)),
+                        bank_angle_rad=Float32(doc.number(doc.object_get(so, "bank_angle_rad"), 0.0)),
+                        bridge_clearance=Float32(doc.number(doc.object_get(so, "bridge_clearance"), 1.4)),
+                        subdivisions=doc.integer(doc.object_get(so, "subdivisions"), 10),
+                    )
+                )
+
+        # Restore SdfGraph
+        var sdf_obj = doc.object_get(doc.root, "sdf_graph")
+        if sdf_obj >= 0:
+            g.sdf_graph = SdfGraph()
+            g.sdf_graph.root = doc.integer(doc.object_get(sdf_obj, "root"), -1)
+            var sn_arr = doc.object_get(sdf_obj, "nodes")
+            for i in range(doc.array_size(sn_arr)):
+                var sno = doc.at(sn_arr, i)
+                var rq = Quat.identity()
+                var qn = doc.object_get(sno, "rot_inv")
+                if qn >= 0 and doc.array_size(qn) >= 4:
+                    rq = Quat(
+                        Float32(doc.number(doc.at(qn, 0), 0.0)),
+                        Float32(doc.number(doc.at(qn, 1), 0.0)),
+                        Float32(doc.number(doc.at(qn, 2), 0.0)),
+                        Float32(doc.number(doc.at(qn, 3), 1.0)),
+                    )
+                g.sdf_graph.nodes.append(
+                    SdfNode(
+                        kind=doc.integer(doc.object_get(sno, "kind"), 0),
+                        child_a=doc.integer(doc.object_get(sno, "child_a"), -1),
+                        child_b=doc.integer(doc.object_get(sno, "child_b"), -1),
+                        p0=_read_v3(doc, doc.object_get(sno, "p0")),
+                        p1=_read_v3(doc, doc.object_get(sno, "p1")),
+                        rot_inv=rq,
+                        s0=Float32(doc.number(doc.object_get(sno, "s0"), 0.0)),
+                        s1=Float32(doc.number(doc.object_get(sno, "s1"), 0.0)),
+                        s2=Float32(doc.number(doc.object_get(sno, "s2"), 0.0)),
+                        i0=doc.integer(doc.object_get(sno, "i0"), 0),
+                        i1=doc.integer(doc.object_get(sno, "i1"), 0),
+                        material_id=doc.integer(doc.object_get(sno, "material_id"), 0),
+                        color=_read_v3(doc, doc.object_get(sno, "color"), Vec3(0.7, 0.7, 0.7)),
+                    )
+                )
+
+        # Restore BiomeLayerRule list
+        var bl_arr = doc.object_get(doc.root, "biome_layers")
+        if bl_arr >= 0:
+            g.biome_layers.clear()
+            for i in range(doc.array_size(bl_arr)):
+                var bo = doc.at(bl_arr, i)
+                var lr = BiomeLayerRule.make(
+                    doc.text(doc.object_get(bo, "name"), "layer_" + String(i)),
+                    doc.integer(doc.object_get(bo, "species_id"), i),
+                    doc.integer(doc.object_get(bo, "target_count"), 32),
+                    Float32(doc.number(doc.object_get(bo, "exclusion_radius"), 1.0)),
+                )
+                lr.parent_layer_id = doc.integer(doc.object_get(bo, "parent_layer_id"), -1)
+                lr.children_per_parent_min = doc.integer(doc.object_get(bo, "children_per_parent_min"), 2)
+                lr.children_per_parent_max = doc.integer(doc.object_get(bo, "children_per_parent_max"), 5)
+                lr.cluster_radius_min = Float32(doc.number(doc.object_get(bo, "cluster_radius_min"), 0.5))
+                lr.cluster_radius_max = Float32(doc.number(doc.object_get(bo, "cluster_radius_max"), 3.0))
+                lr.require_parent_shade = doc.boolean(doc.object_get(bo, "require_parent_shade"), False)
+                lr.canopy_radius = Float32(doc.number(doc.object_get(bo, "canopy_radius"), 0.0))
+                lr.blocks_other_layers = doc.boolean(doc.object_get(bo, "blocks_other_layers"), False)
+                lr.min_altitude = Float32(doc.number(doc.object_get(bo, "min_altitude"), -1e6))
+                lr.max_altitude = Float32(doc.number(doc.object_get(bo, "max_altitude"), 1e6))
+                lr.min_slope_deg = Float32(doc.number(doc.object_get(bo, "min_slope_deg"), 0.0))
+                lr.max_slope_deg = Float32(doc.number(doc.object_get(bo, "max_slope_deg"), 45.0))
+                lr.use_aspect_mask = doc.boolean(doc.object_get(bo, "use_aspect_mask"), False)
+                lr.preferred_aspect_deg = Float32(doc.number(doc.object_get(bo, "preferred_aspect_deg"), 0.0))
+                lr.aspect_tolerance_deg = Float32(doc.number(doc.object_get(bo, "aspect_tolerance_deg"), 180.0))
+                lr.moisture_min = Float32(doc.number(doc.object_get(bo, "moisture_min"), 0.0))
+                lr.moisture_max = Float32(doc.number(doc.object_get(bo, "moisture_max"), 1.0))
+                lr.noise_scale = Float32(doc.number(doc.object_get(bo, "noise_scale"), 0.1))
+                lr.noise_octaves = doc.integer(doc.object_get(bo, "noise_octaves"), 3)
+                lr.noise_seed_offset = doc.integer(doc.object_get(bo, "noise_seed_offset"), 0)
+                lr.min_curvature = Float32(doc.number(doc.object_get(bo, "min_curvature"), -100.0))
+                lr.max_curvature = Float32(doc.number(doc.object_get(bo, "max_curvature"), 100.0))
+                lr.align_normal = doc.boolean(doc.object_get(bo, "align_normal"), False)
+                lr.normal_align_strength = Float32(doc.number(doc.object_get(bo, "normal_align_strength"), 0.0))
+                lr.yaw_jitter_deg = Float32(doc.number(doc.object_get(bo, "yaw_jitter_deg"), 360.0))
+                lr.tilt_max_deg = Float32(doc.number(doc.object_get(bo, "tilt_max_deg"), 4.0))
+                lr.scale_min = Float32(doc.number(doc.object_get(bo, "scale_min"), 0.85))
+                lr.scale_max = Float32(doc.number(doc.object_get(bo, "scale_max"), 1.15))
+                lr.vertical_scale_jitter = Float32(doc.number(doc.object_get(bo, "vertical_scale_jitter"), 0.0))
+                lr.tint_min = _read_v3(doc, doc.object_get(bo, "tint_min"), Vec3(0.9, 0.9, 0.9))
+                lr.tint_max = _read_v3(doc, doc.object_get(bo, "tint_max"), Vec3(1.1, 1.1, 1.1))
+                g.biome_layers.append(lr^)
+
+        # Restore WfcTileSet
+        var wt_arr = doc.object_get(doc.root, "wfc_tileset")
+        if wt_arr >= 0 and doc.array_size(wt_arr) > 0:
+            var ts = WfcTileSet()
+            for i in range(doc.array_size(wt_arr)):
+                var to = doc.at(wt_arr, i)
+                var sk = doc.object_get(to, "sockets")
+                var s0 = doc.integer(doc.at(sk, 0), 0) if doc.array_size(sk) >= 6 else 0
+                var s1 = doc.integer(doc.at(sk, 1), 0) if doc.array_size(sk) >= 6 else 0
+                var s2 = doc.integer(doc.at(sk, 2), 0) if doc.array_size(sk) >= 6 else 0
+                var s3 = doc.integer(doc.at(sk, 3), 0) if doc.array_size(sk) >= 6 else 0
+                var s4 = doc.integer(doc.at(sk, 4), 0) if doc.array_size(sk) >= 6 else 0
+                var s5 = doc.integer(doc.at(sk, 5), 0) if doc.array_size(sk) >= 6 else 0
+                ts.add_tile(
+                    WfcTileDef.make(
+                        doc.integer(doc.object_get(to, "tile_id"), i),
+                        doc.text(doc.object_get(to, "name"), "tile_" + String(i)),
+                        s0, s1, s2, s3, s4, s5,
+                        Float32(doc.number(doc.object_get(to, "weight"), 1.0)),
+                        doc.boolean(doc.object_get(to, "walkable"), False),
+                        doc.boolean(doc.object_get(to, "requires_support"), False),
+                        doc.integer(doc.object_get(to, "rot_y_steps"), 0),
+                        doc.integer(doc.object_get(to, "role"), 0),
+                    ),
+                    expand_rotations=False,
+                )
+            ts.rebuild_compatibility()
+            g.wfc_tileset = ts^
+
         g.cache.ensure_capacity(len(g.nodes))
         return g^
 
@@ -707,6 +1027,89 @@ struct WorldRecipeGraph(Copyable, Movable):
                 out.f32(p.min_val)
                 out.f32(p.max_val)
                 out.f32(p.step)
+
+        # Lossless binary tail: salt, splines, sdf_graph, biome_layers, wfc_tileset
+        out.u64(self.extra_content_salt)
+        out.integer(len(self.splines.splines))
+        for i in range(len(self.splines.splines)):
+            ref sp = self.splines.splines[i]
+            out.integer(sp.id)
+            out.integer(sp.kind)
+            out.f32(sp.half_width)
+            out.f32(sp.shoulder_width)
+            out.f32(sp.carve_depth)
+            out.f32(sp.bank_angle_rad)
+            out.f32(sp.bridge_clearance)
+            out.integer(sp.subdivisions)
+            out.integer(len(sp.control_points))
+            for k in range(len(sp.control_points)):
+                out.vec3(sp.control_points[k])
+
+        out.integer(self.sdf_graph.root)
+        out.integer(len(self.sdf_graph.nodes))
+        for i in range(len(self.sdf_graph.nodes)):
+            ref sn = self.sdf_graph.nodes[i]
+            out.integer(sn.kind)
+            out.integer(sn.child_a)
+            out.integer(sn.child_b)
+            out.vec3(sn.p0)
+            out.vec3(sn.p1)
+            out.f32(sn.rot_inv.x); out.f32(sn.rot_inv.y); out.f32(sn.rot_inv.z); out.f32(sn.rot_inv.w)
+            out.f32(sn.s0); out.f32(sn.s1); out.f32(sn.s2)
+            out.integer(sn.i0); out.integer(sn.i1); out.integer(sn.material_id)
+            out.vec3(sn.color)
+
+        out.integer(len(self.biome_layers))
+        for i in range(len(self.biome_layers)):
+            ref lr = self.biome_layers[i]
+            out.text(lr.name)
+            out.integer(lr.species_id)
+            out.integer(lr.target_count)
+            out.integer(lr.parent_layer_id)
+            out.integer(lr.children_per_parent_min)
+            out.integer(lr.children_per_parent_max)
+            out.f32(lr.cluster_radius_min)
+            out.f32(lr.cluster_radius_max)
+            out.boolean(lr.require_parent_shade)
+            out.f32(lr.exclusion_radius)
+            out.f32(lr.canopy_radius)
+            out.boolean(lr.blocks_other_layers)
+            out.f32(lr.min_altitude)
+            out.f32(lr.max_altitude)
+            out.f32(lr.min_slope_deg)
+            out.f32(lr.max_slope_deg)
+            out.boolean(lr.use_aspect_mask)
+            out.f32(lr.preferred_aspect_deg)
+            out.f32(lr.aspect_tolerance_deg)
+            out.f32(lr.moisture_min)
+            out.f32(lr.moisture_max)
+            out.f32(lr.noise_scale)
+            out.integer(lr.noise_octaves)
+            out.integer(lr.noise_seed_offset)
+            out.f32(lr.min_curvature)
+            out.f32(lr.max_curvature)
+            out.boolean(lr.align_normal)
+            out.f32(lr.normal_align_strength)
+            out.f32(lr.yaw_jitter_deg)
+            out.f32(lr.tilt_max_deg)
+            out.f32(lr.scale_min)
+            out.f32(lr.scale_max)
+            out.f32(lr.vertical_scale_jitter)
+            out.vec3(lr.tint_min)
+            out.vec3(lr.tint_max)
+
+        out.integer(len(self.wfc_tileset.tiles))
+        for i in range(len(self.wfc_tileset.tiles)):
+            ref td = self.wfc_tileset.tiles[i]
+            out.integer(td.tile_id)
+            out.text(td.name)
+            for f in range(6):
+                out.integer(td.sockets[f])
+            out.f32(td.weight)
+            out.boolean(td.walkable)
+            out.boolean(td.requires_support)
+            out.integer(td.rot_y_steps)
+            out.integer(td.role)
         out.end()
 
     @staticmethod
@@ -735,6 +1138,136 @@ struct WorldRecipeGraph(Copyable, Movable):
                 var pstep = reader.f32()
                 nd.params.append(RecipeParam.make(pname, pv, pmin, pmax, pstep))
             g.nodes.append(nd^)
+
+        if reader.remaining() >= 16:
+            g.extra_content_salt = reader.u64()
+            var n_sp = reader.integer()
+            g.splines.splines.clear()
+            for _ in range(max(0, n_sp)):
+                var sid = reader.integer()
+                var sk = reader.integer()
+                var hw = reader.f32()
+                var sw = reader.f32()
+                var cd = reader.f32()
+                var ba = reader.f32()
+                var bc = reader.f32()
+                var sub = reader.integer()
+                var ncp = reader.integer()
+                var cps = List[Vec3](capacity=max(0, ncp))
+                for _ in range(max(0, ncp)):
+                    cps.append(reader.vec3())
+                g.splines.splines.append(TerrainSpline(sid, sk, cps^, hw, sw, cd, ba, bc, sub))
+
+            g.sdf_graph = SdfGraph()
+            g.sdf_graph.root = reader.integer()
+            var n_sn = reader.integer()
+            for _ in range(max(0, n_sn)):
+                var kind = reader.integer()
+                var ca = reader.integer()
+                var cb = reader.integer()
+                var p0 = reader.vec3()
+                var p1 = reader.vec3()
+                var qx = reader.f32(); var qy = reader.f32(); var qz = reader.f32(); var qw = reader.f32()
+                var s0 = reader.f32(); var s1 = reader.f32(); var s2 = reader.f32()
+                var i0 = reader.integer(); var i1 = reader.integer(); var mid = reader.integer()
+                var col = reader.vec3()
+                g.sdf_graph.nodes.append(
+                    SdfNode(kind, ca, cb, p0, p1, Quat(qx, qy, qz, qw), s0, s1, s2, i0, i1, mid, col)
+                )
+
+            var n_bl = reader.integer()
+            g.biome_layers.clear()
+            for _ in range(max(0, n_bl)):
+                var lname = reader.text()
+                var spid = reader.integer()
+                var tcnt = reader.integer()
+                var plid = reader.integer()
+                var cmin = reader.integer()
+                var cmax = reader.integer()
+                var crmin = reader.f32()
+                var crmax = reader.f32()
+                var rps = reader.boolean()
+                var erad = reader.f32()
+                var crad = reader.f32()
+                var bol = reader.boolean()
+                var min_a = reader.f32()
+                var max_a = reader.f32()
+                var min_s = reader.f32()
+                var max_s = reader.f32()
+                var uam = reader.boolean()
+                var pad = reader.f32()
+                var atd = reader.f32()
+                var mmin = reader.f32()
+                var mmax = reader.f32()
+                var nscl = reader.f32()
+                var noct = reader.integer()
+                var nso = reader.integer()
+                var minc = reader.f32()
+                var maxc = reader.f32()
+                var aln = reader.boolean()
+                var nas = reader.f32()
+                var yj = reader.f32()
+                var tm = reader.f32()
+                var smin = reader.f32()
+                var smax = reader.f32()
+                var vsj = reader.f32()
+                var tmin = reader.vec3()
+                var tmax = reader.vec3()
+                var lr = BiomeLayerRule.make(lname, spid, tcnt, erad)
+                lr.parent_layer_id = plid
+                lr.children_per_parent_min = cmin
+                lr.children_per_parent_max = cmax
+                lr.cluster_radius_min = crmin
+                lr.cluster_radius_max = crmax
+                lr.require_parent_shade = rps
+                lr.canopy_radius = crad
+                lr.blocks_other_layers = bol
+                lr.min_altitude = min_a
+                lr.max_altitude = max_a
+                lr.min_slope_deg = min_s
+                lr.max_slope_deg = max_s
+                lr.use_aspect_mask = uam
+                lr.preferred_aspect_deg = pad
+                lr.aspect_tolerance_deg = atd
+                lr.moisture_min = mmin
+                lr.moisture_max = mmax
+                lr.noise_scale = nscl
+                lr.noise_octaves = noct
+                lr.noise_seed_offset = nso
+                lr.min_curvature = minc
+                lr.max_curvature = maxc
+                lr.align_normal = aln
+                lr.normal_align_strength = nas
+                lr.yaw_jitter_deg = yj
+                lr.tilt_max_deg = tm
+                lr.scale_min = smin
+                lr.scale_max = smax
+                lr.vertical_scale_jitter = vsj
+                lr.tint_min = tmin
+                lr.tint_max = tmax
+                g.biome_layers.append(lr^)
+
+            var n_wt = reader.integer()
+            if n_wt > 0:
+                var ts = WfcTileSet()
+                for _ in range(n_wt):
+                    var tid = reader.integer()
+                    var tname = reader.text()
+                    var s0 = reader.integer()
+                    var s1 = reader.integer()
+                    var s2 = reader.integer()
+                    var s3 = reader.integer()
+                    var s4 = reader.integer()
+                    var s5 = reader.integer()
+                    var wt = reader.f32()
+                    var wk = reader.boolean()
+                    var rs = reader.boolean()
+                    var ry = reader.integer()
+                    var rl = reader.integer()
+                    ts.add_tile(WfcTileDef.make(tid, tname, s0, s1, s2, s3, s4, s5, wt, wk, rs, ry, rl), expand_rotations=False)
+                ts.rebuild_compatibility()
+                g.wfc_tileset = ts^
+
         reader.leave()
         g.cache.ensure_capacity(len(g.nodes))
         return g^

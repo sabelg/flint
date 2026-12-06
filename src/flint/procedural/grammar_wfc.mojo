@@ -27,6 +27,7 @@ from flint.procedural.arch_kit import (
 )
 from flint.procedural.biome_scatter import BiomeExclusionZone
 from flint.procedural.layout_solver import LayoutEntityProxy
+from flint.procedural.terrain_graph import TerrainField
 from flint.procedural.weathering import WeatheringConfig, analyze_mesh_weathering
 
 # 6-face indices: +X, -X, +Y, -Y, +Z, -Z
@@ -638,6 +639,78 @@ struct WfcGrid3D(Copyable, Movable):
                     )
         return out^
 
+    def to_placements_on_terrain(
+        self,
+        res: WfcSolveResult,
+        terrain: TerrainField,
+        origin: Vec3 = Vec3(),
+        cell_size: Float32 = 6.0,
+        story_height: Float32 = 4.0,
+        max_slope: Float32 = 0.72,
+    ) -> List[WfcPlacement]:
+        """Samples `terrain` elevation & slope per `(x, z)` column, snapping foundations onto
+        eroded terrain and skipping river/road-excluded or cliff-slope cells."""
+        var out = List[WfcPlacement]()
+        if not res.solved:
+            return out^
+        var cs = max(Float32(0.5), cell_size)
+        var sh = max(Float32(0.5), story_height)
+        var col_ok = List[Bool](length=self.nx * self.nz, fill=True)
+        var col_base_y = List[Float32](length=self.nx * self.nz, fill=origin.y)
+        for z in range(self.nz):
+            for x in range(self.nx):
+                var wx = origin.x + (Float32(x) + Float32(0.5)) * cs
+                var wz = origin.z + (Float32(z) + Float32(0.5)) * cs
+                var ci = z * self.nx + x
+                var excl = terrain.sample_exclusion(wx, wz)
+                var slope = terrain.sample_slope(wx, wz)
+                if excl > Float32(0.35) or slope > max_slope:
+                    col_ok[ci] = False
+                col_base_y[ci] = terrain.sample_height(wx, wz)
+
+        for y in range(self.ny):
+            for z in range(self.nz):
+                for x in range(self.nx):
+                    var ci = z * self.nx + x
+                    if not col_ok[ci]:
+                        continue
+                    var tid = res.at(x, y, z)
+                    if tid < 0 or tid >= len(self.tileset.tiles):
+                        continue
+                    ref td = self.tileset.tiles[tid]
+                    if td.role == WFC_ROLE_EMPTY:
+                        continue
+                    var pos = Vec3(
+                        origin.x + (Float32(x) + Float32(0.5)) * cs,
+                        col_base_y[ci] + Float32(y) * sh,
+                        origin.z + (Float32(z) + Float32(0.5)) * cs,
+                    )
+                    var yaw = Float32(td.rot_y_steps) * Float32(1.5707963)
+                    out.append(
+                        WfcPlacement(x, y, z, tid, td.role, td.name, pos, yaw, cs, td.walkable)
+                    )
+        return out^
+
+    def to_exclusion_zones_on_terrain(
+        self,
+        res: WfcSolveResult,
+        terrain: TerrainField,
+        origin: Vec3 = Vec3(),
+        cell_size: Float32 = 6.0,
+        story_height: Float32 = 4.0,
+        max_slope: Float32 = 0.72,
+    ) -> List[BiomeExclusionZone]:
+        """Emits terrain-grounded `BiomeExclusionZone.aabb` volumes for every placed WFC cell."""
+        var placements = self.to_placements_on_terrain(res, terrain, origin, cell_size, story_height, max_slope)
+        var zones = List[BiomeExclusionZone](capacity=len(placements))
+        for i in range(len(placements)):
+            ref p = placements[i]
+            var half = p.cell_size * Float32(0.5)
+            var lo = Vec3(p.position.x - half, p.position.y - Float32(2.0), p.position.z - half)
+            var hi = Vec3(p.position.x + half, p.position.y + story_height + Float32(2.0), p.position.z + half)
+            zones.append(BiomeExclusionZone.aabb(lo, hi))
+        return zones^
+
     def to_layout_proxies(
         self,
         res: WfcSolveResult,
@@ -948,6 +1021,70 @@ def build_wfc_settlement_mesh(
             st.stories = 1
             st.story_height = story_height
             st.plinth_depth = 0.0
+            st.roof_pitch_height = 0.0
+            st.use_mullion_facade = True
+            var b = synthesize_split_grammar_building(
+                ScopeBox(p.position, Vec3(p.cell_size * Float32(0.76), story_height, p.cell_size * Float32(0.76)), p.yaw_rad),
+                st,
+                i + 1,
+            )
+            parts.append(b.mesh.copy())
+        elif p.role == WFC_ROLE_ROOF:
+            var roof = _make_pitched_roof_mesh(p.cell_size * Float32(0.9), Float32(1.8), p.cell_size * Float32(0.9))
+            _transform_mesh(roof, p.position, p.yaw_rad)
+            parts.append(roof^)
+    if len(parts) == 0:
+        return NativeMesh()
+    return merge(parts)
+
+
+def build_wfc_settlement_mesh_on_terrain(
+    grid: WfcGrid3D,
+    res: WfcSolveResult,
+    terrain: TerrainField,
+    origin: Vec3 = Vec3(),
+    cell_size: Float32 = 6.0,
+    story_height: Float32 = 4.0,
+    max_slope: Float32 = 0.72,
+) -> NativeMesh:
+    """Converts a solved `WfcGrid3D` into a terrain-conforming `NativeMesh` with adaptive
+    sloped foundation plinth depths derived from local terrain elevation deltas."""
+    var placements = grid.to_placements_on_terrain(res, terrain, origin, cell_size, story_height, max_slope)
+    var parts = List[NativeMesh]()
+    for i in range(len(placements)):
+        ref p = placements[i]
+        var half = p.cell_size * Float32(0.42)
+        var h00 = terrain.sample_height(p.position.x - half, p.position.z - half)
+        var h10 = terrain.sample_height(p.position.x + half, p.position.z - half)
+        var h01 = terrain.sample_height(p.position.x - half, p.position.z + half)
+        var h11 = terrain.sample_height(p.position.x + half, p.position.z + half)
+        var min_corner = min(min(h00, h10), min(h01, h11))
+        var plinth_d = max(Float32(0.8), (p.position.y - min_corner) + Float32(0.55))
+
+        if p.role == WFC_ROLE_STREET or p.role == WFC_ROLE_PLAZA:
+            var slab_h = max(Float32(0.28), plinth_d * Float32(0.65))
+            var slab = box(p.cell_size, slab_h, p.cell_size)
+            _transform_mesh(slab, Vec3(p.position.x, p.position.y - slab_h * Float32(0.45), p.position.z), p.yaw_rad)
+            parts.append(slab^)
+        elif p.role == WFC_ROLE_HOUSE or p.role == WFC_ROLE_ARCADE:
+            var st = BuildingStyle()
+            st.stories = 1
+            st.story_height = story_height
+            st.plinth_depth = plinth_d if p.grid_y == 0 else Float32(0.0)
+            st.roof_pitch_height = 0.0
+            st.use_arcade_ground = (p.role == WFC_ROLE_ARCADE)
+            st.use_mullion_facade = True
+            var b = synthesize_split_grammar_building(
+                ScopeBox(p.position, Vec3(p.cell_size * Float32(0.84), story_height, p.cell_size * Float32(0.84)), p.yaw_rad),
+                st,
+                i + 1,
+            )
+            parts.append(b.mesh.copy())
+        elif p.role == WFC_ROLE_TOWER:
+            var st = BuildingStyle()
+            st.stories = 1
+            st.story_height = story_height
+            st.plinth_depth = plinth_d if p.grid_y == 0 else Float32(0.0)
             st.roof_pitch_height = 0.0
             st.use_mullion_facade = True
             var b = synthesize_split_grammar_building(

@@ -32,6 +32,8 @@ from flint.camera.plugin import CameraPlugin, register_camera_codecs
 from flint.core.jobs import JobPool
 from flint.core.math import Vec3
 from flint.ecs.world import ParallelCommands, World, comp_hash64
+from flint.gameplay.inventory_save import register_gameplay_codecs
+from flint.gameplay.plugin import GameplayPlugin
 from flint.input.plugin import InputPlugin
 from flint.nav.plugin import NavPlugin, register_nav_codecs
 from flint.physics.plugin import PhysicsPlugin, register_physics_codecs
@@ -40,6 +42,7 @@ from flint.render.plugin import RenderPlugin, register_render_codecs
 from flint.render.render_world import RENDER_TIER_2_AAA_VISBUFFER_RT, ScalableRenderer
 from flint.render.swapchain_surface import PRESENT_FIFO, PRESENT_MAILBOX
 from flint.scene import ComponentRegistry, TransformPlugin
+from flint.traversal.plugin import TraversalPlugin, register_traversal_codecs
 
 comptime GAME_MESH_CUBE: Int = 0
 """Built-in unit cube (1 m, centred) registered when a game registers no meshes of its own."""
@@ -93,6 +96,8 @@ def add_game_plugins(mut app: EngineApp, cfg: GameRuntimeConfig):
     app.add_plugin(AiPlugin())
     app.add_plugin(AudioPlugin(headless=cfg.headless))
     app.add_plugin(AnimPlugin())
+    app.add_plugin(TraversalPlugin())
+    app.add_plugin(GameplayPlugin())
     app.add_plugin(CameraPlugin())
     app.add_plugin(RenderPlugin(tier=cfg.render_tier, width=cfg.width, height=cfg.height))
     app.add_plugin(GamePresentPlugin(vsync=cfg.vsync))
@@ -106,6 +111,8 @@ def register_game_codecs(mut reg: ComponentRegistry):
     register_ai_codecs(reg)
     register_audio_codecs(reg)
     register_anim_codecs(reg)
+    register_gameplay_codecs(reg)
+    register_traversal_codecs(reg)
     register_camera_codecs(reg)
 
 

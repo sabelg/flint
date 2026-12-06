@@ -22,6 +22,7 @@ from flint.core.transform import trs
 from flint.physics.shapes_v5 import HeightfieldCollider
 from flint.procedural.noise import simplex2d
 from flint.procedural.shapes import HeightFn
+from flint.procedural.terrain_graph import TerrainField
 from flint.render.aaa_visbuffer import AAA_PUSH_WORDS
 from flint.render.material_graph import (
     AAA_MAX_DECALS,
@@ -692,14 +693,34 @@ struct FoliageFieldSystem(Copyable, Movable):
         min_normal_y: Float32 = 0.65,
         min_altitude: Float32 = -1e9,
         max_altitude: Float32 = 1e9,
+        exclusion_mask: List[Float32] = List[Float32](),
+        exclusion_threshold: Float32 = 0.15,
     ) -> FoliageFieldDispatch:
-        """Populates & culls up to 500K grass blades conforming to `HeightfieldCollider` elevation & slope."""
+        """Populates & culls up to 500K grass blades conforming to `HeightfieldCollider` elevation,
+        slope, and optional `TerrainField.exclusion_mask` (keeping grass off carved roads & rivers)."""
         var disp = self.generate_and_cull(cam_pos, cam_fwd, frustum_cos_limit, Float32(0.0), density_threshold)
         if hf.nx < 2 or hf.nz < 2:
             return disp^
+        var has_excl = len(exclusion_mask) >= hf.nx * hf.nz
+        var inv_cs = Float32(1.0) / max(Float32(1.0e-4), hf.cell_size)
+
         var kept0 = List[FoliageInstanceGpu](capacity=len(disp.lod0_instances))
         for i in range(len(disp.lod0_instances)):
             var inst = disp.lod0_instances[i]
+            if has_excl:
+                var gx = (inst.pos.x - hf.origin.x) * inv_cs
+                var gz = (inst.pos.z - hf.origin.z) * inv_cs
+                if gx >= Float32(0.0) and gz >= Float32(0.0) and gx <= Float32(hf.nx - 1) and gz <= Float32(hf.nz - 1):
+                    var x0 = max(0, min(hf.nx - 1, Int(floor(gx))))
+                    var z0 = max(0, min(hf.nz - 1, Int(floor(gz))))
+                    var x1 = min(hf.nx - 1, x0 + 1)
+                    var z1 = min(hf.nz - 1, z0 + 1)
+                    var u = gx - Float32(x0)
+                    var v = gz - Float32(z0)
+                    var ex0 = exclusion_mask[z0 * hf.nx + x0] + (exclusion_mask[z0 * hf.nx + x1] - exclusion_mask[z0 * hf.nx + x0]) * u
+                    var ex1 = exclusion_mask[z1 * hf.nx + x0] + (exclusion_mask[z1 * hf.nx + x1] - exclusion_mask[z1 * hf.nx + x0]) * u
+                    if ex0 + (ex1 - ex0) * v >= exclusion_threshold:
+                        continue
             var hn = hf.sample_height_and_normal(inst.pos.x, inst.pos.z)
             if hn[1].y < min_normal_y or hn[0] < min_altitude or hn[0] > max_altitude:
                 continue
@@ -708,10 +729,71 @@ struct FoliageFieldSystem(Copyable, Movable):
         var kept1 = List[FoliageInstanceGpu](capacity=len(disp.lod1_instances))
         for i in range(len(disp.lod1_instances)):
             var inst = disp.lod1_instances[i]
+            if has_excl:
+                var gx = (inst.pos.x - hf.origin.x) * inv_cs
+                var gz = (inst.pos.z - hf.origin.z) * inv_cs
+                if gx >= Float32(0.0) and gz >= Float32(0.0) and gx <= Float32(hf.nx - 1) and gz <= Float32(hf.nz - 1):
+                    var x0 = max(0, min(hf.nx - 1, Int(floor(gx))))
+                    var z0 = max(0, min(hf.nz - 1, Int(floor(gz))))
+                    var x1 = min(hf.nx - 1, x0 + 1)
+                    var z1 = min(hf.nz - 1, z0 + 1)
+                    var u = gx - Float32(x0)
+                    var v = gz - Float32(z0)
+                    var ex0 = exclusion_mask[z0 * hf.nx + x0] + (exclusion_mask[z0 * hf.nx + x1] - exclusion_mask[z0 * hf.nx + x0]) * u
+                    var ex1 = exclusion_mask[z1 * hf.nx + x0] + (exclusion_mask[z1 * hf.nx + x1] - exclusion_mask[z1 * hf.nx + x0]) * u
+                    if ex0 + (ex1 - ex0) * v >= exclusion_threshold:
+                        continue
             var hn = hf.sample_height_and_normal(inst.pos.x, inst.pos.z)
             if hn[1].y < min_normal_y or hn[0] < min_altitude or hn[0] > max_altitude:
                 continue
             inst.pos.y = hn[0]
+            kept1.append(inst)
+        disp.lod0_instances = kept0^
+        disp.lod1_instances = kept1^
+        disp.lod0_cmd.instance_count = UInt32(len(disp.lod0_instances))
+        disp.lod1_cmd.instance_count = UInt32(len(disp.lod1_instances))
+        disp.lod1_cmd.first_instance = UInt32(len(disp.lod0_instances))
+        disp.total_visible_blades = len(disp.lod0_instances) + len(disp.lod1_instances)
+        return disp^
+
+    def generate_and_cull_on_terrain_field(
+        self,
+        tf: TerrainField,
+        cam_pos: Vec3,
+        cam_fwd: Vec3 = Vec3(0.0, 0.0, 1.0),
+        frustum_cos_limit: Float32 = -1.0,
+        density_threshold: Float32 = 0.0,
+        min_normal_y: Float32 = 0.65,
+        min_altitude: Float32 = -1e9,
+        max_altitude: Float32 = 1e9,
+        exclusion_threshold: Float32 = 0.15,
+    ) -> FoliageFieldDispatch:
+        """Populates & culls grass directly on an eroded `TerrainField`, rejecting blades on
+        carved roads/rivers via `tf.exclusion_mask` and steep cliffs via `tf.sample_normal`."""
+        var disp = self.generate_and_cull(cam_pos, cam_fwd, frustum_cos_limit, Float32(0.0), density_threshold)
+        if tf.nx < 2 or tf.nz < 2:
+            return disp^
+        var kept0 = List[FoliageInstanceGpu](capacity=len(disp.lod0_instances))
+        for i in range(len(disp.lod0_instances)):
+            var inst = disp.lod0_instances[i]
+            if tf.sample_exclusion(inst.pos.x, inst.pos.z) >= exclusion_threshold:
+                continue
+            var nrm = tf.sample_normal(inst.pos.x, inst.pos.z)
+            var hy = tf.sample_height(inst.pos.x, inst.pos.z)
+            if nrm.y < min_normal_y or hy < min_altitude or hy > max_altitude:
+                continue
+            inst.pos.y = hy
+            kept0.append(inst)
+        var kept1 = List[FoliageInstanceGpu](capacity=len(disp.lod1_instances))
+        for i in range(len(disp.lod1_instances)):
+            var inst = disp.lod1_instances[i]
+            if tf.sample_exclusion(inst.pos.x, inst.pos.z) >= exclusion_threshold:
+                continue
+            var nrm = tf.sample_normal(inst.pos.x, inst.pos.z)
+            var hy = tf.sample_height(inst.pos.x, inst.pos.z)
+            if nrm.y < min_normal_y or hy < min_altitude or hy > max_altitude:
+                continue
+            inst.pos.y = hy
             kept1.append(inst)
         disp.lod0_instances = kept0^
         disp.lod1_instances = kept1^

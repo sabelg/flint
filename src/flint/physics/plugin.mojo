@@ -43,9 +43,17 @@ from flint.ecs.world import (
     World,
     comp_hash64,
 )
+from flint.audio.foley import ModalFoleyBank
 from flint.physics.aero6dof import Aero6DofConfig, Aero6DofControls, Aero6DofState
 from flint.physics.character import CharacterController, CharacterControllerConfig
-from flint.physics.events import PhysicsEvent
+from flint.physics.destruction import (
+    BlastImpulseRequest,
+    DestructibleComponent,
+    DestructionQueueResource,
+    NavDirtyBoundsEvent,
+    SpawnedShardRenderRecord,
+)
+from flint.physics.events import EVENT_HIT, PhysicsEvent
 from flint.physics.filter import CAT_ALL, CAT_DEBRIS, CAT_PROP_PIECE, CAT_SENSOR, CollisionFilter
 from flint.physics.joints import JOINT_WELD, JOINT_WORLD, JointDef
 from flint.physics.narrowphase import ConvexHull
@@ -1191,6 +1199,7 @@ struct CharacterControllerComponent(SerializableComponent):
     var desired_vel: Vec3
     var jump_speed: Float32
     var active: Bool
+    var parkour_override: Bool
     # Transient outputs for the current physics tick, in actor and world space respectively.
     var root_motion_local: Vec3
     var root_motion_yaw: Float32
@@ -1209,6 +1218,7 @@ struct CharacterControllerComponent(SerializableComponent):
         self.desired_vel = desired_vel
         self.jump_speed = jump_speed
         self.active = active
+        self.parkour_override = False
         self.root_motion_local = Vec3()
         self.root_motion_yaw = Float32(0.0)
         self.actual_displacement = Vec3()
@@ -1761,7 +1771,7 @@ struct RopeChainComponent(SerializableComponent):
 # ---------------------------------------------------------------------------
 
 def register_physics_components(mut world: World):
-    """Idempotently registers all 8 physics components + binary hooks for non-trivial/handle-bearing structs."""
+    """Idempotently registers all 9 physics components + binary hooks for non-trivial/handle-bearing structs."""
     _register_phys_bin_hooks[RigidBodyComponent](world)
     _register_non_trivial_phys[ColliderComponent](world)
     _register_phys_bin_hooks[JointComponent](world)
@@ -1770,10 +1780,11 @@ def register_physics_components(mut world: World):
     _register_phys_bin_hooks[Aero6DofComponent](world)
     _register_non_trivial_phys[ClothMeshComponent](world)
     _register_non_trivial_phys[RopeChainComponent](world)
+    _register_non_trivial_phys[DestructibleComponent](world)
 
 
 def register_physics_codecs(mut reg: ComponentRegistry):
-    """Registers all 8 physics `SerializableComponent` codecs on `ComponentRegistry`."""
+    """Registers all 9 physics `SerializableComponent` codecs on `ComponentRegistry`."""
     reg.register[RigidBodyComponent]()
     reg.register[ColliderComponent]()
     reg.register[JointComponent]()
@@ -1782,6 +1793,7 @@ def register_physics_codecs(mut reg: ComponentRegistry):
     reg.register[Aero6DofComponent]()
     reg.register[ClothMeshComponent]()
     reg.register[RopeChainComponent]()
+    reg.register[DestructibleComponent]()
 
 
 # ---------------------------------------------------------------------------
@@ -2710,7 +2722,7 @@ def _sys_physics_fixed_step(
         if not kc_opt:
             continue
         ref kc = kc_opt.value()[unsafe_offset=0]
-        if not kc.active:
+        if not kc.active or kc.parkour_override:
             continue
         var rot = _entity_world_pose(world, e)[1]
         var before = kc.controller.pos
@@ -2888,8 +2900,183 @@ def _has_physics_system(app: EngineApp, stage: Int, name: StaticString) -> Bool:
     return False
 
 
+def _sys_physics_destruction(
+    world_ptr: Pointer[World, MutAnyOrigin],
+    res_ptr: Pointer[Resources, MutAnyOrigin],
+    _pool_ptr: Pointer[JobPool, MutAnyOrigin],
+    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
+    _ctx: Int,
+):
+    """Processes queued blasts and high-impulse contacts on `DestructibleComponent` entities:
+    removes intact parent colliders, spawns dynamic ECS convex-hull shard entities, queues
+    visible shard render meshes, emits spatial foley triggers, and emits `NavDirtyBoundsEvent`."""
+    ref world = world_ptr[unsafe_offset=0]
+    ref resources = res_ptr[unsafe_offset=0]
+    var phys_opt = resources.get_ptr_mut[PhysicsWorld]()
+    var dq_opt = resources.get_ptr_mut[DestructionQueueResource]()
+    if not phys_opt or not dq_opt:
+        return
+    ref physics = phys_opt.value()[unsafe_offset=0]
+    ref dq = dq_opt.value()[unsafe_offset=0]
+    var sync_opt = resources.get_ptr_mut[PhysicsSyncStateResource]()
+
+    var dest_mask = world.bit_for[DestructibleComponent]()
+    var dest_entities = world.query_entities(dest_mask)
+    if len(dest_entities) == 0:
+        dq.pending_blasts.clear()
+        return
+
+    # Convert high-impulse physics hit events on destructible entities into local blast requests
+    if sync_opt:
+        ref sync = sync_opt.value()[unsafe_offset=0]
+        for ei in range(len(physics.events)):
+            ref ev = physics.events[ei]
+            if ev.kind != EVENT_HIT or ev.impulse <= Float32(0.0):
+                continue
+            for side in range(2):
+                var bid = ev.a if side == 0 else ev.b
+                var hit_e = sync.lookup_entity(bid)
+                if not world.is_alive(hit_e):
+                    continue
+                var dc_opt = world.get_ptr[DestructibleComponent](hit_e)
+                if dc_opt and ev.impulse >= dc_opt.value()[unsafe_offset=0].impact_threshold:
+                    var rad = max(Float32(1.2), dc_opt.value()[unsafe_offset=0].half_extents.length() * Float32(1.25))
+                    dq.pending_blasts.append(BlastImpulseRequest(ev.point, rad, ev.impulse * Float32(4.0)))
+
+    if len(dq.pending_blasts) == 0:
+        return
+
+    var blasts = dq.pending_blasts.copy()
+    dq.pending_blasts.clear()
+    var dummy_foley = ModalFoleyBank()
+    var need_broadphase = False
+
+    for di in range(len(dest_entities)):
+        var e = dest_entities[di]
+        if not world.is_alive(e):
+            continue
+        var pose = _entity_world_pose(world, e)
+        var w_pos = pose[0]
+        var dc_opt = world.get_ptr_mut[DestructibleComponent](e)
+        if not dc_opt:
+            continue
+        ref dc = dc_opt.value()[unsafe_offset=0]
+        dc.ensure_cluster(w_pos)
+
+        # Snapshot pre-blast detached state
+        var n_shards = len(dc.cluster.shards)
+        var was_detached = List[Bool](length=n_shards, fill=False)
+        for si in range(n_shards):
+            was_detached[si] = dc.cluster.shards[si].detached
+
+        var any_new = False
+        var parent_rb_removed = False
+        for bi in range(len(blasts)):
+            ref bl = blasts[bi]
+            # Coarse AABB-sphere overlap check
+            var lo = w_pos - dc.half_extents
+            var hi = w_pos + dc.half_extents
+            var cx = max(lo.x, min(hi.x, bl.origin.x))
+            var cy = max(lo.y, min(hi.y, bl.origin.y))
+            var cz = max(lo.z, min(hi.z, bl.origin.z))
+            var d2 = (Vec3(cx, cy, cz) - bl.origin).length_squared()
+            if d2 > bl.radius * bl.radius:
+                continue
+
+            # Remove intact parent collider BEFORE spawning shards so shards are never trapped inside it!
+            if dc.intact and not parent_rb_removed:
+                var rb_opt = world.get_ptr_mut[RigidBodyComponent](e)
+                if rb_opt:
+                    var p_bid = rb_opt.value()[unsafe_offset=0].body_id
+                    var p_slot = physics.find_slot_by_id_any(p_bid) if p_bid >= 0 else -1
+                    if p_slot >= 0:
+                        physics.remove_body(p_slot)
+                        need_broadphase = True
+                    rb_opt.value()[unsafe_offset=0].body_id = -1
+                    rb_opt.value()[unsafe_offset=0].active = False
+                    if sync_opt and p_bid >= 0:
+                        _ = sync_opt.value()[unsafe_offset=0].body_to_entity.pop(p_bid, 0)
+                    _ = world.remove[RigidBodyComponent](e)
+                if world.has[ColliderComponent](e):
+                    _ = world.remove[ColliderComponent](e)
+                parent_rb_removed = True
+
+            var triggers = dc.cluster.apply_blast_impulse(
+                bl.origin, bl.radius, bl.impulse, physics, dummy_foley
+            )
+            for ti in range(len(triggers)):
+                dq.pending_foley_triggers.append(triggers[ti])
+                any_new = True
+
+        if not any_new:
+            continue
+
+        # Re-acquire mutable ref in case world archetype changed after removing parent collider
+        var dc_opt2 = world.get_ptr_mut[DestructibleComponent](e)
+        if not dc_opt2:
+            continue
+        ref dc2 = dc_opt2.value()[unsafe_offset=0]
+        dc2.intact = False
+        dc2.fractured = True
+
+        var dirty_lo = w_pos - dc2.half_extents
+        var dirty_hi = w_pos + dc2.half_extents
+        var newly_detached = 0
+        for si in range(len(dc2.cluster.shards)):
+            if was_detached[si] or not dc2.cluster.shards[si].detached:
+                continue
+            newly_detached += 1
+            var com = dc2.cluster.shards[si].center_of_mass
+            var mass = max(Float32(0.05), dc2.cluster.shards[si].mass)
+            var b_slot = dc2.cluster.shards[si].body_id
+            var b_id = -1
+            var b_vel = Vec3()
+            if b_slot >= 0 and b_slot < len(physics.bodies):
+                b_id = physics.bodies[b_slot].id
+                b_vel = physics.bodies[b_slot].linear_vel
+                need_broadphase = True
+
+            var shard_mesh = dc2.cluster.shards[si].mesh.copy()
+            var shard_mat = dc2.shard_material_id
+
+            # Spawn dynamic ECS entity for this shard linked to the PhysicsWorld hull body
+            var shard_e = world.spawn()
+            _ = world.insert[LocalTransform](shard_e, LocalTransform(com))
+            _ = world.insert[GlobalTransform](shard_e, GlobalTransform.from_local(LocalTransform(com)))
+            var shard_rb = RigidBodyComponent(mass=mass)
+            shard_rb.body_id = b_id
+            shard_rb.linear_vel = b_vel
+            _ = world.insert[RigidBodyComponent](shard_e, shard_rb)
+            if sync_opt and b_id >= 0:
+                sync_opt.value()[unsafe_offset=0].record_body(shard_e, b_id, com, Quat())
+            dq.pending_render_shards.append(
+                SpawnedShardRenderRecord(e.to_bits(), shard_e.to_bits(), shard_mat, shard_mesh^)
+            )
+            dq.total_shards_spawned += 1
+
+            # Expand NavMesh dirty bounds to cover shard spread
+            var pad = Vec3(0.5, 0.5, 0.5)
+            var slo = com - pad
+            var shi = com + pad
+            if slo.x < dirty_lo.x: dirty_lo.x = slo.x
+            if slo.y < dirty_lo.y: dirty_lo.y = slo.y
+            if slo.z < dirty_lo.z: dirty_lo.z = slo.z
+            if shi.x > dirty_hi.x: dirty_hi.x = shi.x
+            if shi.y > dirty_hi.y: dirty_hi.y = shi.y
+            if shi.z > dirty_hi.z: dirty_hi.z = shi.z
+
+        if newly_detached > 0:
+            dq.total_collapses += 1
+            dq.nav_dirty_bounds.append(
+                NavDirtyBoundsEvent(dirty_lo, dirty_hi, e.to_bits(), newly_detached)
+            )
+
+    if need_broadphase:
+        physics.rebuild_broadphase()
+
+
 struct PhysicsPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
-    """Registers `PhysicsWorld`, 7 ECS physics components, and fixed-step systems in `EngineApp`."""
+    """Registers `PhysicsWorld`, 9 ECS physics components, destruction pipeline, and fixed-step systems."""
     var gravity: Float32
 
     def __init__(out self, gravity: Float32 = 9.81):
@@ -2905,6 +3092,8 @@ struct PhysicsPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
             app.insert_resource[TriggerEventsResource](TriggerEventsResource())
         if not app.resources.has[PhysicsSyncStateResource]():
             app.insert_resource[PhysicsSyncStateResource](PhysicsSyncStateResource())
+        if not app.resources.has[DestructionQueueResource]():
+            app.insert_resource[DestructionQueueResource](DestructionQueueResource())
 
         if _has_physics_system(app, STAGE_PRE_UPDATE, "flint.physics.pre_sync"):
             return
@@ -2920,9 +3109,10 @@ struct PhysicsPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
         var b_aero = app.world.bit_for[Aero6DofComponent]()
         var b_cloth = app.world.bit_for[ClothMeshComponent]()
         var b_rope = app.world.bit_for[RopeChainComponent]()
+        var b_dest = app.world.bit_for[DestructibleComponent]()
         var all_phys = (
             b_lt.union(b_rb).union(b_col).union(b_jnt)
-            .union(b_kcc).union(b_veh).union(b_aero).union(b_cloth).union(b_rope)
+            .union(b_kcc).union(b_veh).union(b_aero).union(b_cloth).union(b_rope).union(b_dest)
         )
 
         _ = app.add_system(
@@ -2937,6 +3127,14 @@ struct PhysicsPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
             STAGE_FIXED_UPDATE,
             "flint.physics.fixed_step",
             _sys_physics_fixed_step,
+            reads=all_phys,
+            writes=all_phys,
+            exclusive=True,
+        )
+        _ = app.add_system(
+            STAGE_FIXED_UPDATE,
+            "flint.physics.destruction",
+            _sys_physics_destruction,
             reads=all_phys,
             writes=all_phys,
             exclusive=True,

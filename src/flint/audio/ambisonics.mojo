@@ -73,6 +73,11 @@ struct FoaBus(Copyable, Movable):
         for i in range(len(self.samples)):
             self.samples[i] = Float32(0.0)
 
+    def clear_frames(mut self, frames: Int):
+        var n = min(self.frames, max(0, frames)) * FOA_CHANNELS
+        for i in range(n):
+            self.samples[i] = Float32(0.0)
+
     def resize(mut self, frames: Int):
         var n = max(1, frames)
         self.frames = n
@@ -106,12 +111,38 @@ struct FoaBus(Copyable, Movable):
 
     def encode_mono(mut self, mono: List[Float32], dir_world: Vec3, gain: Float32 = 1.0):
         """Encodes a mono buffer into this 4-channel FOA bus along `dir_world`."""
+        self.encode_mono_frames(mono, min(self.frames, len(mono)), dir_world, gain)
+
+    def encode_mono_frames(mut self, mono: List[Float32], frames: Int, dir_world: Vec3, gain: Float32 = 1.0):
+        """Encodes `frames` samples of a mono buffer into this 4-channel FOA bus along `dir_world`."""
         var g = _fin_f32(gain, 1.0)
         var coeffs = foa_encode_dir(dir_world) * g
-        var n = min(self.frames, len(mono))
+        var n = min(min(self.frames, len(mono)), max(0, frames))
         for i in range(n):
             var s = _fin_f32(mono[i], 0.0)
             self.add_frame(i, coeffs * s)
+
+    def encode_mono_smoothed(
+        mut self,
+        mono: List[Float32],
+        frames: Int,
+        start_dir: Vec3,
+        end_dir: Vec3,
+        start_gain: Float32 = 1.0,
+        end_gain: Float32 = 1.0,
+    ):
+        """Click-free per-block linearly ramped FOA encoding from `(start_dir, start_gain)` to `(end_dir, end_gain)`."""
+        var n = min(min(self.frames, len(mono)), max(0, frames))
+        if n <= 0:
+            return
+        var c0 = foa_encode_dir(start_dir) * _fin_f32(start_gain, 1.0)
+        var c1 = foa_encode_dir(end_dir) * _fin_f32(end_gain, 1.0)
+        var step = (c1 - c0) * (Float32(1.0) / Float32(n))
+        var cur = c0
+        for i in range(n):
+            var s = _fin_f32(mono[i], 0.0)
+            self.add_frame(i, cur * s)
+            cur += step
 
     def encode_mono_az_el(mut self, mono: List[Float32], azimuth_rad: Float32, elevation_rad: Float32, gain: Float32 = 1.0):
         var g = _fin_f32(gain, 1.0)
@@ -233,6 +264,20 @@ struct FoaRotator(Copyable, ImplicitlyCopyable, Movable):
             m20, -m21, m22,
         )
 
+    @staticmethod
+    def from_basis(fwd: Vec3, right: Vec3, up: Vec3) -> Self:
+        """Builds an orthogonal world-to-listener FOA rotator from listener orthonormal basis
+        `(fwd, right, up)` in Flint right-handed Y-up space (`+X=right, +Y=up, -Z=forward`)."""
+        var f = fwd.normalized() if fwd.length_squared() > Float32(1.0e-8) else Vec3(0.0, 0.0, -1.0)
+        var r = right.normalized() if right.length_squared() > Float32(1.0e-8) else Vec3(1.0, 0.0, 0.0)
+        var u = up.normalized() if up.length_squared() > Float32(1.0e-8) else Vec3(0.0, 1.0, 0.0)
+        # World vector v_w = (-Y, Z, -X) -> listener ACN (Y' = -v_w.R, Z' = v_w.U, X' = v_w.F)
+        return Self(
+            r.x, -r.y, r.z,
+            -u.x, u.y, -u.z,
+            -f.x, f.y, -f.z,
+        )
+
     @always_inline
     def rotate_frame(self, f: _F32x4) -> _F32x4:
         var w = f[0]
@@ -245,7 +290,11 @@ struct FoaRotator(Copyable, ImplicitlyCopyable, Movable):
         return _F32x4(w, ny, nz, nx)
 
     def rotate_bus(self, mut bus: FoaBus):
-        for i in range(bus.frames):
+        self.rotate_bus_frames(bus, bus.frames)
+
+    def rotate_bus_frames(self, mut bus: FoaBus, frames: Int):
+        var n = min(bus.frames, max(0, frames))
+        for i in range(n):
             bus.set_frame(i, self.rotate_frame(bus.get_frame(i)))
 
 
@@ -272,14 +321,19 @@ struct FoaDecoder(Movable):
 
     def decode_stereo(self, bus: FoaBus, mut out_lr: List[Float32], additive: Bool = False):
         """Decodes FOA `(W, Y, Z, X)` to stereo using a matched virtual-cardioid stereo pair."""
-        var need = bus.frames * 2
+        self.decode_stereo_frames(bus, out_lr, bus.frames, additive)
+
+    def decode_stereo_frames(self, bus: FoaBus, mut out_lr: List[Float32], frames: Int, additive: Bool = False):
+        """RT-safe zero-alloc stereo decode for `frames <= bus.frames` when `len(out_lr) >= frames * 2`."""
+        var n = min(bus.frames, max(0, frames))
+        var need = n * 2
         if len(out_lr) < need:
             out_lr.resize(need, Float32(0.0))
         # Virtual stereo microphones angled at +-60 deg in horizontal plane
         var c_w = Float32(0.5)
         var c_y = Float32(0.4330127)  # 0.5 * sin(60 deg)
         var c_x = Float32(0.25)       # 0.5 * cos(60 deg)
-        for i in range(bus.frames):
+        for i in range(n):
             var f = bus.get_frame(i)
             var l = c_w * f[0] + c_y * f[1] + c_x * f[3]
             var r = c_w * f[0] - c_y * f[1] + c_x * f[3]
@@ -293,7 +347,12 @@ struct FoaDecoder(Movable):
     def decode_binaural(mut self, bus: FoaBus, mut out_lr: List[Float32], additive: Bool = False):
         """Tetrahedral virtual-speaker binaural decode with contralateral ITD delay,
         head-shadow ILD low-pass, and front/back + elevation pinna weighting."""
-        var need = bus.frames * 2
+        self.decode_binaural_frames(bus, out_lr, bus.frames, additive)
+
+    def decode_binaural_frames(mut self, bus: FoaBus, mut out_lr: List[Float32], frames: Int, additive: Bool = False):
+        """RT-safe zero-alloc binaural decode for `frames <= bus.frames` when `len(out_lr) >= frames * 2`."""
+        var n = min(bus.frames, max(0, frames))
+        var need = n * 2
         if len(out_lr) < need:
             out_lr.resize(need, Float32(0.0))
 
@@ -303,7 +362,7 @@ struct FoaDecoder(Movable):
         var k = Float32(0.57735027)
         var d_samp = self.itd_delay_samples
 
-        for i in range(bus.frames):
+        for i in range(n):
             var f = bus.get_frame(i)
             var w = f[0]
             var y = f[1]

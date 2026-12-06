@@ -51,7 +51,19 @@ from flint.cycles.synth import CyclesEngine, Voice, VK_NONE
 from flint.cycles.script import Program, run_program
 from flint.audio.qoa import QoaAsset, QoaStreamCursor
 from flint.audio.acoustics import CLEAR_CUTOFF_HZ, RoomProbeResult
+from flint.audio.ambisonics import FoaBus, FoaDecoder, FoaRotator
 from flint.audio.attenuation import AttenuationPreset
+from flint.audio.biome_soundscape import (
+    BiomeSoundscapeGenerator,
+    BiomeWeatherState,
+    VehicleAudioTelemetry,
+    VehicleSoundscapeGenerator,
+)
+from flint.audio.convolution import (
+    CrossfadingConvolver,
+    PrebakedConvolutionIr,
+    synthesize_procedural_room_ir,
+)
 from flint.audio.foley import FOLEY_MAT_STONE, ModalFoleyBank
 from flint.audio.vorbis import is_ogg_vorbis, decode_ogg_vorbis
 from flint.audio.stream import (
@@ -153,6 +165,12 @@ comptime ACMD_SET_CYCLES_STEM_PARAMS: UInt32 = 24
 comptime ACMD_FOLEY_IMPACT: UInt32 = 25
 comptime ACMD_FOLEY_CONTINUOUS: UInt32 = 26
 comptime ACMD_FOLEY_SPLASH: UInt32 = 27
+comptime ACMD_SET_BIOME_WEATHER: UInt32 = 28
+comptime ACMD_UPDATE_VEHICLE_AUDIO: UInt32 = 29
+comptime ACMD_SET_FOA_DECODE_MODE: UInt32 = 30
+comptime ACMD_INSTALL_CONVOLVER_IR: UInt32 = 31
+comptime ACMD_SET_CONVOLVER_PARAMS: UInt32 = 32
+comptime MAX_VEHICLE_AUDIO_SLOTS: Int = 4
 
 # Output backends (published in telemetry `_TELEM_BACKEND`)
 comptime AUDIO_BACKEND_NONE: Int = 0
@@ -722,6 +740,8 @@ struct SpatialEmitter(Copyable, ImplicitlyCopyable, Movable):
     var occlusion_gain: Float32
     var occlusion_cutoff_hz: Float32
     var obstruction_factor: Float32
+    var use_virtual_pos: Bool
+    var virtual_pos: Vec3
     var virtual_frame_pos: Float64
     var audibility_score: Float32
     var assigned_voice: Int
@@ -758,6 +778,8 @@ struct SpatialEmitter(Copyable, ImplicitlyCopyable, Movable):
         self.occlusion_gain = 1.0
         self.occlusion_cutoff_hz = CLEAR_CUTOFF_HZ
         self.obstruction_factor = 0.0
+        self.use_virtual_pos = False
+        self.virtual_pos = Vec3()
         self.virtual_frame_pos = 0.0
         self.audibility_score = 0.0
         self.assigned_voice = -1
@@ -1469,6 +1491,7 @@ comptime _RETIRE_BOX_BUS: UInt32 = 3
 comptime _RETIRE_BOX_STEM: UInt32 = 4
 comptime _RETIRE_BOX_TRANSITION: UInt32 = 5
 comptime _RETIRE_BOX_ATTEN: UInt32 = 6
+comptime _RETIRE_BOX_CONV_IR: UInt32 = 7
 
 
 struct _StemTransitionPayload(Movable):
@@ -1606,6 +1629,23 @@ struct AudioRtEngine(Movable):
     var foley_reverb_send: Float32
     var foley_reverb_zone: Int
     var foley_bus_id: Int
+    # Live FOA Ambisonics, UPOLA Crossfading Convolution, Zero-WAV Biome & Vehicle DSP
+    var foa_bus: FoaBus
+    var foa_decoder: FoaDecoder
+    var foa_binaural: Bool
+    var convolver: CrossfadingConvolver
+    var convolver_enabled: Bool
+    var convolver_zone: Int
+    var biome_enabled: Bool
+    var biome_gain: Float32
+    var biome_weather: BiomeWeatherState
+    var biome_gen: BiomeSoundscapeGenerator
+    var vehicle_gens: List[VehicleSoundscapeGenerator]
+    var vehicle_tels: Array[VehicleAudioTelemetry, MAX_VEHICLE_AUDIO_SLOTS]
+    var vehicle_positions: Array[Vec3, MAX_VEHICLE_AUDIO_SLOTS]
+    var vehicle_active: Array[Bool, MAX_VEHICLE_AUDIO_SLOTS]
+    var vehicle_gains: Array[Float32, MAX_VEHICLE_AUDIO_SLOTS]
+    var vehicle_mono_buf: List[Float32]
     var lufs_meter: KWeightedLufsMeter
     var limiter: TruePeakLimiter
 
@@ -1753,6 +1793,26 @@ struct AudioRtEngine(Movable):
         self.foley_reverb_send = Float32(0.22)
         self.foley_reverb_zone = 3
         self.foley_bus_id = BUS_SFX
+        self.foa_bus = FoaBus(MAX_QUANTUM_FRAMES)
+        self.foa_decoder = FoaDecoder(self.sr_f)
+        self.foa_binaural = True
+        self.convolver = CrossfadingConvolver(256, Float32(0.25), 512)
+        self.convolver_enabled = False
+        self.convolver_zone = 3
+        self.biome_enabled = False
+        self.biome_gain = Float32(1.0)
+        self.biome_weather = BiomeWeatherState()
+        self.biome_gen = BiomeSoundscapeGenerator(self.sr_f)
+        self.vehicle_gens = List[VehicleSoundscapeGenerator](capacity=MAX_VEHICLE_AUDIO_SLOTS)
+        for _ in range(MAX_VEHICLE_AUDIO_SLOTS):
+            self.vehicle_gens.append(VehicleSoundscapeGenerator(self.sr_f))
+        self.vehicle_tels = Array[VehicleAudioTelemetry, MAX_VEHICLE_AUDIO_SLOTS](
+            fill=VehicleAudioTelemetry(850.0, 0.0, 0.0, 0.0, 0.0, 0)
+        )
+        self.vehicle_positions = Array[Vec3, MAX_VEHICLE_AUDIO_SLOTS](fill=Vec3())
+        self.vehicle_active = Array[Bool, MAX_VEHICLE_AUDIO_SLOTS](fill=False)
+        self.vehicle_gains = Array[Float32, MAX_VEHICLE_AUDIO_SLOTS](fill=Float32(1.0))
+        self.vehicle_mono_buf = List[Float32](length=MAX_QUANTUM_FRAMES, fill=Float32(0.0))
         self.lufs_meter = KWeightedLufsMeter(self.sample_rate)
         self.limiter = TruePeakLimiter(-0.1, 80.0, self.sr_f)
 
@@ -1998,6 +2058,12 @@ struct AudioRtEngine(Movable):
                     unsafe_from_address=ptr_addr
                 )
             )
+        elif rcmd.kind == _RETIRE_BOX_CONV_IR:
+            _heap_box_free[PrebakedConvolutionIr](
+                Pointer[PrebakedConvolutionIr, MutAnyOrigin](
+                    unsafe_from_address=ptr_addr
+                )
+            )
 
     def _flush_retire_overflow(mut self):
         """Drains staged RT retirements into `retire_ring` without allocating."""
@@ -2228,6 +2294,8 @@ struct AudioRtEngine(Movable):
                     em.occlusion_gain = 1.0
                     em.occlusion_cutoff_hz = CLEAR_CUTOFF_HZ
                     em.obstruction_factor = 0.0
+                    em.use_virtual_pos = False
+                    em.virtual_pos = Vec3()
                     em.virtual_frame_pos = 0.0
                     em.paused = False
                     em.stopping = False
@@ -2355,6 +2423,11 @@ struct AudioRtEngine(Movable):
                     self.emitters[s].obstruction_factor = max(
                         Float32(0.0), min(Float32(1.0), cmd.p2)
                     )
+                    if (cmd.flags & UInt32(1)) != 0:
+                        self.emitters[s].use_virtual_pos = True
+                        self.emitters[s].virtual_pos = Vec3(cmd.p3, cmd.p4, cmd.p5)
+                    else:
+                        self.emitters[s].use_virtual_pos = False
             elif k == ACMD_SET_LISTENER_POS_VEL:
                 self.listener_pos = Vec3(cmd.p0, cmd.p1, cmd.p2)
                 self.listener_vel = Vec3(cmd.p3, cmd.p4, cmd.p5)
@@ -2429,16 +2502,18 @@ struct AudioRtEngine(Movable):
                     if dist > Float32(1.0e-3):
                         var dir = dvec * (Float32(1.0) / dist)
                         var hrtf = compute_woodworth_hrtf(
-                            wp,
-                            Vec3(),
                             self.listener_pos,
                             self.listener_vel,
                             self.listener_fwd,
                             self.listener_right,
                             self.listener_up,
-                            self.sr_f,
+                            wp,
+                            Vec3(),
                             Float32(1.5),
                             Float32(60.0),
+                            Float32(1.0),
+                            CLEAR_CUTOFF_HZ,
+                            self.sr_f,
                         )
                         var gain_sum = max(Float32(1.0e-4), hrtf.gain_l + hrtf.gain_r)
                         pan = max(Float32(-1.0), min(Float32(1.0), (hrtf.gain_r - hrtf.gain_l) / gain_sum + dir.dot(self.listener_right) * Float32(0.5)))
@@ -2488,6 +2563,65 @@ struct AudioRtEngine(Movable):
                     _ = self.foley_bank.trigger_splash(
                         imp * dist_atten, spd, mass, pan, UInt64(cmd.generation)
                     )
+            elif k == ACMD_SET_BIOME_WEATHER:
+                self.biome_enabled = (cmd.flags & UInt32(1)) != 0
+                var mat_id = Int(cmd.slot)
+                var w = BiomeWeatherState()
+                w.wind_speed_mps = cmd.p0 if isfinite(cmd.p0) else Float32(0.0)
+                w.wind_dir = Vec3(
+                    cmd.p1 if isfinite(cmd.p1) else Float32(1.0),
+                    cmd.p2 if isfinite(cmd.p2) else Float32(0.0),
+                    cmd.p3 if isfinite(cmd.p3) else Float32(0.0),
+                )
+                w.gustiness = cmd.p4 if isfinite(cmd.p4) else Float32(0.0)
+                w.rain_intensity = cmd.p5 if isfinite(cmd.p5) else Float32(0.0)
+                w.foliage_density = cmd.p6 if isfinite(cmd.p6) else Float32(0.0)
+                w.wetness = cmd.p7 if isfinite(cmd.p7) else Float32(0.0)
+                w.time_of_day_01 = cmd.p8 if isfinite(cmd.p8) else Float32(0.5)
+                w.surface_material_id = mat_id if mat_id >= 0 else FOLEY_MAT_STONE
+                self.biome_weather = w
+                if isfinite(cmd.p9) and cmd.p9 >= Float32(0.0):
+                    self.biome_gain = min(Float32(4.0), cmd.p9)
+            elif k == ACMD_UPDATE_VEHICLE_AUDIO:
+                var vs = Int(cmd.slot)
+                if vs >= 0 and vs < MAX_VEHICLE_AUDIO_SLOTS:
+                    self.vehicle_active[vs] = (cmd.flags & UInt32(1)) != 0
+                    var grounded = Int(cmd.asset_id)
+                    self.vehicle_tels[vs] = VehicleAudioTelemetry(
+                        cmd.p0 if isfinite(cmd.p0) else Float32(850.0),
+                        cmd.p1 if isfinite(cmd.p1) else Float32(0.0),
+                        cmd.p2 if isfinite(cmd.p2) else Float32(0.0),
+                        cmd.p3 if isfinite(cmd.p3) else Float32(0.0),
+                        cmd.p4 if isfinite(cmd.p4) else Float32(0.0),
+                        max(0, grounded),
+                    )
+                    self.vehicle_positions[vs] = Vec3(
+                        cmd.p5 if isfinite(cmd.p5) else Float32(0.0),
+                        cmd.p6 if isfinite(cmd.p6) else Float32(0.0),
+                        cmd.p7 if isfinite(cmd.p7) else Float32(0.0),
+                    )
+                    if isfinite(cmd.p8) and cmd.p8 >= Float32(0.0):
+                        self.vehicle_gains[vs] = min(Float32(4.0), cmd.p8)
+            elif k == ACMD_SET_FOA_DECODE_MODE:
+                self.foa_binaural = (cmd.flags & UInt32(1)) != 0
+            elif k == ACMD_INSTALL_CONVOLVER_IR:
+                var ptr_addr = _unpack_ptr_from_cmd(cmd)
+                if ptr_addr != 0:
+                    var p = Pointer[PrebakedConvolutionIr, MutAnyOrigin](
+                        unsafe_from_address=ptr_addr
+                    )
+                    var pre = _heap_box_take_nofree[PrebakedConvolutionIr](p)
+                    self.convolver.swap_prebaked_ir(pre)
+                    self.convolver_enabled = self.convolver.has_ir()
+                    _heap_box_put[PrebakedConvolutionIr](p, pre^)
+                    self._retire_ptr(_RETIRE_BOX_CONV_IR, ptr_addr)
+            elif k == ACMD_SET_CONVOLVER_PARAMS:
+                self.convolver_enabled = (cmd.flags & UInt32(1)) != 0
+                if isfinite(cmd.p0) and cmd.p0 >= Float32(0.0):
+                    self.convolver.wet_mix = min(Float32(1.0), cmd.p0)
+                var z = Int(cmd.slot)
+                if z >= 0 and z < AUX_REVERB_ZONES:
+                    self.convolver_zone = z
             elif k == ACMD_STOP_ALL and cmd.p0 > Float32(1.0e-4) and isfinite(cmd.p0):
                 var rate = Float32(1.0) / max(Float32(1.0), cmd.p0 * self.sr_f)
                 for i in range(MAX_LOGICAL_EMITTERS):
@@ -2537,6 +2671,12 @@ struct AudioRtEngine(Movable):
             elif cmd.kind == CMD_INSTALL_ATTEN:
                 _heap_box_free[AttenuationPreset](
                     Pointer[AttenuationPreset, MutAnyOrigin](
+                        unsafe_from_address=ptr_addr
+                    )
+                )
+            elif cmd.kind == ACMD_INSTALL_CONVOLVER_IR:
+                _heap_box_free[PrebakedConvolutionIr](
+                    Pointer[PrebakedConvolutionIr, MutAnyOrigin](
                         unsafe_from_address=ptr_addr
                     )
                 )
@@ -3131,13 +3271,14 @@ struct AudioRtEngine(Movable):
             var tgt_rev = Float32(0.0)
 
             if em.spatial:
+                var eff_pos = em.virtual_pos if em.use_virtual_pos else em.pos
                 var hrtf = compute_woodworth_hrtf(
                     self.listener_pos,
                     self.listener_vel,
                     self.listener_fwd,
                     self.listener_right,
                     self.listener_up,
-                    em.pos,
+                    eff_pos,
                     em.vel,
                     em.ref_dist,
                     em.max_dist,
@@ -3342,6 +3483,49 @@ struct AudioRtEngine(Movable):
                     self.aux_send_l[fz_off + f] += flr[0] * frev
                     self.aux_send_r[fz_off + f] += flr[1] * frev
 
+        # Mix zero-WAV FOA Biome Weather & Spatialized Vehicle Soundscapes into BUS_AMBIENCE
+        var any_vehicle = False
+        for vi in range(MAX_VEHICLE_AUDIO_SLOTS):
+            if self.vehicle_active[vi]:
+                any_vehicle = True
+                break
+        if self.biome_enabled or any_vehicle:
+            self.foa_bus.clear_frames(n_frames)
+            if self.biome_enabled:
+                self.biome_gen.render_foa_frames(
+                    self.biome_weather, self.foa_bus, n_frames, self.biome_gain
+                )
+            if any_vehicle:
+                for vi in range(MAX_VEHICLE_AUDIO_SLOTS):
+                    if not self.vehicle_active[vi]:
+                        continue
+                    var tel = self.vehicle_tels[vi]
+                    for f in range(n_frames):
+                        self.vehicle_mono_buf[f] = self.vehicle_gens[vi].step_telemetry(tel)
+                    var dvec = self.vehicle_positions[vi] - self.listener_pos
+                    var dist = dvec.length()
+                    var atten = Float32(3.5) / max(Float32(3.5), dist)
+                    var dir_w = dvec if dist > Float32(1.0e-3) else self.listener_fwd
+                    self.foa_bus.encode_mono_frames(
+                        self.vehicle_mono_buf,
+                        n_frames,
+                        dir_w,
+                        self.vehicle_gains[vi] * atten,
+                    )
+            var rot = FoaRotator.from_basis(
+                self.listener_fwd, self.listener_right, self.listener_up
+            )
+            rot.rotate_bus_frames(self.foa_bus, n_frames)
+            var amb_bus = min(n_buses - 1, BUS_AMBIENCE)
+            if self.foa_binaural:
+                self.foa_decoder.decode_binaural_frames(
+                    self.foa_bus, self.buses[amb_bus].buf_lr, n_frames, additive=True
+                )
+            else:
+                self.foa_decoder.decode_stereo_frames(
+                    self.foa_bus, self.buses[amb_bus].buf_lr, n_frames, additive=True
+                )
+
         var eq_active_eps = Float32(1.0e-5)
         for po_i in range(len(self.post_order)):
             var b = self.post_order[po_i]
@@ -3369,6 +3553,17 @@ struct AudioRtEngine(Movable):
                         var wet = self.reverb_zones[z].process_send(sl, sr)
                         self.buses[BUS_MASTER].buf_lr[f * 2] += wet[0] * zg
                         self.buses[BUS_MASTER].buf_lr[f * 2 + 1] += wet[1] * zg
+                if self.convolver_enabled and self.convolver.has_ir():
+                    var cz = max(0, min(AUX_REVERB_ZONES - 1, self.convolver_zone))
+                    var cz_off = cz * MAX_QUANTUM_FRAMES
+                    self.convolver.process_wet_frames_additive(
+                        self.aux_send_l,
+                        self.aux_send_r,
+                        cz_off,
+                        self.buses[BUS_MASTER].buf_lr,
+                        n_frames,
+                        Float32(1.0),
+                    )
 
             var bus_gain = (
                 Float32(0.0) if self.buses[b].muted else self.buses[b].gain
@@ -5042,16 +5237,126 @@ struct AudioServer(Resource, Movable):
         occlusion_gain: Float32,
         cutoff_hz: Float32,
         obstruction: Float32 = 0.0,
+        virtual_pos: Vec3 = Vec3(),
+        use_virtual_pos: Bool = False,
     ) -> Bool:
         if not handle.is_valid() or self.rt_core_addr == 0:
             return False
         var cmd = AudioCmd()
         cmd.kind = ACMD_SET_OCCLUSION
+        cmd.flags = UInt32(1) if use_virtual_pos else UInt32(0)
         cmd.slot = handle.slot
         cmd.generation = handle.generation
         cmd.p0 = occlusion_gain
         cmd.p1 = cutoff_hz
         cmd.p2 = obstruction
+        cmd.p3 = virtual_pos.x
+        cmd.p4 = virtual_pos.y
+        cmd.p5 = virtual_pos.z
+        return self._rt_core()[].cmd_ring.push(cmd)
+
+    def set_biome_weather(
+        self,
+        weather: BiomeWeatherState,
+        enabled: Bool = True,
+        gain: Float32 = 1.0,
+    ) -> Bool:
+        """Queues live zero-WAV FOA biome weather synthesis parameters into `AudioRtEngine`."""
+        if self.rt_core_addr == 0:
+            return False
+        var cmd = AudioCmd()
+        cmd.kind = ACMD_SET_BIOME_WEATHER
+        cmd.flags = UInt32(1) if enabled else UInt32(0)
+        cmd.slot = Int32(weather.surface_material_id)
+        cmd.p0 = weather.wind_speed_mps
+        cmd.p1 = weather.wind_dir.x
+        cmd.p2 = weather.wind_dir.y
+        cmd.p3 = weather.wind_dir.z
+        cmd.p4 = weather.gustiness
+        cmd.p5 = weather.rain_intensity
+        cmd.p6 = weather.foliage_density
+        cmd.p7 = weather.wetness
+        cmd.p8 = weather.time_of_day_01
+        cmd.p9 = gain
+        return self._rt_core()[].cmd_ring.push(cmd)
+
+    def update_vehicle_audio(
+        self,
+        slot: Int,
+        tel: VehicleAudioTelemetry,
+        world_pos: Vec3 = Vec3(),
+        active: Bool = True,
+        gain: Float32 = 1.0,
+    ) -> Bool:
+        """Queues live physics-coupled vehicle engine/tire-slip soundscape telemetry into `AudioRtEngine`."""
+        if self.rt_core_addr == 0 or slot < 0 or slot >= MAX_VEHICLE_AUDIO_SLOTS:
+            return False
+        var cmd = AudioCmd()
+        cmd.kind = ACMD_UPDATE_VEHICLE_AUDIO
+        cmd.flags = UInt32(1) if active else UInt32(0)
+        cmd.slot = Int32(slot)
+        cmd.asset_id = Int32(tel.grounded_wheels)
+        cmd.p0 = tel.engine_rpm
+        cmd.p1 = tel.throttle_load
+        cmd.p2 = tel.vehicle_speed_mps
+        cmd.p3 = tel.max_tire_slip
+        cmd.p4 = tel.suspension_jolt
+        cmd.p5 = world_pos.x
+        cmd.p6 = world_pos.y
+        cmd.p7 = world_pos.z
+        cmd.p8 = gain
+        return self._rt_core()[].cmd_ring.push(cmd)
+
+    def set_foa_binaural(self, binaural: Bool) -> Bool:
+        """Switches `AudioRtEngine`'s FOA Ambisonic decoder between binaural (`True`) and stereo (`False`)."""
+        if self.rt_core_addr == 0:
+            return False
+        var cmd = AudioCmd()
+        cmd.kind = ACMD_SET_FOA_DECODE_MODE
+        cmd.flags = UInt32(1) if binaural else UInt32(0)
+        return self._rt_core()[].cmd_ring.push(cmd)
+
+    def install_convolver_ir(
+        mut self,
+        ir_l: List[Float32],
+        ir_r: List[Float32],
+        wet_mix: Float32 = 0.25,
+    ) -> Bool:
+        """Pre-bakes stereo UPOLA FFT partition spectra on the caller thread and hands them off
+        lock-free to `AudioRtEngine`'s equal-power `CrossfadingConvolver` (zero RT allocs)."""
+        if self.rt_core_addr == 0:
+            return False
+        var pre = PrebakedConvolutionIr.bake(ir_l, ir_r, 256, wet_mix)
+        var boxed = _heap_box_alloc[PrebakedConvolutionIr](pre^)
+        var cmd = AudioCmd()
+        cmd.kind = ACMD_INSTALL_CONVOLVER_IR
+        _pack_ptr_into_cmd(cmd, Int(boxed))
+        self._enqueue_guaranteed(cmd)
+        return True
+
+    def install_procedural_room_ir(
+        mut self,
+        rt60_sec: Float32,
+        predelay_ms: Float32 = 12.0,
+        wet_mix: Float32 = 0.25,
+        seed: Int = 9001,
+    ) -> Bool:
+        """Synthesizes deterministic decorrelated stereo room IRs matching Sabine `RT60` and installs
+        them lock-free into `AudioRtEngine`'s `CrossfadingConvolver`."""
+        var sr = Float32(self.sample_rate)
+        var ir_l = synthesize_procedural_room_ir(rt60_sec, predelay_ms, sr, 2048, seed)
+        var ir_r = synthesize_procedural_room_ir(rt60_sec, predelay_ms + Float32(1.7), sr, 2048, seed + 1337)
+        return self.install_convolver_ir(ir_l, ir_r, wet_mix)
+
+    def set_convolver_enabled(self, enabled: Bool, wet_mix: Float32 = -1.0, zone: Int = -1) -> Bool:
+        """Enables/disables `AudioRtEngine`'s UPOLA `CrossfadingConvolver` and optionally adjusts wet mix."""
+        if self.rt_core_addr == 0:
+            return False
+        var cmd = AudioCmd()
+        cmd.kind = ACMD_SET_CONVOLVER_PARAMS
+        cmd.flags = UInt32(1) if enabled else UInt32(0)
+        cmd.slot = Int32(zone)
+        cmd.p0 = wet_mix
         return self._rt_core()[].cmd_ring.push(cmd)
 
     def set_listener(

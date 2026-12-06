@@ -265,6 +265,40 @@ struct TerrainField(Copyable, Movable):
         var inv_cs = Float32(1.0) / self.cell_size
         return Vec3(-g[1] * inv_cs, Float32(1.0), -g[2] * inv_cs).normalized()
 
+    def sample_slope(self, wx: Float32, wz: Float32) -> Float32:
+        """Returns terrain slope magnitude `sqrt((dh/dx)^2 + (dh/dz)^2)` at world `(wx, wz)`."""
+        var gx = (wx - self.origin.x) / self.cell_size
+        var gz = (wz - self.origin.z) / self.cell_size
+        var g = self.sample_gradient_grid(gx, gz)
+        var inv_cs = Float32(1.0) / self.cell_size
+        var sx = g[1] * inv_cs
+        var sz = g[2] * inv_cs
+        return sqrt(sx * sx + sz * sz)
+
+    def sample_exclusion(self, wx: Float32, wz: Float32) -> Float32:
+        """Bilinear sample of `exclusion_mask` (`>0` on carved roads/rivers) in world XZ coordinates."""
+        if len(self.exclusion_mask) < self.nx * self.nz:
+            return Float32(0.0)
+        var gx = (wx - self.origin.x) / self.cell_size
+        var gz = (wz - self.origin.z) / self.cell_size
+        if gx < Float32(0.0) or gz < Float32(0.0) or gx > Float32(self.nx - 1) or gz > Float32(self.nz - 1):
+            return Float32(0.0)
+        var fx = _clamp_f32(gx, 0.0, Float32(self.nx - 1) - Float32(1.0e-4), 0.0)
+        var fz = _clamp_f32(gz, 0.0, Float32(self.nz - 1) - Float32(1.0e-4), 0.0)
+        var x0 = Int(floor(fx))
+        var z0 = Int(floor(fz))
+        var x1 = min(self.nx - 1, x0 + 1)
+        var z1 = min(self.nz - 1, z0 + 1)
+        var u = fx - Float32(x0)
+        var v = fz - Float32(z0)
+        var e00 = self.exclusion_mask[z0 * self.nx + x0]
+        var e10 = self.exclusion_mask[z0 * self.nx + x1]
+        var e01 = self.exclusion_mask[z1 * self.nx + x0]
+        var e11 = self.exclusion_mask[z1 * self.nx + x1]
+        var ex0 = e00 + (e10 - e00) * u
+        var ex1 = e01 + (e11 - e01) * u
+        return ex0 + (ex1 - ex0) * v
+
     def _deposit_bilinear(mut self, x0: Int, z0: Int, u: Float32, v: Float32, amount: Float32):
         var x1 = min(self.nx - 1, x0 + 1)
         var z1 = min(self.nz - 1, z0 + 1)
@@ -524,14 +558,36 @@ struct TerrainField(Copyable, Movable):
                 m.texcoords.append(Float32(ix) * inv_nx)
                 m.texcoords.append(Float32(iz) * inv_nz)
                 var sp = self.splat_u24[i]
-                var r_rock = UInt8(sp & UInt32(0xFF))
-                var g_sed = UInt8((sp >> UInt32(8)) & UInt32(0xFF))
-                var b_wet = UInt8((sp >> UInt32(16)) & UInt32(0xFF))
-                m.colors.append(r_rock)
-                m.colors.append(g_sed)
-                m.colors.append(b_wet)
+                var w_rock = Float32(sp & UInt32(0xFF)) * Float32(1.0 / 255.0)
+                var w_sed = Float32((sp >> UInt32(8)) & UInt32(0xFF)) * Float32(1.0 / 255.0)
+                var w_wet = Float32((sp >> UInt32(16)) & UInt32(0xFF)) * Float32(1.0 / 255.0)
+                var w_grass = max(Float32(0.0), Float32(1.0) - min(Float32(1.0), w_rock + w_sed + w_wet))
+                # Natural biome albedo & slope/wetness AO (never neon-RGB debug splats!)
+                var slope_val = sqrt(dhdx * dhdx + dhdz * dhdz)
+                var ao_f = max(Float32(0.55), Float32(1.0) - self.wetness[i] * Float32(0.24) - min(Float32(0.22), slope_val * Float32(0.14)))
+                var al_r = (
+                    w_grass * Float32(0.25)
+                    + w_rock * Float32(0.43)
+                    + w_sed * Float32(0.51)
+                    + w_wet * Float32(0.18)
+                ) * ao_f
+                var al_g = (
+                    w_grass * Float32(0.37)
+                    + w_rock * Float32(0.41)
+                    + w_sed * Float32(0.43)
+                    + w_wet * Float32(0.23)
+                ) * ao_f
+                var al_b = (
+                    w_grass * Float32(0.17)
+                    + w_rock * Float32(0.38)
+                    + w_sed * Float32(0.31)
+                    + w_wet * Float32(0.19)
+                ) * ao_f
+                m.colors.append(UInt8(max(0, min(255, Int(al_r * Float32(255.0) + Float32(0.5))))))
+                m.colors.append(UInt8(max(0, min(255, Int(al_g * Float32(255.0) + Float32(0.5))))))
+                m.colors.append(UInt8(max(0, min(255, Int(al_b * Float32(255.0) + Float32(0.5))))))
                 m.colors.append(UInt8(255))
-                m.ao.append(UInt8(max(140, 255 - Int(self.wetness[i] * Float32(60.0)))))
+                m.ao.append(UInt8(max(135, min(255, Int(ao_f * Float32(255.0) + Float32(0.5))))))
 
         var n_cells = (self.nx - 1) * (self.nz - 1)
         m.indices.reserve(n_cells * 6)

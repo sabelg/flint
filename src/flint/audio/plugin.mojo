@@ -18,7 +18,7 @@ Provides:
   stops the RT thread cleanly in `STAGE_SHUTDOWN`.
 """
 from std.collections import Dict, List
-from std.math import max, exp, isfinite
+from std.math import abs, max, exp, isfinite
 from flint.app.engine_app import (
     EngineApp,
     EnginePlugin,
@@ -37,13 +37,26 @@ from flint.assets.server import AssetServer
 from flint.audio.acoustics import (
     AcousticMaterialTable,
     AcousticOcclusionResult,
+    AcousticPortal,
     CLEAR_CUTOFF_HZ,
+    PortalDiffractionResult,
     RoomProbeResult,
     evaluate_emitter_acoustics,
+    evaluate_portal_diffraction,
     probe_room_sabine_rt60,
 )
+from flint.audio.biome_soundscape import (
+    BiomeWeatherState,
+    extract_vehicle_audio_telemetry,
+)
 from flint.audio.foley import FOLEY_MAT_STONE, FOLEY_MAT_WATER
-from flint.audio.server import AUX_REVERB_ZONES, AudioServer, BUS_SFX, SoundHandle
+from flint.audio.server import (
+    AUX_REVERB_ZONES,
+    AudioServer,
+    BUS_SFX,
+    MAX_VEHICLE_AUDIO_SLOTS,
+    SoundHandle,
+)
 from flint.core.jobs import JobPool
 from flint.core.math import Vec3
 from flint.core.serial import BlobReader, BlobWriter, fourcc
@@ -56,7 +69,12 @@ from flint.ecs.world import (
 )
 from flint.physics.bvh import Bvh8MeshCollider
 from flint.physics.events import EVENT_HIT, EVENT_JOINT_BREAK, EVENT_WATER_ENTER
-from flint.physics.plugin import PhysicsEventsResource, PhysicsSyncStateResource, RigidBodyComponent
+from flint.physics.plugin import (
+    PhysicsEventsResource,
+    PhysicsSyncStateResource,
+    RigidBodyComponent,
+    VehicleComponent,
+)
 from flint.physics.world import PhysicsWorld, SceneCastHit
 from flint.scene.scene import ComponentRegistry
 from flint.scene.transform_hierarchy import GlobalTransform, SerializableComponent
@@ -171,6 +189,12 @@ struct AudioSyncStateResource(Resource, Movable):
     var foley_impacts_triggered: Int
     var foley_splashes_triggered: Int
     var foley_continuous_updates: Int
+    # Live UPOLA convolution IR auto-update & portal/biome/vehicle sync counters
+    var convolver_auto_ir: Bool
+    var last_convolver_rt60: Float32
+    var portal_diffractions_applied: Int
+    var biome_sync_count: Int
+    var vehicle_sync_count: Int
 
     def __init__(out self, headless: Bool = False):
         self.headless = headless
@@ -201,6 +225,11 @@ struct AudioSyncStateResource(Resource, Movable):
         self.foley_impacts_triggered = 0
         self.foley_splashes_triggered = 0
         self.foley_continuous_updates = 0
+        self.convolver_auto_ir = True
+        self.last_convolver_rt60 = Float32(-1.0)
+        self.portal_diffractions_applied = 0
+        self.biome_sync_count = 0
+        self.vehicle_sync_count = 0
 
     def set_occlusion_geometry(mut self, var bvh: Bvh8MeshCollider):
         """Uses a static acoustic mesh for emitter occlusion (takes precedence over physics)."""
@@ -570,15 +599,163 @@ struct FoleyMaterialComponent(SerializableComponent, ImplicitlyCopyable):
         )
 
 
+struct AcousticPortalComponent(SerializableComponent, ImplicitlyCopyable):
+    """Dynamic doorway/window/corridor acoustic portal component (`APRT`) for UTD diffraction."""
+    comptime COMPONENT_ID: UInt64 = comp_hash64("flint.audio.AcousticPortalComponent")
+    comptime STORAGE_MODE: Int = STORAGE_TABLE
+    comptime SCHEMA_NAME: StaticString = "AcousticPortalComponent"
+    comptime SCHEMA_FOURCC: UInt32 = fourcc("APRT")
+    comptime SCHEMA_VERSION: Int = 1
+
+    var half_width: Float32
+    var half_height: Float32
+    var openness: Float32
+    var enabled: Bool
+
+    def __init__(
+        out self,
+        half_width: Float32 = 0.85,
+        half_height: Float32 = 1.15,
+        openness: Float32 = 1.0,
+        enabled: Bool = True,
+    ):
+        self.half_width = max(Float32(0.05), half_width)
+        self.half_height = max(Float32(0.05), half_height)
+        self.openness = max(Float32(0.0), min(Float32(1.0), openness))
+        self.enabled = enabled
+
+    def write_bin(self, mut out: BlobWriter):
+        out.f32(self.half_width)
+        out.f32(self.half_height)
+        out.f32(self.openness)
+        out.boolean(self.enabled)
+
+    @staticmethod
+    def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
+        _ = version
+        var hw = reader.f32()
+        var hh = reader.f32()
+        var op = reader.f32()
+        var en = reader.boolean()
+        if reader.failed:
+            raise Error("AcousticPortalComponent: truncated blob")
+        return Self(hw, hh, op, en)
+
+    def write_json(self) -> String:
+        return (
+            "{\"half_width\": " + _f32_s(self.half_width)
+            + ", \"half_height\": " + _f32_s(self.half_height)
+            + ", \"openness\": " + _f32_s(self.openness)
+            + ", \"enabled\": " + ("true" if self.enabled else "false")
+            + "}"
+        )
+
+    @staticmethod
+    def read_json(doc: JsonDocument, node: Int) raises -> Self:
+        return Self(
+            half_width=Float32(doc.number(doc.object_get(node, "half_width"), 0.85)),
+            half_height=Float32(doc.number(doc.object_get(node, "half_height"), 1.15)),
+            openness=Float32(doc.number(doc.object_get(node, "openness"), 1.0)),
+            enabled=doc.boolean(doc.object_get(node, "enabled"), True),
+        )
+
+
+struct BiomeAudioComponent(SerializableComponent, ImplicitlyCopyable):
+    """Zero-WAV FOA biome weather soundscape component (`ABIO`) synced into `AudioServer`."""
+    comptime COMPONENT_ID: UInt64 = comp_hash64("flint.audio.BiomeAudioComponent")
+    comptime STORAGE_MODE: Int = STORAGE_TABLE
+    comptime SCHEMA_NAME: StaticString = "BiomeAudioComponent"
+    comptime SCHEMA_FOURCC: UInt32 = fourcc("ABIO")
+    comptime SCHEMA_VERSION: Int = 1
+
+    var weather: BiomeWeatherState
+    var gain: Float32
+    var enabled: Bool
+
+    def __init__(
+        out self,
+        weather: BiomeWeatherState = BiomeWeatherState(),
+        gain: Float32 = 1.0,
+        enabled: Bool = True,
+    ):
+        self.weather = weather
+        self.gain = max(Float32(0.0), gain)
+        self.enabled = enabled
+
+    def write_bin(self, mut out: BlobWriter):
+        out.f32(self.weather.wind_speed_mps)
+        out.vec3(self.weather.wind_dir)
+        out.f32(self.weather.gustiness)
+        out.f32(self.weather.rain_intensity)
+        out.f32(self.weather.foliage_density)
+        out.f32(self.weather.wetness)
+        out.integer(self.weather.surface_material_id)
+        out.f32(self.weather.time_of_day_01)
+        out.f32(self.gain)
+        out.boolean(self.enabled)
+
+    @staticmethod
+    def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
+        _ = version
+        var ws = reader.f32()
+        var wd = reader.vec3()
+        var gu = reader.f32()
+        var rn = reader.f32()
+        var fo = reader.f32()
+        var we = reader.f32()
+        var sm = reader.integer()
+        var td = reader.f32()
+        var gn = reader.f32()
+        var en = reader.boolean()
+        if reader.failed:
+            raise Error("BiomeAudioComponent: truncated blob")
+        return Self(BiomeWeatherState(ws, wd, gu, rn, fo, we, sm, td), gn, en)
+
+    def write_json(self) -> String:
+        return (
+            "{\"wind_speed_mps\": " + _f32_s(self.weather.wind_speed_mps)
+            + ", \"wind_dir\": " + _vec3_json(self.weather.wind_dir)
+            + ", \"gustiness\": " + _f32_s(self.weather.gustiness)
+            + ", \"rain_intensity\": " + _f32_s(self.weather.rain_intensity)
+            + ", \"foliage_density\": " + _f32_s(self.weather.foliage_density)
+            + ", \"wetness\": " + _f32_s(self.weather.wetness)
+            + ", \"surface_material_id\": " + String(self.weather.surface_material_id)
+            + ", \"time_of_day_01\": " + _f32_s(self.weather.time_of_day_01)
+            + ", \"gain\": " + _f32_s(self.gain)
+            + ", \"enabled\": " + ("true" if self.enabled else "false")
+            + "}"
+        )
+
+    @staticmethod
+    def read_json(doc: JsonDocument, node: Int) raises -> Self:
+        var w = BiomeWeatherState(
+            wind_speed_mps=Float32(doc.number(doc.object_get(node, "wind_speed_mps"), 4.5)),
+            wind_dir=_read_vec3_json(doc, doc.object_get(node, "wind_dir"), Vec3(1.0, 0.0, 0.0)),
+            gustiness=Float32(doc.number(doc.object_get(node, "gustiness"), 0.35)),
+            rain_intensity=Float32(doc.number(doc.object_get(node, "rain_intensity"), 0.0)),
+            foliage_density=Float32(doc.number(doc.object_get(node, "foliage_density"), 0.65)),
+            wetness=Float32(doc.number(doc.object_get(node, "wetness"), 0.15)),
+            surface_material_id=doc.integer(doc.object_get(node, "surface_material_id"), FOLEY_MAT_STONE),
+            time_of_day_01=Float32(doc.number(doc.object_get(node, "time_of_day_01"), 0.5)),
+        )
+        return Self(
+            weather=w,
+            gain=Float32(doc.number(doc.object_get(node, "gain"), 1.0)),
+            enabled=doc.boolean(doc.object_get(node, "enabled"), True),
+        )
+
+
 # ---------------------------------------------------------------------------
 # Registration
 # ---------------------------------------------------------------------------
 
 def register_audio_components(mut world: World):
-    """Idempotently registers `AudioListenerComponent`, `AudioEmitterComponent`, and `FoleyMaterialComponent`."""
+    """Idempotently registers all audio ECS components (`ALIS`, `AEMT`, `AFOL`, `APRT`, `ABIO`)."""
     _register_audio_bin_hooks[AudioListenerComponent](world)
     _register_non_trivial_audio[AudioEmitterComponent](world)
     _register_audio_bin_hooks[FoleyMaterialComponent](world)
+    _register_audio_bin_hooks[AcousticPortalComponent](world)
+    _register_audio_bin_hooks[BiomeAudioComponent](world)
 
 
 def register_audio_codecs(mut reg: ComponentRegistry):
@@ -586,6 +763,8 @@ def register_audio_codecs(mut reg: ComponentRegistry):
     reg.register[AudioListenerComponent]()
     reg.register[AudioEmitterComponent]()
     reg.register[FoleyMaterialComponent]()
+    reg.register[AcousticPortalComponent]()
+    reg.register[BiomeAudioComponent]()
 
 
 # ---------------------------------------------------------------------------
@@ -934,8 +1113,37 @@ def _sys_audio_sync(
                 sync.has_room_probe_pos = True
                 sync.room_probe_count += 1
                 _ = server.apply_room_probe_result(probe, zone=sync.dynamic_reverb_zone)
+                if sync.convolver_auto_ir and probe.hit_count > 0:
+                    if (
+                        sync.last_convolver_rt60 < Float32(0.0)
+                        or abs(probe.sabine_rt60_sec - sync.last_convolver_rt60) > Float32(0.18)
+                    ):
+                        var wet_ir = max(Float32(0.08), min(Float32(0.35), probe.wet_send * Float32(0.85)))
+                        _ = server.install_procedural_room_ir(
+                            probe.sabine_rt60_sec, Float32(10.0), wet_ir, 9001 + sync.room_probe_count
+                        )
+                        sync.last_convolver_rt60 = probe.sabine_rt60_sec
 
-    # 3. Sync AudioEmitterComponents (optionally refreshing physics occlusion this frame)
+    # 2b. Gather live dynamic AcousticPortalComponent entities for UTD portal diffraction
+    var active_portals = List[AcousticPortal]()
+    var p_mask = world.bit_for[AcousticPortalComponent]().union(world.bit_for[GlobalTransform]())
+    var p_entities = world.query_entities(p_mask)
+    for pi in range(len(p_entities)):
+        var pe = p_entities[pi]
+        var pc_opt = world.get_ptr[AcousticPortalComponent](pe)
+        var pgt_opt = world.get_ptr[GlobalTransform](pe)
+        if not pc_opt or not pgt_opt:
+            continue
+        ref pc = pc_opt.value()[unsafe_offset=0]
+        if not pc.enabled:
+            continue
+        ref pgt = pgt_opt.value()[unsafe_offset=0]
+        var p_normal = pgt.rotation.rotate(Vec3(0.0, 0.0, 1.0))
+        active_portals.append(
+            AcousticPortal(pgt.translation, p_normal, pc.half_width, pc.half_height, pc.openness)
+        )
+
+    # 3. Sync AudioEmitterComponents (optionally refreshing physics/portal occlusion this frame)
     var do_phys_occ = False
     if sync.physics_occlusion and has_listener and len(sync.occlusion_bvh) == 0:
         if sync.occlusion_frame % max(1, sync.occlusion_every_n) == 0 and resources.has[PhysicsWorld]():
@@ -1059,16 +1267,34 @@ def _sys_audio_sync(
                 if em.spatial:
                     _ = server.update_emitter(em.handle, pos, vel, em.volume, em.pitch)
                     if em.enable_occlusion:
+                        var vpos = pos
+                        var use_vpos = False
                         if has_listener and len(sync.occlusion_bvh) > 0:
-                            var res = evaluate_emitter_acoustics(
-                                sync.occlusion_bvh[0],
-                                sync.material_table,
-                                listener_pos,
-                                pos,
-                            )
-                            em.occlusion_gain = res.occlusion_gain
-                            em.cutoff_hz = res.occlusion_cutoff_hz
-                            em.obstruction = res.obstruction_factor
+                            if len(active_portals) > 0:
+                                var pd = evaluate_portal_diffraction(
+                                    sync.occlusion_bvh[0],
+                                    sync.material_table,
+                                    active_portals,
+                                    listener_pos,
+                                    pos,
+                                )
+                                em.occlusion_gain = pd.diffraction_gain
+                                em.cutoff_hz = pd.diffraction_cutoff_hz
+                                em.obstruction = Float32(1.0) if pd.direct_blocked else Float32(0.0)
+                                if pd.portal_index >= 0:
+                                    vpos = pd.virtual_source_pos
+                                    use_vpos = True
+                                    sync.portal_diffractions_applied += 1
+                            else:
+                                var res = evaluate_emitter_acoustics(
+                                    sync.occlusion_bvh[0],
+                                    sync.material_table,
+                                    listener_pos,
+                                    pos,
+                                )
+                                em.occlusion_gain = res.occlusion_gain
+                                em.cutoff_hz = res.occlusion_cutoff_hz
+                                em.obstruction = res.obstruction_factor
                         elif do_phys_occ and phys_opt:
                             var pres = evaluate_physics_occlusion(
                                 phys_opt.value()[unsafe_offset=0],
@@ -1082,8 +1308,50 @@ def _sys_audio_sync(
                             em.occlusion_gain = pres.occlusion_gain
                             em.cutoff_hz = pres.occlusion_cutoff_hz
                             em.obstruction = pres.obstruction_factor
+                            if pres.direct_blocked and len(active_portals) > 0:
+                                # Also check open portals when physics geometry blocks direct LOS
+                                var empty_bvh = Bvh8MeshCollider()
+                                var best_db = pres.transmission_loss_db
+                                for pi in range(len(active_portals)):
+                                    var ap = active_portals[pi]
+                                    if ap.openness <= Float32(0.01):
+                                        continue
+                                    var wp = ap.shortest_path_point(listener_pos, pos)
+                                    var occ1 = evaluate_physics_occlusion(
+                                        phys_opt.value()[unsafe_offset=0],
+                                        sync.material_table,
+                                        listener_pos,
+                                        wp,
+                                        -1,
+                                        listener_body,
+                                    )
+                                    var occ2 = evaluate_physics_occlusion(
+                                        phys_opt.value()[unsafe_offset=0],
+                                        sync.material_table,
+                                        wp,
+                                        pos,
+                                        emitter_body,
+                                        -1,
+                                    )
+                                    if not occ1.direct_blocked and not occ2.direct_blocked:
+                                        var s1 = wp - listener_pos
+                                        var s2 = pos - wp
+                                        var d1 = s1.length()
+                                        var d2 = s2.length()
+                                        var dd = max(Float32(0.25), (pos - listener_pos).length())
+                                        if d1 > Float32(0.05) and d2 > Float32(0.05):
+                                            var excess = max(Float32(0.0), (d1 + d2 - dd) / dd)
+                                            var cdb = (Float32(1.0) - ap.openness) * Float32(18.0) + min(Float32(14.0), excess * Float32(8.0))
+                                            if cdb < best_db:
+                                                best_db = cdb
+                                                vpos = wp
+                                                use_vpos = True
+                                                em.occlusion_gain = max(Float32(0.01), exp(-cdb * Float32(0.11512925465)))
+                                                em.cutoff_hz = max(Float32(380.0), CLEAR_CUTOFF_HZ * exp(-(Float32(1.0) - ap.openness) * Float32(1.8)))
+                                                sync.portal_diffractions_applied += 1
+                                _ = empty_bvh
                         _ = server.set_emitter_occlusion(
-                            em.handle, em.occlusion_gain, em.cutoff_hz, em.obstruction
+                            em.handle, em.occlusion_gain, em.cutoff_hz, em.obstruction, vpos, use_vpos
                         )
             else:
                 _ = server.stop_sound(em.handle)
@@ -1200,6 +1468,55 @@ def _sys_audio_sync(
                     ):
                         sync.foley_continuous_updates += 1
 
+    # 5. Live Zero-WAV FOA BiomeAudioComponent sync
+    var b_mask = world.bit_for[BiomeAudioComponent]()
+    var b_entities = world.query_entities(b_mask)
+    if len(b_entities) > 0:
+        var found_biome = False
+        for bi in range(len(b_entities)):
+            var bc_opt = world.get_ptr[BiomeAudioComponent](b_entities[bi])
+            if bc_opt and bc_opt.value()[unsafe_offset=0].enabled:
+                ref bc = bc_opt.value()[unsafe_offset=0]
+                _ = server.set_biome_weather(bc.weather, True, bc.gain)
+                sync.biome_sync_count += 1
+                found_biome = True
+                break
+        if not found_biome:
+            _ = server.set_biome_weather(BiomeWeatherState(), False, Float32(0.0))
+
+    # 6. Live VehicleComponent -> VehicleSoundscapeGenerator FOA telemetry sync
+    var v_mask = world.bit_for[VehicleComponent]()
+    var v_entities = world.query_entities(v_mask)
+    var v_slot = 0
+    for vi in range(len(v_entities)):
+        if v_slot >= MAX_VEHICLE_AUDIO_SLOTS:
+            break
+        var ve = v_entities[vi]
+        var vc_opt = world.get_ptr[VehicleComponent](ve)
+        if not vc_opt:
+            continue
+        var vpos = Vec3()
+        var vgt_opt = world.get_ptr[GlobalTransform](ve)
+        if vgt_opt:
+            vpos = vgt_opt.value()[unsafe_offset=0].translation
+        else:
+            vpos = vc_opt.value()[unsafe_offset=0].chassis.pos
+        var tel = extract_vehicle_audio_telemetry(vc_opt.value()[unsafe_offset=0].chassis)
+        _ = server.update_vehicle_audio(v_slot, tel, vpos, True, Float32(1.0))
+        v_slot += 1
+        sync.vehicle_sync_count += 1
+    if len(v_entities) > 0:
+        for rem_slot in range(v_slot, MAX_VEHICLE_AUDIO_SLOTS):
+            _ = server.update_vehicle_audio(
+                rem_slot,
+                extract_vehicle_audio_telemetry(
+                    world.get_ptr[VehicleComponent](v_entities[0]).value()[unsafe_offset=0].chassis
+                ),
+                Vec3(),
+                False,
+                Float32(0.0),
+            )
+
 
 def _sys_audio_shutdown(
     _world_ptr: Pointer[World, MutAnyOrigin],
@@ -1272,6 +1589,9 @@ struct AudioPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
         var b_lis = app.world.bit_for[AudioListenerComponent]()
         var b_emt = app.world.bit_for[AudioEmitterComponent]()
         var b_fol = app.world.bit_for[FoleyMaterialComponent]()
+        var b_prt = app.world.bit_for[AcousticPortalComponent]()
+        var b_bio = app.world.bit_for[BiomeAudioComponent]()
+        var b_veh = app.world.bit_for[VehicleComponent]()
 
         if not _has_audio_system(app, STAGE_STARTUP, "flint.audio.startup"):
             _ = app.add_system(
@@ -1285,7 +1605,7 @@ struct AudioPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
                 STAGE_LAST,
                 "flint.audio.sync",
                 _sys_audio_sync,
-                reads=b_gt.union(b_fol),
+                reads=b_gt.union(b_fol).union(b_prt).union(b_bio).union(b_veh),
                 writes=b_lis.union(b_emt),
                 exclusive=True,
             )

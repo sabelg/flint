@@ -64,3 +64,10 @@ from flint.gameplay.inventory_save import (
     SaveSlotManager,
     register_gameplay_codecs,
 )
+from flint.gameplay.plugin import (
+    GameplayEventBus,
+    GameplayCatalogResource,
+    GameplayPlugin,
+    register_gameplay_components,
+    flush_destruction_side_effects,
+)

@@ -15,3 +15,9 @@ from flint.traversal.parkour import (
     ParkourTrajectorySample,
     ParkourSolver,
 )
+from flint.traversal.plugin import (
+    TraversalStateResource,
+    TraversalPlugin,
+    register_traversal_components,
+    register_traversal_codecs,
+)

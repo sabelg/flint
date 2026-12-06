@@ -38,7 +38,8 @@ from flint.platform.os import (
     read_bytes,
     write_file_durable,
 )
-from flint.audio.server import AudioReactiveTelemetry, AudioServer
+from flint.audio.biome_soundscape import BiomeWeatherState
+from flint.audio.server import AudioReactiveTelemetry, AudioServer, BUS_MUSIC
 from flint.assets.server import AssetServer
 from flint.sketch._assets import SketchAssetFiles, packed_entry, packed_model_entry
 from flint.render.aaa_bsdf import AAA_MAT_MAX_TEX_ID
@@ -86,9 +87,17 @@ from flint.input.plugin import InputPlugin, InputStateResource
 from flint.physics.plugin import ClothMeshComponent, RopeChainComponent
 from flint.physics.world import PhysicsWorld
 from flint.procedural.biome_scatter import BiomeScatterGraph, BiomeScatterResult
+from flint.procedural.grammar_wfc import (
+    WfcGrid3D,
+    WfcSolveResult,
+    build_wfc_settlement_mesh,
+    build_wfc_settlement_mesh_on_terrain,
+)
 from flint.procedural.sdf import SdfDcConfig, SdfGraph, contour_sdf
+from flint.procedural.terrain_graph import TerrainField
 from flint.procedural.textures import TexCanvas
 from flint.procedural.weathering import WeatheringAnalysis, WeatheringConfig, analyze_mesh_weathering
+from flint.procedural.world_recipe import WorldRecipeGraph, WorldRecipeOutput
 from flint.render.aaa_renderer import aaa_camera_basis
 from flint.render.aaa_gpu_particles import AaaParticleEmitter
 from flint.render.aaa_ibl import BakedIblEnvironment, bake_hdr_image_ibl_cubemap_and_sh9
@@ -930,6 +939,23 @@ def _sys_stage_update(
     state.cam_rig.update(state.dummy_phys, state.cam_target, safe_dt)
     _sync_camera_to_world_and_render(state, world, rstate)
 
+    # Pump managed AudioServer (listener pose, offline deterministic quantums when headless, and u_audio[4])
+    var audio_opt = resources.get_ptr_mut[AudioServer]()
+    if audio_opt:
+        ref srv = audio_opt.value()[unsafe_offset=0]
+        var cam_pos = rstate.editor_camera.eye
+        var cam_fwd = (rstate.editor_camera.target - cam_pos).normalized()
+        var cam_up = rstate.editor_camera.up.normalized()
+        var cam_right = cam_fwd.cross(cam_up).normalized()
+        srv.set_listener(cam_pos, Vec3(), cam_fwd, cam_right, cam_up)
+        if not srv.rt_running:
+            var q_frames = max(64, min(512, srv.quantum_frames))
+            var n_q = max(1, min(4, Int(safe_dt * Float32(srv.sample_rate) / Float32(q_frames) + Float32(0.5))))
+            var scratch = List[Float32](length=q_frames * 2, fill=Float32(0.0))
+            for _ in range(n_q):
+                srv.render_offline_quantum(scratch, q_frames)
+        renderer.set_audio_telemetry(srv.reactive_telemetry())
+
     var use_vk = renderer.uses_vulkan()
     for pi in range(len(state.particles)):
         ref entry = state.particles[pi]
@@ -1625,7 +1651,82 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
 
     def sync_audio_telemetry(mut self, server: AudioServer):
         """Reads live `AudioReactiveTelemetry` from `AudioServer` and streams it into `u_audio[4]`."""
-        self.set_audio_telemetry(server.latest_telemetry())
+        self.set_audio_telemetry(server.reactive_telemetry())
+
+    def enable_audio(
+        mut self,
+        start_rt: Bool = False,
+        sample_rate: Int = 48000,
+        quantum_frames: Int = 256,
+    ) -> Bool:
+        """Installs a managed `AudioServer` on `Stage3D` that automatically drives live FOA/UPOLA/Cycles
+        DSP and streams real `AudioReactiveTelemetry` into `u_audio[4]` every frame."""
+        if not self.app.resources.has[AudioServer]():
+            self.app.insert_resource[AudioServer](
+                AudioServer(sample_rate=sample_rate, quantum_frames=quantum_frames)
+            )
+        var srv_opt = self.app.resources.get_ptr_mut[AudioServer]()
+        if not srv_opt:
+            return False
+        var st_opt = self.app.resources.get_ptr[StageStateResource]()
+        var shots_or_headless = (
+            st_opt.value()[unsafe_offset=0].shots_mode
+            or st_opt.value()[unsafe_offset=0].headless_smoke
+            or st_opt.value()[unsafe_offset=0].effective_headless
+        ) if st_opt else True
+        if start_rt and not shots_or_headless and not srv_opt.value()[unsafe_offset=0].rt_running:
+            if not srv_opt.value()[unsafe_offset=0].start_realtime_thread():
+                _ = srv_opt.value()[unsafe_offset=0].start_headless_rt_thread()
+        return True
+
+    def play_cycles(
+        mut self,
+        code: String,
+        gain: Float32 = 0.85,
+        bus_id: Int = BUS_MUSIC,
+    ) -> Int:
+        """Compiles and plays a live `flint.cycles` pattern stem on `Stage3D`'s managed `AudioServer`."""
+        _ = self.enable_audio()
+        var srv_opt = self.app.resources.get_ptr_mut[AudioServer]()
+        if not srv_opt:
+            return -1
+        var sid = srv_opt.value()[unsafe_offset=0].add_cycles_stem(code, bus_id)
+        if sid >= 0:
+            _ = srv_opt.value()[unsafe_offset=0].set_cycles_stem_params(sid, gain=gain)
+        return sid
+
+    def set_biome_weather(
+        mut self,
+        weather: BiomeWeatherState,
+        enabled: Bool = True,
+        gain: Float32 = 0.85,
+    ) -> Bool:
+        """Drives `Stage3D`'s live zero-WAV FOA biome weather soundscape (wind, rain, foliage)."""
+        _ = self.enable_audio()
+        var srv_opt = self.app.resources.get_ptr_mut[AudioServer]()
+        if not srv_opt:
+            return False
+        return srv_opt.value()[unsafe_offset=0].set_biome_weather(weather, enabled, gain)
+
+    def set_room_convolution(
+        mut self,
+        rt60_sec: Float32 = 1.4,
+        predelay_ms: Float32 = 12.0,
+        wet_mix: Float32 = 0.22,
+    ) -> Bool:
+        """Installs a deterministic procedural Sabine `RT60` room IR into `Stage3D`'s UPOLA convolver."""
+        _ = self.enable_audio()
+        var srv_opt = self.app.resources.get_ptr_mut[AudioServer]()
+        if not srv_opt:
+            return False
+        return srv_opt.value()[unsafe_offset=0].install_procedural_room_ir(rt60_sec, predelay_ms, wet_mix)
+
+    def latest_audio_telemetry(self) -> AudioReactiveTelemetry:
+        """Returns the latest live `AudioReactiveTelemetry` from `Stage3D`'s managed `AudioServer`."""
+        var srv_opt = self.app.resources.get_ptr[AudioServer]()
+        if srv_opt:
+            return srv_opt.value()[unsafe_offset=0].reactive_telemetry()
+        return AudioReactiveTelemetry()
 
     def set_lut3d(mut self, lut: CubeLut3D, intensity: Float32 = 1.0) -> Int:
         """Uploads a `32^3` `.cube` 3D LUT and enables opt-in post-OETF display grading."""
@@ -2088,6 +2189,117 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
                 mesh, splats, mat, pos=pos, rot_deg=rot_deg, scale=scale, parent=parent, cast_shadows=cast_shadows, name=name
             )
         return self.add(mesh, mat, pos=pos, rot_deg=rot_deg, scale=scale, parent=parent, cast_shadows=cast_shadows, name=name)
+
+    def add_terrain_field(
+        mut self,
+        tf: TerrainField,
+        mat: StageMaterial,
+        pos: Vec3 = Vec3(0.0, 0.0, 0.0),
+        name: String = "terrain_field",
+    ) -> Int:
+        """Uploads an eroded `TerrainField` with its 4-layer `splat_u24` weights and natural albedo colors."""
+        var mesh = tf.to_native_mesh()
+        if mesh.vertex_count() < 3 or mesh.triangle_count() <= 0:
+            return -1
+        return self.add_splat_mesh(mesh, tf.splat_u24, mat, pos=pos, name=name)
+
+    def add_wfc_settlement(
+        mut self,
+        grid: WfcGrid3D,
+        res: WfcSolveResult,
+        mat: StageMaterial,
+        origin: Vec3 = Vec3(),
+        cell_size: Float32 = 6.0,
+        story_height: Float32 = 4.0,
+        name: String = "wfc_settlement",
+    ) -> Int:
+        """Synthesizes and adds a `WfcGrid3D` architectural settlement with weathering splat weights."""
+        var mesh = build_wfc_settlement_mesh(grid, res, origin, cell_size, story_height)
+        if mesh.vertex_count() < 3 or mesh.triangle_count() <= 0:
+            return -1
+        var w_an = analyze_mesh_weathering(mesh, WeatheringConfig.default(origin.y))
+        return self.add_splat_mesh(mesh, w_an.to_splat_weights_u24(), mat, name=name)
+
+    def add_wfc_settlement_on_terrain(
+        mut self,
+        grid: WfcGrid3D,
+        res: WfcSolveResult,
+        terrain: TerrainField,
+        mat: StageMaterial,
+        origin: Vec3 = Vec3(),
+        cell_size: Float32 = 6.0,
+        story_height: Float32 = 4.0,
+        max_slope: Float32 = 0.72,
+        name: String = "wfc_settlement",
+    ) -> Int:
+        """Synthesizes and adds a terrain-grounded `WfcGrid3D` settlement conforming to `terrain`."""
+        var mesh = build_wfc_settlement_mesh_on_terrain(
+            grid, res, terrain, origin, cell_size, story_height, max_slope
+        )
+        if mesh.vertex_count() < 3 or mesh.triangle_count() <= 0:
+            return -1
+        var w_an = analyze_mesh_weathering(mesh, WeatheringConfig.default(origin.y))
+        return self.add_splat_mesh(mesh, w_an.to_splat_weights_u24(), mat, name=name)
+
+    def add_world_recipe(
+        mut self,
+        mut recipe: WorldRecipeGraph,
+        terrain_mat: StageMaterial,
+        road_mat: StageMaterial,
+        river_mat: StageMaterial,
+        bridge_mat: StageMaterial,
+        settlement_mat: StageMaterial,
+        sdf_mat: StageMaterial,
+        sdf_pos: Vec3 = Vec3(),
+    ) -> WorldRecipeOutput:
+        """Evaluates `WorldRecipeGraph` and spawns terrain, roads, rivers, bridges, WFC settlement,
+        and weathered SDF props directly onto `Stage3D`."""
+        var out = recipe.evaluate()
+        if out.terrain_mesh.vertex_count() >= 3 and out.terrain_mesh.triangle_count() > 0:
+            if len(out.terrain_splats) == out.terrain_mesh.vertex_count():
+                _ = self.add_splat_mesh(out.terrain_mesh, out.terrain_splats, terrain_mat, name="recipe_terrain")
+            else:
+                _ = self.add(out.terrain_mesh, terrain_mat, name="recipe_terrain")
+        if out.road_mesh.vertex_count() >= 3 and out.road_mesh.triangle_count() > 0:
+            _ = self.add(out.road_mesh, road_mat, name="recipe_road")
+        if out.river_mesh.vertex_count() >= 3 and out.river_mesh.triangle_count() > 0:
+            _ = self.add(out.river_mesh, river_mat, name="recipe_river")
+        if out.bridge_mesh.vertex_count() >= 3 and out.bridge_mesh.triangle_count() > 0:
+            _ = self.add(out.bridge_mesh, bridge_mat, name="recipe_bridge")
+        if out.settlement_mesh.vertex_count() >= 3 and out.settlement_mesh.triangle_count() > 0:
+            if len(out.settlement_splats) == out.settlement_mesh.vertex_count():
+                _ = self.add_splat_mesh(out.settlement_mesh, out.settlement_splats, settlement_mat, name="recipe_settlement")
+            else:
+                _ = self.add(out.settlement_mesh, settlement_mat, name="recipe_settlement")
+        if out.sdf_prop_mesh.vertex_count() >= 3 and out.sdf_prop_mesh.triangle_count() > 0:
+            if len(out.sdf_splats) == out.sdf_prop_mesh.vertex_count():
+                _ = self.add_splat_mesh(out.sdf_prop_mesh, out.sdf_splats, sdf_mat, pos=sdf_pos, name="recipe_sdf_prop")
+            else:
+                _ = self.add(out.sdf_prop_mesh, sdf_mat, pos=sdf_pos, name="recipe_sdf_prop")
+        return out^
+
+    def bind_foliage_to_terrain_field(
+        mut self,
+        tf: TerrainField,
+        mut fsys: FoliageFieldSystem,
+        cam_pos: Vec3,
+        cam_fwd: Vec3,
+        frustum_cos_limit: Float32 = -0.25,
+        min_normal_y: Float32 = 0.65,
+        exclusion_threshold: Float32 = 0.15,
+    ) -> Int:
+        """Generates & uploads indirect GPU grass conforming to `tf` while automatically masking out
+        carved roads and rivers via `tf.exclusion_mask`."""
+        var disp = fsys.generate_and_cull_on_terrain_field(
+            tf,
+            cam_pos,
+            cam_fwd,
+            frustum_cos_limit=frustum_cos_limit,
+            min_normal_y=min_normal_y,
+            exclusion_threshold=exclusion_threshold,
+        )
+        var uploaded = self.set_foliage_field(disp, fsys)
+        return uploaded if uploaded > 0 else disp.total_visible_blades
 
     def add_splat_mesh(
         mut self,

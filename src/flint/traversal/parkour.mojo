@@ -273,7 +273,7 @@ struct ParkourSolver(SerializableComponent):
                         res.hand_target_l = top_hit.point - right * Float32(0.26)
                         res.hand_target_r = top_hit.point + right * Float32(0.26)
                         res.foot_target = land_foot
-                        res.surface_normal = top_hit.normal
+                        res.surface_normal = top_n
                         res.wall_tangent = fwd
                         res.obstacle_height = obs_h
                         res.obstacle_depth = self.cfg.max_vault_depth
@@ -297,7 +297,7 @@ struct ParkourSolver(SerializableComponent):
                         res.hand_target_l = top_hit.point - right * Float32(0.28)
                         res.hand_target_r = top_hit.point + right * Float32(0.28)
                         res.foot_target = stand_foot
-                        res.surface_normal = top_hit.normal
+                        res.surface_normal = top_n
                         res.wall_tangent = fwd
                         res.obstacle_height = obs_h
                         res.obstacle_depth = Float32(0.0)
@@ -338,7 +338,7 @@ struct ParkourSolver(SerializableComponent):
                         res.hand_target_l = top_hit.point - right * Float32(0.28)
                         res.hand_target_r = top_hit.point + right * Float32(0.28)
                         res.foot_target = stand_foot
-                        res.surface_normal = top_hit.normal
+                        res.surface_normal = top_n2
                         res.wall_tangent = fwd
                         res.obstacle_height = obs_h
                         res.duration_sec = self.cfg.mantle_duration
@@ -451,6 +451,44 @@ struct ParkourSolver(SerializableComponent):
             kcc.grounded = (sample.action == PARKOUR_LEDGE_MANTLE or sample.action == PARKOUR_VAULT)
         return sample
 
+    def step_with_physics(
+        mut self,
+        dt_sec: Float32,
+        mut kcc: CharacterController,
+        physics: PhysicsWorld,
+    ) -> ParkourTrajectorySample:
+        """Advances active parkour maneuver with per-tick lateral wall-continuation raycasts
+        during wall-runs so characters cleanly detach when a wall ends or is destroyed."""
+        if not self.active:
+            return ParkourTrajectorySample()
+        var is_wall_run = (
+            self.action == PARKOUR_WALL_RUN_LEFT or self.action == PARKOUR_WALL_RUN_RIGHT
+        )
+        var sample = self.step(dt_sec, kcc)
+        if is_wall_run and self.active:
+            # Verify wall still exists laterally beside character
+            var to_wall = _safe_horiz(self.wall_normal * Float32(-1.0))
+            var max_d = self.cfg.wall_run_probe_dist + kcc.cfg.radius + Float32(0.25)
+            var cont_hit = physics.raycast(
+                kcc.pos, to_wall, max_d, kcc.cfg.filter, kcc.cfg.ignore_body_id
+            )
+            var cont_nrm = (
+                _resolve_hit_normal(physics, cont_hit, to_wall)
+                if cont_hit.hit
+                else Vec3(0.0, 1.0, 0.0)
+            )
+            if (not cont_hit.hit) or abs(cont_nrm.y) > self.cfg.max_wall_normal_y:
+                # Wall ended or destroyed -> detach cleanly into airborne state
+                self.active = False
+                self.action = PARKOUR_NONE
+                kcc.grounded = False
+                sample.active = False
+            else:
+                self.hand_target_l = cont_hit.point
+                self.hand_target_r = cont_hit.point
+                self.foot_target = cont_hit.point - Vec3(0.0, 0.45, 0.0)
+        return sample
+
     def apply_to_neural_inbetween(
         self,
         sample: ParkourTrajectorySample,
@@ -460,7 +498,7 @@ struct ParkourSolver(SerializableComponent):
         neural.ragdoll_blend_weight = sample.active_pd_blend_weight
         neural.active_pd_motor_scale = sample.active_pd_motor_scale
 
-    # SerializableComponent codecs
+    # SerializableComponent codecs (complete lossless cfg + trajectory + IK/wall vectors)
     def write_bin(self, mut out: BlobWriter):
         out.boolean(self.active)
         out.integer(self.action)
@@ -470,9 +508,29 @@ struct ParkourSolver(SerializableComponent):
         out.vec3(self.apex_pos)
         out.vec3(self.end_pos)
         out.vec3(self.facing_dir)
+        out.vec3(self.hand_target_l)
+        out.vec3(self.hand_target_r)
+        out.vec3(self.foot_target)
+        out.vec3(self.wall_normal)
+        out.vec3(self.wall_tangent)
+        out.f32(self.cfg.forward_probe_dist)
+        out.f32(self.cfg.min_vault_height)
+        out.f32(self.cfg.max_vault_height)
+        out.f32(self.cfg.max_vault_depth)
+        out.f32(self.cfg.min_ledge_height)
+        out.f32(self.cfg.max_ledge_height)
+        out.f32(self.cfg.wall_run_probe_dist)
+        out.f32(self.cfg.wall_run_min_speed)
+        out.f32(self.cfg.wall_run_max_duration)
+        out.f32(self.cfg.wall_run_speed)
+        out.f32(self.cfg.mantle_duration)
+        out.f32(self.cfg.vault_duration)
+        out.f32(self.cfg.min_walkable_normal_y)
+        out.f32(self.cfg.max_wall_normal_y)
 
     @staticmethod
     def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
+        _ = version
         var p = Self()
         p.active = reader.boolean()
         p.action = reader.integer()
@@ -482,22 +540,104 @@ struct ParkourSolver(SerializableComponent):
         p.apex_pos = reader.vec3()
         p.end_pos = reader.vec3()
         p.facing_dir = _safe_horiz(reader.vec3())
+        if reader.remaining() >= 60:
+            p.hand_target_l = reader.vec3()
+            p.hand_target_r = reader.vec3()
+            p.foot_target = reader.vec3()
+            p.wall_normal = reader.vec3()
+            p.wall_tangent = reader.vec3()
+        if reader.remaining() >= 56:
+            p.cfg.forward_probe_dist = reader.f32()
+            p.cfg.min_vault_height = reader.f32()
+            p.cfg.max_vault_height = reader.f32()
+            p.cfg.max_vault_depth = reader.f32()
+            p.cfg.min_ledge_height = reader.f32()
+            p.cfg.max_ledge_height = reader.f32()
+            p.cfg.wall_run_probe_dist = reader.f32()
+            p.cfg.wall_run_min_speed = reader.f32()
+            p.cfg.wall_run_max_duration = reader.f32()
+            p.cfg.wall_run_speed = reader.f32()
+            p.cfg.mantle_duration = reader.f32()
+            p.cfg.vault_duration = reader.f32()
+            p.cfg.min_walkable_normal_y = reader.f32()
+            p.cfg.max_wall_normal_y = reader.f32()
         return p^
 
     def write_json(self) -> String:
+        def _v3(v: Vec3) -> String:
+            return "[" + String(Float64(v.x)) + "," + String(Float64(v.y)) + "," + String(Float64(v.z)) + "]"
+
         var s = String("{")
         s += '"active":' + ("true" if self.active else "false")
         s += ',"action":' + String(self.action)
         s += ',"elapsed_sec":' + String(Float64(self.elapsed_sec))
         s += ',"duration_sec":' + String(Float64(self.duration_sec))
-        s += "}"
+        s += ',"start_pos":' + _v3(self.start_pos)
+        s += ',"apex_pos":' + _v3(self.apex_pos)
+        s += ',"end_pos":' + _v3(self.end_pos)
+        s += ',"facing_dir":' + _v3(self.facing_dir)
+        s += ',"hand_target_l":' + _v3(self.hand_target_l)
+        s += ',"hand_target_r":' + _v3(self.hand_target_r)
+        s += ',"foot_target":' + _v3(self.foot_target)
+        s += ',"wall_normal":' + _v3(self.wall_normal)
+        s += ',"wall_tangent":' + _v3(self.wall_tangent)
+        s += ',"cfg":{'
+        s += '"forward_probe_dist":' + String(Float64(self.cfg.forward_probe_dist))
+        s += ',"min_vault_height":' + String(Float64(self.cfg.min_vault_height))
+        s += ',"max_vault_height":' + String(Float64(self.cfg.max_vault_height))
+        s += ',"max_vault_depth":' + String(Float64(self.cfg.max_vault_depth))
+        s += ',"min_ledge_height":' + String(Float64(self.cfg.min_ledge_height))
+        s += ',"max_ledge_height":' + String(Float64(self.cfg.max_ledge_height))
+        s += ',"wall_run_probe_dist":' + String(Float64(self.cfg.wall_run_probe_dist))
+        s += ',"wall_run_min_speed":' + String(Float64(self.cfg.wall_run_min_speed))
+        s += ',"wall_run_max_duration":' + String(Float64(self.cfg.wall_run_max_duration))
+        s += ',"wall_run_speed":' + String(Float64(self.cfg.wall_run_speed))
+        s += ',"mantle_duration":' + String(Float64(self.cfg.mantle_duration))
+        s += ',"vault_duration":' + String(Float64(self.cfg.vault_duration))
+        s += ',"min_walkable_normal_y":' + String(Float64(self.cfg.min_walkable_normal_y))
+        s += ',"max_wall_normal_y":' + String(Float64(self.cfg.max_wall_normal_y))
+        s += "}}"
         return s
 
     @staticmethod
     def read_json(doc: JsonDocument, node: Int) raises -> Self:
+        def _rv3(d: JsonDocument, n: Int, fb: Vec3) -> Vec3:
+            if n < 0 or d.array_size(n) < 3:
+                return fb
+            return Vec3(
+                Float32(d.number(d.at(n, 0), Float64(fb.x))),
+                Float32(d.number(d.at(n, 1), Float64(fb.y))),
+                Float32(d.number(d.at(n, 2), Float64(fb.z))),
+            )
+
         var p = Self()
         p.active = doc.boolean(doc.object_get(node, "active"), False)
         p.action = doc.integer(doc.object_get(node, "action"), PARKOUR_NONE)
         p.elapsed_sec = max(Float32(0.0), Float32(doc.number(doc.object_get(node, "elapsed_sec"), 0.0)))
         p.duration_sec = max(Float32(0.05), Float32(doc.number(doc.object_get(node, "duration_sec"), 0.5)))
+        p.start_pos = _rv3(doc, doc.object_get(node, "start_pos"), Vec3())
+        p.apex_pos = _rv3(doc, doc.object_get(node, "apex_pos"), Vec3())
+        p.end_pos = _rv3(doc, doc.object_get(node, "end_pos"), Vec3())
+        p.facing_dir = _safe_horiz(_rv3(doc, doc.object_get(node, "facing_dir"), Vec3(0.0, 0.0, 1.0)))
+        p.hand_target_l = _rv3(doc, doc.object_get(node, "hand_target_l"), Vec3())
+        p.hand_target_r = _rv3(doc, doc.object_get(node, "hand_target_r"), Vec3())
+        p.foot_target = _rv3(doc, doc.object_get(node, "foot_target"), Vec3())
+        p.wall_normal = _rv3(doc, doc.object_get(node, "wall_normal"), Vec3(0.0, 1.0, 0.0))
+        p.wall_tangent = _rv3(doc, doc.object_get(node, "wall_tangent"), Vec3(0.0, 0.0, 1.0))
+        var cn = doc.object_get(node, "cfg")
+        if cn >= 0:
+            p.cfg.forward_probe_dist = Float32(doc.number(doc.object_get(cn, "forward_probe_dist"), 1.15))
+            p.cfg.min_vault_height = Float32(doc.number(doc.object_get(cn, "min_vault_height"), 0.50))
+            p.cfg.max_vault_height = Float32(doc.number(doc.object_get(cn, "max_vault_height"), 1.35))
+            p.cfg.max_vault_depth = Float32(doc.number(doc.object_get(cn, "max_vault_depth"), 1.15))
+            p.cfg.min_ledge_height = Float32(doc.number(doc.object_get(cn, "min_ledge_height"), 1.15))
+            p.cfg.max_ledge_height = Float32(doc.number(doc.object_get(cn, "max_ledge_height"), 2.65))
+            p.cfg.wall_run_probe_dist = Float32(doc.number(doc.object_get(cn, "wall_run_probe_dist"), 0.90))
+            p.cfg.wall_run_min_speed = Float32(doc.number(doc.object_get(cn, "wall_run_min_speed"), 3.0))
+            p.cfg.wall_run_max_duration = Float32(doc.number(doc.object_get(cn, "wall_run_max_duration"), 1.40))
+            p.cfg.wall_run_speed = Float32(doc.number(doc.object_get(cn, "wall_run_speed"), 6.5))
+            p.cfg.mantle_duration = Float32(doc.number(doc.object_get(cn, "mantle_duration"), 0.52))
+            p.cfg.vault_duration = Float32(doc.number(doc.object_get(cn, "vault_duration"), 0.40))
+            p.cfg.min_walkable_normal_y = Float32(doc.number(doc.object_get(cn, "min_walkable_normal_y"), 0.70))
+            p.cfg.max_wall_normal_y = Float32(doc.number(doc.object_get(cn, "max_wall_normal_y"), 0.28))
         return p^

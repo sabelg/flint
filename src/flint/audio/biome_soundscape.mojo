@@ -64,7 +64,8 @@ struct BiomeWeatherState(Copyable, ImplicitlyCopyable, Movable):
 
 
 struct BiomeSoundscapeGenerator(Movable):
-    """Zero-WAV procedural wind, rain, foliage-rustle, and puddle-splash generator."""
+    """Zero-WAV procedural wind, rain, foliage-rustle, and puddle-splash generator.
+    Updates `CytomicSVF` coefficients at a 32-sample control sub-block rate (zero 48 kHz `tan()`)."""
     var sample_rate: Float32
     var granular: GranularBiomeSynth
     var wind_svf: CytomicSVF
@@ -76,6 +77,11 @@ struct BiomeSoundscapeGenerator(Movable):
     var rng: DetRng
     var gust_phase: Float32
     var drop_accum: Float32
+    var ctrl_interval: Int
+    var ctrl_counter: Int
+    var cur_gust_mod: Float32
+    var gust_mod_step: Float32
+    var svf_update_count: Int
 
     def __init__(out self, sample_rate: Float32 = 48000.0, seed: UInt64 = 0xB10E50AD):
         var sr = _clamp_fin(sample_rate, 8000.0, 192000.0, 48000.0)
@@ -90,34 +96,56 @@ struct BiomeSoundscapeGenerator(Movable):
         self.rng = DetRng(seed if seed != UInt64(0) else UInt64(1))
         self.gust_phase = 0.0
         self.drop_accum = 0.0
+        self.ctrl_interval = 32
+        self.ctrl_counter = 0
+        self.cur_gust_mod = 1.0
+        self.gust_mod_step = 0.0
+        self.svf_update_count = 0
+
+    def _update_control_rate(mut self, wind_spd: Float32, gust: Float32):
+        """Control-rate (every 32 samples) SVF & gust LFO coefficient update — zero per-sample `tan()`/`sin()`."""
+        var next_phase = self.gust_phase + (Float32(0.18 + 0.35 * gust) * Float32(self.ctrl_interval)) / self.sample_rate
+        if next_phase >= Float32(1.0):
+            next_phase -= Float32(1.0)
+        var g0 = Float32(1.0) + gust * Float32(0.45) * sin(DSP_TAU * self.gust_phase)
+        var g1 = Float32(1.0) + gust * Float32(0.45) * sin(DSP_TAU * next_phase)
+        self.cur_gust_mod = g0
+        self.gust_mod_step = (g1 - g0) * (Float32(1.0) / Float32(max(1, self.ctrl_interval)))
+        self.gust_phase = next_phase
+
+        var eff_wind = wind_spd * g0
+        var wind_norm = min(Float32(1.0), eff_wind / Float32(25.0))
+        var wind_fc = Float32(140.0) + wind_norm * Float32(620.0)
+        var rustle_fc = Float32(1400.0) + wind_norm * Float32(2800.0)
+        self.wind_svf.set_params(wind_fc, Float32(1.6) + gust * Float32(1.4), self.sample_rate)
+        self.rustle_svf.set_params(rustle_fc, Float32(0.95), self.sample_rate)
+        self.svf_update_count += 1
 
     def _step_components(mut self, weather: BiomeWeatherState) -> Tuple[Float32, Float32, Float32]:
-        """Returns `(wind_sample, foliage_sample, rain_sample)` for one audio frame."""
+        """Returns `(wind_sample, foliage_sample, rain_sample)` for one audio frame (zero per-sample `tan()`)."""
         var wind_spd = _clamp_fin(weather.wind_speed_mps, 0.0, 40.0, 0.0)
         var gust = _clamp_fin(weather.gustiness, 0.0, 1.0, 0.0)
         var rain = _clamp_fin(weather.rain_intensity, 0.0, 1.0, 0.0)
         var foliage = _clamp_fin(weather.foliage_density, 0.0, 1.0, 0.0)
         var wet = _clamp_fin(weather.wetness, 0.0, 1.0, 0.0)
 
-        # Slow traveling-gust LFO
-        self.gust_phase += Float32(0.18 + 0.35 * gust) / self.sample_rate
-        if self.gust_phase >= Float32(1.0):
-            self.gust_phase -= Float32(1.0)
-        var gust_mod = Float32(1.0) + gust * Float32(0.45) * sin(DSP_TAU * self.gust_phase)
+        # Control-rate SVF & gust update every 32 samples (1.5 kHz @ 48 kHz)
+        if self.ctrl_counter <= 0:
+            self._update_control_rate(wind_spd, gust)
+            self.ctrl_counter = self.ctrl_interval
+        self.ctrl_counter -= 1
+        var gust_mod = self.cur_gust_mod
+        self.cur_gust_mod += self.gust_mod_step
         var eff_wind = wind_spd * gust_mod
         var wind_norm = min(Float32(1.0), eff_wind / Float32(25.0))
 
         # 1. Aeolian wind (Strouhal bandpass resonance + granular atmospheric bed)
-        var wind_fc = Float32(140.0) + wind_norm * Float32(620.0)
-        self.wind_svf.set_params(wind_fc, Float32(1.6) + gust * Float32(1.4), self.sample_rate)
         var w_noise = self.pink_wind.next()
         var w_bp = self.wind_svf.process(w_noise)
         var gran = self.granular.step(wind_norm * Float32(1.2) + rain * Float32(0.5))
         var wind_s = soft_clip_tanh((w_bp * Float32(0.65) + gran * Float32(0.35)) * (Float32(0.08) + wind_norm * Float32(0.75)))
 
         # 2. Foliage rustle (high-frequency shimmering scaled by wind & canopy density)
-        var rustle_fc = Float32(1400.0) + wind_norm * Float32(2800.0)
-        self.rustle_svf.set_params(rustle_fc, Float32(0.95), self.sample_rate)
         var r_raw = self.pink_rustle.next()
         var r_filt = self.rustle_svf.process(r_raw)
         var rustle_gain = foliage * (Float32(0.04) + wind_norm * Float32(0.65) + rain * Float32(0.25))
@@ -172,17 +200,18 @@ struct BiomeSoundscapeGenerator(Movable):
 
     def render_foa(mut self, weather: BiomeWeatherState, mut bus: FoaBus):
         """Encodes wind (along `wind_dir`), overhead rain (`+Y`), and diffuse foliage into 4-ch FOA."""
-        var g_wind = foa_encode_dir(weather.wind_dir)
-        var g_rain = foa_encode_dir(Vec3(0.0, 1.0, 0.0))
-        var g_fol_l = foa_encode_dir(Vec3(-1.0, 0.25, 0.0))
-        var g_fol_r = foa_encode_dir(Vec3(1.0, 0.25, 0.0))
-        for i in range(bus.frames):
+        self.render_foa_frames(weather, bus, bus.frames, Float32(1.0))
+
+    def render_foa_frames(mut self, weather: BiomeWeatherState, mut bus: FoaBus, frames: Int, gain: Float32 = 1.0):
+        """RT-safe zero-alloc FOA biome weather synthesis for `frames <= bus.frames`."""
+        var n = min(bus.frames, max(0, frames))
+        var g = _clamp_fin(gain, 0.0, 4.0, 1.0)
+        var g_wind = foa_encode_dir(weather.wind_dir) * g
+        var g_rain = foa_encode_dir(Vec3(0.0, 1.0, 0.0)) * g
+        var g_fol = (foa_encode_dir(Vec3(-1.0, 0.25, 0.0)) + foa_encode_dir(Vec3(1.0, 0.25, 0.0))) * (g * Float32(0.5))
+        for i in range(n):
             var comp = self._step_components(weather)
-            var frame = (
-                g_wind * comp[0]
-                + g_rain * comp[2]
-                + (g_fol_l + g_fol_r) * (comp[1] * Float32(0.5))
-            )
+            var frame = g_wind * comp[0] + g_rain * comp[2] + g_fol * comp[1]
             bus.add_frame(i, frame)
 
 
@@ -226,13 +255,22 @@ def extract_vehicle_audio_telemetry(chassis: VehicleChassis) -> VehicleAudioTele
 
 
 struct VehicleSoundscapeGenerator(Movable):
-    """Zero-WAV vehicle engine, tire-slip screech, and road-rumble synth coupled to `VehicleChassis`."""
+    """Zero-WAV vehicle engine, tire-slip screech, and road-rumble synth coupled to `VehicleChassis`.
+    Updates screech SVF and oscillator recurrence at a 32-sample control rate (zero per-sample `tan()`/`sin()`)."""
     var sample_rate: Float32
     var engine: VehicleHarmonicSynth
     var screech_svf: CytomicSVF
     var rumble_svf: CytomicSVF
     var pink: PinkNoise
     var screech_phase: Float32
+    var ctrl_interval: Int
+    var ctrl_counter: Int
+    var osc_re: Float32
+    var osc_im: Float32
+    var osc_cos: Float32
+    var osc_sin: Float32
+    var last_screech_hz: Float32
+    var svf_update_count: Int
 
     def __init__(out self, sample_rate: Float32 = 48000.0):
         var sr = _clamp_fin(sample_rate, 8000.0, 192000.0, 48000.0)
@@ -242,6 +280,15 @@ struct VehicleSoundscapeGenerator(Movable):
         self.rumble_svf = CytomicSVF(110.0, 0.9, sr)
         self.pink = PinkNoise()
         self.screech_phase = 0.0
+        self.ctrl_interval = 32
+        self.ctrl_counter = 0
+        self.osc_re = 1.0
+        self.osc_im = 0.0
+        var w = DSP_TAU * Float32(1650.0) / sr
+        self.osc_cos = cos(w)
+        self.osc_sin = sin(w)
+        self.last_screech_hz = 1650.0
+        self.svf_update_count = 0
 
     def step_telemetry(mut self, tel: VehicleAudioTelemetry) -> Float32:
         var eng = self.engine.step(tel.engine_rpm, tel.throttle_load) * Float32(0.55)
@@ -254,12 +301,31 @@ struct VehicleSoundscapeGenerator(Movable):
             var rumble = self.rumble_svf.process(p) * (min(Float32(1.0), tel.vehicle_speed_mps / Float32(35.0)) * Float32(0.28))
             var slip_excess = max(Float32(0.0), tel.max_tire_slip - Float32(0.12))
             if slip_excess > Float32(0.0) and speed_gate > Float32(0.05):
-                var screech_hz = Float32(1150.0) + min(Float32(1.0), slip_excess) * Float32(950.0)
-                self.screech_svf.set_params(screech_hz, Float32(4.8), self.sample_rate)
-                self.screech_phase += screech_hz / self.sample_rate
-                if self.screech_phase >= Float32(1.0):
-                    self.screech_phase -= Float32(1.0)
-                var squeal_osc = sin(DSP_TAU * self.screech_phase) * Float32(0.35)
+                if self.ctrl_counter <= 0:
+                    var screech_hz = Float32(1150.0) + min(Float32(1.0), slip_excess) * Float32(950.0)
+                    if abs(screech_hz - self.last_screech_hz) > Float32(2.0) or self.svf_update_count == 0:
+                        self.screech_svf.set_params(screech_hz, Float32(4.8), self.sample_rate)
+                        var w = DSP_TAU * screech_hz / self.sample_rate
+                        self.osc_cos = cos(w)
+                        self.osc_sin = sin(w)
+                        self.last_screech_hz = screech_hz
+                        self.svf_update_count += 1
+                    # Renormalize quadrature oscillator once per 32 samples to prevent drift
+                    var r2 = self.osc_re * self.osc_re + self.osc_im * self.osc_im
+                    if r2 > Float32(1.0e-6):
+                        var inv_r = Float32(1.0) / sqrt(r2)
+                        self.osc_re *= inv_r
+                        self.osc_im *= inv_r
+                    else:
+                        self.osc_re = 1.0
+                        self.osc_im = 0.0
+                    self.ctrl_counter = self.ctrl_interval
+                self.ctrl_counter -= 1
+                var next_re = self.osc_re * self.osc_cos - self.osc_im * self.osc_sin
+                var next_im = self.osc_re * self.osc_sin + self.osc_im * self.osc_cos
+                self.osc_re = next_re
+                self.osc_im = next_im
+                var squeal_osc = self.osc_im * Float32(0.35)
                 var scrub = self.screech_svf.process(p + squeal_osc)
                 tire_s = scrub * min(Float32(0.85), slip_excess * Float32(1.4)) * speed_gate
             var jolt = min(Float32(0.4), tel.suspension_jolt * Float32(0.08)) * rumble

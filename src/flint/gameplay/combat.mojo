@@ -176,6 +176,8 @@ struct CombatStateComponent(SerializableComponent):
         s += ',"max_hp":' + _f32_str(self.max_hp)
         s += ',"poise":' + _f32_str(self.poise)
         s += ',"max_poise":' + _f32_str(self.max_poise)
+        s += ',"poise_regen_per_sec":' + _f32_str(self.poise_regen_per_sec)
+        s += ',"poise_regen_delay_ticks":' + String(self.poise_regen_delay_ticks)
         s += ',"iframe_ticks":' + String(self.iframe_ticks)
         s += ',"hitstop_ticks":' + String(self.hitstop_ticks)
         s += ',"stagger_ticks":' + String(self.stagger_ticks)
@@ -186,7 +188,14 @@ struct CombatStateComponent(SerializableComponent):
         s += ',"is_dead":' + ("true" if self.is_dead else "false")
         s += ',"team":' + String(self.team)
         s += ',"last_hit_attack_id":' + String(self.last_hit_attack_id)
-        s += "}"
+        s += ',"damage_table":{"multipliers":['
+        for i in range(DMG_TYPE_COUNT):
+            if i > 0:
+                s += ","
+            s += _f32_str(self.damage_table.multipliers[i])
+        s += '],"crit_multiplier":' + _f32_str(self.damage_table.crit_multiplier)
+        s += ',"poise_resistance":' + _f32_str(self.damage_table.poise_resistance)
+        s += "}}"
         return s
 
     @staticmethod
@@ -196,6 +205,8 @@ struct CombatStateComponent(SerializableComponent):
         c.max_hp = max(Float32(1.0), Float32(doc.number(doc.object_get(node, "max_hp"), 100.0)))
         c.poise = Float32(doc.number(doc.object_get(node, "poise"), 50.0))
         c.max_poise = max(Float32(1.0), Float32(doc.number(doc.object_get(node, "max_poise"), 50.0)))
+        c.poise_regen_per_sec = max(Float32(0.0), Float32(doc.number(doc.object_get(node, "poise_regen_per_sec"), 12.0)))
+        c.poise_regen_delay_ticks = max(0, doc.integer(doc.object_get(node, "poise_regen_delay_ticks"), 0))
         c.iframe_ticks = max(0, doc.integer(doc.object_get(node, "iframe_ticks"), 0))
         c.hitstop_ticks = max(0, doc.integer(doc.object_get(node, "hitstop_ticks"), 0))
         c.stagger_ticks = max(0, doc.integer(doc.object_get(node, "stagger_ticks"), 0))
@@ -206,6 +217,19 @@ struct CombatStateComponent(SerializableComponent):
         c.is_dead = doc.boolean(doc.object_get(node, "is_dead"), False)
         c.team = doc.integer(doc.object_get(node, "team"), 0)
         c.last_hit_attack_id = doc.u64(doc.object_get(node, "last_hit_attack_id"), UInt64(0))
+        var dt_node = doc.object_get(node, "damage_table")
+        if dt_node >= 0:
+            var m_arr = doc.object_get(dt_node, "multipliers")
+            if m_arr >= 0:
+                var mn = min(DMG_TYPE_COUNT, doc.array_size(m_arr))
+                for i in range(mn):
+                    c.damage_table.set_multiplier(i, Float32(doc.number(doc.at(m_arr, i), 1.0)))
+            c.damage_table.crit_multiplier = max(
+                Float32(1.0), Float32(doc.number(doc.object_get(dt_node, "crit_multiplier"), 1.5))
+            )
+            c.damage_table.poise_resistance = max(
+                Float32(0.05), Float32(doc.number(doc.object_get(dt_node, "poise_resistance"), 1.0))
+            )
         return c^
 
 
@@ -304,12 +328,17 @@ struct HitboxComponent(SerializableComponent):
         s += ',"owner_entity":' + String(self.owner_entity)
         s += ',"attack_id":' + String(self.attack_id)
         s += ',"team":' + String(self.team)
+        s += ',"local_offset":[' + _f32_str(self.local_offset.x) + "," + _f32_str(self.local_offset.y) + "," + _f32_str(self.local_offset.z) + "]"
         s += ',"radius":' + _f32_str(self.radius)
         s += ',"base_damage":' + _f32_str(self.base_damage)
         s += ',"poise_damage":' + _f32_str(self.poise_damage)
         s += ',"damage_type":' + String(self.damage_type)
+        s += ',"knockback_impulse":' + _f32_str(self.knockback_impulse)
         s += ',"hitstop_ticks":' + String(self.hitstop_ticks)
         s += ',"iframe_grant_ticks":' + String(self.iframe_grant_ticks)
+        s += ',"active_start_tick":' + String(self.active_start_tick)
+        s += ',"active_end_tick":' + String(self.active_end_tick)
+        s += ',"chain_tick":' + String(self.chain_tick)
         s += "}"
         return s
 
@@ -320,12 +349,23 @@ struct HitboxComponent(SerializableComponent):
         h.owner_entity = doc.integer(doc.object_get(node, "owner_entity"), -1)
         h.attack_id = doc.u64(doc.object_get(node, "attack_id"), UInt64(1))
         h.team = doc.integer(doc.object_get(node, "team"), 0)
+        var lo_arr = doc.object_get(node, "local_offset")
+        if lo_arr >= 0 and doc.array_size(lo_arr) >= 3:
+            h.local_offset = Vec3(
+                Float32(doc.number(doc.at(lo_arr, 0), 0.0)),
+                Float32(doc.number(doc.at(lo_arr, 1), 1.0)),
+                Float32(doc.number(doc.at(lo_arr, 2), 0.8)),
+            )
         h.radius = max(Float32(0.05), Float32(doc.number(doc.object_get(node, "radius"), 0.65)))
         h.base_damage = max(Float32(0.0), Float32(doc.number(doc.object_get(node, "base_damage"), 25.0)))
         h.poise_damage = max(Float32(0.0), Float32(doc.number(doc.object_get(node, "poise_damage"), 30.0)))
         h.damage_type = doc.integer(doc.object_get(node, "damage_type"), DMG_PHYSICAL)
+        h.knockback_impulse = max(Float32(0.0), Float32(doc.number(doc.object_get(node, "knockback_impulse"), 6.0)))
         h.hitstop_ticks = max(0, doc.integer(doc.object_get(node, "hitstop_ticks"), 4))
         h.iframe_grant_ticks = max(0, doc.integer(doc.object_get(node, "iframe_grant_ticks"), 12))
+        h.active_start_tick = max(0, doc.integer(doc.object_get(node, "active_start_tick"), 4))
+        h.active_end_tick = max(0, doc.integer(doc.object_get(node, "active_end_tick"), 10))
+        h.chain_tick = max(0, doc.integer(doc.object_get(node, "chain_tick"), 14))
         return h^
 
 
@@ -371,6 +411,7 @@ struct HurtboxComponent(SerializableComponent):
     def write_json(self) -> String:
         var s = String("{")
         s += '"enabled":' + ("true" if self.enabled else "false")
+        s += ',"local_offset":[' + _f32_str(self.local_offset.x) + "," + _f32_str(self.local_offset.y) + "," + _f32_str(self.local_offset.z) + "]"
         s += ',"radius":' + _f32_str(self.radius)
         s += ',"damage_multiplier":' + _f32_str(self.damage_multiplier)
         s += ',"poise_multiplier":' + _f32_str(self.poise_multiplier)
@@ -381,6 +422,13 @@ struct HurtboxComponent(SerializableComponent):
     def read_json(doc: JsonDocument, node: Int) raises -> Self:
         var h = Self()
         h.enabled = doc.boolean(doc.object_get(node, "enabled"), True)
+        var lo_arr = doc.object_get(node, "local_offset")
+        if lo_arr >= 0 and doc.array_size(lo_arr) >= 3:
+            h.local_offset = Vec3(
+                Float32(doc.number(doc.at(lo_arr, 0), 0.0)),
+                Float32(doc.number(doc.at(lo_arr, 1), 0.9)),
+                Float32(doc.number(doc.at(lo_arr, 2), 0.0)),
+            )
         h.radius = max(Float32(0.05), Float32(doc.number(doc.object_get(node, "radius"), 0.5)))
         h.damage_multiplier = max(Float32(0.0), Float32(doc.number(doc.object_get(node, "damage_multiplier"), 1.0)))
         h.poise_multiplier = max(Float32(0.0), Float32(doc.number(doc.object_get(node, "poise_multiplier"), 1.0)))
