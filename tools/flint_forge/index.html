@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#0d1822">
+  <title>Flint Forge — Zero-Backend WebGPU #remix= &amp; #ghost= Gallery</title>
+  <style>
+    :root { --bg:#0d1822; --panel:#142330; --ink:#faf1dc; --muted:#9fb2bc; --accent:#fbcb80; --line:#233849; }
+    * { box-sizing:border-box; }
+    body { margin:0; background:var(--bg); color:var(--ink); font:0.95rem/1.5 system-ui,-apple-system,sans-serif; }
+    header { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:1rem; padding:1.2rem clamp(1rem,4vw,2.5rem); border-bottom:1px solid var(--line); }
+    header h1 { margin:0; font-family:Georgia,serif; font-weight:400; font-size:clamp(1.7rem,4vw,2.6rem); }
+    header nav { display:flex; gap:1rem; flex-wrap:wrap; }
+    header a { color:var(--accent); text-decoration:none; }
+    header a:hover { text-decoration:underline; }
+    main { max-width:74rem; margin:auto; padding:1.5rem clamp(1rem,4vw,2.5rem) 3rem; display:grid; gap:1.8rem; }
+    .hero-grid { display:grid; grid-template-columns:minmax(0,1.55fr) minmax(260px,1fr); gap:1.4rem; }
+    @media (max-width:860px) { .hero-grid { grid-template-columns:1fr; } }
+    .panel { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:1rem 1.2rem; }
+    #forge-canvas { width:100%; height:auto; display:block; border-radius:8px; border:1px solid var(--line); background:#0a131c; }
+    .status-bar { margin-top:.6rem; font:0.8rem/1.4 ui-monospace,monospace; color:var(--muted); }
+    .controls { display:grid; gap:.65rem; }
+    .controls label { display:grid; grid-template-columns:1fr auto; gap:.35rem; align-items:center; font-size:.86rem; color:var(--muted); }
+    .controls input[type="range"], .controls input[type="number"], .controls select { width:100%; grid-column:1 / -1; accent-color:var(--accent); }
+    .controls input[type="number"], .controls select, .hash-input { background:#0b151e; color:var(--ink); border:1px solid var(--line); border-radius:6px; padding:.4rem .55rem; }
+    .presets { display:flex; flex-wrap:wrap; gap:.45rem; margin-bottom:.75rem; }
+    .preset-btn, .btn { background:#1d3244; color:var(--ink); border:1px solid var(--line); border-radius:6px; padding:.45rem .75rem; cursor:pointer; font-size:.84rem; }
+    .btn-primary { background:var(--accent); color:#152028; font-weight:650; border-color:var(--accent); }
+    .dvr-bar { display:flex; flex-wrap:wrap; align-items:center; gap:.75rem; margin-top:.8rem; padding-top:.8rem; border-top:1px solid var(--line); }
+    .forge-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(230px,1fr)); gap:1rem; }
+    .forge-card { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:1rem; display:flex; flex-direction:column; justify-content:space-between; }
+    .forge-card a { color:inherit; text-decoration:none; }
+    .forge-card h3 { margin:.35rem 0 .25rem; font-family:Georgia,serif; font-weight:400; font-size:1.35rem; }
+    .forge-card p { margin:0; color:var(--muted); font-size:.88rem; }
+    .card-tag { font-size:.74rem; text-transform:uppercase; letter-spacing:.05em; color:var(--accent); }
+    .card-meta { margin-top:.75rem; font-size:.78rem; color:var(--muted); }
+    pre { margin:.5rem 0 0; padding:.7rem; background:#091119; border:1px solid var(--line); border-radius:6px; overflow:auto; font-size:.78rem; color:#d7e5ea; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>Flint Forge</h1>
+      <div style="color:#9fb2bc;font-size:.86rem">&lt;250 KiB Procedural WebGPU <code>#remix=</code> Worlds · 55 KiB Spatial AudioWorklet v2 · 30s 3D DVR Cinema</div>
+    </div>
+    <nav aria-label="Flint Forge Navigation">
+      <a href="../../examples/art_gallery/index.html">&larr; Flint Art Gallery</a>
+      <a href="#remix-lab">#remix= Lab</a>
+      <a href="#gallery">&lt;flint-stage&gt; Gallery</a>
+    </nav>
+  </header>
+
+  <main>
+    <section id="remix-lab" class="hero-grid" aria-label="Interactive Procedural Remix Studio">
+      <div class="panel">
+        <canvas id="forge-canvas" width="760" height="440"></canvas>
+        <div id="forge-status" class="status-bar">Booting procedural runtime...</div>
+        <div class="dvr-bar">
+          <button id="btn-load-demo-ghost" class="btn btn-primary" type="button">Load #ghost= Race</button>
+          <span id="forge-ghost-status" style="font-size:.82rem;color:#9fb2bc">No ghost loaded</span>
+          <label style="display:flex;align-items:center;gap:.5rem;margin-left:auto;font-size:.82rem;color:#9fb2bc">
+            30s DVR
+            <input id="forge-dvr-range" type="range" min="0" max="30" step="0.5" value="30" style="width:140px">
+          </label>
+          <span id="forge-dvr-label" style="font:0.78rem ui-monospace,monospace;color:#fbcb80">LIVE</span>
+          <button id="btn-fork-here" class="btn" type="button">Fork Here</button>
+        </div>
+      </div>
+
+      <aside class="panel">
+        <div class="presets" id="forge-presets"></div>
+        <div class="controls">
+          <label>Seed <input id="ctrl-seed" type="number" min="1" max="999999" value="1337"></label>
+          <label>Biome
+            <select id="ctrl-biome">
+              <option value="0">0 · Fjord</option>
+              <option value="1">1 · Canyon</option>
+              <option value="2">2 · Meadow</option>
+              <option value="3">3 · Volcanic</option>
+            </select>
+          </label>
+          <label>Height Scale <input id="ctrl-height" type="range" min="4" max="32" step="0.5" value="14"></label>
+          <label>Hydraulic Erosion <input id="ctrl-erosion" type="range" min="0" max="1" step="0.05" value="0.45"></label>
+          <label>River Meander <input id="ctrl-meander" type="range" min="0" max="1" step="0.05" value="0.35"></label>
+          <label>SDF Rocks <input id="ctrl-rocks" type="range" min="0" max="32" step="1" value="10"></label>
+          <label>SDF Arches <input id="ctrl-arches" type="range" min="0" max="8" step="1" value="2"></label>
+          <label>Scatter Density <input id="ctrl-scatter" type="range" min="0" max="1" step="0.05" value="0.65"></label>
+          <label>Wind Strength <input id="ctrl-wind" type="range" min="0" max="1.5" step="0.05" value="0.45"></label>
+          <label>Lookdev (.flook)
+            <select id="ctrl-look">
+              <option value="natural">Natural PBR</option>
+              <option value="painterly_ink">Painterly Crease-Ink</option>
+              <option value="twilight_amber">Twilight Amber</option>
+              <option value="frost_slate">Frost Slate</option>
+            </select>
+          </label>
+          <label>Shareable #remix= Hash
+            <input id="forge-hash-out" class="hash-input" type="text" readonly>
+          </label>
+        </div>
+      </aside>
+    </section>
+
+    <section id="gallery" aria-label="Flint Stage Live Embeds">
+      <h2 style="margin:0 0 .8rem;font-family:Georgia,serif;font-weight:400;font-size:1.7rem">&lt;flint-stage&gt; Live WebGPU Gallery &amp; Embeds</h2>
+      <div id="forge-gallery-grid" class="forge-grid"></div>
+      <div class="panel" style="margin-top:1rem">
+        <div style="font-size:.84rem;color:#9fb2bc">Zero-npm <code>&lt;flint-stage&gt;</code> embed snippet (no COOP/COEP headers required):</div>
+        <pre id="forge-embed-code"></pre>
+      </div>
+    </section>
+  </main>
+
+  <script src="../sketch_webgpu_compute.js"></script>
+  <script src="./forge.js"></script>
+</body>
+</html>

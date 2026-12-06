@@ -63,6 +63,13 @@ comptime WASM_PARAM_REVERB_FEEDBACK: Int = 5
 comptime WASM_PARAM_REVERB_DAMP: Int = 6
 comptime WASM_PARAM_PATTERN_ENABLED: Int = 7
 comptime WASM_PARAM_QOA_GAIN: Int = 8
+comptime WASM_PARAM_WIND_SPEED: Int = 9
+comptime WASM_PARAM_RAIN_INTENSITY: Int = 10
+comptime WASM_PARAM_FOLIAGE_DENSITY: Int = 11
+comptime WASM_PARAM_VEHICLE_RPM: Int = 12
+comptime WASM_PARAM_VEHICLE_THROTTLE: Int = 13
+comptime WASM_PARAM_VEHICLE_SLIP: Int = 14
+comptime WASM_PARAM_FOA_GAIN: Int = 15
 comptime WASM_PARAM_CTRL_BASE: Int = 16  # 16..31 -> reactive ctrl[0..15]
 
 # Telemetry float indices returned by `flint_audio_get_telemetry`
@@ -215,6 +222,11 @@ struct WasmSynthVoice(Copyable, Movable):
     var modes: Array[ModalResonator, 6]
     var mode_count: Int
     var noise_seed: Int
+    var is_spatial: Bool
+    var foa_w: Float32
+    var foa_y: Float32
+    var foa_z: Float32
+    var foa_x: Float32
 
     def __init__(out self):
         self.active = False
@@ -234,6 +246,11 @@ struct WasmSynthVoice(Copyable, Movable):
         self.modes = Array[ModalResonator, 6](fill=ModalResonator())
         self.mode_count = 0
         self.noise_seed = 0
+        self.is_spatial = False
+        self.foa_w = 1.0
+        self.foa_y = 0.0
+        self.foa_z = 0.0
+        self.foa_x = 1.0
 
     def trigger(
         mut self,
@@ -265,6 +282,11 @@ struct WasmSynthVoice(Copyable, Movable):
         self.phase1 = 0.0
         self.noise_seed = seed
         self.mode_count = 0
+        self.is_spatial = False
+        self.foa_w = 1.0
+        self.foa_y = 0.0
+        self.foa_z = 0.0
+        self.foa_x = 1.0
 
         var q = Float32(0.707) + _w_clamp(resonance, 0.0, 1.0, 0.15) * Float32(10.0)
         var fc = _w_clamp(cutoff_hz, 80.0, sr * Float32(0.45), 6000.0)
@@ -771,8 +793,288 @@ struct WasmQoaStream(Copyable, Movable):
         return (out_l, out_r)
 
 
+@always_inline
+def _w_foa_dir_gains(dx: Float32, dy: Float32, dz: Float32) -> Tuple[Float32, Float32, Float32, Float32]:
+    """ACN/SN3D `(W, Y, Z, X)` gains from right-handed Y-up world direction (`+X=right, +Y=up, -Z=fwd`)."""
+    var x = dx if isfinite(dx) else Float32(0.0)
+    var y = dy if isfinite(dy) else Float32(0.0)
+    var z = dz if isfinite(dz) else Float32(-1.0)
+    var l2 = x * x + y * y + z * z
+    if l2 <= Float32(1e-10):
+        return (Float32(1.0), Float32(0.0), Float32(0.0), Float32(1.0))
+    var inv = Float32(1.0) / sqrt(l2)
+    # Ambisonic SN3D: W=1, Y=left(-ux), Z=up(uy), X=front(-uz)
+    return (Float32(1.0), -x * inv, y * inv, -z * inv)
+
+
+struct WasmFoaSpatializer(Copyable, Movable):
+    """Zero-allocation 4-channel ACN/SN3D FOA soundfield rotator & stereo/ITD decoder."""
+    var listener_qx: Float32
+    var listener_qy: Float32
+    var listener_qz: Float32
+    var listener_qw: Float32
+    var foa_gain: Float32
+    var itd_l: Array[Float32, 32]
+    var itd_r: Array[Float32, 32]
+    var itd_idx: Int
+    var last_foa_energy: Float32
+
+    def __init__(out self):
+        self.listener_qx = 0.0
+        self.listener_qy = 0.0
+        self.listener_qz = 0.0
+        self.listener_qw = 1.0
+        self.foa_gain = 1.0
+        self.itd_l = Array[Float32, 32](fill=0.0)
+        self.itd_r = Array[Float32, 32](fill=0.0)
+        self.itd_idx = 0
+        self.last_foa_energy = 0.0
+
+    def reset(mut self):
+        self.listener_qx = 0.0
+        self.listener_qy = 0.0
+        self.listener_qz = 0.0
+        self.listener_qw = 1.0
+        self.foa_gain = 1.0
+        for i in range(32):
+            self.itd_l[i] = 0.0
+            self.itd_r[i] = 0.0
+        self.itd_idx = 0
+        self.last_foa_energy = 0.0
+
+    def set_listener_quat(mut self, qx: Float32, qy: Float32, qz: Float32, qw: Float32):
+        var x = qx if isfinite(qx) else Float32(0.0)
+        var y = qy if isfinite(qy) else Float32(0.0)
+        var z = qz if isfinite(qz) else Float32(0.0)
+        var w = qw if isfinite(qw) else Float32(1.0)
+        var n2 = x * x + y * y + z * z + w * w
+        if n2 <= Float32(1e-10):
+            self.listener_qx = 0.0
+            self.listener_qy = 0.0
+            self.listener_qz = 0.0
+            self.listener_qw = 1.0
+            return
+        var inv = Float32(1.0) / sqrt(n2)
+        self.listener_qx = x * inv
+        self.listener_qy = y * inv
+        self.listener_qz = z * inv
+        self.listener_qw = w * inv
+
+    @always_inline
+    def rotate_and_decode_stereo(
+        mut self, w_ch: Float32, y_ch: Float32, z_ch: Float32, x_ch: Float32
+    ) -> Tuple[Float32, Float32]:
+        """Rotates ACN/SN3D `(W, Y, Z, X)` by inverse listener quaternion and decodes to stereo."""
+        # Map Ambisonic (Y=left, Z=up, X=front) -> world vector (vx=-Y, vy=Z, vz=-X)
+        var vx = -y_ch
+        var vy = z_ch
+        var vz = -x_ch
+        # Rotate by conjugate of listener_q: (-qx, -qy, -qz, qw)
+        var qx = -self.listener_qx
+        var qy = -self.listener_qy
+        var qz = -self.listener_qz
+        var qw = self.listener_qw
+        var tx = Float32(2.0) * (qy * vz - qz * vy)
+        var ty = Float32(2.0) * (qz * vx - qx * vz)
+        var tz = Float32(2.0) * (qx * vy - qy * vx)
+        var lx = vx + qw * tx + (qy * tz - qz * ty)
+        var ly = vy + qw * ty + (qz * tx - qx * tz)
+        var lz = vz + qw * tz + (qx * ty - qy * tx)
+        # Back to listener-local Ambisonic (Y'=left=-lx, Z'=up=ly, X'=front=-lz)
+        var y_loc = -lx
+        var z_loc = ly
+        var x_loc = -lz
+        # Virtual-cardioid + elevation-sheen stereo decode with gentle Woodworth ITD cross-delay
+        var l_raw = Float32(0.5) * (w_ch + Float32(0.75) * y_loc + Float32(0.35) * x_loc + Float32(0.12) * z_loc)
+        var r_raw = Float32(0.5) * (w_ch - Float32(0.75) * y_loc + Float32(0.35) * x_loc + Float32(0.12) * z_loc)
+        var idx = self.itd_idx
+        self.itd_l[idx] = l_raw
+        self.itd_r[idx] = r_raw
+        var tap_opp = (idx - 10) & 31
+        var out_l = (l_raw * Float32(0.88) + self.itd_r[tap_opp] * Float32(0.12)) * self.foa_gain
+        var out_r = (r_raw * Float32(0.88) + self.itd_l[tap_opp] * Float32(0.12)) * self.foa_gain
+        self.itd_idx = (idx + 1) & 31
+        return (out_l, out_r)
+
+
+struct WasmBiomeChannel(Copyable, Movable):
+    """Zero-allocation block-rate procedural wind, foliage rustle, and raindrop FOA channel."""
+    var wind_speed: Float32
+    var rain_intensity: Float32
+    var foliage_density: Float32
+    var wind_dir_x: Float32
+    var wind_dir_z: Float32
+    var gust_phase: Float32
+    var drop_accum: Float32
+    var p0: Float32
+    var p1: Float32
+    var p2: Float32
+    var rain_env: Float32
+    var rain_phase: Float32
+    var rain_freq: Float32
+    var wind_svf: CytomicSVF
+    var rustle_svf: CytomicSVF
+    var rng_step: Int
+
+    def __init__(out self):
+        self.wind_speed = 0.0
+        self.rain_intensity = 0.0
+        self.foliage_density = 0.5
+        self.wind_dir_x = 1.0
+        self.wind_dir_z = 0.0
+        self.gust_phase = 0.0
+        self.drop_accum = 0.0
+        self.p0 = 0.0
+        self.p1 = 0.0
+        self.p2 = 0.0
+        self.rain_env = 0.0
+        self.rain_phase = 0.0
+        self.rain_freq = 1200.0
+        self.wind_svf = CytomicSVF(260.0, 1.8, 48000.0)
+        self.rustle_svf = CytomicSVF(2200.0, 1.0, 48000.0)
+        self.rng_step = 13
+
+    def reset(mut self, sr: Float32):
+        self.wind_speed = 0.0
+        self.rain_intensity = 0.0
+        self.foliage_density = 0.5
+        self.wind_dir_x = 1.0
+        self.wind_dir_z = 0.0
+        self.gust_phase = 0.0
+        self.drop_accum = 0.0
+        self.p0 = 0.0
+        self.p1 = 0.0
+        self.p2 = 0.0
+        self.rain_env = 0.0
+        self.rain_phase = 0.0
+        self.rain_freq = 1200.0
+        self.wind_svf = CytomicSVF(260.0, 1.8, sr)
+        self.rustle_svf = CytomicSVF(2200.0, 1.0, sr)
+        self.rng_step = 13
+
+    def update_block(mut self, sr: Float32):
+        """Updates SVF filter coefficients ONCE per 128-sample quantum (zero per-sample `tan()`)."""
+        if self.wind_speed <= Float32(0.01) and self.rain_intensity <= Float32(0.01):
+            return
+        self.gust_phase = _w_wrap01(self.gust_phase + Float32(0.28) * Float32(WASM_QUANTUM_FRAMES) / sr)
+        var gust = Float32(1.0) + Float32(0.32) * sin(self.gust_phase * DSP_TAU)
+        var wnorm = min(Float32(1.0), (self.wind_speed * gust) / Float32(25.0))
+        self.wind_svf.set_params(Float32(150.0) + wnorm * Float32(580.0), Float32(1.9), sr)
+        self.rustle_svf.set_params(Float32(1500.0) + wnorm * Float32(2400.0), Float32(0.95), sr)
+
+    @always_inline
+    def step_foa(mut self, sr: Float32) -> Tuple[Float32, Float32, Float32, Float32]:
+        if self.wind_speed <= Float32(0.01) and self.rain_intensity <= Float32(0.01):
+            return (Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0))
+        self.rng_step += 1
+        var wn = hash_white_noise(self.rng_step * 7 + 31)
+        # Compact 3-pole pink noise approximation
+        self.p0 = Float32(0.99765) * self.p0 + wn * Float32(0.099046)
+        self.p1 = Float32(0.96300) * self.p1 + wn * Float32(0.296516)
+        self.p2 = Float32(0.57000) * self.p2 + wn * Float32(1.052691)
+        var pink = (self.p0 + self.p1 + self.p2 + wn * Float32(0.1848)) * Float32(0.22)
+
+        var wnorm = min(Float32(1.0), self.wind_speed / Float32(25.0))
+        _ = self.wind_svf.process(pink)
+        var wind_s = self.wind_svf.bp * (wnorm * Float32(0.65))
+        _ = self.rustle_svf.process(wn)
+        var rustle_s = self.rustle_svf.bp * (self.foliage_density * (wnorm * Float32(0.32) + self.rain_intensity * Float32(0.18)))
+
+        var rain_s = Float32(0.0)
+        if self.rain_intensity > Float32(0.01):
+            self.drop_accum += (Float32(6.0) + self.rain_intensity * Float32(36.0)) / sr
+            if self.drop_accum >= Float32(1.0):
+                self.drop_accum -= Float32(1.0)
+                self.rain_env = Float32(0.22) + Float32(0.28) * self.rain_intensity
+                self.rain_freq = Float32(850.0) + abs(wn) * Float32(1400.0)
+            self.rain_phase = _w_wrap01(self.rain_phase + self.rain_freq / sr)
+            var ping = sin(self.rain_phase * DSP_TAU) * self.rain_env
+            self.rain_env *= Float32(0.994)
+            rain_s = ping + self.rustle_svf.hp * self.rain_intensity * Float32(0.18)
+
+        var wg = _w_foa_dir_gains(self.wind_dir_x, Float32(0.15), self.wind_dir_z)
+        var bed = soft_clip_tanh(wind_s + rustle_s)
+        var r_c = soft_clip_tanh(rain_s)
+        # Wind along wind_dir; rain mostly overhead (+Y -> Z=+1) + diffuse W
+        return (
+            bed * wg[0] + r_c,
+            bed * wg[1],
+            bed * wg[2] + r_c * Float32(0.85),
+            bed * wg[3],
+        )
+
+
+struct WasmVehicleChannel(Copyable, Movable):
+    """Zero-allocation harmonic engine + tire-slip screech + road rumble FOA channel."""
+    var rpm: Float32
+    var throttle: Float32
+    var tire_slip: Float32
+    var speed_mps: Float32
+    var phase0: Float32
+    var phase1: Float32
+    var screech_svf: CytomicSVF
+    var rumble_lp: Float32
+    var rng_step: Int
+
+    def __init__(out self):
+        self.rpm = 0.0
+        self.throttle = 0.0
+        self.tire_slip = 0.0
+        self.speed_mps = 0.0
+        self.phase0 = 0.0
+        self.phase1 = 0.0
+        self.screech_svf = CytomicSVF(1600.0, 4.0, 48000.0)
+        self.rumble_lp = 0.0
+        self.rng_step = 71
+
+    def reset(mut self, sr: Float32):
+        self.rpm = 0.0
+        self.throttle = 0.0
+        self.tire_slip = 0.0
+        self.speed_mps = 0.0
+        self.phase0 = 0.0
+        self.phase1 = 0.0
+        self.screech_svf = CytomicSVF(1600.0, 4.0, sr)
+        self.rumble_lp = 0.0
+        self.rng_step = 71
+
+    def update_block(mut self, sr: Float32):
+        if self.tire_slip > Float32(0.05):
+            var fc = Float32(1150.0) + min(Float32(1.0), self.tire_slip) * Float32(1100.0)
+            self.screech_svf.set_params(fc, Float32(4.2), sr)
+
+    @always_inline
+    def step_foa(mut self, sr: Float32) -> Tuple[Float32, Float32, Float32, Float32]:
+        if self.rpm <= Float32(10.0) and self.tire_slip <= Float32(0.01) and self.speed_mps <= Float32(0.01):
+            return (Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0))
+        var eng = Float32(0.0)
+        if self.rpm > Float32(10.0):
+            # 4-cylinder firing frequency: (rpm / 60) * 2
+            var f0 = _w_clamp((self.rpm / Float32(60.0)) * Float32(2.0), 18.0, 450.0, 40.0)
+            self.phase0 = _w_wrap01(self.phase0 + f0 / sr)
+            self.phase1 = _w_wrap01(self.phase1 + (f0 * Float32(2.0)) / sr)
+            var fund = sin(self.phase0 * DSP_TAU)
+            var harm2 = sin(self.phase1 * DSP_TAU) * Float32(0.55)
+            var harm3 = sin(_w_wrap01(self.phase0 * Float32(3.0)) * DSP_TAU) * Float32(0.28)
+            var drive = Float32(0.8) + self.throttle * Float32(1.6)
+            eng = tube_saturate((fund + harm2 + harm3) * Float32(0.38), drive) * (Float32(0.18) + self.throttle * Float32(0.24))
+
+        self.rng_step += 1
+        var wn = hash_white_noise(self.rng_step * 11 + 53)
+        var screech = Float32(0.0)
+        if self.tire_slip > Float32(0.05):
+            _ = self.screech_svf.process(wn)
+            screech = self.screech_svf.bp * min(Float32(1.0), self.tire_slip) * Float32(0.32)
+
+        self.rumble_lp += (wn - self.rumble_lp) * Float32(0.04)
+        var rumble = self.rumble_lp * min(Float32(1.0), self.speed_mps / Float32(35.0)) * Float32(0.28)
+        var s = soft_clip_tanh(eng + screech + rumble)
+        # Engine sits slightly forward & below listener (X=+0.85, Z=-0.35)
+        return (s, Float32(0.0), s * Float32(-0.35), s * Float32(0.85))
+
+
 struct WasmAudioEngine(Copyable, Movable):
-    """Freestanding zero-allocation 128-sample Web Audio `AudioWorklet` render kernel."""
+    """Freestanding zero-allocation 128-sample Web Audio `AudioWorklet` v2 spatial render kernel."""
     var sample_rate: Float32
     var master_gain: Float32
     var cps: Float32
@@ -785,6 +1087,9 @@ struct WasmAudioEngine(Copyable, Movable):
     var voices: Array[WasmSynthVoice, WASM_MAX_VOICES]
     var reverb: WasmFdnReverb
     var qoa: WasmQoaStream
+    var foa: WasmFoaSpatializer
+    var biome: WasmBiomeChannel
+    var vehicle: WasmVehicleChannel
     var ctrl: Array[Float32, 16]
     var sub_svf: CytomicSVF
     var high_svf: CytomicSVF
@@ -818,6 +1123,9 @@ struct WasmAudioEngine(Copyable, Movable):
         self.voices = Array[WasmSynthVoice, WASM_MAX_VOICES](fill=WasmSynthVoice())
         self.reverb = WasmFdnReverb()
         self.qoa = WasmQoaStream()
+        self.foa = WasmFoaSpatializer()
+        self.biome = WasmBiomeChannel()
+        self.vehicle = WasmVehicleChannel()
         self.ctrl = Array[Float32, 16](fill=0.0)
         self.sub_svf = CytomicSVF(120.0, 0.707, sr)
         self.high_svf = CytomicSVF(2400.0, 0.707, sr)
@@ -855,6 +1163,9 @@ struct WasmAudioEngine(Copyable, Movable):
             self.voices[i] = WasmSynthVoice()
         self.reverb.reset()
         self.qoa.reset()
+        self.foa.reset()
+        self.biome.reset(sr)
+        self.vehicle.reset(sr)
         for i in range(16):
             self.ctrl[i] = 0.0
         self.sub_svf = CytomicSVF(120.0, 0.707, sr)
@@ -1006,6 +1317,27 @@ struct WasmAudioEngine(Copyable, Movable):
         if param_id == WASM_PARAM_QOA_GAIN:
             self.qoa.gain = _w_clamp(value, 0.0, 4.0, 1.0)
             return True
+        if param_id == WASM_PARAM_WIND_SPEED:
+            self.biome.wind_speed = _w_clamp(value, 0.0, 40.0, 0.0)
+            return True
+        if param_id == WASM_PARAM_RAIN_INTENSITY:
+            self.biome.rain_intensity = _w_clamp(value, 0.0, 1.0, 0.0)
+            return True
+        if param_id == WASM_PARAM_FOLIAGE_DENSITY:
+            self.biome.foliage_density = _w_clamp(value, 0.0, 1.0, 0.5)
+            return True
+        if param_id == WASM_PARAM_VEHICLE_RPM:
+            self.vehicle.rpm = _w_clamp(value, 0.0, 12000.0, 0.0)
+            return True
+        if param_id == WASM_PARAM_VEHICLE_THROTTLE:
+            self.vehicle.throttle = _w_clamp(value, 0.0, 1.0, 0.0)
+            return True
+        if param_id == WASM_PARAM_VEHICLE_SLIP:
+            self.vehicle.tire_slip = _w_clamp(value, 0.0, 2.0, 0.0)
+            return True
+        if param_id == WASM_PARAM_FOA_GAIN:
+            self.foa.foa_gain = _w_clamp(value, 0.0, 2.0, 1.0)
+            return True
         if param_id >= WASM_PARAM_CTRL_BASE and param_id < WASM_PARAM_CTRL_BASE + 16:
             self.ctrl[param_id - WASM_PARAM_CTRL_BASE] = _w_clamp(value, -4.0, 4.0, 0.0)
             return True
@@ -1043,6 +1375,10 @@ struct WasmAudioEngine(Copyable, Movable):
         self.cycle_pos = cyc_end
 
         var sr = self.sample_rate
+        # Update biome & vehicle SVF filters ONCE per 128-sample quantum (zero per-sample tan)
+        self.biome.update_block(sr)
+        self.vehicle.update_block(sr)
+        var foa_energy_acc = Float32(0.0)
         var sub_sq = Float32(0.0)
         var mid_sq = Float32(0.0)
         var high_sq = Float32(0.0)
@@ -1054,17 +1390,51 @@ struct WasmAudioEngine(Copyable, Movable):
             var mix_r = Float32(0.0)
             var rev_l = Float32(0.0)
             var rev_r = Float32(0.0)
+            var foa_w = Float32(0.0)
+            var foa_y = Float32(0.0)
+            var foa_z = Float32(0.0)
+            var foa_x = Float32(0.0)
 
             for vi in range(WASM_MAX_VOICES):
                 if self.voices[vi].active:
                     var s = self.voices[vi].step(sr)
-                    var vl = s * self.voices[vi].gain_l
-                    var vr = s * self.voices[vi].gain_r
-                    mix_l += vl
-                    mix_r += vr
-                    var rs = self.voices[vi].room_send
-                    rev_l += vl * rs
-                    rev_r += vr * rs
+                    if self.voices[vi].is_spatial:
+                        foa_w += s * self.voices[vi].foa_w
+                        foa_y += s * self.voices[vi].foa_y
+                        foa_z += s * self.voices[vi].foa_z
+                        foa_x += s * self.voices[vi].foa_x
+                        var rs = self.voices[vi].room_send
+                        rev_l += s * rs * Float32(0.707)
+                        rev_r += s * rs * Float32(0.707)
+                    else:
+                        var vl = s * self.voices[vi].gain_l
+                        var vr = s * self.voices[vi].gain_r
+                        mix_l += vl
+                        mix_r += vr
+                        var rs = self.voices[vi].room_send
+                        rev_l += vl * rs
+                        rev_r += vr * rs
+
+            var b_foa = self.biome.step_foa(sr)
+            foa_w += b_foa[0]
+            foa_y += b_foa[1]
+            foa_z += b_foa[2]
+            foa_x += b_foa[3]
+
+            var v_foa = self.vehicle.step_foa(sr)
+            foa_w += v_foa[0]
+            foa_y += v_foa[1]
+            foa_z += v_foa[2]
+            foa_x += v_foa[3]
+
+            var f_e = foa_w * foa_w + foa_y * foa_y + foa_z * foa_z + foa_x * foa_x
+            if f_e > Float32(1e-12):
+                foa_energy_acc += f_e
+                var foa_st = self.foa.rotate_and_decode_stereo(foa_w, foa_y, foa_z, foa_x)
+                mix_l += foa_st[0]
+                mix_r += foa_st[1]
+                rev_l += foa_st[0] * Float32(0.16)
+                rev_r += foa_st[1] * Float32(0.16)
 
             if self.qoa.playing:
                 var qs = self.qoa.next_stereo(sr)
@@ -1098,6 +1468,7 @@ struct WasmAudioEngine(Copyable, Movable):
                 pk = a
 
         # Update telemetry snapshot (zero alloc)
+        self.foa.last_foa_energy = foa_energy_acc * Float32(1.0 / Float64(WASM_QUANTUM_FRAMES))
         var inv = Float32(1.0 / Float64(WASM_QUANTUM_FRAMES))
         var dt_sec = Float32(WASM_QUANTUM_FRAMES) / sr
         var decay_fast = exp(-dt_sec * Float32(9.5))
@@ -1340,3 +1711,101 @@ def log_approx_f32(x: Float32) -> Float32:
     var y = (v - Float32(1.0)) / (v + Float32(1.0))
     var y2 = y * y
     return k + Float32(2.0) * y * (Float32(1.0) + y2 * (Float32(0.33333334) + y2 * Float32(0.2)))
+
+
+# ==============================================================================
+# Spatial AudioWorklet v2 C-ABI Exports (FOA, Biome, Vehicle, 3D Foley, RT60)
+# ==============================================================================
+
+@export("flint_audio_set_listener_quat")
+def flint_audio_set_listener_quat(
+    engine_ptr: Int, qx: Float32, qy: Float32, qz: Float32, qw: Float32
+) abi("C") -> Int32:
+    """Sets listener orientation quaternion for 4-channel ACN/SN3D FOA soundfield rotation."""
+    if engine_ptr == 0:
+        return Int32(-1)
+    ref eng = Pointer[WasmAudioEngine, MutAnyOrigin](unsafe_from_address=engine_ptr)[unsafe_offset=0]
+    eng.foa.set_listener_quat(qx, qy, qz, qw)
+    return Int32(0)
+
+
+@export("flint_audio_set_biome")
+def flint_audio_set_biome(
+    engine_ptr: Int,
+    wind_speed: Float32,
+    rain_intensity: Float32,
+    foliage_density: Float32,
+    wind_dir_x: Float32,
+    wind_dir_z: Float32,
+) abi("C") -> Int32:
+    """Updates zero-WAV procedural wind, rain, and foliage rustle FOA soundscape inputs."""
+    if engine_ptr == 0:
+        return Int32(-1)
+    ref eng = Pointer[WasmAudioEngine, MutAnyOrigin](unsafe_from_address=engine_ptr)[unsafe_offset=0]
+    eng.biome.wind_speed = _w_clamp(wind_speed, 0.0, 40.0, 0.0)
+    eng.biome.rain_intensity = _w_clamp(rain_intensity, 0.0, 1.0, 0.0)
+    eng.biome.foliage_density = _w_clamp(foliage_density, 0.0, 1.0, 0.5)
+    eng.biome.wind_dir_x = _w_clamp(wind_dir_x, -10.0, 10.0, 1.0)
+    eng.biome.wind_dir_z = _w_clamp(wind_dir_z, -10.0, 10.0, 0.0)
+    return Int32(0)
+
+
+@export("flint_audio_set_vehicle")
+def flint_audio_set_vehicle(
+    engine_ptr: Int,
+    rpm: Float32,
+    throttle: Float32,
+    tire_slip: Float32,
+    speed_mps: Float32,
+) abi("C") -> Int32:
+    """Updates zero-WAV procedural harmonic vehicle engine & tire-slip FOA channel."""
+    if engine_ptr == 0:
+        return Int32(-1)
+    ref eng = Pointer[WasmAudioEngine, MutAnyOrigin](unsafe_from_address=engine_ptr)[unsafe_offset=0]
+    eng.vehicle.rpm = _w_clamp(rpm, 0.0, 12000.0, 0.0)
+    eng.vehicle.throttle = _w_clamp(throttle, 0.0, 1.0, 0.0)
+    eng.vehicle.tire_slip = _w_clamp(tire_slip, 0.0, 2.0, 0.0)
+    eng.vehicle.speed_mps = _w_clamp(speed_mps, 0.0, 120.0, 0.0)
+    return Int32(0)
+
+
+@export("flint_audio_foley_3d")
+def flint_audio_foley_3d(
+    engine_ptr: Int,
+    material_id: Int32,
+    impulse: Float32,
+    mass_kg: Float32,
+    dir_x: Float32,
+    dir_y: Float32,
+    dir_z: Float32,
+) abi("C") -> Int32:
+    """Triggers a 3D FOA-spatialized modal foley impact encoded along `(dir_x, dir_y, dir_z)`."""
+    var slot = flint_audio_foley_hit(engine_ptr, material_id, impulse, mass_kg, Float32(0.0))
+    if slot < Int32(0):
+        return slot
+    ref eng = Pointer[WasmAudioEngine, MutAnyOrigin](unsafe_from_address=engine_ptr)[unsafe_offset=0]
+    var g = _w_foa_dir_gains(dir_x, dir_y, dir_z)
+    var sidx = Int(slot)
+    eng.voices[sidx].is_spatial = True
+    eng.voices[sidx].foa_w = g[0]
+    eng.voices[sidx].foa_y = g[1]
+    eng.voices[sidx].foa_z = g[2]
+    eng.voices[sidx].foa_x = g[3]
+    return slot
+
+
+@export("flint_audio_set_room_rt60")
+def flint_audio_set_room_rt60(
+    engine_ptr: Int, rt60_sec: Float32, wet: Float32
+) abi("C") -> Int32:
+    """Maps a Sabine `RT60` estimate (seconds) smoothly onto the inline 4x4 FDN reverb."""
+    if engine_ptr == 0:
+        return Int32(-1)
+    ref eng = Pointer[WasmAudioEngine, MutAnyOrigin](unsafe_from_address=engine_ptr)[unsafe_offset=0]
+    var rt = _w_clamp(rt60_sec, 0.12, 6.0, 1.0)
+    var fb = _w_clamp(Float32(0.28) + Float32(0.64) * (rt / (rt + Float32(0.85))), 0.15, 0.93, 0.74)
+    var damp = _w_clamp(Float32(0.62) - rt * Float32(0.11), 0.12, 0.85, 0.34)
+    eng.reverb.target_feedback = fb
+    eng.reverb.target_damp = damp
+    eng.reverb.target_wet = _w_clamp(wet, 0.0, 1.5, 0.24)
+    return Int32(0)

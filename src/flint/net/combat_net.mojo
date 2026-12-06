@@ -1,0 +1,1003 @@
+"""Combat-Native Multiplayer Netcode Kit (`flint.net.combat_net`).
+
+Bridges `flint.gameplay.combat` with `flint.net.{lag_comp, prediction, plugin}` and
+`flint.assets.flrp_ghost` for responsive, authoritative multiplayer melee & action-RPG combat:
+  - `CombatNetStatePod(NetPodComponent)`: compact bit-packed replication codec for
+    `CombatStateComponent` (HP, poise, i-frames, hitstop, stagger, combo step, flags, team)
+  - `PredictedComboInput(RollbackInput)` & `PredictedMeleeController`: client-side predicted
+    melee combo state (`light1 -> light2 -> finisher` + dodge i-frames) over
+    `ClientPredictionBuffer` + `VisualSmoother` with deterministic rewind/replay reconciliation
+  - `MultiPartHurtboxRig` & `ServerCombatLagCompResolver`: server-authoritative multi-part
+    `HurtboxComponent` history ring buffer lag-compensated rewind (up to `250 ms` ping) with
+    zone-priority hit resolution (head > torso > limbs), defender dodge fairness arbitrage,
+    and bit-identical `evaluate_combat_hit()` delegation
+  - `KillcamRecorder`: rolling ring-buffer actor pose recorder emitting automatic `.flrp` V4
+    multi-track killcam clips and `<16 KB` `#ghost=` shareable URLs on kill events
+  - `CombatNetPlugin(EnginePlugin)` & `CombatNetResource(Resource)`: ready-to-mount ECS plugin.
+"""
+from std.collections import Dict, List
+from std.math import abs, isfinite, max, min, sqrt
+from flint.app.engine_app import (
+    EngineApp,
+    EnginePlugin,
+    FixedTime,
+    Resource,
+    Resources,
+    STAGE_FIXED_UPDATE,
+)
+from flint.assets.flrp_ghost import (
+    GhostPoseSample,
+    GhostTrack,
+    MAX_GHOST_URL_BYTES,
+    encode_flrp_ghost_v4,
+    encode_ghost_hash,
+)
+from flint.core.detmath import det_atan2, det_cos, det_sin, f32_bits
+from flint.core.detsort import mix64
+from flint.core.jobs import JobPool
+from flint.core.math import Quat, Vec3
+from flint.ecs.world import ParallelCommands, STORAGE_TABLE, World, comp_hash64
+from flint.gameplay.combat import (
+    CombatStateComponent,
+    DMG_PHYSICAL,
+    DamageEvent,
+    HitboxComponent,
+    HurtboxComponent,
+    evaluate_combat_hit,
+    step_combat_tick,
+)
+from flint.net.bitpack import BitReader, BitWriter
+from flint.net.lag_comp import (
+    HITBOX_SHAPE_CAPSULE,
+    HITBOX_SHAPE_SPHERE,
+    HitboxPose,
+    HitboxSnapshotRing,
+    LagCompHit,
+)
+from flint.net.plugin import NetPodComponent
+from flint.net.prediction import ClientPredictionBuffer, PredictedState, PredictionStepper
+from flint.net.rollback import RollbackInput, VisualSmoother
+from flint.scene.transform_hierarchy import GlobalTransform, LocalTransform
+
+# Hurtbox zone identifiers for multi-part lag-compensated rewind
+comptime HURTBOX_ZONE_HEAD: Int = 0
+comptime HURTBOX_ZONE_TORSO: Int = 1
+comptime HURTBOX_ZONE_LIMB_L: Int = 2
+comptime HURTBOX_ZONE_LIMB_R: Int = 3
+comptime HURTBOX_ZONE_WEAPON: Int = 4
+
+# Combo input action bitflags
+comptime COMBAT_BTN_LIGHT: UInt8 = 1 << 0
+comptime COMBAT_BTN_HEAVY: UInt8 = 1 << 1
+comptime COMBAT_BTN_DODGE: UInt8 = 1 << 2
+comptime COMBAT_BTN_BLOCK: UInt8 = 1 << 3
+
+# Default lag-compensation & killcam limits
+comptime COMBAT_DEFAULT_MAX_REWIND_MS: Float64 = 250.0
+comptime COMBAT_DEFAULT_FAVOR_DODGE_MS: Float64 = 35.0
+comptime COMBAT_KILLCAM_RING_CAP: Int = 160  # 8 s @ 20 Hz
+
+
+@always_inline
+def _cn_fin(v: Float32, fallback: Float32 = 0.0) -> Float32:
+    return v if isfinite(v) else fallback
+
+
+@always_inline
+def _cn_clamp(v: Float32, lo: Float32, hi: Float32, fallback: Float32) -> Float32:
+    if not isfinite(v):
+        return fallback
+    return max(lo, min(hi, v))
+
+
+@always_inline
+def _yaw_to_quat(yaw: Float32) -> Quat:
+    var h = _cn_fin(yaw) * Float32(0.5)
+    return Quat(Float32(0.0), det_sin(h), Float32(0.0), det_cos(h))
+
+
+@always_inline
+def _quat_to_yaw(q: Quat) -> Float32:
+    var siny = Float32(2.0) * (q.w * q.y + q.x * q.z)
+    var cosy = Float32(1.0) - Float32(2.0) * (q.y * q.y + q.z * q.z)
+    return det_atan2(siny, cosy)
+
+
+# ==============================================================================
+# 1. Bit-Packed `NetPodComponent` Codec for `CombatStateComponent`
+# ==============================================================================
+
+@fieldwise_init
+struct CombatNetStatePod(NetPodComponent, Copyable, ImplicitlyCopyable, Movable):
+    """Compact bit-packed (~16 B) network replica of `CombatStateComponent`."""
+    comptime COMPONENT_ID: UInt64 = comp_hash64("flint.net.CombatNetStatePod")
+    comptime STORAGE_MODE: Int = STORAGE_TABLE
+
+    var hp: Float32
+    var max_hp: Float32
+    var poise: Float32
+    var max_poise: Float32
+    var iframe_ticks: Int
+    var hitstop_ticks: Int
+    var stagger_ticks: Int
+    var attack_tick: Int
+    var combo_step: Int
+    var is_attacking: Bool
+    var is_staggered: Bool
+    var is_dead: Bool
+    var team: Int
+    var last_hit_attack_id: UInt32
+
+    def __init__(out self):
+        self.hp = 100.0
+        self.max_hp = 100.0
+        self.poise = 50.0
+        self.max_poise = 50.0
+        self.iframe_ticks = 0
+        self.hitstop_ticks = 0
+        self.stagger_ticks = 0
+        self.attack_tick = 0
+        self.combo_step = 0
+        self.is_attacking = False
+        self.is_staggered = False
+        self.is_dead = False
+        self.team = 0
+        self.last_hit_attack_id = 0
+
+    @staticmethod
+    def from_combat_state(cs: CombatStateComponent) -> Self:
+        return Self(
+            hp=cs.hp,
+            max_hp=cs.max_hp,
+            poise=cs.poise,
+            max_poise=cs.max_poise,
+            iframe_ticks=cs.iframe_ticks,
+            hitstop_ticks=cs.hitstop_ticks,
+            stagger_ticks=cs.stagger_ticks,
+            attack_tick=cs.attack_tick,
+            combo_step=cs.combo_step,
+            is_attacking=cs.is_attacking,
+            is_staggered=cs.is_staggered,
+            is_dead=cs.is_dead,
+            team=cs.team,
+            last_hit_attack_id=UInt32(cs.last_hit_attack_id & UInt64(0xFFFFFFFF)),
+        )
+
+    def apply_to_combat_state(self, mut cs: CombatStateComponent):
+        cs.hp = max(Float32(0.0), _cn_fin(self.hp, cs.hp))
+        cs.max_hp = max(Float32(1.0), _cn_fin(self.max_hp, cs.max_hp))
+        cs.poise = max(Float32(0.0), _cn_fin(self.poise, cs.poise))
+        cs.max_poise = max(Float32(1.0), _cn_fin(self.max_poise, cs.max_poise))
+        cs.iframe_ticks = max(0, self.iframe_ticks)
+        cs.hitstop_ticks = max(0, self.hitstop_ticks)
+        cs.stagger_ticks = max(0, self.stagger_ticks)
+        cs.attack_tick = max(0, self.attack_tick)
+        cs.combo_step = max(0, self.combo_step)
+        cs.is_attacking = self.is_attacking
+        cs.is_staggered = self.is_staggered
+        cs.is_dead = self.is_dead
+        cs.team = self.team
+        cs.last_hit_attack_id = UInt64(self.last_hit_attack_id)
+
+    def net_encode(self, mut writer: BitWriter):
+        # 128 bits = 16 bytes exact wire representation
+        writer.write_bits(UInt64(max(0, min(65535, Int(_cn_clamp(self.hp, 0.0, 6553.5, 0.0) * Float32(10.0) + Float32(0.5))))), 16)
+        writer.write_bits(UInt64(max(10, min(65535, Int(_cn_clamp(self.max_hp, 1.0, 6553.5, 100.0) * Float32(10.0) + Float32(0.5))))), 16)
+        writer.write_bits(UInt64(max(0, min(4095, Int(_cn_clamp(self.poise, 0.0, 409.5, 0.0) * Float32(10.0) + Float32(0.5))))), 12)
+        writer.write_bits(UInt64(max(10, min(4095, Int(_cn_clamp(self.max_poise, 1.0, 409.5, 50.0) * Float32(10.0) + Float32(0.5))))), 12)
+        writer.write_bits(UInt64(max(0, min(255, self.iframe_ticks))), 8)
+        writer.write_bits(UInt64(max(0, min(63, self.hitstop_ticks))), 6)
+        writer.write_bits(UInt64(max(0, min(255, self.stagger_ticks))), 8)
+        writer.write_bits(UInt64(max(0, min(255, self.attack_tick))), 8)
+        writer.write_bits(UInt64(max(0, min(7, self.combo_step))), 3)
+        writer.write_bool(self.is_attacking)
+        writer.write_bool(self.is_staggered)
+        writer.write_bool(self.is_dead)
+        writer.write_bits(UInt64(max(0, min(15, self.team))), 4)
+        writer.write_u32(self.last_hit_attack_id)
+
+    @staticmethod
+    def net_decode(mut reader: BitReader) -> Self:
+        var out = Self()
+        out.hp = Float32(reader.read_bits(16)) * Float32(0.1)
+        out.max_hp = max(Float32(1.0), Float32(reader.read_bits(16)) * Float32(0.1))
+        out.poise = Float32(reader.read_bits(12)) * Float32(0.1)
+        out.max_poise = max(Float32(1.0), Float32(reader.read_bits(12)) * Float32(0.1))
+        out.iframe_ticks = Int(reader.read_bits(8))
+        out.hitstop_ticks = Int(reader.read_bits(6))
+        out.stagger_ticks = Int(reader.read_bits(8))
+        out.attack_tick = Int(reader.read_bits(8))
+        out.combo_step = Int(reader.read_bits(3))
+        out.is_attacking = reader.read_bool()
+        out.is_staggered = reader.read_bool()
+        out.is_dead = reader.read_bool()
+        out.team = Int(reader.read_bits(4))
+        out.last_hit_attack_id = reader.read_u32()
+        return out
+
+
+# ==============================================================================
+# 2. Client-Side Predicted Melee Combo State & Reconciliation
+# ==============================================================================
+
+@fieldwise_init
+struct PredictedComboInput(RollbackInput):
+    """Quantized per-tick melee combat input for client prediction and server verification."""
+    var move_x: Int8
+    var move_z: Int8
+    var yaw_i16: Int16
+    var buttons: UInt8
+    var attack_seq: UInt16
+
+    def __init__(out self):
+        self.move_x = 0
+        self.move_z = 0
+        self.yaw_i16 = 0
+        self.buttons = 0
+        self.attack_seq = 0
+
+    @staticmethod
+    def from_axes(
+        mx: Float32,
+        mz: Float32,
+        yaw_rad: Float32,
+        buttons: UInt8,
+        attack_seq: UInt16 = 0,
+    ) -> Self:
+        var qx = Int8(max(-127, min(127, Int(_cn_clamp(mx, -1.0, 1.0, 0.0) * Float32(127.0)))))
+        var qz = Int8(max(-127, min(127, Int(_cn_clamp(mz, -1.0, 1.0, 0.0) * Float32(127.0)))))
+        var qy = Int16(max(-32767, min(32767, Int(_cn_clamp(yaw_rad, -3.1415926, 3.1415926, 0.0) * Float32(10000.0)))))
+        return Self(qx, qz, qy, buttons, attack_seq)
+
+    def yaw_rad(self) -> Float32:
+        return Float32(self.yaw_i16) * Float32(0.0001)
+
+    def encode_bits(self, mut writer: BitWriter):
+        writer.write_u8(UInt8(Int(self.move_x) & 0xFF))
+        writer.write_u8(UInt8(Int(self.move_z) & 0xFF))
+        writer.write_u16(UInt16(Int(self.yaw_i16) & 0xFFFF))
+        writer.write_u8(self.buttons)
+        writer.write_u16(self.attack_seq)
+
+    def decode_bits(mut self, mut reader: BitReader):
+        var rx = Int(reader.read_u8())
+        var rz = Int(reader.read_u8())
+        var ry = Int(reader.read_u16())
+        self.move_x = Int8(rx - 256 if rx >= 128 else rx)
+        self.move_z = Int8(rz - 256 if rz >= 128 else rz)
+        self.yaw_i16 = Int16(ry - 65536 if ry >= 32768 else ry)
+        self.buttons = reader.read_u8()
+        self.attack_seq = reader.read_u16()
+
+    def same_input(self, other: Self) -> Bool:
+        return (
+            self.move_x == other.move_x
+            and self.move_z == other.move_z
+            and self.yaw_i16 == other.yaw_i16
+            and self.buttons == other.buttons
+            and self.attack_seq == other.attack_seq
+        )
+
+
+@always_inline
+def pack_combo_state_flags(
+    combo_step: Int,
+    attack_tick: Int,
+    iframe_ticks: Int,
+    is_attacking: Bool,
+    is_staggered: Bool,
+    is_dead: Bool,
+) -> UInt32:
+    """Packs melee combo/iframe/stagger flags into `PredictedState.state_flags`."""
+    var f = UInt32(max(0, min(7, combo_step)))
+    f |= UInt32(max(0, min(255, attack_tick))) << 3
+    f |= UInt32(max(0, min(63, iframe_ticks))) << 11
+    if is_attacking:
+        f |= UInt32(1 << 17)
+    if is_staggered:
+        f |= UInt32(1 << 18)
+    if is_dead:
+        f |= UInt32(1 << 19)
+    return f
+
+
+@always_inline
+def unpack_combo_step(flags: UInt32) -> Int:
+    return Int(flags & UInt32(7))
+
+
+@always_inline
+def unpack_attack_tick(flags: UInt32) -> Int:
+    return Int((flags >> 3) & UInt32(255))
+
+
+@always_inline
+def unpack_iframe_ticks(flags: UInt32) -> Int:
+    return Int((flags >> 11) & UInt32(63))
+
+
+@always_inline
+def unpack_is_attacking(flags: UInt32) -> Bool:
+    return (flags & UInt32(1 << 17)) != 0
+
+
+struct PredictedCombatStepper(PredictionStepper, Copyable, Movable):
+    """Deterministic single-tick predicted melee combo & dodge stepper."""
+    var move_speed: Float32
+    var lunge_speed: Float32
+    var dodge_speed: Float32
+    var chain_tick: Int
+    var recovery_tick: Int
+    var max_combo: Int
+    var dodge_iframe_ticks: Int
+
+    def __init__(
+        out self,
+        move_speed: Float32 = 6.0,
+        lunge_speed: Float32 = 3.5,
+        dodge_speed: Float32 = 11.0,
+        chain_tick: Int = 10,
+        recovery_tick: Int = 18,
+        max_combo: Int = 3,
+        dodge_iframe_ticks: Int = 14,
+    ):
+        self.move_speed = move_speed
+        self.lunge_speed = lunge_speed
+        self.dodge_speed = dodge_speed
+        self.chain_tick = max(2, chain_tick)
+        self.recovery_tick = max(self.chain_tick + 2, recovery_tick)
+        self.max_combo = max(1, min(7, max_combo))
+        self.dodge_iframe_ticks = max(2, min(60, dodge_iframe_ticks))
+
+    def step_combo(
+        self,
+        mut state: PredictedState,
+        mut combat: CombatStateComponent,
+        inp: PredictedComboInput,
+        dt: Float32,
+    ):
+        """Steps kinematic + melee combo state deterministically for both client prediction and server authority."""
+        var safe_dt = _cn_clamp(dt, 0.001, 0.1, Float32(1.0 / 60.0))
+        step_combat_tick(combat, safe_dt)
+        var yaw = inp.yaw_rad()
+        state.rot = _yaw_to_quat(yaw)
+        var fwd = Vec3(det_sin(yaw), Float32(0.0), det_cos(yaw))
+        var mx = Float32(inp.move_x) * Float32(1.0 / 127.0)
+        var mz = Float32(inp.move_z) * Float32(1.0 / 127.0)
+
+        var pressed_dodge = (inp.buttons & COMBAT_BTN_DODGE) != 0
+        var pressed_attack = ((inp.buttons & COMBAT_BTN_LIGHT) != 0) or ((inp.buttons & COMBAT_BTN_HEAVY) != 0)
+
+        if not combat.is_dead and combat.hitstop_ticks == 0 and not combat.is_staggered:
+            if pressed_dodge and combat.iframe_ticks == 0:
+                combat.iframe_ticks = self.dodge_iframe_ticks
+                combat.is_attacking = False
+                combat.attack_tick = 0
+                combat.combo_step = 0
+                state.vel = Vec3(fwd.x * self.dodge_speed, Float32(0.0), fwd.z * self.dodge_speed)
+            elif pressed_attack:
+                if not combat.is_attacking:
+                    combat.is_attacking = True
+                    combat.attack_tick = 1
+                    combat.combo_step = 1
+                    state.vel = Vec3(fwd.x * self.lunge_speed, Float32(0.0), fwd.z * self.lunge_speed)
+                elif combat.attack_tick >= self.chain_tick and combat.combo_step < self.max_combo:
+                    combat.combo_step += 1
+                    combat.attack_tick = 1
+                    state.vel = Vec3(fwd.x * (self.lunge_speed * Float32(1.15)), Float32(0.0), fwd.z * (self.lunge_speed * Float32(1.15)))
+            if combat.is_attacking:
+                if combat.attack_tick >= self.recovery_tick:
+                    combat.is_attacking = False
+                    combat.attack_tick = 0
+                    combat.combo_step = 0
+                else:
+                    # Slight forward momentum decay during swing
+                    state.vel = Vec3(state.vel.x * Float32(0.86), Float32(0.0), state.vel.z * Float32(0.86))
+            elif combat.iframe_ticks > 0:
+                state.vel = Vec3(state.vel.x * Float32(0.90), Float32(0.0), state.vel.z * Float32(0.90))
+            else:
+                state.vel = Vec3(mx * self.move_speed, Float32(0.0), mz * self.move_speed)
+        else:
+            state.vel = Vec3(Float32(0.0), Float32(0.0), Float32(0.0))
+
+        state.pos = state.pos + state.vel * safe_dt
+        state.state_flags = pack_combo_state_flags(
+            combat.combo_step,
+            combat.attack_tick,
+            combat.iframe_ticks,
+            combat.is_attacking,
+            combat.is_staggered,
+            combat.is_dead,
+        )
+        state.state_hash = state.compute_hash()
+
+    def step_prediction(
+        mut self,
+        mut state: PredictedState,
+        input_ptr: Int,
+        input_seq: Int,
+        tick: Int,
+        dt: Float32,
+    ):
+        _ = input_seq
+        _ = tick
+        if input_ptr == 0:
+            return
+        var inp = Pointer[PredictedComboInput, ImmutAnyOrigin](unsafe_from_address=input_ptr)[unsafe_offset=0]
+        var cs = CombatStateComponent()
+        cs.combo_step = unpack_combo_step(state.state_flags)
+        cs.attack_tick = unpack_attack_tick(state.state_flags)
+        cs.iframe_ticks = unpack_iframe_ticks(state.state_flags)
+        cs.is_attacking = unpack_is_attacking(state.state_flags)
+        cs.is_staggered = (state.state_flags & UInt32(1 << 18)) != 0
+        cs.is_dead = (state.state_flags & UInt32(1 << 19)) != 0
+        self.step_combo(state, cs, inp, dt)
+
+
+struct PredictedMeleeController(Movable):
+    """High-level client-side melee prediction buffer + visual smoother + reconciliation."""
+    var buffer: ClientPredictionBuffer[PredictedComboInput]
+    var stepper: PredictedCombatStepper
+    var smoother: VisualSmoother
+    var current_state: PredictedState
+    var current_combat: CombatStateComponent
+    var next_seq: Int
+
+    def __init__(out self, start_pos: Vec3 = Vec3(), team: Int = 0):
+        self.buffer = ClientPredictionBuffer[PredictedComboInput](capacity=128)
+        self.stepper = PredictedCombatStepper()
+        self.smoother = VisualSmoother()
+        self.current_state = PredictedState(pos=start_pos)
+        self.current_combat = CombatStateComponent(100.0, 50.0, team)
+        self.next_seq = 1
+
+    def push_local_input(
+        mut self,
+        tick: Int,
+        inp: PredictedComboInput,
+        dt: Float32 = Float32(1.0 / 60.0),
+    ) -> Tuple[Int, PredictedState]:
+        """Predicts one local melee/movement tick with zero latency and buffers it for reconciliation."""
+        var seq = self.next_seq
+        self.next_seq += 1
+        self.stepper.step_combo(self.current_state, self.current_combat, inp, dt)
+        self.buffer.push_predicted(seq, inp, self.current_state, tick, dt)
+        return (seq, self.current_state)
+
+    def reconcile_authoritative(
+        mut self,
+        acked_seq: Int,
+        auth_state: PredictedState,
+        auth_combat: CombatStateComponent,
+    ) -> PredictedState:
+        """Reconciles against authoritative server combat state, replaying unacked inputs via `PredictedCombatStepper`."""
+        var before_pos = self.current_state.pos
+        var before_rot = self.current_state.rot
+        var reconciled = self.buffer.reconcile_with[PredictedCombatStepper](acked_seq, auth_state, self.stepper)
+        self.current_state = reconciled
+        self.current_combat = auth_combat.copy()
+        self.current_combat.combo_step = unpack_combo_step(reconciled.state_flags)
+        self.current_combat.attack_tick = unpack_attack_tick(reconciled.state_flags)
+        self.current_combat.iframe_ticks = unpack_iframe_ticks(reconciled.state_flags)
+        self.current_combat.is_attacking = unpack_is_attacking(reconciled.state_flags)
+        self.smoother.record_correction(before_pos, reconciled.pos, before_rot, reconciled.rot)
+        return reconciled
+
+
+# ==============================================================================
+# 3. Multi-Part `HurtboxComponent` History Ring & Lag-Compensated Resolver
+# ==============================================================================
+
+@fieldwise_init
+struct HurtboxZoneSpec(Copyable, Movable):
+    """Single anatomical hurtbox zone (head, torso, limbs, weapon) backed by `HurtboxComponent`."""
+    var zone_id: Int
+    var shape: Int
+    var half_height: Float32
+    var hurtbox: HurtboxComponent
+
+    def __init__(out self):
+        self.zone_id = HURTBOX_ZONE_TORSO
+        self.shape = HITBOX_SHAPE_SPHERE
+        self.half_height = 0.0
+        self.hurtbox = HurtboxComponent()
+
+
+struct MultiPartHurtboxRig(Copyable, Movable):
+    """Multi-part anatomical `HurtboxComponent` collection for one combatant entity."""
+    var entity_id: Int
+    var zones: List[HurtboxZoneSpec]
+
+    def __init__(out self, entity_id: Int = -1):
+        self.entity_id = entity_id
+        self.zones = List[HurtboxZoneSpec]()
+
+    @staticmethod
+    def humanoid_default(entity_id: Int) -> Self:
+        """Builds a standard 4-part humanoid hurtbox rig: Head (2.0x), Torso (1.0x), Left/Right Limbs (0.75x)."""
+        var rig = Self(entity_id)
+        var head = HurtboxComponent(True, Vec3(0.0, 1.65, 0.0), 0.24, 2.0, 1.5)
+        var torso = HurtboxComponent(True, Vec3(0.0, 1.05, 0.0), 0.38, 1.0, 1.0)
+        var limb_l = HurtboxComponent(True, Vec3(-0.42, 0.95, 0.0), 0.22, 0.75, 0.7)
+        var limb_r = HurtboxComponent(True, Vec3(0.42, 0.95, 0.0), 0.22, 0.75, 0.7)
+        rig.zones.append(HurtboxZoneSpec(HURTBOX_ZONE_HEAD, HITBOX_SHAPE_SPHERE, 0.0, head^))
+        rig.zones.append(HurtboxZoneSpec(HURTBOX_ZONE_TORSO, HITBOX_SHAPE_CAPSULE, 0.35, torso^))
+        rig.zones.append(HurtboxZoneSpec(HURTBOX_ZONE_LIMB_L, HITBOX_SHAPE_SPHERE, 0.0, limb_l^))
+        rig.zones.append(HurtboxZoneSpec(HURTBOX_ZONE_LIMB_R, HITBOX_SHAPE_SPHERE, 0.0, limb_r^))
+        return rig^
+
+    def emit_world_poses(
+        self,
+        world_pos: Vec3,
+        world_rot: Quat,
+        mut out_poses: List[HitboxPose],
+    ):
+        var q = world_rot.normalized()
+        for i in range(len(self.zones)):
+            ref z = self.zones[i]
+            if not z.hurtbox.enabled:
+                continue
+            var world_c = world_pos + q.rotate(z.hurtbox.local_offset)
+            if z.shape == HITBOX_SHAPE_CAPSULE:
+                out_poses.append(
+                    HitboxPose.capsule(
+                        self.entity_id,
+                        world_c,
+                        q,
+                        z.hurtbox.radius,
+                        z.half_height,
+                        z.zone_id,
+                    )
+                )
+            else:
+                out_poses.append(
+                    HitboxPose.sphere(
+                        self.entity_id,
+                        world_c,
+                        z.hurtbox.radius,
+                        z.zone_id,
+                    )
+                )
+
+    def find_zone(self, zone_id: Int) -> Tuple[Bool, HurtboxComponent]:
+        for i in range(len(self.zones)):
+            if self.zones[i].zone_id == zone_id:
+                return (True, self.zones[i].hurtbox.copy())
+        return (False, HurtboxComponent())
+
+
+@fieldwise_init
+struct CombatAttackIntent(Copyable, Movable):
+    """Client-submitted melee swing or projectile ray attack intent with client-perceived server time."""
+    var attacker_id: Int
+    var attack_id: UInt64
+    var client_view_time_ms: Float64
+    var swing_center: Vec3
+    var swing_radius: Float32
+    var aim_origin: Vec3
+    var aim_dir: Vec3
+    var max_range: Float32
+    var is_raycast: Bool
+    var hitbox: HitboxComponent
+
+    def __init__(out self):
+        self.attacker_id = -1
+        self.attack_id = 1
+        self.client_view_time_ms = 0.0
+        self.swing_center = Vec3()
+        self.swing_radius = 0.65
+        self.aim_origin = Vec3()
+        self.aim_dir = Vec3(0.0, 0.0, 1.0)
+        self.max_range = 3.0
+        self.is_raycast = False
+        self.hitbox = HitboxComponent()
+
+
+@fieldwise_init
+struct LagCompCombatResult(Copyable, ImplicitlyCopyable, Movable):
+    """Result of server-authoritative lag-compensated multi-part hurtbox hit resolution."""
+    var hit: Bool
+    var zone_id: Int
+    var rewind_time_ms: Float64
+    var rewind_clamped: Bool
+    var dodged_by_fairness: Bool
+    var damage_event: DamageEvent
+
+    def __init__(out self):
+        self.hit = False
+        self.zone_id = -1
+        self.rewind_time_ms = 0.0
+        self.rewind_clamped = False
+        self.dodged_by_fairness = False
+        self.damage_event = DamageEvent()
+
+
+struct ServerCombatLagCompResolver(Movable):
+    """Server-authoritative lag-compensated multi-part `HurtboxComponent` hit resolver (up to 250 ms ping)."""
+    var history: HitboxSnapshotRing
+    var max_rewind_ms: Float64
+    var favor_defender_dodge_ms: Float64
+    var latest_server_time_ms: Float64
+    var total_queries: Int
+    var total_hits: Int
+    var total_clamped_rewinds: Int
+    var total_dodge_arbitrations: Int
+
+    def __init__(
+        out self,
+        history_capacity: Int = 64,
+        max_rewind_ms: Float64 = COMBAT_DEFAULT_MAX_REWIND_MS,
+        favor_defender_dodge_ms: Float64 = COMBAT_DEFAULT_FAVOR_DODGE_MS,
+    ):
+        var cap = max(8, history_capacity)
+        var max_rw = max(0.0, min(500.0, max_rewind_ms))
+        self.history = HitboxSnapshotRing(capacity=cap, max_rewind_ms=max_rw)
+        self.max_rewind_ms = max_rw
+        self.favor_defender_dodge_ms = max(0.0, min(150.0, favor_defender_dodge_ms))
+        self.latest_server_time_ms = 0.0
+        self.total_queries = 0
+        self.total_hits = 0
+        self.total_clamped_rewinds = 0
+        self.total_dodge_arbitrations = 0
+
+    def record_frame_hurtboxes(
+        mut self,
+        tick: Int,
+        server_time_ms: Float64,
+        rigs: List[MultiPartHurtboxRig],
+        world_positions: List[Vec3],
+        world_rotations: List[Quat],
+    ):
+        """Records all multi-part `HurtboxComponent` zones for every actor at `(tick, server_time_ms)`."""
+        var n = min(len(rigs), min(len(world_positions), len(world_rotations)))
+        var poses = List[HitboxPose](capacity=n * 4)
+        for i in range(n):
+            rigs[i].emit_world_poses(world_positions[i], world_rotations[i], poses)
+        self.history.record_snapshot(tick, server_time_ms, poses)
+        self.latest_server_time_ms = server_time_ms
+
+    def resolve_attack(
+        mut self,
+        intent: CombatAttackIntent,
+        mut attacker_state: CombatStateComponent,
+        defender_id: Int,
+        defender_rig: MultiPartHurtboxRig,
+        mut defender_state: CombatStateComponent,
+        defender_dodge_start_ms: Float64 = -1.0e9,
+    ) -> LagCompCombatResult:
+        """Rewinds multi-part hurtboxes up to `max_rewind_ms` (250 ms), picks highest-value hit zone,
+        enforces dodge fairness arbitrage, and delegates damage to `evaluate_combat_hit()`."""
+        self.total_queries += 1
+        var res = LagCompCombatResult()
+
+        # Defender dodge fairness arbitrage: if defender initiated i-frames recently within window
+        if (
+            defender_state.iframe_ticks > 0
+            and (self.latest_server_time_ms - defender_dodge_start_ms) <= self.favor_defender_dodge_ms
+        ):
+            res.dodged_by_fairness = True
+            self.total_dodge_arbitrations += 1
+            return res
+
+        var best_hit = LagCompHit()
+        var best_mult = Float32(-1.0)
+        var best_hurtbox = HurtboxComponent()
+        var found = False
+
+        if intent.is_raycast:
+            var rh = self.history.rewind_and_raycast(
+                intent.client_view_time_ms,
+                intent.aim_origin,
+                intent.aim_dir,
+                intent.max_range,
+                intent.attacker_id,
+            )
+            if rh.was_clamped:
+                self.total_clamped_rewinds += 1
+            if rh.hit and rh.entity_id == defender_id:
+                var z = defender_rig.find_zone(rh.hitbox_id)
+                if z[0]:
+                    best_hit = rh
+                    best_hurtbox = z[1].copy()
+                    found = True
+        else:
+            var overlaps = self.history.rewind_and_overlap(
+                intent.client_view_time_ms,
+                intent.swing_center,
+                intent.swing_radius,
+                intent.attacker_id,
+            )
+            var saw_clamped = False
+            for i in range(len(overlaps)):
+                var ov = overlaps[i]
+                if ov.was_clamped:
+                    saw_clamped = True
+                if ov.entity_id != defender_id:
+                    continue
+                var z = defender_rig.find_zone(ov.hitbox_id)
+                if not z[0]:
+                    continue
+                # Prefer highest damage_multiplier zone (e.g. Head 2.0x > Torso 1.0x > Limb 0.75x)
+                if z[1].damage_multiplier > best_mult:
+                    best_mult = z[1].damage_multiplier
+                    best_hit = ov
+                    best_hurtbox = z[1].copy()
+                    found = True
+            if saw_clamped:
+                self.total_clamped_rewinds += 1
+
+        if not found:
+            return res
+
+        res.rewind_time_ms = best_hit.rewind_time_ms
+        res.rewind_clamped = best_hit.was_clamped
+        res.zone_id = best_hit.hitbox_id
+
+        # Construct active hitbox placed at the rewound contact point for bit-exact `evaluate_combat_hit`
+        var active_hb = intent.hitbox.copy()
+        active_hb.active = True
+        active_hb.attack_id = intent.attack_id
+        var is_crit = best_hit.hitbox_id == HURTBOX_ZONE_HEAD
+        var hit_eval = evaluate_combat_hit(
+            active_hb,
+            best_hit.point,
+            attacker_state,
+            best_hurtbox,
+            best_hit.point,
+            defender_state,
+            intent.attacker_id,
+            defender_id,
+            is_crit=is_crit,
+        )
+        if hit_eval[0]:
+            res.hit = True
+            res.damage_event = hit_eval[1]
+            self.total_hits += 1
+        return res
+
+
+# ==============================================================================
+# 4. Automatic `.flrp` V4 `#ghost=` Killcam Clip Recorder
+# ==============================================================================
+
+@fieldwise_init
+struct _KillcamRingSample(Copyable, ImplicitlyCopyable, Movable):
+    var valid: Bool
+    var time_sec: Float32
+    var pos: Vec3
+    var yaw: Float32
+
+    def __init__(out self):
+        self.valid = False
+        self.time_sec = 0.0
+        self.pos = Vec3()
+        self.yaw = 0.0
+
+
+struct _KillcamActorTrack(Copyable, Movable):
+    var entity_id: Int
+    var name: String
+    var samples: List[_KillcamRingSample]
+    var head: Int
+    var count: Int
+
+    def __init__(out self, entity_id: Int = -1, name: String = "actor"):
+        self.entity_id = entity_id
+        self.name = name
+        self.samples = List[_KillcamRingSample](length=COMBAT_KILLCAM_RING_CAP, fill=_KillcamRingSample())
+        self.head = 0
+        self.count = 0
+
+    def push(mut self, time_sec: Float32, pos: Vec3, yaw: Float32):
+        var slot = (self.head + self.count) % COMBAT_KILLCAM_RING_CAP
+        if self.count == COMBAT_KILLCAM_RING_CAP:
+            slot = self.head
+            self.head = (self.head + 1) % COMBAT_KILLCAM_RING_CAP
+        else:
+            self.count += 1
+        self.samples[slot] = _KillcamRingSample(True, time_sec, pos, yaw)
+
+    def extract_window(self, min_time_sec: Float32, fps: Int, seed: UInt32) -> GhostTrack:
+        var tr = GhostTrack(self.name, fps, seed)
+        var t0 = Float32(-1.0)
+        for i in range(self.count):
+            var slot = (self.head + i) % COMBAT_KILLCAM_RING_CAP
+            var s = self.samples[slot]
+            if not s.valid or s.time_sec < min_time_sec:
+                continue
+            if t0 < Float32(0.0):
+                t0 = s.time_sec
+            tr.record(s.time_sec - t0, s.pos, s.yaw)
+        return tr^
+
+
+@fieldwise_init
+struct KillcamClipExport(Copyable, Movable):
+    """Exported `.flrp` V4 killcam binary + `#ghost=` URL hash triggered on combat kill."""
+    var attacker_id: Int
+    var victim_id: Int
+    var kill_time_sec: Float32
+    var flrp_v4_bytes: List[UInt8]
+    var ghost_hash: String
+    var track_count: Int
+
+    def __init__(out self):
+        self.attacker_id = -1
+        self.victim_id = -1
+        self.kill_time_sec = 0.0
+        self.flrp_v4_bytes = List[UInt8]()
+        self.ghost_hash = String()
+        self.track_count = 0
+
+
+struct KillcamRecorder(Movable):
+    """Rolling ring-buffer combat pose recorder that exports `.flrp` V4 `#ghost=` killcams on kills."""
+    var fps: Int
+    var clip_duration_sec: Float32
+    var seed: UInt32
+    var tracks: List[_KillcamActorTrack]
+    var exported_clips: List[KillcamClipExport]
+
+    def __init__(out self, fps: Int = 20, clip_duration_sec: Float32 = 4.0, seed: UInt32 = 42):
+        self.fps = max(5, min(60, fps))
+        self.clip_duration_sec = max(Float32(0.5), min(Float32(15.0), clip_duration_sec))
+        self.seed = seed
+        self.tracks = List[_KillcamActorTrack]()
+        self.exported_clips = List[KillcamClipExport]()
+
+    def _find_or_add(mut self, entity_id: Int, name: String) -> Int:
+        for i in range(len(self.tracks)):
+            if self.tracks[i].entity_id == entity_id:
+                return i
+        var idx = len(self.tracks)
+        self.tracks.append(_KillcamActorTrack(entity_id, name))
+        return idx
+
+    def record_pose(mut self, entity_id: Int, name: String, time_sec: Float32, pos: Vec3, yaw: Float32):
+        var idx = self._find_or_add(entity_id, name)
+        self.tracks[idx].push(time_sec, pos, yaw)
+
+    def export_killcam(
+        mut self,
+        attacker_id: Int,
+        victim_id: Int,
+        kill_time_sec: Float32,
+    ) raises -> KillcamClipExport:
+        """Slices the last `clip_duration_sec` of attacker & victim poses into `.flrp` V4 + `#ghost=`."""
+        var min_t = max(Float32(0.0), kill_time_sec - self.clip_duration_sec)
+        var out_tracks = List[GhostTrack]()
+        for i in range(len(self.tracks)):
+            var eid = self.tracks[i].entity_id
+            if eid == attacker_id or eid == victim_id:
+                var tr = self.tracks[i].extract_window(min_t, self.fps, self.seed)
+                if len(tr.samples) > 0:
+                    out_tracks.append(tr^)
+        var flrp = encode_flrp_ghost_v4(out_tracks, quantized=True, max_bytes=MAX_GHOST_URL_BYTES)
+        var gh = encode_ghost_hash(flrp, max_bytes=MAX_GHOST_URL_BYTES)
+        var clip = KillcamClipExport(
+            attacker_id=attacker_id,
+            victim_id=victim_id,
+            kill_time_sec=kill_time_sec,
+            flrp_v4_bytes=flrp.copy(),
+            ghost_hash=gh,
+            track_count=len(out_tracks),
+        )
+        self.exported_clips.append(clip.copy())
+        return clip^
+
+    def on_damage_event(mut self, ev: DamageEvent, current_time_sec: Float32) raises -> Bool:
+        """Automatically exports a `.flrp` V4 `#ghost=` killcam whenever `ev.caused_kill` is true."""
+        if not ev.caused_kill:
+            return False
+        _ = self.export_killcam(ev.attacker_id, ev.defender_id, current_time_sec)
+        return True
+
+
+# ==============================================================================
+# 5. `CombatNetResource` & `CombatNetPlugin` (`EnginePlugin`)
+# ==============================================================================
+
+struct CombatNetResource(Resource, Movable):
+    """ECS Resource hosting `ServerCombatLagCompResolver` and automatic `KillcamRecorder`."""
+    comptime RESOURCE_ID: UInt64 = comp_hash64("flint.net.CombatNetResource")
+
+    var resolver: ServerCombatLagCompResolver
+    var killcam: KillcamRecorder
+    var sim_tick: Int
+    var sim_time_sec: Float64
+
+    def __init__(
+        out self,
+        max_rewind_ms: Float64 = COMBAT_DEFAULT_MAX_REWIND_MS,
+        killcam_fps: Int = 20,
+    ):
+        self.resolver = ServerCombatLagCompResolver(
+            history_capacity=64,
+            max_rewind_ms=max_rewind_ms,
+        )
+        self.killcam = KillcamRecorder(fps=killcam_fps, clip_duration_sec=4.0, seed=1337)
+        self.sim_tick = 0
+        self.sim_time_sec = 0.0
+
+
+def _sys_combat_net_record(
+    world_ptr: Pointer[World, MutAnyOrigin],
+    res_ptr: Pointer[Resources, MutAnyOrigin],
+    _pool_ptr: Pointer[JobPool, MutAnyOrigin],
+    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
+    _ctx: Int,
+):
+    """Fixed-step system recording live ECS `HurtboxComponent` poses into `ServerCombatLagCompResolver`
+    and sampling combatant transforms into `KillcamRecorder`."""
+    ref world = world_ptr[unsafe_offset=0]
+    ref res = res_ptr[unsafe_offset=0]
+    var cnr_opt = res.get_ptr_mut[CombatNetResource]()
+    if not cnr_opt:
+        return
+    ref cnr = cnr_opt.value()[unsafe_offset=0]
+    var dt = Float64(1.0 / 60.0)
+    var ft_opt = res.get_ptr[FixedTime]()
+    if ft_opt:
+        dt = Float64(ft_opt.value()[unsafe_offset=0].dt)
+    cnr.sim_tick += 1
+    cnr.sim_time_sec += dt
+
+    var mask = world.bit_for[HurtboxComponent]()
+    var entities = world.query_entities(mask)
+    var poses = List[HitboxPose](capacity=len(entities))
+    for i in range(len(entities)):
+        var e = entities[i]
+        var hb_opt = world.get_ptr[HurtboxComponent](e)
+        if not hb_opt:
+            continue
+        ref hb = hb_opt.value()[unsafe_offset=0]
+        if not hb.enabled:
+            continue
+        var pos = Vec3()
+        var rot = Quat.identity()
+        var gt_opt = world.get_ptr[GlobalTransform](e)
+        if gt_opt:
+            pos = gt_opt.value()[unsafe_offset=0].translation
+            rot = gt_opt.value()[unsafe_offset=0].rotation
+        else:
+            var lt_opt = world.get_ptr[LocalTransform](e)
+            if lt_opt:
+                pos = lt_opt.value()[unsafe_offset=0].translation
+                rot = lt_opt.value()[unsafe_offset=0].rotation
+        var eid = Int(e.index)
+        var center = pos + rot.normalized().rotate(hb.local_offset)
+        poses.append(HitboxPose.sphere(eid, center, hb.radius, HURTBOX_ZONE_TORSO))
+        if cnr.sim_tick % 3 == 0:
+            cnr.killcam.record_pose(
+                eid,
+                "actor_" + String(eid),
+                Float32(cnr.sim_time_sec),
+                pos,
+                _quat_to_yaw(rot),
+            )
+
+    cnr.resolver.history.record_snapshot(cnr.sim_tick, cnr.sim_time_sec * 1000.0, poses)
+    cnr.resolver.latest_server_time_ms = cnr.sim_time_sec * 1000.0
+
+
+struct CombatNetPlugin(EnginePlugin, Copyable, Movable):
+    """Registers `CombatNetResource` and fixed-step lag-compensated hurtbox + killcam capture."""
+    var max_rewind_ms: Float64
+    var killcam_fps: Int
+
+    def __init__(
+        out self,
+        max_rewind_ms: Float64 = COMBAT_DEFAULT_MAX_REWIND_MS,
+        killcam_fps: Int = 20,
+    ):
+        self.max_rewind_ms = max_rewind_ms
+        self.killcam_fps = killcam_fps
+
+    def name(self) -> String:
+        return "CombatNetPlugin"
+
+    def build(self, mut app: EngineApp):
+        app.insert_resource[CombatNetResource](
+            CombatNetResource(self.max_rewind_ms, self.killcam_fps)
+        )
+        _ = app.add_system(STAGE_FIXED_UPDATE, "combat_net_record", _sys_combat_net_record)

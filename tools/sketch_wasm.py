@@ -46,6 +46,30 @@ AUDIO_WORKLET_OPTIONAL_EXPORTS = (
     "flint_audio_clear_pattern",
     "flint_audio_add_step",
     "flint_audio_foley_hit",
+    "flint_audio_set_listener_quat",
+    "flint_audio_set_biome",
+    "flint_audio_set_vehicle",
+    "flint_audio_foley_3d",
+    "flint_audio_set_room_rt60",
+)
+PCG_RUNTIME_EXPORTS = (
+    "flint_pcg_world_size",
+    "flint_pcg_params_size",
+    "flint_pcg_init",
+    "flint_pcg_params_ptr",
+    "flint_pcg_set_param",
+    "flint_pcg_cook",
+    "flint_pcg_vertex_ptr",
+    "flint_pcg_vertex_count",
+    "flint_pcg_index_ptr",
+    "flint_pcg_index_count",
+    "flint_pcg_instance_ptr",
+    "flint_pcg_instance_count",
+    "flint_pcg_river_spline_ptr",
+    "flint_pcg_road_spline_ptr",
+    "flint_pcg_sample_height",
+    "flint_pcg_eval_sdf",
+    "flint_pcg_world_hash",
 )
 WORLD_RUNTIME_EXPORTS = (
     "flint_world_size",
@@ -645,11 +669,77 @@ def compile_world_runtime(mojo, source: Path, destination: Path):
         subprocess.run(link_args, check=True)
 
 
+def _check_pcg_runtime_exports_ir(source: str):
+    """IR-level ABI check verifying required `flint_pcg_*` C-ABI exports exist."""
+    for sym in PCG_RUNTIME_EXPORTS:
+        if not re.search(rf"^\s*define\b[^\n]*@{re.escape(sym)}\(", source, re.MULTILINE):
+            raise ValueError(f'PCG runtime module must export {sym} with abi("C").')
+
+
+def compile_pcg_runtime(mojo, source: Path, destination: Path):
+    """Compiles `src/flint/wasm/pcg_runtime.mojo` into a freestanding `wasm32` procedural world `.wasm`."""
+    source = Path(source).resolve(strict=True)
+    destination = Path(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    backend = create_wasm_backend(mojo=mojo)
+    linker_cmd = resolve_wasm_linker(mojo)
+    mojo_env = _mojo_subprocess_env(mojo)
+    with tempfile.TemporaryDirectory(prefix="flint-pcg-wasm-") as tmp:
+        work = Path(tmp)
+        ir = work / "pcg_runtime.ll"
+        subprocess.run(
+            [
+                str(mojo),
+                "build",
+                str(source),
+                "-I",
+                str(ROOT / "src"),
+                "-I",
+                str(source.parent),
+                "-O3",
+                "--fp-mode",
+                "contract=off",
+                "--Werror",
+                "--target-triple",
+                "x86_64-unknown-linux-gnux32",
+                "--target-cpu",
+                "x86-64",
+                "--emit",
+                "llvm",
+                "-o",
+                str(ir),
+            ],
+            env=mojo_env,
+            check=True,
+        )
+        ir_text = portable_ir(ir.read_text(encoding="utf-8"))
+        _check_pcg_runtime_exports_ir(ir_text)
+        backend.object(ir_text, work / "pcg_runtime.o", callback=False)
+        math_syms = MATH_IMPORTS + AUDIO_EXTRA_MATH_IMPORTS
+        allowed = math_syms + [name + "f" for name in math_syms]
+        (work / "imports").write_text("\n".join(allowed) + "\n", encoding="utf-8")
+        link_args = [
+            *linker_cmd,
+            "--no-entry",
+            "--gc-sections",
+            "--export-memory",
+            "--export=__heap_base",
+            *[f"--export={sym}" for sym in PCG_RUNTIME_EXPORTS],
+            "--fatal-warnings",
+            "--strip-all",
+            f"--allow-undefined-file={work / 'imports'}",
+            str(work / "pcg_runtime.o"),
+            "-o",
+            str(destination),
+        ]
+        subprocess.run(link_args, check=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--mode",
-        choices=("sketch", "audio-worklet", "world-runtime"),
+        choices=("sketch", "audio-worklet", "world-runtime", "pcg-runtime"),
         default="sketch",
         help="Compilation target mode (default: sketch).",
     )
@@ -662,6 +752,8 @@ if __name__ == "__main__":
             compile_audio_worklet(args.mojo, args.source, args.destination)
         elif args.mode == "world-runtime":
             compile_world_runtime(args.mojo, args.source, args.destination)
+        elif args.mode == "pcg-runtime":
+            compile_pcg_runtime(args.mojo, args.source, args.destination)
         else:
             compile_callback(args.mojo, args.source, args.destination)
     except (AttributeError, OSError, ValueError, subprocess.CalledProcessError) as error:
