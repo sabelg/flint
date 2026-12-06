@@ -57,6 +57,8 @@ from flint.render.aaa_skinning_rt import AAA_SKIN_PREV_POS_BASE
 from flint.render.aaa_sky_atmosphere import (
     emit_aerial_perspective_spv,
     emit_nubis_sky_clouds_and_celestial_spv,
+    emit_oct_decode_normal_spv,
+    emit_oct_encode_normal_spv,
 )
 from flint.render.aaa_visbuffer_shade import (
     AAA_FLAG_AERIAL_PERSPECTIVE as _AAA_FLAG_AERIAL_PERSPECTIVE,
@@ -885,8 +887,9 @@ def aaa_shade_unlit_shader(use_tile_list: Bool = True) -> List[UInt32]:
     s.store_float(b_hdr, s.iadd(out_pix_base, s.uint(3)), z_lin)
     s.store_float(b_hdr, s.iadd(out_pix_base, s.uint(4)), vel_u)
     s.store_float(b_hdr, s.iadd(out_pix_base, s.uint(5)), vel_v)
-    s.store_float(b_hdr, s.iadd(out_pix_base, s.uint(6)), wn_geom[0])
-    s.store_float(b_hdr, s.iadd(out_pix_base, s.uint(7)), wn_geom[1])
+    var oct_u = emit_oct_encode_normal_spv(s, wn_geom[0], wn_geom[1], wn_geom[2])
+    s.store_float(b_hdr, s.iadd(out_pix_base, s.uint(6)), oct_u[0])
+    s.store_float(b_hdr, s.iadd(out_pix_base, s.uint(7)), oct_u[1])
     return s.finish()
 
 
@@ -1533,7 +1536,7 @@ def svgf_atrous_shader_raw_spv() -> List[UInt32]:
     var cvv = s.select_f(from_hist, s.load_float(b_hist, s.iadd(c_base, s.uint(5))), s.load_float(b_hdr, s.iadd(c_base, s.uint(5))))
     var cnx = s.select_f(from_hist, s.load_float(b_hist, s.iadd(c_base, s.uint(6))), s.load_float(b_hdr, s.iadd(c_base, s.uint(6))))
     var cny = s.select_f(from_hist, s.load_float(b_hist, s.iadd(c_base, s.uint(7))), s.load_float(b_hdr, s.iadd(c_base, s.uint(7))))
-    var cnz = s.fsqrt(s.nmax(s.float(0.0), s.fsub(s.float(1.0), s.fma(cnx, cnx, s.fmul(cny, cny)))))
+    var c_n3 = emit_oct_decode_normal_spv(s, cnx, cny)
     var c_luma = s.fma(cr, s.float(0.2126), s.fma(cg, s.float(0.7152), s.fmul(cb, s.float(0.0722))))
 
     var sum_r = s.fvar(s.float(0.0))
@@ -1568,9 +1571,9 @@ def svgf_atrous_shader_raw_spv() -> List[UInt32]:
             var nz_l = s.select_f(from_hist, s.load_float(b_hist, s.iadd(n_base, s.uint(3))), s.load_float(b_hdr, s.iadd(n_base, s.uint(3))))
             var nnx = s.select_f(from_hist, s.load_float(b_hist, s.iadd(n_base, s.uint(6))), s.load_float(b_hdr, s.iadd(n_base, s.uint(6))))
             var nny = s.select_f(from_hist, s.load_float(b_hist, s.iadd(n_base, s.uint(7))), s.load_float(b_hdr, s.iadd(n_base, s.uint(7))))
-            var nnz = s.fsqrt(s.nmax(s.float(0.0), s.fsub(s.float(1.0), s.fma(nnx, nnx, s.fmul(nny, nny)))))
+            var n_n3 = emit_oct_decode_normal_spv(s, nnx, nny)
 
-            var ndot = s.nmax(s.float(0.0), emit_vec3_dot(s, cnx, cny, cnz, nnx, nny, nnz))
+            var ndot = s.nmax(s.float(0.0), emit_vec3_dot(s, c_n3[0], c_n3[1], c_n3[2], n_n3[0], n_n3[1], n_n3[2]))
             var w_n = s.fpow(ndot, s.float(32.0))
             var dz = s.fdiv(s.fabs(s.fsub(cz, nz_l)), s.nmax(s.float(0.05), s.fmul(cz, s.float(0.08))))
             var c_var = s.select_f(from_hist, s.load_float(b_hist, s.iadd(c_base, s.uint(4))), s.load_float(b_hdr, s.iadd(c_base, s.uint(4))))
@@ -1646,18 +1649,25 @@ comptime RESTIR_GI_RESERVOIR_WORDS: Int = 12
 comptime RESTIR_GI_MAX_M_TEMPORAL: UInt32 = 16
 comptime NRC_EXPORT_QUERY_WORDS: Int = 10
 comptime NRC_EXPORT_SUFFIX_WORDS: Int = 14
+# Dedicated OPAQUE_FD SharedGpuBuffer SSBO bindings inside `nrc_desc_sets` (reusing the 16-SSBO AAA layout;
+# NEVER colliding with `BIND_AAA_SURFCACHE` or `BIND_AAA_POST_SCRATCH`!).
+comptime BIND_AAA_NRC_QUERIES: Int = 13
+comptime BIND_AAA_NRC_TRAIN: Int = 14
+comptime BIND_AAA_NRC_RADIANCE: Int = 15
 
 
 @always_inline
-def restir_gi_reservoir_ping_offset(max_pix: Int) -> Int:
-    """Word offset inside `BIND_AAA_POST_SCRATCH` for ReSTIR GI ping reservoir buffer."""
-    return 1024 + max_pix * 16
+def restir_gi_reservoir_ping_offset(max_pix: Int, base_offset: Int = 0) -> Int:
+    """Word offset inside `BIND_AAA_HISTORY` for ReSTIR GI ping reservoir buffer (never in `POST_SCRATCH`)."""
+    if base_offset > 0:
+        return base_offset
+    return ((max_pix * 72 + 63) // 64) * 64
 
 
 @always_inline
-def restir_gi_reservoir_pong_offset(max_pix: Int) -> Int:
-    """Word offset inside `BIND_AAA_POST_SCRATCH` for ReSTIR GI pong reservoir buffer."""
-    return restir_gi_reservoir_ping_offset(max_pix) + max_pix * RESTIR_GI_RESERVOIR_WORDS
+def restir_gi_reservoir_pong_offset(max_pix: Int, base_offset: Int = 0) -> Int:
+    """Word offset inside `BIND_AAA_HISTORY` for ReSTIR GI pong reservoir buffer (never in `POST_SCRATCH`)."""
+    return restir_gi_reservoir_ping_offset(max_pix, base_offset) + max_pix * RESTIR_GI_RESERVOIR_WORDS
 
 
 @fieldwise_init
@@ -1788,9 +1798,15 @@ def restir_gi_spatiotemporal_combine_cpu(
 def restir_gi_sample_and_nrc_export_shader(enable_ray_query: Bool = True) -> List[UInt32]:
     """ReSTIR GI Secondary Bounce Trace + Zero-Copy TC-NRC Query & 2% Training-Suffix Export Pass.
 
+    - Writes GI reservoirs into persistent `BIND_AAA_HISTORY` (never colliding with `POST_SCRATCH`).
+    - Reads RT surface cache strictly read-only from `BIND_AAA_SURFCACHE`.
+    - Exports TC-NRC queries to dedicated `OPAQUE_FD` `BIND_AAA_NRC_QUERIES` and 2% training suffixes
+      to dedicated `OPAQUE_FD` `BIND_AAA_NRC_TRAIN` for zero-copy MAX GPU Tensor-Core execution.
+    - Decodes signed octahedral normals from `b_hdr[+6, +7]`.
+
     Early-outs untouched when `(BIND_AAA_GLOBALS[99] & (AAA_FLAG_RESTIR_GI | AAA_FLAG_NEURAL_NRC)) == 0`.
-    Push[0]=w, Push[1]=h, Push[2]=gi_res_dst_off (in POST_SCRATCH), Push[3]=nrc_query_off (in SURFCACHE),
-    Push[4]=nrc_train_off (in SURFCACHE), Push[5]=frame_idx.
+    Push[0]=w, Push[1]=h, Push[2]=gi_res_dst_off (in `BIND_AAA_HISTORY`), Push[3]=nrc_query_off
+    (in `BIND_AAA_NRC_QUERIES`), Push[4]=nrc_train_off (in `BIND_AAA_NRC_TRAIN`), Push[5]=frame_idx.
     """
     var s = AaaSpirvModule(
         MODEL_GL_COMPUTE,
@@ -1801,8 +1817,10 @@ def restir_gi_sample_and_nrc_export_shader(enable_ray_query: Bool = True) -> Lis
     )
     var b_globals = s.buffer(BIND_AAA_GLOBALS)
     var b_hdr = s.buffer(BIND_AAA_HDR_OUT)
+    var b_hist = s.buffer(BIND_AAA_HISTORY)
     var b_surfcache = s.buffer(BIND_AAA_SURFCACHE)
-    var b_post = s.buffer(BIND_AAA_POST_SCRATCH)
+    var b_nrc_q = s.buffer(BIND_AAA_NRC_QUERIES)
+    var b_nrc_tr = s.buffer(BIND_AAA_NRC_TRAIN)
     var tlas_var: UInt32 = 0
     if enable_ray_query:
         tlas_var = s.acceleration_structure(BIND_AAA_TLAS)
@@ -1834,11 +1852,15 @@ def restir_gi_sample_and_nrc_export_shader(enable_ray_query: Bool = True) -> Lis
     var srr = s.fvar(s.float(0.0)); var srg = s.fvar(s.float(0.0)); var srb = s.fvar(s.float(0.0))
     var r_m = s.uvar(s.uint(0))
     var r_ucw = s.fvar(s.float(0.0))
+    var is_surface = s.flt(cz, s.float(1e5))
 
-    s.begin_if(s.flt(cz, s.float(1e5)))
-    var nx = s.load_float(b_hdr, s.iadd(h_base, s.uint(6)))
-    var ny = s.load_float(b_hdr, s.iadd(h_base, s.uint(7)))
-    var nz = s.fsqrt(s.nmax(s.float(0.0), s.fsub(s.float(1.0), s.fma(nx, nx, s.fmul(ny, ny)))))
+    s.begin_if(is_surface)
+    var oct_x = s.load_float(b_hdr, s.iadd(h_base, s.uint(6)))
+    var oct_y = s.load_float(b_hdr, s.iadd(h_base, s.uint(7)))
+    var n_dec = emit_oct_decode_normal_spv(s, oct_x, oct_y)
+    var nx = n_dec[0]
+    var ny = n_dec[1]
+    var nz = n_dec[2]
     var fw = s.float_from_uint(w_u)
     var fh = s.float_from_uint(h_u)
     var ndc_x = s.fsub(s.fmul(s.fdiv(s.fadd(s.float_from_uint(px), s.float(0.5)), fw), s.float(2.0)), s.float(1.0))
@@ -1894,71 +1916,99 @@ def restir_gi_sample_and_nrc_export_shader(enable_ray_query: Bool = True) -> Lis
     s.store(r_m, s.uint(1))
     s.store(r_ucw, s.float(1.0))
 
-    # Zero-copy TC-NRC query export (`[N * 10]`) + stratified 2% self-supervised suffix export (`[K * 14]`)
+    # Zero-copy TC-NRC query export (`[N * 10]` -> `BIND_AAA_NRC_QUERIES`) + stratified 2% suffix export (`[K * 14]` -> `BIND_AAA_NRC_TRAIN`)
     s.begin_if(s.ine(s.bit_and(r_flags, s.uint(AAA_FLAG_NEURAL_NRC)), s.uint(0)))
     var qb = s.iadd(nrc_q_off, s.imul(pix, s.uint(UInt32(NRC_EXPORT_QUERY_WORDS))))
-    s.store_float(b_surfcache, qb, s.load_f(spx))
-    s.store_float(b_surfcache, s.iadd(qb, s.uint(1)), s.load_f(spy))
-    s.store_float(b_surfcache, s.iadd(qb, s.uint(2)), s.load_f(spz))
-    s.store_float(b_surfcache, s.iadd(qb, s.uint(3)), s.load_f(snx))
-    s.store_float(b_surfcache, s.iadd(qb, s.uint(4)), s.load_f(sny))
-    s.store_float(b_surfcache, s.iadd(qb, s.uint(5)), s.load_f(snz))
-    s.store_float(b_surfcache, s.iadd(qb, s.uint(6)), s.fneg(ray.direction[0]))
-    s.store_float(b_surfcache, s.iadd(qb, s.uint(7)), s.fneg(ray.direction[1]))
-    s.store_float(b_surfcache, s.iadd(qb, s.uint(8)), s.fneg(ray.direction[2]))
-    s.store_float(b_surfcache, s.iadd(qb, s.uint(9)), s.float(0.5))
+    s.store_float(b_nrc_q, qb, s.load_f(spx))
+    s.store_float(b_nrc_q, s.iadd(qb, s.uint(1)), s.load_f(spy))
+    s.store_float(b_nrc_q, s.iadd(qb, s.uint(2)), s.load_f(spz))
+    s.store_float(b_nrc_q, s.iadd(qb, s.uint(3)), s.load_f(snx))
+    s.store_float(b_nrc_q, s.iadd(qb, s.uint(4)), s.load_f(sny))
+    s.store_float(b_nrc_q, s.iadd(qb, s.uint(5)), s.load_f(snz))
+    s.store_float(b_nrc_q, s.iadd(qb, s.uint(6)), s.fneg(ray.direction[0]))
+    s.store_float(b_nrc_q, s.iadd(qb, s.uint(7)), s.fneg(ray.direction[1]))
+    s.store_float(b_nrc_q, s.iadd(qb, s.uint(8)), s.fneg(ray.direction[2]))
+    s.store_float(b_nrc_q, s.iadd(qb, s.uint(9)), s.float(0.5))
 
     var mod50 = s.umod(pix, s.uint(50))
     var train_sel = s.umod(frame_idx, s.uint(50))
     s.begin_if(s.ieq(mod50, train_sel))
     var tr_slot = s.udiv(pix, s.uint(50))
     var tb = s.iadd(nrc_tr_off, s.imul(tr_slot, s.uint(UInt32(NRC_EXPORT_SUFFIX_WORDS))))
-    s.store_float(b_surfcache, tb, wx)
-    s.store_float(b_surfcache, s.iadd(tb, s.uint(1)), wy)
-    s.store_float(b_surfcache, s.iadd(tb, s.uint(2)), wz)
-    s.store_float(b_surfcache, s.iadd(tb, s.uint(3)), nx)
-    s.store_float(b_surfcache, s.iadd(tb, s.uint(4)), ny)
-    s.store_float(b_surfcache, s.iadd(tb, s.uint(5)), nz)
-    s.store_float(b_surfcache, s.iadd(tb, s.uint(6)), s.fneg(ray.direction[0]))
-    s.store_float(b_surfcache, s.iadd(tb, s.uint(7)), s.fneg(ray.direction[1]))
-    s.store_float(b_surfcache, s.iadd(tb, s.uint(8)), s.fneg(ray.direction[2]))
-    s.store_float(b_surfcache, s.iadd(tb, s.uint(9)), s.float(0.5))
-    s.store_float(b_surfcache, s.iadd(tb, s.uint(10)), s.load_f(srr))
-    s.store_float(b_surfcache, s.iadd(tb, s.uint(11)), s.load_f(srg))
-    s.store_float(b_surfcache, s.iadd(tb, s.uint(12)), s.load_f(srb))
-    s.store_float(b_surfcache, s.iadd(tb, s.uint(13)), s.float(1.0))
+    s.store_float(b_nrc_tr, tb, wx)
+    s.store_float(b_nrc_tr, s.iadd(tb, s.uint(1)), wy)
+    s.store_float(b_nrc_tr, s.iadd(tb, s.uint(2)), wz)
+    s.store_float(b_nrc_tr, s.iadd(tb, s.uint(3)), nx)
+    s.store_float(b_nrc_tr, s.iadd(tb, s.uint(4)), ny)
+    s.store_float(b_nrc_tr, s.iadd(tb, s.uint(5)), nz)
+    s.store_float(b_nrc_tr, s.iadd(tb, s.uint(6)), s.fneg(ray.direction[0]))
+    s.store_float(b_nrc_tr, s.iadd(tb, s.uint(7)), s.fneg(ray.direction[1]))
+    s.store_float(b_nrc_tr, s.iadd(tb, s.uint(8)), s.fneg(ray.direction[2]))
+    s.store_float(b_nrc_tr, s.iadd(tb, s.uint(9)), s.float(0.5))
+    s.store_float(b_nrc_tr, s.iadd(tb, s.uint(10)), s.load_f(srr))
+    s.store_float(b_nrc_tr, s.iadd(tb, s.uint(11)), s.load_f(srg))
+    s.store_float(b_nrc_tr, s.iadd(tb, s.uint(12)), s.load_f(srb))
+    s.store_float(b_nrc_tr, s.iadd(tb, s.uint(13)), s.float(1.0))
+    s.end_if()
+    s.end_if()
+
+    s.begin_else()
+    # Sky pixel: zero-weight training slot & safe default query so MAX TC-NRC never sees stale/NaN data
+    s.begin_if(s.ine(s.bit_and(r_flags, s.uint(AAA_FLAG_NEURAL_NRC)), s.uint(0)))
+    var qb_s = s.iadd(nrc_q_off, s.imul(pix, s.uint(UInt32(NRC_EXPORT_QUERY_WORDS))))
+    s.store_float(b_nrc_q, qb_s, s.float(0.0))
+    s.store_float(b_nrc_q, s.iadd(qb_s, s.uint(1)), s.float(0.0))
+    s.store_float(b_nrc_q, s.iadd(qb_s, s.uint(2)), s.float(0.0))
+    s.store_float(b_nrc_q, s.iadd(qb_s, s.uint(3)), s.float(0.0))
+    s.store_float(b_nrc_q, s.iadd(qb_s, s.uint(4)), s.float(1.0))
+    s.store_float(b_nrc_q, s.iadd(qb_s, s.uint(5)), s.float(0.0))
+    s.store_float(b_nrc_q, s.iadd(qb_s, s.uint(6)), s.float(0.0))
+    s.store_float(b_nrc_q, s.iadd(qb_s, s.uint(7)), s.float(0.0))
+    s.store_float(b_nrc_q, s.iadd(qb_s, s.uint(8)), s.float(1.0))
+    s.store_float(b_nrc_q, s.iadd(qb_s, s.uint(9)), s.float(0.5))
+    var mod50_s = s.umod(pix, s.uint(50))
+    var train_sel_s = s.umod(frame_idx, s.uint(50))
+    s.begin_if(s.ieq(mod50_s, train_sel_s))
+    var tr_slot_s = s.udiv(pix, s.uint(50))
+    var tb_s = s.iadd(nrc_tr_off, s.imul(tr_slot_s, s.uint(UInt32(NRC_EXPORT_SUFFIX_WORDS))))
+    s.store_float(b_nrc_tr, s.iadd(tb_s, s.uint(13)), s.float(0.0))
     s.end_if()
     s.end_if()
     s.end_if()
 
     var lum_s = s.fma(s.load_f(srr), s.float(0.2126), s.fma(s.load_f(srg), s.float(0.7152), s.fmul(s.load_f(srb), s.float(0.0722))))
-    s.store_float(b_post, r_base, s.load_f(spx))
-    s.store_float(b_post, s.iadd(r_base, s.uint(1)), s.load_f(spy))
-    s.store_float(b_post, s.iadd(r_base, s.uint(2)), s.load_f(spz))
-    s.store_float(b_post, s.iadd(r_base, s.uint(3)), s.load_f(snx))
-    s.store_float(b_post, s.iadd(r_base, s.uint(4)), s.load_f(sny))
-    s.store_float(b_post, s.iadd(r_base, s.uint(5)), s.load_f(snz))
-    s.store_float(b_post, s.iadd(r_base, s.uint(6)), s.load_f(srr))
-    s.store_float(b_post, s.iadd(r_base, s.uint(7)), s.load_f(srg))
-    s.store_float(b_post, s.iadd(r_base, s.uint(8)), s.load_f(srb))
-    s.store_float(b_post, s.iadd(r_base, s.uint(9)), lum_s)
-    s.store_word(b_post, s.iadd(r_base, s.uint(10)), s.load_u(r_m))
-    s.store_float(b_post, s.iadd(r_base, s.uint(11)), s.load_f(r_ucw))
+    s.store_float(b_hist, r_base, s.load_f(spx))
+    s.store_float(b_hist, s.iadd(r_base, s.uint(1)), s.load_f(spy))
+    s.store_float(b_hist, s.iadd(r_base, s.uint(2)), s.load_f(spz))
+    s.store_float(b_hist, s.iadd(r_base, s.uint(3)), s.load_f(snx))
+    s.store_float(b_hist, s.iadd(r_base, s.uint(4)), s.load_f(sny))
+    s.store_float(b_hist, s.iadd(r_base, s.uint(5)), s.load_f(snz))
+    s.store_float(b_hist, s.iadd(r_base, s.uint(6)), s.load_f(srr))
+    s.store_float(b_hist, s.iadd(r_base, s.uint(7)), s.load_f(srg))
+    s.store_float(b_hist, s.iadd(r_base, s.uint(8)), s.load_f(srb))
+    s.store_float(b_hist, s.iadd(r_base, s.uint(9)), lum_s)
+    s.store_word(b_hist, s.iadd(r_base, s.uint(10)), s.load_u(r_m))
+    s.store_float(b_hist, s.iadd(r_base, s.uint(11)), s.load_f(r_ucw))
     return s.finish()
 
 
 def restir_gi_spatiotemporal_nrc_merge_shader() -> List[UInt32]:
     """Spatio-Temporal ReSTIR GI Reuse + MAX GPU TC-NRC Multi-Bounce Irradiance Fusion Pass.
 
+    - Reads/writes GI reservoirs in persistent `BIND_AAA_HISTORY` (never `POST_SCRATCH`).
+    - Reads TC-NRC radiance from dedicated `OPAQUE_FD` `BIND_AAA_NRC_RADIANCE`.
+    - Decodes signed octahedral normals from `b_hdr[+6, +7]`.
+
     Early-outs untouched when `(BIND_AAA_GLOBALS[99] & (AAA_FLAG_RESTIR_GI | AAA_FLAG_NEURAL_NRC)) == 0`.
-    Push[0]=w, Push[1]=h, Push[2]=cur_gi_off, Push[3]=prev_gi_off, Push[4]=dst_gi_off,
-    Push[5]=nrc_rad_off (in SURFCACHE), Push[6]=frame_idx, Push[7]=nrc_blend_f32.
+    Push[0]=w, Push[1]=h, Push[2]=cur_gi_off, Push[3]=prev_gi_off, Push[4]=dst_gi_off (all in `BIND_AAA_HISTORY`),
+    Push[5]=nrc_rad_off (in `BIND_AAA_NRC_RADIANCE`), Push[6]=frame_idx, Push[7]=nrc_blend_f32,
+    Push[8]=replace_hdr_gi (`1` = write demodulated irradiance directly into `b_hdr[0..2]` before SVGF, `0` = add scaled).
     """
     var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
     var b_globals = s.buffer(BIND_AAA_GLOBALS)
     var b_hdr = s.buffer(BIND_AAA_HDR_OUT)
-    var b_surfcache = s.buffer(BIND_AAA_SURFCACHE)
-    var b_post = s.buffer(BIND_AAA_POST_SCRATCH)
+    var b_hist = s.buffer(BIND_AAA_HISTORY)
+    var b_nrc_rad = s.buffer(BIND_AAA_NRC_RADIANCE)
 
     var px = s.invocation_axis(0)
     var py = s.invocation_axis(1)
@@ -1970,6 +2020,7 @@ def restir_gi_spatiotemporal_nrc_merge_shader() -> List[UInt32]:
     var nrc_rad_off = s.push_word(5)
     var frame_idx = s.push_word(6)
     var nrc_blend = s.nclamp(s.push_float(7), s.float(0.0), s.float(1.0))
+    var replace_hdr_gi = s.ine(s.push_word(8), s.uint(0))
     var r_flags = s.load_word(b_globals, s.uint(99))
     var active_mask = s.uint(AAA_FLAG_RESTIR_GI | AAA_FLAG_NEURAL_NRC)
     s.return_if(
@@ -1981,27 +2032,30 @@ def restir_gi_spatiotemporal_nrc_merge_shader() -> List[UInt32]:
 
     var pix = s.iadd(s.imul(py, w_u), px)
     var c_base = s.iadd(cur_off, s.imul(pix, s.uint(UInt32(RESTIR_GI_RESERVOIR_WORDS))))
-    var out_px = s.fvar(s.load_float(b_post, c_base))
-    var out_py = s.fvar(s.load_float(b_post, s.iadd(c_base, s.uint(1))))
-    var out_pz = s.fvar(s.load_float(b_post, s.iadd(c_base, s.uint(2))))
-    var out_nx = s.fvar(s.load_float(b_post, s.iadd(c_base, s.uint(3))))
-    var out_ny = s.fvar(s.load_float(b_post, s.iadd(c_base, s.uint(4))))
-    var out_nz = s.fvar(s.load_float(b_post, s.iadd(c_base, s.uint(5))))
-    var out_rr = s.fvar(s.load_float(b_post, s.iadd(c_base, s.uint(6))))
-    var out_rg = s.fvar(s.load_float(b_post, s.iadd(c_base, s.uint(7))))
-    var out_rb = s.fvar(s.load_float(b_post, s.iadd(c_base, s.uint(8))))
-    var out_ws = s.fvar(s.load_float(b_post, s.iadd(c_base, s.uint(9))))
-    var out_m = s.uvar(s.load_word(b_post, s.iadd(c_base, s.uint(10))))
-    var out_ucw = s.fvar(s.load_float(b_post, s.iadd(c_base, s.uint(11))))
+    var out_px = s.fvar(s.load_float(b_hist, c_base))
+    var out_py = s.fvar(s.load_float(b_hist, s.iadd(c_base, s.uint(1))))
+    var out_pz = s.fvar(s.load_float(b_hist, s.iadd(c_base, s.uint(2))))
+    var out_nx = s.fvar(s.load_float(b_hist, s.iadd(c_base, s.uint(3))))
+    var out_ny = s.fvar(s.load_float(b_hist, s.iadd(c_base, s.uint(4))))
+    var out_nz = s.fvar(s.load_float(b_hist, s.iadd(c_base, s.uint(5))))
+    var out_rr = s.fvar(s.load_float(b_hist, s.iadd(c_base, s.uint(6))))
+    var out_rg = s.fvar(s.load_float(b_hist, s.iadd(c_base, s.uint(7))))
+    var out_rb = s.fvar(s.load_float(b_hist, s.iadd(c_base, s.uint(8))))
+    var out_ws = s.fvar(s.load_float(b_hist, s.iadd(c_base, s.uint(9))))
+    var out_m = s.uvar(s.load_word(b_hist, s.iadd(c_base, s.uint(10))))
+    var out_ucw = s.fvar(s.load_float(b_hist, s.iadd(c_base, s.uint(11))))
 
     var h_base = s.imul(pix, s.uint(8))
     var cz = s.load_float(b_hdr, s.iadd(h_base, s.uint(3)))
     s.begin_if(s.flt(cz, s.float(1e5)))
     var vel_u = s.load_float(b_hdr, s.iadd(h_base, s.uint(4)))
     var vel_v = s.load_float(b_hdr, s.iadd(h_base, s.uint(5)))
-    var nx = s.load_float(b_hdr, s.iadd(h_base, s.uint(6)))
-    var ny = s.load_float(b_hdr, s.iadd(h_base, s.uint(7)))
-    var nz = s.fsqrt(s.nmax(s.float(0.0), s.fsub(s.float(1.0), s.fma(nx, nx, s.fmul(ny, ny)))))
+    var oct_x = s.load_float(b_hdr, s.iadd(h_base, s.uint(6)))
+    var oct_y = s.load_float(b_hdr, s.iadd(h_base, s.uint(7)))
+    var n_dec = emit_oct_decode_normal_spv(s, oct_x, oct_y)
+    var nx = n_dec[0]
+    var ny = n_dec[1]
+    var nz = n_dec[2]
     var fw = s.float_from_uint(w_u)
     var fh = s.float_from_uint(h_u)
     var pu = s.fsub(s.fdiv(s.fadd(s.float_from_uint(px), s.float(0.5)), fw), vel_u)
@@ -2017,17 +2071,20 @@ def restir_gi_spatiotemporal_nrc_merge_shader() -> List[UInt32]:
     var ppix = s.iadd(s.imul(ppy, w_u), ppx)
     var ph_base = s.imul(ppix, s.uint(8))
     var pz = s.load_float(b_hdr, s.iadd(ph_base, s.uint(3)))
-    var pnx = s.load_float(b_hdr, s.iadd(ph_base, s.uint(6)))
-    var pny = s.load_float(b_hdr, s.iadd(ph_base, s.uint(7)))
-    var pnz = s.fsqrt(s.nmax(s.float(0.0), s.fsub(s.float(1.0), s.fma(pnx, pnx, s.fmul(pny, pny)))))
+    var poct_x = s.load_float(b_hdr, s.iadd(ph_base, s.uint(6)))
+    var poct_y = s.load_float(b_hdr, s.iadd(ph_base, s.uint(7)))
+    var pn_dec = emit_oct_decode_normal_spv(s, poct_x, poct_y)
+    var pnx = pn_dec[0]
+    var pny = pn_dec[1]
+    var pnz = pn_dec[2]
     var rel_dz = s.fdiv(s.fabs(s.fsub(cz, pz)), s.nmax(s.float(0.05), cz))
     var ndot = emit_vec3_dot(s, nx, ny, nz, pnx, pny, pnz)
     var p_base = s.iadd(prev_off, s.imul(ppix, s.uint(UInt32(RESTIR_GI_RESERVOIR_WORDS))))
-    var pm = s.umin(s.load_word(b_post, s.iadd(p_base, s.uint(10))), s.uint(RESTIR_GI_MAX_M_TEMPORAL))
-    var pucw = s.load_float(b_post, s.iadd(p_base, s.uint(11)))
-    var prr = s.load_float(b_post, s.iadd(p_base, s.uint(6)))
-    var prg = s.load_float(b_post, s.iadd(p_base, s.uint(7)))
-    var prb = s.load_float(b_post, s.iadd(p_base, s.uint(8)))
+    var pm = s.umin(s.load_word(b_hist, s.iadd(p_base, s.uint(10))), s.uint(RESTIR_GI_MAX_M_TEMPORAL))
+    var pucw = s.load_float(b_hist, s.iadd(p_base, s.uint(11)))
+    var prr = s.load_float(b_hist, s.iadd(p_base, s.uint(6)))
+    var prg = s.load_float(b_hist, s.iadd(p_base, s.uint(7)))
+    var prb = s.load_float(b_hist, s.iadd(p_base, s.uint(8)))
     var p_lum = s.fma(prr, s.float(0.2126), s.fma(prg, s.float(0.7152), s.fmul(prb, s.float(0.0722))))
     s.begin_if(s.logical_and(s.logical_and(s.flt(rel_dz, s.float(0.10)), s.fgt(ndot, s.float(0.90))), s.ine(pm, s.uint(0))))
     var w_prev = s.fmul(s.fmul(p_lum, pucw), s.float_from_uint(pm))
@@ -2037,12 +2094,12 @@ def restir_gi_spatiotemporal_nrc_merge_shader() -> List[UInt32]:
     s.store(out_ws, new_ws)
     s.store(out_m, new_m)
     s.begin_if(s.flt(s.fmul(hr[1], new_ws), w_prev))
-    s.store(out_px, s.load_float(b_post, p_base))
-    s.store(out_py, s.load_float(b_post, s.iadd(p_base, s.uint(1))))
-    s.store(out_pz, s.load_float(b_post, s.iadd(p_base, s.uint(2))))
-    s.store(out_nx, s.load_float(b_post, s.iadd(p_base, s.uint(3))))
-    s.store(out_ny, s.load_float(b_post, s.iadd(p_base, s.uint(4))))
-    s.store(out_nz, s.load_float(b_post, s.iadd(p_base, s.uint(5))))
+    s.store(out_px, s.load_float(b_hist, p_base))
+    s.store(out_py, s.load_float(b_hist, s.iadd(p_base, s.uint(1))))
+    s.store(out_pz, s.load_float(b_hist, s.iadd(p_base, s.uint(2))))
+    s.store(out_nx, s.load_float(b_hist, s.iadd(p_base, s.uint(3))))
+    s.store(out_ny, s.load_float(b_hist, s.iadd(p_base, s.uint(4))))
+    s.store(out_nz, s.load_float(b_hist, s.iadd(p_base, s.uint(5))))
     s.store(out_rr, prr)
     s.store(out_rg, prg)
     s.store(out_rb, prb)
@@ -2053,15 +2110,15 @@ def restir_gi_spatiotemporal_nrc_merge_shader() -> List[UInt32]:
     s.end_if()
     s.end_if()
 
-    # Fuse TC-NRC multi-bounce radiance into HDR GI irradiance buffer ahead of SVGF
+    # Fuse TC-NRC multi-bounce radiance from dedicated `OPAQUE_FD` `BIND_AAA_NRC_RADIANCE`
     var gi_r = s.fvar(s.fmul(s.load_f(out_rr), s.load_f(out_ucw)))
     var gi_g = s.fvar(s.fmul(s.load_f(out_rg), s.load_f(out_ucw)))
     var gi_b = s.fvar(s.fmul(s.load_f(out_rb), s.load_f(out_ucw)))
     s.begin_if(s.ine(s.bit_and(r_flags, s.uint(AAA_FLAG_NEURAL_NRC)), s.uint(0)))
     var nb = s.iadd(nrc_rad_off, s.imul(pix, s.uint(3)))
-    var nr = s.load_float(b_surfcache, nb)
-    var ng = s.load_float(b_surfcache, s.iadd(nb, s.uint(1)))
-    var nbv = s.load_float(b_surfcache, s.iadd(nb, s.uint(2)))
+    var nr = s.nmax(s.float(0.0), s.nmin(s.float(16.0), s.load_float(b_nrc_rad, nb)))
+    var ng = s.nmax(s.float(0.0), s.nmin(s.float(16.0), s.load_float(b_nrc_rad, s.iadd(nb, s.uint(1)))))
+    var nbv = s.nmax(s.float(0.0), s.nmin(s.float(16.0), s.load_float(b_nrc_rad, s.iadd(nb, s.uint(2)))))
     var om_b = s.fsub(s.float(1.0), nrc_blend)
     s.store(gi_r, s.fma(nr, nrc_blend, s.fmul(s.load_f(gi_r), om_b)))
     s.store(gi_g, s.fma(ng, nrc_blend, s.fmul(s.load_f(gi_g), om_b)))
@@ -2071,22 +2128,25 @@ def restir_gi_spatiotemporal_nrc_merge_shader() -> List[UInt32]:
     var cur_hr = s.load_float(b_hdr, h_base)
     var cur_hg = s.load_float(b_hdr, s.iadd(h_base, s.uint(1)))
     var cur_hb = s.load_float(b_hdr, s.iadd(h_base, s.uint(2)))
-    s.store_float(b_hdr, h_base, s.fadd(cur_hr, s.load_f(gi_r)))
-    s.store_float(b_hdr, s.iadd(h_base, s.uint(1)), s.fadd(cur_hg, s.load_f(gi_g)))
-    s.store_float(b_hdr, s.iadd(h_base, s.uint(2)), s.fadd(cur_hb, s.load_f(gi_b)))
+    var out_hr = s.select_f(replace_hdr_gi, s.load_f(gi_r), s.fma(s.load_f(gi_r), s.float(0.35), cur_hr))
+    var out_hg = s.select_f(replace_hdr_gi, s.load_f(gi_g), s.fma(s.load_f(gi_g), s.float(0.35), cur_hg))
+    var out_hb = s.select_f(replace_hdr_gi, s.load_f(gi_b), s.fma(s.load_f(gi_b), s.float(0.35), cur_hb))
+    s.store_float(b_hdr, h_base, out_hr)
+    s.store_float(b_hdr, s.iadd(h_base, s.uint(1)), out_hg)
+    s.store_float(b_hdr, s.iadd(h_base, s.uint(2)), out_hb)
     s.end_if()
 
     var d_base = s.iadd(dst_off, s.imul(pix, s.uint(UInt32(RESTIR_GI_RESERVOIR_WORDS))))
-    s.store_float(b_post, d_base, s.load_f(out_px))
-    s.store_float(b_post, s.iadd(d_base, s.uint(1)), s.load_f(out_py))
-    s.store_float(b_post, s.iadd(d_base, s.uint(2)), s.load_f(out_pz))
-    s.store_float(b_post, s.iadd(d_base, s.uint(3)), s.load_f(out_nx))
-    s.store_float(b_post, s.iadd(d_base, s.uint(4)), s.load_f(out_ny))
-    s.store_float(b_post, s.iadd(d_base, s.uint(5)), s.load_f(out_nz))
-    s.store_float(b_post, s.iadd(d_base, s.uint(6)), s.load_f(out_rr))
-    s.store_float(b_post, s.iadd(d_base, s.uint(7)), s.load_f(out_rg))
-    s.store_float(b_post, s.iadd(d_base, s.uint(8)), s.load_f(out_rb))
-    s.store_float(b_post, s.iadd(d_base, s.uint(9)), s.load_f(out_ws))
-    s.store_word(b_post, s.iadd(d_base, s.uint(10)), s.load_u(out_m))
-    s.store_float(b_post, s.iadd(d_base, s.uint(11)), s.load_f(out_ucw))
+    s.store_float(b_hist, d_base, s.load_f(out_px))
+    s.store_float(b_hist, s.iadd(d_base, s.uint(1)), s.load_f(out_py))
+    s.store_float(b_hist, s.iadd(d_base, s.uint(2)), s.load_f(out_pz))
+    s.store_float(b_hist, s.iadd(d_base, s.uint(3)), s.load_f(out_nx))
+    s.store_float(b_hist, s.iadd(d_base, s.uint(4)), s.load_f(out_ny))
+    s.store_float(b_hist, s.iadd(d_base, s.uint(5)), s.load_f(out_nz))
+    s.store_float(b_hist, s.iadd(d_base, s.uint(6)), s.load_f(out_rr))
+    s.store_float(b_hist, s.iadd(d_base, s.uint(7)), s.load_f(out_rg))
+    s.store_float(b_hist, s.iadd(d_base, s.uint(8)), s.load_f(out_rb))
+    s.store_float(b_hist, s.iadd(d_base, s.uint(9)), s.load_f(out_ws))
+    s.store_word(b_hist, s.iadd(d_base, s.uint(10)), s.load_u(out_m))
+    s.store_float(b_hist, s.iadd(d_base, s.uint(11)), s.load_f(out_ucw))
     return s.finish()

@@ -13,7 +13,12 @@ post-`SVGF`/`ReBLUR` dielectric water pass (`IOR = 1.333`, `F0 = 0.020`):
 from std.math import cos, exp, floor, log, max, min, sin, sqrt
 from flint.core.math import Vec3
 from flint.render.spirv import AaaSpirvModule, MODEL_GL_COMPUTE
-from flint.render.aaa_sky_atmosphere import emit_sample_cloud_shadow_spv
+from flint.render.aaa_sky_atmosphere import (
+    AAA_GLOBALS_CLOUD_SHADOW_META_WORD,
+    emit_oct_decode_normal_spv,
+    emit_oct_encode_normal_spv,
+    emit_sample_cloud_shadow_spv,
+)
 from flint.render.aaa_visbuffer import (
     emit_camera_ray, emit_projection_scale,
     AAA_MAX_BINDLESS,
@@ -23,6 +28,7 @@ from flint.render.aaa_visbuffer import (
     BIND_AAA_ENV_CUBE,
     BIND_AAA_GLOBALS,
     BIND_AAA_HDR_OUT,
+    BIND_AAA_HISTORY,
     BIND_AAA_INDICES,
     BIND_AAA_INSTANCES,
     BIND_AAA_MATERIALS,
@@ -46,6 +52,11 @@ from flint.render.aaa_oit_volumetrics import AAA_OIT_REACTIVE_BASE_WORDS
 #   +0 shape (u32: 0 = the bounds rectangle, 1 = the ellipse inscribed in it), +1 wave amplitude scale
 #   (1 = open-water swell, ~0.3 = a calm pond), +2 shoreline foam band (m of depth), +3 foam amount
 comptime AAA_GLOBALS_WATER_SHAPE_WORD: Int = 600
+# Live 2-Cascade Choppy FFT Ocean Globals (`b_globals[616..622]`):
+#   +0 enabled_u32 (0 = legacy Gerstner, 1 = 2-cascade FFT in `BIND_AAA_HISTORY`)
+#   +1 c0_surface_off_u32, +2 c1_surface_off_u32, +3 fft_n_u32
+#   +4 inv_len0_f32, +5 inv_len1_f32, +6 choppiness_f32
+comptime AAA_GLOBALS_FFT_OCEAN_WORD: Int = 616
 
 
 @always_inline
@@ -143,6 +154,7 @@ def aaa_water_refract_shader(enable_ray_query: Bool) -> List[UInt32]:
     var b_materials = s.buffer(BIND_AAA_MATERIALS)
     var b_globals = s.buffer(BIND_AAA_GLOBALS)
     var b_hdr = s.buffer(BIND_AAA_HDR_OUT)
+    var b_hist = s.buffer(BIND_AAA_HISTORY)
     var b_vsm = s.buffer(BIND_AAA_VSM_TABLE)
     var b_surfcache = s.buffer(BIND_AAA_SURFCACHE)
     var b_oit = s.buffer(BIND_AAA_OIT_NODES)
@@ -286,6 +298,75 @@ def aaa_water_refract_shader(enable_ray_query: Bool) -> List[UInt32]:
     s.store(sigma2_lean, s.fma(rain_int, s.float(0.0035), s.load_f(sigma2_lean)))
     s.end_if()
 
+    # Opt-in 2-Cascade Choppy FFT Ocean Surface Sampling (`BIND_AAA_HISTORY`, wrapping 4-tap bilinear!)
+    var fft_foam_v = s.fvar(s.float(0.0))
+    var fft_en = s.load_word(b_globals, s.uint(UInt32(AAA_GLOBALS_FFT_OCEAN_WORD)))
+    s.begin_if(s.ine(fft_en, s.uint(0)))
+    var c0_off = s.load_word(b_globals, s.uint(UInt32(AAA_GLOBALS_FFT_OCEAN_WORD + 1)))
+    var c1_off = s.load_word(b_globals, s.uint(UInt32(AAA_GLOBALS_FFT_OCEAN_WORD + 2)))
+    var fft_n = s.load_word(b_globals, s.uint(UInt32(AAA_GLOBALS_FFT_OCEAN_WORD + 3)))
+    var inv_l0 = s.load_float(b_globals, s.uint(UInt32(AAA_GLOBALS_FFT_OCEAN_WORD + 4)))
+    var inv_l1 = s.load_float(b_globals, s.uint(UInt32(AAA_GLOBALS_FFT_OCEAN_WORD + 5)))
+    s.begin_if(s.uge(fft_n, s.uint(4)))
+    var f_fn = s.float_from_uint(fft_n)
+    var n_mask = s.isub(fft_n, s.uint(1))
+
+    # Cascade 0 (180m Deep Swell) wrapping bilinear lookup
+    var u0 = s.fract(s.fmul(wx, inv_l0))
+    var v0 = s.fract(s.fmul(wz, inv_l0))
+    var fx0_f = s.fmul(u0, f_fn); var fz0_f = s.fmul(v0, f_fn)
+    var ix0 = s.bit_and(s.saturate_uint(fx0_f), n_mask); var iz0 = s.bit_and(s.saturate_uint(fz0_f), n_mask)
+    var ix1 = s.bit_and(s.iadd(ix0, s.uint(1)), n_mask); var iz1 = s.bit_and(s.iadd(iz0, s.uint(1)), n_mask)
+    var tx0 = s.fract(fx0_f); var tz0 = s.fract(fz0_f)
+    var p00_0 = s.iadd(c0_off, s.imul(s.iadd(s.imul(iz0, fft_n), ix0), s.uint(4)))
+    var p10_0 = s.iadd(c0_off, s.imul(s.iadd(s.imul(iz0, fft_n), ix1), s.uint(4)))
+    var p01_0 = s.iadd(c0_off, s.imul(s.iadd(s.imul(iz1, fft_n), ix0), s.uint(4)))
+    var p11_0 = s.iadd(c0_off, s.imul(s.iadd(s.imul(iz1, fft_n), ix1), s.uint(4)))
+    var h0_r0 = s.fma(s.fsub(s.load_float(b_hist, p10_0), s.load_float(b_hist, p00_0)), tx0, s.load_float(b_hist, p00_0))
+    var h0_r1 = s.fma(s.fsub(s.load_float(b_hist, p11_0), s.load_float(b_hist, p01_0)), tx0, s.load_float(b_hist, p01_0))
+    var c0_h = s.fma(s.fsub(h0_r1, h0_r0), tz0, h0_r0)
+    var sx0_r0 = s.fma(s.fsub(s.load_float(b_hist, s.iadd(p10_0, s.uint(1))), s.load_float(b_hist, s.iadd(p00_0, s.uint(1)))), tx0, s.load_float(b_hist, s.iadd(p00_0, s.uint(1))))
+    var sx0_r1 = s.fma(s.fsub(s.load_float(b_hist, s.iadd(p11_0, s.uint(1))), s.load_float(b_hist, s.iadd(p01_0, s.uint(1)))), tx0, s.load_float(b_hist, s.iadd(p01_0, s.uint(1))))
+    var c0_sx = s.fma(s.fsub(sx0_r1, sx0_r0), tz0, sx0_r0)
+    var sz0_r0 = s.fma(s.fsub(s.load_float(b_hist, s.iadd(p10_0, s.uint(2))), s.load_float(b_hist, s.iadd(p00_0, s.uint(2)))), tx0, s.load_float(b_hist, s.iadd(p00_0, s.uint(2))))
+    var sz0_r1 = s.fma(s.fsub(s.load_float(b_hist, s.iadd(p11_0, s.uint(2))), s.load_float(b_hist, s.iadd(p01_0, s.uint(2)))), tx0, s.load_float(b_hist, s.iadd(p01_0, s.uint(2))))
+    var c0_sz = s.fma(s.fsub(sz0_r1, sz0_r0), tz0, sz0_r0)
+    var fm0_r0 = s.fma(s.fsub(s.load_float(b_hist, s.iadd(p10_0, s.uint(3))), s.load_float(b_hist, s.iadd(p00_0, s.uint(3)))), tx0, s.load_float(b_hist, s.iadd(p00_0, s.uint(3))))
+    var fm0_r1 = s.fma(s.fsub(s.load_float(b_hist, s.iadd(p11_0, s.uint(3))), s.load_float(b_hist, s.iadd(p01_0, s.uint(3)))), tx0, s.load_float(b_hist, s.iadd(p01_0, s.uint(3))))
+    var c0_fm = s.fma(s.fsub(fm0_r1, fm0_r0), tz0, fm0_r0)
+
+    # Cascade 1 (24m High-Frequency Chop) wrapping bilinear lookup
+    var u1 = s.fract(s.fmul(wx, inv_l1))
+    var v1 = s.fract(s.fmul(wz, inv_l1))
+    var fx1_f = s.fmul(u1, f_fn); var fz1_f = s.fmul(v1, f_fn)
+    var jx0 = s.bit_and(s.saturate_uint(fx1_f), n_mask); var jz0 = s.bit_and(s.saturate_uint(fz1_f), n_mask)
+    var jx1 = s.bit_and(s.iadd(jx0, s.uint(1)), n_mask); var jz1 = s.bit_and(s.iadd(jz0, s.uint(1)), n_mask)
+    var tx1 = s.fract(fx1_f); var tz1 = s.fract(fz1_f)
+    var p00_1 = s.iadd(c1_off, s.imul(s.iadd(s.imul(jz0, fft_n), jx0), s.uint(4)))
+    var p10_1 = s.iadd(c1_off, s.imul(s.iadd(s.imul(jz0, fft_n), jx1), s.uint(4)))
+    var p01_1 = s.iadd(c1_off, s.imul(s.iadd(s.imul(jz1, fft_n), jx0), s.uint(4)))
+    var p11_1 = s.iadd(c1_off, s.imul(s.iadd(s.imul(jz1, fft_n), jx1), s.uint(4)))
+    var h1_r0 = s.fma(s.fsub(s.load_float(b_hist, p10_1), s.load_float(b_hist, p00_1)), tx1, s.load_float(b_hist, p00_1))
+    var h1_r1 = s.fma(s.fsub(s.load_float(b_hist, p11_1), s.load_float(b_hist, p01_1)), tx1, s.load_float(b_hist, p01_1))
+    var c1_h = s.fma(s.fsub(h1_r1, h1_r0), tz1, h1_r0)
+    var sx1_r0 = s.fma(s.fsub(s.load_float(b_hist, s.iadd(p10_1, s.uint(1))), s.load_float(b_hist, s.iadd(p00_1, s.uint(1)))), tx1, s.load_float(b_hist, s.iadd(p00_1, s.uint(1))))
+    var sx1_r1 = s.fma(s.fsub(s.load_float(b_hist, s.iadd(p11_1, s.uint(1))), s.load_float(b_hist, s.iadd(p01_1, s.uint(1)))), tx1, s.load_float(b_hist, s.iadd(p01_1, s.uint(1))))
+    var c1_sx = s.fma(s.fsub(sx1_r1, sx1_r0), tz1, sx1_r0)
+    var sz1_r0 = s.fma(s.fsub(s.load_float(b_hist, s.iadd(p10_1, s.uint(2))), s.load_float(b_hist, s.iadd(p00_1, s.uint(2)))), tx1, s.load_float(b_hist, s.iadd(p00_1, s.uint(2))))
+    var sz1_r1 = s.fma(s.fsub(s.load_float(b_hist, s.iadd(p11_1, s.uint(2))), s.load_float(b_hist, s.iadd(p01_1, s.uint(2)))), tx1, s.load_float(b_hist, s.iadd(p01_1, s.uint(2))))
+    var c1_sz = s.fma(s.fsub(sz1_r1, sz1_r0), tz1, sz1_r0)
+    var fm1_r0 = s.fma(s.fsub(s.load_float(b_hist, s.iadd(p10_1, s.uint(3))), s.load_float(b_hist, s.iadd(p00_1, s.uint(3)))), tx1, s.load_float(b_hist, s.iadd(p00_1, s.uint(3))))
+    var fm1_r1 = s.fma(s.fsub(s.load_float(b_hist, s.iadd(p11_1, s.uint(3))), s.load_float(b_hist, s.iadd(p01_1, s.uint(3)))), tx1, s.load_float(b_hist, s.iadd(p01_1, s.uint(3))))
+    var c1_fm = s.fma(s.fsub(fm1_r1, fm1_r0), tz1, fm1_r0)
+
+    var fft_scale = s.fmul(shallow_damp, wave_sc)
+    s.store(dx_w, s.fmul(s.fma(c1_sx, s.float(0.55), c0_sx), fft_scale))
+    s.store(dz_w, s.fmul(s.fma(c1_sz, s.float(0.55), c0_sz), fft_scale))
+    s.store(crest_h, s.fmul(s.fma(c1_h, s.float(0.35), c0_h), fft_scale))
+    s.store(fft_foam_v, s.nclamp(s.nmax(c0_fm, s.fmul(c1_fm, s.float(0.85))), s.float(0.0), s.float(1.0)))
+    s.end_if()
+    s.end_if()
+
     var a2_w = s.nclamp(s.fma(s.load_f(sigma2_lean), s.float(2.0), s.float(0.0012)), s.float(0.0012), s.float(0.35))
     var rough_w = s.fsqrt(a2_w)
     var nw = emit_vec3_normalize(s, s.fneg(s.load_f(dx_w)), s.float(1.0), s.fneg(s.load_f(dz_w)))
@@ -341,6 +422,12 @@ def aaa_water_refract_shader(enable_ray_query: Bool) -> List[UInt32]:
     s.store(sun_vis_w, s.select_f(s.flt(wvz, s.fsub(wclip[2], s.float(0.002))), s.float(0.0), s.float(1.0)))
     s.end_if()
     s.end_if()
+
+    # Coupled Volumetric Cloud Shadow on Water Surface (no-op = 1.0 when strength <= 0.001)
+    var w_cs_off = s.load_word(b_globals, s.uint(UInt32(AAA_GLOBALS_CLOUD_SHADOW_META_WORD + 0)))
+    var w_cs_dim = s.load_word(b_globals, s.uint(UInt32(AAA_GLOBALS_CLOUD_SHADOW_META_WORD + 1)))
+    var w_cloud_tr = emit_sample_cloud_shadow_spv(s, b_globals, b_hist, w_cs_off, w_cs_dim, wx, water_y, wz)
+    s.store(sun_vis_w, s.fmul(s.load_f(sun_vis_w), w_cloud_tr))
 
     # 3. Procedural Voronoi Shallow Sun Caustics on Lakebed (`z_bed < 1e5 && d_perp < 6.0m`)
     s.begin_if(s.logical_and(s.flt(use_z_bed, s.float(1e5)), s.flt(d_perp, s.float(6.0))))
@@ -525,7 +612,8 @@ def aaa_water_refract_shader(enable_ray_query: Bool) -> List[UInt32]:
     var warp_z = s.fma(nw[2], s.float(0.65), s.fma(s.fcos(s.fma(wx, s.float(1.5), s.fmul(time_s, s.float(0.85)))), s.float(0.28), wz))
     var cell_f1 = _emit_voronoi_caustics_spv(s, s.fmul(warp_x, s.float(1.35)), s.fmul(warp_z, s.float(1.35)), s.fmul(time_s, s.float(0.45)))
     var lace = s.nclamp(s.fma(cell_f1, s.float(0.75), s.float(0.22)), s.float(0.0), s.float(1.0))
-    var crest_foam = s.nclamp(s.fmul(s.fsub(s.load_f(crest_h), s.float(0.068)), s.float(11.0)), s.float(0.0), s.float(0.42))
+    var crest_foam_base = s.nclamp(s.fmul(s.fsub(s.load_f(crest_h), s.float(0.068)), s.float(11.0)), s.float(0.0), s.float(0.42))
+    var crest_foam = s.nmax(crest_foam_base, s.fmul(s.load_f(fft_foam_v), s.float(0.65)))
     var foam_w = s.nclamp(s.fmul(s.fma(s.fmul(shore_t, shore_t), lace, s.fmul(crest_foam, lace)), foam_amt), s.float(0.0), s.float(0.88))
     var foam_lit_r = s.fmul(s.fma(sun_r, s.fmul(s.nmax(s.float(0.0), sun_y), s.fmul(s.load_f(sun_vis_w), s.float(0.3183))), s.fmul(sh_up[0], ibl_int)), s.float(0.90))
     var foam_lit_g = s.fmul(s.fma(sun_g, s.fmul(s.nmax(s.float(0.0), sun_y), s.fmul(s.load_f(sun_vis_w), s.float(0.3183))), s.fmul(sh_up[1], ibl_int)), s.float(0.92))
@@ -574,8 +662,9 @@ def aaa_water_refract_shader(enable_ray_query: Bool) -> List[UInt32]:
     s.store_float(b_hdr, s.iadd(out_base, s.uint(3)), z_water)
     s.store_float(b_hdr, s.iadd(out_base, s.uint(4)), vel_u)
     s.store_float(b_hdr, s.iadd(out_base, s.uint(5)), vel_v)
-    s.store_float(b_hdr, s.iadd(out_base, s.uint(6)), nw[0])
-    s.store_float(b_hdr, s.iadd(out_base, s.uint(7)), nw[1])
+    var oct_nw = emit_oct_encode_normal_spv(s, nw[0], nw[1], nw[2])
+    s.store_float(b_hdr, s.iadd(out_base, s.uint(6)), oct_nw[0])
+    s.store_float(b_hdr, s.iadd(out_base, s.uint(7)), oct_nw[1])
 
     # Mark dynamic wave surface reactive mask for `FlintTSR v3`
     var react_slot = s.iadd(s.uint(UInt32(AAA_OIT_REACTIVE_BASE_WORDS)), pix_idx)
@@ -919,19 +1008,23 @@ def eval_shoreline_wetness_cpu(
 
 
 def ocean_fft_spectrum_time_shader() -> List[UInt32]:
-    """GPU Compute Shader (`group = 8 x 8`): Time-advance JONSWAP/Phillips spectrum `H(k, t)` -> `H, dHdx, dHdz`.
+    """GPU Compute Shader (`group = 8 x 8`): Time-advance JONSWAP/Phillips spectrum `H(k, t)` / choppy `Dx, Dz`.
 
+    Operates inside a dedicated `GpuBufferLayout` region in `BIND_AAA_HISTORY` (never colliding with Bloom/UI).
     Push[0]=N (power-of-2), Push[1]=src_h0_off (4 words/texel: h0_re, h0_im, omega, pad),
-    Push[2]=dst_spec_off (2 words/texel: re, im), Push[3]=time_s_f32, Push[4]=patch_length_m_f32.
+    Push[2]=dst_spec_off (2 words/texel: re, im), Push[3]=time_s_f32, Push[4]=patch_length_m_f32,
+    Push[5]=spec_mode (0=height H, 1=choppy Dx=-i*(kx/|k|)*H, 2=choppy Dz=-i*(kz/|k|)*H).
     """
     var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
-    var b_post = s.buffer(BIND_AAA_POST_SCRATCH)
+    var b_hist = s.buffer(BIND_AAA_HISTORY)
     var mx = s.invocation_axis(0)
     var my = s.invocation_axis(1)
     var n_u = s.push_word(0)
     var src_off = s.push_word(1)
     var dst_off = s.push_word(2)
     var time_s = s.push_float(3)
+    var patch_len = s.nmax(s.float(1.0), s.push_float(4))
+    var spec_mode = s.push_word(5)
     s.return_if(s.logical_or(s.uge(mx, n_u), s.uge(my, n_u)))
 
     var neg_x = s.umod(s.isub(n_u, mx), n_u)
@@ -941,11 +1034,11 @@ def ocean_fft_spectrum_time_shader() -> List[UInt32]:
 
     var s0 = s.iadd(src_off, s.imul(idx, s.uint(4)))
     var s1 = s.iadd(src_off, s.imul(nidx, s.uint(4)))
-    var h0r = s.load_float(b_post, s0)
-    var h0i = s.load_float(b_post, s.iadd(s0, s.uint(1)))
-    var om = s.load_float(b_post, s.iadd(s0, s.uint(2)))
-    var nh0r = s.load_float(b_post, s1)
-    var nh0i = s.load_float(b_post, s.iadd(s1, s.uint(1)))
+    var h0r = s.load_float(b_hist, s0)
+    var h0i = s.load_float(b_hist, s.iadd(s0, s.uint(1)))
+    var om = s.load_float(b_hist, s.iadd(s0, s.uint(2)))
+    var nh0r = s.load_float(b_hist, s1)
+    var nh0i = s.load_float(b_hist, s.iadd(s1, s.uint(1)))
 
     var wt = s.fmul(om, time_s)
     var cw = s.fcos(wt)
@@ -954,20 +1047,37 @@ def ocean_fft_spectrum_time_shader() -> List[UInt32]:
     var ai = s.fma(h0r, sw, s.fmul(h0i, cw))
     var br = s.fsub(s.fmul(nh0r, cw), s.fmul(nh0i, sw))
     var bi = s.fneg(s.fma(nh0r, sw, s.fmul(nh0i, cw)))
+    var hr = s.fadd(ar, br)
+    var hi = s.fadd(ai, bi)
+
+    var out_r = s.fvar(hr)
+    var out_i = s.fvar(hi)
+    s.begin_if(s.ine(spec_mode, s.uint(0)))
+    var half_n_f = s.fmul(s.float_from_uint(n_u), s.float(0.5))
+    var k_scale = s.fdiv(s.float(OCEAN_FFT_TWO_PI), patch_len)
+    var kx = s.fmul(s.fsub(s.float_from_uint(mx), half_n_f), k_scale)
+    var kz = s.fmul(s.fsub(s.float_from_uint(my), half_n_f), k_scale)
+    var k_len = s.fsqrt(s.nmax(s.float(1e-6), s.fma(kx, kx, s.fmul(kz, kz))))
+    var inv_k = s.fdiv(s.float(1.0), k_len)
+    var k_comp = s.select_f(s.ieq(spec_mode, s.uint(1)), s.fmul(kx, inv_k), s.fmul(kz, inv_k))
+    # Multiply H(k, t) by (-i * k_comp) -> (k_comp * hi, -k_comp * hr)
+    s.store(out_r, s.fmul(k_comp, hi))
+    s.store(out_i, s.fneg(s.fmul(k_comp, hr)))
+    s.end_if()
 
     var d0 = s.iadd(dst_off, s.imul(idx, s.uint(2)))
-    s.store_float(b_post, d0, s.fadd(ar, br))
-    s.store_float(b_post, s.iadd(d0, s.uint(1)), s.fadd(ai, bi))
+    s.store_float(b_hist, d0, s.load_f(out_r))
+    s.store_float(b_hist, s.iadd(d0, s.uint(1)), s.load_f(out_i))
     return s.finish()
 
 
 def ocean_fft_butterfly_1d_shader() -> List[UInt32]:
-    """GPU Compute Shader (`group = 8 x 8`): Stockham Radix-2 1D Inverse FFT Butterfly Stage.
+    """GPU Compute Shader (`group = 8 x 8`): Stockham Radix-2 1D Inverse FFT Butterfly Stage in `BIND_AAA_HISTORY`.
 
     Push[0]=N, Push[1]=src_off, Push[2]=dst_off, Push[3]=stage_stride (1,2,4..N/2), Push[4]=is_vertical (0|1).
     """
     var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
-    var b_post = s.buffer(BIND_AAA_POST_SCRATCH)
+    var b_hist = s.buffer(BIND_AAA_HISTORY)
     var gx = s.invocation_axis(0)
     var gy = s.invocation_axis(1)
     var n_u = s.push_word(0)
@@ -991,10 +1101,10 @@ def ocean_fft_butterfly_1d_shader() -> List[UInt32]:
     var idx1 = s.select_u(is_vert, s.iadd(s.imul(in_hi, n_u), other), s.iadd(s.imul(other, n_u), in_hi))
     var p0 = s.iadd(src_off, s.imul(idx0, s.uint(2)))
     var p1 = s.iadd(src_off, s.imul(idx1, s.uint(2)))
-    var ar = s.load_float(b_post, p0)
-    var ai = s.load_float(b_post, s.iadd(p0, s.uint(1)))
-    var br = s.load_float(b_post, p1)
-    var bi = s.load_float(b_post, s.iadd(p1, s.uint(1)))
+    var ar = s.load_float(b_hist, p0)
+    var ai = s.load_float(b_hist, s.iadd(p0, s.uint(1)))
+    var br = s.load_float(b_hist, p1)
+    var bi = s.load_float(b_hist, s.iadd(p1, s.uint(1)))
 
     var ang = s.fdiv(s.fmul(s.float(OCEAN_FFT_TWO_PI), s.float_from_uint(k)), s.float_from_uint(span))
     var wr = s.fcos(ang)
@@ -1006,21 +1116,91 @@ def ocean_fft_butterfly_1d_shader() -> List[UInt32]:
 
     var out_idx = s.iadd(s.imul(gy, n_u), gx)
     var dp = s.iadd(dst_off, s.imul(out_idx, s.uint(2)))
-    s.store_float(b_post, dp, out_r)
-    s.store_float(b_post, s.iadd(dp, s.uint(1)), out_i)
+    s.store_float(b_hist, dp, out_r)
+    s.store_float(b_hist, s.iadd(dp, s.uint(1)), out_i)
+    return s.finish()
+
+
+def ocean_fft_pack_surface_shader() -> List[UInt32]:
+    """GPU Compute Shader (`group = 8 x 8`): Pack IFFT spatial `(H, Dx, Dz)` into `(height, slope_x, slope_z, jacobian_foam)`.
+
+    Push[0]=N, Push[1]=h_off, Push[2]=dx_off, Push[3]=dz_off, Push[4]=dst_surf_off (4 words/texel in `BIND_AAA_HISTORY`),
+    Push[5]=patch_length_m_f32, Push[6]=choppiness_f32, Push[7]=foam_thresh_f32.
+    """
+    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
+    var b_hist = s.buffer(BIND_AAA_HISTORY)
+    var gx = s.invocation_axis(0)
+    var gy = s.invocation_axis(1)
+    var n_u = s.push_word(0)
+    var h_off = s.push_word(1)
+    var dx_off = s.push_word(2)
+    var dz_off = s.push_word(3)
+    var dst_off = s.push_word(4)
+    var patch_len = s.nmax(s.float(1.0), s.push_float(5))
+    var chop = s.push_float(6)
+    var foam_th = s.nmax(s.float(0.1), s.push_float(7))
+    s.return_if(s.logical_or(s.uge(gx, n_u), s.uge(gy, n_u)))
+
+    var n_mask = s.isub(n_u, s.uint(1))
+    var xm = s.bit_and(s.isub(s.iadd(gx, n_u), s.uint(1)), n_mask)
+    var xp = s.bit_and(s.iadd(gx, s.uint(1)), n_mask)
+    var ym = s.bit_and(s.isub(s.iadd(gy, n_u), s.uint(1)), n_mask)
+    var yp = s.bit_and(s.iadd(gy, s.uint(1)), n_mask)
+
+    var f_n = s.float_from_uint(n_u)
+    var inv_n2 = s.fdiv(s.float(1.0), s.nmax(s.float(1.0), s.fmul(f_n, f_n)))
+    var inv_2dx = s.fdiv(f_n, s.fmul(s.float(2.0), patch_len))
+
+    def _load_real(mut m: AaaSpirvModule, buf: UInt32, base: UInt32, ix: UInt32, iy: UInt32, nu: UInt32, inv_sc: UInt32) -> UInt32:
+        var par = m.bit_and(m.iadd(ix, iy), m.uint(1))
+        var sg = m.select_f(m.ieq(par, m.uint(0)), inv_sc, m.fneg(inv_sc))
+        var p = m.iadd(base, m.imul(m.iadd(m.imul(iy, nu), ix), m.uint(2)))
+        return m.fmul(m.load_float(buf, p), sg)
+
+    var h_c = _load_real(s, b_hist, h_off, gx, gy, n_u, inv_n2)
+    var h_xm = _load_real(s, b_hist, h_off, xm, gy, n_u, inv_n2)
+    var h_xp = _load_real(s, b_hist, h_off, xp, gy, n_u, inv_n2)
+    var h_ym = _load_real(s, b_hist, h_off, gx, ym, n_u, inv_n2)
+    var h_yp = _load_real(s, b_hist, h_off, gx, yp, n_u, inv_n2)
+    var sl_x = s.fmul(s.fsub(h_xp, h_xm), inv_2dx)
+    var sl_z = s.fmul(s.fsub(h_yp, h_ym), inv_2dx)
+
+    var dx_xm = _load_real(s, b_hist, dx_off, xm, gy, n_u, inv_n2)
+    var dx_xp = _load_real(s, b_hist, dx_off, xp, gy, n_u, inv_n2)
+    var dx_ym = _load_real(s, b_hist, dx_off, gx, ym, n_u, inv_n2)
+    var dx_yp = _load_real(s, b_hist, dx_off, gx, yp, n_u, inv_n2)
+    var dz_xm = _load_real(s, b_hist, dz_off, xm, gy, n_u, inv_n2)
+    var dz_xp = _load_real(s, b_hist, dz_off, xp, gy, n_u, inv_n2)
+    var dz_ym = _load_real(s, b_hist, dz_off, gx, ym, n_u, inv_n2)
+    var dz_yp = _load_real(s, b_hist, dz_off, gx, yp, n_u, inv_n2)
+
+    var jxx = s.fma(s.fmul(s.fsub(dx_xp, dx_xm), inv_2dx), chop, s.float(1.0))
+    var jzz = s.fma(s.fmul(s.fsub(dz_yp, dz_ym), inv_2dx), chop, s.float(1.0))
+    var jxz = s.fmul(s.fmul(s.fsub(dx_yp, dx_ym), inv_2dx), chop)
+    var jzx = s.fmul(s.fmul(s.fsub(dz_xp, dz_xm), inv_2dx), chop)
+    var jac = s.fsub(s.fmul(jxx, jzz), s.fmul(jxz, jzx))
+    var foam = s.nclamp(s.fmul(s.fsub(foam_th, jac), s.float(2.2)), s.float(0.0), s.float(1.0))
+
+    var out_p = s.iadd(dst_off, s.imul(s.iadd(s.imul(gy, n_u), gx), s.uint(4)))
+    s.store_float(b_hist, out_p, h_c)
+    s.store_float(b_hist, s.iadd(out_p, s.uint(1)), sl_x)
+    s.store_float(b_hist, s.iadd(out_p, s.uint(2)), sl_z)
+    s.store_float(b_hist, s.iadd(out_p, s.uint(3)), foam)
     return s.finish()
 
 
 def ocean_cloud_coupled_wetness_shader() -> List[UInt32]:
-    """GPU Compute Shader (`group = 8 x 8`): Couples Cloud Shadow Map + Shoreline/Rain Wetness into HDR Surface.
+    """GPU Compute Shader (`group = 8 x 8`): Legacy standalone Cloud-Shadow + Wetness helper (uses octahedral normals & `BIND_AAA_HISTORY`).
 
-    Push[0]=w, Push[1]=h, Push[2]=cloud_shadow_off (in POST_SCRATCH), Push[3]=cloud_shadow_dim,
+    Note: Live `FlintAaaVulkanRenderer` applies cloud shadows and shoreline/rain wetness PRE-BSDF inside
+    `aaa_visbuffer_shade.mojo` so specular reflections brighten on wet surfaces and emissives stay un-darkened.
+    Push[0]=w, Push[1]=h, Push[2]=cloud_shadow_off (in `BIND_AAA_HISTORY`), Push[3]=cloud_shadow_dim,
     Push[4]=wet_band_m_f32.
     """
     var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
     var b_globals = s.buffer(BIND_AAA_GLOBALS)
     var b_hdr = s.buffer(BIND_AAA_HDR_OUT)
-    var b_post = s.buffer(BIND_AAA_POST_SCRATCH)
+    var b_hist = s.buffer(BIND_AAA_HISTORY)
 
     var px = s.invocation_axis(0)
     var py = s.invocation_axis(1)
@@ -1050,10 +1230,13 @@ def ocean_cloud_coupled_wetness_shader() -> List[UInt32]:
     var wy = s.fma(ray.direction[1], t_hit, ray.origin[1])
     var wz = s.fma(ray.direction[2], t_hit, ray.origin[2])
 
-    var cloud_tr = emit_sample_cloud_shadow_spv(s, b_globals, b_post, sh_off, sh_dim, wx, wy, wz)
+    var cloud_tr = emit_sample_cloud_shadow_spv(s, b_globals, b_hist, sh_off, sh_dim, wx, wy, wz)
     var water_y = s.load_float(b_globals, s.uint(140))
     var rain_int = s.load_float(b_globals, s.uint(125))
-    var ny = s.load_float(b_hdr, s.iadd(hb, s.uint(7)))
+    var oct_x = s.load_float(b_hdr, s.iadd(hb, s.uint(6)))
+    var oct_y = s.load_float(b_hdr, s.iadd(hb, s.uint(7)))
+    var n_dec = emit_oct_decode_normal_spv(s, oct_x, oct_y)
+    var ny = n_dec[1]
     var h_above = s.nmax(s.float(0.0), s.fsub(wy, water_y))
     var t_sh = s.nclamp(s.fsub(s.float(1.0), s.fdiv(h_above, wet_band)), s.float(0.0), s.float(1.0))
     var shore_w = s.fmul(s.fmul(t_sh, t_sh), s.fma(t_sh, s.float(-2.0), s.float(3.0)))

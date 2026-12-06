@@ -31,11 +31,14 @@ from flint.render.aaa_post_tsr import (
     dof_scratch_word_offset,
 )
 from flint.render.sketch_effects import (
+    FlookLookdevProfile,
+    STYLIZED_FX_CHROMATIC_SHADOW,
     STYLIZED_FX_CREASE_INK,
     STYLIZED_FX_CROSS_HATCH,
     STYLIZED_FX_HALFTONE,
     STYLIZED_FX_KUWAHARA,
     STYLIZED_FX_NONE,
+    STYLIZED_FX_OBJECT_ANCHORED_HATCH,
     StylizedLookdevConfig,
 )
 from flint.core.math import Vec3
@@ -559,6 +562,68 @@ def record_lut3d_grade_pass(
     )
     if use_prof and q_lg + 1 < q_limit:
         vk.write_timestamp(cur_slot, q_lg + 1, PIPELINE_BOTTOM)
+
+
+def record_stylized_pre_tsr_passes(
+    mut vk: VulkanGpu,
+    cur_slot: Int,
+    pipe_object_hatch: Int,
+    pipe_layout: Int,
+    desc_set: Int,
+    buf_hdr_out: GpuBuffer,
+    buf_post_scratch: GpuBuffer,
+    render_w: Int,
+    render_h: Int,
+    cfg: StylizedLookdevConfig,
+    flook: FlookLookdevProfile,
+    mut push_scratch: List[UInt32],
+    use_prof: Bool,
+    mut next_q: Int,
+    q_limit: Int,
+    mut prof_pairs: List[Tuple[String, Int]],
+) -> Bool:
+    """Records Pre-TSR Stylized Lookdev 2.0 (`Object-Anchored Triplanar Hatching + Chromatic Shadow + Rim Tint`)
+    at native `render_w x render_h` so depth & signed octahedral normal strides match exactly and FlintTSR v3
+    temporally anti-aliases strokes! Zero-cost no-op (returns False) when neither flag bit is set."""
+    var pre_mask = STYLIZED_FX_OBJECT_ANCHORED_HATCH | STYLIZED_FX_CHROMATIC_SHADOW
+    if (cfg.flags & pre_mask) == STYLIZED_FX_NONE or pipe_object_hatch == 0:
+        return False
+
+    var copy_bytes = render_w * render_h * 8 * 4
+    var gx = (render_w + 7) // 8
+    var gy = (render_h + 7) // 8
+    var q_oh = next_q
+    if use_prof and q_oh + 1 < q_limit:
+        vk.write_timestamp(cur_slot, q_oh, PIPELINE_TOP)
+        next_q += 2
+        prof_pairs.append((String("StylizedPreTsrObjectHatch"), q_oh))
+
+    vk.memory_barrier2(cur_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_READ))
+    vk.copy_buffer(cur_slot, buf_hdr_out, 0, buf_post_scratch, AAA_POST_BLOOM_BASE * 4, copy_bytes)
+    vk.memory_barrier2(cur_slot, PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE))
+    zero_push_scratch(push_scratch)
+    push_scratch[0] = UInt32(render_w)
+    push_scratch[1] = UInt32(render_h)
+    push_scratch[2] = cfg.flags
+    push_scratch[3] = bitcast[DType.uint32](cfg.hatch_strength if cfg.hatch_strength > Float32(0.001) else Float32(0.45))
+    push_scratch[4] = bitcast[DType.uint32](flook.object_hatch_scale)
+    push_scratch[5] = bitcast[DType.uint32](flook.shadow_tint.x)
+    push_scratch[6] = bitcast[DType.uint32](flook.shadow_tint.y)
+    push_scratch[7] = bitcast[DType.uint32](flook.shadow_tint.z)
+    push_scratch[8] = bitcast[DType.uint32](flook.shadow_tint_strength if flook.shadow_tint_strength > Float32(0.001) else Float32(0.42))
+    push_scratch[9] = bitcast[DType.uint32](cfg.ink_color.x)
+    push_scratch[10] = bitcast[DType.uint32](cfg.ink_color.y)
+    push_scratch[11] = bitcast[DType.uint32](cfg.ink_color.z)
+    push_scratch[12] = bitcast[DType.uint32](flook.rim_tint.x)
+    push_scratch[13] = bitcast[DType.uint32](flook.rim_tint.y)
+    push_scratch[14] = bitcast[DType.uint32](flook.rim_tint.z)
+    var rim_s = Float32(0.18) if cfg.has_flag(STYLIZED_FX_CHROMATIC_SHADOW) else Float32(0.0)
+    push_scratch[15] = bitcast[DType.uint32](rim_s)
+    vk.dispatch_aaa(cur_slot, pipe_object_hatch, pipe_layout, desc_set, push_scratch, gx, gy)
+    vk.memory_barrier2(cur_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE))
+    if use_prof and q_oh + 1 < q_limit:
+        vk.write_timestamp(cur_slot, q_oh + 1, PIPELINE_BOTTOM)
+    return True
 
 
 def record_stylized_lookdev_passes(

@@ -74,14 +74,18 @@ from flint.render.aaa_raytracing import (
 from flint.render.aaa_clustered_lights import (
     AAA_CLUSTER_LIGHTS_BASE,
     AAA_CLUSTER_LIGHT_WORDS,
+    AAA_GLOBALS_RESTIR_WORD,
     emit_eval_clustered_and_ltc_lights,
     emit_eval_single_cluster_light,
     emit_restir_candidate_selection_spv,
 )
 from flint.render.aaa_skinning_rt import AAA_SKIN_PREV_POS_BASE
 from flint.render.aaa_sky_atmosphere import (
+    AAA_GLOBALS_CLOUD_SHADOW_META_WORD,
     emit_aerial_perspective_spv,
     emit_nubis_sky_clouds_and_celestial_spv,
+    emit_oct_encode_normal_spv,
+    emit_sample_cloud_shadow_spv,
 )
 
 # Render feature flags in `BIND_AAA_GLOBALS[99]`
@@ -94,6 +98,9 @@ comptime AAA_FLAG_CLUSTERED_LIGHTS: UInt32 = 32
 comptime AAA_FLAG_AERIAL_PERSPECTIVE: UInt32 = 64
 comptime AAA_FLAG_RESTIR_DI: UInt32 = 128
 comptime AAA_FLAG_GLASS: UInt32 = 256
+comptime _AAA_FLAG_RESTIR_GI_BIT: UInt32 = 512
+comptime _AAA_FLAG_NEURAL_NRC_BIT: UInt32 = 1024
+comptime AAA_GLOBALS_SHORE_WET_WORD: Int = 623  # Float32: coupled shoreline wetness band meters (0 = off)
 
 comptime AAA_SHADE_CLASS_SKY: Int = 0
 comptime AAA_SHADE_CLASS_UNLIT: Int = 1
@@ -1233,6 +1240,27 @@ def emit_visbuffer_shade_lighting_and_output(
     var nx = s.load_f(nx_v)
     var ny = s.load_f(ny_v)
     var nz = s.load_f(nz_v)
+
+    # Pre-BSDF coupled shoreline & rain wetness (darkens porous diffuse albedo & drops roughness -> bright specular!)
+    var shore_wet_band = s.load_float(b_globals, s.uint(UInt32(AAA_GLOBALS_SHORE_WET_WORD)))
+    s.begin_if(s.logical_and(s.logical_not(is_furnace), s.fgt(shore_wet_band, s.float(0.001))))
+    var w_lvl_y = s.load_float(b_globals, s.uint(140))
+    var rain_w_g = s.load_float(b_globals, s.uint(125))
+    var h_abv = s.nmax(s.float(0.0), s.fsub(wy, w_lvl_y))
+    var t_sw = s.nclamp(s.fsub(s.float(1.0), s.fdiv(h_abv, s.nmax(s.float(0.05), shore_wet_band))), s.float(0.0), s.float(1.0))
+    var shore_w = s.fmul(s.fmul(t_sw, t_sw), s.fma(t_sw, s.float(-2.0), s.float(3.0)))
+    var up_m = s.nclamp(s.fmul(s.fsub(ny, s.float(0.15)), s.float(1.0 / 0.65)), s.float(0.0), s.float(1.0))
+    var rain_m = s.nclamp(s.fmul(s.fmul(rain_w_g, s.float(0.95)), up_m), s.float(0.0), s.float(1.0))
+    var wet_f = s.nclamp(s.nmax(shore_w, rain_m), s.float(0.0), s.float(1.0))
+    var alb_dk = s.fma(wet_f, s.float(-0.45), s.float(1.0))
+    var cur_r_pre = s.load_f(rough)
+    var wet_r_out = s.nclamp(s.fma(s.fsub(s.float(0.08), cur_r_pre), wet_f, cur_r_pre), s.float(0.04), s.float(1.0))
+    s.store(alb_r, s.fmul(s.load_f(alb_r), alb_dk))
+    s.store(alb_g, s.fmul(s.load_f(alb_g), alb_dk))
+    s.store(alb_b, s.fmul(s.load_f(alb_b), alb_dk))
+    s.store(rough, wet_r_out)
+    s.end_if()
+
     var ndotv = s.nmax(s.float(1e-3), emit_vec3_dot(s, nx, ny, nz, vx, vy, vz))
 
     var cur_alb_r = s.load_f(alb_r)
@@ -1293,6 +1321,12 @@ def emit_visbuffer_shade_lighting_and_output(
         s.store(sun_vis, s.load_float(b_hist, s.iadd(s.push_word(6), pix_idx_u)))
         s.end_if()
 
+    # Coupled volumetric CloudShadowMap transmittance (zero-cost early-out = 1.0 when strength <= 0.001)
+    var cs_off = s.load_word(b_globals, s.uint(UInt32(AAA_GLOBALS_CLOUD_SHADOW_META_WORD + 0)))
+    var cs_dim = s.load_word(b_globals, s.uint(UInt32(AAA_GLOBALS_CLOUD_SHADOW_META_WORD + 1)))
+    var cloud_tr = emit_sample_cloud_shadow_spv(s, b_globals, b_hist, cs_off, cs_dim, wx, wy, wz)
+    s.store(sun_vis, s.fmul(s.load_f(sun_vis), cloud_tr))
+
     var direct = emit_direct_multilobe_bsdf(
         s,
         nx, ny, nz,
@@ -1322,6 +1356,10 @@ def emit_visbuffer_shade_lighting_and_output(
                 s.ine(s.bit_and(r_flags, s.uint(AAA_FLAG_RESTIR_DI)), s.uint(0)),
             )
         )
+        # When the live 3-pass Spatio-Temporal ReSTIR DI pipeline is active (`b_globals[624] != 0`),
+        # skip the legacy 4-candidate inline RIS loop so lights are evaluated once by the spatial reservoir pass!
+        var restir_di_live = s.ine(s.load_word(b_globals, s.uint(UInt32(AAA_GLOBALS_RESTIR_WORD))), s.uint(0))
+        s.begin_if(s.logical_not(restir_di_live))
         var restir_res = emit_restir_candidate_selection_spv(
             s, b_clusters,
             px, py, w_u, h_u, z_lin,
@@ -1369,6 +1407,7 @@ def emit_visbuffer_shade_lighting_and_output(
         s.store(dir_r, s.fma(unshadowed_rgb[0], eff_w, s.load_f(dir_r)))
         s.store(dir_g, s.fma(unshadowed_rgb[1], eff_w, s.load_f(dir_g)))
         s.store(dir_b, s.fma(unshadowed_rgb[2], eff_w, s.load_f(dir_b)))
+        s.end_if()
         s.end_if()
         s.end_if()
 
@@ -1429,9 +1468,13 @@ def emit_visbuffer_shade_lighting_and_output(
     var pix_seed = s.iadd(s.imul(pix_idx_u, s.uint(1973)), s.imul(frame_idx, s.uint(9277)))
 
     if enable_ray_query:
+        var use_neural_gi = s.ine(s.bit_and(r_flags, s.uint(_AAA_FLAG_RESTIR_GI_BIT | _AAA_FLAG_NEURAL_NRC_BIT)), s.uint(0))
         var has_rt_gi = s.logical_and(
-            s.ine(s.bit_and(r_flags, s.uint(AAA_FLAG_RT_SURFACE_GI)), s.uint(0)),
-            s.ult(s.uint(0), gi_rays_u),
+            s.logical_not(use_neural_gi),
+            s.logical_and(
+                s.ine(s.bit_and(r_flags, s.uint(AAA_FLAG_RT_SURFACE_GI)), s.uint(0)),
+                s.ult(s.uint(0), gi_rays_u),
+            ),
         )
         s.begin_if(has_rt_gi)
         var miss_r = s.load_f(gi_r)
@@ -1798,13 +1841,14 @@ def emit_visbuffer_shade_lighting_and_output(
     var hdr_out_g = s.select_f(demod_gi, g_fin_g, s.fma(d_fin_g, g_fin_g, c_fin_g))
     var hdr_out_b = s.select_f(demod_gi, g_fin_b, s.fma(d_fin_b, g_fin_b, c_fin_b))
 
+    var oct_n = emit_oct_encode_normal_spv(s, nx, ny, nz)
     s.store_float(b_hdr, out_pix_base, hdr_out_r)
     s.store_float(b_hdr, s.iadd(out_pix_base, s.uint(1)), hdr_out_g)
     s.store_float(b_hdr, s.iadd(out_pix_base, s.uint(2)), hdr_out_b)
     s.store_float(b_hdr, s.iadd(out_pix_base, s.uint(3)), z_lin)
     s.store_float(b_hdr, s.iadd(out_pix_base, s.uint(4)), vel_u)
     s.store_float(b_hdr, s.iadd(out_pix_base, s.uint(5)), vel_v)
-    s.store_float(b_hdr, s.iadd(out_pix_base, s.uint(6)), nx)
-    s.store_float(b_hdr, s.iadd(out_pix_base, s.uint(7)), ny)
+    s.store_float(b_hdr, s.iadd(out_pix_base, s.uint(6)), oct_n[0])
+    s.store_float(b_hdr, s.iadd(out_pix_base, s.uint(7)), oct_n[1])
     if is_all:
         s.end_if()

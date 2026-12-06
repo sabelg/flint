@@ -229,7 +229,9 @@ from flint.render.aaa_gi_svgf import (
     AAA_FLAG_CLUSTERED_LIGHTS,
     AAA_FLAG_FURNACE_WHITE_DOME,
     AAA_FLAG_GLASS,
+    AAA_FLAG_NEURAL_NRC,
     AAA_FLAG_RESTIR_DI,
+    AAA_FLAG_RESTIR_GI,
     AAA_FLAG_RT_REFLECTIONS,
     AAA_FLAG_RT_SHADOWS,
     AAA_FLAG_RT_SURFACE_GI,
@@ -241,25 +243,39 @@ from flint.render.aaa_gi_svgf import (
     AAA_SHADE_CLASS_SKY,
     AAA_SHADE_CLASS_STANDARD_PBR,
     AAA_SHADE_CLASS_UNLIT,
+    BIND_AAA_NRC_QUERIES,
+    BIND_AAA_NRC_RADIANCE,
+    BIND_AAA_NRC_TRAIN,
+    NRC_EXPORT_QUERY_WORDS,
+    NRC_EXPORT_SUFFIX_WORDS,
+    RESTIR_GI_RESERVOIR_WORDS,
     aaa_deferred_shade_class_shader,
     aaa_shade_sky_shader,
     aaa_shade_unlit_shader,
     aaa_tile_classify_shader,
+    restir_gi_sample_and_nrc_export_shader,
+    restir_gi_spatiotemporal_nrc_merge_shader,
     surface_cache_update_shader,
     svgf_atrous_shader,
     svgf_temporal_reproject_shader,
     tile_classify_word_offset,
 )
+from flint.render.aaa_visbuffer_shade import AAA_GLOBALS_SHORE_WET_WORD
 from flint.render.spirv_validate import validate_spirv_module
 from flint.render.sketch_effects import CameraFeed, camera_feed_shader, camera_raster_vertex_shader, camera_raster_fragment_shader
 from flint.render.aaa_clustered_lights import (
     AAA_CLUSTER_BUFFER_WORDS,
     AAA_CLUSTER_LIGHTS_BASE,
     AAA_CLUSTER_Z,
+    AAA_GLOBALS_RESTIR_WORD,
     AAA_MAX_CLUSTERED_LIGHTS,
+    RESTIR_RESERVOIR_WORDS,
     AaaClusterLight,
     aaa_cluster_cull_shader,
     bake_ltc_lut_rg16f,
+    restir_di_initial_ris_shader,
+    restir_di_spatial_reuse_shader,
+    restir_di_temporal_reuse_shader,
 )
 from flint.render.aaa_skinning_rt import (
     AAA_MAX_SKIN_BONES,
@@ -284,9 +300,13 @@ from flint.render.aaa_skinning_rt import (
     normalize_and_sort_skin_weights_4,
 )
 from flint.render.aaa_sky_atmosphere import (
+    AAA_GLOBALS_CLOUD_SHADOW_META_WORD,
+    AAA_GLOBALS_CLOUD_SHADOW_WORD,
+    CLOUD_SHADOW_DEFAULT_DIM,
     BrunetonAtmosphereParams,
     BrunetonSkyLuts,
     bake_bruneton_sky_ibl,
+    cloud_shadow_map_compute_shader,
 )
 from flint.render.aaa_oit_volumetrics import (
     AAA_MAX_OIT_PRIMS,
@@ -328,7 +348,16 @@ from flint.render.aaa_gpu_particles import (
     gpu_particles_tile_counts_word_offset,
     gpu_particles_total_oit_words,
 )
-from flint.render.aaa_water import AAA_GLOBALS_WATER_SHAPE_WORD, aaa_water_refract_shader
+from flint.render.aaa_water import (
+    AAA_GLOBALS_FFT_OCEAN_WORD,
+    AAA_GLOBALS_WATER_SHAPE_WORD,
+    FftOceanConfig,
+    MultiCascadeFftOcean,
+    aaa_water_refract_shader,
+    ocean_fft_butterfly_1d_shader,
+    ocean_fft_pack_surface_shader,
+    ocean_fft_spectrum_time_shader,
+)
 from flint.render.aaa_glass import (
     AAA_GLASS_ENTRY_WORDS,
     AAA_GLOBALS_GLASS_COUNT_WORD,
@@ -446,8 +475,12 @@ from flint.render.aaa_render_graph import (
     AaaGpuPassTiming,
     AaaRenderGraph,
     AaaResidencyStreamer,
+    GpuBufferLayout,
     RgAliasingMetrics,
 )
+from max.gpu.host import DeviceContext
+from flint.ml.neural_nrc import NeuralRadianceCache
+from flint.ml.vk_interop import SharedGpuBuffer, SharedGpuTimeline
 from flint.render.aaa_pass_staging import (
     AAA_QUERY_FRAME_PAIR,
     AAA_QUERY_SLOT_STRIDE,
@@ -495,6 +528,9 @@ from flint.render.aaa_pass_graph import (
 )
 from flint.render.aaa_pass_lighting import (
     record_froxel_volumetrics_pass,
+    record_restir_di_passes,
+    record_restir_gi_nrc_merge_pass,
+    record_restir_gi_sample_nrc_export_pass,
     record_rt_sun_shadow_pass,
     record_spec_reblur_pass,
     record_surface_cache_pass,
@@ -516,19 +552,24 @@ from flint.render.aaa_pass_post import (
     record_motion_blur_pass,
     record_npr_post_fx_pass,
     record_stylized_lookdev_passes,
+    record_stylized_pre_tsr_passes,
     record_tsr_resolve_pass,
 )
 from flint.render.sketch_effects import (
+    FlookLookdevProfile,
+    STYLIZED_FX_CHROMATIC_SHADOW,
     STYLIZED_FX_CREASE_INK,
     STYLIZED_FX_CROSS_HATCH,
     STYLIZED_FX_HALFTONE,
     STYLIZED_FX_KUWAHARA,
     STYLIZED_FX_LUT3D,
     STYLIZED_FX_NONE,
+    STYLIZED_FX_OBJECT_ANCHORED_HATCH,
     StylizedLookdevConfig,
     stylized_crease_ink_shader,
     stylized_hatch_halftone_shader,
     stylized_kuwahara_painterly_shader,
+    stylized_object_anchored_hatch_shader,
 )
 from flint.render.aaa_pass_present import (
     record_display_tonemap_and_ui_pass,
@@ -771,6 +812,7 @@ struct FlintAaaVulkanRenderer(Movable):
     var audio_telemetry_words: List[Float32]
     # Opt-in Post-OETF 32^3 `.cube` 3D LUT, Pre-Tonemap ASC-CDL & Stylized Lookdev Passes
     var stylized_lookdev: StylizedLookdevConfig
+    var flook_profile: FlookLookdevProfile
     var lut3d_slot: Int
     var lut3d_intensity: Float32
     var lut3d_flags: UInt32
@@ -781,6 +823,68 @@ struct FlintAaaVulkanRenderer(Movable):
     var pipe_stylized_kuwahara: Int
     var pipe_stylized_crease_ink: Int
     var pipe_stylized_hatch_halftone: Int
+    var pipe_stylized_object_hatch: Int
+    # Bounds-Checked `GpuBufferLayout` & Live Bet F / MAX GPU Pipeline State (all opt-in, default OFF!)
+    var post_scratch_layout: GpuBufferLayout
+    var history_layout: GpuBufferLayout
+    var layout_restir_di_ping: Int
+    var layout_restir_di_pong: Int
+    var layout_restir_gi_ping: Int
+    var layout_restir_gi_pong: Int
+    var layout_cloud_shadow_off: Int
+    var layout_fft_c0_h0: Int
+    var layout_fft_c1_h0: Int
+    var layout_fft_tmp_a: Int
+    var layout_fft_tmp_b: Int
+    var layout_fft_h_out: Int
+    var layout_fft_dx_out: Int
+    var layout_fft_dz_out: Int
+    var layout_fft_c0_surf: Int
+    var layout_fft_c1_surf: Int
+    var enable_restir_gi: Bool
+    var enable_neural_nrc: Bool
+    var nrc_blend: Float32
+    var nrc_train_lr: Float32
+    var nrc_train_iters: Int
+    var cloud_shadow_strength: Float32
+    var cloud_shadow_extent_m: Float32
+    var cloud_shadow_dim: Int
+    var enable_fft_ocean: Bool
+    var fft_ocean_cfg: FftOceanConfig
+    var fft_ocean_n: Int
+    var fft_ocean_h0_uploaded: Bool
+    var shoreline_wet_band_m: Float32
+    var pipe_restir_di_init: Int
+    var pipe_restir_di_temporal: Int
+    var pipe_restir_di_spatial: Int
+    var pipe_restir_gi_sample: Int
+    var pipe_restir_gi_merge: Int
+    var pipe_cloud_shadow: Int
+    var pipe_ocean_fft_spec: Int
+    var pipe_ocean_fft_butterfly: Int
+    var pipe_ocean_fft_pack: Int
+    var nrc_desc_pool: Int
+    var nrc_desc_sets: List[Int]
+    var nrc_max_ctx: Optional[DeviceContext]
+    var nrc_queries_buf: Optional[SharedGpuBuffer]
+    var nrc_train_buf: Optional[SharedGpuBuffer]
+    var nrc_radiance_buf: Optional[SharedGpuBuffer]
+    var nrc_timeline: Optional[SharedGpuTimeline]
+    var nrc_cache: Optional[NeuralRadianceCache]
+    var nrc_allocated_pix: Int
+    var ext_instances_vk_buffer: Int
+    var ext_instances_size: Int
+    var ext_instances_count: Int
+    var ext_instances_mesh_id: Int
+    var ext_instances_wait_sem: Int
+    var ext_instances_wait_val: UInt64
+    var last_submit_split_count: Int
+    var restir_di_frames_executed: Int
+    var restir_gi_frames_executed: Int
+    var nrc_frames_executed: Int
+    var cloud_shadow_frames_executed: Int
+    var fft_ocean_frames_executed: Int
+    var flook_pre_tsr_frames_executed: Int
     # Dedicated 500K Indirect GPU Foliage Field (zero Set 0 collision!) & Clustered RNM Decals
     var foliage_dsl: Int
     var foliage_pipe_layout: Int
@@ -1258,6 +1362,7 @@ struct FlintAaaVulkanRenderer(Movable):
         self.surface_shader_name_to_id = Dict[String, Int]()
         self.audio_telemetry_words = List[Float32](length=16, fill=Float32(0.0))
         self.stylized_lookdev = StylizedLookdevConfig()
+        self.flook_profile = FlookLookdevProfile()
         self.lut3d_slot = -1
         self.lut3d_intensity = Float32(0.0)
         self.lut3d_flags = UInt32(0)
@@ -1268,6 +1373,67 @@ struct FlintAaaVulkanRenderer(Movable):
         self.pipe_stylized_kuwahara = 0
         self.pipe_stylized_crease_ink = 0
         self.pipe_stylized_hatch_halftone = 0
+        self.pipe_stylized_object_hatch = 0
+        self.post_scratch_layout = GpuBufferLayout("buf_post_scratch")
+        self.history_layout = GpuBufferLayout("buf_history")
+        self.layout_restir_di_ping = 0
+        self.layout_restir_di_pong = 0
+        self.layout_restir_gi_ping = 0
+        self.layout_restir_gi_pong = 0
+        self.layout_cloud_shadow_off = 0
+        self.layout_fft_c0_h0 = 0
+        self.layout_fft_c1_h0 = 0
+        self.layout_fft_tmp_a = 0
+        self.layout_fft_tmp_b = 0
+        self.layout_fft_h_out = 0
+        self.layout_fft_dx_out = 0
+        self.layout_fft_dz_out = 0
+        self.layout_fft_c0_surf = 0
+        self.layout_fft_c1_surf = 0
+        self.enable_restir_gi = False
+        self.enable_neural_nrc = False
+        self.nrc_blend = Float32(0.45)
+        self.nrc_train_lr = Float32(8.0e-3)
+        self.nrc_train_iters = 1
+        self.cloud_shadow_strength = Float32(0.0)
+        self.cloud_shadow_extent_m = Float32(1024.0)
+        self.cloud_shadow_dim = CLOUD_SHADOW_DEFAULT_DIM
+        self.enable_fft_ocean = False
+        self.fft_ocean_cfg = FftOceanConfig.default_swell()
+        self.fft_ocean_n = 64
+        self.fft_ocean_h0_uploaded = False
+        self.shoreline_wet_band_m = Float32(0.0)
+        self.pipe_restir_di_init = 0
+        self.pipe_restir_di_temporal = 0
+        self.pipe_restir_di_spatial = 0
+        self.pipe_restir_gi_sample = 0
+        self.pipe_restir_gi_merge = 0
+        self.pipe_cloud_shadow = 0
+        self.pipe_ocean_fft_spec = 0
+        self.pipe_ocean_fft_butterfly = 0
+        self.pipe_ocean_fft_pack = 0
+        self.nrc_desc_pool = 0
+        self.nrc_desc_sets = List[Int]()
+        self.nrc_max_ctx = None
+        self.nrc_queries_buf = None
+        self.nrc_train_buf = None
+        self.nrc_radiance_buf = None
+        self.nrc_timeline = None
+        self.nrc_cache = None
+        self.nrc_allocated_pix = 0
+        self.ext_instances_vk_buffer = 0
+        self.ext_instances_size = 0
+        self.ext_instances_count = 0
+        self.ext_instances_mesh_id = -1
+        self.ext_instances_wait_sem = 0
+        self.ext_instances_wait_val = UInt64(0)
+        self.last_submit_split_count = 0
+        self.restir_di_frames_executed = 0
+        self.restir_gi_frames_executed = 0
+        self.nrc_frames_executed = 0
+        self.cloud_shadow_frames_executed = 0
+        self.fft_ocean_frames_executed = 0
+        self.flook_pre_tsr_frames_executed = 0
         self.foliage_dsl = 0
         self.foliage_pipe_layout = 0
         self.foliage_desc_pool = 0
@@ -1726,7 +1892,7 @@ struct FlintAaaVulkanRenderer(Movable):
             return False
         if not self.vk.has_dynamic_rendering or not self.vk.has_descriptor_indexing:
             return False
-        if not self.vk.allocate_command_buffers(FRAMES_IN_FLIGHT * 2):
+        if not self.vk.allocate_command_buffers(FRAMES_IN_FLIGHT * 3):
             return False
         if self.vk.timestamps and self.vk.query_pool == 0:
             self.enable_gpu_profiler = self.vk.create_query_pool(FRAMES_IN_FLIGHT * AAA_QUERY_SLOT_STRIDE)
@@ -1909,15 +2075,13 @@ struct FlintAaaVulkanRenderer(Movable):
         self.buf_meshlets = self.vk.create_buffer_device_local(1 * 1024 * 1024)
         self.buf_materials = self.vk.create_buffer_device_local(256 * AAA_MATERIAL_WORDS * 4)
         self.buf_vsm_indirect = self.vk.create_buffer_device_local(64 + self.max_draws * 16)
-        var hist_words = rt_shadow_raw_offset(max_pix) + rt_shadow_total_words(max_pix) + raster_fallback_history_words(max_pix)
         self.image_history_valid = False
-        if self.image_effects:
-            hist_words += 3 * max_pix
-        self.buf_history = self.vk.create_buffer_device_local(hist_words * 4)
+        if not self._build_buffer_layouts(max_pix, False):
+            return False
+        self.buf_history = self.vk.create_buffer_device_local(self.history_layout.total_bytes())
         self.buf_oit_nodes = self.vk.create_buffer_device_local(gpu_particles_total_oit_words(max_pix, gpu_particles_tile_count(self.render_w, self.render_h)) * 4)
         self.buf_skinning = self.vk.create_buffer_device_local(AAA_SKIN_BUFFER_WORDS * 4)
-        var scratch_words = AAA_POST_UI_PRIMS_BASE_OFFSET + max_pix * 10 + FRAMES_IN_FLIGHT * AAA_UI_PRIM_REGION_WORDS
-        self.buf_post_scratch = self.vk.create_buffer_device_local(scratch_words * 4)
+        self.buf_post_scratch = self.vk.create_buffer_device_local(self.post_scratch_layout.total_bytes())
         self.buf_ldr_readback = self.vk.create_buffer(64 + self.output_w * self.output_h * 4, local=False, cpu_reads=True)
         self.buf_staging = self.vk.create_buffer(8 * 1024 * 1024, local=False)
         self.buf_globals = self.vk.create_buffer(4096, local=False)
@@ -2230,14 +2394,20 @@ struct FlintAaaVulkanRenderer(Movable):
         if self.vis_img.image == 0 or self.depth_img.image == 0 or self.hiz_img.image == 0:
             return False
 
-        var hist_words = rt_shadow_raw_offset(max_pix) + rt_shadow_total_words(max_pix) + raster_fallback_history_words(max_pix)
         self.image_history_valid = False
-        if self.image_effects:
-            hist_words += 3 * max_pix
-        self.buf_history = self.vk.create_buffer_device_local(hist_words * 4)
+        self.fft_ocean_h0_uploaded = False
+        var need_bf_resize = (
+            self.enable_restir_di
+            or self.enable_restir_gi
+            or self.enable_neural_nrc
+            or self.cloud_shadow_strength > Float32(0.001)
+            or self.enable_fft_ocean
+        )
+        if not self._build_buffer_layouts(max_pix, need_bf_resize):
+            return False
+        self.buf_history = self.vk.create_buffer_device_local(self.history_layout.total_bytes())
         self.buf_oit_nodes = self.vk.create_buffer_device_local(gpu_particles_total_oit_words(max_pix, gpu_particles_tile_count(self.render_w, self.render_h)) * 4)
-        var scratch_words = AAA_POST_UI_PRIMS_BASE_OFFSET + max_pix * 10 + FRAMES_IN_FLIGHT * AAA_UI_PRIM_REGION_WORDS
-        self.buf_post_scratch = self.vk.create_buffer_device_local(scratch_words * 4)
+        self.buf_post_scratch = self.vk.create_buffer_device_local(self.post_scratch_layout.total_bytes())
         self.buf_ldr_readback = self.vk.create_buffer(64 + self.output_w * self.output_h * 4, local=False, cpu_reads=True)
 
         if self.buf_ldr_readback.cpu_address != 0:
@@ -2256,6 +2426,8 @@ struct FlintAaaVulkanRenderer(Movable):
             self.vk.write_descriptor(self.desc_sets_cull_p2[slot], BIND_AAA_CANDIDATES, self.buf_occluded_candidates)
             self.vk.write_aaa_texture(self.desc_sets_cull_p1[slot], BIND_AAA_DEPTH_TEX, 0, self.samp_nearest, self.hiz_img.view)
             self.vk.write_aaa_texture(self.desc_sets_cull_p2[slot], BIND_AAA_DEPTH_TEX, 0, self.samp_nearest, self.hiz_img.view)
+            if slot < len(self.nrc_desc_sets):
+                self._sync_nrc_desc_set(slot)
         bind_hiz_mip_views_to_sets(self.vk, self.desc_sets, self.hiz_mip_views, self.hiz_mip_binding_base)
 
         self._wait_cmd_slot0()
@@ -5095,6 +5267,402 @@ struct FlintAaaVulkanRenderer(Movable):
             self.pipe_stylized_hatch_halftone = self.vk.create_aaa_compute_pipeline(
                 self.pipe_layout, stylized_hatch_halftone_shader()
             )
+        if (
+            (
+                self.stylized_lookdev.has_flag(STYLIZED_FX_OBJECT_ANCHORED_HATCH)
+                or self.stylized_lookdev.has_flag(STYLIZED_FX_CHROMATIC_SHADOW)
+            )
+            and self.pipe_stylized_object_hatch == 0
+        ):
+            self.pipe_stylized_object_hatch = self.vk.create_aaa_compute_pipeline(
+                self.pipe_layout, stylized_object_anchored_hatch_shader()
+            )
+
+    def _build_buffer_layouts(mut self, max_pix: Int, include_bet_f: Bool) -> Bool:
+        """Build and bounds-check centralized `GpuBufferLayout` maps for `buf_post_scratch` and `buf_history`."""
+        var ps = GpuBufferLayout("buf_post_scratch")
+        var hi = GpuBufferLayout("buf_history")
+        try:
+            _ = ps.reserve_fixed("exposure_hist", 0, AAA_POST_BLOOM_BASE)
+            _ = ps.reserve_fixed("hdr_ping_pong", AAA_POST_BLOOM_BASE, max_pix * 8)
+            _ = ps.reserve_fixed("bloom_mips", AAA_POST_BLOOM_BASE + max_pix * 8, max_pix * 2)
+            _ = ps.reserve_fixed(
+                "ui_prims",
+                AAA_POST_UI_PRIMS_BASE_OFFSET + max_pix * 10,
+                FRAMES_IN_FLIGHT * AAA_UI_PRIM_REGION_WORDS,
+            )
+            ps.assert_no_overlaps()
+
+            var core_hist = rt_shadow_raw_offset(max_pix) + rt_shadow_total_words(max_pix) + raster_fallback_history_words(max_pix)
+            _ = hi.reserve_fixed("core_history", 0, core_hist)
+            var img_fx_words = 3 * max_pix if len(self.image_effects) > 0 else 0
+            if img_fx_words > 0:
+                _ = hi.reserve_fixed("image_effects_history", core_hist, img_fx_words)
+
+            if include_bet_f:
+                self.layout_restir_di_ping = hi.reserve("restir_di_ping", max_pix * RESTIR_RESERVOIR_WORDS)
+                self.layout_restir_di_pong = hi.reserve("restir_di_pong", max_pix * RESTIR_RESERVOIR_WORDS)
+                self.layout_restir_gi_ping = hi.reserve("restir_gi_ping", max_pix * RESTIR_GI_RESERVOIR_WORDS)
+                self.layout_restir_gi_pong = hi.reserve("restir_gi_pong", max_pix * RESTIR_GI_RESERVOIR_WORDS)
+                var cs_dim = max(8, self.cloud_shadow_dim)
+                self.layout_cloud_shadow_off = hi.reserve("cloud_shadow_map", cs_dim * cs_dim)
+                var fn_eff = max(16, self.fft_ocean_n)
+                var fn2 = fn_eff * fn_eff
+                self.layout_fft_c0_h0 = hi.reserve("fft_c0_h0", fn2 * 4)
+                self.layout_fft_c1_h0 = hi.reserve("fft_c1_h0", fn2 * 4)
+                self.layout_fft_tmp_a = hi.reserve("fft_tmp_a", fn2 * 2)
+                self.layout_fft_tmp_b = hi.reserve("fft_tmp_b", fn2 * 2)
+                self.layout_fft_h_out = hi.reserve("fft_h_out", fn2 * 2)
+                self.layout_fft_dx_out = hi.reserve("fft_dx_out", fn2 * 2)
+                self.layout_fft_dz_out = hi.reserve("fft_dz_out", fn2 * 2)
+                self.layout_fft_c0_surf = hi.reserve("fft_c0_surface", fn2 * 4)
+                self.layout_fft_c1_surf = hi.reserve("fft_c1_surface", fn2 * 4)
+            else:
+                self.layout_restir_di_ping = 0
+                self.layout_restir_di_pong = 0
+                self.layout_restir_gi_ping = 0
+                self.layout_restir_gi_pong = 0
+                self.layout_cloud_shadow_off = 0
+                self.layout_fft_c0_h0 = 0
+                self.layout_fft_c1_h0 = 0
+                self.layout_fft_tmp_a = 0
+                self.layout_fft_tmp_b = 0
+                self.layout_fft_h_out = 0
+                self.layout_fft_dx_out = 0
+                self.layout_fft_dz_out = 0
+                self.layout_fft_c0_surf = 0
+                self.layout_fft_c1_surf = 0
+            hi.assert_no_overlaps()
+        except:
+            return False
+        self.post_scratch_layout = ps^
+        self.history_layout = hi^
+        return True
+
+    def _ensure_bet_f_history_capacity(mut self, max_pix: Int) -> Bool:
+        """Ensure `buf_history` fits all bounds-checked Bet F regions (ReSTIR DI/GI, CloudShadowMap, FFT Ocean)."""
+        if not self._build_buffer_layouts(max_pix, True):
+            return False
+        var need_bytes = self.history_layout.total_bytes()
+        if self.buf_history.size < need_bytes:
+            if not self._grow_storage_buffer(need_bytes, BIND_AAA_HISTORY, 0, False, True):
+                return False
+            self.fft_ocean_h0_uploaded = False
+            for s_i in range(len(self.nrc_desc_sets)):
+                self.vk.write_descriptor(self.nrc_desc_sets[s_i], BIND_AAA_HISTORY, self.buf_history)
+        return self.buf_history.size >= need_bytes and self.buf_post_scratch.size >= self.post_scratch_layout.total_bytes()
+
+    def _ensure_restir_di_pipelines(mut self):
+        if self.pipe_restir_di_init == 0:
+            self.pipe_restir_di_init = self.vk.create_aaa_compute_pipeline(
+                self.pipe_layout, restir_di_initial_ris_shader(self.vk.has_ray_query)
+            )
+        if self.pipe_restir_di_temporal == 0:
+            self.pipe_restir_di_temporal = self.vk.create_aaa_compute_pipeline(
+                self.pipe_layout, restir_di_temporal_reuse_shader()
+            )
+        if self.pipe_restir_di_spatial == 0:
+            self.pipe_restir_di_spatial = self.vk.create_aaa_compute_pipeline(
+                self.pipe_layout, restir_di_spatial_reuse_shader()
+            )
+
+    def _destroy_nrc_shared_buffers(mut self):
+        if self.nrc_queries_buf:
+            self.nrc_queries_buf.value().destroy_vulkan(self.vk)
+            self.nrc_queries_buf = None
+        if self.nrc_train_buf:
+            self.nrc_train_buf.value().destroy_vulkan(self.vk)
+            self.nrc_train_buf = None
+        if self.nrc_radiance_buf:
+            self.nrc_radiance_buf.value().destroy_vulkan(self.vk)
+            self.nrc_radiance_buf = None
+        self.nrc_allocated_pix = 0
+
+    def _sync_nrc_desc_set(mut self, slot: Int):
+        if slot < 0 or slot >= len(self.nrc_desc_sets):
+            return
+        var ds = self.nrc_desc_sets[slot]
+        self.vk.write_descriptor(ds, BIND_AAA_GLOBALS, self.ring_globals[slot])
+        self.vk.write_descriptor(ds, BIND_AAA_HDR_OUT, self.buf_hdr_out)
+        self.vk.write_descriptor(ds, BIND_AAA_HISTORY, self.buf_history)
+        self.vk.write_descriptor(ds, BIND_AAA_SURFCACHE, self.ring_surfcache[slot])
+        if self.nrc_queries_buf:
+            ref qb = self.nrc_queries_buf.value()
+            self.vk.write_descriptor(ds, BIND_AAA_NRC_QUERIES, qb.vk_buffer)
+        if self.nrc_train_buf:
+            ref tb = self.nrc_train_buf.value()
+            self.vk.write_descriptor(ds, BIND_AAA_NRC_TRAIN, tb.vk_buffer)
+        if self.nrc_radiance_buf:
+            ref rb = self.nrc_radiance_buf.value()
+            self.vk.write_descriptor(ds, BIND_AAA_NRC_RADIANCE, rb.vk_buffer)
+        if self.vk.has_ray_query and slot < len(self.ring_tlas) and self.ring_tlas[slot].handle != 0:
+            self.vk.write_aaa_tlas(ds, BIND_AAA_TLAS, self.ring_tlas[slot].handle)
+
+    def _ensure_restir_gi_nrc_resources(mut self, max_pix: Int, need_max_nrc: Bool) -> Bool:
+        """Lazily allocate ReSTIR GI/NRC pipelines, `nrc_desc_sets`, dedicated OPAQUE_FD `SharedGpuBuffer`s & `SharedGpuTimeline`."""
+        if not self.active or self.vk.device == 0:
+            return False
+        if self.pipe_restir_gi_sample == 0:
+            self.pipe_restir_gi_sample = self.vk.create_aaa_compute_pipeline(
+                self.pipe_layout, restir_gi_sample_and_nrc_export_shader(self.vk.has_ray_query)
+            )
+        if self.pipe_restir_gi_merge == 0:
+            self.pipe_restir_gi_merge = self.vk.create_aaa_compute_pipeline(
+                self.pipe_layout, restir_gi_spatiotemporal_nrc_merge_shader()
+            )
+        if self.pipe_restir_gi_sample == 0 or self.pipe_restir_gi_merge == 0:
+            return False
+
+        if len(self.nrc_desc_sets) < FRAMES_IN_FLIGHT:
+            var total_storage_imgs = 1 + AAA_HIZ_MAX_MIPS
+            var ps = self.vk.allocate_aaa_descriptor_sets(
+                self.dsl,
+                FRAMES_IN_FLIGHT,
+                AAA_STORAGE_COUNT,
+                AAA_SINGLE_SAMPLERS,
+                AAA_MAX_BINDLESS,
+                self.vk.has_ray_query,
+                storage_image_count=total_storage_imgs,
+            )
+            self.nrc_desc_pool = ps[0]
+            self.nrc_desc_sets = ps[1].copy()
+            if len(self.nrc_desc_sets) < FRAMES_IN_FLIGHT:
+                return False
+
+        if need_max_nrc:
+            try:
+                if not self.nrc_max_ctx:
+                    var ctx = DeviceContext()
+                    ctx.synchronize()
+                    self.nrc_max_ctx = ctx
+                var ctx_ref = self.nrc_max_ctx.value()
+                if self.nrc_allocated_pix < max_pix or not self.nrc_queries_buf or not self.nrc_train_buf or not self.nrc_radiance_buf:
+                    self._wait_all_in_flight()
+                    self._destroy_nrc_shared_buffers()
+                    var n_train_cap = (max_pix + 49) // 50 + 2
+                    var q_buf = SharedGpuBuffer.from_vulkan(
+                        self.vk, max_pix * NRC_EXPORT_QUERY_WORDS, shared_ctx=ctx_ref
+                    )
+                    var tr_buf = SharedGpuBuffer.from_vulkan(
+                        self.vk, n_train_cap * NRC_EXPORT_SUFFIX_WORDS, shared_ctx=ctx_ref
+                    )
+                    var rad_buf = SharedGpuBuffer.from_vulkan(
+                        self.vk, max_pix * 3, shared_ctx=ctx_ref
+                    )
+                    if not q_buf.has_vk_buffer or not tr_buf.has_vk_buffer or not rad_buf.has_vk_buffer:
+                        q_buf.destroy_vulkan(self.vk)
+                        tr_buf.destroy_vulkan(self.vk)
+                        rad_buf.destroy_vulkan(self.vk)
+                        return False
+                    self.nrc_queries_buf = q_buf^
+                    self.nrc_train_buf = tr_buf^
+                    self.nrc_radiance_buf = rad_buf^
+                    self.nrc_allocated_pix = max_pix
+                if not self.nrc_timeline:
+                    var tl = SharedGpuTimeline.from_vulkan(self.vk, initial_value=0, shared_ctx=ctx_ref)
+                    if tl.vk_semaphore == 0:
+                        return False
+                    self.nrc_timeline = tl^
+                if not self.nrc_cache:
+                    var nrc = NeuralRadianceCache(
+                        hash_size=2048,
+                        bbox_min=Vec3(-64.0, -16.0, -64.0),
+                        bbox_max=Vec3(64.0, 48.0, 64.0),
+                        base_res=Float32(4.0),
+                        max_res=Float32(256.0),
+                        ema_decay=Float32(0.90),
+                    )
+                    nrc.attach_gpu_context(ctx_ref)
+                    self.nrc_cache = nrc^
+            except:
+                return False
+
+        for s_i in range(FRAMES_IN_FLIGHT):
+            self._sync_nrc_desc_set(s_i)
+        return True
+
+    def _ensure_cloud_shadow_pipeline(mut self) -> Int:
+        if self.pipe_cloud_shadow == 0:
+            self.pipe_cloud_shadow = self.vk.create_aaa_compute_pipeline(
+                self.pipe_layout, cloud_shadow_map_compute_shader()
+            )
+        return self.pipe_cloud_shadow
+
+    def _ensure_fft_ocean_pipelines(mut self) -> Bool:
+        if self.pipe_ocean_fft_spec == 0:
+            self.pipe_ocean_fft_spec = self.vk.create_aaa_compute_pipeline(
+                self.pipe_layout, ocean_fft_spectrum_time_shader()
+            )
+        if self.pipe_ocean_fft_butterfly == 0:
+            self.pipe_ocean_fft_butterfly = self.vk.create_aaa_compute_pipeline(
+                self.pipe_layout, ocean_fft_butterfly_1d_shader()
+            )
+        if self.pipe_ocean_fft_pack == 0:
+            self.pipe_ocean_fft_pack = self.vk.create_aaa_compute_pipeline(
+                self.pipe_layout, ocean_fft_pack_surface_shader()
+            )
+        return self.pipe_ocean_fft_spec != 0 and self.pipe_ocean_fft_butterfly != 0 and self.pipe_ocean_fft_pack != 0
+
+    def _upload_fft_ocean_h0(mut self, cmd_slot: Int, cur_slot: Int):
+        """Stage and copy Cascade 0 & Cascade 1 Phillips/JONSWAP initial spectra `h0` into `buf_history`."""
+        var n_eff = max(16, self.fft_ocean_n)
+        var ocean = MultiCascadeFftOcean(self.fft_ocean_cfg, grid_n=n_eff)
+        var tot = n_eff * n_eff
+        var c0_words = List[Float32](capacity=tot * 4)
+        var c1_words = List[Float32](capacity=tot * 4)
+        for i in range(tot):
+            c0_words.append(ocean.cascade0.h0_re[i])
+            c0_words.append(ocean.cascade0.h0_im[i])
+            c0_words.append(ocean.cascade0.omega[i])
+            c0_words.append(Float32(0.0))
+            c1_words.append(ocean.cascade1.h0_re[i])
+            c1_words.append(ocean.cascade1.h0_im[i])
+            c1_words.append(ocean.cascade1.omega[i])
+            c1_words.append(Float32(0.0))
+        var sl0 = self.staging_ring.stage_bytes(self.vk, cur_slot, Int(c0_words.unsafe_ptr()), len(c0_words) * 4)
+        var sl1 = self.staging_ring.stage_bytes(self.vk, cur_slot, Int(c1_words.unsafe_ptr()), len(c1_words) * 4)
+        _ = len(c0_words)
+        _ = len(c1_words)
+        if sl0.size > 0 and sl1.size > 0:
+            self.staging_ring.record_copy(self.vk, cmd_slot, cur_slot, sl0, self.buf_history, self.layout_fft_c0_h0 * 4)
+            self.staging_ring.record_copy(self.vk, cmd_slot, cur_slot, sl1, self.buf_history, self.layout_fft_c1_h0 * 4)
+            self.vk.memory_barrier2(
+                cmd_slot, PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ)
+            )
+            self.fft_ocean_h0_uploaded = True
+
+    def _record_fft_ocean_cascade(
+        mut self,
+        cmd_slot: Int,
+        n_eff: Int,
+        h0_off: Int,
+        dst_surf_off: Int,
+        patch_len: Float32,
+        choppiness: Float32,
+        foam_thresh: Float32,
+        time_s: Float32,
+    ):
+        """Run 3 Stockham 2D IFFTs (`H`, `Dx`, `Dz`) and pack `(height, dHdx, dHdz, jacobian_foam)` into `buf_history`."""
+        var gx = (n_eff + 7) // 8
+        var gy = (n_eff + 7) // 8
+        var dst_channels = [self.layout_fft_h_out, self.layout_fft_dx_out, self.layout_fft_dz_out]
+        var stages = 0
+        var tmp_n = n_eff
+        while tmp_n > 1:
+            stages += 1
+            tmp_n >>= 1
+
+        for mode_i in range(3):
+            # 1. Time-advance spectrum into `layout_fft_tmp_a`
+            zero_push_scratch(self.push_scratch)
+            self.push_scratch[0] = UInt32(n_eff)
+            self.push_scratch[1] = UInt32(h0_off)
+            self.push_scratch[2] = UInt32(self.layout_fft_tmp_a)
+            self.push_scratch[3] = bitcast[DType.uint32](time_s)
+            self.push_scratch[4] = bitcast[DType.uint32](patch_len)
+            self.push_scratch[5] = UInt32(mode_i)
+            self.vk.dispatch_aaa(cmd_slot, self.pipe_ocean_fft_spec, self.pipe_layout, self.desc_set, self.push_scratch, gx, gy)
+            self.vk.memory_barrier2(
+                cmd_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE)
+            )
+
+            # 2. Horizontal + Vertical Stockham Radix-2 IFFT ping-pong
+            var cur_src = self.layout_fft_tmp_a
+            var cur_dst = self.layout_fft_tmp_b
+            for axis_v in range(2):
+                var stride = 1
+                for st_i in range(stages):
+                    var is_very_last = (axis_v == 1) and (st_i == stages - 1)
+                    var write_off = dst_channels[mode_i] if is_very_last else cur_dst
+                    zero_push_scratch(self.push_scratch)
+                    self.push_scratch[0] = UInt32(n_eff)
+                    self.push_scratch[1] = UInt32(cur_src)
+                    self.push_scratch[2] = UInt32(write_off)
+                    self.push_scratch[3] = UInt32(stride)
+                    self.push_scratch[4] = UInt32(axis_v)
+                    self.vk.dispatch_aaa(
+                        cmd_slot, self.pipe_ocean_fft_butterfly, self.pipe_layout, self.desc_set, self.push_scratch, gx, gy
+                    )
+                    self.vk.memory_barrier2(
+                        cmd_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE)
+                    )
+                    var sw_t = cur_src
+                    cur_src = cur_dst
+                    cur_dst = sw_t
+                    stride <<= 1
+
+        # 3. Pack spatial `(height, slope_x, slope_z, jacobian_foam)`
+        zero_push_scratch(self.push_scratch)
+        self.push_scratch[0] = UInt32(n_eff)
+        self.push_scratch[1] = UInt32(self.layout_fft_h_out)
+        self.push_scratch[2] = UInt32(self.layout_fft_dx_out)
+        self.push_scratch[3] = UInt32(self.layout_fft_dz_out)
+        self.push_scratch[4] = UInt32(dst_surf_off)
+        self.push_scratch[5] = bitcast[DType.uint32](patch_len)
+        self.push_scratch[6] = bitcast[DType.uint32](choppiness)
+        self.push_scratch[7] = bitcast[DType.uint32](foam_thresh)
+        self.vk.dispatch_aaa(cmd_slot, self.pipe_ocean_fft_pack, self.pipe_layout, self.desc_set, self.push_scratch, gx, gy)
+        self.vk.memory_barrier2(
+            cmd_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE)
+        )
+
+    def attach_max_context(mut self, ctx: DeviceContext):
+        """Attach an existing persistent MAX GPU `DeviceContext` for zero-copy TC-NRC execution."""
+        self.nrc_max_ctx = ctx
+        if self.nrc_cache:
+            self.nrc_cache.value().attach_gpu_context(ctx)
+
+    def set_flook_profile(mut self, profile: FlookLookdevProfile):
+        """Apply a `.flook` Stylized Lookdev 2.0 profile (syncs both pre-TSR and post-TSR lookdev flags)."""
+        self.flook_profile = profile.copy()
+        self.stylized_lookdev = profile.config.copy()
+
+    def load_flook_file(mut self, path: String) raises:
+        """Load and apply a `.flook` JSON lookdev profile from disk."""
+        var prof = FlookLookdevProfile.load_flook(path)
+        self.set_flook_profile(prof)
+
+    def bind_external_instances_buffer(
+        mut self,
+        buf: SharedGpuBuffer,
+        instance_count: Int,
+        mesh_id: Int,
+        wait_timeline_sem: Int = 0,
+        wait_value: UInt64 = 0,
+    ) -> Bool:
+        """Bind a zero-copy `OPAQUE_FD` `SharedGpuBuffer` directly to `BIND_AAA_INSTANCES` (e.g. FlintGym v2 61,440 limbs)."""
+        if not self.active or not buf.has_vk_buffer or instance_count <= 0 or mesh_id < 0 or mesh_id >= len(self.geom.meshes):
+            return False
+        self._wait_all_in_flight()
+        for slot in range(FRAMES_IN_FLIGHT):
+            self.vk.write_descriptor(self.desc_sets[slot], BIND_AAA_INSTANCES, buf.vk_buffer)
+            self.vk.write_descriptor(self.desc_sets_cull_p1[slot], BIND_AAA_INSTANCES, buf.vk_buffer)
+            self.vk.write_descriptor(self.desc_sets_cull_p2[slot], BIND_AAA_INSTANCES, buf.vk_buffer)
+        self.ext_instances_vk_buffer = Int(buf.vk_buffer.gpu_address) if buf.vk_buffer.gpu_address != 0 else (
+            Int(buf.vk_buffer.handle) if buf.vk_buffer.handle != 0 else 1
+        )
+        self.ext_instances_size = buf.byte_size
+        self.ext_instances_count = instance_count
+        self.ext_instances_mesh_id = mesh_id
+        self.ext_instances_wait_sem = wait_timeline_sem
+        self.ext_instances_wait_val = wait_value
+        return True
+
+    def clear_external_instances_buffer(mut self):
+        """Restore internal `ring_instances` on `BIND_AAA_INSTANCES` after external zero-copy rendering."""
+        if self.ext_instances_vk_buffer == 0:
+            return
+        self._wait_all_in_flight()
+        for slot in range(FRAMES_IN_FLIGHT):
+            self.vk.write_descriptor(self.desc_sets[slot], BIND_AAA_INSTANCES, self.ring_instances[slot])
+            self.vk.write_descriptor(self.desc_sets_cull_p1[slot], BIND_AAA_INSTANCES, self.ring_instances[slot])
+            self.vk.write_descriptor(self.desc_sets_cull_p2[slot], BIND_AAA_INSTANCES, self.ring_instances[slot])
+        self.ext_instances_vk_buffer = 0
+        self.ext_instances_size = 0
+        self.ext_instances_count = 0
+        self.ext_instances_mesh_id = -1
+        self.ext_instances_wait_sem = 0
+        self.ext_instances_wait_val = UInt64(0)
 
     def _ensure_foliage_resources(mut self, min_blades: Int) -> Bool:
         """Lazily initializes dedicated non-colliding foliage descriptor sets, pipelines, and GPU buffers."""
@@ -6158,7 +6726,13 @@ struct FlintAaaVulkanRenderer(Movable):
                 self.vsm.invalidate_all()
             self.terrain_clipmap_dirty = False
 
-        var n_inst = len(self.frame_instances)
+        var use_ext_instances = (
+            self.ext_instances_vk_buffer != 0
+            and self.ext_instances_count > 0
+            and self.ext_instances_mesh_id >= 0
+            and self.ext_instances_mesh_id < len(self.geom.meshes)
+        )
+        var n_inst = 0 if use_ext_instances else len(self.frame_instances)
         self.scratch_sc_tri_counts.clear()
         var sc_cursor = AAA_SURFCACHE_MAX_INSTANCES  # Reserve entries `[0..4095]` for up to 4,096 instance headers
         var sc_inst_count = min(AAA_SURFCACHE_MAX_INSTANCES, n_inst)
@@ -6179,6 +6753,17 @@ struct FlintAaaVulkanRenderer(Movable):
         self.scratch_worklist.clear()
         var worklist_count = 0
         self.scratch_instanced_draws.clear()
+        if use_ext_instances:
+            ref ext_me = self.geom.meshes[self.ext_instances_mesh_id]
+            if ext_me.meshlet_count > 0:
+                self.scratch_instanced_draws.append(
+                    _InstancedVisDraw(
+                        0,
+                        min(self.ext_instances_count, Int(AAA_MAX_PACKED_INSTANCES)),
+                        ext_me.first_meshlet,
+                        ext_me.meshlet_count,
+                    )
+                )
         var frame_has_glass = False
         self.raster_fallbacks.clear_frame()
         var rf_cam = self.cam_pos
@@ -6445,6 +7030,54 @@ struct FlintAaaVulkanRenderer(Movable):
                 ](cl_addr + AAA_CLUSTER_LIGHTS_BASE * 4, Int(cl_words.unsafe_ptr()), len(cl_words) * 4)
             _ = len(cl_words)
 
+        var max_pix_frame = max(self.output_w * self.output_h, self.render_w * self.render_h)
+        var want_restir_di_live = (
+            self.enable_restir_di
+            and n_cl_lights > 0
+            and not self.furnace_white_dome
+            and n_inst > 0
+        )
+        var want_restir_gi_live = self.enable_restir_gi and not self.furnace_white_dome and n_inst > 0
+        var want_neural_nrc_live = self.enable_neural_nrc and not self.furnace_white_dome and n_inst > 0
+        var want_cloud_shadow_live = (
+            self.cloud_coverage > Float32(0.01)
+            and self.cloud_shadow_strength > Float32(0.001)
+            and not self.furnace_white_dome
+        )
+        var want_fft_ocean_live = (
+            self.enable_water_plane
+            and self.enable_fft_ocean
+            and not self.furnace_white_dome
+        )
+        var need_bet_f_hist = (
+            want_restir_di_live
+            or want_restir_gi_live
+            or want_neural_nrc_live
+            or want_cloud_shadow_live
+            or want_fft_ocean_live
+        )
+        if need_bet_f_hist:
+            if not self._ensure_bet_f_history_capacity(max_pix_frame):
+                want_restir_di_live = False
+                want_restir_gi_live = False
+                want_neural_nrc_live = False
+                want_cloud_shadow_live = False
+                want_fft_ocean_live = False
+        if want_restir_gi_live or want_neural_nrc_live:
+            if not self._ensure_restir_gi_nrc_resources(max_pix_frame, want_neural_nrc_live):
+                want_restir_gi_live = False
+                want_neural_nrc_live = False
+        if want_restir_di_live:
+            self._ensure_restir_di_pipelines()
+            if self.pipe_restir_di_init == 0:
+                want_restir_di_live = False
+        if want_cloud_shadow_live:
+            if self._ensure_cloud_shadow_pipeline() == 0:
+                want_cloud_shadow_live = False
+        if want_fft_ocean_live:
+            if not self._ensure_fft_ocean_pipelines():
+                want_fft_ocean_live = False
+
         var r_flags: UInt32 = 0
         if self.enable_vsm and not self.furnace_white_dome:
             r_flags |= AAA_FLAG_VSM
@@ -6457,6 +7090,12 @@ struct FlintAaaVulkanRenderer(Movable):
                 r_flags |= AAA_FLAG_RT_REFLECTIONS
             if self.enable_rt_gi:
                 r_flags |= AAA_FLAG_RT_SURFACE_GI
+        if want_restir_di_live:
+            r_flags |= AAA_FLAG_RESTIR_DI
+        if want_restir_gi_live:
+            r_flags |= AAA_FLAG_RESTIR_GI
+        if want_neural_nrc_live:
+            r_flags |= AAA_FLAG_NEURAL_NRC
         if self.furnace_white_dome:
             r_flags |= AAA_FLAG_FURNACE_WHITE_DOME
         if frame_has_glass:
@@ -6548,6 +7187,34 @@ struct FlintAaaVulkanRenderer(Movable):
         put_float(g_addr + 164 * 4, self.sky_horizon_clear.x)
         put_float(g_addr + 165 * 4, self.sky_horizon_clear.y)
         put_float(g_addr + 166 * 4, self.sky_horizon_clear.z)
+
+        # Coupled Volumetric CloudShadowMap, 2-Cascade Choppy FFT Ocean, Shoreline Wetness & ReSTIR DI/GI Globals
+        if want_cloud_shadow_live:
+            var cs_ext = max(Float32(16.0), self.cloud_shadow_extent_m)
+            put_float(g_addr + (AAA_GLOBALS_CLOUD_SHADOW_WORD + 0) * 4, self.cam_pos.x - cs_ext * Float32(0.5))
+            put_float(g_addr + (AAA_GLOBALS_CLOUD_SHADOW_WORD + 1) * 4, self.cam_pos.z - cs_ext * Float32(0.5))
+            put_float(g_addr + (AAA_GLOBALS_CLOUD_SHADOW_WORD + 2) * 4, Float32(1.0) / cs_ext)
+            put_float(g_addr + (AAA_GLOBALS_CLOUD_SHADOW_WORD + 3) * 4, max(Float32(0.0), min(Float32(1.0), self.cloud_shadow_strength)))
+            put32(g_addr + (AAA_GLOBALS_CLOUD_SHADOW_META_WORD + 0) * 4, UInt32(self.layout_cloud_shadow_off))
+            put32(g_addr + (AAA_GLOBALS_CLOUD_SHADOW_META_WORD + 1) * 4, UInt32(max(8, self.cloud_shadow_dim)))
+        else:
+            put_float(g_addr + (AAA_GLOBALS_CLOUD_SHADOW_WORD + 3) * 4, Float32(0.0))
+            put32(g_addr + (AAA_GLOBALS_CLOUD_SHADOW_META_WORD + 0) * 4, UInt32(0))
+            put32(g_addr + (AAA_GLOBALS_CLOUD_SHADOW_META_WORD + 1) * 4, UInt32(0))
+
+        if want_fft_ocean_live:
+            put32(g_addr + (AAA_GLOBALS_FFT_OCEAN_WORD + 0) * 4, UInt32(1))
+            put32(g_addr + (AAA_GLOBALS_FFT_OCEAN_WORD + 1) * 4, UInt32(self.layout_fft_c0_surf))
+            put32(g_addr + (AAA_GLOBALS_FFT_OCEAN_WORD + 2) * 4, UInt32(self.layout_fft_c1_surf))
+            put32(g_addr + (AAA_GLOBALS_FFT_OCEAN_WORD + 3) * 4, UInt32(max(16, self.fft_ocean_n)))
+            put_float(g_addr + (AAA_GLOBALS_FFT_OCEAN_WORD + 4) * 4, Float32(1.0) / max(Float32(1.0), self.fft_ocean_cfg.cascade0_length_m))
+            put_float(g_addr + (AAA_GLOBALS_FFT_OCEAN_WORD + 5) * 4, Float32(1.0) / max(Float32(1.0), self.fft_ocean_cfg.cascade1_length_m))
+            put_float(g_addr + (AAA_GLOBALS_FFT_OCEAN_WORD + 6) * 4, self.fft_ocean_cfg.choppiness)
+        else:
+            put32(g_addr + (AAA_GLOBALS_FFT_OCEAN_WORD + 0) * 4, UInt32(0))
+        put_float(g_addr + AAA_GLOBALS_SHORE_WET_WORD * 4, Float32(0.0) if self.furnace_white_dome else max(Float32(0.0), self.shoreline_wet_band_m))
+        put32(g_addr + (AAA_GLOBALS_RESTIR_WORD + 0) * 4, UInt32(1) if want_restir_di_live else UInt32(0))
+        put32(g_addr + (AAA_GLOBALS_RESTIR_WORD + 1) * 4, UInt32(1) if (want_restir_gi_live or want_neural_nrc_live) else UInt32(0))
 
         # Extended v5 4-Cascade VSM Globals (`b_globals[167..215]` — `0..166` untouched!):
         put32(g_addr + VSM_GLOBALS_CASCADE_FLAG_WORD * 4, UInt32(1) if use_vsm_casc_frame else UInt32(0))
@@ -6686,6 +7353,9 @@ struct FlintAaaVulkanRenderer(Movable):
             self.enable_rt_shadows
             or self.enable_rt_reflections
             or self.enable_rt_gi
+            or want_restir_di_live
+            or want_restir_gi_live
+            or want_neural_nrc_live
             or (self.enable_water_plane and not self.furnace_white_dome)
             or frame_has_glass or (len(self.camera_feeds) > 0 and self.pipe_camera_feed != 0)
         )
@@ -6707,10 +7377,14 @@ struct FlintAaaVulkanRenderer(Movable):
             if not tlas_known_ok and cur_slot < len(self.ring_tlas):
                 if ensure_tlas_capacity_mixed_opaque(self.vk, self.ring_tlas[cur_slot], inst_da, tlas_cap, self.buf_as_scratch):
                     self.vk.write_aaa_tlas(self.desc_set, BIND_AAA_TLAS, self.ring_tlas[cur_slot].handle)
+                    if cur_slot < len(self.nrc_desc_sets):
+                        self.vk.write_aaa_tlas(self.nrc_desc_sets[cur_slot], BIND_AAA_TLAS, self.ring_tlas[cur_slot].handle)
                 if cur_slot < len(self.ring_tlas_cap) and self.ring_tlas[cur_slot].handle != 0:
                     self.ring_tlas_cap[cur_slot] = max(self.ring_tlas_cap[cur_slot], tlas_cap)
             if cur_slot < len(self.ring_tlas):
                 self.frame_tlas.handle = self.ring_tlas[cur_slot].handle
+                if (want_restir_gi_live or want_neural_nrc_live) and cur_slot < len(self.nrc_desc_sets):
+                    self.vk.write_aaa_tlas(self.nrc_desc_sets[cur_slot], BIND_AAA_TLAS, self.ring_tlas[cur_slot].handle)
 
         # Single-Command-Buffer Mode: asynchronous single-pass execution without CPU stalls in steady-state,
         # with automatic Frame-0 / camera-teleport warmup so multi-cascade VSM shadows are crisp on the very first frame!
@@ -7391,7 +8065,7 @@ struct FlintAaaVulkanRenderer(Movable):
             )
 
         # Update Lumen Direct + Indirect Mesh Surface Cache (up to 4,096 instances / 65,536 tris per hero mesh!)
-        if use_rt_frame and self.enable_rt_gi and sc_inst_count > 0:
+        if use_rt_frame and (self.enable_rt_gi or want_restir_gi_live or want_neural_nrc_live) and sc_inst_count > 0:
             _ = self._ensure_surfcache_pipeline()
             record_surface_cache_pass(
                 self.vk,
@@ -7497,8 +8171,38 @@ struct FlintAaaVulkanRenderer(Movable):
                 prof_pairs,
             )
 
+        # Coupled Volumetric `CloudShadowMap` Compute Pass into `buf_history[layout_cloud_shadow_off]`
+        if want_cloud_shadow_live and self.pipe_cloud_shadow != 0:
+            var cs_dim = max(8, self.cloud_shadow_dim)
+            var cs_ext = max(Float32(16.0), self.cloud_shadow_extent_m)
+            var q_cs = next_q
+            if use_prof and q_cs + 1 < q_limit:
+                self.vk.write_timestamp(cur_slot, q_cs, PIPELINE_TOP)
+                next_q += 2
+                prof_pairs.append((String("CloudShadowMap"), q_cs))
+            zero_push_scratch(self.push_scratch)
+            self.push_scratch[0] = UInt32(cs_dim)
+            self.push_scratch[1] = UInt32(self.layout_cloud_shadow_off)
+            self.push_scratch[2] = bitcast[DType.uint32](self.cam_pos.x - cs_ext * Float32(0.5))
+            self.push_scratch[3] = bitcast[DType.uint32](self.cam_pos.z - cs_ext * Float32(0.5))
+            self.push_scratch[4] = bitcast[DType.uint32](cs_ext)
+            self.vk.dispatch_aaa(
+                cur_slot, self.pipe_cloud_shadow, self.pipe_layout, self.desc_set, self.push_scratch,
+                (cs_dim + 7) // 8, (cs_dim + 7) // 8,
+            )
+            self.vk.memory_barrier2(
+                cur_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ)
+            )
+            if use_prof and q_cs + 1 < q_limit:
+                self.vk.write_timestamp(cur_slot, q_cs + 1, PIPELINE_BOTTOM)
+            self.cloud_shadow_frames_executed += 1
+
         # Full Deferred `VisBuffer` Multi-Lobe + VSM + `SPV_KHR_ray_query` Shading!
-        var run_svgf = self.enable_rt_gi and self.svgf_passes > 0 and not self.furnace_white_dome
+        var run_svgf = (
+            (self.enable_rt_gi or want_restir_gi_live or want_neural_nrc_live)
+            and self.svgf_passes > 0
+            and not self.furnace_white_dome
+        )
         var run_spec_reblur = (
             self.enable_rt_reflections
             and self.enable_spec_reblur
@@ -7586,10 +8290,162 @@ struct FlintAaaVulkanRenderer(Movable):
             self.vk.write_timestamp(cur_slot, q_sh + 1, PIPELINE_BOTTOM)
         self.render_graph.emit_pass_barriers(self.vk, cur_slot, 4)
 
+        # Live 3-Pass Spatio-Temporal ReSTIR DI (Reservoirs in `buf_history`, zero `POST_SCRATCH` collision!)
+        if want_restir_di_live:
+            var di_did = record_restir_di_passes(
+                self.vk,
+                cur_slot,
+                r_flags,
+                self.pipe_restir_di_init,
+                self.pipe_restir_di_temporal,
+                self.pipe_restir_di_spatial,
+                self.pipe_layout,
+                self.desc_set,
+                self.render_w,
+                self.render_h,
+                max_pix,
+                self.frame_index,
+                camera_cut,
+                self.push_scratch,
+                use_prof,
+                next_q,
+                q_limit,
+                prof_pairs,
+                ping_off=self.layout_restir_di_ping,
+                pong_off=self.layout_restir_di_pong,
+                shade_mode=2 if run_svgf else 1,
+            )
+            if di_did:
+                self.restir_di_frames_executed += 1
+
+        # Upload dirty SDF font atlas and stage UI primitives into DEVICE_LOCAL `buf_post_scratch[ui_prims]`
+        # (disjoint from `hdr_ping_pong`/`bloom_mips` per `GpuBufferLayout`; hoisted ahead of optional 2-submit split!)
+        var prims_word_offset = self.ui_prims_word_offset(cur_slot)
+        var prim_cnt = record_ui_stage_and_upload(
+            self.vk,
+            self.staging_ring,
+            cur_slot,
+            self.ui_font,
+            self.ui_font_atlas_slot,
+            self.bindless_images,
+            self.ui_draw_list,
+            self.buf_post_scratch,
+            prims_word_offset,
+        )
+
+        # Live Spatio-Temporal ReSTIR GI + MAX GPU Tensor-Core TC-NRC (Dedicated OPAQUE_FD + 2-Submit SharedGpuTimeline Split!)
+        var cmd_b = cur_slot
+        var did_nrc_split = False
+        var nrc_wait_sem = 0
+        var nrc_wait_val: UInt64 = 0
+        self.last_submit_split_count = 1
+        if (want_restir_gi_live or want_neural_nrc_live) and cur_slot < len(self.nrc_desc_sets):
+            var nrc_ds = self.nrc_desc_sets[cur_slot]
+            var did_gi_ex = record_restir_gi_sample_nrc_export_pass(
+                self.vk,
+                cur_slot,
+                r_flags,
+                self.pipe_restir_gi_sample,
+                self.pipe_layout,
+                nrc_ds,
+                self.render_w,
+                self.render_h,
+                max_pix,
+                self.frame_index,
+                camera_cut,
+                0,
+                0,
+                self.push_scratch,
+                use_prof,
+                next_q,
+                q_limit,
+                prof_pairs,
+                ping_off=self.layout_restir_gi_ping,
+                pong_off=self.layout_restir_gi_pong,
+            )
+            if did_gi_ex and want_neural_nrc_live and self.nrc_timeline and self.nrc_queries_buf and self.nrc_train_buf and self.nrc_radiance_buf and self.nrc_cache:
+                # Submit A: flush Vulkan up to NRC query/suffix export and signal hardware `SharedGpuTimeline`!
+                var submit_a_wait_sem = self.vk.side_timeline if f_side > 0 else (
+                    self.ext_instances_wait_sem if self.ext_instances_wait_sem != 0 else (
+                        self.vk.timeline if self.prev_submitted_fence > 0 else 0
+                    )
+                )
+                var submit_a_wait_val = f_side if f_side > 0 else (
+                    self.ext_instances_wait_val if self.ext_instances_wait_sem != 0 else self.prev_submitted_fence
+                )
+                var v_vk_done = self.nrc_timeline.value().next_value()
+                var f_a = self.vk.submit_with_external_sync(
+                    cur_slot,
+                    wait_semaphore=submit_a_wait_sem,
+                    wait_value=submit_a_wait_val,
+                    wait_stage=PIPELINE_TOP,
+                    signal_semaphore=self.nrc_timeline.value().vk_semaphore,
+                    signal_value=v_vk_done,
+                )
+                if f_a == 0:
+                    return False
+                f_side = 0
+                var v_max_done = self.nrc_timeline.value().next_value()
+                var n_pix_nrc = self.render_w * self.render_h
+                var n_tr_nrc = max(1, (n_pix_nrc + 49) // 50)
+                var ok_nrc: Bool
+                try:
+                    ok_nrc = self.nrc_cache.value().execute_frame_zero_copy(
+                        self.nrc_timeline.value(),
+                        v_vk_done,
+                        v_max_done,
+                        self.nrc_queries_buf.value(),
+                        n_pix_nrc,
+                        self.nrc_radiance_buf.value(),
+                        self.nrc_train_buf.value(),
+                        n_tr_nrc,
+                        lr=self.nrc_train_lr,
+                        train_iters=self.nrc_train_iters,
+                    )
+                except:
+                    ok_nrc = False
+                # Begin Submit B command buffer (`FRAMES_IN_FLIGHT * 2 + cur_slot`) waiting on MAX TC-NRC!
+                cmd_b = FRAMES_IN_FLIGHT * 2 + cur_slot
+                if not self.vk.begin_commands(cmd_b):
+                    return False
+                did_nrc_split = True
+                nrc_wait_sem = self.nrc_timeline.value().vk_semaphore
+                nrc_wait_val = v_max_done if ok_nrc else v_vk_done
+                self.last_submit_split_count = 2
+                if ok_nrc:
+                    self.nrc_frames_executed += 1
+
+            if did_gi_ex:
+                var did_mg = record_restir_gi_nrc_merge_pass(
+                    self.vk,
+                    cmd_b,
+                    r_flags,
+                    self.pipe_restir_gi_merge,
+                    self.pipe_layout,
+                    nrc_ds,
+                    self.render_w,
+                    self.render_h,
+                    max_pix,
+                    self.frame_index,
+                    camera_cut,
+                    0,
+                    self.nrc_blend,
+                    run_svgf,
+                    self.push_scratch,
+                    use_prof,
+                    next_q,
+                    q_limit,
+                    prof_pairs,
+                    ping_off=self.layout_restir_gi_ping,
+                    pong_off=self.layout_restir_gi_pong,
+                )
+                if did_mg:
+                    self.restir_gi_frames_executed += 1
+
         # Opt-in 500K Indirect GPU Foliage Field (Forward-Deferred HDR+Depth+Velocity; skipped when blade_count == 0)
         if self.foliage_blade_count > 0 and not self.furnace_white_dome:
             self._record_foliage_field_pass(
-                cur_slot, eff_time, jx_clip, jy_clip, use_prof, next_q, q_limit, prof_pairs
+                cmd_b, eff_time, jx_clip, jy_clip, use_prof, next_q, q_limit, prof_pairs
             )
 
         # `SVGF` Temporal Reprojection + Moments Variance Edge-Stopping `À-Trous` Denoiser
@@ -7597,7 +8453,7 @@ struct FlintAaaVulkanRenderer(Movable):
             self._ensure_svgf_pipelines()
             record_svgf_denoise_pass(
                 self.vk,
-                cur_slot,
+                cmd_b,
                 self.pipe_svgf_reproject,
                 self.pipe_svgf_atrous,
                 self.pipe_layout,
@@ -7623,7 +8479,7 @@ struct FlintAaaVulkanRenderer(Movable):
             var eff_rb_frame = 0 if self.tsr_history_weight <= Float32(0.01) else self.spec_reblur_valid_frames
             record_spec_reblur_pass(
                 self.vk,
-                cur_slot,
+                cmd_b,
                 self.pipe_spec_reblur_temp,
                 self.pipe_spec_reblur_atrous,
                 self.pipe_layout,
@@ -7648,14 +8504,14 @@ struct FlintAaaVulkanRenderer(Movable):
         # Raster GTAO + Hi-Z screen-space reflections (default: only on GPUs without ray query)
         if not self.furnace_white_dome:
             self.raster_fallbacks.record_gtao_ssr(
-                self.vk, cur_slot, self.pipe_layout, self.desc_set, self.buf_history, max_pix, self.render_w, self.render_h, self.vk.has_ray_query
+                self.vk, cmd_b, self.pipe_layout, self.desc_set, self.buf_history, max_pix, self.render_w, self.render_h, self.vk.has_ray_query
             )
 
         # Stylized Anime NPR Cel, Outline & Eroding 3D Mesh VFX Resolve (`aaa_npr_cel.mojo`, `aaa_npr_vfx.mojo`)
         if (n_cel > 0 or n_vfx > 0) and self._ensure_npr_cel_pipeline() != 0:
             record_npr_cel_pass(
                 self.vk,
-                cur_slot,
+                cmd_b,
                 self.pipe_npr_cel_shade,
                 self.pipe_layout,
                 self.desc_set,
@@ -7673,7 +8529,7 @@ struct FlintAaaVulkanRenderer(Movable):
         if frame_has_glass and use_rt_frame and not self.furnace_white_dome and self._ensure_glass_refract_pipeline() != 0:
             record_rt_glass_pass(
                 self.vk,
-                cur_slot,
+                cmd_b,
                 self.pipe_glass_refract,
                 self.pipe_layout,
                 self.desc_set,
@@ -7695,7 +8551,7 @@ struct FlintAaaVulkanRenderer(Movable):
             self.push_scratch[0] = UInt32(self.render_w)
             self.push_scratch[1] = UInt32(self.render_h)
             self.vk.dispatch_aaa(
-                cur_slot,
+                cmd_b,
                 self.pipe_oit_vol,
                 self.pipe_layout,
                 self.desc_set,
@@ -7704,15 +8560,39 @@ struct FlintAaaVulkanRenderer(Movable):
                 (self.render_h + 7) // 8,
             )
             self.vk.memory_barrier2(
-                cur_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE)
+                cmd_b, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE)
             )
+
+        # Opt-in 2-Cascade Choppy FFT Ocean (`180m` Swell + `24m` Chop + Jacobian Foam in `buf_history`)
+        if run_water and want_fft_ocean_live:
+            var q_fft = next_q
+            if use_prof and q_fft + 1 < q_limit:
+                self.vk.write_timestamp(cmd_b, q_fft, PIPELINE_TOP)
+                next_q += 2
+                prof_pairs.append((String("FftOcean2Cascade"), q_fft))
+            if not self.fft_ocean_h0_uploaded:
+                self._upload_fft_ocean_h0(cmd_b, cur_slot)
+            var n_fft = max(16, self.fft_ocean_n)
+            self._record_fft_ocean_cascade(
+                cmd_b, n_fft, self.layout_fft_c0_h0, self.layout_fft_c0_surf,
+                self.fft_ocean_cfg.cascade0_length_m, self.fft_ocean_cfg.choppiness,
+                self.fft_ocean_cfg.foam_jacobian_thresh, eff_time,
+            )
+            self._record_fft_ocean_cascade(
+                cmd_b, n_fft, self.layout_fft_c1_h0, self.layout_fft_c1_surf,
+                self.fft_ocean_cfg.cascade1_length_m, self.fft_ocean_cfg.choppiness * Float32(0.8),
+                self.fft_ocean_cfg.foam_jacobian_thresh, eff_time,
+            )
+            if use_prof and q_fft + 1 < q_limit:
+                self.vk.write_timestamp(cmd_b, q_fft + 1, PIPELINE_BOTTOM)
+            self.fft_ocean_frames_executed += 1
 
         # Dielectric `Beer-Lambert` Refracting + Caustic + Foaming Water Pass (`aaa_water.mojo`)!
         if run_water:
             _ = self._ensure_water_refract_pipeline()
             record_water_refract_pass(
                 self.vk,
-                cur_slot,
+                cmd_b,
                 self.pipe_water_refract,
                 self.pipe_layout,
                 self.desc_set,
@@ -7731,7 +8611,7 @@ struct FlintAaaVulkanRenderer(Movable):
         # Sorted alpha-blended meshes over the lit opaque frame, depth tested against the opaque depth
         if len(self.raster_fallbacks.frame_blend_draws) > 0:
             self.raster_fallbacks.record_blend(
-                self.vk, cur_slot, self.pipe_layout, self.desc_set, self.depth_img, self.buf_history, max_pix, self.render_w, self.render_h
+                self.vk, cmd_b, self.pipe_layout, self.desc_set, self.depth_img, self.buf_history, max_pix, self.render_w, self.render_h
             )
 
         # 64-Slice Hillaire Froxel Prefix-LUT Composite + GPU Froxel-Lit 3D Rain Streaks!
@@ -7739,7 +8619,7 @@ struct FlintAaaVulkanRenderer(Movable):
             self._ensure_froxel_pipelines()
             record_froxel_march_pass(
                 self.vk,
-                cur_slot,
+                cmd_b,
                 self.pipe_froxel_march,
                 self.pipe_layout,
                 self.desc_set,
@@ -7756,12 +8636,12 @@ struct FlintAaaVulkanRenderer(Movable):
             )
 
         # Per-Pixel 4-Node Exact `OIT` + 6-Way Lightmapped Volumetric Plumes + Fresnel Rim Holograms!
-        self.render_graph.emit_pass_barriers(self.vk, cur_slot, 5)
+        self.render_graph.emit_pass_barriers(self.vk, cmd_b, 5)
         if len(self.frame_plumes) > 0 or not (run_water or run_rain):
             _ = self._ensure_oit_vol_pipeline()
             record_oit_volumetrics_pass(
                 self.vk,
-                cur_slot,
+                cmd_b,
                 self.pipe_oit_vol,
                 self.pipe_layout,
                 self.desc_set,
@@ -7784,7 +8664,7 @@ struct FlintAaaVulkanRenderer(Movable):
             self._ensure_particle_pipelines()
             record_gpu_particles_pass(
                 self.vk,
-                cur_slot,
+                cmd_b,
                 self.pipe_particle_clear,
                 self.pipe_particle_sim,
                 self.pipe_particle_comp,
@@ -7807,11 +8687,38 @@ struct FlintAaaVulkanRenderer(Movable):
                 prof_pairs,
             )
 
+        # Pre-TSR Stylized Lookdev 2.0 (`.flook` Object-Anchored Triplanar Hatching + Chromatic Shadow) at native `render_w x render_h`!
+        if (
+            (self.stylized_lookdev.flags & (STYLIZED_FX_OBJECT_ANCHORED_HATCH | STYLIZED_FX_CHROMATIC_SHADOW)) != STYLIZED_FX_NONE
+            and not self.furnace_white_dome
+        ):
+            self._ensure_stylized_lookdev_pipelines()
+            var did_pre_flook = record_stylized_pre_tsr_passes(
+                self.vk,
+                cmd_b,
+                self.pipe_stylized_object_hatch,
+                self.pipe_layout,
+                self.desc_set,
+                self.buf_hdr_out,
+                self.buf_post_scratch,
+                self.render_w,
+                self.render_h,
+                self.stylized_lookdev,
+                self.flook_profile,
+                self.push_scratch,
+                use_prof,
+                next_q,
+                q_limit,
+                prof_pairs,
+            )
+            if did_pre_flook:
+                self.flook_pre_tsr_frames_executed += 1
+
         # `FlintTSR v3` Pre-Bloom Temporal Upscale & 16-Phase Halton Anti-Aliasing (`render_w x render_h -> output_w x output_h`)!
-        self.render_graph.emit_pass_barriers(self.vk, cur_slot, 6)
+        self.render_graph.emit_pass_barriers(self.vk, cmd_b, 6)
         var out_ldr_off = record_tsr_resolve_pass(
             self.vk,
-            cur_slot,
+            cmd_b,
             self.pipe_tsr_v3_resolve,
             self.pipe_layout,
             self.desc_set,
@@ -7839,7 +8746,7 @@ struct FlintAaaVulkanRenderer(Movable):
             _ = self._ensure_bokeh_dof_pipeline()
             record_bokeh_dof_pass(
                 self.vk,
-                cur_slot,
+                cmd_b,
                 self.pipe_bokeh_dof,
                 self.pipe_layout,
                 self.desc_set,
@@ -7858,7 +8765,7 @@ struct FlintAaaVulkanRenderer(Movable):
         if (n_sw > 0 or imp_blend > Float32(0.001)) and self._ensure_npr_post_fx_pipeline() != 0:
             record_npr_post_fx_pass(
                 self.vk,
-                cur_slot,
+                cmd_b,
                 self.pipe_npr_post_fx,
                 self.pipe_layout,
                 self.desc_set,
@@ -7878,7 +8785,7 @@ struct FlintAaaVulkanRenderer(Movable):
             self._ensure_stylized_lookdev_pipelines()
             record_stylized_lookdev_passes(
                 self.vk,
-                cur_slot,
+                cmd_b,
                 self.pipe_stylized_kuwahara,
                 self.pipe_stylized_crease_ink,
                 self.pipe_stylized_hatch_halftone,
@@ -7904,7 +8811,7 @@ struct FlintAaaVulkanRenderer(Movable):
             if self._ensure_lut3d_pipeline() != 0:
                 record_lut3d_grade_pass(
                     self.vk,
-                    cur_slot,
+                    cmd_b,
                     self.pipe_lut3d_grade,
                     self.pipe_layout,
                     self.desc_set,
@@ -7928,13 +8835,13 @@ struct FlintAaaVulkanRenderer(Movable):
         var saved_bm_w = 0
         var saved_bm_h = 0
         if self.image_effects:
-            self._render_image_effects(cur_slot, max_pix, eff_time)
+            self._render_image_effects(cmd_b, max_pix, eff_time)
         var safe_bloom_mip_off = AAA_POST_BLOOM_BASE + max_pix * 8
         if self.bloom_intensity > Float32(1e-4) and not self.furnace_white_dome:
             self._ensure_bloom_pipelines()
             var bl_res = record_bloom_pass(
                 self.vk,
-                cur_slot,
+                cmd_b,
                 self.pipe_bloom_down,
                 self.pipe_bloom_up,
                 self.pipe_layout,
@@ -7963,7 +8870,7 @@ struct FlintAaaVulkanRenderer(Movable):
             _ = self._ensure_motion_blur_pipeline()
             record_motion_blur_pass(
                 self.vk,
-                cur_slot,
+                cmd_b,
                 self.pipe_motion_blur,
                 self.pipe_layout,
                 self.desc_set,
@@ -7985,7 +8892,7 @@ struct FlintAaaVulkanRenderer(Movable):
             self._ensure_auto_exposure_pipelines()
             record_auto_exposure_pass(
                 self.vk,
-                cur_slot,
+                cmd_b,
                 self.pipe_luma_hist,
                 self.pipe_adapt_exp,
                 self.pipe_layout,
@@ -8008,20 +8915,6 @@ struct FlintAaaVulkanRenderer(Movable):
         # Keep `vis_img` in `LAYOUT_SHADER_READ_ONLY` across both readback and live-swapchain frames so
         # post-frame `VisBufferGpuPicker` readbacks remain valid without aliasing hazards (`post_alias_img`
         # has no live pass consumer).
-
-        # Upload dirty SDF font atlas and stage UI primitives into DEVICE_LOCAL `buf_post_scratch` BEFORE any render pass
-        var prims_word_offset = self.ui_prims_word_offset(cur_slot)
-        var prim_cnt = record_ui_stage_and_upload(
-            self.vk,
-            self.staging_ring,
-            cur_slot,
-            self.ui_font,
-            self.ui_font_atlas_slot,
-            self.bindless_images,
-            self.ui_draw_list,
-            self.buf_post_scratch,
-            prims_word_offset,
-        )
 
         # Direct-to-Swapchain Present vs Headless/Readback Display Tonemap + UI Overlay
         var disp_tonemap_mode = UInt32(2) if self.display_mode == AAA_DISPLAY_SCRGB_FP16 else self.display_mode
@@ -8051,7 +8944,7 @@ struct FlintAaaVulkanRenderer(Movable):
         var is_srgb_sw = (self.vk.swapchain_format == 50) or (self.vk.swapchain_format == 43)
         var direct_live = record_display_tonemap_and_ui_pass(
             self.vk,
-            cur_slot,
+            cmd_b,
             self.pipe_layout,
             self.desc_set,
             self.pipe_display_tonemap,
@@ -8095,7 +8988,7 @@ struct FlintAaaVulkanRenderer(Movable):
             _ = self._ensure_scrgb_pack_pipeline()
             record_scrgb_pack_pass(
                 self.vk,
-                cur_slot,
+                cmd_b,
                 self.pipe_scrgb_pack,
                 self.pipe_layout,
                 self.desc_set,
@@ -8109,31 +9002,41 @@ struct FlintAaaVulkanRenderer(Movable):
         if do_readback:
             # DMA-copy final LDR frame + adapted exposure from `DEVICE_LOCAL` VRAM into `HOST_CACHED` readback memory
             self.vk.memory_barrier2(
-                cur_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_READ)
+                cmd_b, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_READ)
             )
             if rb_slot <= 0 or rb_slot - 1 >= len(self.readback_extra):
-                self.vk.copy_buffer(cur_slot, self.buf_post_scratch, AAA_POST_ADAPTED_EXP_WORD * 4, self.buf_ldr_readback, 4, 8)
-                self.vk.copy_buffer(cur_slot, self.buf_history, out_ldr_off * 4, self.buf_ldr_readback, 64, self.output_w * self.output_h * 4)
+                self.vk.copy_buffer(cmd_b, self.buf_post_scratch, AAA_POST_ADAPTED_EXP_WORD * 4, self.buf_ldr_readback, 4, 8)
+                self.vk.copy_buffer(cmd_b, self.buf_history, out_ldr_off * 4, self.buf_ldr_readback, 64, self.output_w * self.output_h * 4)
             else:
-                self.vk.copy_buffer(cur_slot, self.buf_post_scratch, AAA_POST_ADAPTED_EXP_WORD * 4, self.readback_extra[rb_slot - 1], 4, 8)
-                self.vk.copy_buffer(cur_slot, self.buf_history, out_ldr_off * 4, self.readback_extra[rb_slot - 1], 64, self.output_w * self.output_h * 4)
-            self.vk.memory_barrier2(cur_slot, PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_WRITE), PIPELINE_HOST, Int(ACCESS_HOST_READ))
+                self.vk.copy_buffer(cmd_b, self.buf_post_scratch, AAA_POST_ADAPTED_EXP_WORD * 4, self.readback_extra[rb_slot - 1], 4, 8)
+                self.vk.copy_buffer(cmd_b, self.buf_history, out_ldr_off * 4, self.readback_extra[rb_slot - 1], 64, self.output_w * self.output_h * 4)
+            self.vk.memory_barrier2(cmd_b, PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_WRITE), PIPELINE_HOST, Int(ACCESS_HOST_READ))
         if frame_q >= 0:
-            self.vk.write_timestamp(cur_slot, frame_q + 1, PIPELINE_BOTTOM)
+            self.vk.write_timestamp(cmd_b, frame_q + 1, PIPELINE_BOTTOM)
 
         var t_submit0 = get_time()
         self.last_cpu_record_ms = (t_submit0 - t_record0) * 1000.0
         var async_swapchain_submit = False
-        var wait_sem = self.vk.side_timeline if f_side > 0 else (self.vk.timeline if self.prev_submitted_fence > 0 else 0)
-        var wait_val = f_side if f_side > 0 else self.prev_submitted_fence
-        var wait_stg = PIPELINE_TOP
+        var wait_sem = nrc_wait_sem if did_nrc_split else (
+            self.vk.side_timeline if f_side > 0 else (
+                self.ext_instances_wait_sem if self.ext_instances_wait_sem != 0 else (
+                    self.vk.timeline if self.prev_submitted_fence > 0 else 0
+                )
+            )
+        )
+        var wait_val = nrc_wait_val if did_nrc_split else (
+            f_side if f_side > 0 else (
+                self.ext_instances_wait_val if self.ext_instances_wait_sem != 0 else self.prev_submitted_fence
+            )
+        )
+        var wait_stg = PIPELINE_COMPUTE if did_nrc_split else PIPELINE_TOP
         if self.vk.swapchain != 0:
             if img_idx != NO_IMAGE:
                 if (not direct_live) and copy_w > 0 and copy_h > 0:
                     if scrgb_swapchain:
                         # Copy 8-byte/pixel `R16G16B16A16_SFLOAT` Extended Linear scRGB buffer (NEVER 4-byte PQ words!)
                         self.vk.copy_to_image(
-                            cur_slot,
+                            cmd_b,
                             self.buf_post_scratch,
                             self.output_w,
                             img_idx,
@@ -8143,7 +9046,7 @@ struct FlintAaaVulkanRenderer(Movable):
                         )
                     else:
                         self.vk.copy_to_image(
-                            cur_slot,
+                            cmd_b,
                             self.buf_history,
                             self.output_w,
                             img_idx,
@@ -8152,7 +9055,7 @@ struct FlintAaaVulkanRenderer(Movable):
                             copy_h,
                         )
                 var f = self.vk.submit_and_present(
-                    cur_slot,
+                    cmd_b,
                     img_idx,
                     extra_wait_sem=wait_sem,
                     extra_wait_val=wait_val,
@@ -8182,7 +9085,7 @@ struct FlintAaaVulkanRenderer(Movable):
                     async_swapchain_submit = True
             else:
                 # `NO_IMAGE` / `VK_ERROR_OUT_OF_DATE_KHR`: finish command buffer, flag swapchain resize, and sync targets!
-                var f = self.vk.submit_with_wait(cur_slot, wait_sem, wait_val, wait_stg)
+                var f = self.vk.submit_with_wait(cmd_b, wait_sem, wait_val, wait_stg)
                 self.frame_fences[cur_slot] = f
                 if f != 0:
                     var ok_w = self.vk.wait(f)
@@ -8200,7 +9103,7 @@ struct FlintAaaVulkanRenderer(Movable):
                 ):
                     _ = self.resize(self.vk.swapchain_width, self.vk.swapchain_height)
         else:
-            var f = self.vk.submit_with_wait(cur_slot, wait_sem, wait_val, wait_stg)
+            var f = self.vk.submit_with_wait(cmd_b, wait_sem, wait_val, wait_stg)
             self.frame_fences[cur_slot] = f
             self.prev_submitted_fence = f
             if f == 0:
@@ -8751,6 +9654,19 @@ struct FlintAaaVulkanRenderer(Movable):
         self.sky_zenith_clear = other.sky_zenith_clear
         self.sky_horizon_clear = other.sky_horizon_clear
         self.pso_cache_path = other.pso_cache_path
+        self.enable_restir_gi = other.enable_restir_gi
+        self.enable_neural_nrc = other.enable_neural_nrc
+        self.nrc_blend = other.nrc_blend
+        self.nrc_train_lr = other.nrc_train_lr
+        self.nrc_train_iters = other.nrc_train_iters
+        self.cloud_shadow_strength = other.cloud_shadow_strength
+        self.cloud_shadow_extent_m = other.cloud_shadow_extent_m
+        self.cloud_shadow_dim = other.cloud_shadow_dim
+        self.enable_fft_ocean = other.enable_fft_ocean
+        self.fft_ocean_cfg = other.fft_ocean_cfg.copy()
+        self.fft_ocean_n = other.fft_ocean_n
+        self.shoreline_wet_band_m = other.shoreline_wet_band_m
+        self.flook_profile = other.flook_profile.copy()
 
     def recover_from_device_loss(mut self) -> Bool:
         """Tears down the lost device and every GPU resource this renderer owns, creates a new device (and
@@ -9443,6 +10359,46 @@ struct FlintAaaVulkanRenderer(Movable):
         if self.pipe_stylized_hatch_halftone != 0:
             self.vk.destroy_pipeline(self.pipe_stylized_hatch_halftone)
             self.pipe_stylized_hatch_halftone = 0
+        if self.pipe_stylized_object_hatch != 0:
+            self.vk.destroy_pipeline(self.pipe_stylized_object_hatch)
+            self.pipe_stylized_object_hatch = 0
+        if self.pipe_restir_di_init != 0:
+            self.vk.destroy_pipeline(self.pipe_restir_di_init)
+            self.pipe_restir_di_init = 0
+        if self.pipe_restir_di_temporal != 0:
+            self.vk.destroy_pipeline(self.pipe_restir_di_temporal)
+            self.pipe_restir_di_temporal = 0
+        if self.pipe_restir_di_spatial != 0:
+            self.vk.destroy_pipeline(self.pipe_restir_di_spatial)
+            self.pipe_restir_di_spatial = 0
+        if self.pipe_restir_gi_sample != 0:
+            self.vk.destroy_pipeline(self.pipe_restir_gi_sample)
+            self.pipe_restir_gi_sample = 0
+        if self.pipe_restir_gi_merge != 0:
+            self.vk.destroy_pipeline(self.pipe_restir_gi_merge)
+            self.pipe_restir_gi_merge = 0
+        if self.pipe_cloud_shadow != 0:
+            self.vk.destroy_pipeline(self.pipe_cloud_shadow)
+            self.pipe_cloud_shadow = 0
+        if self.pipe_ocean_fft_spec != 0:
+            self.vk.destroy_pipeline(self.pipe_ocean_fft_spec)
+            self.pipe_ocean_fft_spec = 0
+        if self.pipe_ocean_fft_butterfly != 0:
+            self.vk.destroy_pipeline(self.pipe_ocean_fft_butterfly)
+            self.pipe_ocean_fft_butterfly = 0
+        if self.pipe_ocean_fft_pack != 0:
+            self.vk.destroy_pipeline(self.pipe_ocean_fft_pack)
+            self.pipe_ocean_fft_pack = 0
+        if self.nrc_desc_pool != 0:
+            self.vk.destroy_aaa_descriptors(self.nrc_desc_pool, 0, 0)
+            self.nrc_desc_pool = 0
+            self.nrc_desc_sets.clear()
+        self._destroy_nrc_shared_buffers()
+        if self.nrc_timeline:
+            self.nrc_timeline.value().destroy_vulkan(self.vk)
+            self.nrc_timeline = None
+        self.nrc_cache = None
+        self.nrc_max_ctx = None
         if self.pipe_foliage_cull != 0:
             self.vk.destroy_pipeline(self.pipe_foliage_cull)
             self.pipe_foliage_cull = 0

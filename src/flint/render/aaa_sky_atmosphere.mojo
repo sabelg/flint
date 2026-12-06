@@ -12,11 +12,11 @@ Implements a 100% Pure-Mojo spherical-planet physical atmosphere:
      Distance-dependent RGB Beer-Lambert transmittance + Rayleigh / Cornette-Shanks Mie + Multiple-Scattering
      in-scattering along camera view rays for distant world geometry.
 """
-from std.math import atan2, cos, exp, floor, isfinite, max, min, sin, sqrt
+from std.math import abs, atan2, cos, exp, floor, isfinite, max, min, sin, sqrt
 from flint.core.math import Vec3
 from flint.assets.bc_compress import encode_bc6h_hdr
 from flint.render.spirv import AaaSpirvModule, MODEL_GL_COMPUTE
-from flint.render.aaa_visbuffer import AAA_PUSH_WORDS, BIND_AAA_GLOBALS, BIND_AAA_POST_SCRATCH
+from flint.render.aaa_visbuffer import AAA_PUSH_WORDS, BIND_AAA_GLOBALS, BIND_AAA_HISTORY, emit_vec3_normalize
 from flint.render.aaa_ibl import (
     BakedIblEnvironment,
     _importance_sample_ggx,
@@ -1214,11 +1214,103 @@ def bake_bruneton_sky_ibl(
 
 
 # ============================================================================
+# Signed Octahedral Normal Packing (Eliminates `-Z` Hemisphere Flips!)
+# ============================================================================
+
+
+# Unit-disk-inscribed scale (`181/256 < 1/sqrt(2)`): guarantees `ox^2 + oy^2 <= 0.9998 < 1.0`
+# across ALL 8 octants (including `-Z` corners!) so legacy `sqrt(1 - nx^2 - ny^2)` edge-stopping
+# passes (`aaa_spec_reblur`, `aaa_raster_fallbacks`) stay unit-length while full 3D normals decode bijectively!
+comptime OCT_NORMAL_PACK_SCALE: Float32 = 0.70703125
+comptime OCT_NORMAL_UNPACK_SCALE: Float32 = 1.0 / 0.70703125
+
+
+@always_inline
+def oct_encode_normal_cpu(n: Vec3) -> Tuple[Float32, Float32]:
+    """Encode a 3D unit normal into disk-inscribed signed octahedral coordinates `(ox, oy)` (`ox^2+oy^2 < 1`)."""
+    var l1 = abs(n.x) + abs(n.y) + abs(n.z)
+    var inv_l1 = Float32(1.0) / max(Float32(1.0e-6), l1)
+    var px = n.x * inv_l1
+    var py = n.y * inv_l1
+    if n.z < Float32(0.0):
+        var sx = Float32(1.0) if px >= Float32(0.0) else Float32(-1.0)
+        var sy = Float32(1.0) if py >= Float32(0.0) else Float32(-1.0)
+        return (
+            (Float32(1.0) - abs(py)) * sx * OCT_NORMAL_PACK_SCALE,
+            (Float32(1.0) - abs(px)) * sy * OCT_NORMAL_PACK_SCALE,
+        )
+    return (px * OCT_NORMAL_PACK_SCALE, py * OCT_NORMAL_PACK_SCALE)
+
+
+@always_inline
+def oct_decode_normal_cpu(ox_in: Float32, oy_in: Float32) -> Vec3:
+    """Decode disk-inscribed signed octahedral coordinates `(ox, oy)` back to a unit 3D normal (preserves `-Z`!)."""
+    var ox = max(Float32(-1.0), min(Float32(1.0), ox_in * OCT_NORMAL_UNPACK_SCALE))
+    var oy = max(Float32(-1.0), min(Float32(1.0), oy_in * OCT_NORMAL_UNPACK_SCALE))
+    var nz = Float32(1.0) - abs(ox) - abs(oy)
+    var nx = ox
+    var ny = oy
+    if nz < Float32(0.0):
+        var sx = Float32(1.0) if ox >= Float32(0.0) else Float32(-1.0)
+        var sy = Float32(1.0) if oy >= Float32(0.0) else Float32(-1.0)
+        nx = (Float32(1.0) - abs(oy)) * sx
+        ny = (Float32(1.0) - abs(ox)) * sy
+    var l2 = nx * nx + ny * ny + nz * nz
+    var inv_l = Float32(1.0) / sqrt(max(Float32(1.0e-12), l2))
+    return Vec3(nx * inv_l, ny * inv_l, nz * inv_l)
+
+
+def emit_oct_encode_normal_spv(
+    mut s: AaaSpirvModule,
+    nx: UInt32,
+    ny: UInt32,
+    nz: UInt32,
+) -> Tuple[UInt32, UInt32]:
+    """Emit SPIR-V disk-inscribed signed octahedral normal encoder `(nx, ny, nz) -> (ox, oy)` (`ox^2+oy^2 < 1`)."""
+    var l1 = s.nmax(s.float(1e-6), s.fadd(s.fabs(nx), s.fadd(s.fabs(ny), s.fabs(nz))))
+    var inv_l1 = s.fdiv(s.float(1.0), l1)
+    var px = s.fmul(nx, inv_l1)
+    var py = s.fmul(ny, inv_l1)
+    var sx = s.select_f(s.fge(px, s.float(0.0)), s.float(1.0), s.float(-1.0))
+    var sy = s.select_f(s.fge(py, s.float(0.0)), s.float(1.0), s.float(-1.0))
+    var wrap_x = s.fmul(s.fsub(s.float(1.0), s.fabs(py)), sx)
+    var wrap_y = s.fmul(s.fsub(s.float(1.0), s.fabs(px)), sy)
+    var neg_z = s.flt(nz, s.float(0.0))
+    var ux = s.select_f(neg_z, wrap_x, px)
+    var uy = s.select_f(neg_z, wrap_y, py)
+    var pk = s.float(OCT_NORMAL_PACK_SCALE)
+    return (s.fmul(ux, pk), s.fmul(uy, pk))
+
+
+def emit_oct_decode_normal_spv(
+    mut s: AaaSpirvModule,
+    ox_in: UInt32,
+    oy_in: UInt32,
+) -> Tuple[UInt32, UInt32, UInt32]:
+    """Emit SPIR-V disk-inscribed signed octahedral normal decoder `(ox, oy) -> unit (nx, ny, nz)` (preserves `-Z`!)."""
+    var upk = s.float(OCT_NORMAL_UNPACK_SCALE)
+    var ox = s.nclamp(s.fmul(ox_in, upk), s.float(-1.0), s.float(1.0))
+    var oy = s.nclamp(s.fmul(oy_in, upk), s.float(-1.0), s.float(1.0))
+    var ax = s.fabs(ox)
+    var ay = s.fabs(oy)
+    var nz = s.fsub(s.float(1.0), s.fadd(ax, ay))
+    var sx = s.select_f(s.fge(ox, s.float(0.0)), s.float(1.0), s.float(-1.0))
+    var sy = s.select_f(s.fge(oy, s.float(0.0)), s.float(1.0), s.float(-1.0))
+    var wrap_x = s.fmul(s.fsub(s.float(1.0), ay), sx)
+    var wrap_y = s.fmul(s.fsub(s.float(1.0), ax), sy)
+    var neg_z = s.flt(nz, s.float(0.0))
+    var rx = s.select_f(neg_z, wrap_x, ox)
+    var ry = s.select_f(neg_z, wrap_y, oy)
+    return emit_vec3_normalize(s, rx, ry, nz)
+
+
+# ============================================================================
 # Coupled Volumetric Cloud-Shadow Projection Map (CPU + GPU Compute SPIR-V)
 # ============================================================================
 
 comptime CLOUD_SHADOW_DEFAULT_DIM: Int = 256
-comptime AAA_GLOBALS_CLOUD_SHADOW_WORD: Int = 608  # +0: origin_x, +1: origin_z, +2: inv_extent, +3: strength
+comptime AAA_GLOBALS_CLOUD_SHADOW_WORD: Int = 608       # +0: origin_x, +1: origin_z, +2: inv_extent, +3: strength
+comptime AAA_GLOBALS_CLOUD_SHADOW_META_WORD: Int = 612  # +0: hist_off_u32 (in BIND_AAA_HISTORY), +1: dim_u32
 
 
 struct CloudShadowMap(Copyable, Movable):
@@ -1330,12 +1422,14 @@ def bake_cloud_shadow_map_cpu(
 def cloud_shadow_map_compute_shader() -> List[UInt32]:
     """GPU Compute Shader (`group = 8 x 8`) generating a live orthographic volumetric cloud shadow map.
 
-    Push[0]=dim, Push[1]=dst_off (in `BIND_AAA_POST_SCRATCH`), Push[2]=world_origin_x_f32,
+    Writes transmittance into a dedicated `GpuBufferLayout` region inside `BIND_AAA_HISTORY`
+    (never colliding with Bloom/UI in `BIND_AAA_POST_SCRATCH`).
+    Push[0]=dim, Push[1]=dst_off (in `BIND_AAA_HISTORY`), Push[2]=world_origin_x_f32,
     Push[3]=world_origin_z_f32, Push[4]=world_extent_m_f32.
     """
     var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
     var b_globals = s.buffer(BIND_AAA_GLOBALS)
-    var b_post = s.buffer(BIND_AAA_POST_SCRATCH)
+    var b_hist = s.buffer(BIND_AAA_HISTORY)
 
     var gx = s.invocation_axis(0)
     var gz = s.invocation_axis(1)
@@ -1380,7 +1474,7 @@ def cloud_shadow_map_compute_shader() -> List[UInt32]:
     s.end_if()
 
     var idx = s.iadd(dst_off, s.iadd(s.imul(gz, dim_u), gx))
-    s.store_float(b_post, idx, s.load_f(tr_out))
+    s.store_float(b_hist, idx, s.load_f(tr_out))
     return s.finish()
 
 
@@ -1394,13 +1488,13 @@ def emit_sample_cloud_shadow_spv(
     wy: UInt32,
     wz: UInt32,
 ) -> UInt32:
-    """Sample coupled volumetric cloud shadow transmittance `[0.08..1.0]` in any lighting/water/froxel shader.
+    """Sample coupled volumetric cloud shadow transmittance `[0.08..1.0]` with 4-tap bilinear filtering.
 
-    Returns `1.0` untouched when `b_globals[AAA_GLOBALS_CLOUD_SHADOW_WORD + 3] <= 0.001`.
+    Returns `1.0` untouched when `b_globals[AAA_GLOBALS_CLOUD_SHADOW_WORD + 3] <= 0.001` or `shadow_dim < 2`.
     """
     var strength = s.load_float(b_globals, s.uint(UInt32(AAA_GLOBALS_CLOUD_SHADOW_WORD + 3)))
     var out = s.fvar(s.float(1.0))
-    s.begin_if(s.fgt(strength, s.float(0.001)))
+    s.begin_if(s.logical_and(s.fgt(strength, s.float(0.001)), s.uge(shadow_dim, s.uint(2))))
     var org_x = s.load_float(b_globals, s.uint(UInt32(AAA_GLOBALS_CLOUD_SHADOW_WORD + 0)))
     var org_z = s.load_float(b_globals, s.uint(UInt32(AAA_GLOBALS_CLOUD_SHADOW_WORD + 1)))
     var inv_ext = s.load_float(b_globals, s.uint(UInt32(AAA_GLOBALS_CLOUD_SHADOW_WORD + 2)))
@@ -1417,10 +1511,25 @@ def emit_sample_cloud_shadow_spv(
         s.logical_and(s.fge(v, s.float(0.0)), s.fle(v, s.float(1.0))),
     )
     s.begin_if(in_r)
-    var fmax = s.fsub(s.float_from_uint(shadow_dim), s.float(1.0))
-    var ix = s.saturate_uint(s.fmul(u, fmax))
-    var iz = s.saturate_uint(s.fmul(v, fmax))
-    var raw_tr = s.load_float(b_shadow, s.iadd(shadow_base, s.iadd(s.imul(iz, shadow_dim), ix)))
+    var dim_m1 = s.isub(shadow_dim, s.uint(1))
+    var fmax = s.float_from_uint(dim_m1)
+    var fx = s.fmul(u, fmax)
+    var fz = s.fmul(v, fmax)
+    var x0 = s.umin(dim_m1, s.saturate_uint(fx))
+    var z0 = s.umin(dim_m1, s.saturate_uint(fz))
+    var x1 = s.umin(dim_m1, s.iadd(x0, s.uint(1)))
+    var z1 = s.umin(dim_m1, s.iadd(z0, s.uint(1)))
+    var tx = s.nclamp(s.fsub(fx, s.float_from_uint(x0)), s.float(0.0), s.float(1.0))
+    var tz = s.nclamp(s.fsub(fz, s.float_from_uint(z0)), s.float(0.0), s.float(1.0))
+    var row0 = s.iadd(shadow_base, s.imul(z0, shadow_dim))
+    var row1 = s.iadd(shadow_base, s.imul(z1, shadow_dim))
+    var t00 = s.load_float(b_shadow, s.iadd(row0, x0))
+    var t10 = s.load_float(b_shadow, s.iadd(row0, x1))
+    var t01 = s.load_float(b_shadow, s.iadd(row1, x0))
+    var t11 = s.load_float(b_shadow, s.iadd(row1, x1))
+    var r0 = s.fma(s.fsub(t10, t00), tx, t00)
+    var r1 = s.fma(s.fsub(t11, t01), tx, t01)
+    var raw_tr = s.fma(s.fsub(r1, r0), tz, r0)
     var blended = s.fma(s.fsub(raw_tr, s.float(1.0)), s.nclamp(strength, s.float(0.0), s.float(1.0)), s.float(1.0))
     s.store(out, s.nclamp(blended, s.float(0.08), s.float(1.0)))
     s.end_if()

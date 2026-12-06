@@ -17,11 +17,13 @@ from flint.core.math import Vec3
 from flint.assets.bc_compress import f32_to_uf16_bits
 from flint.render.spirv import AaaSpirvModule, MODEL_GL_COMPUTE
 from flint.render.aaa_raytracing import emit_rt_shadow_query
+from flint.render.aaa_sky_atmosphere import emit_oct_decode_normal_spv
 from flint.render.aaa_visbuffer import (
     AAA_PUSH_WORDS,
     BIND_AAA_CLUSTERS,
     BIND_AAA_GLOBALS,
     BIND_AAA_HDR_OUT,
+    BIND_AAA_HISTORY,
     BIND_AAA_POST_SCRATCH,
     BIND_AAA_TLAS,
     emit_camera_ray,
@@ -1577,18 +1579,22 @@ comptime RESTIR_DI_INITIAL_CANDIDATES: Int = 32
 comptime RESTIR_DI_SPATIAL_TAPS: Int = 5
 comptime RESTIR_DI_EMPTY_LIGHT: UInt32 = 0xFFFFFFFF
 comptime _AAA_FLAG_RESTIR_DI_BIT: UInt32 = 128
+comptime AAA_GLOBALS_RESTIR_WORD: Int = 624  # +0: restir_di_live_u32, +1: restir_gi_live_u32
+comptime _RESTIR_POST_DEMOD_BASE: Int = 1024  # Matches AAA_POST_BLOOM_BASE for SVGF demodulated c_fin/d_fin
 
 
 @always_inline
-def restir_di_reservoir_ping_offset(max_pix: Int) -> Int:
-    """Word offset inside `BIND_AAA_POST_SCRATCH` for ReSTIR DI ping reservoir buffer."""
-    return 1024 + max_pix * 8
+def restir_di_reservoir_ping_offset(max_pix: Int, base_offset: Int = 0) -> Int:
+    """Word offset inside `BIND_AAA_HISTORY` for ReSTIR DI ping reservoir buffer (never in `POST_SCRATCH`)."""
+    if base_offset > 0:
+        return base_offset
+    return ((max_pix * 64 + 63) // 64) * 64
 
 
 @always_inline
-def restir_di_reservoir_pong_offset(max_pix: Int) -> Int:
-    """Word offset inside `BIND_AAA_POST_SCRATCH` for ReSTIR DI pong reservoir buffer."""
-    return restir_di_reservoir_ping_offset(max_pix) + max_pix * RESTIR_RESERVOIR_WORDS
+def restir_di_reservoir_pong_offset(max_pix: Int, base_offset: Int = 0) -> Int:
+    """Word offset inside `BIND_AAA_HISTORY` for ReSTIR DI pong reservoir buffer (never in `POST_SCRATCH`)."""
+    return restir_di_reservoir_ping_offset(max_pix, base_offset) + max_pix * RESTIR_RESERVOIR_WORDS
 
 
 @fieldwise_init
@@ -1841,7 +1847,7 @@ def restir_di_initial_ris_shader(enable_ray_query: Bool = True) -> List[UInt32]:
     var b_globals = s.buffer(BIND_AAA_GLOBALS)
     var b_hdr = s.buffer(BIND_AAA_HDR_OUT)
     var b_clusters = s.buffer(BIND_AAA_CLUSTERS)
-    var b_post = s.buffer(BIND_AAA_POST_SCRATCH)
+    var b_hist = s.buffer(BIND_AAA_HISTORY)
     var tlas_var: UInt32 = 0
     if enable_ray_query:
         tlas_var = s.acceleration_structure(BIND_AAA_TLAS)
@@ -1872,9 +1878,12 @@ def restir_di_initial_ris_shader(enable_ray_query: Bool = True) -> List[UInt32]:
     var res_wucw = s.fvar(s.float(0.0))
 
     s.begin_if(s.flt(z_lin, s.float(1e5)))
-    var nx = s.load_float(b_hdr, s.iadd(h_base, s.uint(6)))
-    var ny = s.load_float(b_hdr, s.iadd(h_base, s.uint(7)))
-    var nz = s.fsqrt(s.nmax(s.float(0.0), s.fsub(s.float(1.0), s.fma(nx, nx, s.fmul(ny, ny)))))
+    var oct_x = s.load_float(b_hdr, s.iadd(h_base, s.uint(6)))
+    var oct_y = s.load_float(b_hdr, s.iadd(h_base, s.uint(7)))
+    var n_dec = emit_oct_decode_normal_spv(s, oct_x, oct_y)
+    var nx = n_dec[0]
+    var ny = n_dec[1]
+    var nz = n_dec[2]
 
     var fw = s.float_from_uint(w_u)
     var fh = s.float_from_uint(h_u)
@@ -1957,10 +1966,10 @@ def restir_di_initial_ris_shader(enable_ray_query: Bool = True) -> List[UInt32]:
     s.end_if()
     s.end_if()
 
-    s.store_word(b_post, r_base, s.load_u(res_lid))
-    s.store_float(b_post, s.iadd(r_base, s.uint(1)), s.load_f(res_wsum))
-    s.store_word(b_post, s.iadd(r_base, s.uint(2)), s.load_u(res_m))
-    s.store_float(b_post, s.iadd(r_base, s.uint(3)), s.load_f(res_wucw))
+    s.store_word(b_hist, r_base, s.load_u(res_lid))
+    s.store_float(b_hist, s.iadd(r_base, s.uint(1)), s.load_f(res_wsum))
+    s.store_word(b_hist, s.iadd(r_base, s.uint(2)), s.load_u(res_m))
+    s.store_float(b_hist, s.iadd(r_base, s.uint(3)), s.load_f(res_wucw))
     return s.finish()
 
 
@@ -1968,12 +1977,13 @@ def restir_di_temporal_reuse_shader() -> List[UInt32]:
     """Spatio-Temporal ReSTIR DI Pass 2: Motion-Vector Temporal Reuse + Disocclusion Rejection + M<=20 Clamp.
 
     Push[0]=w, Push[1]=h, Push[2]=cur_res_off, Push[3]=prev_res_off, Push[4]=dst_res_off, Push[5]=frame_idx.
+    All reservoirs live in persistent `BIND_AAA_HISTORY` (zero `POST_SCRATCH` collision).
     """
     var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
     var b_globals = s.buffer(BIND_AAA_GLOBALS)
     var b_hdr = s.buffer(BIND_AAA_HDR_OUT)
     var b_clusters = s.buffer(BIND_AAA_CLUSTERS)
-    var b_post = s.buffer(BIND_AAA_POST_SCRATCH)
+    var b_hist = s.buffer(BIND_AAA_HISTORY)
 
     var px = s.invocation_axis(0)
     var py = s.invocation_axis(1)
@@ -1993,18 +2003,21 @@ def restir_di_temporal_reuse_shader() -> List[UInt32]:
 
     var pix = s.iadd(s.imul(py, w_u), px)
     var c_base = s.iadd(cur_off, s.imul(pix, s.uint(UInt32(RESTIR_RESERVOIR_WORDS))))
-    var out_lid = s.uvar(s.load_word(b_post, c_base))
-    var out_ws = s.fvar(s.load_float(b_post, s.iadd(c_base, s.uint(1))))
-    var out_m = s.uvar(s.load_word(b_post, s.iadd(c_base, s.uint(2))))
-    var out_ucw = s.fvar(s.load_float(b_post, s.iadd(c_base, s.uint(3))))
+    var out_lid = s.uvar(s.load_word(b_hist, c_base))
+    var out_ws = s.fvar(s.load_float(b_hist, s.iadd(c_base, s.uint(1))))
+    var out_m = s.uvar(s.load_word(b_hist, s.iadd(c_base, s.uint(2))))
+    var out_ucw = s.fvar(s.load_float(b_hist, s.iadd(c_base, s.uint(3))))
 
     var h_base = s.imul(pix, s.uint(8))
     var cz = s.load_float(b_hdr, s.iadd(h_base, s.uint(3)))
     var vel_u = s.load_float(b_hdr, s.iadd(h_base, s.uint(4)))
     var vel_v = s.load_float(b_hdr, s.iadd(h_base, s.uint(5)))
-    var nx = s.load_float(b_hdr, s.iadd(h_base, s.uint(6)))
-    var ny = s.load_float(b_hdr, s.iadd(h_base, s.uint(7)))
-    var nz = s.fsqrt(s.nmax(s.float(0.0), s.fsub(s.float(1.0), s.fma(nx, nx, s.fmul(ny, ny)))))
+    var oct_x = s.load_float(b_hdr, s.iadd(h_base, s.uint(6)))
+    var oct_y = s.load_float(b_hdr, s.iadd(h_base, s.uint(7)))
+    var n_dec = emit_oct_decode_normal_spv(s, oct_x, oct_y)
+    var nx = n_dec[0]
+    var ny = n_dec[1]
+    var nz = n_dec[2]
 
     var fw = s.float_from_uint(w_u)
     var fh = s.float_from_uint(h_u)
@@ -2021,16 +2034,19 @@ def restir_di_temporal_reuse_shader() -> List[UInt32]:
     var ppix = s.iadd(s.imul(ppy, w_u), ppx)
     var ph_base = s.imul(ppix, s.uint(8))
     var pz = s.load_float(b_hdr, s.iadd(ph_base, s.uint(3)))
-    var pnx = s.load_float(b_hdr, s.iadd(ph_base, s.uint(6)))
-    var pny = s.load_float(b_hdr, s.iadd(ph_base, s.uint(7)))
-    var pnz = s.fsqrt(s.nmax(s.float(0.0), s.fsub(s.float(1.0), s.fma(pnx, pnx, s.fmul(pny, pny)))))
+    var poct_x = s.load_float(b_hdr, s.iadd(ph_base, s.uint(6)))
+    var poct_y = s.load_float(b_hdr, s.iadd(ph_base, s.uint(7)))
+    var pn_dec = emit_oct_decode_normal_spv(s, poct_x, poct_y)
+    var pnx = pn_dec[0]
+    var pny = pn_dec[1]
+    var pnz = pn_dec[2]
     var rel_dz = s.fdiv(s.fabs(s.fsub(cz, pz)), s.nmax(s.float(0.05), cz))
     var ndot = emit_vec3_dot(s, nx, ny, nz, pnx, pny, pnz)
 
     var p_base = s.iadd(prev_off, s.imul(ppix, s.uint(UInt32(RESTIR_RESERVOIR_WORDS))))
-    var plid = s.load_word(b_post, p_base)
-    var pm_raw = s.load_word(b_post, s.iadd(p_base, s.uint(2)))
-    var pucw = s.load_float(b_post, s.iadd(p_base, s.uint(3)))
+    var plid = s.load_word(b_hist, p_base)
+    var pm_raw = s.load_word(b_hist, s.iadd(p_base, s.uint(2)))
+    var pucw = s.load_float(b_hist, s.iadd(p_base, s.uint(3)))
     var disocc_ok = s.logical_and(
         s.logical_and(s.flt(rel_dz, s.float(0.10)), s.fgt(ndot, s.float(0.90))),
         s.logical_and(s.ine(plid, s.uint(RESTIR_DI_EMPTY_LIGHT)), s.ine(pm_raw, s.uint(0))),
@@ -2071,21 +2087,23 @@ def restir_di_temporal_reuse_shader() -> List[UInt32]:
     s.end_if()
 
     var d_base = s.iadd(dst_off, s.imul(pix, s.uint(UInt32(RESTIR_RESERVOIR_WORDS))))
-    s.store_word(b_post, d_base, s.load_u(out_lid))
-    s.store_float(b_post, s.iadd(d_base, s.uint(1)), s.load_f(out_ws))
-    s.store_word(b_post, s.iadd(d_base, s.uint(2)), s.load_u(out_m))
-    s.store_float(b_post, s.iadd(d_base, s.uint(3)), s.load_f(out_ucw))
+    s.store_word(b_hist, d_base, s.load_u(out_lid))
+    s.store_float(b_hist, s.iadd(d_base, s.uint(1)), s.load_f(out_ws))
+    s.store_word(b_hist, s.iadd(d_base, s.uint(2)), s.load_u(out_m))
+    s.store_float(b_hist, s.iadd(d_base, s.uint(3)), s.load_f(out_ucw))
     return s.finish()
 
 
 def restir_di_spatial_reuse_shader() -> List[UInt32]:
-    """Spatio-Temporal ReSTIR DI Pass 3: 5-Tap Low-Discrepancy Disk Pairwise-MIS Spatial Reuse.
+    """Spatio-Temporal ReSTIR DI Pass 3: 5-Tap Low-Discrepancy Disk Pairwise-MIS Spatial Reuse & Live Shading.
 
-    Push[0]=w, Push[1]=h, Push[2]=src_res_off, Push[3]=dst_res_off, Push[4]=frame_idx, Push[5]=radius_px.
+    Push[0]=w, Push[1]=h, Push[2]=src_res_off, Push[3]=dst_res_off (in `BIND_AAA_HISTORY`),
+    Push[4]=frame_idx, Push[5]=radius_px, Push[6]=shade_mode (0=reservoir only, 1=add to b_hdr, 2=add to b_post c_fin).
     """
     var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
     var b_globals = s.buffer(BIND_AAA_GLOBALS)
     var b_hdr = s.buffer(BIND_AAA_HDR_OUT)
+    var b_hist = s.buffer(BIND_AAA_HISTORY)
     var b_clusters = s.buffer(BIND_AAA_CLUSTERS)
     var b_post = s.buffer(BIND_AAA_POST_SCRATCH)
 
@@ -2097,6 +2115,7 @@ def restir_di_spatial_reuse_shader() -> List[UInt32]:
     var dst_off = s.push_word(3)
     var frame_idx = s.push_word(4)
     var rad_px = s.nmax(s.float(2.0), s.push_float(5))
+    var shade_mode = s.push_word(6)
     var r_flags = s.load_word(b_globals, s.uint(99))
     s.return_if(
         s.logical_or(
@@ -2107,17 +2126,20 @@ def restir_di_spatial_reuse_shader() -> List[UInt32]:
 
     var pix = s.iadd(s.imul(py, w_u), px)
     var s_base = s.iadd(src_off, s.imul(pix, s.uint(UInt32(RESTIR_RESERVOIR_WORDS))))
-    var out_lid = s.uvar(s.load_word(b_post, s_base))
-    var out_ws = s.fvar(s.load_float(b_post, s.iadd(s_base, s.uint(1))))
-    var out_m = s.uvar(s.load_word(b_post, s.iadd(s_base, s.uint(2))))
-    var out_ucw = s.fvar(s.load_float(b_post, s.iadd(s_base, s.uint(3))))
+    var out_lid = s.uvar(s.load_word(b_hist, s_base))
+    var out_ws = s.fvar(s.load_float(b_hist, s.iadd(s_base, s.uint(1))))
+    var out_m = s.uvar(s.load_word(b_hist, s.iadd(s_base, s.uint(2))))
+    var out_ucw = s.fvar(s.load_float(b_hist, s.iadd(s_base, s.uint(3))))
 
     var h_base = s.imul(pix, s.uint(8))
     var cz = s.load_float(b_hdr, s.iadd(h_base, s.uint(3)))
     s.begin_if(s.flt(cz, s.float(1e5)))
-    var nx = s.load_float(b_hdr, s.iadd(h_base, s.uint(6)))
-    var ny = s.load_float(b_hdr, s.iadd(h_base, s.uint(7)))
-    var nz = s.fsqrt(s.nmax(s.float(0.0), s.fsub(s.float(1.0), s.fma(nx, nx, s.fmul(ny, ny)))))
+    var oct_x = s.load_float(b_hdr, s.iadd(h_base, s.uint(6)))
+    var oct_y = s.load_float(b_hdr, s.iadd(h_base, s.uint(7)))
+    var n_dec = emit_oct_decode_normal_spv(s, oct_x, oct_y)
+    var nx = n_dec[0]
+    var ny = n_dec[1]
+    var nz = n_dec[2]
     var fw = s.float_from_uint(w_u)
     var fh = s.float_from_uint(h_u)
     var ndc_x = s.fsub(s.fmul(s.fdiv(s.fadd(s.float_from_uint(px), s.float(0.5)), fw), s.float(2.0)), s.float(1.0))
@@ -2151,15 +2173,18 @@ def restir_di_spatial_reuse_shader() -> List[UInt32]:
         var npix = s.iadd(s.imul(npy, w_u), npx)
         var nh_base = s.imul(npix, s.uint(8))
         var nz_l = s.load_float(b_hdr, s.iadd(nh_base, s.uint(3)))
-        var nnx = s.load_float(b_hdr, s.iadd(nh_base, s.uint(6)))
-        var nny = s.load_float(b_hdr, s.iadd(nh_base, s.uint(7)))
-        var nnz = s.fsqrt(s.nmax(s.float(0.0), s.fsub(s.float(1.0), s.fma(nnx, nnx, s.fmul(nny, nny)))))
+        var noct_x = s.load_float(b_hdr, s.iadd(nh_base, s.uint(6)))
+        var noct_y = s.load_float(b_hdr, s.iadd(nh_base, s.uint(7)))
+        var nn_dec = emit_oct_decode_normal_spv(s, noct_x, noct_y)
+        var nnx = nn_dec[0]
+        var nny = nn_dec[1]
+        var nnz = nn_dec[2]
         var rel_dz = s.fdiv(s.fabs(s.fsub(cz, nz_l)), s.nmax(s.float(0.05), cz))
         var ndot = emit_vec3_dot(s, nx, ny, nz, nnx, nny, nnz)
         var nb_base = s.iadd(src_off, s.imul(npix, s.uint(UInt32(RESTIR_RESERVOIR_WORDS))))
-        var nlid = s.load_word(b_post, nb_base)
-        var nm = s.umin(s.load_word(b_post, s.iadd(nb_base, s.uint(2))), s.uint(RESTIR_MAX_M_TEMPORAL))
-        var nucw = s.load_float(b_post, s.iadd(nb_base, s.uint(3)))
+        var nlid = s.load_word(b_hist, nb_base)
+        var nm = s.umin(s.load_word(b_hist, s.iadd(nb_base, s.uint(2))), s.uint(RESTIR_MAX_M_TEMPORAL))
+        var nucw = s.load_float(b_hist, s.iadd(nb_base, s.uint(3)))
         var tap_ok = s.logical_and(
             s.logical_and(s.flt(rel_dz, s.float(0.10)), s.fgt(ndot, s.float(0.90))),
             s.logical_and(s.ine(nlid, s.uint(RESTIR_DI_EMPTY_LIGHT)), s.ine(nm, s.uint(0))),
@@ -2177,13 +2202,60 @@ def restir_di_spatial_reuse_shader() -> List[UInt32]:
         s.end_if()
 
     var den = s.fmul(s.float_from_uint(s.load_u(out_m)), s.load_f(best_pdf))
-    s.store(out_ucw, s.select_f(s.fgt(den, s.float(1e-7)), s.fdiv(s.load_f(out_ws), den), s.float(0.0)))
+    var fin_ucw = s.select_f(s.fgt(den, s.float(1e-7)), s.fdiv(s.load_f(out_ws), den), s.float(0.0))
+    s.store(out_ucw, fin_ucw)
+
+    # Evaluate finalized spatial reservoir directly into live HDR / demodulated direct buffer!
+    var fin_lid = s.load_u(out_lid)
+    s.begin_if(
+        s.logical_and(
+            s.ine(shade_mode, s.uint(0)),
+            s.logical_and(s.ine(fin_lid, s.uint(RESTIR_DI_EMPTY_LIGHT)), s.fgt(fin_ucw, s.float(1e-6))),
+        )
+    )
+    var l_off = s.iadd(s.uint(UInt32(AAA_CLUSTER_LIGHTS_BASE)), s.imul(fin_lid, s.uint(UInt32(AAA_CLUSTER_LIGHT_WORDS))))
+    var lx = s.load_float(b_clusters, l_off)
+    var ly = s.load_float(b_clusters, s.iadd(l_off, s.uint(1)))
+    var lz = s.load_float(b_clusters, s.iadd(l_off, s.uint(2)))
+    var lrad = s.load_float(b_clusters, s.iadd(l_off, s.uint(3)))
+    var lrr = s.load_float(b_clusters, s.iadd(l_off, s.uint(4)))
+    var lrg = s.load_float(b_clusters, s.iadd(l_off, s.uint(5)))
+    var lrb = s.load_float(b_clusters, s.iadd(l_off, s.uint(6)))
+    var dx = s.fsub(lx, wx)
+    var dy = s.fsub(ly, wy)
+    var dz = s.fsub(lz, wz)
+    var d2 = s.fma(dx, dx, s.fma(dy, dy, s.fmul(dz, dz)))
+    var inv_d = s.inverse_sqrt(s.nmax(s.float(1e-6), d2))
+    var ndotl = s.nmax(s.float(0.0), s.fmul(s.fma(nx, dx, s.fma(ny, dy, s.fmul(nz, dz))), inv_d))
+    var r2 = s.nmax(s.float(1e-4), s.fmul(lrad, lrad))
+    var att_w = s.nclamp(s.fsub(s.float(1.0), s.fdiv(d2, r2)), s.float(0.0), s.float(1.0))
+    var atten = s.fdiv(s.fmul(att_w, att_w), s.fadd(d2, s.float(0.25)))
+    var clamped_ucw = s.nmin(fin_ucw, s.float(32.0))
+    var irr_s = s.fmul(s.fmul(atten, ndotl), s.fmul(clamped_ucw, s.float(1.0 / 3.14159265)))
+    var add_r = s.fmul(lrr, irr_s)
+    var add_g = s.fmul(lrg, irr_s)
+    var add_b = s.fmul(lrb, irr_s)
+
+    s.begin_if(s.ieq(shade_mode, s.uint(2)))
+    var p_base = s.iadd(s.uint(UInt32(_RESTIR_POST_DEMOD_BASE)), s.imul(pix, s.uint(8)))
+    var alb_r = s.load_float(b_post, s.iadd(p_base, s.uint(3)))
+    var alb_g = s.load_float(b_post, s.iadd(p_base, s.uint(4)))
+    var alb_b = s.load_float(b_post, s.iadd(p_base, s.uint(5)))
+    s.store_float(b_post, p_base, s.fma(add_r, alb_r, s.load_float(b_post, p_base)))
+    s.store_float(b_post, s.iadd(p_base, s.uint(1)), s.fma(add_g, alb_g, s.load_float(b_post, s.iadd(p_base, s.uint(1)))))
+    s.store_float(b_post, s.iadd(p_base, s.uint(2)), s.fma(add_b, alb_b, s.load_float(b_post, s.iadd(p_base, s.uint(2)))))
+    s.begin_else()
+    s.store_float(b_hdr, h_base, s.fma(add_r, s.float(0.5), s.load_float(b_hdr, h_base)))
+    s.store_float(b_hdr, s.iadd(h_base, s.uint(1)), s.fma(add_g, s.float(0.5), s.load_float(b_hdr, s.iadd(h_base, s.uint(1)))))
+    s.store_float(b_hdr, s.iadd(h_base, s.uint(2)), s.fma(add_b, s.float(0.5), s.load_float(b_hdr, s.iadd(h_base, s.uint(2)))))
+    s.end_if()
+    s.end_if()
     s.end_if()
 
     var d_base = s.iadd(dst_off, s.imul(pix, s.uint(UInt32(RESTIR_RESERVOIR_WORDS))))
-    s.store_word(b_post, d_base, s.load_u(out_lid))
-    s.store_float(b_post, s.iadd(d_base, s.uint(1)), s.load_f(out_ws))
-    s.store_word(b_post, s.iadd(d_base, s.uint(2)), s.load_u(out_m))
-    s.store_float(b_post, s.iadd(d_base, s.uint(3)), s.load_f(out_ucw))
+    s.store_word(b_hist, d_base, s.load_u(out_lid))
+    s.store_float(b_hist, s.iadd(d_base, s.uint(1)), s.load_f(out_ws))
+    s.store_word(b_hist, s.iadd(d_base, s.uint(2)), s.load_u(out_m))
+    s.store_float(b_hist, s.iadd(d_base, s.uint(3)), s.load_f(out_ucw))
     return s.finish()
 

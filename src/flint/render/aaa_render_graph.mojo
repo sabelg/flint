@@ -114,6 +114,173 @@ struct RgResourceDesc(Copyable, Movable):
 
 
 @fieldwise_init
+struct GpuBufferRegion(Copyable, Movable):
+    """Named word-addressed sub-allocation inside a GPU storage buffer (`GpuBufferLayout`)."""
+    var name: String
+    var offset_words: Int
+    var size_words: Int
+
+    def end_words(self) -> Int:
+        return self.offset_words + self.size_words
+
+
+struct GpuBufferLayout(Copyable, Movable):
+    """Centralized bounds-checked GPU storage buffer sub-allocator (32-bit word granularity).
+
+    Eliminates manual `1024 + max_pix * N` magic offsets by tracking every reserved sub-region,
+    enforcing 64-word alignment by default, verifying zero pairwise overlap between regions,
+    and asserting the total footprint fits inside the allocated Vulkan buffer size.
+    """
+    var buffer_name: String
+    var regions: List[GpuBufferRegion]
+    var cursor_words: Int
+
+    def __init__(out self, buffer_name: String = "gpu_ssbo"):
+        self.buffer_name = buffer_name
+        self.regions = List[GpuBufferRegion]()
+        self.cursor_words = 0
+
+    def reset(mut self):
+        self.regions.clear()
+        self.cursor_words = 0
+
+    def reserve(mut self, name: String, size_words: Int, align_words: Int = 64) -> Int:
+        """Reserve `size_words` words after the current cursor aligned up to `align_words`."""
+        var al = max(1, align_words)
+        var sz = max(0, size_words)
+        var off = ((self.cursor_words + al - 1) // al) * al
+        self.regions.append(GpuBufferRegion(name, off, sz))
+        var end_w = off + sz
+        if end_w > self.cursor_words:
+            self.cursor_words = end_w
+        return off
+
+    def reserve_fixed(mut self, name: String, offset_words: Int, size_words: Int) raises -> Int:
+        """Reserve a fixed `[offset_words .. offset_words + size_words)` region with overlap validation."""
+        if offset_words < 0 or size_words < 0:
+            raise Error(
+                "GpuBufferLayout(" + self.buffer_name + "): invalid negative region '" + name + "'"
+            )
+        var end_w = offset_words + size_words
+        for i in range(len(self.regions)):
+            var r = self.regions[i].copy()
+            if r.size_words > 0 and size_words > 0:
+                if offset_words < r.end_words() and end_w > r.offset_words:
+                    raise Error(
+                        "GpuBufferLayout("
+                        + self.buffer_name
+                        + "): region '"
+                        + name
+                        + "' ["
+                        + String(offset_words)
+                        + ".."
+                        + String(end_w)
+                        + ") collides with '"
+                        + r.name
+                        + "' ["
+                        + String(r.offset_words)
+                        + ".."
+                        + String(r.end_words())
+                        + ")"
+                    )
+        self.regions.append(GpuBufferRegion(name, offset_words, size_words))
+        if end_w > self.cursor_words:
+            self.cursor_words = end_w
+        return offset_words
+
+    def find_offset(self, name: String) -> Int:
+        """Look up the word offset of a named region (`-1` if not reserved)."""
+        for i in range(len(self.regions)):
+            if self.regions[i].name == name:
+                return self.regions[i].offset_words
+        return -1
+
+    def total_words(self) -> Int:
+        return self.cursor_words
+
+    def total_bytes(self) -> Int:
+        return self.cursor_words * 4
+
+    def has_overlaps(self) -> Bool:
+        """Returns True if any two non-empty reserved regions overlap."""
+        var n = len(self.regions)
+        for i in range(n):
+            if self.regions[i].size_words <= 0:
+                continue
+            var a0 = self.regions[i].offset_words
+            var a1 = self.regions[i].end_words()
+            for j in range(i + 1, n):
+                if self.regions[j].size_words <= 0:
+                    continue
+                var b0 = self.regions[j].offset_words
+                var b1 = self.regions[j].end_words()
+                if a0 < b1 and a1 > b0:
+                    return True
+        return False
+
+    def assert_no_overlaps(self) raises:
+        """Raise an error if any two reserved regions overlap."""
+        var n = len(self.regions)
+        for i in range(n):
+            if self.regions[i].size_words <= 0:
+                continue
+            var a0 = self.regions[i].offset_words
+            var a1 = self.regions[i].end_words()
+            for j in range(i + 1, n):
+                if self.regions[j].size_words <= 0:
+                    continue
+                var b0 = self.regions[j].offset_words
+                var b1 = self.regions[j].end_words()
+                if a0 < b1 and a1 > b0:
+                    raise Error(
+                        "GpuBufferLayout("
+                        + self.buffer_name
+                        + "): overlap between '"
+                        + self.regions[i].name
+                        + "' ["
+                        + String(a0)
+                        + ".."
+                        + String(a1)
+                        + ") and '"
+                        + self.regions[j].name
+                        + "' ["
+                        + String(b0)
+                        + ".."
+                        + String(b1)
+                        + ")"
+                    )
+
+    def assert_fits(self, allocated_words: Int) raises:
+        """Raise an error if any region overlaps or exceeds `allocated_words`."""
+        self.assert_no_overlaps()
+        if self.cursor_words > allocated_words:
+            raise Error(
+                "GpuBufferLayout("
+                + self.buffer_name
+                + "): overrun — required "
+                + String(self.cursor_words)
+                + " words ("
+                + String(self.cursor_words * 4)
+                + " B) > allocated "
+                + String(allocated_words)
+                + " words ("
+                + String(allocated_words * 4)
+                + " B)"
+            )
+
+
+@fieldwise_init
+struct RgCommandBatch(Copyable, ImplicitlyCopyable, Movable):
+    """Structured execution batch split across Vulkan <-> `RG_QUEUE_MAX_COMPUTE` `SharedGpuTimeline` handoffs."""
+    var batch_index: Int
+    var queue_kind: Int
+    var first_pass: Int
+    var last_pass: Int
+    var wait_timeline_step: Int
+    var signal_timeline_step: Int
+
+
+@fieldwise_init
 struct RgAliasingMetrics(Copyable, ImplicitlyCopyable, Movable):
     """Snapshot of `OffsetAllocator` transient VRAM aliasing and compiled barrier counts."""
     var unaliased_bytes: Int
@@ -247,6 +414,7 @@ struct AaaRenderGraph(Movable):
     var resources: List[RgResourceDesc]
     var passes: List[RgPassNode]
     var barriers: List[RgBarrierRecord]
+    var command_batches: List[RgCommandBatch]
     var pass_timings: List[AaaGpuPassTiming]
     var total_gpu_ms: Float64
     var unaliased_transient_bytes: Int
@@ -267,6 +435,7 @@ struct AaaRenderGraph(Movable):
         self.resources = List[RgResourceDesc]()
         self.passes = List[RgPassNode]()
         self.barriers = List[RgBarrierRecord]()
+        self.command_batches = List[RgCommandBatch]()
         self.pass_timings = List[AaaGpuPassTiming]()
         self.total_gpu_ms = 0.0
         self.unaliased_transient_bytes = 0
@@ -397,6 +566,7 @@ struct AaaRenderGraph(Movable):
         """Computes live intervals, aliases transient memory in `O(1)` via `OffsetAllocator`,
         and synthesizes minimal `VK_KHR_synchronization2` hazard barriers + async queue syncs!"""
         self.barriers.clear()
+        self.command_batches.clear()
         self.unaliased_transient_bytes = 0
         self.aliased_peak_bytes = 0
         self.aliased_buf_peak_bytes = 0
@@ -744,6 +914,30 @@ struct AaaRenderGraph(Movable):
                         read_stages_q1[rid] |= dst_st
                     else:
                         read_stages_q2[rid] |= dst_st
+
+        # 3. Synthesize structured `RgCommandBatch` splits around `RG_QUEUE_MAX_COMPUTE` timeline handoffs
+        if len(self.passes) > 0:
+            var cur_is_max = self.passes[0].queue_kind == RG_QUEUE_MAX_COMPUTE
+            var cur_batch_q = RG_QUEUE_MAX_COMPUTE if cur_is_max else RG_QUEUE_GRAPHICS
+            var batch_start = 0
+            var next_tl_step = 0
+            var pending_wait = 0
+            for p_idx in range(1, len(self.passes)):
+                var p_is_max = self.passes[p_idx].queue_kind == RG_QUEUE_MAX_COMPUTE
+                if p_is_max != cur_is_max:
+                    next_tl_step += 1
+                    var b_idx = len(self.command_batches)
+                    self.command_batches.append(
+                        RgCommandBatch(b_idx, cur_batch_q, batch_start, p_idx - 1, pending_wait, next_tl_step)
+                    )
+                    pending_wait = next_tl_step
+                    cur_is_max = p_is_max
+                    cur_batch_q = RG_QUEUE_MAX_COMPUTE if cur_is_max else RG_QUEUE_GRAPHICS
+                    batch_start = p_idx
+            var last_idx = len(self.command_batches)
+            self.command_batches.append(
+                RgCommandBatch(last_idx, cur_batch_q, batch_start, len(self.passes) - 1, pending_wait, 0)
+            )
 
         return True
 

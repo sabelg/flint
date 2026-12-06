@@ -12,6 +12,7 @@ from flint.render.aaa_visbuffer import (
     BIND_AAA_VSM_TEX, emit_camera_ray, emit_mat4_mul_dir, emit_mat4_mul_point, emit_vec3_dot, emit_vec3_normalize,
 )
 from flint.render.aaa_raytracing import emit_rt_textured_hit_shade
+from flint.render.aaa_sky_atmosphere import emit_oct_decode_normal_spv
 from flint.render.aaa_post_tsr import AAA_POST_BLOOM_BASE
 from flint.render.shader_dsl import (
     BufferRef,
@@ -453,9 +454,22 @@ def _map_output_to_vis_coord(coord: GpuU32, out_dim: GpuU32, vis_dim: GpuU32) ->
 
 
 @always_inline
-def _reconstruct_normal_from_xy(nx: GpuF32, ny: GpuF32) -> GpuVec3:
-    var nz = sqrt_f(max_f(Float32(1.0) - nx * nx - ny * ny, Float32(1e-5)))
-    return GpuVec3(nx, ny, nz).normalized()
+def _reconstruct_normal_from_xy(ox_in: GpuF32, oy_in: GpuF32) -> GpuVec3:
+    """Decode disk-inscribed signed octahedral normal `(ox, oy)` -> unit 3D normal (preserves `-Z`!)."""
+    var m = Pointer[AaaSpirvModule, MutAnyOrigin](unsafe_from_address=ox_in.mod_addr)
+    var f1 = GpuF32(ox_in.mod_addr, m[].float(1.0))
+    var fm1 = GpuF32(ox_in.mod_addr, m[].float(-1.0))
+    var upk = GpuF32(ox_in.mod_addr, m[].float(Float32(1.0 / 0.70703125)))
+    var ox = clamp_f(ox_in * upk, fm1, f1)
+    var oy = clamp_f(oy_in * upk, fm1, f1)
+    var ax = abs_f(ox)
+    var ay = abs_f(oy)
+    var nz = f1 - ax - ay
+    var sx = select_f(ox.ge(Float32(0.0)), f1, fm1)
+    var sy = select_f(oy.ge(Float32(0.0)), f1, fm1)
+    var rx = select_f(nz.lt(Float32(0.0)), (f1 - ay) * sx, ox)
+    var ry = select_f(nz.lt(Float32(0.0)), (f1 - ax) * sy, oy)
+    return GpuVec3(rx, ry, nz).normalized()
 
 
 @fieldwise_init
@@ -952,6 +966,10 @@ def stylized_object_anchored_hatch_shader() -> List[UInt32]:
     var ink_r = s.push_float(9)
     var ink_g = s.push_float(10)
     var ink_b = s.push_float(11)
+    var rim_r = s.push_float(12)
+    var rim_g = s.push_float(13)
+    var rim_b = s.push_float(14)
+    var rim_str = s.nclamp(s.push_float(15), s.float(0.0), s.float(1.0))
 
     var pix = s.iadd(s.imul(py, w_u), px)
     var src_off = s.iadd(s.imul(pix, s.uint(8)), s.uint(UInt32(AAA_POST_BLOOM_BASE)))
@@ -964,9 +982,12 @@ def stylized_object_anchored_hatch_shader() -> List[UInt32]:
     var out_b = s.fvar(cb)
 
     s.begin_if(s.flt(cz, s.float(1e5)))
-    var nx = s.load_float(b_post, s.iadd(src_off, s.uint(6)))
-    var ny = s.load_float(b_post, s.iadd(src_off, s.uint(7)))
-    var nz = s.fsqrt(s.nmax(s.float(1e-5), s.fsub(s.float(1.0), s.fma(nx, nx, s.fmul(ny, ny)))))
+    var oct_x = s.load_float(b_post, s.iadd(src_off, s.uint(6)))
+    var oct_y = s.load_float(b_post, s.iadd(src_off, s.uint(7)))
+    var n_dec = emit_oct_decode_normal_spv(s, oct_x, oct_y)
+    var nx = n_dec[0]
+    var ny = n_dec[1]
+    var nz = n_dec[2]
 
     var fw = s.float_from_uint(w_u)
     var fh = s.float_from_uint(h_u)
@@ -1020,6 +1041,16 @@ def stylized_object_anchored_hatch_shader() -> List[UInt32]:
     s.store(out_r, s.fma(s.fsub(ink_r, s.load_f(out_r)), cov, s.load_f(out_r)))
     s.store(out_g, s.fma(s.fsub(ink_g, s.load_f(out_g)), cov, s.load_f(out_g)))
     s.store(out_b, s.fma(s.fsub(ink_b, s.load_f(out_b)), cov, s.load_f(out_b)))
+    s.end_if()
+
+    # 3. Optional stylized Fresnel rim tint (from `.flook` `rim_tint`)
+    s.begin_if(s.fgt(rim_str, s.float(0.001)))
+    var ndv = s.nclamp(emit_vec3_dot(s, nx, ny, nz, s.fneg(ray.direction[0]), s.fneg(ray.direction[1]), s.fneg(ray.direction[2])), s.float(0.0), s.float(1.0))
+    var om_r = s.fsub(s.float(1.0), ndv)
+    var rim_w = s.fmul(s.fmul(s.fmul(om_r, om_r), om_r), rim_str)
+    s.store(out_r, s.fma(rim_r, rim_w, s.load_f(out_r)))
+    s.store(out_g, s.fma(rim_g, rim_w, s.load_f(out_g)))
+    s.store(out_b, s.fma(rim_b, rim_w, s.load_f(out_b)))
     s.end_if()
     s.end_if()
 
