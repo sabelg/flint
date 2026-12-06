@@ -26,6 +26,7 @@ from flint.assets.asset_ref import AssetRef
 from flint.assets.flmat import FlmatAsset, load_flmat_file, save_flmat_file
 from flint.assets.flpk_v3 import ASSET_KIND_MESH, ASSET_KIND_RAW, ASSET_KIND_TEXTURE
 from flint.audio.plugin import AudioEmitterComponent
+from flint.audio.server import AudioServer
 from flint.camera.rig import CAM_MODE_FREE_FLY, CAM_MODE_ORBIT_FOLLOW
 from flint.core.detmath import PI
 from flint.core.math import Quat, Vec3
@@ -42,7 +43,7 @@ from flint.input.input_map import (
     _keycode_display_name,
 )
 from flint.platform.input import InputState
-from flint.platform.os import file_stamp, is_directory, read_bytes
+from flint.platform.os import file_stamp, is_directory, make_dirs, read_bytes, write_bytes
 from flint.render.font import SdfFont
 from flint.render.plugin import (
     CameraComponent,
@@ -74,6 +75,7 @@ from flint.studio.agent_panel import (
     PANEL_ACT_FOCUS_ENTITY,
     PANEL_ACT_REJECT,
     PANEL_ACT_RUN_PROMPT,
+    PANEL_ACT_TOGGLE_AB_WIPE,
 )
 from flint.studio.agent_theatre_3d import (
     HIT_KIND_APPROVE,
@@ -219,13 +221,44 @@ from flint.studio.studio_scene_io import (
     scene_display_name,
 )
 from flint.core.profiler import DisplayEvent
+from flint.ml.flintgym import NeuralPolicyComponent
 from flint.ml.neural_motion_bridge import MotionBricksBridgeResource
 from flint.render.aaa_render_graph import AaaGpuPassTiming, RgAliasingMetrics
 from flint.render.render_world import ScalableRenderer
 from flint.studio.agent_critic import AgentCritic
 from flint.studio.agent_director import DirectorGraph
 from flint.studio.agent_memory import AgentMemoryStore
+from flint.studio.audio_deck_panel import (
+    AUDIO_ACT_AUDITION_FOLEY,
+    AUDIO_ACT_EVAL_CYCLES,
+    AUDIO_ACT_INSPECT_SPECTRUM,
+    AUDIO_ACT_MIXER_CHANGED,
+    AudioDeckPanelState,
+    draw_audio_deck_panel,
+)
 from flint.studio.brush_tool import BrushToolState, draw_brush_viewport_overlay
+from flint.studio.flintgym_panel import (
+    GYM_ACT_BIND_ENTITY,
+    GYM_ACT_EXPORT_POLICY,
+    GYM_ACT_STEP_ONCE,
+    FlintGymPanelState,
+    draw_flintgym_panel,
+)
+from flint.studio.flook_drawer import (
+    FLOOK_ACT_APPLY_PROFILE,
+    FLOOK_ACT_LOAD_FILE,
+    FLOOK_ACT_SAVE_FILE,
+    FlookDrawerState,
+    draw_flook_drawer,
+    draw_flook_viewport_wipe_overlay,
+)
+from flint.studio.graph_inspector_panel import (
+    GRAPH_ACT_EJECT_MOJO,
+    GRAPH_ACT_PARAM_TWEAKED,
+    GRAPH_MODE_BEHAVIOR_TREE,
+    GraphInspectorState,
+    draw_graph_inspector_panel,
+)
 from flint.studio.profiler_panel import (
     PROF_ACT_CAPTURE_BASELINE,
     PROF_ACT_SEND_TO_AGENT,
@@ -236,7 +269,11 @@ from flint.studio.timeline_panel import TimelinePanelState, draw_timeline_panel
 from flint.studio.studio_workspace import (
     PANEL_AGENTS,
     PANEL_ASSET_BROWSER,
+    PANEL_AUDIO_DECK,
     PANEL_CODE_DRAWER,
+    PANEL_FLINTGYM,
+    PANEL_FLOOK_DRAWER,
+    PANEL_GRAPH_INSPECTOR,
     PANEL_HIERARCHY,
     PANEL_INPUT_MAP,
     PANEL_INSPECTOR,
@@ -993,6 +1030,7 @@ def emit_studio_ui_draw_list(
     centroid multi-select gizmos, and single/bulk `FieldVisitor` Inspector."""
     studio._normalize_selection_from_primary()
     studio._prune_selection()
+    WorkspacePresetManager.ensure_studio_deck_tabs(studio.dock)
 
     var ui_sc = studio.effective_ui_scale()
     var sw = Float32(max(320, screen_w)) / ui_sc
@@ -1310,6 +1348,32 @@ def emit_studio_ui_draw_list(
         studio.app.insert_resource(ts^)
     if not studio.app.resources.has[BrushToolState]():
         studio.app.insert_resource(BrushToolState())
+    if not studio.app.resources.has[AudioDeckPanelState]():
+        studio.app.insert_resource(AudioDeckPanelState())
+    if not studio.app.resources.has[GraphInspectorState]():
+        studio.app.insert_resource(GraphInspectorState())
+    if not studio.app.resources.has[FlookDrawerState]():
+        var fds = FlookDrawerState()
+        fds.profile = studio.flook_profile.copy()
+        studio.app.insert_resource(fds^)
+    if not studio.app.resources.has[FlintGymPanelState]():
+        studio.app.insert_resource(FlintGymPanelState())
+
+    # Live `.flook` Before/After Split-Wipe Curtain directly over the 3D Viewport
+    var flook_ov_opt = studio.app.resources.get_ptr_mut[FlookDrawerState]()
+    if flook_ov_opt and vp.w > Float32(60.0) and vp.h > Float32(60.0):
+        _ = draw_flook_viewport_wipe_overlay(
+            studio.ui_ctx.draw_list,
+            font_slot,
+            studio.ui_ctx.font,
+            studio.studio_theme,
+            vp,
+            flook_ov_opt.value()[unsafe_offset=0],
+            studio.ui_ctx.mouse_x,
+            studio.ui_ctx.mouse_y,
+            studio.ui_ctx.mouse_pressed_l and (not overlay_blocked),
+            studio.ui_ctx.mouse_down_l and (not overlay_blocked),
+        )
 
     # Feed REAL live Vulkan GPU pass timings, RenderGraph aliasing & CPU timing into ProfilerPanelState
     var live_passes = List[AaaGpuPassTiming]()
@@ -3012,7 +3076,19 @@ def emit_studio_ui_draw_list(
         else:
             studio.agent_bus.clear_hovered_entity()
         for ai in range(len(ag_acts)):
-            studio.apply_agent_panel_action(ag_acts[ai])
+            if ag_acts[ai].kind == PANEL_ACT_TOGGLE_AB_WIPE:
+                var fk_t = studio.app.resources.get_ptr_mut[FlookDrawerState]()
+                if fk_t:
+                    ref fk_s = fk_t.value()[unsafe_offset=0]
+                    fk_s.wipe_enabled = not fk_s.wipe_enabled
+                    studio.push_toast(
+                        "Lookdev A/B Wipe Curtain enabled" if fk_s.wipe_enabled else "Lookdev A/B Wipe Curtain disabled",
+                        0,
+                        1.8,
+                    )
+                _ = WorkspacePresetManager.ensure_panel_visible(studio.dock, PANEL_FLOOK_DRAWER)
+            else:
+                studio.apply_agent_panel_action(ag_acts[ai])
         studio.ui_ctx.end_dock_panel()
 
     if studio.ui_ctx.begin_dock_panel(studio.dock, PANEL_MOCAP):
@@ -3232,6 +3308,170 @@ def emit_studio_ui_draw_list(
                         break
             if synth_ok:
                 studio.push_toast("Synthesized MotionBricks neural transition clip", 0, 2.2)
+        studio.ui_ctx.end_dock_panel()
+
+    if studio.ui_ctx.begin_dock_panel(studio.dock, PANEL_AUDIO_DECK):
+        var ad_info = studio.dock.find_panel(PANEL_AUDIO_DECK)
+        var ad_ptr = studio.app.resources.get_ptr_mut[AudioDeckPanelState]()
+        var ad_toast = String("")
+        var ad_foley_mat = -1
+        if ad_ptr:
+            ref ad_state = ad_ptr.value()[unsafe_offset=0]
+            var ad_act = draw_audio_deck_panel(
+                studio.ui_ctx,
+                ad_state,
+                ad_info[3],
+                studio.studio_theme,
+            )
+            if ad_act.kind == AUDIO_ACT_EVAL_CYCLES:
+                var ev_res = ad_state.eval_and_analyze_cycles(ad_act.cycles_code)
+                if ev_res[0]:
+                    ad_toast = "Cycles hot-swapped (" + String(ad_state.track_count) + " track)"
+                else:
+                    ad_toast = "Cycles syntax error: " + ev_res[1]
+            elif ad_act.kind == AUDIO_ACT_INSPECT_SPECTRUM:
+                _ = ad_state.inspect_mix_spectrum_lufs()
+                ad_toast = "Analyzed Audio Deck spectrum & BS.1770 LUFS"
+            elif ad_act.kind == AUDIO_ACT_AUDITION_FOLEY:
+                ad_foley_mat = ad_act.foley_material_id
+                ad_toast = "Auditioned Modal Foley: " + ad_state.last_foley_material
+            elif ad_act.kind == AUDIO_ACT_MIXER_CHANGED:
+                ad_state.dirty_audio_sync = True
+            var srv_opt = studio.app.resources.get_ptr_mut[AudioServer]()
+            if srv_opt:
+                ad_state.sync_to_audio_server(srv_opt.value()[unsafe_offset=0])
+                if ad_foley_mat >= 0:
+                    _ = srv_opt.value()[unsafe_offset=0].trigger_foley_impact(ad_foley_mat, Float32(1.0), Float32(3.5))
+        if ad_toast.byte_length() > 0:
+            studio.push_toast(ad_toast, 0, 2.0)
+        studio.ui_ctx.end_dock_panel()
+
+    if studio.ui_ctx.begin_dock_panel(studio.dock, PANEL_FLOOK_DRAWER):
+        var fk_info = studio.dock.find_panel(PANEL_FLOOK_DRAWER)
+        var fk_ptr = studio.app.resources.get_ptr_mut[FlookDrawerState]()
+        var fk_apply = False
+        var fk_toast = String("")
+        if fk_ptr:
+            ref fk_state = fk_ptr.value()[unsafe_offset=0]
+            var fk_act = draw_flook_drawer(
+                studio.ui_ctx,
+                fk_state,
+                fk_info[3],
+                studio.studio_theme,
+            )
+            if fk_act.kind == FLOOK_ACT_APPLY_PROFILE:
+                fk_apply = True
+                fk_toast = "Applied .flook preset: " + fk_state.profile.name
+            elif fk_act.kind == FLOOK_ACT_SAVE_FILE:
+                var save_p = fk_act.file_path
+                if studio.project_root.byte_length() > 0 and not save_p.startswith("/"):
+                    save_p = studio.project_root + "/" + save_p
+                _ = make_dirs(studio.project_root + "/build")
+                _ = fk_state.save_to_file(save_p)
+                fk_toast = fk_state.last_io_message
+            elif fk_act.kind == FLOOK_ACT_LOAD_FILE:
+                var load_p = fk_act.file_path
+                if studio.project_root.byte_length() > 0 and not load_p.startswith("/"):
+                    load_p = studio.project_root + "/" + load_p
+                if fk_state.load_from_file(load_p):
+                    fk_apply = True
+                fk_toast = fk_state.last_io_message
+            if fk_apply:
+                studio.flook_profile = fk_state.profile.copy()
+                studio.stylized_lookdev = fk_state.profile.config.copy()
+                var rpost_opt = studio.app.resources.get_ptr_mut[ScalableRenderer]()
+                if rpost_opt:
+                    rpost_opt.value()[unsafe_offset=0].set_stylized_lookdev(studio.stylized_lookdev)
+        if fk_toast.byte_length() > 0:
+            studio.push_toast(fk_toast, 0, 2.0)
+        studio.ui_ctx.end_dock_panel()
+
+    if studio.ui_ctx.begin_dock_panel(studio.dock, PANEL_GRAPH_INSPECTOR):
+        var gi_info = studio.dock.find_panel(PANEL_GRAPH_INSPECTOR)
+        var gi_ptr = studio.app.resources.get_ptr_mut[GraphInspectorState]()
+        var eject_path = String("")
+        var eject_src = String("")
+        var tweaked_param_name = String("")
+        var tweaked_param_val = Float32(0.0)
+        if gi_ptr:
+            ref gi_state = gi_ptr.value()[unsafe_offset=0]
+            # Auto-sync live BehaviorTreeComponent when inspecting BehaviorTree mode
+            if gi_state.mode == GRAPH_MODE_BEHAVIOR_TREE and studio.selected_entity_id >= 0 and studio.is_alive_id(studio.selected_entity_id):
+                var sel_ent = studio.resolve_entity(studio.selected_entity_id)
+                if sel_ent.valid():
+                    var bt_opt = studio.app.world.get_ptr[BehaviorTreeComponent](sel_ent)
+                    if bt_opt:
+                        ref btc = bt_opt.value()[unsafe_offset=0]
+                        gi_state.load_behavior_tree(
+                            btc.tree, btc.state, btc.blackboard, studio.entities[studio.selected_entity_id].name
+                        )
+            var gi_act = draw_graph_inspector_panel(
+                studio.ui_ctx,
+                gi_state,
+                gi_info[3],
+                studio.studio_theme,
+            )
+            if gi_act.kind == GRAPH_ACT_EJECT_MOJO:
+                eject_path = gi_act.ejected_path
+                eject_src = gi_act.ejected_source
+            elif gi_act.kind == GRAPH_ACT_PARAM_TWEAKED and gi_act.param_index >= 0 and gi_act.param_index < len(gi_state.params):
+                tweaked_param_name = "graph." + gi_state.params[gi_act.param_index].name
+                tweaked_param_val = gi_act.param_value
+        if tweaked_param_name.byte_length() > 0:
+            _ = studio.pie_tweaks.number(tweaked_param_name, tweaked_param_val, Float32(-1000.0), Float32(1000.0))
+        if eject_path.byte_length() > 0 and eject_src.byte_length() > 0:
+            var abs_ej = eject_path
+            if studio.project_root.byte_length() > 0 and not abs_ej.startswith("/"):
+                _ = make_dirs(studio.project_root + "/build")
+                abs_ej = studio.project_root + "/" + abs_ej
+            var ej_bytes = List[UInt8](capacity=eject_src.byte_length())
+            for b in eject_src.as_bytes():
+                ej_bytes.append(b)
+            _ = write_bytes(abs_ej, ej_bytes)
+            _ = studio.open_code_location(abs_ej, 1)
+            studio.push_toast("Ejected Mojo source -> " + eject_path, 0, 2.2)
+        studio.ui_ctx.end_dock_panel()
+
+    if studio.ui_ctx.begin_dock_panel(studio.dock, PANEL_FLINTGYM):
+        var fg_info = studio.dock.find_panel(PANEL_FLINTGYM)
+        var fg_ptr = studio.app.resources.get_ptr_mut[FlintGymPanelState]()
+        var fg_toast = String("")
+        var bind_policy_flag = False
+        var policy_snap = NeuralPolicyComponent()
+        if fg_ptr:
+            ref fg_state = fg_ptr.value()[unsafe_offset=0]
+            var fg_act = draw_flintgym_panel(
+                studio.ui_ctx,
+                fg_state,
+                fg_info[3],
+                studio.studio_theme,
+            )
+            if fg_act.kind == GYM_ACT_STEP_ONCE or (fg_state.running and studio.anim_mode != UI_ANIM_INSTANT):
+                _ = fg_state.step_training_iterations(1)
+            if fg_act.kind == GYM_ACT_EXPORT_POLICY:
+                var exp_p = fg_act.export_path
+                if studio.project_root.byte_length() > 0 and not exp_p.startswith("/"):
+                    _ = make_dirs(studio.project_root + "/build")
+                    exp_p = studio.project_root + "/" + exp_p
+                try:
+                    var nb = fg_state.export_policy_safetensors(exp_p)
+                    fg_toast = "Exported FlintGym policy (" + String(nb) + " B .safetensors)"
+                except e:
+                    fg_toast = "Policy export failed: " + String(e)
+            elif fg_act.kind == GYM_ACT_BIND_ENTITY:
+                if not fg_state.policy_ready:
+                    _ = fg_state.step_training_iterations(1)
+                policy_snap = fg_state.policy.copy()
+                bind_policy_flag = True
+        if bind_policy_flag and studio.selected_entity_id >= 0 and studio.is_alive_id(studio.selected_entity_id):
+            var sel_e = studio.resolve_entity(studio.selected_entity_id)
+            if sel_e.valid():
+                _ = studio.app.world.insert[NeuralPolicyComponent](sel_e, policy_snap^)
+                fg_toast = "Bound NeuralPolicyComponent -> " + studio.entities[studio.selected_entity_id].name
+        elif bind_policy_flag:
+            fg_toast = "Select an entity to bind FlintGym policy"
+        if fg_toast.byte_length() > 0:
+            studio.push_toast(fg_toast, 0, 2.2)
         studio.ui_ctx.end_dock_panel()
 
     if studio.ui_ctx.begin_dock_panel(studio.dock, "CameraRig"):

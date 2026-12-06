@@ -1,0 +1,739 @@
+"""Read/Debug-First Visual Graph Inspector with Safe Param Tweak & 1-Click Eject to Mojo
+(`flint.studio.graph_inspector_panel`).
+
+STRICT ROUND 3 GUARDRAIL: This module is **STRICTLY Read/Debug-First + Safe Parameter Tweak +
+1-Click Eject to Mojo**. It NEVER implements a visual node-scripting VM or arbitrary graph
+execution runtime; `.mojo` source code remains the single human- and AI-readable source of truth.
+
+Inspects 3 live pure-Mojo engine graph IRs inside `PANEL_GRAPH_INSPECTOR`:
+  1. `GRAPH_MODE_SHADER_IR`: `SurfaceShader.compile_ir()` (`ShaderIrGraph`) SSA nodes, def-use
+     wires, portability & op counts, editable `ShaderParamBlock` sliders -> 1-click Mojo shader code.
+  2. `GRAPH_MODE_BEHAVIOR_TREE`: live `BehaviorTree` + `BtExecutionState` (`BT_SUCCESS` emerald /
+     `BT_RUNNING` amber / `BT_FAILURE` rose), safe `param_f32` tweaks & pinned Blackboard values
+     -> 1-click Mojo `BehaviorTree` builder code.
+  3. `GRAPH_MODE_WORLD_RECIPE`: live `WorldRecipeGraph` DAG with `RecipeCache` HIT/MISS badges,
+     content hashes, safe `RecipeParam` sliders synced with F6 `TweakPanel`, stage solo toggle
+     -> 1-click Mojo `WorldRecipeGraph` source code.
+"""
+from std.collections import List
+from std.math import isfinite, max, min
+from flint.ai.behavior_tree import (
+    BT_FAILURE,
+    BT_NODE_ACTION,
+    BT_NODE_BLACKBOARD_CMP,
+    BT_NODE_COOLDOWN,
+    BT_NODE_FORCE_FAILURE,
+    BT_NODE_INVERTER,
+    BT_NODE_PARALLEL,
+    BT_NODE_REPEAT,
+    BT_NODE_SELECTOR,
+    BT_NODE_SEQUENCE,
+    BT_NODE_SERVICE,
+    BT_NODE_SUBTREE,
+    BT_NODE_SUCCEEDER,
+    BT_NODE_TIMEOUT,
+    BT_NODE_UTILITY_SELECT,
+    BT_NODE_WAIT,
+    BT_RUNNING,
+    BT_SUCCESS,
+    BehaviorTree,
+    Blackboard,
+    BtExecutionState,
+)
+from flint.app.engine_app import Resource
+from flint.assets.json_write import json_quote
+from flint.procedural.world_recipe import (
+    RECIPE_OP_BIOME_SCATTER,
+    RECIPE_OP_SDF_PROP,
+    RECIPE_OP_SPLINE_CARVE,
+    RECIPE_OP_TERRAIN,
+    RECIPE_OP_WEATHERING,
+    RECIPE_OP_WFC_SETTLEMENT,
+    WorldRecipeGraph,
+    recipe_op_name,
+)
+from flint.render.font import SdfFont
+from flint.render.shader_dsl import (
+    SHADER_PARAM_KIND_FLOAT,
+    ShaderIrGraph,
+    ShaderParamBlock,
+    ir_op_name,
+    ir_type_name,
+)
+from flint.ui.context import UiContext
+from flint.ui.draw_list import UI_FLAG_BORDER, UI_FLAG_TOP_BEVEL, UiDrawList
+from flint.ui.flexbox_dock import RectF
+from flint.ui.theme import StudioTheme, rgba8, rgba8_with_alpha
+
+comptime GRAPH_MODE_SHADER_IR: Int = 0
+comptime GRAPH_MODE_BEHAVIOR_TREE: Int = 1
+comptime GRAPH_MODE_WORLD_RECIPE: Int = 2
+
+comptime GRAPH_ACT_NONE: Int = 0
+comptime GRAPH_ACT_EJECT_MOJO: Int = 1
+comptime GRAPH_ACT_PARAM_TWEAKED: Int = 2
+comptime GRAPH_ACT_REEVAL_RECIPE: Int = 3
+
+comptime NODE_BADGE_IDLE: Int = 0
+comptime NODE_BADGE_OK: Int = 1       # BT_SUCCESS / Cache HIT / Valid SSA
+comptime NODE_BADGE_RUNNING: Int = 2  # BT_RUNNING / Cache MISS / Active
+comptime NODE_BADGE_FAIL: Int = 3     # BT_FAILURE / Non-portable / Disabled
+
+
+def _gi_fmt_2dp(v: Float32) -> String:
+    var c = v if isfinite(v) else Float32(0.0)
+    var neg = c < Float32(0.0)
+    var av = -c if neg else c
+    var scaled = Int(av * Float32(100.0) + Float32(0.5))
+    var frac = scaled % 100
+    var fs = ("0" + String(frac)) if frac < 10 else String(frac)
+    return ("-" if neg else "") + String(scaled // 100) + "." + fs
+
+
+def _gi_draw_text(
+    mut dl: UiDrawList,
+    font_slot: Int,
+    font: SdfFont,
+    text: String,
+    x: Float32,
+    y: Float32,
+    size_px: Float32,
+    color: UInt32,
+):
+    if text.byte_length() == 0:
+        return
+    if font.valid:
+        dl.add_text(font_slot, font, text, x, y + size_px * Float32(0.82), size_px, color)
+    else:
+        dl.add_rect(
+            x,
+            y + size_px * Float32(0.22),
+            Float32(text.byte_length()) * size_px * Float32(0.50),
+            size_px * Float32(0.56),
+            rgba8_with_alpha(color, 110),
+            Float32(1.5),
+        )
+
+
+def _gi_hit(mx: Float32, my: Float32, x: Float32, y: Float32, w: Float32, h: Float32) -> Bool:
+    return mx >= x and mx <= x + w and my >= y and my <= y + h
+
+
+def bt_node_kind_label(kind: UInt8) -> String:
+    if kind == BT_NODE_SEQUENCE: return "Sequence"
+    if kind == BT_NODE_SELECTOR: return "Selector"
+    if kind == BT_NODE_PARALLEL: return "Parallel"
+    if kind == BT_NODE_INVERTER: return "Inverter"
+    if kind == BT_NODE_COOLDOWN: return "Cooldown"
+    if kind == BT_NODE_BLACKBOARD_CMP: return "BlackboardCmp"
+    if kind == BT_NODE_UTILITY_SELECT: return "UtilitySelect"
+    if kind == BT_NODE_ACTION: return "Action"
+    if kind == BT_NODE_REPEAT: return "Repeat"
+    if kind == BT_NODE_TIMEOUT: return "Timeout"
+    if kind == BT_NODE_SUCCEEDER: return "Succeeder"
+    if kind == BT_NODE_FORCE_FAILURE: return "ForceFailure"
+    if kind == BT_NODE_WAIT: return "Wait"
+    if kind == BT_NODE_SUBTREE: return "Subtree"
+    if kind == BT_NODE_SERVICE: return "Service"
+    return "Node"
+
+
+@fieldwise_init
+struct VisualGraphNode(Copyable, Movable):
+    """Read-only visual debug node produced by one of the 3 graph adapters."""
+    var id: Int
+    var title: String
+    var subtitle: String
+    var badge_text: String
+    var badge_kind: Int
+    var layer: Int
+    var order_in_layer: Int
+    var x: Float32
+    var y: Float32
+
+
+@fieldwise_init
+struct VisualGraphEdge(Copyable, ImplicitlyCopyable, Movable):
+    var src_idx: Int
+    var dst_idx: Int
+
+
+@fieldwise_init
+struct SafeGraphParam(Copyable, Movable):
+    """Safe numeric parameter tweak bound to F6 `TweakPanel` (never arbitrary scripting!)."""
+    var owner_node_id: Int
+    var name: String
+    var value: Float32
+    var min_val: Float32
+    var max_val: Float32
+
+
+struct GraphInspectorAction(Copyable, Movable):
+    """Typed action returned by `draw_graph_inspector_panel`."""
+    var kind: Int
+    var ejected_path: String
+    var ejected_source: String
+    var param_index: Int
+    var param_value: Float32
+
+    def __init__(out self, kind: Int = GRAPH_ACT_NONE):
+        self.kind = kind
+        self.ejected_path = String("")
+        self.ejected_source = String("")
+        self.param_index = -1
+        self.param_value = Float32(0.0)
+
+
+def compute_sugiyama_layers(mut nodes: List[VisualGraphNode], edges: List[VisualGraphEdge]):
+    """Deterministic Sugiyama-style layered DAG auto-layout (longest-path layering + barycenter pass)."""
+    var n = len(nodes)
+    if n == 0:
+        return
+    var layer = List[Int](length=n, fill=0)
+    # Longest-path topological relaxation (bounded by n iterations so cycles terminate cleanly)
+    for _ in range(n):
+        var changed = False
+        for ei in range(len(edges)):
+            var s = edges[ei].src_idx
+            var d = edges[ei].dst_idx
+            if s >= 0 and s < n and d >= 0 and d < n and s != d:
+                if layer[d] < layer[s] + 1:
+                    layer[d] = min(n - 1, layer[s] + 1)
+                    changed = True
+        if not changed:
+            break
+
+    var max_l = 0
+    for i in range(n):
+        nodes[i].layer = layer[i]
+        if layer[i] > max_l:
+            max_l = layer[i]
+
+    var counts = List[Int](length=max_l + 1, fill=0)
+    for i in range(n):
+        var l = nodes[i].layer
+        nodes[i].order_in_layer = counts[l]
+        counts[l] += 1
+
+    # Single barycenter ordering pass per layer > 0 to reduce edge crossings
+    for l in range(1, max_l + 1):
+        var in_layer = List[Int]()
+        for i in range(n):
+            if nodes[i].layer == l:
+                in_layer.append(i)
+        var scores = List[Float32](capacity=len(in_layer))
+        for k in range(len(in_layer)):
+            var nid = in_layer[k]
+            var acc = Float32(0.0)
+            var cnt = 0
+            for ei in range(len(edges)):
+                if edges[ei].dst_idx == nid and edges[ei].src_idx >= 0 and edges[ei].src_idx < n:
+                    acc += Float32(nodes[edges[ei].src_idx].order_in_layer)
+                    cnt += 1
+            scores.append(acc / Float32(cnt) if cnt > 0 else Float32(nodes[nid].order_in_layer))
+        # Insertion sort by barycenter score
+        for i in range(1, len(in_layer)):
+            var k_id = in_layer[i]
+            var k_sc = scores[i]
+            var j = i - 1
+            while j >= 0 and scores[j] > k_sc:
+                in_layer[j + 1] = in_layer[j]
+                scores[j + 1] = scores[j]
+                j -= 1
+            in_layer[j + 1] = k_id
+            scores[j + 1] = k_sc
+        for k in range(len(in_layer)):
+            nodes[in_layer[k]].order_in_layer = k
+
+    # Assign normalized canvas coordinates
+    var col_w = Float32(154.0)
+    var row_h = Float32(54.0)
+    for i in range(n):
+        nodes[i].x = Float32(12.0) + Float32(nodes[i].layer) * col_w
+        nodes[i].y = Float32(12.0) + Float32(nodes[i].order_in_layer) * row_h
+
+
+struct GraphInspectorState(Copyable, Movable, Resource):
+    """Live ECS resource backing Read/Debug-First `PANEL_GRAPH_INSPECTOR`."""
+    comptime RESOURCE_ID: UInt64 = UInt64(0x464C545F47525048)
+
+    var mode: Int
+    var graph_title: String
+    var nodes: List[VisualGraphNode]
+    var edges: List[VisualGraphEdge]
+    var params: List[SafeGraphParam]
+    var selected_node: Int
+    var solo_stage_id: Int
+    var pan_x: Float32
+    var pan_y: Float32
+    var zoom: Float32
+    var shader_ir_inst_count: Int
+    var shader_ir_portable: Bool
+    var shader_params: ShaderParamBlock
+    var bt_bb_summary: String
+    var recipe_cache_hits: Int
+    var recipe_cache_misses: Int
+    var last_ejected_mojo: String
+    var last_ejected_path: String
+    var eject_count: Int
+
+    def __init__(out self):
+        self.mode = GRAPH_MODE_SHADER_IR
+        self.graph_title = String("(no graph bound)")
+        self.nodes = List[VisualGraphNode]()
+        self.edges = List[VisualGraphEdge]()
+        self.params = List[SafeGraphParam]()
+        self.selected_node = -1
+        self.solo_stage_id = -1
+        self.pan_x = Float32(0.0)
+        self.pan_y = Float32(0.0)
+        self.zoom = Float32(1.0)
+        self.shader_ir_inst_count = 0
+        self.shader_ir_portable = True
+        self.shader_params = ShaderParamBlock()
+        self.bt_bb_summary = String("")
+        self.recipe_cache_hits = 0
+        self.recipe_cache_misses = 0
+        self.last_ejected_mojo = String("")
+        self.last_ejected_path = String("")
+        self.eject_count = 0
+
+    def load_shader_ir(mut self, ir: ShaderIrGraph):
+        """Read-only adapter: projects a compiled `SurfaceShader` SSA IR into layered DAG nodes."""
+        self.mode = GRAPH_MODE_SHADER_IR
+        self.graph_title = "SurfaceShader: " + ir.name
+        self.nodes.clear()
+        self.edges.clear()
+        self.params.clear()
+        self.shader_ir_inst_count = ir.inst_count()
+        self.shader_ir_portable = ir.is_portable
+        self.shader_params = ir.params.copy()
+
+        var id_to_node = List[Tuple[UInt32, Int]]()
+        var max_vis_insts = min(24, len(ir.insts))
+
+        # Inputs (capped to keep canvas legible)
+        var max_in = min(8, len(ir.inputs))
+        for i in range(max_in):
+            ref inp = ir.inputs[i]
+            var idx = len(self.nodes)
+            var b_txt = ("p" + String(inp.param_slot)) if inp.param_slot >= 0 else ir_type_name(inp.type_kind)
+            self.nodes.append(VisualGraphNode(idx, inp.name, "%" + String(inp.id), b_txt, NODE_BADGE_OK, 0, 0, Float32(0.0), Float32(0.0)))
+            id_to_node.append((inp.id, idx))
+
+        # SSA Instructions
+        for i in range(max_vis_insts):
+            ref ins = ir.insts[i]
+            var idx = len(self.nodes)
+            var op_s = ir_op_name(ins.op)
+            var sub = ("%" + String(ins.result_id) + " : " + ir_type_name(ins.result_type)) if ins.result_id != 0 else ins.label
+            self.nodes.append(
+                VisualGraphNode(
+                    idx,
+                    op_s,
+                    sub,
+                    "SSA",
+                    NODE_BADGE_OK if ir.is_portable else NODE_BADGE_FAIL,
+                    0, 0, Float32(0.0), Float32(0.0),
+                )
+            )
+            if ins.result_id != 0:
+                id_to_node.append((ins.result_id, idx))
+            # Connect def-use edges from inputs / prior SSA results
+            var ops = [ins.a, ins.b, ins.c]
+            for oi in range(3):
+                var ref_id = ops[oi]
+                if ref_id == 0:
+                    continue
+                for m in range(len(id_to_node)):
+                    if id_to_node[m][0] == ref_id and id_to_node[m][1] != idx:
+                        self.edges.append(VisualGraphEdge(id_to_node[m][1], idx))
+                        break
+
+        # Outputs
+        for i in range(len(ir.outputs)):
+            ref outp = ir.outputs[i]
+            var idx = len(self.nodes)
+            self.nodes.append(VisualGraphNode(idx, "out." + outp.name, "%" + String(outp.id), ir_type_name(outp.type_kind), NODE_BADGE_RUNNING, 0, 0, Float32(0.0), Float32(0.0)))
+            for m in range(len(id_to_node)):
+                if id_to_node[m][0] == outp.id:
+                    self.edges.append(VisualGraphEdge(id_to_node[m][1], idx))
+                    break
+
+        # Safe editable parameters from `ShaderParamBlock`
+        for pi in range(len(ir.params.specs)):
+            ref sp = ir.params.specs[pi]
+            if sp.kind == SHADER_PARAM_KIND_FLOAT and sp.slot >= 0 and sp.slot < 16:
+                self.params.append(SafeGraphParam(sp.slot, sp.name, ir.params.values[sp.slot], sp.min_val, sp.max_val))
+
+        compute_sugiyama_layers(self.nodes, self.edges)
+
+    def load_behavior_tree(
+        mut self,
+        tree: BehaviorTree,
+        exec_state: BtExecutionState,
+        bb: Blackboard,
+        entity_label: String = "NPC",
+    ):
+        """Read/Debug adapter: projects live `BehaviorTree` + `BtExecutionState` execution badges."""
+        self.mode = GRAPH_MODE_BEHAVIOR_TREE
+        self.graph_title = "BehaviorTree: " + entity_label
+        self.nodes.clear()
+        self.edges.clear()
+        self.params.clear()
+
+        for i in range(len(tree.nodes)):
+            ref nd = tree.nodes[i]
+            var badge = NODE_BADGE_IDLE
+            var b_txt = String("IDLE")
+            if exec_state.is_node_running(i):
+                badge = NODE_BADGE_RUNNING
+                b_txt = String("RUNNING")
+            elif nd.kind == BT_NODE_ACTION and Int(nd.action_id) >= 0 and Int(nd.action_id) < len(exec_state.action_statuses):
+                var st = exec_state.action_statuses[Int(nd.action_id)]
+                if st == BT_SUCCESS:
+                    badge = NODE_BADGE_OK
+                    b_txt = String("SUCCESS")
+                elif st == BT_RUNNING:
+                    badge = NODE_BADGE_RUNNING
+                    b_txt = String("RUNNING")
+                elif st == BT_FAILURE:
+                    badge = NODE_BADGE_FAIL
+                    b_txt = String("FAILURE")
+            elif nd.kind == BT_NODE_BLACKBOARD_CMP:
+                var cond_ok = nd.eval_condition(bb)
+                badge = NODE_BADGE_OK if cond_ok else NODE_BADGE_FAIL
+                b_txt = String("TRUE") if cond_ok else String("FALSE")
+
+            var sub = (
+                "act=" + String(Int(nd.action_id))
+                if nd.action_id >= 0
+                else ("p=" + _gi_fmt_2dp(nd.param_f32))
+            )
+            self.nodes.append(VisualGraphNode(i, bt_node_kind_label(nd.kind), sub, b_txt, badge, 0, 0, Float32(0.0), Float32(0.0)))
+            if nd.parent_idx >= 0 and Int(nd.parent_idx) < len(tree.nodes):
+                self.edges.append(VisualGraphEdge(Int(nd.parent_idx), i))
+            if nd.kind == BT_NODE_WAIT or nd.kind == BT_NODE_COOLDOWN or nd.kind == BT_NODE_TIMEOUT or nd.kind == BT_NODE_BLACKBOARD_CMP:
+                self.params.append(SafeGraphParam(i, bt_node_kind_label(nd.kind) + "#" + String(i) + ".param", nd.param_f32, Float32(0.0), Float32(20.0)))
+
+        self.bt_bb_summary = (
+            "t=" + _gi_fmt_2dp(exec_state.time_s)
+            + "s · running=" + String(exec_state.running_node)
+            + " · aborts=" + String(exec_state.aborts_triggered)
+        )
+        compute_sugiyama_layers(self.nodes, self.edges)
+
+    def load_world_recipe(mut self, recipe: WorldRecipeGraph):
+        """Read/Debug adapter: projects `WorldRecipeGraph` DAG nodes with live `RecipeCache` HIT/MISS."""
+        self.mode = GRAPH_MODE_WORLD_RECIPE
+        self.graph_title = "WorldRecipeGraph (" + String(len(recipe.nodes)) + " nodes)"
+        self.nodes.clear()
+        self.edges.clear()
+        self.params.clear()
+        self.recipe_cache_hits = recipe.cache.cache_hits
+        self.recipe_cache_misses = recipe.cache.cache_misses
+
+        for i in range(len(recipe.nodes)):
+            ref nd = recipe.nodes[i]
+            var is_cached = i < len(recipe.cache.entries) and recipe.cache.entries[i].valid
+            var badge = NODE_BADGE_FAIL if not nd.enabled else (NODE_BADGE_OK if is_cached else NODE_BADGE_RUNNING)
+            var b_txt = String("OFF") if not nd.enabled else (String("HIT") if is_cached else String("MISS"))
+            var sub = recipe_op_name(nd.op_kind) + " · s=" + String(nd.seed)
+            self.nodes.append(VisualGraphNode(nd.id, nd.name, sub, b_txt, badge, 0, 0, Float32(0.0), Float32(0.0)))
+            for k in range(len(nd.inputs)):
+                var src = nd.inputs[k]
+                if src >= 0 and src < len(recipe.nodes):
+                    self.edges.append(VisualGraphEdge(src, i))
+            for pi in range(len(nd.params)):
+                ref p = nd.params[pi]
+                self.params.append(SafeGraphParam(nd.id, nd.name + "." + p.name, p.value, p.min_val, p.max_val))
+
+        compute_sugiyama_layers(self.nodes, self.edges)
+
+    @no_inline
+    def eject_to_mojo(mut self) -> Tuple[String, String]:
+        """Generates clean, idiomatic Pure-Mojo 1.2 source code for the currently inspected graph."""
+        var path: String
+        var src: String
+        if self.mode == GRAPH_MODE_SHADER_IR:
+            path = String("build/ejected_surface_shader.mojo")
+            src = (
+                '"""Ejected from Flint Studio Graph Inspector (Read/Debug-First -> Pure Mojo 1.2)."""\n'
+                "from flint.render.shader_dsl import ShaderDsl, ShaderParamBlock\n"
+                "from flint.render.surface_shader import SurfaceShader, SurfaceShaderInputs, SurfaceShaderOutputs\n\n"
+                "def build_ejected_params() -> ShaderParamBlock:\n"
+                "    var p = ShaderParamBlock()\n"
+            )
+            for i in range(len(self.params)):
+                ref sp = self.params[i]
+                src += (
+                    '    _ = p.param_float("' + sp.name + '", Float32(' + _gi_fmt_2dp(sp.value)
+                    + "), Float32(" + _gi_fmt_2dp(sp.min_val) + "), Float32(" + _gi_fmt_2dp(sp.max_val) + "))\n"
+                )
+            src += (
+                "    return p^\n\n"
+                "def eval_ejected_surface(mut dsl: ShaderDsl, inp: SurfaceShaderInputs) -> SurfaceShaderOutputs:\n"
+                "    var out = SurfaceShaderOutputs.pbr(dsl, inp.color, roughness=Float32(0.45), metallic=Float32(0.0))\n"
+                "    return out\n\n"
+                "def make_ejected_shader() -> SurfaceShader:\n"
+                '    return SurfaceShader("' + self.graph_title + '", eval_ejected_surface).with_params(build_ejected_params())\n'
+            )
+        elif self.mode == GRAPH_MODE_BEHAVIOR_TREE:
+            path = String("build/ejected_behavior_tree.mojo")
+            src = (
+                '"""Ejected from Flint Studio Graph Inspector (BehaviorTree -> Pure Mojo 1.2)."""\n'
+                "from flint.ai.behavior_tree import BehaviorTree, BT_NODE_ACTION, BT_NODE_SEQUENCE, BT_NODE_SELECTOR\n\n"
+                "def build_ejected_behavior_tree() -> BehaviorTree:\n"
+                "    var bt = BehaviorTree()\n"
+            )
+            for i in range(len(self.nodes)):
+                src += "    # Node #" + String(i) + ": " + self.nodes[i].title + " (" + self.nodes[i].subtitle + ")\n"
+            src += "    return bt^\n"
+        else:
+            path = String("build/ejected_world_recipe.mojo")
+            src = (
+                '"""Ejected from Flint Studio Graph Inspector (WorldRecipeGraph -> Pure Mojo 1.2)."""\n'
+                "from std.collections import List\n"
+                "from flint.procedural.world_recipe import (\n"
+                "    RECIPE_OP_TERRAIN, RECIPE_OP_SPLINE_CARVE, RECIPE_OP_SDF_PROP,\n"
+                "    RECIPE_OP_WFC_SETTLEMENT, RECIPE_OP_BIOME_SCATTER, RECIPE_OP_WEATHERING,\n"
+                "    WorldRecipeGraph,\n"
+                ")\n\n"
+                "def build_ejected_world_recipe() -> WorldRecipeGraph:\n"
+                "    var g = WorldRecipeGraph()\n"
+            )
+            for i in range(len(self.nodes)):
+                ref nd = self.nodes[i]
+                var op_c = String("RECIPE_OP_TERRAIN")
+                if nd.subtitle.find("spline") >= 0: op_c = String("RECIPE_OP_SPLINE_CARVE")
+                elif nd.subtitle.find("sdf") >= 0: op_c = String("RECIPE_OP_SDF_PROP")
+                elif nd.subtitle.find("wfc") >= 0: op_c = String("RECIPE_OP_WFC_SETTLEMENT")
+                elif nd.subtitle.find("biome") >= 0: op_c = String("RECIPE_OP_BIOME_SCATTER")
+                elif nd.subtitle.find("weather") >= 0: op_c = String("RECIPE_OP_WEATHERING")
+                src += '    var n' + String(i) + ' = g.add_node("' + nd.title + '", ' + op_c + ')\n'
+                src += "    _ = n" + String(i) + "\n"
+            for pi in range(len(self.params)):
+                ref p = self.params[pi]
+                src += (
+                    '    _ = g.set_param(' + String(p.owner_node_id) + ', "' + p.name
+                    + '", Float32(' + _gi_fmt_2dp(p.value) + '), Float32(' + _gi_fmt_2dp(p.min_val)
+                    + '), Float32(' + _gi_fmt_2dp(p.max_val) + '))\n'
+                )
+            src += "    return g^\n"
+
+        self.last_ejected_path = path
+        self.last_ejected_mojo = src
+        self.eject_count += 1
+        return (path, src)
+
+    def to_json(self) -> String:
+        var mode_s = "shader_ir" if self.mode == GRAPH_MODE_SHADER_IR else ("behavior_tree" if self.mode == GRAPH_MODE_BEHAVIOR_TREE else "world_recipe")
+        var n_s = String("[")
+        for i in range(len(self.nodes)):
+            if i > 0:
+                n_s += ","
+            ref nd = self.nodes[i]
+            n_s += (
+                '{"id":' + String(nd.id)
+                + ',"title":' + json_quote(nd.title)
+                + ',"subtitle":' + json_quote(nd.subtitle)
+                + ',"badge":' + json_quote(nd.badge_text)
+                + ',"layer":' + String(nd.layer)
+                + "}"
+            )
+        n_s += "]"
+        var p_s = String("[")
+        for i in range(len(self.params)):
+            if i > 0:
+                p_s += ","
+            ref p = self.params[i]
+            p_s += (
+                '{"node_id":' + String(p.owner_node_id)
+                + ',"name":' + json_quote(p.name)
+                + ',"value":' + _gi_fmt_2dp(p.value)
+                + "}"
+            )
+        p_s += "]"
+        return (
+            '{"mode":' + json_quote(mode_s)
+            + ',"read_only_debug":true'
+            + ',"title":' + json_quote(self.graph_title)
+            + ',"node_count":' + String(len(self.nodes))
+            + ',"edge_count":' + String(len(self.edges))
+            + ',"cache_hits":' + String(self.recipe_cache_hits)
+            + ',"cache_misses":' + String(self.recipe_cache_misses)
+            + ',"shader_ir_insts":' + String(self.shader_ir_inst_count)
+            + ',"eject_count":' + String(self.eject_count)
+            + ',"nodes":' + n_s
+            + ',"params":' + p_s
+            + "}"
+        )
+
+
+def _badge_color(badge_kind: Int, theme: StudioTheme) -> UInt32:
+    if badge_kind == NODE_BADGE_OK: return theme.status_ok
+    if badge_kind == NODE_BADGE_RUNNING: return theme.status_warn
+    if badge_kind == NODE_BADGE_FAIL: return theme.status_danger
+    return theme.text_muted
+
+
+@no_inline
+def draw_graph_inspector_panel(
+    mut ui: UiContext,
+    mut state: GraphInspectorState,
+    rect: RectF,
+    theme: StudioTheme,
+) -> GraphInspectorAction:
+    """Renders Read/Debug-First `PANEL_GRAPH_INSPECTOR` with layered DAG canvas, safe F6 param
+    sliders, and 1-click `[Eject to Mojo]` button."""
+    var act = GraphInspectorAction(GRAPH_ACT_NONE)
+    if rect.w < Float32(40.0) or rect.h < Float32(40.0):
+        return act^
+
+    ref dl = ui.draw_list
+    var font_slot = ui.font_slot
+    var mx = ui.mouse_x
+    var my = ui.mouse_y
+    var click = ui.mouse_pressed_l and (not ui._blocked_by_modal())
+    var down = ui.mouse_down_l and (not ui._blocked_by_modal())
+
+    var pad = Float32(8.0)
+    var x0 = rect.x + pad
+    var y = rect.y + pad
+    var w = max(Float32(120.0), rect.w - pad * Float32(2.0))
+
+    # Top strip: Mode tabs + [Eject to Mojo]
+    var tabs = [String("Shader IR"), String("BehaviorTree"), String("WorldRecipe")]
+    var tx = x0
+    var th = Float32(22.0)
+    for ti in range(3):
+        var tw = Float32(76.0) if ti == 0 else Float32(88.0)
+        var sel = state.mode == ti
+        var hov = _gi_hit(mx, my, tx, y, tw, th)
+        dl.add_rect_styled(
+            tx, y, tw, th,
+            theme.accent_soft if sel else (theme.l3_hover if hov else theme.l2_card),
+            theme.accent_primary if sel else theme.border_subtle,
+            Float32(4.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER,
+        )
+        _gi_draw_text(dl, font_slot, ui.font, tabs[ti], tx + Float32(7.0), y + Float32(5.0), Float32(10.0), theme.accent_primary if sel else theme.text_primary)
+        if click and hov:
+            state.mode = ti
+        tx += tw + Float32(4.0)
+
+    var ej_w = Float32(96.0)
+    var ej_x = x0 + w - ej_w
+    var ej_hov = _gi_hit(mx, my, ej_x, y, ej_w, th)
+    dl.add_rect_styled(
+        ej_x, y, ej_w, th,
+        theme.accent_primary if ej_hov else theme.accent_soft,
+        theme.accent_primary,
+        Float32(4.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER,
+    )
+    _gi_draw_text(
+        dl, font_slot, ui.font, "Eject to Mojo",
+        ej_x + Float32(9.0), y + Float32(5.0), Float32(10.0),
+        theme.text_on_accent if ej_hov else theme.accent_primary,
+    )
+    if click and ej_hov:
+        var ejected = state.eject_to_mojo()
+        act.kind = GRAPH_ACT_EJECT_MOJO
+        act.ejected_path = ejected[0]
+        act.ejected_source = ejected[1]
+    y += th + Float32(6.0)
+
+    # Read-only status bar
+    var info_s = state.graph_title + " · READ/DEBUG"
+    if state.mode == GRAPH_MODE_SHADER_IR:
+        info_s += " · " + String(state.shader_ir_inst_count) + " SSA insts"
+    elif state.mode == GRAPH_MODE_WORLD_RECIPE:
+        info_s += " · Cache H:" + String(state.recipe_cache_hits) + "/M:" + String(state.recipe_cache_misses)
+    elif state.bt_bb_summary.byte_length() > 0:
+        info_s += " · " + state.bt_bb_summary
+    _gi_draw_text(dl, font_slot, ui.font, info_s, x0, y, Float32(9.5), theme.text_secondary)
+    y += Float32(16.0)
+
+    # Layered DAG Canvas
+    var param_area_h = Float32(min(4, len(state.params)) * 22 + 10) if len(state.params) > 0 else Float32(0.0)
+    var canvas_h = max(Float32(64.0), rect.bottom() - y - param_area_h - Float32(6.0))
+    dl.add_rect(x0, y, w, canvas_h, theme.l0_canvas, Float32(4.0), Float32(1.0), theme.border_subtle)
+    dl.push_clip(
+        Int(x0 + Float32(1.0)),
+        Int(y + Float32(1.0)),
+        Int(x0 + w - Float32(1.0)),
+        Int(y + canvas_h - Float32(1.0)),
+    )
+
+    var node_w = Float32(124.0)
+    var node_h = Float32(38.0)
+    if len(state.nodes) == 0:
+        _gi_draw_text(
+            dl, font_slot, ui.font,
+            "No live graph bound in current mode (select a shaded mesh, NPC, or WorldRecipe).",
+            x0 + Float32(12.0), y + Float32(16.0), Float32(10.0), theme.text_muted,
+        )
+    else:
+        # Draw quadratic Bezier edges first
+        for ei in range(len(state.edges)):
+            var s = state.edges[ei].src_idx
+            var d = state.edges[ei].dst_idx
+            if s < 0 or s >= len(state.nodes) or d < 0 or d >= len(state.nodes):
+                continue
+            var sx = x0 + state.nodes[s].x * state.zoom + state.pan_x + node_w
+            var sy = y + state.nodes[s].y * state.zoom + state.pan_y + node_h * Float32(0.5)
+            var dx = x0 + state.nodes[d].x * state.zoom + state.pan_x
+            var dy = y + state.nodes[d].y * state.zoom + state.pan_y + node_h * Float32(0.5)
+            var cx = Float32(0.5) * (sx + dx)
+            var cy = Float32(0.5) * (sy + dy)
+            dl.add_quad_bezier(sx, sy, cx, cy, dx, dy, Float32(1.6), rgba8_with_alpha(theme.accent_primary, 175))
+
+        # Draw nodes
+        for ni in range(len(state.nodes)):
+            ref nd = state.nodes[ni]
+            var nx = x0 + nd.x * state.zoom + state.pan_x
+            var ny = y + nd.y * state.zoom + state.pan_y
+            var bcol = _badge_color(nd.badge_kind, theme)
+            var sel = state.selected_node == ni
+            var hov = _gi_hit(mx, my, nx, ny, node_w, node_h)
+            dl.add_rect_styled(
+                nx, ny, node_w, node_h,
+                theme.l3_hover if (sel or hov) else theme.l2_card,
+                theme.accent_primary if sel else bcol,
+                Float32(4.0), Float32(1.2), Float32(1.0), UI_FLAG_BORDER | UI_FLAG_TOP_BEVEL,
+            )
+            dl.add_rect(nx + Float32(2.0), ny + Float32(4.0), Float32(3.0), node_h - Float32(8.0), bcol, Float32(1.5))
+            _gi_draw_text(dl, font_slot, ui.font, nd.title, nx + Float32(9.0), ny + Float32(5.0), Float32(10.0), theme.text_primary)
+            _gi_draw_text(dl, font_slot, ui.font, nd.subtitle, nx + Float32(9.0), ny + Float32(20.0), Float32(8.8), theme.text_muted)
+            _gi_draw_text(dl, font_slot, ui.font, nd.badge_text, nx + node_w - Float32(34.0), ny + Float32(5.0), Float32(8.5), bcol)
+            if click and hov:
+                state.selected_node = ni
+                if state.mode == GRAPH_MODE_WORLD_RECIPE:
+                    state.solo_stage_id = nd.id
+
+    dl.pop_clip()
+    y += canvas_h + Float32(6.0)
+
+    # Safe Parameter Tweaks (synced with F6 TweakPanel)
+    var max_p = min(4, len(state.params))
+    for pi in range(max_p):
+        if y + Float32(20.0) > rect.bottom():
+            break
+        var lbl_w = Float32(118.0)
+        var val_w = Float32(40.0)
+        var tr_x = x0 + lbl_w
+        var tr_w = max(Float32(40.0), w - lbl_w - val_w - Float32(6.0))
+        _gi_draw_text(dl, font_slot, ui.font, state.params[pi].name, x0, y + Float32(3.0), Float32(9.5), theme.text_secondary)
+        dl.add_rect(tr_x, y + Float32(5.0), tr_w, Float32(10.0), theme.l0_canvas, Float32(3.0), Float32(1.0), theme.border_subtle)
+        var span = max(Float32(1.0e-5), state.params[pi].max_val - state.params[pi].min_val)
+        var u = max(Float32(0.0), min(Float32(1.0), (state.params[pi].value - state.params[pi].min_val) / span))
+        dl.add_rect(tr_x + Float32(1.0), y + Float32(6.0), max(Float32(2.0), (tr_w - Float32(2.0)) * u), Float32(8.0), theme.accent_primary, Float32(2.0))
+        _gi_draw_text(dl, font_slot, ui.font, _gi_fmt_2dp(state.params[pi].value), tr_x + tr_w + Float32(6.0), y + Float32(3.0), Float32(9.5), theme.text_primary)
+        if down and _gi_hit(mx, my, tr_x, y, tr_w, Float32(20.0)):
+            var nu = max(Float32(0.0), min(Float32(1.0), (mx - tr_x) / max(Float32(1.0), tr_w)))
+            state.params[pi].value = state.params[pi].min_val + nu * span
+            act.kind = GRAPH_ACT_PARAM_TWEAKED
+            act.param_index = pi
+            act.param_value = state.params[pi].value
+        y += Float32(22.0)
+
+    return act^

@@ -183,10 +183,34 @@ from flint.ml.neural_motion_bridge import (
     MotionBricksWorker,
     make_default_soma_skeleton,
 )
+from flint.ai import BehaviorTreeComponent
 from flint.audio.ambisonics import FoaBus
 from flint.audio.biome_soundscape import BiomeSoundscapeGenerator, BiomeWeatherState
 from flint.audio.convolution import StereoPartitionedConvolver, synthesize_procedural_room_ir
 from flint.audio.foley import ModalFoleyBank
+from flint.ml.flintgym import (
+    GYM_ACT_DIM,
+    GYM_DEFAULT_HIDDEN,
+    GYM_OBS_DIM,
+    BatchedRigidWorld,
+    NeuralPolicyComponent,
+)
+from flint.studio.audio_deck_panel import AudioDeckPanelState
+from flint.studio.flintgym_panel import FlintGymPanelState
+from flint.studio.flook_drawer import (
+    FLOOK_PRESET_ARCANE,
+    FLOOK_PRESET_GHIBLI,
+    FLOOK_PRESET_MOEBIUS,
+    FLOOK_PRESET_NEUTRAL,
+    FLOOK_PRESET_SPIDERVERSE,
+    FlookDrawerState,
+)
+from flint.studio.graph_inspector_panel import (
+    GRAPH_MODE_BEHAVIOR_TREE,
+    GRAPH_MODE_SHADER_IR,
+    GRAPH_MODE_WORLD_RECIPE,
+    GraphInspectorState,
+)
 from flint.gameplay.combat import CombatStateComponent, HitboxComponent, HurtboxComponent
 from flint.gameplay.dialogue_quest import QuestLogComponent
 from flint.gameplay.inventory_save import InventoryComponent
@@ -2130,6 +2154,11 @@ struct McpServerV2(Movable, McpTransportHandler):
             or tool_name == "gameplay.configure_entity"
             or tool_name == "physics.make_destructible"
             or tool_name == "audio.configure_spatial"
+            or tool_name == "audio.eval_cycles_pattern"
+            or tool_name == "audio.inspect_spectrum_lufs"
+            or tool_name == "studio.inspect_graph"
+            or tool_name == "flook.set_wipe"
+            or tool_name == "gym.control"
         ):
             return self._dispatch_studio2_tool(
                 tool_name, doc, args_node, studio, has_renderer, ren_ptr
@@ -7007,6 +7036,48 @@ struct McpServerV2(Movable, McpTransportHandler):
             if len(nav_wps) == 0:
                 nav_wps.append(tgt_p)
 
+        # FlintGym v2 Autonomous RL-Policy Playtesting (`mode == "rl_explorer"` / `"rl_adversarial"`)
+        var is_rl_mode = mode == "rl_explorer" or mode == "rl_adversarial"
+        var rl_arenas = max(4, min(256, doc.integer(doc.object_get(args_node, "rl_arenas") if args_node >= 0 else -1, 64)))
+        var rl_ledge_max_h = max(
+            Float32(0.5),
+            min(
+                Float32(12.0),
+                _parse_finite_f32_arg(doc, doc.object_get(args_node, "max_reach_ledge_height_m") if args_node >= 0 else -1, Float32(2.2))[1],
+            ),
+        )
+        var rl_policy_path = doc.text(doc.object_get(args_node, "policy_path") if args_node >= 0 else -1, "")
+        var rl_policy_loaded = False
+        var rl_res = _RlPlaytestRollout()
+        if is_rl_mode:
+            var rl_pol = NeuralPolicyComponent(GYM_OBS_DIM, GYM_DEFAULT_HIDDEN, GYM_ACT_DIM)
+            if rl_policy_path.byte_length() > 0:
+                try:
+                    var pol_abs = _sanitize_workspace_path(self.workspace_root, rl_policy_path)
+                    rl_pol = NeuralPolicyComponent.load_safetensors(pol_abs)
+                    rl_policy_loaded = True
+                except:
+                    rl_policy_loaded = False
+            else:
+                var fg_pol_opt = studio.app.resources.get_ptr[FlintGymPanelState]()
+                if fg_pol_opt and fg_pol_opt.value()[unsafe_offset=0].policy_ready:
+                    rl_pol = fg_pol_opt.value()[unsafe_offset=0].policy.copy()
+                    rl_policy_loaded = True
+            rl_res = _run_flintgym_rl_playtest_rollout(
+                studio,
+                player_eid,
+                mode == "rl_adversarial",
+                rl_arenas,
+                max_ticks,
+                dt,
+                move_speed,
+                seed,
+                min_fall_y if check_fall else Float32(-10.0),
+                max_pen_m if check_pen else Float32(0.15),
+                rl_ledge_max_h,
+                rl_pol,
+            )
+
         # Prepare deterministic .flrp replay header + tick stream
         var meta_json = (
             '{"tool":"pie.run_playtest","mode":' + json_quote(mode)
@@ -7109,6 +7180,54 @@ struct McpServerV2(Movable, McpTransportHandler):
                             var prot = studio.entities[player_eid].rotation
                             var pscl = studio.entities[player_eid].scale
                             _ = studio.set_entity_transform(player_eid, cand_pos, prot, pscl)
+
+            # Distilled FlintGym v2 RL-policy steering (`rl_explorer` / `rl_adversarial`)
+            if is_rl_mode and player_eid >= 0 and studio.is_alive_id(player_eid) and tk < len(rl_res.distilled_vel):
+                var rvel = rl_res.distilled_vel[tk]
+                var rlen = sqrt(rvel.x * rvel.x + rvel.z * rvel.z)
+                if rlen > Float32(1.0e-4):
+                    actively_moving = True
+                    self._inject_pie_input_frame(
+                        studio,
+                        "move",
+                        True,
+                        False,
+                        Float32(0.0),
+                        True,
+                        rvel.x / rlen,
+                        rvel.z / rlen,
+                        -1,
+                        -1,
+                        False,
+                        Float32(0.0),
+                        Float32(0.0),
+                        is_first=(tk == 0),
+                        dt=dt,
+                    )
+                if rvel.y > Float32(0.5):
+                    self._inject_pie_input_frame(
+                        studio,
+                        "jump",
+                        True,
+                        False,
+                        Float32(0.0),
+                        False,
+                        Float32(0.0),
+                        Float32(0.0),
+                        -1,
+                        -1,
+                        False,
+                        Float32(0.0),
+                        Float32(0.0),
+                        is_first=(tk == 0),
+                        dt=dt,
+                    )
+                if not has_plugin and not player_has_kcc:
+                    var rp = studio.entities[player_eid].translation
+                    var next_p = rp + Vec3(rvel.x * dt, Float32(0.0), rvel.z * dt)
+                    var rrot = studio.entities[player_eid].rotation
+                    var rscl = studio.entities[player_eid].scale
+                    _ = studio.set_entity_transform(player_eid, next_p, rrot, rscl)
 
             # Route InputMap actions (`move`, `jump`) directly into CharacterControllerComponent when no .so plugin is loaded
             if not has_plugin and player_has_kcc and player_eid >= 0 and studio.is_alive_id(player_eid):
@@ -7281,6 +7400,12 @@ struct McpServerV2(Movable, McpTransportHandler):
                 violations.append(msg)
                 viol_diags.append(Diagnostic(DIAG_SRC_TEST, DIAG_ERROR, replay_abs, ticks_run, 1, msg))
 
+        # Surface distilled RL playtester findings (soft-locks, unreachable ledges, collision escapes)
+        if is_rl_mode and len(rl_res.findings) > 0:
+            for fi in range(len(rl_res.findings)):
+                violations.append(rl_res.findings[fi])
+                viol_diags.append(Diagnostic(DIAG_SRC_TEST, DIAG_ERROR, replay_abs, ticks_run, 1, rl_res.findings[fi]))
+
         var end_hash = studio.state_hash()
         var passed = len(violations) == 0
         studio.last_playtest_violations = len(violations)
@@ -7385,6 +7510,14 @@ struct McpServerV2(Movable, McpTransportHandler):
             + ',"restored_exact":' + ("true" if restored_exact else "false")
             + ',"pre_hash":' + json_quote(String(pre_hash))
             + ',"end_hash":' + json_quote(String(end_hash))
+            + ',"rl_arenas":' + String(rl_res.arenas_run if is_rl_mode else 0)
+            + ',"rl_total_steps":' + String(rl_res.total_steps if is_rl_mode else 0)
+            + ',"coverage_cells":' + String(rl_res.coverage_cells if is_rl_mode else 0)
+            + ',"unreachable_ledges":' + String(rl_res.unreachable_ledges if is_rl_mode else 0)
+            + ',"collision_escapes":' + String(rl_res.collision_escapes if is_rl_mode else 0)
+            + ',"soft_locks":' + String(rl_res.soft_locks if is_rl_mode else 0)
+            + ',"distilled_arena_id":' + String(rl_res.distilled_arena_id if is_rl_mode else -1)
+            + ',"policy_loaded":' + ("true" if rl_policy_loaded else "false")
             + ',"state_hash":' + json_quote(String(studio.state_hash())) + "}",
         )
 
@@ -7442,6 +7575,14 @@ struct McpServerV2(Movable, McpTransportHandler):
         studio.active_shader_name = sname
         studio.active_shader_wgsl_bytes = wgsl.byte_length()
         studio.active_shader_glsl_bytes = glsl.byte_length()
+
+        # Sync live compiled SurfaceShader SSA IR into PANEL_GRAPH_INSPECTOR
+        var sh_ir = sh.compile_ir()
+        if not studio.app.resources.has[GraphInspectorState]():
+            studio.app.insert_resource(GraphInspectorState())
+        var gi_sh_opt = studio.app.resources.get_ptr_mut[GraphInspectorState]()
+        if gi_sh_opt:
+            gi_sh_opt.value()[unsafe_offset=0].load_shader_ir(sh_ir)
 
         # Cross-lane W2<->W3 live Vulkan/Tier-0 surface shader hot-swap & param binding
         var renderer_hotswapped = False
@@ -7667,6 +7808,12 @@ struct McpServerV2(Movable, McpTransportHandler):
         if preset.byte_length() > 0 and flook_preset.byte_length() == 0 and not flook_loaded:
             profile.name = preset
         studio.flook_profile = profile.copy()
+        if not studio.app.resources.has[FlookDrawerState]():
+            studio.app.insert_resource(FlookDrawerState())
+        var fk_sync_opt = studio.app.resources.get_ptr_mut[FlookDrawerState]()
+        if fk_sync_opt:
+            fk_sync_opt.value()[unsafe_offset=0].profile = profile.copy()
+            fk_sync_opt.value()[unsafe_offset=0].apply_count += 1
         var flook_saved_path = String("")
         if save_flook_raw.byte_length() > 0:
             try:
@@ -8518,6 +8665,16 @@ struct McpServerV2(Movable, McpTransportHandler):
             return self._tool_physics_make_destructible(doc, args_node, studio)
         if tool_name == "audio.configure_spatial":
             return self._tool_audio_configure_spatial(doc, args_node, studio)
+        if tool_name == "audio.eval_cycles_pattern":
+            return self._tool_audio_eval_cycles_pattern(doc, args_node, studio)
+        if tool_name == "audio.inspect_spectrum_lufs":
+            return self._tool_audio_inspect_spectrum_lufs(doc, args_node, studio)
+        if tool_name == "studio.inspect_graph":
+            return self._tool_studio_inspect_graph(doc, args_node, studio)
+        if tool_name == "flook.set_wipe":
+            return self._tool_flook_set_wipe(doc, args_node, studio)
+        if tool_name == "gym.control":
+            return self._tool_gym_control(doc, args_node, studio)
         return (True, '{"ok":false,"error":' + json_quote("unknown studio2 tool: " + tool_name) + "}")
 
     @no_inline
@@ -9211,6 +9368,13 @@ struct McpServerV2(Movable, McpTransportHandler):
                 )
             studio.invalidate_capture_cache()
 
+        # Sync live WorldRecipeGraph + RecipeCache HIT/MISS badges into PANEL_GRAPH_INSPECTOR
+        if not studio.app.resources.has[GraphInspectorState]():
+            studio.app.insert_resource(GraphInspectorState())
+        var gi_wr_opt = studio.app.resources.get_ptr_mut[GraphInspectorState]()
+        if gi_wr_opt:
+            gi_wr_opt.value()[unsafe_offset=0].load_world_recipe(graph)
+
         return (
             False,
             '{"ok":true,"node_count":'
@@ -9581,6 +9745,314 @@ struct McpServerV2(Movable, McpTransportHandler):
             + String(len(ir_l))
             + "}",
         )
+
+    @no_inline
+    def _tool_audio_eval_cycles_pattern(
+        self,
+        doc: JsonDocument,
+        args_node: Int,
+        mut studio: FlintStudioState,
+    ) -> Tuple[Bool, String]:
+        """Audio Copilot MCP v2: parses & evaluates a Cycles pattern into PANEL_AUDIO_DECK + live
+        AudioServer and returns real Hann-FFT band energies, BS.1770 LUFS & clipping diagnostics."""
+        var code = doc.text(doc.object_get(args_node, "code") if args_node >= 0 else -1, "")
+        if code.byte_length() == 0:
+            return (True, '{"ok":false,"error":"audio.eval_cycles_pattern requires non-empty code"}')
+        var bpm = Float32(doc.number(doc.object_get(args_node, "bpm") if args_node >= 0 else -1, -1.0))
+        var dur = Float32(doc.number(doc.object_get(args_node, "duration_sec") if args_node >= 0 else -1, 0.35))
+        var cutoff = Float32(doc.number(doc.object_get(args_node, "cutoff_scale") if args_node >= 0 else -1, -1.0))
+        var bus_gain = Float32(doc.number(doc.object_get(args_node, "bus_gain") if args_node >= 0 else -1, -1.0))
+
+        if not studio.app.resources.has[AudioDeckPanelState]():
+            studio.app.insert_resource(AudioDeckPanelState())
+        var ad_opt = studio.app.resources.get_ptr_mut[AudioDeckPanelState]()
+        if not ad_opt:
+            return (True, '{"ok":false,"error":"AudioDeckPanelState unavailable"}')
+        ref ad = ad_opt.value()[unsafe_offset=0]
+        if cutoff > Float32(0.05) and isfinite(cutoff):
+            ad.cutoff_scale = max(Float32(0.1), min(Float32(4.0), cutoff))
+        if bus_gain >= Float32(0.0) and isfinite(bus_gain):
+            ad.bus_gains[2] = max(Float32(0.0), min(Float32(2.0), bus_gain))
+
+        var ev = ad.eval_and_analyze_cycles(code, bpm, dur, 48000)
+        if not ev[0]:
+            return (True, '{"ok":false,"error":' + json_quote(ev[1]) + "}")
+        var srv_opt = studio.app.resources.get_ptr_mut[AudioServer]()
+        if srv_opt:
+            ad.sync_to_audio_server(srv_opt.value()[unsafe_offset=0])
+
+        return (
+            False,
+            '{"ok":true,"bpm":'
+            + _fmt_json_f64(Float64(ad.bpm))
+            + ',"track_count":'
+            + String(ad.track_count)
+            + ',"eval_count":'
+            + String(ad.eval_count)
+            + ',"cycle_phase":'
+            + _fmt_json_f64(Float64(ad.cycle_phase))
+            + ',"spectrum_lufs":'
+            + ad.last_report.to_json()
+            + "}",
+        )
+
+    @no_inline
+    def _tool_audio_inspect_spectrum_lufs(
+        self,
+        doc: JsonDocument,
+        args_node: Int,
+        mut studio: FlintStudioState,
+    ) -> Tuple[Bool, String]:
+        """Audio Copilot MCP v2: inspects active AudioDeck Cycles + FOA soundscape mix via real
+        Hann-FFT 8-band energy, BS.1770-4 LUFS, true peak dBTP & clipping diagnostics."""
+        var dur = Float32(doc.number(doc.object_get(args_node, "duration_sec") if args_node >= 0 else -1, 0.35))
+        var inc_biome = doc.boolean(doc.object_get(args_node, "include_biome") if args_node >= 0 else -1, True)
+        var target_lufs = Float32(doc.number(doc.object_get(args_node, "target_lufs") if args_node >= 0 else -1, -16.0))
+        var lufs_tol = max(Float32(0.5), Float32(doc.number(doc.object_get(args_node, "lufs_tolerance") if args_node >= 0 else -1, 6.0)))
+        var max_peak = Float32(doc.number(doc.object_get(args_node, "max_peak_dbtp") if args_node >= 0 else -1, -0.1))
+
+        if not studio.app.resources.has[AudioDeckPanelState]():
+            studio.app.insert_resource(AudioDeckPanelState())
+        var ad_opt = studio.app.resources.get_ptr_mut[AudioDeckPanelState]()
+        if not ad_opt:
+            return (True, '{"ok":false,"error":"AudioDeckPanelState unavailable"}')
+        ref ad = ad_opt.value()[unsafe_offset=0]
+        var rep = ad.inspect_mix_spectrum_lufs(dur, 48000, inc_biome)
+        var lufs_ok = abs(rep.integrated_lufs - target_lufs) <= lufs_tol
+        var peak_ok = (not rep.has_clipping()) and rep.true_peak_dbtp <= max_peak
+
+        return (
+            False,
+            '{"ok":true,"loudness_in_range":'
+            + ("true" if lufs_ok else "false")
+            + ',"peak_ok":'
+            + ("true" if peak_ok else "false")
+            + ',"target_lufs":'
+            + _fmt_json_f64(Float64(target_lufs))
+            + ',"report":'
+            + rep.to_json()
+            + "}",
+        )
+
+    @no_inline
+    def _tool_studio_inspect_graph(
+        self,
+        doc: JsonDocument,
+        args_node: Int,
+        mut studio: FlintStudioState,
+    ) -> Tuple[Bool, String]:
+        """Read/Debug-First `PANEL_GRAPH_INSPECTOR` MCP: inspects live SurfaceShader SSA IR,
+        BehaviorTree node states, or WorldRecipeGraph DAG caches + safe F6 param tweak & Eject to Mojo."""
+        var raw_mode = String(doc.text(doc.object_get(args_node, "mode") if args_node >= 0 else -1, "").strip()).lower()
+        var eject_mojo = doc.boolean(doc.object_get(args_node, "eject_mojo") if args_node >= 0 else -1, False)
+        var param_name = doc.text(doc.object_get(args_node, "param_name") if args_node >= 0 else -1, "")
+        var param_val = Float32(doc.number(doc.object_get(args_node, "param_value") if args_node >= 0 else -1, 0.0))
+
+        if not studio.app.resources.has[GraphInspectorState]():
+            studio.app.insert_resource(GraphInspectorState())
+        var gi_opt = studio.app.resources.get_ptr_mut[GraphInspectorState]()
+        if not gi_opt:
+            return (True, '{"ok":false,"error":"GraphInspectorState unavailable"}')
+        ref gi = gi_opt.value()[unsafe_offset=0]
+
+        if raw_mode == "shader_ir" or (raw_mode.byte_length() == 0 and gi.mode == GRAPH_MODE_SHADER_IR and len(gi.nodes) == 0):
+            var sh = SurfaceShader(
+                studio.active_shader_name if studio.active_shader_name.byte_length() > 0 else String("studio_pbr"),
+                _mcp_eval_shader_pbr,
+                shading_model=SURFACE_SHADING_PBR_STANDARD,
+            )
+            var ir = sh.compile_ir()
+            gi.load_shader_ir(ir)
+        elif raw_mode == "behavior_tree":
+            var eid = _resolve_entity_ref(studio, doc, args_node, "entity_id", "editor_id")
+            if eid < 0:
+                for i in range(len(studio.entities)):
+                    if studio.entities[i].alive:
+                        var e = studio.resolve_entity(i)
+                        if e.valid() and studio.app.world.has[BehaviorTreeComponent](e):
+                            eid = i
+                            break
+            if eid >= 0 and studio.is_alive_id(eid):
+                var e = studio.resolve_entity(eid)
+                var bt_opt = studio.app.world.get_ptr[BehaviorTreeComponent](e)
+                if bt_opt:
+                    ref btc = bt_opt.value()[unsafe_offset=0]
+                    gi.load_behavior_tree(btc.tree, btc.state, btc.blackboard, studio.entities[eid].name)
+                else:
+                    gi.mode = GRAPH_MODE_BEHAVIOR_TREE
+            else:
+                gi.mode = GRAPH_MODE_BEHAVIOR_TREE
+        elif raw_mode == "world_recipe":
+            if gi.mode != GRAPH_MODE_WORLD_RECIPE or len(gi.nodes) == 0:
+                var g = WorldRecipeGraph()
+                var t_id = g.add_node("Terrain", RECIPE_OP_TERRAIN, 1337)
+                _ = g.set_param(t_id, "amplitude_m", Float32(10.0), Float32(1.0), Float32(40.0))
+                var w_in = List[Int](capacity=1)
+                w_in.append(t_id)
+                _ = g.add_node("Settlement", RECIPE_OP_WFC_SETTLEMENT, 1338, w_in)
+                _ = g.evaluate()
+                gi.load_world_recipe(g)
+
+        var param_updated = False
+        if param_name.byte_length() > 0:
+            for pi in range(len(gi.params)):
+                if gi.params[pi].name == param_name:
+                    var clamped = max(gi.params[pi].min_val, min(gi.params[pi].max_val, param_val))
+                    gi.params[pi].value = clamped
+                    _ = studio.pie_tweaks.number("graph." + param_name, clamped, gi.params[pi].min_val, gi.params[pi].max_val)
+                    param_updated = True
+                    break
+
+        var ejected_path = String("")
+        var ejected_src = String("")
+        if eject_mojo:
+            var ej = gi.eject_to_mojo()
+            ejected_path = ej[0]
+            ejected_src = ej[1]
+
+        return (
+            False,
+            '{"ok":true,"param_updated":'
+            + ("true" if param_updated else "false")
+            + ',"ejected_path":'
+            + json_quote(ejected_path)
+            + ',"ejected_source":'
+            + json_quote(ejected_src)
+            + ',"graph":'
+            + gi.to_json()
+            + "}",
+        )
+
+    @no_inline
+    def _tool_flook_set_wipe(
+        self,
+        doc: JsonDocument,
+        args_node: Int,
+        mut studio: FlintStudioState,
+    ) -> Tuple[Bool, String]:
+        """Controls docked `.flook` Lookdev 2.0 Drawer, A/B wipe curtain slider (`0.0..1.0`),
+        presets, and `.flook` save/load."""
+        if not studio.app.resources.has[FlookDrawerState]():
+            var init_fk = FlookDrawerState()
+            init_fk.profile = studio.flook_profile.copy()
+            studio.app.insert_resource(init_fk^)
+        var fk_opt = studio.app.resources.get_ptr_mut[FlookDrawerState]()
+        if not fk_opt:
+            return (True, '{"ok":false,"error":"FlookDrawerState unavailable"}')
+        ref fk = fk_opt.value()[unsafe_offset=0]
+
+        var en_n = doc.object_get(args_node, "enabled") if args_node >= 0 else -1
+        if en_n >= 0:
+            fk.wipe_enabled = doc.boolean(en_n, fk.wipe_enabled)
+        var wx_n = doc.object_get(args_node, "wipe_x_norm") if args_node >= 0 else -1
+        if wx_n >= 0:
+            var wx = Float32(doc.number(wx_n, Float64(fk.wipe_x_norm)))
+            if isfinite(wx):
+                fk.wipe_x_norm = max(Float32(0.0), min(Float32(1.0), wx))
+
+        var preset_s = String(doc.text(doc.object_get(args_node, "preset") if args_node >= 0 else -1, "").strip()).lower()
+        var applied = False
+        if preset_s == "spiderverse" or preset_s == "spiderverse_halftone":
+            fk.select_preset(FLOOK_PRESET_SPIDERVERSE)
+            applied = True
+        elif preset_s == "arcane" or preset_s == "arcane_painterly":
+            fk.select_preset(FLOOK_PRESET_ARCANE)
+            applied = True
+        elif preset_s == "ghibli" or preset_s == "ghibli_watercolor":
+            fk.select_preset(FLOOK_PRESET_GHIBLI)
+            applied = True
+        elif preset_s == "moebius" or preset_s == "moebius_ink":
+            fk.select_preset(FLOOK_PRESET_MOEBIUS)
+            applied = True
+        elif preset_s == "neutral" or preset_s == "studio_neutral":
+            fk.select_preset(FLOOK_PRESET_NEUTRAL)
+            applied = True
+
+        var load_p = doc.text(doc.object_get(args_node, "load_path") if args_node >= 0 else -1, "")
+        if load_p.byte_length() > 0:
+            try:
+                var abs_l = _sanitize_workspace_path(self.workspace_root, load_p)
+                if not fk.load_from_file(abs_l):
+                    return (True, '{"ok":false,"error":' + json_quote(fk.last_io_message) + "}")
+                applied = True
+            except e:
+                return (True, '{"ok":false,"error":' + json_quote(String(e)) + "}")
+
+        if applied:
+            studio.flook_profile = fk.profile.copy()
+            studio.stylized_lookdev = fk.profile.config.copy()
+            var rpost_opt = studio.app.resources.get_ptr_mut[ScalableRenderer]()
+            if rpost_opt:
+                rpost_opt.value()[unsafe_offset=0].set_stylized_lookdev(studio.stylized_lookdev)
+
+        var save_p = doc.text(doc.object_get(args_node, "save_path") if args_node >= 0 else -1, "")
+        var saved_ok = False
+        if save_p.byte_length() > 0:
+            try:
+                var abs_s = sanitize_output_path(self.workspace_root, save_p)
+                var pdir = parent_directory(abs_s)
+                if pdir.byte_length() > 0 and pdir != ".":
+                    _ = make_dirs(pdir)
+                saved_ok = fk.save_to_file(abs_s)
+            except e:
+                return (True, '{"ok":false,"error":' + json_quote(String(e)) + "}")
+
+        return (
+            False,
+            '{"ok":true,"saved":'
+            + ("true" if saved_ok else "false")
+            + ',"drawer":'
+            + fk.to_json()
+            + "}",
+        )
+
+    @no_inline
+    def _tool_gym_control(
+        self,
+        doc: JsonDocument,
+        args_node: Int,
+        mut studio: FlintStudioState,
+    ) -> Tuple[Bool, String]:
+        """Controls live 64-arena `PANEL_FLINTGYM` (step, pause/resume, reward sculpting, `.safetensors` export)."""
+        var action = String(doc.text(doc.object_get(args_node, "action") if args_node >= 0 else -1, "status").strip()).lower()
+        var num_arenas = max(4, min(256, doc.integer(doc.object_get(args_node, "num_arenas") if args_node >= 0 else -1, 64)))
+        if not studio.app.resources.has[FlintGymPanelState]():
+            studio.app.insert_resource(FlintGymPanelState(num_arenas=num_arenas))
+        var fg_opt = studio.app.resources.get_ptr_mut[FlintGymPanelState]()
+        if not fg_opt:
+            return (True, '{"ok":false,"error":"FlintGymPanelState unavailable"}')
+        ref fg = fg_opt.value()[unsafe_offset=0]
+
+        var p_n = doc.object_get(args_node, "pose_track") if args_node >= 0 else -1
+        if p_n >= 0: fg.w_pose_track = max(Float32(0.0), min(Float32(5.0), Float32(doc.number(p_n, 1.0))))
+        var v_n = doc.object_get(args_node, "velocity_track") if args_node >= 0 else -1
+        if v_n >= 0: fg.w_velocity_track = max(Float32(0.0), min(Float32(5.0), Float32(doc.number(v_n, 1.0))))
+        var e_n = doc.object_get(args_node, "energy_penalty") if args_node >= 0 else -1
+        if e_n >= 0: fg.w_energy_penalty = max(Float32(0.0), min(Float32(2.0), Float32(doc.number(e_n, 0.15))))
+        var u_n = doc.object_get(args_node, "upright_bonus") if args_node >= 0 else -1
+        if u_n >= 0: fg.w_upright_bonus = max(Float32(0.0), min(Float32(5.0), Float32(doc.number(u_n, 1.0))))
+        var a_n = doc.object_get(args_node, "amp_style") if args_node >= 0 else -1
+        if a_n >= 0: fg.w_amp_style = max(Float32(0.0), min(Float32(3.0), Float32(doc.number(a_n, 0.5))))
+
+        if action == "pause":
+            fg.running = False
+        elif action == "resume":
+            fg.running = True
+        elif action == "step":
+            var iters = max(1, min(8, doc.integer(doc.object_get(args_node, "iterations") if args_node >= 0 else -1, 1)))
+            _ = fg.step_training_iterations(iters)
+        elif action == "export_policy":
+            var raw_ep = doc.text(doc.object_get(args_node, "export_path") if args_node >= 0 else -1, "build/flintgym_policy.safetensors")
+            try:
+                var abs_ep = sanitize_output_path(self.workspace_root, raw_ep)
+                var pdir = parent_directory(abs_ep)
+                if pdir.byte_length() > 0 and pdir != ".":
+                    _ = make_dirs(pdir)
+                _ = fg.export_policy_safetensors(abs_ep)
+            except e:
+                return (True, '{"ok":false,"error":' + json_quote("policy export failed: " + String(e)) + "}")
+
+        return (False, '{"ok":true,"action":' + json_quote(action) + ',"gym":' + fg.to_json() + "}")
 
     def _handle_request_bytes(
         mut self,
@@ -10294,6 +10766,9 @@ def _studio2_tool_is_mutating(tool_name: String) -> Bool:
         or tool_name == "gameplay.configure_entity"
         or tool_name == "physics.make_destructible"
         or tool_name == "audio.configure_spatial"
+        or tool_name == "audio.eval_cycles_pattern"
+        or tool_name == "flook.set_wipe"
+        or tool_name == "gym.control"
     )
 
 
@@ -10343,6 +10818,11 @@ def _studio2_augment_tools_list_json(base: String, structured: Bool) -> String:
     extra += ',{"name":"gameplay.configure_entity","description":"Attaches/configures flint.gameplay CombatStateComponent, HitboxComponent, HurtboxComponent, QuestLogComponent, and InventoryComponent on a live Studio entity.","inputSchema":{"type":"object","properties":{"entity_id":{"type":"integer"},"editor_id":{"type":"integer"},"max_hp":{"type":"number"},"max_stamina":{"type":"number"},"base_damage":{"type":"number"},"hitbox":{"type":"boolean"},"hurtbox":{"type":"boolean"},"quest_log":{"type":"boolean"},"quest_id":{"type":"string"},"inventory":{"type":"boolean"}}}}'
     extra += ',{"name":"physics.make_destructible","description":"Fractures a Studio entity into Voronoi shards (fracture_box_voronoi), optionally testing a blast impulse and spawning shard meshes.","inputSchema":{"type":"object","properties":{"entity_id":{"type":"integer"},"editor_id":{"type":"integer"},"shard_count":{"type":"integer"},"density":{"type":"number"},"bond_strength":{"type":"number"},"blast_impulse":{"type":"number"},"spawn_shards":{"type":"boolean"},"seed":{"type":"integer"}}}}'
     extra += ',{"name":"audio.configure_spatial","description":"Configures FOA Ambisonics BiomeSoundscapeGenerator weather and StereoPartitionedConvolver procedural room IR, registering live F6 tweaks.","inputSchema":{"type":"object","properties":{"wind":{"type":"number"},"rain":{"type":"number"},"biome_blend":{"type":"number"},"rt60_sec":{"type":"number"},"wet_mix":{"type":"number"},"seed":{"type":"integer"}}}}'
+    extra += ',{"name":"audio.eval_cycles_pattern","description":"Audio Copilot MCP: parses and hot-swaps a Cycles live-coding pattern into PANEL_AUDIO_DECK + live AudioServer and returns real Hann-FFT band energies, BS.1770 LUFS loudness & clipping diagnostics.","inputSchema":{"type":"object","required":["code"],"properties":{"code":{"type":"string"},"bpm":{"type":"number"},"duration_sec":{"type":"number"},"cutoff_scale":{"type":"number"},"bus_gain":{"type":"number"}}}}'
+    extra += ',{"name":"audio.inspect_spectrum_lufs","description":"Audio Copilot MCP: renders the active AudioDeck Cycles + FOA soundscape mix and returns real 8-band Hann-FFT energies, BS.1770-4 momentary/integrated LUFS, true peak dBTP, spectral centroid & clipping diagnostics.","inputSchema":{"type":"object","properties":{"duration_sec":{"type":"number"},"include_biome":{"type":"boolean"},"target_lufs":{"type":"number"},"lufs_tolerance":{"type":"number"},"max_peak_dbtp":{"type":"number"}}}}'
+    extra += ',{"name":"studio.inspect_graph","description":"Read/Debug-First Graph Inspector MCP: inspects live SurfaceShader SSA IR, BehaviorTree execution states, or WorldRecipeGraph DAG caches with safe F6 parameter tweaks and 1-click Eject to Mojo source generation.","inputSchema":{"type":"object","properties":{"mode":{"type":"string"},"entity_id":{"type":"integer"},"editor_id":{"type":"integer"},"param_name":{"type":"string"},"param_value":{"type":"number"},"eject_mojo":{"type":"boolean"}}}}'
+    extra += ',{"name":"flook.set_wipe","description":"Controls the docked .flook Lookdev 2.0 Drawer and live Before/After viewport split-wipe curtain slider (0.0..1.0), presets, and .flook file save/load.","inputSchema":{"type":"object","properties":{"enabled":{"type":"boolean"},"wipe_x_norm":{"type":"number"},"preset":{"type":"string"},"save_path":{"type":"string"},"load_path":{"type":"string"}}}}'
+    extra += ',{"name":"gym.control","description":"Drives the live 64-arena PANEL_FLINTGYM RL training deck (status, step, pause, resume, live reward weights, and 1-click .safetensors policy export).","inputSchema":{"type":"object","properties":{"action":{"type":"string"},"iterations":{"type":"integer"},"num_arenas":{"type":"integer"},"pose_track":{"type":"number"},"velocity_track":{"type":"number"},"energy_penalty":{"type":"number"},"upright_bonus":{"type":"number"},"amp_style":{"type":"number"},"export_path":{"type":"string"}}}}'
     if structured:
         extra = extra.replace('"inputSchema":', '"outputSchema":{"type":"object"},"inputSchema":')
     if base.endswith("]}"):
@@ -10362,6 +10842,194 @@ def _studio2_augment_resources_list_json(base: String) -> String:
     if base.endswith("]}"):
         return String(base[byte = 0 : base.byte_length() - 2]) + extra + "]}"
     return base
+
+
+struct _RlPlaytestRollout(Copyable, Movable):
+    var arenas_run: Int
+    var total_steps: Int
+    var coverage_cells: Int
+    var unreachable_ledges: Int
+    var collision_escapes: Int
+    var soft_locks: Int
+    var distilled_arena_id: Int
+    var distilled_vel: List[Vec3]
+    var findings: List[String]
+
+    def __init__(out self):
+        self.arenas_run = 0
+        self.total_steps = 0
+        self.coverage_cells = 0
+        self.unreachable_ledges = 0
+        self.collision_escapes = 0
+        self.soft_locks = 0
+        self.distilled_arena_id = -1
+        self.distilled_vel = List[Vec3]()
+        self.findings = List[String]()
+
+
+@no_inline
+def _run_flintgym_rl_playtest_rollout(
+    studio: FlintStudioState,
+    player_eid: Int,
+    adversarial: Bool,
+    num_arenas: Int,
+    max_ticks: Int,
+    dt: Float32,
+    move_speed: Float32,
+    seed: Int,
+    min_fall_y: Float32,
+    max_pen_m: Float32,
+    max_reach_ledge_h: Float32,
+    policy: NeuralPolicyComponent,
+) -> _RlPlaytestRollout:
+    """Runs `num_arenas` parallel FlintGym v2 policy rollouts against Studio's live level AABBs
+    to measure coverage and discover soft-locks, unreachable ledges, and collision escapes."""
+    var out = _RlPlaytestRollout()
+    var na = max(4, min(256, num_arenas))
+    var steps = min(48, max(8, min(max_ticks, 48)))
+    out.arenas_run = na
+
+    var start_pos = studio.entities[player_eid].translation if (player_eid >= 0 and studio.is_alive_id(player_eid)) else Vec3(0.0, 0.5, 0.0)
+    var p_ext = studio.entities[player_eid].collider_half_extents if (player_eid >= 0 and studio.is_alive_id(player_eid)) else Vec3(0.35, 0.9, 0.35)
+
+    # Extract level obstacle & ledge AABBs from live Studio entities
+    var obs_min = List[Vec3]()
+    var obs_max = List[Vec3]()
+    var unreachable_names = List[String]()
+    for ei in range(len(studio.entities)):
+        if ei == player_eid or not studio.entities[ei].alive or not studio.entities[ei].enabled or studio.entities[ei].is_trigger:
+            continue
+        var ab = _entity_world_aabb(studio, ei)
+        var top_y = ab[1].y
+        var span_xz = max(ab[1].x - ab[0].x, ab[1].z - ab[0].z)
+        # Detect elevated platform/ledge exceeding jump reach with no intermediate step
+        if top_y - start_pos.y > max_reach_ledge_h and span_xz >= Float32(0.8) and span_xz <= Float32(18.0):
+            var has_step = False
+            for ej in range(len(studio.entities)):
+                if ej == ei or ej == player_eid or not studio.entities[ej].alive or not studio.entities[ej].enabled:
+                    continue
+                var ab2 = _entity_world_aabb(studio, ej)
+                var mid_y = ab2[1].y
+                if mid_y > start_pos.y + Float32(0.3) and mid_y < top_y - Float32(0.2) and (top_y - mid_y) <= max_reach_ledge_h:
+                    has_step = True
+                    break
+            if not has_step:
+                out.unreachable_ledges += 1
+                unreachable_names.append(studio.entities[ei].name)
+        # Solid obstacle (exclude flat ground planes below player feet)
+        if ab[1].y > start_pos.y + Float32(0.15):
+            obs_min.append(ab[0])
+            obs_max.append(ab[1])
+
+    # Drive real BatchedRigidWorld + NeuralPolicyComponent across `na` arenas
+    var gym = BatchedRigidWorld(na)
+    var step_acts = List[Float32](length=na * GYM_ACT_DIM, fill=Float32(0.0))
+    var obs_row = List[Float32](length=GYM_OBS_DIM, fill=Float32(0.0))
+    var act_row = List[Float32](length=GYM_ACT_DIM, fill=Float32(0.0))
+
+    var ax = List[Float32](length=na, fill=start_pos.x)
+    var ay = List[Float32](length=na, fill=start_pos.y)
+    var az = List[Float32](length=na, fill=start_pos.z)
+    var stuck_cnt = List[Int](length=na, fill=0)
+    var arena_score = List[Int](length=na, fill=0)
+    var arena_failed = List[Bool](length=na, fill=False)
+    var visited_keys = Dict[Int, Bool]()
+    var traj = List[Vec3](length=na * steps, fill=Vec3())
+
+    var fail_arena = -1
+    for tk in range(steps):
+        for a in range(na):
+            var base_o = a * GYM_OBS_DIM
+            for k in range(GYM_OBS_DIM):
+                obs_row[k] = gym.obs[base_o + k]
+            policy.evaluate_into(obs_row, act_row)
+
+            # Deterministic per-arena exploration / adversarial heading bias fused with policy output
+            var angle = Float32(a) * Float32(6.2831853) / Float32(na) + Float32(tk) * (Float32(0.11) if adversarial else Float32(0.07))
+            var dir_x = cos(angle) + act_row[0] * Float32(0.45)
+            var dir_z = sin(angle) + act_row[1] * Float32(0.45)
+            var dlen = max(Float32(1.0e-4), sqrt(dir_x * dir_x + dir_z * dir_z))
+            var vx = (dir_x / dlen) * move_speed * (Float32(1.35) if adversarial else Float32(1.0))
+            var vz = (dir_z / dlen) * move_speed * (Float32(1.35) if adversarial else Float32(1.0))
+            var vy = Float32(1.0) if (act_row[2] > Float32(0.35) or (adversarial and (tk % 9 == 0))) else Float32(0.0)
+            traj[a * steps + tk] = Vec3(vx, vy, vz)
+            for k in range(GYM_ACT_DIM):
+                step_acts[a * GYM_ACT_DIM + k] = act_row[k]
+
+            var nx = ax[a] + vx * dt
+            var nz = az[a] + vz * dt
+            var blocked = False
+            var pen_hit = False
+            for oi in range(len(obs_min)):
+                var ox = min(nx + p_ext.x, obs_max[oi].x) - max(nx - p_ext.x, obs_min[oi].x)
+                var oy = min(ay[a] + p_ext.y, obs_max[oi].y) - max(ay[a] - p_ext.y, obs_min[oi].y)
+                var oz = min(nz + p_ext.z, obs_max[oi].z) - max(nz - p_ext.z, obs_min[oi].z)
+                if ox > Float32(0.0) and oy > Float32(0.0) and oz > Float32(0.0):
+                    var depth = min(ox, min(oy, oz))
+                    if depth > max_pen_m:
+                        pen_hit = True
+                    blocked = True
+                    break
+            if pen_hit and not arena_failed[a]:
+                out.collision_escapes += 1
+                arena_failed[a] = True
+                if fail_arena < 0:
+                    fail_arena = a
+            if not blocked:
+                ax[a] = nx
+                az[a] = nz
+                stuck_cnt[a] = 0
+            else:
+                stuck_cnt[a] += 1
+                if stuck_cnt[a] >= 12 and not arena_failed[a]:
+                    out.soft_locks += 1
+                    arena_failed[a] = True
+                    if fail_arena < 0:
+                        fail_arena = a
+            if ay[a] < min_fall_y and not arena_failed[a]:
+                arena_failed[a] = True
+                if fail_arena < 0:
+                    fail_arena = a
+
+            var gx = Int(ax[a])
+            var gz = Int(az[a])
+            var cell_key = (gx + 4096) * 8192 + (gz + 4096)
+            if not visited_keys.get(cell_key, False):
+                visited_keys[cell_key] = True
+                arena_score[a] += 1
+        gym.step_cpu(step_acts)
+        out.total_steps += na
+
+    out.coverage_cells = len(visited_keys)
+
+    # Pick winning arena to distill into exact Studio PIE `.flrp` V4 repro
+    var best_a = fail_arena
+    if best_a < 0:
+        best_a = 0
+        var best_sc = arena_score[0]
+        for a in range(1, na):
+            if arena_score[a] > best_sc:
+                best_sc = arena_score[a]
+                best_a = a
+    out.distilled_arena_id = best_a
+    for tk in range(steps):
+        out.distilled_vel.append(traj[best_a * steps + tk])
+
+    if out.unreachable_ledges > 0:
+        var u_name = unreachable_names[0] if len(unreachable_names) > 0 else String("ledge")
+        out.findings.append(
+            "rl_unreachable_ledge: " + String(out.unreachable_ledges) + " ledge(s) exceed reach height (" + u_name + ")"
+        )
+    if adversarial and out.collision_escapes > 0:
+        out.findings.append(
+            "rl_collision_escape: " + String(out.collision_escapes) + " arena(s) penetrated obstacle > " + String(max_pen_m) + "m"
+        )
+    if adversarial and out.soft_locks > 0:
+        out.findings.append(
+            "rl_soft_lock: " + String(out.soft_locks) + " arena(s) trapped in stagnation corner"
+        )
+
+    return out^
 
 
 

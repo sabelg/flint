@@ -43,6 +43,10 @@ comptime PANEL_INPUT_MAP: String = "InputMap"
 comptime PANEL_MOCAP: String = "MoCap"
 comptime PANEL_PROFILER: String = "Profiler"
 comptime PANEL_TIMELINE: String = "Timeline"
+comptime PANEL_AUDIO_DECK: String = "AudioDeck"
+comptime PANEL_GRAPH_INSPECTOR: String = "GraphInspector"
+comptime PANEL_FLOOK_DRAWER: String = "Lookdev"
+comptime PANEL_FLINTGYM: String = "FlintGym"
 
 comptime DEFAULT_CHECKPOINT_CAP: Int = 256
 
@@ -123,12 +127,56 @@ def _str_list8(
     return out^
 
 
+def _str_list7(
+    a: String, b: String, c: String, d_s: String, e: String, f: String, g: String
+) -> List[String]:
+    var out = List[String](capacity=7)
+    out.append(a)
+    out.append(b)
+    out.append(c)
+    out.append(d_s)
+    out.append(e)
+    out.append(f)
+    out.append(g)
+    return out^
+
+
+def _str_list12(
+    a: String,
+    b: String,
+    c: String,
+    d_s: String,
+    e: String,
+    f: String,
+    g: String,
+    h: String,
+    i_s: String,
+    j: String,
+    k: String,
+    l: String,
+) -> List[String]:
+    var out = List[String](capacity=12)
+    out.append(a)
+    out.append(b)
+    out.append(c)
+    out.append(d_s)
+    out.append(e)
+    out.append(f)
+    out.append(g)
+    out.append(h)
+    out.append(i_s)
+    out.append(j)
+    out.append(k)
+    out.append(l)
+    return out^
+
+
 def build_workspace_dockspace(preset_id: Int, dock_style_v2: Bool = True) -> DockSpace:
     """Builds a zero-gap `DockSpace` layout for the requested `WORKSPACE_*` preset.
 
     Every preset preserves canonical panel IDs (`Hierarchy`, `Inspector`, `AssetBrowser`,
-    `SceneViewport`/`Viewport`, `Agents`, `MoCap`, `CodeDrawer`) so layout switching never breaks
-    panel queries or tests.
+    `SceneViewport`/`Viewport`, `Agents`, `MoCap`, `CodeDrawer`, `AudioDeck`, `GraphInspector`,
+    `Lookdev`, `FlintGym`) so layout switching never breaks panel queries or tests.
     """
     var d = DockSpace()
     d.header_height = Float32(28.0) if dock_style_v2 else Float32(22.0)
@@ -138,24 +186,33 @@ def build_workspace_dockspace(preset_id: Int, dock_style_v2: Bool = True) -> Doc
     var vp = _add_dual_viewport(d)
 
     if preset_id == WORKSPACE_AGENT_STUDIO:
-        # Left Hierarchy (17%) | Center (Viewport 70% / CodeDrawer+Assets+Timeline+Profiler 30%) | Right Agents+Inspector+MoCap (32%)
+        # Left Hierarchy (17%) | Center (Viewport 70% / CodeDrawer+Assets+Timeline+Profiler+AudioDeck+GraphInspector+FlintGym 30%) | Right Agents+Inspector+Lookdev+MoCap (32%)
         var s_left = d.split_node(
             vp, DOCK_SPLIT_H, Float32(0.17), _str_list2(PANEL_HIERARCHY, PANEL_OUTLINER), place_new_first=True
         )
         var s_right = d.split_node(
-            s_left[1], DOCK_SPLIT_H, Float32(0.61), _str_list3(PANEL_AGENTS, PANEL_INSPECTOR, PANEL_MOCAP), place_new_first=False
+            s_left[1], DOCK_SPLIT_H, Float32(0.61), _str_list4(PANEL_AGENTS, PANEL_INSPECTOR, PANEL_FLOOK_DRAWER, PANEL_MOCAP), place_new_first=False
         )
         _ = d.split_node(
             s_right[0],
             DOCK_SPLIT_V,
             Float32(0.70),
-            _str_list5(PANEL_CODE_DRAWER, PANEL_ASSET_BROWSER, PANEL_TIMELINE, PANEL_PROFILER, PANEL_INPUT_MAP),
+            _str_list8(
+                PANEL_CODE_DRAWER,
+                PANEL_ASSET_BROWSER,
+                PANEL_TIMELINE,
+                PANEL_PROFILER,
+                PANEL_AUDIO_DECK,
+                PANEL_GRAPH_INSPECTOR,
+                PANEL_FLINTGYM,
+                PANEL_INPUT_MAP,
+            ),
             place_new_first=False,
         )
         return d^
 
     if preset_id == WORKSPACE_CODE_SCENE:
-        # Left Hierarchy+Assets (15%) | Live 3D Viewport (35%) | CodeDrawer+Timeline+Profiler+InputMap (29%) | Inspector+Agents+MoCap (21%, >=260px @ 1280w)
+        # Left Hierarchy+Assets (15%) | Live 3D Viewport (35%) | CodeDrawer+GraphInspector+AudioDeck+FlintGym+Timeline+Profiler+InputMap (29%) | Inspector+Agents+Lookdev+MoCap (21%)
         var s_left = d.split_node(
             vp, DOCK_SPLIT_H, Float32(0.15), _str_list2(PANEL_HIERARCHY, PANEL_ASSET_BROWSER), place_new_first=True
         )
@@ -163,27 +220,44 @@ def build_workspace_dockspace(preset_id: Int, dock_style_v2: Bool = True) -> Doc
             s_left[1],
             DOCK_SPLIT_H,
             Float32(0.412),
-            _str_list4(PANEL_CODE_DRAWER, PANEL_TIMELINE, PANEL_PROFILER, PANEL_INPUT_MAP),
+            _str_list7(
+                PANEL_CODE_DRAWER,
+                PANEL_GRAPH_INSPECTOR,
+                PANEL_AUDIO_DECK,
+                PANEL_FLINTGYM,
+                PANEL_TIMELINE,
+                PANEL_PROFILER,
+                PANEL_INPUT_MAP,
+            ),
             place_new_first=False,
         )
         _ = d.split_node(
-            s_code[1], DOCK_SPLIT_H, Float32(0.58), _str_list3(PANEL_INSPECTOR, PANEL_AGENTS, PANEL_MOCAP), place_new_first=False
+            s_code[1], DOCK_SPLIT_H, Float32(0.58), _str_list4(PANEL_INSPECTOR, PANEL_AGENTS, PANEL_FLOOK_DRAWER, PANEL_MOCAP), place_new_first=False
         )
         return d^
 
     if preset_id == WORKSPACE_LOOKDEV:
-        # Left Hierarchy (16.5%) | Full-height Lookdev 3D Viewport + collapsed bottom drawer | Right Material Inspector+Agents+MoCap (23.4%)
+        # Left Hierarchy (16.5%) | Full-height Lookdev 3D Viewport + collapsed bottom drawer | Right Lookdev(.flook)+Inspector+Agents+MoCap (23.4%)
         var s_left = d.split_node(
             vp, DOCK_SPLIT_H, Float32(0.165), _str_list2(PANEL_HIERARCHY, PANEL_OUTLINER), place_new_first=True
         )
         var s_right = d.split_node(
-            s_left[1], DOCK_SPLIT_H, Float32(0.72), _str_list3(PANEL_INSPECTOR, PANEL_AGENTS, PANEL_MOCAP), place_new_first=False
+            s_left[1], DOCK_SPLIT_H, Float32(0.72), _str_list4(PANEL_INSPECTOR, PANEL_FLOOK_DRAWER, PANEL_AGENTS, PANEL_MOCAP), place_new_first=False
         )
         var s_bot = d.split_node(
             s_right[0],
             DOCK_SPLIT_V,
             Float32(0.78),
-            _str_list5(PANEL_ASSET_BROWSER, PANEL_TIMELINE, PANEL_PROFILER, PANEL_CODE_DRAWER, PANEL_INPUT_MAP),
+            _str_list8(
+                PANEL_ASSET_BROWSER,
+                PANEL_AUDIO_DECK,
+                PANEL_GRAPH_INSPECTOR,
+                PANEL_FLINTGYM,
+                PANEL_TIMELINE,
+                PANEL_PROFILER,
+                PANEL_CODE_DRAWER,
+                PANEL_INPUT_MAP,
+            ),
             place_new_first=False,
         )
         if dock_style_v2 and s_bot[1] >= 0:
@@ -196,10 +270,14 @@ def build_workspace_dockspace(preset_id: Int, dock_style_v2: Bool = True) -> Doc
             vp,
             DOCK_SPLIT_V,
             Float32(0.92),
-            _str_list8(
+            _str_list12(
                 PANEL_ASSET_BROWSER,
                 PANEL_PROFILER,
                 PANEL_TIMELINE,
+                PANEL_AUDIO_DECK,
+                PANEL_GRAPH_INSPECTOR,
+                PANEL_FLINTGYM,
+                PANEL_FLOOK_DRAWER,
                 PANEL_HIERARCHY,
                 PANEL_INSPECTOR,
                 PANEL_AGENTS,
@@ -213,18 +291,27 @@ def build_workspace_dockspace(preset_id: Int, dock_style_v2: Bool = True) -> Doc
         return d^
 
     # Default: WORKSPACE_EDIT
-    # Left Hierarchy (19%) | Center (Viewport 73% / AssetBrowser+Timeline+Profiler+CodeDrawer+InputMap 27%) | Right Inspector+Agents+MoCap (23.9%)
+    # Left Hierarchy (19%) | Center (Viewport 73% / AssetBrowser+AudioDeck+GraphInspector+FlintGym+Timeline+Profiler+CodeDrawer+InputMap 27%) | Right Inspector+Lookdev+Agents+MoCap (23.9%)
     var s_left = d.split_node(
         vp, DOCK_SPLIT_H, Float32(0.19), _str_list2(PANEL_HIERARCHY, PANEL_OUTLINER), place_new_first=True
     )
     var s_right = d.split_node(
-        s_left[1], DOCK_SPLIT_H, Float32(0.705), _str_list3(PANEL_INSPECTOR, PANEL_AGENTS, PANEL_MOCAP), place_new_first=False
+        s_left[1], DOCK_SPLIT_H, Float32(0.705), _str_list4(PANEL_INSPECTOR, PANEL_FLOOK_DRAWER, PANEL_AGENTS, PANEL_MOCAP), place_new_first=False
     )
     _ = d.split_node(
         s_right[0],
         DOCK_SPLIT_V,
         Float32(0.73),
-        _str_list5(PANEL_ASSET_BROWSER, PANEL_TIMELINE, PANEL_PROFILER, PANEL_CODE_DRAWER, PANEL_INPUT_MAP),
+        _str_list8(
+            PANEL_ASSET_BROWSER,
+            PANEL_AUDIO_DECK,
+            PANEL_GRAPH_INSPECTOR,
+            PANEL_FLINTGYM,
+            PANEL_TIMELINE,
+            PANEL_PROFILER,
+            PANEL_CODE_DRAWER,
+            PANEL_INPUT_MAP,
+        ),
         place_new_first=False,
     )
     return d^
@@ -305,8 +392,33 @@ struct WorkspacePresetManager(Copyable, Movable):
         return self.apply_preset(target, dock, root_rect, save_previous=False)
 
     @staticmethod
+    def _ensure_tab_next_to(mut dock: DockSpace, panel_name: String, sibling_name: String):
+        """Appends `panel_name` to `sibling_name`'s `DOCK_TABS` host if missing (upgrades persisted layouts)."""
+        if dock.find_panel(panel_name)[0] >= 0:
+            return
+        var sib = dock.find_panel(sibling_name)
+        var nid = sib[0]
+        if nid >= 0 and nid < len(dock.nodes) and dock.nodes[nid].kind == DOCK_TABS:
+            dock.nodes[nid].tabs.append(panel_name)
+
+    @staticmethod
+    def ensure_studio_deck_tabs(mut dock: DockSpace):
+        """Upgrades legacy/persisted `DockSpace` trees so all Studio Creative & Debug Decks exist."""
+        Self._ensure_tab_next_to(dock, PANEL_AUDIO_DECK, PANEL_ASSET_BROWSER)
+        Self._ensure_tab_next_to(dock, PANEL_GRAPH_INSPECTOR, PANEL_ASSET_BROWSER)
+        Self._ensure_tab_next_to(dock, PANEL_FLINTGYM, PANEL_ASSET_BROWSER)
+        Self._ensure_tab_next_to(dock, PANEL_FLOOK_DRAWER, PANEL_INSPECTOR)
+
+    @staticmethod
     def ensure_panel_visible(mut dock: DockSpace, panel_name: String) -> Bool:
         """Activates `panel_name`'s tab and uncollapses its host `DOCK_TABS` node if collapsed."""
+        if (
+            panel_name == PANEL_AUDIO_DECK
+            or panel_name == PANEL_GRAPH_INSPECTOR
+            or panel_name == PANEL_FLINTGYM
+            or panel_name == PANEL_FLOOK_DRAWER
+        ):
+            Self.ensure_studio_deck_tabs(dock)
         var info = dock.find_panel(panel_name)
         var nid = info[0]
         if nid < 0 or nid >= len(dock.nodes):

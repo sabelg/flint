@@ -132,6 +132,7 @@ comptime PANEL_ACT_DIRECTOR_NEXT: UInt8 = 23  # dispatch next ready Director DAG
 comptime PANEL_ACT_DIRECTOR_ROLLBACK: UInt8 = 24  # roll back active Director stage to checkpoint
 comptime PANEL_ACT_RUN_CRITIC: UInt8 = 25  # run live AgentCritic quality gate verification
 comptime PANEL_ACT_MEMORY_SAVE: UInt8 = 26  # persist AgentMemoryStore to .flint/memory/
+comptime PANEL_ACT_TOGGLE_AB_WIPE: UInt8 = 27  # toggle .flook A/B viewport split-wipe curtain
 
 comptime _KEY_ENTER: Int = 257
 comptime _KEY_BACKSPACE: Int = 259
@@ -669,14 +670,21 @@ struct AgentMissionControlPanel(Copyable, Movable):
                 )
                 if critic_remediation.byte_length() > 0:
                     q_txt += " " + critic_remediation
-                var v_w = Float32(52.0)
+                var v_w = Float32(48.0)
                 var vx = inner_x + inner_w - v_w - Float32(4.0)
                 var v_hov = _hit_rect(mx, my, vx, row_y, v_w, row_h)
                 dl.add_rect(vx, row_y, v_w, row_h, theme.l3_hover if v_hov else theme.l2_card, theme.radius_sm, Float32(1.0), q_col)
-                _draw_text_mid(dl, font_slot, font, "Verify", vx + Float32(9.0), row_y, row_h, Float32(9.5), q_col)
+                _draw_text_mid(dl, font_slot, font, "Verify", vx + Float32(7.0), row_y, row_h, Float32(9.5), q_col)
                 if click and v_hov:
                     actions.append(AgentPanelAction(PANEL_ACT_RUN_CRITIC))
-                _draw_text_mid(dl, font_slot, font, _truncate_text(q_txt, max(10, Int((vx - inner_x - Float32(8.0)) / Float32(5.6)))), inner_x + Float32(6.0), row_y, row_h, Float32(9.5), q_col)
+                var ab_w = Float32(36.0)
+                var abx = vx - ab_w - Float32(4.0)
+                var ab_hov = _hit_rect(mx, my, abx, row_y, ab_w, row_h)
+                dl.add_rect(abx, row_y, ab_w, row_h, theme.l3_hover if ab_hov else theme.l2_card, theme.radius_sm, Float32(1.0), theme.accent_primary)
+                _draw_text_mid(dl, font_slot, font, "A/B", abx + Float32(8.0), row_y, row_h, Float32(9.2), theme.accent_primary)
+                if click and ab_hov:
+                    actions.append(AgentPanelAction(PANEL_ACT_TOGGLE_AB_WIPE))
+                _draw_text_mid(dl, font_slot, font, _truncate_text(q_txt, max(8, Int((abx - inner_x - Float32(8.0)) / Float32(5.6)))), inner_x + Float32(6.0), row_y, row_h, Float32(9.5), q_col)
             else:
                 # Persistent .flint/memory/ summary + Save button
                 var m_txt = (

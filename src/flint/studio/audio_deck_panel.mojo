@@ -1,0 +1,826 @@
+"""Docked Studio `Cycles` Live-Coding Deck, Soundscape Mixer & Audio Copilot DSP Analyzer
+(`flint.studio.audio_deck_panel`).
+
+Pure-Mojo 1.2 Studio panel backing `PANEL_AUDIO_DECK` and Audio Copilot MCP v2 tools
+(`audio.eval_cycles_pattern`, `audio.inspect_spectrum_lufs`):
+  - Tab 0 (`Cycles`): Tidal-style pattern deck backed by `flint.cycles.script.run_program` &
+    `flint.cycles.synth.CyclesEngine`, cycle/beat phase ring (`PRIM_ARC`), BPM/cutoff controls,
+    live 8-band Hann-windowed `fft_radix2` spectrum analyzer, and ITU-R BS.1770-4 LUFS meter.
+  - Tab 1 (`Mixer`): 6-bus channel strips (`Master`, `SFX`, `Music`, `Voice`, `Ambience`, `UI`)
+    with gain/mute/solo controls plus FOA Ambisonics binaural toggle, `BiomeWeatherState`
+    (wind/rain/biome), and acoustic portal openness / Sabine RT60 controls.
+  - Tab 2 (`Foley/FOA`): 1-click zero-WAV SIMD8 `ModalFoleyBank` audition pads (`Wood`, `Steel`,
+    `Stone`, `Glass`, `Ceramic`, `Water`) + acoustic portal transmission preview.
+"""
+from std.collections import List
+from std.math import abs, cos, isfinite, log10, max, min, sqrt
+from flint.app.engine_app import Resource
+from flint.assets.json_write import json_quote
+from flint.audio.ambisonics import FoaBus
+from flint.audio.biome_soundscape import BiomeSoundscapeGenerator, BiomeWeatherState
+from flint.audio.convolution import fft_radix2
+from flint.audio.foley import (
+    FOLEY_MAT_CERAMIC,
+    FOLEY_MAT_GLASS,
+    FOLEY_MAT_STEEL,
+    FOLEY_MAT_STONE,
+    FOLEY_MAT_WATER,
+    FOLEY_MAT_WOOD,
+)
+from flint.audio.server import (
+    BUS_AMBIENCE,
+    BUS_MASTER,
+    BUS_MUSIC,
+    BUS_SFX,
+    BUS_UI,
+    BUS_VOICE,
+    DEFAULT_BUS_COUNT,
+    AudioServer,
+    KWeightedLufsMeter,
+)
+from flint.cycles.script import run_program
+from flint.cycles.synth import CyclesEngine
+from flint.render.font import SdfFont
+from flint.ui.context import UiContext
+from flint.ui.draw_list import UI_FLAG_BORDER, UI_FLAG_TOP_BEVEL, UiDrawList
+from flint.ui.flexbox_dock import RectF
+from flint.ui.theme import StudioTheme, rgba8, rgba8_with_alpha
+
+comptime AUDIO_TAB_CYCLES: Int = 0
+comptime AUDIO_TAB_MIXER: Int = 1
+comptime AUDIO_TAB_FOLEY: Int = 2
+
+comptime AUDIO_ACT_NONE: Int = 0
+comptime AUDIO_ACT_EVAL_CYCLES: Int = 1
+comptime AUDIO_ACT_MIXER_CHANGED: Int = 2
+comptime AUDIO_ACT_AUDITION_FOLEY: Int = 3
+comptime AUDIO_ACT_INSPECT_SPECTRUM: Int = 4
+
+comptime AUDIO_SPECTRUM_BANDS: Int = 8
+comptime _TWO_PI_F32: Float32 = 6.28318530718
+
+
+def _ad_fmt_1dp(v: Float32) -> String:
+    var c = v if isfinite(v) else Float32(0.0)
+    var neg = c < Float32(0.0)
+    var av = -c if neg else c
+    var scaled = Int(av * Float32(10.0) + Float32(0.5))
+    return ("-" if neg else "") + String(scaled // 10) + "." + String(scaled % 10)
+
+
+def _ad_fmt_2dp(v: Float32) -> String:
+    var c = v if isfinite(v) else Float32(0.0)
+    var neg = c < Float32(0.0)
+    var av = -c if neg else c
+    var scaled = Int(av * Float32(100.0) + Float32(0.5))
+    var frac = scaled % 100
+    var fs = ("0" + String(frac)) if frac < 10 else String(frac)
+    return ("-" if neg else "") + String(scaled // 100) + "." + fs
+
+
+def _ad_draw_text(
+    mut dl: UiDrawList,
+    font_slot: Int,
+    font: SdfFont,
+    text: String,
+    x: Float32,
+    y: Float32,
+    size_px: Float32,
+    color: UInt32,
+):
+    if text.byte_length() == 0:
+        return
+    if font.valid:
+        dl.add_text(font_slot, font, text, x, y + size_px * Float32(0.82), size_px, color)
+    else:
+        dl.add_rect(
+            x,
+            y + size_px * Float32(0.22),
+            Float32(text.byte_length()) * size_px * Float32(0.50),
+            size_px * Float32(0.56),
+            rgba8_with_alpha(color, 110),
+            Float32(1.5),
+        )
+
+
+def _ad_hit(mx: Float32, my: Float32, x: Float32, y: Float32, w: Float32, h: Float32) -> Bool:
+    return mx >= x and mx <= x + w and my >= y and my <= y + h
+
+
+struct AudioSpectrumLufsReport(Copyable, Movable):
+    """Real Hann-windowed FFT 8-band spectrum, BS.1770-4 LUFS & clipping diagnostics."""
+    var sample_rate: Int
+    var frames_analyzed: Int
+    var fft_size: Int
+    var band_energies: List[Float32]  # 8 log-spaced bands: Sub, Bass, LowMid, Mid, HiMid, Pres, Bril, Air
+    var sub_energy: Float32
+    var mid_energy: Float32
+    var high_energy: Float32
+    var spectral_centroid_hz: Float32
+    var momentary_lufs: Float32
+    var integrated_lufs: Float32
+    var rms_db: Float32
+    var true_peak_dbtp: Float32
+    var crest_factor_db: Float32
+    var stereo_correlation: Float32
+    var clipping_samples: Int
+    var nan_samples: Int
+    var silence_ratio: Float32
+
+    def __init__(out self, sample_rate: Int = 48000):
+        self.sample_rate = max(8000, sample_rate)
+        self.frames_analyzed = 0
+        self.fft_size = 1024
+        self.band_energies = List[Float32](length=AUDIO_SPECTRUM_BANDS, fill=Float32(0.0))
+        self.sub_energy = Float32(0.0)
+        self.mid_energy = Float32(0.0)
+        self.high_energy = Float32(0.0)
+        self.spectral_centroid_hz = Float32(0.0)
+        self.momentary_lufs = Float32(-100.0)
+        self.integrated_lufs = Float32(-100.0)
+        self.rms_db = Float32(-100.0)
+        self.true_peak_dbtp = Float32(-100.0)
+        self.crest_factor_db = Float32(0.0)
+        self.stereo_correlation = Float32(1.0)
+        self.clipping_samples = 0
+        self.nan_samples = 0
+        self.silence_ratio = Float32(1.0)
+
+    def has_clipping(self) -> Bool:
+        return self.clipping_samples > 0 or self.true_peak_dbtp > Float32(-0.05)
+
+    def to_json(self) -> String:
+        var bands_s = String("[")
+        for i in range(len(self.band_energies)):
+            if i > 0:
+                bands_s += ","
+            bands_s += _ad_fmt_2dp(self.band_energies[i])
+        bands_s += "]"
+        return (
+            '{"sample_rate":' + String(self.sample_rate)
+            + ',"frames_analyzed":' + String(self.frames_analyzed)
+            + ',"fft_size":' + String(self.fft_size)
+            + ',"band_energies":' + bands_s
+            + ',"sub_energy":' + _ad_fmt_2dp(self.sub_energy)
+            + ',"mid_energy":' + _ad_fmt_2dp(self.mid_energy)
+            + ',"high_energy":' + _ad_fmt_2dp(self.high_energy)
+            + ',"spectral_centroid_hz":' + _ad_fmt_1dp(self.spectral_centroid_hz)
+            + ',"momentary_lufs":' + _ad_fmt_2dp(self.momentary_lufs)
+            + ',"integrated_lufs":' + _ad_fmt_2dp(self.integrated_lufs)
+            + ',"rms_db":' + _ad_fmt_2dp(self.rms_db)
+            + ',"true_peak_dbtp":' + _ad_fmt_2dp(self.true_peak_dbtp)
+            + ',"crest_factor_db":' + _ad_fmt_2dp(self.crest_factor_db)
+            + ',"stereo_correlation":' + _ad_fmt_2dp(self.stereo_correlation)
+            + ',"clipping_samples":' + String(self.clipping_samples)
+            + ',"nan_samples":' + String(self.nan_samples)
+            + ',"clipping":' + ("true" if self.has_clipping() else "false")
+            + ',"silence_ratio":' + _ad_fmt_2dp(self.silence_ratio)
+            + "}"
+        )
+
+
+@no_inline
+def analyze_pcm_spectrum_lufs(
+    pcm_lr: List[Float32],
+    sample_rate: Int = 48000,
+    fft_size: Int = 1024,
+) -> AudioSpectrumLufsReport:
+    """Computes real Hann-windowed `fft_radix2` 8-band energy, BS.1770-4 LUFS, true peak,
+    spectral centroid, stereo correlation, and clipping/NaN counts over interleaved stereo PCM."""
+    var sr = max(8000, sample_rate)
+    var rep = AudioSpectrumLufsReport(sr)
+    var n_frames = len(pcm_lr) // 2
+    rep.frames_analyzed = n_frames
+    var n_fft = 1024
+    if fft_size == 256 or fft_size == 512 or fft_size == 1024 or fft_size == 2048:
+        n_fft = fft_size
+    rep.fft_size = n_fft
+    if n_frames <= 0:
+        return rep^
+
+    var meter = KWeightedLufsMeter(sr)
+    var sum_sq = Float64(0.0)
+    var peak_abs = Float32(0.0)
+    var corr_num = Float64(0.0)
+    var corr_ll = Float64(0.0)
+    var corr_rr = Float64(0.0)
+    var silent_frames = 0
+    var clip_count = 0
+    var nan_count = 0
+
+    for f in range(n_frames):
+        var l = pcm_lr[f * 2]
+        var r = pcm_lr[f * 2 + 1]
+        if not isfinite(l):
+            nan_count += 1
+            l = Float32(0.0)
+        if not isfinite(r):
+            nan_count += 1
+            r = Float32(0.0)
+        var al = abs(l)
+        var ar = abs(r)
+        if al >= Float32(0.999) or ar >= Float32(0.999):
+            clip_count += 1
+        if al > peak_abs:
+            peak_abs = al
+        if ar > peak_abs:
+            peak_abs = ar
+        if al < Float32(1.0e-4) and ar < Float32(1.0e-4):
+            silent_frames += 1
+        var dl = Float64(l)
+        var dr = Float64(r)
+        sum_sq += 0.5 * (dl * dl + dr * dr)
+        corr_num += dl * dr
+        corr_ll += dl * dl
+        corr_rr += dr * dr
+        meter.process_frame(l, r)
+
+    rep.clipping_samples = clip_count
+    rep.nan_samples = nan_count
+    rep.silence_ratio = Float32(silent_frames) / Float32(max(1, n_frames))
+    rep.momentary_lufs = meter.momentary_lufs()
+    rep.integrated_lufs = meter.integrated_lufs()
+
+    var mean_sq = sum_sq / Float64(max(1, n_frames))
+    if mean_sq > 1.0e-12:
+        rep.rms_db = Float32(10.0 * log10(mean_sq))
+    if peak_abs > Float32(1.0e-6):
+        rep.true_peak_dbtp = Float32(20.0 * log10(Float64(peak_abs)))
+    rep.crest_factor_db = max(Float32(0.0), rep.true_peak_dbtp - rep.rms_db)
+    var corr_den = sqrt(corr_ll * corr_rr)
+    if corr_den > 1.0e-12:
+        rep.stereo_correlation = Float32(max(-1.0, min(1.0, corr_num / corr_den)))
+
+    # Multi-hop Hann-windowed STFT using pure-Mojo `fft_radix2`
+    var half_n = n_fft // 2
+    var mag_accum = List[Float64](length=half_n, fill=0.0)
+    var hop = max(n_fft // 2, (n_frames - n_fft) // 8 if n_frames > n_fft * 4 else n_fft // 2)
+    var re = List[Float32](length=n_fft, fill=Float32(0.0))
+    var im = List[Float32](length=n_fft, fill=Float32(0.0))
+    var win_count = 0
+    var start = 0
+    while start < n_frames and win_count < 16:
+        for k in range(n_fft):
+            var idx = start + k
+            var mono = Float32(0.0)
+            if idx < n_frames:
+                var l = pcm_lr[idx * 2]
+                var r = pcm_lr[idx * 2 + 1]
+                if isfinite(l) and isfinite(r):
+                    mono = Float32(0.5) * (l + r)
+            var hann = Float32(0.5) * (Float32(1.0) - cos(_TWO_PI_F32 * Float32(k) / Float32(n_fft)))
+            re[k] = mono * hann
+            im[k] = Float32(0.0)
+        fft_radix2(re, im, inverse=False)
+        var inv_n = Float64(1.0) / Float64(n_fft)
+        for b in range(half_n):
+            var m = sqrt(Float64(re[b]) * Float64(re[b]) + Float64(im[b]) * Float64(im[b])) * inv_n
+            mag_accum[b] += m
+        win_count += 1
+        start += hop
+
+    if win_count > 0:
+        var inv_w = 1.0 / Float64(win_count)
+        var bin_hz = Float64(sr) / Float64(n_fft)
+        # 8 logarithmic frequency edges: 20, 60, 250, 500, 2000, 4000, 6000, 12000, 20000 Hz
+        var edges = [20.0, 60.0, 250.0, 500.0, 2000.0, 4000.0, 6000.0, 12000.0, 20000.0]
+        var band_sum = List[Float64](length=AUDIO_SPECTRUM_BANDS, fill=0.0)
+        var total_mag = 0.0
+        var weighted_hz = 0.0
+        for b in range(1, half_n):
+            var mag = mag_accum[b] * inv_w
+            var hz = Float64(b) * bin_hz
+            total_mag += mag
+            weighted_hz += mag * hz
+            for bi in range(AUDIO_SPECTRUM_BANDS):
+                if hz >= edges[bi] and hz < edges[bi + 1]:
+                    band_sum[bi] += mag * mag
+                    break
+        if total_mag > 1.0e-12:
+            rep.spectral_centroid_hz = Float32(weighted_hz / total_mag)
+        # Convert RMS band power into perceptually scaled [0..1] display levels (and normalized ratios)
+        var raw_tot = 1.0e-12
+        for bi in range(AUDIO_SPECTRUM_BANDS):
+            raw_tot += band_sum[bi]
+            var rms_b = sqrt(band_sum[bi])
+            var scaled = min(Float32(1.0), Float32(rms_b * 12.0))
+            rep.band_energies[bi] = scaled
+        rep.sub_energy = Float32((band_sum[0] + band_sum[1]) / raw_tot)
+        rep.mid_energy = Float32((band_sum[2] + band_sum[3] + band_sum[4]) / raw_tot)
+        rep.high_energy = Float32((band_sum[5] + band_sum[6] + band_sum[7]) / raw_tot)
+
+    return rep^
+
+
+struct AudioDeckAction(Copyable, Movable):
+    """Typed user interaction emitted by `draw_audio_deck_panel`."""
+    var kind: Int
+    var foley_material_id: Int
+    var cycles_code: String
+
+    def __init__(out self, kind: Int = AUDIO_ACT_NONE, foley_material_id: Int = FOLEY_MAT_WOOD):
+        self.kind = kind
+        self.foley_material_id = foley_material_id
+        self.cycles_code = String("")
+
+
+struct AudioDeckPanelState(Copyable, Movable, Resource):
+    """Live ECS resource backing `PANEL_AUDIO_DECK` and Audio Copilot MCP v2 tools."""
+    comptime RESOURCE_ID: UInt64 = UInt64(0x464C545F41554444)
+
+    var active_tab: Int
+    var cycles_code: String
+    var active_stem_id: Int
+    var bpm: Float32
+    var swing: Float32
+    var cutoff_scale: Float32
+    var cycle_phase: Float32
+    var beat_phase: Float32
+    var is_playing: Bool
+    var last_parse_ok: Bool
+    var last_error: String
+    var eval_count: Int
+    var track_count: Int
+    var bus_gains: List[Float32]
+    var bus_muted: List[Bool]
+    var bus_solo: List[Bool]
+    var foa_binaural: Bool
+    var wind: Float32
+    var rain: Float32
+    var biome_blend: Float32
+    var portal_openness: Float32
+    var room_rt60_sec: Float32
+    var wet_mix: Float32
+    var show_acoustic_overlay: Bool
+    var last_foley_material: String
+    var foley_audition_count: Int
+    var last_report: AudioSpectrumLufsReport
+    var dirty_audio_sync: Bool
+
+    def __init__(out self):
+        self.active_tab = AUDIO_TAB_CYCLES
+        self.cycles_code = String('d1 $ s "bd sn hh*4" # gain 0.85')
+        self.active_stem_id = -1
+        self.bpm = Float32(120.0)
+        self.swing = Float32(0.0)
+        self.cutoff_scale = Float32(1.0)
+        self.cycle_phase = Float32(0.0)
+        self.beat_phase = Float32(0.0)
+        self.is_playing = True
+        self.last_parse_ok = True
+        self.last_error = String("")
+        self.eval_count = 0
+        self.track_count = 1
+        self.bus_gains = List[Float32](length=DEFAULT_BUS_COUNT, fill=Float32(1.0))
+        self.bus_muted = List[Bool](length=DEFAULT_BUS_COUNT, fill=False)
+        self.bus_solo = List[Bool](length=DEFAULT_BUS_COUNT, fill=False)
+        self.foa_binaural = True
+        self.wind = Float32(0.35)
+        self.rain = Float32(0.20)
+        self.biome_blend = Float32(0.50)
+        self.portal_openness = Float32(0.85)
+        self.room_rt60_sec = Float32(1.25)
+        self.wet_mix = Float32(0.30)
+        self.show_acoustic_overlay = True
+        self.last_foley_material = String("Wood")
+        self.foley_audition_count = 0
+        self.last_report = AudioSpectrumLufsReport(48000)
+        self.dirty_audio_sync = True
+
+    def eval_and_analyze_cycles(
+        mut self,
+        code: String,
+        bpm: Float32 = -1.0,
+        duration_sec: Float32 = 0.5,
+        sample_rate: Int = 48000,
+    ) -> Tuple[Bool, String]:
+        """Parses a `Cycles` live-coding script via `run_program`, synthesizes deterministic audio
+        via `CyclesEngine`, and computes real Hann-FFT band energies + BS.1770 LUFS diagnostics."""
+        var prog = run_program(code)
+        if len(prog.errors) > 0:
+            self.last_parse_ok = False
+            self.last_error = prog.errors[0]
+            return (False, self.last_error)
+
+        self.cycles_code = code
+        if bpm > Float32(20.0) and isfinite(bpm):
+            self.bpm = max(Float32(30.0), min(Float32(300.0), bpm))
+        elif prog.cps_set and prog.cps > 0.0:
+            self.bpm = max(Float32(30.0), min(Float32(300.0), Float32(prog.cps * 240.0)))
+        self.track_count = len(prog.tracks)
+        self.last_parse_ok = True
+        self.last_error = String("")
+        self.eval_count += 1
+        self.dirty_audio_sync = True
+
+        # Deterministic offline synth + real FFT/BS.1770 analysis
+        var sr = max(8000, sample_rate)
+        var dur = max(Float32(0.08), min(Float32(4.0), duration_sec))
+        var n_frames = max(1024, Int(dur * Float32(sr)))
+        var eng = CyclesEngine(sr)
+        eng.set_cps(Float64(self.bpm) / 240.0)
+        eng.set_live_modulation(self.bus_gains[BUS_MUSIC], self.cutoff_scale)
+        _ = eng.load_program(prog^)
+        var pcm = eng.render(n_frames)
+        self.cycle_phase = Float32(eng.now().to_float())
+        self.beat_phase = Float32((eng.now().to_float() * 4.0) % 1.0)
+        self.last_report = analyze_pcm_spectrum_lufs(pcm, sr, 1024)
+        return (True, String(""))
+
+    def inspect_mix_spectrum_lufs(
+        mut self,
+        duration_sec: Float32 = 0.5,
+        sample_rate: Int = 48000,
+        include_biome: Bool = True,
+    ) -> AudioSpectrumLufsReport:
+        """Renders the active Cycles pattern + FOA Biome soundscape mix deterministically and
+        returns real FFT spectrum bands, BS.1770 LUFS loudness, and clipping diagnostics."""
+        var sr = max(8000, sample_rate)
+        var dur = max(Float32(0.08), min(Float32(4.0), duration_sec))
+        var n_frames = max(1024, Int(dur * Float32(sr)))
+        var master_gain = Float32(0.0) if self.bus_muted[BUS_MASTER] else self.bus_gains[BUS_MASTER]
+        var music_gain = Float32(0.0) if self.bus_muted[BUS_MUSIC] else self.bus_gains[BUS_MUSIC]
+        var amb_gain = Float32(0.0) if self.bus_muted[BUS_AMBIENCE] else self.bus_gains[BUS_AMBIENCE]
+
+        var pcm = List[Float32](length=n_frames * 2, fill=Float32(0.0))
+        if self.cycles_code.byte_length() > 0 and music_gain > Float32(0.0):
+            var eng = CyclesEngine(sr)
+            eng.set_cps(Float64(self.bpm) / 240.0)
+            eng.set_live_modulation(music_gain, self.cutoff_scale)
+            var errs = eng.load(self.cycles_code)
+            if len(errs) == 0:
+                var cyc = eng.render(n_frames)
+                var lim = min(len(pcm), len(cyc))
+                for i in range(lim):
+                    pcm[i] += cyc[i]
+
+        if include_biome and amb_gain > Float32(0.0) and (self.wind > Float32(0.01) or self.rain > Float32(0.01)):
+            var weather = BiomeWeatherState()
+            weather.wind_speed_mps = self.wind * Float32(25.0)
+            weather.rain_intensity = self.rain
+            weather.foliage_density = self.biome_blend
+            weather.wetness = min(Float32(1.0), self.rain * Float32(0.85))
+            var gen = BiomeSoundscapeGenerator(Float32(sr), UInt64(1337))
+            var blk = 256
+            var pos = 0
+            while pos < n_frames:
+                var chunk = min(blk, n_frames - pos)
+                var foa = FoaBus(chunk)
+                gen.render_foa(weather, foa)
+                for f in range(chunk):
+                    # Decode FOA W/Y into stereo L/R (cardioid mid/side; interleaved [W, Y, Z, X])
+                    var w = foa.samples[f * 4 + 0]
+                    var y = foa.samples[f * 4 + 1]
+                    pcm[(pos + f) * 2] += (w + y * Float32(0.7071)) * amb_gain * Float32(0.5)
+                    pcm[(pos + f) * 2 + 1] += (w - y * Float32(0.7071)) * amb_gain * Float32(0.5)
+                pos += chunk
+
+        if master_gain != Float32(1.0):
+            for i in range(len(pcm)):
+                pcm[i] *= master_gain
+
+        self.last_report = analyze_pcm_spectrum_lufs(pcm, sr, 1024)
+        return self.last_report.copy()
+
+    def sync_to_audio_server(mut self, mut srv: AudioServer):
+        """Pushes live deck state (Cycles stem, 6-bus mixer, FOA biome weather) into `AudioServer`
+        and pulls live `AudioReactiveTelemetry` back into the deck."""
+        if self.dirty_audio_sync:
+            if self.cycles_code.byte_length() > 0 and self.last_parse_ok:
+                if self.active_stem_id < 0:
+                    self.active_stem_id = srv.add_cycles_stem(self.cycles_code, BUS_MUSIC)
+                else:
+                    srv.transition_cycles_stem(self.active_stem_id, self.cycles_code, Float32(0.5))
+                _ = srv.set_cycles_stem_params(
+                    self.active_stem_id,
+                    self.bus_gains[BUS_MUSIC],
+                    self.bpm / Float32(240.0),
+                    self.cutoff_scale,
+                )
+            var any_solo = False
+            for b in range(DEFAULT_BUS_COUNT):
+                if self.bus_solo[b]:
+                    any_solo = True
+                    break
+            for b in range(DEFAULT_BUS_COUNT):
+                var eff_mute = self.bus_muted[b] or (any_solo and b != BUS_MASTER and not self.bus_solo[b])
+                _ = srv.set_bus_gain(b, self.bus_gains[b])
+                _ = srv.set_bus_mute(b, eff_mute)
+            _ = srv.set_foa_binaural(self.foa_binaural)
+            var weather = BiomeWeatherState()
+            weather.wind_speed_mps = self.wind * Float32(25.0)
+            weather.rain_intensity = self.rain
+            weather.foliage_density = self.biome_blend
+            weather.wetness = min(Float32(1.0), self.rain * Float32(0.85))
+            _ = srv.set_biome_weather(weather, enabled=True, gain=self.bus_gains[BUS_AMBIENCE])
+            self.dirty_audio_sync = False
+
+        # Pull live telemetry when server has active audio
+        var tel = srv.reactive_telemetry()
+        if tel.cycle_phase > Float32(0.0) or tel.bpm_phase > Float32(0.0):
+            self.cycle_phase = tel.cycle_phase
+            self.beat_phase = tel.bpm_phase
+        if tel.momentary_lufs > Float32(-99.0):
+            self.last_report.momentary_lufs = tel.momentary_lufs
+            self.last_report.integrated_lufs = tel.integrated_lufs
+        if tel.active_rt60_sec > Float32(0.01):
+            self.room_rt60_sec = tel.active_rt60_sec
+
+
+def _bus_label(idx: Int) -> String:
+    if idx == BUS_MASTER: return "Master"
+    if idx == BUS_SFX: return "SFX"
+    if idx == BUS_MUSIC: return "Music"
+    if idx == BUS_VOICE: return "Voice"
+    if idx == BUS_AMBIENCE: return "Ambience"
+    if idx == BUS_UI: return "UI"
+    return "Bus"
+
+
+@no_inline
+def draw_audio_deck_panel(
+    mut ui: UiContext,
+    mut state: AudioDeckPanelState,
+    rect: RectF,
+    theme: StudioTheme,
+) -> AudioDeckAction:
+    """Renders docked `PANEL_AUDIO_DECK` (Cycles Deck, Soundscape Mixer, Foley/FOA) via `UiDrawList`."""
+    var act = AudioDeckAction(AUDIO_ACT_NONE)
+    if rect.w < Float32(40.0) or rect.h < Float32(40.0):
+        return act^
+
+    ref dl = ui.draw_list
+    var font_slot = ui.font_slot
+    var mx = ui.mouse_x
+    var my = ui.mouse_y
+    var click = ui.mouse_pressed_l and (not ui._blocked_by_modal())
+    var down = ui.mouse_down_l and (not ui._blocked_by_modal())
+
+    var pad = Float32(8.0)
+    var x0 = rect.x + pad
+    var y = rect.y + pad
+    var w = max(Float32(120.0), rect.w - pad * Float32(2.0))
+
+    # Top bar: Tabs + live Beat Phase Ring + BS.1770 LUFS badge
+    var hdr_h = Float32(24.0)
+    var tab_names = [String("Cycles"), String("Mixer"), String("Foley/FOA")]
+    var tx = x0
+    for ti in range(3):
+        var tw = Float32(62.0) if ti < 2 else Float32(74.0)
+        var sel = state.active_tab == ti
+        var hov = _ad_hit(mx, my, tx, y, tw, hdr_h)
+        dl.add_rect_styled(
+            tx, y, tw, hdr_h,
+            theme.accent_soft if sel else (theme.l3_hover if hov else theme.l2_card),
+            theme.accent_primary if sel else theme.border_subtle,
+            Float32(4.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER | UI_FLAG_TOP_BEVEL,
+        )
+        _ad_draw_text(
+            dl, font_slot, ui.font, tab_names[ti],
+            tx + Float32(8.0), y + Float32(5.0), Float32(11.0),
+            theme.accent_primary if sel else theme.text_primary,
+        )
+        if click and hov:
+            state.active_tab = ti
+        tx += tw + Float32(4.0)
+
+    # Beat/Cycle Phase Ring + LUFS readout on right side of header
+    var ring_cx = x0 + w - Float32(14.0)
+    var ring_cy = y + hdr_h * Float32(0.5)
+    dl.add_progress_ring(
+        ring_cx, ring_cy, Float32(9.0), Float32(2.2),
+        state.beat_phase,
+        theme.accent_primary,
+        rgba8_with_alpha(theme.text_muted, 65),
+    )
+    var lufs_s = _ad_fmt_1dp(state.last_report.integrated_lufs) + " LUFS"
+    var lufs_col = theme.status_danger if state.last_report.has_clipping() else theme.status_ok
+    if w > Float32(280.0):
+        _ad_draw_text(dl, font_slot, ui.font, lufs_s, x0 + w - Float32(102.0), y + Float32(5.0), Float32(10.5), lufs_col)
+
+    y += hdr_h + Float32(8.0)
+
+    if state.active_tab == AUDIO_TAB_CYCLES:
+        # Pattern code well
+        var code_h = Float32(44.0)
+        dl.add_rect_styled(
+            x0, y, w, code_h,
+            theme.l0_canvas,
+            theme.status_ok if state.last_parse_ok else theme.status_danger,
+            Float32(4.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER,
+        )
+        _ad_draw_text(
+            dl, font_slot, ui.font,
+            state.cycles_code if state.cycles_code.byte_length() > 0 else String("(empty pattern)"),
+            x0 + Float32(8.0), y + Float32(7.0), Float32(11.0),
+            theme.text_primary,
+        )
+        var status_line = (
+            "OK · BPM " + _ad_fmt_1dp(state.bpm) + " · Tracks " + String(state.track_count) + " · Eval #" + String(state.eval_count)
+            if state.last_parse_ok
+            else ("ERR: " + state.last_error)
+        )
+        _ad_draw_text(
+            dl, font_slot, ui.font, status_line,
+            x0 + Float32(8.0), y + Float32(25.0), Float32(9.5),
+            theme.text_secondary if state.last_parse_ok else theme.status_danger,
+        )
+        y += code_h + Float32(6.0)
+
+        # Preset chips + Eval + Analyze buttons
+        var presets = [
+            String('d1 $ s "bd sn hh*4" # gain 0.85'),
+            String('d1 $ s "bd ~ bd sn" # gain 0.80'),
+            String('d1 $ s "pad*2" # n "0 3 7 10" # gain 0.55'),
+        ]
+        var preset_labels = [String("Groove"), String("Pulse"), String("Ambient")]
+        var bx = x0
+        for pi in range(3):
+            var pw = Float32(58.0)
+            var phov = _ad_hit(mx, my, bx, y, pw, Float32(22.0))
+            dl.add_rect_styled(
+                bx, y, pw, Float32(22.0),
+                theme.l3_hover if phov else theme.l2_card,
+                theme.border_strong if phov else theme.border_subtle,
+                Float32(4.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER,
+            )
+            _ad_draw_text(dl, font_slot, ui.font, preset_labels[pi], bx + Float32(7.0), y + Float32(5.0), Float32(10.0), theme.text_primary)
+            if click and phov:
+                state.cycles_code = presets[pi]
+                act.kind = AUDIO_ACT_EVAL_CYCLES
+                act.cycles_code = presets[pi]
+            bx += pw + Float32(4.0)
+
+        var ev_w = Float32(86.0)
+        var ev_hov = _ad_hit(mx, my, bx, y, ev_w, Float32(22.0))
+        dl.add_rect_styled(
+            bx, y, ev_w, Float32(22.0),
+            theme.accent_primary if ev_hov else theme.accent_soft,
+            theme.accent_primary,
+            Float32(4.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER,
+        )
+        _ad_draw_text(
+            dl, font_slot, ui.font, "Eval Cycles",
+            bx + Float32(10.0), y + Float32(5.0), Float32(10.0),
+            theme.text_on_accent if ev_hov else theme.accent_primary,
+        )
+        if click and ev_hov:
+            act.kind = AUDIO_ACT_EVAL_CYCLES
+            act.cycles_code = state.cycles_code
+        bx += ev_w + Float32(4.0)
+
+        if bx + Float32(76.0) <= x0 + w:
+            var an_w = Float32(76.0)
+            var an_hov = _ad_hit(mx, my, bx, y, an_w, Float32(22.0))
+            dl.add_rect_styled(
+                bx, y, an_w, Float32(22.0),
+                theme.l3_hover if an_hov else theme.l2_card,
+                theme.border_subtle,
+                Float32(4.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER,
+            )
+            _ad_draw_text(dl, font_slot, ui.font, "Analyze", bx + Float32(12.0), y + Float32(5.0), Float32(10.0), theme.text_primary)
+            if click and an_hov:
+                act.kind = AUDIO_ACT_INSPECT_SPECTRUM
+        y += Float32(28.0)
+
+        # Live 8-band FFT Spectrum Bars
+        var spec_h = max(Float32(36.0), min(Float32(74.0), rect.bottom() - y - Float32(42.0)))
+        dl.add_rect(x0, y, w, spec_h, theme.l0_canvas, Float32(4.0), Float32(1.0), theme.border_subtle)
+        var bar_gap = Float32(4.0)
+        var bar_w = max(Float32(8.0), (w - Float32(12.0) - bar_gap * Float32(AUDIO_SPECTRUM_BANDS - 1)) / Float32(AUDIO_SPECTRUM_BANDS))
+        for bi in range(AUDIO_SPECTRUM_BANDS):
+            var lv = max(Float32(0.04), min(Float32(1.0), state.last_report.band_energies[bi]))
+            var bh = max(Float32(3.0), (spec_h - Float32(14.0)) * lv)
+            var b_x = x0 + Float32(6.0) + Float32(bi) * (bar_w + bar_gap)
+            var b_y = y + spec_h - Float32(6.0) - bh
+            var b_col = theme.accent_primary if bi < 3 else (theme.status_ok if bi < 6 else theme.status_warn)
+            dl.add_rect(b_x, b_y, bar_w, bh, b_col, Float32(2.0))
+        y += spec_h + Float32(6.0)
+
+        # BS.1770 LUFS Meter Bar + Peak/Clipping diagnostics
+        var meter_h = Float32(16.0)
+        dl.add_rect(x0, y, w, meter_h, theme.l0_canvas, Float32(3.0), Float32(1.0), theme.border_subtle)
+        var lufs_norm = max(Float32(0.0), min(Float32(1.0), (state.last_report.integrated_lufs + Float32(60.0)) / Float32(60.0)))
+        dl.add_rect(x0 + Float32(1.0), y + Float32(1.0), max(Float32(2.0), (w - Float32(2.0)) * lufs_norm), meter_h - Float32(2.0), lufs_col, Float32(2.0))
+        # -16 LUFS broadcast reference notch
+        var tgt_x = x0 + w * (Float32(44.0) / Float32(60.0))
+        dl.add_rect(tgt_x, y, Float32(2.0), meter_h, theme.text_primary)
+        y += meter_h + Float32(4.0)
+        var diag_txt = (
+            "Mom: " + _ad_fmt_1dp(state.last_report.momentary_lufs)
+            + " · Peak: " + _ad_fmt_1dp(state.last_report.true_peak_dbtp)
+            + " dBTP · Centroid: " + _ad_fmt_1dp(state.last_report.spectral_centroid_hz)
+            + " Hz · Clips: " + String(state.last_report.clipping_samples)
+        )
+        _ad_draw_text(dl, font_slot, ui.font, diag_txt, x0, y, Float32(9.5), theme.text_secondary)
+
+    elif state.active_tab == AUDIO_TAB_MIXER:
+        # 6-Bus Mixer Strips
+        var strip_h = Float32(20.0)
+        for b in range(DEFAULT_BUS_COUNT):
+            if y + strip_h > rect.bottom() - Float32(46.0):
+                break
+            _ad_draw_text(dl, font_slot, ui.font, _bus_label(b), x0, y + Float32(3.0), Float32(10.5), theme.text_primary)
+            var sl_x = x0 + Float32(68.0)
+            var sl_w = max(Float32(60.0), w - Float32(146.0))
+            var sl_y = y + Float32(5.0)
+            var sl_h = Float32(10.0)
+            dl.add_rect(sl_x, sl_y, sl_w, sl_h, theme.l0_canvas, Float32(3.0), Float32(1.0), theme.border_subtle)
+            var g_norm = max(Float32(0.0), min(Float32(1.0), state.bus_gains[b] / Float32(1.5)))
+            dl.add_rect(sl_x + Float32(1.0), sl_y + Float32(1.0), max(Float32(2.0), (sl_w - Float32(2.0)) * g_norm), sl_h - Float32(2.0), theme.text_muted if state.bus_muted[b] else theme.accent_primary, Float32(2.0))
+            if down and _ad_hit(mx, my, sl_x, y, sl_w, strip_h):
+                var u = max(Float32(0.0), min(Float32(1.0), (mx - sl_x) / max(Float32(1.0), sl_w)))
+                state.bus_gains[b] = u * Float32(1.5)
+                state.dirty_audio_sync = True
+                act.kind = AUDIO_ACT_MIXER_CHANGED
+
+            var m_x = sl_x + sl_w + Float32(6.0)
+            var m_hov = _ad_hit(mx, my, m_x, y + Float32(1.0), Float32(28.0), Float32(18.0))
+            dl.add_rect(m_x, y + Float32(1.0), Float32(28.0), Float32(18.0), theme.status_danger if state.bus_muted[b] else (theme.l3_hover if m_hov else theme.l2_card), Float32(3.0), Float32(1.0), theme.border_subtle)
+            _ad_draw_text(dl, font_slot, ui.font, "M", m_x + Float32(9.0), y + Float32(4.0), Float32(9.5), theme.text_on_accent if state.bus_muted[b] else theme.text_secondary)
+            if click and m_hov:
+                state.bus_muted[b] = not state.bus_muted[b]
+                state.dirty_audio_sync = True
+                act.kind = AUDIO_ACT_MIXER_CHANGED
+
+            var s_x = m_x + Float32(32.0)
+            var s_hov = _ad_hit(mx, my, s_x, y + Float32(1.0), Float32(28.0), Float32(18.0))
+            dl.add_rect(s_x, y + Float32(1.0), Float32(28.0), Float32(18.0), theme.status_warn if state.bus_solo[b] else (theme.l3_hover if s_hov else theme.l2_card), Float32(3.0), Float32(1.0), theme.border_subtle)
+            _ad_draw_text(dl, font_slot, ui.font, "S", s_x + Float32(10.0), y + Float32(4.0), Float32(9.5), theme.text_on_accent if state.bus_solo[b] else theme.text_secondary)
+            if click and s_hov:
+                state.bus_solo[b] = not state.bus_solo[b]
+                state.dirty_audio_sync = True
+                act.kind = AUDIO_ACT_MIXER_CHANGED
+
+            y += strip_h + Float32(2.0)
+
+        y += Float32(4.0)
+        # Biome / FOA / Portal controls summary bar
+        var foa_lbl = "FOA: Binaural" if state.foa_binaural else "FOA: Stereo"
+        var foa_hov = _ad_hit(mx, my, x0, y, Float32(96.0), Float32(20.0))
+        dl.add_rect(x0, y, Float32(96.0), Float32(20.0), theme.accent_soft if state.foa_binaural else theme.l2_card, Float32(4.0), Float32(1.0), theme.accent_primary if state.foa_binaural else theme.border_subtle)
+        _ad_draw_text(dl, font_slot, ui.font, foa_lbl, x0 + Float32(8.0), y + Float32(4.0), Float32(9.5), theme.accent_primary if state.foa_binaural else theme.text_secondary)
+        if click and foa_hov:
+            state.foa_binaural = not state.foa_binaural
+            state.dirty_audio_sync = True
+            act.kind = AUDIO_ACT_MIXER_CHANGED
+
+        var env_s = (
+            "Wind:" + _ad_fmt_2dp(state.wind)
+            + " Rain:" + _ad_fmt_2dp(state.rain)
+            + " Portal:" + _ad_fmt_2dp(state.portal_openness)
+            + " RT60:" + _ad_fmt_2dp(state.room_rt60_sec) + "s"
+        )
+        _ad_draw_text(dl, font_slot, ui.font, env_s, x0 + Float32(104.0), y + Float32(4.0), Float32(9.5), theme.text_secondary)
+
+    else:
+        # Tab 2: Modal Foley Audition Pads + Acoustic Portal Status
+        var mats = [
+            FOLEY_MAT_WOOD,
+            FOLEY_MAT_STEEL,
+            FOLEY_MAT_STONE,
+            FOLEY_MAT_GLASS,
+            FOLEY_MAT_CERAMIC,
+            FOLEY_MAT_WATER,
+        ]
+        var mat_names = [
+            String("Wood"),
+            String("Steel"),
+            String("Stone"),
+            String("Glass"),
+            String("Ceramic"),
+            String("Water"),
+        ]
+        var cols = 3
+        var gap = Float32(6.0)
+        var pad_w = max(Float32(48.0), (w - gap * Float32(cols - 1)) / Float32(cols))
+        var pad_h = Float32(30.0)
+        for mi in range(len(mats)):
+            var r_i = mi // cols
+            var c_i = mi % cols
+            var px = x0 + Float32(c_i) * (pad_w + gap)
+            var py = y + Float32(r_i) * (pad_h + gap)
+            var phov = _ad_hit(mx, my, px, py, pad_w, pad_h)
+            var is_last = state.last_foley_material == mat_names[mi]
+            dl.add_rect_styled(
+                px, py, pad_w, pad_h,
+                theme.accent_soft if is_last else (theme.l3_hover if phov else theme.l2_card),
+                theme.accent_primary if is_last else theme.border_subtle,
+                Float32(4.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER | UI_FLAG_TOP_BEVEL,
+            )
+            _ad_draw_text(dl, font_slot, ui.font, mat_names[mi], px + Float32(8.0), py + Float32(8.0), Float32(10.5), theme.text_primary)
+            if click and phov:
+                state.last_foley_material = mat_names[mi]
+                state.foley_audition_count += 1
+                act.kind = AUDIO_ACT_AUDITION_FOLEY
+                act.foley_material_id = mats[mi]
+
+        y += Float32(2) * (pad_h + gap) + Float32(6.0)
+        var portal_s = (
+            "Portal Openness: " + _ad_fmt_2dp(state.portal_openness)
+            + " · Sabine RT60: " + _ad_fmt_2dp(state.room_rt60_sec)
+            + "s · Auditions: " + String(state.foley_audition_count)
+        )
+        _ad_draw_text(dl, font_slot, ui.font, portal_s, x0, y, Float32(10.0), theme.text_secondary)
+
+    return act^
