@@ -11,10 +11,17 @@ Provides `PANEL_TIMELINE` supporting:
 """
 from std.collections import List
 from std.math import max, min
+from flint.anim.mocap_types import MbQuat, MbVec3, MbXform
+from flint.anim.neural_motion import (
+    NEURAL_CONTEXT_FRAMES,
+    NeuralInbetweenComponent,
+    NeuralMotionClip,
+)
 from flint.app.engine_app import Resource
 from flint.assets.json import parse_json
 from flint.assets.json_write import json_quote
-from flint.core.math import Vec3
+from flint.core.math import Quat, Vec3
+from flint.ml.neural_motion_bridge import MotionBricksWorker, make_default_soma_skeleton
 from flint.render.font import SdfFont
 from flint.ui.context import UiContext
 from flint.ui.draw_list import UI_FLAG_BORDER, UI_FLAG_TOP_BEVEL, UiDrawList
@@ -92,7 +99,7 @@ def _smoothstep(t: Float32) -> Float32:
 
 
 struct TimelineKeyframe(Copyable, Movable):
-    """Keyframe storing camera eye/target/FOV, entity pos/scale, or scalar + Hermite tangents."""
+    """Keyframe storing camera eye/target/FOV, entity pos/scale/Euler rot, or scalar + Hermite tangents."""
     var time_sec: Float32
     var v0: Float32
     var v1: Float32
@@ -103,6 +110,9 @@ struct TimelineKeyframe(Copyable, Movable):
     var fov_deg: Float32
     var interp: Int
     var label: String
+    var rot_x: Float32
+    var rot_y: Float32
+    var rot_z: Float32
 
     def __init__(
         out self,
@@ -116,6 +126,9 @@ struct TimelineKeyframe(Copyable, Movable):
         fov_deg: Float32 = 52.0,
         interp: Int = INTERP_BEZIER,
         label: String = "",
+        rot_x: Float32 = 0.0,
+        rot_y: Float32 = 0.0,
+        rot_z: Float32 = 0.0,
     ):
         self.time_sec = max(Float32(0.0), time_sec)
         self.v0 = v0
@@ -127,10 +140,13 @@ struct TimelineKeyframe(Copyable, Movable):
         self.fov_deg = fov_deg
         self.interp = interp
         self.label = label
+        self.rot_x = rot_x
+        self.rot_y = rot_y
+        self.rot_z = rot_z
 
 
 struct MotionBricksClip(Copyable, Movable):
-    """Neural motion transition clip bridging two character poses via MotionBricks."""
+    """Neural motion transition clip bridging two character poses via real `MotionBricksWorker`."""
     var clip_id: Int
     var entity_id: Int
     var start_sec: Float32
@@ -141,7 +157,9 @@ struct MotionBricksClip(Copyable, Movable):
     var seed: UInt64
     var synthesized: Bool
     var synthesized_frames: Int
+    var from_neural_model: Bool
     var pose_hash: UInt64
+    var neural_clip: NeuralMotionClip
 
     def __init__(
         out self,
@@ -164,7 +182,24 @@ struct MotionBricksClip(Copyable, Movable):
         self.seed = seed
         self.synthesized = False
         self.synthesized_frames = 0
+        self.from_neural_model = False
         self.pose_hash = UInt64(0)
+        self.neural_clip = NeuralMotionClip()
+
+    def __init__(out self, *, copy: Self):
+        self.clip_id = copy.clip_id
+        self.entity_id = copy.entity_id
+        self.start_sec = copy.start_sec
+        self.end_sec = copy.end_sec
+        self.from_pose = copy.from_pose
+        self.to_pose = copy.to_pose
+        self.foot_lock = copy.foot_lock
+        self.seed = copy.seed
+        self.synthesized = copy.synthesized
+        self.synthesized_frames = copy.synthesized_frames
+        self.from_neural_model = copy.from_neural_model
+        self.pose_hash = copy.pose_hash
+        self.neural_clip = copy.neural_clip.copy()
 
 
 struct TimelineTrack(Copyable, Movable):
@@ -227,11 +262,17 @@ struct TimelineEvalResult(Copyable, Movable):
     var cam_fov_deg: Float32
     var entity_ids: List[Int]
     var entity_positions: List[Vec3]
+    var entity_rotations: List[Quat]
     var entity_scales: List[Vec3]
     var curve_names: List[String]
     var curve_values: List[Float32]
     var active_neural_clips: List[String]
     var active_neural_blend: Float32
+    var active_neural_entity_id: Int
+    var active_neural_root_pos: Vec3
+    var active_neural_root_rot: Quat
+    var active_neural_from_model: Bool
+    var active_neural_contacts: SIMD[DType.float32, 4]
     var eval_hash: UInt64
 
     def __init__(out self, time_sec: Float32 = 0.0, frame_index: Int = 0):
@@ -243,11 +284,17 @@ struct TimelineEvalResult(Copyable, Movable):
         self.cam_fov_deg = Float32(52.0)
         self.entity_ids = List[Int]()
         self.entity_positions = List[Vec3]()
+        self.entity_rotations = List[Quat]()
         self.entity_scales = List[Vec3]()
         self.curve_names = List[String]()
         self.curve_values = List[Float32]()
         self.active_neural_clips = List[String]()
         self.active_neural_blend = Float32(0.0)
+        self.active_neural_entity_id = -1
+        self.active_neural_root_pos = Vec3()
+        self.active_neural_root_rot = Quat()
+        self.active_neural_from_model = False
+        self.active_neural_contacts = SIMD[DType.float32, 4](0.0)
         self.eval_hash = UInt64(0xCBF29CE484222325)
 
     def __init__(out self, *, copy: Self):
@@ -259,11 +306,17 @@ struct TimelineEvalResult(Copyable, Movable):
         self.cam_fov_deg = copy.cam_fov_deg
         self.entity_ids = copy.entity_ids.copy()
         self.entity_positions = copy.entity_positions.copy()
+        self.entity_rotations = copy.entity_rotations.copy()
         self.entity_scales = copy.entity_scales.copy()
         self.curve_names = copy.curve_names.copy()
         self.curve_values = copy.curve_values.copy()
         self.active_neural_clips = copy.active_neural_clips.copy()
         self.active_neural_blend = copy.active_neural_blend
+        self.active_neural_entity_id = copy.active_neural_entity_id
+        self.active_neural_root_pos = copy.active_neural_root_pos
+        self.active_neural_root_rot = copy.active_neural_root_rot
+        self.active_neural_from_model = copy.active_neural_from_model
+        self.active_neural_contacts = copy.active_neural_contacts
         self.eval_hash = copy.eval_hash
 
     def to_json(self) -> String:
@@ -346,6 +399,7 @@ struct TimelinePanelState(Copyable, Movable, Resource):
     var fps: Int
     var duration_sec: Float32
     var playhead_sec: Float32
+    var prev_playhead_sec: Float32
     var playing: Bool
     var looping: Bool
     var curve_view: Bool
@@ -354,12 +408,15 @@ struct TimelinePanelState(Copyable, Movable, Resource):
     var selected_track: Int
     var next_track_id: Int
     var next_clip_id: Int
+    var pie_snap_frames: List[Int]
+    var pie_snap_blobs: List[List[UInt8]]
 
     def __init__(out self, name: String = "DirectorCut", fps: Int = 60, duration_sec: Float32 = 8.0):
         self.name = name
         self.fps = max(1, fps)
         self.duration_sec = max(Float32(0.5), duration_sec)
         self.playhead_sec = Float32(0.0)
+        self.prev_playhead_sec = Float32(0.0)
         self.playing = False
         self.looping = True
         self.curve_view = False
@@ -368,12 +425,15 @@ struct TimelinePanelState(Copyable, Movable, Resource):
         self.selected_track = 0
         self.next_track_id = 1
         self.next_clip_id = 1
+        self.pie_snap_frames = List[Int]()
+        self.pie_snap_blobs = List[List[UInt8]]()
 
     def __init__(out self, *, copy: Self):
         self.name = copy.name
         self.fps = copy.fps
         self.duration_sec = copy.duration_sec
         self.playhead_sec = copy.playhead_sec
+        self.prev_playhead_sec = copy.prev_playhead_sec
         self.playing = copy.playing
         self.looping = copy.looping
         self.curve_view = copy.curve_view
@@ -382,6 +442,39 @@ struct TimelinePanelState(Copyable, Movable, Resource):
         self.selected_track = copy.selected_track
         self.next_track_id = copy.next_track_id
         self.next_clip_id = copy.next_clip_id
+        self.pie_snap_frames = copy.pie_snap_frames.copy()
+        self.pie_snap_blobs = copy.pie_snap_blobs.copy()
+
+    def record_pie_snapshot(mut self, frame_idx: Int, blob: List[UInt8]):
+        """Stores a bounded PIE world snapshot ring (max 64 keyframes) for clean backward scrubbing."""
+        if len(blob) == 0:
+            return
+        for i in range(len(self.pie_snap_frames)):
+            if self.pie_snap_frames[i] == frame_idx:
+                self.pie_snap_blobs[i] = blob.copy()
+                return
+        if len(self.pie_snap_frames) >= 64:
+            _ = self.pie_snap_frames.pop(0)
+            _ = self.pie_snap_blobs.pop(0)
+        self.pie_snap_frames.append(frame_idx)
+        self.pie_snap_blobs.append(blob.copy())
+
+    def find_pie_snapshot_at_or_before(self, frame_idx: Int) -> Tuple[Bool, Int, List[UInt8]]:
+        """Returns `(found, snap_frame_idx, blob)` for the latest snapshot `<= frame_idx`."""
+        var best_i = -1
+        var best_f = -1
+        for i in range(len(self.pie_snap_frames)):
+            var f = self.pie_snap_frames[i]
+            if f <= frame_idx and f >= best_f:
+                best_f = f
+                best_i = i
+        if best_i >= 0:
+            return (True, best_f, self.pie_snap_blobs[best_i].copy())
+        return (False, -1, List[UInt8]())
+
+    def clear_pie_snapshots(mut self):
+        self.pie_snap_frames.clear()
+        self.pie_snap_blobs.clear()
 
     def add_track(
         mut self,
@@ -415,27 +508,95 @@ struct TimelinePanelState(Copyable, Movable, Resource):
         )
         return len(self.tracks[track_idx].clips) - 1
 
-    def synthesize_motionbricks_clip(mut self, track_idx: Int, clip_idx: Int) -> Bool:
-        """Deterministically synthesizes foot-locked MotionBricks transition frames."""
+    def synthesize_motionbricks_clip_with_worker(
+        mut self,
+        track_idx: Int,
+        clip_idx: Int,
+        mut worker: MotionBricksWorker,
+    ) -> Bool:
+        """Synthesizes real foot-locked `NeuralMotionClip` frames via `MotionBricksWorker`."""
         if track_idx < 0 or track_idx >= len(self.tracks):
             return False
         if clip_idx < 0 or clip_idx >= len(self.tracks[track_idx].clips):
             return False
         ref clip = self.tracks[track_idx].clips[clip_idx]
         var dur = max(Float32(0.1), clip.end_sec - clip.start_sec)
-        var frames = max(2, Int(dur * Float32(self.fps) + Float32(0.5)))
-        var h = UInt64(0xCBF29CE484222325)
-        h = _tl_hash_u64(h, clip.seed)
-        h = _tl_hash_u64(h, UInt64(frames))
-        h = _tl_hash_u64(h, UInt64(1 if clip.foot_lock else 0))
+        var target_frames = max(4, min(120, Int(dur * Float32(self.fps) + Float32(0.5))))
+
+        # Build deterministic start/goal pose hints from `(from_pose, to_pose, seed)`
+        var seed_h = UInt64(0xCBF29CE484222325)
+        seed_h = _tl_hash_u64(seed_h, clip.seed)
         for b in clip.from_pose.as_bytes():
-            h = _tl_hash_u64(h, UInt64(b))
+            seed_h = _tl_hash_u64(seed_h, UInt64(b))
+        var dst_h = UInt64(0xCBF29CE484222325)
+        dst_h = _tl_hash_u64(dst_h, clip.seed ^ UInt64(0x9E3779B97F4A7C15))
         for b in clip.to_pose.as_bytes():
-            h = _tl_hash_u64(h, UInt64(b))
+            dst_h = _tl_hash_u64(dst_h, UInt64(b))
+
+        var head_x = Float32(1.0) if (dst_h & UInt64(1)) == 0 else Float32(0.7071)
+        var head_z = Float32(0.0) if (dst_h & UInt64(1)) == 0 else Float32(0.7071)
+        var stride_m = Float32(0.6) + Float32(Int(dst_h % UInt64(100))) * Float32(0.014)
+        var start_y = Float32(0.88) + Float32(Int(seed_h % UInt64(15))) * Float32(0.005)
+        var n_joints = 8
+
+        var comp = NeuralInbetweenComponent()
+        for f in range(NEURAL_CONTEXT_FRAMES):
+            var pose = List[MbXform](capacity=n_joints)
+            for j in range(n_joints):
+                var px = Float32(f) * Float32(0.04) * head_x if j == 0 else Float32(0.0)
+                var py = start_y if j == 0 else Float32(0.15) * Float32(j)
+                var pz = Float32(f) * Float32(0.04) * head_z if j == 0 else Float32(0.0)
+                pose.append(MbXform(MbVec3(px, py, pz), MbQuat.identity()))
+            comp.push_context_pose(pose)
+
+        var tgt_poses = List[List[MbXform]]()
+        var goal = List[MbXform](capacity=n_joints)
+        for j in range(n_joints):
+            var px = stride_m * head_x if j == 0 else Float32(0.0)
+            var py = start_y + Float32(0.04) if j == 0 else Float32(0.15) * Float32(j)
+            var pz = stride_m * head_z if j == 0 else Float32(0.0)
+            goal.append(MbXform(MbVec3(px, py, pz), MbQuat.identity()))
+        tgt_poses.append(goal^)
+        _ = comp.enqueue_target(
+            tgt_poses^,
+            desired_heading_x=head_x,
+            desired_heading_z=head_z,
+            priority=2,
+        )
+        var pumped = worker.pump_sync(comp)
+        if not pumped:
+            return False
+        _ = comp.swap_buffers_if_ready(force=True)
+        var synth_clip = comp.front_clip.copy()
+        if synth_clip.is_empty():
+            return False
+        var actual_frames = synth_clip.num_frames()
+        # Hash the REAL synthesized joint transforms & foot contact curves (never string-only!)
+        var h = UInt64(0xCBF29CE484222325)
+        h = _tl_hash_u64(h, UInt64(actual_frames))
+        h = _tl_hash_u64(h, UInt64(1 if synth_clip.from_neural_model else 0))
+        h = _tl_hash_u64(h, UInt64(1 if clip.foot_lock else 0))
+        for fi in range(actual_frames):
+            if len(synth_clip.poses[fi]) > 0:
+                var root_p = synth_clip.poses[fi][0].p
+                h = _tl_hash_f32(h, root_p.x)
+                h = _tl_hash_f32(h, root_p.y)
+                h = _tl_hash_f32(h, root_p.z)
+            if fi < len(synth_clip.contacts):
+                h = _tl_hash_f32(h, synth_clip.contacts[fi][0])
+                h = _tl_hash_f32(h, synth_clip.contacts[fi][2])
+
         self.tracks[track_idx].clips[clip_idx].synthesized = True
-        self.tracks[track_idx].clips[clip_idx].synthesized_frames = frames
+        self.tracks[track_idx].clips[clip_idx].synthesized_frames = max(actual_frames, target_frames)
+        self.tracks[track_idx].clips[clip_idx].from_neural_model = synth_clip.from_neural_model
         self.tracks[track_idx].clips[clip_idx].pose_hash = h
+        self.tracks[track_idx].clips[clip_idx].neural_clip = synth_clip^
         return True
+
+    def synthesize_motionbricks_clip(mut self, track_idx: Int, clip_idx: Int) -> Bool:
+        """Deterministically synthesizes foot-locked MotionBricks frames via `MotionBricksWorker`."""
+        var worker = MotionBricksWorker.procedural(make_default_soma_skeleton())
+        return self.synthesize_motionbricks_clip_with_worker(track_idx, clip_idx, worker)
 
     def seed_default_sequence_if_empty(mut self):
         """Populates a canonical 4-track sequence so Studio's docked Timeline is immediately live."""
@@ -493,10 +654,25 @@ struct TimelinePanelState(Copyable, Movable, Resource):
                 for ci in range(len(tr.clips)):
                     ref cl = tr.clips[ci]
                     if q_time >= cl.start_sec and q_time <= cl.end_sec:
-                        var u = (q_time - cl.start_sec) / max(Float32(1.0e-4), cl.end_sec - cl.start_sec)
+                        var span = max(Float32(1.0e-4), cl.end_sec - cl.start_sec)
+                        var u = (q_time - cl.start_sec) / span
                         var w = _smoothstep(u)
                         res.active_neural_clips.append(cl.from_pose + "->" + cl.to_pose)
                         res.active_neural_blend = w
+                        res.active_neural_entity_id = cl.entity_id
+                        res.active_neural_from_model = cl.from_neural_model
+                        if not cl.neural_clip.is_empty():
+                            var clip_dur = max(Float32(1.0e-4), cl.neural_clip.duration_seconds())
+                            var samp = cl.neural_clip.sample(u * clip_dur)
+                            res.active_neural_contacts = samp.contacts
+                            if len(samp.pose) > 0:
+                                var rp = samp.pose[0].p
+                                var rq = samp.pose[0].q
+                                res.active_neural_root_pos = Vec3(rp.x, rp.y, rp.z)
+                                res.active_neural_root_rot = Quat(rq.x, rq.y, rq.z, rq.w)
+                                h = _tl_hash_f32(h, rp.x)
+                                h = _tl_hash_f32(h, rp.y)
+                                h = _tl_hash_f32(h, rp.z)
                         h = _tl_hash_u64(h, cl.pose_hash)
                         h = _tl_hash_f32(h, w)
                 continue
@@ -554,12 +730,21 @@ struct TimelinePanelState(Copyable, Movable, Resource):
                     a.v4 + (b.v4 - a.v4) * s,
                     a.v5 + (b.v5 - a.v5) * s,
                 )
+                var deg2rad = Float32(3.14159265 / 180.0)
+                var rx = (a.rot_x + (b.rot_x - a.rot_x) * s) * deg2rad
+                var ry = (a.rot_y + (b.rot_y - a.rot_y) * s) * deg2rad
+                var rz = (a.rot_z + (b.rot_z - a.rot_z) * s) * deg2rad
+                var rot_q = Quat.from_euler(rx, ry, rz)
                 res.entity_ids.append(tr.target_entity_id)
                 res.entity_positions.append(pos)
+                res.entity_rotations.append(rot_q)
                 res.entity_scales.append(scl)
                 h = _tl_hash_f32(h, pos.x)
                 h = _tl_hash_f32(h, pos.y)
                 h = _tl_hash_f32(h, pos.z)
+                h = _tl_hash_f32(h, rx)
+                h = _tl_hash_f32(h, ry)
+                h = _tl_hash_f32(h, rz)
             elif tr.kind == TRACK_FLOAT_CURVE:
                 var val: Float32
                 if a.interp == INTERP_BEZIER and k0 != k1:
@@ -574,10 +759,15 @@ struct TimelinePanelState(Copyable, Movable, Resource):
         return res^
 
     def scrub_to(mut self, time_sec: Float32) -> TimelineEvalResult:
+        self.prev_playhead_sec = self.playhead_sec
         self.playhead_sec = max(Float32(0.0), min(self.duration_sec, time_sec))
         return self.evaluate_at(self.playhead_sec)
 
+    def scrubbed_backward(self) -> Bool:
+        return self.playhead_sec + Float32(1.0e-4) < self.prev_playhead_sec
+
     def step_playback(mut self, dt: Float32) -> TimelineEvalResult:
+        self.prev_playhead_sec = self.playhead_sec
         if self.playing and dt > Float32(0.0):
             self.playhead_sec += dt
             if self.playhead_sec > self.duration_sec:
@@ -587,7 +777,7 @@ struct TimelinePanelState(Copyable, Movable, Resource):
         return self.evaluate_at(self.playhead_sec)
 
     def to_flseq_json(self) -> String:
-        """Serializes the timeline sequence to versioned `.flseq` JSON."""
+        """Serializes the timeline sequence (tracks, keyframes with rotations, and MotionBricks clips) to `.flseq` JSON."""
         var ts = String("[")
         for ti in range(len(self.tracks)):
             if ti > 0:
@@ -613,6 +803,12 @@ struct TimelinePanelState(Copyable, Movable, Resource):
                     + _tl_fmt_2dp(kf.v4)
                     + ","
                     + _tl_fmt_2dp(kf.v5)
+                    + '],"rot":['
+                    + _tl_fmt_2dp(kf.rot_x)
+                    + ","
+                    + _tl_fmt_2dp(kf.rot_y)
+                    + ","
+                    + _tl_fmt_2dp(kf.rot_z)
                     + '],"fov":'
                     + _tl_fmt_2dp(kf.fov_deg)
                     + ',"interp":'
@@ -622,6 +818,35 @@ struct TimelinePanelState(Copyable, Movable, Resource):
                     + "}"
                 )
             ks += "]"
+            var cs = String("[")
+            for ci in range(len(tr.clips)):
+                if ci > 0:
+                    cs += ","
+                ref cl = tr.clips[ci]
+                cs += (
+                    '{"id":'
+                    + String(cl.clip_id)
+                    + ',"entity_id":'
+                    + String(cl.entity_id)
+                    + ',"start_sec":'
+                    + _tl_fmt_2dp(cl.start_sec)
+                    + ',"end_sec":'
+                    + _tl_fmt_2dp(cl.end_sec)
+                    + ',"from_pose":'
+                    + json_quote(cl.from_pose)
+                    + ',"to_pose":'
+                    + json_quote(cl.to_pose)
+                    + ',"foot_lock":'
+                    + ("true" if cl.foot_lock else "false")
+                    + ',"seed":'
+                    + String(cl.seed)
+                    + ',"synthesized":'
+                    + ("true" if cl.synthesized else "false")
+                    + ',"from_neural_model":'
+                    + ("true" if cl.from_neural_model else "false")
+                    + "}"
+                )
+            cs += "]"
             ts += (
                 '{"id":'
                 + String(tr.track_id)
@@ -635,13 +860,15 @@ struct TimelinePanelState(Copyable, Movable, Resource):
                 + ("true" if tr.muted else "false")
                 + ',"keyframes":'
                 + ks
+                + ',"clips":'
+                + cs
                 + ',"clip_count":'
                 + String(len(tr.clips))
                 + "}"
             )
         ts += "]"
         return (
-            '{"format":"flseq","version":1,"name":'
+            '{"format":"flseq","version":2,"name":'
             + json_quote(self.name)
             + ',"fps":'
             + String(self.fps)
@@ -653,7 +880,7 @@ struct TimelinePanelState(Copyable, Movable, Resource):
         )
 
     def load_flseq_json(mut self, json_str: String) -> Bool:
-        """Restores a `.flseq` JSON sequence."""
+        """Restores a `.flseq` JSON sequence (including keyframe rotations, curves, and MotionBricks clips)."""
         var sb = json_str.as_bytes()
         var buf = List[UInt8](capacity=len(sb))
         for i in range(len(sb)):
@@ -692,6 +919,10 @@ struct TimelinePanelState(Copyable, Movable, Resource):
                         var v3 = Float32(doc.number(doc.at(v_arr, 3), 0.0)) if v_arr >= 0 else Float32(0.0)
                         var v4 = Float32(doc.number(doc.at(v_arr, 4), 0.0)) if v_arr >= 0 else Float32(0.0)
                         var v5 = Float32(doc.number(doc.at(v_arr, 5), 0.0)) if v_arr >= 0 else Float32(0.0)
+                        var r_arr = doc.object_get(kn, "rot")
+                        var rx = Float32(doc.number(doc.at(r_arr, 0), 0.0)) if r_arr >= 0 else Float32(0.0)
+                        var ry = Float32(doc.number(doc.at(r_arr, 1), 0.0)) if r_arr >= 0 else Float32(0.0)
+                        var rz = Float32(doc.number(doc.at(r_arr, 2), 0.0)) if r_arr >= 0 else Float32(0.0)
                         tr.add_keyframe_sorted(
                             TimelineKeyframe(
                                 Float32(doc.number(doc.object_get(kn, "t"), 0.0)),
@@ -699,9 +930,32 @@ struct TimelinePanelState(Copyable, Movable, Resource):
                                 Float32(doc.number(doc.object_get(kn, "fov"), 52.0)),
                                 doc.integer(doc.object_get(kn, "interp"), INTERP_BEZIER),
                                 doc.text(doc.object_get(kn, "label"), ""),
+                                rx, ry, rz,
                             )
                         )
+                var c_arr = doc.object_get(tn, "clips")
+                var clips_to_resynth = List[Int]()
+                if c_arr >= 0 and doc.nodes[c_arr].kind == 4:
+                    for ci in range(doc.array_size(c_arr)):
+                        var cn = doc.at(c_arr, ci)
+                        if cn < 0 or doc.nodes[cn].kind != 5:
+                            continue
+                        var cid = doc.integer(doc.object_get(cn, "id"), ci + 1)
+                        var ceid = doc.integer(doc.object_get(cn, "entity_id"), tr.target_entity_id)
+                        var s_sec = Float32(doc.number(doc.object_get(cn, "start_sec"), 1.0))
+                        var e_sec = Float32(doc.number(doc.object_get(cn, "end_sec"), 2.5))
+                        var f_pose = doc.text(doc.object_get(cn, "from_pose"), "idle")
+                        var t_pose = doc.text(doc.object_get(cn, "to_pose"), "sprint")
+                        var flock = doc.boolean(doc.object_get(cn, "foot_lock"), True)
+                        var cseed = UInt64(max(0, doc.integer(doc.object_get(cn, "seed"), 1337)))
+                        var was_synth = doc.boolean(doc.object_get(cn, "synthesized"), False)
+                        tr.clips.append(MotionBricksClip(cid, ceid, s_sec, e_sec, f_pose, t_pose, flock, cseed))
+                        if was_synth:
+                            clips_to_resynth.append(len(tr.clips) - 1)
+                var track_pos = len(self.tracks)
                 self.tracks.append(tr^)
+                for ri in range(len(clips_to_resynth)):
+                    _ = self.synthesize_motionbricks_clip(track_pos, clips_to_resynth[ri])
         return True
 
 

@@ -98,6 +98,16 @@ from flint.studio.code_drawer import (
     CODE_MODE_DIFF_UNIFIED,
     CodeDrawer,
 )
+from flint.studio.agent_critic import (
+    AgentCritic,
+    CriticMetrics,
+    CriticVerdict,
+)
+from flint.studio.agent_director import (
+    ARTIFACT_SCENE_DIGEST,
+    DirectorArtifact,
+    DirectorGraph,
+)
 from flint.studio.agent_launch import (
     AGENT_SOURCE_NONE,
     AGENT_SOURCE_TOML,
@@ -483,6 +493,12 @@ struct StudioAgentRuntime(Movable):
     var followup_texts: List[String]
     var swallow_done: Int  # ends of turns that were steered away: their turn is already closed
     var _swallowed_prompt_id: Int  # ACP `prompt_id` already marked for swallowing (-1 = none)
+    var memory_digest: String  # cached `<1.5 KB` `.flint/memory/` digest injected into session_preamble
+    var active_director_stage: Int  # live DirectorGraph stage dispatched over ACP (-1 = none)
+    var last_turn_completed_seq: UInt64  # increments on every non-swallowed AE_DONE
+    var last_turn_completed_agent_id: UInt32
+    var last_turn_completed_reason: String
+    var auto_critic_pending: Bool  # set on AE_DONE so Studio runs post-turn AgentCritic.evaluate()
 
     def __init__(out self):
         self.acp = AcpClient()
@@ -504,6 +520,12 @@ struct StudioAgentRuntime(Movable):
         self.followup_texts = List[String]()
         self.swallow_done = 0
         self._swallowed_prompt_id = -1
+        self.memory_digest = String()
+        self.active_director_stage = -1
+        self.last_turn_completed_seq = UInt64(0)
+        self.last_turn_completed_agent_id = UInt32(0)
+        self.last_turn_completed_reason = String()
+        self.auto_critic_pending = False
         self.acp_agent_id = 0
         self.acp_command = String()
         self.acp_source = AGENT_SOURCE_NONE
@@ -625,7 +647,7 @@ struct StudioAgentRuntime(Movable):
             self.briefed_session = String()
 
     def _briefed(mut self, role: UInt8, text: String) -> String:
-        """The prompt with Studio's role preamble in front on first prompt of a session or whenever role changes."""
+        """The prompt with Studio's role preamble + `.flint/memory/` digest in front on first prompt or role switch."""
         self.active_role = role
         if (
             self.acp.session_id.byte_length() > 0
@@ -638,7 +660,91 @@ struct StudioAgentRuntime(Movable):
         var r_idx = Int(role)
         if r_idx >= 0 and r_idx < len(self.role_session_ids):
             self.role_session_ids[r_idx] = self.acp.session_id
-        return session_preamble(role, self.workspace_root) + text
+        return session_preamble(role, self.workspace_root, self.memory_digest) + text
+
+    def submit_director_stage(
+        mut self,
+        mut graph: DirectorGraph,
+        stage_id: Int,
+        checkpoint_tx_id: UInt64,
+        checkpoint_step_id: Int,
+        mut bus: AgentTelemetryBus,
+        mut toasts: ToastManager,
+        now_sec: Float64 = 0.0,
+        extra_context: String = "",
+    ) -> Int:
+        """Starts `DirectorGraph` stage `stage_id`, switches active ACP role, and dispatches a live ACP turn."""
+        var res = graph.begin_stage(stage_id, checkpoint_tx_id, checkpoint_step_id)
+        if not res[0]:
+            _ = toasts.push(TOAST_WARN, "Director stage blocked", res[1])
+            return -1
+        var role = graph.stage_role(stage_id)
+        var aid = self._ensure_role_session(bus, role)
+        bus.selected_agent_id = aid
+        self.switch_role(role)
+        self.active_director_stage = stage_id
+        var prompt = graph.stage_prompt(stage_id)
+        if extra_context.byte_length() > 0:
+            prompt = extra_context + "\n" + prompt
+        _ = bus.begin_turn(aid, prompt, List[UInt8](), UInt64(0), now_sec)
+        var rc = self.submit_prompt(
+            bus,
+            aid,
+            role,
+            prompt,
+            toasts,
+            now_sec,
+            queue_if_busy=True,
+        )
+        if rc >= 0:
+            _ = graph.record_turn(stage_id)
+        return rc
+
+    def evaluate_post_turn_critic(
+        mut self,
+        mut critic: AgentCritic,
+        metrics: CriticMetrics,
+        current_pixels: List[UInt32],
+        w: Int,
+        h: Int,
+        mut director: DirectorGraph,
+        has_director: Bool,
+        mut toasts: ToastManager,
+    ) -> Tuple[CriticVerdict, Int, UInt64, Int]:
+        """Runs post-turn `AgentCritic.evaluate()` and advances/rolls back any active `DirectorGraph` stage.
+
+        Returns `(verdict, next_stage_id, rollback_tx_id, rollback_step_id)`.
+        """
+        self.auto_critic_pending = False
+        var verdict = critic.evaluate(metrics, current_pixels, w, h)
+        var next_stage = -1
+        var rb_tx = critic.baseline_tx_id
+        var rb_step = critic.baseline_step_id
+        if has_director:
+            var sid = director.active_running_stage()
+            if sid < 0:
+                sid = self.active_director_stage
+            if sid >= 0:
+                var cp = director.stage_checkpoint(sid)
+                if cp[0] != UInt64(0):
+                    rb_tx = cp[0]
+                    rb_step = cp[1]
+                var art = DirectorArtifact(
+                    ARTIFACT_SCENE_DIGEST,
+                    sid,
+                    sid + 1,
+                    "Post-turn critic health=" + String(Int(verdict.health_score * 100.0)) + "%",
+                    verdict.to_json(),
+                    metrics.state_hash,
+                )
+                var comp = director.complete_stage(sid, verdict, art^)
+                next_stage = comp[1]
+                self.active_director_stage = -1
+                if comp[0]:
+                    _ = toasts.push(TOAST_SUCCESS, "Director Stage Passed", comp[2])
+                else:
+                    _ = toasts.push(TOAST_WARN, "Director Stage Rolled Back", comp[2])
+        return (verdict^, next_stage, rb_tx, rb_step)
 
     def submit_prompt(
         mut self,
@@ -656,6 +762,8 @@ struct StudioAgentRuntime(Movable):
         down; `poll_runtime` sends it then. -1 when no agent can take it."""
         if text.byte_length() == 0:
             return -1
+        if role != self.active_role:
+            self.switch_role(role)
         if not self.agent_configured():
             if self.has_untrusted_project_agent():
                 _ = toasts.push(
@@ -1122,7 +1230,11 @@ struct StudioAgentRuntime(Movable):
                 var reason = e.stop_reason if e.stop_reason.byte_length() > 0 else String("end_turn")
                 self._drop_answered_acp_approvals(bus, UInt32(0))
                 bus.end_turn(aid, reason, now_sec)
+                self.last_turn_completed_seq += UInt64(1)
+                self.last_turn_completed_agent_id = aid
+                self.last_turn_completed_reason = reason
                 if reason == "end_turn":
+                    self.auto_critic_pending = True
                     _ = toasts.push(TOAST_SUCCESS, "Agent Turn Complete", "Ready for review or next task")
                 else:
                     _ = toasts.push(TOAST_WARN, "Agent Turn Ended", reason)

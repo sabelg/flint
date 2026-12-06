@@ -270,6 +270,11 @@ struct BrushToolState(Copyable, Movable, Resource):
     var foliage_instances: List[Vec3]
     var decal_stamps: List[BrushStamp]
     var sdf_ops: List[BrushStamp]
+    var committed_foliage_count: Int
+    var committed_decal_count: Int
+    var committed_sdf_count: Int
+    var sdf_target_entity_id: Int
+    var sdf_graph: SdfGraph
     var ai_lasso: AiLassoRegion
 
     def __init__(out self):
@@ -289,6 +294,11 @@ struct BrushToolState(Copyable, Movable, Resource):
         self.foliage_instances = List[Vec3]()
         self.decal_stamps = List[BrushStamp]()
         self.sdf_ops = List[BrushStamp]()
+        self.committed_foliage_count = 0
+        self.committed_decal_count = 0
+        self.committed_sdf_count = 0
+        self.sdf_target_entity_id = -1
+        self.sdf_graph = SdfGraph()
         self.ai_lasso = AiLassoRegion()
 
     def __init__(out self, *, copy: Self):
@@ -308,7 +318,28 @@ struct BrushToolState(Copyable, Movable, Resource):
         self.foliage_instances = copy.foliage_instances.copy()
         self.decal_stamps = copy.decal_stamps.copy()
         self.sdf_ops = copy.sdf_ops.copy()
+        self.committed_foliage_count = copy.committed_foliage_count
+        self.committed_decal_count = copy.committed_decal_count
+        self.committed_sdf_count = copy.committed_sdf_count
+        self.sdf_target_entity_id = copy.sdf_target_entity_id
+        self.sdf_graph = copy.sdf_graph.copy()
         self.ai_lasso = copy.ai_lasso.copy()
+
+    def pending_foliage_count(self) -> Int:
+        return max(0, len(self.foliage_instances) - self.committed_foliage_count)
+
+    def pending_decal_count(self) -> Int:
+        return max(0, len(self.decal_stamps) - self.committed_decal_count)
+
+    def pending_sdf_count(self) -> Int:
+        return max(0, len(self.sdf_ops) - self.committed_sdf_count)
+
+    def has_pending_commits(self) -> Bool:
+        return (
+            self.pending_foliage_count() > 0
+            or self.pending_decal_count() > 0
+            or self.pending_sdf_count() > 0
+        )
 
     def set_mode(mut self, mode: Int):
         if mode >= 0 and mode < BRUSH_MODE_COUNT:

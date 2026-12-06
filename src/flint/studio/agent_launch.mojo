@@ -409,21 +409,30 @@ def role_brief(role: UInt8) -> String:
     return "You are helping build a game in Flint Studio."
 
 
-def session_preamble(role: UInt8, project_root: String) -> String:
+def session_preamble(role: UInt8, project_root: String, memory_digest: String = "") -> String:
     """The context Studio puts in front of a session's first prompt."""
     var root = project_root if project_root.byte_length() > 0 else String(".")
-    return (
+    var out = (
         "[Flint Studio] You are a copilot inside Flint Studio, the editor of the Flint game engine "
         + "(pure Mojo 1.2). Project folder: " + root + ".\n"
         + role_brief(role) + "\n"
         + "Use the flint-studio MCP tools and live resources (flint://scene/digest, flint://project/schema, "
-        + "flint://docs/art_recipes) to inspect and edit the open project: scene.load/scene.save, "
-        + "scene.inspect_semantic, ecs.query_entities, ecs.inspect_components, ecs.spawn_entity, "
-        + "ecs.patch_components, entity.set_transform, scene.solve_layout, prefab.spawn, "
+        + "flint://docs/art_recipes, flint://memory/decisions, flint://memory/style_bible, "
+        + "flint://memory/material_library, flint://memory/regressions, flint://memory/digest, "
+        + "flint://memory/scene_diff) to inspect and edit the open project: scene.load/scene.save, "
+        + "scene.inspect_semantic, scene.diff_since, ecs.query_entities, ecs.inspect_components, "
+        + "ecs.spawn_entity, ecs.patch_components, entity.set_transform, scene.solve_layout, prefab.spawn, "
         + "material.assign, tweaks.list/tweaks.set, render.configure_npr_cel, render.trigger_post_fx, "
-        + "render.capture_multiview, render.capture_viewport, asset.list, asset.import, nav.bake, "
-        + "physics.raycast_query, studio.pie_control, pie.inject_input, pie.run_playtest, "
-        + "studio.undo_redo, code.build_hot_reload and code.diagnostics. "
+        + "render.set_stylized_post (supports .flook profiles), render.capture_multiview, "
+        + "render.capture_viewport, asset.list, asset.import, nav.bake, physics.raycast_query, "
+        + "studio.pie_control, pie.inject_input, pie.run_playtest, studio.undo_redo, "
+        + "code.build_hot_reload and code.diagnostics.\n"
+        + "Studio 2.0 Autonomous & Wave 2 tools: memory.read/memory.write (.flint/memory/), "
+        + "director.plan/director.step/director.scrub_and_capture, studio.gate_define/studio.ratchet_verify, "
+        + "profiler.capture_frame_breakdown, brush.configure_and_stroke/brush.get_ai_region, ide.open, "
+        + "studio.fit_material_from_image (GPU diff_material), studio.preview_neural_transition (MotionBricks), "
+        + "world.build_recipe, world.erode_terrain, world.generate_wfc, gameplay.configure_entity, "
+        + "physics.make_destructible, and audio.configure_spatial.\n"
         + "For zero-compile 3D scene composition, mood, lighting, procedural meshes/materials, and camera "
         + "framing, use the Creative 3D Art MCP tools: scene.set_mood, render.set_atmosphere, "
         + "procedural.create_mesh, material.create_procedural, light.spawn, camera.set_view, "
@@ -436,6 +445,9 @@ def session_preamble(role: UInt8, project_root: String) -> String:
         + "When you add a value the user will want to tune by feel (a speed, a distance, a colour, a light), "
         + "register it with flint.devtools.tweaks.TweakPanel (number, toggle, choice, action) and read it "
         + "each frame, so the user can adjust it with F6 while the game runs and save it to tweaks.cfg. "
-        + "Keep replies short: say what you changed and what to look at.\n\n"
-        + "The user's request:\n"
+        + "Keep replies short: say what you changed and what to look at.\n"
     )
+    if memory_digest.byte_length() > 0:
+        out += "\n" + memory_digest + "\n"
+    out += "\nThe user's request:\n"
+    return out^

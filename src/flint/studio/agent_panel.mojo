@@ -127,6 +127,11 @@ comptime PANEL_ACT_REMOVE_QUEUED_PROMPT: UInt8 = 18  # remove queued follow-up a
 comptime PANEL_ACT_CLEAR_QUEUED_PROMPTS: UInt8 = 19  # clear all queued follow-ups
 comptime PANEL_ACT_TRUST_PROJECT_AGENT: UInt8 = 20  # approve pending untrusted flint.toml [agent] command
 comptime PANEL_ACT_DISMISS_UNTRUSTED_AGENT: UInt8 = 21  # dismiss pending untrusted flint.toml [agent] warning
+comptime PANEL_ACT_DIRECTOR_START: UInt8 = 22  # start or resume Director DAG workflow
+comptime PANEL_ACT_DIRECTOR_NEXT: UInt8 = 23  # dispatch next ready Director DAG stage
+comptime PANEL_ACT_DIRECTOR_ROLLBACK: UInt8 = 24  # roll back active Director stage to checkpoint
+comptime PANEL_ACT_RUN_CRITIC: UInt8 = 25  # run live AgentCritic quality gate verification
+comptime PANEL_ACT_MEMORY_SAVE: UInt8 = 26  # persist AgentMemoryStore to .flint/memory/
 
 comptime _KEY_ENTER: Int = 257
 comptime _KEY_BACKSPACE: Int = 259
@@ -348,6 +353,7 @@ struct AgentMissionControlPanel(Copyable, Movable):
     var dismiss_btn_y: Float32
     var dismiss_btn_w: Float32
     var dismiss_btn_h: Float32
+    var studio2_subtab: Int  # 0=Director, 1=Quality, 2=Memory
 
     def __init__(out self):
         self.prompt_text = String()
@@ -372,6 +378,7 @@ struct AgentMissionControlPanel(Copyable, Movable):
         self.dismiss_btn_y = Float32(0.0)
         self.dismiss_btn_w = Float32(0.0)
         self.dismiss_btn_h = Float32(0.0)
+        self.studio2_subtab = 0
 
     def wants_keyboard(self) -> Bool:
         return self.prompt_focused
@@ -414,6 +421,21 @@ struct AgentMissionControlPanel(Copyable, Movable):
         queued_prompts: List[String] = List[String](),
         untrusted_command: String = String(""),
         untrusted_label: String = String(""),
+        show_studio2_strip: Bool = False,
+        director_summary: String = String(""),
+        director_stage_labels: List[String] = List[String](),
+        director_stage_statuses: List[Int] = List[Int](),
+        director_active_stage: Int = -1,
+        director_halted: Bool = False,
+        critic_gate_status: Int = -1,
+        critic_health_score: Float32 = Float32(1.0),
+        critic_flip_mean: Float32 = Float32(0.0),
+        critic_evals: Int = 0,
+        critic_remediation: String = String(""),
+        memory_decisions_count: Int = 0,
+        memory_materials_count: Int = 0,
+        memory_regressions_count: Int = 0,
+        memory_latest_rule: String = String(""),
     ) -> List[AgentPanelAction]:
         """Renders the complete Agent Mission Control UI inside `(panel_x, panel_y, panel_w, panel_h)`
         and returns any triggered `AgentPanelAction`s for `studio_app.mojo` to execute."""
@@ -564,6 +586,119 @@ struct AgentMissionControlPanel(Copyable, Movable):
                 actions.append(act^)
 
         y += card_h * Float32(2.0) + card_gap + Float32(6.0)
+
+        # --------------------------------------------------------------------
+        # SECTION 1B: Studio 2.0 Autonomous Strip (Director DAG | Quality Gate | Memory)
+        # --------------------------------------------------------------------
+        if show_studio2_strip and panel_h >= Float32(220.0):
+            var s2_h = Float32(52.0)
+            dl.add_rect(inner_x, y, inner_w, s2_h, theme.l0_canvas, theme.radius_sm, Float32(1.0), theme.border_subtle)
+            var tab_w = max(Float32(48.0), (inner_w - Float32(8.0)) / Float32(3.0))
+            var s2_tabs = [String("Director"), String("Quality"), String("Memory")]
+            for ti in range(3):
+                var tx = inner_x + Float32(4.0) + Float32(ti) * tab_w
+                var ty = y + Float32(3.0)
+                var tw = tab_w - Float32(2.0)
+                var th = Float32(18.0)
+                var sel = self.studio2_subtab == ti
+                var hov = _hit_rect(mx, my, tx, ty, tw, th)
+                dl.add_rect(
+                    tx, ty, tw, th,
+                    theme.accent_soft if sel else (theme.l3_hover if hov else theme.l2_card),
+                    theme.radius_sm, Float32(1.0),
+                    theme.accent_primary if sel else theme.border_subtle,
+                )
+                _draw_text_mid(
+                    dl, font_slot, font, s2_tabs[ti],
+                    tx + Float32(6.0), ty, th, Float32(9.8),
+                    theme.text_primary if sel else theme.text_secondary,
+                )
+                if click and hov:
+                    self.studio2_subtab = ti
+
+            var row_y = y + Float32(24.0)
+            var row_h = Float32(22.0)
+            if self.studio2_subtab == 0:
+                # Director DAG stage chips + Run/Next/Rollback buttons
+                var bx = inner_x + Float32(4.0)
+                var btn_w = Float32(54.0)
+                var run_hov = _hit_rect(mx, my, bx, row_y, btn_w, row_h)
+                dl.add_rect(bx, row_y, btn_w, row_h, theme.l3_hover if run_hov else theme.l2_card, theme.radius_sm, Float32(1.0), theme.accent_primary)
+                _draw_text_mid(dl, font_slot, font, "Next" if director_active_stage >= 0 else "Run DAG", bx + Float32(5.0), row_y, row_h, Float32(9.5), theme.accent_primary)
+                if click and run_hov:
+                    var dact = AgentPanelAction(PANEL_ACT_DIRECTOR_NEXT if director_active_stage >= 0 else PANEL_ACT_DIRECTOR_START)
+                    dact.text = self.prompt_text if self.prompt_text.byte_length() > 0 else String("Polish current 3D scene")
+                    actions.append(dact^)
+                bx += btn_w + Float32(4.0)
+                var rb_w = Float32(54.0)
+                var rb_hov = _hit_rect(mx, my, bx, row_y, rb_w, row_h)
+                dl.add_rect(bx, row_y, rb_w, row_h, theme.l3_hover if rb_hov else theme.l2_card, theme.radius_sm, Float32(1.0), theme.border_subtle)
+                _draw_text_mid(dl, font_slot, font, "Rollback", bx + Float32(5.0), row_y, row_h, Float32(9.5), theme.text_secondary)
+                if click and rb_hov:
+                    actions.append(AgentPanelAction(PANEL_ACT_DIRECTOR_ROLLBACK))
+                bx += rb_w + Float32(6.0)
+                var status_str = director_summary if director_summary.byte_length() > 0 else String("Idle (4-stage DAG)")
+                if director_halted:
+                    status_str = "HALTED: " + status_str
+                elif len(director_stage_labels) > 0:
+                    var chip_x = bx
+                    for si in range(len(director_stage_labels)):
+                        var st = director_stage_statuses[si] if si < len(director_stage_statuses) else 0
+                        var ccol = theme.status_ok if st == 2 else (theme.accent_primary if st == 1 else (theme.status_danger if st == 3 or st == 4 else theme.text_muted))
+                        var cw = min(Float32(46.0), max(Float32(24.0), (inner_x + inner_w - chip_x - Float32(4.0)) / Float32(max(1, len(director_stage_labels) - si))))
+                        if cw >= Float32(22.0):
+                            dl.add_rect(chip_x, row_y + Float32(2.0), cw - Float32(2.0), row_h - Float32(4.0), theme.l2_card, Float32(3.0), Float32(1.0), ccol)
+                            _draw_text_mid(dl, font_slot, font, _truncate_text(director_stage_labels[si], 6), chip_x + Float32(3.0), row_y + Float32(2.0), row_h - Float32(4.0), Float32(8.8), ccol)
+                            chip_x += cw
+                    status_str = String("")
+                if status_str.byte_length() > 0 and inner_x + inner_w - bx > Float32(30.0):
+                    _draw_text_mid(dl, font_slot, font, _truncate_text(status_str, max(8, Int((inner_x + inner_w - bx) / Float32(5.8)))), bx, row_y, row_h, Float32(9.5), theme.status_danger if director_halted else theme.text_secondary)
+            elif self.studio2_subtab == 1:
+                # Quality Gate status + Verify button
+                var q_col = theme.status_ok if critic_gate_status == 0 else (theme.status_warn if critic_gate_status == 1 else (theme.status_danger if critic_gate_status == 2 else theme.text_muted))
+                var q_lbl = "GREEN" if critic_gate_status == 0 else ("AMBER" if critic_gate_status == 1 else ("RED" if critic_gate_status == 2 else "UNRUN"))
+                var q_txt = (
+                    q_lbl
+                    + " H:"
+                    + String(Int(critic_health_score * Float32(100.0) + Float32(0.5)))
+                    + "% FLIP:"
+                    + _fmt_ms(critic_flip_mean)
+                    + " ("
+                    + String(critic_evals)
+                    + ")"
+                )
+                if critic_remediation.byte_length() > 0:
+                    q_txt += " " + critic_remediation
+                var v_w = Float32(52.0)
+                var vx = inner_x + inner_w - v_w - Float32(4.0)
+                var v_hov = _hit_rect(mx, my, vx, row_y, v_w, row_h)
+                dl.add_rect(vx, row_y, v_w, row_h, theme.l3_hover if v_hov else theme.l2_card, theme.radius_sm, Float32(1.0), q_col)
+                _draw_text_mid(dl, font_slot, font, "Verify", vx + Float32(9.0), row_y, row_h, Float32(9.5), q_col)
+                if click and v_hov:
+                    actions.append(AgentPanelAction(PANEL_ACT_RUN_CRITIC))
+                _draw_text_mid(dl, font_slot, font, _truncate_text(q_txt, max(10, Int((vx - inner_x - Float32(8.0)) / Float32(5.6)))), inner_x + Float32(6.0), row_y, row_h, Float32(9.5), q_col)
+            else:
+                # Persistent .flint/memory/ summary + Save button
+                var m_txt = (
+                    "Dec:"
+                    + String(memory_decisions_count)
+                    + " Mat:"
+                    + String(memory_materials_count)
+                    + " Reg:"
+                    + String(memory_regressions_count)
+                )
+                if memory_latest_rule.byte_length() > 0:
+                    m_txt += " | " + memory_latest_rule
+                var s_w = Float32(46.0)
+                var sx = inner_x + inner_w - s_w - Float32(4.0)
+                var s_hov = _hit_rect(mx, my, sx, row_y, s_w, row_h)
+                dl.add_rect(sx, row_y, s_w, row_h, theme.l3_hover if s_hov else theme.l2_card, theme.radius_sm, Float32(1.0), theme.border_subtle)
+                _draw_text_mid(dl, font_slot, font, "Save", sx + Float32(10.0), row_y, row_h, Float32(9.5), theme.text_primary)
+                if click and s_hov:
+                    actions.append(AgentPanelAction(PANEL_ACT_MEMORY_SAVE))
+                _draw_text_mid(dl, font_slot, font, _truncate_text(m_txt, max(10, Int((sx - inner_x - Float32(8.0)) / Float32(5.6)))), inner_x + Float32(6.0), row_y, row_h, Float32(9.5), theme.text_secondary)
+
+            y += s2_h + Float32(6.0)
 
         # --------------------------------------------------------------------
         # SECTION 2: Labeled Approval Policy Segmented Toggle (`Approval: Auto|Edits|Step`)

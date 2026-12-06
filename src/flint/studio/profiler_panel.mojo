@@ -470,6 +470,22 @@ def draw_profiler_panel(
         state.budget_hz = 120 if state.budget_hz == 60 else 60
     cx = hz_r.right() + Float32(4.0)
 
+    # Capture Baseline toggle button
+    if rect.right() - cx >= Float32(188.0):
+        var bl_r = RectF(cx, by, Float32(62.0), bh)
+        var bl_hov = bl_r.contains(mx, my)
+        ui.draw_list.add_rect_styled(
+            bl_r.x, bl_r.y, bl_r.w, bl_r.h,
+            theme.accent_soft if state.has_baseline else (theme.l3_hover if bl_hov else theme.l2_card),
+            theme.accent_primary if state.has_baseline else theme.border_subtle,
+            Float32(4.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER,
+        )
+        _prof_draw_text(ui.draw_list, font_slot, ui.font, "Baseline", bl_r.x + Float32(7.0), bl_r.y + Float32(4.0), Float32(10.5), theme.text_primary if state.has_baseline else theme.text_secondary)
+        if bl_hov and pressed:
+            state.capture_baseline()
+            act.kind = PROF_ACT_CAPTURE_BASELINE
+        cx = bl_r.right() + Float32(4.0)
+
     # Send Bottleneck to Gameplay Coder Agent button
     if rect.right() - cx >= Float32(120.0):
         var ag_w = Float32(116.0)
@@ -500,10 +516,13 @@ def draw_profiler_panel(
             var bx = strip_r.x + Float32(2.0) + Float32(PROF_HISTORY_CAP - nf + fi) * col_w
             var gpu_h = min(strip_r.h - Float32(4.0), (fr.gpu_ms / max_ms) * (strip_r.h - Float32(4.0)))
             var cpu_h = min(strip_r.h - Float32(4.0) - gpu_h, (fr.cpu_ms / max_ms) * (strip_r.h - Float32(4.0)))
-            var gcol = rgba8(52, 211, 153, 210) if fr.gpu_ms <= budget_ms else rgba8(248, 113, 113, 225)
+            var is_sel = fi == state.selected_frame
+            var gcol = rgba8(250, 204, 21, 240) if is_sel else (rgba8(52, 211, 153, 210) if fr.gpu_ms <= budget_ms else rgba8(248, 113, 113, 225))
             ui.draw_list.add_rect(bx, strip_r.bottom() - Float32(2.0) - gpu_h, max(Float32(1.0), col_w - Float32(0.5)), gpu_h, gcol, Float32(0.0))
             if cpu_h > Float32(0.5):
                 ui.draw_list.add_rect(bx, strip_r.bottom() - Float32(2.0) - gpu_h - cpu_h, max(Float32(1.0), col_w - Float32(0.5)), cpu_h, rgba8(96, 165, 250, 175), Float32(0.0))
+            if pressed and strip_r.contains(mx, my) and mx >= bx and mx < bx + col_w:
+                state.selected_frame = fi
 
     # 3. Synchronized Tab Body
     var body_y = strip_r.bottom() + Float32(6.0)
@@ -533,17 +552,32 @@ def draw_profiler_panel(
 
         var gpu_y = body_r.y + Float32(32.0)
         _prof_draw_text(ui.draw_list, font_slot, ui.font, "GPU Pass", body_r.x + Float32(6.0), gpu_y + Float32(4.0), Float32(10.5), theme.text_secondary)
-        var cur_x = track_x
-        for pi in range(len(state.gpu_passes)):
-            ref gp = state.gpu_passes[pi]
-            var pw = max(Float32(6.0), Float32(gp.gpu_ms / total_gpu) * track_w - Float32(1.5))
-            ui.draw_list.add_rect(cur_x, gpu_y, pw, lane_h, _pass_color(pi), Float32(3.0))
-            if pw >= Float32(46.0):
-                _prof_draw_text(ui.draw_list, font_slot, ui.font, gp.pass_name, cur_x + Float32(3.0), gpu_y + Float32(4.0), Float32(9.5), rgba8(15, 23, 42, 245))
-            cur_x += pw + Float32(1.5)
+        if len(state.gpu_passes) == 0:
+            _prof_draw_text(
+                ui.draw_list, font_slot, ui.font,
+                "No live VkQueryPool GPU pass timings yet (headless/software or waiting for GPU query)",
+                track_x, gpu_y + Float32(4.0), Float32(10.0), theme.text_muted,
+            )
+        else:
+            var cur_x = track_x
+            for pi in range(len(state.gpu_passes)):
+                ref gp = state.gpu_passes[pi]
+                var pw = max(Float32(6.0), Float32(gp.gpu_ms / total_gpu) * track_w - Float32(1.5))
+                ui.draw_list.add_rect(cur_x, gpu_y, pw, lane_h, _pass_color(pi), Float32(3.0))
+                if pw >= Float32(46.0):
+                    _prof_draw_text(ui.draw_list, font_slot, ui.font, gp.pass_name, cur_x + Float32(3.0), gpu_y + Float32(4.0), Float32(9.5), rgba8(15, 23, 42, 245))
+                cur_x += pw + Float32(1.5)
 
         if body_r.h >= Float32(72.0):
-            _prof_draw_text(ui.draw_list, font_slot, ui.font, state.identify_bottleneck(), body_r.x + Float32(6.0), gpu_y + Float32(26.0), Float32(10.5), theme.text_primary)
+            var footer = state.identify_bottleneck()
+            if state.selected_frame >= 0 and state.selected_frame < len(state.frames):
+                ref sfr = state.frames[state.selected_frame]
+                footer = "Frame #" + String(sfr.frame_index) + " CPU " + _prof_fmt_1dp(sfr.cpu_ms) + "ms | GPU " + _prof_fmt_1dp(sfr.gpu_ms) + "ms — " + footer
+            elif state.has_baseline and len(state.frames) > 0:
+                ref lfr = state.frames[len(state.frames) - 1]
+                var d_gpu = lfr.gpu_ms - state.baseline_gpu_ms
+                footer += " | vs base " + ("+" if d_gpu >= Float32(0.0) else "") + _prof_fmt_1dp(d_gpu) + "ms"
+            _prof_draw_text(ui.draw_list, font_slot, ui.font, footer, body_r.x + Float32(6.0), gpu_y + Float32(26.0), Float32(10.5), theme.text_primary)
 
     elif state.active_tab == PROF_TAB_VRAM_ALIASING:
         # X = pass index (0..N-1), Y = aliased transient heap offset (0..aliased_peak_bytes)

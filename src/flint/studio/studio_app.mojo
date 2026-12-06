@@ -195,7 +195,14 @@ from flint.procedural.biome_scatter import BiomeLayerRule, BiomeScatterGraph
 from flint.procedural.sdf import SdfDcConfig, SdfGraph, contour_sdf
 from flint.procedural.weathering import WeatheringConfig, bake_weathering_masks
 from flint.ml.diff_material import MaterialFitConfig, fit_material_from_rgb
+from flint.ml.neural_motion_bridge import (
+    MotionBricksBridgeResource,
+    MotionBricksWorker,
+    make_default_soma_skeleton,
+)
+from flint.render.aaa_render_graph import AaaGpuPassTiming, RgAliasingMetrics
 from flint.render.sketch_effects import (
+    FlookLookdevProfile,
     STYLIZED_FX_CREASE_INK,
     STYLIZED_FX_CROSS_HATCH,
     STYLIZED_FX_HALFTONE,
@@ -249,6 +256,7 @@ from flint.render.aaa_sky_atmosphere import BrunetonAtmosphereParams
 from flint.render.stage_material import STAGE_MAT_CEL, STAGE_MAT_GLASS, STAGE_MAT_PBR, StageMaterial
 from flint.render.font import SdfFont
 from flint.render.material_graph import (
+    GpuDecalVolume,
     MAT_DOMAIN_CLEARCOAT,
     MAT_DOMAIN_STANDARD_PBR,
     MAT_FLAG_CLEARCOAT,
@@ -384,6 +392,16 @@ from flint.studio.agent_bus import (
     ROLE_SCENE_BUILDER,
     AgentTelemetryBus,
 )
+from flint.studio.agent_critic import (
+    AgentCritic,
+    CriticMetrics,
+    compute_image_exposure_ratios,
+)
+from flint.studio.agent_director import (
+    DirectorGraph,
+    NODE_RUNNING,
+)
+from flint.studio.agent_memory import AgentMemoryStore
 from flint.studio.agent_panel import (
     AgentMissionControlPanel,
     AgentPanelAction,
@@ -391,13 +409,18 @@ from flint.studio.agent_panel import (
     PANEL_ACT_APPROVE_TURN,
     PANEL_ACT_CANCEL_TURN,
     PANEL_ACT_CLEAR_QUEUED_PROMPTS,
+    PANEL_ACT_DIRECTOR_NEXT,
+    PANEL_ACT_DIRECTOR_ROLLBACK,
+    PANEL_ACT_DIRECTOR_START,
     PANEL_ACT_DISMISS_UNTRUSTED_AGENT,
     PANEL_ACT_FOCUS_ENTITY,
+    PANEL_ACT_MEMORY_SAVE,
     PANEL_ACT_OPEN_FILE_DIFF,
     PANEL_ACT_REJECT,
     PANEL_ACT_REMOVE_QUEUED_PROMPT,
     PANEL_ACT_REVERT_STEP,
     PANEL_ACT_REVERT_TURN,
+    PANEL_ACT_RUN_CRITIC,
     PANEL_ACT_QUEUE_PROMPT,
     PANEL_ACT_RUN_PROMPT,
     PANEL_ACT_STEER,
@@ -409,6 +432,9 @@ from flint.studio.agent_panel import (
     PANEL_ACT_TOGGLE_THEATRE,
     PANEL_ACT_TRUST_PROJECT_AGENT,
 )
+from flint.studio.brush_tool import BrushToolState
+from flint.studio.profiler_panel import ProfilerPanelState
+from flint.studio.timeline_panel import TimelinePanelState
 from flint.studio.agent_theatre_3d import (
     HIT_KIND_APPROVE,
     HIT_KIND_CALLOUT_FOCUS,
@@ -655,7 +681,9 @@ from flint.studio.studio_workspace import (
     PANEL_INPUT_MAP,
     PANEL_INSPECTOR,
     PANEL_MOCAP,
+    PANEL_PROFILER,
     PANEL_SCENE_VIEWPORT,
+    PANEL_TIMELINE,
     WorkspacePresetManager,
     build_workspace_dockspace,
 )
@@ -2499,6 +2527,13 @@ struct FlintStudioState(Movable):
     var _capture_cache_w: Int
     var _capture_cache_h: Int
     var _capture_cache_px: List[UInt32]
+    var flook_profile: FlookLookdevProfile
+    var last_frame_cpu_ms: Float32
+    var last_playtest_violations: Int
+    var _live_gpu_pass_timings: List[AaaGpuPassTiming]
+    var _live_rg_aliasing: RgAliasingMetrics
+    var _has_live_gpu_timings: Bool
+    var _critic_checkpoint_seq: Int
 
     def __init__(
         out self,
@@ -2731,6 +2766,16 @@ struct FlintStudioState(Movable):
         self._capture_cache_w = 0
         self._capture_cache_h = 0
         self._capture_cache_px = List[UInt32]()
+        self.flook_profile = FlookLookdevProfile("default")
+        self.last_frame_cpu_ms = Float32(0.0)
+        self.last_playtest_violations = 0
+        self._live_gpu_pass_timings = List[AaaGpuPassTiming]()
+        self._live_rg_aliasing = RgAliasingMetrics(0, 0, 0, Float32(0.0), 0, 0)
+        self._has_live_gpu_timings = False
+        self._critic_checkpoint_seq = 100000
+        self.app.insert_resource(
+            MotionBricksBridgeResource(MotionBricksWorker.procedural(make_default_soma_skeleton()))
+        )
         self.camera_rig = CameraRig(CAM_MODE_ORBIT_FOLLOW)
         # Editor views must reach straight top-down / bottom-up (Top view used to stop at 85 degrees).
         self.camera_rig.min_pitch_deg = Float32(-89.5)
@@ -4561,29 +4606,55 @@ struct FlintStudioState(Movable):
 
     @no_inline
     def fit_selected_entity_material_swatch(mut self) -> Bool:
-        """Runs `diff_material.fit_material_from_rgb` on the selected entity's color swatch and registers F6 tweaks."""
+        """Runs GPU-default `diff_material.fit_material_from_rgb` on the selected entity and binds fitted PBR maps + F6 tweaks."""
         var eid = self.selected_entity_id
         if not self.is_alive_id(eid):
             self.push_toast("Select an entity first to fit a procedural PBR material", 1, 2.5)
             return False
         var col = self.entities[eid].base_color
-        var w = 12
-        var h = 12
+        var w = 64
+        var h = 64
         var rgb = List[Float32](capacity=w * h * 3)
-        for _ in range(w * h):
-            rgb.append(col.x)
-            rgb.append(col.y)
-            rgb.append(col.z)
-        var fit = fit_material_from_rgb(rgb, w, h, MaterialFitConfig(num_starts=2, steps=12, use_gpu=False), self.entities[eid].name)
+        for py in range(h):
+            for px in range(w):
+                var wave = Float32(0.94) + Float32(0.06) * sin(Float32(px + py) * Float32(0.35))
+                rgb.append(max(Float32(0.0), min(Float32(1.0), col.x * wave)))
+                rgb.append(max(Float32(0.0), min(Float32(1.0), col.y * wave)))
+                rgb.append(max(Float32(0.0), min(Float32(1.0), col.z * wave)))
+        var fit = fit_material_from_rgb(
+            rgb, w, h, MaterialFitConfig(num_starts=8, steps=16, use_gpu=True), self.entities[eid].name
+        )
         var ma = fit.recipe.to_material_asset()
+        var baked = fit.recipe.bake_to_canvas(64, 64)
+        var new_mat_id = self.entities[eid].material_id
+        var rend_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
+        if rend_opt:
+            ref ren = rend_opt.value()[unsafe_offset=0]
+            var alb_slot = ren.upload_procedural_texture(baked.albedo.pixels, baked.albedo.width, baked.albedo.height, 0, srgb=True, generate_mips=True)
+            if alb_slot >= 0:
+                ma.set_albedo_slot(alb_slot)
+            var nrm_slot = ren.upload_procedural_texture(baked.normal.pixels, baked.normal.width, baked.normal.height, 1, srgb=False, generate_mips=True)
+            if nrm_slot >= 0:
+                ma.set_normal_slot(nrm_slot)
+            var orm_slot = ren.upload_procedural_texture(baked.orm.pixels, baked.orm.width, baked.orm.height, 2, srgb=False, generate_mips=True)
+            if orm_slot >= 0:
+                ma.set_orm_slot(orm_slot)
+            new_mat_id = ren.register_material(ma)
         _ = fit.recipe.register_tweaks(self.pie_tweaks, prefix=self.entities[eid].name)
         var cur = self.entities[eid].copy()
         cur.base_color = ma.base_color
         cur.roughness = ma.roughness
         cur.metallic = ma.metallic
         cur.clearcoat = ma.clearcoat
+        cur.material_id = new_mat_id
         _ = self.commit_node_edit(eid, cur^, "Fit Procedural PBR Material")
-        self.push_toast("Fitted PBR recipe (" + String(fit.recipe.to_json().byte_length()) + " B) + F6 tweaks", 0, 3.0)
+        var mem_opt = self.app.resources.get_ptr_mut[AgentMemoryStore]()
+        if mem_opt:
+            mem_opt.value()[unsafe_offset=0].save_material_recipe(
+                self.entities[eid].name, fit.recipe.to_json(), "", "diff_material,fitted"
+            )
+        var backend_lbl = "GPU" if fit.used_gpu else "CPU"
+        self.push_toast("Fitted " + backend_lbl + " PBR recipe (" + String(fit.recipe.to_json().byte_length()) + " B) + maps", 0, 3.0)
         return True
 
     @no_inline
@@ -4669,6 +4740,10 @@ struct FlintStudioState(Movable):
             canon = PANEL_CODE_DRAWER
         elif low == "input" or low == "inputmap":
             canon = PANEL_INPUT_MAP
+        elif low == "profiler" or low == "flamegraph":
+            canon = PANEL_PROFILER
+        elif low == "timeline" or low == "sequencer":
+            canon = PANEL_TIMELINE
         if canon == PANEL_MOCAP:
             self.ensure_mocap_initialized()
             _ensure_dock_panel_tab(self.dock, PANEL_MOCAP, PANEL_INSPECTOR)
@@ -5160,6 +5235,79 @@ struct FlintStudioState(Movable):
                     _ = self.agent_runtime.answer_acp_approval(
                         self.agent_bus, pa, approved, allow_turn, Float64(self.ui_time_sec)
                     )
+                # Record user approval/rejection taste into persistent `.flint/memory/decisions.json`
+                self.ensure_memory_loaded()
+                var mem_opt = self.app.resources.get_ptr_mut[AgentMemoryStore]()
+                if mem_opt:
+                    var dec_key = pa.tool_name if pa.tool_name.byte_length() > 0 else pa.title
+                    var dec_detail = pa.title + (": " + pa.summary if pa.summary.byte_length() > 0 else String(""))
+                    var dec_role = ROLE_EXTERNAL_MCP
+                    var s_idx = self.agent_bus.find_session_index(pa.agent_id)
+                    if s_idx >= 0:
+                        dec_role = self.agent_bus.sessions[s_idx].role
+                    _ = mem_opt.value()[unsafe_offset=0].record_approval_decision(
+                        approved, dec_key, dec_detail, dec_role
+                    )
+                    if mem_opt.value()[unsafe_offset=0].workspace_root.byte_length() > 0:
+                        _ = mem_opt.value()[unsafe_offset=0].save_to_disk()
+                    self.agent_runtime.memory_digest = mem_opt.value()[unsafe_offset=0].render_digest()
+
+        elif act.kind == PANEL_ACT_DIRECTOR_START:
+            var goal = act.text if act.text.byte_length() > 0 else String("Polish current 3D scene")
+            var trusted = self.agent_runtime.agent_configured()
+            var g = DirectorGraph.brief_to_playable(goal, workspace_trusted=trusted)
+            self.app.insert_resource(g^)
+            if not self.dispatch_director_stage(0):
+                _ = self.toast_mgr.push(TOAST_INFO, "Director DAG planned", "Enable workspace trust or connect an ACP agent to run")
+
+        elif act.kind == PANEL_ACT_DIRECTOR_NEXT:
+            var next_sid = -1
+            var d_opt = self.app.resources.get_ptr[DirectorGraph]()
+            if d_opt:
+                next_sid = d_opt.value()[unsafe_offset=0].next_ready_stage()
+            if next_sid >= 0:
+                _ = self.dispatch_director_stage(next_sid)
+            else:
+                _ = self.toast_mgr.push(TOAST_INFO, "Director DAG", "No pending ready stage")
+
+        elif act.kind == PANEL_ACT_DIRECTOR_ROLLBACK:
+            var rb_tx = UInt64(0)
+            var rb_step = -1
+            var d_opt = self.app.resources.get_ptr_mut[DirectorGraph]()
+            if d_opt:
+                ref dg = d_opt.value()[unsafe_offset=0]
+                var sid = dg.active_running_stage()
+                if sid < 0:
+                    sid = dg.active_stage
+                if sid >= 0:
+                    var cp = dg.stage_checkpoint(sid)
+                    rb_tx = cp[0]
+                    rb_step = cp[1]
+            var rolled = self.rollback_to_checkpoint(rb_tx, rb_step)
+            _ = self.toast_mgr.push(
+                TOAST_SUCCESS if rolled > 0 else TOAST_INFO,
+                "Director Rollback (" + String(rolled) + " step(s))",
+                "",
+            )
+
+        elif act.kind == PANEL_ACT_RUN_CRITIC:
+            var ok = self.run_live_critic_check(auto_rollback=False)
+            _ = self.toast_mgr.push(
+                TOAST_SUCCESS if ok else TOAST_WARN,
+                "Quality Gate: GREEN" if ok else "Quality Gate: FAILED",
+                "",
+            )
+
+        elif act.kind == PANEL_ACT_MEMORY_SAVE:
+            self.ensure_memory_loaded()
+            var mem_opt = self.app.resources.get_ptr_mut[AgentMemoryStore]()
+            if mem_opt:
+                var saved = mem_opt.value()[unsafe_offset=0].save_to_disk()
+                _ = self.toast_mgr.push(
+                    TOAST_SUCCESS if saved else TOAST_WARN,
+                    "Saved .flint/memory/" if saved else "Could not persist .flint/memory/",
+                    "",
+                )
 
         elif act.kind == PANEL_ACT_FOCUS_ENTITY:
             if self.is_alive_id(act.entity_id):
@@ -5505,8 +5653,334 @@ struct FlintStudioState(Movable):
             return Vec3()
         return off
 
+    def ensure_memory_loaded(mut self, root_override: String = ""):
+        """Ensures `AgentMemoryStore` is instantiated and loaded from `.flint/memory/`."""
+        var eff_root = root_override if root_override.byte_length() > 0 else self.project_root
+        if eff_root.byte_length() == 0:
+            eff_root = self.agent_runtime.workspace_root
+        if not self.app.resources.has[AgentMemoryStore]():
+            var store = AgentMemoryStore(eff_root)
+            _ = store.load_from_disk(eff_root)
+            self.agent_runtime.memory_digest = store.render_digest()
+            self.app.insert_resource(store^)
+        else:
+            var mem_opt = self.app.resources.get_ptr_mut[AgentMemoryStore]()
+            if mem_opt:
+                ref st = mem_opt.value()[unsafe_offset=0]
+                if not st.loaded:
+                    _ = st.load_from_disk(eff_root)
+                self.agent_runtime.memory_digest = st.render_digest()
+
+    def _capture_director_checkpoint(mut self, label: String) -> Tuple[UInt64, Int]:
+        """Snapshots the live world into `agent_checkpoints` for multi-step Director/Critic rollback."""
+        var tx_id = max(UInt64(1), self._next_tx_id)
+        self._critic_checkpoint_seq += 1
+        var step_id = self._critic_checkpoint_seq
+        var raw = self._capture_world_blob()
+        _ = self.record_agent_step_checkpoint(tx_id, -1, 0, step_id, raw, raw, label)
+        return (tx_id, step_id)
+
+    def rollback_to_checkpoint(mut self, target_tx_id: UInt64, target_step_id: Int = -1) -> Int:
+        """Multi-step rollback via `AgentCheckpointLog` and `undo_stack` back to `(target_tx_id, target_step_id)`."""
+        var rolled = 0
+        var restored_blob = False
+        if target_step_id >= 0:
+            var cp = self.agent_checkpoints.get_step_pre_bytes(target_step_id)
+            if cp[0] and len(cp[1]) > 0:
+                restored_blob = self._restore_world_blob(cp[1])
+                if restored_blob:
+                    rolled += 1
+        if not restored_blob and target_tx_id != UInt64(0):
+            var ci = self.agent_checkpoints.find_by_tx(target_tx_id)
+            if ci >= 0:
+                var sid = self.agent_checkpoints.entries[ci].step_id
+                var cp = self.agent_checkpoints.get_step_pre_bytes(sid)
+                if cp[0] and len(cp[1]) > 0:
+                    restored_blob = self._restore_world_blob(cp[1])
+                    if restored_blob:
+                        rolled += 1
+
+        if restored_blob:
+            # Trim undo transactions recorded at or after `target_tx_id` so undo history matches restored world
+            if target_tx_id != UInt64(0):
+                while len(self.undo_stack) > 0 and self.undo_stack[len(self.undo_stack) - 1].tx_id >= target_tx_id:
+                    _ = self.undo_stack.pop()
+                    rolled += 1
+            self.mark_dirty(True)
+            self.invalidate_capture_cache()
+            return rolled
+
+        # Fallback when checkpoint blob wasn't recorded: pop EVERY transaction back to `target_tx_id`!
+        if target_tx_id != UInt64(0):
+            while len(self.undo_stack) > 0 and self.undo_stack[len(self.undo_stack) - 1].tx_id >= target_tx_id:
+                if not self.undo():
+                    break
+                rolled += 1
+        elif len(self.undo_stack) > 0:
+            if self.undo():
+                rolled += 1
+        if rolled > 0:
+            self.invalidate_capture_cache()
+        return rolled
+
+    def dispatch_director_stage(mut self, stage_id: Int) -> Bool:
+        """Checkpoints the scene, switches ACP role to `stage_id`'s specialist, and dispatches a live ACP turn."""
+        if not self.app.resources.has[DirectorGraph]():
+            return False
+        self.ensure_memory_loaded()
+        var cp = self._capture_director_checkpoint("Director stage " + String(stage_id))
+        var d_opt = self.app.resources.get_ptr_mut[DirectorGraph]()
+        if not d_opt:
+            return False
+        var extra = self.compose_agent_prompt("", False)
+        var rc = self.agent_runtime.submit_director_stage(
+            d_opt.value()[unsafe_offset=0],
+            stage_id,
+            cp[0],
+            cp[1],
+            self.agent_bus,
+            self.toast_mgr,
+            Float64(self.ui_time_sec),
+            extra_context=extra,
+        )
+        if rc >= 0:
+            self._agent_turn_tx_mark = self._next_tx_id
+            self._agent_turn_history_mark = self._user_history_seq
+            return True
+        return False
+
+    def run_live_critic_check(mut self, auto_rollback: Bool = True) -> Bool:
+        """Runs live `AgentCritic.evaluate()` from real scene semantic health + exposure; rolls back multi-step on fail."""
+        if not self.app.resources.has[AgentCritic]():
+            self.app.insert_resource(AgentCritic())
+        var health = compute_studio_semantic_health(self)
+        var metrics = CriticMetrics()
+        metrics.floating_count = health.floating_count
+        metrics.penetration_count = health.penetration_count
+        metrics.nav_walkable_ratio = health.nav_walkable_ratio
+        metrics.playtest_violations = self.last_playtest_violations
+        metrics.state_hash = self.state_hash()
+        for oi in range(min(len(health.offending_editor_ids), len(health.offending_reasons))):
+            metrics.add_offender(health.offending_editor_ids[oi], health.offending_reasons[oi])
+
+        var cap_px = List[UInt32]()
+        var cap_w = 0
+        var cap_h = 0
+        if len(self._capture_cache_px) > 0 and self._capture_cache_w > 0 and self._capture_cache_h > 0:
+            cap_px = self._capture_cache_px.copy()
+            cap_w = self._capture_cache_w
+            cap_h = self._capture_cache_h
+            var exp = compute_image_exposure_ratios(cap_px)
+            metrics.clipped_white_ratio = exp[0]
+            metrics.crushed_black_ratio = exp[1]
+
+        var has_dir = self.app.resources.has[DirectorGraph]()
+        var tmp_dir = DirectorGraph()
+        if has_dir:
+            var d_ptr = self.app.resources.get_ptr[DirectorGraph]()
+            if d_ptr:
+                tmp_dir = d_ptr.value()[unsafe_offset=0].copy()
+
+        var c_opt = self.app.resources.get_ptr_mut[AgentCritic]()
+        if not c_opt:
+            return False
+        var res = self.agent_runtime.evaluate_post_turn_critic(
+            c_opt.value()[unsafe_offset=0],
+            metrics,
+            cap_px,
+            cap_w,
+            cap_h,
+            tmp_dir,
+            has_dir,
+            self.toast_mgr,
+        )
+        if has_dir:
+            var d_mut = self.app.resources.get_ptr_mut[DirectorGraph]()
+            if d_mut:
+                d_mut.value()[unsafe_offset=0] = tmp_dir^
+        var verdict = res[0].copy()
+        var next_stage = res[1]
+        var rb_tx = res[2]
+        var rb_step = res[3]
+
+        if verdict.passed:
+            var cp = self._capture_director_checkpoint("Critic ratchet pass")
+            var c_upd = self.app.resources.get_ptr_mut[AgentCritic]()
+            if c_upd:
+                c_upd.value()[unsafe_offset=0].baseline_tx_id = cp[0]
+                c_upd.value()[unsafe_offset=0].baseline_step_id = cp[1]
+            if has_dir and next_stage >= 0 and self.agent_runtime.agent_configured():
+                _ = self.dispatch_director_stage(next_stage)
+            return True
+
+        if auto_rollback and verdict.should_rollback:
+            var rolled = self.rollback_to_checkpoint(rb_tx, rb_step)
+            if rolled > 0:
+                var c_upd = self.app.resources.get_ptr_mut[AgentCritic]()
+                if c_upd:
+                    c_upd.value()[unsafe_offset=0].last_verdict.rolled_back = True
+            self.ensure_memory_loaded()
+            var mem_opt = self.app.resources.get_ptr_mut[AgentMemoryStore]()
+            if mem_opt:
+                var rem = verdict.remediation[0] if len(verdict.remediation) > 0 else String("critic regression")
+                _ = mem_opt.value()[unsafe_offset=0].record_approval_decision(False, "critic.ratchet", rem)
+                if mem_opt.value()[unsafe_offset=0].workspace_root.byte_length() > 0:
+                    _ = mem_opt.value()[unsafe_offset=0].save_to_disk()
+        if has_dir and next_stage >= 0 and self.agent_runtime.agent_configured():
+            _ = self.dispatch_director_stage(next_stage)
+        return False
+
+    def is_brush_active(self) -> Bool:
+        var b_opt = self.app.resources.get_ptr[BrushToolState]()
+        return Bool(b_opt) and b_opt.value()[unsafe_offset=0].active
+
+    def flush_brush_strokes_to_scene(mut self) -> Tuple[Int, Int, Int]:
+        """Sinks uncommitted `BrushToolState` strokes into live foliage/decal/`SdfGraph` Studio entities."""
+        var b_opt = self.app.resources.get_ptr_mut[BrushToolState]()
+        if not b_opt:
+            return (0, 0, 0)
+        if not b_opt.value()[unsafe_offset=0].has_pending_commits():
+            return (0, 0, 0)
+
+        # Copy uncommitted slices first to avoid aliasing `self.app.resources` during entity spawns
+        var new_fol = List[Vec3]()
+        var new_decals = List[Vec3]()
+        var new_decal_norms = List[Vec3]()
+        var new_decal_rads = List[Float32]()
+        var new_decal_rots = List[Float32]()
+        var has_new_sdf = False
+        var sdf_target = -1
+        var sdf_graph_copy = SdfGraph()
+        var sdf_bmin = Vec3(1.0e9, 1.0e9, 1.0e9)
+        var sdf_bmax = Vec3(-1.0e9, -1.0e9, -1.0e9)
+        var total_fol = 0
+        var total_dec = 0
+        var total_sdf = 0
+
+        if b_opt:
+            ref bs = b_opt.value()[unsafe_offset=0]
+            total_fol = len(bs.foliage_instances)
+            for i in range(bs.committed_foliage_count, total_fol):
+                new_fol.append(bs.foliage_instances[i])
+            total_dec = len(bs.decal_stamps)
+            for i in range(bs.committed_decal_count, total_dec):
+                new_decals.append(bs.decal_stamps[i].pos)
+                new_decal_norms.append(bs.decal_stamps[i].normal)
+                new_decal_rads.append(bs.decal_stamps[i].radius)
+                new_decal_rots.append(bs.decal_stamps[i].rotation_deg)
+            total_sdf = len(bs.sdf_ops)
+            if total_sdf > bs.committed_sdf_count:
+                has_new_sdf = True
+                sdf_target = bs.sdf_target_entity_id
+                bs.sdf_graph = SdfGraph()
+                _ = bs.apply_sdf_ops_to_graph(bs.sdf_graph)
+                sdf_graph_copy = bs.sdf_graph.copy()
+                for i in range(total_sdf):
+                    var p = bs.sdf_ops[i].pos
+                    var r = bs.sdf_ops[i].radius + Float32(0.5)
+                    sdf_bmin = Vec3(min(sdf_bmin.x, p.x - r), min(sdf_bmin.y, p.y - r), min(sdf_bmin.z, p.z - r))
+                    sdf_bmax = Vec3(max(sdf_bmax.x, p.x + r), max(sdf_bmax.y, p.y + r), max(sdf_bmax.z, p.z + r))
+            bs.committed_foliage_count = total_fol
+            bs.committed_decal_count = total_dec
+            bs.committed_sdf_count = total_sdf
+
+        var fol_spawned = 0
+        for i in range(len(new_fol)):
+            var p = new_fol[i]
+            var eid = self.spawn_entity(
+                name="BrushFoliage_" + String(total_fol - len(new_fol) + i + 1),
+                position=p,
+                scale=Vec3(0.45, 0.65, 0.45),
+                collider_half_extents=Vec3(0.22, 0.32, 0.22),
+                base_color=Vec3(0.24, 0.56, 0.26),
+                roughness=Float32(0.84),
+                metallic=Float32(0.0),
+                mesh_id=1,
+                record_undo=True,
+            )
+            if eid >= 0:
+                fol_spawned += 1
+
+        var dec_spawned = 0
+        for i in range(len(new_decals)):
+            var p = new_decals[i]
+            var rad = max(Float32(0.2), new_decal_rads[i])
+            var rot = Quat.from_axis_angle(Vec3(0.0, 1.0, 0.0), new_decal_rots[i] * Float32(3.14159265 / 180.0))
+            var eid = self.spawn_entity(
+                name="BrushDecal_" + String(total_dec - len(new_decals) + i + 1),
+                position=p + new_decal_norms[i] * Float32(0.02),
+                rotation=rot,
+                scale=Vec3(rad, Float32(0.06), rad),
+                collider_half_extents=Vec3(rad * Float32(0.5), Float32(0.03), rad * Float32(0.5)),
+                base_color=Vec3(0.76, 0.54, 0.28),
+                roughness=Float32(0.65),
+                metallic=Float32(0.0),
+                mesh_id=0,
+                record_undo=True,
+            )
+            if eid >= 0:
+                dec_spawned += 1
+            var r_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
+            if r_opt and r_opt.value()[unsafe_offset=0].uses_vulkan():
+                var dvol = GpuDecalVolume(p, Vec3(rad, Float32(0.35), rad), rot, opacity=Float32(0.85))
+                r_opt.value()[unsafe_offset=0].gpu_slot[0].add_decal(dvol)
+
+        var sdf_remeshed = 0
+        if has_new_sdf and sdf_graph_copy.root >= 0:
+            var mesh = contour_sdf(
+                sdf_graph_copy,
+                SdfDcConfig.default(resolution=14, bounds_min=sdf_bmin, bounds_max=sdf_bmax),
+            )
+            if mesh.vertex_count() > 0 and mesh.triangle_count() > 0:
+                var mesh_id = 0
+                var r_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
+                if r_opt:
+                    ref ren = r_opt.value()[unsafe_offset=0]
+                    var mat_id = ren.register_material(MaterialAsset(base_color=Vec3(0.68, 0.64, 0.60), roughness=0.75, metallic=0.04))
+                    mesh_id = ren.register_mesh(mesh, mat_id, build_lods=False)
+                if sdf_target >= 0 and self.is_alive_id(sdf_target):
+                    var cur = self.entities[sdf_target].copy()
+                    cur.mesh_id = mesh_id
+                    if self.commit_node_edit(sdf_target, cur^, "Brush SDF Sculpt"):
+                        sdf_remeshed = 1
+                else:
+                    var center = (sdf_bmin + sdf_bmax) * Float32(0.5)
+                    var eid = self.spawn_entity(
+                        name="BrushSdfSculpt",
+                        position=Vec3(0.0, 0.0, 0.0),
+                        collider_half_extents=(sdf_bmax - sdf_bmin) * Float32(0.35),
+                        base_color=Vec3(0.68, 0.64, 0.60),
+                        roughness=Float32(0.75),
+                        metallic=Float32(0.04),
+                        mesh_id=mesh_id,
+                        record_undo=True,
+                    )
+                    if eid >= 0:
+                        sdf_remeshed = 1
+                        var b_upd = self.app.resources.get_ptr_mut[BrushToolState]()
+                        if b_upd:
+                            b_upd.value()[unsafe_offset=0].sdf_target_entity_id = eid
+                    _ = center
+
+        if fol_spawned > 0 or dec_spawned > 0 or sdf_remeshed > 0:
+            self.invalidate_capture_cache()
+        return (fol_spawned, dec_spawned, sdf_remeshed)
+
+    def rewind_pie_to_timeline_frame(mut self, target_frame: Int) -> Bool:
+        """Cleanly rewinds PIE world to the nearest saved timeline snapshot `<= target_frame` (never steps forward on backward scrub)."""
+        var tl_opt = self.app.resources.get_ptr[TimelinePanelState]()
+        if not tl_opt:
+            return False
+        var snap = tl_opt.value()[unsafe_offset=0].find_pie_snapshot_at_or_before(target_frame)
+        if snap[0] and len(snap[2]) > 0:
+            return self._restore_world_blob(snap[2])
+        return False
+
     def poll_agent_runtime(mut self, dt: Float32):
         var safe_dt = Float32(0.0) if (not isfinite(dt) or dt < Float32(0.0)) else min(dt, Float32(0.1))
+        var mem_opt = self.app.resources.get_ptr[AgentMemoryStore]()
+        if mem_opt:
+            self.agent_runtime.memory_digest = mem_opt.value()[unsafe_offset=0].render_digest()
         self.agent_runtime.poll_runtime(
             self.agent_bus,
             self.code_drawer,
@@ -5514,6 +5988,18 @@ struct FlintStudioState(Movable):
             Float64(self.ui_time_sec),
             safe_dt,
         )
+        # Pump live MotionBricks neural inbetweening worker every Studio tick
+        var mb_opt = self.app.resources.get_ptr_mut[MotionBricksBridgeResource]()
+        if mb_opt:
+            _ = mb_opt.value()[unsafe_offset=0].pump_world(self.app.world, self.app.pool, sync_fallback=True)
+        # Automatic post-turn AgentCritic + DirectorGraph progression on AE_DONE
+        if self.agent_runtime.auto_critic_pending:
+            var has_critic = self.app.resources.has[AgentCritic]()
+            var has_dir = self.app.resources.has[DirectorGraph]()
+            if has_critic or has_dir:
+                _ = self.run_live_critic_check(auto_rollback=True)
+            else:
+                self.agent_runtime.auto_critic_pending = False
         self.update_follow_agent_camera(safe_dt)
         var next = self.agent_runtime.take_ready_followup(self.agent_bus)
         if next[2].byte_length() > 0:
@@ -5596,9 +6082,24 @@ struct FlintStudioState(Movable):
         return out^
 
     def compose_agent_prompt(self, text: String, steering: Bool) -> String:
-        """The user's words, after what changed under the agent: a steer, and the user's own edits
-        since it last got a prompt (it must build on them, not undo them)."""
+        """The user's words, enriched with `.flint/memory/` digest, active AI lasso region,
+        active Director stage brief, steer notice, and user edits since the last prompt."""
         var out = String()
+        var mem_opt = self.app.resources.get_ptr[AgentMemoryStore]()
+        if mem_opt:
+            ref ms = mem_opt.value()[unsafe_offset=0]
+            if len(ms.decisions) > 0 or len(ms.materials) > 0 or len(ms.regressions) > 0 or ms.loaded:
+                var dig = ms.render_digest()
+                if dig.byte_length() > 0:
+                    out += "[Project Memory]\n" + dig + "\n"
+        var brush_opt = self.app.resources.get_ptr[BrushToolState]()
+        if brush_opt and brush_opt.value()[unsafe_offset=0].ai_lasso.active:
+            out += "[AI Lasso Region] " + brush_opt.value()[unsafe_offset=0].ai_lasso.to_mcp_json() + "\n"
+        var dir_opt = self.app.resources.get_ptr[DirectorGraph]()
+        if dir_opt:
+            var sid = dir_opt.value()[unsafe_offset=0].active_running_stage()
+            if sid >= 0:
+                out += "[Active Director Stage] " + dir_opt.value()[unsafe_offset=0].stage_prompt(sid) + "\n"
         if steering:
             out += "[Steering] The user stopped your last turn to redirect you. Keep what you already did unless this says otherwise.\n"
         var edits = self.user_edits_since(self._agent_turn_tx_mark)
@@ -5608,6 +6109,8 @@ struct FlintStudioState(Movable):
                 out += "- " + edits[i] + "\n"
         if out.byte_length() == 0:
             return text
+        if text.byte_length() == 0:
+            return out
         return out + "\n" + text
 
     def configure_gallery_shot(mut self, shot_idx: Int, width: Int = 1280, height: Int = 720):
@@ -6772,6 +7275,22 @@ struct FlintStudioState(Movable):
             if self.input_map.just_pressed("toggle_snap"):
                 self.snap_enabled = not self.snap_enabled
                 self.push_toast("Grid snap on" if self.snap_enabled else "Grid snap off", 0, 1.2)
+            # Viewport Brush hotkeys: B (toggle brush), [ / ] (radius), Alt (SDF subtractive)
+            if input.key_pressed(66) and not ctrl_down and not alt_down:
+                if not self.app.resources.has[BrushToolState]():
+                    self.app.insert_resource(BrushToolState())
+                var b_hot = self.app.resources.get_ptr_mut[BrushToolState]()
+                if b_hot:
+                    b_hot.value()[unsafe_offset=0].active = not b_hot.value()[unsafe_offset=0].active
+                    var b_on = b_hot.value()[unsafe_offset=0].active
+                    self.push_toast("Viewport Brush ON (B)" if b_on else "Viewport Brush OFF", 0, 1.4)
+            var b_rad = self.app.resources.get_ptr_mut[BrushToolState]()
+            if b_rad and b_rad.value()[unsafe_offset=0].active:
+                if input.key_pressed(91):  # '['
+                    b_rad.value()[unsafe_offset=0].adjust_radius(Float32(-0.25))
+                if input.key_pressed(93):  # ']'
+                    b_rad.value()[unsafe_offset=0].adjust_radius(Float32(0.25))
+                b_rad.value()[unsafe_offset=0].sdf_subtractive = alt_down
 
         if editor_cam_controllable:
             var arrows_free = not (kbd_captured or hier_hover or self.arrows_drive_nudge())
@@ -11588,9 +12107,16 @@ struct FlintStudioState(Movable):
         input: InputState = InputState(),
         dt: Float32 = 1.0 / 60.0,
         emit_ui: Bool = True,
+        gpu_pass_timings: List[AaaGpuPassTiming] = List[AaaGpuPassTiming](),
+        rg_aliasing: RgAliasingMetrics = RgAliasingMetrics(0, 0, 0, Float32(0.0), 0, 0),
     ):
         """Runs Edit/Paused pre/post stages (`STAGE_PRE_UPDATE`, `STAGE_POST_UPDATE` — never `STAGE_UPDATE`)
         or completes an interactive PIE frame after `step_pie_frame`, then renders via `STAGE_LAST`."""
+        var cpu_t0 = code_build_now()
+        self._has_live_gpu_timings = len(gpu_pass_timings) > 0 or rg_aliasing.transient_resource_count > 0
+        if self._has_live_gpu_timings:
+            self._live_gpu_pass_timings = gpu_pass_timings.copy()
+            self._live_rg_aliasing = rg_aliasing
         self._ensure_ground_plane()
         var already_updated = self._pie_frame_updated
         self._pie_frame_updated = False
@@ -11626,6 +12152,7 @@ struct FlintStudioState(Movable):
         self._invoke_event_swap_hooks()
         _ = self.app.world.advance_tick()
         self._sync_compat_view()
+        self.last_frame_cpu_ms = max(Float32(0.0), Float32((code_build_now() - cpu_t0) * 1000.0))
 
     def invalidate_capture_cache(mut self):
         self._capture_cache_sig = UInt64(0)
@@ -13351,3 +13878,155 @@ def upload_default_studio_gpu_assets(mut studio: FlintStudioState):
         gpu.exposure = Float32(1.08)
         gpu.bloom_intensity = Float32(0.08)
     studio._sync_compat_view()
+
+
+struct StudioSemanticHealth(Copyable, Movable):
+    """Live spatial health audit shared between `scene.inspect_semantic`, `AgentCritic`, and `studio.ratchet_verify`."""
+    var entity_count: Int
+    var floating_count: Int
+    var buried_count: Int
+    var penetration_count: Int
+    var nav_walkable_count: Int
+    var nav_walkable_ratio: Float32
+    var offending_editor_ids: List[UInt64]
+    var offending_reasons: List[String]
+
+    def __init__(out self):
+        self.entity_count = 0
+        self.floating_count = 0
+        self.buried_count = 0
+        self.penetration_count = 0
+        self.nav_walkable_count = 0
+        self.nav_walkable_ratio = Float32(1.0)
+        self.offending_editor_ids = List[UInt64]()
+        self.offending_reasons = List[String]()
+
+    def __init__(out self, *, copy: Self):
+        self.entity_count = copy.entity_count
+        self.floating_count = copy.floating_count
+        self.buried_count = copy.buried_count
+        self.penetration_count = copy.penetration_count
+        self.nav_walkable_count = copy.nav_walkable_count
+        self.nav_walkable_ratio = copy.nav_walkable_ratio
+        self.offending_editor_ids = copy.offending_editor_ids.copy()
+        self.offending_reasons = copy.offending_reasons.copy()
+
+
+def _studio_entity_world_aabb(studio: FlintStudioState, eid: Int) -> Tuple[Vec3, Vec3]:
+    ref e = studio.entities[eid]
+    var hx = max(Float32(0.01), abs(e.collider_half_extents.x * e.scale.x))
+    var hy = max(Float32(0.01), abs(e.collider_half_extents.y * e.scale.y))
+    var hz = max(Float32(0.01), abs(e.collider_half_extents.z * e.scale.z))
+    var he = Vec3(hx, hy, hz)
+    return (e.translation - he, e.translation + he)
+
+
+@no_inline
+def compute_studio_semantic_health(studio: FlintStudioState) -> StudioSemanticHealth:
+    """Computes live floating, penetration, buried, and NavMesh walkability counts directly from Studio entities."""
+    var out = StudioSemanticHealth()
+    var phys_opt = studio.app.resources.get_ptr[PhysicsWorld]()
+    var sync_opt = studio.app.resources.get_ptr[PhysicsSyncStateResource]()
+    var nav_opt = studio.app.resources.get_ptr[NavPluginStateResource]()
+    var has_nav = Bool(nav_opt) and nav_opt.value()[unsafe_offset=0].navmesh.poly_count() > 0
+
+    var eids = List[Int]()
+    var aabb_mins = List[Vec3]()
+    var aabb_maxs = List[Vec3]()
+    var body_ids = List[Int]()
+    var is_trig = List[Bool]()
+
+    for i in range(len(studio.entities)):
+        ref e = studio.entities[i]
+        if not e.alive or not e.enabled:
+            continue
+        var ent_h = studio.resolve_entity(i)
+        var is_light = ent_h.valid() and (
+            studio.app.world.has[PointLightComponent](ent_h) or studio.app.world.has[SpotLightComponent](ent_h)
+        )
+        if is_light:
+            continue
+        var ab = _studio_entity_world_aabb(studio, i)
+        var bid = -1
+        if sync_opt and ent_h.valid():
+            var s_opt = sync_opt.value()[unsafe_offset=0].entity_to_slot.get(ent_h.to_bits())
+            if s_opt and s_opt.value() >= 0 and s_opt.value() < len(sync_opt.value()[unsafe_offset=0].tracked):
+                bid = sync_opt.value()[unsafe_offset=0].tracked[s_opt.value()].body_id
+        var trig = e.is_trigger
+        if not trig and ent_h.valid():
+            var col_p = studio.app.world.get_ptr[ColliderComponent](ent_h)
+            if col_p and col_p.value()[unsafe_offset=0].is_trigger:
+                trig = True
+        eids.append(i)
+        aabb_mins.append(ab[0])
+        aabb_maxs.append(ab[1])
+        body_ids.append(bid)
+        is_trig.append(trig)
+
+    out.entity_count = len(eids)
+    for k in range(len(eids)):
+        var eid = eids[k]
+        ref e = studio.entities[eid]
+        var lo = aabb_mins[k]
+        var hi = aabb_maxs[k]
+        var ctr = (lo + hi) * Float32(0.5)
+        var best_gap = Float32(1.0e9)
+        if phys_opt:
+            var phit = phys_opt.value()[unsafe_offset=0].raycast(
+                Vec3(ctr.x, lo.y + Float32(0.02), ctr.z),
+                Vec3(0.0, -1.0, 0.0),
+                Float32(500.0),
+                ignore_body_id=body_ids[k],
+            )
+            if phit.hit:
+                var g = max(Float32(0.0), phit.distance - Float32(0.02))
+                if g < best_gap:
+                    best_gap = g
+        for j in range(len(eids)):
+            if j == k or is_trig[j]:
+                continue
+            var olo = aabb_mins[j]
+            var ohi = aabb_maxs[j]
+            if ctr.x >= olo.x and ctr.x <= ohi.x and ctr.z >= olo.z and ctr.z <= ohi.z:
+                if ohi.y <= lo.y + Float32(0.025):
+                    var g = max(Float32(0.0), lo.y - ohi.y)
+                    if g < best_gap:
+                        best_gap = g
+        if studio.has_ground_plane and studio.ground_plane_y <= lo.y + Float32(0.025):
+            var gg = max(Float32(0.0), lo.y - studio.ground_plane_y)
+            if gg < best_gap:
+                best_gap = gg
+        if not is_trig[k]:
+            var has_support = best_gap < Float32(1.0e8)
+            if (not has_support) or best_gap > Float32(0.02):
+                out.floating_count += 1
+                out.offending_editor_ids.append(studio.editor_id_of(eid))
+                out.offending_reasons.append(e.name + " floating above support")
+            if studio.has_ground_plane and lo.y < studio.ground_plane_y - Float32(0.02):
+                out.buried_count += 1
+        if has_nav:
+            var np = nav_opt.value()[unsafe_offset=0].navmesh.find_nearest_poly(Vec3(ctr.x, lo.y, ctr.z), Float32(2.5))
+            if np[0] >= 0:
+                out.nav_walkable_count += 1
+
+    if has_nav and len(eids) > 0:
+        out.nav_walkable_ratio = Float32(out.nav_walkable_count) / Float32(len(eids))
+    else:
+        out.nav_walkable_ratio = Float32(1.0)
+
+    for i in range(len(eids)):
+        if is_trig[i]:
+            continue
+        for j in range(i + 1, len(eids)):
+            if is_trig[j]:
+                continue
+            var ox = min(aabb_maxs[i].x, aabb_maxs[j].x) - max(aabb_mins[i].x, aabb_mins[j].x)
+            var oy = min(aabb_maxs[i].y, aabb_maxs[j].y) - max(aabb_mins[i].y, aabb_mins[j].y)
+            var oz = min(aabb_maxs[i].z, aabb_maxs[j].z) - max(aabb_mins[i].z, aabb_mins[j].z)
+            if ox > Float32(0.005) and oy > Float32(0.005) and oz > Float32(0.005):
+                out.penetration_count += 1
+                out.offending_editor_ids.append(studio.editor_id_of(eids[i]))
+                out.offending_reasons.append(
+                    studio.entities[eids[i]].name + " penetrates " + studio.entities[eids[j]].name
+                )
+    return out^

@@ -4,11 +4,12 @@ Dock Flint's hot-reloading native Vulkan 1.3 viewport right next to your `.mojo`
 
 ## Components
 - **`package.json` & `extension.js`**: Zero-dependency VS Code & Cursor extension that:
-  - Launches `tools/sketch_live.py --ide-bridge --embed-token <nonce>` bound strictly to `127.0.0.1`.
+  - Compiles `.mojo` sketch sources into `.so` shared libraries (`compileMojoToSo`) before launching `flint-sketch-host` via `tools/sketch_live.py --ide-bridge --embed-token <nonce>` bound strictly to `127.0.0.1`, with atomic save-triggered hot-reload (`--source-watch`).
   - Docks the live Vulkan framebuffer stream inside a WebviewPanel (`Flint: Open Docked Live Vulkan Viewport`).
-  - Polls the authenticated `/api/ide/open` bridge endpoint to jump to `(path, line, col)` emitted by Studio's `ide.open` MCP tool.
+  - Polls the authenticated `/api/ide/open` bridge endpoint to jump to `(path, line, col)` posted by Studio's `ide.open` MCP tool (auto-discovered via `FLINT_IDE_BRIDGE_URL`/`FLINT_IDE_BRIDGE_TOKEN` or `.flint/ide_bridge.json`).
+  - Forwards live F6 tweak updates via `POST /api/tweaks` directly over the `sketch_live.py` native socket pair (`Flint: Set Live Tweak Value`).
   - Auto-configures `.vscode/settings.json` (Mojo LSP include paths `-I src -I tests`) and `.mcp.json` (`tools/flint.sh studio --mcp-stdio`).
-- **`extension.toml`**: Zed companion manifest registering Mojo LSP, Flint Studio MCP v2 context server, and the authenticated live Vulkan bridge task.
+- **`extension.toml`**: Zed companion manifest registering Mojo LSP, Flint Studio MCP v2 context server, and the authenticated live Vulkan bridge task (`--compile-mojo`).
 
 ## Security Model
 - Loopback-only (`127.0.0.1`) HTTP server with strict `Host` validation.

@@ -851,6 +851,10 @@ struct AgentMemoryStore(Copyable, Movable, Resource):
             + "}",
         )
 
+    def render_digest(self, max_bytes: Int = 1400) -> String:
+        """Compact `<1.5 KB` project memory digest for ACP session preambles & prompts."""
+        return self.build_preamble_digest(max_bytes)
+
     def build_preamble_digest(self, max_bytes: Int = 1400) -> String:
         """Builds a compact `<1.5 KB` project memory digest for ACP session startup."""
         var out = String("# Flint Project Memory Digest\n")

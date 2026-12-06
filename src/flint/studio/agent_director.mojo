@@ -94,6 +94,7 @@ def _is_shared_readonly_tool(tool_name: String) -> Bool:
         or tool_name == "brush.get_ai_region"
         or tool_name == "director.scrub_and_capture"
         or tool_name == "studio.ratchet_verify"
+        or tool_name == "ide.open"
     )
 
 
@@ -119,6 +120,9 @@ def role_allows_mcp_tool(role: UInt8, tool_name: String) -> Bool:
             or tool_name == "procedural.create_mesh"
             or tool_name == "procedural.eval_sdf"
             or tool_name == "procedural.biome_scatter"
+            or tool_name == "world.build_recipe"
+            or tool_name == "world.erode_terrain"
+            or tool_name == "world.generate_wfc"
             or tool_name == "prefab.spawn"
             or tool_name == "nav.bake"
             or tool_name == "brush.configure_and_stroke"
@@ -138,6 +142,7 @@ def role_allows_mcp_tool(role: UInt8, tool_name: String) -> Bool:
             or tool_name == "material.assign"
             or tool_name == "material.create_procedural"
             or tool_name == "studio.fit_material_from_image"
+            or tool_name == "audio.configure_spatial"
             or tool_name == "light.spawn"
             or tool_name == "camera.set_view"
             or tool_name == "tweaks.set"
@@ -151,6 +156,9 @@ def role_allows_mcp_tool(role: UInt8, tool_name: String) -> Bool:
             tool_name == "code.build_hot_reload"
             or tool_name == "ide.open"
             or tool_name == "physics.step_deterministic"
+            or tool_name == "physics.make_destructible"
+            or tool_name == "gameplay.configure_entity"
+            or tool_name == "audio.configure_spatial"
             or tool_name == "anim.set_state"
             or tool_name == "audio.play"
             or tool_name == "tweaks.set"
@@ -601,6 +609,58 @@ struct DirectorGraph(Copyable, Movable, Resource):
                 if self.can_start_stage(sid)[0]:
                     return sid
         return -1
+
+    def active_running_stage(self) -> Int:
+        """Returns the `stage_id` of the currently `NODE_RUNNING` stage, or `-1` if none."""
+        for i in range(len(self.nodes)):
+            if self.nodes[i].status == NODE_RUNNING:
+                return self.nodes[i].stage_id
+        return -1
+
+    def stage_role(self, stage_id: Int) -> UInt8:
+        var ni = self._find_node(stage_id)
+        if ni < 0:
+            return ROLE_SCENE_BUILDER
+        return self.nodes[ni].role
+
+    def stage_checkpoint(self, stage_id: Int) -> Tuple[UInt64, Int]:
+        """Returns `(checkpoint_tx_id, checkpoint_step_id)` for multi-step rollback."""
+        var ni = self._find_node(stage_id)
+        if ni < 0:
+            return (UInt64(0), -1)
+        return (self.nodes[ni].checkpoint_tx_id, self.nodes[ni].checkpoint_step_id)
+
+    def stage_prompt(self, stage_id: Int) -> String:
+        """Builds the live ACP prompt for `stage_id` including prior stage artifacts & retry notes."""
+        var ni = self._find_node(stage_id)
+        if ni < 0:
+            return self.goal_prompt
+        ref node = self.nodes[ni]
+        var out = (
+            "[Director Stage "
+            + String(node.stage_id)
+            + ": "
+            + node.name
+            + " | Role: "
+            + agent_role_short_tag(node.role)
+            + " | Turn Budget: "
+            + String(node.turns_used)
+            + "/"
+            + String(node.max_turns)
+            + "]\n"
+            + node.prompt_template
+        )
+        if node.last_error.byte_length() > 0:
+            out += "\n[Previous Stage Failure Remediation]: " + node.last_error
+        var handoff_count = 0
+        for ai in range(len(self.artifacts)):
+            ref art = self.artifacts[ai]
+            if art.consumer_stage == stage_id or art.producer_stage == stage_id - 1:
+                if handoff_count == 0:
+                    out += "\n[Upstream Artifacts]:"
+                out += "\n- (" + director_artifact_kind_label(art.kind) + ") " + art.summary
+                handoff_count += 1
+        return out^
 
     def all_passed(self) -> Bool:
         if len(self.nodes) == 0:

@@ -217,10 +217,20 @@ from flint.studio.studio_scene_io import (
     _studio_pod_write_u8,
     scene_display_name,
 )
+from flint.core.profiler import DisplayEvent
+from flint.ml.neural_motion_bridge import MotionBricksBridgeResource
 from flint.render.aaa_render_graph import AaaGpuPassTiming, RgAliasingMetrics
+from flint.render.render_world import ScalableRenderer
 from flint.studio.agent_critic import AgentCritic
+from flint.studio.agent_director import DirectorGraph
+from flint.studio.agent_memory import AgentMemoryStore
 from flint.studio.brush_tool import BrushToolState, draw_brush_viewport_overlay
-from flint.studio.profiler_panel import PROF_ACT_SEND_TO_AGENT, ProfilerPanelState, draw_profiler_panel
+from flint.studio.profiler_panel import (
+    PROF_ACT_CAPTURE_BASELINE,
+    PROF_ACT_SEND_TO_AGENT,
+    ProfilerPanelState,
+    draw_profiler_panel,
+)
 from flint.studio.timeline_panel import TimelinePanelState, draw_timeline_panel
 from flint.studio.studio_workspace import (
     PANEL_AGENTS,
@@ -1273,10 +1283,9 @@ def emit_studio_ui_draw_list(
         )
 
     # Ensure Studio 2.0 live ECS resources (`ProfilerPanelState`, `TimelinePanelState`, `BrushToolState`)
+    # NOTE: Do NOT mask empty GPU passes with fake seeded telemetry!
     if not studio.app.resources.has[ProfilerPanelState]():
-        var ps = ProfilerPanelState()
-        ps.seed_canonical_if_empty(Float32(gpu_ms) if gpu_ms > 0.1 else Float32(4.6))
-        studio.app.insert_resource(ps^)
+        studio.app.insert_resource(ProfilerPanelState())
     if not studio.app.resources.has[TimelinePanelState]():
         var ts = TimelinePanelState()
         ts.seed_default_sequence_if_empty()
@@ -1284,16 +1293,45 @@ def emit_studio_ui_draw_list(
     if not studio.app.resources.has[BrushToolState]():
         studio.app.insert_resource(BrushToolState())
 
-    # Feed live frame timing into docked ProfilerPanelState
+    # Feed REAL live Vulkan GPU pass timings, RenderGraph aliasing & CPU timing into ProfilerPanelState
+    var live_passes = List[AaaGpuPassTiming]()
+    var live_alias = RgAliasingMetrics(0, 0, 0, Float32(0.0), 0, 0)
+    var has_live_rg = False
+    if studio._has_live_gpu_timings:
+        live_passes = studio._live_gpu_pass_timings.copy()
+        live_alias = studio._live_rg_aliasing
+    var ren_prof_opt = studio.app.resources.get_ptr[ScalableRenderer]()
+    if ren_prof_opt and ren_prof_opt.value()[unsafe_offset=0].uses_vulkan():
+        ref gpu_r = ren_prof_opt.value()[unsafe_offset=0].gpu_slot[0]
+        if len(live_passes) == 0:
+            live_passes = gpu_r.get_gpu_pass_timings()
+        if live_alias.transient_resource_count == 0 and live_alias.unaliased_bytes == 0:
+            live_alias = gpu_r.get_render_graph_aliasing_metrics()
+        has_live_rg = True
     var prof_opt = studio.app.resources.get_ptr_mut[ProfilerPanelState]()
     if prof_opt:
         ref prof = prof_opt.value()[unsafe_offset=0]
-        var empty_passes = List[AaaGpuPassTiming]()
-        var empty_alias = RgAliasingMetrics(0, 0, 0, Float32(0.0), 0, 0)
-        prof.push_frame(Float32(dt * Float32(1000.0)), Float32(gpu_ms), empty_passes, empty_alias)
+        var cpu_ms_live = studio.last_frame_cpu_ms if studio.last_frame_cpu_ms > Float32(0.0) else Float32(dt * Float32(1000.0))
+        var gpu_sum = Float32(0.0)
+        for pi in range(len(live_passes)):
+            gpu_sum += Float32(live_passes[pi].gpu_ms)
+        var gpu_ms_live = gpu_sum if gpu_sum > Float32(0.0) else Float32(gpu_ms)
+        prof.push_frame(cpu_ms_live, gpu_ms_live, live_passes, live_alias)
+        if has_live_rg and ren_prof_opt:
+            ref rg = ren_prof_opt.value()[unsafe_offset=0].gpu_slot[0].render_graph
+            prof.sync_render_graph_snapshot(rg.resources, rg.passes, rg.barriers, live_alias)
+        if cpu_ms_live > Float32(0.0):
+            var znames = List[String](capacity=2)
+            znames.append("Studio.Frame")
+            znames.append("Studio.UiEmit")
+            var zevs = List[DisplayEvent](capacity=2)
+            zevs.append(DisplayEvent(0, 0, 0, Float32(0.0), cpu_ms_live * Float32(0.65)))
+            zevs.append(DisplayEvent(1, 0, 0, cpu_ms_live * Float32(0.65), cpu_ms_live))
+            prof.set_cpu_flamegraph(zevs, znames)
 
     var brush_active = False
     var brush_mode_cur = 0
+    var brush_stroke_finished = False
     var brush_opt = studio.app.resources.get_ptr_mut[BrushToolState]()
     if brush_opt:
         ref bstate = brush_opt.value()[unsafe_offset=0]
@@ -1333,6 +1371,7 @@ def emit_studio_ui_draw_list(
                             epos.append(studio.entities[ei].translation)
                             eids.append(studio.editor_id_of(ei))
                     bstate.end_stroke(epos, eids)
+                    brush_stroke_finished = True
             draw_brush_viewport_overlay(
                 studio.ui_ctx.draw_list,
                 font_slot,
@@ -1346,6 +1385,8 @@ def emit_studio_ui_draw_list(
                 studio.cam_up,
                 studio.fov_y_deg,
             )
+    if brush_stroke_finished:
+        _ = studio.flush_brush_strokes_to_scene()
 
     var qg_status = -1
     var critic_opt = studio.app.resources.get_ptr[AgentCritic]()
@@ -2861,6 +2902,52 @@ def emit_studio_ui_draw_list(
     if studio.ui_ctx.begin_dock_panel(studio.dock, "Agents"):
         var ag_info = studio.dock.find_panel("Agents")
         var ag_r = ag_info[3]
+        var dir_summary = String("")
+        var dir_labels = List[String]()
+        var dir_statuses = List[Int]()
+        var dir_active = -1
+        var dir_halted = False
+        var has_s2_state = False
+        var d_ui_opt = studio.app.resources.get_ptr[DirectorGraph]()
+        if d_ui_opt:
+            ref dg = d_ui_opt.value()[unsafe_offset=0]
+            dir_summary = dg.workflow_name
+            dir_active = dg.active_running_stage()
+            dir_halted = dg.halted
+            for si in range(len(dg.nodes)):
+                dir_labels.append(dg.nodes[si].name)
+                dir_statuses.append(dg.nodes[si].status)
+            has_s2_state = True
+        var c_gate = -1
+        var c_health = Float32(1.0)
+        var c_flip = Float32(0.0)
+        var c_evals = 0
+        var c_rem = String("")
+        var c_ui_opt = studio.app.resources.get_ptr[AgentCritic]()
+        if c_ui_opt:
+            ref cr = c_ui_opt.value()[unsafe_offset=0]
+            c_evals = cr.total_evaluations
+            if c_evals > 0:
+                c_gate = cr.last_verdict.worst_status()
+                c_health = Float32(cr.last_verdict.health_score)
+                c_flip = Float32(cr.last_verdict.flip_mean)
+                if len(cr.last_verdict.remediation) > 0:
+                    c_rem = cr.last_verdict.remediation[0]
+            has_s2_state = True
+        var m_dec = 0
+        var m_mat = 0
+        var m_reg = 0
+        var m_latest = String("")
+        var m_ui_opt = studio.app.resources.get_ptr[AgentMemoryStore]()
+        if m_ui_opt:
+            ref ms = m_ui_opt.value()[unsafe_offset=0]
+            m_dec = len(ms.decisions)
+            m_mat = len(ms.materials)
+            m_reg = len(ms.regressions)
+            if m_dec > 0:
+                m_latest = ms.decisions[m_dec - 1].key + "=" + ms.decisions[m_dec - 1].value
+            has_s2_state = True
+
         var ag_acts = studio.agent_panel.render_and_update(
             studio.ui_ctx.draw_list,
             studio.agent_bus,
@@ -2881,6 +2968,21 @@ def emit_studio_ui_draw_list(
             queued_prompts=studio.agent_runtime.followup_texts,
             untrusted_command=studio.agent_runtime.pending_untrusted_command,
             untrusted_label=studio.agent_runtime.pending_untrusted_label,
+            show_studio2_strip=(studio.anim_mode != UI_ANIM_INSTANT or has_s2_state),
+            director_summary=dir_summary,
+            director_stage_labels=dir_labels,
+            director_stage_statuses=dir_statuses,
+            director_active_stage=dir_active,
+            director_halted=dir_halted,
+            critic_gate_status=c_gate,
+            critic_health_score=c_health,
+            critic_flip_mean=c_flip,
+            critic_evals=c_evals,
+            critic_remediation=c_rem,
+            memory_decisions_count=m_dec,
+            memory_materials_count=m_mat,
+            memory_regressions_count=m_reg,
+            memory_latest_rule=m_latest,
         )
         if studio.agent_panel.hovered_entity_id >= 0 and studio.is_alive_id(studio.agent_panel.hovered_entity_id):
             var hid = studio.agent_panel.hovered_entity_id
@@ -3011,11 +3113,18 @@ def emit_studio_ui_draw_list(
                 a_prof.role = ROLE_GAMEPLAY_CODER
                 a_prof.text = "Optimize GPU frame bottleneck: " + p_act.bottleneck_summary
                 studio.apply_agent_panel_action(a_prof)
+            elif p_act.kind == PROF_ACT_CAPTURE_BASELINE:
+                studio.push_toast("Captured Profiler GPU/CPU frame baseline", 0, 1.8)
         studio.ui_ctx.end_dock_panel()
 
     if studio.ui_ctx.begin_dock_panel(studio.dock, PANEL_TIMELINE):
         var tl_info = studio.dock.find_panel(PANEL_TIMELINE)
         var tl_ptr = studio.app.resources.get_ptr_mut[TimelinePanelState]()
+        var do_pie_forward = False
+        var do_pie_rewind = False
+        var pie_target_frame = 0
+        var pie_fps = 60
+        var synth_req = False
         if tl_ptr:
             ref tstate = tl_ptr.value()[unsafe_offset=0]
             var tl_act = draw_timeline_panel(
@@ -3038,24 +3147,73 @@ def emit_studio_ui_draw_list(
                 for ei in range(len(ev.entity_ids)):
                     var eid = ev.entity_ids[ei]
                     if eid >= 0 and eid < len(studio.entities) and studio.entities[eid].alive:
-                        var cur_rot = studio.entities[eid].rotation
+                        var rot_out = ev.entity_rotations[ei] if ei < len(ev.entity_rotations) else studio.entities[eid].rotation
                         _ = studio.set_entity_transform(
                             eid,
                             ev.entity_positions[ei],
-                            cur_rot,
+                            rot_out,
                             ev.entity_scales[ei],
                             coalesce_key=UInt64(0x544C5343525542),
                         )
+                # Apply evaluated float curves (`Exposure` -> art_env.exposure, `tweak.<name>` -> TweakPanel)
+                for ci in range(min(len(ev.curve_names), len(ev.curve_values))):
+                    var cname = ev.curve_names[ci]
+                    var cval = ev.curve_values[ci]
+                    if cname == "Exposure Pulse" or cname == "exposure" or cname == "studio.exposure":
+                        studio.art_env.exposure = max(Float32(0.1), min(Float32(6.0), cval))
+                        studio.art_env.has_override = True
+                    elif cname.startswith("tweak."):
+                        var tkey = String(cname[byte=6:])
+                        _ = studio.pie_tweaks.set(tkey, cval)
+                # Apply active MotionBricks neural transition pose onto its target entity
+                if ev.active_neural_entity_id >= 0 and studio.is_alive_id(ev.active_neural_entity_id):
+                    var ne_id = ev.active_neural_entity_id
+                    var cur_scl = studio.entities[ne_id].scale
+                    _ = studio.set_entity_transform(
+                        ne_id,
+                        ev.active_neural_root_pos,
+                        ev.active_neural_root_rot,
+                        cur_scl,
+                        coalesce_key=UInt64(0x544C4D42504F5345),
+                    )
                 if tl_act.scrubbed and tstate.pie_sync and studio.pie.mode == PIE_PAUSED:
-                    _ = studio.pie_step(1, Float32(1.0) / Float32(max(1, tstate.fps)))
+                    pie_target_frame = ev.frame_index
+                    pie_fps = max(1, tstate.fps)
+                    if tstate.scrubbed_backward():
+                        do_pie_rewind = True
+                    else:
+                        do_pie_forward = True
             if tl_act.synthesize_requested:
-                var synth_ok = False
-                for ti in range(len(tstate.tracks)):
-                    if len(tstate.tracks[ti].clips) > 0:
-                        synth_ok = tstate.synthesize_motionbricks_clip(ti, 0)
+                synth_req = True
+        if do_pie_rewind:
+            _ = studio.rewind_pie_to_timeline_frame(pie_target_frame)
+        elif do_pie_forward:
+            var pre_snap = studio._capture_world_blob()
+            var tl_snap = studio.app.resources.get_ptr_mut[TimelinePanelState]()
+            if tl_snap:
+                tl_snap.value()[unsafe_offset=0].record_pie_snapshot(max(0, pie_target_frame - 1), pre_snap)
+            _ = studio.pie_step(1, Float32(1.0) / Float32(pie_fps))
+            var post_snap = studio._capture_world_blob()
+            var tl_snap2 = studio.app.resources.get_ptr_mut[TimelinePanelState]()
+            if tl_snap2:
+                tl_snap2.value()[unsafe_offset=0].record_pie_snapshot(pie_target_frame, post_snap)
+        if synth_req:
+            var synth_ok = False
+            var mb_opt = studio.app.resources.get_ptr_mut[MotionBricksBridgeResource]()
+            var tl_s = studio.app.resources.get_ptr_mut[TimelinePanelState]()
+            if tl_s:
+                ref ts_mut = tl_s.value()[unsafe_offset=0]
+                for ti in range(len(ts_mut.tracks)):
+                    if len(ts_mut.tracks[ti].clips) > 0:
+                        if mb_opt:
+                            synth_ok = ts_mut.synthesize_motionbricks_clip_with_worker(
+                                ti, 0, mb_opt.value()[unsafe_offset=0].worker
+                            )
+                        else:
+                            synth_ok = ts_mut.synthesize_motionbricks_clip(ti, 0)
                         break
-                if synth_ok:
-                    studio.push_toast("Synthesized MotionBricks neural transition clip", 0, 2.2)
+            if synth_ok:
+                studio.push_toast("Synthesized MotionBricks neural transition clip", 0, 2.2)
         studio.ui_ctx.end_dock_panel()
 
     if studio.ui_ctx.begin_dock_panel(studio.dock, "CameraRig"):

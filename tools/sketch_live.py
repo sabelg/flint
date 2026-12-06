@@ -8,11 +8,14 @@ import argparse
 import contextlib
 import hmac
 import json
+import os
 import secrets
+import shutil
 import signal
 import socket
 import struct
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -23,10 +26,103 @@ from pathlib import Path
 PAGE = Path(__file__).with_name("sketch_live.html")
 EXTENT = struct.Struct("<ii")
 COUNT = struct.Struct("<i")
+EVENT_PACK = struct.Struct("<iii")
 EVENT_SIZE = 12
+EVENT_TWEAK = 6
 MAX_EVENTS = 256
 MAX_JSON_BODY = 65536
 MAX_OPEN_QUEUE = 64
+
+
+def _fnv1a_32_signed(text: str) -> int:
+    h = 0x811C9DC5
+    for b in text.encode("utf-8"):
+        h ^= b
+        h = (h * 0x01000193) & 0xFFFFFFFF
+    if h >= 0x80000000:
+        h -= 0x100000000
+    return h
+
+
+def pack_tweak_event(name: str, value) -> bytes:
+    """Encodes a tweak update as a 12-byte `(EVENT_TWEAK, name_hash_i32, value_milli_i32)` frame event."""
+    if isinstance(value, bool):
+        fval = 1.0 if value else 0.0
+    else:
+        try:
+            fval = float(value)
+        except (TypeError, ValueError):
+            fval = 0.0
+    scaled = max(-2_000_000_000, min(2_000_000_000, int(round(fval * 1000.0))))
+    return EVENT_PACK.pack(EVENT_TWEAK, _fnv1a_32_signed(name), scaled)
+
+
+def resolve_mojo_bin(workspace_root: Path) -> str:
+    """Locates the Mojo compiler (env -> workspace pixi env -> PATH)."""
+    env_bin = os.environ.get("FLINT_MOJO_BIN", "").strip()
+    if env_bin and Path(env_bin).is_file():
+        return env_bin
+    pixi_mojo = workspace_root / ".pixi" / "envs" / "default" / "bin" / "mojo"
+    if pixi_mojo.is_file():
+        return str(pixi_mojo)
+    found = shutil.which("mojo")
+    return found or "mojo"
+
+
+def compile_mojo_sketch_to_so(
+    mojo_path: Path,
+    out_so: Path,
+    workspace_root: Path,
+    *,
+    opt: str = "-O1",
+    mojo_bin: str = "",
+) -> Path:
+    """Compiles a `.mojo` sketch into a hot-reloadable `.so` shared library for `flint-sketch-host`."""
+    src = Path(mojo_path).resolve()
+    root = Path(workspace_root).resolve()
+    out_so = Path(out_so).resolve()
+    out_so.parent.mkdir(parents=True, exist_ok=True)
+    next_so = out_so.with_suffix(".next.so")
+    compiler = mojo_bin or resolve_mojo_bin(root)
+
+    # If the file already exports the sketch guest C ABI, compile directly; otherwise generate a thin wrapper.
+    text = src.read_text(encoding="utf-8", errors="replace")
+    compile_target = src
+    extra_includes = [str(root / "src"), str(src.parent)]
+    wrapper_dir = None
+    if "flint_sketch_guest_" not in text:
+        wrapper_dir = out_so.parent / f".wrap_{src.stem}"
+        wrapper_dir.mkdir(parents=True, exist_ok=True)
+        mod_dir = wrapper_dir / "modules"
+        sketch_sources = root / "tools" / "sketch_sources.py"
+        if sketch_sources.is_file():
+            subprocess.run(
+                ["python3", "-B", str(sketch_sources), "stage", str(src), str(mod_dir)],
+                check=True,
+                cwd=str(root),
+            )
+            extra_includes.insert(0, str(mod_dir))
+        mod_name = src.stem
+        wrap_src = wrapper_dir / f"wrap_{mod_name}.mojo"
+        wrap_src.write_text(
+            f"from flint.sketch.guest_abi import SketchGuestExports\n"
+            f"import {mod_name} as _guest\n\n"
+            f"@export\n"
+            f"def flint_sketch_guest_init(host_ctx: Int) -> Int32:\n"
+            f"    return Int32(0)\n",
+            encoding="utf-8",
+        )
+        # Only use wrapper if direct source lacks @export entrypoints AND has no `def main`.
+        if "@export" not in text and "def draw(" in text:
+            compile_target = wrap_src
+
+    cmd = [compiler, "build", str(compile_target), "--emit", "shared-lib", "-o", str(next_so), opt]
+    for inc in extra_includes:
+        cmd.extend(["-I", inc])
+    subprocess.run(cmd, check=True, cwd=str(root))
+    os.chmod(next_so, 0o755)
+    os.replace(next_so, out_so)
+    return out_so
 
 
 def receive(peer, size):
@@ -78,6 +174,38 @@ class Preview(ThreadingHTTPServer):
         self.ide_open_queue = []
         self.ide_open_seq = 0
         self.tweaks = {}
+        self.pending_peer_events = []
+        self.forwarded_tweak_count = 0
+
+    def forward_tweak_to_peer(self, name: str, value) -> bool:
+        """Forwards a live tweak update over `self.peer` (keeping request/response framing intact)."""
+        ev_bytes = pack_tweak_event(name, value)
+        if self.peer is None:
+            with self.bridge_lock:
+                self.pending_peer_events.append(ev_bytes)
+            return False
+        try:
+            with self.lock:
+                self.peer.sendall(COUNT.pack(1) + ev_bytes)
+                # Drain the synchronous frame reply if the native peer produces one (non-fatal if write-only stub)
+                prev_timeout = self.peer.gettimeout()
+                try:
+                    self.peer.settimeout(0.25)
+                    header = receive(self.peer, EXTENT.size)
+                    width, height = EXTENT.unpack(header)
+                    if min(width, height) > 0 and width * height <= 40_000_000:
+                        _ = receive(self.peer, width * height * 4)
+                except (socket.timeout, TimeoutError):
+                    pass
+                finally:
+                    self.peer.settimeout(prev_timeout)
+            with self.bridge_lock:
+                self.forwarded_tweak_count += 1
+            return True
+        except (EOFError, OSError, ValueError):
+            with self.bridge_lock:
+                self.pending_peer_events.append(ev_bytes)
+            return False
 
     def verify_bridge_token(self, headers, query_params) -> bool:
         if not self.embed_token:
@@ -251,7 +379,8 @@ class Handler(BaseHTTPRequestHandler):
             with self.server.bridge_lock:
                 self.server.tweaks[name] = body.get("value")
                 snapshot = dict(self.server.tweaks)
-            self.reply_json({"ok": True, "tweaks": snapshot})
+            forwarded = self.server.forward_tweak_to_peer(name, body.get("value"))
+            self.reply_json({"ok": True, "forwarded_to_peer": forwarded, "tweaks": snapshot})
             return
 
         if route != "/frame":
@@ -276,9 +405,15 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(400)
             return
         try:
+            with self.server.bridge_lock:
+                queued = b"".join(self.server.pending_peer_events)
+                self.server.pending_peer_events.clear()
+            all_events = queued + events
+            ev_count = min(MAX_EVENTS, len(all_events) // EVENT_SIZE)
+            all_events = all_events[: ev_count * EVENT_SIZE]
             with self.server.lock:
                 peer = self.server.peer
-                peer.sendall(COUNT.pack(size // EVENT_SIZE) + events)
+                peer.sendall(COUNT.pack(ev_count) + all_events)
                 header = receive(peer, EXTENT.size)
                 width, height = EXTENT.unpack(header)
                 if min(width, height) <= 0 or width * height > 40_000_000:
@@ -320,29 +455,81 @@ def main():
         default="",
         help="Workspace directory confining /api/ide/open paths (defaults to cwd).",
     )
+    parser.add_argument(
+        "--source-watch",
+        default="",
+        help="Optional `.mojo` source file to watch and recompile atomically into the guest `.so`.",
+    )
+    parser.add_argument(
+        "--compile-mojo",
+        action="store_true",
+        help="Automatically compile `.mojo` guest arguments to `.so` before launching `flint-sketch-host`.",
+    )
     args = parser.parse_args()
     embed_token = args.embed_token
     if args.ide_bridge and not embed_token:
         embed_token = secrets.token_urlsafe(24)
 
+    ws_root = Path(args.workspace_root).resolve() if args.workspace_root else Path.cwd().resolve()
+    guest_path = Path(args.guest)
+    source_watch = Path(args.source_watch).resolve() if args.source_watch else None
+    temp_build_dir = None
+    so_guest = str(args.guest)
+    if guest_path.suffix == ".mojo" or args.compile_mojo:
+        if guest_path.suffix == ".mojo":
+            source_watch = guest_path.resolve()
+            temp_build_dir = tempfile.TemporaryDirectory(prefix="flint_ide_sketch_")
+            compiled_so = Path(temp_build_dir.name) / f"{guest_path.stem}.so"
+            print(f"[Flint IDE Bridge] Compiling {source_watch} -> {compiled_so} ...", flush=True)
+            compile_mojo_sketch_to_so(source_watch, compiled_so, ws_root)
+            so_guest = str(compiled_so)
+
     stopped = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stopped.set())
 
+    watcher_thread = None
+    if source_watch and source_watch.is_file() and Path(so_guest).suffix == ".so":
+        def _watch_mojo_source():
+            last_mtime = source_watch.stat().st_mtime_ns
+            while not stopped.is_set():
+                time.sleep(0.35)
+                try:
+                    cur_mtime = source_watch.stat().st_mtime_ns
+                except OSError:
+                    continue
+                if cur_mtime != last_mtime:
+                    last_mtime = cur_mtime
+                    try:
+                        compile_mojo_sketch_to_so(source_watch, Path(so_guest), ws_root)
+                        print(f"[Flint IDE Bridge] Hot-reloaded {source_watch.name}", flush=True)
+                    except subprocess.CalledProcessError as exc:
+                        print(f"[Flint IDE Bridge] Recompile failed ({exc.returncode})", flush=True)
+
+        watcher_thread = threading.Thread(target=_watch_mojo_source, daemon=True)
+        watcher_thread.start()
+
+    bridge_meta_path = ws_root / ".flint" / "ide_bridge.json"
     local, native = socket.socketpair()
     with local, native, Preview(
         args.port,
         local,
         embed_token=embed_token,
         frame_ancestors=args.frame_ancestors if embed_token else "",
-        workspace_root=args.workspace_root or None,
-        guest_path=args.guest,
+        workspace_root=ws_root,
+        guest_path=so_guest,
     ) as server:
-        command = [args.host, args.guest, "--watch", args.guest, "--stream-fd", str(native.fileno())]
+        command = [args.host, so_guest, "--watch", so_guest, "--stream-fd", str(native.fileno())]
         with subprocess.Popen(command, pass_fds=(native.fileno(),)) as host:
             native.close()
             print(f"[Flint Sketch] Live browser at http://{server.authority}/", flush=True)
             if embed_token:
+                with contextlib.suppress(OSError):
+                    bridge_meta_path.parent.mkdir(parents=True, exist_ok=True)
+                    bridge_meta_path.write_text(
+                        json.dumps({"url": f"http://{server.authority}/", "token": embed_token}) + "\n",
+                        encoding="utf-8",
+                    )
                 print(
                     f"[Flint IDE Bridge] url=http://{server.authority}/ token={embed_token}",
                     flush=True,
@@ -351,6 +538,10 @@ def main():
                 while not stopped.is_set() and host.poll() is None:
                     server.handle_request()
             finally:
+                stopped.set()
+                if embed_token:
+                    with contextlib.suppress(OSError):
+                        bridge_meta_path.unlink(missing_ok=True)
                 with contextlib.suppress(OSError):
                     local.shutdown(socket.SHUT_RDWR)
                 try:
@@ -358,6 +549,8 @@ def main():
                 except subprocess.TimeoutExpired:
                     host.terminate()
                     host.wait()
+                if temp_build_dir is not None:
+                    temp_build_dir.cleanup()
             return host.returncode if not stopped.is_set() else 0
 
 

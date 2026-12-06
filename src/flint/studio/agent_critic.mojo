@@ -323,6 +323,80 @@ def compute_image_exposure_ratios(pixels: List[UInt32]) -> Tuple[Float32, Float3
     return (Float32(clipped) * inv, Float32(crushed) * inv)
 
 
+def resample_argb_bilinear(
+    pixels: List[UInt32],
+    src_w: Int,
+    src_h: Int,
+    dst_w: Int,
+    dst_h: Int,
+) -> List[UInt32]:
+    """Bilinearly resamples an ARGB8888 image `(src_w, src_h)` to `(dst_w, dst_h)`."""
+    if dst_w <= 0 or dst_h <= 0:
+        return List[UInt32]()
+    if src_w == dst_w and src_h == dst_h and len(pixels) == src_w * src_h:
+        return pixels.copy()
+    if src_w <= 0 or src_h <= 0 or len(pixels) < src_w * src_h:
+        return List[UInt32]()
+    var out = List[UInt32](capacity=dst_w * dst_h)
+    var sx_scale = Float32(src_w) / Float32(dst_w)
+    var sy_scale = Float32(src_h) / Float32(dst_h)
+    for dy in range(dst_h):
+        var fy = (Float32(dy) + Float32(0.5)) * sy_scale - Float32(0.5)
+        var y0 = max(0, min(src_h - 1, Int(fy)))
+        var y1 = min(src_h - 1, y0 + 1)
+        var wy = max(Float32(0.0), min(Float32(1.0), fy - Float32(y0)))
+        var wy0 = Float32(1.0) - wy
+        for dx in range(dst_w):
+            var fx = (Float32(dx) + Float32(0.5)) * sx_scale - Float32(0.5)
+            var x0 = max(0, min(src_w - 1, Int(fx)))
+            var x1 = min(src_w - 1, x0 + 1)
+            var wx = max(Float32(0.0), min(Float32(1.0), fx - Float32(x0)))
+            var wx0 = Float32(1.0) - wx
+            var p00 = pixels[y0 * src_w + x0]
+            var p10 = pixels[y0 * src_w + x1]
+            var p01 = pixels[y1 * src_w + x0]
+            var p11 = pixels[y1 * src_w + x1]
+            var w00 = wx0 * wy0
+            var w10 = wx * wy0
+            var w01 = wx0 * wy
+            var w11 = wx * wy
+            var a = Int(
+                Float32((p00 >> 24) & UInt32(0xFF)) * w00
+                + Float32((p10 >> 24) & UInt32(0xFF)) * w10
+                + Float32((p01 >> 24) & UInt32(0xFF)) * w01
+                + Float32((p11 >> 24) & UInt32(0xFF)) * w11
+                + Float32(0.5)
+            )
+            var r = Int(
+                Float32((p00 >> 16) & UInt32(0xFF)) * w00
+                + Float32((p10 >> 16) & UInt32(0xFF)) * w10
+                + Float32((p01 >> 16) & UInt32(0xFF)) * w01
+                + Float32((p11 >> 16) & UInt32(0xFF)) * w11
+                + Float32(0.5)
+            )
+            var g = Int(
+                Float32((p00 >> 8) & UInt32(0xFF)) * w00
+                + Float32((p10 >> 8) & UInt32(0xFF)) * w10
+                + Float32((p01 >> 8) & UInt32(0xFF)) * w01
+                + Float32((p11 >> 8) & UInt32(0xFF)) * w11
+                + Float32(0.5)
+            )
+            var b = Int(
+                Float32(p00 & UInt32(0xFF)) * w00
+                + Float32(p10 & UInt32(0xFF)) * w10
+                + Float32(p01 & UInt32(0xFF)) * w01
+                + Float32(p11 & UInt32(0xFF)) * w11
+                + Float32(0.5)
+            )
+            out.append(
+                (UInt32(max(0, min(255, a))) << 24)
+                | (UInt32(max(0, min(255, r))) << 16)
+                | (UInt32(max(0, min(255, g))) << 8)
+                | UInt32(max(0, min(255, b)))
+            )
+    return out^
+
+
 struct AgentCritic(Copyable, Movable, Resource):
     """Stateful monotonic quality ratchet and deterministic self-healing critic."""
     comptime RESOURCE_ID: UInt64 = UInt64(0x464C545F43524954)
@@ -332,6 +406,8 @@ struct AgentCritic(Copyable, Movable, Resource):
     var baseline_flip_mean: Float64
     var baseline_health_score: Float64
     var baseline_state_hash: UInt64
+    var baseline_tx_id: UInt64
+    var baseline_step_id: Int
     var baseline_pixels: List[UInt32]
     var baseline_w: Int
     var baseline_h: Int
@@ -347,6 +423,8 @@ struct AgentCritic(Copyable, Movable, Resource):
         self.baseline_flip_mean = Float64(0.0)
         self.baseline_health_score = Float64(0.0)
         self.baseline_state_hash = UInt64(0)
+        self.baseline_tx_id = UInt64(0)
+        self.baseline_step_id = -1
         self.baseline_pixels = List[UInt32]()
         self.baseline_w = 0
         self.baseline_h = 0
@@ -362,6 +440,8 @@ struct AgentCritic(Copyable, Movable, Resource):
         self.baseline_flip_mean = copy.baseline_flip_mean
         self.baseline_health_score = copy.baseline_health_score
         self.baseline_state_hash = copy.baseline_state_hash
+        self.baseline_tx_id = copy.baseline_tx_id
+        self.baseline_step_id = copy.baseline_step_id
         self.baseline_pixels = copy.baseline_pixels.copy()
         self.baseline_w = copy.baseline_w
         self.baseline_h = copy.baseline_h
@@ -371,11 +451,23 @@ struct AgentCritic(Copyable, Movable, Resource):
         self.last_verdict = copy.last_verdict.copy()
         self.last_flip_heatmap = copy.last_flip_heatmap.copy()
 
-    def set_baseline_pixels(mut self, pixels: List[UInt32], w: Int, h: Int, state_hash: UInt64 = 0):
+    def set_baseline_pixels(
+        mut self,
+        pixels: List[UInt32],
+        w: Int,
+        h: Int,
+        state_hash: UInt64 = 0,
+        tx_id: UInt64 = 0,
+        step_id: Int = -1,
+    ):
         self.baseline_pixels = pixels.copy()
         self.baseline_w = w
         self.baseline_h = h
         self.baseline_state_hash = state_hash
+        if tx_id != UInt64(0):
+            self.baseline_tx_id = tx_id
+        if step_id >= 0:
+            self.baseline_step_id = step_id
         self.has_baseline = True
 
     def evaluate(
@@ -388,7 +480,7 @@ struct AgentCritic(Copyable, Movable, Resource):
         ref_w: Int = 0,
         ref_h: Int = 0,
     ) -> CriticVerdict:
-        """Evaluates metrics + optional FLIP diff, advancing or rejecting the ratchet."""
+        """Evaluates metrics + optional FLIP diff (auto-resampling mismatched reference/baseline dims)."""
         self.total_evaluations += 1
         var v = CriticVerdict()
         v.offending_editor_ids = metrics.offending_editor_ids.copy()
@@ -397,18 +489,30 @@ struct AgentCritic(Copyable, Movable, Resource):
         var flip_val = metrics.flip_mean
         var has_flip = metrics.has_flip
         self.last_flip_heatmap.clear()
-        if len(current_pixels) > 0 and w > 0 and h > 0:
-            if len(reference_pixels) == w * h and ref_w == w and ref_h == h:
-                var err_map = flip_error_map(reference_pixels, current_pixels, w, h)
-                flip_val = flip_mean(err_map)
-                self.last_flip_heatmap = flip_heat_image(err_map)
-                has_flip = True
-            elif self.has_baseline and len(self.baseline_pixels) == w * h and self.baseline_w == w and self.baseline_h == h:
-                var err_map = flip_error_map(self.baseline_pixels, current_pixels, w, h)
-                if not has_flip:
+        if len(current_pixels) >= w * h and w > 0 and h > 0:
+            if len(reference_pixels) >= ref_w * ref_h and ref_w > 0 and ref_h > 0:
+                var ref_matched = (
+                    reference_pixels.copy()
+                    if (ref_w == w and ref_h == h and len(reference_pixels) == w * h)
+                    else resample_argb_bilinear(reference_pixels, ref_w, ref_h, w, h)
+                )
+                if len(ref_matched) == w * h:
+                    var err_map = flip_error_map(ref_matched, current_pixels, w, h)
                     flip_val = flip_mean(err_map)
+                    self.last_flip_heatmap = flip_heat_image(err_map)
                     has_flip = True
-                self.last_flip_heatmap = flip_heat_image(err_map)
+            elif self.has_baseline and len(self.baseline_pixels) >= self.baseline_w * self.baseline_h and self.baseline_w > 0 and self.baseline_h > 0:
+                var base_matched = (
+                    self.baseline_pixels.copy()
+                    if (self.baseline_w == w and self.baseline_h == h and len(self.baseline_pixels) == w * h)
+                    else resample_argb_bilinear(self.baseline_pixels, self.baseline_w, self.baseline_h, w, h)
+                )
+                if len(base_matched) == w * h:
+                    var err_map = flip_error_map(base_matched, current_pixels, w, h)
+                    if not has_flip:
+                        flip_val = flip_mean(err_map)
+                        has_flip = True
+                    self.last_flip_heatmap = flip_heat_image(err_map)
 
         v.flip_mean = flip_val if has_flip else Float64(0.0)
         if self.has_baseline and has_flip:

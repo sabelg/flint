@@ -48,6 +48,7 @@ from flint.devtools.mcp_v2 import (
     run_mcp_connect_stdio,
     run_mcp_cook_worker,
 )
+from flint.render.aaa_render_graph import AaaGpuPassTiming, RgAliasingMetrics
 from flint.render.aaa_renderer import FlintAaaVulkanRenderer
 from flint.input.plugin import InputStateResource
 from flint.platform.input import InputState
@@ -575,6 +576,7 @@ def _run_studio() raises -> Int:
         studio.set_ui_scale(ui_scale_opt)
     if has_project_flag or has_project_env:
         studio.asset_browser_dir = project_root
+    studio.ensure_memory_loaded(project_root)
     populate_default_studio_scene(studio)
     if not is_headless:
         studio.maybe_show_welcome()
@@ -988,7 +990,12 @@ def _run_studio() raises -> Int:
             press_pending = False
             studio.marquee_active = False
 
-        if frame_input.mouse_pressed(0) and in_vp and not ui_blocks_vp and not alt_down:
+        var brush_blocks_pick = studio.is_brush_active()
+        if brush_blocks_pick:
+            press_pending = False
+            studio.marquee_active = False
+
+        if frame_input.mouse_pressed(0) and in_vp and not ui_blocks_vp and not alt_down and not brush_blocks_pick:
             if not studio.gizmo_try_begin(mx, my):
                 press_pending = True
                 press_x = mx
@@ -1072,6 +1079,8 @@ def _run_studio() raises -> Int:
                     studio.ui_ctx.set_clipboard(os_text)
         var r_mcp = studio.app.resources.get_ptr_mut[ScalableRenderer]()
         var gms = 0.0
+        var live_gpu_timings = List[AaaGpuPassTiming]()
+        var live_rg_alias = RgAliasingMetrics(0, 0, 0, Float32(0.0), 0, 0)
         if r_mcp and r_mcp.value()[unsafe_offset=0].uses_vulkan():
             _sync_mcp_gate_from_bus(mcp, studio)
             _run_mcp_replays(mcp, studio, assets, mcp_pool, r_mcp.value()[unsafe_offset=0].gpu_slot[0])
@@ -1080,6 +1089,8 @@ def _run_studio() raises -> Int:
             # Read-only: MCP `code.build_hot_reload` diagnostics show up in the drawer's Problems.
             studio.code_drawer.mirror_problem_store(mcp.diagnostics_store)
             gms = r_mcp.value()[unsafe_offset=0].gpu_slot[0].render_graph.total_gpu_ms
+            live_gpu_timings = r_mcp.value()[unsafe_offset=0].gpu_slot[0].get_gpu_pass_timings()
+            live_rg_alias = r_mcp.value()[unsafe_offset=0].gpu_slot[0].get_render_graph_aliasing_metrics()
 
         if studio.pie.mode == PIE_PLAYING:
             _ = studio.step_pie_frame(dt)
@@ -1092,6 +1103,8 @@ def _run_studio() raises -> Int:
             mcp_clients=mcp_sock.client_count(),
             input=frame_input,
             dt=dt,
+            gpu_pass_timings=live_gpu_timings,
+            rg_aliasing=live_rg_alias,
         )
         _fill_instance_entity_maps(studio, inst_to_ent, inst_to_bits)
         if studio.ui_ctx.has_clipboard_out():

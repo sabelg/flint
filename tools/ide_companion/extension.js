@@ -4,7 +4,72 @@ const childProcess = require("child_process");
 const crypto = require("crypto");
 const fs = require("fs");
 const http = require("http");
+const os = require("os");
 const path = require("path");
+
+/**
+ * Locate the Mojo compiler binary (env -> workspace `.pixi` -> `mojo` on PATH).
+ */
+function resolveMojoExecutable(workspaceRoot) {
+  if (process.env.FLINT_MOJO_BIN && fs.existsSync(process.env.FLINT_MOJO_BIN)) {
+    return process.env.FLINT_MOJO_BIN;
+  }
+  const pixiMojo = path.join(workspaceRoot, ".pixi", "envs", "default", "bin", "mojo");
+  if (fs.existsSync(pixiMojo)) {
+    return pixiMojo;
+  }
+  return "mojo";
+}
+
+/**
+ * Build the argument vector for compiling a `.mojo` sketch into a `.so` shared library
+ * suitable for `flint-sketch-host` (`--emit shared-lib`).
+ */
+function buildMojoCompileCommand(workspaceRoot, mojoPath, outSoPath, opts = {}) {
+  const compiler = opts.mojoBin || resolveMojoExecutable(workspaceRoot);
+  const opt = opts.optLevel || "-O1";
+  const srcDir = path.join(workspaceRoot, "src");
+  const guestDir = path.dirname(path.resolve(mojoPath));
+  const args = [
+    "build",
+    path.resolve(mojoPath),
+    "--emit",
+    "shared-lib",
+    "-o",
+    path.resolve(outSoPath),
+    "-I",
+    srcDir,
+    "-I",
+    guestDir,
+    opt,
+  ];
+  return { compiler, args };
+}
+
+/**
+ * Synchronously compile `.mojo` -> `.so` (atomic rename) before invoking `flint-sketch-host`.
+ */
+function compileMojoToSo(workspaceRoot, mojoPath, outSoPath, opts = {}) {
+  const resolvedMojo = path.resolve(mojoPath);
+  const resolvedSo = path.resolve(outSoPath);
+  fs.mkdirSync(path.dirname(resolvedSo), { recursive: true });
+  const stagingSo = resolvedSo.replace(/\.so$/, "") + ".next.so";
+  const { compiler, args } = buildMojoCompileCommand(workspaceRoot, resolvedMojo, stagingSo, opts);
+  const run = childProcess.spawnSync(compiler, args, {
+    cwd: workspaceRoot,
+    encoding: "utf8",
+  });
+  if (run.error) {
+    throw run.error;
+  }
+  if (run.status !== 0) {
+    const detail = (run.stderr || run.stdout || "").trim();
+    throw new Error(`mojo build failed (${run.status}): ${detail}`);
+  }
+  fs.chmodSync(stagingSo, 0o755);
+  fs.renameSync(stagingSo, resolvedSo);
+  return resolvedSo;
+}
 
 /**
  * Resolve optional VS Code API cleanly so pure helper functions remain testable under plain Node.
@@ -164,6 +229,55 @@ function bridgeGetJson(authority, route, token) {
   });
 }
 
+/**
+ * Authenticated POST JSON request against the loopback `tools/sketch_live.py` dev-bridge.
+ */
+function bridgePostJson(authority, route, token, payload) {
+  return new Promise((resolve, reject) => {
+    const [host, portStr] = authority.split(":");
+    const bodyStr = JSON.stringify(payload || {});
+    const req = http.request(
+      {
+        hostname: host || "127.0.0.1",
+        port: Number(portStr),
+        path: route,
+        method: "POST",
+        headers: {
+          Host: authority,
+          "X-Flint-Token": token,
+          "Content-Type": "application/json",
+          "Content-Length": Buffer.byteLength(bodyStr, "utf8"),
+        },
+        timeout: 2000,
+      },
+      (res) => {
+        let body = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk) => {
+          body += chunk;
+        });
+        res.on("end", () => {
+          if (res.statusCode !== 200) {
+            reject(new Error(`Bridge HTTP ${res.statusCode}`));
+            return;
+          }
+          try {
+            resolve(JSON.parse(body));
+          } catch (err) {
+            reject(err);
+          }
+        });
+      }
+    );
+    req.on("error", reject);
+    req.on("timeout", () => {
+      req.destroy(new Error("Bridge request timeout"));
+    });
+    req.write(bodyStr);
+    req.end();
+  });
+}
+
 function activate(context) {
   const vscode = loadVscode();
   if (!vscode) {
@@ -259,6 +373,30 @@ function activate(context) {
         await revealLocation(arg.path, arg.line || 1, arg.col || 1);
       }
     }),
+    vscode.commands.registerCommand("flint.setTweak", async (arg) => {
+      if (!activeAuthority || !activeToken) {
+        vscode.window.showWarningMessage("Flint Live Vulkan bridge is not running.");
+        return;
+      }
+      const name =
+        (arg && arg.name) ||
+        (await vscode.window.showInputBox({ prompt: "Tweak name (e.g. exposure)" }));
+      if (!name) {
+        return;
+      }
+      const rawVal =
+        arg && arg.value !== undefined
+          ? arg.value
+          : await vscode.window.showInputBox({ prompt: `Value for ${name}` });
+      if (rawVal === undefined) {
+        return;
+      }
+      const parsedVal = Number.isNaN(Number(rawVal)) ? rawVal : Number(rawVal);
+      await bridgePostJson(activeAuthority, "/api/tweaks", activeToken, {
+        name,
+        value: parsedVal,
+      });
+    }),
     vscode.commands.registerCommand("flint.openLiveViewport", () => {
       stopBridge();
       const activeEditor = vscode.window.activeTextEditor;
@@ -272,13 +410,28 @@ function activate(context) {
       const token = crypto.randomBytes(24).toString("base64url");
       const script = path.join(workspaceRoot, "tools", "sketch_live.py");
 
+      let launchGuest = guestFile;
+      const extraArgs = [];
+      if (guestFile.endsWith(".mojo")) {
+        // Compile `.mojo` -> `.so` BEFORE invoking `flint-sketch-host` (which dlopens `.so` only).
+        const outDir = path.join(os.tmpdir(), "flint-ide-companion");
+        const targetSo = path.join(outDir, `${path.basename(guestFile, ".mojo")}.so`);
+        try {
+          launchGuest = compileMojoToSo(workspaceRoot, guestFile, targetSo);
+          extraArgs.push("--source-watch", guestFile);
+        } catch (err) {
+          // Fall back to `sketch_live.py --compile-mojo` (which stages wrapper modules via sketch_sources.py).
+          extraArgs.push("--compile-mojo");
+        }
+      }
+
       activeToken = token;
       bridgeProc = childProcess.spawn(
         py,
         [
           script,
           hostBin,
-          guestFile,
+          launchGuest,
           "--port",
           String(port),
           "--ide-bridge",
@@ -286,6 +439,7 @@ function activate(context) {
           token,
           "--workspace-root",
           workspaceRoot,
+          ...extraArgs,
         ],
         { cwd: workspaceRoot }
       );
@@ -320,8 +474,12 @@ function deactivate() {}
 module.exports = {
   activate,
   deactivate,
+  resolveMojoExecutable,
+  buildMojoCompileCommand,
+  compileMojoToSo,
   buildWorkspaceConfigs,
   ensureWorkspaceConfigs,
   buildLiveViewportHtml,
   bridgeGetJson,
+  bridgePostJson,
 };

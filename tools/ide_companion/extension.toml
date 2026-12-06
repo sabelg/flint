@@ -19,4 +19,4 @@ args = ["tools/flint.sh", "studio", "--mcp-stdio"]
 [tasks.flint_live_viewport]
 label = "Flint: Live Vulkan Bridge"
 command = "python3"
-args = ["tools/sketch_live.py", "build/flint-sketch-host", "$ZED_FILE", "--ide-bridge", "--workspace-root", "$ZED_WORKTREE_ROOT"]
+args = ["tools/sketch_live.py", "build/flint-sketch-host", "$ZED_FILE", "--compile-mojo", "--ide-bridge", "--workspace-root", "$ZED_WORKTREE_ROOT"]

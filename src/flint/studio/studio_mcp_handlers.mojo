@@ -178,6 +178,28 @@ from flint.input.input_map import (
 )
 from flint.input.plugin import InputStateResource
 from flint.ml.diff_material import MaterialFitConfig, fit_material_from_rgb
+from flint.ml.neural_motion_bridge import (
+    MotionBricksBridgeResource,
+    MotionBricksWorker,
+    make_default_soma_skeleton,
+)
+from flint.audio.ambisonics import FoaBus
+from flint.audio.biome_soundscape import BiomeSoundscapeGenerator, BiomeWeatherState
+from flint.audio.convolution import StereoPartitionedConvolver, synthesize_procedural_room_ir
+from flint.audio.foley import ModalFoleyBank
+from flint.gameplay.combat import CombatStateComponent, HitboxComponent, HurtboxComponent
+from flint.gameplay.dialogue_quest import QuestLogComponent
+from flint.gameplay.inventory_save import InventoryComponent
+from flint.physics.destruction import fracture_box_voronoi
+from flint.procedural.grammar_wfc import WfcGrid3D, WfcTileSet, build_wfc_settlement_mesh
+from flint.procedural.terrain_graph import HydraulicErosionConfig, TerrainField, ThermalErosionConfig
+from flint.procedural.world_recipe import (
+    RECIPE_OP_BIOME_SCATTER,
+    RECIPE_OP_SPLINE_CARVE,
+    RECIPE_OP_TERRAIN,
+    RECIPE_OP_WFC_SETTLEMENT,
+    WorldRecipeGraph,
+)
 from flint.nav.plugin import NavPluginStateResource
 from flint.physics.plugin import CharacterControllerComponent, ColliderComponent, PhysicsSyncStateResource
 from flint.physics.world import TRIGGER_ENTER, TRIGGER_EXIT, TRIGGER_STAY, PhysicsWorld
@@ -272,6 +294,7 @@ from flint.render.render_world import ScalableRenderer
 from flint.render.shader_dsl import SHADER_PARAM_KIND_FLOAT, ShaderDsl, select_f
 from flint.render.simd_canvas import Camera3D, SimdCanvas, pack_argb
 from flint.render.sketch_effects import (
+    FlookLookdevProfile,
     STYLIZED_FX_CREASE_INK,
     STYLIZED_FX_CROSS_HATCH,
     STYLIZED_FX_HALFTONE,
@@ -304,6 +327,7 @@ from flint.studio.agent_critic import (
     CriticMetrics,
     CriticVerdict,
     compute_image_exposure_ratios,
+    resample_argb_bilinear,
 )
 from flint.studio.agent_director import (
     ARTIFACT_SCENE_DIGEST,
@@ -339,6 +363,7 @@ from flint.studio.studio_app import (
     SHADING_STYLIZED_VFX,
     TX_BATCH_EDIT,
     TX_PATCH_ENTITY,
+    compute_studio_semantic_health,
     TX_SPAWN_ENTITY,
     EditorTransaction,
     FlintStudioState,
@@ -2099,6 +2124,12 @@ struct McpServerV2(Movable, McpTransportHandler):
             or tool_name == "brush.configure_and_stroke"
             or tool_name == "brush.get_ai_region"
             or tool_name == "ide.open"
+            or tool_name == "world.build_recipe"
+            or tool_name == "world.erode_terrain"
+            or tool_name == "world.generate_wfc"
+            or tool_name == "gameplay.configure_entity"
+            or tool_name == "physics.make_destructible"
+            or tool_name == "audio.configure_spatial"
         ):
             return self._dispatch_studio2_tool(
                 tool_name, doc, args_node, studio, has_renderer, ren_ptr
@@ -7252,6 +7283,7 @@ struct McpServerV2(Movable, McpTransportHandler):
 
         var end_hash = studio.state_hash()
         var passed = len(violations) == 0
+        studio.last_playtest_violations = len(violations)
 
         # Capture failure PNG before pie_stop() so the failure state is visible (restoring live renderer dims!)
         if not passed and cap_on_fail:
@@ -7478,11 +7510,31 @@ struct McpServerV2(Movable, McpTransportHandler):
         mut studio: FlintStudioState,
     ) -> Tuple[Bool, String]:
         var preset = String(doc.text(doc.object_get(args_node, "preset") if args_node >= 0 else -1, "").strip()).lower()
+        var flook_preset = String(doc.text(doc.object_get(args_node, "flook_preset") if args_node >= 0 else -1, "").strip()).lower()
+        var load_flook_raw = doc.text(doc.object_get(args_node, "load_flook_path") if args_node >= 0 else -1, "")
+        var save_flook_raw = doc.text(doc.object_get(args_node, "save_flook_path") if args_node >= 0 else -1, "")
         var lut_preset = String(doc.text(doc.object_get(args_node, "lut_preset") if args_node >= 0 else -1, "").strip()).lower()
         var lut_path_raw = doc.text(doc.object_get(args_node, "lut_cube_path") if args_node >= 0 else -1, "")
 
+        var profile = studio.flook_profile.copy()
         var cfg = studio.stylized_lookdev.copy()
-        if preset == "none" or preset == "off" or preset == "clear":
+        var flook_loaded = False
+        if load_flook_raw.byte_length() > 0:
+            var fl_abs: String
+            try:
+                fl_abs = _sanitize_workspace_path(self.workspace_root, load_flook_raw)
+                profile = FlookLookdevProfile.load_flook(fl_abs)
+                cfg = profile.config.copy()
+                flook_loaded = True
+            except e:
+                return (True, '{"ok":false,"error":' + json_quote("failed to load .flook profile: " + String(e)) + "}")
+        elif flook_preset == "spiderverse" or flook_preset == "spiderverse_halftone":
+            profile = FlookLookdevProfile.preset_spiderverse_halftone()
+            cfg = profile.config.copy()
+        elif flook_preset == "arcane" or flook_preset == "arcane_painterly":
+            profile = FlookLookdevProfile.preset_arcane_painterly()
+            cfg = profile.config.copy()
+        elif preset == "none" or preset == "off" or preset == "clear":
             cfg = StylizedLookdevConfig()
         elif preset == "ghibli" or preset == "painterly":
             cfg = StylizedLookdevConfig()
@@ -7611,6 +7663,21 @@ struct McpServerV2(Movable, McpTransportHandler):
             rpost.set_stylized_lookdev(cfg)
 
         studio.stylized_lookdev = cfg.copy()
+        profile.config = cfg.copy()
+        if preset.byte_length() > 0 and flook_preset.byte_length() == 0 and not flook_loaded:
+            profile.name = preset
+        studio.flook_profile = profile.copy()
+        var flook_saved_path = String("")
+        if save_flook_raw.byte_length() > 0:
+            try:
+                var fl_out = sanitize_output_path(self.workspace_root, save_flook_raw)
+                var fl_dir = parent_directory(fl_out)
+                if fl_dir.byte_length() > 0:
+                    _ = make_dirs(fl_dir)
+                profile.save_flook(fl_out)
+                flook_saved_path = fl_out
+            except e:
+                return (True, '{"ok":false,"error":' + json_quote("failed to save .flook profile: " + String(e)) + "}")
         studio.invalidate_capture_cache()
 
         return (
@@ -7618,6 +7685,11 @@ struct McpServerV2(Movable, McpTransportHandler):
             '{"ok":true,"flags":' + String(Int(cfg.flags))
             + ',"active":' + ("true" if cfg.is_active() else "false")
             + ',"lut_preset":' + json_quote(cfg.lut_preset)
+            + ',"flook_name":' + json_quote(profile.name)
+            + ',"flook_loaded":' + ("true" if flook_loaded else "false")
+            + ',"flook_saved_path":' + json_quote(flook_saved_path)
+            + ',"flook":' + profile.to_flook_json()
+            + ',"web_uniforms":' + profile.to_web_uniform_json()
             + ',"lut_title":' + json_quote(lut.title)
             + ',"lut_size":' + String(lut.size)
             + ',"lut_valid":' + ("true" if lut.valid else "false")
@@ -8113,15 +8185,15 @@ struct McpServerV2(Movable, McpTransportHandler):
         var raw_img = doc.text(doc.object_get(args_node, "image_path") if args_node >= 0 else -1, "")
         var mname = doc.text(doc.object_get(args_node, "name") if args_node >= 0 else -1, "fitted_pbr")
         var steps = max(4, min(80, doc.integer(doc.object_get(args_node, "steps") if args_node >= 0 else -1, 16)))
-        var starts = max(1, min(8, doc.integer(doc.object_get(args_node, "num_starts") if args_node >= 0 else -1, 3)))
-        var use_gpu = doc.boolean(doc.object_get(args_node, "use_gpu") if args_node >= 0 else -1, False)
+        var starts = max(1, min(16, doc.integer(doc.object_get(args_node, "num_starts") if args_node >= 0 else -1, 8)))
+        var use_gpu = doc.boolean(doc.object_get(args_node, "use_gpu") if args_node >= 0 else -1, True)
         var reg_tweaks = doc.boolean(doc.object_get(args_node, "register_tweaks") if args_node >= 0 else -1, True)
         var col_r = _parse_vec3_arg(doc, doc.object_get(args_node, "target_color") if args_node >= 0 else -1, Vec3(0.62, 0.44, 0.32))
         if not col_r[0]:
             return (True, '{"ok":false,"error":"invalid target_color"}')
 
-        var fit_w = 16
-        var fit_h = 16
+        var fit_w = 64 if use_gpu else 16
+        var fit_h = 64 if use_gpu else 16
         var target_rgb = List[Float32](capacity=fit_w * fit_h * 3)
         var source_kind = String("swatch")
         if raw_img.byte_length() > 0:
@@ -8158,9 +8230,33 @@ struct McpServerV2(Movable, McpTransportHandler):
         var fit = fit_material_from_rgb(target_rgb, fit_w, fit_h, cfg, mname)
         var rjson = fit.recipe.to_json()
         var ma = fit.recipe.to_material_asset()
+        var baked = fit.recipe.bake_to_canvas(64, 64)
+        var baked_mat_id = -1
+        var albedo_slot = -1
+        var normal_slot = -1
+        var orm_slot = -1
+        var rend_fit = studio.app.resources.get_ptr_mut[ScalableRenderer]()
+        if rend_fit:
+            ref rf = rend_fit.value()[unsafe_offset=0]
+            albedo_slot = rf.upload_procedural_texture(baked.albedo.pixels, baked.albedo.width, baked.albedo.height, 0, srgb=True, generate_mips=True)
+            if albedo_slot >= 0:
+                ma.set_albedo_slot(albedo_slot)
+            normal_slot = rf.upload_procedural_texture(baked.normal.pixels, baked.normal.width, baked.normal.height, 1, srgb=False, generate_mips=True)
+            if normal_slot >= 0:
+                ma.set_normal_slot(normal_slot)
+            orm_slot = rf.upload_procedural_texture(baked.orm.pixels, baked.orm.width, baked.orm.height, 2, srgb=False, generate_mips=True)
+            if orm_slot >= 0:
+                ma.set_orm_slot(orm_slot)
+            baked_mat_id = rf.register_material(ma)
+
         var tweak_ids = List[Int]()
         if reg_tweaks:
             tweak_ids = fit.recipe.register_tweaks(studio.pie_tweaks, prefix=mname)
+
+        self._ensure_memory_store(studio)
+        var mem_mat = studio.app.resources.get_ptr_mut[AgentMemoryStore]()
+        if mem_mat:
+            mem_mat.value()[unsafe_offset=0].save_material_recipe(mname, rjson, raw_img, "diff_material,fitted")
 
         var eid = _resolve_entity_ref(studio, doc, args_node, "entity_id", "editor_id")
         var assigned = False
@@ -8170,6 +8266,8 @@ struct McpServerV2(Movable, McpTransportHandler):
             cur.roughness = ma.roughness
             cur.metallic = ma.metallic
             cur.clearcoat = ma.clearcoat
+            if baked_mat_id >= 0:
+                cur.material_id = baked_mat_id
             var prev_sup = studio._suppress_undo_record
             studio._suppress_undo_record = not record_undo
             assigned = studio.commit_node_edit(eid, cur^, "Fit Material " + mname)
@@ -8180,9 +8278,16 @@ struct McpServerV2(Movable, McpTransportHandler):
             False,
             '{"ok":true,"name":' + json_quote(mname)
             + ',"source":' + json_quote(source_kind)
+            + ',"fit_resolution":' + String(fit_w)
+            + ',"requested_gpu":' + ("true" if use_gpu else "false")
             + ',"initial_loss":' + _fmt_json_f64(Float64(fit.initial_loss))
             + ',"final_loss":' + _fmt_json_f64(Float64(fit.final_loss))
             + ',"used_gpu":' + ("true" if fit.used_gpu else "false")
+            + ',"material_id":' + String(baked_mat_id)
+            + ',"albedo_slot":' + String(albedo_slot)
+            + ',"normal_slot":' + String(normal_slot)
+            + ',"orm_slot":' + String(orm_slot)
+            + ',"textures_baked":true'
             + ',"recipe_bytes":' + String(rjson.byte_length())
             + ',"recipe":' + rjson
             + ',"tweaks_registered":' + String(len(tweak_ids))
@@ -8231,24 +8336,21 @@ struct McpServerV2(Movable, McpTransportHandler):
         tgt_poses.append(goal_pose^)
         var req_id = comp.enqueue_target(tgt_poses^, desired_heading_x=head_x, desired_heading_z=head_z, priority=2)
 
-        # Build smooth synthesized preview clip across `num_frames` with alternating foot-contact curves
-        var clip = NeuralMotionClip(sample_rate=Float32(num_frames) / duration_sec)
-        clip.generation_id = req_id
-        clip.from_neural_model = True
-        for f in range(num_frames):
-            var u = Float32(f) / Float32(max(1, num_frames - 1))
-            var frame_pose = List[MbXform](capacity=n_joints)
-            for j in range(n_joints):
-                var px = (Float32(0.12) + u * Float32(0.88)) * head_x if j == 0 else Float32(0.0)
-                var py = Float32(0.92) + Float32(0.04) * sin(u * Float32(6.2831853)) if j == 0 else Float32(0.15) * Float32(j)
-                var pz = (Float32(0.12) + u * Float32(0.88)) * head_z if j == 0 else Float32(0.0)
-                frame_pose.append(MbXform(MbVec3(px, py, pz), MbQuat.identity()))
-            clip.poses.append(frame_pose^)
-            var l_stance = Float32(1.0) if u < Float32(0.5) else Float32(0.1)
-            var r_stance = Float32(0.1) if u < Float32(0.5) else Float32(1.0)
-            clip.contacts.append(SIMD[DType.float32, 4](l_stance, l_stance, r_stance, r_stance))
-        comp.commit_back_buffer(clip^)
+        # Pump REAL `MotionBricksWorker` (ONNX if loaded, else procedural foot-locked inbetweening — NEVER a sine-bob fake!)
+        if not studio.app.resources.has[MotionBricksBridgeResource]():
+            studio.app.insert_resource(
+                MotionBricksBridgeResource(MotionBricksWorker.procedural(make_default_soma_skeleton()))
+            )
+        var mb_opt = studio.app.resources.get_ptr_mut[MotionBricksBridgeResource]()
+        var pumped = False
+        if mb_opt:
+            pumped = mb_opt.value()[unsafe_offset=0].worker.pump_sync(comp)
+        if not pumped:
+            var fallback_w = MotionBricksWorker.procedural(make_default_soma_skeleton())
+            pumped = fallback_w.pump_sync(comp)
         var swapped = comp.swap_buffers_if_ready(force=True)
+        var actual_frames = comp.front_clip.num_frames()
+        var from_model = comp.front_clip.from_neural_model
         var samp = comp.sample_current(Float32(1.0) / NEURAL_SAMPLE_RATE)
         var stance = comp.foot_stance_mask(samp.contacts)
         var rem_sec = comp.remaining_seconds()
@@ -8272,9 +8374,12 @@ struct McpServerV2(Movable, McpTransportHandler):
         return (
             False,
             '{"ok":true,"request_id":' + String(req_id)
-            + ',"clip_frames":' + String(num_frames)
+            + ',"clip_frames":' + String(actual_frames)
+            + ',"requested_frames":' + String(num_frames)
             + ',"duration_sec":' + _fmt_json_f64(Float64(duration_sec))
+            + ',"pumped":' + ("true" if pumped else "false")
             + ',"swapped":' + ("true" if swapped else "false")
+            + ',"from_neural_model":' + ("true" if from_model else "false")
             + ',"used_neural":' + ("true" if samp.used_neural else "false")
             + ',"remaining_sec":' + _fmt_json_f64(Float64(rem_sec))
             + ',"foot_stance_mask":' + st_json
@@ -8401,6 +8506,18 @@ struct McpServerV2(Movable, McpTransportHandler):
             return self._tool_brush_get_ai_region(studio)
         if tool_name == "ide.open":
             return self._tool_ide_open(doc, args_node, studio)
+        if tool_name == "world.build_recipe":
+            return self._tool_world_build_recipe(doc, args_node, studio)
+        if tool_name == "world.erode_terrain":
+            return self._tool_world_erode_terrain(doc, args_node, studio)
+        if tool_name == "world.generate_wfc":
+            return self._tool_world_generate_wfc(doc, args_node, studio)
+        if tool_name == "gameplay.configure_entity":
+            return self._tool_gameplay_configure_entity(doc, args_node, studio)
+        if tool_name == "physics.make_destructible":
+            return self._tool_physics_make_destructible(doc, args_node, studio)
+        if tool_name == "audio.configure_spatial":
+            return self._tool_audio_configure_spatial(doc, args_node, studio)
         return (True, '{"ok":false,"error":' + json_quote("unknown studio2 tool: " + tool_name) + "}")
 
     @no_inline
@@ -8508,11 +8625,44 @@ struct McpServerV2(Movable, McpTransportHandler):
             graph.workspace_trusted = doc.boolean(trust_opt, graph.workspace_trusted)
 
         if action == "begin":
-            var tx_id = UInt64(len(studio.undo_stack) + 1)
-            var r = graph.begin_stage(stage_id, tx_id, len(studio.undo_stack))
+            var cp = studio._capture_director_checkpoint("Director stage " + String(stage_id))
+            var tx_id = cp[0]
+            var step_id = cp[1]
+            var dispatch_acp = doc.boolean(doc.object_get(args_node, "dispatch_acp"), False) if args_node >= 0 else False
+            var d_opt_b = studio.app.resources.get_ptr_mut[DirectorGraph]()
+            if not d_opt_b:
+                return (True, '{"ok":false,"error":"director graph unavailable"}')
+            ref g_beg = d_opt_b.value()[unsafe_offset=0]
+            var r = g_beg.begin_stage(stage_id, tx_id, step_id)
             if not r[0]:
-                return (True, '{"ok":false,"error":' + json_quote(r[1]) + ',"director":' + graph.to_json() + "}")
-            return (False, '{"ok":true,"session_id":' + json_quote(r[1]) + ',"checkpoint_tx_id":' + String(tx_id) + ',"director":' + graph.to_json() + "}")
+                return (True, '{"ok":false,"error":' + json_quote(r[1]) + ',"director":' + g_beg.to_json() + "}")
+            var stage_role = g_beg.stage_role(stage_id)
+            var stage_prompt = g_beg.stage_prompt(stage_id)
+            var g_json_beg = g_beg.to_json()
+            studio.agent_runtime.switch_role(stage_role)
+            studio.agent_runtime.active_director_stage = stage_id
+            var acp_dispatched = False
+            if dispatch_acp and studio.agent_runtime.agent_configured():
+                var aid = studio.agent_runtime._ensure_role_session(studio.agent_bus, stage_role)
+                var full_p = studio.compose_agent_prompt(stage_prompt, False)
+                var rc = studio.agent_runtime.submit_prompt(
+                    studio.agent_bus, aid, stage_role, full_p, studio.toast_mgr, Float64(studio.ui_time_sec), queue_if_busy=True
+                )
+                acp_dispatched = rc >= 0
+            return (
+                False,
+                '{"ok":true,"session_id":'
+                + json_quote(r[1])
+                + ',"checkpoint_tx_id":'
+                + String(tx_id)
+                + ',"checkpoint_step_id":'
+                + String(step_id)
+                + ',"acp_dispatched":'
+                + ("true" if acp_dispatched else "false")
+                + ',"director":'
+                + g_json_beg
+                + "}",
+            )
 
         if action == "check_tool":
             var chk = graph.check_tool_allowed(stage_id, tool_q)
@@ -8551,19 +8701,25 @@ struct McpServerV2(Movable, McpTransportHandler):
                 '{"entities":' + String(len(studio.entities)) + "}",
                 studio.state_hash(),
             )
+            var stage_cp = graph.stage_checkpoint(stage_id)
             var res = graph.complete_stage(stage_id, verdict, art^)
-            if not res[0] and len(studio.undo_stack) > 0:
-                _ = studio.undo()
+            var g_json_done = graph.to_json()
+            var rolled_steps = 0
+            if not res[0]:
+                rolled_steps = studio.rollback_to_checkpoint(stage_cp[0], stage_cp[1])
+            studio.agent_runtime.active_director_stage = -1
             return (
                 False,
                 '{"ok":true,"stage_passed":'
                 + ("true" if res[0] else "false")
                 + ',"next_stage":'
                 + String(res[1])
+                + ',"rolled_back_steps":'
+                + String(rolled_steps)
                 + ',"summary":'
                 + json_quote(res[2])
                 + ',"director":'
-                + graph.to_json()
+                + g_json_done
                 + "}",
             )
 
@@ -8695,6 +8851,7 @@ struct McpServerV2(Movable, McpTransportHandler):
         var ref_px = List[UInt32]()
         var ref_w = 0
         var ref_h = 0
+        var ref_resampled = False
         if ref_rel.byte_length() > 0:
             var rsafe = String("")
             var rok: Bool
@@ -8705,26 +8862,39 @@ struct McpServerV2(Movable, McpTransportHandler):
                 rok = False
             if rok:
                 var rimg = decode_png(read_bytes(rsafe))
-                if rimg.valid and rimg.width == cap_w and rimg.height == cap_h:
-                    ref_px = rimg.pixels.copy()
-                    ref_w = rimg.width
-                    ref_h = rimg.height
+                if rimg.valid and rimg.width > 0 and rimg.height > 0:
+                    if rimg.width == cap_w and rimg.height == cap_h:
+                        ref_px = rimg.pixels.copy()
+                    else:
+                        ref_px = resample_argb_bilinear(rimg.pixels, rimg.width, rimg.height, cap_w, cap_h)
+                        ref_resampled = True
+                    ref_w = cap_w
+                    ref_h = cap_h
 
+        # Always compute LIVE semantic health directly from Studio scene (NEVER trust caller JSON zeros!)
+        var live_health = compute_studio_semantic_health(studio)
         var exp = compute_image_exposure_ratios(pixels)
         var metrics = CriticMetrics()
         metrics.clipped_white_ratio = exp[0]
         metrics.crushed_black_ratio = exp[1]
         metrics.state_hash = studio.state_hash()
+        metrics.floating_count = live_health.floating_count
+        metrics.penetration_count = live_health.penetration_count
+        metrics.nav_walkable_ratio = live_health.nav_walkable_ratio
+        metrics.playtest_violations = studio.last_playtest_violations
+        for oi in range(min(len(live_health.offending_editor_ids), len(live_health.offending_reasons))):
+            metrics.add_offender(live_health.offending_editor_ids[oi], live_health.offending_reasons[oi])
+        # Caller-supplied numbers may only raise severity for strict synthetic probes, NEVER lower live defects!
         if args_node >= 0:
             var fl_n = doc.object_get(args_node, "floating_count")
             if fl_n >= 0:
-                metrics.floating_count = max(0, doc.integer(fl_n, 0))
+                metrics.floating_count = max(metrics.floating_count, max(0, doc.integer(fl_n, 0)))
             var pen_n = doc.object_get(args_node, "penetration_count")
             if pen_n >= 0:
-                metrics.penetration_count = max(0, doc.integer(pen_n, 0))
+                metrics.penetration_count = max(metrics.penetration_count, max(0, doc.integer(pen_n, 0)))
             var pv_n = doc.object_get(args_node, "playtest_violations")
             if pv_n >= 0:
-                metrics.playtest_violations = max(0, doc.integer(pv_n, 0))
+                metrics.playtest_violations = max(metrics.playtest_violations, max(0, doc.integer(pv_n, 0)))
 
         var c_opt = studio.app.resources.get_ptr_mut[AgentCritic]()
         if not c_opt:
@@ -8733,9 +8903,16 @@ struct McpServerV2(Movable, McpTransportHandler):
         var prev_px = critic.baseline_pixels.copy()
         var prev_w = critic.baseline_w
         var prev_h = critic.baseline_h
+        var base_tx = critic.baseline_tx_id
+        var base_step = critic.baseline_step_id
         var verdict = critic.evaluate(metrics, pixels, cap_w, cap_h, ref_px, ref_w, ref_h)
 
-        if ab_rel.byte_length() > 0 and len(prev_px) == cap_w * cap_h and prev_w == cap_w and prev_h == cap_h:
+        if ab_rel.byte_length() > 0 and len(prev_px) > 0 and prev_w > 0 and prev_h > 0:
+            var ab_prev = (
+                prev_px.copy()
+                if (prev_w == cap_w and prev_h == cap_h and len(prev_px) == cap_w * cap_h)
+                else resample_argb_bilinear(prev_px, prev_w, prev_h, cap_w, cap_h)
+            )
             var ab_safe = String("")
             var ab_ok: Bool
             try:
@@ -8743,19 +8920,45 @@ struct McpServerV2(Movable, McpTransportHandler):
                 ab_ok = True
             except:
                 ab_ok = False
-            if ab_ok:
+            if ab_ok and len(ab_prev) == cap_w * cap_h:
                 var ab_dir = parent_directory(ab_safe)
                 if ab_dir.byte_length() > 0:
                     _ = make_dirs(ab_dir)
-                if critic.write_ab_proof(prev_px, pixels, cap_w, cap_h, ab_safe):
+                if critic.write_ab_proof(ab_prev, pixels, cap_w, cap_h, ab_safe):
                     verdict.ab_split_png_path = ab_safe
 
-        if verdict.should_rollback and auto_rb and len(studio.undo_stack) > 0:
-            _ = studio.undo()
-            verdict.rolled_back = True
-            critic.last_verdict.rolled_back = True
+        var ratchet_step = critic.ratchet_step
+        var rolled_steps = 0
+        if verdict.passed:
+            var cp = studio._capture_director_checkpoint("Critic ratchet pass #" + String(ratchet_step))
+            var c_upd = studio.app.resources.get_ptr_mut[AgentCritic]()
+            if c_upd:
+                c_upd.value()[unsafe_offset=0].baseline_tx_id = cp[0]
+                c_upd.value()[unsafe_offset=0].baseline_step_id = cp[1]
+        elif verdict.should_rollback and auto_rb:
+            rolled_steps = studio.rollback_to_checkpoint(base_tx, base_step)
+            if rolled_steps > 0:
+                verdict.rolled_back = True
+                var c_upd = studio.app.resources.get_ptr_mut[AgentCritic]()
+                if c_upd:
+                    c_upd.value()[unsafe_offset=0].last_verdict.rolled_back = True
 
-        return (False, '{"ok":true,"ratchet_step":' + String(critic.ratchet_step) + ',"verdict":' + verdict.to_json() + "}")
+        return (
+            False,
+            '{"ok":true,"ratchet_step":'
+            + String(ratchet_step)
+            + ',"live_floating":'
+            + String(live_health.floating_count)
+            + ',"live_penetrations":'
+            + String(live_health.penetration_count)
+            + ',"reference_resampled":'
+            + ("true" if ref_resampled else "false")
+            + ',"rolled_back_steps":'
+            + String(rolled_steps)
+            + ',"verdict":'
+            + verdict.to_json()
+            + "}",
+        )
 
     @no_inline
     def _tool_profiler_capture_frame_breakdown(
@@ -8765,9 +8968,7 @@ struct McpServerV2(Movable, McpTransportHandler):
         ren_ptr: Int,
     ) -> Tuple[Bool, String]:
         if not studio.app.resources.has[ProfilerPanelState]():
-            var ps = ProfilerPanelState()
-            ps.seed_canonical_if_empty(Float32(4.6))
-            studio.app.insert_resource(ps^)
+            studio.app.insert_resource(ProfilerPanelState())
         var p_opt = studio.app.resources.get_ptr_mut[ProfilerPanelState]()
         if not p_opt:
             return (True, '{"ok":false,"error":"profiler state unavailable"}')
@@ -8776,7 +8977,11 @@ struct McpServerV2(Movable, McpTransportHandler):
             ref ren = Pointer[FlintAaaVulkanRenderer, MutAnyOrigin](unsafe_from_address=ren_ptr)[unsafe_offset=0]
             var timings = ren.get_gpu_pass_timings()
             var alias = ren.get_render_graph_aliasing_metrics()
-            prof.push_frame(Float32(1.2), Float32(prof.total_gpu_pass_ms()), timings, alias)
+            var sum_gpu_ms = Float32(0.0)
+            for ti in range(len(timings)):
+                sum_gpu_ms += Float32(timings[ti].gpu_ms)
+            var real_cpu_ms = studio.last_frame_cpu_ms
+            prof.push_frame(real_cpu_ms, sum_gpu_ms, timings, alias)
             prof.sync_render_graph_snapshot(
                 ren.render_graph.resources,
                 ren.render_graph.passes,
@@ -8794,50 +8999,69 @@ struct McpServerV2(Movable, McpTransportHandler):
     ) -> Tuple[Bool, String]:
         if not studio.app.resources.has[BrushToolState]():
             studio.app.insert_resource(BrushToolState())
+        var stroked = False
         var b_opt = studio.app.resources.get_ptr_mut[BrushToolState]()
         if not b_opt:
             return (True, '{"ok":false,"error":"brush state unavailable"}')
-        ref brush = b_opt.value()[unsafe_offset=0]
-        brush.active = True
-        if args_node >= 0:
-            var mn = doc.object_get(args_node, "mode")
-            if mn >= 0:
-                brush.set_mode(brush_mode_from_name(doc.text(mn, "foliage")))
-            var rn = doc.object_get(args_node, "radius_m")
-            if rn >= 0:
-                brush.radius_m = max(Float32(0.15), Float32(doc.number(rn, Float64(brush.radius_m))))
-            var sn = doc.object_get(args_node, "strength")
-            if sn >= 0:
-                brush.strength = max(Float32(0.05), min(Float32(1.0), Float32(doc.number(sn, Float64(brush.strength)))))
-            var sub_n = doc.object_get(args_node, "subtractive")
-            if sub_n >= 0:
-                brush.sdf_subtractive = doc.boolean(sub_n, brush.sdf_subtractive)
-            var hint_n = doc.object_get(args_node, "prompt_hint")
-            if hint_n >= 0:
-                brush.ai_lasso.prompt_hint = doc.text(hint_n, "")
+        if b_opt:
+            ref brush = b_opt.value()[unsafe_offset=0]
+            brush.active = True
+            if args_node >= 0:
+                var mn = doc.object_get(args_node, "mode")
+                if mn >= 0:
+                    brush.set_mode(brush_mode_from_name(doc.text(mn, "foliage")))
+                var rn = doc.object_get(args_node, "radius_m")
+                if rn >= 0:
+                    brush.radius_m = max(Float32(0.15), Float32(doc.number(rn, Float64(brush.radius_m))))
+                var sn = doc.object_get(args_node, "strength")
+                if sn >= 0:
+                    brush.strength = max(Float32(0.05), min(Float32(1.0), Float32(doc.number(sn, Float64(brush.strength)))))
+                var sub_n = doc.object_get(args_node, "subtractive")
+                if sub_n >= 0:
+                    brush.sdf_subtractive = doc.boolean(sub_n, brush.sdf_subtractive)
+                var hint_n = doc.object_get(args_node, "prompt_hint")
+                if hint_n >= 0:
+                    brush.ai_lasso.prompt_hint = doc.text(hint_n, "")
 
-            var pts_n = doc.object_get(args_node, "points")
-            if pts_n >= 0 and doc.nodes[pts_n].kind == 4 and doc.array_size(pts_n) > 0:
-                for pi in range(doc.array_size(pts_n)):
-                    var pn = doc.at(pts_n, pi)
-                    if pn >= 0 and doc.nodes[pn].kind == 4 and doc.array_size(pn) >= 3:
-                        var pt = Vec3(
-                            Float32(doc.number(doc.at(pn, 0), 0.0)),
-                            Float32(doc.number(doc.at(pn, 1), 0.0)),
-                            Float32(doc.number(doc.at(pn, 2), 0.0)),
-                        )
-                        if pi == 0:
-                            _ = brush.begin_stroke(pt, Vec3(0.0, 1.0, 0.0))
-                        else:
-                            _ = brush.apply_stamp(pt, Vec3(0.0, 1.0, 0.0))
-                var epos = List[Vec3]()
-                var eids = List[UInt64]()
-                for ei in range(len(studio.entities)):
-                    if studio.entities[ei].alive:
-                        epos.append(studio.entities[ei].translation)
-                        eids.append(studio.editor_id_of(ei))
-                brush.end_stroke(epos, eids)
-        return (False, '{"ok":true,"brush":' + brush.to_json() + "}")
+                var pts_n = doc.object_get(args_node, "points")
+                if pts_n >= 0 and doc.nodes[pts_n].kind == 4 and doc.array_size(pts_n) > 0:
+                    for pi in range(doc.array_size(pts_n)):
+                        var pn = doc.at(pts_n, pi)
+                        if pn >= 0 and doc.nodes[pn].kind == 4 and doc.array_size(pn) >= 3:
+                            var pt = Vec3(
+                                Float32(doc.number(doc.at(pn, 0), 0.0)),
+                                Float32(doc.number(doc.at(pn, 1), 0.0)),
+                                Float32(doc.number(doc.at(pn, 2), 0.0)),
+                            )
+                            if pi == 0:
+                                _ = brush.begin_stroke(pt, Vec3(0.0, 1.0, 0.0))
+                            else:
+                                _ = brush.apply_stamp(pt, Vec3(0.0, 1.0, 0.0))
+                    var epos = List[Vec3]()
+                    var eids = List[UInt64]()
+                    for ei in range(len(studio.entities)):
+                        if studio.entities[ei].alive:
+                            epos.append(studio.entities[ei].translation)
+                            eids.append(studio.editor_id_of(ei))
+                    brush.end_stroke(epos, eids)
+                    stroked = True
+        var committed = studio.flush_brush_strokes_to_scene() if stroked else (0, 0, 0)
+        var b_json = String("{}")
+        var b_read = studio.app.resources.get_ptr[BrushToolState]()
+        if b_read:
+            b_json = b_read.value()[unsafe_offset=0].to_json()
+        return (
+            False,
+            '{"ok":true,"committed_foliage":'
+            + String(committed[0])
+            + ',"committed_decals":'
+            + String(committed[1])
+            + ',"committed_sdf":'
+            + String(committed[2])
+            + ',"brush":'
+            + b_json
+            + "}",
+        )
 
     @no_inline
     def _tool_brush_get_ai_region(self, mut studio: FlintStudioState) -> Tuple[Bool, String]:
@@ -8861,6 +9085,8 @@ struct McpServerV2(Movable, McpTransportHandler):
         var line = max(1, doc.integer(doc.object_get(args_node, "line"), 1)) if args_node >= 0 else 1
         var col = max(1, doc.integer(doc.object_get(args_node, "col"), 1)) if args_node >= 0 else 1
         var open_ext = doc.boolean(doc.object_get(args_node, "open_external"), False) if args_node >= 0 else False
+        var bridge_url = doc.text(doc.object_get(args_node, "bridge_url"), "") if args_node >= 0 else String("")
+        var bridge_token = doc.text(doc.object_get(args_node, "bridge_token"), "") if args_node >= 0 else String("")
 
         var safe_path: String
         try:
@@ -8870,6 +9096,25 @@ struct McpServerV2(Movable, McpTransportHandler):
         var opened_drawer = studio.open_code_location(safe_path, line)
         if open_ext:
             studio.source_editor.requested = True
+
+        # Resolve loopback dev-bridge URL/token from args -> env -> `.flint/ide_bridge.json`
+        if bridge_url.byte_length() == 0:
+            bridge_url = env_value("FLINT_IDE_BRIDGE_URL")
+        if bridge_token.byte_length() == 0:
+            bridge_token = env_value("FLINT_IDE_BRIDGE_TOKEN")
+        if bridge_url.byte_length() == 0 and self.workspace_root.byte_length() > 0:
+            var bmeta = read_bytes(self.workspace_root + "/.flint/ide_bridge.json")
+            if len(bmeta) > 0:
+                var bdoc = parse_json(bmeta)
+                if bdoc.valid and bdoc.nodes[bdoc.root].kind == 5:
+                    bridge_url = bdoc.text(bdoc.object_get(bdoc.root, "url"), "")
+                    if bridge_token.byte_length() == 0:
+                        bridge_token = bdoc.text(bdoc.object_get(bdoc.root, "token"), "")
+
+        var forwarded = False
+        if bridge_url.byte_length() > 0 and bridge_token.byte_length() > 0:
+            forwarded = _post_loopback_ide_open(bridge_url, bridge_token, safe_path, line, col)
+
         var vscode_uri = "vscode://file/" + safe_path + ":" + String(line) + ":" + String(col)
         return (
             False,
@@ -8883,9 +9128,458 @@ struct McpServerV2(Movable, McpTransportHandler):
             + ("true" if opened_drawer else "false")
             + ',"external_requested":'
             + ("true" if open_ext else "false")
+            + ',"bridge_forwarded":'
+            + ("true" if forwarded else "false")
             + ',"uri":'
             + json_quote(vscode_uri)
             + ',"bridge_endpoint":"/api/ide/open"}',
+        )
+
+    @no_inline
+    def _tool_world_build_recipe(
+        self,
+        doc: JsonDocument,
+        args_node: Int,
+        mut studio: FlintStudioState,
+    ) -> Tuple[Bool, String]:
+        """Wave 2 MCP v2 Bridge: builds & evaluates a deterministic `WorldRecipeGraph` DAG into live Studio meshes."""
+        var grid_size = max(8, min(64, doc.integer(doc.object_get(args_node, "grid_size") if args_node >= 0 else -1, 16)))
+        var cell_m = Float32(doc.number(doc.object_get(args_node, "cell_size_m") if args_node >= 0 else -1, 2.0))
+        var amp_m = Float32(doc.number(doc.object_get(args_node, "amplitude_m") if args_node >= 0 else -1, 6.0))
+        var rain_drops = max(0, min(5000, doc.integer(doc.object_get(args_node, "droplets") if args_node >= 0 else -1, 200)))
+        var wfc_nx = max(0, min(8, doc.integer(doc.object_get(args_node, "wfc_nx") if args_node >= 0 else -1, 3)))
+        var wfc_nz = max(0, min(8, doc.integer(doc.object_get(args_node, "wfc_nz") if args_node >= 0 else -1, 3)))
+        var seed = doc.integer(doc.object_get(args_node, "seed") if args_node >= 0 else -1, 42)
+        var spawn_ents = doc.boolean(doc.object_get(args_node, "spawn") if args_node >= 0 else -1, True)
+
+        var graph = WorldRecipeGraph()
+        var t_id = graph.add_node("terrain", RECIPE_OP_TERRAIN, seed)
+        _ = graph.set_param(t_id, "grid_size", Float32(grid_size), 8.0, 64.0)
+        _ = graph.set_param(t_id, "cell_size", max(Float32(0.5), cell_m), 0.5, 16.0)
+        _ = graph.set_param(t_id, "height_scale", max(Float32(0.5), amp_m), 0.5, 64.0)
+        _ = graph.set_param(t_id, "erosion_droplets", Float32(rain_drops), 0.0, 5000.0)
+
+        if wfc_nx > 0 and wfc_nz > 0:
+            graph.wfc_tileset = WfcTileSet.settlement_preset()
+            var deps = List[Int]()
+            deps.append(t_id)
+            var w_id = graph.add_node("settlement", RECIPE_OP_WFC_SETTLEMENT, seed, deps)
+            _ = graph.set_param(w_id, "nx", Float32(wfc_nx), 1.0, 8.0)
+            _ = graph.set_param(w_id, "ny", Float32(2.0), 1.0, 4.0)
+            _ = graph.set_param(w_id, "nz", Float32(wfc_nz), 1.0, 8.0)
+
+        var out = graph.evaluate()
+        var terrain_eid = -1
+        var wfc_eid = -1
+        var terrain_tris = out.terrain_mesh.triangle_count()
+        var wfc_tris = out.settlement_mesh.triangle_count()
+        if spawn_ents:
+            var rend_opt = studio.app.resources.get_ptr_mut[ScalableRenderer]()
+            if terrain_tris > 0:
+                var t_mid = 0
+                if rend_opt:
+                    var mat_id = rend_opt.value()[unsafe_offset=0].register_material(
+                        MaterialAsset(base_color=Vec3(0.42, 0.52, 0.36), roughness=0.88, metallic=0.0)
+                    )
+                    t_mid = rend_opt.value()[unsafe_offset=0].register_mesh(out.terrain_mesh, mat_id, build_lods=False)
+                terrain_eid = studio.spawn_entity(
+                    name="WorldRecipe_Terrain",
+                    position=Vec3(0.0, 0.0, 0.0),
+                    collider_half_extents=Vec3(Float32(grid_size) * cell_m * Float32(0.5), amp_m * Float32(0.5), Float32(grid_size) * cell_m * Float32(0.5)),
+                    base_color=Vec3(0.42, 0.52, 0.36),
+                    roughness=Float32(0.88),
+                    metallic=Float32(0.0),
+                    mesh_id=t_mid,
+                    record_undo=True,
+                )
+            if wfc_tris > 0:
+                var w_mid = 0
+                if rend_opt:
+                    var wmat_id = rend_opt.value()[unsafe_offset=0].register_material(
+                        MaterialAsset(base_color=Vec3(0.72, 0.66, 0.58), roughness=0.76, metallic=0.05)
+                    )
+                    w_mid = rend_opt.value()[unsafe_offset=0].register_mesh(out.settlement_mesh, wmat_id, build_lods=False)
+                wfc_eid = studio.spawn_entity(
+                    name="WorldRecipe_Settlement",
+                    position=Vec3(0.0, 0.0, 0.0),
+                    collider_half_extents=Vec3(Float32(wfc_nx) * Float32(3.0), Float32(4.0), Float32(wfc_nz) * Float32(3.0)),
+                    base_color=Vec3(0.72, 0.66, 0.58),
+                    roughness=Float32(0.76),
+                    metallic=Float32(0.05),
+                    mesh_id=w_mid,
+                    record_undo=True,
+                )
+            studio.invalidate_capture_cache()
+
+        return (
+            False,
+            '{"ok":true,"node_count":'
+            + String(len(graph.nodes))
+            + ',"cache_hits":'
+            + String(out.nodes_cached)
+            + ',"cooked_nodes":'
+            + String(out.nodes_recomputed)
+            + ',"terrain_triangles":'
+            + String(terrain_tris)
+            + ',"wfc_triangles":'
+            + String(wfc_tris)
+            + ',"terrain_entity_id":'
+            + String(terrain_eid)
+            + ',"wfc_entity_id":'
+            + String(wfc_eid)
+            + ',"recipe_bytes":'
+            + String(graph.to_json().byte_length())
+            + ',"state_hash":'
+            + json_quote(String(studio.state_hash()))
+            + "}",
+        )
+
+    @no_inline
+    def _tool_world_erode_terrain(
+        self,
+        doc: JsonDocument,
+        args_node: Int,
+        mut studio: FlintStudioState,
+    ) -> Tuple[Bool, String]:
+        """Wave 2 MCP v2 Bridge: creates and hydraulically/thermally erodes a `TerrainField` into a live Studio mesh."""
+        var grid_size = max(8, min(64, doc.integer(doc.object_get(args_node, "grid_size") if args_node >= 0 else -1, 24)))
+        var cell_m = Float32(doc.number(doc.object_get(args_node, "cell_size_m") if args_node >= 0 else -1, 1.5))
+        var amp_m = Float32(doc.number(doc.object_get(args_node, "amplitude_m") if args_node >= 0 else -1, 8.0))
+        var droplets = max(0, min(10000, doc.integer(doc.object_get(args_node, "droplets") if args_node >= 0 else -1, 500)))
+        var thermal_iters = max(0, min(64, doc.integer(doc.object_get(args_node, "thermal_iters") if args_node >= 0 else -1, 8)))
+        var seed = doc.integer(doc.object_get(args_node, "seed") if args_node >= 0 else -1, 1337)
+        var name = doc.text(doc.object_get(args_node, "name") if args_node >= 0 else -1, "ErodedTerrain")
+
+        var tf = TerrainField.from_procedural_noise(
+            grid_size, grid_size, max(Float32(0.25), cell_m), max(Float32(0.5), amp_m), Float32(0.06), Float32(0.35), seed
+        )
+        var mass_before = tf.total_mass()
+        var hcfg = HydraulicErosionConfig()
+        hcfg.num_droplets = droplets
+        hcfg.seed = max(1, seed)
+        var hstats = tf.erode_hydraulic(hcfg)
+        var tcfg = ThermalErosionConfig()
+        tcfg.iterations = thermal_iters
+        var tstats = tf.erode_thermal(tcfg)
+        tf.compute_splat_weights_u24()
+        var mesh = tf.to_native_mesh()
+        var mass_after = tf.total_mass()
+
+        var mesh_id = 0
+        var rend_opt = studio.app.resources.get_ptr_mut[ScalableRenderer]()
+        if rend_opt and mesh.triangle_count() > 0:
+            var mat_id = rend_opt.value()[unsafe_offset=0].register_material(
+                MaterialAsset(base_color=Vec3(0.46, 0.50, 0.38), roughness=0.90, metallic=0.0)
+            )
+            mesh_id = rend_opt.value()[unsafe_offset=0].register_mesh(mesh, mat_id, build_lods=False)
+        var eid = studio.spawn_entity(
+            name=name,
+            position=Vec3(0.0, 0.0, 0.0),
+            collider_half_extents=Vec3(Float32(grid_size) * cell_m * Float32(0.5), amp_m * Float32(0.5), Float32(grid_size) * cell_m * Float32(0.5)),
+            base_color=Vec3(0.46, 0.50, 0.38),
+            roughness=Float32(0.90),
+            metallic=Float32(0.0),
+            mesh_id=mesh_id,
+            record_undo=True,
+        )
+        studio.invalidate_capture_cache()
+        return (
+            False,
+            '{"ok":true,"name":'
+            + json_quote(name)
+            + ',"grid_size":'
+            + String(grid_size)
+            + ',"droplets":'
+            + String(droplets)
+            + ',"thermal_iters":'
+            + String(thermal_iters)
+            + ',"eroded_mass":'
+            + _fmt_json_f64(Float64(hstats.total_eroded + tstats.total_eroded))
+            + ',"mass_before":'
+            + _fmt_json_f64(mass_before)
+            + ',"mass_after":'
+            + _fmt_json_f64(mass_after)
+            + ',"vertex_count":'
+            + String(mesh.vertex_count())
+            + ',"triangle_count":'
+            + String(mesh.triangle_count())
+            + ',"entity_id":'
+            + String(eid)
+            + ',"state_hash":'
+            + json_quote(String(studio.state_hash()))
+            + "}",
+        )
+
+    @no_inline
+    def _tool_world_generate_wfc(
+        self,
+        doc: JsonDocument,
+        args_node: Int,
+        mut studio: FlintStudioState,
+    ) -> Tuple[Bool, String]:
+        """Wave 2 MCP v2 Bridge: solves a 3D `WfcGrid3D` architectural settlement and spawns its live mesh."""
+        var nx = max(1, min(12, doc.integer(doc.object_get(args_node, "nx") if args_node >= 0 else -1, 4)))
+        var ny = max(1, min(4, doc.integer(doc.object_get(args_node, "ny") if args_node >= 0 else -1, 2)))
+        var nz = max(1, min(12, doc.integer(doc.object_get(args_node, "nz") if args_node >= 0 else -1, 4)))
+        var cell_size = Float32(doc.number(doc.object_get(args_node, "cell_size") if args_node >= 0 else -1, 4.0))
+        var seed = doc.integer(doc.object_get(args_node, "seed") if args_node >= 0 else -1, 42)
+        var name = doc.text(doc.object_get(args_node, "name") if args_node >= 0 else -1, "WfcSettlement")
+        var origin_r = _parse_vec3_arg(doc, doc.object_get(args_node, "origin") if args_node >= 0 else -1, Vec3(0.0, 0.0, 0.0))
+
+        var tileset = WfcTileSet.settlement_preset()
+        var grid = WfcGrid3D(nx, ny, nz, tileset)
+        var solved = grid.solve(seed=seed, max_backtracks=512)
+        var mesh = build_wfc_settlement_mesh(grid, solved, origin_r[1], max(Float32(1.0), cell_size), Float32(3.5))
+        var mesh_id = 0
+        var rend_opt = studio.app.resources.get_ptr_mut[ScalableRenderer]()
+        if rend_opt and mesh.triangle_count() > 0:
+            var mat_id = rend_opt.value()[unsafe_offset=0].register_material(
+                MaterialAsset(base_color=Vec3(0.74, 0.68, 0.60), roughness=0.78, metallic=0.04)
+            )
+            mesh_id = rend_opt.value()[unsafe_offset=0].register_mesh(mesh, mat_id, build_lods=False)
+        var eid = studio.spawn_entity(
+            name=name,
+            position=origin_r[1],
+            collider_half_extents=Vec3(Float32(nx) * cell_size * Float32(0.5), Float32(ny) * Float32(1.75), Float32(nz) * cell_size * Float32(0.5)),
+            base_color=Vec3(0.74, 0.68, 0.60),
+            roughness=Float32(0.78),
+            metallic=Float32(0.04),
+            mesh_id=mesh_id,
+            record_undo=True,
+        )
+        studio.invalidate_capture_cache()
+        return (
+            False,
+            '{"ok":true,"name":'
+            + json_quote(name)
+            + ',"solved":'
+            + ("true" if solved.solved else "false")
+            + ',"backtracks":'
+            + String(solved.backtracks)
+            + ',"tile_count":'
+            + String(len(solved.cells))
+            + ',"vertex_count":'
+            + String(mesh.vertex_count())
+            + ',"triangle_count":'
+            + String(mesh.triangle_count())
+            + ',"entity_id":'
+            + String(eid)
+            + ',"state_hash":'
+            + json_quote(String(studio.state_hash()))
+            + "}",
+        )
+
+    @no_inline
+    def _tool_gameplay_configure_entity(
+        self,
+        doc: JsonDocument,
+        args_node: Int,
+        mut studio: FlintStudioState,
+    ) -> Tuple[Bool, String]:
+        """Wave 2 MCP v2 Bridge: attaches/configures `flint.gameplay` Combat, Hitbox/Hurtbox, QuestLog & Inventory ECS components."""
+        var eid = _resolve_entity_ref(studio, doc, args_node, "entity_id", "editor_id")
+        if eid < 0 or not studio.is_alive_id(eid):
+            return (True, '{"ok":false,"error":"gameplay.configure_entity requires a valid entity_id or editor_id"}')
+        var ent = studio.resolve_entity(eid)
+        if not ent.valid() or not studio.app.world.is_alive(ent):
+            return (True, '{"ok":false,"error":"entity handle not alive in ECS world"}')
+
+        var max_hp = Float32(doc.number(doc.object_get(args_node, "max_hp") if args_node >= 0 else -1, 100.0))
+        var max_stamina = Float32(doc.number(doc.object_get(args_node, "max_stamina") if args_node >= 0 else -1, 100.0))
+        var add_hitbox = doc.boolean(doc.object_get(args_node, "hitbox") if args_node >= 0 else -1, True)
+        var add_hurtbox = doc.boolean(doc.object_get(args_node, "hurtbox") if args_node >= 0 else -1, True)
+        var add_quest = doc.boolean(doc.object_get(args_node, "quest_log") if args_node >= 0 else -1, False)
+        var add_inv = doc.boolean(doc.object_get(args_node, "inventory") if args_node >= 0 else -1, False)
+        var dmg = Float32(doc.number(doc.object_get(args_node, "base_damage") if args_node >= 0 else -1, 20.0))
+        var quest_id = doc.text(doc.object_get(args_node, "quest_id") if args_node >= 0 else -1, "")
+
+        _ = studio.app.world.register_component[CombatStateComponent]()
+        var cs = CombatStateComponent(max(Float32(1.0), max_hp), max(Float32(1.0), max_stamina))
+        _ = studio.app.world.insert[CombatStateComponent](ent, cs^)
+
+        if add_hitbox:
+            _ = studio.app.world.register_component[HitboxComponent]()
+            var hb = HitboxComponent()
+            hb.base_damage = max(Float32(0.0), dmg)
+            _ = studio.app.world.insert[HitboxComponent](ent, hb^)
+        if add_hurtbox:
+            _ = studio.app.world.register_component[HurtboxComponent]()
+            _ = studio.app.world.insert[HurtboxComponent](ent, HurtboxComponent())
+        if add_quest or quest_id.byte_length() > 0:
+            _ = studio.app.world.register_component[QuestLogComponent]()
+            var ql = QuestLogComponent()
+            if quest_id.byte_length() > 0:
+                ql.set_quest_state(quest_id, 1)
+            _ = studio.app.world.insert[QuestLogComponent](ent, ql^)
+        if add_inv:
+            _ = studio.app.world.register_component[InventoryComponent]()
+            _ = studio.app.world.insert[InventoryComponent](ent, InventoryComponent())
+
+        return (
+            False,
+            '{"ok":true,"entity_id":'
+            + String(eid)
+            + ',"editor_id":'
+            + String(studio.editor_id_of(eid))
+            + ',"max_hp":'
+            + _fmt_json_f64(Float64(max_hp))
+            + ',"max_stamina":'
+            + _fmt_json_f64(Float64(max_stamina))
+            + ',"hitbox":'
+            + ("true" if add_hitbox else "false")
+            + ',"hurtbox":'
+            + ("true" if add_hurtbox else "false")
+            + ',"quest_log":'
+            + ("true" if (add_quest or quest_id.byte_length() > 0) else "false")
+            + ',"inventory":'
+            + ("true" if add_inv else "false")
+            + ',"state_hash":'
+            + json_quote(String(studio.state_hash()))
+            + "}",
+        )
+
+    @no_inline
+    def _tool_physics_make_destructible(
+        self,
+        doc: JsonDocument,
+        args_node: Int,
+        mut studio: FlintStudioState,
+    ) -> Tuple[Bool, String]:
+        """Wave 2 MCP v2 Bridge: fractures a Studio entity into Voronoi shards (`fracture_box_voronoi`) with optional blast test."""
+        var eid = _resolve_entity_ref(studio, doc, args_node, "entity_id", "editor_id")
+        if eid < 0 or not studio.is_alive_id(eid):
+            return (True, '{"ok":false,"error":"physics.make_destructible requires a valid entity_id or editor_id"}')
+        var shard_count = max(2, min(32, doc.integer(doc.object_get(args_node, "shard_count") if args_node >= 0 else -1, 8)))
+        var density = Float32(doc.number(doc.object_get(args_node, "density") if args_node >= 0 else -1, 2400.0))
+        var bond_str = Float32(doc.number(doc.object_get(args_node, "bond_strength") if args_node >= 0 else -1, 15.0))
+        var blast_imp = Float32(doc.number(doc.object_get(args_node, "blast_impulse") if args_node >= 0 else -1, 0.0))
+        var spawn_shards = doc.boolean(doc.object_get(args_node, "spawn_shards") if args_node >= 0 else -1, False)
+        var seed = max(1, doc.integer(doc.object_get(args_node, "seed") if args_node >= 0 else -1, 77))
+
+        var pos = studio.entities[eid].translation
+        var he = Vec3(
+            max(Float32(0.1), abs(studio.entities[eid].collider_half_extents.x * studio.entities[eid].scale.x)),
+            max(Float32(0.1), abs(studio.entities[eid].collider_half_extents.y * studio.entities[eid].scale.y)),
+            max(Float32(0.1), abs(studio.entities[eid].collider_half_extents.z * studio.entities[eid].scale.z)),
+        )
+        var cluster = fracture_box_voronoi(
+            Vec3(-he.x, -he.y, -he.z),
+            he,
+            shard_count,
+            max(Float32(10.0), density),
+            max(Float32(0.1), bond_str),
+            seed,
+        )
+        var detached = 0
+        if blast_imp > Float32(0.0):
+            var phys = PhysicsWorld()
+            var foley_bank = ModalFoleyBank()
+            var foley = cluster.apply_blast_impulse(
+                Vec3(0.0, 0.0, 0.0), he.length() * Float32(2.0), blast_imp, phys, foley_bank
+            )
+            detached = cluster.detached_count()
+            _ = foley
+        var spawned_n = 0
+        if spawn_shards:
+            var rend_opt = studio.app.resources.get_ptr_mut[ScalableRenderer]()
+            var col = studio.entities[eid].base_color
+            for si in range(len(cluster.shards)):
+                ref sh = cluster.shards[si]
+                var sh_mid = 0
+                if rend_opt and sh.mesh.triangle_count() > 0:
+                    var mat_id = rend_opt.value()[unsafe_offset=0].register_material(
+                        MaterialAsset(base_color=col, roughness=0.82, metallic=0.05)
+                    )
+                    sh_mid = rend_opt.value()[unsafe_offset=0].register_mesh(sh.mesh, mat_id, build_lods=False)
+                var s_eid = studio.spawn_entity(
+                    name=studio.entities[eid].name + "_Shard_" + String(si),
+                    position=pos + sh.center_of_mass,
+                    collider_half_extents=Vec3(0.18, 0.18, 0.18),
+                    base_color=col,
+                    roughness=Float32(0.82),
+                    metallic=Float32(0.05),
+                    mesh_id=sh_mid,
+                    record_undo=True,
+                )
+                if s_eid >= 0:
+                    spawned_n += 1
+            studio.invalidate_capture_cache()
+
+        return (
+            False,
+            '{"ok":true,"entity_id":'
+            + String(eid)
+            + ',"shard_count":'
+            + String(len(cluster.shards))
+            + ',"bond_count":'
+            + String(len(cluster.bonds))
+            + ',"intact_bonds":'
+            + String(cluster.intact_bond_count())
+            + ',"detached_shards":'
+            + String(detached)
+            + ',"spawned_shards":'
+            + String(spawned_n)
+            + ',"state_hash":'
+            + json_quote(String(studio.state_hash()))
+            + "}",
+        )
+
+    @no_inline
+    def _tool_audio_configure_spatial(
+        self,
+        doc: JsonDocument,
+        args_node: Int,
+        mut studio: FlintStudioState,
+    ) -> Tuple[Bool, String]:
+        """Wave 2 MCP v2 Bridge: configures FOA Ambisonics biome soundscape + procedural room convolution IR."""
+        var wind = Float32(doc.number(doc.object_get(args_node, "wind") if args_node >= 0 else -1, 0.45))
+        var rain = Float32(doc.number(doc.object_get(args_node, "rain") if args_node >= 0 else -1, 0.25))
+        var biome_blend = Float32(doc.number(doc.object_get(args_node, "biome_blend") if args_node >= 0 else -1, 0.5))
+        var rt60 = Float32(doc.number(doc.object_get(args_node, "rt60_sec") if args_node >= 0 else -1, 1.4))
+        var wet_mix = Float32(doc.number(doc.object_get(args_node, "wet_mix") if args_node >= 0 else -1, 0.35))
+        var seed_i = max(1, doc.integer(doc.object_get(args_node, "seed") if args_node >= 0 else -1, 42))
+        var wind_clamped = max(Float32(0.0), min(Float32(1.0), wind))
+        var rain_clamped = max(Float32(0.0), min(Float32(1.0), rain))
+        var blend_clamped = max(Float32(0.0), min(Float32(1.0), biome_blend))
+
+        var weather = BiomeWeatherState()
+        weather.wind_speed_mps = wind_clamped * Float32(25.0)
+        weather.rain_intensity = rain_clamped
+        weather.foliage_density = blend_clamped
+        weather.wetness = min(Float32(1.0), rain_clamped * Float32(0.85))
+
+        var gen = BiomeSoundscapeGenerator(48000.0, UInt64(seed_i))
+        var bus = FoaBus(256)
+        gen.render_foa(weather, bus)
+        var foa_energy = bus.total_energy()
+
+        var ir_l = synthesize_procedural_room_ir(max(Float32(0.1), rt60), Float32(12.0), Float32(48000.0), 4096, seed_i)
+        var ir_r = synthesize_procedural_room_ir(max(Float32(0.1), rt60), Float32(12.0), Float32(48000.0), 4096, seed_i + 1)
+        var conv = StereoPartitionedConvolver(256, max(Float32(0.0), min(Float32(1.0), wet_mix)))
+        conv.load_stereo_ir(ir_l, ir_r)
+
+        _ = studio.pie_tweaks.number("audio.wind", wind_clamped, Float32(0.0), Float32(1.0))
+        _ = studio.pie_tweaks.number("audio.rain", rain_clamped, Float32(0.0), Float32(1.0))
+        _ = studio.pie_tweaks.number("audio.rt60_sec", rt60, Float32(0.1), Float32(6.0))
+        _ = studio.pie_tweaks.number("audio.wet_mix", wet_mix, Float32(0.0), Float32(1.0))
+
+        return (
+            False,
+            '{"ok":true,"wind":'
+            + _fmt_json_f64(Float64(wind_clamped))
+            + ',"rain":'
+            + _fmt_json_f64(Float64(rain_clamped))
+            + ',"biome_blend":'
+            + _fmt_json_f64(Float64(blend_clamped))
+            + ',"rt60_sec":'
+            + _fmt_json_f64(Float64(rt60))
+            + ',"wet_mix":'
+            + _fmt_json_f64(Float64(wet_mix))
+            + ',"foa_energy":'
+            + _fmt_json_f64(foa_energy)
+            + ',"ir_samples":'
+            + String(len(ir_l))
+            + "}",
         )
 
     def _handle_request_bytes(
@@ -9319,6 +10013,36 @@ struct McpServerV2(Movable, McpTransportHandler):
             if replayed[0]:
                 return _jsonrpc_ok(id_raw, _mcp_tool_result(replayed[1], is_error=False, structured=self._structured()))
 
+        # HARD Director DAG role allowlist & stage turn-budget enforcement (never advisory-only!)
+        var dir_opt = studio.app.resources.get_ptr[DirectorGraph]()
+        if dir_opt:
+            ref dgraph = dir_opt.value()[unsafe_offset=0]
+            var active_sid = dgraph.active_running_stage()
+            if active_sid >= 0:
+                var allow_chk = dgraph.check_tool_allowed(active_sid, tname)
+                if not allow_chk[0]:
+                    var forbid_json = (
+                        '{"ok":false,"forbidden_by_director":true,"stage_id":'
+                        + String(active_sid)
+                        + ',"tool":'
+                        + json_quote(tname)
+                        + ',"error":'
+                        + json_quote(allow_chk[1])
+                        + "}"
+                    )
+                    var fev = McpToolEvent(
+                        seq=ev_seq,
+                        tool_name=tname,
+                        params_json=args_str,
+                        result_json=forbid_json,
+                        elapsed_ms=0.0,
+                        ok=False,
+                        is_mutating=mutating,
+                        blocked_by_gate=True,
+                    )
+                    self._record_tool_event(fev^)
+                    return _jsonrpc_err(id_raw, MCP_ERR_FORBIDDEN, allow_chk[1])
+
         # `code.build_status` only finishes a build the gate already let through.
         var gate_ok = tname == "code.build_status" or self._consume_gate_allowance(tname, mutating, args_str)
         if not gate_ok:
@@ -9466,6 +10190,95 @@ struct McpServerV2(Movable, McpTransportHandler):
         return answered
 
 
+comptime MCP_ERR_FORBIDDEN: Int = -32003
+
+
+@no_inline
+def _post_loopback_ide_open(
+    bridge_url: String,
+    token: String,
+    safe_path: String,
+    line: Int,
+    col: Int,
+) -> Bool:
+    """Sends an authenticated HTTP POST `/api/ide/open` strictly to a loopback `127.0.0.1:<port>` dev-bridge."""
+    var rest = bridge_url
+    if rest.startswith("http://"):
+        var stripped = String(rest[byte=7:])
+        rest = stripped^
+    var slash = rest.find("/")
+    if slash >= 0:
+        var hostport = String(rest[byte=0:slash])
+        rest = hostport^
+    var colon = rest.find(":")
+    if colon <= 0:
+        return False
+    var host = String(rest[byte=0:colon])
+    if host != "127.0.0.1" and host != "localhost":
+        return False
+    var port_s = String(rest[byte = colon + 1 :])
+    var port = 0
+    for b in port_s.as_bytes():
+        if b < 48 or b > 57:
+            return False
+        port = port * 10 + Int(b - 48)
+    if port <= 0 or port > 65535:
+        return False
+
+    var sock = external_call["socket", Int32](Int32(2), Int32(1), Int32(0))  # AF_INET, SOCK_STREAM
+    if sock < 0:
+        return False
+    # Set 1s send/recv timeout (struct timeval { tv_sec=1, tv_usec=0 } = 16 bytes on 64-bit Linux)
+    var tv = List[UInt8](length=16, fill=0)
+    tv[0] = 1
+    _ = external_call["setsockopt", Int32](sock, Int32(1), Int32(20), tv.unsafe_ptr(), UInt32(16))  # SO_RCVTIMEO
+    _ = external_call["setsockopt", Int32](sock, Int32(1), Int32(21), tv.unsafe_ptr(), UInt32(16))  # SO_SNDTIMEO
+
+    var addr = List[UInt8](length=16, fill=0)
+    addr[0] = 2  # AF_INET (LE)
+    addr[1] = 0
+    addr[2] = UInt8((port >> 8) & 0xFF)
+    addr[3] = UInt8(port & 0xFF)
+    addr[4] = 127
+    addr[5] = 0
+    addr[6] = 0
+    addr[7] = 1
+    var cr = external_call["connect", Int32](sock, addr.unsafe_ptr(), UInt32(16))
+    if cr != 0:
+        _ = external_call["close", Int32](sock)
+        return False
+
+    var authority = "127.0.0.1:" + String(port)
+    var body = (
+        '{"path":' + json_quote(safe_path) + ',"line":' + String(line) + ',"col":' + String(col) + "}"
+    )
+    var req = (
+        "POST /api/ide/open HTTP/1.1\r\n"
+        + "Host: " + authority + "\r\n"
+        + "X-Flint-Token: " + token + "\r\n"
+        + "Content-Type: application/json\r\n"
+        + "Content-Length: " + String(body.byte_length()) + "\r\n"
+        + "Connection: close\r\n\r\n"
+        + body
+    )
+    var req_bytes = List[UInt8](capacity=req.byte_length())
+    for b in req.as_bytes():
+        req_bytes.append(b)
+    var sent_ok = send_span_bounded(Int(sock), Span(req_bytes), timeout_ms=1000, is_socket=True)
+    var ok = False
+    if sent_ok:
+        var resp_buf = List[UInt8](length=256, fill=0)
+        var rn = Int(external_call["read", Int64](sock, resp_buf.unsafe_ptr(), Int64(255)))
+        if rn > 0:
+            var resp_trim = List[UInt8](capacity=rn)
+            for ri in range(rn):
+                resp_trim.append(resp_buf[ri])
+            var head = String(unsafe_from_utf8=resp_trim)
+            ok = head.find(" 200 ") >= 0
+    _ = external_call["close", Int32](sock)
+    return ok
+
+
 @no_inline
 def _studio2_tool_is_mutating(tool_name: String) -> Bool:
     return (
@@ -9475,6 +10288,12 @@ def _studio2_tool_is_mutating(tool_name: String) -> Bool:
         or tool_name == "studio.gate_define"
         or tool_name == "studio.ratchet_verify"
         or tool_name == "brush.configure_and_stroke"
+        or tool_name == "world.build_recipe"
+        or tool_name == "world.erode_terrain"
+        or tool_name == "world.generate_wfc"
+        or tool_name == "gameplay.configure_entity"
+        or tool_name == "physics.make_destructible"
+        or tool_name == "audio.configure_spatial"
     )
 
 
@@ -9517,7 +10336,13 @@ def _studio2_augment_tools_list_json(base: String, structured: Bool) -> String:
     extra += ',{"name":"profiler.capture_frame_breakdown","description":"Returns live CPU/GPU frame timings, AaaRenderGraph VkQueryPool pass timings (AaaGpuPassTiming), OffsetAllocator VRAM aliasing savings (RgAliasingMetrics), and bottleneck summary.","inputSchema":{"type":"object","properties":{}}}'
     extra += ',{"name":"brush.configure_and_stroke","description":"Configures the Viewport Brush Suite (foliage, decal, sdf, ai_lasso) and applies deterministic world-space strokes.","inputSchema":{"type":"object","properties":{"mode":{"type":"string"},"radius_m":{"type":"number"},"strength":{"type":"number"},"subtractive":{"type":"boolean"},"prompt_hint":{"type":"string"},"points":{"type":"array"}}}}'
     extra += ',{"name":"brush.get_ai_region","description":"Returns the active painted 3D AI-region lasso bounding volume, polygon, and contained editor_ids for targeted agent scene dressing.","inputSchema":{"type":"object","properties":{}}}'
-    extra += ',{"name":"ide.open","description":"Opens a workspace-confined Mojo source location (path, line, col) in Studio CodeDrawer and emits an IDE Companion navigation payload.","inputSchema":{"type":"object","required":["path"],"properties":{"path":{"type":"string"},"line":{"type":"integer"},"col":{"type":"integer"},"open_external":{"type":"boolean"}}}}'
+    extra += ',{"name":"ide.open","description":"Opens a workspace-confined Mojo source location (path, line, col) in Studio CodeDrawer and forwards an authenticated HTTP POST to sketch_live.py /api/ide/open when connected.","inputSchema":{"type":"object","required":["path"],"properties":{"path":{"type":"string"},"line":{"type":"integer"},"col":{"type":"integer"},"open_external":{"type":"boolean"},"bridge_url":{"type":"string"},"bridge_token":{"type":"string"}}}}'
+    extra += ',{"name":"world.build_recipe","description":"Builds and evaluates a deterministic WorldRecipeGraph DAG (terrain, erosion, WFC settlement) into live Studio entities.","inputSchema":{"type":"object","properties":{"grid_size":{"type":"integer"},"cell_size_m":{"type":"number"},"amplitude_m":{"type":"number"},"droplets":{"type":"integer"},"wfc_nx":{"type":"integer"},"wfc_nz":{"type":"integer"},"seed":{"type":"integer"},"spawn":{"type":"boolean"}}}}'
+    extra += ',{"name":"world.erode_terrain","description":"Generates a TerrainField and runs hydraulic + thermal erosion, spawning the resulting live NativeMesh in Studio.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"grid_size":{"type":"integer"},"cell_size_m":{"type":"number"},"amplitude_m":{"type":"number"},"droplets":{"type":"integer"},"thermal_iters":{"type":"integer"},"seed":{"type":"integer"}}}}'
+    extra += ',{"name":"world.generate_wfc","description":"Runs 3D WfcGrid3D settlement Wave Function Collapse and spawns the merged architectural mesh into Studio.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"nx":{"type":"integer"},"ny":{"type":"integer"},"nz":{"type":"integer"},"cell_size":{"type":"number"},"seed":{"type":"integer"},"origin":{"type":"array"}}}}'
+    extra += ',{"name":"gameplay.configure_entity","description":"Attaches/configures flint.gameplay CombatStateComponent, HitboxComponent, HurtboxComponent, QuestLogComponent, and InventoryComponent on a live Studio entity.","inputSchema":{"type":"object","properties":{"entity_id":{"type":"integer"},"editor_id":{"type":"integer"},"max_hp":{"type":"number"},"max_stamina":{"type":"number"},"base_damage":{"type":"number"},"hitbox":{"type":"boolean"},"hurtbox":{"type":"boolean"},"quest_log":{"type":"boolean"},"quest_id":{"type":"string"},"inventory":{"type":"boolean"}}}}'
+    extra += ',{"name":"physics.make_destructible","description":"Fractures a Studio entity into Voronoi shards (fracture_box_voronoi), optionally testing a blast impulse and spawning shard meshes.","inputSchema":{"type":"object","properties":{"entity_id":{"type":"integer"},"editor_id":{"type":"integer"},"shard_count":{"type":"integer"},"density":{"type":"number"},"bond_strength":{"type":"number"},"blast_impulse":{"type":"number"},"spawn_shards":{"type":"boolean"},"seed":{"type":"integer"}}}}'
+    extra += ',{"name":"audio.configure_spatial","description":"Configures FOA Ambisonics BiomeSoundscapeGenerator weather and StereoPartitionedConvolver procedural room IR, registering live F6 tweaks.","inputSchema":{"type":"object","properties":{"wind":{"type":"number"},"rain":{"type":"number"},"biome_blend":{"type":"number"},"rt60_sec":{"type":"number"},"wet_mix":{"type":"number"},"seed":{"type":"integer"}}}}'
     if structured:
         extra = extra.replace('"inputSchema":', '"outputSchema":{"type":"object"},"inputSchema":')
     if base.endswith("]}"):
