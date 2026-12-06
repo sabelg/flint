@@ -1457,7 +1457,7 @@ struct MaterialFitConfig(Copyable, ImplicitlyCopyable, Movable):
         num_starts: Int = 5,
         steps: Int = 40,
         lr: Float32 = 0.06,
-        use_gpu: Bool = False,
+        use_gpu: Bool = True,
         light_dir: Vec3 = Vec3(0.35, 0.45, 0.82),
         light_intensity: Float32 = 1.35,
         ambient: Float32 = 0.25,
@@ -1683,7 +1683,7 @@ def fit_material_from_rgb(
     for s in range(cfg.num_starts):
         starts.append(_default_genome(s))
 
-    if cfg.use_gpu:
+    if cfg.use_gpu or Bool(shared_ctx):
         try:
             if shared_ctx:
                 return _fit_batched_gpu(shared_ctx.value(), starts, target_rgb, width, height, cfg, name)

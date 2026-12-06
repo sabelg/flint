@@ -254,16 +254,18 @@ struct _AsyncJobBox(Movable):
 
 
 def _run_motionbricks_job(ctx_addr: Int, _chunk: Int):
-    """Low-priority `JobPool` body executing MotionBricks or procedural fallback."""
+    """Low-priority `JobPool` body executing MotionBricks ONNX inference or procedural fallback."""
     ref box = Pointer[_AsyncJobBox, MutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
     if box.use_neural and box.model_ptr != 0:
         try:
             ref mb = Pointer[MotionBricks, MutAnyOrigin](unsafe_from_address=box.model_ptr)[unsafe_offset=0]
             var motion = mb.generate(box.context_poses, box.target_poses, box.cfg)
-            box.result_clip = mb_motion_to_neural_clip(motion, box.generation_id, True)
-            box.last_error = String()
-            box.status.store[ordering=Ordering.RELEASE](WORKER_READY)
-            return
+            if motion.num_frames() > 0:
+                box.result_clip = mb_motion_to_neural_clip(motion, box.generation_id, True)
+                box.last_error = String()
+                box.status.store[ordering=Ordering.RELEASE](WORKER_READY)
+                return
+            box.last_error = String("MotionBricks.generate returned 0 frames; falling back to procedural synthesis")
         except err:
             # Never crash live gameplay: fall back to deterministic procedural inbetween
             box.last_error = String(err)
@@ -274,6 +276,7 @@ def _run_motionbricks_job(ctx_addr: Int, _chunk: Int):
         box.fallback_frames,
         box.generation_id,
     )
+    box.result_clip.from_neural_model = False
     box.status.store[ordering=Ordering.RELEASE](WORKER_READY)
 
 
@@ -302,6 +305,7 @@ struct MotionBricksWorker(Movable):
     var jobs_completed: Int
     var neural_generations: Int
     var fallback_generations: Int
+    var last_from_neural_model: Bool
 
     def __init__(
         out self,
@@ -324,6 +328,7 @@ struct MotionBricksWorker(Movable):
         self.jobs_completed = 0
         self.neural_generations = 0
         self.fallback_generations = 0
+        self.last_from_neural_model = False
 
     def model_addr(self) -> Int:
         """Stable heap address of the pinned `MotionBricks` instance (0 when weights are absent)."""
@@ -434,6 +439,7 @@ struct MotionBricksWorker(Movable):
         box.owner_entity_bits = 0
         box.status.store[ordering=Ordering.RELEASE](WORKER_IDLE)
         self.jobs_completed += 1
+        self.last_from_neural_model = clip.from_neural_model
         if clip.from_neural_model:
             self.neural_generations += 1
         else:
@@ -445,9 +451,15 @@ struct MotionBricksWorker(Movable):
 
     def submit_async(mut self, mut pool: JobPool, mut comp: NeuralInbetweenComponent) -> Bool:
         """If `comp.needs_refill()`, dispatch an async low-priority `JobPool` task on slot 0."""
+        if pool.address == 0 or pool.workers <= 0:
+            return False
         if not self._prepare_slot(0, 0, comp):
             return False
         var handle = pool.create(_run_motionbricks_job, self.box_addr(0), chunks=1)
+        if handle == NO_JOB:
+            self.box_store[0].status.store[ordering=Ordering.RELEASE](WORKER_IDLE)
+            self.box_store[0].owner_entity_bits = 0
+            return False
         self.box_store[0].active_job = handle
         pool.submit(handle, priority=JOB_PRIO_LOW)
         return True
@@ -488,6 +500,8 @@ struct MotionBricksWorker(Movable):
         mut comp: NeuralInbetweenComponent,
     ) -> Bool:
         """Dispatch an async generation job for `entity_bits` into any free slot."""
+        if pool.address == 0 or pool.workers <= 0:
+            return False
         if self._find_entity_slot(entity_bits) >= 0:
             return False
         var slot = self._find_free_slot()
@@ -496,6 +510,10 @@ struct MotionBricksWorker(Movable):
         if not self._prepare_slot(slot, entity_bits, comp):
             return False
         var handle = pool.create(_run_motionbricks_job, self.box_addr(slot), chunks=1)
+        if handle == NO_JOB:
+            self.box_store[slot].status.store[ordering=Ordering.RELEASE](WORKER_IDLE)
+            self.box_store[slot].owner_entity_bits = 0
+            return False
         self.box_store[slot].active_job = handle
         pool.submit(handle, priority=JOB_PRIO_LOW)
         return True
@@ -545,6 +563,29 @@ struct MotionBricksWorker(Movable):
 # ---------------------------------------------------------------------------
 
 
+def pump_worker(mut worker: MotionBricksWorker, mut world: World, mut pool: JobPool) -> Int:
+    """Non-blocking per-frame pump: commits completed async clips and submits new refills when needed."""
+    var mask = world.bit_for[NeuralInbetweenComponent]()
+    var entities = world.query_entities(mask)
+    var committed = 0
+    for i in range(len(entities)):
+        var e = entities[i]
+        if not world.is_alive(e):
+            continue
+        var bits = e.to_bits()
+        var nm_opt = world.get_ptr_mut[NeuralInbetweenComponent](e)
+        if not nm_opt:
+            continue
+        ref nm = nm_opt.value()[unsafe_offset=0]
+        if not nm.enabled:
+            continue
+        if worker.poll_for_entity(pool, bits, nm):
+            committed += 1
+        if nm.needs_refill() and pool.workers > 0 and pool.address != 0:
+            _ = worker.submit_for_entity(pool, bits, nm)
+    return committed
+
+
 struct MotionBricksBridgeResource(Resource):
     """ECS `Resource` pumping all `NeuralInbetweenComponent` entities via `MotionBricksWorker`."""
 
@@ -554,6 +595,10 @@ struct MotionBricksBridgeResource(Resource):
     def __init__(out self, var worker: MotionBricksWorker):
         self.worker = worker^
 
+    def pump_worker(mut self, mut world: World, mut pool: JobPool) -> Int:
+        """Non-blocking frame pump: polls completed async jobs without blocking and submits new refills."""
+        return pump_worker(self.worker, world, pool)
+
     def pump_world(mut self, mut world: World, mut pool: JobPool, sync_fallback: Bool = False) -> Int:
         """Poll ready clips and submit new async refills for all `NeuralInbetweenComponent` entities."""
         var mask = world.bit_for[NeuralInbetweenComponent]()
@@ -561,6 +606,8 @@ struct MotionBricksBridgeResource(Resource):
         var committed = 0
         for i in range(len(entities)):
             var e = entities[i]
+            if not world.is_alive(e):
+                continue
             var bits = e.to_bits()
             var nm_opt = world.get_ptr_mut[NeuralInbetweenComponent](e)
             if not nm_opt:

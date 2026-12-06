@@ -25,7 +25,17 @@ from max.gpu.compute.mma import mma
 from max.gpu.host import DeviceBuffer, DeviceContext, HostBuffer
 from max.gpu.memory import AddressSpace
 from flint.core.math import Vec3
-from flint.ml.gpu import FP, TC_ACT_NONE, _dptr, launch_tc_matmul_dev, max_stream_handle
+from flint.ml.gpu import (
+    FP,
+    TC_ACT_NONE,
+    _dptr,
+    launch_reduce_bias_dev,
+    launch_reduce_sum_dev,
+    launch_tc_grad_w_dev,
+    launch_tc_matmul_dev,
+    launch_zero_f32_dev,
+    max_stream_handle,
+)
 from flint.ml.vk_interop import SharedGpuBuffer, SharedGpuTimeline
 
 # ---------------------------------------------------------------------------
@@ -437,6 +447,59 @@ def _tc_fused_hidden_layer(
     barrier()
 
 
+@always_inline
+def _encode_hash_grid_levels_bf16(
+    px: Float32,
+    py: Float32,
+    pz: Float32,
+    hash_table: FP,
+    hash_size: Int,
+    base_res: Float32,
+    growth: Float32,
+    start_lvl: Int,
+    end_lvl: Int,
+    sm_dst: Pointer[BFloat16, MutUntrackedOrigin, address_space=AddressSpace.SHARED],
+    dst_row: Int,
+):
+    """Trilinear hash-grid lookup for levels `[start_lvl, end_lvl)` directly into BF16 shared memory."""
+    var level_stride = hash_size * NRC_FEATURES_PER_LEVEL
+    var res = base_res
+    for _ in range(start_lvl):
+        res *= growth
+    for lvl in range(start_lvl, end_lvl):
+        var r = floor(res)
+        var sx = px * r
+        var sy = py * r
+        var sz = pz * r
+        var x0 = Int(floor(sx))
+        var y0 = Int(floor(sy))
+        var z0 = Int(floor(sz))
+        var fx = sx - Float32(x0)
+        var fy = sy - Float32(y0)
+        var fz = sz - Float32(z0)
+        var wx0 = Float32(1.0) - fx
+        var wy0 = Float32(1.0) - fy
+        var wz0 = Float32(1.0) - fz
+
+        var f0: Float32 = 0.0
+        var f1: Float32 = 0.0
+        var lbase = lvl * level_stride
+        for dz in range(2):
+            var wz = wz0 if dz == 0 else fz
+            for dy in range(2):
+                var wy = wy0 if dy == 0 else fy
+                for dx in range(2):
+                    var wx = wx0 if dx == 0 else fx
+                    var w = wx * wy * wz
+                    var h = _spatial_hash(x0 + dx, y0 + dy, z0 + dz, hash_size)
+                    var off = lbase + h * NRC_FEATURES_PER_LEVEL
+                    f0 += w * hash_table.unsafe_offset(off).unsafe_load()
+                    f1 += w * hash_table.unsafe_offset(off + 1).unsafe_load()
+        sm_dst[unsafe_offset=dst_row + lvl * 2] = BFloat16(f0)
+        sm_dst[unsafe_offset=dst_row + lvl * 2 + 1] = BFloat16(f1)
+        res *= growth
+
+
 def _nrc_tc_infer_gpu_kernel(
     queries: FP,     # [N * 10]
     hash_table: FP,  # [16 * hash_size * 2]
@@ -455,8 +518,9 @@ def _nrc_tc_infer_gpu_kernel(
 ):
     """Fully-fused 64-query warp-cooperative Tensor-Core `mma` TC-NRC inference kernel.
 
-    All 3 hidden layers (64->64->64->64) run entirely in shared memory via BF16 `mma`
-    16x8x16 Tensor Core instructions with zero intermediate activation VRAM traffic.
+    All 4 warps (128 threads) stay active across Stage 0 (split hash-grid + aux encoding),
+    Stages 1..3 (3x 64x64 BF16 `mma` hidden layers in shared memory), and Stage 4 (192-output
+    projection + softplus). Zero intermediate activation VRAM traffic.
     """
     var tid = Int(thread_idx.x)
     var block_row = Int(block_idx.x) * NRC_TC_TILE_ROWS
@@ -466,15 +530,22 @@ def _nrc_tc_infer_gpu_kernel(
     var sm_b = unsafe_stack_allocation[NRC_TC_TILE_ROWS * 64, BFloat16, address_space=AddressSpace.SHARED]()
     var sm_w = unsafe_stack_allocation[64 * 64, BFloat16, address_space=AddressSpace.SHARED]()
 
-    # Stage 0: Encode 64 queries (16-level spatial hash + 32-dim SH9/roughness aux) into `sm_a`.
-    if tid < NRC_TC_TILE_ROWS:
-        var q_idx = block_row + tid
-        var dst_row = tid * 64
-        if q_idx < nq:
-            var qb = q_idx * 10
-            var px = _clamp((queries.unsafe_offset(qb).unsafe_load() - bbox_min_x) * inv_extent_x, Float32(0.0), Float32(0.9999))
-            var py = _clamp((queries.unsafe_offset(qb + 1).unsafe_load() - bbox_min_y) * inv_extent_y, Float32(0.0), Float32(0.9999))
-            var pz = _clamp((queries.unsafe_offset(qb + 2).unsafe_load() - bbox_min_z) * inv_extent_z, Float32(0.0), Float32(0.9999))
+    # Stage 0: All 128 threads cooperatively encode 64 queries into `sm_a`:
+    #   Warps 0..1 (half == 0): hash levels 0..6 (56 lookups) + 32-dim SH9/roughness aux encoding.
+    #   Warps 2..3 (half == 1): hash levels 7..15 (72 lookups).
+    var q_local = tid & 63
+    var half = tid >> 6
+    var q_idx = block_row + q_local
+    var dst_row = q_local * 64
+    if q_idx < nq:
+        var qb = q_idx * 10
+        var px = _clamp((queries.unsafe_offset(qb).unsafe_load() - bbox_min_x) * inv_extent_x, Float32(0.0), Float32(0.9999))
+        var py = _clamp((queries.unsafe_offset(qb + 1).unsafe_load() - bbox_min_y) * inv_extent_y, Float32(0.0), Float32(0.9999))
+        var pz = _clamp((queries.unsafe_offset(qb + 2).unsafe_load() - bbox_min_z) * inv_extent_z, Float32(0.0), Float32(0.9999))
+        if half == 0:
+            _encode_hash_grid_levels_bf16(
+                px, py, pz, hash_table, Int(hash_size), base_res, growth, 0, 7, sm_a, dst_row
+            )
             var nx = queries.unsafe_offset(qb + 3).unsafe_load()
             var ny = queries.unsafe_offset(qb + 4).unsafe_load()
             var nz = queries.unsafe_offset(qb + 5).unsafe_load()
@@ -482,15 +553,19 @@ def _nrc_tc_infer_gpu_kernel(
             var vy = queries.unsafe_offset(qb + 7).unsafe_load()
             var vz = queries.unsafe_offset(qb + 8).unsafe_load()
             var rough = queries.unsafe_offset(qb + 9).unsafe_load()
-            var a0 = stack_allocation[NRC_INPUT_DIM, Float32]()
-            var a0p = FP(unsafe_from_address=Int(a0))
-            _encode_hash_grid_sample(px, py, pz, hash_table, Int(hash_size), base_res, growth, a0p)
-            _encode_aux_features(px, py, pz, nx, ny, nz, vx, vy, vz, rough, a0p.unsafe_offset(NRC_HASH_FEAT_DIM))
-            for i in range(NRC_INPUT_DIM):
-                sm_a[unsafe_offset=dst_row + i] = BFloat16(a0[unsafe_offset=i])
+            var aux = stack_allocation[NRC_AUX_FEAT_DIM, Float32]()
+            var auxp = FP(unsafe_from_address=Int(aux))
+            _encode_aux_features(px, py, pz, nx, ny, nz, vx, vy, vz, rough, auxp)
+            for i in range(NRC_AUX_FEAT_DIM):
+                sm_a[unsafe_offset=dst_row + NRC_HASH_FEAT_DIM + i] = BFloat16(aux[unsafe_offset=i])
         else:
-            for i in range(NRC_INPUT_DIM):
-                sm_a[unsafe_offset=dst_row + i] = BFloat16(0.0)
+            _encode_hash_grid_levels_bf16(
+                px, py, pz, hash_table, Int(hash_size), base_res, growth, 7, NRC_NUM_LEVELS, sm_a, dst_row
+            )
+    else:
+        var base_z = dst_row + half * 32
+        for i in range(32):
+            sm_a[unsafe_offset=base_z + i] = BFloat16(0.0)
     barrier()
 
     # Stages 1..3: Fused Tensor-Core `mma` hidden layers in shared memory (zero VRAM writes).
@@ -498,18 +573,20 @@ def _nrc_tc_infer_gpu_kernel(
     _tc_fused_hidden_layer(tid, sm_b, sm_a, sm_w, mlp_params, _OFF_W1, _OFF_B1)
     _tc_fused_hidden_layer(tid, sm_a, sm_b, sm_w, mlp_params, _OFF_W2, _OFF_B2)
 
-    # Stage 4: Output projection 64 -> 3 + softplus non-negative RGB irradiance.
-    if tid < NRC_TC_TILE_ROWS:
-        var q_idx = block_row + tid
-        if q_idx < nq:
-            var src_row = tid * 64
-            var ob = q_idx * 3
-            for o in range(NRC_OUTPUT_DIM):
-                var acc = mlp_params.unsafe_offset(_OFF_B3 + o).unsafe_load()
-                var wb = _OFF_W3 + o * NRC_HIDDEN_DIM
-                for i in range(NRC_HIDDEN_DIM):
-                    acc += mlp_params.unsafe_offset(wb + i).unsafe_load() * Float32(sm_b[unsafe_offset=src_row + i])
-                out_rgb.unsafe_offset(ob + o).unsafe_store(_softplus(acc))
+    # Stage 4: All 128 threads cooperatively compute 64 * 3 = 192 RGB outputs + softplus.
+    var out_idx = tid
+    while out_idx < NRC_TC_TILE_ROWS * NRC_OUTPUT_DIM:
+        var oq_local = out_idx // NRC_OUTPUT_DIM
+        var o = out_idx % NRC_OUTPUT_DIM
+        var oq_idx = block_row + oq_local
+        if oq_idx < nq:
+            var src_row = oq_local * 64
+            var acc = mlp_params.unsafe_offset(_OFF_B3 + o).unsafe_load()
+            var wb = _OFF_W3 + o * NRC_HIDDEN_DIM
+            for i in range(NRC_HIDDEN_DIM):
+                acc += mlp_params.unsafe_offset(wb + i).unsafe_load() * Float32(sm_b[unsafe_offset=src_row + i])
+            out_rgb.unsafe_offset(oq_idx * 3 + o).unsafe_store(_softplus(acc))
+        out_idx += NRC_TC_THREADS
 
 
 def _nrc_zero_f32_gpu_kernel(buf: FP, n: Int32):
@@ -621,83 +698,6 @@ def _nrc_relu_bwd_gpu_kernel(da_in: FP, z_in: FP, dz_out: FP, n: Int32):
         dz_out.unsafe_offset(i).unsafe_store(da_in.unsafe_offset(i).unsafe_load() if zv > Float32(0.0) else Float32(0.0))
 
 
-def _nrc_tc_grad_w_gpu_kernel(
-    dz: FP,     # [B, M]
-    a_in: FP,   # [B, N]
-    dw_out: FP, # [M, N]
-    b_i: Int32,
-    m_i: Int32,
-    n_i: Int32,
-):
-    """Warp-cooperative BF16 Tensor-Core `mma` weight gradient `dW[M, N] = dZ[B, M]^T @ A[B, N]`."""
-    var b = Int(b_i)
-    var m = Int(m_i)
-    var n = Int(n_i)
-    var thread = Int(global_idx.x)
-    var lane = thread % 32
-    var tile = thread // 32
-    var tiles_n = (n + 7) // 8
-    var row = 16 * (tile // tiles_n)
-    var col = 8 * (tile % tiles_n)
-    if row >= m:
-        return
-
-    comptime if is_nvidia_gpu():
-        var acc = SIMD[DType.float32, 4](0)
-        var group = lane // 4
-        var pair = 2 * (lane % 4)
-        for first in range(0, b, 16):
-            var af = SIMD[DType.bfloat16, 8](0)
-            var bf = SIMD[DType.bfloat16, 4](0)
-            comptime for j in range(8):
-                var r = row + group + 8 * ((j // 2) % 2)
-                var inner = first + pair + (j % 2) + 8 * (j // 4)
-                if r < m and inner < b:
-                    af[j] = BFloat16(dz.unsafe_offset(inner * m + r).unsafe_load())
-            comptime for j in range(4):
-                var inner = first + pair + (j % 2) + 8 * (j // 2)
-                var cc = col + group
-                if cc < n and inner < b:
-                    bf[j] = BFloat16(a_in.unsafe_offset(inner * n + cc).unsafe_load())
-            var prev = acc
-            mma(acc, af, bf, prev)
-        comptime for j in range(4):
-            var r = row + group + 8 * (j // 2)
-            var cc = col + pair + (j % 2)
-            if r < m and cc < n:
-                dw_out.unsafe_offset(r * n + cc).unsafe_store(acc[j])
-    else:
-        for j in range(lane, 128, 32):
-            var r = row + j // 8
-            var cc = col + j % 8
-            if r < m and cc < n:
-                var s: Float32 = 0.0
-                for kk in range(b):
-                    s += dz.unsafe_offset(kk * m + r).unsafe_load() * a_in.unsafe_offset(kk * n + cc).unsafe_load()
-                dw_out.unsafe_offset(r * n + cc).unsafe_store(s)
-
-
-def _nrc_reduce_bias_gpu_kernel(dz: FP, db_out: FP, b_i: Int32, cols_i: Int32):
-    var col = Int(global_idx.x)
-    var cols = Int(cols_i)
-    if col >= cols:
-        return
-    var acc: Float32 = 0.0
-    var b = Int(b_i)
-    for r in range(b):
-        acc += dz.unsafe_offset(r * cols + col).unsafe_load()
-    db_out.unsafe_offset(col).unsafe_store(acc)
-
-
-def _nrc_reduce_loss_gpu_kernel(per_sample: FP, out_scalar: FP, n_i: Int32):
-    if Int(global_idx.x) != 0:
-        return
-    var acc: Float32 = 0.0
-    for i in range(Int(n_i)):
-        acc += per_sample.unsafe_offset(i).unsafe_load()
-    out_scalar.unsafe_offset(0).unsafe_store(acc)
-
-
 def _nrc_hash_grad_scatter_gpu_kernel(
     samples: FP,    # [N * 14]
     da0: FP,        # [N * 64]
@@ -774,7 +774,7 @@ def _nrc_adam_ema_gpu_kernel(
     ema_decay: Float32,
     skip_zero_grad: Int32,
 ):
-    """GPU-resident Adam + EMA weight update (dense for MLP, sparse-skipping for spatial hash grid)."""
+    """GPU-resident dense Adam + EMA weight update for MLP parameters."""
     var i = Int(global_idx.x)
     if i >= Int(n_i):
         return
@@ -795,6 +795,45 @@ def _nrc_adam_ema_gpu_kernel(
     w_ema.unsafe_offset(i).unsafe_store(ema_decay * prev_ema + (Float32(1.0) - ema_decay) * updated)
     if skip_zero_grad != 0:
         grad_buf.unsafe_offset(i).unsafe_store(Float32(0.0))
+
+
+def _nrc_hash_adam_ema_gpu_kernel(
+    h_live: FP,
+    h_ema: FP,
+    m_buf: FP,
+    v_buf: FP,
+    grad_buf: FP,
+    steps_buf: FP,
+    n_i: Int32,
+    lr: Float32,
+    ema_decay: Float32,
+):
+    """GPU-resident sparse Adam + EMA for spatial hash grid with per-entry step bias correction."""
+    var i = Int(global_idx.x)
+    if i >= Int(n_i):
+        return
+    var g_raw = grad_buf.unsafe_offset(i).unsafe_load()
+    if g_raw == Float32(0.0):
+        return
+    var g = _clamp(g_raw, Float32(-10.0), Float32(10.0))
+    var beta1: Float32 = 0.9
+    var beta2: Float32 = 0.99
+    var eps: Float32 = 1.0e-8
+    var ts = steps_buf.unsafe_offset(i).unsafe_load() + Float32(1.0)
+    steps_buf.unsafe_offset(i).unsafe_store(ts)
+    var clamped_ts = min(ts, Float32(1000.0))
+    # log(0.9) = -0.10536051565, log(0.99) = -0.01005033585
+    var inv_b1 = Float32(1.0) / max(Float32(1.0e-6), Float32(1.0) - exp(clamped_ts * Float32(-0.10536051565)))
+    var inv_b2 = Float32(1.0) / max(Float32(1.0e-6), Float32(1.0) - exp(clamped_ts * Float32(-0.01005033585)))
+    var m = beta1 * m_buf.unsafe_offset(i).unsafe_load() + (Float32(1.0) - beta1) * g
+    var v = beta2 * v_buf.unsafe_offset(i).unsafe_load() + (Float32(1.0) - beta2) * g * g
+    m_buf.unsafe_offset(i).unsafe_store(m)
+    v_buf.unsafe_offset(i).unsafe_store(v)
+    var updated = h_live.unsafe_offset(i).unsafe_load() - lr * (m * inv_b1) / (sqrt(v * inv_b2) + eps)
+    h_live.unsafe_offset(i).unsafe_store(updated)
+    var prev_ema = h_ema.unsafe_offset(i).unsafe_load()
+    h_ema.unsafe_offset(i).unsafe_store(ema_decay * prev_ema + (Float32(1.0) - ema_decay) * updated)
+    grad_buf.unsafe_offset(i).unsafe_store(Float32(0.0))
 
 
 # ---------------------------------------------------------------------------
@@ -843,6 +882,7 @@ struct NeuralRadianceCache(Movable):
     var d_hash_m: Optional[DeviceBuffer[DType.float32]]
     var d_hash_v: Optional[DeviceBuffer[DType.float32]]
     var d_hash_grad: Optional[DeviceBuffer[DType.float32]]
+    var d_hash_steps: Optional[DeviceBuffer[DType.float32]]
     var h_hash: Optional[HostBuffer[DType.float32]]
     var h_mlp: Optional[HostBuffer[DType.float32]]
     var d_q: Optional[DeviceBuffer[DType.float32]]
@@ -924,6 +964,7 @@ struct NeuralRadianceCache(Movable):
         self.d_hash_m = None
         self.d_hash_v = None
         self.d_hash_grad = None
+        self.d_hash_steps = None
         self.h_hash = None
         self.h_mlp = None
         self.d_q = None
@@ -974,6 +1015,7 @@ struct NeuralRadianceCache(Movable):
         self.d_hash_m = None
         self.d_hash_v = None
         self.d_hash_grad = None
+        self.d_hash_steps = None
         self.h_hash = None
         self.h_mlp = None
         self.d_q = None
@@ -1142,6 +1184,7 @@ struct NeuralRadianceCache(Movable):
             self.d_hash_m = ctx.enqueue_create_buffer[DType.float32](htotal)
             self.d_hash_v = ctx.enqueue_create_buffer[DType.float32](htotal)
             self.d_hash_grad = ctx.enqueue_create_buffer[DType.float32](htotal)
+            self.d_hash_steps = ctx.enqueue_create_buffer[DType.float32](htotal)
             ctx.synchronize()
             self.gpu_weights_dirty = True
         if self.gpu_weights_dirty:
@@ -1181,6 +1224,10 @@ struct NeuralRadianceCache(Movable):
             )
             ctx.enqueue_function[_nrc_zero_f32_gpu_kernel](
                 _dptr(self.d_hash_grad.value()), Int32(htotal),
+                grid_dim=(htotal + b - 1) // b, block_dim=b,
+            )
+            ctx.enqueue_function[_nrc_zero_f32_gpu_kernel](
+                _dptr(self.d_hash_steps.value()), Int32(htotal),
                 grid_dim=(htotal + b - 1) // b, block_dim=b,
             )
             self.gpu_weights_dirty = False
@@ -1430,55 +1477,41 @@ struct NeuralRadianceCache(Movable):
             p_a3, m_live, d_samples, p_da3, p_dz4, p_loss_v, Int32(n),
             grid_dim=grid_s, block_dim=blk,
         )
-        ctx.enqueue_function[_nrc_reduce_loss_gpu_kernel](p_loss_v, p_loss_s, Int32(n), grid_dim=1, block_dim=1)
+        launch_reduce_sum_dev(ctx, p_loss_v, p_loss_s, 0, n, Float32(1.0), zero_first=True)
+        launch_zero_f32_dev(ctx, m_grad, NRC_MLP_PARAM_COUNT)
 
-        # 4. Backward Layer 3 (`dW3 = dZ4^T @ A3`, `dB3 = sum(dZ4)`) via Tensor Cores
-        var w3_warps = ((NRC_OUTPUT_DIM + 15) // 16) * ((NRC_HIDDEN_DIM + 7) // 8)
-        ctx.enqueue_function[_nrc_tc_grad_w_gpu_kernel](
-            p_dz4, p_a3, m_grad.unsafe_offset(_OFF_W3), Int32(n), Int32(NRC_OUTPUT_DIM), Int32(NRC_HIDDEN_DIM),
-            grid_dim=(w3_warps * 32 + 127) // 128, block_dim=128,
+        # 4. Backward Layer 3 (`dW3 = dZ4^T @ A3`, `dB3 = sum(dZ4)`) via Split-K Tensor Cores & parallel warp reduction
+        launch_tc_grad_w_dev(
+            ctx, p_dz4, p_a3, m_grad.unsafe_offset(_OFF_W3), n, NRC_OUTPUT_DIM, NRC_HIDDEN_DIM, zero_first=False,
         )
-        ctx.enqueue_function[_nrc_reduce_bias_gpu_kernel](
-            p_dz4, m_grad.unsafe_offset(_OFF_B3), Int32(n), Int32(NRC_OUTPUT_DIM), grid_dim=1, block_dim=32,
-        )
+        launch_reduce_bias_dev(ctx, p_dz4, m_grad.unsafe_offset(_OFF_B3), n, NRC_OUTPUT_DIM, zero_first=False)
 
         # 5. Backward Layer 2 (`dZ3 = dA3 * (Z3 > 0)`, `dW2 = dZ3^T @ A2`, `dA2 = dZ3 @ W2`)
-        var h_warps = ((NRC_HIDDEN_DIM + 15) // 16) * ((NRC_HIDDEN_DIM + 7) // 8)
-        var h_grid_w = (h_warps * 32 + 127) // 128
         ctx.enqueue_function[_nrc_relu_bwd_gpu_kernel](p_da3, p_z3, p_dz3, Int32(n_hid_elems), grid_dim=grid_h, block_dim=blk)
-        ctx.enqueue_function[_nrc_tc_grad_w_gpu_kernel](
-            p_dz3, p_a2, m_grad.unsafe_offset(_OFF_W2), Int32(n), Int32(NRC_HIDDEN_DIM), Int32(NRC_HIDDEN_DIM),
-            grid_dim=h_grid_w, block_dim=128,
+        launch_tc_grad_w_dev(
+            ctx, p_dz3, p_a2, m_grad.unsafe_offset(_OFF_W2), n, NRC_HIDDEN_DIM, NRC_HIDDEN_DIM, zero_first=False,
         )
-        ctx.enqueue_function[_nrc_reduce_bias_gpu_kernel](
-            p_dz3, m_grad.unsafe_offset(_OFF_B2), Int32(n), Int32(NRC_HIDDEN_DIM), grid_dim=1, block_dim=64,
-        )
+        launch_reduce_bias_dev(ctx, p_dz3, m_grad.unsafe_offset(_OFF_B2), n, NRC_HIDDEN_DIM, zero_first=False)
         launch_tc_matmul_dev[False](
             ctx, p_dz3, m_live.unsafe_offset(_OFF_W2), p_da2, p_da2, False, n, NRC_HIDDEN_DIM, NRC_HIDDEN_DIM, TC_ACT_NONE,
         )
 
         # 6. Backward Layer 1 (`dZ2 = dA2 * (Z2 > 0)`, `dW1 = dZ2^T @ A1`, `dA1 = dZ2 @ W1`)
         ctx.enqueue_function[_nrc_relu_bwd_gpu_kernel](p_da2, p_z2, p_dz2, Int32(n_hid_elems), grid_dim=grid_h, block_dim=blk)
-        ctx.enqueue_function[_nrc_tc_grad_w_gpu_kernel](
-            p_dz2, p_a1, m_grad.unsafe_offset(_OFF_W1), Int32(n), Int32(NRC_HIDDEN_DIM), Int32(NRC_HIDDEN_DIM),
-            grid_dim=h_grid_w, block_dim=128,
+        launch_tc_grad_w_dev(
+            ctx, p_dz2, p_a1, m_grad.unsafe_offset(_OFF_W1), n, NRC_HIDDEN_DIM, NRC_HIDDEN_DIM, zero_first=False,
         )
-        ctx.enqueue_function[_nrc_reduce_bias_gpu_kernel](
-            p_dz2, m_grad.unsafe_offset(_OFF_B1), Int32(n), Int32(NRC_HIDDEN_DIM), grid_dim=1, block_dim=64,
-        )
+        launch_reduce_bias_dev(ctx, p_dz2, m_grad.unsafe_offset(_OFF_B1), n, NRC_HIDDEN_DIM, zero_first=False)
         launch_tc_matmul_dev[False](
             ctx, p_dz2, m_live.unsafe_offset(_OFF_W1), p_da1, p_da1, False, n, NRC_HIDDEN_DIM, NRC_HIDDEN_DIM, TC_ACT_NONE,
         )
 
         # 7. Backward Layer 0 (`dZ1 = dA1 * (Z1 > 0)`, `dW0 = dZ1^T @ A0`, `dA0 = dZ1 @ W0`)
         ctx.enqueue_function[_nrc_relu_bwd_gpu_kernel](p_da1, p_z1, p_dz1, Int32(n_hid_elems), grid_dim=grid_h, block_dim=blk)
-        ctx.enqueue_function[_nrc_tc_grad_w_gpu_kernel](
-            p_dz1, p_a0, m_grad.unsafe_offset(_OFF_W0), Int32(n), Int32(NRC_HIDDEN_DIM), Int32(NRC_INPUT_DIM),
-            grid_dim=h_grid_w, block_dim=128,
+        launch_tc_grad_w_dev(
+            ctx, p_dz1, p_a0, m_grad.unsafe_offset(_OFF_W0), n, NRC_HIDDEN_DIM, NRC_INPUT_DIM, zero_first=False,
         )
-        ctx.enqueue_function[_nrc_reduce_bias_gpu_kernel](
-            p_dz1, m_grad.unsafe_offset(_OFF_B0), Int32(n), Int32(NRC_HIDDEN_DIM), grid_dim=1, block_dim=64,
-        )
+        launch_reduce_bias_dev(ctx, p_dz1, m_grad.unsafe_offset(_OFF_B0), n, NRC_HIDDEN_DIM, zero_first=False)
         launch_tc_matmul_dev[False](
             ctx, p_dz1, m_live.unsafe_offset(_OFF_W0), p_da0, p_da0, False, n, NRC_HIDDEN_DIM, NRC_INPUT_DIM, TC_ACT_NONE,
         )
@@ -1491,7 +1524,7 @@ struct NeuralRadianceCache(Movable):
             grid_dim=grid_s, block_dim=blk,
         )
 
-        # 9. GPU-resident Adam + EMA update for MLP weights and touched hash-grid entries
+        # 9. GPU-resident Adam + EMA update for MLP weights and per-entry-step sparse hash-grid entries
         var beta1: Float32 = 0.9
         var beta2: Float32 = 0.99
         var b1_pow = Float32(1.0)
@@ -1509,9 +1542,10 @@ struct NeuralRadianceCache(Movable):
             grid_dim=(NRC_MLP_PARAM_COUNT + ub - 1) // ub, block_dim=ub,
         )
         var htotal = len(self.hash_live)
-        ctx.enqueue_function[_nrc_adam_ema_gpu_kernel](
-            h_live, h_ema, _dptr(self.d_hash_m.value()), _dptr(self.d_hash_v.value()), _dptr(self.d_hash_grad.value()),
-            Int32(htotal), lr * Float32(2.0), inv_b1, inv_b2, self.ema_decay, Int32(1),
+        ctx.enqueue_function[_nrc_hash_adam_ema_gpu_kernel](
+            h_live, h_ema, _dptr(self.d_hash_m.value()), _dptr(self.d_hash_v.value()),
+            _dptr(self.d_hash_grad.value()), _dptr(self.d_hash_steps.value()),
+            Int32(htotal), lr * Float32(2.0), self.ema_decay,
             grid_dim=(htotal + ub - 1) // ub, block_dim=ub,
         )
         if sync:

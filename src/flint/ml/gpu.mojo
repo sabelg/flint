@@ -8,6 +8,7 @@ pool of device buffers (`alloc` / `release`), so a chain of GPU ops never touche
 `OnnxModel` downloads a value only when a CPU op reads it (`download`, one synchronisation).
 """
 
+from std.atomic import Atomic
 from std.collections import Dict
 from std.ffi import external_call
 from std.math import exp, erf, tanh, sqrt
@@ -15,6 +16,7 @@ from std.sys import is_nvidia_gpu
 from max.gpu import global_idx, thread_idx, block_idx, barrier
 from max.gpu.compute.mma import mma
 from max.gpu.memory import AddressSpace
+from max.gpu.primitives.warp import shuffle_down
 from max.gpu.host import DeviceContext, DeviceBuffer, HostBuffer
 from max.gpu.host._nvidia_cuda import CUDA
 from max.gpu.host._amdgpu_hip import HIP
@@ -677,6 +679,302 @@ def launch_tc_matmul_dev[
         Int32(1 if has_bias else 0),
         act_mode,
         grid_dim=(threads + 127) // 128,
+        block_dim=128,
+    )
+
+
+comptime REDUCE_BLOCK: Int = 128
+comptime REDUCE_WARPS: Int = REDUCE_BLOCK // 32  # 4
+
+
+@always_inline
+def _atomic_add_f32(dst: FP, val: Float32):
+    """Atomic float32 addition on GPU device memory."""
+    _ = Pointer[Atomic[Float32], MutAnyOrigin](
+        unsafe_from_address=Int(dst)
+    )[unsafe_offset=0].fetch_add(val)
+
+
+@always_inline
+def _block_reduce_sum_128(tid: Int, var val: Float32) -> Float32:
+    """Warp-shuffle (`shuffle_down`) + shared-memory tree sum across 128 threads."""
+    comptime if is_nvidia_gpu():
+        var sh = stack_allocation[REDUCE_WARPS, Float32, address_space=AddressSpace.SHARED]()
+        var lane = tid & 31
+        var warp_id = tid >> 5
+        comptime for step in range(5):
+            val += shuffle_down(val, UInt32(16 >> step))
+        if lane == 0:
+            sh[unsafe_offset=warp_id] = val
+        barrier()
+        var block_sum: Float32 = 0.0
+        if warp_id == 0:
+            block_sum = sh[unsafe_offset=lane] if lane < REDUCE_WARPS else Float32(0.0)
+            comptime for step in range(3, 5):  # offsets 2, 1 for 4 warps
+                block_sum += shuffle_down(block_sum, UInt32(16 >> step))
+        return block_sum
+    else:
+        var sh = stack_allocation[REDUCE_BLOCK, Float32, address_space=AddressSpace.SHARED]()
+        sh[unsafe_offset=tid] = val
+        barrier()
+        var stride = REDUCE_BLOCK // 2
+        while stride > 0:
+            if tid < stride:
+                sh[unsafe_offset=tid] = sh[unsafe_offset=tid] + sh[unsafe_offset=tid + stride]
+            barrier()
+            stride //= 2
+        return sh[unsafe_offset=0]
+
+
+def _gpu_zero_f32_kernel(buf: FP, n_i: Int32):
+    var i = Int(global_idx.x)
+    if i < Int(n_i):
+        buf.unsafe_offset(i).unsafe_store(Float32(0.0))
+
+
+def launch_zero_f32_dev(ctx: DeviceContext, buf: FP, n: Int) raises:
+    """Zero `n` float32 elements on GPU."""
+    if n <= 0:
+        return
+    var blk = 32 if n <= 32 else 128
+    ctx.enqueue_function[_gpu_zero_f32_kernel](
+        buf,
+        Int32(n),
+        grid_dim=(n + blk - 1) // blk,
+        block_dim=blk,
+    )
+
+
+def _gpu_reduce_sum_parallel_kernel(
+    vec: FP,
+    out_slot: FP,
+    slot_idx: Int32,
+    n_i: Int32,
+    scale: Float32,
+    grid_blocks: Int32,
+):
+    """Multi-block warp-shuffle + shared-memory parallel vector sum reduction."""
+    var tid = Int(thread_idx.x)
+    var bid = Int(block_idx.x)
+    var n = Int(n_i)
+    var stride = Int(grid_blocks) * REDUCE_BLOCK
+    var acc: Float32 = 0.0
+    var i = bid * REDUCE_BLOCK + tid
+    while i < n:
+        acc += vec.unsafe_offset(i).unsafe_load()
+        i += stride
+    var bsum = _block_reduce_sum_128(tid, acc)
+    if tid == 0:
+        if Int(grid_blocks) == 1:
+            out_slot.unsafe_offset(Int(slot_idx)).unsafe_store(bsum * scale)
+        else:
+            _atomic_add_f32(out_slot.unsafe_offset(Int(slot_idx)), bsum * scale)
+
+
+def launch_reduce_sum_dev(
+    ctx: DeviceContext,
+    vec: FP,
+    out_slot: FP,
+    slot_idx: Int,
+    n: Int,
+    scale: Float32 = Float32(1.0),
+    zero_first: Bool = True,
+) raises:
+    """Parallel multi-block warp-shuffle reduction `out_slot[slot_idx] = sum(vec[0..n-1]) * scale`."""
+    if n <= 0:
+        if zero_first:
+            launch_zero_f32_dev(ctx, out_slot.unsafe_offset(slot_idx), 1)
+        return
+    var blocks = max(1, min(64, (n + REDUCE_BLOCK - 1) // REDUCE_BLOCK))
+    if blocks > 1 and zero_first:
+        launch_zero_f32_dev(ctx, out_slot.unsafe_offset(slot_idx), 1)
+    ctx.enqueue_function[_gpu_reduce_sum_parallel_kernel](
+        vec,
+        out_slot,
+        Int32(slot_idx),
+        Int32(n),
+        scale,
+        Int32(blocks),
+        grid_dim=blocks,
+        block_dim=REDUCE_BLOCK,
+    )
+
+
+def _gpu_reduce_bias_parallel_kernel(
+    dz: FP,
+    db_out: FP,
+    b_i: Int32,
+    cols_i: Int32,
+    slices_i: Int32,
+):
+    """Multi-block warp-shuffle + shared-memory parallel 2D column/bias reduction `dB[cols] = sum_r dZ[r, cols]`."""
+    var bid = Int(block_idx.x)
+    var tid = Int(thread_idx.x)
+    var b = Int(b_i)
+    var cols = Int(cols_i)
+    var slices = Int(slices_i)
+    var col = bid // slices
+    var sl = bid % slices
+    if col >= cols:
+        return
+    var rows_per_slice = (b + slices - 1) // slices
+    var r_start = sl * rows_per_slice
+    var r_end = min(b, r_start + rows_per_slice)
+    var acc: Float32 = 0.0
+    var r = r_start + tid
+    while r < r_end:
+        acc += dz.unsafe_offset(r * cols + col).unsafe_load()
+        r += REDUCE_BLOCK
+    var bsum = _block_reduce_sum_128(tid, acc)
+    if tid == 0:
+        if slices == 1:
+            db_out.unsafe_offset(col).unsafe_store(bsum)
+        else:
+            _atomic_add_f32(db_out.unsafe_offset(col), bsum)
+
+
+def launch_reduce_bias_dev(
+    ctx: DeviceContext,
+    dz: FP,
+    db_out: FP,
+    b: Int,
+    cols: Int,
+    zero_first: Bool = True,
+) raises:
+    """Parallel multi-block warp-shuffle 2D column reduction `db_out[0..cols-1] = sum_{r=0..b-1} dz[r, c]`."""
+    if cols <= 0:
+        return
+    if b <= 0:
+        if zero_first:
+            launch_zero_f32_dev(ctx, db_out, cols)
+        return
+    var max_slices_for_cols = max(1, 2048 // max(1, cols))
+    var slices = max(1, min(64, min(max_slices_for_cols, (b + REDUCE_BLOCK - 1) // REDUCE_BLOCK)))
+    if slices > 1 and zero_first:
+        launch_zero_f32_dev(ctx, db_out, cols)
+    ctx.enqueue_function[_gpu_reduce_bias_parallel_kernel](
+        dz,
+        db_out,
+        Int32(b),
+        Int32(cols),
+        Int32(slices),
+        grid_dim=cols * slices,
+        block_dim=REDUCE_BLOCK,
+    )
+
+
+def _tc_grad_w_splitk_kernel(
+    dz: FP,      # [B, M]
+    a_in: FP,    # [B, N]
+    dw_out: FP,  # [M, N]
+    b_i: Int32,
+    m_i: Int32,
+    n_i: Int32,
+    split_k_i: Int32,
+):
+    """Split-K warp-cooperative BF16 Tensor-Core `mma` weight gradient `dW[M, N] = dZ[B, M]^T @ A[B, N]`."""
+    var b = Int(b_i)
+    var m = Int(m_i)
+    var n = Int(n_i)
+    var split_k = Int(split_k_i)
+    var thread = Int(global_idx.x)
+    var lane = thread & 31
+    var warp_id = thread >> 5
+    var tiles_m = (m + 15) // 16
+    var tiles_n = (n + 7) // 8
+    var out_warps = tiles_m * tiles_n
+    if warp_id >= out_warps * split_k:
+        return
+    var ks = warp_id // out_warps
+    var tile = warp_id % out_warps
+    var row = 16 * (tile // tiles_n)
+    var col = 8 * (tile % tiles_n)
+    if row >= m:
+        return
+
+    var k_tiles = (b + 15) // 16
+    var tiles_per_split = (k_tiles + split_k - 1) // split_k
+    var k_start = ks * tiles_per_split * 16
+    var k_end = min(b, (ks + 1) * tiles_per_split * 16)
+    if k_start >= b:
+        return
+
+    comptime if is_nvidia_gpu():
+        var acc = SIMD[DType.float32, 4](0)
+        var group = lane // 4
+        var pair = 2 * (lane % 4)
+        for first in range(k_start, k_end, 16):
+            var af = SIMD[DType.bfloat16, 8](0)
+            var bf = SIMD[DType.bfloat16, 4](0)
+            comptime for j in range(8):
+                var r = row + group + 8 * ((j // 2) % 2)
+                var inner = first + pair + (j % 2) + 8 * (j // 4)
+                if r < m and inner < k_end:
+                    af[j] = BFloat16(dz.unsafe_offset(inner * m + r).unsafe_load())
+            comptime for j in range(4):
+                var inner = first + pair + (j % 2) + 8 * (j // 2)
+                var cc = col + group
+                if cc < n and inner < k_end:
+                    bf[j] = BFloat16(a_in.unsafe_offset(inner * n + cc).unsafe_load())
+            var prev = acc
+            mma(acc, af, bf, prev)
+        comptime for j in range(4):
+            var r = row + group + 8 * (j // 2)
+            var cc = col + pair + (j % 2)
+            if r < m and cc < n:
+                if split_k == 1:
+                    dw_out.unsafe_offset(r * n + cc).unsafe_store(acc[j])
+                else:
+                    _atomic_add_f32(dw_out.unsafe_offset(r * n + cc), acc[j])
+    else:
+        for j in range(lane, 128, 32):
+            var r = row + j // 8
+            var cc = col + j % 8
+            if r < m and cc < n:
+                var s: Float32 = 0.0
+                for kk in range(k_start, k_end):
+                    s += dz.unsafe_offset(kk * m + r).unsafe_load() * a_in.unsafe_offset(kk * n + cc).unsafe_load()
+                if split_k == 1:
+                    dw_out.unsafe_offset(r * n + cc).unsafe_store(s)
+                else:
+                    _atomic_add_f32(dw_out.unsafe_offset(r * n + cc), s)
+
+
+def launch_tc_grad_w_dev(
+    ctx: DeviceContext,
+    dz: FP,
+    a_in: FP,
+    dw_out: FP,
+    b: Int,
+    m: Int,
+    n: Int,
+    zero_first: Bool = True,
+) raises:
+    """Launch Split-K BF16 Tensor-Core `mma` weight gradient `dW[m, n] = dZ[b, m]^T @ A[b, n]`."""
+    if m <= 0 or n <= 0:
+        return
+    if b <= 0:
+        if zero_first:
+            launch_zero_f32_dev(ctx, dw_out, m * n)
+        return
+    var out_warps = ((m + 15) // 16) * ((n + 7) // 8)
+    var min_k_per_split = 32 if out_warps <= 8 else 64
+    var max_splits_by_b = max(1, b // min_k_per_split)
+    var target_warps = 256
+    var desired_splits = max(1, (target_warps + out_warps - 1) // out_warps)
+    var split_k = max(1, min(32, min(max_splits_by_b, desired_splits)))
+    if split_k > 1 and zero_first:
+        launch_zero_f32_dev(ctx, dw_out, m * n)
+    var total_threads = out_warps * split_k * 32
+    ctx.enqueue_function[_tc_grad_w_splitk_kernel](
+        dz,
+        a_in,
+        dw_out,
+        Int32(b),
+        Int32(m),
+        Int32(n),
+        Int32(split_k),
+        grid_dim=(total_threads + 127) // 128,
         block_dim=128,
     )
 
