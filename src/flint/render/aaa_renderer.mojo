@@ -471,6 +471,32 @@ from flint.render.aaa_foliage_field import (
     foliage_forward_fragment_shader,
     foliage_forward_vertex_shader,
 )
+from flint.render.aaa_2dgs import (
+    SURFEL_DEFAULT_MAX_COUNT,
+    SURFEL_GPU_WORDS,
+    SURFEL_META_WORDS,
+    SURFEL_RADIX_BLOCK,
+    SURFEL_RADIX_BUCKETS,
+    SurfelGpu,
+    pack_surfels_flat,
+    surfel_2dgs_num_radix_blocks,
+    surfel_2dgs_project_shader,
+    surfel_2dgs_radix_hist_shader,
+    surfel_2dgs_radix_scan_shader,
+    surfel_2dgs_radix_scatter_shader,
+    surfel_2dgs_raster_shader,
+)
+from flint.render.aaa_caustics_rt import (
+    CausticsRtConfig,
+    caustics_blur_shader,
+    caustics_composite_shader,
+    caustics_photon_splat_shader,
+)
+from flint.render.aaa_weather_surface import (
+    WeatherSurfaceConfig,
+    weather_surface_apply_shader,
+    weather_surface_sim_shader,
+)
 from flint.render.aaa_render_graph import (
     AaaGpuPassTiming,
     AaaRenderGraph,
@@ -885,6 +911,44 @@ struct FlintAaaVulkanRenderer(Movable):
     var cloud_shadow_frames_executed: Int
     var fft_ocean_frames_executed: Int
     var flook_pre_tsr_frames_executed: Int
+    # Opt-in Wave 3B (Bet J): Relightable 2DGS Surfels, Optical RT Caustics & Toroidal Weather Surface (all OFF by default!)
+    var enable_2dgs_surfels: Bool
+    var enable_rt_caustics: Bool
+    var enable_weather_surface: Bool
+    var surfel_2dgs_max_count: Int
+    var surfel_2dgs_count: Int
+    var surfel_2dgs_flat: List[Float32]
+    var surfel_2dgs_dirty: Bool
+    var surfel_2dgs_ext_vk_buf: Int
+    var surfel_2dgs_ext_count: Int
+    var caustics_cfg: CausticsRtConfig
+    var weather_surface_cfg: WeatherSurfaceConfig
+    var weather_surface_ping: Int
+    var layout_2dgs_surfels: Int
+    var layout_2dgs_keys_a: Int
+    var layout_2dgs_vals_a: Int
+    var layout_2dgs_keys_b: Int
+    var layout_2dgs_vals_b: Int
+    var layout_2dgs_meta: Int
+    var layout_2dgs_bhist: Int
+    var layout_2dgs_boff: Int
+    var layout_caustics_a: Int
+    var layout_caustics_b: Int
+    var layout_weather_a: Int
+    var layout_weather_b: Int
+    var pipe_2dgs_project: Int
+    var pipe_2dgs_radix_hist: Int
+    var pipe_2dgs_radix_scan: Int
+    var pipe_2dgs_radix_scatter: Int
+    var pipe_2dgs_raster: Int
+    var pipe_caustics_splat: Int
+    var pipe_caustics_blur: Int
+    var pipe_caustics_composite: Int
+    var pipe_weather_sim: Int
+    var pipe_weather_apply: Int
+    var surfel_2dgs_frames_executed: Int
+    var caustics_rt_frames_executed: Int
+    var weather_surface_frames_executed: Int
     # Dedicated 500K Indirect GPU Foliage Field (zero Set 0 collision!) & Clustered RNM Decals
     var foliage_dsl: Int
     var foliage_pipe_layout: Int
@@ -1434,6 +1498,43 @@ struct FlintAaaVulkanRenderer(Movable):
         self.cloud_shadow_frames_executed = 0
         self.fft_ocean_frames_executed = 0
         self.flook_pre_tsr_frames_executed = 0
+        self.enable_2dgs_surfels = False
+        self.enable_rt_caustics = False
+        self.enable_weather_surface = False
+        self.surfel_2dgs_max_count = SURFEL_DEFAULT_MAX_COUNT
+        self.surfel_2dgs_count = 0
+        self.surfel_2dgs_flat = List[Float32]()
+        self.surfel_2dgs_dirty = False
+        self.surfel_2dgs_ext_vk_buf = 0
+        self.surfel_2dgs_ext_count = 0
+        self.caustics_cfg = CausticsRtConfig()
+        self.weather_surface_cfg = WeatherSurfaceConfig()
+        self.weather_surface_ping = 0
+        self.layout_2dgs_surfels = 0
+        self.layout_2dgs_keys_a = 0
+        self.layout_2dgs_vals_a = 0
+        self.layout_2dgs_keys_b = 0
+        self.layout_2dgs_vals_b = 0
+        self.layout_2dgs_meta = 0
+        self.layout_2dgs_bhist = 0
+        self.layout_2dgs_boff = 0
+        self.layout_caustics_a = 0
+        self.layout_caustics_b = 0
+        self.layout_weather_a = 0
+        self.layout_weather_b = 0
+        self.pipe_2dgs_project = 0
+        self.pipe_2dgs_radix_hist = 0
+        self.pipe_2dgs_radix_scan = 0
+        self.pipe_2dgs_radix_scatter = 0
+        self.pipe_2dgs_raster = 0
+        self.pipe_caustics_splat = 0
+        self.pipe_caustics_blur = 0
+        self.pipe_caustics_composite = 0
+        self.pipe_weather_sim = 0
+        self.pipe_weather_apply = 0
+        self.surfel_2dgs_frames_executed = 0
+        self.caustics_rt_frames_executed = 0
+        self.weather_surface_frames_executed = 0
         self.foliage_dsl = 0
         self.foliage_pipe_layout = 0
         self.foliage_desc_pool = 0
@@ -2402,6 +2503,9 @@ struct FlintAaaVulkanRenderer(Movable):
             or self.enable_neural_nrc
             or self.cloud_shadow_strength > Float32(0.001)
             or self.enable_fft_ocean
+            or self.enable_2dgs_surfels
+            or self.enable_rt_caustics
+            or self.enable_weather_surface
         )
         if not self._build_buffer_layouts(max_pix, need_bf_resize):
             return False
@@ -5317,6 +5421,22 @@ struct FlintAaaVulkanRenderer(Movable):
                 self.layout_fft_dz_out = hi.reserve("fft_dz_out", fn2 * 2)
                 self.layout_fft_c0_surf = hi.reserve("fft_c0_surface", fn2 * 4)
                 self.layout_fft_c1_surf = hi.reserve("fft_c1_surface", fn2 * 4)
+                var s_cap = max(64, max(self.surfel_2dgs_max_count, self.surfel_2dgs_count))
+                var s_blk = surfel_2dgs_num_radix_blocks(s_cap)
+                self.layout_2dgs_surfels = hi.reserve("2dgs_surfels", s_cap * SURFEL_GPU_WORDS)
+                self.layout_2dgs_keys_a = hi.reserve("2dgs_keys_a", s_cap)
+                self.layout_2dgs_vals_a = hi.reserve("2dgs_vals_a", s_cap)
+                self.layout_2dgs_keys_b = hi.reserve("2dgs_keys_b", s_cap)
+                self.layout_2dgs_vals_b = hi.reserve("2dgs_vals_b", s_cap)
+                self.layout_2dgs_meta = hi.reserve("2dgs_meta", SURFEL_META_WORDS)
+                self.layout_2dgs_bhist = hi.reserve("2dgs_bhist", s_blk * SURFEL_RADIX_BUCKETS)
+                self.layout_2dgs_boff = hi.reserve("2dgs_boff", s_blk * SURFEL_RADIX_BUCKETS)
+                var c_dim = max(16, self.caustics_cfg.map_dim)
+                self.layout_caustics_a = hi.reserve("caustics_map_a", c_dim * c_dim * 4)
+                self.layout_caustics_b = hi.reserve("caustics_map_b", c_dim * c_dim * 4)
+                var w_dim = max(16, self.weather_surface_cfg.clipmap_dim)
+                self.layout_weather_a = hi.reserve("weather_clip_a", w_dim * w_dim * 4)
+                self.layout_weather_b = hi.reserve("weather_clip_b", w_dim * w_dim * 4)
             else:
                 self.layout_restir_di_ping = 0
                 self.layout_restir_di_pong = 0
@@ -5332,6 +5452,18 @@ struct FlintAaaVulkanRenderer(Movable):
                 self.layout_fft_dz_out = 0
                 self.layout_fft_c0_surf = 0
                 self.layout_fft_c1_surf = 0
+                self.layout_2dgs_surfels = 0
+                self.layout_2dgs_keys_a = 0
+                self.layout_2dgs_vals_a = 0
+                self.layout_2dgs_keys_b = 0
+                self.layout_2dgs_vals_b = 0
+                self.layout_2dgs_meta = 0
+                self.layout_2dgs_bhist = 0
+                self.layout_2dgs_boff = 0
+                self.layout_caustics_a = 0
+                self.layout_caustics_b = 0
+                self.layout_weather_a = 0
+                self.layout_weather_b = 0
             hi.assert_no_overlaps()
         except:
             return False
@@ -5605,6 +5737,308 @@ struct FlintAaaVulkanRenderer(Movable):
         self.vk.memory_barrier2(
             cmd_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE)
         )
+
+    def set_2dgs_surfels(mut self, surfels: List[SurfelGpu]):
+        """Upload a host list of relightable 2DGS surfels for opt-in GPU radix-sorted VisBuffer rendering."""
+        self.surfel_2dgs_flat = pack_surfels_flat(surfels)
+        self.surfel_2dgs_count = len(surfels)
+        if self.surfel_2dgs_count > self.surfel_2dgs_max_count:
+            self.surfel_2dgs_max_count = self.surfel_2dgs_count
+        self.surfel_2dgs_ext_vk_buf = 0
+        self.surfel_2dgs_ext_count = 0
+        self.surfel_2dgs_dirty = True
+
+    def bind_2dgs_shared_buffer(mut self, ref buf: SharedGpuBuffer, count: Int):
+        """Bind a zero-copy `SharedGpuBuffer` (`OPAQUE_FD`) containing packed `SurfelGpu` records."""
+        if buf.vk_buffer.vk_buffer != 0 and count > 0:
+            self.surfel_2dgs_ext_vk_buf = buf.vk_buffer.vk_buffer
+            self.surfel_2dgs_ext_count = count
+            self.surfel_2dgs_count = count
+            if count > self.surfel_2dgs_max_count:
+                self.surfel_2dgs_max_count = count
+            self.surfel_2dgs_dirty = False
+        else:
+            self.surfel_2dgs_ext_vk_buf = 0
+            self.surfel_2dgs_ext_count = 0
+
+    def _ensure_2dgs_pipelines(mut self) -> Bool:
+        if self.pipe_2dgs_project == 0:
+            self.pipe_2dgs_project = self.vk.create_aaa_compute_pipeline(
+                self.pipe_layout, surfel_2dgs_project_shader()
+            )
+        if self.pipe_2dgs_radix_hist == 0:
+            self.pipe_2dgs_radix_hist = self.vk.create_aaa_compute_pipeline(
+                self.pipe_layout, surfel_2dgs_radix_hist_shader()
+            )
+        if self.pipe_2dgs_radix_scan == 0:
+            self.pipe_2dgs_radix_scan = self.vk.create_aaa_compute_pipeline(
+                self.pipe_layout, surfel_2dgs_radix_scan_shader()
+            )
+        if self.pipe_2dgs_radix_scatter == 0:
+            self.pipe_2dgs_radix_scatter = self.vk.create_aaa_compute_pipeline(
+                self.pipe_layout, surfel_2dgs_radix_scatter_shader()
+            )
+        if self.pipe_2dgs_raster == 0:
+            self.pipe_2dgs_raster = self.vk.create_aaa_compute_pipeline(
+                self.pipe_layout, surfel_2dgs_raster_shader()
+            )
+        return (
+            self.pipe_2dgs_project != 0
+            and self.pipe_2dgs_radix_hist != 0
+            and self.pipe_2dgs_radix_scan != 0
+            and self.pipe_2dgs_radix_scatter != 0
+            and self.pipe_2dgs_raster != 0
+        )
+
+    def _ensure_caustics_rt_pipelines(mut self) -> Bool:
+        if self.pipe_caustics_splat == 0:
+            self.pipe_caustics_splat = self.vk.create_aaa_compute_pipeline(
+                self.pipe_layout, caustics_photon_splat_shader(self.vk.has_ray_query)
+            )
+        if self.pipe_caustics_blur == 0:
+            self.pipe_caustics_blur = self.vk.create_aaa_compute_pipeline(
+                self.pipe_layout, caustics_blur_shader()
+            )
+        if self.pipe_caustics_composite == 0:
+            self.pipe_caustics_composite = self.vk.create_aaa_compute_pipeline(
+                self.pipe_layout, caustics_composite_shader()
+            )
+        return (
+            self.pipe_caustics_splat != 0
+            and self.pipe_caustics_blur != 0
+            and self.pipe_caustics_composite != 0
+        )
+
+    def _ensure_weather_surface_pipelines(mut self) -> Bool:
+        if self.pipe_weather_sim == 0:
+            self.pipe_weather_sim = self.vk.create_aaa_compute_pipeline(
+                self.pipe_layout, weather_surface_sim_shader()
+            )
+        if self.pipe_weather_apply == 0:
+            self.pipe_weather_apply = self.vk.create_aaa_compute_pipeline(
+                self.pipe_layout, weather_surface_apply_shader()
+            )
+        return self.pipe_weather_sim != 0 and self.pipe_weather_apply != 0
+
+    def _record_2dgs_surfels_pass(mut self, cmd_slot: Int, cur_slot: Int):
+        """Run GPU frustum cull + stable 4-pass subgroup radix sort + depth-interleaved 2DGS VisBuffer raster."""
+        var n_sf = self.surfel_2dgs_count
+        if n_sf <= 0:
+            return
+        if self.surfel_2dgs_ext_vk_buf != 0 and self.surfel_2dgs_ext_count > 0:
+            var ext_buf = GpuBuffer()
+            ext_buf.vk_buffer = self.surfel_2dgs_ext_vk_buf
+            ext_buf.size = self.surfel_2dgs_ext_count * SURFEL_GPU_WORDS * 4
+            self.vk.copy_buffer(
+                cmd_slot, ext_buf, 0, self.buf_history, self.layout_2dgs_surfels * 4, ext_buf.size
+            )
+            self.vk.memory_barrier2(
+                cmd_slot, PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ)
+            )
+        elif self.surfel_2dgs_dirty and len(self.surfel_2dgs_flat) >= n_sf * SURFEL_GPU_WORDS:
+            var byte_len = n_sf * SURFEL_GPU_WORDS * 4
+            var sl = self.staging_ring.stage_bytes(self.vk, cur_slot, Int(self.surfel_2dgs_flat.unsafe_ptr()), byte_len)
+            _ = len(self.surfel_2dgs_flat)
+            if sl.size > 0:
+                self.staging_ring.record_copy(self.vk, cmd_slot, cur_slot, sl, self.buf_history, self.layout_2dgs_surfels * 4)
+                self.vk.memory_barrier2(
+                    cmd_slot, PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ)
+                )
+                self.surfel_2dgs_dirty = False
+
+        # 1. Clear 2DGS meta counters (`vis_count = 0`)
+        self.vk.fill_buffer(cmd_slot, self.buf_history, self.layout_2dgs_meta * 4, SURFEL_META_WORDS * 4, 0)
+        self.vk.memory_barrier2(
+            cmd_slot, PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE)
+        )
+
+        # 2. Project & frustum-cull surfels -> `(depth_key, surfel_idx)`
+        var n_blk = surfel_2dgs_num_radix_blocks(n_sf)
+        zero_push_scratch(self.push_scratch)
+        self.push_scratch[0] = UInt32(n_sf)
+        self.push_scratch[1] = UInt32(self.layout_2dgs_surfels)
+        self.push_scratch[2] = UInt32(self.layout_2dgs_keys_a)
+        self.push_scratch[3] = UInt32(self.layout_2dgs_vals_a)
+        self.push_scratch[4] = UInt32(self.layout_2dgs_meta)
+        self.vk.dispatch_aaa(cmd_slot, self.pipe_2dgs_project, self.pipe_layout, self.desc_set, self.push_scratch, n_blk, 1)
+        self.vk.memory_barrier2(
+            cmd_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE)
+        )
+
+        # 3. 4-pass stable GPU subgroup 4-bit radix sort (16-bit depth keys; output lands back in A!)
+        for pass_i in range(4):
+            var shift = UInt32(pass_i * 4)
+            var k_in = UInt32(self.layout_2dgs_keys_a if (pass_i % 2 == 0) else self.layout_2dgs_keys_b)
+            var v_in = UInt32(self.layout_2dgs_vals_a if (pass_i % 2 == 0) else self.layout_2dgs_vals_b)
+            var k_out = UInt32(self.layout_2dgs_keys_b if (pass_i % 2 == 0) else self.layout_2dgs_keys_a)
+            var v_out = UInt32(self.layout_2dgs_vals_b if (pass_i % 2 == 0) else self.layout_2dgs_vals_a)
+
+            zero_push_scratch(self.push_scratch)
+            self.push_scratch[0] = k_in
+            self.push_scratch[1] = UInt32(self.layout_2dgs_meta)
+            self.push_scratch[2] = UInt32(self.layout_2dgs_bhist)
+            self.push_scratch[3] = shift
+            self.vk.dispatch_aaa(cmd_slot, self.pipe_2dgs_radix_hist, self.pipe_layout, self.desc_set, self.push_scratch, n_blk, 1)
+            self.vk.memory_barrier2(
+                cmd_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE)
+            )
+
+            zero_push_scratch(self.push_scratch)
+            self.push_scratch[0] = UInt32(self.layout_2dgs_meta)
+            self.push_scratch[1] = UInt32(self.layout_2dgs_bhist)
+            self.push_scratch[2] = UInt32(self.layout_2dgs_boff)
+            self.push_scratch[3] = UInt32(n_blk)
+            self.vk.dispatch_aaa(cmd_slot, self.pipe_2dgs_radix_scan, self.pipe_layout, self.desc_set, self.push_scratch, 1, 1)
+            self.vk.memory_barrier2(
+                cmd_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE)
+            )
+
+            zero_push_scratch(self.push_scratch)
+            self.push_scratch[0] = k_in
+            self.push_scratch[1] = v_in
+            self.push_scratch[2] = k_out
+            self.push_scratch[3] = v_out
+            self.push_scratch[4] = UInt32(self.layout_2dgs_meta)
+            self.push_scratch[5] = UInt32(self.layout_2dgs_boff)
+            self.push_scratch[6] = shift
+            self.vk.dispatch_aaa(cmd_slot, self.pipe_2dgs_radix_scatter, self.pipe_layout, self.desc_set, self.push_scratch, n_blk, 1)
+            self.vk.memory_barrier2(
+                cmd_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE)
+            )
+
+        # 4. Depth-interleaved relightable 2DGS VisBuffer rasterizer into `buf_hdr_out`
+        zero_push_scratch(self.push_scratch)
+        self.push_scratch[0] = UInt32(self.render_w)
+        self.push_scratch[1] = UInt32(self.render_h)
+        self.push_scratch[2] = UInt32(self.layout_2dgs_surfels)
+        self.push_scratch[3] = UInt32(self.layout_2dgs_vals_a)
+        self.push_scratch[4] = UInt32(self.layout_2dgs_meta)
+        self.vk.dispatch_aaa(
+            cmd_slot, self.pipe_2dgs_raster, self.pipe_layout, self.desc_set, self.push_scratch,
+            (self.render_w + 7) // 8, (self.render_h + 7) // 8,
+        )
+        self.vk.memory_barrier2(
+            cmd_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE)
+        )
+        self.surfel_2dgs_frames_executed += 1
+
+    def _record_weather_surface_pass(mut self, cmd_slot: Int):
+        """Advance toroidal rain-puddle ripples & snow clipmap and apply pre-TSR to `buf_hdr_out`."""
+        var dim = max(16, self.weather_surface_cfg.clipmap_dim)
+        var src_off = self.layout_weather_a if (self.weather_surface_ping == 0) else self.layout_weather_b
+        var dst_off = self.layout_weather_b if (self.weather_surface_ping == 0) else self.layout_weather_a
+        self.weather_surface_ping = 1 - self.weather_surface_ping
+
+        zero_push_scratch(self.push_scratch)
+        self.push_scratch[0] = UInt32(dim)
+        self.push_scratch[1] = UInt32(src_off)
+        self.push_scratch[2] = UInt32(dst_off)
+        self.push_scratch[3] = UInt32(self.frame_index + 1)
+        self.push_scratch[4] = bitcast[DType.uint32](self.weather_surface_cfg.rain_intensity)
+        self.push_scratch[5] = bitcast[DType.uint32](self.weather_surface_cfg.snow_accumulation)
+        self.push_scratch[6] = bitcast[DType.uint32](self.weather_surface_cfg.puddle_level)
+        self.push_scratch[7] = bitcast[DType.uint32](self.weather_surface_cfg.ripple_damping)
+        self.vk.dispatch_aaa(
+            cmd_slot, self.pipe_weather_sim, self.pipe_layout, self.desc_set, self.push_scratch,
+            (dim + 7) // 8, (dim + 7) // 8,
+        )
+        self.vk.memory_barrier2(
+            cmd_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE)
+        )
+
+        var inv_ext = Float32(1.0) / max(Float32(2.0), self.weather_surface_cfg.world_extent_m)
+        zero_push_scratch(self.push_scratch)
+        self.push_scratch[0] = UInt32(self.render_w)
+        self.push_scratch[1] = UInt32(self.render_h)
+        self.push_scratch[2] = UInt32(dst_off)
+        self.push_scratch[3] = UInt32(dim)
+        self.push_scratch[4] = bitcast[DType.uint32](inv_ext)
+        self.push_scratch[5] = bitcast[DType.uint32](self.weather_surface_cfg.ripple_strength)
+        self.push_scratch[6] = bitcast[DType.uint32](self.weather_surface_cfg.wetness_darken)
+        self.push_scratch[7] = bitcast[DType.uint32](Float32(1.0))
+        self.vk.dispatch_aaa(
+            cmd_slot, self.pipe_weather_apply, self.pipe_layout, self.desc_set, self.push_scratch,
+            (self.render_w + 7) // 8, (self.render_h + 7) // 8,
+        )
+        self.vk.memory_barrier2(
+            cmd_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE)
+        )
+        self.weather_surface_frames_executed += 1
+
+    def _record_caustics_rt_pass(mut self, cmd_slot: Int, eff_time: Float32):
+        """Splat RGB Cauchy-dispersed water/glass RT caustics, separable Gaussian blur, and composite onto `buf_hdr_out`."""
+        var dim = max(16, self.caustics_cfg.map_dim)
+        var ext = max(Float32(2.0), self.caustics_cfg.world_extent_m)
+        var ox = self.cam_pos.x - ext * Float32(0.5)
+        var oz = self.cam_pos.z - ext * Float32(0.5)
+
+        zero_push_scratch(self.push_scratch)
+        self.push_scratch[0] = UInt32(dim)
+        self.push_scratch[1] = UInt32(self.layout_caustics_a)
+        self.push_scratch[2] = bitcast[DType.uint32](ox)
+        self.push_scratch[3] = bitcast[DType.uint32](oz)
+        self.push_scratch[4] = bitcast[DType.uint32](ext)
+        self.push_scratch[5] = bitcast[DType.uint32](eff_time)
+        self.push_scratch[6] = bitcast[DType.uint32](self.caustics_cfg.dispersion)
+        self.push_scratch[7] = bitcast[DType.uint32](self.caustics_cfg.intensity)
+        self.push_scratch[8] = bitcast[DType.uint32](self.caustics_cfg.water_y)
+        self.push_scratch[9] = bitcast[DType.uint32](self.caustics_cfg.glass_ior)
+        self.push_scratch[10] = bitcast[DType.uint32](self.caustics_cfg.wave_freq)
+        self.push_scratch[11] = bitcast[DType.uint32](self.caustics_cfg.wave_amp)
+        self.vk.dispatch_aaa(
+            cmd_slot, self.pipe_caustics_splat, self.pipe_layout, self.desc_set, self.push_scratch,
+            (dim + 7) // 8, (dim + 7) // 8,
+        )
+        self.vk.memory_barrier2(
+            cmd_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE)
+        )
+
+        # Horizontal blur (A -> B)
+        zero_push_scratch(self.push_scratch)
+        self.push_scratch[0] = UInt32(dim)
+        self.push_scratch[1] = UInt32(self.layout_caustics_a)
+        self.push_scratch[2] = UInt32(self.layout_caustics_b)
+        self.push_scratch[3] = UInt32(0)
+        self.vk.dispatch_aaa(
+            cmd_slot, self.pipe_caustics_blur, self.pipe_layout, self.desc_set, self.push_scratch,
+            (dim + 7) // 8, (dim + 7) // 8,
+        )
+        self.vk.memory_barrier2(
+            cmd_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE)
+        )
+
+        # Vertical blur (B -> A)
+        zero_push_scratch(self.push_scratch)
+        self.push_scratch[0] = UInt32(dim)
+        self.push_scratch[1] = UInt32(self.layout_caustics_b)
+        self.push_scratch[2] = UInt32(self.layout_caustics_a)
+        self.push_scratch[3] = UInt32(1)
+        self.vk.dispatch_aaa(
+            cmd_slot, self.pipe_caustics_blur, self.pipe_layout, self.desc_set, self.push_scratch,
+            (dim + 7) // 8, (dim + 7) // 8,
+        )
+        self.vk.memory_barrier2(
+            cmd_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE)
+        )
+
+        # Composite spectral RGB caustics onto `buf_hdr_out`
+        zero_push_scratch(self.push_scratch)
+        self.push_scratch[0] = UInt32(self.render_w)
+        self.push_scratch[1] = UInt32(self.render_h)
+        self.push_scratch[2] = UInt32(self.layout_caustics_a)
+        self.push_scratch[3] = UInt32(dim)
+        self.push_scratch[4] = bitcast[DType.uint32](ox)
+        self.push_scratch[5] = bitcast[DType.uint32](oz)
+        self.push_scratch[6] = bitcast[DType.uint32](Float32(1.0) / ext)
+        self.push_scratch[7] = bitcast[DType.uint32](self.caustics_cfg.water_y)
+        self.vk.dispatch_aaa(
+            cmd_slot, self.pipe_caustics_composite, self.pipe_layout, self.desc_set, self.push_scratch,
+            (self.render_w + 7) // 8, (self.render_h + 7) // 8,
+        )
+        self.vk.memory_barrier2(
+            cmd_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE)
+        )
+        self.caustics_rt_frames_executed += 1
 
     def attach_max_context(mut self, ctx: DeviceContext):
         """Attach an existing persistent MAX GPU `DeviceContext` for zero-copy TC-NRC execution."""
@@ -7049,12 +7483,22 @@ struct FlintAaaVulkanRenderer(Movable):
             and self.enable_fft_ocean
             and not self.furnace_white_dome
         )
+        var want_2dgs_live = (
+            self.enable_2dgs_surfels
+            and self.surfel_2dgs_count > 0
+            and not self.furnace_white_dome
+        )
+        var want_caustics_rt_live = self.enable_rt_caustics and not self.furnace_white_dome
+        var want_weather_surface_live = self.enable_weather_surface and not self.furnace_white_dome
         var need_bet_f_hist = (
             want_restir_di_live
             or want_restir_gi_live
             or want_neural_nrc_live
             or want_cloud_shadow_live
             or want_fft_ocean_live
+            or want_2dgs_live
+            or want_caustics_rt_live
+            or want_weather_surface_live
         )
         if need_bet_f_hist:
             if not self._ensure_bet_f_history_capacity(max_pix_frame):
@@ -7063,6 +7507,9 @@ struct FlintAaaVulkanRenderer(Movable):
                 want_neural_nrc_live = False
                 want_cloud_shadow_live = False
                 want_fft_ocean_live = False
+                want_2dgs_live = False
+                want_caustics_rt_live = False
+                want_weather_surface_live = False
         if want_restir_gi_live or want_neural_nrc_live:
             if not self._ensure_restir_gi_nrc_resources(max_pix_frame, want_neural_nrc_live):
                 want_restir_gi_live = False
@@ -7077,6 +7524,15 @@ struct FlintAaaVulkanRenderer(Movable):
         if want_fft_ocean_live:
             if not self._ensure_fft_ocean_pipelines():
                 want_fft_ocean_live = False
+        if want_2dgs_live:
+            if not self._ensure_2dgs_pipelines():
+                want_2dgs_live = False
+        if want_caustics_rt_live:
+            if not self._ensure_caustics_rt_pipelines():
+                want_caustics_rt_live = False
+        if want_weather_surface_live:
+            if not self._ensure_weather_surface_pipelines():
+                want_weather_surface_live = False
 
         var r_flags: UInt32 = 0
         if self.enable_vsm and not self.furnace_white_dome:
@@ -8318,6 +8774,17 @@ struct FlintAaaVulkanRenderer(Movable):
             if di_did:
                 self.restir_di_frames_executed += 1
 
+        # Opt-in Relightable 2DGS Surfel Splatting (GPU Subgroup Radix Sort + VisBuffer Depth-Interleaved Raster)
+        if want_2dgs_live:
+            var q_2dgs = next_q
+            if use_prof and q_2dgs + 1 < q_limit:
+                self.vk.write_timestamp(cur_slot, q_2dgs, PIPELINE_TOP)
+                next_q += 2
+                prof_pairs.append((String("Surfel2DgsRelight"), q_2dgs))
+            self._record_2dgs_surfels_pass(cur_slot, cur_slot)
+            if use_prof and q_2dgs + 1 < q_limit:
+                self.vk.write_timestamp(cur_slot, q_2dgs + 1, PIPELINE_BOTTOM)
+
         # Upload dirty SDF font atlas and stage UI primitives into DEVICE_LOCAL `buf_post_scratch[ui_prims]`
         # (disjoint from `hdr_ping_pong`/`bloom_mips` per `GpuBufferLayout`; hoisted ahead of optional 2-submit split!)
         var prims_word_offset = self.ui_prims_word_offset(cur_slot)
@@ -8607,6 +9074,28 @@ struct FlintAaaVulkanRenderer(Movable):
                 q_limit,
                 prof_pairs,
             )
+
+        # Opt-in Toroidal Rain-Puddle Ripples & Snow Accumulation Weather Surface (`aaa_weather_surface.mojo`)
+        if want_weather_surface_live:
+            var q_wth = next_q
+            if use_prof and q_wth + 1 < q_limit:
+                self.vk.write_timestamp(cmd_b, q_wth, PIPELINE_TOP)
+                next_q += 2
+                prof_pairs.append((String("WeatherSurfaceClipmap"), q_wth))
+            self._record_weather_surface_pass(cmd_b)
+            if use_prof and q_wth + 1 < q_limit:
+                self.vk.write_timestamp(cmd_b, q_wth + 1, PIPELINE_BOTTOM)
+
+        # Opt-in Optical RT Spectral Dispersion & Water/Glass Caustics (`aaa_caustics_rt.mojo`)
+        if want_caustics_rt_live:
+            var q_cau = next_q
+            if use_prof and q_cau + 1 < q_limit:
+                self.vk.write_timestamp(cmd_b, q_cau, PIPELINE_TOP)
+                next_q += 2
+                prof_pairs.append((String("CausticsRtSpectral"), q_cau))
+            self._record_caustics_rt_pass(cmd_b, eff_time)
+            if use_prof and q_cau + 1 < q_limit:
+                self.vk.write_timestamp(cmd_b, q_cau + 1, PIPELINE_BOTTOM)
 
         # Sorted alpha-blended meshes over the lit opaque frame, depth tested against the opaque depth
         if len(self.raster_fallbacks.frame_blend_draws) > 0:
@@ -10389,6 +10878,36 @@ struct FlintAaaVulkanRenderer(Movable):
         if self.pipe_ocean_fft_pack != 0:
             self.vk.destroy_pipeline(self.pipe_ocean_fft_pack)
             self.pipe_ocean_fft_pack = 0
+        if self.pipe_2dgs_project != 0:
+            self.vk.destroy_pipeline(self.pipe_2dgs_project)
+            self.pipe_2dgs_project = 0
+        if self.pipe_2dgs_radix_hist != 0:
+            self.vk.destroy_pipeline(self.pipe_2dgs_radix_hist)
+            self.pipe_2dgs_radix_hist = 0
+        if self.pipe_2dgs_radix_scan != 0:
+            self.vk.destroy_pipeline(self.pipe_2dgs_radix_scan)
+            self.pipe_2dgs_radix_scan = 0
+        if self.pipe_2dgs_radix_scatter != 0:
+            self.vk.destroy_pipeline(self.pipe_2dgs_radix_scatter)
+            self.pipe_2dgs_radix_scatter = 0
+        if self.pipe_2dgs_raster != 0:
+            self.vk.destroy_pipeline(self.pipe_2dgs_raster)
+            self.pipe_2dgs_raster = 0
+        if self.pipe_caustics_splat != 0:
+            self.vk.destroy_pipeline(self.pipe_caustics_splat)
+            self.pipe_caustics_splat = 0
+        if self.pipe_caustics_blur != 0:
+            self.vk.destroy_pipeline(self.pipe_caustics_blur)
+            self.pipe_caustics_blur = 0
+        if self.pipe_caustics_composite != 0:
+            self.vk.destroy_pipeline(self.pipe_caustics_composite)
+            self.pipe_caustics_composite = 0
+        if self.pipe_weather_sim != 0:
+            self.vk.destroy_pipeline(self.pipe_weather_sim)
+            self.pipe_weather_sim = 0
+        if self.pipe_weather_apply != 0:
+            self.vk.destroy_pipeline(self.pipe_weather_apply)
+            self.pipe_weather_apply = 0
         if self.nrc_desc_pool != 0:
             self.vk.destroy_aaa_descriptors(self.nrc_desc_pool, 0, 0)
             self.nrc_desc_pool = 0
