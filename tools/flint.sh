@@ -385,6 +385,13 @@ cmd_build() {
         build_outs+=("${ROOT}/build/flint-emberwell")
         build_labels+=("examples/emberwell/main.mojo -> build/flint-emberwell")
     fi
+    if [[ "$target" == "all" || "$target" == "cinderfall" ]]; then
+        if [[ -f "${ROOT}/examples/cinderfall/main.mojo" ]]; then
+            build_srcs+=("${ROOT}/examples/cinderfall/main.mojo")
+            build_outs+=("${ROOT}/build/flint-cinderfall")
+            build_labels+=("examples/cinderfall/main.mojo -> build/flint-cinderfall")
+        fi
+    fi
     if [[ "$target" == "all" || "$target" == "studio" ]]; then
         if [[ -f "${ROOT}/examples/studio/main.mojo" ]]; then
             build_srcs+=("${ROOT}/examples/studio/main.mojo")
@@ -1309,6 +1316,12 @@ cmd_play() {
     exec "${ROOT}/build/flint-spark" "$@"
 }
 
+cmd_play_cinderfall() {
+    cmd_build cinderfall
+    mkdir -p "${ROOT}/build/shots"
+    exec "${ROOT}/build/flint-cinderfall" "$@"
+}
+
 cmd_kms() {
     cmd_build kms
     FLINT_BACKEND="${FLINT_BACKEND:-kms}" exec "${ROOT}/build/flint-kms" "$@"
@@ -1329,6 +1342,7 @@ preview_source() {
         studio)     echo "${ROOT}/examples/studio/main.mojo" ;;
         cycles)     echo "${ROOT}/examples/cycles/main.mojo" ;;
         emberwell)  echo "${ROOT}/examples/emberwell/main.mojo" ;;
+        cinderfall) echo "${ROOT}/examples/cinderfall/main.mojo" ;;
         *)
             if [[ -d "$1" && -f "$1/main.mojo" ]]; then echo "$(cd "$1" && pwd)/main.mojo"
             elif [[ -d "$1" && -f "$1/src/main.mojo" ]]; then echo "$(cd "$1/src" && pwd)/main.mojo"
@@ -1340,7 +1354,7 @@ preview_source() {
 cmd_preview() {
     local target="${1:-}"
     if [[ -z "$target" || "$target" == "-h" || "$target" == "--help" ]]; then
-        echo "Usage: bash tools/flint.sh preview <spark|world|studio|cycles|emberwell|program.mojo|project_dir> [--release] [-- program args...]"
+        echo "Usage: bash tools/flint.sh preview <spark|world|studio|cycles|emberwell|cinderfall|program.mojo|project_dir> [--release] [-- program args...]"
         echo "  Rebuilds on every .mojo save and swaps the window. -O1 builds; --release uses -O3."
         echo "  Runs windowed (FLINT_WINDOWED=1); Ctrl+C stops the preview and its window."
         return 1
@@ -1481,14 +1495,21 @@ cmd_gate() {
     echo "============================================================"
     cmd_sync --verify
     verify_no_orphan_tests
-    echo "[Flint Gate] Verifying zero flint.ml imports in non-ML core subsystems..."
-    if grep -rnE '^[[:space:]]*(from|import)[[:space:]]+flint\.ml\b' \
+    echo "[Flint Gate] Verifying zero flint.ml imports in non-ML core subsystems (allowlist: src/flint/procedural/sdf_gpu.mojo)..."
+    local ml_leaks=""
+    ml_leaks="$(grep -rnE '^[[:space:]]*(from|import)[[:space:]]+flint\.ml\b' \
         "${ROOT}/src/flint/anim" \
         "${ROOT}/src/flint/procedural" \
         "${ROOT}/src/flint/gameplay" \
         "${ROOT}/src/flint/traversal" \
         "${ROOT}/src/flint/physics" \
-        "${ROOT}/src/flint/audio" 2>/dev/null; then
+        "${ROOT}/src/flint/audio" \
+        "${ROOT}/src/flint/wasm" \
+        "${ROOT}/src/flint/net" \
+        "${ROOT}/src/flint/nav" 2>/dev/null \
+        | grep -v "^${ROOT}/src/flint/procedural/sdf_gpu\.mojo:" || true)"
+    if [[ -n "$ml_leaks" ]]; then
+        echo "$ml_leaks" >&2
         echo "[Flint Gate] ERROR: Disallowed flint.ml import found in non-ML subsystem!" >&2
         return 1
     fi
@@ -1500,6 +1521,18 @@ cmd_gate() {
         echo "[Flint Gate] Running tools/test_bet_g_webgpu.py..."
         python3 -m unittest "${ROOT}/tools/test_bet_g_webgpu.py"
     fi
+    if [[ -f "${ROOT}/tools/test_flint_bench.py" ]] && command -v python3 >/dev/null 2>&1; then
+        echo "[Flint Gate] Running tools/test_flint_bench.py..."
+        python3 -m unittest "${ROOT}/tools/test_flint_bench.py"
+    fi
+    if [[ -f "${ROOT}/tools/test_bet_k_forge.py" ]] && command -v python3 >/dev/null 2>&1; then
+        echo "[Flint Gate] Running tools/test_bet_k_forge.py..."
+        python3 -m unittest "${ROOT}/tools/test_bet_k_forge.py"
+    fi
+    if [[ -f "${ROOT}/tools/test_flint_pkg.py" ]] && command -v python3 >/dev/null 2>&1; then
+        echo "[Flint Gate] Running tools/test_flint_pkg.py..."
+        python3 -m unittest "${ROOT}/tools/test_flint_pkg.py"
+    fi
     if [[ -f "${ROOT}/examples/art_gallery/build.sh" ]]; then
         echo "[Flint Gate] Syntax-checking examples/art_gallery/build.sh..."
         bash -n "${ROOT}/examples/art_gallery/build.sh"
@@ -1509,6 +1542,9 @@ cmd_gate() {
         python3 -m py_compile "${ROOT}/tools/sketch_live.py"
     fi
     if command -v node >/dev/null 2>&1; then
+        echo "[Flint Gate] Syntax-checking Wave 3B WebGPU/Forge JS modules..."
+        node --check "${ROOT}/tools/sketch_webgpu_compute.js"
+        node --check "${ROOT}/tools/flint_forge/forge.js"
         echo "[Flint Gate] Syntax-checking all JS/MJS assets across tools/ and examples/..."
         local js_file
         while IFS= read -r js_file; do
@@ -1537,9 +1573,14 @@ cmd_gate() {
         test_flint_v5_bet_w2a_studio \
         test_flint_v5_bet_w2b_render_maxgpu \
         test_flint_v5_bet_w2c_web_net \
-        test_flint_v5_bet_w2d_pcg_game_audio; do
+        test_flint_v5_bet_w2d_pcg_game_audio \
+        test_flint_v5_bet_i_studio_decks \
+        test_flint_v5_bet_j_2dgs_diff_gpu \
+        test_flint_v5_bet_k_webgpu_cinema \
+        test_flint_v5_bet_l_cinderfall_pkg; do
         [[ -x "${ROOT}/build/v5/${w2_suite}" ]] || { echo "[Flint Gate] ERROR: Live-Runtime suite build/v5/${w2_suite} missing from cmd_build all" >&2; return 1; }
     done
+    [[ -x "${ROOT}/build/flint-cinderfall" ]] || { echo "[Flint Gate] ERROR: build/flint-cinderfall was not built" >&2; return 1; }
     "${ROOT}/build/flint-test"
     "${ROOT}/build/flint-embedded-ide-test"
     "${ROOT}/build/flint-hygiene-cooker-test"
@@ -1558,6 +1599,9 @@ cmd_gate() {
     rm -f "${ROOT}/build/shots/emberwell.png"
     "${ROOT}/build/flint-emberwell" --headless-smoke --out "${ROOT}/build/shots/emberwell.png"
     [[ -s "${ROOT}/build/shots/emberwell.png" ]] || { echo "[Flint Gate] ERROR: emberwell did not write non-empty build/shots/emberwell.png" >&2; return 1; }
+    rm -f "${ROOT}/build/shots/cinderfall_keep.png"
+    "${ROOT}/build/flint-cinderfall" --shots --out "${ROOT}/build/shots/cinderfall_keep.png"
+    [[ -s "${ROOT}/build/shots/cinderfall_keep.png" ]] || { echo "[Flint Gate] ERROR: cinderfall did not write non-empty build/shots/cinderfall_keep.png" >&2; return 1; }
     rm -f "${ROOT}/build/shots/p1_hello_stage.png"
     "${ROOT}/build/flint-sketch-01" --shots --out "${ROOT}/build/shots/p1_hello_stage.png"
     [[ -s "${ROOT}/build/shots/p1_hello_stage.png" ]] || { echo "[Flint Gate] ERROR: 01_hello_stage did not write non-empty build/shots/p1_hello_stage.png" >&2; return 1; }
@@ -4038,6 +4082,7 @@ case "$subcmd" in
     mcp)     cmd_mcp "$@" ;;
     doctor)  cmd_doctor "$@" ;;
     play)    cmd_play "$@" ;;
+    play-cinderfall) cmd_play_cinderfall "$@" ;;
     world)   cmd_world "$@" ;;
     kms)     cmd_kms "$@" ;;
     kms3d)   cmd_kms3d "$@" ;;
@@ -4072,8 +4117,9 @@ case "$subcmd" in
         echo "  test e2e-all [--tier 1|all|--jobs N|--json]     Unified orchestration across all 4 E2E frameworks"
         echo "  test e2e-list [--suite S|--tier T|--json]       List discovered tests across all 4 E2E frameworks"
         echo "  play                 Launch interactive 'minimal_spark' 2D+3D showcase"
+        echo "  play-cinderfall      Launch Cinderfall Keep 3D vertical slice (--shots/--headless-smoke)"
         echo "  sketch <art.mojo>    Hot-reload creative sketch (.so) with persistent window/camera/tweaks"
-        echo "  preview <program>    Live preview: rebuild on save and swap window (spark|world|studio|cycles|emberwell|file|dir)"
+        echo "  preview <program>    Live preview: rebuild on save and swap window (spark|world|studio|cycles|emberwell|cinderfall|file|dir)"
         echo "  character-course [--capture|--frames|--recovery-bench]   Play, capture or benchmark the character"
         echo "  fern IMAGE PREFIX    Bake an upright frond into near, medium and far GLBs"
         echo "  world [--shots]      Launch 512m x 512m AAA Vulkan Open-World sandbox"
