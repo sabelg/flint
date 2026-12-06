@@ -207,6 +207,7 @@
           createFlintShadows,
           createFlintClips,
           loadFlintRuntime,
+          loadFlintWorldRuntime,
           createFlintRayQueries,
           attachFlintViewer,
           createFlintAudioWorklet,
@@ -260,13 +261,13 @@
         const retainFrame = Boolean(presentation?.retainFrame);
         const urlParams = new URLSearchParams(location.search);
         const preferredBackend = (urlParams.get("flintBackend") || "auto").toLowerCase();
-        // Probe Tier-1 WebGPU renderer (consuming emit_wgsl() custom shaders, HDR bloom, 3D LUT,
-        // stylized post & WASM transform slab); seamlessly fall back to Tier-0 WebGL2 when absent.
+        // Real Tier-1 WebGPU renderer bound directly to the live visible <canvas>.
+        // Falls back cleanly to WebGL2 Tier-0 ONLY when navigator.gpu / adapter / device is unavailable
+        // or `?flintBackend=webgl2` is explicitly requested.
         let webgpuRenderer = null;
         if (preferredBackend !== "webgl2" && typeof createFlintWebGPURenderer === "function") {
           try {
-            const probeCanvas = document.createElement("canvas");
-            webgpuRenderer = await createFlintWebGPURenderer(probeCanvas, {
+            webgpuRenderer = await createFlintWebGPURenderer(canvas, {
               preferredBackend,
               customShaders: Array.isArray(flintMeta.custom_shaders) ? flintMeta.custom_shaders : [],
               onDeviceLost: () => {
@@ -275,18 +276,21 @@
               },
             });
           } catch (wgpuErr) {
-            console.warn("[Flint WebGPU] Tier-1 probe failed; falling back to WebGL2 Tier-0:", wgpuErr);
+            console.warn("[Flint WebGPU] Tier-1 initialization failed; falling back to WebGL2 Tier-0:", wgpuErr);
             webgpuRenderer = null;
           }
         }
         canvas.dataset.renderBackend = webgpuRenderer ? "webgpu" : "webgl2";
         window.flintWebGPURenderer = webgpuRenderer;
-        const gl = canvas.getContext("webgl2", {
-          alpha: true,
-          antialias: presentation?.antialias ?? true,
-        });
-        if (!gl)
-          throw Error("Enable WebGL 2 in your browser to view this sculpture.");
+        const gl = webgpuRenderer
+          ? null
+          : canvas.getContext("webgl2", {
+              alpha: true,
+              antialias: presentation?.antialias ?? true,
+            });
+        if (!webgpuRenderer && !gl)
+          throw Error("Enable WebGPU or WebGL 2 in your browser to view this sculpture.");
+        const isGpuLost = () => (gl ? gl.isContextLost() : Boolean(webgpuRenderer?.getStats?.()?.deviceLost));
         // The browser can lose the context while clip decoding or Wasm startup yields.
         // Cancel that first loss too, so the browser can hand us a fresh context.
         let startupLosses = 0;
@@ -295,7 +299,7 @@
           startupLosses++;
           document.querySelector("#error").textContent = "Restoring the 3D view…";
         }
-        canvas.addEventListener("webglcontextlost", lostDuringStartup);
+        if (gl) canvas.addEventListener("webglcontextlost", lostDuringStartup);
         function shader(type, source) {
           const s = gl.createShader(type);
           gl.shaderSource(s, source);
@@ -327,13 +331,16 @@
           const hasCustom = Boolean(cleanedSnippet);
           const declaresStructs = /\bstruct\s+FlintSurfaceIn\b/.test(cleanedSnippet);
           const declaresParams = /\buniform\s+vec4\s+u_flint_params\b/.test(cleanedSnippet);
+          const declaresAudio = /\buniform\s+vec4\s+u_audio\b/.test(cleanedSnippet);
           const declaresAlbedoTex = /\buniform\s+sampler2D\s+u_flint_albedo_tex\b/.test(cleanedSnippet);
           const usesAlbedoTex = /\bu_flint_albedo_tex\b/.test(cleanedSnippet);
           const isV2Abi =
             declaresStructs ||
-            /\b(?:u_flint_params|flint_default_surface_out)\b/.test(cleanedSnippet) ||
+            /\b(?:u_flint_params|u_audio|flint_default_surface_out)\b/.test(cleanedSnippet) ||
             /\.(?:emissive|opacity|normal_ts|clearcoat|world_pos_offset|local_pos|ddx_uv)\b/.test(cleanedSnippet);
           const v2Prelude = `${declaresParams ? "" : "uniform vec4 u_flint_params[4];\n"}${
+            declaresAudio ? "" : "uniform vec4 u_audio[4];\n"
+          }${
             usesAlbedoTex && !declaresAlbedoTex ? "uniform sampler2D u_flint_albedo_tex;\n" : ""
           }${
             declaresStructs
@@ -739,6 +746,7 @@
           "u_customTime",
           "u_customValues",
           "u_flint_params[0]",
+          "u_audio[0]",
           "u_flint_albedo_tex",
           "u_materialId",
           "instanced",
@@ -825,6 +833,11 @@
           return { prog, locMap };
         }
         function installProgram() {
+          if (!gl) {
+            const hasWgsl = Array.isArray(flintMeta.custom_shaders) && flintMeta.custom_shaders.some((s) => s && typeof s.wgsl === "string" && s.wgsl.trim());
+            canvas.dataset.customShader = hasWgsl ? "native-webgpu" : "none";
+            return;
+          }
           let built;
           customShaderActive = false;
           if (customShaderSnippet) {
@@ -860,7 +873,13 @@
           );
         }
         const moduleSource = document.querySelector("#flint-wasm");
-        function uploadMesh(mesh) {
+        const worldWasmSource = document.querySelector("#flint-world-wasm");
+        function uploadMesh(mesh, meshSlot = -1) {
+          if (webgpuRenderer) {
+            if (meshSlot >= 0) webgpuRenderer.uploadMesh(meshSlot, mesh);
+            return;
+          }
+          if (!gl) return;
           const {positions, normals, uvs, uvs1, colors, indices} = mesh.source;
           mesh.gpuBuffers = [];
           mesh.vao = gl.createVertexArray();
@@ -916,8 +935,11 @@
           function column(Type) {
             const count = view.getUint32(offset, true);
             offset += 4;
-            const values = new Type(buffer, offset, count);
-            offset += count * Type.BYTES_PER_ELEMENT;
+            const byteLen = count * Type.BYTES_PER_ELEMENT;
+            const values = (offset % Type.BYTES_PER_ELEMENT === 0)
+              ? new Type(buffer, offset, count)
+              : new Type(buffer.slice(offset, offset + byteLen));
+            offset += byteLen;
             return values;
           }
           const meshFlags = version >= 7 ? (() => { const f = view.getUint32(offset, true); offset += 4; return f; })() : 0;
@@ -926,16 +948,17 @@
           const uvs = version >= 2 ? ((meshFlags & 2) ? decodeF16Array(column(Uint16Array)) : column(Float32Array)) : null;
           const colors = version >= 2 ? column(Uint8Array) : null;
           const rawIndices = (meshFlags & 4) ? column(Uint16Array) : column(Uint32Array);
+          if ((meshFlags & 4) && (rawIndices.length & 1)) offset += 2;
           const indices = (meshFlags & 4) ? Uint32Array.from(rawIndices) : rawIndices;
           const uvs1 = version >= 5 ? ((meshFlags & 2) ? decodeF16Array(column(Uint16Array)) : column(Float32Array)) : null;
           const source = {positions,normals,uvs,uvs1,colors:colors?.length ? colors : null,
             indices:indices.length ? indices : null};
           return {mesh:{indices:indices.length,vertices:positions.length/3,source}, offset};
         }
-        const geometry = Array.from({ length: uint() }, () => {
+        const geometry = Array.from({ length: uint() }, (_, meshSlot) => {
           const {mesh,offset} = readMesh(bytes.buffer,cursor);
           cursor = offset;
-          uploadMesh(mesh);
+          uploadMesh(mesh, meshSlot);
           return mesh;
         });
         let wireMeshes = new WeakMap();
@@ -961,7 +984,7 @@
           gl.drawElements(gl.LINES, wire.count, gl.UNSIGNED_INT, 0);
           gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, wire.triangles);
         }
-        gl.vertexAttrib4f(3, 1, 1, 1, 1);
+        if (gl) gl.vertexAttrib4f(3, 1, 1, 1, 1);
         function texture(w, h, rgba) {
           const obj = gl.createTexture();
           gl.bindTexture(gl.TEXTURE_2D, obj);
@@ -1010,6 +1033,13 @@
         const textures = [];
         let lightsTexture;
         function installTextures() {
+          if (webgpuRenderer) {
+            capturedImages.forEach(({w,h,rgba}, i) => {
+              textures[i] = webgpuRenderer.uploadTexture(i, w, h, rgba);
+            });
+            return;
+          }
+          if (!gl) return;
           gl.activeTexture(gl.TEXTURE0);
           capturedImages.forEach(({w,h,rgba}, i) => { textures[i] = texture(w,h,rgba); });
           ["albedoMap","normalMap","ormMap","emissionMap"].forEach((name,i) => gl.uniform1i(uniform[name],i));
@@ -1142,22 +1172,33 @@
         const scene = createFlintScene(frames);
         if (cursor !== bytes.length)
           throw Error("The scene data is incomplete.");
-        const maxLights = gl.getParameter(gl.MAX_TEXTURE_SIZE);
-        const liveGeometry = moduleSource ? makeFlintGeometry(gl, geometry, frames[0].draws) : null;
+        const maxLights = gl ? gl.getParameter(gl.MAX_TEXTURE_SIZE) : 64;
+        const noopGeom = {
+          imports: {},
+          draw: (idx) => frames[0]?.draws?.[idx] || null,
+          flush: () => {},
+          restore: () => {},
+          setMemory: () => {},
+          resources: () => ({}),
+        };
+        const noopPaint = { imports: {}, flush: () => {}, restore: () => {}, setMemory: () => {}, resources: () => ({}) };
+        const noopShadows = { enabled: false, dirty: false, strength: 0, matrix: new Float32Array(16), index: -1, imports: { flint_set_sun_shadow: () => {} }, selectSpot: () => 0, render: () => false, restore: () => {} };
+        const liveGeometry = moduleSource ? (gl ? makeFlintGeometry(gl, geometry, frames[0].draws) : noopGeom) : null;
         const importedDraws = [];
-        const importedGeometry = makeFlintGeometry(gl, geometry, importedDraws, 0x40000000);
+        const importedGeometry = gl ? makeFlintGeometry(gl, geometry, importedDraws, 0x40000000) : noopGeom;
         const liveLights = moduleSource ? createFlintLights(frames[0].lights, maxLights) : null;
         const liveCamera = createFlintCamera();
         function animatedDraw(draw,handle){
-          const edited=runtime.resolve(draw,handle);
-          return clips ? clips.resolve(edited) : edited;
+          const edited = runtime ? runtime.resolve(draw,handle) : draw;
+          const worldEdited = worldRuntime ? worldRuntime.resolve(edited, handle) : edited;
+          return clips ? clips.resolve(worldEdited) : worldEdited;
         }
         const pick = moduleSource ? createFlintPicker(geometry, frames[0].draws,
           (draw, handle) => scene.resolve(animatedDraw(draw, handle))) : null;
-        const paint = createFlintTextures(gl, textures, capturedImages, frames[0].draws, liveGeometry);
+        const paint = gl ? createFlintTextures(gl, textures, capturedImages, frames[0].draws, liveGeometry) : noopPaint;
         let modelsChanged = false;
         const models = createFlintModels(importedGeometry, paint, scene, () => { modelsChanged = true; });
-        const shadows = createFlintShadows(gl, shader);
+        const shadows = gl ? createFlintShadows(gl, shader) : noopShadows;
         function computeMeshBounds(mesh) {
           if (mesh.localBounds) return mesh.localBounds;
           const pos = mesh.source?.positions;
@@ -1241,9 +1282,9 @@
               indices: new Uint32Array([0, 1, 2, 0, 2, 3]),
             },
           };
-          uploadMesh(waterMesh);
           const waterId = geometry.length;
           geometry.push(waterMesh);
+          uploadMesh(waterMesh, waterId);
           waterDraw = {
             id: waterId,
             isWater: true,
@@ -1262,7 +1303,7 @@
           };
         }
         canvas.dataset.handedness = flintMeta.handedness || "right";
-        const spotShadow = createFlintShadows(gl,shader,true);
+        const spotShadow = gl ? createFlintShadows(gl,shader,true) : noopShadows;
         if(presentation?.spotShadow){
           const {light,strength=1}=presentation.spotShadow;
           spotShadow.selectSpot(light,strength);
@@ -1287,21 +1328,99 @@
           recordSample: (t, x, y, z, yaw) => window.flintGhost?.recordSample(t, x, y, z, yaw),
           sampleAt: (t) => window.flintGhost?.sampleAt(t) ?? null,
         };
-        // Zero-dependency RFC 6455 WebSocket + RTCDataChannel browser crossplay room client
+        // Zero-dependency RFC 6455 WebSocket + live RTCPeerConnection / unordered RTCDataChannel room client
         function createFlintRoomClient() {
           let ws = null;
           let rtcPc = null;
           let rtcChan = null;
+          let offerInitiated = false;
           const rxQueue = [];
           const state = { room: "", relay: "", connected: false, connecting: false, rtcActive: false, peerId: -1, peers: 0 };
           function emitState() {
             window.dispatchEvent(new CustomEvent("flint-room-state", { detail: { ...state } }));
           }
+          function sendSignal(obj) {
+            if (ws && ws.readyState === WebSocket.OPEN) {
+              try { ws.send(JSON.stringify(obj)); } catch {}
+            }
+          }
+          function attachDataChannel(dc) {
+            rtcChan = dc;
+            dc.binaryType = "arraybuffer";
+            dc.onopen = () => {
+              state.rtcActive = true;
+              emitState();
+            };
+            dc.onclose = () => {
+              state.rtcActive = false;
+              emitState();
+            };
+            dc.onmessage = (ev) => {
+              if (ev.data instanceof ArrayBuffer) {
+                rxQueue.push(new Uint8Array(ev.data));
+              } else if (ArrayBuffer.isView(ev.data)) {
+                rxQueue.push(new Uint8Array(ev.data.buffer, ev.data.byteOffset, ev.data.byteLength).slice());
+              }
+            };
+          }
+          function ensurePeerConnection() {
+            if (rtcPc) return rtcPc;
+            if (typeof RTCPeerConnection !== "function") return null;
+            rtcPc = new RTCPeerConnection({ iceServers: [] });
+            rtcPc.onicecandidate = (ev) => {
+              if (ev.candidate) {
+                sendSignal({ type: "ice", room: state.room, from: state.peerId, candidate: ev.candidate });
+              }
+            };
+            rtcPc.ondatachannel = (ev) => {
+              if (ev.channel) attachDataChannel(ev.channel);
+            };
+            rtcPc.onconnectionstatechange = () => {
+              if (rtcPc && (rtcPc.connectionState === "failed" || rtcPc.connectionState === "disconnected" || rtcPc.connectionState === "closed")) {
+                state.rtcActive = false;
+                emitState();
+              }
+            };
+            return rtcPc;
+          }
+          async function startRtcOffer() {
+            if (offerInitiated || typeof RTCPeerConnection !== "function") return;
+            const pc = ensurePeerConnection();
+            if (!pc) return;
+            offerInitiated = true;
+            try {
+              const dc = pc.createDataChannel("flint-net", { ordered: false, maxRetransmits: 0 });
+              attachDataChannel(dc);
+              const offer = await pc.createOffer();
+              await pc.setLocalDescription(offer);
+              sendSignal({ type: "offer", room: state.room, from: state.peerId, sdp: offer.sdp });
+            } catch {
+              offerInitiated = false;
+            }
+          }
+          async function handleRtcSignal(sig) {
+            if (typeof RTCPeerConnection !== "function") return;
+            try {
+              if (sig.type === "offer" && sig.sdp) {
+                const pc = ensurePeerConnection();
+                if (!pc) return;
+                await pc.setRemoteDescription({ type: "offer", sdp: sig.sdp });
+                const answer = await pc.createAnswer();
+                await pc.setLocalDescription(answer);
+                sendSignal({ type: "answer", room: state.room, from: state.peerId, sdp: answer.sdp });
+              } else if (sig.type === "answer" && sig.sdp && rtcPc) {
+                await rtcPc.setRemoteDescription({ type: "answer", sdp: sig.sdp });
+              } else if (sig.type === "ice" && sig.candidate) {
+                const pc = ensurePeerConnection();
+                if (pc) await pc.addIceCandidate(sig.candidate);
+              }
+            } catch {}
+          }
           function leave() {
             try { rtcChan?.close(); } catch {}
             try { rtcPc?.close(); } catch {}
             try { ws?.close(); } catch {}
-            ws = null; rtcPc = null; rtcChan = null;
+            ws = null; rtcPc = null; rtcChan = null; offerInitiated = false;
             state.connected = false; state.connecting = false; state.rtcActive = false; state.peerId = -1; state.peers = 0;
             emitState();
           }
@@ -1335,14 +1454,18 @@
                       state.peerId = sig.peerId | 0;
                       state.peers = sig.peers | 0;
                       emitState();
-                    } else if ((sig.type === "offer" || sig.type === "answer" || sig.type === "ice") && typeof RTCPeerConnection === "function") {
+                      if (state.peers > 1 && state.peerId > 1 && !offerInitiated) {
+                        startRtcOffer();
+                      }
+                    } else if (sig.type === "offer" || sig.type === "answer" || sig.type === "ice") {
                       window.dispatchEvent(new CustomEvent("flint-room-peer", { detail: sig }));
+                      handleRtcSignal(sig);
                     }
                   } catch {}
                 }
               };
               ws.onclose = () => {
-                state.connected = false; state.connecting = false; state.rtcActive = false;
+                state.connected = false; state.connecting = false; state.rtcActive = false; offerInitiated = false;
                 emitState();
               };
             } catch {
@@ -1372,18 +1495,32 @@
         }
         const clipSource = document.querySelector("#flint-clips");
         const clips = clipSource ? await createFlintClips(clipSource, frames[0].draws, liveGeometry) : null;
+        let worldRuntime = null;
+        if (worldWasmSource && typeof loadFlintWorldRuntime === "function") {
+          try {
+            worldRuntime = await loadFlintWorldRuntime(worldWasmSource, canvas, {
+              geometry: liveGeometry || noopGeom,
+              roomClient,
+              webgpu: webgpuRenderer,
+            });
+            window.flintWorldRuntime = worldRuntime;
+          } catch (worldErr) {
+            console.warn("[Flint WorldRuntime] Failed to instantiate #flint-world-wasm:", worldErr);
+            worldRuntime = null;
+          }
+        }
         const runtime = moduleSource
           ? await loadFlintRuntime(moduleSource, canvas, {
               scene, clips, geometry: liveGeometry, lights: liveLights, camera: liveCamera, pick, paint, shadows, spotShadow,
               ghost: ghostRuntimeProxy, audioWorklet, roomClient, webgpu: webgpuRenderer,
             })
           : null;
-        if (runtime) {
+        if (runtime || worldRuntime) {
           document.querySelector("footer span").textContent =
             "Click or type on the sketch · Right-drag to orbit · Scroll to zoom";
           canvas.addEventListener("contextmenu", (e) => e.preventDefault());
         }
-        const animated = count > 1 || Boolean(runtime);
+        const animated = count > 1 || Boolean(runtime) || Boolean(worldRuntime);
         let lightFrame = -1, spotRevision = -1;
         const [dx, dy, dz] = eye.map((v, i) => v - target[i]),
           startDistance = Math.max(0.01, Math.hypot(dx, dy, dz));
@@ -2173,7 +2310,7 @@
           if (externalPaused) {
             cancelAnimationFrame(frameRequest);
             previous = null;
-          } else if (!suspended && !gl.isContextLost()) {
+          } else if (!suspended && !isGpuLost()) {
             previous = null;
             frameRequest = requestAnimationFrame(render);
           }
@@ -2299,11 +2436,13 @@
             e.preventDefault();
           }
         };
-        gl.enable(gl.DEPTH_TEST);
-        gl.clearColor(0, 0, 0, 0);
+        if (gl) {
+          gl.enable(gl.DEPTH_TEST);
+          gl.clearColor(0, 0, 0, 0);
+        }
         const snapshot = retainFrame ? document.createElement("canvas") : null;
         function rememberFrame(now) {
-          if (!snapshot || gl.isContextLost()) return;
+          if (!snapshot || isGpuLost()) return;
           const scale = Math.min(1, 480/Math.max(canvas.width,canvas.height));
           const width = Math.max(1,Math.round(canvas.width*scale));
           const height = Math.max(1,Math.round(canvas.height*scale));
@@ -2317,9 +2456,57 @@
           lastCaptureTime = now;
           snapshotPending = false;
         }
-        const planner = createFlintDrawPlanner(gl);
+        const planner = gl ? createFlintDrawPlanner(gl) : { visible: () => true, compatible: () => false, instances: () => {}, restore: () => {} };
         const sceneryDetail=flintSceneryDetail(presentation?.detailLevels,geometry,uploadMesh);
-        const stats = canvas.flintStats = {contextLosses:startupLosses};
+        const audioTelemetryF32 = new Float32Array(16);
+        const wgpuViewProj = new Float32Array(16);
+        function packAudioTelemetry() {
+          const t = window.flintAudioTelemetry;
+          if (!t) return audioTelemetryF32;
+          audioTelemetryF32[0] = Number(t.bpmPhase) || 0;
+          audioTelemetryF32[1] = Number(t.cyclePhase) || 0;
+          audioTelemetryF32[2] = Number(t.beatPulse) || 0;
+          audioTelemetryF32[3] = Number(t.barIndex) || 0;
+          audioTelemetryF32[4] = Number(t.kickEnv) || 0;
+          audioTelemetryF32[5] = Number(t.snareEnv) || 0;
+          audioTelemetryF32[6] = Number(t.hatEnv) || 0;
+          audioTelemetryF32[7] = Number(t.subBand) || 0;
+          audioTelemetryF32[8] = Number(t.midBand) || 0;
+          audioTelemetryF32[9] = Number(t.highBand) || 0;
+          audioTelemetryF32[10] = Number(t.rms) || 0;
+          audioTelemetryF32[11] = Number(t.peak) || 0;
+          audioTelemetryF32[12] = Number(t.lufs) || -100;
+          audioTelemetryF32[13] = Number(t.activeVoices) || 0;
+          audioTelemetryF32[14] = t.qoaPlaying ? 1 : 0;
+          audioTelemetryF32[15] = Number(t.quantumsRendered) || 0;
+          return audioTelemetryF32;
+        }
+        function buildWebGPUViewProj(out, camEye, fwd, rgt, upVec, tanHalf, aspectRatio, halfH, farP) {
+          const n = 0.01;
+          const f = Math.max(10.0, farP);
+          const heightScale = halfH > 0 ? halfH : tanHalf;
+          const sx = 1.0 / (heightScale * aspectRatio);
+          const sy = 1.0 / heightScale;
+          const dotR = -(camEye[0] * rgt[0] + camEye[1] * rgt[1] + camEye[2] * rgt[2]);
+          const dotU = -(camEye[0] * upVec[0] + camEye[1] * upVec[1] + camEye[2] * upVec[2]);
+          const dotF = -(camEye[0] * fwd[0] + camEye[1] * fwd[1] + camEye[2] * fwd[2]);
+          if (halfH > 0) {
+            const sz = 1.0 / f;
+            out[0] = rgt[0] * sx; out[1] = upVec[0] * sy; out[2] = fwd[0] * sz; out[3] = 0;
+            out[4] = rgt[1] * sx; out[5] = upVec[1] * sy; out[6] = fwd[1] * sz; out[7] = 0;
+            out[8] = rgt[2] * sx; out[9] = upVec[2] * sy; out[10] = fwd[2] * sz; out[11] = 0;
+            out[12] = dotR * sx;  out[13] = dotU * sy;    out[14] = dotF * sz;  out[15] = 1;
+          } else {
+            const zA = f / (f - n);
+            const zB = (-n * f) / (f - n);
+            out[0] = rgt[0] * sx; out[1] = upVec[0] * sy; out[2] = fwd[0] * zA; out[3] = fwd[0];
+            out[4] = rgt[1] * sx; out[5] = upVec[1] * sy; out[6] = fwd[1] * zA; out[7] = fwd[1];
+            out[8] = rgt[2] * sx; out[9] = upVec[2] * sy; out[10] = fwd[2] * zA; out[11] = fwd[2];
+            out[12] = dotR * sx;  out[13] = dotU * sy;    out[14] = dotF * zA + zB; out[15] = dotF;
+          }
+          return out;
+        }
+        const stats = canvas.flintStats = {contextLosses:startupLosses, backend: webgpuRenderer ? "webgpu" : "webgl2"};
         const probeFrames = viewerOptions.has("flintProbe");
         const qualityMode = viewerOptions.get("flintQuality");
         const adaptive = flintAdaptiveResolution(qualityMode==="auto" || (qualityMode!=="fixed" && matchMedia("(pointer:coarse)").matches));
@@ -2331,7 +2518,7 @@
         }
         let lastReport = -Infinity;
         function render(now) {
-          if (suspended || externalPaused || gl.isContextLost()) return;
+          if (suspended || externalPaused || isGpuLost()) return;
           const dt = playing && previous !== null ? (now - previous) / 1000 : 0;
           const frameMs = previous === null ? 0 : now-previous;
           previous = now;
@@ -2363,8 +2550,6 @@
             if(canvas.height!==h)canvas.height = h;
           }
           const startCpu = performance.now();
-          gl.viewport(0, 0, w, h);
-          gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
           const sy = Math.sin(yaw),
             cy = Math.cos(yaw),
             sp = Math.sin(pitch),
@@ -2383,32 +2568,20 @@
           const up = [-sy * sp, cp, -cy * sp];
           const tanHalfFov = Math.tan((fov * Math.PI) / 360);
           const aspect = w / h, halfHeight = (ortho * 0.5 * distance) / startDistance;
+          const farPlane = Math.max(1000, 100 * distance);
           globalThis.flintAudioCamera?.(cameraEye,forward,up);
-          const fog=presentation?.atmosphere;
-          if(fog)gl.uniform4f(uniform.aerialFog,...fog.color,fog.density);
-          gl.uniform4f(uniform.lookdevToon, lookdevState.toonStrength, lookdevState.toonBands, lookdevState.toonRim, 0);
-          gl.uniform4f(uniform.lookdevGlass, lookdevState.glassEnabled, lookdevState.glassIor, 0, 0);
-          gl.uniform4f(uniform.lookdevBloom, lookdevState.bloomIntensity, lookdevState.bloomThreshold, lookdevState.fogDensity, lookdevState.exposureScale);
-          gl.uniform3fv(uniform.lookdevFogColor, lookdevState.fogColor);
-          gl.uniform4f(uniform.lookdevWaterTint, lookdevState.waterAbsorption[0], lookdevState.waterAbsorption[1], lookdevState.waterAbsorption[2], lookdevState.waterLevelY);
-          if (uniform.u_customTime) gl.uniform1f(uniform.u_customTime, elapsed || now * 0.001);
-          if (uniform.u_customValues) gl.uniform3f(uniform.u_customValues, lookdevState.exposureScale, lookdevState.sunScale, lookdevState.bloomIntensity);
-          if (uniform["u_flint_params[0]"]) gl.uniform4fv(uniform["u_flint_params[0]"], customShaderParams);
-          gl.uniform3fv(uniform.eye, cameraEye);
-          gl.uniform3fv(uniform.forward, forward);
-          gl.uniform3fv(uniform.right, right);
-          gl.uniform3fv(uniform.up, up);
-          gl.uniform4f(uniform.lens, tanHalfFov, aspect, halfHeight, Math.max(1000, 100 * distance));
+          const audioVecs = packAudioTelemetry();
           liveCamera?.setView(cameraEye, forward, right, up, tanHalfFov, aspect, halfHeight);
-          const advance = runtime && !failed && (!initialized || playing);
+          const advance = (runtime || worldRuntime) && !failed && (!initialized || playing);
           if (advance) {
             initialized = true;
             try {
               try {
-                runtime.frame(dt, elapsed);
+                if (runtime) runtime.frame(dt, elapsed);
+                if (worldRuntime) worldRuntime.step(dt);
                 clips?.advance(dt);
               } finally {
-                liveGeometry.flush();
+                liveGeometry?.flush();
                 paint.flush();
               }
             } catch (error) {
@@ -2420,18 +2593,6 @@
           }
           const frameIndex = Math.floor(elapsed * fps) % count,
             frame = frames[frameIndex];
-          gl.uniform3fv(uniform.sun, frame.sun);
-          if (lookdevState.sunScale !== 1) {
-            gl.uniform3f(uniform.sunlight, frame.sunlight[0] * lookdevState.sunScale, frame.sunlight[1] * lookdevState.sunScale, frame.sunlight[2] * lookdevState.sunScale);
-          } else {
-            gl.uniform3fv(uniform.sunlight, frame.sunlight);
-          }
-          gl.uniform2fv(uniform.environment, frame.environment);
-          const probe=probes[frame.probe||0];
-          gl.uniform1f(uniform.probeMaxLod,frame.probe?probe.levels-1:-1);
-          gl.uniform3fv(uniform["irradianceSH[0]"],probe.sh);
-          gl.activeTexture(gl.TEXTURE6);
-          gl.bindTexture(gl.TEXTURE_CUBE_MAP,probe.texture);
           const frameChanged = frameIndex !== lightFrame;
           if (frameChanged) {
             lightFrame = frameIndex;
@@ -2446,30 +2607,11 @@
                 ")";
             }
           }
-          if (liveLights) {
-            liveLights.upload(gl, lightsTexture, uniform.lightCount);
-          } else if (frameChanged) {
-            const size = Math.min(frame.lights.length / 16, maxLights);
-            gl.activeTexture(gl.TEXTURE4);
-            gl.bindTexture(gl.TEXTURE_2D, lightsTexture);
-            gl.texImage2D(
-              gl.TEXTURE_2D,
-              0,
-              gl.RGBA32F,
-              4,
-              Math.max(1, size),
-              0,
-              gl.RGBA,
-              gl.FLOAT,
-              size ? frame.lights : null,
-            );
-            gl.uniform1i(uniform.lightCount, size);
-          }
           const shadowChanged = exhibit?.update?.(now, cameraEye)?.shadowChanged;
           models.advance(Math.min(.1, animated ? dt : frameMs / 1000));
           importedGeometry.flush();
           paint.flush();
-          let draws = runtime ? frame.draws.map((d, i) => animatedDraw(d, d.handle ?? i)) : frame.draws;
+          let draws = (runtime || worldRuntime) ? frame.draws.map((d, i) => animatedDraw(d, d.handle ?? i)) : frame.draws;
           if (inspection) inspection.clear();
           if (exhibit?.draw || scene.revision || inspection) {
             draws = draws.map((d,i) => {
@@ -2507,115 +2649,186 @@
           const groupsChanged = renderedRevision !== scene.revision || modelsChanged;
           modelsChanged = false;
           renderedRevision = scene.revision;
-          if (shadows && shadows.enabled && (shadows.dirty || frameChanged || groupsChanged || (shadowChanged ?? (advance || exhibit))))
-            shadows.render(frame.sun, draws, geometry, textures, program, w, h);
-          if (shadows) {
-            gl.uniform1f(uniform.shadowStrength, shadows.strength);
-            if (shadows.enabled) gl.uniformMatrix4fv(uniform.shadowMatrix, false, shadows.matrix);
-          }
-          let spotRow = -1;
-          const lightRows = liveLights?.rows ?? frame.lights;
-          if(spotShadow.enabled && lightRows[spotShadow.index*16+7]===1){
-            spotRow=spotShadow.index;
-            if(spotShadow.dirty || spotRevision !== (liveLights?.spotRevision ?? 0) || frameChanged || groupsChanged || (shadowChanged ?? (advance || exhibit))){
-              spotRevision = liveLights?.spotRevision ?? 0;
-              if(!spotShadow.render(lightRows,draws,geometry,textures,program,w,h))spotRow=-1;
+
+          let distantDraws = 0, culled = 0, drawCalls = 0, triangles = 0, batches = 0, instances = 0, textureBinds = 0;
+          if (webgpuRenderer) {
+            buildWebGPUViewProj(wgpuViewProj, cameraEye, forward, right, up, tanHalfFov, aspect, halfHeight, farPlane);
+            webgpuRenderer.resize(w, h);
+            webgpuRenderer.setAudioTelemetry(audioVecs);
+            webgpuRenderer.setCustomShaderParams(customShaderParams);
+            const wgpuRes = webgpuRenderer.renderFrame({
+              width: w,
+              height: h,
+              viewProj: wgpuViewProj,
+              eye: cameraEye,
+              time: elapsed || now * 0.001,
+              frame,
+              draws,
+              geometry,
+              lightRows: liveLights?.rows ?? frame.lights,
+              lookdevState,
+            });
+            drawCalls = wgpuRes?.drawCalls ?? 0;
+            triangles = wgpuRes?.triangles ?? 0;
+          } else {
+            gl.viewport(0, 0, w, h);
+            gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+            const fog=presentation?.atmosphere;
+            if(fog)gl.uniform4f(uniform.aerialFog,...fog.color,fog.density);
+            gl.uniform4f(uniform.lookdevToon, lookdevState.toonStrength, lookdevState.toonBands, lookdevState.toonRim, 0);
+            gl.uniform4f(uniform.lookdevGlass, lookdevState.glassEnabled, lookdevState.glassIor, 0, 0);
+            gl.uniform4f(uniform.lookdevBloom, lookdevState.bloomIntensity, lookdevState.bloomThreshold, lookdevState.fogDensity, lookdevState.exposureScale);
+            gl.uniform3fv(uniform.lookdevFogColor, lookdevState.fogColor);
+            gl.uniform4f(uniform.lookdevWaterTint, lookdevState.waterAbsorption[0], lookdevState.waterAbsorption[1], lookdevState.waterAbsorption[2], lookdevState.waterLevelY);
+            if (uniform.u_customTime) gl.uniform1f(uniform.u_customTime, elapsed || now * 0.001);
+            if (uniform.u_customValues) gl.uniform3f(uniform.u_customValues, lookdevState.exposureScale, lookdevState.sunScale, lookdevState.bloomIntensity);
+            if (uniform["u_flint_params[0]"]) gl.uniform4fv(uniform["u_flint_params[0]"], customShaderParams);
+            if (uniform["u_audio[0]"]) gl.uniform4fv(uniform["u_audio[0]"], audioVecs);
+            gl.uniform3fv(uniform.eye, cameraEye);
+            gl.uniform3fv(uniform.forward, forward);
+            gl.uniform3fv(uniform.right, right);
+            gl.uniform3fv(uniform.up, up);
+            gl.uniform4f(uniform.lens, tanHalfFov, aspect, halfHeight, farPlane);
+            gl.uniform3fv(uniform.sun, frame.sun);
+            if (lookdevState.sunScale !== 1) {
+              gl.uniform3f(uniform.sunlight, frame.sunlight[0] * lookdevState.sunScale, frame.sunlight[1] * lookdevState.sunScale, frame.sunlight[2] * lookdevState.sunScale);
+            } else {
+              gl.uniform3fv(uniform.sunlight, frame.sunlight);
+            }
+            gl.uniform2fv(uniform.environment, frame.environment);
+            const probe=probes[frame.probe||0];
+            gl.uniform1f(uniform.probeMaxLod,frame.probe?probe.levels-1:-1);
+            gl.uniform3fv(uniform["irradianceSH[0]"],probe.sh);
+            gl.activeTexture(gl.TEXTURE6);
+            gl.bindTexture(gl.TEXTURE_CUBE_MAP,probe.texture);
+            if (liveLights) {
+              liveLights.upload(gl, lightsTexture, uniform.lightCount);
+            } else if (frameChanged) {
+              const size = Math.min(frame.lights.length / 16, maxLights);
+              gl.activeTexture(gl.TEXTURE4);
+              gl.bindTexture(gl.TEXTURE_2D, lightsTexture);
+              gl.texImage2D(
+                gl.TEXTURE_2D,
+                0,
+                gl.RGBA32F,
+                4,
+                Math.max(1, size),
+                0,
+                gl.RGBA,
+                gl.FLOAT,
+                size ? frame.lights : null,
+              );
+              gl.uniform1i(uniform.lightCount, size);
+            }
+            if (shadows && shadows.enabled && (shadows.dirty || frameChanged || groupsChanged || (shadowChanged ?? (advance || exhibit))))
+              shadows.render(frame.sun, draws, geometry, textures, program, w, h);
+            if (shadows) {
+              gl.uniform1f(uniform.shadowStrength, shadows.strength);
+              if (shadows.enabled) gl.uniformMatrix4fv(uniform.shadowMatrix, false, shadows.matrix);
+            }
+            let spotRow = -1;
+            const lightRows = liveLights?.rows ?? frame.lights;
+            if(spotShadow.enabled && lightRows[spotShadow.index*16+7]===1){
+              spotRow=spotShadow.index;
+              if(spotShadow.dirty || spotRevision !== (liveLights?.spotRevision ?? 0) || frameChanged || groupsChanged || (shadowChanged ?? (advance || exhibit))){
+                spotRevision = liveLights?.spotRevision ?? 0;
+                if(!spotShadow.render(lightRows,draws,geometry,textures,program,w,h))spotRow=-1;
+              }
+            }
+            gl.uniform1i(uniform.spotShadowRow,spotRow);
+            gl.uniform1f(uniform.spotStrength,spotRow<0 ? 0 : spotShadow.strength);
+            if(spotRow>=0)gl.uniformMatrix4fv(uniform.spotMatrix,false,spotShadow.matrix);
+            const planes = presentation?.frustumCulling === false ? null :
+              flintClipPlanes(cameraEye,forward,right,up,tanHalfFov,aspect,halfHeight,farPlane);
+            const opaque = [], transparent = [];
+            // Shadow passes and texture uploads can change these units before each main pass.
+            const boundMaps = [];
+            for (const draw of draws) {
+              if (planes && !planner.visible(planes, geometry[draw.id], draw.matrix)) culled++;
+              else {
+                const detail=sceneryDetail(draw,cameraEye);
+                if(detail!==draw)distantDraws++;
+                (draw.blend ? transparent : opaque).push(detail);
+              }
+            }
+            function renderMesh(draw, start=0, end=1) {
+              const mesh = geometry[draw.id];
+              gl.bindVertexArray(mesh.vao);
+              const count = end-start;
+              gl.uniform1i(uniform.instanced, count>1);
+              if (count === 1) gl.uniformMatrix4fv(uniform.model, false, draw.matrix);
+              gl.uniform3fv(uniform.color, draw.color);
+              gl.uniform3fv(uniform.emission, draw.emission);
+              gl.uniform4fv(uniform.surface, draw.surface);
+              gl.uniform2fv(uniform.uvScale, draw.uvScale);
+              gl.uniform2fv(uniform.coat, draw.coat);
+              gl.uniform1f(uniform.specularFactor,draw.specular??1);
+              if(draw.sheen)gl.uniform4fv(uniform.sheen,draw.sheen);
+              else gl.uniform4f(uniform.sheen,0,0,0,.5);
+              gl.uniform1f(uniform.occlusionStrength,draw.occlusionStrength??-1);
+              gl.uniform1i(uniform.uvMask, draw.uvMask || 0);
+              if (uniform.hasAlbedo) gl.uniform1i(uniform.hasAlbedo, draw.maps[0] !== 0);
+              gl.uniform1i(uniform.hasNormal, draw.maps[1] !== 0);
+              if (uniform.hasOrm) gl.uniform1i(uniform.hasOrm, draw.maps[2] !== 0);
+              if (uniform.u_materialId) gl.uniform1i(uniform.u_materialId, draw.handle ?? 0);
+              gl.uniform1i(uniform.blend, draw.blend);
+              gl.uniform4f(
+                uniform.lookdevWater,
+                draw.isWater ? 1 : 0,
+                lookdevState.waterWaveScale,
+                lookdevState.waterFoam,
+                now * 0.001,
+              );
+              for (let i = 0; i < draw.maps.length; i++) {
+                const id = draw.maps[i];
+                if (boundMaps[i] === id) continue;
+                gl.activeTexture(i===4 ? gl.TEXTURE8 : gl.TEXTURE0 + i);
+                gl.bindTexture(gl.TEXTURE_2D, textures[id]);
+                boundMaps[i] = id;
+                textureBinds++;
+              }
+              drawCalls++;
+              if (!draw.wire) triangles += Math.floor((mesh.indices || mesh.vertices)/3)*count;
+              if (count>1) {
+                planner.instances(mesh, opaque, start, end);
+                batches++;
+                instances += count;
+              } else if (draw.wire && mesh.source) renderEdges(mesh);
+              else if (mesh.indices)
+                gl.drawElements(gl.TRIANGLES, mesh.indices, gl.UNSIGNED_INT, 0);
+              else gl.drawArrays(gl.TRIANGLES, 0, mesh.vertices);
+            }
+            for (let start=0; start<opaque.length;) {
+              let end = start+1;
+              if (presentation?.instancing !== false) {
+                while (end < opaque.length && planner.compatible(opaque[start],opaque[end])) end++;
+              }
+              renderMesh(opaque[start], start, end);
+              start = end;
+            }
+            if (transparent.length) {
+              const z = (d) =>
+                d.matrix[12] * sy * cp +
+                d.matrix[13] * sp +
+                d.matrix[14] * cy * cp;
+              transparent.sort((a, b) => z(a) - z(b));
+              gl.enable(gl.BLEND);
+              gl.blendFuncSeparate(
+                gl.ONE,
+                gl.ONE_MINUS_SRC_ALPHA,
+                gl.ONE,
+                gl.ONE_MINUS_SRC_ALPHA,
+              );
+              gl.depthMask(false);
+              for (const draw of transparent) renderMesh(draw);
+              gl.depthMask(true);
+              gl.disable(gl.BLEND);
             }
           }
-          gl.uniform1i(uniform.spotShadowRow,spotRow);
-          gl.uniform1f(uniform.spotStrength,spotRow<0 ? 0 : spotShadow.strength);
-          if(spotRow>=0)gl.uniformMatrix4fv(uniform.spotMatrix,false,spotShadow.matrix);
-          const planes = presentation?.frustumCulling === false ? null :
-            flintClipPlanes(cameraEye,forward,right,up,tanHalfFov,aspect,halfHeight,Math.max(1000,100*distance));
-          const opaque = [], transparent = [];
-          let distantDraws=0, culled = 0, drawCalls = 0, triangles = 0, batches = 0, instances = 0, textureBinds = 0;
-          // Shadow passes and texture uploads can change these units before each main pass.
-          const boundMaps = [];
-          for (const draw of draws) {
-            if (planes && !planner.visible(planes, geometry[draw.id], draw.matrix)) culled++;
-            else {
-              const detail=sceneryDetail(draw,cameraEye);
-              if(detail!==draw)distantDraws++;
-              (draw.blend ? transparent : opaque).push(detail);
-            }
-          }
-          function renderMesh(draw, start=0, end=1) {
-            const mesh = geometry[draw.id];
-            gl.bindVertexArray(mesh.vao);
-            const count = end-start;
-            gl.uniform1i(uniform.instanced, count>1);
-            if (count === 1) gl.uniformMatrix4fv(uniform.model, false, draw.matrix);
-            gl.uniform3fv(uniform.color, draw.color);
-            gl.uniform3fv(uniform.emission, draw.emission);
-            gl.uniform4fv(uniform.surface, draw.surface);
-            gl.uniform2fv(uniform.uvScale, draw.uvScale);
-            gl.uniform2fv(uniform.coat, draw.coat);
-            gl.uniform1f(uniform.specularFactor,draw.specular??1);
-            if(draw.sheen)gl.uniform4fv(uniform.sheen,draw.sheen);
-            else gl.uniform4f(uniform.sheen,0,0,0,.5);
-            gl.uniform1f(uniform.occlusionStrength,draw.occlusionStrength??-1);
-            gl.uniform1i(uniform.uvMask, draw.uvMask || 0);
-            if (uniform.hasAlbedo) gl.uniform1i(uniform.hasAlbedo, draw.maps[0] !== 0);
-            gl.uniform1i(uniform.hasNormal, draw.maps[1] !== 0);
-            if (uniform.hasOrm) gl.uniform1i(uniform.hasOrm, draw.maps[2] !== 0);
-            if (uniform.u_materialId) gl.uniform1i(uniform.u_materialId, draw.handle ?? 0);
-            gl.uniform1i(uniform.blend, draw.blend);
-            gl.uniform4f(
-              uniform.lookdevWater,
-              draw.isWater ? 1 : 0,
-              lookdevState.waterWaveScale,
-              lookdevState.waterFoam,
-              now * 0.001,
-            );
-            for (let i = 0; i < draw.maps.length; i++) {
-              const id = draw.maps[i];
-              if (boundMaps[i] === id) continue;
-              gl.activeTexture(i===4 ? gl.TEXTURE8 : gl.TEXTURE0 + i);
-              gl.bindTexture(gl.TEXTURE_2D, textures[id]);
-              boundMaps[i] = id;
-              textureBinds++;
-            }
-            drawCalls++;
-            if (!draw.wire) triangles += Math.floor((mesh.indices || mesh.vertices)/3)*count;
-            if (count>1) {
-              planner.instances(mesh, opaque, start, end);
-              batches++;
-              instances += count;
-            } else if (draw.wire && mesh.source) renderEdges(mesh);
-            else if (mesh.indices)
-              gl.drawElements(gl.TRIANGLES, mesh.indices, gl.UNSIGNED_INT, 0);
-            else gl.drawArrays(gl.TRIANGLES, 0, mesh.vertices);
-          }
-          for (let start=0; start<opaque.length;) {
-            let end = start+1;
-            if (presentation?.instancing !== false) {
-              while (end < opaque.length && planner.compatible(opaque[start],opaque[end])) end++;
-            }
-            renderMesh(opaque[start], start, end);
-            start = end;
-          }
-          if (transparent.length) {
-            const z = (d) =>
-              d.matrix[12] * sy * cp +
-              d.matrix[13] * sp +
-              d.matrix[14] * cy * cp;
-            transparent.sort((a, b) => z(a) - z(b));
-            gl.enable(gl.BLEND);
-            gl.blendFuncSeparate(
-              gl.ONE,
-              gl.ONE_MINUS_SRC_ALPHA,
-              gl.ONE,
-              gl.ONE_MINUS_SRC_ALPHA,
-            );
-            gl.depthMask(false);
-            for (const draw of transparent) renderMesh(draw);
-            gl.depthMask(true);
-            gl.disable(gl.BLEND);
-          }
-          Object.assign(stats, {drawCalls,triangles,culled,considered:draws.length,batches,instances,textureBinds,
+          Object.assign(stats, {backend: webgpuRenderer ? "webgpu" : "webgl2", drawCalls,triangles,culled,considered:draws.length,batches,instances,textureBinds,
                                 width:w,height:h,distantDraws,resolutionScale,frameMs,cpuMs:performance.now()-startCpu});
           if (statsView && now-lastReport>300) {
-            statsView.textContent = w+"×"+h+" · "+drawCalls+" main draws · "+triangles+" triangles · "+
+            statsView.textContent = (webgpuRenderer ? "WebGPU · " : "WebGL2 · ") + w+"×"+h+" · "+drawCalls+" main draws · "+triangles+" triangles · "+
               frameMs.toFixed(1)+" ms/frame · "+stats.cpuMs.toFixed(1)+" ms CPU · "+stats.contextLosses+" context losses";
             lastReport = now;
           }
@@ -2624,7 +2837,7 @@
             snapshotPending = true;
             if (captureSettledView || snapshot.isConnected || now-lastCaptureTime >= 1200)
               rememberFrame(now);
-            if (snapshot.isConnected && !gl.isContextLost()) snapshot.remove();
+            if (snapshot.isConnected && !isGpuLost()) snapshot.remove();
           }
           if (!viewerReady) { viewerReady = true; publishViewer(); }
           // Expose the completed buffer before compositing clears it, only in phone tests.
@@ -2632,22 +2845,25 @@
           if (probeFrames) {stats.probeEye=cameraEye;canvas.dispatchEvent(new Event("flint-rendered"))}
           frameRequest = requestAnimationFrame(render);
         }
-        canvas.removeEventListener("webglcontextlost", lostDuringStartup);
-        canvas.addEventListener("webglcontextlost", event => {
-          event.preventDefault();
-          stats.contextLosses++;
-          suspended = true;
-          cancelAnimationFrame(frameRequest);
-          drag = pinch = null;
-          if (snapshot?.hasAttribute("data-captured")) {
-            snapshot.style.background = canvas.style.background;
-            snapshot.style.pointerEvents = "none";
-            snapshot.setAttribute("aria-hidden","true");
-            canvas.after(snapshot);
-          }
-          document.querySelector("#error").textContent = "Restoring the 3D view…";
-        });
+        if (gl) {
+          canvas.removeEventListener("webglcontextlost", lostDuringStartup);
+          canvas.addEventListener("webglcontextlost", event => {
+            event.preventDefault();
+            stats.contextLosses++;
+            suspended = true;
+            cancelAnimationFrame(frameRequest);
+            drag = pinch = null;
+            if (snapshot?.hasAttribute("data-captured")) {
+              snapshot.style.background = canvas.style.background;
+              snapshot.style.pointerEvents = "none";
+              snapshot.setAttribute("aria-hidden","true");
+              canvas.after(snapshot);
+            }
+            document.querySelector("#error").textContent = "Restoring the 3D view…";
+          });
+        }
         function restoreContext() {
+          if (!gl) return;
           try {
             installProgram();
             for (const mesh of geometry) if (mesh && !mesh.mutable) uploadMesh(mesh);
@@ -2673,7 +2889,7 @@
             document.querySelector("#error").textContent = "Reload to restart the 3D view. " + error.message;
           }
         }
-        canvas.addEventListener("webglcontextrestored", restoreContext);
+        if (gl) canvas.addEventListener("webglcontextrestored", restoreContext);
         document.addEventListener("visibilitychange", () => {
             drewPrevious=false;adaptive.reset();
             previous = null;
@@ -2706,8 +2922,10 @@
                 const replacement=readMesh(buffer,0);
                 if (replacement.offset!==buffer.byteLength) throw Error("Invalid streamed mesh");
                 const old=geometry[slot];
-                if (!gl.isContextLost()) {
-                  uploadMesh(replacement.mesh);
+                if (webgpuRenderer) {
+                  webgpuRenderer.uploadMesh(slot, replacement.mesh);
+                } else if (gl && !gl.isContextLost()) {
+                  uploadMesh(replacement.mesh, slot);
                   gl.deleteVertexArray(old.vao);
                   old.gpuBuffers.forEach(obj=>gl.deleteBuffer(obj));
                   const wire=wireMeshes.get(old);
@@ -2721,7 +2939,9 @@
                 const rgba = new Uint8Array(buffer);
                 if (rgba.length !== 4*w*h) throw Error("Invalid texture byte count");
                 capturedImages[slot] = {w,h,rgba};
-                if (!gl.isContextLost()) {
+                if (webgpuRenderer) {
+                  textures[slot] = webgpuRenderer.uploadTexture(slot, w, h, rgba);
+                } else if (gl && !gl.isContextLost()) {
                   gl.activeTexture(gl.TEXTURE0);
                   const previousTexture = textures[slot];
                   textures[slot] = texture(w,h,rgba);
@@ -2741,8 +2961,8 @@
           canvas.dataset.refinedMeshes = String(meshes);
           canvas.dispatchEvent(new CustomEvent("flint-refined", {detail: {meshes, textures:texturesLoaded, total:upgrades.length}}));
         }
-        if (!gl.isContextLost()) {
-          if (startupLosses) restoreContext();
+        if (!isGpuLost()) {
+          if (startupLosses && gl) restoreContext();
           else frameRequest = requestAnimationFrame(render);
         }
         requestAnimationFrame(() => { if (upgrades.length) refineAssets(); });

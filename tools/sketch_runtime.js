@@ -33,35 +33,65 @@ async function loadFlintRuntime(moduleSource, canvas, {scene, clips, geometry, l
     if (virtualStick.enabled || typeof document === "undefined") return;
     virtualStick.enabled = true;
     if (layout <= 0) return;
-    const host = document.createElement("div");
-    host.className = "flint-virtual-controls";
-    host.style.cssText = "position:fixed;left:16px;bottom:52px;width:112px;height:112px;border-radius:50%;border:1px solid rgba(255,255,255,0.28);background:rgba(12,23,27,0.45);touch-action:none;z-index:20;user-select:none;";
-    const knob = document.createElement("div");
-    knob.style.cssText = "position:absolute;left:36px;top:36px;width:40px;height:40px;border-radius:50%;background:rgba(255,156,74,0.8);pointer-events:none;";
-    host.appendChild(knob);
-    let stickPid = null;
-    const updateStick = (ev) => {
-      const r = host.getBoundingClientRect();
-      const dx = (ev.clientX - (r.left + r.width * 0.5)) / (r.width * 0.5);
-      const dy = (ev.clientY - (r.top + r.height * 0.5)) / (r.height * 0.5);
-      const mag = Math.hypot(dx, dy);
-      const scale = mag > 1 ? 1 / mag : 1;
-      virtualStick.lx = dx * scale;
-      virtualStick.ly = -dy * scale;
-      knob.style.transform = `translate(${(virtualStick.lx * 34).toFixed(1)}px, ${(-virtualStick.ly * 34).toFixed(1)}px)`;
+    const container = document.createElement("div");
+    container.className = "flint-virtual-controls";
+    container.style.cssText = "position:fixed;inset:0;pointer-events:none;z-index:20;user-select:none;";
+
+    function makeStick(side, onAxis) {
+      const pad = document.createElement("div");
+      pad.className = `flint-virtual-stick flint-virtual-stick-${side}`;
+      const posCss = side === "left" ? "left:16px;bottom:52px;" : "right:16px;bottom:52px;";
+      pad.style.cssText = `position:fixed;${posCss}width:112px;height:112px;border-radius:50%;border:1px solid rgba(255,255,255,0.28);background:rgba(12,23,27,0.45);touch-action:none;pointer-events:auto;`;
+      const knob = document.createElement("div");
+      knob.style.cssText = `position:absolute;left:36px;top:36px;width:40px;height:40px;border-radius:50%;background:${side === "left" ? "rgba(255,156,74,0.82)" : "rgba(104,196,255,0.82)"};pointer-events:none;`;
+      pad.appendChild(knob);
+      let stickPid = null;
+      const updateStick = (ev) => {
+        const r = pad.getBoundingClientRect();
+        const dx = (ev.clientX - (r.left + r.width * 0.5)) / (r.width * 0.5);
+        const dy = (ev.clientY - (r.top + r.height * 0.5)) / (r.height * 0.5);
+        const mag = Math.hypot(dx, dy);
+        const scale = mag > 1 ? 1 / mag : 1;
+        const ax = dx * scale;
+        const ay = -dy * scale;
+        onAxis(ax, ay);
+        knob.style.transform = `translate(${(ax * 34).toFixed(1)}px, ${(-ay * 34).toFixed(1)}px)`;
+      };
+      pad.addEventListener("pointerdown", (ev) => { stickPid = ev.pointerId; pad.setPointerCapture?.(ev.pointerId); updateStick(ev); });
+      pad.addEventListener("pointermove", (ev) => { if (ev.pointerId === stickPid) updateStick(ev); });
+      const resetStick = (ev) => {
+        if (ev.pointerId !== stickPid) return;
+        stickPid = null;
+        onAxis(0, 0);
+        knob.style.transform = "translate(0px, 0px)";
+      };
+      pad.addEventListener("pointerup", resetStick);
+      pad.addEventListener("pointercancel", resetStick);
+      return pad;
+    }
+
+    const leftPad = makeStick("left", (ax, ay) => { virtualStick.lx = ax; virtualStick.ly = ay; });
+    const rightPad = makeStick("right", (ax, ay) => { virtualStick.rx = ax; virtualStick.ry = ay; });
+    container.appendChild(leftPad);
+    container.appendChild(rightPad);
+
+    // Compact action buttons (Jump / Action) for mobile twin-stick play
+    const makeBtn = (label, rightPx, bottomPx, code) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.textContent = label;
+      btn.style.cssText = `position:fixed;right:${rightPx}px;bottom:${bottomPx}px;width:44px;height:44px;border-radius:50%;border:1px solid rgba(255,255,255,0.34);background:rgba(12,23,27,0.58);color:#fff;font:600 13px/1 system-ui,sans-serif;touch-action:none;pointer-events:auto;`;
+      btn.addEventListener("pointerdown", (ev) => { ev.preventDefault(); keys.add(code); navigator.vibrate?.(12); });
+      const up = () => keys.delete(code);
+      btn.addEventListener("pointerup", up);
+      btn.addEventListener("pointercancel", up);
+      return btn;
     };
-    host.addEventListener("pointerdown", (ev) => { stickPid = ev.pointerId; host.setPointerCapture?.(ev.pointerId); updateStick(ev); });
-    host.addEventListener("pointermove", (ev) => { if (ev.pointerId === stickPid) updateStick(ev); });
-    const resetStick = (ev) => {
-      if (ev.pointerId !== stickPid) return;
-      stickPid = null;
-      virtualStick.lx = 0; virtualStick.ly = 0;
-      knob.style.transform = "translate(0px, 0px)";
-    };
-    host.addEventListener("pointerup", resetStick);
-    host.addEventListener("pointercancel", resetStick);
-    document.body?.appendChild(host);
-    virtualStick.root = host;
+    container.appendChild(makeBtn("A", 142, 62, 32)); // Space / Jump
+    container.appendChild(makeBtn("B", 142, 116, 69)); // E / Interact
+
+    document.body?.appendChild(container);
+    virtualStick.root = container;
   }
 
   function pollGamepad(idx) {
@@ -567,5 +597,207 @@ async function loadFlintRuntime(moduleSource, canvas, {scene, clips, geometry, l
       return { ...draw, matrix, color: edit.color || draw.color,
         emission: edit.emission || draw.emission };
     },
+  };
+}
+
+/**
+ * Auto-instantiates `#flint-world-wasm` (`src/flint/wasm/world_runtime.mojo`) above `__heap_base`,
+ * feeds Gamepad + Twin-Stick Virtual Controls + Multi-Touch + Gyro + RoomClient `flint_net_*` ABI,
+ * steps deterministic 6-DOF physics, and syncs the zero-copy linear-memory transform slab.
+ */
+async function loadFlintWorldRuntime(worldWasmSource, canvas, { geometry, roomClient, webgpu } = {}) {
+  const rawB64 = typeof worldWasmSource === "string"
+    ? worldWasmSource.trim()
+    : (worldWasmSource?.textContent || "").trim();
+  if (!rawB64) return null;
+
+  const bytes = Uint8Array.from(atob(rawB64), (c) => c.charCodeAt(0));
+  const utf8 = new TextDecoder();
+  let instance = null;
+
+  const mathOps = {
+    sin: Math.sin, cos: Math.cos, tan: Math.tan,
+    asin: Math.asin, acos: Math.acos, atan: Math.atan, atan2: Math.atan2,
+    pow: Math.pow, exp: Math.exp, exp2: (x) => 2 ** x, expm1: Math.expm1,
+    log: Math.log, log2: Math.log2, log10: Math.log10, log1p: Math.log1p,
+    sqrt: Math.sqrt, floor: Math.floor, ceil: Math.ceil, fabs: Math.abs,
+    fmod: (a, b) => a % b, hypot: Math.hypot,
+    fmin: (x, y) => (Number.isNaN(x) ? y : Number.isNaN(y) ? x : Math.min(x, y)),
+    fmax: (x, y) => (Number.isNaN(x) ? y : Number.isNaN(y) ? x : Math.max(x, y)),
+    copysign: (x, y) => (y < 0 || (y === 0 && 1 / y < 0) ? -Math.abs(x) : Math.abs(x)),
+    fma: (a, b, c) => a * b + c,
+    trunc: Math.trunc, round: Math.round, rint: Math.round,
+  };
+  const env = {};
+  for (const [k, fn] of Object.entries(mathOps)) env[k] = env[k + "f"] = fn;
+
+  const readStr = (ptr, len) => {
+    const start = ptr >>> 0;
+    const buf = instance?.exports?.memory?.buffer;
+    if (!buf || len < 0 || start + len > buf.byteLength) return "";
+    return utf8.decode(new Uint8Array(buf, start, len));
+  };
+  env.flint_net_join_room = (codePtr, codeLen, relayPtr, relayLen) => {
+    const client = roomClient || globalThis.flintRoomClient;
+    if (!client || typeof client.join !== "function") return 0;
+    const code = readStr(codePtr, codeLen);
+    const relay = relayLen > 0 ? readStr(relayPtr, relayLen) : "";
+    if (!code) return 0;
+    client.join(code, relay || undefined);
+    return 1;
+  };
+  env.flint_net_poll = () => {
+    const client = roomClient || globalThis.flintRoomClient;
+    return client && typeof client.poll === "function" ? (client.poll() | 0) : 0;
+  };
+  env.flint_net_send = (ptr, len) => {
+    const client = roomClient || globalThis.flintRoomClient;
+    const buf = instance?.exports?.memory?.buffer;
+    if (!client || !buf || len <= 0) return 0;
+    const start = ptr >>> 0;
+    if (start + len > buf.byteLength) return 0;
+    return Number(client.sendBinary(new Uint8Array(buf, start, len).slice()));
+  };
+  env.flint_net_recv = (outPtr, maxBytes) => {
+    const client = roomClient || globalThis.flintRoomClient;
+    const buf = instance?.exports?.memory?.buffer;
+    if (!client || !buf || maxBytes <= 0) return 0;
+    const pkt = client.recvBinary();
+    if (!pkt || pkt.byteLength === 0) return 0;
+    const start = outPtr >>> 0;
+    const n = Math.min(maxBytes | 0, pkt.byteLength);
+    if (start + n > buf.byteLength) return 0;
+    new Uint8Array(buf, start, n).set(pkt.subarray(0, n));
+    return n;
+  };
+  env.flint_net_peer_id = () => {
+    const client = roomClient || globalThis.flintRoomClient;
+    return client ? (client.getState?.().peerId ?? -1) : -1;
+  };
+  env.flint_net_state = () => {
+    const client = roomClient || globalThis.flintRoomClient;
+    if (!client || typeof client.getState !== "function") return 0;
+    const st = client.getState();
+    return st.connected ? (st.rtcActive ? 3 : 2) : (st.connecting ? 1 : 0);
+  };
+
+  const instantiated = await WebAssembly.instantiate(bytes, { env });
+  instance = instantiated.instance;
+  const ex = instance.exports;
+  if (typeof ex.flint_world_size !== "function" || typeof ex.flint_world_init !== "function" || typeof ex.flint_world_step !== "function") {
+    throw Error("World runtime WASM missing required flint_world_* exports.");
+  }
+
+  const worldBytes = ex.flint_world_size() | 0;
+  const rawHeap = ex.__heap_base !== undefined && ex.__heap_base !== null
+    ? (typeof ex.__heap_base === "number" ? ex.__heap_base : Number(ex.__heap_base.value))
+    : 65536;
+  const worldPtr = (Math.max(65536, Number.isFinite(rawHeap) ? (rawHeap | 0) : 65536) + 63) & ~63;
+  const needed = worldPtr + worldBytes + 4096;
+  if (needed > ex.memory.buffer.byteLength) {
+    ex.memory.grow(Math.ceil((needed - ex.memory.buffer.byteLength) / 65536));
+  }
+  const rc = ex.flint_world_init(worldPtr, -9.81);
+  if (rc !== 0) throw Error("flint_world_init failed: " + rc);
+
+  const edits = new Map();
+  const touches = new Map();
+  const vstick = { lx: 0, ly: 0, rx: 0, ry: 0 };
+  const gyro = new Float32Array([0, 0, 0, 1]);
+
+  if (canvas && typeof canvas.addEventListener === "function") {
+    const updateTouch = (ev, active) => {
+      if (ev.pointerType !== "touch") return;
+      if (!active) { touches.delete(ev.pointerId); return; }
+      const r = canvas.getBoundingClientRect();
+      const x = Math.max(0, Math.min(1, (ev.clientX - r.left) / Math.max(1, r.width)));
+      const y = Math.max(0, Math.min(1, (ev.clientY - r.top) / Math.max(1, r.height)));
+      touches.set(ev.pointerId, { x, y });
+    };
+    canvas.addEventListener("pointerdown", (e) => updateTouch(e, true));
+    canvas.addEventListener("pointermove", (e) => { if (touches.has(e.pointerId)) updateTouch(e, true); });
+    canvas.addEventListener("pointerup", (e) => updateTouch(e, false));
+    canvas.addEventListener("pointercancel", (e) => updateTouch(e, false));
+  }
+
+  function syncSlab() {
+    if (typeof ex.flint_world_sync_transforms_ptr !== "function" || typeof ex.flint_world_sync_transform_count !== "function") {
+      return 0;
+    }
+    const ptr = ex.flint_world_sync_transforms_ptr(worldPtr) >>> 0;
+    const count = ex.flint_world_sync_transform_count(worldPtr) | 0;
+    if (!ptr || count <= 0) return 0;
+    if (webgpu && typeof webgpu.syncTransformsFromWasm === "function") {
+      webgpu.syncTransformsFromWasm(ex, worldPtr);
+    }
+    const slab = new Float32Array(ex.memory.buffer, ptr, count * 12);
+    for (let i = 0; i < count; i++) {
+      const base = i * 12;
+      const drawIdx = slab[base] | 0;
+      if (geometry && typeof geometry.draw === "function" && !geometry.draw(drawIdx)) continue;
+      let edit = edits.get(drawIdx);
+      if (!edit) {
+        edit = { matrix: new Float32Array(16) };
+        edits.set(drawIdx, edit);
+      }
+      const px = slab[base + 2], py = slab[base + 3], pz = slab[base + 4];
+      const qx = slab[base + 5], qy = slab[base + 6], qz = slab[base + 7], qw = slab[base + 8];
+      const sx = slab[base + 9], sy = slab[base + 10], sz = slab[base + 11];
+      const xx = qx * qx, yy = qy * qy, zz = qz * qz;
+      const xy = qx * qy, xz = qx * qz, yz = qy * qz;
+      const wx = qw * qx, wy = qw * qy, wz = qw * qz;
+      const m = edit.matrix;
+      m[0] = (1 - 2 * (yy + zz)) * sx; m[1] = 2 * (xy + wz) * sx; m[2] = 2 * (xz - wy) * sx; m[3] = 0;
+      m[4] = 2 * (xy - wz) * sy; m[5] = (1 - 2 * (xx + zz)) * sy; m[6] = 2 * (yz + wx) * sy; m[7] = 0;
+      m[8] = 2 * (xz + wy) * sz; m[9] = 2 * (yz - wx) * sz; m[10] = (1 - 2 * (xx + yy)) * sz; m[11] = 0;
+      m[12] = px; m[13] = py; m[14] = pz; m[15] = 1;
+    }
+    return count;
+  }
+
+  function step(dt) {
+    const pads = typeof navigator !== "undefined" && typeof navigator.getGamepads === "function" ? navigator.getGamepads() : null;
+    const pad = pads && pads[0] ? pads[0] : null;
+    if (typeof ex.flint_world_set_input === "function") {
+      const lx = pad?.axes?.[0] || 0;
+      const ly = pad?.axes?.[1] || 0;
+      const rx = pad?.axes?.[2] || 0;
+      const ry = pad?.axes?.[3] || 0;
+      let btns = 0;
+      if (pad?.buttons) {
+        for (let b = 0; b < Math.min(16, pad.buttons.length); b++) {
+          if (pad.buttons[b]?.pressed) btns |= (1 << b);
+        }
+      }
+      ex.flint_world_set_input(worldPtr, lx, ly, rx, ry, btns, gyro[0], gyro[1], gyro[2], gyro[3]);
+    }
+    if (typeof ex.flint_world_set_virtual_stick === "function") {
+      ex.flint_world_set_virtual_stick(worldPtr, vstick.lx, vstick.ly, vstick.rx, vstick.ry);
+    }
+    if (typeof ex.flint_world_set_touch === "function") {
+      const tlist = Array.from(touches.values());
+      for (let f = 0; f < 4; f++) {
+        if (f < tlist.length) ex.flint_world_set_touch(worldPtr, f, 1, tlist[f].x, tlist[f].y);
+        else ex.flint_world_set_touch(worldPtr, f, 0, 0, 0);
+      }
+    }
+    ex.flint_world_step(worldPtr, dt);
+    return syncSlab();
+  }
+
+  return {
+    exports: ex,
+    worldPtr,
+    step,
+    syncSlab,
+    setVirtualStick(lx, ly, rx, ry) {
+      vstick.lx = lx; vstick.ly = ly; vstick.rx = rx; vstick.ry = ry;
+    },
+    resolve(draw, index) {
+      const edit = edits.get(index);
+      return edit ? { ...draw, matrix: edit.matrix } : draw;
+    },
+    getStateHash: () => (typeof ex.flint_world_state_hash === "function" ? ex.flint_world_state_hash(worldPtr) : 0n),
+    getAliveCount: () => (typeof ex.flint_world_alive_count === "function" ? (ex.flint_world_alive_count(worldPtr) | 0) : 0),
   };
 }

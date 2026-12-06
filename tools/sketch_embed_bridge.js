@@ -19,6 +19,10 @@ function attachFlintViewer({
   loadGhost,
   clearGhost,
   getGhostState,
+  joinRoom,
+  leaveRoom,
+  getRoomState,
+  getBackend,
 }) {
   const listeners = new Set();
   let down;
@@ -108,6 +112,34 @@ function attachFlintViewer({
     getGhostState() {
       return typeof getGhostState === "function" ? getGhostState() : null;
     },
+    joinRoom(code, relayUrl) {
+      if (typeof joinRoom === "function") return joinRoom(code, relayUrl);
+      return window.flintRoomClient ? window.flintRoomClient.join(code, relayUrl) : null;
+    },
+    leaveRoom() {
+      if (typeof leaveRoom === "function") {
+        leaveRoom();
+        return true;
+      }
+      if (window.flintRoomClient) {
+        window.flintRoomClient.leave();
+        return true;
+      }
+      return false;
+    },
+    getRoomState() {
+      if (typeof getRoomState === "function") return getRoomState();
+      return window.flintRoomClient ? window.flintRoomClient.getState() : null;
+    },
+    getBackend() {
+      if (typeof getBackend === "function") return getBackend();
+      const backend = canvas?.dataset?.renderBackend || (window.flintWebGPURenderer ? "webgpu" : "webgl2");
+      return {
+        backend,
+        tier: backend === "webgpu" ? 1 : 0,
+        stats: window.flintWebGPURenderer?.getStats?.() || null,
+      };
+    },
     onPick(callback) {
       if (typeof callback !== "function") throw TypeError("Expected a pick callback");
       if (!listeners.size) {
@@ -150,6 +182,10 @@ function attachFlintViewer({
     "loadGhost",
     "clearGhost",
     "getGhostState",
+    "joinRoom",
+    "leaveRoom",
+    "getRoomState",
+    "getBackend",
   ]);
 
   function bindRpcPort(port) {
@@ -164,8 +200,20 @@ function attachFlintViewer({
         port.postMessage({ type: "flint-event", event: "ghost-pose", detail: event.detail });
       } catch {}
     };
+    const onRoomState = (event) => {
+      try {
+        port.postMessage({ type: "flint-event", event: "room-state", detail: event.detail });
+      } catch {}
+    };
+    const onRoomPeer = (event) => {
+      try {
+        port.postMessage({ type: "flint-event", event: "room-peer", detail: event.detail });
+      } catch {}
+    };
     window.addEventListener("flint-tweak-change", onTweak);
     window.addEventListener("flint-ghost-pose", onGhostPose);
+    window.addEventListener("flint-room-state", onRoomState);
+    window.addEventListener("flint-room-peer", onRoomPeer);
 
     port.onmessage = async (event) => {
       const msg = event.data;
@@ -177,6 +225,8 @@ function attachFlintViewer({
         }
         window.removeEventListener("flint-tweak-change", onTweak);
         window.removeEventListener("flint-ghost-pose", onGhostPose);
+        window.removeEventListener("flint-room-state", onRoomState);
+        window.removeEventListener("flint-room-peer", onRoomPeer);
         port.close();
         return;
       }

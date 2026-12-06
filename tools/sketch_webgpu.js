@@ -195,6 +195,18 @@ fn fs_post(inp: VsOut) -> @location(0) vec4<f32> {
     ldr = mix(ldr, vec3<f32>(0.05, 0.05, 0.07), edge * clamp(post.exposure_bloom_lut_ink.w, 0.0, 1.0));
   }
 
+  // Optional stylized screen-space cross-hatching in shadow bands (mirroring sketch_effects.mojo)
+  if (post.kuwahara_hatch_size.y > 0.01) {
+    let luma = dot(ldr, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let px = inp.uv / max(texel, vec2<f32>(1e-5));
+    let h1 = smoothstep(0.35, 0.65, abs(sin((px.x + px.y) * 0.42)));
+    let h2 = smoothstep(0.35, 0.65, abs(sin((px.x - px.y) * 0.42)));
+    let shadow_mask = smoothstep(0.55, 0.12, luma);
+    let deep_mask = smoothstep(0.28, 0.05, luma);
+    let ink_hatch = mix(1.0, h1, shadow_mask * 0.55) * mix(1.0, h2, deep_mask * 0.45);
+    ldr = mix(ldr, ldr * ink_hatch, clamp(post.kuwahara_hatch_size.y, 0.0, 1.0));
+  }
+
   return vec4<f32>(ldr, 1.0);
 }
 `;
@@ -599,8 +611,8 @@ function unpackWasmTransformSlab(slabF32, count, outMatricesF32) {
 }
 
 /**
- * Creates a Forward+ WebGPU Tier-1 renderer controller bound to `canvas`, or returns `null`
- * so `sketch_web.html` seamlessly falls back to WebGL2 Tier-0.
+ * Creates a real pixel-rendering Forward+ WebGPU Tier-1 renderer bound directly to the live
+ * visible `canvas`, or returns `null` so `sketch_web.html` falls back cleanly to WebGL2 Tier-0.
  */
 async function createFlintWebGPURenderer(canvas, options = {}) {
   const probe = await probeWebGPUBackend({ preferredBackend: options.preferredBackend || "auto" });
@@ -615,11 +627,26 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
   ctx.configure({ device, format: preferredFormat, alphaMode: "premultiplied" });
   globalThis.flintWebGPUDevice = device;
 
+  const BUF_UNIFORM = GPUBufferUsage.UNIFORM ?? 0x0040;
+  const BUF_STORAGE = GPUBufferUsage.STORAGE ?? 0x0080;
+  const BUF_COPY_DST = GPUBufferUsage.COPY_DST ?? 0x0008;
+  const BUF_VERTEX = GPUBufferUsage.VERTEX ?? 0x0020;
+  const BUF_INDEX = GPUBufferUsage.INDEX ?? 0x0010;
+  const TEX_BINDING = GPUTextureUsage.TEXTURE_BINDING ?? 0x04;
+  const TEX_COPY_DST = GPUTextureUsage.COPY_DST ?? 0x02;
+  const TEX_RENDER = GPUTextureUsage.RENDER_ATTACHMENT ?? 0x10;
+  const TEX_STORAGE = GPUTextureUsage.STORAGE_BINDING ?? 0x08;
+  const STAGE_VERT = typeof GPUShaderStage !== "undefined" ? GPUShaderStage.VERTEX : 1;
+  const STAGE_FRAG = typeof GPUShaderStage !== "undefined" ? GPUShaderStage.FRAGMENT : 2;
+
   let disposed = false;
   let width = Math.max(1, canvas.width || 640);
   let height = Math.max(1, canvas.height || 360);
   const pipelines = new Map();
   const customShaders = new Map();
+  const gpuMeshes = new Map();
+  const gpuTextures = new Map();
+  const materialBindGroupCache = new Map();
   const stats = {
     backend: "webgpu",
     tier: 1,
@@ -629,6 +656,8 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     lutSize: 16,
     slabTransformsSynced: 0,
     drawCalls: 0,
+    triangles: 0,
+    framesRendered: 0,
     deviceLost: false,
   };
   const postState = {
@@ -647,29 +676,142 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     }
   });
 
-  // Allocate core GPU buffers (frame uniforms, Forward+ lights, WASM transform slab)
+  // Allocate core GPU buffers (frame uniforms, Forward+ lights, WASM transform slab, audio & shader params)
   const frameBuffer = device.createBuffer({
     size: 256,
-    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    usage: BUF_UNIFORM | BUF_COPY_DST,
   });
+  const maxLights = 64;
   const lightBuffer = device.createBuffer({
-    size: 64 * 64,
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    size: maxLights * 64,
+    usage: BUF_STORAGE | BUF_COPY_DST,
   });
   const transformStride = 112; // mat4(64) + 3*vec4(48)
   const maxDraws = 1024;
   const transformBuffer = device.createBuffer({
     size: maxDraws * transformStride,
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    usage: BUF_STORAGE | BUF_COPY_DST,
   });
+  const matAlign = Math.max(256, device.limits?.minUniformBufferOffsetAlignment || 256);
+  const materialBuffer = device.createBuffer({
+    size: maxDraws * matAlign,
+    usage: BUF_UNIFORM | BUF_COPY_DST,
+  });
+  const paramsBuffer = device.createBuffer({
+    size: 64,
+    usage: BUF_UNIFORM | BUF_COPY_DST,
+  });
+  const audioBuffer = device.createBuffer({
+    size: 64,
+    usage: BUF_UNIFORM | BUF_COPY_DST,
+  });
+  const postParamsBuffer = device.createBuffer({
+    size: 64,
+    usage: BUF_UNIFORM | BUF_COPY_DST,
+  });
+  const bloomParamsBuffer = device.createBuffer({
+    size: 5 * matAlign,
+    usage: BUF_UNIFORM | BUF_COPY_DST,
+  });
+  const clusterParamsBuffer = device.createBuffer({
+    size: 64,
+    usage: BUF_UNIFORM | BUF_COPY_DST,
+  });
+  const clusterTotal = 16 * 9 * 24;
+  const clusterCountsBuffer = device.createBuffer({
+    size: clusterTotal * 4,
+    usage: BUF_STORAGE | BUF_COPY_DST,
+  });
+  const clusterIndicesBuffer = device.createBuffer({
+    size: clusterTotal * 16 * 4,
+    usage: BUF_STORAGE | BUF_COPY_DST,
+  });
+
+  const frameScratch = new Float32Array(36); // mat4(16) + 5*vec4(20)
+  const lightScratch = new Float32Array(maxLights * 16);
+  const matScratch = new Float32Array((maxDraws * matAlign) / 4);
+  const postScratch = new Float32Array(8);
+  const bloomScratch = new Float32Array(8);
+  const clusterScratch = new Uint32Array(8);
+  const clusterFloatView = new Float32Array(clusterScratch.buffer);
   const slabCpuScratch = new Float32Array(maxDraws * 16);
   const slabGpuScratch = new Float32Array((maxDraws * transformStride) / 4);
+
+  const linearSampler = typeof device.createSampler === "function"
+    ? device.createSampler({ magFilter: "linear", minFilter: "linear", mipmapFilter: "linear", addressModeU: "repeat", addressModeV: "repeat" })
+    : null;
+  const clampSampler = typeof device.createSampler === "function"
+    ? device.createSampler({ magFilter: "linear", minFilter: "linear", addressModeU: "clamp-to-edge", addressModeV: "clamp-to-edge" })
+    : null;
+
+  function createSolidTexture(r, g, b, a) {
+    const tex = device.createTexture({
+      size: [1, 1, 1],
+      format: "rgba8unorm",
+      usage: TEX_BINDING | TEX_COPY_DST,
+    });
+    device.queue.writeTexture(
+      { texture: tex },
+      new Uint8Array([r, g, b, a]),
+      { bytesPerRow: 4, rowsPerImage: 1 },
+      [1, 1, 1],
+    );
+    return { texture: tex, view: tex.createView?.() || null, width: 1, height: 1 };
+  }
+  const whiteFallbackTex = createSolidTexture(255, 255, 255, 255);
+  const flatNormalFallbackTex = createSolidTexture(128, 128, 255, 255);
+  const defaultOrmFallbackTex = createSolidTexture(255, 255, 255, 255);
+  gpuTextures.set(0, whiteFallbackTex);
+
+  // Explicit surface pipeline layout guarantees identical Group 0 / Group 1 bindings for both
+  // default PBR and custom `emit_wgsl()` shaders (even when custom shaders omit some uniforms).
+  let frameBindGroupLayout = null;
+  let materialBindGroupLayout = null;
+  let surfacePipelineLayout = "auto";
+  let hasDynamicMaterialOffset = false;
+  if (typeof device.createBindGroupLayout === "function" && typeof device.createPipelineLayout === "function") {
+    frameBindGroupLayout = device.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: STAGE_VERT | STAGE_FRAG, buffer: { type: "uniform" } },
+        { binding: 1, visibility: STAGE_FRAG, buffer: { type: "read-only-storage" } },
+        { binding: 2, visibility: STAGE_VERT | STAGE_FRAG, buffer: { type: "read-only-storage" } },
+      ],
+    });
+    materialBindGroupLayout = device.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: STAGE_FRAG, buffer: { type: "uniform" } },
+        { binding: 1, visibility: STAGE_FRAG, texture: { sampleType: "float" } },
+        { binding: 2, visibility: STAGE_FRAG, sampler: { type: "filtering" } },
+        { binding: 3, visibility: STAGE_FRAG, buffer: { type: "uniform" } },
+        { binding: 4, visibility: STAGE_VERT | STAGE_FRAG, buffer: { type: "uniform", hasDynamicOffset: true } },
+        { binding: 5, visibility: STAGE_FRAG, texture: { sampleType: "float" } },
+        { binding: 6, visibility: STAGE_FRAG, texture: { sampleType: "float" } },
+      ],
+    });
+    surfacePipelineLayout = device.createPipelineLayout({
+      bindGroupLayouts: [frameBindGroupLayout, materialBindGroupLayout],
+    });
+    hasDynamicMaterialOffset = true;
+  }
+
+  let frameBindGroup = null;
+  if (typeof device.createBindGroup === "function" && frameBindGroupLayout) {
+    frameBindGroup = device.createBindGroup({
+      layout: frameBindGroupLayout,
+      entries: [
+        { binding: 0, resource: { buffer: frameBuffer } },
+        { binding: 1, resource: { buffer: lightBuffer } },
+        { binding: 2, resource: { buffer: transformBuffer } },
+      ],
+    });
+  }
 
   // Compile core HDR post, bloom, cluster, and particle shaders asynchronously
   let postPipeline = null;
   let bloomPipeline = null;
   let clusterPipeline = null;
   let particlePipeline = null;
+  let clusterBindGroup = null;
   try {
     const postMod = device.createShaderModule({ code: FLINT_WEBGPU_POST_WGSL });
     postPipeline = await device.createRenderPipelineAsync({
@@ -690,12 +832,116 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       layout: "auto",
       compute: { module: device.createShaderModule({ code: FLINT_WEBGPU_PARTICLES_WGSL }), entryPoint: "main" },
     });
+    if (typeof device.createBindGroup === "function" && typeof clusterPipeline.getBindGroupLayout === "function") {
+      clusterBindGroup = device.createBindGroup({
+        layout: clusterPipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: clusterParamsBuffer } },
+          { binding: 1, resource: { buffer: lightBuffer } },
+          { binding: 2, resource: { buffer: clusterCountsBuffer } },
+          { binding: 3, resource: { buffer: clusterIndicesBuffer } },
+        ],
+      });
+    }
   } catch (err) {
     console.warn("[Flint WebGPU] Core pipeline compile failed; falling back to WebGL2:", err);
     return null;
   }
 
+  // HDR offscreen color, depth, and 5-mip bloom render targets
+  let hdrTexture = null;
+  let hdrView = null;
+  let depthTexture = null;
+  let depthView = null;
+  let bloomTextures = [];
+  let bloomViews = [];
+  let bloomBindGroups = [];
+  let postBindGroup = null;
+  let rtWidth = 0;
+  let rtHeight = 0;
+
   let lutTexture = null;
+  let lutView = null;
+  function rebuildPostBindGroup() {
+    if (!postPipeline || typeof device.createBindGroup !== "function" || typeof postPipeline.getBindGroupLayout !== "function") return;
+    if (!hdrView || !bloomViews[0] || !lutView || !clampSampler) return;
+    postBindGroup = device.createBindGroup({
+      layout: postPipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: postParamsBuffer } },
+        { binding: 1, resource: hdrView },
+        { binding: 2, resource: bloomViews[0] },
+        { binding: 3, resource: lutView },
+        { binding: 4, resource: clampSampler },
+      ],
+    });
+  }
+
+  function ensureRenderTargets(w, h) {
+    const tw = Math.max(1, w | 0);
+    const th = Math.max(1, h | 0);
+    if (tw === rtWidth && th === rtHeight && hdrTexture && depthTexture) return;
+    hdrTexture?.destroy?.();
+    depthTexture?.destroy?.();
+    for (const bt of bloomTextures) bt?.destroy?.();
+    bloomTextures = [];
+    bloomViews = [];
+    bloomBindGroups = [];
+    rtWidth = tw;
+    rtHeight = th;
+    hdrTexture = device.createTexture({
+      size: [tw, th, 1],
+      format: "rgba16float",
+      usage: TEX_RENDER | TEX_BINDING,
+    });
+    hdrView = hdrTexture.createView?.() || null;
+    depthTexture = device.createTexture({
+      size: [tw, th, 1],
+      format: "depth24plus",
+      usage: TEX_RENDER,
+    });
+    depthView = depthTexture.createView?.() || null;
+    let bw = Math.max(1, tw >> 1);
+    let bh = Math.max(1, th >> 1);
+    for (let mip = 0; mip < 5; mip++) {
+      const btex = device.createTexture({
+        size: [bw, bh, 1],
+        format: "rgba16float",
+        usage: TEX_STORAGE | TEX_BINDING,
+      });
+      bloomTextures.push(btex);
+      bloomViews.push(btex.createView?.() || null);
+      bw = Math.max(1, bw >> 1);
+      bh = Math.max(1, bh >> 1);
+    }
+    if (
+      bloomPipeline &&
+      typeof device.createBindGroup === "function" &&
+      typeof bloomPipeline.getBindGroupLayout === "function" &&
+      clampSampler
+    ) {
+      const bLayout = bloomPipeline.getBindGroupLayout(0);
+      for (let mip = 0; mip < 5; mip++) {
+        const srcV = mip === 0 ? hdrView : bloomViews[mip - 1];
+        const dstV = bloomViews[mip];
+        if (srcV && dstV) {
+          bloomBindGroups.push(
+            device.createBindGroup({
+              layout: bLayout,
+              entries: [
+                { binding: 0, resource: { buffer: bloomParamsBuffer, offset: mip * matAlign, size: 32 } },
+                { binding: 1, resource: srcV },
+                { binding: 2, resource: clampSampler },
+                { binding: 3, resource: dstV },
+              ],
+            }),
+          );
+        }
+      }
+    }
+    rebuildPostBindGroup();
+  }
+
   function uploadLut3D(lut) {
     lutTexture?.destroy?.();
     const s = lut.size;
@@ -703,8 +949,9 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       size: [s, s, s],
       dimension: "3d",
       format: "rgba8unorm",
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+      usage: TEX_BINDING | TEX_COPY_DST,
     });
+    lutView = lutTexture.createView?.() || null;
     device.queue.writeTexture(
       { texture: lutTexture },
       lut.data,
@@ -712,14 +959,128 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       [s, s, s],
     );
     stats.lutSize = s;
+    rebuildPostBindGroup();
   }
   uploadLut3D(buildIdentityLut3D(16));
+
+  function uploadTexture(slot, tw, th, rgba) {
+    if (!rgba || tw <= 0 || th <= 0) return null;
+    const prev = gpuTextures.get(slot);
+    if (prev && slot !== 0) prev.texture?.destroy?.();
+    const tex = device.createTexture({
+      size: [tw, th, 1],
+      format: "rgba8unorm",
+      usage: TEX_BINDING | TEX_COPY_DST,
+    });
+    const bytes = rgba instanceof Uint8Array ? rgba : new Uint8Array(rgba);
+    device.queue.writeTexture(
+      { texture: tex },
+      bytes,
+      { bytesPerRow: tw * 4, rowsPerImage: th },
+      [tw, th, 1],
+    );
+    const entry = { texture: tex, view: tex.createView?.() || null, width: tw, height: th };
+    gpuTextures.set(slot, entry);
+    materialBindGroupCache.clear();
+    return entry;
+  }
+
+  function uploadMesh(meshId, mesh) {
+    if (!mesh?.source?.positions) return null;
+    const { positions, normals, uvs, colors, indices } = mesh.source;
+    const vcount = Math.floor(positions.length / 3);
+    if (vcount <= 0) return null;
+    const prev = gpuMeshes.get(meshId);
+    if (prev) {
+      prev.vertexBuffer?.destroy?.();
+      prev.indexBuffer?.destroy?.();
+    }
+    // Interleave 48-byte vertex: pos(3f) + norm(3f) + uv(2f) + color(4f)
+    const interleaved = new Float32Array(vcount * 12);
+    const hasNorm = normals && normals.length >= vcount * 3;
+    const hasUv = uvs && uvs.length >= vcount * 2;
+    const hasCol = colors && colors.length >= vcount * 4;
+    for (let i = 0; i < vcount; i++) {
+      const dst = i * 12;
+      interleaved[dst + 0] = positions[i * 3 + 0];
+      interleaved[dst + 1] = positions[i * 3 + 1];
+      interleaved[dst + 2] = positions[i * 3 + 2];
+      interleaved[dst + 3] = hasNorm ? normals[i * 3 + 0] : 0;
+      interleaved[dst + 4] = hasNorm ? normals[i * 3 + 1] : 1;
+      interleaved[dst + 5] = hasNorm ? normals[i * 3 + 2] : 0;
+      interleaved[dst + 6] = hasUv ? uvs[i * 2 + 0] : 0;
+      interleaved[dst + 7] = hasUv ? uvs[i * 2 + 1] : 0;
+      if (hasCol) {
+        interleaved[dst + 8] = colors[i * 4 + 0] / 255;
+        interleaved[dst + 9] = colors[i * 4 + 1] / 255;
+        interleaved[dst + 10] = colors[i * 4 + 2] / 255;
+        interleaved[dst + 11] = colors[i * 4 + 3] / 255;
+      } else {
+        interleaved[dst + 8] = 1;
+        interleaved[dst + 9] = 1;
+        interleaved[dst + 10] = 1;
+        interleaved[dst + 11] = 1;
+      }
+    }
+    const vbByteLen = Math.max(48, (interleaved.byteLength + 3) & ~3);
+    const vertexBuffer = device.createBuffer({
+      size: vbByteLen,
+      usage: BUF_VERTEX | BUF_COPY_DST,
+    });
+    device.queue.writeBuffer(vertexBuffer, 0, interleaved);
+
+    let indexBuffer = null;
+    let indexCount = 0;
+    if (indices && indices.length > 0) {
+      const idxU32 = indices instanceof Uint32Array ? indices : Uint32Array.from(indices);
+      indexCount = idxU32.length;
+      indexBuffer = device.createBuffer({
+        size: Math.max(4, (idxU32.byteLength + 3) & ~3),
+        usage: BUF_INDEX | BUF_COPY_DST,
+      });
+      device.queue.writeBuffer(indexBuffer, 0, idxU32);
+    }
+    const gpuMesh = {
+      vertexBuffer,
+      indexBuffer,
+      vertexCount: vcount,
+      indexCount,
+      revision: mesh.topologyRevision || 0,
+    };
+    gpuMeshes.set(meshId, gpuMesh);
+    return gpuMesh;
+  }
+
+  function getMaterialBindGroup(albedoId, normalId, ormId) {
+    const key = `${albedoId}|${normalId}|${ormId}`;
+    const cached = materialBindGroupCache.get(key);
+    if (cached) return cached;
+    if (typeof device.createBindGroup !== "function" || !materialBindGroupLayout || !linearSampler) return null;
+    const alb = gpuTextures.get(albedoId) || whiteFallbackTex;
+    const nrm = normalId > 0 ? (gpuTextures.get(normalId) || flatNormalFallbackTex) : flatNormalFallbackTex;
+    const orm = ormId > 0 ? (gpuTextures.get(ormId) || defaultOrmFallbackTex) : defaultOrmFallbackTex;
+    if (!alb.view || !nrm.view || !orm.view) return null;
+    const bg = device.createBindGroup({
+      layout: materialBindGroupLayout,
+      entries: [
+        { binding: 0, resource: { buffer: paramsBuffer } },
+        { binding: 1, resource: alb.view },
+        { binding: 2, resource: linearSampler },
+        { binding: 3, resource: { buffer: audioBuffer } },
+        { binding: 4, resource: { buffer: materialBuffer, offset: 0, size: 64 } },
+        { binding: 5, resource: nrm.view },
+        { binding: 6, resource: orm.view },
+      ],
+    });
+    materialBindGroupCache.set(key, bg);
+    return bg;
+  }
 
   async function registerCustomShader(id, wgslSnippet, name = "custom") {
     const built = buildWebGPUSurfaceModule(wgslSnippet, { name });
     const mod = device.createShaderModule({ code: built.code });
     const pipe = await device.createRenderPipelineAsync({
-      layout: "auto",
+      layout: surfacePipelineLayout,
       vertex: {
         module: mod,
         entryPoint: "vs_main",
@@ -738,10 +1099,16 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       fragment: {
         module: mod,
         entryPoint: "fs_main",
-        targets: [{ format: "rgba16float" }],
+        targets: [{
+          format: "rgba16float",
+          blend: {
+            color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha", operation: "add" },
+            alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+          },
+        }],
       },
       depthStencil: { format: "depth24plus", depthWriteEnabled: true, depthCompare: "less" },
-      primitive: { topology: "triangle-list", cullMode: "back" },
+      primitive: { topology: "triangle-list", cullMode: "none" },
     });
     pipelines.set(id, pipe);
     customShaders.set(id, built);
@@ -763,6 +1130,22 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     }
   }
 
+  function setAudioTelemetry(floats16) {
+    if (disposed || !floats16) return;
+    const arr = floats16 instanceof Float32Array ? floats16 : Float32Array.from(floats16);
+    if (arr.length >= 16) {
+      device.queue.writeBuffer(audioBuffer, 0, arr, 0, 16);
+    }
+  }
+
+  function setCustomShaderParams(floats16) {
+    if (disposed || !floats16) return;
+    const arr = floats16 instanceof Float32Array ? floats16 : Float32Array.from(floats16);
+    if (arr.length >= 16) {
+      device.queue.writeBuffer(paramsBuffer, 0, arr, 0, 16);
+    }
+  }
+
   function syncTransformsFromWasm(wasmExports, worldPtr = 0) {
     if (!wasmExports?.memory) return { count: 0, drawIds: new Int32Array(0), matrices: slabCpuScratch };
     let ptr = 0;
@@ -778,7 +1161,6 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     const clamped = Math.min(count, maxDraws);
     const slabView = new Float32Array(wasmExports.memory.buffer, ptr, clamped * 12);
     const unpacked = unpackWasmTransformSlab(slabView, clamped, slabCpuScratch);
-    // Pack into GPU FlintDrawTransform storage buffer in one contiguous writeBuffer
     const floatsPerDraw = transformStride / 4;
     for (let i = 0; i < unpacked.count; i++) {
       const mOff = i * 16;
@@ -791,6 +1173,268 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     device.queue.writeBuffer(transformBuffer, 0, slabGpuScratch, 0, unpacked.count * floatsPerDraw);
     stats.slabTransformsSynced = unpacked.count;
     return unpacked;
+  }
+
+  function _unpackSkyRgb(argb) {
+    const r = ((argb >>> 16) & 255) / 255;
+    const g = ((argb >>> 8) & 255) / 255;
+    const b = (argb & 255) / 255;
+    return [r * r, g * g, b * b];
+  }
+
+  /**
+   * Executes the real WebGPU Tier-1 frame graph onto the live visible canvas swapchain:
+   *  1. Clustered light assignment compute pass (when lights > 0)
+   *  2. HDR `rgba16float` + `depth24plus` main PBR pass with authentic `emit_wgsl()` pipelines
+   *  3. 5-mip HDR `FLINT_WEBGPU_BLOOM_WGSL` compute chain
+   *  4. Full-screen AgX + 32^3 3D LUT + Kuwahara/ink/hatch post pass -> live swapchain present
+   */
+  function renderFrame({
+    width: w = width,
+    height: h = height,
+    viewProj,
+    eye = [0, 2, 5],
+    time = 0,
+    frame = null,
+    draws = [],
+    geometry = [],
+    lightRows = null,
+    lookdevState = null,
+  } = {}) {
+    if (disposed || stats.deviceLost || typeof device.createCommandEncoder !== "function") {
+      return null;
+    }
+    const fw = Math.max(1, w | 0);
+    const fh = Math.max(1, h | 0);
+    width = fw;
+    height = fh;
+    ensureRenderTargets(fw, fh);
+
+    // 1. Upload lights (up to 64 punctual lights)
+    const srcLights = lightRows || frame?.lights || [];
+    const lightCount = Math.min(maxLights, Math.floor(srcLights.length / 16));
+    if (lightCount > 0) {
+      for (let i = 0; i < lightCount * 16; i++) {
+        lightScratch[i] = srcLights[i];
+      }
+      device.queue.writeBuffer(lightBuffer, 0, lightScratch, 0, lightCount * 16);
+    }
+
+    // 2. Upload frame uniforms
+    if (viewProj && viewProj.length >= 16) {
+      for (let i = 0; i < 16; i++) frameScratch[i] = viewProj[i];
+    } else {
+      frameScratch.fill(0, 0, 16);
+      frameScratch[0] = 1; frameScratch[5] = 1; frameScratch[10] = 1; frameScratch[15] = 1;
+    }
+    const sun = frame?.sun || [-0.5, 0.9, 0.7];
+    const sunlight = frame?.sunlight || [3.0, 3.0, 3.0];
+    const sunScale = lookdevState?.sunScale ?? 1.0;
+    const envStrength = frame?.environment ? frame.environment[0] : 1.0;
+    const exposure = (frame?.environment ? frame.environment[1] : 1.0) * (lookdevState?.exposureScale ?? postState.exposure);
+    const skyTop = frame?.sky ? _unpackSkyRgb(frame.sky[0]) : [0.06, 0.10, 0.18];
+    const skyBot = frame?.sky ? _unpackSkyRgb(frame.sky[1]) : [0.16, 0.22, 0.30];
+    // eye_time
+    frameScratch[16] = eye[0] || 0; frameScratch[17] = eye[1] || 0; frameScratch[18] = eye[2] || 0; frameScratch[19] = time;
+    // sun_dir_strength
+    frameScratch[20] = sun[0]; frameScratch[21] = sun[1]; frameScratch[22] = sun[2]; frameScratch[23] = sunScale;
+    // sun_color_env
+    frameScratch[24] = sunlight[0]; frameScratch[25] = sunlight[1]; frameScratch[26] = sunlight[2]; frameScratch[27] = envStrength;
+    // sky_zenith + lightCount
+    frameScratch[28] = skyTop[0]; frameScratch[29] = skyTop[1]; frameScratch[30] = skyTop[2]; frameScratch[31] = lightCount;
+    // sky_horizon + exposure
+    frameScratch[32] = skyBot[0]; frameScratch[33] = skyBot[1]; frameScratch[34] = skyBot[2]; frameScratch[35] = exposure;
+    device.queue.writeBuffer(frameBuffer, 0, frameScratch, 0, 36);
+
+    // 3. Pack draw transforms + material uniforms (256-byte aligned per draw)
+    const drawList = Array.isArray(draws) ? draws : [];
+    const drawCount = Math.min(drawList.length, maxDraws);
+    const floatsPerTransform = transformStride / 4;
+    const floatsPerMat = matAlign / 4;
+    const drawItems = [];
+    for (let i = 0; i < drawCount; i++) {
+      const draw = drawList[i];
+      if (!draw) continue;
+      const meshSrc = geometry[draw.id];
+      if (!meshSrc) continue;
+      let gpuMesh = gpuMeshes.get(draw.id);
+      if (!gpuMesh || gpuMesh.revision !== (meshSrc.topologyRevision || 0)) {
+        gpuMesh = uploadMesh(draw.id, meshSrc);
+      }
+      if (!gpuMesh) continue;
+
+      const slot = drawItems.length;
+      const tOff = slot * floatsPerTransform;
+      const m = draw.matrix;
+      if (m && m.length >= 16) {
+        for (let k = 0; k < 16; k++) slabGpuScratch[tOff + k] = m[k];
+      } else {
+        slabGpuScratch.fill(0, tOff, tOff + 16);
+        slabGpuScratch[tOff + 0] = 1; slabGpuScratch[tOff + 5] = 1; slabGpuScratch[tOff + 10] = 1; slabGpuScratch[tOff + 15] = 1;
+      }
+      const surf = draw.surface || [0.5, 0.0, 1.0, 0.0];
+      const col = draw.color || [1, 1, 1];
+      const em = draw.emission || [0, 0, 0];
+      const coat = draw.coat || [0, 0.1];
+      const uvScale = draw.uvScale || [1, 1];
+      const maps = draw.maps || [0, 0, 0, 0];
+      // Transform color_metallic, emission_roughness, pbr_extra
+      slabGpuScratch[tOff + 16] = 1; slabGpuScratch[tOff + 17] = 1; slabGpuScratch[tOff + 18] = 1; slabGpuScratch[tOff + 19] = surf[1] ?? 0;
+      slabGpuScratch[tOff + 20] = 0; slabGpuScratch[tOff + 21] = 0; slabGpuScratch[tOff + 22] = 0; slabGpuScratch[tOff + 23] = surf[0] ?? 0.5;
+      slabGpuScratch[tOff + 24] = coat[0] ?? 0; slabGpuScratch[tOff + 25] = 0; slabGpuScratch[tOff + 26] = 0; slabGpuScratch[tOff + 27] = surf[2] ?? 1;
+
+      const mOff = slot * floatsPerMat;
+      // base_color_opacity
+      matScratch[mOff + 0] = col[0]; matScratch[mOff + 1] = col[1]; matScratch[mOff + 2] = col[2]; matScratch[mOff + 3] = surf[2] ?? 1.0;
+      // emissive_roughness
+      matScratch[mOff + 4] = em[0]; matScratch[mOff + 5] = em[1]; matScratch[mOff + 6] = em[2]; matScratch[mOff + 7] = surf[0] ?? 0.5;
+      // metallic_coat_irid_sss
+      matScratch[mOff + 8] = surf[1] ?? 0.0; matScratch[mOff + 9] = coat[0] ?? 0.0; matScratch[mOff + 10] = 0.0; matScratch[mOff + 11] = 0.0;
+      // uv_scale_flags
+      matScratch[mOff + 12] = uvScale[0] ?? 1.0;
+      matScratch[mOff + 13] = uvScale[1] ?? 1.0;
+      matScratch[mOff + 14] = maps[0] > 0 ? 1.0 : 0.0;
+      matScratch[mOff + 15] = maps[1] > 0 ? 1.0 : 0.0;
+
+      drawItems.push({ slot, draw, gpuMesh, maps });
+    }
+    if (drawItems.length > 0) {
+      device.queue.writeBuffer(transformBuffer, 0, slabGpuScratch, 0, drawItems.length * floatsPerTransform);
+      device.queue.writeBuffer(materialBuffer, 0, matScratch, 0, drawItems.length * floatsPerMat);
+    }
+
+    // 4. Upload post-processing uniforms
+    const effBloom = Number.isFinite(lookdevState?.bloomIntensity) && lookdevState.bloomIntensity > 0
+      ? lookdevState.bloomIntensity
+      : postState.bloomStrength;
+    postScratch[0] = exposure;
+    postScratch[1] = effBloom;
+    postScratch[2] = postState.lutStrength;
+    postScratch[3] = postState.inkStrength;
+    postScratch[4] = postState.kuwaharaStrength;
+    postScratch[5] = postState.hatchStrength;
+    postScratch[6] = 1.0 / fw;
+    postScratch[7] = 1.0 / fh;
+    device.queue.writeBuffer(postParamsBuffer, 0, postScratch, 0, 8);
+
+    const encoder = device.createCommandEncoder();
+
+    // Pass 0: Forward+ Light Clustering compute pass
+    if (lightCount > 0 && clusterPipeline && clusterBindGroup) {
+      clusterScratch[0] = 16; clusterScratch[1] = 9; clusterScratch[2] = 24; clusterScratch[3] = lightCount;
+      clusterFloatView[4] = 0.01; clusterFloatView[5] = 1000.0; clusterFloatView[6] = 0.52; clusterFloatView[7] = fw / fh;
+      device.queue.writeBuffer(clusterParamsBuffer, 0, clusterScratch, 0, 8);
+      const cPass = encoder.beginComputePass();
+      cPass.setPipeline(clusterPipeline);
+      cPass.setBindGroup(0, clusterBindGroup);
+      cPass.dispatchWorkgroups(4, 3, 6);
+      cPass.end();
+    }
+
+    // Pass 1: HDR Main PBR / Custom `emit_wgsl()` Render Pass
+    let drawCalls = 0;
+    let triangles = 0;
+    if (hdrView && depthView) {
+      const mainPass = encoder.beginRenderPass({
+        colorAttachments: [
+          {
+            view: hdrView,
+            loadOp: "clear",
+            storeOp: "store",
+            clearValue: { r: skyBot[0], g: skyBot[1], b: skyBot[2], a: 1.0 },
+          },
+        ],
+        depthStencilAttachment: {
+          view: depthView,
+          depthLoadOp: "clear",
+          depthStoreOp: "store",
+          depthClearValue: 1.0,
+        },
+      });
+      const defaultPipe = pipelines.get(-1);
+      let activePipe = null;
+      for (let i = 0; i < drawItems.length; i++) {
+        const item = drawItems[i];
+        const customId = item.draw.customShaderId ?? -1;
+        const pipe = (customId >= 0 && pipelines.has(customId)) ? pipelines.get(customId) : defaultPipe;
+        if (!pipe) continue;
+        if (pipe !== activePipe) {
+          mainPass.setPipeline(pipe);
+          if (frameBindGroup) mainPass.setBindGroup(0, frameBindGroup);
+          activePipe = pipe;
+        }
+        const matBg = getMaterialBindGroup(item.maps[0] || 0, item.maps[1] || 0, item.maps[2] || 0);
+        if (matBg) {
+          if (hasDynamicMaterialOffset) {
+            mainPass.setBindGroup(1, matBg, [item.slot * matAlign]);
+          } else {
+            mainPass.setBindGroup(1, matBg);
+          }
+        }
+        mainPass.setVertexBuffer(0, item.gpuMesh.vertexBuffer);
+        if (item.gpuMesh.indexBuffer && item.gpuMesh.indexCount > 0) {
+          mainPass.setIndexBuffer(item.gpuMesh.indexBuffer, "uint32");
+          mainPass.drawIndexed(item.gpuMesh.indexCount, 1, 0, 0, item.slot);
+          triangles += Math.floor(item.gpuMesh.indexCount / 3);
+        } else {
+          mainPass.draw(item.gpuMesh.vertexCount, 1, 0, item.slot);
+          triangles += Math.floor(item.gpuMesh.vertexCount / 3);
+        }
+        drawCalls++;
+      }
+      mainPass.end();
+    }
+
+    // Pass 2: 5-Mip HDR Compute Bloom Chain
+    if (effBloom > 0.001 && bloomPipeline && bloomBindGroups.length > 0) {
+      let bw = Math.max(1, fw >> 1);
+      let bh = Math.max(1, fh >> 1);
+      const bThreshold = lookdevState?.bloomThreshold ?? 1.0;
+      for (let mip = 0; mip < bloomBindGroups.length; mip++) {
+        bloomScratch[0] = bThreshold;
+        bloomScratch[1] = 0.5;
+        bloomScratch[2] = mip === 0 ? 1.0 : 0.75;
+        bloomScratch[3] = mip === 0 ? 0.0 : 1.0;
+        bloomScratch[4] = 1.0 / bw;
+        bloomScratch[5] = 1.0 / bh;
+        bloomScratch[6] = mip;
+        bloomScratch[7] = 0;
+        device.queue.writeBuffer(bloomParamsBuffer, mip * matAlign, bloomScratch, 0, 8);
+        const bPass = encoder.beginComputePass();
+        bPass.setPipeline(bloomPipeline);
+        bPass.setBindGroup(0, bloomBindGroups[mip]);
+        bPass.dispatchWorkgroups(Math.ceil(bw / 8), Math.ceil(bh / 8), 1);
+        bPass.end();
+        bw = Math.max(1, bw >> 1);
+        bh = Math.max(1, bh >> 1);
+      }
+    }
+
+    // Pass 3: AgX + 3D LUT + Stylized Post -> Live Swapchain Canvas Present
+    const swapTex = ctx.getCurrentTexture?.();
+    const swapView = swapTex?.createView?.();
+    if (swapView && postPipeline && postBindGroup) {
+      const postPass = encoder.beginRenderPass({
+        colorAttachments: [
+          {
+            view: swapView,
+            loadOp: "clear",
+            storeOp: "store",
+            clearValue: { r: 0, g: 0, b: 0, a: 1 },
+          },
+        ],
+      });
+      postPass.setPipeline(postPipeline);
+      postPass.setBindGroup(0, postBindGroup);
+      postPass.draw(3, 1, 0, 0);
+      postPass.end();
+    }
+
+    device.queue.submit?.([encoder.finish()]);
+    stats.drawCalls = drawCalls;
+    stats.triangles = triangles;
+    stats.framesRendered += 1;
+    return { drawCalls, triangles, framesRendered: stats.framesRendered };
   }
 
   return {
@@ -807,6 +1451,11 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       stylizedPost: Boolean(postPipeline),
     },
     registerCustomShader,
+    uploadMesh,
+    uploadTexture,
+    setAudioTelemetry,
+    setCustomShaderParams,
+    renderFrame,
     setLut3D(cubeTextOrLut) {
       const lut = typeof cubeTextOrLut === "string" ? parseCubeLut3D(cubeTextOrLut) : cubeTextOrLut;
       if (lut && lut.data && lut.size >= 2) {
@@ -836,6 +1485,24 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       frameBuffer.destroy();
       lightBuffer.destroy();
       transformBuffer.destroy();
+      materialBuffer.destroy();
+      paramsBuffer.destroy();
+      audioBuffer.destroy();
+      postParamsBuffer.destroy();
+      bloomParamsBuffer.destroy();
+      clusterParamsBuffer.destroy();
+      clusterCountsBuffer.destroy();
+      clusterIndicesBuffer.destroy();
+      hdrTexture?.destroy?.();
+      depthTexture?.destroy?.();
+      for (const bt of bloomTextures) bt?.destroy?.();
+      for (const m of gpuMeshes.values()) {
+        m.vertexBuffer?.destroy?.();
+        m.indexBuffer?.destroy?.();
+      }
+      for (const t of gpuTextures.values()) t.texture?.destroy?.();
+      flatNormalFallbackTex.texture?.destroy?.();
+      defaultOrmFallbackTex.texture?.destroy?.();
       lutTexture?.destroy?.();
       if (globalThis.flintWebGPUDevice === device) globalThis.flintWebGPUDevice = null;
       device.destroy();

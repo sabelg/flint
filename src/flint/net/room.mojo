@@ -19,7 +19,7 @@ from std.collections import List
 from std.ffi import external_call
 from std.math import max, min
 from flint.core.detsort import mix64
-from flint.net.crypto import AeadKey
+from flint.net.crypto import AEAD_TAG_BYTES, AeadKey, aead_open, aead_seal
 from flint.net.kex import hkdf_sha256, sha256
 from flint.net.relay import (
     NATPunchProbe,
@@ -573,7 +573,20 @@ struct RoomDirectoryRelay[T: NetTransport & Deinitable](Movable):
                 if parsed[0]:
                     var hdr = parsed[1]
                     var ridx = self._find_room(hdr.session_token)
-                    if ridx >= 0 and hdr.flags == RELAY_FLAG_DATA and hdr.hop_ttl > 0:
+                    if hdr.flags == RELAY_FLAG_REGISTER:
+                        if ridx < 0:
+                            ridx = self._alloc_room(hdr.session_token, 0)
+                        if ridx >= 0 and hdr.src_peer >= 0 and hdr.src_peer < ROOM_MAX_PEERS:
+                            self.rooms[ridx].peers[hdr.src_peer] = RoomPeerEntry(
+                                True,
+                                hdr.src_peer,
+                                v.sender,
+                                now_ms,
+                                0.0,
+                                hdr.src_peer == self.rooms[ridx].host_peer_id,
+                            )
+                            handled += 1
+                    elif ridx >= 0 and hdr.flags == RELAY_FLAG_DATA and hdr.hop_ttl > 0:
                         if hdr.dst_peer == 255:
                             # Broadcast to all other peers in the room
                             for p in range(ROOM_MAX_PEERS):
@@ -701,6 +714,12 @@ struct RoomSession[T: NetTransport & Deinitable](Movable):
     var last_state_hash: UInt64
     var last_snapshot_blob: List[UInt8]
     var migrations_completed: Int
+    var tx_nonce_seq: UInt64
+    var aead_packets_sent: Int
+    var aead_packets_received: Int
+    var aead_auth_failures: Int
+    var snapshot_anchors_sent: Int
+    var snapshot_anchors_received: Int
     var inbox: List[RoomMessage]
     var rx_views: List[DatagramView]
 
@@ -734,6 +753,12 @@ struct RoomSession[T: NetTransport & Deinitable](Movable):
         self.last_state_hash = 0
         self.last_snapshot_blob = List[UInt8]()
         self.migrations_completed = 0
+        self.tx_nonce_seq = 1
+        self.aead_packets_sent = 0
+        self.aead_packets_received = 0
+        self.aead_auth_failures = 0
+        self.snapshot_anchors_sent = 0
+        self.snapshot_anchors_received = 0
         self.inbox = List[RoomMessage]()
         self.rx_views = List[DatagramView](capacity=UDP_RING_CAPACITY)
 
@@ -778,20 +803,73 @@ struct RoomSession[T: NetTransport & Deinitable](Movable):
         _ = self.transport.send_raw(self.relay_endpoint, Int(pkt.unsafe_ptr()), len(pkt))
         _ = len(pkt)
 
-    def broadcast_data(mut self, payload: List[UInt8]) -> Bool:
+    def _send_encrypted(mut self, kind: UInt8, plaintext: List[UInt8]) -> Bool:
+        """Encrypts `plaintext` with `self.room_key` via RFC 8439 ChaCha20-Poly1305 AEAD."""
         if self.muted or self.local_peer_id < 0:
             return False
-        var pkt = List[UInt8](capacity=ROOM_CTRL_HEADER_BYTES + len(payload))
+        var body_len = 8 + len(plaintext) + AEAD_TAG_BYTES
+        var pkt = List[UInt8](capacity=ROOM_CTRL_HEADER_BYTES + body_len)
         _rm_put_u32_le(pkt, ROOM_WIRE_MAGIC)
         _rm_put_u64_le(pkt, self.session_token)
-        pkt.append(ROOM_MSG_DATA)
+        pkt.append(kind)
         pkt.append(UInt8(self.local_peer_id & 0xFF))
-        _rm_put_u16_le(pkt, UInt16(len(payload) & 0xFFFF))
+        _rm_put_u16_le(pkt, UInt16(body_len & 0xFFFF))
         _rm_put_u32_le(pkt, self.host_epoch)
-        for i in range(len(payload)):
-            pkt.append(payload[i])
+        # Copy the 20-byte header as authenticated associated data (AAD)
+        var aad = pkt.copy()
+        var nonce64 = (UInt64(self.local_peer_id & 0xFF) << 48) | self.tx_nonce_seq
+        self.tx_nonce_seq += 1
+        _rm_put_u64_le(pkt, nonce64)
+        aead_seal(self.room_key, nonce64, aad, plaintext, pkt, salt=self.host_epoch)
         var ok = self.transport.send_raw(self.relay_endpoint, Int(pkt.unsafe_ptr()), len(pkt))
         _ = len(pkt)
+        if ok:
+            self.aead_packets_sent += 1
+        return ok
+
+    def _decrypt_body(
+        mut self,
+        data_ptr: Int,
+        length: Int,
+        extra_u16: Int,
+        epoch: UInt32,
+        mut out_pt: List[UInt8],
+    ) -> Bool:
+        """Authenticates the 20-byte header AAD and decrypts ChaCha20-Poly1305 body."""
+        var body_len = min(extra_u16, length - ROOM_CTRL_HEADER_BYTES)
+        if body_len < 8 + AEAD_TAG_BYTES:
+            self.aead_auth_failures += 1
+            return False
+        var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=data_ptr)
+        var aad = List[UInt8](capacity=ROOM_CTRL_HEADER_BYTES)
+        for i in range(ROOM_CTRL_HEADER_BYTES):
+            aad.append(p[unsafe_offset=i])
+        var nonce64 = _rm_u64_le(data_ptr, ROOM_CTRL_HEADER_BYTES)
+        var ct_len = body_len - 8
+        var ct_and_tag = List[UInt8](capacity=ct_len)
+        for i in range(ct_len):
+            ct_and_tag.append(p[unsafe_offset=ROOM_CTRL_HEADER_BYTES + 8 + i])
+        out_pt.clear()
+        var ok = aead_open(self.room_key, nonce64, aad, ct_and_tag, out_pt, salt=epoch)
+        if ok:
+            self.aead_packets_received += 1
+        else:
+            self.aead_auth_failures += 1
+        return ok
+
+    def broadcast_data(mut self, payload: List[UInt8]) -> Bool:
+        return self._send_encrypted(ROOM_MSG_DATA, payload)
+
+    def broadcast_snapshot_anchor(mut self) -> Bool:
+        """Transmits an AEAD-encrypted `ROOM_MSG_SNAPSHOT_ANCHOR` carrying confirmed tick, hash & snapshot."""
+        var pt = List[UInt8](capacity=12 + len(self.last_snapshot_blob))
+        _rm_put_u32_le(pt, self.last_confirmed_tick)
+        _rm_put_u64_le(pt, self.last_state_hash)
+        for i in range(len(self.last_snapshot_blob)):
+            pt.append(self.last_snapshot_blob[i])
+        var ok = self._send_encrypted(ROOM_MSG_SNAPSHOT_ANCHOR, pt)
+        if ok:
+            self.snapshot_anchors_sent += 1
         return ok
 
     def record_confirmed_snapshot(mut self, tick: UInt32, state_hash: UInt64, snapshot: List[UInt8]):
@@ -909,13 +987,25 @@ struct RoomSession[T: NetTransport & Deinitable](Movable):
                         self.last_confirmed_tick = _rm_u32_le(v.data_ptr, ROOM_CTRL_HEADER_BYTES)
                         self.last_state_hash = _rm_u64_le(v.data_ptr, ROOM_CTRL_HEADER_BYTES + 4)
             elif kind == ROOM_MSG_DATA:
-                if arg_pid == self.host_peer_id:
-                    self.last_host_heard_ms = now_ms
-                var payload_len = min(extra_u16, v.length - ROOM_CTRL_HEADER_BYTES)
-                var data = List[UInt8](capacity=payload_len)
-                for b in range(payload_len):
-                    data.append(p[unsafe_offset=ROOM_CTRL_HEADER_BYTES + b])
-                self.inbox.append(RoomMessage(arg_pid, data^))
+                var pt = List[UInt8]()
+                if self._decrypt_body(v.data_ptr, v.length, extra_u16, epoch, pt):
+                    if arg_pid == self.host_peer_id:
+                        self.last_host_heard_ms = now_ms
+                    self.inbox.append(RoomMessage(arg_pid, pt^))
+            elif kind == ROOM_MSG_SNAPSHOT_ANCHOR:
+                var pt = List[UInt8]()
+                if self._decrypt_body(v.data_ptr, v.length, extra_u16, epoch, pt) and len(pt) >= 12:
+                    if epoch >= self.host_epoch:
+                        var pt_ptr = Int(pt.unsafe_ptr())
+                        self.last_confirmed_tick = _rm_u32_le(pt_ptr, 0)
+                        self.last_state_hash = _rm_u64_le(pt_ptr, 4)
+                        var snap = List[UInt8](capacity=len(pt) - 12)
+                        for b in range(12, len(pt)):
+                            snap.append(pt[b])
+                        self.last_snapshot_blob = snap^
+                        self.snapshot_anchors_received += 1
+                        self.last_host_heard_ms = now_ms
+                        _ = len(pt)
 
         # Check host timeout & trigger deterministic Host Migration
         if self.connected and not self.is_host and (now_ms - self.last_host_heard_ms) > self.host_timeout_ms:
@@ -930,6 +1020,7 @@ struct RoomSession[T: NetTransport & Deinitable](Movable):
                 self.last_host_heard_ms = now_ms
                 self.migrations_completed += 1
                 self._broadcast_host_election(self.host_epoch)
+                _ = self.broadcast_snapshot_anchor()
 
     def drain_messages(mut self) -> List[RoomMessage]:
         var out = List[RoomMessage]()

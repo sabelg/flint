@@ -1,6 +1,6 @@
-"""Bake sketch geometry, material maps, lookdev metadata, tweaks, and feature-downgrade manifest into a portable WebGL take."""
+"""Bake sketch geometry, material maps, lookdev metadata, tweaks, and feature-downgrade manifest into a portable WebGPU/WebGL2 Scene v7 take."""
 from std.collections import Dict
-from std.math import isfinite, max, min
+from std.math import abs, isfinite, max, min, round
 from flint.assets.bc_compress import decode_bc6h_hdr, f32_to_uf16_bits
 from flint.assets.json_write import json_quote
 from flint.core.math import Vec3
@@ -10,11 +10,16 @@ from flint.ecs.world import Entity
 from flint.platform.os import write_bytes
 from flint.render.material_graph import MAT_FLAG_ALPHA_BLEND, MAT_UV1_SHIFT, MaterialAsset
 from flint.render.render_world import RenderWorld, ScalableRenderer
-from flint.render.shader_dsl import SHADER_PARAM_MAX_FLOATS, ShaderDsl
-from flint.render.surface_shader import SurfaceShader, SurfaceShaderInputs, SurfaceShaderOutputs
+from flint.render.shader_dsl import SHADER_PARAM_MAX_FLOATS
+from flint.render.surface_shader import SurfaceShader
 from flint.render.texture_bake import TextureBake
 from flint.sketch.host import SketchHostContext
 from flint.sketch.stage import Stage3D, StageStateResource, _mesh_signature
+
+comptime SCENE_V7_VERSION: UInt32 = 7
+comptime MESH_FLAG_OCT_NORMALS: UInt32 = 1 << 0
+comptime MESH_FLAG_F16_UVS: UInt32 = 1 << 1
+comptime MESH_FLAG_U16_INDICES: UInt32 = 1 << 2
 
 comptime DOWNGRADE_IRIDESCENCE: UInt32 = 1 << 0
 comptime DOWNGRADE_SUBSURFACE: UInt32 = 1 << 1
@@ -27,6 +32,49 @@ comptime DOWNGRADE_PARTICLES: UInt32 = 1 << 7
 comptime DOWNGRADE_FOG: UInt32 = 1 << 8
 comptime DOWNGRADE_BLOOM: UInt32 = 1 << 9
 comptime DOWNGRADE_CAMERA_TEXTURE: UInt32 = 1 << 10
+
+
+def _put_u16(mut w: BlobWriter, v: UInt16):
+    w.u8(UInt8(v & UInt16(0xFF)))
+    w.u8(UInt8((v >> 8) & UInt16(0xFF)))
+
+
+def _put_i16(mut w: BlobWriter, v: Int16):
+    _put_u16(w, UInt16(v))
+
+
+def _f32_to_f16_u16(v: Float32) -> UInt16:
+    """Encodes a signed Float32 into IEEE-754 binary16 (`UInt16`) preserving negative UVs."""
+    var sign = UInt16(0x8000) if v < Float32(0.0) else UInt16(0)
+    var mag = UInt16(f32_to_uf16_bits(abs(v)) & 0x7FFF)
+    return sign | mag
+
+
+def _encode_oct_normal_i16(nx: Float32, ny: Float32, nz: Float32) -> Tuple[Int16, Int16]:
+    """Encodes a unit 3D normal into 2x Int16 octahedral coordinates matching `sketch_hosted.py`."""
+    var inv_l1 = abs(nx) + abs(ny) + abs(nz)
+    if inv_l1 < Float32(1e-8) or not isfinite(inv_l1):
+        return (Int16(0), Int16(0))
+    var ox = nx / inv_l1
+    var oy = ny / inv_l1
+    if nz < Float32(0.0):
+        var sx = Float32(1.0) if ox >= Float32(0.0) else Float32(-1.0)
+        var sy = Float32(1.0) if oy >= Float32(0.0) else Float32(-1.0)
+        var next_ox = (Float32(1.0) - abs(oy)) * sx
+        var next_oy = (Float32(1.0) - abs(ox)) * sy
+        ox = next_ox
+        oy = next_oy
+    var qx = Int(round(ox * Float32(32767.0)))
+    var qy = Int(round(oy * Float32(32767.0)))
+    if qx < -32767:
+        qx = -32767
+    elif qx > 32767:
+        qx = 32767
+    if qy < -32767:
+        qy = -32767
+    elif qy > 32767:
+        qy = 32767
+    return (Int16(qx), Int16(qy))
 
 
 def _json_f32(v: Float32, fallback: Float32 = 0.0) -> String:
@@ -95,6 +143,7 @@ struct _TextureTable(Movable):
         draw.f32(mat.specular_factor)
         draw.vec3(mat.sheen_color)
         draw.f32(mat.sheen_roughness)
+        draw.u32(UInt32(Int32(mat.custom_shader_id)))
 
 
 struct _ScenePaths(Movable):
@@ -215,16 +264,6 @@ struct CustomShaderWebEntry(Copyable, Movable):
     var params: List[Float32]
 
 
-def _default_web_surface_eval(mut dsl: ShaderDsl, inp: SurfaceShaderInputs) -> SurfaceShaderOutputs:
-    return SurfaceShaderOutputs(
-        base_color=inp.color,
-        roughness=dsl.f32(0.45),
-        metallic=dsl.f32(0.0),
-        emissive=dsl.vec3_const(0.0, 0.0, 0.0),
-        opacity=dsl.f32(1.0),
-    )
-
-
 def build_custom_shader_web_entry(shader_id: Int, shader: SurfaceShader) -> CustomShaderWebEntry:
     """Compiles a `SurfaceShader` directly to GLSL ES 3.00 + WGSL matching `sketch_web.html` v2 ABI."""
     var glsl = shader.compile_glsl_es300(include_version_header=False)
@@ -266,19 +305,42 @@ def _build_meta_json(
 ) -> String:
     var mask = downgrade_mask
     var custom_shaders = extra_custom_shaders.copy()
+    var missing_web_shader = False
     if len(custom_shaders) == 0 and len(renderer.cpu_surface_shaders) > 0:
         for sh_idx in range(len(renderer.cpu_surface_shaders)):
             var sh_name = renderer.cpu_surface_shaders[sh_idx][0]
             if sh_name.byte_length() == 0:
                 sh_name = "surface_" + String(sh_idx)
-            var fallback_shader = SurfaceShader(sh_name, _default_web_surface_eval)
-            custom_shaders.append(build_custom_shader_web_entry(sh_idx, fallback_shader))
+            var web_src = renderer.get_surface_shader_web_sources(sh_idx)
+            var glsl_src = web_src[0]
+            var wgsl_src = web_src[1]
+            if glsl_src.byte_length() == 0 and wgsl_src.byte_length() == 0:
+                # Raw SPIR-V shader without authentic SurfaceShader GLSL/WGSL: accurately keep DOWNGRADE_CUSTOM_SHADER.
+                missing_web_shader = True
+                continue
+            var params = List[Float32](capacity=SHADER_PARAM_MAX_FLOATS)
+            if sh_idx < len(renderer.cpu_surface_shader_params):
+                ref pb = renderer.cpu_surface_shader_params[sh_idx]
+                for p in range(SHADER_PARAM_MAX_FLOATS):
+                    params.append(pb.values[p])
+            else:
+                for _ in range(SHADER_PARAM_MAX_FLOATS):
+                    params.append(Float32(0.0))
+            custom_shaders.append(CustomShaderWebEntry(sh_idx, sh_name^, glsl_src^, wgsl_src^, params^))
     var has_native_custom_glsl = False
+    var has_native_custom_wgsl = False
+    var first_glsl = String()
+    var first_wgsl = String()
     for i in range(len(custom_shaders)):
         if custom_shaders[i].glsl_es300.byte_length() > 0:
+            if not has_native_custom_glsl:
+                first_glsl = custom_shaders[i].glsl_es300
             has_native_custom_glsl = True
-            break
-    if has_native_custom_glsl:
+        if custom_shaders[i].wgsl.byte_length() > 0:
+            if not has_native_custom_wgsl:
+                first_wgsl = custom_shaders[i].wgsl
+            has_native_custom_wgsl = True
+    if (has_native_custom_glsl or has_native_custom_wgsl) and not missing_web_shader:
         mask &= ~DOWNGRADE_CUSTOM_SHADER
     if renderer.water_enabled:
         mask |= DOWNGRADE_WATER
@@ -448,13 +510,21 @@ def _build_meta_json(
     out += ', "density": ' + _json_f32(fog_density, Float32(0.0)) + "}"
     out += "}"
     out += ', "supported_catalog": ["iridescence", "subsurface", "custom-shader", "detail-normal", "glass", "toon", "water", "particles", "fog", "bloom", "camera-texture"]'
+    out += ', "scene_version": 7'
     out += ', "downgrades": ' + downgrades
     if has_native_custom_glsl:
         out += ', "custom_shader_native_webgl2": true'
-        out += ', "custom_shader_glsl": ' + json_quote(custom_shaders[0].glsl_es300)
-        out += ', "custom_shaders": ' + _serialize_custom_shaders_json(custom_shaders)
+        out += ', "custom_shader_glsl": ' + json_quote(first_glsl)
     else:
         out += ', "custom_shader_native_webgl2": false'
+    if has_native_custom_wgsl:
+        out += ', "custom_shader_native_webgpu": true'
+        out += ', "custom_shader_wgsl": ' + json_quote(first_wgsl)
+    else:
+        out += ', "custom_shader_native_webgpu": false'
+    if len(custom_shaders) > 0:
+        out += ', "custom_shaders": ' + _serialize_custom_shaders_json(custom_shaders)
+    else:
         out += ', "custom_shaders": []'
     out += ', "tweaks": ' + tweaks_json
     out += "}"
@@ -539,28 +609,65 @@ def bake_web_scene(mut host: SketchHostContext, path: String, count: Int, fps: I
                 if id < 0:
                     id = len(mesh_ids)
                     mesh_ids[key] = id
+                    var vcount = mesh.vertex_count()
+                    var icount = len(mesh.indices)
+                    var mesh_flags = UInt32(0)
+                    if len(mesh.normals) == vcount * 3 and vcount > 0:
+                        mesh_flags |= MESH_FLAG_OCT_NORMALS
+                    if len(mesh.texcoords) == vcount * 2 and vcount > 0:
+                        mesh_flags |= MESH_FLAG_F16_UVS
+                    if icount > 0 and vcount <= 65535:
+                        mesh_flags |= MESH_FLAG_U16_INDICES
+                    geometries.u32(mesh_flags)
                     geometries.u32(UInt32(len(mesh.positions)))
                     for v in mesh.positions:
                         geometries.f32(v)
-                    geometries.u32(UInt32(len(mesh.normals)))
-                    for n in mesh.normals:
-                        geometries.f32(n)
-                    geometries.u32(UInt32(len(mesh.texcoords)))
-                    for uv in mesh.texcoords:
-                        geometries.f32(uv)
-                    var vertex_colors = mesh.vertex_count() * 4
+                    if (mesh_flags & MESH_FLAG_OCT_NORMALS) != 0:
+                        geometries.u32(UInt32(vcount * 2))
+                        for vi in range(vcount):
+                            var qn = _encode_oct_normal_i16(
+                                mesh.normals[vi * 3 + 0],
+                                mesh.normals[vi * 3 + 1],
+                                mesh.normals[vi * 3 + 2],
+                            )
+                            _put_i16(geometries, qn[0])
+                            _put_i16(geometries, qn[1])
+                    else:
+                        geometries.u32(UInt32(len(mesh.normals)))
+                        for n in mesh.normals:
+                            geometries.f32(n)
+                    if (mesh_flags & MESH_FLAG_F16_UVS) != 0:
+                        geometries.u32(UInt32(vcount * 2))
+                        for uv in mesh.texcoords:
+                            _put_u16(geometries, _f32_to_f16_u16(uv))
+                    else:
+                        geometries.u32(UInt32(len(mesh.texcoords)))
+                        for uv in mesh.texcoords:
+                            geometries.f32(uv)
+                    var vertex_colors = vcount * 4
                     if len(mesh.colors) == vertex_colors:
                         geometries.u32(UInt32(vertex_colors))
                         geometries.data.extend(mesh.colors.copy())
                     else:
                         geometries.u32(0)
-                    geometries.u32(UInt32(len(mesh.indices)))
-                    for index in mesh.indices:
-                        geometries.u32(UInt32(index))
-                    if len(mesh.texcoords1) == mesh.vertex_count() * 2:
+                    geometries.u32(UInt32(icount))
+                    if (mesh_flags & MESH_FLAG_U16_INDICES) != 0:
+                        for index in mesh.indices:
+                            _put_u16(geometries, UInt16(index & 0xFFFF))
+                        if (icount & 1) == 1:
+                            # 4-byte align following fields so browser Float32Array views never throw RangeError.
+                            _put_u16(geometries, UInt16(0))
+                    else:
+                        for index in mesh.indices:
+                            geometries.u32(UInt32(index))
+                    if len(mesh.texcoords1) == vcount * 2 and vcount > 0:
                         geometries.u32(UInt32(len(mesh.texcoords1)))
-                        for uv in mesh.texcoords1:
-                            geometries.f32(uv)
+                        if (mesh_flags & MESH_FLAG_F16_UVS) != 0:
+                            for uv in mesh.texcoords1:
+                                _put_u16(geometries, _f32_to_f16_u16(uv))
+                        else:
+                            for uv in mesh.texcoords1:
+                                geometries.f32(uv)
                     else:
                         geometries.u32(0)
                 frame_ids[mr.mesh_id] = id
@@ -593,7 +700,7 @@ def bake_web_scene(mut host: SketchHostContext, path: String, count: Int, fps: I
         print("[Flint Sketch Host] No visible triangle meshes for the browser preview.")
         return False
     var out = BlobWriter()
-    out.u32(6)
+    out.u32(SCENE_V7_VERSION)
     out.u32(UInt32(fps))
     out.u32(UInt32(count))
     out.vec3(view.eye)

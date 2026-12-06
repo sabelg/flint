@@ -219,6 +219,29 @@ class FlintWasmAudioProcessor extends AudioWorkletProcessor {
             cmd.looping ? 1 : 0
           );
         }
+      } else if (cmd.type === "clear-pattern" && typeof this.wasm.flint_audio_clear_pattern === "function") {
+        this.wasm.flint_audio_clear_pattern(
+          this.enginePtr,
+          Number(cmd.periodCycles ?? 1.0)
+        );
+      } else if (cmd.type === "add-step" && typeof this.wasm.flint_audio_add_step === "function") {
+        this.wasm.flint_audio_add_step(
+          this.enginePtr,
+          Number(cmd.cyclePos ?? 0.0),
+          (cmd.voiceKind | 0),
+          Number(cmd.midiOrHz ?? 60),
+          Number(cmd.velocity ?? 0.85),
+          Number(cmd.pan ?? 0.0),
+          Number(cmd.durationSec ?? 0.25)
+        );
+      } else if (cmd.type === "foley-hit" && typeof this.wasm.flint_audio_foley_hit === "function") {
+        this.wasm.flint_audio_foley_hit(
+          this.enginePtr,
+          (cmd.materialId | 0),
+          Number(cmd.impulse ?? 1.0),
+          Number(cmd.massKg ?? 1.0),
+          Number(cmd.pan ?? 0.0)
+        );
       } else if (cmd.type === "reset") {
         this.wasm.flint_audio_init(this.enginePtr, sampleRate);
       }
@@ -491,6 +514,32 @@ registerProcessor(${JSON.stringify(WORKLET_PROCESSOR_NAME)}, FlintWasmAudioProce
       sendOrQueue({ type: "feed-qoa", bytes: view, gain, looping: Boolean(looping) }, [buf]);
     }
 
+    function clearPattern(periodCycles = 1.0) {
+      sendOrQueue({ type: "clear-pattern", periodCycles: Number(periodCycles) || 1.0 });
+    }
+
+    function addStep(cyclePos, voiceKind, midiOrHz = 60, velocity = 0.85, pan = 0.0, durationSec = 0.25) {
+      sendOrQueue({
+        type: "add-step",
+        cyclePos: Number(cyclePos) || 0.0,
+        voiceKind: voiceKind | 0,
+        midiOrHz,
+        velocity,
+        pan,
+        durationSec,
+      });
+    }
+
+    function foleyHit(materialId, impulse = 1.0, massKg = 1.0, pan = 0.0) {
+      sendOrQueue({
+        type: "foley-hit",
+        materialId: materialId | 0,
+        impulse,
+        massKg,
+        pan,
+      });
+    }
+
     function flushBatch(commands) {
       if (!Array.isArray(commands) || commands.length === 0) return;
       if (node && ready) {
@@ -568,6 +617,9 @@ registerProcessor(${JSON.stringify(WORKLET_PROCESSOR_NAME)}, FlintWasmAudioProce
       noteOn,
       setParam,
       feedQoa,
+      clearPattern,
+      addStep,
+      foleyHit,
       flushBatch,
       mute,
       onTelemetry,

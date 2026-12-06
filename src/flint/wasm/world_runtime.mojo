@@ -18,6 +18,7 @@ Zero heap allocations, zero OS syscalls, deterministic IEEE-754 fixed-step simul
   - Zero-copy linear-memory transform slab (`flint_world_sync_transforms_ptr`,
     `flint_world_sync_transform_count`) consumed directly by WebGPU / WebGL2 instancing.
 """
+from std.ffi import external_call
 from std.math import abs, cos, isfinite, max, min, sin, sqrt
 from std.sys import size_of
 from std.memory import bitcast
@@ -27,6 +28,8 @@ comptime WASM_MAX_VEHICLES: Int = 16
 comptime WASM_MAX_JOINTS: Int = 64
 comptime WASM_MAX_TOUCHES: Int = 4
 comptime WASM_SLAB_FLOATS_PER_ENTITY: Int = 12
+comptime WASM_NET_PACKET_MAGIC: UInt32 = 0x574E5431  # "WNT1" quantized pose sync packet
+comptime WASM_NET_MAX_PACKET_BYTES: Int = 512
 
 # Component bitmask flags
 comptime WASM_COMP_TRANSFORM: UInt32 = 1 << 0
@@ -1263,3 +1266,158 @@ def flint_world_get_body_rot(world_ptr: Int, handle: Int32, out_ptr: Int) abi("C
     dst[unsafe_offset=2] = w.rot_z[slot]
     dst[unsafe_offset=3] = w.rot_w[slot]
     return Int32(0)
+
+
+# ============================================================================
+# Browser Crossplay `flint_net_*` WASM Host Import Hooks & Quantized Pose Sync
+# ============================================================================
+
+def wasm_net_join_room(code_ptr: Int, code_len: Int32, relay_ptr: Int, relay_len: Int32) -> Int32:
+    """Browser WASM host import hook for `env.flint_net_join_room` (`tools/sketch_runtime.js`)."""
+    return external_call["flint_net_join_room", Int32](code_ptr, code_len, relay_ptr, relay_len)
+
+
+def wasm_net_poll() -> Int32:
+    """Browser WASM host import hook for `env.flint_net_poll` (`tools/sketch_runtime.js`)."""
+    return external_call["flint_net_poll", Int32]()
+
+
+def wasm_net_send(data_ptr: Int, length: Int32) -> Int32:
+    """Browser WASM host import hook for `env.flint_net_send` (`tools/sketch_runtime.js`)."""
+    return external_call["flint_net_send", Int32](data_ptr, length)
+
+
+def wasm_net_recv(out_ptr: Int, max_bytes: Int32) -> Int32:
+    """Browser WASM host import hook for `env.flint_net_recv` (`tools/sketch_runtime.js`)."""
+    return external_call["flint_net_recv", Int32](out_ptr, max_bytes)
+
+
+def wasm_net_peer_id() -> Int32:
+    """Browser WASM host import hook for `env.flint_net_peer_id` (`tools/sketch_runtime.js`)."""
+    return external_call["flint_net_peer_id", Int32]()
+
+
+def wasm_net_state() -> Int32:
+    """Browser WASM host import hook for `env.flint_net_state` (`tools/sketch_runtime.js`)."""
+    return external_call["flint_net_state", Int32]()
+
+
+def _wnt_put_u32(dst: Pointer[UInt8, MutAnyOrigin], off: Int, v: UInt32):
+    dst[unsafe_offset=off + 0] = UInt8(v & UInt32(0xFF))
+    dst[unsafe_offset=off + 1] = UInt8((v >> 8) & UInt32(0xFF))
+    dst[unsafe_offset=off + 2] = UInt8((v >> 16) & UInt32(0xFF))
+    dst[unsafe_offset=off + 3] = UInt8((v >> 24) & UInt32(0xFF))
+
+
+def _wnt_get_u32(src: Pointer[UInt8, ImmutAnyOrigin], off: Int) -> UInt32:
+    return (
+        UInt32(src[unsafe_offset=off + 0])
+        | (UInt32(src[unsafe_offset=off + 1]) << 8)
+        | (UInt32(src[unsafe_offset=off + 2]) << 16)
+        | (UInt32(src[unsafe_offset=off + 3]) << 24)
+    )
+
+
+def _wnt_put_f32(dst: Pointer[UInt8, MutAnyOrigin], off: Int, v: Float32):
+    _wnt_put_u32(dst, off, bitcast[DType.uint32](v))
+
+
+def _wnt_get_f32(src: Pointer[UInt8, ImmutAnyOrigin], off: Int) -> Float32:
+    return bitcast[DType.float32](_wnt_get_u32(src, off))
+
+
+def pack_world_net_pose_packet(
+    w: WasmWorldRuntime,
+    peer_id: Int32,
+    out_ptr: Int,
+    max_bytes: Int32,
+) -> Int32:
+    """Packs alive dynamic entity poses (draw_id + pos + quat = 32 B/entity) into a compact crossplay packet."""
+    if out_ptr == 0 or max_bytes < 16:
+        return Int32(0)
+    var dst = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=out_ptr)
+    var max_entries = (Int(max_bytes) - 12) // 32
+    var written = 0
+    var off = 12
+    for i in range(WASM_MAX_ENTITIES):
+        if written >= max_entries:
+            break
+        if w.alive[i] == 0:
+            continue
+        _wnt_put_u32(dst, off, UInt32(w.draw_id[i])); off += 4
+        _wnt_put_f32(dst, off, w.pos_x[i]); off += 4
+        _wnt_put_f32(dst, off, w.pos_y[i]); off += 4
+        _wnt_put_f32(dst, off, w.pos_z[i]); off += 4
+        _wnt_put_f32(dst, off, w.rot_x[i]); off += 4
+        _wnt_put_f32(dst, off, w.rot_y[i]); off += 4
+        _wnt_put_f32(dst, off, w.rot_z[i]); off += 4
+        _wnt_put_f32(dst, off, w.rot_w[i]); off += 4
+        written += 1
+    _wnt_put_u32(dst, 0, WASM_NET_PACKET_MAGIC)
+    _wnt_put_u32(dst, 4, UInt32(peer_id))
+    _wnt_put_u32(dst, 8, UInt32(written))
+    return Int32(off)
+
+
+def apply_world_net_pose_packet(
+    mut w: WasmWorldRuntime,
+    in_ptr: Int,
+    length: Int32,
+) -> Int32:
+    """Applies a received crossplay pose packet into matching `draw_id` entities and refreshes the slab."""
+    if in_ptr == 0 or length < 12:
+        return Int32(0)
+    var src = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=in_ptr)
+    if _wnt_get_u32(src, 0) != WASM_NET_PACKET_MAGIC:
+        return Int32(0)
+    var count = Int(_wnt_get_u32(src, 8))
+    var applied = 0
+    var off = 12
+    for _ in range(count):
+        if off + 32 > Int(length):
+            break
+        var target_draw = Int32(_wnt_get_u32(src, off)); off += 4
+        var px = _wf_safe(_wnt_get_f32(src, off)); off += 4
+        var py = _wf_safe(_wnt_get_f32(src, off)); off += 4
+        var pz = _wf_safe(_wnt_get_f32(src, off)); off += 4
+        var qx = _wf_safe(_wnt_get_f32(src, off)); off += 4
+        var qy = _wf_safe(_wnt_get_f32(src, off)); off += 4
+        var qz = _wf_safe(_wnt_get_f32(src, off)); off += 4
+        var qw = _wf_safe(_wnt_get_f32(src, off), Float32(1.0)); off += 4
+        var qn = _quat_normalize(qx, qy, qz, qw)
+        for slot in range(WASM_MAX_ENTITIES):
+            if w.alive[slot] != 0 and w.draw_id[slot] == target_draw:
+                w.pos_x[slot] = px
+                w.pos_y[slot] = py
+                w.pos_z[slot] = pz
+                w.rot_x[slot] = qn[0]
+                w.rot_y[slot] = qn[1]
+                w.rot_z[slot] = qn[2]
+                w.rot_w[slot] = qn[3]
+                applied += 1
+                break
+    if applied > 0:
+        w._pack_transform_slab()
+    return Int32(applied)
+
+
+def wasm_world_net_sync(mut w: WasmWorldRuntime) -> Int32:
+    """Exchanges quantized entity pose deltas through the browser `flint_net_*` host import hooks."""
+    var st = wasm_net_state()
+    if st < 2:
+        return Int32(0)
+    var buf = Array[UInt8, WASM_NET_MAX_PACKET_BYTES](fill=UInt8(0))
+    var ptr = Int(Pointer(to=buf[0]))
+    var pid = wasm_net_peer_id()
+    var packed = pack_world_net_pose_packet(w, pid, ptr, Int32(WASM_NET_MAX_PACKET_BYTES))
+    if packed > 12:
+        _ = wasm_net_send(ptr, packed)
+    var total_applied = Int32(0)
+    var pending = wasm_net_poll()
+    var limit = pending if pending < 8 else Int32(8)
+    for _ in range(Int(limit)):
+        var got = wasm_net_recv(ptr, Int32(WASM_NET_MAX_PACKET_BYTES))
+        if got <= 0:
+            break
+        total_applied += apply_world_net_pose_packet(w, ptr, got)
+    return total_applied

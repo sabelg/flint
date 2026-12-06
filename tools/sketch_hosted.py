@@ -110,12 +110,14 @@ def pack_scene_v7_mesh(
     # Colors (uint8 count)
     out.extend(struct.pack("<I", len(colors)))
     out.extend(colors)
-    # Indices
+    # Indices (4-byte pad odd uint16 index counts so downstream Float32Array views stay aligned)
     if flags & MESH_FLAG_U16_INDICES:
         out.extend(struct.pack("<I", icount))
         for i in range(icount):
             (idx,) = struct.unpack_from("<I", indices, i * 4)
             out.extend(struct.pack("<H", idx & 0xFFFF))
+        if icount & 1:
+            out.extend(b"\x00\x00")
     else:
         out.extend(struct.pack("<I", icount))
         out.extend(indices)
@@ -169,6 +171,8 @@ def unpack_scene_v7_mesh(data: bytes | memoryview, offset: int = 0) -> tuple[dic
         for i in range(idx_cnt):
             (val,) = struct.unpack_from("<H", data, cur); cur += 2
             struct.pack_into("<I", idx_buf, i * 4, val)
+        if idx_cnt & 1:
+            cur += 2
         indices = bytes(idx_buf)
     else:
         indices = bytes(data[cur : cur + idx_cnt * 4]); cur += idx_cnt * 4
@@ -323,16 +327,49 @@ def split_assets(take, destination, allow_meshes, *, mobile_cap: int = MOBILE_DE
             idx_stride = 2 if (mesh_flags & MESH_FLAG_U16_INDICES) else 4
             strides = [4, norm_stride, uv_stride, 1, idx_stride, uv_stride]
         else:
+            mesh_flags = 0
             strides = [4, 4, 4, 1, 4, 4] if version >= 5 else [4, 4, 4, 1, 4]
         arrays = []
-        for stride in strides:
-            size = uint() * stride
+        for col_idx, stride in enumerate(strides):
+            count_val = uint()
+            size = count_val * stride
             if cursor + size > len(take):
                 raise ValueError("Invalid captured mesh array extent")
             arrays.append(memoryview(take)[cursor:cursor + size])
             cursor += size
+            # Skip 2-byte 4-byte-alignment padding after odd-count uint16 index blocks in Scene v7.
+            if version == SCENE_V7_VERSION and col_idx == 4 and stride == 2 and (count_val & 1):
+                if cursor + 2 > len(take):
+                    raise ValueError("Invalid Scene v7 uint16 index padding")
+                cursor += 2
         original = memoryview(take)[start:cursor]
-        coarse = coarse_heightfield(arrays) if (allow_meshes and version < SCENE_V7_VERSION) else None
+        coarse = None
+        if allow_meshes:
+            if version < SCENE_V7_VERSION:
+                coarse = coarse_heightfield(arrays)
+            else:
+                decoded_v7, _ = unpack_scene_v7_mesh(original, 0)
+                dec_arrays = [
+                    decoded_v7["positions"],
+                    decoded_v7["normals"],
+                    decoded_v7["uvs"],
+                    decoded_v7["colors"],
+                    decoded_v7["indices"],
+                    decoded_v7["uvs1"],
+                ]
+                coarse_raw = coarse_heightfield(dec_arrays)
+                if coarse_raw is not None:
+                    # Extract the 6 columns from coarse_raw and re-pack as compact Scene v7
+                    cc = 0
+                    cols = []
+                    for col_stride in (4, 4, 4, 1, 4, 4):
+                        cnt = struct.unpack_from("<I", coarse_raw, cc)[0]; cc += 4
+                        blen = cnt * col_stride
+                        cols.append(bytes(coarse_raw[cc : cc + blen])); cc += blen
+                    coarse = pack_scene_v7_mesh(
+                        cols[0], cols[1], cols[2], cols[3], cols[4], cols[5],
+                        quantize=bool(mesh_flags),
+                    )
         result.extend(coarse if coarse is not None else original)
         if coarse is not None:
             assets.append({"kind":"mesh", "slot":slot, "tier":"desktop", "size":len(original), "url":write_payload(original,directory)})

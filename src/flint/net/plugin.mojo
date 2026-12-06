@@ -79,8 +79,10 @@ from flint.net.replicator import (
     SnapshotReplicator,
 )
 from flint.net.rollback import RollbackInput, RollbackSession, VisualSmoother
+from flint.net.room import RelayedTransport, RoomCode, RoomSession
 from flint.net.socket_udp import NetEndpoint, NetTransport, UdpSocket
 from flint.net.virtual_sim import VirtualEndpoint
+from flint.net.ws_transport import WebBridgeGateway, WsTransport
 from flint.physics.plugin import RigidBodyComponent
 from flint.scene.scene import ComponentRegistry
 from flint.scene.transform_hierarchy import (
@@ -471,15 +473,23 @@ struct NetReplicationResource(Resource, Movable):
 
 
 struct NetTransportResource(Resource, Movable):
-    """RAII `Resource` lazily owning `NetHub[UdpSocket]` or `NetHub[VirtualEndpoint]`."""
+    """RAII `Resource` lazily owning `NetHub`s, `RoomSession`, `RelayedTransport`, and `WebBridgeGateway`."""
     comptime RESOURCE_ID: UInt64 = comp_hash64("flint.net.NetTransportResource")
     var udp_hubs: List[NetHub[UdpSocket]]
     var virtual_hubs: List[NetHub[VirtualEndpoint]]
+    var relayed_hubs: List[NetHub[RelayedTransport[UdpSocket]]]
+    var ws_hubs: List[NetHub[WsTransport]]
+    var room_sessions: List[RoomSession[UdpSocket]]
+    var ws_bridges: List[WebBridgeGateway[UdpSocket]]
     var peer_cids: List[Int]
 
     def __init__(out self):
         self.udp_hubs = List[NetHub[UdpSocket]]()
         self.virtual_hubs = List[NetHub[VirtualEndpoint]]()
+        self.relayed_hubs = List[NetHub[RelayedTransport[UdpSocket]]]()
+        self.ws_hubs = List[NetHub[WsTransport]]()
+        self.room_sessions = List[RoomSession[UdpSocket]]()
+        self.ws_bridges = List[WebBridgeGateway[UdpSocket]]()
         self.peer_cids = List[Int]()
 
     def bind_udp(
@@ -499,9 +509,71 @@ struct NetTransportResource(Resource, Movable):
         self.virtual_hubs.clear()
         self.virtual_hubs.append(hub^)
 
+    def attach_relayed_hub(mut self, var hub: NetHub[RelayedTransport[UdpSocket]]):
+        self.relayed_hubs.clear()
+        self.relayed_hubs.append(hub^)
+
+    def attach_ws_hub(mut self, var hub: NetHub[WsTransport]):
+        self.ws_hubs.clear()
+        self.ws_hubs.append(hub^)
+
+    def attach_room_host(
+        mut self,
+        relay_endpoint: NetEndpoint,
+        seed: UInt64,
+        bind_endpoint: NetEndpoint = NetEndpoint.any_dual_stack(0),
+    ) -> Tuple[Bool, RoomCode]:
+        var sock = UdpSocket()
+        if not sock.bind(bind_endpoint):
+            return (False, RoomCode())
+        var sess = RoomSession[UdpSocket].host(sock^, relay_endpoint, seed)
+        var code = sess.room_code
+        self.room_sessions.clear()
+        self.room_sessions.append(sess^)
+        return (True, code)
+
+    def attach_room_join(
+        mut self,
+        relay_endpoint: NetEndpoint,
+        code: RoomCode,
+        bind_endpoint: NetEndpoint = NetEndpoint.any_dual_stack(0),
+    ) -> Bool:
+        var sock = UdpSocket()
+        if not sock.bind(bind_endpoint):
+            return False
+        var sess = RoomSession[UdpSocket].join(sock^, relay_endpoint, code)
+        self.room_sessions.clear()
+        self.room_sessions.append(sess^)
+        return True
+
+    def attach_ws_bridge(
+        mut self,
+        ws_port: Int,
+        native_relay_ep: NetEndpoint,
+        udp_bind_ep: NetEndpoint = NetEndpoint.any_dual_stack(0),
+    ) -> Bool:
+        var ws = WsTransport.bind_tcp(ws_port)
+        if ws.listen_fd < 0:
+            return False
+        var udp = UdpSocket()
+        if not udp.bind(udp_bind_ep):
+            return False
+        self.ws_bridges.clear()
+        self.ws_bridges.append(WebBridgeGateway[UdpSocket](ws^, udp^, native_relay_ep, auto_register_relay=True))
+        return True
+
+    def active_room_code(self) -> String:
+        if len(self.room_sessions) == 0:
+            return String()
+        return self.room_sessions[0].room_code.to_string()
+
     def close(mut self):
         self.udp_hubs.clear()
         self.virtual_hubs.clear()
+        self.relayed_hubs.clear()
+        self.ws_hubs.clear()
+        self.room_sessions.clear()
+        self.ws_bridges.clear()
         self.peer_cids.clear()
 
     def __deinit__(deinit self):
@@ -1373,6 +1445,18 @@ def _sys_net_poll(
         _poll_hub(tr.udp_hubs[hi], world_ptr, cfg, rep)
         if cfg.mode == NET_MODE_VIRTUAL and not tr.udp_hubs[hi].accept:
             any_client = True
+    for hi in range(len(tr.relayed_hubs)):
+        _poll_hub(tr.relayed_hubs[hi], world_ptr, cfg, rep)
+        if cfg.mode == NET_MODE_VIRTUAL and not tr.relayed_hubs[hi].accept:
+            any_client = True
+    for hi in range(len(tr.ws_hubs)):
+        _poll_hub(tr.ws_hubs[hi], world_ptr, cfg, rep)
+        if cfg.mode == NET_MODE_VIRTUAL and not tr.ws_hubs[hi].accept:
+            any_client = True
+    for ri in range(len(tr.room_sessions)):
+        tr.room_sessions[ri].poll(cfg.now_ms)
+    for bi in range(len(tr.ws_bridges)):
+        _ = tr.ws_bridges[bi].poll()
     if any_client:
         _apply_interpolation(world, cfg, rep)
 
@@ -1418,13 +1502,13 @@ def _sys_net_fixed_step(
         if not rc_opt.value()[unsafe_offset=0].record_lag_comp:
             continue
         var pos = Vec3()
-        var lt_opt = world.get_ptr[LocalTransform](e)
-        if lt_opt:
-            pos = lt_opt.value()[unsafe_offset=0].translation
+        var gt_opt = world.get_ptr[GlobalTransform](e)
+        if gt_opt:
+            pos = gt_opt.value()[unsafe_offset=0].translation
         else:
-            var gt_opt = world.get_ptr[GlobalTransform](e)
-            if gt_opt:
-                pos = gt_opt.value()[unsafe_offset=0].translation
+            var lt_opt = world.get_ptr[LocalTransform](e)
+            if lt_opt:
+                pos = lt_opt.value()[unsafe_offset=0].translation
         poses.append(
             HitboxPose.sphere(
                 nc_opt.value()[unsafe_offset=0].net_id,
@@ -1585,6 +1669,16 @@ def _sys_net_replicate(
                 if tr.udp_hubs[hi].accept:
                     any_server = True
                     break
+        if not any_server:
+            for hi in range(len(tr.relayed_hubs)):
+                if tr.relayed_hubs[hi].accept:
+                    any_server = True
+                    break
+        if not any_server:
+            for hi in range(len(tr.ws_hubs)):
+                if tr.ws_hubs[hi].accept:
+                    any_server = True
+                    break
     if not any_server:
         if cfg.mode != NET_MODE_CLIENT and cfg.mode != NET_MODE_VIRTUAL:
             return
@@ -1597,6 +1691,12 @@ def _sys_net_replicate(
                 sent_any = True
         for hi in range(len(tr.udp_hubs)):
             if _client_send_hub(tr.udp_hubs[hi], cfg, rep, input_pkt, state_pkt):
+                sent_any = True
+        for hi in range(len(tr.relayed_hubs)):
+            if _client_send_hub(tr.relayed_hubs[hi], cfg, rep, input_pkt, state_pkt):
+                sent_any = True
+        for hi in range(len(tr.ws_hubs)):
+            if _client_send_hub(tr.ws_hubs[hi], cfg, rep, input_pkt, state_pkt):
                 sent_any = True
         if len(input_pkt) > 0 and sent_any:
             rep.input_packets_sent += 1
@@ -1674,6 +1774,10 @@ def _sys_net_replicate(
         _server_send_hub(tr.virtual_hubs[hi], cfg, rep)
     for hi in range(len(tr.udp_hubs)):
         _server_send_hub(tr.udp_hubs[hi], cfg, rep)
+    for hi in range(len(tr.relayed_hubs)):
+        _server_send_hub(tr.relayed_hubs[hi], cfg, rep)
+    for hi in range(len(tr.ws_hubs)):
+        _server_send_hub(tr.ws_hubs[hi], cfg, rep)
     rep.rpc_out_peer.clear()
     rep.rpc_out_bytes.clear()
 

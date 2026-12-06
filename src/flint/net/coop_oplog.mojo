@@ -436,10 +436,14 @@ struct CoopOpLog(Movable):
     var clock: HybridLogicalClock
     var local_seq: UInt64
     var entities: List[CoopEntityState]
+    var entity_index: Dict[UInt64, Int]
     var log: List[CoopOp]
+    var seen_ops: Dict[UInt64, Bool]
     var tweaks_keys: List[String]
     var tweaks_vals: List[Float32]
     var tweaks_hlc: List[HybridLogicalClock]
+    var env_patch_blob: List[UInt8]
+    var env_patch_hlc: HybridLogicalClock
     var applied_count: Int
     var duplicate_count: Int
     var cycles_rejected: Int
@@ -450,10 +454,14 @@ struct CoopOpLog(Movable):
         self.clock = HybridLogicalClock(peer_id)
         self.local_seq = 0
         self.entities = List[CoopEntityState]()
+        self.entity_index = Dict[UInt64, Int]()
         self.log = List[CoopOp]()
+        self.seen_ops = Dict[UInt64, Bool]()
         self.tweaks_keys = List[String]()
         self.tweaks_vals = List[Float32]()
         self.tweaks_hlc = List[HybridLogicalClock]()
+        self.env_patch_blob = List[UInt8]()
+        self.env_patch_hlc = HybridLogicalClock()
         self.applied_count = 0
         self.duplicate_count = 0
         self.cycles_rejected = 0
@@ -463,19 +471,33 @@ struct CoopOpLog(Movable):
         return make_coop_editor_id(self.peer_id, self.local_seq)
 
     def _find_entity_idx(self, entity_id: UInt64) -> Int:
-        for i in range(len(self.entities)):
-            if self.entities[i].entity_id == entity_id:
-                return i
+        var found = self.entity_index.get(entity_id)
+        if found:
+            return found.value()
         return -1
 
     def _ensure_entity_idx(mut self, entity_id: UInt64) -> Int:
         var idx = self._find_entity_idx(entity_id)
         if idx >= 0:
             return idx
+        var new_idx = len(self.entities)
         self.entities.append(CoopEntityState(entity_id))
-        return len(self.entities) - 1
+        self.entity_index[entity_id] = new_idx
+        return new_idx
+
+    @staticmethod
+    def _op_dedup_key(op: CoopOp) -> UInt64:
+        var h = UInt64(14695981039346656037)
+        h = _fnv64_u64(h, op.hlc.ms)
+        h = _fnv64_u64(h, (UInt64(op.hlc.ctr) << 32) | (UInt64(op.hlc.peer_id) << 16) | UInt64(op.op_kind))
+        h = _fnv64_u64(h, op.entity_id)
+        return h
 
     def _already_logged(self, op: CoopOp) -> Bool:
+        var k = Self._op_dedup_key(op)
+        if not self.seen_ops.get(k, False):
+            return False
+        # Confirm exact match against hash collisions
         for i in range(len(self.log)):
             if self.log[i].hlc == op.hlc and self.log[i].entity_id == op.entity_id and self.log[i].op_kind == op.op_kind:
                 return True
@@ -542,8 +564,15 @@ struct CoopOpLog(Movable):
 
         if op.hlc.peer_id != self.peer_id:
             _ = self.clock.observe_remote(op.hlc, physical_ms)
+        self.seen_ops[Self._op_dedup_key(op)] = True
         self.log.append(op.copy())
         self.applied_count += 1
+
+        if op.op_kind == EDLT_OP_ENV_PATCH:
+            if op.hlc > self.env_patch_hlc:
+                self.env_patch_blob = op.payload.copy()
+                self.env_patch_hlc = op.hlc
+            return True
 
         if op.op_kind == EDLT_OP_TWEAK_SET:
             # Payload: u16 key_len + key_utf8 + f32 val
@@ -707,4 +736,28 @@ struct CoopOpLog(Movable):
             h = _fnv64_f32(h, e.base_color.x); h = _fnv64_f32(h, e.base_color.y); h = _fnv64_f32(h, e.base_color.z)
             h = _fnv64_f32(h, e.roughness); h = _fnv64_f32(h, e.metallic); h = _fnv64_f32(h, e.opacity)
             h = _fnv64_f32(h, e.emissive.x); h = _fnv64_f32(h, e.emissive.y); h = _fnv64_f32(h, e.emissive.z)
+            # Include entity metadata name
+            h = _fnv64_u64(h, UInt64(e.meta_name.byte_length()))
+            for mb in e.meta_name.as_bytes():
+                h = (h ^ UInt64(mb)) * UInt64(1099511628211)
+        # Include tweaks sorted canonically by key
+        var torder = List[Int](capacity=len(self.tweaks_keys))
+        for i in range(len(self.tweaks_keys)):
+            torder.append(i)
+        for i in range(1, len(torder)):
+            var tk = torder[i]
+            var tj = i - 1
+            while tj >= 0 and self.tweaks_keys[torder[tj]] > self.tweaks_keys[tk]:
+                torder[tj + 1] = torder[tj]
+                tj -= 1
+            torder[tj + 1] = tk
+        for k in range(len(torder)):
+            var ti = torder[k]
+            for kb in self.tweaks_keys[ti].as_bytes():
+                h = (h ^ UInt64(kb)) * UInt64(1099511628211)
+            h = _fnv64_f32(h, self.tweaks_vals[ti])
+        # Include environment patch blob
+        h = _fnv64_u64(h, UInt64(len(self.env_patch_blob)))
+        for eb in range(len(self.env_patch_blob)):
+            h = (h ^ UInt64(self.env_patch_blob[eb])) * UInt64(1099511628211)
         return h

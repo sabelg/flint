@@ -19,16 +19,21 @@ from flint.ecs.world import Entity, World
 from flint.net.coop_oplog import (
     ACTOR_HUMAN,
     CoopOp,
+    CoopOpLog,
+    CoopPeerPresence,
     EDLT_OP_PATCH_MATERIAL,
     EDLT_OP_PATCH_TRANSFORM,
+    EDLT_V2_MTU_BYTES,
     EDLT_V2_VERSION,
     FIELD_MASK_MAT_ALL,
     FIELD_MASK_TRANSFORM_ALL,
     HybridLogicalClock,
     decode_edlt_v2,
+    decode_edlt_v2_batch,
     decode_material_payload,
     decode_transform_payload,
     encode_edlt_v2,
+    encode_edlt_v2_batch,
     encode_material_payload,
     encode_transform_payload,
 )
@@ -447,3 +452,226 @@ def apply_coop_edlt_v2_to_world(mut world: World, e: Entity, op: CoopOp) -> Bool
         _ = world.insert[MaterialOverrideComponent](e, mat^)
         return True
     return False
+
+
+struct StudioCoopBridge(Movable):
+    """Live causal `EDLT` v2 co-editing controller bridging `CoopOpLog`, per-peer selective undo,
+    MTU-batched op replication, ECS `World` application, and 20 Hz `CoopPeerPresence` cursors."""
+    var oplog: CoopOpLog
+    var coop_to_entity: Dict[UInt64, UInt64]
+    var entity_to_coop: Dict[UInt64, UInt64]
+    var remote_peers: List[CoopPeerPresence]
+    var outbound_ops: List[CoopOp]
+    var batches_sent: Int
+    var remote_ops_applied: Int
+
+    def __init__(out self, peer_id: UInt16, actor_kind: UInt8 = ACTOR_HUMAN):
+        self.oplog = CoopOpLog(peer_id, actor_kind)
+        self.coop_to_entity = Dict[UInt64, UInt64]()
+        self.entity_to_coop = Dict[UInt64, UInt64]()
+        self.remote_peers = List[CoopPeerPresence]()
+        self.outbound_ops = List[CoopOp]()
+        self.batches_sent = 0
+        self.remote_ops_applied = 0
+
+    def bind_entity(mut self, e: Entity, coop_id: UInt64):
+        var bits = e.to_bits()
+        self.coop_to_entity[coop_id] = bits
+        self.entity_to_coop[bits] = coop_id
+
+    def ensure_coop_id(mut self, e: Entity) -> UInt64:
+        var bits = e.to_bits()
+        var existing = self.entity_to_coop.get(bits)
+        if existing:
+            return existing.value()
+        var cid = self.oplog.alloc_entity_id()
+        self.bind_entity(e, cid)
+        return cid
+
+    def record_transform_edit(
+        mut self,
+        world: World,
+        e: Entity,
+        before_pos: Vec3,
+        before_rot: Quat,
+        before_scale: Vec3,
+        physical_ms: UInt64,
+        mut undo_stack: List[EditorTransaction],
+        label: String = "Coop Transform",
+    ) -> Tuple[Bool, CoopOp]:
+        """Records a live transform edit into `CoopOpLog`, stamps an HLC `EditorTransaction` on
+        `undo_stack` for Figma-style selective peer undo, and queues the op for MTU broadcast."""
+        var cid = self.ensure_coop_id(e)
+        var before_hlc = self.oplog.clock
+        var before_op = CoopOp(
+            before_hlc,
+            EDLT_OP_PATCH_TRANSFORM,
+            self.oplog.actor_kind,
+            cid,
+            0,
+            FIELD_MASK_TRANSFORM_ALL,
+            encode_transform_payload(before_pos, before_rot, before_scale),
+        )
+        var ts = self.oplog.clock.tick_local(physical_ms)
+        var cap = capture_edlt_v2_transform_op(world, e, cid, ts, self.oplog.actor_kind)
+        if not cap[0]:
+            return (False, CoopOp())
+        _ = self.oplog.apply_op(cap[1], physical_ms)
+        self.outbound_ops.append(cap[1].copy())
+        var tx = EditorTransaction(TX_PATCH_ENTITY, Int(e.index), label)
+        tx.is_entity_delta = True
+        stamp_transaction_hlc(tx, ts, cid, before_op, cap[1])
+        undo_stack.append(tx^)
+        return (True, cap[1].copy())
+
+    def record_material_edit(
+        mut self,
+        world: World,
+        e: Entity,
+        before_mat: MaterialOverrideComponent,
+        physical_ms: UInt64,
+        mut undo_stack: List[EditorTransaction],
+        label: String = "Coop Material",
+    ) -> Tuple[Bool, CoopOp]:
+        """Records a live material edit into `CoopOpLog`, stamps `undo_stack`, and queues for broadcast."""
+        var cid = self.ensure_coop_id(e)
+        var before_hlc = self.oplog.clock
+        var before_op = CoopOp(
+            before_hlc,
+            EDLT_OP_PATCH_MATERIAL,
+            self.oplog.actor_kind,
+            cid,
+            0,
+            FIELD_MASK_MAT_ALL,
+            encode_material_payload(
+                before_mat.base_color,
+                before_mat.roughness,
+                before_mat.metallic,
+                before_mat.emissive,
+                before_mat.opacity,
+            ),
+        )
+        var ts = self.oplog.clock.tick_local(physical_ms)
+        var cap = capture_edlt_v2_material_op(world, e, cid, ts, self.oplog.actor_kind)
+        if not cap[0]:
+            return (False, CoopOp())
+        _ = self.oplog.apply_op(cap[1], physical_ms)
+        self.outbound_ops.append(cap[1].copy())
+        var tx = EditorTransaction(TX_PATCH_ENTITY, Int(e.index), label)
+        tx.is_entity_delta = True
+        stamp_transaction_hlc(tx, ts, cid, before_op, cap[1])
+        undo_stack.append(tx^)
+        return (True, cap[1].copy())
+
+    def selective_undo_local(
+        mut self,
+        mut world: World,
+        mut undo_stack: List[EditorTransaction],
+        physical_ms: UInt64,
+    ) -> Tuple[Bool, CoopOp]:
+        """Selectively undoes only this peer's newest transaction without reverting remote edits."""
+        var popped = pop_selective_peer_undo(undo_stack, self.oplog.peer_id)
+        if not popped[0]:
+            return (False, CoopOp())
+        var ts = self.oplog.clock.tick_local(physical_ms)
+        var inv = make_inverse_edlt_v2_op(popped[1], ts)
+        if not inv[0]:
+            return (False, CoopOp())
+        _ = self.oplog.apply_op(inv[1], physical_ms)
+        var target_bits = self.coop_to_entity.get(inv[1].entity_id)
+        if target_bits:
+            _ = apply_coop_edlt_v2_to_world(world, Entity.from_bits(target_bits.value()), inv[1])
+        self.outbound_ops.append(inv[1].copy())
+        return (True, inv[1].copy())
+
+    def drain_outbound_batches(mut self, mtu_bytes: Int = EDLT_V2_MTU_BYTES) -> List[List[UInt8]]:
+        """Encodes pending local ops into MTU-bounded `EDLT` v2 binary batches."""
+        var batches = List[List[UInt8]]()
+        if len(self.outbound_ops) == 0:
+            return batches^
+        var remaining = List[CoopOp]()
+        for i in range(len(self.outbound_ops)):
+            remaining.append(self.outbound_ops[i].copy())
+        self.outbound_ops.clear()
+        var start = 0
+        while start < len(remaining):
+            var slice = List[CoopOp](capacity=len(remaining) - start)
+            for j in range(start, len(remaining)):
+                slice.append(remaining[j].copy())
+            var enc = encode_edlt_v2_batch(slice, mtu_bytes)
+            if enc[1] <= 0:
+                break
+            batches.append(enc[0].copy())
+            self.batches_sent += 1
+            start += enc[1]
+        return batches^
+
+    def ingest_remote_batch(
+        mut self, mut world: World, batch_bytes: List[UInt8], physical_ms: UInt64
+    ) -> Int:
+        """Decodes a remote `EDLT` v2 batch, merges into `CoopOpLog`, and applies to ECS `World`."""
+        var dec = decode_edlt_v2_batch(batch_bytes)
+        if len(dec) == 0:
+            return 0
+        var applied = 0
+        for i in range(len(dec)):
+            ref op = dec[i]
+            if not self.oplog.apply_op(op, physical_ms):
+                continue
+            self.remote_ops_applied += 1
+            var target_bits = self.coop_to_entity.get(op.entity_id)
+            if target_bits:
+                var e = Entity.from_bits(target_bits.value())
+                # Apply the winning LWW state from oplog rather than raw out-of-order op
+                var st = self.oplog.get_entity(op.entity_id)
+                if st[0]:
+                    if op.op_kind == EDLT_OP_PATCH_TRANSFORM:
+                        var win_op = CoopOp(
+                            st[1].transform_hlc,
+                            EDLT_OP_PATCH_TRANSFORM,
+                            op.actor_kind,
+                            op.entity_id,
+                            0,
+                            FIELD_MASK_TRANSFORM_ALL,
+                            encode_transform_payload(st[1].pos, st[1].rot, st[1].scale),
+                        )
+                        if apply_coop_edlt_v2_to_world(world, e, win_op):
+                            applied += 1
+                    elif op.op_kind == EDLT_OP_PATCH_MATERIAL:
+                        var win_op = CoopOp(
+                            st[1].material_hlc,
+                            EDLT_OP_PATCH_MATERIAL,
+                            op.actor_kind,
+                            op.entity_id,
+                            0,
+                            FIELD_MASK_MAT_ALL,
+                            encode_material_payload(
+                                st[1].base_color,
+                                st[1].roughness,
+                                st[1].metallic,
+                                st[1].emissive,
+                                st[1].opacity,
+                            ),
+                        )
+                        if apply_coop_edlt_v2_to_world(world, e, win_op):
+                            applied += 1
+        return applied
+
+    def upsert_remote_presence(mut self, presence: CoopPeerPresence):
+        """Updates or inserts a remote peer's 20 Hz camera frustum & 3D cursor presence."""
+        if presence.peer_id == self.oplog.peer_id:
+            return
+        for i in range(len(self.remote_peers)):
+            if self.remote_peers[i].peer_id == presence.peer_id:
+                self.remote_peers[i] = presence
+                return
+        self.remote_peers.append(presence)
+
+    def prune_remote_presence(mut self, peer_id: UInt16):
+        for i in range(len(self.remote_peers)):
+            if self.remote_peers[i].peer_id == peer_id:
+                var last = len(self.remote_peers) - 1
+                if i != last:
+                    self.remote_peers[i] = self.remote_peers[last]
+                _ = self.remote_peers.pop()
+                return

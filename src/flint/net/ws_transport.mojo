@@ -18,10 +18,16 @@ from std.ffi import external_call
 from std.sys.info import CompilationTarget
 from flint.net.relay import (
     RELAY_FLAG_DATA,
+    RELAY_FLAG_REGISTER,
     RELAY_HEADER_BYTES,
     RelayForwardHeader,
 )
-from flint.net.room import RoomCode
+from flint.net.room import (
+    ROOM_CTRL_HEADER_BYTES,
+    ROOM_MSG_JOIN,
+    ROOM_WIRE_MAGIC,
+    RoomCode,
+)
 from flint.net.socket_udp import (
     DatagramView,
     NetEndpoint,
@@ -29,7 +35,7 @@ from flint.net.socket_udp import (
     UDP_MAX_DATAGRAM_BYTES,
     UDP_RING_CAPACITY,
 )
-from flint.platform.os import close_fd
+from flint.platform.os import close_fd, last_errno
 
 comptime WS_GUID: StaticString = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
@@ -501,6 +507,9 @@ struct _WsConnSlot(Copyable, Movable):
     var rx_buf: List[UInt8]
     var tx_buf: List[UInt8]
     var text_inbox: List[String]
+    var frag_active: Bool
+    var frag_opcode: UInt8
+    var frag_buf: List[UInt8]
 
     def __init__(out self):
         self.active = False
@@ -513,6 +522,9 @@ struct _WsConnSlot(Copyable, Movable):
         self.rx_buf = List[UInt8]()
         self.tx_buf = List[UInt8]()
         self.text_inbox = List[String]()
+        self.frag_active = False
+        self.frag_opcode = 0
+        self.frag_buf = List[UInt8]()
 
 
 def _erase_prefix(mut buf: List[UInt8], n: Int):
@@ -671,6 +683,13 @@ struct WsTransport(NetTransport):
                     _ = close_fd(self.conns[i].fd)
                     self.conns[i].active = False
                     self.conns[i].fd = -1
+                else:
+                    var err_no = Int(last_errno())
+                    # 11 = EAGAIN/EWOULDBLOCK, 4 = EINTR; any other error indicates a dead/reset socket
+                    if err_no != 11 and err_no != 4:
+                        _ = close_fd(self.conns[i].fd)
+                        self.conns[i].active = False
+                        self.conns[i].fd = -1
             _ = len(tmp)
 
     def _flush_conn_tx(mut self, slot: Int):
@@ -784,22 +803,57 @@ struct WsTransport(NetTransport):
                         _ = close_fd(self.conns[i].fd)
                     self.conns[i].active = False
                     break
-                elif frame.opcode == WS_OP_TEXT:
-                    self.conns[i].text_inbox.append(String(unsafe_from_utf8=frame.payload))
-                elif frame.opcode == WS_OP_BINARY:
-                    var plen = len(frame.payload)
-                    if plen > 0:
-                        var off = len(self.rx_scratch)
-                        self.rx_scratch.resize(unsafe_uninit_length=off + plen)
-                        _ = external_call["memcpy", Int](
-                            Int(self.rx_scratch.unsafe_ptr()) + off,
-                            Int(frame.payload.unsafe_ptr()),
-                            Int64(plen),
-                        )
-                        _ = len(frame.payload)
-                        self.rx_offsets.append(off)
-                        self.rx_lengths.append(plen)
-                        self.rx_senders.append(self.conns[i].endpoint)
+                elif frame.opcode == WS_OP_TEXT or frame.opcode == WS_OP_BINARY:
+                    if not frame.fin:
+                        self.conns[i].frag_active = True
+                        self.conns[i].frag_opcode = frame.opcode
+                        self.conns[i].frag_buf.clear()
+                        for b in range(len(frame.payload)):
+                            self.conns[i].frag_buf.append(frame.payload[b])
+                    else:
+                        self.conns[i].frag_active = False
+                        self.conns[i].frag_buf.clear()
+                        if frame.opcode == WS_OP_TEXT:
+                            self.conns[i].text_inbox.append(String(unsafe_from_utf8=frame.payload))
+                        else:
+                            var plen = len(frame.payload)
+                            if plen > 0:
+                                var off = len(self.rx_scratch)
+                                self.rx_scratch.resize(unsafe_uninit_length=off + plen)
+                                _ = external_call["memcpy", Int](
+                                    Int(self.rx_scratch.unsafe_ptr()) + off,
+                                    Int(frame.payload.unsafe_ptr()),
+                                    Int64(plen),
+                                )
+                                _ = len(frame.payload)
+                                self.rx_offsets.append(off)
+                                self.rx_lengths.append(plen)
+                                self.rx_senders.append(self.conns[i].endpoint)
+                elif frame.opcode == WS_OP_CONT:
+                    if self.conns[i].frag_active:
+                        if len(self.conns[i].frag_buf) + len(frame.payload) <= 1048576:
+                            for b in range(len(frame.payload)):
+                                self.conns[i].frag_buf.append(frame.payload[b])
+                        if frame.fin:
+                            var fop = self.conns[i].frag_opcode
+                            self.conns[i].frag_active = False
+                            if fop == WS_OP_TEXT:
+                                var txt_bytes = self.conns[i].frag_buf.copy()
+                                self.conns[i].text_inbox.append(String(unsafe_from_utf8=txt_bytes))
+                            elif fop == WS_OP_BINARY:
+                                var plen = len(self.conns[i].frag_buf)
+                                if plen > 0:
+                                    var off = len(self.rx_scratch)
+                                    self.rx_scratch.resize(unsafe_uninit_length=off + plen)
+                                    _ = external_call["memcpy", Int](
+                                        Int(self.rx_scratch.unsafe_ptr()) + off,
+                                        Int(self.conns[i].frag_buf.unsafe_ptr()),
+                                        Int64(plen),
+                                    )
+                                    self.rx_offsets.append(off)
+                                    self.rx_lengths.append(plen)
+                                    self.rx_senders.append(self.conns[i].endpoint)
+                            self.conns[i].frag_buf.clear()
 
         var base_ptr = Int(self.rx_scratch.unsafe_ptr())
         for i in range(len(self.rx_offsets)):
@@ -852,9 +906,16 @@ struct WebBridgeGateway[U: NetTransport & Deinitable](Movable):
     var bridged_to_native: Int
     var bridged_to_browser: Int
     var signaling_relayed: Int
+    var auto_register_relay: Bool
     var seq: UInt16
 
-    def __init__(out self, var ws: WsTransport, var udp: Self.U, native_relay_ep: NetEndpoint):
+    def __init__(
+        out self,
+        var ws: WsTransport,
+        var udp: Self.U,
+        native_relay_ep: NetEndpoint,
+        auto_register_relay: Bool = False,
+    ):
         self.ws = ws^
         self.udp = udp^
         self.native_relay_ep = native_relay_ep
@@ -866,23 +927,133 @@ struct WebBridgeGateway[U: NetTransport & Deinitable](Movable):
         self.bridged_to_native = 0
         self.bridged_to_browser = 0
         self.signaling_relayed = 0
+        self.auto_register_relay = auto_register_relay
         self.seq = 0
 
-    def bind_browser_peer(mut self, ws_slot: Int, room_code_str: String, peer_id: Int) -> Bool:
+    def _alloc_room_peer_id(self, tok: UInt64) -> Int:
+        """Allocates a collision-free peer_id (1..254) for `tok` across all active bridge slots."""
+        for candidate in range(1, 255):
+            var used = False
+            for i in range(len(self.bridge_peers)):
+                if (
+                    self.bridge_peers[i].active
+                    and self.bridge_peers[i].session_token == tok
+                    and self.bridge_peers[i].peer_id == candidate
+                ):
+                    used = True
+                    break
+            if not used:
+                return candidate
+        return 1
+
+    def _send_udp_register(mut self, tok: UInt64, peer_id: Int):
+        """Registers the bridged browser peer with the native relay so return UDP traffic routes back."""
+        self.seq += 1
+        var hdr = RelayForwardHeader(
+            session_token=tok,
+            src_peer=peer_id,
+            dst_peer=0,
+            flags=RELAY_FLAG_REGISTER,
+            seq=self.seq,
+            hop_ttl=1,
+        )
+        var reg = List[UInt8](unsafe_uninit_length=RELAY_HEADER_BYTES)
+        hdr.write_into(reg)
+        _ = self.udp.send_raw(self.native_relay_ep, Int(reg.unsafe_ptr()), len(reg))
+        _ = len(reg)
+
+        # Also send ROOM_MSG_JOIN for RoomDirectoryRelay compatibility
+        var join_pkt = List[UInt8](capacity=ROOM_CTRL_HEADER_BYTES)
+        join_pkt.append(UInt8(ROOM_WIRE_MAGIC & 0xFF))
+        join_pkt.append(UInt8((ROOM_WIRE_MAGIC >> 8) & 0xFF))
+        join_pkt.append(UInt8((ROOM_WIRE_MAGIC >> 16) & 0xFF))
+        join_pkt.append(UInt8((ROOM_WIRE_MAGIC >> 24) & 0xFF))
+        for sh in range(8):
+            join_pkt.append(UInt8((tok >> UInt64(sh * 8)) & 0xFF))
+        join_pkt.append(ROOM_MSG_JOIN)
+        join_pkt.append(UInt8(peer_id & 0xFF))
+        join_pkt.append(0)
+        join_pkt.append(0)
+        join_pkt.append(0)
+        join_pkt.append(0)
+        join_pkt.append(0)
+        join_pkt.append(0)
+        _ = self.udp.send_raw(self.native_relay_ep, Int(join_pkt.unsafe_ptr()), len(join_pkt))
+        _ = len(join_pkt)
+
+    def _count_room_peers(self, tok: UInt64) -> Int:
+        var cnt = 0
+        for i in range(len(self.bridge_peers)):
+            if self.bridge_peers[i].active and self.bridge_peers[i].session_token == tok:
+                cnt += 1
+        return cnt
+
+    def _send_roster_json(mut self, slot: Int) -> Bool:
+        if slot < 0 or slot >= len(self.bridge_peers) or not self.bridge_peers[slot].active:
+            return False
+        var tok = self.bridge_peers[slot].session_token
+        var peers_cnt = self._count_room_peers(tok)
+        var pid = self.bridge_peers[slot].peer_id
+        var rc = self.bridge_peers[slot].room_code
+        var payload = (
+            '{"type":"roster","peerId":'
+            + String(pid)
+            + ',"peers":'
+            + String(peers_cnt)
+            + ',"room":"'
+            + rc
+            + '"}'
+        )
+        return self.ws.send_text(self.bridge_peers[slot].ws_endpoint, payload)
+
+    @staticmethod
+    def _is_join_text(txt: String) -> Bool:
+        return txt.find('"type":"join"') >= 0 or txt.find('"type": "join"') >= 0
+
+    @staticmethod
+    def _extract_room_from_json(txt: String) -> String:
+        var pos = txt.find('"room"')
+        if pos < 0:
+            return String()
+        var b = txt.as_bytes()
+        var n = len(b)
+        var i = pos + 6
+        while i < n and (b[i] == UInt8(ord(":")) or b[i] == UInt8(ord(" ")) or b[i] == UInt8(ord('"'))):
+            i += 1
+        var start = i
+        while (
+            i < n
+            and b[i] != UInt8(ord('"'))
+            and b[i] != UInt8(ord(","))
+            and b[i] != UInt8(ord("}"))
+            and b[i] != UInt8(ord(" "))
+        ):
+            i += 1
+        if i <= start:
+            return String()
+        var out = List[UInt8](capacity=i - start)
+        for k in range(start, i):
+            out.append(b[k])
+        return String(unsafe_from_utf8=out)
+
+    def bind_browser_peer(mut self, ws_slot: Int, room_code_str: String, peer_id: Int = -1) -> Bool:
         if ws_slot < 0 or ws_slot >= len(self.ws.conns) or not self.ws.conns[ws_slot].active:
             return False
         var parsed = RoomCode.parse(room_code_str)
         if not parsed[0]:
             return False
         var tok = parsed[1].session_token()
+        var eff_pid = peer_id if peer_id > 0 else self._alloc_room_peer_id(tok)
         self.bridge_peers[ws_slot] = _BridgePeer(
             True,
             ws_slot,
             self.ws.conns[ws_slot].endpoint,
-            peer_id,
+            eff_pid,
             tok,
             parsed[1].to_string(),
         )
+        if self.auto_register_relay:
+            self._send_udp_register(tok, eff_pid)
         return True
 
     def _find_by_ws_ep(self, ep: NetEndpoint) -> Int:
@@ -895,12 +1066,18 @@ struct WebBridgeGateway[U: NetTransport & Deinitable](Movable):
         var moved = 0
         # 1. Browser WS -> Native UDP (`RelayForwardHeader` encapsulation)
         var n_ws = self.ws.recv_batch(self.ws_views)
-        # Auto-bind upgraded clients that supplied `?room=XXX-XXX`
+
+        # Reclaim bridge_peers slots for any closed/dropped WebSocket connections
+        for slot in range(len(self.bridge_peers)):
+            if self.bridge_peers[slot].active and not self.ws.conns[slot].active:
+                self.bridge_peers[slot] = _BridgePeer()
+
+        # Auto-bind upgraded clients that supplied `?room=XXX-XXX` with collision-free peer_id
         for slot in range(len(self.ws.conns)):
             if self.ws.conns[slot].active and self.ws.conns[slot].upgraded and not self.bridge_peers[slot].active:
                 if self.ws.conns[slot].room_code.byte_length() >= 6:
                     var rc_str = self.ws.conns[slot].room_code.copy()
-                    _ = self.bind_browser_peer(slot, rc_str, (slot % 7) + 1)
+                    _ = self.bind_browser_peer(slot, rc_str, -1)
 
         for i in range(n_ws):
             var v = self.ws_views[i]
@@ -929,14 +1106,31 @@ struct WebBridgeGateway[U: NetTransport & Deinitable](Movable):
                 moved += 1
             _ = len(out)
 
-        # 2. Browser WS_OP_TEXT -> RTCDataChannel JSON signaling fan-out within the same room
+        # 2. Browser WS_OP_TEXT -> handle `{type:'join'}` -> `{type:'roster'}` + RTCDataChannel SDP/ICE fan-out
         for slot in range(len(self.ws.conns)):
-            if not self.ws.conns[slot].active or not self.bridge_peers[slot].active:
+            if not self.ws.conns[slot].active or not self.ws.conns[slot].upgraded:
                 continue
             var msgs = self.ws.drain_text_messages(slot)
-            var tok = self.bridge_peers[slot].session_token
             for m in range(len(msgs)):
                 var txt = msgs[m]
+                if Self._is_join_text(txt):
+                    if not self.bridge_peers[slot].active:
+                        var jroom = Self._extract_room_from_json(txt)
+                        if jroom.byte_length() >= 6:
+                            _ = self.bind_browser_peer(slot, jroom, -1)
+                    if self.bridge_peers[slot].active:
+                        var tok = self.bridge_peers[slot].session_token
+                        # Always register joining browser peer with native UDP relay on `{type:'join'}`
+                        self._send_udp_register(tok, self.bridge_peers[slot].peer_id)
+                        # Reply `{type:'roster', peerId, peers, room}` to joining peer & update room peers
+                        for other in range(len(self.bridge_peers)):
+                            if self.bridge_peers[other].active and self.bridge_peers[other].session_token == tok:
+                                if self._send_roster_json(other):
+                                    moved += 1
+                    continue
+                if not self.bridge_peers[slot].active:
+                    continue
+                var tok = self.bridge_peers[slot].session_token
                 # Relay SDP offer / answer / ICE candidate JSON to other browser peers in the same room
                 for other in range(len(self.bridge_peers)):
                     if other != slot and self.bridge_peers[other].active and self.bridge_peers[other].session_token == tok:

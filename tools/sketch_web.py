@@ -54,6 +54,7 @@ PUBLIC_RUNTIME_SYMBOLS = (
     "flintAudioCamera",
     "createFlintLights",
     "loadFlintRuntime",
+    "loadFlintWorldRuntime",
     "createFlintClips",
     "FlintSceneEdits",
 )
@@ -66,6 +67,7 @@ COMPAT_WINDOW_SYMBOLS = (
     "buildWebGPUSurfaceModule",
     "parseCubeLut3D",
     "createFlintWalkControls",
+    "loadFlintWorldRuntime",
     "flintAudioCamera",
     "FlintSceneEdits",
 )
@@ -356,20 +358,30 @@ def main(argv=None):
             f'<script id="flint-clips" type="application/octet-stream">{encoded}</script>\n'
             f"<script>{player}</script>\n<!-- FLINT_WASM_RUNTIME -->",
         )
-    if args.audio_wasm and args.audio_wasm.is_file():
-        audio_b64 = base64.b64encode(args.audio_wasm.read_bytes()).decode("ascii")
+    audio_wasm_path = args.audio_wasm
+    if audio_wasm_path is None:
+        env_audio = os.environ.get("FLINT_AUDIO_WASM", "").strip()
+        if env_audio:
+            audio_wasm_path = Path(env_audio)
+    if audio_wasm_path and audio_wasm_path.is_file():
+        audio_b64 = base64.b64encode(audio_wasm_path.read_bytes()).decode("ascii")
         page = page.replace(
             "<!-- FLINT_WASM_RUNTIME -->",
             f'<script id="flint-audio-wasm" type="application/octet-stream">{audio_b64}</script>\n<!-- FLINT_WASM_RUNTIME -->',
         )
-    if args.world_wasm and args.world_wasm.is_file():
-        world_b64 = base64.b64encode(args.world_wasm.read_bytes()).decode("ascii")
+    world_wasm_path = args.world_wasm
+    if world_wasm_path is None:
+        env_world = os.environ.get("FLINT_WORLD_WASM", "").strip()
+        if env_world:
+            world_wasm_path = Path(env_world)
+    has_world_wasm = bool(world_wasm_path and world_wasm_path.is_file())
+    if has_world_wasm:
+        world_b64 = base64.b64encode(world_wasm_path.read_bytes()).decode("ascii")
         page = page.replace(
             "<!-- FLINT_WASM_RUNTIME -->",
             f'<script id="flint-world-wasm" type="application/octet-stream">{world_b64}</script>\n<!-- FLINT_WASM_RUNTIME -->',
         )
-    if args.runtime:
-        module = base64.b64encode(wasm).decode("ascii")
+    if args.runtime or has_world_wasm:
         adapter = wrap_scoped_runtime(
             "\n".join(
                 Path(__file__).with_name(script_name).read_text()
@@ -377,11 +389,18 @@ def main(argv=None):
             ),
             include_compat=False,
         )
-        page = page.replace(
-            "<!-- FLINT_WASM_RUNTIME -->",
-            f'<script id="flint-wasm" type="application/octet-stream">{module}</script>\n'
-            f"<script>{adapter}</script>",
-        )
+        if args.runtime:
+            module = base64.b64encode(wasm).decode("ascii")
+            page = page.replace(
+                "<!-- FLINT_WASM_RUNTIME -->",
+                f'<script id="flint-wasm" type="application/octet-stream">{module}</script>\n'
+                f"<script>{adapter}</script>",
+            )
+        else:
+            page = page.replace(
+                "<!-- FLINT_WASM_RUNTIME -->",
+                f"<script>{adapter}</script>",
+            )
     ui = args.ui or entry.with_suffix(".web.html")
     fragment = ui.read_text() if args.ui or ui.is_file() else ""
     ui_root = ui.parent.resolve()

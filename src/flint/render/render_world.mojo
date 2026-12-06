@@ -1096,6 +1096,8 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
     var cpu_surface_shaders: List[Tuple[String, Int]]
     var cpu_surface_shader_spv: List[List[UInt32]]
     var cpu_surface_shader_params: List[ShaderParamBlock]
+    var cpu_surface_shader_glsl: List[String]
+    var cpu_surface_shader_wgsl: List[String]
     var xpbd_cloth_mesh_ids: Dict[UInt64, Int]
     var xpbd_rope_mesh_ids: Dict[UInt64, Int]
     var texture_bake: TextureBake
@@ -1151,6 +1153,8 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
         self.cpu_surface_shaders = List[Tuple[String, Int]]()
         self.cpu_surface_shader_spv = List[List[UInt32]]()
         self.cpu_surface_shader_params = List[ShaderParamBlock]()
+        self.cpu_surface_shader_glsl = List[String]()
+        self.cpu_surface_shader_wgsl = List[String]()
         self.xpbd_cloth_mesh_ids = Dict[UInt64, Int]()
         self.xpbd_rope_mesh_ids = Dict[UInt64, Int]()
         self.texture_bake = TextureBake()
@@ -1480,6 +1484,8 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
         spv_rt: List[UInt32] = List[UInt32](),
         asset: MaterialAsset = MaterialAsset(),
         params: ShaderParamBlock = ShaderParamBlock(),
+        glsl_es300: String = String(),
+        wgsl: String = String(),
     ) -> Tuple[Int, Int]:
         """Registers a custom `SurfaceShader` SPIR-V pipeline and creates a material bound to it.
         Returns `(mat_id, shader_id)` on both Vulkan and Tier-0 SIMD fallback."""
@@ -1491,6 +1497,8 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
                 next_mat.custom_shader_id = i
                 if params.used_floats > 0:
                     _ = self.set_surface_shader_params(i, params)
+                if glsl_es300.byte_length() > 0 or wgsl.byte_length() > 0:
+                    _ = self.set_surface_shader_web_sources(i, glsl_es300, wgsl)
                 return (self.register_material(next_mat), i)
         if self.uses_vulkan():
             if not validate_spirv_module(eff_spv).valid:
@@ -1511,9 +1519,15 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
                 self.cpu_surface_shader_spv.append(List[UInt32]())
             while len(self.cpu_surface_shader_params) <= sh_id:
                 self.cpu_surface_shader_params.append(ShaderParamBlock())
+            while len(self.cpu_surface_shader_glsl) <= sh_id:
+                self.cpu_surface_shader_glsl.append(String())
+            while len(self.cpu_surface_shader_wgsl) <= sh_id:
+                self.cpu_surface_shader_wgsl.append(String())
             self.cpu_surface_shaders[sh_id] = (name, mat_id)
             self.cpu_surface_shader_spv[sh_id] = eff_spv.copy()
             self.cpu_surface_shader_params[sh_id] = params.copy()
+            self.cpu_surface_shader_glsl[sh_id] = glsl_es300
+            self.cpu_surface_shader_wgsl[sh_id] = wgsl
             return (mat_id, sh_id)
 
         if not validate_spirv_module(spv).valid:
@@ -1526,14 +1540,54 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
         self.cpu_surface_shaders.append((name, mat_id))
         self.cpu_surface_shader_spv.append(spv.copy())
         self.cpu_surface_shader_params.append(params.copy())
+        self.cpu_surface_shader_glsl.append(glsl_es300)
+        self.cpu_surface_shader_wgsl.append(wgsl)
         return (mat_id, sh_id)
 
     def register_surface_shader(mut self, shader: SurfaceShader) -> Int:
         var spv = shader.compile_spirv(enable_ray_query=False, use_tile_list=True)
         var spv_rt = shader.compile_spirv(enable_ray_query=True, use_tile_list=True)
+        var glsl = shader.compile_glsl_es300(include_version_header=False)
+        var wgsl = shader.compile_wgsl()
         return self.register_surface_shader_material_spirv(
-            shader.name, spv, spv_rt, MaterialAsset(), shader.extract_params()
+            shader.name, spv, spv_rt, MaterialAsset(), shader.extract_params(), glsl, wgsl
         )[1]
+
+    def register_surface_shader_material(
+        mut self, shader: SurfaceShader, asset: MaterialAsset = MaterialAsset()
+    ) -> Tuple[Int, Int]:
+        """Compiles `shader` to SPIR-V, GLSL ES 3.00, and WGSL (`emit_wgsl()`), caching web sources alongside Vulkan."""
+        var spv = shader.compile_spirv(enable_ray_query=False, use_tile_list=True)
+        var spv_rt = shader.compile_spirv(enable_ray_query=True, use_tile_list=True)
+        var glsl = shader.compile_glsl_es300(include_version_header=False)
+        var wgsl = shader.compile_wgsl()
+        return self.register_surface_shader_material_spirv(
+            shader.name, spv, spv_rt, asset, shader.extract_params(), glsl, wgsl
+        )
+
+    def set_surface_shader_web_sources(
+        mut self, shader_id: Int, glsl_es300: String, wgsl: String
+    ) -> Bool:
+        """Caches authentic transpiled GLSL ES 3.00 and WGSL sources for `shader_id`."""
+        if shader_id < 0:
+            return False
+        while len(self.cpu_surface_shader_glsl) <= shader_id:
+            self.cpu_surface_shader_glsl.append(String())
+        while len(self.cpu_surface_shader_wgsl) <= shader_id:
+            self.cpu_surface_shader_wgsl.append(String())
+        if glsl_es300.byte_length() > 0:
+            self.cpu_surface_shader_glsl[shader_id] = glsl_es300
+        if wgsl.byte_length() > 0:
+            self.cpu_surface_shader_wgsl[shader_id] = wgsl
+        return shader_id < len(self.cpu_surface_shaders)
+
+    def get_surface_shader_web_sources(self, shader_id: Int) -> Tuple[String, String]:
+        """Returns cached `(glsl_es300, wgsl)` web shader sources for `shader_id`."""
+        if shader_id < 0:
+            return (String(), String())
+        var glsl = self.cpu_surface_shader_glsl[shader_id] if shader_id < len(self.cpu_surface_shader_glsl) else String()
+        var wgsl = self.cpu_surface_shader_wgsl[shader_id] if shader_id < len(self.cpu_surface_shader_wgsl) else String()
+        return (glsl^, wgsl^)
 
     def set_surface_shader_params(mut self, shader_id: Int, params: ShaderParamBlock) -> Bool:
         """Streams updated typed 16-float `ShaderParamBlock` UBO values into `ring_globals[3839..4095]`."""
@@ -1878,6 +1932,8 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
             self.cpu_surface_shaders.clear()
             self.cpu_surface_shader_spv.clear()
             self.cpu_surface_shader_params.clear()
+            self.cpu_surface_shader_glsl.clear()
+            self.cpu_surface_shader_wgsl.clear()
         else:
             var drop_g = List[Int]()
             for g_it in self.cpu_material_glass.items():
@@ -1899,6 +1955,10 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
                         _ = self.cpu_surface_shader_spv.pop()
                     if last_idx < len(self.cpu_surface_shader_params):
                         _ = self.cpu_surface_shader_params.pop()
+                    if last_idx < len(self.cpu_surface_shader_glsl):
+                        _ = self.cpu_surface_shader_glsl.pop()
+                    if last_idx < len(self.cpu_surface_shader_wgsl):
+                        _ = self.cpu_surface_shader_wgsl.pop()
                 else:
                     break
         self.xpbd_cloth_mesh_ids.clear()

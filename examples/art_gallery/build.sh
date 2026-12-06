@@ -1,13 +1,34 @@
 #!/usr/bin/env bash
-# Rebuild the offline pages served by the gallery.
+# Rebuild the WebGPU Tier-1 + Scene v7 + WASM AudioWorklet gallery pages.
 set -euo pipefail
 gallery="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 cd "$gallery/../.."
 out="$PWD/build/art-gallery"
-web=--web
-if [[ "${1:-}" == "--hosted" ]]; then web=--web-hosted; shift; fi
-if (( $# )); then echo "Usage: bash examples/art_gallery/build.sh [--hosted]" >&2; exit 2; fi
-mkdir -p "$out/remix"
+web=--web-hosted
+while (( $# )); do
+    case "${1:-}" in
+        --hosted) web=--web-hosted; shift ;;
+        --single-file) web=--web; shift ;;
+        *) echo "Usage: bash examples/art_gallery/build.sh [--hosted|--single-file]" >&2; exit 2 ;;
+    esac
+done
+mkdir -p "$out/remix" "$PWD/build/wasm"
+
+# Auto-build freestanding wasm32 AudioWorklet so every gallery page ships live procedural audio + u_audio[4]
+audio_wasm="$PWD/build/wasm/audio_worklet.wasm"
+if [[ ! -f "$audio_wasm" || "src/flint/audio/wasm_worklet.mojo" -nt "$audio_wasm" ]]; then
+    mojo_bin="$(command -v mojo || true)"
+    if [[ -z "$mojo_bin" && -x "$PWD/.pixi/envs/default/bin/mojo" ]]; then
+        mojo_bin="$PWD/.pixi/envs/default/bin/mojo"
+    fi
+    if [[ -n "$mojo_bin" ]]; then
+        python3 tools/sketch_wasm.py --mode audio-worklet "$mojo_bin" src/flint/audio/wasm_worklet.mojo "$audio_wasm"
+    fi
+fi
+if [[ -f "$audio_wasm" ]]; then
+    export FLINT_AUDIO_WASM="$audio_wasm"
+fi
+
 cp tools/flint-viewer.mjs "$gallery/embed.html" "$out/"
 cp "$gallery/index.html" "$gallery/phone-test.html" "$gallery/phone-test.mjs" "$out/"
 cp -R "$gallery/thumbs" "$out/"
@@ -24,6 +45,7 @@ bake() {
     python3 "$gallery/remix.py" "$out/remix/$page.zip" "examples/sketches/$source" "$@"
 }
 bash examples/sketches/biomes/build.sh "$out" "$web"
+bake living-worlds 09_living_worlds.mojo
 bake last-negative last_negative/main.mojo
 bake pocket-post pocket_post/main.mojo
 bake versewood versewood/main.mojo

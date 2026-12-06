@@ -31,6 +31,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zipfile
 import zlib
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -1019,7 +1020,7 @@ PROJECT_TEMPLATES = (
     "plugin-kit",
 )
 PUBLISH_TARGETS = ("web", "steamdeck", "appimage", "flatpak", "itch")
-CLI_SUBCOMMANDS = ("new", "publish", "doctor", "version")
+CLI_SUBCOMMANDS = ("new", "publish", "relay", "doctor", "version")
 DELEGATED_FLINT_SH_COMMANDS = (
     "sketch",
     "studio",
@@ -1750,6 +1751,10 @@ def publish_project(
     og_url: str = "",
     ghost: str = "",
     audio_wasm: Optional[Path] = None,
+    world_wasm: Optional[Path] = None,
+    custom_wgsl: Optional[Path] = None,
+    room: str = "",
+    relay: str = "",
     deploy: str = "none",
     ssh_target: str = "",
     remote_dir: str = "",
@@ -1860,16 +1865,16 @@ def publish_project(
                     if res.returncode == 0 and entry_html.is_file():
                         artifacts.append(str(entry_html))
             if not entry_html.is_file() and not dry_run:
-                # Guarantee a real, playable WebGL2 HTML bundle via sketch_web.py even without a prebaked scene.bin.
-                minimal_v6 = bytearray()
-                minimal_v6.extend(struct.pack("<III", 6, 24, 1))
-                minimal_v6.extend(struct.pack("<8f", 0.0, 2.0, 5.0, 0.0, 0.0, 0.0, 55.0, 0.0))
-                minimal_v6.extend(struct.pack("<III", 0, 0, 0))
-                minimal_v6.extend(struct.pack("<8f4I", -0.5, 0.9, 0.7, 3.0, 3.0, 3.0, 1.0, 1.0, 0x102030, 0x081018, 0, 0))
-                minimal_v6.extend(struct.pack("<I", 0))
-                minimal_v6.extend(struct.pack("<II", 0, 0))
+                # Guarantee a real, playable WebGPU/WebGL2 Scene v7 HTML bundle via sketch_web.py.
+                minimal_v7 = bytearray()
+                minimal_v7.extend(struct.pack("<III", 7, 24, 1))
+                minimal_v7.extend(struct.pack("<8f", 0.0, 2.0, 5.0, 0.0, 0.0, 0.0, 55.0, 0.0))
+                minimal_v7.extend(struct.pack("<III", 0, 0, 0))
+                minimal_v7.extend(struct.pack("<8f4I", -0.5, 0.9, 0.7, 3.0, 3.0, 3.0, 1.0, 1.0, 0x102030, 0x081018, 0, 0))
+                minimal_v7.extend(struct.pack("<I", 0))
+                minimal_v7.extend(struct.pack("<II", 0, 0))
                 temp_scene_path = dest / ".flint-preview-scene.bin"
-                temp_scene_path.write_bytes(bytes(minimal_v6))
+                temp_scene_path.write_bytes(bytes(minimal_v7))
                 effective_scene = temp_scene_path
 
         try:
@@ -1890,6 +1895,14 @@ def publish_project(
                     web_cmd.extend(["--og-url", og_url])
                 if audio_wasm is not None and audio_wasm.is_file():
                     web_cmd.extend(["--audio-wasm", str(audio_wasm)])
+                if world_wasm is not None and world_wasm.is_file():
+                    web_cmd.extend(["--world-wasm", str(world_wasm)])
+                if custom_wgsl is not None and custom_wgsl.is_file():
+                    web_cmd.extend(["--custom-wgsl", str(custom_wgsl)])
+                if room.strip():
+                    web_cmd.extend(["--room", room.strip()])
+                if relay.strip():
+                    web_cmd.extend(["--relay", relay.strip()])
                 if hosted:
                     web_cmd.append("--hosted")
                 commands.append(web_cmd)
@@ -2129,7 +2142,7 @@ def publish_project(
         artifacts.append(str(mpath))
         return {"ok": True, "target": target, "out_dir": str(dest), "artifacts": artifacts, "commands": commands, "executed": executed, "manifest": manifest}
 
-    # itch
+    # itch — builds a real HTML5 WebGPU+WASM bundle & zips it for itch.io / butler
     itch_toml = (
         "[[actions]]\n"
         f'name = "play"\n'
@@ -2146,11 +2159,53 @@ def publish_project(
 
     butler_target = f"{itch_user}/{itch_game}" if (itch_user and itch_game) else f"<user>/{kebab}"
     channels = ["html5", "linux"] if itch_channel == "both" else [itch_channel]
+
+    html5_dir = dest / "web"
+    html5_zip = dest / f"{kebab}-{app_ver}-html5.zip"
+    html5_zip_built = False
+    if "html5" in channels:
+        web_rep = publish_project(
+            "web",
+            project_dir=proj,
+            out_dir=html5_dir,
+            name=raw_name,
+            app_id=resolved_app_id,
+            version=app_ver,
+            dry_run=dry_run,
+            hosted=hosted,
+            scene_bin=scene_bin,
+            entry_file=entry_file,
+            og_image=og_image,
+            og_description=og_description,
+            og_url=og_url,
+            ghost=ghost,
+            audio_wasm=audio_wasm,
+            world_wasm=world_wasm,
+            custom_wgsl=custom_wgsl,
+            room=room,
+            relay=relay,
+            root=root,
+        )
+        commands.extend(web_rep.get("commands", []))
+        executed.extend(web_rep.get("executed", []))
+        if not dry_run and (html5_dir / "index.html").is_file():
+            with zipfile.ZipFile(html5_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for file_path in sorted(html5_dir.rglob("*")):
+                    if file_path.is_file():
+                        zf.write(file_path, arcname=file_path.relative_to(html5_dir).as_posix())
+            html5_zip_built = True
+            artifacts.append(str(html5_zip))
+        artifacts.append(str(html5_dir / "index.html"))
+
+    butler_cmds: List[List[str]] = []
     for ch in channels:
-        commands.append(["butler", "push", str(dest), f"{butler_target}:{ch}", "--userversion", app_ver])
+        push_src = str(html5_zip if (ch == "html5" and html5_zip_built) else (html5_dir if ch == "html5" else dest))
+        cmd = ["butler", "push", push_src, f"{butler_target}:{ch}", "--userversion", app_ver]
+        butler_cmds.append(cmd)
+        commands.append(cmd)
 
     if not dry_run and itch_user and itch_game and shutil.which("butler"):
-        for c in commands:
+        for c in butler_cmds:
             res = subprocess.run(c, capture_output=True, text=True, check=False)
             executed.append({"cmd": c, "returncode": res.returncode})
 
@@ -2162,6 +2217,8 @@ def publish_project(
         "itch_toml": itch_path.name,
         "channels": channels,
         "butler_target": butler_target,
+        "html5_dir": "web" if "html5" in channels else "",
+        "html5_zip": html5_zip.name if html5_zip_built else "",
         "dry_run": dry_run,
         "commands": commands,
     }
@@ -2191,6 +2248,10 @@ def _cmd_publish(argv: Sequence[str]) -> int:
     p.add_argument("--og-url", default="", help="For web: canonical OpenGraph URL.")
     p.add_argument("--ghost", default="", help="For web: optional .flrp file or #ghost= token for embed snippet.")
     p.add_argument("--audio-wasm", type=Path, default=None, help="For web: optional compiled wasm32 AudioWorklet .wasm module.")
+    p.add_argument("--world-wasm", type=Path, default=None, help="For web: optional compiled wasm32 6-DOF WorldRuntime .wasm module.")
+    p.add_argument("--custom-wgsl", type=Path, default=None, help="For web: optional WGSL custom surface shader snippet.")
+    p.add_argument("--room", default="", help="For web: optional 6-char crossplay room code.")
+    p.add_argument("--relay", default="", help="For web: optional WebSocket relay URL.")
     p.add_argument("--deploy", default="none", choices=("none", "gh-pages", "cloudflare"), help="Optional web deploy target.")
     p.add_argument("--ssh", default="", help="For steamdeck: SSH destination (e.g. deck@steamdeck).")
     p.add_argument("--remote-dir", default="", help="For steamdeck: remote deployment directory.")
@@ -2217,6 +2278,10 @@ def _cmd_publish(argv: Sequence[str]) -> int:
             og_url=args.og_url,
             ghost=args.ghost,
             audio_wasm=args.audio_wasm,
+            world_wasm=args.world_wasm,
+            custom_wgsl=args.custom_wgsl,
+            room=args.room,
+            relay=args.relay,
             deploy=args.deploy,
             ssh_target=args.ssh,
             remote_dir=args.remote_dir,
@@ -2365,6 +2430,65 @@ def run_doctor(root: Path = ROOT, include_fixes: bool = False) -> Dict[str, Any]
     }
 
 
+def _cmd_relay(argv: Sequence[str]) -> int:
+    """Builds and runs Flint's pure-Mojo UDP RoomDirectoryRelay + optional RFC 6455 WebBridgeGateway."""
+    p = argparse.ArgumentParser(
+        prog="flint relay",
+        description="Run Flint's pure-Mojo multiplayer room relay & browser WebSocket crossplay bridge.",
+    )
+    p.add_argument("--udp-port", type=int, default=7777, help="UDP port for RoomDirectoryRelay (default: 7777).")
+    p.add_argument("--ws-port", type=int, default=7778, help="TCP/WS port for WebBridgeGateway (default: 7778).")
+    p.add_argument("--ws-bridge", action="store_true", help="Enable RFC 6455 WebSocket <-> UDP crossplay bridge.")
+    p.add_argument("--max-ticks", type=int, default=0, help="Stop after N poll ticks (0 = run forever).")
+    p.add_argument("--dry-run", action="store_true", help="Print build/run commands without launching.")
+    p.add_argument("--json", action="store_true", help="Emit JSON output (for --dry-run).")
+    args = p.parse_args(argv)
+
+    relay_src = ROOT / "examples" / "relay" / "main.mojo"
+    relay_bin = ROOT / "build" / "flint-relay"
+    if not relay_src.is_file():
+        sys.stderr.write(f"[flint relay] ERROR: Missing {relay_src}\n")
+        return 1
+
+    mojo_bin, mojo_env = _resolve_mojo_env(ROOT)
+    build_cmd = [
+        mojo_bin,
+        "build",
+        str(relay_src),
+        "-o",
+        str(relay_bin),
+        "-I",
+        str(ROOT / "src"),
+        "-I",
+        str(ROOT / "tests"),
+        "-O3",
+        "--fp-mode",
+        "contract=off",
+        "--Werror",
+    ]
+    run_cmd = [str(relay_bin), "--udp-port", str(args.udp_port), "--ws-port", str(args.ws_port)]
+    if args.ws_bridge:
+        run_cmd.append("--ws-bridge")
+    if args.max_ticks > 0:
+        run_cmd.extend(["--max-ticks", str(args.max_ticks)])
+
+    if args.dry_run:
+        payload = {"ok": True, "build_cmd": build_cmd, "run_cmd": run_cmd, "ws_bridge": args.ws_bridge}
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print("Build:", " ".join(build_cmd))
+            print("Run:  ", " ".join(run_cmd))
+        return 0
+
+    relay_bin.parent.mkdir(parents=True, exist_ok=True)
+    res = subprocess.run(build_cmd, env=mojo_env, check=False)
+    if res.returncode != 0:
+        return int(res.returncode)
+    run_res = subprocess.run(run_cmd, env=mojo_env, check=False)
+    return int(run_res.returncode)
+
+
 def _cmd_doctor(argv: Sequence[str]) -> int:
     p = argparse.ArgumentParser(
         prog="flint doctor",
@@ -2411,6 +2535,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _cmd_new(rest)
         if sub == "publish":
             return _cmd_publish(rest)
+        if sub == "relay":
+            return _cmd_relay(rest)
         if sub == "doctor":
             return _cmd_doctor(rest)
         if sub == "version":

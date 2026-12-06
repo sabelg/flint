@@ -144,13 +144,18 @@ class TestBetGWebGPUAndSceneV7(unittest.TestCase):
         node = shutil.which("node")
         if not node:
             self.skipTest("node not installed")
-        for js_name in ("sketch_webgpu.js", "sketch_runtime.js", "flint-viewer.mjs"):
+        for js_name in ("sketch_webgpu.js", "sketch_runtime.js", "sketch_embed_bridge.js", "sketch_audio_worklet.js", "flint-viewer.mjs"):
             js_path = TOOLS / js_name
             proc = subprocess.run([node, "--check", str(js_path)], capture_output=True, text=True, check=False)
             self.assertEqual(proc.returncode, 0, f"node --check failed for {js_name}:\n{proc.stderr}")
 
-        # Verify inline JS inside tools/sketch_web.html parses cleanly
+        # Verify inline JS inside tools/sketch_web.html parses cleanly and contains NO dummy probeCanvas lie
         html_text = (TOOLS / "sketch_web.html").read_text(encoding="utf-8")
+        self.assertNotIn("probeCanvas", html_text, "Detached probeCanvas lie must be removed!")
+        self.assertIn("webgpuRenderer.renderFrame(", html_text)
+        self.assertIn("u_audio[0]", html_text)
+        self.assertIn("loadFlintWorldRuntime", html_text)
+        self.assertIn("new RTCPeerConnection", html_text)
         scripts = re.findall(r"<script(?:\s[^>]*)?>(.*?)</script>", html_text, re.S)
         main_js = scripts[-1].replace("@FLINT_STREAMED_ASSETS@", "[]")
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as tmpf:
@@ -216,16 +221,43 @@ if (Math.abs(unpacked.matrices[0] - 2) > 1e-5 || Math.abs(unpacked.matrices[12] 
   let lostResolver;
   let wroteTransforms = 0;
   let createdPipelines = 0;
+  let submittedCmds = 0;
+  let renderedDraws = 0;
+  let computeDispatches = 0;
   const fakeDevice = {{
     lost: new Promise((r) => {{ lostResolver = r; }}),
+    limits: {{ minUniformBufferOffsetAlignment: 256 }},
     createBuffer: (desc) => ({{ ...desc, destroy() {{}} }}),
-    createTexture: (desc) => ({{ ...desc, destroy() {{}} }}),
+    createTexture: (desc) => ({{ ...desc, createView: () => ({{ tex: desc }}), destroy() {{}} }}),
+    createSampler: (desc) => ({{ ...desc }}),
+    createBindGroupLayout: (desc) => ({{ ...desc }}),
+    createPipelineLayout: (desc) => ({{ ...desc }}),
+    createBindGroup: (desc) => ({{ ...desc }}),
     createShaderModule: (desc) => ({{ code: desc.code }}),
-    createRenderPipelineAsync: async (desc) => {{ createdPipelines++; return {{ desc }}; }},
-    createComputePipelineAsync: async (desc) => {{ createdPipelines++; return {{ desc }}; }},
+    createRenderPipelineAsync: async (desc) => {{ createdPipelines++; return {{ desc, getBindGroupLayout: () => ({{}}) }}; }},
+    createComputePipelineAsync: async (desc) => {{ createdPipelines++; return {{ desc, getBindGroupLayout: () => ({{}}) }}; }},
+    createCommandEncoder: () => ({{
+      beginComputePass: () => ({{
+        setPipeline() {{}},
+        setBindGroup() {{}},
+        dispatchWorkgroups() {{ computeDispatches++; }},
+        end() {{}},
+      }}),
+      beginRenderPass: () => ({{
+        setPipeline() {{}},
+        setBindGroup() {{}},
+        setVertexBuffer() {{}},
+        setIndexBuffer() {{}},
+        draw() {{ renderedDraws++; }},
+        drawIndexed() {{ renderedDraws++; }},
+        end() {{}},
+      }}),
+      finish: () => ({{ cmd: true }}),
+    }}),
     queue: {{
       writeBuffer: () => {{ wroteTransforms++; }},
       writeTexture: () => {{}},
+      submit: (list) => {{ submittedCmds += list.length; }},
     }},
     destroy() {{}},
   }};
@@ -240,7 +272,10 @@ if (Math.abs(unpacked.matrices[0] - 2) > 1e-5 || Math.abs(unpacked.matrices[12] 
   }};
   const fakeCanvas = {{
     width: 800, height: 600,
-    getContext: (kind) => (kind === "webgpu" ? {{ configure() {{}} }} : null),
+    getContext: (kind) => (kind === "webgpu" ? {{
+      configure() {{}},
+      getCurrentTexture: () => ({{ createView: () => ({{ swap: true }}) }}),
+    }} : null),
   }};
   let lostNotified = false;
   const renderer = await sandbox.createFlintWebGPURenderer(fakeCanvas, {{
@@ -252,7 +287,33 @@ if (Math.abs(unpacked.matrices[0] - 2) > 1e-5 || Math.abs(unpacked.matrices[12] 
     throw Error("Missing Tier-1 capabilities");
   }}
   renderer.setLut3D(cubeText);
-  renderer.setStylizedPost({{ exposure: 1.2, bloomStrength: 0.35, inkStrength: 0.4, kuwaharaStrength: 0.25 }});
+  renderer.setStylizedPost({{ exposure: 1.2, bloomStrength: 0.35, inkStrength: 0.4, kuwaharaStrength: 0.25, hatchStrength: 0.3 }});
+  renderer.setAudioTelemetry(new Float32Array(16).fill(0.5));
+  renderer.setCustomShaderParams(new Float32Array(16).fill(1.0));
+  // Upload a real mesh and execute a full real WebGPU Tier-1 renderFrame() pass!
+  const mesh0 = {{
+    indices: 3, vertices: 3,
+    source: {{
+      positions: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]),
+      normals: new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]),
+      uvs: new Float32Array([0, 0, 1, 0, 0, 1]),
+      colors: null,
+      indices: new Uint32Array([0, 1, 2]),
+    }},
+  }};
+  renderer.uploadMesh(0, mesh0);
+  const frameRes = renderer.renderFrame({{
+    width: 800, height: 600,
+    viewProj: new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]),
+    eye: [0, 2, 5],
+    time: 1.25,
+    frame: {{ sun: [0, 1, 0], sunlight: [3, 3, 3], environment: [1, 1], sky: [0x102030, 0x081018], lights: new Float32Array(16).fill(1) }},
+    draws: [{{ id: 0, customShaderId: 0, matrix: new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]), color: [1,1,1], emission: [0,0,0], surface: [0.3,0.8,1,0], uvScale: [1,1], coat: [0,0.1], maps: [0,0,0,0] }}],
+    geometry: [mesh0],
+  }});
+  if (!frameRes || frameRes.drawCalls !== 1 || frameRes.triangles !== 1 || submittedCmds < 1 || renderedDraws < 2 || computeDispatches < 6) {{
+    throw Error("WebGPU renderFrame did not execute real draw + bloom + cluster + post passes: " + JSON.stringify({{ frameRes, submittedCmds, renderedDraws, computeDispatches }}));
+  }}
   // Feed a fake WASM memory slab
   const mem = new WebAssembly.Memory({{ initial: 1 }});
   new Float32Array(mem.buffer, 1024, 12).set(slab);
@@ -445,6 +506,176 @@ Promise.all([runOnce(), runOnce()]).then(([h1, h2]) => {{
                 proc = subprocess.run([node, "-e", node_probe], capture_output=True, text=True, check=False)
                 self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
                 self.assertIn("WASM_WORLD_NODE_OK", proc.stdout)
+
+    def test_scene_v7_odd_triangle_alignment_and_js_readmesh(self):
+        """Verifies odd-triangle Scene v7 meshes are 4-byte padded and never throw Float32Array RangeError in JS."""
+        # Mesh 0: 1 triangle (3 uint16 indices -> odd!) + UV1
+        pos1 = struct.pack("<9f", 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+        nrm1 = struct.pack("<9f", 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0)
+        uv1 = struct.pack("<6f", 0.0, 0.0, 1.0, 0.0, 0.0, 1.0)
+        col1 = bytes([255, 255, 255, 255] * 3)
+        idx1 = struct.pack("<3I", 0, 1, 2)
+        m1 = sketch_hosted.pack_scene_v7_mesh(pos1, nrm1, uv1, col1, idx1, uv1, quantize=True)
+        self.assertEqual(len(m1) % 4, 0, "Odd-triangle Scene v7 mesh must be 4-byte aligned")
+
+        # Mesh 1: 3 triangles (9 uint16 indices -> odd!) right after Mesh 0
+        pos2 = struct.pack("<15f", 0,0,0, 1,0,0, 1,1,0, 0,1,0, 0.5,0.5,1)
+        nrm2 = struct.pack("<15f", *[0,0,1]*5)
+        uv2 = struct.pack("<10f", *[0.5,0.5]*5)
+        col2 = bytes([200, 150, 100, 255] * 5)
+        idx2 = struct.pack("<9I", 0,1,2, 0,2,3, 0,1,4)
+        m2 = sketch_hosted.pack_scene_v7_mesh(pos2, nrm2, uv2, col2, idx2, b"", quantize=True)
+        self.assertEqual(len(m2) % 4, 0)
+
+        combined = m1 + m2
+        d1, off1 = sketch_hosted.unpack_scene_v7_mesh(combined, 0)
+        self.assertEqual(off1, len(m1))
+        self.assertEqual(len(d1["indices"]), 12)
+        d2, off2 = sketch_hosted.unpack_scene_v7_mesh(combined, off1)
+        self.assertEqual(off2, len(combined))
+        self.assertEqual(len(d2["indices"]), 36)
+
+        # Verify split_assets parses odd-triangle Scene v7 scenes cleanly
+        with tempfile.TemporaryDirectory(prefix="flint-v7-odd-") as tmp:
+            scene = bytearray()
+            scene.extend(struct.pack("<III", 7, 60, 1))
+            scene.extend(struct.pack("<8f", 0, 2, 5, 0, 0, 0, 55, 0))
+            scene.extend(struct.pack("<I", 2))
+            scene.extend(combined)
+            scene.extend(struct.pack("<II", 0, 0))  # 0 textures, 0 probes
+            scene.extend(struct.pack("<8f4I", -0.5, 0.9, 0.7, 3, 3, 3, 1, 1, 0x102030, 0x081018, 0, 0))
+            scene.extend(struct.pack("<III", 0, 0, 0))  # 0 draws, 0 names, 0 nodes
+            split_bytes, assets = sketch_hosted.split_assets(bytes(scene), Path(tmp) / "out.html", True)
+            self.assertGreater(len(split_bytes), 44)
+            self.assertEqual(assets, [])
+
+        # Execute the REAL readMesh() from tools/sketch_web.html in Node.js on both back-to-back odd-triangle meshes!
+        node = shutil.which("node")
+        if node:
+            html_text = (TOOLS / "sketch_web.html").read_text(encoding="utf-8")
+            m_fn = re.search(r"function decodeF16\(.*?return \{mesh:.*?\};\s*\}", html_text, re.S)
+            self.assertIsNotNone(m_fn, "Could not locate readMesh() in tools/sketch_web.html")
+            b64_combined = __import__("base64").b64encode(combined).decode("ascii")
+            probe = f"""
+const version = 7;
+{m_fn.group(0)}
+const raw = Buffer.from({json.dumps(b64_combined)}, "base64");
+const ab = raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
+const r1 = readMesh(ab, 0);
+if (r1.mesh.indices !== 3 || r1.mesh.vertices !== 3) throw Error("Bad odd mesh 1: " + JSON.stringify(r1.mesh));
+if (r1.offset % 4 !== 0) throw Error("Mesh 1 end offset not 4-byte aligned: " + r1.offset);
+const r2 = readMesh(ab, r1.offset);
+if (r2.mesh.indices !== 9 || r2.mesh.vertices !== 5) throw Error("Bad odd mesh 2: " + JSON.stringify(r2.mesh));
+if (r2.offset !== ab.byteLength) throw Error("Did not consume exact buffer: " + r2.offset + " vs " + ab.byteLength);
+console.log("ODD_TRI_SCENE_V7_JS_OK", r1.offset, r2.offset);
+"""
+            proc = subprocess.run([node, "-e", probe], capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+            self.assertIn("ODD_TRI_SCENE_V7_JS_OK", proc.stdout)
+
+    def test_embed_bridge_room_rpc_and_audio_worklet_and_twin_stick_in_node(self):
+        """Verifies sketch_embed_bridge.js room/backend RPCs, sketch_audio_worklet.js exports, and twin-stick runtime."""
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        bridge_js = (TOOLS / "sketch_embed_bridge.js").resolve()
+        worklet_js = (TOOLS / "sketch_audio_worklet.js").resolve()
+        runtime_js = (TOOLS / "sketch_runtime.js").resolve()
+
+        probe = f"""
+const fs = require("fs");
+const vm = require("vm");
+
+// 1. Test sketch_embed_bridge.js: joinRoom, leaveRoom, getRoomState, getBackend + room-state/room-peer events
+const listeners = new Map();
+const win = {{
+  addEventListener: (t, fn) => {{ if (!listeners.has(t)) listeners.set(t, new Set()); listeners.get(t).add(fn); }},
+  removeEventListener: (t, fn) => {{ listeners.get(t)?.delete(fn); }},
+  dispatchEvent: (ev) => {{ for (const fn of (listeners.get(ev.type) || [])) fn(ev); }},
+  parent: null,
+}};
+win.parent = win;
+const doc = {{ querySelector: () => null, documentElement: {{ dataset: {{}} }} }};
+const bridgeBox = {{
+  window: win, document: doc, location: {{ hash: "" }},
+  Event: class Event {{ constructor(t) {{ this.type = t; }} }},
+  CustomEvent: class CustomEvent {{ constructor(t, o) {{ this.type = t; this.detail = o?.detail; }} }},
+  Set, Map, Object, Array, Promise, Error, TypeError, Math, Boolean, String, Number,
+}};
+vm.runInNewContext(fs.readFileSync({json.dumps(str(bridge_js))}, "utf8"), bridgeBox);
+
+let roomState = {{ room: "", connected: false, peerId: -1, peers: 0 }};
+bridgeBox.attachFlintViewer({{
+  canvas: {{ dataset: {{ renderBackend: "webgpu" }}, getBoundingClientRect: () => ({{ left: 0, top: 0, width: 100, height: 100 }}) }},
+  scene: {{ find: () => 0, group: () => ({{}}) }},
+  pickAt: () => null, query: async () => [], setView: () => {{}}, loadModel: async () => ({{}}), resources: () => ({{}}),
+  joinRoom: (code, relay) => {{ roomState = {{ room: code, relay: relay || "", connected: true, peerId: 2, peers: 2 }}; return roomState; }},
+  leaveRoom: () => {{ roomState = {{ room: "", connected: false, peerId: -1, peers: 0 }}; }},
+  getRoomState: () => ({{ ...roomState }}),
+  getBackend: () => ({{ backend: "webgpu", tier: 1 }}),
+}});
+
+// Direct same-origin window.flintViewer checks
+const v = win.flintViewer;
+for (const m of ["joinRoom", "leaveRoom", "getRoomState", "getBackend"]) {{
+  if (typeof v[m] !== "function") throw Error("Missing window.flintViewer." + m);
+}}
+if (v.getBackend().backend !== "webgpu") throw Error("Expected webgpu backend");
+
+// Cross-origin MessageChannel RPC round-trip
+const posted = [];
+const fakePort = {{
+  onmessage: null,
+  start() {{}},
+  close() {{}},
+  postMessage: (msg) => posted.push(msg),
+}};
+(async () => {{
+  // Trigger flint-connect handshake
+  win.dispatchEvent({{ type: "message", origin: "https://embed.example", data: {{ type: "flint-connect", version: 2 }}, ports: [fakePort] }});
+  await fakePort.onmessage({{ data: {{ type: "flint-rpc", id: 1, method: "joinRoom", args: ["K7M-4QP", "wss://r/ws"] }} }});
+  await fakePort.onmessage({{ data: {{ type: "flint-rpc", id: 2, method: "getRoomState", args: [] }} }});
+  await fakePort.onmessage({{ data: {{ type: "flint-rpc", id: 3, method: "getBackend", args: [] }} }});
+  await fakePort.onmessage({{ data: {{ type: "flint-rpc", id: 4, method: "leaveRoom", args: [] }} }});
+  const byId = Object.fromEntries(posted.filter((m) => m.type === "flint-rpc-result").map((m) => [m.id, m]));
+  if (!byId[1]?.ok || byId[1].result.room !== "K7M-4QP") throw Error("joinRoom RPC failed: " + JSON.stringify(byId[1]));
+  if (!byId[2]?.ok || byId[2].result.peerId !== 2) throw Error("getRoomState RPC failed: " + JSON.stringify(byId[2]));
+  if (!byId[3]?.ok || byId[3].result.backend !== "webgpu") throw Error("getBackend RPC failed: " + JSON.stringify(byId[3]));
+  if (!byId[4]?.ok) throw Error("leaveRoom RPC failed");
+
+  // Room event forwarding over RPC port
+  win.dispatchEvent(new bridgeBox.CustomEvent("flint-room-state", {{ detail: {{ room: "K7M-4QP", connected: true }} }}));
+  win.dispatchEvent(new bridgeBox.CustomEvent("flint-room-peer", {{ detail: {{ type: "offer", sdp: "v=0" }} }}));
+  const evNames = posted.filter((m) => m.type === "flint-event").map((m) => m.event);
+  if (!evNames.includes("room-state") || !evNames.includes("room-peer")) {{
+    throw Error("Missing forwarded room events: " + JSON.stringify(evNames));
+  }}
+
+  // 2. Test sketch_audio_worklet.js: clearPattern, addStep, foleyHit wired both in API and WORKLET_SOURCE
+  const workletMod = require({json.dumps(str(worklet_js))});
+  const wCtrl = workletMod.createFlintAudioWorklet();
+  for (const fn of ["clearPattern", "addStep", "foleyHit"]) {{
+    if (typeof wCtrl[fn] !== "function") throw Error("Missing audio worklet method: " + fn);
+  }}
+  for (const sym of ["flint_audio_clear_pattern", "flint_audio_add_step", "flint_audio_foley_hit"]) {{
+    if (!workletMod.WORKLET_SOURCE.includes(sym)) throw Error("Missing worklet C-ABI call: " + sym);
+  }}
+  wCtrl.clearPattern(2.0);
+  wCtrl.addStep(0.25, 1, 60, 0.9, -0.2, 0.2);
+  wCtrl.foleyHit(1, 5.0, 2.0, 0.1);
+  wCtrl.dispose();
+
+  // 3. Test sketch_runtime.js: right thumbstick rx/ry & loadFlintWorldRuntime exported
+  const rtSrc = fs.readFileSync({json.dumps(str(runtime_js))}, "utf8");
+  if (!rtSrc.includes("virtualStick.rx = ax") || !rtSrc.includes("function loadFlintWorldRuntime")) {{
+    throw Error("Missing twin-stick rx/ry or loadFlintWorldRuntime in sketch_runtime.js");
+  }}
+  console.log("BRIDGE_WORKLET_TWINSTICK_OK");
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"""
+        proc = subprocess.run([node, "-e", probe], capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        self.assertIn("BRIDGE_WORKLET_TWINSTICK_OK", proc.stdout)
 
 
 if __name__ == "__main__":

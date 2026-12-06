@@ -17,6 +17,7 @@ Zero-overhead idle contract: when `not bus.has_active_visuals()`, emits 0 segmen
 from std.collections import List
 from std.math import abs, cos, floor, isfinite, max, min, pi, sin, sqrt
 from flint.core.math import Mat4, Quat, Vec3
+from flint.net.coop_oplog import ACTOR_AI_AGENT, ACTOR_HUMAN, CoopPeerPresence
 from flint.render.font import SdfFont
 from flint.render.render_world import DebugLineBatch
 from flint.studio.agent_bus import (
@@ -812,3 +813,176 @@ def emit_agent_viewport_hud_overlays_with_font(
 ) -> Int:
     """Full text + interactive hit-region variant of `emit_agent_viewport_hud_overlays`."""
     return _emit_hud_core(bus, dl, True, font_slot, font, view_proj, vp_x, vp_y, vp_w, vp_h, time_sec, out_hits, theme, mouse_x, mouse_y)
+
+
+# ============================================================================
+# Causal `EDLT` v2 Co-Op Remote Peer Presence (3D Frustums, Cursors & HUD Pills)
+# ============================================================================
+
+def coop_peer_accent_color(peer_id: UInt16, actor_kind: UInt8) -> UInt32:
+    """Deterministic per-peer accent palette distinguishing Human collaborators from AI agents."""
+    if actor_kind == ACTOR_AI_AGENT:
+        var ai_slot = Int(peer_id) % 3
+        if ai_slot == 0:
+            return pack_rgba8(192, 132, 252, 255)  # vivid violet
+        if ai_slot == 1:
+            return pack_rgba8(56, 189, 248, 255)   # cyan spark
+        return pack_rgba8(244, 114, 182, 255)      # magenta agent
+    var h_slot = Int(peer_id) % 4
+    if h_slot == 0:
+        return pack_rgba8(251, 146, 60, 255)       # warm ember orange
+    if h_slot == 1:
+        return pack_rgba8(52, 211, 153, 255)       # emerald
+    if h_slot == 2:
+        return pack_rgba8(250, 204, 21, 255)       # solar gold
+    return pack_rgba8(96, 165, 250, 255)           # cobalt
+
+
+def emit_coop_peer_3d_overlays(
+    peers: List[CoopPeerPresence],
+    mut lines: DebugLineBatch,
+    time_sec: Float32,
+) -> Int:
+    """Emits 3D viewport camera frustums, laser cursor rays, and pulsing gizmo selection halos
+    for every remote Human/AI collaborator in `peers` (zero overhead when `len(peers) == 0`)."""
+    if len(peers) == 0:
+        return 0
+    var emitted = 0
+    var t = time_sec if isfinite(time_sec) else Float32(0.0)
+    var pulse = Float32(0.5) + Float32(0.5) * sin(t * Float32(3.2))
+
+    for i in range(len(peers)):
+        var p = peers[i]
+        var col = coop_peer_accent_color(p.peer_id, p.actor_kind)
+        var frustum_col = _with_alpha(col, Float32(0.75))
+        var ray_col = _with_alpha(col, Float32(0.50))
+
+        # 1. Remote 3D Camera Frustum Pyramid (origin = cam_eye, looking toward cam_target)
+        var diff = p.cam_target - p.cam_eye
+        var dlen = diff.length()
+        var fwd = (diff * (Float32(1.0) / dlen)) if dlen > Float32(1e-4) else Vec3(0.0, 0.0, -1.0)
+        var world_up = Vec3(0.0, 1.0, 0.0) if abs(fwd.y) < Float32(0.95) else Vec3(1.0, 0.0, 0.0)
+        var right = world_up.cross(fwd)
+        var rlen = right.length()
+        if rlen > Float32(1e-4):
+            right = right * (Float32(1.0) / rlen)
+        else:
+            right = Vec3(1.0, 0.0, 0.0)
+        var up = fwd.cross(right)
+
+        var depth = Float32(0.55)
+        var half_h = depth * Float32(0.42)
+        var half_w = half_h * Float32(1.6)
+        var center = p.cam_eye + fwd * depth
+        var tl = center - right * half_w + up * half_h
+        var tr = center + right * half_w + up * half_h
+        var br = center + right * half_w - up * half_h
+        var bl = center - right * half_w - up * half_h
+
+        lines.add_line(p.cam_eye, tl, frustum_col, Float32(1.6), xray=False)
+        lines.add_line(p.cam_eye, tr, frustum_col, Float32(1.6), xray=False)
+        lines.add_line(p.cam_eye, br, frustum_col, Float32(1.6), xray=False)
+        lines.add_line(p.cam_eye, bl, frustum_col, Float32(1.6), xray=False)
+        lines.add_line(tl, tr, col, Float32(1.8), xray=False)
+        lines.add_line(tr, br, col, Float32(1.8), xray=False)
+        lines.add_line(br, bl, col, Float32(1.8), xray=False)
+        lines.add_line(bl, tl, col, Float32(1.8), xray=False)
+        emitted += 8
+
+        # 2. Remote 3D Cursor Laser Ray (`cam_eye -> gizmo_pos`) & Pulsing Gizmo / Selection Halo
+        if (p.gizmo_pos - p.cam_eye).length() > Float32(0.05):
+            lines.add_line(p.cam_eye, p.gizmo_pos, ray_col, Float32(1.3), xray=True)
+            emitted += 1
+        var gizmo_half = Vec3(0.28, 0.28, 0.28) * (Float32(0.95) + Float32(0.10) * pulse)
+        emitted += _add_corner_brackets(
+            lines,
+            p.gizmo_pos,
+            gizmo_half,
+            Quat(),
+            Float32(0.32),
+            col,
+            Float32(2.0),
+            xray=True,
+        )
+        if p.selected_entity_id != 0:
+            emitted += _add_ground_ring(
+                lines,
+                p.gizmo_pos,
+                Float32(0.45) + Float32(0.06) * pulse,
+                Float32(-0.28),
+                _with_alpha(col, Float32(0.65)),
+                16,
+                Float32(1.6),
+                dashed=True,
+                phase_rad=t * Float32(1.6),
+                xray=False,
+            )
+    return emitted
+
+
+def emit_coop_peer_hud_overlays(
+    peers: List[CoopPeerPresence],
+    mut dl: UiDrawList,
+    view_proj: Mat4,
+    vp_x: Float32,
+    vp_y: Float32,
+    vp_w: Float32,
+    vp_h: Float32,
+    time_sec: Float32,
+    theme: StudioTheme = StudioTheme(),
+) -> Int:
+    """Projects remote Human/AI collaborator cursors into viewport space and renders frosted-glass
+    nameplate pills + reticle dots (or clamped offscreen chevrons)."""
+    if len(peers) == 0 or vp_w <= Float32(8.0) or vp_h <= Float32(8.0):
+        return 0
+    var before_prims = dl.count()
+    var t = time_sec if isfinite(time_sec) else Float32(0.0)
+    var pulse = Float32(0.5) + Float32(0.5) * sin(t * Float32(3.0))
+    var glass_bg = theme.l4_overlay
+
+    dl.push_clip(Int(vp_x), Int(vp_y), Int(vp_x + vp_w), Int(vp_y + vp_h))
+    for i in range(len(peers)):
+        var p = peers[i]
+        var accent = coop_peer_accent_color(p.peer_id, p.actor_kind)
+        var proj = _project_world_to_vp(view_proj, p.gizmo_pos, vp_x, vp_y, vp_w, vp_h)
+        var px = proj[0]
+        var py = proj[1]
+        var on_screen = proj[2]
+
+        if on_screen:
+            dl.add_circle(px, py, Float32(5.5) + Float32(1.2) * pulse, _with_alpha(accent, Float32(0.28)))
+            dl.add_circle(px, py, Float32(3.0), accent)
+        else:
+            _emit_offscreen_chevron(dl, px, py, proj[3], proj[4], accent)
+
+        var pill_w = Float32(84.0) if p.actor_kind == ACTOR_HUMAN else Float32(72.0)
+        var pill_h = Float32(22.0)
+        var pill_x = max(vp_x + Float32(8.0), min(vp_x + vp_w - pill_w - Float32(8.0), px + Float32(10.0)))
+        var pill_y = max(vp_y + Float32(8.0), min(vp_y + vp_h - pill_h - Float32(8.0), py - pill_h - Float32(6.0)))
+        dl.add_glass_panel(
+            pill_x,
+            pill_y,
+            pill_w,
+            pill_h,
+            glass_bg,
+            Float32(10.0),
+            Float32(3.0),
+            Float32(1.0),
+            _with_alpha(accent, Float32(0.80)),
+            top_bevel=True,
+            drop_shadow=True,
+        )
+        var badge_icon = ICON_SPARK if p.actor_kind == ACTOR_AI_AGENT else ICON_CUBE
+        draw_studio_icon(
+            dl,
+            badge_icon,
+            pill_x + Float32(6.0),
+            pill_y + Float32(5.5),
+            Float32(11.0),
+            accent,
+            Float32(1.3),
+        )
+        if p.selected_entity_id != 0:
+            dl.add_circle(pill_x + pill_w - Float32(10.0), pill_y + pill_h * Float32(0.5), Float32(3.0), accent)
+    dl.pop_clip()
+    return dl.count() - before_prims

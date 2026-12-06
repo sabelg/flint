@@ -337,6 +337,30 @@ class TestFlintPublishMultiTarget(unittest.TestCase):
         self.assertTrue(any("creator/harbor:html5" in " ".join(c) for c in rep_itch["commands"]))
         self.assertTrue(any("creator/harbor:linux" in " ".join(c) for c in rep_itch["commands"]))
 
+        # itch.io live HTML5 bundle + zip build (non-dry-run)
+        import zipfile
+        out_itch_live = self.base / "out-itch-live"
+        rep_live = flint_cli.publish_project(
+            "itch",
+            project_dir=self.proj,
+            out_dir=out_itch_live,
+            itch_channel="html5",
+            dry_run=False,
+        )
+        self.assertTrue(rep_live["ok"])
+        self.assertTrue((out_itch_live / "web" / "index.html").is_file())
+        zip_name = rep_live["manifest"]["html5_zip"]
+        self.assertTrue(zip_name.endswith("-html5.zip"))
+        zip_path = out_itch_live / zip_name
+        self.assertTrue(zip_path.is_file())
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            names = zf.namelist()
+            self.assertIn("index.html", names)
+
+        # Verify `flint relay --ws-bridge --dry-run` CLI subcommand
+        rc_relay = flint_cli.main(["relay", "--ws-bridge", "--udp-port", "7777", "--ws-port", "7778", "--dry-run", "--json"])
+        self.assertEqual(rc_relay, 0)
+
 
 class TestWebPublishingRemixGhostCustomShader(unittest.TestCase):
     def test_remix_and_flrp_ghost_hash_roundtrip(self):
