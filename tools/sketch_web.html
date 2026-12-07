@@ -260,7 +260,7 @@
         const presentation = window.flintPresentation;
         const retainFrame = Boolean(presentation?.retainFrame);
         const urlParams = new URLSearchParams(location.search);
-        const preferredBackend = (urlParams.get("flintBackend") || "auto").toLowerCase();
+        const preferredBackend = (urlParams.get("flintBackend") || presentation?.preferredBackend || "auto").toLowerCase();
         // Real Tier-1 WebGPU renderer bound directly to the live visible <canvas>.
         // Falls back cleanly to WebGL2 Tier-0 ONLY when navigator.gpu / adapter / device is unavailable
         // or `?flintBackend=webgl2` is explicitly requested.
@@ -2936,8 +2936,25 @@
                 renderedRevision=-1;
                 meshes++;
               } else {
-                const rgba = new Uint8Array(buffer);
-                if (rgba.length !== 4*w*h) throw Error("Invalid texture byte count");
+                if (buffer.byteLength !== 4*w*h) throw Error("Invalid texture byte count");
+                let rgba = new Uint8Array(buffer);
+                if (item.filter === "planar-green-left") {
+                  const planes = rgba, count = w*h;
+                  rgba = new Uint8Array(buffer.byteLength);
+                  for (let y=0; y<h; y++) {
+                    let red=0, green=0, blue=0, alpha=0;
+                    for (let i=y*w; i<(y+1)*w; i++) {
+                      red=(red+planes[i]) & 255;
+                      green=(green+planes[count+i]) & 255;
+                      blue=(blue+planes[2*count+i]) & 255;
+                      alpha=(alpha+planes[3*count+i]) & 255;
+                      rgba[4*i]=red+green;
+                      rgba[4*i+1]=green;
+                      rgba[4*i+2]=blue+green;
+                      rgba[4*i+3]=alpha;
+                    }
+                  }
+                }
                 capturedImages[slot] = {w,h,rgba};
                 if (webgpuRenderer) {
                   textures[slot] = webgpuRenderer.uploadTexture(slot, w, h, rgba);

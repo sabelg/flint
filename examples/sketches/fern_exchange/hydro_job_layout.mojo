@@ -1,0 +1,13 @@
+"""Local rig origins in metres, relative to the centre of each district."""
+comptime SAMPLE_X=Float32(4.43)
+comptime WATER_Z=Float32(.56)
+comptime SOCKET_Z=Float32(2.25)
+comptime RAIL_Y=Float32(3.26)
+comptime BOTTLE_Y=Float32(2.86)
+comptime VALVE_X=Float32(3.72)
+comptime VALVE_Y=Float32(1.62)
+comptime VALVE_Z=Float32(-1.22)
+comptime DRIVER_Z=Float32(-.12)
+comptime DIAL_X=Float32(4.31)
+comptime DIAL_Y=Float32(2.01)
+comptime DIAL_Z=Float32(-1.44)

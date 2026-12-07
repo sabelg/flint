@@ -332,10 +332,19 @@ def main(argv=None):
     # A guest can synchronously clone original texels on its first frame.
     # Preserve original resolution for that ABI even in a hosted package.
     if args.hosted and b"flint_clone_albedo_texture" not in wasm:
-        from sketch_hosted import has_wasm_imports, split_assets
+        from sketch_hosted import MOBILE_DEFAULT_TEXTURE_CAP, has_wasm_imports, split_assets
         # Clip skinning, morph weights and pointer hits depend on authored vertex
         # and triangle IDs. These guests can still refine their textures.
-        take, assets = split_assets(take, destination, not has_wasm_imports(wasm))
+        try:
+            mobile_cap = int(os.environ.get("FLINT_MOBILE_TEXTURE_CAP", MOBILE_DEFAULT_TEXTURE_CAP))
+        except ValueError:
+            parser.error("FLINT_MOBILE_TEXTURE_CAP must be a nonnegative integer")
+        if mobile_cap < 0:
+            parser.error("FLINT_MOBILE_TEXTURE_CAP must be a nonnegative integer")
+        take, assets = split_assets(
+            take, destination, not has_wasm_imports(wasm), mobile_cap=mobile_cap,
+            planar_textures=os.environ.get("FLINT_PLANAR_TEXTURES") == "1",
+        )
     og_image_resolved = _prepare_og_image(args.og_image or meta.get("og_image", ""), destination)
     og_desc = args.og_description or str(meta.get("og_description", ""))
     og_url = args.og_url or str(meta.get("og_url", ""))

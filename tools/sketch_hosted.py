@@ -300,7 +300,26 @@ def write_payload(source, directory):
     return quote(directory.name) + "/" + filename
 
 
-def split_assets(take, destination, allow_meshes, *, mobile_cap: int = MOBILE_DEFAULT_TEXTURE_CAP):
+def planar_texture_deltas(pixels, width):
+    """Separate RGBA planes, decorrelate red/blue from green, then difference each row."""
+    source = memoryview(pixels)
+    planes = [bytearray(source[channel::4]) for channel in range(4)]
+    green = planes[1]
+    for channel in (0, 2):
+        plane = planes[channel]
+        for i, value in enumerate(green):
+            plane[i] = (plane[i] - value) & 255
+    for plane in planes:
+        for start in range(0, len(plane), width):
+            previous = plane[start]
+            for i in range(start + 1, start + width):
+                current = plane[i]
+                plane[i] = (current - previous) & 255
+                previous = current
+    return b"".join(planes)
+
+
+def split_assets(take, destination, allow_meshes, *, mobile_cap: int = MOBILE_DEFAULT_TEXTURE_CAP, planar_textures=False):
     version = struct.unpack_from("<I", take)[0]
     if version == 1:
         return take, []
@@ -374,6 +393,14 @@ def split_assets(take, destination, allow_meshes, *, mobile_cap: int = MOBILE_DE
         if coarse is not None:
             assets.append({"kind":"mesh", "slot":slot, "tier":"desktop", "size":len(original), "url":write_payload(original,directory)})
 
+    def add_texture(slot, tier, width, height, pixels):
+        item = {"kind": "texture", "slot": slot, "tier": tier, "w": width, "h": height}
+        if planar_textures:
+            pixels = planar_texture_deltas(pixels, width)
+            item["filter"] = "planar-green-left"
+        item["url"] = write_payload(pixels, directory)
+        assets.append(item)
+
     count = uint()
     result.extend(struct.pack("<I",count))
     for slot in range(1, count + 1):
@@ -395,15 +422,8 @@ def split_assets(take, destination, allow_meshes, *, mobile_cap: int = MOBILE_DE
             mw = max(1, round(mobile_cap * width / longest))
             mh = max(1, round(mobile_cap * height / longest))
             mobile_rgba = preview_pixels(pixels, width, height, mw, mh)
-            assets.append({
-                "kind": "texture",
-                "slot": slot,
-                "tier": "mobile",
-                "w": mw,
-                "h": mh,
-                "url": write_payload(mobile_rgba, directory),
-            })
-        assets.append({"kind":"texture", "slot":slot, "tier":"desktop", "w":width, "h":height, "url":write_payload(pixels,directory)})
+            add_texture(slot, "mobile", mw, mh, mobile_rgba)
+        add_texture(slot, "desktop", width, height, pixels)
     result.extend(take[cursor:])
     return result, assets
 
