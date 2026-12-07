@@ -53,7 +53,11 @@ from flint.physics.plugin import ColliderComponent, RigidBodyComponent
 from flint.physics.world import (
     BODY_MOTION_DYNAMIC,
     BODY_SHAPE_BOX,
+    BODY_SHAPE_CAPSULE,
+    BODY_SHAPE_COMPOUND,
     BODY_SHAPE_CONVEX_HULL,
+    BODY_SHAPE_HEIGHTFIELD,
+    BODY_SHAPE_SPHERE,
     PhysicsWorld,
 )
 from flint.render.render_world import RenderWorld
@@ -574,9 +578,17 @@ def _build_physics_world_from_ecs(mut world: World) -> PhysicsWorld:
                 rot = lt_opt.value()[unsafe_offset=0].rotation
         var w_pos = pos + rot.rotate(col.local_offset)
         var w_rot = (rot * col.local_rot).normalized()
-        if col.shape == BODY_SHAPE_CONVEX_HULL and len(col.points) >= 4:
+        if col.shape == BODY_SHAPE_SPHERE:
+            _ = pw.add_sphere(w_pos, col.radius, Float32(0.0), w_rot)
+        elif col.shape == BODY_SHAPE_CAPSULE:
+            _ = pw.add_capsule(w_pos, col.radius, col.half_height, Float32(0.0), w_rot)
+        elif col.shape == BODY_SHAPE_CONVEX_HULL and len(col.points) >= 4:
             var hull = ConvexHull.build_quickhull(col.points)
             _ = pw.add_convex_hull(w_pos, hull, Float32(0.0), w_rot)
+        elif col.shape == BODY_SHAPE_COMPOUND and len(col.compound_shape.children) > 0:
+            _ = pw.add_compound(w_pos, col.compound_shape, Float32(0.0), w_rot)
+        elif col.shape == BODY_SHAPE_HEIGHTFIELD and col.heightfield_collider.nx >= 2 and col.heightfield_collider.nz >= 2:
+            _ = pw.add_heightfield(col.heightfield_collider, w_pos, w_rot)
         elif col.shape == BODY_SHAPE_BOX:
             _ = pw.add_box(w_pos, col.half_extents, Float32(0.0), w_rot)
     pw.end_body_batch()

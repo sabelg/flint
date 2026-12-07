@@ -25,17 +25,21 @@ Implements:
 from std.collections import List
 from std.math import sqrt, abs, min, max, floor, isfinite
 from flint.core.math import Vec3, Quat
-from flint.core.detmath import det_cos
+from flint.core.detmath import det_cos, det_sin, PI
 from flint.core.detsort import MinHeap
 from flint.core.serial import float32_bits, BlobWriter, BlobReader, fourcc
 from flint.physics.narrowphase import get_box_axes
 from flint.physics.shapes_v5 import (
+    COMPOUND_CHILD_SPHERE,
+    COMPOUND_CHILD_CAPSULE,
     COMPOUND_CHILD_BOX,
     COMPOUND_CHILD_CONVEX,
 )
 from flint.physics.world import (
     PhysicsWorld,
     BODY_MOTION_DYNAMIC,
+    BODY_SHAPE_SPHERE,
+    BODY_SHAPE_CAPSULE,
     BODY_SHAPE_BOX,
     BODY_SHAPE_CONVEX_HULL,
     BODY_SHAPE_MESH_BVH8,
@@ -46,6 +50,11 @@ from flint.physics.world import (
 comptime NAV_DEG_TO_RAD: Float32 = 0.01745329252
 comptime NAVMESH_BLOB_TAG: UInt32 = fourcc("NAVM")
 comptime NAVMESH_BLOB_VERSION: Int = 2
+# Maximum single-mesh rasterization grid resolution per horizontal axis (`w`, `d`) and `UInt16` vertical span range.
+# Worlds whose extent exceeds `NAV_MAX_GRID_DIM` cells at the requested `cell_size` (e.g. >256 m at 0.25 m)
+# automatically scale up `cell_size` (and `cell_height` for extreme vertical relief) so full perimeter geometry is preserved.
+comptime NAV_MAX_GRID_DIM: Int = 1024
+comptime NAV_MAX_HEIGHT_VOXELS: Int = 65500
 
 comptime OFFMESH_JUMP: UInt8 = 0
 comptime OFFMESH_DROP: UInt8 = 1
@@ -496,6 +505,124 @@ def _append_box_tris(
         var i0 = quads[q][0]; var i1 = quads[q][1]; var i2 = quads[q][2]; var i3 = quads[q][3]
         out_a.append(wv[i0]); out_b.append(wv[i1]); out_c.append(wv[i2])
         out_a.append(wv[i0]); out_b.append(wv[i2]); out_c.append(wv[i3])
+
+
+def _append_sphere_tris(
+    pos: Vec3, rot: Quat, radius: Float32,
+    mut out_a: List[Vec3], mut out_b: List[Vec3], mut out_c: List[Vec3],
+):
+    var r = max(Float32(0.01), radius) if isfinite(radius) else Float32(0.5)
+    comptime SLICES: Int = 12
+    comptime STACKS: Int = 6
+    var ring_cos = List[Float32](capacity=SLICES)
+    var ring_sin = List[Float32](capacity=SLICES)
+    var two_pi = Float32(2.0) * PI
+    for k in range(SLICES):
+        var theta = two_pi * Float32(k) / Float32(SLICES)
+        ring_cos.append(det_cos(theta))
+        ring_sin.append(det_sin(theta))
+
+    var bot = pos + rot.rotate(Vec3(Float32(0.0), -r, Float32(0.0)))
+    var top = pos + rot.rotate(Vec3(Float32(0.0), r, Float32(0.0)))
+
+    var prev_ring = List[Vec3](capacity=SLICES)
+    var cur_ring = List[Vec3](capacity=SLICES)
+    var half_pi = PI * Float32(0.5)
+    for s in range(1, STACKS):
+        var phi = -half_pi + PI * Float32(s) / Float32(STACKS)
+        var y = r * det_sin(phi)
+        var rr = r * det_cos(phi)
+        cur_ring.clear()
+        for k in range(SLICES):
+            cur_ring.append(pos + rot.rotate(Vec3(rr * ring_cos[k], y, rr * ring_sin[k])))
+        if s == 1:
+            for k in range(SLICES):
+                var kn = (k + 1) % SLICES
+                out_a.append(bot)
+                out_b.append(cur_ring[k])
+                out_c.append(cur_ring[kn])
+        else:
+            for k in range(SLICES):
+                var kn = (k + 1) % SLICES
+                out_a.append(prev_ring[k])
+                out_b.append(cur_ring[k])
+                out_c.append(cur_ring[kn])
+                out_a.append(prev_ring[k])
+                out_b.append(cur_ring[kn])
+                out_c.append(prev_ring[kn])
+        prev_ring = cur_ring.copy()
+
+    for k in range(SLICES):
+        var kn = (k + 1) % SLICES
+        out_a.append(top)
+        out_b.append(prev_ring[kn])
+        out_c.append(prev_ring[k])
+
+
+def _append_capsule_tris(
+    pos: Vec3, rot: Quat, radius: Float32, half_height: Float32,
+    mut out_a: List[Vec3], mut out_b: List[Vec3], mut out_c: List[Vec3],
+):
+    var r = max(Float32(0.01), radius) if isfinite(radius) else Float32(0.5)
+    var hh = max(Float32(0.0), half_height) if isfinite(half_height) else Float32(0.5)
+    if hh <= Float32(1.0e-5):
+        _append_sphere_tris(pos, rot, r, out_a, out_b, out_c)
+        return
+    comptime SLICES: Int = 12
+    comptime HEMI_STACKS: Int = 3
+    var ring_cos = List[Float32](capacity=SLICES)
+    var ring_sin = List[Float32](capacity=SLICES)
+    var two_pi = Float32(2.0) * PI
+    for k in range(SLICES):
+        var theta = two_pi * Float32(k) / Float32(SLICES)
+        ring_cos.append(det_cos(theta))
+        ring_sin.append(det_sin(theta))
+
+    var half_pi = PI * Float32(0.5)
+    var ring_ys = List[Float32](capacity=HEMI_STACKS * 2)
+    var ring_rs = List[Float32](capacity=HEMI_STACKS * 2)
+    for s in range(1, HEMI_STACKS + 1):
+        var phi = -half_pi + half_pi * Float32(s) / Float32(HEMI_STACKS)
+        ring_ys.append(-hh + r * det_sin(phi))
+        ring_rs.append(r * det_cos(phi))
+    for s in range(0, HEMI_STACKS):
+        var phi = half_pi * Float32(s) / Float32(HEMI_STACKS)
+        ring_ys.append(hh + r * det_sin(phi))
+        ring_rs.append(r * det_cos(phi))
+
+    var bot = pos + rot.rotate(Vec3(Float32(0.0), -(hh + r), Float32(0.0)))
+    var top = pos + rot.rotate(Vec3(Float32(0.0), hh + r, Float32(0.0)))
+
+    var prev_ring = List[Vec3](capacity=SLICES)
+    var cur_ring = List[Vec3](capacity=SLICES)
+    for ri in range(len(ring_ys)):
+        var y = ring_ys[ri]
+        var rr = ring_rs[ri]
+        cur_ring.clear()
+        for k in range(SLICES):
+            cur_ring.append(pos + rot.rotate(Vec3(rr * ring_cos[k], y, rr * ring_sin[k])))
+        if ri == 0:
+            for k in range(SLICES):
+                var kn = (k + 1) % SLICES
+                out_a.append(bot)
+                out_b.append(cur_ring[k])
+                out_c.append(cur_ring[kn])
+        else:
+            for k in range(SLICES):
+                var kn = (k + 1) % SLICES
+                out_a.append(prev_ring[k])
+                out_b.append(cur_ring[k])
+                out_c.append(cur_ring[kn])
+                out_a.append(prev_ring[k])
+                out_b.append(cur_ring[kn])
+                out_c.append(prev_ring[kn])
+        prev_ring = cur_ring.copy()
+
+    for k in range(SLICES):
+        var kn = (k + 1) % SLICES
+        out_a.append(top)
+        out_b.append(prev_ring[kn])
+        out_c.append(prev_ring[k])
 
 
 def _clip_poly_axis_xz(poly: List[Vec3], axis_is_z: Bool, bound: Float32, keep_ge: Bool) -> List[Vec3]:
@@ -1128,6 +1255,10 @@ struct NavMesh(Copyable, Movable):
                 continue
             if b.shape == BODY_SHAPE_BOX:
                 _append_box_tris(b.pos, b.rot, b.half_extents, tri_a, tri_b, tri_c)
+            elif b.shape == BODY_SHAPE_SPHERE:
+                _append_sphere_tris(b.pos, b.rot, b.radius, tri_a, tri_b, tri_c)
+            elif b.shape == BODY_SHAPE_CAPSULE:
+                _append_capsule_tris(b.pos, b.rot, b.radius, b.half_height, tri_a, tri_b, tri_c)
             elif b.shape == BODY_SHAPE_CONVEX_HULL and b.shape_index >= 0 and b.shape_index < len(world.hulls):
                 ref h = world.hulls[b.shape_index]
                 if len(h.indices) >= 12:
@@ -1163,6 +1294,10 @@ struct NavMesh(Copyable, Movable):
                     var wp_wr = ch.world_pose(b.pos, b.rot)
                     if ch.shape == COMPOUND_CHILD_BOX:
                         _append_box_tris(wp_wr[0], wp_wr[1], ch.half_extents, tri_a, tri_b, tri_c)
+                    elif ch.shape == COMPOUND_CHILD_SPHERE:
+                        _append_sphere_tris(wp_wr[0], wp_wr[1], ch.radius, tri_a, tri_b, tri_c)
+                    elif ch.shape == COMPOUND_CHILD_CAPSULE:
+                        _append_capsule_tris(wp_wr[0], wp_wr[1], ch.radius, ch.half_height, tri_a, tri_b, tri_c)
                     elif ch.shape == COMPOUND_CHILD_CONVEX and len(ch.hull.indices) >= 12:
                         var nt = len(ch.hull.indices) // 3
                         for t in range(nt):
@@ -1210,10 +1345,48 @@ struct NavMesh(Copyable, Movable):
         var ch = max(Float32(0.02), cfg.cell_height) if isfinite(cfg.cell_height) else Float32(0.10)
         var cs64 = Float64(cs)
         var ch64 = Float64(ch)
-        var span_x64 = (Float64(raw_max.x) - Float64(raw_min.x)) + cs64 * 2.0
-        var span_z64 = (Float64(raw_max.z) - Float64(raw_min.z)) + cs64 * 2.0
-        var w = _nav_safe_floor_clamped(span_x64 / cs64 + 1.0, 2, 1024)
-        var d = _nav_safe_floor_clamped(span_z64 / cs64 + 1.0, 2, 1024)
+        var raw_ext_x = Float64(raw_max.x) - Float64(raw_min.x)
+        var raw_ext_y = Float64(raw_max.y) - Float64(raw_min.y)
+        var raw_ext_z = Float64(raw_max.z) - Float64(raw_min.z)
+        var span_x64 = raw_ext_x + cs64 * 2.0
+        var span_z64 = raw_ext_z + cs64 * 2.0
+        # Automatically adapt cell_size when the world exceeds NAV_MAX_GRID_DIM cells on either axis
+        # so large worlds (>256 m at 0.25 m) never silently truncate perimeter geometry.
+        var max_grid_cells = Float64(NAV_MAX_GRID_DIM)
+        if (span_x64 / cs64 + 1.0) > max_grid_cells or (span_z64 / cs64 + 1.0) > max_grid_cells:
+            var max_ext_xz = max(raw_ext_x, raw_ext_z)
+            # Reserve 4 cells for the 2-cell border padding and floor rounding margin.
+            var adapted_cs64 = max_ext_xz / Float64(NAV_MAX_GRID_DIM - 4)
+            var adapted_cs = Float32(adapted_cs64)
+            if not isfinite(adapted_cs) or adapted_cs <= Float32(0.0):
+                return nav^
+            if Float64(adapted_cs) < adapted_cs64:
+                adapted_cs = Float32(adapted_cs64 * 1.000001)
+            if not isfinite(adapted_cs):
+                return nav^
+            cs = max(cs, adapted_cs)
+            cs64 = Float64(cs)
+            span_x64 = raw_ext_x + cs64 * 2.0
+            span_z64 = raw_ext_z + cs64 * 2.0
+
+        # Guard vertical UInt16 voxel spans against extreme relief (>~6.5 km at 0.10 m).
+        if raw_ext_y > Float64(NAV_MAX_HEIGHT_VOXELS - 4) * ch64:
+            var adapted_ch64 = raw_ext_y / Float64(NAV_MAX_HEIGHT_VOXELS - 4)
+            var adapted_ch = Float32(adapted_ch64)
+            if not isfinite(adapted_ch) or adapted_ch <= Float32(0.0):
+                return nav^
+            if Float64(adapted_ch) < adapted_ch64:
+                adapted_ch = Float32(adapted_ch64 * 1.000001)
+            if not isfinite(adapted_ch):
+                return nav^
+            ch = max(ch, adapted_ch)
+            ch64 = Float64(ch)
+
+        nav.cfg.cell_size = cs
+        nav.cfg.cell_height = ch
+
+        var w = _nav_safe_floor_clamped(span_x64 / cs64 + 1.0, 2, NAV_MAX_GRID_DIM)
+        var d = _nav_safe_floor_clamped(span_z64 / cs64 + 1.0, 2, NAV_MAX_GRID_DIM)
         var mid_x = Float64(raw_min.x) * 0.5 + Float64(raw_max.x) * 0.5
         var mid_z = Float64(raw_min.z) * 0.5 + Float64(raw_max.z) * 0.5
         var bmin = Vec3(

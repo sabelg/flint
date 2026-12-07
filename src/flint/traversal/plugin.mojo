@@ -9,6 +9,7 @@ Provides:
   wall-continuation raycasts (`step_with_physics`), `LocalTransform` pose sync, and
   `NeuralInbetweenComponent` / `AnimatorComponent` active-PD & IK target updates.
 """
+from std.math import isfinite, sqrt
 from flint.anim.neural_motion import NeuralInbetweenComponent
 from flint.anim.plugin import AnimatorComponent
 from flint.app.engine_app import (
@@ -20,7 +21,7 @@ from flint.app.engine_app import (
     STAGE_FIXED_UPDATE,
 )
 from flint.core.jobs import JobPool
-from flint.core.math import Vec3
+from flint.core.math import Quat, Vec3
 from flint.core.serial import BlobReader, BlobWriter
 from flint.ecs.world import Entity, ParallelCommands, World, comp_hash64
 from flint.physics.plugin import CharacterControllerComponent
@@ -29,6 +30,7 @@ from flint.scene.scene import ComponentRegistry
 from flint.scene.transform_hierarchy import (
     GlobalTransform,
     LocalTransform,
+    Parent,
     SerializableComponent,
 )
 from flint.traversal.parkour import (
@@ -92,6 +94,66 @@ struct TraversalStateResource(Resource, Movable):
         self.ik_updates_applied = 0
 
 
+@always_inline
+def _try_horiz_unit(v: Vec3) -> Tuple[Bool, Vec3]:
+    var hx = v.x
+    var hz = v.z
+    if not (isfinite(hx) and isfinite(hz)):
+        return (False, Vec3(0.0, 0.0, 1.0))
+    var l2 = hx * hx + hz * hz
+    if not isfinite(l2) or l2 <= Float32(1.0e-6):
+        return (False, Vec3(0.0, 0.0, 1.0))
+    var inv = Float32(1.0) / sqrt(l2)
+    return (True, Vec3(hx * inv, Float32(0.0), hz * inv))
+
+
+def _resolve_probe_forward(world: World, e: Entity, kc: CharacterControllerComponent) -> Vec3:
+    """Derives the horizontal parkour probe forward vector from `LocalTransform.rotation`
+    (composed with `Parent` `GlobalTransform` when parented, or `GlobalTransform.rotation`
+    when `LocalTransform` is absent), rotating Flint's canonical `+Z` forward axis `(0, 0, 1)`.
+    Falls back to horizontal `desired_vel`, `controller.velocity`, then `+Z`."""
+    var has_rot = False
+    var rot = Quat()
+    var lt_opt = world.get_ptr[LocalTransform](e)
+    if lt_opt:
+        var lt = lt_opt.value()[unsafe_offset=0]
+        rot = lt.rotation
+        var par_opt = world.get_ptr[Parent](e)
+        if par_opt:
+            var par_e = par_opt.value()[unsafe_offset=0].entity
+            if world.is_alive(par_e):
+                var p_gt = world.get_ptr[GlobalTransform](par_e)
+                if p_gt:
+                    rot = p_gt.value()[unsafe_offset=0].compose_child(lt).rotation
+        has_rot = True
+    else:
+        var gt_opt = world.get_ptr[GlobalTransform](e)
+        if gt_opt:
+            rot = gt_opt.value()[unsafe_offset=0].rotation
+            has_rot = True
+
+    if (
+        has_rot
+        and isfinite(rot.x)
+        and isfinite(rot.y)
+        and isfinite(rot.z)
+        and isfinite(rot.w)
+        and rot.length_squared() > Float32(1.0e-12)
+    ):
+        var rot_fwd = rot.normalized().rotate(Vec3(0.0, 0.0, 1.0))
+        var h_rot = _try_horiz_unit(rot_fwd)
+        if h_rot[0]:
+            return h_rot[1]
+
+    var h_des = _try_horiz_unit(kc.desired_vel)
+    if h_des[0]:
+        return h_des[1]
+    var h_vel = _try_horiz_unit(kc.controller.velocity)
+    if h_vel[0]:
+        return h_vel[1]
+    return Vec3(0.0, 0.0, 1.0)
+
+
 def _sys_traversal_fixed(
     world_ptr: Pointer[World, MutAnyOrigin],
     res_ptr: Pointer[Resources, MutAnyOrigin],
@@ -128,12 +190,7 @@ def _sys_traversal_fixed(
         ref kc = kc_opt.value()[unsafe_offset=0]
 
         if not ps.active and auto_probe and kc.active:
-            var fwd = Vec3(0.0, 0.0, 1.0)
-            var lt_opt = world.get_ptr[LocalTransform](e)
-            if lt_opt:
-                fwd = lt_opt.value()[unsafe_offset=0].rotation.rotate(Vec3(0.0, 0.0, 1.0))
-            elif kc.desired_vel.length_squared() > Float32(1.0e-4):
-                fwd = kc.desired_vel
+            var fwd = _resolve_probe_forward(world, e, kc)
             var probe = ps.probe_environment(physics, kc.controller, fwd)
             if probe.detected and ps.begin_action(probe):
                 if st_opt:
@@ -202,12 +259,13 @@ struct TraversalPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
         var b_ps = app.world.bit_for[ParkourSolver]()
         var b_kc = app.world.bit_for[CharacterControllerComponent]()
         var b_lt = app.world.bit_for[LocalTransform]()
+        var b_gt = app.world.bit_for[GlobalTransform]()
         if not _has_traversal_system(app, STAGE_FIXED_UPDATE, "flint.traversal.fixed"):
             _ = app.add_system(
                 STAGE_FIXED_UPDATE,
                 "flint.traversal.fixed",
                 _sys_traversal_fixed,
-                reads=b_ps.union(b_kc).union(b_lt),
-                writes=b_ps.union(b_kc).union(b_lt),
+                reads=b_ps.union(b_kc).union(b_lt).union(b_gt),
+                writes=b_ps.union(b_kc).union(b_lt).union(b_gt),
                 exclusive=True,
             )

@@ -1395,11 +1395,13 @@ def _solve_impl(
     var body_blocks = (body_batches + BODY_BATCHES_PER_BLOCK - 1) // BODY_BATCHES_PER_BLOCK
     var has_joints = len(ws.rows) > 0 or has_s6
     var kinds = [STAGE_WARM, STAGE_SOLVE, STAGE_RELAX]
-    for _ in range(substeps):
+    for substep in range(substeps):
         if body_batches > 0:
             ws.run.stages.append(SolverStage(STAGE_INTEGRATE_VELOCITIES, 0, body_batches, body_blocks, False, False))
         for pass_index in range(3):
             var kind = kinds[pass_index]
+            if kind == STAGE_WARM and (substep > 0 or not settings.warm_starting):
+                continue
             if kind == STAGE_RELAX:
                 if body_batches > 0:
                     ws.run.stages.append(SolverStage(STAGE_INTEGRATE_POSITIONS, 0, body_batches, body_blocks, False, False))
