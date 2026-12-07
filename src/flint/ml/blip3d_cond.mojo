@@ -25,12 +25,203 @@ comptime MODALITY_TEXT: Int = 0
 comptime MODALITY_SINGLE_IMAGE: Int = 1
 comptime MODALITY_MULTI_VIEW: Int = 2
 
+comptime _SIMD_W: Int = 8
+comptime _F8 = SIMD[DType.float32, _SIMD_W]
+
 
 @always_inline
 def _gelu(x: Float32) -> Float32:
     # Fast tanh-free sigmoid approximation: x * sigmoid(1.702 * x)
     var s = Float32(1.0) / (Float32(1.0) + exp(Float32(-1.702) * x))
     return x * s
+
+
+@always_inline
+def _rmsnorm_row(
+    src: List[Float32],
+    src_off: Int,
+    norm_w: List[Float32],
+    mut dst: List[Float32],
+    dst_off: Int,
+    d: Int,
+    eps: Float32,
+):
+    if d <= 0:
+        return
+    var ps = src.unsafe_ptr().unsafe_offset(src_off)
+    var pw = norm_w.unsafe_ptr()
+    var pd = dst.unsafe_ptr().unsafe_offset(dst_off)
+
+    var sq_v = _F8(0)
+    var j = 0
+    while j + _SIMD_W <= d:
+        var v = ps.unsafe_load[width=_SIMD_W, alignment=1](j)
+        sq_v += v * v
+        j += _SIMD_W
+    var sq = sq_v.reduce_add()
+    while j < d:
+        var v = ps.unsafe_offset(j).unsafe_load()
+        sq += v * v
+        j += 1
+
+    var inv_rms = Float32(1.0) / sqrt(sq / Float32(d) + eps)
+    var v_inv = _F8(inv_rms)
+    j = 0
+    while j + _SIMD_W <= d:
+        var res = (
+            ps.unsafe_load[width=_SIMD_W, alignment=1](j)
+            * v_inv
+            * pw.unsafe_load[width=_SIMD_W, alignment=1](j)
+        )
+        pd.unsafe_offset(j).unsafe_store[alignment=1](res)
+        j += _SIMD_W
+    while j < d:
+        pd.unsafe_offset(j).unsafe_store(
+            ps.unsafe_offset(j).unsafe_load() * inv_rms * pw.unsafe_offset(j).unsafe_load()
+        )
+        j += 1
+
+
+def _matmul_t_rows[apply_gelu: Bool](
+    x: List[Float32],
+    x_row_off: Int,
+    n_rows: Int,
+    d_in: Int,
+    w: List[Float32],
+    b: List[Float32],
+    d_out: Int,
+    mut out: List[Float32],
+    out_row_off: Int,
+):
+    """SIMD-8 vectorized `out = X[n_rows, d_in] @ W[d_out, d_in]^T + b` (+ optional GELU)."""
+    if n_rows <= 0 or d_out <= 0:
+        return
+    if d_in <= 0:
+        for r in range(n_rows):
+            var ob = (out_row_off + r) * d_out
+            for o in range(d_out):
+                var s = b[o]
+                comptime if apply_gelu:
+                    s = _gelu(s)
+                out[ob + o] = s
+        return
+
+    var px = x.unsafe_ptr()
+    var pw = w.unsafe_ptr()
+    var pb = b.unsafe_ptr()
+    var po = out.unsafe_ptr()
+
+    var r = 0
+    while r + 4 <= n_rows:
+        var xr0 = px.unsafe_offset((x_row_off + r) * d_in)
+        var xr1 = px.unsafe_offset((x_row_off + r + 1) * d_in)
+        var xr2 = px.unsafe_offset((x_row_off + r + 2) * d_in)
+        var xr3 = px.unsafe_offset((x_row_off + r + 3) * d_in)
+        var or0 = po.unsafe_offset((out_row_off + r) * d_out)
+        var or1 = po.unsafe_offset((out_row_off + r + 1) * d_out)
+        var or2 = po.unsafe_offset((out_row_off + r + 2) * d_out)
+        var or3 = po.unsafe_offset((out_row_off + r + 3) * d_out)
+        for o in range(d_out):
+            var wr = pw.unsafe_offset(o * d_in)
+            var a0 = _F8(0)
+            var a1 = _F8(0)
+            var a2 = _F8(0)
+            var a3 = _F8(0)
+            var k = 0
+            while k + _SIMD_W <= d_in:
+                var wv = wr.unsafe_load[width=_SIMD_W, alignment=1](k)
+                a0 += xr0.unsafe_load[width=_SIMD_W, alignment=1](k) * wv
+                a1 += xr1.unsafe_load[width=_SIMD_W, alignment=1](k) * wv
+                a2 += xr2.unsafe_load[width=_SIMD_W, alignment=1](k) * wv
+                a3 += xr3.unsafe_load[width=_SIMD_W, alignment=1](k) * wv
+                k += _SIMD_W
+            var bv = pb.unsafe_offset(o).unsafe_load()
+            var s0 = bv + a0.reduce_add()
+            var s1 = bv + a1.reduce_add()
+            var s2 = bv + a2.reduce_add()
+            var s3 = bv + a3.reduce_add()
+            while k < d_in:
+                var ws = wr.unsafe_offset(k).unsafe_load()
+                s0 += xr0.unsafe_offset(k).unsafe_load() * ws
+                s1 += xr1.unsafe_offset(k).unsafe_load() * ws
+                s2 += xr2.unsafe_offset(k).unsafe_load() * ws
+                s3 += xr3.unsafe_offset(k).unsafe_load() * ws
+                k += 1
+            comptime if apply_gelu:
+                s0 = _gelu(s0)
+                s1 = _gelu(s1)
+                s2 = _gelu(s2)
+                s3 = _gelu(s3)
+            or0.unsafe_offset(o).unsafe_store(s0)
+            or1.unsafe_offset(o).unsafe_store(s1)
+            or2.unsafe_offset(o).unsafe_store(s2)
+            or3.unsafe_offset(o).unsafe_store(s3)
+        r += 4
+
+    while r < n_rows:
+        var xr = px.unsafe_offset((x_row_off + r) * d_in)
+        var orow = po.unsafe_offset((out_row_off + r) * d_out)
+        var o = 0
+        while o + 4 <= d_out:
+            var w0 = pw.unsafe_offset(o * d_in)
+            var w1 = pw.unsafe_offset((o + 1) * d_in)
+            var w2 = pw.unsafe_offset((o + 2) * d_in)
+            var w3 = pw.unsafe_offset((o + 3) * d_in)
+            var a0 = _F8(0)
+            var a1 = _F8(0)
+            var a2 = _F8(0)
+            var a3 = _F8(0)
+            var k = 0
+            while k + _SIMD_W <= d_in:
+                var xv = xr.unsafe_load[width=_SIMD_W, alignment=1](k)
+                a0 += xv * w0.unsafe_load[width=_SIMD_W, alignment=1](k)
+                a1 += xv * w1.unsafe_load[width=_SIMD_W, alignment=1](k)
+                a2 += xv * w2.unsafe_load[width=_SIMD_W, alignment=1](k)
+                a3 += xv * w3.unsafe_load[width=_SIMD_W, alignment=1](k)
+                k += _SIMD_W
+            var s0 = pb.unsafe_offset(o).unsafe_load() + a0.reduce_add()
+            var s1 = pb.unsafe_offset(o + 1).unsafe_load() + a1.reduce_add()
+            var s2 = pb.unsafe_offset(o + 2).unsafe_load() + a2.reduce_add()
+            var s3 = pb.unsafe_offset(o + 3).unsafe_load() + a3.reduce_add()
+            while k < d_in:
+                var xs = xr.unsafe_offset(k).unsafe_load()
+                s0 += xs * w0.unsafe_offset(k).unsafe_load()
+                s1 += xs * w1.unsafe_offset(k).unsafe_load()
+                s2 += xs * w2.unsafe_offset(k).unsafe_load()
+                s3 += xs * w3.unsafe_offset(k).unsafe_load()
+                k += 1
+            comptime if apply_gelu:
+                s0 = _gelu(s0)
+                s1 = _gelu(s1)
+                s2 = _gelu(s2)
+                s3 = _gelu(s3)
+            orow.unsafe_offset(o).unsafe_store(s0)
+            orow.unsafe_offset(o + 1).unsafe_store(s1)
+            orow.unsafe_offset(o + 2).unsafe_store(s2)
+            orow.unsafe_offset(o + 3).unsafe_store(s3)
+            o += 4
+        while o < d_out:
+            var wr = pw.unsafe_offset(o * d_in)
+            var a0 = _F8(0)
+            var a1 = _F8(0)
+            var k = 0
+            while k + _SIMD_W * 2 <= d_in:
+                a0 += xr.unsafe_load[width=_SIMD_W, alignment=1](k) * wr.unsafe_load[width=_SIMD_W, alignment=1](k)
+                a1 += xr.unsafe_load[width=_SIMD_W, alignment=1](k + _SIMD_W) * wr.unsafe_load[width=_SIMD_W, alignment=1](k + _SIMD_W)
+                k += _SIMD_W * 2
+            var acc = a0 + a1
+            while k + _SIMD_W <= d_in:
+                acc += xr.unsafe_load[width=_SIMD_W, alignment=1](k) * wr.unsafe_load[width=_SIMD_W, alignment=1](k)
+                k += _SIMD_W
+            var s = pb.unsafe_offset(o).unsafe_load() + acc.reduce_add()
+            while k < d_in:
+                s += xr.unsafe_offset(k).unsafe_load() * wr.unsafe_offset(k).unsafe_load()
+                k += 1
+            comptime if apply_gelu:
+                s = _gelu(s)
+            orow.unsafe_offset(o).unsafe_store(s)
+            o += 1
+        r += 1
 
 
 @always_inline
@@ -154,41 +345,39 @@ struct Blip3DCondConnector(Copyable, Movable):
         var n_tok = tokens.shape[0] if len(tokens.shape) >= 2 else 0
         var dm = self.cfg.d_model
         var out = List[Float32](length=n_tok * dm, fill=Float32(0.0))
-        if n_tok == 0:
+        if n_tok <= 0 or dm <= 0:
             return out^
 
         var mod_off = max(0, min(2, modality)) * dm
         var v_off = max(0, min(self.cfg.max_views - 1, view_slot)) * dm
-        var normed = List[Float32](length=d_in, fill=Float32(0.0))
-        var hidden = List[Float32](length=dm, fill=Float32(0.0))
+        var batch = min(4, n_tok)
+        var normed = List[Float32](length=batch * d_in, fill=Float32(0.0))
+        var hidden = List[Float32](length=batch * dm, fill=Float32(0.0))
 
-        for t in range(n_tok):
-            var row_off = t * d_in
-            var sq = Float32(0.0)
-            for j in range(d_in):
-                var v = tokens.f[row_off + j]
-                sq += v * v
-            var inv_rms = Float32(1.0) / sqrt(sq / Float32(max(1, d_in)) + self.cfg.eps)
-            for j in range(d_in):
-                normed[j] = tokens.f[row_off + j] * inv_rms * norm_w[j]
+        # Precompute fused output bias: b2 + mod_emb (+ view_emb)
+        var b2_eff = List[Float32](length=dm, fill=Float32(0.0))
+        for o in range(dm):
+            var bv = b2[o] + self.mod_emb[mod_off + o]
+            if add_view:
+                bv += self.view_emb[v_off + o]
+            b2_eff[o] = bv
 
-            for o in range(dm):
-                var acc = b1[o]
-                var w1_row = o * d_in
-                for j in range(d_in):
-                    acc += w1[w1_row + j] * normed[j]
-                hidden[o] = _gelu(acc)
-
-            var out_row = t * dm
-            for o in range(dm):
-                var acc = b2[o]
-                var w2_row = o * dm
-                for j in range(dm):
-                    acc += w2[w2_row + j] * hidden[j]
-                acc += self.mod_emb[mod_off + o]
-                if add_view:
-                    acc += self.view_emb[v_off + o]
-                out[out_row + o] = acc
+        var t = 0
+        while t < n_tok:
+            var chunk = min(batch, n_tok - t)
+            for c in range(chunk):
+                _rmsnorm_row(
+                    tokens.f,
+                    (t + c) * d_in,
+                    norm_w,
+                    normed,
+                    c * d_in,
+                    d_in,
+                    self.cfg.eps,
+                )
+            _matmul_t_rows[True](normed, 0, chunk, d_in, w1, b1, dm, hidden, 0)
+            _matmul_t_rows[False](hidden, 0, chunk, dm, w2, b2_eff, dm, out, t)
+            t += chunk
         return out^
 
     def _pool_visual_tokens(self, view: Tensor) -> Tensor:

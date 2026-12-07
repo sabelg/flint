@@ -1020,6 +1020,44 @@ def _split_poly_by_plane(
             back.append(_BspPoly(b_pts^, poly.plane, poly.tag))
 
 
+def _choose_split_plane(polys: List[_BspPoly]) -> _Plane:
+    """Samples up to 8 candidate planes and picks the one minimizing `abs(front - back) + 2 * splits`."""
+    var n = len(polys)
+    if n <= 1:
+        return polys[0].plane
+    var sample_count = min(n, 8)
+    var best_plane = polys[0].plane
+    var best_score = -1
+    for ci in range(sample_count):
+        var cand_idx = (ci * n) // sample_count
+        var cand = polys[cand_idx].plane
+        var front_cnt = 0
+        var back_cnt = 0
+        var splits = 0
+        for pi in range(n):
+            ref poly = polys[pi]
+            var poly_type = 0
+            for vi in range(len(poly.pts)):
+                var t = cand.n.dot(poly.pts[vi]) - cand.w
+                var pt_type = _BACK if t < -_BSP_EPS else (_FRONT if t > _BSP_EPS else _COPLANAR)
+                poly_type |= pt_type
+                if poly_type == _SPANNING:
+                    break
+            if poly_type == _FRONT:
+                front_cnt += 1
+            elif poly_type == _BACK:
+                back_cnt += 1
+            elif poly_type == _SPANNING:
+                splits += 1
+        var score = abs(front_cnt - back_cnt) + 2 * splits
+        if best_score < 0 or score < best_score:
+            best_score = score
+            best_plane = cand
+            if best_score == 0:
+                break
+    return best_plane
+
+
 struct _BspNode(Copyable, Movable):
     var has_plane: Bool
     var plane: _Plane
@@ -1056,7 +1094,7 @@ struct _BspTree(Copyable, Movable):
         if len(polys) == 0 or depth > 64:
             return
         if not self.nodes[node_idx].has_plane:
-            self.nodes[node_idx].plane = polys[0].plane
+            self.nodes[node_idx].plane = _choose_split_plane(polys)
             self.nodes[node_idx].has_plane = True
         var plane = self.nodes[node_idx].plane
         var coplanar = List[_BspPoly]()

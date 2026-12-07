@@ -365,12 +365,44 @@ def repair_mesh_topology(
     out.base_color = mesh.base_color
     out.roughness = mesh.roughness
     out.metallic = mesh.metallic
+    out.texture = mesh.texture
+    out.normal_orm_texture = mesh.normal_orm_texture
+    out.orm_texture = mesh.orm_texture
+    out.occlusion_texture = mesh.occlusion_texture
+    out.base_texcoord = mesh.base_texcoord
+    out.normal_texcoord = mesh.normal_texcoord
+    out.metal_rough_texcoord = mesh.metal_rough_texcoord
+    out.occlusion_texcoord = mesh.occlusion_texcoord
+    out.occlusion_strength = mesh.occlusion_strength
+    out.emissive_texture = mesh.emissive_texture
+    out.emissive_texcoord = mesh.emissive_texcoord
+    out.emissive_color = mesh.emissive_color
+    out.emissive_strength = mesh.emissive_strength
+    out.clearcoat = mesh.clearcoat
+    out.clearcoat_roughness = mesh.clearcoat_roughness
+    out.specular_factor = mesh.specular_factor
+    out.iridescence = mesh.iridescence
+    out.iridescence_thickness_nm = mesh.iridescence_thickness_nm
+    out.iridescence_ior = mesh.iridescence_ior
+    out.sheen_color = mesh.sheen_color
+    out.sheen_roughness = mesh.sheen_roughness
+    out.skin = mesh.skin
+    out.alpha_mode = mesh.alpha_mode
+    out.alpha_cutoff = mesh.alpha_cutoff
+    out.double_sided = mesh.double_sided
 
     if n_verts == 0 or n_tris == 0:
         return (out^, rep^)
 
     var has_normals = len(mesh.normals) >= n_verts * 3
+    var has_tangents = len(mesh.tangents) >= n_verts * 4
     var has_uvs = len(mesh.texcoords) >= n_verts * 2
+    var has_uvs1 = len(mesh.texcoords1) >= n_verts * 2
+    var has_colors = len(mesh.colors) >= n_verts * 4
+    var has_ao = len(mesh.ao) >= n_verts
+    var has_joints = len(mesh.joints) >= n_verts * 4
+    var has_weights = len(mesh.weights) >= n_verts * 4
+    var has_centers = len(mesh.centers) >= n_verts * 3
     var tol = weld_tol if weld_tol > 1e-9 else Float32(1e-5)
     var inv_tol = 1.0 / Float64(tol)
 
@@ -454,10 +486,65 @@ def repair_mesh_topology(
             out.normals.append(mesh.normals[pb])
             out.normals.append(mesh.normals[pb + 1])
             out.normals.append(mesh.normals[pb + 2])
+        if has_tangents:
+            var tb = sv * 4
+            out.tangents.append(mesh.tangents[tb])
+            out.tangents.append(mesh.tangents[tb + 1])
+            out.tangents.append(mesh.tangents[tb + 2])
+            out.tangents.append(mesh.tangents[tb + 3])
         if has_uvs:
             var ub = sv * 2
             out.texcoords.append(mesh.texcoords[ub])
             out.texcoords.append(mesh.texcoords[ub + 1])
+        if has_uvs1:
+            var ub1 = sv * 2
+            out.texcoords1.append(mesh.texcoords1[ub1])
+            out.texcoords1.append(mesh.texcoords1[ub1 + 1])
+        if has_colors:
+            var cb = sv * 4
+            out.colors.append(mesh.colors[cb])
+            out.colors.append(mesh.colors[cb + 1])
+            out.colors.append(mesh.colors[cb + 2])
+            out.colors.append(mesh.colors[cb + 3])
+        if has_ao:
+            out.ao.append(mesh.ao[sv])
+        if has_joints:
+            var jb = sv * 4
+            out.joints.append(mesh.joints[jb])
+            out.joints.append(mesh.joints[jb + 1])
+            out.joints.append(mesh.joints[jb + 2])
+            out.joints.append(mesh.joints[jb + 3])
+        if has_weights:
+            var wb = sv * 4
+            out.weights.append(mesh.weights[wb])
+            out.weights.append(mesh.weights[wb + 1])
+            out.weights.append(mesh.weights[wb + 2])
+            out.weights.append(mesh.weights[wb + 3])
+        if has_centers:
+            out.centers.append(mesh.centers[pb])
+            out.centers.append(mesh.centers[pb + 1])
+            out.centers.append(mesh.centers[pb + 2])
+
+    if mesh.morph_count > 0 and final_count > 0 and len(mesh.morph_positions) >= mesh.morph_count * n_verts * 3:
+        out.morph_count = mesh.morph_count
+        out.morph_names = mesh.morph_names.copy()
+        var has_morph_normals = len(mesh.morph_normals) >= mesh.morph_count * n_verts * 3
+        out.morph_positions.reserve(mesh.morph_count * final_count * 3)
+        if has_morph_normals:
+            out.morph_normals.reserve(mesh.morph_count * final_count * 3)
+        for mi in range(mesh.morph_count):
+            var m_base = mi * n_verts * 3
+            for wi in range(n_welded):
+                if not used_welded[wi]:
+                    continue
+                var mb = m_base + welded_src[wi] * 3
+                out.morph_positions.append(mesh.morph_positions[mb])
+                out.morph_positions.append(mesh.morph_positions[mb + 1])
+                out.morph_positions.append(mesh.morph_positions[mb + 2])
+                if has_morph_normals:
+                    out.morph_normals.append(mesh.morph_normals[mb])
+                    out.morph_normals.append(mesh.morph_normals[mb + 1])
+                    out.morph_normals.append(mesh.morph_normals[mb + 2])
 
     for k in range(len(kept_tris)):
         out.indices.append(welded_to_final[kept_tris[k]])

@@ -296,12 +296,13 @@ def _to_f32(s: String, fallback: Float32 = Float32(0.0)) -> Float32:
 
 
 def parse_dxf(text: String, name: String = "drawing") -> DxfDocument:
-    """Parses standard ASCII DXF (`TABLES/LAYER` + `ENTITIES`: LINE, LWPOLYLINE, CIRCLE, ARC, TEXT/MTEXT)."""
+    """Parses standard ASCII DXF (`HEADER/$INSUNITS`, `TABLES/LAYER` + `ENTITIES`: LINE, LWPOLYLINE, CIRCLE, ARC, TEXT/MTEXT)."""
     var doc = DxfDocument(name, "mm")
     var lines = _split_lines(text)
     var n_lines = len(lines)
 
     var section = String("")
+    var header_var = String("")
     var in_layer = False
     var cur_layer_name = String("")
     var cur_layer_color = 7
@@ -319,9 +320,11 @@ def parse_dxf(text: String, name: String = "drawing") -> DxfDocument:
 
         if code == 0 and val == "SECTION":
             section = ""
+            header_var = ""
             continue
         if code == 2 and section == "":
             section = val
+            header_var = ""
             continue
         if code == 0 and val == "ENDSEC":
             if in_layer and cur_layer_name.byte_length() > 0:
@@ -331,11 +334,24 @@ def parse_dxf(text: String, name: String = "drawing") -> DxfDocument:
                 doc.entities.append(ent.copy())
                 has_entity = False
             section = ""
+            header_var = ""
             continue
         if code == 0 and val == "EOF":
             break
 
-        if section == "TABLES":
+        if section == "HEADER":
+            if code == 9:
+                header_var = val
+            elif header_var == "$INSUNITS" and code == 70:
+                var insunits = _to_int(val, 4)
+                if insunits == 6:
+                    doc.units = "m"
+                elif insunits == 4:
+                    doc.units = "mm"
+                elif insunits == 5:
+                    doc.units = "cm"
+
+        elif section == "TABLES":
             if code == 0:
                 if in_layer and cur_layer_name.byte_length() > 0:
                     doc.ensure_layer(cur_layer_name, abs(cur_layer_color))
@@ -426,8 +442,13 @@ def export_dxf(doc: DxfDocument) -> String:
     out += _pair(2, "HEADER")
     out += _pair(9, "$ACADVER")
     out += _pair(1, "AC1015")
+    var insunits_code = String("4")
+    if doc.units == "m":
+        insunits_code = "6"
+    elif doc.units == "cm":
+        insunits_code = "5"
     out += _pair(9, "$INSUNITS")
-    out += _pair(70, "6" if doc.units == "m" else "4")
+    out += _pair(70, insunits_code)
     out += _pair(0, "ENDSEC")
 
     out += _pair(0, "SECTION")
@@ -559,7 +580,11 @@ def dxf_to_brep_solids(
     """Extrudes closed DXF polylines & circles (grouping interior cutouts as holes) into watertight `BRepSolid`s."""
     var wires = List[Wire2D]()
     var areas = List[Float32]()
-    var sc = scale_to_m if doc.units == "mm" else Float32(1.0)
+    var sc = Float32(1.0)
+    if doc.units == "mm":
+        sc = scale_to_m
+    elif doc.units == "cm":
+        sc = Float32(0.01)
 
     for i in range(len(doc.entities)):
         ref e = doc.entities[i]
