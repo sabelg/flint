@@ -5,13 +5,15 @@
     from a rigged base `body: NativeMesh` onto an unrigged procedural/AI-generated apparel
     mesh using exact closest-point-on-triangle barycentric projection + optional Laplacian
     weight smoothing across apparel edges.
-  - `attach_rigid_to_bone(prop, bone_index, offset, rot_deg, scale)`: Transforms a rigid
-    weapon/prop mesh into bone-local space and binds 100% weight to `bone_index`.
+  - `attach_rigid_to_bone(prop, [skin,] bone_index, offset, rot_deg, scale, ...)`: Transforms a
+    rigid weapon/prop mesh from bone-local space into mesh bind space (using `bone_bind_world`
+    or `inv(skin.inverse_bind)`) and binds 100% weight to `bone_index` for glTF skinning.
 """
 from std.collections import List
-from std.math import max, min, sqrt
-from flint.assets.model import NativeMesh
-from flint.core.math import Quat, Vec3
+from std.math import abs, max, min, sqrt
+from flint.assets.model import NativeMesh, NativeSkin
+from flint.core.math import Mat4, Quat, Vec3
+from flint.core.transform import trs
 
 
 struct TransferConfig(Copyable, Movable):
@@ -317,6 +319,47 @@ def transfer_skin_weights(
     return rep
 
 
+def _mat4_invert(m: Mat4) -> Tuple[Bool, Mat4]:
+    """General 4x4 Gauss-Jordan matrix inversion in Float64 for numerical stability on IBMs."""
+    var aug = List[Float64](length=32, fill=0.0)
+    for r in range(4):
+        for c in range(4):
+            aug[r * 8 + c] = Float64(m.at(r, c))
+        aug[r * 8 + 4 + r] = 1.0
+
+    for col in range(4):
+        var pivot = col
+        var best = abs(aug[col * 8 + col])
+        for r in range(col + 1, 4):
+            var v = abs(aug[r * 8 + col])
+            if v > best:
+                best = v
+                pivot = r
+        if best < 1.0e-12:
+            return (False, Mat4())
+        if pivot != col:
+            for k in range(8):
+                var tmp = aug[col * 8 + k]
+                aug[col * 8 + k] = aug[pivot * 8 + k]
+                aug[pivot * 8 + k] = tmp
+        var inv_p = 1.0 / aug[col * 8 + col]
+        for k in range(8):
+            aug[col * 8 + k] *= inv_p
+        for r in range(4):
+            if r == col:
+                continue
+            var f = aug[r * 8 + col]
+            if f != 0.0:
+                for k in range(8):
+                    aug[r * 8 + k] -= f * aug[col * 8 + k]
+
+    var inv = Mat4()
+    for r in range(4):
+        for c in range(4):
+            inv.set(r, c, Float32(aug[r * 8 + 4 + c]))
+    return (True, inv^)
+
+
 def attach_rigid_to_bone(
     mut prop: NativeMesh,
     bone_index: Int,
@@ -324,45 +367,122 @@ def attach_rigid_to_bone(
     rot_deg: Vec3 = Vec3(0.0, 0.0, 0.0),
     scale: Vec3 = Vec3(1.0, 1.0, 1.0),
     skin_index: Int = 0,
+    bone_bind_world: Mat4 = Mat4(),
 ):
-    """Transforms a rigid weapon/prop mesh into bone-local space and assigns 100% skin weight
-    to `bone_index` (mirrors FormFrame's `assemble` rigid socket mode)."""
+    """Transforms a rigid weapon/prop mesh from bone-local space into mesh bind space
+    (`bone_bind_world * TRS(offset, rot_deg, scale)`) and assigns 100% skin weight to
+    `bone_index` (mirrors FormFrame's `assemble` rigid socket mode).
+
+    Under glTF 2.0 skinning (`M_skin = W_pose * IBM`), passing the bone's bind-pose transform
+    `bone_bind_world = W_bind` (or `inv(IBM)`) ensures `W_pose * IBM * p_mesh == W_pose * local_trs * p_prop`.
+    Defaults to identity `Mat4()` when the skin uses identity / omitted `inverse_bind`."""
     var vc = len(prop.positions) // 3
     if vc == 0:
         return
     comptime DEG = Float32(0.0174532925)
     var q = Quat.from_euler(rot_deg.x * DEG, rot_deg.y * DEG, rot_deg.z * DEG)
-    var rm = q.to_mat4()
+    var local_m = trs(offset, q, scale)
+    var m = bone_bind_world.multiply(local_m)
     var has_n = len(prop.normals) >= vc * 3
+    var has_t = len(prop.tangents) >= vc * 4
+
+    # Inverse-transpose of upper-left 3x3 (`cof(A) / det(A)`) for exact normal transformation
+    # under non-uniform scale, shear, reflections, and bind-pose transforms.
+    var a00 = Float64(m.at(0, 0)); var a01 = Float64(m.at(0, 1)); var a02 = Float64(m.at(0, 2))
+    var a10 = Float64(m.at(1, 0)); var a11 = Float64(m.at(1, 1)); var a12 = Float64(m.at(1, 2))
+    var a20 = Float64(m.at(2, 0)); var a21 = Float64(m.at(2, 1)); var a22 = Float64(m.at(2, 2))
+    var c00 = a11 * a22 - a12 * a21
+    var c01 = -(a10 * a22 - a12 * a20)
+    var c02 = a10 * a21 - a11 * a20
+    var c10 = -(a01 * a22 - a02 * a21)
+    var c11 = a00 * a22 - a02 * a20
+    var c12 = -(a00 * a21 - a01 * a20)
+    var c20 = a01 * a12 - a02 * a11
+    var c21 = -(a00 * a12 - a02 * a10)
+    var c22 = a00 * a11 - a01 * a10
+    var det = a00 * c00 + a01 * c01 + a02 * c02
+
+    var n00: Float32; var n01: Float32; var n02: Float32
+    var n10: Float32; var n11: Float32; var n12: Float32
+    var n20: Float32; var n21: Float32; var n22: Float32
+    if abs(det) > 1.0e-12:
+        var inv_det = 1.0 / det
+        n00 = Float32(c00 * inv_det); n01 = Float32(c01 * inv_det); n02 = Float32(c02 * inv_det)
+        n10 = Float32(c10 * inv_det); n11 = Float32(c11 * inv_det); n12 = Float32(c12 * inv_det)
+        n20 = Float32(c20 * inv_det); n21 = Float32(c21 * inv_det); n22 = Float32(c22 * inv_det)
+    else:
+        n00 = m.at(0, 0); n01 = m.at(0, 1); n02 = m.at(0, 2)
+        n10 = m.at(1, 0); n11 = m.at(1, 1); n12 = m.at(1, 2)
+        n20 = m.at(2, 0); n21 = m.at(2, 1); n22 = m.at(2, 2)
+    var flip_handedness = det < 0.0
 
     for v in range(vc):
         var b = v * 3
-        var lx = prop.positions[b] * scale.x
-        var ly = prop.positions[b + 1] * scale.y
-        var lz = prop.positions[b + 2] * scale.z
-        var rx = rm.at(0, 0) * lx + rm.at(0, 1) * ly + rm.at(0, 2) * lz + offset.x
-        var ry = rm.at(1, 0) * lx + rm.at(1, 1) * ly + rm.at(1, 2) * lz + offset.y
-        var rz = rm.at(2, 0) * lx + rm.at(2, 1) * ly + rm.at(2, 2) * lz + offset.z
-        prop.positions[b] = rx
-        prop.positions[b + 1] = ry
-        prop.positions[b + 2] = rz
+        var p = m.transform_point(Vec3(prop.positions[b], prop.positions[b + 1], prop.positions[b + 2]))
+        prop.positions[b] = p.x
+        prop.positions[b + 1] = p.y
+        prop.positions[b + 2] = p.z
         if has_n:
             var nx = prop.normals[b]
             var ny = prop.normals[b + 1]
             var nz = prop.normals[b + 2]
-            var rnx = rm.at(0, 0) * nx + rm.at(0, 1) * ny + rm.at(0, 2) * nz
-            var rny = rm.at(1, 0) * nx + rm.at(1, 1) * ny + rm.at(1, 2) * nz
-            var rnz = rm.at(2, 0) * nx + rm.at(2, 1) * ny + rm.at(2, 2) * nz
+            var rnx = n00 * nx + n01 * ny + n02 * nz
+            var rny = n10 * nx + n11 * ny + n12 * nz
+            var rnz = n20 * nx + n21 * ny + n22 * nz
             var nl = sqrt(rnx * rnx + rny * rny + rnz * rnz)
             if nl > Float32(1.0e-6):
                 prop.normals[b] = rnx / nl
                 prop.normals[b + 1] = rny / nl
                 prop.normals[b + 2] = rnz / nl
+        if has_t:
+            var tb = v * 4
+            var tv = m.transform_vector(Vec3(prop.tangents[tb], prop.tangents[tb + 1], prop.tangents[tb + 2]))
+            var tl = tv.length()
+            if tl > Float32(1.0e-6):
+                prop.tangents[tb] = tv.x / tl
+                prop.tangents[tb + 1] = tv.y / tl
+                prop.tangents[tb + 2] = tv.z / tl
+            if flip_handedness:
+                prop.tangents[tb + 3] = -prop.tangents[tb + 3]
 
     prop.joints = List[UInt16](length=vc * 4, fill=UInt16(0))
     prop.weights = List[Float32](length=vc * 4, fill=Float32(0.0))
     prop.skin = skin_index
+    prop.bounds_verts = 0
+    prop.centers.clear()
     var bi = UInt16(max(0, bone_index))
     for v in range(vc):
         prop.joints[v * 4] = bi
         prop.weights[v * 4] = Float32(1.0)
+
+
+def attach_rigid_to_bone(
+    mut prop: NativeMesh,
+    skin: NativeSkin,
+    bone_index: Int,
+    offset: Vec3 = Vec3(0.0, 0.0, 0.0),
+    rot_deg: Vec3 = Vec3(0.0, 0.0, 0.0),
+    scale: Vec3 = Vec3(1.0, 1.0, 1.0),
+    skin_index: Int = 0,
+):
+    """Transforms a rigid prop from bone-local space into mesh bind space using `inv(skin.inverse_bind[bone_index])`
+    and binds 100% skin weight to `bone_index`, so glTF skinning (`W_pose * IBM * p_mesh`) aligns the prop
+    exactly at `W_pose * TRS(offset, rot_deg, scale) * p_prop`."""
+    var bind_world = Mat4()
+    if bone_index >= 0 and (bone_index + 1) * 16 <= len(skin.inverse_bind):
+        var ibm = Mat4()
+        var base = bone_index * 16
+        for k in range(16):
+            ibm.values[k] = skin.inverse_bind[base + k]
+        var inv_res = _mat4_invert(ibm)
+        if inv_res[0]:
+            bind_world = inv_res[1].copy()
+    attach_rigid_to_bone(
+        prop,
+        bone_index=bone_index,
+        offset=offset,
+        rot_deg=rot_deg,
+        scale=scale,
+        skin_index=skin_index,
+        bone_bind_world=bind_world,
+    )

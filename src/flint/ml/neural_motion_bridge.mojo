@@ -16,7 +16,7 @@ leaking any `flint.ml` dependency into `src/flint/anim/`:
 
 from std.atomic import Atomic, Ordering
 from std.collections import List
-from std.math import abs, cos, max, min, sin
+from std.math import cos, isfinite, max, min, sin, sqrt
 from flint.anim.mocap_types import (
     MbQuat,
     MbSkeleton,
@@ -45,19 +45,87 @@ from flint.ml.motionbricks import (
     MbMotion,
     MotionBricks,
 )
-from flint.platform.os import file_size
+from flint.platform.os import env_now, file_size
 
 comptime WORKER_IDLE: Int64 = 0
 comptime WORKER_RUNNING: Int64 = 1
 comptime WORKER_READY: Int64 = 2
 comptime WORKER_ERROR: Int64 = 3
 comptime DEFAULT_WORKER_SLOTS: Int = 8
+comptime MAX_ROOT_STEP_PER_FRAME: Float32 = 1.0
 
 
 @always_inline
 def _smoothstep(t: Float32) -> Float32:
     var u = max(Float32(0.0), min(Float32(1.0), t))
     return u * u * (Float32(3.0) - Float32(2.0) * u)
+
+
+@always_inline
+def _mb_vec3_finite(v: MbVec3) -> Bool:
+    return isfinite(v.x) and isfinite(v.y) and isfinite(v.z)
+
+
+@always_inline
+def _mb_quat_unit(q: MbQuat) -> MbQuat:
+    if not (isfinite(q.x) and isfinite(q.y) and isfinite(q.z) and isfinite(q.w)):
+        return MbQuat.identity()
+    var l2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w
+    if not isfinite(l2) or l2 < Float32(1.0e-12):
+        return MbQuat.identity()
+    var inv = Float32(1.0) / sqrt(l2)
+    var n = MbQuat(q.x * inv, q.y * inv, q.z * inv, q.w * inv)
+    if not (isfinite(n.x) and isfinite(n.y) and isfinite(n.z) and isfinite(n.w)):
+        return MbQuat.identity()
+    return n
+
+
+@always_inline
+def _mb_quat_canonical(q: MbQuat) -> MbQuat:
+    var u = _mb_quat_unit(q)
+    if u.w < Float32(0.0):
+        return MbQuat(-u.x, -u.y, -u.z, -u.w)
+    return u
+
+
+@always_inline
+def _mb_quat_align(q: MbQuat, ref_q: MbQuat) -> MbQuat:
+    var u = _mb_quat_unit(q)
+    var r = _mb_quat_unit(ref_q)
+    if u.x * r.x + u.y * r.y + u.z * r.z + u.w * r.w < Float32(0.0):
+        return MbQuat(-u.x, -u.y, -u.z, -u.w)
+    return u
+
+
+@always_inline
+def _clamp_root_step(dp: MbVec3) -> MbVec3:
+    if not _mb_vec3_finite(dp):
+        return MbVec3(0.0, 0.0, 0.0)
+    var mag = dp.length()
+    if not isfinite(mag) or mag <= MAX_ROOT_STEP_PER_FRAME:
+        return dp
+    return dp * (MAX_ROOT_STEP_PER_FRAME / mag)
+
+
+def _sanitize_target_sequence(
+    targets: List[List[MbXform]],
+    ref_pose: List[MbXform],
+) -> List[List[MbXform]]:
+    """Normalize and hemisphere-align a target pose sequence sequentially from `ref_pose`."""
+    var out = List[List[MbXform]](capacity=len(targets))
+    for f in range(len(targets)):
+        var prev = out[f - 1].copy() if f > 0 else ref_pose.copy()
+        var nj = len(targets[f])
+        var n_prev = len(prev)
+        var clean = List[MbXform](capacity=nj)
+        for j in range(nj):
+            var p = targets[f][j].p
+            if not _mb_vec3_finite(p):
+                p = prev[j].p if (j < n_prev and _mb_vec3_finite(prev[j].p)) else MbVec3(0.0, 0.0, 0.0)
+            var q = _mb_quat_align(targets[f][j].q, prev[j].q) if j < n_prev else _mb_quat_canonical(targets[f][j].q)
+            clean.append(MbXform(p, q))
+        out.append(clean^)
+    return out^
 
 
 def make_default_soma_skeleton() -> MbSkeleton:
@@ -127,7 +195,10 @@ def mb_motion_to_neural_clip(
     generation_id: UInt64,
     from_neural_model: Bool = True,
 ) -> NeuralMotionClip:
-    """Convert `flint.ml.motionbricks.MbMotion` into a pure-anim `NeuralMotionClip`."""
+    """Convert `flint.ml.motionbricks.MbMotion` into a pure-anim `NeuralMotionClip`.
+
+    Normalizes all quaternions and enforces temporal hemisphere continuity across frames.
+    """
     var clip = NeuralMotionClip(MB_SAMPLE_RATE)
     clip.generation_id = generation_id
     clip.from_neural_model = from_neural_model
@@ -138,6 +209,7 @@ def mb_motion_to_neural_clip(
             clip.contacts.append(motion.contacts[f])
         else:
             clip.contacts.append(SIMD[DType.float32, 4](0.0))
+    clip.sanitize_quaternions()
     return clip^
 
 
@@ -150,8 +222,9 @@ def synthesize_procedural_inbetween(
     """Deterministic procedural SOMA inbetweening fallback when ONNX weights are absent.
 
     Produces a smooth 30 Hz motion window bridging `context[-1]` -> `target[0]` with
-    C1 velocity-matched Hermite root translation, `quat_slerp` joint rotations, and
-    gait-phase 4-channel foot contact curves `[LeftFoot, LeftToeBase, RightFoot, RightToeBase]`.
+    exact C1 velocity-matched Hermite root translation, normalized & hemisphere-aligned
+    `quat_slerp` joint rotations, and gait-phase 4-channel foot contact curves
+    `[LeftFoot, LeftToeBase, RightFoot, RightToeBase]`.
     """
     var clip = NeuralMotionClip(NEURAL_SAMPLE_RATE)
     clip.generation_id = generation_id
@@ -159,45 +232,68 @@ def synthesize_procedural_inbetween(
     if len(context) == 0 or len(target) == 0:
         return clip^
 
-    var start_pose = context[len(context) - 1].copy()
-    var end_pose = target[0].copy()
-    var nj = len(start_pose)
+    ref raw_start = context[len(context) - 1]
+    ref raw_end = target[0]
+    var nj = len(raw_start)
+    if nj == 0:
+        return clip^
     var frames = max(6, min(58, num_frames))
 
-    # Estimate entry root velocity from last two context poses (for C1 Hermite continuity)
-    var v0 = MbVec3(0.0, 0.0, 0.0)
-    if len(context) >= 2 and len(context[len(context) - 2]) > 0 and nj > 0:
-        var prev_p = context[len(context) - 2][0].p
-        v0 = (start_pose[0].p - prev_p) * Float32(frames - 1)
-    var v1 = MbVec3(0.0, 0.0, 0.0)
-    if len(target) >= 2 and len(target[1]) > 0 and len(end_pose) > 0:
-        v1 = (target[1][0].p - end_pose[0].p) * Float32(frames - 1)
+    # Normalize start & end poses and align end quaternions to start's hemisphere
+    var start_pose = List[MbXform](capacity=nj)
+    var end_pose = List[MbXform](capacity=nj)
+    for j in range(nj):
+        var sp = raw_start[j].p if _mb_vec3_finite(raw_start[j].p) else MbVec3(0.0, 0.0, 0.0)
+        var sq = _mb_quat_unit(raw_start[j].q)
+        start_pose.append(MbXform(sp, sq))
+        if j < len(raw_end):
+            var ep = raw_end[j].p if _mb_vec3_finite(raw_end[j].p) else sp
+            var eq = _mb_quat_align(raw_end[j].q, sq)
+            end_pose.append(MbXform(ep, eq))
+        else:
+            end_pose.append(MbXform(sp, sq))
 
-    var p0 = start_pose[0].p if nj > 0 else MbVec3(0.0, 0.0, 0.0)
-    var p1 = end_pose[0].p if len(end_pose) > 0 else p0
+    # Exact C1 Hermite root tangents: P'(0) = dp_in * (frames - 1), P'(1) = dp_out * (frames - 1)
+    var dt_frames = Float32(frames - 1)
+    var v0 = MbVec3(0.0, 0.0, 0.0)
+    if len(context) >= 2 and len(context[len(context) - 2]) > 0:
+        var prev_p = context[len(context) - 2][0].p
+        if _mb_vec3_finite(prev_p):
+            v0 = _clamp_root_step(start_pose[0].p - prev_p) * dt_frames
+    var v1 = MbVec3(0.0, 0.0, 0.0)
+    if len(target) >= 2 and len(target[1]) > 0:
+        var next_p = target[1][0].p
+        if _mb_vec3_finite(next_p):
+            v1 = _clamp_root_step(next_p - end_pose[0].p) * dt_frames
+
+    var p0 = start_pose[0].p
+    var p1 = end_pose[0].p
     var travel = (p1 - p0).length()
+    var bob_scale = _smoothstep((travel - Float32(0.05)) / Float32(0.15))
 
     for f in range(frames):
-        var t = Float32(f) / Float32(frames - 1)
+        var t = Float32(f) / dt_frames
         var s = _smoothstep(t)
-        # Cubic Hermite basis for root position
+        # Cubic Hermite basis for root position (exact C1 velocity continuity at t=0 and t=1)
         var t2 = t * t
         var t3 = t2 * t
         var h00 = Float32(2.0) * t3 - Float32(3.0) * t2 + Float32(1.0)
         var h10 = t3 - Float32(2.0) * t2 + t
         var h01 = Float32(-2.0) * t3 + Float32(3.0) * t2
         var h11 = t3 - t2
-        var root_p = p0 * h00 + v0 * (h10 * Float32(0.25)) + p1 * h01 + v1 * (h11 * Float32(0.25))
-        # Subtle locomotion vertical bob proportional to horizontal stride
-        if travel > Float32(0.05):
-            root_p.y += Float32(0.025) * abs(sin(t * Float32(6.2831853)))
+        var root_p = p0 * h00 + v0 * h10 + p1 * h01 + v1 * h11
+        # C1-smooth locomotion vertical bob (zero value & zero slope at t=0, 0.5, 1.0)
+        if bob_scale > Float32(0.0):
+            var sp_bob = sin(t * Float32(6.2831853))
+            root_p.y += Float32(0.025) * bob_scale * (sp_bob * sp_bob)
 
         var frame_pose = List[MbXform](capacity=nj)
         for j in range(nj):
             var a = start_pose[j]
-            var b = end_pose[j] if j < len(end_pose) else a
+            var b = end_pose[j]
             var pos = root_p if j == 0 else _lerp3(a.p, b.p, s)
-            var rot = quat_slerp(a.q, b.q, s)
+            var ref_q = clip.poses[f - 1][j].q if f > 0 else a.q
+            var rot = _mb_quat_align(quat_slerp(a.q, b.q, s), ref_q)
             frame_pose.append(MbXform(pos, rot))
         clip.poses.append(frame_pose^)
 
@@ -262,6 +358,8 @@ def _run_motionbricks_job(ctx_addr: Int, _chunk: Int):
             var motion = mb.generate(box.context_poses, box.target_poses, box.cfg)
             if motion.num_frames() > 0:
                 box.result_clip = mb_motion_to_neural_clip(motion, box.generation_id, True)
+                if len(box.context_poses) > 0:
+                    box.result_clip.sanitize_quaternions(box.context_poses[len(box.context_poses) - 1])
                 box.last_error = String()
                 box.status.store[ordering=Ordering.RELEASE](WORKER_READY)
                 return
@@ -350,6 +448,25 @@ struct MotionBricksWorker(Movable):
         return MotionBricksWorker(skeleton, fallback_frames, max_slots)
 
     @staticmethod
+    def auto_load(
+        skeleton: MbSkeleton,
+        preferred_path: String = "",
+        use_gpu: Bool = True,
+        fallback_frames: Int = 26,
+        max_slots: Int = DEFAULT_WORKER_SLOTS,
+    ) -> MotionBricksWorker:
+        """Loads ONNX MotionBricks weights if present (`preferred_path`, `FLINT_MOTIONBRICKS_ONNX`,
+        or `models/mmm_v6_soma_fp32.onnx`), otherwise falls back cleanly to deterministic procedural."""
+        var cand = preferred_path
+        if cand.byte_length() == 0:
+            cand = env_now("FLINT_MOTIONBRICKS_ONNX")
+        if cand.byte_length() == 0 and file_size("models/mmm_v6_soma_fp32.onnx") > 0:
+            cand = String("models/mmm_v6_soma_fp32.onnx")
+        if cand.byte_length() > 0 and file_size(cand) > 0:
+            return Self.load(cand, skeleton, use_gpu, fallback_frames, max_slots)
+        return Self.procedural(skeleton, fallback_frames, max_slots)
+
+    @staticmethod
     def load(
         onnx_path: String,
         skeleton: MbSkeleton,
@@ -415,8 +532,11 @@ struct MotionBricksWorker(Movable):
         var pinned_model = self.model_addr()
         ref box = self.box_store[slot]
         box.owner_entity_bits = entity_bits
-        box.context_poses = comp.ordered_context()
-        box.target_poses = req.target_poses.copy()
+        box.context_poses = comp.refill_context()
+        if len(box.context_poses) > 0:
+            box.target_poses = _sanitize_target_sequence(req.target_poses, box.context_poses[len(box.context_poses) - 1])
+        else:
+            box.target_poses = _sanitize_target_sequence(req.target_poses, List[MbXform]())
         box.cfg = MbConfig()
         box.cfg.correct_endpoints = req.preserve_endpoints
         box.cfg.heading_x = req.desired_heading_x

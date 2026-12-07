@@ -28,7 +28,7 @@ Upgrades in Flint v4:
 from std.math import sqrt, floor, isfinite
 from flint.core.detmath import det_exp, det_atan2, det_sin, det_cos, PI
 from flint.core.math import Vec3
-from flint.core.transform import Quat
+from flint.core.transform import Quat, trs
 from flint.core.serial import BlobWriter, BlobReader, fourcc
 from flint.core.ik import cross, dot, safe_normalized, angle_axis
 from flint.assets.model import NativeModel
@@ -201,6 +201,7 @@ struct GetupChoice(Copyable, ImplicitlyCopyable, Movable):
 struct Ragdoll(Copyable, Movable):
     var handle: Int
     var nodes: List[Int]       # the model node of each particle (-1: missing)
+    var first_child: List[Int] # pre-indexed first mapped child joint per joint (-1: leaf)
     var mesh: ParticleMesh
     var particle: List[Int]    # each joint's particle in the mesh (-1: missing)
     var weight: List[Float32]  # per joint: how far its bone follows the ragdoll
@@ -229,6 +230,7 @@ struct Ragdoll(Copyable, Movable):
     def __init__(out self):
         self.handle = -1
         self.nodes = List[Int]()
+        self.first_child = List[Int]()
         self.mesh = ParticleMesh()
         self.particle = List[Int]()
         self.weight = List[Float32]()
@@ -256,22 +258,40 @@ struct Ragdoll(Copyable, Movable):
     def bound(self) -> Bool:
         return len(self.nodes) > 0 and self.nodes[0] >= 0
 
+    def _rebuild_first_child(mut self):
+        """Pre-indexes each joint's first mapped child joint for O(1) lookup in `drive`."""
+        var parents = ragdoll_parents()
+        var n = len(self.nodes)
+        var fc = List[Int](length=n, fill=-1)
+        for j in range(min(len(parents), n)):
+            var p = parents[j]
+            if p >= 0 and p < n and self.nodes[j] >= 0 and fc[p] < 0:
+                fc[p] = j
+        self.first_child = fc^
+
     def bind(mut self, mut model: NativeModel, handle: Int):
         """The joints of this model (another model of the same rig keeps the state)."""
         if handle == self.handle:
             return
         self.handle = handle
+        var name_to_node = Dict[String, Int]()
+        for idx in range(len(model.nodes)):
+            if model.nodes[idx].name not in name_to_node:
+                name_to_node[model.nodes[idx].name] = idx
         var names = ragdoll_joints()
-        var nodes = List[Int]()
+        var nodes = List[Int](capacity=len(names))
         for name in names:
-            nodes.append(model.find_node(name))
+            var found = name_to_node.get(name)
+            nodes.append(found.value() if found else -1)
         var same = len(nodes) == len(self.nodes)
         if same:
             for i in range(len(nodes)):
                 if nodes[i] != self.nodes[i]:
                     same = False
         self.nodes = nodes^
-        self.root = model.find_node("Root")
+        var root_found = name_to_node.get(String("Root"))
+        self.root = root_found.value() if root_found else -1
+        self._rebuild_first_child()
         model.ensure_parents()
         if not same:
             self.ready = False
@@ -467,7 +487,8 @@ struct Ragdoll(Copyable, Movable):
 
     def drive(mut self, mut model: NativeModel, placement: Placement):
         """The bones toward the particles, parents first, each by its weight."""
-        var parents = ragdoll_parents()
+        if len(self.first_child) != len(self.nodes):
+            self._rebuild_first_child()
         # Pelvis: its place, then its frame from the spine and the hips.
         var w0 = self.weight[0]
         if w0 > 0 and self.particle[0] >= 0:
@@ -481,12 +502,8 @@ struct Ragdoll(Copyable, Movable):
             if i == 3:
                 self.turn_frame(model, placement, 3, 4, 6, 9, self.weight[3])
                 continue
-            # The bone at joint i points at its first child joint.
-            var child = -1
-            for j in range(len(parents)):
-                if parents[j] == i and self.nodes[j] >= 0:
-                    child = j
-                    break
+            # The bone at joint i points at its first child joint (O(1) pre-indexed).
+            var child = self.first_child[i]
             if child < 0:
                 continue
             var head = model.global_position(self.nodes[i])
@@ -915,6 +932,9 @@ struct ArticulatedRagdoll(Copyable, Movable):
     var obb_colliders: List[RagdollObbCollider]
     var skel_parents: List[Int]
     var skel_topo_order: List[Int]
+    var bone_to_limb: Dict[Int, Int]
+    var node_to_limb: List[Int]
+    var write_bone_to_limb: List[Int]
     var rest_pose: Pose
     var pelvis_rest_global_rot: Quat
     # Environment & solver settings
@@ -945,6 +965,9 @@ struct ArticulatedRagdoll(Copyable, Movable):
         self.obb_colliders = List[RagdollObbCollider]()
         self.skel_parents = List[Int]()
         self.skel_topo_order = List[Int]()
+        self.bone_to_limb = Dict[Int, Int]()
+        self.node_to_limb = List[Int]()
+        self.write_bone_to_limb = List[Int]()
         self.rest_pose = Pose()
         self.pelvis_rest_global_rot = Quat()
         self.gravity = Vec3(0.0, -9.81, 0.0)
@@ -970,6 +993,69 @@ struct ArticulatedRagdoll(Copyable, Movable):
     def limb_count(self) -> Int:
         return len(self.limbs)
 
+    def _rebuild_bone_limb_map(mut self):
+        """Rebuilds O(1) bone-node -> limb lookup tables (`bone_to_limb`, `node_to_limb`, `write_bone_to_limb`)."""
+        self.bone_to_limb.clear()
+        var max_bn = -1
+        for i in range(len(self.limbs)):
+            var bn = self.limbs[i].bone_node
+            if bn >= 0:
+                if bn not in self.bone_to_limb:
+                    self.bone_to_limb[bn] = i
+                if bn < 65536 and bn > max_bn:
+                    max_bn = bn
+
+        var n_par = len(self.skel_parents)
+        var w_len = max(n_par, max_bn + 1)
+        if w_len > 65536:
+            w_len = 65536
+        self.write_bone_to_limb = List[Int](length=w_len, fill=-1)
+        for i in range(len(self.limbs)):
+            var bn = self.limbs[i].bone_node
+            if bn >= 0 and bn < w_len:
+                self.write_bone_to_limb[bn] = i
+
+        self.node_to_limb = List[Int](length=n_par, fill=-1)
+        if n_par == 0 or len(self.bone_to_limb) == 0:
+            return
+        var computed = List[Bool](length=n_par, fill=False)
+        if len(self.skel_topo_order) == n_par:
+            for idx in range(n_par):
+                var u = self.skel_topo_order[idx]
+                if u < 0 or u >= n_par:
+                    continue
+                var direct = self.bone_to_limb.get(u)
+                if direct:
+                    self.node_to_limb[u] = direct.value()
+                    computed[u] = True
+                else:
+                    var p = self.skel_parents[u]
+                    if p >= 0 and p < n_par and computed[p]:
+                        self.node_to_limb[u] = self.node_to_limb[p]
+                        computed[u] = True
+                    else:
+                        var cur = p
+                        var guard = 1
+                        while cur >= 0 and cur < n_par and guard < 128:
+                            var anc = self.bone_to_limb.get(cur)
+                            if anc:
+                                self.node_to_limb[u] = anc.value()
+                                break
+                            cur = self.skel_parents[cur]
+                            guard += 1
+                        computed[u] = True
+        else:
+            for u in range(n_par):
+                var cur = u
+                var guard = 0
+                while cur >= 0 and cur < n_par and guard < 128:
+                    var anc = self.bone_to_limb.get(cur)
+                    if anc:
+                        self.node_to_limb[u] = anc.value()
+                        break
+                    cur = self.skel_parents[cur]
+                    guard += 1
+
     def bind_skeleton(mut self, model: NativeModel):
         """Caches the skeleton's topological hierarchy and rest pose for re-rooting & IK."""
         var skel = SkeletonInstance(len(model.nodes))
@@ -977,6 +1063,7 @@ struct ArticulatedRagdoll(Copyable, Movable):
         self.skel_parents = skel.parents.copy()
         self.skel_topo_order = skel.topo_order.copy()
         self.rest_pose.rest(model)
+        self._rebuild_bone_limb_map()
 
     def add_limb(mut self, limb_def: ArticulatedLimbDef) -> Int:
         """Appends a configured `ArticulatedLimbDef` (root limb first, parents before children)."""
@@ -991,6 +1078,7 @@ struct ArticulatedRagdoll(Copyable, Movable):
         self.states.append(st)
         if idx == 0 and limb_def.bone_node >= 0 and limb_def.bone_node < self.rest_pose.count():
             self.pelvis_rest_global_rot = _pose_global_rot(self.rest_pose, self.skel_parents, limb_def.bone_node)
+        self._rebuild_bone_limb_map()
         return idx
 
     def add_limb_from_model(
@@ -1106,19 +1194,13 @@ struct ArticulatedRagdoll(Copyable, Movable):
         self.still_seconds = Float32(0.0)
 
     def limb_for_bone(self, bone_node: Int) -> Int:
-        """Finds the limb index mapped to `bone_node` (or nearest mapped ancestor bone)."""
-        var cur = bone_node
-        var guard = 0
-        while cur >= 0 and guard < 128:
-            for i in range(len(self.limbs)):
-                if self.limbs[i].bone_node == cur:
-                    return i
-            if cur < len(self.skel_parents):
-                cur = self.skel_parents[cur]
-            else:
-                break
-            guard += 1
-        return -1
+        """Finds the limb index mapped to `bone_node` (or nearest mapped ancestor bone) in O(1)."""
+        if bone_node < 0:
+            return -1
+        if bone_node < len(self.node_to_limb):
+            return self.node_to_limb[bone_node]
+        var direct = self.bone_to_limb.get(bone_node)
+        return direct.value() if direct else -1
 
     def _refresh_inertias(mut self):
         for i in range(len(self.limbs)):
@@ -1131,6 +1213,30 @@ struct ArticulatedRagdoll(Copyable, Movable):
     def set_target_pose(mut self, anim_pose: Pose, root_world_yaw_rad: Float32 = 0.0):
         """Updates every limb's desired Active-PD target joint rotation from `anim_pose`."""
         var q_world_yaw = angle_axis(root_world_yaw_rad, Vec3(0.0, 1.0, 0.0))
+        var n_pose = anim_pose.count()
+        if n_pose > 0 and len(self.skel_topo_order) == n_pose and len(self.skel_parents) == n_pose:
+            var global_rots = List[Quat](length=n_pose, fill=Quat())
+            for idx in range(n_pose):
+                var u = self.skel_topo_order[idx]
+                if u < 0 or u >= n_pose:
+                    continue
+                var p_node = self.skel_parents[u]
+                if p_node >= 0 and p_node < n_pose:
+                    global_rots[u] = global_rots[p_node].multiply(anim_pose.r[u]).normalized()
+                else:
+                    global_rots[u] = anim_pose.r[u].normalized()
+            for i in range(len(self.limbs)):
+                var def_i = self.limbs[i]
+                var u = def_i.bone_node
+                var q_u = global_rots[u] if (u >= 0 and u < n_pose) else Quat()
+                if def_i.parent_limb < 0:
+                    self.target_root_world_rot = q_world_yaw.multiply(q_u).normalized()
+                    self.states[i].target_local_rot = q_u
+                else:
+                    var p_node = self.limbs[def_i.parent_limb].bone_node
+                    var q_p = global_rots[p_node] if (p_node >= 0 and p_node < n_pose) else Quat()
+                    self.states[i].target_local_rot = q_p.conjugate().multiply(q_u).normalized()
+            return
         for i in range(len(self.limbs)):
             var def_i = self.limbs[i]
             var q_u = _pose_global_rot(anim_pose, self.skel_parents, def_i.bone_node)
@@ -1695,34 +1801,61 @@ struct ArticulatedRagdoll(Copyable, Movable):
         model: NativeModel,
         placement: Placement,
     ):
-        """Writes all simulated 6-DOF limb transforms back into `skel.pose` & `world_matrices`."""
+        """Writes all simulated 6-DOF limb transforms back into `skel.pose` & `world_matrices`
+        in a single O(N) topological pass with O(1) pre-indexed bone->limb lookup."""
         skel.ensure_topology(model)
-        if len(self.limbs) == 0:
+        if len(self.limbs) == 0 or skel.node_count == 0:
             return
+        if skel.pose.count() != skel.node_count:
+            skel.pose.resize(skel.node_count)
         var q_place = angle_axis(placement.yaw * DEG, Vec3(0.0, 1.0, 0.0))
         var q_place_inv = q_place.conjugate()
 
-        for i in range(len(self.limbs)):
-            var def_i = self.limbs[i]
-            var u = def_i.bone_node
-            if u < 0 or u >= skel.node_count:
+        var n = skel.node_count
+        var w_len = len(self.write_bone_to_limb)
+        var global_rots = List[Quat](length=n, fill=Quat())
+        for idx in range(n):
+            var u = skel.topo_order[idx]
+            if u < 0 or u >= n:
                 continue
-            var pivot_w = self.states[i].joint_pivot_world(def_i.local_com_offset, self.scale)
-            var pivot_m = placement.to_model(pivot_w)
-            var rot_m = q_place_inv.multiply(self.states[i].rotation).normalized()
-
             var p_node = skel.parents[u]
-            if p_node < 0:
-                if def_i.parent_limb < 0:
-                    skel.pose.t[u] = pivot_m
-                skel.pose.r[u] = rot_m
+            var limb_idx = self.write_bone_to_limb[u] if u < w_len else -1
+            if limb_idx < 0 and u >= w_len:
+                var overflow = self.bone_to_limb.get(u)
+                if overflow:
+                    limb_idx = overflow.value()
+            if limb_idx >= 0 and limb_idx < len(self.limbs):
+                var def_i = self.limbs[limb_idx]
+                var pivot_w = self.states[limb_idx].joint_pivot_world(def_i.local_com_offset, self.scale)
+                var pivot_m = placement.to_model(pivot_w)
+                var rot_m = q_place_inv.multiply(self.states[limb_idx].rotation).normalized()
+                if p_node < 0 or p_node >= n:
+                    if def_i.parent_limb < 0:
+                        skel.pose.t[u] = pivot_m
+                    skel.pose.r[u] = rot_m
+                    global_rots[u] = rot_m
+                else:
+                    var gp_rot = global_rots[p_node]
+                    if def_i.parent_limb < 0:
+                        var gp_pos = Vec3(
+                            skel.world_matrices[p_node].at(0, 3),
+                            skel.world_matrices[p_node].at(1, 3),
+                            skel.world_matrices[p_node].at(2, 3),
+                        )
+                        skel.pose.t[u] = gp_rot.conjugate().rotate(pivot_m - gp_pos)
+                    skel.pose.r[u] = gp_rot.conjugate().multiply(rot_m).normalized()
+                    global_rots[u] = gp_rot.multiply(skel.pose.r[u]).normalized()
             else:
-                var gp_rot = skel.global_rotation(p_node)
-                var gp_pos = skel.global_position(p_node)
-                if def_i.parent_limb < 0:
-                    skel.pose.t[u] = gp_rot.conjugate().rotate(pivot_m - gp_pos)
-                skel.pose.r[u] = gp_rot.conjugate().multiply(rot_m).normalized()
-            skel.update_matrices(model)
+                if p_node < 0 or p_node >= n:
+                    global_rots[u] = skel.pose.r[u].normalized()
+                else:
+                    global_rots[u] = global_rots[p_node].multiply(skel.pose.r[u]).normalized()
+
+            var local = trs(skel.pose.t[u], skel.pose.r[u], skel.pose.s[u])
+            if p_node >= 0 and p_node < n:
+                skel.world_matrices[u] = skel.world_matrices[p_node].multiply(local)
+            else:
+                skel.world_matrices[u] = local^
 
     def pose_in_frame(self, root_pos: Vec3, root_yaw: Float32, base_pose: Pose) -> Pose:
         """Reconstructs a full `Pose` matching the current world ragdoll state when
@@ -1736,6 +1869,42 @@ struct ArticulatedRagdoll(Copyable, Movable):
         var q_root = angle_axis(root_yaw, Vec3(0.0, 1.0, 0.0))
         var q_root_inv = q_root.conjugate()
         var inv_scale = Float32(1.0) / max(Float32(0.01), self.scale)
+
+        if len(self.skel_topo_order) == count and len(self.skel_parents) == count:
+            var w_len = len(self.write_bone_to_limb)
+            var global_rots = List[Quat](length=count, fill=Quat())
+            var global_pos = List[Vec3](length=count, fill=Vec3())
+            for idx in range(count):
+                var u = self.skel_topo_order[idx]
+                if u < 0 or u >= count:
+                    continue
+                var p_node = self.skel_parents[u]
+                var limb_idx = self.write_bone_to_limb[u] if u < w_len else -1
+                if limb_idx < 0 and u >= w_len:
+                    var overflow = self.bone_to_limb.get(u)
+                    if overflow:
+                        limb_idx = overflow.value()
+                if limb_idx >= 0 and limb_idx < len(self.limbs):
+                    var def_i = self.limbs[limb_idx]
+                    var pivot_w = self.states[limb_idx].joint_pivot_world(def_i.local_com_offset, self.scale)
+                    var pivot_m = q_root_inv.rotate(pivot_w - root_pos) * inv_scale
+                    var rot_m = q_root_inv.multiply(self.states[limb_idx].rotation).normalized()
+                    if p_node < 0 or p_node >= count:
+                        if def_i.parent_limb < 0:
+                            out.t[u] = pivot_m
+                        out.r[u] = rot_m
+                    else:
+                        var gp_rot = global_rots[p_node]
+                        if def_i.parent_limb < 0:
+                            out.t[u] = gp_rot.conjugate().rotate(pivot_m - global_pos[p_node])
+                        out.r[u] = gp_rot.conjugate().multiply(rot_m).normalized()
+                if p_node < 0 or p_node >= count:
+                    global_rots[u] = out.r[u].normalized()
+                    global_pos[u] = out.t[u]
+                else:
+                    global_rots[u] = global_rots[p_node].multiply(out.r[u]).normalized()
+                    global_pos[u] = global_pos[p_node] + global_rots[p_node].rotate(out.t[u])
+            return out^
 
         for i in range(len(self.limbs)):
             var def_i = self.limbs[i]
@@ -1753,8 +1922,8 @@ struct ArticulatedRagdoll(Copyable, Movable):
                 out.r[u] = rot_m
             else:
                 var gp_rot = _pose_global_rot(out, self.skel_parents, p_node)
-                var gp_pos = pose_position(out, self.skel_parents, p_node)
                 if def_i.parent_limb < 0:
+                    var gp_pos = pose_position(out, self.skel_parents, p_node)
                     out.t[u] = gp_rot.conjugate().rotate(pivot_m - gp_pos)
                 out.r[u] = gp_rot.conjugate().multiply(rot_m).normalized()
         return out^
@@ -2092,3 +2261,4 @@ struct ArticulatedRagdoll(Copyable, Movable):
                     raise Error("ragdoll blob: bone_node index out of range")
             elif bn < -1:
                 raise Error("ragdoll blob: negative bone_node index")
+        self._rebuild_bone_limb_map()

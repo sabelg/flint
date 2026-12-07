@@ -349,7 +349,7 @@ def _normalize_top4_weights(
     for pi in range(len(pairs_j)):
         var w = pairs_w[pi]
         var j = pairs_j[pi]
-        if w <= Float32(1.0e-6):
+        if not isfinite(w) or w <= Float32(1.0e-6):
             continue
         # Merge into existing slot if same joint
         var merged = False
@@ -370,7 +370,7 @@ def _normalize_top4_weights(
 
     var total = best_w[0] + best_w[1] + best_w[2] + best_w[3]
     var base = v_idx * 4
-    if total > Float32(1.0e-7):
+    if isfinite(total) and total > Float32(1.0e-7):
         var inv = Float32(1.0) / total
         for k in range(4):
             joints[base + k] = UInt16(best_j[k])
@@ -381,58 +381,9 @@ def _normalize_top4_weights(
             weights[base + k] = Float32(1.0) if k == 0 else Float32(0.0)
 
 
-def weld_uv_seam_weights(mut mesh: NativeMesh, pos_tol: Float32 = 0.0005) -> Int:
-    """Unifies skin weights across coincident UV-seam vertices so seams never crack during skinning."""
-    var vc = mesh.vertex_count()
-    if vc == 0 or len(mesh.joints) < vc * 4 or len(mesh.weights) < vc * 4:
-        return 0
-    var inv_q = Float32(1.0) / max(Float32(1.0e-5), pos_tol)
-    var buckets = Dict[UInt64, List[Int]]()
-    for v in range(vc):
-        var qx = Int64(floor(Float64(mesh.positions[v * 3 + 0] * inv_q) + 0.5))
-        var qy = Int64(floor(Float64(mesh.positions[v * 3 + 1] * inv_q) + 0.5))
-        var qz = Int64(floor(Float64(mesh.positions[v * 3 + 2] * inv_q) + 0.5))
-        var h = (UInt64(qx) * UInt64(73856093)) ^ (UInt64(qy) * UInt64(19349663)) ^ (UInt64(qz) * UInt64(83492791))
-        var existing = buckets.get(h)
-        if existing:
-            var lst = existing.value().copy()
-            lst.append(v)
-            buckets[h] = lst^
-        else:
-            var lst = List[Int]()
-            lst.append(v)
-            buckets[h] = lst^
-
-    var welded = 0
-    for item in buckets.items():
-        ref grp = item.value
-        if len(grp) < 2:
-            continue
-        # Check if any weights differ within the group
-        var v0 = grp[0]
-        var diff = False
-        for gi in range(1, len(grp)):
-            var vi = grp[gi]
-            for k in range(4):
-                if mesh.joints[vi * 4 + k] != mesh.joints[v0 * 4 + k] or abs(mesh.weights[vi * 4 + k] - mesh.weights[v0 * 4 + k]) > Float32(1.0e-4):
-                    diff = True
-                    break
-            if diff:
-                break
-        if not diff:
-            continue
-        var pj = List[Int]()
-        var pw = List[Float32]()
-        var inv_n = Float32(1.0) / Float32(len(grp))
-        for gi in range(len(grp)):
-            var vi = grp[gi]
-            for k in range(4):
-                pj.append(Int(mesh.joints[vi * 4 + k]))
-                pw.append(mesh.weights[vi * 4 + k] * inv_n)
-        for gi in range(len(grp)):
-            _normalize_top4_weights(mesh.joints, mesh.weights, grp[gi], pj, pw)
-        welded += 1
-    return welded
+@always_inline
+def _spatial_cell_hash(qx: Int64, qy: Int64, qz: Int64) -> UInt64:
+    return (UInt64(qx) * UInt64(73856093)) ^ (UInt64(qy) * UInt64(19349663)) ^ (UInt64(qz) * UInt64(83492791))
 
 
 def _uf_find(mut parent: List[Int], x_in: Int) -> Int:
@@ -450,6 +401,143 @@ def _uf_union(mut parent: List[Int], a: Int, b: Int):
         parent[rb] = ra
 
 
+def _union_spatial_coincident_verts(
+    mut uf: List[Int],
+    positions: List[Float32],
+    vc: Int,
+    pos_tol: Float32 = 0.0005,
+):
+    """Unions vertex indices whose 3D positions lie within `pos_tol` via a 27-neighbor spatial hash."""
+    if vc <= 1 or len(positions) < vc * 3:
+        return
+    var tol = max(Float32(1.0e-5), pos_tol)
+    var inv_tol = Float64(1.0) / Float64(tol)
+    var tol2 = Float64(tol) * Float64(tol)
+    var head = Dict[UInt64, Int]()
+    var next_in_cell = List[Int](length=vc, fill=-1)
+    for v in range(vc):
+        var px = Float64(positions[v * 3 + 0])
+        var py = Float64(positions[v * 3 + 1])
+        var pz = Float64(positions[v * 3 + 2])
+        if not (isfinite(px) and isfinite(py) and isfinite(pz)):
+            continue
+        var sx = px * inv_tol
+        var sy = py * inv_tol
+        var sz = pz * inv_tol
+        if abs(sx) > 1.0e15 or abs(sy) > 1.0e15 or abs(sz) > 1.0e15:
+            continue
+        var qx = Int64(floor(sx))
+        var qy = Int64(floor(sy))
+        var qz = Int64(floor(sz))
+        for ox in range(-1, 2):
+            for oy in range(-1, 2):
+                for oz in range(-1, 2):
+                    var nh = _spatial_cell_hash(qx + Int64(ox), qy + Int64(oy), qz + Int64(oz))
+                    var cur_opt = head.get(nh)
+                    if not cur_opt:
+                        continue
+                    var u = cur_opt.value()
+                    while u >= 0:
+                        var dx = px - Float64(positions[u * 3 + 0])
+                        var dy = py - Float64(positions[u * 3 + 1])
+                        var dz = pz - Float64(positions[u * 3 + 2])
+                        if dx * dx + dy * dy + dz * dz <= tol2:
+                            _uf_union(uf, v, u)
+                        u = next_in_cell[u]
+        var ch = _spatial_cell_hash(qx, qy, qz)
+        var prev_opt = head.get(ch)
+        if prev_opt:
+            next_in_cell[v] = prev_opt.value()
+        head[ch] = v
+
+
+def _vertex_weights_equal(
+    joints: List[UInt16], weights: List[Float32], a: Int, b: Int, tol: Float32 = 1.0e-4
+) -> Bool:
+    """Returns True iff vertices `a` and `b` carry equivalent finite joint weights regardless of slot order."""
+    for k in range(4):
+        if not isfinite(weights[a * 4 + k]) or not isfinite(weights[b * 4 + k]):
+            return False
+    for k in range(4):
+        var ja = joints[a * 4 + k]
+        if weights[a * 4 + k] > Float32(1.0e-6):
+            var sum_a = Float32(0.0)
+            var sum_b = Float32(0.0)
+            for m in range(4):
+                if joints[a * 4 + m] == ja:
+                    sum_a += weights[a * 4 + m]
+                if joints[b * 4 + m] == ja:
+                    sum_b += weights[b * 4 + m]
+            if abs(sum_a - sum_b) > tol:
+                return False
+        var jb = joints[b * 4 + k]
+        if weights[b * 4 + k] > Float32(1.0e-6):
+            var sum_a = Float32(0.0)
+            var sum_b = Float32(0.0)
+            for m in range(4):
+                if joints[a * 4 + m] == jb:
+                    sum_a += weights[a * 4 + m]
+                if joints[b * 4 + m] == jb:
+                    sum_b += weights[b * 4 + m]
+            if abs(sum_a - sum_b) > tol:
+                return False
+    return True
+
+
+def weld_uv_seam_weights(mut mesh: NativeMesh, pos_tol: Float32 = 0.0005) -> Int:
+    """Unifies skin weights across coincident UV-seam vertices so seams never crack during skinning."""
+    var vc = mesh.vertex_count()
+    if vc == 0 or len(mesh.joints) < vc * 4 or len(mesh.weights) < vc * 4:
+        return 0
+    var uf = List[Int](capacity=vc)
+    for v in range(vc):
+        uf.append(v)
+    _union_spatial_coincident_verts(uf, mesh.positions, vc, pos_tol)
+
+    var group_index = Dict[Int, Int]()
+    var groups = List[List[Int]]()
+    for v in range(vc):
+        var r = _uf_find(uf, v)
+        var idx_opt = group_index.get(r)
+        if idx_opt:
+            groups[idx_opt.value()].append(v)
+        else:
+            var new_idx = len(groups)
+            group_index[r] = new_idx
+            var lst = List[Int]()
+            lst.append(v)
+            groups.append(lst^)
+
+    var welded = 0
+    for gi_outer in range(len(groups)):
+        ref grp = groups[gi_outer]
+        if len(grp) < 2:
+            continue
+        # Check if any weights differ within the group
+        var v0 = grp[0]
+        var diff = False
+        for gi in range(1, len(grp)):
+            if not _vertex_weights_equal(mesh.joints, mesh.weights, v0, grp[gi]):
+                diff = True
+                break
+        if not diff:
+            continue
+        var pj = List[Int]()
+        var pw = List[Float32]()
+        var inv_n = Float32(1.0) / Float32(len(grp))
+        for gi in range(len(grp)):
+            var vi = grp[gi]
+            for k in range(4):
+                var w = mesh.weights[vi * 4 + k]
+                if isfinite(w) and w > Float32(0.0):
+                    pj.append(Int(mesh.joints[vi * 4 + k]))
+                    pw.append(w * inv_n)
+        for gi in range(len(grp)):
+            _normalize_top4_weights(mesh.joints, mesh.weights, grp[gi], pj, pw)
+        welded += 1
+    return welded
+
+
 def clean_dressed_character_weights(
     mut model: NativeModel,
     chest_inner_m: Float32 = 0.04,
@@ -457,9 +545,10 @@ def clean_dressed_character_weights(
     neck_inner_m: Float32 = 0.055,
     neck_outer_m: Float32 = 0.09,
     lock_pauldrons: Bool = True,
+    seam_pos_tol: Float32 = 0.0005,
 ) -> WeightCleanReport:
-    """Runs torso/neck clavicle-bleed cleanup, UV-island rigid pauldron locking & torso-garment cleanup,
-    and UV-seam skin-weight welding on every skinned mesh in `model`."""
+    """Runs torso/neck clavicle-bleed cleanup, spatially-welded geometric-island rigid pauldron locking
+    & torso-garment cleanup, and UV-seam skin-weight welding on every skinned mesh in `model`."""
     var report = WeightCleanReport()
     model.ensure_parents()
     var world_mats = model.global_transforms()
@@ -592,35 +681,39 @@ def clean_dressed_character_weights(
                     _normalize_top4_weights(model.meshes[mi].joints, model.meshes[mi].weights, v, pj, pw)
                     report.torso_verts_cleaned += 1
 
-        # Pass B: Connected UV/triangle-island rigid pauldron locking & torso-garment arm-bleed removal
-        if lock_pauldrons and len(model.meshes[mi].indices) >= 3:
+        # Pass B: Spatial-welded geometric-island rigid pauldron locking & torso-garment arm-bleed removal
+        if lock_pauldrons and model.meshes[mi].triangle_count() >= 1:
             var uf = List[Int](capacity=vc)
             for v in range(vc):
                 uf.append(v)
-            var n_tris = len(model.meshes[mi].indices) // 3
+            var n_tris = model.meshes[mi].triangle_count()
+            var has_idx = len(model.meshes[mi].indices) > 0
             for t in range(n_tris):
-                var i0 = model.meshes[mi].indices[t * 3 + 0]
-                var i1 = model.meshes[mi].indices[t * 3 + 1]
-                var i2 = model.meshes[mi].indices[t * 3 + 2]
+                var i0 = model.meshes[mi].indices[t * 3 + 0] if has_idx else (t * 3 + 0)
+                var i1 = model.meshes[mi].indices[t * 3 + 1] if has_idx else (t * 3 + 1)
+                var i2 = model.meshes[mi].indices[t * 3 + 2] if has_idx else (t * 3 + 2)
                 if i0 >= 0 and i0 < vc and i1 >= 0 and i1 < vc and i2 >= 0 and i2 < vc:
                     _uf_union(uf, i0, i1)
                     _uf_union(uf, i1, i2)
+            # Weld coincident UV-seam / hard-normal boundary vertices so physical shells remain unified
+            _union_spatial_coincident_verts(uf, model.meshes[mi].positions, vc, seam_pos_tol)
 
-            var islands = Dict[Int, List[Int]]()
+            var island_index = Dict[Int, Int]()
+            var island_verts = List[List[Int]]()
             for v in range(vc):
                 var r = _uf_find(uf, v)
-                var got = islands.get(r)
-                if got:
-                    var lst = got.value().copy()
-                    lst.append(v)
-                    islands[r] = lst^
+                var idx_opt = island_index.get(r)
+                if idx_opt:
+                    island_verts[idx_opt.value()].append(v)
                 else:
+                    var new_idx = len(island_verts)
+                    island_index[r] = new_idx
                     var lst = List[Int]()
                     lst.append(v)
-                    islands[r] = lst^
+                    island_verts.append(lst^)
 
-            for item in islands.items():
-                ref verts = item.value
+            for isl_i in range(len(island_verts)):
+                ref verts = island_verts[isl_i]
                 if len(verts) < 3:
                     continue
                 var sum_l_sh_arm = Float32(0.0)
@@ -629,16 +722,21 @@ def clean_dressed_character_weights(
                 var total_w = Float32(0.0)
                 var min_y = Float32(1.0e9)
                 var avg_lat = Float32(0.0)
+                var finite_pos_count = 0
                 for vi_k in range(len(verts)):
                     var v = verts[vi_k]
                     var py = model.meshes[mi].positions[v * 3 + 1]
                     var px = model.meshes[mi].positions[v * 3 + 0]
-                    if py < min_y:
-                        min_y = py
-                    avg_lat += abs(px - spine_cx)
+                    if isfinite(px) and isfinite(py):
+                        if py < min_y:
+                            min_y = py
+                        avg_lat += abs(px - spine_cx)
+                        finite_pos_count += 1
                     for k in range(4):
                         var jid = Int(model.meshes[mi].joints[v * 4 + k])
                         var w = model.meshes[mi].weights[v * 4 + k]
+                        if not isfinite(w) or w <= Float32(0.0):
+                            continue
                         total_w += w
                         if jid == j_l_sh or jid == j_l_arm:
                             sum_l_sh_arm += w
@@ -646,9 +744,9 @@ def clean_dressed_character_weights(
                             sum_r_sh_arm += w
                         elif jid == j_spine1 or jid == j_spine2:
                             sum_spine += w
-                if total_w <= Float32(1.0e-5):
+                if total_w <= Float32(1.0e-5) or finite_pos_count == 0:
                     continue
-                avg_lat /= Float32(len(verts))
+                avg_lat /= Float32(finite_pos_count)
                 var l_mid_y = (l_arm_y + l_fore_y) * Float32(0.5) if (j_l_arm >= 0 and j_l_fore >= 0) else (l_arm_y - Float32(0.15))
                 var r_mid_y = (r_arm_y + r_fore_y) * Float32(0.5) if (j_r_arm >= 0 and j_r_fore >= 0) else (r_arm_y - Float32(0.15))
 
@@ -682,7 +780,7 @@ def clean_dressed_character_weights(
                         for k in range(4):
                             var jid = Int(model.meshes[mi].joints[v * 4 + k])
                             var w = model.meshes[mi].weights[v * 4 + k]
-                            if w <= Float32(0.0):
+                            if not isfinite(w) or w <= Float32(0.0):
                                 continue
                             if jid == j_l_arm or jid == j_r_arm or jid == j_l_fore or jid == j_r_fore:
                                 removed += w
@@ -696,7 +794,7 @@ def clean_dressed_character_weights(
                             report.torso_island_verts_cleaned += 1
 
         # Pass C: Weld coincident UV-seam vertex skin weights
-        report.seam_groups_welded += weld_uv_seam_weights(model.meshes[mi])
+        report.seam_groups_welded += weld_uv_seam_weights(model.meshes[mi], seam_pos_tol)
 
     return report^
 
@@ -984,6 +1082,10 @@ struct CharacterQaReport(Copyable, Movable):
     var embedded_animations: Int
     var max_bone_deviation_deg: Float32
     var seam_weight_mismatches: Int
+    var max_skin_joints: Int
+    var out_of_range_joint_refs: Int
+    var non_finite_weights: Int
+    var unnormalized_weight_verts: Int
     var issues: List[String]
 
     def __init__(out self):
@@ -995,6 +1097,10 @@ struct CharacterQaReport(Copyable, Movable):
         self.embedded_animations = 0
         self.max_bone_deviation_deg = Float32(0.0)
         self.seam_weight_mismatches = 0
+        self.max_skin_joints = 0
+        self.out_of_range_joint_refs = 0
+        self.non_finite_weights = 0
+        self.unnormalized_weight_verts = 0
         self.issues = List[String]()
 
     def __init__(out self, *, copy: Self):
@@ -1006,6 +1112,10 @@ struct CharacterQaReport(Copyable, Movable):
         self.embedded_animations = copy.embedded_animations
         self.max_bone_deviation_deg = copy.max_bone_deviation_deg
         self.seam_weight_mismatches = copy.seam_weight_mismatches
+        self.max_skin_joints = copy.max_skin_joints
+        self.out_of_range_joint_refs = copy.out_of_range_joint_refs
+        self.non_finite_weights = copy.non_finite_weights
+        self.unnormalized_weight_verts = copy.unnormalized_weight_verts
         self.issues = copy.issues.copy()
 
 
@@ -1026,6 +1136,8 @@ def validate_character_model(
     allow_animations: Bool = False,
     require_texture: Bool = True,
     max_bone_deg: Float32 = 0.5,
+    max_joints: Int = 256,
+    weight_sum_tol: Float32 = 0.005,
 ) -> CharacterQaReport:
     """Validates a rigged character `NativeModel` against production game-ready delivery gates."""
     var rep = CharacterQaReport()
@@ -1059,6 +1171,111 @@ def validate_character_model(
         rep.issues.append(
             "missing core humanoid bones (" + String(rep.core_bones_found) + "/" + String(rep.core_bones_expected) + ")"
         )
+
+    # Validate skins, joint counts, joint node indices, and inverse bind matrices
+    var n_nodes = len(model.nodes)
+    if len(model.skins) == 0:
+        rep.issues.append("character has no skin (0 joints)")
+    for si in range(len(model.skins)):
+        ref sk = model.skins[si]
+        var n_joints = len(sk.joints)
+        if n_joints > rep.max_skin_joints:
+            rep.max_skin_joints = n_joints
+        if n_joints == 0:
+            rep.issues.append("skin " + String(si) + " has 0 joints")
+        elif n_joints > max_joints:
+            rep.issues.append(
+                "skin " + String(si) + " joint count exceeded (" + String(n_joints) + " > " + String(max_joints) + ")"
+            )
+        var bad_joint_nodes = 0
+        for ji in range(n_joints):
+            var ni = sk.joints[ji]
+            if ni < 0 or ni >= n_nodes:
+                bad_joint_nodes += 1
+        if bad_joint_nodes > 0:
+            rep.out_of_range_joint_refs += bad_joint_nodes
+            rep.issues.append(
+                "skin " + String(si) + " has " + String(bad_joint_nodes) + " out-of-range joint node index(es)"
+            )
+        if len(sk.inverse_bind) > 0:
+            if len(sk.inverse_bind) != n_joints * 16:
+                rep.issues.append(
+                    "skin " + String(si) + " inverse_bind length mismatch ("
+                    + String(len(sk.inverse_bind)) + " != " + String(n_joints * 16) + ")"
+                )
+            else:
+                var bad_ibm = 0
+                for k in range(len(sk.inverse_bind)):
+                    if not isfinite(sk.inverse_bind[k]):
+                        bad_ibm += 1
+                if bad_ibm > 0:
+                    rep.issues.append(
+                        "skin " + String(si) + " has " + String(bad_ibm) + " non-finite inverse_bind value(s)"
+                    )
+
+    # Validate per-mesh skin bindings, joint index bounds, non-finite weights, and weight normalization
+    var tol = max(Float32(1.0e-6), weight_sum_tol)
+    for mi in range(len(model.meshes)):
+        ref mesh = model.meshes[mi]
+        var vc = mesh.vertex_count()
+        var has_skin_attrs = len(mesh.joints) > 0 or len(mesh.weights) > 0
+        if mesh.skin < 0 and not has_skin_attrs:
+            continue
+        var skin_joint_count = 0
+        if mesh.skin < 0 or mesh.skin >= len(model.skins):
+            rep.issues.append("mesh " + String(mi) + " references invalid skin index " + String(mesh.skin))
+        else:
+            skin_joint_count = len(model.skins[mesh.skin].joints)
+        if len(mesh.joints) != vc * 4 or len(mesh.weights) != vc * 4:
+            rep.issues.append(
+                "mesh " + String(mi) + " skin attribute length mismatch (joints="
+                + String(len(mesh.joints)) + ", weights=" + String(len(mesh.weights))
+                + ", expected=" + String(vc * 4) + ")"
+            )
+            continue
+        if vc == 0:
+            continue
+        var m_non_finite = 0
+        var m_negative = 0
+        var m_unnorm = 0
+        var m_oob_joints = 0
+        for v in range(vc):
+            var w_sum = Float32(0.0)
+            var v_non_finite = False
+            var v_neg = False
+            var base = v * 4
+            for k in range(4):
+                var w = mesh.weights[base + k]
+                var j = Int(mesh.joints[base + k])
+                if not isfinite(w):
+                    m_non_finite += 1
+                    v_non_finite = True
+                else:
+                    if w < Float32(-1.0e-5):
+                        m_negative += 1
+                        v_neg = True
+                    w_sum += w
+                if skin_joint_count > 0 and j >= skin_joint_count:
+                    m_oob_joints += 1
+            if not v_non_finite:
+                if v_neg or not isfinite(w_sum) or abs(w_sum - Float32(1.0)) > tol:
+                    m_unnorm += 1
+        rep.non_finite_weights += m_non_finite
+        rep.unnormalized_weight_verts += m_unnorm
+        rep.out_of_range_joint_refs += m_oob_joints
+        if m_oob_joints > 0:
+            rep.issues.append(
+                "mesh " + String(mi) + " has " + String(m_oob_joints)
+                + " out-of-range joint reference(s) (skin joints=" + String(skin_joint_count) + ")"
+            )
+        if m_non_finite > 0:
+            rep.issues.append("mesh " + String(mi) + " has " + String(m_non_finite) + " non-finite skin weight(s)")
+        if m_negative > 0:
+            rep.issues.append("mesh " + String(mi) + " has " + String(m_negative) + " negative skin weight(s)")
+        if m_unnorm > 0:
+            rep.issues.append(
+                "mesh " + String(mi) + " has " + String(m_unnorm) + " vertex/vertices with unnormalized skin weights"
+            )
 
     # Check UV-seam weight mismatches without mutating model
     for mi in range(len(model.meshes)):
