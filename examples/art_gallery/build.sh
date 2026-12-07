@@ -46,6 +46,7 @@ bake() {
 }
 bash examples/sketches/biomes/build.sh "$out" "$web"
 bake living-worlds 09_living_worlds.mojo
+FLINT_MOBILE_TEXTURE_CAP=512 bake harbor-keep harbor_keep/main.mojo
 bake last-negative last_negative/main.mojo
 bake pocket-post pocket_post/main.mojo
 bake versewood versewood/main.mojo
