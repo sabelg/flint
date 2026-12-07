@@ -38,6 +38,7 @@ from flint.assets.flpk_v3 import (
     FLPK_V3_MAGIC,
     FLPK_V3_VERSION,
     SUB_ID_SOURCE_GLB,
+    SUB_ID_MODEL_SOURCE,
     SUB_ID_FONT_OUTLINES,
     SUB_ID_AUDIO_PAGE_HASHES,
     SUB_ID_BVH8_COLLIDER,
@@ -66,6 +67,8 @@ from flint.assets.glb_native import little_u32, parse_native_glb
 from flint.assets.hdr_image import decode_hdr_or_exr
 from flint.assets.jpeg import decode_image_auto
 from flint.assets.meshlet import AaaGeometryPool
+from flint.assets.glb_writer import encode_native_glb
+from flint.procedural.model_assembly import model_from_recipe_bytes, model_mesh_inputs
 from flint.assets.model import NativeModel
 from flint.physics.bvh import Bvh8MeshCollider
 from flint.platform.audio import decode_wav
@@ -615,7 +618,31 @@ def cook_single_source_bytes(
     meta: AssetMeta,
     rel_path: String,
     source_path: String = "",
+    model_cache_dir: String = "",
 ) -> CookedAssetBundle:
+    if rel_path.endswith(".flmodel"):
+        try:
+            var model = model_from_recipe_bytes(source_bytes)
+            var bundle = CookedAssetBundle()
+            var slab_path = String("")
+            if model_cache_dir:
+                var recipe = String(from_utf8=source_bytes.copy())
+                var key = compute_cook_cache_key(model_mesh_inputs(recipe), meta)
+                slab_path = model_cache_dir + "/" + key + ".flmodel-slabs"
+                bundle = _load_bundle_from_cache(slab_path, rel_path)
+            if not bundle.valid:
+                bundle = cook_native_model_bundle(model, meta, rel_path)
+                if bundle.valid and slab_path:
+                    _ = _save_bundle_to_cache(slab_path, bundle)
+            if bundle.valid:
+                var glb = encode_native_glb(model)
+                bundle.chunks.append(FlpkBuildChunk(meta.uuid, rel_path, SUB_ID_SOURCE_GLB, ASSET_KIND_MESH, glb^, CHUNK_COMP_LZ4))
+                bundle.chunks.append(FlpkBuildChunk(meta.uuid, rel_path, SUB_ID_MODEL_SOURCE, ASSET_KIND_MESH, source_bytes.copy(), CHUNK_COMP_LZ4))
+            return bundle^
+        except e:
+            var bad = CookedAssetBundle()
+            bad.error = rel_path + ": " + String(e)
+            return bad^
     if rel_path.endswith(".gltf") and (len(source_bytes) < 4 or little_u32(source_bytes, 0) != 0x46546C67):
         var dependencies = List[String]()
         try:
@@ -843,7 +870,7 @@ def _cook_worker_body(ctx_addr: Int, task_idx: Int):
             slot.result = cached^
             return
 
-    var cooked = cook_single_source_bytes(src_bytes, meta, slot.rel_path)
+    var cooked = cook_single_source_bytes(src_bytes, meta, slot.rel_path, model_cache_dir=String("") if slot.force_recook else slot.cache_dir)
     if cooked.valid:
         _ = _save_bundle_to_cache(cache_file, cooked)
     slot.result = cooked^
@@ -852,7 +879,7 @@ def _cook_worker_body(ctx_addr: Int, task_idx: Int):
 def _classify_asset_ext(name: String) -> Tuple[Bool, UInt8]:
     if name.endswith(".flmeta"):
         return (False, ASSET_KIND_RAW)
-    if name.endswith(".glb") or name.endswith(".gltf"):
+    if name.endswith(".glb") or name.endswith(".gltf") or name.endswith(".flmodel"):
         return (True, ASSET_KIND_MESH)
     if name.endswith(".png") or name.endswith(".jpg") or name.endswith(".jpeg"):
         return (True, ASSET_KIND_TEXTURE)
@@ -860,7 +887,7 @@ def _classify_asset_ext(name: String) -> Tuple[Bool, UInt8]:
         return (True, ASSET_KIND_HDR)
     if name.endswith(".ttf"):
         return (True, ASSET_KIND_FONT)
-    if name.endswith(".wav"):
+    if name.endswith(".wav") or name.endswith(".ogg"):
         return (True, ASSET_KIND_AUDIO)
     if (
         name.endswith(".flscn")
@@ -868,7 +895,15 @@ def _classify_asset_ext(name: String) -> Tuple[Bool, UInt8]:
         or name.endswith(".flprefab")
         or name.endswith(".flmat")
         or name.endswith(".flanim")
+        or name.endswith(".flclip")
         or name.endswith(".flrig")
+        or name.endswith(".flseq")
+        or name.endswith(".flvfx")
+        or name.endswith(".flook")
+        or name.endswith(".fldlg")
+        or name.endswith(".flquest")
+        or name.endswith(".flitems")
+        or name.endswith(".ktx2")
         or name.endswith(".json")
         or name.endswith(".qoa")
     ):

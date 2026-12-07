@@ -27,6 +27,23 @@ from flint.core.detsort import stable_order
 from flint.core.math import Quat, Vec2, Vec3
 from flint.physics.shapes_v5 import CompoundShape, decompose_vhacd_lite
 from flint.procedural.noise import fbm3d
+from flint.procedural.sdf_sculpt import (
+    sculpt_chipped_coating,
+    sculpt_gyroid_infill,
+    sculpt_hammered,
+    sculpt_knurl,
+    sculpt_mudcrack,
+    sculpt_panels,
+    sculpt_scallop_gouge,
+    sculpt_strata,
+    sculpt_terrace,
+    sculpt_weave,
+)
+from flint.procedural.wind_deform import (
+    wind_frame,
+    wind_march_scale,
+    wind_rest_point,
+)
 
 
 # ============================================================================
@@ -61,6 +78,19 @@ comptime SDF_TWIST: Int = 25
 comptime SDF_BEND: Int = 26
 comptime SDF_SHELL: Int = 27
 comptime SDF_FBM_DISPLACE: Int = 28
+
+# Analytic sculpt, coating & exact-inverse wind modifiers (adapted from gokayfem/glsl-studies MIT)
+comptime SDF_SCULPT_TERRACE: Int = 30
+comptime SDF_SCULPT_HAMMERED: Int = 31
+comptime SDF_SCULPT_KNURL: Int = 32
+comptime SDF_SCULPT_PANELS: Int = 33
+comptime SDF_SCULPT_GYROID: Int = 34
+comptime SDF_SCULPT_WEAVE: Int = 35
+comptime SDF_SCULPT_STRATA: Int = 36
+comptime SDF_SCULPT_MUDCRACK: Int = 37
+comptime SDF_SCULPT_SCALLOP: Int = 38
+comptime SDF_SCULPT_COAT_CHIP: Int = 39
+comptime SDF_WIND_DEFORM: Int = 40
 
 comptime _SDF_MAX_DEPTH: Int = 64
 comptime _DC_STRIDE: Int = 513
@@ -526,6 +556,138 @@ struct SdfGraph(Copyable, Movable):
         n.i1 = seed
         return self._push(n^)
 
+    def terrace(
+        mut self, child: Int, step_h: Float32 = 0.20, depth: Float32 = 0.04, bevel: Float32 = 0.25
+    ) -> Int:
+        """Applies stepped horizontal terracing relief."""
+        var n = SdfNode.make(SDF_SCULPT_TERRACE)
+        n.child_a = child
+        n.s0 = max(Float32(1e-4), _safe_f32(step_h, Float32(0.20)))
+        n.s1 = _safe_f32(depth, Float32(0.04))
+        n.s2 = _safe_f32(bevel, Float32(0.25))
+        return self._push(n^)
+
+    def hammered(
+        mut self, child: Int, cell_size: Float32 = 0.18, depth: Float32 = 0.025, seed: Int = 17
+    ) -> Int:
+        """Applies hammered-metal concave 3D Voronoi dimples."""
+        var n = SdfNode.make(SDF_SCULPT_HAMMERED)
+        n.child_a = child
+        n.s0 = max(Float32(1e-3), _safe_f32(cell_size, Float32(0.18)))
+        n.s1 = _safe_f32(depth, Float32(0.025))
+        n.i0 = seed
+        return self._push(n^)
+
+    def knurl(mut self, child: Int, pitch: Float32 = 0.12, depth: Float32 = 0.015) -> Int:
+        """Applies diamond grip knurling relief."""
+        var n = SdfNode.make(SDF_SCULPT_KNURL)
+        n.child_a = child
+        n.s0 = max(Float32(1e-3), _safe_f32(pitch, Float32(0.12)))
+        n.s1 = _safe_f32(depth, Float32(0.015))
+        return self._push(n^)
+
+    def panels(
+        mut self,
+        child: Int,
+        panel_size: Float32 = 0.45,
+        seam_width: Float32 = 0.025,
+        seam_depth: Float32 = 0.02,
+    ) -> Int:
+        """Applies beveled hull/armor panel grid grooves."""
+        var n = SdfNode.make(SDF_SCULPT_PANELS)
+        n.child_a = child
+        n.s0 = max(Float32(1e-3), _safe_f32(panel_size, Float32(0.45)))
+        n.s1 = max(Float32(1e-3), _safe_f32(seam_width, Float32(0.025)))
+        n.s2 = _safe_f32(seam_depth, Float32(0.02))
+        return self._push(n^)
+
+    def gyroid_infill(mut self, child: Int, scale: Float32 = 8.0, thickness: Float32 = 0.04) -> Int:
+        """Intersects `child` with a Schwarz/Schoen minimal-surface gyroid lattice."""
+        var n = SdfNode.make(SDF_SCULPT_GYROID)
+        n.child_a = child
+        n.s0 = max(Float32(0.1), _safe_f32(scale, Float32(8.0)))
+        n.s1 = max(Float32(1e-4), _safe_f32(thickness, Float32(0.04)))
+        return self._push(n^)
+
+    def weave(mut self, child: Int, pitch: Float32 = 0.10, depth: Float32 = 0.014) -> Int:
+        """Applies interlaced warp/weft basket-weave relief."""
+        var n = SdfNode.make(SDF_SCULPT_WEAVE)
+        n.child_a = child
+        n.s0 = max(Float32(1e-3), _safe_f32(pitch, Float32(0.10)))
+        n.s1 = _safe_f32(depth, Float32(0.014))
+        return self._push(n^)
+
+    def strata(mut self, child: Int, layer_h: Float32 = 0.14, depth: Float32 = 0.03) -> Int:
+        """Applies sedimentary rock strata ledges."""
+        var n = SdfNode.make(SDF_SCULPT_STRATA)
+        n.child_a = child
+        n.s0 = max(Float32(1e-3), _safe_f32(layer_h, Float32(0.14)))
+        n.s1 = _safe_f32(depth, Float32(0.03))
+        return self._push(n^)
+
+    def mudcrack(
+        mut self,
+        child: Int,
+        cell_size: Float32 = 0.25,
+        depth: Float32 = 0.03,
+        crack_width: Float32 = 0.12,
+        seed: Int = 31,
+    ) -> Int:
+        """Carves Voronoi cell-boundary mudcracks into `child`."""
+        var n = SdfNode.make(SDF_SCULPT_MUDCRACK)
+        n.child_a = child
+        n.s0 = max(Float32(1e-3), _safe_f32(cell_size, Float32(0.25)))
+        n.s1 = _safe_f32(depth, Float32(0.03))
+        n.s2 = max(Float32(0.02), _safe_f32(crack_width, Float32(0.12)))
+        n.i0 = seed
+        return self._push(n^)
+
+    def scallop_gouge(mut self, child: Int, spacing: Float32 = 0.22, depth: Float32 = 0.025) -> Int:
+        """Carves offset rows of wooden flute / chisel scallop gouges."""
+        var n = SdfNode.make(SDF_SCULPT_SCALLOP)
+        n.child_a = child
+        n.s0 = max(Float32(1e-3), _safe_f32(spacing, Float32(0.22)))
+        n.s1 = _safe_f32(depth, Float32(0.025))
+        return self._push(n^)
+
+    def coat_chip(
+        mut self,
+        outer_child: Int,
+        chip_child: Int,
+        thickness: Float32 = 0.03,
+        bevel: Float32 = 0.015,
+        substrate_material_id: Int = 1,
+        substrate_color: Vec3 = Vec3(0.42, 0.38, 0.34),
+    ) -> Int:
+        """Multi-layer enamel coating where `chip_child < 0` exposes substrate at exact `thickness`."""
+        var n = SdfNode.make(SDF_SCULPT_COAT_CHIP)
+        n.child_a = outer_child
+        n.child_b = chip_child
+        n.s0 = max(Float32(0.0), _safe_f32(thickness, Float32(0.03)))
+        n.s1 = max(Float32(0.0), _safe_f32(bevel, Float32(0.015)))
+        n.material_id = substrate_material_id
+        n.color = _safe_v3(substrate_color, Vec3(0.42, 0.38, 0.34))
+        return self._push(n^)
+
+    def wind_deform(
+        mut self,
+        child: Int,
+        anchor: Vec3 = Vec3(0.0, 0.0, 0.0),
+        axis: Vec3 = Vec3(0.0, 1.0, 0.0),
+        span: Float32 = 1.0,
+        tip_bend: Float32 = 0.25,
+        tip_twist_rad: Float32 = 0.35,
+    ) -> Int:
+        """Exact-inverse Lipschitz-scaled wind bend+twist deformation around `anchor` along `axis`."""
+        var n = SdfNode.make(SDF_WIND_DEFORM)
+        n.child_a = child
+        n.p0 = _safe_v3(anchor)
+        n.p1 = _safe_unit_v3(axis, Vec3(0.0, 1.0, 0.0))
+        n.s0 = max(Float32(1e-4), _safe_f32(span, Float32(1.0)))
+        n.s1 = _safe_f32(tip_bend, Float32(0.25))
+        n.s2 = _safe_f32(tip_twist_rad, Float32(0.35))
+        return self._push(n^)
+
     # ---- Evaluation & Analytic Normals ----
 
     def _eval_node_dist(self, node_id: Int, p: Vec3, depth: Int) -> Float32:
@@ -625,6 +787,44 @@ struct SdfGraph(Copyable, Movable):
             var d = self._eval_node_dist(n.child_a, p, depth + 1)
             var nv = fbm3d(p.x * n.s1, p.y * n.s1, p.z * n.s1, octaves=n.i0, seed=n.i1)
             return d + n.s0 * nv
+        elif k == SDF_SCULPT_TERRACE:
+            var d = self._eval_node_dist(n.child_a, p, depth + 1)
+            return sculpt_terrace(d, p.y, n.s0, n.s1, n.s2)
+        elif k == SDF_SCULPT_HAMMERED:
+            var d = self._eval_node_dist(n.child_a, p, depth + 1)
+            return sculpt_hammered(d, p, n.s0, n.s1, n.i0)
+        elif k == SDF_SCULPT_KNURL:
+            var d = self._eval_node_dist(n.child_a, p, depth + 1)
+            return sculpt_knurl(d, p, n.s0, n.s1)
+        elif k == SDF_SCULPT_PANELS:
+            var d = self._eval_node_dist(n.child_a, p, depth + 1)
+            return sculpt_panels(d, p, n.s0, n.s1, n.s2)
+        elif k == SDF_SCULPT_GYROID:
+            var d = self._eval_node_dist(n.child_a, p, depth + 1)
+            return sculpt_gyroid_infill(d, p, n.s0, n.s1)
+        elif k == SDF_SCULPT_WEAVE:
+            var d = self._eval_node_dist(n.child_a, p, depth + 1)
+            return sculpt_weave(d, p, n.s0, n.s1)
+        elif k == SDF_SCULPT_STRATA:
+            var d = self._eval_node_dist(n.child_a, p, depth + 1)
+            return sculpt_strata(d, p, n.s0, n.s1)
+        elif k == SDF_SCULPT_MUDCRACK:
+            var d = self._eval_node_dist(n.child_a, p, depth + 1)
+            return sculpt_mudcrack(d, p, n.s0, n.s1, n.s2, n.i0)
+        elif k == SDF_SCULPT_SCALLOP:
+            var d = self._eval_node_dist(n.child_a, p, depth + 1)
+            return sculpt_scallop_gouge(d, p, n.s0, n.s1)
+        elif k == SDF_SCULPT_COAT_CHIP:
+            var outer = self._eval_node_dist(n.child_a, p, depth + 1)
+            var chip = self._eval_node_dist(n.child_b, p, depth + 1)
+            return sculpt_chipped_coating(outer, chip, n.s0, n.s1)[0]
+        elif k == SDF_WIND_DEFORM:
+            var basis = wind_frame(n.p1, Vec3(1.0, 0.0, 0.0))
+            var pose = Vec2(n.s1, n.s2)
+            var rp = wind_rest_point(p, n.p0, basis, n.s0, pose)
+            var d = self._eval_node_dist(n.child_a, rp, depth + 1)
+            var q_rad = (p - n.p0).length()
+            return d * wind_march_scale(q_rad, n.s0, pose)
         return Float32(1e6)
 
     def _eval_node_sample(self, node_id: Int, p: Vec3, depth: Int) -> SdfSample:
@@ -723,6 +923,47 @@ struct SdfGraph(Copyable, Movable):
             var sc = self._eval_node_sample(n.child_a, p, depth + 1)
             var nv = fbm3d(p.x * n.s1, p.y * n.s1, p.z * n.s1, octaves=n.i0, seed=n.i1)
             return SdfSample(sc.dist + n.s0 * nv, sc.material_id, sc.color)
+        elif k == SDF_SCULPT_TERRACE:
+            var sc = self._eval_node_sample(n.child_a, p, depth + 1)
+            return SdfSample(sculpt_terrace(sc.dist, p.y, n.s0, n.s1, n.s2), sc.material_id, sc.color)
+        elif k == SDF_SCULPT_HAMMERED:
+            var sc = self._eval_node_sample(n.child_a, p, depth + 1)
+            return SdfSample(sculpt_hammered(sc.dist, p, n.s0, n.s1, n.i0), sc.material_id, sc.color)
+        elif k == SDF_SCULPT_KNURL:
+            var sc = self._eval_node_sample(n.child_a, p, depth + 1)
+            return SdfSample(sculpt_knurl(sc.dist, p, n.s0, n.s1), sc.material_id, sc.color)
+        elif k == SDF_SCULPT_PANELS:
+            var sc = self._eval_node_sample(n.child_a, p, depth + 1)
+            return SdfSample(sculpt_panels(sc.dist, p, n.s0, n.s1, n.s2), sc.material_id, sc.color)
+        elif k == SDF_SCULPT_GYROID:
+            var sc = self._eval_node_sample(n.child_a, p, depth + 1)
+            return SdfSample(sculpt_gyroid_infill(sc.dist, p, n.s0, n.s1), sc.material_id, sc.color)
+        elif k == SDF_SCULPT_WEAVE:
+            var sc = self._eval_node_sample(n.child_a, p, depth + 1)
+            return SdfSample(sculpt_weave(sc.dist, p, n.s0, n.s1), sc.material_id, sc.color)
+        elif k == SDF_SCULPT_STRATA:
+            var sc = self._eval_node_sample(n.child_a, p, depth + 1)
+            return SdfSample(sculpt_strata(sc.dist, p, n.s0, n.s1), sc.material_id, sc.color)
+        elif k == SDF_SCULPT_MUDCRACK:
+            var sc = self._eval_node_sample(n.child_a, p, depth + 1)
+            return SdfSample(sculpt_mudcrack(sc.dist, p, n.s0, n.s1, n.s2, n.i0), sc.material_id, sc.color)
+        elif k == SDF_SCULPT_SCALLOP:
+            var sc = self._eval_node_sample(n.child_a, p, depth + 1)
+            return SdfSample(sculpt_scallop_gouge(sc.dist, p, n.s0, n.s1), sc.material_id, sc.color)
+        elif k == SDF_SCULPT_COAT_CHIP:
+            var sa = self._eval_node_sample(n.child_a, p, depth + 1)
+            var chip = self._eval_node_dist(n.child_b, p, depth + 1)
+            var cc = sculpt_chipped_coating(sa.dist, chip, n.s0, n.s1)
+            if cc[1] == 1:
+                return SdfSample(cc[0], n.material_id, n.color)
+            return SdfSample(cc[0], sa.material_id, sa.color)
+        elif k == SDF_WIND_DEFORM:
+            var basis = wind_frame(n.p1, Vec3(1.0, 0.0, 0.0))
+            var pose = Vec2(n.s1, n.s2)
+            var rp = wind_rest_point(p, n.p0, basis, n.s0, pose)
+            var sc = self._eval_node_sample(n.child_a, rp, depth + 1)
+            var q_rad = (p - n.p0).length()
+            return SdfSample(sc.dist * wind_march_scale(q_rad, n.s0, pose), sc.material_id, sc.color)
         return SdfSample(Float32(1e6), 0, Vec3(0.8, 0.8, 0.8))
 
     def eval(self, p: Vec3) -> Float32:

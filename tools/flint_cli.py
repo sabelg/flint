@@ -1019,8 +1019,8 @@ PROJECT_TEMPLATES = (
     "multiplayer-sandbox",
     "plugin-kit",
 )
-PUBLISH_TARGETS = ("web", "pwa", "steamdeck", "appimage", "flatpak", "itch")
-CLI_SUBCOMMANDS = ("new", "pkg", "publish", "vsix", "relay", "doctor", "sdk-root", "version")
+PUBLISH_TARGETS = ("web", "pwa", "steamdeck", "appimage", "flatpak", "itch", "windows", "macos", "server")
+CLI_SUBCOMMANDS = ("new", "pkg", "publish", "models", "charpipe", "vfx", "studies", "visualize", "cad", "rig", "game", "meshqa", "pbr", "bench3d", "dxf", "video", "vsix", "relay", "doctor", "sdk-root", "version")
 DELEGATED_FLINT_SH_COMMANDS = (
     "sketch",
     "studio",
@@ -1042,6 +1042,7 @@ DELEGATED_FLINT_SH_COMMANDS = (
     "gameplay-so",
     "character-course",
     "fern",
+    "model",
     "sync",
 )
 
@@ -1910,6 +1911,154 @@ def _emit_pwa_bundle(
     return out_files
 
 
+def _is_system_shared_lib(lib_name: str) -> bool:
+    """True for core OS / GPU / audio / C-runtime libraries that must NOT be bundled."""
+    system_prefixes = (
+        "linux-vdso",
+        "ld-linux",
+        "libc.so",
+        "libm.so",
+        "libdl.so",
+        "libpthread.so",
+        "librt.so",
+        "libgcc_s.so",
+        "libstdc++.so",
+        "libvulkan.so",
+        "libwayland-",
+        "libX11.so",
+        "libxcb",
+        "libdrm.so",
+        "libasound.so",
+        "libpulse",
+        "libGL",
+        "libEGL",
+    )
+    return lib_name.startswith(system_prefixes)
+
+
+def _bundle_runtime_shared_libs(binary_path: Path, lib_dir: Path) -> List[str]:
+    """Copies non-system Mojo/MAX runtime `.so` dependencies referenced by `binary_path` into `lib_dir`."""
+    bundled: List[str] = []
+    if not binary_path.is_file() or not shutil.which("ldd"):
+        return bundled
+    lib_dir.mkdir(parents=True, exist_ok=True)
+    res = subprocess.run(["ldd", str(binary_path)], capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        return bundled
+    for line in res.stdout.splitlines():
+        m = re.search(r"^\s*([^\s]+)\s+=>\s+(/[^\s]+)\s+\(", line)
+        if not m:
+            continue
+        soname, resolved = m.group(1), Path(m.group(2))
+        if _is_system_shared_lib(soname):
+            continue
+        if resolved.is_file():
+            dst = lib_dir / soname
+            if not dst.exists():
+                shutil.copy2(resolved, dst)
+            bundled.append(soname)
+    return bundled
+
+
+def _stage_native_release_payload(
+    proj: Path,
+    slug: str,
+    kebab: str,
+    proj_sec: Dict[str, Any],
+    entry_file: Optional[Path],
+    bin_dir: Path,
+    lib_dir: Path,
+    assets_dir: Path,
+    root: Path,
+    dry_run: bool,
+    commands: List[List[str]],
+    executed: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Compiles (or locates) the native release executable, bundles runtime shared libs,
+    and stages cooked `.flpk` + project assets so publish targets are real runnable bundles."""
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    lib_dir.mkdir(parents=True, exist_ok=True)
+    assets_dir.mkdir(parents=True, exist_ok=True)
+
+    resolved_entry: Optional[Path] = None
+    if entry_file is not None and entry_file.is_file():
+        resolved_entry = entry_file
+    elif proj_sec.get("entry") and (proj / str(proj_sec["entry"])).is_file():
+        resolved_entry = proj / str(proj_sec["entry"])
+    elif (proj / "src" / "main.mojo").is_file():
+        resolved_entry = proj / "src" / "main.mojo"
+    elif (proj / "main.mojo").is_file():
+        resolved_entry = proj / "main.mojo"
+
+    dst_bin = bin_dir / slug
+    staged_bin = False
+    for cand in (
+        proj / "build" / kebab,
+        proj / "build" / slug,
+        proj / "dist" / kebab / "bin" / kebab,
+        proj / "dist" / kebab / "bin" / slug,
+    ):
+        if cand.is_file() and os.access(cand, os.X_OK):
+            if not dry_run:
+                shutil.copy2(cand, dst_bin)
+                os.chmod(dst_bin, 0o755)
+            staged_bin = True
+            break
+
+    if not staged_bin and resolved_entry is not None:
+        try:
+            mojo_bin, mojo_env = _resolve_mojo_env(root)
+        except Exception:
+            mojo_bin, mojo_env = shutil.which("mojo") or "mojo", dict(os.environ)
+        build_cmd: List[str] = [
+            mojo_bin,
+            "build",
+            str(resolved_entry),
+            "-I",
+            str(root / "src"),
+        ]
+        if (proj / "src").is_dir():
+            build_cmd.extend(["-I", str(proj / "src")])
+        if (proj / ".flint" / "packages").is_dir():
+            build_cmd.extend(["-I", str(proj / ".flint" / "packages")])
+        build_cmd.extend(["-O3", "--fp-mode", "contract=off", "--Werror", "-o", str(dst_bin)])
+        commands.append(build_cmd)
+        if not dry_run and (Path(mojo_bin).is_file() or shutil.which(mojo_bin)):
+            res = subprocess.run(build_cmd, cwd=str(proj), env=mojo_env, capture_output=True, text=True, check=False)
+            executed.append({"cmd": build_cmd, "returncode": res.returncode, "stderr": res.stderr.strip()})
+            if res.returncode == 0 and dst_bin.is_file():
+                os.chmod(dst_bin, 0o755)
+                staged_bin = True
+
+    bundled_libs: List[str] = []
+    if not dry_run and staged_bin and dst_bin.is_file():
+        bundled_libs = _bundle_runtime_shared_libs(dst_bin, lib_dir)
+
+    flpk_staged = False
+    assets_staged = False
+    if not dry_run:
+        if (proj / "flint.toml").is_file():
+            shutil.copy2(proj / "flint.toml", assets_dir / "flint.toml")
+        for flpk_cand in list(proj.glob("*.flpk")) + list((proj / "build").glob("*.flpk") if (proj / "build").is_dir() else []):
+            shutil.copy2(flpk_cand, assets_dir / flpk_cand.name)
+            flpk_staged = True
+        src_assets = proj / "assets"
+        if src_assets.is_dir() and any(src_assets.iterdir()):
+            dst_assets = assets_dir / "assets"
+            if dst_assets.exists():
+                shutil.rmtree(dst_assets)
+            shutil.copytree(src_assets, dst_assets)
+            assets_staged = True
+
+    return {
+        "binary_staged": staged_bin,
+        "binary_path": str(dst_bin) if staged_bin else "",
+        "libs_bundled": bundled_libs,
+        "flpk_staged": flpk_staged,
+        "assets_staged": assets_staged,
+    }
+
+
 def publish_project(
     target: str,
     *,
@@ -2144,6 +2293,10 @@ def publish_project(
         return {"ok": True, "target": target, "out_dir": str(dest), "artifacts": artifacts, "commands": commands, "executed": executed, "manifest": manifest}
 
     if target == "steamdeck":
+        payload = _stage_native_release_payload(
+            proj, slug, kebab, proj_sec, entry_file,
+            dest / "bin", dest / "lib", dest, root, dry_run, commands, executed,
+        )
         res_str = resolution or deck_sec.get("resolution", "1280x800")
         m_res = re.match(r"^(\d+)x(\d+)$", res_str)
         res_w, res_h = (m_res.group(1), m_res.group(2)) if m_res else ("1280", "800")
@@ -2191,6 +2344,9 @@ def publish_project(
             "ssh_target": ssh_target,
             "remote_dir": dest_remote if ssh_target else "",
             "profile_capture_hint": f"flint studio --capture --ssh {ssh_target}" if ssh_target else "",
+            "binary_staged": payload["binary_staged"],
+            "libs_bundled": payload["libs_bundled"],
+            "flpk_staged": payload["flpk_staged"],
             "dry_run": dry_run,
             "commands": commands,
         }
@@ -2201,9 +2357,11 @@ def publish_project(
 
     if target == "appimage":
         appdir = dest / f"{slug}.AppDir"
-        (appdir / "usr" / "bin").mkdir(parents=True, exist_ok=True)
-        (appdir / "usr" / "lib").mkdir(parents=True, exist_ok=True)
-        (appdir / "usr" / "share" / "flint").mkdir(parents=True, exist_ok=True)
+        payload = _stage_native_release_payload(
+            proj, slug, kebab, proj_sec, entry_file,
+            appdir / "usr" / "bin", appdir / "usr" / "lib", appdir / "usr" / "share" / "flint",
+            root, dry_run, commands, executed,
+        )
 
         apprun = (
             "#!/usr/bin/env bash\n"
@@ -2247,6 +2405,9 @@ def publish_project(
             "version": app_ver,
             "appdir": str(appdir),
             "output_appimage": str(out_appimage),
+            "binary_staged": payload["binary_staged"],
+            "libs_bundled": payload["libs_bundled"],
+            "flpk_staged": payload["flpk_staged"],
             "dry_run": dry_run,
             "commands": commands,
         }
@@ -2256,6 +2417,11 @@ def publish_project(
         return {"ok": True, "target": target, "out_dir": str(dest), "artifacts": artifacts, "commands": commands, "executed": executed, "manifest": manifest}
 
     if target == "flatpak":
+        payload = _stage_native_release_payload(
+            proj, slug, kebab, proj_sec, entry_file,
+            dest / "bin", dest / "lib", dest / "share",
+            root, dry_run, commands, executed,
+        )
         yml_text = (
             f"app-id: {resolved_app_id}\n"
             "runtime: org.freedesktop.Platform\n"
@@ -2274,6 +2440,8 @@ def publish_project(
             "    buildsystem: simple\n"
             "    build-commands:\n"
             f"      - install -Dm755 bin/{slug} /app/bin/{slug}\n"
+            "      - if [ -d lib ] && [ \"$(ls -A lib 2>/dev/null)\" ]; then mkdir -p /app/lib && cp -a lib/* /app/lib/; fi\n"
+            "      - if [ -d share ] && [ \"$(ls -A share 2>/dev/null)\" ]; then mkdir -p /app/share/flint && cp -a share/* /app/share/flint/; fi\n"
             f"      - install -Dm644 {resolved_app_id}.desktop /app/share/applications/{resolved_app_id}.desktop\n"
             f"      - install -Dm644 {resolved_app_id}.metainfo.xml /app/share/metainfo/{resolved_app_id}.metainfo.xml\n"
             "    sources:\n"
@@ -2316,15 +2484,162 @@ def publish_project(
 
         fp_cmd = ["flatpak-builder", "--force-clean", str(dest / "build-dir"), str(yml_path)]
         commands.append(fp_cmd)
+        if not dry_run and shutil.which("flatpak-builder"):
+            res = subprocess.run(fp_cmd, cwd=str(dest), capture_output=True, text=True, check=False)
+            executed.append({"cmd": fp_cmd, "returncode": res.returncode, "stderr": res.stderr.strip()})
         manifest = {
             "target": "flatpak",
             "app_id": resolved_app_id,
             "manifest_yml": yml_path.name,
             "version": app_ver,
+            "binary_staged": payload["binary_staged"],
+            "libs_bundled": payload["libs_bundled"],
+            "flpk_staged": payload["flpk_staged"],
             "dry_run": dry_run,
             "commands": commands,
         }
         mpath = dest / "flatpak-manifest.json"
+        _write_text_file(mpath, json.dumps(manifest, indent=2) + "\n")
+        artifacts.append(str(mpath))
+        return {"ok": True, "target": target, "out_dir": str(dest), "artifacts": artifacts, "commands": commands, "executed": executed, "manifest": manifest}
+
+    if target == "windows":
+        win_bin_dir = dest / "bin"
+        win_bin_dir.mkdir(parents=True, exist_ok=True)
+        exe_name = f"{slug}.exe"
+        staged_exe = False
+        for cand in (proj / "build" / exe_name, proj / "dist" / "windows" / "bin" / exe_name):
+            if cand.is_file():
+                if not dry_run:
+                    shutil.copy2(cand, win_bin_dir / exe_name)
+                staged_exe = True
+                break
+        run_bat = f'@echo off\r\nsetlocal\r\n"%~dp0bin\\{exe_name}" %*\r\n'
+        bat_path = dest / "run.bat"
+        _write_text_file(bat_path, run_bat)
+        artifacts.append(str(bat_path))
+        vdf_steam = (
+            '"AppBuild"\n{\n'
+            f'  "Desc" "{title} {app_ver} (Windows)"\n'
+            f'  "ContentRoot" "{dest}"\n'
+            '  "BuildOutput" "./steam_out"\n}\n'
+        )
+        vdf_path = dest / f"steampipe_{slug}_windows.vdf"
+        _write_text_file(vdf_path, vdf_steam)
+        artifacts.append(str(vdf_path))
+        sign_cmd = ["signtool", "sign", "/fd", "SHA256", str(win_bin_dir / exe_name)]
+        commands.append(sign_cmd)
+        manifest = {
+            "target": "windows",
+            "name": kebab,
+            "title": title,
+            "version": app_ver,
+            "executable": f"bin/{exe_name}",
+            "binary_staged": staged_exe,
+            "steampipe_vdf": vdf_path.name,
+            "dry_run": dry_run,
+            "commands": commands,
+        }
+        mpath = dest / "windows-manifest.json"
+        _write_text_file(mpath, json.dumps(manifest, indent=2) + "\n")
+        artifacts.append(str(mpath))
+        return {"ok": True, "target": target, "out_dir": str(dest), "artifacts": artifacts, "commands": commands, "executed": executed, "manifest": manifest}
+
+    if target == "macos":
+        app_bundle = dest / f"{title}.app"
+        contents = app_bundle / "Contents"
+        (contents / "MacOS").mkdir(parents=True, exist_ok=True)
+        (contents / "Frameworks").mkdir(parents=True, exist_ok=True)
+        (contents / "Resources").mkdir(parents=True, exist_ok=True)
+        info_plist = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+            '<plist version="1.0"><dict>\n'
+            f"  <key>CFBundleName</key><string>{title}</string>\n"
+            f"  <key>CFBundleIdentifier</key><string>{resolved_app_id}</string>\n"
+            f"  <key>CFBundleVersion</key><string>{app_ver}</string>\n"
+            f"  <key>CFBundleExecutable</key><string>{slug}</string>\n"
+            "  <key>CFBundlePackageType</key><string>APPL</string>\n"
+            "  <key>NSHighResolutionCapable</key><true/>\n"
+            "</dict></plist>\n"
+        )
+        plist_path = contents / "Info.plist"
+        _write_text_file(plist_path, info_plist)
+        artifacts.append(str(plist_path))
+        sign_cmd = ["codesign", "--deep", "--force", "--options", "runtime", "--sign", "-", str(app_bundle)]
+        commands.append(sign_cmd)
+        manifest = {
+            "target": "macos",
+            "name": kebab,
+            "title": title,
+            "app_id": resolved_app_id,
+            "version": app_ver,
+            "app_bundle": str(app_bundle),
+            "dry_run": dry_run,
+            "commands": commands,
+        }
+        mpath = dest / "macos-manifest.json"
+        _write_text_file(mpath, json.dumps(manifest, indent=2) + "\n")
+        artifacts.append(str(mpath))
+        return {"ok": True, "target": target, "out_dir": str(dest), "artifacts": artifacts, "commands": commands, "executed": executed, "manifest": manifest}
+
+    if target == "server":
+        srv_bin_dir = dest / "bin"
+        srv_lib_dir = dest / "lib"
+        srv_bin_dir.mkdir(parents=True, exist_ok=True)
+        srv_lib_dir.mkdir(parents=True, exist_ok=True)
+        payload = _stage_native_release_payload(
+            proj, slug, kebab, proj_sec, entry_file,
+            srv_bin_dir, srv_lib_dir, dest,
+            root, dry_run, commands, executed,
+        )
+        server_toml = (
+            "[server]\n"
+            f'name = "{kebab}"\n'
+            f'version = "{app_ver}"\n'
+            "headless = true\n"
+            "udp_port = 7777\n"
+            "max_clients = 64\n"
+            "tick_hz = 60\n"
+            "disable_gpu = true\n"
+            "disable_audio = true\n"
+        )
+        srv_cfg_path = dest / "server.toml"
+        _write_text_file(srv_cfg_path, server_toml)
+        artifacts.append(str(srv_cfg_path))
+        start_sh = (
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            'HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"\n'
+            'export LD_LIBRARY_PATH="$HERE/lib:${LD_LIBRARY_PATH:-}"\n'
+            "export FLINT_HEADLESS=1\n"
+            "export FLINT_NO_GPU=1\n"
+            "export FLINT_NO_AUDIO=1\n"
+            f'exec "$HERE/bin/{slug}" --headless --config "$HERE/server.toml" "$@"\n'
+        )
+        start_sh_path = dest / "start-server.sh"
+        _write_text_file(start_sh_path, start_sh, executable=True)
+        artifacts.append(str(start_sh_path))
+        bin_sha256 = ""
+        staged_bin_path = srv_bin_dir / slug
+        if staged_bin_path.is_file():
+            bin_sha256 = hashlib.sha256(staged_bin_path.read_bytes()).hexdigest()
+        manifest = {
+            "target": "server",
+            "name": kebab,
+            "version": app_ver,
+            "headless": True,
+            "executable": f"bin/{slug}",
+            "binary_staged": payload["binary_staged"],
+            "binary_sha256": bin_sha256,
+            "libs_bundled": len(payload["libs_bundled"]),
+            "flpk_staged": payload["flpk_staged"],
+            "config": srv_cfg_path.name,
+            "launcher": start_sh_path.name,
+            "dry_run": dry_run,
+            "commands": commands,
+        }
+        mpath = dest / "server-manifest.json"
         _write_text_file(mpath, json.dumps(manifest, indent=2) + "\n")
         artifacts.append(str(mpath))
         return {"ok": True, "target": target, "out_dir": str(dest), "artifacts": artifacts, "commands": commands, "executed": executed, "manifest": manifest}
@@ -2407,27 +2722,20 @@ def publish_project(
         )
         run_sh_path = linux_dir / "run.sh"
         _write_text_file(run_sh_path, run_sh, executable=True)
-        if (proj / "flint.toml").is_file():
-            shutil.copy2(proj / "flint.toml", linux_dir / "flint.toml")
-        # Stage prebuilt binary if present in project build/ or dist/
-        staged_bin = False
-        for cand in (
-            proj / "build" / kebab,
-            proj / "build" / slug,
-            proj / "dist" / kebab / "bin" / kebab,
-            proj / "dist" / kebab / "bin" / slug,
-        ):
-            if cand.is_file() and os.access(cand, os.X_OK):
-                shutil.copy2(cand, linux_dir / "bin" / slug)
-                os.chmod(linux_dir / "bin" / slug, 0o755)
-                staged_bin = True
-                break
+        payload = _stage_native_release_payload(
+            proj, slug, kebab, proj_sec, entry_file,
+            linux_dir / "bin", linux_dir / "lib", linux_dir,
+            root, dry_run, commands, executed,
+        )
+        staged_bin = payload["binary_staged"]
         linux_manifest_txt = (
             f"name={kebab}\n"
             f"version={app_ver}\n"
             f"platform=linux\n"
             f"entrypoint=bin/{slug}\n"
             f"binary_staged={'true' if staged_bin else 'false'}\n"
+            f"libs_bundled={len(payload['libs_bundled'])}\n"
+            f"flpk_staged={'true' if payload['flpk_staged'] else 'false'}\n"
         )
         _write_text_file(linux_dir / "MANIFEST.txt", linux_manifest_txt)
         artifacts.append(str(run_sh_path))
@@ -2475,6 +2783,616 @@ def publish_project(
     _write_text_file(mpath, json.dumps(manifest, indent=2) + "\n")
     artifacts.append(str(mpath))
     return {"ok": True, "target": target, "out_dir": str(dest), "artifacts": artifacts, "commands": commands, "executed": executed, "manifest": manifest}
+
+
+COMMERCIAL_SAFE_LICENSES = frozenset({"MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "CC-BY-4.0", "ISC", "Unlicense"})
+
+BUILTIN_MODEL_REGISTRY: List[Dict[str, Any]] = [
+    {
+        "id": "motionbricks-soma-v6",
+        "filename": "mmm_v6_soma_fp32.onnx",
+        "license": "Apache-2.0",
+        "commercial_safe": True,
+        "subsystem": "flint.ml.motionbricks",
+        "sha256": "",
+    },
+    {
+        "id": "rgbmocap-pose-v1",
+        "filename": "rgbmocap_pose.onnx",
+        "license": "MIT",
+        "commercial_safe": True,
+        "subsystem": "flint.ml.rgbmocap",
+        "sha256": "",
+    },
+    {
+        "id": "gemx-monocular-v1",
+        "filename": "gemx_soma.onnx",
+        "license": "Non-Commercial-Research",
+        "commercial_safe": False,
+        "subsystem": "flint.ml.gemx",
+        "sha256": "",
+    },
+]
+
+
+def inspect_models_registry(
+    models_dir: Optional[Path] = None,
+    *,
+    require_commercial: bool = False,
+    root: Path = ROOT,
+) -> Dict[str, Any]:
+    """Lists ML models, computes SHA-256 digests for present weights, and validates commercial licenses."""
+    mdir = (models_dir if models_dir is not None else (root / "models")).resolve()
+    entries: List[Dict[str, Any]] = []
+    violations: List[str] = []
+    seen_files: set[str] = set()
+    for spec in BUILTIN_MODEL_REGISTRY:
+        fpath = mdir / spec["filename"]
+        present = fpath.is_file()
+        digest = hashlib.sha256(fpath.read_bytes()).hexdigest() if present else ""
+        expected = spec.get("sha256", "")
+        sha_ok = (not expected) or (digest == expected)
+        lic = spec["license"]
+        commercial_ok = lic in COMMERCIAL_SAFE_LICENSES
+        if require_commercial and present and not commercial_ok:
+            violations.append(f"{spec['id']} ({lic})")
+        entries.append({
+            "id": spec["id"],
+            "filename": spec["filename"],
+            "present": present,
+            "sha256": digest,
+            "sha256_ok": sha_ok,
+            "license": lic,
+            "commercial_safe": commercial_ok,
+            "subsystem": spec["subsystem"],
+        })
+        seen_files.add(spec["filename"])
+
+    # Also inspect any custom models/*.json manifests in `models_dir`
+    if mdir.is_dir():
+        for mf in sorted(mdir.glob("*.model.json")):
+            try:
+                data = json.loads(mf.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            fname = str(data.get("filename", ""))
+            if not fname or fname in seen_files:
+                continue
+            fpath = mdir / fname
+            present = fpath.is_file()
+            digest = hashlib.sha256(fpath.read_bytes()).hexdigest() if present else ""
+            expected = str(data.get("sha256", ""))
+            sha_ok = (not expected) or (digest == expected)
+            lic = str(data.get("license", "UNKNOWN"))
+            commercial_ok = lic in COMMERCIAL_SAFE_LICENSES
+            if require_commercial and (not commercial_ok or not sha_ok):
+                violations.append(f"{data.get('id', fname)} (license={lic}, sha_ok={sha_ok})")
+            entries.append({
+                "id": str(data.get("id", mf.stem)),
+                "filename": fname,
+                "present": present,
+                "sha256": digest,
+                "sha256_ok": sha_ok,
+                "license": lic,
+                "commercial_safe": commercial_ok,
+                "subsystem": str(data.get("subsystem", "custom")),
+            })
+            seen_files.add(fname)
+
+    ok = (len(violations) == 0) and all(e["sha256_ok"] for e in entries)
+    return {
+        "ok": ok,
+        "models_dir": str(mdir),
+        "require_commercial": require_commercial,
+        "models": entries,
+        "violations": violations,
+    }
+
+
+def _cmd_charpipe(argv: Sequence[str]) -> int:
+    """Zero-Blender Pure-Mojo 3D character pipeline CLI (`check`, `align`, `weights`, `socket`, `handle-check`, `repair`)."""
+    p = argparse.ArgumentParser(
+        prog="flint charpipe",
+        description="Zero-Blender Pure-Mojo 3D character refinement, socket solving, motion repair & QA.",
+    )
+    p.add_argument("action", choices=("check", "align", "weights", "socket", "handle-check", "repair"))
+    p.add_argument("path", help="Target .glb character, weapon, or animation file.")
+    p.add_argument("--dry-run", action="store_true", help="Print build & invocation commands without running.")
+    p.add_argument("--json", action="store_true", help="Emit JSON output.")
+    args, extra = p.parse_known_args(argv)
+
+    tool_src = ROOT / "tools" / "charpipe_tool.mojo"
+    tool_bin = ROOT / "build" / "flint-charpipe"
+    mojo_bin, _mojo_env = _resolve_mojo_env(ROOT)
+    build_cmd = [
+        mojo_bin, "build", str(tool_src), "-o", str(tool_bin),
+        "-I", str(ROOT / "src"), "-I", str(ROOT / "tests"),
+        "-O3", "--fp-mode", "contract=off", "--Werror",
+    ]
+    run_cmd = [str(tool_bin), args.action, args.path, *extra]
+    if args.dry_run:
+        payload = {"ok": True, "action": args.action, "build_cmd": build_cmd, "run_cmd": run_cmd}
+        print(json.dumps(payload, indent=2) if args.json else f"[flint charpipe] dry-run: {' '.join(run_cmd)}")
+        return 0
+    if not tool_bin.is_file() or tool_bin.stat().st_mtime < tool_src.stat().st_mtime:
+        tool_bin.parent.mkdir(parents=True, exist_ok=True)
+        bres = subprocess.run(build_cmd, env=_mojo_env, check=False)
+        if bres.returncode != 0:
+            return bres.returncode
+    rres = subprocess.run(run_cmd, check=False)
+    return rres.returncode
+
+
+def _cmd_vfx(argv: Sequence[str]) -> int:
+    """Pure-Mojo executable `.flvfx` Effect-Tree CLI (`presets`, `export`, `validate`, `recombine`, `eval`, `bench`)."""
+    p = argparse.ArgumentParser(
+        prog="flint vfx",
+        description="Pure-Mojo `.flvfx` executable Effect-Tree presets, validation, recombination, compilation & VFX-Bench QA.",
+    )
+    p.add_argument("action", choices=("presets", "export", "validate", "recombine", "eval", "bench"))
+    p.add_argument("--dry-run", action="store_true", help="Print build & invocation commands without running.")
+    p.add_argument("--json", action="store_true", help="Emit JSON output.")
+    args, extra = p.parse_known_args(argv)
+
+    tool_src = ROOT / "tools" / "vfx_tool.mojo"
+    tool_bin = ROOT / "build" / "flint-vfx"
+    mojo_bin, _mojo_env = _resolve_mojo_env(ROOT)
+    build_cmd = [
+        mojo_bin, "build", str(tool_src), "-o", str(tool_bin),
+        "-I", str(ROOT / "src"), "-I", str(ROOT / "tests"),
+        "-O3", "--fp-mode", "contract=off", "--Werror",
+    ]
+    run_cmd = [str(tool_bin), args.action, *extra]
+    if args.dry_run:
+        payload = {"ok": True, "action": args.action, "build_cmd": build_cmd, "run_cmd": run_cmd}
+        print(json.dumps(payload, indent=2) if args.json else f"[flint vfx] dry-run: {' '.join(run_cmd)}")
+        return 0
+    vfx_sources = [tool_src, *(ROOT / "src" / "flint" / "vfx").glob("*.mojo")]
+    newest_mtime = max(s.stat().st_mtime for s in vfx_sources if s.is_file())
+    if not tool_bin.is_file() or tool_bin.stat().st_mtime < newest_mtime:
+        tool_bin.parent.mkdir(parents=True, exist_ok=True)
+        bres = subprocess.run(build_cmd, env=_mojo_env, check=False)
+        if bres.returncode != 0:
+            return bres.returncode
+    rres = subprocess.run(run_cmd, check=False)
+    return rres.returncode
+
+
+def _cmd_studies(argv: Sequence[str]) -> int:
+    """Pure-Mojo procedural graphics studies CLI (`list`, `bake`, `qa`, `wind-check`, `export-glsl`)."""
+    p = argparse.ArgumentParser(
+        prog="flint studies",
+        description="Pure-Mojo microstructure PBR baking, SDF sculpt Lipschitz QA & exact-Jacobian wind checks.",
+    )
+    p.add_argument("action", choices=("list", "bake", "qa", "wind-check", "export-glsl"))
+    p.add_argument("--dry-run", action="store_true", help="Print build & invocation commands without running.")
+    p.add_argument("--json", action="store_true", help="Emit JSON output.")
+    args, extra = p.parse_known_args(argv)
+
+    tool_src = ROOT / "tools" / "studies_tool.mojo"
+    tool_bin = ROOT / "build" / "flint-studies"
+    mojo_bin, _mojo_env = _resolve_mojo_env(ROOT)
+    build_cmd = [
+        mojo_bin, "build", str(tool_src), "-o", str(tool_bin),
+        "-I", str(ROOT / "src"), "-I", str(ROOT / "tests"),
+        "-O3", "--fp-mode", "contract=off", "--Werror",
+    ]
+    run_cmd = [str(tool_bin), args.action, *extra]
+    if args.dry_run:
+        payload = {"ok": True, "action": args.action, "build_cmd": build_cmd, "run_cmd": run_cmd}
+        print(json.dumps(payload, indent=2) if args.json else f"[flint studies] dry-run: {' '.join(run_cmd)}")
+        return 0
+    study_sources = [
+        tool_src,
+        ROOT / "src" / "flint" / "procedural" / "wind_deform.mojo",
+        ROOT / "src" / "flint" / "procedural" / "sdf_sculpt.mojo",
+        ROOT / "src" / "flint" / "procedural" / "sdf_qa.mojo",
+        ROOT / "src" / "flint" / "procedural" / "micro_materials.mojo",
+        ROOT / "src" / "flint" / "procedural" / "sdf.mojo",
+    ]
+    newest_mtime = max(s.stat().st_mtime for s in study_sources if s.is_file())
+    if not tool_bin.is_file() or tool_bin.stat().st_mtime < newest_mtime:
+        tool_bin.parent.mkdir(parents=True, exist_ok=True)
+        bres = subprocess.run(build_cmd, env=_mojo_env, check=False)
+        if bres.returncode != 0:
+            return bres.returncode
+    rres = subprocess.run(run_cmd, check=False)
+    return rres.returncode
+
+
+def _cmd_visualize(argv: Sequence[str]) -> int:
+    """Pure-Mojo interactive 3D CAD cutaway & tactile explainer CLI (`presets`, `route`, `qa`, `export-html`)."""
+    p = argparse.ArgumentParser(
+        prog="flint visualize",
+        description="Pure-Mojo 3D CAD cutaways, Dim & Illuminate Director, QA gate & offline HTML5 explainer exporter.",
+    )
+    p.add_argument("action", choices=("presets", "route", "qa", "export-html"))
+    p.add_argument("--dry-run", action="store_true", help="Print build & invocation commands without running.")
+    p.add_argument("--json", action="store_true", help="Emit JSON output.")
+    args, extra = p.parse_known_args(argv)
+
+    tool_src = ROOT / "tools" / "visualize_tool.mojo"
+    tool_bin = ROOT / "build" / "flint-visualize"
+    mojo_bin, _mojo_env = _resolve_mojo_env(ROOT)
+    build_cmd = [
+        mojo_bin, "build", str(tool_src), "-o", str(tool_bin),
+        "-I", str(ROOT / "src"), "-I", str(ROOT / "tests"),
+        "-O3", "--fp-mode", "contract=off", "--Werror",
+    ]
+    run_cmd = [str(tool_bin), args.action, *extra]
+    if args.dry_run:
+        payload = {"ok": True, "action": args.action, "build_cmd": build_cmd, "run_cmd": run_cmd}
+        print(json.dumps(payload, indent=2) if args.json else f"[flint visualize] dry-run: {' '.join(run_cmd)}")
+        return 0
+    vis_sources = [
+        tool_src,
+        ROOT / "src" / "flint" / "procedural" / "cad_kit.mojo",
+        ROOT / "src" / "flint" / "studio" / "explainer.mojo",
+        ROOT / "src" / "flint" / "studio" / "explainer_html.mojo",
+        ROOT / "src" / "flint" / "studio" / "explainer_qa.mojo",
+    ]
+    newest_mtime = max(s.stat().st_mtime for s in vis_sources if s.is_file())
+    if not tool_bin.is_file() or tool_bin.stat().st_mtime < newest_mtime:
+        tool_bin.parent.mkdir(parents=True, exist_ok=True)
+        bres = subprocess.run(build_cmd, env=_mojo_env, check=False)
+        if bres.returncode != 0:
+            return bres.returncode
+    rres = subprocess.run(run_cmd, check=False)
+    return rres.returncode
+
+
+def _cmd_cad(argv: Sequence[str]) -> int:
+    """Pure-Mojo B-Rep CAD kernel & ISO 10303-21 STEP CLI (`presets`, `measure`, `validate`, `boolean`, `export-step`)."""
+    p = argparse.ArgumentParser(
+        prog="flint cad",
+        description="Pure-Mojo exact B-Rep solids, planar BSP booleans, queries & ISO 10303-21 STEP AP214 export.",
+    )
+    p.add_argument("action", choices=("presets", "measure", "validate", "boolean", "export-step"))
+    p.add_argument("--dry-run", action="store_true", help="Print build & invocation commands without running.")
+    p.add_argument("--json", action="store_true", help="Emit JSON output.")
+    args, extra = p.parse_known_args(argv)
+
+    tool_src = ROOT / "tools" / "cad_tool.mojo"
+    tool_bin = ROOT / "build" / "flint-cad"
+    mojo_bin, _mojo_env = _resolve_mojo_env(ROOT)
+    build_cmd = [
+        mojo_bin, "build", str(tool_src), "-o", str(tool_bin),
+        "-I", str(ROOT / "src"), "-I", str(ROOT / "tests"),
+        "-O3", "--fp-mode", "contract=off", "--Werror",
+    ]
+    run_cmd = [str(tool_bin), args.action, *extra]
+    if args.dry_run:
+        payload = {"ok": True, "action": args.action, "build_cmd": build_cmd, "run_cmd": run_cmd}
+        print(json.dumps(payload, indent=2) if args.json else f"[flint cad] dry-run: {' '.join(run_cmd)}")
+        return 0
+    cad_sources = [
+        tool_src,
+        ROOT / "src" / "flint" / "procedural" / "brep.mojo",
+        ROOT / "src" / "flint" / "procedural" / "brep_query.mojo",
+        ROOT / "src" / "flint" / "procedural" / "step_export.mojo",
+        ROOT / "src" / "flint" / "procedural" / "brep_assembly.mojo",
+    ]
+    newest_mtime = max(s.stat().st_mtime for s in cad_sources if s.is_file())
+    if not tool_bin.is_file() or tool_bin.stat().st_mtime < newest_mtime:
+        tool_bin.parent.mkdir(parents=True, exist_ok=True)
+        bres = subprocess.run(build_cmd, env=_mojo_env, check=False)
+        if bres.returncode != 0:
+            return bres.returncode
+    rres = subprocess.run(run_cmd, check=False)
+    return rres.returncode
+
+
+def _cmd_rig(argv: Sequence[str]) -> int:
+    """Pure-Mojo headless rigging, kinematics, exact inertia & 8-frame contact-sheet CLI."""
+    p = argparse.ArgumentParser(
+        prog="flint rig",
+        description="Pure-Mojo Rig-Pipe DSL, SDLS/FABRIK IK, Blow & Binstock inertia & zero-GPU 8-frame contact-sheet PNG renderer.",
+        allow_abbrev=False,
+    )
+    p.add_argument("action", choices=("spec", "eval", "inertia", "contact-sheet"))
+    p.add_argument("--dry-run", action="store_true", help="Print build & invocation commands without running.")
+    p.add_argument("--json", action="store_true", help="Emit JSON output.")
+    args, extra = p.parse_known_args(argv)
+
+    tool_src = ROOT / "tools" / "rig_tool.mojo"
+    tool_bin = ROOT / "build" / "flint-rig"
+    mojo_bin, _mojo_env = _resolve_mojo_env(ROOT)
+    build_cmd = [
+        mojo_bin, "build", str(tool_src), "-o", str(tool_bin),
+        "-I", str(ROOT / "src"), "-I", str(ROOT / "tests"),
+        "-O3", "--fp-mode", "contract=off", "--Werror",
+    ]
+    run_cmd = [str(tool_bin), args.action, *extra]
+    if args.dry_run:
+        payload = {"ok": True, "action": args.action, "build_cmd": build_cmd, "run_cmd": run_cmd}
+        print(json.dumps(payload, indent=2) if args.json else f"[flint rig] dry-run: {' '.join(run_cmd)}")
+        return 0
+    rig_sources = [
+        tool_src,
+        ROOT / "src" / "flint" / "physics" / "poly_inertia.mojo",
+        ROOT / "src" / "flint" / "physics" / "rca_ccd.mojo",
+        ROOT / "src" / "flint" / "anim" / "inertialize.mojo",
+        ROOT / "src" / "flint" / "anim" / "jacobian_ik.mojo",
+        ROOT / "src" / "flint" / "anim" / "rig_pipe.mojo",
+    ]
+    newest_mtime = max(s.stat().st_mtime for s in rig_sources if s.is_file())
+    if not tool_bin.is_file() or tool_bin.stat().st_mtime < newest_mtime:
+        tool_bin.parent.mkdir(parents=True, exist_ok=True)
+        bres = subprocess.run(build_cmd, env=_mojo_env, check=False)
+        if bres.returncode != 0:
+            return bres.returncode
+    rres = subprocess.run(run_cmd, check=False)
+    return rres.returncode
+
+
+def _cmd_game(argv: Sequence[str]) -> int:
+    """Pure-Mojo dual Human/RL AgentEnv verifier & AI Practice Arena CLI (`list`, `verify`, `arena`)."""
+    p = argparse.ArgumentParser(
+        prog="flint game",
+        description="Pure-Mojo Game-Anything harness verifier (`controls`/`determinism`/`solvability`) & AI Practice Arena.",
+        allow_abbrev=False,
+    )
+    p.add_argument("action", choices=("list", "verify", "arena"))
+    p.add_argument("--dry-run", action="store_true", help="Print build & invocation commands without running.")
+    p.add_argument("--json", action="store_true", help="Emit JSON output.")
+    args, extra = p.parse_known_args(argv)
+
+    tool_src = ROOT / "tools" / "game_env_tool.mojo"
+    tool_bin = ROOT / "build" / "flint-game"
+    mojo_bin, _mojo_env = _resolve_mojo_env(ROOT)
+    build_cmd = [
+        mojo_bin, "build", str(tool_src), "-o", str(tool_bin),
+        "-I", str(ROOT / "src"), "-I", str(ROOT / "tests"),
+        "-O3", "--fp-mode", "contract=off", "--Werror",
+    ]
+    run_cmd = [str(tool_bin), args.action, *extra]
+    if args.dry_run:
+        payload = {"ok": True, "action": args.action, "build_cmd": build_cmd, "run_cmd": run_cmd}
+        print(json.dumps(payload, indent=2) if args.json else f"[flint game] dry-run: {' '.join(run_cmd)}")
+        return 0
+    game_sources = [
+        tool_src,
+        ROOT / "src" / "flint" / "ai" / "agent_env.mojo",
+        ROOT / "src" / "flint" / "ai" / "learning_envs.mojo",
+        ROOT / "src" / "flint" / "ai" / "game_verify.mojo",
+        ROOT / "src" / "flint" / "ai" / "arena.mojo",
+    ]
+    newest_mtime = max(s.stat().st_mtime for s in game_sources if s.is_file())
+    if not tool_bin.is_file() or tool_bin.stat().st_mtime < newest_mtime:
+        tool_bin.parent.mkdir(parents=True, exist_ok=True)
+        bres = subprocess.run(build_cmd, env=_mojo_env, check=False)
+        if bres.returncode != 0:
+            return bres.returncode
+    rres = subprocess.run(run_cmd, check=False)
+    return rres.returncode
+
+
+def _cmd_meshqa(argv: Sequence[str]) -> int:
+    """Pure-Mojo Mesh QA, Auto-Repair, 13 Expert 3D Prompts, Real-World Scale & MCP Auth CLI."""
+    p = argparse.ArgumentParser(
+        prog="flint meshqa",
+        description="Pure-Mojo Mesh Quality / 3D-Print Checker, Auto-Repair, Expert 3D Prompts, Scale Registry & HMAC-SHA256 MCP Auth.",
+        allow_abbrev=False,
+    )
+    p.add_argument("action", choices=("analyze", "repair", "prompts", "scale", "auth-test"))
+    p.add_argument("--dry-run", action="store_true", help="Print build & invocation commands without running.")
+    p.add_argument("--json", action="store_true", help="Emit JSON output.")
+    args, extra = p.parse_known_args(argv)
+
+    tool_src = ROOT / "tools" / "meshqa_tool.mojo"
+    tool_bin = ROOT / "build" / "flint-meshqa"
+    mojo_bin, _mojo_env = _resolve_mojo_env(ROOT)
+    build_cmd = [
+        mojo_bin, "build", str(tool_src), "-o", str(tool_bin),
+        "-I", str(ROOT / "src"), "-I", str(ROOT / "tests"),
+        "-O3", "--fp-mode", "contract=off", "--Werror",
+    ]
+    run_cmd = [str(tool_bin), args.action, *extra]
+    if args.dry_run:
+        payload = {"ok": True, "action": args.action, "build_cmd": build_cmd, "run_cmd": run_cmd}
+        print(json.dumps(payload, indent=2) if args.json else f"[flint meshqa] dry-run: {' '.join(run_cmd)}")
+        return 0
+    meshqa_sources = [
+        tool_src,
+        ROOT / "src" / "flint" / "devtools" / "mcp_auth.mojo",
+        ROOT / "src" / "flint" / "procedural" / "mesh_quality.mojo",
+        ROOT / "src" / "flint" / "studio" / "expert_prompts.mojo",
+    ]
+    newest_mtime = max(s.stat().st_mtime for s in meshqa_sources if s.is_file())
+    if not tool_bin.is_file() or tool_bin.stat().st_mtime < newest_mtime:
+        tool_bin.parent.mkdir(parents=True, exist_ok=True)
+        bres = subprocess.run(build_cmd, env=_mojo_env, check=False)
+        if bres.returncode != 0:
+            return bres.returncode
+    rres = subprocess.run(run_cmd, check=False)
+    return rres.returncode
+
+
+def _cmd_pbr(argv: Sequence[str]) -> int:
+    """Pure-Mojo 50-Material Exact-Periodic PBR Atlas, 6-Channel Weathering, HeightLerp Blend & Verifier CLI."""
+    p = argparse.ArgumentParser(
+        prog="flint pbr",
+        description="Pure-Mojo Exact-Periodic PBR Atlas (`list`/`search`/`recommend`/`synth`/`blend`/`verify`/`export-llms`).",
+        allow_abbrev=False,
+    )
+    p.add_argument("action", choices=("list", "search", "recommend", "synth", "blend", "verify", "export-llms"))
+    p.add_argument("--dry-run", action="store_true", help="Print build & invocation commands without running.")
+    p.add_argument("--json", action="store_true", help="Emit JSON output.")
+    args, extra = p.parse_known_args(argv)
+
+    tool_src = ROOT / "tools" / "pbr_tool.mojo"
+    tool_bin = ROOT / "build" / "flint-pbr"
+    mojo_bin, _mojo_env = _resolve_mojo_env(ROOT)
+    build_cmd = [
+        mojo_bin, "build", str(tool_src), "-o", str(tool_bin),
+        "-I", str(ROOT / "src"), "-I", str(ROOT / "tests"),
+        "-O3", "--fp-mode", "contract=off", "--Werror",
+    ]
+    run_cmd = [str(tool_bin), args.action, *extra]
+    if args.dry_run:
+        payload = {"ok": True, "action": args.action, "build_cmd": build_cmd, "run_cmd": run_cmd}
+        print(json.dumps(payload, indent=2) if args.json else f"[flint pbr] dry-run: {' '.join(run_cmd)}")
+        return 0
+    pbr_sources = [
+        tool_src,
+        ROOT / "src" / "flint" / "procedural" / "pbr_catalog.mojo",
+        ROOT / "src" / "flint" / "procedural" / "pbr_weather.mojo",
+        ROOT / "src" / "flint" / "procedural" / "pbr_blend.mojo",
+        ROOT / "src" / "flint" / "procedural" / "pbr_atlas.mojo",
+    ]
+    newest_mtime = max(s.stat().st_mtime for s in pbr_sources if s.is_file())
+    if not tool_bin.is_file() or tool_bin.stat().st_mtime < newest_mtime:
+        tool_bin.parent.mkdir(parents=True, exist_ok=True)
+        bres = subprocess.run(build_cmd, env=_mojo_env, check=False)
+        if bres.returncode != 0:
+            return bres.returncode
+    rres = subprocess.run(run_cmd, check=False)
+    return rres.returncode
+
+
+def _cmd_bench3d(argv: Sequence[str]) -> int:
+    """Pure-Mojo BLIP-3D Reference 3D Benchmark Scorer (`CD`/`F@0.01`/`F@0.05`/`NC`), Unified 3-in-1 Conditioning & Leak Guard CLI."""
+    p = argparse.ArgumentParser(
+        prog="flint bench3d",
+        description="Pure-Mojo 3D Shape Benchmark Scorer (`score`/`cond-demo`/`dedup-check`).",
+        allow_abbrev=False,
+    )
+    p.add_argument("action", choices=("score", "cond-demo", "dedup-check"))
+    p.add_argument("--dry-run", action="store_true", help="Print build & invocation commands without running.")
+    p.add_argument("--json", action="store_true", help="Emit JSON output.")
+    args, extra = p.parse_known_args(argv)
+
+    tool_src = ROOT / "tools" / "bench3d_tool.mojo"
+    tool_bin = ROOT / "build" / "flint-bench3d"
+    mojo_bin, _mojo_env = _resolve_mojo_env(ROOT)
+    build_cmd = [
+        mojo_bin, "build", str(tool_src), "-o", str(tool_bin),
+        "-I", str(ROOT / "src"), "-I", str(ROOT / "tests"),
+        "-O3", "--fp-mode", "contract=off", "--Werror",
+    ]
+    run_cmd = [str(tool_bin), args.action, *extra]
+    if args.dry_run:
+        payload = {"ok": True, "action": args.action, "build_cmd": build_cmd, "run_cmd": run_cmd}
+        print(json.dumps(payload, indent=2) if args.json else f"[flint bench3d] dry-run: {' '.join(run_cmd)}")
+        return 0
+    bench_sources = [
+        tool_src,
+        ROOT / "src" / "flint" / "ml" / "blip3d_cond.mojo",
+        ROOT / "src" / "flint" / "procedural" / "mesh_benchmark.mojo",
+        ROOT / "src" / "flint" / "assets" / "asset_card.mojo",
+    ]
+    newest_mtime = max(s.stat().st_mtime for s in bench_sources if s.is_file())
+    if not tool_bin.is_file() or tool_bin.stat().st_mtime < newest_mtime:
+        tool_bin.parent.mkdir(parents=True, exist_ok=True)
+        bres = subprocess.run(build_cmd, env=_mojo_env, check=False)
+        if bres.returncode != 0:
+            return bres.returncode
+    rres = subprocess.run(run_cmd, check=False)
+    return rres.returncode
+
+
+def _cmd_dxf(argv: Sequence[str]) -> int:
+    """Pure-Mojo ASCII DXF Inspector, Revision Diff + Revision Clouds, B-Rep Extruder & Offline CAD HTML Viewer."""
+    p = argparse.ArgumentParser(
+        prog="flint dxf",
+        description="Pure-Mojo MLightCAD-style DXF CLI (`inspect`/`export`/`diff`/`extrude`/`viewer`).",
+        allow_abbrev=False,
+    )
+    p.add_argument("action", choices=("inspect", "export", "diff", "extrude", "viewer"))
+    p.add_argument("--dry-run", action="store_true", help="Print build & invocation commands without running.")
+    p.add_argument("--json", action="store_true", help="Emit JSON output.")
+    args, extra = p.parse_known_args(argv)
+
+    tool_src = ROOT / "tools" / "dxf_tool.mojo"
+    tool_bin = ROOT / "build" / "flint-dxf"
+    mojo_bin, _mojo_env = _resolve_mojo_env(ROOT)
+    build_cmd = [
+        mojo_bin, "build", str(tool_src), "-o", str(tool_bin),
+        "-I", str(ROOT / "src"), "-I", str(ROOT / "tests"),
+        "-O3", "--fp-mode", "contract=off", "--Werror",
+    ]
+    run_cmd = [str(tool_bin), args.action, *extra]
+    if args.dry_run:
+        payload = {"ok": True, "action": args.action, "build_cmd": build_cmd, "run_cmd": run_cmd}
+        print(json.dumps(payload, indent=2) if args.json else f"[flint dxf] dry-run: {' '.join(run_cmd)}")
+        return 0
+    dxf_sources = [
+        tool_src,
+        ROOT / "src" / "flint" / "procedural" / "dxf.mojo",
+        ROOT / "src" / "flint" / "procedural" / "dxf_diff.mojo",
+        ROOT / "src" / "flint" / "studio" / "dxf_html.mojo",
+    ]
+    newest_mtime = max(s.stat().st_mtime for s in dxf_sources if s.is_file())
+    if not tool_bin.is_file() or tool_bin.stat().st_mtime < newest_mtime:
+        tool_bin.parent.mkdir(parents=True, exist_ok=True)
+        bres = subprocess.run(build_cmd, env=_mojo_env, check=False)
+        if bres.returncode != 0:
+            return bres.returncode
+    rres = subprocess.run(run_cmd, check=False)
+    return rres.returncode
+
+
+def _cmd_video(argv: Sequence[str]) -> int:
+    """Pure-Mojo Programmatic Video Renderer CLI (`presets`, `render` -> `.gif`/`.y4m`/`.wav`/`.svg`/preview `.html`)."""
+    p = argparse.ArgumentParser(
+        prog="flint video",
+        description="Pure-Mojo FFrames-style programmatic video renderer (`presets`/`render`).",
+        allow_abbrev=False,
+    )
+    p.add_argument("action", choices=("presets", "render"))
+    p.add_argument("--dry-run", action="store_true", help="Print build & invocation commands without running.")
+    p.add_argument("--json", action="store_true", help="Emit JSON output.")
+    args, extra = p.parse_known_args(argv)
+
+    tool_src = ROOT / "tools" / "video_tool.mojo"
+    tool_bin = ROOT / "build" / "flint-video"
+    mojo_bin, _mojo_env = _resolve_mojo_env(ROOT)
+    build_cmd = [
+        mojo_bin, "build", str(tool_src), "-o", str(tool_bin),
+        "-I", str(ROOT / "src"), "-I", str(ROOT / "tests"),
+        "-O3", "--fp-mode", "contract=off", "--Werror",
+    ]
+    run_cmd = [str(tool_bin), args.action, *extra]
+    if args.dry_run:
+        payload = {"ok": True, "action": args.action, "build_cmd": build_cmd, "run_cmd": run_cmd}
+        print(json.dumps(payload, indent=2) if args.json else f"[flint video] dry-run: {' '.join(run_cmd)}")
+        return 0
+    video_sources = [
+        tool_src,
+        ROOT / "src" / "flint" / "studio" / "video_timeline.mojo",
+        ROOT / "src" / "flint" / "studio" / "video_canvas.mojo",
+        ROOT / "src" / "flint" / "studio" / "video_render.mojo",
+    ]
+    newest_mtime = max(s.stat().st_mtime for s in video_sources if s.is_file())
+    if not tool_bin.is_file() or tool_bin.stat().st_mtime < newest_mtime:
+        tool_bin.parent.mkdir(parents=True, exist_ok=True)
+        bres = subprocess.run(build_cmd, env=_mojo_env, check=False)
+        if bres.returncode != 0:
+            return bres.returncode
+    rres = subprocess.run(run_cmd, check=False)
+    return rres.returncode
+
+
+def _cmd_models(argv: Sequence[str]) -> int:
+    p = argparse.ArgumentParser(prog="flint models", description="List, SHA-256 verify, and license-audit Flint ML models.")
+    p.add_argument("action", nargs="?", default="list", choices=("list", "verify", "check-license"))
+    p.add_argument("--models-dir", type=Path, default=None, help="Directory containing model weights & *.model.json manifests.")
+    p.add_argument("--commercial-only", action="store_true", help="Fail if any present model has a non-commercial license.")
+    p.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
+    args = p.parse_args(argv)
+    req_comm = args.commercial_only or (args.action == "check-license")
+    report = inspect_models_registry(args.models_dir, require_commercial=req_comm, root=ROOT)
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(f"[flint models:{args.action}] dir={report['models_dir']} ok={report['ok']}")
+        for m in report["models"]:
+            st = "PRESENT" if m["present"] else "absent "
+            comm = "commercial-safe" if m["commercial_safe"] else "NON-COMMERCIAL"
+            print(f"  - {m['id']:<24} [{st}] {m['license']:<24} ({comm})")
+        if report["violations"]:
+            print("  VIOLATIONS: " + ", ".join(report["violations"]))
+    return 0 if report["ok"] else 1
 
 
 def _cmd_publish(argv: Sequence[str]) -> int:
@@ -2828,6 +3746,32 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _cmd_pkg(rest)
         if sub == "publish":
             return _cmd_publish(rest)
+        if sub == "models":
+            return _cmd_models(rest)
+        if sub == "charpipe":
+            return _cmd_charpipe(rest)
+        if sub == "vfx":
+            return _cmd_vfx(rest)
+        if sub == "studies":
+            return _cmd_studies(rest)
+        if sub == "visualize":
+            return _cmd_visualize(rest)
+        if sub == "cad":
+            return _cmd_cad(rest)
+        if sub == "rig":
+            return _cmd_rig(rest)
+        if sub == "game":
+            return _cmd_game(rest)
+        if sub == "meshqa":
+            return _cmd_meshqa(rest)
+        if sub == "pbr":
+            return _cmd_pbr(rest)
+        if sub == "bench3d":
+            return _cmd_bench3d(rest)
+        if sub == "dxf":
+            return _cmd_dxf(rest)
+        if sub == "video":
+            return _cmd_video(rest)
         if sub == "vsix":
             return _cmd_vsix(rest)
         if sub == "relay":

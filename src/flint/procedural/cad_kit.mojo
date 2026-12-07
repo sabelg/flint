@@ -1,0 +1,633 @@
+"""Parametric 3D Mechanical CAD & Cutaway Primitives (`flint.procedural.cad_kit`).
+
+100% Pure Mojo 1.2 adaptation of Engine A mechanical CAD primitives and color-lock guardrails
+from *Aaryan1524/Visualize* (MIT License):
+  - Strict 4-token monochrome clay structural palette (`clayLight`, `clayMid`, `clayDark`, `graphite`)
+    + 5 saturated focus/force accent tokens (`orange`, `cobalt`, `ember`, `teal`, `gold`).
+  - `extract_hard_edges`: dihedral-angle crease/silhouette edge extractor (`EdgesGeometry` equivalent).
+  - 11 parametric mechanical primitives returning `CadPart` (`NativeMesh` + hard edges + bounds):
+    `cad_cutaway_cylinder`, `cad_blade_ring`, `cad_combustor_ring`, `cad_shaft`, `cad_pipe_elbow`,
+    `cad_helical_spring`, `cad_spur_gear`, `cad_piston_plunger`, `cad_flow_ribbon`,
+    `cad_box_plate`, `cad_base_mount`.
+"""
+from std.collections import Dict, List
+from std.math import abs, cos, max, min, sin, sqrt
+
+from flint.assets.model import NativeMesh
+from flint.core.math import Vec3
+
+comptime _PI: Float32 = 3.14159265
+comptime _TAU: Float32 = 6.28318530
+
+
+# ---------------------------------------------------------------------------
+# Color Lock Palette Tokens
+# ---------------------------------------------------------------------------
+
+def cad_is_structural_token(token: String) -> Bool:
+    return (
+        token == "clayLight"
+        or token == "clayMid"
+        or token == "clayDark"
+        or token == "graphite"
+    )
+
+
+def cad_is_accent_token(token: String) -> Bool:
+    return (
+        token == "orange"
+        or token == "cobalt"
+        or token == "ember"
+        or token == "teal"
+        or token == "gold"
+    )
+
+
+def cad_token_rgb(token: String, dark_mode: Bool = False) -> Vec3:
+    """Maps Visualize palette tokens to linear RGB (adapting monochrome clay for Light/Dark Studio)."""
+    if token == "clayLight":
+        return Vec3(0.42, 0.44, 0.48) if dark_mode else Vec3(0.86, 0.85, 0.82)
+    if token == "clayMid":
+        return Vec3(0.30, 0.32, 0.36) if dark_mode else Vec3(0.70, 0.69, 0.66)
+    if token == "clayDark":
+        return Vec3(0.20, 0.22, 0.26) if dark_mode else Vec3(0.50, 0.49, 0.47)
+    if token == "graphite":
+        return Vec3(0.14, 0.15, 0.18) if dark_mode else Vec3(0.24, 0.25, 0.27)
+    if token == "orange":
+        return Vec3(0.95, 0.46, 0.14)
+    if token == "cobalt":
+        return Vec3(0.20, 0.56, 0.96)
+    if token == "ember":
+        return Vec3(0.96, 0.26, 0.14)
+    if token == "teal":
+        return Vec3(0.14, 0.78, 0.72)
+    if token == "gold":
+        return Vec3(0.94, 0.76, 0.22)
+    return Vec3(0.70, 0.69, 0.66)
+
+
+def _pack_rgb(c: Vec3) -> UInt32:
+    var r = Int(max(Float32(0.0), min(Float32(1.0), c.x)) * Float32(255.0) + Float32(0.5))
+    var g = Int(max(Float32(0.0), min(Float32(1.0), c.y)) * Float32(255.0) + Float32(0.5))
+    var b = Int(max(Float32(0.0), min(Float32(1.0), c.z)) * Float32(255.0) + Float32(0.5))
+    return UInt32(0xFF000000) | (UInt32(r) << 16) | (UInt32(g) << 8) | UInt32(b)
+
+
+# ---------------------------------------------------------------------------
+# CAD Part & Crease Edge Structures
+# ---------------------------------------------------------------------------
+
+@fieldwise_init
+struct CadEdgeSegment(Copyable, ImplicitlyCopyable, Movable):
+    var a: Vec3
+    var b: Vec3
+
+
+struct CadPart(Copyable, Movable):
+    var id: String
+    var label: String
+    var color_token: String
+    var is_force: Bool
+    var mesh: NativeMesh
+    var edges: List[CadEdgeSegment]
+    var bounds_min: Vec3
+    var bounds_max: Vec3
+
+    def __init__(
+        out self,
+        id: String = "part",
+        label: String = "Part",
+        color_token: String = "clayMid",
+        is_force: Bool = False,
+    ):
+        self.id = id
+        self.label = label
+        self.color_token = color_token
+        self.is_force = is_force
+        self.mesh = NativeMesh()
+        self.mesh.name = id
+        self.mesh.material_name = color_token
+        self.mesh.base_color = _pack_rgb(cad_token_rgb(color_token, False))
+        self.mesh.roughness = Float32(0.78) if not is_force else Float32(0.35)
+        self.edges = List[CadEdgeSegment]()
+        self.bounds_min = Vec3()
+        self.bounds_max = Vec3()
+
+    def __init__(out self, *, copy: Self):
+        self.id = copy.id
+        self.label = copy.label
+        self.color_token = copy.color_token
+        self.is_force = copy.is_force
+        self.mesh = copy.mesh.copy()
+        self.edges = copy.edges.copy()
+        self.bounds_min = copy.bounds_min
+        self.bounds_max = copy.bounds_max
+
+
+def _push_vert(mut m: NativeMesh, p: Vec3, n: Vec3, u: Float32 = 0.0, v: Float32 = 0.0) -> Int:
+    var idx = len(m.positions) // 3
+    m.positions.append(p.x)
+    m.positions.append(p.y)
+    m.positions.append(p.z)
+    var nn = n.normalized()
+    if nn.length_squared() < Float32(1e-8):
+        nn = Vec3(0.0, 1.0, 0.0)
+    m.normals.append(nn.x)
+    m.normals.append(nn.y)
+    m.normals.append(nn.z)
+    m.texcoords.append(u)
+    m.texcoords.append(v)
+    return idx
+
+
+def _push_tri(mut m: NativeMesh, i0: Int, i1: Int, i2: Int):
+    m.indices.append(i0)
+    m.indices.append(i1)
+    m.indices.append(i2)
+
+
+def _push_quad(mut m: NativeMesh, p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3):
+    var n = (p1 - p0).cross(p2 - p0)
+    if n.length_squared() < Float32(1e-12):
+        return
+    var i0 = _push_vert(m, p0, n, Float32(0.0), Float32(0.0))
+    var i1 = _push_vert(m, p1, n, Float32(1.0), Float32(0.0))
+    var i2 = _push_vert(m, p2, n, Float32(1.0), Float32(1.0))
+    var i3 = _push_vert(m, p3, n, Float32(0.0), Float32(1.0))
+    _push_tri(m, i0, i1, i2)
+    _push_tri(m, i0, i2, i3)
+
+
+def _vert_pos(m: NativeMesh, idx: Int) -> Vec3:
+    var o = idx * 3
+    return Vec3(m.positions[o], m.positions[o + 1], m.positions[o + 2])
+
+
+def _pos_key(p: Vec3) -> UInt64:
+    """Quantizes vertex position to 0.5mm grid so split-normal CAD edges weld cleanly."""
+    var ix = Int(p.x * Float32(2000.0) + (Float32(0.5) if p.x >= Float32(0.0) else Float32(-0.5))) + 1048576
+    var iy = Int(p.y * Float32(2000.0) + (Float32(0.5) if p.y >= Float32(0.0) else Float32(-0.5))) + 1048576
+    var iz = Int(p.z * Float32(2000.0) + (Float32(0.5) if p.z >= Float32(0.0) else Float32(-0.5))) + 1048576
+    return (UInt64(ix & 0x1FFFFF) << 42) | (UInt64(iy & 0x1FFFFF) << 21) | UInt64(iz & 0x1FFFFF)
+
+
+def _edge_key(ka: UInt64, kb: UInt64) -> UInt64:
+    var lo = ka if ka < kb else kb
+    var hi = kb if ka < kb else ka
+    return (lo * UInt64(0x9E3779B97F4A7C15)) ^ (hi * UInt64(0xBF58476D1CE4E5B9))
+
+
+def extract_hard_edges(mesh: NativeMesh, threshold_deg: Float32 = 28.0) -> List[CadEdgeSegment]:
+    """Extracts crisp CAD crease & open-boundary edges (Pure-Mojo `EdgesGeometry` equivalent)."""
+    var cos_thresh = cos(threshold_deg * _PI / Float32(180.0))
+    var n_tris = len(mesh.indices) // 3
+    var edge_map = Dict[UInt64, Int]()
+    var normals = List[Vec3]()
+    var seg_a = List[Vec3]()
+    var seg_b = List[Vec3]()
+    var counts = List[Int]()
+    var keep = List[Bool]()
+
+    for ti in range(n_tris):
+        var a = _vert_pos(mesh, mesh.indices[ti * 3])
+        var b = _vert_pos(mesh, mesh.indices[ti * 3 + 1])
+        var c = _vert_pos(mesh, mesh.indices[ti * 3 + 2])
+        var face_n = (b - a).cross(c - a)
+        var fl = face_n.length()
+        if fl < Float32(1e-8):
+            continue
+        face_n = face_n * (Float32(1.0) / fl)
+
+        var ka = _pos_key(a)
+        var kb = _pos_key(b)
+        var kc = _pos_key(c)
+
+        var pts_0 = [a, b, c]
+        var pts_1 = [b, c, a]
+        var keys_0 = [ka, kb, kc]
+        var keys_1 = [kb, kc, ka]
+
+        for ei in range(3):
+            var ek = _edge_key(keys_0[ei], keys_1[ei])
+            var existing = edge_map.get(ek)
+            if existing:
+                var slot = existing.value()
+                counts[slot] += 1
+                if normals[slot].dot(face_n) < cos_thresh:
+                    keep[slot] = True
+            else:
+                var slot = len(normals)
+                edge_map[ek] = slot
+                normals.append(face_n)
+                seg_a.append(pts_0[ei])
+                seg_b.append(pts_1[ei])
+                counts.append(1)
+                keep.append(False)
+
+    var out = List[CadEdgeSegment]()
+    for i in range(len(normals)):
+        if counts[i] == 1 or keep[i]:
+            out.append(CadEdgeSegment(seg_a[i], seg_b[i]))
+    return out^
+
+
+def _finalize_part(mut part: CadPart, crease_deg: Float32 = 28.0):
+    var n_v = len(part.mesh.positions) // 3
+    if n_v > 0:
+        var bmin = _vert_pos(part.mesh, 0)
+        var bmax = bmin
+        for i in range(1, n_v):
+            var p = _vert_pos(part.mesh, i)
+            bmin = Vec3(min(bmin.x, p.x), min(bmin.y, p.y), min(bmin.z, p.z))
+            bmax = Vec3(max(bmax.x, p.x), max(bmax.y, p.y), max(bmax.z, p.z))
+        part.bounds_min = bmin
+        part.bounds_max = bmax
+    part.edges = extract_hard_edges(part.mesh, crease_deg)
+
+
+def _basis_for_axis(axis: Vec3) -> Tuple[Vec3, Vec3, Vec3]:
+    var ax = axis.normalized()
+    if ax.length_squared() < Float32(1e-8):
+        ax = Vec3(1.0, 0.0, 0.0)
+    var ref_v = Vec3(0.0, 1.0, 0.0) if abs(ax.y) < Float32(0.9) else Vec3(0.0, 0.0, 1.0)
+    var u = ref_v.cross(ax).normalized()
+    var v = ax.cross(u).normalized()
+    return (ax, u, v)
+
+
+# ---------------------------------------------------------------------------
+# 11 Parametric Mechanical CAD & Cutaway Primitives
+# ---------------------------------------------------------------------------
+
+@always_inline
+def _cyl_pt(center: Vec3, ax: Vec3, u: Vec3, v: Vec3, rad: Float32, ang: Float32, x_off: Float32) -> Vec3:
+    return center + ax * x_off + (u * cos(ang) + v * sin(ang)) * rad
+
+
+def cad_cutaway_cylinder(
+    id: String,
+    label: String,
+    outer_r: Float32,
+    inner_r: Float32,
+    length: Float32,
+    cutaway_start_deg: Float32 = 35.0,
+    cutaway_sweep_deg: Float32 = 250.0,
+    segs: Int = 28,
+    center: Vec3 = Vec3(),
+    axis: Vec3 = Vec3(1.0, 0.0, 0.0),
+    color_token: String = "clayLight",
+    is_force: Bool = False,
+) -> CadPart:
+    """Hollow cylindrical housing with exact radial cutaway section walls."""
+    var part = CadPart(id, label, color_token, is_force)
+    var b = _basis_for_axis(axis)
+    var ax = b[0]; var u = b[1]; var v = b[2]
+    var half_l = max(Float32(1e-3), length) * Float32(0.5)
+    var r_out = max(Float32(2e-3), outer_r)
+    var r_in = max(Float32(1e-3), min(r_out - Float32(1e-3), inner_r))
+    var n = max(6, segs)
+    var a0 = cutaway_start_deg * _PI / Float32(180.0)
+    var sweep = max(Float32(10.0), min(Float32(360.0), cutaway_sweep_deg)) * _PI / Float32(180.0)
+
+    for i in range(n):
+        var t0 = a0 + sweep * (Float32(i) / Float32(n))
+        var t1 = a0 + sweep * (Float32(i + 1) / Float32(n))
+        var o00 = _cyl_pt(center, ax, u, v, r_out, t0, -half_l); var o10 = _cyl_pt(center, ax, u, v, r_out, t1, -half_l)
+        var o01 = _cyl_pt(center, ax, u, v, r_out, t0, half_l);  var o11 = _cyl_pt(center, ax, u, v, r_out, t1, half_l)
+        var i00 = _cyl_pt(center, ax, u, v, r_in, t0, -half_l);  var i10 = _cyl_pt(center, ax, u, v, r_in, t1, -half_l)
+        var i01 = _cyl_pt(center, ax, u, v, r_in, t0, half_l);   var i11 = _cyl_pt(center, ax, u, v, r_in, t1, half_l)
+        # Outer wall, inner wall, front annulus, back annulus
+        _push_quad(part.mesh, o00, o01, o11, o10)
+        _push_quad(part.mesh, i00, i10, i11, i01)
+        _push_quad(part.mesh, i00, o00, o10, i10)
+        _push_quad(part.mesh, o01, i01, i11, o11)
+
+    if cutaway_sweep_deg < Float32(359.5):
+        # Exact cutaway section caps at a0 and a0 + sweep
+        var a1 = a0 + sweep
+        _push_quad(part.mesh, _cyl_pt(center, ax, u, v, r_in, a0, -half_l), _cyl_pt(center, ax, u, v, r_in, a0, half_l), _cyl_pt(center, ax, u, v, r_out, a0, half_l), _cyl_pt(center, ax, u, v, r_out, a0, -half_l))
+        _push_quad(part.mesh, _cyl_pt(center, ax, u, v, r_out, a1, -half_l), _cyl_pt(center, ax, u, v, r_out, a1, half_l), _cyl_pt(center, ax, u, v, r_in, a1, half_l), _cyl_pt(center, ax, u, v, r_in, a1, -half_l))
+
+    _finalize_part(part)
+    return part^
+
+
+def cad_blade_ring(
+    id: String,
+    label: String,
+    hub_r: Float32,
+    tip_r: Float32,
+    blade_count: Int = 14,
+    chord: Float32 = 0.16,
+    pitch_deg: Float32 = 30.0,
+    center: Vec3 = Vec3(),
+    axis: Vec3 = Vec3(1.0, 0.0, 0.0),
+    color_token: String = "clayMid",
+) -> CadPart:
+    """Radial fan / compressor / turbine rotor with twisted blades."""
+    var part = CadPart(id, label, color_token, False)
+    var b = _basis_for_axis(axis)
+    var ax = b[0]; var u = b[1]; var v = b[2]
+    var nb = max(4, blade_count)
+    var pitch = pitch_deg * _PI / Float32(180.0)
+    var half_c = max(Float32(0.01), chord) * Float32(0.5)
+    var thick = max(Float32(0.008), chord * Float32(0.14))
+
+    for bi in range(nb):
+        var ang = _TAU * Float32(bi) / Float32(nb)
+        var rad_dir = u * cos(ang) + v * sin(ang)
+        var tan_dir = u * (-sin(ang)) + v * cos(ang)
+        var chord_dir = ax * cos(pitch) + tan_dir * sin(pitch)
+        var norm_dir = ax * (-sin(pitch)) + tan_dir * cos(pitch)
+
+        var r0 = center + rad_dir * hub_r
+        var r1 = center + rad_dir * tip_r
+        var a0 = r0 - chord_dir * half_c + norm_dir * thick
+        var b0 = r0 + chord_dir * half_c + norm_dir * thick
+        var a1 = r1 - chord_dir * (half_c * Float32(0.85)) + norm_dir * (thick * Float32(0.6))
+        var b1 = r1 + chord_dir * (half_c * Float32(0.85)) + norm_dir * (thick * Float32(0.6))
+
+        var c0 = r0 - chord_dir * half_c - norm_dir * thick
+        var d0 = r0 + chord_dir * half_c - norm_dir * thick
+        var c1 = r1 - chord_dir * (half_c * Float32(0.85)) - norm_dir * (thick * Float32(0.6))
+        var d1 = r1 + chord_dir * (half_c * Float32(0.85)) - norm_dir * (thick * Float32(0.6))
+
+        _push_quad(part.mesh, a0, b0, b1, a1)
+        _push_quad(part.mesh, d0, c0, c1, d1)
+        _push_quad(part.mesh, a0, a1, c1, c0)
+        _push_quad(part.mesh, b0, d0, d1, b1)
+        _push_quad(part.mesh, a1, b1, d1, c1)
+
+    _finalize_part(part)
+    return part^
+
+
+def cad_combustor_ring(
+    id: String,
+    label: String,
+    inner_r: Float32,
+    outer_r: Float32,
+    length: Float32,
+    center: Vec3 = Vec3(),
+    axis: Vec3 = Vec3(1.0, 0.0, 0.0),
+    color_token: String = "ember",
+    is_force: Bool = True,
+) -> CadPart:
+    """Annular combustion chamber / luminous flame torus sleeve."""
+    return cad_cutaway_cylinder(
+        id, label, outer_r, inner_r, length,
+        Float32(0.0), Float32(360.0), 24, center, axis, color_token, is_force,
+    )
+
+
+def cad_shaft(
+    id: String,
+    label: String,
+    radius: Float32,
+    length: Float32,
+    center: Vec3 = Vec3(),
+    axis: Vec3 = Vec3(1.0, 0.0, 0.0),
+    color_token: String = "graphite",
+) -> CadPart:
+    """Solid cylindrical drive shaft with end caps."""
+    var part = CadPart(id, label, color_token, False)
+    var b = _basis_for_axis(axis)
+    var ax = b[0]; var u = b[1]; var v = b[2]
+    var half_l = max(Float32(1e-3), length) * Float32(0.5)
+    var r = max(Float32(1e-3), radius)
+    var segs = 16
+    var c0 = center - ax * half_l
+    var c1 = center + ax * half_l
+
+    for i in range(segs):
+        var t0 = _TAU * Float32(i) / Float32(segs)
+        var t1 = _TAU * Float32(i + 1) / Float32(segs)
+        var d0 = (u * cos(t0) + v * sin(t0)) * r
+        var d1 = (u * cos(t1) + v * sin(t1)) * r
+        _push_quad(part.mesh, c0 + d0, c1 + d0, c1 + d1, c0 + d1)
+        var ia = _push_vert(part.mesh, c0, ax * Float32(-1.0))
+        var ib = _push_vert(part.mesh, c0 + d1, ax * Float32(-1.0))
+        var ic = _push_vert(part.mesh, c0 + d0, ax * Float32(-1.0))
+        _push_tri(part.mesh, ia, ib, ic)
+        var ja = _push_vert(part.mesh, c1, ax)
+        var jb = _push_vert(part.mesh, c1 + d0, ax)
+        var jc = _push_vert(part.mesh, c1 + d1, ax)
+        _push_tri(part.mesh, ja, jb, jc)
+
+    _finalize_part(part)
+    return part^
+
+
+@always_inline
+def _pipe_ring_pt(center: Vec3, bend_r: Float32, pipe_r: Float32, a_bend: Float32, a_tube: Float32) -> Vec3:
+    var r_eff = bend_r + pipe_r * cos(a_tube)
+    return center + Vec3(r_eff * cos(a_bend), r_eff * sin(a_bend), pipe_r * sin(a_tube))
+
+
+def cad_pipe_elbow(
+    id: String,
+    label: String,
+    pipe_r: Float32,
+    bend_r: Float32,
+    sweep_deg: Float32 = 90.0,
+    center: Vec3 = Vec3(),
+    color_token: String = "clayDark",
+) -> CadPart:
+    """Swept 90-deg (or arbitrary angle) circular manifold pipe bend in XY plane."""
+    var part = CadPart(id, label, color_token, False)
+    var rings = 12
+    var segs = 12
+    var sweep = sweep_deg * _PI / Float32(180.0)
+
+    for ri in range(rings):
+        var b0 = sweep * Float32(ri) / Float32(rings)
+        var b1 = sweep * Float32(ri + 1) / Float32(rings)
+        for si in range(segs):
+            var s0 = _TAU * Float32(si) / Float32(segs)
+            var s1 = _TAU * Float32(si + 1) / Float32(segs)
+            _push_quad(
+                part.mesh,
+                _pipe_ring_pt(center, bend_r, pipe_r, b0, s0),
+                _pipe_ring_pt(center, bend_r, pipe_r, b1, s0),
+                _pipe_ring_pt(center, bend_r, pipe_r, b1, s1),
+                _pipe_ring_pt(center, bend_r, pipe_r, b0, s1),
+            )
+
+    _finalize_part(part)
+    return part^
+
+
+@always_inline
+def _spring_pt(center: Vec3, y0: Float32, height: Float32, turns: Float32, coil_r: Float32, wire_r: Float32, frac: Float32, tube_a: Float32) -> Vec3:
+    var ang = frac * turns * _TAU
+    var cy = y0 + frac * height
+    var r_eff = coil_r + wire_r * cos(tube_a)
+    return center + Vec3(r_eff * cos(ang), cy + wire_r * sin(tube_a), r_eff * sin(ang))
+
+
+def cad_helical_spring(
+    id: String,
+    label: String,
+    coil_r: Float32,
+    wire_r: Float32,
+    height: Float32,
+    turns: Float32 = 4.5,
+    center: Vec3 = Vec3(),
+    color_token: String = "graphite",
+) -> CadPart:
+    """Swept helical coil spring aligned along +Y."""
+    var part = CadPart(id, label, color_token, False)
+    var steps = max(16, Int(turns * Float32(12.0)))
+    var segs = 8
+    var y0 = -height * Float32(0.5)
+
+    for i in range(steps):
+        var f0 = Float32(i) / Float32(steps)
+        var f1 = Float32(i + 1) / Float32(steps)
+        for si in range(segs):
+            var s0 = _TAU * Float32(si) / Float32(segs)
+            var s1 = _TAU * Float32(si + 1) / Float32(segs)
+            _push_quad(
+                part.mesh,
+                _spring_pt(center, y0, height, turns, coil_r, wire_r, f0, s0),
+                _spring_pt(center, y0, height, turns, coil_r, wire_r, f1, s0),
+                _spring_pt(center, y0, height, turns, coil_r, wire_r, f1, s1),
+                _spring_pt(center, y0, height, turns, coil_r, wire_r, f0, s1),
+            )
+
+    _finalize_part(part)
+    return part^
+
+
+def cad_spur_gear(
+    id: String,
+    label: String,
+    pitch_r: Float32,
+    thickness: Float32,
+    teeth: Int = 14,
+    bore_r: Float32 = 0.08,
+    center: Vec3 = Vec3(),
+    axis: Vec3 = Vec3(0.0, 0.0, 1.0),
+    color_token: String = "clayMid",
+) -> CadPart:
+    """Toothed mechanical spur gear with center shaft bore."""
+    var part = CadPart(id, label, color_token, False)
+    var b = _basis_for_axis(axis)
+    var ax = b[0]; var u = b[1]; var v = b[2]
+    var nt = max(6, teeth)
+    var segs = nt * 4
+    var half_t = max(Float32(0.01), thickness) * Float32(0.5)
+    var tooth_h = pitch_r * Float32(0.14)
+    var r_in = max(Float32(0.01), min(pitch_r - tooth_h * Float32(1.5), bore_r))
+
+    for i in range(segs):
+        var a0 = _TAU * Float32(i) / Float32(segs)
+        var a1 = _TAU * Float32(i + 1) / Float32(segs)
+        var p0 = i % 4
+        var p1 = (i + 1) % 4
+        var r0 = pitch_r + tooth_h if (p0 == 1 or p0 == 2) else pitch_r - tooth_h * Float32(0.6)
+        var r1 = pitch_r + tooth_h if (p1 == 1 or p1 == 2) else pitch_r - tooth_h * Float32(0.6)
+        var o00 = _cyl_pt(center, ax, u, v, r0, a0, -half_t); var o10 = _cyl_pt(center, ax, u, v, r1, a1, -half_t)
+        var o01 = _cyl_pt(center, ax, u, v, r0, a0, half_t);  var o11 = _cyl_pt(center, ax, u, v, r1, a1, half_t)
+        var i00 = _cyl_pt(center, ax, u, v, r_in, a0, -half_t); var i10 = _cyl_pt(center, ax, u, v, r_in, a1, -half_t)
+        var i01 = _cyl_pt(center, ax, u, v, r_in, a0, half_t);  var i11 = _cyl_pt(center, ax, u, v, r_in, a1, half_t)
+        _push_quad(part.mesh, o00, o01, o11, o10)
+        _push_quad(part.mesh, i00, i10, i11, i01)
+        _push_quad(part.mesh, i00, o00, o10, i10)
+        _push_quad(part.mesh, o01, i01, i11, o11)
+
+    _finalize_part(part)
+    return part^
+
+
+def cad_piston_plunger(
+    id: String,
+    label: String,
+    radius: Float32,
+    crown_h: Float32,
+    rod_len: Float32,
+    center: Vec3 = Vec3(),
+    axis: Vec3 = Vec3(0.0, 1.0, 0.0),
+    color_token: String = "clayLight",
+) -> CadPart:
+    """Engine piston crown + connecting rod aligned along `axis`."""
+    var crown = cad_shaft(id, label, radius, crown_h, center, axis, color_token)
+    var ax = axis.normalized()
+    var rod_center = center - ax * (crown_h * Float32(0.5) + rod_len * Float32(0.5))
+    var rod = cad_shaft(id + "_rod", label, radius * Float32(0.24), rod_len, rod_center, axis, color_token)
+    # Merge rod geometry into crown part
+    var v_off = len(crown.mesh.positions) // 3
+    for i in range(len(rod.mesh.positions)):
+        crown.mesh.positions.append(rod.mesh.positions[i])
+        crown.mesh.normals.append(rod.mesh.normals[i])
+    for i in range(len(rod.mesh.texcoords)):
+        crown.mesh.texcoords.append(rod.mesh.texcoords[i])
+    for i in range(len(rod.mesh.indices)):
+        crown.mesh.indices.append(rod.mesh.indices[i] + v_off)
+    _finalize_part(crown)
+    return crown^
+
+
+def cad_flow_ribbon(
+    id: String,
+    label: String,
+    start_pt: Vec3,
+    end_pt: Vec3,
+    width: Float32 = 0.14,
+    wave_amp: Float32 = 0.04,
+    color_token: String = "cobalt",
+) -> CadPart:
+    """Directional airflow / exhaust / fluid stream ribbon (`is_force=True`)."""
+    var part = CadPart(id, label, color_token, True)
+    var span = end_pt - start_pt
+    var b = _basis_for_axis(span)
+    var side = b[1] * (width * Float32(0.5))
+    var lift = b[2]
+    var segs = 16
+    for i in range(segs):
+        var f0 = Float32(i) / Float32(segs)
+        var f1 = Float32(i + 1) / Float32(segs)
+        var c0 = start_pt + span * f0 + lift * (sin(f0 * _TAU * Float32(2.0)) * wave_amp)
+        var c1 = start_pt + span * f1 + lift * (sin(f1 * _TAU * Float32(2.0)) * wave_amp)
+        _push_quad(part.mesh, c0 - side, c1 - side, c1 + side, c0 + side)
+    _finalize_part(part)
+    return part^
+
+
+def cad_box_plate(
+    id: String,
+    label: String,
+    half_extents: Vec3,
+    center: Vec3 = Vec3(),
+    color_token: String = "clayDark",
+) -> CadPart:
+    """Structural box housing / engine block / mounting plate."""
+    var part = CadPart(id, label, color_token, False)
+    var hx = half_extents.x; var hy = half_extents.y; var hz = half_extents.z
+    var p000 = center + Vec3(-hx, -hy, -hz); var p100 = center + Vec3(hx, -hy, -hz)
+    var p010 = center + Vec3(-hx, hy, -hz);  var p110 = center + Vec3(hx, hy, -hz)
+    var p001 = center + Vec3(-hx, -hy, hz);  var p101 = center + Vec3(hx, -hy, hz)
+    var p011 = center + Vec3(-hx, hy, hz);   var p111 = center + Vec3(hx, hy, hz)
+    _push_quad(part.mesh, p001, p101, p111, p011)  # +Z
+    _push_quad(part.mesh, p100, p000, p010, p110)  # -Z
+    _push_quad(part.mesh, p101, p100, p110, p111)  # +X
+    _push_quad(part.mesh, p000, p001, p011, p010)  # -X
+    _push_quad(part.mesh, p011, p111, p110, p010)  # +Y
+    _push_quad(part.mesh, p000, p100, p101, p001)  # -Y
+    _finalize_part(part)
+    return part^
+
+
+def cad_base_mount(
+    id: String,
+    label: String,
+    width: Float32,
+    height: Float32,
+    depth: Float32,
+    center: Vec3 = Vec3(),
+    color_token: String = "graphite",
+) -> CadPart:
+    """Test-stand base pedestal plate."""
+    return cad_box_plate(
+        id, label, Vec3(width * Float32(0.5), height * Float32(0.5), depth * Float32(0.5)), center, color_token
+    )

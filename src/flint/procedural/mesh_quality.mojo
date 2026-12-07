@@ -1,0 +1,500 @@
+"""Pure-Mojo Mesh Topology Quality Analyzer, 3D-Print Checker & Auto-Repair.
+
+Inspects `NativeMesh` assets for manifoldness, watertightness, winding
+consistency, loose/duplicate vertices, degenerate/sliver faces, >45 deg print
+overhangs, and UV coverage, and provides one-call topological auto-repair.
+"""
+from std.collections import Dict, List
+from std.math import floor, sqrt
+from flint.assets.model import NativeMesh
+from flint.core.math import Vec3
+
+
+struct MeshQualityReport(Copyable, Movable):
+    var vertex_count: Int
+    var triangle_count: Int
+    var unique_edges: Int
+    var non_manifold_edges: Int
+    var boundary_open_edges: Int
+    var flipped_winding_edges: Int
+    var loose_vertices: Int
+    var duplicate_vertices: Int
+    var zero_area_faces: Int
+    var sliver_faces: Int
+    var overhang_faces_deg45: Int
+    var has_uvs: Bool
+    var out_of_bounds_uvs: Int
+    var bounds_min: Vec3
+    var bounds_max: Vec3
+    var is_watertight: Bool
+    var is_manifold: Bool
+    var consistent_winding: Bool
+    var health_score: Int
+    var recommendations: List[String]
+
+    def __init__(out self):
+        self.vertex_count = 0
+        self.triangle_count = 0
+        self.unique_edges = 0
+        self.non_manifold_edges = 0
+        self.boundary_open_edges = 0
+        self.flipped_winding_edges = 0
+        self.loose_vertices = 0
+        self.duplicate_vertices = 0
+        self.zero_area_faces = 0
+        self.sliver_faces = 0
+        self.overhang_faces_deg45 = 0
+        self.has_uvs = False
+        self.out_of_bounds_uvs = 0
+        self.bounds_min = Vec3(0.0, 0.0, 0.0)
+        self.bounds_max = Vec3(0.0, 0.0, 0.0)
+        self.is_watertight = False
+        self.is_manifold = False
+        self.consistent_winding = False
+        self.health_score = 0
+        self.recommendations = List[String]()
+
+
+struct MeshRepairReport(Copyable, Movable):
+    var vertices_before: Int
+    var vertices_after: Int
+    var triangles_before: Int
+    var triangles_after: Int
+    var welded_vertices: Int
+    var dropped_degenerate_triangles: Int
+    var removed_loose_vertices: Int
+    var recomputed_normals: Bool
+
+    def __init__(out self):
+        self.vertices_before = 0
+        self.vertices_after = 0
+        self.triangles_before = 0
+        self.triangles_after = 0
+        self.welded_vertices = 0
+        self.dropped_degenerate_triangles = 0
+        self.removed_loose_vertices = 0
+        self.recomputed_normals = False
+
+
+@always_inline
+def _quant_key(x: Float32, y: Float32, z: Float32, inv_tol: Float64) -> String:
+    var qx = Int(floor(Float64(x) * inv_tol + 0.5))
+    var qy = Int(floor(Float64(y) * inv_tol + 0.5))
+    var qz = Int(floor(Float64(z) * inv_tol + 0.5))
+    return String(qx) + "," + String(qy) + "," + String(qz)
+
+
+@always_inline
+def _quant_pos_norm_key(
+    x: Float32,
+    y: Float32,
+    z: Float32,
+    nx: Float32,
+    ny: Float32,
+    nz: Float32,
+    inv_tol: Float64,
+) -> String:
+    var qx = Int(floor(Float64(x) * inv_tol + 0.5))
+    var qy = Int(floor(Float64(y) * inv_tol + 0.5))
+    var qz = Int(floor(Float64(z) * inv_tol + 0.5))
+    var qnx = Int(floor(Float64(nx) * 1000.0 + 0.5))
+    var qny = Int(floor(Float64(ny) * 1000.0 + 0.5))
+    var qnz = Int(floor(Float64(nz) * 1000.0 + 0.5))
+    return (
+        String(qx) + "," + String(qy) + "," + String(qz)
+        + "|" + String(qnx) + "," + String(qny) + "," + String(qnz)
+    )
+
+
+def _edge_key(a: Int, b: Int) -> UInt64:
+    var lo = a if a < b else b
+    var hi = b if a < b else a
+    return (UInt64(lo) << 32) | UInt64(hi)
+
+
+def _vert_pos(mesh: NativeMesh, idx: Int) -> Vec3:
+    var b = idx * 3
+    return Vec3(mesh.positions[b], mesh.positions[b + 1], mesh.positions[b + 2])
+
+
+def analyze_mesh_quality(mesh: NativeMesh, weld_tol: Float32 = 1e-5) -> MeshQualityReport:
+    """Runs full topological, geometric, 3D-print overhang, and UV QA on a `NativeMesh`."""
+    var rep = MeshQualityReport()
+    var n_verts = len(mesh.positions) // 3
+    var n_tris = len(mesh.indices) // 3
+    rep.vertex_count = n_verts
+    rep.triangle_count = n_tris
+
+    if n_verts == 0:
+        rep.recommendations.append("Mesh has zero vertices; generate or import geometry before QA.")
+        return rep^
+
+    var has_normals = len(mesh.normals) >= n_verts * 3
+    var tol = weld_tol if weld_tol > 1e-9 else Float32(1e-5)
+    var inv_tol = 1.0 / Float64(tol)
+
+    # Spatial welding map (for topological edge adjacency even across hard-normal seams)
+    # and duplicate detector (coincident position + matching normal when normals exist).
+    var spatial_map = Dict[String, Int]()
+    var spatial_id = List[Int](length=n_verts, fill=0)
+    var next_spatial = 0
+
+    var exact_map = Dict[String, Int]()
+    var dup_count = 0
+
+    var min_p = _vert_pos(mesh, 0)
+    var max_p = min_p
+
+    for vi in range(n_verts):
+        var p = _vert_pos(mesh, vi)
+        if p.x < min_p.x:
+            min_p.x = p.x
+        if p.y < min_p.y:
+            min_p.y = p.y
+        if p.z < min_p.z:
+            min_p.z = p.z
+        if p.x > max_p.x:
+            max_p.x = p.x
+        if p.y > max_p.y:
+            max_p.y = p.y
+        if p.z > max_p.z:
+            max_p.z = p.z
+
+        var sk = _quant_key(p.x, p.y, p.z, inv_tol)
+        if sk in spatial_map:
+            try:
+                spatial_id[vi] = spatial_map[sk]
+            except:
+                spatial_id[vi] = 0
+        else:
+            spatial_map[sk] = next_spatial
+            spatial_id[vi] = next_spatial
+            next_spatial += 1
+
+        var ek: String
+        if has_normals:
+            var nb = vi * 3
+            ek = _quant_pos_norm_key(
+                p.x, p.y, p.z, mesh.normals[nb], mesh.normals[nb + 1], mesh.normals[nb + 2], inv_tol
+            )
+        else:
+            ek = sk
+        if ek in exact_map:
+            dup_count += 1
+        else:
+            exact_map[ek] = vi
+
+    rep.bounds_min = min_p
+    rep.bounds_max = max_p
+    rep.duplicate_vertices = dup_count
+
+    # UV coverage & [0, 1] bounds audit
+    var n_uvs = len(mesh.texcoords) // 2
+    rep.has_uvs = n_uvs >= n_verts and n_verts > 0
+    if n_uvs > 0:
+        var oob = 0
+        for ui in range(n_uvs):
+            var u = mesh.texcoords[ui * 2]
+            var v = mesh.texcoords[ui * 2 + 1]
+            if u < -1e-4 or u > 1.0001 or v < -1e-4 or v > 1.0001:
+                oob += 1
+        rep.out_of_bounds_uvs = oob
+
+    # Triangle, edge manifoldness, winding consistency, sliver & overhang checks
+    var used_vert = List[Bool](length=n_verts, fill=False)
+    var edge_to_slot = Dict[UInt64, Int]()
+    var edge_fwd = List[Int]()
+    var edge_rev = List[Int]()
+
+    for ti in range(n_tris):
+        var i0 = mesh.indices[ti * 3]
+        var i1 = mesh.indices[ti * 3 + 1]
+        var i2 = mesh.indices[ti * 3 + 2]
+        if i0 < 0 or i0 >= n_verts or i1 < 0 or i1 >= n_verts or i2 < 0 or i2 >= n_verts:
+            rep.zero_area_faces += 1
+            continue
+        used_vert[i0] = True
+        used_vert[i1] = True
+        used_vert[i2] = True
+
+        var p0 = _vert_pos(mesh, i0)
+        var p1 = _vert_pos(mesh, i1)
+        var p2 = _vert_pos(mesh, i2)
+        var e01 = p1 - p0
+        var e02 = p2 - p0
+        var e12 = p2 - p1
+        var cx = e01.y * e02.z - e01.z * e02.y
+        var cy = e01.z * e02.x - e01.x * e02.z
+        var cz = e01.x * e02.y - e01.y * e02.x
+        var cross_len = sqrt(Float64(cx) * Float64(cx) + Float64(cy) * Float64(cy) + Float64(cz) * Float64(cz))
+        var area = 0.5 * cross_len
+
+        if area < 1e-10:
+            rep.zero_area_faces += 1
+        else:
+            var l0 = sqrt(Float64(e01.x) * Float64(e01.x) + Float64(e01.y) * Float64(e01.y) + Float64(e01.z) * Float64(e01.z))
+            var l1 = sqrt(Float64(e02.x) * Float64(e02.x) + Float64(e02.y) * Float64(e02.y) + Float64(e02.z) * Float64(e02.z))
+            var l2 = sqrt(Float64(e12.x) * Float64(e12.x) + Float64(e12.y) * Float64(e12.y) + Float64(e12.z) * Float64(e12.z))
+            var max_e = l0
+            if l1 > max_e:
+                max_e = l1
+            if l2 > max_e:
+                max_e = l2
+            var aspect = (max_e * max_e) / (2.0 * area)
+            if aspect > 20.0:
+                rep.sliver_faces += 1
+            var ny = Float64(cy) / cross_len
+            if ny < -0.70710678:
+                rep.overhang_faces_deg45 += 1
+
+        var s0 = spatial_id[i0]
+        var s1 = spatial_id[i1]
+        var s2 = spatial_id[i2]
+        var ea: Array[Int, 3] = [s0, s1, s2]
+        var eb: Array[Int, 3] = [s1, s2, s0]
+        for k in range(3):
+            var a = ea[k]
+            var b = eb[k]
+            if a == b:
+                continue
+            var ek = _edge_key(a, b)
+            var slot: Int
+            if ek in edge_to_slot:
+                try:
+                    slot = edge_to_slot[ek]
+                except:
+                    slot = 0
+            else:
+                slot = len(edge_fwd)
+                edge_to_slot[ek] = slot
+                edge_fwd.append(0)
+                edge_rev.append(0)
+            if a < b:
+                edge_fwd[slot] += 1
+            else:
+                edge_rev[slot] += 1
+
+    var loose = 0
+    for vi in range(n_verts):
+        if not used_vert[vi]:
+            loose += 1
+    rep.loose_vertices = loose
+
+    rep.unique_edges = len(edge_fwd)
+    for ei in range(len(edge_fwd)):
+        var tot = edge_fwd[ei] + edge_rev[ei]
+        if tot == 1:
+            rep.boundary_open_edges += 1
+        elif tot > 2:
+            rep.non_manifold_edges += 1
+        elif tot == 2:
+            if edge_fwd[ei] != 1:
+                rep.flipped_winding_edges += 1
+
+    rep.is_manifold = rep.non_manifold_edges == 0 and n_tris > 0
+    rep.is_watertight = rep.is_manifold and rep.boundary_open_edges == 0
+    rep.consistent_winding = rep.flipped_winding_edges == 0 and n_tris > 0
+
+    # Weighted 0..100 health score & actionable recommendations
+    var score = 100
+    if rep.non_manifold_edges > 0:
+        score -= min(30, 10 + rep.non_manifold_edges * 2)
+        rep.recommendations.append(
+            "Fix " + String(rep.non_manifold_edges) + " non-manifold edges (>2 incident triangles)."
+        )
+    if rep.boundary_open_edges > 0:
+        score -= min(25, 8 + rep.boundary_open_edges)
+        rep.recommendations.append(
+            "Close " + String(rep.boundary_open_edges) + " open boundary edges to make the mesh watertight."
+        )
+    if rep.flipped_winding_edges > 0:
+        score -= min(20, 6 + rep.flipped_winding_edges * 2)
+        rep.recommendations.append(
+            "Recalculate consistent outward normals (" + String(rep.flipped_winding_edges) + " flipped-winding seams)."
+        )
+    if rep.zero_area_faces > 0:
+        score -= min(15, 5 + rep.zero_area_faces * 2)
+        rep.recommendations.append(
+            "Remove " + String(rep.zero_area_faces) + " degenerate zero-area triangles via repair_mesh_topology."
+        )
+    if rep.loose_vertices > 0:
+        score -= min(10, 3 + rep.loose_vertices)
+        rep.recommendations.append(
+            "Compact " + String(rep.loose_vertices) + " unreferenced loose vertices."
+        )
+    if rep.duplicate_vertices > 0:
+        score -= min(10, 2 + rep.duplicate_vertices // 4)
+        rep.recommendations.append(
+            "Weld " + String(rep.duplicate_vertices) + " redundant duplicate vertices."
+        )
+    if rep.sliver_faces > 0:
+        score -= min(10, 2 + rep.sliver_faces)
+        rep.recommendations.append(
+            "Retopologize " + String(rep.sliver_faces) + " high-aspect sliver triangles (>20:1)."
+        )
+    if rep.overhang_faces_deg45 > 0:
+        rep.recommendations.append(
+            "3D-print note: " + String(rep.overhang_faces_deg45) + " faces exceed 45-deg overhang; add supports or reorient."
+        )
+    if not rep.has_uvs:
+        rep.recommendations.append("Add UV coordinates before PBR texture baking.")
+    elif rep.out_of_bounds_uvs > 0:
+        rep.recommendations.append(
+            "Pack " + String(rep.out_of_bounds_uvs) + " UV vertices back inside [0, 1] space."
+        )
+
+    rep.health_score = max(0, min(100, score))
+    return rep^
+
+
+def repair_mesh_topology(
+    mesh: NativeMesh,
+    weld_tol: Float32 = 1e-5,
+    preserve_hard_normals: Bool = True,
+) -> Tuple[NativeMesh, MeshRepairReport]:
+    """Welds redundant duplicate vertices, drops degenerate faces, and compacts loose vertices."""
+    var rep = MeshRepairReport()
+    var n_verts = len(mesh.positions) // 3
+    var n_tris = len(mesh.indices) // 3
+    rep.vertices_before = n_verts
+    rep.triangles_before = n_tris
+
+    var out = NativeMesh()
+    out.name = mesh.name
+    out.material_name = mesh.material_name
+    out.base_color = mesh.base_color
+    out.roughness = mesh.roughness
+    out.metallic = mesh.metallic
+
+    if n_verts == 0 or n_tris == 0:
+        return (out^, rep^)
+
+    var has_normals = len(mesh.normals) >= n_verts * 3
+    var has_uvs = len(mesh.texcoords) >= n_verts * 2
+    var tol = weld_tol if weld_tol > 1e-9 else Float32(1e-5)
+    var inv_tol = 1.0 / Float64(tol)
+
+    # Step 1: Weld vertices into canonical slots.
+    var key_to_welded = Dict[String, Int]()
+    var old_to_welded = List[Int](length=n_verts, fill=0)
+    var welded_src = List[Int]()
+    for vi in range(n_verts):
+        var p = _vert_pos(mesh, vi)
+        var k: String
+        if preserve_hard_normals and has_normals:
+            var nb = vi * 3
+            k = _quant_pos_norm_key(
+                p.x, p.y, p.z, mesh.normals[nb], mesh.normals[nb + 1], mesh.normals[nb + 2], inv_tol
+            )
+        else:
+            k = _quant_key(p.x, p.y, p.z, inv_tol)
+        if k in key_to_welded:
+            try:
+                old_to_welded[vi] = key_to_welded[k]
+            except:
+                old_to_welded[vi] = 0
+            rep.welded_vertices += 1
+        else:
+            var wid = len(welded_src)
+            key_to_welded[k] = wid
+            old_to_welded[vi] = wid
+            welded_src.append(vi)
+
+    # Step 2: Remap triangles and drop out-of-range / collapsed / zero-area triangles.
+    var n_welded = len(welded_src)
+    var used_welded = List[Bool](length=n_welded, fill=False)
+    var kept_tris = List[Int]()
+    for ti in range(n_tris):
+        var o0 = mesh.indices[ti * 3]
+        var o1 = mesh.indices[ti * 3 + 1]
+        var o2 = mesh.indices[ti * 3 + 2]
+        if o0 < 0 or o0 >= n_verts or o1 < 0 or o1 >= n_verts or o2 < 0 or o2 >= n_verts:
+            rep.dropped_degenerate_triangles += 1
+            continue
+        var w0 = old_to_welded[o0]
+        var w1 = old_to_welded[o1]
+        var w2 = old_to_welded[o2]
+        if w0 == w1 or w1 == w2 or w2 == w0:
+            rep.dropped_degenerate_triangles += 1
+            continue
+        var p0 = _vert_pos(mesh, welded_src[w0])
+        var p1 = _vert_pos(mesh, welded_src[w1])
+        var p2 = _vert_pos(mesh, welded_src[w2])
+        var e01 = p1 - p0
+        var e02 = p2 - p0
+        var cx = e01.y * e02.z - e01.z * e02.y
+        var cy = e01.z * e02.x - e01.x * e02.z
+        var cz = e01.x * e02.y - e01.y * e02.x
+        var area = 0.5 * sqrt(Float64(cx) * Float64(cx) + Float64(cy) * Float64(cy) + Float64(cz) * Float64(cz))
+        if area < 1e-10:
+            rep.dropped_degenerate_triangles += 1
+            continue
+        used_welded[w0] = True
+        used_welded[w1] = True
+        used_welded[w2] = True
+        kept_tris.append(w0)
+        kept_tris.append(w1)
+        kept_tris.append(w2)
+
+    # Step 3: Compact loose/unreferenced vertices.
+    var welded_to_final = List[Int](length=n_welded, fill=-1)
+    var final_count = 0
+    for wi in range(n_welded):
+        if not used_welded[wi]:
+            rep.removed_loose_vertices += 1
+            continue
+        welded_to_final[wi] = final_count
+        final_count += 1
+        var sv = welded_src[wi]
+        var pb = sv * 3
+        out.positions.append(mesh.positions[pb])
+        out.positions.append(mesh.positions[pb + 1])
+        out.positions.append(mesh.positions[pb + 2])
+        if has_normals:
+            out.normals.append(mesh.normals[pb])
+            out.normals.append(mesh.normals[pb + 1])
+            out.normals.append(mesh.normals[pb + 2])
+        if has_uvs:
+            var ub = sv * 2
+            out.texcoords.append(mesh.texcoords[ub])
+            out.texcoords.append(mesh.texcoords[ub + 1])
+
+    for k in range(len(kept_tris)):
+        out.indices.append(welded_to_final[kept_tris[k]])
+
+    # Step 4: Recompute smooth area-weighted vertex normals if normals were absent.
+    if not has_normals and final_count > 0:
+        rep.recomputed_normals = True
+        var acc_x = List[Float64](length=final_count, fill=0.0)
+        var acc_y = List[Float64](length=final_count, fill=0.0)
+        var acc_z = List[Float64](length=final_count, fill=0.0)
+        var nt_out = len(out.indices) // 3
+        for ti in range(nt_out):
+            var a = out.indices[ti * 3]
+            var b = out.indices[ti * 3 + 1]
+            var c = out.indices[ti * 3 + 2]
+            var pa = _vert_pos(out, a)
+            var pb = _vert_pos(out, b)
+            var pc = _vert_pos(out, c)
+            var e1 = pb - pa
+            var e2 = pc - pa
+            var nx = Float64(e1.y * e2.z - e1.z * e2.y)
+            var ny = Float64(e1.z * e2.x - e1.x * e2.z)
+            var nz = Float64(e1.x * e2.y - e1.y * e2.x)
+            acc_x[a] += nx; acc_y[a] += ny; acc_z[a] += nz
+            acc_x[b] += nx; acc_y[b] += ny; acc_z[b] += nz
+            acc_x[c] += nx; acc_y[c] += ny; acc_z[c] += nz
+        for vi in range(final_count):
+            var l = sqrt(acc_x[vi] * acc_x[vi] + acc_y[vi] * acc_y[vi] + acc_z[vi] * acc_z[vi])
+            if l > 1e-12:
+                out.normals.append(Float32(acc_x[vi] / l))
+                out.normals.append(Float32(acc_y[vi] / l))
+                out.normals.append(Float32(acc_z[vi] / l))
+            else:
+                out.normals.append(Float32(0.0))
+                out.normals.append(Float32(1.0))
+                out.normals.append(Float32(0.0))
+
+    rep.vertices_after = final_count
+    rep.triangles_after = len(out.indices) // 3
+    return (out^, rep^)

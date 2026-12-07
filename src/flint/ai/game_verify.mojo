@@ -1,0 +1,221 @@
+"""Automated Game Harness Verifier (`flint.ai.game_verify`).
+
+100% Pure Mojo 1.2 port of *HKUDS/Game-Anything*'s `ga verify` quality gates (MIT License):
+  1. `controls_ok`: enforces `READY -> PLAYING -> PAUSED -> PLAYING -> REPLAY` lifecycle
+     (nothing moves on `READY` or while `PAUSED`; `replay(seed)` restores exact initial state).
+  2. `determinism_ok`: identical `(seed, actions)` produces bit-exact observations, rewards, and score.
+  3. `bounds_ok`: all observations & rewards stay finite and `action_mask` matches `action_count`.
+  4. `solvability_ok` & `policy_separation_ok`: multi-seed rollout verifying the domain-informed
+     heuristic policy wins consistently (`>= 70%`) and significantly outperforms random play.
+"""
+from std.collections import List
+from std.math import abs, isfinite
+
+from flint.ai.agent_env import (
+    AgentEnv,
+    EnvStepResult,
+    GAME_STATE_PAUSED,
+    GAME_STATE_PLAYING,
+    GAME_STATE_READY,
+    env_rand_int,
+)
+
+
+struct GameVerifyReport(Copyable, Movable):
+    var passed: Bool
+    var env_id: String
+    var controls_ok: Bool
+    var determinism_ok: Bool
+    var bounds_ok: Bool
+    var solvability_ok: Bool
+    var policy_separation_ok: Bool
+    var random_win_rate: Float32
+    var heuristic_win_rate: Float32
+    var random_mean_reward: Float32
+    var heuristic_mean_reward: Float32
+    var issues: List[String]
+
+    def __init__(out self, env_id: String = ""):
+        self.passed = True
+        self.env_id = env_id
+        self.controls_ok = True
+        self.determinism_ok = True
+        self.bounds_ok = True
+        self.solvability_ok = True
+        self.policy_separation_ok = True
+        self.random_win_rate = Float32(0.0)
+        self.heuristic_win_rate = Float32(0.0)
+        self.random_mean_reward = Float32(0.0)
+        self.heuristic_mean_reward = Float32(0.0)
+        self.issues = List[String]()
+
+    def __init__(out self, *, copy: Self):
+        self.passed = copy.passed
+        self.env_id = copy.env_id
+        self.controls_ok = copy.controls_ok
+        self.determinism_ok = copy.determinism_ok
+        self.bounds_ok = copy.bounds_ok
+        self.solvability_ok = copy.solvability_ok
+        self.policy_separation_ok = copy.policy_separation_ok
+        self.random_win_rate = copy.random_win_rate
+        self.heuristic_win_rate = copy.heuristic_win_rate
+        self.random_mean_reward = copy.random_mean_reward
+        self.heuristic_mean_reward = copy.heuristic_mean_reward
+        self.issues = copy.issues.copy()
+
+
+def _obs_equal(a: List[Float32], b: List[Float32]) -> Bool:
+    if len(a) != len(b):
+        return False
+    for i in range(len(a)):
+        if abs(a[i] - b[i]) > Float32(1e-6):
+            return False
+    return True
+
+
+def _check_step_bounds(r: EnvStepResult, expected_obs: Int, expected_acts: Int) -> Bool:
+    if len(r.observation) != expected_obs or len(r.action_mask) != expected_acts:
+        return False
+    if not isfinite(r.reward) or not isfinite(r.score):
+        return False
+    for i in range(len(r.observation)):
+        if not isfinite(r.observation[i]):
+            return False
+    var any_valid = False
+    for i in range(len(r.action_mask)):
+        if r.action_mask[i]:
+            any_valid = True
+    return any_valid
+
+
+def verify_agent_env[E: AgentEnv](mut env: E, seeds: Int = 16) -> GameVerifyReport:
+    """Runs all 4 automated Game-Anything harness verification gates on `env`."""
+    var m = env.meta()
+    var rep = GameVerifyReport(m.id)
+
+    # Gate 1: Controls & READY / PAUSED / RESUME / REPLAY lifecycle freeze contract
+    var r_ready = env.reset(UInt64(42))
+    if env.lifecycle() != GAME_STATE_READY or r_ready.lifecycle_state != GAME_STATE_READY:
+        rep.controls_ok = False
+        rep.issues.append("reset_not_ready")
+    var r_frozen_ready = env.step(0)
+    if (
+        not _obs_equal(r_ready.observation, r_frozen_ready.observation)
+        or r_frozen_ready.step_index != 0
+        or abs(r_frozen_ready.reward) > Float32(1e-6)
+    ):
+        rep.controls_ok = False
+        rep.issues.append("moved_while_ready")
+
+    var r_start = env.start_game()
+    if env.lifecycle() != GAME_STATE_PLAYING:
+        rep.controls_ok = False
+        rep.issues.append("start_failed")
+    var r_step1 = env.step(0)
+    if r_step1.step_index != 1:
+        rep.controls_ok = False
+        rep.issues.append("step_did_not_advance")
+
+    if not r_step1.is_done():
+        if not env.pause() or env.lifecycle() != GAME_STATE_PAUSED:
+            rep.controls_ok = False
+            rep.issues.append("pause_failed")
+        var r_frozen_pause = env.step(0)
+        if (
+            not _obs_equal(r_step1.observation, r_frozen_pause.observation)
+            or r_frozen_pause.step_index != r_step1.step_index
+            or abs(r_frozen_pause.reward) > Float32(1e-6)
+        ):
+            rep.controls_ok = False
+            rep.issues.append("moved_while_paused")
+        if not env.resume() or env.lifecycle() != GAME_STATE_PLAYING:
+            rep.controls_ok = False
+            rep.issues.append("resume_failed")
+
+    var r_rep = env.replay(UInt64(42))
+    if not _obs_equal(r_start.observation, r_rep.observation) or r_rep.step_index != 0 or env.lifecycle() != GAME_STATE_PLAYING:
+        rep.controls_ok = False
+        rep.issues.append("replay_did_not_reset")
+
+    # Gate 2: Determinism across two identical seeded trajectories
+    var run_a_rew = Float32(0.0)
+    var run_b_rew = Float32(0.0)
+
+    var s_a = env.replay(UInt64(777))
+    if not _check_step_bounds(s_a, m.obs_dim, m.action_count):
+        rep.bounds_ok = False
+    for k in range(20):
+        if s_a.is_done():
+            break
+        s_a = env.step(k % m.action_count)
+        run_a_rew += s_a.reward
+        if not _check_step_bounds(s_a, m.obs_dim, m.action_count):
+            rep.bounds_ok = False
+    var run_a_obs = s_a.observation.copy()
+
+    var s_b = env.replay(UInt64(777))
+    for k in range(20):
+        if s_b.is_done():
+            break
+        s_b = env.step(k % m.action_count)
+        run_b_rew += s_b.reward
+    var run_b_obs = s_b.observation.copy()
+
+    if not _obs_equal(run_a_obs, run_b_obs) or abs(run_a_rew - run_b_rew) > Float32(1e-5):
+        rep.determinism_ok = False
+        rep.issues.append("nondeterministic_rollout")
+    if not rep.bounds_ok:
+        rep.issues.append("invalid_obs_or_mask_bounds")
+
+    # Gate 3 & 4: Multi-seed solvability & policy separation (Heuristic vs Random)
+    var n_seeds = max(4, seeds)
+    var rand_wins = 0
+    var heur_wins = 0
+    var rand_rew_sum = Float32(0.0)
+    var heur_rew_sum = Float32(0.0)
+    var rng = UInt64(0xC0FFEE1234)
+
+    for si in range(n_seeds):
+        var seed_u = UInt64(1000 + si * 37)
+        # Random episode
+        var rs = env.replay(seed_u)
+        var r_tot = Float32(0.0)
+        for _ in range(120):
+            if rs.is_done():
+                break
+            var act = env_rand_int(rng, 0, m.action_count)
+            rs = env.step(act)
+            r_tot += rs.reward
+            if not _check_step_bounds(rs, m.obs_dim, m.action_count):
+                rep.bounds_ok = False
+        if rs.won:
+            rand_wins += 1
+        rand_rew_sum += r_tot
+
+        # Heuristic episode
+        var hs = env.replay(seed_u)
+        var h_tot = Float32(0.0)
+        for _ in range(120):
+            if hs.is_done():
+                break
+            var act = env.heuristic_action()
+            hs = env.step(act)
+            h_tot += hs.reward
+        if hs.won:
+            heur_wins += 1
+        heur_rew_sum += h_tot
+
+    rep.random_win_rate = Float32(rand_wins) / Float32(n_seeds)
+    rep.heuristic_win_rate = Float32(heur_wins) / Float32(n_seeds)
+    rep.random_mean_reward = rand_rew_sum / Float32(n_seeds)
+    rep.heuristic_mean_reward = heur_rew_sum / Float32(n_seeds)
+
+    if rep.heuristic_win_rate < Float32(0.70):
+        rep.solvability_ok = False
+        rep.issues.append("heuristic_win_rate_below_70pct")
+    if rep.heuristic_mean_reward <= rep.random_mean_reward + Float32(5.0):
+        rep.policy_separation_ok = False
+        rep.issues.append("insufficient_policy_separation")
+
+    rep.passed = len(rep.issues) == 0
+    return rep^

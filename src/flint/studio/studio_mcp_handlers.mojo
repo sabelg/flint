@@ -253,7 +253,10 @@ from flint.platform.os import (
     make_dirs,
     parent_directory,
     read_bytes,
+    real_path,
+    run_process_redirected,
     write_bytes,
+    write_file_durable,
 )
 from flint.procedural.biome_scatter import BiomeExclusionZone, BiomeLayerRule, BiomeScatterGraph
 from flint.procedural.layout_solver import (
@@ -276,6 +279,69 @@ from flint.procedural.layout_solver import (
     face_from_string,
     solve_layout,
 )
+from flint.procedural.model_assembly import ModelAssembly, ModelPartCache, evaluate_assembly_cached, evaluate_model_source, is_model_assembly
+from flint.procedural.model_edit import read_model_declaration
+from flint.procedural.model_recipe import parse_model_recipe
+from flint.anim.char_refine import (
+    align_feet_flat,
+    align_skeleton_bind_pose,
+    clean_dressed_character_weights,
+    solve_fist_grip_socket,
+    validate_character_model,
+)
+from flint.assets.glb_native import load_native_glb
+from flint.vfx.asset_bank import VfxAssetBank
+from flint.vfx.effect_tree import EffectTree
+from flint.vfx.executor import evaluate_vfx_checklist, execute_effect_tree
+from flint.vfx.recombine import recombine_effect_trees, vfx_preset_by_name
+from flint.procedural.micro_materials import synthesize_micro_material
+from flint.procedural.sdf_qa import (
+    build_sculpt_study_graph,
+    run_geometry_check_suite,
+    run_sdf_stability_qa,
+)
+from flint.studio.explainer import explainer_preset_by_name, route_explainer_topic
+from flint.studio.explainer_html import export_explainer_html
+from flint.studio.explainer_qa import run_explainer_qa
+from flint.procedural.brep import cad_preset_by_name
+from flint.procedural.brep_query import brep_measure, brep_validate
+from flint.procedural.step_export import (
+    STEP_UNIT_M,
+    STEP_UNIT_MM,
+    STEP_UP_Y,
+    STEP_UP_Z,
+    StepExportConfig,
+    export_brep_step,
+)
+from flint.anim.rig_pipe import eval_rig_pipe, render_rig_contact_sheet_png
+from flint.ai.arena import ArenaReport, run_arena_benchmark
+from flint.ai.game_verify import GameVerifyReport, verify_agent_env
+from flint.ai.learning_envs import BigOWarehouseEnv, HarmonyChordBandEnv, PidRocketLanderEnv
+from flint.procedural.brep import brep_to_mesh
+from flint.procedural.mesh_quality import analyze_mesh_quality, repair_mesh_topology
+from flint.studio.expert_prompts import (
+    get_expert_prompt,
+    list_expert_prompts,
+    lookup_scale_reference,
+)
+from flint.procedural.pbr_atlas import (
+    export_pbr_bundle,
+    recommend_pbr_for_object,
+    search_pbr_atlas,
+    synthesize_atlas_material,
+    verify_pbr_set,
+)
+from flint.procedural.pbr_blend import blend_pbr_materials, parse_blend_mode
+from flint.procedural.pbr_weather import apply_pbr_weathering, pbr_weather_preset
+from flint.procedural.mesh_benchmark import FRAME_YUP, FRAME_ZUP, score_mesh_pair
+from flint.procedural.dxf import DxfDocument, dxf_preset_by_name, dxf_to_brep_solids, parse_dxf
+from flint.procedural.dxf_diff import diff_dxf_documents
+from flint.studio.dxf_html import export_dxf_diff_html, export_dxf_viewer_html
+from flint.studio.video_render import VideoRenderConfig, render_programmatic_video
+from flint.studio.model_source import StudioModelSource
+from flint.studio.motion_revision import revise_motion_asset
+from flint.studio.revision_artifacts import publish_revision_artifact, revision_digest
+from flint.render.model_review import render_model_contact_sheet, render_model_material_preview
 from flint.procedural.sdf import SdfDcConfig, SdfGraph, contour_sdf
 from flint.procedural.shapes import (
     box as proc_box,
@@ -1257,6 +1323,7 @@ struct McpServerV2(Movable, McpTransportHandler):
     var gate_mode: Int
     var once_allow_tools: List[String]
     var session_allow_tools: List[String]
+    var model_part_cache: ModelPartCache
     var proc_mesh_cache_keys: List[String]
     var proc_mesh_cache_mesh_ids: List[Int]
     var proc_mesh_cache_mat_ids: List[Int]
@@ -1328,6 +1395,7 @@ struct McpServerV2(Movable, McpTransportHandler):
         self.gate_mode = MCP_GATE_AUTO
         self.once_allow_tools = List[String]()
         self.session_allow_tools = List[String]()
+        self.model_part_cache = ModelPartCache()
         self.proc_mesh_cache_keys = List[String]()
         self.proc_mesh_cache_mesh_ids = List[Int]()
         self.proc_mesh_cache_mat_ids = List[Int]()
@@ -2106,6 +2174,22 @@ struct McpServerV2(Movable, McpTransportHandler):
             )
         if (
             tool_name == "assets.list_and_cook"
+            or tool_name == "asset.revise_motion"
+            or tool_name == "character.refine_and_qa"
+            or tool_name == "vfx.compile_and_eval"
+            or tool_name == "procedural.study_bake_and_qa"
+            or tool_name == "studio.build_explainer_and_qa"
+            or tool_name == "cad.build_and_export_step"
+            or tool_name == "anim.rig_pipe_eval"
+            or tool_name == "ai.verify_and_arena_env"
+            or tool_name == "mesh.analyze_and_repair"
+            or tool_name == "studio.expert_prompt"
+            or tool_name == "pbr.synth_weather_blend"
+            or tool_name == "pbr.atlas_search"
+            or tool_name == "mesh.benchmark_compare"
+            or tool_name == "cad.dxf_diff_and_html"
+            or tool_name == "cad.dxf_to_brep"
+            or tool_name == "studio.render_programmatic_video"
             or tool_name == "asset.import"
             or tool_name == "asset.list"
             or tool_name == "prefab.spawn"
@@ -2141,6 +2225,7 @@ struct McpServerV2(Movable, McpTransportHandler):
             or tool_name == "scene.diff_since"
             or tool_name == "director.plan"
             or tool_name == "director.step"
+            or tool_name == "director.render_sequence"
             or tool_name == "director.scrub_and_capture"
             or tool_name == "studio.gate_define"
             or tool_name == "studio.ratchet_verify"
@@ -4241,6 +4326,716 @@ struct McpServerV2(Movable, McpTransportHandler):
         mut pool: JobPool,
         record_undo: Bool = True,
     ) -> Tuple[Bool, String]:
+        if tool_name == "asset.revise_motion":
+            try:
+                return (False, revise_motion_asset(self.workspace_root, doc, args_node))
+            except e:
+                return (True, '{"ok":false,"error":' + json_quote(String(e)) + "}")
+        if tool_name == "character.refine_and_qa":
+            var raw_path = doc.text(doc.object_get(args_node, "path"), "")
+            if raw_path.byte_length() == 0:
+                return (True, '{"ok":false,"error":"character.refine_and_qa requires path"}')
+            var safe_path: String
+            try:
+                safe_path = _sanitize_workspace_path(self.workspace_root, raw_path, allow_root_dir=False)
+            except e:
+                return (True, '{"ok":false,"error":' + json_quote(String(e)) + "}")
+            var mdl = load_native_glb(safe_path)
+            var do_align_feet = doc.boolean(doc.object_get(args_node, "align_feet"), True)
+            var do_clean_weights = doc.boolean(doc.object_get(args_node, "clean_weights"), True)
+            var do_socket = doc.boolean(doc.object_get(args_node, "solve_fist_socket"), True)
+            var side = doc.text(doc.object_get(args_node, "hand_side"), "R")
+            var raw_base = doc.text(doc.object_get(args_node, "base_path"), "")
+            var max_tris = doc.integer(doc.object_get(args_node, "max_tris"), 22000)
+
+            var bones_aligned = 0
+            if raw_base.byte_length() > 0:
+                try:
+                    var safe_base = _sanitize_workspace_path(self.workspace_root, raw_base, allow_root_dir=False)
+                    var base_mdl = load_native_glb(safe_base)
+                    bones_aligned = align_skeleton_bind_pose(mdl, base_mdl).bones_aligned
+                except:
+                    pass
+            var feet_aligned = align_feet_flat(mdl).bones_aligned if do_align_feet else 0
+            var wrep_seams = 0
+            var wrep_pauldrons = 0
+            if do_clean_weights:
+                var wr = clean_dressed_character_weights(mdl)
+                wrep_seams = wr.seam_groups_welded
+                wrep_pauldrons = wr.pauldron_islands_locked
+            var sock_found = solve_fist_grip_socket(mdl, side=side).found if do_socket else False
+            var qa = validate_character_model(mdl, max_tris=max_tris)
+            var out_json = (
+                '{"ok":' + ("true" if qa.passed else "false")
+                + ',"triangles":' + String(qa.triangle_count)
+                + ',"core_bones_found":' + String(qa.core_bones_found)
+                + ',"bones_aligned":' + String(bones_aligned)
+                + ',"feet_aligned":' + String(feet_aligned)
+                + ',"pauldron_islands_locked":' + String(wrep_pauldrons)
+                + ',"seam_groups_welded":' + String(wrep_seams)
+                + ',"fist_socket_found":' + ("true" if sock_found else "false")
+                + "}"
+            )
+            return (False, out_json)
+        if tool_name == "vfx.compile_and_eval":
+            var raw_json = doc.text(doc.object_get(args_node, "tree_json"), "")
+            var raw_path = doc.text(doc.object_get(args_node, "path"), "")
+            var preset_name = doc.text(doc.object_get(args_node, "preset"), "")
+            var donor_name = doc.text(doc.object_get(args_node, "donor_preset"), "")
+            var seed_val = UInt64(doc.integer(doc.object_get(args_node, "seed"), 1))
+            var req_light = doc.boolean(doc.object_get(args_node, "require_light"), False)
+            var req_decal = doc.boolean(doc.object_get(args_node, "require_decal"), False)
+            var req_screen = doc.boolean(doc.object_get(args_node, "require_screen"), False)
+            var t_node = doc.object_get(args_node, "time_sec")
+            var has_t = t_node >= 0
+            var req_t = Float32(doc.number(t_node, 0.0)) if has_t else Float32(0.0)
+
+            var tree: EffectTree
+            if raw_json.byte_length() > 0:
+                try:
+                    tree = EffectTree.from_json(raw_json)
+                except e:
+                    return (True, '{"ok":false,"error":' + json_quote(String(e)) + "}")
+            elif raw_path.byte_length() > 0:
+                try:
+                    var safe_vfx = _sanitize_workspace_path(self.workspace_root, raw_path, allow_root_dir=False)
+                    var raw_bytes = read_bytes(safe_vfx)
+                    if len(raw_bytes) == 0:
+                        return (True, '{"ok":false,"error":"empty or unreadable .flvfx file"}')
+                    tree = EffectTree.from_json(String(unsafe_from_utf8=raw_bytes))
+                except e:
+                    return (True, '{"ok":false,"error":' + json_quote(String(e)) + "}")
+            elif preset_name.byte_length() > 0:
+                tree = vfx_preset_by_name(preset_name)
+            else:
+                return (True, '{"ok":false,"error":"vfx.compile_and_eval requires tree_json, path, or preset"}')
+
+            var bank = VfxAssetBank()
+            if donor_name.byte_length() > 0:
+                var donor = vfx_preset_by_name(donor_name)
+                var rec = recombine_effect_trees(tree, donor, seed_val, bank)
+                tree = rec[0].copy()
+
+            var eval_t = req_t if has_t else tree.duration_sec * Float32(0.35)
+            var compiled = execute_effect_tree(tree, eval_t, Vec3(), Quat.identity(), bank)
+            var bench = evaluate_vfx_checklist(
+                tree,
+                bank=bank,
+                require_light=req_light,
+                require_decal=req_decal,
+                require_screen_impulse=req_screen,
+            )
+            var deg_arr = String("[")
+            for di in range(len(compiled.report.degradations)):
+                if di > 0:
+                    deg_arr += ","
+                ref d = compiled.report.degradations[di]
+                deg_arr += json_quote(d.element_id + "." + d.field + ": " + d.reason)
+            deg_arr += "]"
+            var fail_arr = String("[")
+            for fi in range(len(bench.failed_items)):
+                if fi > 0:
+                    fail_arr += ","
+                fail_arr += json_quote(bench.failed_items[fi])
+            fail_arr += "]"
+            var ok_vfx = bench.executable and len(bench.failed_items) == 0
+            var out_vfx = (
+                '{"ok":' + ("true" if ok_vfx else "false")
+                + ',"name":' + json_quote(tree.name)
+                + ',"executable":' + ("true" if bench.executable else "false")
+                + ',"score":' + String(Float64(bench.score))
+                + ',"checklist_passed":' + String(bench.checklist_passed)
+                + ',"checklist_total":' + String(bench.checklist_total)
+                + ',"emitters":' + String(compiled.report.emitters_emitted)
+                + ',"lights":' + String(compiled.report.lights_emitted)
+                + ',"decals":' + String(compiled.report.decals_emitted)
+                + ',"screen_effects":' + String(compiled.report.screen_effects_applied)
+                + ',"degradations":' + deg_arr
+                + ',"failed_items":' + fail_arr + "}"
+            )
+            return (False, out_vfx)
+        if tool_name == "procedural.study_bake_and_qa":
+            var mat_id = doc.text(doc.object_get(args_node, "material_id"), "")
+            var sculpt_name = doc.text(doc.object_get(args_node, "sculpt_study"), "")
+            var res = doc.integer(doc.object_get(args_node, "resolution"), 64)
+            var do_geom = doc.boolean(doc.object_get(args_node, "run_geometry_checks"), True)
+
+            var ok_all = True
+            var seam_ok = True
+            var seam_ratio = Float32(0.0)
+            var mean_ao = Float32(1.0)
+            if mat_id.byte_length() > 0:
+                var pbr = synthesize_micro_material(mat_id, resolution=res)
+                seam_ok = pbr.seam.passed
+                seam_ratio = pbr.seam.albedo_seam_ratio
+                mean_ao = pbr.mean_ao
+                if not seam_ok:
+                    ok_all = False
+
+            var sdf_ok = True
+            var lip_max = Float32(0.0)
+            var sdf_hits = 0
+            if sculpt_name.byte_length() > 0:
+                var sg = build_sculpt_study_graph(sculpt_name)
+                var srep = run_sdf_stability_qa(sg)
+                sdf_ok = srep.passed
+                lip_max = srep.lipschitz_max_grad
+                sdf_hits = srep.hits
+                if not sdf_ok:
+                    ok_all = False
+
+            var geom_ok = True
+            var inv_err = Float32(0.0)
+            if do_geom:
+                var grep = run_geometry_check_suite()
+                geom_ok = grep.passed
+                inv_err = grep.wind_max_inv_error
+                if not geom_ok:
+                    ok_all = False
+
+            var out_st = (
+                '{"ok":' + ("true" if ok_all else "false")
+                + ',"material_id":' + json_quote(mat_id)
+                + ',"seam_passed":' + ("true" if seam_ok else "false")
+                + ',"albedo_seam_ratio":' + String(Float64(seam_ratio))
+                + ',"mean_ao":' + String(Float64(mean_ao))
+                + ',"sculpt_study":' + json_quote(sculpt_name)
+                + ',"sdf_passed":' + ("true" if sdf_ok else "false")
+                + ',"lipschitz_max_grad":' + String(Float64(lip_max))
+                + ',"sdf_hits":' + String(sdf_hits)
+                + ',"geometry_checks_passed":' + ("true" if geom_ok else "false")
+                + ',"wind_max_inv_error":' + String(Float64(inv_err)) + "}"
+            )
+            return (False, out_st)
+        if tool_name == "studio.build_explainer_and_qa":
+            var preset_name = doc.text(doc.object_get(args_node, "preset"), "turbofan")
+            var topic_str = doc.text(doc.object_get(args_node, "topic"), "")
+            var raw_out = doc.text(doc.object_get(args_node, "out_html"), "")
+
+            var routed_engine = String("A_CAD_3D")
+            var route_conf = Float32(1.0)
+            if topic_str.byte_length() > 0:
+                var rt = route_explainer_topic(topic_str)
+                routed_engine = "A_CAD_3D" if rt[0] == 0 else "C_TACTILE_2D"
+                route_conf = rt[1]
+
+            var deck = explainer_preset_by_name(preset_name)
+            var rep = run_explainer_qa(deck)
+            var html = export_explainer_html(deck)
+            var wrote_html = False
+            if raw_out.byte_length() > 0:
+                try:
+                    var safe_out = _sanitize_workspace_path(self.workspace_root, raw_out, allow_root_dir=False)
+                    var pdir = parent_directory(safe_out)
+                    if pdir.byte_length() > 0 and pdir != ".":
+                        _ = make_dirs(pdir)
+                    var hbuf = List[UInt8]()
+                    var hb = html.as_bytes()
+                    for hi in range(len(hb)):
+                        hbuf.append(hb[hi])
+                    wrote_html = write_bytes(safe_out, hbuf)
+                except e:
+                    return (True, '{"ok":false,"error":' + json_quote(String(e)) + "}")
+
+            var iss_j = String("[")
+            for ii in range(len(rep.issues)):
+                if ii > 0:
+                    iss_j += ","
+                iss_j += json_quote(rep.issues[ii])
+            iss_j += "]"
+            var out_vis = (
+                '{"ok":' + ("true" if rep.passed else "false")
+                + ',"preset":' + json_quote(deck.slug)
+                + ',"routed_engine":' + json_quote(routed_engine)
+                + ',"route_confidence":' + String(Float64(route_conf))
+                + ',"parts_checked":' + String(rep.parts_checked)
+                + ',"steps_checked":' + String(rep.steps_checked)
+                + ',"color_lock_ok":' + ("true" if rep.color_lock_ok else "false")
+                + ',"focus_ids_ok":' + ("true" if rep.focus_ids_ok else "false")
+                + ',"variant_separation_ok":' + ("true" if rep.variant_separation_ok else "false")
+                + ',"challenge_solvable":' + ("true" if rep.challenge_solvable else "false")
+                + ',"html_bytes":' + String(html.byte_length())
+                + ',"wrote_html":' + ("true" if wrote_html else "false")
+                + ',"issues":' + iss_j + "}"
+            )
+            return (False, out_vis)
+        if tool_name == "cad.build_and_export_step":
+            var preset_name = doc.text(doc.object_get(args_node, "preset"), "mounting_plate")
+            var units_s = doc.text(doc.object_get(args_node, "units"), "mm")
+            var up_s = doc.text(doc.object_get(args_node, "up_axis"), "Z")
+            var raw_out = doc.text(doc.object_get(args_node, "out_step"), "")
+
+            var solid = cad_preset_by_name(preset_name)
+            var meas = brep_measure(solid)
+            var val = brep_validate(solid)
+            var cfg = StepExportConfig(
+                STEP_UNIT_M if units_s == "m" else STEP_UNIT_MM,
+                STEP_UP_Y if up_s.lower() == "y" else STEP_UP_Z,
+                solid.name,
+            )
+            var exp = export_brep_step(solid, cfg)
+            var wrote_step = False
+            if raw_out.byte_length() > 0:
+                try:
+                    var safe_out = _sanitize_workspace_path(self.workspace_root, raw_out, allow_root_dir=False)
+                    var pdir = parent_directory(safe_out)
+                    if pdir.byte_length() > 0 and pdir != ".":
+                        _ = make_dirs(pdir)
+                    var sbuf = List[UInt8]()
+                    var sb = exp[0].as_bytes()
+                    for si in range(len(sb)):
+                        sbuf.append(sb[si])
+                    wrote_step = write_bytes(safe_out, sbuf)
+                except e:
+                    return (True, '{"ok":false,"error":' + json_quote(String(e)) + "}")
+
+            var out_cad = (
+                '{"ok":' + ("true" if (val.valid and exp[1].ok) else "false")
+                + ',"preset":' + json_quote(solid.name)
+                + ',"volume_m3":' + String(meas.volume)
+                + ',"surface_area_m2":' + String(meas.surface_area)
+                + ',"euler":' + String(meas.euler_characteristic)
+                + ',"watertight":' + ("true" if exp[1].watertight else "false")
+                + ',"entities":' + String(exp[1].entity_count)
+                + ',"hole_bounds":' + String(exp[1].hole_bound_count)
+                + ',"step_bytes":' + String(exp[0].byte_length())
+                + ',"wrote_step":' + ("true" if wrote_step else "false") + "}"
+            )
+            return (False, out_cad)
+        if tool_name == "anim.rig_pipe_eval":
+            var script = doc.text(doc.object_get(args_node, "script"), "chain 4 0.4 | ik_sdls 0.8 0.5 0.1")
+            var sheet_mode = doc.text(doc.object_get(args_node, "contact_sheet_mode"), "")
+            var raw_png = doc.text(doc.object_get(args_node, "out_png"), "")
+
+            var res = eval_rig_pipe(script)
+            var png_bytes = 0
+            var wrote_png = False
+            if sheet_mode.byte_length() > 0 or raw_png.byte_length() > 0:
+                var mode = sheet_mode if sheet_mode.byte_length() > 0 else "quadruped_gallop"
+                var png = render_rig_contact_sheet_png(mode, 640, 320)
+                png_bytes = len(png)
+                if raw_png.byte_length() > 0:
+                    try:
+                        var safe_png = _sanitize_workspace_path(self.workspace_root, raw_png, allow_root_dir=False)
+                        var pdir = parent_directory(safe_png)
+                        if pdir.byte_length() > 0 and pdir != ".":
+                            _ = make_dirs(pdir)
+                        wrote_png = write_bytes(safe_png, png)
+                    except e:
+                        return (True, '{"ok":false,"error":' + json_quote(String(e)) + "}")
+
+            var out_rig = (
+                '{"ok":' + ("true" if res.ok else "false")
+                + ',"ops_executed":' + String(res.ops_executed)
+                + ',"joints":' + String(len(res.joints))
+                + ',"bones":' + String(len(res.edges_a))
+                + ',"residual":' + String(Float64(res.residual))
+                + ',"mass_kg":' + String(res.mass_kg)
+                + ',"summary":' + json_quote(res.summary)
+                + ',"png_bytes":' + String(png_bytes)
+                + ',"wrote_png":' + ("true" if wrote_png else "false") + "}"
+            )
+            return (False, out_rig)
+        if tool_name == "ai.verify_and_arena_env":
+            var env_id = doc.text(doc.object_get(args_node, "env_id"), "big_o_warehouse")
+            var seeds = doc.integer(doc.object_get(args_node, "seeds"), 16)
+            var episodes = doc.integer(doc.object_get(args_node, "episodes"), 16)
+            var train_ep = doc.integer(doc.object_get(args_node, "train_episodes"), 150)
+
+            var vrep: GameVerifyReport
+            var arep: ArenaReport
+            if env_id == "harmony_chord_band":
+                var e = HarmonyChordBandEnv()
+                vrep = verify_agent_env(e, seeds)
+                arep = run_arena_benchmark(e, episodes, train_ep)
+            elif env_id == "pid_rocket_lander":
+                var e = PidRocketLanderEnv()
+                vrep = verify_agent_env(e, seeds)
+                arep = run_arena_benchmark(e, episodes, train_ep)
+            else:
+                var e = BigOWarehouseEnv()
+                vrep = verify_agent_env(e, seeds)
+                arep = run_arena_benchmark(e, episodes, train_ep)
+
+            var pols = String("[")
+            for pi in range(len(arep.policies)):
+                if pi > 0:
+                    pols += ","
+                ref p = arep.policies[pi]
+                pols += (
+                    '{"policy":' + json_quote(p.policy_name)
+                    + ',"win_rate":' + String(Float64(p.win_rate))
+                    + ',"mean_reward":' + String(Float64(p.mean_reward)) + "}"
+                )
+            pols += "]"
+            var out_ga = (
+                '{"ok":' + ("true" if vrep.passed else "false")
+                + ',"env_id":' + json_quote(vrep.env_id)
+                + ',"controls_ok":' + ("true" if vrep.controls_ok else "false")
+                + ',"determinism_ok":' + ("true" if vrep.determinism_ok else "false")
+                + ',"solvability_ok":' + ("true" if vrep.solvability_ok else "false")
+                + ',"policy_separation_ok":' + ("true" if vrep.policy_separation_ok else "false")
+                + ',"arena":' + pols + "}"
+            )
+            return (False, out_ga)
+        if tool_name == "mesh.analyze_and_repair":
+            var raw_glb = doc.text(doc.object_get(args_node, "glb_path"), "")
+            var preset = doc.text(doc.object_get(args_node, "preset"), "mounting_plate")
+            var do_repair = doc.boolean(doc.object_get(args_node, "repair"), True)
+            var weld_tol = Float32(doc.number(doc.object_get(args_node, "weld_tol"), 1e-5))
+            var target_mesh: NativeMesh
+            var source_label: String
+            if raw_glb.byte_length() > 0:
+                var glb_path: String
+                try:
+                    glb_path = _sanitize_workspace_path(self.workspace_root, raw_glb, allow_root_dir=False)
+                except e:
+                    return (True, '{"ok":false,"error":' + json_quote("sandbox rejected glb_path: " + String(e)) + "}")
+                var mdl = load_native_glb(glb_path)
+                if len(mdl.meshes) == 0:
+                    return (True, '{"ok":false,"error":"no meshes found in glb_path"}')
+                target_mesh = mdl.meshes[0].copy()
+                source_label = glb_path
+            else:
+                var solid = cad_preset_by_name(preset)
+                target_mesh = brep_to_mesh(solid)
+                source_label = "preset:" + solid.name
+            var before = analyze_mesh_quality(target_mesh, weld_tol)
+            var after_score = before.health_score
+            var welded = 0
+            var dropped = 0
+            var loose_removed = 0
+            var watertight = before.is_watertight
+            var manifold = before.is_manifold
+            if do_repair:
+                var rep_res = repair_mesh_topology(target_mesh, weld_tol)
+                welded = rep_res[1].welded_vertices
+                dropped = rep_res[1].dropped_degenerate_triangles
+                loose_removed = rep_res[1].removed_loose_vertices
+                var after = analyze_mesh_quality(rep_res[0], weld_tol)
+                after_score = after.health_score
+                watertight = after.is_watertight
+                manifold = after.is_manifold
+            var out_mq = (
+                '{"ok":true,"source":' + json_quote(source_label)
+                + ',"health_before":' + String(before.health_score)
+                + ',"health_after":' + String(after_score)
+                + ',"is_watertight":' + ("true" if watertight else "false")
+                + ',"is_manifold":' + ("true" if manifold else "false")
+                + ',"overhang_faces_deg45":' + String(before.overhang_faces_deg45)
+                + ',"welded_vertices":' + String(welded)
+                + ',"dropped_degenerate_triangles":' + String(dropped)
+                + ',"removed_loose_vertices":' + String(loose_removed) + "}"
+            )
+            return (False, out_mq)
+        if tool_name == "studio.expert_prompt":
+            var prompt_name = doc.text(doc.object_get(args_node, "name"), "")
+            var scale_query = doc.text(doc.object_get(args_node, "scale_query"), "")
+            var prompt_json = String("null")
+            if prompt_name.byte_length() > 0:
+                var pr_res = get_expert_prompt(prompt_name)
+                if not pr_res[0]:
+                    return (True, '{"ok":false,"error":"unknown expert prompt name"}')
+                ref pr = pr_res[1]
+                var cl_json = String("[")
+                for ci in range(len(pr.checklist)):
+                    if ci > 0:
+                        cl_json += ","
+                    cl_json += json_quote(pr.checklist[ci])
+                cl_json += "]"
+                prompt_json = (
+                    '{"id":' + json_quote(pr.id)
+                    + ',"title":' + json_quote(pr.title)
+                    + ',"category":' + json_quote(pr.category)
+                    + ',"guidance":' + json_quote(pr.guidance)
+                    + ',"checklist":' + cl_json + "}"
+                )
+            else:
+                var all_ids = list_expert_prompts()
+                var id_arr = String("[")
+                for pi in range(len(all_ids)):
+                    if pi > 0:
+                        id_arr += ","
+                    id_arr += json_quote(all_ids[pi])
+                id_arr += "]"
+                prompt_json = id_arr
+            var scale_json = String("null")
+            if scale_query.byte_length() > 0:
+                var sr_res = lookup_scale_reference(scale_query)
+                if sr_res[0]:
+                    ref sr = sr_res[1]
+                    scale_json = (
+                        '{"name":' + json_quote(sr.name)
+                        + ',"category":' + json_quote(sr.category)
+                        + ',"width_m":' + String(Float64(sr.width_m))
+                        + ',"height_m":' + String(Float64(sr.height_m))
+                        + ',"depth_m":' + String(Float64(sr.depth_m))
+                        + ',"notes":' + json_quote(sr.notes) + "}"
+                    )
+            return (False, '{"ok":true,"prompt":' + prompt_json + ',"scale":' + scale_json + "}")
+        if tool_name == "pbr.atlas_search":
+            var query = doc.text(doc.object_get(args_node, "query"), "")
+            var obj_name = doc.text(doc.object_get(args_node, "object"), "")
+            var env_name = doc.text(doc.object_get(args_node, "environment"), "")
+            var lim = doc.integer(doc.object_get(args_node, "limit"), 5)
+            var hits = recommend_pbr_for_object(obj_name, env_name, lim) if obj_name.byte_length() > 0 else search_pbr_atlas(query, lim)
+            var arr = String("[")
+            for hi in range(len(hits)):
+                if hi > 0:
+                    arr += ","
+                ref sp = hits[hi]
+                arr += (
+                    '{"id":' + json_quote(sp.id)
+                    + ',"category":' + json_quote(sp.category)
+                    + ',"real_world_size_m":' + String(Float64(sp.real_world_size_m))
+                    + ',"projection":' + json_quote(sp.projection)
+                    + ',"base_roughness":' + String(Float64(sp.base_roughness))
+                    + ',"base_metallic":' + String(Float64(sp.base_metallic)) + "}"
+                )
+            arr += "]"
+            return (False, '{"ok":true,"count":' + String(len(hits)) + ',"materials":' + arr + "}")
+        if tool_name == "pbr.synth_weather_blend":
+            var mat_a = doc.text(doc.object_get(args_node, "material_id"), "patinated_verdigris_bronze")
+            var mat_b = doc.text(doc.object_get(args_node, "blend_with"), "")
+            var blend_mode = doc.text(doc.object_get(args_node, "blend_mode"), "height")
+            var blend_factor = Float32(doc.number(doc.object_get(args_node, "blend_factor"), 0.45))
+            var weather_p = doc.text(doc.object_get(args_node, "weather_preset"), "")
+            var res_px = max(32, min(512, doc.integer(doc.object_get(args_node, "size"), 128)))
+            var raw_out = doc.text(doc.object_get(args_node, "out_dir"), "")
+
+            var pbr = synthesize_atlas_material(mat_a, res_px)
+            if mat_b.byte_length() > 0:
+                var pb = synthesize_atlas_material(mat_b, res_px, 211)
+                var bres = blend_pbr_materials(pbr, pb, parse_blend_mode(blend_mode), blend_factor)
+                pbr = bres.pbr.copy()
+            var has_wm = False
+            var wm = TexCanvas(1, 1, 0)
+            if weather_p.byte_length() > 0:
+                var wres = apply_pbr_weathering(pbr, pbr_weather_preset(weather_p))
+                pbr = wres.pbr.copy()
+                wm = wres.weather_mask.copy()
+                has_wm = True
+
+            var vrep = verify_pbr_set(pbr)
+            var files_written = 0
+            if raw_out.byte_length() > 0:
+                var safe_dir: String
+                try:
+                    safe_dir = _sanitize_workspace_path(self.workspace_root, raw_out, allow_root_dir=False)
+                except e:
+                    return (True, '{"ok":false,"error":' + json_quote("sandbox rejected out_dir: " + String(e)) + "}")
+                var ex = export_pbr_bundle(pbr, safe_dir, has_wm, wm)
+                files_written = ex[1]
+            return (
+                False,
+                '{"ok":' + ("true" if vrep.passed else "false")
+                + ',"material_id":' + json_quote(pbr.material_id)
+                + ',"size":' + String(res_px)
+                + ',"seam_ok":' + ("true" if vrep.seam_ok else "false")
+                + ',"normals_unit_ok":' + ("true" if vrep.normals_unit_ok else "false")
+                + ',"albedo_physical_ok":' + ("true" if vrep.albedo_physical_ok else "false")
+                + ',"files_written":' + String(files_written) + "}",
+            )
+        if tool_name == "mesh.benchmark_compare":
+            var raw_pred = doc.text(doc.object_get(args_node, "pred_glb"), "")
+            var raw_gt = doc.text(doc.object_get(args_node, "gt_glb"), "")
+            var pred_preset = doc.text(doc.object_get(args_node, "pred_preset"), "mounting_plate")
+            var gt_preset = doc.text(doc.object_get(args_node, "gt_preset"), pred_preset)
+            var n_pts = max(128, min(2048, doc.integer(doc.object_get(args_node, "points"), 512)))
+            var pred_frame_s = doc.text(doc.object_get(args_node, "pred_frame"), "yup")
+            var align_yaw = doc.boolean(doc.object_get(args_node, "align_yaw"), False)
+
+            var pred_mesh: NativeMesh
+            if raw_pred.byte_length() > 0:
+                var sp: String
+                try:
+                    sp = _sanitize_workspace_path(self.workspace_root, raw_pred, allow_root_dir=False)
+                except e:
+                    return (True, '{"ok":false,"error":' + json_quote("sandbox rejected pred_glb: " + String(e)) + "}")
+                var pm = load_native_glb(sp)
+                if len(pm.meshes) == 0:
+                    return (True, '{"ok":false,"error":"no meshes in pred_glb"}')
+                pred_mesh = pm.meshes[0].copy()
+            else:
+                pred_mesh = brep_to_mesh(cad_preset_by_name(pred_preset))
+
+            var gt_mesh: NativeMesh
+            if raw_gt.byte_length() > 0:
+                var sg: String
+                try:
+                    sg = _sanitize_workspace_path(self.workspace_root, raw_gt, allow_root_dir=False)
+                except e:
+                    return (True, '{"ok":false,"error":' + json_quote("sandbox rejected gt_glb: " + String(e)) + "}")
+                var gm = load_native_glb(sg)
+                if len(gm.meshes) == 0:
+                    return (True, '{"ok":false,"error":"no meshes in gt_glb"}')
+                gt_mesh = gm.meshes[0].copy()
+            else:
+                gt_mesh = brep_to_mesh(cad_preset_by_name(gt_preset))
+
+            var pf = FRAME_ZUP if pred_frame_s == "zup" else FRAME_YUP
+            var brep = score_mesh_pair(pred_mesh, gt_mesh, n_pts, pf, FRAME_YUP, align_yaw)
+            return (
+                False,
+                '{"ok":true,"passed":' + ("true" if brep.passed else "false")
+                + ',"n_points":' + String(brep.n_points)
+                + ',"chamfer_l1":' + String(Float64(brep.chamfer_l1))
+                + ',"chamfer_l2":' + String(Float64(brep.chamfer_l2))
+                + ',"f_score_01":' + String(Float64(brep.f_score_01))
+                + ',"f_score_05":' + String(Float64(brep.f_score_05))
+                + ',"normal_consistency":' + String(Float64(brep.normal_consistency))
+                + ',"aabb_iou":' + String(Float64(brep.aabb_iou))
+                + ',"best_yaw_deg":' + String(brep.best_yaw_deg) + "}",
+            )
+        if tool_name == "cad.dxf_diff_and_html":
+            var old_preset = doc.text(doc.object_get(args_node, "old_preset"), "bracket_v1")
+            var new_preset = doc.text(doc.object_get(args_node, "new_preset"), "bracket_v2")
+            var raw_old = doc.text(doc.object_get(args_node, "old_dxf"), "")
+            var raw_new = doc.text(doc.object_get(args_node, "new_dxf"), "")
+            var raw_html = doc.text(doc.object_get(args_node, "html_out"), "")
+
+            var d_old: DxfDocument
+            if raw_old.byte_length() > 0:
+                var so: String
+                try:
+                    so = _sanitize_workspace_path(self.workspace_root, raw_old, allow_root_dir=False)
+                except e:
+                    return (True, '{"ok":false,"error":' + json_quote("sandbox rejected old_dxf: " + String(e)) + "}")
+                var bo = read_bytes(so)
+                d_old = parse_dxf(String(unsafe_from_utf8=bo), so)
+            else:
+                d_old = dxf_preset_by_name(old_preset)
+
+            var d_new: DxfDocument
+            if raw_new.byte_length() > 0:
+                var sn: String
+                try:
+                    sn = _sanitize_workspace_path(self.workspace_root, raw_new, allow_root_dir=False)
+                except e:
+                    return (True, '{"ok":false,"error":' + json_quote("sandbox rejected new_dxf: " + String(e)) + "}")
+                var bn = read_bytes(sn)
+                d_new = parse_dxf(String(unsafe_from_utf8=bn), sn)
+            else:
+                d_new = dxf_preset_by_name(new_preset)
+
+            var diff = diff_dxf_documents(d_old, d_new)
+            var html = export_dxf_diff_html(diff, d_new.layers)
+            var wrote_html = False
+            if raw_html.byte_length() > 0:
+                var sh: String
+                try:
+                    sh = sanitize_output_path(self.workspace_root, raw_html)
+                except e:
+                    return (True, '{"ok":false,"error":' + json_quote("sandbox rejected html_out: " + String(e)) + "}")
+                var hb = html.as_bytes()
+                var hbuf = List[UInt8](capacity=len(hb))
+                for hi in range(len(hb)):
+                    hbuf.append(hb[hi])
+                wrote_html = write_file_durable(sh, hbuf)
+            return (
+                False,
+                '{"ok":true,"unchanged":' + String(diff.unchanged_count)
+                + ',"deleted":' + String(diff.deleted_count)
+                + ',"added":' + String(diff.added_count)
+                + ',"modified":' + String(diff.modified_count)
+                + ',"revision_clouds":' + String(len(diff.clouds))
+                + ',"html_bytes":' + String(html.byte_length())
+                + ',"wrote_html":' + ("true" if wrote_html else "false") + "}",
+            )
+        if tool_name == "cad.dxf_to_brep":
+            var preset = doc.text(doc.object_get(args_node, "preset"), "bracket_v1")
+            var raw_dxf = doc.text(doc.object_get(args_node, "dxf_path"), "")
+            var height = Float32(doc.number(doc.object_get(args_node, "height"), 10.0))
+            var layer = doc.text(doc.object_get(args_node, "layer"), "")
+            var raw_html = doc.text(doc.object_get(args_node, "viewer_html_out"), "")
+
+            var d_doc: DxfDocument
+            if raw_dxf.byte_length() > 0:
+                var sd: String
+                try:
+                    sd = _sanitize_workspace_path(self.workspace_root, raw_dxf, allow_root_dir=False)
+                except e:
+                    return (True, '{"ok":false,"error":' + json_quote("sandbox rejected dxf_path: " + String(e)) + "}")
+                var bd = read_bytes(sd)
+                d_doc = parse_dxf(String(unsafe_from_utf8=bd), sd)
+            else:
+                d_doc = dxf_preset_by_name(preset)
+
+            var solids = dxf_to_brep_solids(d_doc, height, layer)
+            var total_vol = Float64(0.0)
+            var all_manifold = len(solids) > 0
+            for si in range(len(solids)):
+                var vr = brep_validate(solids[si])
+                if not vr.is_manifold:
+                    all_manifold = False
+                total_vol += Float64(brep_measure(solids[si]).volume)
+            var wrote_v = False
+            if raw_html.byte_length() > 0:
+                var sv: String
+                try:
+                    sv = sanitize_output_path(self.workspace_root, raw_html)
+                except e:
+                    return (True, '{"ok":false,"error":' + json_quote("sandbox rejected viewer_html_out: " + String(e)) + "}")
+                var vh = export_dxf_viewer_html(d_doc)
+                var vb = vh.as_bytes()
+                var vbuf = List[UInt8](capacity=len(vb))
+                for vi in range(len(vb)):
+                    vbuf.append(vb[vi])
+                wrote_v = write_file_durable(sv, vbuf)
+            return (
+                False,
+                '{"ok":' + ("true" if all_manifold else "false")
+                + ',"solids":' + String(len(solids))
+                + ',"total_volume_m3":' + String(total_vol)
+                + ',"all_manifold":' + ("true" if all_manifold else "false")
+                + ',"wrote_viewer_html":' + ("true" if wrote_v else "false") + "}",
+            )
+        if tool_name == "studio.render_programmatic_video":
+            var preset = doc.text(doc.object_get(args_node, "preset"), "flint_launch_reel")
+            var w = max(64, min(1280, doc.integer(doc.object_get(args_node, "width"), 320)))
+            var h = max(64, min(720, doc.integer(doc.object_get(args_node, "height"), 180)))
+            var fps = max(5, min(60, doc.integer(doc.object_get(args_node, "fps"), 24)))
+            var frames = max(4, min(300, doc.integer(doc.object_get(args_node, "frames"), 36)))
+            var bpm = Float32(doc.number(doc.object_get(args_node, "bpm"), 120.0))
+            var raw_gif = doc.text(doc.object_get(args_node, "gif_out"), "")
+            var raw_y4m = doc.text(doc.object_get(args_node, "y4m_out"), "")
+            var raw_wav = doc.text(doc.object_get(args_node, "wav_out"), "")
+            var raw_svg = doc.text(doc.object_get(args_node, "svg_out"), "")
+            var raw_html = doc.text(doc.object_get(args_node, "preview_html_out"), "")
+            var svg_idx = doc.integer(doc.object_get(args_node, "svg_frame"), 0)
+
+            var gif_p = String("")
+            var y4m_p = String("")
+            var wav_p = String("")
+            var svg_p = String("")
+            var html_p = String("")
+            try:
+                if raw_gif.byte_length() > 0:
+                    gif_p = sanitize_output_path(self.workspace_root, raw_gif)
+                if raw_y4m.byte_length() > 0:
+                    y4m_p = sanitize_output_path(self.workspace_root, raw_y4m)
+                if raw_wav.byte_length() > 0:
+                    wav_p = sanitize_output_path(self.workspace_root, raw_wav)
+                if raw_svg.byte_length() > 0:
+                    svg_p = sanitize_output_path(self.workspace_root, raw_svg)
+                if raw_html.byte_length() > 0:
+                    html_p = sanitize_output_path(self.workspace_root, raw_html)
+            except e:
+                return (True, '{"ok":false,"error":' + json_quote("sandbox rejected video output path: " + String(e)) + "}")
+
+            var vcfg = VideoRenderConfig(preset, w, h, fps, frames, bpm)
+            var vres = render_programmatic_video(vcfg, gif_p, y4m_p, wav_p, svg_p, svg_idx, html_p)
+            return (
+                False,
+                '{"ok":' + ("true" if vres.ok else "false")
+                + ',"preset":' + json_quote(vres.preset)
+                + ',"frames_rendered":' + String(vres.frames_rendered)
+                + ',"wrote_gif":' + ("true" if vres.wrote_gif else "false")
+                + ',"wrote_y4m":' + ("true" if vres.wrote_y4m else "false")
+                + ',"wrote_wav":' + ("true" if vres.wrote_wav else "false")
+                + ',"wrote_svg":' + ("true" if vres.wrote_svg else "false")
+                + ',"wrote_preview_html":' + ("true" if vres.wrote_preview_html else "false") + "}",
+            )
         # 7. assets.list_and_cook (strictly sandboxed inside `workspace_root`)
         if tool_name == "assets.list_and_cook":
             var raw_src_dir = doc.text(doc.object_get(args_node, "source_dir"), "")
@@ -4603,8 +5398,12 @@ struct McpServerV2(Movable, McpTransportHandler):
                     _ = studio.app.world.insert[GlobalTransform](se, gt_cur.copy())
                 if not studio.app.world.has[PrevGlobalTransform](se):
                     _ = studio.app.world.insert[PrevGlobalTransform](se, PrevGlobalTransform(gt_cur^))
-                if si == 0 and not studio.app.world.has[PrefabInstanceComponent](se):
-                    _ = studio.app.world.insert[PrefabInstanceComponent](se, PrefabInstanceComponent(pf.name, pf_ref.copy(), 0))
+                if si == 0:
+                    var pf_cur = studio.app.world.get_ptr_mut[PrefabInstanceComponent](se)
+                    if pf_cur:
+                        pf_cur.value()[unsafe_offset=0].prefab_ref = pf_ref.copy()
+                    else:
+                        _ = studio.app.world.insert[PrefabInstanceComponent](se, PrefabInstanceComponent(pf.name, pf_ref.copy(), 0))
             eids_json += "]"
 
             var root_eid = Int(spawned[0].index)
@@ -8047,6 +8846,194 @@ struct McpServerV2(Movable, McpTransportHandler):
             + ',"embed_html":' + json_quote(embed) + "}",
         )
 
+    def _evaluate_agent_recipe(mut self, source: String, resolution: Int) raises -> ModelAssembly:
+        if is_model_assembly(source):
+            return evaluate_assembly_cached(source, resolution, 40, self.model_part_cache)
+        return evaluate_model_source(source, resolution, 40)
+
+    def _model_proof(self, mut built: ModelAssembly, view: String) raises -> String:
+        var encoded = encode_native_glb(built.model)
+        var model = parse_native_glb(encoded)
+        if len(model.meshes) != len(built.model.meshes) or len(model.nodes) != len(built.model.nodes):
+            raise Error("candidate GLB could not be reopened for review")
+        var png = render_model_contact_sheet(model) if view == "sheet" else render_model_material_preview(model)
+        var path = "captures/model/" + revision_digest(png) + ".png"
+        publish_revision_artifact(self.workspace_root, path, png)
+        return path
+
+    @no_inline
+    def _model_declaration_call(
+        mut self, mode: String, doc: JsonDocument, args: Int, mut studio: FlintStudioState,
+        target: Int, source: String, path: String, resolution: Int, revision: String, record_undo: Bool,
+    ) raises -> Tuple[Bool, String]:
+        if target < 0:
+            raise Error("a named model operation requires target_editor_id")
+        for name in doc.nodes[args].keys:
+            if (name != "mode" and name != "target_editor_id" and name != "kind" and name != "key"
+                and name != "offset" and name != "field" and name != "value" and name != "proof"
+                and name != "expected_revision" and name != "preview_token" and name != "preview_revision" and name != "rebase_subject_revision"):
+                raise Error("unexpected named model argument: " + name)
+        var kind = doc.text(doc.object_get(args, "kind"), "placement")
+        var key = doc.text(doc.object_get(args, "key"))
+        var offset = 0
+        if doc.object_get(args, "offset") >= 0:
+            var parsed = _parse_strict_json_int(doc, doc.object_get(args, "offset"))
+            if not parsed[0] or parsed[1] < 0 or parsed[1] > 2048:
+                raise Error("offset must be an integer in 0..2048")
+            offset = parsed[1]
+        if mode == "read" and not key and kind == "placement":
+            var id = _parse_strict_json_int(doc, doc.object_get(args, "target_editor_id"))
+            var picked = studio.resolve_entity(studio.slot_for_editor_id(UInt64(id[1])))
+            key = studio.app.world.get_ptr[StudioModelSource](picked).value()[].key.copy()
+        var decl = read_model_declaration(source, kind, key, offset, read_member=mode == "read")
+        var identity = ',"kind":' + json_quote(kind) + ',"key":' + json_quote(key)
+        var end = decl.body_end if kind == "part" else decl.start + decl.line.byte_length()
+        if end < decl.start:
+            raise Error("incomplete model declaration")
+        var subject_revision = String(FlintStudioState._hash_str_u64(String(source[byte=decl.start:end])))
+        var current = ',"revision":' + json_quote(revision) + ',"subject_revision":' + json_quote(subject_revision) + identity
+        if mode == "read":
+            return (False, '{"ok":true' + current + decl.evidence + "}")
+        var field = doc.text(doc.object_get(args, "field"))
+        var value = doc.object_get(args, "value")
+        var expected = doc.text(doc.object_get(args, "expected_revision"))
+        var proposed = doc.text(doc.object_get(args, "preview_revision"))
+        var token = doc.text(doc.object_get(args, "preview_token"))
+        if value < 0 or not expected:
+            raise Error("patch requires field, value and expected_revision")
+        var changed: String
+        var next: String
+        if field == "geometry":
+            next = decl.geometry_edit(source, doc.text(value))
+            changed = doc.text(value)
+        else:
+            changed = decl.edit(field, doc, value)
+            next = String(source[byte=0:decl.start]) + changed + String(source[byte=decl.start + decl.line.byte_length():])
+        var next_rev = String(FlintStudioState._hash_str_u64(String(resolution) + "\n" + path + "\n" + next))
+        if mode == "preview_patch" and revision != expected and doc.text(doc.object_get(args, "rebase_subject_revision")) == subject_revision:
+            expected = revision.copy()
+        var signature = String(studio.editor_id_of(target)) + "|" + kind + "|" + key + "|" + field + "|" + json_text(doc, value) + "|" + expected + "|" + next_rev
+        var receipt = String(FlintStudioState._hash_str_u64(signature))
+        var commit = mode == "apply_patch"
+        if commit and (not proposed or not token):
+            raise Error("apply_patch requires preview_revision and preview_token from preview_patch")
+        if revision != expected:
+            if commit and revision == proposed and next == source and receipt == token:
+                return (False, '{"ok":true,"already_applied":true' + current + "}")
+            return (True, '{"ok":false,"error":"stale source revision"' + current + decl.evidence + "}")
+        if commit and (proposed != next_rev or token != receipt):
+            raise Error("preview does not match this patch")
+        if commit and (studio.pie.mode != PIE_STOPPED or studio.agent_bus.time_travel_active):
+            raise Error("exit play or time travel to apply a model patch")
+        var built = evaluate_assembly_cached(next, resolution, 40, self.model_part_cache)
+        studio.validate_agent_model_update(target, built.model)
+        var evidence = ',"field":' + json_quote(field) + ',"after":' + json_quote(changed) + decl.evidence
+        if doc.object_get(args, "proof") >= 0:
+            if not record_undo:
+                raise Error("request image evidence outside a scene batch")
+            var proof = doc.text(doc.object_get(args, "proof"))
+            if mode != "preview_patch" or (proof != "finish" and proof != "sheet"):
+                raise Error("proof accepts finish or sheet on preview_patch")
+            var before = self._evaluate_agent_recipe(source, resolution)
+            var before_path = self._model_proof(before, proof)
+            var after_path = self._model_proof(built, proof)
+            evidence += ',"proof":{"before":' + json_quote(before_path) + ',"after":' + json_quote(after_path) + "}"
+        var result = '{"ok":true' + identity + ',"base_revision":' + json_quote(revision) + ',"revision":' + json_quote(next_rev) + ',"preview_token":' + json_quote(receipt) + evidence + ',"reused_parts":' + String(built.cache_hits) + ',"total_parts":' + String(len(built.part_names)) + "}"
+        if commit and source != next:
+            _ = studio.apply_model_source(built.model, next, resolution, path, target, Vec3(), "", record_undo)
+        return (False, result^)
+
+    @no_inline
+    def _tool_model_source(
+        mut self, mode: String, doc: JsonDocument, args: Int,
+        mut studio: FlintStudioState, record_undo: Bool,
+    ) -> Tuple[Bool, String]:
+        var scoped = mode == "read" or mode == "preview_patch" or mode == "apply_patch"
+        if not scoped and mode != "inspect" and mode != "apply" and mode != "source":
+            return (True, '{"ok":false,"error":"unknown model mode"}')
+        var excluded: List[String] = ["ops", "preset", "spawn", "bounds_min", "bounds_max", "bake_weathering", "base_color"]
+        for key in excluded:
+            if doc.object_get(args, key) >= 0:
+                return (True, '{"ok":false,"error":' + json_quote(String(key) + " conflicts with recipe mode") + "}")
+        var target = -1
+        var old_source = String("")
+        var source_path = String("")
+        var resolution = 32
+        var old_revision = String("")
+        if doc.object_get(args, "target_editor_id") >= 0:
+            var id = _parse_strict_json_int(doc, doc.object_get(args, "target_editor_id"))
+            if id[0] and id[1] > 0:
+                var picked = studio.slot_for_editor_id(UInt64(id[1]))
+                if studio.is_alive_id(picked) and studio.app.world.has[StudioModelSource](studio.resolve_entity(picked)):
+                    target = studio.model_root(picked)
+            if target < 0:
+                return (True, '{"ok":false,"error":"target_editor_id is not an editable model"}')
+            ref saved = studio.app.world.get_ptr[StudioModelSource](studio.resolve_entity(target)).value()[]
+            old_source = saved.source.copy()
+            source_path = saved.source_path.copy()
+            resolution = saved.resolution
+            old_revision = String(FlintStudioState._hash_str_u64(String(resolution) + "\n" + source_path + "\n" + old_source))
+        if scoped:
+            try:
+                return self._model_declaration_call(mode, doc, args, studio, target, old_source, source_path, resolution, old_revision, record_undo)
+            except e:
+                return (True, '{"ok":false,"error":' + json_quote(String(e)) + "}")
+        if mode == "source":
+            if target < 0:
+                return (True, '{"ok":false,"error":"source requires target_editor_id"}')
+            return (False, '{"ok":true,"recipe":' + json_quote(old_source) + ',"recipe_path":' + json_quote(source_path) + ',"revision":' + json_quote(old_revision)
+                    + ',"editor_id":' + String(studio.editor_id_of(target)) + ',"resolution":' + String(resolution) + "}")
+        if mode == "apply":
+            if studio.pie.mode != PIE_STOPPED or studio.agent_bus.time_travel_active:
+                return (True, '{"ok":false,"error":"exit play or time travel to apply a model"}')
+            var expected = doc.object_get(args, "expected_revision")
+            if target >= 0 and (expected < 0 or doc.text(expected) != old_revision):
+                return (True, '{"ok":false,"error":"stale or missing expected_revision","revision":' + json_quote(old_revision) + "}")
+            if target < 0 and expected >= 0:
+                return (True, '{"ok":false,"error":"expected_revision requires target_editor_id"}')
+        var src_n = doc.object_get(args, "recipe")
+        var path_n = doc.object_get(args, "recipe_path")
+        if src_n >= 0 and path_n >= 0:
+            return (True, '{"ok":false,"error":"choose recipe or recipe_path"}')
+        if src_n < 0 and path_n < 0 and (mode == "apply" or target < 0):
+            return (True, '{"ok":false,"error":"provide recipe or recipe_path"}')
+        var source = doc.text(src_n) if src_n >= 0 else old_source.copy()
+        if path_n >= 0:
+            source_path = doc.text(path_n)
+            if source_path.startswith("/") or not source_path.endswith(".flmodel"):
+                return (True, '{"ok":false,"error":"expected a project-relative .flmodel path"}')
+            var project = studio.project_root if studio.project_root else self.workspace_root
+            var file = read_agent_file(project, source_path, 1024 * 1024)
+            if file[0] != SAFE_FS_OK:
+                return (True, '{"ok":false,"error":' + json_quote(file[2]) + "}")
+            try:
+                source = String(from_utf8=file[1].copy())
+            except:
+                return (True, '{"ok":false,"error":"recipe file must contain UTF-8 text"}')
+        var res_n = doc.object_get(args, "resolution")
+        if res_n >= 0:
+            var value = _parse_strict_json_int(doc, res_n)
+            if not value[0] or value[1] < 8 or value[1] > 96:
+                return (True, '{"ok":false,"error":"resolution must be an integer in 8..96"}')
+            resolution = value[1]
+        var position = _parse_vec3_arg(doc, doc.object_get(args, "position"), Vec3())
+        if not position[0] or (target >= 0 and doc.object_get(args, "position") >= 0):
+            return (True, '{"ok":false,"error":"position is a three-vector for a new model"}')
+        try:
+            var built = self._evaluate_agent_recipe(source, resolution)
+            var revision = String(FlintStudioState._hash_str_u64(String(resolution) + "\n" + source_path + "\n" + source))
+            if mode == "inspect":
+                var base = ',"expected_revision":' + json_quote(old_revision) if target >= 0 else String("")
+                return (False, '{"ok":true,"report":' + built.report + ',"revision":' + json_quote(revision) + base + "}")
+            var root = studio.apply_model_source(
+                built.model, source, resolution, source_path, target, position[1],
+                doc.text(doc.object_get(args, "name"), "Model"), record_undo,
+            )
+            return (False, '{"ok":true,"entity_id":' + String(root) + ',"editor_id":' + String(studio.editor_id_of(root))
+                    + ',"revision":' + json_quote(revision) + ',"report":' + built.report + "}")
+        except e:
+            return (True, '{"ok":false,"error":' + json_quote(String(e)) + "}")
+
     @no_inline
     def _tool_procedural_eval_sdf(
         mut self,
@@ -8055,11 +9042,16 @@ struct McpServerV2(Movable, McpTransportHandler):
         mut studio: FlintStudioState,
         record_undo: Bool = True,
     ) -> Tuple[Bool, String]:
-        var preset = String(doc.text(doc.object_get(args_node, "preset") if args_node >= 0 else -1, "arch").strip()).lower()
+        var mode = doc.object_get(args_node, "mode")
+        if mode >= 0:
+            return self._tool_model_source(doc.text(mode), doc, args_node, studio, record_undo)
+        var recipe_n = doc.object_get(args_node, "recipe")
+        var default_preset = String("recipe") if recipe_n >= 0 else String("arch")
+        var preset = String(doc.text(doc.object_get(args_node, "preset") if args_node >= 0 else -1, default_preset).strip()).lower()
         var name = doc.text(doc.object_get(args_node, "name") if args_node >= 0 else -1, "")
         if name.byte_length() == 0:
             name = "Sdf_" + preset
-        var res = max(8, min(40, doc.integer(doc.object_get(args_node, "resolution") if args_node >= 0 else -1, 14)))
+        var res = max(8, min(40, doc.integer(doc.object_get(args_node, "resolution") if args_node >= 0 else -1, 32 if recipe_n >= 0 else 14)))
         var do_weather = doc.boolean(doc.object_get(args_node, "bake_weathering") if args_node >= 0 else -1, True)
         var do_spawn = doc.boolean(doc.object_get(args_node, "spawn") if args_node >= 0 else -1, True)
         var pos_r = _parse_vec3_arg(doc, doc.object_get(args_node, "position") if args_node >= 0 else -1, Vec3(0.0, 0.0, 0.0))
@@ -8072,7 +9064,22 @@ struct McpServerV2(Movable, McpTransportHandler):
         var g = SdfGraph()
         var ops_n = doc.object_get(args_node, "ops") if args_node >= 0 else -1
         var cur_root = -1
-        if ops_n >= 0 and doc.nodes[ops_n].kind == 4 and doc.array_size(ops_n) > 0:
+        var bounds_min = bmin_r[1]
+        var bounds_max = bmax_r[1]
+        if recipe_n >= 0:
+            if ops_n >= 0 or doc.object_get(args_node, "preset") >= 0:
+                return (True, '{"ok":false,"error":"supply one of recipe, ops or preset"}')
+            try:
+                var recipe = parse_model_recipe(doc.text(recipe_n))
+                var config = recipe.config(res)
+                if doc.object_get(args_node, "bounds_min") < 0:
+                    bounds_min = config.bounds_min
+                if doc.object_get(args_node, "bounds_max") < 0:
+                    bounds_max = config.bounds_max
+                g = recipe.graph.copy()
+            except e:
+                return (True, '{"ok":false,"error":' + json_quote(String(e)) + "}")
+        elif ops_n >= 0 and doc.nodes[ops_n].kind == 4 and doc.array_size(ops_n) > 0:
             for oi in range(min(32, doc.array_size(ops_n))):
                 var on = doc.at(ops_n, oi)
                 if on < 0 or doc.nodes[on].kind != 5:
@@ -8129,7 +9136,7 @@ struct McpServerV2(Movable, McpTransportHandler):
                 var hole_r = g.rotate(hole, Quat.from_axis_angle(Vec3(1.0, 0.0, 0.0), Float32(1.5707963)))
                 g.set_root(g.smooth_subtract(base, hole_r, Float32(0.10)))
 
-        var mesh = contour_sdf(g, SdfDcConfig.default(resolution=res, bounds_min=bmin_r[1], bounds_max=bmax_r[1]))
+        var mesh = contour_sdf(g, SdfDcConfig.default(resolution=res, bounds_min=bounds_min, bounds_max=bounds_max))
         var v_cnt = mesh.vertex_count()
         var t_cnt = mesh.triangle_count()
         if v_cnt == 0 or t_cnt == 0:
@@ -8156,7 +9163,7 @@ struct McpServerV2(Movable, McpTransportHandler):
             spawned_eid = studio.spawn_entity(
                 name=name,
                 position=pos_r[1],
-                collider_half_extents=(bmax_r[1] - bmin_r[1]) * Float32(0.35),
+                collider_half_extents=(bounds_max - bounds_min) * Float32(0.35),
                 base_color=col_r[1],
                 roughness=Float32(0.72),
                 metallic=Float32(0.04),
@@ -8639,6 +9646,8 @@ struct McpServerV2(Movable, McpTransportHandler):
             return self._tool_director_plan(doc, args_node, studio)
         if tool_name == "director.step":
             return self._tool_director_step(doc, args_node, studio)
+        if tool_name == "director.render_sequence":
+            return self._tool_director_render_sequence(doc, args_node)
         if tool_name == "director.scrub_and_capture":
             return self._tool_director_scrub_and_capture(doc, args_node, studio, has_renderer, ren_ptr)
         if tool_name == "studio.gate_define":
@@ -8881,6 +9890,49 @@ struct McpServerV2(Movable, McpTransportHandler):
             )
 
         return (False, '{"ok":true,"director":' + graph.to_json() + "}")
+
+    @no_inline
+    def _tool_director_render_sequence(self, doc: JsonDocument, args_node: Int) -> Tuple[Bool, String]:
+        var job: String
+        var output: String
+        try:
+            job = _sanitize_workspace_path(self.workspace_root, doc.text(doc.object_get(args_node, "job")))
+            output = sanitize_output_path(self.workspace_root, doc.text(doc.object_get(args_node, "output")))
+        except e:
+            return (True, '{"ok":false,"error":' + json_quote(String(e)) + "}")
+        if not job.endswith(".json") or file_size(job) <= 0:
+            return (True, '{"ok":false,"error":"expected an existing JSON render job"}')
+        if file_size(output) >= 0:
+            return (True, '{"ok":false,"error":"choose a new output directory"}')
+        # Use the engine installation associated with Studio, independent of the open project.
+        var engine = env_value("FLINT_ROOT")
+        if not engine:
+            var exe = real_path("/proc/self/exe")
+            if exe[0]:
+                engine = parent_directory(parent_directory(exe[1]))
+        var launcher = engine + "/tools/flint.sh"
+        if not engine or file_size(launcher) <= 0:
+            return (True, '{"ok":false,"error":"set FLINT_ROOT to the engine installation"}')
+        var args = List[String]()
+        args.append("/bin/bash")
+        args.append(launcher)
+        args.append("render-sequence")
+        args.append(job)
+        args.append(output)
+        args.append("--workspace")
+        args.append(self.workspace_root)
+        var sample = doc.object_get(args_node, "frame")
+        var artifact = output + "/preview.mp4"
+        if sample >= 0:
+            var frame = doc.integer(sample, -1)
+            if frame < 0:
+                return (True, '{"ok":false,"error":"frame must be a nonnegative index"}')
+            args.append("--sample")
+            args.append(String(frame))
+            artifact = output + "/frames/" + String(frame) + ".png"
+        if run_process_redirected(args, cwd=self.workspace_root) != 0 or file_size(artifact) <= 0:
+            return (True, '{"ok":false,"error":"render failed; run render-sequence on this job for diagnostics"}')
+        return (False, '{"ok":true,"artifact":' + json_quote(artifact) + ',"receipt":' + json_quote(output + "/render.json") + "}")
 
     @no_inline
     def _tool_director_scrub_and_capture(
@@ -10474,6 +11526,13 @@ struct McpServerV2(Movable, McpTransportHandler):
                 and _capture_writes_outside_scratch(self.workspace_root, doc, args_node)
             )
         )
+        if tname == "procedural.eval_sdf" and args_node >= 0:
+            var mode = doc.text(doc.object_get(args_node, "mode"))
+            if mode == "inspect" or mode == "source" or mode == "read" or mode == "preview_patch":
+                mutating = False
+        if tname == "asset.revise_motion":
+            var mode = doc.text(doc.object_get(args_node, "mode"))
+            mutating = mode != "read" and mode != "preview_patch"
         if tname == "scene.solve_layout" and args_node >= 0 and doc.boolean(doc.object_get(args_node, "dry_run"), False):
             mutating = False
         var ev_seq = self.next_event_seq
@@ -10491,7 +11550,9 @@ struct McpServerV2(Movable, McpTransportHandler):
             ref dgraph = dir_opt.value()[unsafe_offset=0]
             var active_sid = dgraph.active_running_stage()
             if active_sid >= 0:
-                var allow_chk = dgraph.check_tool_allowed(active_sid, tname)
+                var allow_chk = dgraph.check_tool_allowed(active_sid, tname,
+                    doc.text(doc.object_get(args_node, "mode")), doc.text(doc.object_get(args_node, "kind")),
+                    doc.text(doc.object_get(args_node, "field")))
                 if not allow_chk[0]:
                     var forbid_json = (
                         '{"ok":false,"forbidden_by_director":true,"stage_id":'
@@ -10757,6 +11818,7 @@ def _studio2_tool_is_mutating(tool_name: String) -> Bool:
         tool_name == "memory.write"
         or tool_name == "director.plan"
         or tool_name == "director.step"
+        or tool_name == "director.render_sequence"
         or tool_name == "studio.gate_define"
         or tool_name == "studio.ratchet_verify"
         or tool_name == "brush.configure_and_stroke"
@@ -10805,6 +11867,7 @@ def _studio2_augment_tools_list_json(base: String, structured: Bool) -> String:
     extra += ',{"name":"scene.diff_since","description":"Computes a deterministic semantic scene diff (added/removed/moved entities, material/mood/exposure deltas) since the stored baseline checkpoint.","inputSchema":{"type":"object","properties":{"set_baseline":{"type":"boolean"},"label":{"type":"string"}}}}'
     extra += ',{"name":"director.plan","description":"Initializes a checkpointed 4-stage Multi-Role ACP Director DAG (Layout -> LookDev -> Gameplay -> QA Playtest) with per-role tool allowlists and turn budgets.","inputSchema":{"type":"object","properties":{"workflow":{"type":"string"},"goal":{"type":"string"},"photo_path":{"type":"string"},"trust_workspace":{"type":"boolean"}}}}'
     extra += ',{"name":"director.step","description":"Advances, checks role tool allowlists, or critic-completes a stage in the active Multi-Role ACP Director DAG with automatic EditorTransaction rollback on regression.","inputSchema":{"type":"object","properties":{"stage_id":{"type":"integer"},"action":{"type":"string"},"tool_name":{"type":"string"},"summary":{"type":"string"},"trust_workspace":{"type":"boolean"},"force_fail":{"type":"boolean"}}}}'
+    extra += ',{"name":"director.render_sequence","description":"Render a saved GLB and Director camera sequence job in a separate native renderer. Supply frame for one review PNG, or omit it for a numbered sequence and MP4. Waits for completion.","inputSchema":{"type":"object","properties":{"job":{"type":"string"},"output":{"type":"string"},"frame":{"type":"integer","minimum":0}},"required":["job","output"]}}'
     extra += ',{"name":"director.scrub_and_capture","description":"Deterministically scrubs the docked Director Timeline to time_sec, evaluates camera/TRS/curve/MotionBricks tracks, updates Studio, and captures the viewport frame.","inputSchema":{"type":"object","properties":{"time_sec":{"type":"number"},"width":{"type":"integer"},"height":{"type":"integer"},"output_path":{"type":"string"}}}}'
     extra += ',{"name":"studio.gate_define","description":"Configures deterministic QualityGateContract thresholds for AgentCritic (spatial floating/penetration, exposure, FLIP mean, PIE violations).","inputSchema":{"type":"object","properties":{"max_floating":{"type":"integer"},"max_penetrations":{"type":"integer"},"max_flip_mean":{"type":"number"},"max_playtest_violations":{"type":"integer"}}}}'
     extra += ',{"name":"studio.ratchet_verify","description":"Runs deterministic AgentCritic evaluation (FLIP diff + exposure + semantic + PIE invariants), ratcheting baseline forward with optional A/B split PNG or rolling back regressions.","inputSchema":{"type":"object","properties":{"reference_path":{"type":"string"},"ab_output_path":{"type":"string"},"auto_rollback":{"type":"boolean"},"floating_count":{"type":"integer"},"penetration_count":{"type":"integer"},"playtest_violations":{"type":"integer"},"width":{"type":"integer"},"height":{"type":"integer"}}}}'
