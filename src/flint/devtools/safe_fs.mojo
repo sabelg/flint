@@ -10,8 +10,10 @@ by path. These helpers keep every such access inside an allowed root:
   open outside the root (no lstat -> open race).
 - `read_confined_regular`: the above plus `O_NONBLOCK` (a FIFO cannot hang the UI thread) and a
   regular-file check on the opened fd.
-- `prepare_confined_write` + `write_confined_durable`: confined atomic replacement through
-  `write_file_durable` (temp file, fsync, rename, directory fsync).
+- `prepare_confined_write` + `write_confined_durable` / `write_confined_durable_bytes`: confined
+  atomic replacement holding an `O_DIRECTORY | O_NOFOLLOW` parent dirfd and staging/renaming
+  entirely via `openat(O_CREAT|O_EXCL|O_NOFOLLOW)` + `fstat` + `fsync` + `renameat` + dir `fsync`
+  (zero path-resolution TOCTOU window).
 """
 from std.collections import List
 from std.ffi import external_call
@@ -20,10 +22,12 @@ from flint.platform.os import (
     _fstat_regular_size,
     close_fd,
     last_errno,
-    write_file_durable,
 )
 
 comptime _O_RDONLY: Int32 = 0
+comptime _O_WRONLY: Int32 = 1
+comptime _O_CREAT: Int32 = 0o100
+comptime _O_EXCL: Int32 = 0o200
 comptime _O_NONBLOCK: Int32 = 0o4000
 comptime _O_CLOEXEC: Int32 = 0o2000000
 comptime _O_PATH: Int32 = 0o10000000
@@ -32,6 +36,8 @@ comptime _O_DIRECTORY: Int32 = 0o200000 if CompilationTarget.is_x86() else 0o400
 comptime _AT_FDCWD: Int32 = -100
 comptime _ENOENT: Int32 = 2
 comptime _EINTR: Int32 = 4
+comptime _EEXIST: Int32 = 17
+comptime _ELOOP: Int32 = 40
 comptime _STAT_MODE_OFF: Int = 24 if CompilationTarget.is_x86() else 16
 comptime _S_IFMT: UInt32 = 0o170000
 comptime _S_IFREG: UInt32 = 0o100000
@@ -206,6 +212,15 @@ def resolve_confined_path(root: String, user_path: String, allow_hidden: Bool = 
     return out^
 
 
+def _is_safe_segment(seg: String) -> Bool:
+    if seg.byte_length() == 0 or seg == "." or seg == "..":
+        return False
+    for b in seg.as_bytes():
+        if b == 47 or b < 32 or b == 92 or b == 127:
+            return False
+    return True
+
+
 def _openat(dfd: Int32, name: String, flags: Int32, mode: Int32 = 0) -> Int32:
     var c = _c_bytes(name)
     while True:
@@ -216,28 +231,100 @@ def _openat(dfd: Int32, name: String, flags: Int32, mode: Int32 = 0) -> Int32:
         return fd
 
 
-def open_beneath(cp: ConfinedPath, final_flags: Int32, create_dirs: Bool = False) -> Tuple[Int, Int]:
-    """Opens `cp` walking from its root one component at a time with `O_NOFOLLOW`: no component,
-    final one included, may be a symlink. Returns `(fd, status)`; `fd` is -1 unless status is OK.
-    With `create_dirs`, missing parent directories are created (mode 0755) along the way."""
-    var dfd = _openat(_AT_FDCWD, cp.root, _O_PATH | _O_DIRECTORY | _O_CLOEXEC)
-    if dfd < 0:
-        return (-1, SAFE_FS_IO_ERROR)
+def _renameat(old_dfd: Int32, old_name: String, new_dfd: Int32, new_name: String) -> Int32:
+    var c_old = _c_bytes(old_name)
+    var c_new = _c_bytes(new_name)
+    var rc = external_call["renameat", Int32](old_dfd, c_old.unsafe_ptr(), new_dfd, c_new.unsafe_ptr())
+    _ = c_old[0]
+    _ = c_new[0]
+    return rc
+
+
+def _unlinkat(dfd: Int32, name: String, flags: Int32 = 0) -> Int32:
+    var c = _c_bytes(name)
+    var rc = external_call["unlinkat", Int32](dfd, c.unsafe_ptr(), flags)
+    _ = c[0]
+    return rc
+
+
+def _fsync_fd(fd: Int) -> Bool:
+    while True:
+        var rc = external_call["fsync", Int32](Int32(fd))
+        if rc == 0:
+            return True
+        if last_errno() == _EINTR:
+            continue
+        return False
+
+
+def _write_all_fd(fd: Int, mut data: List[UInt8]) -> Bool:
+    var total = len(data)
+    var off = 0
+    while off < total:
+        var n = Int(
+            external_call["write", Int64](
+                Int32(fd), data.unsafe_ptr().unsafe_offset(off), Int64(total - off)
+            )
+        )
+        if n < 0 and last_errno() == _EINTR:
+            continue
+        if n <= 0:
+            return False
+        off += n
+    _ = len(data)
+    return True
+
+
+def _open_parent_beneath(
+    cp: ConfinedPath, create_dirs: Bool = False, readable: Bool = False
+) -> Tuple[Int, Int]:
+    """Opens the parent directory of `cp` walking from `cp.root` one component at a time with
+    `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`. When `readable` is True, the final parent dirfd is
+    opened with `O_RDONLY` (so it can be `fsync`'d). Returns `(dfd, status)`."""
     var n = len(cp.segments)
+    if n <= 0 or cp.root.byte_length() == 0:
+        return (-1, SAFE_FS_REJECTED)
+    if not _is_safe_segment(cp.segments[n - 1]):
+        return (-1, SAFE_FS_REJECTED)
+    var root_flags = (_O_RDONLY if (readable and n == 1) else _O_PATH) | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC
+    var dfd = _openat(_AT_FDCWD, cp.root, root_flags)
+    if dfd < 0:
+        var err = last_errno()
+        return (-1, SAFE_FS_REJECTED if err == _ELOOP else SAFE_FS_IO_ERROR)
     for i in range(n - 1):
-        var nfd = _openat(dfd, cp.segments[i], _O_PATH | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
+        if not _is_safe_segment(cp.segments[i]):
+            close_fd(Int(dfd))
+            return (-1, SAFE_FS_REJECTED)
+        var step_flags = (
+            (_O_RDONLY if (readable and i == n - 2) else _O_PATH)
+            | _O_DIRECTORY
+            | _O_NOFOLLOW
+            | _O_CLOEXEC
+        )
+        var nfd = _openat(dfd, cp.segments[i], step_flags)
         if nfd < 0 and create_dirs and last_errno() == _ENOENT:
             var c = _c_bytes(cp.segments[i])
             _ = external_call["mkdirat", Int32](dfd, c.unsafe_ptr(), UInt32(0o755))
             _ = c[0]
-            nfd = _openat(dfd, cp.segments[i], _O_PATH | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
+            nfd = _openat(dfd, cp.segments[i], step_flags)
         if nfd < 0:
             var err = last_errno()
             close_fd(Int(dfd))
             return (-1, SAFE_FS_MISSING if err == _ENOENT else SAFE_FS_REJECTED)
         close_fd(Int(dfd))
         dfd = nfd
-    var fd = _openat(dfd, cp.segments[n - 1], final_flags | _O_NOFOLLOW | _O_CLOEXEC)
+    return (Int(dfd), SAFE_FS_OK)
+
+
+def open_beneath(cp: ConfinedPath, final_flags: Int32, create_dirs: Bool = False) -> Tuple[Int, Int]:
+    """Opens `cp` walking from its root one component at a time with `O_NOFOLLOW`: no component,
+    final one included, may be a symlink. Returns `(fd, status)`; `fd` is -1 unless status is OK.
+    With `create_dirs`, missing parent directories are created (mode 0755) along the way."""
+    var parent = _open_parent_beneath(cp, create_dirs=create_dirs, readable=False)
+    if parent[1] != SAFE_FS_OK:
+        return (-1, parent[1])
+    var dfd = Int32(parent[0])
+    var fd = _openat(dfd, cp.segments[len(cp.segments) - 1], final_flags | _O_NOFOLLOW | _O_CLOEXEC)
     var err2 = last_errno()
     close_fd(Int(dfd))
     if fd < 0:
@@ -312,50 +399,129 @@ def read_agent_file(root: String, user_path: String, max_bytes: Int = MAX_AGENT_
     return (r[0], r[1].copy(), why^)
 
 
+def _check_target_regular_or_missing(dfd: Int32, leaf: String) -> Tuple[Int, Bool, Int, String]:
+    """Inspects `leaf` inside open parent dirfd `dfd` with `O_PATH | O_NOFOLLOW`.
+    Returns `(status, exists, existing_mode, error_text)`."""
+    var tfd = _openat(dfd, leaf, _O_PATH | _O_NOFOLLOW | _O_CLOEXEC)
+    if tfd >= 0:
+        var raw_mode = _fd_mode(Int(tfd))
+        close_fd(Int(tfd))
+        if (raw_mode & _S_IFMT) != _S_IFREG:
+            return (
+                SAFE_FS_NOT_REGULAR,
+                True,
+                0,
+                "target exists and is not a regular file (or is a symlink)",
+            )
+        return (SAFE_FS_OK, True, Int(raw_mode & 0o7777), String(""))
+    var err = last_errno()
+    if err == _ENOENT:
+        return (SAFE_FS_OK, False, 0, String(""))
+    return (SAFE_FS_REJECTED, False, 0, "symlink or non-directory component rejected")
+
+
 def prepare_confined_write(cp: ConfinedPath) -> Tuple[Int, String]:
     """Checks that `cp` can be replaced in place: parents are real directories below the root
-    (missing ones are created), and neither the target nor its `.tmp` sibling (used by
-    `write_file_durable`) is a symlink or a non-regular file. Returns `(status, error_text)`."""
-    var o = open_beneath(cp, _O_PATH, create_dirs=True)
-    if o[1] == SAFE_FS_OK:
-        var mode = _fd_mode(o[0]) & _S_IFMT
-        close_fd(o[0])
-        if mode != _S_IFREG:
-            return (SAFE_FS_NOT_REGULAR, "target exists and is not a regular file (or is a symlink)")
-    elif o[1] != SAFE_FS_MISSING:
-        return (o[1], "symlink or non-directory component rejected")
-    var tmp = cp.copy()
-    tmp.segments[len(tmp.segments) - 1] = tmp.segments[len(tmp.segments) - 1] + ".tmp"
-    var t = open_beneath(tmp, _O_PATH)
-    if t[1] == SAFE_FS_OK:
-        var tmode = _fd_mode(t[0]) & _S_IFMT
-        close_fd(t[0])
-        if tmode != _S_IFREG:
-            return (SAFE_FS_REJECTED, "temporary sibling is a symlink or special file")
-    elif t[1] != SAFE_FS_MISSING:
-        return (t[1], "symlink or non-directory component rejected")
+    (missing ones are created), and neither the target nor its `.tmp` sibling is a symlink or
+    a non-regular file. Returns `(status, error_text)`."""
+    var parent = _open_parent_beneath(cp, create_dirs=True, readable=False)
+    if parent[1] != SAFE_FS_OK:
+        return (parent[1], "symlink or non-directory component rejected")
+    var dfd = Int32(parent[0])
+    var leaf = cp.segments[len(cp.segments) - 1]
+    var tgt = _check_target_regular_or_missing(dfd, leaf)
+    if tgt[0] != SAFE_FS_OK:
+        close_fd(Int(dfd))
+        return (tgt[0], tgt[3])
+    var tmp_chk = _check_target_regular_or_missing(dfd, leaf + ".tmp")
+    close_fd(Int(dfd))
+    if tmp_chk[0] != SAFE_FS_OK:
+        return (SAFE_FS_REJECTED, "temporary sibling is a symlink or special file")
     return (SAFE_FS_OK, String(""))
 
 
 def write_confined_durable(cp: ConfinedPath, text: String) -> Tuple[Bool, String]:
-    """Confined atomic replace via `write_file_durable`. Returns `(ok, error_text)`."""
-    var chk = prepare_confined_write(cp)
-    if chk[0] != SAFE_FS_OK:
-        return (False, chk[1])
+    """TOCTOU-free confined atomic replace via open parent dirfd + `openat` + `renameat`.
+    Returns `(ok, error_text)`."""
     var data = List[UInt8](capacity=text.byte_length())
     for b in text.as_bytes():
         data.append(b)
-    if not write_file_durable(cp.abs(), data):
-        return (False, "write failed: " + cp.rel())
-    return (True, String(""))
+    return write_confined_durable_bytes(cp, data)
 
 
 def write_confined_durable_bytes(cp: ConfinedPath, mut data: List[UInt8]) -> Tuple[Bool, String]:
-    """Binary twin of `write_confined_durable`: confined checks, then `write_file_durable`
-    (`.tmp` + fsync + rename + directory fsync). Returns `(ok, error_text)`."""
-    var chk = prepare_confined_write(cp)
-    if chk[0] != SAFE_FS_OK:
-        return (False, chk[1])
-    if not write_file_durable(cp.abs(), data):
+    """Binary twin of `write_confined_durable`: opens the parent directory beneath `cp.root` with
+    `O_DIRECTORY | O_NOFOLLOW`, verifies the target via `fstat` on an `O_NOFOLLOW` fd, writes a
+    private `O_CREAT | O_EXCL | O_NOFOLLOW` staging file via `openat`, `fstat`-checks it, `fsync`s
+    it, atomically replaces the target via `renameat`, and `fsync`s the parent dirfd."""
+    var parent = _open_parent_beneath(cp, create_dirs=True, readable=True)
+    if parent[1] != SAFE_FS_OK:
+        return (False, "symlink or non-directory component rejected")
+    var dfd = Int32(parent[0])
+    var leaf = cp.segments[len(cp.segments) - 1]
+
+    var tgt = _check_target_regular_or_missing(dfd, leaf)
+    if tgt[0] != SAFE_FS_OK:
+        close_fd(Int(dfd))
+        return (False, tgt[3])
+    var exists = tgt[1]
+    var existing_mode = tgt[2]
+    var create_mode = Int32(existing_mode) if exists else Int32(0o666)
+
+    var pid = Int(external_call["getpid", Int32]())
+    var stage_name = String("")
+    var stage_fd = Int32(-1)
+    var open_flags = _O_WRONLY | _O_CREAT | _O_EXCL | _O_NOFOLLOW | _O_CLOEXEC
+    for attempt in range(4096):
+        stage_name = ".flint-write-" + String(pid) + "-" + String(attempt) + ".tmp"
+        stage_fd = _openat(dfd, stage_name, open_flags, create_mode)
+        if stage_fd >= 0:
+            break
+        if last_errno() != _EEXIST:
+            close_fd(Int(dfd))
+            return (False, "write failed: " + cp.rel())
+    if stage_fd < 0:
+        close_fd(Int(dfd))
+        return (False, "write failed: " + cp.rel())
+
+    if (_fd_mode(Int(stage_fd)) & _S_IFMT) != _S_IFREG:
+        close_fd(Int(stage_fd))
+        _ = _unlinkat(dfd, stage_name)
+        close_fd(Int(dfd))
+        return (False, "staging file is not a regular file")
+
+    if exists and external_call["fchmod", Int32](stage_fd, UInt32(existing_mode)) != 0:
+        close_fd(Int(stage_fd))
+        _ = _unlinkat(dfd, stage_name)
+        close_fd(Int(dfd))
+        return (False, "write failed: " + cp.rel())
+
+    if not _write_all_fd(Int(stage_fd), data):
+        close_fd(Int(stage_fd))
+        _ = _unlinkat(dfd, stage_name)
+        close_fd(Int(dfd))
+        return (False, "write failed: " + cp.rel())
+
+    var synced = _fsync_fd(Int(stage_fd))
+    var closed = external_call["close", Int32](stage_fd) == 0
+    if not synced or not closed:
+        _ = _unlinkat(dfd, stage_name)
+        close_fd(Int(dfd))
+        return (False, "write failed: " + cp.rel())
+
+    var tgt_post = _check_target_regular_or_missing(dfd, leaf)
+    if tgt_post[0] != SAFE_FS_OK:
+        _ = _unlinkat(dfd, stage_name)
+        close_fd(Int(dfd))
+        return (False, tgt_post[3])
+
+    if _renameat(dfd, stage_name, dfd, leaf) != 0:
+        _ = _unlinkat(dfd, stage_name)
+        close_fd(Int(dfd))
+        return (False, "write failed: " + cp.rel())
+
+    var dir_synced = _fsync_fd(Int(dfd))
+    close_fd(Int(dfd))
+    if not dir_synced:
         return (False, "write failed: " + cp.rel())
     return (True, String(""))

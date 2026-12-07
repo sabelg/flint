@@ -52,6 +52,12 @@ comptime WS_DECODE_ERROR: Int = 2
 
 comptime WS_MAX_CONNS: Int = 64
 comptime WS_MAX_FRAME_PAYLOAD: Int = 65536
+comptime WS_MAX_CONTROL_PAYLOAD: Int = 125
+comptime WS_MAX_HANDSHAKE_BYTES: Int = 16384
+comptime WS_MAX_RX_BUF_BYTES: Int = 4 * 1024 * 1024  # 4 MiB per-connection RX cap
+comptime WS_MAX_TX_BUF_BYTES: Int = 4 * 1024 * 1024  # 4 MiB per-connection TX cap
+comptime WS_MAX_FRAG_BYTES: Int = 1048576            # 1 MiB fragmented message cap
+comptime WS_MAX_TEXT_INBOX: Int = 256
 comptime WS_SYNTH_ADDR_HI: UInt64 = 0xFC00464C4E540000  # fc00:464c:4e54::/48
 
 comptime _LINUX_AF_INET6: Int32 = 10
@@ -273,11 +279,19 @@ def _extract_query_param(path: String, key: String) -> String:
     return String()
 
 
+def _has_ctl_chars(s: String) -> Bool:
+    for b in s.as_bytes():
+        if b < UInt8(32) or b == UInt8(127):
+            return True
+    return False
+
+
 def ws_parse_handshake_request(raw: List[UInt8]) -> WsHandshakeRequest:
     """Parses an HTTP/1.1 `Upgrade: websocket` request, returning header_bytes=0 if incomplete."""
     var n = len(raw)
+    var scan_limit = n if n <= WS_MAX_HANDSHAKE_BYTES else WS_MAX_HANDSHAKE_BYTES
     var end_pos = -1
-    for i in range(n - 3):
+    for i in range(scan_limit - 3):
         if (
             raw[i] == UInt8(13)
             and raw[i + 1] == UInt8(10)
@@ -337,7 +351,14 @@ def ws_parse_handshake_request(raw: List[UInt8]) -> WsHandshakeRequest:
                     req.subprotocol = hval
         line_idx += 1
 
-    req.valid = has_upgrade and req.sec_key.byte_length() > 0
+    var key_ok = (
+        req.sec_key.byte_length() > 0
+        and req.sec_key.byte_length() <= 256
+        and not _has_ctl_chars(req.sec_key)
+    )
+    var proto_ok = req.subprotocol.byte_length() <= 128 and not _has_ctl_chars(req.subprotocol)
+    var room_ok = req.room_code.byte_length() <= 32
+    req.valid = has_upgrade and key_ok and proto_ok and room_ok
     return req^
 
 
@@ -352,7 +373,11 @@ def ws_build_handshake_response(sec_key: String, subprotocol: String = "") -> Li
         + accept
         + "\r\n"
     )
-    if subprotocol.byte_length() > 0:
+    if (
+        subprotocol.byte_length() > 0
+        and subprotocol.byte_length() <= 128
+        and not _has_ctl_chars(subprotocol)
+    ):
         resp += "Sec-WebSocket-Protocol: " + subprotocol + "\r\n"
     resp += "\r\n"
     var out = List[UInt8](capacity=resp.byte_length())
@@ -420,17 +445,43 @@ def ws_encode_frame(
     return out^
 
 
-def ws_decode_frame(buf: List[UInt8], offset: Int = 0) -> WsDecodedFrame:
-    """Streaming RFC 6455 frame decoder with unmasking and length validation."""
+def ws_decode_frame(
+    buf: List[UInt8],
+    offset: Int = 0,
+    require_masked: Bool = False,
+) -> WsDecodedFrame:
+    """Streaming RFC 6455 frame decoder with unmasking, control-frame & length validation."""
+    if offset < 0 or offset > len(buf):
+        return WsDecodedFrame(WS_DECODE_ERROR)
     var avail = len(buf) - offset
     if avail < 2:
         return WsDecodedFrame(WS_DECODE_INCOMPLETE)
     var b0 = buf[offset]
     var b1 = buf[offset + 1]
+    # RFC 6455 §5.2: RSV1..RSV3 must be 0 when no extension is negotiated
+    if (b0 & UInt8(0x70)) != 0:
+        return WsDecodedFrame(WS_DECODE_ERROR)
     var fin = (b0 & UInt8(0x80)) != 0
     var opcode = b0 & UInt8(0x0F)
+    var is_control = (opcode & UInt8(0x08)) != 0
+    # Validate known RFC 6455 opcodes (data: 0x0..0x2, control: 0x8..0xA)
+    if (
+        opcode != WS_OP_CONT
+        and opcode != WS_OP_TEXT
+        and opcode != WS_OP_BINARY
+        and opcode != WS_OP_CLOSE
+        and opcode != WS_OP_PING
+        and opcode != WS_OP_PONG
+    ):
+        return WsDecodedFrame(WS_DECODE_ERROR)
     var masked = (b1 & UInt8(0x80)) != 0
+    # RFC 6455 §5.1: client-to-server frames MUST be masked
+    if require_masked and not masked:
+        return WsDecodedFrame(WS_DECODE_ERROR)
     var len7 = Int(b1 & UInt8(0x7F))
+    # RFC 6455 §5.5: control frames MUST NOT be fragmented and MUST have payload <= 125 bytes
+    if is_control and (not fin or len7 > WS_MAX_CONTROL_PAYLOAD):
+        return WsDecodedFrame(WS_DECODE_ERROR)
     var cur = offset + 2
     var payload_len = len7
 
@@ -451,6 +502,8 @@ def ws_decode_frame(buf: List[UInt8], offset: Int = 0) -> WsDecodedFrame:
         cur += 8
 
     if payload_len > WS_MAX_FRAME_PAYLOAD:
+        return WsDecodedFrame(WS_DECODE_ERROR)
+    if is_control and payload_len > WS_MAX_CONTROL_PAYLOAD:
         return WsDecodedFrame(WS_DECODE_ERROR)
 
     var mask_bytes = Array[UInt8, 4](fill=0)
@@ -553,6 +606,8 @@ struct WsTransport(NetTransport):
     var frames_received: Int
     var frames_sent: Int
     var pongs_sent: Int
+    var protocol_errors: Int
+    var buffer_overflows: Int
 
     def __init__(out self, port: Int = 0):
         self.listen_fd = -1
@@ -568,6 +623,8 @@ struct WsTransport(NetTransport):
         self.frames_received = 0
         self.frames_sent = 0
         self.pongs_sent = 0
+        self.protocol_errors = 0
+        self.buffer_overflows = 0
 
     def __deinit__(deinit self):
         if self.listen_fd >= 0:
@@ -627,8 +684,42 @@ struct WsTransport(NetTransport):
                 return (i, self.conns[i].endpoint)
         return (-1, NetEndpoint())
 
+    def _close_conn(mut self, slot: Int):
+        if slot < 0 or slot >= len(self.conns):
+            return
+        if not self.conns[slot].is_virtual and self.conns[slot].fd >= 0:
+            _ = close_fd(self.conns[slot].fd)
+        self.conns[slot].active = False
+        self.conns[slot].fd = -1
+        self.conns[slot].upgraded = False
+        self.conns[slot].frag_active = False
+        self.conns[slot].rx_buf.clear()
+        self.conns[slot].tx_buf.clear()
+        self.conns[slot].frag_buf.clear()
+        self.conns[slot].text_inbox.clear()
+
+    def _append_tx(mut self, slot: Int, data: List[UInt8]) -> Bool:
+        if slot < 0 or slot >= len(self.conns) or not self.conns[slot].active:
+            return False
+        if len(data) > WS_MAX_TX_BUF_BYTES:
+            self.buffer_overflows += 1
+            return False
+        if len(self.conns[slot].tx_buf) + len(data) > WS_MAX_TX_BUF_BYTES:
+            self._flush_conn_tx(slot)
+            if not self.conns[slot].active:
+                return False
+            if len(self.conns[slot].tx_buf) + len(data) > WS_MAX_TX_BUF_BYTES:
+                self.buffer_overflows += 1
+                return False
+        for i in range(len(data)):
+            self.conns[slot].tx_buf.append(data[i])
+        return True
+
     def feed_virtual_client_bytes(mut self, slot: Int, raw: List[UInt8]) -> Bool:
         if slot < 0 or slot >= len(self.conns) or not self.conns[slot].active:
+            return False
+        if len(raw) > WS_MAX_RX_BUF_BYTES or len(self.conns[slot].rx_buf) + len(raw) > WS_MAX_RX_BUF_BYTES:
+            self.buffer_overflows += 1
             return False
         for i in range(len(raw)):
             self.conns[slot].rx_buf.append(raw[i])
@@ -677,19 +768,19 @@ struct WsTransport(NetTransport):
                     Int32(self.conns[i].fd), tmp.unsafe_ptr(), Int64(4096), _LINUX_MSG_DONTWAIT
                 ))
                 if got > 0:
+                    if len(self.conns[i].rx_buf) + got > WS_MAX_RX_BUF_BYTES:
+                        self.buffer_overflows += 1
+                        self._close_conn(i)
+                        continue
                     for k in range(got):
                         self.conns[i].rx_buf.append(tmp[k])
                 elif got == 0:
-                    _ = close_fd(self.conns[i].fd)
-                    self.conns[i].active = False
-                    self.conns[i].fd = -1
+                    self._close_conn(i)
                 else:
                     var err_no = Int(last_errno())
                     # 11 = EAGAIN/EWOULDBLOCK, 4 = EINTR; any other error indicates a dead/reset socket
                     if err_no != 11 and err_no != 4:
-                        _ = close_fd(self.conns[i].fd)
-                        self.conns[i].active = False
-                        self.conns[i].fd = -1
+                        self._close_conn(i)
             _ = len(tmp)
 
     def _flush_conn_tx(mut self, slot: Int):
@@ -704,23 +795,32 @@ struct WsTransport(NetTransport):
             ))
             if sent > 0:
                 _erase_prefix(self.conns[slot].tx_buf, sent)
+            elif sent < 0:
+                var err_no = Int(last_errno())
+                if err_no != 11 and err_no != 4:
+                    self._close_conn(slot)
 
     def send_text(mut self, dst: NetEndpoint, text: String) -> Bool:
         var slot = self._find_slot_by_endpoint(dst)
         if slot < 0 or not self.conns[slot].upgraded:
             return False
+        if text.byte_length() > WS_MAX_TX_BUF_BYTES:
+            self.buffer_overflows += 1
+            return False
         var payload = List[UInt8](capacity=text.byte_length())
         for b in text.as_bytes():
             payload.append(b)
         var frame = ws_encode_frame(WS_OP_TEXT, payload, True, False, 0)
-        for i in range(len(frame)):
-            self.conns[slot].tx_buf.append(frame[i])
+        if not self._append_tx(slot, frame):
+            return False
         self._flush_conn_tx(slot)
         self.frames_sent += 1
         return True
 
     def send_raw(mut self, dst: NetEndpoint, data_ptr: Int, length: Int) -> Bool:
-        if data_ptr == 0 or length <= 0:
+        if data_ptr == 0 or length <= 0 or length > WS_MAX_TX_BUF_BYTES:
+            if length > WS_MAX_TX_BUF_BYTES:
+                self.buffer_overflows += 1
             return False
         var slot = self._find_slot_by_endpoint(dst)
         if slot < 0 or not self.conns[slot].upgraded:
@@ -728,8 +828,8 @@ struct WsTransport(NetTransport):
         var payload = List[UInt8](unsafe_uninit_length=length)
         _ = external_call["memcpy", Int](Int(payload.unsafe_ptr()), data_ptr, Int64(length))
         var frame = ws_encode_frame(WS_OP_BINARY, payload, True, False, 0)
-        for i in range(len(frame)):
-            self.conns[slot].tx_buf.append(frame[i])
+        if not self._append_tx(slot, frame):
+            return False
         self._flush_conn_tx(slot)
         self.frames_sent += 1
         return True
@@ -764,47 +864,58 @@ struct WsTransport(NetTransport):
                         self.conns[i].upgraded = True
                         self.conns[i].room_code = hs.room_code
                         var resp = ws_build_handshake_response(hs.sec_key, hs.subprotocol)
-                        for b in range(len(resp)):
-                            self.conns[i].tx_buf.append(resp[b])
+                        if not self._append_tx(i, resp):
+                            self._close_conn(i)
+                            continue
                         self._flush_conn_tx(i)
                     else:
-                        if not self.conns[i].is_virtual and self.conns[i].fd >= 0:
-                            _ = close_fd(self.conns[i].fd)
-                        self.conns[i].active = False
+                        self.protocol_errors += 1
+                        self._close_conn(i)
                         continue
                 else:
+                    if len(self.conns[i].rx_buf) > WS_MAX_HANDSHAKE_BYTES:
+                        self.protocol_errors += 1
+                        self._close_conn(i)
                     continue
 
-            # Decode all complete RFC 6455 frames queued on this connection
+            # Decode all complete RFC 6455 frames queued on this connection (client->server MUST be masked)
             while len(self.conns[i].rx_buf) >= 2:
-                var frame = ws_decode_frame(self.conns[i].rx_buf, 0)
+                var frame = ws_decode_frame(self.conns[i].rx_buf, 0, require_masked=True)
                 if frame.status == WS_DECODE_INCOMPLETE:
                     break
                 if frame.status == WS_DECODE_ERROR:
-                    if not self.conns[i].is_virtual and self.conns[i].fd >= 0:
-                        _ = close_fd(self.conns[i].fd)
-                    self.conns[i].active = False
+                    self.protocol_errors += 1
+                    self._close_conn(i)
                     break
                 _erase_prefix(self.conns[i].rx_buf, frame.consumed)
                 self.frames_received += 1
 
                 if frame.opcode == WS_OP_PING:
                     var pong = ws_encode_frame(WS_OP_PONG, frame.payload, True, False, 0)
-                    for b in range(len(pong)):
-                        self.conns[i].tx_buf.append(pong[b])
+                    if not self._append_tx(i, pong):
+                        self._close_conn(i)
+                        break
                     self._flush_conn_tx(i)
                     self.pongs_sent += 1
+                elif frame.opcode == WS_OP_PONG:
+                    pass
                 elif frame.opcode == WS_OP_CLOSE:
                     var close_f = ws_encode_frame(WS_OP_CLOSE, List[UInt8](), True, False, 0)
-                    for b in range(len(close_f)):
-                        self.conns[i].tx_buf.append(close_f[b])
-                    self._flush_conn_tx(i)
-                    if not self.conns[i].is_virtual and self.conns[i].fd >= 0:
-                        _ = close_fd(self.conns[i].fd)
-                    self.conns[i].active = False
+                    if self._append_tx(i, close_f):
+                        self._flush_conn_tx(i)
+                    self._close_conn(i)
                     break
                 elif frame.opcode == WS_OP_TEXT or frame.opcode == WS_OP_BINARY:
+                    if self.conns[i].frag_active:
+                        # RFC 6455 §5.4: cannot start a new data frame before previous fragmented message finishes
+                        self.protocol_errors += 1
+                        self._close_conn(i)
+                        break
                     if not frame.fin:
+                        if len(frame.payload) > WS_MAX_FRAG_BYTES:
+                            self.buffer_overflows += 1
+                            self._close_conn(i)
+                            break
                         self.conns[i].frag_active = True
                         self.conns[i].frag_opcode = frame.opcode
                         self.conns[i].frag_buf.clear()
@@ -814,7 +925,10 @@ struct WsTransport(NetTransport):
                         self.conns[i].frag_active = False
                         self.conns[i].frag_buf.clear()
                         if frame.opcode == WS_OP_TEXT:
-                            self.conns[i].text_inbox.append(String(unsafe_from_utf8=frame.payload))
+                            if len(self.conns[i].text_inbox) < WS_MAX_TEXT_INBOX:
+                                self.conns[i].text_inbox.append(String(unsafe_from_utf8=frame.payload))
+                            else:
+                                self.buffer_overflows += 1
                         else:
                             var plen = len(frame.payload)
                             if plen > 0:
@@ -830,30 +944,39 @@ struct WsTransport(NetTransport):
                                 self.rx_lengths.append(plen)
                                 self.rx_senders.append(self.conns[i].endpoint)
                 elif frame.opcode == WS_OP_CONT:
-                    if self.conns[i].frag_active:
-                        if len(self.conns[i].frag_buf) + len(frame.payload) <= 1048576:
-                            for b in range(len(frame.payload)):
-                                self.conns[i].frag_buf.append(frame.payload[b])
-                        if frame.fin:
-                            var fop = self.conns[i].frag_opcode
-                            self.conns[i].frag_active = False
-                            if fop == WS_OP_TEXT:
+                    if not self.conns[i].frag_active:
+                        self.protocol_errors += 1
+                        self._close_conn(i)
+                        break
+                    if len(self.conns[i].frag_buf) + len(frame.payload) > WS_MAX_FRAG_BYTES:
+                        self.buffer_overflows += 1
+                        self._close_conn(i)
+                        break
+                    for b in range(len(frame.payload)):
+                        self.conns[i].frag_buf.append(frame.payload[b])
+                    if frame.fin:
+                        var fop = self.conns[i].frag_opcode
+                        self.conns[i].frag_active = False
+                        if fop == WS_OP_TEXT:
+                            if len(self.conns[i].text_inbox) < WS_MAX_TEXT_INBOX:
                                 var txt_bytes = self.conns[i].frag_buf.copy()
                                 self.conns[i].text_inbox.append(String(unsafe_from_utf8=txt_bytes))
-                            elif fop == WS_OP_BINARY:
-                                var plen = len(self.conns[i].frag_buf)
-                                if plen > 0:
-                                    var off = len(self.rx_scratch)
-                                    self.rx_scratch.resize(unsafe_uninit_length=off + plen)
-                                    _ = external_call["memcpy", Int](
-                                        Int(self.rx_scratch.unsafe_ptr()) + off,
-                                        Int(self.conns[i].frag_buf.unsafe_ptr()),
-                                        Int64(plen),
-                                    )
-                                    self.rx_offsets.append(off)
-                                    self.rx_lengths.append(plen)
-                                    self.rx_senders.append(self.conns[i].endpoint)
-                            self.conns[i].frag_buf.clear()
+                            else:
+                                self.buffer_overflows += 1
+                        elif fop == WS_OP_BINARY:
+                            var plen = len(self.conns[i].frag_buf)
+                            if plen > 0:
+                                var off = len(self.rx_scratch)
+                                self.rx_scratch.resize(unsafe_uninit_length=off + plen)
+                                _ = external_call["memcpy", Int](
+                                    Int(self.rx_scratch.unsafe_ptr()) + off,
+                                    Int(self.conns[i].frag_buf.unsafe_ptr()),
+                                    Int64(plen),
+                                )
+                                self.rx_offsets.append(off)
+                                self.rx_lengths.append(plen)
+                                self.rx_senders.append(self.conns[i].endpoint)
+                        self.conns[i].frag_buf.clear()
 
         var base_ptr = Int(self.rx_scratch.unsafe_ptr())
         for i in range(len(self.rx_offsets)):
@@ -883,6 +1006,7 @@ struct _BridgePeer(Copyable, Movable):
     var ws_endpoint: NetEndpoint
     var peer_id: Int
     var session_token: UInt64
+    var join_token: UInt32
     var room_code: String
 
     def __init__(out self):
@@ -891,6 +1015,7 @@ struct _BridgePeer(Copyable, Movable):
         self.ws_endpoint = NetEndpoint()
         self.peer_id = -1
         self.session_token = 0
+        self.join_token = 0
         self.room_code = String()
 
 
@@ -946,7 +1071,7 @@ struct WebBridgeGateway[U: NetTransport & Deinitable](Movable):
                 return candidate
         return 1
 
-    def _send_udp_register(mut self, tok: UInt64, peer_id: Int):
+    def _send_udp_register(mut self, tok: UInt64, peer_id: Int, join_token: UInt32 = 0):
         """Registers the bridged browser peer with the native relay so return UDP traffic routes back."""
         self.seq += 1
         var hdr = RelayForwardHeader(
@@ -962,7 +1087,7 @@ struct WebBridgeGateway[U: NetTransport & Deinitable](Movable):
         _ = self.udp.send_raw(self.native_relay_ep, Int(reg.unsafe_ptr()), len(reg))
         _ = len(reg)
 
-        # Also send ROOM_MSG_JOIN for RoomDirectoryRelay compatibility
+        # Also send ROOM_MSG_JOIN with authenticated join_token for RoomDirectoryRelay compatibility
         var join_pkt = List[UInt8](capacity=ROOM_CTRL_HEADER_BYTES)
         join_pkt.append(UInt8(ROOM_WIRE_MAGIC & 0xFF))
         join_pkt.append(UInt8((ROOM_WIRE_MAGIC >> 8) & 0xFF))
@@ -974,10 +1099,10 @@ struct WebBridgeGateway[U: NetTransport & Deinitable](Movable):
         join_pkt.append(UInt8(peer_id & 0xFF))
         join_pkt.append(0)
         join_pkt.append(0)
-        join_pkt.append(0)
-        join_pkt.append(0)
-        join_pkt.append(0)
-        join_pkt.append(0)
+        join_pkt.append(UInt8(join_token & 0xFF))
+        join_pkt.append(UInt8((join_token >> 8) & 0xFF))
+        join_pkt.append(UInt8((join_token >> 16) & 0xFF))
+        join_pkt.append(UInt8((join_token >> 24) & 0xFF))
         _ = self.udp.send_raw(self.native_relay_ep, Int(join_pkt.unsafe_ptr()), len(join_pkt))
         _ = len(join_pkt)
 
@@ -1029,7 +1154,7 @@ struct WebBridgeGateway[U: NetTransport & Deinitable](Movable):
             and b[i] != UInt8(ord(" "))
         ):
             i += 1
-        if i <= start:
+        if i <= start or (i - start) > 32:
             return String()
         var out = List[UInt8](capacity=i - start)
         for k in range(start, i):
@@ -1043,6 +1168,7 @@ struct WebBridgeGateway[U: NetTransport & Deinitable](Movable):
         if not parsed[0]:
             return False
         var tok = parsed[1].session_token()
+        var jtok = parsed[1].join_token()
         var eff_pid = peer_id if peer_id > 0 else self._alloc_room_peer_id(tok)
         self.bridge_peers[ws_slot] = _BridgePeer(
             True,
@@ -1050,10 +1176,11 @@ struct WebBridgeGateway[U: NetTransport & Deinitable](Movable):
             self.ws.conns[ws_slot].endpoint,
             eff_pid,
             tok,
+            jtok,
             parsed[1].to_string(),
         )
         if self.auto_register_relay:
-            self._send_udp_register(tok, eff_pid)
+            self._send_udp_register(tok, eff_pid, jtok)
         return True
 
     def _find_by_ws_ep(self, ep: NetEndpoint) -> Int:
@@ -1081,6 +1208,8 @@ struct WebBridgeGateway[U: NetTransport & Deinitable](Movable):
 
         for i in range(n_ws):
             var v = self.ws_views[i]
+            if v.length <= 0 or RELAY_HEADER_BYTES + v.length > UDP_MAX_DATAGRAM_BYTES:
+                continue
             var bidx = self._find_by_ws_ep(v.sender)
             if bidx < 0:
                 continue
@@ -1121,7 +1250,11 @@ struct WebBridgeGateway[U: NetTransport & Deinitable](Movable):
                     if self.bridge_peers[slot].active:
                         var tok = self.bridge_peers[slot].session_token
                         # Always register joining browser peer with native UDP relay on `{type:'join'}`
-                        self._send_udp_register(tok, self.bridge_peers[slot].peer_id)
+                        self._send_udp_register(
+                            tok,
+                            self.bridge_peers[slot].peer_id,
+                            self.bridge_peers[slot].join_token,
+                        )
                         # Reply `{type:'roster', peerId, peers, room}` to joining peer & update room peers
                         for other in range(len(self.bridge_peers)):
                             if self.bridge_peers[other].active and self.bridge_peers[other].session_token == tok:
