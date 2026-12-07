@@ -183,3 +183,13 @@ from flint.audio.plugin import (
     register_audio_codecs,
     probe_physics_room_sabine_rt60,
 )
+from flint.audio.beat_sync import (
+    BeatDetectConfig,
+    BeatMarker,
+    BeatTrack,
+    RetimeCurve,
+    RetimeKey,
+    compute_game_timing_retime,
+    detect_beats,
+    snap_hit_to_nearest_beat,
+)

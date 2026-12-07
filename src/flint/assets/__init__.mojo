@@ -28,4 +28,14 @@ from flint.assets.flpk_v3 import (
     decode_cooked_rig_slab,
     encode_cooked_rig_slab,
 )
+from flint.assets.retopo_bake import (
+    BakeConfig,
+    BakedMaps,
+    MeshTopologyStats,
+    RetopoConfig,
+    RetopoResult,
+    bake_maps,
+    inspect_mesh_topology,
+    retopo_mesh,
+)
 from flint.assets.server import AssetServer
