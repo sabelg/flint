@@ -55,3 +55,19 @@ Flint ports the 512³ inference pipeline from [Hi3D v1.0, revision 13657ad](http
 The FLUX.2 multi-view inference port follows UltraTex revision a726678f3f3631fe2c5e3d1fb4597114784c7a8b. The port adapts the SLA team's block-sparse attention and Black Forest Labs' FLUX.2 architecture. [UltraTex source and MIT notice](ultratex/LICENSE) · [SLA Apache-2.0 license](ultratex/SLA-LICENSE.txt) · [FLUX.2 source license](ultratex/FLUX2-LICENSE.md)
 
 Model weights are obtained separately. The Klein Base 9B checkpoint is subject to Black Forest Labs' FLUX non-commercial license. The regression fixtures contain synthetic test weights. [Klein Base 9B model card and license](https://huggingface.co/black-forest-labs/FLUX.2-klein-base-9B) · [UltraTex adapters and decoder](https://www.modelscope.ai/models/Yibo-Zhang/UltraTex) · [Qwen3-8B](https://huggingface.co/Qwen/Qwen3-8B)
+
+## Direct3D-V3
+
+`src/flint/ml/direct3d_v3.mojo`, `src/flint/ml/direct3d_v3_dit.mojo`, and `src/flint/ml/direct3d_v3_sparse.mojo` are pure-Mojo ports of the Direct3D-V3 latent-free sparse voxel diffusion pipeline (`SparseDiT`, `PixelAttentionDecoder`, shifted-window sparse attention, and x0-prediction sampler; [wushuang98/Direct3D-V3](https://github.com/wushuang98/Direct3D-V3)), licensed under the **MIT License**. Flint does not bundle Direct3D-V3 model weights; users obtain external `.safetensors` checkpoints separately and tests use deterministic synthetic weights.
+
+## VecShape
+
+`src/flint/ml/vecshape.mojo` is a pure-Mojo port of the VecShape single-image coarse 3D mesh generator (`VecSetDiT`, Euler velocity-prediction sampler, Fourier embedder, and `GeoDecoder`; [DreamTechAI/VecShape](https://github.com/DreamTechAI/VecShape)), licensed under the **MIT License**. Flint ships no VecShape pretrained weights; users supply `.safetensors` checkpoints externally and tests initialize synthetic weights.
+
+## MIKU
+
+`src/flint/ml/miku.mojo` is a pure-Mojo port of MIKU's surface UV and PBR texturing algorithms (`MaxRects` UV chart `AutoPack`, multi-view depth/grazing-angle `ViewSamplingPlan` baking, and 3D seam-aware UV inpainting; [DreamTechAI/MIKU](https://github.com/DreamTechAI/MIKU)), licensed under the **Apache-2.0 License**. No C++/CUDA/OpenCV/pybind11 wrappers or external weights are bundled.
+
+## BLIP-3D
+
+`src/flint/ml/blip3d_cond.mojo` implements a clean-room pure-Mojo unified text, single-image, and unposed multi-view conditioning connector following the BLIP-3D architecture (`arXiv:2612.04855`). **Important licensing notice**: external BLIP-3D pretrained checkpoints are licensed under **CC-BY-NC-4.0 (non-commercial use only)** (`BLIP3D_CHECKPOINT_LICENSE = "CC-BY-NC-4.0"`, `BLIP3D_COMMERCIAL_SAFE = False`). No external BLIP-3D weights are bundled with Flint; verify compliance with CC-BY-NC-4.0 before loading external checkpoints.

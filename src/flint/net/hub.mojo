@@ -132,6 +132,8 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
     var cookie_auth: StatelessCookieAuth
     var default_crypto_enabled: Bool
     var default_aead_key: AeadKey
+    var default_crypto_is_initiator: Bool
+    var _psk_channel_epoch: UInt32
     # X25519 + HKDF-SHA256 per-session keys negotiated inside the cookie handshake
     var kx_enabled: Bool
     var kx_private: List[UInt8]
@@ -187,6 +189,8 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
         self.cookie_auth = StatelessCookieAuth()
         self.default_crypto_enabled = False
         self.default_aead_key = AeadKey()
+        self.default_crypto_is_initiator = not accept
+        self._psk_channel_epoch = 0
         self.kx_enabled = False
         self.kx_private = List[UInt8]()
         self.kx_public = List[UInt8]()
@@ -304,13 +308,32 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
             return 0
         return self.peer_client_ids[cid]
 
-    def enable_channel_encryption(mut self, key: AeadKey):
-        """Enables ChaCha20-Poly1305 AEAD on all existing and future channels in this hub."""
+    def enable_channel_encryption(
+        mut self,
+        key: AeadKey,
+        is_initiator: Int = -1,
+    ):
+        """Enables ChaCha20-Poly1305 AEAD on all existing and future channels in this hub
+        with HKDF-SHA256 server-vs-client directional keys, distinct directional 32-bit
+        nonce salts (`n0`), and unique per-peer CSPRNG `tx_nonce` epochs.
+
+        `is_initiator = -1` (default) infers role from `not self.accept` (server/accepting
+        hub = responder, client hub = initiator); pass `1` or `0` to override explicitly.
+        """
         self.default_crypto_enabled = True
         self.default_aead_key = key
+        if is_initiator < 0:
+            self.default_crypto_is_initiator = not self.accept
+        else:
+            self.default_crypto_is_initiator = is_initiator != 0
         for i in range(self.count):
             if self.alive[i]:
-                self.chans[i].enable_encryption(key)
+                self._psk_channel_epoch += 1
+                self.chans[i].enable_directional_encryption(
+                    key,
+                    self.default_crypto_is_initiator,
+                    nonce_mix=self._psk_channel_epoch,
+                )
 
     def local_endpoint(self) -> NetEndpoint:
         return self.transport.local_endpoint()
@@ -329,10 +352,15 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
         """O(1) lookup of the open channel for that address, or -1."""
         return self.endpoint_to_cid.get(e, -1)
 
-    def _init_channel(self, e: NetEndpoint) -> NetChannel:
+    def _init_channel(mut self, e: NetEndpoint) -> NetChannel:
         var ch = NetChannel(e, self.mtu_bytes)
         if self.default_crypto_enabled:
-            ch.enable_encryption(self.default_aead_key)
+            self._psk_channel_epoch += 1
+            ch.enable_directional_encryption(
+                self.default_aead_key,
+                self.default_crypto_is_initiator,
+                nonce_mix=self._psk_channel_epoch,
+            )
         return ch^
 
     def connect(mut self, e: NetEndpoint) -> Int:
@@ -343,7 +371,8 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
             return found
         for i in range(self.count):
             if not self.alive[i]:
-                self.chans[i] = self._init_channel(e)
+                var ch = self._init_channel(e)
+                self.chans[i] = ch^
                 self.alive[i] = True
                 self.last_rx_ms[i] = -1.0
                 self.peer_client_ids[i] = 0
@@ -352,7 +381,8 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
         if self.count >= self.max_channels:
             return -1
         var cid = self.count
-        self.chans.append(self._init_channel(e))
+        var ch_new = self._init_channel(e)
+        self.chans.append(ch_new^)
         self.alive.append(True)
         self.peer_client_ids.append(0)
         self.last_rx_ms.append(-1.0)
@@ -525,7 +555,9 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
         var cid = self.connect(dst)
         if cid < 0:
             return False
-        self.chans[cid].enable_session_encryption(keys[0], keys[1])
+        self.chans[cid].enable_session_encryption(
+            keys[0], keys[1], tx_salt=UInt32(1), rx_salt=UInt32(2)
+        )
         self.kx_server_public = server_pub.copy()
         self.kx_server_nonce = server_nonce.copy()
         self.kx_established = True
@@ -673,7 +705,9 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
             cid = self.connect(v.sender)
         if cid < 0:
             return -1
-        self.chans[cid].enable_session_encryption(keys[1], keys[0])
+        self.chans[cid].enable_session_encryption(
+            keys[1], keys[0], tx_salt=UInt32(2), rx_salt=UInt32(1)
+        )
         self.peer_client_ids[cid] = client_id
         self.secure_sessions += 1
         self._kx_cookie_replay_cache.append(

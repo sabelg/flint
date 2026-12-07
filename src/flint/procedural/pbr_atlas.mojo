@@ -24,6 +24,7 @@ from flint.procedural.pbr_catalog import (
     synthesize_catalog_material,
 )
 from flint.procedural.textures import TEX_KIND_ALBEDO, TexCanvas
+from flint.render.stage_material import StageMaterial, TextureUploadTarget
 
 
 comptime _TAU: Float32 = 6.28318530
@@ -974,3 +975,89 @@ def export_pbr_bundle(
     else:
         ok = False
     return (ok, written)
+
+
+# ---------------------------------------------------------------------------
+# StageMaterial / RenderWorld Adapter (`PeriodicPbrSet -> StageMaterial`)
+# ---------------------------------------------------------------------------
+
+
+def make_stage_material_from_pbr(
+    pbr: PeriodicPbrSet,
+    tint: Vec3 = Vec3(1.0, 1.0, 1.0),
+    roughness_scale: Float32 = 1.0,
+    metallic_scale: Float32 = 1.0,
+    clearcoat: Float32 = 0.0,
+    opacity: Float32 = 1.0,
+) -> StageMaterial:
+    """Adapts a synthesized/weathered/blended `PeriodicPbrSet` into a `StageMaterial` with pending albedo, normal, and ORM maps."""
+    var safe_tint = Vec3(
+        _clamp01(tint.x) if isfinite(tint.x) else Float32(1.0),
+        _clamp01(tint.y) if isfinite(tint.y) else Float32(1.0),
+        _clamp01(tint.z) if isfinite(tint.z) else Float32(1.0),
+    )
+    var safe_rgh = max(
+        Float32(0.04),
+        min(Float32(1.0), roughness_scale if isfinite(roughness_scale) else Float32(1.0)),
+    )
+    var safe_met = _clamp01(metallic_scale if isfinite(metallic_scale) else Float32(1.0))
+    var mat = StageMaterial.pbr(
+        color=safe_tint,
+        roughness=safe_rgh,
+        metallic=safe_met,
+        clearcoat=clearcoat,
+        opacity=opacity,
+    )
+    if pbr.albedo.width > 0 and pbr.albedo.height > 0 and len(pbr.albedo.pixels) >= pbr.albedo.width * pbr.albedo.height:
+        mat.pending_albedo_px = pbr.albedo.pixels.copy()
+        mat.pending_albedo_w = pbr.albedo.width
+        mat.pending_albedo_h = pbr.albedo.height
+    if pbr.normal.width > 0 and pbr.normal.height > 0 and len(pbr.normal.pixels) >= pbr.normal.width * pbr.normal.height:
+        mat.pending_normal_px = pbr.normal.pixels.copy()
+        mat.pending_normal_w = pbr.normal.width
+        mat.pending_normal_h = pbr.normal.height
+    if pbr.orm.width > 0 and pbr.orm.height > 0 and len(pbr.orm.pixels) >= pbr.orm.width * pbr.orm.height:
+        mat.pending_orm_px = pbr.orm.pixels.copy()
+        mat.pending_orm_w = pbr.orm.width
+        mat.pending_orm_h = pbr.orm.height
+    return mat^
+
+
+def make_stage_material_from_pbr[T: TextureUploadTarget](
+    pbr: PeriodicPbrSet,
+    mut target: T,
+    tint: Vec3 = Vec3(1.0, 1.0, 1.0),
+    roughness_scale: Float32 = 1.0,
+    metallic_scale: Float32 = 1.0,
+    clearcoat: Float32 = 0.0,
+    opacity: Float32 = 1.0,
+    generate_mips: Bool = True,
+) -> StageMaterial:
+    """Uploads `PeriodicPbrSet` albedo, normal, and ORM maps into `target` and returns a GPU-bound `StageMaterial`."""
+    var safe_tint = Vec3(
+        _clamp01(tint.x) if isfinite(tint.x) else Float32(1.0),
+        _clamp01(tint.y) if isfinite(tint.y) else Float32(1.0),
+        _clamp01(tint.z) if isfinite(tint.z) else Float32(1.0),
+    )
+    var safe_rgh = max(
+        Float32(0.04),
+        min(Float32(1.0), roughness_scale if isfinite(roughness_scale) else Float32(1.0)),
+    )
+    var safe_met = _clamp01(metallic_scale if isfinite(metallic_scale) else Float32(1.0))
+    var mat = StageMaterial.pbr(
+        color=safe_tint,
+        roughness=safe_rgh,
+        metallic=safe_met,
+        clearcoat=clearcoat,
+        opacity=opacity,
+    )
+    var alb_slot = pbr.albedo.upload_albedo(target, srgb=True, generate_mips=generate_mips)
+    var nrm_slot = pbr.normal.upload_normal(target, generate_mips=generate_mips)
+    var orm_slot = pbr.orm.upload_orm(target, generate_mips=generate_mips)
+    if alb_slot >= 0 and alb_slot <= 254:
+        mat.asset.set_albedo_slot(alb_slot)
+    if nrm_slot >= 0 and nrm_slot <= 254:
+        mat.asset.set_normal_slot(nrm_slot)
+    if orm_slot >= 0 and orm_slot <= 254:
+        mat.asset.set_orm_slot(orm_slot)
+    return mat^

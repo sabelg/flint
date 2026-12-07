@@ -169,13 +169,47 @@ def _serialize_deck_payload(deck: ExplainerDeck) -> String:
     )
 
 
+def _html_escape(text: String) -> String:
+    """Escapes HTML special characters (`&`, `<`, `>`, `\"`, `'`) for safe interpolation."""
+    var out = List[UInt8](capacity=text.byte_length() + 16)
+    for b in text.as_bytes():
+        if b == UInt8(38):  # &
+            for c in "&amp;".as_bytes(): out.append(c)
+        elif b == UInt8(60):  # <
+            for c in "&lt;".as_bytes(): out.append(c)
+        elif b == UInt8(62):  # >
+            for c in "&gt;".as_bytes(): out.append(c)
+        elif b == UInt8(34):  # "
+            for c in "&quot;".as_bytes(): out.append(c)
+        elif b == UInt8(39):  # '
+            for c in "&#39;".as_bytes(): out.append(c)
+        else:
+            out.append(b)
+    return String(unsafe_from_utf8=out)
+
+
+def _script_safe_json(json_str: String) -> String:
+    """Escapes `<` and `>` inside script-embedded JSON so `</script>` or `<!--` cannot break out."""
+    var out = List[UInt8](capacity=json_str.byte_length() + 16)
+    for b in json_str.as_bytes():
+        if b == UInt8(60):  # <
+            for c in "\\u003c".as_bytes(): out.append(c)
+        elif b == UInt8(62):  # >
+            for c in "\\u003e".as_bytes(): out.append(c)
+        else:
+            out.append(b)
+    return String(unsafe_from_utf8=out)
+
+
 def export_explainer_html(deck: ExplainerDeck) -> String:
     """Emits a zero-dependency standalone offline HTML5 interactive explainer."""
-    var payload = _serialize_deck_payload(deck)
+    var payload = _script_safe_json(_serialize_deck_payload(deck))
+    var safe_title = _html_escape(deck.title)
+    var safe_subtitle = _html_escape(deck.subtitle)
     var html = String(
         "<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-        "<title>" + deck.title + " — Flint Visualize</title>"
+        "<title>" + safe_title + " — Flint Visualize</title>"
         "<style>"
         ":root{--bg:#f6f5f0;--panel:#eceae2;--ink:#1b1b19;--muted:#605e56;--border:#d4d1c7;--accent:#e86a1f;}"
         "body.dark{--bg:#111317;--panel:#191d24;--ink:#f0efe9;--muted:#9aa0ad;--border:#2a303c;--accent:#f27629;}"
@@ -202,8 +236,8 @@ def export_explainer_html(deck: ExplainerDeck) -> String:
         "</style></head><body>"
         "<div id='stage'><canvas id='cv'></canvas>"
         "<div id='hud-top'>"
-        "<div class='card'><div style='font-weight:700;font-size:15px'>" + deck.title + "</div>"
-        "<div style='font-size:11px;color:var(--muted)'>" + deck.subtitle + "</div></div>"
+        "<div class='card'><div style='font-weight:700;font-size:15px'>" + safe_title + "</div>"
+        "<div style='font-size:11px;color:var(--muted)'>" + safe_subtitle + "</div></div>"
         "<div class='card' style='display:flex;gap:8px;align-items:center'>"
         "<button id='btn-theme'>Dark Mode</button></div></div></div>"
         "<aside id='sidebar'>"
@@ -217,6 +251,7 @@ def export_explainer_html(deck: ExplainerDeck) -> String:
         "<div id='chal' class='chal'></div>"
         "</aside>"
         "<script>const DECK=" + payload + ";"
+        "function escHtml(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\"/g,'&quot;').replace(/'/g,'&#39;');}"
         "let dark=false,stepIdx=0,params=DECK.sliders.map(s=>s.def);"
         "let yaw=DECK.steps[0]?DECK.steps[0].yaw*Math.PI/180:0.6,pitch=DECK.steps[0]?DECK.steps[0].pitch*Math.PI/180:0.35,zoom=DECK.steps[0]?DECK.steps[0].zoom:1.0;"
         "let tYaw=yaw,tPitch=pitch,tZoom=zoom,drag=false,lx=0,ly=0;"
@@ -234,14 +269,14 @@ def export_explainer_html(deck: ExplainerDeck) -> String:
         "function updateUI(){const st=DECK.steps[stepIdx];document.getElementById('step-idx').textContent=(stepIdx+1)+' / '+DECK.steps.length;"
         "document.getElementById('step-title').textContent=st.title;document.getElementById('step-cap').textContent=st.caption;document.getElementById('step-nar').textContent=st.narration;"
         "const ms=simModel(params);const te=document.getElementById('telem');te.innerHTML='';"
-        "ms.forEach(m=>{const d=document.createElement('div');d.className='metric';d.innerHTML='<div class=\"val mono\">'+m.v.toFixed(2)+' <span style=\"font-size:11px\">'+m.unit+'</span></div><div class=\"lbl\">'+m.label+'</div>';te.appendChild(d);});"
+        "ms.forEach(m=>{const d=document.createElement('div');d.className='metric';d.innerHTML='<div class=\"val mono\">'+m.v.toFixed(2)+' <span style=\"font-size:11px\">'+escHtml(m.unit)+'</span></div><div class=\"lbl\">'+escHtml(m.label)+'</div>';te.appendChild(d);});"
         "const ch=DECK.challenge,m1=ms.find(x=>x.id===ch.metricId),m2=ch.secId?ms.find(x=>x.id===ch.secId):null;"
         "const ok=(m1&&m1.v>=ch.min&&m1.v<=ch.max)&&(!m2||m2.v>=ch.secMin);"
         "const ce=document.getElementById('chal');ce.className='chal'+(ok?' pass':'');"
-        "ce.innerHTML='<b>Now You Try '+(ok?'[SOLVED]':'[ACTIVE]')+'</b><div style=\"margin-top:4px\">'+ch.prompt+'</div><div style=\"margin-top:4px;color:var(--muted)\">Hint: '+ch.hint+'</div>';}"
+        "ce.innerHTML='<b>Now You Try '+(ok?'[SOLVED]':'[ACTIVE]')+'</b><div style=\"margin-top:4px\">'+escHtml(ch.prompt)+'</div><div style=\"margin-top:4px;color:var(--muted)\">Hint: '+escHtml(ch.hint)+'</div>';}"
         "function buildControls(){const vr=document.getElementById('variants');DECK.variants.forEach(v=>{const b=document.createElement('button');b.textContent=v.label;b.onclick=()=>{params=v.params.slice();buildSliders();updateUI();};vr.appendChild(b);});buildSliders();}"
         "function buildSliders(){const sl=document.getElementById('sliders');sl.innerHTML='';DECK.sliders.forEach((s,i)=>{const r=document.createElement('div');r.className='slider-row';"
-        "r.innerHTML='<div class=\"slider-head\"><span>'+s.label+'</span><span class=\"mono\" id=\"sv_'+i+'\">'+params[i].toFixed(2)+' '+s.unit+'</span></div>';"
+        "r.innerHTML='<div class=\"slider-head\"><span>'+escHtml(s.label)+'</span><span class=\"mono\" id=\"sv_'+i+'\">'+params[i].toFixed(2)+' '+escHtml(s.unit)+'</span></div>';"
         "const inp=document.createElement('input');inp.type='range';inp.min=s.min;inp.max=s.max;inp.step=s.step;inp.value=params[i];"
         "inp.oninput=()=>{params[i]=parseFloat(inp.value);document.getElementById('sv_'+i).textContent=params[i].toFixed(2)+' '+s.unit;updateUI();};r.appendChild(inp);sl.appendChild(r);});}"
         "document.getElementById('btn-prev').onclick=()=>{stepIdx=(stepIdx+DECK.steps.length-1)%DECK.steps.length;const s=DECK.steps[stepIdx];tYaw=s.yaw*Math.PI/180;tPitch=s.pitch*Math.PI/180;tZoom=s.zoom;updateUI();};"
@@ -250,7 +285,7 @@ def export_explainer_html(deck: ExplainerDeck) -> String:
         "const cv=document.getElementById('cv');"
         "cv.onpointerdown=e=>{drag=true;lx=e.clientX;ly=e.clientY;};window.onpointerup=()=>{drag=false;};"
         "window.onpointermove=e=>{if(!drag)return;tYaw+=(e.clientX-lx)*0.008;tPitch=Math.max(-1.2,Math.min(1.2,tPitch+(e.clientY-ly)*0.008));lx=e.clientX;ly=e.clientY;};"
-        "function startEngine(){if(DECK.engine==='C'){const ctx=cv.getContext('2d');function loop(t){cv.width=cv.clientWidth;cv.height=cv.clientHeight;const w=cv.width,h=cv.height;"
+        "function startEngine(){if(DECK.engine==='C'){const ctx=cv.getContext('2d');function loop(t){const dpr=window.devicePixelRatio||1;const cw=Math.max(1,cv.clientWidth),ch=Math.max(1,cv.clientHeight);const tw=Math.max(1,Math.round(cw*dpr)),th=Math.max(1,Math.round(ch*dpr));if(cv.width!==tw||cv.height!==th){cv.width=tw;cv.height=th;}ctx.setTransform(dpr,0,0,dpr,0,0);const w=cw,h=ch;"
         "ctx.fillStyle=dark?'#111317':'#f6f5f0';ctx.fillRect(0,0,w,h);const focus=DECK.steps[stepIdx].focus||[];"
         "ctx.strokeStyle=dark?'#2e3645':'#c6c2b5';ctx.lineWidth=3;ctx.beginPath();DECK.nodes.forEach((n,i)=>{const x=n.x*w,y=n.y*h;if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);});ctx.stroke();"
         "const pulse=((t*0.0004)%1);const px=w*(0.14+0.72*pulse),py=h*0.5;ctx.fillStyle='#e86a1f';ctx.beginPath();ctx.arc(px,py,6,0,Math.PI*2);ctx.fill();"
@@ -270,7 +305,7 @@ def export_explainer_html(deck: ExplainerDeck) -> String:
         "const ib=gl.createBuffer();gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,ib);gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,new Uint32Array(p.idx),gl.STATIC_DRAW);"
         "const eb=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,eb);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(p.edges),gl.STATIC_DRAW);"
         "return {p,pb,nb,ib,eb,ic:p.idx.length,ec:p.edges.length/3};});"
-        "function loop(){cv.width=cv.clientWidth;cv.height=cv.clientHeight;gl.viewport(0,0,cv.width,cv.height);"
+        "let vpW=0,vpH=0;function loop(){const dpr=window.devicePixelRatio||1;const tw=Math.max(1,Math.round(cv.clientWidth*dpr)),th=Math.max(1,Math.round(cv.clientHeight*dpr));if(cv.width!==tw||cv.height!==th){cv.width=tw;cv.height=th;}if(vpW!==tw||vpH!==th){vpW=tw;vpH=th;gl.viewport(0,0,tw,th);}"
         "yaw+=(tYaw-yaw)*0.12;pitch+=(tPitch-pitch)*0.12;zoom+=(tZoom-zoom)*0.12;"
         "gl.clearColor(dark?0.067:0.965,dark?0.075:0.961,dark?0.090:0.941,1);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);gl.enable(gl.DEPTH_TEST);gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);"
         "const asp=cv.width/Math.max(1,cv.height),s=0.52*zoom,cy=Math.cos(yaw),sy=Math.sin(yaw),cp=Math.cos(pitch),sp=Math.sin(pitch);"

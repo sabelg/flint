@@ -72,6 +72,26 @@ jobs:
           pixi run mojo build tools/gate_verify.mojo -o build/release-bin/flint-verify \
             -I src -O3 --fp-mode contract=off --Werror
 
+      - name: Run standalone pre-release gate & smoke tests
+        run: |
+          bash tools/sync_from_deepsong.sh --verify
+          bash tools/flint.sh test --check-orphans
+          python3 tools/test_flint_pkg.py
+          python3 tools/test_flint_bench.py
+          python3 tools/test_web_dx_publish.py
+          bash tools/flint.sh build cycles -j 2
+          build/flint-cycles-test
+          bash tools/flint.sh build unit -j 3
+          build/flint-hygiene-cooker-test
+          build/flint-embedded-ide-test
+          for c in /usr/share/vulkan/icd.d/lvp_icd.json /usr/share/vulkan/icd.d/lvp_icd.x86_64.json /usr/share/vulkan/icd.d/lvp_icd.aarch64.json /etc/vulkan/icd.d/lvp_icd.json; do
+            if [[ -f "$c" ]]; then
+              export VK_ICD_FILENAMES="$c" VK_DRIVER_FILES="$c"
+              break
+            fi
+          done
+          FLINT_HEADLESS=1 build/flint-test
+
       - name: Package SDK tarball
         env:
           SDK_VERSION: ${{ steps.meta.outputs.version }}

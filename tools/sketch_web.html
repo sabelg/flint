@@ -265,14 +265,24 @@
         // Falls back cleanly to WebGL2 Tier-0 ONLY when navigator.gpu / adapter / device is unavailable
         // or `?flintBackend=webgl2` is explicitly requested.
         let webgpuRenderer = null;
+        let webgpuDeviceLost = false;
+        let gl = null;
         if (preferredBackend !== "webgl2" && typeof createFlintWebGPURenderer === "function") {
           try {
             webgpuRenderer = await createFlintWebGPURenderer(canvas, {
               preferredBackend,
               customShaders: Array.isArray(flintMeta.custom_shaders) ? flintMeta.custom_shaders : [],
               onDeviceLost: () => {
-                canvas.dataset.renderBackend = "webgl2";
-                webgpuRenderer = null;
+                webgpuDeviceLost = true;
+                if (canvas.flintStats) canvas.flintStats.contextLosses++;
+                const errEl = document.querySelector("#error");
+                if (errEl) errEl.textContent = "WebGPU device lost — reload to restore the 3D view.";
+                // Only fall back to WebGL2 if a live `gl` context exists; a canvas already bound
+                // to WebGPU has `gl === null`, so clearing `webgpuRenderer` would crash at `gl.viewport`.
+                if (gl) {
+                  canvas.dataset.renderBackend = "webgl2";
+                  webgpuRenderer = null;
+                }
               },
             });
           } catch (wgpuErr) {
@@ -282,7 +292,7 @@
         }
         canvas.dataset.renderBackend = webgpuRenderer ? "webgpu" : "webgl2";
         window.flintWebGPURenderer = webgpuRenderer;
-        const gl = webgpuRenderer
+        gl = webgpuRenderer
           ? null
           : canvas.getContext("webgl2", {
               alpha: true,
@@ -290,7 +300,7 @@
             });
         if (!webgpuRenderer && !gl)
           throw Error("Enable WebGPU or WebGL 2 in your browser to view this sculpture.");
-        const isGpuLost = () => (gl ? gl.isContextLost() : Boolean(webgpuRenderer?.getStats?.()?.deviceLost));
+        const isGpuLost = () => (gl ? gl.isContextLost() : (webgpuDeviceLost || Boolean(webgpuRenderer?.getStats?.()?.deviceLost)));
         // The browser can lose the context while clip decoding or Wasm startup yields.
         // Cancel that first loss too, so the browser can hand us a fresh context.
         let startupLosses = 0;
@@ -2670,7 +2680,7 @@
             });
             drawCalls = wgpuRes?.drawCalls ?? 0;
             triangles = wgpuRes?.triangles ?? 0;
-          } else {
+          } else if (gl) {
             gl.viewport(0, 0, w, h);
             gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
             const fog=presentation?.atmosphere;

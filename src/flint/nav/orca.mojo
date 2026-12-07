@@ -1231,9 +1231,9 @@ struct CrowdSimulator(Copyable, Movable):
             comptime for lane in range(LANES):
                 var idx = at + lane
                 if idx < self.count and self.active[idx] and self.has_goal[idx]:
-                    # Subtle right-hand traffic bias (~1.4 deg when far, 0 near goal) organizes opposing flows into lanes
+                    # Subtle right-hand traffic bias (~2.3 deg when far, 0 near goal) organizes opposing flows into lanes
                     var dist_l = d[lane]
-                    var rh_bias = Float32(0.025) if dist_l > Float32(1.5) else Float32(0.0)
+                    var rh_bias = Float32(0.04) if dist_l > Float32(1.5) else Float32(0.0)
                     var jitter = Float32(((idx * 73) & 15) - 8) * Float32(2.0e-4)
                     var b_ang = rh_bias + jitter
                     # In XZ: right-hand perpendicular of (vx, vz) is (-vz, +vx)
@@ -1340,7 +1340,7 @@ struct CrowdSimulator(Copyable, Movable):
         var dep_next = List[Int](length=self.count, fill=-1)
         var moved_by_proj = List[Bool](length=self.count, fill=False)
 
-        comptime MAX_DEP_ITERS: Int = 40
+        comptime MAX_DEP_ITERS: Int = 128
         for dep_it in range(MAX_DEP_ITERS):
             var any_wall_fix = False
             if has_walls:
@@ -1364,7 +1364,7 @@ struct CrowdSimulator(Copyable, Movable):
                 dep_head[bkt] = i
 
             var any_pair_fix = False
-            var relax = Float32(0.80) if dep_it < 30 else Float32(0.52)
+            var relax = Float32(0.45)
             # Alternate sweep direction to eliminate directional drift in dense clusters
             var rev = (dep_it & 1) == 1
             for step_i in range(self.count):
@@ -1582,11 +1582,17 @@ struct CrowdNavBridge(Copyable, Movable):
             var spd = min(mspd, d * Float32(3.0)) if at_final else mspd
             crowd.set_preferred_velocity(aid, Vec3((dx / d) * spd, Float32(0.0), (dz / d) * spd))
 
-    def update_and_step(mut self, mut crowd: CrowdSimulator, nav: NavMesh, dt: Float32):
+    def update_and_step(
+        mut self,
+        mut crowd: CrowdSimulator,
+        nav: NavMesh,
+        dt: Float32,
+        pool_address: Int = 0,
+    ):
         """Updates preferred velocities from `NavMesh` corridors, steps ORCA SIMD8,
         and snaps agent elevations `py` to the walkable navmesh surface."""
         self.update_preferred_velocities(crowd, nav)
-        crowd.step_orca_simd8(dt)
+        crowd.step_orca_simd8(dt, pool_address)
         for i in range(len(self.agents)):
             var aid = self.agents[i].agent_id
             if aid < 0 or aid >= crowd.count or not crowd.active[aid]:

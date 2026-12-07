@@ -1,0 +1,517 @@
+"""Beat-Quantized Recorded-Stem Interactive Music Director (`flint.audio.music_director`).
+
+Provides AAA horizontal + vertical adaptive music middleware in 100% Pure Mojo on top of `AudioServer`:
+  - Musical clock tracking `bpm`, `beats_per_bar`, continuous `current_beat`, `current_bar`, and `beat_in_bar`.
+  - Vertical stem layering: each `MusicSection` owns recorded stems (`MusicStemTrack`) with
+    `[min_intensity, max_intensity]` activation ramps; `set_intensity(v)` smoothly crossfades stems
+    in real time on `BUS_MUSIC`.
+  - Horizontal bar/beat-quantized section transitions: `request_section(name, quantize_beats, crossfade_beats)`
+    waits for the next bar or beat boundary before starting the incoming section's stems and
+    crossfading out the outgoing section cleanly.
+  - Beat-quantized rhythmic stinger overlays: `queue_stinger(asset_id, quantize_beats, gain)` fires
+    one-shot recorded stingers synced to the musical grid.
+  - ECS integration via `MusicDirectorResource` + `MusicDirectorPlugin` (`STAGE_LAST`, `exclusive=False`).
+"""
+from std.collections import List
+from std.math import abs, ceil, floor, isfinite, max, min
+
+from flint.app.engine_app import (
+    EngineApp,
+    EnginePlugin,
+    FrameTime,
+    Resource,
+    Resources,
+    STAGE_LAST,
+)
+from flint.audio.server import AudioServer, BUS_MUSIC, SoundHandle
+from flint.core.jobs import JobPool
+from flint.ecs.world import ParallelCommands, World, comp_hash64
+
+
+@always_inline
+def _md_clamp01(v: Float32) -> Float32:
+    if not isfinite(v):
+        return Float32(0.0)
+    return max(Float32(0.0), min(Float32(1.0), v))
+
+
+@always_inline
+def _md_pos(v: Float32, fallback: Float32) -> Float32:
+    if not isfinite(v) or v <= Float32(0.0):
+        return fallback
+    return v
+
+
+struct MusicStemTrack(Copyable, Movable):
+    """Single looping recorded stem inside a `MusicSection`, driven by intensity."""
+    var name: String
+    var asset_id: Int
+    var min_intensity: Float32
+    var max_intensity: Float32
+    var base_gain: Float32
+    var current_gain: Float32
+    var target_gain: Float32
+    var handle: SoundHandle
+
+    def __init__(
+        out self,
+        name: String = "",
+        asset_id: Int = -1,
+        min_intensity: Float32 = 0.0,
+        max_intensity: Float32 = 1.0,
+        base_gain: Float32 = 1.0,
+    ):
+        self.name = name
+        self.asset_id = asset_id
+        self.min_intensity = _md_clamp01(min_intensity)
+        self.max_intensity = max(self.min_intensity, _md_clamp01(max_intensity))
+        self.base_gain = max(Float32(0.0), base_gain) if isfinite(base_gain) else Float32(1.0)
+        self.current_gain = Float32(0.0)
+        self.target_gain = Float32(0.0)
+        self.handle = SoundHandle()
+
+    def __init__(out self, *, copy: Self):
+        self.name = copy.name
+        self.asset_id = copy.asset_id
+        self.min_intensity = copy.min_intensity
+        self.max_intensity = copy.max_intensity
+        self.base_gain = copy.base_gain
+        self.current_gain = copy.current_gain
+        self.target_gain = copy.target_gain
+        self.handle = copy.handle
+
+    def evaluate_gain(self, intensity: Float32) -> Float32:
+        """Maps normalized `intensity` (`0..1`) onto stem gain."""
+        var x = _md_clamp01(intensity)
+        var span = self.max_intensity - self.min_intensity
+        if span <= Float32(1.0e-5):
+            if x >= self.min_intensity:
+                return self.base_gain
+            return Float32(0.0)
+        if x <= self.min_intensity:
+            return Float32(0.0)
+        var w = min(Float32(1.0), (x - self.min_intensity) / span)
+        return self.base_gain * w
+
+
+struct MusicSection(Copyable, Movable):
+    """Named musical section with tempo/meter metadata and vertical stem tracks."""
+    var name: String
+    var bpm: Float32
+    var beats_per_bar: Int
+    var length_beats: Float32
+    var stems: List[MusicStemTrack]
+
+    def __init__(
+        out self,
+        name: String = "",
+        bpm: Float32 = 120.0,
+        beats_per_bar: Int = 4,
+        length_beats: Float32 = 16.0,
+    ):
+        self.name = name
+        self.bpm = _md_pos(bpm, Float32(120.0))
+        self.beats_per_bar = max(1, beats_per_bar)
+        self.length_beats = _md_pos(length_beats, Float32(16.0))
+        self.stems = List[MusicStemTrack]()
+
+    def __init__(out self, *, copy: Self):
+        self.name = copy.name
+        self.bpm = copy.bpm
+        self.beats_per_bar = copy.beats_per_bar
+        self.length_beats = copy.length_beats
+        self.stems = copy.stems.copy()
+
+    def add_stem(
+        mut self,
+        name: String,
+        asset_id: Int,
+        min_intensity: Float32 = 0.0,
+        max_intensity: Float32 = 1.0,
+        base_gain: Float32 = 1.0,
+    ):
+        self.stems.append(MusicStemTrack(name, asset_id, min_intensity, max_intensity, base_gain))
+
+
+struct MusicStinger(Copyable, ImplicitlyCopyable, Movable):
+    """Beat-quantized one-shot musical stinger queued on `MusicDirector`."""
+    var asset_id: Int
+    var gain: Float32
+    var trigger_beat: Float64
+    var bus_id: Int
+    var fired: Bool
+
+    def __init__(
+        out self,
+        asset_id: Int = -1,
+        gain: Float32 = 1.0,
+        trigger_beat: Float64 = 0.0,
+        bus_id: Int = BUS_MUSIC,
+    ):
+        self.asset_id = asset_id
+        self.gain = max(Float32(0.0), gain) if isfinite(gain) else Float32(1.0)
+        self.trigger_beat = trigger_beat
+        self.bus_id = bus_id
+        self.fired = False
+
+
+struct _FadingStem(Copyable, ImplicitlyCopyable, Movable):
+    var handle: SoundHandle
+    var start_gain: Float32
+    var elapsed_sec: Float32
+    var duration_sec: Float32
+
+    def __init__(
+        out self,
+        handle: SoundHandle = SoundHandle(),
+        start_gain: Float32 = 1.0,
+        duration_sec: Float32 = 0.5,
+    ):
+        self.handle = handle
+        self.start_gain = start_gain
+        self.elapsed_sec = Float32(0.0)
+        self.duration_sec = max(Float32(0.001), duration_sec)
+
+
+struct MusicDirector(Copyable, Movable):
+    """Interactive beat/bar-quantized recorded-stem music engine."""
+    var sections: List[MusicSection]
+    var active_section: Int
+    var pending_section: Int
+    var transition_beat: Float64
+    var transition_crossfade_beats: Float32
+    var playing: Bool
+    var bpm: Float32
+    var beats_per_bar: Int
+    var current_beat: Float64
+    var elapsed_sec: Float64
+    var intensity: Float32
+    var target_intensity: Float32
+    var intensity_slew_per_sec: Float32
+    var master_gain: Float32
+    var bus_id: Int
+    var stingers: List[MusicStinger]
+    var fading_out: List[_FadingStem]
+    var section_fade_in_elapsed: Float32
+    var section_fade_in_duration: Float32
+    var section_transitions_completed: Int
+    var stingers_fired: Int
+
+    def __init__(out self, bpm: Float32 = 120.0, beats_per_bar: Int = 4, bus_id: Int = BUS_MUSIC):
+        self.sections = List[MusicSection]()
+        self.active_section = -1
+        self.pending_section = -1
+        self.transition_beat = 0.0
+        self.transition_crossfade_beats = Float32(2.0)
+        self.playing = False
+        self.bpm = _md_pos(bpm, Float32(120.0))
+        self.beats_per_bar = max(1, beats_per_bar)
+        self.current_beat = 0.0
+        self.elapsed_sec = 0.0
+        self.intensity = Float32(0.0)
+        self.target_intensity = Float32(0.0)
+        self.intensity_slew_per_sec = Float32(1.5)
+        self.master_gain = Float32(1.0)
+        self.bus_id = bus_id
+        self.stingers = List[MusicStinger]()
+        self.fading_out = List[_FadingStem]()
+        self.section_fade_in_elapsed = Float32(0.0)
+        self.section_fade_in_duration = Float32(0.0)
+        self.section_transitions_completed = 0
+        self.stingers_fired = 0
+
+    def __init__(out self, *, copy: Self):
+        self.sections = copy.sections.copy()
+        self.active_section = copy.active_section
+        self.pending_section = copy.pending_section
+        self.transition_beat = copy.transition_beat
+        self.transition_crossfade_beats = copy.transition_crossfade_beats
+        self.playing = copy.playing
+        self.bpm = copy.bpm
+        self.beats_per_bar = copy.beats_per_bar
+        self.current_beat = copy.current_beat
+        self.elapsed_sec = copy.elapsed_sec
+        self.intensity = copy.intensity
+        self.target_intensity = copy.target_intensity
+        self.intensity_slew_per_sec = copy.intensity_slew_per_sec
+        self.master_gain = copy.master_gain
+        self.bus_id = copy.bus_id
+        self.stingers = copy.stingers.copy()
+        self.fading_out = copy.fading_out.copy()
+        self.section_fade_in_elapsed = copy.section_fade_in_elapsed
+        self.section_fade_in_duration = copy.section_fade_in_duration
+        self.section_transitions_completed = copy.section_transitions_completed
+        self.stingers_fired = copy.stingers_fired
+
+    def add_section(mut self, var section: MusicSection) -> Int:
+        var idx = len(self.sections)
+        self.sections.append(section^)
+        return idx
+
+    def find_section(self, name: String) -> Int:
+        for i in range(len(self.sections)):
+            if self.sections[i].name == name:
+                return i
+        return -1
+
+    def current_bar(self) -> Int:
+        return Int(floor(self.current_beat / Float64(max(1, self.beats_per_bar))))
+
+    def beat_in_bar(self) -> Float64:
+        var bpb = Float64(max(1, self.beats_per_bar))
+        return self.current_beat - floor(self.current_beat / bpb) * bpb
+
+    def next_quantized_beat(self, quantize_beats: Float32) -> Float64:
+        var q = Float64(quantize_beats)
+        if not isfinite(quantize_beats) or q <= 0.0:
+            return self.current_beat
+        var next_grid = ceil((self.current_beat + 1.0e-6) / q) * q
+        return max(self.current_beat, next_grid)
+
+    def set_intensity(mut self, value: Float32, immediate: Bool = False):
+        self.target_intensity = _md_clamp01(value)
+        if immediate:
+            self.intensity = self.target_intensity
+
+    def start_section(mut self, mut server: AudioServer, name: String) -> Bool:
+        """Starts playback immediately on the named section."""
+        var idx = self.find_section(name)
+        if idx < 0:
+            return False
+        self._stop_section_stems(server, self.active_section, Float32(0.05))
+        self.active_section = idx
+        self.pending_section = -1
+        self.bpm = self.sections[idx].bpm
+        self.beats_per_bar = self.sections[idx].beats_per_bar
+        self.playing = True
+        self._launch_section_stems(server, idx, Float32(0.05))
+        return True
+
+    def request_section(
+        mut self,
+        name: String,
+        quantize_beats: Float32 = -1.0,
+        crossfade_beats: Float32 = 2.0,
+    ) -> Bool:
+        """Queues a horizontal transition to `name` on the next bar (`quantize_beats < 0`) or beat grid."""
+        var idx = self.find_section(name)
+        if idx < 0:
+            return False
+        var q = Float32(self.beats_per_bar) if quantize_beats < Float32(0.0) else quantize_beats
+        self.pending_section = idx
+        self.transition_beat = self.next_quantized_beat(q)
+        self.transition_crossfade_beats = max(Float32(0.0), crossfade_beats) if isfinite(crossfade_beats) else Float32(2.0)
+        return True
+
+    def queue_stinger(
+        mut self,
+        asset_id: Int,
+        quantize_beats: Float32 = 1.0,
+        gain: Float32 = 1.0,
+    ) -> Float64:
+        """Queues a one-shot stinger aligned to `quantize_beats`; returns scheduled beat."""
+        var target_b = self.next_quantized_beat(quantize_beats)
+        self.stingers.append(MusicStinger(asset_id, gain, target_b, self.bus_id))
+        return target_b
+
+    def stop(mut self, mut server: AudioServer, fade_sec: Float32 = 0.25):
+        self._stop_section_stems(server, self.active_section, fade_sec)
+        self.playing = False
+        self.pending_section = -1
+        self.section_fade_in_elapsed = Float32(0.0)
+        self.section_fade_in_duration = Float32(0.0)
+        self.stingers.clear()
+
+    def _launch_section_stems(
+        mut self,
+        mut server: AudioServer,
+        sec_idx: Int,
+        fade_in_sec: Float32 = 0.05,
+    ):
+        if sec_idx < 0 or sec_idx >= len(self.sections):
+            return
+        var dur = max(Float32(0.0), fade_in_sec) if isfinite(fade_in_sec) else Float32(0.0)
+        var use_fade = dur > Float32(0.01)
+        self.section_fade_in_elapsed = Float32(0.0)
+        self.section_fade_in_duration = dur if use_fade else Float32(0.0)
+        var n_stems = len(self.sections[sec_idx].stems)
+        for i in range(n_stems):
+            var g = self.sections[sec_idx].stems[i].evaluate_gain(self.intensity) * self.master_gain
+            var start_g = Float32(0.0) if use_fade else g
+            self.sections[sec_idx].stems[i].target_gain = g
+            self.sections[sec_idx].stems[i].current_gain = start_g
+            var aid = self.sections[sec_idx].stems[i].asset_id
+            if aid >= 0:
+                self.sections[sec_idx].stems[i].handle = server.play_2d(
+                    aid, start_g, Float32(1.0), Float32(0.0), self.bus_id, True
+                )
+            else:
+                self.sections[sec_idx].stems[i].handle = SoundHandle()
+
+    def _stop_section_stems(mut self, mut server: AudioServer, sec_idx: Int, fade_sec: Float32):
+        if sec_idx < 0 or sec_idx >= len(self.sections):
+            return
+        var n_stems = len(self.sections[sec_idx].stems)
+        for i in range(n_stems):
+            var h = self.sections[sec_idx].stems[i].handle
+            if h.is_valid():
+                if fade_sec <= Float32(0.01):
+                    _ = server.stop_sound(h, Float32(0.0))
+                else:
+                    self.fading_out.append(
+                        _FadingStem(h, self.sections[sec_idx].stems[i].current_gain, fade_sec)
+                    )
+            self.sections[sec_idx].stems[i].handle = SoundHandle()
+
+    def update(mut self, mut server: AudioServer, dt_sec: Float32):
+        """Advances the musical clock, executes bar-quantized transitions/stingers, and updates stem gains."""
+        var dt = max(Float32(0.0), dt_sec) if isfinite(dt_sec) else Float32(0.0)
+        if not self.playing:
+            self._advance_fades(server, dt)
+            return
+
+        # 1. Advance musical clock
+        var beats_per_sec = Float64(self.bpm) / 60.0
+        self.elapsed_sec += Float64(dt)
+        self.current_beat += Float64(dt) * beats_per_sec
+
+        # 2. Slew intensity
+        if self.intensity != self.target_intensity:
+            var step = self.intensity_slew_per_sec * dt
+            if step <= Float32(0.0) or self.intensity_slew_per_sec <= Float32(0.0):
+                self.intensity = self.target_intensity
+            elif self.intensity < self.target_intensity:
+                self.intensity = min(self.target_intensity, self.intensity + step)
+            else:
+                self.intensity = max(self.target_intensity, self.intensity - step)
+
+        # 3. Execute queued horizontal section transition on beat/bar boundary
+        if self.pending_section >= 0 and self.current_beat >= self.transition_beat:
+            var fade_sec = Float32(Float64(self.transition_crossfade_beats) / max(0.01, beats_per_sec))
+            self._stop_section_stems(server, self.active_section, fade_sec)
+            self.active_section = self.pending_section
+            self.pending_section = -1
+            self.bpm = self.sections[self.active_section].bpm
+            self.beats_per_bar = self.sections[self.active_section].beats_per_bar
+            self._launch_section_stems(server, self.active_section, fade_sec)
+            self.section_transitions_completed += 1
+
+        # 4. Fire beat-quantized stingers
+        var keep_stingers = List[MusicStinger]()
+        for i in range(len(self.stingers)):
+            var st = self.stingers[i]
+            if not st.fired and self.current_beat >= st.trigger_beat:
+                if st.asset_id >= 0:
+                    _ = server.play_2d(
+                        st.asset_id,
+                        st.gain * self.master_gain,
+                        Float32(1.0),
+                        Float32(0.0),
+                        st.bus_id,
+                        False,
+                    )
+                self.stingers_fired += 1
+            else:
+                keep_stingers.append(st)
+        self.stingers = keep_stingers^
+
+        # 5. Update active section vertical stem gains (with smooth incoming section fade-in ramp)
+        var fade_in_scale = Float32(1.0)
+        var in_section_fade = False
+        if self.section_fade_in_duration > Float32(0.0):
+            self.section_fade_in_elapsed = min(
+                self.section_fade_in_duration, self.section_fade_in_elapsed + dt
+            )
+            fade_in_scale = self.section_fade_in_elapsed / self.section_fade_in_duration
+            in_section_fade = True
+            if self.section_fade_in_elapsed >= self.section_fade_in_duration:
+                self.section_fade_in_duration = Float32(0.0)
+
+        if self.active_section >= 0 and self.active_section < len(self.sections):
+            var n_stems = len(self.sections[self.active_section].stems)
+            for i in range(n_stems):
+                var target_g = self.sections[self.active_section].stems[i].evaluate_gain(self.intensity) * self.master_gain
+                self.sections[self.active_section].stems[i].target_gain = target_g
+                var cur_g = self.sections[self.active_section].stems[i].current_gain
+                var new_g: Float32
+                if in_section_fade:
+                    new_g = target_g * fade_in_scale
+                else:
+                    var blend = min(Float32(1.0), dt * Float32(6.0))
+                    new_g = cur_g + (target_g - cur_g) * blend
+                self.sections[self.active_section].stems[i].current_gain = new_g
+                var h = self.sections[self.active_section].stems[i].handle
+                if h.is_valid() and abs(new_g - cur_g) > Float32(1.0e-4):
+                    _ = server.set_voice_params(h, new_g, Float32(1.0), Float32(-1.0))
+
+        self._advance_fades(server, dt)
+
+    def _advance_fades(mut self, mut server: AudioServer, dt: Float32):
+        if len(self.fading_out) == 0:
+            return
+        var keep = List[_FadingStem]()
+        for i in range(len(self.fading_out)):
+            var f = self.fading_out[i]
+            f.elapsed_sec += dt
+            var u = min(Float32(1.0), f.elapsed_sec / f.duration_sec)
+            var g = f.start_gain * (Float32(1.0) - u)
+            if u >= Float32(1.0):
+                _ = server.stop_sound(f.handle, Float32(0.0))
+            else:
+                _ = server.set_voice_params(f.handle, g, Float32(1.0), Float32(-1.0))
+                keep.append(f)
+        self.fading_out = keep^
+
+
+struct MusicDirectorResource(Resource, Movable):
+    """ECS `Resource` wrapping `MusicDirector` for interactive adaptive score playback."""
+    comptime RESOURCE_ID: UInt64 = comp_hash64("flint.audio.MusicDirectorResource")
+    var director: MusicDirector
+
+    def __init__(out self, bpm: Float32 = 120.0, beats_per_bar: Int = 4):
+        self.director = MusicDirector(bpm, beats_per_bar)
+
+
+def _sys_music_director_update(
+    _world_ptr: Pointer[World, MutAnyOrigin],
+    res_ptr: Pointer[Resources, MutAnyOrigin],
+    _pool_ptr: Pointer[JobPool, MutAnyOrigin],
+    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
+    _ctx: Int,
+):
+    ref resources = res_ptr[unsafe_offset=0]
+    var md_opt = resources.get_ptr_mut[MusicDirectorResource]()
+    var srv_opt = resources.get_ptr_mut[AudioServer]()
+    if not md_opt or not srv_opt:
+        return
+    var dt = Float32(1.0 / 60.0)
+    var ft_opt = resources.get_ptr[FrameTime]()
+    if ft_opt:
+        dt = ft_opt.value()[unsafe_offset=0].delta_seconds
+    md_opt.value()[unsafe_offset=0].director.update(srv_opt.value()[unsafe_offset=0], dt)
+
+
+struct MusicDirectorPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
+    """Installs `MusicDirectorResource` and its parallel-safe `STAGE_LAST` clock/stem system."""
+
+    def __init__(out self):
+        pass
+
+    def build(self, mut app: EngineApp):
+        if not app.resources.has[MusicDirectorResource]():
+            app.insert_resource[MusicDirectorResource](MusicDirectorResource())
+        if app.has_system(STAGE_LAST, "flint.audio.music_director"):
+            return
+        var r_reads = List[UInt64]()
+        r_reads.append(FrameTime.RESOURCE_ID)
+        var r_writes = List[UInt64]()
+        r_writes.append(MusicDirectorResource.RESOURCE_ID)
+        r_writes.append(AudioServer.RESOURCE_ID)
+        _ = app.add_system(
+            STAGE_LAST,
+            "flint.audio.music_director",
+            _sys_music_director_update,
+            exclusive=False,
+            res_reads=r_reads,
+            res_writes=r_writes,
+        )

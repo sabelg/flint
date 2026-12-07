@@ -38,7 +38,12 @@ from flint.net.crypto import (
     aead_open_raw,
     aead_seal_raw,
 )
-from flint.net.kex import fill_secure_random, hkdf_sha256, secure_random_bytes
+from flint.net.kex import (
+    fill_secure_random,
+    hkdf_sha256,
+    is_all_zero,
+    secure_random_bytes,
+)
 from flint.net.relay import (
     NAT_DIRECT_IDLE_FALLBACK_MS,
     NAT_PUNCH_DEFAULT_TIMEOUT_MS,
@@ -463,6 +468,8 @@ struct RollbackSession[InputT: RollbackInput](Movable):
 
     # Per-match ChaCha20-Poly1305 AEAD keys & anti-replay windows
     var session_secret: List[UInt8]
+    var has_explicit_secret: Bool
+    var require_explicit_secret: Bool
     var _crypto_ready: Bool
     var peer_tx_keys: List[AeadKey]
     var peer_rx_keys: List[AeadKey]
@@ -525,26 +532,49 @@ struct RollbackSession[InputT: RollbackInput](Movable):
         record_full_hash_history: Bool = True,
         session_token: UInt64 = DEFAULT_ROLLBACK_SESSION_TOKEN,
         session_secret: List[UInt8] = List[UInt8](),
+        require_secret: Bool = False,
     ):
         self.local_peer_id = local_peer_id
         self.num_peers = max(1, len(peer_endpoints))
         self.peer_endpoints = peer_endpoints.copy()
-        self.session_secret = session_secret.copy()
+        self.session_secret = List[UInt8]()
+        self.has_explicit_secret = False
+        self.require_explicit_secret = require_secret
         self._crypto_ready = True
-        if session_token != UInt64(0):
-            self.session_token = session_token
-        elif len(self.session_secret) > 0:
-            self.session_token = _rb_derive_token_from_secret(self.session_secret)
-        else:
+        if len(session_secret) > 0:
+            # Explicit per-match secret supplied: enforce >= 16 non-zero bytes (fail closed).
+            if len(session_secret) < 16 or is_all_zero(session_secret):
+                self.session_token = UInt64(0)
+                self._crypto_ready = False
+            else:
+                self.session_secret = session_secret.copy()
+                self.has_explicit_secret = True
+                if (
+                    session_token == UInt64(0)
+                    or session_token == DEFAULT_ROLLBACK_SESSION_TOKEN
+                ):
+                    self.session_token = _rb_derive_token_from_secret(
+                        self.session_secret
+                    )
+                else:
+                    self.session_token = session_token
+        elif session_token == UInt64(0):
             # Never fall back to hardcoded cleartext token when session_token == 0: sample CSPRNG secret.
             var rand_secret = List[UInt8]()
             if fill_secure_random(rand_secret, 32):
                 self.session_secret = rand_secret^
+                self.has_explicit_secret = True
                 self.session_token = _rb_derive_token_from_secret(
                     self.session_secret
                 )
             else:
                 self.session_token = UInt64(0)
+                self._crypto_ready = False
+        else:
+            # Legacy compatibility mode when caller supplies only a token (e.g. local tests).
+            # When `require_secret=True`, fail closed until `set_session_secret(...)` is called.
+            self.session_token = session_token
+            if require_secret:
                 self._crypto_ready = False
 
         self.input_delay_ticks = max(0, min(8, input_delay_ticks))
@@ -691,12 +721,28 @@ struct RollbackSession[InputT: RollbackInput](Movable):
             self.peer_tx_nonce[p] = UInt64(1)
             self.peer_rx_replay[p].reset()
 
+    def set_require_secret(mut self, require: Bool = True):
+        """Enforces fail-closed AEAD: refuses TX/RX until a valid `>= 16`-byte per-match
+        secret has been configured via `__init__(..., session_secret=...)` or `set_session_secret`."""
+        self.require_explicit_secret = require
+        if require and not self.has_explicit_secret:
+            self._crypto_ready = False
+
+    def is_crypto_authenticated(self) -> Bool:
+        """Returns `True` iff AEAD keys are backed by an explicit or CSPRNG per-match secret
+        (rather than the legacy cleartext-token fallback)."""
+        return self._crypto_ready and self.has_explicit_secret
+
     def set_session_secret(mut self, secret: List[UInt8]) -> Bool:
-        """Configures a per-match secret (>= 16 bytes) and re-derives per-direction AEAD keys."""
-        if len(secret) < 16:
+        """Configures a per-match secret (>= 16 non-zero bytes) and re-derives per-direction AEAD keys."""
+        if len(secret) < 16 or is_all_zero(secret):
             return False
         self.session_secret = secret.copy()
-        if self.session_token == UInt64(0):
+        self.has_explicit_secret = True
+        if (
+            self.session_token == UInt64(0)
+            or self.session_token == DEFAULT_ROLLBACK_SESSION_TOKEN
+        ):
             self.session_token = _rb_derive_token_from_secret(self.session_secret)
         self._crypto_ready = True
         self._derive_all_peer_keys()

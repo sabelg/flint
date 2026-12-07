@@ -17,6 +17,7 @@ Provides:
 from std.collections import List
 from std.math import abs, isfinite, max, min
 from flint.anim.animator import Animator
+from flint.anim.facial import FacialPlugin, FacialRigComponent
 from flint.anim.flanim_ecs import (
     BoneSocketAttachment,
     RAGDOLL_SM_ANIMATED,
@@ -27,6 +28,7 @@ from flint.anim.graph import AnimGraphDef, Condition
 from flint.anim.neural_motion import NeuralInbetweenComponent
 from flint.anim.pose import Pose, SkeletonInstance, blend_into, sample_pose
 from flint.anim.procedural import DEG, FootPlantSolver, Placement
+from flint.anim.spring_bones import DirectSpringChain
 from flint.anim.sync import ClipEventInfo, ClipInfo, FiredEvent
 from flint.app.engine_app import (
     EngineApp,
@@ -49,6 +51,7 @@ from flint.core.jobs import JobPool
 from flint.core.math import Vec3, Quat
 from flint.core.serial import BlobReader, BlobWriter, fourcc
 from flint.ecs.world import (
+    Component,
     Entity,
     Events,
     NULL_ENTITY,
@@ -998,18 +1001,61 @@ def _bone_socket_resolve_slots(world_addr: Int, entity: Entity, spawned_addr: In
                 bs.skeleton_entity = pe
 
 
+struct SecondaryMotionComponent(Component, Copyable, Movable):
+    """Per-entity spring-bone secondary motion chain (hair, cape, tail, props).
+
+    Steps automatically in `STAGE_UPDATE` after foot-planting. When
+    `target_bone_nodes` is populated, simulated link orientations are written
+    back onto matching local pose nodes in the entity's `SkeletonComponent`.
+    """
+    comptime COMPONENT_ID: UInt64 = comp_hash64("flint.anim.SecondaryMotionComponent")
+    comptime STORAGE_MODE: Int = STORAGE_TABLE
+
+    var chain: DirectSpringChain
+    var target_bone_nodes: List[Int]
+    var root_local_offset: Vec3
+    var wind: Vec3
+    var enabled: Bool
+    var steps_executed: Int
+
+    def __init__(
+        out self,
+        var chain: DirectSpringChain = DirectSpringChain(List[Vec3]()),
+        var target_bone_nodes: List[Int] = List[Int](),
+        root_local_offset: Vec3 = Vec3(),
+        wind: Vec3 = Vec3(),
+        enabled: Bool = True,
+    ):
+        self.chain = chain^
+        self.target_bone_nodes = target_bone_nodes^
+        self.root_local_offset = root_local_offset
+        self.wind = wind
+        self.enabled = enabled
+        self.steps_executed = 0
+
+    def __init__(out self, *, copy: Self):
+        self.chain = copy.chain.copy()
+        self.target_bone_nodes = copy.target_bone_nodes.copy()
+        self.root_local_offset = copy.root_local_offset
+        self.wind = copy.wind
+        self.enabled = copy.enabled
+        self.steps_executed = copy.steps_executed
+
+
 # ---------------------------------------------------------------------------
 # Registration
 # ---------------------------------------------------------------------------
 
 def register_anim_components(mut world: World):
-    """Idempotently registers all 6 animation components + custom binary snapshot hooks."""
+    """Idempotently registers all animation components + custom binary snapshot hooks."""
     _register_non_trivial_anim[SkeletonComponent](world)
     _register_non_trivial_anim[AnimatorComponent](world)
     _register_non_trivial_anim[RagdollComponent](world)
     _register_non_trivial_anim[BoneSocketComponent](world)
     _register_non_trivial_anim[RigComponent](world)
     _register_non_trivial_anim[NeuralInbetweenComponent](world)
+    _ = world.register_component[FacialRigComponent]()
+    _ = world.register_component[SecondaryMotionComponent]()
 
 
 def register_anim_codecs(mut reg: ComponentRegistry):
@@ -1709,6 +1755,78 @@ def _sys_anim_ragdoll(
                 lt_opt.value()[unsafe_offset=0].rotation = placement.world_yaw_quat()
 
 
+def _sys_anim_secondary_motion(
+    world_ptr: Pointer[World, MutAnyOrigin],
+    res_ptr: Pointer[Resources, MutAnyOrigin],
+    _pool_ptr: Pointer[JobPool, MutAnyOrigin],
+    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
+    _ctx: Int,
+):
+    ref world = world_ptr[unsafe_offset=0]
+    ref resources = res_ptr[unsafe_offset=0]
+    var dt = Float32(1.0 / 60.0)
+    var ft_opt = resources.get_ptr[FrameTime]()
+    if ft_opt:
+        dt = max(Float32(1.0e-5), ft_opt.value()[unsafe_offset=0].delta_seconds)
+
+    var cache_opt = resources.get_ptr[AnimAssetCache]()
+    var sm_mask = world.bit_for[SecondaryMotionComponent]()
+    var entities = world.query_entities(sm_mask)
+    for i in range(len(entities)):
+        var e = entities[i]
+        var sm_opt = world.get_ptr_mut[SecondaryMotionComponent](e)
+        if not sm_opt:
+            continue
+        ref sm = sm_opt.value()[unsafe_offset=0]
+        if not sm.enabled or sm.chain.link_count() == 0:
+            continue
+        var root_pos = sm.root_local_offset
+        var root_rot = Quat.identity()
+        var lt_opt = world.get_ptr[LocalTransform](e)
+        if lt_opt:
+            ref lt = lt_opt.value()[unsafe_offset=0]
+            root_rot = lt.rotation.normalized()
+            root_pos = lt.translation + root_rot.rotate(sm.root_local_offset)
+        else:
+            var gt_opt = world.get_ptr[GlobalTransform](e)
+            if gt_opt:
+                ref gt = gt_opt.value()[unsafe_offset=0]
+                root_rot = gt.rotation.normalized()
+                root_pos = gt.translation + root_rot.rotate(sm.root_local_offset)
+        sm.chain.step(dt, root_pos, root_rot, sm.wind)
+        sm.steps_executed += 1
+
+        var n_targets = min(len(sm.target_bone_nodes), sm.chain.link_count())
+        if n_targets > 0:
+            var sk_opt = world.get_ptr_mut[SkeletonComponent](e)
+            if sk_opt:
+                ref sk = sk_opt.value()[unsafe_offset=0]
+                var m_idx = -1
+                if cache_opt:
+                    m_idx = cache_opt.value()[unsafe_offset=0].find_model(sk.model_id)
+                    if m_idx >= 0:
+                        sk.skeleton.ensure_topology(cache_opt.value()[unsafe_offset=0].models[m_idx])
+                var wrote_any = False
+                for link_i in range(n_targets):
+                    var node_idx = sm.target_bone_nodes[link_i]
+                    if node_idx >= 0 and node_idx < sk.skeleton.pose.count():
+                        var p_idx = (
+                            sk.skeleton.parents[node_idx]
+                            if node_idx < len(sk.skeleton.parents)
+                            else -1
+                        )
+                        var parent_world = (
+                            (root_rot * sk.skeleton.global_rotation(p_idx)).normalized()
+                            if p_idx >= 0
+                            else root_rot
+                        )
+                        var link_world = sm.chain.world_link_rot(link_i)
+                        sk.skeleton.pose.r[node_idx] = (parent_world.conjugate() * link_world).normalized()
+                        wrote_any = True
+                if wrote_any and cache_opt and m_idx >= 0:
+                    sk.skeleton.update_matrices(cache_opt.value()[unsafe_offset=0].models[m_idx])
+
+
 def _sys_anim_bone_sockets(
     world_ptr: Pointer[World, MutAnyOrigin],
     res_ptr: Pointer[Resources, MutAnyOrigin],
@@ -1805,7 +1923,10 @@ struct AnimPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
         var b_rag = app.world.bit_for[RagdollComponent]()
         var b_sock = app.world.bit_for[BoneSocketComponent]()
         var b_neural = app.world.bit_for[NeuralInbetweenComponent]()
-        var all_anim = b_lt.union(b_skel).union(b_anim).union(b_rag).union(b_sock).union(b_neural)
+        var b_sec = app.world.bit_for[SecondaryMotionComponent]()
+        var all_anim = b_lt.union(b_skel).union(b_anim).union(b_rag).union(b_sock).union(b_neural).union(b_sec)
+
+        FacialPlugin().build(app)
 
         if not _has_anim_system(app, STAGE_PRE_UPDATE, "flint.anim.ragdoll_cleanup"):
             _ = app.add_system(
@@ -1822,47 +1943,88 @@ struct AnimPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
         app.add_event_swap_hook(_swap_anim_events)
         app.insert_resource[CharacterRootMotionSystem](CharacterRootMotionSystem(_sys_anim_update))
 
+        var anim_r_reads = List[UInt64]()
+        anim_r_reads.append(AnimAssetCache.RESOURCE_ID)
+        anim_r_reads.append(FrameTime.RESOURCE_ID)
+        anim_r_reads.append(FixedTime.RESOURCE_ID)
+        var anim_r_writes = List[UInt64]()
+        anim_r_writes.append(AnimEventsResource.RESOURCE_ID)
         var id_anim = app.add_system(
             STAGE_UPDATE,
             "flint.anim.update",
             _sys_anim_update,
             reads=all_anim,
             writes=all_anim,
-            exclusive=True,
+            exclusive=False,
+            res_reads=anim_r_reads,
+            res_writes=anim_r_writes,
         )
+        var neural_r_reads = List[UInt64]()
+        neural_r_reads.append(AnimAssetCache.RESOURCE_ID)
+        neural_r_reads.append(FrameTime.RESOURCE_ID)
         var id_neural = app.add_system(
             STAGE_UPDATE,
             "flint.anim.neural_motion",
             _sys_anim_neural_motion,
             reads=all_anim,
             writes=b_skel.union(b_anim).union(b_neural),
-            exclusive=True,
+            exclusive=False,
             after_system_id=id_anim,
+            res_reads=neural_r_reads,
         )
+        var rag_r_reads = List[UInt64]()
+        rag_r_reads.append(AnimAssetCache.RESOURCE_ID)
+        rag_r_reads.append(FrameTime.RESOURCE_ID)
+        var rag_r_writes = List[UInt64]()
+        rag_r_writes.append(PhysicsWorld.RESOURCE_ID)
+        rag_r_writes.append(AnimSyncStateResource.RESOURCE_ID)
         var id_rag = app.add_system(
             STAGE_UPDATE,
             "flint.anim.ragdoll",
             _sys_anim_ragdoll,
             reads=all_anim,
             writes=b_skel.union(b_rag).union(b_lt),
-            exclusive=True,
+            exclusive=False,
             after_system_id=id_neural,
+            res_reads=rag_r_reads,
+            res_writes=rag_r_writes,
         )
+        var ik_r_reads = List[UInt64]()
+        ik_r_reads.append(AnimAssetCache.RESOURCE_ID)
+        ik_r_reads.append(PhysicsWorld.RESOURCE_ID)
+        ik_r_reads.append(FrameTime.RESOURCE_ID)
         var id_ik = app.add_system(
             STAGE_UPDATE,
             "flint.anim.foot_plant",
             _sys_anim_foot_plant,
             reads=all_anim,
             writes=b_skel.union(b_anim),
-            exclusive=True,
+            exclusive=False,
             after_system_id=id_rag,
+            res_reads=ik_r_reads,
         )
+        var sec_r_reads = List[UInt64]()
+        sec_r_reads.append(AnimAssetCache.RESOURCE_ID)
+        sec_r_reads.append(FrameTime.RESOURCE_ID)
+        var id_sec = app.add_system(
+            STAGE_UPDATE,
+            "flint.anim.secondary_motion",
+            _sys_anim_secondary_motion,
+            reads=b_lt.union(b_skel).union(b_sec),
+            writes=b_skel.union(b_sec),
+            exclusive=False,
+            after_system_id=id_ik,
+            res_reads=sec_r_reads,
+        )
+        var sock_r_reads = List[UInt64]()
+        sock_r_reads.append(FrameTime.RESOURCE_ID)
         _ = app.add_system(
             STAGE_UPDATE,
             "flint.anim.bone_sockets",
             _sys_anim_bone_sockets,
             reads=all_anim,
             writes=b_sock.union(b_lt),
-            exclusive=True,
-            after_system_id=id_ik,
+            exclusive=False,
+            after_system_id=id_sec,
+            res_reads=sock_r_reads,
         )

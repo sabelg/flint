@@ -115,6 +115,77 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 `;
 
+const FLINT_WEBGPU_SHADOW_WGSL = /* wgsl */ `
+struct FlintFrameUniforms {
+  view_proj: mat4x4<f32>,
+  light_view_proj: mat4x4<f32>,
+  eye_time: vec4<f32>,
+  sun_dir_strength: vec4<f32>,
+  sun_color_env: vec4<f32>,
+  sky_zenith: vec4<f32>,
+  sky_horizon: vec4<f32>,
+  viewport_fog: vec4<f32>,
+};
+struct FlintDrawTransform {
+  model: mat4x4<f32>,
+  color_metallic: vec4<f32>,
+  emission_roughness: vec4<f32>,
+  pbr_extra: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> frame: FlintFrameUniforms;
+@group(0) @binding(2) var<storage, read> draw_transforms: array<FlintDrawTransform>;
+
+@vertex
+fn vs_shadow(@location(0) position: vec3<f32>, @builtin(instance_index) inst: u32) -> @builtin(position) vec4<f32> {
+  let wp = draw_transforms[inst].model * vec4<f32>(position, 1.0);
+  return frame.light_view_proj * wp;
+}
+`;
+
+const FLINT_WEBGPU_SKY_WGSL = /* wgsl */ `
+struct FlintFrameUniforms {
+  view_proj: mat4x4<f32>,
+  light_view_proj: mat4x4<f32>,
+  eye_time: vec4<f32>,
+  sun_dir_strength: vec4<f32>,
+  sun_color_env: vec4<f32>,
+  sky_zenith: vec4<f32>,
+  sky_horizon: vec4<f32>,
+  viewport_fog: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> frame: FlintFrameUniforms;
+
+struct SkyOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_sky(@builtin(vertex_index) vid: u32) -> SkyOut {
+  var p = array<vec2<f32>, 3>(
+    vec2<f32>(-1.0, -1.0),
+    vec2<f32>(3.0, -1.0),
+    vec2<f32>(-1.0, 3.0)
+  );
+  let xy = p[vid];
+  var o: SkyOut;
+  o.pos = vec4<f32>(xy, 0.999999, 1.0);
+  o.uv = xy * 0.5 + vec2<f32>(0.5);
+  return o;
+}
+
+@fragment
+fn fs_sky(inp: SkyOut) -> @location(0) vec4<f32> {
+  let h = clamp(inp.uv.y, 0.0, 1.0);
+  let grad = pow(h, 0.65);
+  var col = mix(frame.sky_horizon.rgb, frame.sky_zenith.rgb, grad);
+  let sun_h = clamp(frame.sun_dir_strength.y * 0.5 + 0.5, 0.0, 1.0);
+  let horizon_glow = exp(-abs(h - sun_h * 0.45) * 6.0) * 0.18 * frame.sun_dir_strength.w;
+  col += frame.sun_color_env.rgb * horizon_glow;
+  return vec4<f32>(max(col, vec3<f32>(0.0)), 1.0);
+}
+`;
+
 const FLINT_WEBGPU_POST_WGSL = /* wgsl */ `
 struct PostParams {
   exposure_bloom_lut_ink: vec4<f32>,   // (exposure, bloom_strength, lut_strength, ink_strength)
@@ -281,11 +352,13 @@ function buildWebGPUSurfaceModule(wgslSnippet = "", options = {}) {
   const prelude = `
 struct FlintFrameUniforms {
   view_proj: mat4x4<f32>,
+  light_view_proj: mat4x4<f32>,
   eye_time: vec4<f32>,           // (eye.xyz, time)
   sun_dir_strength: vec4<f32>,   // (sun.xyz, sun_strength)
   sun_color_env: vec4<f32>,      // (sun_rgb, env_strength)
   sky_zenith: vec4<f32>,         // (zenith_rgb, light_count)
   sky_horizon: vec4<f32>,        // (horizon_rgb, exposure)
+  viewport_fog: vec4<f32>,       // (1/w, 1/h, fog_density, shadow_enabled)
 };
 struct FlintLight {
   pos_radius: vec4<f32>,
@@ -299,6 +372,10 @@ struct FlintDrawTransform {
   emission_roughness: vec4<f32>, // (emissive_rgb, roughness)
   pbr_extra: vec4<f32>,          // (clearcoat, iridescence, subsurface, opacity)
 };
+struct FlintClusterParams {
+  grid: vec4<u32>,               // (nx, ny, nz, light_count)
+  proj_info: vec4<f32>,          // (near, far, tan_half_fov, aspect)
+};
 struct FlintMaterialUniform {
   base_color_opacity: vec4<f32>,
   emissive_roughness: vec4<f32>,
@@ -309,6 +386,11 @@ struct FlintMaterialUniform {
 @group(0) @binding(0) var<uniform> frame: FlintFrameUniforms;
 @group(0) @binding(1) var<storage, read> lights: array<FlintLight>;
 @group(0) @binding(2) var<storage, read> draw_transforms: array<FlintDrawTransform>;
+@group(0) @binding(3) var<storage, read> cluster_counts: array<u32>;
+@group(0) @binding(4) var<storage, read> cluster_indices: array<u32>;
+@group(0) @binding(5) var<uniform> cluster_params: FlintClusterParams;
+@group(0) @binding(6) var shadow_map: texture_depth_2d;
+@group(0) @binding(7) var shadow_sampler: sampler_comparison;
 
 ${declaresParams ? "" : `struct FlintShaderParams { data: array<vec4<f32>, 4>, };
 @group(1) @binding(0) var<uniform> flint_params: FlintShaderParams;`}
@@ -497,34 +579,99 @@ fn fs_main(inp: VertexOut) -> @location(0) vec4<f32> {
   let F = f0_base * irid + (vec3<f32>(1.0) - f0_base * irid) * pow(1.0 - max(dot(H, V), 0.0), 5.0);
   let diff = base_color * (1.0 - metallic) * (1.0 / 3.14159265);
   let spec = D * F * 0.25;
+  // Directional sun 4-tap PCF shadow map
+  var sun_shadow = 1.0;
+  if (frame.viewport_fog.w > 0.5) {
+    let sp = frame.light_view_proj * vec4<f32>(inp.world_pos + N * 0.03, 1.0);
+    let suv = vec2<f32>(sp.x / max(sp.w, 0.0001) * 0.5 + 0.5, 0.5 - (sp.y / max(sp.w, 0.0001)) * 0.5);
+    let sz = sp.z / max(sp.w, 0.0001) - 0.0018;
+    let in_bounds = suv.x > 0.002 && suv.x < 0.998 && suv.y > 0.002 && suv.y < 0.998 && sz > 0.0 && sz < 1.0;
+    let texel = 1.0 / 1024.0;
+    let s0 = textureSampleCompare(shadow_map, shadow_sampler, clamp(suv + vec2<f32>(-texel, -texel), vec2<f32>(0.0), vec2<f32>(1.0)), clamp(sz, 0.0, 1.0));
+    let s1 = textureSampleCompare(shadow_map, shadow_sampler, clamp(suv + vec2<f32>( texel, -texel), vec2<f32>(0.0), vec2<f32>(1.0)), clamp(sz, 0.0, 1.0));
+    let s2 = textureSampleCompare(shadow_map, shadow_sampler, clamp(suv + vec2<f32>(-texel,  texel), vec2<f32>(0.0), vec2<f32>(1.0)), clamp(sz, 0.0, 1.0));
+    let s3 = textureSampleCompare(shadow_map, shadow_sampler, clamp(suv + vec2<f32>( texel,  texel), vec2<f32>(0.0), vec2<f32>(1.0)), clamp(sz, 0.0, 1.0));
+    if (in_bounds) {
+      sun_shadow = (s0 + s1 + s2 + s3) * 0.25;
+    }
+  }
   // Wrapped subsurface scattering
   let sss_w = clamp(material.metallic_coat_irid_sss.w, 0.0, 1.0);
   let wrap_ndl = max(0.0, (dot(N, L) + sss_w) / (1.0 + sss_w));
-  var color = (diff * mix(ndl, wrap_ndl, sss_w * 0.5) + spec * ndl) * frame.sun_color_env.rgb * frame.sun_dir_strength.w;
+  var color = (diff * mix(ndl, wrap_ndl, sss_w * 0.5) + spec * ndl) * frame.sun_color_env.rgb * (frame.sun_dir_strength.w * sun_shadow);
   // Clearcoat specular lobe
   if (clearcoat > 0.01) {
     let ca2 = max(0.001, clearcoat_rough * clearcoat_rough);
     let cd = ndh * ndh * (ca2 - 1.0) + 1.0;
-    color += vec3<f32>(clearcoat * (ca2 / (3.14159265 * cd * cd)) * 0.25 * ndl) * frame.sun_color_env.rgb;
+    color += vec3<f32>(clearcoat * (ca2 / (3.14159265 * cd * cd)) * 0.25 * ndl * sun_shadow) * frame.sun_color_env.rgb;
   }
 
-  // Forward+ storage-buffer punctual lights
-  let lc = min(u32(frame.sky_zenith.w), arrayLength(&lights));
-  for (var li = 0u; li < lc; li = li + 1u) {
-    let lt = lights[li];
-    let to_l = lt.pos_radius.xyz - inp.world_pos;
-    let dist = length(to_l);
-    if (dist < lt.pos_radius.w && dist > 0.001) {
-      let ld = to_l / dist;
-      let atten = pow(max(0.0, 1.0 - dist / lt.pos_radius.w), 2.0) / (1.0 + dist * dist * 0.25);
-      let l_ndl = max(dot(N, ld), 0.0);
-      color += (diff + spec) * lt.color_intensity.rgb * (lt.color_intensity.w * atten * l_ndl);
+  // Forward+ clustered punctual lights with true per-light GGX specular + spot cone evaluation
+  let total_lights = min(u32(frame.sky_zenith.w), arrayLength(&lights));
+  if (total_lights > 0u) {
+    let nx = max(1u, cluster_params.grid.x);
+    let ny = max(1u, cluster_params.grid.y);
+    let nz = max(1u, cluster_params.grid.z);
+    let uv_scr = clamp(inp.clip_pos.xy * frame.viewport_fog.xy, vec2<f32>(0.0), vec2<f32>(0.9999));
+    let cx = min(nx - 1u, u32(uv_scr.x * f32(nx)));
+    let cy = min(ny - 1u, u32(uv_scr.y * f32(ny)));
+    let cam_dist = length(frame.eye_time.xyz - inp.world_pos);
+    let near_p = max(0.01, cluster_params.proj_info.x);
+    let far_p = max(near_p + 1.0, cluster_params.proj_info.y);
+    let z_norm = clamp(log(max(cam_dist, near_p) / near_p) / log(far_p / near_p), 0.0, 0.9999);
+    let cz = min(nz - 1u, u32(z_norm * f32(nz)));
+    let cluster_id = cx + cy * nx + cz * nx * ny;
+    let c_count = min(cluster_counts[cluster_id], 16u);
+    let use_clusters = c_count > 0u;
+    let loop_n = select(total_lights, c_count, use_clusters);
+    let c_base = cluster_id * 16u;
+    for (var li = 0u; li < loop_n; li = li + 1u) {
+      let light_idx = select(li, cluster_indices[c_base + li], use_clusters);
+      if (light_idx >= total_lights) { continue; }
+      let lt = lights[light_idx];
+      let to_l = lt.pos_radius.xyz - inp.world_pos;
+      let dist = length(to_l);
+      if (dist < lt.pos_radius.w && dist > 0.001) {
+        let ld = to_l / dist;
+        var spot_atten = 1.0;
+        if (lt.dir_type.w > 0.5) {
+          let s_cos = dot(-ld, normalize(lt.dir_type.xyz));
+          spot_atten = smoothstep(lt.cone_shadow.y, max(lt.cone_shadow.x, lt.cone_shadow.y + 0.001), s_cos);
+        }
+        let atten = spot_atten * pow(max(0.0, 1.0 - dist / lt.pos_radius.w), 2.0) / (1.0 + dist * dist * 0.25);
+        let l_ndl = max(dot(N, ld), 0.0);
+        if (l_ndl > 0.0 && atten > 0.0001) {
+          let lH = normalize(ld + V);
+          let l_ndh = max(dot(N, lH), 0.0);
+          let l_denom = l_ndh * l_ndh * (a2 - 1.0) + 1.0;
+          let l_D = a2 / (3.14159265 * l_denom * l_denom);
+          let l_F = f0_base * irid + (vec3<f32>(1.0) - f0_base * irid) * pow(1.0 - max(dot(lH, V), 0.0), 5.0);
+          let l_spec = l_D * l_F * 0.25;
+          color += (diff + l_spec) * lt.color_intensity.rgb * (lt.color_intensity.w * atten * l_ndl);
+        }
+      }
     }
   }
 
-  // Hemisphere sky IBL ambient + emissive (linear HDR output)
+  // Split-hemisphere diffuse + Fresnel-weighted specular IBL + emissive
   let hemi = mix(frame.sky_horizon.rgb, frame.sky_zenith.rgb, clamp(N.y * 0.5 + 0.5, 0.0, 1.0));
-  color += base_color * hemi * frame.sun_color_env.w * orm_tex.r + emissive;
+  let R = reflect(-V, N);
+  let env_refl = mix(frame.sky_horizon.rgb, frame.sky_zenith.rgb, clamp(R.y * 0.5 + 0.5, 0.0, 1.0));
+  let env_fresnel = f0_base + (max(vec3<f32>(1.0 - roughness), f0_base) - f0_base) * pow(1.0 - ndv, 5.0);
+  let sun_refl = pow(max(dot(R, L), 0.0), mix(64.0, 4.0, roughness)) * (1.0 - roughness) * 0.35;
+  color += base_color * (1.0 - metallic) * hemi * frame.sun_color_env.w * orm_tex.r;
+  color += env_fresnel * (env_refl * frame.sun_color_env.w + frame.sun_color_env.rgb * sun_refl) * orm_tex.r;
+  color += emissive;
+
+  // Exponential aerial distance fog with subtle Mie sun scatter
+  let fog_density = frame.viewport_fog.z;
+  if (fog_density > 0.00001) {
+    let fog_dist = length(frame.eye_time.xyz - inp.world_pos);
+    let fog_t = 1.0 - exp(-fog_dist * fog_density);
+    let mie = pow(max(dot(-V, L), 0.0), 6.0) * 0.25;
+    let fog_col = frame.sky_horizon.rgb + frame.sun_color_env.rgb * (mie * frame.sun_dir_strength.w * 0.2);
+    color = mix(color, fog_col, clamp(fog_t, 0.0, 0.92));
+  }
   return vec4<f32>(max(color, vec3<f32>(0.0)), opacity);
 }
 `;
@@ -727,7 +874,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     usage: BUF_STORAGE | BUF_COPY_DST,
   });
 
-  const frameScratch = new Float32Array(36); // mat4(16) + 5*vec4(20)
+  const frameScratch = new Float32Array(56); // 2*mat4(32) + 6*vec4(24) = 224B <= 256B frameBuffer
   const lightScratch = new Float32Array(maxLights * 16);
   const matScratch = new Float32Array((maxDraws * matAlign) / 4);
   const postScratch = new Float32Array(8);
@@ -743,6 +890,15 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
   const clampSampler = typeof device.createSampler === "function"
     ? device.createSampler({ magFilter: "linear", minFilter: "linear", addressModeU: "clamp-to-edge", addressModeV: "clamp-to-edge" })
     : null;
+  const shadowSampler = typeof device.createSampler === "function"
+    ? device.createSampler({ magFilter: "linear", minFilter: "linear", compare: "less" })
+    : null;
+  const shadowTexture = device.createTexture({
+    size: [1024, 1024, 1],
+    format: "depth32float",
+    usage: TEX_RENDER | TEX_BINDING,
+  });
+  const shadowView = shadowTexture.createView?.() || null;
 
   function createSolidTexture(r, g, b, a) {
     const tex = device.createTexture({
@@ -775,6 +931,11 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
         { binding: 0, visibility: STAGE_VERT | STAGE_FRAG, buffer: { type: "uniform" } },
         { binding: 1, visibility: STAGE_FRAG, buffer: { type: "read-only-storage" } },
         { binding: 2, visibility: STAGE_VERT | STAGE_FRAG, buffer: { type: "read-only-storage" } },
+        { binding: 3, visibility: STAGE_FRAG, buffer: { type: "read-only-storage" } },
+        { binding: 4, visibility: STAGE_FRAG, buffer: { type: "read-only-storage" } },
+        { binding: 5, visibility: STAGE_FRAG, buffer: { type: "uniform" } },
+        { binding: 6, visibility: STAGE_FRAG, texture: { sampleType: "depth" } },
+        { binding: 7, visibility: STAGE_FRAG, sampler: { type: "comparison" } },
       ],
     });
     materialBindGroupLayout = device.createBindGroupLayout({
@@ -796,21 +957,29 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
 
   let frameBindGroup = null;
   if (typeof device.createBindGroup === "function" && frameBindGroupLayout) {
+    const fgEntries = [
+      { binding: 0, resource: { buffer: frameBuffer } },
+      { binding: 1, resource: { buffer: lightBuffer } },
+      { binding: 2, resource: { buffer: transformBuffer } },
+      { binding: 3, resource: { buffer: clusterCountsBuffer } },
+      { binding: 4, resource: { buffer: clusterIndicesBuffer } },
+      { binding: 5, resource: { buffer: clusterParamsBuffer } },
+    ];
+    if (shadowView) fgEntries.push({ binding: 6, resource: shadowView });
+    if (shadowSampler) fgEntries.push({ binding: 7, resource: shadowSampler });
     frameBindGroup = device.createBindGroup({
       layout: frameBindGroupLayout,
-      entries: [
-        { binding: 0, resource: { buffer: frameBuffer } },
-        { binding: 1, resource: { buffer: lightBuffer } },
-        { binding: 2, resource: { buffer: transformBuffer } },
-      ],
+      entries: fgEntries,
     });
   }
 
-  // Compile core HDR post, bloom, cluster, and particle shaders asynchronously
+  // Compile core HDR post, bloom, cluster, shadow, sky, and particle shaders asynchronously
   let postPipeline = null;
   let bloomPipeline = null;
   let clusterPipeline = null;
   let particlePipeline = null;
+  let shadowPipeline = null;
+  let skyPipeline = null;
   let clusterBindGroup = null;
   try {
     const postMod = device.createShaderModule({ code: FLINT_WEBGPU_POST_WGSL });
@@ -820,6 +989,28 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       fragment: { module: postMod, entryPoint: "fs_post", targets: [{ format: preferredFormat }] },
       primitive: { topology: "triangle-list" },
     });
+    if (frameBindGroupLayout && typeof device.createPipelineLayout === "function") {
+      const frameOnlyLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBindGroupLayout] });
+      const shadowMod = device.createShaderModule({ code: FLINT_WEBGPU_SHADOW_WGSL });
+      shadowPipeline = await device.createRenderPipelineAsync({
+        layout: frameOnlyLayout,
+        vertex: {
+          module: shadowMod,
+          entryPoint: "vs_shadow",
+          buffers: [{ arrayStride: 48, attributes: [{ shaderLocation: 0, offset: 0, format: "float32x3" }] }],
+        },
+        depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "less" },
+        primitive: { topology: "triangle-list", cullMode: "none" },
+      });
+      const skyMod = device.createShaderModule({ code: FLINT_WEBGPU_SKY_WGSL });
+      skyPipeline = await device.createRenderPipelineAsync({
+        layout: frameOnlyLayout,
+        vertex: { module: skyMod, entryPoint: "vs_sky" },
+        fragment: { module: skyMod, entryPoint: "fs_sky", targets: [{ format: "rgba16float" }] },
+        depthStencil: { format: "depth24plus", depthWriteEnabled: false, depthCompare: "less-equal" },
+        primitive: { topology: "triangle-list" },
+      });
+    }
     bloomPipeline = await device.createComputePipelineAsync({
       layout: "auto",
       compute: { module: device.createShaderModule({ code: FLINT_WEBGPU_BLOOM_WGSL }), entryPoint: "main" },
@@ -1146,6 +1337,10 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     }
   }
 
+  let wasmTransformsDirty = false;
+  let wasmSyncedCount = 0;
+  const wasmSyncedMap = new Map();
+
   function syncTransformsFromWasm(wasmExports, worldPtr = 0) {
     if (!wasmExports?.memory) return { count: 0, drawIds: new Int32Array(0), matrices: slabCpuScratch };
     let ptr = 0;
@@ -1162,15 +1357,19 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     const slabView = new Float32Array(wasmExports.memory.buffer, ptr, clamped * 12);
     const unpacked = unpackWasmTransformSlab(slabView, clamped, slabCpuScratch);
     const floatsPerDraw = transformStride / 4;
+    wasmSyncedMap.clear();
     for (let i = 0; i < unpacked.count; i++) {
       const mOff = i * 16;
       const gOff = i * floatsPerDraw;
+      wasmSyncedMap.set(unpacked.drawIds[i], mOff);
       for (let k = 0; k < 16; k++) slabGpuScratch[gOff + k] = unpacked.matrices[mOff + k];
       slabGpuScratch[gOff + 16] = 1; slabGpuScratch[gOff + 17] = 1; slabGpuScratch[gOff + 18] = 1; slabGpuScratch[gOff + 19] = 0;
       slabGpuScratch[gOff + 20] = 0; slabGpuScratch[gOff + 21] = 0; slabGpuScratch[gOff + 22] = 0; slabGpuScratch[gOff + 23] = 0.5;
       slabGpuScratch[gOff + 24] = 0; slabGpuScratch[gOff + 25] = 0; slabGpuScratch[gOff + 26] = 0; slabGpuScratch[gOff + 27] = 1;
     }
     device.queue.writeBuffer(transformBuffer, 0, slabGpuScratch, 0, unpacked.count * floatsPerDraw);
+    wasmSyncedCount = unpacked.count;
+    wasmTransformsDirty = unpacked.count > 0;
     stats.slabTransformsSynced = unpacked.count;
     return unpacked;
   }
@@ -1220,7 +1419,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       device.queue.writeBuffer(lightBuffer, 0, lightScratch, 0, lightCount * 16);
     }
 
-    // 2. Upload frame uniforms
+    // 2. Upload frame uniforms (224 bytes = 56 floats: view_proj, light_view_proj, 6x vec4)
     if (viewProj && viewProj.length >= 16) {
       for (let i = 0; i < 16; i++) frameScratch[i] = viewProj[i];
     } else {
@@ -1228,23 +1427,48 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       frameScratch[0] = 1; frameScratch[5] = 1; frameScratch[10] = 1; frameScratch[15] = 1;
     }
     const sun = frame?.sun || [-0.5, 0.9, 0.7];
+    const sLen = Math.hypot(sun[0], sun[1], sun[2]) || 1.0;
+    const sx = sun[0] / sLen, sy = sun[1] / sLen, sz = sun[2] / sLen;
+    // Compute orthographic directional sun light_view_proj centered near camera
+    const cx = eye[0] || 0, cy = eye[1] || 0, cz = eye[2] || 0;
+    const upx = Math.abs(sy) > 0.95 ? 1 : 0, upy = Math.abs(sy) > 0.95 ? 0 : 1, upz = 0;
+    let rx = upy * sz - upz * sy, ry = upz * sx - upx * sz, rz = upx * sy - upy * sx;
+    const rLen = Math.hypot(rx, ry, rz) || 1.0;
+    rx /= rLen; ry /= rLen; rz /= rLen;
+    const ux = sy * rz - sz * ry, uy = sz * rx - sx * rz, uz = sx * ry - sy * rx;
+    const ext = 28.0;
+    const invE = 1.0 / ext;
+    const invD = 1.0 / (2.0 * ext);
+    const lpx = cx + sx * ext, lpy = cy + sy * ext, lpz = cz + sz * ext;
+    const tx = -(rx * lpx + ry * lpy + rz * lpz);
+    const ty = -(ux * lpx + uy * lpy + uz * lpz);
+    const tz = (sx * lpx + sy * lpy + sz * lpz);
+    // Column-major ortho VP mapping z in [0, 1] for WebGPU depth32float
+    frameScratch[16] = rx * invE;  frameScratch[17] = ux * invE;  frameScratch[18] = -sx * invD; frameScratch[19] = 0;
+    frameScratch[20] = ry * invE;  frameScratch[21] = uy * invE;  frameScratch[22] = -sy * invD; frameScratch[23] = 0;
+    frameScratch[24] = rz * invE;  frameScratch[25] = uz * invE;  frameScratch[26] = -sz * invD; frameScratch[27] = 0;
+    frameScratch[28] = tx * invE;  frameScratch[29] = ty * invE;  frameScratch[30] = tz * invD;  frameScratch[31] = 1;
+
     const sunlight = frame?.sunlight || [3.0, 3.0, 3.0];
     const sunScale = lookdevState?.sunScale ?? 1.0;
     const envStrength = frame?.environment ? frame.environment[0] : 1.0;
     const exposure = (frame?.environment ? frame.environment[1] : 1.0) * (lookdevState?.exposureScale ?? postState.exposure);
     const skyTop = frame?.sky ? _unpackSkyRgb(frame.sky[0]) : [0.06, 0.10, 0.18];
     const skyBot = frame?.sky ? _unpackSkyRgb(frame.sky[1]) : [0.16, 0.22, 0.30];
+    const fogDensity = Number.isFinite(frame?.fogDensity) ? frame.fogDensity : 0.008;
     // eye_time
-    frameScratch[16] = eye[0] || 0; frameScratch[17] = eye[1] || 0; frameScratch[18] = eye[2] || 0; frameScratch[19] = time;
+    frameScratch[32] = cx; frameScratch[33] = cy; frameScratch[34] = cz; frameScratch[35] = time;
     // sun_dir_strength
-    frameScratch[20] = sun[0]; frameScratch[21] = sun[1]; frameScratch[22] = sun[2]; frameScratch[23] = sunScale;
+    frameScratch[36] = sx; frameScratch[37] = sy; frameScratch[38] = sz; frameScratch[39] = sunScale;
     // sun_color_env
-    frameScratch[24] = sunlight[0]; frameScratch[25] = sunlight[1]; frameScratch[26] = sunlight[2]; frameScratch[27] = envStrength;
+    frameScratch[40] = sunlight[0]; frameScratch[41] = sunlight[1]; frameScratch[42] = sunlight[2]; frameScratch[43] = envStrength;
     // sky_zenith + lightCount
-    frameScratch[28] = skyTop[0]; frameScratch[29] = skyTop[1]; frameScratch[30] = skyTop[2]; frameScratch[31] = lightCount;
+    frameScratch[44] = skyTop[0]; frameScratch[45] = skyTop[1]; frameScratch[46] = skyTop[2]; frameScratch[47] = lightCount;
     // sky_horizon + exposure
-    frameScratch[32] = skyBot[0]; frameScratch[33] = skyBot[1]; frameScratch[34] = skyBot[2]; frameScratch[35] = exposure;
-    device.queue.writeBuffer(frameBuffer, 0, frameScratch, 0, 36);
+    frameScratch[48] = skyBot[0]; frameScratch[49] = skyBot[1]; frameScratch[50] = skyBot[2]; frameScratch[51] = exposure;
+    // viewport_fog: (1/w, 1/h, fog_density, shadow_enabled)
+    frameScratch[52] = 1.0 / fw; frameScratch[53] = 1.0 / fh; frameScratch[54] = fogDensity; frameScratch[55] = (shadowPipeline && shadowView) ? 1.0 : 0.0;
+    device.queue.writeBuffer(frameBuffer, 0, frameScratch, 0, 56);
 
     // 3. Pack draw transforms + material uniforms (256-byte aligned per draw)
     const drawList = Array.isArray(draws) ? draws : [];
@@ -1252,6 +1476,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     const floatsPerTransform = transformStride / 4;
     const floatsPerMat = matAlign / 4;
     const drawItems = [];
+    let allMatchedWasmInOrder = wasmTransformsDirty && drawCount > 0;
     for (let i = 0; i < drawCount; i++) {
       const draw = drawList[i];
       if (!draw) continue;
@@ -1265,12 +1490,20 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
 
       const slot = drawItems.length;
       const tOff = slot * floatsPerTransform;
-      const m = draw.matrix;
-      if (m && m.length >= 16) {
-        for (let k = 0; k < 16; k++) slabGpuScratch[tOff + k] = m[k];
+      const drawKey = draw.handle !== undefined ? draw.handle : draw.id;
+      const wasmMatOff = wasmTransformsDirty ? wasmSyncedMap.get(drawKey) : undefined;
+      if (wasmMatOff !== undefined) {
+        for (let k = 0; k < 16; k++) slabGpuScratch[tOff + k] = slabCpuScratch[wasmMatOff + k];
+        if (wasmMatOff !== slot * 16) allMatchedWasmInOrder = false;
       } else {
-        slabGpuScratch.fill(0, tOff, tOff + 16);
-        slabGpuScratch[tOff + 0] = 1; slabGpuScratch[tOff + 5] = 1; slabGpuScratch[tOff + 10] = 1; slabGpuScratch[tOff + 15] = 1;
+        allMatchedWasmInOrder = false;
+        const m = draw.matrix;
+        if (m && m.length >= 16) {
+          for (let k = 0; k < 16; k++) slabGpuScratch[tOff + k] = m[k];
+        } else {
+          slabGpuScratch.fill(0, tOff, tOff + 16);
+          slabGpuScratch[tOff + 0] = 1; slabGpuScratch[tOff + 5] = 1; slabGpuScratch[tOff + 10] = 1; slabGpuScratch[tOff + 15] = 1;
+        }
       }
       const surf = draw.surface || [0.5, 0.0, 1.0, 0.0];
       const col = draw.color || [1, 1, 1];
@@ -1278,6 +1511,9 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       const coat = draw.coat || [0, 0.1];
       const uvScale = draw.uvScale || [1, 1];
       const maps = draw.maps || [0, 0, 0, 0];
+      if (allMatchedWasmInOrder && ((surf[1] ?? 0) !== 0 || (surf[0] ?? 0.5) !== 0.5 || (coat[0] ?? 0) !== 0 || (surf[2] ?? 1) !== 1)) {
+        allMatchedWasmInOrder = false;
+      }
       // Transform color_metallic, emission_roughness, pbr_extra
       slabGpuScratch[tOff + 16] = 1; slabGpuScratch[tOff + 17] = 1; slabGpuScratch[tOff + 18] = 1; slabGpuScratch[tOff + 19] = surf[1] ?? 0;
       slabGpuScratch[tOff + 20] = 0; slabGpuScratch[tOff + 21] = 0; slabGpuScratch[tOff + 22] = 0; slabGpuScratch[tOff + 23] = surf[0] ?? 0.5;
@@ -1299,9 +1535,12 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       drawItems.push({ slot, draw, gpuMesh, maps });
     }
     if (drawItems.length > 0) {
-      device.queue.writeBuffer(transformBuffer, 0, slabGpuScratch, 0, drawItems.length * floatsPerTransform);
+      if (!(allMatchedWasmInOrder && drawItems.length === wasmSyncedCount)) {
+        device.queue.writeBuffer(transformBuffer, 0, slabGpuScratch, 0, drawItems.length * floatsPerTransform);
+      }
       device.queue.writeBuffer(materialBuffer, 0, matScratch, 0, drawItems.length * floatsPerMat);
     }
+    wasmTransformsDirty = false;
 
     // 4. Upload post-processing uniforms
     const effBloom = Number.isFinite(lookdevState?.bloomIntensity) && lookdevState.bloomIntensity > 0
@@ -1331,7 +1570,38 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       cPass.end();
     }
 
-    // Pass 1: HDR Main PBR / Custom `emit_wgsl()` Render Pass
+    // Pass 0.5: Directional Sun Shadow Map (`1024x1024 depth32float`)
+    if (shadowPipeline && shadowView && frameBindGroup && drawItems.length > 0) {
+      const sPass = encoder.beginRenderPass({
+        colorAttachments: [],
+        depthStencilAttachment: {
+          view: shadowView,
+          depthLoadOp: "clear",
+          depthStoreOp: "store",
+          depthClearValue: 1.0,
+        },
+      });
+      sPass.setPipeline(shadowPipeline);
+      sPass.setBindGroup(0, frameBindGroup);
+      for (let i = 0; i < drawItems.length; ) {
+        const first = drawItems[i];
+        let count = 1;
+        while (i + count < drawItems.length && drawItems[i + count].gpuMesh === first.gpuMesh) {
+          count++;
+        }
+        sPass.setVertexBuffer(0, first.gpuMesh.vertexBuffer);
+        if (first.gpuMesh.indexBuffer && first.gpuMesh.indexCount > 0) {
+          sPass.setIndexBuffer(first.gpuMesh.indexBuffer, "uint32");
+          sPass.drawIndexed(first.gpuMesh.indexCount, count, 0, 0, first.slot);
+        } else {
+          sPass.draw(first.gpuMesh.vertexCount, count, 0, first.slot);
+        }
+        i += count;
+      }
+      sPass.end();
+    }
+
+    // Pass 1: HDR Sky + Main PBR / Custom `emit_wgsl()` Render Pass (with instanced batching)
     let drawCalls = 0;
     let triangles = 0;
     if (hdrView && depthView) {
@@ -1351,13 +1621,42 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
           depthClearValue: 1.0,
         },
       });
+      if (skyPipeline && frameBindGroup) {
+        mainPass.setPipeline(skyPipeline);
+        mainPass.setBindGroup(0, frameBindGroup);
+        mainPass.draw(3, 1, 0, 0);
+      }
       const defaultPipe = pipelines.get(-1);
       let activePipe = null;
-      for (let i = 0; i < drawItems.length; i++) {
+      for (let i = 0; i < drawItems.length; ) {
         const item = drawItems[i];
         const customId = item.draw.customShaderId ?? -1;
         const pipe = (customId >= 0 && pipelines.has(customId)) ? pipelines.get(customId) : defaultPipe;
-        if (!pipe) continue;
+        if (!pipe) { i++; continue; }
+        // Batch consecutive identical-state instances sharing pipeline, mesh, maps, and material values
+        let batchCount = 1;
+        const mOffA = item.slot * floatsPerMat;
+        while (i + batchCount < drawItems.length) {
+          const nxt = drawItems[i + batchCount];
+          const nCustom = nxt.draw.customShaderId ?? -1;
+          const nPipe = (nCustom >= 0 && pipelines.has(nCustom)) ? pipelines.get(nCustom) : defaultPipe;
+          if (
+            nPipe !== pipe ||
+            nxt.gpuMesh !== item.gpuMesh ||
+            (nxt.maps[0] || 0) !== (item.maps[0] || 0) ||
+            (nxt.maps[1] || 0) !== (item.maps[1] || 0) ||
+            (nxt.maps[2] || 0) !== (item.maps[2] || 0)
+          ) {
+            break;
+          }
+          const mOffB = nxt.slot * floatsPerMat;
+          let sameMat = true;
+          for (let k = 0; k < 16; k++) {
+            if (matScratch[mOffA + k] !== matScratch[mOffB + k]) { sameMat = false; break; }
+          }
+          if (!sameMat) break;
+          batchCount++;
+        }
         if (pipe !== activePipe) {
           mainPass.setPipeline(pipe);
           if (frameBindGroup) mainPass.setBindGroup(0, frameBindGroup);
@@ -1374,13 +1673,14 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
         mainPass.setVertexBuffer(0, item.gpuMesh.vertexBuffer);
         if (item.gpuMesh.indexBuffer && item.gpuMesh.indexCount > 0) {
           mainPass.setIndexBuffer(item.gpuMesh.indexBuffer, "uint32");
-          mainPass.drawIndexed(item.gpuMesh.indexCount, 1, 0, 0, item.slot);
-          triangles += Math.floor(item.gpuMesh.indexCount / 3);
+          mainPass.drawIndexed(item.gpuMesh.indexCount, batchCount, 0, 0, item.slot);
+          triangles += Math.floor(item.gpuMesh.indexCount / 3) * batchCount;
         } else {
-          mainPass.draw(item.gpuMesh.vertexCount, 1, 0, item.slot);
-          triangles += Math.floor(item.gpuMesh.vertexCount / 3);
+          mainPass.draw(item.gpuMesh.vertexCount, batchCount, 0, item.slot);
+          triangles += Math.floor(item.gpuMesh.vertexCount / 3) * batchCount;
         }
         drawCalls++;
+        i += batchCount;
       }
       mainPass.end();
     }
@@ -1437,6 +1737,16 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     return { drawCalls, triangles, framesRendered: stats.framesRendered };
   }
 
+  let computeEngine = null;
+  async function initComputeEngine(computeOpts = {}) {
+    if (computeEngine) return computeEngine;
+    const factory = typeof globalThis !== "undefined" ? globalThis.createFlintWebGPUComputeEngine : null;
+    if (typeof factory === "function") {
+      computeEngine = await factory(device, computeOpts);
+    }
+    return computeEngine;
+  }
+
   return {
     backend: "webgpu",
     tier: 1,
@@ -1446,10 +1756,15 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       preferredFormat,
       hdrBloom: Boolean(bloomPipeline),
       clusteredLighting: Boolean(clusterPipeline),
+      directionalShadows: Boolean(shadowPipeline),
+      proceduralSky: Boolean(skyPipeline),
       computeParticles: Boolean(particlePipeline),
+      computeEngineAvailable: typeof globalThis !== "undefined" && typeof globalThis.createFlintWebGPUComputeEngine === "function",
       lut3D: true,
       stylizedPost: Boolean(postPipeline),
     },
+    initComputeEngine,
+    getComputeEngine: () => computeEngine,
     registerCustomShader,
     uploadMesh,
     uploadTexture,
@@ -1495,6 +1810,9 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       clusterIndicesBuffer.destroy();
       hdrTexture?.destroy?.();
       depthTexture?.destroy?.();
+      shadowTexture?.destroy?.();
+      computeEngine?.dispose?.();
+      computeEngine = null;
       for (const bt of bloomTextures) bt?.destroy?.();
       for (const m of gpuMeshes.values()) {
         m.vertexBuffer?.destroy?.();

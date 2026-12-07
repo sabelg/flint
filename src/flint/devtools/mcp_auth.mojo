@@ -7,6 +7,7 @@ monotonic sequence-number anti-replay protection for local IPC/MCP frames.
 """
 from std.collections import List
 from flint.assets.cooker_v2 import sha256_bytes
+from flint.platform.os import get_time, read_stream, unix_time_sec
 
 
 comptime MCP_AUTH_OK: String = ""
@@ -114,6 +115,24 @@ def generate_session_token(seed_entropy: UInt64, domain: String = "flint-mcp-ses
     return _digest_words_to_bytes(sha256_bytes(second_in))
 
 
+def _generate_os_session_token(domain: String = "flint-mcp-session-v1") -> List[UInt8]:
+    """Reads 32 CSPRNG bytes from `/dev/urandom` via `flint.platform.os` and domain-separates
+    via SHA-256; falls back to time-mixed entropy only if `/dev/urandom` is unavailable."""
+    var raw = read_stream("/dev/urandom", 32)
+    if len(raw) == 32:
+        var buf = _str_to_bytes(domain)
+        buf.append(UInt8(0x3A))
+        for i in range(32):
+            buf.append(raw[i])
+        return _digest_words_to_bytes(sha256_bytes(buf))
+    var mono_ns = UInt64(Int(get_time() * 1_000_000_000.0))
+    var wall_s = UInt64(unix_time_sec())
+    var mixed = mono_ns ^ (wall_s * UInt64(0x9E3779B97F4A7C15)) ^ UInt64(0xBF58476D1CE4E5B9)
+    if mixed == 0:
+        mixed = UInt64(0x94D049BB133111EB)
+    return generate_session_token(mixed, domain=domain)
+
+
 struct McpSessionAuth(Copyable, Movable):
     """Per-session HMAC-SHA256 signer and monotonic anti-replay sequence guard."""
     var secret: List[UInt8]
@@ -121,8 +140,11 @@ struct McpSessionAuth(Copyable, Movable):
     var highest_recv_seq: UInt64
     var reject_replays: Bool
 
-    def __init__(out self, seed_entropy: UInt64 = 1, reject_replays: Bool = True):
-        self.secret = generate_session_token(seed_entropy)
+    def __init__(out self, seed_entropy: UInt64 = 0, reject_replays: Bool = True):
+        if seed_entropy == 0:
+            self.secret = _generate_os_session_token()
+        else:
+            self.secret = generate_session_token(seed_entropy)
         self.next_send_seq = 0
         self.highest_recv_seq = 0
         self.reject_replays = reject_replays

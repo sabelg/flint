@@ -1269,7 +1269,7 @@ struct BehaviorTreeComponent(SerializableComponent):
     comptime STORAGE_MODE: Int = STORAGE_TABLE
     comptime SCHEMA_NAME: StaticString = "BehaviorTreeComponent"
     comptime SCHEMA_FOURCC: UInt32 = fourcc("AIBT")
-    comptime SCHEMA_VERSION: Int = 1
+    comptime SCHEMA_VERSION: Int = 2
 
     var tree: BehaviorTree
     var blackboard: Blackboard
@@ -1350,6 +1350,8 @@ struct BehaviorTreeComponent(SerializableComponent):
             out.f32(self.blackboard.floats[i])
             out.integer(self.blackboard.ints[i])
             out.vec3(self.blackboard.vecs[i])
+            out.boolean(self.blackboard.get_bool(i))
+            out.u64(self.blackboard.get_entity(i))
 
         # 3. BtExecutionState
         out.f32(self.state.time_s)
@@ -1379,7 +1381,6 @@ struct BehaviorTreeComponent(SerializableComponent):
 
     @staticmethod
     def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
-        _ = version
         var out = Self()
         var n_nodes = Int(reader.u32())
         if reader.failed or n_nodes < 0 or n_nodes > 65536 or n_nodes > max(0, reader.limit() - reader.offset) // 16:
@@ -1448,12 +1449,19 @@ struct BehaviorTreeComponent(SerializableComponent):
             var bf = reader.f32()
             var bi = reader.integer()
             var bv = reader.vec3()
+            var bb_flag = False
+            var bb_ent = UInt64(0)
+            if version >= 2:
+                bb_flag = reader.boolean()
+                bb_ent = reader.u64()
             if reader.failed:
                 raise Error("BehaviorTreeComponent: truncated blackboard entry")
             out.blackboard.names.append(bn)
             out.blackboard.floats.append(bf)
             out.blackboard.ints.append(bi)
             out.blackboard.vecs.append(bv)
+            out.blackboard.bools.append(bb_flag)
+            out.blackboard.entities.append(bb_ent)
 
         out.state.time_s = reader.f32()
         out.state.running_node = reader.integer()
@@ -1508,6 +1516,8 @@ struct BehaviorTreeComponent(SerializableComponent):
                 + ', "f32": ' + _bt_f32_s(self.blackboard.floats[i])
                 + ', "int": ' + String(self.blackboard.ints[i])
                 + ', "vec3": ' + _bt_vec3_json(self.blackboard.vecs[i])
+                + ', "bool": ' + ("true" if self.blackboard.get_bool(i) else "false")
+                + ', "entity": ' + String(self.blackboard.get_entity(i))
                 + "}"
             )
         out += '], "state": {'
@@ -1576,10 +1586,14 @@ struct BehaviorTreeComponent(SerializableComponent):
                         Float32(doc.number(doc.at(vn, 1), 0.0)),
                         Float32(doc.number(doc.at(vn, 2), 0.0)),
                     )
+                var bbool = doc.boolean(doc.object_get(entry, "bool"), False)
+                var bent = doc.u64(doc.object_get(entry, "entity"), UInt64(0))
                 out.blackboard.names.append(bname)
                 out.blackboard.floats.append(bf if isfinite(bf) else Float32(0.0))
                 out.blackboard.ints.append(bi)
                 out.blackboard.vecs.append(bv)
+                out.blackboard.bools.append(bbool)
+                out.blackboard.entities.append(bent)
 
         var st_n = doc.object_get(node, "state")
         if st_n >= 0 and doc.nodes[st_n].kind == 5:

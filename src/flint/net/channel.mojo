@@ -11,6 +11,7 @@ Implements:
 from std.collections import List
 from std.ffi import external_call
 from std.math import abs, isfinite, max, min
+from std.time import monotonic
 from flint.net.crypto import (
     AEAD_NONCE_BYTES,
     AEAD_OVERHEAD_BYTES,
@@ -20,6 +21,7 @@ from flint.net.crypto import (
     aead_open_raw,
     aead_seal_raw,
 )
+from flint.net.kex import fill_secure_random, hkdf_sha256
 from flint.net.socket_udp import DatagramView, NetEndpoint, NetTransport
 
 comptime WIRE_MAGIC_VER: UInt8 = 0x56  # 'V' (Flint v5 wire protocol v1)
@@ -98,6 +100,90 @@ def _get_u64_ptr(ptr: Int, off: Int) -> UInt64:
     return Pointer[UInt64, ImmutAnyOrigin](
         unsafe_from_address=ptr + off
     ).unsafe_load[alignment=1]()
+
+
+@always_inline
+def _put_u32_le(mut buf: List[UInt8], v: UInt32):
+    buf.append(UInt8(v & 0xFF))
+    buf.append(UInt8((v >> 8) & 0xFF))
+    buf.append(UInt8((v >> 16) & 0xFF))
+    buf.append(UInt8((v >> 24) & 0xFF))
+
+
+@always_inline
+def _get_u32_le_list(buf: List[UInt8], off: Int) -> UInt32:
+    return (
+        UInt32(buf[off])
+        | (UInt32(buf[off + 1]) << 8)
+        | (UInt32(buf[off + 2]) << 16)
+        | (UInt32(buf[off + 3]) << 24)
+    )
+
+
+def _aead_key_slice(data: List[UInt8], off: Int) -> AeadKey:
+    var tmp = List[UInt8](capacity=32)
+    for i in range(32):
+        tmp.append(data[off + i])
+    return AeadKey.from_bytes(tmp)
+
+
+def _derive_salted_channel_key(master_key: AeadKey, salt_val: UInt32) -> AeadKey:
+    """HKDF-SHA256 key derivation bound to a 32-bit directional salt."""
+    var salt = List[UInt8](capacity=4)
+    _put_u32_le(salt, salt_val)
+    var info_s = String("flint.net.v5 channel salt key")
+    var info = List[UInt8](capacity=info_s.byte_length())
+    for i in range(info_s.byte_length()):
+        info.append(info_s.as_bytes()[i])
+    var okm = hkdf_sha256(salt, master_key.to_bytes(), info, 32)
+    return AeadKey.from_bytes(okm)
+
+
+def _derive_directional_channel_keys(
+    master_key: AeadKey,
+    is_initiator: Bool,
+    context_salt: UInt32 = 0,
+) -> Tuple[AeadKey, AeadKey, UInt32, UInt32]:
+    """HKDF-SHA256 derivation of distinct per-direction `(tx_key, rx_key, tx_salt, rx_salt)`.
+
+    Guarantees `tx_key != rx_key` and `tx_salt != rx_salt` (odd vs even non-zero 32-bit
+    ChaCha20 nonce prefixes) so initiator and responder never reuse `(key, n0, n1, n2)`.
+    """
+    var salt = List[UInt8]()
+    if context_salt != 0:
+        _put_u32_le(salt, context_salt)
+    var info_s = String("flint.net.v5 channel psk directional")
+    var info = List[UInt8](capacity=info_s.byte_length())
+    for i in range(info_s.byte_length()):
+        info.append(info_s.as_bytes()[i])
+    var okm = hkdf_sha256(salt, master_key.to_bytes(), info, 72)
+    var k_init_to_resp = _aead_key_slice(okm, 0)
+    var k_resp_to_init = _aead_key_slice(okm, 32)
+    var s_init_to_resp = _get_u32_le_list(okm, 64) | UInt32(1)
+    var s_resp_to_init = _get_u32_le_list(okm, 68) & ~UInt32(1)
+    if s_resp_to_init == 0:
+        s_resp_to_init = UInt32(2)
+    if is_initiator:
+        return (k_init_to_resp, k_resp_to_init, s_init_to_resp, s_resp_to_init)
+    return (k_resp_to_init, k_init_to_resp, s_resp_to_init, s_init_to_resp)
+
+
+def _random_tx_nonce_epoch(mix: UInt32 = 0) -> UInt64:
+    """Initializes `tx_nonce` with a fresh 31-bit CSPRNG epoch prefix (`(epoch << 32) | 1`).
+
+    Prevents `(key, nonce)` reuse across symmetric PSK peers, multiple hub clients, and
+    reconnections while leaving bit 63 clear (over 2^63 monotonic increments before wrap).
+    """
+    var raw = List[UInt8]()
+    var r32: UInt32
+    if fill_secure_random(raw, 4) and len(raw) == 4:
+        r32 = _get_u32_le_list(raw, 0) ^ (mix * UInt32(0x9E3779B1))
+    else:
+        var t = UInt64(monotonic())
+        var mixed = (t ^ (t >> 32)) ^ UInt64(mix * UInt32(0x9E3779B1))
+        r32 = UInt32(mixed & 0xFFFFFFFF)
+    var epoch = (r32 & UInt32(0x7FFFFFFF)) | UInt32(1)
+    return (UInt64(epoch) << 32) | UInt64(1)
 
 
 @fieldwise_init
@@ -259,6 +345,8 @@ struct NetChannel(Movable):
     var crypto_enabled: Bool
     var aead_key: AeadKey
     var aead_rx_key: AeadKey
+    var aead_tx_salt: UInt32
+    var aead_rx_salt: UInt32
     var tx_nonce: UInt64
     var rx_replay: ReplayWindow64
     var crypto_auth_failures: Int
@@ -350,6 +438,8 @@ struct NetChannel(Movable):
         self.crypto_enabled = False
         self.aead_key = AeadKey()
         self.aead_rx_key = AeadKey()
+        self.aead_tx_salt = 0
+        self.aead_rx_salt = 0
         self.tx_nonce = 1
         self.rx_replay = ReplayWindow64()
         self.crypto_auth_failures = 0
@@ -422,20 +512,66 @@ struct NetChannel(Movable):
         self.retransmissions = 0
         self.duplicate_packets_ignored = 0
 
-    def enable_encryption(mut self, key: AeadKey):
-        """Enables ChaCha20-Poly1305 AEAD encryption with 64-bit replay-protected nonces."""
+    def enable_encryption(
+        mut self,
+        key: AeadKey,
+        tx_salt: UInt32 = 0,
+        rx_salt: UInt32 = 0,
+        nonce_mix: UInt32 = 0,
+    ):
+        """Enables ChaCha20-Poly1305 AEAD encryption with 64-bit replay-protected nonces.
+
+        When `tx_salt` / `rx_salt` are supplied, derives distinct per-direction keys via
+        HKDF-SHA256 and binds each salt into the 96-bit ChaCha20 nonce (`n0`).
+        In 1-argument symmetric PSK mode (`tx_salt == 0 and rx_salt == 0`), seeds `tx_nonce`
+        with a fresh 31-bit CSPRNG epoch prefix so peers never collide on `(key, nonce)`.
+        """
         self.crypto_enabled = True
-        self.aead_key = key
-        self.aead_rx_key = key
-        self.tx_nonce = 1
+        self.aead_tx_salt = tx_salt
+        self.aead_rx_salt = rx_salt
+        if tx_salt != 0 or rx_salt != 0:
+            self.aead_key = _derive_salted_channel_key(key, tx_salt)
+            self.aead_rx_key = _derive_salted_channel_key(key, rx_salt)
+        else:
+            self.aead_key = key
+            self.aead_rx_key = key
+        self.tx_nonce = _random_tx_nonce_epoch(nonce_mix)
         self.rx_replay.reset()
 
-    def enable_session_encryption(mut self, tx_key: AeadKey, rx_key: AeadKey):
-        """Enables AEAD with distinct per-direction keys (X25519 + HKDF session keys), so the two
-        directions never share a (key, nonce) pair."""
+    def enable_directional_encryption(
+        mut self,
+        master_key: AeadKey,
+        is_initiator: Bool,
+        context_salt: UInt32 = 0,
+        nonce_mix: UInt32 = 0,
+    ):
+        """Enables ChaCha20-Poly1305 AEAD with HKDF-SHA256 directional TX/RX keys,
+        distinct directional 32-bit nonce salts (`n0`), and a fresh CSPRNG `tx_nonce` epoch."""
+        var derived = _derive_directional_channel_keys(
+            master_key, is_initiator, context_salt
+        )
+        self.crypto_enabled = True
+        self.aead_key = derived[0]
+        self.aead_rx_key = derived[1]
+        self.aead_tx_salt = derived[2]
+        self.aead_rx_salt = derived[3]
+        self.tx_nonce = _random_tx_nonce_epoch(nonce_mix)
+        self.rx_replay.reset()
+
+    def enable_session_encryption(
+        mut self,
+        tx_key: AeadKey,
+        rx_key: AeadKey,
+        tx_salt: UInt32 = 0,
+        rx_salt: UInt32 = 0,
+    ):
+        """Enables AEAD with distinct per-direction keys (X25519 + HKDF session keys) and
+        optional directional salts, so the two directions never share a (key, nonce) pair."""
         self.crypto_enabled = True
         self.aead_key = tx_key
         self.aead_rx_key = rx_key
+        self.aead_tx_salt = tx_salt
+        self.aead_rx_salt = rx_salt
         self.tx_nonce = 1
         self.rx_replay.reset()
 
@@ -779,7 +915,9 @@ struct NetChannel(Movable):
             for i in range(WIRE_HEADER_BYTES):
                 self._crypto_scratch.append(self.tx_scratch[i])
             self._crypto_scratch[1] |= WIRE_FLAG_ENCRYPTED
-            # Append 8-byte monotonic nonce
+            # Append 8-byte monotonic nonce (fail-closed if exhausted)
+            if self.tx_nonce == UInt64(0) or self.tx_nonce == UInt64.MAX:
+                return False
             var nonce = self.tx_nonce
             self.tx_nonce += 1
             _put_u64(self._crypto_scratch, nonce)
@@ -793,7 +931,7 @@ struct NetChannel(Movable):
             var n2 = UInt32(nonce >> 32)
             aead_seal_raw(
                 self.aead_key,
-                UInt32(0),
+                self.aead_tx_salt,
                 n1,
                 n2,
                 aad_ptr,
@@ -1308,7 +1446,7 @@ struct NetChannel(Movable):
             var n2 = UInt32(nonce >> 32)
             var ok_dec = aead_open_raw(
                 self.aead_rx_key,
-                UInt32(0),
+                self.aead_rx_salt,
                 n1,
                 n2,
                 view.data_ptr,

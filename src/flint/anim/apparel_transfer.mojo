@@ -1,0 +1,368 @@
+"""Weight-Transfer Apparel Skinning & Rigid Bone Attachment (`flint.anim.apparel_transfer`).
+
+100% Pure Mojo 1.2:
+  - `transfer_skin_weights(apparel, body, cfg)`: Transfers 4-bone skeletal skinning weights
+    from a rigged base `body: NativeMesh` onto an unrigged procedural/AI-generated apparel
+    mesh using exact closest-point-on-triangle barycentric projection + optional Laplacian
+    weight smoothing across apparel edges.
+  - `attach_rigid_to_bone(prop, bone_index, offset, rot_deg, scale)`: Transforms a rigid
+    weapon/prop mesh into bone-local space and binds 100% weight to `bone_index`.
+"""
+from std.collections import List
+from std.math import max, min, sqrt
+from flint.assets.model import NativeMesh
+from flint.core.math import Quat, Vec3
+
+
+struct TransferConfig(Copyable, Movable):
+    var max_distance: Float32
+    var smooth_iters: Int
+    var smooth_alpha: Float32
+
+    def __init__(
+        out self,
+        max_distance: Float32 = 1.0e6,
+        smooth_iters: Int = 2,
+        smooth_alpha: Float32 = 0.35,
+    ):
+        self.max_distance = max_distance
+        self.smooth_iters = smooth_iters
+        self.smooth_alpha = smooth_alpha
+
+
+struct TransferReport(Copyable, ImplicitlyCopyable, Movable):
+    var vertices_transferred: Int
+    var mean_distance: Float32
+    var max_distance_observed: Float32
+    var smooth_passes: Int
+
+    def __init__(out self):
+        self.vertices_transferred = 0
+        self.mean_distance = 0.0
+        self.max_distance_observed = 0.0
+        self.smooth_passes = 0
+
+    def to_json(self) -> String:
+        return (
+            "{\"ok\":"
+            + ("true" if self.vertices_transferred > 0 else "false")
+            + ",\"verts\":"
+            + String(self.vertices_transferred)
+            + ",\"mean_dist\":"
+            + String(self.mean_distance)
+            + ",\"max_dist\":"
+            + String(self.max_distance_observed)
+            + ",\"smooth_passes\":"
+            + String(self.smooth_passes)
+            + "}"
+        )
+
+
+def _mesh_pos(m: NativeMesh, vi: Int) -> Vec3:
+    var b = vi * 3
+    return Vec3(m.positions[b], m.positions[b + 1], m.positions[b + 2])
+
+
+def _closest_point_on_tri(
+    p: Vec3, a: Vec3, b: Vec3, c: Vec3
+) -> Tuple[Float32, Float32, Float32, Float32]:
+    """Exact Voronoi-region closest point on triangle (a, b, c) to `p`.
+    Returns `(dist_sq, w_a, w_b, w_c)` with `w_a + w_b + w_c == 1`."""
+    var ab = b - a
+    var ac = c - a
+    var ap = p - a
+    var d1 = ab.dot(ap)
+    var d2 = ac.dot(ap)
+    if d1 <= Float32(0.0) and d2 <= Float32(0.0):
+        return ((p - a).length_squared(), Float32(1.0), Float32(0.0), Float32(0.0))
+
+    var bp = p - b
+    var d3 = ab.dot(bp)
+    var d4 = ac.dot(bp)
+    if d3 >= Float32(0.0) and d4 <= d3:
+        return ((p - b).length_squared(), Float32(0.0), Float32(1.0), Float32(0.0))
+
+    var vc = d1 * d4 - d3 * d2
+    if vc <= Float32(0.0) and d1 >= Float32(0.0) and d3 <= Float32(0.0):
+        var v = d1 / (d1 - d3)
+        var q = a + ab * v
+        return ((p - q).length_squared(), Float32(1.0) - v, v, Float32(0.0))
+
+    var cp = p - c
+    var d5 = ab.dot(cp)
+    var d6 = ac.dot(cp)
+    if d6 >= Float32(0.0) and d5 <= d6:
+        return ((p - c).length_squared(), Float32(0.0), Float32(0.0), Float32(1.0))
+
+    var vb = d5 * d2 - d1 * d6
+    if vb <= Float32(0.0) and d2 >= Float32(0.0) and d6 <= Float32(0.0):
+        var w = d2 / (d2 - d6)
+        var q = a + ac * w
+        return ((p - q).length_squared(), Float32(1.0) - w, Float32(0.0), w)
+
+    var va = d3 * d6 - d5 * d4
+    if va <= Float32(0.0) and (d4 - d3) >= Float32(0.0) and (d5 - d6) >= Float32(0.0):
+        var denom = (d4 - d3) + (d5 - d6)
+        var w = (d4 - d3) / denom
+        var q = b + (c - b) * w
+        return ((p - q).length_squared(), Float32(0.0), Float32(1.0) - w, w)
+
+    var denom = Float32(1.0) / (va + vb + vc)
+    var v = vb * denom
+    var w = vc * denom
+    var u = Float32(1.0) - v - w
+    var q = a * u + b * v + c * w
+    return ((p - q).length_squared(), u, v, w)
+
+
+def _accumulate_top4(
+    cand_j: List[UInt16],
+    cand_w: List[Float32],
+    mut out_joints: List[UInt16],
+    mut out_weights: List[Float32],
+    dst_v: Int,
+):
+    var used = List[Bool](length=len(cand_j), fill=False)
+    var top_j = List[UInt16](length=4, fill=UInt16(0))
+    var top_w = List[Float32](length=4, fill=Float32(0.0))
+    var total = Float32(0.0)
+    for slot in range(4):
+        var best_i = -1
+        var best_v = Float32(-1.0)
+        for i in range(len(cand_j)):
+            if not used[i] and cand_w[i] > best_v:
+                best_v = cand_w[i]
+                best_i = i
+        if best_i < 0 or best_v <= Float32(1.0e-6):
+            break
+        used[best_i] = True
+        top_j[slot] = cand_j[best_i]
+        top_w[slot] = best_v
+        total += best_v
+    var inv = Float32(1.0) / total if total > Float32(1.0e-6) else Float32(0.0)
+    for k in range(4):
+        out_joints[dst_v * 4 + k] = top_j[k]
+        out_weights[dst_v * 4 + k] = (
+            top_w[k] * inv if total > Float32(1.0e-6) else (Float32(1.0) if k == 0 else Float32(0.0))
+        )
+
+
+def _add_joint_weight(mut cj: List[UInt16], mut cw: List[Float32], j: UInt16, w: Float32):
+    if w <= Float32(1.0e-6):
+        return
+    for i in range(len(cj)):
+        if cj[i] == j:
+            cw[i] += w
+            return
+    cj.append(j)
+    cw.append(w)
+
+
+def transfer_skin_weights(
+    mut apparel: NativeMesh, body: NativeMesh, cfg: TransferConfig
+) -> TransferReport:
+    """Transfers 4-bone skeletal skinning weights from `body` onto `apparel` via closest-triangle
+    barycentric projection plus optional Laplacian weight smoothing across apparel edges."""
+    var rep = TransferReport()
+    var avc = len(apparel.positions) // 3
+    var bvc = len(body.positions) // 3
+    var bfc = len(body.indices) // 3
+    if avc == 0 or bvc == 0 or bfc == 0:
+        return rep
+    if len(body.joints) < bvc * 4 or len(body.weights) < bvc * 4:
+        return rep
+
+    apparel.joints = List[UInt16](length=avc * 4, fill=UInt16(0))
+    apparel.weights = List[Float32](length=avc * 4, fill=Float32(0.0))
+    apparel.skin = body.skin
+
+    # Precompute body triangle positions & bounding boxes
+    var bp0 = List[Vec3](capacity=bfc)
+    var bp1 = List[Vec3](capacity=bfc)
+    var bp2 = List[Vec3](capacity=bfc)
+    var bmin = List[Vec3](capacity=bfc)
+    var bmax = List[Vec3](capacity=bfc)
+    for f in range(bfc):
+        var a = _mesh_pos(body, body.indices[f * 3])
+        var b = _mesh_pos(body, body.indices[f * 3 + 1])
+        var c = _mesh_pos(body, body.indices[f * 3 + 2])
+        bp0.append(a)
+        bp1.append(b)
+        bp2.append(c)
+        bmin.append(Vec3(min(a.x, min(b.x, c.x)), min(a.y, min(b.y, c.y)), min(a.z, min(b.z, c.z))))
+        bmax.append(Vec3(max(a.x, max(b.x, c.x)), max(a.y, max(b.y, c.y)), max(a.z, max(b.z, c.z))))
+
+    var max_d = cfg.max_distance
+    if max_d != max_d:  # NaN guard
+        max_d = Float32(-1.0)
+    var max_d_clamped = min(max(Float32(0.0), max_d), Float32(1.0e18))
+    var max_d2 = max_d_clamped * max_d_clamped
+    var transferred = List[Bool](length=avc, fill=False)
+
+    var sum_dist = Float32(0.0)
+    for v in range(avc):
+        if max_d < Float32(0.0):
+            continue
+        var p = _mesh_pos(apparel, v)
+        var best_d2 = Float32(1.0e30)
+        var best_f = -1
+        var best_wa = Float32(1.0)
+        var best_wb = Float32(0.0)
+        var best_wc = Float32(0.0)
+
+        for f in range(bfc):
+            # Lower-bound AABB distance squared prune
+            var dx = Float32(0.0)
+            if p.x < bmin[f].x:
+                dx = bmin[f].x - p.x
+            elif p.x > bmax[f].x:
+                dx = p.x - bmax[f].x
+            var dy = Float32(0.0)
+            if p.y < bmin[f].y:
+                dy = bmin[f].y - p.y
+            elif p.y > bmax[f].y:
+                dy = p.y - bmax[f].y
+            var dz = Float32(0.0)
+            if p.z < bmin[f].z:
+                dz = bmin[f].z - p.z
+            elif p.z > bmax[f].z:
+                dz = p.z - bmax[f].z
+            var lb_d2 = dx * dx + dy * dy + dz * dz
+            if lb_d2 > max_d2 or lb_d2 >= best_d2:
+                continue
+
+            var cp = _closest_point_on_tri(p, bp0[f], bp1[f], bp2[f])
+            if cp[0] <= max_d2 and cp[0] < best_d2:
+                best_d2 = cp[0]
+                best_f = f
+                best_wa = cp[1]
+                best_wb = cp[2]
+                best_wc = cp[3]
+
+        if best_f < 0:
+            continue
+
+        var dist = sqrt(best_d2)
+        if dist > max_d:
+            continue
+        sum_dist += dist
+        if dist > rep.max_distance_observed:
+            rep.max_distance_observed = dist
+
+        var i0 = body.indices[best_f * 3]
+        var i1 = body.indices[best_f * 3 + 1]
+        var i2 = body.indices[best_f * 3 + 2]
+        var cj = List[UInt16](capacity=12)
+        var cw = List[Float32](capacity=12)
+        for k in range(4):
+            _add_joint_weight(cj, cw, body.joints[i0 * 4 + k], body.weights[i0 * 4 + k] * best_wa)
+            _add_joint_weight(cj, cw, body.joints[i1 * 4 + k], body.weights[i1 * 4 + k] * best_wb)
+            _add_joint_weight(cj, cw, body.joints[i2 * 4 + k], body.weights[i2 * 4 + k] * best_wc)
+        _accumulate_top4(cj, cw, apparel.joints, apparel.weights, v)
+        transferred[v] = True
+        rep.vertices_transferred += 1
+
+    rep.mean_distance = (
+        sum_dist / Float32(rep.vertices_transferred)
+        if rep.vertices_transferred > 0
+        else Float32(0.0)
+    )
+
+    # Optional Laplacian weight smoothing across apparel edges to eliminate garment pinching
+    var afc = len(apparel.indices) // 3
+    if cfg.smooth_iters > 0 and afc > 0 and rep.vertices_transferred > 0:
+        var adj = List[List[Int]](capacity=avc)
+        for _ in range(avc):
+            adj.append(List[Int]())
+        for f in range(afc):
+            var a = apparel.indices[f * 3]
+            var b = apparel.indices[f * 3 + 1]
+            var c = apparel.indices[f * 3 + 2]
+            adj[a].append(b); adj[a].append(c)
+            adj[b].append(a); adj[b].append(c)
+            adj[c].append(a); adj[c].append(b)
+        var alpha = max(Float32(0.0), min(Float32(0.85), cfg.smooth_alpha))
+        for _ in range(cfg.smooth_iters):
+            var nj = apparel.joints.copy()
+            var nw = apparel.weights.copy()
+            for v in range(avc):
+                if not transferred[v]:
+                    continue
+                var deg = len(adj[v])
+                if deg == 0:
+                    continue
+                var valid_deg = 0
+                for ni in range(deg):
+                    if transferred[adj[v][ni]]:
+                        valid_deg += 1
+                if valid_deg == 0:
+                    continue
+                var cj = List[UInt16](capacity=16)
+                var cw = List[Float32](capacity=16)
+                var self_w = Float32(1.0) - alpha
+                for k in range(4):
+                    _add_joint_weight(cj, cw, apparel.joints[v * 4 + k], apparel.weights[v * 4 + k] * self_w)
+                var nb_scale = alpha / Float32(valid_deg)
+                for ni in range(deg):
+                    var nb = adj[v][ni]
+                    if not transferred[nb]:
+                        continue
+                    for k in range(4):
+                        _add_joint_weight(cj, cw, apparel.joints[nb * 4 + k], apparel.weights[nb * 4 + k] * nb_scale)
+                _accumulate_top4(cj, cw, nj, nw, v)
+            apparel.joints = nj^
+            apparel.weights = nw^
+            rep.smooth_passes += 1
+
+    return rep
+
+
+def attach_rigid_to_bone(
+    mut prop: NativeMesh,
+    bone_index: Int,
+    offset: Vec3 = Vec3(0.0, 0.0, 0.0),
+    rot_deg: Vec3 = Vec3(0.0, 0.0, 0.0),
+    scale: Vec3 = Vec3(1.0, 1.0, 1.0),
+    skin_index: Int = 0,
+):
+    """Transforms a rigid weapon/prop mesh into bone-local space and assigns 100% skin weight
+    to `bone_index` (mirrors FormFrame's `assemble` rigid socket mode)."""
+    var vc = len(prop.positions) // 3
+    if vc == 0:
+        return
+    comptime DEG = Float32(0.0174532925)
+    var q = Quat.from_euler(rot_deg.x * DEG, rot_deg.y * DEG, rot_deg.z * DEG)
+    var rm = q.to_mat4()
+    var has_n = len(prop.normals) >= vc * 3
+
+    for v in range(vc):
+        var b = v * 3
+        var lx = prop.positions[b] * scale.x
+        var ly = prop.positions[b + 1] * scale.y
+        var lz = prop.positions[b + 2] * scale.z
+        var rx = rm.at(0, 0) * lx + rm.at(0, 1) * ly + rm.at(0, 2) * lz + offset.x
+        var ry = rm.at(1, 0) * lx + rm.at(1, 1) * ly + rm.at(1, 2) * lz + offset.y
+        var rz = rm.at(2, 0) * lx + rm.at(2, 1) * ly + rm.at(2, 2) * lz + offset.z
+        prop.positions[b] = rx
+        prop.positions[b + 1] = ry
+        prop.positions[b + 2] = rz
+        if has_n:
+            var nx = prop.normals[b]
+            var ny = prop.normals[b + 1]
+            var nz = prop.normals[b + 2]
+            var rnx = rm.at(0, 0) * nx + rm.at(0, 1) * ny + rm.at(0, 2) * nz
+            var rny = rm.at(1, 0) * nx + rm.at(1, 1) * ny + rm.at(1, 2) * nz
+            var rnz = rm.at(2, 0) * nx + rm.at(2, 1) * ny + rm.at(2, 2) * nz
+            var nl = sqrt(rnx * rnx + rny * rny + rnz * rnz)
+            if nl > Float32(1.0e-6):
+                prop.normals[b] = rnx / nl
+                prop.normals[b + 1] = rny / nl
+                prop.normals[b + 2] = rnz / nl
+
+    prop.joints = List[UInt16](length=vc * 4, fill=UInt16(0))
+    prop.weights = List[Float32](length=vc * 4, fill=Float32(0.0))
+    prop.skin = skin_index
+    var bi = UInt16(max(0, bone_index))
+    for v in range(vc):
+        prop.joints[v * 4] = bi
+        prop.weights[v * 4] = Float32(1.0)

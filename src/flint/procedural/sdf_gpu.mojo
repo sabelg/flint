@@ -87,13 +87,43 @@ def _eval_flat_sdf_graph_dev(
     py: Float32,
     pz: Float32,
 ) -> Float32:
-    """Iterative bottom-up evaluator for flattened `SdfGraph` nodes in MAX GPU registers."""
+    """Iterative top-down coordinate-stack evaluator for flattened `SdfGraph` nodes in MAX GPU registers."""
     var n = max(0, min(SDF_GPU_MAX_NODES, node_count))
     if n == 0 or root_idx < 0 or root_idx >= n:
         return Float32(100.0)
-    var vals = StaticTuple[Float32, SDF_GPU_MAX_NODES](fill=Float32(100.0))
-    for i in range(n):
-        var nb = i * SDF_GPU_NODE_FLOATS
+
+    var st_node = StaticTuple[Int32, SDF_GPU_MAX_NODES](fill=Int32(-1))
+    var st_stage = StaticTuple[Int32, SDF_GPU_MAX_NODES](fill=Int32(0))
+    var st_px = StaticTuple[Float32, SDF_GPU_MAX_NODES](fill=Float32(0.0))
+    var st_py = StaticTuple[Float32, SDF_GPU_MAX_NODES](fill=Float32(0.0))
+    var st_pz = StaticTuple[Float32, SDF_GPU_MAX_NODES](fill=Float32(0.0))
+    var st_val_a = StaticTuple[Float32, SDF_GPU_MAX_NODES](fill=Float32(100.0))
+
+    var sp: Int = 0
+    st_node[0] = Int32(root_idx)
+    st_stage[0] = Int32(0)
+    st_px[0] = px
+    st_py[0] = py
+    st_pz[0] = pz
+
+    var ret_val: Float32 = 100.0
+    var steps: Int = 0
+    var max_steps: Int = SDF_GPU_MAX_NODES * 4
+
+    while sp >= 0 and steps < max_steps:
+        steps += 1
+        var idx = Int(st_node[sp])
+        var stage = Int(st_stage[sp])
+        var cx = st_px[sp]
+        var cy = st_py[sp]
+        var cz = st_pz[sp]
+
+        if idx < 0 or idx >= n:
+            ret_val = Float32(100.0)
+            sp -= 1
+            continue
+
+        var nb = idx * SDF_GPU_NODE_FLOATS
         var kind = Int(nodes.unsafe_offset(nb + 0).unsafe_load())
         var ca = Int(nodes.unsafe_offset(nb + 1).unsafe_load())
         var cb = Int(nodes.unsafe_offset(nb + 2).unsafe_load())
@@ -106,81 +136,145 @@ def _eval_flat_sdf_graph_dev(
         var s0 = nodes.unsafe_offset(nb + 9).unsafe_load()
         var s1 = nodes.unsafe_offset(nb + 10).unsafe_load()
 
-        var d: Float32 = 100.0
-        if kind == SDF_SPHERE:
-            var dx = px - p0x
-            var dy = py - p0y
-            var dz = pz - p0z
-            d = sqrt(dx * dx + dy * dy + dz * dz) - s0
-        elif kind == SDF_BOX or kind == SDF_ROUND_BOX:
-            var qx = abs(px - p0x) - p1x
-            var qy = abs(py - p0y) - p1y
-            var qz = abs(pz - p0z) - p1z
-            var ox = max(qx, Float32(0.0))
-            var oy = max(qy, Float32(0.0))
-            var oz = max(qz, Float32(0.0))
-            var outside = sqrt(ox * ox + oy * oy + oz * oz)
-            var inside = min(max(qx, max(qy, qz)), Float32(0.0))
-            d = outside + inside - (s0 if kind == SDF_ROUND_BOX else Float32(0.0))
-        elif kind == SDF_CAPSULE:
-            var pax = px - p0x
-            var pay = py - p0y
-            var paz = pz - p0z
-            var bax = p1x - p0x
-            var bay = p1y - p0y
-            var baz = p1z - p0z
-            var b2 = max(Float32(1.0e-6), bax * bax + bay * bay + baz * baz)
-            var h = _clamp((pax * bax + pay * bay + paz * baz) / b2, Float32(0.0), Float32(1.0))
-            var rx = pax - bax * h
-            var ry = pay - bay * h
-            var rz = paz - baz * h
-            d = sqrt(rx * rx + ry * ry + rz * rz) - s0
-        elif kind == SDF_CYLINDER:
-            var dx = px - p0x
-            var dy = py - p0y
-            var dz = pz - p0z
-            var rx = sqrt(dx * dx + dz * dz) - s0
-            var ry = abs(dy) - s1
-            d = min(max(rx, ry), Float32(0.0)) + sqrt(max(rx, Float32(0.0)) * max(rx, Float32(0.0)) + max(ry, Float32(0.0)) * max(ry, Float32(0.0)))
-        elif kind == SDF_TORUS:
-            var dx = px - p0x
-            var dy = py - p0y
-            var dz = pz - p0z
-            var qx = sqrt(dx * dx + dz * dz) - s0
-            d = sqrt(qx * qx + dy * dy) - s1
-        elif kind == SDF_PLANE:
-            d = px * p0x + py * p0y + pz * p0z - s0
-        elif kind == SDF_UNION:
-            var da = vals[ca] if (ca >= 0 and ca < i) else Float32(100.0)
-            var db = vals[cb] if (cb >= 0 and cb < i) else Float32(100.0)
-            d = min(da, db)
-        elif kind == SDF_SUBTRACT:
-            var da = vals[ca] if (ca >= 0 and ca < i) else Float32(100.0)
-            var db = vals[cb] if (cb >= 0 and cb < i) else Float32(100.0)
-            d = max(da, -db)
-        elif kind == SDF_INTERSECT:
-            var da = vals[ca] if (ca >= 0 and ca < i) else Float32(100.0)
-            var db = vals[cb] if (cb >= 0 and cb < i) else Float32(100.0)
-            d = max(da, db)
-        elif kind == SDF_SMOOTH_UNION:
-            var da = vals[ca] if (ca >= 0 and ca < i) else Float32(100.0)
-            var db = vals[cb] if (cb >= 0 and cb < i) else Float32(100.0)
-            d = _smin_dev(da, db, s0)
-        elif kind == SDF_SMOOTH_SUBTRACT:
-            var da = vals[ca] if (ca >= 0 and ca < i) else Float32(100.0)
-            var db = vals[cb] if (cb >= 0 and cb < i) else Float32(100.0)
-            d = -_smin_dev(-da, db, s0)
-        elif kind == SDF_SMOOTH_INTERSECT:
-            var da = vals[ca] if (ca >= 0 and ca < i) else Float32(100.0)
-            var db = vals[cb] if (cb >= 0 and cb < i) else Float32(100.0)
-            d = -_smin_dev(-da, -db, s0)
-        elif kind == SDF_SHELL:
-            var da = vals[ca] if (ca >= 0 and ca < i) else Float32(100.0)
-            d = abs(da) - s0
-        elif kind == SDF_TRANSLATE:
-            d = vals[ca] if (ca >= 0 and ca < i) else Float32(100.0)
-        vals[i] = d
-    return vals[root_idx]
+        if stage == 0:
+            if kind == SDF_SPHERE:
+                var dx = cx - p0x
+                var dy = cy - p0y
+                var dz = cz - p0z
+                ret_val = sqrt(dx * dx + dy * dy + dz * dz) - s0
+                sp -= 1
+            elif kind == SDF_BOX or kind == SDF_ROUND_BOX:
+                var qx = abs(cx - p0x) - p1x
+                var qy = abs(cy - p0y) - p1y
+                var qz = abs(cz - p0z) - p1z
+                var ox = max(qx, Float32(0.0))
+                var oy = max(qy, Float32(0.0))
+                var oz = max(qz, Float32(0.0))
+                var outside = sqrt(ox * ox + oy * oy + oz * oz)
+                var inside = min(max(qx, max(qy, qz)), Float32(0.0))
+                ret_val = outside + inside - (s0 if kind == SDF_ROUND_BOX else Float32(0.0))
+                sp -= 1
+            elif kind == SDF_CAPSULE:
+                var pax = cx - p0x
+                var pay = cy - p0y
+                var paz = cz - p0z
+                var bax = p1x - p0x
+                var bay = p1y - p0y
+                var baz = p1z - p0z
+                var b2 = max(Float32(1.0e-6), bax * bax + bay * bay + baz * baz)
+                var h = _clamp((pax * bax + pay * bay + paz * baz) / b2, Float32(0.0), Float32(1.0))
+                var rx = pax - bax * h
+                var ry = pay - bay * h
+                var rz = paz - baz * h
+                ret_val = sqrt(rx * rx + ry * ry + rz * rz) - s0
+                sp -= 1
+            elif kind == SDF_CYLINDER:
+                var dx = cx - p0x
+                var dy = cy - p0y
+                var dz = cz - p0z
+                var rx = sqrt(dx * dx + dz * dz) - s0
+                var ry = abs(dy) - s1
+                ret_val = min(max(rx, ry), Float32(0.0)) + sqrt(max(rx, Float32(0.0)) * max(rx, Float32(0.0)) + max(ry, Float32(0.0)) * max(ry, Float32(0.0)))
+                sp -= 1
+            elif kind == SDF_TORUS:
+                var dx = cx - p0x
+                var dy = cy - p0y
+                var dz = cz - p0z
+                var qx = sqrt(dx * dx + dz * dz) - s0
+                ret_val = sqrt(qx * qx + dy * dy) - s1
+                sp -= 1
+            elif kind == SDF_PLANE:
+                ret_val = cx * p0x + cy * p0y + cz * p0z + s0
+                sp -= 1
+            elif kind == SDF_TRANSLATE:
+                if ca >= 0 and ca < idx:
+                    st_node[sp] = Int32(ca)
+                    st_stage[sp] = Int32(0)
+                    st_px[sp] = cx - p0x
+                    st_py[sp] = cy - p0y
+                    st_pz[sp] = cz - p0z
+                else:
+                    ret_val = Float32(100.0)
+                    sp -= 1
+            elif kind == SDF_SHELL:
+                if ca >= 0 and ca < idx and sp + 1 < SDF_GPU_MAX_NODES:
+                    st_stage[sp] = Int32(1)
+                    sp += 1
+                    st_node[sp] = Int32(ca)
+                    st_stage[sp] = Int32(0)
+                    st_px[sp] = cx
+                    st_py[sp] = cy
+                    st_pz[sp] = cz
+                else:
+                    ret_val = Float32(100.0) - s0
+                    sp -= 1
+            elif (
+                kind == SDF_UNION
+                or kind == SDF_SUBTRACT
+                or kind == SDF_INTERSECT
+                or kind == SDF_SMOOTH_UNION
+                or kind == SDF_SMOOTH_SUBTRACT
+                or kind == SDF_SMOOTH_INTERSECT
+            ):
+                if ca >= 0 and ca < idx and sp + 1 < SDF_GPU_MAX_NODES:
+                    st_stage[sp] = Int32(1)
+                    sp += 1
+                    st_node[sp] = Int32(ca)
+                    st_stage[sp] = Int32(0)
+                    st_px[sp] = cx
+                    st_py[sp] = cy
+                    st_pz[sp] = cz
+                else:
+                    st_val_a[sp] = Float32(100.0)
+                    st_stage[sp] = Int32(2)
+                    if cb >= 0 and cb < idx and sp + 1 < SDF_GPU_MAX_NODES:
+                        sp += 1
+                        st_node[sp] = Int32(cb)
+                        st_stage[sp] = Int32(0)
+                        st_px[sp] = cx
+                        st_py[sp] = cy
+                        st_pz[sp] = cz
+                    else:
+                        ret_val = Float32(100.0)
+            else:
+                ret_val = Float32(100.0)
+                sp -= 1
+        elif stage == 1:
+            if kind == SDF_SHELL:
+                ret_val = abs(ret_val) - s0
+                sp -= 1
+            else:
+                st_val_a[sp] = ret_val
+                st_stage[sp] = Int32(2)
+                if cb >= 0 and cb < idx and sp + 1 < SDF_GPU_MAX_NODES:
+                    sp += 1
+                    st_node[sp] = Int32(cb)
+                    st_stage[sp] = Int32(0)
+                    st_px[sp] = cx
+                    st_py[sp] = cy
+                    st_pz[sp] = cz
+                else:
+                    ret_val = Float32(100.0)
+        else:
+            var da = st_val_a[sp]
+            var db = ret_val
+            if kind == SDF_UNION:
+                ret_val = min(da, db)
+            elif kind == SDF_SUBTRACT:
+                ret_val = max(da, -db)
+            elif kind == SDF_INTERSECT:
+                ret_val = max(da, db)
+            elif kind == SDF_SMOOTH_UNION:
+                ret_val = _smin_dev(da, db, s0)
+            elif kind == SDF_SMOOTH_SUBTRACT:
+                ret_val = -_smin_dev(-da, db, s0)
+            elif kind == SDF_SMOOTH_INTERSECT:
+                ret_val = -_smin_dev(-da, -db, s0)
+            else:
+                ret_val = Float32(100.0)
+            sp -= 1
+
+    return ret_val
 
 
 # ---------------------------------------------------------------------------

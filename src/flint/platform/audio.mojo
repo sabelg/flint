@@ -150,6 +150,7 @@ comptime SNDRV_PCM_IOCTL_HW_PARAMS: UInt64 = 0xC2604111
 comptime SNDRV_PCM_IOCTL_SW_PARAMS: UInt64 = 0xC0884113
 comptime SNDRV_PCM_IOCTL_PREPARE: UInt64 = 0x4140
 comptime SNDRV_PCM_IOCTL_DROP: UInt64 = 0x4143
+comptime SNDRV_PCM_IOCTL_RESUME: UInt64 = 0x4147
 comptime SNDRV_PCM_IOCTL_WRITEI_FRAMES: UInt64 = 0x40184150
 
 
@@ -249,7 +250,7 @@ def alsa_open_pcm(rate: Int, preferred_period: Int, mut out_period: Int, mut out
 
 def alsa_write_interleaved(fd: Int, pcm_ptr: Int, frames: Int, mut xruns: Int) -> Int:
     """Non-blocking `SNDRV_PCM_IOCTL_WRITEI_FRAMES` write.
-    Returns frames written (>0), 0 on EAGAIN/EPIPE-recovered, or -1 on fatal error."""
+    Returns frames written (>0), 0 on EAGAIN/EPIPE/ESTRPIPE-recovered, or -1 on fatal error."""
     if fd < 0 or frames <= 0:
         return -1
     var transfer = Array[UInt64, 3](fill=0)
@@ -265,6 +266,14 @@ def alsa_write_interleaved(fd: Int, pcm_ptr: Int, frames: Int, mut xruns: Int) -
     if err == 32:  # EPIPE underrun -> prepare and retry
         xruns += 1
         _ = external_call["ioctl", Int32](Int32(fd), SNDRV_PCM_IOCTL_PREPARE, Pointer(to=transfer))
+        return 0
+    if err == 86:  # ESTRPIPE suspend -> resume or re-prepare and retry cleanly
+        xruns += 1
+        var resume_rc = external_call["ioctl", Int32](Int32(fd), SNDRV_PCM_IOCTL_RESUME, Pointer(to=transfer))
+        if resume_rc != 0:
+            var resume_err = Int(external_call["__errno_location", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0])
+            if resume_err != 11 and resume_err != 4:
+                _ = external_call["ioctl", Int32](Int32(fd), SNDRV_PCM_IOCTL_PREPARE, Pointer(to=transfer))
         return 0
     return -1
 
@@ -1286,11 +1295,19 @@ struct NativeAudio(Movable):
                 self.pending = remaining^
             return
         var error = self.errno()
-        if error == 11:  # EAGAIN: keep the exact mixed block for the next update.
+        if error == 11 or error == 4:  # EAGAIN / EINTR: keep the exact mixed block for the next update.
             return
         if error == 32:  # EPIPE: recover from an underrun and resubmit later.
             self.xruns += 1
-            _ = external_call["ioctl", Int32](Int32(self.fd), UInt64(0x4140), transfer.unsafe_ptr())
+            _ = external_call["ioctl", Int32](Int32(self.fd), SNDRV_PCM_IOCTL_PREPARE, transfer.unsafe_ptr())
+            return
+        if error == 86:  # ESTRPIPE: recover from suspend via resume/prepare and resubmit later.
+            self.xruns += 1
+            var resume_rc = external_call["ioctl", Int32](Int32(self.fd), SNDRV_PCM_IOCTL_RESUME, transfer.unsafe_ptr())
+            if resume_rc != 0:
+                var resume_err = self.errno()
+                if resume_err != 11 and resume_err != 4:
+                    _ = external_call["ioctl", Int32](Int32(self.fd), SNDRV_PCM_IOCTL_PREPARE, transfer.unsafe_ptr())
             return
         self.last_error = "PCM WRITEI_FRAMES errno " + String(error)
         self.ready = False

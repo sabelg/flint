@@ -379,11 +379,21 @@ struct _TrackedJointSync(Copyable, ImplicitlyCopyable, Movable):
         self.body_id_b = body_id_b
 
 
+struct _TrackedStandingShardSync(Copyable, ImplicitlyCopyable, Movable):
+    var parent_entity_bits: UInt64
+    var body_id: Int
+
+    def __init__(out self, parent_entity_bits: UInt64 = 0, body_id: Int = -1):
+        self.parent_entity_bits = parent_entity_bits
+        self.body_id = body_id
+
+
 struct PhysicsSyncStateResource(Resource, Movable):
     """Tracks ECS entity <-> `PhysicsWorld` body/slot IDs and last-synced poses."""
     comptime RESOURCE_ID: UInt64 = comp_hash64("flint.physics.PhysicsSyncStateResource")
     var entity_to_slot: Dict[UInt64, Int]
     var tracked: List[_TrackedRigidSync]
+    var tracked_standing_shards: List[_TrackedStandingShardSync]
     var body_to_entity: Dict[Int, UInt64]
     var trigger_to_entity: Dict[Int, UInt64]
     var tracked_vehicles: List[_TrackedVehicleSync]
@@ -397,6 +407,7 @@ struct PhysicsSyncStateResource(Resource, Movable):
     def __init__(out self):
         self.entity_to_slot = Dict[UInt64, Int]()
         self.tracked = List[_TrackedRigidSync]()
+        self.tracked_standing_shards = List[_TrackedStandingShardSync]()
         self.body_to_entity = Dict[Int, UInt64]()
         self.trigger_to_entity = Dict[Int, UInt64]()
         self.tracked_vehicles = List[_TrackedVehicleSync]()
@@ -406,6 +417,17 @@ struct PhysicsSyncStateResource(Resource, Movable):
         self.tracked_triggers = List[_TrackedTriggerSync]()
         self.tracked_joints = List[_TrackedJointSync]()
         self.tracked_kccs = List[_TrackedKccSync]()
+
+    def record_standing_shard(mut self, parent_entity: Entity, body_id: Int):
+        if body_id < 0:
+            return
+        var bits = parent_entity.to_bits()
+        self.body_to_entity[body_id] = bits
+        for i in range(len(self.tracked_standing_shards)):
+            if self.tracked_standing_shards[i].body_id == body_id:
+                self.tracked_standing_shards[i].parent_entity_bits = bits
+                return
+        self.tracked_standing_shards.append(_TrackedStandingShardSync(bits, body_id))
 
     def record_body(mut self, entity: Entity, body_id: Int, pos: Vec3, rot: Quat):
         var bits = entity.to_bits()
@@ -2130,6 +2152,22 @@ def _sys_physics_pre_update(
     for i in range(len(sync.tracked)):
         sync.entity_to_slot[sync.tracked[i].entity_bits] = i
 
+    var keep_standing = List[_TrackedStandingShardSync]()
+    for i in range(len(sync.tracked_standing_shards)):
+        var ts = sync.tracked_standing_shards[i]
+        var e = Entity.from_bits(ts.parent_entity_bits)
+        var alive_parent = world.is_alive(e) and world.has[DestructibleComponent](e)
+        var slot = physics.find_slot_by_id_any(ts.body_id)
+        if not alive_parent:
+            if slot >= 0:
+                physics.swap_remove_body(slot)
+            _ = sync.body_to_entity.pop(ts.body_id, 0)
+        elif slot < 0:
+            _ = sync.body_to_entity.pop(ts.body_id, 0)
+        else:
+            keep_standing.append(ts)
+    sync.tracked_standing_shards = keep_standing^
+
     var keep_trigs = List[_TrackedTriggerSync]()
     for i in range(len(sync.tracked_triggers)):
         var tt = sync.tracked_triggers[i]
@@ -2963,14 +3001,15 @@ def _sys_physics_destruction(
         ref dc = dc_opt.value()[unsafe_offset=0]
         dc.ensure_cluster(w_pos)
 
-        # Snapshot pre-blast detached state
+        # Snapshot pre-blast detached & standing-proxy state
         var n_shards = len(dc.cluster.shards)
         var was_detached = List[Bool](length=n_shards, fill=False)
+        var prev_static_bids = List[Int](length=n_shards, fill=-1)
         for si in range(n_shards):
             was_detached[si] = dc.cluster.shards[si].detached
+            prev_static_bids[si] = dc.cluster.shards[si].static_body_id
 
         var any_new = False
-        var parent_rb_removed = False
         for bi in range(len(blasts)):
             ref bl = blasts[bi]
             # Coarse AABB-sphere overlap check
@@ -2983,24 +3022,6 @@ def _sys_physics_destruction(
             if d2 > bl.radius * bl.radius:
                 continue
 
-            # Remove intact parent collider BEFORE spawning shards so shards are never trapped inside it!
-            if dc.intact and not parent_rb_removed:
-                var rb_opt = world.get_ptr_mut[RigidBodyComponent](e)
-                if rb_opt:
-                    var p_bid = rb_opt.value()[unsafe_offset=0].body_id
-                    var p_slot = physics.find_slot_by_id_any(p_bid) if p_bid >= 0 else -1
-                    if p_slot >= 0:
-                        physics.remove_body(p_slot)
-                        need_broadphase = True
-                    rb_opt.value()[unsafe_offset=0].body_id = -1
-                    rb_opt.value()[unsafe_offset=0].active = False
-                    if sync_opt and p_bid >= 0:
-                        _ = sync_opt.value()[unsafe_offset=0].body_to_entity.pop(p_bid, 0)
-                    _ = world.remove[RigidBodyComponent](e)
-                if world.has[ColliderComponent](e):
-                    _ = world.remove[ColliderComponent](e)
-                parent_rb_removed = True
-
             var triggers = dc.cluster.apply_blast_impulse(
                 bl.origin, bl.radius, bl.impulse, physics, dummy_foley
             )
@@ -3010,6 +3031,38 @@ def _sys_physics_destruction(
 
         if not any_new:
             continue
+
+        # Snapshot unique body IDs + velocities of newly detached shards BEFORE removing
+        # the intact parent body (swap-remove can shift body_slot indices!).
+        var shard_dyn_bid = List[Int](length=n_shards, fill=-1)
+        var shard_dyn_vel = List[Vec3](length=n_shards, fill=Vec3())
+        for si in range(n_shards):
+            if not was_detached[si] and dc.cluster.shards[si].detached:
+                var bid = dc.cluster.shards[si].body_id
+                if bid >= 0:
+                    shard_dyn_bid[si] = bid
+                    var bs = physics.find_slot_by_id_any(bid)
+                    if bs >= 0 and bs < len(physics.bodies):
+                        shard_dyn_vel[si] = physics.bodies[bs].linear_vel
+
+        # Remove monolithic intact parent collider ONLY after shards actually detach,
+        # and replace remaining intact standing shards with static convex-hull colliders
+        # so partial destruction never leaves ghost walls or uncollidable standing pillars!
+        if dc.intact:
+            var rb_opt = world.get_ptr_mut[RigidBodyComponent](e)
+            if rb_opt:
+                var p_bid = rb_opt.value()[unsafe_offset=0].body_id
+                var p_slot = physics.find_slot_by_id_any(p_bid) if p_bid >= 0 else -1
+                if p_slot >= 0:
+                    physics.remove_body(p_slot)
+                    need_broadphase = True
+                rb_opt.value()[unsafe_offset=0].body_id = -1
+                rb_opt.value()[unsafe_offset=0].active = False
+                if sync_opt and p_bid >= 0:
+                    _ = sync_opt.value()[unsafe_offset=0].body_to_entity.pop(p_bid, 0)
+                _ = world.remove[RigidBodyComponent](e)
+            if world.has[ColliderComponent](e):
+                _ = world.remove[ColliderComponent](e)
 
         # Re-acquire mutable ref in case world archetype changed after removing parent collider
         var dc_opt2 = world.get_ptr_mut[DestructibleComponent](e)
@@ -3023,21 +3076,42 @@ def _sys_physics_destruction(
         var dirty_hi = w_pos + dc2.half_extents
         var newly_detached = 0
         for si in range(len(dc2.cluster.shards)):
-            if was_detached[si] or not dc2.cluster.shards[si].detached:
+            if not dc2.cluster.shards[si].detached:
+                # Rebuild/preserve static convex-hull collider for every remaining standing shard
+                if dc2.cluster.shards[si].static_body_id < 0 and len(dc2.cluster.shards[si].hull.vertices) >= 4:
+                    var s_com = dc2.cluster.shards[si].center_of_mass
+                    var s_slot = physics.add_convex_hull(s_com, dc2.cluster.shards[si].hull, Float32(0.0))
+                    if s_slot >= 0 and s_slot < len(physics.bodies):
+                        var s_bid = physics.bodies[s_slot].id
+                        dc2.cluster.shards[si].static_body_id = s_bid
+                        need_broadphase = True
+                        if sync_opt:
+                            sync_opt.value()[unsafe_offset=0].record_standing_shard(e, s_bid)
                 continue
+            if was_detached[si]:
+                continue
+            if sync_opt and prev_static_bids[si] >= 0:
+                _ = sync_opt.value()[unsafe_offset=0].body_to_entity.pop(prev_static_bids[si], 0)
+                need_broadphase = True
             newly_detached += 1
             var com = dc2.cluster.shards[si].center_of_mass
             var mass = max(Float32(0.05), dc2.cluster.shards[si].mass)
-            var b_slot = dc2.cluster.shards[si].body_id
-            var b_id = -1
-            var b_vel = Vec3()
-            if b_slot >= 0 and b_slot < len(physics.bodies):
-                b_id = physics.bodies[b_slot].id
-                b_vel = physics.bodies[b_slot].linear_vel
+            var b_id = shard_dyn_bid[si]
+            var b_vel = shard_dyn_vel[si]
+            if b_id >= 0:
+                dc2.cluster.shards[si].body_id = b_id
                 need_broadphase = True
 
             var shard_mesh = dc2.cluster.shards[si].mesh.copy()
             var shard_mat = dc2.shard_material_id
+            var shard_he = _convex_hull_half_extents(dc2.cluster.shards[si].hull)
+            var shard_col: ColliderComponent
+            if len(dc2.cluster.shards[si].hull.vertices) >= 4:
+                shard_col = ColliderComponent.convex_hull(dc2.cluster.shards[si].hull.vertices)
+                shard_col.half_extents = shard_he
+                shard_col.radius = shard_he.length()
+            else:
+                shard_col = ColliderComponent.box(shard_he)
 
             # Spawn dynamic ECS entity for this shard linked to the PhysicsWorld hull body
             var shard_e = world.spawn()
@@ -3047,8 +3121,12 @@ def _sys_physics_destruction(
             shard_rb.body_id = b_id
             shard_rb.linear_vel = b_vel
             _ = world.insert[RigidBodyComponent](shard_e, shard_rb)
+            _ = world.insert[ColliderComponent](shard_e, shard_col^)
             if sync_opt and b_id >= 0:
                 sync_opt.value()[unsafe_offset=0].record_body(shard_e, b_id, com, Quat())
+                sync_opt.value()[unsafe_offset=0].record_body_collider(
+                    shard_e, world.get_ptr[ColliderComponent](shard_e)
+                )
             dq.pending_render_shards.append(
                 SpawnedShardRenderRecord(e.to_bits(), shard_e.to_bits(), shard_mat, shard_mesh^)
             )

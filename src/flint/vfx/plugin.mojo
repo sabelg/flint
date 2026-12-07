@@ -6,10 +6,12 @@ Provides:
     `hit_stop_sec`, `time_scale`, `flash`, `vignette`, `chromatic`, `radial_blur`, `shockwave`).
   - `VfxPlayerComponent`: ECS `Component` playing an executable `.flvfx` `EffectTree` on an entity.
   - `VfxPlugin`: registers components/resources and schedules parallel-safe `flint.vfx.update` in
-    `STAGE_UPDATE` (`exclusive=False`), resolving character body anchors (`head`, `chest`, `hand_l`,
+    `STAGE_UPDATE` (`exclusive=False`) plus `flint.vfx.extract` in `STAGE_LAST` (ordered before
+    `flint.render.extract_and_draw`), resolving character body anchors (`head`, `chest`, `hand_l`,
     `hand_r`, `feet`, `root`, `orbit_body`) against `SkeletonComponent` + `AnimAssetCache` (with
-    calibrated humanoid fallbacks) and pushing compiled `AaaParticleEmitter`s, `AaaClusterLight`s,
-    and `GpuDecalVolume`s into `RenderWorld`.
+    calibrated humanoid fallbacks) and submitting compiled `AaaParticleEmitter`s,
+    `AaaClusterLight`s, and `GpuDecalVolume`s via `RenderPluginStateResource` (when `RenderPlugin`
+    is present, surviving `RenderWorld.clear_frame()`) or directly to `RenderWorld` otherwise.
 """
 from std.collections import List
 from std.math import isfinite, max, min
@@ -21,12 +23,16 @@ from flint.app.engine_app import (
     FrameTime,
     Resource,
     Resources,
+    STAGE_LAST,
     STAGE_UPDATE,
 )
 from flint.core.jobs import JobPool
 from flint.core.math import Quat, Vec3
 from flint.ecs.world import Component, Entity, ParallelCommands, STORAGE_TABLE, World, comp_hash64
-from flint.render.aaa_gpu_particles import AAA_MAX_PARTICLE_EMITTERS
+from flint.render.aaa_clustered_lights import AaaClusterLight
+from flint.render.aaa_gpu_particles import AAA_MAX_PARTICLE_EMITTERS, AaaParticleEmitter
+from flint.render.material_graph import GpuDecalVolume
+from flint.render.plugin import RenderPluginStateResource
 from flint.render.render_world import RenderWorld
 from flint.scene.transform_hierarchy import GlobalTransform, LocalTransform
 from flint.vfx.asset_bank import VfxAssetBank
@@ -75,6 +81,24 @@ struct VfxScreenStateResource(Resource, Copyable, Movable):
         self.active_players = copy.active_players
         self.total_frames_evaluated = copy.total_frames_evaluated
         self.last_degradation_count = copy.last_degradation_count
+
+
+struct VfxRenderQueueResource(Resource, Movable):
+    """Per-frame staged VFX render packets populated in `STAGE_UPDATE` and extracted in `STAGE_LAST`."""
+    comptime RESOURCE_ID: UInt64 = comp_hash64("flint.vfx.VfxRenderQueueResource")
+    var emitters: List[AaaParticleEmitter]
+    var lights: List[AaaClusterLight]
+    var decals: List[GpuDecalVolume]
+
+    def __init__(out self):
+        self.emitters = List[AaaParticleEmitter]()
+        self.lights = List[AaaClusterLight]()
+        self.decals = List[GpuDecalVolume]()
+
+    def clear(mut self):
+        self.emitters.clear()
+        self.lights.clear()
+        self.decals.clear()
 
 
 struct VfxPlayerComponent(Component, Copyable, Movable):
@@ -268,7 +292,9 @@ def _sys_vfx_update(
         st.active_players = 0
         st.last_degradation_count = 0
 
-    var rw_opt = resources.get_ptr_mut[RenderWorld]()
+    var q_opt = resources.get_ptr_mut[VfxRenderQueueResource]()
+    if q_opt:
+        q_opt.value()[unsafe_offset=0].clear()
 
     var mask = world.bit_for[VfxPlayerComponent]()
     var ents = world.query_entities(mask)
@@ -323,15 +349,15 @@ def _sys_vfx_update(
             st.total_frames_evaluated += 1
             st.last_degradation_count += vp.last_degradations
 
-        if rw_opt:
-            ref rw = rw_opt.value()[unsafe_offset=0]
+        if q_opt:
+            ref q = q_opt.value()[unsafe_offset=0]
             for ei in range(len(compiled.emitters)):
-                if len(rw.particle_emitters) < AAA_MAX_PARTICLE_EMITTERS:
-                    rw.particle_emitters.append(compiled.emitters[ei].copy())
+                if len(q.emitters) < AAA_MAX_PARTICLE_EMITTERS:
+                    q.emitters.append(compiled.emitters[ei].copy())
             for li in range(len(compiled.lights)):
-                rw.cluster_lights.append(compiled.lights[li].copy())
+                q.lights.append(compiled.lights[li].copy())
             for di in range(len(compiled.decals)):
-                rw.decals.append(compiled.decals[di].copy())
+                q.decals.append(compiled.decals[di].copy())
 
         # Advance playhead
         var next_t = vp.playhead_sec + dt * max(Float32(0.0), vp.speed)
@@ -347,6 +373,44 @@ def _sys_vfx_update(
             vp.playhead_sec = next_t
 
 
+def _sys_vfx_extract(
+    _world_ptr: Pointer[World, MutAnyOrigin],
+    res_ptr: Pointer[Resources, MutAnyOrigin],
+    _pool_ptr: Pointer[JobPool, MutAnyOrigin],
+    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
+    _ctx: Int,
+):
+    """STAGE_LAST VFX render extraction: feeds `RenderPluginStateResource` (surviving
+    `RenderWorld.clear_frame()` in `flint.render.extract_and_draw`) or populates a standalone
+    `RenderWorld` directly when `RenderPlugin` is not installed."""
+    ref resources = res_ptr[unsafe_offset=0]
+    var q_opt = resources.get_ptr[VfxRenderQueueResource]()
+    if not q_opt:
+        return
+    ref q = q_opt.value()[unsafe_offset=0]
+
+    var rps_opt = resources.get_ptr_mut[RenderPluginStateResource]()
+    if rps_opt:
+        ref rps = rps_opt.value()[unsafe_offset=0]
+        for ei in range(len(q.emitters)):
+            if len(rps.extra_particle_emitters) < AAA_MAX_PARTICLE_EMITTERS:
+                rps.extra_particle_emitters.append(q.emitters[ei].copy())
+        for li in range(len(q.lights)):
+            rps.extra_lights.append(q.lights[li].copy())
+        return
+
+    var rw_opt = resources.get_ptr_mut[RenderWorld]()
+    if rw_opt:
+        ref rw = rw_opt.value()[unsafe_offset=0]
+        for ei in range(len(q.emitters)):
+            if len(rw.particle_emitters) < AAA_MAX_PARTICLE_EMITTERS:
+                rw.particle_emitters.append(q.emitters[ei].copy())
+        for li in range(len(q.lights)):
+            rw.cluster_lights.append(q.lights[li].copy())
+        for di in range(len(q.decals)):
+            rw.decals.append(q.decals[di].copy())
+
+
 def _has_vfx_system(app: EngineApp, stage: Int, name: StaticString) -> Bool:
     ref sys = app.schedule.stages[stage].systems
     for i in range(len(sys)):
@@ -360,7 +424,8 @@ def register_vfx_components(mut world: World):
 
 
 struct VfxPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
-    """Registers `VfxPlayerComponent`, `VfxBankResource`, `VfxScreenStateResource`, and `flint.vfx.update`."""
+    """Registers `VfxPlayerComponent`, `VfxBankResource`, `VfxScreenStateResource`, `VfxRenderQueueResource`,
+    `flint.vfx.update` (`STAGE_UPDATE`), and `flint.vfx.extract` (`STAGE_LAST`)."""
 
     def __init__(out self):
         pass
@@ -371,6 +436,8 @@ struct VfxPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
             app.insert_resource[VfxBankResource](VfxBankResource())
         if not app.resources.has[VfxScreenStateResource]():
             app.insert_resource[VfxScreenStateResource](VfxScreenStateResource())
+        if not app.resources.has[VfxRenderQueueResource]():
+            app.insert_resource[VfxRenderQueueResource](VfxRenderQueueResource())
 
         var b_vfx = app.world.bit_for[VfxPlayerComponent]()
         var b_gt = app.world.bit_for[GlobalTransform]()
@@ -384,7 +451,7 @@ struct VfxPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
             r_reads.append(AnimAssetCache.RESOURCE_ID)
             var r_writes = List[UInt64]()
             r_writes.append(VfxScreenStateResource.RESOURCE_ID)
-            r_writes.append(RenderWorld.RESOURCE_ID)
+            r_writes.append(VfxRenderQueueResource.RESOURCE_ID)
             _ = app.add_system(
                 STAGE_UPDATE,
                 "flint.vfx.update",
@@ -394,4 +461,20 @@ struct VfxPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
                 exclusive=False,
                 res_reads=r_reads,
                 res_writes=r_writes,
+            )
+
+        if not _has_vfx_system(app, STAGE_LAST, "flint.vfx.extract"):
+            var ex_reads = List[UInt64]()
+            ex_reads.append(VfxRenderQueueResource.RESOURCE_ID)
+            var ex_writes = List[UInt64]()
+            ex_writes.append(RenderPluginStateResource.RESOURCE_ID)
+            ex_writes.append(RenderWorld.RESOURCE_ID)
+            _ = app.add_system_before_name(
+                STAGE_LAST,
+                "flint.vfx.extract",
+                "flint.render.extract_and_draw",
+                _sys_vfx_extract,
+                exclusive=False,
+                res_reads=ex_reads,
+                res_writes=ex_writes,
             )

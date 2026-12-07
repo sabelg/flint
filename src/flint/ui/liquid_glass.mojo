@@ -377,10 +377,10 @@ def render_glass_lens_rgba(
         return out^
 
     var blurred = _box_blur_argb(backdrop, width, height, mat.blur_radius_px)
-    # Note: theme rgba8 packs R in low byte (ABGR); extract R/G/B cleanly
-    var tr = Float32(mat.tint_rgba & UInt32(0xFF))
+    # Theme `rgba8` packs Flint `0xAARRGGBB` (`R=[16:23], G=[8:15], B=[0:7]`)
+    var tr = Float32((mat.tint_rgba >> UInt32(16)) & UInt32(0xFF))
     var tg = Float32((mat.tint_rgba >> UInt32(8)) & UInt32(0xFF))
-    var tb = Float32((mat.tint_rgba >> UInt32(16)) & UInt32(0xFF))
+    var tb = Float32(mat.tint_rgba & UInt32(0xFF))
 
     for y in range(height):
         var py = Float32(y) + Float32(0.5)

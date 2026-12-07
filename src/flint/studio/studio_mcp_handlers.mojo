@@ -4731,7 +4731,7 @@ struct McpServerV2(Movable, McpTransportHandler):
         if tool_name == "studio.expert_prompt":
             var prompt_name = doc.text(doc.object_get(args_node, "name"), "")
             var scale_query = doc.text(doc.object_get(args_node, "scale_query"), "")
-            var prompt_json = String("null")
+            var prompt_json: String
             if prompt_name.byte_length() > 0:
                 var pr_res = get_expert_prompt(prompt_name)
                 if not pr_res[0]:
@@ -11522,7 +11522,11 @@ struct McpServerV2(Movable, McpTransportHandler):
             mcp_tool_is_mutating(tname)
             or _studio2_tool_is_mutating(tname)
             or (
-                (tname == "render.capture_viewport" or tname == "render.capture_multiview")
+                (
+                    tname == "render.capture_viewport"
+                    or tname == "render.capture_multiview"
+                    or tname == "render.capture_turntable_gif"
+                )
                 and _capture_writes_outside_scratch(self.workspace_root, doc, args_node)
             )
         )

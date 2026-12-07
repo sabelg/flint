@@ -221,6 +221,14 @@ is_binary_fresh() {
         hit="$(find "$(dirname "$src")" \( -name '*.mojo' -o -type d \) -newer "$out" -print -quit)"
         [[ -n "$hit" ]] && return 1
     fi
+    # Check installed `.flint/packages` (flint-lock.toml / flint pkg) mtimes so package updates trigger rebuilds.
+    local pkg_dir
+    for pkg_dir in "${CALLER_PWD}/.flint/packages" "${ROOT}/.flint/packages"; do
+        if [[ -d "$pkg_dir" ]]; then
+            hit="$(find "$pkg_dir" -name '*.mojo' -newer "$out" -print -quit 2>/dev/null || true)"
+            [[ -n "$hit" ]] && return 1
+        fi
+    done
     return 0
 }
 
@@ -255,6 +263,19 @@ compile_mojo() {
         [[ "$rel_extra" == "${ROOT}/"* ]] && rel_extra="${rel_extra#${ROOT}/}"
         inc_args+=("-I" "$rel_extra")
     fi
+    # Auto-wire installed pure-Mojo packages (`flint pkg add` / `flint-lock.toml` -> `.flint/packages`).
+    local added_pkg_dirs=""
+    local cand_pkg
+    for cand_pkg in "${CALLER_PWD}/.flint/packages" "${ROOT}/.flint/packages"; do
+        if [[ -d "$cand_pkg" ]]; then
+            local rel_pkg="$cand_pkg"
+            [[ "$rel_pkg" == "${ROOT}/"* ]] && rel_pkg="${rel_pkg#${ROOT}/}"
+            if [[ ":${added_pkg_dirs}:" != *":${rel_pkg}:"* ]]; then
+                inc_args+=("-I" "$rel_pkg")
+                added_pkg_dirs="${added_pkg_dirs}:${rel_pkg}"
+            fi
+        fi
+    done
     local build_src="$src"
     if [[ "${FLINT_STRIP_SOURCE_PATHS:-0}" == "1" && "$src" == "${ROOT}/"* ]]; then
         local rel_entry="${src#${ROOT}/}"
@@ -391,6 +412,11 @@ cmd_build() {
             build_outs+=("${ROOT}/build/flint-cinderfall")
             build_labels+=("examples/cinderfall/main.mojo -> build/flint-cinderfall")
         fi
+    fi
+    if [[ "$target" == "all" || "$target" == "model" ]]; then
+        build_srcs+=("${ROOT}/examples/model/main.mojo")
+        build_outs+=("${ROOT}/build/flint-model")
+        build_labels+=("examples/model/main.mojo -> build/flint-model")
     fi
     if [[ "$target" == "all" || "$target" == "studio" ]]; then
         if [[ -f "${ROOT}/examples/studio/main.mojo" ]]; then
@@ -1568,6 +1594,10 @@ cmd_gate() {
     echo "[Flint Gate] Live-CLI check: flint-relay --udp-port 0 --ws-port 0 --ws-bridge --max-ticks 5..."
     "${ROOT}/build/flint-relay" --udp-port 0 --ws-port 0 --ws-bridge --max-ticks 5
     cmd_build all
+    compile_mojo "${ROOT}/tools/render_sequence.mojo" "${ROOT}/build/flint-render-sequence"
+    python3 "${ROOT}/tools/test_render_sequence.py"
+    python3 "${ROOT}/tools/test_model_workshop.py"
+    python3 "${ROOT}/tests/test_studio_model_workshop.py" "${ROOT}/build/flint-studio"
     local w2_suite
     for w2_suite in \
         test_flint_v5_bet_w2a_studio \
@@ -4058,15 +4088,98 @@ cmd_sketch() {
     done
 }
 
+cmd_clean() {
+    local clean_all=0
+    local dry_run=0
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --all|-a) clean_all=1; shift ;;
+            --dry-run|-n) dry_run=1; shift ;;
+            -h|--help)
+                echo "Usage: bash tools/flint.sh clean [--all] [--dry-run]"
+                echo "  Removes build/.flint-link-* staging directories, stale test/engine binaries, and .opt sidecars."
+                echo "  --all      Remove the entire build/ directory."
+                echo "  --dry-run  Print paths that would be removed without deleting."
+                return 0
+                ;;
+            *)
+                echo "[Flint Clean] ERROR: Unknown option '$1' (expected --all, --dry-run, or --help)." >&2
+                return 2
+                ;;
+        esac
+    done
+
+    local build_dir="${ROOT}/build"
+    if [[ ! -d "$build_dir" ]]; then
+        echo "[Flint Clean] Nothing to clean (${build_dir} does not exist)."
+        return 0
+    fi
+
+    if [[ "$clean_all" -eq 1 ]]; then
+        if [[ "$dry_run" -eq 1 ]]; then
+            echo "[Flint Clean] (dry-run) Would remove: ${build_dir}"
+        else
+            rm -rf "$build_dir"
+            echo "[Flint Clean] Removed ${build_dir}."
+        fi
+        return 0
+    fi
+
+    local targets=()
+    local p
+    shopt -s nullglob dotglob
+    for p in \
+        "${build_dir}"/.flint-link-* \
+        "${build_dir}"/.flint-cli-link-* \
+        "${build_dir}"/.flint-stamp-* \
+        "${build_dir}"/.e2e_opaque_* \
+        "${build_dir}"/flint-* \
+        "${build_dir}"/e2e_opaque_* \
+        "${build_dir}"/*.opt \
+        "${build_dir}"/v5 \
+        "${build_dir}"/studio-tests \
+        "${build_dir}"/studio-tests-o3 \
+        "${build_dir}"/lab \
+        "${build_dir}"/e2e_studio \
+        "${build_dir}"/e2e_creative_3d \
+        "${build_dir}"/shots \
+        "${build_dir}"/cook_cache; do
+        [[ -e "$p" || -L "$p" ]] && targets+=("$p")
+    done
+    shopt -u nullglob dotglob
+
+    if [[ "${#targets[@]}" -eq 0 ]]; then
+        echo "[Flint Clean] Nothing to clean in ${build_dir}."
+        return 0
+    fi
+    if [[ "$dry_run" -eq 1 ]]; then
+        echo "[Flint Clean] (dry-run) Would remove ${#targets[@]} item(s) under build/:"
+        for p in "${targets[@]}"; do
+            echo "  - ${p#${ROOT}/}"
+        done
+        return 0
+    fi
+    rm -rf "${targets[@]}"
+    echo "[Flint Clean] Removed ${#targets[@]} stale build artifact(s) under build/."
+}
+
 subcmd="${1:-help}"
 shift || true
 case "$subcmd" in
     sync)    cmd_sync "$@" ;;
     build)   cmd_build "$@" ;;
+    clean)   cmd_clean "$@" ;;
     run)     cmd_run "$@" ;;
     sketch)  cmd_sketch "$@" ;;
     gameplay-so) cmd_gameplay_so "$@" ;;
     character-course) cmd_character_course "$@" ;;
+    model)
+        resolve_mojo
+        write_build_stamp "$MOJO_BIN"
+        compile_mojo "${ROOT}/examples/model/main.mojo" "${ROOT}/build/flint-model" >&2
+        cd "$CALLER_PWD"
+        exec "${ROOT}/build/flint-model" "$@"
+        ;;
     fern)
         resolve_mojo
         write_build_stamp "$MOJO_BIN"
@@ -4088,12 +4201,20 @@ case "$subcmd" in
     kms3d)   cmd_kms3d "$@" ;;
     preview) cmd_preview "$@" ;;
     cycles)  cmd_cycles "$@" ;;
+    render-sequence)
+        resolve_mojo
+        write_build_stamp "$MOJO_BIN"
+        compile_mojo "${ROOT}/tools/render_sequence.mojo" "${ROOT}/build/flint-render-sequence" >&2
+        cd "$CALLER_PWD"
+        exec python3 "${ROOT}/tools/render_sequence.py" "${ROOT}/build/flint-render-sequence" "$@"
+        ;;
     shot)    cmd_shot "$@" ;;
     gate)    cmd_gate "$@" ;;
     new)     cmd_new "$@" ;;
     *)
         echo "Flint Engine v5 CLI (Pure Mojo 1.2)"
         echo "Usage: bash tools/flint.sh <command>"
+        echo "  render-sequence JOB.json OUTPUT [--sample FRAME ... | --frames-only]"
         echo ""
         echo "Commands:"
         echo "  doctor               Check Mojo 1.2 toolchain, Vulkan ICD, Wayland/X11/KMS, Audio, evdev & inotify"
@@ -4108,6 +4229,7 @@ case "$subcmd" in
         echo "  studio [...]         Launch the visual editor, or use --motion / --combat / --room PRESET.json"
         echo "  mcp [...]            Build and launch Flint Studio headless MCP v2 stdio server"
         echo "  build [target] [--force] [-j N] Compile standalone targets (or flint.toml project) with incremental skip"
+        echo "  clean [--all] [--dry-run]       Remove build/.flint-link-* staging dirs and stale build outputs"
         echo "  gameplay-so [--fast|--debug|--release] [--out path.so]  Compile hot-reloadable gameplay .so plugin"
         echo "  run [...]            Build and run a scaffolded game project using flint.toml [project] entry"
         echo "  test [unit|e2e|v5|studio|--check-orphans] Build and run standalone Flint Engine verification suites"
@@ -4121,6 +4243,7 @@ case "$subcmd" in
         echo "  sketch <art.mojo>    Hot-reload creative sketch (.so) with persistent window/camera/tweaks"
         echo "  preview <program>    Live preview: rebuild on save and swap window (spark|world|studio|cycles|emberwell|cinderfall|file|dir)"
         echo "  character-course [--capture|--frames|--recovery-bench]   Play, capture or benchmark the character"
+        echo "  model RECIPE         Inspect and export a model recipe (--help for options)"
         echo "  fern IMAGE PREFIX    Bake an upright frond into near, medium and far GLBs"
         echo "  world [--shots]      Launch 512m x 512m AAA Vulkan Open-World sandbox"
         echo "  world --check-recovery [pack]  Verify 28 bridge falls and checkpoint round trips on CPU"

@@ -5,6 +5,8 @@
 .codex-attachments/
 chrome-profile/
 chrome.log
+output/
+.ruff_cache/
 *.egg-info
 *.pyc
 __pycache__/

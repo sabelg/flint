@@ -55,6 +55,9 @@ comptime REMOVAL_EVENT_SOFT_CAP: Int = 65536
 comptime DespawnHookFn = def(Int, Entity) thin -> None
 """Called as `hook(world_addr, entity)` at the start of `World.despawn`, while `entity` is still alive."""
 
+comptime ComponentHookFn = def(Int, Entity, Int) thin -> None
+"""Called as `hook(world_addr, entity, comp_type_id)` on component addition (`on_add`) or removal (`on_remove`)."""
+
 comptime WORLD_BLOB_TAG: UInt32 = 0x32534345  # "ECS2"
 comptime WORLD_BLOB_VERSION: Int = 3
 
@@ -2175,6 +2178,13 @@ struct World(Movable):
     # Pre-despawn hooks (e.g. transform hierarchy link repair), deduplicated by key.
     var _despawn_hooks: List[DespawnHookFn]
     var _despawn_hook_keys: List[UInt64]
+    # Per-component lifecycle hooks (`on_add` / `on_remove`), deduplicated by `(tid, key)`.
+    var _on_add_hooks: List[ComponentHookFn]
+    var _on_add_tids: List[Int]
+    var _on_add_keys: List[UInt64]
+    var _on_remove_hooks: List[ComponentHookFn]
+    var _on_remove_tids: List[Int]
+    var _on_remove_keys: List[UInt64]
 
     def __init__(out self, chunk_rows: Int = DEFAULT_CHUNK_ROWS):
         self.entities = List[EntityRecord]()
@@ -2203,6 +2213,12 @@ struct World(Movable):
         self.track_removals = True
         self._despawn_hooks = List[DespawnHookFn]()
         self._despawn_hook_keys = List[UInt64]()
+        self._on_add_hooks = List[ComponentHookFn]()
+        self._on_add_tids = List[Int]()
+        self._on_add_keys = List[UInt64]()
+        self._on_remove_hooks = List[ComponentHookFn]()
+        self._on_remove_tids = List[Int]()
+        self._on_remove_keys = List[UInt64]()
 
     def __deinit__(deinit self):
         self._drop_all_live_components()
@@ -2429,6 +2445,117 @@ struct World(Movable):
             self.table_comp_mask.set(tid)
         self._index_component_hash(comp_hash, tid)
         return tid
+
+    def migrate_pod_component(
+        mut self,
+        tid: Int,
+        new_byte_size: Int,
+        new_alignment: Int,
+        src_offsets: List[Int],
+        dst_offsets: List[Int],
+        field_sizes: List[Int],
+    ) -> Int:
+        """Migrates a registered trivial-POD component `tid` to `(new_byte_size, new_alignment)`
+        in-place across all live archetypes or sparse sets, remapping matching fields by offset
+        and zero-initializing new fields. Returns number of live entities migrated, or `-1` on error."""
+        if tid < 0 or tid >= len(self.components):
+            return -1
+        var old_info = self.components[tid]
+        if not old_info.is_trivial_pod:
+            return -1
+        var old_sz = old_info.byte_size
+        var new_sz = max(0, new_byte_size)
+        var new_aln = max(1, new_alignment)
+        var n_maps = min(len(src_offsets), min(len(dst_offsets), len(field_sizes)))
+        var migrated = 0
+
+        if old_info.storage_mode == STORAGE_SPARSE:
+            var sidx = self.comp_to_sparse[tid]
+            if sidx >= 0 and sidx < len(self.sparse_sets):
+                ref sset = self.sparse_sets[sidx]
+                var live_n = len(sset.dense_entities)
+                var old_ptr = sset.data_ptr
+                var new_ptr = 0
+                var new_cap = 0
+                var new_bytes = 0
+                if new_sz > 0 and live_n > 0:
+                    new_cap = max(64, live_n)
+                    new_bytes = ((new_cap * new_sz) + (CHUNK_ALIGN - 1)) & ~(CHUNK_ALIGN - 1)
+                    new_ptr = external_call["aligned_alloc", Int](CHUNK_ALIGN, new_bytes)
+                    if new_ptr == 0:
+                        return -1
+                    _ = external_call["memset", Int](new_ptr, Int32(0), new_bytes)
+                    if old_ptr != 0 and old_sz > 0:
+                        for r in range(live_n):
+                            var s_row = old_ptr + r * old_sz
+                            var d_row = new_ptr + r * new_sz
+                            for fi in range(n_maps):
+                                var fs = field_sizes[fi]
+                                var so = src_offsets[fi]
+                                var do_ = dst_offsets[fi]
+                                if fs > 0 and so >= 0 and so + fs <= old_sz and do_ >= 0 and do_ + fs <= new_sz:
+                                    _ = external_call["memcpy", Int](d_row + do_, s_row + so, fs)
+                    migrated = live_n
+                if old_ptr != 0:
+                    external_call["free", NoneType](old_ptr)
+                sset.data_ptr = new_ptr
+                sset.data_capacity = new_cap
+                sset.elem_size = new_sz
+                sset.charge = MemCharge(MEM_ENTITIES, new_bytes)
+        else:
+            for a in range(len(self.archetypes)):
+                var col_idx = self.archetypes[a].col_index(tid)
+                if col_idx < 0:
+                    continue
+                self.archetypes[a].col_elem_sizes[col_idx] = new_sz
+                var num_chunks = len(self.archetypes[a].chunks)
+                var num_cols = len(self.archetypes[a].comp_type_ids)
+                for ch_i in range(num_chunks):
+                    var new_chunk = ArchetypeChunk(
+                        self.archetypes[a].comp_type_ids,
+                        self.archetypes[a].col_elem_sizes,
+                        self.archetypes[a].chunk_rows,
+                    )
+                    if new_chunk.slab_ptr == 0 and new_sz > 0:
+                        return -1
+                    ref old_ch = self.archetypes[a].chunks[ch_i]
+                    var cnt = old_ch.count
+                    new_chunk.count = cnt
+                    for r in range(cnt):
+                        new_chunk.entities.append(old_ch.entities[r])
+                    for c in range(num_cols):
+                        var c_tid = self.archetypes[a].comp_type_ids[c]
+                        var c_info = self.components[c_tid]
+                        var src_col = old_ch.column_ptr(c)
+                        var dst_col = new_chunk.column_ptr(c)
+                        if c == col_idx:
+                            if src_col != 0 and dst_col != 0 and old_sz > 0 and new_sz > 0:
+                                for r in range(cnt):
+                                    var s_row = src_col + r * old_sz
+                                    var d_row = dst_col + r * new_sz
+                                    for fi in range(n_maps):
+                                        var fs = field_sizes[fi]
+                                        var so = src_offsets[fi]
+                                        var do_ = dst_offsets[fi]
+                                        if fs > 0 and so >= 0 and so + fs <= old_sz and do_ >= 0 and do_ + fs <= new_sz:
+                                            _ = external_call["memcpy", Int](d_row + do_, s_row + so, fs)
+                        else:
+                            if c_info.byte_size > 0 and src_col != 0 and dst_col != 0:
+                                for r in range(cnt):
+                                    c_info.move_at(
+                                        dst_col + r * c_info.byte_size,
+                                        src_col + r * c_info.byte_size,
+                                    )
+                    var n_ticks = min(len(old_ch.changed_ticks), len(new_chunk.changed_ticks))
+                    for ti in range(n_ticks):
+                        new_chunk.changed_ticks[ti] = old_ch.changed_ticks[ti]
+                    old_ch.count = 0
+                    self.archetypes[a].chunks[ch_i] = new_chunk^
+                    migrated += cnt
+
+        self.components[tid].byte_size = new_sz
+        self.components[tid].alignment = new_aln
+        return migrated
 
     def _prepare_raw_pod_dst(mut self, entity: Entity, tid: Int) -> Tuple[Bool, Int]:
         """Allocates or prepares destination cell for POD component `tid` on `entity`, returning `(ok, dst_ptr)`."""
@@ -2690,6 +2817,50 @@ struct World(Movable):
                 return True
         return False
 
+    def register_on_add_hook[C: Component](mut self, key: UInt64, hook: ComponentHookFn):
+        """Registers an `on_add` lifecycle callback for component `C`, deduplicated by `(C, key)`."""
+        var tid = self.register_component[C]()
+        if tid < 0:
+            return
+        for i in range(len(self._on_add_keys)):
+            if self._on_add_tids[i] == tid and self._on_add_keys[i] == key:
+                return
+        self._on_add_hooks.append(hook)
+        self._on_add_tids.append(tid)
+        self._on_add_keys.append(key)
+
+    def register_on_remove_hook[C: Component](mut self, key: UInt64, hook: ComponentHookFn):
+        """Registers an `on_remove` lifecycle callback for component `C`, deduplicated by `(C, key)`."""
+        var tid = self.register_component[C]()
+        if tid < 0:
+            return
+        for i in range(len(self._on_remove_keys)):
+            if self._on_remove_tids[i] == tid and self._on_remove_keys[i] == key:
+                return
+        self._on_remove_hooks.append(hook)
+        self._on_remove_tids.append(tid)
+        self._on_remove_keys.append(key)
+
+    @always_inline
+    def _fire_on_add(mut self, entity: Entity, tid: Int):
+        if len(self._on_add_hooks) == 0:
+            return
+        var self_addr = Int(Pointer(to=self))
+        for i in range(len(self._on_add_hooks)):
+            if self._on_add_tids[i] == tid:
+                var hook = self._on_add_hooks[i]
+                hook(self_addr, entity, tid)
+
+    @always_inline
+    def _fire_on_remove(mut self, entity: Entity, tid: Int):
+        if len(self._on_remove_hooks) == 0:
+            return
+        var self_addr = Int(Pointer(to=self))
+        for i in range(len(self._on_remove_hooks)):
+            if self._on_remove_tids[i] == tid:
+                var hook = self._on_remove_hooks[i]
+                hook(self_addr, entity, tid)
+
     def despawn(mut self, entity: Entity) -> Bool:
         if not self.is_alive(entity):
             return False
@@ -2698,6 +2869,25 @@ struct World(Movable):
             for h in range(len(self._despawn_hooks)):
                 var hook = self._despawn_hooks[h]
                 hook(self_addr, entity)
+            if not self.is_alive(entity):
+                return False
+        if len(self._on_remove_hooks) > 0:
+            var idx0 = Int(entity.index)
+            var arch0 = Int(self.entities[idx0].archetype_id)
+            var smask0 = self.entities[idx0].sparse_mask.copy()
+            var n_tids = len(self.archetypes[arch0].comp_type_ids)
+            var rem_tids = List[Int](capacity=n_tids)
+            for c in range(n_tids):
+                rem_tids.append(self.archetypes[arch0].comp_type_ids[c])
+            for c in range(len(rem_tids)):
+                self._fire_on_remove(entity, rem_tids[c])
+            var wc0 = smask0.trimmed_word_count()
+            for wi in range(wc0):
+                var w = smask0.word_at(wi)
+                while w != 0:
+                    var stid = wi * 64 + _ctz64(w)
+                    w &= w - 1
+                    self._fire_on_remove(entity, stid)
             if not self.is_alive(entity):
                 return False
         var idx = Int(entity.index)
@@ -2844,6 +3034,7 @@ struct World(Movable):
         var idx = Int(entity.index)
 
         if C.STORAGE_MODE == STORAGE_SPARSE:
+            var was_present = self.entities[idx].sparse_mask.test(tid)
             var sidx = self.comp_to_sparse[tid]
             var info = self.components[tid]
             var dst_ptr = self.sparse_sets[sidx].insert_uninit(entity, info, self.current_tick)
@@ -2855,6 +3046,8 @@ struct World(Movable):
             else:
                 _ = value^
             self.entities[idx].sparse_mask.set(tid)
+            if not was_present:
+                self._fire_on_add(entity, tid)
             return True
 
         var src_arch = Int(self.entities[idx].archetype_id)
@@ -2886,6 +3079,7 @@ struct World(Movable):
         else:
             _ = value^
         self.archetypes[dst_arch].chunks[dst_loc[0]].mark_changed(dst_col, dst_loc[1], self.current_tick)
+        self._fire_on_add(entity, tid)
         return True
 
     def remove_by_type_id(mut self, entity: Entity, tid: Int) -> Bool:
@@ -2896,6 +3090,10 @@ struct World(Movable):
         if info.storage_mode == STORAGE_SPARSE:
             if not self.entities[idx].sparse_mask.test(tid):
                 return False
+            self._fire_on_remove(entity, tid)
+            if not self.is_alive(entity) or not self.entities[Int(entity.index)].sparse_mask.test(tid):
+                return False
+            idx = Int(entity.index)
             self.entities[idx].sparse_mask.clear(tid)
             var sidx = self.comp_to_sparse[tid]
             var removed_ok = self.sparse_sets[sidx].remove(entity.index, info)
@@ -2904,6 +3102,13 @@ struct World(Movable):
             return removed_ok
 
         var src_arch = Int(self.entities[idx].archetype_id)
+        if not self.archetypes[src_arch].table_mask.test(tid):
+            return False
+        self._fire_on_remove(entity, tid)
+        if not self.is_alive(entity):
+            return False
+        idx = Int(entity.index)
+        src_arch = Int(self.entities[idx].archetype_id)
         var src_ch = Int(self.entities[idx].chunk_idx)
         var src_row = Int(self.entities[idx].row_in_chunk)
         if not self.archetypes[src_arch].table_mask.test(tid):
@@ -3898,6 +4103,12 @@ struct World(Movable):
         out._desp_prev = self._desp_prev.copy()
         out._despawn_hooks = self._despawn_hooks.copy()
         out._despawn_hook_keys = self._despawn_hook_keys.copy()
+        out._on_add_hooks = self._on_add_hooks.copy()
+        out._on_add_tids = self._on_add_tids.copy()
+        out._on_add_keys = self._on_add_keys.copy()
+        out._on_remove_hooks = self._on_remove_hooks.copy()
+        out._on_remove_tids = self._on_remove_tids.copy()
+        out._on_remove_keys = self._on_remove_keys.copy()
         out.archetypes.clear()
         for a in range(len(self.archetypes)):
             ref src = self.archetypes[a]

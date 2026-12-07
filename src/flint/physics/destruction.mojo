@@ -377,6 +377,7 @@ struct VoronoiShard(Copyable, Movable):
     var anchored: Bool
     var detached: Bool
     var body_id: Int
+    var static_body_id: Int
 
     def __init__(out self, shard_id: Int = 0):
         self.shard_id = shard_id
@@ -391,6 +392,7 @@ struct VoronoiShard(Copyable, Movable):
         self.anchored = False
         self.detached = False
         self.body_id = -1
+        self.static_body_id = -1
 
 
 struct FractureCluster(Copyable, Movable):
@@ -506,11 +508,20 @@ struct FractureCluster(Copyable, Movable):
             if self.shards[i].detached or supported[i]:
                 continue
             self.shards[i].detached = True
+            # Remove any static standing-shard proxy collider before spawning its dynamic hull
+            if self.shards[i].static_body_id >= 0:
+                var old_slot = physics.find_slot_by_id_any(self.shards[i].static_body_id)
+                if old_slot >= 0:
+                    physics.remove_body(old_slot)
+                self.shards[i].static_body_id = -1
             # Spawn dynamic RigidBody with exact shard ConvexHull and preserved mass/inertia
             var com = self.shards[i].center_of_mass
             var mass = max(Float32(0.05), self.shards[i].mass)
             var body_slot = physics.add_convex_hull(com, self.shards[i].hull, mass)
-            self.shards[i].body_id = body_slot
+            if body_slot >= 0 and body_slot < len(physics.bodies):
+                self.shards[i].body_id = physics.bodies[body_slot].id
+            else:
+                self.shards[i].body_id = -1
 
             var rel = com - origin
             var dist = max(Float32(0.15), rel.length())
@@ -846,7 +857,7 @@ struct DestructibleComponent(SerializableComponent):
     comptime STORAGE_MODE: Int = STORAGE_TABLE
     comptime SCHEMA_NAME: StaticString = "DestructibleComponent"
     comptime SCHEMA_FOURCC: UInt32 = fourcc("PDST")
-    comptime SCHEMA_VERSION: Int = 1
+    comptime SCHEMA_VERSION: Int = 2
 
     var half_extents: Vec3
     var num_sites: Int
@@ -859,6 +870,7 @@ struct DestructibleComponent(SerializableComponent):
     var intact: Bool
     var fractured: Bool
     var cluster_initialized: Bool
+    var cluster_origin: Vec3
     var cluster: FractureCluster
 
     def __init__(
@@ -887,11 +899,13 @@ struct DestructibleComponent(SerializableComponent):
         self.intact = True
         self.fractured = False
         self.cluster_initialized = False
+        self.cluster_origin = Vec3()
         self.cluster = FractureCluster(self.density, self.tensile_strength, self.foley_material_id)
 
     def ensure_cluster(mut self, world_center: Vec3):
         if self.cluster_initialized and len(self.cluster.shards) > 0:
             return
+        self.cluster_origin = world_center
         self.cluster = fracture_box_voronoi(
             world_center - self.half_extents,
             world_center + self.half_extents,
@@ -914,10 +928,21 @@ struct DestructibleComponent(SerializableComponent):
         out.integer(self.shard_material_id)
         out.boolean(self.intact)
         out.boolean(self.fractured)
+        var has_state = self.cluster_initialized and len(self.cluster.shards) > 0
+        out.boolean(has_state)
+        if has_state:
+            out.vec3(self.cluster_origin)
+            out.integer(len(self.cluster.shards))
+            for i in range(len(self.cluster.shards)):
+                out.boolean(self.cluster.shards[i].detached)
+                out.boolean(self.cluster.shards[i].anchored)
+            out.integer(len(self.cluster.bonds))
+            for i in range(len(self.cluster.bonds)):
+                out.boolean(self.cluster.bonds[i].broken)
+                out.f32(self.cluster.bonds[i].accumulated_stress)
 
     @staticmethod
     def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
-        _ = version
         var he = reader.vec3()
         var ns = reader.integer()
         var den = reader.f32()
@@ -933,6 +958,27 @@ struct DestructibleComponent(SerializableComponent):
         var out = Self(he, ns, den, ts, it, sd, fm, sm)
         out.intact = intact
         out.fractured = frac
+        if version >= 2:
+            var has_state = reader.boolean()
+            if has_state:
+                var origin = reader.vec3()
+                var n_shards = reader.integer()
+                out.ensure_cluster(origin)
+                for i in range(n_shards):
+                    var det = reader.boolean()
+                    var anc = reader.boolean()
+                    if i < len(out.cluster.shards):
+                        out.cluster.shards[i].detached = det
+                        out.cluster.shards[i].anchored = anc
+                var n_bonds = reader.integer()
+                for i in range(n_bonds):
+                    var brk = reader.boolean()
+                    var acc = reader.f32()
+                    if i < len(out.cluster.bonds):
+                        out.cluster.bonds[i].broken = brk
+                        out.cluster.bonds[i].accumulated_stress = acc
+            if reader.failed:
+                raise Error("DestructibleComponent: truncated v2 cluster state")
         return out^
 
     def write_json(self) -> String:

@@ -12,7 +12,8 @@
     `l_bracket`, `polysolid_room`.
 """
 from std.collections import Dict, List
-from std.math import abs, cos, max, min, sin, sqrt
+from std.math import abs, cos, isfinite, max, min, sin, sqrt
+from std.memory import bitcast
 
 from flint.assets.model import NativeMesh
 from flint.core.math import Quat, Vec2, Vec3
@@ -236,13 +237,26 @@ def _compute_loop_normal(verts: List[Vec3], loop: List[Int]) -> Vec3:
     return v * (Float32(1.0) / l) if l > Float32(1e-9) else Vec3(0.0, 1.0, 0.0)
 
 
+@always_inline
+def _splitmix64(x: UInt64) -> UInt64:
+    var z = x + UInt64(0x9E3779B97F4A7C15)
+    z = (z ^ (z >> UInt64(30))) * UInt64(0xBF58476D1CE4E5B9)
+    z = (z ^ (z >> UInt64(27))) * UInt64(0x94D049BB133111EB)
+    return z ^ (z >> UInt64(31))
+
+
 def _weld_key(p: Vec3) -> UInt64:
-    """Quantizes position to 0.01mm grid (`1e-5` m) for exact shared-vertex B-Rep welding."""
+    """Quantizes position to 0.01mm grid (`1e-5` m) and hashes full `Int64` coords via SplitMix64."""
     var s = Float64(100000.0)
-    var ix = Int(Float64(p.x) * s + (0.5 if p.x >= Float32(0.0) else -0.5)) + 1048576
-    var iy = Int(Float64(p.y) * s + (0.5 if p.y >= Float32(0.0) else -0.5)) + 1048576
-    var iz = Int(Float64(p.z) * s + (0.5 if p.z >= Float32(0.0) else -0.5)) + 1048576
-    return (UInt64(ix & 0x1FFFFF) << 42) | (UInt64(iy & 0x1FFFFF) << 21) | UInt64(iz & 0x1FFFFF)
+    var px = Float64(p.x) if isfinite(p.x) else 0.0
+    var py = Float64(p.y) if isfinite(p.y) else 0.0
+    var pz = Float64(p.z) if isfinite(p.z) else 0.0
+    var ix = Int64(px * s + (0.5 if px >= 0.0 else -0.5))
+    var iy = Int64(py * s + (0.5 if py >= 0.0 else -0.5))
+    var iz = Int64(pz * s + (0.5 if pz >= 0.0 else -0.5))
+    var hx = _splitmix64(bitcast[DType.uint64](ix))
+    var hy = _splitmix64(hx ^ bitcast[DType.uint64](iy) ^ UInt64(0x9E3779B97F4A7C15))
+    return _splitmix64(hy ^ bitcast[DType.uint64](iz) ^ UInt64(0xBF58476D1CE4E5B9))
 
 
 # ---------------------------------------------------------------------------

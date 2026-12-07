@@ -168,6 +168,47 @@ jobs:
       - name: Run Creative 3D e2e tier 1
         run: bash tools/flint.sh test e2e-creative-3d --tier 1 --opt -O1 --jobs 4
 
+      - name: Run Model Workshop & Render Sequence tool tests (Lavapipe Vulkan)
+        run: |
+          for c in /usr/share/vulkan/icd.d/lvp_icd.json /usr/share/vulkan/icd.d/lvp_icd.x86_64.json /usr/share/vulkan/icd.d/lvp_icd.aarch64.json /etc/vulkan/icd.d/lvp_icd.json; do
+            if [ -f "$c" ]; then
+              export VK_ICD_FILENAMES="$c" VK_DRIVER_FILES="$c"
+              break
+            fi
+          done
+          export FLINT_HEADLESS=1
+          if [ -f tools/test_model_workshop.py ]; then
+            bash tools/flint.sh build model
+            python3 tools/test_model_workshop.py
+          fi
+          if [ -f tools/test_render_sequence.py ]; then
+            pixi run mojo build tools/render_sequence.mojo -o build/flint-render-sequence \
+              -I src -O3 --fp-mode contract=off --Werror
+            python3 tools/test_render_sequence.py
+          fi
+
+  tools-web-cli:
+    name: Tools, WebGPU & CLI Publish (Python + JS lint)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Run WebGPU, Publish & CLI Python suites
+        run: |
+          python3 tools/test_bet_g_webgpu.py
+          python3 tools/test_web_dx_publish.py
+          python3 tools/test_flint_pkg.py
+          python3 tools/test_flint_bench.py
+
+      - name: Validate WebGPU & AudioWorklet JavaScript syntax
+        run: |
+          for js in tools/sketch_webgpu.js tools/sketch_webgpu_compute.js tools/sketch_audio_worklet.js tools/flint_forge/forge.js; do
+            if [ -f "$js" ]; then
+              node --check "$js"
+            fi
+          done
+
   gate:
     name: Full gate (self-hosted GPU)
     if: github.event_name == 'workflow_dispatch' && inputs.full_gate

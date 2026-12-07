@@ -20,7 +20,7 @@ Architecture:
 from std.atomic import Atomic
 from std.collections import Dict, List
 from std.ffi import external_call
-from std.math import sin, cos, sqrt, exp, log10, floor, abs, atan2, isnan, isinf, isfinite
+from std.math import sin, cos, tan, sqrt, exp, log10, floor, abs, atan2, isnan, isinf, isfinite
 from std.memory import bitcast
 from std.sys import size_of
 from flint.core.math import Vec3
@@ -177,6 +177,19 @@ comptime AUDIO_BACKEND_NONE: Int = 0
 comptime AUDIO_BACKEND_PULSE: Int = 1
 comptime AUDIO_BACKEND_ALSA: Int = 2
 comptime AUDIO_BACKEND_HEADLESS: Int = 3
+comptime AUDIO_BACKEND_COREAUDIO: Int = 4
+comptime AUDIO_BACKEND_WASAPI: Int = 5
+
+
+def default_platform_audio_backend() -> String:
+    """Returns the native audio output stack selected for the active `CompilationTarget`."""
+    from std.sys.info import CompilationTarget
+    comptime if CompilationTarget.is_macos():
+        return "coreaudio"
+    elif CompilationTarget.is_linux():
+        return "pulse_alsa"
+    else:
+        return "wasapi"
 comptime RECONNECT_BACKOFF_MIN_MS: Int = 100
 comptime RECONNECT_BACKOFF_MAX_MS: Int = 5000
 
@@ -201,6 +214,9 @@ comptime AFLAG_LOOPING: UInt32 = 1 << 0
 comptime AFLAG_SPATIAL: UInt32 = 1 << 1
 comptime AFLAG_DIRECT_STEREO: UInt32 = 1 << 2
 comptime AFLAG_STREAM: UInt32 = 1 << 3  # stream channel index carried in flags bits 8..15
+comptime AFLAG_PRIORITY_SHIFT: UInt32 = 16
+comptime AFLAG_PRIORITY_MASK: UInt32 = 0xFF
+comptime AFLAG_HAS_PRIORITY: UInt32 = 1 << 24
 comptime ASSET_KIND_STREAM: Int = 2
 
 
@@ -452,26 +468,46 @@ struct KWeightedLufsMeter(Copyable, Movable):
     var integrated_samples: Int
 
     def __init__(out self, sample_rate: Int = 48000):
-        # Exact ITU-R BS.1770-4 Table 1 & Table 2 coefficients @ 48,000 Hz
+        # Sample-rate-aware ITU-R BS.1770-4 K-weighting biquad coefficients via
+        # bilinear transform (exact Table 1 & Table 2 match at 48,000 Hz, and
+        # accurate across 44.1 kHz / 88.2 kHz / 96 kHz / arbitrary rates).
+        var fs = Float64(max(8000, sample_rate))
+        var pi_f64 = Float64(3.14159265358979323846)
+
+        # Stage 1: pre-filter high-shelf (+3.99984 dB, f0 = 1681.974 Hz, Q = 0.707175)
+        var f0_pre = Float64(1681.974450955533)
+        var q_pre = Float64(0.7071752369554196)
+        var vh = Float64(1.5848647011308556)  # 10^(3.999843853973347 / 20)
+        var vb = Float64(1.2587209302325617)  # vh^0.4996667741545416
+        var k_pre = tan(pi_f64 * f0_pre / fs)
+        var k_pre2 = k_pre * k_pre
+        var a0_pre = Float64(1.0) + k_pre / q_pre + k_pre2
         var pre = _BiquadF64(
-            1.53512485958697,
-            -2.69169618940638,
-            1.19839281085285,
-            -1.69065929318241,
-            0.73248077421585,
+            (vh + vb * k_pre / q_pre + k_pre2) / a0_pre,
+            Float64(2.0) * (k_pre2 - vh) / a0_pre,
+            (vh - vb * k_pre / q_pre + k_pre2) / a0_pre,
+            Float64(2.0) * (k_pre2 - Float64(1.0)) / a0_pre,
+            (Float64(1.0) - k_pre / q_pre + k_pre2) / a0_pre,
         )
+
+        # Stage 2: RLB 2nd-order high-pass (f0 = 38.135 Hz, Q = 0.500327)
+        var f0_rlb = Float64(38.13547087602444)
+        var q_rlb = Float64(0.5003270373238773)
+        var k_rlb = tan(pi_f64 * f0_rlb / fs)
+        var k_rlb2 = k_rlb * k_rlb
+        var a0_rlb = Float64(1.0) + k_rlb / q_rlb + k_rlb2
         var rlb = _BiquadF64(
-            1.0,
-            -2.0,
-            1.0,
-            -1.99004745483398,
-            0.99007225036621,
+            Float64(1.0),
+            Float64(-2.0),
+            Float64(1.0),
+            Float64(2.0) * (k_rlb2 - Float64(1.0)) / a0_rlb,
+            (Float64(1.0) - k_rlb / q_rlb + k_rlb2) / a0_rlb,
         )
         self.pre_l = pre
         self.pre_r = pre
         self.rlb_l = rlb
         self.rlb_r = rlb
-        self.block_frames_target = max(64, sample_rate // 40)  # 25 ms sub-blocks
+        self.block_frames_target = max(64, max(8000, sample_rate) // 40)  # 25 ms sub-blocks
         self.cur_block_frames = 0
         self.cur_sum_l = 0.0
         self.cur_sum_r = 0.0
@@ -818,6 +854,7 @@ struct PhysicalVoice(Copyable, Movable):
     var qoa_ring_head_frame: Int  # sample index of most recently decoded frame in ring + 1
     var steal_xfade_active: Bool
     var steal_xfade_pos: Int
+    var steal_tail_bus_id: Int
     var steal_tail_l: Array[Float32, STEAL_XFADE_SAMPLES]
     var steal_tail_r: Array[Float32, STEAL_XFADE_SAMPLES]
     var lp_l: Float32
@@ -846,6 +883,7 @@ struct PhysicalVoice(Copyable, Movable):
         self.qoa_ring_head_frame = 0
         self.steal_xfade_active = False
         self.steal_xfade_pos = 0
+        self.steal_tail_bus_id = BUS_SFX
         self.steal_tail_l = Array[Float32, STEAL_XFADE_SAMPLES](fill=0.0)
         self.steal_tail_r = Array[Float32, STEAL_XFADE_SAMPLES](fill=0.0)
 
@@ -854,8 +892,8 @@ struct PhysicalVoice(Copyable, Movable):
         self.emitter_slot = slot
         self.emitter_gen = gen
         self.initialized_params = False
-        self.itd_l = ItdDelayLine()
-        self.itd_r = ItdDelayLine()
+        self.itd_l.reset()
+        self.itd_r.reset()
         self.pinna_svf_l = CytomicSVF(18000.0, 0.707, 48000.0)
         self.pinna_svf_r = CytomicSVF(18000.0, 0.707, 48000.0)
         self.qoa_cursor = QoaStreamCursor()
@@ -1143,6 +1181,8 @@ struct CyclesStemNode(Movable):
         self.gain = 0.85
         self.engine_a = CyclesEngine(sample_rate)
         self.engine_b = CyclesEngine(sample_rate)
+        self.engine_a.rt_noalloc = True
+        self.engine_b.rt_noalloc = True
         self.prebaked_a = List[Event]()
         self.prebaked_b = List[Event]()
         self.prebaked_cycles = CYCLES_PREBAKE_CYCLES
@@ -1173,6 +1213,7 @@ struct CyclesStemNode(Movable):
         if len(prog.errors) > 0:
             return False
         var baked = Self._prebake_program(prog, self.prebaked_cycles)
+        self.engine_a.bank.preload_events(baked)
         if not self.engine_a.load_program(prog^):
             return False
         self.prebaked_a = baked^
@@ -2276,19 +2317,32 @@ struct AudioRtEngine(Movable):
                         em.pos = Vec3(cmd.p0, cmd.p1, cmd.p2)
                         em.vel = Vec3(cmd.p3, cmd.p4, cmd.p5)
                         em.ref_dist = max(Float32(0.5), cmd.p8)
-                        em.max_dist = max(
-                            em.ref_dist + Float32(5.0), floor(cmd.p9)
-                        )
-                        em.priority = max(
-                            1,
-                            Int(
-                                (cmd.p9 - floor(cmd.p9)) * Float32(1000.0)
-                                + Float32(0.5)
-                            ),
-                        )
+                        if (cmd.flags & AFLAG_HAS_PRIORITY) != 0:
+                            em.max_dist = max(em.ref_dist + Float32(5.0), cmd.p9)
+                            em.priority = max(
+                                1,
+                                Int((cmd.flags >> AFLAG_PRIORITY_SHIFT) & AFLAG_PRIORITY_MASK),
+                            )
+                        else:
+                            em.max_dist = max(
+                                em.ref_dist + Float32(5.0), floor(cmd.p9)
+                            )
+                            em.priority = max(
+                                1,
+                                Int(
+                                    (cmd.p9 - floor(cmd.p9)) * Float32(1000.0)
+                                    + Float32(0.5)
+                                ),
+                            )
                     else:
                         em.pan_2d = cmd.p0
-                        em.priority = 2
+                        if (cmd.flags & AFLAG_HAS_PRIORITY) != 0:
+                            em.priority = max(
+                                1,
+                                Int((cmd.flags >> AFLAG_PRIORITY_SHIFT) & AFLAG_PRIORITY_MASK),
+                            )
+                        else:
+                            em.priority = 2
                     em.volume = max(Float32(0.0), cmd.p6) if not (isnan(cmd.p6) or isinf(cmd.p6)) else Float32(1.0)
                     em.pitch = _sanitize_pitch(cmd.p7)
                     em.occlusion_gain = 1.0
@@ -3015,6 +3069,7 @@ struct AudioRtEngine(Movable):
 
         pv.steal_xfade_active = True
         pv.steal_xfade_pos = 0
+        pv.steal_tail_bus_id = em.bus_id
 
     def _virtualize_voices(mut self, frames: Int):
         """Scores up to 512 logical emitters, maps top 64 audible emitters to physical voices
@@ -3218,8 +3273,11 @@ struct AudioRtEngine(Movable):
 
         for v in range(MAX_PHYSICAL_VOICES):
             if not self.voices[v].active:
-                if self.voices[v].steal_xfade_active:
-                    ref master_buf = self.buses[BUS_SFX].buf_lr
+                if self.voices[v].steal_xfade_active and n_buses > 0:
+                    var tail_bus = max(
+                        0, min(n_buses - 1, self.voices[v].steal_tail_bus_id)
+                    )
+                    ref tail_buf = self.buses[tail_bus].buf_lr
                     for f in range(n_frames):
                         var xp = self.voices[v].steal_xfade_pos
                         if xp >= STEAL_XFADE_SAMPLES:
@@ -3228,10 +3286,10 @@ struct AudioRtEngine(Movable):
                         var fade = Float32(1.0) - (
                             Float32(xp) + Float32(0.5)
                         ) / Float32(STEAL_XFADE_SAMPLES)
-                        master_buf[f * 2] += (
+                        tail_buf[f * 2] += (
                             self.voices[v].steal_tail_l[xp] * fade
                         )
-                        master_buf[f * 2 + 1] += (
+                        tail_buf[f * 2 + 1] += (
                             self.voices[v].steal_tail_r[xp] * fade
                         )
                         self.voices[v].steal_xfade_pos = xp + 1
@@ -3426,14 +3484,27 @@ struct AudioRtEngine(Movable):
                             STEAL_XFADE_SAMPLES
                         )
                         var w_old = Float32(1.0) - w_new
-                        out_l = (
-                            self.voices[v].steal_tail_l[xp] * w_old
-                            + out_l * w_new
+                        var tail_bus = max(
+                            0, min(n_buses - 1, self.voices[v].steal_tail_bus_id)
                         )
-                        out_r = (
-                            self.voices[v].steal_tail_r[xp] * w_old
-                            + out_r * w_new
-                        )
+                        if tail_bus == bus_idx:
+                            out_l = (
+                                self.voices[v].steal_tail_l[xp] * w_old
+                                + out_l * w_new
+                            )
+                            out_r = (
+                                self.voices[v].steal_tail_r[xp] * w_old
+                                + out_r * w_new
+                            )
+                        else:
+                            self.buses[tail_bus].buf_lr[f * 2] += (
+                                self.voices[v].steal_tail_l[xp] * w_old
+                            )
+                            self.buses[tail_bus].buf_lr[f * 2 + 1] += (
+                                self.voices[v].steal_tail_r[xp] * w_old
+                            )
+                            out_l *= w_new
+                            out_r *= w_new
                         self.voices[v].steal_xfade_pos = xp + 1
                     else:
                         self.voices[v].steal_xfade_active = False
@@ -4084,20 +4155,29 @@ struct AudioDeviceInfo(Copyable, Movable):
 
 
 def enumerate_output_devices() -> List[AudioDeviceInfo]:
-    """PulseAudio/PipeWire sinks (temporary connection) plus raw ALSA playback nodes."""
+    """Enumerates platform-native audio output devices (`CompilationTarget` dispatched:
+    PulseAudio/PipeWire + ALSA on Linux, CoreAudio on macOS, WASAPI on Windows)."""
+    from std.sys.info import CompilationTarget
     var out = List[AudioDeviceInfo]()
-    var probe = PulseClient()
-    var sinks = probe.list_sinks()
-    for i in range(len(sinks)):
-        out.append(AudioDeviceInfo("pulse:" + sinks[i].name, sinks[i].name, sinks[i].description, "pulse"))
-    probe.close()
-    var names = list_directory("/dev/snd")
-    for i in range(len(names)):
-        var n = names[i]
-        if n.startswith("pcmC") and n.endswith("p"):
-            var node = "/dev/snd/" + n
-            out.append(AudioDeviceInfo("alsa:" + node, n, "ALSA playback " + n, "alsa"))
-    return out^
+    comptime if CompilationTarget.is_macos():
+        out.append(AudioDeviceInfo("coreaudio:default", "Default Output", "CoreAudio Default Output", "coreaudio"))
+        return out^
+    elif not CompilationTarget.is_linux():
+        out.append(AudioDeviceInfo("wasapi:default", "Default Output", "WASAPI Default Render Endpoint", "wasapi"))
+        return out^
+    else:
+        var probe = PulseClient()
+        var sinks = probe.list_sinks()
+        for i in range(len(sinks)):
+            out.append(AudioDeviceInfo("pulse:" + sinks[i].name, sinks[i].name, sinks[i].description, "pulse"))
+        probe.close()
+        var names = list_directory("/dev/snd")
+        for i in range(len(names)):
+            var n = names[i]
+            if n.startswith("pcmC") and n.endswith("p"):
+                var node = "/dev/snd/" + n
+                out.append(AudioDeviceInfo("alsa:" + node, n, "ALSA playback " + n, "alsa"))
+        return out^
 
 
 struct AudioServer(Resource, Movable):
@@ -4118,6 +4198,10 @@ struct AudioServer(Resource, Movable):
     # Main-thread-only handle & ID allocators (zero RT-thread contention!)
     var caller_next_slot: Int
     var caller_next_gen: UInt32
+    var caller_slot_in_use: List[Bool]
+    var caller_slot_gen: List[UInt32]
+    var caller_slot_looping: List[Bool]
+    var caller_slot_priority: List[Int]
     var caller_next_asset_id: Int
     var caller_next_bus_id: Int
     var caller_next_stem_id: Int
@@ -4156,6 +4240,10 @@ struct AudioServer(Resource, Movable):
 
         self.caller_next_slot = 0
         self.caller_next_gen = 1
+        self.caller_slot_in_use = List[Bool](length=MAX_LOGICAL_EMITTERS, fill=False)
+        self.caller_slot_gen = List[UInt32](length=MAX_LOGICAL_EMITTERS, fill=0)
+        self.caller_slot_looping = List[Bool](length=MAX_LOGICAL_EMITTERS, fill=False)
+        self.caller_slot_priority = List[Int](length=MAX_LOGICAL_EMITTERS, fill=0)
         self.caller_next_asset_id = 0
         self.caller_next_bus_id = DEFAULT_BUS_COUNT
         self.caller_next_stem_id = 0
@@ -4183,6 +4271,10 @@ struct AudioServer(Resource, Movable):
         self.recovery_thread_running = existing.recovery_thread_running
         self.caller_next_slot = existing.caller_next_slot
         self.caller_next_gen = existing.caller_next_gen
+        self.caller_slot_in_use = existing.caller_slot_in_use^
+        self.caller_slot_gen = existing.caller_slot_gen^
+        self.caller_slot_looping = existing.caller_slot_looping^
+        self.caller_slot_priority = existing.caller_slot_priority^
         self.caller_next_asset_id = existing.caller_next_asset_id
         self.caller_next_bus_id = existing.caller_next_bus_id
         self.caller_next_stem_id = existing.caller_next_stem_id
@@ -4874,17 +4966,61 @@ struct AudioServer(Resource, Movable):
 
     # ---- Command Submission API (Main-Thread-Only Handle Allocator + Lock-Free MPSC) ----
 
-    def allocate_handle(mut self) -> SoundHandle:
-        """Reserves a generational emitter handle using ONLY caller-side monotonic counters
-        (`caller_next_slot`, `caller_next_gen`) — never reads or writes `rt_core.emitters`."""
-        var idx = self.caller_next_slot
-        self.caller_next_slot = (idx + 1) % MAX_LOGICAL_EMITTERS
+    def allocate_handle(mut self, looping: Bool = False, priority: Int = 1) -> SoundHandle:
+        """Reserves a generational emitter handle using a liveness- and priority-aware freelist:
+        1) First reclaims unused or finished/stopped emitter slots;
+        2) If all 512 slots are live, evicts the lowest-priority non-looping one-shot so looping
+           music/ambience is never silently killed by modulo-512 wraparound;
+        3) Only if all 512 slots are active looping sounds, steals the lowest-priority slot."""
+        var chosen = -1
+        var has_rt = self.rt_core_addr != 0
+        # Pass 1: find an unused slot or a slot whose RT emitter has finished/stopped
+        for step in range(MAX_LOGICAL_EMITTERS):
+            var s = (self.caller_next_slot + step) % MAX_LOGICAL_EMITTERS
+            if not self.caller_slot_in_use[s]:
+                chosen = s
+                break
+            if has_rt:
+                ref em = self._rt_core()[].emitters[s]
+                if not em.active and em.generation == self.caller_slot_gen[s]:
+                    self.caller_slot_in_use[s] = False
+                    chosen = s
+                    break
+
+        # Pass 2: all 512 slots busy -> evict lowest-priority non-looping one-shot
+        if chosen < 0:
+            var best_pri = 1000000
+            for step in range(MAX_LOGICAL_EMITTERS):
+                var s = (self.caller_next_slot + step) % MAX_LOGICAL_EMITTERS
+                if not self.caller_slot_looping[s]:
+                    var p = self.caller_slot_priority[s]
+                    if p < best_pri:
+                        best_pri = p
+                        chosen = s
+
+        # Pass 3: all 512 slots are active looping -> steal lowest-priority slot
+        if chosen < 0:
+            var best_pri = 1000000
+            for step in range(MAX_LOGICAL_EMITTERS):
+                var s = (self.caller_next_slot + step) % MAX_LOGICAL_EMITTERS
+                var p = self.caller_slot_priority[s]
+                if p < best_pri:
+                    best_pri = p
+                    chosen = s
+            if chosen < 0:
+                chosen = self.caller_next_slot
+
         var gen = self.caller_next_gen
         var next_g = gen + 1
         if next_g == 0:
             next_g = 1
         self.caller_next_gen = next_g
-        return SoundHandle(Int32(idx), gen)
+        self.caller_slot_in_use[chosen] = True
+        self.caller_slot_gen[chosen] = gen
+        self.caller_slot_looping[chosen] = looping
+        self.caller_slot_priority[chosen] = priority
+        self.caller_next_slot = (chosen + 1) % MAX_LOGICAL_EMITTERS
+        return SoundHandle(Int32(chosen), gen)
 
     def _attach_stream(mut self, mut cmd: AudioCmd, asset_id: Int, h: SoundHandle, looping: Bool) -> Int:
         """Claims + prefills a stream channel for a streamed asset (main thread). Returns the
@@ -4919,10 +5055,16 @@ struct AudioServer(Resource, Movable):
         attenuation_id: Int = -1,
         cone_dir: Vec3 = Vec3(),
     ) -> SoundHandle:
-        var h = self.allocate_handle()
+        var eff_pri = max(1, min(255, priority))
+        var h = self.allocate_handle(looping=looping, priority=eff_pri)
         var cmd = AudioCmd()
         cmd.kind = ACMD_PLAY
-        cmd.flags = AFLAG_SPATIAL | (AFLAG_LOOPING if looping else UInt32(0))
+        cmd.flags = (
+            AFLAG_SPATIAL
+            | (AFLAG_LOOPING if looping else UInt32(0))
+            | AFLAG_HAS_PRIORITY
+            | ((UInt32(eff_pri) & AFLAG_PRIORITY_MASK) << AFLAG_PRIORITY_SHIFT)
+        )
         cmd.slot = h.slot
         cmd.generation = h.generation
         cmd.asset_id = Int32(asset_id)
@@ -4936,7 +5078,7 @@ struct AudioServer(Resource, Movable):
         cmd.p6 = volume
         cmd.p7 = pitch
         cmd.p8 = ref_dist
-        cmd.p9 = max_dist + Float32(priority) * Float32(0.001)
+        cmd.p9 = max_dist
         var sch = self._attach_stream(cmd, asset_id, h, looping)
         _ = self._push_play(cmd, sch)
         if attenuation_id >= 0:
@@ -4952,12 +5094,17 @@ struct AudioServer(Resource, Movable):
         bus_id: Int = BUS_SFX,
         looping: Bool = False,
         direct_stereo: Bool = False,
+        priority: Int = 2,
     ) -> SoundHandle:
-        var h = self.allocate_handle()
+        var eff_pri = max(1, min(255, priority if (bus_id != BUS_MUSIC or priority != 2) else 10))
+        var h = self.allocate_handle(looping=looping, priority=eff_pri)
         var cmd = AudioCmd()
         cmd.kind = ACMD_PLAY
-        cmd.flags = (AFLAG_LOOPING if looping else UInt32(0)) | (
-            AFLAG_DIRECT_STEREO if direct_stereo else UInt32(0)
+        cmd.flags = (
+            (AFLAG_LOOPING if looping else UInt32(0))
+            | (AFLAG_DIRECT_STEREO if direct_stereo else UInt32(0))
+            | AFLAG_HAS_PRIORITY
+            | ((UInt32(eff_pri) & AFLAG_PRIORITY_MASK) << AFLAG_PRIORITY_SHIFT)
         )
         cmd.slot = h.slot
         cmd.generation = h.generation
@@ -5131,6 +5278,10 @@ struct AudioServer(Resource, Movable):
         or fades them all out over `fade_seconds`."""
         if self.rt_core_addr == 0:
             return
+        if fade_seconds <= Float32(1.0e-4) or not isfinite(fade_seconds):
+            for s in range(MAX_LOGICAL_EMITTERS):
+                self.caller_slot_in_use[s] = False
+                self.caller_slot_looping[s] = False
         var cmd = AudioCmd()
         cmd.kind = ACMD_STOP_ALL
         if fade_seconds > Float32(1.0e-4) and isfinite(fade_seconds):
@@ -5419,6 +5570,10 @@ struct AudioServer(Resource, Movable):
             return "pulse"
         if b == AUDIO_BACKEND_ALSA:
             return "alsa"
+        if b == AUDIO_BACKEND_COREAUDIO:
+            return "coreaudio"
+        if b == AUDIO_BACKEND_WASAPI:
+            return "wasapi"
         return "reconnecting"
 
     def reconnect_count(self) -> Int:

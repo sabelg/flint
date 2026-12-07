@@ -4624,7 +4624,26 @@ struct FlintAaaVulkanRenderer(Movable):
         var n_clr = max(n_cur, n_prev) if reset_smears else 0
 
         if invalidate_vsm:
-            self.vsm.invalidate_all()
+            var mid = skin_entry.mesh_entry.mesh_id
+            var localized = False
+            if len(self.vsm_cascade_matrices) > 0 and mid >= 0 and mid < len(self.geom.meshes):
+                for fi in range(len(self.frame_instances)):
+                    if self.frame_instances[fi].mesh_id == mid:
+                        ref inst = self.frame_instances[fi]
+                        var wx = inst.world_mat.values[12]
+                        var wy = inst.world_mat.values[13]
+                        var wz = inst.world_mat.values[14]
+                        var rad = max(Float32(2.5), inst.uniform_scale * Float32(3.0))
+                        var ext = Vec3(rad, rad, rad)
+                        _ = self.vsm.invalidate_world_aabb(
+                            Vec3(wx, wy, wz) - ext,
+                            Vec3(wx, wy, wz) + ext,
+                            self.vsm_cascade_matrices,
+                            self.enable_vsm_clipmap_cascades,
+                        )
+                        localized = True
+            if not localized:
+                self.vsm.invalidate_all()
 
         if defer_to_frame:
             if n_cur > 0:
@@ -4967,9 +4986,9 @@ struct FlintAaaVulkanRenderer(Movable):
                 roughness=m.roughness,
                 metallic=m.metallic,
             )
-            mat.albedo_tex = alb_slot if (alb_slot >= 0 and alb_slot < 255) else -1
-            mat.normal_tex = nrm_slot if (nrm_slot >= 0 and nrm_slot < 255) else -1
-            mat.orm_tex = orm_slot if (orm_slot >= 0 and orm_slot < 255) else -1
+            mat.albedo_tex = alb_slot if (alb_slot >= 0 and alb_slot < AAA_MAX_BINDLESS) else -1
+            mat.normal_tex = nrm_slot if (nrm_slot >= 0 and nrm_slot < AAA_MAX_BINDLESS) else -1
+            mat.orm_tex = orm_slot if (orm_slot >= 0 and orm_slot < AAA_MAX_BINDLESS) else -1
             if m.emissive_strength > Float32(1e-4):
                 mat.emissive = m.emissive_color * m.emissive_strength
             mat.clearcoat = m.clearcoat
@@ -6251,11 +6270,12 @@ struct FlintAaaVulkanRenderer(Movable):
         """Records GPU indirect 500K grass culling + forward-deferred HDR+Depth+Velocity draw."""
         if self.foliage_blade_count <= 0 or self.pipe_foliage_cull == 0 or self.pipe_foliage_fwd_gfx == 0:
             return
-        if cur_slot >= len(self.foliage_desc_sets):
+        var frame_slot = cur_slot % FRAMES_IN_FLIGHT
+        if frame_slot >= len(self.foliage_desc_sets):
             return
         # Ensure BIND_FOLIAGE_HDR_OUT stays synced if buf_hdr_out was resized
         if self.buf_hdr_out.size > 0:
-            self.vk.write_descriptor(self.foliage_desc_sets[cur_slot], BIND_FOLIAGE_HDR_OUT, self.buf_hdr_out)
+            self.vk.write_descriptor(self.foliage_desc_sets[frame_slot], BIND_FOLIAGE_HDR_OUT, self.buf_hdr_out)
 
         var q_fol = next_q
         if use_prof and q_fol + 1 < q_limit:
@@ -6272,7 +6292,7 @@ struct FlintAaaVulkanRenderer(Movable):
             self.foliage_tramples_dirty = False
 
         # Reset indirect command instance counts directly into staging ring (zero ASAP-destructor risk)
-        var sl_cmd = self.staging_ring.alloc(self.vk, cur_slot, 40, 16)
+        var sl_cmd = self.staging_ring.alloc(self.vk, frame_slot, 40, 16)
         if sl_cmd.size == 40 and sl_cmd.cpu_address != 0:
             var cp = Pointer[UInt32, origin=MutAnyOrigin](unsafe_from_address=sl_cmd.cpu_address)
             cp[unsafe_offset=0] = UInt32(FOLIAGE_LOD0_INDICES)
@@ -6285,7 +6305,7 @@ struct FlintAaaVulkanRenderer(Movable):
             cp[unsafe_offset=7] = UInt32(0)
             cp[unsafe_offset=8] = UInt32(0)
             cp[unsafe_offset=9] = UInt32(0)
-            self.staging_ring.record_copy(self.vk, cur_slot, cur_slot, sl_cmd, self.buf_foliage_indirect, 0, 40)
+            self.staging_ring.record_copy(self.vk, cur_slot, frame_slot, sl_cmd, self.buf_foliage_indirect, 0, 40)
             self.vk.memory_barrier2(
                 cur_slot,
                 PIPELINE_TRANSFER,
@@ -6294,7 +6314,7 @@ struct FlintAaaVulkanRenderer(Movable):
                 Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
             )
 
-        var f_ds = self.foliage_desc_sets[cur_slot]
+        var f_ds = self.foliage_desc_sets[frame_slot]
         var lod1_base = self.foliage_blade_cap
         # 1. GPU Compute Frustum + Distance LOD Cull
         zero_push_scratch(self.push_scratch)
@@ -9543,13 +9563,33 @@ struct FlintAaaVulkanRenderer(Movable):
                             copy_w,
                             copy_h,
                         )
-                var f = self.vk.submit_and_present(
-                    cmd_b,
-                    img_idx,
-                    extra_wait_sem=wait_sem,
-                    extra_wait_val=wait_val,
-                    extra_wait_stage=wait_stg,
-                )
+                # `vk.submit_and_present(frame, ...)` indexes both `command_buffers[frame]` and
+                # `acquire_semaphores[frame]` (size `FRAMES_IN_FLIGHT`). On NRC split frames,
+                # `cmd_b == FRAMES_IN_FLIGHT * 2 + cur_slot`, which would overflow `acquire_semaphores`.
+                # Swap `cmd_b` into `cur_slot` across the call so `acquire_semaphores` always indexes
+                # by `cur_slot` (`0..FRAMES_IN_FLIGHT-1`) while ending/submitting `cmd_b`.
+                var f: UInt64
+                if cmd_b != cur_slot:
+                    var saved_cmd_a = self.vk.command_buffers[cur_slot]
+                    self.vk.command_buffers[cur_slot] = self.vk.command_buffers[cmd_b]
+                    self.vk.command_buffers[cmd_b] = saved_cmd_a
+                    f = self.vk.submit_and_present(
+                        cur_slot,
+                        img_idx,
+                        extra_wait_sem=wait_sem,
+                        extra_wait_val=wait_val,
+                        extra_wait_stage=wait_stg,
+                    )
+                    self.vk.command_buffers[cmd_b] = self.vk.command_buffers[cur_slot]
+                    self.vk.command_buffers[cur_slot] = saved_cmd_a
+                else:
+                    f = self.vk.submit_and_present(
+                        cur_slot,
+                        img_idx,
+                        extra_wait_sem=wait_sem,
+                        extra_wait_val=wait_val,
+                        extra_wait_stage=wait_stg,
+                    )
                 self.frame_fences[cur_slot] = f
                 self.prev_submitted_fence = f
                 if self.vk.skipped > skipped_before:

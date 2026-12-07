@@ -43,6 +43,7 @@ from flint.gameplay.inventory_save import (
     register_gameplay_codecs,
 )
 from flint.nav.plugin import NavPluginStateResource
+from flint.nav.streaming_cache import StreamingNavTileCache
 from flint.physics.destruction import DestructionQueueResource
 from flint.physics.plugin import (
     CharacterControllerComponent,
@@ -359,23 +360,52 @@ def flush_destruction_side_effects(mut world: World, mut resources: Resources):
                 )
         dq.pending_foley_triggers.clear()
 
-    # 3. Apply NavMesh dirty-bounds invalidations (remove parent obstacles & bump navmesh epoch)
+    # 3. Apply NavMesh dirty-bounds invalidations (remove parent obstacles, feed StreamingNavTileCache,
+    #    bump navmesh epoch, and clear consumed dirty bounds so epoch never leaks per frame)
     if len(dq.nav_dirty_bounds) > 0:
         var nav_opt = resources.get_ptr_mut[NavPluginStateResource]()
-        if nav_opt:
+        var cache_opt = resources.get_ptr_mut[StreamingNavTileCache]()
+        if cache_opt and cache_opt.value()[unsafe_offset=0].tile_count() > 0:
+            if nav_opt:
+                ref nav = nav_opt.value()[unsafe_offset=0]
+                for i in range(len(dq.nav_dirty_bounds)):
+                    var ev = dq.nav_dirty_bounds[i]
+                    var obs_opt = nav.entity_to_obstacle.get(ev.parent_entity_bits)
+                    if obs_opt:
+                        nav.navmesh.remove_obstacle(obs_opt.value())
+                        _ = nav.entity_to_obstacle.pop(ev.parent_entity_bits, -1)
+                        try:
+                            _ = nav.entity_obstacle_cache.pop(ev.parent_entity_bits)
+                        except:
+                            pass
+            _ = cache_opt.value()[unsafe_offset=0].consume_destruction_queue(dq)
+            if nav_opt and cache_opt.value()[unsafe_offset=0].dirty_tile_count() > 0:
+                var pw_opt = resources.get_ptr[PhysicsWorld]()
+                if pw_opt:
+                    var rebuilt = cache_opt.value()[unsafe_offset=0].step_rebuild_sync(
+                        pw_opt.value()[unsafe_offset=0], nav_opt.value()[unsafe_offset=0].navmesh
+                    )
+                    if rebuilt > 0:
+                        ref nav = nav_opt.value()[unsafe_offset=0]
+                        nav.last_poly_count = nav.navmesh.poly_count()
+                        if nav.last_poly_count > 0:
+                            nav.baked = True
+        elif nav_opt:
             ref nav = nav_opt.value()[unsafe_offset=0]
-            for i in range(len(dq.nav_dirty_bounds)):
-                var ev = dq.nav_dirty_bounds[i]
-                var obs_opt = nav.entity_to_obstacle.get(ev.parent_entity_bits)
-                if obs_opt:
-                    nav.navmesh.remove_obstacle(obs_opt.value())
-                    _ = nav.entity_to_obstacle.pop(ev.parent_entity_bits, -1)
-                    try:
-                        _ = nav.entity_obstacle_cache.pop(ev.parent_entity_bits)
-                    except:
-                        pass
-                nav.navmesh.epoch += 1
-                dq.total_nav_invalidations += 1
+            if nav.baked or nav.navmesh.poly_count() > 0 or len(nav.entity_to_obstacle) > 0:
+                for i in range(len(dq.nav_dirty_bounds)):
+                    var ev = dq.nav_dirty_bounds[i]
+                    var obs_opt = nav.entity_to_obstacle.get(ev.parent_entity_bits)
+                    if obs_opt:
+                        nav.navmesh.remove_obstacle(obs_opt.value())
+                        _ = nav.entity_to_obstacle.pop(ev.parent_entity_bits, -1)
+                        try:
+                            _ = nav.entity_obstacle_cache.pop(ev.parent_entity_bits)
+                        except:
+                            pass
+                    nav.navmesh.epoch += 1
+                    dq.total_nav_invalidations += 1
+                dq.nav_dirty_bounds.clear()
 
 
 def _sys_destruction_bridge(

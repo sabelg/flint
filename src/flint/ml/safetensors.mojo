@@ -17,7 +17,8 @@ struct _PrivateCheckpointMap(Movable):
         self.address = 0
         self.size = 0
 
-    def open(mut self, path: String, max_bytes: Int) raises:
+    def open(mut self, path: String, max_bytes: Int) raises -> Bool:
+        """Maps `path` copy-on-write (`MAP_PRIVATE`); returns `False` only if `mmap` itself is unsupported."""
         var fd = open_read(path)
         if fd < 0:
             raise Error("Cannot open checkpoint " + path)
@@ -28,9 +29,10 @@ struct _PrivateCheckpointMap(Movable):
         var addr = external_call["mmap", Int](Int(0), Int64(size), Int32(3), Int32(2), Int32(fd), Int64(0))
         close_fd(fd)
         if addr == 0 or addr == -1:
-            raise Error("Cannot map checkpoint " + path)
+            return False
         self.address = addr
         self.size = size
+        return True
 
     def __deinit__(deinit self):
         if self.address:
@@ -43,13 +45,15 @@ struct SafeTensorWeights(Movable):
     var header: JsonDocument
     var data_offset: Int
 
-    def __init__(out self, path: String, max_bytes: Int, private_mapping: Bool = False) raises:
+    def __init__(out self, path: String, max_bytes: Int, private_mapping: Bool = True) raises:
         self.mapping = _PrivateCheckpointMap()
         self.archive = List[UInt8]()
         var addr: Int
         var size: Int
+        var mapped = False
         if private_mapping:
-            self.mapping.open(path, max_bytes)
+            mapped = self.mapping.open(path, max_bytes)
+        if mapped:
             addr = self.mapping.address
             size = self.mapping.size
         else:

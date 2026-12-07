@@ -26,6 +26,7 @@ from std.sys import size_of
 from std.time import monotonic
 from flint.core.crash import install_crash_handler
 from flint.core.jobs import JobPool, NO_JOB, default_worker_count, run_parallel_ctx
+from flint.core.memory import FrameArenas, memory_check_budgets
 from flint.core.profiler import ProfileTimeline, Profiler, ZONE_NONE, profile_ticks
 from flint.core.rng import DetRng
 from flint.ecs.world import (
@@ -1133,33 +1134,66 @@ struct Schedule(Movable):
             return
 
         var handles = List[Int](length=total_nodes, fill=NO_JOB)
+        var alloc_failed = False
         for u in range(total_nodes):
             var sidx = self.stages[stage].compiled_nodes[u].sys_idx
+            var h: Int
             if sidx >= 0:
-                handles[u] = pool.create(
+                h = pool.create(
                     _exec_system_job,
                     ctx_base + sidx * size_of[_SysJobCtx](),
                     chunks=1,
                 )
             else:
                 # Zero-chunk relay node: completes automatically in JobPool.release()
-                handles[u] = pool.create(_noop_relay_job, 0, chunks=0)
+                h = pool.create(_noop_relay_job, 0, chunks=0)
+            if h == NO_JOB:
+                alloc_failed = True
+                break
+            handles[u] = h
 
-        var sink = pool.create(_noop_relay_job, 0, chunks=0)
+        var sink = NO_JOB
+        if not alloc_failed:
+            sink = pool.create(_noop_relay_job, 0, chunks=0)
+            if sink == NO_JOB:
+                alloc_failed = True
 
-        for u in range(total_nodes):
-            var deg = len(self.stages[stage].compiled_nodes[u].dependents)
-            if deg == 0:
-                pool.depend(sink, handles[u])
-            else:
-                for d in range(deg):
-                    var v = self.stages[stage].compiled_nodes[u].dependents[d]
-                    pool.depend(handles[v], handles[u])
+        if alloc_failed:
+            # Release any already-reserved unsubmitted slots back to STATE_FREE without
+            # executing them, then run the compiled stage deterministically in topological order.
+            for u in range(total_nodes):
+                if handles[u] != NO_JOB:
+                    pool.complete(handles[u])
+            var fb_indeg = List[Int](length=total_nodes, fill=0)
+            var fb_adj = List[List[Int]](capacity=total_nodes)
+            for u in range(total_nodes):
+                ref deps = self.stages[stage].compiled_nodes[u].dependents
+                fb_adj.append(deps.copy())
+                for d in range(len(deps)):
+                    var v = deps[d]
+                    if v >= 0 and v < total_nodes:
+                        fb_indeg[v] += 1
+            var topo = _kahn_topo_order(total_nodes, fb_adj, fb_indeg)
+            for idx in range(len(topo)):
+                var u = topo[idx]
+                var sidx = self.stages[stage].compiled_nodes[u].sys_idx
+                if sidx >= 0:
+                    _exec_system_job(ctx_base + sidx * size_of[_SysJobCtx](), 0)
+        else:
+            for u in range(total_nodes):
+                var deg = len(self.stages[stage].compiled_nodes[u].dependents)
+                if deg == 0:
+                    pool.depend(sink, handles[u])
+                else:
+                    for d in range(deg):
+                        var v = self.stages[stage].compiled_nodes[u].dependents[d]
+                        if v >= 0 and v < total_nodes:
+                            pool.depend(handles[v], handles[u])
 
-        for u in range(total_nodes):
-            pool.submit(handles[u])
-        pool.submit(sink)
-        pool.wait(sink)
+            for u in range(total_nodes):
+                pool.submit(handles[u])
+            pool.submit(sink)
+            pool.wait(sink)
 
         # Lifetime anchors past the JobPool barrier
         world.keep_alive()
@@ -1240,6 +1274,9 @@ struct EngineApp(Movable):
     var commands: ParallelCommands
     var event_swap_hooks: List[EventSwapFn]
     var profiler: ProfileTimeline
+    var frame_arenas: FrameArenas
+    var last_budget_breaches: List[Int]
+    var last_stage_ms: Array[Float32, NUM_SCHEDULE_STAGES]
     var crash_handler_installed: Bool
     var started: Bool
     var shut_down: Bool
@@ -1256,6 +1293,9 @@ struct EngineApp(Movable):
         self.commands = ParallelCommands()
         self.event_swap_hooks = List[EventSwapFn]()
         self.profiler = ProfileTimeline()
+        self.frame_arenas = FrameArenas(2)
+        self.last_budget_breaches = List[Int]()
+        self.last_stage_ms = Array[Float32, NUM_SCHEDULE_STAGES](fill=Float32(0.0))
         self.crash_handler_installed = False
         self.started = False
         self.shut_down = False
@@ -1468,6 +1508,12 @@ struct EngineApp(Movable):
 
         self._observe_tick_sync()
 
+        # Rotate per-frame bump arena & check memory budgets every frame
+        self.frame_arenas.begin(self.frame_arenas.next_slot())
+        self.last_budget_breaches = memory_check_budgets()
+        for si in range(NUM_SCHEDULE_STAGES):
+            self.last_stage_ms[si] = Float32(0.0)
+
         if self.profiler.active:
             self.profiler.begin_frame()
         var paddr = self._profiler_addr()
@@ -1511,13 +1557,18 @@ struct EngineApp(Movable):
             ft_ptr[unsafe_offset=0].elapsed_seconds += Float64(game_dt)
             ft_ptr[unsafe_offset=0].frame_index += 1
 
+        var t_s0 = monotonic()
         self.schedule.run_stage(STAGE_FIRST, self.world, self.resources, self.pool, self.commands, paddr)
         self.world.flush_commands(self.commands)
         self._observe_tick_sync()
+        var t_s1 = monotonic()
+        self.last_stage_ms[STAGE_FIRST] = Float32(Float64(t_s1 - t_s0) * 1.0e-6)
 
         self.schedule.run_stage(STAGE_PRE_UPDATE, self.world, self.resources, self.pool, self.commands, paddr)
         self.world.flush_commands(self.commands)
         self._observe_tick_sync()
+        var t_s2 = monotonic()
+        self.last_stage_ms[STAGE_PRE_UPDATE] = Float32(Float64(t_s2 - t_s1) * 1.0e-6)
 
         var due_steps = 0
         var fix_opt = self.resources.get_ptr_mut[FixedTime]()
@@ -1535,15 +1586,21 @@ struct EngineApp(Movable):
             var fp2 = self.resources.get_ptr_mut[FixedTime]()
             if fp2:
                 fp2.value()[unsafe_offset=0].tick_count += 1
+        var t_s3 = monotonic()
+        self.last_stage_ms[STAGE_FIXED_UPDATE] = Float32(Float64(t_s3 - t_s2) * 1.0e-6)
 
         self.schedule.run_stage(
             STAGE_UPDATE, self.world, self.resources, self.pool, self.commands, paddr, update_paused
         )
         self.world.flush_commands(self.commands)
         self._observe_tick_sync()
+        var t_s4 = monotonic()
+        self.last_stage_ms[STAGE_UPDATE] = Float32(Float64(t_s4 - t_s3) * 1.0e-6)
 
         self.schedule.run_stage(STAGE_POST_UPDATE, self.world, self.resources, self.pool, self.commands, paddr)
         self.world.flush_commands(self.commands)
+        var t_s5 = monotonic()
+        self.last_stage_ms[STAGE_POST_UPDATE] = Float32(Float64(t_s5 - t_s4) * 1.0e-6)
 
         var post_update_tick = self.world.current_tick
         var sync_rst = self.resources.get_ptr_mut[WorldTickSyncResource]()
@@ -1552,6 +1609,8 @@ struct EngineApp(Movable):
 
         self.schedule.run_stage(STAGE_LAST, self.world, self.resources, self.pool, self.commands, paddr)
         self.world.flush_commands(self.commands)
+        var t_s6 = monotonic()
+        self.last_stage_ms[STAGE_LAST] = Float32(Float64(t_s6 - t_s5) * 1.0e-6)
         if self.world.current_tick < post_update_tick:
             self._observe_tick_sync()
 
