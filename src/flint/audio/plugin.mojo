@@ -49,7 +49,9 @@ from flint.audio.biome_soundscape import (
     BiomeWeatherState,
     extract_vehicle_audio_telemetry,
 )
+from flint.audio.design import SoundBank
 from flint.audio.foley import FOLEY_MAT_STONE, FOLEY_MAT_WATER
+from flint.audio.music_director import MusicDirectorPlugin, MusicDirectorResource
 from flint.audio.server import (
     AUX_REVERB_ZONES,
     AudioServer,
@@ -154,6 +156,32 @@ struct _TrackedAudioEmitter(Copyable, ImplicitlyCopyable, Movable):
         self.entity_bits = entity_bits
         self.handle = handle
         self.asset_id = asset_id
+
+
+struct AudioDesignResource(Resource, Movable):
+    """ECS `Resource` wrapping `SoundBank` (events, RTPCs, mixer snapshots), ticked by `AudioPlugin`."""
+    comptime RESOURCE_ID: UInt64 = comp_hash64("flint.audio.AudioDesignResource")
+    var bank: SoundBank
+
+    def __init__(out self):
+        self.bank = SoundBank()
+
+    def post_event(
+        mut self, mut server: AudioServer, name: String, pos: Vec3 = Vec3(), vel: Vec3 = Vec3()
+    ) -> SoundHandle:
+        return self.bank.post_event(server, name, pos, vel)
+
+    def stop_event(mut self, mut server: AudioServer, name: String, fade_seconds: Float32 = 0.0) -> Int:
+        return self.bank.stop_event(server, name, fade_seconds)
+
+    def set_parameter(mut self, name: String, value: Float32) -> Bool:
+        return self.bank.set_parameter(name, value)
+
+    def activate_snapshot(mut self, name: String, blend_seconds: Float32 = 0.0) -> Bool:
+        return self.bank.activate_snapshot(name, blend_seconds)
+
+    def deactivate_snapshot(mut self, blend_seconds: Float32 = 0.0):
+        self.bank.deactivate_snapshot(blend_seconds)
 
 
 struct AudioSyncStateResource(Resource, Movable):
@@ -1112,17 +1140,30 @@ def _sys_audio_sync(
                 sync.last_room_probe_pos = listener_pos
                 sync.has_room_probe_pos = True
                 sync.room_probe_count += 1
-                _ = server.apply_room_probe_result(probe, zone=sync.dynamic_reverb_zone)
-                if sync.convolver_auto_ir and probe.hit_count > 0:
+                var use_convolver = sync.convolver_auto_ir and probe.hit_count > 0
+                if use_convolver:
+                    var fdn_probe = probe
+                    if sync.dynamic_reverb_zone == 3:
+                        # UPOLA convolver renders zone-3 wet tail; mute zone-3 FDN wet send
+                        # to avoid double-reverberating while keeping RT60 telemetry updated.
+                        fdn_probe.wet_send = Float32(0.0)
+                    _ = server.apply_room_probe_result(fdn_probe, zone=sync.dynamic_reverb_zone)
+                    var wet_ir = max(Float32(0.08), min(Float32(0.35), probe.wet_send * Float32(0.85)))
                     if (
                         sync.last_convolver_rt60 < Float32(0.0)
                         or abs(probe.sabine_rt60_sec - sync.last_convolver_rt60) > Float32(0.18)
                     ):
-                        var wet_ir = max(Float32(0.08), min(Float32(0.35), probe.wet_send * Float32(0.85)))
                         _ = server.install_procedural_room_ir(
                             probe.sabine_rt60_sec, Float32(10.0), wet_ir, 9001 + sync.room_probe_count
                         )
                         sync.last_convolver_rt60 = probe.sabine_rt60_sec
+                    else:
+                        _ = server.set_convolver_enabled(True, wet_ir, 3)
+                else:
+                    _ = server.apply_room_probe_result(probe, zone=sync.dynamic_reverb_zone)
+                    if sync.last_convolver_rt60 >= Float32(0.0):
+                        _ = server.set_convolver_enabled(False)
+                        sync.last_convolver_rt60 = Float32(-1.0)
 
     # 2b. Gather live dynamic AcousticPortalComponent entities for UTD portal diffraction
     var active_portals = List[AcousticPortal]()
@@ -1143,12 +1184,16 @@ def _sys_audio_sync(
             AcousticPortal(pgt.translation, p_normal, pc.half_width, pc.half_height, pc.openness)
         )
 
-    # 3. Sync AudioEmitterComponents (optionally refreshing physics/portal occlusion this frame)
-    var do_phys_occ = False
-    if sync.physics_occlusion and has_listener and len(sync.occlusion_bvh) == 0:
-        if sync.occlusion_frame % max(1, sync.occlusion_every_n) == 0 and resources.has[PhysicsWorld]():
-            do_phys_occ = True
+    # 3. Sync AudioEmitterComponents (optionally refreshing BVH/physics/portal occlusion every N frames)
+    var has_bvh_occ = has_listener and len(sync.occlusion_bvh) > 0
+    var has_phys_occ = sync.physics_occlusion and has_listener and (not has_bvh_occ) and Bool(phys_opt)
+    var do_occ_frame = False
+    if has_bvh_occ or has_phys_occ:
+        if sync.occlusion_frame % max(1, sync.occlusion_every_n) == 0:
+            do_occ_frame = True
         sync.occlusion_frame += 1
+    var do_bvh_occ = has_bvh_occ and do_occ_frame
+    var do_phys_occ = has_phys_occ and do_occ_frame
     var e_mask = world.bit_for[AudioEmitterComponent]().union(world.bit_for[GlobalTransform]())
     var e_entities = world.query_entities(e_mask)
     for i in range(len(e_entities)):
@@ -1269,7 +1314,10 @@ def _sys_audio_sync(
                     if em.enable_occlusion:
                         var vpos = pos
                         var use_vpos = False
-                        if has_listener and len(sync.occlusion_bvh) > 0:
+                        var occ_updated = False
+                        if do_bvh_occ:
+                            sync.occlusion_queries += 1
+                            occ_updated = True
                             if len(active_portals) > 0:
                                 var pd = evaluate_portal_diffraction(
                                     sync.occlusion_bvh[0],
@@ -1305,6 +1353,7 @@ def _sys_audio_sync(
                                 listener_body,
                             )
                             sync.occlusion_queries += 1
+                            occ_updated = True
                             em.occlusion_gain = pres.occlusion_gain
                             em.cutoff_hz = pres.occlusion_cutoff_hz
                             em.obstruction = pres.obstruction_factor
@@ -1350,9 +1399,10 @@ def _sys_audio_sync(
                                                 em.cutoff_hz = max(Float32(380.0), CLEAR_CUTOFF_HZ * exp(-(Float32(1.0) - ap.openness) * Float32(1.8)))
                                                 sync.portal_diffractions_applied += 1
                                 _ = empty_bvh
-                        _ = server.set_emitter_occlusion(
-                            em.handle, em.occlusion_gain, em.cutoff_hz, em.obstruction, vpos, use_vpos
-                        )
+                        if occ_updated or not (has_bvh_occ or has_phys_occ):
+                            _ = server.set_emitter_occlusion(
+                                em.handle, em.occlusion_gain, em.cutoff_hz, em.obstruction, vpos, use_vpos
+                            )
             else:
                 _ = server.stop_sound(em.handle)
                 em.handle = SoundHandle()
@@ -1518,6 +1568,12 @@ def _sys_audio_sync(
             )
 
 
+    # 7. Tick ECS-wired `SoundBank` (RTPCs, active event instances, mixer snapshot blends)
+    var design_opt = resources.get_ptr_mut[AudioDesignResource]()
+    if design_opt:
+        design_opt.value()[unsafe_offset=0].bank.update(server, dt)
+
+
 def _sys_audio_shutdown(
     _world_ptr: Pointer[World, MutAnyOrigin],
     res_ptr: Pointer[Resources, MutAnyOrigin],
@@ -1557,7 +1613,7 @@ struct AudioPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
         sample_rate: Int = 48000,
         quantum_frames: Int = 256,
         ring_capacity: Int = 2048,
-        physics_occlusion: Bool = False,
+        physics_occlusion: Bool = True,
         occlusion_every_n_frames: Int = 4,
     ):
         self.headless = headless
@@ -1580,10 +1636,14 @@ struct AudioPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
             )
         if not app.resources.has[AudioSyncStateResource]():
             app.insert_resource[AudioSyncStateResource](AudioSyncStateResource(eff_headless))
-        if self.physics_occlusion:
-            var sync_opt = app.resources.get_ptr_mut[AudioSyncStateResource]()
-            if sync_opt:
+        if not app.resources.has[AudioDesignResource]():
+            app.insert_resource[AudioDesignResource](AudioDesignResource())
+        var sync_opt = app.resources.get_ptr_mut[AudioSyncStateResource]()
+        if sync_opt:
+            sync_opt.value()[unsafe_offset=0].occlusion_every_n = self.occlusion_every_n_frames
+            if self.physics_occlusion:
                 sync_opt.value()[unsafe_offset=0].enable_physics_occlusion(self.occlusion_every_n_frames)
+        MusicDirectorPlugin().build(app)
 
         var b_gt = app.world.bit_for[GlobalTransform]()
         var b_lis = app.world.bit_for[AudioListenerComponent]()
@@ -1601,13 +1661,25 @@ struct AudioPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
                 exclusive=True,
             )
         if not _has_audio_system(app, STAGE_LAST, "flint.audio.sync"):
+            var aud_r_reads = List[UInt64]()
+            aud_r_reads.append(FrameTime.RESOURCE_ID)
+            aud_r_reads.append(PhysicsWorld.RESOURCE_ID)
+            aud_r_reads.append(PhysicsSyncStateResource.RESOURCE_ID)
+            aud_r_reads.append(PhysicsEventsResource.RESOURCE_ID)
+            var aud_r_writes = List[UInt64]()
+            aud_r_writes.append(AudioServer.RESOURCE_ID)
+            aud_r_writes.append(AudioSyncStateResource.RESOURCE_ID)
+            aud_r_writes.append(AudioDesignResource.RESOURCE_ID)
+            aud_r_writes.append(AssetServer.RESOURCE_ID)
             _ = app.add_system(
                 STAGE_LAST,
                 "flint.audio.sync",
                 _sys_audio_sync,
                 reads=b_gt.union(b_fol).union(b_prt).union(b_bio).union(b_veh),
                 writes=b_lis.union(b_emt),
-                exclusive=True,
+                exclusive=False,
+                res_reads=aud_r_reads,
+                res_writes=aud_r_writes,
             )
         if not _has_audio_system(app, STAGE_SHUTDOWN, "flint.audio.shutdown"):
             _ = app.add_system(

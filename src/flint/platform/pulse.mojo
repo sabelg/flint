@@ -33,6 +33,20 @@ comptime MSG_NOSIGNAL: Int32 = 0x4000
 comptime EAGAIN: Int32 = 11
 comptime POLLIN_MASK: UInt8 = 0x01
 comptime POLLOUT_MASK: UInt8 = 0x04
+comptime POLLERR_MASK: Int = 0x08
+comptime POLLHUP_MASK: Int = 0x10
+comptime POLLNVAL_MASK: Int = 0x20
+comptime SEND_ALL_MAX_EAGAIN_RETRIES: Int = 200
+comptime SEND_ALL_POLL_TIMEOUT_MS: Int32 = 5
+comptime SEND_ALL_BACKOFF_NS: Int = 250_000
+
+
+def _pulse_sleep_ns(ns: Int):
+    var ts = Array[Int64, 2](fill=0)
+    ts[0] = Int64(ns // 1_000_000_000)
+    ts[1] = Int64(ns % 1_000_000_000)
+    _ = external_call["nanosleep", Int32](Pointer(to=ts), Int(0))
+    _ = ts[1]
 
 
 def put_be32(mut data: List[UInt8], value: UInt32):
@@ -396,20 +410,54 @@ struct PulseClient(Movable):
 
     def send_all(mut self, data: List[UInt8], first_flags: Int32) -> Int:
         """Returns bytes sent, 0 if the socket is full, or -1 on failure."""
+        if self.fd < 0:
+            return -1
         var sent = 0
         var flags = first_flags
+        var eagain_retries = 0
+        var pfd = Array[UInt8, 8](fill=0)
+        var fd32 = UInt32(self.fd)
+        pfd[0] = UInt8(fd32 & 0xFF)
+        pfd[1] = UInt8((fd32 >> 8) & 0xFF)
+        pfd[2] = UInt8((fd32 >> 16) & 0xFF)
+        pfd[3] = UInt8((fd32 >> 24) & 0xFF)
         while sent < len(data):
             var count = Int(external_call["send", Int64](Int32(self.fd), data.unsafe_ptr().unsafe_offset(sent), Int64(len(data) - sent), flags))
-            if count <= 0:
-                var error = external_call["__errno_location", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0]
-                if error == EINTR:
-                    continue
-                if error == EAGAIN and sent == 0:
-                    return 0
-                if error != EAGAIN:
-                    return -1
-            else:
+            if count > 0:
                 sent += count
+                eagain_retries = 0
+                # Finish a started frame, or the stream would lose its framing.
+                flags = MSG_NOSIGNAL
+                continue
+            if count == 0:
+                return -1
+            var error = external_call["__errno_location", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0]
+            if error == EINTR:
+                continue
+            if error == EAGAIN and sent == 0:
+                return 0
+            if error != EAGAIN:
+                return -1
+            # Partial frame already on the wire: avoid tight CPU spin while waiting for POLLOUT.
+            eagain_retries += 1
+            if eagain_retries > SEND_ALL_MAX_EAGAIN_RETRIES:
+                return -1
+            pfd[4] = POLLOUT_MASK
+            pfd[5] = 0
+            pfd[6] = 0
+            pfd[7] = 0
+            var pr = external_call["poll", Int32](Pointer(to=pfd), UInt64(1), SEND_ALL_POLL_TIMEOUT_MS)
+            var revents = Int(pfd[6]) | (Int(pfd[7]) << 8)
+            if pr > 0:
+                if (revents & (POLLERR_MASK | POLLHUP_MASK | POLLNVAL_MASK)) != 0:
+                    return -1
+                if eagain_retries >= 2:
+                    _pulse_sleep_ns(SEND_ALL_BACKOFF_NS)
+            elif pr < 0:
+                var poll_err = external_call["__errno_location", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0]
+                if poll_err != EINTR:
+                    return -1
+                _pulse_sleep_ns(SEND_ALL_BACKOFF_NS)
             # Finish a started frame, or the stream would lose its framing.
             flags = MSG_NOSIGNAL
         return sent

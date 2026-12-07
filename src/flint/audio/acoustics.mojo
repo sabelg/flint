@@ -164,23 +164,44 @@ def evaluate_emitter_acoustics(
     var dir = delta * inv_d
     var eps = Float32(0.025)
 
-    # 1. Step along direct line-of-sight up to 4 walls to accumulate transmission loss
+    # 1. Step along direct line-of-sight up to 4 walls to accumulate transmission loss,
+    #    deduplicating closed-mesh exit backfaces and duplicate faces within wall thickness (~0.08 m).
     var cur_orig = listener_pos + dir * eps
+    var traveled = eps
     var remaining = dist - Float32(2.0) * eps
     var total_tl_db = Float32(0.0)
     var hits = 0
+    var last_wall_t = Float32(-1.0)
+    var inside_closed_wall = False
+    var wall_merge_m = Float32(0.08)
 
-    for _ in range(4):
-        if remaining <= Float32(0.02):
+    for _ in range(12):
+        if hits >= 4 or remaining <= Float32(0.02):
             break
         var hit = bvh.raycast(cur_orig, dir, remaining)
         if not hit.hit:
             break
-        hits += 1
-        var mat = materials.get(hit.material_id)
-        total_tl_db += mat.transmission_loss_db
+        var hit_t = traveled + hit.t
+        var is_backface = hit.normal.dot(dir) > Float32(0.0)
+        var within_thickness = last_wall_t >= Float32(0.0) and (hit_t - last_wall_t) < wall_merge_m
+
+        if inside_closed_wall and is_backface:
+            # Exiting a closed-mesh wall whose entry front face was already counted
+            inside_closed_wall = False
+        elif within_thickness:
+            # Coplanar / double-sided / thin-wall face closer than wall thickness (~0.08 m)
+            if is_backface:
+                inside_closed_wall = False
+        else:
+            hits += 1
+            var mat = materials.get(hit.material_id)
+            total_tl_db += mat.transmission_loss_db
+            last_wall_t = hit_t
+            inside_closed_wall = not is_backface
+
         var advance = hit.t + eps
         cur_orig = cur_orig + dir * advance
+        traveled += advance
         remaining -= advance
 
     res.direct_blocked = hits > 0
@@ -287,7 +308,7 @@ def probe_room_sabine_rt60(
         return out^
 
     var safe_max_dist = (
-        max(Float32(0.35), min(Float32(1.0e12), max_probe_dist))
+        max(Float32(0.35), min(Float32(200.0), max_probe_dist))
         if isfinite(max_probe_dist)
         else Float32(50.0)
     )
@@ -302,28 +323,42 @@ def probe_room_sabine_rt60(
 
     var dists = Array[Float32, 6](fill=safe_max_dist)
     var alphas = Array[Float32, 6](fill=1.0)  # Open sky = 100% absorption (anechoic escape)
+    var hit_flags = Array[Bool, 6](fill=False)
     var hits = 0
-    var dist_sum = Float64(0.0)
+    var hit_dist_sum = Float64(0.0)
 
     for i in range(6):
         var h = bvh.raycast(listener_pos, dirs[i], safe_max_dist)
         if h.hit:
             hits += 1
+            hit_flags[i] = True
             var d = max(Float32(0.35), min(safe_max_dist, h.t)) if isfinite(h.t) else safe_max_dist
             dists[i] = d
-            dist_sum += Float64(d)
+            hit_dist_sum += Float64(d)
             var mat = materials.get(h.material_id)
             var ab = mat.absorption_mid if isfinite(mat.absorption_mid) else Float32(0.5)
             alphas[i] = max(Float32(0.02), min(Float32(0.99), ab))
-        else:
-            dist_sum += Float64(safe_max_dist)
 
     out.hit_count = hits
     out.enclosure_factor = Float32(hits) / Float32(6.0)
-    out.mean_distance_m = Float32(min(3.4e38, dist_sum / 6.0))
 
     if hits == 0:
+        out.mean_distance_m = min(safe_max_dist, Float32(30.0))
         return out^
+
+    # Clamp open-space (missed) rays so anechoic sky/horizon escapes never inflate virtual
+    # room volume into a false giant-cathedral Sabine RT60.
+    var mean_hit_dist = Float32(hit_dist_sum / Float64(hits))
+    var open_ray_clamp = min(
+        safe_max_dist,
+        max(Float32(1.5), min(Float32(8.0), mean_hit_dist * Float32(1.5))),
+    )
+    var dist_sum = Float64(0.0)
+    for i in range(6):
+        if not hit_flags[i]:
+            dists[i] = open_ray_clamp
+        dist_sum += Float64(dists[i])
+    out.mean_distance_m = Float32(min(3.4e38, dist_sum / 6.0))
 
     var wx64 = max(1.0, Float64(dists[0]) + Float64(dists[1]))
     var wy64 = max(1.0, Float64(dists[2]) + Float64(dists[3]))

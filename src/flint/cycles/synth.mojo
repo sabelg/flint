@@ -176,6 +176,30 @@ struct SampleBank(Movable):
         self.folders.append(Folder(name, files^, ids^))
         return len(self.folders) - 1
 
+    def clip_cached(self, name: String, n: Int) -> Int:
+        """RT-safe zero-I/O, zero-allocation clip lookup (returns -1 if not preloaded)."""
+        for fi in range(len(self.folders)):
+            if self.folders[fi].name == name:
+                var count = len(self.folders[fi].clip_ids)
+                if count == 0:
+                    return -1
+                var idx = n % count
+                if idx < 0:
+                    idx += count
+                return self.folders[fi].clip_ids[idx]
+        return -1
+
+    def preload_events(mut self, events: List[Event]):
+        """Preloads any disk samples referenced by `events` on a non-RT thread so RT playback
+        never performs filesystem scans or WAV decoding."""
+        for i in range(len(events)):
+            ref p = events[i].value
+            if p.raw or not p.has_sound:
+                continue
+            var n_val = p.get(P_N, 0.0)
+            var n_idx = Int(floor(n_val)) if isfinite(n_val) else 0
+            _ = self.clip(p.sound, n_idx)
+
     def clip(mut self, name: String, n: Int) -> Int:
         """Clip id for sound `name`, file `n` (wrapping); -1 if none."""
         var fi = self.folder(name)
@@ -197,6 +221,11 @@ struct SampleBank(Movable):
 
 
 # ---------------------------------------------------------------- voices
+
+comptime MAX_VOICE_PHASES: Int = 8
+comptime MAX_VOICE_MODES: Int = 6
+comptime MAX_KS_SLOTS: Int = 32
+comptime MAX_KS_LEN: Int = 4800
 
 
 struct Voice(Copyable, Movable):
@@ -224,10 +253,13 @@ struct Voice(Copyable, Movable):
     var f1: CytomicSVF     # voice-internal filter (drum colour, bass sweep)
     var cutoff: Float32
     var res_q: Float32
-    var phases: List[Float32]
-    var detune: List[Float32]
-    var modes: List[ModalResonator]
-    var ks: List[Float32]
+    var phases: Array[Float32, MAX_VOICE_PHASES]
+    var detune: Array[Float32, MAX_VOICE_PHASES]
+    var phase_count: Int
+    var modes: Array[ModalResonator, MAX_VOICE_MODES]
+    var mode_count: Int
+    var ks_slot: Int
+    var ks_len: Int
     var ks_pos: Int
     var noise_seed: Int
     var clip: Int
@@ -260,10 +292,13 @@ struct Voice(Copyable, Movable):
         self.f1 = CytomicSVF()
         self.cutoff = 0.0
         self.res_q = 0.707
-        self.phases = List[Float32]()
-        self.detune = List[Float32]()
-        self.modes = List[ModalResonator]()
-        self.ks = List[Float32]()
+        self.phases = Array[Float32, MAX_VOICE_PHASES](fill=0.0)
+        self.detune = Array[Float32, MAX_VOICE_PHASES](fill=1.0)
+        self.phase_count = 0
+        self.modes = Array[ModalResonator, MAX_VOICE_MODES](fill=ModalResonator())
+        self.mode_count = 0
+        self.ks_slot = -1
+        self.ks_len = 0
         self.ks_pos = 0
         self.noise_seed = 0
         self.clip = -1
@@ -284,6 +319,8 @@ struct CyclesEngine(Movable):
     var frames_since: Int      # frames rendered since then
     var cps_frac: Frac
     var voices: List[Voice]
+    var ks_pool: List[Float32]
+    var ks_stride: Int
     var bank: SampleBank
     var reverb: StereoReverbFDN
     var delay_l: List[Float32]
@@ -304,6 +341,7 @@ struct CyclesEngine(Movable):
     var hat_env: Float32
     var beat_pulse: Float32
     var last_beat_idx: Int
+    var rt_noalloc: Bool
 
     def __init__(out self, sample_rate: Int = 48000):
         var sr_safe = 48000 if sample_rate <= 0 else min(sample_rate, 384000)
@@ -314,7 +352,9 @@ struct CyclesEngine(Movable):
         self.cps_frac = Frac.from_float(0.5625)
         self.base_cycle = Frac(0, 1)
         self.frames_since = 0
-        self.voices = List[Voice]()
+        self.voices = List[Voice](capacity=96)
+        self.ks_stride = max(2, min(MAX_KS_LEN, sr_safe // 20))
+        self.ks_pool = List[Float32](length=MAX_KS_SLOTS * self.ks_stride, fill=0.0)
         self.bank = SampleBank()
         self.reverb = StereoReverbFDN(0.82, 0.32)
         self.delay_l = List[Float32](length=sr_safe * 2, fill=0.0)
@@ -334,6 +374,7 @@ struct CyclesEngine(Movable):
         self.hat_env = 0.0
         self.beat_pulse = 0.0
         self.last_beat_idx = -1
+        self.rt_noalloc = False
 
     def set_ctrl(mut self, slot: Int, value: Float32):
         """Updates one reactive control slot (`0..15`) with zero heap allocation."""
@@ -461,25 +502,30 @@ struct CyclesEngine(Movable):
         var dur_sec = dur_raw if (isfinite(dur_raw) and dur_raw >= Float32(0.0)) else Float32(0.5)
         var kind: Int
         var n_idx = Self._safe_int_f64(floor(n_val) if isfinite(n_val) else 0.0, -1000000, 1000000, 0)
-        var clip = self.bank.clip(name, n_idx)
+        var clip = self.bank.clip_cached(name, n_idx) if self.rt_noalloc else self.bank.clip(name, n_idx)
         if clip >= 0:
             kind = VK_SAMPLE
         else:
             kind = voice_kind(name)
         if kind == VK_NONE:
+            if self.rt_noalloc:
+                return
             for m in self.missing:
                 if m == name:
                     return
             self.missing.append(name)
             print("[cycles] no sound '" + name + "' (no sample folder in " + self.bank.root + " and no built-in voice)")
             return
+        if self.max_voices <= 0:
+            return
+        var steal_slot = -1
         if len(self.voices) >= self.max_voices:
-            # steal the oldest
+            # steal the oldest voice in-place (zero shift/reallocation)
             var oldest = 0
             for i in range(len(self.voices)):
                 if self.voices[i].t > self.voices[oldest].t:
                     oldest = i
-            _ = self.voices.pop(oldest)
+            steal_slot = oldest
         var v = Voice(kind)
         v.wait = offset
         v.noise_seed = Int(ev.whole_b.num * 7919 + ev.whole_b.den * 104729 + self.events_played * 31)
@@ -573,7 +619,7 @@ struct CyclesEngine(Movable):
             v.gate = Self._safe_int_f32(gate_sec * sr, 1, MAX_WAV_FRAMES, 1)
             v.release = Self._safe_int_f32(rel_sec * sr, 1, MAX_WAV_FRAMES, 1)
             v.life = v.gate + v.release
-            self._init_synth(v, kind)
+            self._init_synth(v, kind, steal_slot)
         # Track kick/snare/hat transient envelopes for beat-sync reactive telemetry
         var trig_amp = min(Float32(1.0), gain)
         if kind == VK_BD or kind == VK_TIMPANI:
@@ -582,14 +628,20 @@ struct CyclesEngine(Movable):
             self.snare_env = max(self.snare_env, trig_amp)
         elif kind == VK_HH or kind == VK_OH or kind == VK_CRASH or kind == VK_CB:
             self.hat_env = max(self.hat_env, trig_amp)
-        self.voices.append(v^)
+        if steal_slot >= 0:
+            self.voices[steal_slot] = v^
+        else:
+            self.voices.append(v^)
         self.events_played += 1
 
     def _init_drum(mut self, mut v: Voice, kind: Int, n: Float32, pitch: Float32):
         var sr = self.sr
         var tune = pitch * (Float32(1.0) - Float32(0.05) * min(n, Float32(8)))
         v.freq = tune
-        v.phases = [Float32(0), Float32(0)]
+        v.phases[0] = Float32(0)
+        v.phases[1] = Float32(0)
+        v.phase_count = 2
+        v.mode_count = 0
         var life_sec = Float32(0.5)
         if kind == VK_BD:
             life_sec = 0.7
@@ -612,48 +664,89 @@ struct CyclesEngine(Movable):
             life_sec = 0.6
         elif kind == VK_RIM:
             life_sec = 0.1
-            v.modes.append(ModalResonator(Float32(1700) * tune, 0.025, 1.0, sr))
-            v.modes.append(ModalResonator(Float32(470) * tune, 0.04, 0.5, sr))
+            v.modes[0] = ModalResonator(Float32(1700) * tune, 0.025, 1.0, sr)
+            v.modes[1] = ModalResonator(Float32(470) * tune, 0.04, 0.5, sr)
+            v.mode_count = 2
         elif kind == VK_CRASH:
             life_sec = 2.2
             v.f1.set_params(Float32(5200) * tune, 0.7, sr)
         elif kind == VK_BELL:
             life_sec = 3.5
-            var ratios: List[Float32] = [1.0, 2.76, 5.40, 8.93, 1.583, 2.241]
-            var gains: List[Float32] = [1.0, 0.55, 0.32, 0.18, 0.4, 0.3]
+            var ratios: Array[Float32, 6] = [1.0, 2.76, 5.40, 8.93, 1.583, 2.241]
+            var gains: Array[Float32, 6] = [1.0, 0.55, 0.32, 0.18, 0.4, 0.3]
             for i in range(6):
-                v.modes.append(ModalResonator(v.freq * ratios[i], Float32(1.6) / (Float32(1) + Float32(i) * 0.6), gains[i], sr))
+                v.modes[i] = ModalResonator(v.freq * ratios[i], Float32(1.6) / (Float32(1) + Float32(i) * 0.6), gains[i], sr)
+            v.mode_count = 6
         elif kind == VK_TIMPANI:
             life_sec = 2.0
             var base = v.freq * Float32(0.28)  # note 0 -> ~73 Hz (D2)
-            var ratios: List[Float32] = [1.000, 1.504, 1.742, 2.000, 2.295]
-            var gains: List[Float32] = [1.15, 0.72, 0.46, 0.38, 0.24]
-            var decays: List[Float32] = [1.00, 0.86, 0.64, 0.72, 0.48]
+            var ratios: Array[Float32, 5] = [1.000, 1.504, 1.742, 2.000, 2.295]
+            var gains: Array[Float32, 5] = [1.15, 0.72, 0.46, 0.38, 0.24]
+            var decays: Array[Float32, 5] = [1.00, 0.86, 0.64, 0.72, 0.48]
             for i in range(5):
-                v.modes.append(ModalResonator(base * ratios[i], Float32(0.62) * decays[i], gains[i], sr))
+                v.modes[i] = ModalResonator(base * ratios[i], Float32(0.62) * decays[i], gains[i], sr)
+            v.mode_count = 5
         v.life = Int(life_sec * sr)
         v.gate = v.life
         v.release = 1
 
-    def _init_synth(mut self, mut v: Voice, kind: Int):
+    def _alloc_ks_slot(mut self, skip_voice_idx: Int) -> Int:
+        """Selects an unused Karplus-Strong delay slot in `ks_pool`, stealing the oldest
+        active pluck slot if all `MAX_KS_SLOTS` are busy (zero heap allocation)."""
+        var used = Array[Bool, MAX_KS_SLOTS](fill=False)
+        var oldest_vi = -1
+        var oldest_t = -1
+        for i in range(len(self.voices)):
+            if i == skip_voice_idx:
+                continue
+            if (
+                self.voices[i].kind == VK_PLUCK
+                and self.voices[i].ks_slot >= 0
+                and self.voices[i].ks_slot < MAX_KS_SLOTS
+            ):
+                used[self.voices[i].ks_slot] = True
+                if oldest_vi < 0 or self.voices[i].t > oldest_t:
+                    oldest_vi = i
+                    oldest_t = self.voices[i].t
+        for s in range(MAX_KS_SLOTS):
+            if not used[s]:
+                return s
+        if oldest_vi >= 0:
+            var stolen_slot = self.voices[oldest_vi].ks_slot
+            self.voices[oldest_vi].ks_slot = -1
+            self.voices[oldest_vi].life = self.voices[oldest_vi].t
+            return stolen_slot
+        return 0
+
+    def _init_synth(mut self, mut v: Voice, kind: Int, steal_slot: Int = -1):
         var sr = self.sr
         if kind == VK_SUPERSAW:
-            var spread: List[Float32] = [-0.30, -0.19, -0.09, 0.0, 0.09, 0.19, 0.30]
+            var spread: Array[Float32, 7] = [-0.30, -0.19, -0.09, 0.0, 0.09, 0.19, 0.30]
             for i in range(7):
-                v.phases.append(Float32((hash_white_noise(v.noise_seed + i) + 1.0) * 0.5))
-                v.detune.append(Float32(2.0) ** (spread[i] / Float32(12.0)))
+                v.phases[i] = Float32((hash_white_noise(v.noise_seed + i) + 1.0) * 0.5)
+                v.detune[i] = Float32(2.0) ** (spread[i] / Float32(12.0))
+            v.phase_count = 7
         elif kind == VK_PAD:
-            var spread: List[Float32] = [-0.12, 0.0, 0.11]
+            var spread: Array[Float32, 3] = [-0.12, 0.0, 0.11]
             for i in range(3):
-                v.phases.append(Float32((hash_white_noise(v.noise_seed + i) + 1.0) * 0.5))
-                v.detune.append(Float32(2.0) ** (spread[i] / Float32(12.0)))
+                v.phases[i] = Float32((hash_white_noise(v.noise_seed + i) + 1.0) * 0.5)
+                v.detune[i] = Float32(2.0) ** (spread[i] / Float32(12.0))
+            v.phase_count = 3
             v.f1.set_params(1800, 0.8, sr)
         elif kind == VK_PLUCK:
-            var length = max(2, Int(sr / max(Float32(20), v.freq)))
-            for i in range(length):
-                v.ks.append(hash_white_noise(v.noise_seed + i) * 0.8)
+            var length = max(2, min(self.ks_stride, Int(sr / max(Float32(20), v.freq))))
+            var slot = self._alloc_ks_slot(steal_slot)
+            v.ks_slot = slot
+            v.ks_len = length
+            v.ks_pos = 0
+            if slot >= 0:
+                var base = slot * self.ks_stride
+                for i in range(length):
+                    self.ks_pool[base + i] = hash_white_noise(v.noise_seed + i) * 0.8
         else:
-            v.phases = [Float32(0), Float32(0)]
+            v.phases[0] = Float32(0)
+            v.phases[1] = Float32(0)
+            v.phase_count = 2
         if kind == VK_BASS:
             v.f1.set_params(800, 5.0, sr)
 
@@ -741,7 +834,7 @@ struct CyclesEngine(Movable):
                 exc = Float32(1.0)
             if k == VK_TIMPANI and v.t < 48:
                 exc = noise * Float32(0.25) * (Float32(1) - Float32(v.t) / 48)
-            for i in range(len(v.modes)):
+            for i in range(v.mode_count):
                 x += v.modes[i].step(exc)
             if k == VK_BELL:
                 x *= Float32(2.2)
@@ -773,22 +866,26 @@ struct CyclesEngine(Movable):
             v.phases[0] = wrap01(v.phases[0] + v.freq / sr)
             x = (Float32(1) - Float32(4) * abs(v.phases[0] - 0.5)) * self._env(v)
         elif k == VK_SUPERSAW or k == VK_PAD:
-            for i in range(len(v.phases)):
-                var dt = v.freq * v.detune[i] / sr
-                v.phases[i] = wrap01(v.phases[i] + dt)
-                x += poly_blep_saw(v.phases[i], dt)
-            x *= Float32(1.0) / sqrt(Float32(len(v.phases)))
+            var np = v.phase_count
+            if np > 0:
+                for i in range(np):
+                    var dt = v.freq * v.detune[i] / sr
+                    v.phases[i] = wrap01(v.phases[i] + dt)
+                    x += poly_blep_saw(v.phases[i], dt)
+                x *= Float32(1.0) / sqrt(Float32(np))
             if k == VK_PAD:
                 x = v.f1.process(x)
             x *= self._env(v) * 0.55
         elif k == VK_PLUCK:
-            var n = len(v.ks)
-            var i = v.ks_pos
-            var j = (i + 1) % n
-            x = v.ks[i]
-            v.ks[i] = (v.ks[i] + v.ks[j]) * Float32(0.4985)
-            v.ks_pos = j
-            x *= self._env(v) * 0.9
+            var n = v.ks_len
+            if v.ks_slot >= 0 and n >= 2:
+                var base = v.ks_slot * self.ks_stride
+                var i = v.ks_pos
+                var j = (i + 1) % n
+                x = self.ks_pool[base + i]
+                self.ks_pool[base + i] = (self.ks_pool[base + i] + self.ks_pool[base + j]) * Float32(0.4985)
+                v.ks_pos = j
+                x *= self._env(v) * 0.9
         elif k == VK_FM:
             v.phases[0] = wrap01(v.phases[0] + v.freq / sr)
             v.phases[1] = wrap01(v.phases[1] + v.freq * 1.0 / sr)
