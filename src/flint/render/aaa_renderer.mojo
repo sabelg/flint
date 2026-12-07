@@ -608,6 +608,7 @@ from flint.render.aaa_pass_visbuffer import (
 )
 
 comptime AAA_DISPLAY_SCRGB_FP16: UInt32 = 3  # Extended Linear scRGB (`VK_FORMAT_R16G16B16A16_SFLOAT`, `1.0 = 80 nits`, `8` bytes/px)
+comptime _AAA_ACCESS_COLOR_ATTACHMENT_READ: UInt32 = 0x80  # VK_ACCESS_COLOR_ATTACHMENT_READ_BIT (for LOAD_OP_LOAD on color attachments)
 
 
 struct FlintAaaVulkanRenderer(Movable):
@@ -3013,7 +3014,15 @@ struct FlintAaaVulkanRenderer(Movable):
         self.vk.transition_image(cmd, img, LAYOUT_TRANSFER_TARGET, PIPELINE_TOP, 0, PIPELINE_TRANSFER, ACCESS_TRANSFER_WRITE)
         for m in range(mips):
             self.vk.upload_image_mip(cmd, img, staging, chain.offsets[m], m, chain.widths[m], chain.heights[m])
-        self.vk.transition_image(cmd, img, LAYOUT_SHADER_READ_ONLY, PIPELINE_TRANSFER, ACCESS_TRANSFER_WRITE, PIPELINE_COMPUTE, ACCESS_SHADER_READ)
+        self.vk.transition_image(
+            cmd,
+            img,
+            LAYOUT_SHADER_READ_ONLY,
+            PIPELINE_TRANSFER,
+            ACCESS_TRANSFER_WRITE,
+            PIPELINE_COMPUTE | PIPELINE_FRAGMENT_SHADER,
+            ACCESS_SHADER_READ,
+        )
         var retire = List[GpuBuffer]()
         retire.append(staging^)
         if self.gpu_robust.uploads.submit(self.vk, cmd, retire^) == 0:
@@ -3087,7 +3096,15 @@ struct FlintAaaVulkanRenderer(Movable):
         self.vk.transition_image(0, img, LAYOUT_TRANSFER_TARGET, PIPELINE_TOP, 0, PIPELINE_TRANSFER, ACCESS_TRANSFER_WRITE)
         for m in range(mips):
             self.vk.upload_image_mip(0, img, self.buf_staging, mip_offsets[m], m, mip_dims[m][0], mip_dims[m][1])
-        self.vk.transition_image(0, img, LAYOUT_SHADER_READ_ONLY, PIPELINE_TRANSFER, ACCESS_TRANSFER_WRITE, PIPELINE_COMPUTE, ACCESS_SHADER_READ)
+        self.vk.transition_image(
+            0,
+            img,
+            LAYOUT_SHADER_READ_ONLY,
+            PIPELINE_TRANSFER,
+            ACCESS_TRANSFER_WRITE,
+            PIPELINE_COMPUTE | PIPELINE_FRAGMENT_SHADER,
+            ACCESS_SHADER_READ,
+        )
         var f = self.vk.submit(0)
         if f != 0:
             _ = self.vk.wait(f)
@@ -3125,7 +3142,15 @@ struct FlintAaaVulkanRenderer(Movable):
             return -1
         self.vk.transition_image(0, img, LAYOUT_TRANSFER_TARGET, PIPELINE_TOP, 0, PIPELINE_TRANSFER, ACCESS_TRANSFER_WRITE)
         self.vk.upload_image_mip(0, img, self.buf_staging, 0, 0, width, height)
-        self.vk.transition_image(0, img, LAYOUT_SHADER_READ_ONLY, PIPELINE_TRANSFER, ACCESS_TRANSFER_WRITE, PIPELINE_COMPUTE, ACCESS_SHADER_READ)
+        self.vk.transition_image(
+            0,
+            img,
+            LAYOUT_SHADER_READ_ONLY,
+            PIPELINE_TRANSFER,
+            ACCESS_TRANSFER_WRITE,
+            PIPELINE_COMPUTE | PIPELINE_FRAGMENT_SHADER,
+            ACCESS_SHADER_READ,
+        )
         var f = self.vk.submit(0)
         if f != 0:
             _ = self.vk.wait(f)
@@ -3172,7 +3197,13 @@ struct FlintAaaVulkanRenderer(Movable):
         self.vk.transition_image(0, img, LAYOUT_TRANSFER_TARGET, PIPELINE_TOP, 0, PIPELINE_TRANSFER, ACCESS_TRANSFER_WRITE)
         self.vk.upload_image_mip(0, img, self.buf_staging, 0, 0, width, height)
         self.vk.transition_image(
-            0, img, LAYOUT_SHADER_READ_ONLY, PIPELINE_TRANSFER, ACCESS_TRANSFER_WRITE, PIPELINE_COMPUTE, ACCESS_SHADER_READ
+            0,
+            img,
+            LAYOUT_SHADER_READ_ONLY,
+            PIPELINE_TRANSFER,
+            ACCESS_TRANSFER_WRITE,
+            PIPELINE_COMPUTE | PIPELINE_FRAGMENT_SHADER,
+            ACCESS_SHADER_READ,
         )
         var f = self.vk.submit(0)
         if f != 0:
@@ -3223,7 +3254,13 @@ struct FlintAaaVulkanRenderer(Movable):
         self.vk.transition_image(0, img, LAYOUT_TRANSFER_TARGET, PIPELINE_TOP, 0, PIPELINE_TRANSFER, ACCESS_TRANSFER_WRITE)
         self.vk.upload_image_mip(0, img, self.buf_staging, 0, 0, width, height)
         self.vk.transition_image(
-            0, img, LAYOUT_SHADER_READ_ONLY, PIPELINE_TRANSFER, ACCESS_TRANSFER_WRITE, PIPELINE_COMPUTE, ACCESS_SHADER_READ
+            0,
+            img,
+            LAYOUT_SHADER_READ_ONLY,
+            PIPELINE_TRANSFER,
+            ACCESS_TRANSFER_WRITE,
+            PIPELINE_COMPUTE | PIPELINE_FRAGMENT_SHADER,
+            ACCESS_SHADER_READ,
         )
         var f = self.vk.submit(0)
         if f == 0 or not self.vk.wait(f):
@@ -3310,7 +3347,13 @@ struct FlintAaaVulkanRenderer(Movable):
         self.vk.transition_image(0, img, LAYOUT_TRANSFER_TARGET, PIPELINE_TOP, 0, PIPELINE_TRANSFER, ACCESS_TRANSFER_WRITE)
         self.vk.upload_image_mip(0, img, self.buf_staging, 0, 0, fw, fh)
         self.vk.transition_image(
-            0, img, LAYOUT_SHADER_READ_ONLY, PIPELINE_TRANSFER, ACCESS_TRANSFER_WRITE, PIPELINE_COMPUTE, ACCESS_SHADER_READ
+            0,
+            img,
+            LAYOUT_SHADER_READ_ONLY,
+            PIPELINE_TRANSFER,
+            ACCESS_TRANSFER_WRITE,
+            PIPELINE_COMPUTE | PIPELINE_FRAGMENT_SHADER,
+            ACCESS_SHADER_READ,
         )
         var f = self.vk.submit(0)
         if f != 0:
@@ -3880,7 +3923,12 @@ struct FlintAaaVulkanRenderer(Movable):
 
         var alb_slot = self.upload_bc7_texture(alb_argb, tex_dim, tex_dim, srgb=True, generate_mips=True)
         var orm_slot = self.upload_bc7_texture(orm_argb, tex_dim, tex_dim, srgb=False, generate_mips=True)
-        if alb_slot >= 0 and alb_slot < 255 and orm_slot >= 0 and orm_slot < 255:
+        if (
+            alb_slot >= 0
+            and alb_slot < AAA_MAX_BINDLESS
+            and orm_slot >= 0
+            and orm_slot < AAA_MAX_BINDLESS
+        ):
             var upd = self.materials[mat_id].copy()
             upd.base_color = Vec3(1.0, 1.0, 1.0)
             upd.roughness = Float32(1.0)
@@ -4215,8 +4263,24 @@ struct FlintAaaVulkanRenderer(Movable):
             var mh = pyr[3][m]
             self.vk.upload_image_mip(0, nrm_img, self.buf_staging, nrm_offs[m], m, mw, mh)
             self.vk.upload_image_mip(0, orm_img, self.buf_staging, orm_offs[m], m, mw, mh)
-        self.vk.transition_image(0, nrm_img, LAYOUT_SHADER_READ_ONLY, PIPELINE_TRANSFER, ACCESS_TRANSFER_WRITE, PIPELINE_COMPUTE, ACCESS_SHADER_READ)
-        self.vk.transition_image(0, orm_img, LAYOUT_SHADER_READ_ONLY, PIPELINE_TRANSFER, ACCESS_TRANSFER_WRITE, PIPELINE_COMPUTE, ACCESS_SHADER_READ)
+        self.vk.transition_image(
+            0,
+            nrm_img,
+            LAYOUT_SHADER_READ_ONLY,
+            PIPELINE_TRANSFER,
+            ACCESS_TRANSFER_WRITE,
+            PIPELINE_COMPUTE | PIPELINE_FRAGMENT_SHADER,
+            ACCESS_SHADER_READ,
+        )
+        self.vk.transition_image(
+            0,
+            orm_img,
+            LAYOUT_SHADER_READ_ONLY,
+            PIPELINE_TRANSFER,
+            ACCESS_TRANSFER_WRITE,
+            PIPELINE_COMPUTE | PIPELINE_FRAGMENT_SHADER,
+            ACCESS_SHADER_READ,
+        )
         var f = self.vk.submit(0)
         if f != 0:
             _ = self.vk.wait(f)
@@ -4841,7 +4905,7 @@ struct FlintAaaVulkanRenderer(Movable):
             ref m = model.meshes[m_idx]
             var alb_slot = -1
             if m.texture >= 0 and m.texture < n_tex:
-                if out.albedo_bindless_slots[m.texture] < 0 and len(self.bindless_images) < 255:
+                if out.albedo_bindless_slots[m.texture] < 0 and self._has_bindless_capacity(1, AAA_MAX_BINDLESS):
                     ref tx = model.textures[m.texture]
                     if tx.width > 0 and tx.height > 0 and len(tx.pixels) >= tx.width * tx.height:
                         var cur_px = tx.pixels.copy()
@@ -4853,12 +4917,12 @@ struct FlintAaaVulkanRenderer(Movable):
                         out.albedo_bindless_slots[m.texture] = self.upload_bc7_texture(
                             cur_px, cw, ch, srgb=True, generate_mips=True
                         )
-                if out.albedo_bindless_slots[m.texture] >= 0 and out.albedo_bindless_slots[m.texture] < 255:
+                if out.albedo_bindless_slots[m.texture] >= 0 and out.albedo_bindless_slots[m.texture] < AAA_MAX_BINDLESS:
                     alb_slot = out.albedo_bindless_slots[m.texture]
 
             var nrm_slot = -1
             if m.normal_orm_texture >= 0 and m.normal_orm_texture < n_tex:
-                if out.normal_bindless_slots[m.normal_orm_texture] < 0 and len(self.bindless_images) < 255:
+                if out.normal_bindless_slots[m.normal_orm_texture] < 0 and self._has_bindless_capacity(1, AAA_MAX_BINDLESS):
                     ref ntx = model.textures[m.normal_orm_texture]
                     if ntx.width > 0 and ntx.height > 0 and len(ntx.pixels) >= ntx.width * ntx.height:
                         var cur_np = ntx.pixels.copy()
@@ -4876,7 +4940,7 @@ struct FlintAaaVulkanRenderer(Movable):
                         out.normal_bindless_slots[m.normal_orm_texture] = self.upload_bc5_normal_texture(
                             n_vecs, nw, nh, generate_mips=True
                         )
-                if out.normal_bindless_slots[m.normal_orm_texture] >= 0 and out.normal_bindless_slots[m.normal_orm_texture] < 255:
+                if out.normal_bindless_slots[m.normal_orm_texture] >= 0 and out.normal_bindless_slots[m.normal_orm_texture] < AAA_MAX_BINDLESS:
                     nrm_slot = out.normal_bindless_slots[m.normal_orm_texture]
 
             var orm_slot = -1
@@ -4891,7 +4955,7 @@ struct FlintAaaVulkanRenderer(Movable):
                     >= model.textures[m.occlusion_texture].width * model.textures[m.occlusion_texture].height
                 )
                 if has_sep_occ:
-                    if len(self.bindless_images) < 255:
+                    if self._has_bindless_capacity(1, AAA_MAX_BINDLESS):
                         ref otx = model.textures[m.orm_texture]
                         ref octx = model.textures[m.occlusion_texture]
                         if otx.width > 0 and otx.height > 0 and len(otx.pixels) >= otx.width * otx.height:
@@ -4911,10 +4975,10 @@ struct FlintAaaVulkanRenderer(Movable):
                                     var scaled_ao = UInt32(max(0, min(255, Int(Float32(255.0) * (Float32(1.0) - m.occlusion_strength) + r_ao * m.occlusion_strength + Float32(0.5)))))
                                     orm_px.append(UInt32(0xFF000000) | (scaled_ao << 16) | (p & 0x0000FFFF))
                             var cand_orm = self.upload_bc7_texture(orm_px, ow, oh, srgb=False, generate_mips=True)
-                            if cand_orm >= 0 and cand_orm < 255:
+                            if cand_orm >= 0 and cand_orm < AAA_MAX_BINDLESS:
                                 orm_slot = cand_orm
                 else:
-                    if out.orm_bindless_slots[m.orm_texture] < 0 and len(self.bindless_images) < 255:
+                    if out.orm_bindless_slots[m.orm_texture] < 0 and self._has_bindless_capacity(1, AAA_MAX_BINDLESS):
                         ref otx = model.textures[m.orm_texture]
                         if otx.width > 0 and otx.height > 0 and len(otx.pixels) >= otx.width * otx.height:
                             var cur_op = otx.pixels.copy()
@@ -4936,10 +5000,10 @@ struct FlintAaaVulkanRenderer(Movable):
                             out.orm_bindless_slots[m.orm_texture] = self.upload_bc7_texture(
                                 orm_px, ow, oh, srgb=False, generate_mips=True
                             )
-                    if out.orm_bindless_slots[m.orm_texture] >= 0 and out.orm_bindless_slots[m.orm_texture] < 255:
+                    if out.orm_bindless_slots[m.orm_texture] >= 0 and out.orm_bindless_slots[m.orm_texture] < AAA_MAX_BINDLESS:
                         orm_slot = out.orm_bindless_slots[m.orm_texture]
             elif m.occlusion_texture >= 0 and m.occlusion_texture < n_tex:
-                if out.orm_bindless_slots[m.occlusion_texture] < 0 and len(self.bindless_images) < 255:
+                if out.orm_bindless_slots[m.occlusion_texture] < 0 and self._has_bindless_capacity(1, AAA_MAX_BINDLESS):
                     ref octx = model.textures[m.occlusion_texture]
                     if octx.width > 0 and octx.height > 0 and len(octx.pixels) >= octx.width * octx.height:
                         var cur_op = octx.pixels.copy()
@@ -4958,11 +5022,11 @@ struct FlintAaaVulkanRenderer(Movable):
                         out.orm_bindless_slots[m.occlusion_texture] = self.upload_bc7_texture(
                             orm_px, ow, oh, srgb=False, generate_mips=True
                         )
-                if out.orm_bindless_slots[m.occlusion_texture] >= 0 and out.orm_bindless_slots[m.occlusion_texture] < 255:
+                if out.orm_bindless_slots[m.occlusion_texture] >= 0 and out.orm_bindless_slots[m.occlusion_texture] < AAA_MAX_BINDLESS:
                     orm_slot = out.orm_bindless_slots[m.occlusion_texture]
 
             if m.emissive_texture >= 0 and m.emissive_texture < n_tex:
-                if out.emissive_bindless_slots[m.emissive_texture] < 0 and len(self.bindless_images) < 255:
+                if out.emissive_bindless_slots[m.emissive_texture] < 0 and self._has_bindless_capacity(1, AAA_MAX_BINDLESS):
                     ref etx = model.textures[m.emissive_texture]
                     if etx.width > 0 and etx.height > 0 and len(etx.pixels) >= etx.width * etx.height:
                         var cur_ep = etx.pixels.copy()
@@ -8202,7 +8266,11 @@ struct FlintAaaVulkanRenderer(Movable):
                 self.vk.write_timestamp(vis_slot, q_mc + 1, PIPELINE_BOTTOM)
             self.render_graph.emit_pass_barriers(self.vk, vis_slot, 1)
             self.vk.memory_barrier2(
-                vis_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_READ)
+                vis_slot,
+                PIPELINE_COMPUTE,
+                Int(ACCESS_SHADER_WRITE),
+                PIPELINE_TRANSFER | PIPELINE_DRAW_INDIRECT | PIPELINE_VERTEX_SHADER,
+                Int(ACCESS_TRANSFER_READ | ACCESS_INDIRECT_READ | ACCESS_SHADER_READ),
             )
             if rb_slot <= 0 or rb_slot - 1 >= len(self.readback_extra):
                 self.vk.copy_buffer(vis_slot, self.ring_indirect[cur_slot], 0, self.buf_ldr_readback, 0, 4)
@@ -8227,7 +8295,13 @@ struct FlintAaaVulkanRenderer(Movable):
             )
         if not self.render_graph.emit_pass_image_transition(self.vk, vis_slot, 1, self.rg_res_depth, self.depth_img):
             self.vk.transition_image(
-                vis_slot, self.depth_img, LAYOUT_DEPTH_ATTACHMENT, PIPELINE_COMPUTE, ACCESS_SHADER_READ, PIPELINE_EARLY_FRAGMENT_TESTS, ACCESS_DEPTH_ATTACHMENT_WRITE
+                vis_slot,
+                self.depth_img,
+                LAYOUT_DEPTH_ATTACHMENT,
+                PIPELINE_COMPUTE,
+                ACCESS_SHADER_READ,
+                PIPELINE_EARLY_FRAGMENT_TESTS | PIPELINE_LATE_FRAGMENT_TESTS,
+                ACCESS_DEPTH_ATTACHMENT_READ | ACCESS_DEPTH_ATTACHMENT_WRITE,
             )
         self.vk.begin_rendering(
             vis_slot, 0, 0, self.render_w, self.render_h, True, self.vis_img.view, True, 0, 0, True, self.depth_img.view, True, 0.0
@@ -8275,7 +8349,13 @@ struct FlintAaaVulkanRenderer(Movable):
         if worklist_count > 0 and self.enable_hiz_cull and self.hiz_valid and self.frame_index > 0 and not cam_teleported:
             # Construct / downsample current frame Hi-Z depth pyramid (`D32_SFLOAT` -> per-mip `R32_SFLOAT` storage images)
             self.vk.transition_image(
-                vis_slot, self.depth_img, LAYOUT_SHADER_READ_ONLY, PIPELINE_LATE_FRAGMENT_TESTS, ACCESS_DEPTH_ATTACHMENT_WRITE, PIPELINE_COMPUTE, ACCESS_SHADER_READ
+                vis_slot,
+                self.depth_img,
+                LAYOUT_SHADER_READ_ONLY,
+                PIPELINE_EARLY_FRAGMENT_TESTS | PIPELINE_LATE_FRAGMENT_TESTS,
+                ACCESS_DEPTH_ATTACHMENT_WRITE,
+                PIPELINE_COMPUTE,
+                ACCESS_SHADER_READ,
             )
             self._record_hiz_downsample(vis_slot)
             self.vk.memory_barrier2(
@@ -8308,7 +8388,11 @@ struct FlintAaaVulkanRenderer(Movable):
                 offset=4,
             )
             self.vk.memory_barrier2(
-                vis_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_DRAW_INDIRECT, Int(ACCESS_INDIRECT_READ)
+                vis_slot,
+                PIPELINE_COMPUTE,
+                Int(ACCESS_SHADER_WRITE),
+                PIPELINE_DRAW_INDIRECT | PIPELINE_VERTEX_SHADER,
+                Int(ACCESS_INDIRECT_READ | ACCESS_SHADER_READ),
             )
 
             # Phase 2 Disocclusion Draw (LOAD existing VisBuffer & Depth, append newly visible meshlets)
@@ -8317,10 +8401,16 @@ struct FlintAaaVulkanRenderer(Movable):
                 PIPELINE_COLOR_ATTACHMENT_OUTPUT,
                 Int(ACCESS_COLOR_ATTACHMENT_WRITE),
                 PIPELINE_COLOR_ATTACHMENT_OUTPUT,
-                Int(ACCESS_COLOR_ATTACHMENT_WRITE),
+                Int(_AAA_ACCESS_COLOR_ATTACHMENT_READ | ACCESS_COLOR_ATTACHMENT_WRITE),
             )
             self.vk.transition_image(
-                vis_slot, self.depth_img, LAYOUT_DEPTH_ATTACHMENT, PIPELINE_COMPUTE, ACCESS_SHADER_READ, PIPELINE_EARLY_FRAGMENT_TESTS, ACCESS_DEPTH_ATTACHMENT_WRITE
+                vis_slot,
+                self.depth_img,
+                LAYOUT_DEPTH_ATTACHMENT,
+                PIPELINE_COMPUTE,
+                ACCESS_SHADER_READ,
+                PIPELINE_EARLY_FRAGMENT_TESTS | PIPELINE_LATE_FRAGMENT_TESTS,
+                ACCESS_DEPTH_ATTACHMENT_READ | ACCESS_DEPTH_ATTACHMENT_WRITE,
             )
             self.vk.begin_rendering(
                 vis_slot, 0, 0, self.render_w, self.render_h, True, self.vis_img.view, False, 0, 0, True, self.depth_img.view, False, 0.0
@@ -8347,10 +8437,15 @@ struct FlintAaaVulkanRenderer(Movable):
         if am_vis_draws > 0 and self._ensure_visbuffer_alphamask_pipeline() != 0:
             self.vk.memory_barrier2(
                 vis_slot,
-                PIPELINE_COLOR_ATTACHMENT_OUTPUT | PIPELINE_LATE_FRAGMENT_TESTS,
+                PIPELINE_COLOR_ATTACHMENT_OUTPUT | PIPELINE_EARLY_FRAGMENT_TESTS | PIPELINE_LATE_FRAGMENT_TESTS,
                 Int(ACCESS_COLOR_ATTACHMENT_WRITE | ACCESS_DEPTH_ATTACHMENT_WRITE),
                 PIPELINE_COLOR_ATTACHMENT_OUTPUT | PIPELINE_EARLY_FRAGMENT_TESTS | PIPELINE_LATE_FRAGMENT_TESTS,
-                Int(ACCESS_COLOR_ATTACHMENT_WRITE | ACCESS_DEPTH_ATTACHMENT_READ | ACCESS_DEPTH_ATTACHMENT_WRITE),
+                Int(
+                    _AAA_ACCESS_COLOR_ATTACHMENT_READ
+                    | ACCESS_COLOR_ATTACHMENT_WRITE
+                    | ACCESS_DEPTH_ATTACHMENT_READ
+                    | ACCESS_DEPTH_ATTACHMENT_WRITE
+                ),
             )
             self.vk.begin_rendering(
                 vis_slot, 0, 0, self.render_w, self.render_h, True, self.vis_img.view, False, 0, 0, True, self.depth_img.view, False, 0.0
@@ -8375,10 +8470,15 @@ struct FlintAaaVulkanRenderer(Movable):
         if outline_vis_draws > 0 and self._ensure_npr_outline_pipeline() != 0:
             self.vk.memory_barrier2(
                 vis_slot,
-                PIPELINE_COLOR_ATTACHMENT_OUTPUT | PIPELINE_LATE_FRAGMENT_TESTS,
+                PIPELINE_COLOR_ATTACHMENT_OUTPUT | PIPELINE_EARLY_FRAGMENT_TESTS | PIPELINE_LATE_FRAGMENT_TESTS,
                 Int(ACCESS_COLOR_ATTACHMENT_WRITE | ACCESS_DEPTH_ATTACHMENT_WRITE),
                 PIPELINE_COLOR_ATTACHMENT_OUTPUT | PIPELINE_EARLY_FRAGMENT_TESTS | PIPELINE_LATE_FRAGMENT_TESTS,
-                Int(ACCESS_COLOR_ATTACHMENT_WRITE | ACCESS_DEPTH_ATTACHMENT_READ | ACCESS_DEPTH_ATTACHMENT_WRITE),
+                Int(
+                    _AAA_ACCESS_COLOR_ATTACHMENT_READ
+                    | ACCESS_COLOR_ATTACHMENT_WRITE
+                    | ACCESS_DEPTH_ATTACHMENT_READ
+                    | ACCESS_DEPTH_ATTACHMENT_WRITE
+                ),
             )
             self.vk.begin_rendering(
                 vis_slot, 0, 0, self.render_w, self.render_h, True, self.vis_img.view, False, 0, 0, True, self.depth_img.view, False, 0.0
@@ -8408,7 +8508,13 @@ struct FlintAaaVulkanRenderer(Movable):
             )
         if not self.render_graph.emit_pass_image_transition(self.vk, vis_slot, 2, self.rg_res_depth, self.depth_img):
             self.vk.transition_image(
-                vis_slot, self.depth_img, LAYOUT_SHADER_READ_ONLY, PIPELINE_LATE_FRAGMENT_TESTS, ACCESS_DEPTH_ATTACHMENT_WRITE, PIPELINE_COMPUTE, ACCESS_SHADER_READ
+                vis_slot,
+                self.depth_img,
+                LAYOUT_SHADER_READ_ONLY,
+                PIPELINE_EARLY_FRAGMENT_TESTS | PIPELINE_LATE_FRAGMENT_TESTS,
+                ACCESS_DEPTH_ATTACHMENT_WRITE,
+                PIPELINE_COMPUTE,
+                ACCESS_SHADER_READ,
             )
         # Refresh multi-mip Hi-Z pyramid from the final frame depth for next frame's Phase 1 occlusion cull
         if n_inst > 0 and self.enable_hiz_cull:
@@ -8503,7 +8609,11 @@ struct FlintAaaVulkanRenderer(Movable):
                 self.staging_ring.record_copy(self.vk, cur_slot, cur_slot, sl_vsm_ind, self.buf_vsm_indirect, 0)
                 self.staging_ring.record_copy(self.vk, cur_slot, cur_slot, sl_vsm_pairs, self.ring_draw_pairs[cur_slot], (4 * self.max_draws) * 8)
                 self.vk.memory_barrier2(
-                    cur_slot, PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_WRITE), PIPELINE_DRAW_INDIRECT | PIPELINE_VERTEX_SHADER, Int(ACCESS_INDIRECT_READ | ACCESS_SHADER_READ)
+                    cur_slot,
+                    PIPELINE_TRANSFER,
+                    Int(ACCESS_TRANSFER_WRITE),
+                    PIPELINE_DRAW_INDIRECT | PIPELINE_VERTEX_SHADER | PIPELINE_FRAGMENT_SHADER,
+                    Int(ACCESS_INDIRECT_READ | ACCESS_SHADER_READ),
                 )
 
         # ====================================================================
@@ -10566,7 +10676,7 @@ struct FlintAaaVulkanRenderer(Movable):
         base_vfx_count: Int = 0,
         base_bindless_min: Int = 1,
     ):
-        """Synchronously reclaims sketch-owned bindless textures (`< 255`), meshes/BLAS, materials,
+        """Synchronously reclaims sketch-owned bindless textures (`< AAA_MAX_BINDLESS`), meshes/BLAS, materials,
         particles, volumetrics, decals, VSM pages, and temporal history for sub-second hot-reload."""
         if not self.active or self.vk.device == 0:
             return

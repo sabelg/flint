@@ -21,7 +21,7 @@ CloudShadowMap, SH9 / ReSTIR / TC-NRC GI, Froxel fog, and `.flook` stylized look
 """
 
 from std.collections import List
-from std.math import abs, cos, exp, max, min, sin, sqrt
+from std.math import abs, cos, exp, floor, max, min, sin, sqrt
 from std.memory import bitcast
 from flint.core.math import Vec3
 from flint.core.transform import Quat
@@ -45,6 +45,7 @@ from flint.render.shader_dsl import (
     sqrt_f,
 )
 from flint.render.aaa_visbuffer import (
+    AAA_ORTHO_HEIGHT_WORD,
     AAA_PUSH_WORDS,
     BIND_AAA_GLOBALS,
     BIND_AAA_HDR_OUT,
@@ -52,9 +53,6 @@ from flint.render.aaa_visbuffer import (
     BIND_AAA_VSM_TABLE,
     BIND_AAA_VSM_TEX,
     emit_camera_ray,
-    emit_mat4_mul_point,
-    emit_vec3_dot,
-    emit_vec3_normalize,
 )
 from flint.render.aaa_visbuffer_shade import AAA_FLAG_VSM
 from flint.render.aaa_vsm import emit_vsm_pcss_shadow
@@ -389,36 +387,54 @@ def surfel_2dgs_project_shader() -> List[UInt32]:
     dsl.return_if(gid.ge(surfel_count))
 
     var sbase = surfel_off + gid * UInt32(SURFEL_GPU_WORDS)
-    var px = b_hist.load_f32(sbase + UInt32(0))
-    var py = b_hist.load_f32(sbase + UInt32(1))
-    var pz = b_hist.load_f32(sbase + UInt32(2))
+    var spos = GpuVec3(
+        b_hist.load_f32(sbase + UInt32(0)),
+        b_hist.load_f32(sbase + UInt32(1)),
+        b_hist.load_f32(sbase + UInt32(2)),
+    )
     var op = b_hist.load_f32(sbase + UInt32(3))
+    var su = max_f(b_hist.load_f32(sbase + UInt32(8)), Float32(1.0e-4))
+    var sv = max_f(b_hist.load_f32(sbase + UInt32(9)), Float32(1.0e-4))
+    # Conservative 2.5-sigma world bounding sphere (`r2 < 6.25` => `r < 2.5`)
+    var r_bound = max_f(su, sv) * dsl.f32(2.51) + dsl.f32(1.0e-3)
 
-    # Camera-space linear depth
-    var cx = b_globals.load_f32(dsl.u32(32))
-    var cy = b_globals.load_f32(dsl.u32(33))
-    var cz = b_globals.load_f32(dsl.u32(34))
-    var fx = b_globals.load_f32(dsl.u32(36))
-    var fy = b_globals.load_f32(dsl.u32(37))
-    var fz = b_globals.load_f32(dsl.u32(38))
-    var z_lin = (px - cx) * fx + (py - cy) * fy + (pz - cz) * fz
-
-    # Project with ViewProj (`b_globals[0..15]`) for frustum test
-    var m = dsl.raw_module()
-    var clip = emit_mat4_mul_point(m[], b_globals.buf_id, m[].uint(0), px.id, py.id, pz.id)
-    var clip_x = GpuF32(dsl.mod_addr, clip[0])
-    var clip_y = GpuF32(dsl.mod_addr, clip[1])
-    var clip_w = GpuF32(dsl.mod_addr, clip[3])
-    var inv_w = dsl.f32(1.0) / max_f(abs_f(clip_w), Float32(1.0e-4))
-    var ndc_x = abs_f(clip_x * inv_w)
-    var ndc_y = abs_f(clip_y * inv_w)
+    # Camera-space radius-aware frustum culling (perspective + orthographic)
+    var is_ortho = b_globals.load_f32(dsl.u32(UInt32(AAA_ORTHO_HEIGHT_WORD))).gt(Float32(0.0))
+    var cam_eye = GpuVec3(
+        b_globals.load_f32(dsl.u32(32)),
+        b_globals.load_f32(dsl.u32(33)),
+        b_globals.load_f32(dsl.u32(34)),
+    )
+    var cam_fwd = GpuVec3(
+        b_globals.load_f32(dsl.u32(36)),
+        b_globals.load_f32(dsl.u32(37)),
+        b_globals.load_f32(dsl.u32(38)),
+    )
+    var tan_hx = max_f(abs_f(b_globals.load_f32(dsl.u32(39))), Float32(1.0e-4))
+    var cam_right = GpuVec3(
+        b_globals.load_f32(dsl.u32(40)),
+        b_globals.load_f32(dsl.u32(41)),
+        b_globals.load_f32(dsl.u32(42)),
+    )
+    var tan_hy = max_f(abs_f(b_globals.load_f32(dsl.u32(43))), Float32(1.0e-4))
+    var cam_up = GpuVec3(
+        b_globals.load_f32(dsl.u32(44)),
+        b_globals.load_f32(dsl.u32(45)),
+        b_globals.load_f32(dsl.u32(46)),
+    )
+    var rel_cam = spos - cam_eye
+    var z_lin = dot(rel_cam, cam_fwd)
+    var x_cam = dot(rel_cam, cam_right)
+    var y_cam = dot(rel_cam, cam_up)
+    var z_scale = select_f(is_ortho, dsl.f32(1.0), max_f(z_lin, Float32(0.05)))
+    var sec_x = select_f(is_ortho, dsl.f32(1.0), sqrt_f(dsl.f32(1.0) + tan_hx * tan_hx))
+    var sec_y = select_f(is_ortho, dsl.f32(1.0), sqrt_f(dsl.f32(1.0) + tan_hy * tan_hy))
 
     var visible = (
         op.gt(Float32(0.01))
-        & z_lin.gt(Float32(0.05))
-        & clip_w.gt(Float32(0.01))
-        & ndc_x.lt(Float32(1.45))
-        & ndc_y.lt(Float32(1.45))
+        & (z_lin + r_bound).gt(Float32(0.05))
+        & abs_f(x_cam).le(z_scale * tan_hx + r_bound * sec_x)
+        & abs_f(y_cam).le(z_scale * tan_hy + r_bound * sec_y)
     )
 
     dsl.if_then(visible)
@@ -681,6 +697,35 @@ def surfel_2dgs_raster_shader() -> List[UInt32]:
         GpuF32(dsl.mod_addr, cam_ray.direction[2]),
     )
 
+    # Preload camera basis & per-pixel screen-plane constants once for early AABB rejection
+    var is_ortho = b_globals.load_f32(dsl.u32(UInt32(AAA_ORTHO_HEIGHT_WORD))).gt(Float32(0.0))
+    var cam_eye = GpuVec3(
+        b_globals.load_f32(dsl.u32(32)),
+        b_globals.load_f32(dsl.u32(33)),
+        b_globals.load_f32(dsl.u32(34)),
+    )
+    var cam_fwd = GpuVec3(
+        b_globals.load_f32(dsl.u32(36)),
+        b_globals.load_f32(dsl.u32(37)),
+        b_globals.load_f32(dsl.u32(38)),
+    )
+    var tan_hx = b_globals.load_f32(dsl.u32(39))
+    var cam_right = GpuVec3(
+        b_globals.load_f32(dsl.u32(40)),
+        b_globals.load_f32(dsl.u32(41)),
+        b_globals.load_f32(dsl.u32(42)),
+    )
+    var tan_hy = b_globals.load_f32(dsl.u32(43))
+    var cam_up = GpuVec3(
+        b_globals.load_f32(dsl.u32(44)),
+        b_globals.load_f32(dsl.u32(45)),
+        b_globals.load_f32(dsl.u32(46)),
+    )
+    var ray_px = ndc_x * tan_hx
+    var ray_py = ndc_y * tan_hy
+    var sec_x = select_f(is_ortho, dsl.f32(1.0), sqrt_f(dsl.f32(1.0) + ray_px * ray_px))
+    var sec_y = select_f(is_ortho, dsl.f32(1.0), sqrt_f(dsl.f32(1.0) + ray_py * ray_py))
+
     # Accumulators for front-to-back 2DGS G-buffer resolve
     var trans = dsl.var_f32_const(1.0)
     var acc_w = dsl.var_f32_const(0.0)
@@ -708,13 +753,30 @@ def surfel_2dgs_raster_shader() -> List[UInt32]:
         b_hist.load_f32(sbase + UInt32(1)),
         b_hist.load_f32(sbase + UInt32(2)),
     )
+    var su = max_f(b_hist.load_f32(sbase + UInt32(8)), Float32(1.0e-4))
+    var sv = max_f(b_hist.load_f32(sbase + UInt32(9)), Float32(1.0e-4))
+
+    # Early screen-space AABB / frustum + depth rejection before loading quaternion
+    # or evaluating tangent-frame / covariance math (`r2 < 6.25` => `r < 2.5`).
+    var r_bound = max_f(su, sv) * dsl.f32(2.51) + dsl.f32(1.0e-3)
+    var rel_cam = spos - cam_eye
+    var cz = dot(rel_cam, cam_fwd)
+    var cx_cam = dot(rel_cam, cam_right)
+    var cy_cam = dot(rel_cam, cam_up)
+    var z_scale = select_f(is_ortho, dsl.f32(1.0), cz)
+    var in_screen_aabb = (
+        (cz + r_bound).gt(Float32(0.0))
+        & (~has_scene_z | (cz - r_bound).lt(z_scene))
+        & abs_f(cx_cam - z_scale * ray_px).le(r_bound * sec_x)
+        & abs_f(cy_cam - z_scale * ray_py).le(r_bound * sec_y)
+    )
+
+    dsl.if_then(in_screen_aabb)
     var sop = b_hist.load_f32(sbase + UInt32(3))
     var qx = b_hist.load_f32(sbase + UInt32(4))
     var qy = b_hist.load_f32(sbase + UInt32(5))
     var qz = b_hist.load_f32(sbase + UInt32(6))
     var qw = b_hist.load_f32(sbase + UInt32(7))
-    var su = max_f(b_hist.load_f32(sbase + UInt32(8)), Float32(1.0e-4))
-    var sv = max_f(b_hist.load_f32(sbase + UInt32(9)), Float32(1.0e-4))
 
     var basis = _emit_quat_basis(dsl, qx, qy, qz, qw)
     var tu = basis[0]
@@ -768,6 +830,7 @@ def surfel_2dgs_raster_shader() -> List[UInt32]:
     dsl.end_if()
     dsl.end_if()
     dsl.end_if()
+    dsl.end_if()  # in_screen_aabb
 
     idx.set(icur + UInt32(1))
     dsl.end_loop()
@@ -924,24 +987,78 @@ def rasterize_2dgs_cpu(
     var depth = List[Float32](length=npix, fill=Float32(0.0))
     var oct_n = List[Float32](length=npix * 2, fill=Float32(0.0))
 
-    # Sort front-to-back by view depth
+    # Frustum-cull & sort front-to-back by view depth, recording screen-space pixel AABBs
     var order = List[Int](capacity=len(surfels))
     var zs = List[Float32](capacity=len(surfels))
+    var box_x0 = List[Int](capacity=len(surfels))
+    var box_x1 = List[Int](capacity=len(surfels))
+    var box_y0 = List[Int](capacity=len(surfels))
+    var box_y1 = List[Int](capacity=len(surfels))
+    var safe_thx = max(Float32(1.0e-4), abs(tan_hx))
+    var safe_thy = max(Float32(1.0e-4), abs(tan_hy))
+    var sec_fx = sqrt(Float32(1.0) + safe_thx * safe_thx)
+    var sec_fy = sqrt(Float32(1.0) + safe_thy * safe_thy)
     for i in range(len(surfels)):
-        var dz = (surfels[i].pos - cam_pos).dot(cam_fwd)
-        if dz > Float32(0.05) and surfels[i].opacity > Float32(0.01):
-            order.append(i)
-            zs.append(dz)
+        ref sf = surfels[i]
+        if sf.opacity <= Float32(0.01):
+            continue
+        var rel = sf.pos - cam_pos
+        var dz = rel.dot(cam_fwd)
+        var r_bound = max(max(Float32(1.0e-4), sf.scale_u), max(Float32(1.0e-4), sf.scale_v)) * Float32(2.51) + Float32(1.0e-3)
+        if dz + r_bound <= Float32(0.05):
+            continue
+        var cx_cam = rel.dot(cam_right)
+        var cy_cam = rel.dot(cam_up)
+        var z_sc = max(dz, Float32(0.05))
+        if abs(cx_cam) > z_sc * safe_thx + r_bound * sec_fx or abs(cy_cam) > z_sc * safe_thy + r_bound * sec_fy:
+            continue
+        var min_px = 0
+        var max_px = w - 1
+        var min_py = 0
+        var max_py = h - 1
+        if dz > r_bound:
+            var min_rx = (cx_cam - r_bound) / (dz - r_bound) if (cx_cam - r_bound) < Float32(0.0) else (cx_cam - r_bound) / (dz + r_bound)
+            var max_rx = (cx_cam + r_bound) / (dz - r_bound) if (cx_cam + r_bound) > Float32(0.0) else (cx_cam + r_bound) / (dz + r_bound)
+            var min_ry = (cy_cam - r_bound) / (dz - r_bound) if (cy_cam - r_bound) < Float32(0.0) else (cy_cam - r_bound) / (dz + r_bound)
+            var max_ry = (cy_cam + r_bound) / (dz - r_bound) if (cy_cam + r_bound) > Float32(0.0) else (cy_cam + r_bound) / (dz + r_bound)
+            var ndc_x0 = min_rx / safe_thx
+            var ndc_x1 = max_rx / safe_thx
+            var ndc_y0 = min_ry / safe_thy
+            var ndc_y1 = max_ry / safe_thy
+            min_px = max(0, Int(floor((ndc_x0 + Float32(1.0)) * Float32(0.5) * Float32(w))) - 1)
+            max_px = min(w - 1, Int(floor((ndc_x1 + Float32(1.0)) * Float32(0.5) * Float32(w))) + 1)
+            min_py = max(0, Int(floor((Float32(1.0) - ndc_y1) * Float32(0.5) * Float32(h))) - 1)
+            max_py = min(h - 1, Int(floor((Float32(1.0) - ndc_y0) * Float32(0.5) * Float32(h))) + 1)
+            if min_px > max_px or min_py > max_py:
+                continue
+        order.append(i)
+        zs.append(dz)
+        box_x0.append(min_px)
+        box_x1.append(max_px)
+        box_y0.append(min_py)
+        box_y1.append(max_py)
     for i in range(1, len(order)):
         var oi = order[i]
         var zi = zs[i]
+        var x0i = box_x0[i]
+        var x1i = box_x1[i]
+        var y0i = box_y0[i]
+        var y1i = box_y1[i]
         var j = i - 1
         while j >= 0 and zs[j] > zi:
             order[j + 1] = order[j]
             zs[j + 1] = zs[j]
+            box_x0[j + 1] = box_x0[j]
+            box_x1[j + 1] = box_x1[j]
+            box_y0[j + 1] = box_y0[j]
+            box_y1[j + 1] = box_y1[j]
             j -= 1
         order[j + 1] = oi
         zs[j + 1] = zi
+        box_x0[j + 1] = x0i
+        box_x1[j + 1] = x1i
+        box_y0[j + 1] = y0i
+        box_y1[j + 1] = y1i
 
     var sd = sun_dir.normalized()
     for py in range(h):
@@ -961,6 +1078,8 @@ def rasterize_2dgs_cpu(
             for k in range(len(order)):
                 if T < Float32(0.01):
                     break
+                if px < box_x0[k] or px > box_x1[k] or py < box_y0[k] or py > box_y1[k]:
+                    continue
                 var sf = surfels[order[k]]
                 var basis = sf.tangent_frame()
                 var tu = basis[0]

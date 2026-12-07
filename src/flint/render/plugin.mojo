@@ -14,12 +14,15 @@ Provides:
   clears `ui_draw_list`; calls `renderer.shutdown()` deterministically in `STAGE_SHUTDOWN`.
 """
 from std.collections import Dict, List
+from std.ffi import external_call
 from std.math import isfinite, max, min, sqrt
+from std.memory import bitcast
 from flint.anim.plugin import AnimAssetCache, SkeletonComponent
 from flint.anim.pose import SkeletonInstance
 from flint.anim.skinning import (
     PALETTE_FLOATS,
     SKIN_LBS,
+    SKIN_DQS,
     SKIN_COR,
     SkinDraw,
     effective_method,
@@ -27,7 +30,8 @@ from flint.anim.skinning import (
     matrix_rigid,
     skin_vertex,
 )
-from flint.assets.model import NativeModel, NativeSkin
+from flint.assets.meshlet import AAA_VERTEX_BYTES, AAA_VERTEX_WORDS
+from flint.assets.model import NativeMesh, NativeModel, NativeSkin
 from flint.app.engine_app import (
     EngineApp,
     EnginePlugin,
@@ -50,11 +54,36 @@ from flint.ecs.world import (
     World,
     comp_hash64,
 )
+from flint.platform.vulkan import (
+    ACCESS_AS_READ_KHR,
+    ACCESS_AS_WRITE_KHR,
+    ACCESS_SHADER_READ,
+    ACCESS_SHADER_WRITE,
+    ACCESS_TRANSFER_WRITE,
+    PIPELINE_AS_BUILD_KHR,
+    PIPELINE_COMPUTE,
+    PIPELINE_TRANSFER,
+    PIPELINE_VERTEX_SHADER,
+)
 from flint.render.aaa_clustered_lights import AaaClusterLight
 from flint.render.aaa_gpu_particles import AaaParticleEmitter
 from flint.render.instance_batch import InstanceBatch
-from flint.render.aaa_renderer import AaaSkinnedMeshEntry
-from flint.render.aaa_skinning_rt import DualQuat, BoneSmear
+from flint.render.aaa_renderer import AaaSkinnedMeshEntry, FlintAaaVulkanRenderer, zero_push_scratch
+from flint.render.aaa_skinning_rt import (
+    AAA_GPU_SKIN_MODE_LBS,
+    AAA_MAX_SKIN_BONES,
+    AAA_SKIN_CUR_BONES_BASE,
+    AAA_SKIN_CUR_MORPH_WEIGHTS_BASE,
+    AAA_SKIN_CUR_SMEAR_BASE,
+    AAA_SKIN_MAX_MORPH_SLOTS,
+    AAA_SKIN_MAX_PACKED_U8_JOINTS,
+    AAA_SKIN_PREV_BONES_BASE,
+    AAA_SKIN_PREV_MORPH_WEIGHTS_BASE,
+    AAA_SKIN_PREV_POS_BASE,
+    AAA_SKIN_PREV_SMEAR_BASE,
+    BoneSmear,
+    DualQuat,
+)
 from flint.render.material_graph import (
     MaterialAsset,
     MAT_DOMAIN_CLEARCOAT,
@@ -176,6 +205,7 @@ struct SkinnedPrimitive(Copyable, Movable):
     var skin: Int
     var owns_material: Bool
     var entry: AaaSkinnedMeshEntry
+    var mesh_idx: Int
 
 
 struct RenderPluginStateResource(Resource, Movable):
@@ -1094,16 +1124,51 @@ def _skin_palette(
     return palette^
 
 
+def _skin_tangent_dir(
+    palette: List[Float32],
+    draw: SkinDraw,
+    p: Vec3,
+    t: Vec3,
+    center: Vec3,
+    joints_at: Int,
+    weights_at: Int,
+) -> Vec3:
+    """Transforms a bind-space tangent direction matching `draw.method` (`SKIN_LBS`, `SKIN_DQS`, `SKIN_COR`)."""
+    if draw.method != SKIN_LBS:
+        return skin_vertex(draw, p, t, center, joints_at, weights_at)[1]
+    var joints = Pointer[UInt16, origin=MutAnyOrigin](unsafe_from_address=joints_at)
+    var weights = Pointer[Float32, origin=MutAnyOrigin](unsafe_from_address=weights_at)
+    var acc = Vec3(0.0, 0.0, 0.0)
+    var total = Float32(0.0)
+    for k in range(4):
+        var w = weights[unsafe_offset=k]
+        var ji = Int(joints[unsafe_offset=k])
+        if w > Float32(0.0) and ji < draw.joint_count:
+            var m = ji * PALETTE_FLOATS
+            var tk = Vec3(
+                palette[m + 0] * t.x + palette[m + 1] * t.y + palette[m + 2] * t.z,
+                palette[m + 4] * t.x + palette[m + 5] * t.y + palette[m + 6] * t.z,
+                palette[m + 8] * t.x + palette[m + 9] * t.y + palette[m + 10] * t.z,
+            )
+            acc = acc + tk * w
+            total += w
+    if total <= Float32(1.0e-5):
+        return t
+    var l = acc.length()
+    return acc * (Float32(1.0) / l) if l > Float32(1.0e-6) else t
+
+
 def _skin_cpu_mesh_with_palette(
     mut renderer: ScalableRenderer,
     skin_entry: AaaSkinnedMeshEntry,
+    bind_mesh: NativeMesh,
     skin: NativeSkin,
     matrices: List[Mat4],
     mesh_inverse: Optional[Mat4],
     method: Int,
     morph_weights: List[Float32],
 ):
-    """Exact CPU affine / `SKIN_LBS` / `SKIN_COR` / `SKIN_DQS` skinning path for Tier 0."""
+    """Exact CPU affine / `SKIN_LBS` / `SKIN_COR` / `SKIN_DQS` skinning path for Tier 0 (full UInt16 joints)."""
     var mid = skin_entry.mesh_entry.mesh_id
     if mid < 0 or mid >= len(renderer.cpu_meshes) or len(skin.joints) == 0:
         return
@@ -1120,40 +1185,455 @@ def _skin_cpu_mesh_with_palette(
     draw.palette = Int(palette.unsafe_ptr())
     draw.joint_count = len(skin.joints)
     var rigid = fill_palette(draw.palette, skin, matrices, mesh_inverse)
-    var has_centers = len(m.centers) == vc * 3
+    var has_centers = len(bind_mesh.centers) == vc * 3
     draw.method = effective_method(method, rigid, has_centers)
-    var rigged = len(m.joints) >= vc * 4 and len(m.weights) >= vc * 4
-    var has_nrm = len(m.normals) >= vc * 3
-    var targets = min(len(morph_weights), min(m.morph_count, len(m.morph_positions) // (vc * 3)))
-    var has_mnrm = targets > 0 and len(m.morph_normals) >= targets * vc * 3
-    var j_base = Int(m.joints.unsafe_ptr())
-    var w_base = Int(m.weights.unsafe_ptr())
+    var rigged = len(bind_mesh.joints) >= vc * 4 and len(bind_mesh.weights) >= vc * 4
+    var has_bind_nrm = len(bind_mesh.normals) >= vc * 3
+    var has_dst_nrm = len(m.normals) >= vc * 3
+    var targets = min(
+        len(morph_weights),
+        min(bind_mesh.morph_count, len(bind_mesh.morph_positions) // (vc * 3)),
+    )
+    var has_mnrm = targets > 0 and len(bind_mesh.morph_normals) >= targets * vc * 3
+    var j_base = Int(bind_mesh.joints.unsafe_ptr())
+    var w_base = Int(bind_mesh.weights.unsafe_ptr())
     for vi in range(vc):
         var p = Vec3(bind_pos[vi * 3], bind_pos[vi * 3 + 1], bind_pos[vi * 3 + 2])
-        var n = Vec3(m.normals[vi * 3], m.normals[vi * 3 + 1], m.normals[vi * 3 + 2]) if has_nrm else Vec3(0.0, 1.0, 0.0)
+        var n = (
+            Vec3(bind_mesh.normals[vi * 3], bind_mesh.normals[vi * 3 + 1], bind_mesh.normals[vi * 3 + 2])
+            if has_bind_nrm
+            else Vec3(0.0, 1.0, 0.0)
+        )
         for j in range(targets):
             var mw = morph_weights[j]
             if mw == Float32(0.0):
                 continue
             var offset = (j * vc + vi) * 3
-            p = p + Vec3(m.morph_positions[offset], m.morph_positions[offset + 1], m.morph_positions[offset + 2]) * mw
+            p = p + Vec3(
+                bind_mesh.morph_positions[offset],
+                bind_mesh.morph_positions[offset + 1],
+                bind_mesh.morph_positions[offset + 2],
+            ) * mw
             if has_mnrm:
-                n = n + Vec3(m.morph_normals[offset], m.morph_normals[offset + 1], m.morph_normals[offset + 2]) * mw
+                n = n + Vec3(
+                    bind_mesh.morph_normals[offset],
+                    bind_mesh.morph_normals[offset + 1],
+                    bind_mesh.morph_normals[offset + 2],
+                ) * mw
+        if targets > 0 and has_mnrm:
+            var nl = n.length()
+            if nl > Float32(1.0e-6):
+                n = n * (Float32(1.0) / nl)
         if not rigged:
             m.positions[vi * 3] = p.x
             m.positions[vi * 3 + 1] = p.y
             m.positions[vi * 3 + 2] = p.z
+            if has_dst_nrm:
+                m.normals[vi * 3] = n.x
+                m.normals[vi * 3 + 1] = n.y
+                m.normals[vi * 3 + 2] = n.z
             continue
-        var center = Vec3(m.centers[vi * 3], m.centers[vi * 3 + 1], m.centers[vi * 3 + 2]) if has_centers else p
+        var center = (
+            Vec3(bind_mesh.centers[vi * 3], bind_mesh.centers[vi * 3 + 1], bind_mesh.centers[vi * 3 + 2])
+            if has_centers
+            else p
+        )
         var res = skin_vertex(draw, p, n, center, j_base + vi * 8, w_base + vi * 16)
         m.positions[vi * 3 + 0] = res[0].x
         m.positions[vi * 3 + 1] = res[0].y
         m.positions[vi * 3 + 2] = res[0].z
-        if has_nrm:
+        if has_dst_nrm:
             m.normals[vi * 3 + 0] = res[1].x
             m.normals[vi * 3 + 1] = res[1].y
             m.normals[vi * 3 + 2] = res[1].z
     _ = len(palette)
+
+
+def _dispatch_gpu_lbs_skinning(
+    mut gpu: FlintAaaVulkanRenderer,
+    skin_entry: AaaSkinnedMeshEntry,
+    cur_bones: List[DualQuat],
+    prev_bones: List[DualQuat],
+    cur_morphs: List[Float32],
+    prev_morphs: List[Float32],
+):
+    """Dispatches `pipe_dq_skinning` on Vulkan with `Push[10] = AAA_GPU_SKIN_MODE_LBS` for rigid `SKIN_LBS` meshes."""
+    if not gpu.active or skin_entry.vertex_count <= 0:
+        return
+    gpu._remove_pending_skin_update(skin_entry)
+
+    var pal_off = max(0, skin_entry.bone_palette_offset)
+    var max_avail = min(skin_entry.bone_count, max(0, AAA_MAX_SKIN_BONES - (pal_off // 8)))
+    var cur_base = AAA_SKIN_CUR_BONES_BASE + pal_off
+    var prev_base = AAA_SKIN_PREV_BONES_BASE + pal_off
+    var n_cur = min(max_avail, len(cur_bones))
+    var cur_w = List[UInt32](length=n_cur * 8, fill=0)
+    for b in range(n_cur):
+        cur_bones[b].write_words(cur_w, b * 8)
+    var n_prev = min(max_avail, len(prev_bones))
+    var prev_w = List[UInt32](length=n_prev * 8, fill=0)
+    for b in range(n_prev):
+        prev_bones[b].write_words(prev_w, b * 8)
+
+    var m_first = max(0, skin_entry.morph_weight_first_slot)
+    var max_m = 0
+    if skin_entry.morph_count > 0 and len(cur_morphs) > 0:
+        max_m = min(skin_entry.morph_count, max(0, AAA_SKIN_MAX_MORPH_SLOTS - m_first))
+    var cw_words = List[UInt32](length=max_m, fill=0)
+    var pw_words = List[UInt32](length=max_m, fill=0)
+    if max_m > 0:
+        var has_pm = len(prev_morphs) > 0
+        for mi in range(max_m):
+            var cw = cur_morphs[mi] if mi < len(cur_morphs) else Float32(0.0)
+            var pw = (prev_morphs[mi] if mi < len(prev_morphs) else Float32(0.0)) if has_pm else cw
+            cw_words[mi] = bitcast[DType.uint32](cw)
+            pw_words[mi] = bitcast[DType.uint32](pw)
+
+    var n_clr = max(n_cur, n_prev)
+    var cur_bytes = len(cur_w) * 4
+    var prev_bytes = len(prev_w) * 4
+    var mw_bytes = max_m * 4
+    var st_p = (cur_bytes + 15) & ~15
+    var st_cw = st_p + ((prev_bytes + 15) & ~15)
+    var st_pw = st_cw + ((mw_bytes + 15) & ~15)
+    var total_b = st_pw + ((mw_bytes + 15) & ~15)
+
+    gpu._wait_all_in_flight()
+    if total_b > 0:
+        gpu.ensure_staging_capacity(total_b)
+        if gpu.buf_staging.cpu_address == 0 or gpu.buf_staging.size < total_b:
+            return
+        if cur_bytes > 0:
+            _ = external_call["memcpy", Int](gpu.buf_staging.cpu_address, Int(cur_w.unsafe_ptr()), cur_bytes)
+        if prev_bytes > 0:
+            _ = external_call["memcpy", Int](gpu.buf_staging.cpu_address + st_p, Int(prev_w.unsafe_ptr()), prev_bytes)
+        if mw_bytes > 0:
+            _ = external_call["memcpy", Int](gpu.buf_staging.cpu_address + st_cw, Int(cw_words.unsafe_ptr()), mw_bytes)
+            _ = external_call["memcpy", Int](gpu.buf_staging.cpu_address + st_pw, Int(pw_words.unsafe_ptr()), mw_bytes)
+    _ = len(cur_w) + len(prev_w) + len(cw_words) + len(pw_words)
+
+    if not gpu.vk.begin_commands(0):
+        return
+    if cur_bytes > 0:
+        gpu.vk.copy_buffer(0, gpu.buf_staging, 0, gpu.buf_skinning, cur_base * 4, cur_bytes)
+    if prev_bytes > 0:
+        gpu.vk.copy_buffer(0, gpu.buf_staging, st_p, gpu.buf_skinning, prev_base * 4, prev_bytes)
+    if mw_bytes > 0:
+        gpu.vk.copy_buffer(0, gpu.buf_staging, st_cw, gpu.buf_skinning, (AAA_SKIN_CUR_MORPH_WEIGHTS_BASE + m_first) * 4, mw_bytes)
+        gpu.vk.copy_buffer(0, gpu.buf_staging, st_pw, gpu.buf_skinning, (AAA_SKIN_PREV_MORPH_WEIGHTS_BASE + m_first) * 4, mw_bytes)
+    if n_clr > 0:
+        gpu.vk.fill_buffer(0, gpu.buf_skinning, (AAA_SKIN_CUR_SMEAR_BASE + pal_off) * 4, n_clr * 32, 0)
+        gpu.vk.fill_buffer(0, gpu.buf_skinning, (AAA_SKIN_PREV_SMEAR_BASE + pal_off) * 4, n_clr * 32, 0)
+    if total_b > 0 or n_clr > 0:
+        gpu.vk.memory_barrier2(
+            0, PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ)
+        )
+
+    zero_push_scratch(gpu.push_scratch)
+    gpu.push_scratch[0] = UInt32(skin_entry.vertex_count)
+    gpu.push_scratch[1] = UInt32(skin_entry.skin_bind_first_slot)
+    gpu.push_scratch[2] = UInt32(skin_entry.mesh_entry.first_vertex)
+    gpu.push_scratch[3] = UInt32(AAA_SKIN_CUR_BONES_BASE + skin_entry.bone_palette_offset)
+    gpu.push_scratch[4] = UInt32(AAA_SKIN_PREV_BONES_BASE + skin_entry.bone_palette_offset)
+    gpu.push_scratch[5] = UInt32(AAA_SKIN_CUR_SMEAR_BASE + skin_entry.bone_palette_offset)
+    gpu.push_scratch[6] = UInt32(AAA_SKIN_PREV_SMEAR_BASE + skin_entry.bone_palette_offset)
+    gpu.push_scratch[7] = UInt32(max(0, skin_entry.morph_count))
+    gpu.push_scratch[8] = UInt32(max(0, skin_entry.morph_weight_first_slot))
+    gpu.push_scratch[9] = UInt32(max(0, skin_entry.morph_delta_first_slot))
+    gpu.push_scratch[10] = AAA_GPU_SKIN_MODE_LBS
+    gpu.push_scratch[11] = UInt32(0)
+
+    _ = gpu._ensure_dq_skinning_pipeline()
+    var ds_skin = gpu.desc_sets[0] if len(gpu.desc_sets) > 0 else gpu.desc_set
+    gpu.vk.dispatch_aaa(
+        0,
+        gpu.pipe_dq_skinning,
+        gpu.pipe_layout,
+        ds_skin,
+        gpu.push_scratch,
+        (skin_entry.vertex_count + 63) // 64,
+        1,
+    )
+
+    var me = skin_entry.mesh_entry.copy()
+    if gpu.vk.has_ray_query and me.mesh_id < len(gpu.mesh_blas) and gpu.mesh_blas[me.mesh_id].handle != 0:
+        gpu.vk.memory_barrier2(
+            0,
+            PIPELINE_COMPUTE,
+            Int(ACCESS_SHADER_WRITE),
+            PIPELINE_AS_BUILD_KHR | PIPELINE_VERTEX_SHADER | PIPELINE_COMPUTE,
+            Int(ACCESS_AS_WRITE_KHR | ACCESS_AS_READ_KHR | ACCESS_SHADER_READ),
+        )
+        var v_addr = gpu.vk.buffer_device_address(gpu.buf_vertices)
+        var i_addr = gpu.vk.buffer_device_address(gpu.buf_indices) + UInt64(me.first_index * 4)
+        var max_v = max(0, me.first_vertex + me.vertex_count - 1)
+        gpu.vk.refit_blas_triangles(
+            0,
+            gpu.mesh_blas[me.mesh_id],
+            v_addr,
+            AAA_VERTEX_BYTES,
+            max_v,
+            i_addr,
+            me.triangle_count,
+            gpu.buf_as_scratch,
+        )
+        gpu.vk.memory_barrier2(
+            0,
+            PIPELINE_AS_BUILD_KHR,
+            Int(ACCESS_AS_WRITE_KHR | ACCESS_AS_READ_KHR),
+            PIPELINE_AS_BUILD_KHR | PIPELINE_COMPUTE,
+            Int(ACCESS_AS_WRITE_KHR | ACCESS_AS_READ_KHR | ACCESS_SHADER_READ),
+        )
+    else:
+        gpu.vk.memory_barrier2(
+            0,
+            PIPELINE_COMPUTE,
+            Int(ACCESS_SHADER_WRITE),
+            PIPELINE_VERTEX_SHADER | PIPELINE_COMPUTE,
+            Int(ACCESS_SHADER_READ),
+        )
+    var f = gpu.vk.submit(0)
+    if f != 0:
+        _ = gpu.vk.wait(f)
+
+
+def _skin_and_upload_vulkan_exact(
+    mut renderer: ScalableRenderer,
+    skin_entry: AaaSkinnedMeshEntry,
+    bind_mesh: NativeMesh,
+    skin: NativeSkin,
+    cur_matrices: List[Mat4],
+    cur_mesh_inv: Optional[Mat4],
+    prev_matrices: List[Mat4],
+    prev_mesh_inv: Optional[Mat4],
+    has_prev: Bool,
+    method: Int,
+    cur_morphs: List[Float32],
+    prev_morphs: List[Float32],
+):
+    """Evaluates exact `SKIN_COR`, non-rigid `SKIN_LBS`, or >256-joint (`UInt16`) skinning for current & previous
+    frames, uploads deformed `(pos, nrm, tan)` into `buf_vertices` and `prev_pos` into `buf_skinning`, and refits BLAS."""
+    ref gpu = renderer.gpu_slot[0]
+    var mid = skin_entry.mesh_entry.mesh_id
+    var vc = skin_entry.vertex_count
+    if not gpu.active or vc <= 0 or mid < 0 or not gpu.geom.is_mesh_live(mid) or len(skin.joints) == 0:
+        return
+    if len(bind_mesh.positions) < vc * 3:
+        return
+
+    gpu._remove_pending_skin_update(skin_entry)
+
+    var cur_palette = List[Float32](length=len(skin.joints) * PALETTE_FLOATS, fill=Float32(0.0))
+    var cur_draw = SkinDraw()
+    cur_draw.palette = Int(cur_palette.unsafe_ptr())
+    cur_draw.joint_count = len(skin.joints)
+    var cur_rigid = fill_palette(cur_draw.palette, skin, cur_matrices, cur_mesh_inv)
+    var has_centers = len(bind_mesh.centers) == vc * 3
+    cur_draw.method = effective_method(method, cur_rigid, has_centers)
+
+    var prev_palette = List[Float32]()
+    var prev_draw = SkinDraw()
+    if has_prev:
+        prev_palette = List[Float32](length=len(skin.joints) * PALETTE_FLOATS, fill=Float32(0.0))
+        prev_draw.palette = Int(prev_palette.unsafe_ptr())
+        prev_draw.joint_count = len(skin.joints)
+        var prev_rigid = fill_palette(prev_draw.palette, skin, prev_matrices, prev_mesh_inv)
+        prev_draw.method = effective_method(method, prev_rigid, has_centers)
+
+    var rigged = len(bind_mesh.joints) >= vc * 4 and len(bind_mesh.weights) >= vc * 4
+    var has_nrm = len(bind_mesh.normals) >= vc * 3
+    var has_tan = len(bind_mesh.tangents) >= vc * 4
+    var cur_targets = min(
+        len(cur_morphs),
+        min(bind_mesh.morph_count, len(bind_mesh.morph_positions) // (vc * 3)),
+    )
+    var has_cmnrm = cur_targets > 0 and len(bind_mesh.morph_normals) >= cur_targets * vc * 3
+    var use_prev_m = len(prev_morphs) > 0
+    var prev_m_len = len(prev_morphs) if use_prev_m else len(cur_morphs)
+    var prev_targets = min(
+        prev_m_len,
+        min(bind_mesh.morph_count, len(bind_mesh.morph_positions) // (vc * 3)),
+    )
+
+    var j_base = Int(bind_mesh.joints.unsafe_ptr())
+    var w_base = Int(bind_mesh.weights.unsafe_ptr())
+    var first_v = skin_entry.mesh_entry.first_vertex
+    var prev_pos_words = List[UInt32](length=vc * 3, fill=0)
+    var has_cpu_mirror = mid < len(renderer.cpu_meshes) and len(renderer.cpu_meshes[mid].positions) >= vc * 3
+    var has_cpu_nrm = has_cpu_mirror and len(renderer.cpu_meshes[mid].normals) >= vc * 3
+
+    for vi in range(vc):
+        var bp = Vec3(bind_mesh.positions[vi * 3], bind_mesh.positions[vi * 3 + 1], bind_mesh.positions[vi * 3 + 2])
+        var bn = (
+            Vec3(bind_mesh.normals[vi * 3], bind_mesh.normals[vi * 3 + 1], bind_mesh.normals[vi * 3 + 2])
+            if has_nrm
+            else Vec3(0.0, 1.0, 0.0)
+        )
+        var bt: Vec3
+        if has_tan:
+            bt = Vec3(bind_mesh.tangents[vi * 4], bind_mesh.tangents[vi * 4 + 1], bind_mesh.tangents[vi * 4 + 2])
+        else:
+            var ref_v = Vec3(0.0, 0.0, 1.0) if abs(bn.y) > Float32(0.9) else Vec3(0.0, 1.0, 0.0)
+            bt = ref_v.cross(bn).normalized()
+
+        var p = bp
+        var n = bn
+        for mi in range(cur_targets):
+            var mw = cur_morphs[mi]
+            if mw == Float32(0.0):
+                continue
+            var off = (mi * vc + vi) * 3
+            p = p + Vec3(
+                bind_mesh.morph_positions[off],
+                bind_mesh.morph_positions[off + 1],
+                bind_mesh.morph_positions[off + 2],
+            ) * mw
+            if has_cmnrm:
+                n = n + Vec3(
+                    bind_mesh.morph_normals[off],
+                    bind_mesh.morph_normals[off + 1],
+                    bind_mesh.morph_normals[off + 2],
+                ) * mw
+        if cur_targets > 0 and has_cmnrm:
+            var nl = n.length()
+            if nl > Float32(1.0e-6):
+                n = n * (Float32(1.0) / nl)
+
+        var out_p = p
+        var out_n = n
+        var out_t = bt
+        var center = (
+            Vec3(bind_mesh.centers[vi * 3], bind_mesh.centers[vi * 3 + 1], bind_mesh.centers[vi * 3 + 2])
+            if has_centers
+            else p
+        )
+        if rigged:
+            var res = skin_vertex(cur_draw, p, n, center, j_base + vi * 8, w_base + vi * 16)
+            out_p = res[0]
+            out_n = res[1]
+            out_t = _skin_tangent_dir(cur_palette, cur_draw, p, bt, center, j_base + vi * 8, w_base + vi * 16)
+
+        var out_pp = out_p
+        if has_prev:
+            var pp = bp
+            for mi in range(prev_targets):
+                var mw = prev_morphs[mi] if use_prev_m else cur_morphs[mi]
+                if mw == Float32(0.0):
+                    continue
+                var off = (mi * vc + vi) * 3
+                pp = pp + Vec3(
+                    bind_mesh.morph_positions[off],
+                    bind_mesh.morph_positions[off + 1],
+                    bind_mesh.morph_positions[off + 2],
+                ) * mw
+            if rigged:
+                var p_center = (
+                    Vec3(bind_mesh.centers[vi * 3], bind_mesh.centers[vi * 3 + 1], bind_mesh.centers[vi * 3 + 2])
+                    if has_centers
+                    else pp
+                )
+                out_pp = skin_vertex(prev_draw, pp, bn, p_center, j_base + vi * 8, w_base + vi * 16)[0]
+            else:
+                out_pp = pp
+
+        var dst_w = (first_v + vi) * AAA_VERTEX_WORDS
+        gpu.geom.vertex_words[dst_w + 0] = bitcast[DType.uint32](out_p.x)
+        gpu.geom.vertex_words[dst_w + 1] = bitcast[DType.uint32](out_p.y)
+        gpu.geom.vertex_words[dst_w + 2] = bitcast[DType.uint32](out_p.z)
+        gpu.geom.vertex_words[dst_w + 3] = bitcast[DType.uint32](out_n.x)
+        gpu.geom.vertex_words[dst_w + 4] = bitcast[DType.uint32](out_n.y)
+        gpu.geom.vertex_words[dst_w + 5] = bitcast[DType.uint32](out_n.z)
+        gpu.geom.vertex_words[dst_w + 6] = bitcast[DType.uint32](out_t.x)
+        gpu.geom.vertex_words[dst_w + 7] = bitcast[DType.uint32](out_t.y)
+        gpu.geom.vertex_words[dst_w + 8] = bitcast[DType.uint32](out_t.z)
+
+        prev_pos_words[vi * 3 + 0] = bitcast[DType.uint32](out_pp.x)
+        prev_pos_words[vi * 3 + 1] = bitcast[DType.uint32](out_pp.y)
+        prev_pos_words[vi * 3 + 2] = bitcast[DType.uint32](out_pp.z)
+
+        if has_cpu_mirror:
+            renderer.cpu_meshes[mid].positions[vi * 3 + 0] = out_p.x
+            renderer.cpu_meshes[mid].positions[vi * 3 + 1] = out_p.y
+            renderer.cpu_meshes[mid].positions[vi * 3 + 2] = out_p.z
+            if has_cpu_nrm:
+                renderer.cpu_meshes[mid].normals[vi * 3 + 0] = out_n.x
+                renderer.cpu_meshes[mid].normals[vi * 3 + 1] = out_n.y
+                renderer.cpu_meshes[mid].normals[vi * 3 + 2] = out_n.z
+
+    _ = len(cur_palette) + len(prev_palette)
+
+    var vb_start = first_v * AAA_VERTEX_BYTES
+    var vb_len = vc * AAA_VERTEX_BYTES
+    var pp_len = vc * 12
+    var st_pp = (vb_len + 15) & ~15
+    var total_b = st_pp + ((pp_len + 15) & ~15)
+    gpu._wait_all_in_flight()
+    gpu.ensure_staging_capacity(total_b)
+    if gpu.buf_staging.cpu_address == 0 or gpu.buf_staging.size < total_b:
+        return
+    _ = external_call["memcpy", Int](
+        gpu.buf_staging.cpu_address,
+        Int(gpu.geom.vertex_words.unsafe_ptr()) + vb_start,
+        vb_len,
+    )
+    _ = external_call["memcpy", Int](
+        gpu.buf_staging.cpu_address + st_pp,
+        Int(prev_pos_words.unsafe_ptr()),
+        pp_len,
+    )
+    _ = len(prev_pos_words)
+
+    if not gpu.vk.begin_commands(0):
+        return
+    gpu.vk.copy_buffer(0, gpu.buf_staging, 0, gpu.buf_vertices, vb_start, vb_len)
+    gpu.vk.copy_buffer(
+        0,
+        gpu.buf_staging,
+        st_pp,
+        gpu.buf_skinning,
+        (AAA_SKIN_PREV_POS_BASE + skin_entry.skin_bind_first_slot * 3) * 4,
+        pp_len,
+    )
+    var me = skin_entry.mesh_entry.copy()
+    if gpu.vk.has_ray_query and me.mesh_id < len(gpu.mesh_blas) and gpu.mesh_blas[me.mesh_id].handle != 0:
+        gpu.vk.memory_barrier2(
+            0,
+            PIPELINE_TRANSFER,
+            Int(ACCESS_TRANSFER_WRITE),
+            PIPELINE_AS_BUILD_KHR | PIPELINE_VERTEX_SHADER | PIPELINE_COMPUTE,
+            Int(ACCESS_AS_WRITE_KHR | ACCESS_AS_READ_KHR | ACCESS_SHADER_READ),
+        )
+        var v_addr = gpu.vk.buffer_device_address(gpu.buf_vertices)
+        var i_addr = gpu.vk.buffer_device_address(gpu.buf_indices) + UInt64(me.first_index * 4)
+        var max_v = max(0, me.first_vertex + me.vertex_count - 1)
+        gpu.vk.refit_blas_triangles(
+            0,
+            gpu.mesh_blas[me.mesh_id],
+            v_addr,
+            AAA_VERTEX_BYTES,
+            max_v,
+            i_addr,
+            me.triangle_count,
+            gpu.buf_as_scratch,
+        )
+        gpu.vk.memory_barrier2(
+            0,
+            PIPELINE_AS_BUILD_KHR,
+            Int(ACCESS_AS_WRITE_KHR | ACCESS_AS_READ_KHR),
+            PIPELINE_AS_BUILD_KHR | PIPELINE_COMPUTE,
+            Int(ACCESS_AS_WRITE_KHR | ACCESS_AS_READ_KHR | ACCESS_SHADER_READ),
+        )
+    else:
+        gpu.vk.memory_barrier2(
+            0,
+            PIPELINE_TRANSFER,
+            Int(ACCESS_TRANSFER_WRITE),
+            PIPELINE_VERTEX_SHADER | PIPELINE_COMPUTE,
+            Int(ACCESS_SHADER_READ),
+        )
+    var f = gpu.vk.submit(0)
+    if f != 0:
+        _ = gpu.vk.wait(f)
 
 
 def _sync_skin_parts(
@@ -1171,6 +1651,9 @@ def _sync_skin_parts(
         var skin_id = part.skin
         if skin_id < 0 or skin_id >= len(model.skins):
             continue
+        if part.mesh_idx < 0 or part.mesh_idx >= len(model.meshes):
+            continue
+        ref bind_mesh = model.meshes[part.mesh_idx]
         var morphs_opt = skel.pose.morphs.get(part.node)
         var prev_morphs_opt = skel.prev_morphs.get(part.node)
         var has_cur_morphs = Bool(morphs_opt)
@@ -1186,7 +1669,9 @@ def _sync_skin_parts(
             var cur = preview.value().copy()
             var previous = state.preview_prev_bone_palettes.get(key)
             var prev = previous.value().copy() if previous else cur.copy()
-            if len(cur_morphs) > 0:
+            if renderer.uses_vulkan() and model.skin_method == SKIN_LBS and len(cur) <= AAA_SKIN_MAX_PACKED_U8_JOINTS:
+                _dispatch_gpu_lbs_skinning(renderer.gpu_slot[0], part.entry, cur, prev, cur_morphs, prev_morphs)
+            elif len(cur_morphs) > 0:
                 if len(prev_morphs) > 0:
                     renderer.update_skinned_mesh_bones(part.entry, cur, prev, True, cur_morphs, prev_morphs)
                 else:
@@ -1214,21 +1699,48 @@ def _sync_skin_parts(
             prev_smears = cur_smears.copy()
 
         var all_rigid = cur_rigid and prev_rigid
+        var needs_wide_joints = len(skin.joints) > AAA_SKIN_MAX_PACKED_U8_JOINTS
         if renderer.uses_vulkan():
-            if len(cur_morphs) > 0:
-                renderer.gpu_slot[0].update_skinned_mesh_morphs(part.entry, cur_morphs, prev_morphs)
-            if all_rigid:
-                _ = renderer.gpu_slot[0].update_skinned_mesh_bones(
-                    part.entry, cur_dq, prev_dq, invalidate_vsm=False, defer_to_frame=True
+            if model.skin_method == SKIN_COR or (model.skin_method == SKIN_LBS and not all_rigid) or needs_wide_joints:
+                var exact_method = model.skin_method if model.skin_method >= 0 else SKIN_DQS
+                _skin_and_upload_vulkan_exact(
+                    renderer,
+                    part.entry,
+                    bind_mesh,
+                    skin,
+                    skel.world_matrices,
+                    mesh_inv,
+                    skel.prev_world_matrices,
+                    prev_mesh_inv,
+                    has_prev_mats,
+                    exact_method,
+                    cur_morphs,
+                    prev_morphs,
+                )
+            elif model.skin_method == SKIN_LBS:
+                _dispatch_gpu_lbs_skinning(
+                    renderer.gpu_slot[0], part.entry, cur_dq, prev_dq, cur_morphs, prev_morphs
                 )
             else:
-                # Non-uniform bone scale / shear path: upload BoneSmear affine frames + J^-T normals!
-                _ = renderer.gpu_slot[0].update_skinned_mesh_smear(
-                    part.entry, cur_dq, prev_dq, cur_smears, prev_smears, invalidate_vsm=False, defer_to_frame=True
-                )
-        elif (not cur_rigid) or model.skin_method == SKIN_LBS or model.skin_method == SKIN_COR:
+                if len(cur_morphs) > 0:
+                    renderer.gpu_slot[0].update_skinned_mesh_morphs(part.entry, cur_morphs, prev_morphs)
+                if all_rigid:
+                    _ = renderer.gpu_slot[0].update_skinned_mesh_bones(
+                        part.entry, cur_dq, prev_dq, invalidate_vsm=False, defer_to_frame=True
+                    )
+                else:
+                    # Non-uniform bone scale / shear path: upload BoneSmear affine frames + J^-T normals!
+                    _ = renderer.gpu_slot[0].update_skinned_mesh_smear(
+                        part.entry, cur_dq, prev_dq, cur_smears, prev_smears, invalidate_vsm=False, defer_to_frame=True
+                    )
+        elif (
+            (not cur_rigid)
+            or model.skin_method == SKIN_LBS
+            or model.skin_method == SKIN_DQS
+            or model.skin_method == SKIN_COR
+        ):
             _skin_cpu_mesh_with_palette(
-                renderer, part.entry, skin, skel.world_matrices, mesh_inv, model.skin_method, cur_morphs
+                renderer, part.entry, bind_mesh, skin, skel.world_matrices, mesh_inv, model.skin_method, cur_morphs
             )
         else:
             if len(cur_morphs) > 0:
@@ -1346,7 +1858,7 @@ def extract_scene_meshes(
                                 mat = renderer.register_material(material)
                         var entry = renderer.add_skinned_mesh(model.meshes[mi], mat, len(model.skins[skin].joints))
                         if entry.mesh_entry.mesh_id >= 0:
-                            parts.append(SkinnedPrimitive(source[2], skin, owns_material, entry^))
+                            parts.append(SkinnedPrimitive(source[2], skin, owns_material, entry^, mi))
                     if len(parts) > 0:
                         state.skinned_entries[skey] = parts[0].entry.copy()
                     state.skinned_parts[skey] = parts^

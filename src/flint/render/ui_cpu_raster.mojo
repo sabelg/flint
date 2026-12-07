@@ -5,8 +5,10 @@ for deterministic headless rendering across all `GpuUiPrim` kinds & flags:
   - `PRIM_SHAPE`: rounded rect (uniform & 4-corner), circle, outer drop shadow, outer glow,
     5-tap 16x16 tile-clamped Kawase frosted-glass scrim, V/H/diagonal gradients, border, top bevel
   - `PRIM_GLYPH`: bilinear SDF / Chlumsky MSDF / MTSDF sampling + stroke outline + drop shadow
+  - `PRIM_NINE_SLICE`: bounds-safe 3x3 border/corner/center fallback with tint & AA edges
   - `PRIM_CONTROLLER_SYMBOL`: procedural SDF symbols `0..10` + optional circular badge
   - `PRIM_LINE`: capsule segment & 12-chord quadratic Bézier + animated dashed flow & glow
+  - `PRIM_IMAGE`: bounds-safe rounded-rect SDF tint fill + optional border stroke
   - `PRIM_POLYGON` / `PRIM_POLY_DATA`: 2-pass nonzero-winding AA filled polygon
   - `PRIM_ARC`: analytical SDF ring / rounded-cap arc / progress track / rotating spinner + glow
 """
@@ -21,7 +23,9 @@ from flint.ui.draw_list import (
     PRIM_ARC,
     PRIM_CONTROLLER_SYMBOL,
     PRIM_GLYPH,
+    PRIM_IMAGE,
     PRIM_LINE,
+    PRIM_NINE_SLICE,
     PRIM_POLY_DATA,
     PRIM_POLYGON,
     PRIM_SHAPE,
@@ -185,7 +189,7 @@ def rasterize_ui_draw_list_cpu(
     """Evaluates all `GpuUiPrim` commands in `ui` onto `canvas` with Vulkan GPU SDF parity."""
     var w = canvas.width
     var h = canvas.height
-    if w <= 0 or h <= 0 or ui.count() == 0:
+    if w <= 0 or h <= 0 or len(canvas.pixels) < w * h or ui.count() == 0:
         return
 
     var glass_enabled = (ui_global_flags & UInt32(1)) == 0
@@ -458,6 +462,88 @@ def rasterize_ui_draw_list_cpu(
                             _blend_pixel(canvas.pixels, pidx, sr, sg, sb, sa * max(Float32(0.0), cov_out - cov))
                         _blend_pixel(canvas.pixels, pidx, cr, cg, cb, ca * cov)
 
+        # ---- Kind 2: PRIM_NINE_SLICE (3x3 border/corner/center CPU fallback) ----
+        elif kind == PRIM_NINE_SLICE:
+            var rx0 = min(pr.x0, pr.x1)
+            var ry0 = min(pr.y0, pr.y1)
+            var rx1 = max(pr.x0, pr.x1)
+            var ry1 = max(pr.y0, pr.y1)
+            var span_w = rx1 - rx0
+            var span_h = ry1 - ry0
+            if span_w <= Float32(0.0) or span_h <= Float32(0.0):
+                continue
+
+            var nw = max(Float32(1.0), span_w)
+            var nh = max(Float32(1.0), span_h)
+            var w_half = span_w * Float32(0.5)
+            var h_half = span_h * Float32(0.5)
+            var ncx = rx0 + w_half
+            var ncy = ry0 + h_half
+
+            var u0 = max(Float32(0.0), pr.u0 if isfinite(pr.u0) else Float32(0.0))
+            var v0 = max(Float32(0.0), pr.v0 if isfinite(pr.v0) else Float32(0.0))
+            var u1 = max(Float32(0.0), pr.u1 if isfinite(pr.u1) else Float32(0.0))
+            var v1 = max(Float32(0.0), pr.v1 if isfinite(pr.v1) else Float32(0.0))
+            var max_uv_b = max(max(u0, v0), max(u1, v1))
+            var is_uv_frac = max_uv_b < Float32(0.5001)
+            var sc_ns = max(p2, Float32(0.25))
+            var def_px = max(p0, Float32(16.0))
+            var bl_raw = (u0 * def_px) if is_uv_frac else (u0 * sc_ns)
+            var bt_raw = (v0 * def_px) if is_uv_frac else (v0 * sc_ns)
+            var br_raw = (u1 * def_px) if is_uv_frac else (u1 * sc_ns)
+            var bb_raw = (v1 * def_px) if is_uv_frac else (v1 * sc_ns)
+
+            var bx_sum = bl_raw + br_raw
+            var by_sum = bt_raw + bb_raw
+            var sx = (nw / max(Float32(1.0e-4), bx_sum)) if bx_sum > nw else Float32(1.0)
+            var sy = (nh / max(Float32(1.0e-4), by_sum)) if by_sum > nh else Float32(1.0)
+            var bl_px = bl_raw * sx
+            var br_px = br_raw * sx
+            var bt_px = bt_raw * sy
+            var bb_px = bb_raw * sy
+            var hi_x = nw - br_px
+            var hi_y = nh - bb_px
+            var use_sec_border = sa > Float32(0.001)
+
+            for py in range(iy0, iy1):
+                var fgy = Float32(py) + Float32(0.5)
+                var nly = _clampf(fgy - ry0, Float32(0.0), nh)
+                var in_y_brd = (bt_px > Float32(0.0) and nly < bt_px) or (bb_px > Float32(0.0) and nly > hi_y)
+                var row = py * w
+                for px in range(ix0, ix1):
+                    var fgx = Float32(px) + Float32(0.5)
+                    var d_ns = _rounded_box_sdf(fgx, fgy, ncx, ncy, w_half, h_half, Float32(0.0))
+                    var cov_ns = _clampf(Float32(0.5) - d_ns, Float32(0.0), Float32(1.0))
+                    if cov_ns <= Float32(0.0):
+                        continue
+                    var nlx = _clampf(fgx - rx0, Float32(0.0), nw)
+                    var in_x_brd = (bl_px > Float32(0.0) and nlx < bl_px) or (br_px > Float32(0.0) and nlx > hi_x)
+                    var pidx = row + px
+                    if in_x_brd or in_y_brd:
+                        if use_sec_border:
+                            var c_mul = Float32(0.92) if (in_x_brd and in_y_brd) else Float32(1.0)
+                            _blend_pixel(
+                                canvas.pixels,
+                                pidx,
+                                sr * c_mul,
+                                sg * c_mul,
+                                sb * c_mul,
+                                sa * cov_ns,
+                            )
+                        else:
+                            # Distinct subtle shading for 3x3 corners vs edge borders vs center
+                            var shade = Float32(0.78) if (in_x_brd and in_y_brd) else Float32(0.86)
+                            _blend_pixel(
+                                canvas.pixels,
+                                pidx,
+                                cr * shade,
+                                cg * shade,
+                                cb * shade,
+                                ca * cov_ns,
+                            )
+                    else:
+                        _blend_pixel(canvas.pixels, pidx, cr, cg, cb, ca * cov_ns)
+
         # ---- Kind 3: PRIM_CONTROLLER_SYMBOL ----
         elif kind == PRIM_CONTROLLER_SYMBOL:
             var sw = max(Float32(2.0), pr.x1 - pr.x0)
@@ -671,6 +757,43 @@ def rasterize_ui_draw_list_cpu(
                         _blend_pixel(canvas.pixels, pidx, cr, cg, cb, ca * cov_l * mask)
                     else:
                         _blend_pixel(canvas.pixels, pidx, cr, cg, cb, ca * cov_l)
+
+        # ---- Kind 5: PRIM_IMAGE (bounds-safe rounded-rect fill/tint fallback) ----
+        elif kind == PRIM_IMAGE:
+            var rx0 = min(pr.x0, pr.x1)
+            var ry0 = min(pr.y0, pr.y1)
+            var rx1 = max(pr.x0, pr.x1)
+            var ry1 = max(pr.y0, pr.y1)
+            var span_w = rx1 - rx0
+            var span_h = ry1 - ry0
+            if span_w <= Float32(0.0) or span_h <= Float32(0.0):
+                continue
+
+            var iw_half = span_w * Float32(0.5)
+            var ih_half = span_h * Float32(0.5)
+            var icx = rx0 + iw_half
+            var icy = ry0 + ih_half
+            var rad = max(Float32(0.0), p0)
+            var brd_w = max(Float32(0.0), p1)
+            var has_img_border = ((flags & UI_FLAG_BORDER) != 0) and (brd_w > Float32(0.01))
+
+            for py in range(iy0, iy1):
+                var fgy = Float32(py) + Float32(0.5)
+                var row = py * w
+                for px in range(ix0, ix1):
+                    var fgx = Float32(px) + Float32(0.5)
+                    var d_img = _rounded_box_sdf(fgx, fgy, icx, icy, iw_half, ih_half, rad)
+                    var cov_img = _clampf(Float32(0.5) - d_img, Float32(0.0), Float32(1.0))
+                    if cov_img <= Float32(0.0):
+                        continue
+                    var pidx = row + px
+                    if has_img_border:
+                        var cov_in = _clampf(Float32(0.5) - (d_img + brd_w), Float32(0.0), Float32(1.0))
+                        _blend_pixel(canvas.pixels, pidx, cr, cg, cb, ca * cov_in)
+                        var brd_cov = max(Float32(0.0), cov_img - cov_in)
+                        _blend_pixel(canvas.pixels, pidx, sr, sg, sb, sa * brd_cov)
+                    else:
+                        _blend_pixel(canvas.pixels, pidx, cr, cg, cb, ca * cov_img)
 
         # ---- Kind 6: PRIM_POLYGON ----
         elif kind == PRIM_POLYGON:
