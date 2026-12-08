@@ -458,7 +458,11 @@ def frame(dt: Float32, time: Float32) abi("C"):
 
 Draw indices start at zero and follow the visible draw order in the captured scene. Rotation in degrees and scale compose with each draw's authored transform in local space. Position replaces its world translation. Color uses linear RGB. Read normalized canvas coordinates with `pointer_x()` and `pointer_y()`. The top left is (0, 0) and both return −1 outside the canvas. Read a key with `key_down(code)`, for example `key_down(66)` for **B**. Store values between frames in 256 zero-initialized Float32 slots with `state_set(slot, value)` and `state_get(slot)`. [Tidal Loom behavior](../examples/sketches/tidal_loom/behavior.mojo)
 
-Builds use Mojo 1.2, its bundled LLD linker, and a system LLVM shared library with the WebAssembly backend. The exporter searches for libLLVM versions 24 through 20. Version 20 has been tested. Set `FLINT_WEB_LLVM` to select a specific library. Write the callback as freestanding Mojo using arithmetic, control flow, supported scalar math and the browser API. Use the native sketch for file access and imported assets. The HTML carries the scene, code and captured textures.
+Builds use Mojo 1.2, LLVM with the WebAssembly target, and LLD. On Apple silicon, run `pixi install --locked` at the SDK root to install the pinned LLVM 23 and LLD binaries. The exporter picks these up from `.pixi/envs/default/bin`. Linux builds can also use a shared LLVM library (versions 20–24) selected by `FLINT_WEB_LLVM`. The original render-and-bundle test is `pixi run python -m unittest tools.test_web_dx_publish.TestWebPublishingRemixGhostCustomShader.test_wasm32_audio_worklet_compile_and_bundle` (requires Node on PATH).
+
+Native sketches with Mojo GPU kernels additionally need the Apple Metal compiler. With full Xcode selected, install the Metal Toolchain with `xcodebuild -downloadComponent MetalToolchain` and check `xcrun metal --version` before running the native gate. The standalone Command Line Tools package supplies clang but does not supply this compiler. [Apple toolchain installation](https://developer.apple.com/documentation/Xcode/downloading-and-installing-additional-xcode-components).
+
+Write the callback as freestanding Mojo using arithmetic, control flow, supported scalar math and the browser API. Use the native sketch for file access and imported assets. The HTML carries the scene, code and captured textures.
 
 ### Create and sculpt meshes during playback
 

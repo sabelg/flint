@@ -4688,26 +4688,10 @@ struct FlintAaaVulkanRenderer(Movable):
         var n_clr = max(n_cur, n_prev) if reset_smears else 0
 
         if invalidate_vsm:
-            var mid = skin_entry.mesh_entry.mesh_id
-            var localized = False
-            if len(self.vsm_cascade_matrices) > 0 and mid >= 0 and mid < len(self.geom.meshes):
-                for fi in range(len(self.frame_instances)):
-                    if self.frame_instances[fi].mesh_id == mid:
-                        ref inst = self.frame_instances[fi]
-                        var wx = inst.world_mat.values[12]
-                        var wy = inst.world_mat.values[13]
-                        var wz = inst.world_mat.values[14]
-                        var rad = max(Float32(2.5), inst.uniform_scale * Float32(3.0))
-                        var ext = Vec3(rad, rad, rad)
-                        _ = self.vsm.invalidate_world_aabb(
-                            Vec3(wx, wy, wz) - ext,
-                            Vec3(wx, wy, wz) + ext,
-                            self.vsm_cascade_matrices,
-                            self.enable_vsm_clipmap_cascades,
-                        )
-                        localized = True
-            if not localized:
-                self.vsm.invalidate_all()
+            # The palette can move vertices outside the bind-pose bounds, including
+            # pages occupied only by the previous pose. Neither bound is available
+            # until the GPU finishes skinning, so invalidate the cached depth.
+            self.vsm.invalidate_all()
 
         if defer_to_frame:
             if n_cur > 0:
