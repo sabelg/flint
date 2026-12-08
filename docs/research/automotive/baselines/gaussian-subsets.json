@@ -1,0 +1,86 @@
+{
+  "configuration": "Equal step budget. Farthest-direction subsets, known poses, each seed uses only its own views; larger sets have fewer mean passes per photo. One outdoor vehicle, interpolated test views.",
+  "resolution": 512,
+  "steps": 750,
+  "seed_points": 16000,
+  "seed": 42,
+  "held_out": [
+    "rgba/frame_00024.png",
+    "rgba/frame_00090.png",
+    "rgba/frame_00154.png",
+    "rgba/frame_00214.png",
+    "rgba/frame_00278.png",
+    "rgba/frame_00343.png",
+    "rgba/frame_00407.png",
+    "rgba/frame_00467.png",
+    "rgba/frame_00528.png",
+    "rgba/frame_00590.png",
+    "rgba/frame_00650.png",
+    "rgba/frame_00716.png",
+    "rgba/frame_00780.png",
+    "rgba/frame_00842.png",
+    "rgba/frame_00906.png"
+  ],
+  "results": [
+    {
+      "views": 6,
+      "gaussians": 19825,
+      "training_seconds": 28.11,
+      "peak_footprint_bytes": 545473448,
+      "psnr": 19.942425282796226,
+      "foreground_psnr": 13.503027979532877,
+      "ssim": 0.8644478400548299,
+      "foreground_ssim": 0.39411577880382537
+    },
+    {
+      "views": 12,
+      "gaussians": 20199,
+      "training_seconds": 27.71,
+      "peak_footprint_bytes": 553730984,
+      "psnr": 21.86050796508789,
+      "foreground_psnr": 15.403006807963054,
+      "ssim": 0.8918126424153646,
+      "foreground_ssim": 0.4979354570309321
+    },
+    {
+      "views": 24,
+      "gaussians": 20315,
+      "training_seconds": 25.64,
+      "peak_footprint_bytes": 563561384,
+      "psnr": 22.55076675415039,
+      "foreground_psnr": 16.11424674987793,
+      "ssim": 0.8980711936950684,
+      "foreground_ssim": 0.5257121860980988
+    },
+    {
+      "views": 48,
+      "gaussians": 20430,
+      "training_seconds": 22.83,
+      "peak_footprint_bytes": 596542376,
+      "psnr": 22.866671498616537,
+      "foreground_psnr": 16.436587142944337,
+      "ssim": 0.9015501499176025,
+      "foreground_ssim": 0.543676096200943
+    },
+    {
+      "views": 96,
+      "gaussians": 20411,
+      "training_seconds": 25.03,
+      "peak_footprint_bytes": 634733552,
+      "psnr": 22.964852396647135,
+      "foreground_psnr": 16.516358375549316,
+      "ssim": 0.9030395309130351,
+      "foreground_ssim": 0.5513785282770792
+    },
+    {
+      "views": 134,
+      "gaussians": 20416,
+      "training_seconds": 29.11,
+      "peak_footprint_bytes": 648332296,
+      "psnr": 22.965335210164387,
+      "foreground_psnr": 16.473282941182454,
+      "ssim": 0.9042572697003682,
+      "foreground_ssim": 0.555604213476181
+    }
+  ]
+}

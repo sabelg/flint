@@ -1,0 +1,145 @@
+{
+  "134": {
+    "views": 134,
+    "azimuth_count_30deg": [
+      15,
+      11,
+      10,
+      11,
+      14,
+      11,
+      11,
+      9,
+      10,
+      9,
+      10,
+      13
+    ],
+    "max_azimuth_gap_degrees": 7.92096406427595,
+    "median_azimuth_gap_degrees": 2.46403649477641,
+    "min_elevation_degrees": 9.374186783760265,
+    "max_elevation_degrees": 12.7173610378012,
+    "missing_sectors": []
+  },
+  "6": {
+    "views": 6,
+    "azimuth_count_30deg": [
+      1,
+      1,
+      0,
+      1,
+      1,
+      0,
+      1,
+      0,
+      0,
+      1,
+      0,
+      0
+    ],
+    "max_azimuth_gap_degrees": 89.89267499252975,
+    "median_azimuth_gap_degrees": 46.191147969433956,
+    "min_elevation_degrees": 9.510133796835252,
+    "max_elevation_degrees": 11.571047831998515,
+    "missing_sectors": [
+      60,
+      150,
+      210,
+      240,
+      300,
+      330
+    ]
+  },
+  "96": {
+    "views": 96,
+    "azimuth_count_30deg": [
+      8,
+      10,
+      7,
+      6,
+      8,
+      9,
+      9,
+      7,
+      9,
+      7,
+      8,
+      8
+    ],
+    "max_azimuth_gap_degrees": 8.756741203929948,
+    "median_azimuth_gap_degrees": 3.6087854152588434,
+    "min_elevation_degrees": 9.374186783760265,
+    "max_elevation_degrees": 12.7173610378012,
+    "missing_sectors": []
+  },
+  "48": {
+    "views": 48,
+    "azimuth_count_30deg": [
+      4,
+      4,
+      4,
+      4,
+      5,
+      4,
+      3,
+      3,
+      5,
+      3,
+      4,
+      5
+    ],
+    "max_azimuth_gap_degrees": 12.798587333296382,
+    "median_azimuth_gap_degrees": 7.162880431976859,
+    "min_elevation_degrees": 9.374186783760265,
+    "max_elevation_degrees": 12.592415055895854,
+    "missing_sectors": []
+  },
+  "24": {
+    "views": 24,
+    "azimuth_count_30deg": [
+      3,
+      1,
+      1,
+      2,
+      2,
+      2,
+      3,
+      1,
+      3,
+      2,
+      2,
+      2
+    ],
+    "max_azimuth_gap_degrees": 22.598276954503923,
+    "median_azimuth_gap_degrees": 12.786654486555506,
+    "min_elevation_degrees": 9.374186783760265,
+    "max_elevation_degrees": 11.596941279831853,
+    "missing_sectors": []
+  },
+  "12": {
+    "views": 12,
+    "azimuth_count_30deg": [
+      2,
+      1,
+      1,
+      2,
+      1,
+      0,
+      1,
+      1,
+      0,
+      1,
+      2,
+      0
+    ],
+    "max_azimuth_gap_degrees": 45.59393338965813,
+    "median_azimuth_gap_degrees": 23.739482660301196,
+    "min_elevation_degrees": 9.447394673587294,
+    "max_elevation_degrees": 11.596941279831853,
+    "missing_sectors": [
+      150,
+      240,
+      330
+    ]
+  }
+}

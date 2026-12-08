@@ -1,0 +1,359 @@
+{
+  "scan": {
+    "metrics": {
+      "mask_coverage": 0.9616366858359598,
+      "iou": 0.9064556642921965,
+      "foreground_psnr_db": 12.378561464945475,
+      "foreground_ssim": 0.3700796852611659
+    },
+    "per_view": [
+      {
+        "source": "frame_00024.jpg",
+        "mask_coverage": 0.9581643878673581,
+        "iou": 0.8659489248075448,
+        "foreground_psnr_db": 10.015199661254883,
+        "foreground_ssim": 0.20797201530672704
+      },
+      {
+        "source": "frame_00090.jpg",
+        "mask_coverage": 0.977373758884127,
+        "iou": 0.9446345416655947,
+        "foreground_psnr_db": 14.044600486755371,
+        "foreground_ssim": 0.503621331523161
+      },
+      {
+        "source": "frame_00154.jpg",
+        "mask_coverage": 0.9797409924349275,
+        "iou": 0.9439548674024049,
+        "foreground_psnr_db": 14.249551773071289,
+        "foreground_ssim": 0.4696378636946508
+      },
+      {
+        "source": "frame_00214.jpg",
+        "mask_coverage": 0.9654659757029989,
+        "iou": 0.9213214430482367,
+        "foreground_psnr_db": 13.651246070861816,
+        "foreground_ssim": 0.4237149168296114
+      },
+      {
+        "source": "frame_00278.jpg",
+        "mask_coverage": 0.9544986558370989,
+        "iou": 0.9092023537103628,
+        "foreground_psnr_db": 13.427047729492188,
+        "foreground_ssim": 0.4753197703862119
+      },
+      {
+        "source": "frame_00343.jpg",
+        "mask_coverage": 0.9344161669578356,
+        "iou": 0.8475011776797567,
+        "foreground_psnr_db": 8.084543228149414,
+        "foreground_ssim": 0.12274551585793596
+      },
+      {
+        "source": "frame_00407.jpg",
+        "mask_coverage": 0.9641184573002755,
+        "iou": 0.9201695862227627,
+        "foreground_psnr_db": 13.40562915802002,
+        "foreground_ssim": 0.4127589288043393
+      },
+      {
+        "source": "frame_00467.jpg",
+        "mask_coverage": 0.9691012474104113,
+        "iou": 0.9186478920319224,
+        "foreground_psnr_db": 13.242582321166992,
+        "foreground_ssim": 0.37608233831419097
+      },
+      {
+        "source": "frame_00528.jpg",
+        "mask_coverage": 0.9645942462221978,
+        "iou": 0.9257494801673992,
+        "foreground_psnr_db": 12.532587051391602,
+        "foreground_ssim": 0.4164934955514113
+      },
+      {
+        "source": "frame_00590.jpg",
+        "mask_coverage": 0.9739973082099597,
+        "iou": 0.9174209578864633,
+        "foreground_psnr_db": 12.207107543945312,
+        "foreground_ssim": 0.36774831867646873
+      },
+      {
+        "source": "frame_00650.jpg",
+        "mask_coverage": 0.9654435740789326,
+        "iou": 0.9111779271312346,
+        "foreground_psnr_db": 11.162454605102539,
+        "foreground_ssim": 0.38028066595478205
+      },
+      {
+        "source": "frame_00716.jpg",
+        "mask_coverage": 0.9640932363244409,
+        "iou": 0.9259187370600414,
+        "foreground_psnr_db": 14.557890892028809,
+        "foreground_ssim": 0.4836878273755613
+      },
+      {
+        "source": "frame_00780.jpg",
+        "mask_coverage": 0.9272330928530649,
+        "iou": 0.8432455395072217,
+        "foreground_psnr_db": 12.877368927001953,
+        "foreground_ssim": 0.3495424233531917
+      },
+      {
+        "source": "frame_00842.jpg",
+        "mask_coverage": 0.9662462668929807,
+        "iou": 0.9016219250586419,
+        "foreground_psnr_db": 12.542850494384766,
+        "foreground_ssim": 0.36831118245728484
+      },
+      {
+        "source": "frame_00906.jpg",
+        "mask_coverage": 0.9600629205627895,
+        "iou": 0.90031961100336,
+        "foreground_psnr_db": 9.677762031555176,
+        "foreground_ssim": 0.19327868483195917
+      }
+    ],
+    "symmetric_surface_mean_m": 0.0,
+    "pred_to_reference_p95_m": 0.0,
+    "reference_to_pred_p95_m": 0.0,
+    "sample_points": 120000
+  },
+  "photo": {
+    "metrics": {
+      "mask_coverage": 0.9672646975484552,
+      "iou": 0.9511897884349608,
+      "foreground_psnr_db": 13.08827870686849,
+      "foreground_ssim": 0.40526155970485545
+    },
+    "per_view": [
+      {
+        "source": "frame_00024.jpg",
+        "mask_coverage": 0.9646078893603646,
+        "iou": 0.9419004358234608,
+        "foreground_psnr_db": 11.529727935791016,
+        "foreground_ssim": 0.2661881389909974
+      },
+      {
+        "source": "frame_00090.jpg",
+        "mask_coverage": 0.9678174994010701,
+        "iou": 0.9660944890258808,
+        "foreground_psnr_db": 14.784817695617676,
+        "foreground_ssim": 0.5650785927877401
+      },
+      {
+        "source": "frame_00154.jpg",
+        "mask_coverage": 0.9864939949566184,
+        "iou": 0.9805845866258815,
+        "foreground_psnr_db": 14.57181453704834,
+        "foreground_ssim": 0.4715584165637395
+      },
+      {
+        "source": "frame_00214.jpg",
+        "mask_coverage": 0.9661031348228698,
+        "iou": 0.9585300067430883,
+        "foreground_psnr_db": 13.614728927612305,
+        "foreground_ssim": 0.43728767491424414
+      },
+      {
+        "source": "frame_00278.jpg",
+        "mask_coverage": 0.9542412629411429,
+        "iou": 0.9536957640198936,
+        "foreground_psnr_db": 13.334205627441406,
+        "foreground_ssim": 0.46018135302380886
+      },
+      {
+        "source": "frame_00343.jpg",
+        "mask_coverage": 0.923650786156098,
+        "iou": 0.874826707213452,
+        "foreground_psnr_db": 9.544877052307129,
+        "foreground_ssim": 0.1986537300018248
+      },
+      {
+        "source": "frame_00407.jpg",
+        "mask_coverage": 0.9670798898071625,
+        "iou": 0.9551731174750017,
+        "foreground_psnr_db": 14.459239959716797,
+        "foreground_ssim": 0.5094466817416454
+      },
+      {
+        "source": "frame_00467.jpg",
+        "mask_coverage": 0.9872614272490854,
+        "iou": 0.9791475409836066,
+        "foreground_psnr_db": 14.04130744934082,
+        "foreground_ssim": 0.4032861407830895
+      },
+      {
+        "source": "frame_00528.jpg",
+        "mask_coverage": 0.9468502317417656,
+        "iou": 0.9273435401557883,
+        "foreground_psnr_db": 11.0753173828125,
+        "foreground_ssim": 0.3624720888730948
+      },
+      {
+        "source": "frame_00590.jpg",
+        "mask_coverage": 0.9732436069986541,
+        "iou": 0.9597324343694423,
+        "foreground_psnr_db": 12.50866985321045,
+        "foreground_ssim": 0.36093970834255007
+      },
+      {
+        "source": "frame_00650.jpg",
+        "mask_coverage": 0.9740264607773322,
+        "iou": 0.9611657666987203,
+        "foreground_psnr_db": 12.5737943649292,
+        "foreground_ssim": 0.3854189947751297
+      },
+      {
+        "source": "frame_00716.jpg",
+        "mask_coverage": 0.976050929668553,
+        "iou": 0.9694222341172928,
+        "foreground_psnr_db": 15.132341384887695,
+        "foreground_ssim": 0.5561871418410108
+      },
+      {
+        "source": "frame_00780.jpg",
+        "mask_coverage": 0.9778377536720818,
+        "iou": 0.9166545029922639,
+        "foreground_psnr_db": 14.642930030822754,
+        "foreground_ssim": 0.4094380652142439
+      },
+      {
+        "source": "frame_00842.jpg",
+        "mask_coverage": 0.9736802526695744,
+        "iou": 0.9651368331381109,
+        "foreground_psnr_db": 12.56653881072998,
+        "foreground_ssim": 0.39286211191560205
+      },
+      {
+        "source": "frame_00906.jpg",
+        "mask_coverage": 0.9700253430044569,
+        "iou": 0.9584388671425282,
+        "foreground_psnr_db": 11.943869590759277,
+        "foreground_ssim": 0.2999245558041117
+      }
+    ],
+    "symmetric_surface_mean_m": 0.06435080574792618,
+    "pred_to_reference_p95_m": 0.37411019479481133,
+    "reference_to_pred_p95_m": 0.10225745641053453,
+    "sample_points": 120000
+  },
+  "rgbd": {
+    "metrics": {
+      "mask_coverage": 0.7354852445775019,
+      "iou": 0.7333869670484288,
+      "foreground_psnr_db": 8.293287404378255,
+      "foreground_ssim": 0.303674399750043
+    },
+    "per_view": [
+      {
+        "source": "frame_00024.jpg",
+        "mask_coverage": 0.7735030645921736,
+        "iou": 0.7698973845576274,
+        "foreground_psnr_db": 7.951457977294922,
+        "foreground_ssim": 0.16027630187747724
+      },
+      {
+        "source": "frame_00090.jpg",
+        "mask_coverage": 0.7605611307796737,
+        "iou": 0.7605611307796737,
+        "foreground_psnr_db": 8.452958106994629,
+        "foreground_ssim": 0.382452077269818
+      },
+      {
+        "source": "frame_00154.jpg",
+        "mask_coverage": 0.7057742445612686,
+        "iou": 0.7052618091739985,
+        "foreground_psnr_db": 8.698310852050781,
+        "foreground_ssim": 0.3995898191478103
+      },
+      {
+        "source": "frame_00214.jpg",
+        "mask_coverage": 0.7554583297935604,
+        "iou": 0.7547209845109272,
+        "foreground_psnr_db": 8.55473518371582,
+        "foreground_ssim": 0.34731044712158254
+      },
+      {
+        "source": "frame_00278.jpg",
+        "mask_coverage": 0.6743979866155694,
+        "iou": 0.6741473455501873,
+        "foreground_psnr_db": 7.57682991027832,
+        "foreground_ssim": 0.3202616297130156
+      },
+      {
+        "source": "frame_00343.jpg",
+        "mask_coverage": 0.7446999386184427,
+        "iou": 0.7333085363585643,
+        "foreground_psnr_db": 7.169865608215332,
+        "foreground_ssim": 0.07696980587236289
+      },
+      {
+        "source": "frame_00407.jpg",
+        "mask_coverage": 0.7427341597796143,
+        "iou": 0.7417635325675769,
+        "foreground_psnr_db": 8.441768646240234,
+        "foreground_ssim": 0.37979373547310136
+      },
+      {
+        "source": "frame_00467.jpg",
+        "mask_coverage": 0.7322695816987702,
+        "iou": 0.7313025487520359,
+        "foreground_psnr_db": 9.875031471252441,
+        "foreground_ssim": 0.39037885924259913
+      },
+      {
+        "source": "frame_00528.jpg",
+        "mask_coverage": 0.7425883772591394,
+        "iou": 0.7405776489251135,
+        "foreground_psnr_db": 8.239858627319336,
+        "foreground_ssim": 0.31179472151213816
+      },
+      {
+        "source": "frame_00590.jpg",
+        "mask_coverage": 0.6846567967698519,
+        "iou": 0.6835344387412324,
+        "foreground_psnr_db": 7.432602882385254,
+        "foreground_ssim": 0.2645856919682076
+      },
+      {
+        "source": "frame_00650.jpg",
+        "mask_coverage": 0.8038679209924665,
+        "iou": 0.8036570743405276,
+        "foreground_psnr_db": 8.381300926208496,
+        "foreground_ssim": 0.20810772680239317
+      },
+      {
+        "source": "frame_00716.jpg",
+        "mask_coverage": 0.7277351118296955,
+        "iou": 0.7273676059657274,
+        "foreground_psnr_db": 8.584247589111328,
+        "foreground_ssim": 0.3957436061720308
+      },
+      {
+        "source": "frame_00780.jpg",
+        "mask_coverage": 0.7593294233663778,
+        "iou": 0.7560332799338535,
+        "foreground_psnr_db": 8.949509620666504,
+        "foreground_ssim": 0.3527742918671725
+      },
+      {
+        "source": "frame_00842.jpg",
+        "mask_coverage": 0.7252648088864061,
+        "iou": 0.7211433698647696,
+        "foreground_psnr_db": 8.47430419921875,
+        "foreground_ssim": 0.34554820144381976
+      },
+      {
+        "source": "frame_00906.jpg",
+        "mask_coverage": 0.6994377931195199,
+        "iou": 0.6975278157046161,
+        "foreground_psnr_db": 7.61652946472168,
+        "foreground_ssim": 0.21952908076711686
+      }
+    ],
+    "symmetric_surface_mean_m": 0.10538508337683856,
+    "pred_to_reference_p95_m": 0.1251932583762844,
+    "reference_to_pred_p95_m": 0.5483189046237682,
+    "sample_points": 120000
+  }
+}

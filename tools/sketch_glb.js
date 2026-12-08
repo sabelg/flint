@@ -101,6 +101,13 @@ function flintModelProduct(a,b){
   return out;
 }
 
+function flintModelQuatProduct(a,b){
+  return [a[3]*b[0]+a[0]*b[3]+a[1]*b[2]-a[2]*b[1],
+    a[3]*b[1]-a[0]*b[2]+a[1]*b[3]+a[2]*b[0],
+    a[3]*b[2]+a[0]*b[3]-a[1]*b[0]+a[2]*b[3],
+    a[3]*b[3]-a[0]*b[0]-a[1]*b[1]-a[2]*b[2]];
+}
+
 function flintModelGraph({doc,data}){
   const nodes=doc.nodes||[],parents=new Int32Array(nodes.length).fill(-1);
   for(const [i,node] of nodes.entries())for(const c of node.children||[]){
@@ -154,9 +161,14 @@ function flintModelGraph({doc,data}){
     if(path==="rotation"){const length=Math.hypot(...out)||1;for(let k=0;k<4;k++)out[k]/=length}
     return out;
   }
-  function pose(clip,t){
+  function pose(clip,t,layers=[],nodeRotations=new Map()){
     const world=[],local=nodes.map(n=>({...n}));
     for(const track of clip?.tracks||[])local[track.node][track.path]=sample(track,t);
+    for(const layer of layers) for(const track of layer.clip.tracks) local[track.node][track.path]=sample(track,layer.time);
+    for(const [index,relative] of nodeRotations){
+      const n=local[index];if(!n||n.matrix)throw Error("Node cannot be articulated with a TRS pivot");
+      n.rotation=flintModelQuatProduct(n.rotation||[0,0,0,1],relative);
+    }
     for(const i of order){
       const n=local[i],m=n.matrix||flintModelMatrix(n.translation,n.rotation,n.scale);
       if(m.length!==16 || !m.every(Number.isFinite))throw Error("Invalid GLB node transform");
@@ -164,5 +176,5 @@ function flintModelGraph({doc,data}){
     }
     return {world,local};
   }
-  return {order,clips,pose};
+  return {order,clips,pose,parents};
 }

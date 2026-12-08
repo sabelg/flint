@@ -199,6 +199,7 @@
         const {
           createFlintScene,
           makeFlintGeometry,
+          createFlintWebGPUTextures,
           createFlintLights,
           createFlintCamera,
           createFlintPicker,
@@ -271,6 +272,7 @@
           try {
             webgpuRenderer = await createFlintWebGPURenderer(canvas, {
               preferredBackend,
+              captureColor: Boolean(presentation?.captureColor),
               customShaders: Array.isArray(flintMeta.custom_shaders) ? flintMeta.custom_shaders : [],
               onDeviceLost: () => {
                 webgpuDeviceLost = true;
@@ -741,6 +743,8 @@
         displayed=mix(displayed,lookdevFogColor*(blend?alpha:1.),ldAir);
       }
 
+      // A photographic atlas already contains the light recorded during capture.
+      ${presentation?.captureColor ? "displayed = tint.rgb * albedo.rgb * color;" : ""}
       pixel=vec4(displayed,blend?alpha:1.);
     }`;
         }
@@ -1195,7 +1199,7 @@
         const noopShadows = { enabled: false, dirty: false, strength: 0, matrix: new Float32Array(16), index: -1, imports: { flint_set_sun_shadow: () => {} }, selectSpot: () => 0, render: () => false, restore: () => {} };
         const liveGeometry = moduleSource ? (gl ? makeFlintGeometry(gl, geometry, frames[0].draws) : noopGeom) : null;
         const importedDraws = [];
-        const importedGeometry = gl ? makeFlintGeometry(gl, geometry, importedDraws, 0x40000000) : noopGeom;
+        const importedGeometry = makeFlintGeometry(gl, geometry, importedDraws, 0x40000000, webgpuRenderer);
         const liveLights = moduleSource ? createFlintLights(frames[0].lights, maxLights) : null;
         const liveCamera = createFlintCamera();
         function animatedDraw(draw,handle){
@@ -1205,7 +1209,8 @@
         }
         const pick = moduleSource ? createFlintPicker(geometry, frames[0].draws,
           (draw, handle) => scene.resolve(animatedDraw(draw, handle))) : null;
-        const paint = gl ? createFlintTextures(gl, textures, capturedImages, frames[0].draws, liveGeometry) : noopPaint;
+        const paint = gl ? createFlintTextures(gl, textures, capturedImages, frames[0].draws, liveGeometry)
+          : webgpuRenderer ? createFlintWebGPUTextures(webgpuRenderer, textures, capturedImages.length) : noopPaint;
         let modelsChanged = false;
         const models = createFlintModels(importedGeometry, paint, scene, () => { modelsChanged = true; });
         const shadows = gl ? createFlintShadows(gl, shader) : noopShadows;
@@ -1534,8 +1539,9 @@
         let lightFrame = -1, spotRevision = -1;
         const [dx, dy, dz] = eye.map((v, i) => v - target[i]),
           startDistance = Math.max(0.01, Math.hypot(dx, dy, dz));
-        let yaw, pitch, distance, minDistance, maxDistance;
+        let yaw, pitch, distance, minDistance, maxDistance, lookEye = null, lookZoom = 1;
         function reset() {
+          lookEye = null; lookZoom = 1;
           yaw = Math.atan2(dx, dz);
           pitch = Math.asin(dy / startDistance);
           distance = startDistance;
@@ -1565,6 +1571,7 @@
         play.onclick = toggle;
         document.querySelector("#reset").onclick = reset;
         function zoom(factor, from = distance) {
+          if (lookEye) { lookZoom = Math.max(.55, Math.min(1.8, lookZoom * factor)); return; }
           distance = Math.max(minDistance, Math.min(maxDistance, from * factor));
         }
         let lastView, renderedRevision = -1;
@@ -1818,6 +1825,21 @@
           yaw=Math.atan2(d[0],d[2]);
           pitch=Math.asin(d[1]/distance);
           target.set(center);
+          lookEye = null; lookZoom = 1;
+        }
+        function setLookFrom(position, focus, options={}) {
+          setView(position, focus, {minDistance:.05,maxDistance:5});
+          const zoom=options.zoom??1;
+          if (!Number.isFinite(zoom) || zoom < .55 || zoom > 1.8)
+            throw RangeError("Look camera zoom must be between 0.55 and 1.8");
+          lookZoom=zoom;
+          lookEye = Array.from(position);
+        }
+        function setExposure(value) {
+          if (!Number.isFinite(value) || value < .25 || value > 5)
+            throw RangeError("Exposure scale must be between 0.25 and 5");
+          lookdevState.exposureScale = value;
+          renderedRevision = -1;
         }
         // --- Client-side #remix= & #ghost= (.flrp) URL-hash sharing ---
         const MAX_GHOST_BYTES = 16384;
@@ -1853,6 +1875,9 @@
         }
         function getCameraState() {
           return {
+            mode: lookEye ? "look" : "orbit",
+            eye: lookEye ? lookEye.map(v=>Number(v.toFixed(4))) : null,
+            zoom: Number(lookZoom.toFixed(4)),
             yaw: Number(yaw.toFixed(4)),
             pitch: Number(pitch.toFixed(4)),
             distance: Number(distance.toFixed(4)),
@@ -2327,7 +2352,7 @@
         }
         let contactFrame = null, drawContactMarkers;
         function publishViewer() {
-          attachFlintViewer({canvas, scene, setView, loadModel:models.loadModel,
+          attachFlintViewer({canvas, scene, setView, setLookFrom, setExposure, loadModel:models.loadModel,
             setPaused: setExternalPaused,
             getPaused: () => externalPaused,
             getCameraState,
@@ -2596,19 +2621,20 @@
             cy = Math.cos(yaw),
             sp = Math.sin(pitch),
             cp = Math.cos(pitch);
-          const cameraEye = [
+          const cameraEye = lookEye || [
             target[0] + distance * sy * cp,
             target[1] + distance * sp,
             target[2] + distance * cy * cp,
           ];
           const forward = [-sy * cp, -sp, -cy * cp];
           // Flint's Vulkan camera points right along world-up crossed with forward.
-          const handedness = Number.isFinite(flintMeta.camera_basis?.handedness)
+          const handedness = presentation?.cameraHandedness === 1 || presentation?.cameraHandedness === -1
+            ? presentation.cameraHandedness : Number.isFinite(flintMeta.camera_basis?.handedness)
             ? flintMeta.camera_basis.handedness
             : (version >= 2 ? -1 : 1);
           const right = [handedness * cy, 0, -handedness * sy];
           const up = [-sy * sp, cp, -cy * sp];
-          const tanHalfFov = Math.tan((fov * Math.PI) / 360);
+          const tanHalfFov = Math.tan((fov * Math.PI) / 360) * lookZoom;
           const aspect = w / h, halfHeight = (ortho * 0.5 * distance) / startDistance;
           const farPlane = Math.max(1000, 100 * distance);
           globalThis.flintAudioCamera?.(cameraEye,forward,up);
@@ -2641,7 +2667,7 @@
             if (frame.sky) {
               const hex = (rgba) =>
                 "#" + (rgba & 0xffffff).toString(16).padStart(6, "0");
-              canvas.style.background =
+              canvas.style.background = presentation?.captureColor ? hex(frame.sky[0]) :
                 "linear-gradient(" +
                 hex(frame.sky[0]) +
                 "," +
@@ -3028,6 +3054,7 @@
         requestAnimationFrame(() => { if (upgrades.length) refineAssets(); });
       }
       openTake().catch((error) => {
+        window.flintLastError = {message: error.message, stack: error.stack || ""};
         window.dispatchEvent(new CustomEvent("flint-error", {detail: error.message}));
         document.querySelector("#error").textContent = error.message;
       });

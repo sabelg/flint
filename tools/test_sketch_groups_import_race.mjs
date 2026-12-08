@@ -1,0 +1,15 @@
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import vm from 'node:vm';
+const source=readFileSync(new URL('./sketch_groups.js',import.meta.url),'utf8');
+const context=vm.createContext({document:{}});
+vm.runInContext(source,context);
+const scene=vm.runInContext('createFlintScene([{draws:[{names:[],owner:0}]}])',context);
+const pending={names:['Imported model'],surface:[1,0,1,0],blend:0};
+assert.equal(scene.resolve(pending),pending,'a mesh may paint during asynchronous GLB texture loading');
+const unregister=scene.registerModel('Imported model',[1]);
+scene.group('Imported model').visible=false;
+assert.equal(scene.resolve(pending),null,'registered visibility still applies');
+unregister();
+assert.equal(scene.resolve(pending),pending,'scene is robust while disposal catches up');
+console.log('Imported GLB group registration race: passed');
