@@ -1824,9 +1824,19 @@
           target.set(center);
           lookEye = null; lookZoom = 1;
         }
-        function setLookFrom(position, focus) {
+        function setLookFrom(position, focus, options={}) {
           setView(position, focus, {minDistance:.05,maxDistance:5});
+          const zoom=options.zoom??1;
+          if (!Number.isFinite(zoom) || zoom < .55 || zoom > 1.8)
+            throw RangeError("Look camera zoom must be between 0.55 and 1.8");
+          lookZoom=zoom;
           lookEye = Array.from(position);
+        }
+        function setExposure(value) {
+          if (!Number.isFinite(value) || value < .25 || value > 5)
+            throw RangeError("Exposure scale must be between 0.25 and 5");
+          lookdevState.exposureScale = value;
+          renderedRevision = -1;
         }
         // --- Client-side #remix= & #ghost= (.flrp) URL-hash sharing ---
         const MAX_GHOST_BYTES = 16384;
@@ -2338,7 +2348,7 @@
           }
         }
         function publishViewer() {
-          attachFlintViewer({canvas, scene, setView, setLookFrom, loadModel:models.loadModel,
+          attachFlintViewer({canvas, scene, setView, setLookFrom, setExposure, loadModel:models.loadModel,
             setPaused: setExternalPaused,
             getPaused: () => externalPaused,
             getCameraState,
