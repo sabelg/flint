@@ -291,7 +291,7 @@ compile_mojo() {
     fi
     local debug_args=()
     [[ "${FLINT_PACKAGE_LINE_TABLES:-0}" != 1 ]] || debug_args=(-g1)
-    if ! "$MOJO_BIN" build "$build_src" "${debug_args[@]}" -o "$tmp" "${inc_args[@]}" "$opt" "${fp_args[@]}" "${werror_args[@]}"; then
+    if ! "$MOJO_BIN" build "$build_src" ${debug_args[@]+"${debug_args[@]}"} -o "$tmp" "${inc_args[@]}" "$opt" ${fp_args[@]+"${fp_args[@]}"} ${werror_args[@]+"${werror_args[@]}"}; then
         rm -rf "$stage_dir"
         return 1  # also when called from an `if`, where `set -e` does not stop us
     fi
@@ -3402,7 +3402,7 @@ cmd_gameplay_so() {
     echo "[Flint] Building gameplay plugin ${gp_entry} -> ${out_so} (${opt}) ..."
     local debug_args=()
     [[ "${FLINT_PACKAGE_LINE_TABLES:-0}" != 1 ]] || debug_args=(-g1)
-    if ! "$MOJO_BIN" build "$src_path" "${debug_args[@]}" --emit shared-lib -o "$tmp_so" "${inc_args[@]}" "$opt" "${fp_args[@]}" "${werror_args[@]}"; then
+    if ! "$MOJO_BIN" build "$src_path" ${debug_args[@]+"${debug_args[@]}"} --emit shared-lib -o "$tmp_so" "${inc_args[@]}" "$opt" ${fp_args[@]+"${fp_args[@]}"} ${werror_args[@]+"${werror_args[@]}"}; then
         rm -f "$tmp_so"
         echo "[Flint] ERROR: Failed to build gameplay plugin shared library." >&2
         return 1
@@ -3931,8 +3931,8 @@ cmd_sketch() {
             rm -f "$next_so"
             return 1
         fi
-        if ! "$MOJO_BIN" build "$wrap_src" "${debug_args[@]}" --emit shared-lib -o "$next_so" \
-            -I "$wrap_dir/modules" -I "${ROOT}/src" -I "$art_dir" "$opt" "${fp_args[@]}" "${werror_args[@]}" \
+        if ! "$MOJO_BIN" build "$wrap_src" ${debug_args[@]+"${debug_args[@]}"} --emit shared-lib -o "$next_so" \
+            -I "$wrap_dir/modules" -I "${ROOT}/src" -I "$art_dir" "$opt" ${fp_args[@]+"${fp_args[@]}"} ${werror_args[@]+"${werror_args[@]}"} \
             2>"$diag_log"; then
             _flint_sketch_emit_diag "$diag_log" "$wrap_src" "$art_abs" "${wrap_dir}/modules" "$art_dir"
             rm -f "$next_so"
