@@ -24,6 +24,7 @@ from flint.studio.video_timeline import (
     ColorTrack,
     FrameClock,
     KeyframeTrack,
+    Transform2DTrack,
     VideoSequencer,
 )
 
@@ -99,15 +100,31 @@ def build_video_frame(
         ctrack.at(dur * Float32(0.5), dur, 0xFF0F2942, 0xFF2E1065, EASE_IN_OUT_CUBIC)
         cv.set_bg_gradient(0xFF090D16, ctrack.eval(sec))
 
-        var x_trk = KeyframeTrack(w * Float32(0.15))
-        x_trk.at(Float32(0.0), dur * Float32(0.45), w * Float32(0.12), w * Float32(0.50), EASE_SPRING)
-        x_trk.at(dur * Float32(0.45), dur, w * Float32(0.50), w * Float32(0.32), EASE_OUT_BACK)
-        var cx = x_trk.eval(sec)
+        var xform = Transform2DTrack()
+        xform.tx.at(Float32(0.0), dur * Float32(0.45), w * Float32(0.12), w * Float32(0.50), EASE_SPRING)
+        xform.tx.at(dur * Float32(0.45), dur, w * Float32(0.50), w * Float32(0.32), EASE_OUT_BACK)
+        xform.rot_deg.at(Float32(0.0), dur * Float32(0.45), Float32(-5.5), Float32(2.5), EASE_SPRING)
+        xform.rot_deg.at(dur * Float32(0.45), dur, Float32(2.5), Float32(-1.5), EASE_OUT_BACK)
+        var xf = xform.eval(sec)
+        var beat_sign = Float32(1.0) if (beat_i % 2 == 0) else Float32(-1.0)
+        var card_rot = xf.rot_deg + beat_sign * pulse * Float32(4.0)
+        var card_scale = Float32(1.0) + pulse * Float32(0.08)
+        var cx = xf.tx
         var cy = h * Float32(0.48)
-        var card_w = w * (Float32(0.44) + pulse * Float32(0.06))
-        var card_h = h * (Float32(0.34) + pulse * Float32(0.05))
+        var card_w = w * Float32(0.44)
+        var card_h = h * Float32(0.34)
         cv.add_circle(cx, cy, min(w, h) * (Float32(0.22) + pulse * Float32(0.10)), 0xFF38BDF8, Float32(0.25), Float32(3.0))
-        cv.add_rounded_rect(cx - card_w * Float32(0.5), cy - card_h * Float32(0.5), card_w, card_h, Float32(14.0), 0xFF2563EB, Float32(0.92))
+        cv.add_rounded_rect(
+            cx - card_w * Float32(0.5),
+            cy - card_h * Float32(0.5),
+            card_w,
+            card_h,
+            Float32(14.0),
+            0xFF2563EB,
+            Float32(0.92),
+            card_rot,
+            card_scale,
+        )
         cv.add_text(cx - card_w * Float32(0.38), cy - Float32(sc_font * 4), "FLINT MOTION", 0xFFFFFFFF, sc_font, Float32(1.0))
         cv.add_text(w * Float32(0.08), h * Float32(0.84), "FRAME " + String(clock.index) + "/" + String(clock.total_frames), 0xFFCBD5E1, sc_font, Float32(0.85))
         return cv^

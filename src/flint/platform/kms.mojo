@@ -23,9 +23,10 @@ The console is always given back. The VT is put in KD_GRAPHICS so the text
 console stops drawing over the frames; on `close()`, at process exit
 (`atexit`), on SIGINT/SIGTERM/SIGHUP/SIGQUIT and on a crash (SIGSEGV, SIGABRT,
 ...) the previous CRTC is restored, DRM master is dropped and the VT keyboard
-mode, termios and KD_TEXT mode are put back. Mojo has no globals and a signal
-handler gets no pointer, so that state lives in one page at a fixed address,
-`KMS_RESCUE`, like the crash anchor (core/anchor.mojo).
+mode, termios and KD_TEXT mode are put back. Mojo has no global variables and
+a signal handler gets no pointer, so that state lives in a dynamically mapped
+anonymous page published through a lock-free `FLINT_KMS_RESCUE_CTRL` global
+control block, like the crash anchor (`core/anchor.mojo`).
 
 Ctrl+C quits (the TTY no longer turns it into SIGINT); so does a SIGINT or
 SIGTERM sent from elsewhere, through `close_requested`. A second signal
@@ -40,7 +41,8 @@ connector for a swapchain (`VulkanGpu.attach_surface(drm_fd=..., drm_connector=.
 VK_EXT_acquire_drm_display). `present()` then does nothing; `start_cpu_present()`
 falls back to the CPU path when Vulkan cannot have the display.
 """
-from std.ffi import external_call
+from std.ffi import external_call, _Global
+from std.atomic import Atomic, Ordering
 from flint.platform.input import InputState
 from flint.platform.traits import WindowBackend
 from flint.input.evdev import EvdevHub
@@ -48,7 +50,7 @@ from flint.platform.os import set_signal_action, open_path_fd, env_value, env_fl
 from flint.platform.wayland import evdev_key
 from flint.platform.logind import LogindSession, device_numbers
 from flint.platform.vulkan import VulkanGpu, SwapchainHandle
-from flint.core.anchor import sys, IS_X86, SYS_GETPID, SYS_MSYNC
+from flint.core.anchor import sys, IS_X86, SYS_GETPID
 
 comptime SYS_IOCTL: Int = 16 if IS_X86 else 29
 
@@ -472,13 +474,9 @@ def bit_set(bits: List[UInt8], index: Int) -> Bool:
 # The rescue page: what a signal handler or atexit needs to give the console back
 # ---------------------------------------------------------------------------
 
-# 38-bit ARM64-safe candidate slots (< 2^38 = 256 GiB, valid on both 39-bit ARM64 VA and 48-bit x86-64 VA).
-comptime KMS_RESCUE_SLOT0: Int = 0x0000003D5A000000
-comptime KMS_RESCUE_SLOT1: Int = 0x0000002D5A000000
-comptime KMS_RESCUE_SLOT2: Int = 0x0000001D5A000000
-comptime KMS_RESCUE: Int = KMS_RESCUE_SLOT0
 comptime KMS_RESCUE_BYTES: Int = 4096
 comptime KMS_MAGIC: Int = 0x31534D4B544C46  # "FLTKMS1"
+comptime _KMS_RESCUE_CTRL_KEY: StaticString = "FLINT_KMS_RESCUE_CTRL"
 comptime R_MAGIC: Int = 0
 comptime R_PID: Int = 8
 comptime R_TTY_FD: Int = 16
@@ -503,24 +501,62 @@ comptime KmsSignalHandler = def(Int32, Int, Int) abi("C") thin -> None
 comptime KmsExitHandler = def() abi("C") thin -> None
 
 
-def _rescue_slot_addr(index: Int) -> Int:
-    if index == 0:
-        return KMS_RESCUE_SLOT0
-    if index == 1:
-        return KMS_RESCUE_SLOT1
-    return KMS_RESCUE_SLOT2
+# Control block layout (64B aligned, process-immortal so signal handlers and
+# atexit teardown can never hit a use-after-free):
+#   slot 0 (offset 0): base address of dynamically mapped rescue page (0 = unmapped)
+def _init_kms_rescue_ctrl() -> Int:
+    var ctrl = external_call["aligned_alloc", Int](Int(64), Int(64))
+    if ctrl == 0:
+        return 0
+    var p = Pointer[Int64, origin=MutAnyOrigin](unsafe_from_address=ctrl)
+    for i in range(8):
+        p[unsafe_offset=i] = 0
+    return ctrl
+
+
+comptime _KMS_RESCUE_GLOBAL = _Global["FLINT_KMS_RESCUE_CTRL", _init_kms_rescue_ctrl]
+
+
+@always_inline
+def _kms_rescue_ctrl_addr() -> Int:
+    var slot = external_call["KGEN_CompilerRT_GetGlobalOrNull", Int](
+        Int(_KMS_RESCUE_CTRL_KEY.unsafe_ptr()), _KMS_RESCUE_CTRL_KEY.byte_length()
+    )
+    if slot == 0:
+        return 0
+    return Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=slot)[unsafe_offset=0]
+
+
+@always_inline
+def _kms_rescue_ctrl_addr_or_create() -> Int:
+    try:
+        return _KMS_RESCUE_GLOBAL.get_or_create_ptr()[unsafe_offset=0]
+    except:
+        return 0
+
+
+@always_inline
+def _rescue_base_raw() -> Int:
+    """Async-signal-safe, zero-alloc base address of the rescue page, or 0 if uninstalled."""
+    var ctrl = _kms_rescue_ctrl_addr()
+    if ctrl == 0:
+        return 0
+    return Int(
+        Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=ctrl)[
+            unsafe_offset=0
+        ].load[ordering=Ordering.ACQUIRE]()
+    )
 
 
 def _rescue_base() -> Int:
-    """Async-signal-safe lookup of the active rescue page among 38-bit ARM64-safe slots."""
-    var pid = Int(sys(SYS_GETPID))
-    for i in range(3):
-        var addr = _rescue_slot_addr(i)
-        if sys(SYS_MSYNC, addr, KMS_RESCUE_BYTES, 1) == 0:
-            var magic = Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=addr + R_MAGIC)[unsafe_offset=0]
-            var owner = Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=addr + R_PID)[unsafe_offset=0]
-            if magic == KMS_MAGIC and owner == pid:
-                return addr
+    """Async-signal-safe lookup of the active rescue page for this process."""
+    var addr = _rescue_base_raw()
+    if addr == 0:
+        return 0
+    var magic = Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=addr + R_MAGIC)[unsafe_offset=0]
+    var owner = Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=addr + R_PID)[unsafe_offset=0]
+    if magic == KMS_MAGIC and owner == Int(sys(SYS_GETPID)):
+        return addr
     return 0
 
 
@@ -588,34 +624,38 @@ def rescue_ready() -> Bool:
 
 
 def install_rescue() -> Bool:
+    """Map the console rescue page dynamically for this process. Safe to repeat and to race."""
     if rescue_ready():
         return True
+    var ctrl = _kms_rescue_ctrl_addr_or_create()
+    if ctrl == 0:
+        return False
     var pid = Int(sys(SYS_GETPID))
-    var chosen = 0
-    for i in range(3):
-        var candidate = _rescue_slot_addr(i)
-        # MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE (38-bit ARM64-safe)
-        var mapped = external_call["mmap", Int](candidate, KMS_RESCUE_BYTES, Int32(3), Int32(0x22 | 0x100000), Int32(-1), Int(0))
-        if mapped == candidate:
-            chosen = candidate
-            break
-        # Handle fork of a process that already mapped this slot with KMS_MAGIC
-        if sys(SYS_MSYNC, candidate, KMS_RESCUE_BYTES, 1) == 0:
-            var magic = Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=candidate + R_MAGIC)[unsafe_offset=0]
-            if magic == KMS_MAGIC:
-                chosen = candidate
-                break
-    if chosen == 0:
+    var base_ptr = Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=ctrl)
+    var existing = Int(base_ptr[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+    if existing != 0:
+        var magic = Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=existing + R_MAGIC)[unsafe_offset=0]
+        var owner = Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=existing + R_PID)[unsafe_offset=0]
+        if magic == KMS_MAGIC and owner == pid:
+            return True
+    # Dynamic OS anonymous mmap (no fixed virtual address)
+    var mapped = external_call["mmap", Int](Int(0), KMS_RESCUE_BYTES, Int32(3), Int32(0x22), Int32(-1), Int(0))
+    if mapped == 0 or mapped == -1:
         return False
     for offset in range(0, KMS_RESCUE_BYTES, 8):
-        Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=chosen + offset)[unsafe_offset=0] = 0
-    Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=chosen + R_TTY_FD)[unsafe_offset=0] = -1
-    Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=chosen + R_DRM_FD)[unsafe_offset=0] = -1
-    Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=chosen + R_OLD_KD_MODE)[unsafe_offset=0] = -1
-    Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=chosen + R_OLD_KB_MODE)[unsafe_offset=0] = -1
-    Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=chosen + R_PID)[unsafe_offset=0] = pid
-    Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=chosen + R_MAGIC)[unsafe_offset=0] = KMS_MAGIC
-    return True
+        Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=mapped + offset)[unsafe_offset=0] = 0
+    Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=mapped + R_TTY_FD)[unsafe_offset=0] = -1
+    Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=mapped + R_DRM_FD)[unsafe_offset=0] = -1
+    Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=mapped + R_OLD_KD_MODE)[unsafe_offset=0] = -1
+    Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=mapped + R_OLD_KB_MODE)[unsafe_offset=0] = -1
+    Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=mapped + R_PID)[unsafe_offset=0] = pid
+    Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=mapped + R_MAGIC)[unsafe_offset=0] = KMS_MAGIC
+    var expected = Int64(existing)
+    if not base_ptr[unsafe_offset=0].compare_exchange[
+        failure_ordering=Ordering.RELAXED, success_ordering=Ordering.SEQUENTIAL
+    ](expected, Int64(mapped)):
+        _ = external_call["munmap", Int32](mapped, Int(KMS_RESCUE_BYTES))
+    return rescue_ready()
 
 
 def kms_restore_console():
@@ -833,65 +873,59 @@ struct KmsWindow(WindowBackend):
         self.clipboard_text = ""
         self.evdev = EvdevHub(enable_hotplug=False)
 
-    def __moveinit__(out self, deinit existing: Self):
-        self.drm_fd = existing.drm_fd
-        self.tty_fd = existing.tty_fd
-        self.card_path = existing.card_path^
-        self.connector_id = existing.connector_id
-        self.encoder_id = existing.encoder_id
-        self.crtc_id = existing.crtc_id
-        self.mode = existing.mode^
-        self.width = existing.width
-        self.height = existing.height
-        self.logical_width = existing.logical_width
-        self.logical_height = existing.logical_height
-        self.close_requested = existing.close_requested
-        self.focused = existing.focused
-        self.fullscreen = existing.fullscreen
-        self.pointer_locked = existing.pointer_locked
-        self.cursor_visible = existing.cursor_visible
-        self.handles = existing.handles^
-        self.fb_ids = existing.fb_ids^
-        self.maps = existing.maps^
-        self.pitch = existing.pitch
-        self.buffer_size = existing.buffer_size
-        self.front = existing.front
-        self.flip_pending = existing.flip_pending
-        self.flips = existing.flips
-        self.last_flip_at = existing.last_flip_at
-        self.uncapped = existing.uncapped
-        self.x_map = existing.x_map^
-        self.x_map_source = existing.x_map_source
-        self.x_map_target = existing.x_map_target
-        self.keyboard_from_tty = existing.keyboard_from_tty
-        self.decoder = existing.decoder^
-        self.input_fds = existing.input_fds^
-        self.input_is_keyboard = existing.input_is_keyboard^
-        self.logind = existing.logind^
-        self.using_logind = existing.using_logind
-        self.input_note = existing.input_note^
-        self.cursor_x = existing.cursor_x
-        self.cursor_y = existing.cursor_y
-        self.pending_rel_x = existing.pending_rel_x
-        self.pending_rel_y = existing.pending_rel_y
-        self.pending_moved = existing.pending_moved
-        self.pointer_rebased = existing.pointer_rebased
-        self.pending_wheel = existing.pending_wheel
-        self.pending_keys = existing.pending_keys^
-        self.pending_key_down = existing.pending_key_down^
-        self.pending_buttons = existing.pending_buttons^
-        self.pending_button_down = existing.pending_button_down^
-        self.ctrl_down = existing.ctrl_down
-        self.for_vulkan = existing.for_vulkan
-        self.last_error = existing.last_error^
-        self.clipboard_text = existing.clipboard_text^
-        self.evdev = existing.evdev^
-        existing.drm_fd = -1
-        existing.tty_fd = -1
-        existing.using_logind = False
-        existing.flip_pending = False
-        existing.buffer_size = 0
-        existing.for_vulkan = False
+    def __init__(out self, *, deinit move: Self):
+        self.drm_fd = move.drm_fd
+        self.tty_fd = move.tty_fd
+        self.card_path = move.card_path^
+        self.connector_id = move.connector_id
+        self.encoder_id = move.encoder_id
+        self.crtc_id = move.crtc_id
+        self.mode = move.mode^
+        self.width = move.width
+        self.height = move.height
+        self.logical_width = move.logical_width
+        self.logical_height = move.logical_height
+        self.close_requested = move.close_requested
+        self.focused = move.focused
+        self.fullscreen = move.fullscreen
+        self.pointer_locked = move.pointer_locked
+        self.cursor_visible = move.cursor_visible
+        self.handles = move.handles^
+        self.fb_ids = move.fb_ids^
+        self.maps = move.maps^
+        self.pitch = move.pitch
+        self.buffer_size = move.buffer_size
+        self.front = move.front
+        self.flip_pending = move.flip_pending
+        self.flips = move.flips
+        self.last_flip_at = move.last_flip_at
+        self.uncapped = move.uncapped
+        self.x_map = move.x_map^
+        self.x_map_source = move.x_map_source
+        self.x_map_target = move.x_map_target
+        self.keyboard_from_tty = move.keyboard_from_tty
+        self.decoder = move.decoder^
+        self.input_fds = move.input_fds^
+        self.input_is_keyboard = move.input_is_keyboard^
+        self.logind = move.logind^
+        self.using_logind = move.using_logind
+        self.input_note = move.input_note^
+        self.cursor_x = move.cursor_x
+        self.cursor_y = move.cursor_y
+        self.pending_rel_x = move.pending_rel_x
+        self.pending_rel_y = move.pending_rel_y
+        self.pending_moved = move.pending_moved
+        self.pointer_rebased = move.pointer_rebased
+        self.pending_wheel = move.pending_wheel
+        self.pending_keys = move.pending_keys^
+        self.pending_key_down = move.pending_key_down^
+        self.pending_buttons = move.pending_buttons^
+        self.pending_button_down = move.pending_button_down^
+        self.ctrl_down = move.ctrl_down
+        self.for_vulkan = move.for_vulkan
+        self.last_error = move.last_error^
+        self.clipboard_text = move.clipboard_text^
+        self.evdev = move.evdev^
 
     def __deinit__(deinit self):
         self.close()

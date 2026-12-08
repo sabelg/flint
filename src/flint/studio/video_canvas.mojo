@@ -5,8 +5,10 @@ Retained per-frame vector scene graph (`FrameCanvas`) emitting both:
   2. Clean standard SVG 1.1 documents (`export_frame_svg`) from the exact same frame tree.
 """
 from std.collections import List
-from std.math import abs, max, min, sqrt
+from std.math import abs, cos, max, min, sin, sqrt
 
+
+comptime _DEG_TO_RAD: Float32 = 0.0174532925
 
 comptime NODE_ROUNDED_RECT: Int = 0
 comptime NODE_CIRCLE: Int = 1
@@ -66,6 +68,8 @@ struct CanvasNode(Copyable, Movable):
     var opacity: Float32
     var text: String
     var font_scale: Int
+    var rot_deg: Float32
+    var scale: Float32
 
     def __init__(out self, kind: Int = NODE_ROUNDED_RECT):
         self.kind = kind
@@ -81,6 +85,8 @@ struct CanvasNode(Copyable, Movable):
         self.opacity = Float32(1.0)
         self.text = ""
         self.font_scale = 2
+        self.rot_deg = Float32(0.0)
+        self.scale = Float32(1.0)
 
 
 struct FrameCanvas(Copyable, Movable):
@@ -111,10 +117,13 @@ struct FrameCanvas(Copyable, Movable):
         radius: Float32,
         color: UInt32,
         opacity: Float32 = Float32(1.0),
+        rot_deg: Float32 = Float32(0.0),
+        scale: Float32 = Float32(1.0),
     ):
         var n = CanvasNode(NODE_ROUNDED_RECT)
         n.x = x; n.y = y; n.w = w; n.h = h; n.radius = radius
         n.color = color; n.opacity = _clamp01(opacity)
+        n.rot_deg = rot_deg; n.scale = max(Float32(0.0), scale)
         self.nodes.append(n^)
 
     def add_circle(
@@ -125,10 +134,12 @@ struct FrameCanvas(Copyable, Movable):
         color: UInt32,
         opacity: Float32 = Float32(1.0),
         stroke_w: Float32 = Float32(0.0),
+        scale: Float32 = Float32(1.0),
     ):
         var n = CanvasNode(NODE_CIRCLE)
         n.x = cx; n.y = cy; n.radius = max(Float32(0.5), radius)
         n.color = color; n.opacity = _clamp01(opacity); n.stroke_w = stroke_w
+        n.scale = max(Float32(0.0), scale)
         self.nodes.append(n^)
 
     def add_line(
@@ -264,29 +275,57 @@ def rasterize_frame_argb(canvas: FrameCanvas) -> List[UInt32]:
         if n.opacity <= Float32(1e-4):
             continue
         if n.kind == NODE_ROUNDED_RECT:
-            var x0 = max(0, Int(n.x) - 2)
-            var y0 = max(0, Int(n.y) - 2)
-            var x1 = min(w - 1, Int(n.x + n.w) + 2)
-            var y1 = min(h - 1, Int(n.y + n.h) + 2)
+            var sc = n.scale
+            if sc <= Float32(1e-4):
+                continue
             var cx = n.x + n.w * Float32(0.5)
             var cy = n.y + n.h * Float32(0.5)
-            var hw = n.w * Float32(0.5)
-            var hh = n.h * Float32(0.5)
-            var r = max(Float32(0.0), min(n.radius, min(hw, hh)))
+            var hw = n.w * Float32(0.5) * sc
+            var hh = n.h * Float32(0.5) * sc
+            var r = max(Float32(0.0), min(n.radius * sc, min(hw, hh)))
+            var has_rot = abs(n.rot_deg) > Float32(1e-4)
+            var cos_a = Float32(1.0)
+            var sin_a = Float32(0.0)
+            var ext_x = hw
+            var ext_y = hh
+            if has_rot:
+                var rad = n.rot_deg * _DEG_TO_RAD
+                cos_a = cos(rad)
+                sin_a = sin(rad)
+                ext_x = hw * abs(cos_a) + hh * abs(sin_a)
+                ext_y = hw * abs(sin_a) + hh * abs(cos_a)
+            var x0 = max(0, Int(cx - ext_x) - 2)
+            var y0 = max(0, Int(cy - ext_y) - 2)
+            var x1 = min(w - 1, Int(cx + ext_x) + 2)
+            var y1 = min(h - 1, Int(cy + ext_y) + 2)
+            var bx = hw - r
+            var by = hh - r
             for py in range(y0, y1 + 1):
-                var fy = Float32(py) + Float32(0.5)
+                var dy = Float32(py) + Float32(0.5) - cy
                 for px in range(x0, x1 + 1):
-                    var fx = Float32(px) + Float32(0.5)
-                    var qx = abs(fx - cx) - (hw - r)
-                    var qy = abs(fy - cy) - (hh - r)
-                    var d = sqrt(max(qx, Float32(0.0)) * max(qx, Float32(0.0)) + max(qy, Float32(0.0)) * max(qy, Float32(0.0))) + min(max(qx, qy), Float32(0.0)) - r
+                    var dx = Float32(px) + Float32(0.5) - cx
+                    var lx = dx
+                    var ly = dy
+                    if has_rot:
+                        lx = dx * cos_a + dy * sin_a
+                        ly = -dx * sin_a + dy * cos_a
+                    var qx = abs(lx) - bx
+                    var qy = abs(ly) - by
+                    var mx = max(qx, Float32(0.0))
+                    var my = max(qy, Float32(0.0))
+                    var d = sqrt(mx * mx + my * my) + min(max(qx, qy), Float32(0.0)) - r
                     if d < Float32(0.75):
                         var cov = _clamp01((Float32(0.75) - d) / Float32(1.5))
                         var idx = py * w + px
                         pixels[idx] = _blend_pixel(pixels[idx], n.color, n.opacity * cov)
 
         elif n.kind == NODE_CIRCLE:
-            var pad = n.radius + n.stroke_w + Float32(2.0)
+            var sc = n.scale
+            if sc <= Float32(1e-4):
+                continue
+            var rad = n.radius * sc
+            var sw = n.stroke_w * sc
+            var pad = rad + sw + Float32(2.0)
             var x0 = max(0, Int(n.x - pad))
             var y0 = max(0, Int(n.y - pad))
             var x1 = min(w - 1, Int(n.x + pad))
@@ -296,7 +335,7 @@ def rasterize_frame_argb(canvas: FrameCanvas) -> List[UInt32]:
                 for px in range(x0, x1 + 1):
                     var dx = Float32(px) + Float32(0.5) - n.x
                     var dist = sqrt(dx * dx + dy * dy)
-                    var d = (abs(dist - n.radius) - n.stroke_w * Float32(0.5)) if n.stroke_w > Float32(0.0) else (dist - n.radius)
+                    var d = (abs(dist - rad) - sw * Float32(0.5)) if sw > Float32(0.0) else (dist - rad)
                     if d < Float32(0.75):
                         var cov = _clamp01((Float32(0.75) - d) / Float32(1.5))
                         var idx = py * w + px
@@ -352,25 +391,56 @@ def export_frame_svg(canvas: FrameCanvas) -> String:
         var col = _argb_to_hex_rgb(n.color)
         var op = String(Float64(n.opacity))
         if n.kind == NODE_ROUNDED_RECT:
+            var cx = n.x + n.w * Float32(0.5)
+            var cy = n.y + n.h * Float32(0.5)
+            var has_rot = abs(n.rot_deg) > Float32(1e-4)
+            var has_scale = abs(n.scale - Float32(1.0)) > Float32(1e-4)
+            var xform_attr = String("")
+            if has_rot and has_scale:
+                xform_attr = (
+                    ' transform="rotate(' + String(Float64(n.rot_deg)) + " "
+                    + String(Float64(cx)) + " " + String(Float64(cy))
+                    + ") translate(" + String(Float64(cx)) + " " + String(Float64(cy))
+                    + ") scale(" + String(Float64(n.scale))
+                    + ") translate(" + String(Float64(-cx)) + " " + String(Float64(-cy)) + ')"'
+                )
+            elif has_rot:
+                xform_attr = (
+                    ' transform="rotate(' + String(Float64(n.rot_deg)) + " "
+                    + String(Float64(cx)) + " " + String(Float64(cy)) + ')"'
+                )
+            elif has_scale:
+                xform_attr = (
+                    ' transform="translate(' + String(Float64(cx)) + " " + String(Float64(cy))
+                    + ") scale(" + String(Float64(n.scale))
+                    + ") translate(" + String(Float64(-cx)) + " " + String(Float64(-cy)) + ')"'
+                )
             svg += (
                 '  <rect x="' + String(Float64(n.x)) + '" y="' + String(Float64(n.y))
                 + '" width="' + String(Float64(n.w)) + '" height="' + String(Float64(n.h))
                 + '" rx="' + String(Float64(n.radius))
-                + '" fill="' + col + '" opacity="' + op + '"/>\n'
+                + '" fill="' + col + '" opacity="' + op + '"' + xform_attr + "/>\n"
             )
         elif n.kind == NODE_CIRCLE:
+            var xform_attr = String("")
+            if abs(n.scale - Float32(1.0)) > Float32(1e-4):
+                xform_attr = (
+                    ' transform="translate(' + String(Float64(n.x)) + " " + String(Float64(n.y))
+                    + ") scale(" + String(Float64(n.scale))
+                    + ") translate(" + String(Float64(-n.x)) + " " + String(Float64(-n.y)) + ')"'
+                )
             if n.stroke_w > Float32(0.0):
                 svg += (
                     '  <circle cx="' + String(Float64(n.x)) + '" cy="' + String(Float64(n.y))
                     + '" r="' + String(Float64(n.radius))
                     + '" fill="none" stroke="' + col + '" stroke-width="' + String(Float64(n.stroke_w))
-                    + '" opacity="' + op + '"/>\n'
+                    + '" opacity="' + op + '"' + xform_attr + "/>\n"
                 )
             else:
                 svg += (
                     '  <circle cx="' + String(Float64(n.x)) + '" cy="' + String(Float64(n.y))
                     + '" r="' + String(Float64(n.radius))
-                    + '" fill="' + col + '" opacity="' + op + '"/>\n'
+                    + '" fill="' + col + '" opacity="' + op + '"' + xform_attr + "/>\n"
                 )
         elif n.kind == NODE_LINE:
             svg += (

@@ -7,6 +7,8 @@ description: Workflow for turning any learning domain or game concept into a ver
 
 Adapted from **HKUDS/Game-Anything** (MIT License) for **Flint Engine v5 (100% Pure Mojo 1.2)**.
 
+> CLI examples below use the global `flint` command (fallback if not on `PATH`: `python3 tools/flint_cli.py <cmd>`).
+
 ## 1. Core Loop: Learn → Build → Verify → Play → Improve
 1. **Encode Domain Rules as Mechanics**: Never write passive multiple-choice quizzes. Embed the real decision tradeoffs (e.g., algorithmic complexity costs, harmonic cadence rules, feedback control physics) directly into state transitions and rewards.
 2. **Implement `AgentEnv` (`flint.ai.agent_env`)**:
@@ -18,7 +20,7 @@ Adapted from **HKUDS/Game-Anything** (MIT License) for **Flint Engine v5 (100% P
 ## 2. Mandatory Automated Verification Gate
 Run the Pure-Mojo harness verifier before shipping any game:
 ```bash
-python3 tools/flint_cli.py game verify <env_id> --seeds 24
+flint game verify <env_id> --seeds 24
 ```
 Confirm all 4 gates pass:
 - `controls_ok`: ready-freeze, pause-freeze, resume, and exact replay reset.
@@ -29,5 +31,5 @@ Confirm all 4 gates pass:
 ## 3. AI Practice Arena Benchmarking
 Train and benchmark `random`, `q_learning`, `mc_lookahead`, and `heuristic` policies head-to-head in milliseconds:
 ```bash
-python3 tools/flint_cli.py game arena <env_id> --episodes 30 --train 250
+flint game arena <env_id> --episodes 30 --train 250
 ```
