@@ -7,6 +7,9 @@
   - `kimodo`, `kimodo_text`, `kimodo_bvh`: text-conditioned SOMA motion generation and export
   - `trellis2_image`, `trellis2_dino`, `trellis2_flow`, `trellis2`: TRELLIS.2 reference image preparation and encoding, structure sampling and occupancy decoding
   - `hi3d`: image- and mesh-conditioned Hi3D 512³ geometry refinement on the CPU
+  - `vecshape`: VecShape single-image VecSetDiT + velocity sampler + GeoDecoder coarse mesh generator (stage-1 feeder for `direct3d_v3`)
+  - `direct3d_v3`: commercial-safe Direct3D-V3 latent-free native-voxel SparseDiT refinement, sparse marching cubes & hole filling
+  - `miku`: Apache-2.0 MIKU MaxRects UV AutoPack, reusable multi-view PBR SamplingPlan & 3D vertex-graph UV inpainting
   - `ultratex`: six-view FLUX.2 material generation and projection onto Hi3D meshes
   - `motionbricks`: the MotionBricks motion-inbetweening runtime on top of `OnnxModel`
   - `gemx`: GEM-X monocular video to whole-body SOMA motion (keypoints, pose tokens, Motion transformer, BVH / `NativeAnimation` clips)

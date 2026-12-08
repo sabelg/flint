@@ -47,6 +47,10 @@ bake() {
 bash examples/sketches/biomes/build.sh "$out" "$web"
 bake living-worlds 09_living_worlds.mojo
 FLINT_PLANAR_TEXTURES=1 FLINT_MOBILE_TEXTURE_CAP=1024 bake fern-exchange fern_exchange/main.mojo
+FLINT_MOBILE_TEXTURE_CAP=512 bake crown-of-salt saltcrown/main.mojo
+FLINT_MOBILE_TEXTURE_CAP=512 bake harbor-keep harbor_keep/main.mojo
+# Keep the tree cutouts and tiled roofs at their authored resolution from the first frame.
+(web=--web; bake three-rivers three_rivers/main.mojo)
 bake last-negative last_negative/main.mojo
 bake pocket-post pocket_post/main.mojo
 bake versewood versewood/main.mojo

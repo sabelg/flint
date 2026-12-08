@@ -17,12 +17,15 @@ from flint.assets.cooker_v2 import cook_workspace
 from flint.assets.flpk_v3 import (
     ASSET_KIND_MESH,
     ASSET_KIND_RAW,
+    SUB_ID_MODEL_SOURCE,
+    SUB_ID_SOURCE_GLB,
     TEX_FMT_BC5_UNORM,
     AssetMeta,
     AssetUuid,
     FlpkV3MappedArchive,
     write_flmeta,
 )
+from flint.assets.glb_native import parse_native_glb
 from flint.assets.glb_writer import encode_native_glb
 from flint.assets.image import write_png
 from flint.assets.mesh_builder import MeshBuilder
@@ -1212,6 +1215,33 @@ def test_f16_build_stamp_freshness_invalidation(tmp_root: String, repo_root: Str
     assert_equal(String(_read_text(r6_out).strip()), sha3 + " False")
 
 
+def test_model_recipe_cook(tmp: String) raises:
+    var project = tmp + "/model-project"
+    assert_true(make_dirs(project))
+    var source = String("assembly 1\npart post\n  lathe 12 0 0 1 0 1 1 0 1\nend\nplace a post\nplace b post parent a at 0 2 0\n")
+    assert_true(_write_text(project + "/rig.flmodel", source))
+    var pool = JobPool()
+    assert_true(pool.start(2))
+    var path = tmp + "/model.flpk"
+    var first = cook_workspace(project, path, pool, cache_dir=tmp + "/model-cache")
+    assert_true(first.ok)
+    assert_equal(first.cooked_count, 1)
+    var pack = FlpkV3MappedArchive.open(path)
+    var edit = pack.read_by_path("rig.flmodel", SUB_ID_MODEL_SOURCE, verify_crc=True)
+    assert_true(edit[0])
+    assert_equal(String(from_utf8=edit[1].copy()), source)
+    var exchange = pack.read_by_path("rig.flmodel", SUB_ID_SOURCE_GLB, verify_crc=True)
+    assert_true(exchange[0])
+    var model = parse_native_glb(exchange[1])
+    assert_equal(len(model.meshes), 1)
+    assert_equal(len(model.nodes), 2)
+    assert_equal(model.nodes[1].translation.y, Float32(2))
+    var warm = cook_workspace(project, path, pool, cache_dir=tmp + "/model-cache")
+    assert_true(warm.ok)
+    assert_equal(warm.cooked_count, 0)
+    pool.stop()
+
+
 def main() raises:
     var pid = Int(external_call["getpid", Int32]())
     var tmp_root = "/tmp/flint-hygiene-cooker-" + String(pid)
@@ -1219,6 +1249,7 @@ def main() raises:
     var repo_root = _repo_root()
     try:
         print("=== Flint M1 Hygiene & Cooker Test Suite ===")
+        test_model_recipe_cook(tmp_root)
         test_f01_hygiene_env_and_paths(tmp_root, repo_root)
         test_f02_extended_zero_leak_gate(tmp_root, repo_root)
         test_f03_flint_new_crash_handler_and_logs(tmp_root, repo_root)

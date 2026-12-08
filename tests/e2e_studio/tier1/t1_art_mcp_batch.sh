@@ -73,6 +73,7 @@ expected_art = {
     "light.spawn",
     "camera.set_view",
     "scene.batch_apply",
+    "director.render_sequence",
 }
 
 with McpStdioClient([bin_path, "--mcp-stdio"], cwd=ws, framing="cl", allow_stderr=False) as client:
@@ -81,6 +82,11 @@ with McpStdioClient([bin_path, "--mcp-stdio"], cwd=ws, framing="cl", allow_stder
     names = {t.get("name") for t in client.list_tools()}
     missing = sorted(expected_art - names)
     assert not missing, f"missing Art MCP tools: {missing!r}"
+
+    invalid = client.call_tool_expect_error(
+        "director.render_sequence", {"job": "missing.json", "output": "review", "frame": 0}
+    )
+    assert "existing JSON render job" in invalid["error"], invalid
 
     c0 = client.call_tool("render.capture_viewport", {"output_path": cap_base, "width": 320, "height": 180})
     assert c0.get("ok") is True, f"base capture failed: {c0!r}"

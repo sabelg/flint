@@ -186,6 +186,75 @@ struct VsmPageManager(Movable):
             for vx in range(x0, x1 + 1):
                 self.virtual_valid[vy * VSM_VIRTUAL_PAGES_DIM + vx] = False
 
+    def invalidate_world_aabb(
+        mut self,
+        world_min: Vec3,
+        world_max: Vec3,
+        cascade_matrices: List[List[Float32]],
+        use_cascades: Bool,
+    ) -> Int:
+        """Invalidates ONLY the VSM virtual pages overlapped by world-space `[world_min, world_max]`
+        across active cascades (+1 page border for PCSS), preserving all untouched static shadow pages.
+        Returns the number of virtual pages invalidated."""
+        if len(cascade_matrices) == 0:
+            self.invalidate_all()
+            return VSM_VIRTUAL_PAGE_COUNT
+        var n_casc = min(VSM_CASCADE_COUNT, len(cascade_matrices)) if use_cascades else 1
+        var invalidated = 0
+        for ci in range(n_casc):
+            ref m = cascade_matrices[ci]
+            if len(m) < 16:
+                continue
+            var min_u = Float32(1.0e9)
+            var min_v = Float32(1.0e9)
+            var max_u = Float32(-1.0e9)
+            var max_v = Float32(-1.0e9)
+            for bx in range(2):
+                var px = world_min.x if bx == 0 else world_max.x
+                for by in range(2):
+                    var py = world_min.y if by == 0 else world_max.y
+                    for bz in range(2):
+                        var pz = world_min.z if bz == 0 else world_max.z
+                        var cx = m[0] * px + m[4] * py + m[8] * pz + m[12]
+                        var cy = m[1] * px + m[5] * py + m[9] * pz + m[13]
+                        var cw = m[3] * px + m[7] * py + m[11] * pz + m[15]
+                        var inv_w = Float32(1.0) / cw if abs(cw) > Float32(1.0e-6) else Float32(1.0)
+                        var u = cx * inv_w * Float32(0.5) + Float32(0.5)
+                        var v = -cy * inv_w * Float32(0.5) + Float32(0.5)
+                        if u < min_u: min_u = u
+                        if v < min_v: min_v = v
+                        if u > max_u: max_u = u
+                        if v > max_v: max_v = v
+            if max_u < Float32(0.0) or min_u > Float32(1.0) or max_v < Float32(0.0) or min_v > Float32(1.0):
+                continue
+            var u0 = max(Float32(0.0), min(Float32(1.0), min_u))
+            var v0 = max(Float32(0.0), min(Float32(1.0), min_v))
+            var u1 = max(Float32(0.0), min(Float32(1.0), max_u))
+            var v1 = max(Float32(0.0), min(Float32(1.0), max_v))
+            if use_cascades:
+                var q = vsm_cascade_quadrant_origin(ci)
+                var lx0 = max(0, min(VSM_CASCADE_PAGES_DIM - 1, Int(u0 * Float32(VSM_CASCADE_PAGES_DIM)) - 1))
+                var ly0 = max(0, min(VSM_CASCADE_PAGES_DIM - 1, Int(v0 * Float32(VSM_CASCADE_PAGES_DIM)) - 1))
+                var lx1 = max(0, min(VSM_CASCADE_PAGES_DIM - 1, Int(u1 * Float32(VSM_CASCADE_PAGES_DIM)) + 1))
+                var ly1 = max(0, min(VSM_CASCADE_PAGES_DIM - 1, Int(v1 * Float32(VSM_CASCADE_PAGES_DIM)) + 1))
+                for ly in range(ly0, ly1 + 1):
+                    var row = (q[1] + ly) * VSM_VIRTUAL_PAGES_DIM + q[0]
+                    for lx in range(lx0, lx1 + 1):
+                        if self.virtual_valid[row + lx]:
+                            invalidated += 1
+                        self.virtual_valid[row + lx] = False
+            else:
+                var x0 = max(0, min(VSM_VIRTUAL_PAGES_DIM - 1, Int(u0 * Float32(VSM_VIRTUAL_PAGES_DIM)) - 1))
+                var y0 = max(0, min(VSM_VIRTUAL_PAGES_DIM - 1, Int(v0 * Float32(VSM_VIRTUAL_PAGES_DIM)) - 1))
+                var x1 = max(0, min(VSM_VIRTUAL_PAGES_DIM - 1, Int(u1 * Float32(VSM_VIRTUAL_PAGES_DIM)) + 1))
+                var y1 = max(0, min(VSM_VIRTUAL_PAGES_DIM - 1, Int(v1 * Float32(VSM_VIRTUAL_PAGES_DIM)) + 1))
+                for vy in range(y0, y1 + 1):
+                    for vx in range(x0, x1 + 1):
+                        if self.virtual_valid[vy * VSM_VIRTUAL_PAGES_DIM + vx]:
+                            invalidated += 1
+                        self.virtual_valid[vy * VSM_VIRTUAL_PAGES_DIM + vx] = False
+        return invalidated
+
     def process_requests(
         mut self,
         mut table_words: List[UInt32],

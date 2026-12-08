@@ -209,7 +209,7 @@
           loadFlintRuntime,
           loadFlintWorldRuntime,
           createFlintRayQueries,
-          attachFlintViewer,
+          attachFlintViewer, mountFlintContactReview,
           createFlintAudioWorklet,
           createFlintWebGPURenderer,
           createFlintDrawPlanner,
@@ -2325,6 +2325,7 @@
             frameRequest = requestAnimationFrame(render);
           }
         }
+        let contactFrame = null, drawContactMarkers;
         function publishViewer() {
           attachFlintViewer({canvas, scene, setView, loadModel:models.loadModel,
             setPaused: setExternalPaused,
@@ -2357,6 +2358,37 @@
               return queryMesh(draw, rays, options);
             },
           });
+          if (viewerOptions.get("flint-contact") === "1") {
+            const config = exhibit?.contactReview;
+            const partMap = new Map();
+            const tables = frames.map(frame => {
+              const table = new Map();
+              for (const draw of frame.draws) {
+                table.set(draw.handle, draw);
+                if (!partMap.has(draw.handle)) partMap.set(draw.handle, {handle:draw.handle,
+                  names:draw.names ?? [], label:(draw.names?.join(" / ") || "Draw") + " #" + draw.handle});
+              }
+              return table;
+            });
+            const rate = config?.fps ?? fps;
+            drawContactMarkers = mountFlintContactReview({
+              parts:[...partMap.values()], frames:config?.frames ?? count, fps:rate,
+              presets:config?.presets, offset:config?.offset, project:liveCamera.project, canvas, viewer:window.flintViewer,
+              unsupported:(runtime || worldRuntime) && !config?.pose,
+              pose(index) {
+                config?.pose(index / rate);
+                contactFrame = index % count;
+                lastView = null;
+              },
+              matrix(index, handle) {
+                const draw = tables[index % count].get(handle);
+                if (!draw) return null;
+                const animated = animatedDraw(draw,handle);
+                const shown = exhibit?.draw ? exhibit.draw(animated,handle) : animated;
+                return shown && scene.resolve(shown)?.matrix;
+              },
+            });
+          }
         }
         const exhibit = presentation?.mount?.({
           inspection: inspection && {
@@ -2532,7 +2564,7 @@
           const dt = playing && previous !== null ? (now - previous) / 1000 : 0;
           const frameMs = previous === null ? 0 : now-previous;
           previous = now;
-          elapsed += dt;
+          if (contactFrame === null) elapsed += dt;
           const resolutionScale=adaptive.sample(drewPrevious && !document.hidden ? frameMs : 0);
           drewPrevious=false;
           const ratio = resolutionScale*Math.min(presentation?.maxPixelRatio ?? 2, devicePixelRatio || 1),
@@ -2582,7 +2614,7 @@
           globalThis.flintAudioCamera?.(cameraEye,forward,up);
           const audioVecs = packAudioTelemetry();
           liveCamera?.setView(cameraEye, forward, right, up, tanHalfFov, aspect, halfHeight);
-          const advance = (runtime || worldRuntime) && !failed && (!initialized || playing);
+          const advance = contactFrame === null && (runtime || worldRuntime) && !failed && (!initialized || playing);
           if (advance) {
             initialized = true;
             try {
@@ -2601,7 +2633,7 @@
               document.querySelector("#error").textContent = "The sketch stopped. " + error.message;
             }
           }
-          const frameIndex = Math.floor(elapsed * fps) % count,
+          const frameIndex = contactFrame ?? (Math.floor(elapsed * fps) % count),
             frame = frames[frameIndex];
           const frameChanged = frameIndex !== lightFrame;
           if (frameChanged) {
@@ -2656,6 +2688,7 @@
             }
           }
           displayed = draws;
+          drawContactMarkers?.();
           const groupsChanged = renderedRevision !== scene.revision || modelsChanged;
           modelsChanged = false;
           renderedRevision = scene.revision;

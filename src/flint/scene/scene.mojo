@@ -1239,6 +1239,7 @@ struct Prefab(Copyable, Movable):
         library: List[Prefab] = List[Prefab](),
         overrides: List[PrefabOverride] = List[PrefabOverride](),
         root_parent: Entity = NULL_ENTITY,
+        prefab_ref: AssetRef = AssetRef(),
     ) raises -> List[Entity]:
         var active_stack = List[String]()
         self._validate_no_cycles(library, active_stack, 0)
@@ -1246,7 +1247,7 @@ struct Prefab(Copyable, Movable):
         var rollback_list = List[Entity]()
         try:
             return self._instantiate_impl(
-                world, registry, library, overrides, root_parent, 0, rollback_list
+                world, registry, library, overrides, root_parent, 0, rollback_list, prefab_ref
             )
         except err:
             for i in range(len(rollback_list) - 1, -1, -1):
@@ -1263,10 +1264,13 @@ struct Prefab(Copyable, Movable):
         root_parent: Entity,
         depth: Int,
         mut rollback_list: List[Entity],
+        prefab_ref: AssetRef = AssetRef(),
     ) raises -> List[Entity]:
         if depth > MAX_PREFAB_NEST_DEPTH:
             raise Error("nested prefab recursion exceeded MAX_PREFAB_NEST_DEPTH")
 
+        _ = world.register_component[PrefabInstanceComponent]()
+        var eff_ref = prefab_ref.copy() if prefab_ref.rel_path.byte_length() > 0 else AssetRef.from_path(self.name)
         var spawned = List[Entity](capacity=len(self.nodes))
         var spawned_names = List[String](capacity=len(self.nodes))
         for i in range(len(self.nodes)):
@@ -1281,6 +1285,12 @@ struct Prefab(Copyable, Movable):
                     e,
                     self.nodes[i].schema_names[c],
                     self.nodes[i].json_payloads[c],
+                )
+            # Stamp live `PrefabInstanceComponent` on every spawned entity so `.flscn` saves preserve
+            # the `.flprefab` asset link, node slot, and sparse per-instance overrides!
+            if not world.has[PrefabInstanceComponent](e):
+                _ = world.insert[PrefabInstanceComponent](
+                    e, PrefabInstanceComponent(self.name, eff_ref.copy(), i)
                 )
 
         # Wire internal hierarchy + optional attachment to root_parent
@@ -1345,8 +1355,48 @@ struct Prefab(Copyable, Movable):
                         break
             if target_e.valid():
                 _apply_json_component_str(world, registry, target_e, ov.schema_name, ov.json_payload)
+                var pf_opt = world.get_ptr_mut[PrefabInstanceComponent](target_e)
+                if pf_opt:
+                    pf_opt.value()[unsafe_offset=0].overrides.append(ov.copy())
 
         return spawned^
+
+    def propagate_to_world(
+        self, mut world: World, registry: ComponentRegistry
+    ) raises -> Int:
+        """Live-propagates base prefab component updates to all matching `PrefabInstanceComponent`
+        entities in `world`, while re-applying each entity's preserved `overrides` on top!"""
+        if world.find_component_by_hash(PrefabInstanceComponent.COMPONENT_ID) < 0:
+            return 0
+        var updated = 0
+        var pf_mask = world.bit_for[PrefabInstanceComponent]()
+        var ents = world.query_entities(pf_mask)
+        for ei in range(len(ents)):
+            var e = ents[ei]
+            var pf_opt = world.get_ptr[PrefabInstanceComponent](e)
+            if not pf_opt:
+                continue
+            ref pfc = pf_opt.value()[unsafe_offset=0]
+            if pfc.prefab_name != self.name:
+                continue
+            var nslot = pfc.node_slot
+            if nslot < 0 or nslot >= len(self.nodes):
+                continue
+            var saved_ovs = pfc.overrides.copy()
+            for c in range(len(self.nodes[nslot].schema_names)):
+                _apply_json_component_str(
+                    world,
+                    registry,
+                    e,
+                    self.nodes[nslot].schema_names[c],
+                    self.nodes[nslot].json_payloads[c],
+                )
+            for oi in range(len(saved_ovs)):
+                _apply_json_component_str(
+                    world, registry, e, saved_ovs[oi].schema_name, saved_ovs[oi].json_payload
+                )
+            updated += 1
+        return updated
 
 
 def prefab_to_json(prefab: Prefab) -> String:

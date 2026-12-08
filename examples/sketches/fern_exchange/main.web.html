@@ -54,6 +54,19 @@ document.title='The Fern Exchange · Flint Art Gallery';
 window.flintPresentation={
   preferredBackend:'webgl2',disableAutoTweaks:true,maxPixelRatio:1.45,retainFrame:true,atmosphere:{color:[.71,.70,.60],density:.002},
   mount({scene,canvas,control,read,rayAt,project,setView,resume}){
+    if(new URLSearchParams(location.search).get('flint-contact')==='1'){
+      document.querySelector('#exchange').hidden=true;
+      for(const name of ['Fern Exchange','Copper Bazaar','Condensate Works','Spillway','Wheel Garden','Lantern Arcade'])scene.group(name).visible=false;
+      setView([2.44,2.96,-145.86],[4.94,1.62,-149.12],{minDistance:.3,maxDistance:14});
+      const levels=[['junction-probe','Lower socket','16-32'],['junction-middle','Middle socket','76-92, 196-212'],['junction-high','Upper socket','136-152']];
+      return {orbitPrimary:true,needsRender:()=>false,contactReview:{
+        fps:24,frames:240,pose:seconds=>control(14,seconds),
+        offset:{label:'Move test bus along Z (mm)',apply:mm=>control(15,mm/1000)},
+        presets:levels.map(([id,label,intervals],i)=>({id,label,intervals,
+          a:{name:'Tester contact probe',point:[0,0,-.225]},
+          b:{name:'Induction test bus',point:[0,1.03+.36*i,-1.223]}}))
+      }};
+    }
     const keeper=document.querySelector('#keeper'),panel=document.querySelector('#inspection');
     const commands=document.querySelector('#exchange .commands'),leave=document.querySelector('#leave');
     const keys=new Set(),walkKeys=['w','a','s','d','arrowup','arrowleft','arrowdown','arrowright'];

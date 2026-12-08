@@ -101,13 +101,17 @@ struct FlintGymPanelAction(Copyable, Movable):
         self.export_path = export_path
 
 
-struct FlintGymPanelState(Copyable, Movable, Resource):
-    """Live ECS resource backing docked 64-arena `PANEL_FLINTGYM`."""
+struct FlintGymPanelState(Movable, Resource):
+    """Live ECS resource backing docked 64-arena `PANEL_FLINTGYM`.
+    Holds persistent `BatchedRigidWorld`, `RolloutBuffer`, `PpoAmpTrainer`, and AMP reference
+    buffers across iterations so critic weights, Adam optimizer moments, and discriminator state
+    accumulate continuously instead of being discarded each step."""
     comptime RESOURCE_ID: UInt64 = UInt64(0x464C545F4647594D)
 
     var num_arenas: Int
     var horizon: Int
     var running: Bool
+    var use_gpu: Bool
     var iteration: Int
     var total_env_steps: Int
     var last_task_reward: Float32
@@ -126,6 +130,11 @@ struct FlintGymPanelState(Copyable, Movable, Resource):
     var reward_history: List[Float32]
     var amp_history: List[Float32]
     var sps_history: List[Float32]
+    # Persistent RL simulation, rollout, and PPO/AMP trainer state
+    var world: BatchedRigidWorld
+    var rollout: RolloutBuffer
+    var trainer: PpoAmpTrainer
+    var amp_ref: List[Float32]
     # Latest trained actor policy snapshot (Copyable + `.safetensors` exportable)
     var policy: NeuralPolicyComponent
     var policy_ready: Bool
@@ -134,10 +143,11 @@ struct FlintGymPanelState(Copyable, Movable, Resource):
     var last_status_msg: String
     var rng_seed: UInt32
 
-    def __init__(out self, num_arenas: Int = GYM_DEFAULT_ARENAS, horizon: Int = 8):
+    def __init__(out self, num_arenas: Int = GYM_DEFAULT_ARENAS, horizon: Int = 8, use_gpu: Bool = False):
         self.num_arenas = max(4, min(256, num_arenas))
         self.horizon = max(2, min(32, horizon))
         self.running = False
+        self.use_gpu = use_gpu
         self.iteration = 0
         self.total_env_steps = 0
         self.last_task_reward = Float32(0.0)
@@ -154,12 +164,21 @@ struct FlintGymPanelState(Copyable, Movable, Resource):
         self.reward_history = List[Float32]()
         self.amp_history = List[Float32]()
         self.sps_history = List[Float32]()
+        self.rng_seed = UInt32(0xF1176709)
+        self.world = BatchedRigidWorld(self.num_arenas)
+        self.rollout = RolloutBuffer(horizon=self.horizon, num_envs=self.num_arenas)
+        self.trainer = PpoAmpTrainer(
+            obs_dim=GYM_OBS_DIM,
+            act_dim=GYM_ACT_DIM,
+            hid_dim=GYM_DEFAULT_HIDDEN,
+            seed=self.rng_seed,
+        )
+        self.amp_ref = generate_synthetic_amp_reference(64, seed=self.rng_seed)
         self.policy = NeuralPolicyComponent(GYM_OBS_DIM, GYM_DEFAULT_HIDDEN, GYM_ACT_DIM)
         self.policy_ready = False
         self.export_path = String("build/flintgym_policy.safetensors")
         self.last_export_bytes = 0
         self.last_status_msg = String("Idle (64 arenas ready)")
-        self.rng_seed = UInt32(0xF1176709)
 
     def _push_history(mut self, task_r: Float32, amp_r: Float32, sps: Float32):
         if len(self.reward_history) >= GYM_SPARKLINE_CAP:
@@ -173,27 +192,9 @@ struct FlintGymPanelState(Copyable, Movable, Resource):
     @no_inline
     def step_training_iterations(mut self, iterations: Int = 1) -> GymTrainMetrics:
         """Executes `iterations` real 64-arena `BatchedRigidWorld` + `PpoAmpTrainer` PPO/AMP
-        updates using the live reward weights, updating sparklines and `self.policy`."""
+        updates on persistent arena/critic/optimizer state using live reward weights and `self.use_gpu`."""
         var n_it = max(1, min(8, iterations))
         var t0 = get_time()
-        var world = BatchedRigidWorld(self.num_arenas)
-        var buf = RolloutBuffer(horizon=self.horizon, num_envs=self.num_arenas)
-        var trainer = PpoAmpTrainer(
-            obs_dim=GYM_OBS_DIM,
-            act_dim=GYM_ACT_DIM,
-            hid_dim=GYM_DEFAULT_HIDDEN,
-            seed=self.rng_seed ^ UInt32(self.iteration * 131 + 3),
-        )
-        # Continue from latest trained policy weights when already initialized
-        if self.policy_ready and len(self.policy.w0) == len(trainer.actor.w0):
-            trainer.actor.w0 = self.policy.w0.copy()
-            trainer.actor.b0 = self.policy.b0.copy()
-            trainer.actor.w1 = self.policy.w1.copy()
-            trainer.actor.b1 = self.policy.b1.copy()
-            trainer.actor.w2 = self.policy.w2.copy()
-            trainer.actor.b2 = self.policy.b2.copy()
-
-        var amp_ref = generate_synthetic_amp_reference(64, seed=self.rng_seed)
         var last_m = GymTrainMetrics(0, Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0), 0)
         var step_delta = 0
 
@@ -206,7 +207,9 @@ struct FlintGymPanelState(Copyable, Movable, Resource):
         )
 
         for _ in range(n_it):
-            var m = trainer.train_iteration(world, buf, amp_ref, epochs=2, use_gpu=False)
+            var m = self.trainer.train_iteration(
+                self.world, self.rollout, self.amp_ref, epochs=2, use_gpu=self.use_gpu
+            )
             self.iteration += 1
             step_delta += self.num_arenas * self.horizon
             self.total_env_steps += self.num_arenas * self.horizon
@@ -234,10 +237,10 @@ struct FlintGymPanelState(Copyable, Movable, Resource):
         # Snapshot per-arena rewards for the 8x8 live arena grid
         if len(self.arena_rewards) != self.num_arenas:
             self.arena_rewards = List[Float32](length=self.num_arenas, fill=Float32(0.0))
-        for ei in range(min(self.num_arenas, len(world.rewards))):
-            self.arena_rewards[ei] = world.rewards[ei] * reward_scale
+        for ei in range(min(self.num_arenas, len(self.world.rewards))):
+            self.arena_rewards[ei] = self.world.rewards[ei] * reward_scale
 
-        self.policy = trainer.export_policy_component()
+        self.policy = self.trainer.export_policy_component()
         self.policy_ready = True
         self.last_status_msg = (
             "Iter #" + String(self.iteration)

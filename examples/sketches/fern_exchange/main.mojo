@@ -3,6 +3,7 @@ from flint.assets.mesh_builder import MeshBuilder
 from flint.core.math import Vec3
 from flint.procedural.textures import mat_emissive, mat_glass, mat_pbr
 from flint.sketch import Stage3D
+from flint.platform.os import env_value
 from city_route import ROOM_COUNT, room_center
 from passages import finish_district, outer_foundries, platform_end, street_frontage, threshold
 from bazaar_arcade import copper_bazaar, lantern_arcade
@@ -51,6 +52,12 @@ def main() raises:
     var wear=stage.load_texture(ART+"iron-wear.jpg")
     var tooling=stage.load_texture(ART+"iron-normal.jpg","normal")
     var patina=mat_pbr(Vec3(.83,.84,.80),roughness=.44,metallic=.49,albedo_tex=wear,normal_tex=tooling)
+    var variant=env_value("FLINT_FERN_PATINA_DIR")
+    if variant.byte_length():
+        var albedo=stage.load_texture(variant+"/albedo.png")
+        var orm=stage.load_texture(variant+"/orm.png","orm")
+        if albedo<0 or orm<0: raise Error("Cannot load the Fern Exchange patina variant")
+        patina=mat_pbr(Vec3(.83,.84,.80),roughness=1,metallic=1,albedo_tex=albedo,normal_tex=tooling,orm_tex=orm)
     _=stage.add(iron^.finish(),patina,name="Bronze and patinated iron")
     _=stage.add(timber^.finish(),mat_pbr(Vec3(.91,.87,.81),roughness=.62,albedo_tex=stage.load_texture(ART+"joinery-grain.jpg")),name="Oiled walnut joinery")
     _=stage.add(glass^.finish(),mat_glass(Vec3(.63,.77,.73),roughness=.14,opacity=.08),cast_shadows=False,name="Cylinder glass")

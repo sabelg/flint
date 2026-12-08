@@ -1039,7 +1039,8 @@ def lathe(
         var tv = Float32(arc_v[i] * inv_len)
         for j in range(stride):
             var u = Float32(j) / Float32(s)
-            var phi = u * _TAU_F32
+            # Both UV seam vertices must share the exact same position and normal.
+            var phi = Float32(0) if j == s else u * _TAU_F32
             var cp = det_cos(phi)
             var sp = det_sin(phi)
             var pos = Vec3(r * cp, y, r * sp)

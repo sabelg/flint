@@ -26,6 +26,7 @@ from flint.procedural.biome_scatter import (
     BiomeLayerRule,
     BiomeScatterGraph,
 )
+from flint.procedural.model_recipe import parse_model_recipe
 from flint.procedural.sdf import (
     SdfDcConfig,
     SdfGraph,
@@ -753,7 +754,33 @@ def test_foliage_field_indirect_wind_trample_and_decals() raises:
     assert_equal(len(hits_empty), 0)
 
 
+def test_model_recipe() raises:
+    var recipe = parse_model_recipe(
+        "# A round plate with a central bore and one spherical lug.\r\n"
+        + "round_box 4 1 2 0.2 at 8 0 0\ncut cylinder 0.4 2 at 8 0 0\n"
+        + "add\tsphere 0.5 at 10 0 0  # outside the plate\n"
+        + "intersect box 10 4 4 at 8 0 0"
+    )
+    assert_true(recipe.graph.eval(Vec3(8, 0, 0)) > 0)
+    assert_true(recipe.graph.eval(Vec3(9, 0, 0)) < 0)
+    assert_true(recipe.graph.eval(Vec3(10.25, 0, 0)) < 0)
+    assert_equal(recipe.low.x, Float32(6))
+    assert_equal(recipe.high.x, Float32(10.5))
+    var ring = parse_model_recipe("torus 1 0.25")
+    assert_true(ring.graph.eval(Vec3(1, 0, 0)) < 0)
+    assert_true(ring.graph.eval(Vec3()) > 0)
+    for invalid in ["cut", "add sphere -1", "cut cube 1", "add box 1 2 3 at 0 0", "cut sphere NaN"]:
+        var diagnostic = String("")
+        try:
+            _ = parse_model_recipe("sphere 1\n" + String(invalid))
+        except e:
+            diagnostic = String(e)
+        assert_true(diagnostic.startswith("line 2:"), String(invalid))
+
+
 def main() raises:
+    test_model_recipe()
+    print("[PASS] test_model_recipe")
     test_sdf_primitives_csg_and_modifiers()
     print("[PASS] test_sdf_primitives_csg_and_modifiers")
     test_sdf_qef_dual_contouring_watertight_manifold()

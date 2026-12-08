@@ -10,7 +10,7 @@ Provides `PANEL_TIMELINE` supporting:
     scrub synchronization, `.flseq` JSON serialization, and `director.scrub_and_capture` MCP wiring.
 """
 from std.collections import List
-from std.math import max, min
+from std.math import abs, max, min
 from flint.anim.mocap_types import MbQuat, MbVec3, MbXform
 from flint.anim.neural_motion import (
     NEURAL_CONTEXT_FRAMES,
@@ -251,6 +251,34 @@ struct TimelineTrack(Copyable, Movable):
         else:
             self.keyframes.insert(insert_at, kf^)
 
+    def find_keyframe_near(self, time_sec: Float32, tol_sec: Float32 = 0.05) -> Int:
+        var best = -1
+        var best_dist = tol_sec
+        for i in range(len(self.keyframes)):
+            var d = abs(self.keyframes[i].time_sec - time_sec)
+            if d <= best_dist:
+                best_dist = d
+                best = i
+        return best
+
+    def remove_keyframe(mut self, kf_idx: Int) -> Bool:
+        if kf_idx < 0 or kf_idx >= len(self.keyframes):
+            return False
+        _ = self.keyframes.pop(kf_idx)
+        return True
+
+    def move_keyframe(mut self, kf_idx: Int, new_time_sec: Float32) -> Int:
+        if kf_idx < 0 or kf_idx >= len(self.keyframes):
+            return -1
+        var kf = self.keyframes.pop(kf_idx)
+        kf.time_sec = max(Float32(0.0), new_time_sec)
+        var target_t = kf.time_sec
+        self.add_keyframe_sorted(kf^)
+        for i in range(len(self.keyframes)):
+            if abs(self.keyframes[i].time_sec - target_t) < Float32(1.0e-5):
+                return i
+        return -1
+
 
 struct TimelineEvalResult(Copyable, Movable):
     """Deterministic evaluated timeline state at a specific time/frame."""
@@ -488,6 +516,30 @@ struct TimelinePanelState(Copyable, Movable, Resource):
         self.tracks.append(TimelineTrack(tid, kind, name, target_entity_id, target_editor_id))
         return len(self.tracks) - 1
 
+    def upsert_keyframe(
+        mut self, track_idx: Int, var kf: TimelineKeyframe, replace_tol_sec: Float32 = 0.02
+    ) -> Bool:
+        """Inserts or replaces a keyframe within `replace_tol_sec` on `track_idx`."""
+        if track_idx < 0 or track_idx >= len(self.tracks):
+            return False
+        var existing = self.tracks[track_idx].find_keyframe_near(kf.time_sec, replace_tol_sec)
+        if existing >= 0:
+            self.tracks[track_idx].keyframes[existing] = kf^
+            return True
+        self.tracks[track_idx].add_keyframe_sorted(kf^)
+        return True
+
+    def move_keyframe(mut self, track_idx: Int, kf_idx: Int, new_time_sec: Float32) -> Int:
+        if track_idx < 0 or track_idx >= len(self.tracks):
+            return -1
+        var clamped = max(Float32(0.0), min(self.duration_sec, new_time_sec))
+        return self.tracks[track_idx].move_keyframe(kf_idx, clamped)
+
+    def delete_keyframe(mut self, track_idx: Int, kf_idx: Int) -> Bool:
+        if track_idx < 0 or track_idx >= len(self.tracks):
+            return False
+        return self.tracks[track_idx].remove_keyframe(kf_idx)
+
     def add_motionbricks_clip(
         mut self,
         track_idx: Int,
@@ -595,7 +647,7 @@ struct TimelinePanelState(Copyable, Movable, Resource):
 
     def synthesize_motionbricks_clip(mut self, track_idx: Int, clip_idx: Int) -> Bool:
         """Deterministically synthesizes foot-locked MotionBricks frames via `MotionBricksWorker`."""
-        var worker = MotionBricksWorker.procedural(make_default_soma_skeleton())
+        var worker = MotionBricksWorker.auto_load(make_default_soma_skeleton())
         return self.synthesize_motionbricks_clip_with_worker(track_idx, clip_idx, worker)
 
     def seed_default_sequence_if_empty(mut self):

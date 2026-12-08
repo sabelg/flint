@@ -16,6 +16,7 @@ export const CORE_RUNTIME_FILES = Object.freeze([
   "sketch_walk.js",
   "sketch_edits.js",
   "sketch_embed_bridge.js",
+  "sketch_contacts.js",
 ]);
 
 export const WASM_RUNTIME_FILES = Object.freeze([
@@ -37,6 +38,7 @@ export const PUBLIC_RUNTIME_SYMBOLS = Object.freeze([
   "flintAdaptiveResolution",
   "flintClipPlanes",
   "attachFlintViewer",
+  "mountFlintContactReview",
   "createFlintWalkControls",
   "createFlintSpatialAudio",
   "flintAudioCamera",

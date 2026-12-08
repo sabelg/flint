@@ -48,6 +48,40 @@ flint publish web --project .             # builds hosted HTML, OG card, <flint-
 - Linux `x86_64` or `aarch64` (Wayland, X11, or DRM/KMS console for live windows; any headless Linux container for `test` / `shot` / `gate`)
 - [Pixi](https://pixi.sh) (installs Mojo `>=1.2.0,<1.3` automatically) or `mojo` 1.2 on `PATH`
 
+### Model a part from text
+
+Build a mounting flange, export a GLB and render a preview on the CPU. The command prints JSON with the mesh's vertex count, triangle count and measured bounds. Omit the output flags to inspect a recipe, or use `-` as the input to read from stdin.
+
+```bash
+bash tools/flint.sh model examples/model/flange.flmodel --out build/flange.glb --preview build/flange.png
+```
+
+Start with a shape, then apply `add`, `cut` or `intersect` in line order. This three-line recipe makes a rounded plate with a raised hub and a through-hole.
+
+```text
+round_box 4 0.36 2.6 0.12
+add cylinder 0.76 0.52 at 0 0.35 0
+cut cylinder 0.44 2
+```
+
+| Shape | Dimensions in metres |
+| --- | --- |
+| `box` | Width, height, depth |
+| `round_box` | Width, height, depth, corner radius |
+| `sphere` | Radius |
+| `cylinder` | Radius, full height along Y |
+| `torus` | Major radius, tube radius, around Y |
+
+Shapes are centered at the origin unless followed by `at X Y Z`. Use `#` for comments. Recipes support up to 63 shapes. Flint samples the result on a grid, so increase `--resolution` for small holes or thin walls. The CLI defaults to 32 cells per axis and accepts 8–96.
+
+For a multi-part prop, define named parts, local pivots and finishes, then instantiate them with linear or radial patterns. This command exports a brass orrery, renders a four-view clay sheet and lights the reimported GLB.
+
+```bash
+bash tools/flint.sh model examples/model/orrery.flmodel --out build/orrery.glb --sheet build/orrery-sheet.png --finish build/orrery-finish.png
+```
+
+Studio agents can read a named placement, pattern, part or material, preview a typed source edit and commit it by revision. They can also inspect an assembly without scene changes, apply it as one undoable edit, and reopen its editable source in a saved scene. See the [model recipe and Studio guide](examples/model/README.md). The headless workflow was inspired by [Forma](https://github.com/wrong-nebula/forma).
+
 ### Make a first 3D sketch
 
 From the engine checkout, create a spinning cube and open its live window.

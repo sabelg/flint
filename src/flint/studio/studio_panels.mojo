@@ -233,7 +233,7 @@ def classify_asset_filter(rel_path: String) -> Int:
     var p = _ascii_lower_panel(String(rel_path.strip()))
     if p.endswith(".flscn") or p.endswith(".flscnb"):
         return ASSET_FILTER_SCENES
-    if p.endswith(".glb") or p.endswith(".gltf") or p.endswith(".obj") or p.endswith(".flmesh"):
+    if p.endswith(".flmodel") or p.endswith(".glb") or p.endswith(".gltf") or p.endswith(".obj") or p.endswith(".flmesh"):
         return ASSET_FILTER_MESHES
     if p.endswith(".flmat") or p.endswith(".png") or p.endswith(".jpg") or p.endswith(".jpeg") or p.endswith(".ktx2"):
         return ASSET_FILTER_MATERIALS

@@ -218,6 +218,8 @@ def swept_sphere_obb(
     # Exact Minkowski feature tests: 6 planar faces, 12 cylindrical capsules, 8 corner spheres
     var best_t = Float32(1.0)
     var hit_found = False
+    var hit_on_face = False
+    var hit_face_n = Vec3(0.0, 1.0, 0.0)
 
     # 1. Planar faces
     if abs(ld.x) >= Float32(1.0e-7):
@@ -227,12 +229,16 @@ def swept_sphere_obb(
             if abs(hit.y) <= obb_half.y and abs(hit.z) <= obb_half.z:
                 best_t = t_px
                 hit_found = True
+                hit_on_face = True
+                hit_face_n = Vec3(1.0, 0.0, 0.0)
         var t_nx = (-obb_half.x - r_proj - lp0.x) / ld.x
         if t_nx >= Float32(0.0) and t_nx <= best_t:
             var hit = lp0 + ld * t_nx
             if abs(hit.y) <= obb_half.y and abs(hit.z) <= obb_half.z:
                 best_t = t_nx
                 hit_found = True
+                hit_on_face = True
+                hit_face_n = Vec3(-1.0, 0.0, 0.0)
 
     if abs(ld.y) >= Float32(1.0e-7):
         var t_py = (obb_half.y + r_proj - lp0.y) / ld.y
@@ -241,12 +247,16 @@ def swept_sphere_obb(
             if abs(hit.x) <= obb_half.x and abs(hit.z) <= obb_half.z:
                 best_t = t_py
                 hit_found = True
+                hit_on_face = True
+                hit_face_n = Vec3(0.0, 1.0, 0.0)
         var t_ny = (-obb_half.y - r_proj - lp0.y) / ld.y
         if t_ny >= Float32(0.0) and t_ny <= best_t:
             var hit = lp0 + ld * t_ny
             if abs(hit.x) <= obb_half.x and abs(hit.z) <= obb_half.z:
                 best_t = t_ny
                 hit_found = True
+                hit_on_face = True
+                hit_face_n = Vec3(0.0, -1.0, 0.0)
 
     if abs(ld.z) >= Float32(1.0e-7):
         var t_pz = (obb_half.z + r_proj - lp0.z) / ld.z
@@ -255,73 +265,98 @@ def swept_sphere_obb(
             if abs(hit.x) <= obb_half.x and abs(hit.y) <= obb_half.y:
                 best_t = t_pz
                 hit_found = True
+                hit_on_face = True
+                hit_face_n = Vec3(0.0, 0.0, 1.0)
         var t_nz = (-obb_half.z - r_proj - lp0.z) / ld.z
         if t_nz >= Float32(0.0) and t_nz <= best_t:
             var hit = lp0 + ld * t_nz
             if abs(hit.x) <= obb_half.x and abs(hit.y) <= obb_half.y:
                 best_t = t_nz
                 hit_found = True
+                hit_on_face = True
+                hit_face_n = Vec3(0.0, 0.0, -1.0)
 
-    # 2. 12 Cylindrical edge capsules
-    # 4 Edges along X
-    for ey_i in range(2):
-        var ey = -obb_half.y if ey_i == 0 else obb_half.y
-        for ez_i in range(2):
-            var ez = -obb_half.z if ez_i == 0 else obb_half.z
-            var t_edge = _ray_cylinder_2d(lp0.y - ey, lp0.z - ez, ld.y, ld.z, r_proj)
-            if t_edge >= Float32(0.0) and t_edge <= best_t:
-                var hx = lp0.x + ld.x * t_edge
-                if abs(hx) <= obb_half.x:
-                    best_t = t_edge
-                    hit_found = True
-
-    # 4 Edges along Y
-    for ex_i in range(2):
-        var ex = -obb_half.x if ex_i == 0 else obb_half.x
-        for ez_i in range(2):
-            var ez = -obb_half.z if ez_i == 0 else obb_half.z
-            var t_edge = _ray_cylinder_2d(lp0.x - ex, lp0.z - ez, ld.x, ld.z, r_proj)
-            if t_edge >= Float32(0.0) and t_edge <= best_t:
-                var hy = lp0.y + ld.y * t_edge
-                if abs(hy) <= obb_half.y:
-                    best_t = t_edge
-                    hit_found = True
-
-    # 4 Edges along Z
-    for ex_i in range(2):
-        var ex = -obb_half.x if ex_i == 0 else obb_half.x
-        for ey_i in range(2):
-            var ey = -obb_half.y if ey_i == 0 else obb_half.y
-            var t_edge = _ray_cylinder_2d(lp0.x - ex, lp0.y - ey, ld.x, ld.y, r_proj)
-            if t_edge >= Float32(0.0) and t_edge <= best_t:
-                var hz = lp0.z + ld.z * t_edge
-                if abs(hz) <= obb_half.z:
-                    best_t = t_edge
-                    hit_found = True
-
-    # 3. 8 Corner spheres
-    for ex_i in range(2):
-        var ex = -obb_half.x if ex_i == 0 else obb_half.x
+    # 2. 12 Cylindrical edge capsules & 3. 8 Corner spheres (only non-degenerate for radius > 0)
+    if r_proj > Float32(1.0e-7):
+        # 4 Edges along X
         for ey_i in range(2):
             var ey = -obb_half.y if ey_i == 0 else obb_half.y
             for ez_i in range(2):
                 var ez = -obb_half.z if ez_i == 0 else obb_half.z
-                var corner = Vec3(ex, ey, ez)
-                var t_c = _ray_sphere(lp0, ld, corner, r_proj)
-                if t_c >= Float32(0.0) and t_c <= best_t:
-                    best_t = t_c
-                    hit_found = True
+                var t_edge = _ray_cylinder_2d(lp0.y - ey, lp0.z - ez, ld.y, ld.z, r_proj)
+                if t_edge >= Float32(0.0) and t_edge < best_t:
+                    var hx = lp0.x + ld.x * t_edge
+                    if abs(hx) <= obb_half.x:
+                        best_t = t_edge
+                        hit_found = True
+                        hit_on_face = False
+
+        # 4 Edges along Y
+        for ex_i in range(2):
+            var ex = -obb_half.x if ex_i == 0 else obb_half.x
+            for ez_i in range(2):
+                var ez = -obb_half.z if ez_i == 0 else obb_half.z
+                var t_edge = _ray_cylinder_2d(lp0.x - ex, lp0.z - ez, ld.x, ld.z, r_proj)
+                if t_edge >= Float32(0.0) and t_edge < best_t:
+                    var hy = lp0.y + ld.y * t_edge
+                    if abs(hy) <= obb_half.y:
+                        best_t = t_edge
+                        hit_found = True
+                        hit_on_face = False
+
+        # 4 Edges along Z
+        for ex_i in range(2):
+            var ex = -obb_half.x if ex_i == 0 else obb_half.x
+            for ey_i in range(2):
+                var ey = -obb_half.y if ey_i == 0 else obb_half.y
+                var t_edge = _ray_cylinder_2d(lp0.x - ex, lp0.y - ey, ld.x, ld.y, r_proj)
+                if t_edge >= Float32(0.0) and t_edge < best_t:
+                    var hz = lp0.z + ld.z * t_edge
+                    if abs(hz) <= obb_half.z:
+                        best_t = t_edge
+                        hit_found = True
+                        hit_on_face = False
+
+        # 3. 8 Corner spheres
+        for ex_i in range(2):
+            var ex = -obb_half.x if ex_i == 0 else obb_half.x
+            for ey_i in range(2):
+                var ey = -obb_half.y if ey_i == 0 else obb_half.y
+                for ez_i in range(2):
+                    var ez = -obb_half.z if ez_i == 0 else obb_half.z
+                    var corner = Vec3(ex, ey, ez)
+                    var t_c = _ray_sphere(lp0, ld, corner, r_proj)
+                    if t_c >= Float32(0.0) and t_c < best_t:
+                        best_t = t_c
+                        hit_found = True
+                        hit_on_face = False
 
     if not hit_found:
         return CcdHit()
 
-    var hit_local = lp0 + ld * best_t
-    var clamped = Vec3(
-        max(-obb_half.x, min(obb_half.x, hit_local.x)),
-        max(-obb_half.y, min(obb_half.y, hit_local.y)),
-        max(-obb_half.z, min(obb_half.z, hit_local.z)),
-    )
-    var normal_local = _safe_norm(hit_local - clamped)
+    var normal_local: Vec3
+    if hit_on_face:
+        normal_local = hit_face_n
+    else:
+        var hit_local = lp0 + ld * best_t
+        var clamped = Vec3(
+            max(-obb_half.x, min(obb_half.x, hit_local.x)),
+            max(-obb_half.y, min(obb_half.y, hit_local.y)),
+            max(-obb_half.z, min(obb_half.z, hit_local.z)),
+        )
+        var diff = hit_local - clamped
+        if diff.length_squared() > Float32(1.0e-10):
+            normal_local = _safe_norm(diff)
+        else:
+            var dx = abs(obb_half.x - abs(hit_local.x))
+            var dy = abs(obb_half.y - abs(hit_local.y))
+            var dz = abs(obb_half.z - abs(hit_local.z))
+            if dx <= dy and dx <= dz:
+                normal_local = Vec3(Float32(1.0) if hit_local.x >= Float32(0.0) else Float32(-1.0), 0.0, 0.0)
+            elif dy <= dx and dy <= dz:
+                normal_local = Vec3(0.0, Float32(1.0) if hit_local.y >= Float32(0.0) else Float32(-1.0), 0.0)
+            else:
+                normal_local = Vec3(0.0, 0.0, Float32(1.0) if hit_local.z >= Float32(0.0) else Float32(-1.0))
     var wn = _safe_norm(obb_rot.rotate(normal_local))
     var p_contact = p0 + (p1 - p0) * best_t - wn * r_proj
     return CcdHit(True, best_t, p_contact, wn)

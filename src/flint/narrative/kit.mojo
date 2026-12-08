@@ -1,0 +1,558 @@
+"""Data-Driven Narrative, Quest & Item Systems (`.fldlg`, `.flquest`, `.flitems`) (`flint.narrative.kit`).
+
+100% Pure-Mojo JSON-backed gameplay authoring kit with zero game-specific hardcoding:
+  - `.fldlg` `DialogueGraph`: directed conversation nodes with speaker, text, conditional
+    choices (`require_flag`), side-effect flags (`set_flag`), and quest triggers (`start_quest`).
+  - `.flquest` `QuestLog`: multi-objective quests (`QUEST_INACTIVE -> ACTIVE -> COMPLETED/FAILED`)
+    with prerequisites, incremental objective progress (`advance_objective`), and item/flag rewards.
+  - `.flitems` `ItemDatabase` & `Inventory`: typed item definitions (max stack, tags, value) with
+    stack-merging `add_item` / `remove_item` / `count_item` / `has_tag`.
+  - `NarrativeResource` & `NarrativePlugin`: single ECS resource uniting flags, dialogues, quests,
+    and player inventory inside `EngineApp`.
+"""
+from std.collections import Dict, List
+from std.math import max, min
+
+from flint.app.engine_app import EngineApp, EnginePlugin, Resource
+from flint.assets.json import parse_json
+from flint.ecs.world import comp_hash64
+
+comptime QUEST_INACTIVE: Int = 0
+comptime QUEST_ACTIVE: Int = 1
+comptime QUEST_COMPLETED: Int = 2
+comptime QUEST_FAILED: Int = 3
+
+
+# ---------------------------------------------------------------------------
+# .fldlg — Branching Dialogue Graph
+# ---------------------------------------------------------------------------
+
+struct DialogueChoice(Copyable, Movable):
+    var text: String
+    var next_node: String
+    var require_flag: String
+    var set_flag: String
+    var start_quest: String
+
+    def __init__(
+        out self,
+        text: String = "",
+        next_node: String = "",
+        require_flag: String = "",
+        set_flag: String = "",
+        start_quest: String = "",
+    ):
+        self.text = text
+        self.next_node = next_node
+        self.require_flag = require_flag
+        self.set_flag = set_flag
+        self.start_quest = start_quest
+
+    def __init__(out self, *, copy: Self):
+        self.text = copy.text
+        self.next_node = copy.next_node
+        self.require_flag = copy.require_flag
+        self.set_flag = copy.set_flag
+        self.start_quest = copy.start_quest
+
+
+struct DialogueNode(Copyable, Movable):
+    var id: String
+    var speaker: String
+    var text: String
+    var set_flag: String
+    var choices: List[DialogueChoice]
+
+    def __init__(
+        out self,
+        id: String = "",
+        speaker: String = "",
+        text: String = "",
+        set_flag: String = "",
+    ):
+        self.id = id
+        self.speaker = speaker
+        self.text = text
+        self.set_flag = set_flag
+        self.choices = List[DialogueChoice]()
+
+    def __init__(out self, *, copy: Self):
+        self.id = copy.id
+        self.speaker = copy.speaker
+        self.text = copy.text
+        self.set_flag = copy.set_flag
+        self.choices = copy.choices.copy()
+
+
+struct DialogueGraph(Copyable, Movable):
+    """Branching `.fldlg` conversation graph."""
+    var id: String
+    var entry_node: String
+    var nodes: List[DialogueNode]
+
+    def __init__(out self, id: String = "", entry_node: String = "start"):
+        self.id = id
+        self.entry_node = entry_node
+        self.nodes = List[DialogueNode]()
+
+    def __init__(out self, *, copy: Self):
+        self.id = copy.id
+        self.entry_node = copy.entry_node
+        self.nodes = copy.nodes.copy()
+
+    def find_node(self, node_id: String) -> Int:
+        for i in range(len(self.nodes)):
+            if self.nodes[i].id == node_id:
+                return i
+        return -1
+
+    def available_choices(self, node_id: String, flags: Dict[String, Bool]) -> List[Int]:
+        var out = List[Int]()
+        var idx = self.find_node(node_id)
+        if idx < 0:
+            return out^
+        ref ch = self.nodes[idx].choices
+        for i in range(len(ch)):
+            var req = ch[i].require_flag
+            if req.byte_length() == 0:
+                out.append(i)
+            else:
+                var fv = flags.get(req)
+                if fv and fv.value():
+                    out.append(i)
+        return out^
+
+    @staticmethod
+    def from_json(json_str: String) raises -> Self:
+        var sb = json_str.as_bytes()
+        var buf = List[UInt8](capacity=len(sb))
+        for i in range(len(sb)):
+            buf.append(sb[i])
+        var doc = parse_json(buf)
+        if not doc.valid or doc.root < 0 or doc.nodes[doc.root].kind != 5:
+            raise Error("DialogueGraph: malformed .fldlg JSON")
+        var g = Self(
+            doc.text(doc.object_get(doc.root, "id"), "dialogue"),
+            doc.text(doc.object_get(doc.root, "entry"), "start"),
+        )
+        var narr = doc.object_get(doc.root, "nodes")
+        if narr >= 0 and doc.nodes[narr].kind == 4:
+            for ni in range(doc.array_size(narr)):
+                var nn = doc.at(narr, ni)
+                if nn < 0 or doc.nodes[nn].kind != 5:
+                    continue
+                var dn = DialogueNode(
+                    doc.text(doc.object_get(nn, "id"), ""),
+                    doc.text(doc.object_get(nn, "speaker"), ""),
+                    doc.text(doc.object_get(nn, "text"), ""),
+                    doc.text(doc.object_get(nn, "set_flag"), ""),
+                )
+                var carr = doc.object_get(nn, "choices")
+                if carr >= 0 and doc.nodes[carr].kind == 4:
+                    for ci in range(doc.array_size(carr)):
+                        var cn = doc.at(carr, ci)
+                        if cn < 0 or doc.nodes[cn].kind != 5:
+                            continue
+                        dn.choices.append(
+                            DialogueChoice(
+                                doc.text(doc.object_get(cn, "text"), ""),
+                                doc.text(doc.object_get(cn, "next"), ""),
+                                doc.text(doc.object_get(cn, "require_flag"), ""),
+                                doc.text(doc.object_get(cn, "set_flag"), ""),
+                                doc.text(doc.object_get(cn, "start_quest"), ""),
+                            )
+                        )
+                g.nodes.append(dn^)
+        return g^
+
+
+# ---------------------------------------------------------------------------
+# .flquest — Quest & Objective State Machine
+# ---------------------------------------------------------------------------
+
+struct QuestObjective(Copyable, Movable):
+    var id: String
+    var description: String
+    var required_count: Int
+    var current_count: Int
+
+    def __init__(
+        out self,
+        id: String = "",
+        description: String = "",
+        required_count: Int = 1,
+    ):
+        self.id = id
+        self.description = description
+        self.required_count = max(1, required_count)
+        self.current_count = 0
+
+    def __init__(out self, *, copy: Self):
+        self.id = copy.id
+        self.description = copy.description
+        self.required_count = copy.required_count
+        self.current_count = copy.current_count
+
+    def is_complete(self) -> Bool:
+        return self.current_count >= self.required_count
+
+
+struct QuestDef(Copyable, Movable):
+    var id: String
+    var title: String
+    var status: Int
+    var prereq_quest: String
+    var reward_item: String
+    var reward_count: Int
+    var reward_flag: String
+    var objectives: List[QuestObjective]
+
+    def __init__(
+        out self,
+        id: String = "",
+        title: String = "",
+        prereq_quest: String = "",
+        reward_item: String = "",
+        reward_count: Int = 0,
+        reward_flag: String = "",
+    ):
+        self.id = id
+        self.title = title
+        self.status = QUEST_INACTIVE
+        self.prereq_quest = prereq_quest
+        self.reward_item = reward_item
+        self.reward_count = max(0, reward_count)
+        self.reward_flag = reward_flag
+        self.objectives = List[QuestObjective]()
+
+    def __init__(out self, *, copy: Self):
+        self.id = copy.id
+        self.title = copy.title
+        self.status = copy.status
+        self.prereq_quest = copy.prereq_quest
+        self.reward_item = copy.reward_item
+        self.reward_count = copy.reward_count
+        self.reward_flag = copy.reward_flag
+        self.objectives = copy.objectives.copy()
+
+
+struct QuestLog(Copyable, Movable):
+    """Runtime `.flquest` quest & objective state machine."""
+    var quests: List[QuestDef]
+
+    def __init__(out self):
+        self.quests = List[QuestDef]()
+
+    def __init__(out self, *, copy: Self):
+        self.quests = copy.quests.copy()
+
+    def find_quest(self, quest_id: String) -> Int:
+        for i in range(len(self.quests)):
+            if self.quests[i].id == quest_id:
+                return i
+        return -1
+
+    def start_quest(mut self, quest_id: String) -> Bool:
+        var qi = self.find_quest(quest_id)
+        if qi < 0 or self.quests[qi].status != QUEST_INACTIVE:
+            return False
+        var pre = self.quests[qi].prereq_quest
+        if pre.byte_length() > 0:
+            var pi = self.find_quest(pre)
+            if pi < 0 or self.quests[pi].status != QUEST_COMPLETED:
+                return False
+        self.quests[qi].status = QUEST_ACTIVE
+        return True
+
+    def advance_objective(mut self, quest_id: String, objective_id: String, delta: Int = 1) -> Bool:
+        """Increments `objective_id` on an active quest; auto-completes quest when all objectives finish."""
+        var qi = self.find_quest(quest_id)
+        if qi < 0 or self.quests[qi].status != QUEST_ACTIVE:
+            return False
+        var touched = False
+        var all_done = True
+        for oi in range(len(self.quests[qi].objectives)):
+            if self.quests[qi].objectives[oi].id == objective_id:
+                self.quests[qi].objectives[oi].current_count = min(
+                    self.quests[qi].objectives[oi].required_count,
+                    self.quests[qi].objectives[oi].current_count + max(0, delta),
+                )
+                touched = True
+            if not self.quests[qi].objectives[oi].is_complete():
+                all_done = False
+        if touched and all_done and len(self.quests[qi].objectives) > 0:
+            self.quests[qi].status = QUEST_COMPLETED
+        return touched
+
+    def load_json(mut self, json_str: String) raises -> Int:
+        var sb = json_str.as_bytes()
+        var buf = List[UInt8](capacity=len(sb))
+        for i in range(len(sb)):
+            buf.append(sb[i])
+        var doc = parse_json(buf)
+        if not doc.valid or doc.root < 0 or doc.nodes[doc.root].kind != 5:
+            raise Error("QuestLog: malformed .flquest JSON")
+        var qarr = doc.object_get(doc.root, "quests")
+        var loaded = 0
+        if qarr >= 0 and doc.nodes[qarr].kind == 4:
+            for qi in range(doc.array_size(qarr)):
+                var qn = doc.at(qarr, qi)
+                if qn < 0 or doc.nodes[qn].kind != 5:
+                    continue
+                var qd = QuestDef(
+                    doc.text(doc.object_get(qn, "id"), ""),
+                    doc.text(doc.object_get(qn, "title"), ""),
+                    doc.text(doc.object_get(qn, "prereq"), ""),
+                    doc.text(doc.object_get(qn, "reward_item"), ""),
+                    doc.integer(doc.object_get(qn, "reward_count"), 0),
+                    doc.text(doc.object_get(qn, "reward_flag"), ""),
+                )
+                var oarr = doc.object_get(qn, "objectives")
+                if oarr >= 0 and doc.nodes[oarr].kind == 4:
+                    for oi in range(doc.array_size(oarr)):
+                        var on = doc.at(oarr, oi)
+                        if on < 0 or doc.nodes[on].kind != 5:
+                            continue
+                        qd.objectives.append(
+                            QuestObjective(
+                                doc.text(doc.object_get(on, "id"), ""),
+                                doc.text(doc.object_get(on, "desc"), ""),
+                                doc.integer(doc.object_get(on, "count"), 1),
+                            )
+                        )
+                self.quests.append(qd^)
+                loaded += 1
+        return loaded
+
+
+# ---------------------------------------------------------------------------
+# .flitems — Item Database & Stackable Inventory
+# ---------------------------------------------------------------------------
+
+struct ItemDef(Copyable, Movable):
+    var id: String
+    var name: String
+    var max_stack: Int
+    var value: Int
+    var tags: List[String]
+
+    def __init__(
+        out self,
+        id: String = "",
+        name: String = "",
+        max_stack: Int = 99,
+        value: Int = 0,
+    ):
+        self.id = id
+        self.name = name
+        self.max_stack = max(1, max_stack)
+        self.value = max(0, value)
+        self.tags = List[String]()
+
+    def __init__(out self, *, copy: Self):
+        self.id = copy.id
+        self.name = copy.name
+        self.max_stack = copy.max_stack
+        self.value = copy.value
+        self.tags = copy.tags.copy()
+
+    def has_tag(self, tag: String) -> Bool:
+        for i in range(len(self.tags)):
+            if self.tags[i] == tag:
+                return True
+        return False
+
+
+struct ItemDatabase(Copyable, Movable):
+    var items: List[ItemDef]
+
+    def __init__(out self):
+        self.items = List[ItemDef]()
+
+    def __init__(out self, *, copy: Self):
+        self.items = copy.items.copy()
+
+    def find_item(self, item_id: String) -> Int:
+        for i in range(len(self.items)):
+            if self.items[i].id == item_id:
+                return i
+        return -1
+
+    def load_json(mut self, json_str: String) raises -> Int:
+        var sb = json_str.as_bytes()
+        var buf = List[UInt8](capacity=len(sb))
+        for i in range(len(sb)):
+            buf.append(sb[i])
+        var doc = parse_json(buf)
+        if not doc.valid or doc.root < 0 or doc.nodes[doc.root].kind != 5:
+            raise Error("ItemDatabase: malformed .flitems JSON")
+        var arr = doc.object_get(doc.root, "items")
+        var loaded = 0
+        if arr >= 0 and doc.nodes[arr].kind == 4:
+            for ii in range(doc.array_size(arr)):
+                var n = doc.at(arr, ii)
+                if n < 0 or doc.nodes[n].kind != 5:
+                    continue
+                var it = ItemDef(
+                    doc.text(doc.object_get(n, "id"), ""),
+                    doc.text(doc.object_get(n, "name"), ""),
+                    doc.integer(doc.object_get(n, "max_stack"), 99),
+                    doc.integer(doc.object_get(n, "value"), 0),
+                )
+                var tarr = doc.object_get(n, "tags")
+                if tarr >= 0 and doc.nodes[tarr].kind == 4:
+                    for ti in range(doc.array_size(tarr)):
+                        it.tags.append(doc.text(doc.at(tarr, ti), ""))
+                self.items.append(it^)
+                loaded += 1
+        return loaded
+
+
+struct InventorySlot(Copyable, Movable):
+    var item_id: String
+    var count: Int
+
+    def __init__(out self, item_id: String = "", count: Int = 0):
+        self.item_id = item_id
+        self.count = max(0, count)
+
+    def __init__(out self, *, copy: Self):
+        self.item_id = copy.item_id
+        self.count = copy.count
+
+
+struct Inventory(Copyable, Movable):
+    var capacity: Int
+    var slots: List[InventorySlot]
+
+    def __init__(out self, capacity: Int = 32):
+        self.capacity = max(1, capacity)
+        self.slots = List[InventorySlot]()
+
+    def __init__(out self, *, copy: Self):
+        self.capacity = copy.capacity
+        self.slots = copy.slots.copy()
+
+    def count_item(self, item_id: String) -> Int:
+        var total = 0
+        for i in range(len(self.slots)):
+            if self.slots[i].item_id == item_id:
+                total += self.slots[i].count
+        return total
+
+    def add_item(mut self, db: ItemDatabase, item_id: String, amount: Int) -> Int:
+        """Adds up to `amount` items respecting `max_stack` and `capacity`; returns actual amount added."""
+        if amount <= 0:
+            return 0
+        var idx = db.find_item(item_id)
+        var max_stack = db.items[idx].max_stack if idx >= 0 else 99
+        var rem = amount
+        for i in range(len(self.slots)):
+            if rem <= 0:
+                break
+            if self.slots[i].item_id == item_id and self.slots[i].count < max_stack:
+                var take = min(rem, max_stack - self.slots[i].count)
+                self.slots[i].count += take
+                rem -= take
+        while rem > 0 and len(self.slots) < self.capacity:
+            var take = min(rem, max_stack)
+            self.slots.append(InventorySlot(item_id, take))
+            rem -= take
+        return amount - rem
+
+    def remove_item(mut self, item_id: String, amount: Int) -> Bool:
+        if amount <= 0:
+            return True
+        if self.count_item(item_id) < amount:
+            return False
+        var rem = amount
+        var keep = List[InventorySlot]()
+        for i in range(len(self.slots)):
+            var sl = self.slots[i].copy()
+            if rem > 0 and sl.item_id == item_id:
+                var take = min(rem, sl.count)
+                sl.count -= take
+                rem -= take
+            if sl.count > 0:
+                keep.append(sl^)
+        self.slots = keep^
+        return True
+
+
+# ---------------------------------------------------------------------------
+# Unified ECS Resource & Plugin
+# ---------------------------------------------------------------------------
+
+struct NarrativeResource(Resource, Movable):
+    """ECS `Resource` uniting story flags, `.fldlg` dialogues, `.flquest` quests, and `.flitems` inventory."""
+    comptime RESOURCE_ID: UInt64 = comp_hash64("flint.narrative.NarrativeResource")
+    var flags: Dict[String, Bool]
+    var dialogues: List[DialogueGraph]
+    var quests: QuestLog
+    var items: ItemDatabase
+    var inventory: Inventory
+
+    def __init__(out self, inventory_capacity: Int = 32):
+        self.flags = Dict[String, Bool]()
+        self.dialogues = List[DialogueGraph]()
+        self.quests = QuestLog()
+        self.items = ItemDatabase()
+        self.inventory = Inventory(inventory_capacity)
+
+    def set_flag(mut self, name: String, value: Bool = True):
+        if name.byte_length() > 0:
+            self.flags[name] = value
+
+    def has_flag(self, name: String) -> Bool:
+        var f = self.flags.get(name)
+        return Bool(f) and f.value()
+
+    def choose_dialogue_option(
+        mut self, dialogue_idx: Int, node_id: String, choice_idx: Int
+    ) -> String:
+        """Executes a dialogue choice, applying side-effect flags & quest triggers; returns next node ID."""
+        if dialogue_idx < 0 or dialogue_idx >= len(self.dialogues):
+            return ""
+        var ni = self.dialogues[dialogue_idx].find_node(node_id)
+        if ni < 0:
+            return ""
+        if choice_idx < 0 or choice_idx >= len(self.dialogues[dialogue_idx].nodes[ni].choices):
+            return ""
+        var ch = self.dialogues[dialogue_idx].nodes[ni].choices[choice_idx].copy()
+        if ch.require_flag.byte_length() > 0 and not self.has_flag(ch.require_flag):
+            return ""
+        if ch.set_flag.byte_length() > 0:
+            self.set_flag(ch.set_flag, True)
+        if ch.start_quest.byte_length() > 0:
+            _ = self.quests.start_quest(ch.start_quest)
+        return ch.next_node
+
+    def advance_quest_and_grant_rewards(
+        mut self, quest_id: String, objective_id: String, delta: Int = 1
+    ) -> Bool:
+        var qi = self.quests.find_quest(quest_id)
+        if qi < 0:
+            return False
+        var was_active = self.quests.quests[qi].status == QUEST_ACTIVE
+        var ok = self.quests.advance_objective(quest_id, objective_id, delta)
+        if ok and was_active and self.quests.quests[qi].status == QUEST_COMPLETED:
+            var rflag = self.quests.quests[qi].reward_flag
+            var ritem = self.quests.quests[qi].reward_item
+            var rcnt = self.quests.quests[qi].reward_count
+            if rflag.byte_length() > 0:
+                self.set_flag(rflag, True)
+            if ritem.byte_length() > 0 and rcnt > 0:
+                _ = self.inventory.add_item(self.items, ritem, rcnt)
+        return ok
+
+
+struct NarrativePlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
+    """Installs `NarrativeResource` on `EngineApp`."""
+    var inventory_capacity: Int
+
+    def __init__(out self, inventory_capacity: Int = 32):
+        self.inventory_capacity = inventory_capacity
+
+    def build(self, mut app: EngineApp):
+        if not app.resources.has[NarrativeResource]():
+            app.insert_resource[NarrativeResource](NarrativeResource(self.inventory_capacity))

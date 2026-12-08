@@ -207,6 +207,13 @@ async function createFlintClips(element, draws, geometry) {
       }
       return source===draw.matrix?draw:{...draw,matrix:source};
     },
+    seek(draw,seconds) {
+      const model=byDraw.get(draw);
+      if (!model?.active || !Number.isFinite(seconds) || seconds<0) return false;
+      model.time=seconds;
+      model.finished=false;
+      return true;
+    },
     setRate(draw,rate) {
       const model=byDraw.get(draw);
       if(!model||!Number.isFinite(rate))return false;

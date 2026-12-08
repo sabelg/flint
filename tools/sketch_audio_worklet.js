@@ -242,6 +242,47 @@ class FlintWasmAudioProcessor extends AudioWorkletProcessor {
           Number(cmd.massKg ?? 1.0),
           Number(cmd.pan ?? 0.0)
         );
+      } else if (cmd.type === "set-listener-quat" && typeof this.wasm.flint_audio_set_listener_quat === "function") {
+        this.wasm.flint_audio_set_listener_quat(
+          this.enginePtr,
+          Number(cmd.qx ?? 0.0),
+          Number(cmd.qy ?? 0.0),
+          Number(cmd.qz ?? 0.0),
+          Number(cmd.qw ?? 1.0)
+        );
+      } else if (cmd.type === "set-biome" && typeof this.wasm.flint_audio_set_biome === "function") {
+        this.wasm.flint_audio_set_biome(
+          this.enginePtr,
+          Number(cmd.windSpeed ?? 0.0),
+          Number(cmd.rainIntensity ?? 0.0),
+          Number(cmd.foliageDensity ?? 0.5),
+          Number(cmd.windDirX ?? 1.0),
+          Number(cmd.windDirZ ?? 0.0)
+        );
+      } else if (cmd.type === "set-vehicle" && typeof this.wasm.flint_audio_set_vehicle === "function") {
+        this.wasm.flint_audio_set_vehicle(
+          this.enginePtr,
+          Number(cmd.rpm ?? 0.0),
+          Number(cmd.throttle ?? 0.0),
+          Number(cmd.tireSlip ?? 0.0),
+          Number(cmd.speedMps ?? 0.0)
+        );
+      } else if (cmd.type === "foley-3d" && typeof this.wasm.flint_audio_foley_3d === "function") {
+        this.wasm.flint_audio_foley_3d(
+          this.enginePtr,
+          (cmd.materialId | 0),
+          Number(cmd.impulse ?? 1.0),
+          Number(cmd.massKg ?? 1.0),
+          Number(cmd.dirX ?? 0.0),
+          Number(cmd.dirY ?? 0.0),
+          Number(cmd.dirZ ?? 1.0)
+        );
+      } else if (cmd.type === "set-room-rt60" && typeof this.wasm.flint_audio_set_room_rt60 === "function") {
+        this.wasm.flint_audio_set_room_rt60(
+          this.enginePtr,
+          Number(cmd.rt60Sec ?? 1.0),
+          Number(cmd.wet ?? 0.24)
+        );
       } else if (cmd.type === "reset") {
         this.wasm.flint_audio_init(this.enginePtr, sampleRate);
       }
@@ -540,6 +581,34 @@ registerProcessor(${JSON.stringify(WORKLET_PROCESSOR_NAME)}, FlintWasmAudioProce
       });
     }
 
+    function setListenerQuat(qx = 0.0, qy = 0.0, qz = 0.0, qw = 1.0) {
+      sendOrQueue({ type: "set-listener-quat", qx, qy, qz, qw });
+    }
+
+    function setBiome(windSpeed = 0.0, rainIntensity = 0.0, foliageDensity = 0.5, windDirX = 1.0, windDirZ = 0.0) {
+      sendOrQueue({ type: "set-biome", windSpeed, rainIntensity, foliageDensity, windDirX, windDirZ });
+    }
+
+    function setVehicle(rpm = 0.0, throttle = 0.0, tireSlip = 0.0, speedMps = 0.0) {
+      sendOrQueue({ type: "set-vehicle", rpm, throttle, tireSlip, speedMps });
+    }
+
+    function foley3D(materialId, impulse = 1.0, massKg = 1.0, dirX = 0.0, dirY = 0.0, dirZ = 1.0) {
+      sendOrQueue({
+        type: "foley-3d",
+        materialId: materialId | 0,
+        impulse,
+        massKg,
+        dirX,
+        dirY,
+        dirZ,
+      });
+    }
+
+    function setRoomRt60(rt60Sec = 1.0, wet = 0.24) {
+      sendOrQueue({ type: "set-room-rt60", rt60Sec, wet });
+    }
+
     function flushBatch(commands) {
       if (!Array.isArray(commands) || commands.length === 0) return;
       if (node && ready) {
@@ -620,6 +689,11 @@ registerProcessor(${JSON.stringify(WORKLET_PROCESSOR_NAME)}, FlintWasmAudioProce
       clearPattern,
       addStep,
       foleyHit,
+      setListenerQuat,
+      setBiome,
+      setVehicle,
+      foley3D,
+      setRoomRt60,
       flushBatch,
       mute,
       onTelemetry,

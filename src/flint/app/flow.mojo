@@ -18,7 +18,7 @@ from flint.app.engine_app import Resource
 from flint.assets.json import parse_json
 from flint.assets.json_write import json_quote, json_text
 from flint.assets.server import AssetServer
-from flint.ecs.world import World, comp_hash64
+from flint.ecs.world import Component, ComponentBitSet, Entity, STORAGE_TABLE, World, comp_hash64
 from flint.platform.os import (
     file_size,
     list_directory,
@@ -403,12 +403,36 @@ struct Tween(Copyable, ImplicitlyCopyable, Movable):
         self.current_val = self.start_val
 
 
+struct PersistentEntityComponent(Component, Copyable, ImplicitlyCopyable, Movable):
+    """Marker preserving an entity (e.g. Player, HUD, AudioManager) across `GameFlow` scene transitions."""
+    comptime COMPONENT_ID: UInt64 = comp_hash64("flint.app.PersistentEntityComponent")
+    comptime STORAGE_MODE: Int = STORAGE_TABLE
+    var tag: Int
+
+    def __init__(out self, tag: Int = 0):
+        self.tag = tag
+
+
+struct AdditiveSceneTagComponent(Component, Copyable, Movable):
+    """Tags entities spawned by `GameFlow.load_additive_scene` so a sub-scene can be cleanly unloaded."""
+    comptime COMPONENT_ID: UInt64 = comp_hash64("flint.app.AdditiveSceneTagComponent")
+    comptime STORAGE_MODE: Int = STORAGE_TABLE
+    var scene_name: String
+
+    def __init__(out self, scene_name: String = ""):
+        self.scene_name = scene_name
+
+    def __init__(out self, *, copy: Self):
+        self.scene_name = copy.scene_name
+
+
 struct GameFlow(Resource, Copyable, Movable):
-    """High-level game-flow `Resource` uniting `GameStateMachine`, `SaveSlotStore`, and `Scene` swaps."""
+    """High-level game-flow `Resource` uniting `GameStateMachine`, `SaveSlotStore`, additive scenes, and `Scene` swaps."""
     comptime RESOURCE_ID: UInt64 = comp_hash64("flint.app.GameFlow")
     var fsm: GameStateMachine
     var saves: SaveSlotStore
     var current_scene: String
+    var additive_scenes: List[String]
 
     def __init__(out self, save_dir: String = "", initial_state: String = "", game_id: String = ""):
         """`save_dir` empty means the per-game player folder for `game_id` (or `default`), so saves
@@ -417,11 +441,85 @@ struct GameFlow(Resource, Copyable, Movable):
         var dir = save_dir if save_dir.byte_length() > 0 else player_save_directory_for(game_id)
         self.saves = SaveSlotStore(dir)
         self.current_scene = ""
+        self.additive_scenes = List[String]()
 
     def __init__(out self, *, copy: Self):
         self.fsm = copy.fsm.copy()
         self.saves = copy.saves.copy()
         self.current_scene = copy.current_scene
+        self.additive_scenes = copy.additive_scenes.copy()
+
+    def load_additive_scene(
+        mut self, mut world: World, reg: ComponentRegistry, scene_path: String, tag: String = ""
+    ) -> Int:
+        """Loads `scene_path` additively without clearing existing entities; tags spawned entities for clean unload."""
+        if scene_path.byte_length() == 0 or file_size(scene_path) <= 0:
+            return -1
+        var label = tag if tag.byte_length() > 0 else scene_path
+        _ = world.register_component[AdditiveSceneTagComponent]()
+        var sc = Scene(label)
+        try:
+            var spawned: List[Entity]
+            if _ends_with_ascii(scene_path, ".flscnb"):
+                spawned = sc.load_flscnb_file(scene_path, world, reg, clear_existing=False)
+            else:
+                spawned = sc.load_flscn_file(scene_path, world, reg, clear_existing=False)
+            for i in range(len(spawned)):
+                _ = world.insert[AdditiveSceneTagComponent](spawned[i], AdditiveSceneTagComponent(label))
+            var tracked = False
+            for i in range(len(self.additive_scenes)):
+                if self.additive_scenes[i] == label:
+                    tracked = True
+                    break
+            if not tracked:
+                self.additive_scenes.append(label)
+            return len(spawned)
+        except:
+            return -1
+
+    def unload_additive_scene(mut self, mut world: World, tag: String) -> Int:
+        """Despawns all entities tagged with additive scene `tag` (skipping `PersistentEntityComponent` entities)."""
+        var tag_mask = world.bit_for[AdditiveSceneTagComponent]()
+        var ents = world.query_entities(tag_mask)
+        var removed = 0
+        for i in range(len(ents)):
+            var e = ents[i]
+            if world.has[PersistentEntityComponent](e):
+                continue
+            var tp = world.get_ptr[AdditiveSceneTagComponent](e)
+            if tp and tp.value()[unsafe_offset=0].scene_name == tag:
+                if world.despawn(e):
+                    removed += 1
+        var keep = List[String]()
+        for i in range(len(self.additive_scenes)):
+            if self.additive_scenes[i] != tag:
+                keep.append(self.additive_scenes[i])
+        self.additive_scenes = keep^
+        return removed
+
+    def transition_to_scene_preserving_persistent(
+        mut self, mut world: World, reg: ComponentRegistry, scene_path: String
+    ) -> Bool:
+        """Despawns non-persistent entities and loads `scene_path`, preserving all `PersistentEntityComponent` entities."""
+        if scene_path.byte_length() == 0 or file_size(scene_path) <= 0:
+            return False
+        _ = world.register_component[PersistentEntityComponent]()
+        var all_ents = world.query_entities(ComponentBitSet())
+        for i in range(len(all_ents)):
+            var e = all_ents[i]
+            if not world.has[PersistentEntityComponent](e):
+                _ = world.despawn(e)
+        var sc = Scene(scene_path)
+        try:
+            if _ends_with_ascii(scene_path, ".flscnb"):
+                _ = sc.load_flscnb_file(scene_path, world, reg, clear_existing=False)
+            else:
+                _ = sc.load_flscn_file(scene_path, world, reg, clear_existing=False)
+            self.current_scene = scene_path
+            self.additive_scenes.clear()
+            return True
+        except:
+            return False
 
     def transition_to_scene(
         mut self, mut world: World, reg: ComponentRegistry, scene_path: String

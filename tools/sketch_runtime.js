@@ -139,6 +139,7 @@ async function loadFlintRuntime(moduleSource, canvas, {scene, clips, geometry, l
     ...shadows.imports,
     flint_set_spot_shadow: (index,value) => lights.rows[index*16+7]===1
       ? spotShadow.selectSpot(index,value) : 0,
+    flint_seek_clip: (draw, seconds) => Number(clips?.seek(draw,seconds) || false),
     flint_set_clip_rate: (draw, rate) => Number(clips?.setRate(draw,rate) || false),
     flint_crossfade_clip: (draw, address, length, seconds, loop) =>
       Number(clips?.play(draw, stringAt(address, length), seconds, Boolean(loop)) || false),

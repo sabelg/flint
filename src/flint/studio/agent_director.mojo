@@ -93,13 +93,22 @@ def _is_shared_readonly_tool(tool_name: String) -> Bool:
         or tool_name == "memory.read"
         or tool_name == "brush.get_ai_region"
         or tool_name == "director.scrub_and_capture"
+        or tool_name == "director.render_sequence"
         or tool_name == "studio.ratchet_verify"
         or tool_name == "ide.open"
     )
 
 
-def role_allows_mcp_tool(role: UInt8, tool_name: String) -> Bool:
+def role_allows_mcp_tool(role: UInt8, tool_name: String, mode: String = "", kind: String = "", field: String = "") -> Bool:
     """Enforces per-role MCP tool capability allowlists across all 4 specialist roles."""
+    if tool_name == "asset.revise_motion":
+        return mode == "read" or role == ROLE_SCENE_BUILDER
+    if tool_name == "procedural.eval_sdf":
+        if mode == "read" or mode == "source":
+            return True
+        if role == ROLE_LOOKDEV_ARTIST and (mode == "preview_patch" or mode == "apply_patch"):
+            return ((kind == "material" and (field == "color_linear" or field == "metallic" or field == "roughness"))
+                    or (kind == "part" and (field == "material" or field == "uv_scale" or field == "uv_offset")))
     if _is_shared_readonly_tool(tool_name):
         return True
     if tool_name == "memory.write" or tool_name == "director.plan" or tool_name == "director.step":
@@ -561,7 +570,7 @@ struct DirectorGraph(Copyable, Movable, Resource):
         self.active_stage = stage_id
         return (True, self.nodes[ni].session_id)
 
-    def check_tool_allowed(self, stage_id: Int, tool_name: String) -> Tuple[Bool, String]:
+    def check_tool_allowed(self, stage_id: Int, tool_name: String, mode: String = "", kind: String = "", field: String = "") -> Tuple[Bool, String]:
         """Checks whether `tool_name` is permitted by the stage's role allowlist and budgets."""
         if self.halted:
             return (False, "director halted: " + self.halt_reason)
@@ -571,7 +580,7 @@ struct DirectorGraph(Copyable, Movable, Resource):
         ref node = self.nodes[ni]
         if node.turns_used >= node.max_turns or self.total_turns_used >= self.total_turn_budget:
             return (False, "turn budget exhausted for stage " + node.name)
-        if not role_allows_mcp_tool(node.role, tool_name):
+        if not role_allows_mcp_tool(node.role, tool_name, mode, kind, field):
             return (
                 False,
                 "role "

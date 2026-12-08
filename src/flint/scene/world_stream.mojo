@@ -9,17 +9,33 @@ or checkpoint. Scene parent handles remain local to a cell.
 from std.collections import Dict, List
 from std.math import abs, floor, isfinite
 from std.time import monotonic
+from flint.app.engine_app import (
+    EngineApp,
+    EnginePlugin,
+    Resource,
+    Resources,
+    STAGE_PRE_UPDATE,
+)
 from flint.assets.asset_ref import normalize_asset_rel_path
 from flint.assets.flpk_v3 import AssetUuid, Handle
 from flint.assets.json import JsonDocument, parse_json
 from flint.assets.json_write import json_quote
 from flint.assets.server import AssetServer, RawBytesAsset
+from flint.core.jobs import JobPool
 from flint.core.math import Vec3
 from flint.core.serial import BlobReader, BlobWriter, fnv64, fourcc
-from flint.ecs.world import Entity, NULL_ENTITY, STORAGE_TABLE, World, comp_hash64
+from flint.ecs.world import (
+    Component,
+    Entity,
+    NULL_ENTITY,
+    ParallelCommands,
+    STORAGE_TABLE,
+    World,
+    comp_hash64,
+)
 from flint.platform.os import file_size, make_dirs, read_bytes, write_file_durable
 from flint.scene.scene import ComponentRegistry, Scene
-from flint.scene.transform_hierarchy import SerializableComponent
+from flint.scene.transform_hierarchy import GlobalTransform, LocalTransform, SerializableComponent
 
 
 struct CellActor(SerializableComponent):
@@ -343,3 +359,123 @@ struct WorldCellStreamer(Movable):
                 self.evictions += 1
         self.loads += added
         return pending == 0
+
+
+struct WorldStreamingAnchorComponent(Component, Copyable, ImplicitlyCopyable, Movable):
+    """Marks the player/camera entity whose world position drives `WorldStreamingPlugin`."""
+    comptime COMPONENT_ID: UInt64 = comp_hash64("flint.scene.WorldStreamingAnchorComponent")
+    comptime STORAGE_MODE: Int = STORAGE_TABLE
+
+    var active: Bool
+    var priority: Int
+
+    def __init__(out self, active: Bool = True, priority: Int = 0):
+        self.active = active
+        self.priority = priority
+
+
+struct WorldStreamingResource(Resource, Movable):
+    """ECS `Resource` owning a live `WorldCellStreamer` and per-frame streaming budget."""
+    comptime RESOURCE_ID: UInt64 = comp_hash64("flint.scene.WorldStreamingResource")
+
+    var streamer: WorldCellStreamer
+    var registry: ComponentRegistry
+    var enabled: Bool
+    var load_budget_per_frame: Int
+    var time_budget_ms: Float64
+    var last_focus: Vec3
+    var last_error: String
+    var updates_executed: Int
+
+    def __init__(
+        out self,
+        var streamer: WorldCellStreamer = WorldCellStreamer(),
+        var registry: ComponentRegistry = ComponentRegistry.with_builtins(),
+        load_budget_per_frame: Int = 2,
+        time_budget_ms: Float64 = 2.0,
+    ):
+        self.streamer = streamer^
+        self.registry = registry^
+        self.enabled = True
+        self.load_budget_per_frame = max(1, load_budget_per_frame)
+        self.time_budget_ms = max(0.0, time_budget_ms)
+        self.last_focus = Vec3()
+        self.last_error = ""
+        self.updates_executed = 0
+
+
+def _sys_world_streaming_update(
+    world_ptr: Pointer[World, MutAnyOrigin],
+    res_ptr: Pointer[Resources, MutAnyOrigin],
+    _pool_ptr: Pointer[JobPool, MutAnyOrigin],
+    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
+    _ctx: Int,
+):
+    ref world = world_ptr[unsafe_offset=0]
+    ref resources = res_ptr[unsafe_offset=0]
+    var ws_opt = resources.get_ptr_mut[WorldStreamingResource]()
+    var as_opt = resources.get_ptr_mut[AssetServer]()
+    if not ws_opt or not as_opt:
+        return
+    ref ws = ws_opt.value()[unsafe_offset=0]
+    if not ws.enabled or len(ws.streamer.cells) == 0:
+        return
+
+    var anchor_mask = world.bit_for[WorldStreamingAnchorComponent]()
+    var ents = world.query_entities(anchor_mask)
+    var best_prio = -2147483648
+    var found_anchor = False
+    var focus = ws.last_focus
+    for i in range(len(ents)):
+        var e = ents[i]
+        var a_opt = world.get_ptr[WorldStreamingAnchorComponent](e)
+        if not a_opt or not a_opt.value()[unsafe_offset=0].active:
+            continue
+        var prio = a_opt.value()[unsafe_offset=0].priority
+        if not found_anchor or prio >= best_prio:
+            var gt_opt = world.get_ptr[GlobalTransform](e)
+            if gt_opt:
+                focus = gt_opt.value()[unsafe_offset=0].translation
+            else:
+                var lt_opt = world.get_ptr[LocalTransform](e)
+                if lt_opt:
+                    focus = lt_opt.value()[unsafe_offset=0].translation
+            best_prio = prio
+            found_anchor = True
+    if not found_anchor:
+        return
+    ws.last_focus = focus
+    try:
+        _ = ws.streamer.update(
+            world,
+            ws.registry,
+            as_opt.value()[unsafe_offset=0],
+            focus,
+            ws.load_budget_per_frame,
+            ws.time_budget_ms,
+        )
+        ws.updates_executed += 1
+        ws.last_error = ""
+    except err:
+        ws.last_error = String(err)
+
+
+struct WorldStreamingPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
+    """Registers `WorldStreamingAnchorComponent`, `CellActor`, `WorldStreamingResource`, and `STAGE_PRE_UPDATE` cell streaming."""
+
+    def __init__(out self):
+        pass
+
+    def build(self, mut app: EngineApp):
+        _ = app.world.register_component[CellActor]()
+        _ = app.world.register_component[WorldStreamingAnchorComponent]()
+        if not app.resources.has[WorldStreamingResource]():
+            app.insert_resource[WorldStreamingResource](WorldStreamingResource())
+        if app.has_system(STAGE_PRE_UPDATE, "flint.scene.world_stream"):
+            return
+        _ = app.add_system(
+            STAGE_PRE_UPDATE,
+            "flint.scene.world_stream",
+            _sys_world_streaming_update,
+            exclusive=True,
+        )

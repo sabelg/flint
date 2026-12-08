@@ -777,6 +777,11 @@ struct RenderWorld(Resource, Copyable, Movable):
     var decals: List[GpuDecalVolume]
     var debug_lines: DebugLineBatch
     var overlay_lines: DebugLineBatch
+    # User-facing next-gen GPU pass toggles (Neural NRC, ReSTIR GI, FFT Ocean, Surface Displacement)
+    var enable_neural_nrc: Bool
+    var enable_restir_gi: Bool
+    var enable_fft_ocean: Bool
+    var enable_vertex_displacement: Bool
 
     def __init__(out self):
         self.frame_number = 0
@@ -795,6 +800,10 @@ struct RenderWorld(Resource, Copyable, Movable):
         self.decals = List[GpuDecalVolume]()
         self.debug_lines = DebugLineBatch()
         self.overlay_lines = DebugLineBatch()
+        self.enable_neural_nrc = False
+        self.enable_restir_gi = False
+        self.enable_fft_ocean = False
+        self.enable_vertex_displacement = False
 
     def clear_frame(
         mut self,
@@ -1073,6 +1082,7 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
     var surface: SwapchainSurface
     var cpu_canvas: SimdCanvas
     var cpu_particles: CpuParticles
+    var authored_model_parts: Dict[UInt64, Tuple[Int, Int]]
     var cpu_meshes: List[NativeMesh]
     var cpu_mesh_materials: List[Int]
     var free_cpu_skin_mesh_ids: List[Int]
@@ -1130,6 +1140,7 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
         _ = self.surface.initialize_headless(self.width, self.height)
         self.cpu_canvas = SimdCanvas(self.width, self.height)
         self.cpu_particles = CpuParticles()
+        self.authored_model_parts = Dict[UInt64, Tuple[Int, Int]]()
         self.cpu_meshes = List[NativeMesh]()
         self.cpu_mesh_materials = List[Int]()
         self.free_cpu_skin_mesh_ids = List[Int]()

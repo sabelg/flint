@@ -8,6 +8,7 @@ Combines:
 """
 from std.collections import Dict
 from std.math import isfinite
+from std.sys.info import CompilationTarget
 from flint.text.utf8 import decode_utf8
 from flint.text.ttf import (
     TrueTypeFont,
@@ -39,6 +40,62 @@ from flint.text.bidi import (
     bidi_mirror,
     compute_arabic_forms,
 )
+
+
+def system_font_fallback_dirs() -> List[String]:
+    """Returns canonical OS font directories for the active `CompilationTarget`."""
+    var dirs = List[String]()
+    comptime if CompilationTarget.is_macos():
+        dirs.append(String("/System/Library/Fonts"))
+        dirs.append(String("/Library/Fonts"))
+        dirs.append(String("/System/Library/Fonts/Supplemental"))
+    elif CompilationTarget.is_linux():
+        dirs.append(String("/usr/share/fonts"))
+        dirs.append(String("/usr/local/share/fonts"))
+    else:
+        dirs.append(String("C:\\Windows\\Fonts"))
+    return dirs^
+
+
+def system_font_fallback_candidates() -> List[String]:
+    """Returns ordered OS fallback font file paths (Latin/CJK/Arabic/Emoji/Symbols)."""
+    var paths = List[String]()
+    comptime if CompilationTarget.is_macos():
+        paths.append(String("/System/Library/Fonts/SFNS.ttf"))
+        paths.append(String("/System/Library/Fonts/Helvetica.ttc"))
+        paths.append(String("/System/Library/Fonts/Supplemental/Arial Unicode.ttf"))
+        paths.append(String("/System/Library/Fonts/GeezaPro.ttc"))
+    elif CompilationTarget.is_linux():
+        paths.append(String("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"))
+        paths.append(String("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"))
+        paths.append(String("/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf"))
+        paths.append(String("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"))
+        paths.append(String("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"))
+        paths.append(String("/usr/share/fonts/truetype/freefont/FreeSans.ttf"))
+    else:
+        paths.append(String("C:\\Windows\\Fonts\\segoeui.ttf"))
+        paths.append(String("C:\\Windows\\Fonts\\arial.ttf"))
+        paths.append(String("C:\\Windows\\Fonts\\malgun.ttf"))
+        paths.append(String("C:\\Windows\\Fonts\\meiryo.ttc"))
+    return paths^
+
+
+@always_inline
+def _is_combining_mark(cp: Int) -> Bool:
+    return (
+        (cp >= 0x0300 and cp <= 0x036F)      # Combining Diacritical Marks
+        or (cp >= 0x0483 and cp <= 0x0489)   # Cyrillic combining
+        or (cp >= 0x0591 and cp <= 0x05BD)   # Hebrew points
+        or (cp >= 0x0610 and cp <= 0x061A)   # Arabic honorifics
+        or (cp >= 0x064B and cp <= 0x065F)   # Arabic harakat (fatha, kasra, damma, shadda...)
+        or (cp == 0x0670)
+        or (cp >= 0x0901 and cp <= 0x0903)   # Devanagari signs
+        or (cp >= 0x093C and cp <= 0x094F)   # Devanagari matras
+        or (cp >= 0x1AB0 and cp <= 0x1AFF)
+        or (cp >= 0x1DC0 and cp <= 0x1DFF)
+        or (cp >= 0x20D0 and cp <= 0x20FF)
+        or (cp >= 0xFE20 and cp <= 0xFE2F)
+    )
 
 
 @fieldwise_init
@@ -140,6 +197,19 @@ struct FontFallbackChain(Copyable, Movable):
         if len(self.fonts) > 1:
             self.fonts.resize(1, TrueTypeFont())
             self.metric_scales.resize(1, Float32(1.0))
+
+    def load_system_fallbacks(mut self, max_fonts: Int = 4, match_ascent: Bool = True) -> Int:
+        """Probes OS system font fallback paths and appends up to `max_fonts` valid `TrueTypeFont`s."""
+        var candidates = system_font_fallback_candidates()
+        var added = 0
+        for i in range(len(candidates)):
+            if added >= max_fonts:
+                break
+            var f = TrueTypeFont()
+            if f.load(candidates[i]):
+                self.add_fallback(f^, match_ascent=match_ascent)
+                added += 1
+        return added
 
     def count(self) -> Int:
         return len(self.fonts)
@@ -389,12 +459,17 @@ struct TextShaper(Copyable, Movable):
             var b_scale = px / safe_bake_px
             if not isfinite(b_scale):
                 b_scale = Float32(0.0)
+            var last_base_gid = -1
+            var last_base_adv = Float32(0.0)
             for g_i in range(m):
                 var gid = final_gsub[g_i].glyph_id
                 var cl = final_gsub[g_i].cluster
                 var cp_opt = orig_codes_for_cluster.get(cl)
                 var cp = cp_opt.value() if cp_opt else 0
                 var adv: Float32 = 0.0
+                var x_off: Float32 = 0.0
+                var y_off: Float32 = 0.0
+                var is_mark = _is_combining_mark(cp)
                 if use_baked_primary:
                     var ds_idx = gid - 1
                     if ds_idx >= 0 and ds_idx < len(self.chain.baked_advances):
@@ -418,9 +493,22 @@ struct TextShaper(Copyable, Movable):
                     adv = self.chain.fonts[fi].advance(gid) * scale if (fi >= 0 and fi < self.chain.count()) else Float32(0.0)
                     if g_i + 1 < m and fi >= 0 and fi < self.chain.count():
                         adv += self.chain.fonts[fi].kerning(gid, final_gsub[g_i + 1].glyph_id) * scale
+                    if is_mark and last_base_gid >= 0 and fi >= 0 and fi < self.chain.count():
+                        var mpos = self.chain.fonts[fi].mark_base_offset(last_base_gid, gid)
+                        if mpos[0]:
+                            x_off = mpos[1] * scale - last_base_adv
+                            y_off = mpos[2] * scale
+                            adv = Float32(0.0)
                 if not isfinite(adv):
                     adv = Float32(0.0)
-                srun.glyphs.append(ShapedGlyph(cp, gid, fi, cl, adv, 0.0, 0.0, 0.0, rtl))
+                if not isfinite(x_off):
+                    x_off = Float32(0.0)
+                if not isfinite(y_off):
+                    y_off = Float32(0.0)
+                if not is_mark:
+                    last_base_gid = gid
+                    last_base_adv = adv
+                srun.glyphs.append(ShapedGlyph(cp, gid, fi, cl, adv, 0.0, x_off, y_off, rtl))
                 srun.width += adv
 
             if rtl and len(srun.glyphs) > 1:

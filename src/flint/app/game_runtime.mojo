@@ -15,6 +15,7 @@ that wires a real game:
   scene files refer to (`mesh_id` 0 = unit cube, 1 = unit sphere) when the game has registered none.
 """
 from flint.ai.behavior_tree import AiPlugin, register_ai_codecs
+from flint.ai.perception_plugin import PerceptionPlugin
 from flint.anim.plugin import AnimPlugin, register_anim_codecs
 from flint.app.engine_app import (
     EngineApp,
@@ -36,6 +37,7 @@ from flint.gameplay.inventory_save import register_gameplay_codecs
 from flint.gameplay.plugin import GameplayPlugin
 from flint.input.plugin import InputPlugin
 from flint.nav.plugin import NavPlugin, register_nav_codecs
+from flint.net.plugin import NetPlugin, register_net_codecs
 from flint.physics.plugin import PhysicsPlugin, register_physics_codecs
 from flint.render.material_graph import MaterialAsset
 from flint.render.plugin import RenderPlugin, register_render_codecs
@@ -61,6 +63,9 @@ struct GameRuntimeConfig(Copyable, Movable):
     """Loose asset folder (`assets` by default); mounted packs are read before it."""
     var hot_reload_assets: Bool
     var vsync: Bool
+    var enable_perception: Bool
+    var enable_net: Bool
+    var net_max_clients: Int
 
     def __init__(
         out self,
@@ -73,6 +78,9 @@ struct GameRuntimeConfig(Copyable, Movable):
         asset_root: String = "assets",
         hot_reload_assets: Bool = False,
         vsync: Bool = True,
+        enable_perception: Bool = True,
+        enable_net: Bool = False,
+        net_max_clients: Int = 16,
     ):
         self.title = title
         self.width = width
@@ -83,6 +91,9 @@ struct GameRuntimeConfig(Copyable, Movable):
         self.asset_root = asset_root
         self.hot_reload_assets = hot_reload_assets
         self.vsync = vsync
+        self.enable_perception = enable_perception
+        self.enable_net = enable_net
+        self.net_max_clients = max(1, net_max_clients)
 
 
 def add_game_plugins(mut app: EngineApp, cfg: GameRuntimeConfig):
@@ -94,11 +105,15 @@ def add_game_plugins(mut app: EngineApp, cfg: GameRuntimeConfig):
     app.add_plugin(PhysicsPlugin(gravity=cfg.gravity))
     app.add_plugin(NavPlugin(draw_debug=False))
     app.add_plugin(AiPlugin())
+    if cfg.enable_perception:
+        app.add_plugin(PerceptionPlugin())
     app.add_plugin(AudioPlugin(headless=cfg.headless))
     app.add_plugin(AnimPlugin())
     app.add_plugin(TraversalPlugin())
     app.add_plugin(GameplayPlugin())
     app.add_plugin(CameraPlugin())
+    if cfg.enable_net:
+        app.add_plugin(NetPlugin(max_clients=cfg.net_max_clients))
     app.add_plugin(RenderPlugin(tier=cfg.render_tier, width=cfg.width, height=cfg.height))
     app.add_plugin(GamePresentPlugin(vsync=cfg.vsync))
 
@@ -114,6 +129,7 @@ def register_game_codecs(mut reg: ComponentRegistry):
     register_gameplay_codecs(reg)
     register_traversal_codecs(reg)
     register_camera_codecs(reg)
+    register_net_codecs(reg)
 
 
 struct GamePresentStateResource(Resource, Movable):

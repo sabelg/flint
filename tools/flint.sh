@@ -4201,6 +4201,21 @@ case "$subcmd" in
     kms3d)   cmd_kms3d "$@" ;;
     preview) cmd_preview "$@" ;;
     cycles)  cmd_cycles "$@" ;;
+    first-art-edit) cmd_sketch "$ROOT/examples/sketches/learn/miniature_car.mojo" "$@" ;;
+    art-review)
+        cd "$CALLER_PWD"
+        exec python3 "$ROOT/tools/art_review.py" "$@"
+        ;;
+    art-review-worker)
+        resolve_mojo
+        write_build_stamp "$MOJO_BIN"
+        case "${1:-}" in
+            renderer) compile_mojo "$ROOT/tools/render_sequence.mojo" "$ROOT/build/flint-render-sequence" ;;
+            finisher) compile_mojo "$ROOT/examples/sketches/alder_pass/finish_overlook.mojo" "$ROOT/build/flint-alder-finish" "-O3" "$ROOT/examples/sketches/alder_pass" ;;
+            clearance) compile_mojo "$ROOT/examples/sketches/alder_pass/check_trail.mojo" "$ROOT/build/flint-alder-clearance" "-O3" "$ROOT/examples/sketches/alder_pass" ;;
+            *) exit 2 ;;
+        esac >&2
+        ;;
     render-sequence)
         resolve_mojo
         write_build_stamp "$MOJO_BIN"
@@ -4214,6 +4229,8 @@ case "$subcmd" in
     *)
         echo "Flint Engine v5 CLI (Pure Mojo 1.2)"
         echo "Usage: bash tools/flint.sh <command>"
+        echo "  art-review ui         Open the shot review and landscape tools"
+        echo "  first-art-edit        Repaint the miniature car"
         echo "  render-sequence JOB.json OUTPUT [--sample FRAME ... | --frames-only]"
         echo ""
         echo "Commands:"

@@ -33,6 +33,8 @@ from flint.anim.neural_motion import NeuralInbetweenComponent
 from flint.app.engine_app import AppConfig, EngineApp
 from flint.app.game_runtime import GameRuntimeConfig, add_game_plugins, register_game_codecs
 from flint.assets.json import JsonDocument, parse_json
+from flint.assets.json_write import json_quote
+from flint.render.plugin import MeshRendererComponent
 from flint.assets.server import AssetServer
 from flint.camera.plugin import (
     CameraBrainResource,
@@ -99,8 +101,11 @@ from flint.studio.palette_registry import (
 )
 from flint.studio.studio_app import COLLIDER_NONE, FlintStudioState, McpToolEvent
 from flint.studio.studio_mcp_handlers import McpServerV2
+from flint.studio.model_inspector_actions import dispatch_model_inspector
+from flint.studio.model_source import StudioModelSource
 from flint.studio.viewport_hud import HDR_ACT_SHARE, StudioHeaderBar
 from flint.ui.animator import UiAnimator
+from flint.ui.context import UiContext
 from flint.ui.draw_list import UiDrawList
 from flint.ui.theme import StudioTheme
 
@@ -546,6 +551,267 @@ def test_bet_a_hardening_ghosts_triggers_playtest_and_trust() raises:
 # 3. All 8 Bet B/C/D MCP v2 Supertools
 # ============================================================================
 
+def _model_request(
+    mut mcp: McpServerV2, mut studio: FlintStudioState, mut assets: AssetServer,
+    mut pool: JobPool, args: String, expect_ok: Bool = True,
+) raises -> JsonDocument:
+    var raw = _mcp_call(mcp, studio, assets, pool, 333, "procedural.eval_sdf", args)
+    var outer = parse_json(_str_bytes(raw))
+    var result = outer.object_get(outer.root, "result")
+    var content = outer.at(outer.object_get(result, "content"), 0)
+    var body = parse_json(_str_bytes(outer.text(outer.object_get(content, "text"))))
+    assert_true(body.valid, raw)
+    assert_equal(body.boolean(body.object_get(body.root, "ok")), expect_ok, raw)
+    return body^
+
+
+def test_model_asset_browser() raises:
+    var tmp = _make_tmp_dir("browser_model")
+    var studio = FlintStudioState()
+    studio.allow_lazy_headless_vulkan = False
+    studio.project_root = tmp
+    studio.asset_browser_dir = tmp
+    var asset = String("knob.flmodel")
+    var source = _str_bytes("assembly 1\npart knob\nsphere 0.3\nend\nplace handle knob")
+    assert_true(write_bytes(tmp + "/" + asset, source))
+    assert_equal(studio.scan_asset_browser(tmp), 1)
+    var tab = studio.activate_asset_entry(asset)
+    assert_true(tab >= 0)
+    assert_equal(studio.code_drawer.tabs[tab].disk_path, tmp + "/" + asset)
+    var root = studio.activate_asset_entry(asset, drop_pos=Vec3(1, 2, 3), from_drop=True)
+    assert_true(root >= 0)
+    var handle = studio.children_of(root)[0]
+    var key = studio.editor_id_of(handle)
+    var mesh = studio.app.world.get_ptr[MeshRendererComponent](studio.resolve_entity(handle)).value()[].mesh_id
+    var count = len(studio.undo_stack)
+    var replacement = _str_bytes("assembly 1\npart knob\nsphere 0.5\nend\nplace handle knob")
+    assert_true(write_bytes(tmp + "/" + asset, replacement))
+    assert_equal(studio.activate_asset_entry(asset, target_entity_id=handle, from_drop=True), root)
+    assert_equal(len(studio.undo_stack), count + 1)
+    assert_equal(studio.editor_id_of(handle), key)
+    assert_true(studio.app.world.get_ptr[MeshRendererComponent](studio.resolve_entity(handle)).value()[].mesh_id != mesh)
+    assert_true(studio.undo())
+    assert_equal(studio.app.world.get_ptr[MeshRendererComponent](studio.resolve_entity(handle)).value()[].mesh_id, mesh)
+    print("[PASS] test_model_asset_browser")
+
+
+def _click_model_inspector(mut studio: FlintStudioState, target: UInt64, widget: String) raises:
+    var ui = UiContext()
+    var inp = InputState()
+    var id = UInt64(0)
+    for _ in range(2):
+        inp.begin_frame()
+        ui.begin_frame(inp, 512, 720)
+        id = ui.widget_id(widget)
+        studio.model_inspector.draw(ui, target, 300)
+        ui.end_frame()
+    assert_true(id in ui.cached_rects, widget)
+    var rect = ui.cached_rects[id]
+    for down in [True, False]:
+        inp.begin_frame()
+        inp.move_mouse(rect.center_x(), rect.center_y())
+        inp.set_mouse(0, down)
+        ui.begin_frame(inp, 512, 720)
+        studio.model_inspector.draw(ui, target, 300)
+        ui.end_frame()
+
+
+def test_model_inspector_orrery() raises:
+    var tmp = _make_tmp_dir("model_inspector")
+    var studio = FlintStudioState()
+    studio.allow_lazy_headless_vulkan = False
+    studio.project_root = tmp
+    studio.asset_browser_dir = tmp
+    var source = read_bytes("examples/model/orrery.flmodel")
+    assert_true(len(source) > 0)
+    assert_true(write_bytes(tmp + "/orrery.flmodel", source))
+    var root = studio.activate_asset_entry("orrery.flmodel", from_drop=True)
+    assert_true(root >= 0)
+    var pick = -1
+    for slot in studio.entity_ids():
+        var mark = studio.app.world.get_ptr[StudioModelSource](studio.resolve_entity(slot))
+        if mark and mark.value()[].key == "screw_5":
+            pick = slot
+            break
+    assert_true(pick >= 0)
+    var target = studio.editor_id_of(pick)
+    studio.select_entity(pick)
+    var server = McpServerV2(tmp)
+    _click_model_inspector(studio, target, "model_inspector_open")
+    dispatch_model_inspector(server, studio)
+    assert_equal(studio.model_inspector.picked, "screw_5", studio.model_inspector.status)
+    assert_equal(studio.model_inspector.pattern, "screw")
+    assert_equal(studio.model_inspector.fields[0].scope, "Pattern screw (24 instances)")
+    assert_equal(studio.model_inspector.fields[4].scope, "Part slotted_screw (24 instances)")
+    assert_equal(studio.model_inspector.fields[5].scope, "Material gilt (5 shared parts)")
+    assert_equal(studio.model_inspector.value, "24")
+    var levels = len(studio.undo_stack)
+    var initial = studio.state_hash()
+    studio.model_inspector.value = "0"
+    studio.model_inspector.request = "preview_patch"
+    dispatch_model_inspector(server, studio)
+    assert_false(Bool(studio.model_inspector.token))
+    assert_true(Bool(studio.model_inspector.status))
+    assert_equal(studio.state_hash(), initial)
+    studio.model_inspector.value = "12"
+    _click_model_inspector(studio, target, "model_inspector_preview")
+    dispatch_model_inspector(server, studio)
+    assert_true(Bool(studio.model_inspector.token), studio.model_inspector.status)
+    assert_true(len(studio.model_inspector.before) > 0)
+    assert_true(studio.model_inspector.before != studio.model_inspector.after)
+    assert_equal(studio.state_hash(), initial)
+    assert_equal(len(studio.undo_stack), levels)
+    # A competing edit of a different field must invalidate an old review receipt.
+    var current = String(from_utf8=source.copy())
+    var other = current.replace("place base plinth", "place base plinth at 0 1 0")
+    var other_bytes = _str_bytes(other)
+    assert_true(write_bytes(tmp + "/orrery.flmodel", other_bytes))
+    assert_equal(studio.activate_asset_entry("orrery.flmodel", target_entity_id=pick, from_drop=True), root)
+    studio.select_entity(pick)
+    var competing = studio.state_hash()
+    studio.model_inspector.request = "apply_patch"
+    dispatch_model_inspector(server, studio)
+    assert_true(studio.model_inspector.status.find("stale") >= 0, studio.model_inspector.status)
+    assert_equal(studio.state_hash(), competing)
+    assert_equal(len(studio.undo_stack), levels + 1)
+    studio.model_inspector.open(target)
+    dispatch_model_inspector(server, studio)
+    studio.model_inspector.value = "12"
+    studio.model_inspector.request = "preview_patch"
+    dispatch_model_inspector(server, studio)
+    _click_model_inspector(studio, target, "model_inspector_apply")
+    dispatch_model_inspector(server, studio)
+    assert_equal(len(studio.undo_stack), levels + 2, studio.model_inspector.status)
+    assert_equal(studio.slot_for_editor_id(target), pick)
+    dispatch_model_inspector(server, studio)
+    assert_equal(studio.model_inspector.value, "12")
+    assert_true(studio.undo())
+    assert_equal(studio.state_hash(), competing)
+    assert_true(studio.redo())
+    var path = tmp + "/orrery.flscnb"
+    assert_true(studio.save_scene_file(path))
+    var reopened = FlintStudioState()
+    reopened.allow_lazy_headless_vulkan = False
+    assert_true(reopened.load_scene_file(path))
+    reopened.select_entity(reopened.slot_for_editor_id(target))
+    reopened.selected_entity_ids.clear()  # Older scenes may retain only the primary selection.
+    reopened.model_inspector.open(target)
+    dispatch_model_inspector(server, reopened)
+    assert_equal(reopened.model_inspector.picked, "screw_5")
+    assert_equal(reopened.model_inspector.value, "12", reopened.model_inspector.status)
+    print("[PASS] model Inspector orrery preview, conflict, undo and reopen")
+
+
+def test_model_edit_lifecycle() raises:
+    var tmp = _make_tmp_dir("model_source")
+    var studio = FlintStudioState()
+    studio.allow_lazy_headless_vulkan = False
+    var assets = AssetServer()
+    var pool = JobPool()
+    var mcp = McpServerV2(tmp)
+    _mcp_init(mcp, studio, assets, pool)
+    var levels = len(studio.undo_stack)
+    var count = len(studio.entity_ids())
+    var hash_before = studio.state_hash()
+    var ren = studio.app.resources.get_ptr[ScalableRenderer]().value()
+    var materials = len(ren[].materials)
+    var meshes = len(ren[].cpu_meshes)
+    var source = "assembly 1\npart ball\nsphere 0.3\nend\nplace axle ball\nplace planet ball parent axle at 1 0 0\nlabel axle Axle A\nlabel planet Moon A"
+    var inspect_args = '{"mode":"inspect","resolution":8,"recipe":' + json_quote(source) + "}"
+    for _ in range(100):
+        _ = _model_request(mcp, studio, assets, pool, inspect_args)
+    assert_equal(len(studio.undo_stack), levels)
+    assert_equal(len(studio.entity_ids()), count)
+    assert_equal(len(ren[].materials), materials)
+    assert_equal(len(ren[].cpu_meshes), meshes)
+    assert_equal(studio.state_hash(), hash_before)
+    var create = _model_request(mcp, studio, assets, pool, '{"mode":"apply","resolution":8,"position":[4,5,6],"recipe":' + json_quote(source) + "}")
+    var root = create.integer(create.object_get(create.root, "entity_id"))
+    var root_key = studio.editor_id_of(root)
+    var rev = create.text(create.object_get(create.root, "revision"))
+    var axle = studio.children_of(root)[0]
+    var planet = studio.children_of(axle)[0]
+    var planet_key = studio.editor_id_of(planet)
+    studio.select_entity(planet)
+    var r = studio.app.world.get_ptr[MeshRendererComponent](studio.resolve_entity(planet)).value()[].mesh_id
+    assert_equal(r, studio.app.world.get_ptr[MeshRendererComponent](studio.resolve_entity(axle)).value()[].mesh_id)
+    assert_equal(len(ren[].cpu_meshes), meshes + 1)
+    var target = ',"target_editor_id":' + String(planet_key)
+    var args = '{"mode":"apply"' + target + ',"expected_revision":' + json_quote(rev) + ',"recipe":'
+    var original = studio.state_hash()
+    _ = _model_request(mcp, studio, assets, pool, '{"mode":"apply"' + target + ',"expected_revision":"outdated","recipe":"sphere 0.1"}', False)
+    _ = _model_request(mcp, studio, assets, pool, args + '"no shape"}', False)
+    assert_equal(studio.state_hash(), original)
+    assert_equal(len(studio.undo_stack), levels + 1)
+    assert_equal(len(ren[].cpu_meshes), meshes + 1)
+    var changed = source.replace("at 1 0 0", "at 2 0 0")
+    _ = _model_request(mcp, studio, assets, pool, args + json_quote(changed) + "}")
+    assert_equal(studio.editor_id_of(planet), planet_key)
+    assert_equal(studio.selected_entity_id, planet)
+    assert_equal(studio.parent_of(planet), axle)
+    assert_equal(studio.app.world.get_ptr[LocalTransform](studio.resolve_entity(planet)).value()[].translation.x, Float32(2))
+    assert_equal(len(ren[].cpu_meshes), meshes + 1, "placement changes must reuse renderer resources")
+    assert_equal(len(studio.undo_stack), levels + 2)
+    assert_true(studio.undo())
+    assert_equal(studio.state_hash(), original)
+    assert_equal(studio.selected_entity_id, planet)
+    assert_true(studio.redo())
+    var path = tmp + "/model.flscn"
+    assert_true(studio.save_scene_file(path))
+    var reopened = FlintStudioState()
+    reopened.allow_lazy_headless_vulkan = False
+    var other = McpServerV2(tmp)
+    _mcp_init(other, reopened, assets, pool)
+    _ = _model_request(other, reopened, assets, pool, '{"mode":"apply","resolution":8,"recipe":"box 1 1 1"}')
+    assert_true(reopened.load_scene_file(path))
+    var loaded = _model_request(other, reopened, assets, pool, '{"mode":"source"' + target + "}")
+    assert_equal(loaded.text(loaded.object_get(loaded.root, "recipe")), changed)
+    var loaded_root = reopened.slot_for_editor_id(root_key)
+    var loaded_planet = reopened.slot_for_editor_id(planet_key)
+    assert_equal(reopened.model_root(loaded_planet), loaded_root)
+    var restored = reopened.app.world.get_ptr[MeshRendererComponent](reopened.resolve_entity(loaded_planet)).value()[].mesh_id
+    assert_true(restored != r, "persisted runtime mesh IDs must be rebound")
+    var fresh = reopened.app.resources.get_ptr[ScalableRenderer]().value()
+    assert_equal(fresh[].cpu_meshes[restored].positions, ren[].cpu_meshes[r].positions)
+    var revision = loaded.text(loaded.object_get(loaded.root, "revision"))
+    _ = _model_request(other, reopened, assets, pool, '{"mode":"apply"' + target + ',"expected_revision":' + json_quote(revision) + ',"recipe":' + json_quote(source) + "}")
+    assert_true(reopened.undo())
+    var undone = _model_request(other, reopened, assets, pool, '{"mode":"source"' + target + "}")
+    assert_equal(undone.text(undone.object_get(undone.root, "recipe")), changed)
+    var second = _model_request(other, reopened, assets, pool, '{"mode":"apply","resolution":8,"recipe":"box 2 1 1"}')
+    var second_root = second.integer(second.object_get(second.root, "entity_id"))
+    assert_true(reopened.reparent_entity(loaded_planet, second_root))
+    assert_equal(reopened.model_root(loaded_planet), loaded_root)
+    var edit = '{"mode":"apply"' + target + ',"expected_revision":' + json_quote(revision) + ',"recipe":'
+    var larger = changed.replace("sphere 0.3", "sphere 0.4")
+    var moved = _model_request(other, reopened, assets, pool, edit + json_quote(larger) + "}")
+    assert_equal(reopened.parent_of(loaded_planet), second_root)
+    assert_equal(reopened.model_root(loaded_planet), loaded_root)
+    reopened.select_entity(loaded_planet)
+    var without_planet = "assembly 1\npart ball\nsphere 0.4\nend\nplace axle ball"
+    var next_rev = moved.text(moved.object_get(moved.root, "revision"))
+    _ = _model_request(other, reopened, assets, pool, '{"mode":"apply"' + target + ',"expected_revision":' + json_quote(next_rev) + ',"recipe":' + json_quote(without_planet) + "}")
+    assert_false(reopened.is_alive_id(loaded_planet))
+    assert_true(reopened.selected_entity_id != loaded_planet)
+    assert_true(reopened.undo())
+    assert_equal(reopened.selected_entity_id, loaded_planet)
+    var copy = reopened.duplicate_entity(loaded_root)
+    assert_true(copy >= 0)
+    assert_equal(reopened.model_root(reopened.children_of(copy)[0]), copy)
+    var linked = reopened.duplicate_entity(loaded_planet)
+    assert_true(linked >= 0)
+    assert_equal(reopened.model_root(linked), loaded_root)
+    var rename = _mcp_call(other, reopened, assets, pool, 334, "ecs.patch_components", '{"editor_id":' + String(planet_key) + ',"name":"Artist Moon"}')
+    assert_true(rename.find("Artist Moon") >= 0 or reopened.entities[loaded_planet].name == "Artist Moon", rename)
+    var relabeled = changed.replace("label axle Axle A", "label axle Axle B").replace("label planet Moon A", "label planet Moon B")
+    _ = _model_request(other, reopened, assets, pool, '{"mode":"apply"' + target + ',"expected_revision":' + json_quote(next_rev) + ',"recipe":' + json_quote(relabeled) + "}")
+    assert_equal(reopened.entities[reopened.children_of(loaded_root)[0]].name, "Axle B")
+    assert_equal(reopened.entities[loaded_planet].name, "Artist Moon")
+    var original_mesh = reopened.app.world.get_ptr[MeshRendererComponent](reopened.resolve_entity(loaded_planet)).value()[].mesh_id
+    assert_equal(reopened.app.world.get_ptr[MeshRendererComponent](reopened.resolve_entity(linked)).value()[].mesh_id, original_mesh)
+    print("[PASS] test_model_edit_lifecycle")
+
+
 def test_all_8_bet_bcd_mcp_supertools() raises:
     var tmp = _make_tmp_dir("bet_bcd_mcp")
     var studio = FlintStudioState()
@@ -699,6 +965,17 @@ def test_all_8_bet_bcd_mcp_supertools() raises:
     assert_true(sdf_resp.find('\\"vertex_count\\":0,') < 0, "SDF should produce non-empty mesh")
     assert_true(sdf_resp.find('\\"triangle_count\\":0,') < 0)
 
+    var recipe_resp = _mcp_call(
+        mcp, studio, assets, pool, 251, "procedural.eval_sdf",
+        '{"recipe":"box 2 1 2 at 12 0 0\\ncut cylinder 0.5 2 at 12 0 0","resolution":12,"spawn":false}',
+    )
+    assert_true(recipe_resp.find('\\"node_count\\":3') >= 0, "translated recipe: " + recipe_resp)
+    var invalid_resp = _mcp_call(
+        mcp, studio, assets, pool, 252, "procedural.eval_sdf",
+        '{"recipe":"box 2 1 2\\ncut cylinder 0.5"}',
+    )
+    assert_true(invalid_resp.find("line 2") >= 0, "missing recipe diagnostic: " + invalid_resp)
+
     # 6) procedural.biome_scatter
     var bio_resp = _mcp_call(
         mcp,
@@ -841,6 +1118,9 @@ def main() raises:
     test_camera_spine_codecs_and_render_sync()
     test_nav_obstacle_spine_codecs_and_live_carving()
     test_bet_a_hardening_ghosts_triggers_playtest_and_trust()
+    test_model_edit_lifecycle()
+    test_model_asset_browser()
+    test_model_inspector_orrery()
     test_all_8_bet_bcd_mcp_supertools()
     test_studio_header_share_and_palette_supertools()
     print("[PASS] test_flint_v5_bet_w3_wiring: all W3 checks passed")

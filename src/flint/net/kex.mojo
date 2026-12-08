@@ -13,6 +13,7 @@ Implements:
 """
 from std.collections import List
 from std.ffi import external_call
+from std.sys.info import CompilationTarget
 from flint.net.crypto import (
     AeadKey,
     SHA256_BYTES,
@@ -21,6 +22,7 @@ from flint.net.crypto import (
     hmac_sha256,
     sha256,
 )
+from flint.platform.dynlib import dl_close, dl_open, dl_sym
 from flint.platform.os import EINTR, last_errno
 
 comptime X25519_KEY_BYTES: Int = 32
@@ -237,8 +239,11 @@ def is_all_zero(data: List[UInt8]) -> Bool:
 
 
 def fill_secure_random(mut out: List[UInt8], count: Int) -> Bool:
-    """Fills `out` with `count` bytes from the kernel CSPRNG (`getrandom(2)`), looping on
-    `EINTR` and short reads. Fails closed: zeroes `out` and returns `False` on any error."""
+    """Fills `out` with `count` bytes from the OS kernel CSPRNG:
+    - Linux: `getrandom(2)` (looping on `EINTR` and short reads)
+    - macOS: `arc4random_buf`
+    - Windows: `BCryptGenRandom` (`bcrypt.dll`, `BCRYPT_USE_SYSTEM_PREFERRED_RNG`)
+    Fails closed: zeroes `out` and returns `False` on any error."""
     out.clear()
     if count == 0:
         return True
@@ -246,20 +251,46 @@ def fill_secure_random(mut out: List[UInt8], count: Int) -> Bool:
         return False
     out.resize(count, UInt8(0))
     var base = Int(out.unsafe_ptr())
-    var off = 0
-    while off < count:
-        var got = external_call["getrandom", Int](base + off, count - off, UInt32(0))
-        if got > 0:
-            off += got
-            continue
-        if got < 0 and last_errno() == EINTR:
-            continue
-        for i in range(count):
-            out[i] = 0
-        out.clear()
-        return False
-    _ = len(out)
-    return True
+    comptime if CompilationTarget.is_macos():
+        external_call["arc4random_buf", NoneType](base, count)
+        _ = len(out)
+        return True
+    elif CompilationTarget.is_linux():
+        var off = 0
+        while off < count:
+            var got = external_call["getrandom", Int](base + off, count - off, UInt32(0))
+            if got > 0:
+                off += got
+                continue
+            if got < 0 and last_errno() == EINTR:
+                continue
+            for i in range(count):
+                out[i] = 0
+            out.clear()
+            return False
+        _ = len(out)
+        return True
+    else:
+        # Windows: dynamically invoke bcrypt.dll!BCryptGenRandom(NULL, buf, len, BCRYPT_USE_SYSTEM_PREFERRED_RNG=2)
+        var h_bcrypt = dl_open("bcrypt.dll")
+        if h_bcrypt == 0:
+            out.clear()
+            return False
+        var fn_addr = dl_sym(h_bcrypt, "BCryptGenRandom")
+        var ok = False
+        if fn_addr != 0:
+            comptime _BCryptGenRandomFn = def(Int, Int, UInt32, UInt32) thin abi("C") -> Int32
+            var call_fn = Pointer[_BCryptGenRandomFn, MutAnyOrigin](unsafe_from_address=fn_addr)
+            var status = call_fn[unsafe_offset=0](0, base, UInt32(count), UInt32(2))
+            ok = status == Int32(0)
+        _ = dl_close(h_bcrypt)
+        if not ok:
+            for i in range(count):
+                out[i] = 0
+            out.clear()
+            return False
+        _ = len(out)
+        return True
 
 
 def secure_random_bytes(count: Int) raises -> List[UInt8]:

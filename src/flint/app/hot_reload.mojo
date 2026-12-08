@@ -280,12 +280,16 @@ struct PodSchemaRegistryResource(Resource, Movable):
     var epoch: UInt64
     var refusal_count: Int
     var last_refusal: String
+    var migration_count: Int
+    var last_migrated_entities: Int
 
     def __init__(out self):
         self.schemas = List[PodComponentSchema]()
         self.epoch = 0
         self.refusal_count = 0
         self.last_refusal = ""
+        self.migration_count = 0
+        self.last_migrated_entities = 0
 
     def _refuse(mut self, reason: String) -> Bool:
         self.refusal_count += 1
@@ -297,6 +301,78 @@ struct PodSchemaRegistryResource(Resource, Movable):
             if self.schemas[i].name == name:
                 return i
         return -1
+
+    def migrate_schema_in_world(
+        mut self, mut world: World, schema: PodComponentSchema
+    ) -> Int:
+        """Registers `schema` or live-migrates an existing POD schema by field name, kind, and size
+        across all live entities in `world`. Returns the component `type_id`, or `-1` on refusal."""
+        if not schema.validate():
+            _ = self._refuse("invalid POD schema '" + schema.name + "'")
+            return -1
+        var idx = self.find_schema(schema.name)
+        if idx >= 0:
+            ref old = self.schemas[idx]
+            if old.matches_layout(schema):
+                return world.register_pod_component(
+                    schema.component_hash, schema.byte_size, schema.alignment, schema.storage_mode
+                )
+            if old.storage_mode != schema.storage_mode:
+                _ = self._refuse(
+                    "POD schema '" + schema.name + "' changed storage mode (table <-> sparse)"
+                )
+                return -1
+            var tid = world.find_component_by_hash(schema.component_hash)
+            if tid < 0:
+                tid = world.register_pod_component(
+                    schema.component_hash, schema.byte_size, schema.alignment, schema.storage_mode
+                )
+                if tid < 0:
+                    _ = self._refuse("failed to register migrated POD schema '" + schema.name + "'")
+                    return -1
+            else:
+                var src_offs = List[Int]()
+                var dst_offs = List[Int]()
+                var f_sizes = List[Int]()
+                for ni in range(len(schema.fields)):
+                    ref nf = schema.fields[ni]
+                    for oi in range(len(old.fields)):
+                        ref of = old.fields[oi]
+                        if of.name == nf.name and of.kind == nf.kind and of.size == nf.size:
+                            src_offs.append(of.offset)
+                            dst_offs.append(nf.offset)
+                            f_sizes.append(nf.size)
+                            break
+                var moved = world.migrate_pod_component(
+                    tid, schema.byte_size, schema.alignment, src_offs, dst_offs, f_sizes
+                )
+                if moved < 0:
+                    _ = self._refuse("live POD migration failed for '" + schema.name + "'")
+                    return -1
+                self.migration_count += 1
+                self.last_migrated_entities = moved
+            self.schemas[idx] = schema.copy()
+            self.epoch += 1
+            return tid
+
+        for i in range(len(self.schemas)):
+            if (
+                self.schemas[i].component_hash == schema.component_hash
+                or self.schemas[i].schema_fourcc == schema.schema_fourcc
+            ):
+                _ = self._refuse(
+                    "POD schema '" + schema.name + "' collides with '" + self.schemas[i].name + "'"
+                )
+                return -1
+        var tid = world.register_pod_component(
+            schema.component_hash, schema.byte_size, schema.alignment, schema.storage_mode
+        )
+        if tid < 0:
+            _ = self._refuse("POD component '" + schema.name + "' conflicted with World component table")
+            return -1
+        self.schemas.append(schema.copy())
+        self.epoch += 1
+        return tid
 
     def register_schema(mut self, schema: PodComponentSchema) -> Bool:
         """Registers `schema`; refusals bump `refusal_count` and set `last_refusal` so the hot-reload
@@ -422,20 +498,6 @@ def _host_register_pod_schema(
     try:
         var schema = PodComponentSchema.decode_bytes(buf^)
         ref world = Pointer[World, MutAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
-        var tid = world.register_pod_component(
-            schema.component_hash, schema.byte_size, schema.alignment, schema.storage_mode
-        )
-        if tid < 0:
-            if res_addr != 0:
-                ref res_r = Pointer[Resources, MutAnyOrigin](unsafe_from_address=res_addr)[unsafe_offset=0]
-                if not res_r.has[PodSchemaRegistryResource]():
-                    res_r.insert[PodSchemaRegistryResource](PodSchemaRegistryResource())
-                var reg_r = res_r.get_ptr_mut[PodSchemaRegistryResource]()
-                if reg_r:
-                    _ = reg_r.value()[unsafe_offset=0]._refuse(
-                        "POD component '" + schema.name + "' changed byte size or storage mode"
-                    )
-            return -1
         if res_addr != 0:
             ref res = Pointer[Resources, MutAnyOrigin](unsafe_from_address=res_addr)[unsafe_offset=0]
             if not res.has[PodSchemaRegistryResource]():
@@ -443,9 +505,10 @@ def _host_register_pod_schema(
             var reg_ptr = res.get_ptr_mut[PodSchemaRegistryResource]()
             if not reg_ptr:
                 return -1
-            if not reg_ptr.value()[unsafe_offset=0].register_schema(schema):
-                return -1
-        return tid
+            return reg_ptr.value()[unsafe_offset=0].migrate_schema_in_world(world, schema)
+        return world.register_pod_component(
+            schema.component_hash, schema.byte_size, schema.alignment, schema.storage_mode
+        )
     except:
         return -1
 

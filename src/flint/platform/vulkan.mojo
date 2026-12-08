@@ -17,7 +17,7 @@ slot, so one family of call helpers taking Int fits all of them.
 from std.collections import Dict
 from std.ffi import external_call
 from std.memory import bitcast
-from std.sys.info import size_of
+from std.sys.info import CompilationTarget, size_of
 from flint.core.offset_allocator import OffsetAllocator, OffsetAllocation, OA_UNUSED
 from flint.platform.dynlib import dl_open, dl_sym, dl_close
 from flint.platform.amdgpu import GpuBuffer, ReleaseVkBufferFn, _GpuBufferControl, _buf_ctrl_ptr
@@ -62,6 +62,32 @@ comptime TIMEOUT: Int32 = 2
 comptime WAIT_TIMEOUT_NS: Int = 2000000000
 comptime WHOLE_SIZE: Int = -1
 comptime VALIDATION_LAYER = "VK_LAYER_KHRONOS_validation"
+
+
+def default_vulkan_loader_name() -> String:
+    """Returns the canonical Vulkan ICD loader library name for the active `CompilationTarget`."""
+    comptime if CompilationTarget.is_macos():
+        return "libMoltenVK.dylib"
+    elif CompilationTarget.is_linux():
+        return "libvulkan.so.1"
+    else:
+        return "vulkan-1.dll"
+
+
+def vulkan_loader_candidates() -> List[String]:
+    """Ordered Vulkan loader dynamic library search list for the active `CompilationTarget`."""
+    comptime if CompilationTarget.is_macos():
+        return [
+            String("libMoltenVK.dylib"),
+            String("libvulkan.1.dylib"),
+            String("libvulkan.dylib"),
+            String("/opt/homebrew/lib/libMoltenVK.dylib"),
+            String("/usr/local/lib/libvulkan.1.dylib"),
+        ]
+    elif CompilationTarget.is_linux():
+        return [String("libvulkan.so.1"), String("libvulkan.so")]
+    else:
+        return [String("vulkan-1.dll")]
 
 comptime TYPE_APPLICATION_INFO: UInt32 = 0
 comptime TYPE_INSTANCE_CREATE_INFO: UInt32 = 1
@@ -1588,8 +1614,15 @@ struct VulkanGpu(Movable):
         self.arena = external_call["malloc", Int](ARENA_BYTES)
         self.messages = external_call["calloc", Int](Int(2), Int(8))
         self.memory_properties = external_call["malloc", Int](520)
-        var library_name = "libvulkan.so.1"
-        self.library = dl_open(library_name, GLOBAL_LOAD_LAZY | GLOBAL_LOAD_LOCAL)
+        var env_lib = env_value("FLINT_VULKAN_LIBRARY")
+        var candidates = vulkan_loader_candidates()
+        self.library = 0
+        if env_lib.byte_length() > 0:
+            self.library = dl_open(env_lib, GLOBAL_LOAD_LAZY | GLOBAL_LOAD_LOCAL)
+        for ci in range(len(candidates)):
+            if self.library != 0:
+                break
+            self.library = dl_open(candidates[ci], GLOBAL_LOAD_LAZY | GLOBAL_LOAD_LOCAL)
         if self.library == 0:
             _ = self.fail("no Vulkan loader on this system")
             return self._fail_init()

@@ -1,0 +1,8 @@
+# Mounting flange with a raised hub and five through-holes. Y is up.
+round_box 4 0.36 2.6 0.12
+add cylinder 0.76 0.52 at 0 0.35 0
+cut cylinder 0.44 2
+cut cylinder 0.19 1 at -1.55 0 -0.85
+cut cylinder 0.19 1 at 1.55 0 -0.85
+cut cylinder 0.19 1 at -1.55 0 0.85
+cut cylinder 0.19 1 at 1.55 0 0.85

@@ -1,0 +1,85 @@
+# Meridian table orrery. Y is up. The two orbit angles are editable at the foot of this file.
+assembly 1
+material lacquer 0.018 0.034 0.038 0.28 0.27
+material brass 0.72 0.43 0.15 0.91 0.25
+material gilt 0.88 0.64 0.29 0.85 0.18
+material porcelain 0.83 0.73 0.53 0.06 0.32
+material enamel 0.015 0.26 0.25 0.20 0.16
+material lapis 0.022 0.082 0.36 0.12 0.23
+material copper 0.63 0.23 0.10 0.80 0.30
+
+part plinth material lacquer
+  lathe 96 0 0 1.00 0 1.10 0.035 1.12 0.07 1.12 0.11 1.08 0.13 1.06 0.18 1.12 0.22 1.12 0.26 1.085 0.28 0 0.28
+end
+part bezel material brass
+  lathe 96 0.96 0 1.11 0 1.13 0.015 1.12 0.04 1.10 0.055 0.98 0.055 0.96 0.035 0.96 0
+  bore 0 0
+end
+part scale_plate material porcelain
+  extrude 0.035 0.015 0.004 1 0 0.966 0.259 0.866 0.5 0.707 0.707 0.5 0.866 0.259 0.966 0 1 -0.259 0.966 -0.5 0.866 -0.707 0.707 -0.866 0.5 -0.966 0.259 -1 0 -0.966 -0.259 -0.866 -0.5 -0.707 -0.707 -0.5 -0.866 -0.259 -0.966 0 -1 0.259 -0.966 0.5 -0.866 0.707 -0.707 0.866 -0.5 0.966 -0.259
+  dial_print
+end
+part slotted_screw material gilt resolution 24
+  cylinder 0.027 0.016
+  cut box 0.05 0.012 0.008 at 0 0.008 0
+end
+part spindle material brass
+  lathe 64 0 0 0.29 0 0.32 0.025 0.30 0.055 0.23 0.075 0.18 0.13 0.125 0.20 0.11 0.32 0.14 0.35 0.14 0.38 0.082 0.41 0.045 0.64 0.045 1.14 0 1.14
+end
+part yoke material copper
+  sweep -0.021 -0.03 0.021 -0.03 0.021 0.03 -0.021 0.03 path -0.97 1.04 0 -0.94 0.81 0 -0.83 0.58 0 -0.65 0.38 0 -0.40 0.20 0 0 0.13 0 0.4 0.20 0 0.65 0.38 0 0.83 0.58 0 0.94 0.81 0 0.97 1.04 0
+end
+part great_circle material brass
+  lathe 96 0.92 -0.035 0.953 -0.035 0.964 -0.022 0.964 0.022 0.953 0.035 0.92 0.035 0.915 0.022 0.915 -0.022 0.92 -0.035
+  bore 0 0
+end
+part orbit material gilt
+  lathe 96 0.70 -0.013 0.727 -0.013 0.735 0 0.727 0.013 0.70 0.013 0.695 0 0.70 -0.013
+end
+part equator material copper
+  lathe 80 0.455 -0.012 0.480 -0.012 0.485 0 0.480 0.012 0.455 0.012 0.455 -0.012
+end
+part globe material enamel resolution 24
+  sphere 0.255
+end
+part planet material lapis resolution 20
+  sphere 0.103
+end
+part moon material porcelain resolution 16
+  sphere 0.064
+end
+part globe_belt material gilt
+  lathe 64 0.25 -0.009 0.258 -0.009 0.26 0 0.258 0.009 0.25 0.009 0.25 -0.009
+end
+part index_stud material gilt
+  lathe 16 0 0 0.018 0 0.019 0.008 0.012 0.016 0 0.018
+end
+
+part latitude_band material gilt
+  lathe 48 0.221 -0.004 0.224 -0.004 0.224 0.004 0.221 0.004 0.221 -0.004
+end
+part chased_foot material brass
+  lathe 24 0 -0.075 0.093 -0.075 0.11 -0.060 0.115 -0.035 0.09 -0.015 0.074 0 0 0
+end
+
+place base plinth
+radial foot chased_foot 3 0.87 parent base
+place scale scale_plate parent base at 0 0.28 0
+place rim bezel parent base at 0 0.27 0
+radial screw slotted_screw 24 1.052 parent rim at 0 0.058 0
+place pedestal spindle parent base at 0 0.315 0
+place cradle yoke parent pedestal
+place meridian great_circle parent pedestal at 0 1.04 0 rotate 78 8 -4
+radial division index_stud 36 0.94 parent meridian at 0 0.035 0
+place ecliptic orbit parent pedestal at 0 1.04 0 rotate 15 0 27
+place outer_planet planet parent ecliptic at 0.715 0 0
+place opposition moon parent ecliptic at -0.715 0 0
+place inner_orbit equator parent pedestal at 0 1.04 0 rotate -26 0 15
+place satellite moon parent inner_orbit at -0.465 0 0
+place earth globe parent pedestal at 0 1.04 0 rotate 0 0 -23
+place equatorial_band globe_belt parent earth
+place prime_meridian globe_belt parent earth rotate 90 0 0
+place west_meridian globe_belt parent earth rotate 90 60 0
+place east_meridian globe_belt parent earth rotate 90 -60 0
+linear tropic latitude_band 2 0 0.248 0 parent earth at 0 -0.124 0
+label earth Enamel Earth

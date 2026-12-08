@@ -21,6 +21,7 @@ struct NativeTexture(Copyable, Movable):
 
 struct NativeNode(Copyable, Movable):
     var name: String
+    var display_name: String  # Optional label for an independently keyed placement.
     var mesh: Int
     var skin: Int
     var mesh_indices: List[Int]
@@ -38,6 +39,7 @@ struct NativeNode(Copyable, Movable):
 
     def __init__(out self):
         self.name = ""
+        self.display_name = ""
         self.mesh = -1
         self.skin = -1
         self.mesh_indices = List[Int]()
@@ -69,6 +71,7 @@ struct NativeSkin(Copyable, Movable):
 
 
 struct NativeMesh(Copyable, Movable):
+    var name: String
     var positions: List[Float32]
     var normals: List[Float32]
     var tangents: List[Float32]
@@ -121,6 +124,7 @@ struct NativeMesh(Copyable, Movable):
     var bounds_radius: Float32
 
     def __init__(out self):
+        self.name = ""
         self.positions = List[Float32]()
         self.normals = List[Float32]()
         self.tangents = List[Float32]()

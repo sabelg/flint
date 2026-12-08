@@ -73,6 +73,7 @@ comptime TEX_FMT_BC6H_UFLOAT: UInt8 = 4
 comptime SUB_ID_PRIMARY_OR_TAIL: UInt16 = 0
 comptime SUB_ID_MIP_BASE: UInt16 = 1           # sub_id 1..15 -> high-res mips 0..14
 comptime SUB_ID_BVH8_COLLIDER: UInt16 = 16
+comptime SUB_ID_MODEL_SOURCE: UInt16 = 21  # Exact editable .flmodel recipe.
 comptime SUB_ID_FONT_OUTLINES: UInt16 = 20
 comptime SUB_ID_AUDIO_PAGE_HASHES: UInt16 = 19
 comptime AUDIO_STREAM_PAGE_BYTES: Int = 65536

@@ -22,6 +22,7 @@ powered by the unified Engine v5 spine (`EngineApp`, `WindowPlugin`, `TransformP
     Pure-Mojo bidirectional `stdio <-> AF_UNIX` MCP proxy for live Studio Unix socket sessions.
 """
 from flint.studio.autosave import recovery_original
+from flint.studio.model_inspector_actions import dispatch_model_inspector
 from std.collections import List
 from std.ffi import external_call
 from std.math import abs, max, min
@@ -878,6 +879,7 @@ def _run_studio() raises -> Int:
         var now = get_time()
         var dt = Float32(min(0.05, max(0.001, now - t_last)))
         t_last = now
+        dispatch_model_inspector(mcp, studio)
         _ = studio.tick_autosave(dt)
 
         var inp_opt = studio.app.resources.get_ptr[InputStateResource]()

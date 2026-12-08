@@ -120,6 +120,9 @@ from flint.assets.json import JsonDocument, parse_json
 from flint.assets.json_write import json_quote, json_text
 from flint.assets.mesh_builder import MeshBuilder
 from flint.assets.model import NativeMesh, NativeModel
+from flint.procedural.model_assembly import evaluate_model_source
+from flint.studio.model_source import StudioModelSource, model_part_fingerprint
+from flint.studio.model_inspector import ModelInspectorState
 from flint.audio.qoa import decode_qoa
 from flint.camera.rig import CAM_MODE_FREE_FLY, CAM_MODE_ORBIT_FOLLOW, CameraRig
 from flint.core.detmath import PI, det_atan2, set_sim_float_mode
@@ -177,6 +180,7 @@ from flint.devtools.safe_fs import (
     SAFE_FS_MISSING,
     SAFE_FS_OK,
     ConfinedPath,
+    read_agent_file,
     read_confined_regular,
     resolve_confined_path,
     text_hash64,
@@ -446,7 +450,7 @@ from flint.studio.agent_theatre_3d import (
     emit_agent_viewport_hud_overlays_with_font,
     emit_coop_peer_3d_overlays,
 )
-from flint.devtools.job_runner import JOB_SUCCEEDED, JobRunner
+from flint.devtools.job_runner import JOB_KIND_TASK, JOB_SUCCEEDED, JobRunner
 from flint.devtools.problems import DIAG_ERROR as CODE_DIAG_ERROR
 from flint.devtools.problems import DIAG_SRC_BUILD as CODE_DIAG_SRC_BUILD
 from flint.devtools.problems import DIAG_WARNING as CODE_DIAG_WARNING
@@ -2512,6 +2516,8 @@ struct FlintStudioState(Movable):
     var code_drawer: CodeDrawer
     var mocap: MocapStudioState
     var _mocap_initialized: Bool
+    var model_inspector: ModelInspectorState
+    var art_jobs: JobRunner
     var code_build_jobs: JobRunner
     """Async gameplay `.so` build started by Build & Reload (polled by `poll_code_build`)."""
     var code_build_id: Int
@@ -2584,6 +2590,7 @@ struct FlintStudioState(Movable):
         register_ai_codecs(self.registry)
         register_camera_codecs(self.registry)
         self.registry.register[StudioEntityMetaComponent]()
+        self.registry.register[StudioModelSource]()
         self.registry.register[StudioStyleComponent]()
         self.registry.register[StudioEditorIdComponent]()
         self.registry.ensure_registered_in_world(self.app.world)
@@ -2753,6 +2760,8 @@ struct FlintStudioState(Movable):
         self.code_drawer = CodeDrawer()
         self.mocap = MocapStudioState()
         self._mocap_initialized = False
+        self.model_inspector = ModelInspectorState()
+        self.art_jobs = JobRunner()
         self.code_build_jobs = JobRunner()
         self.code_build_id = -1
         self.code_build_so = String()
@@ -2778,7 +2787,7 @@ struct FlintStudioState(Movable):
         self._has_live_gpu_timings = False
         self._critic_checkpoint_seq = 100000
         self.app.insert_resource(
-            MotionBricksBridgeResource(MotionBricksWorker.procedural(make_default_soma_skeleton()))
+            MotionBricksBridgeResource(MotionBricksWorker.auto_load(make_default_soma_skeleton()))
         )
         self.camera_rig = CameraRig(CAM_MODE_ORBIT_FOLLOW)
         # Editor views must reach straight top-down / bottom-up (Top view used to stop at 85 degrees).
@@ -2866,6 +2875,7 @@ struct FlintStudioState(Movable):
         _ = self.default_cube_mesh_id()
 
     def shutdown(mut self):
+        self.art_jobs.cancel_all()
         if self.hot_reload_host.is_loaded():
             _ = self.hot_reload_host.unload(self.app.world, self.app.resources, is_reload=False)
         self.pie_authoring_world = None
@@ -3142,6 +3152,14 @@ struct FlintStudioState(Movable):
             v.subsurface = mo.subsurface
         else:
             v.material_override_enabled = True
+            if mr_opt and self.app.world.has[StudioModelSource](e):
+                var renderer = self.app.resources.get_ptr[ScalableRenderer]()
+                if renderer and v.material_id >= 0 and v.material_id < len(renderer.value()[].materials):
+                    ref baked = renderer.value()[].materials[v.material_id]
+                    v.base_color = baked.base_color
+                    v.roughness = baked.roughness
+                    v.metallic = baked.metallic
+                    v.emissive = baked.emissive
             v.override_material_ref = AssetRef()
             v.opacity = Float32(1.0)
             v.alpha_cutoff = Float32(0.0)
@@ -6432,6 +6450,24 @@ struct FlintStudioState(Movable):
             sync_style_opt.value()[unsafe_offset=0].known_internal_mat_epochs.clear()
             sync_style_opt.value()[unsafe_offset=0].external_mat_reload_epochs.clear()
 
+    def commit_flmat_asset_edit(
+        mut self, path: String, ref_path: String, eid: Int, asset: FlmatAsset
+    ) -> Bool:
+        """Persists an `.flmat` edit to disk and guarantees an undo/redo step is recorded."""
+        if path.byte_length() == 0:
+            return False
+        var before_blob = self._capture_world_blob()
+        var saved = save_flmat_file(path, asset)
+        if not saved:
+            return False
+        if eid >= 0 and self.is_alive_id(eid):
+            _ = self._assign_flmat_to_entity(eid, ref_path)
+        else:
+            _ = self.commit_ecs_edit(
+                -1, "Edit Material " + Self._basename(ref_path), before_blob^
+            )
+        return True
+
     def commit_pending_flmat_edit(mut self) -> Bool:
         """Saves a buffered .flmat text edit (one disk write and one undo step for the whole edit)."""
         if self.flmat_pending_path.byte_length() == 0:
@@ -6452,10 +6488,7 @@ struct FlintStudioState(Movable):
         if stamp[0] >= 0 and (now_stamp[0] != stamp[0] or now_stamp[1] != stamp[1]):
             self.push_toast("Material changed on disk; your unsaved edit to it was not written", 1, 4.0)
             return False
-        _ = save_flmat_file(path, asset)
-        if eid >= 0 and self.is_alive_id(eid):
-            _ = self._assign_flmat_to_entity(eid, ref_path)
-        return True
+        return self.commit_flmat_asset_edit(path, ref_path, eid, asset)
 
     def flush_stale_flmat_edit(mut self):
         """Saves a pending material edit the Inspector no longer shows (deselected, collapsed, closed)."""
@@ -6739,6 +6772,23 @@ struct FlintStudioState(Movable):
             return False
         self.open_command_palette(PALETTE_ALL, "#.flprefab")
         return True
+
+    def launch_art_tool(mut self, action: String):
+        var launcher = _resolve_flint_launcher_path()
+        var project = self.project_root if self.project_root.byte_length() else env_value("FLINT_STUDIO_PROJECT")
+        if launcher.byte_length() == 0 or project.byte_length() == 0:
+            self.push_toast("Could not locate the Flint launcher or open project", 2, 3)
+            return
+        var args: List[String] = ["/bin/bash", launcher]
+        if action == "first-art-edit":
+            args.append(action)
+        else:
+            args.append("art-review")
+            args.append("ui")
+            if action == "contact":
+                args.append("--contact")
+        if self.art_jobs.start_argv_job(JOB_KIND_TASK, action, args, project) < 0:
+            self.push_toast("Could not start the art tool", 2, 3)
 
     def package_project_with_profiles(mut self) -> Bool:
         """Runs `tools/flint.sh studio --build-profiles` in the project (Build menu and palette)."""
@@ -7647,10 +7697,11 @@ struct FlintStudioState(Movable):
                     if mr_opt:
                         ref mr = mr_opt.value()[unsafe_offset=0]
                         w.begin(MeshRendererComponent.SCHEMA_FOURCC, MeshRendererComponent.SCHEMA_VERSION)
-                        w.integer(mr.mesh_id if mr.mesh_ref.is_empty() else -1)
+                        var generated = world.has[StudioModelSource](e)
+                        w.integer(mr.mesh_id if mr.mesh_ref.is_empty() and not generated else -1)
                         w.integer(
                             mr.material_id
-                            if (mr.material_ref.is_empty() and mr.mesh_ref.is_empty())
+                            if (mr.material_ref.is_empty() and mr.mesh_ref.is_empty() and not generated)
                             else -1
                         )
                         w.boolean(mr.cast_shadows)
@@ -8277,6 +8328,7 @@ struct FlintStudioState(Movable):
                 _ = self.scene.load_flscn_bytes(self.app.world, self.registry, raw, clear_existing=True)
             else:
                 _ = self.scene.load_flscnb_bytes(self.app.world, self.registry, raw, clear_existing=True)
+            self._rebake_saved_models()
         except:
             # `clear_existing` may have emptied the world before the parse failed: put the scene back.
             if len(before_blob) > 0:
@@ -8382,6 +8434,7 @@ struct FlintStudioState(Movable):
             or name.endswith(".flscn")
             or name.endswith(".flscnb")
             or name.endswith(".flscene")
+            or name.endswith(".flmodel")
             or name.endswith(".glb")
             or name.endswith(".png")
             or name.endswith(".jpg")
@@ -8571,6 +8624,15 @@ struct FlintStudioState(Movable):
     def _validate_asset_payload(lower_path: String, raw: List[UInt8]) -> Tuple[Bool, String]:
         if len(raw) == 0:
             return (False, "empty asset file")
+        if lower_path.endswith(".flmodel"):
+            if len(raw) > 1024 * 1024:
+                return (False, "recipe exceeds 1 MiB")
+            try:
+                var source = String(from_utf8=raw.copy())
+                _ = evaluate_model_source(source, 32, 40)
+                return (True, "")
+            except e:
+                return (False, String(e))
         if lower_path.endswith(".glb"):
             if len(raw) < 12 or raw[0] != 0x67 or raw[1] != 0x6C or raw[2] != 0x54 or raw[3] != 0x46:
                 return (False, "invalid GLB header")
@@ -8759,6 +8821,35 @@ struct FlintStudioState(Movable):
         var full_path = self._resolve_asset_disk_path(entry_rel)
         var base_name = Self._basename(rel_path)
 
+        if lower.endswith(".flmodel"):
+            if not from_drop:
+                var tab = self.code_drawer.open_file(full_path)
+                if tab >= 0:
+                    _ = WorkspacePresetManager.ensure_panel_visible(self.dock, PANEL_CODE_DRAWER)
+                return tab
+            if self.pie.mode != PIE_STOPPED or self.agent_bus.time_travel_active:
+                self.push_toast("Exit Play or time travel to apply a model", 2, 3.0)
+                return -1
+            var owner = self.model_root(target_entity_id)
+            if target_entity_id >= 0 and owner < 0:
+                self.push_toast("Select a model placement to replace its recipe", 2, 3.0)
+                return -1
+            var project = self.project_root if self.project_root else self.asset_browser_dir
+            var file = read_agent_file(project, rel_path, 1024 * 1024)
+            if file[0] != SAFE_FS_OK:
+                self.push_toast(file[2], 2, 3.0)
+                return -1
+            try:
+                var source = String(from_utf8=file[1].copy())
+                var resolution = 32
+                if owner >= 0:
+                    resolution = self.app.world.get_ptr[StudioModelSource](self.resolve_entity(owner)).value()[].resolution
+                var assembly = evaluate_model_source(source, resolution, 40)
+                return self.apply_model_source(assembly.model, source, resolution, rel_path, owner, drop_pos, base_name)
+            except e:
+                self.push_toast(String(e), 2, 3.0)
+                return -1
+
         if lower.endswith(".flscn") or lower.endswith(".flscnb") or lower.endswith(".flscene"):
             if not from_drop:
                 _ = self.request_load_scene(full_path)
@@ -8891,8 +8982,12 @@ struct FlintStudioState(Movable):
                     _ = self.app.world.insert[GlobalTransform](se, gt_cur.copy())
                 if not self.app.world.has[PrevGlobalTransform](se):
                     _ = self.app.world.insert[PrevGlobalTransform](se, PrevGlobalTransform(gt_cur^))
-                if si == 0 and not self.app.world.has[PrefabInstanceComponent](se):
-                    _ = self.app.world.insert[PrefabInstanceComponent](se, PrefabInstanceComponent(pf.name, pf_ref.copy(), 0))
+                if si == 0:
+                    var pf_cur = self.app.world.get_ptr_mut[PrefabInstanceComponent](se)
+                    if pf_cur:
+                        pf_cur.value()[unsafe_offset=0].prefab_ref = pf_ref.copy()
+                    else:
+                        _ = self.app.world.insert[PrefabInstanceComponent](se, PrefabInstanceComponent(pf.name, pf_ref.copy(), 0))
             var root_eid = Int(spawned[0].index)
             self.last_prefab_entry = entry_rel
             self.select_entity(root_eid)
@@ -9503,6 +9598,226 @@ struct FlintStudioState(Movable):
         self.gpu_materials.cube_mesh_id = mid
         return mid
 
+    def model_root(self, entity_id: Int) -> Int:
+        var slot = entity_id
+        # An explicit owner survives a drag into another model's hierarchy. Older scenes
+        # only have parent links. Bound that fallback walk when reading a malformed scene.
+        for _ in range(len(self.app.world.entities) + 1):
+            if not self.is_alive_id(slot):
+                break
+            var marker = self.app.world.get_ptr[StudioModelSource](self.resolve_entity(slot))
+            if marker:
+                if marker.value()[].source.byte_length() > 0:
+                    return slot
+                var key = marker.value()[].owner_editor_id
+                if key != 0:
+                    var owner = self.slot_for_editor_id(key)
+                    if self.is_alive_id(owner):
+                        var saved = self.app.world.get_ptr[StudioModelSource](self.resolve_entity(owner))
+                        if saved and saved.value()[].source.byte_length() > 0:
+                            return owner
+                    return -1
+            slot = self.parent_of(slot)
+        return -1
+
+    def _spawn_model_node(mut self, name: String, lt: LocalTransform) -> Int:
+        var e = self.app.world.spawn_empty()
+        var gt = GlobalTransform.from_local(lt)
+        _ = self.app.world.insert[LocalTransform](e, lt)
+        _ = self.app.world.insert[GlobalTransform](e, gt.copy())
+        _ = self.app.world.insert[PrevGlobalTransform](e, PrevGlobalTransform(gt^))
+        _ = self.app.world.insert[StudioEntityMetaComponent](e, StudioEntityMetaComponent(name=name, collider_kind=COLLIDER_NONE))
+        return Int(e.index)
+
+    def apply_model_source(
+        mut self, model: NativeModel, source: String, resolution: Int, source_path: String,
+        target: Int, position: Vec3, name: String, record_undo: Bool = True,
+    ) raises -> Int:
+        """Apply validated geometry as one editor transaction for both the viewport and MCP."""
+        var before = self._capture_world_blob()
+        if len(before) == 0:
+            raise Error("could not snapshot the scene")
+        var prev_ids = self.selected_entity_ids.copy()
+        var prev_primary = self.selected_entity_id
+        var prev_anchor = self.selection_anchor_id
+        var root = target
+        if root < 0:
+            root = self._spawn_model_node(name,
+                                            LocalTransform(position, Quat.identity(), Vec3(1, 1, 1)))
+        var entity = self.resolve_entity(root)
+        _ = self.app.world.insert[StudioModelSource](entity, StudioModelSource(source.copy(), resolution, "", "", 0, source_path.copy(), 0, ""))
+        try:
+            self._install_model_nodes(root, model)
+        except e:
+            _ = self._restore_world_blob(before)
+            raise Error(String(e))
+        self._ensure_editor_ids()
+        self._sync_ecs_and_physics()
+        if target < 0:
+            self.select_entity(root)
+        if record_undo:
+            var aff = self._subtree_slots(root)
+            self._record_world_tx(TX_SPAWN_ENTITY if target < 0 else TX_PATCH_ENTITY, root, aff^,
+                                    before^, prev_ids, prev_primary, prev_anchor, "Apply Model Recipe")
+        self.invalidate_capture_cache()
+        return root
+
+    def validate_agent_model_update(self, root: Int, candidate: NativeModel) raises:
+        # A source revision cannot detect a viewport-only transform override.
+        var stamps = Dict[String, UInt64]()
+        for n in candidate.nodes:
+            var stamp = BlobWriter()
+            LocalTransform(n.translation, n.rotation, n.scale).write_bin(stamp)
+            stamps[n.name] = fnv64(stamp.data)
+        var primary = Dict[String, UInt64]()
+        for slot in self.entity_ids():
+            var marker = self.app.world.get_ptr[StudioModelSource](self.resolve_entity(slot))
+            if marker and marker.value()[].key and self.model_root(slot) == root:
+                ref key = marker.value()[].key
+                var id = self.editor_id_of(slot)
+                primary[key] = min(primary.get(key, id), id)
+        for slot in self.entity_ids():
+            var entity = self.resolve_entity(slot)
+            var marker = self.app.world.get_ptr[StudioModelSource](entity)
+            if not marker or not marker.value()[].key or self.model_root(slot) != root:
+                continue
+            ref stored = marker.value()[]
+            if stored.key in stamps and primary[stored.key] != self.editor_id_of(slot):
+                continue
+            if stamps.get(stored.key, UInt64(0)) == stored.authored_transform:
+                continue
+            var live = self.app.world.get_ptr[LocalTransform](entity)
+            var stamp = BlobWriter()
+            if live:
+                live.value()[].write_bin(stamp)
+            if not live or fnv64(stamp.data) != stored.authored_transform:
+                raise Error("scene transform override conflicts with source edit: " + stored.key)
+            if stored.key not in stamps:
+                var meta = self.app.world.get_ptr[StudioEntityMetaComponent](entity)
+                if meta and meta.value()[].name != stored.authored_label:
+                    raise Error("removed placement has a scene label override: " + stored.key)
+
+    def _bind_model_mesh(mut self, e: Entity, mesh_id: Int, material_id: Int):
+        if mesh_id < 0:
+            _ = self.app.world.remove[MeshRendererComponent](e)
+            return
+        var mesh = self.app.world.get_ptr_mut[MeshRendererComponent](e)
+        if mesh:
+            mesh.value()[].mesh_id = mesh_id
+            mesh.value()[].material_id = material_id
+        else:
+            _ = self.app.world.insert[MeshRendererComponent](e, MeshRendererComponent(mesh_id, material_id, True, True))
+
+    def _install_model_nodes(mut self, root: Int, model: NativeModel) raises:
+        # Match by placement keys. The display name, Studio ID and unrelated entity components
+        # belong to the artist. Only a changed authored transform/parent replaces their edit.
+        var old = Dict[String, Int]()
+        var linked_copies = List[Int]()
+        self._ensure_editor_ids()
+        var owner_id = self.editor_id_of(root)
+        for id in self.entity_ids():
+            var marker = self.app.world.get_ptr[StudioModelSource](self.resolve_entity(id))
+            if marker and marker.value()[].key.byte_length() > 0 and self.model_root(id) == root:
+                var key = marker.value()[].key.copy()
+                var earlier = old.get(key, -1)
+                if earlier < 0:
+                    old[key] = id
+                elif self.editor_id_of(earlier) <= self.editor_id_of(id):
+                    linked_copies.append(id)
+                else:
+                    linked_copies.append(earlier)
+                    old[key] = id
+        var bindings = Dict[String, Tuple[Int, Int]]()
+        var parents = List[Int]()
+        var slots = List[Int]()
+        var change_parent = List[Bool]()
+        var meshes = List[Int]()
+        var materials = List[Int]()
+        for _ in range(len(model.nodes)):
+            parents.append(-1)
+        for ni in range(len(model.nodes)):
+            for ci in model.nodes[ni].children:
+                parents[ci] = ni
+        var ren = self.app.resources.get_ptr_mut[ScalableRenderer]()
+        if not ren:
+            raise Error("Studio has no renderer to register model geometry")
+        for mi in range(len(model.meshes)):
+            ref renderer = ren.value()[]
+            var fingerprint = model_part_fingerprint(model, mi)
+            var cached = renderer.authored_model_parts.get(fingerprint)
+            var mat_id: Int
+            var mesh_id: Int
+            if cached:
+                mesh_id = cached.value()[0]
+                mat_id = cached.value()[1]
+            else:
+                var mat = renderer.build_native_mesh_material(model.meshes[mi], model)
+                mat_id = renderer.register_material(mat)
+                mesh_id = renderer.register_mesh(model.meshes[mi], mat_id)
+                if mesh_id < 0 or mat_id < 0:
+                    raise Error("Studio could not register model geometry")
+                renderer.authored_model_parts[fingerprint] = (mesh_id, mat_id)
+            meshes.append(mesh_id)
+            materials.append(mat_id)
+        for ni in range(len(model.nodes)):
+            ref node = model.nodes[ni]
+            var lt = LocalTransform(node.translation, node.rotation, node.scale)
+            var stamp = BlobWriter()
+            lt.write_bin(stamp)
+            var authored = fnv64(stamp.data)
+            var par = parents[ni]
+            var parent_key = model.nodes[par].name.copy() if par >= 0 else String("")
+            var existing = old.pop(node.name, -1)
+            var label = node.display_name.copy() if node.display_name.byte_length() > 0 else node.name.copy()
+            var slot = existing if existing >= 0 else self._spawn_model_node(label, lt)
+            var e = self.resolve_entity(slot)
+            var marker = self.app.world.get_ptr[StudioModelSource](e)
+            var reparent = not marker or marker.value()[].parent_key != parent_key
+            var update_transform = not marker or marker.value()[].authored_transform != authored or reparent
+            if marker and marker.value()[].authored_label != label:
+                var meta = self.app.world.get_ptr_mut[StudioEntityMetaComponent](e)
+                if meta and meta.value()[].name == marker.value()[].authored_label:
+                    meta.value()[].name = label.copy()
+            if reparent and self.parent_of(slot) >= 0:
+                _ = clear_parent(self.app.world, e)
+            if update_transform:
+                _ = self.app.world.insert[LocalTransform](e, lt)
+            _ = self.app.world.insert[StudioModelSource](e, StudioModelSource("", 0, node.name.copy(), parent_key^, authored, "", owner_id, label^))
+            var mesh_id = meshes[node.mesh] if node.mesh >= 0 else -1
+            var mat_id = materials[node.mesh] if node.mesh >= 0 else -1
+            self._bind_model_mesh(e, mesh_id, mat_id)
+            if len(linked_copies) > 0:
+                bindings[node.name] = (mesh_id, mat_id)
+            slots.append(slot)
+            change_parent.append(reparent)
+        for ni in range(len(model.nodes)):
+            if change_parent[ni]:
+                var parent = slots[parents[ni]] if parents[ni] >= 0 else root
+                if not set_parent(self.app.world, self.resolve_entity(slots[ni]), self.resolve_entity(parent)):
+                    raise Error("Could not parent model placement " + model.nodes[ni].name)
+        # Duplicating an individual placement makes another use of its authored geometry.
+        # Keep the artist's independent name, parent and transform when refreshing that copy.
+        for id in linked_copies:
+            var e = self.resolve_entity(id)
+            var marker = self.app.world.get_ptr[StudioModelSource](e)
+            var binding = bindings.get(marker.value()[].key)
+            if binding:
+                self._bind_model_mesh(e, binding.value()[0], binding.value()[1])
+            else:
+                _ = self._despawn_entity_raw(id)
+        for stale in old.values():
+            _ = self._despawn_entity_raw(stale)
+        self._prune_selection()
+        self.bump_scene_version()
+
+    def _rebake_saved_models(mut self) raises:
+        var ids = self.entity_ids()
+        for id in ids:
+            var src = self.app.world.get_ptr[StudioModelSource](self.resolve_entity(id))
+            if src and src.value()[].source.byte_length() > 0:
+                var result = evaluate_model_source(src.value()[].source, src.value()[].resolution, 40)
+                self._install_model_nodes(id, result.model)
+
     def spawn_entity(
         mut self,
         name: String,
@@ -9669,6 +9984,17 @@ struct FlintStudioState(Movable):
             lt.translation = Vec3(Float32(0.5), Float32(0.0), Float32(0.0))
             _ = self.app.world.insert[LocalTransform](root, lt)
         self._ensure_editor_ids()
+        var new_owners = Dict[UInt64, UInt64]()
+        for k in range(len(copies)):
+            var saved = self.app.world.get_ptr[StudioModelSource](copies[k])
+            if saved and saved.value()[].source.byte_length() > 0:
+                new_owners[self.editor_id_of(slots[k])] = self.editor_id_of(Int(copies[k].index))
+        for k in range(len(copies)):
+            var saved = self.app.world.get_ptr_mut[StudioModelSource](copies[k])
+            if saved and saved.value()[].owner_editor_id != 0:
+                var owner = new_owners.get(saved.value()[].owner_editor_id)
+                if owner:
+                    saved.value()[].owner_editor_id = owner.value()
         return Int(root.index)
 
     def duplicate_entity(mut self, entity_id: Int, record_undo: Bool = True) -> Int:
@@ -10080,7 +10406,25 @@ struct FlintStudioState(Movable):
         var old_mo = self.app.world.get_ptr[MaterialOverrideComponent](e)
         if old_mo:
             new_mo.material_ref = old_mo.value()[].material_ref.copy()
-        _ = self.app.world.insert[MaterialOverrideComponent](e, new_mo^)
+        var write_override = True
+        if self.app.world.has[StudioModelSource](e):
+            # Editing a name or transform must not turn a renderer-local material index
+            # into an authored override. A numeric style edit inherits the model's base.
+            ref previous = self.entities[entity_id]
+            write_override = (
+                Bool(old_mo) or updated.material_id != previous.material_id
+                or (updated.base_color - previous.base_color).length_squared() > 0
+                or (updated.emissive - previous.emissive).length_squared() > 0
+                or updated.roughness != previous.roughness or updated.metallic != previous.metallic
+                or updated.opacity != previous.opacity or updated.alpha_cutoff != previous.alpha_cutoff
+                or updated.clearcoat != previous.clearcoat or updated.clearcoat_roughness != previous.clearcoat_roughness
+                or updated.sheen != previous.sheen or updated.subsurface != previous.subsurface
+                or updated.material_override_enabled != previous.material_override_enabled
+            )
+            if updated.material_id == previous.material_id and (not old_mo or old_mo.value()[].material_id < 0):
+                new_mo.material_id = -1
+        if write_override:
+            _ = self.app.world.insert[MaterialOverrideComponent](e, new_mo^)
 
         var bvh_s = -1
         var old_meta = self.app.world.get_ptr[StudioEntityMetaComponent](e)
@@ -13258,6 +13602,14 @@ struct FlintStudioState(Movable):
 
     def poll_code_build(mut self) -> Bool:
         """Advances a running Build & Reload. Returns True on the frame the build finished."""
+        if len(self.art_jobs.jobs) > 0:
+            var ended = self.art_jobs.poll_all()
+            for jid in ended:
+                var idx = self.art_jobs.find_index(jid)
+                if idx >= 0:
+                    if self.art_jobs.jobs[idx].state != JOB_SUCCEEDED:
+                        self.push_toast("Art tool exited: " + self.art_jobs.jobs[idx].output_text(), 2, 4)
+                    _ = self.art_jobs.jobs.pop(idx)
         if self.code_build_id < 0:
             return False
         _ = self.code_build_jobs.poll_all()

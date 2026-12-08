@@ -11,7 +11,7 @@ Provides `PANEL_FLOOK_DRAWER` (`"Lookdev"`) in Studio's `WORKSPACE_LOOKDEV` & `W
     `exposure_bias`) and 1-click Save/Load `.flook` file actions.
 """
 from std.collections import List
-from std.math import isfinite, max, min
+from std.math import abs, isfinite, max, min
 from flint.app.engine_app import Resource
 from flint.assets.json_write import json_quote
 from flint.core.math import Vec3
@@ -164,6 +164,29 @@ struct FlookDrawerState(Copyable, Movable, Resource):
         self.wipe_enabled = enabled
         if x_norm >= Float32(0.0) and isfinite(x_norm):
             self.wipe_x_norm = max(Float32(0.0), min(Float32(1.0), x_norm))
+
+    def active_split_x_norm(self) -> Float32:
+        """Returns normalized viewport split curtain X in `[0, 1]` when A/B wipe is active, else `-1`."""
+        if not self.wipe_enabled:
+            return Float32(-1.0)
+        return max(Float32(0.0), min(Float32(1.0), self.wipe_x_norm))
+
+    def describe_ab_delta(self) -> String:
+        """Summarizes real lookdev parameter deltas between `before_profile` (A) and `profile` (B)."""
+        var out = String()
+        if self.profile.tonemapper != self.before_profile.tonemapper:
+            out += "TM:" + self.before_profile.tonemapper + "->" + self.profile.tonemapper
+        if self.profile.config.flags != self.before_profile.config.flags:
+            if out.byte_length() > 0:
+                out += " | "
+            out += "FX:0x" + String(Int(self.profile.config.flags))
+        if abs(self.profile.shadow_tint_strength - self.before_profile.shadow_tint_strength) > Float32(1.0e-3):
+            if out.byte_length() > 0:
+                out += " | "
+            out += "Tint:" + String(Int(self.profile.shadow_tint_strength * Float32(100.0))) + "%"
+        if out.byte_length() == 0:
+            return "No delta"
+        return out^
 
     def select_preset(mut self, preset_idx: Int):
         var idx = max(0, min(FLOOK_PRESET_COUNT - 1, preset_idx))
@@ -406,11 +429,11 @@ def draw_flook_viewport_wipe_overlay(
         split_x = vp.x + state.wipe_x_norm * vp.w
         moved = True
 
-    # Subtle stylized tint preview wash on the RIGHT ("After") side of the split curtain
+    # Crisp A/B split curtain bounds + live profile delta badge (no fake tinted overlay wash!)
     var right_w = max(Float32(0.0), vp.right() - split_x)
     if right_w > Float32(2.0):
-        var wash_col = rgba8_with_alpha(flook_preset_swatch(state.active_preset), 22)
-        dl.add_rect(split_x, vp.y, right_w, vp.h, wash_col)
+        dl.add_rect(split_x, vp.y, right_w, Float32(2.0), rgba8_with_alpha(theme.accent_primary, 180))
+        dl.add_rect(split_x, vp.bottom() - Float32(2.0), right_w, Float32(2.0), rgba8_with_alpha(theme.accent_primary, 180))
 
     # Glowing vertical curtain divider + central circular grip handle
     dl.add_rect(split_x - Float32(1.5), vp.y, Float32(3.0), vp.h, theme.accent_primary)
@@ -418,13 +441,17 @@ def draw_flook_viewport_wipe_overlay(
     dl.add_circle(split_x, cy, Float32(12.0), rgba8_with_alpha(theme.accent_primary, 65))
     dl.add_circle(split_x, cy, Float32(8.0), theme.l2_card, Float32(2.0), theme.accent_primary)
 
-    # Floating A / B pill labels
+    # Floating A / B pill labels + live delta readout
     var lbl_y = vp.y + Float32(42.0)
     if split_x - vp.x > Float32(96.0):
         dl.add_rect(vp.x + Float32(10.0), lbl_y, Float32(86.0), Float32(20.0), rgba8_with_alpha(theme.l0_canvas, 210), Float32(4.0), Float32(1.0), theme.border_subtle)
         _fk_draw_text(dl, font_slot, font, "A: " + state.before_profile.name, vp.x + Float32(16.0), lbl_y + Float32(4.0), Float32(9.5), theme.text_secondary)
     if right_w > Float32(100.0):
-        dl.add_rect(split_x + Float32(10.0), lbl_y, Float32(92.0), Float32(20.0), rgba8_with_alpha(theme.l0_canvas, 210), Float32(4.0), Float32(1.0), theme.accent_primary)
+        dl.add_rect(split_x + Float32(10.0), lbl_y, Float32(118.0), Float32(20.0), rgba8_with_alpha(theme.l0_canvas, 210), Float32(4.0), Float32(1.0), theme.accent_primary)
         _fk_draw_text(dl, font_slot, font, "B: " + state.profile.name, split_x + Float32(16.0), lbl_y + Float32(4.0), Float32(9.5), theme.accent_primary)
+        var delta_s = state.describe_ab_delta()
+        if right_w > Float32(150.0):
+            dl.add_rect(split_x + Float32(10.0), lbl_y + Float32(24.0), Float32(140.0), Float32(18.0), rgba8_with_alpha(theme.l0_canvas, 195), Float32(4.0), Float32(1.0), theme.border_subtle)
+            _fk_draw_text(dl, font_slot, font, delta_s, split_x + Float32(16.0), lbl_y + Float32(28.0), Float32(8.5), theme.text_muted)
 
     return moved

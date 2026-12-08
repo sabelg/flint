@@ -50,6 +50,11 @@ def crossfade_clip(draw: Int, name: StaticString, seconds: Float32, loop: Bool =
     ) != 0
 
 
+def seek_clip(draw: Int, seconds: Float32) -> Bool:
+    """Sample the active clip at the simulation time on the next render."""
+    return external_call["flint_seek_clip", Int32](Int32(draw), seconds) != 0
+
+
 def set_clip_rate(draw: Int, rate: Float32) -> Bool:
     """Scale sampled clip time for this instance; transitions still use wall time."""
     return external_call["flint_set_clip_rate", Int32](Int32(draw),rate)!=0

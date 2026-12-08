@@ -306,6 +306,9 @@ def meshlet_cull_shader() -> List[UInt32]:
     # Skip alpha-masked instances (`bit 17` of `w39`); they draw in the dedicated Two-Bucket alpha-cutout pass!
     var inst_w39 = s.load_word(b_instances, s.iadd(inst_base, s.uint(39)))
     s.return_if(s.ine(s.bit_and(inst_w39, s.uint(0x00020000)), s.uint(0)))
+    # Check `bit 16` of `w34` (`is_skinned`): skeletal deformation can move vertices outside bind-pose bounds & normal cones!
+    var inst_w34 = s.load_word(b_instances, s.iadd(inst_base, s.uint(34)))
+    var is_skinned = s.ine(s.bit_and(inst_w34, s.uint(0x00010000)), s.uint(0))
     var ml_base = s.imul(ml_id, s.uint(12))
     var lcx = s.load_float(b_meshlets, ml_base)
     var lcy = s.load_float(b_meshlets, s.iadd(ml_base, s.uint(1)))
@@ -321,7 +324,9 @@ def meshlet_cull_shader() -> List[UInt32]:
 
     var uscale = s.load_float(b_instances, s.iadd(inst_base, s.uint(35)))
     var wc = emit_mat4_mul_point(s, b_instances, inst_base, lcx, lcy, lcz)
-    var wrad = s.fmul(lrad, uscale)
+    var wrad_base = s.fmul(lrad, uscale)
+    # Conservatively inflate skinned meshlet bounding spheres so animated limbs never pop at frustum/Hi-Z edges
+    var wrad = s.select_f(is_skinned, s.nmax(s.fmul(wrad_base, s.float(2.5)), s.fmul(uscale, s.float(1.5))), wrad_base)
 
     var cam_x = s.load_float(b_globals, s.uint(32))
     var cam_y = s.load_float(b_globals, s.uint(33))
@@ -370,8 +375,13 @@ def meshlet_cull_shader() -> List[UInt32]:
     var too_fine = s.logical_and(s.flt(parent_err, s.float(65000.0)), s.fge(e_max, parent_err))
     s.return_if(s.logical_or(too_coarse, too_fine))
 
-    # 1. Backface normal-cone cull
-    s.begin_if(s.logical_and(s.logical_and(s.logical_not(ortho), s.ine(enable_cone, s.uint(0))), s.flt(cone_sin, s.float(1.5))))
+    # 1. Backface normal-cone cull (bypassed for skinned instances whose triangles rotate away from bind-pose cones)
+    s.begin_if(
+        s.logical_and(
+            s.logical_and(s.logical_not(ortho), s.logical_not(is_skinned)),
+            s.logical_and(s.ine(enable_cone, s.uint(0)), s.flt(cone_sin, s.float(1.5))),
+        )
+    )
     var waxis_raw = emit_mat4_mul_dir(s, b_instances, inst_base, lax, lay, laz)
     var waxis = emit_vec3_normalize(s, waxis_raw[0], waxis_raw[1], waxis_raw[2])
     var cdot = emit_vec3_dot(s, rx, ry, rz, waxis[0], waxis[1], waxis[2])

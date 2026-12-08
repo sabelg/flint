@@ -19,6 +19,12 @@ Build from the Flint repository root with `bash tools/flint.sh sketch examples/s
 
 Flint builds the iron ribs, clock gate, shop counters, keeper and articulated surveyor from editable Mojo geometry. The source archive includes the finished textures. For the progressive gallery build use `FLINT_PLANAR_TEXTURES=1 FLINT_MOBILE_TEXTURE_CAP=1024` and replace `--web` with `--web-hosted`.
 
+### Check the probe contact
+
+Open the exported page with `?flint-contact=1&flint-contact-preset=junction-probe`. Choose a socket, scrub the ten-second cycle, and use **Jump to worst frame** to see the largest distance between the marked attachment points. The middle socket is seated twice per cycle. Set **Move test bus along Z (mm)** to 5 and select **Check contact** to see the shifted rack fail a 1 mm tolerance. Set the offset to zero to restore the rack. **Save review** writes the measurements, tolerance, points and offset to JSON. **Open saved review** restores the settings and measures them again against the matching export.
+
+For another baked sketch, open its export with `?flint-contact=1`, pick the two surface points, and enter inclusive, zero-based seated frame ranges. Measurements use rigid part transforms and local coordinates in meters. For a procedural live sketch, return a `contactReview` object from the presentation's `mount` with the frame count (`frames`), sampling rate (`fps`), and a `pose(seconds)` callback that sets the animation to an absolute time. This sketch's [presentation](main.web.html) supplies three optional named presets and uses the same [job animation](garden_jobs.mojo) as the walk-through.
+
 The court uses photographed stone, incised enamel and an HDR lighting probe from a real greenhouse. Sources and rebuild instructions are in [Surface photography](SURFACES.md). The storefront uses an original AI-generated architectural plate mapped onto its 3D wall. The playable figures, plants, stalls and ironwork have modeled depth.
 
 The leaf atlas uses CC0 photographs from Poly Haven. Rebuild it with `botanical_atlas.py` and Pillow. The labeled gauge, service plate and serial markings can be rebuilt with `instruments.py`. [Fern 02](https://polyhaven.com/a/fern_02) · [Periwinkle Plant](https://polyhaven.com/a/periwinkle_plant)

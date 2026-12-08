@@ -622,3 +622,36 @@ _ = stage.play_clip(hero, "Acting")
 ```
 
 One camera estimates body joint rotations and movement across the image plane. Finger articulation, facial expressions, audio and forward travel are outside this mode. For long tracking gaps the exporter keeps the longest continuous section.
+
+## Reviewing and rendering a Director camera shot
+
+Save the scene as a GLB with named nodes and the camera move as a Studio v2 `.flseq`. A render job names those two files and can override a node's local translation. Keep the original job and save revisions as separate JSON files. File paths in a job resolve relative to the job itself.
+
+Use `director.render_sequence` from Studio MCP with `job`, a new workspace-relative `output` directory, and a zero-based `frame` for a review PNG. Omit `frame` to render the complete shot. The call returns the artifact path and render receipt when finished. Studio jobs read embedded GLBs and assets inside the project workspace. On the CLI, `bash tools/flint.sh render-sequence JOB.json OUTPUT --sample 0 48 96` returns numbered PNGs for the specified frames. Omit `--sample` for the complete PNG sequence and H.264 preview. Install FFmpeg on PATH or set `FFMPEG` to its executable. Use `--frames-only` for an image sequence without an encoder.
+
+Both paths sample the same Flint Director camera track in the native Stage3D renderer. Jobs support one active camera track, keyed entity transforms, named placements, mood, sun, HDR environment and exposure. Bind each active entity track to a distinct GLB node using its integer target ID, for example `"bindings": [{"target": 1, "node": "Raven"}]`. Each transform key sets the local translation and scale in `v` and optional Euler angles in degrees in `rot`. A static placement and an animated transform must address different nodes. The render runs in a separate process. Other live Studio scene edits must be saved into the job's inputs to appear in the render. The agent can compare two jobs at the same frame, then check the model from a second camera. See the [Alder Pass pilot](../examples/sketches/alder_pass/README.md).
+
+## Review a shot in Studio
+
+Open **Timeline → Review this shot** or run `bash tools/flint.sh art-review ui` from the project directory. The desk opens in a local browser. Choose a render job with an embedded GLB and a saved Director sequence, then choose a reference movie or still image. Checkpoints default to the first, middle and last frame. Alder Pass also has a production review at frames **0, 106 and 215**.
+
+Pin the settings and render the checkpoints. Drag the frame control to scrub both images in shot time, and the comparison wipe to inspect their edges. A shorter movie holds its last frame. The Alder depth finish uses the sequence frame rate and baked scene transforms. Choose the native finish for animated Director bindings.
+
+**Approve proof** records the reviewed input and tool hashes. **Render full take** checks the approval, renders from frame zero in sequence order and encodes an MP4. The full-take scrubber shows the finished frame and its matched reference. Camera, reference, resolution and Alder village placement stay pinned across revisions. Starting another pin set requires the replace-pins control. Revising the finish clears approval and lets you compare against the previous approved checkpoints where frame numbers overlap.
+
+The desk saves project state in `build/art-review/session.json`. Native frames, finished frames and decoded references have independent checksum manifests. A grade-only change can reuse identical native captures. The master has a separate native history from the checkpoint run. After an interruption, run the action again to reuse completed stages. The CLI requires FFmpeg with libx264 on PATH, via `FFMPEG` or via `build/art-tools/ffmpeg`. The native workers build on first use.
+
+```bash
+bash tools/flint.sh art-review pin examples/sketches/alder_pass/natural-light.json /path/to/reference.mp4 --look natural --frames 0 106 215
+bash tools/flint.sh art-review proof
+bash tools/flint.sh art-review approve <reviewed-proof-id>
+bash tools/flint.sh art-review render <reviewed-proof-id>
+```
+
+**Terrain & materials** previews ridge, valley width, canopy, mist and moss changes under a saved Alder camera. The seed controls the moss colony pattern. Choose a layer to inspect the mask. **Use in pinned shot** creates a new editable GLB and job for the natural-light take. Rendering checkpoints updates its review. The Fern Exchange material control produces a fixed-light conservatory preview, oxidation mask, albedo and ORM maps. Reopen a saved variation from the selector or use its saved recipe with `python3 tools/art_landscape.py --help`.
+
+**Timeline → Check animated contact** opens the desk's exported-scene picker. Enter the path to a Flint interactive HTML export and an optional preset. In the viewer, select two rigid attachment points, mark seated intervals and jump to the worst frame. The Fern Exchange export includes the `junction-probe` preset. For a Director job, supply a project-specific contact check in Shot settings or pass `--contact spec.json` to `art-review pin`. Local points are in metres, frame ranges are inclusive and tolerance is in millimetres. The native check evaluates the bound scene and sequencer and records the sampled gaps. Alder Pass runs its trail-rock clearance check.
+
+**Inspector → Edit this part** opens named placement, pattern, part and material edits for a selected Flint model instance. Preview the affected placements and both proof images before applying. Studio undo, redo and scene saving use the existing model transaction.
+
+**Welcome → Repaint a miniature car** starts the first art exercise. Click the car to change its paint and use F6 to control the turntable. The same exercise runs with `bash tools/flint.sh first-art-edit`.

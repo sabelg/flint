@@ -199,11 +199,18 @@ struct PerceptionPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
         var b_s = app.world.bit_for[StimulusComponent]()
         var b_gt = app.world.bit_for[GlobalTransform]()
         var b_lt = app.world.bit_for[LocalTransform]()
+        var r_reads = List[UInt64]()
+        r_reads.append(FrameTime.RESOURCE_ID)
+        r_reads.append(PhysicsWorld.RESOURCE_ID)
+        var r_writes = List[UInt64]()
+        r_writes.append(PerceptionResource.RESOURCE_ID)
         _ = app.add_system(
             STAGE_UPDATE,
             "flint.ai.perception",
             _sys_ai_perception,
             reads=b_s.union(b_gt).union(b_lt),
             writes=b_p,
-            exclusive=True,
+            exclusive=False,
+            res_reads=r_reads,
+            res_writes=r_writes,
         )

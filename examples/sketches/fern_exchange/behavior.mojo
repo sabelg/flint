@@ -134,6 +134,13 @@ def near()->Bool:
 @export("flint_control")
 def control(key: Int32,value: Float32) abi("C"):
     init()
+    # The contact review seeks the same absolute-time job pose as the live city.
+    if key==14:
+        run_garden_job(6,room_center(6),value)
+        return
+    if key==15:
+        set_position(find_draw("Induction test bus"),4.94,.38,room_center(6)+1.77+value)
+        return
     if key==8:
         state_set(INSPECT,0)
         return

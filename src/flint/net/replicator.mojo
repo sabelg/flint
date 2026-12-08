@@ -11,7 +11,7 @@ Implements:
   `REPL_EXTRA_SLOTS` extra POD payload slots (`set_extra`) sent whole-slot only when their bytes
   changed vs. the client's acked baseline.
 """
-from std.collections import List
+from std.collections import Dict, List
 from std.math import abs, floor, max, min
 from flint.core.detsort import mix64, stable_order
 from flint.core.math import Quat, Vec3
@@ -157,23 +157,42 @@ struct _QuantizedEntitySnap(Copyable, ImplicitlyCopyable, Movable):
 
 
 struct _ClientBaselineSlot(Movable):
+    """Sparse AOI baseline slot storing ONLY entities known to this client (cuts 200-player
+    baseline memory from ~4.19 GB dense to <40 MB sparse)."""
     var valid: Bool
     var seq: UInt16
-    var entities: List[_QuantizedEntitySnap]
+    var entities: Dict[Int, _QuantizedEntitySnap]
     var known_eids: List[Int]
 
     def __init__(out self, max_entities: Int):
+        _ = max_entities
         self.valid = False
         self.seq = 0
-        self.entities = List[_QuantizedEntitySnap](
-            length=max_entities, fill=_QuantizedEntitySnap()
-        )
-        self.known_eids = List[Int](capacity=min(64, max_entities))
+        self.entities = Dict[Int, _QuantizedEntitySnap]()
+        self.known_eids = List[Int]()
+
+    @always_inline
+    def get_snap(self, eid: Int) -> _QuantizedEntitySnap:
+        var opt = self.entities.get(eid)
+        if opt:
+            return opt.value()
+        return _QuantizedEntitySnap()
+
+    @always_inline
+    def is_known(self, eid: Int) -> Bool:
+        var opt = self.entities.get(eid)
+        return opt.value().known if opt else False
+
+    @always_inline
+    def set_snap(mut self, eid: Int, snap: _QuantizedEntitySnap):
+        self.entities[eid] = snap
+
+    @always_inline
+    def remove_snap(mut self, eid: Int):
+        _ = self.entities.pop(eid, _QuantizedEntitySnap())
 
     def clear_sparse(mut self):
-        for i in range(len(self.known_eids)):
-            var eid = self.known_eids[i]
-            self.entities[eid] = _QuantizedEntitySnap()
+        self.entities.clear()
         self.known_eids.clear()
 
 
@@ -467,6 +486,12 @@ struct SnapshotReplicator(Movable):
     var server_time_ms: Float64
     var extra_data: List[List[UInt8]]
     var extra_vers: List[UInt16]
+    # Per-client & global token-bucket bandwidth caps (0.0 = uncapped)
+    var per_client_bps_cap: Float64
+    var global_bps_cap: Float64
+    var client_tokens: List[Float64]
+    var global_tokens: Float64
+    var packets_rate_limited: Int
 
     def __init__(
         out self,
@@ -528,6 +553,35 @@ struct SnapshotReplicator(Movable):
         # Allocated on the first `set_extra` (`_ensure_extras`): most games never use extra slots.
         self.extra_data = List[List[UInt8]]()
         self.extra_vers = List[UInt16]()
+        self.per_client_bps_cap = 0.0
+        self.global_bps_cap = 0.0
+        self.client_tokens = List[Float64](length=self.max_clients, fill=0.0)
+        self.global_tokens = 0.0
+        self.packets_rate_limited = 0
+
+    def set_bandwidth_cap(
+        mut self, per_client_bytes_per_sec: Float64, global_bytes_per_sec: Float64 = 0.0
+    ):
+        """Enables token-bucket rate limiting (`<= 0.0` disables that cap). Starts with a 1-packet burst."""
+        self.per_client_bps_cap = max(0.0, per_client_bytes_per_sec) if _rep_is_finite64(per_client_bytes_per_sec) else 0.0
+        self.global_bps_cap = max(0.0, global_bytes_per_sec) if _rep_is_finite64(global_bytes_per_sec) else 0.0
+        var init_c = max(Float64(self.max_packet_bytes), self.per_client_bps_cap * 0.25)
+        for i in range(len(self.client_tokens)):
+            self.client_tokens[i] = init_c
+        self.global_tokens = max(Float64(self.max_packet_bytes), self.global_bps_cap * 0.25)
+
+    def advance_bandwidth_budget(mut self, dt_sec: Float64):
+        """Refills per-client & global token buckets by `dt_sec` (capped at 0.25 s burst)."""
+        if not _rep_is_finite64(dt_sec) or dt_sec <= 0.0:
+            return
+        if self.per_client_bps_cap > 0.0:
+            var c_max = max(Float64(self.max_packet_bytes), self.per_client_bps_cap * 0.25)
+            var c_add = self.per_client_bps_cap * dt_sec
+            for i in range(len(self.client_tokens)):
+                self.client_tokens[i] = min(c_max, self.client_tokens[i] + c_add)
+        if self.global_bps_cap > 0.0:
+            var g_max = max(Float64(self.max_packet_bytes), self.global_bps_cap * 0.25)
+            self.global_tokens = min(g_max, self.global_tokens + self.global_bps_cap * dt_sec)
 
     def _ensure_extras(mut self):
         if len(self.extra_vers) > 0:
@@ -794,6 +848,12 @@ struct SnapshotReplicator(Movable):
         """Builds one delta-compressed, priority-budgeted snapshot packet (`<= max_packet_bytes`)."""
         if client_id < 0 or client_id >= self.max_clients:
             return (UInt16(0), List[UInt8]())
+        if self.per_client_bps_cap > 0.0 and self.client_tokens[client_id] < Float64(16.0):
+            self.packets_rate_limited += 1
+            return (UInt16(0), List[UInt8]())
+        if self.global_bps_cap > 0.0 and self.global_tokens < Float64(16.0):
+            self.packets_rate_limited += 1
+            return (UInt16(0), List[UInt8]())
 
         var snap_seq = self.clients[client_id].next_snap_seq
         self.clients[client_id].next_snap_seq = UInt16(
@@ -845,7 +905,7 @@ struct SnapshotReplicator(Movable):
             var eid = self.candidate_indices[k]
             var cur_q = self.quantized_now[eid]
             var base_q = (
-                self.clients[client_id].baselines[base_slot].entities[eid]
+                self.clients[client_id].baselines[base_slot].get_snap(eid)
                 if has_base
                 else _QuantizedEntitySnap()
             )
@@ -885,9 +945,8 @@ struct SnapshotReplicator(Movable):
             var n_known = len(self.clients[client_id].baselines[base_slot].known_eids)
             for k in range(n_known):
                 var eid = self.clients[client_id].baselines[base_slot].known_eids[k]
-                self.clients[client_id].baselines[new_slot].entities[eid] = (
-                    self.clients[client_id].baselines[base_slot].entities[eid]
-                )
+                var snap_copy = self.clients[client_id].baselines[base_slot].get_snap(eid)
+                self.clients[client_id].baselines[new_slot].set_snap(eid, snap_copy)
                 self.clients[client_id].baselines[new_slot].known_eids.append(eid)
 
         # Encode header (`12` bytes + 2 flag bits = 13-byte min packet):
@@ -920,9 +979,7 @@ struct SnapshotReplicator(Movable):
             if self.writer.byte_length() > self.max_packet_bytes:
                 self.writer.restore(saved_mark)
                 break
-            self.clients[client_id].baselines[new_slot].entities[
-                eid
-            ] = _QuantizedEntitySnap()
+            self.clients[client_id].baselines[new_slot].remove_snap(eid)
             self.clients[client_id].priority_accum[eid] = 0.0
             any_removed = True
             packed_entities += 1
@@ -932,7 +989,7 @@ struct SnapshotReplicator(Movable):
             var mask = self.candidate_masks[eid]
             var cur_q = self.quantized_now[eid]
             var base_q = (
-                self.clients[client_id].baselines[base_slot].entities[eid]
+                self.clients[client_id].baselines[base_slot].get_snap(eid)
                 if has_base
                 else _QuantizedEntitySnap()
             )
@@ -1036,9 +1093,7 @@ struct SnapshotReplicator(Movable):
                 continue
 
             # Commit updated quantized fields into this snapshot's baseline record
-            var was_known = self.clients[client_id].baselines[new_slot].entities[
-                eid
-            ].known
+            var was_known = self.clients[client_id].baselines[new_slot].is_known(eid)
             var updated_b = base_q
             updated_b.known = True
             if (mask & DIRTY_POS) != 0:
@@ -1060,9 +1115,7 @@ struct SnapshotReplicator(Movable):
             if ext_now:
                 updated_b.spawn_key = cur_q.spawn_key
                 updated_b.extra_vers = cur_q.extra_vers
-            self.clients[client_id].baselines[new_slot].entities[
-                eid
-            ] = updated_b
+            self.clients[client_id].baselines[new_slot].set_snap(eid, updated_b)
             if not was_known:
                 self.clients[client_id].baselines[new_slot].known_eids.append(eid)
             self.clients[client_id].priority_accum[eid] = 0.0
@@ -1074,7 +1127,7 @@ struct SnapshotReplicator(Movable):
             var n_k = len(self.clients[client_id].baselines[new_slot].known_eids)
             for k in range(n_k):
                 var eid = self.clients[client_id].baselines[new_slot].known_eids[k]
-                if self.clients[client_id].baselines[new_slot].entities[eid].known:
+                if self.clients[client_id].baselines[new_slot].is_known(eid):
                     self.clients[client_id].baselines[new_slot].known_eids[
                         write_idx
                     ] = eid
@@ -1091,6 +1144,10 @@ struct SnapshotReplicator(Movable):
 
         self.clients[client_id].bytes_sent_total += len(out_bytes)
         self.clients[client_id].packets_sent_total += 1
+        if self.per_client_bps_cap > 0.0:
+            self.client_tokens[client_id] = max(0.0, self.client_tokens[client_id] - Float64(len(out_bytes)))
+        if self.global_bps_cap > 0.0:
+            self.global_tokens = max(0.0, self.global_tokens - Float64(len(out_bytes)))
         return (snap_seq, out_bytes^)
 
 
@@ -1227,7 +1284,7 @@ struct SnapshotClientReceiver(Movable):
             var n_known = len(self.baselines[base_slot].known_eids)
             for k in range(n_known):
                 var eid = self.baselines[base_slot].known_eids[k]
-                self._staging_baseline[eid] = self.baselines[base_slot].entities[eid]
+                self._staging_baseline[eid] = self.baselines[base_slot].get_snap(eid)
                 self._staging_known_eids.append(eid)
         self._decoded_eids.clear()
         self._removed_eids.clear()
@@ -1332,7 +1389,7 @@ struct SnapshotClientReceiver(Movable):
         for i in range(len(self._staging_known_eids)):
             var eid = self._staging_known_eids[i]
             if self._staging_baseline[eid].known:
-                self.baselines[new_slot].entities[eid] = self._staging_baseline[eid]
+                self.baselines[new_slot].set_snap(eid, self._staging_baseline[eid])
                 self.baselines[new_slot].known_eids.append(eid)
 
         if not has_base:

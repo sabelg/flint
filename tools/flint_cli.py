@@ -1022,6 +1022,8 @@ PROJECT_TEMPLATES = (
 PUBLISH_TARGETS = ("web", "pwa", "steamdeck", "appimage", "flatpak", "itch", "windows", "macos", "server")
 CLI_SUBCOMMANDS = ("new", "pkg", "publish", "models", "charpipe", "vfx", "studies", "visualize", "cad", "rig", "game", "meshqa", "pbr", "bench3d", "dxf", "video", "vsix", "relay", "doctor", "sdk-root", "version")
 DELEGATED_FLINT_SH_COMMANDS = (
+    "art-review",
+    "first-art-edit",
     "sketch",
     "studio",
     "mcp",

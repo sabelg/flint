@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TRIPLE = b"wasm32-unknown-unknown"
 TRIPLE_STR = "wasm32-unknown-unknown"
 SCENE_IMPORTS = (
-    "flint_crossfade_clip flint_set_clip_rate flint_set_rotation flint_set_position flint_set_scale flint_set_color "
+    "flint_crossfade_clip flint_seek_clip flint_set_clip_rate flint_set_rotation flint_set_position flint_set_scale flint_set_color "
     "flint_key_down flint_pointer_down flint_pointer_x flint_pointer_y "
     "flint_set_emission flint_set_surface flint_create_mesh flint_set_vertex "
     "flint_set_triangle flint_mesh_vertex_count flint_vertex_component flint_remove_mesh "

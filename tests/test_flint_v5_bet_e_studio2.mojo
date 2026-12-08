@@ -164,6 +164,10 @@ def test_director_dag_allowlists_and_rollback() raises:
     assert_true(role_allows_mcp_tool(ROLE_GAMEPLAY_CODER, "ide.open"))
     assert_true(role_allows_mcp_tool(ROLE_QA_PLAYTESTER, "pie.run_playtest"))
     assert_true(role_allows_mcp_tool(ROLE_QA_PLAYTESTER, "render.capture_multiview"))
+    assert_true(role_allows_mcp_tool(ROLE_QA_PLAYTESTER, "procedural.eval_sdf", "read"))
+    assert_true(role_allows_mcp_tool(ROLE_LOOKDEV_ARTIST, "procedural.eval_sdf", "apply_patch", "material", "roughness"))
+    assert_false(role_allows_mcp_tool(ROLE_LOOKDEV_ARTIST, "procedural.eval_sdf", "apply_patch", "part", "geometry"))
+    assert_false(role_allows_mcp_tool(ROLE_QA_PLAYTESTER, "procedural.eval_sdf", "apply_patch", "material", "roughness"))
     assert_false(role_allows_mcp_tool(ROLE_QA_PLAYTESTER, "ecs.spawn_entity"))
     assert_false(role_allows_mcp_tool(ROLE_QA_PLAYTESTER, "code.build_hot_reload"))
 

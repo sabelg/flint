@@ -356,11 +356,19 @@ struct CameraPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
         var b_gt = app.world.bit_for[GlobalTransform]()
         var b_lt = app.world.bit_for[LocalTransform]()
         if not _has_camera_system(app, STAGE_POST_UPDATE, "flint.camera.brain"):
+            var cam_r_reads = List[UInt64]()
+            cam_r_reads.append(FrameTime.RESOURCE_ID)
+            cam_r_reads.append(PhysicsWorld.RESOURCE_ID)
+            var cam_r_writes = List[UInt64]()
+            cam_r_writes.append(CameraBrainResource.RESOURCE_ID)
+            cam_r_writes.append(RenderWorld.RESOURCE_ID)
             _ = app.add_system(
                 STAGE_POST_UPDATE,
                 "flint.camera.brain",
                 _sys_camera_brain,
                 reads=b_gt.union(b_lt),
                 writes=b_vc,
-                exclusive=True,
+                exclusive=False,
+                res_reads=cam_r_reads,
+                res_writes=cam_r_writes,
             )

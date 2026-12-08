@@ -62,3 +62,16 @@ player.play(0,'160',0,false);player.advance(0);
 player.play(0,'-160',1,false);player.advance(.5);
 close(meshes[0].positions[0],0);close(meshes[0].positions[1],-1);
 console.log('PASS half-turn crossfade, stretch, shear, shortest rotation and interrupted pose continuity');
+
+// A restored task can reposition a finished clip, then drive it from its saved clock.
+player.play(0,'jump',0,false);
+player.advance(1);
+assert.equal(player.setRate(0,0),true);
+assert.equal(player.seek(0,.375),true);
+player.advance(.25);
+assert.equal(meshes[0].positions[0],3);
+assert.equal(player.seek(0,NaN),false);
+assert.equal(player.seek(0,-1),false);
+player.advance(.25);
+assert.equal(meshes[0].positions[0],3);
+console.log('PASS seeking a paused skin clip after completion');

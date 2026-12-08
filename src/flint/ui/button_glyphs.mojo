@@ -1,28 +1,51 @@
 """Button glyphs for keyboard keycap and gamepad prompts (`flint.ui.button_glyphs`).
 
-Maps standard input actions to keyboard keycap labels and controller button shapes
-(Xbox A/B/X/Y or PlayStation symbols, shoulder/trigger pills, d-pad cross, and stick
-rings) rendered via `UiDrawList.add_controller_symbol` and `UiContext.kbd_pill`.
+Maps engine-standard input actions or live `InputMap` bindings to keyboard keycap labels
+and controller button shapes (Xbox A/B/X/Y or PlayStation symbols, shoulder/trigger pills,
+d-pad cross, and stick rings) rendered via `UiDrawList.add_controller_symbol` and
+`UiContext.kbd_pill`.
 """
+from flint.input.input_map import (
+    INPUT_DEV_KBM,
+    INPUT_DEV_SONY,
+    InputMap,
+)
+from flint.platform.input import (
+    PAD_A,
+    PAD_B,
+    PAD_BACK,
+    PAD_DOWN,
+    PAD_LB,
+    PAD_LEFT,
+    PAD_LEFT_STICK,
+    PAD_LT,
+    PAD_RB,
+    PAD_RIGHT,
+    PAD_RT,
+    PAD_START,
+    PAD_UP,
+    PAD_X,
+    PAD_Y,
+)
 
+# Generic engine-standard prompt action IDs (games can also resolve arbitrary actions via `InputMap`).
 comptime ACTION_NONE: Int = -1
 comptime ACTION_JUMP: Int = 0
-comptime ACTION_PUNCH: Int = 1
-comptime ACTION_TEAR: Int = 2
-comptime ACTION_THROW: Int = 3
-comptime ACTION_SLAM: Int = 4
-comptime ACTION_USE: Int = 5
-# (sing, Echo's song, left with her in package 3.21; the ids after it moved down one)
-comptime ACTION_ROAR: Int = 6
-comptime ACTION_SNIFF: Int = 7
-comptime ACTION_SKILLS: Int = 8
+comptime ACTION_PRIMARY: Int = 1
+comptime ACTION_SECONDARY: Int = 2
+comptime ACTION_DODGE: Int = 3
+comptime ACTION_SPRINT: Int = 4
+comptime ACTION_INTERACT: Int = 5
+comptime ACTION_ABILITY_1: Int = 6
+comptime ACTION_ABILITY_2: Int = 7
+comptime ACTION_MENU: Int = 8
 comptime ACTION_PAUSE: Int = 9
 comptime ACTION_CONFIRM: Int = 10
 comptime ACTION_BACK: Int = 11
-comptime ACTION_FORM1: Int = 12
-comptime ACTION_FORM2: Int = 13
-comptime ACTION_FORM3: Int = 14
-comptime ACTION_FORM4: Int = 15
+comptime ACTION_SLOT_1: Int = 12
+comptime ACTION_SLOT_2: Int = 13
+comptime ACTION_SLOT_3: Int = 14
+comptime ACTION_SLOT_4: Int = 15
 comptime ACTION_MOVE: Int = 16
 comptime ACTION_COUNT: Int = 17
 
@@ -54,9 +77,23 @@ comptime SHAPE_STICK: Int = 4
 
 def action_names() -> List[String]:
     return [
-        String("jump"), String("punch"), String("tear"), String("throw"), String("slam"), String("use"),
-        String("roar"), String("sniff"), String("skills"), String("pause"), String("confirm"),
-        String("back"), String("form1"), String("form2"), String("form3"), String("form4"), String("move"),
+        String("jump"),
+        String("primary"),
+        String("secondary"),
+        String("dodge"),
+        String("sprint"),
+        String("interact"),
+        String("ability1"),
+        String("ability2"),
+        String("menu"),
+        String("pause"),
+        String("confirm"),
+        String("back"),
+        String("slot1"),
+        String("slot2"),
+        String("slot3"),
+        String("slot4"),
+        String("move"),
     ]
 
 
@@ -66,73 +103,125 @@ def action_id(name: String) -> Int:
     for index in range(len(names)):
         if names[index] == name:
             return index
+    if name == "use":
+        return ACTION_INTERACT
     return ACTION_NONE
 
 
 def key_label(action: Int) -> String:
-    """The keyboard key bound to an action, as printed on the keycap."""
+    """The default keyboard key bound to a standard engine action, as printed on the keycap."""
     if action == ACTION_JUMP:
         return "Space"
-    if action == ACTION_PUNCH:
-        return "J"
-    if action == ACTION_TEAR:
-        return "F"
-    if action == ACTION_THROW:
-        return "G"
-    if action == ACTION_SLAM:
-        return "K"
-    if action == ACTION_USE:
+    if action == ACTION_PRIMARY:
+        return "LMB"
+    if action == ACTION_SECONDARY:
+        return "RMB"
+    if action == ACTION_DODGE:
+        return "Ctrl"
+    if action == ACTION_SPRINT:
+        return "Shift"
+    if action == ACTION_INTERACT:
         return "E"
-    if action == ACTION_ROAR:
-        return "L"
-    if action == ACTION_SNIFF:
-        return "X"
-    if action == ACTION_SKILLS:
-        return "U"
+    if action == ACTION_ABILITY_1:
+        return "Q"
+    if action == ACTION_ABILITY_2:
+        return "R"
+    if action == ACTION_MENU:
+        return "Tab"
     if action == ACTION_PAUSE or action == ACTION_BACK:
         return "Esc"
     if action == ACTION_CONFIRM:
         return "Enter"
-    if action >= ACTION_FORM1 and action <= ACTION_FORM4:
-        return String(action - ACTION_FORM1 + 1)
+    if action >= ACTION_SLOT_1 and action <= ACTION_SLOT_4:
+        return String(action - ACTION_SLOT_1 + 1)
     if action == ACTION_MOVE:
         return "WASD"
     return "?"
 
 
 def pad_button(action: Int) -> Int:
-    """The controller button bound to an action in src/gameplay/game.mojo."""
+    """The default controller button bound to a standard engine action."""
     if action == ACTION_JUMP or action == ACTION_CONFIRM:
         return BUTTON_A
-    if action == ACTION_BACK:
+    if action == ACTION_BACK or action == ACTION_DODGE:
         return BUTTON_B
-    if action == ACTION_PUNCH:
+    if action == ACTION_PRIMARY:
         return BUTTON_X
-    if action == ACTION_USE:
+    if action == ACTION_INTERACT:
         return BUTTON_Y
-    if action == ACTION_TEAR:
+    if action == ACTION_ABILITY_1:
         return BUTTON_LB
-    if action == ACTION_THROW:
+    if action == ACTION_SECONDARY:
         return BUTTON_RB
-    if action == ACTION_SLAM:
+    if action == ACTION_SPRINT:
         return BUTTON_LT
-    if action == ACTION_ROAR:
+    if action == ACTION_ABILITY_2:
         return BUTTON_RT
-    if action == ACTION_SNIFF:
-        return BUTTON_LEFT_STICK_PRESS
-    if action == ACTION_SKILLS:
+    if action == ACTION_MENU:
         return BUTTON_BACK
     if action == ACTION_PAUSE:
         return BUTTON_START
-    if action == ACTION_FORM1:
+    if action == ACTION_SLOT_1:
         return BUTTON_DPAD_UP
-    if action == ACTION_FORM2:
+    if action == ACTION_SLOT_2:
         return BUTTON_DPAD_RIGHT
-    if action == ACTION_FORM3:
+    if action == ACTION_SLOT_3:
         return BUTTON_DPAD_DOWN
-    if action == ACTION_FORM4:
+    if action == ACTION_SLOT_4:
         return BUTTON_DPAD_LEFT
     return BUTTON_LEFT_STICK
+
+
+def button_from_pad_code(pad_code: Int) -> Int:
+    """Maps a `flint.platform.input.PAD_*` button constant to a `BUTTON_*` glyph constant."""
+    if pad_code == PAD_A:
+        return BUTTON_A
+    if pad_code == PAD_B:
+        return BUTTON_B
+    if pad_code == PAD_X:
+        return BUTTON_X
+    if pad_code == PAD_Y:
+        return BUTTON_Y
+    if pad_code == PAD_LB:
+        return BUTTON_LB
+    if pad_code == PAD_RB:
+        return BUTTON_RB
+    if pad_code == PAD_LT:
+        return BUTTON_LT
+    if pad_code == PAD_RT:
+        return BUTTON_RT
+    if pad_code == PAD_UP:
+        return BUTTON_DPAD_UP
+    if pad_code == PAD_RIGHT:
+        return BUTTON_DPAD_RIGHT
+    if pad_code == PAD_DOWN:
+        return BUTTON_DPAD_DOWN
+    if pad_code == PAD_LEFT:
+        return BUTTON_DPAD_LEFT
+    if pad_code == PAD_LEFT_STICK:
+        return BUTTON_LEFT_STICK_PRESS
+    if pad_code == PAD_START:
+        return BUTTON_START
+    if pad_code == PAD_BACK:
+        return BUTTON_BACK
+    return BUTTON_LEFT_STICK
+
+
+def glyph_from_input_map(
+    input_map: InputMap, action_name: String
+) -> Tuple[Int, String, UInt32]:
+    """Resolves `(shape, label, color_rgb)` dynamically from a game's live `InputMap`."""
+    var pg = input_map.prompt_glyph_for(action_name)
+    if pg.device_kind == INPUT_DEV_KBM:
+        return (SHAPE_KEYCAP, pg.label, pg.color_rgba8 & UInt32(0x00FFFFFF))
+    var sony = pg.device_kind == INPUT_DEV_SONY
+    var btn = button_from_pad_code(pg.symbol_id)
+    var shape = pad_shape(btn)
+    var lbl = pad_label(btn, sony)
+    if lbl.byte_length() == 0 and not sony:
+        lbl = pg.label
+    var col = face_color(btn, sony) if shape == SHAPE_FACE else (pg.color_rgba8 & UInt32(0x00FFFFFF))
+    return (shape, lbl, col)
 
 
 def pad_shape(button: Int) -> Int:
@@ -202,8 +291,7 @@ def glyph_shape(action: Int, pad: Bool) -> Int:
 
 
 def glyph_label(action: Int, pad: Bool, sony: Bool, keys: List[String] = List[String]()) -> String:
-    """`keys` (package 3.15): the keycap labels of remapped keys by action,
-    empty where the default stands (gameplay/bindings.mojo)."""
+    """`keys`: optional per-action keycap label overrides (empty string uses default)."""
     if not pad:
         if action >= 0 and action < len(keys) and keys[action].byte_length() > 0:
             return keys[action]

@@ -22,6 +22,8 @@ struct ModelDeclaration(Movable):
     var line: String
     var evidence: String
     var body_end: Int
+    var dependent_count: Int
+    var placed_instances: Int
 
     def geometry_edit(self, source: String, body: String) raises -> String:
         if self.words[0] != "part" or self.body_end < 0 or not body or body.byte_length() > 65536:
@@ -134,6 +136,7 @@ def read_model_declaration(source: String, kind: String, key: String, offset: In
     var words = List[String]()
     var uses = List[String]()
     var count = 0
+    var placed_instances = 0
     var body = List[String]()
     var body_end = -1
     var in_part = False
@@ -188,6 +191,10 @@ def read_model_declaration(source: String, kind: String, key: String, offset: In
                     linked = True
                 i += 4 if w[i] == "pivot" else (3 if w[i].startswith("uv_") else 2)
         if linked:
+            if kind == "part":
+                if w[0] != "place" and len(w) < 4:
+                    raise Error("malformed pattern count")
+                placed_instances += 1 if w[0] == "place" else _integer(w[3], 1, 2048)
             if count >= offset and count - offset < 16:
                 uses.append(json_quote(w[1]))
             count += 1
@@ -204,4 +211,4 @@ def read_model_declaration(source: String, kind: String, key: String, offset: In
         evidence += ',"members":[' + ",".join(members) + '],"member_count":' + String(n)
     if kind == "part":
         evidence += ',"geometry_source":' + json_quote("\n".join(body))
-    return ModelDeclaration(words^, start, line^, evidence^, body_end)
+    return ModelDeclaration(words^, start, line^, evidence^, body_end, count, placed_instances)

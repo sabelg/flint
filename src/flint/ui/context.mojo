@@ -12,7 +12,7 @@ Emits 100% GPU `UiDrawList` vector primitives (`0` CPU pixel loops!):
     `begin_modal` / `end_modal` with `Tab` & Gamepad D-Pad navigation.
 """
 from std.collections import List, Dict
-from std.math import abs, floor, isfinite, isinf, isnan
+from std.math import abs, floor, isfinite, isinf, isnan, sqrt
 from flint.core.math import Vec3
 from flint.platform.input import (
     InputState,
@@ -429,6 +429,8 @@ struct UiContext(Movable):
     var key_x_pressed: Bool
     var pad_nav_next: Bool
     var pad_nav_prev: Bool
+    var pad_nav_dx: Float32
+    var pad_nav_dy: Float32
     var pad_confirm: Bool
     var pad_cancel: Bool
     var pad_sony: Bool
@@ -587,6 +589,8 @@ struct UiContext(Movable):
         self.key_x_pressed = False
         self.pad_nav_next = False
         self.pad_nav_prev = False
+        self.pad_nav_dx = Float32(0.0)
+        self.pad_nav_dy = Float32(0.0)
         self.pad_confirm = False
         self.pad_cancel = False
         self.pad_sony = False
@@ -961,8 +965,14 @@ struct UiContext(Movable):
                 self.ime_widget_name = ""
         self._prev_input_ime_active = input.ime_active
 
-        var pd_down = input.gamepad_pressed(0, PAD_DOWN) or input.gamepad_pressed(0, PAD_RIGHT)
-        var pd_up = input.gamepad_pressed(0, PAD_UP) or input.gamepad_pressed(0, PAD_LEFT)
+        var p_up = input.gamepad_pressed(0, PAD_UP)
+        var p_down = input.gamepad_pressed(0, PAD_DOWN)
+        var p_left = input.gamepad_pressed(0, PAD_LEFT)
+        var p_right = input.gamepad_pressed(0, PAD_RIGHT)
+        var pd_down = p_down or p_right
+        var pd_up = p_up or p_left
+        self.pad_nav_dx = (Float32(1.0) if p_right else Float32(0.0)) - (Float32(1.0) if p_left else Float32(0.0))
+        self.pad_nav_dy = (Float32(1.0) if p_down else Float32(0.0)) - (Float32(1.0) if p_up else Float32(0.0))
         self.pad_nav_next = pd_down
         self.pad_nav_prev = pd_up
         self.pad_confirm = input.gamepad_pressed(0, PAD_A)
@@ -1102,9 +1112,28 @@ struct UiContext(Movable):
         if self.ime_active and self.ime_widget_id != 0 and (not self._ime_widget_seen or self.focused_id != self.ime_widget_id):
             self.cancel_ime()
 
-        var step_next = (self.key_tab_pressed and not self.key_shift) or self.pad_nav_next
-        var step_prev = (self.key_tab_pressed and self.key_shift) or self.pad_nav_prev
-        if (step_next or step_prev) and not self.ime_active:
+        var tab_next = self.key_tab_pressed and not self.key_shift
+        var tab_prev = self.key_tab_pressed and self.key_shift
+        var has_pad_2d = self.pad_nav_dx != Float32(0.0) or self.pad_nav_dy != Float32(0.0)
+        if has_pad_2d and not self.ime_active:
+            var moved_2d = self.focus_move_2d(self.pad_nav_dx, self.pad_nav_dy)
+            if moved_2d == 0:
+                ref ring = self.modal_focusables if modal_was_open else self.bg_focusables
+                var n = len(ring)
+                if n > 0:
+                    var cur_idx = -1
+                    for i in range(n):
+                        if ring[i] == self.focused_id:
+                            cur_idx = i
+                            break
+                    var step_fwd = self.pad_nav_next
+                    if cur_idx < 0:
+                        self.focused_id = ring[0] if step_fwd else ring[n - 1]
+                    elif step_fwd:
+                        self.focused_id = ring[(cur_idx + 1) % n]
+                    else:
+                        self.focused_id = ring[(cur_idx - 1 + n) % n]
+        elif (tab_next or tab_prev) and not self.ime_active:
             ref ring = self.modal_focusables if modal_was_open else self.bg_focusables
             var n = len(ring)
             if n > 0:
@@ -1114,8 +1143,8 @@ struct UiContext(Movable):
                         cur_idx = i
                         break
                 if cur_idx < 0:
-                    self.focused_id = ring[0] if step_next else ring[n - 1]
-                elif step_next:
+                    self.focused_id = ring[0] if tab_next else ring[n - 1]
+                elif tab_next:
                     self.focused_id = ring[(cur_idx + 1) % n]
                 else:
                     self.focused_id = ring[(cur_idx - 1 + n) % n]
@@ -1445,6 +1474,69 @@ struct UiContext(Movable):
             self.bg_focusables.append(wid)
         if allow_auto_focus and self.focused_id == 0 and not self._blocked_by_modal():
             self.focused_id = wid
+
+    def register_focusable_rect(mut self, wid: UInt64, rect: RectF, allow_auto_focus: Bool = True):
+        """Registers a focusable widget ID together with its screen-space rect for 2D gamepad navigation."""
+        self._register_focusable(wid, allow_auto_focus=allow_auto_focus)
+        self.cached_rects[wid] = rect
+        self.cached_rect_epochs[wid] = self.frame_epoch
+
+    def focus_move_2d(mut self, dx: Float32, dy: Float32) -> UInt64:
+        """Moves keyboard/gamepad focus to the best 2D spatial neighbor along `(dx, dy)`.
+
+        Uses a cone-weighted forward + perpendicular score (`proj + 2.5 * |perp|`) over all
+        active focusable rects in the requested half-plane. Returns the newly focused widget ID,
+        or `0` if no spatial candidate exists in that direction.
+        """
+        var mag2 = dx * dx + dy * dy
+        if not isfinite(mag2) or mag2 <= Float32(1.0e-6):
+            return UInt64(0)
+        var inv_mag = Float32(1.0) / sqrt(mag2)
+        var ux = dx * inv_mag
+        var uy = dy * inv_mag
+
+        var modal_open = len(self.modal_focusables) > 0 or self.active_modal_id != 0
+        ref ring = self.modal_focusables if modal_open else self.bg_focusables
+        var n = len(ring)
+        if n == 0:
+            return UInt64(0)
+
+        var cur_opt = self.cached_rects.get(self.focused_id)
+        if not cur_opt:
+            self.focused_id = ring[0]
+            self.focus_visible = True
+            return self.focused_id
+        var cur_r = cur_opt.value()
+        var cx = cur_r.x + cur_r.w * Float32(0.5)
+        var cy = cur_r.y + cur_r.h * Float32(0.5)
+
+        var best_id = UInt64(0)
+        var best_score = Float32(1.0e30)
+        for i in range(n):
+            var cand_id = ring[i]
+            if cand_id == self.focused_id:
+                continue
+            var r_opt = self.cached_rects.get(cand_id)
+            if not r_opt:
+                continue
+            var cr = r_opt.value()
+            var tx = cr.x + cr.w * Float32(0.5)
+            var ty = cr.y + cr.h * Float32(0.5)
+            var vx = tx - cx
+            var vy = ty - cy
+            var proj = vx * ux + vy * uy
+            if proj <= Float32(1.0):
+                continue
+            var perp = abs(vx * (-uy) + vy * ux)
+            var score = proj + perp * Float32(2.5)
+            if score < best_score:
+                best_score = score
+                best_id = cand_id
+
+        if best_id != 0:
+            self._set_focused(best_id)
+            self.focus_visible = True
+        return best_id
 
     def _get_state(mut self, wid: UInt64) -> RetainedWidgetState:
         self.state_epochs[wid] = self.frame_epoch

@@ -167,6 +167,7 @@ from flint.studio.palette_registry import (
     PAL_CMD_WORKSPACE_LOOKDEV,
     PAL_CMD_WORKSPACE_PLAY,
 )
+from flint.studio.model_source import StudioModelSource
 from flint.studio.studio_app import (
     COLLIDER_BOX,
     COLLIDER_CAPSULE,
@@ -978,9 +979,11 @@ def _emit_studio_modals(mut studio: FlintStudioState):
         var welcome = studio.welcome_open and not studio.help_open
         var open_flag = True
         var title = String("Welcome to Flint Studio") if welcome else String("Keyboard Shortcuts")
-        if studio.ui_ctx.begin_modal("help_modal", title, Float32(560.0), Float32(470.0), open_flag):
+        if studio.ui_ctx.begin_modal("help_modal", title, Float32(560.0), Float32(500.0) if welcome else Float32(470.0), open_flag):
             var mc = studio.studio_theme.text_muted
             if welcome:
+                if studio.ui_ctx.button("welcome_first_art", "Repaint a miniature car", 230, 26):
+                    studio.launch_art_tool("first-art-edit")
                 studio.ui_ctx.label("Build a scene, press F5 to play it, Shift+F5 to stop.")
                 studio.ui_ctx.label("Ctrl+K opens the command palette: every command is there.", mc)
             var lines = List[String]()
@@ -1403,12 +1406,31 @@ def emit_studio_ui_draw_list(
             ref rg = ren_prof_opt.value()[unsafe_offset=0].gpu_slot[0].render_graph
             prof.sync_render_graph_snapshot(rg.resources, rg.passes, rg.barriers, live_alias)
         if cpu_ms_live > Float32(0.0):
-            var znames = List[String](capacity=2)
-            znames.append("Studio.Frame")
-            znames.append("Studio.UiEmit")
-            var zevs = List[DisplayEvent](capacity=2)
-            zevs.append(DisplayEvent(0, 0, 0, Float32(0.0), cpu_ms_live * Float32(0.65)))
-            zevs.append(DisplayEvent(1, 0, 0, cpu_ms_live * Float32(0.65), cpu_ms_live))
+            # Populate CPU flamegraph from real measured per-stage EngineApp timings (zero hardcoded ratios!)
+            var stage_labels = List[String](capacity=7)
+            stage_labels.append("Stage.First")
+            stage_labels.append("Stage.PreUpdate")
+            stage_labels.append("Stage.FixedUpdate")
+            stage_labels.append("Stage.Update")
+            stage_labels.append("Stage.PostUpdate")
+            stage_labels.append("Stage.Last")
+            stage_labels.append("Studio.UiEmit")
+            var znames = List[String](capacity=7)
+            var zevs = List[DisplayEvent](capacity=7)
+            var cursor_ms = Float32(0.0)
+            var stage_ids: Array[Int, 6] = [1, 2, 3, 4, 5, 6]
+            for si in range(6):
+                var dur = max(Float32(0.0), studio.app.last_stage_ms[stage_ids[si]])
+                if dur > Float32(0.0005):
+                    var zid = len(znames)
+                    znames.append(stage_labels[si])
+                    zevs.append(DisplayEvent(zid, 0, 0, cursor_ms, cursor_ms + dur))
+                    cursor_ms += dur
+            var rem_ms = max(Float32(0.0), cpu_ms_live - cursor_ms)
+            if rem_ms > Float32(0.0005) or len(zevs) == 0:
+                var ui_zid = len(znames)
+                znames.append("Studio.UiEmit")
+                zevs.append(DisplayEvent(ui_zid, 0, 0, cursor_ms, max(cursor_ms + Float32(0.01), cpu_ms_live)))
             prof.set_cpu_flamegraph(zevs, znames)
 
     var brush_active = False
@@ -1864,6 +1886,11 @@ def emit_studio_ui_draw_list(
                     cur = studio.entities[eid].copy()
             _end_insp_card_body(studio.ui_ctx, hdr_bg_idx, hdr_orig_x, Float32(6.0))
 
+            var model_marker = studio.app.world.get_ptr[StudioModelSource](studio.resolve_entity(eid))
+            if model_marker and model_marker.value()[].key:
+                var picked_id = studio.editor_id_of(eid)
+                studio.model_inspector.draw(studio.ui_ctx, picked_id, field_w)
+
             if (
                 cur.shading_mode != SHADING_PBR
                 or cur.anim_step_hz > Float32(0.0)
@@ -2214,8 +2241,7 @@ def emit_studio_ui_draw_list(
                                     if studio.flmat_pending_path == mat_disk:
                                         _ = studio.commit_pending_flmat_edit()
                                     else:
-                                        _ = save_flmat_file(mat_disk, flm)
-                                        _ = studio._assign_flmat_to_entity(eid, act_mat_ref.rel_path)
+                                        _ = studio.commit_flmat_asset_edit(mat_disk, act_mat_ref.rel_path, eid, flm)
                         _ = studio.ui_ctx.id_stack.pop()
                         _end_insp_card_body(studio.ui_ctx, mr_card[0], mr_card[1], Float32(6.0))
                     else:
@@ -2463,7 +2489,8 @@ def emit_studio_ui_draw_list(
                     if insp_drop[0]:
                         var ilow = FlintStudioState._ascii_lower(insp_drop[2])
                         if (
-                            ilow.endswith(".flrig")
+                            ilow.endswith(".flmodel")
+                            or ilow.endswith(".flrig")
                             or ilow.endswith(".flmat")
                             or ilow.endswith(".flanim")
                             or ilow.endswith(".wav")
@@ -3212,7 +3239,16 @@ def emit_studio_ui_draw_list(
         studio.ui_ctx.end_dock_panel()
 
     if studio.ui_ctx.begin_dock_panel(studio.dock, PANEL_TIMELINE):
-        var tl_info = studio.dock.find_panel(PANEL_TIMELINE)
+        studio.ui_ctx.begin_box("tl_art_actions", FlexStyle.row(gap=6, pad=0))
+        if studio.ui_ctx.button("tl_art_review", "Review this shot", 132, 24):
+            studio.launch_art_tool("review")
+        if studio.ui_ctx.button("tl_contact_check", "Check animated contact", 172, 24):
+            studio.launch_art_tool("contact")
+        studio.ui_ctx.end_box()
+        var tl_rect = studio.dock.find_panel(PANEL_TIMELINE)[3]
+        # The timeline paints and hit-tests its own absolute canvas below the toolbar.
+        tl_rect.y += 36
+        tl_rect.h = max(Float32(0), tl_rect.h - 36)
         var tl_ptr = studio.app.resources.get_ptr_mut[TimelinePanelState]()
         var do_pie_forward = False
         var do_pie_rewind = False
@@ -3224,7 +3260,7 @@ def emit_studio_ui_draw_list(
             var tl_act = draw_timeline_panel(
                 studio.ui_ctx,
                 tstate,
-                tl_info[3],
+                tl_rect,
                 studio.studio_theme,
             )
             if tl_act.scrubbed or (tstate.playing and studio.anim_mode != UI_ANIM_INSTANT):
