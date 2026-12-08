@@ -13,6 +13,7 @@ from pathlib import Path
 CORE_RUNTIME_FILES = (
     "sketch_geometry.js",
     "sketch_textures.js",
+    "sketch_webgpu_assets.js",
     "vendor/meshopt_reference.js",
     "sketch_glb.js",
     "sketch_models.js",
@@ -36,6 +37,7 @@ PUBLIC_RUNTIME_SYMBOLS = (
     "createFlintCamera",
     "createFlintPicker",
     "createFlintTextures",
+    "createFlintWebGPUTextures",
     "createFlintModels",
     "createFlintShadows",
     "createFlintRayQueries",

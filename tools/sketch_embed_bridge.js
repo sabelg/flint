@@ -7,6 +7,7 @@ function attachFlintViewer({
   pickAt,
   query,
   setView,
+  setLookFrom,
   loadModel,
   resources,
   setPaused,
@@ -66,6 +67,7 @@ function attachFlintViewer({
       scene.group(name).opacity = opacity;
     },
     setView,
+    setLookFrom,
     loadModel,
     resources,
     pickAt,

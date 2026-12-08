@@ -1,0 +1,25 @@
+/* Flint Automotive: manifest-driven pose blending for articulated GLB scenes. */
+(() => {
+  function createRig(model,manifest,{onChange=()=>{},requestFrame=requestAnimationFrame}={}) {
+    if(!model||typeof model.partForHandle!=='function')throw Error('El modelo no expone la API de articulación requerida');
+    const parts=manifest?.articulation,nodes=manifest?.interactiveNodes;
+    if(!parts||!nodes||!Object.keys(parts).length)throw Error('El manifiesto no contiene articulaciones');
+    const state={},target={};
+    for(const [key,part] of Object.entries(parts)){
+      const clip=part?.clip&&typeof model.setClipProgress==='function'&&model.clips?.includes(part.clip)&&Number.isFinite(part.start)&&Number.isFinite(part.end)&&part.start<=part.end;
+      const pivot=part?.node&&typeof model.setNodeAxisAngle==='function'&&Array.isArray(part.axis)&&part.axis.length===3&&part.axis.every(Number.isFinite)&&Math.hypot(...part.axis)>.00001&&Number.isFinite(part.closed)&&Number.isFinite(part.open)&&Math.abs(part.closed)<=Math.PI*2&&Math.abs(part.open)<=Math.PI*2;
+      if(!nodes[key]||!(clip||pivot)||Boolean(clip)===Boolean(pivot))throw Error('Articulación inválida: '+key);
+      state[key]=0;target[key]=0;
+    }
+    let moving=false,previous=0,disposed=false;
+    function tick(now){
+      if(disposed){moving=false;return}const dt=previous?Math.min(Math.max((now-previous)/1000,0),.06):0;previous=now;let pending=false;
+      for(const key of Object.keys(state)){const old=state[key],delta=target[key]-old;state[key]=Math.abs(delta)<.006?target[key]:old+delta*Math.min(1,dt*7);if(state[key]!==old){const part=parts[key];if(part.clip)model.setClipProgress(part.clip,state[key],part);else model.setNodeAxisAngle(part.node,part.axis,part.closed+(part.open-part.closed)*state[key])}if(state[key]!==target[key])pending=true}
+      onChange(state,target);if(pending)requestFrame(tick);else{moving=false;previous=0}
+    }
+    function setOpen(key,open){if(disposed||!(key in state))throw Error('Componente no disponible: '+key);target[key]=open?1:0;if(!moving){moving=true;previous=0;requestFrame(tick)}onChange(state,target)}
+    function actionForHandle(handle){const names=model.partForHandle(handle)?.names||[];for(const [key,node] of Object.entries(nodes))if(key in state&&names.includes(node))return key;return null}
+    return Object.freeze({state,target,setOpen,toggle(key){setOpen(key,!target[key])},actionForHandle,dispose(){disposed=true}});
+  }
+  globalThis.FlintAutomotive=Object.freeze({createRig});
+})();

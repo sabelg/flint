@@ -961,6 +961,12 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     usage: TEX_RENDER | TEX_BINDING,
   });
   const shadowView = shadowTexture.createView?.() || null;
+  // A sampled depth attachment cannot be bound in the pass that writes it.
+  // The shadow shader only reads frame/transform buffers, but WebGPU validates
+  // every resource in a bind group. Use a distinct depth view for that pass.
+  const shadowPassDummy = device.createTexture({
+    size: [1, 1, 1], format: "depth32float", usage: TEX_BINDING,
+  });
 
   function createSolidTexture(r, g, b, a) {
     const tex = device.createTexture({
@@ -1018,6 +1024,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
   }
 
   let frameBindGroup = null;
+  let shadowPassBindGroup = null;
   if (typeof device.createBindGroup === "function" && frameBindGroupLayout) {
     const fgEntries = [
       { binding: 0, resource: { buffer: frameBuffer } },
@@ -1032,6 +1039,11 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     frameBindGroup = device.createBindGroup({
       layout: frameBindGroupLayout,
       entries: fgEntries,
+    });
+    shadowPassBindGroup = device.createBindGroup({
+      layout: frameBindGroupLayout,
+      entries: fgEntries.map(entry => entry.binding === 6
+        ? { binding: 6, resource: shadowPassDummy.createView() } : entry),
     });
   }
 
@@ -1302,6 +1314,21 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     };
     gpuMeshes.set(meshId, gpuMesh);
     return gpuMesh;
+  }
+
+  function removeMesh(meshId) {
+    const mesh = gpuMeshes.get(meshId);
+    if (!mesh) return;
+    mesh.vertexBuffer?.destroy?.();
+    mesh.indexBuffer?.destroy?.();
+    gpuMeshes.delete(meshId);
+  }
+
+  function removeTexture(slot) {
+    const texture = gpuTextures.get(slot);
+    texture?.texture?.destroy?.();
+    gpuTextures.delete(slot);
+    materialBindGroupCache.clear();
   }
 
   function getMaterialBindGroup(albedoId, normalId, ormId) {
@@ -1684,7 +1711,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
         },
       });
       sPass.setPipeline(shadowPipeline);
-      sPass.setBindGroup(0, frameBindGroup);
+      sPass.setBindGroup(0, shadowPassBindGroup);
       for (let i = 0; i < drawItems.length; ) {
         const first = drawItems[i];
         let count = 1;
@@ -1869,7 +1896,9 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     getComputeEngine: () => computeEngine,
     registerCustomShader,
     uploadMesh,
+    removeMesh,
     uploadTexture,
+    removeTexture,
     setAudioTelemetry,
     setCustomShaderParams,
     renderFrame,
@@ -1913,6 +1942,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       hdrTexture?.destroy?.();
       depthTexture?.destroy?.();
       shadowTexture?.destroy?.();
+      shadowPassDummy?.destroy?.();
       computeEngine?.dispose?.();
       computeEngine = null;
       for (const bt of bloomTextures) bt?.destroy?.();

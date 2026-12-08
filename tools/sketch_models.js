@@ -25,6 +25,7 @@ function createFlintModels(meshes, images, scene, invalidate) {
       }
     }
     const pendingMaterials=[],pendingGeometry=[];
+    const nodeRotations=new Map();
     async function mapSlot(info){
       if(!info)return 0;
       const textureId=info.index, textureInfo=doc.textures?.[textureId];
@@ -106,11 +107,13 @@ function createFlintModels(meshes, images, scene, invalidate) {
       }
     }
     let current=bind;
+    const clipLayers=new Map();
+    function layeredPose(){return graph.pose(null,0,Array.from(clipLayers.values()),nodeRotations);}
     const instance={
       advance(dt) {
         if(!active || !dt)return;
         time+=dt;const t=active.duration?(loop?time%active.duration:Math.min(time,active.duration)):0;
-        current=graph.pose(active,t);renderPose(current);
+        current=graph.pose(active,t,Array.from(clipLayers.values()),nodeRotations);renderPose(current);
         if(!loop && time>=active.duration)active=null;
       },
       get moving(){return Boolean(active)},
@@ -148,6 +151,8 @@ function createFlintModels(meshes, images, scene, invalidate) {
           const draw=meshes.importMesh(preview?.source||source),part={draw,node,base,targets:[]};parts.push(part);
           if(preview)pendingGeometry.push({handle:draw.handle,source});
           const coat=mat.extensions?.KHR_materials_clearcoat;
+          const nodePath=[];for(let n=node;n>=0;n=graph.parents[n])nodePath.unshift(doc.nodes[n].name||`Node ${n}`);
+          part.nodePath=nodePath;
           Object.assign(draw,{names:[name],color:color.slice(0,3),emission:mat.emissiveFactor||[0,0,0],
             surface:[pbr.roughnessFactor??1,pbr.metallicFactor??1,(mat.alphaMode==="MASK" || mat.alphaMode==="BLEND")?color[3]:1,mat.alphaMode==="MASK"?(mat.alphaCutoff??.5):0],
             coat:[coat?.clearcoatFactor||0,coat?.clearcoatRoughnessFactor??.08],specular:mat.extensions?.KHR_materials_specular?.specularFactor??1,
@@ -233,6 +238,31 @@ function createFlintModels(meshes, images, scene, invalidate) {
         name,clips:Object.freeze(graph.clips.map(c=>c.name)),
         size:Object.freeze(high.map((v,i)=>(v-low[i])*scale)),
         handles:Object.freeze(parts.map(p=>p.draw.handle)),
+        partForHandle(handle){const part=parts.find(p=>p.draw.handle===handle);return part?Object.freeze({node:part.node,names:[...part.nodePath],matrix:Array.from(part.draw.matrix)}):null},
+        setNodeAxisAngle(nodeName,axis,angle){
+          checkAlive();const index=graph.order.find(i=>doc.nodes[i].name===nodeName);
+          if(index===undefined || doc.nodes[index].matrix)throw Error("Articulated node has no TRS pivot: "+nodeName);
+          if(!finiteVector(axis,3)||!Number.isFinite(angle)||Math.abs(angle)>Math.PI*2)throw Error("Invalid node rotation");
+          const length=Math.hypot(...axis);if(length<.00001)throw Error("Invalid rotation axis");
+          const sine=Math.sin(angle/2)/length;
+          nodeRotations.set(index,[axis[0]*sine,axis[1]*sine,axis[2]*sine,Math.cos(angle/2)]);
+          current=layeredPose();renderPose(current);invalidate();
+        },
+        clearNodeRotation(nodeName){
+          checkAlive();const index=graph.order.find(i=>doc.nodes[i].name===nodeName);
+          if(index===undefined)throw Error("Unknown articulated node: "+nodeName);
+          nodeRotations.delete(index);current=layeredPose();renderPose(current);invalidate();
+        },
+        setClipProgress(clipName,progress,{start,end}={}){
+          checkAlive();if(!Number.isFinite(progress)||progress<0||progress>1)throw Error("Progress must be between 0 and 1");
+          const clip=graph.clips.find(c=>c.name===clipName);if(!clip)throw Error("Unknown animation clip: "+clipName);
+          const first=Math.min(...clip.tracks.map(t=>t.times[0]));
+          const from=start??first,to=end??clip.duration;
+          if(!Number.isFinite(from)||!Number.isFinite(to)||from<first||to>clip.duration||to<from)throw Error("Invalid clip interval");
+          clipLayers.set(clipName,{clip,time:from+(to-from)*progress});
+          current=layeredPose();renderPose(current);invalidate();
+        },
+        clearClipProgress(clipName){checkAlive();clipLayers.delete(clipName);current=layeredPose();renderPose(current);invalidate()},
         setPosition(x,y,z){
           checkAlive();if(!finiteVector([x,y,z],3))throw Error("Invalid model position");
           if(x===position[0] && y===position[1] && z===position[2])return;
@@ -252,7 +282,7 @@ function createFlintModels(meshes, images, scene, invalidate) {
         play(clipName,{loop:repeat=true}={}){
           checkAlive();const clip=graph.clips.find(c=>c.name===clipName);
           if(!clip)throw Error("Unknown animation clip: "+clipName);
-          active=clip;time=0;loop=repeat;current=graph.pose(clip,0);renderPose(current);invalidate();
+          active=clip;time=0;loop=repeat;current=graph.pose(clip,0,[],nodeRotations);renderPose(current);invalidate();
         },
         stop(){checkAlive();active=null},remove:release,
       });

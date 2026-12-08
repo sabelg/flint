@@ -4,6 +4,7 @@
 export const CORE_RUNTIME_FILES = Object.freeze([
   "sketch_geometry.js",
   "sketch_textures.js",
+  "sketch_webgpu_assets.js",
   "vendor/meshopt_reference.js",
   "sketch_glb.js",
   "sketch_models.js",
@@ -29,6 +30,7 @@ export const PUBLIC_RUNTIME_SYMBOLS = Object.freeze([
   "createFlintCamera",
   "createFlintPicker",
   "createFlintTextures",
+  "createFlintWebGPUTextures",
   "createFlintModels",
   "createFlintShadows",
   "createFlintRayQueries",
