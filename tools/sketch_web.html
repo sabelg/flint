@@ -272,6 +272,7 @@
           try {
             webgpuRenderer = await createFlintWebGPURenderer(canvas, {
               preferredBackend,
+              captureColor: Boolean(presentation?.captureColor),
               customShaders: Array.isArray(flintMeta.custom_shaders) ? flintMeta.custom_shaders : [],
               onDeviceLost: () => {
                 webgpuDeviceLost = true;
@@ -742,6 +743,8 @@
         displayed=mix(displayed,lookdevFogColor*(blend?alpha:1.),ldAir);
       }
 
+      // A photographic atlas already contains the light recorded during capture.
+      ${presentation?.captureColor ? "displayed = tint.rgb * albedo.rgb * color;" : ""}
       pixel=vec4(displayed,blend?alpha:1.);
     }`;
         }
@@ -2593,7 +2596,8 @@
           ];
           const forward = [-sy * cp, -sp, -cy * cp];
           // Flint's Vulkan camera points right along world-up crossed with forward.
-          const handedness = Number.isFinite(flintMeta.camera_basis?.handedness)
+          const handedness = presentation?.cameraHandedness === 1 || presentation?.cameraHandedness === -1
+            ? presentation.cameraHandedness : Number.isFinite(flintMeta.camera_basis?.handedness)
             ? flintMeta.camera_basis.handedness
             : (version >= 2 ? -1 : 1);
           const right = [handedness * cy, 0, -handedness * sy];
@@ -2631,7 +2635,7 @@
             if (frame.sky) {
               const hex = (rgba) =>
                 "#" + (rgba & 0xffffff).toString(16).padStart(6, "0");
-              canvas.style.background =
+              canvas.style.background = presentation?.captureColor ? hex(frame.sky[0]) :
                 "linear-gradient(" +
                 hex(frame.sky[0]) +
                 "," +
