@@ -1,0 +1,9 @@
+{
+  "renderer": "ANGLE (Apple, ANGLE Metal Renderer: Apple M4, Unspecified Version)",
+  "width": 1200,
+  "height": 800,
+  "samples": 88,
+  "median_ms": 7.700000017881393,
+  "p95_ms": 9.299999982118607,
+  "method": "96 synchronous 1200x800 orbit renders, depth sort, draw, synchronous center pixel readback, 8 warm-up excluded. Offscreen headless Chrome."
+}
