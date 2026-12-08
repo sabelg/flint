@@ -1467,7 +1467,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     const r = ((argb >>> 16) & 255) / 255;
     const g = ((argb >>> 8) & 255) / 255;
     const b = (argb & 255) / 255;
-    return [r * r, g * g, b * b];
+    return options.captureColor ? [r, g, b] : [r * r, g * g, b * b];
   }
 
   /**
