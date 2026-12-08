@@ -995,8 +995,6 @@ struct AssetServer(Resource, Movable):
                 data_bytes = len(tex.mips[eff_mip])
             elif eff_mip < 16 and tex.mip_sizes[eff_mip] > 0:
                 data_bytes = Int(tex.mip_sizes[eff_mip])
-            if eff_mip < tex.resident_min_mip:
-                tex.resident_min_mip = eff_mip
         else:
             var dims = _infer_queued_bc7_dims(byte_size, eff_mip)
             width = dims[0]
@@ -1041,6 +1039,10 @@ struct AssetServer(Resource, Movable):
             self.streamer.slot_mip_mask[s] |= UInt32(1) << UInt32(eff_mip)
             if eff_mip < self.streamer.resident_min_mip[s]:
                 self.streamer.resident_min_mip[s] = eff_mip
+            if self.textures.payloads[s]:
+                ref tex_ok = self.textures.payloads[s].unsafe_value()
+                if eff_mip < tex_ok.resident_min_mip:
+                    tex_ok.resident_min_mip = eff_mip
             _ = self.textures.set_slot_vram_bytes_at(s, vram_b)
             return True
 
@@ -1056,6 +1058,10 @@ struct AssetServer(Resource, Movable):
         )
         if vram_b <= 0:
             return False
+        if self.textures.payloads[s]:
+            ref tex_ok = self.textures.payloads[s].unsafe_value()
+            if eff_mip < tex_ok.resident_min_mip:
+                tex_ok.resident_min_mip = eff_mip
         _ = self.textures.set_slot_vram_bytes_at(s, vram_b)
         return True
 
@@ -1550,10 +1556,14 @@ struct AssetServer(Resource, Movable):
             self.request_texture_mips(h, target_min_mip=0)
         else:
             # Eagerly load all high-res mips immediately
+            var has_gpu = self.renderer_ptr != 0 or self.streamer.vk_ptr != 0
             for m in range(Int(hdr.tail_first_mip) - 1, -1, -1):
-                if self._stream_single_texture_mip(slot_i, m):
-                    if self.renderer_ptr != 0 or self.streamer.vk_ptr != 0:
-                        _ = self.upload_mip_to_gpu(h, m, 0)
+                if self._stream_single_texture_mip(slot_i, m, advance_residency=not has_gpu):
+                    if has_gpu:
+                        if not self.upload_mip_to_gpu(h, m, 0):
+                            break
+                    elif slot_i < len(self.streamer.resident_min_mip) and m < self.streamer.resident_min_mip[slot_i]:
+                        self.streamer.resident_min_mip[slot_i] = m
         return h
 
     def ensure_texture_gpu_slot(mut self, h: Handle[CookedTextureAsset]) -> Int:
@@ -1657,7 +1667,9 @@ struct AssetServer(Resource, Movable):
             self.streamer.enqueue_mip_upload(s, m, bsz, priority=priority, is_mesh_lod=False)
             m -= 1
 
-    def _stream_single_texture_mip(mut self, slot_idx: Int, mip_level: Int) -> Bool:
+    def _stream_single_texture_mip(
+        mut self, slot_idx: Int, mip_level: Int, advance_residency: Bool = True
+    ) -> Bool:
         if (
             slot_idx < 0
             or slot_idx >= len(self.textures.occupied)
@@ -1683,7 +1695,7 @@ struct AssetServer(Resource, Movable):
             self.textures.slot_cpu_bytes[slot_idx] = max(0, self.textures.slot_cpu_bytes[slot_idx] + delta)
             self.textures.cpu_live_bytes = max(0, self.textures.cpu_live_bytes + delta)
             self.textures.live_bytes = self.textures.cpu_live_bytes + self.textures.vram_live_bytes
-            if mip_level < tex.resident_min_mip:
+            if advance_residency and mip_level < tex.resident_min_mip:
                 tex.resident_min_mip = mip_level
             return True
         return False
@@ -2061,10 +2073,14 @@ struct AssetServer(Resource, Movable):
                 if prog and tail_mip > 0:
                     self.request_texture_mips(h, target_min_mip=0)
                 else:
+                    var has_gpu = self.renderer_ptr != 0 or self.streamer.vk_ptr != 0
                     for m in range(tail_mip - 1, -1, -1):
-                        if self._stream_single_texture_mip(slot_i, m):
-                            if self.renderer_ptr != 0 or self.streamer.vk_ptr != 0:
-                                _ = self.upload_mip_to_gpu(h, m, 0)
+                        if self._stream_single_texture_mip(slot_i, m, advance_residency=not has_gpu):
+                            if has_gpu:
+                                if not self.upload_mip_to_gpu(h, m, 0):
+                                    break
+                            elif slot_i < len(self.streamer.resident_min_mip) and m < self.streamer.resident_min_mip[slot_i]:
+                                self.streamer.resident_min_mip[slot_i] = m
             else:
                 self.streamer.resident_min_mip[slot_i] = 0
                 self.streamer.requested_min_mip[slot_i] = 0
@@ -2361,19 +2377,71 @@ struct AssetServer(Resource, Movable):
         var work_done = 0
 
         # 1. Drain byte-budgeted progressive mip uploads
+        var has_gpu = self.renderer_ptr != 0 or self.streamer.vk_ptr != 0
+        var prev_streamer_min = List[Int]()
+        if len(self.streamer.upload_queue) > 0:
+            prev_streamer_min = self.streamer.resident_min_mip.copy()
         var drained = self.streamer.drain_uploads_within_budget(self.stream_budget_bytes_per_tick)
+        # Restore streamer's speculative resident_min_mip so it only advances once
+        # CPU streaming (and GPU upload when attached) succeeds.
+        for i in range(len(drained)):
+            var u = drained[i]
+            if not u.is_mesh_lod and u.target_id >= 0 and u.target_id < len(prev_streamer_min):
+                self.streamer.resident_min_mip[u.target_id] = prev_streamer_min[u.target_id]
+        var failed_gpu_slots = List[Int]()
         for i in range(len(drained)):
             var u = drained[i]
             if not u.is_mesh_lod:
-                if self._stream_single_texture_mip(u.target_id, u.sub_level):
-                    if (
-                        (self.renderer_ptr != 0 or self.streamer.vk_ptr != 0)
-                        and u.target_id >= 0
-                        and u.target_id < len(self.textures.generations)
-                    ):
-                        var th = Handle[CookedTextureAsset](UInt32(u.target_id), self.textures.generations[u.target_id])
-                        _ = self.upload_mip_to_gpu(th, u.sub_level, u.byte_size)
-                    work_done += 1
+                var gpu_upload_needed = (
+                    has_gpu
+                    and u.target_id >= 0
+                    and u.target_id < len(self.textures.generations)
+                )
+                var slot_already_failed = False
+                for fi in range(len(failed_gpu_slots)):
+                    if failed_gpu_slots[fi] == u.target_id:
+                        slot_already_failed = True
+                        break
+                if slot_already_failed:
+                    self.streamer.enqueue_mip_upload(
+                        u.target_id,
+                        u.sub_level,
+                        u.byte_size,
+                        priority=u.priority,
+                        is_mesh_lod=False,
+                    )
+                    continue
+                if self._stream_single_texture_mip(
+                    u.target_id, u.sub_level, advance_residency=not gpu_upload_needed
+                ):
+                    if gpu_upload_needed:
+                        var th = Handle[CookedTextureAsset](
+                            UInt32(u.target_id), self.textures.generations[u.target_id]
+                        )
+                        if self.upload_mip_to_gpu(th, u.sub_level, u.byte_size):
+                            if (
+                                u.target_id < len(self.streamer.resident_min_mip)
+                                and u.sub_level < self.streamer.resident_min_mip[u.target_id]
+                            ):
+                                self.streamer.resident_min_mip[u.target_id] = u.sub_level
+                            work_done += 1
+                        else:
+                            failed_gpu_slots.append(u.target_id)
+                            self.streamer.enqueue_mip_upload(
+                                u.target_id,
+                                u.sub_level,
+                                u.byte_size,
+                                priority=u.priority,
+                                is_mesh_lod=False,
+                            )
+                    else:
+                        if (
+                            u.target_id >= 0
+                            and u.target_id < len(self.streamer.resident_min_mip)
+                            and u.sub_level < self.streamer.resident_min_mip[u.target_id]
+                        ):
+                            self.streamer.resident_min_mip[u.target_id] = u.sub_level
+                        work_done += 1
 
         # 2. Poll recursive `inotify` AssetWatcher for live hot-reload
         var changed = self.watcher.poll_ready(now)

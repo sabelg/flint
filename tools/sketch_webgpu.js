@@ -9,6 +9,7 @@ const FLINT_WEBGPU_CLUSTER_WGSL = /* wgsl */ `
 struct FlintClusterParams {
   grid: vec4<u32>,       // (nx, ny, nz, light_count)
   proj_info: vec4<f32>,  // (near, far, tan_half_fov, aspect)
+  view: mat4x4<f32>,     // world-to-view (+X right, +Y up, +Z forward); view[0].w > 0.5 => ortho
 };
 struct FlintLight {
   pos_radius: vec4<f32>,
@@ -21,18 +22,74 @@ struct FlintLight {
 @group(0) @binding(2) var<storage, read_write> cluster_counts: array<u32>;
 @group(0) @binding(3) var<storage, read_write> cluster_indices: array<u32>;
 
+fn sphere_intersects_aabb(center: vec3<f32>, radius: f32, aabb_min: vec3<f32>, aabb_max: vec3<f32>) -> bool {
+  let closest = clamp(center, aabb_min, aabb_max);
+  let delta = center - closest;
+  return dot(delta, delta) <= radius * radius;
+}
+
 @compute @workgroup_size(4, 4, 4)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-  if (gid.x >= cluster_params.grid.x || gid.y >= cluster_params.grid.y || gid.z >= cluster_params.grid.z) {
+  let nx = cluster_params.grid.x;
+  let ny = cluster_params.grid.y;
+  let nz = cluster_params.grid.z;
+  if (gid.x >= nx || gid.y >= ny || gid.z >= nz) {
     return;
   }
-  let cluster_id = gid.x + gid.y * cluster_params.grid.x + gid.z * cluster_params.grid.x * cluster_params.grid.y;
+  let cluster_id = gid.x + gid.y * nx + gid.z * nx * ny;
   let max_per_cluster = 16u;
   let base = cluster_id * max_per_cluster;
   let light_count = min(cluster_params.grid.w, arrayLength(&lights));
+
+  // Build view-space AABB enclosing this frustum cluster (WebGPU top-left Y=0 -> NDC Y=+1)
+  let near_p = max(0.01, cluster_params.proj_info.x);
+  let far_p = max(near_p + 1.0, cluster_params.proj_info.y);
+  let z_ratio = far_p / near_p;
+  let z0 = near_p * pow(z_ratio, f32(gid.z) / f32(nz));
+  let z1 = near_p * pow(z_ratio, f32(gid.z + 1u) / f32(nz));
+  let ndc_x0 = (f32(gid.x) / f32(nx)) * 2.0 - 1.0;
+  let ndc_x1 = (f32(gid.x + 1u) / f32(nx)) * 2.0 - 1.0;
+  let ndc_y0 = 1.0 - (f32(gid.y + 1u) / f32(ny)) * 2.0;
+  let ndc_y1 = 1.0 - (f32(gid.y) / f32(ny)) * 2.0;
+  let half_h = max(0.001, cluster_params.proj_info.z);
+  let half_w = half_h * max(0.001, cluster_params.proj_info.w);
+  let is_ortho = cluster_params.view[0].w > 0.5;
+  let s0 = select(z0, 1.0, is_ortho);
+  let s1 = select(z1, 1.0, is_ortho);
+  let near_min_xy = vec2<f32>(ndc_x0 * half_w, ndc_y0 * half_h) * s0;
+  let near_max_xy = vec2<f32>(ndc_x1 * half_w, ndc_y1 * half_h) * s0;
+  let far_min_xy = vec2<f32>(ndc_x0 * half_w, ndc_y0 * half_h) * s1;
+  let far_max_xy = vec2<f32>(ndc_x1 * half_w, ndc_y1 * half_h) * s1;
+  let aabb_min = vec3<f32>(min(near_min_xy, far_min_xy), z0);
+  let aabb_max = vec3<f32>(max(near_max_xy, far_max_xy), z1);
+
   var written = 0u;
   for (var i = 0u; i < light_count && written < max_per_cluster; i = i + 1u) {
-    if (lights[i].pos_radius.w > 0.0) {
+    let lt = lights[i];
+    let radius = lt.pos_radius.w;
+    if (radius <= 0.0) {
+      continue;
+    }
+    let light_view = (cluster_params.view * vec4<f32>(lt.pos_radius.xyz, 1.0)).xyz;
+    var sphere_center = light_view;
+    var sphere_radius = radius;
+    // Tighter conservative bounding sphere for forward-facing spot light cones
+    if (lt.dir_type.w > 0.5) {
+      let raw_dir = (cluster_params.view * vec4<f32>(lt.dir_type.xyz, 0.0)).xyz;
+      let dir_len_sq = dot(raw_dir, raw_dir);
+      let outer_cos = clamp(lt.cone_shadow.y, -1.0, 1.0);
+      if (dir_len_sq > 1e-6 && outer_cos > 0.0) {
+        let spot_dir = raw_dir * inverseSqrt(dir_len_sq);
+        if (outer_cos > 0.70710678) {
+          sphere_radius = radius / (2.0 * outer_cos);
+          sphere_center = light_view + spot_dir * sphere_radius;
+        } else {
+          sphere_radius = radius * sqrt(max(0.0, 1.0 - outer_cos * outer_cos));
+          sphere_center = light_view + spot_dir * (radius * outer_cos);
+        }
+      }
+    }
+    if (sphere_intersects_aabb(sphere_center, sphere_radius, aabb_min, aabb_max)) {
       cluster_indices[base + written] = i;
       written = written + 1u;
     }
@@ -375,6 +432,7 @@ struct FlintDrawTransform {
 struct FlintClusterParams {
   grid: vec4<u32>,               // (nx, ny, nz, light_count)
   proj_info: vec4<f32>,          // (near, far, tan_half_fov, aspect)
+  view: mat4x4<f32>,             // world-to-view (+X right, +Y up, +Z forward)
 };
 struct FlintMaterialUniform {
   base_color_opacity: vec4<f32>,
@@ -615,18 +673,22 @@ fn fs_main(inp: VertexOut) -> @location(0) vec4<f32> {
     let uv_scr = clamp(inp.clip_pos.xy * frame.viewport_fog.xy, vec2<f32>(0.0), vec2<f32>(0.9999));
     let cx = min(nx - 1u, u32(uv_scr.x * f32(nx)));
     let cy = min(ny - 1u, u32(uv_scr.y * f32(ny)));
-    let cam_dist = length(frame.eye_time.xyz - inp.world_pos);
+    let clusters_active = cluster_params.grid.w > 0u;
+    let frag_depth = select(
+      length(frame.eye_time.xyz - inp.world_pos),
+      (cluster_params.view * vec4<f32>(inp.world_pos, 1.0)).z,
+      clusters_active
+    );
     let near_p = max(0.01, cluster_params.proj_info.x);
     let far_p = max(near_p + 1.0, cluster_params.proj_info.y);
-    let z_norm = clamp(log(max(cam_dist, near_p) / near_p) / log(far_p / near_p), 0.0, 0.9999);
+    let z_norm = clamp(log(max(frag_depth, near_p) / near_p) / log(far_p / near_p), 0.0, 0.9999);
     let cz = min(nz - 1u, u32(z_norm * f32(nz)));
     let cluster_id = cx + cy * nx + cz * nx * ny;
     let c_count = min(cluster_counts[cluster_id], 16u);
-    let use_clusters = c_count > 0u;
-    let loop_n = select(total_lights, c_count, use_clusters);
+    let loop_n = select(total_lights, c_count, clusters_active);
     let c_base = cluster_id * 16u;
     for (var li = 0u; li < loop_n; li = li + 1u) {
-      let light_idx = select(li, cluster_indices[c_base + li], use_clusters);
+      let light_idx = select(li, cluster_indices[c_base + li], clusters_active);
       if (light_idx >= total_lights) { continue; }
       let lt = lights[light_idx];
       let to_l = lt.pos_radius.xyz - inp.world_pos;
@@ -861,7 +923,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     usage: BUF_UNIFORM | BUF_COPY_DST,
   });
   const clusterParamsBuffer = device.createBuffer({
-    size: 64,
+    size: 96,
     usage: BUF_UNIFORM | BUF_COPY_DST,
   });
   const clusterTotal = 16 * 9 * 24;
@@ -879,7 +941,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
   const matScratch = new Float32Array((maxDraws * matAlign) / 4);
   const postScratch = new Float32Array(8);
   const bloomScratch = new Float32Array(8);
-  const clusterScratch = new Uint32Array(8);
+  const clusterScratch = new Uint32Array(24);
   const clusterFloatView = new Float32Array(clusterScratch.buffer);
   const slabCpuScratch = new Float32Array(maxDraws * 16);
   const slabGpuScratch = new Float32Array((maxDraws * transformStride) / 4);
@@ -1560,9 +1622,49 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
 
     // Pass 0: Forward+ Light Clustering compute pass
     if (lightCount > 0 && clusterPipeline && clusterBindGroup) {
+      const vp = frameScratch;
+      const sxV = Math.hypot(vp[0], vp[4], vp[8]);
+      const syV = Math.hypot(vp[1], vp[5], vp[9]);
+      const sfV = Math.hypot(vp[3], vp[7], vp[11]);
+      const szV = Math.hypot(vp[2], vp[6], vp[10]);
+      const isPersp = sfV > 1e-5;
+      const rxV = sxV > 1e-6 ? vp[0] / sxV : 1, ryV = sxV > 1e-6 ? vp[4] / sxV : 0, rzV = sxV > 1e-6 ? vp[8] / sxV : 0;
+      const dotR = sxV > 1e-6 ? vp[12] / sxV : -(rxV * cx + ryV * cy + rzV * cz);
+      const uxV = syV > 1e-6 ? vp[1] / syV : 0, uyV = syV > 1e-6 ? vp[5] / syV : 1, uzV = syV > 1e-6 ? vp[9] / syV : 0;
+      const dotU = syV > 1e-6 ? vp[13] / syV : -(uxV * cx + uyV * cy + uzV * cz);
+      let fxV, fyV, fzV, dotF;
+      if (isPersp) {
+        fxV = vp[3] / sfV; fyV = vp[7] / sfV; fzV = vp[11] / sfV;
+        dotF = vp[15] / sfV;
+      } else if (szV > 1e-6) {
+        fxV = vp[2] / szV; fyV = vp[6] / szV; fzV = vp[10] / szV;
+        dotF = vp[14] / szV;
+      } else {
+        fxV = 0; fyV = 0; fzV = 1;
+        dotF = -cz;
+      }
+      const tanHalfFov = syV > 1e-4 ? 1.0 / syV : 0.52;
+      const aspectRatio = (sxV > 1e-4 && syV > 1e-4) ? (syV / sxV) : (fw / fh);
+      let nearP = 0.01;
+      let farP = 1000.0;
+      if (isPersp) {
+        const zA = (vp[2] * fxV + vp[6] * fyV + vp[10] * fzV) / sfV;
+        const zB = (vp[14] / sfV) - dotF * zA;
+        if (zA > 1.000001 && zB < -1e-5) {
+          const estNear = -zB / zA;
+          const estFar = -zB / (zA - 1.0);
+          if (Number.isFinite(estNear) && estNear >= 0.001 && estNear <= 10.0) nearP = estNear;
+          if (Number.isFinite(estFar) && estFar > nearP + 1.0 && estFar <= 50000.0) farP = estFar;
+        }
+      }
       clusterScratch[0] = 16; clusterScratch[1] = 9; clusterScratch[2] = 24; clusterScratch[3] = lightCount;
-      clusterFloatView[4] = 0.01; clusterFloatView[5] = 1000.0; clusterFloatView[6] = 0.52; clusterFloatView[7] = fw / fh;
-      device.queue.writeBuffer(clusterParamsBuffer, 0, clusterScratch, 0, 8);
+      clusterFloatView[4] = nearP; clusterFloatView[5] = farP; clusterFloatView[6] = tanHalfFov; clusterFloatView[7] = aspectRatio;
+      // Column-major world-to-view mat4x4 (+X right, +Y up, +Z forward); view[0].w flags ortho mode
+      clusterFloatView[8]  = rxV;  clusterFloatView[9]  = uxV;  clusterFloatView[10] = fxV;  clusterFloatView[11] = isPersp ? 0.0 : 1.0;
+      clusterFloatView[12] = ryV;  clusterFloatView[13] = uyV;  clusterFloatView[14] = fyV;  clusterFloatView[15] = 0.0;
+      clusterFloatView[16] = rzV;  clusterFloatView[17] = uzV;  clusterFloatView[18] = fzV;  clusterFloatView[19] = 0.0;
+      clusterFloatView[20] = dotR; clusterFloatView[21] = dotU; clusterFloatView[22] = dotF; clusterFloatView[23] = 1.0;
+      device.queue.writeBuffer(clusterParamsBuffer, 0, clusterScratch, 0, 24);
       const cPass = encoder.beginComputePass();
       cPass.setPipeline(clusterPipeline);
       cPass.setBindGroup(0, clusterBindGroup);

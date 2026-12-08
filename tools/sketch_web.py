@@ -27,6 +27,7 @@ CORE_RUNTIME_FILES = (
     "sketch_embed_bridge.js",
     "sketch_audio_worklet.js",
     "sketch_webgpu.js",
+    "sketch_webgpu_compute.js",
 )
 
 PUBLIC_RUNTIME_SYMBOLS = (
@@ -359,14 +360,21 @@ def main(argv=None):
     page = page.replace("@FLINT_OG_META@", og_tags)
     page = page.replace("@FLINT_EMBED_ORIGINS@", embed_origins)
     if b"flint_crossfade_clip" in wasm:
-        clips = Path(str(source) + ".clips").read_bytes()
-        encoded = base64.b64encode(zlib.compress(clips)).decode("ascii")
-        player = wrap_scoped_runtime(Path(__file__).with_name("sketch_clips.js").read_text(), include_compat=False)
-        page = page.replace(
-            "<!-- FLINT_WASM_RUNTIME -->",
-            f'<script id="flint-clips" type="application/octet-stream">{encoded}</script>\n'
-            f"<script>{player}</script>\n<!-- FLINT_WASM_RUNTIME -->",
-        )
+        clips_path = Path(str(source) + ".clips")
+        if clips_path.is_file():
+            clips = clips_path.read_bytes()
+            encoded = base64.b64encode(zlib.compress(clips)).decode("ascii")
+            player = wrap_scoped_runtime(Path(__file__).with_name("sketch_clips.js").read_text(), include_compat=False)
+            page = page.replace(
+                "<!-- FLINT_WASM_RUNTIME -->",
+                f'<script id="flint-clips" type="application/octet-stream">{encoded}</script>\n'
+                f"<script>{player}</script>\n<!-- FLINT_WASM_RUNTIME -->",
+            )
+        else:
+            print(
+                f"[Flint Sketch Web] Warning: runtime references flint_crossfade_clip but "
+                f"sidecar {clips_path} was not found; skipping embedded clip bundle."
+            )
     audio_wasm_path = args.audio_wasm
     if audio_wasm_path is None:
         env_audio = os.environ.get("FLINT_AUDIO_WASM", "").strip()

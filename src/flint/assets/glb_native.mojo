@@ -1,10 +1,10 @@
 """Complete native GLB 2.0 runtime for Flint Engine (`flint.*`)."""
 from std.ffi import external_call
-from std.math import isfinite, isnan
+from std.math import isfinite, isnan, sqrt
 from std.memory import bitcast
 from flint.platform.os import read_bytes
 from flint.core.math import Vec3
-from flint.core.transform import Quat
+from flint.core.transform import Quat, Mat4
 from flint.assets.json import JsonDocument, parse_json
 from flint.assets.jpeg import decode_image_auto
 from flint.assets.image import linear_to_srgb_u8
@@ -296,6 +296,80 @@ def read_quat(document: JsonDocument, node: Int) -> Quat:
     return q.normalized()
 
 
+def _decompose_node_matrix(m: Mat4) -> Tuple[Vec3, Quat, Vec3]:
+    """Decomposes a 4x4 column-major glTF node matrix into `(translation, rotation, scale)`."""
+    var t = Vec3(m.at(0, 3), m.at(1, 3), m.at(2, 3))
+    var c0 = Vec3(m.at(0, 0), m.at(1, 0), m.at(2, 0))
+    var c1 = Vec3(m.at(0, 1), m.at(1, 1), m.at(2, 1))
+    var c2 = Vec3(m.at(0, 2), m.at(1, 2), m.at(2, 2))
+    var sx = c0.length()
+    var sy = c1.length()
+    var sz = c2.length()
+    if sx < Float32(1.0e-6) or sy < Float32(1.0e-6) or sz < Float32(1.0e-6):
+        return (t, Quat(), Vec3(sx, sy, sz))
+    if c0.dot(c1.cross(c2)) < Float32(0.0):
+        sx = -sx
+    var r0 = c0 * (Float32(1.0) / sx)
+    var r1 = c1 * (Float32(1.0) / sy)
+    var r2 = c2 * (Float32(1.0) / sz)
+    var trace = r0.x + r1.y + r2.z
+    var q: Quat
+    if trace > Float32(0.0):
+        var s = sqrt(trace + Float32(1.0)) * Float32(2.0)
+        q = Quat((r1.z - r2.y) / s, (r2.x - r0.z) / s, (r0.y - r1.x) / s, Float32(0.25) * s).normalized()
+    elif r0.x > r1.y and r0.x > r2.z:
+        var s = sqrt(max(Float32(1.0e-6), Float32(1.0) + r0.x - r1.y - r2.z)) * Float32(2.0)
+        q = Quat(Float32(0.25) * s, (r0.y + r1.x) / s, (r2.x + r0.z) / s, (r1.z - r2.y) / s).normalized()
+    elif r1.y > r2.z:
+        var s = sqrt(max(Float32(1.0e-6), Float32(1.0) + r1.y - r0.x - r2.z)) * Float32(2.0)
+        q = Quat((r0.y + r1.x) / s, Float32(0.25) * s, (r1.z + r2.y) / s, (r2.x - r0.z) / s).normalized()
+    else:
+        var s = sqrt(max(Float32(1.0e-6), Float32(1.0) + r2.z - r0.x - r1.y)) * Float32(2.0)
+        q = Quat((r2.x + r0.z) / s, (r1.z + r2.y) / s, Float32(0.25) * s, (r0.y - r1.x) / s).normalized()
+    var l2 = q.length_squared()
+    if not isfinite(l2) or l2 < Float32(1.0e-12):
+        q = Quat()
+    return (t, q, Vec3(sx, sy, sz))
+
+
+def _compute_flat_normals(mut mesh: NativeMesh):
+    """Computes flat geometric triangle normals when a glTF primitive omits `NORMAL`."""
+    var vc = len(mesh.positions) // 3
+    mesh.normals = List[Float32](length=vc * 3, fill=Float32(0.0))
+    var tri_count = len(mesh.indices) // 3
+    for tri in range(tri_count):
+        var base = tri * 3
+        var i0 = mesh.indices[base]
+        var i1 = mesh.indices[base + 1]
+        var i2 = mesh.indices[base + 2]
+        if i0 < 0 or i1 < 0 or i2 < 0 or i0 >= vc or i1 >= vc or i2 >= vc:
+            continue
+        var p0 = Vec3(mesh.positions[i0 * 3], mesh.positions[i0 * 3 + 1], mesh.positions[i0 * 3 + 2])
+        var p1 = Vec3(mesh.positions[i1 * 3], mesh.positions[i1 * 3 + 1], mesh.positions[i1 * 3 + 2])
+        var p2 = Vec3(mesh.positions[i2 * 3], mesh.positions[i2 * 3 + 1], mesh.positions[i2 * 3 + 2])
+        var face_n = (p1 - p0).cross(p2 - p0)
+        mesh.normals[i0 * 3] += face_n.x
+        mesh.normals[i0 * 3 + 1] += face_n.y
+        mesh.normals[i0 * 3 + 2] += face_n.z
+        mesh.normals[i1 * 3] += face_n.x
+        mesh.normals[i1 * 3 + 1] += face_n.y
+        mesh.normals[i1 * 3 + 2] += face_n.z
+        mesh.normals[i2 * 3] += face_n.x
+        mesh.normals[i2 * 3 + 1] += face_n.y
+        mesh.normals[i2 * 3 + 2] += face_n.z
+    for v in range(vc):
+        var n = Vec3(mesh.normals[v * 3], mesh.normals[v * 3 + 1], mesh.normals[v * 3 + 2])
+        var len_sq = n.length_squared()
+        if len_sq > Float32(1.0e-20) and isfinite(len_sq):
+            var inv_len = Float32(1.0) / sqrt(len_sq)
+            n = n * inv_len
+        else:
+            n = Vec3(Float32(0.0), Float32(1.0), Float32(0.0))
+        mesh.normals[v * 3] = n.x
+        mesh.normals[v * 3 + 1] = n.y
+        mesh.normals[v * 3 + 2] = n.z
+
+
 def load_native_glb(path: String, mut dependencies: List[String]) -> NativeModel:
     var source = read_bytes(path)
     if path.endswith(".gltf"):
@@ -412,6 +486,7 @@ def parse_native_glb(file: List[UInt8], source_path: String = "") -> NativeModel
                 continue
             var attributes = document.object_get(primitive, "attributes")
             var mesh = NativeMesh()
+            mesh.name = document.text(document.object_get(document.at(meshes, mesh_index), "name"))
             for i in range(document.array_size(target_names)):
                 mesh.morph_names.append(document.text(document.at(target_names, i)))
             var positions = load_accessor(document, document.integer(document.object_get(attributes, "POSITION"), -1), len(binary))
@@ -424,10 +499,12 @@ def parse_native_glb(file: List[UInt8], source_path: String = "") -> NativeModel
             var colors = load_accessor(document, document.integer(document.object_get(attributes, "COLOR_0"), -1), len(binary))
             if not _read_skin_attributes(document, attributes, positions.count, binary, mesh, model.max_influences):
                 return NativeModel()
+            var has_normals = normals.valid and normals.components == 3 and normals.count >= positions.count
             var has_tangents = tangents.valid and tangents.components == 4 and tangents.count >= positions.count
             var has_uv1 = uv1.valid and uv1.components >= 2 and uv1.count >= positions.count
             mesh.positions.reserve(positions.count * 3)
-            mesh.normals.reserve(positions.count * 3)
+            if has_normals:
+                mesh.normals.reserve(positions.count * 3)
             if has_tangents:
                 mesh.tangents.reserve(positions.count * 4)
             mesh.texcoords.reserve(positions.count * 2)
@@ -437,7 +514,8 @@ def parse_native_glb(file: List[UInt8], source_path: String = "") -> NativeModel
             for vertex in range(positions.count):
                 for axis in range(3):
                     mesh.positions.append(positions.float_value(binary, vertex, axis))
-                    mesh.normals.append(normals.float_value(binary, vertex, axis) if normals.valid else (Float32(1) if axis == 1 else Float32(0)))
+                    if has_normals:
+                        mesh.normals.append(normals.float_value(binary, vertex, axis))
                 if has_tangents:
                     var tx = tangents.float_value(binary, vertex, 0)
                     var ty = tangents.float_value(binary, vertex, 1)
@@ -501,6 +579,8 @@ def parse_native_glb(file: List[UInt8], source_path: String = "") -> NativeModel
                 mesh.indices.reserve(positions.count)
                 for index in range(positions.count):
                     mesh.indices.append(index)
+            if not has_normals:
+                _compute_flat_normals(mesh)
             var material = document.at(materials, document.integer(document.object_get(primitive, "material"), -1))
             # glTF's implicit material and omitted PBR factors are fully metallic and rough.
             mesh.roughness = 1
@@ -628,6 +708,11 @@ def parse_native_glb(file: List[UInt8], source_path: String = "") -> NativeModel
         var source = document.at(nodes, node_index)
         var node = NativeNode()
         node.name = document.text(document.object_get(source, "name"))
+        var extras = document.object_get(source, "extras")
+        var placement_id = document.text(document.object_get(extras, "flintPlacementId"))
+        if placement_id:
+            node.display_name = node.name^
+            node.name = placement_id^
         node.translation = read_vec3(document, document.object_get(source, "translation"), Vec3())
         node.rotation = read_quat(document, document.object_get(source, "rotation"))
         node.scale = read_vec3(document, document.object_get(source, "scale"), Vec3(1, 1, 1))
@@ -643,6 +728,13 @@ def parse_native_glb(file: List[UInt8], source_path: String = "") -> NativeModel
                     def_m,
                 )
             node.has_matrix = True
+            var trs_dec = _decompose_node_matrix(node.matrix)
+            node.translation = trs_dec[0]
+            node.rotation = trs_dec[1]
+            node.scale = trs_dec[2]
+            node.base_translation = node.translation
+            node.base_rotation = node.rotation
+            node.base_scale = node.scale
         var children = document.object_get(source, "children")
         for index in range(document.array_size(children)):
             node.children.append(document.integer(document.at(children, index), -1))
