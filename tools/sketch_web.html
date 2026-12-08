@@ -3054,6 +3054,7 @@
         requestAnimationFrame(() => { if (upgrades.length) refineAssets(); });
       }
       openTake().catch((error) => {
+        window.flintLastError = {message: error.message, stack: error.stack || ""};
         window.dispatchEvent(new CustomEvent("flint-error", {detail: error.message}));
         document.querySelector("#error").textContent = error.message;
       });
