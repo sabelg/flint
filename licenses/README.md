@@ -71,3 +71,15 @@ Model weights are obtained separately. The Klein Base 9B checkpoint is subject t
 ## BLIP-3D
 
 `src/flint/ml/blip3d_cond.mojo` implements a clean-room pure-Mojo unified text, single-image, and unposed multi-view conditioning connector following the BLIP-3D architecture (`arXiv:2612.04855`). **Important licensing notice**: external BLIP-3D pretrained checkpoints are licensed under **CC-BY-NC-4.0 (non-commercial use only)** (`BLIP3D_CHECKPOINT_LICENSE = "CC-BY-NC-4.0"`, `BLIP3D_COMMERCIAL_SAFE = False`). No external BLIP-3D weights are bundled with Flint; verify compliance with CC-BY-NC-4.0 before loading external checkpoints.
+
+## webgpu-virtual-mesh
+
+`src/flint/assets/virtual_mesh_dag.mojo`, `src/flint/assets/virtual_mesh_pack.mojo`, and `src/flint/render/virtual_mesh_stream.mojo` are 100% pure-Mojo clean-room adaptations of the Nanite-style virtual-mesh pipeline from [ericflo/webgpu-virtual-mesh](https://github.com/ericflo/webgpu-virtual-mesh) (Apache-2.0 License): alternating-boundary cluster-group DAG construction with 3-point degree-2 FEM $L^2$ normal projection, Skilling 3D-Hilbert cluster packing into 4 KB-aligned `.flvm` byte-range containers with 14-bit quantized positions and octahedral `snorm8x2` normals, and bounded 4 KB LRU streaming with 2-bit ghost-bypass 1-pixel cut evaluation. No JavaScript/WebGPU/Rust/C++ dependencies are bundled.
+
+## open-3d-skills
+
+`src/flint/studio/render_reel.mojo`, `src/flint/studio/exploded_view.mojo`, `src/flint/studio/motion_prep.mojo`, and `.agents/skills/flint-3d-reel/SKILL.md` are 100% pure-Mojo clean-room adaptations of workflows and techniques from [Moh4696/open-3d-skills](https://github.com/Moh4696/open-3d-skills) (MIT License): 4-pass 3D product render reels and reference beat-sheet analysis, staged exploded-view mechanical explainers with x-ray shells, section cuts and non-overlapping side-margin leader-line callouts, edge-unmixing chroma-plate alpha keying with Safari-compatible stacked-alpha packing, and pairwise loop-point seam detection. No Node/Three.js/OpenCV/Playwright/FFmpeg dependencies are bundled.
+
+## SmartImposter
+
+`src/flint/render/octa_impostor.mojo`, `src/flint/procedural/fluvial_erosion.mojo`, and `src/flint/procedural/forest_succession.mojo` are 100% pure-Mojo clean-room adaptations of algorithms from [SamG-Coder/SmartImposter](https://github.com/SamG-Coder/SmartImposter) (MIT License): hemi-octahedral parallax impostor baking (albedo+AO, normal+spread, depth+coverage) with finite-shell ray-marching and coherent stochastic LOD dissolve, Braun & Willett (2013) / Cordonnier et al. (2016) priority-flood tectonic uplift & implicit stream-power fluvial erosion with Chaikin river extraction, and 8-biome seed-dispersal forest succession. No Rust, C++, or NVIDIA NGX/DLSS SDK dependencies are bundled.

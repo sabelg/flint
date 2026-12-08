@@ -1020,7 +1020,7 @@ PROJECT_TEMPLATES = (
     "plugin-kit",
 )
 PUBLISH_TARGETS = ("web", "pwa", "steamdeck", "appimage", "flatpak", "itch", "windows", "macos", "server")
-CLI_SUBCOMMANDS = ("new", "pkg", "publish", "models", "charpipe", "vfx", "studies", "visualize", "cad", "rig", "game", "meshqa", "pbr", "bench3d", "dxf", "video", "vsix", "relay", "doctor", "sdk-root", "version")
+CLI_SUBCOMMANDS = ("new", "pkg", "publish", "models", "charpipe", "vfx", "studies", "visualize", "cad", "rig", "game", "meshqa", "pbr", "bench3d", "dxf", "video", "vmesh", "reel", "sfm", "plan", "impostor", "vsix", "relay", "doctor", "sdk-root", "version")
 DELEGATED_FLINT_SH_COMMANDS = (
     "art-review",
     "first-art-edit",
@@ -3183,6 +3183,89 @@ def _cmd_video(argv: Sequence[str]) -> int:
     )
 
 
+def _cmd_vmesh(argv: Sequence[str]) -> int:
+    """Pure-Mojo Virtual-Mesh Cluster-Group DAG Builder, 3D-Hilbert `.flvm` Packer & Streaming Cut CLI."""
+    return _run_mojo_tool(
+        argv,
+        name="vmesh",
+        description="Pure-Mojo Nanite-style virtual-mesh DAG builder, 3D-Hilbert `.flvm` packer & 1-pixel cut simulator (`build`/`inspect`/`cut`).",
+        actions=("build", "inspect", "cut"),
+        tool_src_name="vmesh_tool.mojo",
+        bin_name="flint-vmesh",
+        dep_sources=(
+            ROOT / "src" / "flint" / "assets" / "virtual_mesh_dag.mojo",
+            ROOT / "src" / "flint" / "assets" / "virtual_mesh_pack.mojo",
+            ROOT / "src" / "flint" / "render" / "virtual_mesh_stream.mojo",
+        ),
+    )
+
+
+def _cmd_reel(argv: Sequence[str]) -> int:
+    """Pure-Mojo 3D Product Render-Reel, Staged Exploded View & Edge-Unmixing Motion Prep CLI."""
+    return _run_mojo_tool(
+        argv,
+        name="reel",
+        description="Pure-Mojo 3D render-reel generator, beat-sheet analyzer, staged exploded view, chroma alpha keyer & loop checker.",
+        actions=("presets", "render", "explode", "analyze-beats", "key-alpha", "loop-check"),
+        tool_src_name="reel_tool.mojo",
+        bin_name="flint-reel",
+        dep_sources=(
+            ROOT / "src" / "flint" / "studio" / "render_reel.mojo",
+            ROOT / "src" / "flint" / "studio" / "exploded_view.mojo",
+            ROOT / "src" / "flint" / "studio" / "motion_prep.mojo",
+        ),
+    )
+
+
+def _cmd_sfm(argv: Sequence[str]) -> int:
+    """Pure-Mojo COLMAP / TUM SfM Trajectory I/O, Keyframe SLERP & Adaptive Loop Refiner CLI."""
+    return _run_mojo_tool(
+        argv,
+        name="sfm",
+        description="Pure-Mojo commercial-safe COLMAP/TUM pose I/O, keyframe SLERP interpolation & adaptive bundle refinement.",
+        actions=("inspect-tum", "inspect-colmap", "interp", "refine-demo"),
+        tool_src_name="sfm_tool.mojo",
+        bin_name="flint-sfm",
+        dep_sources=(
+            ROOT / "src" / "flint" / "assets" / "sfm_io.mojo",
+            ROOT / "src" / "flint" / "procedural" / "loop_bundle.mojo",
+        ),
+    )
+
+
+def _cmd_plan(argv: Sequence[str]) -> int:
+    """Pure-Mojo Parametric Floorplan, 3-Tier Spatial Audit, DXF Readback & 3D Greybox CLI."""
+    return _run_mojo_tool(
+        argv,
+        name="plan",
+        description="Pure-Mojo commercial-safe floorplan area-balance audit, layered DXF readback, SVG/HTML reports & 3D greybox extrusion.",
+        actions=("presets", "validate", "export", "extrude-3d"),
+        tool_src_name="plan_tool.mojo",
+        bin_name="flint-plan",
+        dep_sources=(
+            ROOT / "src" / "flint" / "procedural" / "floorplan.mojo",
+            ROOT / "src" / "flint" / "procedural" / "dxf.mojo",
+        ),
+    )
+
+
+def _cmd_impostor(argv: Sequence[str]) -> int:
+    """Pure-Mojo Hemi-Octahedral Parallax Impostor, Fluvial Erosion & 8-Biome Forest CLI."""
+    return _run_mojo_tool(
+        argv,
+        name="impostor",
+        description="Pure-Mojo hemi-octahedral impostor baker/ray-marcher, Braun-Willett fluvial erosion & 8-biome forest succession.",
+        actions=("bake", "eval", "erode", "grow-forest", "export-glsl"),
+        tool_src_name="impostor_tool.mojo",
+        bin_name="flint-impostor",
+        dep_sources=(
+            ROOT / "src" / "flint" / "render" / "octa_impostor.mojo",
+            ROOT / "src" / "flint" / "procedural" / "fluvial_erosion.mojo",
+            ROOT / "src" / "flint" / "procedural" / "forest_succession.mojo",
+        ),
+    )
+
+
 def _cmd_models(argv: Sequence[str]) -> int:
     p = argparse.ArgumentParser(prog="flint models", description="List, SHA-256 verify, and license-audit Flint ML models.")
     p.add_argument("action", nargs="?", default="list", choices=("list", "verify", "check-license"))
@@ -3582,6 +3665,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _cmd_dxf(rest)
         if sub == "video":
             return _cmd_video(rest)
+        if sub == "vmesh":
+            return _cmd_vmesh(rest)
+        if sub == "reel":
+            return _cmd_reel(rest)
+        if sub == "sfm":
+            return _cmd_sfm(rest)
+        if sub == "plan":
+            return _cmd_plan(rest)
+        if sub == "impostor":
+            return _cmd_impostor(rest)
         if sub == "vsix":
             return _cmd_vsix(rest)
         if sub == "relay":

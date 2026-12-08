@@ -36,8 +36,38 @@ from flint.assets.jpeg import decode_image_auto
 from flint.assets.json import JsonDocument, parse_json
 from flint.assets.json_write import json_quote, json_text
 from flint.assets.mesh_builder import MeshBuilder
-from flint.assets.model import NativeMesh
+from flint.assets.model import NativeMesh, NativeModel
 from flint.assets.server import AssetServer
+from flint.assets.virtual_mesh_dag import build_virtual_mesh_dag, validate_virtual_mesh_dag
+from flint.assets.virtual_mesh_pack import pack_flvm
+from flint.assets.sfm_io import (
+    SfmScene,
+    export_colmap_cameras_txt,
+    export_colmap_images_txt,
+    export_colmap_points3d_txt,
+    export_tum_trajectory,
+    interpolate_keyframe_trajectory,
+    opencv_to_flint_pose,
+    parse_colmap_cameras_txt,
+    parse_colmap_images_txt,
+    parse_colmap_points3d_txt,
+    parse_tum_trajectory,
+)
+from flint.procedural.loop_bundle import (
+    LoopRefineConfig,
+    build_synthetic_orbit_sfm_bench,
+    coarse_pose_graph_average,
+    compute_reprojection_rmse,
+    refine_sfm_adaptive,
+)
+from flint.procedural.floorplan import (
+    export_floorplan_report_html,
+    export_floorplan_svg,
+    floorplan_preset_by_name,
+    floorplan_to_3d_mesh,
+    validate_floorplan,
+    verify_floorplan_dxf_readback,
+)
 from flint.audio.qoa import decode_qoa
 from flint.audio.server import BUS_SFX, AudioServer
 from flint.core.build_info import build_stamp
@@ -338,6 +368,7 @@ from flint.procedural.dxf import DxfDocument, dxf_preset_by_name, dxf_to_brep_so
 from flint.procedural.dxf_diff import diff_dxf_documents
 from flint.studio.dxf_html import export_dxf_diff_html, export_dxf_viewer_html
 from flint.studio.video_render import VideoRenderConfig, render_programmatic_video
+from flint.studio.render_reel import ReelConfig, render_product_reel
 from flint.studio.model_source import StudioModelSource
 from flint.studio.motion_revision import revise_motion_asset
 from flint.studio.revision_artifacts import publish_revision_artifact, revision_digest
@@ -351,6 +382,7 @@ from flint.procedural.shapes import (
     disc as proc_disc,
     grid as proc_grid,
     icosahedron as proc_icosahedron,
+    merge as proc_merge,
     sphere as proc_sphere,
     torus as proc_torus,
     torus_knot as proc_torus_knot,
@@ -373,6 +405,11 @@ from flint.render.aaa_post_tsr import CubeLut3D, make_lut3d_preset, parse_cube_l
 from flint.render.aaa_renderer import FlintAaaVulkanRenderer
 from flint.render.flip import flip_error_map, flip_heat_image, flip_mean
 from flint.render.material_graph import MaterialAsset
+from flint.render.octa_impostor import (
+    bake_octa_impostor_atlas,
+    export_impostor_atlas_pngs,
+    raymarch_octa_impostor,
+)
 from flint.render.plugin import (
     EnvironmentComponent,
     MaterialOverrideComponent,
@@ -5035,6 +5072,402 @@ struct McpServerV2(Movable, McpTransportHandler):
                 + ',"wrote_wav":' + ("true" if vres.wrote_wav else "false")
                 + ',"wrote_svg":' + ("true" if vres.wrote_svg else "false")
                 + ',"wrote_preview_html":' + ("true" if vres.wrote_preview_html else "false") + "}",
+            )
+        if tool_name == "assets.build_virtual_mesh":
+            var raw_glb = doc.text(doc.object_get(args_node, "glb_path"), "")
+            var preset = doc.text(doc.object_get(args_node, "preset"), "sphere")
+            var max_tris = max(8, min(128, doc.integer(doc.object_get(args_node, "max_tris"), 64)))
+            var group_size = max(2, min(16, doc.integer(doc.object_get(args_node, "group_size"), 8)))
+            var max_lods = max(1, min(10, doc.integer(doc.object_get(args_node, "max_lods"), 6)))
+            var raw_out = doc.text(doc.object_get(args_node, "flvm_out"), "")
+
+            var src_mesh: NativeMesh
+            var src_label = String("preset:") + preset
+            if raw_glb.byte_length() > 0:
+                var safe_glb: String
+                try:
+                    safe_glb = _sanitize_workspace_path(self.workspace_root, raw_glb, allow_root_dir=False)
+                except e:
+                    return (True, '{"ok":false,"error":' + json_quote("sandbox rejected glb_path: " + String(e)) + "}")
+                var mdl = load_native_glb(safe_glb)
+                if len(mdl.meshes) == 0:
+                    return (True, '{"ok":false,"error":' + json_quote("failed to load glb: " + raw_glb) + "}")
+                src_mesh = mdl.meshes[0].copy() if len(mdl.meshes) == 1 else proc_merge(mdl.meshes)
+                src_label = "glb:" + raw_glb
+            elif preset == "sphere":
+                src_mesh = proc_sphere(Float32(1.0), 28, True)
+            elif preset == "icosahedron":
+                src_mesh = proc_icosahedron(Float32(1.0), 3, True)
+            elif preset == "torus":
+                src_mesh = proc_torus(Float32(1.0), Float32(0.35), 32, 16, True)
+            elif preset == "torus_knot":
+                src_mesh = proc_torus_knot(2, 3, Float32(1.0), Float32(0.25), 64, 12, True)
+            else:
+                var solid = cad_preset_by_name(preset)
+                src_mesh = brep_to_mesh(solid)
+                src_label = "cad:" + solid.name
+
+            var dag = build_virtual_mesh_dag(src_mesh, max_tris, group_size, max_lods)
+            var val = validate_virtual_mesh_dag(dag)
+            var flvm = pack_flvm(dag)
+            var wrote_flvm = False
+            if raw_out.byte_length() > 0:
+                var safe_out: String
+                try:
+                    safe_out = sanitize_output_path(self.workspace_root, raw_out)
+                except e:
+                    return (True, '{"ok":false,"error":' + json_quote("sandbox rejected flvm_out: " + String(e)) + "}")
+                var pdir = parent_directory(safe_out)
+                if pdir.byte_length() > 0:
+                    _ = make_dirs(pdir)
+                wrote_flvm = write_file_durable(safe_out, flvm)
+                if not wrote_flvm:
+                    return (True, '{"ok":false,"error":"failed to write flvm_out"}')
+
+            return (
+                False,
+                '{"ok":' + ("true" if val[0] else "false")
+                + ',"source":' + json_quote(src_label)
+                + ',"clusters":' + String(len(dag.clusters))
+                + ',"groups":' + String(len(dag.groups))
+                + ',"max_lod":' + String(dag.max_lod)
+                + ',"root_clusters":' + String(len(dag.root_cluster_ids))
+                + ',"lod0_tris":' + String(dag.total_lod0_tris)
+                + ',"flvm_bytes":' + String(len(flvm))
+                + ',"valid":' + ("true" if val[0] else "false")
+                + ',"validation_msg":' + json_quote(val[1])
+                + ',"wrote_flvm":' + ("true" if wrote_flvm else "false") + "}",
+            )
+        if tool_name == "studio.render_product_reel":
+            var raw_glb = doc.text(doc.object_get(args_node, "glb_path"), "")
+            var preset = doc.text(doc.object_get(args_node, "preset"), "torus")
+            var w = max(64, min(720, doc.integer(doc.object_get(args_node, "width"), 224)))
+            var h = max(64, min(720, doc.integer(doc.object_get(args_node, "height"), 168)))
+            var fps = max(5, min(60, doc.integer(doc.object_get(args_node, "fps"), 24)))
+            var frames = max(8, min(180, doc.integer(doc.object_get(args_node, "frames"), 32)))
+            var raw_gif = doc.text(doc.object_get(args_node, "gif_out"), "")
+            var raw_y4m = doc.text(doc.object_get(args_node, "y4m_out"), "")
+            var raw_html = doc.text(doc.object_get(args_node, "html_out"), "")
+            var raw_beats = doc.text(doc.object_get(args_node, "beats_out"), "")
+            var raw_tl = doc.text(doc.object_get(args_node, "timeline_png_out"), "")
+
+            var src_mesh: NativeMesh
+            var src_label = String("preset:") + preset
+            if raw_glb.byte_length() > 0:
+                var safe_glb: String
+                try:
+                    safe_glb = _sanitize_workspace_path(self.workspace_root, raw_glb, allow_root_dir=False)
+                except e:
+                    return (True, '{"ok":false,"error":' + json_quote("sandbox rejected glb_path: " + String(e)) + "}")
+                var mdl = load_native_glb(safe_glb)
+                if len(mdl.meshes) == 0:
+                    return (True, '{"ok":false,"error":' + json_quote("failed to load glb: " + raw_glb) + "}")
+                src_mesh = mdl.meshes[0].copy() if len(mdl.meshes) == 1 else proc_merge(mdl.meshes)
+                src_label = "glb:" + raw_glb
+            elif preset == "torus":
+                src_mesh = proc_torus(Float32(1.0), Float32(0.35), 28, 14, True)
+            elif preset == "torus_knot":
+                src_mesh = proc_torus_knot(2, 3, Float32(1.0), Float32(0.24), 56, 10, True)
+            elif preset == "sphere":
+                src_mesh = proc_sphere(Float32(1.0), 24, True)
+            elif preset == "icosahedron":
+                src_mesh = proc_icosahedron(Float32(1.0), 2, True)
+            else:
+                var solid = cad_preset_by_name(preset)
+                src_mesh = brep_to_mesh(solid)
+                src_label = "cad:" + solid.name
+
+            var gif_p = String("")
+            var y4m_p = String("")
+            var html_p = String("")
+            var beats_p = String("")
+            var tl_p = String("")
+            try:
+                if raw_gif.byte_length() > 0:
+                    gif_p = sanitize_output_path(self.workspace_root, raw_gif)
+                if raw_y4m.byte_length() > 0:
+                    y4m_p = sanitize_output_path(self.workspace_root, raw_y4m)
+                if raw_html.byte_length() > 0:
+                    html_p = sanitize_output_path(self.workspace_root, raw_html)
+                if raw_beats.byte_length() > 0:
+                    beats_p = sanitize_output_path(self.workspace_root, raw_beats)
+                if raw_tl.byte_length() > 0:
+                    tl_p = sanitize_output_path(self.workspace_root, raw_tl)
+            except e:
+                return (True, '{"ok":false,"error":' + json_quote("sandbox rejected reel output path: " + String(e)) + "}")
+
+            var rres = render_product_reel(src_mesh, ReelConfig(src_label, w, h, fps, frames), gif_p, y4m_p, html_p, beats_p, tl_p)
+            return (
+                False,
+                '{"ok":' + ("true" if rres.ok else "false")
+                + ',"source":' + json_quote(src_label)
+                + ',"frames_rendered":' + String(rres.frames_rendered)
+                + ',"detected_cuts":' + String(rres.detected_cuts)
+                + ',"shot_count":' + String(rres.shot_count)
+                + ',"wrote_gif":' + ("true" if rres.wrote_gif else "false")
+                + ',"wrote_y4m":' + ("true" if rres.wrote_y4m else "false")
+                + ',"wrote_html":' + ("true" if rres.wrote_html else "false")
+                + ',"wrote_beats":' + ("true" if rres.wrote_beats else "false")
+                + ',"wrote_timeline_png":' + ("true" if rres.wrote_timeline_png else "false")
+                + ',"beats":' + rres.beats_json + "}",
+            )
+        if tool_name == "scene.import_sfm_poses":
+            var raw_tum = doc.text(doc.object_get(args_node, "tum_path"), "")
+            var raw_colmap = doc.text(doc.object_get(args_node, "colmap_dir"), "")
+            var do_refine = doc.boolean(doc.object_get(args_node, "refine"), True)
+            var interp_fps = doc.integer(doc.object_get(args_node, "interp_fps"), 0)
+            var raw_tum_out = doc.text(doc.object_get(args_node, "tum_out"), "")
+            var raw_col_out = doc.text(doc.object_get(args_node, "colmap_out_dir"), "")
+
+            var sfm_scene = SfmScene()
+            var rmse_before = Float32(0.0)
+            var rmse_after = Float32(0.0)
+            var stop_it = 0
+            var converged = True
+            var src_kind = String("demo_orbit")
+
+            if raw_tum.byte_length() > 0:
+                var st: String
+                try:
+                    st = _sanitize_workspace_path(self.workspace_root, raw_tum, allow_root_dir=False)
+                except e:
+                    return (True, '{"ok":false,"error":' + json_quote("sandbox rejected tum_path: " + String(e)) + "}")
+                var tb = read_bytes(st)
+                if len(tb) == 0:
+                    return (True, '{"ok":false,"error":"failed to read tum_path"}')
+                sfm_scene.poses = parse_tum_trajectory(String(unsafe_from_utf8=tb))
+                src_kind = "tum:" + raw_tum
+            elif raw_colmap.byte_length() > 0:
+                var sc: String
+                try:
+                    sc = _sanitize_workspace_path(self.workspace_root, raw_colmap, allow_root_dir=False)
+                except e:
+                    return (True, '{"ok":false,"error":' + json_quote("sandbox rejected colmap_dir: " + String(e)) + "}")
+                var cb = read_bytes(sc + "/cameras.txt")
+                var ib = read_bytes(sc + "/images.txt")
+                if len(cb) == 0 or len(ib) == 0:
+                    return (True, '{"ok":false,"error":"missing cameras.txt or images.txt in colmap_dir"}')
+                sfm_scene.cameras = parse_colmap_cameras_txt(String(unsafe_from_utf8=cb))
+                sfm_scene.poses = parse_colmap_images_txt(String(unsafe_from_utf8=ib))
+                var pb = read_bytes(sc + "/points3D.txt")
+                if len(pb) > 0:
+                    sfm_scene.points = parse_colmap_points3d_txt(String(unsafe_from_utf8=pb))
+                src_kind = "colmap:" + raw_colmap
+            else:
+                var bench = build_synthetic_orbit_sfm_bench(8, 36, Float32(0.08), Float32(0.06))
+                sfm_scene = bench[0].copy()
+                rmse_before = compute_reprojection_rmse(sfm_scene, bench[1])
+                rmse_after = rmse_before
+                if do_refine:
+                    coarse_pose_graph_average(sfm_scene.poses, bench[2], 10)
+                    var rep = refine_sfm_adaptive(sfm_scene, bench[1], LoopRefineConfig.default_cfg())
+                    rmse_after = rep.final_rmse_px
+                    stop_it = rep.stop_iter
+                    converged = rep.converged
+
+            var interp_count = len(sfm_scene.poses)
+            if interp_fps > 0 and len(sfm_scene.poses) >= 2:
+                var t0 = sfm_scene.poses[0].timestamp
+                var t1 = sfm_scene.poses[len(sfm_scene.poses) - 1].timestamp
+                var steps = max(2, min(2000, Int((t1 - t0) * Float64(interp_fps)) + 1))
+                var ts = List[Float64](capacity=steps)
+                for si in range(steps):
+                    ts.append(t0 + (t1 - t0) * Float64(si) / Float64(max(1, steps - 1)))
+                sfm_scene.poses = interpolate_keyframe_trajectory(sfm_scene.poses, ts)
+                interp_count = len(sfm_scene.poses)
+
+            var wrote_tum = False
+            if raw_tum_out.byte_length() > 0:
+                var sto: String
+                try:
+                    sto = sanitize_output_path(self.workspace_root, raw_tum_out)
+                except e:
+                    return (True, '{"ok":false,"error":' + json_quote("sandbox rejected tum_out: " + String(e)) + "}")
+                var tt = export_tum_trajectory(sfm_scene.poses)
+                var tb_out = tt.as_bytes()
+                var tbuf = List[UInt8](capacity=len(tb_out))
+                for bi in range(len(tb_out)):
+                    tbuf.append(tb_out[bi])
+                wrote_tum = write_file_durable(sto, tbuf)
+
+            var wrote_colmap = False
+            if raw_col_out.byte_length() > 0:
+                var sco: String
+                try:
+                    sco = _sanitize_workspace_path(self.workspace_root, raw_col_out, allow_root_dir=False)
+                except e:
+                    return (True, '{"ok":false,"error":' + json_quote("sandbox rejected colmap_out_dir: " + String(e)) + "}")
+                _ = make_dirs(sco)
+                var c_str = export_colmap_cameras_txt(sfm_scene.cameras)
+                var i_str = export_colmap_images_txt(sfm_scene.poses)
+                var p_str = export_colmap_points3d_txt(sfm_scene.points)
+                var cb_s = c_str.as_bytes(); var cbuf = List[UInt8](capacity=len(cb_s))
+                for bi in range(len(cb_s)):
+                    cbuf.append(cb_s[bi])
+                var ib_s = i_str.as_bytes(); var ibuf = List[UInt8](capacity=len(ib_s))
+                for bi in range(len(ib_s)):
+                    ibuf.append(ib_s[bi])
+                var pb_s = p_str.as_bytes(); var pbuf = List[UInt8](capacity=len(pb_s))
+                for bi in range(len(pb_s)):
+                    pbuf.append(pb_s[bi])
+                wrote_colmap = (
+                    write_file_durable(sco + "/cameras.txt", cbuf)
+                    and write_file_durable(sco + "/images.txt", ibuf)
+                    and write_file_durable(sco + "/points3D.txt", pbuf)
+                )
+
+            var first_pos_json = String("null")
+            if len(sfm_scene.poses) > 0:
+                var fl0 = opencv_to_flint_pose(sfm_scene.poses[0].pos_c2w, sfm_scene.poses[0].rot_c2w)
+                first_pos_json = _fmt_vec3_json(fl0[0])
+
+            return (
+                False,
+                '{"ok":true,"source":' + json_quote(src_kind)
+                + ',"cameras":' + String(len(sfm_scene.cameras))
+                + ',"poses":' + String(interp_count)
+                + ',"points":' + String(len(sfm_scene.points))
+                + ',"rmse_before_px":' + String(Float64(rmse_before))
+                + ',"rmse_after_px":' + String(Float64(rmse_after))
+                + ',"stop_iter":' + String(stop_it)
+                + ',"converged":' + ("true" if converged else "false")
+                + ',"first_flint_pos":' + first_pos_json
+                + ',"wrote_tum":' + ("true" if wrote_tum else "false")
+                + ',"wrote_colmap":' + ("true" if wrote_colmap else "false") + "}",
+            )
+        if tool_name == "cad.plan_and_validate":
+            var preset = doc.text(doc.object_get(args_node, "preset"), "workshop_floor")
+            var raw_dxf = doc.text(doc.object_get(args_node, "dxf_out"), "")
+            var raw_svg = doc.text(doc.object_get(args_node, "svg_out"), "")
+            var raw_html = doc.text(doc.object_get(args_node, "html_out"), "")
+            var raw_glb = doc.text(doc.object_get(args_node, "glb_out"), "")
+
+            var spec = floorplan_preset_by_name(preset)
+            var rep = validate_floorplan(spec)
+            var rb = verify_floorplan_dxf_readback(spec)
+
+            var wrote_dxf = False
+            var wrote_svg = False
+            var wrote_html = False
+            var wrote_glb = False
+            try:
+                if raw_dxf.byte_length() > 0:
+                    var sd = sanitize_output_path(self.workspace_root, raw_dxf)
+                    var db = rb[0].as_bytes()
+                    var dbuf = List[UInt8](capacity=len(db))
+                    for bi in range(len(db)):
+                        dbuf.append(db[bi])
+                    wrote_dxf = write_file_durable(sd, dbuf)
+                if raw_svg.byte_length() > 0:
+                    var ss = sanitize_output_path(self.workspace_root, raw_svg)
+                    var svg_s = export_floorplan_svg(spec, rep)
+                    var sb = svg_s.as_bytes()
+                    var sbuf = List[UInt8](capacity=len(sb))
+                    for bi in range(len(sb)):
+                        sbuf.append(sb[bi])
+                    wrote_svg = write_file_durable(ss, sbuf)
+                if raw_html.byte_length() > 0:
+                    var sh = sanitize_output_path(self.workspace_root, raw_html)
+                    var h_s = export_floorplan_report_html(spec, rep, rb[1])
+                    var hb = h_s.as_bytes()
+                    var hbuf = List[UInt8](capacity=len(hb))
+                    for bi in range(len(hb)):
+                        hbuf.append(hb[bi])
+                    wrote_html = write_file_durable(sh, hbuf)
+                if raw_glb.byte_length() > 0:
+                    var sg = sanitize_output_path(self.workspace_root, raw_glb)
+                    var m3d = floorplan_to_3d_mesh(spec)
+                    var mdl = NativeModel()
+                    mdl.meshes.append(m3d^)
+                    var glb_b = encode_native_glb(mdl)
+                    wrote_glb = write_file_durable(sg, glb_b)
+            except e:
+                return (True, '{"ok":false,"error":' + json_quote("sandbox rejected floorplan output path: " + String(e)) + "}")
+
+            return (
+                False,
+                '{"ok":' + ("true" if (rep.ok and rb[1].ok) else "false")
+                + ',"preset":' + json_quote(spec.name)
+                + ',"gross_area_m2":' + String(Float64(rep.gross_area_m2))
+                + ',"net_area_m2":' + String(Float64(rep.net_programmed_area_m2))
+                + ',"circulation_ratio":' + String(Float64(rep.circulation_ratio))
+                + ',"reachable_rooms":' + String(rep.reachable_rooms)
+                + ',"total_rooms":' + String(rep.total_rooms)
+                + ',"tier1_errors":' + String(rep.tier1_errors)
+                + ',"tier2_revisions":' + String(rep.tier2_revisions)
+                + ',"tier3_advisories":' + String(rep.tier3_advisories)
+                + ',"dxf_readback_ok":' + ("true" if rb[1].ok else "false")
+                + ',"dxf_entities":' + String(rb[1].readback_entities)
+                + ',"wrote_dxf":' + ("true" if wrote_dxf else "false")
+                + ',"wrote_svg":' + ("true" if wrote_svg else "false")
+                + ',"wrote_html":' + ("true" if wrote_html else "false")
+                + ',"wrote_glb":' + ("true" if wrote_glb else "false") + "}",
+            )
+        if tool_name == "render.bake_octa_impostor":
+            var raw_glb = doc.text(doc.object_get(args_node, "glb_path"), "")
+            var preset = doc.text(doc.object_get(args_node, "preset"), "tree")
+            var grid_n = max(2, min(12, doc.integer(doc.object_get(args_node, "grid_n"), 4)))
+            var cell_res = max(8, min(128, doc.integer(doc.object_get(args_node, "cell_res"), 32)))
+            var raw_alb = doc.text(doc.object_get(args_node, "albedo_png_out"), "")
+            var raw_nrm = doc.text(doc.object_get(args_node, "normal_png_out"), "")
+            var raw_dep = doc.text(doc.object_get(args_node, "depth_png_out"), "")
+
+            var src_mesh: NativeMesh
+            var src_label = String("preset:") + preset
+            if raw_glb.byte_length() > 0:
+                var sg: String
+                try:
+                    sg = _sanitize_workspace_path(self.workspace_root, raw_glb, allow_root_dir=False)
+                except e:
+                    return (True, '{"ok":false,"error":' + json_quote("sandbox rejected glb_path: " + String(e)) + "}")
+                var mdl = load_native_glb(sg)
+                if len(mdl.meshes) == 0:
+                    return (True, '{"ok":false,"error":' + json_quote("failed to load glb: " + raw_glb) + "}")
+                src_mesh = mdl.meshes[0].copy() if len(mdl.meshes) == 1 else proc_merge(mdl.meshes)
+                src_label = "glb:" + raw_glb
+            elif preset == "tree" or preset == "pine":
+                src_mesh = proc_cone(Float32(0.85), Float32(1.8), 16, True)
+            elif preset == "sphere":
+                src_mesh = proc_sphere(Float32(1.0), 20, True)
+            elif preset == "torus":
+                src_mesh = proc_torus(Float32(1.0), Float32(0.35), 24, 12, True)
+            else:
+                var solid = cad_preset_by_name(preset)
+                src_mesh = brep_to_mesh(solid)
+                src_label = "cad:" + solid.name
+
+            var atlas = bake_octa_impostor_atlas(src_mesh, grid_n, cell_res, src_label)
+            var probe = raymarch_octa_impostor(atlas, atlas.center + Vec3(0.0, 2.5, 2.5), Vec3(0.0, -2.5, -2.5))
+            var pngs = export_impostor_atlas_pngs(atlas)
+            var p_alb = pngs[0].copy()
+            var p_nrm = pngs[1].copy()
+            var p_dep = pngs[2].copy()
+
+            var w_alb = False
+            var w_nrm = False
+            var w_dep = False
+            try:
+                if raw_alb.byte_length() > 0:
+                    w_alb = write_file_durable(sanitize_output_path(self.workspace_root, raw_alb), p_alb)
+                if raw_nrm.byte_length() > 0:
+                    w_nrm = write_file_durable(sanitize_output_path(self.workspace_root, raw_nrm), p_nrm)
+                if raw_dep.byte_length() > 0:
+                    w_dep = write_file_durable(sanitize_output_path(self.workspace_root, raw_dep), p_dep)
+            except e:
+                return (True, '{"ok":false,"error":' + json_quote("sandbox rejected impostor output path: " + String(e)) + "}")
+
+            return (
+                False,
+                '{"ok":true,"source":' + json_quote(src_label)
+                + ',"grid_n":' + String(atlas.grid_n)
+                + ',"cell_res":' + String(atlas.cell_res)
+                + ',"atlas_dim":' + String(atlas.atlas_dim)
+                + ',"covered_texels":' + String(atlas.covered_texels)
+                + ',"parallax_probe_hit":' + ("true" if probe.hit else "false")
+                + ',"probe_ao":' + String(Float64(probe.ao))
+                + ',"wrote_albedo":' + ("true" if w_alb else "false")
+                + ',"wrote_normal":' + ("true" if w_nrm else "false")
+                + ',"wrote_depth":' + ("true" if w_dep else "false") + "}",
             )
         # 7. assets.list_and_cook (strictly sandboxed inside `workspace_root`)
         if tool_name == "assets.list_and_cook":

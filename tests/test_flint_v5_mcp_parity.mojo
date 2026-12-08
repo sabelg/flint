@@ -137,8 +137,13 @@ def test_mcp_tools_list_json_and_15_tools_parity() raises:
     expected_new_tools.append("cad.dxf_diff_and_html")
     expected_new_tools.append("cad.dxf_to_brep")
     expected_new_tools.append("studio.render_programmatic_video")
+    expected_new_tools.append("assets.build_virtual_mesh")
+    expected_new_tools.append("studio.render_product_reel")
+    expected_new_tools.append("scene.import_sfm_poses")
+    expected_new_tools.append("cad.plan_and_validate")
+    expected_new_tools.append("render.bake_octa_impostor")
 
-    assert_equal(len(expected_new_tools), 15)
+    assert_equal(len(expected_new_tools), 20)
     for i in range(len(expected_new_tools)):
         var tool = expected_new_tools[i]
         assert_true(_contains_str(plain_names, tool))
@@ -164,6 +169,11 @@ def test_mcp_tool_mutating_flags() raises:
     assert_true(mcp_tool_is_mutating("cad.dxf_diff_and_html"))
     assert_true(mcp_tool_is_mutating("cad.dxf_to_brep"))
     assert_true(mcp_tool_is_mutating("studio.render_programmatic_video"))
+    assert_true(mcp_tool_is_mutating("assets.build_virtual_mesh"))
+    assert_true(mcp_tool_is_mutating("studio.render_product_reel"))
+    assert_true(mcp_tool_is_mutating("scene.import_sfm_poses"))
+    assert_true(mcp_tool_is_mutating("cad.plan_and_validate"))
+    assert_true(mcp_tool_is_mutating("render.bake_octa_impostor"))
 
     # Core baseline sanity checks + fail-closed default for unknown tools
     assert_false(mcp_tool_is_mutating("ecs.query_entities"))
