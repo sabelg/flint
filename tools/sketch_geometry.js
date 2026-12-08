@@ -1,5 +1,5 @@
 // WebGL storage for indexed meshes authored or edited by the Wasm callback.
-function makeFlintGeometry(gl, geometry, draws, firstHandle = draws.length) {
+function makeFlintGeometry(gl, geometry, draws, firstHandle = draws.length, gpu = null) {
   const maxElements = 1 << 20, maxMeshes = 4096;
   let ownedVertices = 0, ownedTriangles = 0, ownedMeshes = 0;
   let sums = new Float64Array(0);
@@ -98,10 +98,11 @@ function makeFlintGeometry(gl, geometry, draws, firstHandle = draws.length) {
   function releaseStorage(mesh) {
     pending.delete(mesh);
     owned.delete(mesh);
-    if (mesh.buffers) {
+    if (mesh.buffers && gl) {
       gl.deleteVertexArray(mesh.vao);
       for (const buffer of Object.values(mesh.buffers)) gl.deleteBuffer(buffer);
     }
+    if (gpu) gpu.removeMesh(geometry.indexOf(mesh));
     ownedVertices -= mesh.vertices;
     ownedTriangles -= triangleCount(mesh);
     ownedMeshes--;
@@ -283,12 +284,13 @@ function makeFlintGeometry(gl, geometry, draws, firstHandle = draws.length) {
   function flush() {
     for (const mesh of pending) {
       const dirty = mesh.dirty;
-      if (dirty.indices) mesh.topologyRevision = (mesh.topologyRevision || 0) + 1;
+      if (gpu || dirty.indices) mesh.topologyRevision = (mesh.topologyRevision || 0) + 1;
       const shapeChanged = dirty.positions || dirty.indices;
       if (shapeChanged && (!dirty.posed || dirty.indices)) {
         mesh.source.normals ??= new Float32Array(mesh.vertices * 3);
         rebuildNormals(mesh.source);
       }
+      if (gpu) { mesh.dirty = {}; continue; }
       if (!mesh.buffers) {
         mesh.vao = gl.createVertexArray();
         mesh.buffers = {};
