@@ -1,0 +1,16 @@
+*{box-sizing:border-box}
+:root{color-scheme:dark;font:16px/1.45 "DM Sans",system-ui,sans-serif;color:#ece8d9;background:#182620}
+body{margin:0}header{display:flex;align-items:center;justify-content:space-between;padding:.83rem clamp(1rem,3vw,3rem);border-bottom:1px solid #475449;color:#c8cebc;font-size:.87rem}header a,summary,.file,.files button{color:#dfc799}
+main{max-width:110rem;margin:auto;display:grid;grid-template-columns:minmax(0,1fr) minmax(16rem,21rem);min-height:calc(100dvh - 3rem)}
+.scene{position:relative;min-height:35rem;overflow:hidden;background:#222d27}iframe{position:absolute;inset:0;width:100%;height:100%;border:0}
+.viewbar,#steps,.actions,.files{display:flex;align-items:center;gap:.45rem;flex-wrap:wrap}
+.viewbar{position:absolute;bottom:1rem;left:1rem;right:1rem;pointer-events:none}.viewbar button{pointer-events:auto;background:#1a2b23eb}#steps[hidden]{display:none}
+aside{padding:clamp(1.2rem,2.3vw,2.4rem);background:#1e2e26;border-left:1px solid #4a574a}
+h1{font:normal clamp(2.3rem,3.5vw,3.5rem)/1.03 "Instrument Serif",Georgia,serif;margin:.25rem 0 .55rem}
+.intro{color:#c6cdbb;margin:0 0 1.6rem}fieldset{border:0;margin:0;padding:0;min-width:0}
+legend{font-size:.82rem;font-weight:700;color:#d3d5bf}#inventory{display:flex;flex-wrap:wrap;gap:.35rem;margin:.45rem 0 1.3rem}
+button,.file{font:inherit;cursor:pointer}button{color:inherit;border:1px solid #758172;border-radius:.35rem;background:#2b3b31;font-size:.84rem;padding:.48rem .68rem}
+button:hover{border-color:#e0c795}button:disabled{opacity:.55}button[aria-pressed=true],#save{background:#e6ce9f;color:#233127;border-color:#e6ce9f}label[for=across],label[for=depth],label[for=angle]{display:flex;justify-content:space-between;font-size:.85rem}
+output{font-variant-numeric:tabular-nums;color:#c8c9b6}input[type=range]{width:100%;accent-color:#d8bb83;margin:.4rem 0 1rem}.actions{margin-top:.3rem}.files{margin:.7rem 0}.files button,.file{background:none;border:0;font-size:.82rem;text-decoration:underline;padding:.2rem 0}.files{gap:1rem}#upload{width:1px;height:1px;position:absolute;clip-path:inset(50%)}.file:has(+input:focus-visible),:focus-visible{outline:2px solid #f0cd90;outline-offset:3px}
+#status{min-height:2.6em;color:#d2d7c5;font-size:.84rem}details{border-top:1px solid #536253;padding-top:.8rem;font-size:.85rem}summary{cursor:pointer}figure{margin:.8rem 0}figure img{display:block;width:100%;border-radius:.2rem}figcaption{margin:.3rem 0;color:#c2c9b6}
+@media(max-width:760px){main{display:block}.scene{height:55svh;min-height:19rem}.viewbar{bottom:.5rem;left:.5rem;right:.5rem}.viewbar button{padding:.45rem .57rem}aside{border-left:0;border-top:1px solid #536253}.intro{margin-bottom:1rem}header{padding:.6rem 1rem}}

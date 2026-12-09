@@ -1,0 +1,112 @@
+{
+  "version": 1,
+  "id": "fern-exchange-seed-stall",
+  "title": "Seed Merchant",
+  "reference": {
+    "image": "reference.webp",
+    "cleanPlate": "clean-plate.webp",
+    "camera": {
+      "eye": [
+        0.52,
+        2.12,
+        3.63
+      ],
+      "target": [
+        0,
+        1.28,
+        -0.17
+      ],
+      "verticalFov": 44
+    },
+    "origin": "Rendered from the authored Fern Exchange stall. Both images use the same camera. The counter behind the props is modeled walnut."
+  },
+  "environment": {
+    "desktop": {
+      "page": "plate.html",
+      "spz": "assets/canopy.spz",
+      "count": 1200
+    },
+    "mobile": {
+      "page": "plate-mobile.html",
+      "spz": "assets/canopy-mobile.spz",
+      "count": 300
+    },
+    "axes": "right-up-back",
+    "metresPerUnit": 1,
+    "groundY": 0,
+    "collider": "assets/counter-collider.glb"
+  },
+  "assets": [
+    {
+      "id": "fern",
+      "label": "Potted fern",
+      "mesh": "assets/fern.glb",
+      "footprint": 0.22,
+      "evidence": "Right of the reference frame, split fronds over a terracotta rim."
+    },
+    {
+      "id": "canister",
+      "label": "Seed canister",
+      "mesh": "assets/canister.glb",
+      "footprint": 0.2,
+      "evidence": "Center of the counter, a labeled green cylinder with a brass lid."
+    },
+    {
+      "id": "lantern",
+      "label": "Brass lantern",
+      "mesh": "assets/lantern.glb",
+      "footprint": 0.18,
+      "evidence": "Left of the reference frame, amber glass inside a brass cage."
+    }
+  ],
+  "placements": [
+    {
+      "id": "fern-01",
+      "asset": "fern",
+      "physics": "static",
+      "position": [
+        -0.98,
+        1.03,
+        0.05
+      ],
+      "yaw": 0
+    },
+    {
+      "id": "seeds-01",
+      "asset": "canister",
+      "physics": "static",
+      "position": [
+        0,
+        1.03,
+        0.12
+      ],
+      "yaw": 0
+    },
+    {
+      "id": "lamp-01",
+      "asset": "lantern",
+      "physics": "static",
+      "position": [
+        0.96,
+        1.03,
+        -0.04
+      ],
+      "yaw": 0
+    }
+  ],
+  "build": {
+    "propBuilder": "examples/sketches/fern_exchange/stall_props.mojo",
+    "plateSketch": "examples/sketches/fern_exchange/stall_plate.mojo",
+    "sharedInputs": [
+      "examples/sketches/fern_exchange/craft.mojo"
+    ],
+    "plateInputs": [
+      "examples/sketches/fern_exchange/exchange_hall.mojo",
+      "examples/sketches/fern_exchange/glasshouse.hdr",
+      "examples/sketches/fern_exchange/slate.jpg",
+      "examples/sketches/fern_exchange/seed-merchant.jpg",
+      "examples/sketches/fern_exchange/joinery-grain.jpg"
+    ],
+    "backdropVariable": "FLINT_STALL_SPZ"
+  }
+}

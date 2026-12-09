@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#182620"><title>Seed Merchant · Fern Exchange</title>
+<link rel="stylesheet" href="stall.css"><script src="stall.js" type="module"></script>
+</head><body>
+<header><a href="../gallery.html">Flint Art Gallery</a><span>Fern Exchange</span></header>
+<main><section class="scene" aria-label="Editable 3D stall"><iframe id="view" title="Fern Exchange 3D seed stall"></iframe>
+<div class="viewbar"><button id="walk" disabled>Walk the aisle</button><div id="steps" hidden><button id="left" aria-label="Step left">←</button><button id="forward" aria-label="Step forward">↑</button><button id="back" aria-label="Step back">↓</button><button id="right" aria-label="Step right">→</button></div><button id="sourceView" disabled>Source view</button></div></section>
+<aside><h1>Seed Merchant</h1><p class="intro">Drag a prop across the walnut counter. Drag the background to orbit.</p>
+<form><fieldset id="editor" disabled><legend>Counter inventory</legend><div id="inventory"></div>
+<label for="across">Across <output id="xValue"></output></label><input type="range" id="across" step=".01">
+<label for="depth">Depth <output id="zValue"></output></label><input type="range" id="depth" step=".01">
+<label for="angle">Rotation <output id="yawValue"></output></label><input type="range" id="angle" min="-180" max="180" step="1">
+<div class="actions"><button type="button" id="save">Save layout</button><button type="button" id="reopen">Reopen saved</button></div>
+<div class="files"><button type="button" id="download">Download JSON</button><label class="file" for="upload">Open JSON</label><input type="file" id="upload" accept=".json,application/json"></div>
+</fieldset></form><p role="status" id="status">Loading the stall…</p>
+<details id="evidence"><summary>Reference &amp; clean plate</summary><figure><img loading="lazy" src="reference.webp" alt="Seed counter with the three props in their original positions"><figcaption>Original placement</figcaption></figure><figure><img loading="lazy" src="clean-plate.webp" alt="Same camera and empty walnut counter"><figcaption>Clean plate · props removed</figcaption></figure></details></aside></main>
+</body></html>
