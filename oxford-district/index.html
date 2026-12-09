@@ -2,7 +2,14 @@
 <title>Oxford District · Flint Gallery</title><style>
 *{box-sizing:border-box}body{margin:0;background:#e8e6dd;color:#20312d;font:1rem/1.45 "DM Sans",system-ui,sans-serif}main{display:grid;grid-template-columns:minmax(0,1fr) 19rem;min-height:100dvh}canvas{width:100%;height:100dvh;display:block;touch-action:none}aside{padding:1.6rem;background:#f6f4ed;overflow:auto}h1{font:2.6rem/1.05 Georgia,serif;margin:0 0 1.5rem}label,select,input{display:block;width:100%}label{margin:.9rem 0 .25rem}select{font:inherit;padding:.4rem}input{accent-color:#267468}a{color:#20584e}#links{display:grid;gap:.4rem}#status,footer{font-size:.85rem}footer{margin-top:2rem} @media(max-width:700px){main{display:block}canvas{height:54svh}aside{padding:1rem 1.3rem}h1{font-size:2rem}}
 .viewport{position:relative;min-width:0}.zoom{position:absolute;bottom:.75rem;right:.75rem;display:flex;gap:.35rem}.zoom button{width:44px;height:44px;border:1px solid #62766e;border-radius:.4rem;background:#faf9f4;color:#20312d;font:1.5rem system-ui;touch-action:manipulation}#pose{height:44px;margin:0;touch-action:pan-y}
+[hidden]{display:none!important}.viewport{align-self:start}.walk-toggle,.walk-pad,.walk-note{position:absolute;z-index:1}.walk-toggle{top:.65rem;left:.65rem}.walk-toggle,.walk-pad button{min-height:44px;min-width:44px;border:1px solid #62766e;border-radius:.45rem;background:#faf9f4;color:#20312d;font:600 .95rem system-ui;padding:.4rem .7rem;touch-action:manipulation}
+.walk-pad{bottom:.75rem;left:.75rem;display:grid;grid-template-columns:repeat(3,46px);gap:3px}.walk-pad button{font-size:1.15rem;touch-action:none;user-select:none;-webkit-user-select:none}.walk-pad button:first-child{grid-column:2}.walk-pad button:nth-child(2){grid-column:1}.walk-pad button:active{background:#cadace}.walk-note{top:.65rem;right:.65rem;background:#20312de6;color:white;border-radius:.45rem;padding:.55rem .7rem;font-size:.85rem;pointer-events:none}.walk-note:empty{display:none}
+body.walking{overflow:hidden}body.walking aside{display:none}body.walking .viewport{position:fixed;inset:0;height:100dvh;z-index:2}body.walking canvas{height:100%;width:100%}#walk-help{position:absolute;bottom:max(.75rem,env(safe-area-inset-bottom));right:.75rem;margin:0;padding:.45rem .65rem;border-radius:.4rem;background:#20312de6;color:white;font-size:.76rem;line-height:1.4;pointer-events:none}.walk-pad{bottom:max(.75rem,env(safe-area-inset-bottom))}.walk-toggle,.walk-note{top:max(.65rem,env(safe-area-inset-top))}
 </style></head><body><main><div class="viewport"><canvas aria-label="Oxford district in 3D. Drag to orbit."></canvas>
+<button type="button" class="walk-toggle" id="walk" aria-pressed="false" disabled>Walk district</button>
+<p id="walk-help" hidden>Hold arrows to walk<br>Drag to look around<br>Tap a door or window</p>
+<div class="walk-pad" role="group" aria-label="Walk" hidden><button data-step="forward" aria-label="Walk forward">↑</button><button data-step="left" aria-label="Step left">←</button><button data-step="back" aria-label="Walk backward">↓</button><button data-step="right" aria-label="Step right">→</button></div>
+<output id="feedback" class="walk-note" aria-live="polite"></output>
 <div class="zoom" role="group" aria-label="Camera zoom"><button id="nearer" aria-label="Zoom in">+</button><button id="farther" aria-label="Zoom out">−</button></div></div><aside>
 <h1>Oxford District</h1><label for="site">Building</label><select id="site"><option value="">District overview</option></select>
 <label for="mode">Display</label><select id="mode"><option>Material</option><option>Geometry</option><option>Semantic</option><option>Instance</option></select>
@@ -174,7 +181,7 @@ function flintModelGraph({doc,data}){
     }
     return {world,local};
   }
-  return {order,clips,pose};
+  return {order,clips,pose,sample};
 }
 </script><script>// Uses Flint's GLB parser and joint evaluator. Shared primitives are drawn in instances.
 (async()=>{
@@ -190,11 +197,38 @@ function flintModelGraph({doc,data}){
   const vertex=`#version 300 es
   layout(location=0) in vec3 p; layout(location=1) in vec3 n; layout(location=2) in mat4 model;
   layout(location=6) in vec3 tint;uniform vec3 eye,right,up,forward;uniform vec2 lens;uniform vec2 depth;
-  out vec3 color;void main(){vec3 v=(model*vec4(p,1.)).xyz-eye;float d=dot(v,forward);
+  uniform int pass,firstId;uniform bool doorway;uniform mat4 closedShape;uniform vec2 hit,screen;
+  flat out int instanceId;out vec3 color;
+  void main(){
+  instanceId=firstId+gl_InstanceID;
+  if(pass==2){
+    vec2 corner=vec2(gl_VertexID==1?3.:-1.,gl_VertexID==2?3.:-1.);
+    gl_Position=vec4(corner,0.,1.);color=forward+corner.x*right/lens.x+corner.y*up/lens.y;return;
+  }
+  vec3 v=((doorway?closedShape:model)*vec4(p,1.)).xyz-eye;float d=dot(v,forward);
   gl_Position=vec4(dot(v,right)*lens.x,dot(v,up)*lens.y,d*depth.x+depth.y,d);
+  if(pass==1)gl_Position.xy=(gl_Position.xy-hit*gl_Position.w)*screen;
   vec3 normal=normalize(transpose(inverse(mat3(model)))*n);color=tint*(.65+.35*max(0.,dot(normal,vec3(.4,.85,.33))));}`;
   const frag=`#version 300 es
-  precision mediump float;in vec3 color;out vec4 o;void main(){o=vec4(color,1.);}`;
+  precision highp float;precision highp int;
+  flat in int instanceId;in vec3 color;uniform int pass;uniform vec3 eye;out vec4 o;
+  void main(){
+    if(pass==1){
+      ivec3 rgb=ivec3(instanceId,instanceId>>8,instanceId>>16)&255;
+      o=vec4(vec3(rgb)/255.,1.);return;
+    }
+    if(pass==2){
+      vec3 sky=mix(vec3(.78,.82,.82),vec3(.56,.69,.76),clamp(color.y,0.,1.));
+      if(color.y>=-.001){o=vec4(sky,1.);return;}
+      float t=(-.16-eye.y)/color.y;
+      vec2 pavement=eye.xz+t*color.xz;
+      vec2 seam=abs(fract(pavement*.55+.5)-.5)/max(fwidth(pavement*.55),vec2(.001));
+      float line=1.-smoothstep(.25,1.,min(seam.x,seam.y));
+      vec3 ground=vec3(.54,.52,.48)-.055*line;
+      o=vec4(mix(ground,sky,smoothstep(35.,160.,t)),1.);return;
+    }
+    o=vec4(color,1.);
+  }`;
   const program=gl.createProgram();
   for(const [type,src] of [[gl.VERTEX_SHADER,vertex],[gl.FRAGMENT_SHADER,frag]]){
     const shader=gl.createShader(type);gl.shaderSource(shader,src);gl.compileShader(shader);
@@ -203,21 +237,79 @@ function flintModelGraph({doc,data}){
   }
   gl.linkProgram(program);if(!gl.getProgramParameter(program,gl.LINK_STATUS))throw Error(gl.getProgramInfoLog(program));
   gl.useProgram(program);gl.enable(gl.DEPTH_TEST);
-  const uniforms=Object.fromEntries(["eye","right","up","forward","lens","depth"].map(n=>[n,gl.getUniformLocation(program,n)]));
+  const uniforms=Object.fromEntries(["eye","right","up","forward","lens","depth","pass","firstId","hit","screen","doorway","closedShape"].map(n=>[n,gl.getUniformLocation(program,n)]));
   let yaw=.72,pitch=.42,radius=30,target=[0,0,0],models=[],revision=0,scheduled=false;
-  function frame(){
-    scheduled=false;const w=Math.max(1,canvas.clientWidth),h=Math.max(1,canvas.clientHeight),dpr=Math.min(2,devicePixelRatio);
-    if(canvas.width!==Math.round(w*dpr)||canvas.height!==Math.round(h*dpr)){canvas.width=Math.round(w*dpr);canvas.height=Math.round(h*dpr);}gl.viewport(0,0,canvas.width,canvas.height);
-    gl.clearColor(.75,.80,.80,1);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+  let walking=false,eye=[0,1.62,0],previousCamera=null;
+  const overrides=new Map(),motions=new Map(),steps=new Map(),hits=[null],walls=[];
+  let previousFrame=0;
+  const pickTarget=gl.createFramebuffer(),pickColor=gl.createRenderbuffer(),pickDepth=gl.createRenderbuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER,pickTarget);
+  for(const [buffer,format,attachment] of [[pickColor,gl.RGBA8,gl.COLOR_ATTACHMENT0],[pickDepth,gl.DEPTH_COMPONENT16,gl.DEPTH_ATTACHMENT]]){
+    gl.bindRenderbuffer(gl.RENDERBUFFER,buffer);gl.renderbufferStorage(gl.RENDERBUFFER,format,1,1);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER,attachment,gl.RENDERBUFFER,buffer);
+  }
+  if(gl.checkFramebufferStatus(gl.FRAMEBUFFER)!==gl.FRAMEBUFFER_COMPLETE)throw Error("Tap selection is unavailable.");
+  gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+
+  function draw(point=null){
+    const w=canvas.clientWidth,h=canvas.clientHeight,dpr=Math.min(2,devicePixelRatio);
+    if(canvas.width!==Math.round(w*dpr)||canvas.height!==Math.round(h*dpr)){canvas.width=Math.round(w*dpr);canvas.height=Math.round(h*dpr);}
+    gl.bindFramebuffer(gl.FRAMEBUFFER,point?pickTarget:null);
+    gl.viewport(0,0,point?1:canvas.width,point?1:canvas.height);
+    if(point){gl.disable(gl.DITHER);gl.clearColor(0,0,0,0);}
+    else{gl.enable(gl.DITHER);gl.clearColor(.75,.80,.80,1);}
+    gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
     const sy=Math.sin(yaw),cy=Math.cos(yaw),sp=Math.sin(pitch),cp=Math.cos(pitch);
-    gl.uniform3f(uniforms.eye,target[0]+radius*sy*cp,target[1]+radius*sp,target[2]+radius*cy*cp);
+    if(walking)gl.uniform3fv(uniforms.eye,eye);
+    else gl.uniform3f(uniforms.eye,target[0]+radius*sy*cp,target[1]+radius*sp,target[2]+radius*cy*cp);
     gl.uniform3f(uniforms.right,cy,0,-sy);gl.uniform3f(uniforms.up,-sy*sp,cp,-cy*sp);
-    gl.uniform3f(uniforms.forward,-sy*cp,-sp,-cy*cp);gl.uniform2f(uniforms.lens,2*h/w,2);
-    const near=Math.max(.03,radius/1000),far=radius*5+1000;
+    gl.uniform3f(uniforms.forward,-sy*cp,-sp,-cy*cp);
+    const lens=walking?Math.min(1.3,1.52*w/h):2,near=walking?.035:Math.max(.03,radius/1000),far=radius*5+1000;
+    gl.uniform2f(uniforms.lens,lens*h/w,lens);
     gl.uniform2f(uniforms.depth,(far+near)/(far-near),-2*far*near/(far-near));
+    if(point){
+      gl.uniform2fv(uniforms.hit,point);gl.uniform2f(uniforms.screen,canvas.width,canvas.height);
+    }else if(walking){
+      gl.uniform1i(uniforms.pass,2);gl.disable(gl.DEPTH_TEST);gl.bindVertexArray(null);
+      gl.drawArrays(gl.TRIANGLES,0,3);gl.enable(gl.DEPTH_TEST);
+    }
+    gl.uniform1i(uniforms.pass,point?1:0);
     for(const m of models)for(const g of m.groups){
+      if(point)gl.uniform1i(uniforms.firstId,g.firstId);
       gl.bindVertexArray(g.vao);gl.drawElementsInstanced(gl.TRIANGLES,g.count,gl.UNSIGNED_INT,0,g.nodes.length);
     }
+    if(point){
+      // Keep the empty opening tappable after its panel has moved. Depth testing
+      // keeps these handles behind any nearer wall, frame or actual panel.
+      const sx=point[0]*w/(lens*h),syScreen=point[1]/lens;
+      const dx=-sy*cp+sx*cy-syScreen*sy*sp,dy=-sp+syScreen*cp,dz=-cy*cp-sx*sy-syScreen*cy*sp;
+      const ox=walking?eye[0]:target[0]+radius*sy*cp,oy=walking?eye[1]:target[1]+radius*sp,oz=walking?eye[2]:target[2]+radius*cy*cp;
+      gl.uniform1i(uniforms.doorway,1);
+      for(const part of hits){
+        if(!part?.closed||!part.amount)continue;
+        const m=part.closed,denom=dx*m[8]+dz*m[10];
+        if(Math.abs(denom)<1e-8)continue;
+        const t=((m[12]-ox)*m[8]+(m[14]-oz)*m[10])/denom;
+        if(t<=0||Math.abs(oy+t*dy-m[13])>m[5]/2+.01)continue;
+        if(Math.abs((ox+t*dx-m[12])*m[0]+(oz+t*dz-m[14])*m[2])>(m[0]*m[0]+m[2]*m[2])*.51)continue;
+        gl.uniformMatrix4fv(uniforms.closedShape,false,m);
+        gl.uniform1i(uniforms.firstId,part.group.firstId+part.slot);
+        gl.bindVertexArray(part.group.vao);gl.drawElements(gl.TRIANGLES,part.group.count,gl.UNSIGNED_INT,0);
+      }
+      gl.uniform1i(uniforms.doorway,0);
+    }
+  }
+  function frame(now){
+    scheduled=false;
+    if(walking&&steps.size)move(Math.min(.05,(now-previousFrame)/1000)*3.2);
+    previousFrame=now;
+    for(const [part,motion] of motions){
+      const t=Math.min(1,(now-motion.start)/motion.duration);
+      setJoint(part,motion.from+(motion.to-motion.from)*t*t*(3-2*t));
+      if(t===1)motions.delete(part);
+    }
+    draw();
+    if(steps.size||motions.size)redraw();
   }
   function redraw(){if(!scheduled){scheduled=true;requestAnimationFrame(frame);}}
   function hash(name){let h=2166136261;for(const c of name)h=Math.imul(h^c.charCodeAt(0),16777619);
@@ -226,13 +318,29 @@ function flintModelGraph({doc,data}){
     const {graph,asset}=m,pose=graph.pose(graph.clips[0],Number(get("pose").value)/100);
     for(const g of m.groups){
       const rows=new Float32Array(g.nodes.length*19);
-      g.nodes.forEach((i,k)=>{
-        const name=asset.doc.nodes[i].name.replace(/\/shape$/,""),kind=m.kinds[name]||name.split("_")[0];
-        const colors=[g.tint,[.82,.81,.77],hash(kind),hash(m.label+"/"+name)];
-        rows.set(pose.world[i],19*k);rows.set(colors[get("mode").selectedIndex],19*k+16);
+      g.parts.forEach((part,k)=>{
+        const colors=[g.tint,[.82,.81,.77],hash(part.kind),hash(m.label+"/"+part.name)];
+        part.world=pose.world[part.node];
+        if(part.track){
+          part.amount=overrides.get(part.key)??Number(get("pose").value)/100;
+          if(overrides.has(part.key))part.world=jointWorld(part,part.amount);
+        }
+        rows.set(part.world,19*k);rows.set(colors[get("mode").selectedIndex],19*k+16);
       });
       gl.bindBuffer(gl.ARRAY_BUFFER,g.instances);gl.bufferData(gl.ARRAY_BUFFER,rows,gl.DYNAMIC_DRAW);
     }
+  }
+  function jointWorld(part,amount){
+    const {pivot,track,model}=part;
+    const value=model.graph.sample(track,amount*model.graph.clips[0].duration);
+    const matrix=flintModelMatrix(track.path==="translation"?value:pivot.translation,
+      track.path==="rotation"?value:pivot.rotation,pivot.scale);
+    return flintModelProduct(matrix,part.local);
+  }
+  function setJoint(part,amount){
+    part.amount=amount;part.world=jointWorld(part,amount);
+    gl.bindBuffer(gl.ARRAY_BUFFER,part.group.instances);
+    gl.bufferSubData(gl.ARRAY_BUFFER,part.slot*76,part.world);
   }
   function upload(asset,label,kinds){
     const graph=flintModelGraph(asset),groups=[],buffers=[];
@@ -255,13 +363,36 @@ function flintModelGraph({doc,data}){
       const tint=asset.doc.materials[primitive.material].pbrMetallicRoughness.baseColorFactor.slice(0,3);
       groups.push({vao,instances,count:indices.length,nodes,tint});
     }
-    return {asset,graph,groups,kinds,label,release(){for(const g of groups)gl.deleteVertexArray(g.vao);for(const b of buffers)gl.deleteBuffer(b);}};
+    const model={asset,graph,groups,kinds,label,release(){for(const g of groups)gl.deleteVertexArray(g.vao);for(const b of buffers)gl.deleteBuffer(b);}};
+    const nodes=asset.doc.nodes,parents=new Map(),tracks=new Map(),byName=new Map();
+    nodes.forEach((n,i)=>(n.children||[]).forEach(c=>parents.set(c,i)));
+    for(const t of graph.clips[0]?.tracks||[])tracks.set(t.node,t);
+    for(const group of groups){
+      group.firstId=hits.length;
+      group.parts=group.nodes.map((node,slot)=>{
+        const n=nodes[node],parent=parents.get(node),pivot=nodes[parent],name=n.name.replace(/\/shape$/,"");
+        const kind=kinds[name]||name.split("_")[0],track=tracks.get(parent);
+        const part={node,slot,name,kind,group,model,key:label+"/"+name};
+        if(track){
+          Object.assign(part,{pivot,track,local:flintModelMatrix(n.translation,n.rotation,n.scale)});
+          part.closed=jointWorld(part,0);part.control=part;
+        }
+        byName.set(name,part);hits.push(part);
+        if(name.startsWith("l0_")&&["pier","wall","door","sliding_sash","fixed_sash"].includes(kind))walls.push(part);
+        return part;
+      });
+    }
+    for(const part of byName.values()){
+      if(part.kind==="fixed_sash")part.control=byName.get(part.name.replace(/_upper$/,"_lower"));
+    }
+    return model;
   }
   let objects=[];
   function link(text,url){const a=document.createElement("a");if(embedded){const obj=URL.createObjectURL(new Blob([bytes(url)]));objects.push(obj);a.href=obj;a.download=url.split("/").pop();}
     else a.href=url;a.textContent=text;get("links").append(a);}
   async function open(){
     const id=++revision,selected=get("site").value,entries=selected===""?sites:[sites[Number(selected)]];
+    motions.clear();steps.clear();hits.length=1;walls.length=0;get("walk").disabled=true;
     for(const m of models)m.release();models=[];get("links").replaceChildren();objects.forEach(URL.revokeObjectURL);objects=[];get("status").textContent="Loading geometry…";
     const b=entries.reduce((a,{bounds:v})=>[Math.min(a[0],v[0]),Math.min(a[1],v[1]),Math.max(a[2],v[2]),Math.max(a[3],v[3]),Math.max(a[4],v[4])],[Infinity,Infinity,-Infinity,-Infinity,0]);
     target=[(b[0]+b[2])/2,b[4]/2,(b[1]+b[3])/2];radius=Math.max(2,b[2]-b[0],b[3]-b[1],b[4])*1.85*Math.max(1,canvas.clientHeight/canvas.clientWidth);
@@ -279,21 +410,139 @@ function flintModelGraph({doc,data}){
       if(id!==revision)return;
       for(const v of report.views.slice(1))link("Matched reference view",f+"/"+v.image);
     }
-    canvas.dataset.ready="yes";
+    canvas.dataset.ready="yes";get("walk").disabled=false;
   }
   const fail=e=>{get("status").textContent=e.message;canvas.dataset.ready="error";};
   get("site").onchange=()=>{canvas.dataset.ready="loading";open().catch(fail);};
-  get("pose").oninput=get("mode").onchange=()=>{models.forEach(update);redraw();};
+  const baseline=()=>Number(get("pose").value)/100;
+  get("pose").oninput=()=>{
+    overrides.clear();motions.clear();get("feedback").textContent="";models.forEach(update);redraw();
+  };
+  get("mode").onchange=()=>{motions.clear();models.forEach(update);redraw();};
+
+  function tapOpening(x,y){
+    if(canvas.dataset.ready!=="yes")return;
+    const r=canvas.getBoundingClientRect();
+    draw([2*(x-r.left)/r.width-1,1-2*(y-r.top)/r.height]);
+    const pixel=new Uint8Array(4);
+    gl.readPixels(0,0,1,1,gl.RGBA,gl.UNSIGNED_BYTE,pixel);
+    gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+    const part=hits[pixel[0]+256*pixel[1]+65536*pixel[2]]?.control;
+    if(!part){redraw();return;}
+    const to=(overrides.get(part.key)??baseline())>=.5?0:1;
+    overrides.set(part.key,to);
+    motions.set(part,{from:part.amount,to,start:performance.now(),duration:matchMedia("(prefers-reduced-motion: reduce)").matches?1:320});
+    get("feedback").textContent=(part.kind==="door"?"Door":"Window")+(to?" opened":" closed");
+    redraw();
+  }
+
+  // A standing visitor is a small disc. Test wall and leaf cross-sections at
+  // body height so a threshold remains passable and a shut door stops movement.
+  const extent=sites.reduce((a,{bounds:b})=>[Math.min(a[0],b[0]),Math.min(a[1],b[1]),Math.max(a[2],b[2]),Math.max(a[3],b[3])],[Infinity,Infinity,-Infinity,-Infinity]);
+  function blocked(x,z){
+    if(x<extent[0]-12||z<extent[1]-12||x>extent[2]+12||z>extent[3]+12)return true;
+    for(const part of walls){
+      const m=part.world,dx=x-m[12],dz=z-m[14];
+      if(m[13]+m[5]/2<.26||m[13]-m[5]/2>1.7)continue;
+      const width=Math.hypot(m[0],m[2]),depth=Math.hypot(m[8],m[10]);
+      if(Math.abs(dx)>width+depth+.22||Math.abs(dz)>width+depth+.22)continue;
+      const u=Math.max(0,Math.abs((dx*m[0]+dz*m[2])/width)-width/2);
+      const v=Math.max(0,Math.abs((dx*m[8]+dz*m[10])/depth)-depth/2);
+      if(u*u+v*v<.22*.22)return true;
+    }
+    return false;
+  }
+  function move(distance){
+    let forward=0,side=0;
+    for(const direction of new Set(steps.values())){
+      if(direction==="forward")forward++;
+      if(direction==="back")forward--;
+      if(direction==="right")side++;
+      if(direction==="left")side--;
+    }
+    const scale=distance/(Math.hypot(forward,side)||1),sy=Math.sin(yaw),cy=Math.cos(yaw);
+    const x=eye[0]+(side*cy-forward*sy)*scale,z=eye[2]+(-side*sy-forward*cy)*scale;
+    if(!blocked(x,eye[2]))eye[0]=x;
+    if(!blocked(eye[0],z))eye[2]=z;
+  }
+
+  const pad=document.querySelector(".walk-pad"),zoomPad=document.querySelector(".zoom");
+  async function switchView(){
+    const selection=get("site");
+    if(!walking){
+      previousCamera={yaw,pitch,radius,site:selection.value};
+      const reference=sites[Number(selection.value)||0];
+      if(selection.value!==""){selection.value="";canvas.dataset.ready="loading";await open();}
+      const door=hits.find(p=>p?.model.label===reference.id&&p.kind==="door");
+      if(!door)throw Error("The selected building has no street entrance.");
+      const m=door.closed,normal=Math.hypot(m[8],m[10]),nx=m[8]/normal,nz=m[10]/normal;
+      eye=[m[12]+8*nx,1.62,m[14]+8*nz];
+      yaw=Math.atan2(nx,nz);pitch=0;walking=true;
+    }else{
+      walking=false;steps.clear();selection.value=previousCamera.site;
+      if(selection.value!==""){canvas.dataset.ready="loading";await open();}
+      ({yaw,pitch,radius}=previousCamera);
+    }
+    document.body.classList.toggle("walking",walking);
+    selection.disabled=walking;pad.hidden=!walking;zoomPad.hidden=walking;
+    get("walk-help").hidden=!walking;get("feedback").textContent="";
+    get("walk").setAttribute("aria-pressed",String(walking));
+    get("walk").textContent=walking?"Exit walk":"Walk district";
+    canvas.setAttribute("aria-label",walking?"Street view. Drag to look and tap doors or windows.":"Oxford district in 3D. Drag to orbit.");
+    redraw();
+  }
+  get("walk").onclick=()=>switchView().catch(fail);
+
+  function startStep(id,direction){
+    if(!walking||steps.has(id))return;
+    const idle=steps.size===0;
+    steps.set(id,direction);
+    if(idle){previousFrame=performance.now();move(.085);}
+    redraw();
+  }
+  for(const button of pad.querySelectorAll("button")){
+    button.onpointerdown=e=>{
+      e.preventDefault();button.setPointerCapture(e.pointerId);
+      startStep(e.pointerId,button.dataset.step);
+    };
+    button.onpointerup=button.onlostpointercapture=button.onpointercancel=e=>steps.delete(e.pointerId);
+    button.onclick=e=>{if(e.detail===0&&walking){steps.set("activate",button.dataset.step);move(.16);steps.delete("activate");redraw();}};
+  }
+  const keys={KeyW:"forward",KeyA:"left",KeyS:"back",KeyD:"right",ArrowUp:"forward",ArrowLeft:"left",ArrowDown:"back",ArrowRight:"right"};
+  window.addEventListener("keydown",e=>{
+    if(!walking||!keys[e.code]||/INPUT|SELECT|TEXTAREA/.test(e.target.tagName))return;
+    e.preventDefault();startStep(e.code,keys[e.code]);
+  });
+  window.addEventListener("keyup",e=>steps.delete(e.code));
+  window.addEventListener("blur",()=>steps.clear());
+  document.addEventListener("visibilitychange",()=>{if(document.hidden)steps.clear();});
   let drag=null;
-  canvas.onpointerdown=e=>{canvas.setPointerCapture(e.pointerId);drag=[e.clientX,e.clientY];};
-  canvas.onpointermove=e=>{if(!drag)return;yaw-=(e.clientX-drag[0])*.008;pitch=Math.max(-.2,Math.min(1.52,pitch+(e.clientY-drag[1])*.008));drag=[e.clientX,e.clientY];redraw();};
-  canvas.onpointerup=canvas.onpointercancel=()=>{drag=null;};
+  canvas.onpointerdown=e=>{
+    if(drag||e.button!==0)return;
+    canvas.setPointerCapture(e.pointerId);
+    drag={id:e.pointerId,x:e.clientX,y:e.clientY,startX:e.clientX,startY:e.clientY,moved:false};
+  };
+  canvas.onpointermove=e=>{
+    if(drag?.id!==e.pointerId)return;
+    if(!drag.moved&&Math.hypot(e.clientX-drag.startX,e.clientY-drag.startY)<6)return;
+    drag.moved=true;
+    const sign=walking?1:-1;
+    yaw+=sign*(e.clientX-drag.x)*.007;
+    pitch=Math.max(walking?-1.25:-.2,Math.min(walking?1.25:1.52,pitch+(walking?-1:1)*(e.clientY-drag.y)*.007));
+    drag.x=e.clientX;drag.y=e.clientY;redraw();
+  };
+  canvas.onpointerup=e=>{
+    if(drag?.id!==e.pointerId)return;
+    if(!drag.moved)tapOpening(e.clientX,e.clientY);
+    drag=null;
+  };
+  canvas.onpointercancel=canvas.onlostpointercapture=e=>{if(drag?.id===e.pointerId)drag=null;};
   function zoom(factor){
     radius=Math.max(.4,Math.min(50000,radius*factor));redraw();
   }
   get("nearer").onclick=()=>zoom(1/1.4);
   get("farther").onclick=()=>zoom(1.4);
-  canvas.onwheel=e=>{e.preventDefault();zoom(Math.exp(Math.sign(e.deltaY)*.12));};
+  canvas.onwheel=e=>{e.preventDefault();if(!walking)zoom(Math.exp(Math.sign(e.deltaY)*.12));};
   new ResizeObserver(redraw).observe(canvas);await open();
 })().catch(e=>{document.getElementById("status").textContent=e.message;document.querySelector("canvas").dataset.ready="error";});
 </script></body></html>
