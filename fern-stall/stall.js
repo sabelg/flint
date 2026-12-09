@@ -1,178 +1,274 @@
-const el = id => document.getElementById(id);
-const status = message => { el("status").textContent = message; };
-const frame = el("view");
-const response = async url => {
-  const res = await fetch(url);
-  if (!res.ok) throw Error(`Cannot load ${url} (${res.status})`);
-  return res;
-};
-const clamp = (x,a,b) => Math.min(b,Math.max(a,x));
-const validNumber = n => typeof n === "number" && Number.isFinite(n);
-const copy = data => structuredClone(data);
-const sleep = ms => new Promise(resolve => setTimeout(resolve,ms));
+import {placementRules} from "./placements.js";
+import {planArrangement} from "./arrange.js";
+import {setupComparison} from "./comparison.js";
 
-async function start() {
-  const project = await (await response("project.json")).json();
-  const variant = project.environment[matchMedia("(max-width:760px)").matches ? "mobile" : "desktop"];
-  frame.src = variant.page;
-  const inventory = new Map(project.assets.map(a=>[a.id,a]));
-  const models = new Map();
-  const cacheKey = "flint:layout:"+project.id+":v1";
-  const collider = await (await response(project.environment.collider)).arrayBuffer();
-  const header = new DataView(collider), text = new TextDecoder();
-  const doc = JSON.parse(text.decode(new Uint8Array(collider,20,header.getUint32(12,true))));
-  const bounds = doc.accessors[doc.meshes[0].primitives[0].attributes.POSITION];
-  let places = copy(project.placements), active = places[0].id, walking = false;
-  const original = new Map(project.placements.map(p=>[p.id,p]));
-  const pose = id => places.find(p=>p.id===id);
-  const limits = asset => {
-    const r=inventory.get(asset).footprint;
-    return {x:[bounds.min[0]+r,bounds.max[0]-r],z:[bounds.min[2]+r,bounds.max[2]-r]};
-  };
-  function fits(p, others) {
-    const r=inventory.get(p.asset).footprint, b=limits(p.asset), [x,y,z]=p.position;
-    return Math.abs(y-bounds.max[1])<.001 && x>=b.x[0] && x<=b.x[1] && z>=b.z[0] && z<=b.z[1] &&
-      others.every(q=>q.id===p.id || Math.hypot(x-q.position[0],z-q.position[2])>=r+inventory.get(q.asset).footprint);
+const el=id=>document.getElementById(id);
+const message=text=>{el("status").textContent=text;};
+const frame=el("view");
+const copy=data=>structuredClone(data);
+const clamp=(n,a,b)=>Math.max(a,Math.min(b,n));
+async function fetchAsset(url){
+  const response=await fetch(url);
+  if(!response.ok)throw Error("Could not load "+url);
+  return response;
+}
+async function start(){
+  const project=await (await fetchAsset("project.json")).json();
+  const rules=placementRules(project), cacheKey="flint:layout:"+project.id+":v1";
+  const variant=project.environment[matchMedia("(max-width:760px)").matches?"mobile":"desktop"];
+  frame.src=variant.page+"?placementLights=1&flintBackend=webgl2";
+  const defaults=rules.read({version:1,project:project.id,placements:project.placements});
+  let places=defaults, active=places[0].id, busy=false, preview=null, dragging=null, sliderStart=null;
+  const history=[],future=[],models=new Map(),lights=new Map();
+  const bytes=new Map(await Promise.all(project.assets.map(async a=>[a.id,await (await fetchAsset(a.mesh)).arrayBuffer()])));
+  const deadline=Date.now()+120000;
+  while(!frame.contentWindow?.flintViewer){
+    const error=frame.contentDocument?.getElementById("error")?.textContent;
+    if(error||Date.now()>deadline)throw Error(error||"Could not open the 3D scene.");
+    await new Promise(r=>setTimeout(r,80));
   }
-  function validate(layout) {
-    if (layout?.project!==project.id || layout.version!==1 || !Array.isArray(layout.placements) || layout.placements.length!==original.size)
-      throw Error("Choose a version 1 Seed Merchant layout.");
-    const seen=new Set(), result=[];
-    for (const p of layout.placements) {
-      const expected=original.get(p?.id);
-      if (!expected || seen.has(p.id) || p.asset!==expected.asset || p.physics!==expected.physics ||
-          !Array.isArray(p.position) || p.position.length!==3 || !p.position.every(validNumber) ||
-          !validNumber(p.yaw) || Math.abs(p.yaw)>180) throw Error("The layout has invalid props or transforms.");
-      seen.add(p.id);
-      result.push({...expected,position:[...p.position],yaw:p.yaw});
-    }
-    if (!result.every(p=>fits(p,result))) throw Error("The saved props overlap or extend outside the counter.");
-    return result;
-  }
-  const layout=()=>({version:1,project:project.id,placements:copy(places)});
-  function renderProp(p) {
-    const model=models.get(p.id), half=p.yaw*Math.PI/360;
+  const viewer=frame.contentWindow.flintViewer, inner=frame.contentDocument, canvas=inner.querySelector("canvas");
+  const style=inner.createElement("style");
+  style.textContent="body>h1,body>footer{display:none!important}canvas{touch-action:none}";
+  inner.head.append(style);
+  const compare=setupComparison(project,viewer,frame);
+  const pose=()=>places.find(p=>p.id===active);
+  function transform(p){
+    const model=models.get(p.id),half=p.yaw*Math.PI/360;
     model.setOrientation(0,Math.sin(half),0,Math.cos(half));
     model.setPosition(...p.position);
-  }
-  function refresh() {
-    const p=pose(active), b=limits(p.asset);
-    for (const [id,range,n] of [["across",b.x,p.position[0]],["depth",b.z,p.position[2]]]) {
-      el(id).min=range[0].toFixed(3);el(id).max=range[1].toFixed(3);el(id).value=n;
+    if(p.asset===project.light.asset){
+      const l=project.light,[x,y,z]=l.offset, angle=half*2;
+      const origin=[p.position[0]+x*Math.cos(angle)+z*Math.sin(angle),p.position[1]+y,p.position[2]+z*Math.cos(angle)-x*Math.sin(angle)];
+      if(lights.has(p.id))lights.get(p.id).move(...origin);
+      else lights.set(p.id,viewer.addPlacementLight(...origin,...l.color,l.power,l.radius));
     }
-    el("angle").value=p.yaw;
-    el("xValue").value=p.position[0].toFixed(2)+" m";
-    el("zValue").value=p.position[2].toFixed(2)+" m";
-    el("yawValue").value=p.yaw+"°";
-    for(const btn of el("inventory").children) btn.setAttribute("aria-pressed",String(btn.dataset.id===active));
   }
-  function applyLayout(next) {
-    const checked=validate(next);
-    places=checked;
-    places.forEach(renderProp);refresh();
+  function updateContacts(list){
+    viewer.setPlacementContacts(list.flatMap(p=>[...p.position,rules.assets.get(p.asset).footprint]));
   }
-  function move(x,z,yaw) {
-    const p=pose(active), b=limits(p.asset);
-    const next={...p,position:[clamp(x,...b.x),p.position[1],clamp(z,...b.z)],yaw};
-    if (fits(next,places)) {
-      Object.assign(p,next);renderProp(p);status("Layout edited.");
-    } else status("That space is occupied.");
-    refresh();
+  function discard(id){
+    lights.get(id)?.remove();lights.delete(id);
+    models.get(id)?.remove();models.delete(id);
   }
-  const deadline=performance.now()+120000;
-  while (!frame.contentWindow?.flintViewer) {
-    const error=frame.contentDocument?.getElementById("error")?.textContent;
-    if(error || performance.now()>deadline) throw Error(error || "The 3D viewer did not start.");
-    await sleep(100);
+  async function show(list){
+    const created=[];
+    try{
+      for(const p of list){
+        if(models.has(p.id))continue;
+        const model=await viewer.loadModel(bytes.get(p.asset),{name:p.id,position:p.position});
+        models.set(p.id,model);created.push(p.id);await model.detailReady;
+      }
+      list.forEach(transform);updateContacts(list);
+      for(const id of models.keys())if(!list.some(p=>p.id===id))discard(id);
+    }catch(error){created.forEach(discard);throw error;}
   }
-  const viewer=frame.contentWindow.flintViewer, inner=frame.contentDocument;
-  const style=inner.createElement("style");
-  style.textContent="body>h1,body>footer{display:none!important} canvas{touch-action:none}";
-  inner.head.append(style);
-  const bytes=new Map(await Promise.all(project.assets.map(async a=>[a.id,await (await response(a.mesh)).arrayBuffer()])));
-  for(const p of places) {
-    models.set(p.id,await viewer.loadModel(bytes.get(p.asset),{name:p.id,position:p.position}));
-    const btn=document.createElement("button");
-    btn.type="button";btn.textContent=inventory.get(p.asset).label;btn.dataset.id=p.id;
-    btn.onclick=()=>{active=p.id;refresh();};
-    el("inventory").append(btn);
+  function remember(before){
+    if(JSON.stringify(before)===JSON.stringify(places))return;
+    history.push(before);
+    if(history.length>80)history.shift();
+    future.length=0;
   }
-  await Promise.all([...models.values()].map(m=>m.detailReady));
-  const point=(e,canvas)=>{const r=canvas.getBoundingClientRect();return [(e.clientX-r.left)/r.width,(e.clientY-r.top)/r.height];};
-  const canvas=inner.querySelector("canvas");
-  function onPlane(e) {
-    const ray=viewer.rayAt(...point(e,canvas));
-    if (!ray || Math.abs(ray[4])<.0001) return null;
-    const t=(bounds.max[1]-ray[1])/ray[4];
-    return t>0 ? [ray[0]+ray[3]*t,ray[2]+ray[5]*t] : null;
+  function updateControls(){
+    const p=pose(),s=rules.surfaces.get(p.surface),r=rules.assets.get(p.asset).footprint;
+    el("surface").value=p.surface;
+    for(const [id,range,n] of [["across",s.x,p.position[0]],["depth",s.z,p.position[2]]]){
+      el(id).min=(range[0]+r).toFixed(3);el(id).max=(range[1]-r).toFixed(3);el(id).value=n;
+    }
+    el("angle").value=p.yaw;el("xValue").value=p.position[0].toFixed(2)+" m";
+    el("zValue").value=p.position[2].toFixed(2)+" m";el("yawValue").value=p.yaw+"°";
+    el("undo").disabled=!history.length;el("redo").disabled=!future.length;
+    for(const btn of el("inventory").children)btn.setAttribute("aria-pressed",String(btn.dataset.id===active));
   }
-  let drag=null;
+  function refresh(){
+    el("inventory").replaceChildren();
+    for(const p of places){
+      const button=document.createElement("button");
+      button.type="button";button.dataset.id=p.id;
+      const n=places.filter(q=>q.asset===p.asset).findIndex(q=>q.id===p.id)+1;
+      button.textContent=rules.assets.get(p.asset).label+(n>1?" "+n:"");
+      button.onclick=()=>{active=p.id;updateControls();};el("inventory").append(button);
+    }
+    updateControls();
+  }
+  async function commit(next,select=active){
+    const checked=rules.read(rules.file(next)), old=places;
+    await show(checked);places=checked;remember(old);
+    active=places.some(p=>p.id===select)?select:places[0].id;refresh();
+  }
+  async function execute(fn){
+    if(busy)return;
+    busy=true;el("editor").disabled=true;
+    try{await fn();}catch(error){message(error.message);}
+    finally{busy=false;el("editor").disabled=!!preview;updateControls();}
+  }
+  for(const s of project.surfaces)el("surface").add(new Option(s.label,s.id));
+  el("duplicate").onclick=()=>execute(async()=>{
+    const next=rules.duplicate(places,active);await commit([...places,next],next.id);message("Duplicate selected.");
+  });
+  el("surface").onchange=()=>execute(async()=>{
+    const p=pose(),next=rules.place(p,el("surface").value,places);
+    await commit(places.map(q=>q.id===active?next:q));message("Placed on "+rules.surfaces.get(next.surface).label+".");
+  });
+  async function reverse(from,to){
+    if(!from.length)return;
+    const next=from.at(-1);await show(next);from.pop();to.push(places);places=next;
+    if(!places.some(p=>p.id===active))active=places[0].id;
+    refresh();message(from===history?"Edit undone.":"Edit redone.");
+  }
+  el("undo").onclick=()=>execute(()=>reverse(history,future));
+  el("redo").onclick=()=>execute(()=>reverse(future,history));
+  function moveDirect(next){
+    const why=rules.problem(next,places);
+    if(why){message(why);updateControls();return false;}
+    places=places.map(p=>p.id===active?next:p);transform(next);updateContacts(places);updateControls();return true;
+  }
+  function endSlider(){
+    if(sliderStart){remember(sliderStart);sliderStart=null;updateControls();}
+  }
+  for(const id of ["across","depth","angle"]){
+    const input=el(id);
+    input.onpointerdown=()=>{sliderStart=places;};
+    input.oninput=()=>{
+      const before=places,p=pose();
+      if(moveDirect({...p,position:[+el("across").value,p.position[1],+el("depth").value],yaw:+el("angle").value})){
+        if(!sliderStart)remember(before);
+        message("Layout edited.");updateControls();
+      }
+    };
+    input.onchange=endSlider;input.onpointerup=endSlider;input.onpointercancel=endSlider;
+  }
+  const uv=e=>{const r=canvas.getBoundingClientRect();return [(e.clientX-r.left)/r.width,(e.clientY-r.top)/r.height];};
+  function surfaceHit(e){
+    const ray=viewer.rayAt(...uv(e));if(!ray||ray[4]>=-.0001)return null;
+    const found=[];
+    for(const s of project.surfaces){
+      const t=(s.y-ray[1])/ray[4],x=ray[0]+t*ray[3],z=ray[2]+t*ray[5];
+      if(t>0&&x>=s.x[0]&&x<=s.x[1]&&z>=s.z[0]&&z<=s.z[1])found.push({s,t,x,z});
+    }
+    return found.sort((a,b)=>a.t-b.t)[0];
+  }
   inner.addEventListener("pointerdown",e=>{
-    if(e.target!==canvas || !e.isPrimary || e.button!==0) return;
-    const hit=viewer.pickAt(...point(e,canvas)), found=places.find(p=>models.get(p.id).handles.includes(hit?.handle));
-    if(!found) return;
-    const pt=onPlane(e);if(!pt)return;
-    active=found.id;refresh();
-    drag={id:e.pointerId,dx:found.position[0]-pt[0],dz:found.position[2]-pt[1]};
+    if(e.target!==canvas||!e.isPrimary||e.button!==0||busy||preview||compare.active)return;
+    const hit=viewer.pickAt(...uv(e));
+    const p=places.find(p=>models.get(p.id)?.handles.includes(hit?.handle));
+    if(!p)return;
+    const ray=viewer.rayAt(...uv(e));if(!ray||Math.abs(ray[4])<.0001)return;
+    const t=(p.position[1]-ray[1])/ray[4];
+    active=p.id;updateControls();dragging={id:e.pointerId,before:places,origin:p.surface,start:uv(e),dx:p.position[0]-ray[0]-t*ray[3],dz:p.position[2]-ray[2]-t*ray[5],valid:true};
     canvas.setPointerCapture(e.pointerId);e.stopImmediatePropagation();e.preventDefault();
   },true);
   inner.addEventListener("pointermove",e=>{
-    if(!drag || e.pointerId!==drag.id)return;
-    const pt=onPlane(e);if(pt)move(pt[0]+drag.dx,pt[1]+drag.dz,pose(active).yaw);
+    if(!dragging||dragging.id!==e.pointerId)return;
+    const at=uv(e),ray=viewer.rayAt(...at),base=rules.surfaces.get(dragging.origin);
+    const t=ray && Math.abs(ray[4])>.0001?(base.y-ray[1])/ray[4]:-1;
+    const local=t>0?{...pose(),surface:base.id,position:[ray[0]+t*ray[3]+dragging.dx,base.y,ray[2]+t*ray[5]+dragging.dz]}:null;
+    const h=surfaceHit(e);
+    const nearGrab=Math.hypot(at[0]-dragging.start[0],at[1]-dragging.start[1])<.07;
+    let next=null;
+    if(local && (nearGrab || h?.s.id===base.id || !h))next=local;
+    else if(h)next={...pose(),surface:h.s.id,position:[h.x,h.s.y,h.z]};
+    dragging.valid=!!next&&moveDirect(next);
+    if(dragging.valid) message("Release to place on "+rules.surfaces.get(next.surface).label+".");
+    if(!next) message("Drop on the counter, upper shelf, or floor.");
     e.stopImmediatePropagation();
   },true);
-  for(const name of ["pointerup","pointercancel","lostpointercapture"]) inner.addEventListener(name,e=>{
-    if(!drag || drag.id!==e.pointerId)return;
-    drag=null;e.stopImmediatePropagation();
+  for(const event of ["pointerup","pointercancel","lostpointercapture"])inner.addEventListener(event,e=>{
+    if(!dragging||dragging.id!==e.pointerId)return;
+    if(event==="pointerup"&&dragging.valid){remember(dragging.before);message("Placed on "+rules.surfaces.get(pose().surface).label+".");}
+    else{places=dragging.before;transform(pose());updateContacts(places);message("Placement kept at its previous position.");}
+    dragging=null;updateControls();e.stopImmediatePropagation();
   },true);
-  for(const id of ["across","depth","angle"])el(id).oninput=()=>move(+el("across").value,+el("depth").value,+el("angle").value);
-  for(const key of ["save","reopen","download","upload"]) {
-    const handler=async()=>{
-      try {
-        if(key==="save"){localStorage.setItem(cacheKey,JSON.stringify(layout()));status("Saved in this browser.");}
-        if(key==="reopen"){const saved=localStorage.getItem(cacheKey);if(!saved)throw Error("No saved layout in this browser.");applyLayout(JSON.parse(saved));status("Reopened saved layout.");}
-        if(key==="download"){
-          const url=URL.createObjectURL(new Blob([JSON.stringify(layout(),null,2)],{type:"application/json"}));
-          const a=document.createElement("a");a.href=url;a.download=project.id+".json";a.click();setTimeout(()=>URL.revokeObjectURL(url),5000);
-        }
-        if(key==="upload"){
-          const f=el(key).files[0];if(!f)return;
-          if(f.size>65536)throw Error("Choose a layout under 64 KiB.");
-          applyLayout(JSON.parse(await f.text()));status("Opened layout file. Save to keep it in this browser.");
-        }
-      } catch(err){status(err.message);}
-      finally{if(key==="upload")el(key).value="";}
-    };
-    el(key).addEventListener(key==="upload"?"change":"click",handler);
+  function finishReview(){
+    preview=null;el("reviewPlan").hidden=true;el("editor").disabled=false;el("plan").disabled=false;
   }
-  let eye=[0,1.60,2.1];
-  function step(dx,dz) {
-    const x=clamp(eye[0]+dx,-3.2,3.2), z=clamp(eye[2]+dz,-1.25,3.6), r=.20;
-    if(x>bounds.min[0]-r&&x<bounds.max[0]+r&&z>bounds.min[2]-r&&z<bounds.max[2]+r) {status("The counter blocks the path.");return;}
-    eye=[x,1.60,z];viewer.setView(eye,[x*.4,1.27,-.45]);status("Walking the aisle.");
+  async function propose(input){
+    if(preview||dragging)throw Error("Finish the current edit first.");
+    const proposed=planArrangement(input,places,rules,active);
+    if(JSON.stringify(proposed)===JSON.stringify(places))throw Error("The layout already matches.");
+    await show(proposed);
+    preview={proposed,after:true};el("reviewPlan").hidden=false;el("before").textContent="Show before";
+    el("editor").disabled=true;el("plan").disabled=true;message("Previewing the proposed layout. Apply to keep it.");
+    return rules.file(proposed);
   }
-  el("walk").onclick=()=>{walking=true;el("steps").hidden=false;step(0,0);};
-  for(const [id,dx,dz] of [["left",-.25,0],["right",.25,0],["forward",0,-.25],["back",0,.25]])
-    el(id).onclick=()=>step(dx,dz);
-  function keyStep(e){
-    if(!walking || ["INPUT","BUTTON","LABEL"].includes(e.target.tagName))return;
-    const id={ArrowLeft:"left",ArrowRight:"right",ArrowUp:"forward",ArrowDown:"back",a:"left",d:"right",w:"forward",s:"back"}[e.key];
-    if(id){e.preventDefault();el(id).click();}
-  }
-  inner.addEventListener("keydown",keyStep);document.addEventListener("keydown",keyStep);
-  el("sourceView").onclick=()=>{
-    walking=false;el("steps").hidden=true;
-    const {eye,target}=project.reference.camera;
-    const aspect=frame.clientWidth/frame.clientHeight;
-    const distanceScale=Math.max(1,1.10/aspect);
-    viewer.setView(eye.map((v,k)=>target[k]+(v-target[k])*distanceScale),target);
+  el("commandForm").onsubmit=e=>{e.preventDefault();execute(()=>propose(el("instruction").value));};
+  el("before").onclick=()=>execute(async()=>{
+    if(!preview)return;
+    await show(preview.after?places:preview.proposed);preview.after=!preview.after;
+    el("before").textContent=preview.after?"Show before":"Show after";
+  });
+  el("apply").onclick=()=>execute(async()=>{
+    if(!preview)return;
+    await commit(preview.proposed,preview.proposed.find(p=>!places.some(q=>q.id===p.id))?.id??active);
+    finishReview();message("Arrangement applied as one edit.");
+  });
+  el("cancel").onclick=()=>execute(async()=>{await show(places);finishReview();message("Preview discarded.");});
+  window.flintStall=Object.freeze({
+    layout:()=>rules.file(places),
+    async preview(ops){if(busy||preview||dragging)throw Error("Another edit is in progress.");busy=true;
+      try{return await propose(ops);}finally{busy=false;}}
+  });
+  const serialize=()=>JSON.stringify(rules.file(places));
+  el("save").onclick=()=>execute(()=>{localStorage.setItem(cacheKey,serialize());
+    const url=new URL(location.href);url.searchParams.delete("example");
+    if(new URLSearchParams(url.hash.slice(1)).has("layout"))url.hash="";
+    window.history.replaceState(null,"",url);message("Saved in this browser.");});
+  el("reopen").onclick=()=>execute(async()=>{
+    const saved=localStorage.getItem(cacheKey);if(!saved)throw Error("No saved layout in this browser.");
+    await commit(rules.read(JSON.parse(saved)));message("Reopened saved layout.");
+  });
+  el("download").onclick=()=>{
+    const url=URL.createObjectURL(new Blob([serialize()],{type:"application/json"})),a=document.createElement("a");
+    a.href=url;a.download=project.id+".json";a.click();setTimeout(()=>URL.revokeObjectURL(url),5000);
   };
-  el("sourceView").onclick();
-  // Picking reads the last displayed draw list. Let imported meshes reach that list.
-  await new Promise(resolve=>frame.contentWindow.requestAnimationFrame(()=>frame.contentWindow.requestAnimationFrame(resolve)));
-  refresh();el("editor").disabled=false;el("walk").disabled=false;el("sourceView").disabled=false;
-  status("Three props ready.");
-  try {const data=localStorage.getItem(cacheKey);if(data){applyLayout(JSON.parse(data));status("Restored your saved layout.");}}
-  catch(error){status("Opened original layout. "+error.message);}
+  el("share").onclick=()=>execute(async()=>{
+    const url=new URL(location.href);url.search="";url.hash="layout="+encodeURIComponent(serialize());
+    await navigator.clipboard.writeText(url.href);message("Layout link copied. Open it on your phone.");
+  });
+  el("upload").onchange=()=>execute(async()=>{
+    try{const f=el("upload").files[0];if(!f)return;if(f.size>65536)throw Error("Choose a layout under 64 KiB.");
+      await commit(rules.read(JSON.parse(await f.text())));message("Opened layout file. Save to keep it in this browser.");
+    }finally{el("upload").value="";}
+  });
+  let eye=[0,1.60,2.1],walking=false;
+  function step(dx,dz){
+    const x=clamp(eye[0]+dx,-3.2,3.2),z=clamp(eye[2]+dz,-1.25,3.6),s=rules.surfaces.get("counter");
+    if(x>s.x[0]-.2&&x<s.x[1]+.2&&z>s.z[0]-.2&&z<s.z[1]+.2){message("The counter blocks the path.");return;}
+    if(places.some(p=>p.surface==="floor"&&Math.hypot(x-p.position[0],z-p.position[2])<.2+rules.assets.get(p.asset).footprint)){
+      message("A floor prop blocks the path.");return;
+    }
+    eye=[x,1.6,z];viewer.setView(eye,[x*.4,1.27,-.45]);message("Walking the aisle.");
+  }
+  el("walk").onclick=()=>{compare.exit();walking=true;el("steps").hidden=false;step(0,0);};
+  for(const [id,dx,dz] of [["left",-.25,0],["right",.25,0],["forward",0,-.25],["back",0,.25]])el(id).onclick=()=>step(dx,dz);
+  function keyboard(e){
+    if(["INPUT","SELECT","TEXTAREA"].includes(e.target.tagName))return;
+    if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==="z"&&!preview){
+      e.preventDefault();el(e.shiftKey?"redo":"undo").click();return;
+    }
+    if(!walking||compare.active)return;
+    const key={ArrowLeft:"left",ArrowRight:"right",ArrowUp:"forward",ArrowDown:"back",a:"left",d:"right",w:"forward",s:"back"}[e.key];
+    if(key){e.preventDefault();el(key).click();}
+  }
+  inner.addEventListener("keydown",keyboard);document.addEventListener("keydown",keyboard);
+  el("sourceView").onclick=()=>{
+    walking=false;el("steps").hidden=true;compare.exit();
+    const {eye,target}=project.reference.camera,scale=Math.max(1,1.10/(frame.clientWidth/frame.clientHeight));
+    viewer.setView(eye.map((v,k)=>target[k]+(v-target[k])*scale),target);
+  };
+  let info="Three props ready.";
+  try{
+    const shared=new URLSearchParams(location.hash.slice(1)).get("layout");
+    if(shared){places=rules.read(JSON.parse(shared));info="Opened shared layout.";}
+    else if(new URLSearchParams(location.search).get("example")==="shelf"){
+      places=planArrangement("Duplicate the lantern on the upper shelf",defaults,rules,active);
+      history.push(defaults);active=places.at(-1).id;info="Duplicate lantern on the upper shelf. Undo to return to the original stall.";
+    }else{
+      const saved=localStorage.getItem(cacheKey);if(saved){places=rules.read(JSON.parse(saved));info="Restored your saved layout.";}
+    }
+  }catch(err){info="Opened original layout. "+err.message;}
+  await show(places);el("sourceView").onclick();
+  await new Promise(r=>frame.contentWindow.requestAnimationFrame(()=>frame.contentWindow.requestAnimationFrame(r)));
+  refresh();el("editor").disabled=false;el("walk").disabled=false;el("sourceView").disabled=false;message(info);
 }
-start().catch(error=>status(error.message));
+start().catch(error=>message(error.message));

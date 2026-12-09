@@ -5,15 +5,25 @@
 <link rel="stylesheet" href="stall.css"><script src="stall.js" type="module"></script>
 </head><body>
 <header><a href="../gallery.html">Flint Art Gallery</a><span>Fern Exchange</span></header>
-<main><section class="scene" aria-label="Editable 3D stall"><iframe id="view" title="Fern Exchange 3D seed stall"></iframe>
+<main><section class="scene" aria-label="Editable 3D stall"><div id="viewport"><iframe id="view" title="Fern Exchange 3D seed stall"></iframe><img id="overlay" alt="" hidden><canvas id="coverageMap" hidden></canvas></div>
 <div class="viewbar"><button id="walk" disabled>Walk the aisle</button><div id="steps" hidden><button id="left" aria-label="Step left">←</button><button id="forward" aria-label="Step forward">↑</button><button id="back" aria-label="Step back">↓</button><button id="right" aria-label="Step right">→</button></div><button id="sourceView" disabled>Source view</button></div></section>
-<aside><h1>Seed Merchant</h1><p class="intro">Drag a prop across the walnut counter. Drag the background to orbit.</p>
-<form><fieldset id="editor" disabled><legend>Counter inventory</legend><div id="inventory"></div>
+<aside><h1>Seed Merchant</h1><p class="intro">Drag a prop onto the counter, shelf, or floor. Drag the background to orbit.</p>
+<form><fieldset id="editor" disabled><legend>Stall inventory</legend><div id="inventory"></div>
+<div class="editrow"><label for="surface">Place on</label><select id="surface"></select><button type="button" id="duplicate">Duplicate</button></div>
+<div class="actions"><button type="button" id="undo">Undo</button><button type="button" id="redo">Redo</button></div>
 <label for="across">Across <output id="xValue"></output></label><input type="range" id="across" step=".01">
 <label for="depth">Depth <output id="zValue"></output></label><input type="range" id="depth" step=".01">
 <label for="angle">Rotation <output id="yawValue"></output></label><input type="range" id="angle" min="-180" max="180" step="1">
 <div class="actions"><button type="button" id="save">Save layout</button><button type="button" id="reopen">Reopen saved</button></div>
-<div class="files"><button type="button" id="download">Download JSON</button><label class="file" for="upload">Open JSON</label><input type="file" id="upload" accept=".json,application/json"></div>
+<div class="files"><button type="button" id="download">Download JSON</button><button type="button" id="share">Copy layout link</button><label class="file" for="upload">Open JSON</label><input type="file" id="upload" accept=".json,application/json"></div>
 </fieldset></form><p role="status" id="status">Loading the stall…</p>
+<details id="assistant"><summary>Arrange with an instruction</summary><form id="commandForm"><label for="instruction">Layout instruction</label><textarea id="instruction" rows="2">Duplicate the lantern and place it on the upper shelf</textarea><button id="plan">Preview arrangement</button></form>
+<div id="reviewPlan" hidden><button id="before">Show before</button> <button id="apply">Apply</button> <button id="cancel">Cancel</button></div></details>
+<details id="comparison"><summary>Compare reference cameras</summary><label for="camera">Reference view</label><select id="camera"><option value="source">Front</option><option value="aisle">Aisle</option></select>
+<button id="compare">Compare with scene</button><button id="exitCompare" hidden>Return to editing</button>
+<label for="mix">Reference opacity</label><input id="mix" type="range" min="0" max="100" value="48">
+<label for="photo">Use an aligned photo for this view</label><input id="photo" type="file" accept="image/*">
+<label><input id="coverage" type="checkbox"> Mark sampled surfaces unseen from both cameras</label>
+<p id="referenceNote">Both default references are renders of the authored stall. Use an aligned aisle photo to check real-world dimensions.</p></details>
 <details id="evidence"><summary>Reference &amp; clean plate</summary><figure><img loading="lazy" src="reference.webp" alt="Seed counter with the three props in their original positions"><figcaption>Original placement</figcaption></figure><figure><img loading="lazy" src="clean-plate.webp" alt="Same camera and empty walnut counter"><figcaption>Clean plate · props removed</figcaption></figure></details></aside></main>
 </body></html>
