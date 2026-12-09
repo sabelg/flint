@@ -1,5 +1,6 @@
 import {placementRules} from "./placements.js";
 import {planArrangement} from "./arrange.js";
+import {marketProject,marketControls,seedToMarket,marketLink,marketFromLink} from "./market.js";
 import {setupComparison} from "./comparison.js";
 
 const el=id=>document.getElementById(id);
@@ -13,11 +14,12 @@ async function fetchAsset(url){
   return response;
 }
 async function start(){
-  const project=await (await fetchAsset("project.json")).json();
+  const seed=await (await fetchAsset("project.json")).json();
+  const project=document.body.hasAttribute("data-market")?marketProject(seed):seed;
   const rules=placementRules(project), cacheKey="flint:layout:"+project.id+":v1";
   const variant=project.environment[matchMedia("(max-width:760px)").matches?"mobile":"desktop"];
   frame.src=variant.page+"?placementLights=1&flintBackend=webgl2";
-  const defaults=rules.read({version:1,project:project.id,placements:project.placements});
+  const defaults=rules.read(project.stalls?rules.file(project.placements):{version:1,project:project.id,placements:project.placements});
   let places=defaults, active=places[0].id, busy=false, preview=null, dragging=null, sliderStart=null;
   const history=[],future=[],models=new Map(),lights=new Map();
   const bytes=new Map(await Promise.all(project.assets.map(async a=>[a.id,await (await fetchAsset(a.mesh)).arrayBuffer()])));
@@ -33,6 +35,18 @@ async function start(){
   inner.head.append(style);
   const compare=setupComparison(project,viewer,frame);
   const pose=()=>places.find(p=>p.id===active);
+  const market=project.stalls?marketControls(project,rules,viewer,id=>{
+    active=id;updateControls();return pose();
+  },destination=>execute(async()=>{
+    const p=pose(),source=market.stallOf(p);
+    if(source===destination){message("This prop is already at "+source.label+".");return;}
+    const sign=source.facing*destination.facing;
+    const preferred=[destination.x+sign*(p.position[0]-source.x),destination.z+sign*(p.position[2]-source.z)];
+    const target=destination.id+"/"+rules.surfaces.get(p.surface).kind;
+    const moved=rules.place(p,target,places,preferred);
+    await commit(places.map(q=>q.id===p.id?moved:q));
+    market.focus(destination.id);message("Moved "+rules.assets.get(p.asset).label+" to "+destination.label+".");
+  }),s=>{eye=[s.x,1.6,s.z+2.3*s.facing];walking=false;el("steps").hidden=true;compare.exit();}):null;
   function transform(p){
     const model=models.get(p.id),half=p.yaw*Math.PI/360;
     model.setOrientation(0,Math.sin(half),0,Math.cos(half));
@@ -71,16 +85,18 @@ async function start(){
   }
   function updateControls(){
     const p=pose(),s=rules.surfaces.get(p.surface),r=rules.assets.get(p.asset).footprint;
-    el("surface").value=p.surface;
+    el("surface").value=s.kind??s.id;
+    if(market)el("stock").value=p.id;
     for(const [id,range,n] of [["across",s.x,p.position[0]],["depth",s.z,p.position[2]]]){
       el(id).min=(range[0]+r).toFixed(3);el(id).max=(range[1]-r).toFixed(3);el(id).value=n;
     }
     el("angle").value=p.yaw;el("xValue").value=p.position[0].toFixed(2)+" m";
     el("zValue").value=p.position[2].toFixed(2)+" m";el("yawValue").value=p.yaw+"°";
     el("undo").disabled=!history.length;el("redo").disabled=!future.length;
-    for(const btn of el("inventory").children)btn.setAttribute("aria-pressed",String(btn.dataset.id===active));
+    for(const btn of el("inventory")?.children??[])btn.setAttribute("aria-pressed",String(btn.dataset.id===active));
   }
   function refresh(){
+    if(market){market.inventory(places,active);updateControls();return;}
     el("inventory").replaceChildren();
     for(const p of places){
       const button=document.createElement("button");
@@ -102,7 +118,7 @@ async function start(){
     try{await fn();}catch(error){message(error.message);}
     finally{busy=false;el("editor").disabled=!!preview;updateControls();}
   }
-  for(const s of project.surfaces)el("surface").add(new Option(s.label,s.id));
+  for(const s of seed.surfaces)el("surface").add(new Option(s.label,s.id));
   el("duplicate").onclick=()=>execute(async()=>{
     const next=rules.duplicate(places,active);await commit([...places,next],next.id);message("Duplicate selected.");
   });
@@ -114,7 +130,7 @@ async function start(){
     if(!from.length)return;
     const next=from.at(-1);await show(next);from.pop();to.push(places);places=next;
     if(!places.some(p=>p.id===active))active=places[0].id;
-    refresh();message(from===history?"Edit undone.":"Edit redone.");
+    refresh();if(market)market.focus(market.stallOf(pose()).id);message(from===history?"Edit undone.":"Edit redone.");
   }
   el("undo").onclick=()=>execute(()=>reverse(history,future));
   el("redo").onclick=()=>execute(()=>reverse(future,history));
@@ -177,16 +193,20 @@ async function start(){
     if(!dragging||dragging.id!==e.pointerId)return;
     if(event==="pointerup"&&dragging.valid){remember(dragging.before);message("Placed on "+rules.surfaces.get(pose().surface).label+".");}
     else{places=dragging.before;transform(pose());updateContacts(places);message("Placement kept at its previous position.");}
-    dragging=null;updateControls();e.stopImmediatePropagation();
+    dragging=null;refresh();e.stopImmediatePropagation();
   },true);
   function finishReview(){
     preview=null;el("reviewPlan").hidden=true;el("editor").disabled=false;el("plan").disabled=false;
   }
   async function propose(input){
     if(preview||dragging)throw Error("Finish the current edit first.");
-    const proposed=planArrangement(input,places,rules,active);
+    const proposed=planArrangement(market?market.propose(input):input,places,rules,active);
     if(JSON.stringify(proposed)===JSON.stringify(places))throw Error("The layout already matches.");
     await show(proposed);
+    if(market){
+      const changed=proposed.find(p=>places.find(q=>q.id===p.id)?.surface!==p.surface);
+      if(changed)market.focus(market.stallOf(changed).id);
+    }
     preview={proposed,after:true};el("reviewPlan").hidden=false;el("before").textContent="Show before";
     el("editor").disabled=true;el("plan").disabled=true;message("Previewing the proposed layout. Apply to keep it.");
     return rules.file(proposed);
@@ -211,7 +231,8 @@ async function start(){
   const serialize=()=>JSON.stringify(rules.file(places));
   el("save").onclick=()=>execute(()=>{localStorage.setItem(cacheKey,serialize());
     const url=new URL(location.href);url.searchParams.delete("example");
-    if(new URLSearchParams(url.hash.slice(1)).has("layout"))url.hash="";
+    const shared=new URLSearchParams(url.hash.slice(1));
+    if(shared.has("layout")||shared.has("market"))url.hash="";
     window.history.replaceState(null,"",url);message("Saved in this browser.");});
   el("reopen").onclick=()=>execute(async()=>{
     const saved=localStorage.getItem(cacheKey);if(!saved)throw Error("No saved layout in this browser.");
@@ -222,22 +243,32 @@ async function start(){
     a.href=url;a.download=project.id+".json";a.click();setTimeout(()=>URL.revokeObjectURL(url),5000);
   };
   el("share").onclick=()=>execute(async()=>{
-    const url=new URL(location.href);url.search="";url.hash="layout="+encodeURIComponent(serialize());
-    await navigator.clipboard.writeText(url.href);message("Layout link copied. Open it on your phone.");
+    const url=new URL(location.href);url.search="";url.hash=market?"market="+marketLink(rules.file(places)):"layout="+encodeURIComponent(serialize());
+    const fallback=el("shareFallback");
+    try{
+      await navigator.clipboard.writeText(url.href);
+      if(fallback)fallback.hidden=true;
+      message("Layout link copied. Open it on your phone.");
+    }catch(error){
+      if(!fallback)throw error;
+      fallback.hidden=false;el("shareURL").value=url.href;el("shareURL").select();
+      message("Copy the selected market link to open this layout on your phone.");
+    }
   });
   el("upload").onchange=()=>execute(async()=>{
     try{const f=el("upload").files[0];if(!f)return;if(f.size>65536)throw Error("Choose a layout under 64 KiB.");
       await commit(rules.read(JSON.parse(await f.text())));message("Opened layout file. Save to keep it in this browser.");
     }finally{el("upload").value="";}
   });
-  let eye=[0,1.60,2.1],walking=false;
+  let eye=market?[0,1.60,0]:[0,1.60,2.1],walking=false;
   function step(dx,dz){
-    const x=clamp(eye[0]+dx,-3.2,3.2),z=clamp(eye[2]+dz,-1.25,3.6),s=rules.surfaces.get("counter");
-    if(x>s.x[0]-.2&&x<s.x[1]+.2&&z>s.z[0]-.2&&z<s.z[1]+.2){message("The counter blocks the path.");return;}
-    if(places.some(p=>p.surface==="floor"&&Math.hypot(x-p.position[0],z-p.position[2])<.2+rules.assets.get(p.asset).footprint)){
+    const x=market?clamp(eye[0]-dz,-2.3,28.3):clamp(eye[0]+dx,-3.2,3.2);
+    const z=market?clamp(eye[2]+dx,-4.65,4.65):clamp(eye[2]+dz,-1.25,3.6);
+    if(project.surfaces.some(s=>(s.kind??s.id)==="counter"&&x>s.x[0]-.2&&x<s.x[1]+.2&&z>s.z[0]-.2&&z<s.z[1]+.2)){message("The counter blocks the path.");return;}
+    if(places.some(p=>(rules.surfaces.get(p.surface).kind??p.surface)==="floor"&&Math.hypot(x-p.position[0],z-p.position[2])<.2+rules.assets.get(p.asset).footprint)){
       message("A floor prop blocks the path.");return;
     }
-    eye=[x,1.6,z];viewer.setView(eye,[x*.4,1.27,-.45]);message("Walking the aisle.");
+    eye=[x,1.6,z];viewer.setView(eye,market?[x+4,1.45,z]:[x*.4,1.27,-.45]);message("Walking the aisle.");
   }
   el("walk").onclick=()=>{compare.exit();walking=true;el("steps").hidden=false;step(0,0);};
   for(const [id,dx,dz] of [["left",-.25,0],["right",.25,0],["forward",0,-.25],["back",0,.25]])el(id).onclick=()=>step(dx,dz);
@@ -256,15 +287,25 @@ async function start(){
     const {eye,target}=project.reference.camera,scale=Math.max(1,1.10/(frame.clientWidth/frame.clientHeight));
     viewer.setView(eye.map((v,k)=>target[k]+(v-target[k])*scale),target);
   };
-  let info="Three props ready.";
+  let info=market?"Twelve stalls ready.":"Three props ready.";
   try{
-    const shared=new URLSearchParams(location.hash.slice(1)).get("layout");
-    if(shared){places=rules.read(JSON.parse(shared));info="Opened shared layout.";}
-    else if(new URLSearchParams(location.search).get("example")==="shelf"){
+    const params=new URLSearchParams(location.hash.slice(1)),shared=params.get("layout");
+    if(market&&params.has("market")){places=rules.read(marketFromLink(params.get("market"),project));info="Opened shared market.";}
+    else if(shared){places=rules.read(JSON.parse(shared));info="Opened shared layout.";}
+    else if(!market && new URLSearchParams(location.search).get("example")==="shelf"){
       places=planArrangement("Duplicate the lantern on the upper shelf",defaults,rules,active);
       history.push(defaults);active=places.at(-1).id;info="Duplicate lantern on the upper shelf. Undo to return to the original stall.";
     }else{
       const saved=localStorage.getItem(cacheKey);if(saved){places=rules.read(JSON.parse(saved));info="Restored your saved layout.";}
+      else if(market){
+        const old=localStorage.getItem("flint:layout:"+seed.id+":v1");
+        if(old){
+          const migrated=seedToMarket(placementRules(seed).read(JSON.parse(old)),project);
+          const placed=[];
+          for(const p of migrated)placed.push(rules.problem(p,placed)?rules.place(p,p.surface,placed):p);
+          places=rules.read(rules.file(placed));info="Opened the market with your saved Seed Merchant display.";
+        }
+      }
     }
   }catch(err){info="Opened original layout. "+err.message;}
   await show(places);el("sourceView").onclick();

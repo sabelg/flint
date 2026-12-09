@@ -22,3 +22,6 @@ select,textarea{color:inherit;background:#26392f;border:1px solid #758172;border
 details{margin:.8rem 0}details label{display:block;margin-top:.7rem}textarea{width:100%}#reviewPlan{margin-top:.55rem}
 #photo{max-width:100%}#referenceNote{color:#c6cdbb}#coverageMap{z-index:1}
 @media(max-width:760px){aside{max-height:none}}
+[data-market] label[for=visit],[data-market] label[for=stock]{display:block;margin:.6rem 0 .15rem;font-weight:600}
+#stock,#visit{width:100%;margin-bottom:.6rem}#destination{max-width:100%}
+[data-market] .editrow{margin:.7rem 0}

@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#182620"><title>Fern Exchange Market</title>
+<link rel="stylesheet" href="stall.css"><script src="stall.js" type="module"></script>
+</head><body data-market>
+<header><a href="../gallery.html">Flint Art Gallery</a><a href="./">Seed Merchant</a></header>
+<main><section class="scene" aria-label="Editable 3D market"><div id="viewport"><iframe id="view" title="Fern Exchange 3D market"></iframe><img id="overlay" alt="" hidden><canvas id="coverageMap" hidden></canvas></div>
+<div class="viewbar"><button id="walk" disabled>Walk the aisle</button><div id="steps" hidden><button id="left" aria-label="Step left">←</button><button id="forward" aria-label="Step forward">↑</button><button id="back" aria-label="Step back">↓</button><button id="right" aria-label="Step right">→</button></div><button id="sourceView" disabled>Source view</button></div></section>
+<aside><h1>Fern Exchange Market</h1><p class="intro">Choose a stall to visit its counter. Pick a prop and move it to another merchant.</p>
+<form><fieldset id="editor" disabled><legend>Market layout</legend>
+<label for="visit">Visit stall</label><select id="visit"></select>
+<label for="stock">Market inventory</label><select id="stock"></select>
+<div class="editrow"><label for="destination">Move selected prop to</label><select id="destination"></select><button id="transfer" type="button">Move prop</button></div>
+<div class="editrow"><label for="surface">Place on</label><select id="surface"></select><button type="button" id="duplicate">Duplicate</button></div>
+<div class="actions"><button type="button" id="undo">Undo</button><button type="button" id="redo">Redo</button></div>
+<label for="across">Across <output id="xValue"></output></label><input type="range" id="across" step=".01">
+<label for="depth">Depth <output id="zValue"></output></label><input type="range" id="depth" step=".01">
+<label for="angle">Rotation <output id="yawValue"></output></label><input type="range" id="angle" min="-180" max="180" step="1">
+<div class="actions"><button type="button" id="save">Save market</button><button type="button" id="reopen">Reopen saved</button></div>
+<div class="files"><button type="button" id="download">Download JSON</button><button type="button" id="share">Copy market link</button><label class="file" for="upload">Open JSON</label><input type="file" id="upload" accept=".json,application/json"></div>
+<label id="shareFallback" hidden>Market link <input type="url" id="shareURL" readonly></label>
+</fieldset></form><p role="status" id="status">Loading the market…</p>
+<details id="assistant"><summary>Arrange with an instruction</summary><form id="commandForm"><label for="instruction">Layout instruction</label><textarea id="instruction" rows="2">Move the lantern to the Brass Factors upper shelf</textarea><button id="plan">Preview arrangement</button></form>
+<div id="reviewPlan" hidden><button id="before">Show before</button> <button id="apply">Apply</button> <button id="cancel">Cancel</button></div></details>
+<details id="comparison"><summary>Compare reference cameras</summary><label for="camera">Reference view</label><select id="camera"><option value="source">Front</option><option value="aisle">Aisle</option></select>
+<button id="compare">Compare with scene</button><button id="exitCompare" hidden>Return to editing</button>
+<label for="mix">Reference opacity</label><input id="mix" type="range" min="0" max="100" value="48">
+<label for="photo">Use an aligned photo for this view</label><input id="photo" type="file" accept="image/*">
+<label><input id="coverage" type="checkbox"> Mark sampled surfaces unseen from both cameras</label>
+<p id="referenceNote">Both default references are renders of the authored market. Use an aligned aisle photo to check real-world dimensions.</p></details>
+<details id="evidence"><summary>Reference &amp; clean plate</summary><figure><img loading="lazy" src="market-front.webp" alt="Original merchant displays along the central market aisle"><figcaption>Original placement</figcaption></figure><figure><img loading="lazy" src="market-clean.webp" alt="Market aisle with movable merchandise removed"><figcaption>Clean plate · props removed</figcaption></figure></details></aside></main>
+</body></html>

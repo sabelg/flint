@@ -49,16 +49,18 @@ export function setupComparison(project,viewer,frame){
       for(let i=0;i<cols;i++)for(let j=0;j<rows;j++)
         pts.push(base.map((n,k)=>n+u[k]*(i+.5)/cols+v[k]*(j+.5)/rows));
     }
+    const cols=project.stalls?6:16, rows=project.stalls?3:6;
     // Sample actual architectural faces, including reverses and undersides.
     for(const s of project.surfaces){
       const [x0,x1]=s.x,[z0,z1]=s.z,dx=x1-x0,dz=z1-z0;
-      face([x0,s.y+.005,z0],[dx,0,0],[0,0,dz],16,6);
-      if(s.id==="floor")continue;
-      const low=s.id==="shelf"?1.87:.91;
-      face([x0,low-.005,z0],[dx,0,0],[0,0,dz],16,4);
-      for(const z of [z0-.003,z1+.003])face([x0,low,z],[dx,0,0],[0,s.y-low,0],16,1);
+      face([x0,s.y+.005,z0],[dx,0,0],[0,0,dz],cols,rows);
+      if((s.kind??s.id)==="floor")continue;
+      const low=(s.kind??s.id)==="shelf"?1.87:.91;
+      face([x0,low-.005,z0],[dx,0,0],[0,0,dz],cols,Math.min(rows,4));
+      for(const z of [z0-.003,z1+.003])face([x0,low,z],[dx,0,0],[0,s.y-low,0],cols,1);
     }
-    for(const z of [-.586,.586])face([-1.78,.09,z],[3.56,0,0],[0,.78,0],16,4);
+    for(const stall of project.stalls??[{x:0,z:0}])
+      for(const z of [-.586,.586])face([stall.x-1.78,.09,stall.z+z],[3.56,0,0],[0,.78,0],cols,Math.min(rows,4));
     return pts.filter(p=>!Object.values(refs).some(ref=>inFrame(ref.camera,p)&&visible(ref.camera.eye,p)));
   }
   function paint(){
