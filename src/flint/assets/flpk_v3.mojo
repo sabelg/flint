@@ -900,11 +900,17 @@ def encode_flpk_v3(chunks: List[FlpkBuildChunk], page_align: Bool = True) -> Lis
     return out^
 
 
-def write_flpk_v3(output_path: String, chunks: List[FlpkBuildChunk], page_align: Bool = True) -> Bool:
+def write_flpk_v3(
+    output_path: String,
+    chunks: List[FlpkBuildChunk],
+    page_align: Bool = True,
+    sync: Bool = True,
+) -> Bool:
+    """Encodes and atomically writes `.flpk` v3 archive via temp-file + `fsync` + `rename`."""
     var img = encode_flpk_v3(chunks, page_align)
     if len(img) < FLPK_HEADER_BYTES:
         return False
-    return write_bytes(output_path, img)
+    return write_file_durable(output_path, img, sync=sync)
 
 
 struct FlpkV3MappedArchive(Movable):
@@ -1237,8 +1243,43 @@ struct FlpkV3MappedArchive(Movable):
             psl += 1
         return -1
 
+    def _entry_path_equals(self, toc_idx: Int, rel_path: String) -> Bool:
+        """Zero-allocation byte-exact comparison of TOC entry's string-pool path against `rel_path`."""
+        if not self.valid or self.addr == 0 or toc_idx < 0 or toc_idx >= self.entry_count:
+            return False
+        var e = self.toc_entry(toc_idx)
+        var str_bytes = UInt64(self.header.string_pool_bytes)
+        var str_pool_off = self.header.path_table_offset + UInt64(self.header.hash_table_capacity) * UInt64(FLPK_PATH_SLOT_BYTES)
+        if not _range_within_u64(str_pool_off, str_bytes, UInt64(self.size)):
+            return False
+        var off: UInt64
+        var slen: UInt64
+        if (self.header.flags & FLPK_FLAG_WIDE_STR_POOL) != 0:
+            var hdr_off = UInt64(e.path_str_offset)
+            if not _range_within_u64(hdr_off, 4, str_bytes):
+                return False
+            slen = UInt64(_ptr_u32(self.addr + Int(str_pool_off + hdr_off), 0))
+            off = hdr_off + 4
+        else:
+            off = UInt64(e.path_str_offset & 0xFFFFF)
+            slen = UInt64((e.path_str_offset >> 20) & 0xFFF)
+        var target = rel_path.as_bytes()
+        var target_len = len(target)
+        if Int(slen) != target_len:
+            return False
+        if target_len == 0:
+            return True
+        if not _range_within_u64(off, slen, str_bytes):
+            return False
+        var str_base = self.addr + Int(str_pool_off + off)
+        for i in range(target_len):
+            if _ptr_u8(str_base, i) != target[i]:
+                return False
+        return True
+
     def find_by_path(self, rel_path: String, sub_id: UInt16 = 0) -> Int:
-        """O(1) Robin-Hood lookup in the mapped Path-FNV64 table; returns `toc_idx` or `-1`."""
+        """O(1) Robin-Hood lookup in the mapped Path-FNV64 table with byte-exact string-pool
+        verification (immune to 64-bit FNV hash collisions); returns `toc_idx` or `-1`."""
         if not self.valid or self.addr == 0 or self.entry_count <= 0:
             return -1
         var hcap = Int(self.header.hash_table_capacity)
@@ -1259,9 +1300,9 @@ struct FlpkV3MappedArchive(Movable):
                 return -1
             if _ptr_u64(s_addr, 0) == fnv and _ptr_u16(s_addr, 14) == sub_id:
                 var raw_idx = _ptr_u32(s_addr, 8)
-                if raw_idx == FLPK_EMPTY_SLOT_SENTINEL or Int(raw_idx) >= self.entry_count:
-                    return -1
-                return Int(raw_idx)
+                if raw_idx != FLPK_EMPTY_SLOT_SENTINEL and Int(raw_idx) < self.entry_count:
+                    if self._entry_path_equals(Int(raw_idx), rel_path):
+                        return Int(raw_idx)
             slot = (slot + 1) & hmask
             psl += 1
         return -1

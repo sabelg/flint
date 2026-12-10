@@ -15,16 +15,19 @@ from std.sys import size_of
 from std.sys.info import CompilationTarget
 from flint.core.crash import elf_build_id
 from flint.core.serial import BlobReader, BlobWriter, fourcc
+from flint.core.jobs import JobPool
 from flint.ecs.world import (
     BitSet256,
+    ComponentBitSet,
     Entity,
+    ParallelCommands,
     STORAGE_SPARSE,
     STORAGE_TABLE,
     World,
     comp_hash64,
     comp_hash64_str,
 )
-from flint.app.engine_app import Resource, Resources
+from flint.app.engine_app import FrameTime, Resource, Resources, Schedule
 from flint.platform.dynlib import dl_open, dl_sym, dl_close, dl_error, RTLD_NOW, RTLD_LOCAL
 from flint.platform.os import (
     close_fd,
@@ -1078,3 +1081,60 @@ struct HotReloadHost(Movable):
             Int(Pointer(to=resources)),
             dt,
         )
+
+    def register_in_schedule(
+        mut self,
+        mut schedule: Schedule,
+        stage: Int,
+        system_name: String,
+        plugin_tag: String,
+        reads: ComponentBitSet = ComponentBitSet(),
+        writes: ComponentBitSet = ComponentBitSet(),
+        exclusive: Bool = False,
+    ) -> Int:
+        """Wires or hot-replaces this native plugin inside `schedule`'s parallel conflict DAG."""
+        var host_addr = Int(Pointer(to=self))
+        if schedule.has_system(stage, system_name):
+            return schedule.replace_system(
+                stage,
+                system_name,
+                _sys_hot_reload_host_step,
+                reads=reads,
+                writes=writes,
+                exclusive=exclusive,
+                user_ctx=host_addr,
+                plugin_tag=plugin_tag,
+            )
+        return schedule.add_system(
+            stage,
+            system_name,
+            _sys_hot_reload_host_step,
+            reads=reads,
+            writes=writes,
+            exclusive=exclusive,
+            user_ctx=host_addr,
+            plugin_tag=plugin_tag,
+        )
+
+    def unregister_from_schedule(self, mut schedule: Schedule, plugin_tag: String) -> Int:
+        """Removes all systems owned by `plugin_tag` from `schedule`."""
+        return schedule.remove_plugin_systems(plugin_tag)
+
+
+def _sys_hot_reload_host_step(
+    world_ptr: Pointer[World, MutAnyOrigin],
+    res_ptr: Pointer[Resources, MutAnyOrigin],
+    _pool_ptr: Pointer[JobPool, MutAnyOrigin],
+    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
+    host_addr: Int,
+):
+    if host_addr == 0:
+        return
+    ref host = Pointer[HotReloadHost, MutAnyOrigin](unsafe_from_address=host_addr)[unsafe_offset=0]
+    ref world = world_ptr[unsafe_offset=0]
+    ref resources = res_ptr[unsafe_offset=0]
+    var dt = Float32(1.0 / 60.0)
+    var ft_opt = resources.get_ptr[FrameTime]()
+    if ft_opt:
+        dt = ft_opt.value()[unsafe_offset=0].delta_seconds
+    _ = host.step(world, resources, dt)

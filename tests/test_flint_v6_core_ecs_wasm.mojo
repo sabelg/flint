@@ -1,0 +1,1298 @@
+"""Flint v6 Initiative #3 Comprehensive Test Suite (`tests/test_flint_v6_core_ecs_wasm.mojo`).
+
+Verifies all 6 pillars under `-I src -I tests -O3 --fp-mode contract=off --Werror`:
+  1. Cached `QueryState` + component-to-archetype inverted index + arity-5 `for_each_chunk` &
+     `par_for_each_chunk` + `Schedule.replace_system` / `Schedule.remove_plugin_systems`
+  2. Pure-Mojo `SlabPageAllocator` + growable TLS `ScratchArena` + slab-backed `JobPool.depend()`
+     (48 dependents) + O(1) TLS worker slot lookup + futex-sleeping `JobPool.wait()`
+  3. Off-thread `WorldCellStreamer` (async `JobPool` load + off-thread durable eviction save) &
+     lock-free per-thread SPSC `Profiler` + async Chrome Trace JSON flush + live `record_gpu`
+  4. Cross-ISA `detmath` NaN payload canonicalization, Payne-Hanek `|x| = 1e6`..`1e12` trig
+     accuracy, and `Float64` large-world math (`DetVec3f64`, `det_sin_f64`, `det_cos_f64`, `det_sqrt_f64`)
+  5. `.flpk` v3 string-pool hash-collision guard + atomic write, strict `AssetManifest.engine_format`
+     validation, and atomic schema-evolving Checkpoint v2 (`CheckpointV2Writer`/`CheckpointV2Reader`)
+  6. Sandboxed Pure-Mojo Wasm32 `.wasm` runtime (`ModSandboxVm`): signed `.flmod` verification,
+     linear-memory execution, fuel exhaustion trap, OOB memory trap, capability denial trap, and
+     live handle-indexed ECS mutation + hot-swap + unload wired inside `EngineApp` & `Schedule`.
+"""
+from std.atomic import Atomic, Ordering
+from std.collections import List
+from std.ffi import external_call
+from std.math import abs
+from std.testing import assert_equal, assert_false, assert_true
+from flint.app.engine_app import (
+    AppConfig,
+    EngineApp,
+    Resources,
+    STAGE_POST_UPDATE,
+    STAGE_PRE_UPDATE,
+    STAGE_UPDATE,
+    Schedule,
+)
+from flint.app.mod_sandbox import (
+    MOD_CAP_ALL,
+    MOD_CAP_ECS_READ,
+    MOD_CAP_ECS_WRITE,
+    MOD_CAP_EVENTS,
+    MOD_CAP_LOG,
+    MOD_CAP_UI,
+    ModManifest,
+    ModSandboxVm,
+    TRAP_CAPABILITY_DENIED,
+    TRAP_MEMORY_OOB,
+    TRAP_NONE,
+    TRAP_OUT_OF_FUEL,
+    TRAP_SIGNATURE_INVALID,
+    WASM_VAL_F32,
+    WASM_VAL_F64,
+    WASM_VAL_I32,
+    WasmVal,
+    decode_flmod_package,
+    encode_flmod_package,
+    sign_flmod_manifest,
+    verify_flmod_manifest,
+)
+from flint.assets.checkpoint import (
+    CheckpointV2Reader,
+    CheckpointV2Writer,
+    ckpt_field_tag,
+    load_checkpoint_v2_lz4,
+    save_checkpoint_v2_lz4,
+)
+from flint.assets.flpk_v3 import (
+    ASSET_KIND_RAW,
+    AssetUuid,
+    FlpkBuildChunk,
+    FlpkV3MappedArchive,
+    crc64_ecma_ptr,
+    encode_flpk_v3,
+    fnv64_str,
+    write_flpk_v3,
+)
+from flint.assets.manifest import ENGINE_FORMAT, parse_manifest
+from flint.assets.server import AssetServer
+from flint.core.detmath import (
+    CANONICAL_QNAN_F32_BITS,
+    CANONICAL_QNAN_F64_BITS,
+    DetVec3f64,
+    canonicalize_f32,
+    canonicalize_f32x8,
+    canonicalize_f64,
+    det_atan,
+    det_cos,
+    det_cos_f64,
+    det_exp,
+    det_sin,
+    det_sin_f64,
+    det_sqrt_f64,
+    f32_bits,
+    f32_from_bits,
+    f64_bits,
+    f64_from_bits,
+)
+from flint.core.jobs import JobPool, NO_JOB, run_parallel_ctx
+from flint.core.lz4 import address_of
+from flint.core.memory import (
+    MEM_FRAME,
+    ScratchArena,
+    SlabPageAllocator,
+    mem_live,
+    memory_install,
+    tls_get_worker_slot,
+    tls_scratch_alloc,
+    tls_scratch_blocks,
+    tls_scratch_reset,
+    tls_scratch_used,
+)
+from flint.core.profiler import (
+    ProfileTimeline,
+    Profiler,
+    ZONE_GPU_FRAME,
+    ZONE_GPU_RASTER,
+    ZONE_MESH,
+    ZONE_SIM,
+    profile_ticks,
+)
+from flint.ecs.world import (
+    ChunkView,
+    Component,
+    ComponentBitSet,
+    Entity,
+    ParallelCommands,
+    QueryState,
+    STORAGE_TABLE,
+    World,
+    comp_hash64,
+)
+from flint.core.math import Vec3
+from flint.platform.os import make_dirs, read_bytes, remove_file, write_file_durable
+from flint.scene.scene import ComponentRegistry, Scene
+from flint.scene.transform_hierarchy import LocalTransform, Parent, set_parent
+from flint.scene.world_stream import CellActor, WorldCell, WorldCellStreamer
+
+
+# ============================================================================
+# Pillar 1 Helpers: 5 Components + Zero-Indirect-Call Parallel Chunk Kernel
+# ============================================================================
+
+@fieldwise_init
+struct CompA(Component, Copyable, ImplicitlyCopyable, Movable):
+    comptime COMPONENT_ID: UInt64 = comp_hash64("v6.test.CompA")
+    comptime STORAGE_MODE: Int = STORAGE_TABLE
+    var v: Float32
+
+
+@fieldwise_init
+struct CompB(Component, Copyable, ImplicitlyCopyable, Movable):
+    comptime COMPONENT_ID: UInt64 = comp_hash64("v6.test.CompB")
+    comptime STORAGE_MODE: Int = STORAGE_TABLE
+    var v: Float32
+
+
+@fieldwise_init
+struct CompC(Component, Copyable, ImplicitlyCopyable, Movable):
+    comptime COMPONENT_ID: UInt64 = comp_hash64("v6.test.CompC")
+    comptime STORAGE_MODE: Int = STORAGE_TABLE
+    var v: Float32
+
+
+@fieldwise_init
+struct CompD(Component, Copyable, ImplicitlyCopyable, Movable):
+    comptime COMPONENT_ID: UInt64 = comp_hash64("v6.test.CompD")
+    comptime STORAGE_MODE: Int = STORAGE_TABLE
+    var v: Float32
+
+
+@fieldwise_init
+struct CompE(Component, Copyable, ImplicitlyCopyable, Movable):
+    comptime COMPONENT_ID: UInt64 = comp_hash64("v6.test.CompE")
+    comptime STORAGE_MODE: Int = STORAGE_TABLE
+    var v: Float32
+
+
+@fieldwise_init
+struct CompFrozen(Component, Copyable, ImplicitlyCopyable, Movable):
+    comptime COMPONENT_ID: UInt64 = comp_hash64("v6.test.CompFrozen")
+    comptime STORAGE_MODE: Int = STORAGE_TABLE
+    var tag: Int32
+
+
+@fieldwise_init
+struct CompExtra(Component, Copyable, ImplicitlyCopyable, Movable):
+    comptime COMPONENT_ID: UInt64 = comp_hash64("v6.test.CompExtra")
+    comptime STORAGE_MODE: Int = STORAGE_TABLE
+    var z: Int32
+
+
+def _arity5_chunk_kernel(view: ChunkView, _worker_id: Int, ctx_addr: Int):
+    var pa = view.col_ptr_const[CompA](0)
+    var pb = view.col_ptr_const[CompB](1)
+    var pc = view.col_ptr_const[CompC](2)
+    var pd = view.col_ptr_const[CompD](3)
+    var pe = view.col_ptr[CompE](4)
+    var n = view.len()
+    for i in range(n):
+        pe[unsafe_offset=i].v = pa[unsafe_offset=i].v + pb[unsafe_offset=i].v + pc[unsafe_offset=i].v + pd[unsafe_offset=i].v
+    if ctx_addr != 0:
+        _ = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0].fetch_add(Int64(n))
+
+
+def _sched_sys_a(
+    _w: Pointer[World, MutAnyOrigin],
+    _r: Pointer[Resources, MutAnyOrigin],
+    _p: Pointer[JobPool, MutAnyOrigin],
+    _c: Pointer[ParallelCommands, MutAnyOrigin],
+    log_addr: Int,
+):
+    ref log = Pointer[List[Int], MutAnyOrigin](unsafe_from_address=log_addr)[unsafe_offset=0]
+    log.append(1)
+
+
+def _sched_sys_b_v1(
+    _w: Pointer[World, MutAnyOrigin],
+    _r: Pointer[Resources, MutAnyOrigin],
+    _p: Pointer[JobPool, MutAnyOrigin],
+    _c: Pointer[ParallelCommands, MutAnyOrigin],
+    log_addr: Int,
+):
+    ref log = Pointer[List[Int], MutAnyOrigin](unsafe_from_address=log_addr)[unsafe_offset=0]
+    log.append(20)
+
+
+def _sched_sys_b_v2(
+    _w: Pointer[World, MutAnyOrigin],
+    _r: Pointer[Resources, MutAnyOrigin],
+    _p: Pointer[JobPool, MutAnyOrigin],
+    _c: Pointer[ParallelCommands, MutAnyOrigin],
+    log_addr: Int,
+):
+    ref log = Pointer[List[Int], MutAnyOrigin](unsafe_from_address=log_addr)[unsafe_offset=0]
+    log.append(200)
+
+
+def _sched_sys_c(
+    _w: Pointer[World, MutAnyOrigin],
+    _r: Pointer[Resources, MutAnyOrigin],
+    _p: Pointer[JobPool, MutAnyOrigin],
+    _c: Pointer[ParallelCommands, MutAnyOrigin],
+    log_addr: Int,
+):
+    ref log = Pointer[List[Int], MutAnyOrigin](unsafe_from_address=log_addr)[unsafe_offset=0]
+    log.append(3)
+
+
+def test_pillar1_cached_ecs_and_schedule_replace() raises:
+    var world = World(chunk_rows=32)
+    var ta = world.register_component[CompA]()
+    var tb = world.register_component[CompB]()
+    var tc = world.register_component[CompC]()
+    var td = world.register_component[CompD]()
+    var te = world.register_component[CompE]()
+    var tf = world.register_component[CompFrozen]()
+
+    var live_ents = List[Entity]()
+    for i in range(160):
+        var e = world.spawn_empty()
+        _ = world.insert[CompA](e, CompA(Float32(i)))
+        _ = world.insert[CompB](e, CompB(Float32(2 * i)))
+        _ = world.insert[CompC](e, CompC(Float32(3 * i)))
+        _ = world.insert[CompD](e, CompD(Float32(4 * i)))
+        _ = world.insert[CompE](e, CompE(Float32(0.0)))
+        live_ents.append(e)
+
+    # Non-matching (excluded by CompFrozen)
+    for _ in range(20):
+        var ef = world.spawn_empty()
+        _ = world.insert[CompA](ef, CompA(Float32(999.0)))
+        _ = world.insert[CompB](ef, CompB(Float32(999.0)))
+        _ = world.insert[CompC](ef, CompC(Float32(999.0)))
+        _ = world.insert[CompD](ef, CompD(Float32(999.0)))
+        _ = world.insert[CompE](ef, CompE(Float32(-1.0)))
+        _ = world.insert[CompFrozen](ef, CompFrozen(1))
+
+    var req_tids: List[Int] = [ta, tb, tc, td, te]
+    var ex_mask = ComponentBitSet().with_bit(tf)
+    var qs = QueryState(req_tids, ex_mask)
+    assert_equal(qs.cache_rebuilds, 0)
+    assert_equal(qs.cache_hits, 0)
+
+    # First sequential for_each_chunk: builds cache via inverted index
+    var sum_seq = Float64(0.0)
+    def accum_chunk(view: ChunkView) capturing:
+        var pa = view.col_ptr_const[CompA](0)
+        for r in range(view.len()):
+            sum_seq += Float64(pa[unsafe_offset=r].v)
+
+    var visited1 = world.for_each_chunk[accum_chunk](qs)
+    assert_equal(visited1, 160)
+    assert_equal(qs.cache_rebuilds, 1)
+    assert_equal(qs.cache_hits, 0)
+    assert_equal(Int(sum_seq), 160 * 159 // 2)
+
+    # Second call: O(1) cache hit without rebuild!
+    var visited2 = world.for_each_chunk[accum_chunk](qs)
+    assert_equal(visited2, 160)
+    assert_equal(qs.cache_rebuilds, 1)
+    assert_equal(qs.cache_hits, 1)
+
+    # Parallel arity-5 par_for_each_chunk across 4 worker threads
+    var pool = JobPool()
+    assert_true(pool.start(4))
+    var atomic_visited = Int64(0)
+    var write_mask = ComponentBitSet().with_bit(te)
+    var p_visited = world.par_for_each_chunk[_arity5_chunk_kernel](
+        qs, pool, Int(Pointer(to=atomic_visited)), write_mask
+    )
+    assert_equal(p_visited, 160)
+    assert_equal(Int(atomic_visited), 160)
+    assert_equal(qs.cache_hits, 2)
+    assert_equal(qs.cache_rebuilds, 1)
+
+    for i in range(len(live_ents)):
+        var pe = world.get_ptr[CompE](live_ents[i])
+        assert_true(Bool(pe))
+        assert_true(abs(pe.value()[unsafe_offset=0].v - Float32(10 * i)) < Float32(1e-4))
+
+    # Create a brand-new archetype (adding a new tag component) -> auto-invalidates QueryState!
+    var gen_before = world.archetype_generation
+
+    var e_new = world.spawn_empty()
+    _ = world.insert[CompA](e_new, CompA(1.0))
+    _ = world.insert[CompB](e_new, CompB(2.0))
+    _ = world.insert[CompC](e_new, CompC(3.0))
+    _ = world.insert[CompD](e_new, CompD(4.0))
+    _ = world.insert[CompE](e_new, CompE(0.0))
+    _ = world.insert[CompExtra](e_new, CompExtra(7))
+    assert_true(world.archetype_generation > gen_before)
+
+    var p_visited2 = world.par_for_each_chunk[_arity5_chunk_kernel](qs, pool, 0, write_mask)
+    assert_equal(p_visited2, 161)
+    assert_equal(qs.cache_rebuilds, 2)
+    assert_true(abs(world.get_ptr[CompE](e_new).value()[unsafe_offset=0].v - Float32(10.0)) < Float32(1e-4))
+
+    # Schedule.replace_system & Schedule.remove_plugin_systems
+    var sched = Schedule()
+    var res = Resources()
+    var cmds = ParallelCommands()
+    var order_log = List[Int]()
+    var log_addr = Int(Pointer(to=order_log))
+
+    var id_a = sched.add_system(STAGE_UPDATE, "sys_a", _sched_sys_a, exclusive=True, user_ctx=log_addr)
+    var id_b = sched.add_system(
+        STAGE_UPDATE,
+        "sys_b",
+        _sched_sys_b_v1,
+        exclusive=True,
+        user_ctx=log_addr,
+        after_system_id=id_a,
+        plugin_tag="plugin:demo",
+    )
+    var _id_c = sched.add_system(
+        STAGE_UPDATE,
+        "sys_c",
+        _sched_sys_c,
+        exclusive=True,
+        user_ctx=log_addr,
+        after_system_id=id_b,
+    )
+    _ = sched.add_system(
+        STAGE_POST_UPDATE,
+        "sys_b_post",
+        _sched_sys_b_v1,
+        exclusive=True,
+        user_ctx=log_addr,
+        plugin_tag="plugin:demo",
+    )
+
+    sched.run_stage(STAGE_UPDATE, world, res, pool, cmds)
+    assert_equal(len(order_log), 3)
+    assert_equal(order_log[0], 1)
+    assert_equal(order_log[1], 20)
+    assert_equal(order_log[2], 3)
+
+    # Replace sys_b in-place: preserves id_b and A -> B -> C ordering!
+    var replaced_id = sched.replace_system(
+        STAGE_UPDATE,
+        "sys_b",
+        _sched_sys_b_v2,
+        exclusive=True,
+        user_ctx=log_addr,
+        plugin_tag="plugin:demo",
+    )
+    assert_equal(replaced_id, id_b)
+    order_log.clear()
+    sched.run_stage(STAGE_UPDATE, world, res, pool, cmds)
+    assert_equal(len(order_log), 3)
+    assert_equal(order_log[0], 1)
+    assert_equal(order_log[1], 200)
+    assert_equal(order_log[2], 3)
+
+    # Remove all systems tagged "plugin:demo" across stages
+    var removed = sched.remove_plugin_systems("plugin:demo")
+    assert_equal(removed, 2)
+    assert_false(sched.has_system(STAGE_UPDATE, "sys_b"))
+    assert_false(sched.has_system(STAGE_POST_UPDATE, "sys_b_post"))
+    order_log.clear()
+    sched.run_stage(STAGE_UPDATE, world, res, pool, cmds)
+    assert_equal(len(order_log), 2)
+    assert_equal(order_log[0], 1)
+    assert_equal(order_log[1], 3)
+    pool.stop()
+    print("  [PASS] (1) Cached QueryState, arity-5 par_for_each_chunk & Schedule replace/remove")
+
+
+# ============================================================================
+# Pillar 2 Helpers: TLS ScratchArena, SlabPageAllocator, Depend Overflow & Futex Wait
+# ============================================================================
+
+struct _TlsWorkerCtx(Movable):
+    var pool_addr: Int
+    var slot_seen_ptr: Int
+    var scratch_ptrs_ptr: Int
+
+    def __init__(out self, pool_addr: Int, slot_seen_ptr: Int, scratch_ptrs_ptr: Int):
+        self.pool_addr = pool_addr
+        self.slot_seen_ptr = slot_seen_ptr
+        self.scratch_ptrs_ptr = scratch_ptrs_ptr
+
+
+def _tls_worker_body(ctx_addr: Int, chunk: Int):
+    ref ctx = Pointer[_TlsWorkerCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    var slot = tls_get_worker_slot(ctx.pool_addr)
+    var buf = tls_scratch_alloc(2048, 64)
+    if buf != 0:
+        Pointer[Int64, MutAnyOrigin](unsafe_from_address=buf)[unsafe_offset=0] = Int64(chunk + 100)
+    Pointer[Int64, MutAnyOrigin](unsafe_from_address=ctx.slot_seen_ptr)[unsafe_offset=chunk] = Int64(slot)
+    Pointer[Int64, MutAnyOrigin](unsafe_from_address=ctx.scratch_ptrs_ptr)[unsafe_offset=chunk] = Int64(buf)
+
+
+def _dep_prereq_body(ctx_addr: Int, _chunk: Int):
+    Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0].store[
+        ordering=Ordering.RELEASE
+    ](Int64(1))
+
+
+def _dep_child_body(ctx_addr: Int, _chunk: Int):
+    var words = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=ctx_addr)
+    var prereq_done = words[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()
+    if prereq_done == 1:
+        _ = words[unsafe_offset=1].fetch_add(Int64(1))
+
+
+def _slow_futex_job(ctx_addr: Int, _chunk: Int):
+    _ = external_call["usleep", Int32](UInt32(6000))  # 6 ms -> forces waiter to futex-park
+    Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0].store[
+        ordering=Ordering.RELEASE
+    ](Int64(42))
+
+
+def test_pillar2_slab_tls_and_futex_jobpool() raises:
+    _ = memory_install()
+    # 1. Pure-Mojo SlabPageAllocator across all 8 size classes + oversized direct mmap
+    var slab = SlabPageAllocator(MEM_FRAME)
+    var ptrs = List[Int]()
+    var sizes: List[Int] = [16, 48, 96, 200, 400, 900, 1800, 3500, 12000]
+    for i in range(len(sizes)):
+        var p = slab.alloc(sizes[i])
+        assert_true(p != 0)
+        assert_equal(p & 15, 0)  # 16-byte aligned
+        Pointer[Int64, MutAnyOrigin](unsafe_from_address=p)[unsafe_offset=0] = Int64(0x12340000 + i)
+        ptrs.append(p)
+    assert_equal(slab.live_allocations(), len(sizes))
+    assert_true(slab.mapped_pages() >= 8)
+    for i in range(len(ptrs)):
+        assert_equal(
+            Pointer[Int64, ImmutAnyOrigin](unsafe_from_address=ptrs[i])[unsafe_offset=0],
+            Int64(0x12340000 + i),
+        )
+        assert_true(slab.free(ptrs[i]))
+    assert_equal(slab.live_allocations(), 0)
+    slab.release()
+
+    # 2. Growable mmap-backed ScratchArena (never returns 0 on overflow!)
+    var scratch = ScratchArena(4096, MEM_FRAME)
+    var p1 = scratch.alloc(2048, 64)
+    var p2 = scratch.alloc(8192, 64)
+    var p3 = scratch.alloc(16384, 64)
+    assert_true(p1 != 0 and p2 != 0 and p3 != 0)
+    assert_equal(p1 & 63, 0)
+    assert_equal(p2 & 63, 0)
+    assert_equal(p3 & 63, 0)
+    assert_true(scratch.block_count >= 2)
+    var cap_before_reset = scratch.total_capacity
+    scratch.reset()
+    assert_equal(scratch.used_bytes, 0)
+    var p4 = scratch.alloc(8192, 64)
+    assert_true(p4 != 0)
+    assert_equal(scratch.total_capacity, cap_before_reset)  # reused warm blocks without new mmap
+    scratch.trim()
+    assert_equal(scratch.block_count, 1)
+    scratch.release()
+
+    # 3. TLS worker slot lookup & per-thread ScratchArena across 4 workers
+    var pool = JobPool()
+    assert_true(pool.start(4))
+    assert_equal(tls_get_worker_slot(pool.address), 0)
+    tls_scratch_reset()
+    var main_s = tls_scratch_alloc(128, 16)
+    assert_true(main_s != 0 and tls_scratch_used() >= 128 and tls_scratch_blocks() >= 1)
+
+    var slots_seen = List[Int64](length=32, fill=-1)
+    var scratch_ptrs = List[Int64](length=32, fill=0)
+    var tctx = _TlsWorkerCtx(pool.address, Int(slots_seen.unsafe_ptr()), Int(scratch_ptrs.unsafe_ptr()))
+    run_parallel_ctx(pool, 32, tctx, _tls_worker_body)
+    for i in range(32):
+        assert_true(slots_seen[i] >= 0 and slots_seen[i] <= 4)
+        assert_true(scratch_ptrs[i] != 0)
+
+    # 4. JobPool.depend() with 48 dependents (> MAX_DEPENDENTS=16 -> Pure-Mojo SlabPageAllocator overflow!)
+    var dep_state = List[Int64](length=2, fill=0)
+    var dep_addr = Int(dep_state.unsafe_ptr())
+    var prereq = pool.create(_dep_prereq_body, dep_addr, chunks=1)
+    var sink = pool.create(_dep_prereq_body, dep_addr, chunks=0)
+    var children = List[Int]()
+    for _ in range(48):
+        var ch = pool.create(_dep_child_body, dep_addr, chunks=1)
+        assert_true(ch != NO_JOB)
+        pool.depend(ch, prereq)
+        pool.depend(sink, ch)
+        children.append(ch)
+    pool.submit(prereq)
+    for i in range(len(children)):
+        pool.submit(children[i])
+    pool.submit(sink)
+    pool.wait(sink)
+    assert_equal(dep_state[0], 1)
+    assert_equal(dep_state[1], 48)
+    assert_true(pool.dep_slab.mapped_pages() >= 1)
+    assert_equal(pool.dep_slab.live_allocations(), 0)
+
+    # 5. Futex-sleeping JobPool.wait(): slow worker job causes main thread to park on SYS_FUTEX
+    var futex_flags = List[Int64](length=3, fill=0)
+    var f_base = Int(futex_flags.unsafe_ptr())
+    var parks_before = pool.wait_parks()
+    var slow1 = pool.create(_slow_futex_job, f_base, chunks=1)
+    var slow2 = pool.create(_slow_futex_job, f_base + 8, chunks=1)
+    pool.depend(slow2, slow1)
+    pool.submit(slow1)
+    pool.submit(slow2)
+    pool.wait(slow2)
+    assert_equal(futex_flags[0], 42)
+    assert_equal(futex_flags[1], 42)
+    # Dedicated futex wait: give worker 1ms to claim j3 before main enters wait() so main MUST park via SYS_FUTEX!
+    var j3 = pool.create(_slow_futex_job, f_base + 16, chunks=1)
+    pool.submit(j3)
+    _ = external_call["usleep", Int32](UInt32(1000))
+    pool.wait(j3)
+    assert_equal(futex_flags[2], 42)
+    assert_true(pool.wait_parks() > parks_before)
+    pool.stop()
+    print("  [PASS] (2) Pure-Mojo SlabPageAllocator, TLS ScratchArena, slab depend() & futex wait()")
+
+
+# ============================================================================
+# Pillar 3 Helpers: Off-Thread WorldCellStreamer & Async Lock-Free Profiler
+# ============================================================================
+
+def _prof_worker_body(prof_addr: Int, _chunk: Int):
+    var prof = Profiler(prof_addr)
+    for _ in range(50):
+        var t0 = prof.now()
+        var t1 = prof.now()
+        prof.record(ZONE_MESH, t0, t1)
+
+
+def test_pillar3_async_world_stream_and_profiler() raises:
+    var pid = Int(external_call["getpid", Int32]())
+    var base_dir = "/tmp/flint_v6_p3_" + String(pid)
+    var save_dir = base_dir + "/saves"
+    assert_true(make_dirs(base_dir))
+    assert_true(make_dirs(save_dir))
+
+    # Build two real .flscnb cells (with CellActor + LocalTransform + Parent/Children!)
+    var reg = ComponentRegistry.with_builtins()
+    reg.register[CellActor]()
+
+    var w0 = World()
+    var p0 = w0.spawn_empty()
+    _ = w0.insert[CellActor](p0, CellActor("root0", ""))
+    _ = w0.insert[LocalTransform](p0, LocalTransform(Vec3(1.0, 2.0, 3.0)))
+    var c0 = w0.spawn_empty()
+    _ = w0.insert[CellActor](c0, CellActor("child0", ""))
+    _ = w0.insert[LocalTransform](c0, LocalTransform(Vec3(4.0, 5.0, 6.0)))
+    assert_true(set_parent(w0, c0, p0))
+    var sc0 = Scene("cell_0_0")
+    var bytes0 = sc0.save_flscnb_bytes(w0, reg)
+    assert_true(write_file_durable(base_dir + "/cell_0_0.flscnb", bytes0, sync=False))
+
+    var w1 = World()
+    var p1 = w1.spawn_empty()
+    _ = w1.insert[CellActor](p1, CellActor("root1", ""))
+    _ = w1.insert[LocalTransform](p1, LocalTransform(Vec3(10.0, 0.0, 0.0)))
+    var sc1 = Scene("cell_5_0")
+    var bytes1 = sc1.save_flscnb_bytes(w1, reg)
+    assert_true(write_file_durable(base_dir + "/cell_5_0.flscnb", bytes1, sync=False))
+
+    var assets = AssetServer()
+    _ = assets.watch_loose_directory(base_dir)
+    var streamer = WorldCellStreamer(cell_size=32.0, radius=0, save_directory=save_dir)
+    streamer.define_cell(WorldCell("cell_0_0", 0, 0, "cell_0_0.flscnb"))
+    streamer.define_cell(WorldCell("cell_5_0", 5, 0, "cell_5_0.flscnb"))
+
+    var pool = JobPool()
+    assert_true(pool.start(4))
+    var live_world = World()
+
+    # Load cell_0_0 off-thread via JobPool
+    var ready = streamer.update_async(
+        live_world, reg, assets, pool, Vec3(1.0, 0.0, 1.0), load_budget=2, wait_for_loads=True
+    )
+    assert_true(ready)
+    assert_true(streamer.async_loads_dispatched >= 1)
+    assert_equal(streamer.resident_count(), 1)
+    var root0_e = streamer.resolve(live_world, "cell_0_0/root0")
+    var child0_e = streamer.resolve(live_world, "cell_0_0/child0")
+    assert_true(root0_e.valid() and child0_e.valid())
+    # Verify Parent hierarchy remapped to live_world handles!
+    var par_ptr = live_world.get_ptr[Parent](child0_e)
+    assert_true(Bool(par_ptr))
+    assert_true(par_ptr.value()[unsafe_offset=0].entity == root0_e)
+
+    # Mutate entity in cell_0_0 and move focus far away -> triggers off-thread durable eviction save!
+    live_world.get_ptr_mut[LocalTransform](root0_e).value()[unsafe_offset=0].translation = Vec3(77.0, 88.0, 99.0)
+    _ = streamer.update_async(
+        live_world, reg, assets, pool, Vec3(165.0, 0.0, 1.0), load_budget=2, wait_for_loads=True
+    )
+    assert_true(streamer.async_saves_dispatched >= 1)
+    assert_equal(streamer.evictions, 1)
+    streamer.flush_async_saves(pool)
+
+    # Move focus back to cell_0_0 and verify persisted mutation reloaded from save_dir!
+    _ = streamer.update_async(
+        live_world, reg, assets, pool, Vec3(1.0, 0.0, 1.0), load_budget=2, wait_for_loads=True
+    )
+    var reloaded = streamer.resolve(live_world, "cell_0_0/root0")
+    assert_true(reloaded.valid())
+    var pos = live_world.get_ptr[LocalTransform](reloaded).value()[unsafe_offset=0].translation
+    assert_true(abs(pos.x - Float32(77.0)) < Float32(1e-3))
+    assert_true(abs(pos.y - Float32(88.0)) < Float32(1e-3))
+
+    # Async Lock-Free Per-Thread SPSC Profiler + Async Chrome Trace JSON + Live record_gpu
+    var trace_path = base_dir + "/trace_v6.json"
+    var timeline = ProfileTimeline()
+    assert_true(timeline.start(trace_path, overlay=False, async_flush=True))
+    timeline.begin_frame()
+    var t_start = profile_ticks()
+    pool.run(_prof_worker_body, timeline.handle.address, chunks=16)
+    var t_end = profile_ticks()
+    timeline.handle.record_gpu(ZONE_GPU_FRAME, 0, t_start, t_end)
+    timeline.handle.record_gpu_ns(ZONE_GPU_RASTER, 0, 1_000_000, 2_500_000, t_start, 1_000_000)
+    timeline.handle.record_counter(ZONE_SIM, Int64(123456))
+    timeline.end_frame()
+    timeline.finish()
+
+    assert_true(timeline.events_total >= 800)
+    assert_equal(timeline.handle.dropped(), 0)
+    assert_equal(timeline.gpu_spans_ingested, 2)
+    assert_equal(timeline.counters_ingested, 1)
+    assert_true(timeline.async_flushes_completed() >= 1)
+
+    var trace_bytes = read_bytes(trace_path)
+    assert_true(len(trace_bytes) > 200)
+    var trace_str = String(unsafe_from_utf8=trace_bytes)
+    assert_true("\"ph\":\"X\"" in trace_str)
+    assert_true("\"ph\":\"C\"" in trace_str)
+    assert_true("\"name\":\"gpu_frame\"" in trace_str)
+    assert_true("\"name\":\"gpu_raster\"" in trace_str)
+
+    _ = remove_file(trace_path)
+    pool.stop()
+    print("  [PASS] (3) Off-thread WorldCellStreamer & lock-free SPSC async Profiler + record_gpu")
+
+
+# ============================================================================
+# Pillar 4: Cross-ISA detmath Hardening
+# ============================================================================
+
+def test_pillar4_detmath_hardening() raises:
+    # 1. NaN payload canonicalization (f32, f64, 8-lane SIMD)
+    var custom_nan32_a = f32_from_bits(0x7FC01234)
+    var custom_nan32_b = f32_from_bits(0xFFC0DEAD)
+    assert_equal(f32_bits(canonicalize_f32(custom_nan32_a)), CANONICAL_QNAN_F32_BITS)
+    assert_equal(f32_bits(canonicalize_f32(custom_nan32_b)), CANONICAL_QNAN_F32_BITS)
+    assert_equal(f32_bits(det_atan(custom_nan32_b)), CANONICAL_QNAN_F32_BITS)
+    assert_equal(f32_bits(det_exp(custom_nan32_a)), CANONICAL_QNAN_F32_BITS)
+
+    var custom_nan64 = f64_from_bits(0xFFF80000DEADBEEF)
+    assert_equal(f64_bits(canonicalize_f64(custom_nan64)), CANONICAL_QNAN_F64_BITS)
+    assert_equal(f64_bits(det_sqrt_f64(-4.0)), CANONICAL_QNAN_F64_BITS)
+
+    var v8 = SIMD[DType.float32, 8](1.0, custom_nan32_a, 2.0, custom_nan32_b, 3.0, 4.0, 5.0, 6.0)
+    var c8 = canonicalize_f32x8(v8)
+    assert_equal(f32_bits(c8[1]), CANONICAL_QNAN_F32_BITS)
+    assert_equal(f32_bits(c8[3]), CANONICAL_QNAN_F32_BITS)
+    assert_equal(c8[0], Float32(1.0))
+
+    # 2. Payne-Hanek large-angle trig accuracy at |x| = 1_000_000.0 & 1e12!
+    # True reference: sin(1e6) = -0.34999350217129294, cos(1e6) = 0.9367521275331447
+    var ref_sin_1e6: Float64 = -0.34999350217129294
+    var ref_cos_1e6: Float64 = 0.9367521275331447
+    var s32 = det_sin(Float32(1_000_000.0))
+    var c32 = det_cos(Float32(1_000_000.0))
+    assert_true(abs(Float64(s32) - ref_sin_1e6) < 1e-6)
+    assert_true(abs(Float64(c32) - ref_cos_1e6) < 1e-6)
+
+    var s64 = det_sin_f64(1_000_000.0)
+    var c64 = det_cos_f64(1_000_000.0)
+    assert_true(abs(s64 - ref_sin_1e6) < 1e-14)
+    assert_true(abs(c64 - ref_cos_1e6) < 1e-14)
+    assert_true(abs(det_sin_f64(-1_000_000.0) + ref_sin_1e6) < 1e-14)
+
+    # Ultra-large angle |x| = 1e12: sin^2 + cos^2 == 1 to < 1e-14
+    var s12 = det_sin_f64(1.0e12)
+    var c12 = det_cos_f64(1.0e12)
+    assert_true(abs(s12 * s12 + c12 * c12 - 1.0) < 1e-14)
+
+    # 3. Large-world DetVec3f64 math
+    var earth_origin = DetVec3f64(6_371_000.0, 0.0, 0.0)
+    var player_pos = DetVec3f64(6_371_003.0, 4.0, 0.0)
+    assert_true(abs(earth_origin.distance_to(player_pos) - 5.0) < 1e-12)
+    var rel = player_pos.relative_f32(earth_origin)
+    assert_true(abs(rel[0] - Float32(3.0)) < Float32(1e-6))
+    assert_true(abs(rel[1] - Float32(4.0)) < Float32(1e-6))
+    var ux = DetVec3f64(1.0, 0.0, 0.0)
+    var uy = DetVec3f64(0.0, 1.0, 0.0)
+    var uz = ux.cross(uy)
+    assert_true(uz == DetVec3f64(0.0, 0.0, 1.0))
+    print("  [PASS] (4) Cross-ISA detmath NaN canonicalization, Payne-Hanek |x|=1e6 & DetVec3f64")
+
+
+# ============================================================================
+# Pillar 5: Hardened .flpk VFS, Manifest Validation & Schema-Evolving Checkpoint v2
+# ============================================================================
+
+def _write_u64_le_buf(mut buf: List[UInt8], off: Int, val: UInt64):
+    for i in range(8):
+        buf[off + i] = UInt8((val >> UInt64(i * 8)) & 0xFF)
+
+
+def test_pillar5_vfs_manifest_and_checkpoint_v2() raises:
+    var pid = Int(external_call["getpid", Int32]())
+    var pack_path = "/tmp/flint_v6_p5_" + String(pid) + ".flpk"
+    var spoof_path = "/tmp/flint_v6_p5_collide_" + String(pid) + ".flpk"
+    var ckpt_v1_path = "/tmp/flint_v6_p5_v1_" + String(pid) + ".flckpt"
+    var ckpt_v2_path = "/tmp/flint_v6_p5_v2_" + String(pid) + ".flckpt"
+
+    # 1. Atomic write_flpk_v3 + byte-exact string-pool verification on find_by_path
+    var payload_a = List[UInt8]()
+    payload_a.append(0xAA)
+    payload_a.append(0xBB)
+    var chunks = List[FlpkBuildChunk]()
+    chunks.append(FlpkBuildChunk(AssetUuid.from_path("assets/hero.bin"), "assets/hero.bin", 0, ASSET_KIND_RAW, payload_a^))
+    assert_true(write_flpk_v3(pack_path, chunks))
+
+    var arch = FlpkV3MappedArchive.open(pack_path)
+    assert_true(arch.valid)
+    assert_equal(arch.find_by_path("assets/hero.bin"), 0)
+    assert_equal(arch.find_by_path("assets/missing.bin"), -1)
+    arch.close()
+
+    # Simulate a hostile 64-bit FNV collision: rewrite the path table's FNV64 slot to equal
+    # fnv64_str("evil/collision.bin") and re-sign CRC64 so the archive passes header validation.
+    # Because the string pool still holds "assets/hero.bin", find_by_path("evil/collision.bin")
+    # MUST reject the hash-collision alias and return -1!
+    var raw_img = encode_flpk_v3(chunks)
+    var target_fnv = fnv64_str("evil/collision.bin")
+    var old_fnv = fnv64_str("assets/hero.bin")
+    # Locate path_table_offset from header[32..40] and hcap from header[40..44]
+    var path_tbl_off = 0
+    for i in range(8):
+        path_tbl_off |= Int(raw_img[32 + i]) << (i * 8)
+    var hcap = (
+        Int(raw_img[40])
+        | (Int(raw_img[41]) << 8)
+        | (Int(raw_img[42]) << 16)
+        | (Int(raw_img[43]) << 24)
+    )
+    var str_bytes = (
+        Int(raw_img[44])
+        | (Int(raw_img[45]) << 8)
+        | (Int(raw_img[46]) << 16)
+        | (Int(raw_img[47]) << 24)
+    )
+    # Clear old path table and place a colliding entry for target_fnv pointing to toc_idx 0
+    for s in range(hcap):
+        var s_off = path_tbl_off + s * 16
+        _write_u64_le_buf(raw_img, s_off, 0)
+        raw_img[s_off + 8] = 0xFF
+        raw_img[s_off + 9] = 0xFF
+        raw_img[s_off + 10] = 0xFF
+        raw_img[s_off + 11] = 0xFF
+        raw_img[s_off + 12] = 0
+        raw_img[s_off + 13] = 0
+        raw_img[s_off + 14] = 0
+        raw_img[s_off + 15] = 0
+    # Compute exact Robin-Hood home slot for (target_fnv, sub_id=0)
+    var h = target_fnv ^ (UInt64(0) * UInt64(0x9E3779B97F4A7C15))
+    h ^= h >> 33
+    h *= 0xFF51AFD7ED558CCD
+    h ^= h >> 33
+    var home_slot = Int(h) & (hcap - 1)
+    var c_off = path_tbl_off + home_slot * 16
+    _write_u64_le_buf(raw_img, c_off, target_fnv)
+    raw_img[c_off + 8] = 0   # toc_idx = 0 ("assets/hero.bin")
+    raw_img[c_off + 9] = 0
+    raw_img[c_off + 10] = 0
+    raw_img[c_off + 11] = 0
+    raw_img[c_off + 12] = 1  # psl = 1
+    raw_img[c_off + 13] = 0
+    raw_img[c_off + 14] = 0  # sub_id = 0
+    raw_img[c_off + 15] = 0
+    _ = old_fnv
+    var str_end = path_tbl_off + hcap * 16 + str_bytes
+    var meta_end = (str_end + 63) & ~63
+    var c0 = crc64_ecma_ptr(address_of(raw_img), 56, 0)
+    var c1 = crc64_ecma_ptr(address_of(raw_img) + 64, meta_end - 64, c0)
+    _write_u64_le_buf(raw_img, 56, c1)
+    assert_true(write_file_durable(spoof_path, raw_img, sync=False))
+
+    var spoof_arch = FlpkV3MappedArchive.open(spoof_path)
+    assert_true(spoof_arch.valid)
+    # Hash matches slot 0, BUT string-pool verification catches the collision and refuses aliasing!
+    assert_equal(spoof_arch.find_by_path("evil/collision.bin"), -1)
+    spoof_arch.close()
+
+    # 2. Strict AssetManifest.engine_format validation
+    var good_json = String("{\"asset\":\"hero\",\"engine_format\":") + String(ENGINE_FORMAT) + String("}")
+    var bad_ver_json = String("{\"asset\":\"hero\",\"engine_format\":999}")
+    var missing_ver_json = String("{\"asset\":\"hero\"}")
+    var good_b = List[UInt8]()
+    for b in good_json.as_bytes(): good_b.append(b)
+    var bad_b = List[UInt8]()
+    for b in bad_ver_json.as_bytes(): bad_b.append(b)
+    var miss_b = List[UInt8]()
+    for b in missing_ver_json.as_bytes(): miss_b.append(b)
+
+    var m_good = parse_manifest(good_b)
+    assert_true(m_good.valid)
+    assert_equal(m_good.engine_format, ENGINE_FORMAT)
+    var m_bad = parse_manifest(bad_b)
+    assert_false(m_bad.valid)
+    assert_true("engine_format" in m_bad.error)
+    var m_miss = parse_manifest(miss_b)
+    assert_false(m_miss.valid)
+
+    # 3. Atomic Schema-Tolerant Checkpoint v2 (forward + backward evolution & field reordering)
+    var TAG_TICK = ckpt_field_tag("tick")
+    var TAG_SCORE = ckpt_field_tag("score")
+    var TAG_PLAYER = ckpt_field_tag("player")
+    var TAG_DIFFICULTY = ckpt_field_tag("difficulty")
+    var TAG_FUTURE_BLOB = ckpt_field_tag("future_blob")
+    var TAG_META_SUB = ckpt_field_tag("meta_sub")
+
+    # Write v1 checkpoint (missing TAG_DIFFICULTY)
+    var w_v1 = CheckpointV2Writer(schema_version=1)
+    w_v1.write_int(TAG_TICK, 420)
+    w_v1.write_f64(TAG_SCORE, 9876.5)
+    w_v1.write_string(TAG_PLAYER, "Aria")
+    assert_true(save_checkpoint_v2_lz4(ckpt_v1_path, w_v1))
+
+    # Newer v2 reader loads v1 checkpoint -> missing field gracefully defaults!
+    var r_v1 = load_checkpoint_v2_lz4(ckpt_v1_path)
+    assert_equal(r_v1.schema_version, 1)
+    assert_equal(r_v1.read_int(TAG_TICK, -1), 420)
+    assert_true(abs(r_v1.read_f64(TAG_SCORE, 0.0) - 9876.5) < 1e-9)
+    assert_equal(r_v1.read_string(TAG_PLAYER, ""), "Aria")
+    assert_equal(r_v1.read_string(TAG_DIFFICULTY, "normal"), "normal")  # defaulted!
+
+    # Write v2 checkpoint with reordered fields + unknown future field + nested subrecord
+    var w_v2 = CheckpointV2Writer(schema_version=2)
+    w_v2.write_string(TAG_PLAYER, "Bram")
+    w_v2.write_string(TAG_DIFFICULTY, "nightmare")
+    w_v2.write_f64(TAG_FUTURE_BLOB, 3.14159265)
+    w_v2.write_int(TAG_TICK, 9001)
+    w_v2.write_f64(TAG_SCORE, 55.25)
+    var sub = CheckpointV2Writer(schema_version=1)
+    sub.write_bool(ckpt_field_tag("ironman"), True)
+    w_v2.write_subrecord(TAG_META_SUB, sub)
+    assert_true(save_checkpoint_v2_lz4(ckpt_v2_path, w_v2))
+
+    # Older v1 reader loads v2 checkpoint -> reads reordered known fields & gracefully skips unknown fields!
+    var r_v2 = load_checkpoint_v2_lz4(ckpt_v2_path)
+    assert_equal(r_v2.schema_version, 2)
+    assert_equal(r_v2.read_int(TAG_TICK, 0), 9001)
+    assert_true(abs(r_v2.read_f64(TAG_SCORE, 0.0) - 55.25) < 1e-9)
+    assert_equal(r_v2.read_string(TAG_PLAYER, ""), "Bram")
+    assert_equal(r_v2.unread_field_count(), 3)  # difficulty, future_blob, meta_sub skipped cleanly!
+    var r_sub = r_v2.read_subrecord(TAG_META_SUB)
+    assert_true(r_sub.read_bool(ckpt_field_tag("ironman"), False))
+
+    _ = remove_file(pack_path)
+    _ = remove_file(spoof_path)
+    _ = remove_file(ckpt_v1_path)
+    _ = remove_file(ckpt_v2_path)
+    print("  [PASS] (5) .flpk hash-collision guard, engine_format validation & atomic Checkpoint v2")
+
+
+# ============================================================================
+# Pillar 6 Helpers: Minimal Wasm32 Binary Encoder + Live ECS Mod Test
+# ============================================================================
+
+def _push_uleb(mut out: List[UInt8], val: Int):
+    var v = UInt32(val)
+    while True:
+        var b = UInt8(v & 0x7F)
+        v >>= 7
+        if v != 0:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            break
+
+
+def _push_sleb(mut out: List[UInt8], val: Int):
+    var v = val
+    var more = True
+    while more:
+        var b = UInt8(v & 0x7F)
+        v >>= 7
+        var sign = (b & 0x40) != 0
+        if (v == 0 and not sign) or (v == -1 and sign):
+            more = False
+        else:
+            b |= 0x80
+        out.append(b)
+
+
+def _push_str_wasm(mut out: List[UInt8], s: String):
+    var raw = s.as_bytes()
+    _push_uleb(out, len(raw))
+    for i in range(len(raw)):
+        out.append(raw[i])
+
+
+def _push_section(mut out: List[UInt8], sec_id: UInt8, body: List[UInt8]):
+    out.append(sec_id)
+    _push_uleb(out, len(body))
+    for i in range(len(body)):
+        out.append(body[i])
+
+
+def _wasm_header() -> List[UInt8]:
+    var out: List[UInt8] = [0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]
+    return out^
+
+
+def _wasm_f32_bytes(mut out: List[UInt8], v: Float32):
+    var b = f32_bits(v)
+    out.append(UInt8(b & 0xFF))
+    out.append(UInt8((b >> 8) & 0xFF))
+    out.append(UInt8((b >> 16) & 0xFF))
+    out.append(UInt8((b >> 24) & 0xFF))
+
+
+def _wasm_f64_bytes(mut out: List[UInt8], v: Float64):
+    var b = f64_bits(v)
+    for i in range(8):
+        out.append(UInt8((b >> UInt64(i * 8)) & 0xFF))
+
+
+def _build_wasm_infinite_loop() -> List[UInt8]:
+    """(module (func (export "spin") (loop (br 0))))"""
+    var w = _wasm_header()
+    var sec_type: List[UInt8] = [1, 0x60, 0, 0]
+    _push_section(w, 1, sec_type)
+    var sec_func: List[UInt8] = [1, 0]
+    _push_section(w, 3, sec_func)
+    var sec_exp = List[UInt8]()
+    _push_uleb(sec_exp, 1)
+    _push_str_wasm(sec_exp, "spin")
+    sec_exp.append(0x00)
+    sec_exp.append(0)
+    _push_section(w, 7, sec_exp)
+    # code: 0 locals, loop 0x40, br 0, end, end
+    var fn_body: List[UInt8] = [0, 0x03, 0x40, 0x0C, 0, 0x0B, 0x0B]
+    var sec_code = List[UInt8]()
+    _push_uleb(sec_code, 1)
+    _push_uleb(sec_code, len(fn_body))
+    for b in fn_body: sec_code.append(b)
+    _push_section(w, 10, sec_code)
+    return w^
+
+
+def _build_wasm_oob_memory() -> List[UInt8]:
+    """(module (memory 1 1) (func (export "oob") (result i32) (i32.load (i32.const 65536))))"""
+    var w = _wasm_header()
+    var sec_type: List[UInt8] = [1, 0x60, 0, 1, WASM_VAL_I32]
+    _push_section(w, 1, sec_type)
+    var sec_func: List[UInt8] = [1, 0]
+    _push_section(w, 3, sec_func)
+    var sec_mem: List[UInt8] = [1, 1, 1, 1]  # 1 memory, has_max=1, min=1, max=1
+    _push_section(w, 5, sec_mem)
+    var sec_exp = List[UInt8]()
+    _push_uleb(sec_exp, 1)
+    _push_str_wasm(sec_exp, "oob")
+    sec_exp.append(0x00)
+    sec_exp.append(0)
+    _push_section(w, 7, sec_exp)
+    var fn_body = List[UInt8]()
+    fn_body.append(0)     # 0 locals
+    fn_body.append(0x41)  # i32.const 65536
+    _push_sleb(fn_body, 65536)
+    fn_body.append(0x28)  # i32.load align=2 offset=0
+    fn_body.append(2)
+    fn_body.append(0)
+    fn_body.append(0x0B)  # end
+    var sec_code = List[UInt8]()
+    _push_uleb(sec_code, 1)
+    _push_uleb(sec_code, len(fn_body))
+    for b in fn_body: sec_code.append(b)
+    _push_section(w, 10, sec_code)
+    return w^
+
+
+def _build_wasm_ecs_mod(hp_delta: Float32, label_text: String) -> List[UInt8]:
+    """Real Wasm32 module that:
+      - Imports flint_ecs_entity_count, flint_ecs_entity_handle, flint_ecs_read_f32,
+        flint_ecs_write_f32, flint_emit_event, flint_ui_draw_label, flint_log
+      - Has 1 page linear memory with `label_text` stored in a Data segment at offset 0
+      - Export `on_step()`: loops over all live entity handles, adds `hp_delta` to component 0
+        offset 0 (Float32), emits event (id=7, payload=hp_delta), draws UI label, and logs!
+    """
+    var w = _wasm_header()
+    # Types:
+    # 0: () -> ()                  (on_step)
+    # 1: () -> i32                 (entity_count)
+    # 2: (i32) -> i32              (entity_handle)
+    # 3: (i32, i32, i32) -> f32    (read_f32)
+    # 4: (i32, i32, i32, f32) -> i32 (write_f32)
+    # 5: (i32, f64) -> i32         (emit_event)
+    # 6: (i32, i32, f32, f32) -> i32 (ui_draw_label)
+    # 7: (i32, i32) -> i32         (log)
+    var sec_type = List[UInt8]()
+    _push_uleb(sec_type, 8)
+    for b in [UInt8(0x60), 0, 0]: sec_type.append(b)
+    for b in [UInt8(0x60), 0, 1, WASM_VAL_I32]: sec_type.append(b)
+    for b in [UInt8(0x60), 1, WASM_VAL_I32, 1, WASM_VAL_I32]: sec_type.append(b)
+    for b in [UInt8(0x60), 3, WASM_VAL_I32, WASM_VAL_I32, WASM_VAL_I32, 1, WASM_VAL_F32]: sec_type.append(b)
+    for b in [UInt8(0x60), 4, WASM_VAL_I32, WASM_VAL_I32, WASM_VAL_I32, WASM_VAL_F32, 1, WASM_VAL_I32]: sec_type.append(b)
+    for b in [UInt8(0x60), 2, WASM_VAL_I32, WASM_VAL_F64, 1, WASM_VAL_I32]: sec_type.append(b)
+    for b in [UInt8(0x60), 4, WASM_VAL_I32, WASM_VAL_I32, WASM_VAL_F32, WASM_VAL_F32, 1, WASM_VAL_I32]: sec_type.append(b)
+    for b in [UInt8(0x60), 2, WASM_VAL_I32, WASM_VAL_I32, 1, WASM_VAL_I32]: sec_type.append(b)
+    _push_section(w, 1, sec_type)
+
+    # Imports (func indices 0..6):
+    var sec_imp = List[UInt8]()
+    _push_uleb(sec_imp, 7)
+    var imp_names: List[String] = [
+        "flint_ecs_entity_count",
+        "flint_ecs_entity_handle",
+        "flint_ecs_read_f32",
+        "flint_ecs_write_f32",
+        "flint_emit_event",
+        "flint_ui_draw_label",
+        "flint_log",
+    ]
+    var imp_types: List[Int] = [1, 2, 3, 4, 5, 6, 7]
+    for i in range(7):
+        _push_str_wasm(sec_imp, "flint")
+        _push_str_wasm(sec_imp, imp_names[i])
+        sec_imp.append(0x00)
+        _push_uleb(sec_imp, imp_types[i])
+    _push_section(w, 2, sec_imp)
+
+    # Function 7 (local func 0): type 0 (() -> ())
+    var sec_func: List[UInt8] = [1, 0]
+    _push_section(w, 3, sec_func)
+
+    # Memory: min=1, max=2
+    var sec_mem: List[UInt8] = [1, 1, 1, 2]
+    _push_section(w, 5, sec_mem)
+
+    # Export "on_step" -> func 7
+    var sec_exp = List[UInt8]()
+    _push_uleb(sec_exp, 1)
+    _push_str_wasm(sec_exp, "on_step")
+    sec_exp.append(0x00)
+    _push_uleb(sec_exp, 7)
+    _push_section(w, 7, sec_exp)
+
+    # Code for on_step():
+    # locals: 0=i (i32), 1=n (i32), 2=handle (i32), 3=hp (f32)
+    var body = List[UInt8]()
+    _push_uleb(body, 2)         # 2 local decl groups
+    _push_uleb(body, 3)         # 3 x i32
+    body.append(WASM_VAL_I32)
+    _push_uleb(body, 1)         # 1 x f32
+    body.append(WASM_VAL_F32)
+
+    # n = flint_ecs_entity_count()
+    body.append(0x10); body.append(0)  # call 0
+    body.append(0x21); body.append(1)  # local.set 1 (n)
+    # i = 0
+    body.append(0x41); body.append(0)
+    body.append(0x21); body.append(0)
+
+    # block (exit)
+    body.append(0x02); body.append(0x40)
+    #   loop (cont)
+    body.append(0x03); body.append(0x40)
+    #     if i >= n -> br 1 (exit block)
+    body.append(0x20); body.append(0)  # local.get i
+    body.append(0x20); body.append(1)  # local.get n
+    body.append(0x4E)                  # i32.ge_s
+    body.append(0x0D); body.append(1)  # br_if 1
+    #     handle = flint_ecs_entity_handle(i)
+    body.append(0x20); body.append(0)
+    body.append(0x10); body.append(1)  # call 1
+    body.append(0x21); body.append(2)  # local.set handle
+    #     hp = flint_ecs_read_f32(handle, 0, 0) + hp_delta
+    body.append(0x20); body.append(2)  # handle
+    body.append(0x41); body.append(0)  # comp_handle = 0
+    body.append(0x41); body.append(0)  # field_offset = 0
+    body.append(0x10); body.append(2)  # call 2 (read_f32)
+    body.append(0x43); _wasm_f32_bytes(body, hp_delta)  # f32.const hp_delta
+    body.append(0x92)                  # f32.add
+    body.append(0x21); body.append(3)  # local.set hp
+    #     drop(flint_ecs_write_f32(handle, 0, 0, hp))
+    body.append(0x20); body.append(2)
+    body.append(0x41); body.append(0)
+    body.append(0x41); body.append(0)
+    body.append(0x20); body.append(3)
+    body.append(0x10); body.append(3)  # call 3 (write_f32)
+    body.append(0x1A)                  # drop
+    #     i = i + 1; br 0 (loop)
+    body.append(0x20); body.append(0)
+    body.append(0x41); body.append(1)
+    body.append(0x6A)                  # i32.add
+    body.append(0x21); body.append(0)
+    body.append(0x0C); body.append(0)  # br 0
+    body.append(0x0B)  # end loop
+    body.append(0x0B)  # end block
+
+    # drop(flint_emit_event(7, Float64(hp_delta)))
+    body.append(0x41); _push_sleb(body, 7)
+    body.append(0x44); _wasm_f64_bytes(body, Float64(hp_delta))
+    body.append(0x10); body.append(4)  # call 4 (emit_event)
+    body.append(0x1A)
+
+    # drop(flint_ui_draw_label(0, len, 12.0, 24.0))
+    var slen = label_text.byte_length()
+    body.append(0x41); body.append(0)
+    body.append(0x41); _push_sleb(body, slen)
+    body.append(0x43); _wasm_f32_bytes(body, Float32(12.0))
+    body.append(0x43); _wasm_f32_bytes(body, Float32(24.0))
+    body.append(0x10); body.append(5)  # call 5 (ui_draw_label)
+    body.append(0x1A)
+
+    # drop(flint_log(0, len))
+    body.append(0x41); body.append(0)
+    body.append(0x41); _push_sleb(body, slen)
+    body.append(0x10); body.append(6)  # call 6 (log)
+    body.append(0x1A)
+
+    body.append(0x0B)  # end func
+
+    var sec_code = List[UInt8]()
+    _push_uleb(sec_code, 1)
+    _push_uleb(sec_code, len(body))
+    for b in body: sec_code.append(b)
+    _push_section(w, 10, sec_code)
+
+    # Data segment: copy label_text at memory offset 0
+    var sec_data = List[UInt8]()
+    _push_uleb(sec_data, 1)    # 1 segment
+    sec_data.append(0)         # mem 0
+    sec_data.append(0x41); sec_data.append(0); sec_data.append(0x0B)  # i32.const 0; end
+    _push_str_wasm(sec_data, label_text)
+    _push_section(w, 11, sec_data)
+    return w^
+
+
+@fieldwise_init
+struct ModHealth(Component, Copyable, ImplicitlyCopyable, Movable):
+    comptime COMPONENT_ID: UInt64 = comp_hash64("v6.test.ModHealth")
+    comptime STORAGE_MODE: Int = STORAGE_TABLE
+    var hp: Float32
+    var bonus: Int32
+
+
+def test_pillar6_wasm32_sandbox_and_engine_app() raises:
+    var secret = String("flint-v6-mod-signing-secret")
+
+    # 1. Fuel exhaustion trap on infinite Wasm32 loop
+    var spin_wasm = _build_wasm_infinite_loop()
+    var spin_vm = ModSandboxVm(ModManifest("spin-mod", "1.0.0", MOD_CAP_ECS_READ, fuel_limit=250))
+    spin_vm.load_wasm(spin_wasm)
+    assert_equal(spin_vm.call_export("spin"), TRAP_OUT_OF_FUEL)
+    assert_equal(spin_vm.last_fuel_used, 250)
+
+    # 2. Bounds-checked linear memory OOB trap
+    var oob_wasm = _build_wasm_oob_memory()
+    var oob_vm = ModSandboxVm(ModManifest("oob-mod", "1.0.0", MOD_CAP_ECS_READ, fuel_limit=1000, max_memory_pages=1))
+    oob_vm.load_wasm(oob_wasm)
+    assert_equal(oob_vm.call_export("oob"), TRAP_MEMORY_OOB)
+
+    # 3. Signed .flmod package verification & tamper rejection
+    var v1_wasm = _build_wasm_ecs_mod(Float32(10.0), "HUD:v1")
+    var m_v1 = ModManifest("heal-mod", "1.0.0", MOD_CAP_ALL, fuel_limit=50000, max_memory_pages=4)
+    m_v1.signature_hex = sign_flmod_manifest(m_v1, v1_wasm, secret)
+    assert_true(verify_flmod_manifest(m_v1, v1_wasm, secret))
+    var pkg = encode_flmod_package(m_v1, v1_wasm)
+    var decoded = decode_flmod_package(pkg)
+    assert_true(verify_flmod_manifest(decoded[0], decoded[1], secret))
+
+    # Tamper 1 byte -> signature MUST fail!
+    var tampered = v1_wasm.copy()
+    tampered[len(tampered) - 1] ^= 0xFF
+    assert_false(verify_flmod_manifest(m_v1, tampered, secret))
+    var sig_rejected = False
+    var bad_vm = ModSandboxVm(m_v1.copy())
+    try:
+        bad_vm.load_wasm(tampered, secret)
+    except:
+        sig_rejected = True
+    assert_true(sig_rejected)
+    assert_equal(bad_vm.last_trap, TRAP_SIGNATURE_INVALID)
+
+    # 4. Capability denial trap: run ECS write mod WITHOUT MOD_CAP_ECS_WRITE
+    var world_cap = World()
+    var hp_tid_cap = world_cap.register_component[ModHealth]()
+    var e_cap = world_cap.spawn_empty()
+    _ = world_cap.insert[ModHealth](e_cap, ModHealth(Float32(50.0), 0))
+    var ro_vm = ModSandboxVm(ModManifest("ro-mod", "1.0.0", MOD_CAP_ECS_READ, fuel_limit=50000))
+    ro_vm.load_wasm(v1_wasm)
+    var exposed_cap: List[Int] = [hp_tid_cap]
+    assert_equal(ro_vm.call_export_with_world("on_step", world_cap, exposed_cap), TRAP_CAPABILITY_DENIED)
+    assert_true(abs(world_cap.get_ptr[ModHealth](e_cap).value()[unsafe_offset=0].hp - Float32(50.0)) < Float32(1e-4))
+
+    # 5. Live ECS entity mutation, UI, Events, Logs + Hot-Swap + Unload inside EngineApp & Schedule!
+    var app = EngineApp(AppConfig(title="v6-wasm-test", headless=True, worker_threads=2))
+    var hp_tid = app.register_component[ModHealth]()
+    var e1 = app.world.spawn_empty()
+    var e2 = app.world.spawn_empty()
+    _ = app.world.insert[ModHealth](e1, ModHealth(Float32(100.0), 1))
+    _ = app.world.insert[ModHealth](e2, ModHealth(Float32(50.0), 2))
+
+    var rw_mask = ComponentBitSet().with_bit(hp_tid)
+    var exposed: List[Int] = [hp_tid]
+    var mod_sys_id = app.register_sandboxed_mod(
+        "heal-mod",
+        STAGE_UPDATE,
+        m_v1.copy(),
+        v1_wasm,
+        "on_step",
+        reads=rw_mask,
+        writes=rw_mask,
+        exposed_comp_tids=exposed,
+        secret_key=secret,
+    )
+    assert_true(mod_sys_id >= 0)
+    app.startup()
+    app.step_one_frame(Float32(1.0 / 60.0))
+
+    assert_true(abs(app.world.get_ptr[ModHealth](e1).value()[unsafe_offset=0].hp - Float32(110.0)) < Float32(1e-4))
+    assert_true(abs(app.world.get_ptr[ModHealth](e2).value()[unsafe_offset=0].hp - Float32(60.0)) < Float32(1e-4))
+    var entry_opt = app.get_sandboxed_mod_entry("heal-mod")
+    assert_true(Bool(entry_opt))
+    ref entry1 = entry_opt.value()[unsafe_offset=0]
+    assert_equal(entry1.last_trap, TRAP_NONE)
+    assert_equal(entry1.steps_executed, 1)
+    assert_equal(len(entry1.vm.emitted_event_records), 1)
+    assert_equal(entry1.vm.emitted_event_records[0].event_id, 7)
+    assert_equal(len(entry1.vm.ui_labels), 1)
+    assert_equal(entry1.vm.ui_labels[0].text, "HUD:v1")
+    assert_equal(len(entry1.vm.log_messages), 1)
+    assert_equal(entry1.vm.log_messages[0], "HUD:v1")
+
+    # Hot-swap live to v2 (+25.0 hp per frame, label "HUD:v2") via Schedule.replace_system!
+    var v2_wasm = _build_wasm_ecs_mod(Float32(25.0), "HUD:v2")
+    var m_v2 = ModManifest("heal-mod", "2.0.0", MOD_CAP_ALL, fuel_limit=50000, max_memory_pages=4)
+    m_v2.signature_hex = sign_flmod_manifest(m_v2, v2_wasm, secret)
+    assert_true(app.hot_swap_mod("heal-mod", m_v2^, v2_wasm, "on_step", secret))
+    app.step_one_frame(Float32(1.0 / 60.0))
+
+    assert_true(abs(app.world.get_ptr[ModHealth](e1).value()[unsafe_offset=0].hp - Float32(135.0)) < Float32(1e-4))
+    assert_true(abs(app.world.get_ptr[ModHealth](e2).value()[unsafe_offset=0].hp - Float32(85.0)) < Float32(1e-4))
+    ref entry2 = app.get_sandboxed_mod_entry("heal-mod").value()[unsafe_offset=0]
+    assert_equal(entry2.swap_count, 1)
+    assert_equal(entry2.vm.ui_labels[0].text, "HUD:v2")
+
+    # Unload mod via Schedule.remove_plugin_systems -> next frame does NOT mutate entities!
+    assert_equal(app.unload_sandboxed_mod("heal-mod"), 1)
+    app.step_one_frame(Float32(1.0 / 60.0))
+    assert_true(abs(app.world.get_ptr[ModHealth](e1).value()[unsafe_offset=0].hp - Float32(135.0)) < Float32(1e-4))
+    assert_true(abs(app.world.get_ptr[ModHealth](e2).value()[unsafe_offset=0].hp - Float32(85.0)) < Float32(1e-4))
+    app.shutdown()
+    print("  [PASS] (6) Wasm32 ModSandboxVm (fuel/OOB/cap/HMAC/.flmod) + live ECS mutation & hot-swap")
+
+
+def main() raises:
+    print("[Flint v6] Core Runtime, Cached Chunk-Slice ECS, TLS/Slab/Futex, Detmath, VFS & Wasm32 Suite")
+    test_pillar1_cached_ecs_and_schedule_replace()
+    test_pillar2_slab_tls_and_futex_jobpool()
+    test_pillar3_async_world_stream_and_profiler()
+    test_pillar4_detmath_hardening()
+    test_pillar5_vfs_manifest_and_checkpoint_v2()
+    test_pillar6_wasm32_sandbox_and_engine_app()
+    print("=== ALL FLINT V6 CORE/ECS/WASM PILLARS PASSED ===")

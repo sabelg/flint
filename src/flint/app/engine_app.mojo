@@ -24,6 +24,12 @@ from std.ffi import external_call
 from std.math import isfinite, min, max
 from std.sys import size_of
 from std.time import monotonic
+from flint.app.mod_sandbox import (
+    ModManifest,
+    ModSandboxVm,
+    TRAP_NONE,
+    WasmVal,
+)
 from flint.core.crash import install_crash_handler
 from flint.core.jobs import JobPool, NO_JOB, default_worker_count, run_parallel_ctx
 from flint.core.memory import FrameArenas, memory_check_budgets
@@ -505,6 +511,7 @@ struct SystemDescriptor(Copyable, Movable):
     var res_writes: List[UInt64]
     var run_when_paused: Bool
     var profile_zone: Int
+    var plugin_tag: String
 
 
 struct _CompiledNode(Copyable, Movable):
@@ -879,6 +886,7 @@ struct Schedule(Movable):
         parallel: Bool = False,
         run_when_paused: Bool = False,
         profile_zone: Int = ZONE_NONE,
+        plugin_tag: String = "",
     ) -> Int:
         """Adds a system. A system declaring no component and no resource access is exclusive
         unless `parallel=True` explicitly opts it into concurrent execution."""
@@ -909,10 +917,94 @@ struct Schedule(Movable):
                 res_writes.copy(),
                 run_when_paused,
                 profile_zone,
+                plugin_tag,
             )
         )
         self.stages[stage].dirty = True
         return sid
+
+    def replace_system(
+        mut self,
+        stage: Int,
+        name: String,
+        fn_ptr: SystemFn,
+        reads: ComponentBitSet = ComponentBitSet(),
+        writes: ComponentBitSet = ComponentBitSet(),
+        exclusive: Bool = False,
+        user_ctx: Int = 0,
+        res_reads: List[UInt64] = List[UInt64](),
+        res_writes: List[UInt64] = List[UInt64](),
+        parallel: Bool = False,
+        run_when_paused: Bool = False,
+        profile_zone: Int = ZONE_NONE,
+        plugin_tag: String = "",
+        preserve_access: Bool = False,
+    ) -> Int:
+        """Replaces an existing system in-place inside `stage`'s conflict DAG while preserving its
+        system ID and explicit ordering edges. Returns the system ID, or `-1` if not found."""
+        if stage < 0 or stage >= NUM_SCHEDULE_STAGES:
+            return -1
+        ref sys = self.stages[stage].systems
+        for i in range(len(sys)):
+            if sys[i].name == name:
+                sys[i].fn_ptr = fn_ptr
+                sys[i].user_ctx = user_ctx
+                sys[i].run_when_paused = run_when_paused
+                if not preserve_access:
+                    var undeclared = (
+                        reads.is_empty()
+                        and writes.is_empty()
+                        and len(res_reads) == 0
+                        and len(res_writes) == 0
+                    )
+                    sys[i].reads = reads.copy()
+                    sys[i].writes = writes.copy()
+                    sys[i].res_reads = res_reads.copy()
+                    sys[i].res_writes = res_writes.copy()
+                    sys[i].exclusive = exclusive or (undeclared and not parallel)
+                if profile_zone != ZONE_NONE:
+                    sys[i].profile_zone = profile_zone
+                if plugin_tag.byte_length() > 0:
+                    sys[i].plugin_tag = plugin_tag
+                self.stages[stage].dirty = True
+                return sys[i].id
+        return -1
+
+    def remove_system(mut self, stage: Int, name: String) -> Bool:
+        """Removes the first system matching `name` in `stage` and marks the DAG dirty."""
+        if stage < 0 or stage >= NUM_SCHEDULE_STAGES:
+            return False
+        ref sys = self.stages[stage].systems
+        for i in range(len(sys)):
+            if sys[i].name == name:
+                _ = sys.pop(i)
+                self.stages[stage].dirty = True
+                return True
+        return False
+
+    def remove_plugin_systems(mut self, plugin_tag: String) -> Int:
+        """Removes all systems owned by `plugin_tag` across all stages and recompiles affected DAGs."""
+        if plugin_tag.byte_length() == 0:
+            return 0
+        var removed = 0
+        for s in range(NUM_SCHEDULE_STAGES):
+            ref sys = self.stages[s].systems
+            var i = len(sys) - 1
+            var changed = False
+            while i >= 0:
+                if sys[i].plugin_tag == plugin_tag:
+                    _ = sys.pop(i)
+                    removed += 1
+                    changed = True
+                i -= 1
+            if changed:
+                self.stages[s].dirty = True
+        return removed
+
+    def system_count(self, stage: Int) -> Int:
+        if stage < 0 or stage >= NUM_SCHEDULE_STAGES:
+            return 0
+        return len(self.stages[stage].systems)
 
     def add_dependency(mut self, stage: Int, system_id: Int, after_system_id: Int):
         if stage < 0 or stage >= NUM_SCHEDULE_STAGES:
@@ -975,6 +1067,7 @@ struct Schedule(Movable):
         parallel: Bool = False,
         run_when_paused: Bool = False,
         profile_zone: Int = ZONE_NONE,
+        plugin_tag: String = "",
     ) -> Int:
         """Adds a system ordered before any system named `before_name` in `stage`."""
         var sid = self.add_system(
@@ -991,6 +1084,7 @@ struct Schedule(Movable):
             parallel,
             run_when_paused,
             profile_zone,
+            plugin_tag,
         )
         if sid >= 0 and before_name.byte_length() > 0:
             self.order_before_name(stage, sid, before_name)
@@ -1012,6 +1106,7 @@ struct Schedule(Movable):
         parallel: Bool = False,
         run_when_paused: Bool = False,
         profile_zone: Int = ZONE_NONE,
+        plugin_tag: String = "",
     ) -> Int:
         """Adds a system ordered after any system named `after_name` in `stage`."""
         var sid = self.add_system(
@@ -1028,6 +1123,7 @@ struct Schedule(Movable):
             parallel,
             run_when_paused,
             profile_zone,
+            plugin_tag,
         )
         if sid >= 0 and after_name.byte_length() > 0:
             self.order_after_name(stage, sid, after_name)
@@ -1208,6 +1304,101 @@ struct Schedule(Movable):
 
 
 # ---------------------------------------------------------------------------
+# Flint v6 Sandboxed Wasm32 Mod Registry & Schedule Integration
+# ---------------------------------------------------------------------------
+
+struct SandboxedModEntry(Copyable, Movable):
+    var mod_id: String
+    var stage: Int
+    var system_name: String
+    var plugin_tag: String
+    var entry_export: String
+    var vm: ModSandboxVm
+    var exposed_comp_tids: List[Int]
+    var active: Bool
+    var steps_executed: Int
+    var last_trap: Int
+    var swap_count: Int
+
+    def __init__(
+        out self,
+        mod_id: String,
+        stage: Int,
+        system_name: String,
+        plugin_tag: String,
+        entry_export: String,
+        var vm: ModSandboxVm,
+        exposed_comp_tids: List[Int],
+    ):
+        self.mod_id = mod_id
+        self.stage = stage
+        self.system_name = system_name
+        self.plugin_tag = plugin_tag
+        self.entry_export = entry_export
+        self.vm = vm^
+        self.exposed_comp_tids = exposed_comp_tids.copy()
+        self.active = True
+        self.steps_executed = 0
+        self.last_trap = TRAP_NONE
+        self.swap_count = 0
+
+    def __init__(out self, *, copy: Self):
+        self.mod_id = copy.mod_id
+        self.stage = copy.stage
+        self.system_name = copy.system_name
+        self.plugin_tag = copy.plugin_tag
+        self.entry_export = copy.entry_export
+        self.vm = copy.vm.copy()
+        self.exposed_comp_tids = copy.exposed_comp_tids.copy()
+        self.active = copy.active
+        self.steps_executed = copy.steps_executed
+        self.last_trap = copy.last_trap
+        self.swap_count = copy.swap_count
+
+
+struct ModSandboxRegistryResource(Resource, Movable):
+    """Engine resource hosting live sandboxed Wasm32 mod VMs scheduled inside `Schedule`."""
+    comptime RESOURCE_ID: UInt64 = comp_hash64("flint.app.ModSandboxRegistryResource")
+    var entries: List[SandboxedModEntry]
+
+    def __init__(out self):
+        self.entries = List[SandboxedModEntry]()
+
+    def find_index(self, mod_id: String) -> Int:
+        for i in range(len(self.entries)):
+            if self.entries[i].mod_id == mod_id:
+                return i
+        return -1
+
+
+def _sys_run_sandboxed_mod(
+    world_ptr: Pointer[World, MutAnyOrigin],
+    res_ptr: Pointer[Resources, MutAnyOrigin],
+    _pool_ptr: Pointer[JobPool, MutAnyOrigin],
+    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
+    mod_idx: Int,
+):
+    ref world = world_ptr[unsafe_offset=0]
+    ref resources = res_ptr[unsafe_offset=0]
+    var reg_opt = resources.get_ptr_mut[ModSandboxRegistryResource]()
+    if not reg_opt:
+        return
+    ref reg = reg_opt.value()[unsafe_offset=0]
+    if mod_idx < 0 or mod_idx >= len(reg.entries):
+        return
+    ref entry = reg.entries[mod_idx]
+    if not entry.active or not entry.vm.wasm_loaded:
+        return
+    var ft_opt = resources.get_ptr[FrameTime]()
+    if ft_opt:
+        entry.vm.host_time_sec = ft_opt.value()[unsafe_offset=0].elapsed_seconds
+    entry.last_trap = entry.vm.call_export_with_world(
+        entry.entry_export, world, entry.exposed_comp_tids
+    )
+    entry.steps_executed += 1
+
+
+# ---------------------------------------------------------------------------
 # EnginePlugin, AppConfig, and EngineApp
 # ---------------------------------------------------------------------------
 
@@ -1341,6 +1532,7 @@ struct EngineApp(Movable):
         res_writes: List[UInt64] = List[UInt64](),
         parallel: Bool = False,
         run_when_paused: Bool = False,
+        plugin_tag: String = "",
     ) -> Int:
         """Adds a system (see `Schedule.add_system`); it gets a profiler zone named after it."""
         var zone = self.profiler.register_zone(name)
@@ -1358,6 +1550,176 @@ struct EngineApp(Movable):
             parallel,
             run_when_paused,
             zone,
+            plugin_tag,
+        )
+
+    def replace_system(
+        mut self,
+        stage: Int,
+        name: String,
+        fn_ptr: SystemFn,
+        reads: ComponentBitSet = ComponentBitSet(),
+        writes: ComponentBitSet = ComponentBitSet(),
+        exclusive: Bool = False,
+        user_ctx: Int = 0,
+        res_reads: List[UInt64] = List[UInt64](),
+        res_writes: List[UInt64] = List[UInt64](),
+        parallel: Bool = False,
+        run_when_paused: Bool = False,
+        plugin_tag: String = "",
+        preserve_access: Bool = False,
+    ) -> Int:
+        """Replaces an existing system in-place in `Schedule` without disrupting ordering edges."""
+        var zone = self.profiler.register_zone(name)
+        return self.schedule.replace_system(
+            stage,
+            name,
+            fn_ptr,
+            reads,
+            writes,
+            exclusive,
+            user_ctx,
+            res_reads,
+            res_writes,
+            parallel,
+            run_when_paused,
+            zone,
+            plugin_tag,
+            preserve_access,
+        )
+
+    def remove_system(mut self, stage: Int, name: String) -> Bool:
+        return self.schedule.remove_system(stage, name)
+
+    def remove_plugin_systems(mut self, plugin_tag: String) -> Int:
+        return self.schedule.remove_plugin_systems(plugin_tag)
+
+    def register_sandboxed_mod(
+        mut self,
+        mod_id: String,
+        stage: Int,
+        var manifest: ModManifest,
+        wasm_bytes: List[UInt8],
+        entry_export: String = "on_step",
+        reads: ComponentBitSet = ComponentBitSet(),
+        writes: ComponentBitSet = ComponentBitSet(),
+        exposed_comp_tids: List[Int] = List[Int](),
+        secret_key: String = "",
+        exclusive: Bool = False,
+    ) raises -> Int:
+        """Loads a sandboxed Wasm32 mod and schedules it inside `Schedule`'s parallel conflict DAG."""
+        if not self.resources.has[ModSandboxRegistryResource]():
+            self.resources.insert[ModSandboxRegistryResource](ModSandboxRegistryResource())
+        var vm = ModSandboxVm(manifest^)
+        vm.load_wasm(wasm_bytes, secret_key)
+        ref reg = self.resources.get_ptr_mut[ModSandboxRegistryResource]().value()[unsafe_offset=0]
+        var sys_name = "mod." + mod_id + "." + entry_export
+        var ptag = "mod:" + mod_id
+        var existing = reg.find_index(mod_id)
+        var mod_idx: Int
+        if existing >= 0:
+            mod_idx = existing
+            reg.entries[mod_idx].vm = vm^
+            reg.entries[mod_idx].stage = stage
+            reg.entries[mod_idx].system_name = sys_name
+            reg.entries[mod_idx].entry_export = entry_export
+            reg.entries[mod_idx].exposed_comp_tids = exposed_comp_tids.copy()
+            reg.entries[mod_idx].active = True
+            reg.entries[mod_idx].last_trap = TRAP_NONE
+        else:
+            mod_idx = len(reg.entries)
+            reg.entries.append(
+                SandboxedModEntry(
+                    mod_id, stage, sys_name, ptag, entry_export, vm^, exposed_comp_tids
+                )
+            )
+        var res_w = List[UInt64]()
+        res_w.append(ModSandboxRegistryResource.RESOURCE_ID)
+        var res_r = List[UInt64]()
+        res_r.append(FrameTime.RESOURCE_ID)
+        if self.schedule.has_system(stage, sys_name):
+            return self.replace_system(
+                stage,
+                sys_name,
+                _sys_run_sandboxed_mod,
+                reads=reads,
+                writes=writes,
+                exclusive=exclusive,
+                user_ctx=mod_idx,
+                res_reads=res_r,
+                res_writes=res_w,
+                plugin_tag=ptag,
+            )
+        return self.add_system(
+            stage,
+            sys_name,
+            _sys_run_sandboxed_mod,
+            reads=reads,
+            writes=writes,
+            exclusive=exclusive,
+            user_ctx=mod_idx,
+            res_reads=res_r,
+            res_writes=res_w,
+            plugin_tag=ptag,
+        )
+
+    def hot_swap_mod(
+        mut self,
+        mod_id: String,
+        var manifest: ModManifest,
+        wasm_bytes: List[UInt8],
+        entry_export: String = "on_step",
+        secret_key: String = "",
+    ) raises -> Bool:
+        """Atomically validates & hot-swaps a live sandboxed Wasm32 mod via `Schedule.replace_system`."""
+        var reg_opt = self.resources.get_ptr_mut[ModSandboxRegistryResource]()
+        if not reg_opt:
+            return False
+        ref reg = reg_opt.value()[unsafe_offset=0]
+        var idx = reg.find_index(mod_id)
+        if idx < 0:
+            return False
+        # Validate signature & Wasm32 module BEFORE mutating live registry/schedule.
+        var next_vm = ModSandboxVm(manifest^)
+        next_vm.load_wasm(wasm_bytes, secret_key)
+        var stage = reg.entries[idx].stage
+        var sys_name = reg.entries[idx].system_name
+        var ptag = reg.entries[idx].plugin_tag
+        reg.entries[idx].vm = next_vm^
+        reg.entries[idx].entry_export = entry_export
+        reg.entries[idx].active = True
+        reg.entries[idx].last_trap = TRAP_NONE
+        reg.entries[idx].swap_count += 1
+        var sid = self.replace_system(
+            stage,
+            sys_name,
+            _sys_run_sandboxed_mod,
+            user_ctx=idx,
+            plugin_tag=ptag,
+            preserve_access=True,
+        )
+        return sid >= 0
+
+    def unload_sandboxed_mod(mut self, mod_id: String) -> Int:
+        """Removes all scheduled systems for `mod_id` via `Schedule.remove_plugin_systems`."""
+        var reg_opt = self.resources.get_ptr_mut[ModSandboxRegistryResource]()
+        if reg_opt:
+            ref reg = reg_opt.value()[unsafe_offset=0]
+            var idx = reg.find_index(mod_id)
+            if idx >= 0:
+                reg.entries[idx].active = False
+        return self.remove_plugin_systems("mod:" + mod_id)
+
+    def get_sandboxed_mod_entry(self, mod_id: String) -> Optional[Pointer[SandboxedModEntry, ImmutAnyOrigin]]:
+        var reg_opt = self.resources.get_ptr[ModSandboxRegistryResource]()
+        if not reg_opt:
+            return None
+        ref reg = reg_opt.value()[unsafe_offset=0]
+        var idx = reg.find_index(mod_id)
+        if idx < 0:
+            return None
+        return Pointer[SandboxedModEntry, ImmutAnyOrigin](
+            unsafe_from_address=Int(Pointer(to=reg.entries[idx]))
         )
 
     def has_system(self, stage: Int, name: String) -> Bool:

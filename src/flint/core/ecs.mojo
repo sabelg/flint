@@ -1,7 +1,8 @@
 """Flint Legacy Data-Oriented ECS Storage & Compatibility Re-Exports (`flint.core.ecs`).
 
 DEPRECATED (legacy storage): New engine subsystems and gameplay code should use
-`flint.ecs.world` (`World`, `Entity`, `Component`, `ParallelCommands`) for entity/component
+`flint.ecs.world` (`World`, `Entity`, `Component`, `QueryState`, `ChunkView`,
+`for_each_chunk`, `par_for_each_chunk`, `ParallelCommands`) for entity/component
 storage and import `run_parallel_ctx` directly from `flint.core.jobs`.
 
 Retained for backward compatibility with existing callers and tests:
@@ -454,6 +455,14 @@ struct SimdColumn[dtype: DType](Movable):
     @always_inline
     def base_addr(self) -> Int:
         return Int(self.data.unsafe_ptr())
+
+    @always_inline
+    def slice_ptr(self, row_offset: Int) -> Pointer[Scalar[Self.dtype], MutAnyOrigin]:
+        """Returns a typed contiguous column slice pointer starting at `row_offset`."""
+        return Pointer[Scalar[Self.dtype], MutAnyOrigin](
+            unsafe_from_address=Int(self.data.unsafe_ptr())
+            + max(0, min(row_offset, self.capacity)) * size_of[Scalar[Self.dtype]]()
+        )
 
     @always_inline
     def keep_alive(self):

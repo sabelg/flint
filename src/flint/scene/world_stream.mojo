@@ -7,7 +7,9 @@ With a save directory, changed cell contents are written atomically on eviction
 or checkpoint. Scene parent handles remain local to a cell.
 """
 from std.collections import Dict, List
+from std.ffi import external_call
 from std.math import abs, floor, isfinite
+from std.sys import size_of
 from std.time import monotonic
 from flint.app.engine_app import (
     EngineApp,
@@ -21,7 +23,7 @@ from flint.assets.flpk_v3 import AssetUuid, Handle
 from flint.assets.json import JsonDocument, parse_json
 from flint.assets.json_write import json_quote
 from flint.assets.server import AssetServer, RawBytesAsset
-from flint.core.jobs import JobPool
+from flint.core.jobs import JobPool, NO_JOB
 from flint.core.math import Vec3
 from flint.core.serial import BlobReader, BlobWriter, fnv64, fourcc
 from flint.ecs.world import (
@@ -35,7 +37,14 @@ from flint.ecs.world import (
 )
 from flint.platform.os import file_size, make_dirs, read_bytes, write_file_durable
 from flint.scene.scene import ComponentRegistry, Scene
-from flint.scene.transform_hierarchy import GlobalTransform, LocalTransform, SerializableComponent
+from flint.scene.transform_hierarchy import (
+    Children,
+    GlobalTransform,
+    LocalTransform,
+    Parent,
+    SerializableComponent,
+    set_parent,
+)
 
 
 struct CellActor(SerializableComponent):
@@ -100,33 +109,222 @@ def _release_cell_source(mut assets: AssetServer, handle: Handle[RawBytesAsset])
         _ = assets.raws.unload(handle)
 
 
+struct _CellLoadJobCtx(Movable):
+    """Heap-boxed worker payload for off-thread cell file I/O + single-pass scene decode."""
+    var cell_idx: Int
+    var cell_id: String
+    var source_disk_path: String
+    var raw_bytes: List[UInt8]
+    var is_binary: Bool
+    var compute_baseline: Bool
+    var registry_ptr: Int
+    var staged_world: World
+    var staged_entities: List[Entity]
+    var parent_slots: List[Int]
+    var baseline: UInt64
+    var source_bytes_len: Int
+    var error_msg: String
+    var ok: Bool
+    var job_handle: Int
+
+    def __init__(
+        out self,
+        cell_idx: Int,
+        cell_id: String,
+        source_disk_path: String,
+        var raw_bytes: List[UInt8],
+        is_binary: Bool,
+        compute_baseline: Bool,
+        registry_ptr: Int,
+    ):
+        self.cell_idx = cell_idx
+        self.cell_id = cell_id
+        self.source_disk_path = source_disk_path
+        self.raw_bytes = raw_bytes^
+        self.is_binary = is_binary
+        self.compute_baseline = compute_baseline
+        self.registry_ptr = registry_ptr
+        self.staged_world = World()
+        self.staged_entities = List[Entity]()
+        self.parent_slots = List[Int]()
+        self.baseline = 0
+        self.source_bytes_len = 0
+        self.error_msg = ""
+        self.ok = False
+        self.job_handle = NO_JOB
+
+
+struct _CellSaveJobCtx(Movable):
+    """Heap-boxed worker payload for off-thread durable cell eviction saves."""
+    var save_dir: String
+    var save_path: String
+    var cell_id: String
+    var data: List[UInt8]
+    var ok: Bool
+    var error_msg: String
+    var job_handle: Int
+
+    def __init__(out self, save_dir: String, save_path: String, cell_id: String, var data: List[UInt8]):
+        self.save_dir = save_dir
+        self.save_path = save_path
+        self.cell_id = cell_id
+        self.data = data^
+        self.ok = False
+        self.error_msg = ""
+        self.job_handle = NO_JOB
+
+
+def _alloc_load_ctx(var ctx: _CellLoadJobCtx) -> Int:
+    var sz = max(64, (size_of[_CellLoadJobCtx]() + 63) & ~63)
+    var addr = external_call["aligned_alloc", Int](Int(64), sz)
+    if addr == 0:
+        return 0
+    var p = Pointer[_CellLoadJobCtx, MutAnyOrigin](unsafe_from_address=addr)
+    __get_address_as_uninit_lvalue(p._mlir_value) = ctx^
+    return addr
+
+
+def _free_load_ctx(addr: Int):
+    if addr == 0:
+        return
+    var p = Pointer[_CellLoadJobCtx, MutAnyOrigin](unsafe_from_address=addr)
+    var owned = __get_address_as_owned_value(p._mlir_value)
+    _ = owned^
+    external_call["free", NoneType](addr)
+
+
+def _alloc_save_ctx(var ctx: _CellSaveJobCtx) -> Int:
+    var sz = max(64, (size_of[_CellSaveJobCtx]() + 63) & ~63)
+    var addr = external_call["aligned_alloc", Int](Int(64), sz)
+    if addr == 0:
+        return 0
+    var p = Pointer[_CellSaveJobCtx, MutAnyOrigin](unsafe_from_address=addr)
+    __get_address_as_uninit_lvalue(p._mlir_value) = ctx^
+    return addr
+
+
+def _free_save_ctx(addr: Int):
+    if addr == 0:
+        return
+    var p = Pointer[_CellSaveJobCtx, MutAnyOrigin](unsafe_from_address=addr)
+    var owned = __get_address_as_owned_value(p._mlir_value)
+    _ = owned^
+    external_call["free", NoneType](addr)
+
+
+def _world_cell_load_worker(ctx_addr: Int, _chunk: Int):
+    """JobPool worker: performs cell disk read + single-pass decode into `staged_world` + baseline hash."""
+    ref ctx = Pointer[_CellLoadJobCtx, MutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    ref registry = Pointer[ComponentRegistry, ImmutAnyOrigin](unsafe_from_address=ctx.registry_ptr)[unsafe_offset=0]
+    try:
+        if ctx.source_disk_path.byte_length() > 0:
+            ctx.raw_bytes = read_bytes(ctx.source_disk_path)
+            if len(ctx.raw_bytes) == 0:
+                ctx.error_msg = "missing or unreadable world cell file: " + ctx.source_disk_path
+                ctx.ok = False
+                return
+        ctx.source_bytes_len = len(ctx.raw_bytes)
+        var scene = Scene(ctx.cell_id)
+        if ctx.is_binary:
+            ctx.staged_entities = scene.load_flscnb_bytes(
+                ctx.staged_world, registry, ctx.raw_bytes, clear_existing=True
+            )
+        else:
+            ctx.staged_entities = scene.load_flscn_bytes(
+                ctx.staged_world, registry, ctx.raw_bytes, clear_existing=True
+            )
+        # Snapshot local parent-slot indices so main-thread commit remaps hierarchy links in O(N).
+        var n_ents = len(ctx.staged_entities)
+        var idx_map = Dict[UInt64, Int]()
+        for slot in range(n_ents):
+            var se = ctx.staged_entities[slot]
+            idx_map[(UInt64(se.index) << 32) | UInt64(se.generation)] = slot
+        ctx.parent_slots = List[Int](length=n_ents, fill=-1)
+        for slot in range(n_ents):
+            var p_opt = ctx.staged_world.get_ptr[Parent](ctx.staged_entities[slot])
+            if p_opt:
+                var pe = p_opt.value()[unsafe_offset=0].entity
+                var hit = idx_map.get((UInt64(pe.index) << 32) | UInt64(pe.generation))
+                if hit:
+                    ctx.parent_slots[slot] = hit.value()
+        if ctx.compute_baseline:
+            scene.name = ctx.cell_id
+            ctx.baseline = fnv64(scene.save_flscnb_entities(ctx.staged_world, registry, ctx.staged_entities))
+        ctx.raw_bytes.clear()
+        ctx.ok = True
+    except err:
+        ctx.error_msg = String(err)
+        ctx.ok = False
+
+
+def _world_cell_save_worker(ctx_addr: Int, _chunk: Int):
+    """JobPool worker: writes evicted dirty cell atomically (`fsync` + `rename`) off the main thread."""
+    ref ctx = Pointer[_CellSaveJobCtx, MutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    if not make_dirs(ctx.save_dir) or not write_file_durable(ctx.save_path, ctx.data):
+        ctx.error_msg = "could not save streamed cell: " + ctx.cell_id
+        ctx.ok = False
+        return
+    ctx.ok = True
+
+
 struct WorldCellStreamer(Movable):
     var cell_size: Float32
     var radius: Int
+    var unload_radius: Int
     var save_directory: String
     var cells: List[WorldCell]
     var _grid: Dict[UInt64, Int]
     var _cell_ids: Dict[String, Int]
     var _resident: List[_ResidentCell]
     var _actors: Dict[String, Entity]
+    var _inflight_loads: List[Int]
+    var _inflight_saves: List[Int]
     var loads: Int
     var evictions: Int
     var saves: Int
+    var async_loads_dispatched: Int
+    var async_saves_dispatched: Int
     var peak_cell_source_bytes: Int
 
-    def __init__(out self, cell_size: Float32 = 32, radius: Int = 1, save_directory: String = ""):
+    def __init__(
+        out self,
+        cell_size: Float32 = 32,
+        radius: Int = 1,
+        save_directory: String = "",
+        unload_radius: Int = -1,
+    ):
         self.cell_size = cell_size
         self.radius = radius
+        self.unload_radius = unload_radius
         self.save_directory = save_directory
         self.cells = List[WorldCell]()
         self._grid = Dict[UInt64, Int]()
         self._cell_ids = Dict[String, Int]()
         self._resident = List[_ResidentCell]()
         self._actors = Dict[String, Entity]()
+        self._inflight_loads = List[Int]()
+        self._inflight_saves = List[Int]()
         self.loads = 0
         self.evictions = 0
         self.saves = 0
+        self.async_loads_dispatched = 0
+        self.async_saves_dispatched = 0
         self.peak_cell_source_bytes = 0
+
+    def __deinit__(deinit self):
+        for i in range(len(self._inflight_loads)):
+            _free_load_ctx(self._inflight_loads[i])
+        for i in range(len(self._inflight_saves)):
+            _free_save_ctx(self._inflight_saves[i])
+
+    def pending_async_loads(self) -> Int:
+        return len(self._inflight_loads)
+
+    def pending_async_saves(self) -> Int:
+        return len(self._inflight_saves)
+
+    def _effective_unload_radius(self) -> Int:
+        return max(self.radius, self.unload_radius) if self.unload_radius >= 0 else self.radius
 
     @staticmethod
     def _key(x: Int, z: Int) -> UInt64:
@@ -360,6 +558,270 @@ struct WorldCellStreamer(Movable):
         self.loads += added
         return pending == 0
 
+    def _is_inflight_load(self, cell_idx: Int) -> Bool:
+        for i in range(len(self._inflight_loads)):
+            ref ctx = Pointer[_CellLoadJobCtx, ImmutAnyOrigin](unsafe_from_address=self._inflight_loads[i])[unsafe_offset=0]
+            if ctx.cell_idx == cell_idx:
+                return True
+        return False
+
+    def _retire_completed_saves(mut self, mut pool: JobPool, wait_all: Bool = False) raises:
+        var i = len(self._inflight_saves) - 1
+        var first_err = String("")
+        while i >= 0:
+            var addr = self._inflight_saves[i]
+            ref ctx = Pointer[_CellSaveJobCtx, MutAnyOrigin](unsafe_from_address=addr)[unsafe_offset=0]
+            if wait_all:
+                pool.wait(ctx.job_handle)
+            if pool.finished(ctx.job_handle):
+                if not ctx.ok and first_err.byte_length() == 0:
+                    first_err = ctx.error_msg
+                _ = self._inflight_saves.pop(i)
+                _free_save_ctx(addr)
+            i -= 1
+        if first_err.byte_length() > 0:
+            raise Error(first_err)
+
+    def flush_async_saves(mut self, mut pool: JobPool) raises:
+        """Waits for all off-thread cell eviction saves to complete durably."""
+        self._retire_completed_saves(pool, wait_all=True)
+
+    def _commit_loaded_ctx(
+        mut self,
+        mut world: World,
+        registry: ComponentRegistry,
+        ctx_addr: Int,
+    ) raises:
+        ref ctx = Pointer[_CellLoadJobCtx, MutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+        if not ctx.ok:
+            raise Error(ctx.error_msg if ctx.error_msg.byte_length() > 0 else "async cell load failed")
+        self.peak_cell_source_bytes = max(self.peak_cell_source_bytes, ctx.source_bytes_len)
+        registry.ensure_registered_in_world(world)
+        var members = world.merge_from_staged(ctx.staged_world, ctx.staged_entities)
+        # Remap Parent/Children hierarchy links from staged handles to newly committed live handles.
+        var n_members = len(members)
+        for slot in range(n_members):
+            if world.has[Parent](members[slot]):
+                _ = world.remove[Parent](members[slot])
+            if world.has[Children](members[slot]):
+                _ = world.remove[Children](members[slot])
+        for slot in range(n_members):
+            var p = ctx.parent_slots[slot] if slot < len(ctx.parent_slots) else -1
+            if p >= 0 and p < n_members:
+                _ = set_parent(world, members[slot], members[p])
+        # Register CellActors and rollback cleanly on duplicate actor ID.
+        var ids = List[String]()
+        for entity in members:
+            var actor = world.get_ptr[CellActor](entity)
+            if actor:
+                var id = self.cells[ctx.cell_idx].id + "/" + actor.value()[].id
+                if id in self._actors:
+                    for old in ids:
+                        _ = self._actors.pop(old, NULL_ENTITY)
+                    for j in range(len(members) - 1, -1, -1):
+                        _ = world.despawn(members[j])
+                    raise Error("duplicate live world actor: " + id)
+                self._actors[id] = entity
+                ids.append(id)
+        self._resident.append(_ResidentCell(ctx.cell_idx, members^, ids^, ctx.baseline))
+        self.loads += 1
+
+    def update_async(
+        mut self,
+        mut world: World,
+        mut registry: ComponentRegistry,
+        mut assets: AssetServer,
+        mut pool: JobPool,
+        focus: Vec3,
+        load_budget: Int = 1,
+        time_budget_ms: Float64 = 0,
+        wait_for_loads: Bool = False,
+    ) raises -> Bool:
+        """Two-phase `JobPool`-backed async world streamer:
+        - Worker threads perform cell file I/O, LZ4/JSON/binary single-pass decode into a staged `World`,
+          baseline digest calculation, and off-thread durable eviction saves (`fsync` + `rename`).
+        - Main thread commits completed staged cells via single-pass `World.merge_from_staged` within
+          `time_budget_ms` (zero double-decoding, zero main-thread `fsync` stalls).
+        Returns `True` when all cells inside `radius` are resident and no async loads remain pending.
+        """
+        if (
+            self.radius < 0
+            or not isfinite(self.cell_size)
+            or self.cell_size <= 0
+            or load_budget <= 0
+            or not isfinite(time_budget_ms)
+            or time_budget_ms < 0
+        ):
+            raise Error("invalid world streaming window or budget")
+        var fx = floor(Float64(focus.x) / Float64(self.cell_size))
+        var fz = floor(Float64(focus.z) / Float64(self.cell_size))
+        if not (fx >= -2147483648 and fx <= 2147483647 and fz >= -2147483648 and fz <= 2147483647):
+            raise Error("world streaming focus exceeds grid coordinates")
+        var x = Int(fx)
+        var z = Int(fz)
+        var unload_r = self._effective_unload_radius()
+
+        if registry.find_by_fourcc(CellActor.SCHEMA_FOURCC) < 0:
+            registry.register[CellActor]()
+
+        # 1. Retire finished off-thread eviction saves.
+        self._retire_completed_saves(pool, wait_all=False)
+
+        # 2. Commit finished off-thread cell loads within `time_budget_ms`.
+        var started = monotonic() if time_budget_ms > 0 else 0
+        var committed = 0
+        var li = 0
+        while li < len(self._inflight_loads):
+            var addr = self._inflight_loads[li]
+            ref ctx = Pointer[_CellLoadJobCtx, MutAnyOrigin](unsafe_from_address=addr)[unsafe_offset=0]
+            if wait_for_loads:
+                pool.wait(ctx.job_handle)
+            if not pool.finished(ctx.job_handle):
+                li += 1
+                continue
+            if committed > 0 and time_budget_ms > 0 and Float64(monotonic() - started) >= time_budget_ms * 1e6:
+                break
+            _ = self._inflight_loads.pop(li)
+            ref cell_meta = self.cells[ctx.cell_idx]
+            var still_wanted = abs(cell_meta.x - x) <= unload_r and abs(cell_meta.z - z) <= unload_r
+            if still_wanted:
+                try:
+                    self._commit_loaded_ctx(world, registry, addr)
+                    committed += 1
+                except err:
+                    _free_load_ctx(addr)
+                    raise err^
+            _free_load_ctx(addr)
+
+        # 3. Compute target cells inside `radius` and dispatch up to `load_budget` new worker jobs.
+        var targets = List[Int]()
+        if self.radius > 1024 or (2 * self.radius + 1) ** 2 > len(self.cells):
+            for i in range(len(self.cells)):
+                if abs(self.cells[i].x - x) <= self.radius and abs(self.cells[i].z - z) <= self.radius:
+                    targets.append(i)
+        else:
+            for cz in range(max(-2147483648, z - self.radius), min(2147483647, z + self.radius) + 1):
+                for cx in range(max(-2147483648, x - self.radius), min(2147483647, x + self.radius) + 1):
+                    var hit = self._grid.get(Self._key(cx, cz))
+                    if hit:
+                        targets.append(hit.value())
+
+        _ = pool.allocate()
+        var dispatched = 0
+        var missing = 0
+        var reg_addr = Int(Pointer(to=registry))
+        for idx in targets:
+            var present = False
+            for i in range(len(self._resident)):
+                if self._resident[i].index == idx:
+                    present = True
+                    break
+            if present or self._is_inflight_load(idx):
+                continue
+            if dispatched >= load_budget:
+                missing += 1
+                continue
+            var saved = self._save_path(idx)
+            var disk_path = String("")
+            var raw_bytes = List[UInt8]()
+            var is_bin: Bool
+            if self.save_directory.byte_length() > 0 and file_size(saved) >= 0:
+                # Ensure any in-flight save to this cell has flushed before reloading it.
+                self._retire_completed_saves(pool, wait_all=True)
+                disk_path = saved
+                is_bin = True
+            else:
+                var rel_path = self.cells[idx].scene_path
+                is_bin = rel_path.endswith(".flscnb")
+                var loose_candidate = (
+                    assets.loose_root + "/" + rel_path if assets.loose_root.byte_length() > 0 else String("")
+                )
+                if loose_candidate.byte_length() > 0 and file_size(loose_candidate) >= 0:
+                    disk_path = loose_candidate
+                else:
+                    var handle = assets.load_raw(rel_path)
+                    var data = assets.raws.get_ptr(handle)
+                    if not data:
+                        raise Error("missing world cell scene: " + rel_path)
+                    raw_bytes = data.value()[].bytes.copy()
+                    _release_cell_source(assets, handle)
+
+            var ctx = _CellLoadJobCtx(
+                idx,
+                self.cells[idx].id,
+                disk_path,
+                raw_bytes^,
+                is_bin,
+                self.save_directory.byte_length() > 0,
+                reg_addr,
+            )
+            var ctx_addr = _alloc_load_ctx(ctx^)
+            if ctx_addr == 0:
+                raise Error("failed to allocate async world cell load context")
+            var job = pool.create(_world_cell_load_worker, ctx_addr, chunks=1)
+            if job == NO_JOB:
+                _world_cell_load_worker(ctx_addr, 0)
+                try:
+                    self._commit_loaded_ctx(world, registry, ctx_addr)
+                except err:
+                    _free_load_ctx(ctx_addr)
+                    raise err^
+                _free_load_ctx(ctx_addr)
+            else:
+                Pointer[_CellLoadJobCtx, MutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0].job_handle = job
+                self._inflight_loads.append(ctx_addr)
+                pool.submit(job)
+                self.async_loads_dispatched += 1
+            dispatched += 1
+
+        if wait_for_loads:
+            while len(self._inflight_loads) > 0:
+                var addr = self._inflight_loads.pop(0)
+                ref ctx = Pointer[_CellLoadJobCtx, MutAnyOrigin](unsafe_from_address=addr)[unsafe_offset=0]
+                pool.wait(ctx.job_handle)
+                try:
+                    self._commit_loaded_ctx(world, registry, addr)
+                except err:
+                    _free_load_ctx(addr)
+                    raise err^
+                _free_load_ctx(addr)
+
+        # 4. Evict cells outside `unload_radius`, offloading dirty `write_file_durable` saves to `JobPool`.
+        for i in range(len(self._resident) - 1, -1, -1):
+            var cidx = self._resident[i].index
+            ref cell = self.cells[cidx]
+            if abs(cell.x - x) > unload_r or abs(cell.z - z) > unload_r:
+                if self.save_directory.byte_length() > 0:
+                    var scene = Scene(cell.id)
+                    var data = scene.save_flscnb_entities(world, registry, self._resident[i].entities)
+                    var digest = fnv64(data)
+                    if digest != self._resident[i].baseline:
+                        var sctx = _CellSaveJobCtx(self.save_directory, self._save_path(cidx), cell.id, data^)
+                        var saddr = _alloc_save_ctx(sctx^)
+                        if saddr != 0:
+                            var sjob = pool.create(_world_cell_save_worker, saddr, chunks=1)
+                            if sjob != NO_JOB:
+                                Pointer[_CellSaveJobCtx, MutAnyOrigin](unsafe_from_address=saddr)[
+                                    unsafe_offset=0
+                                ].job_handle = sjob
+                                self._inflight_saves.append(saddr)
+                                pool.submit(sjob)
+                                self.async_saves_dispatched += 1
+                                self.saves += 1
+                            else:
+                                _world_cell_save_worker(saddr, 0)
+                                var ok = Pointer[_CellSaveJobCtx, ImmutAnyOrigin](unsafe_from_address=saddr)[
+                                    unsafe_offset=0
+                                ].ok
+                                _free_save_ctx(saddr)
+                                if not ok:
+                                    raise Error("could not save streamed cell: " + cell.id)
+                                self.saves += 1
+                self._unload(world, i)
+                self.evictions += 1
+
+        return missing == 0 and len(self._inflight_loads) == 0
+
 
 struct WorldStreamingAnchorComponent(Component, Copyable, ImplicitlyCopyable, Movable):
     """Marks the player/camera entity whose world position drives `WorldStreamingPlugin`."""
@@ -446,14 +908,27 @@ def _sys_world_streaming_update(
         return
     ws.last_focus = focus
     try:
-        _ = ws.streamer.update(
-            world,
-            ws.registry,
-            as_opt.value()[unsafe_offset=0],
-            focus,
-            ws.load_budget_per_frame,
-            ws.time_budget_ms,
-        )
+        ref pool = _pool_ptr[unsafe_offset=0]
+        if pool.allocated():
+            _ = ws.streamer.update_async(
+                world,
+                ws.registry,
+                as_opt.value()[unsafe_offset=0],
+                pool,
+                focus,
+                ws.load_budget_per_frame,
+                ws.time_budget_ms,
+                wait_for_loads=not pool.ready(),
+            )
+        else:
+            _ = ws.streamer.update(
+                world,
+                ws.registry,
+                as_opt.value()[unsafe_offset=0],
+                focus,
+                ws.load_budget_per_frame,
+                ws.time_budget_ms,
+            )
         ws.updates_executed += 1
         ws.last_error = ""
     except err:

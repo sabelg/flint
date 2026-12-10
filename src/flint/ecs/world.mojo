@@ -967,6 +967,7 @@ struct Archetype(Movable):
     var remove_edges: List[Int32]
     var chunks: List[ArchetypeChunk]
     var chunk_rows: Int
+    var _first_non_full: Int
 
     def __init__(
         out self,
@@ -991,6 +992,7 @@ struct Archetype(Movable):
         self.remove_edges = List[Int32]()
         self.chunks = List[ArchetypeChunk]()
         self.chunk_rows = ((max(SIMD_LANES, chunk_rows) + (SIMD_LANES - 1)) // SIMD_LANES) * SIMD_LANES
+        self._first_non_full = 0
 
     @always_inline
     def _ensure_add_edge_cap(mut self, tid: Int):
@@ -1008,15 +1010,28 @@ struct Archetype(Movable):
             return -1
         return Int(self.type_to_col[type_id])
 
+    @always_inline
+    def note_chunk_has_space(mut self, ch_idx: Int):
+        if ch_idx >= 0 and ch_idx < self._first_non_full:
+            self._first_non_full = ch_idx
+
     def ensure_chunk_with_space(mut self) -> Int:
-        for i in range(len(self.chunks)):
+        var n_chunks = len(self.chunks)
+        var start = self._first_non_full
+        if start < 0:
+            start = 0
+        if start > n_chunks:
+            start = n_chunks
+        for i in range(start, n_chunks):
             if not self.chunks[i].is_full():
+                self._first_non_full = i
                 return i
         var idx = len(self.chunks)
         self.chunks.append(ArchetypeChunk(self.comp_type_ids, self.col_elem_sizes, self.chunk_rows))
         if self.chunks[idx].slab_ptr == 0 or self.chunks[idx].is_full():
             _ = self.chunks.pop()
             return -1
+        self._first_non_full = idx
         return idx
 
     def entity_count(self) -> Int:
@@ -2147,12 +2162,191 @@ def _par_worker3[C0: Component, C1: Component, C2: Component](ctx_addr: Int, sli
 
 
 # ---------------------------------------------------------------------------
+# Flint v6 Cached QueryState & Zero-Indirect-Call Arbitrary-Arity Chunk Views
+# ---------------------------------------------------------------------------
+
+comptime MAX_CHUNK_QUERY_COLS: Int = 16
+comptime _INITIAL_ARCH_HASH_CAP: Int = 64
+
+
+@fieldwise_init
+struct ChunkView(Copyable, Movable):
+    """Contiguous column-slice view over one `ArchetypeChunk` (supports arity 1..16 with zero heap allocs)."""
+    var archetype_id: Int
+    var chunk_idx: Int
+    var count: Int
+    var entities_ptr: Int
+    var global_offset: Int
+    var num_cols: Int
+    var col_ptrs: Array[Int, MAX_CHUNK_QUERY_COLS]
+    var col_strides: Array[Int, MAX_CHUNK_QUERY_COLS]
+
+    @always_inline
+    def len(self) -> Int:
+        return self.count
+
+    @always_inline
+    def entity(self, row: Int) -> Entity:
+        return Pointer[Entity, ImmutAnyOrigin](unsafe_from_address=self.entities_ptr)[unsafe_offset=row]
+
+    @always_inline
+    def col_addr(self, col: Int) -> Int:
+        if col < 0 or col >= self.num_cols:
+            return 0
+        return self.col_ptrs[col]
+
+    @always_inline
+    def col_ptr[C: Component](self, col: Int) -> Pointer[C, MutAnyOrigin]:
+        return Pointer[C, MutAnyOrigin](unsafe_from_address=self.col_ptrs[col])
+
+    @always_inline
+    def col_ptr_const[C: Component](self, col: Int) -> Pointer[C, ImmutAnyOrigin]:
+        return Pointer[C, ImmutAnyOrigin](unsafe_from_address=self.col_ptrs[col])
+
+    @always_inline
+    def cell_ptr[C: Component](self, col: Int, row: Int) -> Pointer[C, MutAnyOrigin]:
+        return Pointer[C, MutAnyOrigin](
+            unsafe_from_address=self.col_ptrs[col] + row * self.col_strides[col]
+        )
+
+
+struct QueryState(Copyable, Movable):
+    """Generation-validated ECS query cache backed by `World.comp_to_archetypes` inverted index.
+
+    Caches matched archetype IDs, pre-resolved column indices, and reusable `ChunkView` scratch
+    storage across frames so steady-state `for_each_chunk` and `par_for_each_chunk` dispatches
+    perform O(1) cache validation and zero per-dispatch heap allocations.
+    """
+    var required_tids: List[Int]
+    var required_mask: ComponentBitSet
+    var excluded_mask: ComponentBitSet
+    var cached_generation: UInt64
+    var matched_archetypes: List[Int]
+    var matched_col_indices: List[Array[Int32, MAX_CHUNK_QUERY_COLS]]
+    var _chunk_scratch: List[ChunkView]
+    var cache_hits: Int
+    var cache_rebuilds: Int
+
+    def __init__(
+        out self,
+        required_tids: List[Int],
+        excluded_mask: ComponentBitSet = ComponentBitSet(),
+    ):
+        self.required_tids = required_tids.copy()
+        var req = ComponentBitSet()
+        for i in range(len(required_tids)):
+            if required_tids[i] >= 0:
+                req.set(required_tids[i])
+        self.required_mask = req^
+        self.excluded_mask = excluded_mask.copy()
+        self.cached_generation = 0
+        self.matched_archetypes = List[Int]()
+        self.matched_col_indices = List[Array[Int32, MAX_CHUNK_QUERY_COLS]]()
+        self._chunk_scratch = List[ChunkView]()
+        self.cache_hits = 0
+        self.cache_rebuilds = 0
+
+    def __init__(out self, *, copy: Self):
+        self.required_tids = copy.required_tids.copy()
+        self.required_mask = copy.required_mask.copy()
+        self.excluded_mask = copy.excluded_mask.copy()
+        self.cached_generation = copy.cached_generation
+        self.matched_archetypes = copy.matched_archetypes.copy()
+        self.matched_col_indices = copy.matched_col_indices.copy()
+        self._chunk_scratch = copy._chunk_scratch.copy()
+        self.cache_hits = copy.cache_hits
+        self.cache_rebuilds = copy.cache_rebuilds
+
+    @always_inline
+    def invalidate(mut self):
+        self.cached_generation = 0
+
+    @always_inline
+    def matched_archetype_count(self) -> Int:
+        return len(self.matched_archetypes)
+
+    def sync(mut self, world: World) -> Bool:
+        """Synchronizes matched archetypes against `world.archetype_generation`.
+        Returns `False` on O(1) cache hit, `True` when rebuilt via inverted index."""
+        if self.cached_generation == world.archetype_generation and self.cached_generation != 0:
+            self.cache_hits += 1
+            return False
+
+        self.matched_archetypes.clear()
+        self.matched_col_indices.clear()
+        self.cache_rebuilds += 1
+        self.cached_generation = world.archetype_generation
+
+        var req_table = self.required_mask.intersection(world.table_comp_mask)
+        var ex_table = self.excluded_mask.intersection(world.table_comp_mask)
+        var n_cols = min(len(self.required_tids), MAX_CHUNK_QUERY_COLS)
+
+        # Pick the required table component with the smallest inverted archetype list.
+        var best_tid = -1
+        var best_len = 0x7FFFFFFF
+        for i in range(len(self.required_tids)):
+            var tid = self.required_tids[i]
+            if tid >= 0 and tid < len(world.comp_to_archetypes) and world.table_comp_mask.test(tid):
+                var cnt = len(world.comp_to_archetypes[tid])
+                if cnt < best_len:
+                    best_len = cnt
+                    best_tid = tid
+
+        if best_tid >= 0:
+            ref candidates = world.comp_to_archetypes[best_tid]
+            for ci in range(len(candidates)):
+                var a = candidates[ci]
+                ref arch = world.archetypes[a]
+                if not arch.table_mask.contains_all(req_table):
+                    continue
+                if arch.table_mask.intersects(ex_table):
+                    continue
+                var cols = Array[Int32, MAX_CHUNK_QUERY_COLS](fill=-1)
+                for k in range(n_cols):
+                    cols[k] = Int32(arch.col_index(self.required_tids[k]))
+                self.matched_archetypes.append(a)
+                self.matched_col_indices.append(cols^)
+        else:
+            for a in range(len(world.archetypes)):
+                ref arch = world.archetypes[a]
+                if not arch.table_mask.contains_all(req_table):
+                    continue
+                if arch.table_mask.intersects(ex_table):
+                    continue
+                var cols = Array[Int32, MAX_CHUNK_QUERY_COLS](fill=-1)
+                for k in range(n_cols):
+                    cols[k] = Int32(arch.col_index(self.required_tids[k]))
+                self.matched_archetypes.append(a)
+                self.matched_col_indices.append(cols^)
+        return True
+
+
+@fieldwise_init
+struct _ParChunkDispatch(Copyable, ImplicitlyCopyable, Movable):
+    var pool_addr: Int
+    var slices_ptr: Int
+    var user_ctx: Int
+
+
+def _par_chunk_worker[
+    body: def(ChunkView, Int, Int) thin -> None
+](ctx_addr: Int, slice_idx: Int):
+    """Zero-indirect-call, zero-per-row-atomic parallel chunk worker."""
+    var disp = Pointer[_ParChunkDispatch, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    ref pool = Pointer[JobPool, ImmutAnyOrigin](unsafe_from_address=disp.pool_addr)[unsafe_offset=0]
+    var worker_id = pool.current_thread_index()
+    ref view = Pointer[ChunkView, ImmutAnyOrigin](unsafe_from_address=disp.slices_ptr)[unsafe_offset=slice_idx]
+    body(view, worker_id, disp.user_ctx)
+
+
+# ---------------------------------------------------------------------------
 # World — Hybrid Archetype + SparseSet ECS Runtime
 # ---------------------------------------------------------------------------
 
 struct World(Movable):
-    """Flint v5 Hybrid ECS World supporting dynamic archetype transitions, sparse tags,
-    parallel JobPool queries, lock-free deterministic commands, and `<0.2 ms` snapshots."""
+    """Flint v6 Hybrid ECS World supporting O(1) hashed archetype transitions, inverted-index
+    cached `QueryState`, zero-indirect-call arbitrary-arity `for_each_chunk`/`par_for_each_chunk`,
+    sparse tags, lock-free deterministic commands, and `<0.2 ms` snapshots."""
     var entities: List[EntityRecord]
     var free_indices: List[UInt32]
     var live_entities: Int
@@ -2165,6 +2359,10 @@ struct World(Movable):
     var comp_to_sparse: List[Int]
     var sparse_sets: List[SparseSet]
     var archetypes: List[Archetype]
+    var archetype_generation: UInt64
+    var _arch_hash_keys: List[UInt64]
+    var _arch_hash_vals: List[Int32]
+    var comp_to_archetypes: List[List[Int]]
     var chunk_rows: Int
     var restore_epoch: UInt64
     # One-frame removal / despawn event buffers (current frame + previous frame).
@@ -2201,6 +2399,10 @@ struct World(Movable):
         self.sparse_sets = List[SparseSet]()
         self.chunk_rows = ((max(SIMD_LANES, chunk_rows) + (SIMD_LANES - 1)) // SIMD_LANES) * SIMD_LANES
         self.archetypes = List[Archetype]()
+        self.archetype_generation = 1
+        self._arch_hash_keys = List[UInt64](length=_INITIAL_ARCH_HASH_CAP, fill=0)
+        self._arch_hash_vals = List[Int32](length=_INITIAL_ARCH_HASH_CAP, fill=-1)
+        self.comp_to_archetypes = List[List[Int]]()
         var empty_ids = List[Int]()
         var empty_sizes = List[Int]()
         self.archetypes.append(Archetype(0, ComponentBitSet(), empty_ids, empty_sizes, self.chunk_rows))
@@ -2219,6 +2421,7 @@ struct World(Movable):
         self._on_remove_hooks = List[ComponentHookFn]()
         self._on_remove_tids = List[Int]()
         self._on_remove_keys = List[UInt64]()
+        self._index_archetype(0)
 
     def __deinit__(deinit self):
         self._drop_all_live_components()
@@ -2276,6 +2479,7 @@ struct World(Movable):
         if ch_idx < 0 or ch_idx >= len(self.archetypes[arch_id].chunks):
             return
         if self.archetypes[arch_id].chunks[ch_idx].count != 0:
+            self.archetypes[arch_id].note_chunk_has_space(ch_idx)
             return
         var last_ch = len(self.archetypes[arch_id].chunks) - 1
         if ch_idx < last_ch:
@@ -2284,8 +2488,10 @@ struct World(Movable):
                 var e = moved_chunk.entities[r]
                 self.entities[Int(e.index)].chunk_idx = Int32(ch_idx)
             self.archetypes[arch_id].chunks[ch_idx] = moved_chunk^
+            self.archetypes[arch_id].note_chunk_has_space(ch_idx)
         else:
             _ = self.archetypes[arch_id].chunks.pop()
+            self.archetypes[arch_id].note_chunk_has_space(len(self.archetypes[arch_id].chunks))
 
     @always_inline
     def to_entity_handle(self, entity: Entity) -> EntityHandle:
@@ -2390,6 +2596,7 @@ struct World(Movable):
         else:
             self.comp_to_sparse.append(-1)
             self.table_comp_mask.set(tid)
+        self.comp_to_archetypes.append(List[Int]())
         self._index_component_hash(C.COMPONENT_ID, tid)
         return tid
 
@@ -2443,6 +2650,7 @@ struct World(Movable):
         else:
             self.comp_to_sparse.append(-1)
             self.table_comp_mask.set(tid)
+        self.comp_to_archetypes.append(List[Int]())
         self._index_component_hash(comp_hash, tid)
         return tid
 
@@ -2930,12 +3138,75 @@ struct World(Movable):
         self.live_entities -= 1
         return True
 
-    # ---- ArchetypeGraph O(1) Transitions ----
+    # ---- ArchetypeGraph O(1) Hashed Lookup, Inverted Index & Transitions ----
+
+    def _rehash_archetype_table(mut self, new_cap: Int):
+        var cap = max(_INITIAL_ARCH_HASH_CAP, new_cap)
+        var new_keys = List[UInt64](length=cap, fill=0)
+        var new_vals = List[Int32](length=cap, fill=-1)
+        var mask = cap - 1
+        for i in range(len(self._arch_hash_vals)):
+            var aid = self._arch_hash_vals[i]
+            if aid >= 0:
+                var k = self._arch_hash_keys[i]
+                var slot = Int(k ^ (k >> 33)) & mask
+                while new_vals[slot] >= 0:
+                    slot = (slot + 1) & mask
+                new_keys[slot] = k
+                new_vals[slot] = aid
+        self._arch_hash_keys = new_keys^
+        self._arch_hash_vals = new_vals^
+
+    def _index_archetype(mut self, arch_id: Int):
+        var cap = len(self._arch_hash_vals)
+        if len(self.archetypes) * 2 >= cap:
+            self._rehash_archetype_table(max(_INITIAL_ARCH_HASH_CAP, cap * 2))
+            cap = len(self._arch_hash_vals)
+        var h = self.archetypes[arch_id].table_mask.hash64()
+        var hmask = cap - 1
+        var slot = Int(h ^ (h >> 33)) & hmask
+        for _ in range(cap):
+            if self._arch_hash_vals[slot] < 0:
+                self._arch_hash_keys[slot] = h
+                self._arch_hash_vals[slot] = Int32(arch_id)
+                break
+            slot = (slot + 1) & hmask
+        # Populate component-to-archetype inverted index
+        ref tids = self.archetypes[arch_id].comp_type_ids
+        for c in range(len(tids)):
+            var tid = tids[c]
+            while len(self.comp_to_archetypes) <= tid:
+                self.comp_to_archetypes.append(List[Int]())
+            self.comp_to_archetypes[tid].append(arch_id)
+
+    def _rebuild_archetype_indices(mut self):
+        var cap = _INITIAL_ARCH_HASH_CAP
+        while cap < len(self.archetypes) * 2:
+            cap *= 2
+        self._arch_hash_keys = List[UInt64](length=cap, fill=0)
+        self._arch_hash_vals = List[Int32](length=cap, fill=-1)
+        self.comp_to_archetypes = List[List[Int]](capacity=len(self.components))
+        for _ in range(len(self.components)):
+            self.comp_to_archetypes.append(List[Int]())
+        for a in range(len(self.archetypes)):
+            self._index_archetype(a)
+        self.archetype_generation += 1
+        if self.archetype_generation == 0:
+            self.archetype_generation = 1
 
     def _find_or_create_archetype(mut self, mask: ComponentBitSet) -> Int:
-        for i in range(len(self.archetypes)):
-            if self.archetypes[i].table_mask == mask:
-                return i
+        var cap = len(self._arch_hash_vals)
+        if cap > 0:
+            var h = mask.hash64()
+            var hmask = cap - 1
+            var slot = Int(h ^ (h >> 33)) & hmask
+            for _ in range(cap):
+                var aid = Int(self._arch_hash_vals[slot])
+                if aid < 0:
+                    break
+                if self._arch_hash_keys[slot] == h and self.archetypes[aid].table_mask == mask:
+                    return aid
+                slot = (slot + 1) & hmask
         var ids = List[Int]()
         var sizes = List[Int]()
         var wc = mask.trimmed_word_count()
@@ -2948,6 +3219,10 @@ struct World(Movable):
                 sizes.append(self.components[tid].byte_size)
         var new_id = len(self.archetypes)
         self.archetypes.append(Archetype(new_id, mask, ids, sizes, self.chunk_rows))
+        self._index_archetype(new_id)
+        self.archetype_generation += 1
+        if self.archetype_generation == 0:
+            self.archetype_generation = 1
         return new_id
 
     def _next_archetype_add(mut self, src_arch: Int, tid: Int) -> Int:
@@ -4141,6 +4416,7 @@ struct World(Movable):
                 if src.elem_size > 0 and to == 0:
                     raise Error("could not allocate sparse gameplay reload checkpoint")
                 info.copy_at(to, src.value_ptr(row))
+        out._rebuild_archetype_indices()
         return out^
 
     def snapshot_blob(self) raises -> List[UInt8]:
@@ -4704,6 +4980,258 @@ struct World(Movable):
         self.entities = staged_entities^
         self.free_indices = staged_free^
         self.archetypes = staged_archetypes^
+        self._rebuild_archetype_indices()
         for i in range(len(staged_sparse)):
             var sidx = staged_sparse_sidx[i]
             swap(self.sparse_sets[sidx], staged_sparse[i])
+
+    # ---- Flint v6 Cached QueryState & Zero-Indirect-Call Arbitrary-Arity Chunk Iteration ----
+
+    def query_state(
+        self,
+        required_tids: List[Int],
+        excluded_mask: ComponentBitSet = ComponentBitSet(),
+    ) -> QueryState:
+        """Creates a cached `QueryState` pre-synced against the current `archetype_generation`."""
+        var qs = QueryState(required_tids, excluded_mask)
+        _ = qs.sync(self)
+        return qs^
+
+    def for_each_chunk[
+        body: def(ChunkView) capturing -> None
+    ](
+        mut self,
+        mut query: QueryState,
+        write_mask: ComponentBitSet = ComponentBitSet(),
+        changed_since: UInt32 = 0,
+    ) -> Int:
+        """Zero-indirect-call, zero-allocation cached chunk-slice iteration over arbitrary arity (1..16).
+
+        `body` is a compile-time closure/function parameter, allowing Mojo to inline the chunk loop
+        and vectorize directly across 64-byte aligned `ArchetypeChunk` columns. Returns total entities visited.
+        """
+        _ = query.sync(self)
+        var n_cols = min(len(query.required_tids), MAX_CHUNK_QUERY_COLS)
+        var has_writes = not write_mask.is_empty()
+        var total_visited = 0
+        var tick = self.current_tick
+
+        for mi in range(len(query.matched_archetypes)):
+            var a = query.matched_archetypes[mi]
+            ref cols = query.matched_col_indices[mi]
+            ref arch = self.archetypes[a]
+            var n_chunks = len(arch.chunks)
+            for ch in range(n_chunks):
+                ref chunk = arch.chunks[ch]
+                var cnt = chunk.count
+                if cnt <= 0:
+                    continue
+                if changed_since > 0:
+                    var any_changed = False
+                    for k in range(n_cols):
+                        var ci = Int(cols[k])
+                        if ci >= 0 and chunk.any_group_changed_since(ci, changed_since):
+                            any_changed = True
+                            break
+                    if not any_changed:
+                        continue
+                var col_ptrs = Array[Int, MAX_CHUNK_QUERY_COLS](fill=0)
+                var col_strides = Array[Int, MAX_CHUNK_QUERY_COLS](fill=0)
+                for k in range(n_cols):
+                    var ci = Int(cols[k])
+                    if ci >= 0:
+                        col_ptrs[k] = chunk.column_ptr(ci)
+                        col_strides[k] = chunk.col_elem_sizes[ci]
+                        if has_writes and write_mask.test(query.required_tids[k]):
+                            chunk.mark_all_groups_changed(ci, tick)
+                var view = ChunkView(
+                    a,
+                    ch,
+                    cnt,
+                    Int(chunk.entities.unsafe_ptr()),
+                    total_visited,
+                    n_cols,
+                    col_ptrs^,
+                    col_strides^,
+                )
+                body(view)
+                total_visited += cnt
+        return total_visited
+
+    def par_for_each_chunk[
+        body: def(ChunkView, Int, Int) thin -> None
+    ](
+        mut self,
+        mut query: QueryState,
+        mut pool: JobPool,
+        user_ctx: Int = 0,
+        write_mask: ComponentBitSet = ComponentBitSet(),
+        changed_since: UInt32 = 0,
+    ) -> Int:
+        """Zero-indirect-call, zero-per-row-atomic parallel chunk-slice iteration over `JobPool`.
+
+        Supports arbitrary component arity (1..16), reuses `query._chunk_scratch` to avoid
+        per-dispatch heap allocations, and dispatches one `JobPool` task per contiguous chunk.
+        Returns total entities scheduled across chunks.
+        """
+        _ = query.sync(self)
+        query._chunk_scratch.clear()
+        var n_cols = min(len(query.required_tids), MAX_CHUNK_QUERY_COLS)
+        var has_writes = not write_mask.is_empty()
+        var total_visited = 0
+        var tick = self.current_tick
+
+        for mi in range(len(query.matched_archetypes)):
+            var a = query.matched_archetypes[mi]
+            ref cols = query.matched_col_indices[mi]
+            ref arch = self.archetypes[a]
+            var n_chunks = len(arch.chunks)
+            for ch in range(n_chunks):
+                ref chunk = arch.chunks[ch]
+                var cnt = chunk.count
+                if cnt <= 0:
+                    continue
+                if changed_since > 0:
+                    var any_changed = False
+                    for k in range(n_cols):
+                        var ci = Int(cols[k])
+                        if ci >= 0 and chunk.any_group_changed_since(ci, changed_since):
+                            any_changed = True
+                            break
+                    if not any_changed:
+                        continue
+                var col_ptrs = Array[Int, MAX_CHUNK_QUERY_COLS](fill=0)
+                var col_strides = Array[Int, MAX_CHUNK_QUERY_COLS](fill=0)
+                for k in range(n_cols):
+                    var ci = Int(cols[k])
+                    if ci >= 0:
+                        col_ptrs[k] = chunk.column_ptr(ci)
+                        col_strides[k] = chunk.col_elem_sizes[ci]
+                        if has_writes and write_mask.test(query.required_tids[k]):
+                            chunk.mark_all_groups_changed(ci, tick)
+                query._chunk_scratch.append(
+                    ChunkView(
+                        a,
+                        ch,
+                        cnt,
+                        Int(chunk.entities.unsafe_ptr()),
+                        total_visited,
+                        n_cols,
+                        col_ptrs^,
+                        col_strides^,
+                    )
+                )
+                total_visited += cnt
+
+        var n_slices = len(query._chunk_scratch)
+        if n_slices > 0:
+            var disp = _ParChunkDispatch(
+                Int(Pointer(to=pool)),
+                Int(query._chunk_scratch.unsafe_ptr()),
+                user_ctx,
+            )
+            run_parallel_ctx(pool, n_slices, disp, _par_chunk_worker[body])
+        self.keep_alive()
+        var keep_scratch = len(query._chunk_scratch)
+        _ = keep_scratch
+        return total_visited
+
+    def merge_from_staged(
+        mut self,
+        staged: World,
+        staged_entities: List[Entity],
+    ) -> List[Entity]:
+        """Single-pass commit of entities decoded on a worker thread in `staged` into `self`.
+
+        Copies all table and sparse components directly via `ComponentInfo.copy_at` (zero JSON/LZ4
+        re-decoding) and returns the newly spawned live `Entity` handles in exact slot order.
+        """
+        var n_src_comps = len(staged.components)
+        var tid_map = List[Int](length=n_src_comps, fill=-1)
+        for stid in range(n_src_comps):
+            var sinfo = staged.components[stid]
+            var dtid = self.find_component_by_hash(sinfo.component_hash)
+            if dtid < 0 and sinfo.is_trivial_pod:
+                dtid = self.register_pod_component(
+                    sinfo.component_hash, sinfo.byte_size, sinfo.alignment, sinfo.storage_mode
+                )
+            tid_map[stid] = dtid
+
+        var count = len(staged_entities)
+        var out = List[Entity](capacity=count)
+        for i in range(count):
+            var src_e = staged_entities[i]
+            if not staged.is_alive(src_e):
+                out.append(NULL_ENTITY)
+                continue
+            var dst_e = self.spawn_empty()
+            out.append(dst_e)
+
+            ref srec = staged.entities[Int(src_e.index)]
+            var src_arch_id = Int(srec.archetype_id)
+            var src_ch = Int(srec.chunk_idx)
+            var src_row = Int(srec.row_in_chunk)
+            ref src_arch = staged.archetypes[src_arch_id]
+
+            # Build destination table mask & relocate dst_e once directly into target archetype.
+            var dst_mask = ComponentBitSet()
+            var n_tcols = len(src_arch.comp_type_ids)
+            for sc in range(n_tcols):
+                var dtid = tid_map[src_arch.comp_type_ids[sc]]
+                if dtid >= 0 and self.components[dtid].storage_mode == STORAGE_TABLE:
+                    dst_mask.set(dtid)
+
+            if not dst_mask.is_empty():
+                var dst_arch_id = self._find_or_create_archetype(dst_mask)
+                ref drec0 = self.entities[Int(dst_e.index)]
+                var dst_loc = self._move_entity_archetype(
+                    dst_e,
+                    Int(drec0.archetype_id),
+                    Int(drec0.chunk_idx),
+                    Int(drec0.row_in_chunk),
+                    dst_arch_id,
+                    -1,
+                )
+                if dst_loc[0] >= 0 and dst_loc[1] >= 0:
+                    for sc in range(n_tcols):
+                        var stid = src_arch.comp_type_ids[sc]
+                        var dtid = tid_map[stid]
+                        if dtid < 0 or self.components[dtid].storage_mode != STORAGE_TABLE:
+                            continue
+                        var dcol = self.archetypes[dst_arch_id].col_index(dtid)
+                        if dcol < 0:
+                            continue
+                        var dinfo = self.components[dtid]
+                        if dinfo.byte_size > 0:
+                            var s_ptr = src_arch.chunks[src_ch].cell_ptr(sc, src_row)
+                            var d_ptr = self.archetypes[dst_arch_id].chunks[dst_loc[0]].cell_ptr(dcol, dst_loc[1])
+                            dinfo.copy_at(d_ptr, s_ptr)
+                        self.archetypes[dst_arch_id].chunks[dst_loc[0]].mark_changed(
+                            dcol, dst_loc[1], self.current_tick
+                        )
+                        self._fire_on_add(dst_e, dtid)
+
+            # Copy sparse components attached to src_e.
+            var wc = srec.sparse_mask.trimmed_word_count()
+            for wi in range(wc):
+                var w = srec.sparse_mask.word_at(wi)
+                while w != 0:
+                    var stid = wi * 64 + _ctz64(w)
+                    w &= w - 1
+                    var dtid = tid_map[stid]
+                    if dtid < 0 or self.components[dtid].storage_mode != STORAGE_SPARSE:
+                        continue
+                    var src_sidx = staged.comp_to_sparse[stid]
+                    var dst_sidx = self.comp_to_sparse[dtid]
+                    if src_sidx < 0 or dst_sidx < 0:
+                        continue
+                    var s_di = staged.sparse_sets[src_sidx].dense_index_of(src_e.index)
+                    if s_di < 0:
+                        continue
+                    var dinfo = self.components[dtid]
+                    var d_ptr = self.sparse_sets[dst_sidx].insert_uninit(dst_e, dinfo, self.current_tick)
+                    if dinfo.byte_size > 0 and d_ptr != 0:
+                        dinfo.copy_at(d_ptr, staged.sparse_sets[src_sidx].value_ptr(s_di))
+                    self.entities[Int(dst_e.index)].sparse_mask.set(dtid)
+                    self._fire_on_add(dst_e, dtid)
+        return out^

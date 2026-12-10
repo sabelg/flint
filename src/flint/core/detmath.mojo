@@ -49,6 +49,31 @@ comptime MXCSR_CONTROL_MASK: UInt32 = 0xFFC0
 comptime MXCSR_SIM: UInt32 = 0x1F80
 
 
+comptime CANONICAL_QNAN_F32_BITS: UInt32 = 0x7FC00000
+comptime CANONICAL_QNAN_F64_BITS: UInt64 = 0x7FF8000000000000
+comptime PI_F64: Float64 = 3.141592653589793115997963468544185161590576171875
+comptime HALF_PI_F64: Float64 = 1.5707963267948965579989817342720925807952880859375
+comptime QUARTER_PI_F64: Float64 = 0.78539816339744827899949086713604629039764404296875
+comptime TWO_OVER_PI_F64: Float64 = 0.63661977236758138243288840385503135621547698974609375
+comptime PIO2_F64_HI: Float64 = 1.5707963267948965579989817342720925807952880859375
+comptime PIO2_F64_LO: Float64 = 6.1232339957367660358688201472919830231284606233879e-17
+
+# Exact 1280-bit (40 x 32-bit unsigned limbs) binary expansion of 2/pi for cross-ISA
+# integer Payne-Hanek trig range reduction (bit-exact across x86-64 and ARM64).
+comptime _TWO_OVER_PI_LIMBS = [
+    UInt32(0xA2F9836E), UInt32(0x4E441529), UInt32(0xFC2757D1), UInt32(0xF534DDC0),
+    UInt32(0xDB629599), UInt32(0x3C439041), UInt32(0xFE5163AB), UInt32(0xDEBBC561),
+    UInt32(0xB7246E3A), UInt32(0x424DD2E0), UInt32(0x06492EEA), UInt32(0x09D1921C),
+    UInt32(0xFE1DEB1C), UInt32(0xB129A73E), UInt32(0xE88235F5), UInt32(0x2EBB4484),
+    UInt32(0xE99C7026), UInt32(0xB45F7E41), UInt32(0x3991D639), UInt32(0x835339F4),
+    UInt32(0x9C845F8B), UInt32(0xBDF9283B), UInt32(0x1FF897FF), UInt32(0xDE05980F),
+    UInt32(0xEF2F118B), UInt32(0x5A0A6D1F), UInt32(0x6D367ECF), UInt32(0x27CB09B7),
+    UInt32(0x4F463F66), UInt32(0x9E5FEA2D), UInt32(0x7527BAC7), UInt32(0xEBE5F17B),
+    UInt32(0x3D0739F7), UInt32(0x8A5292EA), UInt32(0x6BFB5FB1), UInt32(0x1F8D5D08),
+    UInt32(0x56033046), UInt32(0xFC7B6BAB), UInt32(0xF0CFBC20), UInt32(0x9AF4361D),
+]
+
+
 @always_inline
 def f32_bits(value: Float32) -> UInt32:
     var copy = value
@@ -62,7 +87,24 @@ def f32_from_bits(bits: UInt32) -> Float32:
 
 
 @always_inline
+def f64_bits(value: Float64) -> UInt64:
+    var copy = value
+    return Pointer(to=copy).unsafe_bitcast[UInt64]()[unsafe_offset=0]
+
+
+@always_inline
+def f64_from_bits(bits: UInt64) -> Float64:
+    var copy = bits
+    return Pointer(to=copy).unsafe_bitcast[Float64]()[unsafe_offset=0]
+
+
+@always_inline
 def is_nan(x: Float32) -> Bool:
+    return x != x
+
+
+@always_inline
+def is_nan_f64(x: Float64) -> Bool:
     return x != x
 
 
@@ -71,12 +113,65 @@ def is_finite32(x: Float32) -> Bool:
     return (f32_bits(x) & 0x7F800000) != 0x7F800000
 
 
+@always_inline
+def is_finite64(x: Float64) -> Bool:
+    return (f64_bits(x) & 0x7FF0000000000000) != 0x7FF0000000000000
+
+
+@always_inline
 def quiet_nan() -> Float32:
-    return f32_from_bits(0x7FC00000)
+    return f32_from_bits(CANONICAL_QNAN_F32_BITS)
 
 
+@always_inline
+def quiet_nan_f64() -> Float64:
+    return f64_from_bits(CANONICAL_QNAN_F64_BITS)
+
+
+@always_inline
 def infinity() -> Float32:
     return f32_from_bits(0x7F800000)
+
+
+@always_inline
+def infinity_f64() -> Float64:
+    return f64_from_bits(0x7FF0000000000000)
+
+
+@always_inline
+def canonicalize_f32(x: Float32) -> Float32:
+    """Canonicalizes any NaN sign/payload to `0x7FC00000` for bit-exact x86-64/ARM64 determinism."""
+    if is_nan(x):
+        return quiet_nan()
+    return x
+
+
+@always_inline
+def canonicalize_f64(x: Float64) -> Float64:
+    """Canonicalizes any NaN sign/payload to `0x7FF8000000000000` for cross-ISA determinism."""
+    if is_nan_f64(x):
+        return quiet_nan_f64()
+    return x
+
+
+@always_inline
+def normalize_zero_f32(x: Float32) -> Float32:
+    """Canonicalizes NaNs to `0x7FC00000` and `-0.0` to `+0.0`."""
+    if is_nan(x):
+        return quiet_nan()
+    if x == Float32(0.0):
+        return Float32(0.0)
+    return x
+
+
+@always_inline
+def normalize_zero_f64(x: Float64) -> Float64:
+    """Canonicalizes NaNs to `0x7FF8000000000000` and `-0.0` to `+0.0`."""
+    if is_nan_f64(x):
+        return quiet_nan_f64()
+    if x == 0.0:
+        return 0.0
+    return x
 
 
 def scale_by_pow2(x: Float32, n: Int) -> Float32:
@@ -98,8 +193,409 @@ def scale_by_pow2(x: Float32, n: Int) -> Float32:
 
 
 # ---------------------------------------------------------------------------
-# sin and cos
+# Cross-ISA Payne-Hanek multi-limb range reduction & Float64 transcendentals
 # ---------------------------------------------------------------------------
+
+def _payne_hanek_reduce_f64(x: Float64) -> Tuple[Float64, Float64, Int]:
+    """Exact integer Payne-Hanek reduction of `x` modulo `pi/2`.
+
+    Returns `(r_hi, r_lo, q)` such that `r_hi + r_lo` is in `[-pi/4, pi/4]` to > 100 bits
+    and `x = (4k + q) * (pi/2) + r_hi + r_lo`, bit-exact across x86-64 and ARM64 for all
+    finite `Float64` inputs (including `|x| = 1e6`, `1e12`, `1e20`).
+    """
+    var bits = f64_bits(x)
+    var neg = (bits >> 63) != 0
+    var exp_raw = Int((bits >> 52) & 0x7FF)
+    var frac_raw = bits & 0x000FFFFFFFFFFFFF
+    if exp_raw == 0 and frac_raw == 0:
+        return (0.0, 0.0, 0)
+
+    var m: UInt64
+    var e: Int
+    if exp_raw == 0:
+        # Subnormal Float64: x = frac_raw * 2^(-1074)
+        m = frac_raw
+        e = -1074
+    else:
+        m = (UInt64(1) << 52) | frac_raw
+        e = exp_raw - 1023 - 52
+
+    var m_lo = m & 0xFFFFFFFF
+    var m_hi = m >> 32
+
+    var acc0: UInt64 = 0
+    var acc1: UInt64 = 0
+    var acc2: UInt64 = 0
+    var limbs = materialize[_TWO_OVER_PI_LIMBS]()
+
+    for i in range(40):
+        var shift = e - 32 * (i + 1) + 128
+        if shift >= 130:
+            continue
+        if shift <= -85:
+            break
+        var limb = UInt64(limbs[i])
+        var low_prod = m_lo * limb
+        var high_prod = m_hi * limb + (low_prod >> 32)
+        var q0 = ((high_prod & 0xFFFFFFFF) << 32) | (low_prod & 0xFFFFFFFF)
+        var q1 = high_prod >> 32
+
+        var t0: UInt64 = 0
+        var t1: UInt64 = 0
+        var t2: UInt64 = 0
+        if shift == 0:
+            t0 = q0
+            t1 = q1
+        elif shift > 0 and shift < 64:
+            var s = UInt64(shift)
+            var rs = UInt64(64 - shift)
+            t0 = q0 << s
+            t1 = (q0 >> rs) | (q1 << s)
+            t2 = q1 >> rs
+        elif shift >= 64 and shift < 128:
+            var s = UInt64(shift - 64)
+            if s == 0:
+                t1 = q0
+                t2 = q1
+            else:
+                var rs = UInt64(128 - shift)
+                t1 = q0 << s
+                t2 = (q0 >> rs) | (q1 << s)
+        elif shift >= 128:
+            var s = UInt64(shift - 128)
+            t2 = q0 << s
+        elif shift > -64:
+            var r = UInt64(-shift)
+            var ls = UInt64(64 + shift)
+            t0 = (q0 >> r) | (q1 << ls)
+            t1 = q1 >> r
+        else:
+            var r = UInt64(-shift - 64)
+            t0 = q1 >> r
+
+        var s0 = acc0 + t0
+        var c0 = UInt64(1) if s0 < acc0 else UInt64(0)
+        var s1a = acc1 + t1
+        var c1a = UInt64(1) if s1a < acc1 else UInt64(0)
+        var s1 = s1a + c0
+        var c1b = UInt64(1) if s1 < s1a else UInt64(0)
+        acc0 = s0
+        acc1 = s1
+        acc2 = (acc2 + t2 + c1a + c1b) & UInt64(3)
+
+    var q = Int(acc2 & UInt64(3))
+    var is_neg_f = False
+    var hi64 = acc1
+    var lo64 = acc0
+    if hi64 >= (UInt64(1) << 63):
+        q = (q + 1) & 3
+        is_neg_f = True
+        var neg0 = (~acc0) + 1
+        var carry = UInt64(1) if acc0 == 0 else UInt64(0)
+        hi64 = (~acc1) + carry
+        lo64 = neg0
+
+    var w3 = Float64((hi64 >> 32) & 0xFFFFFFFF) * Float64(2.3283064365386962890625e-10)       # 2^-32
+    var w2 = Float64(hi64 & 0xFFFFFFFF) * Float64(5.42101086242752217003726400434970855712890625e-20)   # 2^-64
+    var w1 = Float64((lo64 >> 32) & 0xFFFFFFFF) * Float64(1.2621774483536188886587657044524579674771302961744e-29)  # 2^-96
+    var w0 = Float64(lo64 & 0xFFFFFFFF) * Float64(2.9387358770557187699218413430556141945466638919302e-39)  # 2^-128
+    var f_hi = w3 + w2
+    var f_mid = (w3 - f_hi) + w2
+    var f_lo = f_mid + w1 + w0
+
+    if is_neg_f:
+        f_hi = -f_hi
+        f_lo = -f_lo
+    if neg:
+        q = (-q) & 3
+        f_hi = -f_hi
+        f_lo = -f_lo
+
+    var r_hi = f_hi * PIO2_F64_HI
+    var r_lo = f_hi * PIO2_F64_LO + f_lo * PIO2_F64_HI
+    return (r_hi, r_lo, q)
+
+
+@always_inline
+def _sin_poly_f64(x: Float64, y: Float64) -> Float64:
+    """fdlibm kernel `__kernel_sin(x, y)` accurate to < 1 ULP on `[-pi/4, pi/4]`."""
+    var z = x * x
+    var v = z * x
+    var s1: Float64 = -1.66666666666666324348e-01
+    var s2: Float64 = 8.33333333332248946124e-03
+    var s3: Float64 = -1.98412698298579493134e-04
+    var s4: Float64 = 2.75573137070700678489e-06
+    var s5: Float64 = -2.50507602534068634195e-08
+    var s6: Float64 = 1.58969099521155010221e-10
+    var poly = s2 + z * (s3 + z * (s4 + z * (s5 + z * s6)))
+    return x - ((z * (0.5 * y - v * poly) - y) - v * s1)
+
+
+@always_inline
+def _cos_poly_f64(x: Float64, y: Float64) -> Float64:
+    """fdlibm kernel `__kernel_cos(x, y)` accurate to < 1 ULP on `[-pi/4, pi/4]`."""
+    var c1: Float64 = 4.16666666666666019037e-02
+    var c2: Float64 = -1.38888888888741095749e-03
+    var c3: Float64 = 2.48015872894767294178e-05
+    var c4: Float64 = -2.75573143513906633035e-07
+    var c5: Float64 = 2.08757232129817482790e-09
+    var c6: Float64 = -1.13596475577881948265e-11
+    var z = x * x
+    var r = z * (c1 + z * (c2 + z * (c3 + z * (c4 + z * (c5 + z * c6)))))
+    var hz = 0.5 * z
+    var w = 1.0 - hz
+    return w + (((1.0 - w) - hz) + (z * r - x * y))
+
+
+def det_sin_f64(x: Float64) -> Float64:
+    """Deterministic `Float64` sine using exact Payne-Hanek reduction for large `|x|`."""
+    if not is_finite64(x):
+        return quiet_nan_f64()
+    if x == 0.0:
+        return x
+    if abs(x) <= QUARTER_PI_F64:
+        return _sin_poly_f64(x, 0.0)
+    var red = _payne_hanek_reduce_f64(x)
+    var r_hi = red[0]
+    var r_lo = red[1]
+    var q = red[2]
+    if q == 0:
+        return _sin_poly_f64(r_hi, r_lo)
+    if q == 1:
+        return _cos_poly_f64(r_hi, r_lo)
+    if q == 2:
+        return -_sin_poly_f64(r_hi, r_lo)
+    return -_cos_poly_f64(r_hi, r_lo)
+
+
+def det_cos_f64(x: Float64) -> Float64:
+    """Deterministic `Float64` cosine using exact Payne-Hanek reduction for large `|x|`."""
+    if not is_finite64(x):
+        return quiet_nan_f64()
+    if x == 0.0:
+        return 1.0
+    if abs(x) <= QUARTER_PI_F64:
+        return _cos_poly_f64(x, 0.0)
+    var red = _payne_hanek_reduce_f64(x)
+    var r_hi = red[0]
+    var r_lo = red[1]
+    var q = red[2]
+    if q == 0:
+        return _cos_poly_f64(r_hi, r_lo)
+    if q == 1:
+        return -_sin_poly_f64(r_hi, r_lo)
+    if q == 2:
+        return -_cos_poly_f64(r_hi, r_lo)
+    return _sin_poly_f64(r_hi, r_lo)
+
+
+def det_sincos_f64(x: Float64) -> Tuple[Float64, Float64]:
+    """Deterministic `Float64` `(sin(x), cos(x))` sharing one range reduction."""
+    if not is_finite64(x):
+        var qn = quiet_nan_f64()
+        return (qn, qn)
+    if x == 0.0:
+        return (x, 1.0)
+    if abs(x) <= QUARTER_PI_F64:
+        return (_sin_poly_f64(x, 0.0), _cos_poly_f64(x, 0.0))
+    var red = _payne_hanek_reduce_f64(x)
+    var s = _sin_poly_f64(red[0], red[1])
+    var c = _cos_poly_f64(red[0], red[1])
+    var q = red[2]
+    if q == 0:
+        return (s, c)
+    if q == 1:
+        return (c, -s)
+    if q == 2:
+        return (-s, -c)
+    return (-c, s)
+
+
+def det_tan_f64(x: Float64) -> Float64:
+    """Deterministic `Float64` tangent."""
+    if not is_finite64(x):
+        return quiet_nan_f64()
+    var sc = det_sincos_f64(x)
+    return canonicalize_f64(sc[0] / sc[1])
+
+
+@always_inline
+def det_sqrt_f64(x: Float64) -> Float64:
+    """Deterministic IEEE-754 correctly-rounded `Float64` square root with canonical NaN."""
+    if is_nan_f64(x) or x < 0.0:
+        return quiet_nan_f64()
+    return sqrt(x)
+
+
+def det_atan_f64(x: Float64) -> Float64:
+    """Deterministic `Float64` arctangent with canonical NaN."""
+    if is_nan_f64(x):
+        return quiet_nan_f64()
+    var neg = x < 0.0
+    var a = abs(x)
+    if not is_finite64(a):
+        return -HALF_PI_F64 if neg else HALF_PI_F64
+    var base = 0.0
+    if a > 2.41421356237309504880:
+        base = HALF_PI_F64
+        a = -1.0 / a
+    elif a > 0.41421356237309504880:
+        base = QUARTER_PI_F64
+        a = (a - 1.0) / (a + 1.0)
+    var z = a * a
+    # Degree-21 minimax odd polynomial on [-tan(pi/8), tan(pi/8)] (fdlibm)
+    var s1 = z * (
+        3.33333333333329318027e-01
+        + z * (
+            -1.99999999998764832476e-01
+            + z * (
+                1.42857142725034663711e-01
+                + z * (
+                    -1.11111104054623557880e-01
+                    + z * (
+                        9.09088713343650656196e-02
+                        + z * (
+                            -7.69187620504482999495e-02
+                            + z * (
+                                6.66107313738753120669e-02
+                                + z * (
+                                    -5.83357013379057348645e-02
+                                    + z * (
+                                        4.97687799461593236017e-02
+                                        + z * (
+                                            -3.65315727442169155270e-02
+                                            + z * 1.62858201153657823623e-02
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+    var res = base + (a - a * s1)
+    return -res if neg else res
+
+
+def det_atan2_f64(y: Float64, x: Float64) -> Float64:
+    """Deterministic `Float64` atan2(y, x) in `[-pi, pi]` with canonical NaN."""
+    if is_nan_f64(x) or is_nan_f64(y):
+        return quiet_nan_f64()
+    var y_neg = (f64_bits(y) >> 63) != 0
+    if x == 0.0:
+        if y == 0.0:
+            var x_neg = (f64_bits(x) >> 63) != 0
+            if x_neg:
+                return -PI_F64 if y_neg else PI_F64
+            return -0.0 if y_neg else 0.0
+        return -HALF_PI_F64 if y < 0.0 else HALF_PI_F64
+    if y == 0.0:
+        if x > 0.0:
+            return y
+        return -PI_F64 if y_neg else PI_F64
+    var angle = det_atan_f64(y / x)
+    if x < 0.0:
+        angle = angle - PI_F64 if y < 0.0 else angle + PI_F64
+    return angle
+
+
+@fieldwise_init
+struct DetVec3f64(Copyable, ImplicitlyCopyable, Movable, Equatable):
+    """Deterministic `Float64` 3D world-space vector for planetary/large-world simulation."""
+    var x: Float64
+    var y: Float64
+    var z: Float64
+
+    def __init__(out self):
+        self.x = 0.0
+        self.y = 0.0
+        self.z = 0.0
+
+    @always_inline
+    def __eq__(self, other: Self) -> Bool:
+        return self.x == other.x and self.y == other.y and self.z == other.z
+
+    @always_inline
+    def __ne__(self, other: Self) -> Bool:
+        return not (self == other)
+
+    @always_inline
+    def __add__(self, other: Self) -> Self:
+        return Self(self.x + other.x, self.y + other.y, self.z + other.z)
+
+    @always_inline
+    def __sub__(self, other: Self) -> Self:
+        return Self(self.x - other.x, self.y - other.y, self.z - other.z)
+
+    @always_inline
+    def __mul__(self, s: Float64) -> Self:
+        return Self(self.x * s, self.y * s, self.z * s)
+
+    @always_inline
+    def __truediv__(self, s: Float64) -> Self:
+        return Self(self.x / s, self.y / s, self.z / s)
+
+    @always_inline
+    def __neg__(self) -> Self:
+        return Self(-self.x, -self.y, -self.z)
+
+    @always_inline
+    def dot(self, other: Self) -> Float64:
+        return (self.x * other.x + self.y * other.y) + self.z * other.z
+
+    @always_inline
+    def cross(self, other: Self) -> Self:
+        return Self(
+            self.y * other.z - self.z * other.y,
+            self.z * other.x - self.x * other.z,
+            self.x * other.y - self.y * other.x,
+        )
+
+    @always_inline
+    def length_sq(self) -> Float64:
+        return self.dot(self)
+
+    @always_inline
+    def length(self) -> Float64:
+        return det_sqrt_f64(self.length_sq())
+
+    @always_inline
+    def distance_to(self, other: Self) -> Float64:
+        return (self - other).length()
+
+    @always_inline
+    def normalized(self) -> Self:
+        var l = self.length()
+        if l == 0.0 or not is_finite64(l):
+            return Self()
+        return Self(self.x / l, self.y / l, self.z / l)
+
+    @always_inline
+    def relative_f32(self, origin: Self) -> Tuple[Float32, Float32, Float32]:
+        """Rebases this double-precision world coordinate relative to `origin` as `Float32`."""
+        return (
+            Float32(self.x - origin.x),
+            Float32(self.y - origin.y),
+            Float32(self.z - origin.z),
+        )
+
+    @always_inline
+    def canonicalize(self) -> Self:
+        return Self(
+            normalize_zero_f64(self.x),
+            normalize_zero_f64(self.y),
+            normalize_zero_f64(self.z),
+        )
+
+
+# ---------------------------------------------------------------------------
+# sin and cos (Float32 with automatic Payne-Hanek fallback for |x| > 32768)
+# ---------------------------------------------------------------------------
+
+comptime _CODY_WAITE_LIMIT_F32: Float32 = 32768.0
+
 
 @always_inline
 def _sin_poly(r: Float32, z: Float32) -> Float32:
@@ -119,8 +615,10 @@ def _quadrant(x: Float32) -> Tuple[Float32, Int]:
 
 
 def det_sin(x: Float32) -> Float32:
-    if not (abs(x) < Float32(1.0e9)):
-        return quiet_nan() if not is_finite32(x) else Float32(0)
+    if not is_finite32(x):
+        return quiet_nan()
+    if abs(x) > _CODY_WAITE_LIMIT_F32:
+        return Float32(det_sin_f64(Float64(x)))
     var reduced = _quadrant(x)
     var r = reduced[0]
     var z = r * r
@@ -135,8 +633,10 @@ def det_sin(x: Float32) -> Float32:
 
 
 def det_cos(x: Float32) -> Float32:
-    if not (abs(x) < Float32(1.0e9)):
-        return quiet_nan() if not is_finite32(x) else Float32(1)
+    if not is_finite32(x):
+        return quiet_nan()
+    if abs(x) > _CODY_WAITE_LIMIT_F32:
+        return Float32(det_cos_f64(Float64(x)))
     var reduced = _quadrant(x)
     var r = reduced[0]
     var z = r * r
@@ -156,7 +656,7 @@ def det_cos(x: Float32) -> Float32:
 
 def det_atan(x: Float32) -> Float32:
     if is_nan(x):
-        return x
+        return quiet_nan()
     var negative = x < 0
     var a = abs(x)
     var base = Float32(0)
@@ -229,7 +729,7 @@ def det_acos(x: Float32) -> Float32:
 
 def det_exp(x: Float32) -> Float32:
     if is_nan(x):
-        return x
+        return quiet_nan()
     if x > Float32(88.72283905206835):
         return infinity()
     if x < Float32(-103.97207708):
@@ -379,9 +879,15 @@ def _cos_poly8(z: _F8) -> _F8:
 
 
 @always_inline
+def canonicalize_f32x8(x: _F8) -> _F8:
+    """Canonicalizes any NaN lane in an 8-lane Float32 vector to `0x7FC00000`."""
+    return _is_nan8(x).select(_qnan8(), x)
+
+
+@always_inline
 def det_sin(x: SIMD[DType.float32, 8]) -> SIMD[DType.float32, 8]:
-    var in_range = abs(x).lt(_F8(1.0e9))
-    var xr = in_range.select(x, _F8(0.0))
+    var in_fast = abs(x).le(_F8(_CODY_WAITE_LIMIT_F32))
+    var xr = in_fast.select(x, _F8(0.0))
     var j = floor(xr * _F8(TWO_OVER_PI) + _F8(0.5))
     var r = ((xr - j * _F8(PIO2_1)) - j * _F8(PIO2_2)) - j * _F8(PIO2_3)
     var z = r * r
@@ -389,14 +895,19 @@ def det_sin(x: SIMD[DType.float32, 8]) -> SIMD[DType.float32, 8]:
     var c = _cos_poly8(z)
     var q = j.cast[DType.int32]() & _I8(3)
     var poly = q.eq(0).select(s, q.eq(1).select(c, q.eq(2).select(-s, -c)))
-    var fallback = _is_finite8(x).select(_F8(0.0), _qnan8())
-    return in_range.select(poly, fallback)
+    if in_fast.reduce_and():
+        return poly
+    var out = poly
+    for lane in range(8):
+        if not in_fast[lane]:
+            out[lane] = det_sin(x[lane])
+    return out
 
 
 @always_inline
 def det_cos(x: SIMD[DType.float32, 8]) -> SIMD[DType.float32, 8]:
-    var in_range = abs(x).lt(_F8(1.0e9))
-    var xr = in_range.select(x, _F8(0.0))
+    var in_fast = abs(x).le(_F8(_CODY_WAITE_LIMIT_F32))
+    var xr = in_fast.select(x, _F8(0.0))
     var j = floor(xr * _F8(TWO_OVER_PI) + _F8(0.5))
     var r = ((xr - j * _F8(PIO2_1)) - j * _F8(PIO2_2)) - j * _F8(PIO2_3)
     var z = r * r
@@ -404,8 +915,13 @@ def det_cos(x: SIMD[DType.float32, 8]) -> SIMD[DType.float32, 8]:
     var c = _cos_poly8(z)
     var q = j.cast[DType.int32]() & _I8(3)
     var poly = q.eq(0).select(c, q.eq(1).select(-s, q.eq(2).select(-c, s)))
-    var fallback = _is_finite8(x).select(_F8(1.0), _qnan8())
-    return in_range.select(poly, fallback)
+    if in_fast.reduce_and():
+        return poly
+    var out = poly
+    for lane in range(8):
+        if not in_fast[lane]:
+            out[lane] = det_cos(x[lane])
+    return out
 
 
 @always_inline
@@ -418,7 +934,7 @@ def det_atan(x: SIMD[DType.float32, 8]) -> SIMD[DType.float32, 8]:
     var z = ar * ar
     var res = base + ((((_F8(8.05374449538e-2) * z - _F8(1.38776856032e-1)) * z + _F8(1.99777106478e-1)) * z - _F8(3.33329491539e-1)) * z * ar + ar)
     var signed = x.lt(_F8(0.0)).select(-res, res)
-    return _f8_from_bits(_is_nan8(x).select(_f8_bits(x), _f8_bits(signed)))
+    return _is_nan8(x).select(_qnan8(), signed)
 
 
 @always_inline
@@ -482,7 +998,7 @@ def det_exp(x: SIMD[DType.float32, 8]) -> SIMD[DType.float32, 8]:
     var p = (((((_F8(1.9875691500e-4) * r + _F8(1.3981999507e-3)) * r + _F8(8.3334519073e-3)) * r + _F8(4.1665795894e-2)) * r + _F8(1.6666665459e-1)) * r + _F8(5.0000001201e-1)) * z + r + _F8(1.0)
     var res = scale_by_pow2(p, n.cast[DType.int32]())
     var non_nan = ov.select(_inf8(), un.select(_F8(0.0), res))
-    return _f8_from_bits(is_nan_v.select(_f8_bits(x), _f8_bits(non_nan)))
+    return is_nan_v.select(_qnan8(), non_nan)
 
 
 @always_inline
