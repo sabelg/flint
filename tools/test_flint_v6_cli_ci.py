@@ -1,0 +1,285 @@
+#!/usr/bin/env python3
+"""Unit & integration tests for Flint v6 Initiative #1 (Build, DX, CLI, Bridge Parity & Honest CI).
+
+Covers:
+  1. `tools/flint_import_graph.py`: exact transitive import-graph freshness cache (unrelated edits do
+     NOT invalidate cached binaries; transitive edits DO invalidate) & `flint ci-plan` impact selection.
+  2. `tools/gen_sketch_bridge.py --check`: zero drift between `stage.mojo`, `_bridge.mojo`, `guest.mojo`,
+     `host.mojo`, and non-noop native `BehaviorScene`.
+  3. `tools/flint_cli.py`:
+     - `publish_project` fails loudly (raises RuntimeError / non-zero CLI exit) on unbuilt Windows/macOS
+       stubs instead of returning `ok=True` with `binary_staged=False`.
+     - Native Linux publish targets route through `tools/flint.sh package` (preserving `--symbols`,
+       `chrpath $ORIGIN`, `.flpk` cooking, `gameplay.so` bundling, and `--strip-all` + `--gc-sections`).
+     - Consolidated `new`, `doctor`, and `toml-get` single source of truth across `flint_cli.py` and `flint.sh`.
+     - All 5 templates emit `pixi.toml`, `.gitignore`, template-appropriate `.vscode/tasks.json`, and
+       `studio-game` ships the full interactive `GameFlow`/`HotReloadHost`/`TweakPanel` runtime + `tools/run.sh`.
+     - `flint fuzz --dry-run --json` and `flint ci-plan --json` work cleanly.
+  4. `tools/qualify_graphics.sh --verify-pair`: real Pure-Mojo FLIP pass on identical PNGs & failure on
+     divergent PNGs with heatmap output.
+"""
+from __future__ import annotations
+
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+TOOLS = ROOT / "tools"
+if str(TOOLS) not in sys.path:
+    sys.path.insert(0, str(TOOLS))
+
+import flint_cli
+import flint_import_graph
+import gen_sketch_bridge
+
+
+class TestFlintV6ImportGraphAndCiPlan(unittest.TestCase):
+    def test_transitive_freshness_ignores_unrelated_src_edits(self):
+        with tempfile.TemporaryDirectory(prefix="flint-ig-test-") as tmp:
+            base = Path(tmp)
+            src = base / "src"
+            (src / "pkg").mkdir(parents=True)
+            (src / "pkg" / "__init__.mojo").write_text('"""pkg init"""\n', encoding="utf-8")
+            dep_a = src / "pkg" / "dep_a.mojo"
+            dep_b = src / "pkg" / "dep_b.mojo"
+            unrelated = src / "pkg" / "unrelated.mojo"
+            dep_b.write_text("comptime VAL: Int = 7\n", encoding="utf-8")
+            dep_a.write_text("from pkg.dep_b import VAL\n", encoding="utf-8")
+            unrelated.write_text("comptime OTHER: Int = 99\n", encoding="utf-8")
+
+            entry = base / "main.mojo"
+            entry.write_text("from pkg.dep_a import VAL\ndef main():\n    _ = VAL\n", encoding="utf-8")
+            out_bin = base / "app"
+            out_bin.write_bytes(b"ELF")
+
+            # Set out_bin newer than all source files
+            now = time.time()
+            for p in (src / "pkg" / "__init__.mojo", dep_a, dep_b, unrelated, entry):
+                os.utime(p, (now - 10, now - 10))
+            os.utime(out_bin, (now - 5, now - 5))
+
+            fresh, deps, trigger = flint_import_graph.check_binary_fresh(entry, out_bin, [src])
+            self.assertTrue(fresh, f"Expected fresh, trigger={trigger}")
+            self.assertIn(dep_b.resolve(), deps)
+            self.assertNotIn(unrelated.resolve(), deps)
+
+            # Touching an UNRELATED .mojo file must NOT invalidate out_bin!
+            os.utime(unrelated, (now + 5, now + 5))
+            fresh2, _, trigger2 = flint_import_graph.check_binary_fresh(entry, out_bin, [src])
+            self.assertTrue(fresh2, f"Unrelated file edit should NOT invalidate binary (trigger={trigger2})")
+
+            # Touching a TRANSITIVE dependency MUST invalidate out_bin!
+            os.utime(dep_b, (now + 10, now + 10))
+            fresh3, _, trigger3 = flint_import_graph.check_binary_fresh(entry, out_bin, [src])
+            self.assertFalse(fresh3, "Transitive dep edit MUST invalidate binary")
+            self.assertEqual(trigger3, dep_b.resolve())
+
+    def test_ci_plan_narrow_impact_and_budget(self):
+        plan = flint_import_graph.compute_ci_plan(
+            root=ROOT, changed_files=["src/flint/core/perf_history.mojo"], base_ref="HEAD"
+        )
+        self.assertTrue(plan["ok"])
+        self.assertFalse(plan["full_rebuild"])
+        self.assertTrue(plan["run_perf_gate"])
+        self.assertFalse(plan["run_bridge_check"])
+        self.assertEqual(plan["impacted_studio_suites"], [])
+        self.assertLessEqual(plan["estimated_minutes"], 15.0)
+        self.assertTrue(plan["within_15m_budget"])
+
+        # CLI JSON output works cleanly
+        proc = subprocess.run(
+            [sys.executable, str(TOOLS / "flint_cli.py"), "ci-plan", "--changed", "src/flint/sketch/guest.mojo", "--json"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertTrue(data["run_bridge_check"])
+        self.assertIn("test_flint_v6_build_dx_ci", data["impacted_core_suites"])
+
+
+class TestFlintV6BridgeParity(unittest.TestCase):
+    def test_gen_sketch_bridge_check_passes(self):
+        report = gen_sketch_bridge.run_check(ROOT)
+        self.assertTrue(report["ok"], f"Bridge parity failed: {json.dumps(report, indent=2)}")
+        self.assertEqual(report["uncategorized_missing"], [])
+        self.assertEqual(report["missing_v6_bridged"], [])
+        self.assertEqual(report["drift_files"], [])
+        self.assertEqual(report["behavior_issues"], [])
+        self.assertGreaterEqual(report["v6_bridged_methods"], 20)
+
+        proc = subprocess.run(
+            [sys.executable, str(TOOLS / "gen_sketch_bridge.py"), "--check", "--json"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+
+class TestFlintV6PublishAndTemplates(unittest.TestCase):
+    def test_publish_fails_loudly_on_unbuilt_windows_and_macos(self):
+        with tempfile.TemporaryDirectory(prefix="flint-pub-fail-") as tmp:
+            base = Path(tmp)
+            proj = base / "demo-game"
+            flint_cli.scaffold_project(proj, template="studio-game", sdk_root=ROOT)
+
+            # Non-dry-run windows & macos MUST raise RuntimeError instead of returning ok=True with binary_staged=False!
+            for target in ("windows", "macos"):
+                with self.assertRaises(RuntimeError, msg=f"Expected RuntimeError for unbuilt {target}"):
+                    flint_cli.publish_project(target, project_dir=proj, out_dir=base / f"out-{target}", dry_run=False)
+
+                rc = flint_cli.main(["publish", target, "--project", str(proj), "--out", str(base / f"cli-{target}")])
+                self.assertNotEqual(rc, 0, f"CLI `flint publish {target}` must exit non-zero when binary is unbuilt")
+
+                # Dry-run still succeeds and plans manifests cleanly
+                rep = flint_cli.publish_project(target, project_dir=proj, out_dir=base / f"dry-{target}", dry_run=True)
+                self.assertTrue(rep["ok"])
+                self.assertFalse(rep["manifest"]["binary_staged"])
+
+    def test_publish_native_linux_routes_through_flint_sh_package(self):
+        with tempfile.TemporaryDirectory(prefix="flint-pub-route-") as tmp:
+            base = Path(tmp)
+            proj = base / "route-game"
+            flint_cli.scaffold_project(proj, template="studio-game", sdk_root=ROOT)
+            syms = base / "private-symbols"
+
+            rep = flint_cli.publish_project(
+                "steamdeck",
+                project_dir=proj,
+                out_dir=base / "out-deck",
+                symbols_dir=syms,
+                dry_run=True,
+                root=ROOT,
+            )
+            self.assertTrue(rep["ok"])
+            pkg_cmds = [c for c in rep["commands"] if len(c) >= 3 and c[1].endswith("flint.sh") and c[2] == "package"]
+            self.assertEqual(len(pkg_cmds), 1, f"Expected routing through tools/flint.sh package, got {rep['commands']}")
+            self.assertIn("--symbols", pkg_cmds[0])
+            self.assertIn(str(syms.resolve()), pkg_cmds[0])
+
+    def test_consolidated_templates_have_pixi_gitignore_tasks_and_interactive_studio_game(self):
+        with tempfile.TemporaryDirectory(prefix="flint-tmpl-v6-") as tmp:
+            base = Path(tmp)
+            for tmpl in flint_cli.PROJECT_TEMPLATES:
+                proj = base / f"proj-{tmpl}"
+                rep = flint_cli.scaffold_project(proj, template=tmpl, sdk_root=ROOT)
+                self.assertTrue(rep["ok"])
+                self.assertTrue((proj / "pixi.toml").is_file(), f"Missing pixi.toml for {tmpl}")
+                self.assertTrue((proj / ".gitignore").is_file(), f"Missing .gitignore for {tmpl}")
+
+                tasks = json.loads((proj / ".vscode" / "tasks.json").read_text(encoding="utf-8"))
+                default_cmd = tasks["tasks"][0]["command"]
+                if tmpl in ("sketch", "web-interactive"):
+                    self.assertIn("flint sketch", default_cmd)
+                elif tmpl in ("studio-game", "multiplayer-sandbox"):
+                    self.assertEqual(default_cmd, "flint run")
+                elif tmpl == "plugin-kit":
+                    self.assertIn("flint pkg verify", default_cmd)
+
+            # Verify studio-game ships the real interactive loop, NOT the old 1-frame headless stub!
+            studio_proj = base / "proj-studio-game"
+            main_mojo = (studio_proj / "src" / "main.mojo").read_text(encoding="utf-8")
+            self.assertIn("HotReloadHost", main_mojo)
+            self.assertIn("TweakPanel", main_mojo)
+            self.assertIn("GameFlow", main_mojo)
+            self.assertIn("AssetServer", main_mojo)
+            self.assertIn("--headless-smoke", main_mojo)
+            run_sh = studio_proj / "tools" / "run.sh"
+            self.assertTrue(run_sh.is_file())
+            self.assertTrue(bool(run_sh.stat().st_mode & stat.S_IXUSR))
+
+    def test_flint_sh_new_and_doctor_consolidation(self):
+        # Missing arg must exit 1 with Usage: tools/flint.sh new
+        miss = subprocess.run(["bash", str(TOOLS / "flint.sh"), "new"], cwd=str(ROOT), capture_output=True, text=True, check=False)
+        self.assertEqual(miss.returncode, 1)
+        self.assertIn("Usage: tools/flint.sh new", miss.stderr)
+
+        with tempfile.TemporaryDirectory(prefix="flint-sh-new-") as tmp:
+            proj = Path(tmp) / "UnifiedGame"
+            res = subprocess.run(["bash", str(TOOLS / "flint.sh"), "new", str(proj)], cwd=str(ROOT), capture_output=True, text=True, check=False)
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            self.assertTrue((proj / "flint.toml").is_file())
+            self.assertTrue((proj / "pixi.toml").is_file())
+            self.assertTrue((proj / "tools" / "run.sh").is_file())
+            self.assertTrue((proj / ".vscode" / "tasks.json").is_file())
+            # Preserves raw name and commit pin
+            toml_text = (proj / "flint.toml").read_text(encoding="utf-8")
+            self.assertIn('name = "UnifiedGame"', toml_text)
+            self.assertIn("5.0.0+", toml_text)
+
+            # Refuses symlinked src directory
+            bad = Path(tmp) / "BadSymlink"
+            bad.mkdir()
+            (bad / "src").symlink_to(tmp)
+            res_bad = subprocess.run(["bash", str(TOOLS / "flint.sh"), "new", str(bad)], cwd=str(ROOT), capture_output=True, text=True, check=False)
+            self.assertNotEqual(res_bad.returncode, 0)
+
+        # Doctor output preserves legacy assertions via unified flint_cli.py
+        doc = subprocess.run(["bash", str(TOOLS / "flint.sh"), "doctor"], cwd=str(ROOT), capture_output=True, text=True, check=False)
+        self.assertEqual(doc.returncode, 0, doc.stderr)
+        self.assertIn("FLINT ENGINE ENVIRONMENT DOCTOR", doc.stdout)
+        self.assertIn("[OK]   Mojo 1.2 toolchain", doc.stdout)
+
+    def test_flint_fuzz_cli_dry_run_and_qualify_flip_pair(self):
+        proc = subprocess.run(
+            [sys.executable, str(TOOLS / "flint_cli.py"), "fuzz", "--iters", "32", "--target", "all", "--dry-run", "--json"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertTrue(payload["ok"])
+        self.assertTrue(any("fuzz_tool.mojo" in tok for tok in payload["build_cmd"]))
+
+        # Verify Pure-Mojo FLIP passes on identical golden PNG and fails on mismatched golden PNGs
+        spark = ROOT / "tests" / "golden" / "shots" / "flint_spark.png"
+        studio = ROOT / "tests" / "golden" / "shots" / "flint_studio.png"
+        if spark.is_file() and studio.is_file():
+            ok_res = subprocess.run(
+                ["bash", str(TOOLS / "qualify_graphics.sh"), "--verify-pair", str(spark), str(spark), "--flip-limit", "0.02"],
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(ok_res.returncode, 0, ok_res.stdout + ok_res.stderr)
+            self.assertIn("mean_flip=0.0", ok_res.stdout)
+
+            with tempfile.TemporaryDirectory(prefix="flint-flip-diff-") as td:
+                heatmap = Path(td) / "diff.png"
+                bad_res = subprocess.run(
+                    [
+                        "bash",
+                        str(TOOLS / "qualify_graphics.sh"),
+                        "--verify-pair",
+                        str(spark),
+                        str(studio),
+                        "--flip-limit",
+                        "0.01",
+                        "--heatmap",
+                        str(heatmap),
+                    ],
+                    cwd=str(ROOT),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(bad_res.returncode, 0, "Divergent golden PNGs must fail FLIP check")
+                self.assertTrue(heatmap.is_file(), "FLIP failure must write Magma heatmap PNG")
+
+
+if __name__ == "__main__":
+    unittest.main()

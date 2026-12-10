@@ -299,6 +299,73 @@ from flint.core.math import Vec3
 from flint.sketch._objects_bridge import SketchObjectsBridge, StageHit
 
 
+# BEGIN GENERATED SKETCH BRIDGE V6 (tools/gen_sketch_bridge.py)
+@fieldwise_init
+struct GuestStreamingStats(Copyable, ImplicitlyCopyable, Movable):
+    """POD mirror of `StageStreamingStats` returned across `SketchHostBridgeV6Ext`."""
+
+    var tileset_count: Int
+    var virtual_mesh_count: Int
+    var resident_tile_count: Int
+    var resident_cluster_count: Int
+    var total_tile_loads: Int
+    var total_tile_evictions: Int
+    var total_cluster_loads: Int
+    var total_cluster_evictions: Int
+    var bytes_resident: Int
+    var active_draw_meshes: Int
+    var last_cut_frame: Int
+
+    def __init__(out self):
+        self.tileset_count = 0
+        self.virtual_mesh_count = 0
+        self.resident_tile_count = 0
+        self.resident_cluster_count = 0
+        self.total_tile_loads = 0
+        self.total_tile_evictions = 0
+        self.total_cluster_loads = 0
+        self.total_cluster_evictions = 0
+        self.bytes_resident = 0
+        self.active_draw_meshes = 0
+        self.last_cut_frame = 0
+
+
+@fieldwise_init
+struct SketchHostBridgeV6Ext(Copyable, ImplicitlyCopyable, Movable):
+    """Auto-generated v6 C-ABI vtable extension closing Stage3D <-> guest parity gaps."""
+
+    var set_hdri: def(Int, Pointer[UInt8, ImmutAnyOrigin], Int, Float32, Float32, Int32) thin abi("C") -> Int32
+    var set_clouds: def(Int, Float32, Vec3, Float32) thin abi("C") -> Int32
+    var set_path_tracer: def(Int, Int32, Int, Int, Float32, Float32, Float32) thin abi("C") -> Int32
+    var add_3dtiles_tileset: def(Int, Pointer[UInt8, ImmutAnyOrigin], Int, Float32, Int) thin abi("C") -> Int
+    var add_virtual_mesh: def(Int, Pointer[UInt8, ImmutAnyOrigin], Int, Int, Float32) thin abi("C") -> Int
+    var streaming_stats: def(Int, Pointer[GuestStreamingStats, MutAnyOrigin]) thin abi("C") -> None
+    var streaming_loaded_mesh_ids: def(Int, Pointer[Int, MutAnyOrigin], Int) thin abi("C") -> Int
+    var resident_cluster_ids: def(Int, Int, Pointer[Int, MutAnyOrigin], Int) thin abi("C") -> Int
+    var clear: def(Int) thin abi("C") -> None
+    var set_cdl_grade: def(Int, Vec3, Vec3, Vec3, Int32) thin abi("C") -> None
+    var set_lut3d_preset: def(Int, Pointer[UInt8, ImmutAnyOrigin], Int, Float32) thin abi("C") -> Int
+    var clear_lut3d: def(Int) thin abi("C") -> None
+    var export_flscn: def(Int, Pointer[UInt8, ImmutAnyOrigin], Int) thin abi("C") -> Int32
+    var export_web_tweaks_json: def(Int, Pointer[UInt8, MutAnyOrigin], Int) thin abi("C") -> Int
+    var enable_audio: def(Int, Int32, Int, Int) thin abi("C") -> Int32
+    var play_cycles: def(Int, Pointer[UInt8, ImmutAnyOrigin], Int, Float32, Int) thin abi("C") -> Int
+    var set_room_convolution: def(Int, Float32, Float32, Float32) thin abi("C") -> Int32
+    var hotswap_surface_shader_spirv: def(
+        Int,
+        Pointer[UInt8, ImmutAnyOrigin],
+        Int,
+        Int,
+        Pointer[UInt32, ImmutAnyOrigin],
+        Int,
+        Pointer[UInt32, ImmutAnyOrigin],
+        Int,
+    ) thin abi("C") -> Int32
+    var set_surface_shader_params_by_id: def(Int, Int, Pointer[Float32, ImmutAnyOrigin]) thin abi("C") -> Int32
+    var clear_foliage_field: def(Int) thin abi("C") -> None
+# END GENERATED SKETCH BRIDGE V6
+
+
 @always_inline
 def _abi_mix64(h: UInt64, v: UInt64) -> UInt64:
     return (h ^ v) * UInt64(0x100000001B3)
@@ -311,6 +378,8 @@ def compute_sketch_abi_layout_hash() -> UInt64:
     h = _abi_mix64(h, UInt64(SKETCH_HOST_API_MAGIC))
     h = _abi_mix64(h, UInt64(SKETCH_HOST_API_VERSION))
     h = _abi_mix64(h, UInt64(size_of[SketchHostBridge]()))
+    h = _abi_mix64(h, UInt64(size_of[SketchHostBridgeV6Ext]()))
+    h = _abi_mix64(h, UInt64(size_of[GuestStreamingStats]()))
     h = _abi_mix64(h, UInt64(size_of[SketchObjectsBridge]()))
     h = _abi_mix64(h, UInt64(size_of[GuestMeshSpan]()))
     h = _abi_mix64(h, UInt64(size_of[GuestMaterialDesc]()))
@@ -469,6 +538,7 @@ struct SketchHostBridge(Copyable, ImplicitlyCopyable, Movable):
         Pointer[UInt8, ImmutAnyOrigin],
         Int,
     ) thin abi("C") -> Int
+    var v6_ext: SketchHostBridgeV6Ext
 
     @always_inline
     def is_valid(self) -> Bool:

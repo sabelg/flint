@@ -42,6 +42,12 @@ read_flint_toml_value() {
     local key="$3"
     local skip_empty="${4:-0}"
     [[ -f "$file" ]] || return 1
+    if command -v python3 >/dev/null 2>&1 && [[ -f "${ROOT}/tools/flint_cli.py" ]]; then
+        local py_args=("${ROOT}/tools/flint_cli.py" "toml-get" "$file" "$section" "$key")
+        [[ "$skip_empty" == "1" ]] && py_args+=("--skip-empty")
+        python3 "${py_args[@]}"
+        return $?
+    fi
     awk -v sec="[$section]" -v k="$key" -v skip_empty="$skip_empty" '
         function strip_toml_comment(s,    i, n, ch, q, esc, sq) {
             sq = sprintf("%c", 39)
@@ -186,7 +192,7 @@ compute_opt_tag() {
         stamp_sig="$(sha256sum "$stamp_file" 2>/dev/null | awk '{print substr($1, 1, 16)}' || true)"
         [[ -n "$stamp_sig" ]] || stamp_sig="present"
     fi
-    local opt_tag="${opt}|relinc_v1|werror=${FLINT_WERROR:-1}|fp=${FLINT_DETERMINISTIC_FP:-1}|strip=${FLINT_STRIP_SOURCE_PATHS:-0}"
+    local opt_tag="${opt}|relinc_v2|werror=${FLINT_WERROR:-1}|fp=${FLINT_DETERMINISTIC_FP:-1}|strip=${FLINT_STRIP_SOURCE_PATHS:-0}|mojopkg=${FLINT_USE_MOJOPKG:-0}|gc=${FLINT_GC_SECTIONS:-0}"
     [[ "${FLINT_PACKAGE_LINE_TABLES:-0}" != 1 ]] || opt_tag+="|lines=1"
     opt_tag+="|stamp=${stamp_sig}"
     printf '%s' "$opt_tag"
@@ -206,6 +212,37 @@ is_binary_fresh() {
     prev_opt="$(cat "${out}.opt" 2>/dev/null || true)"
     [[ "$prev_opt" == "$opt_tag" ]] || return 1
     [[ "$src" -nt "$out" ]] && return 1
+
+    # v6: Transitive Mojo import-graph freshness check (invalidates only targets whose actual
+    # transitive imports changed, with safe fallback to src/-wide mtime scan if parsing fails).
+    if [[ "${FLINT_NAIVE_FRESHNESS:-0}" != "1" ]] && command -v python3 >/dev/null 2>&1 && [[ -f "${ROOT}/tools/flint_import_graph.py" ]]; then
+        local ig_args=(
+            "${ROOT}/tools/flint_import_graph.py"
+            "is-fresh"
+            "--entry" "$src"
+            "--out" "$out"
+            "--exclude-build-stamp"
+            "-I" "${ROOT}/src"
+        )
+        if [[ "$extra_inc" == "__DEFAULT_TESTS__" ]]; then
+            ig_args+=("-I" "${ROOT}/tests")
+        elif [[ -n "$extra_inc" && -d "$extra_inc" ]]; then
+            ig_args+=("-I" "$extra_inc")
+        fi
+        local pkg_dir
+        for pkg_dir in "${CALLER_PWD}/.flint/packages" "${ROOT}/.flint/packages"; do
+            [[ -d "$pkg_dir" ]] && ig_args+=("-I" "$pkg_dir")
+        done
+        local ig_rc=0
+        python3 "${ig_args[@]}" >/dev/null 2>&1 || ig_rc=$?
+        if [[ "$ig_rc" -eq 0 ]]; then
+            return 0
+        elif [[ "$ig_rc" -eq 1 ]]; then
+            return 1
+        fi
+        # Exit code >= 2 indicates parse/resolution error: fall through to conservative scan.
+    fi
+
     local hit
     hit="$(find "${ROOT}/src" -name '*.mojo' ! -name 'build_stamp.mojo' -newer "$out" -print -quit 2>/dev/null || true)"
     [[ -n "$hit" ]] && return 1
@@ -255,7 +292,17 @@ compile_mojo() {
     if [[ "${FLINT_WERROR:-1}" != "0" ]]; then
         werror_args=("--Werror")
     fi
-    local inc_args=("-I" "src")
+    local inc_args=()
+    if [[ "${FLINT_USE_MOJOPKG:-0}" == "1" && -d "${ROOT}/build/pkgs" ]]; then
+        local has_pkg=0
+        if compgen -G "${ROOT}/build/pkgs/*.mojoc" >/dev/null 2>&1 || compgen -G "${ROOT}/build/pkgs/*.mojopkg" >/dev/null 2>&1; then
+            has_pkg=1
+        fi
+        if [[ "$has_pkg" -eq 1 ]]; then
+            inc_args+=("-I" "build/pkgs")
+        fi
+    fi
+    inc_args+=("-I" "src")
     if [[ "$extra_inc" == "__DEFAULT_TESTS__" ]]; then
         inc_args+=("-I" "tests")
     elif [[ -n "$extra_inc" ]]; then
@@ -291,7 +338,11 @@ compile_mojo() {
     fi
     local debug_args=()
     [[ "${FLINT_PACKAGE_LINE_TABLES:-0}" != 1 ]] || debug_args=(-g1)
-    if ! "$MOJO_BIN" build "$build_src" "${debug_args[@]}" -o "$tmp" "${inc_args[@]}" "$opt" "${fp_args[@]}" "${werror_args[@]}"; then
+    local linker_args=()
+    if [[ "${FLINT_GC_SECTIONS:-0}" == "1" ]]; then
+        linker_args+=("-Xlinker" "--gc-sections")
+    fi
+    if ! "$MOJO_BIN" build "$build_src" "${debug_args[@]}" -o "$tmp" "${inc_args[@]}" "$opt" "${fp_args[@]}" "${werror_args[@]}" "${linker_args[@]}"; then
         rm -rf "$stage_dir"
         return 1  # also when called from an `if`, where `set -e` does not stop us
     fi
@@ -303,6 +354,142 @@ compile_mojo() {
     mv -f "$tmp" "$out"
     mv -f "$opt_tmp" "${out}.opt"
     rm -rf "$stage_dir"
+}
+
+# Layered `.mojoc`/`.mojopkg` precompilation cache (`bash tools/flint.sh pkg-cache`).
+# Precompiles core Flint subsystem layers into `build/pkgs/<layer>.mojoc` (with `.mojopkg` symlinks)
+# using Mojo 1.2's `mojo precompile` (or `mojo package` on older CLIs).
+cmd_pkg_cache() {
+    resolve_mojo
+    write_build_stamp "$MOJO_BIN"
+    local pkg_root="${ROOT}/build/pkgs"
+    local stage_root="${pkg_root}/.stage"
+    local layers=()
+    local clean_first=0
+    local verify_only=0
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --clean) clean_first=1; shift ;;
+            --verify) verify_only=1; shift ;;
+            -h|--help)
+                echo "Usage: bash tools/flint.sh pkg-cache [core|assets|physics|audio|render|studio ...] [--clean] [--verify]"
+                echo "  Precompiles layered Flint subsystem packages into build/pkgs/*.mojoc (+ *.mojopkg symlinks)."
+                return 0
+                ;;
+            *) layers+=("$1"); shift ;;
+        esac
+    done
+    if [[ "${#layers[@]}" -eq 0 ]]; then
+        layers=(core assets physics audio render studio)
+    fi
+    if [[ "$clean_first" -eq 1 ]]; then
+        rm -rf "$pkg_root"
+    fi
+    mkdir -p "$pkg_root" "$stage_root"
+
+    local mojo_sub="precompile"
+    local ext="mojoc"
+    if ! "$MOJO_BIN" precompile --help >/dev/null 2>&1; then
+        if "$MOJO_BIN" package --help >/dev/null 2>&1; then
+            mojo_sub="package"
+            ext="mojopkg"
+        else
+            echo "[Flint PkgCache] ERROR: Installed mojo binary supports neither 'precompile' nor 'package'." >&2
+            return 1
+        fi
+    fi
+
+    local mojo_ver
+    mojo_ver="$("$MOJO_BIN" --version 2>/dev/null | head -n 1 || echo "unknown")"
+    local built=0 skipped=0 failed=0
+    local layer
+    for layer in "${layers[@]}"; do
+        local src_dir="${ROOT}/src/flint/${layer}"
+        if [[ ! -d "$src_dir" ]]; then
+            echo "[Flint PkgCache] WARN: unknown layer '${layer}' (${src_dir} missing); skipping." >&2
+            continue
+        fi
+        local out_pkg="${pkg_root}/${layer}.${ext}"
+        local out_alias="${pkg_root}/${layer}.mojopkg"
+        if [[ "$verify_only" -eq 1 ]]; then
+            if [[ -s "$out_pkg" ]]; then
+                echo "[Flint PkgCache] [OK]   ${layer} -> ${out_pkg#${ROOT}/} ($(stat -c%s "$out_pkg" 2>/dev/null || echo 0) bytes)"
+            else
+                echo "[Flint PkgCache] [MISS] ${layer} (${out_pkg#${ROOT}/})"
+                failed=$((failed + 1))
+            fi
+            continue
+        fi
+
+        # Check freshness of all non-wasm .mojo files in this layer.
+        local fresh=0
+        if [[ -s "$out_pkg" && "${FLINT_FORCE_BUILD:-0}" != "1" ]]; then
+            local newer
+            newer="$(find "$src_dir" -maxdepth 1 -name '*.mojo' ! -name '*wasm*' ! -name 'build_stamp.mojo' -newer "$out_pkg" -print -quit 2>/dev/null || true)"
+            [[ -z "$newer" ]] && fresh=1
+        fi
+        if [[ "$fresh" -eq 1 ]]; then
+            echo "[Flint PkgCache] Up-to-date: ${out_pkg#${ROOT}/}"
+            skipped=$((skipped + 1))
+            continue
+        fi
+
+        local lstage="${stage_root}/${layer}"
+        rm -rf "$lstage"
+        mkdir -p "$lstage"
+        local f
+        for f in "$src_dir"/*.mojo; do
+            [[ -f "$f" ]] || continue
+            [[ "$(basename "$f")" == *wasm* ]] && continue
+            ln -sf "$f" "${lstage}/$(basename "$f")"
+        done
+        if [[ ! -e "${lstage}/__init__.mojo" ]]; then
+            printf '"""Flint precompiled %s layer package."""\n' "$layer" > "${lstage}/__init__.mojo"
+        fi
+        local tmp_pkg="${pkg_root}/.${layer}.tmp.${ext}"
+        rm -f "$tmp_pkg"
+        echo "[Flint PkgCache] Precompiling layer '${layer}' -> build/pkgs/${layer}.${ext} ..."
+        if "$MOJO_BIN" "$mojo_sub" "$lstage" -I "${ROOT}/src" -o "$tmp_pkg" >/dev/null 2>&1; then
+            mv -f "$tmp_pkg" "$out_pkg"
+            if [[ "$ext" != "mojopkg" ]]; then
+                ln -sf "${layer}.${ext}" "$out_alias"
+            fi
+            built=$((built + 1))
+            echo "[Flint PkgCache] Cached ${out_pkg#${ROOT}/} ($(stat -c%s "$out_pkg" 2>/dev/null || echo 0) bytes)"
+        else
+            rm -f "$tmp_pkg"
+            echo "[Flint PkgCache] Note: layer '${layer}' requires source-mode elaboration (skipped .${ext} cache)."
+            failed=$((failed + 1))
+        fi
+    done
+
+    if [[ "$verify_only" -eq 1 ]]; then
+        [[ "$failed" -eq 0 ]]
+        return $?
+    fi
+
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - "$pkg_root" "$mojo_ver" "${layers[@]}" <<'PY'
+import json, pathlib, sys
+pkg_root = pathlib.Path(sys.argv[1])
+mojo_ver = sys.argv[2]
+layers = sys.argv[3:]
+entries = {}
+for layer in layers:
+    for ext in ("mojoc", "mojopkg"):
+        p = pkg_root / f"{layer}.{ext}"
+        if p.is_file():
+            entries[layer] = {"file": p.name, "bytes": p.stat().st_size}
+            break
+(pkg_root / "manifest.json").write_text(
+    json.dumps({"mojo_version": mojo_ver, "layers": entries}, indent=2) + "\n",
+    encoding="utf-8",
+)
+PY
+    fi
+    echo "[Flint PkgCache] Done (built=${built}, up_to_date=${skipped}, source_fallback=${failed})."
+    return 0
 }
 
 write_build_stamp() {
@@ -518,9 +705,9 @@ cmd_build() {
         fi
     fi
     if [[ "$target" == "all" || "$target" == "test" || "$target" == "unit" ]]; then
-        build_srcs+=("${ROOT}/tests/test_flint.mojo" "${ROOT}/tests/test_embedded_ide.mojo" "${ROOT}/tests/test_hygiene_and_cooker.mojo")
-        build_outs+=("${ROOT}/build/flint-test" "${ROOT}/build/flint-embedded-ide-test" "${ROOT}/build/flint-hygiene-cooker-test")
-        build_labels+=("tests/test_flint.mojo -> build/flint-test" "tests/test_embedded_ide.mojo -> build/flint-embedded-ide-test" "tests/test_hygiene_and_cooker.mojo -> build/flint-hygiene-cooker-test")
+        build_srcs+=("${ROOT}/tests/test_flint.mojo" "${ROOT}/tests/test_embedded_ide.mojo" "${ROOT}/tests/test_hygiene_and_cooker.mojo" "${ROOT}/tests/test_flint_v6_build_dx_ci.mojo")
+        build_outs+=("${ROOT}/build/flint-test" "${ROOT}/build/flint-embedded-ide-test" "${ROOT}/build/flint-hygiene-cooker-test" "${ROOT}/build/flint-v6-build-dx-ci-test")
+        build_labels+=("tests/test_flint.mojo -> build/flint-test" "tests/test_embedded_ide.mojo -> build/flint-embedded-ide-test" "tests/test_hygiene_and_cooker.mojo -> build/flint-hygiene-cooker-test" "tests/test_flint_v6_build_dx_ci.mojo -> build/flint-v6-build-dx-ci-test")
     fi
     if [[ "$target" == "all" || "$target" == "test" || "$target" == "e2e" ]]; then
         build_srcs+=("${ROOT}/tests/test_e2e.mojo")
@@ -648,6 +835,7 @@ CORE_TEST_SUITES=(
     test_flint
     test_embedded_ide
     test_hygiene_and_cooker
+    test_flint_v6_build_dx_ci
     test_e2e
     test_cycles
 )
@@ -853,6 +1041,8 @@ cmd_test() {
         "${ROOT}/build/flint-embedded-ide-test"
         echo "[Flint] Running Flint Hygiene & Cooker test suite..."
         "${ROOT}/build/flint-hygiene-cooker-test"
+        echo "[Flint] Running Flint v6 Build/DX/CI test suite..."
+        "${ROOT}/build/flint-v6-build-dx-ci-test"
     elif [[ "$sub" == "v5" ]]; then
         cmd_build v5
         run_v5_suites
@@ -901,6 +1091,8 @@ cmd_test() {
         "${ROOT}/build/flint-embedded-ide-test"
         echo "[Flint] Running Flint Hygiene & Cooker test suite..."
         "${ROOT}/build/flint-hygiene-cooker-test"
+        echo "[Flint] Running Flint v6 Build/DX/CI test suite..."
+        "${ROOT}/build/flint-v6-build-dx-ci-test"
         echo "[Flint] Running Flint Engine E2E test suite..."
         "${ROOT}/build/flint-e2e"
         run_v5_suites
@@ -1222,6 +1414,10 @@ cmd_mcp() {
 }
 
 cmd_doctor() {
+    if command -v python3 >/dev/null 2>&1 && [[ -f "${ROOT}/tools/flint_cli.py" ]]; then
+        python3 "${ROOT}/tools/flint_cli.py" doctor "$@"
+        return $?
+    fi
     echo "============================================================"
     echo " FLINT ENGINE ENVIRONMENT DOCTOR (Pure Mojo 1.2)"
     echo "============================================================"
@@ -1736,15 +1932,43 @@ remote_capture() (
 
 # Index split debug files by the installed (stripped) ELF's exact SHA-256.
 archive_package_symbols() (
-    local elf="$1" archive="$2" stage sha
+    local elf="$1" archive="$2" mode="${3:-exec}" stage sha
     stage="$(mktemp -- "$archive/.flint-symbols-XXXXXX")" || return 1
     trap 'rm -f -- "$stage"' EXIT
     objcopy --only-keep-debug "$elf" "$stage" || return 1
     chmod 0600 -- "$stage" || return 1
-    objcopy --strip-debug "$elf" || return 1
+    if [[ "$mode" == "shared" ]]; then
+        objcopy --strip-unneeded "$elf" || return 1
+    else
+        objcopy --strip-all "$elf" || return 1
+    fi
     sha="$(sha256sum -- "$elf" | cut -d' ' -f1)" || return 1
     mv -f -- "$stage" "$archive/$sha.debug"
 )
+
+report_elf_size_budget() {
+    local elf="$1"
+    local max_mb="${2:-${FLINT_MAX_BINARY_MB:-128}}"
+    local strict="${3:-${FLINT_STRICT_BINARY_BUDGET:-0}}"
+    [[ -f "$elf" ]] || return 0
+    local bytes
+    bytes="$(stat -c%s "$elf" 2>/dev/null || wc -c < "$elf")"
+    local mb_text
+    mb_text="$(awk -v b="$bytes" 'BEGIN { printf "%.2f", b / (1024 * 1024) }')"
+    echo "[Flint Package] ELF binary size: ${mb_text} MiB (${bytes} bytes; budget: ${max_mb} MiB) -> $(basename "$elf")"
+    if command -v size >/dev/null 2>&1; then
+        size "$elf" 2>/dev/null | sed 's/^/[Flint Package]   /' || true
+    fi
+    local max_bytes=$(( max_mb * 1024 * 1024 ))
+    if (( bytes > max_bytes )); then
+        if [[ "$strict" == "1" ]]; then
+            echo "[Flint Package] ERROR: ELF binary size ${mb_text} MiB exceeds budget of ${max_mb} MiB." >&2
+            return 1
+        fi
+        echo "[Flint Package] WARN: ELF binary size ${mb_text} MiB exceeds soft budget of ${max_mb} MiB (set FLINT_STRICT_BINARY_BUDGET=1 to enforce)." >&2
+    fi
+    return 0
+}
 
 cmd_package() {
     local out_dir=""
@@ -1753,15 +1977,21 @@ cmd_package() {
     local assets_explicit=0
     local proj_name=""
     local loose_assets=0 profile="" platform=linux opt=-O3 symbols_dir="" line_tables=0
+    local strip_release=1 max_binary_mb="${FLINT_MAX_BINARY_MB:-128}" strict_budget="${FLINT_STRICT_BINARY_BUDGET:-0}"
     local profile_section=""
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
             -h|--help)
-                echo "Usage: bash tools/flint.sh package [out_dir] [--profile NAME | --list-profiles] [--out <dir>] [--target <spark|world|studio|cycles|kms|kms3d|path.mojo>] [--assets <dir>] [--name <name>] [--loose-assets] [--symbols <private-dir>]"
-                echo "  Builds a self-contained release bundle (bin/, lib/, assets.flpk, flint.toml, MANIFEST.txt, run.sh)."
+                echo "Usage: bash tools/flint.sh package [out_dir] [--profile NAME | --list-profiles] [--out <dir>] [--target <spark|world|studio|cycles|kms|kms3d|path.mojo>] [--assets <dir>] [--name <name>] [--loose-assets] [--symbols <private-dir>] [--no-strip] [--max-binary-mb <N>]"
+                echo "  Builds a self-contained stripped release bundle (bin/, lib/, assets.flpk, flint.toml, MANIFEST.txt, run.sh)."
                 return 0
                 ;;
+            --no-strip)
+                strip_release=0; shift ;;
+            --max-binary-mb)
+                [[ $# -ge 2 && "$2" =~ ^[0-9]+$ ]] || { echo "--max-binary-mb requires an integer MiB limit" >&2; return 1; }
+                max_binary_mb="$2"; strict_budget=1; shift 2 ;;
             --symbols)
                 [[ $# -ge 2 && -n "$2" ]] || { echo "--symbols requires a directory" >&2; return 1; }
                 symbols_dir="$2"; shift 2 ;;
@@ -1937,7 +2167,7 @@ cmd_package() {
 
     echo "[Flint Package] Building ${proj_name} (${src}) ..."
     mkdir -p "$(dirname "$build_bin")"
-    FLINT_WERROR="$eff_werror" FLINT_DETERMINISTIC_FP="$eff_det_fp" FLINT_STRIP_SOURCE_PATHS="$((1 - line_tables))" FLINT_PACKAGE_LINE_TABLES="$line_tables" \
+    FLINT_WERROR="$eff_werror" FLINT_DETERMINISTIC_FP="$eff_det_fp" FLINT_STRIP_SOURCE_PATHS="$((1 - line_tables))" FLINT_PACKAGE_LINE_TABLES="$line_tables" FLINT_GC_SECTIONS=1 \
         compile_mojo "$src" "$build_bin" "$opt" "$extra_inc" || return 1
 
     cp -f "$build_bin" "${out_dir}/bin/${proj_name}"
@@ -1995,11 +2225,24 @@ cmd_package() {
     fi
 
     if [[ "$line_tables" == 1 ]]; then
-        archive_package_symbols "$out_dir/bin/$proj_name" "$symbols_dir" || return 1
+        archive_package_symbols "$out_dir/bin/$proj_name" "$symbols_dir" exec || return 1
         if [[ "$gameplay_bundled" == 1 ]]; then
-            archive_package_symbols "$out_dir/lib/gameplay.so" "$symbols_dir" || return 1
+            archive_package_symbols "$out_dir/lib/gameplay.so" "$symbols_dir" shared || return 1
+        fi
+    elif [[ "$strip_release" == 1 ]]; then
+        if command -v objcopy >/dev/null 2>&1; then
+            objcopy --strip-all "$out_dir/bin/$proj_name" || return 1
+            if [[ "$gameplay_bundled" == 1 ]]; then
+                objcopy --strip-unneeded "$out_dir/lib/gameplay.so" || return 1
+            fi
+        elif command -v strip >/dev/null 2>&1; then
+            strip --strip-all "$out_dir/bin/$proj_name" || return 1
+            if [[ "$gameplay_bundled" == 1 ]]; then
+                strip --strip-unneeded "$out_dir/lib/gameplay.so" || return 1
+            fi
         fi
     fi
+    report_elf_size_budget "$out_dir/bin/$proj_name" "$max_binary_mb" "$strict_budget" || return 1
 
     local has_flpk=0
     local packed_flpk="${out_dir}/${pack_output_name}"
@@ -2282,8 +2525,13 @@ cmd_new() (
         echo "Usage: tools/flint.sh new <target_directory>" >&2
         exit 1
     fi
+    shift
     if [[ "$dest" != /* ]]; then
         dest="${CALLER_PWD}/${dest}"
+    fi
+    if [[ -e "$dest" && ! -d "$dest" ]]; then
+        echo "[Flint] Target path exists and is not a directory: $dest" >&2
+        return 1
     fi
     mkdir -p -- "$dest"
     local scaffold_lock scaffold_path
@@ -2301,1008 +2549,18 @@ cmd_new() (
             return 1
         fi
     done
-    set -o noclobber
-    mkdir -p -- "${dest}/src" "${dest}/assets" "${dest}/tools"
-    local abs_dest app_name safe_app_name engine_commit
-    abs_dest="$(cd "$dest" && pwd)"
-    app_name="$(basename "$abs_dest")"
-    safe_app_name="$(printf '%s' "$app_name" | sed 's/[&/\\]/\\&/g')"
-    engine_commit="dev"
-    if git -C "$ROOT" rev-parse --short HEAD >/dev/null 2>&1; then
-        engine_commit="$(git -C "$ROOT" rev-parse --short HEAD)"
-    elif [[ -f "${ROOT}/src/flint/core/build_stamp.mojo" ]]; then
-        engine_commit="$(awk -F'"' '/BUILD_COMMIT/{print $2; exit}' "${ROOT}/src/flint/core/build_stamp.mojo" || echo "dev")"
-    fi
 
-    cat > "${abs_dest}/flint.toml" <<EOF
-[project]
-name = "${app_name}"
-version = "0.1.0"
-entry = "src/main.mojo"
-entry_scene = "assets/main.flscn"
-gameplay_entry = "src/gameplay.mojo"
-gameplay_output = "build/gameplay.so"
-
-[engine]
-flint_version = "5.0.0+${engine_commit}"
-deterministic_fp = true
-werror = true
-
-[window]
-title = "${app_name}"
-width = 1280
-height = 720
-vsync = true
-
-[physics]
-fixed_hz = 60
-
-[net]
-tick_hz = 60
-max_rollback_ticks = 8
-mtu_bytes = 1180
-
-[assets]
-pack_output = "build/assets.flpk"
-
-[agent]
-# The AI agent behind Flint Studio's Agents panel: any ACP agent command. Left unset, Studio
-# starts the first one on PATH (claude-agent-acp, claude-code-acp, gemini --experimental-acp,
-# codex-acp, opencode acp). FLINT_AGENT overrides this; FLINT_AGENT=off turns agents off.
-# command = "claude-agent-acp"
-EOF
-
-    cat > "${abs_dest}/assets/main.flscn" <<'EOF'
-{
-  "format": "flscn",
-  "version": 2,
-  "name": "main",
-  "entities": [
-    {
-      "slot": 0,
-      "parent": -1,
-      "components": {
-        "LocalTransform": {"translation": [0.0, -0.5, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [16.0, 1.0, 16.0]},
-        "GlobalTransform": {"translation": [0.0, -0.5, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [16.0, 1.0, 16.0]},
-        "RigidBodyComponent": {"motion_mode": 0, "mass": 0.0, "can_sleep": true},
-        "ColliderComponent": {"shape": 2, "half_extents": [8.0, 0.5, 8.0], "is_trigger": false},
-        "MeshRendererComponent": {"mesh_id": 0, "material_id": 0, "cast_shadows": true, "visible": true},
-        "MaterialOverrideComponent": {"material_id": 0, "base_color": [0.18, 0.24, 0.34], "roughness": 0.82, "metallic": 0.05, "enabled": true},
-        "StudioEntityMetaComponent": {"name": "Ground", "enabled": true}
-      }
-    },
-    {
-      "slot": 1,
-      "parent": -1,
-      "components": {
-        "LocalTransform": {"translation": [0.0, 1.2, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.1, 1.1, 1.1]},
-        "GlobalTransform": {"translation": [0.0, 1.2, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.1, 1.1, 1.1]},
-        "RigidBodyComponent": {"motion_mode": 2, "mass": 1.0, "can_sleep": true},
-        "ColliderComponent": {"shape": 2, "half_extents": [0.55, 0.55, 0.55], "is_trigger": false},
-        "MeshRendererComponent": {"mesh_id": 0, "material_id": 0, "cast_shadows": true, "visible": true},
-        "MaterialOverrideComponent": {"material_id": 0, "base_color": [0.95, 0.58, 0.16], "roughness": 0.28, "metallic": 0.25, "enabled": true},
-        "StudioEntityMetaComponent": {"name": "Cube", "enabled": true}
-      }
-    },
-    {
-      "slot": 2,
-      "parent": -1,
-      "components": {
-        "LocalTransform": {"translation": [6.0, 3.6, 6.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0]},
-        "GlobalTransform": {"translation": [6.0, 3.6, 6.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0]},
-        "CameraComponent": {"fov_y_deg": 55.0, "near_z": 0.10, "far_z": 250.0, "exposure": 1.0, "active": true, "look_target_offset": [-6.0, -2.6, -6.0]},
-        "AudioListenerComponent": {"active": true},
-        "StudioEntityMetaComponent": {"name": "MainCamera", "enabled": true}
-      }
-    },
-    {
-      "slot": 3,
-      "parent": -1,
-      "components": {
-        "LocalTransform": {"translation": [4.0, 6.0, 4.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0]},
-        "GlobalTransform": {"translation": [4.0, 6.0, 4.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0]},
-        "PointLightComponent": {"radiance": [12.0, 10.0, 8.0], "radius": 28.0, "enabled": true},
-        "StudioEntityMetaComponent": {"name": "PointLight", "enabled": true}
-      }
-    },
-    {
-      "slot": 4,
-      "parent": -1,
-      "components": {
-        "LocalTransform": {"translation": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0]},
-        "GlobalTransform": {"translation": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0]},
-        "EnvironmentComponent": {"sun_dir": [0.378803, 0.797480, -0.458551], "sun_radiance": [3.2, 3.0, 2.7], "exposure": 1.0, "ibl_intensity": 1.0, "turbidity": 2.5, "enabled": true},
-        "StudioEntityMetaComponent": {"name": "Environment", "enabled": true}
-      }
-    }
-  ]
-}
-EOF
-
-    cat > "${abs_dest}/pixi.toml" <<EOF
-[workspace]
-name = "${app_name}"
-version = "0.1.0"
-description = "Pure-Mojo 1.2 standalone game powered by Flint Engine v5"
-channels = ["https://conda.modular.com/max", "conda-forge"]
-platforms = ["linux-64", "linux-aarch64"]
-
-[dependencies]
-mojo = ">=1.2.0,<1.3"
-
-[tasks]
-play = "bash tools/run.sh"
-EOF
-
-    cat > "${abs_dest}/.gitignore" <<'EOF'
-build/
-dist/
-.pixi/
-*.flpk
-*.flcook
-*.png
-EOF
-
-    sed "s/__FLINT_APP_NAME__/${safe_app_name}/g" > "${abs_dest}/README.md" <<'EOF'
-# __FLINT_APP_NAME__
-
-Standalone Pure-Mojo 1.2 game project powered by **Flint Engine v5**.
-
-## Quick Start
-- Interactive run: `FLINT_ROOT=/path/to/flint bash tools/run.sh`
-- Headless smoke test: `FLINT_ROOT=/path/to/flint bash tools/run.sh --headless-smoke`
-- Headless PNG shot: `FLINT_ROOT=/path/to/flint bash tools/run.sh --shots --out build/shots/__FLINT_APP_NAME__.png`
-- Pack assets: `bash /path/to/flint/tools/flint.sh pack`
-- Live preview: `bash /path/to/flint/tools/flint.sh preview .`
-- Release bundle: `bash /path/to/flint/tools/flint.sh package`
-
-## Configuration
-Edit `flint.toml` to configure `[project]`, `[engine]`, `[window]`, `[physics]`, `[net]`, and `[assets]`.
-EOF
-
-    cat > "${abs_dest}/tools/run.sh" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-APP_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-FLINT_ROOT="${FLINT_ROOT:-}"
-if [[ -z "$FLINT_ROOT" ]]; then
-    for cand in "${APP_ROOT}/../flint" "${HOME}/flint"; do
-        if [[ -d "${cand}/src/flint" ]]; then
-            FLINT_ROOT="$cand"
-            break
-        fi
+    local has_template=0
+    local arg
+    for arg in "$@"; do
+        [[ "$arg" == "--template" || "$arg" == "-t" || "$arg" == --template=* ]] && has_template=1
     done
-fi
-if [[ -z "$FLINT_ROOT" || ! -d "${FLINT_ROOT}/src/flint" ]]; then
-    echo "[Flint] ERROR: Set FLINT_ROOT=/path/to/flint before running." >&2
-    exit 1
-fi
-mkdir -p "${APP_ROOT}/build"
-
-MOJO_BIN="${MOJO:-}"
-if [[ -z "$MOJO_BIN" ]]; then
-    if [[ -x "${APP_ROOT}/.pixi/envs/default/bin/mojo" ]]; then
-        PFX="${APP_ROOT}/.pixi/envs/default"
-        export MOJO_PREFIX="$PFX"
-        export MODULAR_HOME="${PFX}/share/max"
-        export LD_LIBRARY_PATH="${PFX}/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-        MOJO_BIN="${PFX}/bin/mojo"
-    elif [[ -x "${FLINT_ROOT}/.pixi/envs/default/bin/mojo" ]]; then
-        PFX="${FLINT_ROOT}/.pixi/envs/default"
-        export MOJO_PREFIX="$PFX"
-        export MODULAR_HOME="${PFX}/share/max"
-        export LD_LIBRARY_PATH="${PFX}/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-        MOJO_BIN="${PFX}/bin/mojo"
-    else
-        MOJO_BIN="mojo"
-    fi
-fi
-
-_read_toml() {
-    local sec="[$1]" k="$2"
-    [[ -f "${APP_ROOT}/flint.toml" ]] || return 1
-    awk -v sec="$sec" -v k="$k" '
-        function strip_toml_comment(s,    i, n, ch, q, esc, sq) {
-            sq = sprintf("%c", 39)
-            n = length(s)
-            q = ""
-            esc = 0
-            for (i = 1; i <= n; i++) {
-                ch = substr(s, i, 1)
-                if (q == "") {
-                    if (ch == "#") return substr(s, 1, i - 1)
-                    if (ch == "\"" || ch == sq) { q = ch; esc = 0 }
-                } else if (q == "\"") {
-                    if (esc) esc = 0
-                    else if (ch == "\\") esc = 1
-                    else if (ch == "\"") q = ""
-                } else if (ch == sq) {
-                    q = ""
-                }
-            }
-            return s
-        }
-        BEGIN { in_sec = 0; found = 0 }
-        { gsub(/\r$/, "") }
-        /^[[:space:]]*\[/ {
-            hdr = strip_toml_comment($0); gsub(/^[[:space:]]+|[[:space:]]+$/, "", hdr)
-            in_sec = (hdr == sec); next
-        }
-        in_sec {
-            line = strip_toml_comment($0)
-            eq = index(line, "=")
-            if (eq > 0) {
-                key_part = substr(line, 1, eq - 1)
-                gsub(/^[[:space:]]+|[[:space:]]+$/, "", key_part)
-                if (key_part == k) {
-                    val = substr(line, eq + 1)
-                    gsub(/^[[:space:]]+|[[:space:]]+$/, "", val)
-                    n = length(val)
-                    q = sprintf("%c", 39)
-                    if (n >= 2 && ((substr(val, 1, 1) == "\"" && substr(val, n, 1) == "\"") || (substr(val, 1, 1) == q && substr(val, n, 1) == q))) {
-                        val = substr(val, 2, n - 2)
-                    }
-                    print val; found = 1; exit 0
-                }
-            }
-        }
-        END { if (!found) exit 1 }
-    ' "${APP_ROOT}/flint.toml"
-}
-
-PROJ_NAME="$(_read_toml project name || basename "$APP_ROOT")"
-PROJ_ENTRY="$(_read_toml project entry || echo "src/main.mojo")"
-TOML_FLINT_VER="$(_read_toml engine flint_version || true)"
-TOML_WERROR="$(_read_toml engine werror || echo "true")"
-TOML_DET_FP="$(_read_toml engine deterministic_fp || echo "true")"
-[[ -z "$PROJ_NAME" ]] && PROJ_NAME="$(basename "$APP_ROOT")"
-[[ -z "$PROJ_ENTRY" ]] && PROJ_ENTRY="src/main.mojo"
-
-_check_flint_version() {
-    local pin="$1"
-    pin="${pin#"${pin%%[![:space:]]*}"}"
-    pin="${pin%"${pin##*[![:space:]]}"}"
-    [[ -n "$pin" ]] || return 0
-    local engine_commit="dev"
-    if git -C "$FLINT_ROOT" rev-parse --short HEAD >/dev/null 2>&1; then
-        engine_commit="$(git -C "$FLINT_ROOT" rev-parse --short HEAD)"
-    elif [[ -f "${FLINT_ROOT}/src/flint/core/build_stamp.mojo" ]]; then
-        engine_commit="$(awk -F'"' '/BUILD_COMMIT/{print $2; exit}' "${FLINT_ROOT}/src/flint/core/build_stamp.mojo" || echo "dev")"
-    fi
-    local op="" rest="$pin"
-    case "$rest" in
-        ">="*|"<="*|"=="*|"~="*) op="${rest:0:2}"; rest="${rest#??}" ;;
-        ">"*|"<"*|"="*|"~"*|"^"*) op="${rest:0:1}"; rest="${rest#?}" ;;
-    esac
-    rest="${rest#"${rest%%[![:space:]]*}"}"
-    if [[ "$rest" == v* || "$rest" == V* ]]; then
-        rest="${rest#?}"
-    fi
-    local ver_part="$rest" commit_part=""
-    if [[ "$rest" == *"+"* ]]; then
-        ver_part="${rest%%+*}"
-        commit_part="${rest#*+}"
-    fi
-    ver_part="${ver_part%%-*}"
-    if [[ ! "$ver_part" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then
-        echo "[Flint] ERROR: flint_version invalid '${pin}'." >&2
-        return 1
-    fi
-    local maj="" min="0" pat="0" extra_ver=""
-    IFS='.' read -r maj min pat extra_ver <<<"$ver_part"
-    min="${min:-0}"
-    pat="${pat:-0}"
-    if [[ -z "$maj" || -n "$extra_ver" || ! "$maj" =~ ^[0-9]+$ || ! "$min" =~ ^[0-9]+$ || ! "$pat" =~ ^[0-9]+$ ]]; then
-        echo "[Flint] ERROR: flint_version invalid '${pin}'." >&2
-        return 1
-    fi
-    local eng_maj=5 eng_min=0 eng_pat=0 cmp=0
-    if (( eng_maj != 10#$maj )); then
-        if (( eng_maj > 10#$maj )); then cmp=1; else cmp=-1; fi
-    elif (( eng_min != 10#$min )); then
-        if (( eng_min > 10#$min )); then cmp=1; else cmp=-1; fi
-    elif (( eng_pat != 10#$pat )); then
-        if (( eng_pat > 10#$pat )); then cmp=1; else cmp=-1; fi
-    fi
-    local ver_ok=0
-    case "$op" in
-        ">=") if (( cmp >= 0 )); then ver_ok=1; fi ;;
-        ">")  if (( cmp > 0 )); then ver_ok=1; fi ;;
-        "<=") if (( cmp <= 0 )); then ver_ok=1; fi ;;
-        "<")  if (( cmp < 0 )); then ver_ok=1; fi ;;
-        "^"|"~"|"~=") if (( 10#$maj == eng_maj && cmp >= 0 )); then ver_ok=1; fi ;;
-        *)    if (( cmp == 0 )); then ver_ok=1; fi ;;
-    esac
-    if [[ "$ver_ok" -ne 1 ]]; then
-        echo "[Flint] ERROR: flint_version mismatch: project requires '${pin}', incompatible with Flint Engine ${eng_maj}.${eng_min}.${eng_pat}+${engine_commit}." >&2
-        return 1
-    fi
-    commit_part="${commit_part#"${commit_part%%[![:space:]]*}"}"
-    commit_part="${commit_part%"${commit_part##*[![:space:]]}"}"
-    if [[ -n "$commit_part" && "$commit_part" != "dirty" && "$engine_commit" != "dev" && "$commit_part" != "$engine_commit" ]]; then
-        echo "[Flint] ERROR: flint_version commit mismatch: project pins '${pin}', engine commit is '${engine_commit}'." >&2
-        return 1
-    fi
-    return 0
-}
-_check_flint_version "$TOML_FLINT_VER" || exit 1
-
-BUILD_FLAGS=("-O3")
-[[ "$TOML_DET_FP" != "false" ]] && BUILD_FLAGS+=("--fp-mode" "contract=off")
-[[ "$TOML_WERROR" != "false" && "${FLINT_WERROR:-1}" != "0" ]] && BUILD_FLAGS+=("--Werror")
-
-BIN="${APP_ROOT}/build/${PROJ_NAME}"
-"$MOJO_BIN" build "${APP_ROOT}/${PROJ_ENTRY}" -o "$BIN" \
-    -I "${FLINT_ROOT}/src" -I "${APP_ROOT}/src" \
-    "${BUILD_FLAGS[@]}"
-cd "$APP_ROOT"
-exec "$BIN" "$@"
-EOF
-    chmod +x "${abs_dest}/tools/run.sh"
-
-    sed "s/__FLINT_APP_NAME__/${safe_app_name}/g" > "${abs_dest}/src/main.mojo" <<'EOF'
-"""Flint Engine v5 game: __FLINT_APP_NAME__.
-
-`add_game_plugins` installs the full engine (physics, audio, animation, navigation, AI, assets and
-the Vulkan renderer that Studio uses), so the level you build in Studio is the level you ship.
-Gameplay code can live here as ECS systems, or in `src/gameplay.mojo` as a hot-reloadable `.so`
-(`tools/flint.sh gameplay-so`, reloaded live in Studio's Play mode).
-"""
-from std.ffi import external_call
-from std.math import atan2, cos, max, min, sin, sqrt
-from std.sys import argv
-from flint.app import (
-    AppConfig,
-    EngineApp,
-    FrameTime,
-    GameFlow,
-    Resource,
-    Resources,
-    STAGE_POST_UPDATE,
-    STAGE_UPDATE,
-)
-from flint.app.game_runtime import GameRuntimeConfig, add_game_plugins, register_game_codecs
-from flint.app.hot_reload import HotReloadHost
-from flint.app.settings import GameSettings
-from flint.app.window_plugin import WindowStateResource
-from flint.assets.image import write_png
-from flint.assets.server import AssetServer
-from flint.audio.server import AudioServer
-from flint.core.build_info import check_flint_version_pin
-from flint.core.jobs import JobPool
-from flint.core.log import flush_log, start_log
-from flint.core.math import Vec3
-from flint.devtools.tweaks import TweakPanel
-from flint.ecs import ParallelCommands, World, comp_hash64
-from flint.input.input_map import ACTION_BOOL, InputContext, InputMap
-from flint.input.plugin import InputStateResource
-from flint.platform.kms import on_virtual_console
-from flint.platform.os import (
-    env_flag,
-    env_value,
-    file_size,
-    get_time,
-    is_directory,
-    make_dirs,
-    parent_directory,
-    read_bytes,
-)
-from flint.render.font import SdfFont
-from flint.render.plugin import CameraComponent, RenderPluginStateResource
-from flint.render.render_world import RENDER_TIER_2_AAA_VISBUFFER_RT, ScalableRenderer
-from flint.scene import ComponentRegistry, LocalTransform
-
-
-struct GameConfig(Copyable, Movable):
-    var app_name: String
-    var entry_scene: String
-    var gameplay_output: String
-    var flint_version: String
-    var window_title: String
-    var window_width: Int
-    var window_height: Int
-    var vsync: Bool
-    var fixed_hz: Int
-    var net_tick_hz: Int
-    var net_max_rollback_ticks: Int
-    var net_mtu_bytes: Int
-    var pack_output: String
-
-    def __init__(out self):
-        self.app_name = "__FLINT_APP_NAME__"
-        self.entry_scene = "assets/main.flscn"
-        self.gameplay_output = "build/gameplay.so"
-        self.flint_version = ""
-        self.window_title = "__FLINT_APP_NAME__"
-        self.window_width = 1280
-        self.window_height = 720
-        self.vsync = True
-        self.fixed_hz = 60
-        self.net_tick_hz = 60
-        self.net_max_rollback_ticks = 8
-        self.net_mtu_bytes = 1180
-        self.pack_output = "build/assets.flpk"
-
-
-def _trim_ascii(bytes: Span[UInt8, _], start: Int, end: Int) -> String:
-    var s = start
-    var e = end
-    while s < e and (bytes[s] == 32 or bytes[s] == 9):
-        s += 1
-    while e > s and (bytes[e - 1] == 32 or bytes[e - 1] == 9 or bytes[e - 1] == 13):
-        e -= 1
-    var out = List[UInt8](capacity=max(0, e - s))
-    for i in range(s, e):
-        out.append(bytes[i])
-    return String(unsafe_from_utf8=out)
-
-
-def _unquote(text: String) -> String:
-    var b = text.as_bytes()
-    var n = len(b)
-    if n >= 2 and ((b[0] == 34 and b[n - 1] == 34) or (b[0] == 39 and b[n - 1] == 39)):
-        var out = List[UInt8](capacity=n - 2)
-        for i in range(1, n - 1):
-            out.append(b[i])
-        return String(unsafe_from_utf8=out)
-    return text
-
-
-def _parse_int(text: String, fallback: Int) -> Int:
-    var b = text.as_bytes()
-    var n = len(b)
-    if n == 0:
-        return fallback
-    var i = 0
-    var sign = 1
-    if b[0] == 45:
-        sign = -1
-        i = 1
-    if i >= n:
-        return fallback
-    var val = 0
-    while i < n:
-        if b[i] < 48 or b[i] > 57:
-            return fallback
-        val = val * 10 + Int(b[i] - 48)
-        i += 1
-    return sign * val
-
-
-def _load_flint_toml() -> GameConfig:
-    var cfg = GameConfig()
-    var raw = read_bytes("flint.toml")
-    if len(raw) == 0:
-        return cfg^
-    var section = String("")
-    var assets_pack_output = String("")
-    var project_pak_path = String("")
-    var assets_pak_path = String("")
-    var line_start = 0
-    var n = len(raw)
-    for idx in range(n + 1):
-        if idx < n and raw[idx] != 10:
-            continue
-        var line_end = idx
-        var quote_char: UInt8 = 0
-        var escaped = False
-        for c in range(line_start, line_end):
-            var ch = raw[c]
-            if quote_char == 0:
-                if ch == 34 or ch == 39:
-                    quote_char = ch
-                    escaped = False
-                elif ch == 35:
-                    line_end = c
-                    break
-            else:
-                if quote_char == 34 and escaped:
-                    escaped = False
-                elif quote_char == 34 and ch == 92:
-                    escaped = True
-                elif ch == quote_char:
-                    quote_char = 0
-        var trimmed = _trim_ascii(raw, line_start, line_end)
-        line_start = idx + 1
-        var tb = trimmed.as_bytes()
-        if len(tb) == 0:
-            continue
-        if len(tb) >= 2 and tb[0] == 91 and tb[len(tb) - 1] == 93:
-            section = _trim_ascii(tb, 1, len(tb) - 1)
-            continue
-        var eq_pos = -1
-        for c in range(len(tb)):
-            if tb[c] == 61:
-                eq_pos = c
-                break
-        if eq_pos <= 0:
-            continue
-        var key = _trim_ascii(tb, 0, eq_pos)
-        var val = _unquote(_trim_ascii(tb, eq_pos + 1, len(tb)))
-        if section == "project":
-            if key == "name" and val.byte_length() > 0:
-                cfg.app_name = val
-            elif key == "entry_scene" and val.byte_length() > 0:
-                cfg.entry_scene = val
-            elif key == "gameplay_output" and val.byte_length() > 0:
-                cfg.gameplay_output = val
-            elif key == "pak_path" and val.byte_length() > 0 and project_pak_path.byte_length() == 0:
-                project_pak_path = val
-        elif section == "engine" and key == "flint_version":
-            cfg.flint_version = val
-        elif section == "window":
-            if key == "title" and val.byte_length() > 0:
-                cfg.window_title = val
-            elif key == "width":
-                cfg.window_width = max(64, _parse_int(val, cfg.window_width))
-            elif key == "height":
-                cfg.window_height = max(64, _parse_int(val, cfg.window_height))
-            elif key == "vsync":
-                cfg.vsync = val == "true"
-        elif section == "physics" and key == "fixed_hz":
-            cfg.fixed_hz = max(1, _parse_int(val, cfg.fixed_hz))
-        elif section == "net":
-            if key == "tick_hz":
-                cfg.net_tick_hz = max(1, _parse_int(val, cfg.net_tick_hz))
-            elif key == "max_rollback_ticks":
-                cfg.net_max_rollback_ticks = max(0, _parse_int(val, cfg.net_max_rollback_ticks))
-            elif key == "mtu_bytes":
-                cfg.net_mtu_bytes = max(256, _parse_int(val, cfg.net_mtu_bytes))
-        elif section == "assets":
-            if key == "pack_output" and val.byte_length() > 0 and assets_pack_output.byte_length() == 0:
-                assets_pack_output = val
-            elif key == "pak_path" and val.byte_length() > 0 and assets_pak_path.byte_length() == 0:
-                assets_pak_path = val
-    if assets_pack_output.byte_length() > 0:
-        cfg.pack_output = assets_pack_output
-    elif project_pak_path.byte_length() > 0:
-        cfg.pack_output = project_pak_path
-    elif assets_pak_path.byte_length() > 0:
-        cfg.pack_output = assets_pak_path
-    return cfg^
-
-
-struct GameStateResource(Resource, Movable):
-    comptime RESOURCE_ID: UInt64 = comp_hash64("flint.game.GameStateResource")
-    var headless: Bool
-    var cam_yaw: Float32
-    var cam_dist: Float32
-    var cam_height: Float32
-    var cam_init: Bool
-    var init_yaw: Float32
-    var init_dist: Float32
-    var init_height: Float32
-    var last_tweak_rev: Int
-    var ui_font: SdfFont
-    var ui_font_slot: Int
-
-    def __init__(out self, headless: Bool, var ui_font: SdfFont = SdfFont(), ui_font_slot: Int = -1):
-        self.headless = headless
-        self.cam_yaw = Float32(0.785398)
-        self.cam_dist = Float32(8.485281)
-        self.cam_height = Float32(3.6)
-        self.cam_init = False
-        self.init_yaw = Float32(0.785398)
-        self.init_dist = Float32(8.485281)
-        self.init_height = Float32(3.6)
-        self.last_tweak_rev = 0
-        self.ui_font = ui_font^
-        self.ui_font_slot = ui_font_slot
-
-
-def _init_camera_tweaks(mut app: EngineApp, headless: Bool):
-    var st_opt = app.resources.get_ptr_mut[GameStateResource]()
-    var tw_opt = app.resources.get_ptr_mut[TweakPanel]()
-    if not st_opt or not tw_opt:
-        return
-    ref state = st_opt.value()[unsafe_offset=0]
-    ref tweaks = tw_opt.value()[unsafe_offset=0]
-    var cams = app.world.query_entities(app.world.bit_for[CameraComponent]().union(app.world.bit_for[LocalTransform]()))
-    for i in range(len(cams)):
-        var cc = app.world.get_ptr[CameraComponent](cams[i])
-        var lt = app.world.get_ptr[LocalTransform](cams[i])
-        if not cc or not lt or not cc.value()[unsafe_offset=0].active:
-            continue
-        var p = lt.value()[unsafe_offset=0].translation
-        state.init_dist = max(Float32(1.0), sqrt(p.x * p.x + p.z * p.z))
-        state.init_yaw = atan2(p.z, p.x)
-        state.init_height = p.y
-        state.cam_dist = state.init_dist
-        state.cam_yaw = state.init_yaw
-        state.cam_height = state.init_height
-        state.cam_init = True
-        break
-    _ = tweaks.number("camera.distance", state.init_dist, Float32(2.0), Float32(40.0), Float32(0.25))
-    _ = tweaks.number("camera.height", state.init_height, Float32(0.5), Float32(20.0), Float32(0.25))
-    _ = tweaks.number("camera.orbit_speed", Float32(1.5), Float32(0.1), Float32(6.0), Float32(0.1))
-    _ = tweaks.toggle("camera.auto_orbit", False)
-    _ = tweaks.action("camera.reset_view")
-    if not headless:
-        _ = tweaks.load()
-
-
-def _sys_game_update(
-    world_ptr: Pointer[World, MutAnyOrigin],
-    res_ptr: Pointer[Resources, MutAnyOrigin],
-    _pool_ptr: Pointer[JobPool, MutAnyOrigin],
-    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
-    _ctx: Int,
-):
-    """Example gameplay: A/D (or arrows) orbit the scene camera; F6 opens the tweak panel; Esc quits."""
-    ref world = world_ptr[unsafe_offset=0]
-    ref resources = res_ptr[unsafe_offset=0]
-    var st_opt = resources.get_ptr_mut[GameStateResource]()
-    if not st_opt:
-        return
-    ref state = st_opt.value()[unsafe_offset=0]
-    var dt = Float32(1.0 / 60.0)
-    var ft_opt = resources.get_ptr[FrameTime]()
-    if ft_opt and ft_opt.value()[unsafe_offset=0].delta_seconds > Float32(0.0):
-        dt = ft_opt.value()[unsafe_offset=0].delta_seconds
-
-    var tw_opt = resources.get_ptr_mut[TweakPanel]()
-    var panel_used = False
-    var imap_opt = resources.get_ptr[InputMap]()
-    if not state.headless:
-        if imap_opt and imap_opt.value()[unsafe_offset=0].just_pressed("quit"):
-            var win_opt = resources.get_ptr_mut[WindowStateResource]()
-            if win_opt:
-                win_opt.value()[unsafe_offset=0].request_close()
-            return
-        if tw_opt:
-            var in_opt = resources.get_ptr_mut[InputStateResource]()
-            if in_opt:
-                var pointer_scale = Float32(1.0)
-                var win_opt = resources.get_ptr[WindowStateResource]()
-                if win_opt and win_opt.value()[unsafe_offset=0].width > 0:
-                    pointer_scale = Float32(tw_opt.value()[unsafe_offset=0].canvas_w) / Float32(
-                        win_opt.value()[unsafe_offset=0].width
-                    )
-                panel_used = tw_opt.value()[unsafe_offset=0].handle_input(
-                    in_opt.value()[unsafe_offset=0].input, pointer_scale
-                )
-
-    var orbit = Float32(0.0)
-    var orbit_speed = Float32(1.5)
-    var camera_dirty = False
-    if not state.headless and tw_opt:
-        ref tw = tw_opt.value()[unsafe_offset=0]
-        if tw.find("camera.orbit_speed") >= 0:
-            orbit_speed = tw.get("camera.orbit_speed")
-        if tw.fired("camera.reset_view"):
-            state.cam_yaw = state.init_yaw
-            state.cam_dist = state.init_dist
-            state.cam_height = state.init_height
-            _ = tw.set("camera.distance", state.init_dist)
-            _ = tw.set("camera.height", state.init_height)
-            camera_dirty = True
-        if tw.on("camera.auto_orbit"):
-            orbit += orbit_speed * dt
-        if tw.revision != state.last_tweak_rev:
-            state.last_tweak_rev = tw.revision
-            if tw.find("camera.distance") >= 0:
-                state.cam_dist = tw.get("camera.distance")
-            if tw.find("camera.height") >= 0:
-                state.cam_height = tw.get("camera.height")
-            camera_dirty = True
-
-    if not state.headless and not panel_used and imap_opt:
-        ref imap = imap_opt.value()[unsafe_offset=0]
-        if imap.is_down("orbit_left"):
-            orbit -= orbit_speed * dt
-        if imap.is_down("orbit_right"):
-            orbit += orbit_speed * dt
-
-    var cams = world.query_entities(world.bit_for[CameraComponent]().union(world.bit_for[LocalTransform]()))
-    for i in range(len(cams)):
-        var cc = world.get_ptr_mut[CameraComponent](cams[i])
-        var lt = world.get_ptr_mut[LocalTransform](cams[i])
-        if not cc or not lt or not cc.value()[unsafe_offset=0].active:
-            continue
-        if not state.cam_init:
-            var p = lt.value()[unsafe_offset=0].translation
-            state.init_dist = max(Float32(1.0), sqrt(p.x * p.x + p.z * p.z))
-            state.init_yaw = atan2(p.z, p.x)
-            state.init_height = p.y
-            state.cam_dist = state.init_dist
-            state.cam_yaw = state.init_yaw
-            state.cam_height = state.init_height
-            state.cam_init = True
-        if orbit != Float32(0.0) or camera_dirty:
-            state.cam_yaw += orbit
-            var eye = Vec3(cos(state.cam_yaw) * state.cam_dist, state.cam_height, sin(state.cam_yaw) * state.cam_dist)
-            lt.value()[unsafe_offset=0].translation = eye
-            cc.value()[unsafe_offset=0].look_target_offset = Vec3(0.0, 0.8, 0.0) - eye
-        break
-
-
-def _sys_game_ui(
-    _world_ptr: Pointer[World, MutAnyOrigin],
-    res_ptr: Pointer[Resources, MutAnyOrigin],
-    _pool_ptr: Pointer[JobPool, MutAnyOrigin],
-    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
-    _ctx: Int,
-):
-    """Emits `TweakPanel` into `RenderPluginStateResource.ui_draw_list` before `STAGE_LAST`."""
-    ref resources = res_ptr[unsafe_offset=0]
-    var st_opt = resources.get_ptr[GameStateResource]()
-    var tw_opt = resources.get_ptr_mut[TweakPanel]()
-    var rps_opt = resources.get_ptr_mut[RenderPluginStateResource]()
-    var rend_opt = resources.get_ptr[ScalableRenderer]()
-    if not st_opt or not tw_opt or not rps_opt or not rend_opt:
-        return
-    ref state = st_opt.value()[unsafe_offset=0]
-    ref renderer = rend_opt.value()[unsafe_offset=0]
-    tw_opt.value()[unsafe_offset=0].render(
-        rps_opt.value()[unsafe_offset=0].ui_draw_list,
-        renderer.width,
-        renderer.height,
-        state.ui_font_slot,
-        state.ui_font,
-    )
-
-
-def _setup_input(mut app: EngineApp, settings: GameSettings):
-    var imap_opt = app.resources.get_ptr_mut[InputMap]()
-    if not imap_opt:
-        return
-    ref imap = imap_opt.value()[unsafe_offset=0]
-    _ = imap.register_action("orbit_left", ACTION_BOOL)
-    _ = imap.register_action("orbit_right", ACTION_BOOL)
-    _ = imap.register_action("quit", ACTION_BOOL)
-    var ctx = InputContext("gameplay", priority=10)
-    ctx.bind_key("orbit_left", 65)    # A
-    ctx.bind_key("orbit_left", 263)   # Left
-    ctx.bind_key("orbit_right", 68)   # D
-    ctx.bind_key("orbit_right", 262)  # Right
-    ctx.bind_key("quit", 256)         # Esc
-    imap.add_context(ctx^)
-    imap.push_context("gameplay")
-    _ = settings.load_bindings(imap)  # the player's saved rebinding, if any
-
-
-def _shutdown(mut app: EngineApp, mut gameplay: HotReloadHost) -> Int:
-    if gameplay.is_loaded():
-        _ = gameplay.unload(app.world, app.resources)
-    _ = flush_log()
-    app.shutdown()
-    return 0
-
-
-def _run_game() -> Int:
-    var cfg = _load_flint_toml()
-    var ver_check = check_flint_version_pin(cfg.flint_version)
-    if not ver_check[0]:
-        print("[" + cfg.app_name + "] ERROR: " + ver_check[1])
-        return 1
-
-    _ = start_log(cfg.app_name)
-    var headless_smoke = False
-    var shots_mode = False
-    var out_png = String("")
-    var args = argv()
-    var ai = 1
-    while ai < len(args):
-        var a = String(args[ai])
-        if a == "--smoke" or a == "--headless-smoke":
-            headless_smoke = True
-        elif a == "--shots":
-            shots_mode = True
-        elif a == "--out" and ai + 1 < len(args):
-            out_png = String(args[ai + 1])
-            ai += 1
-        ai += 1
-
-    var no_display = (
-        env_flag("FLINT_HEADLESS")
-        or (
-            env_value("FLINT_BACKEND").byte_length() == 0
-            and env_value("WAYLAND_DISPLAY").byte_length() == 0
-            and env_value("DISPLAY").byte_length() == 0
-            and not on_virtual_console()
-        )
-    )
-    var effective_headless = headless_smoke or shots_mode or no_display
-
-    # Player settings (resolution, volumes, bindings) live in this game's own user-data folder.
-    var settings = GameSettings.load(cfg.app_name)
-    if file_size(settings.path()) <= 0:
-        settings.width = cfg.window_width
-        settings.height = cfg.window_height
-        settings.vsync = cfg.vsync
-
-    # Packaged builds read from the .flpk pack first, then loose files under assets/.
-    var assets = AssetServer(enable_watcher=not effective_headless)
-    if file_size(cfg.pack_output) > 0:
-        _ = assets.mount_flpk(cfg.pack_output)
-    elif file_size("assets.flpk") > 0:
-        _ = assets.mount_flpk("assets.flpk")
-    if is_directory("assets", follow_symlinks=True):
-        assets.loose_root = "assets"
-        assets.index_loose_directory()
-
-    var app_cfg = AppConfig(
-        title=cfg.window_title,
-        headless=effective_headless,
-        fixed_hz=Float32(cfg.fixed_hz),
-        enable_crash_handler=True,
-    )
-    var app = EngineApp(app_cfg^)
-    app.insert_resource[AssetServer](assets^)  # AssetPlugin reuses this server and its mounts
-    var w = settings.width if not effective_headless else cfg.window_width
-    var h = settings.height if not effective_headless else cfg.window_height
-    add_game_plugins(
-        app,
-        GameRuntimeConfig(
-            title=cfg.window_title,
-            width=w,
-            height=h,
-            headless=effective_headless,
-            render_tier=RENDER_TIER_2_AAA_VISBUFFER_RT,
-            hot_reload_assets=not effective_headless,
-            vsync=settings.vsync,
-        ),
-    )
-    var ui_font = SdfFont()
-    var ui_font_slot = -1
-    if not effective_headless:
-        var rend_opt = app.resources.get_ptr_mut[ScalableRenderer]()
-        if rend_opt:
-            var loaded_font = (
-                ui_font.load_msdf("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", 40, 6)
-                or ui_font.load_msdf("/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf", 40, 6)
-                or ui_font.load_msdf("/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf", 40, 6)
-                or ui_font.load_ttf("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", 40, 6)
-            )
-            if loaded_font:
-                ui_font_slot = rend_opt.value()[unsafe_offset=0].register_ui_font(ui_font)
-                if ui_font_slot >= 0:
-                    ui_font.mark_clean()
-                else:
-                    ui_font = SdfFont()
-    app.insert_resource[GameStateResource](GameStateResource(effective_headless, ui_font^, ui_font_slot))
-    app.insert_resource[TweakPanel](TweakPanel())
-    app.insert_resource[GameFlow](GameFlow(game_id=cfg.app_name))
-    app.insert_resource[GameSettings](settings.copy())  # a settings menu edits this; render scale applies live
-    _ = app.add_system(STAGE_UPDATE, "game.update", _sys_game_update, exclusive=True)
-    _ = app.add_system(STAGE_POST_UPDATE, "game.ui", _sys_game_ui, exclusive=True)
-    _setup_input(app, settings)
-
-    var reg = ComponentRegistry.with_builtins()
-    register_game_codecs(reg)
-    reg.ensure_registered_in_world(app.world)
-
-    var loaded = False
-    var srv_opt = app.resources.get_ptr_mut[AssetServer]()
-    var flow_opt = app.resources.get_ptr_mut[GameFlow]()
-    if srv_opt and flow_opt:
-        loaded = flow_opt.value()[unsafe_offset=0].transition_to_scene(
-            app.world, reg, srv_opt.value()[unsafe_offset=0], cfg.entry_scene
-        )
-    if not loaded:
-        print("[" + cfg.app_name + "] ERROR: could not load entry_scene: " + cfg.entry_scene)
-        _ = flush_log()
-        app.shutdown()
-        return 1
-
-    _init_camera_tweaks(app, effective_headless)
-    app.startup()
-    var gameplay = HotReloadHost()
-    var plugin_path = env_value("FLINT_GAMEPLAY_PLUGIN")
-    var plugin_required = plugin_path.byte_length() > 0 or cfg.gameplay_output == "lib/gameplay.so"
-    if plugin_path.byte_length() == 0:
-        plugin_path = cfg.gameplay_output
-    if plugin_required or file_size(plugin_path) > 0:
-        if not gameplay.load_or_reload(plugin_path, app.world, app.resources):
-            print("[" + cfg.app_name + "] ERROR: " + gameplay.last_error)
-            _ = _shutdown(app, gameplay)
-            return 1
-    var au_opt = app.resources.get_ptr[AudioServer]()
-    if au_opt:
-        _ = settings.apply_audio(au_opt.value()[unsafe_offset=0])
-
-    if effective_headless:
-        var steps = 4 if headless_smoke else 2
-        for _ in range(steps):
-            var dt = Float32(1.0) / Float32(max(1, cfg.fixed_hz))
-            if gameplay.is_loaded():
-                _ = gameplay.step(app.world, app.resources, dt)
-            app.step_one_frame(dt)
-        var shot_target = out_png
-        if shots_mode and shot_target.byte_length() == 0:
-            shot_target = "build/shots/" + cfg.app_name + ".png"
-        if shot_target.byte_length() > 0:
-            var pdir = parent_directory(shot_target)
-            if pdir.byte_length() > 0 and pdir != ".":
-                _ = make_dirs(pdir)
-            var r_opt = app.resources.get_ptr[ScalableRenderer]()
-            if r_opt:
-                ref r = r_opt.value()[unsafe_offset=0]
-                var px = r.readback_pixels()
-                if not write_png(shot_target, px, r.width, r.height):
-                    print("[" + cfg.app_name + "] ERROR: could not write screenshot: " + shot_target)
-                    _ = _shutdown(app, gameplay)
-                    return 1
-            else:
-                _ = _shutdown(app, gameplay)
-                return 1
-        print(
-            "[" + cfg.app_name + "] Headless v5 frame loop OK ("
-            + String(cfg.window_width) + "x" + String(cfg.window_height)
-            + ", fixed_hz=" + String(cfg.fixed_hz)
-            + ", entities=" + String(len(app.world.entities)) + ")."
-        )
-        return _shutdown(app, gameplay)
-
-    var win_opt = app.resources.get_ptr_mut[WindowStateResource]()
-    if not win_opt or not win_opt.value()[unsafe_offset=0].is_open():
-        print("[" + cfg.app_name + "] No display available; exiting cleanly. Use '--headless-smoke' or '--shots'.")
-        return _shutdown(app, gameplay)
-    settings.apply_window(win_opt.value()[unsafe_offset=0])
-
-    var last_t = get_time()
-    while True:
-        var wo = app.resources.get_ptr[WindowStateResource]()
-        if not wo or not wo.value()[unsafe_offset=0].is_open():
-            break
-        var now = get_time()
-        var dt = Float32(min(0.05, max(0.001, now - last_t)))
-        last_t = now
-        if gameplay.is_loaded():
-            _ = gameplay.step(app.world, app.resources, dt)
-        app.step_one_frame(dt)
-
-    var live_opt = app.resources.get_ptr[GameSettings]()
-    if live_opt:
-        settings = live_opt.value()[unsafe_offset=0].copy()
-    var im_opt = app.resources.get_ptr[InputMap]()
-    if im_opt:
-        _ = settings.save_bindings(im_opt.value()[unsafe_offset=0])
-    _ = settings.save()
-    return _shutdown(app, gameplay)
-
-
-def main():
-    var rc = _run_game()
-    if rc != 0:
-        external_call["exit", NoneType](Int32(rc))
-EOF
-
-    cat > "${abs_dest}/src/gameplay.mojo" <<'EOF'
-"""Hot-reloadable gameplay plugin (`tools/flint.sh gameplay-so` builds build/gameplay.so).
-
-Studio loads the .so in Play mode and reloads it when you rebuild, keeping the world. Put fast-
-iterating gameplay rules here; `FlintPluginApiV2` (flint.app.hot_reload) is the API it may call.
-"""
-from flint.app.hot_reload import FLINT_PLUGIN_API_VERSION, FlintPluginApiV2
-
-
-@export("flint_plugin_api_version")
-def flint_plugin_api_version() abi("C") -> UInt32:
-    return FLINT_PLUGIN_API_VERSION
-
-
-@export("flint_plugin_on_load")
-def flint_plugin_on_load(api_ptr: Int, world_ptr: Int, res_ptr: Int, is_reload: Int32) abi("C") -> Int32:
-    if api_ptr == 0 or world_ptr == 0:
-        return Int32(-1)
-    ref api = Pointer[FlintPluginApiV2, ImmutAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]
-    if not api.is_valid():
-        return Int32(-2)
-    return Int32(0)
-
-
-@export("flint_plugin_on_step")
-def flint_plugin_on_step(api_ptr: Int, world_ptr: Int, res_ptr: Int, dt: Float32) abi("C") -> Int32:
-    if api_ptr == 0 or world_ptr == 0:
-        return Int32(-1)
-    return Int32(1)
-
-
-@export("flint_plugin_on_unload")
-def flint_plugin_on_unload(_api_ptr: Int, _world_ptr: Int, _res_ptr: Int, _is_reload: Int32) abi("C") -> None:
-    pass
-EOF
+    local cli_args=("${ROOT}/tools/flint_cli.py" "new" "$dest" "--pin-commit" "--preserve-raw-name")
+    [[ "$has_template" -eq 0 ]] && cli_args+=("--template" "studio-game")
+    cli_args+=("$@")
+    python3 "${cli_args[@]}" || return 1
+    local abs_dest
+    abs_dest="$(cd "$dest" && pwd)"
     echo "[Flint] Scaffolded new standalone Flint v5 project (with flint.toml) at: ${abs_dest}"
 )
 
@@ -4150,6 +3408,7 @@ cmd_clean() {
         "${build_dir}"/e2e_studio \
         "${build_dir}"/e2e_creative_3d \
         "${build_dir}"/shots \
+        "${build_dir}"/pkgs \
         "${build_dir}"/cook_cache; do
         [[ -e "$p" || -L "$p" ]] && targets+=("$p")
     done
@@ -4173,9 +3432,10 @@ cmd_clean() {
 subcmd="${1:-help}"
 shift || true
 case "$subcmd" in
-    sync)    cmd_sync "$@" ;;
-    build)   cmd_build "$@" ;;
-    clean)   cmd_clean "$@" ;;
+    sync)      cmd_sync "$@" ;;
+    build)     cmd_build "$@" ;;
+    pkg-cache) cmd_pkg_cache "$@" ;;
+    clean)     cmd_clean "$@" ;;
     run)     cmd_run "$@" ;;
     sketch)  cmd_sketch "$@" ;;
     gameplay-so) cmd_gameplay_so "$@" ;;

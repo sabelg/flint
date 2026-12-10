@@ -13,13 +13,16 @@
 #        - Studio suites: the editor-model suites (STUDIO_TEST_SUITES in tools/flint.sh, built
 #          at -O1 like the gate, including test_studio_agent_hardening) and the profile-compare CLI test, headless
 #
-# Usage: bash tools/ci.sh [--jobs N] [--build-only] [--list] [--studio | --no-studio]
+# Usage: bash tools/ci.sh [--jobs N] [--build-only] [--list] [--studio | --no-studio] [--pr-fast] [--base REF]
 #        --studio     only the Studio group (build + run); --no-studio skips it
+#        --pr-fast    <15m PR CI mode: uses `flint ci-plan` impact filtering + bridge parity + fuzz + FLIP + live-MCP/perf checks
+#        --base REF   git ref for `--pr-fast` impact diff (default: HEAD~1)
 # Env:   FLINT_CI_JOBS        parallel compile jobs (default: min(8, nproc/2), at least 1)
 #        FLINT_CI_RUN_JOBS    max concurrent test suites (default: nproc)
 #        FLINT_CI_HIDE_GPU=0  run the CPU suites with the host's Vulkan and display visible
 #        FLINT_CI_VULKAN=0    never run the Vulkan suites (build them only)
 #        FLINT_CI_SUITES      space-separated subset of suite names to run (see --list)
+#        FLINT_CI_LIVE_MCP=1  force `tools/flint_bench.py --mode live-mcp` on Lavapipe
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -31,6 +34,7 @@ cd "$ROOT"
 CPU_SUITES=(
     "embedded_ide          build/flint-embedded-ide-test"
     "hygiene_cooker        build/flint-hygiene-cooker-test"
+    "v6_build_dx_ci        build/flint-v6-build-dx-ci-test"
     "cycles                build/flint-cycles-test"
     "studio_ide_launcher   tests/test_studio_ide.sh"
 )
@@ -63,12 +67,16 @@ LVP_ICD_CANDIDATES=(/usr/share/vulkan/icd.d/lvp_icd.json /usr/share/vulkan/icd.d
 jobs="${FLINT_CI_JOBS:-}"
 build_only=0
 studio=1    # 1: everything, 0: --no-studio, 2: --studio (Studio group only)
+pr_fast=0
+pr_base="${FLINT_CI_BASE:-HEAD~1}"
 while [[ $# -gt 0 ]]; do
     case "$1" in
         -j|--jobs) jobs="${2:-}"; shift 2 ;;
         --build-only) build_only=1; shift ;;
         --studio) studio=2; shift ;;
         --no-studio) studio=0; shift ;;
+        --pr-fast) pr_fast=1; shift ;;
+        --base) pr_base="${2:-HEAD~1}"; shift 2 ;;
         --list)
             printf 'CPU suites (+ every tests/test_flint_v5_*.mojo):\n'; printf '  %s\n' "${CPU_SUITES[@]}"
             printf 'Vulkan suites (lavapipe if installed, else build only):\n'; printf '  %s\n' "${VULKAN_SUITES[@]}"
@@ -112,6 +120,101 @@ if ! bash tools/flint.sh test --check-orphans > "$LOG_DIR/orphan_gate.log" 2>&1;
 fi
 tail -n 1 "$LOG_DIR/orphan_gate.log"
 
+stamp "Stage3D <-> guest bridge parity check"
+if ! python3 tools/gen_sketch_bridge.py --check > "$LOG_DIR/bridge_parity.log" 2>&1; then
+    cat "$LOG_DIR/bridge_parity.log"
+    stamp "FAIL Stage3D bridge parity check"
+    exit 1
+fi
+tail -n 1 "$LOG_DIR/bridge_parity.log"
+
+# ---------------------------------------------------------------------------
+# 1b. PR-fast (<15m) Honest CI mode powered by `flint ci-plan`
+# ---------------------------------------------------------------------------
+if [[ "$pr_fast" -eq 1 ]]; then
+    stamp "Computing <15m PR CI plan (flint ci-plan --base ${pr_base})"
+    python3 tools/flint_cli.py ci-plan --base "$pr_base" --json > "$LOG_DIR/ci_plan.json"
+    python3 tools/flint_cli.py ci-plan --base "$pr_base"
+
+    # Run Pure-Mojo deterministic decoder fuzzer (fast corpus + mutation check)
+    stamp "Running Pure-Mojo decoder fuzzer (flint fuzz --iters 64)"
+    if ! python3 tools/flint_cli.py fuzz --iters 64 --target all > "$LOG_DIR/fuzz.log" 2>&1; then
+        cat "$LOG_DIR/fuzz.log"
+        stamp "FAIL decoder fuzzing"
+        exit 1
+    fi
+    tail -n 1 "$LOG_DIR/fuzz.log"
+
+    # Run Pure-Mojo FLIP visual verifier smoke check against golden frame
+    if [[ -f "${ROOT}/tests/golden/shots/flint_spark.png" ]]; then
+        stamp "Verifying Pure-Mojo FLIP regression harness (qualify_graphics.sh)"
+        if ! bash tools/qualify_graphics.sh --verify-pair \
+            tests/golden/shots/flint_spark.png tests/golden/shots/flint_spark.png --flip-limit 0.02 \
+            > "$LOG_DIR/flip_verify.log" 2>&1; then
+            cat "$LOG_DIR/flip_verify.log"
+            stamp "FAIL Pure-Mojo FLIP check"
+            exit 1
+        fi
+        tail -n 1 "$LOG_DIR/flip_verify.log"
+    fi
+
+    # Always run v6 CLI/CI/template smoke tests in PR-fast mode
+    if [[ -f "${ROOT}/tools/test_flint_v6_cli_ci.py" ]]; then
+        stamp "Running CLI/DX/template/publish verification (test_flint_v6_cli_ci.py)"
+        if ! python3 tools/test_flint_v6_cli_ci.py > "$LOG_DIR/v6_cli_ci.log" 2>&1; then
+            cat "$LOG_DIR/v6_cli_ci.log"
+            stamp "FAIL test_flint_v6_cli_ci.py"
+            exit 1
+        fi
+        tail -n 3 "$LOG_DIR/v6_cli_ci.log"
+    fi
+
+    # Run EngineBenchSuite / perf_history gate on impacted labs (or physics lab baseline)
+    mapfile -t _plan_labs < <(python3 -c 'import json; d=json.load(open("build/ci-logs/ci_plan.json")); print("\n".join(d.get("impacted_labs", [])))')
+    _plan_perf="$(python3 -c 'import json; d=json.load(open("build/ci-logs/ci_plan.json")); print("1" if d.get("run_perf_gate") else "0")')"
+    if [[ "$_plan_perf" == "1" && "${#_plan_labs[@]}" -gt 0 ]]; then
+        for _lab in "${_plan_labs[@]}"; do
+            [[ "$_lab" == "bench" || "$_lab" == "render" ]] && continue
+            stamp "Running EngineBenchSuite / perf_history lab: ${_lab}"
+            if ! bash tools/flint.sh lab "$_lab" --fast > "$LOG_DIR/lab_${_lab}.log" 2>&1; then
+                tail -n 30 "$LOG_DIR/lab_${_lab}.log"
+                stamp "FAIL lab_${_lab}"
+                exit 1
+            fi
+        done
+    fi
+
+    # Optional live-MCP smoke check on Lavapipe when Studio/devtools changed or FLINT_CI_LIVE_MCP=1
+    _plan_mcp="$(python3 -c 'import json; d=json.load(open("build/ci-logs/ci_plan.json")); print("1" if d.get("run_live_mcp") else "0")')"
+    if [[ "${FLINT_CI_LIVE_MCP:-0}" == "1" || ( "$_plan_mcp" == "1" && -x "${ROOT}/build/flint-studio" ) ]]; then
+        _mcp_lvp=""
+        for _c in "${LVP_ICD_CANDIDATES[@]}"; do [[ -f "$_c" ]] && { _mcp_lvp="$_c"; break; }; done
+        stamp "Running live-MCP Studio benchmark smoke check (flint_bench.py --mode live-mcp)"
+        if ! env -u WAYLAND_DISPLAY -u DISPLAY VK_ICD_FILENAMES="$_mcp_lvp" VK_DRIVER_FILES="$_mcp_lvp" FLINT_HEADLESS=1 \
+            python3 tools/flint_bench.py --mode live-mcp --studio-cmd "${ROOT}/build/flint-studio --mcp-stdio" \
+            > "$LOG_DIR/live_mcp.log" 2>&1; then
+            tail -n 30 "$LOG_DIR/live_mcp.log"
+            stamp "FAIL live-MCP smoke check"
+            exit 1
+        fi
+        tail -n 3 "$LOG_DIR/live_mcp.log"
+    fi
+
+    # Restrict suite execution to the impacted tokens when not a full rebuild
+    _full_rb="$(python3 -c 'import json; d=json.load(open("build/ci-logs/ci_plan.json")); print("1" if d.get("full_rebuild") else "0")')"
+    if [[ "$_full_rb" == "0" ]]; then
+        _impact_tokens="$(python3 -c 'import json; d=json.load(open("build/ci-logs/ci_plan.json")); toks=d.get("ci_suite_tokens", []); print(" ".join(toks))')"
+        if [[ -z "$_impact_tokens" ]]; then
+            stamp "No Mojo test suites impacted beyond v6 unit suite; running v6_build_dx_ci only"
+            FLINT_CI_SUITES="v6_build_dx_ci"
+        else
+            FLINT_CI_SUITES="${_impact_tokens} v6_build_dx_ci"
+        fi
+        studio=0
+        stamp "PR-fast impacted FLINT_CI_SUITES=${FLINT_CI_SUITES}"
+    fi
+fi
+
 # ---------------------------------------------------------------------------
 # 2. --Werror builds. `flint.sh build` writes the build stamp, skips up-to-date binaries and uses the
 #    gate's flags (-I src -I tests -O3 --fp-mode contract=off --Werror). The v5 suites dominate, so
@@ -121,7 +224,29 @@ build_fail=0
 pid_v5=""
 pid_core=""
 pid_studio=""
-if [[ "$studio" -ne 2 ]]; then
+if [[ "$pr_fast" -eq 1 && "${_full_rb:-0}" == "0" ]]; then
+    stamp "Building impacted PR-fast suites only (--Werror)"
+    (
+        _pixi_mojo="${ROOT}/.pixi/envs/default/bin/mojo"
+        [[ -x "$_pixi_mojo" ]] || _pixi_mojo="$(command -v mojo)"
+        mkdir -p "${ROOT}/build/v5"
+        _build_one() {
+            local src="$1" out="$2"
+            if [[ -x "$out" ]] && python3 "${ROOT}/tools/flint_import_graph.py" is-fresh --entry "$src" --out "$out" --exclude-build-stamp -I "${ROOT}/src" -I "${ROOT}/tests" >/dev/null 2>&1; then
+                echo "[PR-Fast] Up-to-date: ${out#${ROOT}/}"
+                return 0
+            fi
+            echo "[PR-Fast] Building ${src#${ROOT}/} -> ${out#${ROOT}/}"
+            "$_pixi_mojo" build "$src" -I "${ROOT}/src" -I "${ROOT}/tests" -O3 --fp-mode contract=off --Werror -o "$out"
+        }
+        _build_one "${ROOT}/tests/test_flint_v6_build_dx_ci.mojo" "${ROOT}/build/flint-v6-build-dx-ci-test"
+        mapfile -t _imp_v5 < <(python3 -c 'import json; d=json.load(open("build/ci-logs/ci_plan.json")); print("\n".join(d.get("impacted_v5_suites", [])))')
+        for _s in "${_imp_v5[@]}"; do
+            [[ -n "$_s" && -f "${ROOT}/tests/${_s}.mojo" ]] || continue
+            _build_one "${ROOT}/tests/${_s}.mojo" "${ROOT}/build/v5/${_s}"
+        done
+    ) > "$LOG_DIR/build_pr_fast.log" 2>&1 || { build_fail=1; stamp "FAIL build pr-fast (see build/ci-logs/build_pr_fast.log)"; }
+elif [[ "$studio" -ne 2 ]]; then
     stamp "Building test binaries (--Werror, ${jobs} parallel v5 jobs)"
     bash tools/flint.sh build v5 -j "$jobs" > "$LOG_DIR/build_v5.log" 2>&1 &
     pid_v5=$!
@@ -134,7 +259,7 @@ if [[ "$studio" -ne 2 ]]; then
     ) > "$LOG_DIR/build_core.log" 2>&1 &
     pid_core=$!
 fi
-if [[ "$studio" -ne 0 ]]; then
+if [[ "$studio" -ne 0 && ! ( "$pr_fast" -eq 1 && "${_full_rb:-0}" == "0" ) ]]; then
     # Each Studio suite imports the whole editor; -O1 keeps them to a few minutes each.
     stamp "Building Studio suites (--Werror, -O1)"
     FLINT_STUDIO_TEST_OPT=-O1 bash tools/flint.sh test studio --build-only > "$LOG_DIR/build_studio.log" 2>&1 &

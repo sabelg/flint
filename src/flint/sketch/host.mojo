@@ -41,10 +41,12 @@ from flint.sketch._bridge import (
     GuestImageEffectDesc,
     GuestMaterialDesc,
     GuestMeshSpan,
+    GuestStreamingStats,
     SKETCH_HOST_API_MAGIC,
     SKETCH_HOST_API_VERSION,
     SKETCH_HOST_BRIDGE_RES_ID,
     SketchHostBridge,
+    SketchHostBridgeV6Ext,
     compute_sketch_abi_layout_hash,
 )
 from flint.sketch._models import ModelPlayback
@@ -1443,6 +1445,257 @@ def _c_add_gaussian_splats(
     )
 
 
+# BEGIN GENERATED SKETCH BRIDGE V6 (tools/gen_sketch_bridge.py)
+def _c_v6_set_hdri(
+    host_ctx: Int,
+    path_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    path_len: Int,
+    rotation_deg: Float32,
+    intensity: Float32,
+    show_background: Int32,
+) abi("C") -> Int32:
+    var p = _read_c_str(path_ptr, path_len)
+    return Int32(1) if _ctx_ptr(host_ctx)[unsafe_offset=0].stage.set_hdri(
+        p, rotation_deg=rotation_deg, intensity=intensity, show_background=show_background != 0
+    ) else Int32(0)
+
+
+def _c_v6_set_clouds(
+    host_ctx: Int, coverage: Float32, wind_velocity: Vec3, altitude_km: Float32
+) abi("C") -> Int32:
+    return Int32(1) if _ctx_ptr(host_ctx)[unsafe_offset=0].stage.set_clouds(
+        coverage, wind_velocity=wind_velocity, altitude_km=altitude_km
+    ) else Int32(0)
+
+
+def _c_v6_set_path_tracer(
+    host_ctx: Int,
+    enabled: Int32,
+    samples_per_pixel: Int,
+    max_bounces: Int,
+    aperture_fstop: Float32,
+    focus_distance_m: Float32,
+    shutter_seconds: Float32,
+) abi("C") -> Int32:
+    return Int32(1) if _ctx_ptr(host_ctx)[unsafe_offset=0].stage.set_path_tracer(
+        enabled != 0,
+        samples_per_pixel=samples_per_pixel,
+        max_bounces=max_bounces,
+        aperture_fstop=aperture_fstop,
+        focus_distance_m=focus_distance_m,
+        shutter_seconds=shutter_seconds,
+    ) else Int32(0)
+
+
+def _c_v6_add_3dtiles_tileset(
+    host_ctx: Int,
+    path_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    path_len: Int,
+    sse_threshold_px: Float32,
+    max_resident_tiles: Int,
+) abi("C") -> Int:
+    var p = _read_c_str(path_ptr, path_len)
+    return _ctx_ptr(host_ctx)[unsafe_offset=0].stage.add_3dtiles_tileset(
+        p, sse_threshold_px=sse_threshold_px, max_resident_tiles=max_resident_tiles
+    )
+
+
+def _c_v6_add_virtual_mesh(
+    host_ctx: Int,
+    path_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    path_len: Int,
+    budget_bytes: Int,
+    error_threshold_px: Float32,
+) abi("C") -> Int:
+    var p = _read_c_str(path_ptr, path_len)
+    return _ctx_ptr(host_ctx)[unsafe_offset=0].stage.add_virtual_mesh(
+        p, budget_bytes=budget_bytes, error_threshold_px=error_threshold_px
+    )
+
+
+def _c_v6_streaming_stats(host_ctx: Int, out_ptr: Pointer[GuestStreamingStats, MutAnyOrigin]) abi("C") -> None:
+    if Int(out_ptr) == 0:
+        return
+    var st = _ctx_ptr(host_ctx)[unsafe_offset=0].stage.streaming_stats()
+    out_ptr[unsafe_offset=0] = GuestStreamingStats(
+        tileset_count=st.tileset_count,
+        virtual_mesh_count=st.virtual_mesh_count,
+        resident_tile_count=st.resident_tile_count,
+        resident_cluster_count=st.resident_cluster_count,
+        total_tile_loads=st.total_tile_loads,
+        total_tile_evictions=st.total_tile_evictions,
+        total_cluster_loads=st.total_cluster_loads,
+        total_cluster_evictions=st.total_cluster_evictions,
+        bytes_resident=st.bytes_resident,
+        active_draw_meshes=st.active_draw_meshes,
+        last_cut_frame=st.last_cut_frame,
+    )
+
+
+def _c_v6_streaming_loaded_mesh_ids(
+    host_ctx: Int, out_ptr: Pointer[Int, MutAnyOrigin], out_cap: Int
+) abi("C") -> Int:
+    var ids = _ctx_ptr(host_ctx)[unsafe_offset=0].stage.streaming_loaded_mesh_ids()
+    if Int(out_ptr) == 0 or out_cap <= 0:
+        return len(ids)
+    var n = min(len(ids), out_cap)
+    for i in range(n):
+        out_ptr[unsafe_offset=i] = ids[i]
+    return n
+
+
+def _c_v6_resident_cluster_ids(
+    host_ctx: Int, vm_handle: Int, out_ptr: Pointer[Int, MutAnyOrigin], out_cap: Int
+) abi("C") -> Int:
+    var ids = _ctx_ptr(host_ctx)[unsafe_offset=0].stage.resident_cluster_ids(vm_handle)
+    if Int(out_ptr) == 0 or out_cap <= 0:
+        return len(ids)
+    var n = min(len(ids), out_cap)
+    for i in range(n):
+        out_ptr[unsafe_offset=i] = ids[i]
+    return n
+
+
+def _c_v6_clear(host_ctx: Int) abi("C") -> None:
+    _ctx_ptr(host_ctx)[unsafe_offset=0].stage.clear()
+
+
+def _c_v6_set_cdl_grade(
+    host_ctx: Int, slope: Vec3, offset: Vec3, power: Vec3, enabled: Int32
+) abi("C") -> None:
+    _ctx_ptr(host_ctx)[unsafe_offset=0].stage.set_cdl_grade(
+        slope=slope, offset=offset, power=power, enabled=enabled != 0
+    )
+
+
+def _c_v6_set_lut3d_preset(
+    host_ctx: Int, name_ptr: Pointer[UInt8, ImmutAnyOrigin], name_len: Int, intensity: Float32
+) abi("C") -> Int:
+    var name = _read_c_str(name_ptr, name_len)
+    return _ctx_ptr(host_ctx)[unsafe_offset=0].stage.set_lut3d_preset(name, intensity=intensity)
+
+
+def _c_v6_clear_lut3d(host_ctx: Int) abi("C") -> None:
+    _ctx_ptr(host_ctx)[unsafe_offset=0].stage.clear_lut3d()
+
+
+def _c_v6_export_flscn(
+    host_ctx: Int, path_ptr: Pointer[UInt8, ImmutAnyOrigin], path_len: Int
+) abi("C") -> Int32:
+    var p = _read_c_str(path_ptr, path_len)
+    try:
+        return Int32(1) if _ctx_ptr(host_ctx)[unsafe_offset=0].stage.export_flscn(p) else Int32(0)
+    except:
+        return Int32(0)
+
+
+def _c_v6_export_web_tweaks_json(
+    host_ctx: Int, out_ptr: Pointer[UInt8, MutAnyOrigin], out_cap: Int
+) abi("C") -> Int:
+    var js = _ctx_ptr(host_ctx)[unsafe_offset=0].stage.export_web_tweaks_json()
+    var b = js.as_bytes()
+    if Int(out_ptr) == 0 or out_cap <= 0:
+        return len(b)
+    var n = min(len(b), out_cap)
+    for i in range(n):
+        out_ptr[unsafe_offset=i] = b[i]
+    return n
+
+
+def _c_v6_enable_audio(
+    host_ctx: Int, start_rt: Int32, sample_rate: Int, quantum_frames: Int
+) abi("C") -> Int32:
+    return Int32(1) if _ctx_ptr(host_ctx)[unsafe_offset=0].stage.enable_audio(
+        start_rt=start_rt != 0, sample_rate=sample_rate, quantum_frames=quantum_frames
+    ) else Int32(0)
+
+
+def _c_v6_play_cycles(
+    host_ctx: Int,
+    code_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    code_len: Int,
+    gain: Float32,
+    bus_id: Int,
+) abi("C") -> Int:
+    var code = _read_c_str(code_ptr, code_len)
+    return _ctx_ptr(host_ctx)[unsafe_offset=0].stage.play_cycles(code, gain=gain, bus_id=bus_id)
+
+
+def _c_v6_set_room_convolution(
+    host_ctx: Int, rt60_sec: Float32, predelay_ms: Float32, wet_mix: Float32
+) abi("C") -> Int32:
+    return Int32(1) if _ctx_ptr(host_ctx)[unsafe_offset=0].stage.set_room_convolution(
+        rt60_sec=rt60_sec, predelay_ms=predelay_ms, wet_mix=wet_mix
+    ) else Int32(0)
+
+
+def _c_v6_hotswap_surface_shader_spirv(
+    host_ctx: Int,
+    name_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    name_len: Int,
+    shader_id: Int,
+    spv_ptr: Pointer[UInt32, ImmutAnyOrigin],
+    spv_len: Int,
+    rt_ptr: Pointer[UInt32, ImmutAnyOrigin],
+    rt_len: Int,
+) abi("C") -> Int32:
+    var name = _read_c_str(name_ptr, name_len)
+    var spv = List[UInt32](capacity=max(0, spv_len))
+    if Int(spv_ptr) != 0 and spv_len > 0:
+        for i in range(spv_len):
+            spv.append(spv_ptr[unsafe_offset=i])
+    var rt = List[UInt32](capacity=max(0, rt_len))
+    if Int(rt_ptr) != 0 and rt_len > 0:
+        for i in range(rt_len):
+            rt.append(rt_ptr[unsafe_offset=i])
+    return Int32(1) if _ctx_ptr(host_ctx)[unsafe_offset=0].stage.hotswap_surface_shader_spirv(
+        name, shader_id, spv, rt
+    ) else Int32(0)
+
+
+def _c_v6_set_surface_shader_params_by_id(
+    host_ctx: Int, shader_id: Int, params_ptr: Pointer[Float32, ImmutAnyOrigin]
+) abi("C") -> Int32:
+    if Int(params_ptr) == 0:
+        return Int32(0)
+    var block = ShaderParamBlock()
+    for i in range(16):
+        block.values[i] = params_ptr[unsafe_offset=i]
+    return Int32(1) if _ctx_ptr(host_ctx)[unsafe_offset=0].stage.set_surface_shader_params_by_id(
+        shader_id, block
+    ) else Int32(0)
+
+
+def _c_v6_clear_foliage_field(host_ctx: Int) abi("C") -> None:
+    _ctx_ptr(host_ctx)[unsafe_offset=0].stage.clear_foliage_field()
+
+
+def _build_v6_ext() -> SketchHostBridgeV6Ext:
+    return SketchHostBridgeV6Ext(
+        set_hdri=_c_v6_set_hdri,
+        set_clouds=_c_v6_set_clouds,
+        set_path_tracer=_c_v6_set_path_tracer,
+        add_3dtiles_tileset=_c_v6_add_3dtiles_tileset,
+        add_virtual_mesh=_c_v6_add_virtual_mesh,
+        streaming_stats=_c_v6_streaming_stats,
+        streaming_loaded_mesh_ids=_c_v6_streaming_loaded_mesh_ids,
+        resident_cluster_ids=_c_v6_resident_cluster_ids,
+        clear=_c_v6_clear,
+        set_cdl_grade=_c_v6_set_cdl_grade,
+        set_lut3d_preset=_c_v6_set_lut3d_preset,
+        clear_lut3d=_c_v6_clear_lut3d,
+        export_flscn=_c_v6_export_flscn,
+        export_web_tweaks_json=_c_v6_export_web_tweaks_json,
+        enable_audio=_c_v6_enable_audio,
+        play_cycles=_c_v6_play_cycles,
+        set_room_convolution=_c_v6_set_room_convolution,
+        hotswap_surface_shader_spirv=_c_v6_hotswap_surface_shader_spirv,
+        set_surface_shader_params_by_id=_c_v6_set_surface_shader_params_by_id,
+        clear_foliage_field=_c_v6_clear_foliage_field,
+    )
+# END GENERATED SKETCH BRIDGE V6
+
+
 def _build_bridge(host_ctx_addr: Int) -> SketchHostBridge:
     return SketchHostBridge(
         magic=SKETCH_HOST_API_MAGIC,
@@ -1539,6 +1792,7 @@ def _build_bridge(host_ctx_addr: Int) -> SketchHostBridge:
         shader_parameters=_c_shader_parameters,
         load_splats=_c_load_splats,
         add_gaussian_splats=_c_add_gaussian_splats,
+        v6_ext=_build_v6_ext(),
         objects=SketchObjectsBridge(
             name_of=_obj_name_of,
             set_name=_obj_set_name,

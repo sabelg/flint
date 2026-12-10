@@ -13,6 +13,8 @@ from std.math import isfinite, max, min
 from std.sys import align_of, size_of
 from flint.core.math import Vec3
 from flint.devtools.tweaks import TweakPanel
+from flint.render.material_graph import MAT_FLAG_EMISSIVE_BLOOM, MaterialAsset
+from flint.render.stage_material import StageMaterial
 from flint.sketch.browser import (
     find_draw as _browser_find_draw,
     key_down as _browser_key_down,
@@ -299,15 +301,25 @@ struct BehaviorScene[is_browser: Bool = False](Copyable, ImplicitlyCopyable, Mov
         comptime if Self.is_browser:
             _browser_set_color(handle, rgb.x, rgb.y, rgb.z)
         else:
-            _ = handle
-            _ = rgb
+            if self._stage_addr != 0:
+                var mat = StageMaterial(
+                    MaterialAsset(base_color=rgb, roughness=Float32(0.45), metallic=Float32(0.0))
+                )
+                _ = self._stage_ptr()[unsafe_offset=0].set_material(handle, mat)
 
     def set_emission(mut self, handle: Int, rgb: Vec3):
         comptime if Self.is_browser:
             _browser_set_emission(handle, rgb.x, rgb.y, rgb.z)
         else:
-            _ = handle
-            _ = rgb
+            if self._stage_addr != 0:
+                var asset = MaterialAsset(
+                    base_color=rgb, roughness=Float32(0.45), metallic=Float32(0.0)
+                )
+                asset.emissive = rgb
+                if rgb.x > Float32(0.0) or rgb.y > Float32(0.0) or rgb.z > Float32(0.0):
+                    asset.flags = asset.flags | MAT_FLAG_EMISSIVE_BLOOM
+                var mat = StageMaterial(asset)
+                _ = self._stage_ptr()[unsafe_offset=0].set_material(handle, mat)
 
     def tweak_float(
         mut self,

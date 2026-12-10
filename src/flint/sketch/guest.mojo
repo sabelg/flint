@@ -53,8 +53,10 @@ from flint.sketch._bridge import (
     GuestImageEffectDesc,
     GuestMaterialDesc,
     GuestMeshSpan,
+    GuestStreamingStats,
     SKETCH_HOST_BRIDGE_RES_ID,
     SketchHostBridge,
+    SketchHostBridgeV6Ext,
     compute_sketch_abi_layout_hash,
     validate_plugin_api_v2,
 )
@@ -1625,6 +1627,280 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
                 if not self.step(Float32(1.0 / 60.0)):
                     break
         self._bridge()[unsafe_offset=0].finish_run(self._host_ctx)
+
+    # BEGIN GENERATED SKETCH BRIDGE V6 (tools/gen_sketch_bridge.py)
+    def set_hdri(
+        mut self,
+        path: String,
+        rotation_deg: Float32 = 0.0,
+        intensity: Float32 = 1.0,
+        show_background: Bool = True,
+    ) -> Bool:
+        if not self._valid():
+            return False
+        var sp = _str_span(path)
+        var ok = self._bridge()[unsafe_offset=0].v6_ext.set_hdri(
+            self._host_ctx, sp[0], sp[1], rotation_deg, intensity, Int32(1) if show_background else Int32(0)
+        ) != 0
+        keep(path)
+        return ok
+
+    def set_clouds(
+        mut self,
+        coverage: Float32,
+        wind_velocity: Vec3 = Vec3(12.0, 0.0, 4.0),
+        altitude_km: Float32 = 1.8,
+    ) -> Bool:
+        if not self._valid():
+            return False
+        return (
+            self._bridge()[unsafe_offset=0].v6_ext.set_clouds(
+                self._host_ctx, coverage, wind_velocity, altitude_km
+            )
+            != 0
+        )
+
+    def set_path_tracer(
+        mut self,
+        enabled: Bool,
+        samples_per_pixel: Int = 16,
+        max_bounces: Int = 4,
+        aperture_fstop: Float32 = 2.8,
+        focus_distance_m: Float32 = 10.0,
+        shutter_seconds: Float32 = 0.02,
+    ) -> Bool:
+        if not self._valid():
+            return False
+        return (
+            self._bridge()[unsafe_offset=0].v6_ext.set_path_tracer(
+                self._host_ctx,
+                Int32(1) if enabled else Int32(0),
+                samples_per_pixel,
+                max_bounces,
+                aperture_fstop,
+                focus_distance_m,
+                shutter_seconds,
+            )
+            != 0
+        )
+
+    def add_3dtiles_tileset(
+        mut self,
+        tileset_path: String,
+        sse_threshold_px: Float32 = 16.0,
+        max_resident_tiles: Int = 32,
+    ) -> Int:
+        if not self._valid():
+            return -1
+        var sp = _str_span(tileset_path)
+        var h = self._bridge()[unsafe_offset=0].v6_ext.add_3dtiles_tileset(
+            self._host_ctx, sp[0], sp[1], sse_threshold_px, max_resident_tiles
+        )
+        keep(tileset_path)
+        return h
+
+    def add_virtual_mesh(
+        mut self,
+        flvm_path: String,
+        budget_bytes: Int = 64 * 1024 * 1024,
+        error_threshold_px: Float32 = 2.0,
+    ) -> Int:
+        if not self._valid():
+            return -1
+        var sp = _str_span(flvm_path)
+        var h = self._bridge()[unsafe_offset=0].v6_ext.add_virtual_mesh(
+            self._host_ctx, sp[0], sp[1], budget_bytes, error_threshold_px
+        )
+        keep(flvm_path)
+        return h
+
+    def streaming_stats(self) -> GuestStreamingStats:
+        var out = GuestStreamingStats()
+        if not self._valid():
+            return out
+        self._bridge()[unsafe_offset=0].v6_ext.streaming_stats(
+            self._host_ctx, Pointer[GuestStreamingStats, MutAnyOrigin](unsafe_from_address=Int(Pointer(to=out)))
+        )
+        return out
+
+    def streaming_loaded_mesh_ids(self) -> List[Int]:
+        var out = List[Int]()
+        if not self._valid():
+            return out^
+        var buf = List[Int](length=1024, fill=0)
+        var n = self._bridge()[unsafe_offset=0].v6_ext.streaming_loaded_mesh_ids(
+            self._host_ctx, Pointer[Int, MutAnyOrigin](unsafe_from_address=Int(buf.unsafe_ptr())), len(buf)
+        )
+        keep(buf)
+        if n <= 0:
+            return out^
+        var lim = min(n, len(buf))
+        for i in range(lim):
+            out.append(buf[i])
+        return out^
+
+    def resident_cluster_ids(self, vm_handle: Int) -> List[Int]:
+        var out = List[Int]()
+        if not self._valid():
+            return out^
+        var buf = List[Int](length=1024, fill=0)
+        var n = self._bridge()[unsafe_offset=0].v6_ext.resident_cluster_ids(
+            self._host_ctx,
+            vm_handle,
+            Pointer[Int, MutAnyOrigin](unsafe_from_address=Int(buf.unsafe_ptr())),
+            len(buf),
+        )
+        keep(buf)
+        if n <= 0:
+            return out^
+        var lim = min(n, len(buf))
+        for i in range(lim):
+            out.append(buf[i])
+        return out^
+
+    def clear(mut self):
+        if self._valid():
+            self._bridge()[unsafe_offset=0].v6_ext.clear(self._host_ctx)
+
+    def set_cdl_grade(
+        mut self,
+        slope: Vec3 = Vec3(1.0, 1.0, 1.0),
+        offset: Vec3 = Vec3(0.0, 0.0, 0.0),
+        power: Vec3 = Vec3(1.0, 1.0, 1.0),
+        enabled: Bool = True,
+    ):
+        if self._valid():
+            self._bridge()[unsafe_offset=0].v6_ext.set_cdl_grade(
+                self._host_ctx, slope, offset, power, Int32(1) if enabled else Int32(0)
+            )
+
+    def set_lut3d_preset(mut self, preset_name: String, intensity: Float32 = 1.0) -> Int:
+        if not self._valid():
+            return -1
+        var sp = _str_span(preset_name)
+        var slot = self._bridge()[unsafe_offset=0].v6_ext.set_lut3d_preset(
+            self._host_ctx, sp[0], sp[1], intensity
+        )
+        keep(preset_name)
+        return slot
+
+    def clear_lut3d(mut self):
+        if self._valid():
+            self._bridge()[unsafe_offset=0].v6_ext.clear_lut3d(self._host_ctx)
+
+    def export_flscn(mut self, path: String) raises -> Bool:
+        if not self._valid():
+            return False
+        var sp = _str_span(path)
+        var ok = self._bridge()[unsafe_offset=0].v6_ext.export_flscn(self._host_ctx, sp[0], sp[1]) != 0
+        keep(path)
+        return ok
+
+    def export_web_tweaks_json(self) -> String:
+        if not self._valid():
+            return String("[]")
+        var buf = List[UInt8](length=16384, fill=0)
+        var n = self._bridge()[unsafe_offset=0].v6_ext.export_web_tweaks_json(
+            self._host_ctx,
+            Pointer[UInt8, MutAnyOrigin](unsafe_from_address=Int(buf.unsafe_ptr())),
+            len(buf),
+        )
+        keep(buf)
+        if n <= 0:
+            return String("[]")
+        buf.resize(min(n, len(buf)), 0)
+        return String(unsafe_from_utf8=buf)
+
+    def enable_audio(
+        mut self,
+        start_rt: Bool = False,
+        sample_rate: Int = 48000,
+        quantum_frames: Int = 256,
+    ) -> Bool:
+        if not self._valid():
+            return False
+        return (
+            self._bridge()[unsafe_offset=0].v6_ext.enable_audio(
+                self._host_ctx, Int32(1) if start_rt else Int32(0), sample_rate, quantum_frames
+            )
+            != 0
+        )
+
+    def play_cycles(
+        mut self,
+        code: String,
+        gain: Float32 = 0.85,
+        bus_id: Int = 1,
+    ) -> Int:
+        if not self._valid():
+            return -1
+        var sp = _str_span(code)
+        var h = self._bridge()[unsafe_offset=0].v6_ext.play_cycles(
+            self._host_ctx, sp[0], sp[1], gain, bus_id
+        )
+        keep(code)
+        return h
+
+    def set_room_convolution(
+        mut self,
+        rt60_sec: Float32 = 1.4,
+        predelay_ms: Float32 = 12.0,
+        wet_mix: Float32 = 0.22,
+    ) -> Bool:
+        if not self._valid():
+            return False
+        return (
+            self._bridge()[unsafe_offset=0].v6_ext.set_room_convolution(
+                self._host_ctx, rt60_sec, predelay_ms, wet_mix
+            )
+            != 0
+        )
+
+    def hotswap_surface_shader_spirv(
+        mut self,
+        name: String,
+        shader_id: Int,
+        spv_words: List[UInt32],
+        spv_rt_words: List[UInt32] = List[UInt32](),
+    ) -> Bool:
+        if not self._valid():
+            return False
+        var sp = _str_span(name)
+        var spv_ptr = Pointer[UInt32, ImmutAnyOrigin](
+            unsafe_from_address=Int(spv_words.unsafe_ptr()) if len(spv_words) > 0 else 0
+        )
+        var rt_ptr = Pointer[UInt32, ImmutAnyOrigin](
+            unsafe_from_address=Int(spv_rt_words.unsafe_ptr()) if len(spv_rt_words) > 0 else 0
+        )
+        var ok = self._bridge()[unsafe_offset=0].v6_ext.hotswap_surface_shader_spirv(
+            self._host_ctx, sp[0], sp[1], shader_id, spv_ptr, len(spv_words), rt_ptr, len(spv_rt_words)
+        ) != 0
+        keep(name)
+        keep(spv_words)
+        keep(spv_rt_words)
+        return ok
+
+    def set_surface_shader_params_by_id(mut self, shader_id: Int, params: ShaderParamBlock) -> Bool:
+        if not self._valid():
+            return False
+        var raw = List[Float32](length=16, fill=Float32(0.0))
+        for i in range(16):
+            raw[i] = params.values[i]
+        var ok = self._bridge()[unsafe_offset=0].v6_ext.set_surface_shader_params_by_id(
+            self._host_ctx,
+            shader_id,
+            Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(raw.unsafe_ptr())),
+        ) != 0
+        keep(raw)
+        return ok
+
+    def set_surface_shader_params(mut self, mat: StageMaterial, params: ShaderParamBlock) -> Bool:
+        return self.set_surface_shader_params_by_id(mat.shader_id, params)
+
+    def clear_foliage_field(mut self):
+        if self._valid():
+            self._bridge()[unsafe_offset=0].v6_ext.clear_foliage_field(self._host_ctx)
+    # END GENERATED SKETCH BRIDGE V6
 
 
 def scatter(

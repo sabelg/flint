@@ -19,6 +19,67 @@ permissions:
   contents: read
 
 jobs:
+  pr-fast-gate:
+    name: PR Fast Honest Gate (<15m, ci-plan + fuzz + FLIP + parity)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      FLINT_CI_JOBS: "4"
+      FLINT_USE_MOJOPKG: "1"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+
+      - uses: prefix-dev/setup-pixi@ba3bb36eb2066252b2363392b7739741bb777659 # v0.8.1
+        with:
+          run-install: false
+
+      - name: Cache pixi environment
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            .pixi
+            ~/.cache/rattler
+          key: pixi-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pixi.toml', 'pixi.lock') }}
+          restore-keys: |
+            pixi-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Cache incremental Flint build artifacts & .mojoc layers
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            build/pkgs
+            build/fuzz_tool
+            build/flint-v6-build-dx-ci-test
+            build/flint-v6-build-dx-ci-test.opt
+            build/graphics-qualification/flint-flip-check
+          key: flint-v6-cache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pixi.lock', 'src/flint/core/perf_history.mojo', 'tools/fuzz_tool.mojo') }}
+          restore-keys: |
+            flint-v6-cache-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Install Mojo 1.2 toolchain
+        run: pixi install
+
+      - name: Install lavapipe (software Vulkan) & chrpath
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 chrpath binutils
+
+      - name: Run <15m PR Fast Gate (ci-plan, bridge parity, fuzz, FLIP, impacted tests)
+        run: |
+          BASE_REF="HEAD~1"
+          if [ -n "${GITHUB_BASE_REF:-}" ] && git rev-parse --verify "origin/${GITHUB_BASE_REF}" >/dev/null 2>&1; then
+            BASE_REF="origin/${GITHUB_BASE_REF}"
+          fi
+          bash tools/ci.sh --pr-fast --base "$BASE_REF"
+
+      - name: Upload PR-fast CI logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ci-logs-pr-fast
+          path: build/ci-logs/
+          if-no-files-found: ignore
+
   cpu:
     name: CPU subset (tools/ci.sh)
     runs-on: ubuntu-24.04
@@ -194,8 +255,10 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
-      - name: Run WebGPU, Publish & CLI Python suites
+      - name: Run WebGPU, Publish, Bridge Parity & CLI Python suites
         run: |
+          python3 tools/gen_sketch_bridge.py --check
+          python3 tools/test_flint_v6_cli_ci.py
           python3 tools/test_bet_g_webgpu.py
           python3 tools/test_web_dx_publish.py
           python3 tools/test_flint_pkg.py

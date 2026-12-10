@@ -99,6 +99,18 @@ def perf_metrics() -> List[PerfMetric]:
     list.append(PerfMetric("replicator_16c_256e_tick_p99_ms", "lab_net", "replicator_16c_256e_tick_p99_ms=", 0.05, 5.0))
     list.append(PerfMetric("replicator_bandwidth_gate_24kbs_p99_ms", "lab_net", "replicator_bandwidth_gate_24kbs_p99_ms=", 1.5, 100.0))
     list.append(PerfMetric("lab_harness_flip_and_csv_p99_ms", "lab_net", "lab_harness_flip_and_csv_p99_ms=", 0.10, 50.0))
+    # Build-time & peak RSS memory governance (v6: closes previously unjudged build_s & MEMORY_GROWTH_LIMIT gaps)
+    list.append(PerfMetric("build_s", "build", "build_s=", 5.0, 900.0, REGRESSION_LIMIT))
+    list.append(PerfMetric("memory_rss_mb", "runtime", "memory_rss_mb=", 8.0, 2048.0, MEMORY_GROWTH_LIMIT))
+    # R1-R6 Large-Scene, Atmosphere/PT, 3D Tiles Streaming, Cloth/Foliage, Post-FX & 3DGS metrics (`labs/lab_bench.mojo` / `labs/lab_world_stream.mojo`)
+    list.append(PerfMetric("r1_vmesh_cluster_cull_p99_ms", "lab_bench", "r1_vmesh_cluster_cull_p99_ms=", 0.15, 6.0))
+    list.append(PerfMetric("r1_large_scene_frame_p99_ms", "lab_bench", "r1_large_scene_frame_p99_ms=", 0.50, 16.6))
+    list.append(PerfMetric("r2_clouds_hdri_frame_p99_ms", "lab_bench", "r2_clouds_hdri_frame_p99_ms=", 0.25, 12.0))
+    list.append(PerfMetric("r2_path_tracer_spp16_p99_ms", "lab_bench", "r2_path_tracer_spp16_p99_ms=", 1.00, 80.0))
+    list.append(PerfMetric("r3_3dtiles_stream_tick_p99_ms", "lab_world_stream", "r3_3dtiles_stream_tick_p99_ms=", 0.20, 8.0))
+    list.append(PerfMetric("r4_foliage_cloth_step_p99_ms", "lab_bench", "r4_foliage_cloth_step_p99_ms=", 0.20, 6.0))
+    list.append(PerfMetric("r5_postfx_grading_frame_p99_ms", "lab_bench", "r5_postfx_grading_frame_p99_ms=", 0.10, 4.0))
+    list.append(PerfMetric("r6_3dgs_sort_render_p99_ms", "lab_bench", "r6_3dgs_sort_render_p99_ms=", 0.25, 12.0))
     return list^
 
 
@@ -425,9 +437,9 @@ def remeasured_cell(findings: List[Finding]) -> String:
 
 
 def build_seconds_cell(text: String) -> String:
-    """The row's `build_s` cell: how long the gate's build step
-    took, whole seconds, or empty when it is not a whole number. Written,
-    never judged: no PerfMetric is named build_s."""
+    """The row's `build_s` cell: how long the gate's build step took, whole
+    seconds, or empty when it is not a whole number. Registered in `perf_metrics()`
+    so build-time regressions are judged by the perf gate."""
     if text.byte_length() == 0:
         return String()
     for byte in text.as_bytes():
