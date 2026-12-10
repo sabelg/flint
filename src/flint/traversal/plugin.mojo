@@ -165,7 +165,7 @@ def _sys_traversal_fixed(
     `CharacterControllerComponent.parkour_override`, and drives `NeuralInbetweenComponent`."""
     ref world = world_ptr[unsafe_offset=0]
     ref resources = res_ptr[unsafe_offset=0]
-    var phys_opt = resources.get_ptr[PhysicsWorld]()
+    var phys_opt = resources.get_ptr_mut[PhysicsWorld]()
     if not phys_opt:
         return
     ref physics = phys_opt.value()[unsafe_offset=0]
@@ -192,7 +192,7 @@ def _sys_traversal_fixed(
         if not ps.active and auto_probe and kc.active:
             var fwd = _resolve_probe_forward(world, e, kc)
             var probe = ps.probe_environment(physics, kc.controller, fwd)
-            if probe.detected and ps.begin_action(probe):
+            if probe.detected and ps.begin_action_on_body(probe, physics):
                 if st_opt:
                     st_opt.value()[unsafe_offset=0].maneuvers_started += 1
 
@@ -206,6 +206,9 @@ def _sys_traversal_fixed(
             ps.action == PARKOUR_WALL_RUN_LEFT or ps.action == PARKOUR_WALL_RUN_RIGHT
         )
         var sample = ps.step_with_physics(dt, kc.controller, physics)
+        # Keep KCC trigger/overlap proxy synchronized during parkour_override!
+        if kc.proxy_body_id >= 0:
+            physics.sync_kcc_proxy(kc.proxy_body_id, kc.controller.pos, kc.controller.velocity)
 
         var lt_opt = world.get_ptr_mut[LocalTransform](e)
         if lt_opt:

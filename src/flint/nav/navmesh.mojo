@@ -3033,7 +3033,7 @@ struct NavMesh(Copyable, Movable):
             ref u_poly = self.polys[best_u]
             for ni in range(len(u_poly.neighbors)):
                 var v = u_poly.neighbors[ni]
-                if q.closed[v]:
+                if v < 0 or v >= len(self.polys) or q.closed[v]:
                     continue
                 var v_area = self.polys[v].area
                 if not q.filter.passes(v_area, self.area_flags[Int(v_area) & 63]):
@@ -3550,3 +3550,136 @@ struct NavMesh(Copyable, Movable):
         self.epoch += 1
 
         r.leave()
+
+    def _edge_has_portal(self, poly_idx: Int, a: Vec3, b: Vec3, tol2: Float32 = 0.04) -> Bool:
+        """Returns True if polygon edge `(a, b)` matches an active portal neighbor edge."""
+        ref p = self.polys[poly_idx]
+        var mid_x = (a.x + b.x) * Float32(0.5)
+        var mid_z = (a.z + b.z) * Float32(0.5)
+        for ni in range(len(p.neighbors)):
+            if p.neighbors[ni] < 0 or ni >= len(p.portal_left) or ni >= len(p.portal_right):
+                continue
+            var pl = p.portal_left[ni]
+            var pr = p.portal_right[ni]
+            var pmx = (pl.x + pr.x) * Float32(0.5)
+            var pmz = (pl.z + pr.z) * Float32(0.5)
+            var dx = mid_x - pmx
+            var dz = mid_z - pmz
+            if dx * dx + dz * dz <= tol2:
+                return True
+            # Also check collinear overlap along edge segment
+            var abx = b.x - a.x
+            var abz = b.z - a.z
+            var l2 = abx * abx + abz * abz
+            if l2 > Float32(1.0e-8):
+                var t = max(Float32(0.0), min(Float32(1.0), ((pmx - a.x) * abx + (pmz - a.z) * abz) / l2))
+                var cx = a.x + abx * t
+                var cz = a.z + abz * t
+                if (pmx - cx) * (pmx - cx) + (pmz - cz) * (pmz - cz) <= tol2:
+                    return True
+        return False
+
+    def extract_boundary_edges(
+        self,
+        center_poly: Int,
+        max_hops: Int = 1,
+    ) -> List[Tuple[Vec3, Vec3]]:
+        """Extracts non-portal boundary (cliff/wall) edges of `center_poly` and its
+        `max_hops`-ring neighbor polygons so ORCA can proactively avoid cliffs."""
+        var out = List[Tuple[Vec3, Vec3]]()
+        var n_polys = len(self.polys)
+        if center_poly < 0 or center_poly >= n_polys:
+            return out^
+        var visited = List[Int]()
+        visited.append(center_poly)
+        var frontier_start = 0
+        for _ in range(max(0, min(3, max_hops))):
+            var frontier_end = len(visited)
+            for fi in range(frontier_start, frontier_end):
+                var pi = visited[fi]
+                ref p = self.polys[pi]
+                for ni in range(len(p.neighbors)):
+                    var nb = p.neighbors[ni]
+                    if nb < 0 or nb >= n_polys:
+                        continue
+                    var seen = False
+                    for vk in range(len(visited)):
+                        if visited[vk] == nb:
+                            seen = True
+                            break
+                    if not seen:
+                        visited.append(nb)
+            frontier_start = frontier_end
+
+        for vi in range(len(visited)):
+            var pi = visited[vi]
+            ref p = self.polys[pi]
+            var nv = len(p.verts)
+            for ei in range(nv):
+                var a = p.verts[ei]
+                var b = p.verts[(ei + 1) % nv]
+                if not self._edge_has_portal(pi, a, b):
+                    out.append((a, b))
+        return out^
+
+    def move_along_surface(
+        self,
+        start_poly_in: Int,
+        start_pos: Vec3,
+        target_pos: Vec3,
+        max_steps: Int = 8,
+    ) -> Tuple[Int, Vec3]:
+        """Walks from `(start_poly_in, start_pos)` toward `target_pos` across walkable
+        `NavMesh` portals and strictly clamps `(x, z)` inside valid polygon boundaries
+        (preventing ORCA/SOR depenetration from ever pushing agents off cliffs or into voids)."""
+        var n_polys = len(self.polys)
+        if n_polys == 0:
+            return (-1, target_pos)
+        var cur = start_poly_in
+        if cur < 0 or cur >= n_polys or len(self.polys[cur].verts) < 3:
+            var near = self.find_nearest_poly(start_pos, Float32(4.0))
+            cur = near[0]
+            if cur < 0:
+                return (-1, start_pos)
+
+        # Fast path: target already inside current polygon
+        if self.polys[cur].contains_xz(target_pos, Float32(1.0e-4)):
+            return (cur, Vec3(target_pos.x, self.polys[cur].sample_y(target_pos.x, target_pos.z), target_pos.z))
+
+        # Bounded BFS over connected walkable neighbors (Detour-style moveAlongSurface):
+        # never gets trapped at shared corners/T-junctions while strictly preventing cliff/gap jumps.
+        var max_vis = max(8, min(32, max_steps * 4))
+        var visited = List[Int](capacity=max_vis)
+        visited.append(cur)
+        var head = 0
+        var best_poly = cur
+        var best_pt = self.polys[cur].closest_point_xz(target_pos)
+        var best_d2 = (target_pos.x - best_pt.x) * (target_pos.x - best_pt.x) + (target_pos.z - best_pt.z) * (target_pos.z - best_pt.z)
+
+        while head < len(visited):
+            var u = visited[head]
+            head += 1
+            ref pu = self.polys[u]
+            for ni in range(len(pu.neighbors)):
+                var nb = pu.neighbors[ni]
+                if nb < 0 or nb >= n_polys or len(self.polys[nb].verts) < 3:
+                    continue
+                var seen = False
+                for vk in range(len(visited)):
+                    if visited[vk] == nb:
+                        seen = True
+                        break
+                if seen:
+                    continue
+                if self.polys[nb].contains_xz(target_pos, Float32(1.0e-4)):
+                    return (nb, Vec3(target_pos.x, self.polys[nb].sample_y(target_pos.x, target_pos.z), target_pos.z))
+                var ncp = self.polys[nb].closest_point_xz(target_pos)
+                var nd2 = (target_pos.x - ncp.x) * (target_pos.x - ncp.x) + (target_pos.z - ncp.z) * (target_pos.z - ncp.z)
+                if nd2 + Float32(1.0e-6) < best_d2:
+                    best_d2 = nd2
+                    best_poly = nb
+                    best_pt = ncp
+                if len(visited) < max_vis:
+                    visited.append(nb)
+
+        return (best_poly, best_pt)

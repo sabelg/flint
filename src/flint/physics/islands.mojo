@@ -575,3 +575,197 @@ struct ConstraintGraph(Copyable, Movable):
             self.colours.append(input.integer())
         if input.failed:
             raise Error("corrupted colour blob")
+
+    def assign_joint_colors(
+        self,
+        rows_a: List[Int],
+        rows_b: List[Int],
+        num_bodies: Int,
+    ) -> Tuple[List[Int], Int]:
+        """Graph-colors Joint or SixDofMotorJoint constraints into `GRAPH_COLOURS`
+        conflict-free batches (plus `OVERFLOW_COLOUR` when a body exceeds 24 incident
+        joints). Bodies with index `< 0` or `>= num_bodies` are treated as static."""
+        var count = len(rows_a)
+        var colors = List[Int](length=count, fill=OVERFLOW_COLOUR)
+        if count == 0:
+            return (colors^, 0)
+        var body_bits = List[UInt32](length=max(1, num_bodies), fill=0)
+        var seen = UInt32(0)
+        for k in range(count):
+            var a = rows_a[k]
+            var b = rows_b[k]
+            var dyn_a = a >= 0 and a < num_bodies
+            var dyn_b = b >= 0 and b < num_bodies
+            var taken = UInt32(0)
+            if dyn_a:
+                taken |= body_bits[a]
+            if dyn_b:
+                taken |= body_bits[b]
+            var chosen = -1
+            if dyn_a and dyn_b:
+                for c in range(GRAPH_COLOURS):
+                    if (taken & (UInt32(1) << UInt32(c))) == 0:
+                        chosen = c
+                        break
+            else:
+                var c = GRAPH_COLOURS - 1
+                while c >= 0:
+                    if (taken & (UInt32(1) << UInt32(c))) == 0:
+                        chosen = c
+                        break
+                    c -= 1
+            if chosen < 0:
+                colors[k] = OVERFLOW_COLOUR
+            else:
+                colors[k] = chosen
+                var bit = UInt32(1) << UInt32(chosen)
+                seen |= bit
+                if dyn_a:
+                    body_bits[a] |= bit
+                if dyn_b:
+                    body_bits[b] |= bit
+        var used = 0
+        for c in range(GRAPH_COLOURS):
+            if (seen & (UInt32(1) << UInt32(c))) != 0:
+                used += 1
+        return (colors^, used)
+
+
+struct SolverIslandSlice(Copyable, Movable):
+    """A single disjoint connected component of dynamic solver bodies, contact manifolds,
+    standard joints, and SixDofMotorJoints that can run all substeps lock-free in cache."""
+    var bodies: List[Int]
+    var manifolds: List[Int]
+    var joint_rows: List[Int]
+    var s6_entries: List[Int]
+
+    def __init__(out self):
+        self.bodies = List[Int]()
+        self.manifolds = List[Int]()
+        self.joint_rows = List[Int]()
+        self.s6_entries = List[Int]()
+
+
+struct SolverIslandPartition(Copyable, Movable):
+    """Disjoint island partition built over active solver bodies and constraints."""
+    var islands: List[SolverIslandSlice]
+    var body_to_island: List[Int]
+
+    def __init__(out self):
+        self.islands = List[SolverIslandSlice]()
+        self.body_to_island = List[Int]()
+
+
+def _uf_find(mut parent: List[Int], x_in: Int) -> Int:
+    var x = x_in
+    while parent[x] != x:
+        parent[x] = parent[parent[x]]
+        x = parent[x]
+    return x
+
+
+def _uf_union(mut parent: List[Int], mut rank: List[Int], a: Int, b: Int):
+    var ra = _uf_find(parent, a)
+    var rb = _uf_find(parent, b)
+    if ra == rb:
+        return
+    if rank[ra] < rank[rb]:
+        parent[ra] = rb
+    elif rank[ra] > rank[rb]:
+        parent[rb] = ra
+    else:
+        parent[rb] = ra
+        rank[ra] += 1
+
+
+def partition_solver_islands(
+    num_bodies: Int,
+    body_moves: List[Bool],
+    contact_a: List[Int],
+    contact_b: List[Int],
+    joint_a: List[Int],
+    joint_b: List[Int],
+    s6_a: List[Int],
+    s6_b: List[Int],
+) -> SolverIslandPartition:
+    """Partitions active dynamic bodies and all contacts/joints/6-DOF joints into
+    independent islands via union-find. Every constraint touches bodies in at most one
+    island, so islands can run all physics substeps lock-free in parallel."""
+    var out = SolverIslandPartition()
+    out.body_to_island = List[Int](length=num_bodies, fill=-1)
+    if num_bodies <= 0:
+        return out^
+
+    var parent = List[Int](capacity=num_bodies)
+    var rank = List[Int](length=num_bodies, fill=0)
+    for i in range(num_bodies):
+        parent.append(i)
+
+    for k in range(len(contact_a)):
+        var a = contact_a[k]
+        var b = contact_b[k]
+        if a >= 0 and a < num_bodies and b >= 0 and b < num_bodies:
+            if body_moves[a] and body_moves[b]:
+                _uf_union(parent, rank, a, b)
+
+    for k in range(len(joint_a)):
+        var a = joint_a[k]
+        var b = joint_b[k]
+        if a >= 0 and a < num_bodies and b >= 0 and b < num_bodies:
+            if body_moves[a] and body_moves[b]:
+                _uf_union(parent, rank, a, b)
+
+    for k in range(len(s6_a)):
+        var a = s6_a[k]
+        var b = s6_b[k]
+        if a >= 0 and a < num_bodies and b >= 0 and b < num_bodies:
+            if body_moves[a] and body_moves[b]:
+                _uf_union(parent, rank, a, b)
+
+    var root_to_island = List[Int](length=num_bodies, fill=-1)
+    for i in range(num_bodies):
+        if not body_moves[i]:
+            continue
+        var r = _uf_find(parent, i)
+        var isl = root_to_island[r]
+        if isl < 0:
+            isl = len(out.islands)
+            root_to_island[r] = isl
+            out.islands.append(SolverIslandSlice())
+        out.body_to_island[i] = isl
+        out.islands[isl].bodies.append(i)
+
+    for k in range(len(contact_a)):
+        var a = contact_a[k]
+        var b = contact_b[k]
+        var isl = -1
+        if a >= 0 and a < num_bodies and out.body_to_island[a] >= 0:
+            isl = out.body_to_island[a]
+        elif b >= 0 and b < num_bodies and out.body_to_island[b] >= 0:
+            isl = out.body_to_island[b]
+        if isl >= 0:
+            out.islands[isl].manifolds.append(k)
+
+    for k in range(len(joint_a)):
+        var a = joint_a[k]
+        var b = joint_b[k]
+        var isl = -1
+        if a >= 0 and a < num_bodies and out.body_to_island[a] >= 0:
+            isl = out.body_to_island[a]
+        elif b >= 0 and b < num_bodies and out.body_to_island[b] >= 0:
+            isl = out.body_to_island[b]
+        if isl >= 0:
+            out.islands[isl].joint_rows.append(k)
+
+    for k in range(len(s6_a)):
+        var a = s6_a[k]
+        var b = s6_b[k]
+        var isl = -1
+        if a >= 0 and a < num_bodies and out.body_to_island[a] >= 0:
+            isl = out.body_to_island[a]
+        elif b >= 0 and b < num_bodies and out.body_to_island[b] >= 0:
+            isl = out.body_to_island[b]
+        if isl >= 0:
+            out.islands[isl].s6_entries.append(k)
+
+    return out^

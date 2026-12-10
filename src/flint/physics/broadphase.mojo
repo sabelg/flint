@@ -676,3 +676,229 @@ def find_pairs_into_bvh8(
     result.wide = 0
     result.jobs = job_count
     return result^
+
+
+struct SplitBroadphaseBvh8(Copyable, Movable):
+    """Two-layer 8-wide SAH BVH broadphase splitting static geometry (`static_nodes8`,
+    rebuilt lazily only on static insert/remove) from dynamic bodies (`dynamic_nodes8`,
+    O(N)-refitted when dynamic count is unchanged), with incremental insert/remove."""
+    var static_nodes8: List[BroadphaseNode8]
+    var dynamic_nodes8: List[BroadphaseNode8]
+    var is_static: List[Bool]
+    var live: List[Bool]
+    var awake: List[Bool]
+    var lo: List[Vec3]
+    var hi: List[Vec3]
+    var static_dirty: Bool
+    var dynamic_dirty: Bool
+    var static_rebuilds: Int
+    var dynamic_refits: Int
+    var dynamic_rebuilds: Int
+    var static_count: Int
+    var dynamic_count: Int
+
+    def __init__(out self):
+        self.static_nodes8 = List[BroadphaseNode8]()
+        self.dynamic_nodes8 = List[BroadphaseNode8]()
+        self.is_static = List[Bool]()
+        self.live = List[Bool]()
+        self.awake = List[Bool]()
+        self.lo = List[Vec3]()
+        self.hi = List[Vec3]()
+        self.static_dirty = True
+        self.dynamic_dirty = True
+        self.static_rebuilds = 0
+        self.dynamic_refits = 0
+        self.dynamic_rebuilds = 0
+        self.static_count = 0
+        self.dynamic_count = 0
+
+    def _ensure_slot(mut self, slot: Int):
+        while len(self.live) <= slot:
+            self.live.append(False)
+            self.is_static.append(False)
+            self.awake.append(False)
+            self.lo.append(Vec3())
+            self.hi.append(Vec3())
+
+    def insert_static(mut self, slot: Int, blo: Vec3, bhi: Vec3):
+        self._ensure_slot(slot)
+        if not self.live[slot]:
+            self.static_count += 1
+        elif not self.is_static[slot]:
+            self.dynamic_count -= 1
+            self.static_count += 1
+            self.dynamic_dirty = True
+        self.live[slot] = True
+        self.is_static[slot] = True
+        self.awake[slot] = False
+        self.lo[slot] = blo
+        self.hi[slot] = bhi
+        self.static_dirty = True
+
+    def remove_static(mut self, slot: Int):
+        if slot >= 0 and slot < len(self.live) and self.live[slot] and self.is_static[slot]:
+            self.live[slot] = False
+            self.static_count -= 1
+            self.static_dirty = True
+
+    def insert_dynamic(mut self, slot: Int, blo: Vec3, bhi: Vec3, is_awake: Bool = True):
+        self._ensure_slot(slot)
+        var topology_changed = False
+        if not self.live[slot]:
+            self.dynamic_count += 1
+            topology_changed = True
+        elif self.is_static[slot]:
+            self.static_count -= 1
+            self.dynamic_count += 1
+            self.static_dirty = True
+            topology_changed = True
+        self.live[slot] = True
+        self.is_static[slot] = False
+        self.awake[slot] = is_awake
+        self.lo[slot] = blo
+        self.hi[slot] = bhi
+        if topology_changed:
+            self.dynamic_dirty = True
+
+    def update_dynamic(mut self, slot: Int, blo: Vec3, bhi: Vec3, is_awake: Bool = True):
+        if slot >= 0 and slot < len(self.live) and self.live[slot] and not self.is_static[slot]:
+            self.lo[slot] = blo
+            self.hi[slot] = bhi
+            self.awake[slot] = is_awake
+        else:
+            self.insert_dynamic(slot, blo, bhi, is_awake)
+
+    def remove_dynamic(mut self, slot: Int):
+        if slot >= 0 and slot < len(self.live) and self.live[slot] and not self.is_static[slot]:
+            self.live[slot] = False
+            self.awake[slot] = False
+            self.dynamic_count -= 1
+            self.dynamic_dirty = True
+
+    def sync_from_input(mut self, input: BroadphaseInput, static_flags: List[Bool]):
+        """Synchronizes static and dynamic layers from a `BroadphaseInput` + `static_flags`,
+        marking the static BVH8 dirty ONLY when a static body is added, removed, or moved."""
+        var rows = input.rows()
+        if rows > 0:
+            self._ensure_slot(rows - 1)
+        for r in range(rows):
+            var want_live = input.live[r]
+            var want_static = static_flags[r] if r < len(static_flags) else (not input.awake[r])
+            if not want_live:
+                if self.live[r]:
+                    if self.is_static[r]:
+                        self.remove_static(r)
+                    else:
+                        self.remove_dynamic(r)
+                continue
+            if want_static:
+                var changed = (
+                    not self.live[r]
+                    or not self.is_static[r]
+                    or (self.lo[r] - input.lo[r]).length_squared() > Float32(1.0e-10)
+                    or (self.hi[r] - input.hi[r]).length_squared() > Float32(1.0e-10)
+                )
+                if changed:
+                    self.insert_static(r, input.lo[r], input.hi[r])
+            else:
+                self.update_dynamic(r, input.lo[r], input.hi[r], input.awake[r])
+        for r in range(rows, len(self.live)):
+            if self.live[r]:
+                if self.is_static[r]:
+                    self.remove_static(r)
+                else:
+                    self.remove_dynamic(r)
+
+    def _build_layer_bvh8(
+        self,
+        want_static: Bool,
+    ) -> List[BroadphaseNode8]:
+        var rows = len(self.live)
+        var layer_rows = List[Int]()
+        var bp_in = BroadphaseInput()
+        var default_filter = CollisionFilter()
+        var cx = List[Float32](length=rows, fill=0.0)
+        var cy = List[Float32](length=rows, fill=0.0)
+        var cz = List[Float32](length=rows, fill=0.0)
+        for r in range(rows):
+            var blo = self.lo[r]
+            var bhi = self.hi[r]
+            var active_in_layer = (
+                self.live[r]
+                and self.is_static[r] == want_static
+                and blo.x <= bhi.x and blo.y <= bhi.y and blo.z <= bhi.z
+            )
+            bp_in.add(blo, bhi, active_in_layer, self.awake[r], default_filter)
+            if active_in_layer:
+                layer_rows.append(r)
+                cx[r] = (blo.x + bhi.x) * Float32(0.5)
+                cy[r] = (blo.y + bhi.y) * Float32(0.5)
+                cz[r] = (blo.z + bhi.z) * Float32(0.5)
+        var out_nodes = List[BroadphaseNode8]()
+        if len(layer_rows) == 0:
+            return out_nodes^
+        var bin_nodes = List[_BpBinNode](capacity=2 * len(layer_rows))
+        var bin_root = _build_bp_bvh2(bp_in, layer_rows, cx, cy, cz, 0, len(layer_rows), bin_nodes)
+        out_nodes.reserve((len(layer_rows) + _BP_LANES - 1) // _BP_LANES + 4)
+        _ = _collapse_bp_bvh8(bin_nodes, bin_root, out_nodes)
+        return out_nodes^
+
+    def query_pairs(mut self) -> PairResult:
+        """Updates dynamic BVH8 (refitting O(N) when topology is unchanged) and lazily rebuilds
+        static BVH8 only when `static_dirty`, then returns sorted, deduplicated `(a, b)` pairs
+        covering dynamic-vs-dynamic AND dynamic-vs-static overlaps (zero static-vs-static work)."""
+        var result = PairResult()
+        var rows = len(self.live)
+        if rows < 2:
+            return result^
+
+        if self.static_dirty:
+            self.static_nodes8 = self._build_layer_bvh8(True)
+            self.static_dirty = False
+            self.static_rebuilds += 1
+
+        var dyn_in = BroadphaseInput()
+        var default_filter = CollisionFilter()
+        var awake_dyn = List[Int]()
+        var dyn_live = 0
+        for r in range(rows):
+            var blo = self.lo[r]
+            var bhi = self.hi[r]
+            var is_dyn = (
+                self.live[r]
+                and not self.is_static[r]
+                and blo.x <= bhi.x and blo.y <= bhi.y and blo.z <= bhi.z
+            )
+            dyn_in.add(blo, bhi, is_dyn, self.awake[r], default_filter)
+            if is_dyn:
+                dyn_live += 1
+                if self.awake[r]:
+                    awake_dyn.append(r)
+
+        if len(awake_dyn) == 0:
+            return result^
+
+        var did_refit = False
+        if not self.dynamic_dirty and len(self.dynamic_nodes8) > 0 and dyn_live > 0:
+            did_refit = refit_bvh8_from_input(dyn_in, self.dynamic_nodes8, dyn_live)
+        if did_refit:
+            self.dynamic_refits += 1
+        else:
+            self.dynamic_nodes8 = self._build_layer_bvh8(False)
+            self.dynamic_dirty = False
+            self.dynamic_rebuilds += 1
+
+        # Build unified input for query bounds check
+        var all_in = BroadphaseInput()
+        for r in range(rows):
+            all_in.add(self.lo[r], self.hi[r], self.live[r], self.awake[r], default_filter)
+
+        if len(self.dynamic_nodes8) > 0:
+            _query_awake_chunk(all_in, self.dynamic_nodes8, awake_dyn, 0, len(awake_dyn), rows, result.pairs)
+        if len(self.static_nodes8) > 0:
+            _query_awake_chunk(all_in, self.static_nodes8, awake_dyn, 0, len(awake_dyn), rows, result.pairs)
+        _sort_and_dedup_pairs(result.pairs)
+        result.cells = len(self.static_nodes8) + len(self.dynamic_nodes8)
+        result.jobs = 1
+        return result^

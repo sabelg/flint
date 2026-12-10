@@ -11,7 +11,7 @@ Each scoring test min-max normalises its raw values over surviving items; the it
 weighted sum. `generate_cover_points` samples navmesh boundary edges backed by physics walls.
 """
 from std.collections import List
-from std.math import sqrt, min, max, isfinite
+from std.math import floor, sqrt, min, max, isfinite
 from flint.core.math import Vec3
 from flint.core.detmath import det_sin, det_cos, PI
 from flint.physics.filter import CollisionFilter, CAT_ALL
@@ -354,3 +354,247 @@ def find_best_cover(
             best_d2 = d2
             best = i
     return best
+
+
+# =========================================================================
+# Flint v6: Spatial-Hashed CoverMap & Time-Sliced Budgeted EnvQueryManager
+# =========================================================================
+
+comptime EQS_STATUS_IDLE: Int = 0
+comptime EQS_STATUS_RUNNING: Int = 1
+comptime EQS_STATUS_DONE: Int = 2
+
+
+struct CoverMap(Copyable, Movable):
+    """Pre-baked spatial-hashed cache of `CoverPoint`s enabling O(1)-cell cover queries
+    instead of regenerating all navmesh cover points every frame."""
+    var points: List[CoverPoint]
+    var cell_size: Float32
+    var cell_x: List[Int]
+    var cell_z: List[Int]
+    var baked_epoch: Int
+
+    def __init__(out self, cell_size: Float32 = 4.0):
+        self.points = List[CoverPoint]()
+        self.cell_size = max(Float32(0.5), cell_size)
+        self.cell_x = List[Int]()
+        self.cell_z = List[Int]()
+        self.baked_epoch = -1
+
+    def bake(
+        mut self,
+        nav: NavMesh,
+        world: PhysicsWorld,
+        spacing: Float32 = 1.0,
+        crouch_height: Float32 = 0.8,
+    ) -> Int:
+        self.points = generate_cover_points(nav, world, spacing=spacing, crouch_height=crouch_height)
+        self.cell_x.clear()
+        self.cell_z.clear()
+        var inv_cs = Float32(1.0) / self.cell_size
+        for i in range(len(self.points)):
+            self.cell_x.append(Int(floor(self.points[i].pos.x * inv_cs)))
+            self.cell_z.append(Int(floor(self.points[i].pos.z * inv_cs)))
+        self.baked_epoch = nav.epoch
+        return len(self.points)
+
+    def query_radius(self, pos: Vec3, radius: Float32) -> List[CoverPoint]:
+        var out = List[CoverPoint]()
+        var r = max(Float32(0.1), radius)
+        var r2 = r * r
+        var inv_cs = Float32(1.0) / self.cell_size
+        var c_rad = Int(r * inv_cs) + 1
+        var cx0 = Int(floor(pos.x * inv_cs)) - c_rad
+        var cx1 = Int(floor(pos.x * inv_cs)) + c_rad
+        var cz0 = Int(floor(pos.z * inv_cs)) - c_rad
+        var cz1 = Int(floor(pos.z * inv_cs)) + c_rad
+        for i in range(len(self.points)):
+            if self.cell_x[i] < cx0 or self.cell_x[i] > cx1 or self.cell_z[i] < cz0 or self.cell_z[i] > cz1:
+                continue
+            if (self.points[i].pos - pos).length_squared() <= r2:
+                out.append(self.points[i])
+        return out^
+
+    def find_best_cover(
+        self,
+        agent_pos: Vec3,
+        threat_pos: Vec3,
+        world: PhysicsWorld,
+        search_radius: Float32 = 12.0,
+        crouch_height: Float32 = 0.8,
+    ) -> Tuple[Bool, CoverPoint]:
+        var cands = self.query_radius(agent_pos, search_radius)
+        var idx = find_best_cover(cands, agent_pos, threat_pos, world, crouch_height)
+        if idx >= 0 and idx < len(cands):
+            return (True, cands[idx])
+        return (False, CoverPoint(Vec3(), Vec3(), -1, False))
+
+
+struct _PendingEqsJob(Copyable, Movable):
+    var handle: Int
+    var query: EnvQuery
+    var items: List[EqsItem]
+    var test_order: List[Int]   # cost-ordered: cheap geometric tests first, LOS/Path last
+    var cur_test: Int
+    var cur_item: Int
+    var raw_vals: List[Float32]
+    var status: Int
+    var best_index: Int
+
+    def __init__(out self, handle: Int, var query: EnvQuery, var items: List[EqsItem]):
+        self.handle = handle
+        self.query = query^
+        self.items = items^
+        self.test_order = List[Int]()
+        # Cheap tests (DISTANCE, DOT, CUSTOM) first to filter early before LOS / PATH_LENGTH
+        for ti in range(len(self.query.tests)):
+            var k = self.query.tests[ti].kind
+            if k == EQS_TEST_DISTANCE or k == EQS_TEST_DOT or k == EQS_TEST_CUSTOM:
+                self.test_order.append(ti)
+        for ti in range(len(self.query.tests)):
+            var k = self.query.tests[ti].kind
+            if k == EQS_TEST_LOS:
+                self.test_order.append(ti)
+        for ti in range(len(self.query.tests)):
+            var k = self.query.tests[ti].kind
+            if k == EQS_TEST_PATH_LENGTH:
+                self.test_order.append(ti)
+        self.cur_test = 0
+        self.cur_item = 0
+        self.raw_vals = List[Float32](length=len(self.items), fill=Float32(0.0))
+        self.status = EQS_STATUS_RUNNING if len(self.test_order) > 0 and len(self.items) > 0 else EQS_STATUS_DONE
+        self.best_index = 0 if len(self.items) > 0 else -1
+
+
+struct EnvQueryManager(Copyable, Movable):
+    """Time-sliced, frame-budgeted EQS job executor enforcing `max_ops_per_frame` and
+    cost-ordered early filtering (geometric tests before physics LOS & NavMesh path queries)."""
+    var jobs: List[_PendingEqsJob]
+    var next_handle: Int
+    var max_ops_per_frame: Int
+    var ops_this_frame: Int
+    var completed_queries: Int
+
+    def __init__(out self, max_ops_per_frame: Int = 24):
+        self.jobs = List[_PendingEqsJob]()
+        self.next_handle = 1
+        self.max_ops_per_frame = max(1, max_ops_per_frame)
+        self.ops_this_frame = 0
+        self.completed_queries = 0
+
+    def submit(mut self, query: EnvQuery, nav: NavMesh) -> Int:
+        var items = query.generate(nav)
+        var handle = self.next_handle
+        self.next_handle += 1
+        var job = _PendingEqsJob(handle, query.copy(), items^)
+        if job.status == EQS_STATUS_DONE:
+            self.completed_queries += 1
+        self.jobs.append(job^)
+        return handle
+
+    def status(self, handle: Int) -> Int:
+        for i in range(len(self.jobs)):
+            if self.jobs[i].handle == handle:
+                return self.jobs[i].status
+        return EQS_STATUS_IDLE
+
+    def step_budgeted(mut self, nav: NavMesh, world: PhysicsWorld) -> Int:
+        """Advances pending EQS queries up to `self.max_ops_per_frame` item-test evaluations.
+        Returns number of queries completed this frame."""
+        self.ops_this_frame = 0
+        var newly_done = 0
+        var filt = CollisionFilter(CAT_ALL, CAT_ALL, 0)
+
+        for ji in range(len(self.jobs)):
+            if self.ops_this_frame >= self.max_ops_per_frame:
+                break
+            ref job = self.jobs[ji]
+            if job.status != EQS_STATUS_RUNNING:
+                continue
+            var n_items = len(job.items)
+            while job.cur_test < len(job.test_order) and self.ops_this_frame < self.max_ops_per_frame:
+                var ti = job.test_order[job.cur_test]
+                ref t = job.query.tests[ti]
+                while job.cur_item < n_items and self.ops_this_frame < self.max_ops_per_frame:
+                    var ii = job.cur_item
+                    job.cur_item += 1
+                    if not job.items[ii].valid:
+                        continue
+                    self.ops_this_frame += 1
+                    var val = Float32(0.0)
+                    var pass_filter = True
+                    if t.kind == EQS_TEST_DISTANCE:
+                        val = (job.items[ii].pos - t.ref_point).length()
+                    elif t.kind == EQS_TEST_DOT:
+                        var dv = job.items[ii].pos - t.ref_point
+                        var l = dv.length()
+                        val = (dv * (Float32(1.0) / l)).dot(t.direction) if l > Float32(1.0e-5) else Float32(0.0)
+                    elif t.kind == EQS_TEST_LOS:
+                        var eye = t.ref_point + Vec3(0.0, t.eye_height, 0.0)
+                        var target = job.items[ii].pos + Vec3(0.0, t.eye_height, 0.0)
+                        var dv = target - eye
+                        var dist = dv.length()
+                        var visible = True
+                        if dist > Float32(1.0e-3):
+                            var hit = world.raycast(eye, dv * (Float32(1.0) / dist), dist, filt)
+                            visible = not hit.hit or hit.distance >= dist - Float32(0.05)
+                        val = Float32(1.0) if visible else Float32(0.0)
+                        pass_filter = (visible == t.want_visible)
+                    elif t.kind == EQS_TEST_PATH_LENGTH:
+                        var path = nav.find_path(t.ref_point, job.items[ii].pos)
+                        if not path.found:
+                            pass_filter = False
+                            val = Float32(1.0e6)
+                        else:
+                            val = path.total_length
+                    elif t.kind == EQS_TEST_CUSTOM:
+                        if t.custom_slot >= 0 and t.custom_slot < len(job.query.custom_scores):
+                            ref cs = job.query.custom_scores[t.custom_slot]
+                            val = cs[ii] if ii < len(cs) else Float32(0.0)
+
+                    if t.filter_only and not pass_filter:
+                        job.items[ii].valid = False
+                    job.raw_vals[ii] = val
+
+                if job.cur_item >= n_items:
+                    # Finalize normalization & accumulate weighted score for completed test
+                    if not t.filter_only:
+                        var lo = Float32(1.0e30)
+                        var hi = Float32(-1.0e30)
+                        for k in range(n_items):
+                            if job.items[k].valid:
+                                if job.raw_vals[k] < lo: lo = job.raw_vals[k]
+                                if job.raw_vals[k] > hi: hi = job.raw_vals[k]
+                        var span = hi - lo
+                        for k in range(n_items):
+                            if not job.items[k].valid:
+                                continue
+                            var norm = (job.raw_vals[k] - lo) / span if span > Float32(1.0e-6) else Float32(0.5)
+                            if not t.prefer_high:
+                                norm = Float32(1.0) - norm
+                            job.items[k].score += norm * t.weight
+                    job.cur_test += 1
+                    job.cur_item = 0
+
+            if job.cur_test >= len(job.test_order):
+                var best_i = -1
+                var best_s = Float32(-1.0e30)
+                for k in range(n_items):
+                    if job.items[k].valid and job.items[k].score > best_s:
+                        best_s = job.items[k].score
+                        best_i = k
+                job.best_index = best_i
+                job.status = EQS_STATUS_DONE
+                self.completed_queries += 1
+                newly_done += 1
+        return newly_done
+
+    def take_result(mut self, handle: Int) -> EqsResult:
+        var res = EqsResult()
+        for i in range(len(self.jobs)):
+            if self.jobs[i].handle == handle:
+                res.items = self.jobs[i].items.copy()
+                res.best_index = self.jobs[i].best_index
+                _ = self.jobs.pop(i)
+                return res^
+        return res^

@@ -19,6 +19,9 @@ from flint.physics.solver_bodies import F8, I8, LANES
 from flint.physics.narrowphase import (
     ContactPoint,
     ContactManifold,
+    ConvexHull,
+    collide_convex_convex,
+    gjk_distance_convex_convex,
     reduce_manifold_candidates,
     get_box_axes,
     closest_points_segments,
@@ -1492,3 +1495,108 @@ struct Bvh8MeshCollider(Copyable, Movable):
 
         reduce_manifold_candidates(m, cands)
         return m^
+
+    def collide_convex(self, hull: ConvexHull, center: Vec3, rot: Quat) -> ContactManifold:
+        """Discrete ConvexHull vs BVH8 static triangle mesh collision manifold with
+        signed-dihedral active-edge normal clamping (normal points outward from mesh toward hull)."""
+        var m = ContactManifold(0, -1)
+        if len(hull.vertices) == 0 or len(self.triangles) == 0:
+            return m^
+        var wmin = Vec3(1.0e30, 1.0e30, 1.0e30)
+        var wmax = Vec3(-1.0e30, -1.0e30, -1.0e30)
+        for i in range(len(hull.vertices)):
+            var wp = center + rot.rotate(hull.vertices[i])
+            if wp.x < wmin.x: wmin.x = wp.x
+            if wp.y < wmin.y: wmin.y = wp.y
+            if wp.z < wmin.z: wmin.z = wp.z
+            if wp.x > wmax.x: wmax.x = wp.x
+            if wp.y > wmax.y: wmax.y = wp.y
+            if wp.z > wmax.z: wmax.z = wp.z
+        var pad = Vec3(1.0e-3, 1.0e-3, 1.0e-3)
+        var cand_tris = List[Int]()
+        self._query_aabb_triangles(wmin - pad, wmax + pad, cand_tris)
+        if len(cand_tris) == 0:
+            return m^
+
+        var cands = List[ContactPoint]()
+        var tri_verts = List[Vec3](length=3, fill=Vec3())
+        for k in range(len(cand_tris)):
+            var ti = cand_tris[k]
+            ref tri = self.triangles[ti]
+            tri_verts[0] = tri.v0
+            tri_verts[1] = tri.v1
+            tri_verts[2] = tri.v2
+            var tri_hull = ConvexHull(tri_verts)
+            var tm = collide_convex_convex(hull, center, rot, tri_hull, Vec3(), Quat())
+            if tm.has_collision:
+                for pi in range(tm.count):
+                    var cp = tm.get_point(pi)
+                    var n_out = -cp.normal
+                    if tri.active_edges != EDGE_ACTIVE_ALL:
+                        if n_out.dot(tri.normal) > Float32(0.35):
+                            n_out = tri.normal
+                    elif n_out.dot(tri.normal) < Float32(0.0):
+                        continue
+                    cands.append(ContactPoint(cp.point, n_out, cp.depth, UInt32(ti * 16 + pi)))
+        reduce_manifold_candidates(m, cands)
+        return m^
+
+    def sweep_convex(
+        self,
+        hull: ConvexHull,
+        pos0: Vec3,
+        rot: Quat,
+        delta: Vec3,
+        max_t: Float32 = Float32(1.0),
+    ) -> SweepHit:
+        """Continuous linear conservative-advancement sweep of a `ConvexHull` against this
+        BVH8 static mesh (`pos0 -> pos0 + delta * max_t`)."""
+        var best = SweepHit()
+        best.toi = max_t
+        if len(hull.vertices) == 0 or len(self.triangles) == 0:
+            return best
+        var clamped_t = max(Float32(0.0), min(Float32(1.0), max_t))
+        var move = delta * clamped_t
+        var wmin = Vec3(1.0e30, 1.0e30, 1.0e30)
+        var wmax = Vec3(-1.0e30, -1.0e30, -1.0e30)
+        for i in range(len(hull.vertices)):
+            var wp0 = pos0 + rot.rotate(hull.vertices[i])
+            var wp1 = wp0 + move
+            wmin = Vec3(min(wmin.x, min(wp0.x, wp1.x)), min(wmin.y, min(wp0.y, wp1.y)), min(wmin.z, min(wp0.z, wp1.z)))
+            wmax = Vec3(max(wmax.x, max(wp0.x, wp1.x)), max(wmax.y, max(wp0.y, wp1.y)), max(wmax.z, max(wp0.z, wp1.z)))
+        var pad = Vec3(2.0e-3, 2.0e-3, 2.0e-3)
+        var cand_tris = List[Int]()
+        self._query_aabb_triangles(wmin - pad, wmax + pad, cand_tris)
+        if len(cand_tris) == 0:
+            return best
+
+        var tri_verts = List[Vec3](length=3, fill=Vec3())
+        for k in range(len(cand_tris)):
+            var ti = cand_tris[k]
+            ref tri = self.triangles[ti]
+            tri_verts[0] = tri.v0
+            tri_verts[1] = tri.v1
+            tri_verts[2] = tri.v2
+            var tri_hull = ConvexHull(tri_verts)
+            var lam = Float32(0.0)
+            var hit_n = tri.normal
+            for _ in range(24):
+                var cur_p = pos0 + delta * lam
+                var gjk = gjk_distance_convex_convex(hull, cur_p, rot, tri_hull, Vec3(), Quat())
+                if gjk.overlapping or gjk.distance <= Float32(2.0e-4):
+                    if lam < best.toi:
+                        best.hit = True
+                        best.toi = lam
+                        best.point = (gjk.point_a + gjk.point_b) * Float32(0.5)
+                        best.normal = tri.normal if hit_n.dot(tri.normal) >= Float32(0.0) else hit_n
+                        best.triangle_index = ti
+                    break
+                var n_ab = gjk.normal_a_to_b
+                var v_close = delta.dot(n_ab)
+                if v_close <= Float32(1.0e-7):
+                    break
+                lam += gjk.distance / v_close
+                if lam > best.toi:
+                    break
+                hit_n = -n_ab
+        return best

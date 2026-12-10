@@ -889,7 +889,7 @@ struct DestructibleComponent(SerializableComponent):
             max(Float32(0.05), abs(half_extents.y)),
             max(Float32(0.05), abs(half_extents.z)),
         )
-        self.num_sites = max(2, min(64, num_sites))
+        self.num_sites = max(2, min(256, num_sites))
         self.density = max(Float32(10.0), density)
         self.tensile_strength = max(Float32(1.0), tensile_strength)
         self.impact_threshold = max(Float32(1.0), impact_threshold)
@@ -902,19 +902,92 @@ struct DestructibleComponent(SerializableComponent):
         self.cluster_origin = Vec3()
         self.cluster = FractureCluster(self.density, self.tensile_strength, self.foley_material_id)
 
-    def ensure_cluster(mut self, world_center: Vec3):
+    def _transform_cluster_world(mut self, world_center: Vec3, world_rot: Quat):
+        """Rotates and translates a local-space `FractureCluster` into world `(world_center, world_rot)`."""
+        var q = world_rot.normalized()
+        var global_min_y = Float32(1.0e30)
+        for si in range(len(self.cluster.shards)):
+            ref sh = self.cluster.shards[si]
+            sh.site = world_center + q.rotate(sh.site)
+            sh.center_of_mass = world_center + q.rotate(sh.center_of_mass)
+            var nv = len(sh.mesh.positions) // 3
+            var sh_min_y = Float32(1.0e30)
+            for vi in range(nv):
+                var lp = Vec3(
+                    sh.mesh.positions[vi * 3],
+                    sh.mesh.positions[vi * 3 + 1],
+                    sh.mesh.positions[vi * 3 + 2],
+                )
+                var rp = q.rotate(lp)
+                sh.mesh.positions[vi * 3] = rp.x
+                sh.mesh.positions[vi * 3 + 1] = rp.y
+                sh.mesh.positions[vi * 3 + 2] = rp.z
+                var wy = sh.center_of_mass.y + rp.y
+                if wy < sh_min_y:
+                    sh_min_y = wy
+                if vi * 3 + 2 < len(sh.mesh.normals):
+                    var ln = Vec3(
+                        sh.mesh.normals[vi * 3],
+                        sh.mesh.normals[vi * 3 + 1],
+                        sh.mesh.normals[vi * 3 + 2],
+                    )
+                    var rn = q.rotate(ln)
+                    sh.mesh.normals[vi * 3] = rn.x
+                    sh.mesh.normals[vi * 3 + 1] = rn.y
+                    sh.mesh.normals[vi * 3 + 2] = rn.z
+            for hi in range(len(sh.hull.vertices)):
+                sh.hull.vertices[hi] = q.rotate(sh.hull.vertices[hi])
+            if sh.hull.has_topology:
+                sh.hull.build_topology()
+            sh.min_y = sh_min_y if nv > 0 else sh.center_of_mass.y
+            if sh.min_y < global_min_y:
+                global_min_y = sh.min_y
+        # Recompute ground-anchor flags based on rotated world Y
+        for si in range(len(self.cluster.shards)):
+            self.cluster.shards[si].anchored = (
+                self.cluster.shards[si].min_y <= global_min_y + Float32(0.08)
+            )
+        for bi in range(len(self.cluster.bonds)):
+            self.cluster.bonds[bi].center = world_center + q.rotate(self.cluster.bonds[bi].center)
+            self.cluster.bonds[bi].normal = q.rotate(self.cluster.bonds[bi].normal).normalized()
+
+    def ensure_cluster(mut self, world_center: Vec3, world_rot: Quat = Quat()):
+        """Lazily generates the Voronoi fracture cluster respecting entity rotation `world_rot`."""
         if self.cluster_initialized and len(self.cluster.shards) > 0:
             return
         self.cluster_origin = world_center
         self.cluster = fracture_box_voronoi(
-            world_center - self.half_extents,
-            world_center + self.half_extents,
+            -self.half_extents,
+            self.half_extents,
             self.num_sites,
             self.density,
             self.tensile_strength,
             self.seed,
             self.foley_material_id,
         )
+        self._transform_cluster_world(world_center, world_rot)
+        self.cluster_initialized = True
+
+    def ensure_cluster_from_mesh(
+        mut self,
+        mesh: NativeMesh,
+        world_center: Vec3,
+        world_rot: Quat = Quat(),
+    ):
+        """Lazily generates an arbitrary-mesh Voronoi fracture cluster via `fracture_mesh_voronoi`
+        respecting entity transform `(world_center, world_rot)`."""
+        if self.cluster_initialized and len(self.cluster.shards) > 0:
+            return
+        self.cluster_origin = world_center
+        self.cluster = fracture_mesh_voronoi(
+            mesh,
+            self.num_sites,
+            self.density,
+            self.tensile_strength,
+            self.seed,
+            self.foley_material_id,
+        )
+        self._transform_cluster_world(world_center, world_rot)
         self.cluster_initialized = True
 
     def write_bin(self, mut out: BlobWriter):

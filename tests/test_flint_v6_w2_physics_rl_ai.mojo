@@ -1,0 +1,991 @@
+"""Flint v6 Wave 2 — Initiative #7 Verification Suite:
+Island-Parallel Physics, Featherstone Articulations, Closed-Loop Deformables/Fluids/Vehicles,
+Differentiable Multi-Body SHAC/FlintGym, Multi-Agent VecAgentEnv/League, NavMesh-Clamped ORCA &
+Budgeted Tactical AI (`tests/test_flint_v6_w2_physics_rl_ai.mojo`).
+"""
+
+from std.collections import List
+from std.math import abs, isfinite
+from std.testing import assert_equal, assert_true
+
+from flint.ai.agent_env import (
+    ActionSpec,
+    ZeroSumDuelEnv,
+)
+from flint.ai.arena import (
+    SelfPlayLeague,
+    VecAgentEnv,
+)
+from flint.ai.behavior_tree import (
+    BT_NODE_SEQUENCE,
+    BT_NODE_SERVICE,
+    BT_NODE_WAIT,
+    BehaviorTree,
+    BehaviorTreeComponent,
+    Blackboard,
+    BtNode,
+)
+from flint.ai.eqs import (
+    CoverMap,
+    EQS_STATUS_DONE,
+    EnvQuery,
+    EnvQueryManager,
+)
+from flint.ai.learning_envs import BigOWarehouseEnv
+from flint.ai.perception import (
+    Perceiver,
+    PerceptionSystem,
+)
+from flint.app.engine_app import Resources
+from flint.assets.model import NativeMesh
+from flint.core.jobs import JobPool
+from flint.core.math import Quat, Vec3
+from flint.core.serial import BlobReader, BlobWriter
+from flint.ecs.world import World
+from flint.ml.diff_physics import (
+    DiffPhysParams,
+    GpuShacTrainer,
+    MultiBodyCollider,
+    MultiBodyDiffState,
+    check_multibody_adjoint_vs_finite_diff,
+)
+from flint.ml.flintgym import (
+    BatchedColliderSpec,
+    GpuBatchedPhysicsWorld,
+    GymAgentEnvBridge,
+    NeuralPolicyComponent,
+    register_neural_policy_component,
+    update_neural_policies,
+)
+from flint.nav.navmesh import NavMesh, NavPoly
+from flint.nav.orca import CrowdNavBridge, CrowdSimulator
+from flint.nav.streaming_cache import StreamingNavConfig, StreamingNavTileCache
+from flint.physics.aero6dof import Aero6DofConfig, Aero6DofControls, Aero6DofState
+from flint.physics.articulated_asset import (
+    ArticulatedJoint,
+    compile_to_featherstone,
+)
+from flint.physics.articulation import (
+    ARTIC_JOINT_REVOLUTE,
+    ARTIC_JOINT_SPHERICAL,
+    ArticulationLink,
+    FeatherstoneArticulation,
+    Mat3d,
+    SpatialInertia,
+    SpatialTransform,
+    Vec3d,
+    compile_mjcf_xml,
+    compile_urdf_xml,
+)
+from flint.physics.broadphase import SplitBroadphaseBvh8
+from flint.physics.bvh import Bvh8MeshCollider
+from flint.physics.character import (
+    CharacterController,
+    CharacterControllerConfig,
+    resolve_kcc_pair,
+)
+from flint.physics.destruction import DestructibleComponent
+from flint.physics.forces import FieldVolume, SHAPE_BOX
+from flint.physics.joints import JOINT_REVOLUTE, JointDef
+from flint.physics.narrowphase import (
+    ConvexHull,
+    gjk_distance_convex_convex,
+)
+from flint.physics.plugin import RigidBodyComponent
+from flint.physics.rca_ccd import swept_hull_rca
+from flint.physics.shapes_v5 import HeightfieldCollider, SixDofMotorJoint
+from flint.physics.solver_bodies import SolverBodies
+from flint.physics.vehicle import VehicleChassis
+from flint.physics.water import (
+    ShallowWaterGrid,
+    eval_polyhedron_buoyancy_drag,
+)
+from flint.physics.wind import (
+    FX_ONE,
+    FxShape,
+    FxVec,
+    WindField,
+    WindSource,
+)
+from flint.physics.wind_mirror import WIND_MIRROR_BYTES, WindMirrorBuffer
+from flint.physics.world import (
+    PhysicsWorld,
+    TARGET_CURRENT,
+    TARGET_WAKE,
+    TARGET_WATER,
+)
+from flint.physics.xpbd import ChainCollider
+from flint.physics.xpbd_tear import TearableCloth, TetMesh
+from flint.scene.transform_hierarchy import LocalTransform
+from flint.traversal.parkour import PARKOUR_VAULT, ParkourProbeResult, ParkourSolver
+
+
+def _make_box_verts_indices(hx: Float32, hy: Float32, hz: Float32) -> Tuple[List[Vec3], List[Int32]]:
+    var verts = List[Vec3]()
+    verts.append(Vec3(-hx, -hy, -hz))
+    verts.append(Vec3(hx, -hy, -hz))
+    verts.append(Vec3(hx, hy, -hz))
+    verts.append(Vec3(-hx, hy, -hz))
+    verts.append(Vec3(-hx, -hy, hz))
+    verts.append(Vec3(hx, -hy, hz))
+    verts.append(Vec3(hx, hy, hz))
+    verts.append(Vec3(-hx, hy, hz))
+    var idx = List[Int32]()
+    idx.append(0); idx.append(2); idx.append(1)
+    idx.append(0); idx.append(3); idx.append(2)
+    idx.append(4); idx.append(5); idx.append(6)
+    idx.append(4); idx.append(6); idx.append(7)
+    idx.append(0); idx.append(4); idx.append(7)
+    idx.append(0); idx.append(7); idx.append(3)
+    idx.append(1); idx.append(2); idx.append(6)
+    idx.append(1); idx.append(6); idx.append(5)
+    idx.append(0); idx.append(1); idx.append(5)
+    idx.append(0); idx.append(5); idx.append(4)
+    idx.append(3); idx.append(7); idx.append(6)
+    idx.append(3); idx.append(6); idx.append(2)
+    return (verts^, idx^)
+
+
+def _make_native_box(hx: Float32, hy: Float32, hz: Float32) -> NativeMesh:
+    var vi = _make_box_verts_indices(hx, hy, hz)
+    var m = NativeMesh()
+    for i in range(len(vi[0])):
+        m.positions.append(vi[0][i].x)
+        m.positions.append(vi[0][i].y)
+        m.positions.append(vi[0][i].z)
+    for i in range(len(vi[1])):
+        m.indices.append(Int(vi[1][i]))
+    return m^
+
+
+def _make_octahedron_native_mesh(r: Float32) -> NativeMesh:
+    var m = NativeMesh()
+    var pts = List[Vec3]()
+    pts.append(Vec3(r, 0, 0))
+    pts.append(Vec3(-r, 0, 0))
+    pts.append(Vec3(0, r, 0))
+    pts.append(Vec3(0, -r, 0))
+    pts.append(Vec3(0, 0, r))
+    pts.append(Vec3(0, 0, -r))
+    for i in range(len(pts)):
+        m.positions.append(pts[i].x)
+        m.positions.append(pts[i].y)
+        m.positions.append(pts[i].z)
+    var tris: List[Int] = [
+        0, 2, 4,  4, 2, 1,  1, 2, 5,  5, 2, 0,
+        4, 3, 0,  1, 3, 4,  5, 3, 1,  0, 3, 5,
+    ]
+    for i in range(len(tris)):
+        m.indices.append(tris[i])
+    return m^
+
+
+def _make_box_hull(hx: Float32, hy: Float32, hz: Float32) -> ConvexHull:
+    var pts = List[Vec3]()
+    for sx in range(-1, 2, 2):
+        for sy in range(-1, 2, 2):
+            for sz in range(-1, 2, 2):
+                pts.append(Vec3(Float32(sx) * hx, Float32(sy) * hy, Float32(sz) * hz))
+    var h = ConvexHull.build_quickhull(pts)
+    h.build_topology()
+    return h^
+
+
+def _make_bridge_navmesh() -> NavMesh:
+    """Create a 2-polygon walkable bridge `x in [0, 8], z in [0, 2]` with cliff edges at `z=0` & `z=2`."""
+    var nav = NavMesh()
+    var v0 = Vec3(0.0, 0.0, 0.0)
+    var v1 = Vec3(4.0, 0.0, 0.0)
+    var v2 = Vec3(8.0, 0.0, 0.0)
+    var v3 = Vec3(8.0, 0.0, 2.0)
+    var v4 = Vec3(4.0, 0.0, 2.0)
+    var v5 = Vec3(0.0, 0.0, 2.0)
+
+    var p0 = NavPoly()
+    p0.verts.append(v0); p0.verts.append(v1); p0.verts.append(v4); p0.verts.append(v5)
+    p0.neighbors.append(-1); p0.neighbors.append(1); p0.neighbors.append(-1); p0.neighbors.append(-1)
+    p0.portal_left.append(Vec3()); p0.portal_left.append(v4); p0.portal_left.append(Vec3()); p0.portal_left.append(Vec3())
+    p0.portal_right.append(Vec3()); p0.portal_right.append(v1); p0.portal_right.append(Vec3()); p0.portal_right.append(Vec3())
+    p0.center = Vec3(2.0, 0.0, 1.0)
+
+    var p1 = NavPoly()
+    p1.verts.append(v1); p1.verts.append(v2); p1.verts.append(v3); p1.verts.append(v4)
+    p1.neighbors.append(-1); p1.neighbors.append(-1); p1.neighbors.append(-1); p1.neighbors.append(0)
+    p1.portal_left.append(Vec3()); p1.portal_left.append(Vec3()); p1.portal_left.append(Vec3()); p1.portal_left.append(v1)
+    p1.portal_right.append(Vec3()); p1.portal_right.append(Vec3()); p1.portal_right.append(Vec3()); p1.portal_right.append(v4)
+    p1.center = Vec3(6.0, 0.0, 1.0)
+
+    nav.polys.append(p0^)
+    nav.polys.append(p1^)
+    nav.epoch = 1
+    return nav^
+
+
+# ===========================================================================
+# Pillar 1 Tests: Island-Parallel Substep Solver, Narrowphase & CCD (#37-#39)
+# ===========================================================================
+
+def test_pillar1_island_parallel_and_colored_joints() raises:
+    var pw = PhysicsWorld()
+    _ = pw.add_box(Vec3(0.0, -0.5, 0.0), Vec3(40.0, 0.5, 40.0), Float32(0.0))
+
+    # Build 3 spatially separated multi-body islands with standard Joints + SixDofMotorJoints
+    for isl in range(3):
+        var ox = Float32(isl - 1) * Float32(10.0)
+        var b0 = pw.add_box(Vec3(ox, 0.42, 0.0), Vec3(0.4, 0.4, 0.4), Float32(2.0))
+        var b1 = pw.add_box(Vec3(ox + 1.0, 0.42, 0.0), Vec3(0.4, 0.4, 0.4), Float32(2.0))
+        var b2 = pw.add_box(Vec3(ox + 2.0, 0.42, 0.0), Vec3(0.4, 0.4, 0.4), Float32(2.0))
+
+        var jd = JointDef(
+            JOINT_REVOLUTE, b0, b1,
+            Vec3(ox + 0.5, 0.42, 0.0),
+            Vec3(0.0, 0.0, 1.0),
+        )
+        var j_idx = pw.add_joint(jd)
+        assert_true(j_idx >= 0)
+        pw.joints[j_idx].armature = Float32(0.15)
+        pw.joints[j_idx].coulomb_friction = Float32(0.4)
+        pw.joints[j_idx].motor_target = Float32(0.25)
+        pw.joints[j_idx].motor_stiffness = Float32(20.0)
+        pw.joints[j_idx].motor_damping = Float32(2.5)
+
+        var j6 = SixDofMotorJoint()
+        j6.id = 100 + isl
+        j6.body_a = pw.bodies[b1].id
+        j6.body_b = pw.bodies[b2].id
+        j6.local_anchor_a = Vec3(0.5, 0.0, 0.0)
+        j6.local_anchor_b = Vec3(-0.5, 0.0, 0.0)
+        j6.enable_linear_limit = True
+        j6.linear_lower = Vec3(-0.02, -0.02, -0.02)
+        j6.linear_upper = Vec3(0.02, 0.02, 0.02)
+        pw.six_dof_joints.append(j6)
+
+    var pool = JobPool()
+    _ = pool.start(4)
+    var pool_addr = Int(Pointer(to=pool))
+    for _ in range(8):
+        pw.step(Float32(1.0 / 60.0), pool_addr)
+    pool.stop()
+
+    ref sres = pw.last_solve_result
+    assert_true(sres.islands_solved >= 3)
+    assert_true(sres.island_parallel_used)
+    assert_true(sres.effective_mass_refreshes > 0)
+    for i in range(len(pw.bodies)):
+        assert_true(isfinite(pw.bodies[i].pos.x) and isfinite(pw.bodies[i].pos.y))
+
+    # Also verify single connected island uses graph-colored joint batches (>= 2 colors)
+    var pw_chain = PhysicsWorld()
+    _ = pw_chain.add_box(Vec3(0.0, -0.5, 0.0), Vec3(40.0, 0.5, 40.0), Float32(0.0))
+    var c0 = pw_chain.add_box(Vec3(0.0, 0.42, 0.0), Vec3(0.4, 0.4, 0.4), Float32(2.0))
+    var c1 = pw_chain.add_box(Vec3(1.0, 0.42, 0.0), Vec3(0.4, 0.4, 0.4), Float32(2.0))
+    var c2 = pw_chain.add_box(Vec3(2.0, 0.42, 0.0), Vec3(0.4, 0.4, 0.4), Float32(2.0))
+    var c3 = pw_chain.add_box(Vec3(3.0, 0.42, 0.0), Vec3(0.4, 0.4, 0.4), Float32(2.0))
+    _ = pw_chain.add_joint(JointDef(JOINT_REVOLUTE, c0, c1, Vec3(0.5, 0.42, 0.0), Vec3(0.0, 0.0, 1.0)))
+    _ = pw_chain.add_joint(JointDef(JOINT_REVOLUTE, c1, c2, Vec3(1.5, 0.42, 0.0), Vec3(0.0, 0.0, 1.0)))
+    _ = pw_chain.add_joint(JointDef(JOINT_REVOLUTE, c2, c3, Vec3(2.5, 0.42, 0.0), Vec3(0.0, 0.0, 1.0)))
+    for _ in range(8):
+        pw_chain.step(Float32(1.0 / 60.0))
+    assert_true(pw_chain.last_solve_result.joint_colors_used >= 2)
+    assert_true(pw_chain.last_solve_result.effective_mass_refreshes > 0)
+    print("[PASS] Pillar 1A: island-parallel substepping, graph-colored joints & live effective-mass refresh")
+
+
+def test_pillar1_polyhedral_narrowphase_split_bvh_and_ccd() raises:
+    # 1. Persistent half-edge/face topology + hill-climb support + GJK distance
+    var h0 = _make_box_hull(0.5, 0.5, 0.5)
+    var h1 = _make_box_hull(0.5, 0.5, 0.5)
+    assert_equal(len(h0.faces), 6)
+    assert_true(len(h0.half_edges) >= 24)
+    var dir = Vec3(0.7, 0.5, -0.4).normalized()
+    var hint = 0
+    var hc_pt = h0.support_hill_climb(dir, Vec3(), Quat(), hint)
+    var best_dot = Float32(-1.0e30)
+    for vi in range(len(h0.vertices)):
+        var d = h0.vertices[vi].dot(dir)
+        if d > best_dot:
+            best_dot = d
+    assert_true(abs(hc_pt.dot(dir) - best_dot) < Float32(1.0e-5))
+
+    var gjk = gjk_distance_convex_convex(
+        h0, Vec3(0.0, 0.0, 0.0), Quat(),
+        h1, Vec3(2.0, 0.0, 0.0), Quat(),
+    )
+    assert_true(not gjk.overlapping)
+    assert_true(abs(gjk.distance - Float32(1.0)) < Float32(1.0e-3))
+
+    # 2. Bvh8MeshCollider.collide_convex & sweep_convex + HeightfieldCollider.collide_convex
+    var fvi = _make_box_verts_indices(6.0, 0.5, 6.0)
+    var bvh_mesh = Bvh8MeshCollider.build(fvi[0], fvi[1])
+    var hit_cm = bvh_mesh.collide_convex(h0, Vec3(0.0, 0.9, 0.0), Quat())
+    assert_true(hit_cm.count > 0)
+    var sweep_cm = bvh_mesh.sweep_convex(
+        h0, Vec3(0.0, 2.5, 0.0), Quat(), Vec3(0.0, -3.0, 0.0),
+    )
+    assert_true(sweep_cm.hit and sweep_cm.toi > Float32(0.0) and sweep_cm.toi < Float32(1.0))
+
+    var hts = List[Float32](length=25, fill=Float32(0.0))
+    var hf = HeightfieldCollider.build(hts, 5, 5, Vec3(), Float32(1.0))
+    var hit_hf = hf.collide_convex(h0, Vec3(2.0, 0.4, 2.0), Quat())
+    assert_true(hit_hf.count > 0)
+
+    # 3. Split static vs dynamic BVH8 broadphase (static rebuilds stay frozen while dynamics move)
+    var sbp = SplitBroadphaseBvh8()
+    sbp.insert_static(0, Vec3(-5.0, -1.0, -5.0), Vec3(5.0, 0.0, 5.0))
+    sbp.insert_static(1, Vec3(10.0, -1.0, -5.0), Vec3(15.0, 0.0, 5.0))
+    sbp.insert_dynamic(2, Vec3(-0.5, -0.2, -0.5), Vec3(0.5, 0.8, 0.5))
+    var pairs0 = sbp.query_pairs()
+    assert_true(len(pairs0.pairs) >= 1)
+    var static_rebuilds_0 = sbp.static_rebuilds
+    for step_i in range(5):
+        var dx = Float32(step_i) * Float32(0.2)
+        sbp.update_dynamic(2, Vec3(-0.5 + dx, -0.2, -0.5), Vec3(0.5 + dx, 0.8, 0.5))
+        _ = sbp.query_pairs()
+    assert_equal(sbp.static_rebuilds, static_rebuilds_0)
+    assert_true(sbp.dynamic_refits >= 5)
+
+    # 4. Zero-alloc bilateral rotating swept_hull_rca + speculative contacts in PhysicsWorld
+    var rca = swept_hull_rca(
+        h0, Vec3(0.0, 0.0, 0.0), Quat(), Vec3(3.0, 0.0, 0.0), Vec3(0.0, 4.0, 0.0),
+        h1, Vec3(2.0, 0.0, 0.0), Quat(), Vec3(-2.0, 0.0, 0.0), Vec3(0.0, -3.0, 0.0),
+        Float32(1.0),
+    )
+    assert_true(rca.hit and rca.toi > Float32(0.0) and rca.toi < Float32(1.0))
+
+    var pw = PhysicsWorld()
+    _ = pw.add_box(Vec3(0.0, -0.5, 0.0), Vec3(20.0, 0.5, 20.0), Float32(0.0))
+    var fast_b = pw.add_sphere(Vec3(0.0, 0.65, 0.0), Float32(0.4), Float32(1.0))
+    pw.bodies[fast_b].linear_vel = Vec3(0.0, -25.0, 0.0)
+    pw.bodies[fast_b].enable_ccd = True
+    pw.step(Float32(1.0 / 60.0))
+    assert_true(pw.speculative_contacts_generated > 0)
+    assert_true(pw.bodies[fast_b].pos.y > Float32(-0.2))
+    print("[PASS] Pillar 1B: ConvexHull topology/GJK, BVH8/Heightfield convex, SplitBroadphaseBvh8 & RCA/speculative CCD")
+
+
+# ===========================================================================
+# Pillar 2 Tests: Pure-Mojo Featherstone Articulation Solver (#40)
+# ===========================================================================
+
+def test_pillar2_featherstone_aba_rnea_and_xml() raises:
+    # 1. Exact ABA <-> RNEA duality on a 3-link revolute articulated chain
+    var art = FeatherstoneArticulation("chain3")
+    var rod = SpatialInertia.from_rod_y(Float64(2.0), Float64(1.0), Float64(0.05))
+    var x0 = SpatialTransform(Mat3d.identity(), Vec3d(0.0, 0.0, 0.0))
+    var x1 = SpatialTransform(Mat3d.identity(), Vec3d(0.0, -1.0, 0.0))
+    var l0 = ArticulationLink("l0", -1, ARTIC_JOINT_REVOLUTE, Vec3d(0.0, 0.0, 1.0), x0, rod)
+    l0.armature = Float64(0.12)
+    var l1 = ArticulationLink("l1", 0, ARTIC_JOINT_REVOLUTE, Vec3d(0.0, 0.0, 1.0), x1, rod)
+    l1.armature = Float64(0.08)
+    var l2 = ArticulationLink("l2", 1, ARTIC_JOINT_REVOLUTE, Vec3d(0.0, 0.0, 1.0), x1, rod)
+    l2.armature = Float64(0.05)
+    _ = art.add_link(l0^)
+    _ = art.add_link(l1^)
+    _ = art.add_link(l2^)
+
+    var q = List[Float64](); q.append(0.45); q.append(-0.6); q.append(0.35)
+    var qd = List[Float64](); qd.append(0.8); qd.append(-1.1); qd.append(0.5)
+    var qdd = List[Float64](); qdd.append(1.5); qdd.append(-2.2); qdd.append(0.9)
+    var g = Vec3d(0.0, -9.81, 0.0)
+
+    var tau = art.rnea_inverse_dynamics(q, qd, qdd, g)
+    var qdd_back = art.aba_forward_dynamics(q, qd, tau, g)
+    var max_duality_err = Float64(0.0)
+    for i in range(3):
+        max_duality_err = max(max_duality_err, abs(qdd_back[i] - qdd[i]))
+    assert_true(max_duality_err < Float64(1.0e-8))
+
+    # 2. Zero-drift double pendulum RK4 energy conservation
+    var pend = FeatherstoneArticulation("pend2")
+    var p0 = ArticulationLink("p0", -1, ARTIC_JOINT_REVOLUTE, Vec3d(0.0, 0.0, 1.0), x0, rod)
+    var p1 = ArticulationLink("p1", 0, ARTIC_JOINT_REVOLUTE, Vec3d(0.0, 0.0, 1.0), x1, rod)
+    _ = pend.add_link(p0^)
+    _ = pend.add_link(p1^)
+    pend.q[0] = Float64(0.9)
+    pend.q[1] = Float64(-0.5)
+    var e0 = pend.total_energy(g)
+    for _ in range(200):
+        pend.step(Float64(0.005), g, substeps=1, use_rk4=True)
+    var e1 = pend.total_energy(g)
+    assert_true(abs(e1 - e0) / max(Float64(1.0), abs(e0)) < Float64(1.0e-3))
+
+    # 3. Implicit PD servo convergence + 3-DOF spherical joint
+    var servo = FeatherstoneArticulation("servo_sph")
+    var sl = ArticulationLink("s0", -1, ARTIC_JOINT_REVOLUTE, Vec3d(0.0, 0.0, 1.0), x0, rod)
+    sl.q_target = Float64(0.75)
+    sl.kp = Float64(120.0)
+    sl.kd = Float64(18.0)
+    sl.armature = Float64(0.1)
+    _ = servo.add_link(sl^)
+    var sph = ArticulationLink(
+        "sph", 0, ARTIC_JOINT_SPHERICAL, Vec3d(0.0, 1.0, 0.0),
+        x1, SpatialInertia.from_sphere(Float64(1.0), Float64(0.2)),
+    )
+    sph.damping = Float64(0.5)
+    _ = servo.add_link(sph^)
+    assert_equal(servo.total_dof, 4)
+    for _ in range(180):
+        servo.step(Float64(1.0 / 120.0), Vec3d(0.0, 0.0, 0.0), substeps=2, use_rk4=False)
+    assert_true(abs(servo.q[0] - Float64(0.75)) < Float64(0.05))
+
+    # 4. URDF & MJCF XML compilers + articulated_asset.compile_to_featherstone + PhysicsWorld integration
+    var urdf = (
+        "<robot name=\"arm\">"
+        "<link name=\"base\"><inertial><mass value=\"2.0\"/><inertia ixx=\"0.1\" iyy=\"0.1\" izz=\"0.1\"/></inertial></link>"
+        "<link name=\"upper\"><inertial><mass value=\"1.5\"/><inertia ixx=\"0.08\" iyy=\"0.08\" izz=\"0.08\"/></inertial></link>"
+        "<link name=\"forearm\"><inertial><mass value=\"1.0\"/><inertia ixx=\"0.05\" iyy=\"0.05\" izz=\"0.05\"/></inertial></link>"
+        "<joint name=\"j1\" type=\"revolute\"><parent link=\"base\"/><child link=\"upper\"/>"
+        "<origin xyz=\"0 -0.5 0\"/><axis xyz=\"0 0 1\"/><limit lower=\"-1.5\" upper=\"1.5\"/></joint>"
+        "<joint name=\"j2\" type=\"revolute\"><parent link=\"upper\"/><child link=\"forearm\"/>"
+        "<origin xyz=\"0 -0.5 0\"/><axis xyz=\"0 0 1\"/><limit lower=\"-1.5\" upper=\"1.5\"/></joint>"
+        "</robot>"
+    )
+    var art_urdf = compile_urdf_xml(urdf)
+    assert_equal(len(art_urdf.links), 2)
+    assert_equal(art_urdf.links[0].joint_type, ARTIC_JOINT_REVOLUTE)
+    assert_equal(art_urdf.links[1].parent, 0)
+
+    var mjcf = (
+        "<mujoco model=\"leg\">"
+        "<worldbody>"
+        "<body name=\"thigh\" pos=\"0 0 0\"><joint name=\"hip\" type=\"hinge\" axis=\"0 0 1\" armature=\"0.05\"/>"
+        "<inertial mass=\"2.0\" diaginertia=\"0.1 0.1 0.1\"/>"
+        "<body name=\"shin\" pos=\"0 -0.5 0\"><joint name=\"knee\" type=\"hinge\" axis=\"0 0 1\"/>"
+        "<inertial mass=\"1.2\" diaginertia=\"0.05 0.05 0.05\"/></body>"
+        "</body></worldbody></mujoco>"
+    )
+    var art_mjcf = compile_mjcf_xml(mjcf)
+    assert_equal(len(art_mjcf.links), 2)
+    assert_equal(art_mjcf.total_dof, 2)
+
+    var pnames = List[String](); pnames.append("base"); pnames.append("arm")
+    var pmeshes = List[NativeMesh](); pmeshes.append(_make_native_box(0.3, 0.3, 0.3)); pmeshes.append(_make_native_box(0.15, 0.5, 0.15))
+    var ajoints = List[ArticulatedJoint]()
+    ajoints.append(ArticulatedJoint.revolute("hinge", "base", "arm", Vec3(0.0, 0.3, 0.0), Vec3(0.0, 0.0, 1.0), Float32(-90.0), Float32(90.0)))
+    var art_from_asset = compile_to_featherstone("turret", ajoints, pnames, pmeshes)
+    assert_equal(len(art_from_asset.links), 1)
+    assert_equal(art_from_asset.total_dof, 1)
+
+    var pw = PhysicsWorld()
+    var aid = pw.add_articulation(art_mjcf^)
+    assert_equal(aid, 0)
+    for _ in range(10):
+        pw.step(Float32(1.0 / 60.0))
+    assert_true(isfinite(Float32(pw.articulations[0].q[0])))
+    print("[PASS] Pillar 2: Featherstone ABA<->RNEA duality, RK4 energy conservation, PD/spherical & URDF/MJCF compile")
+
+
+# ===========================================================================
+# Pillar 3 Tests: Deformables, Shallow-Water, Wind Mirror & Vehicle/Aero/Parkour
+# ===========================================================================
+
+def test_pillar3_deformables_and_destruction() raises:
+    # 1. Substepped two-way coupled TearableCloth (bending + self-collision + RigidAttachment)
+    var pw = PhysicsWorld()
+    _ = pw.add_box(Vec3(0.0, -0.5, 0.0), Vec3(20.0, 0.5, 20.0), Float32(0.0))
+    var anchor_body = pw.add_box(Vec3(0.0, 3.0, 0.0), Vec3(0.3, 0.3, 0.3), Float32(2.0))
+    pw.bodies[anchor_body].gravity_scale = Float32(0.0)
+
+    var cloth = TearableCloth.create_banner(Vec3(0.0, 3.0, 0.0), Float32(1.2), Float32(1.2), 4, 4, Float32(0.25), pin_top_row=False)
+    cloth.build_bending_constraints(Float32(0.02))
+    cloth.enable_self_collision = True
+    assert_true(len(cloth.bends) > 0)
+    cloth.attach_to_rigid_body(0, -1, Vec3(0.0, 0.0, 0.0), Float32(0.0), body_id=pw.bodies[anchor_body].id)
+    _ = pw.add_tearable_cloth(cloth^)
+
+    # 2. Substepped Neo-Hookean TetMesh volumetric soft body
+    var tet = TetMesh.create_box_grid(Vec3(4.0, 1.5, 0.0), Vec3(0.7, 0.7, 0.7), 2, 2, 2, Float32(2.0), Float32(2.0e4), Float32(0.35))
+    var v_rest = tet.total_rest_volume()
+    assert_true(v_rest > Float32(0.1))
+    var tet_idx = pw.add_tet_mesh(tet^)
+
+    for _ in range(12):
+        pw.step(Float32(1.0 / 60.0))
+
+    assert_true(pw.bodies[anchor_body].linear_vel.y < Float32(-0.01))
+    var v_cur = pw.tet_meshes[tet_idx].total_current_volume()
+    assert_true(v_cur > v_rest * Float32(0.5) and v_cur < v_rest * Float32(1.5))
+
+    # Verify strain-based tet fracture on over-stretched mesh
+    var tear_tet = TetMesh.create_box_grid(Vec3(0.0, 2.0, 0.0), Vec3(0.5, 0.5, 0.5), 1, 1, 1, Float32(1.0), Float32(1.0e4), Float32(0.3), tear_strain=Float32(0.25))
+    tear_tet.position[7] = tear_tet.position[7] + Vec3(2.0, 2.0, 2.0)
+    var sb = SolverBodies()
+    var empty_cols = List[ChainCollider]()
+    tear_tet.step_substep(Float32(1.0 / 120.0), Float32(0.0), empty_cols, sb, iterations=2)
+    assert_true(tear_tet.torn_tets > 0)
+
+    # 3. DestructibleComponent: entity rotation respected + arbitrary-mesh Voronoi fracture
+    var dc0 = DestructibleComponent(Vec3(1.0, 0.25, 0.25), 6)
+    dc0.ensure_cluster(Vec3(0.0, 0.0, 0.0), Quat())
+    var dc90 = DestructibleComponent(Vec3(1.0, 0.25, 0.25), 6)
+    var q90 = Quat.from_axis_angle(Vec3(0.0, 1.0, 0.0), Float32(1.5707963))
+    dc90.ensure_cluster(Vec3(0.0, 0.0, 0.0), q90)
+    var max_x_0 = Float32(0.0)
+    var max_z_90 = Float32(0.0)
+    for si in range(len(dc0.cluster.shards)):
+        max_x_0 = max(max_x_0, abs(dc0.cluster.shards[si].center_of_mass.x))
+    for si in range(len(dc90.cluster.shards)):
+        max_z_90 = max(max_z_90, abs(dc90.cluster.shards[si].center_of_mass.z))
+    assert_true(max_x_0 > Float32(0.3) and max_z_90 > Float32(0.3))
+
+    var dc_mesh = DestructibleComponent(Vec3(0.5, 0.5, 0.5), 8)
+    var octa = _make_octahedron_native_mesh(Float32(0.8))
+    dc_mesh.ensure_cluster_from_mesh(octa, Vec3(0.0, 2.0, 0.0), Quat())
+    assert_true(len(dc_mesh.cluster.shards) >= 4)
+    print("[PASS] Pillar 3A: substepped coupled TearableCloth, Neo-Hookean TetMesh & rotated/mesh Voronoi fracture")
+
+
+def test_pillar3_shallow_water_and_wind_mirror() raises:
+    # 1. ShallowWaterGrid wave propagation + current + wake
+    var sw = ShallowWaterGrid(16, 16, Float32(1.0), Float32(-8.0), Float32(-8.0), Float32(0.0), Float32(2.0))
+    sw.set_uniform_current(Float32(1.2), Float32(0.0))
+    sw.add_splash(Float32(0.0), Float32(0.0), Float32(1.5), Float32(0.4))
+    sw.add_wake_impulse(Float32(-2.0), Float32(0.0), Vec3(2.0, 0.0, 0.0), Float32(1.5), Float32(0.25))
+    for _ in range(15):
+        sw.step(Float32(1.0 / 60.0))
+    var s_near = sw.sample_surface(Float32(2.0), Float32(0.0))
+    assert_true(isfinite(s_near[0]) and abs(s_near[2].x - Float32(1.2)) < Float32(1.0))
+
+    # 2. Exact polyhedral buoyancy clipping vs Archimedes rho*g*V_sub
+    var cube_hull = _make_box_hull(0.5, 0.5, 0.5)
+    var b_full = eval_polyhedron_buoyancy_drag(
+        cube_hull, Vec3(0.0, -1.0, 0.0), Quat(), Vec3(), Vec3(),
+        Float32(0.0), Vec3(), Float32(1000.0), Float32(9.81),
+    )
+    var b_half = eval_polyhedron_buoyancy_drag(
+        cube_hull, Vec3(0.0, 0.0, 0.0), Quat(), Vec3(), Vec3(),
+        Float32(0.0), Vec3(), Float32(1000.0), Float32(9.81),
+    )
+    assert_true(abs(b_full.force.y - Float32(9810.0)) < Float32(250.0))
+    assert_true(abs(b_half.force.y - Float32(4905.0)) < Float32(250.0))
+
+    # 3. PhysicsWorld TARGET_WATER + TARGET_CURRENT + TARGET_WAKE integration via FieldVolume
+    var pw = PhysicsWorld()
+    pw.enable_shallow_water(sw^)
+    var wvol = FieldVolume()
+    wvol.id = 1
+    wvol.target = TARGET_WATER
+    wvol.shape = SHAPE_BOX
+    wvol.center = Vec3(0.0, -1.0, 0.0)
+    wvol.half = Vec3(10.0, 1.5, 10.0)
+    wvol.density = Float32(1.6)
+    wvol.vector = Vec3(1.0, 0.0, 0.0)
+    pw.force_world.volumes.append(wvol)
+
+    var cvol = FieldVolume()
+    cvol.id = 2
+    cvol.target = TARGET_CURRENT
+    cvol.shape = SHAPE_BOX
+    cvol.center = Vec3(0.0, 0.0, 0.0)
+    cvol.half = Vec3(10.0, 2.0, 10.0)
+    cvol.vector = Vec3(2.0, 0.0, 0.0)
+    cvol.drag = Float32(2.0)
+    pw.force_world.volumes.append(cvol)
+
+    var kvol = FieldVolume()
+    kvol.id = 3
+    kvol.target = TARGET_WAKE
+    kvol.shape = SHAPE_BOX
+    kvol.center = Vec3(0.0, 0.0, 0.0)
+    kvol.half = Vec3(10.0, 2.0, 10.0)
+    kvol.vector = Vec3(1.5, 0.0, 0.0)
+    pw.force_world.volumes.append(kvol)
+
+    var boat = pw.add_box(Vec3(0.0, -0.1, 0.0), Vec3(0.5, 0.5, 0.5), Float32(200.0))
+    pw.step(Float32(1.0 / 60.0))
+    assert_true(pw.bodies[boat].linear_vel.y > Float32(0.0))
+
+    # 4. WindMirrorBuffer exact 16x8x16 GPU layout & trilinear parity with WindField
+    var wf = WindField()
+    var ws = WindSource()
+    ws.id = 1
+    ws.shape = FxShape()
+    ws.shape.shape = SHAPE_BOX
+    ws.shape.half = FxVec(Int64(500) * FX_ONE, Int64(500) * FX_ONE, Int64(500) * FX_ONE)
+    ws.base = FxVec(Int64(6.0 * Float32(FX_ONE)), Int64(0.5 * Float32(FX_ONE)), Int64(-3.0 * Float32(FX_ONE)))
+    ws.gust = 0
+    wf.sources.append(ws)
+
+    var wm = WindMirrorBuffer()
+    assert_equal(len(wm.staging_bytes), WIND_MIRROR_BYTES)
+    assert_equal(WIND_MIRROR_BYTES, 16384)
+    wm.bake_from_wind_field(wf, Vec3(-32.0, 0.0, -32.0), 0)
+    var probe = Vec3(5.0, 3.0, -4.0)
+    var p_fx = FxVec(Int64(probe.x * Float32(FX_ONE)), Int64(probe.y * Float32(FX_ONE)), Int64(probe.z * Float32(FX_ONE)))
+    var w_ref_fx = wf.at(p_fx, 0)
+    var w_ref = Vec3(
+        Float32(w_ref_fx.x) / Float32(FX_ONE),
+        Float32(w_ref_fx.y) / Float32(FX_ONE),
+        Float32(w_ref_fx.z) / Float32(FX_ONE),
+    )
+    var w_gpu = wm.sample_trilinear(probe)
+    assert_true((w_gpu - w_ref).length() < Float32(0.05))
+    print("[PASS] Pillar 3B: ShallowWaterGrid, exact polyhedral buoyancy & 16384B WindMirrorBuffer parity")
+
+
+def test_pillar3_vehicle_aero_kcc_and_parkour() raises:
+    # 1. N-wheel VehicleChassis (2-wheel motorcycle & 6x6 truck + auto-shift + ABS lockup)
+    var moto = VehicleChassis()
+    moto.setup_motorcycle()
+    assert_equal(len(moto.wheels), 2)
+
+    var truck = VehicleChassis()
+    truck.setup_six_wheel_truck()
+    assert_equal(len(truck.wheels), 6)
+    truck.auto_shift = True
+    truck.pos = Vec3(0.0, 0.9, 0.0)
+    truck.set_controls(Float32(1.0), Float32(0.0), Float32(0.0))
+
+    var v_pw = PhysicsWorld()
+    _ = v_pw.add_box(Vec3(0.0, -0.5, 0.0), Vec3(200.0, 0.5, 200.0), Float32(0.0))
+    var v_idx = v_pw.add_vehicle(truck^)
+    for _ in range(240):
+        v_pw.step(Float32(1.0 / 60.0))
+    assert_true(v_pw.vehicles[v_idx].chassis.current_gear >= 2)
+
+    # Hard brake with ABS disabled should allow wheel speed to drop sharply
+    v_pw.vehicles[v_idx].chassis.abs_enabled = False
+    v_pw.vehicles[v_idx].chassis.set_controls(Float32(0.0), Float32(1.0), Float32(0.0))
+    var w_before = abs(v_pw.vehicles[v_idx].chassis.wheel_states[0].angular_velocity)
+    for _ in range(30):
+        v_pw.step(Float32(1.0 / 60.0))
+    assert_true(abs(v_pw.vehicles[v_idx].chassis.wheel_states[0].angular_velocity) < w_before)
+
+    # 2. Substepped Aero6Dof in PhysicsWorld
+    var apw = PhysicsWorld()
+    apw.aero_substeps = 4
+    var astate = Aero6DofState()
+    astate.pos = Vec3(0.0, 20.0, 0.0)
+    astate.linear_vel = Vec3(0.0, 0.0, 18.0)
+    var acfg = Aero6DofConfig()
+    var actrl = Aero6DofControls()
+    actrl.throttle = Float32(0.6)
+    var a_idx = apw.add_aero_body(astate, acfg, actrl)
+    for _ in range(10):
+        apw.step(Float32(1.0 / 60.0))
+    var abid = apw.aero_bodies[a_idx].body_id
+    var aslot = apw.find_slot_by_id(abid)
+    assert_true(aslot >= 0 and isfinite(apw.bodies[aslot].pos.y) and apw.bodies[aslot].linear_vel.z > Float32(10.0))
+
+    # 3. CharacterController crouch/stand headroom & KCC-vs-KCC separation
+    var kpw = PhysicsWorld()
+    _ = kpw.add_box(Vec3(0.0, -0.5, 0.0), Vec3(20.0, 0.5, 20.0), Float32(0.0))
+    _ = kpw.add_box(Vec3(0.0, 1.65, 0.0), Vec3(2.0, 0.2, 2.0), Float32(0.0))
+    var kcc_a = CharacterController(Vec3(0.0, 0.8, 0.0), CharacterControllerConfig())
+    assert_true(kcc_a.try_set_capsule_height(kpw, Float32(0.25)))
+    assert_true(not kcc_a.try_set_capsule_height(kpw, Float32(0.90)))
+    kcc_a.pos = Vec3(5.0, 0.8, 0.0)
+    assert_true(kcc_a.try_set_capsule_height(kpw, Float32(0.70)))
+
+    var kcc_b = CharacterController(Vec3(5.2, 0.8, 0.0), CharacterControllerConfig())
+    var sep = resolve_kcc_pair(kcc_a, kcc_b)
+    assert_true(sep)
+    assert_true(abs(kcc_b.pos.x - kcc_a.pos.x) >= kcc_a.cfg.radius + kcc_b.cfg.radius - Float32(0.02))
+
+    # 4. ParkourSolver arbitrary up-vector + moving-platform body-local attachment
+    var ppw = PhysicsWorld()
+    var plat = ppw.add_kinematic_box(Vec3(0.0, 0.5, 2.0), Vec3(2.0, 0.5, 0.5))
+    var probe = ParkourProbeResult()
+    probe.detected = True
+    probe.action = PARKOUR_VAULT
+    probe.start_pos = Vec3(0.0, 0.9, 1.0)
+    probe.apex_pos = Vec3(0.0, 1.2, 2.0)
+    probe.end_pos = Vec3(0.0, 1.0, 2.8)
+    probe.hand_target_l = Vec3(-0.25, 1.0, 2.0)
+    probe.hand_target_r = Vec3(0.25, 1.0, 2.0)
+    probe.foot_target = Vec3(0.0, 1.0, 2.8)
+    probe.surface_normal = Vec3(0.0, 0.0, -1.0)
+    probe.anchor_body_id = ppw.bodies[plat].id
+    var psolver = ParkourSolver()
+    assert_true(psolver.begin_action_on_body(probe, ppw))
+    ppw.bodies[plat].pos = Vec3(3.0, 0.5, 2.0)
+    psolver.sync_anchor_frame(ppw)
+    assert_true(abs(psolver.end_pos.x - Float32(3.0)) < Float32(0.05))
+    print("[PASS] Pillar 3C: N-wheel VehicleChassis, substepped Aero6Dof, KCC headroom/pair & moving-platform Parkour")
+
+
+# ===========================================================================
+# Pillar 4 Tests: Diff-Physics/FlintGym, MultiAgent/League, Nav/ORCA & Tactical AI
+# ===========================================================================
+
+def test_pillar4_diff_multibody_and_flintgym() raises:
+    # 1. Checkpointed reverse-mode multi-body adjoint (H = 48 > 32) vs central finite differences
+    var s0 = MultiBodyDiffState()
+    s0.py = Float32(0.86)
+    s0.vx = Float32(0.5)
+    s0.theta = Float32(0.08)
+    var cols = List[MultiBodyCollider]()
+    cols.append(MultiBodyCollider.ground_plane(Float32(0.0), Float32(1.0)))
+    cols.append(MultiBodyCollider.sphere(Float32(0.35), Float32(0.15), Float32(0.0), Float32(0.25), Float32(0.9)))
+    cols.append(MultiBodyCollider.box(Float32(-0.5), Float32(0.2), Float32(0.0), Float32(0.3), Float32(0.2), Float32(0.4), Float32(0.85)))
+    cols.append(MultiBodyCollider.heightfield(Float32(-0.05), Float32(0.06), Float32(1.2), Float32(1.0), Float32(0.9)))
+    var params = DiffPhysParams()
+
+    var max_fd_err = check_multibody_adjoint_vs_finite_diff(s0, cols, params, horizon=48, checkpoint_stride=8, h=Float32(0.012))
+    assert_true(isfinite(max_fd_err) and max_fd_err < Float32(2.5e-2))
+
+    # 2. Checkpointed multi-body SHAC + learned value critic (H = 48, only 6 checkpoints)
+    var trainer = GpuShacTrainer(n_envs=16, horizon=16, dt=Float32(0.015), target_vx=Float32(1.2))
+    var shac_res = trainer.train_multibody_checkpointed(s0, cols, horizon=48, checkpoint_stride=8, steps=25)
+    assert_equal(shac_res.checkpoints_per_rollout, 6)
+    assert_true(shac_res.final_loss < shac_res.initial_loss)
+
+    # 3. GpuBatchedPhysicsWorld with multi-collider scene & distinct hierarchical per-limb FK
+    var gbw = GpuBatchedPhysicsWorld(num_envs=8, dt=Float32(1.0 / 60.0), substeps=2)
+    gbw.add_collider(BatchedColliderSpec.sphere(Float32(0.0), Float32(0.1), Float32(0.0), Float32(0.3)))
+    gbw.add_collider(BatchedColliderSpec.box(Float32(1.0), Float32(0.2), Float32(0.0), Float32(0.4), Float32(0.2), Float32(0.4)))
+    gbw.add_collider(BatchedColliderSpec.heightfield(Float32(-0.05), Float32(0.05), Float32(1.0), Float32(1.0)))
+    var acts = List[Float32](length=8 * 4, fill=Float32(0.0))
+    for e in range(8):
+        acts[e * 4 + 0] = Float32(0.6)
+        acts[e * 4 + 1] = Float32(-0.8)
+        acts[e * 4 + 2] = Float32(-0.5)
+        acts[e * 4 + 3] = Float32(0.4)
+    var gbw_contacts = Float32(0.0)
+    for _ in range(15):
+        gbw.step_cpu(acts)
+        gbw_contacts += gbw.contact_counts[0]
+    var q_l0 = gbw.limb_world_quaternion(0, 0)
+    var q_l1 = gbw.limb_world_quaternion(0, 1)
+    assert_true(abs(q_l0[2] - q_l1[2]) > Float32(0.02))
+    assert_true(gbw_contacts > Float32(0.0))
+
+    # 4. Closed-loop NeuralPolicyComponent actuation onto RigidBodyComponent & PhysicsWorld
+    var w = World()
+    var res = Resources()
+    register_neural_policy_component(w)
+    _ = w.register_component[LocalTransform]()
+    _ = w.register_component[RigidBodyComponent]()
+    var pw = PhysicsWorld()
+    var bid = pw.add_box(Vec3(0.0, 1.0, 0.0), Vec3(0.4, 0.4, 0.4), Float32(2.0))
+    res.insert[PhysicsWorld](pw^)
+
+    var ent = w.spawn()
+    var lt = LocalTransform()
+    lt.translation = Vec3(0.0, 1.0, 0.0)
+    _ = w.insert[LocalTransform](ent, lt)
+    var rb = RigidBodyComponent.dynamic(Float32(2.0))
+    rb.body_id = bid
+    _ = w.insert[RigidBodyComponent](ent, rb)
+    var pol = NeuralPolicyComponent(16, 8, 4)
+    pol.b2[0] = Float32(1.0)
+    pol.b2[3] = Float32(0.8)
+    _ = w.insert[NeuralPolicyComponent](ent, pol^)
+
+    var eval_cnt = update_neural_policies(w, res, Float32(1.0 / 60.0))
+    assert_equal(eval_cnt, 1)
+    var np_p = w.get_ptr[NeuralPolicyComponent](ent)
+    var rb_p = w.get_ptr[RigidBodyComponent](ent)
+    assert_true(Bool(np_p) and np_p.value()[unsafe_offset=0].actuation_count == 1)
+    assert_true(Bool(rb_p) and rb_p.value()[unsafe_offset=0].linear_vel.x > Float32(0.05))
+
+    # 5. GymAgentEnvBridge unifying AgentEnv with NeuralPolicyComponent
+    var bridge = GymAgentEnvBridge[BigOWarehouseEnv](BigOWarehouseEnv())
+    var bridge_pol = NeuralPolicyComponent(16, 8, 6)
+    bridge_pol.b2[1] = Float32(0.5)
+    var ep = bridge.run_policy_episode(bridge_pol, seed=42, max_steps=12)
+    assert_true(ep[1] > 0)
+    print("[PASS] Pillar 4A: checkpointed multi-body adjoint (H=48), GpuBatchedPhysicsWorld & closed-loop NeuralPolicy")
+
+
+def test_pillar4_multiagent_vec_env_and_league() raises:
+    # 1. Typed ActionSpec continuous clamp + discrete mask
+    var cspec = ActionSpec.continuous(3, Float32(-1.0), Float32(1.0))
+    var raw_c: List[Float32] = [Float32(2.5), Float32(-3.0), Float32(0.4)]
+    var clamped = cspec.clamp_continuous(raw_c)
+    assert_equal(clamped[0], Float32(1.0))
+    assert_equal(clamped[1], Float32(-1.0))
+    assert_equal(clamped[2], Float32(0.4))
+
+    var dspec = ActionSpec.discrete(4)
+    var mask: List[Bool] = [False, True, False, True]
+    assert_equal(dspec.validate_discrete(0, mask), 1)
+    assert_equal(dspec.validate_discrete(3, mask), 3)
+
+    # 2. MultiAgentEnv (ZeroSumDuelEnv joint + AEC + continuous stepping)
+    var duel = ZeroSumDuelEnv()
+    _ = duel.reset_multi(UInt64(7))
+    var j_acts: List[Int] = [0, 2]
+    var j_res = duel.step_joint(j_acts)
+    assert_true(abs(j_res.rewards[0] + j_res.rewards[1]) < Float32(1.0e-5))
+    var aec0 = duel.step_aec(0, 2)
+    var aec1 = duel.step_aec(1, 0)
+    assert_true(isfinite(aec0.rewards[0]) and isfinite(aec1.rewards[1]))
+    var c_act: List[Float32] = [Float32(0.8), Float32(0.5)]
+    var cres = duel.step_continuous(0, c_act)
+    assert_true(isfinite(cres.rewards[0]))
+
+    # 3. JobPool-vectorized VecAgentEnv
+    var pool = JobPool()
+    _ = pool.start(4)
+    var vec_env = VecAgentEnv[BigOWarehouseEnv](BigOWarehouseEnv(), num_envs=8, base_seed=UInt64(101))
+    _ = vec_env.reset_all(UInt64(101))
+    var step_acts = List[Int](length=8, fill=0)
+    for _ in range(6):
+        var batch = vec_env.step_batch(step_acts, Int(Pointer(to=pool)))
+        assert_equal(len(batch.rewards), 8)
+    pool.stop()
+    assert_equal(vec_env.total_steps, 48)
+
+    # 4. SelfPlayLeague Elo/Glicko matchmaking & tournament
+    var league = SelfPlayLeague()
+    var p0 = league.register_player("striker", 1, Float64(1200.0))
+    var p1 = league.register_player("random", 0, Float64(1200.0))
+    var p2 = league.register_player("retreat", 2, Float64(1200.0))
+    var pair = league.select_matchmaking_pair(p0)
+    assert_true(pair[1] != p0)
+    var rd_before = league.players[p0].glicko_rd
+    league.record_match(p0, p1, Float64(1.0))
+    assert_true(league.players[p0].elo > league.players[p1].elo)
+    assert_true(league.players[p0].glicko_rd < rd_before)
+    var m_before = league.matches_played
+    league.run_duel_tournament(duel, rounds=6, base_seed=UInt64(55))
+    assert_equal(league.matches_played, m_before + 6)
+    _ = p2
+    print("[PASS] Pillar 4B: ActionSpec, MultiAgentEnv, JobPool VecAgentEnv & Elo/Glicko SelfPlayLeague")
+
+
+def test_pillar4_navmesh_clamped_orca_and_streaming_cache() raises:
+    # 1. NavMesh-clamped ORCA preventing cliff push-offs + budgeted dirty-epoch repathing
+    var nav = _make_bridge_navmesh()
+    var crowd = CrowdSimulator()
+    var bridge = CrowdNavBridge()
+    bridge.max_repaths_per_frame = 2
+    bridge.clamp_to_navmesh = True
+    bridge.feed_nav_boundary_walls = True
+
+    var a_ids = List[Int]()
+    for i in range(6):
+        var px = Float32(1.5) + Float32(i) * Float32(0.8)
+        var bi = bridge.add_agent(crowd, nav, Vec3(px, 0.0, 1.85), Vec3(7.0, 0.0, 1.0), Float32(0.35), Float32(3.0))
+        a_ids.append(bi)
+
+    for i in range(len(a_ids)):
+        var aid = bridge.agents[a_ids[i]].agent_id
+        crowd.vx[aid] = Float32(0.0)
+        crowd.vz[aid] = Float32(12.0)
+        crowd.set_preferred_velocity(aid, Vec3(0.0, 0.0, 12.0))
+
+    for _ in range(10):
+        bridge.update_and_step(crowd, nav, Float32(0.1))
+
+    assert_true(bridge.nav_walls_injected > 0)
+    for i in range(len(a_ids)):
+        var pos = crowd.agent_position(bridge.agents[a_ids[i]].agent_id)
+        assert_true(pos.z >= Float32(-0.05) and pos.z <= Float32(2.05))
+
+    # Budgeted dirty-epoch repathing: 6 agents, budget 2/frame
+    nav.epoch += 1
+    bridge.update_preferred_velocities(crowd, nav)
+    assert_equal(bridge.repaths_this_tick, 2)
+    assert_equal(bridge.pending_repath_count(), 4)
+    bridge.update_preferred_velocities(crowd, nav)
+    assert_equal(bridge.repaths_this_tick, 2)
+    assert_equal(bridge.pending_repath_count(), 2)
+    bridge.update_preferred_velocities(crowd, nav)
+    assert_equal(bridge.pending_repath_count(), 0)
+
+    # 2. Incremental per-tile portal patching in StreamingNavTileCache (no O(N^2) full wipe)
+    var pw = PhysicsWorld()
+    _ = pw.add_box(Vec3(6.0, -0.5, 6.0), Vec3(7.0, 0.5, 7.0), Float32(0.0))
+    var scfg = StreamingNavConfig()
+    scfg.tile_world_size = Float32(4.0)
+    scfg.tile_pad_m = Float32(0.5)
+    var cache = StreamingNavTileCache(scfg)
+    var stream_nav = NavMesh()
+    for tx in range(3):
+        for tz in range(3):
+            _ = cache.ensure_tile(tx, tz)
+    var pool = JobPool()
+    _ = pool.start(2)
+    _ = cache.rebuild_all_dirty(pw, stream_nav, pool)
+    pool.stop()
+    assert_true(len(stream_nav.polys) >= 4)
+
+    # Dirty only the center tile (1, 1) in [4, 8]^2 and rebuild incrementally
+    _ = cache.mark_bounds_dirty(Vec3(5.8, -0.5, 5.8), Vec3(6.2, 0.5, 6.2))
+    var rebuilt = cache.step_rebuild_sync(pw, stream_nav, max_tiles_override=4)
+    assert_equal(rebuilt, 1)
+    assert_true(cache.incremental_patch_count >= 1)
+    var path_after = stream_nav.find_path(Vec3(1.5, 0.1, 1.5), Vec3(10.5, 0.1, 10.5))
+    assert_true(path_after.found)
+    print("[PASS] Pillar 4C: NavMesh-clamped ORCA, budgeted repathing & incremental StreamingNavTileCache")
+
+
+def test_pillar4_budgeted_tactical_ai_and_bt_serialization() raises:
+    # 1. Budgeted PerceptionSystem + Blackboard sync
+    var pw = PhysicsWorld()
+    var ps = PerceptionSystem()
+    ps.max_perceivers_per_frame = 2
+    for i in range(5):
+        var p = Perceiver(UInt64(100 + i), team=1, fov_deg=Float32(180.0), sight_range=Float32(30.0))
+        var idx = ps.add_perceiver(p^)
+        ps.set_perceiver_pose(idx, Vec3(Float32(i), 1.5, 0.0), Vec3(0.0, 0.0, 1.0))
+
+    _ = ps.register_stimulus(UInt64(999), Vec3(2.0, 1.5, 8.0), team=2)
+    ps.update(pw, Float32(0.1))
+    assert_equal(ps.perceivers_updated_last_tick, 2)
+    var bb = Blackboard()
+    ps.sync_to_blackboard(0, bb)
+    var k_vis = bb.find_key("threat_visible")
+    assert_true(k_vis >= 0 and bb.get_bool(k_vis))
+
+    # 2. CoverMap spatial hash + frame-budgeted time-sliced EnvQueryManager
+    # Place a physical cover wall beside the bridge edge so CoverMap.bake discovers real cover points
+    _ = pw.add_box(Vec3(2.0, 0.75, 2.35), Vec3(2.0, 0.75, 0.25), Float32(0.0))
+    var nav = _make_bridge_navmesh()
+    var cmap = CoverMap(Float32(4.0))
+    _ = cmap.bake(nav, pw, spacing=Float32(1.0))
+    var near_covers = cmap.query_radius(Vec3(2.0, 0.0, 1.0), Float32(3.0))
+    assert_true(len(near_covers) > 0)
+
+    var eqm = EnvQueryManager(max_ops_per_frame=8)
+    var q = EnvQuery.ring(Vec3(4.0, 0.0, 1.0), Float32(0.5), Float32(2.5), rings=2, points_per_ring=8)
+    _ = q.add_distance_test(Vec3(7.0, 0.0, 1.0), Float32(1.0), prefer_far=False)
+    var qid = eqm.submit(q, nav)
+    for _ in range(10):
+        _ = eqm.step_budgeted(nav, pw)
+        if eqm.status(qid) == EQS_STATUS_DONE:
+            break
+    assert_equal(eqm.status(qid), EQS_STATUS_DONE)
+    var eq_res = eqm.take_result(qid)
+    assert_true(eq_res.found())
+
+    # 3. Lossless binary BtExecutionState + BehaviorTreeComponent (v3) serialization roundtrip
+    var tree = BehaviorTree()
+    _ = tree.begin_sequence()
+    _ = tree.begin_service(7, Float32(0.5))
+    _ = tree.add_wait(Float32(2.0))
+    tree.end_composite()
+    tree.end_composite()
+
+    var comp = BehaviorTreeComponent(tree^)
+    comp.state._ensure_nodes(3)
+    comp.state.node_timer[2] = Float32(0.75)
+    comp.state.node_counter[1] = 4
+    comp.state.service_next[1] = Float32(1.25)
+    comp.state.pending_services.append(7)
+
+    var bw = BlobWriter()
+    comp.write_bin(bw)
+    var br = BlobReader(bw.data.copy())
+    var restored = BehaviorTreeComponent.read_bin(br, BehaviorTreeComponent.SCHEMA_VERSION)
+    assert_true(abs(restored.state.node_timer[2] - Float32(0.75)) < Float32(1.0e-5))
+    assert_equal(restored.state.node_counter[1], 4)
+    assert_true(abs(restored.state.service_next[1] - Float32(1.25)) < Float32(1.0e-5))
+    assert_equal(len(restored.state.pending_services), 1)
+    print("[PASS] Pillar 4D: budgeted Perception->Blackboard, CoverMap/EQS & lossless BT v3 binary roundtrip")
+
+
+def main() raises:
+    test_pillar1_island_parallel_and_colored_joints()
+    test_pillar1_polyhedral_narrowphase_split_bvh_and_ccd()
+    test_pillar2_featherstone_aba_rnea_and_xml()
+    test_pillar3_deformables_and_destruction()
+    test_pillar3_shallow_water_and_wind_mirror()
+    test_pillar3_vehicle_aero_kcc_and_parkour()
+    test_pillar4_diff_multibody_and_flintgym()
+    test_pillar4_multiagent_vec_env_and_league()
+    test_pillar4_navmesh_clamped_orca_and_streaming_cache()
+    test_pillar4_budgeted_tactical_ai_and_bt_serialization()
+    print("ALL FLINT V6 W2 PHYSICS/RL/AI TESTS PASSED (10/10)")

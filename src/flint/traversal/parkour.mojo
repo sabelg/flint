@@ -40,11 +40,23 @@ def _smoothstep01(t: Float32) -> Float32:
 
 
 @always_inline
-def _safe_horiz(v: Vec3) -> Vec3:
-    var h = Vec3(v.x, Float32(0.0), v.z)
+def _safe_up_vec(v: Vec3) -> Vec3:
+    var l2 = v.length_squared()
+    if not isfinite(l2) or l2 <= Float32(1.0e-8):
+        return Vec3(Float32(0.0), Float32(1.0), Float32(0.0))
+    return v * (Float32(1.0) / sqrt(l2))
+
+
+@always_inline
+def _safe_horiz(v: Vec3, up_in: Vec3 = Vec3(0.0, 1.0, 0.0)) -> Vec3:
+    var up = _safe_up_vec(up_in)
+    var h = v - up * v.dot(up)
     var l2 = h.length_squared()
     if not isfinite(l2) or l2 <= Float32(1.0e-6):
-        return Vec3(Float32(0.0), Float32(0.0), Float32(1.0))
+        var fallback = Vec3(Float32(0.0), Float32(0.0), Float32(1.0)) - up * up.z
+        if fallback.length_squared() <= Float32(1.0e-6):
+            fallback = Vec3(Float32(1.0), Float32(0.0), Float32(0.0)) - up * up.x
+        return fallback.normalized()
     return h * (Float32(1.0) / sqrt(l2))
 
 
@@ -167,6 +179,8 @@ struct ParkourProbeResult(Copyable, ImplicitlyCopyable, Movable):
     var obstacle_top_y: Float32
     var obstacle_front_s: Float32
     var obstacle_back_s: Float32
+    var anchor_body_id: Int
+    var up_vec: Vec3
 
     def __init__(out self):
         self.action = PARKOUR_NONE
@@ -186,6 +200,8 @@ struct ParkourProbeResult(Copyable, ImplicitlyCopyable, Movable):
         self.obstacle_top_y = 0.0
         self.obstacle_front_s = 0.0
         self.obstacle_back_s = 0.0
+        self.anchor_body_id = -1
+        self.up_vec = Vec3(0.0, 1.0, 0.0)
 
 
 @fieldwise_init
@@ -243,6 +259,16 @@ struct ParkourSolver(SerializableComponent):
     var obstacle_top_y: Float32
     var obstacle_front_s: Float32
     var obstacle_back_s: Float32
+    # Flint v6 arbitrary-up & moving-platform body-local traversal frame
+    var up_vec: Vec3
+    var anchor_body_id: Int
+    var has_local_anchor: Bool
+    var local_start: Vec3
+    var local_apex: Vec3
+    var local_end: Vec3
+    var local_hand_l: Vec3
+    var local_hand_r: Vec3
+    var local_foot: Vec3
 
     def __init__(out self, cfg: ParkourConfig = ParkourConfig()):
         self.cfg = cfg
@@ -263,11 +289,24 @@ struct ParkourSolver(SerializableComponent):
         self.obstacle_top_y = 0.0
         self.obstacle_front_s = 0.0
         self.obstacle_back_s = 0.0
+        self.up_vec = Vec3(0.0, 1.0, 0.0)
+        self.anchor_body_id = -1
+        self.has_local_anchor = False
+        self.local_start = Vec3()
+        self.local_apex = Vec3()
+        self.local_end = Vec3()
+        self.local_hand_l = Vec3()
+        self.local_hand_r = Vec3()
+        self.local_foot = Vec3()
 
     def _has_headroom(self, physics: PhysicsWorld, stand_foot: Vec3, kcc: CharacterController) -> Bool:
+        """Swept-sphere headroom verification along arbitrary `kcc.cfg.up`."""
+        var up = _safe_up_vec(kcc.cfg.up)
+        var cap_r = max(Float32(0.05), kcc.cfg.radius * Float32(0.85))
         var cap_h = (kcc.cfg.half_height + kcc.cfg.radius) * Float32(2.0)
-        var orig = stand_foot + Vec3(Float32(0.0), Float32(0.12), Float32(0.0))
-        var hit = physics.raycast(orig, Vec3(0.0, 1.0, 0.0), cap_h - Float32(0.15), kcc.cfg.filter, kcc.cfg.ignore_body_id)
+        var orig = stand_foot + up * (cap_r + Float32(0.05))
+        var travel = max(Float32(0.05), cap_h - Float32(2.0) * cap_r - Float32(0.08))
+        var hit = physics.shapecast_sphere(orig, cap_r, up * travel, kcc.cfg.filter, kcc.cfg.ignore_body_id)
         return not hit.hit
 
     def probe_environment(
@@ -276,11 +315,12 @@ struct ParkourSolver(SerializableComponent):
         kcc: CharacterController,
         forward_in: Vec3,
     ) -> ParkourProbeResult:
-        """Probes `physics` around `kcc` to detect vaultable obstacles, climbable ledges,
-        and airborne wall-run surfaces."""
+        """Probes `physics` around `kcc` along arbitrary `kcc.cfg.up` to detect vaultable
+        obstacles, climbable ledges, and airborne wall-run surfaces, recording `anchor_body_id`."""
         var res = ParkourProbeResult()
-        var fwd = _safe_horiz(forward_in)
-        var up = Vec3(Float32(0.0), Float32(1.0), Float32(0.0))
+        var up = _safe_up_vec(kcc.cfg.up)
+        res.up_vec = up
+        var fwd = _safe_horiz(forward_in, up)
         var right = fwd.cross(up).normalized()
         var foot = kcc.foot_position()
         var cap_center_offset = kcc.cfg.half_height + kcc.cfg.radius
@@ -291,7 +331,8 @@ struct ParkourSolver(SerializableComponent):
             waist_orig, fwd, self.cfg.forward_probe_dist + kcc.cfg.radius, kcc.cfg.filter, kcc.cfg.ignore_body_id
         )
 
-        if waist_hit.hit and abs(_resolve_hit_normal(physics, waist_hit, fwd).y) <= self.cfg.max_wall_normal_y:
+        if waist_hit.hit and abs(_resolve_hit_normal(physics, waist_hit, fwd).dot(up)) <= self.cfg.max_wall_normal_y:
+            res.anchor_body_id = waist_hit.body_id
             # Cast downward just past the front face to find the obstacle top surface
             var lip_xz = waist_hit.point + fwd * Float32(0.22)
             var top_cast_y = foot.y + self.cfg.max_ledge_height + Float32(0.35)
@@ -477,10 +518,13 @@ struct ParkourSolver(SerializableComponent):
         self.action = probe.action
         self.elapsed_sec = 0.0
         self.duration_sec = max(Float32(0.1), probe.duration_sec)
+        self.up_vec = _safe_up_vec(probe.up_vec)
+        self.anchor_body_id = probe.anchor_body_id
+        self.has_local_anchor = False
         self.start_pos = probe.start_pos
         self.apex_pos = probe.apex_pos
         self.end_pos = probe.end_pos
-        self.facing_dir = _safe_horiz(probe.wall_tangent)
+        self.facing_dir = _safe_horiz(probe.wall_tangent, self.up_vec)
         self.hand_target_l = probe.hand_target_l
         self.hand_target_r = probe.hand_target_r
         self.foot_target = probe.foot_target
@@ -498,7 +542,7 @@ struct ParkourSolver(SerializableComponent):
             var lip = (probe.hand_target_l + probe.hand_target_r) * Float32(0.5)
             var lip_s = lip.dot(self.facing_dir)
             self.has_obstacle_bounds = True
-            self.obstacle_top_y = lip.y
+            self.obstacle_top_y = lip.dot(self.up_vec)
             self.obstacle_front_s = lip_s - Float32(0.22)
             var depth = (
                 max(Float32(0.25), probe.obstacle_depth)
@@ -512,6 +556,42 @@ struct ParkourSolver(SerializableComponent):
             self.obstacle_front_s = Float32(0.0)
             self.obstacle_back_s = Float32(0.0)
         return True
+
+    def begin_action_on_body(mut self, probe: ParkourProbeResult, physics: PhysicsWorld) -> Bool:
+        """Starts parkour action and captures body-local Bezier/IK control points in
+        `probe.anchor_body_id`'s frame so the maneuver rides moving/rotating platforms."""
+        if not self.begin_action(probe):
+            return False
+        if self.anchor_body_id >= 0:
+            var slot = physics.find_slot_by_id(self.anchor_body_id)
+            if slot >= 0 and physics.bodies[slot].active:
+                var bp = physics.bodies[slot].pos
+                var inv_q = physics.bodies[slot].rot.conjugate()
+                self.local_start = inv_q.rotate(self.start_pos - bp)
+                self.local_apex = inv_q.rotate(self.apex_pos - bp)
+                self.local_end = inv_q.rotate(self.end_pos - bp)
+                self.local_hand_l = inv_q.rotate(self.hand_target_l - bp)
+                self.local_hand_r = inv_q.rotate(self.hand_target_r - bp)
+                self.local_foot = inv_q.rotate(self.foot_target - bp)
+                self.has_local_anchor = True
+        return True
+
+    def sync_anchor_frame(mut self, physics: PhysicsWorld):
+        """Re-projects body-local Bezier & IK targets into world space when anchored to a
+        moving or rotating platform body."""
+        if not self.has_local_anchor or self.anchor_body_id < 0:
+            return
+        var slot = physics.find_slot_by_id(self.anchor_body_id)
+        if slot < 0 or not physics.bodies[slot].active:
+            return
+        var bp = physics.bodies[slot].pos
+        var bq = physics.bodies[slot].rot
+        self.start_pos = bp + bq.rotate(self.local_start)
+        self.apex_pos = bp + bq.rotate(self.local_apex)
+        self.end_pos = bp + bq.rotate(self.local_end)
+        self.hand_target_l = bp + bq.rotate(self.local_hand_l)
+        self.hand_target_r = bp + bq.rotate(self.local_hand_r)
+        self.foot_target = bp + bq.rotate(self.local_foot)
 
     def sample_at_progress(self, progress_in: Float32) -> ParkourTrajectorySample:
         """Evaluates quadratic Bezier trajectory and active-PD/IK blend weights at `progress in [0, 1]`."""
@@ -646,6 +726,9 @@ struct ParkourSolver(SerializableComponent):
         if not self.active:
             return ParkourTrajectorySample()
 
+        self.sync_anchor_frame(physics)
+        var up = _safe_up_vec(kcc.cfg.up)
+        self.up_vec = up
         var dt = max(Float32(0.0), min(Float32(0.25), dt_sec if isfinite(dt_sec) else Float32(0.0)))
         var dur = max(Float32(0.05), self.duration_sec)
         var prev_prog = _clamp01(self.elapsed_sec / dur)
@@ -716,8 +799,8 @@ struct ParkourSolver(SerializableComponent):
             if (
                 is_vault_or_mantle
                 and sub_prog >= Float32(0.75)
-                and hit_normal.y >= self.cfg.min_walkable_normal_y
-                and delta.y <= Float32(0.0)
+                and hit_normal.dot(up) >= self.cfg.min_walkable_normal_y
+                and delta.dot(up) <= Float32(0.0)
             ):
                 landed_early = True
             else:

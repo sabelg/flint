@@ -110,11 +110,13 @@ struct NavPluginStateResource(Resource, Movable):
     var entity_to_obstacle: Dict[UInt64, Int]
     var entity_obstacle_cache: Dict[UInt64, NavObstacle]
     var next_obstacle_id: Int
+    var max_repaths_per_frame: Int
 
-    def __init__(out self, draw_debug: Bool = True):
+    def __init__(out self, draw_debug: Bool = True, max_repaths_per_frame: Int = 32):
         self.navmesh = NavMesh()
         self.crowd = CrowdSimulator()
         self.bridge = CrowdNavBridge()
+        self.bridge.max_repaths_per_frame = max_repaths_per_frame
         self.baked = False
         self.draw_debug = draw_debug
         self.last_poly_count = 0
@@ -122,6 +124,7 @@ struct NavPluginStateResource(Resource, Movable):
         self.entity_to_obstacle = Dict[UInt64, Int]()
         self.entity_obstacle_cache = Dict[UInt64, NavObstacle]()
         self.next_obstacle_id = 1
+        self.max_repaths_per_frame = max_repaths_per_frame
 
     def bake_from_physics(
         mut self,
@@ -131,6 +134,7 @@ struct NavPluginStateResource(Resource, Movable):
         self.navmesh = NavMesh.build_from_physics(pw, cfg)
         self.crowd = CrowdSimulator()
         self.bridge = CrowdNavBridge()
+        self.bridge.max_repaths_per_frame = self.max_repaths_per_frame
         self.entity_to_bridge.clear()
         self.entity_to_obstacle.clear()
         self.entity_obstacle_cache.clear()

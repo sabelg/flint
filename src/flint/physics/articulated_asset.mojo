@@ -30,6 +30,18 @@ from flint.physics.joints import (
     JOINT_WELD,
     JointDef,
 )
+from flint.physics.poly_inertia import compute_mesh_inertia
+from flint.physics.articulation import (
+    ARTIC_JOINT_FIXED,
+    ARTIC_JOINT_PRISMATIC,
+    ARTIC_JOINT_REVOLUTE,
+    ArticulationLink,
+    FeatherstoneArticulation,
+    Mat3d,
+    SpatialInertia,
+    SpatialTransform,
+    Vec3d,
+)
 from flint.procedural.part_mating import MatingContract, check_part_mating
 
 # Non-overlapping with `flint.physics.joints` (`0..5`: WELD..SWING_TWIST)
@@ -427,6 +439,10 @@ def verify_resting_stability(
             if py < min_y:
                 min_y = py
         c = c * (Float32(1.0) / Float32(vc))
+        # Prefer exact Blow & Binstock tetrahedral volume CoM for closed meshes
+        var pi = compute_mesh_inertia(parts[i], 1000.0)
+        if pi.valid and pi.volume > 1.0e-9:
+            c = pi.center_of_mass
         com_acc = com_acc + c * m
         total_mass += m
 
@@ -605,3 +621,93 @@ def verify_interactive_asset(
         rep.physics_status = "collision_blocked"
 
     return rep^
+
+
+def compile_to_featherstone(
+    asset_name: String,
+    joints: List[ArticulatedJoint],
+    part_names: List[String],
+    part_meshes: List[NativeMesh],
+    densities: List[Float64] = List[Float64](),
+) -> FeatherstoneArticulation:
+    """Compiles `ArticulatedJoint` mechanism definitions + `NativeMesh` parts into a
+    reduced-coordinate `FeatherstoneArticulation` using exact `poly_inertia.compute_mesh_inertia`
+    link spatial inertias and converting revolute degree limits cleanly to radians."""
+    var art = FeatherstoneArticulation(asset_name)
+    var added_parts = List[String]()
+    var added_links = List[Int]()
+    var added_anchors = List[Vec3]()
+
+    for pi in range(len(part_names)):
+        var is_child = False
+        for ji in range(len(joints)):
+            if joints[ji].child_part == part_names[pi]:
+                is_child = True
+                break
+        if not is_child:
+            added_parts.append(part_names[pi])
+            added_links.append(-1)
+            added_anchors.append(Vec3())
+
+    var used = List[Bool](length=len(joints), fill=False)
+    for _ in range(len(joints) + 1):
+        var progressed = False
+        for ji in range(len(joints)):
+            if used[ji]:
+                continue
+            ref j = joints[ji]
+            var p_idx = -2
+            var p_anchor = Vec3()
+            for ai in range(len(added_parts)):
+                if added_parts[ai] == j.parent_part:
+                    p_idx = added_links[ai]
+                    p_anchor = added_anchors[ai]
+                    break
+            if p_idx == -2:
+                continue
+            used[ji] = True
+            progressed = True
+
+            var inertia = SpatialInertia()
+            for mi in range(len(part_names)):
+                if part_names[mi] == j.child_part and mi < len(part_meshes):
+                    var dens = densities[mi] if mi < len(densities) and densities[mi] > 0.0 else 1000.0
+                    var poly = compute_mesh_inertia(part_meshes[mi], dens)
+                    if poly.volume > 1.0e-9:
+                        inertia = SpatialInertia.from_poly_inertia(poly)
+                        inertia.com = inertia.com - Vec3d.from_vec3(j.anchor)
+                    break
+
+            var jtype = ARTIC_JOINT_FIXED
+            var qmin = Float64(j.min_limit)
+            var qmax = Float64(j.max_limit)
+            if j.kind == JOINT_REVOLUTE:
+                jtype = ARTIC_JOINT_REVOLUTE
+                qmin = Float64(j.min_limit * _ARTIC_DEG_TO_RAD)
+                qmax = Float64(j.max_limit * _ARTIC_DEG_TO_RAD)
+            elif j.kind == JOINT_PRISMATIC or j.kind == JOINT_COMPLIANT:
+                jtype = ARTIC_JOINT_PRISMATIC
+
+            var rel_offset = Vec3d.from_vec3(j.anchor - p_anchor)
+            var lk = ArticulationLink(
+                j.child_part,
+                p_idx,
+                jtype,
+                Vec3d.from_vec3(j.axis),
+                SpatialTransform(Mat3d.identity(), rel_offset),
+                inertia,
+            )
+            lk.has_limits = qmax > qmin
+            lk.q_min = qmin
+            lk.q_max = qmax
+            lk.damping = Float64(j.damping)
+            lk.kp = Float64(j.stiffness)
+            lk.q_target = Float64(j.rest_value * (_ARTIC_DEG_TO_RAD if j.kind == JOINT_REVOLUTE else Float32(1.0)))
+            var new_idx = art.add_link(lk^)
+            added_parts.append(j.child_part)
+            added_links.append(new_idx)
+            added_anchors.append(j.anchor)
+        if not progressed:
+            break
+
+    return art^

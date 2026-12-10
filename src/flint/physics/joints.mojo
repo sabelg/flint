@@ -150,6 +150,13 @@ struct Joint(Copyable, ImplicitlyCopyable, Movable):
     # for the break check after the solve.
     var force_impulse: Vec3
     var torque_impulse: Vec3
+    # Flint v6 robotics-grade joint drive fields (armature, Coulomb friction, implicit PD drive)
+    var armature: Float32          # reflected rotor inertia (kg*m^2 or kg) added to axis effective inertia
+    var coulomb_friction: Float32  # dry joint friction torque/force cap (N*m or N; 0 disables)
+    var friction_impulse: Float32  # warm-started Coulomb friction impulse
+    var motor_target: Float32      # implicit PD target angle/position (rad or m)
+    var motor_stiffness: Float32   # implicit PD proportional gain kp (N*m/rad or N/m; 0 uses velocity motor)
+    var motor_damping: Float32     # implicit PD derivative gain kd (N*m*s/rad or N*s/m)
 
     def __init__(out self):
         self.id = 0
@@ -189,6 +196,12 @@ struct Joint(Copyable, ImplicitlyCopyable, Movable):
         self.swing_impulse = 0
         self.force_impulse = Vec3()
         self.torque_impulse = Vec3()
+        self.armature = 0
+        self.coulomb_friction = 0
+        self.friction_impulse = 0
+        self.motor_target = 0
+        self.motor_stiffness = 0
+        self.motor_damping = 0
 
     def serialize(self, mut out: BlobWriter):
         out.integer(self.id)
@@ -675,11 +688,13 @@ struct AxisRow(Copyable, ImplicitlyCopyable, Movable):
 
 
 def solve_axis_rows(mut joint: Joint, row: AxisRow, mut m: Motion, soft: Softness, h: Float32, use_bias: Bool, rigid: Bool):
-    """Spring, motor, limits (speculative, as Box2D v3), and for a rigid
-    row the hold at `rest`: in that order, the stiffest last."""
-    var k = row.mass(m)
-    if k <= 0:
+    """Spring, motor (velocity or implicit PD with rotor armature), Coulomb friction,
+    limits (speculative, as Box2D v3), and for a rigid row the hold at `rest`."""
+    var k_raw = row.mass(m)
+    if k_raw <= 0:
         return
+    # Rotor / armature inertia: M_eff = 1/k_raw + armature -> k = k_raw / (1 + k_raw * armature)
+    var k = k_raw / (Float32(1.0) + k_raw * max(Float32(0.0), joint.armature))
     var inv_h = 1.0 / h
     if joint.enable_spring and joint.spring_hertz > 0:
         var spring = make_soft(joint.spring_hertz, joint.spring_damping, h)
@@ -688,12 +703,31 @@ def solve_axis_rows(mut joint: Joint, row: AxisRow, mut m: Motion, soft: Softnes
         joint.axial_impulse += impulse
         row.apply(m, impulse)
     if joint.enable_motor:
-        var impulse = -k * (row.cdot(m) - joint.motor_speed)
+        var impulse: Float32
+        if joint.motor_stiffness > Float32(0.0) or joint.motor_damping > Float32(0.0):
+            # Implicit PD servo: tau = kp*(target - q - h*qd_next) + kd*(motor_speed - qd_next)
+            # Solved implicitly with effective inertia M_eff = 1/k:
+            var kp = max(Float32(0.0), joint.motor_stiffness)
+            var kd = max(Float32(0.0), joint.motor_damping)
+            var c_err = joint.motor_target - row.value
+            var qd = row.cdot(m)
+            var denom = Float32(1.0) + k * h * (kd + h * kp)
+            var tau_num = kp * c_err + kd * (joint.motor_speed - qd) - h * kp * qd
+            impulse = (tau_num * h) / max(Float32(1.0e-8), denom)
+        else:
+            impulse = -k * (row.cdot(m) - joint.motor_speed)
         var limit = joint.max_motor * h
         var total = max(-limit, min(limit, joint.motor_impulse + impulse))
         impulse = total - joint.motor_impulse
         joint.motor_impulse = total
         row.apply(m, impulse)
+    if joint.coulomb_friction > Float32(0.0):
+        var f_imp = -k * row.cdot(m)
+        var f_lim = joint.coulomb_friction * h
+        var f_total = max(-f_lim, min(f_lim, joint.friction_impulse + f_imp))
+        f_imp = f_total - joint.friction_impulse
+        joint.friction_impulse = f_total
+        row.apply(m, f_imp)
     if joint.enable_limit:
         # Lower: value - lower >= 0.
         var c = row.value - joint.lower

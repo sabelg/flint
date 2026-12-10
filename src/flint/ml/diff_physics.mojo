@@ -960,6 +960,30 @@ struct GpuShacTrainer(Movable):
                 th[k] = _clamp(th[k] - lr * Float32(0.05) * diff * eps_v[k], Float32(-4.0), Float32(4.0))
         return (init_loss, self._eval_zo_loss(init_s, n_eval, th))
 
+    def train_multibody_checkpointed(
+        self,
+        init_state: MultiBodyDiffState,
+        colliders: List[MultiBodyCollider],
+        horizon: Int = 48,
+        checkpoint_stride: Int = 8,
+        steps: Int = 35,
+        lr_actor: Float32 = 0.05,
+        lr_critic: Float32 = 0.03,
+    ) -> MultiBodyShacResult:
+        """Run checkpointed multi-body SHAC (`horizon > 32`) with learned value critic using this trainer's physics params."""
+        return train_multibody_checkpointed_shac(
+            init_state,
+            colliders,
+            self.phys,
+            horizon=horizon,
+            checkpoint_stride=checkpoint_stride,
+            steps=steps,
+            dt=self.dt,
+            lr_actor=lr_actor,
+            lr_critic=lr_critic,
+            target_vx=self.target_vx,
+        )
+
 
 # ---------------------------------------------------------------------------
 # 2. MAX GPU Batched Multi-Start Trajectory-to-Physics System Identification
@@ -1277,3 +1301,1262 @@ def fit_physics_from_trajectory_gpu(
     res.final_loss = best_l
     res.steps = steps
     return res^
+
+
+# ===========================================================================
+# 3. Multi-Body Articulated & Multi-Collider Differentiable Physics +
+#    Checkpointed Reverse-Mode Adjoint (`H > 32`) + Learned-Critic SHAC (v6)
+# ===========================================================================
+
+comptime MB_NUM_LINKS: Int = 4
+comptime MB_COLLIDER_PLANE: Int = 0
+comptime MB_COLLIDER_SPHERE: Int = 1
+comptime MB_COLLIDER_BOX: Int = 2
+comptime MB_COLLIDER_HEIGHTFIELD: Int = 3
+
+comptime _MB_L0: Float32 = 0.45
+comptime _MB_L1: Float32 = 0.45
+comptime _MB_ROOT_R: Float32 = 0.25
+comptime _MB_FOOT_R: Float32 = 0.08
+comptime _MB_INV_I: Float32 = 0.25
+comptime _MB_INV_J: Float32 = 1.0 / 1.5
+comptime _MB_MAX_TAU: Float32 = 60.0
+comptime _MB_BETA_P: Float32 = 32.0
+comptime _MB_BETA_J: Float32 = 8.0
+comptime _MB_BOX_BETA: Float32 = 16.0
+
+
+@fieldwise_init
+struct MultiBodyCollider(Copyable, ImplicitlyCopyable, Movable):
+    """Differentiable analytical collider (`plane`, `sphere`, `box`, or `heightfield`)."""
+
+    var kind: Int
+    var cx: Float32
+    var cy: Float32
+    var cz: Float32
+    var hx: Float32
+    var hy: Float32
+    var hz: Float32
+    var friction: Float32
+    var stiffness: Float32
+
+    @staticmethod
+    def ground_plane(y: Float32 = 0.0, friction: Float32 = 1.0, stiffness: Float32 = 30.0) -> Self:
+        return Self(MB_COLLIDER_PLANE, Float32(0.0), y, Float32(0.0), Float32(0.0), Float32(1.0), Float32(0.0), friction, stiffness)
+
+    @staticmethod
+    def plane(px: Float32, py: Float32, pz: Float32, nx: Float32, ny: Float32, nz: Float32, friction: Float32 = 1.0, stiffness: Float32 = 30.0) -> Self:
+        var inv_n = Float32(1.0) / max(Float32(1.0e-6), sqrt(nx * nx + ny * ny + nz * nz))
+        return Self(MB_COLLIDER_PLANE, px, py, pz, nx * inv_n, ny * inv_n, nz * inv_n, friction, stiffness)
+
+    @staticmethod
+    def sphere(cx: Float32, cy: Float32, cz: Float32, radius: Float32, friction: Float32 = 1.0, stiffness: Float32 = 30.0) -> Self:
+        return Self(MB_COLLIDER_SPHERE, cx, cy, cz, max(Float32(0.02), radius), Float32(0.0), Float32(0.0), friction, stiffness)
+
+    @staticmethod
+    def box(cx: Float32, cy: Float32, cz: Float32, hx: Float32, hy: Float32, hz: Float32, friction: Float32 = 1.0, stiffness: Float32 = 30.0) -> Self:
+        return Self(
+            MB_COLLIDER_BOX, cx, cy, cz,
+            max(Float32(0.02), hx), max(Float32(0.02), hy), max(Float32(0.02), hz),
+            friction, stiffness,
+        )
+
+    @staticmethod
+    def heightfield(base_y: Float32, amp: Float32, freq_x: Float32, freq_z: Float32, friction: Float32 = 1.0, stiffness: Float32 = 30.0) -> Self:
+        return Self(MB_COLLIDER_HEIGHTFIELD, Float32(0.0), base_y, Float32(0.0), amp, freq_x, freq_z, friction, stiffness)
+
+
+@fieldwise_init
+struct MultiBodyDiffState(Copyable, ImplicitlyCopyable, Movable):
+    """Differentiable multi-body articulated state (floating 3D+pitch root + 4 coupled leg joints)."""
+
+    var px: Float32
+    var py: Float32
+    var pz: Float32
+    var vx: Float32
+    var vy: Float32
+    var vz: Float32
+    var theta: Float32
+    var omega: Float32
+    var q0: Float32
+    var q1: Float32
+    var q2: Float32
+    var q3: Float32
+    var qd0: Float32
+    var qd1: Float32
+    var qd2: Float32
+    var qd3: Float32
+
+    def __init__(out self):
+        self.px = Float32(0.0)
+        self.py = Float32(0.92)
+        self.pz = Float32(0.0)
+        self.vx = Float32(0.0)
+        self.vy = Float32(0.0)
+        self.vz = Float32(0.0)
+        self.theta = Float32(0.0)
+        self.omega = Float32(0.0)
+        self.q0 = Float32(0.15)
+        self.q1 = Float32(-0.25)
+        self.q2 = Float32(-0.15)
+        self.q3 = Float32(-0.25)
+        self.qd0 = Float32(0.0)
+        self.qd1 = Float32(0.0)
+        self.qd2 = Float32(0.0)
+        self.qd3 = Float32(0.0)
+
+    @staticmethod
+    def zero() -> Self:
+        return Self(
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        )
+
+    def add_scaled(mut self, other: Self, scale: Float32 = 1.0):
+        self.px += other.px * scale
+        self.py += other.py * scale
+        self.pz += other.pz * scale
+        self.vx += other.vx * scale
+        self.vy += other.vy * scale
+        self.vz += other.vz * scale
+        self.theta += other.theta * scale
+        self.omega += other.omega * scale
+        self.q0 += other.q0 * scale
+        self.q1 += other.q1 * scale
+        self.q2 += other.q2 * scale
+        self.q3 += other.q3 * scale
+        self.qd0 += other.qd0 * scale
+        self.qd1 += other.qd1 * scale
+        self.qd2 += other.qd2 * scale
+        self.qd3 += other.qd3 * scale
+
+    def foot_positions(self) -> Tuple[Float32, Float32, Float32, Float32, Float32, Float32]:
+        """Exact articulated forward kinematics for left & right foot contact points."""
+        var a01 = self.theta + self.q0
+        var a02 = a01 + self.q1
+        var b01 = self.theta + self.q2
+        var b02 = b01 + self.q3
+        var lfx = self.px + _MB_L0 * sin(a01) + _MB_L1 * sin(a02)
+        var lfy = self.py - _MB_L0 * cos(a01) - _MB_L1 * cos(a02)
+        var lfz = self.pz - Float32(0.15)
+        var rfx = self.px + _MB_L0 * sin(b01) + _MB_L1 * sin(b02)
+        var rfy = self.py - _MB_L0 * cos(b01) - _MB_L1 * cos(b02)
+        var rfz = self.pz + Float32(0.15)
+        return (lfx, lfy, lfz, rfx, rfy, rfz)
+
+
+def _collider_sdf_forward(
+    col: MultiBodyCollider,
+    px: Float32,
+    py: Float32,
+    pz: Float32,
+) -> Tuple[Float32, Float32, Float32, Float32]:
+    """Evaluate C^1 smooth `(signed_dist, nx, ny, nz)` for `MultiBodyCollider`."""
+    if col.kind == MB_COLLIDER_PLANE:
+        var d = (px - col.cx) * col.hx + (py - col.cy) * col.hy + (pz - col.cz) * col.hz
+        return (d, col.hx, col.hy, col.hz)
+    elif col.kind == MB_COLLIDER_SPHERE:
+        var rx = px - col.cx
+        var ry = py - col.cy
+        var rz = pz - col.cz
+        var dist = sqrt(rx * rx + ry * ry + rz * rz + Float32(1.0e-6))
+        var inv_d = Float32(1.0) / dist
+        return (dist - col.hx, rx * inv_d, ry * inv_d, rz * inv_d)
+    elif col.kind == MB_COLLIDER_BOX:
+        var qx = px - col.cx
+        var qy = py - col.cy
+        var qz = pz - col.cz
+        var f0 = qx - col.hx
+        var f1 = -qx - col.hx
+        var f2 = qy - col.hy
+        var f3 = -qy - col.hy
+        var f4 = qz - col.hz
+        var f5 = -qz - col.hz
+        var fm = max(max(max(f0, f1), max(f2, f3)), max(f4, f5))
+        var e0 = exp(_MB_BOX_BETA * (f0 - fm))
+        var e1 = exp(_MB_BOX_BETA * (f1 - fm))
+        var e2 = exp(_MB_BOX_BETA * (f2 - fm))
+        var e3 = exp(_MB_BOX_BETA * (f3 - fm))
+        var e4 = exp(_MB_BOX_BETA * (f4 - fm))
+        var e5 = exp(_MB_BOX_BETA * (f5 - fm))
+        var z_sum = e0 + e1 + e2 + e3 + e4 + e5
+        var inv_z = Float32(1.0) / z_sum
+        var w0 = e0 * inv_z
+        var w1 = e1 * inv_z
+        var w2 = e2 * inv_z
+        var w3 = e3 * inv_z
+        var w4 = e4 * inv_z
+        var w5 = e5 * inv_z
+        var d = fm + log(z_sum) / _MB_BOX_BETA
+        var gx = w0 - w1
+        var gy = w2 - w3
+        var gz = w4 - w5
+        var inv_gn = Float32(1.0) / sqrt(gx * gx + gy * gy + gz * gz + Float32(1.0e-6))
+        return (d, gx * inv_gn, gy * inv_gn, gz * inv_gn)
+    else:
+        # Smooth analytical heightfield `y = cy + amp * sin(fx * x) * cos(fz * z)`
+        var amp = col.hx
+        var fx = col.hy
+        var fz = col.hz
+        var sx = sin(fx * px)
+        var cx_ = cos(fx * px)
+        var sz = sin(fz * pz)
+        var cz_ = cos(fz * pz)
+        var h_val = col.cy + amp * sx * cz_
+        var hx_ = amp * fx * cx_ * cz_
+        var hz_ = -amp * fz * sx * sz
+        var d_raw = py - h_val
+        var gx = -hx_
+        var gz = -hz_
+        var inv_gn = Float32(1.0) / sqrt(gx * gx + Float32(1.0) + gz * gz)
+        return (d_raw * inv_gn, gx * inv_gn, inv_gn, gz * inv_gn)
+
+
+def _collider_sdf_adjoint(
+    col: MultiBodyCollider,
+    px: Float32,
+    py: Float32,
+    pz: Float32,
+    g_d: Float32,
+    g_nx: Float32,
+    g_ny: Float32,
+    g_nz: Float32,
+) -> Tuple[Float32, Float32, Float32]:
+    """Exact analytic reverse-mode adjoint `(g_px, g_py, g_pz)` of `_collider_sdf_forward`."""
+    if col.kind == MB_COLLIDER_PLANE:
+        return (g_d * col.hx, g_d * col.hy, g_d * col.hz)
+    elif col.kind == MB_COLLIDER_SPHERE:
+        var rx = px - col.cx
+        var ry = py - col.cy
+        var rz = pz - col.cz
+        var dist = sqrt(rx * rx + ry * ry + rz * rz + Float32(1.0e-6))
+        var inv_d = Float32(1.0) / dist
+        var nx = rx * inv_d
+        var ny = ry * inv_d
+        var nz = rz * inv_d
+        var dot_gn = g_nx * nx + g_ny * ny + g_nz * nz
+        var g_px = g_d * nx + (g_nx - nx * dot_gn) * inv_d
+        var g_py = g_d * ny + (g_ny - ny * dot_gn) * inv_d
+        var g_pz = g_d * nz + (g_nz - nz * dot_gn) * inv_d
+        return (g_px, g_py, g_pz)
+    elif col.kind == MB_COLLIDER_BOX:
+        var qx = px - col.cx
+        var qy = py - col.cy
+        var qz = pz - col.cz
+        var f0 = qx - col.hx
+        var f1 = -qx - col.hx
+        var f2 = qy - col.hy
+        var f3 = -qy - col.hy
+        var f4 = qz - col.hz
+        var f5 = -qz - col.hz
+        var fm = max(max(max(f0, f1), max(f2, f3)), max(f4, f5))
+        var e0 = exp(_MB_BOX_BETA * (f0 - fm))
+        var e1 = exp(_MB_BOX_BETA * (f1 - fm))
+        var e2 = exp(_MB_BOX_BETA * (f2 - fm))
+        var e3 = exp(_MB_BOX_BETA * (f3 - fm))
+        var e4 = exp(_MB_BOX_BETA * (f4 - fm))
+        var e5 = exp(_MB_BOX_BETA * (f5 - fm))
+        var inv_z = Float32(1.0) / (e0 + e1 + e2 + e3 + e4 + e5)
+        var w0 = e0 * inv_z
+        var w1 = e1 * inv_z
+        var w2 = e2 * inv_z
+        var w3 = e3 * inv_z
+        var w4 = e4 * inv_z
+        var w5 = e5 * inv_z
+        var gx = w0 - w1
+        var gy = w2 - w3
+        var gz = w4 - w5
+        var inv_gn = Float32(1.0) / sqrt(gx * gx + gy * gy + gz * gz + Float32(1.0e-6))
+        var nx = gx * inv_gn
+        var ny = gy * inv_gn
+        var nz = gz * inv_gn
+        var dot_gn = g_nx * nx + g_ny * ny + g_nz * nz
+        var g_gx = (g_nx - nx * dot_gn) * inv_gn
+        var g_gy = (g_ny - ny * dot_gn) * inv_gn
+        var g_gz = (g_nz - nz * dot_gn) * inv_gn
+        var h_xx = _MB_BOX_BETA * (w0 + w1 - gx * gx)
+        var h_xy = -_MB_BOX_BETA * gx * gy
+        var h_xz = -_MB_BOX_BETA * gx * gz
+        var h_yy = _MB_BOX_BETA * (w2 + w3 - gy * gy)
+        var h_yz = -_MB_BOX_BETA * gy * gz
+        var h_zz = _MB_BOX_BETA * (w4 + w5 - gz * gz)
+        var g_px = g_d * gx + h_xx * g_gx + h_xy * g_gy + h_xz * g_gz
+        var g_py = g_d * gy + h_xy * g_gx + h_yy * g_gy + h_yz * g_gz
+        var g_pz = g_d * gz + h_xz * g_gx + h_yz * g_gy + h_zz * g_gz
+        return (g_px, g_py, g_pz)
+    else:
+        var amp = col.hx
+        var fx = col.hy
+        var fz = col.hz
+        var sx = sin(fx * px)
+        var cx_ = cos(fx * px)
+        var sz = sin(fz * pz)
+        var cz_ = cos(fz * pz)
+        var h_val = col.cy + amp * sx * cz_
+        var hx_ = amp * fx * cx_ * cz_
+        var hz_ = -amp * fz * sx * sz
+        var d_raw = py - h_val
+        var gx = -hx_
+        var gz = -hz_
+        var inv_gn = Float32(1.0) / sqrt(gx * gx + Float32(1.0) + gz * gz)
+        var inv_gn3 = inv_gn * inv_gn * inv_gn
+        var g_d_raw = g_d * inv_gn
+        var g_inv_gn = g_d * d_raw + g_nx * gx + g_ny + g_nz * gz
+        var g_gx = g_nx * inv_gn - g_inv_gn * gx * inv_gn3
+        var g_gz = g_nz * inv_gn - g_inv_gn * gz * inv_gn3
+        var dgx_dpx = amp * fx * fx * sx * cz_
+        var dgx_dpz = amp * fx * fz * cx_ * sz
+        var dgz_dpz = amp * fz * fz * sx * cz_
+        var g_px = g_d_raw * (-hx_) + g_gx * dgx_dpx + g_gz * dgx_dpz
+        var g_py = g_d_raw
+        var g_pz = g_d_raw * (-hz_) + g_gx * dgx_dpz + g_gz * dgz_dpz
+        return (g_px, g_py, g_pz)
+
+
+def _mb_contact_impulse_forward(
+    col: MultiBodyCollider,
+    cx: Float32, cy: Float32, cz: Float32,
+    vcx: Float32, vcy: Float32, vcz: Float32,
+    contact_r: Float32,
+    m_eff: Float32,
+    mu_body: Float32,
+    h: Float32,
+) -> Tuple[Float32, Float32, Float32]:
+    """Compute smooth Soft-Step v4 normal + Coulomb friction impulse `(Jx, Jy, Jz)` on one contact point."""
+    var bias_rate, mass_coeff, _ = _softstep_coefficients(col.stiffness, Float32(1.0), h)
+    var d, nx, ny, nz = _collider_sdf_forward(col, cx, cy, cz)
+    var pen = _softplus(contact_r - d, _MB_BETA_P)
+    var vn = vcx * nx + vcy * ny + vcz * nz
+    var raw_jn = mass_coeff * m_eff * (bias_rate * pen - vn)
+    var jn = _softplus(raw_jn, _MB_BETA_J)
+    var vtx = vcx - vn * nx
+    var vty = vcy - vn * ny
+    var vtz = vcz - vn * nz
+    var vt2 = vtx * vtx + vty * vty + vtz * vtz + _EPS_F
+    var vt = sqrt(vt2)
+    var mu = max(Float32(0.0), mu_body * col.friction)
+    var jt_max = mu * jn
+    var den = jt_max + _EPS_R
+    var ratio = (m_eff * vt) / den
+    var th_r = tanh(ratio)
+    var jt = jt_max * th_r
+    var f_scale = jt / vt
+    return (
+        jn * nx - f_scale * vtx,
+        jn * ny - f_scale * vty,
+        jn * nz - f_scale * vtz,
+    )
+
+
+def _mb_contact_impulse_adjoint(
+    col: MultiBodyCollider,
+    cx: Float32, cy: Float32, cz: Float32,
+    vcx: Float32, vcy: Float32, vcz: Float32,
+    contact_r: Float32,
+    m_eff: Float32,
+    mu_body: Float32,
+    h: Float32,
+    g_jx: Float32, g_jy: Float32, g_jz: Float32,
+) -> Tuple[Float32, Float32, Float32, Float32, Float32, Float32, Float32, Float32]:
+    """Exact reverse-mode adjoint returning `(g_cx, g_cy, g_cz, g_vcx, g_vcy, g_vcz, g_m_eff, g_mu_body)`."""
+    var bias_rate, mass_coeff, _ = _softstep_coefficients(col.stiffness, Float32(1.0), h)
+    var d, nx, ny, nz = _collider_sdf_forward(col, cx, cy, cz)
+    var pen_arg = contact_r - d
+    var pen = _softplus(pen_arg, _MB_BETA_P)
+    var vn = vcx * nx + vcy * ny + vcz * nz
+    var raw_jn = mass_coeff * m_eff * (bias_rate * pen - vn)
+    var jn = _softplus(raw_jn, _MB_BETA_J)
+    var vtx = vcx - vn * nx
+    var vty = vcy - vn * ny
+    var vtz = vcz - vn * nz
+    var vt2 = vtx * vtx + vty * vty + vtz * vtz + _EPS_F
+    var vt = sqrt(vt2)
+    var mu = max(Float32(0.0), mu_body * col.friction)
+    var jt_max = mu * jn
+    var den = jt_max + _EPS_R
+    var ratio = (m_eff * vt) / den
+    var th_r = tanh(ratio)
+    var jt = jt_max * th_r
+    var f_scale = jt / vt
+
+    # Backward through J = jn * n - f_scale * vt_vec
+    var g_jn = g_jx * nx + g_jy * ny + g_jz * nz
+    var g_nx = g_jx * jn
+    var g_ny = g_jy * jn
+    var g_nz = g_jz * jn
+    var g_f_scale = -(g_jx * vtx + g_jy * vty + g_jz * vtz)
+    var g_vtx = -g_jx * f_scale
+    var g_vty = -g_jy * f_scale
+    var g_vtz = -g_jz * f_scale
+
+    var g_jt = g_f_scale / vt
+    var g_vt = -g_f_scale * (jt / vt2)
+    var sech2_r = Float32(1.0) - th_r * th_r
+    var g_jt_max = g_jt * th_r
+    var g_ratio = g_jt * jt_max * sech2_r
+    var g_m_eff = g_ratio * (vt / den)
+    g_vt += g_ratio * (m_eff / den)
+    g_jt_max += -g_ratio * (ratio / den)
+
+    var g_mu = g_jt_max * jn
+    var g_mu_body = g_mu * col.friction if (mu_body * col.friction > Float32(0.0)) else Float32(0.0)
+    g_jn += g_jt_max * mu
+
+    var inv_vt = Float32(1.0) / vt
+    g_vtx += g_vt * vtx * inv_vt
+    g_vty += g_vt * vty * inv_vt
+    g_vtz += g_vt * vtz * inv_vt
+
+    # Backward through v_t = v_c - vn * n
+    var g_vcx = g_vtx
+    var g_vcy = g_vty
+    var g_vcz = g_vtz
+    var g_vn = -(g_vtx * nx + g_vty * ny + g_vtz * nz)
+    g_nx += -g_vtx * vn
+    g_ny += -g_vty * vn
+    g_nz += -g_vtz * vn
+
+    # Backward through jn = softplus(raw_jn)
+    var g_raw_jn = g_jn * _dsoftplus(raw_jn, _MB_BETA_J)
+    g_m_eff += g_raw_jn * mass_coeff * (bias_rate * pen - vn)
+    var g_pen = g_raw_jn * mass_coeff * m_eff * bias_rate
+    g_vn += -g_raw_jn * mass_coeff * m_eff
+    var g_d = -g_pen * _dsoftplus(pen_arg, _MB_BETA_P)
+
+    # Backward through vn = v_c . n
+    g_vcx += g_vn * nx
+    g_vcy += g_vn * ny
+    g_vcz += g_vn * nz
+    g_nx += g_vn * vcx
+    g_ny += g_vn * vcy
+    g_nz += g_vn * vcz
+
+    var g_cx, g_cy, g_cz = _collider_sdf_adjoint(col, cx, cy, cz, g_d, g_nx, g_ny, g_nz)
+    return (g_cx, g_cy, g_cz, g_vcx, g_vcy, g_vcz, g_m_eff, g_mu_body)
+
+
+def diff_multibody_forward(
+    s: MultiBodyDiffState,
+    act: StaticTuple[Float32, MB_NUM_LINKS],
+    colliders: List[MultiBodyCollider],
+    p: DiffPhysParams,
+    h: Float32,
+) -> MultiBodyDiffState:
+    """Differentiable multi-body articulated step against arbitrary smooth colliders."""
+    var m = max(Float32(0.5), p.mass)
+    var inv_m = Float32(1.0) / m
+    var cd = max(Float32(0.0), p.air_drag)
+    var drag = Float32(1.0) - h * cd * inv_m
+
+    # Stage 1: Gravity, drag & active-PD joint motors
+    var vx1 = s.vx * drag
+    var vy1 = s.vy * drag + h * _GRAVITY
+    var vz1 = s.vz * drag
+
+    var r0 = (p.kp * (act[0] - s.q0) - p.kd * s.qd0) / _MB_MAX_TAU
+    var r1 = (p.kp * (act[1] - s.q1) - p.kd * s.qd1) / _MB_MAX_TAU
+    var r2 = (p.kp * (act[2] - s.q2) - p.kd * s.qd2) / _MB_MAX_TAU
+    var r3 = (p.kp * (act[3] - s.q3) - p.kd * s.qd3) / _MB_MAX_TAU
+    var tau0 = _MB_MAX_TAU * tanh(r0)
+    var tau1 = _MB_MAX_TAU * tanh(r1)
+    var tau2 = _MB_MAX_TAU * tanh(r2)
+    var tau3 = _MB_MAX_TAU * tanh(r3)
+
+    var omega1 = s.omega * (Float32(1.0) - Float32(0.5) * h) - h * _MB_INV_I * Float32(0.25) * (tau0 + tau2)
+    var qd1_0 = s.qd0 + h * _MB_INV_J * tau0
+    var qd1_1 = s.qd1 + h * _MB_INV_J * tau1
+    var qd1_2 = s.qd2 + h * _MB_INV_J * tau2
+    var qd1_3 = s.qd3 + h * _MB_INV_J * tau3
+
+    # Stage 2: Articulated FK & contact-point velocity Jacobians
+    var a01 = s.theta + s.q0
+    var a02 = a01 + s.q1
+    var s01 = sin(a01); var c01 = cos(a01)
+    var s02 = sin(a02); var c02 = cos(a02)
+    var lfx = s.px + _MB_L0 * s01 + _MB_L1 * s02
+    var lfy = s.py - _MB_L0 * c01 - _MB_L1 * c02
+    var lfz = s.pz - Float32(0.15)
+    var l_dx_dth = _MB_L0 * c01 + _MB_L1 * c02
+    var l_dy_dth = _MB_L0 * s01 + _MB_L1 * s02
+    var l_dx_dq1 = _MB_L1 * c02
+    var l_dy_dq1 = _MB_L1 * s02
+    var v1x = vx1 + l_dx_dth * (omega1 + qd1_0) + l_dx_dq1 * qd1_1
+    var v1y = vy1 + l_dy_dth * (omega1 + qd1_0) + l_dy_dq1 * qd1_1
+    var v1z = vz1
+
+    var b01 = s.theta + s.q2
+    var b02 = b01 + s.q3
+    var sb01 = sin(b01); var cb01 = cos(b01)
+    var sb02 = sin(b02); var cb02 = cos(b02)
+    var rfx = s.px + _MB_L0 * sb01 + _MB_L1 * sb02
+    var rfy = s.py - _MB_L0 * cb01 - _MB_L1 * cb02
+    var rfz = s.pz + Float32(0.15)
+    var r_dx_dth = _MB_L0 * cb01 + _MB_L1 * cb02
+    var r_dy_dth = _MB_L0 * sb01 + _MB_L1 * sb02
+    var r_dx_dq3 = _MB_L1 * cb02
+    var r_dy_dq3 = _MB_L1 * sb02
+    var v2x = vx1 + r_dx_dth * (omega1 + qd1_2) + r_dx_dq3 * qd1_3
+    var v2y = vy1 + r_dy_dth * (omega1 + qd1_2) + r_dy_dq3 * qd1_3
+    var v2z = vz1
+
+    # Stage 3: Jacobi accumulation over all colliders & 3 articulated contact points
+    var dvx: Float32 = 0.0
+    var dvy: Float32 = 0.0
+    var dvz: Float32 = 0.0
+    var domega: Float32 = 0.0
+    var dqd0: Float32 = 0.0
+    var dqd1: Float32 = 0.0
+    var dqd2: Float32 = 0.0
+    var dqd3: Float32 = 0.0
+    var inv_ncol = Float32(1.0) / Float32(max(1, len(colliders)))
+    var m_root = m * inv_ncol
+    var m_foot = Float32(0.15) * m_root
+
+    for k in range(len(colliders)):
+        var col = colliders[k]
+        # Contact 0: root body
+        var j0x, j0y, j0z = _mb_contact_impulse_forward(
+            col, s.px, s.py, s.pz, vx1, vy1, vz1, _MB_ROOT_R, m_root, p.friction, h,
+        )
+        dvx += inv_m * j0x
+        dvy += inv_m * j0y
+        dvz += inv_m * j0z
+
+        # Contact 1: left foot (mapped via J_L^T)
+        var j1x, j1y, j1z = _mb_contact_impulse_forward(
+            col, lfx, lfy, lfz, v1x, v1y, v1z, _MB_FOOT_R, m_foot, p.friction, h,
+        )
+        dvx += inv_m * j1x
+        dvy += inv_m * j1y
+        dvz += inv_m * j1z
+        var lt_th = l_dx_dth * j1x + l_dy_dth * j1y
+        var lt_q1 = l_dx_dq1 * j1x + l_dy_dq1 * j1y
+        domega += _MB_INV_I * lt_th
+        dqd0 += _MB_INV_J * lt_th
+        dqd1 += _MB_INV_J * lt_q1
+
+        # Contact 2: right foot (mapped via J_R^T)
+        var j2x, j2y, j2z = _mb_contact_impulse_forward(
+            col, rfx, rfy, rfz, v2x, v2y, v2z, _MB_FOOT_R, m_foot, p.friction, h,
+        )
+        dvx += inv_m * j2x
+        dvy += inv_m * j2y
+        dvz += inv_m * j2z
+        var rt_th = r_dx_dth * j2x + r_dy_dth * j2y
+        var rt_q3 = r_dx_dq3 * j2x + r_dy_dq3 * j2y
+        domega += _MB_INV_I * rt_th
+        dqd2 += _MB_INV_J * rt_th
+        dqd3 += _MB_INV_J * rt_q3
+
+    # Stage 4: Semi-implicit integration
+    var vx_n = vx1 + dvx
+    var vy_n = vy1 + dvy
+    var vz_n = vz1 + dvz
+    var omega_n = omega1 + domega
+    var qd0_n = qd1_0 + dqd0
+    var qd1_n = qd1_1 + dqd1
+    var qd2_n = qd1_2 + dqd2
+    var qd3_n = qd1_3 + dqd3
+
+    return MultiBodyDiffState(
+        s.px + h * vx_n, s.py + h * vy_n, s.pz + h * vz_n,
+        vx_n, vy_n, vz_n,
+        s.theta + h * omega_n, omega_n,
+        s.q0 + h * qd0_n, s.q1 + h * qd1_n, s.q2 + h * qd2_n, s.q3 + h * qd3_n,
+        qd0_n, qd1_n, qd2_n, qd3_n,
+    )
+
+
+def diff_multibody_step_adjoint(
+    s: MultiBodyDiffState,
+    act: StaticTuple[Float32, MB_NUM_LINKS],
+    colliders: List[MultiBodyCollider],
+    p: DiffPhysParams,
+    h: Float32,
+    g_out: MultiBodyDiffState,
+) -> Tuple[MultiBodyDiffState, StaticTuple[Float32, MB_NUM_LINKS], DiffPhysParams]:
+    """Exact analytic reverse-mode adjoint of `diff_multibody_forward`."""
+    var m = max(Float32(0.5), p.mass)
+    var inv_m = Float32(1.0) / m
+    var cd = max(Float32(0.0), p.air_drag)
+    var drag = Float32(1.0) - h * cd * inv_m
+    var inv_ncol = Float32(1.0) / Float32(max(1, len(colliders)))
+    var m_root = m * inv_ncol
+    var m_foot = Float32(0.15) * m_root
+
+    var vx1 = s.vx * drag
+    var vy1 = s.vy * drag + h * _GRAVITY
+    var vz1 = s.vz * drag
+
+    var r0 = (p.kp * (act[0] - s.q0) - p.kd * s.qd0) / _MB_MAX_TAU
+    var r1 = (p.kp * (act[1] - s.q1) - p.kd * s.qd1) / _MB_MAX_TAU
+    var r2 = (p.kp * (act[2] - s.q2) - p.kd * s.qd2) / _MB_MAX_TAU
+    var r3 = (p.kp * (act[3] - s.q3) - p.kd * s.qd3) / _MB_MAX_TAU
+    var th0 = tanh(r0); var th1 = tanh(r1); var th2 = tanh(r2); var th3 = tanh(r3)
+    var tau0 = _MB_MAX_TAU * th0
+    var tau1 = _MB_MAX_TAU * th1
+    var tau2 = _MB_MAX_TAU * th2
+    var tau3 = _MB_MAX_TAU * th3
+
+    var omega1 = s.omega * (Float32(1.0) - Float32(0.5) * h) - h * _MB_INV_I * Float32(0.25) * (tau0 + tau2)
+    var qd1_0 = s.qd0 + h * _MB_INV_J * tau0
+    var qd1_1 = s.qd1 + h * _MB_INV_J * tau1
+    var qd1_2 = s.qd2 + h * _MB_INV_J * tau2
+    var qd1_3 = s.qd3 + h * _MB_INV_J * tau3
+
+    var a01 = s.theta + s.q0
+    var a02 = a01 + s.q1
+    var s01 = sin(a01); var c01 = cos(a01)
+    var s02 = sin(a02); var c02 = cos(a02)
+    var lfx = s.px + _MB_L0 * s01 + _MB_L1 * s02
+    var lfy = s.py - _MB_L0 * c01 - _MB_L1 * c02
+    var lfz = s.pz - Float32(0.15)
+    var l_dx_dth = _MB_L0 * c01 + _MB_L1 * c02
+    var l_dy_dth = _MB_L0 * s01 + _MB_L1 * s02
+    var l_dx_dq1 = _MB_L1 * c02
+    var l_dy_dq1 = _MB_L1 * s02
+    var v1x = vx1 + l_dx_dth * (omega1 + qd1_0) + l_dx_dq1 * qd1_1
+    var v1y = vy1 + l_dy_dth * (omega1 + qd1_0) + l_dy_dq1 * qd1_1
+    var v1z = vz1
+
+    var b01 = s.theta + s.q2
+    var b02 = b01 + s.q3
+    var sb01 = sin(b01); var cb01 = cos(b01)
+    var sb02 = sin(b02); var cb02 = cos(b02)
+    var rfx = s.px + _MB_L0 * sb01 + _MB_L1 * sb02
+    var rfy = s.py - _MB_L0 * cb01 - _MB_L1 * cb02
+    var rfz = s.pz + Float32(0.15)
+    var r_dx_dth = _MB_L0 * cb01 + _MB_L1 * cb02
+    var r_dy_dth = _MB_L0 * sb01 + _MB_L1 * sb02
+    var r_dx_dq3 = _MB_L1 * cb02
+    var r_dy_dq3 = _MB_L1 * sb02
+    var v2x = vx1 + r_dx_dth * (omega1 + qd1_2) + r_dx_dq3 * qd1_3
+    var v2y = vy1 + r_dy_dth * (omega1 + qd1_2) + r_dy_dq3 * qd1_3
+    var v2z = vz1
+
+    # Reverse Stage 4: Semi-implicit integration
+    var gs = MultiBodyDiffState.zero()
+    var gp = DiffPhysParams.zero()
+    gs.px += g_out.px; gs.py += g_out.py; gs.pz += g_out.pz
+    gs.theta += g_out.theta
+    gs.q0 += g_out.q0; gs.q1 += g_out.q1; gs.q2 += g_out.q2; gs.q3 += g_out.q3
+
+    var g_vx_n = g_out.vx + h * g_out.px
+    var g_vy_n = g_out.vy + h * g_out.py
+    var g_vz_n = g_out.vz + h * g_out.pz
+    var g_omega_n = g_out.omega + h * g_out.theta
+    var g_qd0_n = g_out.qd0 + h * g_out.q0
+    var g_qd1_n = g_out.qd1 + h * g_out.q1
+    var g_qd2_n = g_out.qd2 + h * g_out.q2
+    var g_qd3_n = g_out.qd3 + h * g_out.q3
+
+    # Reverse Stage 3: Jacobi collider impulses
+    var g_vx1 = g_vx_n
+    var g_vy1 = g_vy_n
+    var g_vz1 = g_vz_n
+    var g_omega1 = g_omega_n
+    var g_qd1_0 = g_qd0_n
+    var g_qd1_1 = g_qd1_n
+    var g_qd1_2 = g_qd2_n
+    var g_qd1_3 = g_qd3_n
+    var g_inv_m: Float32 = 0.0
+    var g_m: Float32 = 0.0
+
+    var g_lfx: Float32 = 0.0; var g_lfy: Float32 = 0.0; var g_lfz: Float32 = 0.0
+    var g_v1x: Float32 = 0.0; var g_v1y: Float32 = 0.0; var g_v1z: Float32 = 0.0
+    var g_l_dx_dth: Float32 = 0.0; var g_l_dy_dth: Float32 = 0.0
+    var g_l_dx_dq1: Float32 = 0.0; var g_l_dy_dq1: Float32 = 0.0
+
+    var g_rfx: Float32 = 0.0; var g_rfy: Float32 = 0.0; var g_rfz: Float32 = 0.0
+    var g_v2x: Float32 = 0.0; var g_v2y: Float32 = 0.0; var g_v2z: Float32 = 0.0
+    var g_r_dx_dth: Float32 = 0.0; var g_r_dy_dth: Float32 = 0.0
+    var g_r_dx_dq3: Float32 = 0.0; var g_r_dy_dq3: Float32 = 0.0
+
+    var g_lt_th = _MB_INV_I * g_omega_n + _MB_INV_J * g_qd0_n
+    var g_lt_q1 = _MB_INV_J * g_qd1_n
+    var g_rt_th = _MB_INV_I * g_omega_n + _MB_INV_J * g_qd2_n
+    var g_rt_q3 = _MB_INV_J * g_qd3_n
+
+    for k in range(len(colliders)):
+        var col = colliders[k]
+
+        # Contact 0 (root)
+        var j0x, j0y, j0z = _mb_contact_impulse_forward(
+            col, s.px, s.py, s.pz, vx1, vy1, vz1, _MB_ROOT_R, m_root, p.friction, h,
+        )
+        g_inv_m += g_vx_n * j0x + g_vy_n * j0y + g_vz_n * j0z
+        var c0 = _mb_contact_impulse_adjoint(
+            col, s.px, s.py, s.pz, vx1, vy1, vz1, _MB_ROOT_R, m_root, p.friction, h,
+            g_vx_n * inv_m, g_vy_n * inv_m, g_vz_n * inv_m,
+        )
+        gs.px += c0[0]; gs.py += c0[1]; gs.pz += c0[2]
+        g_vx1 += c0[3]; g_vy1 += c0[4]; g_vz1 += c0[5]
+        g_m += inv_ncol * c0[6]
+        gp.friction += c0[7]
+
+        # Contact 1 (left foot)
+        var j1x, j1y, j1z = _mb_contact_impulse_forward(
+            col, lfx, lfy, lfz, v1x, v1y, v1z, _MB_FOOT_R, m_foot, p.friction, h,
+        )
+        g_inv_m += g_vx_n * j1x + g_vy_n * j1y + g_vz_n * j1z
+        var g_j1x = g_vx_n * inv_m + g_lt_th * l_dx_dth + g_lt_q1 * l_dx_dq1
+        var g_j1y = g_vy_n * inv_m + g_lt_th * l_dy_dth + g_lt_q1 * l_dy_dq1
+        var g_j1z = g_vz_n * inv_m
+        g_l_dx_dth += g_lt_th * j1x
+        g_l_dy_dth += g_lt_th * j1y
+        g_l_dx_dq1 += g_lt_q1 * j1x
+        g_l_dy_dq1 += g_lt_q1 * j1y
+        var c1 = _mb_contact_impulse_adjoint(
+            col, lfx, lfy, lfz, v1x, v1y, v1z, _MB_FOOT_R, m_foot, p.friction, h,
+            g_j1x, g_j1y, g_j1z,
+        )
+        g_lfx += c1[0]; g_lfy += c1[1]; g_lfz += c1[2]
+        g_v1x += c1[3]; g_v1y += c1[4]; g_v1z += c1[5]
+        g_m += (Float32(0.15) * inv_ncol) * c1[6]
+        gp.friction += c1[7]
+
+        # Contact 2 (right foot)
+        var j2x, j2y, j2z = _mb_contact_impulse_forward(
+            col, rfx, rfy, rfz, v2x, v2y, v2z, _MB_FOOT_R, m_foot, p.friction, h,
+        )
+        g_inv_m += g_vx_n * j2x + g_vy_n * j2y + g_vz_n * j2z
+        var g_j2x = g_vx_n * inv_m + g_rt_th * r_dx_dth + g_rt_q3 * r_dx_dq3
+        var g_j2y = g_vy_n * inv_m + g_rt_th * r_dy_dth + g_rt_q3 * r_dy_dq3
+        var g_j2z = g_vz_n * inv_m
+        g_r_dx_dth += g_rt_th * j2x
+        g_r_dy_dth += g_rt_th * j2y
+        g_r_dx_dq3 += g_rt_q3 * j2x
+        g_r_dy_dq3 += g_rt_q3 * j2y
+        var c2 = _mb_contact_impulse_adjoint(
+            col, rfx, rfy, rfz, v2x, v2y, v2z, _MB_FOOT_R, m_foot, p.friction, h,
+            g_j2x, g_j2y, g_j2z,
+        )
+        g_rfx += c2[0]; g_rfy += c2[1]; g_rfz += c2[2]
+        g_v2x += c2[3]; g_v2y += c2[4]; g_v2z += c2[5]
+        g_m += (Float32(0.15) * inv_ncol) * c2[6]
+        gp.friction += c2[7]
+
+    # Reverse Stage 2: Articulated FK & velocity Jacobians
+    # Left foot
+    g_vx1 += g_v1x; g_vy1 += g_v1y; g_vz1 += g_v1z
+    var g_l_w0 = g_v1x * l_dx_dth + g_v1y * l_dy_dth
+    g_omega1 += g_l_w0
+    g_qd1_0 += g_l_w0
+    g_qd1_1 += g_v1x * l_dx_dq1 + g_v1y * l_dy_dq1
+    g_l_dx_dth += g_v1x * (omega1 + qd1_0)
+    g_l_dy_dth += g_v1y * (omega1 + qd1_0)
+    g_l_dx_dq1 += g_v1x * qd1_1
+    g_l_dy_dq1 += g_v1y * qd1_1
+
+    gs.px += g_lfx; gs.py += g_lfy; gs.pz += g_lfz
+    var g_s01 = g_lfx * _MB_L0 + g_l_dy_dth * _MB_L0
+    var g_c01 = -g_lfy * _MB_L0 + g_l_dx_dth * _MB_L0
+    var g_s02 = g_lfx * _MB_L1 + g_l_dy_dth * _MB_L1 + g_l_dy_dq1 * _MB_L1
+    var g_c02 = -g_lfy * _MB_L1 + g_l_dx_dth * _MB_L1 + g_l_dx_dq1 * _MB_L1
+    var g_a01 = g_s01 * c01 - g_c01 * s01
+    var g_a02 = g_s02 * c02 - g_c02 * s02
+    gs.theta += g_a01 + g_a02
+    gs.q0 += g_a01 + g_a02
+    gs.q1 += g_a02
+
+    # Right foot
+    g_vx1 += g_v2x; g_vy1 += g_v2y; g_vz1 += g_v2z
+    var g_r_w2 = g_v2x * r_dx_dth + g_v2y * r_dy_dth
+    g_omega1 += g_r_w2
+    g_qd1_2 += g_r_w2
+    g_qd1_3 += g_v2x * r_dx_dq3 + g_v2y * r_dy_dq3
+    g_r_dx_dth += g_v2x * (omega1 + qd1_2)
+    g_r_dy_dth += g_v2y * (omega1 + qd1_2)
+    g_r_dx_dq3 += g_v2x * qd1_3
+    g_r_dy_dq3 += g_v2y * qd1_3
+
+    gs.px += g_rfx; gs.py += g_rfy; gs.pz += g_rfz
+    var g_sb01 = g_rfx * _MB_L0 + g_r_dy_dth * _MB_L0
+    var g_cb01 = -g_rfy * _MB_L0 + g_r_dx_dth * _MB_L0
+    var g_sb02 = g_rfx * _MB_L1 + g_r_dy_dth * _MB_L1 + g_r_dy_dq3 * _MB_L1
+    var g_cb02 = -g_rfy * _MB_L1 + g_r_dx_dth * _MB_L1 + g_r_dx_dq3 * _MB_L1
+    var g_b01 = g_sb01 * cb01 - g_cb01 * sb01
+    var g_b02 = g_sb02 * cb02 - g_cb02 * sb02
+    gs.theta += g_b01 + g_b02
+    gs.q2 += g_b01 + g_b02
+    gs.q3 += g_b02
+
+    # Reverse Stage 1: Active-PD motors, drag & mass
+    gs.omega += g_omega1 * (Float32(1.0) - Float32(0.5) * h)
+    gs.qd0 += g_qd1_0; gs.qd1 += g_qd1_1; gs.qd2 += g_qd1_2; gs.qd3 += g_qd1_3
+    var g_tau0 = g_qd1_0 * (h * _MB_INV_J) - g_omega1 * (h * _MB_INV_I * Float32(0.25))
+    var g_tau1 = g_qd1_1 * (h * _MB_INV_J)
+    var g_tau2 = g_qd1_2 * (h * _MB_INV_J) - g_omega1 * (h * _MB_INV_I * Float32(0.25))
+    var g_tau3 = g_qd1_3 * (h * _MB_INV_J)
+
+    var dt0 = g_tau0 * (Float32(1.0) - th0 * th0)
+    var dt1 = g_tau1 * (Float32(1.0) - th1 * th1)
+    var dt2 = g_tau2 * (Float32(1.0) - th2 * th2)
+    var dt3 = g_tau3 * (Float32(1.0) - th3 * th3)
+    var g_act = StaticTuple[Float32, MB_NUM_LINKS](
+        dt0 * p.kp, dt1 * p.kp, dt2 * p.kp, dt3 * p.kp,
+    )
+    gs.q0 += -dt0 * p.kp; gs.q1 += -dt1 * p.kp; gs.q2 += -dt2 * p.kp; gs.q3 += -dt3 * p.kp
+    gs.qd0 += -dt0 * p.kd; gs.qd1 += -dt1 * p.kd; gs.qd2 += -dt2 * p.kd; gs.qd3 += -dt3 * p.kd
+    gp.kp += dt0 * (act[0] - s.q0) + dt1 * (act[1] - s.q1) + dt2 * (act[2] - s.q2) + dt3 * (act[3] - s.q3)
+    gp.kd += -dt0 * s.qd0 - dt1 * s.qd1 - dt2 * s.qd2 - dt3 * s.qd3
+
+    gs.vx += g_vx1 * drag
+    gs.vy += g_vy1 * drag
+    gs.vz += g_vz1 * drag
+    var g_drag = g_vx1 * s.vx + g_vy1 * s.vy + g_vz1 * s.vz
+    gp.air_drag += -g_drag * h * inv_m
+    g_inv_m += -g_drag * h * cd
+    gp.mass += g_m - g_inv_m * inv_m * inv_m
+
+    return (gs, g_act, gp)
+
+
+struct MultiBodyCheckpointedGrad(Copyable, Movable):
+    """Result of checkpointed reverse-mode multi-body differentiation over arbitrary horizon `H`."""
+
+    var total_loss: Float32
+    var checkpoints_stored: Int
+    var horizon: Int
+    var checkpoint_stride: Int
+    var final_state: MultiBodyDiffState
+    var grad_init: MultiBodyDiffState
+    var grad_params: DiffPhysParams
+    var grad_actions: List[Float32]
+
+    def __init__(out self):
+        self.total_loss = Float32(0.0)
+        self.checkpoints_stored = 0
+        self.horizon = 0
+        self.checkpoint_stride = 1
+        self.final_state = MultiBodyDiffState.zero()
+        self.grad_init = MultiBodyDiffState.zero()
+        self.grad_params = DiffPhysParams.zero()
+        self.grad_actions = List[Float32]()
+
+
+def diff_multibody_adjoint_checkpointed(
+    init_state: MultiBodyDiffState,
+    actions: List[Float32],  # [horizon * MB_NUM_LINKS]
+    colliders: List[MultiBodyCollider],
+    params: DiffPhysParams,
+    h: Float32,
+    horizon: Int,
+    checkpoint_stride: Int = 8,
+    target_vx: Float32 = 1.6,
+    target_py: Float32 = 0.90,
+) -> MultiBodyCheckpointedGrad:
+    """Checkpointed reverse-mode multi-body adjoint supporting arbitrary `horizon > 32`.
+
+    Stores only `ceil(horizon / checkpoint_stride)` forward checkpoints instead of a fixed 32-step
+    tape, then recomputes each short segment forward on demand during reverse differentiation.
+    """
+    var res = MultiBodyCheckpointedGrad()
+    var H = max(1, min(horizon, len(actions) // MB_NUM_LINKS))
+    var K = max(1, min(H, checkpoint_stride))
+    res.horizon = H
+    res.checkpoint_stride = K
+    res.grad_actions = List[Float32](length=H * MB_NUM_LINKS, fill=Float32(0.0))
+
+    # Pass 1: Forward rollout saving only every K-th checkpoint state
+    var num_segs = (H + K - 1) // K
+    var checkpoints = List[MultiBodyDiffState](capacity=num_segs)
+    var cur = init_state
+    var total_loss: Float32 = 0.0
+    var inv_h = Float32(1.0) / Float32(H)
+
+    for t in range(H):
+        if t % K == 0:
+            checkpoints.append(cur)
+        var ab = t * MB_NUM_LINKS
+        var act = StaticTuple[Float32, MB_NUM_LINKS](
+            actions[ab + 0], actions[ab + 1], actions[ab + 2], actions[ab + 3],
+        )
+        cur = diff_multibody_forward(cur, act, colliders, params, h)
+        var evx = cur.vx - target_vx
+        var epy = cur.py - target_py
+        var act_pen = act[0] * act[0] + act[1] * act[1] + act[2] * act[2] + act[3] * act[3]
+        total_loss += (evx * evx + Float32(2.0) * epy * epy + Float32(0.5) * cur.theta * cur.theta + Float32(0.01) * act_pen) * inv_h
+
+    # Terminal state cost
+    var tvx = cur.vx - target_vx
+    var tpy = cur.py - target_py
+    total_loss += Float32(0.5) * (tvx * tvx + Float32(2.0) * tpy * tpy + cur.theta * cur.theta)
+    res.total_loss = total_loss
+    res.checkpoints_stored = len(checkpoints)
+    res.final_state = cur
+
+    # Pass 2: Segment-by-segment reverse recomputation from checkpoints
+    var g_s = MultiBodyDiffState.zero()
+    g_s.vx = tvx
+    g_s.py = Float32(2.0) * tpy
+    g_s.theta = cur.theta
+    var g_p = DiffPhysParams.zero()
+
+    var seg_states = List[MultiBodyDiffState](capacity=K + 1)
+    for seg_rev in range(num_segs):
+        var seg = num_segs - 1 - seg_rev
+        var t0 = seg * K
+        var t1 = min(H, t0 + K)
+        var seg_len = t1 - t0
+        seg_states.clear()
+        var st = checkpoints[seg]
+        seg_states.append(st)
+        for k in range(seg_len):
+            var t = t0 + k
+            var ab = t * MB_NUM_LINKS
+            var act = StaticTuple[Float32, MB_NUM_LINKS](
+                actions[ab + 0], actions[ab + 1], actions[ab + 2], actions[ab + 3],
+            )
+            st = diff_multibody_forward(st, act, colliders, params, h)
+            seg_states.append(st)
+
+        for k_rev in range(seg_len):
+            var k = seg_len - 1 - k_rev
+            var t = t0 + k
+            var ab = t * MB_NUM_LINKS
+            var act = StaticTuple[Float32, MB_NUM_LINKS](
+                actions[ab + 0], actions[ab + 1], actions[ab + 2], actions[ab + 3],
+            )
+            var s_in = seg_states[k]
+            var s_next = seg_states[k + 1]
+            # Add running-cost gradient w.r.t. s_{t+1}
+            g_s.vx += Float32(2.0) * (s_next.vx - target_vx) * inv_h
+            g_s.py += Float32(4.0) * (s_next.py - target_py) * inv_h
+            g_s.theta += s_next.theta * inv_h
+
+            var adj = diff_multibody_step_adjoint(s_in, act, colliders, params, h, g_s)
+            g_s = adj[0]
+            for j in range(MB_NUM_LINKS):
+                res.grad_actions[ab + j] = adj[1][j] + Float32(0.02) * act[j] * inv_h
+            g_p.mass += adj[2].mass
+            g_p.friction += adj[2].friction
+            g_p.kp += adj[2].kp
+            g_p.kd += adj[2].kd
+            g_p.air_drag += adj[2].air_drag
+
+    res.grad_init = g_s
+    res.grad_params = g_p
+    return res^
+
+
+def check_multibody_adjoint_vs_finite_diff(
+    init_state: MultiBodyDiffState,
+    colliders: List[MultiBodyCollider],
+    params: DiffPhysParams,
+    horizon: Int = 48,
+    checkpoint_stride: Int = 8,
+    h: Float32 = 0.015,
+    eps: Float32 = 1.0e-3,
+) -> Float32:
+    """Verify checkpointed multi-body adjoint (`horizon > 32`) against central finite differences."""
+    var actions = List[Float32](capacity=horizon * MB_NUM_LINKS)
+    for t in range(horizon):
+        var ph = Float32(t) * Float32(0.18)
+        actions.append(Float32(0.35) * sin(ph))
+        actions.append(Float32(-0.30) + Float32(0.20) * cos(ph))
+        actions.append(Float32(-0.35) * sin(ph))
+        actions.append(Float32(-0.30) - Float32(0.20) * cos(ph))
+
+    var ana = diff_multibody_adjoint_checkpointed(
+        init_state, actions, colliders, params, h, horizon, checkpoint_stride,
+    )
+    var max_err: Float32 = 0.0
+
+    def _eval_loss(
+        s0: MultiBodyDiffState,
+        acts: List[Float32],
+        cols: List[MultiBodyCollider],
+        pr: DiffPhysParams,
+        dt: Float32,
+        H: Int,
+    ) -> Float32:
+        var cur = s0
+        var loss: Float32 = 0.0
+        var inv_h = Float32(1.0) / Float32(H)
+        for t in range(H):
+            var ab = t * MB_NUM_LINKS
+            var act = StaticTuple[Float32, MB_NUM_LINKS](
+                acts[ab + 0], acts[ab + 1], acts[ab + 2], acts[ab + 3],
+            )
+            cur = diff_multibody_forward(cur, act, cols, pr, dt)
+            var evx = cur.vx - Float32(1.6)
+            var epy = cur.py - Float32(0.90)
+            var ap = act[0] * act[0] + act[1] * act[1] + act[2] * act[2] + act[3] * act[3]
+            loss += (evx * evx + Float32(2.0) * epy * epy + Float32(0.5) * cur.theta * cur.theta + Float32(0.01) * ap) * inv_h
+        var tvx = cur.vx - Float32(1.6)
+        var tpy = cur.py - Float32(0.90)
+        loss += Float32(0.5) * (tvx * tvx + Float32(2.0) * tpy * tpy + cur.theta * cur.theta)
+        return loss
+
+    @always_inline
+    def _chk(a: Float32, fd: Float32, mut merr: Float32):
+        var err = abs(a - fd) / max(Float32(1.0), abs(fd))
+        if err > merr:
+            merr = err
+
+    # Check action gradients across multiple checkpoint segments
+    var probe_steps = StaticTuple[Int, 3](0, min(horizon - 1, checkpoint_stride + 2), horizon - 1)
+    for pi in range(3):
+        var idx = probe_steps[pi] * MB_NUM_LINKS + (pi % MB_NUM_LINKS)
+        var orig = actions[idx]
+        actions[idx] = orig + eps
+        var lp = _eval_loss(init_state, actions, colliders, params, h, horizon)
+        actions[idx] = orig - eps
+        var lm = _eval_loss(init_state, actions, colliders, params, h, horizon)
+        actions[idx] = orig
+        _chk(ana.grad_actions[idx], (lp - lm) / (Float32(2.0) * eps), max_err)
+
+    # Check initial state grads (py, vx, theta, q0)
+    var sp = init_state; var sm = init_state
+    sp.py += eps; sm.py -= eps
+    _chk(ana.grad_init.py, (_eval_loss(sp, actions, colliders, params, h, horizon) - _eval_loss(sm, actions, colliders, params, h, horizon)) / (Float32(2.0) * eps), max_err)
+
+    sp = init_state; sm = init_state
+    sp.vx += eps; sm.vx -= eps
+    _chk(ana.grad_init.vx, (_eval_loss(sp, actions, colliders, params, h, horizon) - _eval_loss(sm, actions, colliders, params, h, horizon)) / (Float32(2.0) * eps), max_err)
+
+    sp = init_state; sm = init_state
+    sp.theta += eps; sm.theta -= eps
+    _chk(ana.grad_init.theta, (_eval_loss(sp, actions, colliders, params, h, horizon) - _eval_loss(sm, actions, colliders, params, h, horizon)) / (Float32(2.0) * eps), max_err)
+
+    sp = init_state; sm = init_state
+    sp.q0 += eps; sm.q0 -= eps
+    _chk(ana.grad_init.q0, (_eval_loss(sp, actions, colliders, params, h, horizon) - _eval_loss(sm, actions, colliders, params, h, horizon)) / (Float32(2.0) * eps), max_err)
+
+    # Check physical parameter grads (mass, friction, kp, kd, air_drag)
+    var pp = params; var pm = params
+    pp.mass += eps; pm.mass -= eps
+    _chk(ana.grad_params.mass, (_eval_loss(init_state, actions, colliders, pp, h, horizon) - _eval_loss(init_state, actions, colliders, pm, h, horizon)) / (Float32(2.0) * eps), max_err)
+
+    pp = params; pm = params
+    pp.friction += eps; pm.friction -= eps
+    _chk(ana.grad_params.friction, (_eval_loss(init_state, actions, colliders, pp, h, horizon) - _eval_loss(init_state, actions, colliders, pm, h, horizon)) / (Float32(2.0) * eps), max_err)
+
+    pp = params; pm = params
+    pp.kp += eps; pm.kp -= eps
+    _chk(ana.grad_params.kp, (_eval_loss(init_state, actions, colliders, pp, h, horizon) - _eval_loss(init_state, actions, colliders, pm, h, horizon)) / (Float32(2.0) * eps), max_err)
+
+    pp = params; pm = params
+    pp.kd += eps; pm.kd -= eps
+    _chk(ana.grad_params.kd, (_eval_loss(init_state, actions, colliders, pp, h, horizon) - _eval_loss(init_state, actions, colliders, pm, h, horizon)) / (Float32(2.0) * eps), max_err)
+
+    pp = params; pm = params
+    pp.air_drag += eps; pm.air_drag -= eps
+    _chk(ana.grad_params.air_drag, (_eval_loss(init_state, actions, colliders, pp, h, horizon) - _eval_loss(init_state, actions, colliders, pm, h, horizon)) / (Float32(2.0) * eps), max_err)
+
+    return max_err
+
+
+# ---------------------------------------------------------------------------
+# Learned Value Critic & Checkpointed Multi-Body SHAC Trainer (v6)
+# ---------------------------------------------------------------------------
+
+comptime MB_SHAC_OBS_DIM: Int = 10
+comptime MB_SHAC_HID_DIM: Int = 16
+
+
+@always_inline
+def _extract_mb_obs(s: MultiBodyDiffState, target_vx: Float32, target_py: Float32) -> StaticTuple[Float32, MB_SHAC_OBS_DIM]:
+    var o = StaticTuple[Float32, MB_SHAC_OBS_DIM](fill=Float32(0.0))
+    o[0] = (s.py - target_py) * Float32(2.0)
+    o[1] = (s.vx - target_vx) * Float32(0.5)
+    o[2] = s.vy * Float32(0.5)
+    o[3] = s.theta
+    o[4] = s.omega * Float32(0.25)
+    o[5] = s.q0
+    o[6] = s.q1
+    o[7] = s.q2
+    o[8] = s.q3
+    o[9] = Float32(1.0)
+    return o
+
+
+struct ShacValueCritic(Copyable, Movable):
+    """Learned 2-layer tanh value critic `V_phi(s)` for SHAC terminal value bootstrapping."""
+
+    var w1: List[Float32]
+    var b1: List[Float32]
+    var w2: List[Float32]
+    var b2: Float32
+    var m: List[Float32]
+    var v: List[Float32]
+    var step: Int
+
+    def __init__(out self, seed: UInt32 = 0xC12171C1):
+        var n_w1 = MB_SHAC_HID_DIM * MB_SHAC_OBS_DIM
+        self.w1 = List[Float32](length=n_w1, fill=Float32(0.0))
+        self.b1 = List[Float32](length=MB_SHAC_HID_DIM, fill=Float32(0.0))
+        self.w2 = List[Float32](length=MB_SHAC_HID_DIM, fill=Float32(0.0))
+        self.b2 = Float32(0.0)
+        var total = n_w1 + MB_SHAC_HID_DIM + MB_SHAC_HID_DIM + 1
+        self.m = List[Float32](length=total, fill=Float32(0.0))
+        self.v = List[Float32](length=total, fill=Float32(0.0))
+        self.step = 0
+        var rng = seed
+        for i in range(n_w1):
+            rng = rng * UInt32(1664525) + UInt32(1013904223)
+            var u = Float32((rng >> UInt32(8)) & UInt32(0xFFFF)) / Float32(65535.0) - Float32(0.5)
+            self.w1[i] = u * Float32(0.25)
+        for i in range(MB_SHAC_HID_DIM):
+            rng = rng * UInt32(1664525) + UInt32(1013904223)
+            var u = Float32((rng >> UInt32(8)) & UInt32(0xFFFF)) / Float32(65535.0) - Float32(0.5)
+            self.w2[i] = u * Float32(0.20)
+
+    def predict_and_grad_obs(
+        self,
+        obs: StaticTuple[Float32, MB_SHAC_OBS_DIM],
+    ) -> Tuple[Float32, StaticTuple[Float32, MB_SHAC_OBS_DIM]]:
+        var hid = StaticTuple[Float32, MB_SHAC_HID_DIM](fill=Float32(0.0))
+        for j in range(MB_SHAC_HID_DIM):
+            var acc = self.b1[j]
+            var wb = j * MB_SHAC_OBS_DIM
+            for i in range(MB_SHAC_OBS_DIM):
+                acc += self.w1[wb + i] * obs[i]
+            hid[j] = tanh(acc)
+        var val = self.b2
+        for j in range(MB_SHAC_HID_DIM):
+            val += self.w2[j] * hid[j]
+        var g_obs = StaticTuple[Float32, MB_SHAC_OBS_DIM](fill=Float32(0.0))
+        for j in range(MB_SHAC_HID_DIM):
+            var g_pre = self.w2[j] * (Float32(1.0) - hid[j] * hid[j])
+            var wb = j * MB_SHAC_OBS_DIM
+            for i in range(MB_SHAC_OBS_DIM):
+                g_obs[i] += g_pre * self.w1[wb + i]
+        return (val, g_obs)
+
+    def fit_mse_step(
+        mut self,
+        obs: StaticTuple[Float32, MB_SHAC_OBS_DIM],
+        target: Float32,
+        lr: Float32 = 0.02,
+    ) -> Float32:
+        var hid = StaticTuple[Float32, MB_SHAC_HID_DIM](fill=Float32(0.0))
+        for j in range(MB_SHAC_HID_DIM):
+            var acc = self.b1[j]
+            var wb = j * MB_SHAC_OBS_DIM
+            for i in range(MB_SHAC_OBS_DIM):
+                acc += self.w1[wb + i] * obs[i]
+            hid[j] = tanh(acc)
+        var val = self.b2
+        for j in range(MB_SHAC_HID_DIM):
+            val += self.w2[j] * hid[j]
+        var err = val - target
+        var loss = Float32(0.5) * err * err
+
+        var n_w1 = len(self.w1)
+        var g = List[Float32](length=len(self.m), fill=Float32(0.0))
+        var off_b1 = n_w1
+        var off_w2 = off_b1 + MB_SHAC_HID_DIM
+        var off_b2 = off_w2 + MB_SHAC_HID_DIM
+        g[off_b2] = err
+        for j in range(MB_SHAC_HID_DIM):
+            g[off_w2 + j] = err * hid[j]
+            var g_pre = err * self.w2[j] * (Float32(1.0) - hid[j] * hid[j])
+            g[off_b1 + j] = g_pre
+            var wb = j * MB_SHAC_OBS_DIM
+            for i in range(MB_SHAC_OBS_DIM):
+                g[wb + i] = g_pre * obs[i]
+
+        self.step += 1
+        var b1p: Float32 = 1.0
+        var b2p: Float32 = 1.0
+        for _ in range(min(self.step, 500)):
+            b1p *= Float32(0.9)
+            b2p *= Float32(0.999)
+        var ib1 = Float32(1.0) / max(Float32(1.0e-6), Float32(1.0) - b1p)
+        var ib2 = Float32(1.0) / max(Float32(1.0e-6), Float32(1.0) - b2p)
+
+        for k in range(len(g)):
+            var gk = _clamp(g[k], Float32(-5.0), Float32(5.0))
+            self.m[k] = Float32(0.9) * self.m[k] + Float32(0.1) * gk
+            self.v[k] = Float32(0.999) * self.v[k] + Float32(0.001) * gk * gk
+            var upd = lr * (self.m[k] * ib1) / (sqrt(self.v[k] * ib2) + Float32(1.0e-7))
+            if k < n_w1:
+                self.w1[k] -= upd
+            elif k < off_w2:
+                self.b1[k - off_b1] -= upd
+            elif k < off_b2:
+                self.w2[k - off_w2] -= upd
+            else:
+                self.b2 -= upd
+        return loss
+
+
+struct MultiBodyShacResult(Copyable, Movable):
+    """Training result from checkpointed multi-body SHAC with learned value critic."""
+
+    var initial_loss: Float32
+    var final_loss: Float32
+    var initial_critic_loss: Float32
+    var final_critic_loss: Float32
+    var checkpoints_per_rollout: Int
+    var horizon: Int
+    var steps: Int
+
+    def __init__(out self):
+        self.initial_loss = Float32(0.0)
+        self.final_loss = Float32(0.0)
+        self.initial_critic_loss = Float32(0.0)
+        self.final_critic_loss = Float32(0.0)
+        self.checkpoints_per_rollout = 0
+        self.horizon = 0
+        self.steps = 0
+
+
+def train_multibody_checkpointed_shac(
+    init_state: MultiBodyDiffState,
+    colliders: List[MultiBodyCollider],
+    params: DiffPhysParams,
+    horizon: Int = 48,
+    checkpoint_stride: Int = 8,
+    steps: Int = 35,
+    dt: Float32 = 0.015,
+    lr_actor: Float32 = 0.05,
+    lr_critic: Float32 = 0.03,
+    target_vx: Float32 = 1.2,
+    target_py: Float32 = 0.90,
+) -> MultiBodyShacResult:
+    """Train a multi-body articulated action trajectory + learned value critic via checkpointed SHAC (`H > 32`)."""
+    var res = MultiBodyShacResult()
+    var H = max(1, horizon)
+    var K = max(1, min(H, checkpoint_stride))
+    res.horizon = H
+    res.steps = steps
+    res.checkpoints_per_rollout = (H + K - 1) // K
+
+    var actions = List[Float32](length=H * MB_NUM_LINKS, fill=Float32(0.0))
+    var m1 = List[Float32](length=H * MB_NUM_LINKS, fill=Float32(0.0))
+    var m2 = List[Float32](length=H * MB_NUM_LINKS, fill=Float32(0.0))
+    var critic = ShacValueCritic()
+
+    var b1_t: Float32 = 1.0
+    var b2_t: Float32 = 1.0
+    var total_iters = max(1, steps)
+    for s_i in range(total_iters + 1):
+        var cg = diff_multibody_adjoint_checkpointed(
+            init_state, actions, colliders, params, dt, H, K, target_vx, target_py,
+        )
+        var term_obs = _extract_mb_obs(cg.final_state, target_vx, target_py)
+        var c_loss = critic.fit_mse_step(term_obs, cg.total_loss, lr_critic)
+        if s_i == 0:
+            res.initial_loss = cg.total_loss
+            res.initial_critic_loss = c_loss
+        res.final_loss = cg.total_loss
+        res.final_critic_loss = c_loss
+        if s_i >= total_iters:
+            break
+
+        b1_t *= Float32(0.9)
+        b2_t *= Float32(0.999)
+        var ib1 = Float32(1.0) / max(Float32(1.0e-6), Float32(1.0) - b1_t)
+        var ib2 = Float32(1.0) / max(Float32(1.0e-6), Float32(1.0) - b2_t)
+        for k in range(len(actions)):
+            var gk = max(Float32(-10.0), min(Float32(10.0), cg.grad_actions[k]))
+            m1[k] = Float32(0.9) * m1[k] + Float32(0.1) * gk
+            m2[k] = Float32(0.999) * m2[k] + Float32(0.001) * gk * gk
+            var upd = lr_actor * (m1[k] * ib1) / (sqrt(m2[k] * ib2) + Float32(1.0e-7))
+            actions[k] = max(Float32(-1.4), min(Float32(1.4), actions[k] - upd))
+
+    return res^
+

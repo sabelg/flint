@@ -893,3 +893,106 @@ struct CharacterController(Copyable, Movable):
         self.has_ground_frame = r.boolean()
         self.platform_velocity = r.vec3()
         r.leave()
+
+    def try_set_capsule_height(
+        mut self,
+        world: PhysicsWorld,
+        new_half_height: Float32,
+    ) -> Bool:
+        """Crouch / stand capsule resizing along arbitrary `cfg.up` with swept headroom check.
+        Keeps foot position fixed when shrinking or growing; rejects uncrouch if blocked overhead."""
+        var target_hh = max(Float32(0.05), new_half_height)
+        var old_hh = self.cfg.half_height
+        var delta_hh = target_hh - old_hh
+        var up = _safe_up(self.cfg.up)
+        if delta_hh > Float32(1.0e-4):
+            # Growing (standing up): verify headroom via sphere sweep along +up
+            var top_cur = self.pos + up * old_hh
+            var needed = Float32(2.0) * delta_hh
+            var sh = world.shapecast_sphere(
+                top_cur,
+                max(Float32(0.05), self.cfg.radius - self.cfg.skin_width),
+                up * (needed + self.cfg.skin_width),
+                self.cfg.filter,
+                self.cfg.ignore_body_id,
+            )
+            if sh.hit and sh.distance < needed:
+                return False
+        self.pos = self.pos + up * delta_hh
+        self.cfg.half_height = target_hh
+        return True
+
+    def compute_landing_impulse(self, character_mass: Float32 = 75.0) -> Vec3:
+        """Returns the downward impulse vector imparted to a dynamic support surface on landing."""
+        var up = _safe_up(self.cfg.up)
+        if not self.grounded or self.vertical_vel >= Float32(-0.5):
+            return Vec3()
+        var m = max(Float32(1.0), character_mass)
+        return up * (m * self.vertical_vel)
+
+
+@always_inline
+def _closest_points_segments(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> Tuple[Vec3, Vec3]:
+    """Closest points between two 3D line segments `(p1, q1)` and `(p2, q2)` (Ericson)."""
+    var d1 = q1 - p1
+    var d2 = q2 - p2
+    var r = p1 - p2
+    var a = d1.dot(d1)
+    var e = d2.dot(d2)
+    var f = d2.dot(r)
+    var s = Float32(0.0)
+    var t = Float32(0.0)
+    if a <= Float32(1.0e-8) and e <= Float32(1.0e-8):
+        return (p1, p2)
+    if a <= Float32(1.0e-8):
+        t = max(Float32(0.0), min(Float32(1.0), f / e))
+    else:
+        var c = d1.dot(r)
+        if e <= Float32(1.0e-8):
+            s = max(Float32(0.0), min(Float32(1.0), -c / a))
+        else:
+            var b = d1.dot(d2)
+            var denom = a * e - b * b
+            if denom != Float32(0.0):
+                s = max(Float32(0.0), min(Float32(1.0), (b * f - c * e) / denom))
+            t = (b * s + f) / e
+            if t < Float32(0.0):
+                t = Float32(0.0)
+                s = max(Float32(0.0), min(Float32(1.0), -c / a))
+            elif t > Float32(1.0):
+                t = Float32(1.0)
+                s = max(Float32(0.0), min(Float32(1.0), (b - c) / a))
+    return (p1 + d1 * s, p2 + d2 * t)
+
+
+def resolve_kcc_pair(mut a: CharacterController, mut b: CharacterController) -> Bool:
+    """Solid KCC-vs-KCC capsule separation resolving interpenetration symmetrically along
+    the shortest capsule-segment axis and removing inward relative velocity."""
+    var up_a = _safe_up(a.cfg.up)
+    var up_b = _safe_up(b.cfg.up)
+    var a0 = a.pos - up_a * a.cfg.half_height
+    var a1 = a.pos + up_a * a.cfg.half_height
+    var b0 = b.pos - up_b * b.cfg.half_height
+    var b1 = b.pos + up_b * b.cfg.half_height
+    var cps = _closest_points_segments(a0, a1, b0, b1)
+    var diff = cps[0] - cps[1]
+    var dist = diff.length()
+    var min_dist = a.cfg.radius + b.cfg.radius
+    if dist >= min_dist:
+        return False
+    var n: Vec3
+    if dist > Float32(1.0e-6):
+        n = diff * (Float32(1.0) / dist)
+    else:
+        var fallback = Vec3(1.0, 0.0, 0.0) - up_a * up_a.x
+        n = fallback.normalized() if fallback.length_squared() > Float32(1.0e-4) else Vec3(0.0, 0.0, 1.0)
+    var pen = min_dist - dist
+    var half_corr = n * (pen * Float32(0.5))
+    a.pos = a.pos + half_corr
+    b.pos = b.pos - half_corr
+    var rel_v = (a.velocity - b.velocity).dot(n)
+    if rel_v < Float32(0.0):
+        var dv = n * (rel_v * Float32(0.5))
+        a.velocity = a.velocity - dv
+        b.velocity = b.velocity + dv
+    return True

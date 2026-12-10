@@ -14,6 +14,7 @@
 """
 from std.collections import List
 from std.math import sqrt, min, max, isfinite
+from flint.ai.behavior_tree import Blackboard
 from flint.core.math import Vec3
 from flint.core.detmath import det_cos
 from flint.physics.filter import CollisionFilter, CAT_ALL
@@ -143,6 +144,10 @@ struct PerceptionSystem(Copyable, Movable):
     var time: Float32
     var occlude_filter: CollisionFilter
     var los_tolerance: Float32
+    # Flint v6 per-frame time-sliced perception budget (0 => all perceivers; >0 => round-robin budget)
+    var max_perceivers_per_frame: Int
+    var perceiver_cursor: Int
+    var perceivers_updated_last_tick: Int
 
     def __init__(out self):
         self.stimuli = List[PerceptionStimulus]()
@@ -152,6 +157,9 @@ struct PerceptionSystem(Copyable, Movable):
         self.time = 0.0
         self.occlude_filter = CollisionFilter(CAT_ALL, CAT_ALL, 0)
         self.los_tolerance = 0.05
+        self.max_perceivers_per_frame = 0
+        self.perceiver_cursor = 0
+        self.perceivers_updated_last_tick = 0
 
     # ---- stimuli ----
     def register_stimulus(mut self, entity: UInt64, pos: Vec3, team: Int = 0, body_id: Int = -1) -> Int:
@@ -231,9 +239,18 @@ struct PerceptionSystem(Copyable, Movable):
     def update(mut self, world: PhysicsWorld, dt: Float32):
         var safe_dt = dt if (isfinite(dt) and dt > Float32(0.0)) else Float32(0.0)
         self.time += safe_dt
-        for pi in range(len(self.perceivers)):
+        self.perceivers_updated_last_tick = 0
+        var n_perc = len(self.perceivers)
+        var budget = self.max_perceivers_per_frame if self.max_perceivers_per_frame > 0 else n_perc
+        var start_p = self.perceiver_cursor % max(1, n_perc)
+        for step_p in range(n_perc):
+            if self.perceivers_updated_last_tick >= budget:
+                break
+            var pi = (start_p + step_p) % n_perc
+            self.perceiver_cursor = (pi + 1) % max(1, n_perc)
             if not self.perceivers[pi].enabled:
                 continue
+            self.perceivers_updated_last_tick += 1
             # Snapshot previous visibility for edge events, then clear per-frame sense flags
             var was_visible = List[Bool](capacity=len(self.perceivers[pi].memories))
             for mi in range(len(self.perceivers[pi].memories)):
@@ -319,3 +336,42 @@ struct PerceptionSystem(Copyable, Movable):
             else:
                 self.noises[k].ttl -= safe_dt
                 k += 1
+
+    def sync_to_blackboard(self, perceiver_idx: Int, mut bb: Blackboard):
+        """Synchronizes perceived threat memory from `perceivers[perceiver_idx]` directly into
+        a `BehaviorTree` `Blackboard` (`has_threat`, `threat_entity`, `threat_pos`,
+        `threat_awareness`, `threat_visible`, `memory_count`)."""
+        var k_has = bb.def_bool_key("has_threat", False)
+        var k_vis = bb.def_bool_key("threat_visible", False)
+        var k_ent = bb.def_entity_key("threat_entity", UInt64(0))
+        var k_pos = bb.def_key("threat_pos")
+        var k_aw = bb.def_key("threat_awareness")
+        var k_cnt = bb.def_key("memory_count")
+        if perceiver_idx < 0 or perceiver_idx >= len(self.perceivers):
+            bb.set_bool(k_has, False)
+            bb.set_bool(k_vis, False)
+            bb.set_entity(k_ent, UInt64(0))
+            bb.set_float(k_aw, Float32(0.0))
+            bb.set_int(k_cnt, 0)
+            return
+        ref p = self.perceivers[perceiver_idx]
+        bb.set_int(k_cnt, len(p.memories))
+        var best = p.best_target()
+        if best < 0:
+            bb.set_bool(k_has, False)
+            bb.set_bool(k_vis, False)
+            bb.set_entity(k_ent, UInt64(0))
+            bb.set_float(k_aw, Float32(0.0))
+            return
+        ref m = p.memories[best]
+        bb.set_bool(k_has, True)
+        bb.set_bool(k_vis, m.visible)
+        bb.set_entity(k_ent, m.entity)
+        bb.set_vec3(k_pos, m.last_known_pos)
+        bb.set_float(k_aw, m.awareness)
+
+    def find_perceiver_by_entity(self, entity: UInt64) -> Int:
+        for i in range(len(self.perceivers)):
+            if self.perceivers[i].entity == entity:
+                return i
+        return -1

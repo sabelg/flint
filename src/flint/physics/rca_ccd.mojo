@@ -14,6 +14,7 @@ from std.math import abs, max, min, sqrt
 
 from flint.anim.inertialize import quat_from_scaled_angle_axis
 from flint.core.math import Quat, Vec3
+from flint.physics.narrowphase import ConvexHull, gjk_distance_convex_convex
 
 
 @fieldwise_init
@@ -59,39 +60,45 @@ def _convex_separation_axis(
     pos_b: Vec3,
     rot_b: Quat,
 ) -> Tuple[Float32, Vec3, Vec3]:
-    """Conservative separating-plane distance `(sep_dist, normal_b_to_a, midpoint)` between two convex hulls.
-
-    Tests center-to-center axis, principal body axes of A and B, and refined GJK-style support direction
-    so distance is a guaranteed lower bound on true Euclidean separation (safe for RCA!).
-    """
-    var cands = List[Vec3]()
+    """Zero-allocation conservative separating-plane distance `(sep_dist, normal_b_to_a, midpoint)`
+    between two convex vertex clouds using a stack-allocated `StaticTuple[Vec3, 16]`."""
+    var cands = Array[Vec3, 16](fill=Vec3(0.0, 1.0, 0.0))
+    var n_cands = 0
     var diff = pos_a - pos_b
     if diff.length_squared() > Float32(1e-10):
-        cands.append(diff.normalized())
-    cands.append(rot_a.rotate(Vec3(1.0, 0.0, 0.0)))
-    cands.append(rot_a.rotate(Vec3(0.0, 1.0, 0.0)))
-    cands.append(rot_a.rotate(Vec3(0.0, 0.0, 1.0)))
-    cands.append(rot_b.rotate(Vec3(1.0, 0.0, 0.0)))
-    cands.append(rot_b.rotate(Vec3(0.0, 1.0, 0.0)))
-    cands.append(rot_b.rotate(Vec3(0.0, 0.0, 1.0)))
-    # Add cross-product edge axes for crisp OBB/convex-edge separation
-    var ax_a = [cands[len(cands) - 6], cands[len(cands) - 5], cands[len(cands) - 4]]
-    var ax_b = [cands[len(cands) - 3], cands[len(cands) - 2], cands[len(cands) - 1]]
+        cands[n_cands] = diff.normalized()
+        n_cands += 1
+    var ax_a0 = rot_a.rotate(Vec3(1.0, 0.0, 0.0))
+    var ax_a1 = rot_a.rotate(Vec3(0.0, 1.0, 0.0))
+    var ax_a2 = rot_a.rotate(Vec3(0.0, 0.0, 1.0))
+    var ax_b0 = rot_b.rotate(Vec3(1.0, 0.0, 0.0))
+    var ax_b1 = rot_b.rotate(Vec3(0.0, 1.0, 0.0))
+    var ax_b2 = rot_b.rotate(Vec3(0.0, 0.0, 1.0))
+    cands[n_cands] = ax_a0; n_cands += 1
+    cands[n_cands] = ax_a1; n_cands += 1
+    cands[n_cands] = ax_a2; n_cands += 1
+    cands[n_cands] = ax_b0; n_cands += 1
+    cands[n_cands] = ax_b1; n_cands += 1
+    cands[n_cands] = ax_b2; n_cands += 1
+    var ax_a: Array[Vec3, 3] = [ax_a0, ax_a1, ax_a2]
+    var ax_b: Array[Vec3, 3] = [ax_b0, ax_b1, ax_b2]
     for ia in range(3):
         for ib in range(3):
+            if n_cands >= 16:
+                break
             var cr = ax_a[ia].cross(ax_b[ib])
             if cr.length_squared() > Float32(1e-6):
-                cands.append(cr.normalized())
+                cands[n_cands] = cr.normalized()
+                n_cands += 1
 
     var best_sep = Float32(-1e30)
     var best_n = Vec3(0.0, 1.0, 0.0)
     var best_pt = (pos_a + pos_b) * Float32(0.5)
 
-    for ci in range(len(cands)):
+    for ci in range(n_cands):
         var n = cands[ci].normalized()
         if n.dot(pos_a - pos_b) < Float32(0.0):
             n = n * Float32(-1.0)
-        # Signed separation along n (pointing from B toward A): min(A.n) - max(B.n)
         var sa_min = _support_world(verts_a, pos_a, rot_a, n * Float32(-1.0))
         var sb_max = _support_world(verts_b, pos_b, rot_b, n)
         var sep = (sa_min - sb_max).dot(n)
@@ -101,6 +108,60 @@ def _convex_separation_axis(
             best_pt = (sa_min + sb_max) * Float32(0.5)
 
     return (best_sep, best_n, best_pt)
+
+
+def swept_hull_rca(
+    hull_a: ConvexHull,
+    pos_a0: Vec3,
+    rot_a0: Quat,
+    vel_a: Vec3,
+    ang_vel_a: Vec3,
+    hull_b: ConvexHull,
+    pos_b0: Vec3,
+    rot_b0: Quat,
+    vel_b: Vec3,
+    ang_vel_b: Vec3,
+    dt: Float32 = 1.0,
+    contact_eps: Float32 = 1e-3,
+    max_iters: Int = 64,
+) -> RcaHit:
+    """Zero-allocation bilateral Rotational Conservative Advancement (RCA) for two
+    `ConvexHull`s using exact GJK closest-point distance + bilateral angular upper bound."""
+    if len(hull_a.vertices) == 0 or len(hull_b.vertices) == 0 or dt <= Float32(0.0):
+        return RcaHit.miss()
+    var r_a = _hull_max_radius(hull_a.vertices)
+    var r_b = _hull_max_radius(hull_b.vertices)
+    var rot_bound = ang_vel_a.length() * r_a + ang_vel_b.length() * r_b
+    var rel_vel = vel_b - vel_a  # velocity of B toward A along n (pointing B -> A)
+    var t = Float32(0.0)
+    var min_d = Float32(1e9)
+    var qa0 = rot_a0.normalized()
+    var qb0 = rot_b0.normalized()
+    var last_n = Vec3(0.0, 1.0, 0.0)
+
+    for it in range(max_iters):
+        var t_sec = t * dt
+        var pa = pos_a0 + vel_a * t_sec
+        var pb = pos_b0 + vel_b * t_sec
+        var qa = (quat_from_scaled_angle_axis(ang_vel_a * t_sec) * qa0).normalized()
+        var qb = (quat_from_scaled_angle_axis(ang_vel_b * t_sec) * qb0).normalized()
+        var gjk = gjk_distance_convex_convex(hull_a, pa, qa, hull_b, pb, qb)
+        var d = Float32(0.0) if gjk.overlapping else gjk.distance
+        var n_b_to_a = -gjk.normal_a_to_b if (not gjk.overlapping and d > Float32(1.0e-6)) else last_n
+        var pt = (gjk.point_a + gjk.point_b) * Float32(0.5)
+        if d < min_d:
+            min_d = d
+        if gjk.overlapping or d <= contact_eps:
+            return RcaHit(True, t, it + 1, pt, n_b_to_a, max(Float32(0.0), d))
+        last_n = n_b_to_a
+        var v_close = rel_vel.dot(n_b_to_a) + rot_bound
+        if v_close <= Float32(1e-6):
+            return RcaHit.miss(min_d, it + 1)
+        var step_t = (d / v_close) / dt
+        t += max(step_t, Float32(1e-4))
+        if t > Float32(1.0):
+            return RcaHit.miss(min_d, it + 1)
+    return RcaHit.miss(min_d, max_iters)
 
 
 def swept_convex_rca(

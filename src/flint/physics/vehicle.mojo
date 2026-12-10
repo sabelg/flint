@@ -20,7 +20,7 @@ from flint.physics.tires import PacejkaTire, PacejkaParams
 from flint.physics.bvh import Bvh8MeshCollider
 
 comptime VEHICLE_BLOB_TAG: UInt32 = fourcc("VHCL")
-comptime VEHICLE_BLOB_VERSION: Int = 1
+comptime VEHICLE_BLOB_VERSION: Int = 2
 
 
 @fieldwise_init
@@ -175,6 +175,12 @@ struct VehicleChassis(Copyable, Movable):
     var throttle_input: Float32
     var brake_input: Float32
     var steer_input: Float32
+    # Flint v6 drivetrain & ABS upgrades
+    var auto_shift: Bool
+    var upshift_rpm: Float32
+    var downshift_rpm: Float32
+    var shift_timer: Float32
+    var abs_enabled: Bool
 
     def __init__(out self, mass: Float32 = 1450.0):
         self.mass = mass
@@ -212,6 +218,62 @@ struct VehicleChassis(Copyable, Movable):
         self.throttle_input = 0.0
         self.brake_input = 0.0
         self.steer_input = 0.0
+        self.auto_shift = True
+        self.upshift_rpm = 6400.0
+        self.downshift_rpm = 2400.0
+        self.shift_timer = 0.0
+        self.abs_enabled = True
+
+    def setup_motorcycle(
+        mut self,
+        wheelbase: Float32 = 1.45,
+        chassis_height: Float32 = 0.35,
+    ):
+        """Configures a 2-wheel motorcycle chassis (front steered, rear driven)."""
+        self.wheels.clear()
+        self.wheel_states.clear()
+        var half_wb = wheelbase * Float32(0.5)
+        var front = WheelConfig()
+        front.offset = Vec3(0.0, -chassis_height, half_wb)
+        front.radius = 0.31
+        front.width = 0.12
+        front.steered = True
+        front.driven = False
+        front.brake_factor = 0.75
+        self.wheels.append(front)
+        self.wheel_states.append(WheelState())
+        var rear = WheelConfig()
+        rear.offset = Vec3(0.0, -chassis_height, -half_wb)
+        rear.radius = 0.32
+        rear.width = 0.18
+        rear.steered = False
+        rear.driven = True
+        rear.brake_factor = 0.35
+        self.wheels.append(rear)
+        self.wheel_states.append(WheelState())
+
+    def setup_six_wheel_truck(
+        mut self,
+        wheelbase: Float32 = 4.2,
+        track_width: Float32 = 2.0,
+        chassis_height: Float32 = 0.55,
+    ):
+        """Configures a 6x6 all-wheel-drive heavy truck with 3 axles (front steered, all 6 driven)."""
+        self.wheels.clear()
+        self.wheel_states.clear()
+        var half_tw = track_width * Float32(0.5)
+        var zs = [wheelbase * Float32(0.5), Float32(-0.35) * wheelbase, Float32(-0.55) * wheelbase]
+        for ax in range(3):
+            for side in range(2):
+                var w = WheelConfig()
+                w.offset = Vec3(-half_tw if side == 0 else half_tw, -chassis_height, zs[ax])
+                w.radius = 0.45
+                w.width = 0.32
+                w.steered = (ax == 0)
+                w.driven = True
+                w.brake_factor = 0.65 if ax == 0 else 0.5
+                self.wheels.append(w)
+                self.wheel_states.append(WheelState())
 
     def set_controls(mut self, throttle: Float32, brake: Float32, steer: Float32):
         self.throttle_input = throttle
@@ -423,23 +485,44 @@ struct VehicleChassis(Copyable, Movable):
                 self.wheel_states[i].bristle_y = Float32(0.0)
 
     def _probe_bvh_ground(mut self, dt: Float32, bvh: Bvh8MeshCollider):
+        """Width-aware swept contact patch probe across `WheelConfig.width` (left/center/right
+        sub-probes along wheel lateral axis) against a `Bvh8MeshCollider`."""
         var up = self.rot.rotate(Vec3(0, 1, 0)).normalized()
+        var right = self.rot.rotate(Vec3(1, 0, 0)).normalized()
+        var fwd = self.rot.rotate(Vec3(0, 0, 1)).normalized()
         var down = -up
         var num_wheels = min(len(self.wheels), len(self.wheel_states))
         for i in range(num_wheels):
             var cfg = self.wheels[i]
             var hub_r = self.rot.rotate(cfg.offset)
             var world_hub = self.pos + hub_r
-            var sweep_start = world_hub + up * cfg.max_travel
             var sweep_len = cfg.max_travel + cfg.suspension_rest_len
-            var sh = bvh.sweep_sphere(sweep_start, down * sweep_len, cfg.radius, Float32(1.0))
-            if sh.hit and sh.toi < Float32(1.0):
-                var n = sh.normal
+            var sa = self.wheel_states[i].steer_angle
+            var lat_dir = (right * det_cos(sa) - fwd * det_sin(sa)).normalized()
+            var half_w = max(Float32(0.0), cfg.width * Float32(0.4))
+            var sub_r = max(Float32(0.05), cfg.radius)
+            # Evaluate 3 lateral probes (-half_w, 0, +half_w) when wheel has non-trivial width
+            var best_hit = False
+            var best_toi = Float32(1.0)
+            var best_pt = Vec3()
+            var best_n = up
+            var offsets = [Float32(0.0), -half_w, half_w]
+            var n_probes = 3 if half_w > Float32(0.02) else 1
+            for pi in range(n_probes):
+                var sweep_start = world_hub + lat_dir * offsets[pi] + up * cfg.max_travel
+                var sh = bvh.sweep_sphere(sweep_start, down * sweep_len, sub_r, best_toi)
+                if sh.hit and sh.toi < best_toi:
+                    best_hit = True
+                    best_toi = sh.toi
+                    best_pt = sh.point
+                    best_n = sh.normal
+            if best_hit and best_toi < Float32(1.0):
+                var n = best_n
                 if n.dot(up) < Float32(0.0):
                     n = -n
                 var was_grounded = self.wheel_states[i].grounded
                 var old_comp = self.wheel_states[i].compression
-                var raw_comp = (Float32(1.0) - sh.toi) * sweep_len
+                var raw_comp = (Float32(1.0) - best_toi) * sweep_len
                 var new_comp = min(cfg.max_travel, max(Float32(0.0), raw_comp))
                 if was_grounded:
                     var cr = (Float64(new_comp) - Float64(old_comp)) / Float64(dt)
@@ -452,7 +535,7 @@ struct VehicleChassis(Copyable, Movable):
                     self.wheel_states[i].compression_rate = Float32(max(-3.4e38, min(3.4e38, cr))) if isfinite(cr) else Float32(0.0)
                 self.wheel_states[i].grounded = True
                 self.wheel_states[i].compression = new_comp
-                self.wheel_states[i].contact_point = sh.point
+                self.wheel_states[i].contact_point = best_pt
                 self.wheel_states[i].contact_normal = n
             else:
                 self.wheel_states[i].grounded = False
@@ -524,7 +607,7 @@ struct VehicleChassis(Copyable, Movable):
         out_wheel_forces.clear()
         for _ in range(num_wheels):
             out_wheel_forces.append(Vec3())
-        if num_wheels < 4 or len(self.wheel_states) < num_wheels:
+        if num_wheels < 2 or len(self.wheel_states) < num_wheels:
             return
         if not isfinite(dt_in) or dt_in <= Float32(1.0e-7):
             return
@@ -583,9 +666,25 @@ struct VehicleChassis(Copyable, Movable):
         # 2. Ackermann wheel steering geometry
         self._update_ackermann_steering(steer)
 
-        # 3. Stabilizing anti-roll bar coupling: +arb on compressed side, -arb on unloaded side
-        var arb_f = self.anti_roll_bar_front * (self.wheel_states[0].compression - self.wheel_states[1].compression)
-        var arb_r = self.anti_roll_bar_rear * (self.wheel_states[2].compression - self.wheel_states[3].compression)
+        # 3. Generalized N-wheel axle anti-roll bar coupling (pairs left/right wheels sharing axle Z)
+        var arb_forces = List[Float32](length=num_wheels, fill=Float32(0.0))
+        var paired = List[Bool](length=num_wheels, fill=False)
+        for i in range(num_wheels):
+            if paired[i]:
+                continue
+            for j in range(i + 1, num_wheels):
+                if paired[j]:
+                    continue
+                if abs(self.wheels[i].offset.z - self.wheels[j].offset.z) < Float32(0.25):
+                    var same_sign_x = (self.wheels[i].offset.x * self.wheels[j].offset.x) >= Float32(0.0)
+                    if not same_sign_x:
+                        paired[i] = True
+                        paired[j] = True
+                        var k_arb = self.anti_roll_bar_front if self.wheels[i].offset.z >= Float32(0.0) else self.anti_roll_bar_rear
+                        var f_arb = k_arb * (self.wheel_states[i].compression - self.wheel_states[j].compression)
+                        arb_forces[i] = f_arb
+                        arb_forces[j] = -f_arb
+                        break
 
         # 4. Suspension normal loads & forces along contact normal
         for i in range(num_wheels):
@@ -600,15 +699,7 @@ struct VehicleChassis(Copyable, Movable):
             var c_damp = cfg.damper_c_bump if crate >= Float32(0.0) else cfg.damper_c_rebound
             var f_damper64 = Float64(c_damp) * Float64(crate)
 
-            var arb_force = Float32(0.0)
-            if i == 0:
-                arb_force = arb_f
-            elif i == 1:
-                arb_force = -arb_f
-            elif i == 2:
-                arb_force = arb_r
-            elif i == 3:
-                arb_force = -arb_r
+            var arb_force = arb_forces[i]
             var arb64 = Float64(arb_force) if isfinite(arb_force) else 0.0
 
             var f_norm64 = f_spring64 + f_damper64 + arb64
@@ -639,25 +730,30 @@ struct VehicleChassis(Copyable, Movable):
             tt_y64 += Float64(hub_r.z) * Float64(susp_force.x) - Float64(hub_r.x) * Float64(susp_force.z)
             tt_z64 += Float64(hub_r.x) * Float64(susp_force.y) - Float64(hub_r.y) * Float64(susp_force.x)
 
-        # 5. Powertrain: engine RPM update, torque curve, and 1.5-way LSD torque split
+        # 5. Powertrain: automatic gear shifting, engine RPM, torque curve & N-wheel multi-axle LSD split
+        if self.shift_timer > Float32(0.0):
+            self.shift_timer = max(Float32(0.0), self.shift_timer - dt)
+        var n_gears = len(self.gear_ratios)
+        if self.auto_shift and n_gears >= 3 and self.shift_timer <= Float32(0.0) and self.current_gear >= 1:
+            if self.engine_rpm >= self.upshift_rpm and self.current_gear < n_gears - 1 and throttle > Float32(0.1):
+                self.current_gear += 1
+                self.shift_timer = Float32(0.25)
+            elif self.engine_rpm <= self.downshift_rpm and self.current_gear > 1:
+                self.current_gear -= 1
+                self.shift_timer = Float32(0.25)
+
         var total_ratio = self.final_drive
-        if len(self.gear_ratios) > 0:
-            var gear_idx = max(0, min(len(self.gear_ratios) - 1, self.current_gear))
+        if n_gears > 0:
+            var gear_idx = max(0, min(n_gears - 1, self.current_gear))
             total_ratio = self.gear_ratios[gear_idx] * self.final_drive
         var driven_count = 0
         var driven_omega_sum64 = 0.0
-        var left_driven = -1
-        var right_driven = -1
         for i in range(num_wheels):
             if not isfinite(self.wheel_states[i].angular_velocity):
                 self.wheel_states[i].angular_velocity = Float32(0.0)
             if self.wheels[i].driven:
                 driven_count += 1
                 driven_omega_sum64 += Float64(self.wheel_states[i].angular_velocity)
-                if self.wheels[i].offset.x < Float32(0.0) and left_driven < 0:
-                    left_driven = i
-                elif self.wheels[i].offset.x >= Float32(0.0) and right_driven < 0:
-                    right_driven = i
 
         var avg_omega64 = driven_omega_sum64 / Float64(max(1, driven_count))
         var wheel_rpm64 = avg_omega64 * 9.5492966
@@ -678,19 +774,41 @@ struct VehicleChassis(Copyable, Movable):
         var eng_torque = self._eval_engine_torque(self.engine_rpm, throttle)
         var axle_torque = eng_torque * total_ratio
 
-        var wheel_drive_torque = Array[Float32, 8](fill=0.0)
-        if left_driven >= 0 and right_driven >= 0 and left_driven < 8 and right_driven < 8:
-            var lock_factor = self.lsd_power_lock if axle_torque >= Float32(0.0) else self.lsd_coast_lock
-            var max_lock = self.lsd_preload + lock_factor * abs(axle_torque)
-            var d_omega64 = Float64(self.wheel_states[left_driven].angular_velocity) - Float64(self.wheel_states[right_driven].angular_velocity)
-            var t_lsd = max(-max_lock, min(max_lock, Float32(max(-Float64(max_lock), min(Float64(max_lock), 45.0 * d_omega64)))))
-            wheel_drive_torque[left_driven] = Float32(0.5) * axle_torque - t_lsd
-            wheel_drive_torque[right_driven] = Float32(0.5) * axle_torque + t_lsd
-        elif driven_count > 0:
-            var share = axle_torque / Float32(driven_count)
-            for i in range(min(8, num_wheels)):
-                if self.wheels[i].driven:
-                    wheel_drive_torque[i] = share
+        # Distribute drive torque across arbitrary N driven wheels (paired axles get 1.5-way LSD)
+        var wheel_drive_torque = List[Float32](length=num_wheels, fill=Float32(0.0))
+        if driven_count > 0:
+            var driven_used = List[Bool](length=num_wheels, fill=False)
+            var driven_axles = 0
+            for i in range(num_wheels):
+                if not self.wheels[i].driven or driven_used[i]:
+                    continue
+                driven_used[i] = True
+                driven_axles += 1
+                for j in range(i + 1, num_wheels):
+                    if self.wheels[j].driven and not driven_used[j] and abs(self.wheels[i].offset.z - self.wheels[j].offset.z) < Float32(0.25):
+                        driven_used[j] = True
+                        break
+            var per_axle = axle_torque / Float32(max(1, driven_axles))
+            var assigned = List[Bool](length=num_wheels, fill=False)
+            var lock_factor = self.lsd_power_lock if per_axle >= Float32(0.0) else self.lsd_coast_lock
+            var max_lock = self.lsd_preload + lock_factor * abs(per_axle)
+            for i in range(num_wheels):
+                if not self.wheels[i].driven or assigned[i]:
+                    continue
+                assigned[i] = True
+                var mate = -1
+                for j in range(i + 1, num_wheels):
+                    if self.wheels[j].driven and not assigned[j] and abs(self.wheels[i].offset.z - self.wheels[j].offset.z) < Float32(0.25):
+                        mate = j
+                        assigned[j] = True
+                        break
+                if mate >= 0:
+                    var d_omega64 = Float64(self.wheel_states[i].angular_velocity) - Float64(self.wheel_states[mate].angular_velocity)
+                    var t_lsd = max(-max_lock, min(max_lock, Float32(max(-Float64(max_lock), min(Float64(max_lock), 45.0 * d_omega64)))))
+                    wheel_drive_torque[i] = Float32(0.5) * per_axle - t_lsd
+                    wheel_drive_torque[mate] = Float32(0.5) * per_axle + t_lsd
+                else:
+                    wheel_drive_torque[i] = per_axle
 
         # 6. Tire traction via bristle-coupled Pacejka combined slip, per-wheel brake_factor & gyroscopics
         var brake_clamped = max(Float32(0.0), min(Float32(1.0), brake))
@@ -733,19 +851,10 @@ struct VehicleChassis(Copyable, Movable):
 
             var r = cfg.radius
             var omega64 = Float64(self.wheel_states[i].angular_velocity)
-            if cfg.driven and i < 8:
+            if cfg.driven:
                 omega64 += (Float64(wheel_drive_torque[i]) / Float64(w_inertia)) * Float64(dt)
 
             var wheel_brake_t = max_brake_torque * max(Float32(0.0), cfg.brake_factor)
-            if brake_clamped > Float32(0.001) and abs(v_long) <= Float32(1.5):
-                var pre_decel64 = (Float64(wheel_brake_t) / Float64(w_inertia)) * Float64(dt)
-                if abs(omega64) <= pre_decel64:
-                    omega64 = 0.0
-                elif omega64 > 0.0:
-                    omega64 -= pre_decel64
-                else:
-                    omega64 += pre_decel64
-
             var tire_v64 = omega64 * Float64(r)
             var tire_v = Float32(max(-3.4e38, min(3.4e38, tire_v64))) if isfinite(tire_v64) else Float32(0.0)
             var sr64 = (tire_v64 - v_long64) / max(0.1, abs(v_long64))
@@ -784,7 +893,8 @@ struct VehicleChassis(Copyable, Movable):
             var new_omega64 = omega64 + (reaction_torque64 / Float64(w_inertia)) * Float64(dt)
             if brake_clamped > Float32(0.001):
                 var decel64 = (Float64(wheel_brake_t) / Float64(w_inertia)) * Float64(dt)
-                if abs(v_long64) > 1.5:
+                if self.abs_enabled and abs(v_long64) > 1.5:
+                    # Configurable ABS modulates brake torque to keep optimal ~15% slip
                     var abs_floor64 = (1.0 - 0.15 * Float64(brake_clamped)) * (abs(v_long64) / max(0.05, Float64(r)))
                     if abs(new_omega64) > abs_floor64:
                         if new_omega64 > 0.0:
@@ -792,6 +902,7 @@ struct VehicleChassis(Copyable, Movable):
                         else:
                             new_omega64 = min(-abs_floor64, new_omega64 + decel64)
                 else:
+                    # Coupled single-pass wheel-inertia braking (permits true lockup when ABS off)
                     if abs(new_omega64) <= decel64:
                         new_omega64 = 0.0
                     elif new_omega64 > 0.0:
@@ -977,11 +1088,17 @@ struct VehicleChassis(Copyable, Movable):
             w.vec3(ws.contact_normal)
             w.f32(ws.bristle_x)
             w.f32(ws.bristle_y)
+        # v2 extension: auto-shift & ABS runtime state
+        w.boolean(self.auto_shift)
+        w.f32(self.upshift_rpm)
+        w.f32(self.downshift_rpm)
+        w.f32(self.shift_timer)
+        w.boolean(self.abs_enabled)
         w.end()
 
     def deserialize(mut self, mut r: BlobReader) raises:
         """Restores bit-exact `VehicleChassis` state from `BlobReader`."""
-        _ = r.enter(VEHICLE_BLOB_TAG, VEHICLE_BLOB_VERSION)
+        var ver = r.enter(VEHICLE_BLOB_TAG, VEHICLE_BLOB_VERSION)
         self.mass = r.f32()
         self.inv_mass = r.f32()
         self.inertia = r.vec3()
@@ -1070,4 +1187,10 @@ struct VehicleChassis(Copyable, Movable):
             ws.bristle_x = r.f32()
             ws.bristle_y = r.f32()
             self.wheel_states.append(ws)
+        if ver >= 2:
+            self.auto_shift = r.boolean()
+            self.upshift_rpm = r.f32()
+            self.downshift_rpm = r.f32()
+            self.shift_timer = r.f32()
+            self.abs_enabled = r.boolean()
         r.leave()

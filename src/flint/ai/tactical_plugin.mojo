@@ -14,7 +14,16 @@ from std.collections import List
 from std.math import abs, isfinite, max
 
 from flint.ai.behavior_tree import BehaviorTree, Blackboard, BtExecutionState
-from flint.ai.eqs import CoverPoint, EnvQuery, EqsResult, find_best_cover, generate_cover_points
+from flint.ai.eqs import (
+    CoverMap,
+    CoverPoint,
+    EnvQuery,
+    EnvQueryManager,
+    EqsResult,
+    find_best_cover,
+    generate_cover_points,
+)
+from flint.ai.perception_plugin import PerceptionResource
 from flint.ai.tasks import BtAgentContext, BtTaskLibrary
 from flint.app.engine_app import (
     EngineApp,
@@ -42,16 +51,36 @@ comptime _TACTICAL_DEG_TO_RAD: Float32 = 0.01745329252
 
 
 struct TacticalAiResource(Resource, Movable):
-    """Runtime tactical AI service bridging `EnvQuery`, cover search, and `BtTaskLibrary` stats."""
+    """Runtime tactical AI service bridging spatial-hashed `CoverMap`, time-sliced budgeted
+    `EnvQueryManager`, Perception-to-Blackboard sync, and `BtTaskLibrary` stats."""
     comptime RESOURCE_ID: UInt64 = comp_hash64("flint.ai.TacticalAiResource")
     var eqs_queries_run: Int
     var cover_queries_run: Int
     var agent_ticks: Int
+    var services_drained: Int
+    var cover_map: CoverMap
+    var eqs_manager: EnvQueryManager
 
-    def __init__(out self):
+    def __init__(out self, eqs_ops_per_frame: Int = 24):
         self.eqs_queries_run = 0
         self.cover_queries_run = 0
         self.agent_ticks = 0
+        self.services_drained = 0
+        self.cover_map = CoverMap()
+        self.eqs_manager = EnvQueryManager(eqs_ops_per_frame)
+
+    def bake_cover_map(
+        mut self,
+        nav: NavMesh,
+        physics: PhysicsWorld,
+        spacing: Float32 = 1.0,
+        crouch_height: Float32 = 0.8,
+    ) -> Int:
+        return self.cover_map.bake(nav, physics, spacing, crouch_height)
+
+    def submit_eqs(mut self, query: EnvQuery, nav: NavMesh) -> Int:
+        self.eqs_queries_run += 1
+        return self.eqs_manager.submit(query, nav)
 
     def run_eqs(mut self, query: EnvQuery, nav: NavMesh, physics: PhysicsWorld) -> EqsResult:
         self.eqs_queries_run += 1
@@ -67,16 +96,9 @@ struct TacticalAiResource(Resource, Movable):
         crouch_height: Float32 = 0.8,
     ) -> Tuple[Bool, CoverPoint]:
         self.cover_queries_run += 1
-        var all_pts = generate_cover_points(nav, physics, crouch_height=crouch_height)
-        var filtered = List[CoverPoint]()
-        var r2 = search_radius * search_radius
-        for i in range(len(all_pts)):
-            if search_radius <= Float32(0.0) or (all_pts[i].pos - agent_pos).length_squared() <= r2:
-                filtered.append(all_pts[i])
-        var idx = find_best_cover(filtered, agent_pos, threat_pos, physics, crouch_height)
-        if idx >= 0 and idx < len(filtered):
-            return (True, filtered[idx])
-        return (False, CoverPoint(Vec3(), Vec3(), -1, False))
+        if self.cover_map.baked_epoch != nav.epoch or len(self.cover_map.points) == 0:
+            _ = self.cover_map.bake(nav, physics, crouch_height=crouch_height)
+        return self.cover_map.find_best_cover(agent_pos, threat_pos, physics, search_radius, crouch_height)
 
     def find_cover_in_points(
         mut self,
@@ -151,8 +173,17 @@ def _sys_tactical_ai_update(
     if ft_opt:
         dt = max(Float32(0.0), ft_opt.value()[unsafe_offset=0].delta_seconds)
     var nav_opt = resources.get_ptr[NavPluginStateResource]()
+    var phys_opt = resources.get_ptr[PhysicsWorld]()
+    var perc_opt = resources.get_ptr[PerceptionResource]()
     var tac_opt = resources.get_ptr_mut[TacticalAiResource]()
     var empty_nav = NavMesh()
+
+    # Advance time-sliced budgeted EQS queries for this frame
+    if tac_opt and nav_opt and phys_opt:
+        _ = tac_opt.value()[unsafe_offset=0].eqs_manager.step_budgeted(
+            nav_opt.value()[unsafe_offset=0].navmesh,
+            phys_opt.value()[unsafe_offset=0],
+        )
 
     var mask = world.bit_for[TacticalAgentComponent]()
     var ents = world.query_entities(mask)
@@ -164,6 +195,12 @@ def _sys_tactical_ai_update(
         ref ag = ag_opt.value()[unsafe_offset=0]
         if not ag.enabled:
             continue
+        # Automatic Perception -> Blackboard threat/stimulus synchronization
+        if perc_opt:
+            ref pres = perc_opt.value()[unsafe_offset=0]
+            var p_idx_opt = pres.entity_to_perceiver.get(e.id)
+            if p_idx_opt:
+                pres.system.sync_to_blackboard(p_idx_opt.value(), ag.blackboard)
         var lt_opt = world.get_ptr_mut[LocalTransform](e)
         if lt_opt:
             ag.ctx.position = lt_opt.value()[unsafe_offset=0].translation
@@ -176,6 +213,10 @@ def _sys_tactical_ai_update(
             ag.last_status = ag.tasks.tick(
                 ag.tree, ag.blackboard, ag.state, ag.ctx, empty_nav, dt
             )
+        # Drain pending BT_NODE_SERVICE callbacks
+        var svcs = ag.state.take_services()
+        if tac_opt and len(svcs) > 0:
+            tac_opt.value()[unsafe_offset=0].services_drained += len(svcs)
         if lt_opt and not world.has[Parent](e):
             ref lt = lt_opt.value()[unsafe_offset=0]
             if ag.ctx.auto_integrate:

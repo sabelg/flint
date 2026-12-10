@@ -30,19 +30,22 @@ v4 Upgrades:
 from std.math import sqrt, abs, min, max
 from std.atomic import Atomic
 from std.ffi import external_call
-from flint.core.math import Vec3
+from flint.core.math import Vec3, Quat
 from flint.core.detmath import set_sim_float_mode
 from flint.core.jobs import run_jobs, JobPool
 from flint.core.profiler import ZONE_SOLVER
 from flint.platform.os import open_read, close_fd
 from flint.physics.solver_bodies import (
-    LANES, F8, I8, V8, S8, SolverBodies, Sym3, ld, st, ld_i, gather, scatter,
+    LANES, F8, I8, V8, S8, SolverBodies, Sym3, ld, st, ld_i, gather, scatter, rotate_vec,
 )
 from flint.physics.joints import (
     Joint, JointRow, Softness, make_soft, joint_warm, joint_solve, joint_should_break,
 )
 from flint.physics.shapes_v5 import SixDofMotorJoint
-from flint.physics.islands import GRAPH_COLOURS, OVERFLOW_COLOUR
+from flint.physics.islands import (
+    GRAPH_COLOURS, OVERFLOW_COLOUR, ConstraintGraph, SolverIslandSlice,
+    SolverIslandPartition, partition_solver_islands,
+)
 from flint.physics.defaults import (
     PHYSICS_SUBSTEPS, CONTACT_HERTZ, CONTACT_DAMPING_RATIO, CONTACT_PUSH_MAX_SPEED, RESTITUTION_THRESHOLD,
     BODY_MAX_SPEED, JOINT_HERTZ, JOINT_DAMPING_RATIO, ROLLING_RESISTANCE,
@@ -54,6 +57,7 @@ comptime SPECULATIVE_DISTANCE: Float32 = 0.02  # contacts are found this far apa
 comptime MAX_TURN_PER_SUBSTEP: Float32 = 1.5707963  # a quarter turn
 comptime BODY_BATCHES_PER_BLOCK: Int = 4
 comptime CONTACT_BATCHES_PER_BLOCK: Int = 4
+comptime JOINT_ITEMS_PER_BLOCK: Int = 16
 comptime PARALLEL_MIN_BATCHES: Int = 24  # less work than this runs on the calling thread alone
 comptime SOLVER_WORD_STRIDE: Int = 8     # 8 x Int64 = 64 B cache line per atomic counter
 comptime STAGE_DONE: Int = 1 << 40
@@ -64,6 +68,7 @@ comptime STAGE_SOLVE: Int = 2
 comptime STAGE_INTEGRATE_POSITIONS: Int = 3
 comptime STAGE_RELAX: Int = 4
 comptime STAGE_RESTITUTION: Int = 5
+comptime STAGE_REFRESH_MASSES: Int = 6
 
 # Lane fields (one value per manifold).
 comptime L_NX: Int = 0
@@ -426,6 +431,98 @@ struct WideContacts(Movable):
             self.lanes[self.lane_at(L_RI + 2, batch) + lane],
         )
 
+    def refresh_batch_effective_masses(mut self, bodies: SolverBodies, batch: Int):
+        """Recomputes live substep `L_IA`, `L_IB`, `L_RK`, `P_NMASS`, and coupled 2x2
+        tangent effective masses from the bodies' rotated world inverse inertias and
+        substep-rotated lever arms (`dq_a * ra0`, `dq_b * rb0`)."""
+        var base = batch * LANES
+        for lane in range(LANES):
+            var at = base + lane
+            if self.manifold[at] < 0:
+                continue
+            var a = Int(self.ia[at])
+            var b = Int(self.ib[at])
+            var b_moves = self.lanes[self.lane_at(L_MB, batch) + lane] > Float32(0.0)
+            var rot_a = (
+                bodies.dqx[a] * bodies.dqx[a]
+                + bodies.dqy[a] * bodies.dqy[a]
+                + bodies.dqz[a] * bodies.dqz[a]
+            )
+            var rot_b = (
+                bodies.dqx[b] * bodies.dqx[b]
+                + bodies.dqy[b] * bodies.dqy[b]
+                + bodies.dqz[b] * bodies.dqz[b]
+            ) if b_moves else Float32(0.0)
+            if rot_a + rot_b <= Float32(1.0e-5):
+                continue
+            var ma = bodies.inv_mass[a]
+            var mb = bodies.inv_mass[b] if b_moves else Float32(0.0)
+            var ia = bodies.inertia(a)
+            var ib = bodies.inertia(b) if b_moves else Sym3()
+            var rk = ia.plus(ib).inverse()
+            self.lanes[self.lane_at(L_MA, batch) + lane] = ma
+            self.lanes[self.lane_at(L_MB, batch) + lane] = mb
+            self.lanes[self.lane_at(L_IA, batch) + lane] = ia.xx
+            self.lanes[self.lane_at(L_IA + 1, batch) + lane] = ia.yy
+            self.lanes[self.lane_at(L_IA + 2, batch) + lane] = ia.zz
+            self.lanes[self.lane_at(L_IA + 3, batch) + lane] = ia.xy
+            self.lanes[self.lane_at(L_IA + 4, batch) + lane] = ia.xz
+            self.lanes[self.lane_at(L_IA + 5, batch) + lane] = ia.yz
+            self.lanes[self.lane_at(L_IB, batch) + lane] = ib.xx
+            self.lanes[self.lane_at(L_IB + 1, batch) + lane] = ib.yy
+            self.lanes[self.lane_at(L_IB + 2, batch) + lane] = ib.zz
+            self.lanes[self.lane_at(L_IB + 3, batch) + lane] = ib.xy
+            self.lanes[self.lane_at(L_IB + 4, batch) + lane] = ib.xz
+            self.lanes[self.lane_at(L_IB + 5, batch) + lane] = ib.yz
+            self.lanes[self.lane_at(L_RK, batch) + lane] = rk.xx
+            self.lanes[self.lane_at(L_RK + 1, batch) + lane] = rk.yy
+            self.lanes[self.lane_at(L_RK + 2, batch) + lane] = rk.zz
+            self.lanes[self.lane_at(L_RK + 3, batch) + lane] = rk.xy
+            self.lanes[self.lane_at(L_RK + 4, batch) + lane] = rk.xz
+            self.lanes[self.lane_at(L_RK + 5, batch) + lane] = rk.yz
+            var n = Vec3(
+                self.lanes[self.lane_at(L_NX, batch) + lane],
+                self.lanes[self.lane_at(L_NY, batch) + lane],
+                self.lanes[self.lane_at(L_NZ, batch) + lane],
+            )
+            var t1 = Vec3(
+                self.lanes[self.lane_at(L_T1X, batch) + lane],
+                self.lanes[self.lane_at(L_T1Y, batch) + lane],
+                self.lanes[self.lane_at(L_T1Z, batch) + lane],
+            )
+            var t2 = Vec3(
+                self.lanes[self.lane_at(L_T2X, batch) + lane],
+                self.lanes[self.lane_at(L_T2Y, batch) + lane],
+                self.lanes[self.lane_at(L_T2Z, batch) + lane],
+            )
+            var dqa = Quat(bodies.dqx[a], bodies.dqy[a], bodies.dqz[a], bodies.dqw[a])
+            var dqb = Quat(bodies.dqx[b], bodies.dqy[b], bodies.dqz[b], bodies.dqw[b]) if b_moves else Quat()
+            for p in range(POINTS):
+                var nm_idx = self.point_at(P_NMASS, batch, p) + lane
+                if self.points[nm_idx] <= Float32(0.0):
+                    continue
+                var ra0 = Vec3(
+                    self.points[self.point_at(P_RAX, batch, p) + lane],
+                    self.points[self.point_at(P_RAY, batch, p) + lane],
+                    self.points[self.point_at(P_RAZ, batch, p) + lane],
+                )
+                var rb0 = Vec3(
+                    self.points[self.point_at(P_RBX, batch, p) + lane],
+                    self.points[self.point_at(P_RBY, batch, p) + lane],
+                    self.points[self.point_at(P_RBZ, batch, p) + lane],
+                )
+                var ra = rotate_vec(dqa, ra0)
+                var rb = rotate_vec(dqb, rb0)
+                var tm = tangent_effective_mass_2x2(ma, mb, ia, ib, ra, rb, t1, t2)
+                self.points[nm_idx] = effective_mass(ma, mb, ia, ib, ra, rb, n)
+                self.points[self.point_at(P_T1MASS, batch, p) + lane] = tm[0]
+                self.points[self.point_at(P_T2MASS, batch, p) + lane] = tm[1]
+                self.points[self.point_at(P_T12MASS, batch, p) + lane] = tm[2]
+
+    def refresh_effective_masses(mut self, bodies: SolverBodies):
+        for batch in range(self.batches):
+            self.refresh_batch_effective_masses(bodies, batch)
+
     @always_inline
     def lane_v(self, field: Int, batch: Int) -> V8:
         var at = self.lane_at(field, batch)
@@ -703,19 +800,30 @@ def restitution_batch(mut c: WideContacts, mut bodies: SolverBodies, batch: Int,
 
 struct SolverStage(Copyable, ImplicitlyCopyable, Movable):
     var kind: Int
-    var first: Int     # first batch
-    var batches: Int
+    var first: Int     # first batch or first colored joint entry
+    var batches: Int   # number of batches or colored joint entries
     var blocks: Int
-    var serial: Bool   # serial contact batches (overflow / forced serial)
-    var joints_only: Bool  # serial joints stage solved AFTER coloured contacts
+    var serial: Bool   # serial contact/joint batches (overflow / forced serial)
+    var joints_only: Bool  # joints stage solved AFTER coloured contacts
+    var is_s6: Bool        # True => SixDofMotorJoint colored batch; False => JointRow colored batch
 
-    def __init__(out self, kind: Int, first: Int, batches: Int, blocks: Int, serial: Bool, joints_only: Bool = False):
+    def __init__(
+        out self,
+        kind: Int,
+        first: Int,
+        batches: Int,
+        blocks: Int,
+        serial: Bool,
+        joints_only: Bool = False,
+        is_s6: Bool = False,
+    ):
         self.kind = kind
         self.first = first
         self.batches = batches
         self.blocks = blocks
         self.serial = serial
         self.joints_only = joints_only
+        self.is_s6 = is_s6
 
 
 struct SolverRun(Movable):
@@ -724,12 +832,14 @@ struct SolverRun(Movable):
     var contacts: Int
     var joints: Int
     var joint_rows: Int
-    var broken_out: Int
+    var joint_order: Int       # Pointer[List[Int]] reordered by colour
+    var broken_flags: Int      # Pointer[List[Int]] per-joint-row broken flag (race-free)
     var s6_joints: Int
     var s6_indices: Int
     var s6_sa: Int
     var s6_sb: Int
-    var broken_s6_out: Int
+    var s6_order: Int          # Pointer[List[Int]] reordered by colour
+    var broken_s6_flags: Int   # Pointer[List[Int]] per-s6-entry broken flag (race-free)
     var stages: List[SolverStage]
     var words: List[Int64]   # each logical slot padded by SOLVER_WORD_STRIDE (8 x Int64 = 64 B)
     var h: Float32
@@ -746,12 +856,14 @@ struct SolverRun(Movable):
         self.contacts = 0
         self.joints = 0
         self.joint_rows = 0
-        self.broken_out = 0
+        self.joint_order = 0
+        self.broken_flags = 0
         self.s6_joints = 0
         self.s6_indices = 0
         self.s6_sa = 0
         self.s6_sb = 0
-        self.broken_s6_out = 0
+        self.s6_order = 0
+        self.broken_s6_flags = 0
         self.stages = List[SolverStage]()
         self.words = List[Int64]()
         self.h = 0
@@ -867,11 +979,25 @@ def execute_block(run: SolverRun, stage: SolverStage, block: Int):
                                 bodies.qw[si] = qw0[l]
         return
 
+    if stage.kind == STAGE_REFRESH_MASSES:
+        var first = stage.first + block * CONTACT_BATCHES_PER_BLOCK
+        var end = min(stage.first + stage.batches, first + CONTACT_BATCHES_PER_BLOCK)
+        for batch in range(first, end):
+            contacts.refresh_batch_effective_masses(bodies, batch)
+        return
+
     if stage.joints_only:
-        if run.joints != 0:
+        var start_idx = stage.first
+        var end_idx = stage.first + stage.batches
+        if not stage.serial:
+            start_idx = stage.first + block * JOINT_ITEMS_PER_BLOCK
+            end_idx = min(stage.first + stage.batches, start_idx + JOINT_ITEMS_PER_BLOCK)
+        if not stage.is_s6 and run.joints != 0 and run.joint_order != 0:
             ref joints = Pointer[List[Joint], origin=MutAnyOrigin](unsafe_from_address=run.joints)[unsafe_offset=0]
             ref rows = Pointer[List[JointRow], origin=MutAnyOrigin](unsafe_from_address=run.joint_rows)[unsafe_offset=0]
-            for k in range(len(rows)):
+            ref order = Pointer[List[Int], origin=MutAnyOrigin](unsafe_from_address=run.joint_order)[unsafe_offset=0]
+            for pos in range(start_idx, end_idx):
+                var k = order[pos]
                 ref row = rows[k]
                 if joints[row.joint].broken:
                     continue
@@ -890,17 +1016,20 @@ def execute_block(run: SolverRun, stage: SolverStage, block: Int):
                         joints[row.joint].lower_impulse = 0
                         joints[row.joint].upper_impulse = 0
                         joints[row.joint].swing_impulse = 0
-                        if run.broken_out != 0:
-                            ref broken = Pointer[List[Int], origin=MutAnyOrigin](unsafe_from_address=run.broken_out)[unsafe_offset=0]
-                            broken.append(row.joint)
+                        joints[row.joint].friction_impulse = 0
+                        if run.broken_flags != 0:
+                            ref bflags = Pointer[List[Int], origin=MutAnyOrigin](unsafe_from_address=run.broken_flags)[unsafe_offset=0]
+                            bflags[k] = 1
                 else:
                     joint_solve(joints[row.joint], row, bodies, run.h, False)
-        if run.s6_joints != 0:
+        elif stage.is_s6 and run.s6_joints != 0 and run.s6_order != 0:
             ref s6_list = Pointer[List[SixDofMotorJoint], origin=MutAnyOrigin](unsafe_from_address=run.s6_joints)[unsafe_offset=0]
             ref s6_idx = Pointer[List[Int], origin=MutAnyOrigin](unsafe_from_address=run.s6_indices)[unsafe_offset=0]
             ref s6_sa = Pointer[List[Int], origin=MutAnyOrigin](unsafe_from_address=run.s6_sa)[unsafe_offset=0]
             ref s6_sb = Pointer[List[Int], origin=MutAnyOrigin](unsafe_from_address=run.s6_sb)[unsafe_offset=0]
-            for k in range(len(s6_idx)):
+            ref order = Pointer[List[Int], origin=MutAnyOrigin](unsafe_from_address=run.s6_order)[unsafe_offset=0]
+            for pos in range(start_idx, end_idx):
+                var k = order[pos]
                 var ji = s6_idx[k]
                 if s6_list[ji].broken:
                     continue
@@ -910,8 +1039,8 @@ def execute_block(run: SolverRun, stage: SolverStage, block: Int):
                     s6_list[ji].warm_start(sa, sb, bodies)
                 elif stage.kind == STAGE_SOLVE:
                     s6_list[ji].solve_step(sa, sb, bodies, run.h, True)
-                    if s6_list[ji].broken and run.broken_s6_out != 0:
-                        Pointer[List[Int], origin=MutAnyOrigin](unsafe_from_address=run.broken_s6_out)[unsafe_offset=0].append(ji)
+                    if s6_list[ji].broken and run.broken_s6_flags != 0:
+                        Pointer[List[Int], origin=MutAnyOrigin](unsafe_from_address=run.broken_s6_flags)[unsafe_offset=0][k] = 1
                 elif stage.kind == STAGE_RELAX:
                     s6_list[ji].solve_step(sa, sb, bodies, run.h, False)
         return
@@ -1079,13 +1208,15 @@ struct _SavedBodyMass(Copyable, ImplicitlyCopyable, Movable):
 def _condition_supported_mass_ratios(
     mut bodies: SolverBodies,
     manifolds: List[Manifold],
+    joint_rows: List[JointRow] = List[JointRow](),
 ) -> List[_SavedBodyMass]:
-    """Conditions pinched/supported light bodies under heavy loads (e.g. 1000:1 stacks)
-    using temporary virtual-mass scaling so Gauss-Seidel converges with < 5 mm sag and
-    zero crush-through, while leaving free mid-air collisions completely unperturbed."""
+    """Conditions pinched/supported light bodies under heavy loads (e.g. 1000:1 stacks
+    and articulated/jointed heavy-on-light chains) using temporary virtual-mass scaling
+    so Gauss-Seidel converges with < 5 mm sag and zero crush-through, while leaving free
+    mid-air collisions completely unperturbed."""
     var saved = List[_SavedBodyMass]()
     var n_bodies = bodies.count
-    if n_bodies < 2 or len(manifolds) < 2:
+    if n_bodies < 2 or (len(manifolds) + len(joint_rows)) < 2:
         return saved^
 
     var has_support = List[Bool](length=n_bodies, fill=False)
@@ -1096,6 +1227,20 @@ def _condition_supported_mass_ratios(
         if not m.b_moves and m.ia >= 0 and m.ia < n_bodies and bodies.inv_mass[m.ia] > Float32(0.0):
             has_support[m.ia] = True
             sup_dir[m.ia] = (sup_dir[m.ia] + m.normal).normalized()
+    # Grounded joints also anchor support into dynamic bodies
+    for k in range(len(joint_rows)):
+        var a = joint_rows[k].a
+        var b = joint_rows[k].b
+        var dyn_a = a >= 0 and a < n_bodies and bodies.inv_mass[a] > Float32(0.0)
+        var dyn_b = b >= 0 and b < n_bodies and bodies.inv_mass[b] > Float32(0.0)
+        if dyn_b and not dyn_a:
+            has_support[b] = True
+            if dot_v(sup_dir[b], sup_dir[b]) < Float32(1.0e-6):
+                sup_dir[b] = Vec3(0.0, 1.0, 0.0)
+        elif dyn_a and not dyn_b:
+            has_support[a] = True
+            if dot_v(sup_dir[a], sup_dir[a]) < Float32(1.0e-6):
+                sup_dir[a] = Vec3(0.0, 1.0, 0.0)
 
     for _ in range(6):
         var changed = False
@@ -1117,6 +1262,19 @@ def _condition_supported_mass_ratios(
                     has_support[ib] = True
                     sup_dir[ib] = -m.normal
                     changed = True
+        for k in range(len(joint_rows)):
+            var ia = joint_rows[k].a
+            var ib = joint_rows[k].b
+            if ia < 0 or ia >= n_bodies or ib < 0 or ib >= n_bodies:
+                continue
+            if has_support[ib] and not has_support[ia] and bodies.inv_mass[ia] > Float32(0.0):
+                has_support[ia] = True
+                sup_dir[ia] = sup_dir[ib]
+                changed = True
+            elif has_support[ia] and not has_support[ib] and bodies.inv_mass[ib] > Float32(0.0):
+                has_support[ib] = True
+                sup_dir[ib] = sup_dir[ia]
+                changed = True
         if not changed:
             break
 
@@ -1140,9 +1298,6 @@ def _condition_supported_mass_ratios(
                 continue
             if orig_mass[ia] <= Float32(0.0) or orig_mass[ib] <= Float32(0.0):
                 continue
-            # m.normal pushes ia in +m.normal and ib in -m.normal.
-            # If ib is supported along +sup_dir[ib] and dot(m.normal, sup_dir[ib]) > 0.15,
-            # ia is pushing ib into ib's support.
             if has_support[ib] and dot_v(m.normal, sup_dir[ib]) > Float32(0.15):
                 if virt_mass[ia] > Float32(4.0) * orig_mass[ib]:
                     var cand = Float32(0.5) * virt_mass[ia]
@@ -1155,6 +1310,23 @@ def _condition_supported_mass_ratios(
                     if cand > virt_mass[ia] + Float32(1.0e-4):
                         virt_mass[ia] = cand
                         updated = True
+        for k in range(len(joint_rows)):
+            var ia = joint_rows[k].a
+            var ib = joint_rows[k].b
+            if ia < 0 or ia >= n_bodies or ib < 0 or ib >= n_bodies:
+                continue
+            if orig_mass[ia] <= Float32(0.0) or orig_mass[ib] <= Float32(0.0):
+                continue
+            if has_support[ib] and virt_mass[ia] > Float32(8.0) * orig_mass[ib]:
+                var cand = Float32(0.25) * virt_mass[ia]
+                if cand > virt_mass[ib] + Float32(1.0e-4):
+                    virt_mass[ib] = cand
+                    updated = True
+            if has_support[ia] and virt_mass[ib] > Float32(8.0) * orig_mass[ia]:
+                var cand = Float32(0.25) * virt_mass[ib]
+                if cand > virt_mass[ia] + Float32(1.0e-4):
+                    virt_mass[ia] = cand
+                    updated = True
         if not updated:
             break
 
@@ -1214,6 +1386,10 @@ struct SolveResult(Copyable, Movable):
     var tasks: Int
     var overflow: Int
     var broken_joints: List[Int]
+    var islands_solved: Int
+    var joint_colors_used: Int
+    var effective_mass_refreshes: Int
+    var island_parallel_used: Bool
 
     def __init__(out self):
         self.batches = 0
@@ -1221,6 +1397,10 @@ struct SolveResult(Copyable, Movable):
         self.tasks = 0
         self.overflow = 0
         self.broken_joints = List[Int]()
+        self.islands_solved = 0
+        self.joint_colors_used = 0
+        self.effective_mass_refreshes = 0
+        self.island_parallel_used = False
 
 
 struct SolverWorkspace(Movable):
@@ -1232,6 +1412,18 @@ struct SolverWorkspace(Movable):
     var colour_first: List[Int]
     var colour_batches: List[Int]
     var rows: List[JointRow]
+    var joint_order: List[Int]
+    var joint_color_first: List[Int]
+    var joint_color_count: List[Int]
+    var joint_overflow_first: Int
+    var joint_overflow_count: Int
+    var broken_flags: List[Int]
+    var s6_order: List[Int]
+    var s6_color_first: List[Int]
+    var s6_color_count: List[Int]
+    var s6_overflow_first: Int
+    var s6_overflow_count: Int
+    var broken_s6_flags: List[Int]
     var broken_indices: List[Int]
     var run: SolverRun
     var pos_scale: List[Float32]
@@ -1246,6 +1438,18 @@ struct SolverWorkspace(Movable):
         self.colour_first = List[Int](length=GRAPH_COLOURS, fill=0)
         self.colour_batches = List[Int](length=GRAPH_COLOURS, fill=0)
         self.rows = List[JointRow]()
+        self.joint_order = List[Int]()
+        self.joint_color_first = List[Int](length=GRAPH_COLOURS, fill=0)
+        self.joint_color_count = List[Int](length=GRAPH_COLOURS, fill=0)
+        self.joint_overflow_first = 0
+        self.joint_overflow_count = 0
+        self.broken_flags = List[Int]()
+        self.s6_order = List[Int]()
+        self.s6_color_first = List[Int](length=GRAPH_COLOURS, fill=0)
+        self.s6_color_count = List[Int](length=GRAPH_COLOURS, fill=0)
+        self.s6_overflow_first = 0
+        self.s6_overflow_count = 0
+        self.broken_s6_flags = List[Int]()
         self.broken_indices = List[Int]()
         self.run = SolverRun()
         self.pos_scale = List[Float32]()
@@ -1265,6 +1469,171 @@ struct SolverWorkspace(Movable):
                 self.has_pos_scale = True
 
 
+@fieldwise_init
+struct _IslandParallelCtx(Copyable, ImplicitlyCopyable, Movable):
+    var bodies_ptr: Int
+    var manifolds_ptr: Int
+    var joints_ptr: Int
+    var rows_ptr: Int
+    var broken_flags_ptr: Int
+    var s6_joints_ptr: Int
+    var s6_indices_ptr: Int
+    var s6_sa_ptr: Int
+    var s6_sb_ptr: Int
+    var broken_s6_flags_ptr: Int
+    var islands_ptr: Int
+    var pos_scale_ptr: Int
+    var pos_scale_count: Int
+    var has_pos_scale: Bool
+    var has_joints: Bool
+    var has_s6: Bool
+    var substeps: Int
+    var h: Float32
+    var inv_h: Float32
+    var soft_dyn: Softness
+    var soft_static: Softness
+    var settings: SolverSettings
+
+
+def _solve_single_island_lockfree(ctx: _IslandParallelCtx, island_idx: Int):
+    """Runs ALL substeps for one independent island completely lock-free in cache,
+    including live substep effective-mass refresh after every position integration."""
+    ref bodies = Pointer[SolverBodies, origin=MutAnyOrigin](unsafe_from_address=ctx.bodies_ptr)[unsafe_offset=0]
+    ref manifolds = Pointer[List[Manifold], origin=MutAnyOrigin](unsafe_from_address=ctx.manifolds_ptr)[unsafe_offset=0]
+    ref islands = Pointer[List[SolverIslandSlice], origin=MutAnyOrigin](unsafe_from_address=ctx.islands_ptr)[unsafe_offset=0]
+    ref isl = islands[island_idx]
+    var n_m = len(isl.manifolds)
+    var local_contacts = WideContacts()
+    if n_m > 0:
+        local_contacts.reset(n_m, bodies.static_index)
+        for k in range(n_m):
+            var mi = isl.manifolds[k]
+            local_contacts.put(
+                k, 0, mi, manifolds[mi], manifolds[mi].ia, manifolds[mi].ib,
+                bodies, ctx.soft_dyn, ctx.soft_static,
+                ctx.settings.warm_starting, ctx.settings.rolling_resistance,
+            )
+
+    var ps_ptr = Pointer[Float32, origin=MutAnyOrigin](unsafe_from_address=ctx.pos_scale_ptr)
+    var n_isl_bodies = len(isl.bodies)
+    var n_isl_joints = len(isl.joint_rows)
+    var n_isl_s6 = len(isl.s6_entries)
+
+    for substep in range(ctx.substeps):
+        for bi in range(n_isl_bodies):
+            bodies.integrate_velocity_single(
+                isl.bodies[bi], ctx.h, ctx.settings.max_speed, MAX_TURN_PER_SUBSTEP
+            )
+        if substep == 0 and ctx.settings.warm_starting:
+            for k in range(n_m):
+                warm_batch(local_contacts, bodies, k)
+            if ctx.has_joints and n_isl_joints > 0:
+                ref joints = Pointer[List[Joint], origin=MutAnyOrigin](unsafe_from_address=ctx.joints_ptr)[unsafe_offset=0]
+                ref rows = Pointer[List[JointRow], origin=MutAnyOrigin](unsafe_from_address=ctx.rows_ptr)[unsafe_offset=0]
+                for jk in range(n_isl_joints):
+                    var rk = isl.joint_rows[jk]
+                    ref row = rows[rk]
+                    if not joints[row.joint].broken:
+                        joint_warm(joints[row.joint], row, bodies)
+            if ctx.has_s6 and n_isl_s6 > 0:
+                ref s6_list = Pointer[List[SixDofMotorJoint], origin=MutAnyOrigin](unsafe_from_address=ctx.s6_joints_ptr)[unsafe_offset=0]
+                ref s6_idx = Pointer[List[Int], origin=MutAnyOrigin](unsafe_from_address=ctx.s6_indices_ptr)[unsafe_offset=0]
+                ref s6_sa = Pointer[List[Int], origin=MutAnyOrigin](unsafe_from_address=ctx.s6_sa_ptr)[unsafe_offset=0]
+                ref s6_sb = Pointer[List[Int], origin=MutAnyOrigin](unsafe_from_address=ctx.s6_sb_ptr)[unsafe_offset=0]
+                for sk in range(n_isl_s6):
+                    var k = isl.s6_entries[sk]
+                    var ji = s6_idx[k]
+                    if not s6_list[ji].broken:
+                        s6_list[ji].warm_start(s6_sa[k], s6_sb[k], bodies)
+
+        # Live substep effective mass refresh before SOLVE (substep > 0) so SOLVE & RELAX share K^-1
+        if substep > 0 and n_m > 0:
+            local_contacts.refresh_effective_masses(bodies)
+
+        # Solve pass (with push-out bias)
+        for k in range(n_m):
+            solve_batch(local_contacts, bodies, k, ctx.inv_h, True, ctx.settings.push_max_speed)
+        if ctx.has_joints and n_isl_joints > 0:
+            ref joints = Pointer[List[Joint], origin=MutAnyOrigin](unsafe_from_address=ctx.joints_ptr)[unsafe_offset=0]
+            ref rows = Pointer[List[JointRow], origin=MutAnyOrigin](unsafe_from_address=ctx.rows_ptr)[unsafe_offset=0]
+            ref bflags = Pointer[List[Int], origin=MutAnyOrigin](unsafe_from_address=ctx.broken_flags_ptr)[unsafe_offset=0]
+            for jk in range(n_isl_joints):
+                var rk = isl.joint_rows[jk]
+                ref row = rows[rk]
+                if joints[row.joint].broken:
+                    continue
+                joints[row.joint].force_impulse = Vec3()
+                joints[row.joint].torque_impulse = Vec3()
+                joint_solve(joints[row.joint], row, bodies, ctx.h, True)
+                if joint_should_break(joints[row.joint], ctx.inv_h):
+                    joints[row.joint].broken = True
+                    joints[row.joint].linear_impulse = Vec3()
+                    joints[row.joint].angular_impulse = Vec3()
+                    joints[row.joint].axial_impulse = 0
+                    joints[row.joint].motor_impulse = 0
+                    joints[row.joint].lower_impulse = 0
+                    joints[row.joint].upper_impulse = 0
+                    joints[row.joint].swing_impulse = 0
+                    joints[row.joint].friction_impulse = 0
+                    bflags[rk] = 1
+        if ctx.has_s6 and n_isl_s6 > 0:
+            ref s6_list = Pointer[List[SixDofMotorJoint], origin=MutAnyOrigin](unsafe_from_address=ctx.s6_joints_ptr)[unsafe_offset=0]
+            ref s6_idx = Pointer[List[Int], origin=MutAnyOrigin](unsafe_from_address=ctx.s6_indices_ptr)[unsafe_offset=0]
+            ref s6_sa = Pointer[List[Int], origin=MutAnyOrigin](unsafe_from_address=ctx.s6_sa_ptr)[unsafe_offset=0]
+            ref s6_sb = Pointer[List[Int], origin=MutAnyOrigin](unsafe_from_address=ctx.s6_sb_ptr)[unsafe_offset=0]
+            ref bs6 = Pointer[List[Int], origin=MutAnyOrigin](unsafe_from_address=ctx.broken_s6_flags_ptr)[unsafe_offset=0]
+            for sk in range(n_isl_s6):
+                var k = isl.s6_entries[sk]
+                var ji = s6_idx[k]
+                if s6_list[ji].broken:
+                    continue
+                s6_list[ji].solve_step(s6_sa[k], s6_sb[k], bodies, ctx.h, True)
+                if s6_list[ji].broken:
+                    bs6[k] = 1
+
+        # Integrate positions + rotate world inertias
+        for bi in range(n_isl_bodies):
+            var idx = isl.bodies[bi]
+            var ps = Float32(1.0)
+            if ctx.has_pos_scale and ctx.pos_scale_ptr != 0 and idx < ctx.pos_scale_count:
+                ps = ps_ptr[unsafe_offset=idx]
+            bodies.integrate_position_single(idx, ctx.h, ps)
+
+        # Relax pass (no bias)
+        if ctx.settings.relax:
+            for k in range(n_m):
+                solve_batch(local_contacts, bodies, k, ctx.inv_h, False, ctx.settings.push_max_speed)
+            if ctx.has_joints and n_isl_joints > 0:
+                ref joints = Pointer[List[Joint], origin=MutAnyOrigin](unsafe_from_address=ctx.joints_ptr)[unsafe_offset=0]
+                ref rows = Pointer[List[JointRow], origin=MutAnyOrigin](unsafe_from_address=ctx.rows_ptr)[unsafe_offset=0]
+                for jk in range(n_isl_joints):
+                    var rk = isl.joint_rows[jk]
+                    ref row = rows[rk]
+                    if not joints[row.joint].broken:
+                        joint_solve(joints[row.joint], row, bodies, ctx.h, False)
+            if ctx.has_s6 and n_isl_s6 > 0:
+                ref s6_list = Pointer[List[SixDofMotorJoint], origin=MutAnyOrigin](unsafe_from_address=ctx.s6_joints_ptr)[unsafe_offset=0]
+                ref s6_idx = Pointer[List[Int], origin=MutAnyOrigin](unsafe_from_address=ctx.s6_indices_ptr)[unsafe_offset=0]
+                ref s6_sa = Pointer[List[Int], origin=MutAnyOrigin](unsafe_from_address=ctx.s6_sa_ptr)[unsafe_offset=0]
+                ref s6_sb = Pointer[List[Int], origin=MutAnyOrigin](unsafe_from_address=ctx.s6_sb_ptr)[unsafe_offset=0]
+                for sk in range(n_isl_s6):
+                    var k = isl.s6_entries[sk]
+                    var ji = s6_idx[k]
+                    if not s6_list[ji].broken:
+                        s6_list[ji].solve_step(s6_sa[k], s6_sb[k], bodies, ctx.h, False)
+
+    # Final restitution pass and write-back to manifolds
+    for k in range(n_m):
+        restitution_batch(local_contacts, bodies, k, ctx.settings.restitution_threshold)
+        var mi = isl.manifolds[k]
+        local_contacts.take(k, 0, manifolds[mi])
+
+
+def _run_island_parallel_job(context: Int, chunk: Int):
+    ref ctx = Pointer[_IslandParallelCtx, origin=MutAnyOrigin](unsafe_from_address=context)[unsafe_offset=0]
+    _solve_single_island_lockfree(ctx, chunk)
+
+
 def _solve_impl(
     mut bodies: SolverBodies,
     mut manifolds: List[Manifold],
@@ -1282,8 +1651,9 @@ def _solve_impl(
     cpus: List[Bool],
     mut ws: SolverWorkspace,
 ) -> SolveResult:
-    """Unified Soft-Step solver over loaded bodies, coloured manifolds, standard `Joint`s,
-    and optional `SixDofMotorJoint`s solved inside every `h = dt / substeps` substep."""
+    """Unified Soft-Step solver over loaded bodies, coloured manifolds, coloured standard `Joint`s,
+    and coloured `SixDofMotorJoint`s with island-parallel lock-free substep dispatch and live
+    substep effective-mass recomputation."""
     set_sim_float_mode()
     var result = SolveResult()
     var substeps = max(1, min(64, settings.substeps))
@@ -1291,9 +1661,139 @@ def _solve_impl(
     var inv_h = Float32(1.0) / h
     var soft = solver_softness(settings, h)
 
-    var saved_masses = _condition_supported_mass_ratios(bodies, manifolds)
+    # Active unbroken joints softened per joint.
+    ws.rows.clear()
+    var nyquist = Float32(0.25) / h
+    for row in joint_rows:
+        if row.joint < 0 or row.joint >= len(joints):
+            continue
+        if joints[row.joint].broken:
+            continue
+        var j = joints[row.joint]
+        var linear_hertz = min(j.linear_hertz if j.linear_hertz > 0 else JOINT_HERTZ, nyquist)
+        var angular_hertz = min(j.angular_hertz if j.angular_hertz > 0 else JOINT_HERTZ, nyquist)
+        var damping = j.damping if j.damping > 0 else JOINT_DAMPING_RATIO
+        ws.rows.append(
+            JointRow(
+                row.joint, row.a, row.b,
+                make_soft(linear_hertz, damping, h),
+                make_soft(angular_hertz, damping, h),
+            )
+        )
+        joints[row.joint].force_impulse = Vec3()
+        joints[row.joint].torque_impulse = Vec3()
+        if not settings.warm_starting:
+            joints[row.joint].linear_impulse = Vec3()
+            joints[row.joint].angular_impulse = Vec3()
+            joints[row.joint].axial_impulse = 0
+            joints[row.joint].motor_impulse = 0
+            joints[row.joint].lower_impulse = 0
+            joints[row.joint].upper_impulse = 0
+            joints[row.joint].swing_impulse = 0
+            joints[row.joint].friction_impulse = 0
 
-    # Batches: overflow serial stage first, then colour by colour, eight manifolds each.
+    var saved_masses = _condition_supported_mass_ratios(bodies, manifolds, ws.rows)
+
+    ws.broken_indices.clear()
+    ws.broken_flags = List[Int](length=len(ws.rows), fill=0)
+    var n_s6 = 0
+    if has_s6 and s6_indices_ptr != 0:
+        n_s6 = len(Pointer[List[Int], origin=MutAnyOrigin](unsafe_from_address=s6_indices_ptr)[unsafe_offset=0])
+    ws.broken_s6_flags = List[Int](length=n_s6, fill=0)
+
+    # Partition dynamic bodies, contacts, joints, and 6-DOF joints into disjoint islands.
+    var body_moves = List[Bool](capacity=bodies.count)
+    for i in range(bodies.count):
+        body_moves.append(bodies.inv_mass[i] > Float32(0.0))
+    var c_a = List[Int](capacity=len(manifolds))
+    var c_b = List[Int](capacity=len(manifolds))
+    for k in range(len(manifolds)):
+        c_a.append(manifolds[k].ia)
+        c_b.append(manifolds[k].ib if manifolds[k].b_moves else -1)
+    var j_a = List[Int](capacity=len(ws.rows))
+    var j_b = List[Int](capacity=len(ws.rows))
+    for k in range(len(ws.rows)):
+        j_a.append(ws.rows[k].a)
+        j_b.append(ws.rows[k].b)
+    var s6_a_list = List[Int](capacity=n_s6)
+    var s6_b_list = List[Int](capacity=n_s6)
+    if has_s6 and n_s6 > 0:
+        ref s6_sa_ref = Pointer[List[Int], origin=MutAnyOrigin](unsafe_from_address=s6_sa_ptr)[unsafe_offset=0]
+        ref s6_sb_ref = Pointer[List[Int], origin=MutAnyOrigin](unsafe_from_address=s6_sb_ptr)[unsafe_offset=0]
+        for k in range(n_s6):
+            s6_a_list.append(s6_sa_ref[k])
+            s6_b_list.append(s6_sb_ref[k])
+
+    var partition = partition_solver_islands(
+        bodies.count, body_moves, c_a, c_b, j_a, j_b, s6_a_list, s6_b_list
+    )
+    var n_islands = len(partition.islands)
+    result.islands_solved = max(1, n_islands) if bodies.count > 0 else 0
+
+    # Fast lock-free island-parallel path: when >= 2 disjoint islands exist (and not forced serial)
+    # and no single mega-island dominates (> 64 bodies), dispatch every island lock-free across
+    # JobPool workers with ZERO global spin-barriers!
+    var max_island_bodies = 0
+    for isl_i in range(n_islands):
+        if len(partition.islands[isl_i].bodies) > max_island_bodies:
+            max_island_bodies = len(partition.islands[isl_i].bodies)
+
+    if not settings.force_serial and n_islands >= 2 and max_island_bodies <= 64:
+        var ctx = _IslandParallelCtx(
+            Int(Pointer(to=bodies)),
+            Int(Pointer(to=manifolds)),
+            Int(Pointer(to=joints)) if len(ws.rows) > 0 else 0,
+            Int(Pointer(to=ws.rows)),
+            Int(Pointer(to=ws.broken_flags)),
+            s6_joints_ptr if has_s6 else 0,
+            s6_indices_ptr,
+            s6_sa_ptr,
+            s6_sb_ptr,
+            Int(Pointer(to=ws.broken_s6_flags)),
+            Int(Pointer(to=partition.islands)),
+            Int(ws.pos_scale.unsafe_ptr()) if (ws.has_pos_scale and len(ws.pos_scale) > 0) else 0,
+            len(ws.pos_scale) if (ws.has_pos_scale and len(ws.pos_scale) > 0) else 0,
+            ws.has_pos_scale and len(ws.pos_scale) > 0,
+            len(ws.rows) > 0,
+            has_s6 and n_s6 > 0,
+            substeps,
+            h,
+            inv_h,
+            soft[0],
+            soft[1],
+            settings,
+        )
+        if pool_address != 0 and n_islands >= 2:
+            run_jobs(pool_address, _run_island_parallel_job, Int(Pointer(to=ctx)), n_islands, ZONE_SOLVER)
+            result.tasks = min(n_islands, 1 + pool_workers(pool_address))
+        else:
+            for isl_i in range(n_islands):
+                _solve_single_island_lockfree(ctx, isl_i)
+            result.tasks = 1
+        _ = len(partition.islands)
+        _ = len(ws.pos_scale)
+        result.island_parallel_used = True
+        result.batches = len(manifolds)
+        result.stages = substeps
+        result.effective_mass_refreshes = substeps if len(manifolds) > 0 else 0
+        # Collect broken joints deterministically in row order
+        for rk in range(len(ws.rows)):
+            if ws.broken_flags[rk] != 0:
+                ws.broken_indices.append(ws.rows[rk].joint)
+        if has_s6 and n_s6 > 0 and broken_s6_out_ptr != 0:
+            ref s6_idx_ref = Pointer[List[Int], origin=MutAnyOrigin](unsafe_from_address=s6_indices_ptr)[unsafe_offset=0]
+            ref out_bs6 = Pointer[List[Int], origin=MutAnyOrigin](unsafe_from_address=broken_s6_out_ptr)[unsafe_offset=0]
+            for sk in range(n_s6):
+                if ws.broken_s6_flags[sk] != 0:
+                    out_bs6.append(s6_idx_ref[sk])
+        _restore_supported_mass_ratios(bodies, saved_masses)
+        if len(ws.broken_indices) > 0:
+            result.broken_joints = ws.broken_indices.copy()
+        _ = len(ws.rows)
+        return result^
+
+    # Large-island / single-island / forced-serial path:
+    # 1) Batches: overflow serial stage first, then colour by colour, eight manifolds each.
     ws.serial_list.clear()
     for c in range(GRAPH_COLOURS):
         ws.colour_lists[c].clear()
@@ -1339,47 +1839,73 @@ def _solve_impl(
         ws.colour_batches[colour] = batch - ws.colour_first[colour]
     result.batches = batch
 
-    # Active unbroken joints softened per joint, solved AFTER coloured contacts.
-    ws.rows.clear()
-    var nyquist = Float32(0.25) / h
-    for row in joint_rows:
-        if row.joint < 0 or row.joint >= len(joints):
-            continue
-        if joints[row.joint].broken:
-            continue
-        var j = joints[row.joint]
-        var linear_hertz = min(j.linear_hertz if j.linear_hertz > 0 else JOINT_HERTZ, nyquist)
-        var angular_hertz = min(j.angular_hertz if j.angular_hertz > 0 else JOINT_HERTZ, nyquist)
-        var damping = j.damping if j.damping > 0 else JOINT_DAMPING_RATIO
-        ws.rows.append(
-            JointRow(
-                row.joint, row.a, row.b,
-                make_soft(linear_hertz, damping, h),
-                make_soft(angular_hertz, damping, h),
-            )
-        )
-        joints[row.joint].force_impulse = Vec3()
-        joints[row.joint].torque_impulse = Vec3()
-        if not settings.warm_starting:
-            joints[row.joint].linear_impulse = Vec3()
-            joints[row.joint].angular_impulse = Vec3()
-            joints[row.joint].axial_impulse = 0
-            joints[row.joint].motor_impulse = 0
-            joints[row.joint].lower_impulse = 0
-            joints[row.joint].upper_impulse = 0
-            joints[row.joint].swing_impulse = 0
+    # 2) Graph-color standard `Joint`s and `SixDofMotorJoint`s into parallel conflict-free batches.
+    var j_graph = ConstraintGraph()
+    var j_col_res = j_graph.assign_joint_colors(j_a, j_b, bodies.count)
+    ref j_colors = j_col_res[0]
+    result.joint_colors_used = j_col_res[1]
+    ws.joint_order.clear()
+    ws.joint_overflow_first = 0
+    ws.joint_overflow_count = 0
+    for c in range(GRAPH_COLOURS):
+        ws.joint_color_first[c] = 0
+        ws.joint_color_count[c] = 0
+    if settings.force_serial:
+        ws.joint_overflow_first = 0
+        for k in range(len(ws.rows)):
+            ws.joint_order.append(k)
+        ws.joint_overflow_count = len(ws.rows)
+    else:
+        for k in range(len(ws.rows)):
+            if j_colors[k] < 0 or j_colors[k] >= GRAPH_COLOURS:
+                ws.joint_order.append(k)
+        ws.joint_overflow_count = len(ws.joint_order)
+        for c in range(GRAPH_COLOURS):
+            ws.joint_color_first[c] = len(ws.joint_order)
+            for k in range(len(ws.rows)):
+                if j_colors[k] == c:
+                    ws.joint_order.append(k)
+            ws.joint_color_count[c] = len(ws.joint_order) - ws.joint_color_first[c]
 
-    ws.broken_indices.clear()
+    ws.s6_order.clear()
+    ws.s6_overflow_first = 0
+    ws.s6_overflow_count = 0
+    for c in range(GRAPH_COLOURS):
+        ws.s6_color_first[c] = 0
+        ws.s6_color_count[c] = 0
+    if has_s6 and n_s6 > 0:
+        var s6_col_res = j_graph.assign_joint_colors(s6_a_list, s6_b_list, bodies.count)
+        ref s6_colors = s6_col_res[0]
+        if s6_col_res[1] > result.joint_colors_used:
+            result.joint_colors_used = s6_col_res[1]
+        if settings.force_serial:
+            for k in range(n_s6):
+                ws.s6_order.append(k)
+            ws.s6_overflow_count = n_s6
+        else:
+            for k in range(n_s6):
+                if s6_colors[k] < 0 or s6_colors[k] >= GRAPH_COLOURS:
+                    ws.s6_order.append(k)
+            ws.s6_overflow_count = len(ws.s6_order)
+            for c in range(GRAPH_COLOURS):
+                ws.s6_color_first[c] = len(ws.s6_order)
+                for k in range(n_s6):
+                    if s6_colors[k] == c:
+                        ws.s6_order.append(k)
+                ws.s6_color_count[c] = len(ws.s6_order) - ws.s6_color_first[c]
+
     ws.run.bodies = Int(Pointer(to=bodies))
     ws.run.contacts = Int(Pointer(to=ws.contacts))
     ws.run.joints = Int(Pointer(to=joints)) if len(ws.rows) > 0 else 0
     ws.run.joint_rows = Int(Pointer(to=ws.rows))
-    ws.run.broken_out = Int(Pointer(to=ws.broken_indices))
+    ws.run.joint_order = Int(Pointer(to=ws.joint_order))
+    ws.run.broken_flags = Int(Pointer(to=ws.broken_flags))
     ws.run.s6_joints = s6_joints_ptr if has_s6 else 0
     ws.run.s6_indices = s6_indices_ptr
     ws.run.s6_sa = s6_sa_ptr
     ws.run.s6_sb = s6_sb_ptr
-    ws.run.broken_s6_out = broken_s6_out_ptr
+    ws.run.s6_order = Int(Pointer(to=ws.s6_order))
+    ws.run.broken_s6_flags = Int(Pointer(to=ws.broken_s6_flags))
     ws.run.h = h
     ws.run.inv_h = inv_h
     ws.run.settings = settings
@@ -1393,7 +1919,6 @@ def _solve_impl(
 
     var body_batches = bodies.padded // LANES
     var body_blocks = (body_batches + BODY_BATCHES_PER_BLOCK - 1) // BODY_BATCHES_PER_BLOCK
-    var has_joints = len(ws.rows) > 0 or has_s6
     var kinds = [STAGE_WARM, STAGE_SOLVE, STAGE_RELAX]
     for substep in range(substeps):
         if body_batches > 0:
@@ -1402,6 +1927,11 @@ def _solve_impl(
             var kind = kinds[pass_index]
             if kind == STAGE_WARM and (substep > 0 or not settings.warm_starting):
                 continue
+            if kind == STAGE_SOLVE and substep > 0 and batch > 0:
+                # Refresh live substep effective masses before SOLVE so SOLVE & RELAX share the same K^-1
+                var m_blocks = (batch + CONTACT_BATCHES_PER_BLOCK - 1) // CONTACT_BATCHES_PER_BLOCK
+                ws.run.stages.append(SolverStage(STAGE_REFRESH_MASSES, 0, batch, m_blocks, False, False))
+                result.effective_mass_refreshes += 1
             if kind == STAGE_RELAX:
                 if body_batches > 0:
                     ws.run.stages.append(SolverStage(STAGE_INTEGRATE_POSITIONS, 0, body_batches, body_blocks, False, False))
@@ -1413,8 +1943,22 @@ def _solve_impl(
                 if ws.colour_batches[colour] > 0:
                     var blocks = (ws.colour_batches[colour] + CONTACT_BATCHES_PER_BLOCK - 1) // CONTACT_BATCHES_PER_BLOCK
                     ws.run.stages.append(SolverStage(kind, ws.colour_first[colour], ws.colour_batches[colour], blocks, False, False))
-            if has_joints:
-                ws.run.stages.append(SolverStage(kind, 0, 0, 1, True, True))
+            # Colored standard Joint stages (parallel per colour, serial only for overflow)
+            if ws.joint_overflow_count > 0:
+                ws.run.stages.append(SolverStage(kind, ws.joint_overflow_first, ws.joint_overflow_count, 1, True, True, False))
+            for colour in range(GRAPH_COLOURS):
+                var jc = ws.joint_color_count[colour]
+                if jc > 0:
+                    var jblocks = (jc + JOINT_ITEMS_PER_BLOCK - 1) // JOINT_ITEMS_PER_BLOCK
+                    ws.run.stages.append(SolverStage(kind, ws.joint_color_first[colour], jc, jblocks, False, True, False))
+            # Colored SixDofMotorJoint stages
+            if ws.s6_overflow_count > 0:
+                ws.run.stages.append(SolverStage(kind, ws.s6_overflow_first, ws.s6_overflow_count, 1, True, True, True))
+            for colour in range(GRAPH_COLOURS):
+                var sc = ws.s6_color_count[colour]
+                if sc > 0:
+                    var sblocks = (sc + JOINT_ITEMS_PER_BLOCK - 1) // JOINT_ITEMS_PER_BLOCK
+                    ws.run.stages.append(SolverStage(kind, ws.s6_color_first[colour], sc, sblocks, False, True, True))
 
     if serial_batches > 0:
         ws.run.stages.append(SolverStage(STAGE_RESTITUTION, 0, serial_batches, 1, True, False))
@@ -1431,7 +1975,7 @@ def _solve_impl(
     result.stages = len(ws.run.stages)
 
     var tasks = 1
-    var work = result.batches + body_batches
+    var work = result.batches + body_batches + (len(ws.rows) + n_s6) // 4
     if work >= PARALLEL_MIN_BATCHES and pool_address != 0:
         tasks = min(1 + pool_workers(pool_address), max(1, count_cpus(cpus) // 2))
         tasks = max(1, min(tasks, work // 4))
@@ -1442,12 +1986,24 @@ def _solve_impl(
         run_jobs(pool_address, run_solver_task, Int(Pointer(to=ws.run)), tasks, ZONE_SOLVER)
     _ = ws.run.tasks_run
     _ = len(ws.pos_scale)
+    _ = len(ws.joint_order)
+    _ = len(ws.s6_order)
 
     for b in range(ws.contacts.batches):
         for lane in range(LANES):
             var index = ws.contacts.manifold[b * LANES + lane]
             if index >= 0:
                 ws.contacts.take(b, lane, manifolds[index])
+
+    for rk in range(len(ws.rows)):
+        if ws.broken_flags[rk] != 0:
+            ws.broken_indices.append(ws.rows[rk].joint)
+    if has_s6 and n_s6 > 0 and broken_s6_out_ptr != 0:
+        ref s6_idx_ref = Pointer[List[Int], origin=MutAnyOrigin](unsafe_from_address=s6_indices_ptr)[unsafe_offset=0]
+        ref out_bs6 = Pointer[List[Int], origin=MutAnyOrigin](unsafe_from_address=broken_s6_out_ptr)[unsafe_offset=0]
+        for sk in range(n_s6):
+            if ws.broken_s6_flags[sk] != 0:
+                out_bs6.append(s6_idx_ref[sk])
 
     _restore_supported_mass_ratios(bodies, saved_masses)
     if len(ws.broken_indices) > 0:

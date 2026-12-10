@@ -411,6 +411,100 @@ struct BtExecutionState(Copyable, Movable):
         self.pending_services = List[Int]()
         return out^
 
+    def write_bin(self, mut out: BlobWriter):
+        """Lossless binary serialization of `BtExecutionState` including timers, counters & services."""
+        out.f32(self.time_s)
+        out.integer(self.running_node)
+        out.u32(UInt32(len(self.node_running)))
+        for i in range(len(self.node_running)):
+            out.boolean(self.node_running[i])
+        out.integer(self.active_action_id)
+        out.integer(self.last_aborted_node)
+        out.integer(self.last_aborted_action_id)
+        out.integer(self.aborts_triggered)
+        out.u32(UInt32(len(self.cooldown_ready_at)))
+        for i in range(len(self.cooldown_ready_at)):
+            out.f32(self.cooldown_ready_at[i])
+        out.u32(UInt32(len(self.action_statuses)))
+        for i in range(len(self.action_statuses)):
+            out.u8(self.action_statuses[i])
+        out.u32(UInt32(len(self.action_exec_counts)))
+        for i in range(len(self.action_exec_counts)):
+            out.integer(self.action_exec_counts[i])
+        out.u32(UInt32(len(self.node_timer)))
+        for i in range(len(self.node_timer)):
+            out.f32(self.node_timer[i])
+        out.u32(UInt32(len(self.node_counter)))
+        for i in range(len(self.node_counter)):
+            out.integer(self.node_counter[i])
+        out.u32(UInt32(len(self.service_next)))
+        for i in range(len(self.service_next)):
+            out.f32(self.service_next[i])
+        out.u32(UInt32(len(self.pending_services)))
+        for i in range(len(self.pending_services)):
+            out.integer(self.pending_services[i])
+
+    @staticmethod
+    def read_bin(mut reader: BlobReader) raises -> BtExecutionState:
+        var st = BtExecutionState()
+        st.time_s = reader.f32()
+        st.running_node = reader.integer()
+        var n_nr = Int(reader.u32())
+        if reader.failed or n_nr < 0 or n_nr > 65536:
+            raise Error("BtExecutionState: invalid node_running count")
+        st.node_running = List[Bool](capacity=n_nr)
+        for _ in range(n_nr):
+            st.node_running.append(reader.boolean())
+        st.active_action_id = reader.integer()
+        st.last_aborted_node = reader.integer()
+        st.last_aborted_action_id = reader.integer()
+        st.aborts_triggered = reader.integer()
+        var n_cd = Int(reader.u32())
+        if reader.failed or n_cd < 0 or n_cd > 65536:
+            raise Error("BtExecutionState: invalid cooldown count")
+        st.cooldown_ready_at = List[Float32](capacity=n_cd)
+        for _ in range(n_cd):
+            st.cooldown_ready_at.append(reader.f32())
+        var n_as = Int(reader.u32())
+        if reader.failed or n_as < 0 or n_as > 65536:
+            raise Error("BtExecutionState: invalid action_statuses count")
+        st.action_statuses = List[UInt8](capacity=n_as)
+        for _ in range(n_as):
+            st.action_statuses.append(reader.u8())
+        var n_ae = Int(reader.u32())
+        if reader.failed or n_ae < 0 or n_ae > 65536:
+            raise Error("BtExecutionState: invalid action_exec_counts count")
+        st.action_exec_counts = List[Int](capacity=n_ae)
+        for _ in range(n_ae):
+            st.action_exec_counts.append(reader.integer())
+        var n_nt = Int(reader.u32())
+        if reader.failed or n_nt < 0 or n_nt > 65536:
+            raise Error("BtExecutionState: invalid node_timer count")
+        st.node_timer = List[Float32](capacity=n_nt)
+        for _ in range(n_nt):
+            st.node_timer.append(reader.f32())
+        var n_nc = Int(reader.u32())
+        if reader.failed or n_nc < 0 or n_nc > 65536:
+            raise Error("BtExecutionState: invalid node_counter count")
+        st.node_counter = List[Int](capacity=n_nc)
+        for _ in range(n_nc):
+            st.node_counter.append(reader.integer())
+        var n_sn = Int(reader.u32())
+        if reader.failed or n_sn < 0 or n_sn > 65536:
+            raise Error("BtExecutionState: invalid service_next count")
+        st.service_next = List[Float32](capacity=n_sn)
+        for _ in range(n_sn):
+            st.service_next.append(reader.f32())
+        var n_ps = Int(reader.u32())
+        if reader.failed or n_ps < 0 or n_ps > 65536:
+            raise Error("BtExecutionState: invalid pending_services count")
+        st.pending_services = List[Int](capacity=n_ps)
+        for _ in range(n_ps):
+            st.pending_services.append(reader.integer())
+        if reader.failed:
+            raise Error("BtExecutionState: truncated blob")
+        return st^
+
     def set_action_status(mut self, action_id: Int, status: UInt8):
         if action_id < 0:
             return
@@ -1269,7 +1363,7 @@ struct BehaviorTreeComponent(SerializableComponent):
     comptime STORAGE_MODE: Int = STORAGE_TABLE
     comptime SCHEMA_NAME: StaticString = "BehaviorTreeComponent"
     comptime SCHEMA_FOURCC: UInt32 = fourcc("AIBT")
-    comptime SCHEMA_VERSION: Int = 2
+    comptime SCHEMA_VERSION: Int = 3
 
     var tree: BehaviorTree
     var blackboard: Blackboard
@@ -1378,6 +1472,22 @@ struct BehaviorTreeComponent(SerializableComponent):
         out.boolean(self.enabled)
         out.f32(self.tick_interval_sec)
         out.f32(self.accum_sec)
+        # 5. v3 extension: timers, repeat counters, service schedule, pending services & subtree names
+        out.u32(UInt32(len(self.state.node_timer)))
+        for i in range(len(self.state.node_timer)):
+            out.f32(self.state.node_timer[i])
+        out.u32(UInt32(len(self.state.node_counter)))
+        for i in range(len(self.state.node_counter)):
+            out.integer(self.state.node_counter[i])
+        out.u32(UInt32(len(self.state.service_next)))
+        for i in range(len(self.state.service_next)):
+            out.f32(self.state.service_next[i])
+        out.u32(UInt32(len(self.state.pending_services)))
+        for i in range(len(self.state.pending_services)):
+            out.integer(self.state.pending_services[i])
+        out.u32(UInt32(len(self.tree.subtree_names)))
+        for i in range(len(self.tree.subtree_names)):
+            out.text(self.tree.subtree_names[i])
 
     @staticmethod
     def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
@@ -1501,6 +1611,37 @@ struct BehaviorTreeComponent(SerializableComponent):
         out.enabled = reader.boolean()
         out.tick_interval_sec = reader.f32()
         out.accum_sec = reader.f32()
+        if version >= 3:
+            var n_nt = Int(reader.u32())
+            if reader.failed or n_nt < 0 or n_nt > 65536:
+                raise Error("BehaviorTreeComponent: invalid node_timer count")
+            out.state.node_timer = List[Float32](capacity=n_nt)
+            for _ in range(n_nt):
+                out.state.node_timer.append(reader.f32())
+            var n_nc = Int(reader.u32())
+            if reader.failed or n_nc < 0 or n_nc > 65536:
+                raise Error("BehaviorTreeComponent: invalid node_counter count")
+            out.state.node_counter = List[Int](capacity=n_nc)
+            for _ in range(n_nc):
+                out.state.node_counter.append(reader.integer())
+            var n_sn = Int(reader.u32())
+            if reader.failed or n_sn < 0 or n_sn > 65536:
+                raise Error("BehaviorTreeComponent: invalid service_next count")
+            out.state.service_next = List[Float32](capacity=n_sn)
+            for _ in range(n_sn):
+                out.state.service_next.append(reader.f32())
+            var n_ps = Int(reader.u32())
+            if reader.failed or n_ps < 0 or n_ps > 65536:
+                raise Error("BehaviorTreeComponent: invalid pending_services count")
+            out.state.pending_services = List[Int](capacity=n_ps)
+            for _ in range(n_ps):
+                out.state.pending_services.append(reader.integer())
+            var n_st = Int(reader.u32())
+            if reader.failed or n_st < 0 or n_st > 4096:
+                raise Error("BehaviorTreeComponent: invalid subtree_names count")
+            out.tree.subtree_names = List[String](capacity=n_st)
+            for _ in range(n_st):
+                out.tree.subtree_names.append(reader.text())
         if reader.failed:
             raise Error("BehaviorTreeComponent: truncated tail")
         return out^

@@ -56,6 +56,8 @@ from flint.physics.ccd import (
     swept_sphere_moving_sphere,
     swept_sphere_obb,
 )
+from flint.physics.rca_ccd import swept_hull_rca
+from flint.physics.articulation import FeatherstoneArticulation, Vec3d
 from flint.physics.shapes_v5 import (
     CompoundChild,
     CompoundShape,
@@ -117,17 +119,24 @@ from flint.physics.events import (
 from flint.physics.water import (
     NO_WATER,
     RHO_SEAWATER_SI,
+    ShallowWaterGrid,
     eval_sphere_buoyancy_drag,
     eval_box_buoyancy_drag,
+    eval_polyhedron_buoyancy_drag,
+    eval_polyhedron_buoyancy_shallow_water,
 )
+from flint.physics.wind_mirror import WindMirrorBuffer
 from flint.physics.forces import (
     ForceWorld,
     TARGET_FORCE,
     TARGET_VELOCITY,
     TARGET_RADIAL,
+    TARGET_CURRENT,
     TARGET_KILL,
+    TARGET_WAKE,
     TARGET_WATER,
     MAX_FIELD_RATE,
+    cell_fill,
 )
 from flint.physics.vehicle import VehicleChassis
 from flint.physics.aero6dof import (
@@ -135,12 +144,18 @@ from flint.physics.aero6dof import (
     Aero6DofControls,
     Aero6DofState,
     eval_aero6dof_forces,
+    step_aero6dof,
 )
 from flint.physics.xpbd import (
     ParticleChain,
     ParticleMesh,
     ChainCollider,
     RigidAttachment,
+)
+from flint.physics.xpbd_tear import (
+    TearableCloth,
+    TearableGrappleRope,
+    TetMesh,
 )
 from flint.anim.ragdoll import ArticulatedRagdoll, SETTLE_SPEED
 
@@ -1201,6 +1216,16 @@ struct PhysicsWorld(Resource, Movable):
     var aero_bodies: List[AeroBodyEntry]
     var xpbd_chains: List[XpbdChainEntry]
     var xpbd_meshes: List[XpbdMeshEntry]
+    var tear_cloths: List[TearableCloth]
+    var tear_ropes: List[TearableGrappleRope]
+    var tet_meshes: List[TetMesh]
+    var articulations: List[FeatherstoneArticulation]
+    var shallow_water: ShallowWaterGrid
+    var shallow_water_enabled: Bool
+    var wind_mirror: WindMirrorBuffer
+    var aero_substeps: Int
+    var speculative_contacts_generated: Int
+    var last_solve_result: SolveResult
     var ragdolls: List[_HostedRagdoll]
     # Persisted per-tick solver & broadphase scratch + O(island) wake index
     var solver_bodies: SolverBodies
@@ -1277,6 +1302,16 @@ struct PhysicsWorld(Resource, Movable):
         self.aero_bodies = List[AeroBodyEntry]()
         self.xpbd_chains = List[XpbdChainEntry]()
         self.xpbd_meshes = List[XpbdMeshEntry]()
+        self.tear_cloths = List[TearableCloth]()
+        self.tear_ropes = List[TearableGrappleRope]()
+        self.tet_meshes = List[TetMesh]()
+        self.articulations = List[FeatherstoneArticulation]()
+        self.shallow_water = ShallowWaterGrid(16, 16, 1.0, -8.0, -8.0, 0.0, 3.0)
+        self.shallow_water_enabled = False
+        self.wind_mirror = WindMirrorBuffer()
+        self.aero_substeps = 4
+        self.speculative_contacts_generated = 0
+        self.last_solve_result = SolveResult()
         self.ragdolls = List[_HostedRagdoll]()
         self.solver_bodies = SolverBodies()
         self.solver_workspace = SolverWorkspace()
@@ -2370,7 +2405,32 @@ struct PhysicsWorld(Resource, Movable):
             if has_wind:
                 eff_ctrl.wind_vel = eff_ctrl.wind_vel + self.force_world.wind_at(b.pos)
 
-            var ft = eval_aero6dof_forces(entry.state, entry.config, eff_ctrl, dt)
+            # Substepped 6DOF aerodynamic force/torque integration (`aero_substeps`, default 4)
+            var n_aero_sub = max(1, min(16, self.aero_substeps))
+            var sub_dt = dt / Float32(n_aero_sub)
+            var sim_st = entry.state
+            var f_sum = Vec3()
+            var tau_b_sum = Vec3()
+            for _ in range(n_aero_sub):
+                var ft = eval_aero6dof_forces(sim_st, entry.config, eff_ctrl, sub_dt)
+                f_sum = f_sum + ft[0]
+                tau_b_sum = tau_b_sum + ft[1]
+                step_aero6dof(sim_st, entry.config, eff_ctrl, sub_dt, 1)
+            entry.state.current_mass = sim_st.current_mass
+            entry.state.current_inertia = sim_st.current_inertia
+            entry.state.morph_u = sim_st.morph_u
+            entry.state.fuel_mass = sim_st.fuel_mass
+            entry.state.mach = sim_st.mach
+            entry.state.alpha_rad = sim_st.alpha_rad
+            entry.state.beta_rad = sim_st.beta_rad
+            entry.state.dynamic_pressure = sim_st.dynamic_pressure
+            entry.state.cl = sim_st.cl
+            entry.state.cd = sim_st.cd
+            entry.state.cd_wave = sim_st.cd_wave
+            entry.state.ge_lift_factor = sim_st.ge_lift_factor
+            var inv_sub = Float32(1.0) / Float32(n_aero_sub)
+            var avg_f = f_sum * inv_sub
+            var avg_tau_b = tau_b_sum * inv_sub
             var m = max(Float32(10.0), entry.state.current_mass)
             b.mass = m
             b.inv_mass = Float32(1.0) / m
@@ -2379,10 +2439,44 @@ struct PhysicsWorld(Resource, Movable):
                 max(Float32(1.0), entry.state.current_inertia.y),
                 max(Float32(1.0), entry.state.current_inertia.z),
             )
-            b.force_accum = b.force_accum + ft[0] + Vec3(0.0, -eff_ctrl.gravity * m, 0.0)
-            b.torque_accum = b.torque_accum + b.rot.rotate(ft[1])
+            b.force_accum = b.force_accum + avg_f + Vec3(0.0, -eff_ctrl.gravity * m, 0.0)
+            b.torque_accum = b.torque_accum + b.rot.rotate(avg_tau_b)
             if not b.awake:
                 self.wake(slot)
+
+    # =========================================================================
+    # Flint v6: Featherstone Articulations, Tearable Deformables, Shallow Water & Wind Mirror
+    # =========================================================================
+
+    def add_articulation(mut self, var art: FeatherstoneArticulation) -> Int:
+        var idx = len(self.articulations)
+        self.articulations.append(art^)
+        return idx
+
+    def add_tearable_cloth(mut self, var cloth: TearableCloth) -> Int:
+        var idx = len(self.tear_cloths)
+        self.tear_cloths.append(cloth^)
+        return idx
+
+    def add_tearable_rope(mut self, var rope: TearableGrappleRope) -> Int:
+        var idx = len(self.tear_ropes)
+        self.tear_ropes.append(rope^)
+        return idx
+
+    def add_tet_mesh(mut self, var mesh: TetMesh) -> Int:
+        var idx = len(self.tet_meshes)
+        self.tet_meshes.append(mesh^)
+        return idx
+
+    def enable_shallow_water(mut self, var grid: ShallowWaterGrid):
+        self.shallow_water = grid^
+        self.shallow_water_enabled = True
+        self.water_enabled = True
+        self.water_level = self.shallow_water.base_level
+
+    def bake_wind_mirror(mut self, origin: Vec3 = Vec3()):
+        """Bakes `self.force_world.wind` into the 16x8x16 GPU staging buffer (`wind_mirror`)."""
+        self.wind_mirror.bake_from_wind_field(self.force_world.wind, origin, self.tick)
 
     # =========================================================================
     # F12: Two-Way XPBD Cloth/Chain Integration
@@ -5337,7 +5431,10 @@ struct PhysicsWorld(Resource, Movable):
             var axis = Vec3()
             var angle = Float32(0)
             var angular_travel = Float32(0)
-            if self.bodies[i].shape >= BODY_SHAPE_CAPSULE and self.bodies[i].shape <= BODY_SHAPE_CONVEX_HULL:
+            if (
+                (self.bodies[i].shape >= BODY_SHAPE_CAPSULE and self.bodies[i].shape <= BODY_SHAPE_CONVEX_HULL)
+                or self.bodies[i].shape == BODY_SHAPE_COMPOUND
+            ):
                 var speed = w_eff.length()
                 if speed > Float32(1.0e-6):
                     var steps = Float32(max(1, min(64, self.settings.substeps)))
@@ -5392,6 +5489,42 @@ struct PhysicsWorld(Resource, Movable):
                 ) else -(self.gravity * self.bodies[slot].gravity_scale)
                 var target_delta = (self.bodies[slot].linear_vel + Vec3(Float32(0.0), tgt_gy, Float32(0.0)) * dt) * dt if target_awake else Vec3()
                 if angular_fast:
+                    # Bilateral zero-alloc Rotational Conservative Advancement for rotating ConvexHull pairs
+                    if (
+                        self.bodies[i].shape == BODY_SHAPE_CONVEX_HULL
+                        and target_shape == BODY_SHAPE_CONVEX_HULL
+                        and self.bodies[i].shape_index >= 0
+                        and self.bodies[i].shape_index < len(self.hulls)
+                        and self.bodies[slot].shape_index >= 0
+                        and self.bodies[slot].shape_index < len(self.hulls)
+                    ):
+                        var rca = swept_hull_rca(
+                            self.hulls[self.bodies[i].shape_index],
+                            self.bodies[i].pos,
+                            self.bodies[i].rot,
+                            v_eff,
+                            w_eff,
+                            self.hulls[self.bodies[slot].shape_index],
+                            self.bodies[slot].pos,
+                            self.bodies[slot].rot,
+                            target_delta * (Float32(1.0) / max(Float32(1.0e-5), dt)),
+                            self.bodies[slot].angular_vel if target_awake else Vec3(),
+                            dt,
+                        )
+                        if rca.hit and rca.toi < best_toi:
+                            best_toi = rca.toi
+                            best_slot = slot
+                            best_target_delta = target_delta
+                            angular_clamp = True
+                            angular_hit = SceneCastHit()
+                            angular_hit.hit = True
+                            angular_hit.fraction = rca.toi
+                            angular_hit.distance = rca.toi * step_vec.length()
+                            angular_hit.point = rca.point
+                            angular_hit.normal = rca.normal
+                            angular_hit.body_id = self.bodies[slot].id
+                            angular_hit.body_slot = slot
+                        continue
                     var angular: SceneCastHit
                     if target_shape <= BODY_SHAPE_CONVEX_HULL:
                         angular = self._cast_angular_ccd(i, slot, step_vec, axis, angle, angular_travel, best_toi, target_delta)
@@ -5405,6 +5538,30 @@ struct PhysicsWorld(Resource, Movable):
                         angular_hit = angular
                     continue
                 if not linear_fast:
+                    continue
+                # Continuous swept-hull vs static BVH8 mesh cast
+                if (
+                    self.bodies[i].shape == BODY_SHAPE_CONVEX_HULL
+                    and target_shape == BODY_SHAPE_MESH_BVH8
+                    and self.bodies[i].shape_index >= 0
+                    and self.bodies[i].shape_index < len(self.hulls)
+                    and self.bodies[slot].shape_index >= 0
+                    and self.bodies[slot].shape_index < len(self.meshes)
+                ):
+                    var sh = self.meshes[self.bodies[slot].shape_index].sweep_convex(
+                        self.hulls[self.bodies[i].shape_index],
+                        self.bodies[i].pos,
+                        self.bodies[i].rot,
+                        step_vec - target_delta,
+                        best_toi,
+                    )
+                    if sh.hit and sh.toi < best_toi:
+                        best_toi = sh.toi
+                        best_normal = sh.normal
+                        best_point = sh.point
+                        best_target_delta = target_delta
+                        best_slot = slot
+                        angular_clamp = False
                     continue
                 var hit = self._cast_ccd_body(i, slot, step_vec - target_delta, best_toi)
                 if hit.hit and hit.fraction < best_toi:
@@ -5433,10 +5590,10 @@ struct PhysicsWorld(Resource, Movable):
                     if shifted_tgt:
                         self.bodies[best_slot].pos = tgt_p0
                 if best_toi > Float32(0.05):
-                    # Mid/late-frame advance already consumed meaningful motion this tick.
+                    # Mid/late-frame advance already consumed the impact fraction this tick;
+                    # post-impact impulse velocity integrates cleanly on the next tick.
                     ccd_pos_scale[i] = Float32(0.0)
                 else:
-                    # Early TOI: preserve a safe positive remaining fraction so the body cannot freeze permanently.
                     var rem_frac = max(Float32(0.0), Float32(1.0) - best_toi)
                     var v_post_len = self.bodies[i].linear_vel.length()
                     var w_post_len = self.bodies[i].angular_vel.length()
@@ -5932,8 +6089,19 @@ struct PhysicsWorld(Resource, Movable):
                 if self.bodies[row_a].is_static and self.bodies[row_b].is_static:
                     continue
                 var before_m = len(raw_manifolds)
-                self._collide_pair_into(row_a, row_b, raw_manifolds, SPECULATIVE_DISTANCE)
+                # Velocity-expanded speculative margin fed directly into solver_manifolds
+                var rel_v = self.bodies[row_a].linear_vel - self.bodies[row_b].linear_vel
+                var rel_ang = (
+                    self.bodies[row_a].angular_vel.length() * self.bodies[row_a].radius
+                    + self.bodies[row_b].angular_vel.length() * self.bodies[row_b].radius
+                )
+                var vel_spec = min(Float32(0.25), (rel_v.length() + rel_ang) * step_dt * Float32(0.5))
+                var eff_spec = max(SPECULATIVE_DISTANCE, vel_spec)
+                self._collide_pair_into(row_a, row_b, raw_manifolds, eff_spec)
                 if len(raw_manifolds) > before_m:
+                    for mi in range(before_m, len(raw_manifolds)):
+                        if raw_manifolds[mi].count > 0 and raw_manifolds[mi].p0.depth < Float32(0.0):
+                            self.speculative_contacts_generated += 1
                     if not self.bodies[row_a].is_static and not self.bodies[row_a].awake:
                         self.wake(row_a)
                     if not self.bodies[row_b].is_static and not self.bodies[row_b].awake:
@@ -6128,6 +6296,24 @@ struct PhysicsWorld(Resource, Movable):
                         self.time_s, self.water_level, self.fluid_density, self.gravity,
                         use_waves=self.water_use_waves,
                     )
+                    if b.shape == BODY_SHAPE_CONVEX_HULL and b.shape_index >= 0 and b.shape_index < len(self.hulls):
+                        if self.shallow_water_enabled:
+                            bw = eval_polyhedron_buoyancy_shallow_water(
+                                self.hulls[b.shape_index], b.pos, b.rot, b.linear_vel, b.angular_vel,
+                                self.shallow_water, self.fluid_density, self.gravity,
+                            )
+                        else:
+                            bw = eval_polyhedron_buoyancy_drag(
+                                self.hulls[b.shape_index], b.pos, b.rot, b.linear_vel, b.angular_vel,
+                                self.water_level, Vec3(), self.fluid_density, self.gravity,
+                            )
+                    elif self.shallow_water_enabled:
+                        var sw_sample = self.shallow_water.sample_surface(b.pos.x, b.pos.z)
+                        bw = eval_box_buoyancy_drag(
+                            b.pos, b.rot, he_b, b.linear_vel - sw_sample[2], b.angular_vel,
+                            self.time_s, sw_sample[0], self.fluid_density, self.gravity,
+                            use_waves=False,
+                        )
                     if bw.submerged_fraction > Float32(0.0):
                         ext_f = ext_f + bw.force
                         ext_tau = ext_tau + bw.torque
@@ -6135,6 +6321,8 @@ struct PhysicsWorld(Resource, Movable):
                         cur_water_id = 0
                         cur_eta = bw.surface_eta
                         has_field = True
+                        if self.shallow_water_enabled and b.linear_vel.length_squared() > Float32(0.04):
+                            self.shallow_water.add_wake_impulse(b.pos.x, b.pos.z, b.linear_vel, max(Float32(0.6), b.radius), Float32(0.12))
 
             for vi in range(len(self.force_world.volumes)):
                 ref vol = self.force_world.volumes[vi]
@@ -6157,13 +6345,42 @@ struct PhysicsWorld(Resource, Movable):
                     if d_len > Float32(1.0e-5):
                         ext_f = ext_f + d_rad * ((vol.strength * w * b.mass) / d_len)
                         has_field = True
+                elif vol.target == TARGET_CURRENT:
+                    # River / ocean current flow target weighted by cell_fill & volume weight
+                    var cf = cell_fill(vol, b.pos, max(Float32(0.25), b.radius * Float32(2.0)))
+                    var eff_w = max(w, cf)
+                    var r_cur = min(MAX_FIELD_RATE, max(vol.rate, vol.drag) * eff_w)
+                    drag_target_sum = drag_target_sum + vol.vector * r_cur
+                    drag_rate += r_cur
+                    has_field = True
+                elif vol.target == TARGET_WAKE:
+                    # Wake zone: inject body wake into ShallowWaterGrid and apply radial/directional wake push
+                    var r_wk = min(MAX_FIELD_RATE, max(Float32(0.5), vol.rate) * w)
+                    drag_target_sum = drag_target_sum + vol.vector * r_wk
+                    drag_rate += r_wk
+                    if self.shallow_water_enabled:
+                        self.shallow_water.add_wake_impulse(
+                            b.pos.x, b.pos.z, b.linear_vel + vol.vector, max(Float32(1.0), b.radius * Float32(2.0)), Float32(0.2 * w)
+                        )
+                    has_field = True
                 elif vol.target == TARGET_WATER:
                     var surf_y = vol.surface()
+                    var vol_rho = self.fluid_density * (vol.density / Float32(1.6))
                     var bw = eval_box_buoyancy_drag(
                         b.pos, b.rot, b.half_extents, b.linear_vel, b.angular_vel,
-                        self.time_s, surf_y, self.fluid_density * (vol.density / Float32(1.6)),
+                        self.time_s, surf_y, vol_rho,
                         self.gravity, use_waves=False,
                     )
+                    if b.shape == BODY_SHAPE_CONVEX_HULL and b.shape_index >= 0 and b.shape_index < len(self.hulls):
+                        bw = eval_polyhedron_buoyancy_drag(
+                            self.hulls[b.shape_index], b.pos, b.rot, b.linear_vel, b.angular_vel,
+                            surf_y, vol.vector, vol_rho, self.gravity,
+                        )
+                    elif b.shape == BODY_SHAPE_SPHERE:
+                        bw = eval_sphere_buoyancy_drag(
+                            b.pos, b.radius, b.linear_vel, b.angular_vel,
+                            self.time_s, surf_y, vol_rho, self.gravity, use_waves=False,
+                        )
                     if bw.submerged_fraction > Float32(0.0):
                         ext_f = ext_f + bw.force
                         ext_tau = ext_tau + bw.torque
@@ -6241,9 +6458,47 @@ struct PhysicsWorld(Resource, Movable):
                     sbodies.tvz[si] = tv.z
                 sbodies.arate[si] = min(MAX_FIELD_RATE, ang_drag_rate)
 
-        # 5b. Two-way XPBD chains & cloth meshes (pre-solve so velocity impulses integrate on this tick)
+        # 5b. Closed-loop substepped XPBD chains, meshes, tearable cloth/ropes, Neo-Hookean TetMeshes,
+        # Featherstone articulations, and 2D shallow-water heightfield
         if len(self.xpbd_chains) > 0 or len(self.xpbd_meshes) > 0:
             self._step_xpbd_post_sbodies(step_dt, row_to_solver, sbodies)
+        if len(self.tear_cloths) > 0 or len(self.tear_ropes) > 0 or len(self.tet_meshes) > 0:
+            var n_sub = max(1, min(16, self.settings.substeps))
+            var sub_h = step_dt / Float32(n_sub)
+            var empty_colliders = List[ChainCollider]()
+            var empty_atts = List[RigidAttachment]()
+            var wind_sample = self.force_world.wind_at(Vec3()) if (
+                len(self.force_world.wind.sources) > 0 or len(self.force_world.wind.vorticles) > 0
+            ) else Vec3()
+            for sub in range(n_sub):
+                var sub_t = Float32(sub) * sub_h
+                for ci in range(len(self.tear_cloths)):
+                    # Map persistent body_id -> solver_body on RigidAttachments
+                    for ri in range(len(self.tear_cloths[ci].rigid_attachments)):
+                        var bid = self.tear_cloths[ci].rigid_attachments[ri].body_id
+                        if bid >= 0:
+                            var slot = self.find_slot_by_id(bid)
+                            if slot >= 0 and slot < len(row_to_solver):
+                                self.tear_cloths[ci].rigid_attachments[ri].solver_body = row_to_solver[slot]
+                    _ = self.tear_cloths[ci].step_coupled_substep(sub_h, sub_t, wind_sample, empty_colliders, sbodies, 3)
+                for ri in range(len(self.tear_ropes)):
+                    _ = self.tear_ropes[ri].step_coupled_substep(sub_h, sub_t, wind_sample, empty_colliders, empty_atts, sbodies, 3)
+                for ti in range(len(self.tet_meshes)):
+                    for ai in range(len(self.tet_meshes[ti].attachments)):
+                        var bid = self.tet_meshes[ti].attachments[ai].body_id
+                        if bid >= 0:
+                            var slot = self.find_slot_by_id(bid)
+                            if slot >= 0 and slot < len(row_to_solver):
+                                self.tet_meshes[ti].attachments[ai].solver_body = row_to_solver[slot]
+                    self.tet_meshes[ti].step_substep(sub_h, sub_t, empty_colliders, sbodies, 3)
+        if self.shallow_water_enabled:
+            var wind_sw = self.force_world.wind_at(Vec3(self.shallow_water.origin_x, self.shallow_water.base_level, self.shallow_water.origin_z))
+            self.shallow_water.step(step_dt, wind_sw, 2)
+        if len(self.articulations) > 0:
+            var grav_d = Vec3d(0.0, -Float64(self.gravity), 0.0)
+            var n_sub = max(1, min(16, self.settings.substeps))
+            for ai in range(len(self.articulations)):
+                self.articulations[ai].step(Float64(step_dt), grav_d, substeps=n_sub)
 
         # 6. Convert narrowphase ContactManifolds into solver Manifolds (explicit A->B to B->A normal negation!)
         var solver_manifolds = List[Manifold]()
@@ -6601,6 +6856,7 @@ struct PhysicsWorld(Resource, Movable):
             if slot_a >= 0:
                 self.wake(slot_a)
             self.events.append(PhysicsEvent(EVENT_JOINT_BREAK, j.id, j.body_b, break_pt))
+        self.last_solve_result = solve_res^
 
         for bi in range(len(broken_s6)):
             var s6i = broken_s6[bi]

@@ -10,7 +10,7 @@ from std.collections import List
 from std.math import sqrt, min, max, abs
 from flint.core.math import Vec3
 from flint.core.transform import Quat
-from flint.physics.narrowphase import ConvexHull, collide_convex_convex
+from flint.physics.narrowphase import ConvexHull, collide_convex_convex, gjk_distance_convex_convex
 
 
 @fieldwise_init
@@ -557,56 +557,77 @@ def gjk_closest_points(
     hull_a: ConvexHull, pos_a: Vec3, rot_a: Quat,
     hull_b: ConvexHull, pos_b: Vec3, rot_b: Quat,
 ) -> Tuple[Bool, Vec3, Vec3, Float32]:
-    """Computes closest points `(overlapping, pt_a, pt_b, distance)` between two ConvexHulls."""
-    if len(hull_a.vertices) == 0 or len(hull_b.vertices) == 0:
-        return (False, pos_a, pos_b, Float32(1.0e30))
+    """Zero-allocation GJK closest points `(overlapping, pt_a, pt_b, distance)` between two ConvexHulls."""
+    var r = gjk_distance_convex_convex(hull_a, pos_a, rot_a, hull_b, pos_b, rot_b)
+    return (r.overlapping, r.point_a, r.point_b, r.distance)
 
-    var dir = pos_b - pos_a
-    if dir.length_squared() < Float32(1.0e-8):
-        dir = Vec3(1.0, 0.0, 0.0)
-    var sa0 = hull_a.support(dir, pos_a, rot_a)
-    var sb0 = hull_b.support(-dir, pos_b, rot_b)
-    var simplex = List[_GjkVert](capacity=4)
-    simplex.append(_GjkVert(sb0 - sa0, sa0, sb0))
 
-    var v = simplex[0].v
-    var ca = sa0
-    var cb = sb0
+def _quat_step_ang(q0: Quat, omega: Vec3, t: Float32) -> Quat:
+    var w = omega * t
+    var theta = w.length()
+    if theta < Float32(1.0e-7):
+        return q0
+    var axis = w * (Float32(1.0) / theta)
+    var dq = Quat.from_axis_angle(axis, theta)
+    return (dq * q0).normalized()
 
-    for _ in range(32):
-        var d2 = v.length_squared()
-        if d2 <= Float32(1.0e-10):
-            return (True, ca, cb, Float32(0.0))
 
-        # Support of C = B - A in direction -v (toward origin): max_{b in B, a in A} (b - a) . (-v)
-        # = support_B(-v) - support_A(+v)
-        var sa = hull_a.support(v, pos_a, rot_a)
-        var sb = hull_b.support(-v, pos_b, rot_b)
-        var w = sb - sa
+def swept_convex_cast_rotating(
+    hull_a: ConvexHull,
+    pos_a0: Vec3,
+    rot_a0: Quat,
+    vel_a: Vec3,
+    omega_a: Vec3,
+    hull_b: ConvexHull,
+    pos_b0: Vec3,
+    rot_b0: Quat,
+    vel_b: Vec3,
+    omega_b: Vec3,
+    dt: Float32 = Float32(1.0),
+) -> CcdHit:
+    """Zero-allocation bilateral Rotational Conservative Advancement (RCA) swept cast
+    where BOTH `hull_a` and `hull_b` translate and rotate over `[0, dt]`."""
+    if len(hull_a.vertices) == 0 or len(hull_b.vertices) == 0 or dt <= Float32(0.0):
+        return CcdHit()
+    var r_a = Float32(0.0)
+    for i in range(len(hull_a.vertices)):
+        var l2 = hull_a.vertices[i].length_squared()
+        if l2 > r_a:
+            r_a = l2
+    r_a = sqrt(r_a)
+    var r_b = Float32(0.0)
+    for i in range(len(hull_b.vertices)):
+        var l2 = hull_b.vertices[i].length_squared()
+        if l2 > r_b:
+            r_b = l2
+    r_b = sqrt(r_b)
 
-        # Optimality gap: v . (v - w) <= tol
-        var gap = d2 - v.dot(w)
-        if gap <= Float32(1.0e-6) * max(Float32(1.0), d2):
-            return (False, ca, cb, sqrt(d2))
-
-        var duplicate = False
-        for k in range(len(simplex)):
-            if (simplex[k].v - w).length_squared() < Float32(1.0e-10):
-                duplicate = True
-                break
-        if duplicate:
-            return (False, ca, cb, sqrt(d2))
-
-        simplex.append(_GjkVert(w, sa, sb))
-        var red = _reduce_gjk_simplex(simplex)
-        if red[3]:
-            return (True, red[1], red[2], Float32(0.0))
-        v = red[0]
-        ca = red[1]
-        cb = red[2]
-
-    var dist = v.length()
-    return (dist <= Float32(1.0e-5), ca, cb, dist)
+    var rel_vel = vel_a - vel_b
+    var rot_bound = omega_a.length() * r_a + omega_b.length() * r_b
+    var t = Float32(0.0)
+    var hit_n = _safe_norm(-rel_vel)
+    for _ in range(48):
+        var t_sec = t * dt
+        var pa = pos_a0 + vel_a * t_sec
+        var pb = pos_b0 + vel_b * t_sec
+        var qa = _quat_step_ang(rot_a0, omega_a, t_sec)
+        var qb = _quat_step_ang(rot_b0, omega_b, t_sec)
+        var gjk = gjk_distance_convex_convex(hull_a, pa, qa, hull_b, pb, qb)
+        if gjk.overlapping or gjk.distance <= Float32(2.0e-4):
+            var n_out = hit_n
+            if not gjk.overlapping and gjk.distance > Float32(1.0e-6):
+                n_out = -gjk.normal_a_to_b
+            return CcdHit(True, t, (gjk.point_a + gjk.point_b) * Float32(0.5), n_out)
+        var n_ab = gjk.normal_a_to_b
+        var v_close = rel_vel.dot(n_ab) + rot_bound
+        if v_close <= Float32(1.0e-6):
+            return CcdHit()
+        var step_t = (gjk.distance / v_close) / dt
+        t += max(step_t, Float32(1.0e-4))
+        hit_n = -n_ab
+        if t > Float32(1.0):
+            return CcdHit()
+    return CcdHit()
 
 
 def swept_convex_cast(

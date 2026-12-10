@@ -27,6 +27,7 @@ from flint.nav.navmesh import (
     NavMeshConfig,
     NavPath,
     NavPoly,
+    NavTile,
     OFFMESH_CLIMB,
     OFFMESH_DROP,
     OFFMESH_JUMP,
@@ -388,15 +389,10 @@ struct _TileRebuildCtx(Movable):
         self.tile_pad = tile_pad
 
 
-def _worker_rebuild_tile(ctx_addr: Int, chunk_idx: Int):
-    ref ctx = Pointer[_TileRebuildCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
-    ref items = Pointer[List[_TileBuildJobItem], MutAnyOrigin](unsafe_from_address=ctx.items_addr)[unsafe_offset=0]
-    if chunk_idx < 0 or chunk_idx >= len(items):
-        return
-    ref item = items[chunk_idx]
+def _rebuild_tile_item(mut item: _TileBuildJobItem, nav_cfg: NavMeshConfig):
     if len(item.tri_a) == 0:
         return
-    var local_nav = NavMesh.build_from_triangle_lists(item.tri_a, item.tri_b, item.tri_c, ctx.nav_cfg)
+    var local_nav = NavMesh.build_from_triangle_lists(item.tri_a, item.tri_b, item.tri_c, nav_cfg)
     var eps = Float32(0.05)
     for pi in range(len(local_nav.polys)):
         ref p = local_nav.polys[pi]
@@ -412,6 +408,14 @@ def _worker_rebuild_tile(ctx_addr: Int, chunk_idx: Int):
             cp.portal_left.clear()
             cp.portal_right.clear()
             item.out_polys.append(cp^)
+
+
+def _worker_rebuild_tile(ctx_addr: Int, chunk_idx: Int):
+    ref ctx = Pointer[_TileRebuildCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    ref items = Pointer[List[_TileBuildJobItem], MutAnyOrigin](unsafe_from_address=ctx.items_addr)[unsafe_offset=0]
+    if chunk_idx < 0 or chunk_idx >= len(items):
+        return
+    _rebuild_tile_item(items[chunk_idx], ctx.nav_cfg)
 
 
 def _probe_tile_parkour_links(
@@ -605,6 +609,9 @@ struct StreamingNavTileCache(Resource, Copyable, Movable):
     var total_breach_rebuilds: Int
     var max_breach_rebuild_frames: Int
     var last_rebuilt_this_frame: Int
+    var tile_poly_ids: List[List[Int]]
+    var incremental_patch_count: Int
+    var last_stitch_pair_checks: Int
 
     def __init__(out self, cfg: StreamingNavConfig = StreamingNavConfig()):
         self.cfg = cfg
@@ -622,6 +629,9 @@ struct StreamingNavTileCache(Resource, Copyable, Movable):
         self.total_breach_rebuilds = 0
         self.max_breach_rebuild_frames = 0
         self.last_rebuilt_this_frame = 0
+        self.tile_poly_ids = List[List[Int]]()
+        self.incremental_patch_count = 0
+        self.last_stitch_pair_checks = 0
 
     def tile_count(self) -> Int:
         return len(self.tiles)
@@ -943,94 +953,249 @@ struct StreamingNavTileCache(Resource, Copyable, Movable):
             picked.append(best_i)
         return picked^
 
-    def _stitch_into_navmesh(self, mut nav: NavMesh):
-        """Splices all cached tiles' polygons, walkable breach polygons, stitched inter/intra-tile
-        portals, and auto-generated `ParkourSolver` `OffMeshLink`s into `nav`."""
-        nav.polys.clear()
-        nav.poly_owner_tile.clear()
-        nav.off_mesh_links.clear()
+    @staticmethod
+    def _try_link_poly_pair(
+        mut nav: NavMesh,
+        i: Int,
+        j: Int,
+        max_dy: Float32,
+        edge_tol: Float32,
+    ):
+        if i == j or len(nav.polys[i].verts) < 3 or len(nav.polys[j].verts) < 3:
+            return
+        # Avoid duplicate neighbor entries
+        for k in range(len(nav.polys[i].neighbors)):
+            if nav.polys[i].neighbors[k] == j:
+                return
+        var ai = _poly_aabb_xz(nav.polys[i])
+        var aj = _poly_aabb_xz(nav.polys[j])
+        if not _aabb_overlap_xz(
+            ai[0] - edge_tol, ai[1] - edge_tol, ai[2] + edge_tol, ai[3] + edge_tol,
+            aj[0], aj[1], aj[2], aj[3],
+        ):
+            return
+        var linked = False
+        var ni = len(nav.polys[i].verts)
+        var nj = len(nav.polys[j].verts)
+        for ei in range(ni):
+            if linked:
+                break
+            var a0 = nav.polys[i].verts[ei]
+            var a1 = nav.polys[i].verts[(ei + 1) % ni]
+            for ej in range(nj):
+                var b0 = nav.polys[j].verts[ej]
+                var b1 = nav.polys[j].verts[(ej + 1) % nj]
+                var m = _edge_portal_match(a0, a1, b0, b1, max_dy, edge_tol)
+                if m[0]:
+                    nav.polys[i].neighbors.append(j)
+                    nav.polys[i].portal_left.append(m[1])
+                    nav.polys[i].portal_right.append(m[2])
+                    nav.polys[j].neighbors.append(i)
+                    nav.polys[j].portal_left.append(m[2])
+                    nav.polys[j].portal_right.append(m[1])
+                    linked = True
+                    break
+        if not linked and (
+            nav.polys[i].area == NAV_AREA_BREACH
+            or nav.polys[j].area == NAV_AREA_BREACH
+            or nav.polys[i].area == NAV_AREA_BRIDGE
+            or nav.polys[j].area == NAV_AREA_BRIDGE
+        ):
+            if abs(nav.polys[i].center.y - nav.polys[j].center.y) <= max_dy:
+                var ox0 = max(ai[0], aj[0])
+                var oz0 = max(ai[1], aj[1])
+                var ox1 = min(ai[2], aj[2])
+                var oz1 = min(ai[3], aj[3])
+                if ox1 >= ox0 - edge_tol and oz1 >= oz0 - edge_tol:
+                    var y_mid = (nav.polys[i].center.y + nav.polys[j].center.y) * Float32(0.5)
+                    var pl = Vec3(min(ox0, ox1), y_mid, min(oz0, oz1))
+                    var pr = Vec3(max(ox0, ox1), y_mid, max(oz0, oz1))
+                    if (pr - pl).length_squared() < Float32(0.01):
+                        var mid = (nav.polys[i].center + nav.polys[j].center) * Float32(0.5)
+                        pl = mid + Vec3(Float32(-0.3), Float32(0.0), Float32(0.0))
+                        pr = mid + Vec3(Float32(0.3), Float32(0.0), Float32(0.0))
+                    nav.polys[i].neighbors.append(j)
+                    nav.polys[i].portal_left.append(pl)
+                    nav.polys[i].portal_right.append(pr)
+                    nav.polys[j].neighbors.append(i)
+                    nav.polys[j].portal_left.append(pr)
+                    nav.polys[j].portal_right.append(pl)
+
+    @staticmethod
+    def _unlink_neighbor(mut p: NavPoly, dead_poly: Int):
+        var k = 0
+        while k < len(p.neighbors):
+            if p.neighbors[k] == dead_poly:
+                var last = len(p.neighbors) - 1
+                p.neighbors[k] = p.neighbors[last]
+                _ = p.neighbors.pop()
+                if k < len(p.portal_left) and last < len(p.portal_left):
+                    p.portal_left[k] = p.portal_left[last]
+                    _ = p.portal_left.pop()
+                if k < len(p.portal_right) and last < len(p.portal_right):
+                    p.portal_right[k] = p.portal_right[last]
+                    _ = p.portal_right.pop()
+            else:
+                k += 1
+
+    def _neighbor_tile_slots(self, slot: Int) -> List[Int]:
+        var out = List[Int]()
+        if slot < 0 or slot >= len(self.tiles):
+            return out^
+        var tx = self.tiles[slot].tx
+        var tz = self.tiles[slot].tz
+        var dxs = [-1, 1, 0, 0]
+        var dzs = [0, 0, -1, 1]
+        for k in range(4):
+            var nb = self.find_tile(tx + dxs[k], tz + dzs[k])
+            if nb >= 0:
+                out.append(nb)
+        return out^
+
+    def _splice_dirty_tiles_into_navmesh(
+        mut self,
+        dirty_slots: List[Int],
+        mut nav: NavMesh,
+    ):
+        """Incremental O(dirty_tiles) portal splicing: updates ONLY `dirty_slots` polygons
+        and re-stitches portals solely between each dirty tile and its <= 4 cardinal neighbors,
+        preserving intact tiles and `NavMesh.tiles` spatial indexing."""
+        var n_tiles = len(self.tiles)
+        var max_dy = nav.cfg.walkable_climb + Float32(0.55)
+        var edge_tol = max(Float32(0.35), nav.cfg.cell_size * Float32(1.75))
+
+        var can_incremental = (
+            len(nav.polys) > 0
+            and len(self.tile_poly_ids) == n_tiles
+            and len(dirty_slots) > 0
+            and len(dirty_slots) < n_tiles
+        )
+        var pair_checks = 0
+
+        if can_incremental:
+            var free_slots = List[Int]()
+            # 1. Unlink stale polygons of dirty tiles from their <= 4 neighbor tiles and recycle slots
+            for di in range(len(dirty_slots)):
+                var slot = dirty_slots[di]
+                if slot < 0 or slot >= n_tiles:
+                    continue
+                var nbs = self._neighbor_tile_slots(slot)
+                ref old_ids = self.tile_poly_ids[slot]
+                for oi in range(len(old_ids)):
+                    var dead_id = old_ids[oi]
+                    if dead_id >= 0 and dead_id < len(nav.polys):
+                        # Remove back-references from cardinal neighbor tiles
+                        for ni in range(len(nbs)):
+                            ref nb_ids = self.tile_poly_ids[nbs[ni]]
+                            for npi in range(len(nb_ids)):
+                                var n_pid = nb_ids[npi]
+                                if n_pid >= 0 and n_pid < len(nav.polys):
+                                    Self._unlink_neighbor(nav.polys[n_pid], dead_id)
+                        nav.polys[dead_id] = NavPoly()
+                        nav.poly_owner_tile[dead_id] = -1
+                        free_slots.append(dead_id)
+                self.tile_poly_ids[slot].clear()
+
+            # 2. Insert new polygons for dirty tiles reusing recycled slots first
+            for di in range(len(dirty_slots)):
+                var slot = dirty_slots[di]
+                if slot < 0 or slot >= n_tiles:
+                    continue
+                ref tile = self.tiles[slot]
+                for pi in range(len(tile.polys)):
+                    var p = tile.polys[pi].copy()
+                    p.neighbors.clear()
+                    p.portal_left.clear()
+                    p.portal_right.clear()
+                    var pid: Int
+                    if len(free_slots) > 0:
+                        pid = free_slots.pop()
+                        nav.polys[pid] = p^
+                        nav.poly_owner_tile[pid] = slot
+                    else:
+                        pid = len(nav.polys)
+                        nav.polys.append(p^)
+                        nav.poly_owner_tile.append(slot)
+                    self.tile_poly_ids[slot].append(pid)
+
+            # 3. Stitch ONLY intra-tile pairs and dirty-tile <-> <=4 cardinal neighbor pairs
+            for di in range(len(dirty_slots)):
+                var slot = dirty_slots[di]
+                if slot < 0 or slot >= n_tiles:
+                    continue
+                ref ids = self.tile_poly_ids[slot]
+                for a in range(len(ids)):
+                    for b in range(a + 1, len(ids)):
+                        pair_checks += 1
+                        Self._try_link_poly_pair(nav, ids[a], ids[b], max_dy, edge_tol)
+                var nbs = self._neighbor_tile_slots(slot)
+                for ni in range(len(nbs)):
+                    ref nb_ids = self.tile_poly_ids[nbs[ni]]
+                    for a in range(len(ids)):
+                        for b in range(len(nb_ids)):
+                            pair_checks += 1
+                            Self._try_link_poly_pair(nav, ids[a], nb_ids[b], max_dy, edge_tol)
+            self.incremental_patch_count += 1
+        else:
+            # Initial tile-indexed stitch (O(N) cardinal-neighbor stitching instead of O(N^2))
+            nav.polys.clear()
+            nav.poly_owner_tile.clear()
+            self.tile_poly_ids.clear()
+            for ti in range(n_tiles):
+                self.tile_poly_ids.append(List[Int]())
+                ref tile = self.tiles[ti]
+                for pi in range(len(tile.polys)):
+                    var p = tile.polys[pi].copy()
+                    p.neighbors.clear()
+                    p.portal_left.clear()
+                    p.portal_right.clear()
+                    var pid = len(nav.polys)
+                    nav.polys.append(p^)
+                    nav.poly_owner_tile.append(ti)
+                    self.tile_poly_ids[ti].append(pid)
+            for ti in range(n_tiles):
+                ref ids = self.tile_poly_ids[ti]
+                for a in range(len(ids)):
+                    for b in range(a + 1, len(ids)):
+                        pair_checks += 1
+                        Self._try_link_poly_pair(nav, ids[a], ids[b], max_dy, edge_tol)
+                var nbs = self._neighbor_tile_slots(ti)
+                for ni in range(len(nbs)):
+                    if nbs[ni] <= ti:
+                        continue
+                    ref nb_ids = self.tile_poly_ids[nbs[ni]]
+                    for a in range(len(ids)):
+                        for b in range(len(nb_ids)):
+                            pair_checks += 1
+                            Self._try_link_poly_pair(nav, ids[a], nb_ids[b], max_dy, edge_tol)
+
+        # Keep nav.tiles spatial buckets synchronized for O(tile) queries
         nav.tiles.clear()
+        for ti in range(n_tiles):
+            var nt = NavTile(self.tiles[ti].tx, self.tiles[ti].tz, 0, 0, 0, 0)
+            nt.poly_ids = self.tile_poly_ids[ti].copy()
+            nav.tiles.append(nt^)
         nav.tiles_x = 0
         nav.tiles_z = 0
 
-        var aabbs = List[Tuple[Float32, Float32, Float32, Float32]]()
-        for ti in range(len(self.tiles)):
-            ref tile = self.tiles[ti]
-            for pi in range(len(tile.polys)):
-                var p = tile.polys[pi].copy()
-                p.neighbors.clear()
-                p.portal_left.clear()
-                p.portal_right.clear()
-                aabbs.append(_poly_aabb_xz(p))
-                nav.polys.append(p^)
-                nav.poly_owner_tile.append(ti)
-
-        # Stitch adjacent polygon portals (intra-tile and across tile boundaries)
-        var n_polys = len(nav.polys)
-        var max_dy = nav.cfg.walkable_climb + Float32(0.55)
-        var edge_tol = max(Float32(0.35), nav.cfg.cell_size * Float32(1.75))
-        for i in range(n_polys):
-            var ai = aabbs[i]
-            for j in range(i + 1, n_polys):
-                var aj = aabbs[j]
-                if not _aabb_overlap_xz(
-                    ai[0] - edge_tol, ai[1] - edge_tol, ai[2] + edge_tol, ai[3] + edge_tol,
-                    aj[0], aj[1], aj[2], aj[3],
-                ):
-                    continue
-                var linked = False
-                var ni = len(nav.polys[i].verts)
-                var nj = len(nav.polys[j].verts)
-                for ei in range(ni):
-                    if linked:
-                        break
-                    var a0 = nav.polys[i].verts[ei]
-                    var a1 = nav.polys[i].verts[(ei + 1) % ni]
-                    for ej in range(nj):
-                        var b0 = nav.polys[j].verts[ej]
-                        var b1 = nav.polys[j].verts[(ej + 1) % nj]
-                        var m = _edge_portal_match(a0, a1, b0, b1, max_dy, edge_tol)
-                        if m[0]:
-                            nav.polys[i].neighbors.append(j)
-                            nav.polys[i].portal_left.append(m[1])
-                            nav.polys[i].portal_right.append(m[2])
-                            nav.polys[j].neighbors.append(i)
-                            nav.polys[j].portal_left.append(m[2])
-                            nav.polys[j].portal_right.append(m[1])
-                            linked = True
-                            break
-
-                # Fallback overlap stitch for breach polygons bridging slightly recessed tile edges
-                if not linked and (nav.polys[i].area == NAV_AREA_BREACH or nav.polys[j].area == NAV_AREA_BREACH or nav.polys[i].area == NAV_AREA_BRIDGE or nav.polys[j].area == NAV_AREA_BRIDGE):
-                    if abs(nav.polys[i].center.y - nav.polys[j].center.y) <= max_dy:
-                        var ox0 = max(ai[0], aj[0])
-                        var oz0 = max(ai[1], aj[1])
-                        var ox1 = min(ai[2], aj[2])
-                        var oz1 = min(ai[3], aj[3])
-                        if ox1 >= ox0 - edge_tol and oz1 >= oz0 - edge_tol:
-                            var y_mid = (nav.polys[i].center.y + nav.polys[j].center.y) * Float32(0.5)
-                            var pl = Vec3(min(ox0, ox1), y_mid, min(oz0, oz1))
-                            var pr = Vec3(max(ox0, ox1), y_mid, max(oz0, oz1))
-                            if (pr - pl).length_squared() < Float32(0.01):
-                                var mid = (nav.polys[i].center + nav.polys[j].center) * Float32(0.5)
-                                pl = mid + Vec3(Float32(-0.3), Float32(0.0), Float32(0.0))
-                                pr = mid + Vec3(Float32(0.3), Float32(0.0), Float32(0.0))
-                            nav.polys[i].neighbors.append(j)
-                            nav.polys[i].portal_left.append(pl)
-                            nav.polys[i].portal_right.append(pr)
-                            nav.polys[j].neighbors.append(i)
-                            nav.polys[j].portal_left.append(pr)
-                            nav.polys[j].portal_right.append(pl)
-
-        # Register all auto-generated ParkourSolver OffMeshLinks
-        for ti in range(len(self.tiles)):
+        # Refresh auto-generated OffMeshLinks
+        nav.off_mesh_links.clear()
+        for ti in range(n_tiles):
             ref links = self.tiles[ti].auto_links
             for li in range(len(links)):
                 _ = nav.add_off_mesh_link(links[li].copy())
 
         nav.area_flags[Int(NAV_AREA_BREACH)] = NAV_FLAG_WALK
         nav.area_flags[Int(NAV_AREA_BRIDGE)] = NAV_FLAG_WALK
+        self.last_stitch_pair_checks = pair_checks
         nav.epoch += 1
+
+    def _stitch_into_navmesh(mut self, mut nav: NavMesh):
+        """Full tile-aware stitch fallback (delegates to `_splice_dirty_tiles_into_navmesh`)."""
+        var all_slots = List[Int](capacity=len(self.tiles))
+        for ti in range(len(self.tiles)):
+            all_slots.append(ti)
+        self._splice_dirty_tiles_into_navmesh(all_slots, nav)
 
     def _finish_rebuilt_items(
         mut self,
@@ -1135,7 +1300,10 @@ struct StreamingNavTileCache(Resource, Copyable, Movable):
 
         if rebuilt > 0:
             self.epoch += 1
-            self._stitch_into_navmesh(nav)
+            var dirty_slots = List[Int](capacity=len(items))
+            for ii in range(len(items)):
+                dirty_slots.append(items[ii].tile_slot)
+            self._splice_dirty_tiles_into_navmesh(dirty_slots, nav)
         self.last_rebuilt_this_frame = rebuilt
         return rebuilt
 
@@ -1168,12 +1336,12 @@ struct StreamingNavTileCache(Resource, Copyable, Movable):
             )
             items.append(item^)
 
-        var ctx = _TileRebuildCtx(Int(Pointer(to=items)), self.cfg.nav_cfg, self.cfg.tile_pad_m)
         if len(items) > 1:
+            var ctx = _TileRebuildCtx(Int(Pointer(to=items)), self.cfg.nav_cfg, self.cfg.tile_pad_m)
             run_parallel_ctx(pool, len(items), ctx, _worker_rebuild_tile)
-        else:
-            _worker_rebuild_tile(Int(Pointer(to=ctx)), 0)
-        _ = ctx.items_addr
+            _ = ctx.items_addr
+        elif len(items) == 1:
+            _rebuild_tile_item(items[0], self.cfg.nav_cfg)
 
         return self._finish_rebuilt_items(physics, items, nav)
 
@@ -1203,10 +1371,8 @@ struct StreamingNavTileCache(Resource, Copyable, Movable):
             )
             items.append(item^)
 
-        var ctx = _TileRebuildCtx(Int(Pointer(to=items)), self.cfg.nav_cfg, self.cfg.tile_pad_m)
         for i in range(len(items)):
-            _worker_rebuild_tile(Int(Pointer(to=ctx)), i)
-        _ = ctx.items_addr
+            _rebuild_tile_item(items[i], self.cfg.nav_cfg)
 
         return self._finish_rebuilt_items(physics, items, nav)
 

@@ -82,6 +82,14 @@ struct ChainCollider(Copyable, ImplicitlyCopyable, Movable):
 
     @always_inline
     def closest_axis_point(self, p: Vec3) -> Vec3:
+        if self.kind == COLLIDER_BOX:
+            var p_loc = self.rot.conjugate().rotate(p - self.center)
+            var clamped = Vec3(
+                max(-self.half_extents.x, min(self.half_extents.x, p_loc.x)),
+                max(-self.half_extents.y, min(self.half_extents.y, p_loc.y)),
+                max(-self.half_extents.z, min(self.half_extents.z, p_loc.z)),
+            )
+            return self.center + self.rot.rotate(clamped)
         if not self.is_capsule:
             return self.center
         var ab = self.end - self.center
