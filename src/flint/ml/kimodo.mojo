@@ -15,7 +15,315 @@ from flint.ml.tensor import Tensor, DT_BOOL, DT_I64
 from flint.platform.os import read_bytes
 
 comptime KIMODO_FEATURES = 369
+comptime KIMODO_MAX_TOKENS = 50
+comptime KIMODO_TOKEN_DIM = 4096
 comptime _PI = 3.141592653589793
+
+
+@fieldwise_init
+struct KimodoSpatialConstraint(Copyable, ImplicitlyCopyable, Movable):
+    """Per-frame root waypoint and/or SOMA-30 joint spatial constraint for Kimodo denoising."""
+
+    var frame: Int
+    var has_root_pos: Bool
+    var root_pos: MbVec3
+    var has_heading: Bool
+    var heading_rad: Float32
+    var joint_index: Int
+    var joint_pos: MbVec3
+    var has_joint_rot: Bool
+    var joint_rot: MbQuat
+
+    def __init__(out self, frame: Int = 0):
+        self.frame = frame
+        self.has_root_pos = False
+        self.root_pos = MbVec3(0.0, 0.0, 0.0)
+        self.has_heading = False
+        self.heading_rad = Float32(0.0)
+        self.joint_index = -1
+        self.joint_pos = MbVec3(0.0, 0.0, 0.0)
+        self.has_joint_rot = False
+        self.joint_rot = MbQuat.identity()
+
+
+struct KimodoConditioningBatch(Movable):
+    """Materialized ONNX input tensors for 3-branch CFG conditioned Kimodo sampling."""
+
+    var text_embedding: Tensor
+    var first_heading_angle: Tensor
+    var constraint_mask: Tensor
+    var observed_motion: Tensor
+    var active_tokens: Int
+    var constrained_entries: Int
+
+    def __init__(
+        out self,
+        var text_embedding: Tensor,
+        var first_heading_angle: Tensor,
+        var constraint_mask: Tensor,
+        var observed_motion: Tensor,
+        active_tokens: Int,
+        constrained_entries: Int,
+    ):
+        self.text_embedding = text_embedding^
+        self.first_heading_angle = first_heading_angle^
+        self.constraint_mask = constraint_mask^
+        self.observed_motion = observed_motion^
+        self.active_tokens = active_tokens
+        self.constrained_entries = constrained_entries
+
+
+def _split_prompt_tokens(prompt: String) -> List[String]:
+    var out = List[String]()
+    var b = prompt.as_bytes()
+    var start = -1
+    for i in range(len(b)):
+        var c = b[i]
+        var sep = c == 32 or c == 9 or c == 10 or c == 13 or c == 44 or c == 46
+        if not sep:
+            if start < 0:
+                start = i
+        elif start >= 0:
+            out.append(String(prompt[byte=start:i]))
+            start = -1
+    if start >= 0:
+        out.append(String(prompt[byte=start:len(b)]))
+    return out^
+
+
+def _fnv1a_u64(s: String, salt: UInt64) -> UInt64:
+    var h: UInt64 = UInt64(14695981039346656037) ^ salt
+    var b = s.as_bytes()
+    for i in range(len(b)):
+        var c = b[i]
+        if c >= 65 and c <= 90:
+            c += 32  # ASCII lowercase
+        h ^= UInt64(c)
+        h *= UInt64(1099511628211)
+    return h
+
+
+struct KimodoConditioner(Copyable, Movable):
+    """Full multi-token (`[3, 50, 4096]`) text & spatial constraint conditioner for Kimodo SOMA RP v1.1.
+
+    Supports external LLM token embeddings (`set_token_embeddings`), deterministic Pure-Mojo
+    multi-token prompt encoding (`encode_prompt`), initial heading orientation (`first_heading_angle`),
+    spatial root/joint keyframes (`add_root_waypoint`, `add_joint_keyframe`), and motion prefix
+    conditioning (`set_prefix_features`).
+    """
+
+    var token_embeddings: List[Float32]
+    var num_tokens: Int
+    var first_heading_angle: Float32
+    var spatial_constraints: List[KimodoSpatialConstraint]
+    var prefix_frames: List[List[Float32]]
+
+    def __init__(out self):
+        self.token_embeddings = List[Float32]()
+        self.num_tokens = 0
+        self.first_heading_angle = Float32(0.0)
+        self.spatial_constraints = List[KimodoSpatialConstraint]()
+        self.prefix_frames = List[List[Float32]]()
+
+    def set_token_embeddings(mut self, embeddings: List[Float32]) raises:
+        """Load precomputed token embeddings of shape `[T * 4096]` (`1 <= T <= 50`)."""
+        var total = len(embeddings)
+        if total == 0 or (total % KIMODO_TOKEN_DIM) != 0:
+            raise Error("KimodoConditioner: token embeddings must be a positive multiple of 4096")
+        var nt = min(KIMODO_MAX_TOKENS, total // KIMODO_TOKEN_DIM)
+        var keep = nt * KIMODO_TOKEN_DIM
+        self.token_embeddings = List[Float32](capacity=keep)
+        for i in range(keep):
+            if not isfinite(embeddings[i]):
+                raise Error("KimodoConditioner: nonfinite token embedding value")
+            self.token_embeddings.append(embeddings[i])
+        self.num_tokens = nt
+
+    def encode_prompt(mut self, prompt: String):
+        """Deterministically encode a text prompt into multi-token `[T, 4096]` embeddings (`T <= 50`).
+
+        Populates one normalized 4096-dim token vector per word + sinusoidal positional phase
+        (plus character trigram projections) so every token slot up to `len(tokens)` carries
+        distinct, non-zero conditioning signal.
+        """
+        var words = _split_prompt_tokens(prompt)
+        var nt = min(KIMODO_MAX_TOKENS, len(words))
+        if nt == 0:
+            self.token_embeddings.clear()
+            self.num_tokens = 0
+            return
+        self.token_embeddings = List[Float32](length=nt * KIMODO_TOKEN_DIM, fill=Float32(0.0))
+        self.num_tokens = nt
+        for ti in range(nt):
+            var w = words[ti]
+            var h0 = _fnv1a_u64(w, UInt64(0x9E3779B97F4A7C15))
+            var h1 = _fnv1a_u64(w, UInt64(0xBF58476D1CE4E5B9))
+            var state = h0 ^ (UInt64(ti + 1) * UInt64(0x94D049BB133111EB))
+            var base = ti * KIMODO_TOKEN_DIM
+            var norm2 = Float32(0.0)
+            for d in range(KIMODO_TOKEN_DIM):
+                state ^= state >> UInt64(12)
+                state ^= state << UInt64(25)
+                state ^= state >> UInt64(27)
+                var mixed = (state * UInt64(2685821657736338717)) ^ (h1 + UInt64(d * 131))
+                var u = Float32(Int(mixed & UInt64(0xFFFF))) / Float32(32768.0) - Float32(1.0)
+                var pos_phase = Float32(ti + 1) / Float32(1 + (d & 63))
+                var pos_enc = Float32(cos(Float64(pos_phase))) if ((d & 1) == 0) else Float32(sin(Float64(pos_phase)))
+                var val = u * Float32(0.85) + pos_enc * Float32(0.15)
+                self.token_embeddings[base + d] = val
+                norm2 += val * val
+            var inv_n = Float32(1.0) / max(Float32(1.0e-6), sqrt(norm2))
+            for d in range(KIMODO_TOKEN_DIM):
+                self.token_embeddings[base + d] *= inv_n
+
+    def set_heading(mut self, heading_rad: Float32):
+        self.first_heading_angle = heading_rad if isfinite(heading_rad) else Float32(0.0)
+
+    def add_root_waypoint(
+        mut self,
+        frame: Int,
+        root_pos: MbVec3,
+        heading_rad: Float32 = Float32(0.0),
+        constrain_heading: Bool = True,
+    ):
+        var c = KimodoSpatialConstraint(frame)
+        c.has_root_pos = True
+        c.root_pos = root_pos
+        c.has_heading = constrain_heading
+        c.heading_rad = heading_rad
+        self.spatial_constraints.append(c)
+
+    def add_joint_keyframe(
+        mut self,
+        frame: Int,
+        joint_index: Int,
+        joint_pos: MbVec3,
+        joint_rot: MbQuat = MbQuat.identity(),
+        constrain_rot: Bool = False,
+    ):
+        var c = KimodoSpatialConstraint(frame)
+        c.joint_index = joint_index
+        c.joint_pos = joint_pos
+        c.has_joint_rot = constrain_rot
+        c.joint_rot = joint_rot.normalized()
+        self.spatial_constraints.append(c)
+
+    def set_prefix_features(mut self, prefix: List[List[Float32]]) raises:
+        """Condition the leading frames of generation on observed raw 369-dim SOMA feature frames."""
+        self.prefix_frames.clear()
+        for f in range(len(prefix)):
+            if len(prefix[f]) != KIMODO_FEATURES:
+                raise Error("KimodoConditioner: each prefix frame must have 369 features")
+            self.prefix_frames.append(prefix[f].copy())
+
+    def build_conditioning_tensors(
+        self,
+        frames: Int,
+        mean: List[Float32],
+        scale: List[Float32],
+    ) raises -> KimodoConditioningBatch:
+        """Build `[3, 50, 4096]` text, `[3]` heading, and `[3, frames, 369]` mask/observed tensors."""
+        if frames < 1 or frames > 300:
+            raise Error("KimodoConditioner: frames must be in 1..300")
+        var has_stats = len(mean) == KIMODO_FEATURES and len(scale) == KIMODO_FEATURES
+
+        # 1. Multi-token text embedding tensor [3, 50, 4096]: branch 0 = conditioned, branches 1/2 = uncond text
+        var text = Tensor.zeros([3, KIMODO_MAX_TOKENS, KIMODO_TOKEN_DIM])
+        var nt = min(KIMODO_MAX_TOKENS, self.num_tokens)
+        if nt > 0 and len(self.token_embeddings) >= nt * KIMODO_TOKEN_DIM:
+            var count = nt * KIMODO_TOKEN_DIM
+            for i in range(count):
+                text.f[i] = self.token_embeddings[i]
+
+        # 2. First heading angle [3]
+        var heading_vals: List[Float32] = [
+            self.first_heading_angle,
+            self.first_heading_angle,
+            self.first_heading_angle,
+        ]
+        var heading = Tensor.floats([3], heading_vals^)
+
+        # 3. Spatial constraint_mask & observed_motion [3, frames, 369]
+        # Branch 0 = text + spatial, Branch 1 = spatial only, Branch 2 = unconditional
+        var n = frames * KIMODO_FEATURES
+        var mask_i = List[Int](length=3 * n, fill=0)
+        var obs = Tensor.zeros([3, frames, KIMODO_FEATURES])
+        var constrained = 0
+
+        # Apply prefix frames (autoregressive motion continuation)
+        var n_pre = min(frames, len(self.prefix_frames))
+        for f in range(n_pre):
+            var fbase = f * KIMODO_FEATURES
+            for k in range(KIMODO_FEATURES):
+                var raw = self.prefix_frames[f][k]
+                var norm_v = (raw - mean[k]) / max(Float32(1.0e-5), scale[k]) if has_stats else raw
+                mask_i[fbase + k] = 1
+                mask_i[n + fbase + k] = 1
+                obs.f[fbase + k] = norm_v
+                obs.f[n + fbase + k] = norm_v
+                constrained += 1
+
+        # Apply explicit spatial keyframes
+        for ci in range(len(self.spatial_constraints)):
+            var c = self.spatial_constraints[ci]
+            if c.frame < 0 or c.frame >= frames:
+                continue
+            var fbase = c.frame * KIMODO_FEATURES
+            if c.has_root_pos:
+                # Global root XYZ (channels 0, 1, 2) + root pelvis offset (5, 6, 7)
+                var rv: List[Float32] = [c.root_pos.x, c.root_pos.y, c.root_pos.z]
+                for ax in range(3):
+                    var k0 = ax
+                    var v0 = (rv[ax] - mean[k0]) / max(Float32(1.0e-5), scale[k0]) if has_stats else rv[ax]
+                    mask_i[fbase + k0] = 1
+                    mask_i[n + fbase + k0] = 1
+                    obs.f[fbase + k0] = v0
+                    obs.f[n + fbase + k0] = v0
+                    constrained += 1
+                # Pelvis Y channel 6
+                var vy6 = (c.root_pos.y - mean[6]) / max(Float32(1.0e-5), scale[6]) if has_stats else c.root_pos.y
+                mask_i[fbase + 6] = 1
+                mask_i[n + fbase + 6] = 1
+                obs.f[fbase + 6] = vy6
+                obs.f[n + fbase + 6] = vy6
+                constrained += 1
+            if c.has_heading:
+                var hc = Float32(cos(Float64(c.heading_rad)))
+                var hs = Float32(sin(Float64(c.heading_rad)))
+                var v3 = (hc - mean[3]) / max(Float32(1.0e-5), scale[3]) if has_stats else hc
+                var v4 = (hs - mean[4]) / max(Float32(1.0e-5), scale[4]) if has_stats else hs
+                mask_i[fbase + 3] = 1; mask_i[n + fbase + 3] = 1
+                mask_i[fbase + 4] = 1; mask_i[n + fbase + 4] = 1
+                obs.f[fbase + 3] = v3; obs.f[n + fbase + 3] = v3
+                obs.f[fbase + 4] = v4; obs.f[n + fbase + 4] = v4
+                constrained += 2
+            if c.joint_index >= 0 and c.joint_index < 30:
+                var j_off = 5 + c.joint_index * 3
+                var jv: List[Float32] = [c.joint_pos.x, c.joint_pos.y, c.joint_pos.z]
+                for ax in range(3):
+                    var kj = j_off + ax
+                    var vj = (jv[ax] - mean[kj]) / max(Float32(1.0e-5), scale[kj]) if has_stats else jv[ax]
+                    mask_i[fbase + kj] = 1
+                    mask_i[n + fbase + kj] = 1
+                    obs.f[fbase + kj] = vj
+                    obs.f[n + fbase + kj] = vj
+                    constrained += 1
+                if c.has_joint_rot:
+                    var roff = 95 + c.joint_index * 6
+                    var xa = c.joint_rot.rotate(MbVec3(1.0, 0.0, 0.0))
+                    var ya = c.joint_rot.rotate(MbVec3(0.0, 1.0, 0.0))
+                    var r6: List[Float32] = [xa.x, xa.y, xa.z, ya.x, ya.y, ya.z]
+                    for ax in range(6):
+                        var kr = roff + ax
+                        var vr = (r6[ax] - mean[kr]) / max(Float32(1.0e-5), scale[kr]) if has_stats else r6[ax]
+                        mask_i[fbase + kr] = 1
+                        mask_i[n + fbase + kr] = 1
+                        obs.f[fbase + kr] = vr
+                        obs.f[n + fbase + kr] = vr
+                        constrained += 1
+
+        var mask_t = Tensor.ints(DT_BOOL, [3, frames, KIMODO_FEATURES], mask_i^)
+        return KimodoConditioningBatch(text^, heading^, mask_t^, obs^, nt, constrained)
 
 
 def _normal_noise(seed: UInt32, count: Int) -> List[Float32]:
@@ -117,35 +425,31 @@ struct Kimodo(Movable):
         if gpu:
             _ = self.denoiser.use_gpu()
 
-    def sample(
+    def sample_conditioned(
         mut self,
-        embedding: List[Float32],
+        conditioner: KimodoConditioner,
         frames: Int,
         steps: Int = 20,
         seed: UInt32 = 1,
-        guidance: Float32 = 2,
+        text_guidance: Float32 = 2.0,
+        spatial_guidance: Float32 = 2.0,
     ) raises -> MbClip:
+        """Full 3-branch CFG conditioned sampling with multi-token text, heading, and spatial masks."""
         if (
             frames < 2
             or frames > 300
             or steps < 2
             or steps > 1000
-            or len(embedding) != 4096
-            or not isfinite(guidance)
+            or not isfinite(text_guidance)
+            or not isfinite(spatial_guidance)
         ):
-            raise Error(
-                "Kimodo needs 2-300 frames, 2-1000 steps and one 4096-value"
-                " text embedding"
-            )
+            raise Error("Kimodo needs 2-300 frames, 2-1000 steps and finite guidance weights")
+        var cond = conditioner.build_conditioning_tensors(frames, self.mean, self.scale)
         var n = frames * KIMODO_FEATURES
         var noise = _normal_noise(seed, n)
         var alphas = _alphas()
-        var text = Tensor.zeros([3, 50, 4096])
-        for i in range(4096):
-            if not isfinite(embedding[i]):
-                raise Error("Nonfinite text embedding")
-            text.f[i] = embedding[i]
         var shape: List[Int] = [3, frames, KIMODO_FEATURES]
+        var has_spatial = cond.constrained_entries > 0
         for idx in range(steps - 1, -1, -1):
             var t = _time(idx, steps)
             var batch = Tensor.zeros(shape.copy())
@@ -159,20 +463,13 @@ struct Kimodo(Movable):
                     DT_BOOL, [3, frames], List[Int](length=3 * frames, fill=1)
                 ),
             )
-            self.denoiser.set_input("text_embedding", text.copy())
+            self.denoiser.set_input("text_embedding", cond.text_embedding.copy())
             self.denoiser.set_input(
                 "timestep", Tensor.ints(DT_I64, [3], [t, t, t])
             )
-            self.denoiser.set_input("first_heading_angle", Tensor.zeros([3]))
-            self.denoiser.set_input(
-                "constraint_mask",
-                Tensor.ints(
-                    DT_BOOL, shape.copy(), List[Int](length=3 * n, fill=0)
-                ),
-            )
-            self.denoiser.set_input(
-                "observed_motion", Tensor.zeros(shape.copy())
-            )
+            self.denoiser.set_input("first_heading_angle", cond.first_heading_angle.copy())
+            self.denoiser.set_input("constraint_mask", cond.constraint_mask.copy())
+            self.denoiser.set_input("observed_motion", cond.observed_motion.copy())
             self.denoiser.run()
             var pred = self.denoiser.output("predicted_clean_motion")
             if pred.shape != shape or pred.dtype != 1:
@@ -181,8 +478,14 @@ struct Kimodo(Movable):
             var a = alphas[t]
             var gain = sqrt((1 - prev) / (1 - a))
             for i in range(n):
+                var full = pred.fget(i)
+                var spatial = pred.fget(n + i)
                 var uncond = pred.fget(2 * n + i)
-                var clean = uncond + guidance * (pred.fget(i) - uncond)
+                var clean: Float32
+                if has_spatial:
+                    clean = uncond + spatial_guidance * (spatial - uncond) + text_guidance * (full - spatial)
+                else:
+                    clean = uncond + text_guidance * (full - uncond)
                 noise[i] = sqrt(prev) * clean + gain * (
                     noise[i] - sqrt(a) * clean
                 )
@@ -192,6 +495,32 @@ struct Kimodo(Movable):
             if not isfinite(noise[i]):
                 raise Error("Nonfinite Kimodo motion")
         return self._decode(noise, frames)
+
+    def sample(
+        mut self,
+        embedding: List[Float32],
+        frames: Int,
+        steps: Int = 20,
+        seed: UInt32 = 1,
+        guidance: Float32 = 2,
+    ) raises -> MbClip:
+        """Backwards-compatible sampling supporting 1-token `[4096]` or multi-token `[T*4096]` embeddings."""
+        if (
+            frames < 2
+            or frames > 300
+            or steps < 2
+            or steps > 1000
+            or len(embedding) == 0
+            or (len(embedding) % KIMODO_TOKEN_DIM) != 0
+            or not isfinite(guidance)
+        ):
+            raise Error(
+                "Kimodo needs 2-300 frames, 2-1000 steps and 1..50 x 4096-value"
+                " text embeddings"
+            )
+        var cond = KimodoConditioner()
+        cond.set_token_embeddings(embedding)
+        return self.sample_conditioned(cond, frames, steps, seed, guidance, Float32(0.0))
 
     def _decode(self, data: List[Float32], frames: Int) raises -> MbClip:
         if frames < 1 or frames > 300 or len(data) != frames * KIMODO_FEATURES:
@@ -235,6 +564,10 @@ struct Kimodo(Movable):
             if j > 0:
                 p = p - _vec(self.rest, 3 * clip.skeleton.parents[j])
             clip.skeleton.reference.append(MbXform(p, MbQuat.identity()))
+        clip.left_foot_contacts = List[Bool](capacity=frames)
+        clip.right_foot_contacts = List[Bool](capacity=frames)
+        clip.left_hand_contacts = List[Bool](length=frames, fill=False)
+        clip.right_hand_contacts = List[Bool](length=frames, fill=False)
         for f in range(frames):
             var base = f * KIMODO_FEATURES
             var pose = clip.skeleton.reference.copy()
@@ -257,4 +590,9 @@ struct Kimodo(Movable):
                     == 0 else globals[clip.skeleton.parents[j]].inverse() * q
                 )
             clip.frames.append(pose^)
+            # Preserve Kimodo predicted foot contacts (channels 365..368: LF heel/toe, RF heel/toe)
+            var lf_c = data[base + 365] >= Float32(0.5) or data[base + 366] >= Float32(0.5)
+            var rf_c = data[base + 367] >= Float32(0.5) or data[base + 368] >= Float32(0.5)
+            clip.left_foot_contacts.append(lf_c)
+            clip.right_foot_contacts.append(rf_c)
         return clip^

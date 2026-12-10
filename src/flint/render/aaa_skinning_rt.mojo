@@ -44,13 +44,18 @@ comptime AAA_SKIN_MAX_MORPH_DELTAS: Int = 262144                                
 comptime AAA_SKIN_CUR_MORPH_WEIGHTS_BASE: Int = AAA_SKIN_PREV_SMEAR_BASE + AAA_MAX_SKIN_BONES * 8                  # 1,933,312
 comptime AAA_SKIN_PREV_MORPH_WEIGHTS_BASE: Int = AAA_SKIN_CUR_MORPH_WEIGHTS_BASE + AAA_SKIN_MAX_MORPH_SLOTS        # 1,933,568
 comptime AAA_SKIN_MORPH_DELTAS_BASE: Int = AAA_SKIN_PREV_MORPH_WEIGHTS_BASE + AAA_SKIN_MAX_MORPH_SLOTS             # 1,933,824
-comptime AAA_SKIN_BUFFER_WORDS: Int = AAA_SKIN_MORPH_DELTAS_BASE + AAA_SKIN_MAX_MORPH_DELTAS * 6                   # 3,506,688 (~13.38 MiB)
+comptime AAA_SKIN_COR_CENTERS_BASE: Int = AAA_SKIN_MORPH_DELTAS_BASE + AAA_SKIN_MAX_MORPH_DELTAS * 6               # 3,506,688 (3 floats/vtx CoR pivot)
+comptime AAA_SKIN_EXTRA4_BASE: Int = AAA_SKIN_COR_CENTERS_BASE + AAA_SKIN_MAX_VERTS * 3                            # 3,801,600 (6 words/vtx: j45_u16, j67_u16, w4..w7)
+comptime AAA_SKIN_WIDE_J03_BASE: Int = AAA_SKIN_EXTRA4_BASE + AAA_SKIN_MAX_VERTS * 6                               # 4,391,424 (2 words/vtx: j01_u16, j23_u16)
+comptime AAA_SKIN_BUFFER_WORDS: Int = AAA_SKIN_WIDE_J03_BASE + AAA_SKIN_MAX_VERTS * 2                              # 4,588,032 (~17.50 MiB)
 
 # GPU compute skinning mode in Push[10] (0 = DQS default so zero-initialized push constants preserve existing DQS dispatches)
 comptime AAA_GPU_SKIN_MODE_DQS: UInt32 = 0
 comptime AAA_GPU_SKIN_MODE_LBS: UInt32 = 1
-# Legacy 4xUInt8 packed joint word in bind_verts[12] holds joints 0..255; rigs with >256 joints use wide UInt16 joint paths.
+comptime AAA_GPU_SKIN_MODE_COR: UInt32 = 2
+# Legacy 4xUInt8 packed joint word in bind_verts[12] holds joints 0..255; rigs with >256 joints use wide UInt16 joint paths (`AAA_SKIN_WIDE_J03_BASE`).
 comptime AAA_SKIN_MAX_PACKED_U8_JOINTS: Int = 256
+comptime AAA_SKIN_MAX_INFLUENCES: Int = 8
 
 
 struct FlintAaaSkinningArena(Copyable, Movable):
@@ -714,6 +719,138 @@ def skin_vertex_morph_lbs_smear_cpu(
     return skin_vertex_lbs_smear_cpu(bones, smears, j0, j1, j2, j3, w0, w1, w2, w3, mp, mn)
 
 
+def skin_vertex_cor_8_cpu(
+    bones: List[DualQuat],
+    joints: Array[Int, 8],
+    weights: Array[Float32, 8],
+    bind_pos: Vec3,
+    bind_nrm: Vec3,
+    cor_pivot: Vec3,
+) -> Tuple[Vec3, Vec3]:
+    """CPU reference matching `aaa_dq_skinning_shader` in `AAA_GPU_SKIN_MODE_COR`
+    (Le & Hodgins 2016 optimized Center-of-Rotation) with up to 8 bone influences."""
+    var n_bones = len(bones)
+    if n_bones <= 0:
+        return (bind_pos, bind_nrm)
+    var w_sum = Float32(0.0)
+    var piv_k = 0
+    for k in range(8):
+        var wk = max(Float32(0.0), weights[k])
+        w_sum += wk
+        if wk > weights[piv_k]:
+            piv_k = k
+    if w_sum <= Float32(1e-6):
+        return (bind_pos, bind_nrm)
+    var inv_w = Float32(1.0) / w_sum
+
+    var bp = bones[max(0, min(n_bones - 1, joints[piv_k]))]
+    var lp = sqrt(max(Float32(1e-12), bp.rx * bp.rx + bp.ry * bp.ry + bp.rz * bp.rz + bp.rw * bp.rw))
+    var prx = bp.rx / lp; var pry = bp.ry / lp; var prz = bp.rz / lp; var prw = bp.rw / lp
+
+    var c_moved = Vec3()
+    var arx = Float32(0.0); var ary = Float32(0.0); var arz = Float32(0.0); var arw = Float32(0.0)
+    for k in range(8):
+        var wk = max(Float32(0.0), weights[k]) * inv_w
+        if wk <= Float32(0.0):
+            continue
+        var b = bones[max(0, min(n_bones - 1, joints[k]))]
+        c_moved = c_moved + b.transform_point(cor_pivot) * wk
+        var lk = sqrt(max(Float32(1e-12), b.rx * b.rx + b.ry * b.ry + b.rz * b.rz + b.rw * b.rw))
+        var urx = b.rx / lk; var ury = b.ry / lk; var urz = b.rz / lk; var urw = b.rw / lk
+        var dq_dot = prx * urx + pry * ury + prz * urz + prw * urw
+        var sw = -wk if dq_dot < Float32(0.0) else wk
+        arx += urx * sw; ary += ury * sw; arz += urz * sw; arw += urw * sw
+
+    var inv_al = Float32(1.0) / sqrt(max(Float32(1e-12), arx * arx + ary * ary + arz * arz + arw * arw))
+    var rv = Vec3(arx * inv_al, ary * inv_al, arz * inv_al)
+    var rw = arw * inv_al
+    var rel = bind_pos - cor_pivot
+    var rot_rel = rel + rv.cross(rv.cross(rel) + rel * rw) * Float32(2.0)
+    var out_nrm = (bind_nrm + rv.cross(rv.cross(bind_nrm) + bind_nrm * rw) * Float32(2.0)).normalized()
+    return (c_moved + rot_rel, out_nrm)
+
+
+def _emit_cor_blend_and_transform_dsl(
+    mut dsl: ShaderDsl,
+    b_skin_buf_id: UInt32,
+    palette_base: GpuU32,
+    j0: GpuU32,
+    j1: GpuU32,
+    j2: GpuU32,
+    j3: GpuU32,
+    w0: GpuF32,
+    w1: GpuF32,
+    w2: GpuF32,
+    w3: GpuF32,
+    j4: GpuU32,
+    j5: GpuU32,
+    j6: GpuU32,
+    j7: GpuU32,
+    w4: GpuF32,
+    w5: GpuF32,
+    w6: GpuF32,
+    w7: GpuF32,
+    cor_pivot: GpuVec3,
+    bind_pos: GpuVec3,
+    bind_nrm: GpuVec3,
+    bind_tan: GpuVec3,
+) -> Tuple[GpuVec3, GpuVec3, GpuVec3]:
+    """Le & Hodgins (2016) Optimized Center-of-Rotation (`SKIN_COR`) up to 8 influences in `ShaderDsl`."""
+    from flint.render.shader_dsl import BufferRef
+    var b_skin = BufferRef[1](dsl.mod_addr, b_skin_buf_id)
+
+    var w_sum = max_f(w0 + w1 + w2 + w3 + w4 + w5 + w6 + w7, 1e-6)
+    var inv_w = dsl.f32(1.0) / w_sum
+
+    var o0 = palette_base + j0 * UInt32(8)
+    var r0_raw = b_skin.load_vec3(o0)
+    var rw0_raw = b_skin.load_f32(o0 + UInt32(3))
+    var l2_0 = max_f(fma_f(rw0_raw, rw0_raw, dot(r0_raw, r0_raw)), 1e-12)
+    var inv_s0 = rsqrt_f(l2_0)
+    var pr = r0_raw * inv_s0
+    var prw = rw0_raw * inv_s0
+
+    var j_arr = [j0, j1, j2, j3, j4, j5, j6, j7]
+    var w_arr = [w0, w1, w2, w3, w4, w5, w6, w7]
+
+    var acc_c = dsl.vec3_const(0.0, 0.0, 0.0)
+    var acc_r = dsl.vec3_const(0.0, 0.0, 0.0)
+    var acc_rw = dsl.f32(0.0)
+
+    for k in range(8):
+        var wk = w_arr[k] * inv_w
+        var ok = palette_base + j_arr[k] * UInt32(8)
+        var rk_raw = b_skin.load_vec3(ok)
+        var rwk_raw = b_skin.load_f32(ok + UInt32(3))
+        var dk_raw = b_skin.load_vec3(ok + UInt32(4))
+        var dwk_raw = b_skin.load_f32(ok + UInt32(7))
+        var l2_k = max_f(fma_f(rwk_raw, rwk_raw, dot(rk_raw, rk_raw)), 1e-12)
+        var inv_sk = rsqrt_f(l2_k)
+        var sk = l2_k * inv_sk
+        var rv = rk_raw * inv_sk
+        var rw = rwk_raw * inv_sk
+        var dv = dk_raw * inv_sk
+        var dw = dwk_raw * inv_sk
+        var trans = (dv * rw - rv * dw + cross(rv, dv)) * Float32(2.0)
+        var sc = cor_pivot * sk
+        var ck = sc + cross(rv, cross(rv, sc) + sc * rw) * Float32(2.0) + trans
+        acc_c = acc_c + ck * wk
+
+        var qdot = fma_f(prw, rw, dot(pr, rv))
+        var sw = select_f(qdot.lt(0.0), -wk, wk)
+        acc_r = acc_r + rv * sw
+        acc_rw = fma_f(rw, sw, acc_rw)
+
+    var inv_al = rsqrt_f(max_f(fma_f(acc_rw, acc_rw, dot(acc_r, acc_r)), 1e-12))
+    var rv_avg = acc_r * inv_al
+    var rw_avg = acc_rw * inv_al
+    var rel = bind_pos - cor_pivot
+    var out_pos = acc_c + rel + cross(rv_avg, cross(rv_avg, rel) + rel * rw_avg) * Float32(2.0)
+    var out_nrm = (bind_nrm + cross(rv_avg, cross(rv_avg, bind_nrm) + bind_nrm * rw_avg) * Float32(2.0)).normalized()
+    var out_tan = (bind_tan + cross(rv_avg, cross(rv_avg, bind_tan) + bind_tan * rw_avg) * Float32(2.0)).normalized()
+    return (out_pos, out_nrm, out_tan)
+
+
 def _emit_dq_blend_and_transform_dsl(
     mut dsl: ShaderDsl,
     b_skin_buf_id: UInt32,
@@ -727,21 +864,33 @@ def _emit_dq_blend_and_transform_dsl(
     w1: GpuF32,
     w2: GpuF32,
     w3: GpuF32,
+    j4: GpuU32,
+    j5: GpuU32,
+    j6: GpuU32,
+    j7: GpuU32,
+    w4: GpuF32,
+    w5: GpuF32,
+    w6: GpuF32,
+    w7: GpuF32,
     bind_pos: GpuVec3,
     bind_nrm: GpuVec3,
     bind_tan: GpuVec3,
 ) -> Tuple[GpuVec3, GpuVec3, GpuVec3]:
-    """Blends 4 scale-aware bone Dual Quaternions + non-uniform `BoneSmear` affine deformations in `ShaderDsl`."""
+    """Blends up to 8 scale-aware bone Dual Quaternions + non-uniform `BoneSmear` affine deformations in `ShaderDsl`."""
     from flint.render.shader_dsl import BufferRef
     var b_skin = BufferRef[1](dsl.mod_addr, b_skin_buf_id)
     var pal = palette_base
 
-    # Blend 4-bone non-uniform `BoneSmear` (`(scale - 1, shear_xy, pivot_bind, shear_xz)` -> 0 = exact identity)
+    var w_sum = max_f(w0 + w1 + w2 + w3 + w4 + w5 + w6 + w7, 1e-6)
+    var inv_w = dsl.f32(1.0) / w_sum
+    var nw0 = w0 * inv_w
+
+    # Blend non-uniform `BoneSmear` (`(scale - 1, shear_xy, pivot_bind, shear_xz)` -> 0 = exact identity)
     var sm0 = smear_base + j0 * UInt32(8)
-    var acc_ds = b_skin.load_vec3(sm0) * w0
-    var acc_sh_xy = b_skin.load_f32(sm0 + UInt32(3)) * w0
-    var acc_piv = b_skin.load_vec3(sm0 + UInt32(4)) * w0
-    var acc_sh_xz = b_skin.load_f32(sm0 + UInt32(7)) * w0
+    var acc_ds = b_skin.load_vec3(sm0) * nw0
+    var acc_sh_xy = b_skin.load_f32(sm0 + UInt32(3)) * nw0
+    var acc_piv = b_skin.load_vec3(sm0 + UInt32(4)) * nw0
+    var acc_sh_xz = b_skin.load_f32(sm0 + UInt32(7)) * nw0
 
     var o0 = pal + j0 * UInt32(8)
     var r0_raw = b_skin.load_vec3(o0)
@@ -756,15 +905,15 @@ def _emit_dq_blend_and_transform_dsl(
     var d0 = d0_raw * inv_s0
     var dw0 = dw0_raw * inv_s0
 
-    var acc_r = r0 * w0
-    var acc_rw = rw0 * w0
-    var acc_d = d0 * w0
-    var acc_dw = dw0 * w0
-    var s_blend = s0 * w0
+    var acc_r = r0 * nw0
+    var acc_rw = rw0 * nw0
+    var acc_d = d0 * nw0
+    var acc_dw = dw0 * nw0
+    var s_blend = s0 * nw0
 
-    var j_arr = [j1, j2, j3]
-    var w_arr = [w1, w2, w3]
-    for k in range(3):
+    var j_arr = [j1, j2, j3, j4, j5, j6, j7]
+    var w_arr = [w1 * inv_w, w2 * inv_w, w3 * inv_w, w4 * inv_w, w5 * inv_w, w6 * inv_w, w7 * inv_w]
+    for k in range(7):
         var wk = w_arr[k]
         var smk = smear_base + j_arr[k] * UInt32(8)
         acc_ds = acc_ds + b_skin.load_vec3(smk) * wk
@@ -842,20 +991,30 @@ def _emit_lbs_blend_and_transform_dsl(
     w1: GpuF32,
     w2: GpuF32,
     w3: GpuF32,
+    j4: GpuU32,
+    j5: GpuU32,
+    j6: GpuU32,
+    j7: GpuU32,
+    w4: GpuF32,
+    w5: GpuF32,
+    w6: GpuF32,
+    w7: GpuF32,
     bind_pos: GpuVec3,
     bind_nrm: GpuVec3,
     bind_tan: GpuVec3,
 ) -> Tuple[GpuVec3, GpuVec3, GpuVec3]:
-    """Per-bone 4-influence Linear Blend Skinning (`SKIN_LBS`) with `BoneSmear` + cofactor normal transforms in `ShaderDsl`."""
+    """Per-bone up-to-8-influence Linear Blend Skinning (`SKIN_LBS`) with `BoneSmear` + cofactor normal transforms in `ShaderDsl`."""
     from flint.render.shader_dsl import BufferRef
     var b_skin = BufferRef[1](dsl.mod_addr, b_skin_buf_id)
-    var j_arr = [j0, j1, j2, j3]
-    var w_arr = [w0, w1, w2, w3]
+    var w_sum = max_f(w0 + w1 + w2 + w3 + w4 + w5 + w6 + w7, 1e-6)
+    var inv_w = dsl.f32(1.0) / w_sum
+    var j_arr = [j0, j1, j2, j3, j4, j5, j6, j7]
+    var w_arr = [w0 * inv_w, w1 * inv_w, w2 * inv_w, w3 * inv_w, w4 * inv_w, w5 * inv_w, w6 * inv_w, w7 * inv_w]
 
     var acc_pos = dsl.vec3_const(0.0, 0.0, 0.0)
     var acc_nrm = dsl.vec3_const(0.0, 0.0, 0.0)
     var acc_tan = dsl.vec3_const(0.0, 0.0, 0.0)
-    for k in range(4):
+    for k in range(8):
         var jk = j_arr[k]
         var wk = w_arr[k]
         var smk = smear_base + jk * UInt32(8)
@@ -940,6 +1099,8 @@ def aaa_dq_skinning_shader(bind_vertices: Int, bind_skinning: Int) -> List[UInt3
     var morph_d_slot = dsl.push_u32(9)
     var skin_mode = dsl.push_u32(10)
     var joint_u16_base = dsl.push_u32(11)
+    var cor_centers_base = dsl.push_u32(12)
+    var extra4_base = dsl.push_u32(13)
     dsl.return_if(local_v.ge(v_cnt))
 
     var eff_prev_bones = select_u(prev_bones_base.eq(dsl.u32(0)), dsl.u32(UInt32(AAA_SKIN_PREV_BONES_BASE)), prev_bones_base)
@@ -976,7 +1137,44 @@ def aaa_dq_skinning_shader(bind_vertices: Int, bind_skinning: Int) -> List[UInt3
     var w0 = b_skin.load_f32(src_base + UInt32(13))
     var w1 = b_skin.load_f32(src_base + UInt32(14))
     var w2 = b_skin.load_f32(src_base + UInt32(15))
-    var w3 = max_f(dsl.f32(1.0) - (w0 + w1 + w2), 0.0)
+    var w3_v = dsl.var_f32(max_f(dsl.f32(1.0) - (w0 + w1 + w2), 0.0))
+
+    # Optional influences 4..7 (8-influence GPU skinning when Push[13] extra4_base != 0)
+    var j4_v = dsl.var_u32(j0)
+    var j5_v = dsl.var_u32(j0)
+    var j6_v = dsl.var_u32(j0)
+    var j7_v = dsl.var_u32(j0)
+    var w4_v = dsl.var_f32(dsl.f32(0.0))
+    var w5_v = dsl.var_f32(dsl.f32(0.0))
+    var w6_v = dsl.var_f32(dsl.f32(0.0))
+    var w7_v = dsl.var_f32(dsl.f32(0.0))
+    dsl.if_then(extra4_base.ne(dsl.u32(0)))
+    var ex_off = extra4_base + local_v * UInt32(6)
+    var jp45 = b_skin.load_u32(ex_off)
+    var jp67 = b_skin.load_u32(ex_off + UInt32(1))
+    j4_v.set(jp45 & UInt32(0xFFFF))
+    j5_v.set((jp45 >> UInt32(16)) & UInt32(0xFFFF))
+    j6_v.set(jp67 & UInt32(0xFFFF))
+    j7_v.set((jp67 >> UInt32(16)) & UInt32(0xFFFF))
+    var ew4 = b_skin.load_f32(ex_off + UInt32(2))
+    var ew5 = b_skin.load_f32(ex_off + UInt32(3))
+    var ew6 = b_skin.load_f32(ex_off + UInt32(4))
+    var ew7 = b_skin.load_f32(ex_off + UInt32(5))
+    w4_v.set(ew4)
+    w5_v.set(ew5)
+    w6_v.set(ew6)
+    w7_v.set(ew7)
+    w3_v.set(max_f(dsl.f32(1.0) - (w0 + w1 + w2 + ew4 + ew5 + ew6 + ew7), 0.0))
+    dsl.end_if()
+    var w3 = w3_v.get()
+    var j4 = j4_v.get()
+    var j5 = j5_v.get()
+    var j6 = j6_v.get()
+    var j7 = j7_v.get()
+    var w4 = w4_v.get()
+    var w5 = w5_v.get()
+    var w6 = w6_v.get()
+    var w7 = w7_v.get()
 
     var cur_bp = dsl.var_vec3(bind_pos)
     var cur_bn = dsl.var_vec3(bind_nrm)
@@ -1009,15 +1207,41 @@ def aaa_dq_skinning_shader(bind_vertices: Int, bind_skinning: Int) -> List[UInt3
     var out_tan_v = dsl.var_vec3(dsl.vec3_const(1.0, 0.0, 0.0))
     var prev_pos_v = dsl.var_vec3(dsl.vec3_const(0.0, 0.0, 0.0))
 
+    dsl.if_then(skin_mode.eq(dsl.u32(AAA_GPU_SKIN_MODE_COR)))
+    var eff_cor_base = select_u(
+        cor_centers_base.eq(dsl.u32(0)),
+        dsl.u32(UInt32(AAA_SKIN_COR_CENTERS_BASE)) + bind_first * UInt32(3),
+        cor_centers_base,
+    )
+    var cor_piv = b_skin.load_vec3(eff_cor_base + local_v * UInt32(3))
+    var cur_cor = _emit_cor_blend_and_transform_dsl(
+        dsl, b_skin.buf_id, cur_bones_base,
+        j0, j1, j2, j3, w0, w1, w2, w3,
+        j4, j5, j6, j7, w4, w5, w6, w7,
+        cor_piv, cur_bp.get(), cur_bn.get(), bind_tan,
+    )
+    var prev_cor = _emit_cor_blend_and_transform_dsl(
+        dsl, b_skin.buf_id, eff_prev_bones,
+        j0, j1, j2, j3, w0, w1, w2, w3,
+        j4, j5, j6, j7, w4, w5, w6, w7,
+        cor_piv, prev_bp.get(), prev_bn.get(), bind_tan,
+    )
+    out_pos_v.set(cur_cor[0])
+    out_nrm_v.set(cur_cor[1])
+    out_tan_v.set(cur_cor[2])
+    prev_pos_v.set(prev_cor[0])
+    dsl.else_branch()
     dsl.if_then(skin_mode.eq(dsl.u32(AAA_GPU_SKIN_MODE_LBS)))
     var cur_lbs = _emit_lbs_blend_and_transform_dsl(
         dsl, b_skin.buf_id, cur_bones_base, eff_cur_smear,
         j0, j1, j2, j3, w0, w1, w2, w3,
+        j4, j5, j6, j7, w4, w5, w6, w7,
         cur_bp.get(), cur_bn.get(), bind_tan,
     )
     var prev_lbs = _emit_lbs_blend_and_transform_dsl(
         dsl, b_skin.buf_id, eff_prev_bones, eff_prev_smear,
         j0, j1, j2, j3, w0, w1, w2, w3,
+        j4, j5, j6, j7, w4, w5, w6, w7,
         prev_bp.get(), prev_bn.get(), bind_tan,
     )
     out_pos_v.set(cur_lbs[0])
@@ -1028,17 +1252,20 @@ def aaa_dq_skinning_shader(bind_vertices: Int, bind_skinning: Int) -> List[UInt3
     var cur_def = _emit_dq_blend_and_transform_dsl(
         dsl, b_skin.buf_id, cur_bones_base, eff_cur_smear,
         j0, j1, j2, j3, w0, w1, w2, w3,
+        j4, j5, j6, j7, w4, w5, w6, w7,
         cur_bp.get(), cur_bn.get(), bind_tan,
     )
     var prev_def = _emit_dq_blend_and_transform_dsl(
         dsl, b_skin.buf_id, eff_prev_bones, eff_prev_smear,
         j0, j1, j2, j3, w0, w1, w2, w3,
+        j4, j5, j6, j7, w4, w5, w6, w7,
         prev_bp.get(), prev_bn.get(), bind_tan,
     )
     out_pos_v.set(cur_def[0])
     out_nrm_v.set(cur_def[1])
     out_tan_v.set(cur_def[2])
     prev_pos_v.set(prev_def[0])
+    dsl.end_if()
     dsl.end_if()
 
     var dst_v = dst_first + local_v

@@ -948,12 +948,20 @@ struct ArticulatedRagdoll(Copyable, Movable):
     var scale: Float32
     var solver_iterations: Int
     var joint_compliance: Float32
-    # Active-PD motor & root attitude controls
+    # Active-PD motor & physical root-attitude balance controls
     var motor_scale: Float32
     var root_attitude_stiffness: Float32
     var root_attitude_damping: Float32
     var root_attitude_max_torque: Float32
     var target_root_world_rot: Quat
+    var use_physical_balance: Bool
+    var enable_gravity_comp: Bool
+    var balance_fall_radius: Float32
+    var balance_lost: Bool
+    var last_capture_point_err: Float32
+    var enable_self_collision: Bool
+    var self_collision_masks: List[UInt32]
+    var self_collision_contacts: Int
     var is_limp: Bool
     var is_active: Bool
     var still_seconds: Float32
@@ -985,6 +993,14 @@ struct ArticulatedRagdoll(Copyable, Movable):
         self.root_attitude_damping = Float32(32.0)
         self.root_attitude_max_torque = Float32(550.0)
         self.target_root_world_rot = Quat()
+        self.use_physical_balance = True
+        self.enable_gravity_comp = True
+        self.balance_fall_radius = Float32(0.55)
+        self.balance_lost = False
+        self.last_capture_point_err = Float32(0.0)
+        self.enable_self_collision = False
+        self.self_collision_masks = List[UInt32]()
+        self.self_collision_contacts = 0
         self.is_limp = False
         self.is_active = False
         self.still_seconds = Float32(0.0)
@@ -1430,33 +1446,156 @@ struct ArticulatedRagdoll(Copyable, Movable):
         )
         self.apply_impulse_at_bone(bone_node, world_impulse, hit_pt)
 
+    def total_com_velocity(self) -> Vec3:
+        var sum_v = Vec3()
+        var sum_m = Float32(0.0)
+        for i in range(len(self.limbs)):
+            var m = self.limbs[i].mass
+            sum_v = sum_v + self.states[i].linear_vel * m
+            sum_m += m
+        if sum_m > Float32(1.0e-5):
+            return sum_v * (Float32(1.0) / sum_m)
+        return Vec3()
+
+    def enable_non_adjacent_self_collisions(mut self):
+        """Enables capsule-vs-capsule self-collision for all non-adjacent limb pairs
+        (excluding self, direct parent/child, and sibling limbs sharing the same parent)."""
+        var n = min(32, len(self.limbs))
+        self.self_collision_masks = List[UInt32](length=len(self.limbs), fill=UInt32(0))
+        for i in range(n):
+            var mask = UInt32(0)
+            var pi = self.limbs[i].parent_limb
+            for j in range(n):
+                if i == j:
+                    continue
+                var pj = self.limbs[j].parent_limb
+                if pi == j or pj == i or (pi >= 0 and pi == pj):
+                    continue
+                mask |= UInt32(1) << UInt32(j)
+            self.self_collision_masks[i] = mask
+        self.enable_self_collision = True
+
+    def set_self_collision_pair(mut self, limb_a: Int, limb_b: Int, enabled: Bool):
+        """Configures whether two limbs (`limb_a`, `limb_b` in `0..31`) collide."""
+        var n = len(self.limbs)
+        if limb_a < 0 or limb_a >= min(32, n) or limb_b < 0 or limb_b >= min(32, n) or limb_a == limb_b:
+            return
+        if len(self.self_collision_masks) != n:
+            self.self_collision_masks = List[UInt32](length=n, fill=UInt32(0))
+        var bit_a = UInt32(1) << UInt32(limb_a)
+        var bit_b = UInt32(1) << UInt32(limb_b)
+        if enabled:
+            self.self_collision_masks[limb_a] |= bit_b
+            self.self_collision_masks[limb_b] |= bit_a
+            self.enable_self_collision = True
+        else:
+            self.self_collision_masks[limb_a] &= ~bit_b
+            self.self_collision_masks[limb_b] &= ~bit_a
+
     def _apply_active_pd_motors(mut self, h: Float32):
         if self.is_limp or self.motor_scale <= Float32(1.0e-5):
             return
 
-        # Optional root attitude gyro/balance PD controller when standing/active
-        if len(self.limbs) > 0 and self.root_attitude_stiffness > Float32(0.0):
-            var kp_r = self.root_attitude_stiffness * self.motor_scale
-            var kd_r = self.root_attitude_damping * self.motor_scale
-            var max_tau_r = self.root_attitude_max_torque * self.motor_scale
-            var err_r = det_quat_to_scaled_angle(
-                self.target_root_world_rot.multiply(self.states[0].rotation.conjugate())
-            )
-            var w_r = self.states[0].angular_vel
-            var denom_r = Float32(1.0) + h * self.states[0].inv_inertia_trans * (kd_r + h * kp_r)
-            var tau_r = (err_r * kp_r - w_r * (kd_r + h * kp_r)) * (Float32(1.0) / denom_r)
-            var tau_r_len = tau_r.length()
-            if tau_r_len > max_tau_r and tau_r_len > Float32(1.0e-6):
-                tau_r = tau_r * (max_tau_r / tau_r_len)
-            self.states[0].angular_vel = self.states[0].angular_vel + self.states[0].apply_world_inv_inertia(
-                tau_r * h, self.limbs[0].local_axis
-            )
+        var n_limbs = len(self.limbs)
+        # 1. Physical ground-reaction root-attitude & COM/Capture-Point balance controller
+        if n_limbs > 0 and self.root_attitude_stiffness > Float32(0.0):
+            var grounded = List[Int]()
+            var support_sum = Vec3()
+            if self.has_floor:
+                var n_f = self.floor_normal
+                for i in range(n_limbs):
+                    var is_g = self.states[i].on_surface
+                    if not is_g:
+                        var half_s = self.states[i].rotation.rotate(
+                            self.limbs[i].local_axis * (Float32(0.5) * self.limbs[i].length * self.scale)
+                        )
+                        var r_c = self.limbs[i].radius * self.scale
+                        var da = (dot(n_f, self.states[i].com_pos - half_s) - self.floor_offset) - r_c
+                        var db = (dot(n_f, self.states[i].com_pos + half_s) - self.floor_offset) - r_c
+                        if min(da, db) <= Float32(0.06) * self.scale:
+                            is_g = True
+                    if is_g:
+                        grounded.append(i)
+                        support_sum = support_sum + self.states[i].com_pos
 
-        # Internal joint PD torque motors (strictly equal-and-opposite action-reaction!)
-        for i in range(len(self.limbs)):
+            var apply_bal = not self.use_physical_balance
+            var cp_lean_corr = Vec3()
+            if self.use_physical_balance:
+                if len(grounded) > 0:
+                    var inv_g = Float32(1.0) / Float32(len(grounded))
+                    var sup_c = support_sum * inv_g
+                    var com = self.total_center_of_mass()
+                    var com_v = self.total_com_velocity()
+                    var g_mag = max(Float32(0.5), self.gravity.length())
+                    var h_com = max(Float32(0.15), dot(com - sup_c, self.floor_normal))
+                    var omega_inv = sqrt(h_com / g_mag)
+                    var cp = com + com_v * omega_inv
+                    var d_cp = cp - sup_c
+                    var d_cp_horiz = d_cp - self.floor_normal * dot(d_cp, self.floor_normal)
+                    self.last_capture_point_err = d_cp_horiz.length()
+                    if self.last_capture_point_err <= self.balance_fall_radius * self.scale:
+                        self.balance_lost = False
+                        apply_bal = True
+                        # Corrective lean torque opposing COM/capture-point drift over support polygon
+                        cp_lean_corr = self.floor_normal.cross(d_cp_horiz) * Float32(-1.2)
+                    else:
+                        self.balance_lost = True
+                else:
+                    self.balance_lost = True
+                    self.last_capture_point_err = Float32(1.0e3)
+
+            if apply_bal:
+                var kp_r = self.root_attitude_stiffness * self.motor_scale
+                var kd_r = self.root_attitude_damping * self.motor_scale
+                var max_tau_r = self.root_attitude_max_torque * self.motor_scale
+                var err_r = det_quat_to_scaled_angle(
+                    self.target_root_world_rot.multiply(self.states[0].rotation.conjugate())
+                ) + cp_lean_corr
+                var w_r = self.states[0].angular_vel
+                var denom_r = Float32(1.0) + h * self.states[0].inv_inertia_trans * (kd_r + h * kp_r)
+                var tau_r = (err_r * kp_r - w_r * (kd_r + h * kp_r)) * (Float32(1.0) / denom_r)
+                var tau_r_len = tau_r.length()
+                if tau_r_len > max_tau_r and tau_r_len > Float32(1.0e-6):
+                    tau_r = tau_r * (max_tau_r / tau_r_len)
+                var j_root = tau_r * h
+                self.states[0].angular_vel = self.states[0].angular_vel + self.states[0].apply_world_inv_inertia(
+                    j_root, self.limbs[0].local_axis
+                )
+                # Equal-and-opposite reaction through grounded support limbs (physical coupling!)
+                if self.use_physical_balance and len(grounded) > 0:
+                    var react_count = 0
+                    for gi in range(len(grounded)):
+                        if grounded[gi] != 0:
+                            react_count += 1
+                    if react_count > 0:
+                        var j_react = j_root * (Float32(-1.0) / Float32(react_count))
+                        for gi in range(len(grounded)):
+                            var g_idx = grounded[gi]
+                            if g_idx != 0:
+                                self.states[g_idx].angular_vel = self.states[g_idx].angular_vel + self.states[g_idx].apply_world_inv_inertia(
+                                    j_react, self.limbs[g_idx].local_axis
+                                )
+
+        # 2. Optional RNEA bottom-up subtree mass/COM for gravity-compensation feedforward
+        var sub_mass = List[Float32](length=n_limbs, fill=Float32(0.0))
+        var sub_mpos = List[Vec3](length=n_limbs, fill=Vec3())
+        if self.enable_gravity_comp and self.gravity.length_squared() > Float32(1.0e-6):
+            for i in range(n_limbs):
+                sub_mass[i] = self.limbs[i].mass
+                sub_mpos[i] = self.states[i].com_pos * self.limbs[i].mass
+            var rev = n_limbs - 1
+            while rev >= 0:
+                var p = self.limbs[rev].parent_limb
+                if p >= 0 and p < n_limbs:
+                    sub_mass[p] += sub_mass[rev]
+                    sub_mpos[p] = sub_mpos[p] + sub_mpos[rev]
+                rev -= 1
+
+        # 3. Internal joint PD torque motors + gravity feedforward (equal-and-opposite action-reaction!)
+        for i in range(n_limbs):
             var def_i = self.limbs[i]
             var p = def_i.parent_limb
-            if p < 0 or p >= len(self.limbs):
+            if p < 0 or p >= n_limbs:
                 continue
             var kp = def_i.active_stiffness * self.motor_scale
             var kd = def_i.active_damping * self.motor_scale
@@ -1470,6 +1609,11 @@ struct ArticulatedRagdoll(Copyable, Movable):
             var inv_i_eff = self.states[i].inv_inertia_trans + self.states[p].inv_inertia_trans
             var denom = Float32(1.0) + h * inv_i_eff * (kd + h * kp)
             var tau_w = (err_w * kp - w_rel * (kd + h * kp)) * (Float32(1.0) / denom)
+            if self.enable_gravity_comp and sub_mass[i] > Float32(1.0e-5):
+                var pivot_w = self.states[i].com_pos - self.states[i].rotation.rotate(def_i.local_com_offset * self.scale)
+                var com_sub = sub_mpos[i] * (Float32(1.0) / sub_mass[i])
+                var tau_grav = (com_sub - pivot_w).cross(self.gravity * (-sub_mass[i]))
+                tau_w = tau_w + tau_grav * min(Float32(1.0), self.motor_scale)
             var tau_len = tau_w.length()
             if tau_len > max_tau and tau_len > Float32(1.0e-6):
                 tau_w = tau_w * (max_tau / tau_len)
@@ -1562,6 +1706,84 @@ struct ArticulatedRagdoll(Copyable, Movable):
                             face_pen = dz + cap_r
                         var n_w = obb.rotation.rotate(n_loc)
                         self._push_capsule_point_contact(i, sample_w, n_w, face_pen)
+
+        # 3. Configurable limb-vs-limb capsule self-collision resolution
+        if self.enable_self_collision and len(self.self_collision_masks) == len(self.limbs):
+            self._solve_self_collisions()
+
+    def _solve_self_collisions(mut self):
+        var n = min(32, len(self.limbs))
+        for i in range(n):
+            var mask_i = self.self_collision_masks[i]
+            if mask_i == UInt32(0):
+                continue
+            var def_i = self.limbs[i]
+            var half_i = self.states[i].rotation.rotate(def_i.local_axis * (Float32(0.5) * def_i.length * self.scale))
+            var a0 = self.states[i].com_pos - half_i
+            var a1 = self.states[i].com_pos + half_i
+            var ri = def_i.radius * self.scale
+
+            for j in range(i + 1, n):
+                if (mask_i & (UInt32(1) << UInt32(j))) == UInt32(0):
+                    continue
+                var def_j = self.limbs[j]
+                var half_j = self.states[j].rotation.rotate(def_j.local_axis * (Float32(0.5) * def_j.length * self.scale))
+                var b0 = self.states[j].com_pos - half_j
+                var b1 = self.states[j].com_pos + half_j
+                var rj = def_j.radius * self.scale
+                var r_sum = ri + rj
+
+                # Closest points between segments [a0, a1] and [b0, b1]
+                var d1 = a1 - a0
+                var d2 = b1 - b0
+                var r = a0 - b0
+                var a = d1.dot(d1)
+                var e = d2.dot(d2)
+                var f = d2.dot(r)
+                var s: Float32 = Float32(0.0)
+                var t: Float32 = Float32(0.0)
+                if a <= Float32(1.0e-8) and e <= Float32(1.0e-8):
+                    s = Float32(0.0)
+                    t = Float32(0.0)
+                elif a <= Float32(1.0e-8):
+                    t = max(Float32(0.0), min(Float32(1.0), f / e))
+                else:
+                    var c = d1.dot(r)
+                    if e <= Float32(1.0e-8):
+                        s = max(Float32(0.0), min(Float32(1.0), -c / a))
+                    else:
+                        var b = d1.dot(d2)
+                        var denom = a * e - b * b
+                        if denom > Float32(1.0e-8):
+                            s = max(Float32(0.0), min(Float32(1.0), (b * f - c * e) / denom))
+                        var t_nom = b * s + f
+                        if t_nom < Float32(0.0):
+                            t = Float32(0.0)
+                            s = max(Float32(0.0), min(Float32(1.0), -c / a))
+                        elif t_nom > e:
+                            t = Float32(1.0)
+                            s = max(Float32(0.0), min(Float32(1.0), (b - c) / a))
+                        else:
+                            t = t_nom / e
+                var cp_i = a0 + d1 * s
+                var cp_j = b0 + d2 * t
+                var diff = cp_i - cp_j
+                var dist = diff.length()
+                if dist < r_sum:
+                    var normal = (
+                        diff * (Float32(1.0) / dist)
+                        if dist > Float32(1.0e-6)
+                        else Vec3(Float32(1.0), Float32(0.0), Float32(0.0))
+                    )
+                    var pen = r_sum - dist
+                    var wi = self.states[i].inv_mass
+                    var wj = self.states[j].inv_mass
+                    var w_tot = wi + wj
+                    if w_tot > Float32(1.0e-9):
+                        var corr = normal * (pen / w_tot)
+                        self.states[i].com_pos = self.states[i].com_pos + corr * wi
+                        self.states[j].com_pos = self.states[j].com_pos - corr * wj
+                        self.self_collision_contacts += 1
 
     def _solve_joint_constraints(mut self, h: Float32):
         var alpha_h = self.joint_compliance / max(Float32(1.0e-8), h * h)
@@ -2032,6 +2254,7 @@ struct ArticulatedRagdoll(Copyable, Movable):
         inertial.has_pose = True
         inertial.is_settled = False
         inertial.has_prev_settled = False
+        inertial.quintic_active = False
         self.is_limp = False
         self.is_active = False
 

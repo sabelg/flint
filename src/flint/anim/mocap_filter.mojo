@@ -20,12 +20,14 @@ from flint.anim.mocap_types import (
     SOMA77_LEFT_HAND,
     SOMA77_LEFT_LEG,
     SOMA77_LEFT_SHIN,
+    SOMA77_LEFT_TOE_BASE,
     SOMA77_RIGHT_ARM,
     SOMA77_RIGHT_FOOT,
     SOMA77_RIGHT_FOREARM,
     SOMA77_RIGHT_HAND,
     SOMA77_RIGHT_LEG,
     SOMA77_RIGHT_SHIN,
+    SOMA77_RIGHT_TOE_BASE,
 )
 
 comptime TWO_PI: Float32 = Float32(6.28318530717958647692)
@@ -1060,6 +1062,66 @@ def _build_lag_free_contact_track(
     )
 
 
+def orient_foot_flat_to_ground(
+    mut take: MocapTake,
+    ground_y: Float32,
+    strength: Float32 = Float32(0.85),
+):
+    """Levels planted ankle/toe vectors parallel to the ground plane during stance intervals.
+
+    Eliminates toe-through-floor tipping after positional 2-bone leg cleanup while
+    keeping local ankle rotations consistent with world toe positions.
+    """
+    var n_frames = len(take.frames)
+    if n_frames == 0:
+        return
+    var alpha = max(Float32(0.0), min(Float32(1.0), strength))
+    if alpha <= Float32(1.0e-5):
+        return
+    var l_foot = _resolve_take_joint(take, "LeftFoot", "left_ankle", SOMA77_LEFT_FOOT)
+    var r_foot = _resolve_take_joint(take, "RightFoot", "right_ankle", SOMA77_RIGHT_FOOT)
+    var l_toe = _resolve_take_joint(take, "LeftToeBase", "left_toe", SOMA77_LEFT_TOE_BASE)
+    var r_toe = _resolve_take_joint(take, "RightToeBase", "right_toe", SOMA77_RIGHT_TOE_BASE)
+    var safe_ground = ground_y if isfinite(ground_y) else Float32(0.0)
+
+    for f in range(n_frames):
+        var nj_pos = len(take.frames[f].joint_positions)
+        var nj_rot = len(take.frames[f].joint_rotations)
+        for side in range(2):
+            var in_contact = take.frames[f].left_foot_contact if side == 0 else take.frames[f].right_foot_contact
+            if not in_contact:
+                continue
+            var f_idx = l_foot if side == 0 else r_foot
+            var t_idx = l_toe if side == 0 else r_toe
+            if f_idx < 0 or t_idx < 0 or f_idx >= nj_pos or t_idx >= nj_pos:
+                continue
+            var p_ankle = take.frames[f].joint_positions[f_idx]
+            var p_toe = take.frames[f].joint_positions[t_idx]
+            var v_foot = p_toe - p_ankle
+            var flen = v_foot.length()
+            if flen < Float32(0.02):
+                continue
+            var target_toe_y = max(safe_ground, p_ankle.y * Float32(0.45) + safe_ground * Float32(0.55))
+            var horiz = Vec3(v_foot.x, Float32(0.0), v_foot.z)
+            var hlen = horiz.length()
+            if hlen < Float32(0.01):
+                continue
+            var dy_des = max(-flen * Float32(0.5), min(flen * Float32(0.5), target_toe_y - p_ankle.y))
+            var h_scale = sqrt(max(Float32(0.0), flen * flen - dy_des * dy_des)) / hlen
+            var v_flat = Vec3(horiz.x * h_scale, dy_des, horiz.z * h_scale)
+            var v_new = (v_foot * (Float32(1.0) - alpha) + v_flat * alpha)
+            if v_new.length() > Float32(1.0e-4):
+                v_new = v_new * (flen / v_new.length())
+                take.frames[f].joint_positions[t_idx] = p_ankle + v_new
+                if f_idx < nj_rot:
+                    var wq = _compute_world_quats(take.parent_indices, take.frames[f].joint_rotations)
+                    var dq = shortest_arc_quat(v_foot, v_new)
+                    var w_new = dq.multiply(wq[f_idx]).normalized()
+                    var par = take.parent_indices[f_idx] if f_idx < len(take.parent_indices) else -1
+                    var w_par = wq[par] if (par >= 0 and par < len(wq)) else Quat.identity()
+                    take.frames[f].joint_rotations[f_idx] = w_par.conjugate().multiply(w_new).normalized()
+
+
 def apply_mocap_cleanup_to_take(
     mut take: MocapTake, cfg: ContactCleanupConfig
 ) -> MocapCleanupMetrics:
@@ -1333,6 +1395,8 @@ def apply_mocap_cleanup_to_take(
                 r_locked[f],
                 r_foot_desc,
             )
+
+        orient_foot_flat_to_ground(take, cur_ground, cfg.foot_lock_strength)
 
     # 3. Optional Palm Contact Detection & Lock (speed-only so elevated props/walls work)
     if cfg.enable_palm_lock and l_hand_idx >= 0 and r_hand_idx >= 0:

@@ -12,12 +12,20 @@
     onto arbitrary weapon-local grip sockets.
 """
 from std.collections import List
-from std.math import sqrt
 
-from flint.anim.inertialize import quat_from_scaled_angle_axis
-from flint.core.detmath import PI as _PI, det_acos, det_cos, det_sin
+from flint.anim.inertialize import quat_from_scaled_angle_axis, quat_to_scaled_angle_axis
+from flint.anim.pose import SkeletonInstance
+from flint.assets.model import NativeModel
+from flint.core.detmath import PI as _PI, det_acos, det_cos, det_sin, det_sqrt_f64
 from flint.core.math import Quat, Vec3
 from flint.physics.poly_inertia import jacobi_eig3x3
+
+
+@always_inline
+def _det_sqrt(x: Float32) -> Float32:
+    if x <= Float32(0.0):
+        return Float32(0.0)
+    return Float32(det_sqrt_f64(Float64(x)))
 
 
 @fieldwise_init
@@ -63,26 +71,70 @@ struct IkChain(Copyable, Movable):
         self.root_rot = copy.root_rot
         self.joints = copy.joints.copy()
 
-    def forward_kinematics(self) -> Tuple[List[Vec3], List[Vec3]]:
-        """Returns `(joint_positions[n+1], world_axes[n])` where `joint_positions[n]` is end effector."""
-        var pos = List[Vec3]()
-        var axes = List[Vec3]()
+    def forward_kinematics_into(self, mut pos: List[Vec3], mut axes: List[Vec3]):
+        """Zero-allocation forward kinematics writing into pre-sized scratch buffers."""
+        var n = len(self.joints)
+        if len(pos) != n + 1:
+            pos = List[Vec3](length=n + 1, fill=Vec3())
+        if len(axes) != n:
+            axes = List[Vec3](length=n, fill=Vec3(0.0, 1.0, 0.0))
         var cur_p = self.root_pos
         var cur_q = self.root_rot.normalized()
-        pos.append(cur_p)
-        for i in range(len(self.joints)):
+        pos[0] = cur_p
+        for i in range(n):
             ref j = self.joints[i]
             var w_axis = cur_q.rotate(j.axis).normalized()
-            axes.append(w_axis)
+            axes[i] = w_axis
             var dq = quat_from_scaled_angle_axis(w_axis * j.angle)
             cur_q = (dq * cur_q).normalized()
             cur_p = cur_p + cur_q.rotate(j.offset)
-            pos.append(cur_p)
+            pos[i + 1] = cur_p
+
+    def forward_kinematics(self) -> Tuple[List[Vec3], List[Vec3]]:
+        """Returns `(joint_positions[n+1], world_axes[n])` where `joint_positions[n]` is end effector."""
+        var pos = List[Vec3](length=len(self.joints) + 1, fill=Vec3())
+        var axes = List[Vec3](length=len(self.joints), fill=Vec3(0.0, 1.0, 0.0))
+        self.forward_kinematics_into(pos, axes)
         return (pos^, axes^)
 
     def end_effector(self) -> Vec3:
-        var fk = self.forward_kinematics()
-        return fk[0][len(fk[0]) - 1]
+        var cur_p = self.root_pos
+        var cur_q = self.root_rot.normalized()
+        for i in range(len(self.joints)):
+            ref j = self.joints[i]
+            var w_axis = cur_q.rotate(j.axis).normalized()
+            var dq = quat_from_scaled_angle_axis(w_axis * j.angle)
+            cur_q = (dq * cur_q).normalized()
+            cur_p = cur_p + cur_q.rotate(j.offset)
+        return cur_p
+
+
+struct IkSdlsScratch(Copyable, Movable):
+    """Reusable zero-allocation scratch workspace for `solve_ik_sdls_scratch`."""
+    var pts: List[Vec3]
+    var axes: List[Vec3]
+    var j_cols: List[Vec3]
+    var dq: List[Float32]
+    var v_modes: List[Float32]  # flat 3 * n
+    var q_sec: List[Float32]
+
+    def __init__(out self, n: Int = 0):
+        self.pts = List[Vec3](length=n + 1, fill=Vec3())
+        self.axes = List[Vec3](length=n, fill=Vec3(0.0, 1.0, 0.0))
+        self.j_cols = List[Vec3](length=n, fill=Vec3())
+        self.dq = List[Float32](length=n, fill=Float32(0.0))
+        self.v_modes = List[Float32](length=3 * n, fill=Float32(0.0))
+        self.q_sec = List[Float32](length=n, fill=Float32(0.0))
+
+    def ensure(mut self, n: Int):
+        if len(self.dq) == n:
+            return
+        self.pts = List[Vec3](length=n + 1, fill=Vec3())
+        self.axes = List[Vec3](length=n, fill=Vec3(0.0, 1.0, 0.0))
+        self.j_cols = List[Vec3](length=n, fill=Vec3())
+        self.dq = List[Float32](length=n, fill=Float32(0.0))
+        self.v_modes = List[Float32](length=3 * n, fill=Float32(0.0))
+        self.q_sec = List[Float32](length=n, fill=Float32(0.0))
 
 
 @fieldwise_init
@@ -103,6 +155,111 @@ def _quat_to_cols(q: Quat) -> Array[Vec3, 3]:
     return out^
 
 
+def solve_ik_sdls_scratch(
+    mut chain: IkChain,
+    target: Vec3,
+    mut scratch: IkSdlsScratch,
+    max_iters: Int = 48,
+    tol: Float32 = 1e-4,
+    max_step_rad: Float32 = 0.45,
+    nullspace_gain: Float32 = 0.12,
+) -> IkSolveResult:
+    """Zero-allocation Buss & Kim (2005) SDLS Jacobian IK with SVD null-space posture stacking."""
+    var n = len(chain.joints)
+    if n == 0:
+        return IkSolveResult(False, 0, (target - chain.root_pos).length(), chain.root_pos)
+
+    scratch.ensure(n)
+    var iters = 0
+
+    for it in range(max_iters):
+        iters = it + 1
+        chain.forward_kinematics_into(scratch.pts, scratch.axes)
+        var end_p = scratch.pts[n]
+        var e = target - end_p
+        var err_len = e.length()
+        if err_len <= tol:
+            return IkSolveResult(True, iters, err_len, end_p)
+
+        # Build 3xN geometric Jacobian columns J[:, i] = axis_i x (end_p - pts[i])
+        var g00 = 0.0; var g11 = 0.0; var g22 = 0.0
+        var g01 = 0.0; var g02 = 0.0; var g12 = 0.0
+        for i in range(n):
+            var c = scratch.axes[i].cross(end_p - scratch.pts[i])
+            scratch.j_cols[i] = c
+            scratch.dq[i] = Float32(0.0)
+            var cx = Float64(c.x); var cy = Float64(c.y); var cz = Float64(c.z)
+            g00 += cx * cx; g11 += cy * cy; g22 += cz * cz
+            g01 += cx * cy; g02 += cx * cz; g12 += cy * cz
+
+        var eig = jacobi_eig3x3(g00, g11, g22, g01, g02, g12)
+        var lam = eig[0]
+        var u_cols = _quat_to_cols(eig[1])
+        var sig: Array[Float32, 3] = [
+            _det_sqrt(max(Float32(0.0), lam.x)),
+            _det_sqrt(max(Float32(0.0), lam.y)),
+            _det_sqrt(max(Float32(0.0), lam.z)),
+        ]
+
+        var active_modes = 0
+        for k in range(3):
+            var sk = sig[k]
+            if sk < Float32(1e-5):
+                continue
+            var uk = u_cols[k]
+            var inv_s = Float32(1.0) / sk
+            var m_sum = Float32(0.0)
+            var n_sum = Float32(0.0)
+            var mode_off = active_modes * n
+            for i in range(n):
+                var ji_dot_u = scratch.j_cols[i].dot(uk)
+                var vi = ji_dot_u * inv_s
+                scratch.v_modes[mode_off + i] = vi
+                m_sum += abs(vi) * scratch.j_cols[i].length()
+                n_sum += abs(ji_dot_u)
+            active_modes += 1
+
+            var alpha = uk.dot(e)
+            var n_k = max(Float32(1e-5), n_sum)
+            var m_k = max(Float32(1e-5), m_sum)
+            var gamma_k = min(Float32(1.0), n_k / m_k) * max_step_rad
+            var omega_scale = alpha * inv_s
+            var max_vi = Float32(0.0)
+            for i in range(n):
+                max_vi = max(max_vi, abs(scratch.v_modes[mode_off + i] * omega_scale))
+            var damp = Float32(1.0)
+            if max_vi > gamma_k and max_vi > Float32(1e-8):
+                damp = gamma_k / max_vi
+            var coeff = omega_scale * damp
+            for i in range(n):
+                scratch.dq[i] += scratch.v_modes[mode_off + i] * coeff
+
+        if nullspace_gain > Float32(0.0) and active_modes < n:
+            for i in range(n):
+                scratch.q_sec[i] = (chain.joints[i].rest_angle - chain.joints[i].angle) * nullspace_gain
+            for mk in range(active_modes):
+                var mode_off = mk * n
+                var proj = Float32(0.0)
+                for i in range(n):
+                    proj += scratch.v_modes[mode_off + i] * scratch.q_sec[i]
+                for i in range(n):
+                    scratch.q_sec[i] -= scratch.v_modes[mode_off + i] * proj
+            for i in range(n):
+                scratch.dq[i] += scratch.q_sec[i]
+
+        var max_dq = Float32(0.0)
+        for i in range(n):
+            max_dq = max(max_dq, abs(scratch.dq[i]))
+        var g_scale = max_step_rad / max_dq if max_dq > max_step_rad else Float32(1.0)
+        for i in range(n):
+            var a_new = chain.joints[i].angle + scratch.dq[i] * g_scale
+            chain.joints[i].angle = max(chain.joints[i].min_angle, min(chain.joints[i].max_angle, a_new))
+
+    var end_final = chain.end_effector()
+    var err_final = (target - end_final).length()
+    return IkSolveResult(err_final <= tol, iters, err_final, end_final)
+
+
 def solve_ik_sdls(
     mut chain: IkChain,
     target: Vec3,
@@ -112,110 +269,8 @@ def solve_ik_sdls(
     nullspace_gain: Float32 = 0.12,
 ) -> IkSolveResult:
     """Buss & Kim (2005) SDLS Jacobian IK with SVD null-space posture stacking & joint box limits."""
-    var n = len(chain.joints)
-    if n == 0:
-        return IkSolveResult(False, 0, (target - chain.root_pos).length(), chain.root_pos)
-
-    var iters = 0
-
-    for it in range(max_iters):
-        iters = it + 1
-        var fk = chain.forward_kinematics()
-        ref pts = fk[0]
-        ref axes = fk[1]
-        var end_p = pts[n]
-        var e = target - end_p
-        var err_len = e.length()
-        if err_len <= tol:
-            return IkSolveResult(True, iters, err_len, end_p)
-
-        # Build 3xN geometric Jacobian columns J[:, i] = axis_i x (end_p - pts[i])
-        var j_cols = List[Vec3]()
-        for i in range(n):
-            j_cols.append(axes[i].cross(end_p - pts[i]))
-
-        # Form 3x3 symmetric G = J * J^T in Float64
-        var g00 = 0.0; var g11 = 0.0; var g22 = 0.0
-        var g01 = 0.0; var g02 = 0.0; var g12 = 0.0
-        for i in range(n):
-            var c = j_cols[i]
-            var cx = Float64(c.x); var cy = Float64(c.y); var cz = Float64(c.z)
-            g00 += cx * cx; g11 += cy * cy; g22 += cz * cz
-            g01 += cx * cy; g02 += cx * cz; g12 += cy * cz
-
-        var eig = jacobi_eig3x3(g00, g11, g22, g01, g02, g12)
-        var lam = eig[0]  # eigenvalues = sigma_k^2
-        var u_cols = _quat_to_cols(eig[1])
-        var sig: Array[Float32, 3] = [
-            sqrt(max(Float32(0.0), lam.x)),
-            sqrt(max(Float32(0.0), lam.y)),
-            sqrt(max(Float32(0.0), lam.z)),
-        ]
-
-        # Compute right singular vectors V_k = (1/sigma_k) * J^T * u_k for active singular modes
-        var dq = List[Float32](length=n, fill=Float32(0.0))
-        var v_modes = List[List[Float32]]()
-
-        for k in range(3):
-            var sk = sig[k]
-            if sk < Float32(1e-5):
-                continue
-            var uk = u_cols[k]
-            var vk = List[Float32](length=n, fill=Float32(0.0))
-            var inv_s = Float32(1.0) / sk
-            var m_sum = Float32(0.0)
-            var n_sum = Float32(0.0)
-            for i in range(n):
-                var ji_dot_u = j_cols[i].dot(uk)
-                vk[i] = ji_dot_u * inv_s
-                m_sum += abs(vk[i]) * j_cols[i].length()
-                n_sum += abs(ji_dot_u)
-            v_modes.append(vk.copy())
-
-            # Buss & Kim SDLS selective clamping per singular mode
-            var alpha = uk.dot(e)
-            var n_k = max(Float32(1e-5), n_sum)
-            var m_k = max(Float32(1e-5), m_sum)
-            var gamma_k = min(Float32(1.0), n_k / m_k) * max_step_rad
-            var omega_scale = alpha * inv_s
-            # Clamp mode step vector to gamma_k in L-infinity norm
-            var max_vi = Float32(0.0)
-            for i in range(n):
-                max_vi = max(max_vi, abs(vk[i] * omega_scale))
-            var damp = Float32(1.0)
-            if max_vi > gamma_k and max_vi > Float32(1e-8):
-                damp = gamma_k / max_vi
-            var coeff = omega_scale * damp
-            for i in range(n):
-                dq[i] += vk[i] * coeff
-
-        # Orthogonal null-space posture stacking: P_1 * q_posture = q_p - sum_k (v_k . q_p) v_k
-        if nullspace_gain > Float32(0.0) and len(v_modes) < n:
-            var q_sec = List[Float32](length=n, fill=Float32(0.0))
-            for i in range(n):
-                q_sec[i] = (chain.joints[i].rest_angle - chain.joints[i].angle) * nullspace_gain
-            for mk in range(len(v_modes)):
-                ref vk = v_modes[mk]
-                var proj = Float32(0.0)
-                for i in range(n):
-                    proj += vk[i] * q_sec[i]
-                for i in range(n):
-                    q_sec[i] -= vk[i] * proj
-            for i in range(n):
-                dq[i] += q_sec[i]
-
-        # Global step cap & active-set box limit clamp
-        var max_dq = Float32(0.0)
-        for i in range(n):
-            max_dq = max(max_dq, abs(dq[i]))
-        var g_scale = max_step_rad / max_dq if max_dq > max_step_rad else Float32(1.0)
-        for i in range(n):
-            var a_new = chain.joints[i].angle + dq[i] * g_scale
-            chain.joints[i].angle = max(chain.joints[i].min_angle, min(chain.joints[i].max_angle, a_new))
-
-    var end_final = chain.end_effector()
-    var err_final = (target - end_final).length()
-    return IkSolveResult(err_final <= tol, iters, err_final, end_final)
+    var scratch = IkSdlsScratch(len(chain.joints))
+    return solve_ik_sdls_scratch(chain, target, scratch, max_iters, tol, max_step_rad, nullspace_gain)
 
 
 # ---------------------------------------------------------------------------
@@ -330,7 +385,7 @@ def solve_two_bone_positions(
     var d = max(min_d, min(max_d, dist))
     var cos_a = (upper_len * upper_len + d * d - lower_len * lower_len) / max(Float32(1e-6), Float32(2.0) * upper_len * d)
     cos_a = max(Float32(-1.0), min(Float32(1.0), cos_a))
-    var sin_a = sqrt(max(Float32(0.0), Float32(1.0) - cos_a * cos_a))
+    var sin_a = _det_sqrt(max(Float32(0.0), Float32(1.0) - cos_a * cos_a))
     var bend = pole_dir - dir * pole_dir.dot(dir)
     if bend.length_squared() < Float32(1e-8):
         var ref_v = Vec3(0.0, 1.0, 0.0) if abs(dir.y) < Float32(0.9) else Vec3(1.0, 0.0, 0.0)
@@ -369,3 +424,501 @@ def solve_two_hand_grip(
         off_hand=sol_l[1],
         off_residual_m=(sol_l[1] - tgt_l).length(),
     )
+
+
+# ---------------------------------------------------------------------------
+# 4. Zero-Allocation `detmath`-Pure `FullBodyIkSolver` on `SkeletonInstance`
+# ---------------------------------------------------------------------------
+
+@fieldwise_init
+struct JointConeLimit(Copyable, ImplicitlyCopyable, Movable):
+    """Per-joint swing-twist cone & twist-angle limit on a `SkeletonInstance` bone."""
+    var bone_node: Int
+    var twist_axis: Vec3
+    var swing_x_rad: Float32
+    var swing_z_rad: Float32
+    var twist_min_rad: Float32
+    var twist_max_rad: Float32
+    var stiffness: Float32     # [0, 1): 0 = free, 0.8 = stiff spine/clavicle
+    var rest_rot: Quat
+    var mass_weight: Float32
+
+    @staticmethod
+    def make(
+        bone_node: Int,
+        swing_deg: Float32 = 65.0,
+        twist_min_deg: Float32 = -45.0,
+        twist_max_deg: Float32 = 45.0,
+        stiffness: Float32 = 0.15,
+        twist_axis: Vec3 = Vec3(0.0, 1.0, 0.0),
+        rest_rot: Quat = Quat.identity(),
+        mass_weight: Float32 = 1.0,
+    ) -> Self:
+        var d2r = _PI / Float32(180.0)
+        var sw = max(Float32(1.0), min(Float32(175.0), swing_deg)) * d2r
+        return Self(
+            bone_node=bone_node,
+            twist_axis=twist_axis.normalized(),
+            swing_x_rad=sw,
+            swing_z_rad=sw,
+            twist_min_rad=twist_min_deg * d2r,
+            twist_max_rad=twist_max_deg * d2r,
+            stiffness=max(Float32(0.0), min(Float32(0.95), stiffness)),
+            rest_rot=rest_rot.normalized(),
+            mass_weight=max(Float32(0.0), mass_weight),
+        )
+
+
+def clamp_swing_twist_cone(q_local: Quat, limit: JointConeLimit) -> Quat:
+    """Clamps local rotation `q_local` relative to `limit.rest_rot` using exact
+    `detmath` swing-twist decomposition (`q_rel = q_swing * q_twist`)."""
+    var rest_inv = limit.rest_rot.normalized().conjugate()
+    var q_rel = (rest_inv * q_local.normalized()).normalized()
+    if q_rel.w < Float32(0.0):
+        q_rel = Quat(-q_rel.x, -q_rel.y, -q_rel.z, -q_rel.w)
+
+    var axis = limit.twist_axis.normalized()
+    var v = Vec3(q_rel.x, q_rel.y, q_rel.z)
+    var proj = axis * v.dot(axis)
+    var q_twist = Quat(proj.x, proj.y, proj.z, q_rel.w)
+    var tw_l2 = q_twist.length_squared()
+    if tw_l2 > Float32(1.0e-12):
+        var inv_tw = Float32(1.0) / _det_sqrt(tw_l2)
+        q_twist = Quat(q_twist.x * inv_tw, q_twist.y * inv_tw, q_twist.z * inv_tw, q_twist.w * inv_tw)
+    else:
+        q_twist = Quat.identity()
+
+    var q_swing = (q_rel * q_twist.conjugate()).normalized()
+    if q_swing.w < Float32(0.0):
+        q_swing = Quat(-q_swing.x, -q_swing.y, -q_swing.z, -q_swing.w)
+
+    # Clamp twist angle to [twist_min_rad, twist_max_rad]
+    var tw_aa = quat_to_scaled_angle_axis(q_twist)
+    var tw_ang = tw_aa.dot(axis)
+    var tw_clamped = max(limit.twist_min_rad, min(limit.twist_max_rad, tw_ang))
+    var q_tw_c = quat_from_scaled_angle_axis(axis * tw_clamped)
+
+    # Clamp swing angle within elliptical cone (swing_x_rad, swing_z_rad)
+    var sw_aa = quat_to_scaled_angle_axis(q_swing)
+    var sw_mag = sw_aa.length()
+    var q_sw_c = q_swing
+    if sw_mag > Float32(1.0e-6):
+        var ref_u = Vec3(1.0, 0.0, 0.0) if abs(axis.x) < Float32(0.9) else Vec3(0.0, 0.0, 1.0)
+        var t1 = axis.cross(ref_u).normalized()
+        var t2 = axis.cross(t1).normalized()
+        var sx = sw_aa.dot(t1)
+        var sz = sw_aa.dot(t2)
+        var rx = max(Float32(1.0e-3), limit.swing_x_rad)
+        var rz = max(Float32(1.0e-3), limit.swing_z_rad)
+        var ell = (sx / rx) * (sx / rx) + (sz / rz) * (sz / rz)
+        if ell > Float32(1.0):
+            var inv_e = Float32(1.0) / _det_sqrt(ell)
+            var clamped_sw = t1 * (sx * inv_e) + t2 * (sz * inv_e)
+            q_sw_c = quat_from_scaled_angle_axis(clamped_sw)
+
+    return (limit.rest_rot.normalized() * (q_sw_c * q_tw_c)).normalized()
+
+
+@fieldwise_init
+struct IkEffectorTarget(Copyable, ImplicitlyCopyable, Movable):
+    """6-DOF (position + orientation) + look-at effector task for `FullBodyIkSolver`."""
+    var bone_node: Int
+    var chain_root_node: Int   # -1: climb all the way to pelvis/root
+    var target_pos: Vec3
+    var pos_weight: Float32
+    var target_rot: Quat
+    var rot_weight: Float32
+    var look_axis_local: Vec3
+    var look_target: Vec3
+    var look_weight: Float32
+    var is_foot: Bool          # grounded foot anchor (informs CoM & pelvis support)
+
+    @staticmethod
+    def position_rot(
+        bone_node: Int,
+        target_pos: Vec3,
+        target_rot: Quat = Quat.identity(),
+        pos_weight: Float32 = 1.0,
+        rot_weight: Float32 = 0.0,
+        chain_root_node: Int = -1,
+        is_foot: Bool = False,
+    ) -> Self:
+        return Self(
+            bone_node=bone_node,
+            chain_root_node=chain_root_node,
+            target_pos=target_pos,
+            pos_weight=pos_weight,
+            target_rot=target_rot.normalized(),
+            rot_weight=rot_weight,
+            look_axis_local=Vec3(0.0, 0.0, 1.0),
+            look_target=Vec3(),
+            look_weight=Float32(0.0),
+            is_foot=is_foot,
+        )
+
+    @staticmethod
+    def look_at(
+        bone_node: Int,
+        look_target: Vec3,
+        look_axis_local: Vec3 = Vec3(0.0, 0.0, 1.0),
+        look_weight: Float32 = 0.75,
+        chain_root_node: Int = -1,
+    ) -> Self:
+        return Self(
+            bone_node=bone_node,
+            chain_root_node=chain_root_node,
+            target_pos=Vec3(),
+            pos_weight=Float32(0.0),
+            target_rot=Quat.identity(),
+            rot_weight=Float32(0.0),
+            look_axis_local=look_axis_local.normalized(),
+            look_target=look_target,
+            look_weight=look_weight,
+            is_foot=False,
+        )
+
+
+@fieldwise_init
+struct FullBodyIkResult(Copyable, ImplicitlyCopyable, Movable):
+    var converged: Bool
+    var iterations: Int
+    var max_pos_err_m: Float32
+    var max_rot_err_rad: Float32
+    var com_pos: Vec3
+    var pelvis_delta: Vec3
+
+
+struct FullBodyIkSolver(Copyable, Movable):
+    """Zero-allocation `flint.core.detmath`-pure Full-Body Branched-Tree 6-DOF IK Solver
+    operating directly on `SkeletonInstance`:
+    - Simultaneous 6-DOF hand/foot/look effectors across branched chains.
+    - Pelvis / spine / clavicle Center-of-Mass coupling.
+    - Per-bone stiffness weights and exact swing-twist joint cone clamping.
+    - Pre-allocated scratch buffers so `solve()` performs zero heap allocations per iteration."""
+    var pelvis_node: Int
+    var com_target: Vec3
+    var com_weight: Float32
+    var pelvis_pull_gain: Float32
+    var max_pelvis_shift_m: Float32
+    var damping: Float32
+    var max_step_rad: Float32
+    var joint_limits: List[JointConeLimit]
+    var node_to_limit: List[Int]
+    var bone_stiffness: List[Float32]
+    var bone_mass: List[Float32]
+    # Pre-allocated scratch buffers (zero heap allocations inside `solve()`)
+    var _scratch_rot_acc: List[Vec3]
+    var _scratch_rot_w: List[Float32]
+    var _scratch_ancestors: List[Int]
+    var _prepared_nodes: Int
+
+    def __init__(out self, pelvis_node: Int = 0):
+        self.pelvis_node = pelvis_node
+        self.com_target = Vec3()
+        self.com_weight = Float32(0.0)
+        self.pelvis_pull_gain = Float32(0.25)
+        self.max_pelvis_shift_m = Float32(0.35)
+        self.damping = Float32(0.18)
+        self.max_step_rad = Float32(0.30)
+        self.joint_limits = List[JointConeLimit]()
+        self.node_to_limit = List[Int]()
+        self.bone_stiffness = List[Float32]()
+        self.bone_mass = List[Float32]()
+        self._scratch_rot_acc = List[Vec3]()
+        self._scratch_rot_w = List[Float32]()
+        self._scratch_ancestors = List[Int]()
+        self._prepared_nodes = 0
+
+    def prepare(mut self, node_count: Int):
+        """Pre-allocates all per-node scratch buffers so `solve()` runs zero-allocation."""
+        if self._prepared_nodes == node_count and len(self._scratch_rot_acc) == node_count:
+            return
+        self._prepared_nodes = node_count
+        self.node_to_limit = List[Int](length=node_count, fill=-1)
+        self.bone_stiffness = List[Float32](length=node_count, fill=Float32(0.10))
+        self.bone_mass = List[Float32](length=node_count, fill=Float32(1.0))
+        self._scratch_rot_acc = List[Vec3](length=node_count, fill=Vec3())
+        self._scratch_rot_w = List[Float32](length=node_count, fill=Float32(0.0))
+        self._scratch_ancestors = List[Int](length=max(32, node_count), fill=-1)
+        for i in range(len(self.joint_limits)):
+            var bn = self.joint_limits[i].bone_node
+            if bn >= 0 and bn < node_count:
+                self.node_to_limit[bn] = i
+                self.bone_stiffness[bn] = self.joint_limits[i].stiffness
+                self.bone_mass[bn] = self.joint_limits[i].mass_weight
+
+    def add_joint_limit(mut self, limit: JointConeLimit):
+        var idx = len(self.joint_limits)
+        self.joint_limits.append(limit)
+        if limit.bone_node >= 0 and limit.bone_node < len(self.node_to_limit):
+            self.node_to_limit[limit.bone_node] = idx
+            self.bone_stiffness[limit.bone_node] = limit.stiffness
+            self.bone_mass[limit.bone_node] = limit.mass_weight
+
+    def set_bone_stiffness(mut self, bone_node: Int, stiffness: Float32):
+        if bone_node >= 0 and bone_node < len(self.bone_stiffness):
+            self.bone_stiffness[bone_node] = max(Float32(0.0), min(Float32(0.95), stiffness))
+
+    def compute_com(self, skel: SkeletonInstance) -> Vec3:
+        var sum_p = Vec3()
+        var sum_m = Float32(0.0)
+        var n = min(skel.node_count, len(self.bone_mass))
+        for i in range(n):
+            var m = self.bone_mass[i]
+            if m > Float32(0.0):
+                sum_p = sum_p + skel.global_position(i) * m
+                sum_m += m
+        if sum_m > Float32(1.0e-5):
+            return sum_p * (Float32(1.0) / sum_m)
+        return skel.global_position(self.pelvis_node) if self.pelvis_node >= 0 and self.pelvis_node < skel.node_count else Vec3()
+
+    def solve(
+        mut self,
+        mut skel: SkeletonInstance,
+        model: NativeModel,
+        effectors: List[IkEffectorTarget],
+        max_iters: Int = 20,
+        tol: Float32 = 1e-3,
+    ) -> FullBodyIkResult:
+        """Solves simultaneous 6-DOF effectors, look-at tasks, CoM/pelvis coupling, and
+        swing-twist joint cone limits directly on `skel` with zero per-iteration allocations."""
+        skel.ensure_topology(model)
+        var n = skel.node_count
+        if n == 0 or len(effectors) == 0:
+            return FullBodyIkResult(True, 0, Float32(0.0), Float32(0.0), Vec3(), Vec3())
+        self.prepare(n)
+        skel.update_matrices(model)
+
+        var pelvis_init = (
+            skel.pose.t[self.pelvis_node]
+            if self.pelvis_node >= 0 and self.pelvis_node < n
+            else Vec3()
+        )
+        var lam2 = self.damping * self.damping
+        var iters = 0
+        var n_iters = max(1, max_iters)
+
+        for it in range(n_iters):
+            iters = it + 1
+            for i in range(n):
+                self._scratch_rot_acc[i] = Vec3()
+                self._scratch_rot_w[i] = Float32(0.0)
+
+            var iter_pos_err = Float32(0.0)
+            var iter_rot_err = Float32(0.0)
+
+            # 1. Pelvis / CoM coupling: pull pelvis slightly toward effector residuals + CoM target
+            if self.pelvis_node >= 0 and self.pelvis_node < n and (self.pelvis_pull_gain > Float32(0.0) or self.com_weight > Float32(0.0)):
+                var pull_sum = Vec3()
+                var pull_w = Float32(0.0)
+                for ei in range(len(effectors)):
+                    ref eff = effectors[ei]
+                    if eff.pos_weight > Float32(0.0) and eff.bone_node >= 0 and eff.bone_node < n:
+                        var cur_ep = skel.global_position(eff.bone_node)
+                        var err_e = eff.target_pos - cur_ep
+                        var w_e = eff.pos_weight * (Float32(0.6) if eff.is_foot else Float32(0.35))
+                        pull_sum = pull_sum + err_e * w_e
+                        pull_w += w_e
+                var pelvis_step = Vec3()
+                if pull_w > Float32(1.0e-5) and self.pelvis_pull_gain > Float32(0.0):
+                    pelvis_step = pelvis_step + pull_sum * (self.pelvis_pull_gain / pull_w)
+                if self.com_weight > Float32(0.0):
+                    var com_now = self.compute_com(skel)
+                    var com_err = self.com_target - com_now
+                    pelvis_step = pelvis_step + Vec3(com_err.x, Float32(0.0), com_err.z) * (self.com_weight * Float32(0.25))
+                if pelvis_step.length_squared() > Float32(1.0e-10):
+                    var p_parent = skel.parents[self.pelvis_node]
+                    var step_local = pelvis_step
+                    if p_parent >= 0 and p_parent < n:
+                        step_local = skel.global_rotation(p_parent).conjugate().rotate(pelvis_step)
+                    var cand_t = skel.pose.t[self.pelvis_node] + step_local
+                    var total_shift = cand_t - pelvis_init
+                    var s_len = total_shift.length()
+                    if s_len > self.max_pelvis_shift_m and s_len > Float32(1.0e-6):
+                        cand_t = pelvis_init + total_shift * (self.max_pelvis_shift_m / s_len)
+                    skel.pose.t[self.pelvis_node] = cand_t
+                    skel.update_matrices(model)
+
+            # 2. Accumulate damped multi-effector Jacobian updates for every effector
+            for ei in range(len(effectors)):
+                ref eff = effectors[ei]
+                var eb = eff.bone_node
+                if eb < 0 or eb >= n:
+                    continue
+                var end_pos = skel.global_position(eb)
+                var end_rot = skel.global_rotation(eb)
+
+                # Gather ancestor chain up to chain_root_node (or skeleton root)
+                var chain_len = 0
+                var cur = skel.parents[eb]
+                var stop_node = eff.chain_root_node
+                while cur >= 0 and cur < n and chain_len < len(self._scratch_ancestors):
+                    self._scratch_ancestors[chain_len] = cur
+                    chain_len += 1
+                    if cur == stop_node:
+                        break
+                    cur = skel.parents[cur]
+
+                # Position task (3-DOF) via damped least-squares / Jacobian transpose
+                if eff.pos_weight > Float32(0.0) and chain_len > 0:
+                    var e_pos = eff.target_pos - end_pos
+                    var pe_len = e_pos.length()
+                    if pe_len > iter_pos_err:
+                        iter_pos_err = pe_len
+                    if pe_len > tol * Float32(0.25):
+                        var denom = lam2
+                        for ci in range(chain_len):
+                            var jn = self._scratch_ancestors[ci]
+                            var r_vec = end_pos - skel.global_position(jn)
+                            var comp = Float32(1.0) - self.bone_stiffness[jn]
+                            denom += comp * r_vec.length_squared()
+                        var alpha = eff.pos_weight / max(Float32(1.0e-5), denom)
+                        for ci in range(chain_len):
+                            var jn = self._scratch_ancestors[ci]
+                            var r_vec = end_pos - skel.global_position(jn)
+                            var comp = Float32(1.0) - self.bone_stiffness[jn]
+                            var d_omega_w = r_vec.cross(e_pos) * (alpha * comp)
+                            self._scratch_rot_acc[jn] = self._scratch_rot_acc[jn] + d_omega_w
+                            self._scratch_rot_w[jn] += eff.pos_weight
+
+                # Orientation task (3-DOF -> 6-DOF total when combined with pos_weight)
+                if eff.rot_weight > Float32(0.0):
+                    var dq_err = (eff.target_rot.normalized() * end_rot.conjugate()).normalized()
+                    var ang_err = quat_to_scaled_angle_axis(dq_err)
+                    var re_len = ang_err.length()
+                    if re_len > iter_rot_err:
+                        iter_rot_err = re_len
+                    if re_len > tol:
+                        # Apply primarily to end bone + distribute softly to immediate parent
+                        var end_comp = Float32(1.0) - self.bone_stiffness[eb]
+                        self._scratch_rot_acc[eb] = self._scratch_rot_acc[eb] + ang_err * (Float32(0.65) * eff.rot_weight * end_comp)
+                        self._scratch_rot_w[eb] += eff.rot_weight
+                        if chain_len > 0:
+                            var p0 = self._scratch_ancestors[0]
+                            var p_comp = Float32(1.0) - self.bone_stiffness[p0]
+                            self._scratch_rot_acc[p0] = self._scratch_rot_acc[p0] + ang_err * (Float32(0.25) * eff.rot_weight * p_comp)
+                            self._scratch_rot_w[p0] += eff.rot_weight * Float32(0.5)
+
+                # Look-at task (aiming `look_axis_local` toward `look_target`)
+                if eff.look_weight > Float32(0.0):
+                    var cur_dir = end_rot.rotate(eff.look_axis_local).normalized()
+                    var want_v = eff.look_target - end_pos
+                    var wl = want_v.length()
+                    if wl > Float32(1.0e-5):
+                        var want_dir = want_v * (Float32(1.0) / wl)
+                        var dot_d = max(Float32(-1.0), min(Float32(1.0), cur_dir.dot(want_dir)))
+                        var ang_l = det_acos(dot_d)
+                        if ang_l > iter_rot_err:
+                            iter_rot_err = ang_l
+                        var cross_d = cur_dir.cross(want_dir)
+                        var cl = cross_d.length()
+                        if cl > Float32(1.0e-6):
+                            var look_w = (cross_d * (ang_l / cl)) * (Float32(0.55) * eff.look_weight)
+                            self._scratch_rot_acc[eb] = self._scratch_rot_acc[eb] + look_w
+                            self._scratch_rot_w[eb] += eff.look_weight
+                            if chain_len > 0:
+                                var p_spine = self._scratch_ancestors[0]
+                                var sp_comp = Float32(1.0) - self.bone_stiffness[p_spine]
+                                self._scratch_rot_acc[p_spine] = self._scratch_rot_acc[p_spine] + look_w * (Float32(0.35) * sp_comp)
+                                self._scratch_rot_w[p_spine] += eff.look_weight * Float32(0.35)
+
+            if iter_pos_err <= tol and iter_rot_err <= tol * Float32(2.0):
+                break
+
+            # 3. Apply accumulated world rotation deltas in local space & clamp swing-twist cones
+            for jn in range(n):
+                var rw = self._scratch_rot_w[jn]
+                if rw <= Float32(1.0e-6):
+                    continue
+                var d_w = self._scratch_rot_acc[jn] * (Float32(1.0) / max(Float32(1.0), rw))
+                var d_mag = d_w.length()
+                if d_mag > self.max_step_rad and d_mag > Float32(1.0e-6):
+                    d_w = d_w * (self.max_step_rad / d_mag)
+                var dq_w = quat_from_scaled_angle_axis(d_w)
+                var cur_w = skel.global_rotation(jn)
+                var new_w = (dq_w * cur_w).normalized()
+                var par = skel.parents[jn]
+                var new_local = (
+                    (skel.global_rotation(par).conjugate() * new_w).normalized()
+                    if par >= 0 and par < n
+                    else new_w
+                )
+                var lim_idx = self.node_to_limit[jn]
+                if lim_idx >= 0 and lim_idx < len(self.joint_limits):
+                    new_local = clamp_swing_twist_cone(new_local, self.joint_limits[lim_idx])
+                skel.pose.r[jn] = new_local
+
+            skel.update_matrices(model)
+
+        # Final residual check
+        var max_pos_err = Float32(0.0)
+        var max_rot_err = Float32(0.0)
+        for ei in range(len(effectors)):
+            ref eff = effectors[ei]
+            if eff.bone_node < 0 or eff.bone_node >= n:
+                continue
+            if eff.pos_weight > Float32(0.0):
+                max_pos_err = max(max_pos_err, (eff.target_pos - skel.global_position(eff.bone_node)).length())
+            if eff.rot_weight > Float32(0.0):
+                var dq_f = (eff.target_rot.normalized() * skel.global_rotation(eff.bone_node).conjugate()).normalized()
+                max_rot_err = max(max_rot_err, quat_to_scaled_angle_axis(dq_f).length())
+            if eff.look_weight > Float32(0.0):
+                var cur_d = skel.global_rotation(eff.bone_node).rotate(eff.look_axis_local).normalized()
+                var want_v = eff.look_target - skel.global_position(eff.bone_node)
+                if want_v.length() > Float32(1.0e-5):
+                    var d_f = max(Float32(-1.0), min(Float32(1.0), cur_d.dot(want_v.normalized())))
+                    max_rot_err = max(max_rot_err, det_acos(d_f))
+
+        var pelvis_delta = (
+            skel.pose.t[self.pelvis_node] - pelvis_init
+            if self.pelvis_node >= 0 and self.pelvis_node < n
+            else Vec3()
+        )
+        return FullBodyIkResult(
+            converged=max_pos_err <= tol * Float32(5.0),
+            iterations=iters,
+            max_pos_err_m=max_pos_err,
+            max_rot_err_rad=max_rot_err,
+            com_pos=self.compute_com(skel),
+            pelvis_delta=pelvis_delta,
+        )
+
+
+def solve_two_hand_grip_skeleton(
+    mut solver: FullBodyIkSolver,
+    mut skel: SkeletonInstance,
+    model: NativeModel,
+    main_hand_node: Int,
+    off_hand_node: Int,
+    weapon_origin: Vec3,
+    weapon_rot: Quat,
+    main_grip_local: Vec3,
+    off_grip_local: Vec3,
+    chain_root_node: Int = -1,
+    max_iters: Int = 20,
+) -> FullBodyIkResult:
+    """Locks both hands onto weapon-local grip sockets directly on `SkeletonInstance`
+    with spine/clavicle coupling and 6-DOF hand orientation matching."""
+    var q = weapon_rot.normalized()
+    var effectors = List[IkEffectorTarget](capacity=2)
+    effectors.append(
+        IkEffectorTarget.position_rot(
+            main_hand_node,
+            weapon_origin + q.rotate(main_grip_local),
+            q,
+            pos_weight=Float32(1.0),
+            rot_weight=Float32(0.5),
+            chain_root_node=chain_root_node,
+        )
+    )
+    effectors.append(
+        IkEffectorTarget.position_rot(
+            off_hand_node,
+            weapon_origin + q.rotate(off_grip_local),
+            q,
+            pos_weight=Float32(1.0),
+            rot_weight=Float32(0.5),
+            chain_root_node=chain_root_node,
+        )
+    )
+    return solver.solve(skel, model, effectors, max_iters=max_iters)

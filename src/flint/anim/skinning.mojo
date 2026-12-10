@@ -2,7 +2,7 @@
 
 Three methods, one definition, used by the CPU path (the reference, the CPU
 backend, and whatever the GPU pass has not skinned yet) and mirrored step by
-step by the GPU kernel in render/gpu_skinning.mojo:
+step by the GPU compute kernel in render/aaa_skinning_rt.mojo:
 
     SKIN_LBS   linear blend: the weighted sum of the joints' matrices. Cheap,
                and what the engine did before 3.4; a twisted joint collapses
@@ -93,6 +93,7 @@ comptime SKIN_SIDE_SHARPNESS: Float32 = 4.0  # a quaternion within 1/4 of a righ
 comptime SKIN_AGREE_FULL: Float32 = 0.66     # at least this share of the weight agrees: the blended rotation is used
 comptime SKIN_AGREE_NONE: Float32 = 0.52     # this little: linear blend
 comptime SKIN_MAX_MORPHS: Int = 8   # targets moving one vertex (assets/asset_check.mojo)
+comptime SKIN_MAX_INFLUENCES: Int = 8  # up to 8 bone influences per vertex (CPU + Vulkan compute)
 
 
 def skin_method_name(method: Int) -> String:
@@ -260,15 +261,36 @@ def _cofactor_transform_normal(palette: Pointer[Float32, origin=MutAnyOrigin], m
 
 
 def skin_vertex(draw: SkinDraw, position: Vec3, normal: Vec3, center: Vec3, joints_at: Int, weights_at: Int) -> Tuple[Vec3, Vec3]:
-    """A bind-space position and normal in model space, in the draw's pose.
+    """A bind-space position and normal in model space, in the draw's pose (4 influences)."""
+    return skin_vertex_n(draw, position, normal, center, joints_at, weights_at, 4)
+
+
+def skin_vertex_8(
+    draw: SkinDraw, position: Vec3, normal: Vec3, center: Vec3, joints_at: Int, weights_at: Int
+) -> Tuple[Vec3, Vec3]:
+    """Up to 8-influence skeletal skinning (`SKIN_LBS`, `SKIN_DQS`, `SKIN_COR`) matching Vulkan compute."""
+    return skin_vertex_n(draw, position, normal, center, joints_at, weights_at, SKIN_MAX_INFLUENCES)
+
+
+def skin_vertex_n(
+    draw: SkinDraw,
+    position: Vec3,
+    normal: Vec3,
+    center: Vec3,
+    joints_at: Int,
+    weights_at: Int,
+    influence_count: Int,
+) -> Tuple[Vec3, Vec3]:
+    """A bind-space position and normal in model space for `1..8` bone influences.
     Transforms normals via the 3x3 cofactor matrix `cof(M_j)` and normalizes."""
+    var n_inf = max(1, min(SKIN_MAX_INFLUENCES, influence_count))
     var joints = Pointer[UInt16, origin=MutAnyOrigin](unsafe_from_address=joints_at)
     var weights = Pointer[Float32, origin=MutAnyOrigin](unsafe_from_address=weights_at)
     var palette = Pointer[Float32, origin=MutAnyOrigin](unsafe_from_address=draw.palette)
-    var w = Array[Float32, 4](fill=0)
-    var j = Array[Int, 4](fill=0)
+    var w = Array[Float32, SKIN_MAX_INFLUENCES](fill=0)
+    var j = Array[Int, SKIN_MAX_INFLUENCES](fill=0)
     var total = Float32(0)
-    for i in range(4):
+    for i in range(n_inf):
         var weight = weights[unsafe_offset=i]
         var joint = Int(joints[unsafe_offset=i])
         if weight > 0 and joint < draw.joint_count:
@@ -281,7 +303,7 @@ def skin_vertex(draw: SkinDraw, position: Vec3, normal: Vec3, center: Vec3, join
     if draw.method == SKIN_LBS:
         var sp = Vec3()
         var sn = Vec3()
-        for i in range(4):
+        for i in range(n_inf):
             if w[i] <= 0:
                 continue
             var m = j[i] * PALETTE_FLOATS
@@ -301,7 +323,7 @@ def skin_vertex(draw: SkinDraw, position: Vec3, normal: Vec3, center: Vec3, join
     var linear = Vec3()
     var linear_normal = Vec3()
     var moved = Vec3()
-    for i in range(4):
+    for i in range(n_inf):
         if w[i] <= 0:
             continue
         var m = j[i] * PALETTE_FLOATS
@@ -327,7 +349,7 @@ def skin_vertex(draw: SkinDraw, position: Vec3, normal: Vec3, center: Vec3, join
     # sum w (q . b)^2, by power iteration from the heaviest influence's
     # quaternion. It does not depend on any quaternion's sign.
     var pivot = 0
-    for i in range(1, 4):
+    for i in range(1, n_inf):
         if w[i] > w[pivot]:
             pivot = i
     var pq = j[pivot] * PALETTE_FLOATS + PALETTE_QUAT
@@ -341,7 +363,7 @@ def skin_vertex(draw: SkinDraw, position: Vec3, normal: Vec3, center: Vec3, join
         var ny = Float32(0)
         var nz = Float32(0)
         var nw = Float32(0)
-        for i in range(4):
+        for i in range(n_inf):
             if w[i] <= 0:
                 continue
             var q = j[i] * PALETTE_FLOATS + PALETTE_QUAT
@@ -372,7 +394,7 @@ def skin_vertex(draw: SkinDraw, position: Vec3, normal: Vec3, center: Vec3, join
     var ry = Float32(0)
     var rz = Float32(0)
     var rw = Float32(0)
-    for i in range(4):
+    for i in range(n_inf):
         if w[i] <= 0:
             continue
         var q = j[i] * PALETTE_FLOATS + PALETTE_QUAT

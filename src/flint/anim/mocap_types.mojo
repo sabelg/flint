@@ -269,18 +269,35 @@ def world_pose(skel: MbSkeleton, local: List[MbXform], root: MbXform) -> List[Mb
 
 
 struct MbClip(Copyable, Movable):
-    """An animation clip: local transforms per frame, at `sample_rate` Hz."""
+    """An animation clip: local transforms per frame, at `sample_rate` Hz, plus optional contact flags."""
     var skeleton: MbSkeleton
     var sample_rate: Float32
     var frames: List[List[MbXform]]
+    var left_foot_contacts: List[Bool]
+    var right_foot_contacts: List[Bool]
+    var left_hand_contacts: List[Bool]
+    var right_hand_contacts: List[Bool]
 
     def __init__(out self):
         self.skeleton = MbSkeleton()
         self.sample_rate = 30
         self.frames = List[List[MbXform]]()
+        self.left_foot_contacts = List[Bool]()
+        self.right_foot_contacts = List[Bool]()
+        self.left_hand_contacts = List[Bool]()
+        self.right_hand_contacts = List[Bool]()
 
     def num_frames(self) -> Int:
         return len(self.frames)
+
+    def has_contact_flags(self) -> Bool:
+        var nf = len(self.frames)
+        return nf > 0 and (
+            len(self.left_foot_contacts) == nf
+            or len(self.right_foot_contacts) == nf
+            or len(self.left_hand_contacts) == nf
+            or len(self.right_hand_contacts) == nf
+        )
 
     def duration(self) -> Float32:
         if len(self.frames) <= 1 or not isfinite(self.sample_rate) or self.sample_rate <= 0.0:

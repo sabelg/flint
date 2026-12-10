@@ -70,19 +70,26 @@ from flint.render.aaa_gpu_particles import AaaParticleEmitter
 from flint.render.instance_batch import InstanceBatch
 from flint.render.aaa_renderer import AaaSkinnedMeshEntry, FlintAaaVulkanRenderer, zero_push_scratch
 from flint.render.aaa_skinning_rt import (
+    AAA_GPU_SKIN_MODE_COR,
+    AAA_GPU_SKIN_MODE_DQS,
     AAA_GPU_SKIN_MODE_LBS,
     AAA_MAX_SKIN_BONES,
+    AAA_SKIN_COR_CENTERS_BASE,
     AAA_SKIN_CUR_BONES_BASE,
     AAA_SKIN_CUR_MORPH_WEIGHTS_BASE,
     AAA_SKIN_CUR_SMEAR_BASE,
+    AAA_SKIN_EXTRA4_BASE,
     AAA_SKIN_MAX_MORPH_SLOTS,
     AAA_SKIN_MAX_PACKED_U8_JOINTS,
     AAA_SKIN_PREV_BONES_BASE,
     AAA_SKIN_PREV_MORPH_WEIGHTS_BASE,
     AAA_SKIN_PREV_POS_BASE,
     AAA_SKIN_PREV_SMEAR_BASE,
+    AAA_SKIN_WIDE_J03_BASE,
     BoneSmear,
     DualQuat,
+    normalize_and_sort_skin_weights_4_wide,
+    pack_skin_joints_u16,
 )
 from flint.render.material_graph import (
     MaterialAsset,
@@ -1300,15 +1307,40 @@ def _skin_cpu_mesh_with_palette(
     _ = len(palette)
 
 
-def _dispatch_gpu_lbs_skinning(
+def _pack_mesh_wide_joints_u16(bind_mesh: NativeMesh) -> List[UInt32]:
+    var vc = bind_mesh.vertex_count()
+    var out = List[UInt32](length=vc * 2, fill=UInt32(0))
+    for v in range(vc):
+        var j0 = Int(bind_mesh.joints[v * 4 + 0]) if v * 4 + 0 < len(bind_mesh.joints) else 0
+        var j1 = Int(bind_mesh.joints[v * 4 + 1]) if v * 4 + 1 < len(bind_mesh.joints) else 0
+        var j2 = Int(bind_mesh.joints[v * 4 + 2]) if v * 4 + 2 < len(bind_mesh.joints) else 0
+        var j3 = Int(bind_mesh.joints[v * 4 + 3]) if v * 4 + 3 < len(bind_mesh.joints) else 0
+        var w0 = bind_mesh.weights[v * 4 + 0] if v * 4 + 0 < len(bind_mesh.weights) else Float32(1.0)
+        var w1 = bind_mesh.weights[v * 4 + 1] if v * 4 + 1 < len(bind_mesh.weights) else Float32(0.0)
+        var w2 = bind_mesh.weights[v * 4 + 2] if v * 4 + 2 < len(bind_mesh.weights) else Float32(0.0)
+        var w3 = bind_mesh.weights[v * 4 + 3] if v * 4 + 3 < len(bind_mesh.weights) else Float32(0.0)
+        var ns = normalize_and_sort_skin_weights_4_wide(j0, j1, j2, j3, w0, w1, w2, w3)
+        var p = pack_skin_joints_u16(ns[0], ns[1], ns[2], ns[3])
+        out[v * 2 + 0] = p[0]
+        out[v * 2 + 1] = p[1]
+    return out^
+
+
+def _dispatch_gpu_skinning_mode(
     mut gpu: FlintAaaVulkanRenderer,
     skin_entry: AaaSkinnedMeshEntry,
     cur_bones: List[DualQuat],
     prev_bones: List[DualQuat],
     cur_morphs: List[Float32],
     prev_morphs: List[Float32],
+    skin_mode: UInt32,
+    cor_centers: List[Float32] = List[Float32](),
+    wide_joints_u16: List[UInt32] = List[UInt32](),
+    extra4_words: List[UInt32] = List[UInt32](),
 ):
-    """Dispatches `pipe_dq_skinning` on Vulkan with `Push[10] = AAA_GPU_SKIN_MODE_LBS` for rigid `SKIN_LBS` meshes."""
+    """Dispatches `pipe_dq_skinning` on Vulkan compute for `DQS`, `LBS`, or `SKIN_COR`
+    (with optional Le-Hodgins CoR pivots, wide UInt16 joints >256, 8-influence extra4 weights,
+    and pre-skinning morph targets — eliminating CPU skinning fallback!)."""
     if not gpu.active or skin_entry.vertex_count <= 0:
         return
     gpu._remove_pending_skin_update(skin_entry)
@@ -1340,14 +1372,31 @@ def _dispatch_gpu_lbs_skinning(
             cw_words[mi] = bitcast[DType.uint32](cw)
             pw_words[mi] = bitcast[DType.uint32](pw)
 
+    var has_cor = skin_mode == AAA_GPU_SKIN_MODE_COR and len(cor_centers) >= skin_entry.vertex_count * 3
+    var cor_words = List[UInt32]()
+    if has_cor:
+        cor_words = List[UInt32](length=skin_entry.vertex_count * 3, fill=0)
+        for ci in range(skin_entry.vertex_count * 3):
+            cor_words[ci] = bitcast[DType.uint32](cor_centers[ci])
+
+    var has_wide_j = len(wide_joints_u16) >= skin_entry.vertex_count * 2
+    var has_extra4 = len(extra4_words) >= skin_entry.vertex_count * 6
+
     var n_clr = max(n_cur, n_prev)
     var cur_bytes = len(cur_w) * 4
     var prev_bytes = len(prev_w) * 4
     var mw_bytes = max_m * 4
+    var cor_bytes = len(cor_words) * 4
+    var wj_bytes = (skin_entry.vertex_count * 2 * 4) if has_wide_j else 0
+    var ex_bytes = (skin_entry.vertex_count * 6 * 4) if has_extra4 else 0
+
     var st_p = (cur_bytes + 15) & ~15
     var st_cw = st_p + ((prev_bytes + 15) & ~15)
     var st_pw = st_cw + ((mw_bytes + 15) & ~15)
-    var total_b = st_pw + ((mw_bytes + 15) & ~15)
+    var st_cor = st_pw + ((mw_bytes + 15) & ~15)
+    var st_wj = st_cor + ((cor_bytes + 15) & ~15)
+    var st_ex = st_wj + ((wj_bytes + 15) & ~15)
+    var total_b = st_ex + ((ex_bytes + 15) & ~15)
 
     gpu._wait_all_in_flight()
     if total_b > 0:
@@ -1361,7 +1410,17 @@ def _dispatch_gpu_lbs_skinning(
         if mw_bytes > 0:
             _ = external_call["memcpy", Int](gpu.buf_staging.cpu_address + st_cw, Int(cw_words.unsafe_ptr()), mw_bytes)
             _ = external_call["memcpy", Int](gpu.buf_staging.cpu_address + st_pw, Int(pw_words.unsafe_ptr()), mw_bytes)
-    _ = len(cur_w) + len(prev_w) + len(cw_words) + len(pw_words)
+        if cor_bytes > 0:
+            _ = external_call["memcpy", Int](gpu.buf_staging.cpu_address + st_cor, Int(cor_words.unsafe_ptr()), cor_bytes)
+        if wj_bytes > 0:
+            _ = external_call["memcpy", Int](gpu.buf_staging.cpu_address + st_wj, Int(wide_joints_u16.unsafe_ptr()), wj_bytes)
+        if ex_bytes > 0:
+            _ = external_call["memcpy", Int](gpu.buf_staging.cpu_address + st_ex, Int(extra4_words.unsafe_ptr()), ex_bytes)
+    _ = len(cur_w) + len(prev_w) + len(cw_words) + len(pw_words) + len(cor_words)
+
+    var cor_dst_words = AAA_SKIN_COR_CENTERS_BASE + skin_entry.skin_bind_first_slot * 3
+    var wj_dst_words = AAA_SKIN_WIDE_J03_BASE + skin_entry.skin_bind_first_slot * 2
+    var ex_dst_words = AAA_SKIN_EXTRA4_BASE + skin_entry.skin_bind_first_slot * 6
 
     if not gpu.vk.begin_commands(0):
         return
@@ -1372,6 +1431,12 @@ def _dispatch_gpu_lbs_skinning(
     if mw_bytes > 0:
         gpu.vk.copy_buffer(0, gpu.buf_staging, st_cw, gpu.buf_skinning, (AAA_SKIN_CUR_MORPH_WEIGHTS_BASE + m_first) * 4, mw_bytes)
         gpu.vk.copy_buffer(0, gpu.buf_staging, st_pw, gpu.buf_skinning, (AAA_SKIN_PREV_MORPH_WEIGHTS_BASE + m_first) * 4, mw_bytes)
+    if cor_bytes > 0:
+        gpu.vk.copy_buffer(0, gpu.buf_staging, st_cor, gpu.buf_skinning, cor_dst_words * 4, cor_bytes)
+    if wj_bytes > 0:
+        gpu.vk.copy_buffer(0, gpu.buf_staging, st_wj, gpu.buf_skinning, wj_dst_words * 4, wj_bytes)
+    if ex_bytes > 0:
+        gpu.vk.copy_buffer(0, gpu.buf_staging, st_ex, gpu.buf_skinning, ex_dst_words * 4, ex_bytes)
     if n_clr > 0:
         gpu.vk.fill_buffer(0, gpu.buf_skinning, (AAA_SKIN_CUR_SMEAR_BASE + pal_off) * 4, n_clr * 32, 0)
         gpu.vk.fill_buffer(0, gpu.buf_skinning, (AAA_SKIN_PREV_SMEAR_BASE + pal_off) * 4, n_clr * 32, 0)
@@ -1391,8 +1456,10 @@ def _dispatch_gpu_lbs_skinning(
     gpu.push_scratch[7] = UInt32(max(0, skin_entry.morph_count))
     gpu.push_scratch[8] = UInt32(max(0, skin_entry.morph_weight_first_slot))
     gpu.push_scratch[9] = UInt32(max(0, skin_entry.morph_delta_first_slot))
-    gpu.push_scratch[10] = AAA_GPU_SKIN_MODE_LBS
-    gpu.push_scratch[11] = UInt32(0)
+    gpu.push_scratch[10] = skin_mode
+    gpu.push_scratch[11] = UInt32(wj_dst_words) if has_wide_j else UInt32(0)
+    gpu.push_scratch[12] = UInt32(cor_dst_words) if has_cor else UInt32(0)
+    gpu.push_scratch[13] = UInt32(ex_dst_words) if has_extra4 else UInt32(0)
 
     _ = gpu._ensure_dq_skinning_pipeline()
     var ds_skin = gpu.desc_sets[0] if len(gpu.desc_sets) > 0 else gpu.desc_set
@@ -1446,6 +1513,18 @@ def _dispatch_gpu_lbs_skinning(
     var f = gpu.vk.submit(0)
     if f != 0:
         _ = gpu.vk.wait(f)
+
+
+def _dispatch_gpu_lbs_skinning(
+    mut gpu: FlintAaaVulkanRenderer,
+    skin_entry: AaaSkinnedMeshEntry,
+    cur_bones: List[DualQuat],
+    prev_bones: List[DualQuat],
+    cur_morphs: List[Float32],
+    prev_morphs: List[Float32],
+):
+    """Dispatches `pipe_dq_skinning` on Vulkan with `Push[10] = AAA_GPU_SKIN_MODE_LBS` for rigid `SKIN_LBS` meshes."""
+    _dispatch_gpu_skinning_mode(gpu, skin_entry, cur_bones, prev_bones, cur_morphs, prev_morphs, AAA_GPU_SKIN_MODE_LBS)
 
 
 def _skin_and_upload_vulkan_exact(
@@ -1751,8 +1830,36 @@ def _sync_skin_parts(
 
         var all_rigid = cur_rigid and prev_rigid
         var needs_wide_joints = len(skin.joints) > AAA_SKIN_MAX_PACKED_U8_JOINTS
+        var has_gpu_cor = model.skin_method == SKIN_COR and all_rigid and len(bind_mesh.centers) >= bind_mesh.vertex_count() * 3
         if renderer.uses_vulkan():
-            if model.skin_method == SKIN_COR or (model.skin_method == SKIN_LBS and not all_rigid) or needs_wide_joints:
+            if has_gpu_cor:
+                var wide_j = _pack_mesh_wide_joints_u16(bind_mesh) if needs_wide_joints else List[UInt32]()
+                _dispatch_gpu_skinning_mode(
+                    renderer.gpu_slot[0],
+                    part.entry,
+                    cur_dq,
+                    prev_dq,
+                    cur_morphs,
+                    prev_morphs,
+                    AAA_GPU_SKIN_MODE_COR,
+                    bind_mesh.centers,
+                    wide_j,
+                )
+            elif needs_wide_joints and all_rigid:
+                var wide_j = _pack_mesh_wide_joints_u16(bind_mesh)
+                var gpu_mode = AAA_GPU_SKIN_MODE_LBS if model.skin_method == SKIN_LBS else AAA_GPU_SKIN_MODE_DQS
+                _dispatch_gpu_skinning_mode(
+                    renderer.gpu_slot[0],
+                    part.entry,
+                    cur_dq,
+                    prev_dq,
+                    cur_morphs,
+                    prev_morphs,
+                    gpu_mode,
+                    List[Float32](),
+                    wide_j,
+                )
+            elif (model.skin_method == SKIN_COR and not has_gpu_cor) or (model.skin_method == SKIN_LBS and not all_rigid) or needs_wide_joints:
                 var exact_method = model.skin_method if model.skin_method >= 0 else SKIN_DQS
                 _skin_and_upload_vulkan_exact(
                     renderer,

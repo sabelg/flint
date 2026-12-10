@@ -18,8 +18,13 @@ from flint.core.detmath import det_sin, det_cos, det_acos
 from flint.core.math import Vec3
 from flint.core.serial import BlobReader, BlobWriter
 from flint.core.transform import Quat, Mat4, trs
-from flint.core.springs import decay_spring, decay_spring_scalar
 from flint.core.ik import solve_two_bone_pole
+from flint.anim.inertialize import (
+    InertializeScalar,
+    InertializeVec3,
+    InertializeQuat,
+    halflife_to_bollo_duration,
+)
 from flint.assets.model import (
     NativeModel, INTERP_STEP, INTERP_CUBICSPLINE,
 )
@@ -761,19 +766,18 @@ def full_mask(count: Int) -> List[Float32]:
 
 
 struct Inertializer(Copyable, Movable):
-    """Bollo (GDC 2018) scalar-axis clamped rotational + translational + scale
-    inertializer with `is_settled` fast early-out.
+    """Unified Bollo (GDC 2018) zero-overshoot finite-duration quintic inertializer
+    for joint TRS (`t`, `r`, `s`) and `Pose.morphs`, powered by `flint.anim.inertialize`.
 
-    On transition, extracts scalar rotation angle `theta_0 >= 0` and unit axis
-    `u = theta_vec / theta_0`, clamping initial angular velocity along `u` to
-    `dtheta_0 = min(0, omega_diff . u)` and decaying `theta(t) >= 0` monotonically
-    so `||theta(t)||` never overshoots `pi` or oscillates past zero.
-    When `max_active_offset < 1e-5`, sets `is_settled = True` and pays zero
-    per-bone trigonometric calls until the next state transition.
+    On transition, fits C^2 zero-overshoot quintic polynomials reaching exact 0 at
+    finite duration `t1` (no infinite spring tail), and pays zero per-bone trig
+    when `is_settled == True`.
     """
     var has_pose: Bool
     var is_settled: Bool
     var has_prev_settled: Bool
+    var quintic_active: Bool
+    var inertialize_morphs: Bool
     var last_dt: Float32
     var out_t: List[Vec3]
     var out_r: List[Quat]
@@ -793,11 +797,21 @@ struct Inertializer(Copyable, Movable):
     var rot_vel: List[Float32]
     var off_s: List[Vec3]
     var vel_s: List[Vec3]
+    var quintic_t: List[InertializeVec3]
+    var quintic_r: List[InertializeQuat]
+    var quintic_s: List[InertializeVec3]
+    var out_morphs: Dict[Int, List[Float32]]
+    var prev_morphs: Dict[Int, List[Float32]]
+    var out_vel_morphs: Dict[Int, List[Float32]]
+    var off_morphs: Dict[Int, List[Float32]]
+    var quintic_morphs: Dict[Int, List[InertializeScalar]]
 
     def __init__(out self):
         self.has_pose = False
         self.is_settled = True
         self.has_prev_settled = False
+        self.quintic_active = False
+        self.inertialize_morphs = True
         self.last_dt = Float32(0.0166667)
         self.out_t = List[Vec3]()
         self.out_r = List[Quat]()
@@ -817,6 +831,40 @@ struct Inertializer(Copyable, Movable):
         self.rot_vel = List[Float32]()
         self.off_s = List[Vec3]()
         self.vel_s = List[Vec3]()
+        self.quintic_t = List[InertializeVec3]()
+        self.quintic_r = List[InertializeQuat]()
+        self.quintic_s = List[InertializeVec3]()
+        self.out_morphs = Dict[Int, List[Float32]]()
+        self.prev_morphs = Dict[Int, List[Float32]]()
+        self.out_vel_morphs = Dict[Int, List[Float32]]()
+        self.off_morphs = Dict[Int, List[Float32]]()
+        self.quintic_morphs = Dict[Int, List[InertializeScalar]]()
+
+    @staticmethod
+    def _write_quintic_scalar(s: InertializeScalar, mut writer: BlobWriter):
+        writer.f32(s.x0)
+        writer.f32(s.v0)
+        writer.f32(s.a0)
+        writer.f32(s.A)
+        writer.f32(s.B)
+        writer.f32(s.C)
+        writer.f32(s.t1)
+        writer.f32(s.elapsed)
+        writer.f32(s.sign)
+
+    @staticmethod
+    def _read_quintic_scalar(mut reader: BlobReader) -> InertializeScalar:
+        var s = InertializeScalar()
+        s.x0 = reader.f32()
+        s.v0 = reader.f32()
+        s.a0 = reader.f32()
+        s.A = reader.f32()
+        s.B = reader.f32()
+        s.C = reader.f32()
+        s.t1 = reader.f32()
+        s.elapsed = reader.f32()
+        s.sign = reader.f32()
+        return s
 
     def write_history(self, mut writer: BlobWriter):
         writer.boolean(self.has_pose)
@@ -843,6 +891,16 @@ struct Inertializer(Copyable, Movable):
             writer.f32(self.rot_vel[i])
             writer.vec3(self.off_s[i])
             writer.vec3(self.vel_s[i])
+        writer.boolean(self.quintic_active)
+        writer.boolean(self.inertialize_morphs)
+        if self.quintic_active:
+            for i in range(len(self.out_t)):
+                writer.vec3(self.quintic_t[i].axis)
+                Self._write_quintic_scalar(self.quintic_t[i].scalar, writer)
+                writer.vec3(self.quintic_r[i].axis)
+                Self._write_quintic_scalar(self.quintic_r[i].scalar, writer)
+                writer.vec3(self.quintic_s[i].axis)
+                Self._write_quintic_scalar(self.quintic_s[i].scalar, writer)
 
     def read_history(mut self, mut reader: BlobReader) raises:
         var has_pose = reader.boolean()
@@ -857,6 +915,7 @@ struct Inertializer(Copyable, Movable):
         self.has_pose = has_pose
         self.is_settled = settled
         self.has_prev_settled = previous_settled
+        self.quintic_active = False
         self.last_dt = dt
         for i in range(count):
             self.out_t[i] = reader.vec3()
@@ -877,6 +936,19 @@ struct Inertializer(Copyable, Movable):
             self.rot_vel[i] = reader.f32()
             self.off_s[i] = reader.vec3()
             self.vel_s[i] = reader.vec3()
+        if reader.offset + 2 <= reader.limit():
+            var qa = reader.boolean()
+            var im = reader.boolean()
+            self.quintic_active = qa
+            self.inertialize_morphs = im
+            if qa:
+                for i in range(count):
+                    self.quintic_t[i].axis = reader.vec3()
+                    self.quintic_t[i].scalar = Self._read_quintic_scalar(reader)
+                    self.quintic_r[i].axis = reader.vec3()
+                    self.quintic_r[i].scalar = Self._read_quintic_scalar(reader)
+                    self.quintic_s[i].axis = reader.vec3()
+                    self.quintic_s[i].scalar = Self._read_quintic_scalar(reader)
 
     def resize(mut self, count: Int):
         if len(self.out_t) == count:
@@ -899,15 +971,25 @@ struct Inertializer(Copyable, Movable):
         self.rot_vel = List[Float32](length=count, fill=0.0)
         self.off_s = List[Vec3](length=count, fill=Vec3())
         self.vel_s = List[Vec3](length=count, fill=Vec3())
+        self.quintic_t = List[InertializeVec3](length=count, fill=InertializeVec3())
+        self.quintic_r = List[InertializeQuat](length=count, fill=InertializeQuat())
+        self.quintic_s = List[InertializeVec3](length=count, fill=InertializeVec3())
+        self.out_morphs.clear()
+        self.prev_morphs.clear()
+        self.out_vel_morphs.clear()
+        self.off_morphs.clear()
+        self.quintic_morphs.clear()
         self.has_pose = False
         self.is_settled = True
         self.has_prev_settled = False
+        self.quintic_active = False
 
     def reset(mut self):
         """Forget the last output: the next pose is shown as it is."""
         self.has_pose = False
         self.is_settled = True
         self.has_prev_settled = False
+        self.quintic_active = False
         for i in range(len(self.off_t)):
             self.off_t[i] = Vec3()
             self.vel_t[i] = Vec3()
@@ -917,12 +999,184 @@ struct Inertializer(Copyable, Movable):
             self.rot_vel[i] = Float32(0.0)
             self.off_s[i] = Vec3()
             self.vel_s[i] = Vec3()
+            self.quintic_t[i] = InertializeVec3()
+            self.quintic_r[i] = InertializeQuat()
+            self.quintic_s[i] = InertializeVec3()
+        self.out_morphs.clear()
+        self.prev_morphs.clear()
+        self.out_vel_morphs.clear()
+        self.off_morphs.clear()
+        self.quintic_morphs.clear()
+
+    def _arm_quintic_from_offsets(mut self, duration: Float32):
+        """Arms Bollo quintic polynomials from current `off_t`/`rot_ang`/`off_s` offsets."""
+        var count = len(self.off_t)
+        for index in range(count):
+            self.quintic_t[index].start(self.off_t[index], self.vel_t[index], duration)
+            self.quintic_s[index].start(self.off_s[index], self.vel_s[index], duration)
+            self.quintic_r[index].start_angle_axis(
+                self.rot_axis[index], self.rot_ang[index], self.rot_vel[index], duration
+            )
+        self.quintic_active = True
+
+    def _sync_settled_morphs(mut self, pose: Pose, dt: Float32):
+        var keys = List[Int]()
+        for k in pose.morphs.keys():
+            keys.append(k)
+        for ki in range(len(keys)):
+            var node_idx = keys[ki]
+            try:
+                ref src_w = pose.morphs[node_idx]
+                if dt > Float32(0.0):
+                    if node_idx in self.out_morphs:
+                        self.prev_morphs[node_idx] = self.out_morphs[node_idx].copy()
+                    else:
+                        self.prev_morphs[node_idx] = src_w.copy()
+                self.out_morphs[node_idx] = src_w.copy()
+            except:
+                pass
+
+    def _start_morph_quintics(
+        mut self, pose: Pose, ahead: Pose, dt: Float32, duration: Float32
+    ):
+        var inv_dt = Float32(1.0) / max(Float32(1.0e-5), dt)
+        var inv_last = Float32(1.0) / max(Float32(1.0e-5), self.last_dt)
+        # Collect union of node keys across pose.morphs and out_morphs
+        var keys = List[Int]()
+        for k in pose.morphs.keys():
+            keys.append(k)
+        for k in self.out_morphs.keys():
+            if k not in pose.morphs:
+                keys.append(k)
+
+        for ki in range(len(keys)):
+            var node_idx = keys[ki]
+            var n_cur = 0
+            var n_out = 0
+            try:
+                if node_idx in pose.morphs:
+                    n_cur = len(pose.morphs[node_idx])
+                if node_idx in self.out_morphs:
+                    n_out = len(self.out_morphs[node_idx])
+            except:
+                pass
+            var n_w = max(n_cur, n_out)
+            if n_w == 0:
+                continue
+
+            var q_list = List[InertializeScalar](length=n_w, fill=InertializeScalar())
+            var off_list = List[Float32](length=n_w, fill=Float32(0.0))
+            var vel_list = List[Float32](length=n_w, fill=Float32(0.0))
+            for wi in range(n_w):
+                var cur_v = Float32(0.0)
+                var ahead_v = Float32(0.0)
+                var out_v = Float32(0.0)
+                var prev_v: Float32 = Float32(0.0)
+                var out_vel_v = Float32(0.0)
+                try:
+                    if node_idx in pose.morphs and wi < len(pose.morphs[node_idx]):
+                        cur_v = pose.morphs[node_idx][wi]
+                    if node_idx in ahead.morphs and wi < len(ahead.morphs[node_idx]):
+                        ahead_v = ahead.morphs[node_idx][wi]
+                    else:
+                        ahead_v = cur_v
+                    if node_idx in self.out_morphs and wi < len(self.out_morphs[node_idx]):
+                        out_v = self.out_morphs[node_idx][wi]
+                    prev_v = out_v
+                    if node_idx in self.prev_morphs and wi < len(self.prev_morphs[node_idx]):
+                        prev_v = self.prev_morphs[node_idx][wi]
+                    if (
+                        not self.is_settled
+                        and node_idx in self.out_vel_morphs
+                        and wi < len(self.out_vel_morphs[node_idx])
+                    ):
+                        out_vel_v = self.out_vel_morphs[node_idx][wi]
+                    elif self.has_prev_settled:
+                        out_vel_v = (out_v - prev_v) * inv_last
+                except:
+                    _ = prev_v
+                var src_vel = (ahead_v - cur_v) * inv_dt
+                var offset = out_v - cur_v
+                var rel_vel = out_vel_v - src_vel
+                var sc = InertializeScalar()
+                sc.start(offset, rel_vel, duration)
+                q_list[wi] = sc
+                off_list[wi] = offset
+                vel_list[wi] = out_vel_v
+            self.quintic_morphs[node_idx] = q_list^
+            self.off_morphs[node_idx] = off_list^
+            self.out_vel_morphs[node_idx] = vel_list^
+
+    def _step_and_apply_morphs(mut self, mut pose: Pose, dt: Float32) -> Float32:
+        var max_morph_off = Float32(0.0)
+        var inv_dt = Float32(1.0) / max(Float32(1.0e-5), dt) if dt > Float32(0.0) else Float32(0.0)
+        var keys = List[Int]()
+        for k in self.quintic_morphs.keys():
+            keys.append(k)
+        for k in pose.morphs.keys():
+            if k not in self.quintic_morphs:
+                keys.append(k)
+
+        for ki in range(len(keys)):
+            var node_idx = keys[ki]
+            var n_cur = 0
+            var n_q = 0
+            try:
+                if node_idx in pose.morphs:
+                    n_cur = len(pose.morphs[node_idx])
+                if node_idx in self.quintic_morphs:
+                    n_q = len(self.quintic_morphs[node_idx])
+            except:
+                pass
+            var n_w = max(n_cur, n_q)
+            if n_w == 0:
+                continue
+
+            var final_w = List[Float32](length=n_w, fill=Float32(0.0))
+            var prev_w = List[Float32](length=n_w, fill=Float32(0.0))
+            var vel_w = List[Float32](length=n_w, fill=Float32(0.0))
+            var off_w = List[Float32](length=n_w, fill=Float32(0.0))
+            for wi in range(n_w):
+                var cur_v = Float32(0.0)
+                var old_out = Float32(0.0)
+                var off_v = Float32(0.0)
+                try:
+                    if node_idx in pose.morphs and wi < len(pose.morphs[node_idx]):
+                        cur_v = pose.morphs[node_idx][wi]
+                    if node_idx in self.out_morphs and wi < len(self.out_morphs[node_idx]):
+                        old_out = self.out_morphs[node_idx][wi]
+                    else:
+                        old_out = cur_v
+                    if node_idx in self.quintic_morphs and wi < len(self.quintic_morphs[node_idx]):
+                        if dt > Float32(0.0):
+                            off_v = self.quintic_morphs[node_idx][wi].step(dt)
+                        else:
+                            off_v = self.quintic_morphs[node_idx][wi].evaluate_at(
+                                self.quintic_morphs[node_idx][wi].elapsed
+                            )
+                except:
+                    pass
+                var f_val = cur_v + off_v
+                final_w[wi] = f_val
+                prev_w[wi] = old_out
+                off_w[wi] = off_v
+                if dt > Float32(0.0):
+                    vel_w[wi] = (f_val - old_out) * inv_dt
+                max_morph_off = max(max_morph_off, abs(off_v))
+            pose.morphs[node_idx] = final_w.copy()
+            self.prev_morphs[node_idx] = prev_w^
+            self.out_morphs[node_idx] = final_w^
+            self.out_vel_morphs[node_idx] = vel_w^
+            self.off_morphs[node_idx] = off_w^
+        return max_morph_off
 
     def apply(mut self, mut pose: Pose, ahead: Pose, switching: Bool, halflife: Float32, dt: Float32):
-        """Applies Bollo scalar-axis clamped inertialization to `pose` (`t`, `r`, `s`)."""
+        """Applies Bollo (2018) zero-overshoot quintic inertialization to `pose`
+        (`t`, `r`, `s`, and `morphs`)."""
         var count = pose.count()
         self.resize(count)
-        var switch_now = switching and self.has_pose and halflife > Float32(0.0) and dt > Float32(0.0) and ahead.count() == count
+        var duration = halflife_to_bollo_duration(halflife)
+        var switch_now = switching and self.has_pose and duration > Float32(0.0) and dt > Float32(0.0) and ahead.count() == count
 
         # Fast settled early-out: zero per-bone trig!
         if self.has_pose and not switch_now and self.is_settled:
@@ -949,6 +1203,7 @@ struct Inertializer(Copyable, Movable):
                     self.out_r[index] = safe_r
                     self.out_s[index] = pose.s[index]
                     pose.r[index] = safe_r
+            self._sync_settled_morphs(pose, dt)
             return
 
         if switch_now:
@@ -993,6 +1248,12 @@ struct Inertializer(Copyable, Movable):
                     self.rot_vel[index] = Float32(0.0)
                     self.off_r[index] = Vec3()
                     self.vel_r[index] = Vec3()
+            self._arm_quintic_from_offsets(duration)
+            if self.inertialize_morphs:
+                self._start_morph_quintics(pose, ahead, dt, duration)
+            else:
+                self.quintic_morphs.clear()
+                self.off_morphs.clear()
             self.is_settled = False
         elif not self.has_pose:
             for index in range(count):
@@ -1016,25 +1277,42 @@ struct Inertializer(Copyable, Movable):
                 self.prev_r[index] = safe_r
                 self.prev_s[index] = pose.s[index]
                 pose.r[index] = safe_r
+            self._sync_settled_morphs(pose, dt)
             self.has_pose = True
             self.is_settled = True
             self.has_prev_settled = False
+            self.quintic_active = False
             if dt > Float32(0.0):
                 self.last_dt = dt
             return
+        elif not self.is_settled and not self.quintic_active:
+            # Externally seeded offsets (e.g., ragdoll recovery or socket reparent): arm Bollo quintics
+            self._arm_quintic_from_offsets(max(Float32(0.05), duration))
 
         var max_active_offset = Float32(0.0)
+        var all_finished = True
         for index in range(count):
-            if dt > Float32(0.0) and halflife > Float32(0.0):
-                decay_spring(self.off_t[index], self.vel_t[index], halflife, dt)
-                decay_spring(self.off_s[index], self.vel_s[index], halflife, dt)
-                decay_spring_scalar(self.rot_ang[index], self.rot_vel[index], halflife, dt)
-                # Bollo non-negativity clamp prevents scalar angle from crossing 0
-                if self.rot_ang[index] <= Float32(0.0):
-                    self.rot_ang[index] = Float32(0.0)
-                    self.rot_vel[index] = Float32(0.0)
+            if dt > Float32(0.0) and duration > Float32(0.0):
+                var ot = self.quintic_t[index].step(dt)
+                var os = self.quintic_s[index].step(dt)
+                var rang = self.quintic_r[index].step_angle(dt)
+                self.off_t[index] = ot
+                self.vel_t[index] = self.quintic_t[index].derivative_at(self.quintic_t[index].scalar.elapsed)
+                self.off_s[index] = os
+                self.vel_s[index] = self.quintic_s[index].derivative_at(self.quintic_s[index].scalar.elapsed)
+                self.rot_ang[index] = max(Float32(0.0), rang)
+                self.rot_vel[index] = self.quintic_r[index].scalar.derivative_at(self.quintic_r[index].scalar.elapsed)
+                self.rot_axis[index] = self.quintic_r[index].axis
                 self.off_r[index] = self.rot_axis[index] * self.rot_ang[index]
                 self.vel_r[index] = self.rot_axis[index] * self.rot_vel[index]
+                if not (
+                    self.quintic_t[index].is_finished()
+                    and self.quintic_s[index].is_finished()
+                    and self.quintic_r[index].is_finished()
+                ):
+                    all_finished = False
+            else:
+                all_finished = False
 
             var off_t_len = self.off_t[index].length()
             var off_s_len = self.off_s[index].length()
@@ -1070,10 +1348,17 @@ struct Inertializer(Copyable, Movable):
             pose.r[index] = final_r
             pose.s[index] = final_s
 
+        var max_morph_off = Float32(0.0)
+        if self.inertialize_morphs:
+            max_morph_off = self._step_and_apply_morphs(pose, dt)
+        else:
+            self._sync_settled_morphs(pose, dt)
+        max_active_offset = max(max_active_offset, max_morph_off)
+
         if dt > Float32(0.0):
             self.last_dt = dt
             self.has_prev_settled = True
-        if max_active_offset < Float32(1.0e-5):
+        if (all_finished and max_morph_off < Float32(1.0e-5)) or max_active_offset < Float32(1.0e-5):
             for index in range(count):
                 self.off_t[index] = Vec3()
                 self.vel_t[index] = Vec3()
@@ -1083,16 +1368,26 @@ struct Inertializer(Copyable, Movable):
                 self.rot_vel[index] = Float32(0.0)
                 self.off_s[index] = Vec3()
                 self.vel_s[index] = Vec3()
+            self.quintic_morphs.clear()
+            self.off_morphs.clear()
             self.is_settled = True
+            self.quintic_active = False
         self.has_pose = True
 
     def largest_offset(self) -> Float32:
-        """The largest remaining offset: metres of translation, radians of rotation, or scale delta."""
+        """The largest remaining offset: metres of translation, radians of rotation, scale, or morph delta."""
         if self.is_settled:
             return Float32(0.0)
         var largest = Float32(0.0)
         for index in range(len(self.off_t)):
             largest = max(largest, max(self.off_t[index].length(), max(self.rot_ang[index], self.off_s[index].length())))
+        for k in self.off_morphs.keys():
+            try:
+                ref ow = self.off_morphs[k]
+                for wi in range(len(ow)):
+                    largest = max(largest, abs(ow[wi]))
+            except:
+                pass
         return largest
 
 
@@ -1178,6 +1473,7 @@ def reparent_socket_inertial(
     inert.out_r[child_node] = cont_r
     inert.out_s[child_node] = cont_s
     inert.is_settled = False
+    inert.quintic_active = False
 
 
 def bone_mask(model: NativeModel, bones: List[String], weights: List[Float32], children: Bool) -> List[Float32]:

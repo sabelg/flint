@@ -17,6 +17,7 @@ Provides:
 from std.collections import List
 from std.math import abs, isfinite, max, min
 from flint.anim.animator import Animator
+from flint.anim.correctives import PostIkDeformationStack
 from flint.anim.facial import FacialPlugin, FacialRigComponent
 from flint.anim.flanim_ecs import (
     BoneSocketAttachment,
@@ -25,6 +26,7 @@ from flint.anim.flanim_ecs import (
     solve_foot_plant_world,
 )
 from flint.anim.graph import AnimGraphDef, Condition
+from flint.anim.motion_matching import MotionMatchingComponent
 from flint.anim.neural_motion import NeuralInbetweenComponent
 from flint.anim.pose import Pose, SkeletonInstance, blend_into, sample_pose
 from flint.anim.procedural import DEG, FootPlantSolver, Placement
@@ -1042,6 +1044,28 @@ struct SecondaryMotionComponent(Component, Copyable, Movable):
         self.steps_executed = copy.steps_executed
 
 
+struct PostIkDeformationComponent(Component, Copyable, Movable):
+    """Per-entity post-IK deformation stage (`HelperJoints -> RbfPoseDriver -> Correctives`)
+    evaluated automatically in `STAGE_UPDATE` after foot-planting and synced to `SkeletonInstance`."""
+    comptime COMPONENT_ID: UInt64 = comp_hash64("flint.anim.PostIkDeformationComponent")
+    comptime STORAGE_MODE: Int = STORAGE_TABLE
+
+    var stack: PostIkDeformationStack
+    var enabled: Bool
+
+    def __init__(
+        out self,
+        var stack: PostIkDeformationStack = PostIkDeformationStack(),
+        enabled: Bool = True,
+    ):
+        self.stack = stack^
+        self.enabled = enabled
+
+    def __init__(out self, *, copy: Self):
+        self.stack = copy.stack.copy()
+        self.enabled = copy.enabled
+
+
 # ---------------------------------------------------------------------------
 # Registration
 # ---------------------------------------------------------------------------
@@ -1054,12 +1078,14 @@ def register_anim_components(mut world: World):
     _register_non_trivial_anim[BoneSocketComponent](world)
     _register_non_trivial_anim[RigComponent](world)
     _register_non_trivial_anim[NeuralInbetweenComponent](world)
-    _ = world.register_component[FacialRigComponent]()
+    _register_non_trivial_anim[FacialRigComponent](world)
     _ = world.register_component[SecondaryMotionComponent]()
+    _ = world.register_component[PostIkDeformationComponent]()
+    _ = world.register_component[MotionMatchingComponent]()
 
 
 def register_anim_codecs(mut reg: ComponentRegistry):
-    """Registers all 6 animation `SerializableComponent` codecs on `ComponentRegistry`."""
+    """Registers all 7 animation `SerializableComponent` codecs on `ComponentRegistry`."""
     reg.register[SkeletonComponent]()
     reg.register[AnimatorComponent]()
     reg.register[RagdollComponent]()
@@ -1071,6 +1097,7 @@ def register_anim_codecs(mut reg: ComponentRegistry):
     )
     reg.register[RigComponent]()
     reg.register[NeuralInbetweenComponent]()
+    reg.register[FacialRigComponent]()
 
 
 # ---------------------------------------------------------------------------
@@ -1172,13 +1199,25 @@ def _bind_model_clips(mut graph: AnimGraphDef, model: NativeModel) raises -> Lis
         ref st = graph.states[i]
         _remap_clip_conditions(st.when, mapping, graph.clip_names)
         _remap_clip_conditions(st.hold_while, mapping, graph.clip_names)
-        if st.clip >= 0:
+        if st.blend_node >= 0:
+            if st.blend_node >= len(graph.blend_nodes):
+                raise Error("Invalid blend_node in state " + st.name)
+        elif st.clip >= 0:
             st.clip = _resolve_clip_index(st.clip, mapping, graph.clip_names)
         elif st.blend_2d >= 0:
             if st.blend_2d >= len(graph.blend_spaces_2d) or len(graph.blend_spaces_2d[st.blend_2d].samples) == 0:
                 raise Error("Invalid 2D blend space in state " + st.name)
-        elif st.blend < 0 or st.blend >= len(graph.blend_spaces) or len(graph.blend_spaces[st.blend].samples) == 0:
+        elif st.blend >= 0:
+            if st.blend >= len(graph.blend_spaces) or len(graph.blend_spaces[st.blend].samples) == 0:
+                raise Error("Invalid 1D blend space in state " + st.name)
+        elif not st.is_composite:
             raise Error("Invalid 1D blend space in state " + st.name)
+    for i in range(len(graph.blend_nodes)):
+        ref bn = graph.blend_nodes[i]
+        if bn.clip >= 0:
+            bn.clip = _resolve_clip_index(bn.clip, mapping, graph.clip_names)
+    for i in range(len(graph.transitions)):
+        _remap_clip_conditions(graph.transitions[i].conditions, mapping, graph.clip_names)
     for i in range(len(graph.blend_spaces)):
         ref space = graph.blend_spaces[i]
         for j in range(len(space.samples)):
@@ -1192,7 +1231,8 @@ def _bind_model_clips(mut graph: AnimGraphDef, model: NativeModel) raises -> Lis
     for i in range(len(graph.layers)):
         ref layer = graph.layers[i]
         _remap_clip_conditions(layer.when, mapping, graph.clip_names)
-        layer.clip = _resolve_clip_index(layer.clip, mapping, graph.clip_names)
+        if layer.blend_node < 0:
+            layer.clip = _resolve_clip_index(layer.clip, mapping, graph.clip_names)
     return clips^
 
 
@@ -1755,6 +1795,111 @@ def _sys_anim_ragdoll(
                 lt_opt.value()[unsafe_offset=0].rotation = placement.world_yaw_quat()
 
 
+def _sys_anim_motion_matching(
+    world_ptr: Pointer[World, MutAnyOrigin],
+    res_ptr: Pointer[Resources, MutAnyOrigin],
+    _pool_ptr: Pointer[JobPool, MutAnyOrigin],
+    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
+    _ctx: Int,
+):
+    """Drives entities with `MotionMatchingComponent` + `AnimatorComponent` + `SkeletonComponent`."""
+    ref world = world_ptr[unsafe_offset=0]
+    ref resources = res_ptr[unsafe_offset=0]
+    var cache_opt = resources.get_ptr[AnimAssetCache]()
+    if not cache_opt:
+        return
+    ref cache = cache_opt.value()[unsafe_offset=0]
+
+    var dt = Float32(1.0 / 60.0)
+    var ft_opt = resources.get_ptr[FrameTime]()
+    if ft_opt:
+        dt = max(Float32(1.0e-5), ft_opt.value()[unsafe_offset=0].delta_seconds)
+
+    var mask = (
+        world.bit_for[MotionMatchingComponent]()
+        .union(world.bit_for[AnimatorComponent]())
+        .union(world.bit_for[SkeletonComponent]())
+    )
+    var ents = world.query_entities(mask)
+    for i in range(len(ents)):
+        var e = ents[i]
+        var mm_opt = world.get_ptr_mut[MotionMatchingComponent](e)
+        var ac_opt = world.get_ptr_mut[AnimatorComponent](e)
+        var sk_opt = world.get_ptr_mut[SkeletonComponent](e)
+        if not mm_opt or not ac_opt or not sk_opt:
+            continue
+        ref mm = mm_opt.value()[unsafe_offset=0]
+        if not mm.enabled or mm.database.count() == 0:
+            continue
+        ref ac = ac_opt.value()[unsafe_offset=0]
+        ref sk = sk_opt.value()[unsafe_offset=0]
+        var m_idx = cache.find_model(sk.model_id)
+        if m_idx < 0:
+            continue
+        _ = mm.controller.update(
+            mm.database,
+            ac.animator,
+            sk.skeleton,
+            cache.models[m_idx],
+            m_idx,
+            mm.desired_vel_world,
+            mm.desired_facing_rad,
+            dt,
+            mm.ground_y_model,
+        )
+
+
+def _sys_anim_post_ik_deformation(
+    world_ptr: Pointer[World, MutAnyOrigin],
+    res_ptr: Pointer[Resources, MutAnyOrigin],
+    _pool_ptr: Pointer[JobPool, MutAnyOrigin],
+    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
+    _ctx: Int,
+):
+    """Post-IK deformation stage executing:
+    1. `HelperJoints -> RbfPoseDriver -> Correctives` (`PostIkDeformationComponent`).
+    2. `FacialRigComponent` hybrid jaw/eye bone & `skel.pose.morphs` / `NativeNode.morph_weights` sync."""
+    ref world = world_ptr[unsafe_offset=0]
+    ref resources = res_ptr[unsafe_offset=0]
+    var cache_opt = resources.get_ptr_mut[AnimAssetCache]()
+    if not cache_opt:
+        return
+    ref cache = cache_opt.value()[unsafe_offset=0]
+
+    var def_mask = world.bit_for[PostIkDeformationComponent]().union(world.bit_for[SkeletonComponent]())
+    var def_ents = world.query_entities(def_mask)
+    for i in range(len(def_ents)):
+        var e = def_ents[i]
+        var dc_opt = world.get_ptr_mut[PostIkDeformationComponent](e)
+        var sk_opt = world.get_ptr_mut[SkeletonComponent](e)
+        if not dc_opt or not sk_opt:
+            continue
+        ref dc = dc_opt.value()[unsafe_offset=0]
+        if not dc.enabled:
+            continue
+        ref sk = sk_opt.value()[unsafe_offset=0]
+        var m_idx = cache.find_model(sk.model_id)
+        if m_idx < 0:
+            continue
+        dc.stack.apply_to_skeleton(sk.skeleton, cache.models[m_idx])
+
+    var fac_mask = world.bit_for[FacialRigComponent]().union(world.bit_for[SkeletonComponent]())
+    var fac_ents = world.query_entities(fac_mask)
+    for i in range(len(fac_ents)):
+        var e = fac_ents[i]
+        var fp_opt = world.get_ptr[FacialRigComponent](e)
+        var sk_opt = world.get_ptr_mut[SkeletonComponent](e)
+        if not fp_opt or not sk_opt:
+            continue
+        ref fac = fp_opt.value()[unsafe_offset=0]
+        ref sk = sk_opt.value()[unsafe_offset=0]
+        var m_idx = cache.find_model(sk.model_id)
+        if m_idx < 0:
+            continue
+        fac.apply_to_skeleton(sk.skeleton, cache.models[m_idx])
+        fac.apply_to_model(cache.models[m_idx])
+
+
 def _sys_anim_secondary_motion(
     world_ptr: Pointer[World, MutAnyOrigin],
     res_ptr: Pointer[Resources, MutAnyOrigin],
@@ -1924,7 +2069,13 @@ struct AnimPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
         var b_sock = app.world.bit_for[BoneSocketComponent]()
         var b_neural = app.world.bit_for[NeuralInbetweenComponent]()
         var b_sec = app.world.bit_for[SecondaryMotionComponent]()
-        var all_anim = b_lt.union(b_skel).union(b_anim).union(b_rag).union(b_sock).union(b_neural).union(b_sec)
+        var b_post = app.world.bit_for[PostIkDeformationComponent]()
+        var b_fac = app.world.bit_for[FacialRigComponent]()
+        var b_mm = app.world.bit_for[MotionMatchingComponent]()
+        var all_anim = (
+            b_lt.union(b_skel).union(b_anim).union(b_rag).union(b_sock)
+            .union(b_neural).union(b_sec).union(b_post).union(b_fac).union(b_mm)
+        )
 
         FacialPlugin().build(app)
 
@@ -2003,6 +2154,32 @@ struct AnimPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
             after_system_id=id_rag,
             res_reads=ik_r_reads,
         )
+        var mm_r_reads = List[UInt64]()
+        mm_r_reads.append(AnimAssetCache.RESOURCE_ID)
+        mm_r_reads.append(FrameTime.RESOURCE_ID)
+        var id_mm = app.add_system(
+            STAGE_UPDATE,
+            "flint.anim.motion_matching",
+            _sys_anim_motion_matching,
+            reads=all_anim,
+            writes=b_skel.union(b_anim).union(b_mm),
+            exclusive=False,
+            after_system_id=id_anim,
+            res_reads=mm_r_reads,
+        )
+        _ = id_mm
+        var post_r_writes = List[UInt64]()
+        post_r_writes.append(AnimAssetCache.RESOURCE_ID)
+        var id_post_ik = app.add_system(
+            STAGE_UPDATE,
+            "flint.anim.post_ik_deformation",
+            _sys_anim_post_ik_deformation,
+            reads=b_skel.union(b_post).union(b_fac),
+            writes=b_skel.union(b_post),
+            exclusive=False,
+            after_system_id=id_ik,
+            res_writes=post_r_writes,
+        )
         var sec_r_reads = List[UInt64]()
         sec_r_reads.append(AnimAssetCache.RESOURCE_ID)
         sec_r_reads.append(FrameTime.RESOURCE_ID)
@@ -2013,7 +2190,7 @@ struct AnimPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
             reads=b_lt.union(b_skel).union(b_sec),
             writes=b_skel.union(b_sec),
             exclusive=False,
-            after_system_id=id_ik,
+            after_system_id=id_post_ik,
             res_reads=sec_r_reads,
         )
         var sock_r_reads = List[UInt64]()

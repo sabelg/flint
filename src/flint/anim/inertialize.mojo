@@ -8,8 +8,9 @@
     Holden exact closed-form critically damped springs on R, R^3, and SO(3) quaternions
     satisfying the exact timestep-independent semigroup property.
 """
-from std.math import abs, acos, cos, exp, max, min, sin, sqrt
+from std.math import abs, max, min, sqrt
 
+from flint.core.detmath import det_acos, det_cos, det_exp, det_sin
 from flint.core.math import Quat, Vec3
 
 comptime _LN2: Float32 = 0.69314718056
@@ -35,7 +36,7 @@ def spring_damper_exact_f32(
     var y = _halflife_to_damping(halflife) * Float32(0.5)
     var j0 = x - x_goal
     var j1 = v + j0 * y
-    var eydt = exp(-y * dt)
+    var eydt = det_exp(-y * dt)
     var x_new = eydt * (j0 + j1 * dt) + x_goal
     var v_new = eydt * (v - j1 * y * dt)
     return (x_new, v_new)
@@ -59,7 +60,7 @@ def quat_to_scaled_angle_axis(q_in: Quat) -> Vec3:
     var sin_half = sqrt(q.x * q.x + q.y * q.y + q.z * q.z)
     if sin_half < Float32(1e-6):
         return Vec3(q.x * Float32(2.0), q.y * Float32(2.0), q.z * Float32(2.0))
-    var half_ang = acos(max(Float32(-1.0), min(Float32(1.0), q.w)))
+    var half_ang = det_acos(max(Float32(-1.0), min(Float32(1.0), q.w)))
     var scale = (Float32(2.0) * half_ang) / sin_half
     return Vec3(q.x * scale, q.y * scale, q.z * scale)
 
@@ -69,8 +70,8 @@ def quat_from_scaled_angle_axis(v: Vec3) -> Quat:
     var half_ang = v.length() * Float32(0.5)
     if half_ang < Float32(1e-6):
         return Quat(v.x * Float32(0.5), v.y * Float32(0.5), v.z * Float32(0.5), Float32(1.0)).normalized()
-    var s = sin(half_ang) / (Float32(2.0) * half_ang)
-    return Quat(v.x * s, v.y * s, v.z * s, cos(half_ang)).normalized()
+    var s = det_sin(half_ang) / (Float32(2.0) * half_ang)
+    return Quat(v.x * s, v.y * s, v.z * s, det_cos(half_ang)).normalized()
 
 
 def spring_damper_exact_quat(
@@ -89,7 +90,7 @@ def spring_damper_exact_quat(
     var q_rel = (qn * g_inv).normalized()
     var j0 = quat_to_scaled_angle_axis(q_rel)
     var j1 = ang_vel + j0 * y
-    var eydt = exp(-y * dt)
+    var eydt = det_exp(-y * dt)
     var new_rot_vec = (j0 + j1 * dt) * eydt
     var new_ang_vel = (ang_vel - j1 * (y * dt)) * eydt
     var q_new = (quat_from_scaled_angle_axis(new_rot_vec) * gn).normalized()
@@ -174,6 +175,25 @@ struct InertializeScalar(Copyable, ImplicitlyCopyable, Movable):
         )
         return max(Float32(0.0), val) * self.sign
 
+    def derivative_at(self, t: Float32) -> Float32:
+        if self.t1 <= Float32(0.0) or t >= self.t1:
+            return Float32(0.0)
+        var tc = max(Float32(0.0), t)
+        var t2 = tc * tc
+        var t3 = t2 * tc
+        var t4 = t3 * tc
+        var dval = (
+            Float32(5.0) * self.A * t4
+            + Float32(4.0) * self.B * t3
+            + Float32(3.0) * self.C * t2
+            + self.a0 * tc
+            + self.v0
+        )
+        return dval * self.sign
+
+    def is_finished(self) -> Bool:
+        return self.t1 <= Float32(0.0) or self.elapsed >= self.t1
+
     def step(mut self, dt: Float32) -> Float32:
         self.elapsed += max(Float32(0.0), dt)
         return self.evaluate_at(self.elapsed)
@@ -200,6 +220,12 @@ struct InertializeVec3(Copyable, ImplicitlyCopyable, Movable):
 
     def evaluate_at(self, t: Float32) -> Vec3:
         return self.axis * self.scalar.evaluate_at(t)
+
+    def derivative_at(self, t: Float32) -> Vec3:
+        return self.axis * self.scalar.derivative_at(t)
+
+    def is_finished(self) -> Bool:
+        return self.scalar.is_finished()
 
     def step(mut self, dt: Float32) -> Vec3:
         return self.axis * self.scalar.step(dt)
@@ -228,8 +254,31 @@ struct InertializeQuat(Copyable, ImplicitlyCopyable, Movable):
         var v_ang = ang_vel_src.dot(self.axis)
         self.scalar.start(ang, v_ang, duration)
 
+    def start_angle_axis(mut self, axis: Vec3, ang: Float32, ang_vel: Float32, duration: Float32):
+        var a_len = axis.length()
+        if ang < Float32(1e-6) or a_len < Float32(1e-6):
+            self.axis = Vec3(0.0, 1.0, 0.0)
+            self.scalar.start(Float32(0.0), Float32(0.0), duration)
+            return
+        self.axis = axis * (Float32(1.0) / a_len)
+        self.scalar.start(ang, ang_vel, duration)
+
+    def is_finished(self) -> Bool:
+        return self.scalar.is_finished()
+
+    def step_angle(mut self, dt: Float32) -> Float32:
+        return self.scalar.step(dt)
+
     def apply(self, q_target: Quat, t: Float32) -> Quat:
         var ang = self.scalar.evaluate_at(t)
         if abs(ang) < Float32(1e-6):
             return q_target.normalized()
         return (quat_from_scaled_angle_axis(self.axis * ang) * q_target.normalized()).normalized()
+
+
+@always_inline
+def halflife_to_bollo_duration(halflife: Float32) -> Float32:
+    """Converts a transition blend halflife (seconds) into a Bollo quintic finite duration."""
+    if halflife <= Float32(1e-5):
+        return Float32(0.0)
+    return max(Float32(0.016), halflife * Float32(3.5))

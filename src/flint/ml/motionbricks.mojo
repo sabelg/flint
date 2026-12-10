@@ -233,6 +233,10 @@ def _fold_root(clip: MbClip) -> MbClip:
             else:
                 pose.append(clip.frames[f][j])
         out.frames.append(pose^)
+    out.left_foot_contacts = clip.left_foot_contacts.copy()
+    out.right_foot_contacts = clip.right_foot_contacts.copy()
+    out.left_hand_contacts = clip.left_hand_contacts.copy()
+    out.right_hand_contacts = clip.right_hand_contacts.copy()
     return out^
 
 
@@ -250,6 +254,10 @@ def retarget_clip(clip: MbClip, skel: MbSkeleton) -> MbClip:
         for j in range(skel.num_joints()):
             pose.append(clip.frames[f][src[j]] if src[j] >= 0 else skel.reference[j])
         out.frames.append(pose^)
+    out.left_foot_contacts = clip.left_foot_contacts.copy()
+    out.right_foot_contacts = clip.right_foot_contacts.copy()
+    out.left_hand_contacts = clip.left_hand_contacts.copy()
+    out.right_hand_contacts = clip.right_hand_contacts.copy()
     return out^
 
 
@@ -312,6 +320,32 @@ struct MbMotion(Copyable, Movable):
 
     def num_frames(self) -> Int:
         return len(self.poses)
+
+    def to_mb_clip(
+        self,
+        skel: MbSkeleton,
+        sample_rate: Float32 = MB_SAMPLE_RATE,
+        contact_threshold: Float32 = Float32(0.5),
+    ) -> MbClip:
+        """Convert generated motion + foot-contact curves into a `MbClip` preserving contact flags."""
+        var clip = MbClip()
+        clip.skeleton = skel.copy()
+        clip.sample_rate = sample_rate
+        var nf = len(self.poses)
+        clip.left_foot_contacts = List[Bool](capacity=nf)
+        clip.right_foot_contacts = List[Bool](capacity=nf)
+        clip.left_hand_contacts = List[Bool](length=nf, fill=False)
+        clip.right_hand_contacts = List[Bool](length=nf, fill=False)
+        for f in range(nf):
+            clip.frames.append(self.poses[f].copy())
+            if f < len(self.contacts):
+                var c = self.contacts[f]
+                clip.left_foot_contacts.append(c[0] >= contact_threshold or c[1] >= contact_threshold)
+                clip.right_foot_contacts.append(c[2] >= contact_threshold or c[3] >= contact_threshold)
+            else:
+                clip.left_foot_contacts.append(False)
+                clip.right_foot_contacts.append(False)
+        return clip^
 
 
 struct MotionBricks(Movable):

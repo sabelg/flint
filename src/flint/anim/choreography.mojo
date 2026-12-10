@@ -247,3 +247,54 @@ struct MotionPlayer(Movable):
             var pole = self.bones.global_position(self.elbow)
             self.bones.solve_two_bone(self.shoulder, self.elbow, self.wrist, target, pole, model, weight)
         return actor
+
+
+@fieldwise_init
+struct MotionWarpTarget(Copyable, ImplicitlyCopyable, Movable):
+    """Runtime motion-warping anchor aligning a clip's root trajectory & facing to a world target."""
+    var world_pos: Vec3
+    var world_yaw_deg: Float32
+    var start_phase: Float32
+    var end_phase: Float32
+    var warp_position: Bool
+    var warp_yaw: Bool
+
+    @staticmethod
+    def make(
+        world_pos: Vec3,
+        world_yaw_deg: Float32 = Float32(0.0),
+        start_phase: Float32 = Float32(0.0),
+        end_phase: Float32 = Float32(1.0),
+    ) -> Self:
+        return Self(
+            world_pos=world_pos,
+            world_yaw_deg=world_yaw_deg,
+            start_phase=max(Float32(0.0), min(Float32(1.0), start_phase)),
+            end_phase=max(Float32(0.0), min(Float32(1.0), end_phase)),
+            warp_position=True,
+            warp_yaw=True,
+        )
+
+
+def warp_placement_to_target(
+    base_placement: Placement,
+    authored_end_world: Vec3,
+    authored_end_yaw_deg: Float32,
+    phase: Float32,
+    target: MotionWarpTarget,
+) -> Placement:
+    """Smoothly warps `base_placement` over `[start_phase, end_phase]` so the motion reaches
+    `target.world_pos` and `target.world_yaw_deg` with C^1 smoothstep weighting."""
+    var span = max(Float32(1.0e-4), target.end_phase - target.start_phase)
+    var u = smooth01((phase - target.start_phase) / span)
+    var out = base_placement
+    if target.warp_position:
+        out.position = out.position + (target.world_pos - authored_end_world) * u
+    if target.warp_yaw:
+        var dy = target.world_yaw_deg - authored_end_yaw_deg
+        while dy > Float32(180.0):
+            dy -= Float32(360.0)
+        while dy < Float32(-180.0):
+            dy += Float32(360.0)
+        out.yaw = out.yaw + dy * u
+    return out

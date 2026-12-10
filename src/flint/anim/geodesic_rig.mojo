@@ -11,10 +11,12 @@
     contact-sheet PNG renderer with shaded mesh, bone wireframe overlay, ground grid, and
     frame telemetry strip encoded via `flint.assets.image.encode_png`.
 """
-from std.collections import List
+from std.collections import Dict, List
 from std.math import abs, cos, floor, max, min, sin, sqrt
+from flint.anim.skinning import compute_cor
 from flint.assets.image import encode_png
 from flint.assets.model import NativeMesh
+from flint.core.detmath import PI, det_atan2, det_exp, det_pow
 from flint.core.math import Vec3
 
 
@@ -53,13 +55,17 @@ struct RigBoneSegment(Copyable, Movable):
 
 
 struct GeodesicBindResult(Copyable, Movable):
-    """Bound `NativeMesh` with populated top-4 `joints`/`weights` and voxel diagnostics."""
+    """Bound `NativeMesh` with populated top-4 `joints`/`weights`, CoR pivots, and voxel diagnostics."""
 
     var mesh: NativeMesh
     var occupied_voxels: Int
     var bound_vertices: Int
     var fallback_vertices: Int
     var voxel_size: Float32
+    var sparse_mode: Bool
+    var grid_resolution_used: Int
+    var cor_computed: Bool
+    var winding_fallback_rows: Int
 
     def __init__(out self):
         self.mesh = NativeMesh()
@@ -67,6 +73,234 @@ struct GeodesicBindResult(Copyable, Movable):
         self.bound_vertices = 0
         self.fallback_vertices = 0
         self.voxel_size = Float32(0.05)
+        self.sparse_mode = False
+        self.grid_resolution_used = 28
+        self.cor_computed = False
+        self.winding_fallback_rows = 0
+
+
+@always_inline
+def _pack_voxel_key(vx: Int, vy: Int, vz: Int) -> UInt64:
+    return (UInt64(vx & 0xFFFF) << UInt64(32)) | (UInt64(vy & 0xFFFF) << UInt64(16)) | UInt64(vz & 0xFFFF)
+
+
+@always_inline
+def _pack_row_key(vy: Int, vz: Int) -> UInt64:
+    return (UInt64(vy & 0xFFFF) << UInt64(16)) | UInt64(vz & 0xFFFF)
+
+
+def solid_angle_winding_number(
+    p: Vec3,
+    positions: List[Float32],
+    indices: List[Int],
+) -> Float32:
+    """Generalized 3D winding number via van Oosterom & Strackee (1983) solid-angle sum.
+
+    Returns ~+1.0 (or -1.0 for inward winding) strictly inside closed/open shells and
+    ~0.0 outside, preventing exterior air-leakage on non-watertight meshes.
+    """
+    var vc = len(positions) // 3
+    var ic = len(indices)
+    var omega_sum = Float32(0.0)
+    for t in range(0, ic - 2, 3):
+        var i0 = indices[t]
+        var i1 = indices[t + 1]
+        var i2 = indices[t + 2]
+        if i0 < 0 or i1 < 0 or i2 < 0 or i0 >= vc or i1 >= vc or i2 >= vc:
+            continue
+        var a = Vec3(positions[i0 * 3], positions[i0 * 3 + 1], positions[i0 * 3 + 2]) - p
+        var b = Vec3(positions[i1 * 3], positions[i1 * 3 + 1], positions[i1 * 3 + 2]) - p
+        var c = Vec3(positions[i2 * 3], positions[i2 * 3 + 1], positions[i2 * 3 + 2]) - p
+        var la = a.length()
+        var lb = b.length()
+        var lc = c.length()
+        if la < Float32(1.0e-6) or lb < Float32(1.0e-6) or lc < Float32(1.0e-6):
+            return Float32(0.5)
+        var num = a.dot(b.cross(c))
+        var den = la * lb * lc + a.dot(b) * lc + b.dot(c) * la + c.dot(a) * lb
+        omega_sum += Float32(2.0) * det_atan2(num, den)
+    return omega_sum / (Float32(4.0) * PI)
+
+
+struct _VoxelMinHeap(Copyable, Movable):
+    """Binary min-heap for O(E log V) Geodesic Dijkstra over occupied voxels."""
+
+    var keys: List[Float32]
+    var vals: List[Int]
+
+    def __init__(out self):
+        self.keys = List[Float32]()
+        self.vals = List[Int]()
+
+    def clear(mut self):
+        self.keys.clear()
+        self.vals.clear()
+
+    def is_empty(self) -> Bool:
+        return len(self.keys) == 0
+
+    def push(mut self, dist: Float32, node: Int):
+        var i = len(self.keys)
+        self.keys.append(dist)
+        self.vals.append(node)
+        while i > 0:
+            var p = (i - 1) >> 1
+            if self.keys[p] <= self.keys[i]:
+                break
+            var tk = self.keys[p]
+            var tv = self.vals[p]
+            self.keys[p] = self.keys[i]
+            self.vals[p] = self.vals[i]
+            self.keys[i] = tk
+            self.vals[i] = tv
+            i = p
+
+    def pop(mut self) -> Tuple[Float32, Int]:
+        var out_k = self.keys[0]
+        var out_v = self.vals[0]
+        var last = len(self.keys) - 1
+        if last > 0:
+            self.keys[0] = self.keys[last]
+            self.vals[0] = self.vals[last]
+        _ = self.keys.pop()
+        _ = self.vals.pop()
+        var n = len(self.keys)
+        var i = 0
+        while True:
+            var l = (i << 1) + 1
+            if l >= n:
+                break
+            var r = l + 1
+            var best = l
+            if r < n and self.keys[r] < self.keys[l]:
+                best = r
+            if self.keys[i] <= self.keys[best]:
+                break
+            var tk = self.keys[i]
+            var tv = self.vals[i]
+            self.keys[i] = self.keys[best]
+            self.vals[i] = self.vals[best]
+            self.keys[best] = tk
+            self.vals[best] = tv
+            i = best
+        return (out_k, out_v)
+
+
+def _ray_tri_x_hit(
+    wy: Float32,
+    wz: Float32,
+    p0: Vec3,
+    p1: Vec3,
+    p2: Vec3,
+) -> Tuple[Bool, Float32, Int]:
+    """Tests an X-axis scanline `(y=wy, z=wz)` against triangle `(p0, p1, p2)`.
+
+    Returns `(hit, x_coord, signed_crossing)` where `signed_crossing` is `+1` when
+    entering a front-facing `-X` face and `-1` when exiting a `+X` face.
+    """
+    var y0 = p0.y - wy
+    var z0 = p0.z - wz
+    var y1 = p1.y - wy
+    var z1 = p1.z - wz
+    var y2 = p2.y - wy
+    var z2 = p2.z - wz
+    var det = (y1 - y0) * (z2 - z0) - (z1 - z0) * (y2 - y0)
+    if abs(det) < Float32(1.0e-12):
+        return (False, Float32(0.0), 0)
+    var inv_det = Float32(1.0) / det
+    var u = (y1 * z2 - z1 * y2) * inv_det
+    if u < Float32(0.0) or u > Float32(1.0):
+        return (False, Float32(0.0), 0)
+    var v = (y2 * z0 - z2 * y0) * inv_det
+    if v < Float32(0.0) or u + v > Float32(1.0):
+        return (False, Float32(0.0), 0)
+    var w = Float32(1.0) - u - v
+    var hx = u * p0.x + v * p1.x + w * p2.x
+    # Normal X component = (e1 x e2).x = (p1.y - p0.y)*(p2.z - p0.z) - (p1.z - p0.z)*(p2.y - p0.y) == det
+    var sign = -1 if det > Float32(0.0) else 1
+    return (True, hx, sign)
+
+
+def _laplacian_smooth_weights(
+    vc: Int,
+    nb: Int,
+    positions: List[Float32],
+    indices: List[Int],
+    mut full_weights: List[Float32],
+    iterations: Int,
+    lam: Float32,
+    voxel_size: Float32,
+):
+    """Distance-weighted mesh-graph Laplacian weight smoothing across adjacent vertices.
+
+    Weights each graph edge `(v, u)` by `exp(-|p_u - p_v|^2 / (2 * sigma^2))` with
+    `sigma = 3 * voxel_size` so fine joint creases smooth cleanly while coarse long edges
+    cannot teleport weights across whole limbs.
+    """
+    if iterations <= 0 or lam <= Float32(0.0) or vc == 0 or nb == 0:
+        return
+    var alpha = max(Float32(0.0), min(Float32(0.95), lam))
+    var sigma = max(Float32(1.0e-3), voxel_size * Float32(3.0))
+    var inv_2sig2 = Float32(0.5) / (sigma * sigma)
+    var deg = List[Int](length=vc, fill=0)
+    var ic = len(indices)
+    for t in range(0, ic - 2, 3):
+        var i0 = indices[t]
+        var i1 = indices[t + 1]
+        var i2 = indices[t + 2]
+        if i0 < 0 or i1 < 0 or i2 < 0 or i0 >= vc or i1 >= vc or i2 >= vc:
+            continue
+        deg[i0] += 2
+        deg[i1] += 2
+        deg[i2] += 2
+    var off = List[Int](length=vc + 1, fill=0)
+    for i in range(vc):
+        off[i + 1] = off[i] + deg[i]
+    var adj = List[Int](length=off[vc], fill=0)
+    var adj_w = List[Float32](length=off[vc], fill=Float32(0.0))
+    var cur = off.copy()
+    for t in range(0, ic - 2, 3):
+        var i0 = indices[t]
+        var i1 = indices[t + 1]
+        var i2 = indices[t + 2]
+        if i0 < 0 or i1 < 0 or i2 < 0 or i0 >= vc or i1 >= vc or i2 >= vc:
+            continue
+        var p0 = Vec3(positions[i0 * 3], positions[i0 * 3 + 1], positions[i0 * 3 + 2])
+        var p1 = Vec3(positions[i1 * 3], positions[i1 * 3 + 1], positions[i1 * 3 + 2])
+        var p2 = Vec3(positions[i2 * 3], positions[i2 * 3 + 1], positions[i2 * 3 + 2])
+        var w01 = det_exp(-(p1 - p0).length_squared() * inv_2sig2)
+        var w02 = det_exp(-(p2 - p0).length_squared() * inv_2sig2)
+        var w12 = det_exp(-(p2 - p1).length_squared() * inv_2sig2)
+        adj[cur[i0]] = i1; adj_w[cur[i0]] = w01; cur[i0] += 1
+        adj[cur[i0]] = i2; adj_w[cur[i0]] = w02; cur[i0] += 1
+        adj[cur[i1]] = i0; adj_w[cur[i1]] = w01; cur[i1] += 1
+        adj[cur[i1]] = i2; adj_w[cur[i1]] = w12; cur[i1] += 1
+        adj[cur[i2]] = i0; adj_w[cur[i2]] = w02; cur[i2] += 1
+        adj[cur[i2]] = i1; adj_w[cur[i2]] = w12; cur[i2] += 1
+
+    var scratch = List[Float32](length=vc * nb, fill=Float32(0.0))
+    for _ in range(iterations):
+        for v in range(vc):
+            var s = off[v]
+            var e = off[v + 1]
+            var base_v = v * nb
+            var w_tot = Float32(0.0)
+            for ei in range(s, e):
+                w_tot += adj_w[ei]
+            if w_tot <= Float32(1.0e-5):
+                for bi in range(nb):
+                    scratch[base_v + bi] = full_weights[base_v + bi]
+                continue
+            var eff_alpha = alpha * min(Float32(1.0), w_tot)
+            var inv_wt = Float32(1.0) / w_tot
+            for bi in range(nb):
+                var avg = Float32(0.0)
+                for ei in range(s, e):
+                    avg += full_weights[adj[ei] * nb + bi] * adj_w[ei]
+                avg *= inv_wt
+                scratch[base_v + bi] = full_weights[base_v + bi] * (Float32(1.0) - eff_alpha) + avg * eff_alpha
+        for k in range(vc * nb):
+            full_weights[k] = scratch[k]
 
 
 @always_inline
@@ -122,11 +356,17 @@ def bind_mesh_geodesic_voxel(
     bones: List[RigBoneSegment],
     grid_resolution: Int = 28,
     falloff_power: Float32 = Float32(3.5),
+    smooth_iterations: Int = 2,
+    smooth_lambda: Float32 = Float32(0.35),
+    compute_cor_pivots: Bool = True,
+    use_sparse: Bool = False,
 ) -> GeodesicBindResult:
     """Auto-skins any unrigged `NativeMesh` to `bones` via 26-neighbor interior Geodesic Dijkstra.
 
-    Weights propagate strictly through occupied mesh voxels so limbs/fingers/skirts that are
-    Euclidean-close but topologically separated never suffer cross-bleed.
+    Supports resolutions up to `256^3` via sparse-hash voxel indexing (`grid_resolution > 48` or
+    `use_sparse=True`), winding-number-aware solid classification (preventing exterior leaks on
+    open/non-watertight meshes), binary-heap Dijkstra, continuous `det_pow` falloff, mesh-graph
+    Laplacian weight smoothing, and Le & Hodgins (2016) CoR pivot export (`res.mesh.centers`).
     """
     var res = GeodesicBindResult()
     res.mesh = src.copy()
@@ -135,21 +375,20 @@ def bind_mesh_geodesic_voxel(
     if vc == 0 or nb == 0:
         return res^
 
-    # 1. Compute tight bounds across mesh + bones
+    # 1. Compute tight bounds across mesh (do not bloat voxel resolution for distant bones)
     var lo = Vec3(res.mesh.positions[0], res.mesh.positions[1], res.mesh.positions[2])
     var hi = lo
     for i in range(1, vc):
         var p = Vec3(res.mesh.positions[i * 3], res.mesh.positions[i * 3 + 1], res.mesh.positions[i * 3 + 2])
         lo = Vec3(min(lo.x, p.x), min(lo.y, p.y), min(lo.z, p.z))
         hi = Vec3(max(hi.x, p.x), max(hi.y, p.y), max(hi.z, p.z))
-    for bi in range(nb):
-        ref bn = bones[bi]
-        lo = Vec3(min(lo.x, min(bn.head.x, bn.tail.x)), min(lo.y, min(bn.head.y, bn.tail.y)), min(lo.z, min(bn.head.z, bn.tail.z)))
-        hi = Vec3(max(hi.x, max(bn.head.x, bn.tail.x)), max(hi.y, max(bn.head.y, bn.tail.y)), max(hi.z, max(bn.head.z, bn.tail.z)))
 
     var ext = hi - lo
     var max_ext = max(Float32(1.0e-3), max(ext.x, max(ext.y, ext.z)))
-    var target_res = max(10, min(48, grid_resolution))
+    var target_res = max(10, min(256, grid_resolution))
+    var sparse_mode = use_sparse or target_res > 48
+    res.sparse_mode = sparse_mode
+    res.grid_resolution_used = target_res
     var vs = max_ext / Float32(target_res)
     res.voxel_size = vs
     var pad = vs * Float32(1.5)
@@ -157,12 +396,30 @@ def bind_mesh_geodesic_voxel(
     var nx = max(4, Int(floor((hi.x + pad - origin.x) / vs)) + 2)
     var ny = max(4, Int(floor((hi.y + pad - origin.y) / vs)) + 2)
     var nz = max(4, Int(floor((hi.z + pad - origin.z) / vs)) + 2)
-    var total = nx * ny * nz
 
-    # 2. Mark surface voxels from all mesh triangles
-    var occ = List[UInt8](length=total, fill=UInt8(0))
+    var voxel_map = Dict[UInt64, Int]()
+    var dense_idx = List[Int]()
+    if not sparse_mode:
+        dense_idx = List[Int](length=nx * ny * nz, fill=-1)
+    var vox_x = List[Int]()
+    var vox_y = List[Int]()
+    var vox_z = List[Int]()
+
+    # Per-(vy, vz) scanline hit tables for winding-number-aware interior fill
+    var row_index = Dict[UInt64, Int]()
+    var row_vy = List[Int]()
+    var row_vz = List[Int]()
+    var row_hit_x = List[List[Float32]]()
+    var row_hit_sign = List[List[Int]]()
+    var row_min_vx = List[Int]()
+    var row_max_vx = List[Int]()
+
+    # 2. Mark surface voxels & record scanline X-ray crossings from all mesh triangles
     var ic = len(res.mesh.indices)
     var surf_thresh_sq = (vs * Float32(0.82)) * (vs * Float32(0.82))
+    var jitter_y = vs * Float32(1.37e-4)
+    var jitter_z = vs * Float32(2.71e-4)
+
     for t in range(0, ic - 2, 3):
         var i0 = res.mesh.indices[t]
         var i1 = res.mesh.indices[t + 1]
@@ -180,60 +437,161 @@ def bind_mesh_geodesic_voxel(
         var y1 = min(ny - 2, Int(floor((thi.y - origin.y) / vs)) + 1)
         var z0 = max(1, Int(floor((tlo.z - origin.z) / vs)) - 1)
         var z1 = min(nz - 2, Int(floor((thi.z - origin.z) / vs)) + 1)
+
         for vy in range(y0, y1 + 1):
             var wy = origin.y + (Float32(vy) + Float32(0.5)) * vs
             for vz in range(z0, z1 + 1):
                 var wz = origin.z + (Float32(vz) + Float32(0.5)) * vs
+
+                # Surface voxelization
                 for vx in range(x0, x1 + 1):
                     var wx = origin.x + (Float32(vx) + Float32(0.5)) * vs
-                    var idx = (vy * nz + vz) * nx + vx
-                    if occ[idx] == 0 and _point_tri_dist_sq(Vec3(wx, wy, wz), p0, p1, p2) <= surf_thresh_sq:
-                        occ[idx] = UInt8(1)
+                    var already: Bool
+                    if sparse_mode:
+                        already = _pack_voxel_key(vx, vy, vz) in voxel_map
+                    else:
+                        already = dense_idx[(vy * nz + vz) * nx + vx] >= 0
+                    if (not already) and _point_tri_dist_sq(Vec3(wx, wy, wz), p0, p1, p2) <= surf_thresh_sq:
+                        var uid = len(vox_x)
+                        vox_x.append(vx)
+                        vox_y.append(vy)
+                        vox_z.append(vz)
+                        if sparse_mode:
+                            voxel_map[_pack_voxel_key(vx, vy, vz)] = uid
+                        else:
+                            dense_idx[(vy * nz + vz) * nx + vx] = uid
+                        var rkey = _pack_row_key(vy, vz)
+                        var ri = row_index.get(rkey, -1)
+                        if ri >= 0:
+                            if vx < row_min_vx[ri]:
+                                row_min_vx[ri] = vx
+                            if vx > row_max_vx[ri]:
+                                row_max_vx[ri] = vx
+                        else:
+                            ri = len(row_vy)
+                            row_index[rkey] = ri
+                            row_vy.append(vy)
+                            row_vz.append(vz)
+                            row_hit_x.append(List[Float32]())
+                            row_hit_sign.append(List[Int]())
+                            row_min_vx.append(vx)
+                            row_max_vx.append(vx)
 
-    # Flood exterior air from (0, 0, 0) so enclosed interior voxels become solid (occ=2)
-    var air = List[UInt8](length=total, fill=UInt8(0))
-    var q = List[Int]()
-    air[0] = UInt8(1)
-    q.append(0)
-    var qh = 0
-    var dxs6: List[Int] = [1, -1, 0, 0, 0, 0]
-    var dys6: List[Int] = [0, 0, 1, -1, 0, 0]
-    var dzs6: List[Int] = [0, 0, 0, 0, 1, -1]
-    while qh < len(q):
-        var cur = q[qh]
-        qh += 1
-        var cx = cur % nx
-        var rem = cur // nx
-        var cz = rem % nz
-        var cy = rem // nz
-        for d in range(6):
-            var nxi = cx + dxs6[d]
-            var nyi = cy + dys6[d]
-            var nzi = cz + dzs6[d]
-            if nxi < 0 or nxi >= nx or nyi < 0 or nyi >= ny or nzi < 0 or nzi >= nz:
-                continue
-            var nidx = (nyi * nz + nzi) * nx + nxi
-            if air[nidx] == 0 and occ[nidx] == 0:
-                air[nidx] = UInt8(1)
-                q.append(nidx)
-    for idx in range(total):
-        if air[idx] == 0:
-            occ[idx] = UInt8(1)
-            res.occupied_voxels += 1
+                # Exact X-ray winding crossing for this (vy, vz) scanline
+                var hit = _ray_tri_x_hit(wy + jitter_y, wz + jitter_z, p0, p1, p2)
+                if hit[0]:
+                    var rkey = _pack_row_key(vy, vz)
+                    var ri = row_index.get(rkey, -1)
+                    if ri < 0:
+                        ri = len(row_vy)
+                        row_index[rkey] = ri
+                        row_vy.append(vy)
+                        row_vz.append(vz)
+                        row_hit_x.append(List[Float32]())
+                        row_hit_sign.append(List[Int]())
+                        var hvx = max(1, min(nx - 2, Int(floor((hit[1] - origin.x) / vs))))
+                        row_min_vx.append(hvx)
+                        row_max_vx.append(hvx)
+                    row_hit_x[ri].append(hit[1])
+                    row_hit_sign[ri].append(hit[2])
 
-    # 3. For each bone, run 26-neighbor Geodesic Dijkstra inside occupied voxels
-    var inf_d = Float32(1.0e12)
-    var vert_dists = List[Float32](length=vc * nb, fill=inf_d)
+    # 2b. Winding-number-aware interior solid fill along active (vy, vz) scanlines
+    for ri in range(len(row_vy)):
+        var vy = row_vy[ri]
+        var vz = row_vz[ri]
+        var wy = origin.y + (Float32(vy) + Float32(0.5)) * vs
+        var wz = origin.z + (Float32(vz) + Float32(0.5)) * vs
+        var n_hits = len(row_hit_x[ri])
+        var lo_x = max(1, row_min_vx[ri])
+        var hi_x = min(nx - 2, row_max_vx[ri])
+        if hi_x < lo_x:
+            continue
 
-    # Pre-map each vertex to its nearest occupied voxel
+        # Sort hits by X (tiny insertion sort, typically 2..8 hits)
+        var net_w = 0
+        for a in range(n_hits):
+            net_w += row_hit_sign[ri][a]
+            var kx = row_hit_x[ri][a]
+            var ks = row_hit_sign[ri][a]
+            var b = a - 1
+            while b >= 0 and row_hit_x[ri][b] > kx:
+                row_hit_x[ri][b + 1] = row_hit_x[ri][b]
+                row_hit_sign[ri][b + 1] = row_hit_sign[ri][b]
+                b -= 1
+            row_hit_x[ri][b + 1] = kx
+            row_hit_sign[ri][b + 1] = ks
+
+        if n_hits >= 2 and net_w == 0:
+            # Closed scanline: walk signed winding crossings from left to right
+            var hi_ptr = 0
+            var w_acc = 0
+            for vx in range(lo_x, hi_x + 1):
+                var wx = origin.x + (Float32(vx) + Float32(0.5)) * vs
+                while hi_ptr < n_hits and row_hit_x[ri][hi_ptr] < wx:
+                    w_acc += row_hit_sign[ri][hi_ptr]
+                    hi_ptr += 1
+                if w_acc != 0:
+                    var already: Bool
+                    if sparse_mode:
+                        already = _pack_voxel_key(vx, vy, vz) in voxel_map
+                    else:
+                        already = dense_idx[(vy * nz + vz) * nx + vx] >= 0
+                    if not already:
+                        var uid = len(vox_x)
+                        vox_x.append(vx)
+                        vox_y.append(vy)
+                        vox_z.append(vz)
+                        if sparse_mode:
+                            voxel_map[_pack_voxel_key(vx, vy, vz)] = uid
+                        else:
+                            dense_idx[(vy * nz + vz) * nx + vx] = uid
+        elif net_w != 0:
+            # Non-watertight/open mesh row: use generalized 3D solid-angle winding number
+            res.winding_fallback_rows += 1
+            for vx in range(lo_x, hi_x + 1):
+                var already: Bool
+                if sparse_mode:
+                    already = _pack_voxel_key(vx, vy, vz) in voxel_map
+                else:
+                    already = dense_idx[(vy * nz + vz) * nx + vx] >= 0
+                if already:
+                    continue
+                var wx = origin.x + (Float32(vx) + Float32(0.5)) * vs
+                var wn = solid_angle_winding_number(
+                    Vec3(wx, wy, wz), res.mesh.positions, res.mesh.indices
+                )
+                if abs(wn) >= Float32(0.45):
+                    var uid = len(vox_x)
+                    vox_x.append(vx)
+                    vox_y.append(vy)
+                    vox_z.append(vz)
+                    if sparse_mode:
+                        voxel_map[_pack_voxel_key(vx, vy, vz)] = uid
+                    else:
+                        dense_idx[(vy * nz + vz) * nx + vx] = uid
+
+    var n_occ = len(vox_x)
+    res.occupied_voxels = n_occ
+    if n_occ == 0:
+        res.mesh.joints = List[UInt16](length=vc * 4, fill=UInt16(0))
+        res.mesh.weights = List[Float32](length=vc * 4, fill=Float32(0.0))
+        for i in range(vc):
+            res.mesh.weights[i * 4] = Float32(1.0)
+            res.fallback_vertices += 1
+        return res^
+
+    # 3. Pre-map each vertex to its nearest occupied active voxel index
     var vert_vox = List[Int](length=vc, fill=-1)
     for i in range(vc):
         var vx = max(0, min(nx - 1, Int(floor((res.mesh.positions[i * 3] - origin.x) / vs))))
         var vy = max(0, min(ny - 1, Int(floor((res.mesh.positions[i * 3 + 1] - origin.y) / vs))))
         var vz = max(0, min(nz - 1, Int(floor((res.mesh.positions[i * 3 + 2] - origin.z) / vs))))
-        var best_v = (vy * nz + vz) * nx + vx
-        if occ[best_v] == 0:
-            var found = -1
+        var found: Int
+        if sparse_mode:
+            found = voxel_map.get(_pack_voxel_key(vx, vy, vz), -1)
+        else:
+            found = dense_idx[(vy * nz + vz) * nx + vx]
+        if found < 0:
             for r in range(1, 3):
                 for dy in range(-r, r + 1):
                     for dz in range(-r, r + 1):
@@ -242,8 +600,12 @@ def bind_mesh_geodesic_voxel(
                             var ty = vy + dy
                             var tz = vz + dz
                             if tx >= 0 and tx < nx and ty >= 0 and ty < ny and tz >= 0 and tz < nz:
-                                var cand = (ty * nz + tz) * nx + tx
-                                if occ[cand] != 0:
+                                var cand: Int
+                                if sparse_mode:
+                                    cand = voxel_map.get(_pack_voxel_key(tx, ty, tz), -1)
+                                else:
+                                    cand = dense_idx[(ty * nz + tz) * nx + tx]
+                                if cand >= 0:
                                     found = cand
                                     break
                         if found >= 0:
@@ -252,14 +614,13 @@ def bind_mesh_geodesic_voxel(
                         break
                 if found >= 0:
                     break
-            best_v = found
-        vert_vox[i] = best_v
+        vert_vox[i] = found
 
-    # 26-neighbor offsets & step lengths
-    var nb_dx = List[Int]()
-    var nb_dy = List[Int]()
-    var nb_dz = List[Int]()
-    var nb_len = List[Float32]()
+    # 4. Build CSR 26-neighbor adjacency graph over active occupied voxels ONCE
+    var nb_dx = List[Int](capacity=26)
+    var nb_dy = List[Int](capacity=26)
+    var nb_dz = List[Int](capacity=26)
+    var nb_len = List[Float32](capacity=26)
     for dy in range(-1, 2):
         for dz in range(-1, 2):
             for dx in range(-1, 2):
@@ -270,116 +631,125 @@ def bind_mesh_geodesic_voxel(
                 nb_dz.append(dz)
                 nb_len.append(sqrt(Float32(dx * dx + dy * dy + dz * dz)) * vs)
 
+    var csr_off = List[Int](length=n_occ + 1, fill=0)
+    var csr_nbr = List[Int](capacity=n_occ * 12)
+    var csr_cost = List[Float32](capacity=n_occ * 12)
+    for u in range(n_occ):
+        var cx = vox_x[u]
+        var cy = vox_y[u]
+        var cz = vox_z[u]
+        for k in range(26):
+            var tx = cx + nb_dx[k]
+            var ty = cy + nb_dy[k]
+            var tz = cz + nb_dz[k]
+            if tx < 0 or tx >= nx or ty < 0 or ty >= ny or tz < 0 or tz >= nz:
+                continue
+            var nid: Int
+            if sparse_mode:
+                nid = voxel_map.get(_pack_voxel_key(tx, ty, tz), -1)
+            else:
+                nid = dense_idx[(ty * nz + tz) * nx + tx]
+            if nid >= 0:
+                csr_nbr.append(nid)
+                csr_cost.append(nb_len[k])
+        csr_off[u + 1] = len(csr_nbr)
+
+    # 5. Binary-Heap Geodesic Dijkstra per bone strictly inside active voxels
+    var inf_d = Float32(1.0e12)
+    var vert_dists = List[Float32](length=vc * nb, fill=inf_d)
+    var dist = List[Float32](length=n_occ, fill=inf_d)
+    var heap = _VoxelMinHeap()
+
     for bi in range(nb):
         ref bn = bones[bi]
-        var dist = List[Float32](length=total, fill=inf_d)
-        var in_q = List[UInt8](length=total, fill=UInt8(0))
-        var spfa_q = List[Int]()
+        for u in range(n_occ):
+            dist[u] = inf_d
+        heap.clear()
         var seed_r = max(bn.radius, vs * Float32(0.85))
+        var b_min_x = min(bn.head.x, bn.tail.x) - seed_r
+        var b_max_x = max(bn.head.x, bn.tail.x) + seed_r
+        var b_min_y = min(bn.head.y, bn.tail.y) - seed_r
+        var b_max_y = max(bn.head.y, bn.tail.y) + seed_r
+        var b_min_z = min(bn.head.z, bn.tail.z) - seed_r
+        var b_max_z = max(bn.head.z, bn.tail.z) + seed_r
         var seeded = False
 
-        for vy in range(ny):
-            var wy = origin.y + (Float32(vy) + Float32(0.5)) * vs
-            for vz in range(nz):
-                var wz = origin.z + (Float32(vz) + Float32(0.5)) * vs
-                for vx in range(nx):
-                    var idx = (vy * nz + vz) * nx + vx
-                    if occ[idx] == 0:
-                        continue
-                    var wx = origin.x + (Float32(vx) + Float32(0.5)) * vs
-                    var sd = _point_segment_dist(Vec3(wx, wy, wz), bn.head, bn.tail)
-                    if sd <= seed_r:
-                        dist[idx] = sd
-                        in_q[idx] = UInt8(1)
-                        spfa_q.append(idx)
-                        seeded = True
+        for u in range(n_occ):
+            var wx = origin.x + (Float32(vox_x[u]) + Float32(0.5)) * vs
+            if wx < b_min_x or wx > b_max_x:
+                continue
+            var wy = origin.y + (Float32(vox_y[u]) + Float32(0.5)) * vs
+            if wy < b_min_y or wy > b_max_y:
+                continue
+            var wz = origin.z + (Float32(vox_z[u]) + Float32(0.5)) * vs
+            if wz < b_min_z or wz > b_max_z:
+                continue
+            var sd = _point_segment_dist(Vec3(wx, wy, wz), bn.head, bn.tail)
+            if sd <= seed_r:
+                dist[u] = sd
+                heap.push(sd, u)
+                seeded = True
 
-        # Fallback seed: closest occupied voxel to bone midpoint
+        # Preserve the gap to the surface when a bone misses the occupied volume.
         if not seeded:
-            var mid = (bn.head + bn.tail) * Float32(0.5)
-            var best_idx = -1
+            var best_u = -1
             var best_sd = inf_d
-            for vy in range(ny):
-                var wy = origin.y + (Float32(vy) + Float32(0.5)) * vs
-                for vz in range(nz):
-                    var wz = origin.z + (Float32(vz) + Float32(0.5)) * vs
-                    for vx in range(nx):
-                        var idx = (vy * nz + vz) * nx + vx
-                        if occ[idx] == 0:
-                            continue
-                        var wx = origin.x + (Float32(vx) + Float32(0.5)) * vs
-                        var sd = (Vec3(wx, wy, wz) - mid).length()
-                        if sd < best_sd:
-                            best_sd = sd
-                            best_idx = idx
-            if best_idx >= 0:
-                dist[best_idx] = Float32(0.0)
-                in_q[best_idx] = UInt8(1)
-                spfa_q.append(best_idx)
+            for u in range(n_occ):
+                var wx = origin.x + (Float32(vox_x[u]) + Float32(0.5)) * vs
+                var wy = origin.y + (Float32(vox_y[u]) + Float32(0.5)) * vs
+                var wz = origin.z + (Float32(vox_z[u]) + Float32(0.5)) * vs
+                var sd = _point_segment_dist(Vec3(wx, wy, wz), bn.head, bn.tail)
+                if sd < best_sd:
+                    best_sd = sd
+                    best_u = u
+            if best_u >= 0:
+                dist[best_u] = best_sd
+                heap.push(best_sd, best_u)
 
-        # SPFA shortest-path propagation strictly through occupied voxels
-        var head = 0
-        while head < len(spfa_q):
-            var cur = spfa_q[head]
-            head += 1
-            in_q[cur] = UInt8(0)
-            var cd = dist[cur]
-            var cx = cur % nx
-            var rem = cur // nx
-            var cz = rem % nz
-            var cy = rem // nz
-            for k in range(len(nb_dx)):
-                var nxi = cx + nb_dx[k]
-                var nyi = cy + nb_dy[k]
-                var nzi = cz + nb_dz[k]
-                if nxi < 0 or nxi >= nx or nyi < 0 or nyi >= ny or nzi < 0 or nzi >= nz:
-                    continue
-                var nidx = (nyi * nz + nzi) * nx + nxi
-                if occ[nidx] == 0:
-                    continue
-                var nd = cd + nb_len[k]
-                if nd + Float32(1.0e-5) < dist[nidx]:
-                    dist[nidx] = nd
-                    if in_q[nidx] == 0:
-                        in_q[nidx] = UInt8(1)
-                        spfa_q.append(nidx)
+        # Binary-heap Dijkstra propagation
+        while not heap.is_empty():
+            var item = heap.pop()
+            var cd = item[0]
+            var u = item[1]
+            if cd > dist[u] + Float32(1.0e-5):
+                continue
+            var es = csr_off[u]
+            var ee = csr_off[u + 1]
+            for ei in range(es, ee):
+                var v = csr_nbr[ei]
+                var nd = cd + csr_cost[ei]
+                if nd + Float32(1.0e-5) < dist[v]:
+                    dist[v] = nd
+                    heap.push(nd, v)
 
         for i in range(vc):
             var vv = vert_vox[i]
             if vv >= 0:
                 vert_dists[i * nb + bi] = dist[vv]
 
-    # 4. Extract top-4 normalized smooth inverse-geodesic weights per vertex
-    res.mesh.joints = List[UInt16](length=vc * 4, fill=UInt16(0))
-    res.mesh.weights = List[Float32](length=vc * 4, fill=Float32(0.0))
+    # 6. Continuous inverse-geodesic weighting (det_pow) + Laplacian weight smoothing
     var eps_d = max(vs * Float32(0.5), Float32(1.0e-3))
+    var pwr = max(Float32(0.5), min(Float32(12.0), falloff_power))
+    var full_w = List[Float32](length=vc * nb, fill=Float32(0.0))
 
     for i in range(vc):
         var p = Vec3(res.mesh.positions[i * 3], res.mesh.positions[i * 3 + 1], res.mesh.positions[i * 3 + 2])
-        var top_b: List[Int] = [0, 0, 0, 0]
-        var top_w: List[Float32] = [Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)]
         var any_geo = False
-
+        var row_sum = Float32(0.0)
         for bi in range(nb):
             var d = vert_dists[i * nb + bi]
             if d < inf_d * Float32(0.5):
                 any_geo = True
-                # w = 1 / (d + eps)^p
                 var base = d + eps_d
-                var inv = Float32(1.0) / (base * base * base * sqrt(base)) if falloff_power >= Float32(3.5) else (Float32(1.0) / (base * base))
-                for slot in range(4):
-                    if inv > top_w[slot]:
-                        for sh in range(3, slot, -1):
-                            top_w[sh] = top_w[sh - 1]
-                            top_b[sh] = top_b[sh - 1]
-                        top_w[slot] = inv
-                        top_b[slot] = bi
-                        break
-
-        if any_geo:
+                var w = det_pow(base, -pwr)
+                full_w[i * nb + bi] = w
+                row_sum += w
+        if any_geo and row_sum > Float32(1.0e-12):
             res.bound_vertices += 1
+            var inv_s = Float32(1.0) / row_sum
+            for bi in range(nb):
+                full_w[i * nb + bi] *= inv_s
         else:
-            # Disconnected island fallback: closest bone segment
             res.fallback_vertices += 1
             var best_b = 0
             var best_sd = inf_d
@@ -388,8 +758,31 @@ def bind_mesh_geodesic_voxel(
                 if sd < best_sd:
                     best_sd = sd
                     best_b = bi
-            top_b[0] = best_b
-            top_w[0] = Float32(1.0)
+            full_w[i * nb + best_b] = Float32(1.0)
+
+    if smooth_iterations > 0 and smooth_lambda > Float32(0.0):
+        _laplacian_smooth_weights(
+            vc, nb, res.mesh.positions, res.mesh.indices, full_w, smooth_iterations, smooth_lambda, vs
+        )
+
+    # 7. Extract top-4 normalized skin weights per vertex
+    res.mesh.joints = List[UInt16](length=vc * 4, fill=UInt16(0))
+    res.mesh.weights = List[Float32](length=vc * 4, fill=Float32(0.0))
+    for i in range(vc):
+        var top_b: List[Int] = [0, 0, 0, 0]
+        var top_w: List[Float32] = [Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)]
+        for bi in range(nb):
+            var w = full_w[i * nb + bi]
+            if w <= Float32(0.0):
+                continue
+            for slot in range(4):
+                if w > top_w[slot]:
+                    for sh in range(3, slot, -1):
+                        top_w[sh] = top_w[sh - 1]
+                        top_b[sh] = top_b[sh - 1]
+                    top_w[slot] = w
+                    top_b[slot] = bi
+                    break
 
         var wsum = top_w[0] + top_w[1] + top_w[2] + top_w[3]
         if wsum < Float32(1.0e-8):
@@ -399,6 +792,13 @@ def bind_mesh_geodesic_voxel(
         for slot in range(4):
             res.mesh.joints[i * 4 + slot] = UInt16(top_b[slot])
             res.mesh.weights[i * 4 + slot] = top_w[slot] * inv_sum
+
+    # 8. Optional Le & Hodgins (2016) Center-of-Rotation pivot export
+    if compute_cor_pivots and nb >= 2 and len(res.mesh.indices) >= 3:
+        res.mesh.centers = compute_cor(
+            res.mesh.positions, res.mesh.indices, res.mesh.joints, res.mesh.weights
+        )
+        res.cor_computed = len(res.mesh.centers) == vc * 3
 
     return res^
 

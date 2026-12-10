@@ -552,7 +552,12 @@ def mocap_take_to_mb_clip(take: MocapTake) -> MbClip:
     var clip = MbClip()
     clip.skeleton = skel.copy()
     clip.sample_rate = take.fps if take.fps > Float32(0.0) else Float32(30.0)
-    for f in range(len(take.frames)):
+    var nf = len(take.frames)
+    clip.left_foot_contacts = List[Bool](capacity=nf)
+    clip.right_foot_contacts = List[Bool](capacity=nf)
+    clip.left_hand_contacts = List[Bool](capacity=nf)
+    clip.right_hand_contacts = List[Bool](capacity=nf)
+    for f in range(nf):
         var pose = List[MbXform](capacity=nj)
         for j in range(nj):
             var x = skel.reference[j]
@@ -562,6 +567,10 @@ def mocap_take_to_mb_clip(take: MocapTake) -> MbClip:
                 x.q = _quat_to_mb(take.frames[f].joint_rotations[j]).normalized()
             pose.append(x)
         clip.frames.append(pose^)
+        clip.left_foot_contacts.append(take.frames[f].left_foot_contact)
+        clip.right_foot_contacts.append(take.frames[f].right_foot_contact)
+        clip.left_hand_contacts.append(take.frames[f].left_palm_contact)
+        clip.right_hand_contacts.append(take.frames[f].right_palm_contact)
     return clip^
 
 
