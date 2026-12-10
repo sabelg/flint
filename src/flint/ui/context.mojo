@@ -38,7 +38,7 @@ from flint.ui.animator import (
     lerp_rgba8,
 )
 from flint.input.input_map import InputMap
-from flint.ui.button_glyphs import pad_button, face_color
+from flint.ui.button_glyphs import face_color, glyph_from_input_map, key_label, pad_button
 from flint.ui.draw_list import (
     UiDrawList,
     GpuUiPrim,
@@ -979,7 +979,8 @@ struct UiContext(Movable):
         self.pad_cancel = input.gamepad_pressed(0, PAD_B)
         self.action_prompts.clear()
         for action in input_map.actions:
-            self.action_prompts[action.name] = input_map.prompt_glyph_for(action.name).label
+            var glyph = glyph_from_input_map(input_map, action.name)
+            self.action_prompts[action.name] = glyph[1]
             if action.name == "ui_confirm":
                 self.pad_confirm = action.pressed
             elif action.name == "ui_cancel":
@@ -2630,7 +2631,10 @@ struct UiContext(Movable):
         self._draw_text(text, r.x + Float32(2.0), r.y + Float32(3.0), self.theme.font_size, col)
 
     def _draw_prompt(mut self, action: Int, label: String, x: Float32, y: Float32, width: Float32, px: Float32):
-        if label.byte_length():
+        var effective_label = label
+        if effective_label.byte_length() == 0 and not self.from_pad:
+            effective_label = key_label(action)
+        if effective_label.byte_length():
             var kh = px * Float32(1.1)
             var rad = min(RADIUS_XS, px * Float32(0.22))
             self.draw_list.add_rect(x, y + Float32(1.0), width, kh, pack_rgba8(0, 0, 0, 120), rad)
@@ -2642,7 +2646,7 @@ struct UiContext(Movable):
             )
             var label_px = px * Float32(0.74)
             var r = RectF(x, y, width, kh)
-            self.draw_text_in_rect(r, label, label_px, self.theme.text_primary, UI_ALIGN_CENTER, UI_FONT_MONO)
+            self.draw_text_in_rect(r, effective_label, label_px, self.theme.text_primary, UI_ALIGN_CENTER, UI_FONT_MONO)
         else:
             var btn = pad_button(action)
             self.draw_list.add_controller_symbol(btn, x, y, width, px * 1.1, UInt32(0xFF000000) | face_color(btn, self.pad_sony))

@@ -10,10 +10,12 @@ Evaluates every visual, spatial, and gameplay edit deterministically:
     (with offending `editor_id`s) on any regression.
 """
 from std.collections import List
-from std.math import abs, max, min
+from std.math import abs, max, min, sqrt
 from flint.app.engine_app import Resource
-from flint.assets.json import JsonDocument
+from flint.assets.image import decode_png, write_png
+from flint.assets.json import JsonDocument, parse_json
 from flint.assets.json_write import json_quote
+from flint.platform.os import make_dirs, read_bytes, write_bytes
 from flint.render.flip import flip_error_map, flip_heat_image, flip_mean
 from flint.sketch.stage_capture import compose_ab_split_pixels, write_ab_comparison_png
 
@@ -301,6 +303,71 @@ struct CriticVerdict(Copyable, Movable):
             + json_quote(self.ab_split_png_path)
             + "}"
         )
+
+
+def compute_hero_thirds_offset(pixels: List[UInt32], w: Int, h: Int) -> Float32:
+    """Computes minimum normalized Euclidean distance from salience centroid to the 4 rule-of-thirds power points."""
+    if w <= 0 or h <= 0 or len(pixels) < w * h:
+        return Float32(0.0)
+    var n = w * h
+    var mean_luma = Float64(0.0)
+    for i in range(n):
+        var px = pixels[i]
+        var r = Float64((px >> 16) & UInt32(0xFF))
+        var g = Float64((px >> 8) & UInt32(0xFF))
+        var b = Float64(px & UInt32(0xFF))
+        mean_luma += 0.2126 * r + 0.7152 * g + 0.0722 * b
+    mean_luma /= Float64(n)
+
+    var sum_w = Float64(0.0)
+    var sum_x = Float64(0.0)
+    var sum_y = Float64(0.0)
+    for y in range(h):
+        var ny = (Float64(y) + 0.5) / Float64(h)
+        var row = y * w
+        for x in range(w):
+            var px = pixels[row + x]
+            var r = Float64((px >> 16) & UInt32(0xFF))
+            var g = Float64((px >> 8) & UInt32(0xFF))
+            var b = Float64(px & UInt32(0xFF))
+            var luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+            var wgt = abs(luma - mean_luma)
+            if wgt > 4.0:
+                var nx = (Float64(x) + 0.5) / Float64(w)
+                sum_w += wgt
+                sum_x += wgt * nx
+                sum_y += wgt * ny
+
+    if sum_w <= 1e-6:
+        return Float32(0.0)
+    var cx = sum_x / sum_w
+    var cy = sum_y / sum_w
+
+    var t1 = 1.0 / 3.0
+    var t2 = 2.0 / 3.0
+    var d0 = sqrt((cx - t1) * (cx - t1) + (cy - t1) * (cy - t1))
+    var d1 = sqrt((cx - t2) * (cx - t2) + (cy - t1) * (cy - t1))
+    var d2 = sqrt((cx - t1) * (cx - t1) + (cy - t2) * (cy - t2))
+    var d3 = sqrt((cx - t2) * (cx - t2) + (cy - t2) * (cy - t2))
+    return Float32(min(min(d0, d1), min(d2, d3)))
+
+
+def _parse_u64_decimal(s: String) -> UInt64:
+    var b = s.as_bytes()
+    var v: UInt64 = 0
+    for i in range(len(b)):
+        var c = b[i]
+        if c >= 48 and c <= 57:
+            v = v * UInt64(10) + UInt64(c - 48)
+    return v
+
+
+def _str_to_bytes_critic(s: String) -> List[UInt8]:
+    var sb = s.as_bytes()
+    var out = List[UInt8](capacity=len(sb))
+    for i in range(len(sb)):
+        out.append(sb[i])
+    return out^
 
 
 def compute_image_exposure_ratios(pixels: List[UInt32]) -> Tuple[Float32, Float32]:
@@ -723,3 +790,139 @@ struct AgentCritic(Copyable, Movable, Resource):
             self.last_verdict.gameplay_status,
             self.last_verdict.web_status,
         )
+
+    def populate_derived_metrics(
+        self,
+        mut metrics: CriticMetrics,
+        current_pixels: List[UInt32],
+        w: Int,
+        h: Int,
+        web_pixels: List[UInt32] = List[UInt32](),
+        web_w: Int = 0,
+        web_h: Int = 0,
+        expected_hash: UInt64 = 0,
+    ):
+        """Populates `hero_thirds_offset`, `expected_hash`, and `web_parity_flip` on `metrics`."""
+        if len(current_pixels) >= w * h and w > 0 and h > 0:
+            metrics.hero_thirds_offset = compute_hero_thirds_offset(current_pixels, w, h)
+        if expected_hash != UInt64(0):
+            metrics.expected_hash = expected_hash
+        if (
+            len(web_pixels) >= web_w * web_h
+            and web_w > 0
+            and web_h > 0
+            and len(current_pixels) >= w * h
+            and w > 0
+            and h > 0
+        ):
+            var web_matched = (
+                web_pixels.copy()
+                if (web_w == w and web_h == h and len(web_pixels) == w * h)
+                else resample_argb_bilinear(web_pixels, web_w, web_h, w, h)
+            )
+            if len(web_matched) == w * h:
+                var err = flip_error_map(current_pixels, web_matched, w, h)
+                metrics.has_web_parity = True
+                metrics.web_parity_flip = flip_mean(err)
+
+    def save_baselines(self, memory_dir: String) -> Bool:
+        """Persists `AgentCritic` ratchet baseline metadata + PNG pixels into `memory_dir`."""
+        if memory_dir.byte_length() == 0:
+            return False
+        _ = make_dirs(memory_dir)
+        var png_path = memory_dir + "/ratchet_baseline.png"
+        var has_png = False
+        if (
+            self.baseline_w > 0
+            and self.baseline_h > 0
+            and len(self.baseline_pixels) == self.baseline_w * self.baseline_h
+        ):
+            var px_copy = self.baseline_pixels.copy()
+            has_png = write_png(png_path, px_copy, self.baseline_w, self.baseline_h)
+        var payload = (
+            '{"version":1,"has_baseline":'
+            + ("true" if self.has_baseline else "false")
+            + ',"baseline_flip_mean":'
+            + _critic_fmt_f64(self.baseline_flip_mean)
+            + ',"baseline_health_score":'
+            + _critic_fmt_f64(self.baseline_health_score)
+            + ',"baseline_state_hash":'
+            + json_quote(String(self.baseline_state_hash))
+            + ',"baseline_tx_id":'
+            + json_quote(String(self.baseline_tx_id))
+            + ',"baseline_step_id":'
+            + String(self.baseline_step_id)
+            + ',"baseline_w":'
+            + String(self.baseline_w)
+            + ',"baseline_h":'
+            + String(self.baseline_h)
+            + ',"ratchet_step":'
+            + String(self.ratchet_step)
+            + ',"total_evaluations":'
+            + String(self.total_evaluations)
+            + ',"total_rollbacks":'
+            + String(self.total_rollbacks)
+            + ',"has_baseline_png":'
+            + ("true" if has_png else "false")
+            + ',"contract":'
+            + self.contract.to_json()
+            + "}\n"
+        )
+        var out_bytes = _str_to_bytes_critic(payload)
+        return write_bytes(memory_dir + "/ratchet.json", out_bytes)
+
+    def load_baselines(mut self, memory_dir: String) -> Bool:
+        """Restores persisted `AgentCritic` ratchet baseline metadata + PNG pixels from `memory_dir`."""
+        if memory_dir.byte_length() == 0:
+            return False
+        var raw = read_bytes(memory_dir + "/ratchet.json")
+        if len(raw) == 0:
+            return False
+        var doc = parse_json(raw)
+        if not doc.valid or doc.root < 0 or doc.nodes[doc.root].kind != 5:
+            return False
+        var r = doc.root
+        var n_hb = doc.object_get(r, "has_baseline")
+        if n_hb >= 0:
+            self.has_baseline = doc.boolean(n_hb, False)
+        var n_fm = doc.object_get(r, "baseline_flip_mean")
+        if n_fm >= 0:
+            self.baseline_flip_mean = doc.number(n_fm, 0.0)
+        var n_hs = doc.object_get(r, "baseline_health_score")
+        if n_hs >= 0:
+            self.baseline_health_score = doc.number(n_hs, 0.0)
+        var n_sh = doc.object_get(r, "baseline_state_hash")
+        if n_sh >= 0:
+            self.baseline_state_hash = _parse_u64_decimal(doc.text(n_sh, "0"))
+        var n_tx = doc.object_get(r, "baseline_tx_id")
+        if n_tx >= 0:
+            self.baseline_tx_id = _parse_u64_decimal(doc.text(n_tx, "0"))
+        var n_st = doc.object_get(r, "baseline_step_id")
+        if n_st >= 0:
+            self.baseline_step_id = doc.integer(n_st, -1)
+        var n_bw = doc.object_get(r, "baseline_w")
+        if n_bw >= 0:
+            self.baseline_w = max(0, doc.integer(n_bw, 0))
+        var n_bh = doc.object_get(r, "baseline_h")
+        if n_bh >= 0:
+            self.baseline_h = max(0, doc.integer(n_bh, 0))
+        var n_rs = doc.object_get(r, "ratchet_step")
+        if n_rs >= 0:
+            self.ratchet_step = max(0, doc.integer(n_rs, 0))
+        var n_te = doc.object_get(r, "total_evaluations")
+        if n_te >= 0:
+            self.total_evaluations = max(0, doc.integer(n_te, 0))
+        var n_tr = doc.object_get(r, "total_rollbacks")
+        if n_tr >= 0:
+            self.total_rollbacks = max(0, doc.integer(n_tr, 0))
+        var n_ct = doc.object_get(r, "contract")
+        if n_ct >= 0:
+            self.contract.apply_json_overrides(doc, n_ct)
+        var png_bytes = read_bytes(memory_dir + "/ratchet_baseline.png")
+        if len(png_bytes) > 0:
+            var img = decode_png(png_bytes)
+            if img.valid and img.width > 0 and img.height > 0:
+                self.baseline_pixels = img.pixels.copy()
+                self.baseline_w = img.width
+                self.baseline_h = img.height
+        return True

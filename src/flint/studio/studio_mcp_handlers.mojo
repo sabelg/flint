@@ -78,6 +78,11 @@ from flint.core.memory import W_CPU_LIVE, W_VRAM_LIVE, mem_total
 from flint.core.replay import ReplayBlob, encode_checks, encode_header, write_input
 from flint.core.serial import BlobWriter
 from flint.devtools.job_runner import JOB_KIND_COOK, JOB_KIND_TASK, JOB_SUCCEEDED, JobRunner
+from flint.devtools.mcp_auth import (
+    McpAuthResult,
+    McpSessionAuth,
+    verify_mcp_envelope,
+)
 from flint.devtools.mcp_transport import (
     JSONRPC_INTERNAL_ERROR,
     JSONRPC_INVALID_PARAMS,
@@ -462,6 +467,7 @@ from flint.studio.agent_critic import (
     AgentCritic,
     CriticMetrics,
     CriticVerdict,
+    compute_hero_thirds_offset,
     compute_image_exposure_ratios,
     resample_argb_bilinear,
 )
@@ -1362,6 +1368,12 @@ struct McpServerV2(Movable, McpTransportHandler):
     var workspace_root: String
     var auth_token: String
     var session_authenticated: Bool
+    var session_auth: McpSessionAuth
+    var hmac_auth_enabled: Bool
+    var hmac_verified_count: UInt64
+    var hmac_rejected_count: UInt64
+    var last_auth_error: String
+    var last_verified_seq: UInt64
     var trigger_event_cursor: Int
     var diagnostics_store: ProblemStore
     var tool_events: List[McpToolEvent]
@@ -1434,6 +1446,12 @@ struct McpServerV2(Movable, McpTransportHandler):
         self.workspace_root = workspace_root if workspace_root.byte_length() > 0 else String(".")
         self.auth_token = auth_token
         self.session_authenticated = auth_token.byte_length() == 0
+        self.session_auth = McpSessionAuth(UInt64(1))
+        self.hmac_auth_enabled = False
+        self.hmac_verified_count = 0
+        self.hmac_rejected_count = 0
+        self.last_auth_error = String("")
+        self.last_verified_seq = 0
         self.trigger_event_cursor = 0
         self.diagnostics_store = ProblemStore()
         self.tool_events = List[McpToolEvent]()
@@ -2127,10 +2145,41 @@ struct McpServerV2(Movable, McpTransportHandler):
         )
 
 
+    # ---- `McpSessionAuth` HMAC-SHA256 Anti-Replay Configuration ----
+
+    def configure_hmac_auth(mut self, var auth: McpSessionAuth):
+        """Enables mandatory FIPS 198-1 HMAC-SHA256 envelope & monotonic anti-replay verification."""
+        self.session_auth = auth^
+        self.hmac_auth_enabled = True
+        self.session_authenticated = False
+        self.last_auth_error = String("")
+
+    def configure_hmac_secret(mut self, seed_entropy: UInt64 = 0, reject_replays: Bool = True):
+        """Generates a fresh per-session ephemeral HMAC-SHA256 secret and enforces signed envelopes."""
+        self.configure_hmac_auth(McpSessionAuth(seed_entropy, reject_replays))
+
+    def disable_hmac_auth(mut self):
+        """Disables HMAC envelope requirement (falls back to optional static `auth_token` dev mode)."""
+        self.hmac_auth_enabled = False
+        self.session_authenticated = self.auth_token.byte_length() == 0
+        self.last_auth_error = String("")
+
+    def peer_session_auth(self) -> McpSessionAuth:
+        """Returns a peer `McpSessionAuth` sharing this server's ephemeral secret for client signing."""
+        return self.session_auth.clone_peer()
+
+    def is_hmac_authenticated(self) -> Bool:
+        """True when HMAC-SHA256 envelope enforcement is active and the latest frame verified cleanly."""
+        return (
+            self.hmac_auth_enabled
+            and self.hmac_verified_count > 0
+            and self.last_auth_error.byte_length() == 0
+        )
+
     # ---- `McpTransportHandler` Conformance ----
 
     def mcp_default_authed(self) -> Bool:
-        return self.auth_token.byte_length() == 0
+        return self.auth_token.byte_length() == 0 and (not self.hmac_auth_enabled)
 
     def mcp_set_client_peer_pid(mut self, key: Int, pid: Int):
         self.set_client_peer_pid(key, pid)
@@ -10600,6 +10649,7 @@ struct McpServerV2(Movable, McpTransportHandler):
         var metrics = CriticMetrics()
         metrics.clipped_white_ratio = exp[0]
         metrics.crushed_black_ratio = exp[1]
+        metrics.hero_thirds_offset = compute_hero_thirds_offset(pixels, cap_w, cap_h)
         metrics.state_hash = studio.state_hash()
         metrics.floating_count = live_health.floating_count
         metrics.penetration_count = live_health.penetration_count
@@ -10618,6 +10668,27 @@ struct McpServerV2(Movable, McpTransportHandler):
             var pv_n = doc.object_get(args_node, "playtest_violations")
             if pv_n >= 0:
                 metrics.playtest_violations = max(metrics.playtest_violations, max(0, doc.integer(pv_n, 0)))
+            var ht_n = doc.object_get(args_node, "hero_thirds_offset")
+            if ht_n >= 0:
+                metrics.hero_thirds_offset = max(metrics.hero_thirds_offset, Float32(max(0.0, doc.number(ht_n, 0.0))))
+            var eh_n = doc.object_get(args_node, "expected_hash")
+            if eh_n >= 0:
+                if doc.nodes[eh_n].kind == 3:
+                    var ehs = doc.text(eh_n, "0")
+                    var ehb = ehs.as_bytes()
+                    var ehv: UInt64 = 0
+                    for hi in range(len(ehb)):
+                        if ehb[hi] >= 48 and ehb[hi] <= 57:
+                            ehv = ehv * UInt64(10) + UInt64(ehb[hi] - 48)
+                    metrics.expected_hash = ehv
+                else:
+                    var ehi = doc.integer(eh_n, 0)
+                    if ehi > 0:
+                        metrics.expected_hash = UInt64(ehi)
+            var wpf_n = doc.object_get(args_node, "web_parity_flip")
+            if wpf_n >= 0:
+                metrics.has_web_parity = True
+                metrics.web_parity_flip = max(0.0, doc.number(wpf_n, 0.0))
 
         var c_opt = studio.app.resources.get_ptr_mut[AgentCritic]()
         if not c_opt:
@@ -11630,7 +11701,30 @@ struct McpServerV2(Movable, McpTransportHandler):
         ren_ptr: Int,
     ) -> String:
         self.requests_handled += 1
-        var doc = parse_json(raw)
+        var doc: JsonDocument
+        if self.hmac_auth_enabled and not self._gate_bypass:
+            var raw_str = String(unsafe_from_utf8=raw)
+            var auth_res = verify_mcp_envelope(self.session_auth, raw_str)
+            if not auth_res.ok:
+                self.hmac_rejected_count += 1
+                self.last_auth_error = auth_res.error_code
+                return _jsonrpc_err(
+                    "null",
+                    MCP_ERR_UNAUTHORIZED,
+                    "Unauthorized: MCP HMAC envelope verification failed ("
+                    + auth_res.error_code
+                    + ")",
+                )
+            self.hmac_verified_count += 1
+            self.last_verified_seq = auth_res.seq
+            self.last_auth_error = String("")
+            self.session_authenticated = True
+            var payload_bytes = List[UInt8](capacity=auth_res.payload.byte_length())
+            for pb in auth_res.payload.as_bytes():
+                payload_bytes.append(pb)
+            doc = parse_json(payload_bytes)
+        else:
+            doc = parse_json(raw)
         if doc.valid and doc.root >= 0 and doc.nodes[doc.root].kind == 4:
             return _jsonrpc_err("null", JSONRPC_PARSE_ERROR, "Parse error: JSON-RPC batches are not supported; send one object per message")
         if not doc.valid or doc.root < 0 or doc.nodes[doc.root].kind != 5:

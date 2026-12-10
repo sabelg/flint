@@ -19,13 +19,23 @@ from std.math import abs, max, min, sqrt
 from flint.assets.json_write import json_quote
 from flint.assets.model import NativeMesh
 from flint.assets.retopo_bake import inspect_mesh_topology
+from flint.core.detmath import PI as _DET_PI
 from flint.core.math import Quat, Vec2, Vec3
+from flint.physics.joints import (
+    JOINT_DISTANCE,
+    JOINT_MOTOR,
+    JOINT_PRISMATIC,
+    JOINT_REVOLUTE,
+    JOINT_SWING_TWIST,
+    JOINT_WELD,
+    JointDef,
+)
 from flint.procedural.part_mating import MatingContract, check_part_mating
 
-
-comptime JOINT_REVOLUTE: Int = 0
-comptime JOINT_PRISMATIC: Int = 1
-comptime JOINT_COMPLIANT: Int = 2
+# Non-overlapping with `flint.physics.joints` (`0..5`: WELD..SWING_TWIST)
+comptime JOINT_COMPLIANT: Int = 6
+comptime _ARTIC_DEG_TO_RAD: Float32 = _DET_PI / Float32(180.0)
+comptime _ARTIC_RAD_TO_DEG: Float32 = Float32(180.0) / _DET_PI
 
 
 struct ArticulatedJoint(Copyable, Movable):
@@ -80,6 +90,59 @@ struct ArticulatedJoint(Copyable, Movable):
         max_deg: Float32 = 90.0,
     ) -> Self:
         return Self(name, parent_part, child_part, JOINT_REVOLUTE, anchor, axis, min_deg, max_deg, Float32(0.0))
+
+    @staticmethod
+    def revolute_rad(
+        name: String,
+        parent_part: String,
+        child_part: String,
+        anchor: Vec3,
+        axis: Vec3,
+        min_rad: Float32 = 0.0,
+        max_rad: Float32 = _DET_PI * Float32(0.5),
+    ) -> Self:
+        """Constructs a revolute joint from radian limits matching `flint.physics.joints.JointDef`."""
+        return Self(
+            name,
+            parent_part,
+            child_part,
+            JOINT_REVOLUTE,
+            anchor,
+            axis,
+            min_rad * _ARTIC_RAD_TO_DEG,
+            max_rad * _ARTIC_RAD_TO_DEG,
+            Float32(0.0),
+        )
+
+    def min_limit_rad(self) -> Float32:
+        """Lower limit in `joints.mojo` units (radians for `JOINT_REVOLUTE`, meters otherwise)."""
+        if self.kind == JOINT_REVOLUTE:
+            return self.min_limit * _ARTIC_DEG_TO_RAD
+        return self.min_limit
+
+    def max_limit_rad(self) -> Float32:
+        """Upper limit in `joints.mojo` units (radians for `JOINT_REVOLUTE`, meters otherwise)."""
+        if self.kind == JOINT_REVOLUTE:
+            return self.max_limit * _ARTIC_DEG_TO_RAD
+        return self.max_limit
+
+    def rest_value_rad(self) -> Float32:
+        """Rest value in `joints.mojo` units (radians for `JOINT_REVOLUTE`, meters otherwise)."""
+        if self.kind == JOINT_REVOLUTE:
+            return self.rest_value * _ARTIC_DEG_TO_RAD
+        return self.rest_value
+
+    def to_joint_def(self, slot_a: Int, slot_b: Int) -> JointDef:
+        """Converts this articulated joint into a `flint.physics.joints.JointDef` with reconciled
+        enum kind and radian/meter limits ready for `PhysicsWorld.add_joint`."""
+        var phys_kind = JOINT_PRISMATIC if self.kind == JOINT_COMPLIANT else self.kind
+        var jd = JointDef(phys_kind, slot_a, slot_b, self.anchor, self.axis.normalized())
+        jd.limits(self.min_limit_rad(), self.max_limit_rad())
+        if self.kind == JOINT_COMPLIANT or self.stiffness > Float32(0.0):
+            var hz = max(Float32(1.0), sqrt(max(Float32(0.0), self.stiffness)) / (Float32(2.0) * _DET_PI))
+            var zeta = max(Float32(0.05), min(Float32(2.0), self.damping * Float32(0.1)))
+            jd.spring(hz, zeta, self.rest_value_rad())
+        return jd
 
     @staticmethod
     def prismatic(

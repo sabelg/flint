@@ -29,6 +29,12 @@ from flint.devtools.job_runner import (
     reap_child,
     signal_process_group,
 )
+from flint.devtools.mcp_auth import (
+    McpAuthResult,
+    McpSessionAuth,
+    sign_mcp_envelope,
+    verify_mcp_envelope,
+)
 from flint.platform.os import close_fd, get_time, last_errno, open_path_fd
 
 comptime ACP_PROTOCOL_VERSION: Int = 1
@@ -871,6 +877,8 @@ struct AcpClient(Movable):
     var events: List[AcpEvent]
     var outbound_log: List[String]
     var invalid_frames: Int
+    var mcp_session_auth: McpSessionAuth
+    var mcp_hmac_enabled: Bool
 
     def __init__(out self):
         self.proc = PipeProcess()
@@ -918,11 +926,16 @@ struct AcpClient(Movable):
         self.events = List[AcpEvent]()
         self.outbound_log = List[String]()
         self.invalid_frames = 0
+        self.mcp_session_auth = McpSessionAuth(UInt64(1))
+        self.mcp_hmac_enabled = False
 
     def configure_studio_mcp_socket(
         mut self, studio_exe: String, socket_path: String, server_name: String = "flint-studio"
     ):
         """Configures `mcp_servers_json` so ACP agents connect directly to Flint Studio's live MCP v2 socket."""
+        var env_json = String("[]")
+        if self.mcp_hmac_enabled:
+            env_json = '[{"name":"FLINT_MCP_AUTH_MODE","value":"hmac-sha256"}]'
         self.mcp_servers_json = (
             '[{"name":'
             + json_quote(server_name)
@@ -930,8 +943,32 @@ struct AcpClient(Movable):
             + json_quote(studio_exe)
             + ',"args":["--mcp-connect",'
             + json_quote(socket_path)
-            + '],"env":[]}]'
+            + '],"env":'
+            + env_json
+            + "}]"
         )
+
+    def configure_studio_mcp_socket_auth(
+        mut self,
+        studio_exe: String,
+        socket_path: String,
+        var session_auth: McpSessionAuth,
+        server_name: String = "flint-studio",
+    ):
+        """Configures Studio MCP socket with a bound HMAC-SHA256 anti-replay `McpSessionAuth`."""
+        self.mcp_session_auth = session_auth^
+        self.mcp_hmac_enabled = True
+        self.configure_studio_mcp_socket(studio_exe, socket_path, server_name)
+
+    def sign_mcp_request(mut self, payload_json: String) -> String:
+        """Wraps an outbound MCP JSON-RPC payload with HMAC-SHA256 + monotonic seq when enabled."""
+        if not self.mcp_hmac_enabled:
+            return payload_json
+        return sign_mcp_envelope(self.mcp_session_auth, payload_json)
+
+    def verify_mcp_response(mut self, envelope_json: String) -> McpAuthResult:
+        """Verifies an inbound signed MCP envelope against the bound `McpSessionAuth`."""
+        return verify_mcp_envelope(self.mcp_session_auth, envelope_json)
 
     def active(self) -> Bool:
         return self.state != ACP_STOPPED and self.state != ACP_FAILED

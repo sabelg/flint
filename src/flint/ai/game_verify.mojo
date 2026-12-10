@@ -73,6 +73,34 @@ def _obs_equal(a: List[Float32], b: List[Float32]) -> Bool:
     return True
 
 
+def _mask_allows(action: Int, action_mask: List[Bool]) -> Bool:
+    if len(action_mask) == 0:
+        return True
+    if action < 0 or action >= len(action_mask):
+        return False
+    return action_mask[action]
+
+
+def _pick_masked_random_action(mut rng: UInt64, action_mask: List[Bool], n_actions: Int) -> Int:
+    var valid = List[Int](capacity=max(1, n_actions))
+    for a in range(max(1, n_actions)):
+        if _mask_allows(a, action_mask):
+            valid.append(a)
+    if len(valid) > 0:
+        return valid[env_rand_int(rng, 0, len(valid))]
+    return env_rand_int(rng, 0, max(1, n_actions))
+
+
+def _pick_masked_det_action(step_k: Int, action_mask: List[Bool], n_actions: Int) -> Int:
+    var valid = List[Int](capacity=max(1, n_actions))
+    for a in range(max(1, n_actions)):
+        if _mask_allows(a, action_mask):
+            valid.append(a)
+    if len(valid) > 0:
+        return valid[step_k % len(valid)]
+    return step_k % max(1, n_actions)
+
+
 def _check_step_bounds(r: EnvStepResult, expected_obs: Int, expected_acts: Int) -> Bool:
     if len(r.observation) != expected_obs or len(r.action_mask) != expected_acts:
         return False
@@ -111,7 +139,7 @@ def verify_agent_env[E: AgentEnv](mut env: E, seeds: Int = 16) -> GameVerifyRepo
     if env.lifecycle() != GAME_STATE_PLAYING:
         rep.controls_ok = False
         rep.issues.append("start_failed")
-    var r_step1 = env.step(0)
+    var r_step1 = env.step(_pick_masked_det_action(0, r_start.action_mask, m.action_count))
     if r_step1.step_index != 1:
         rep.controls_ok = False
         rep.issues.append("step_did_not_advance")
@@ -120,7 +148,7 @@ def verify_agent_env[E: AgentEnv](mut env: E, seeds: Int = 16) -> GameVerifyRepo
         if not env.pause() or env.lifecycle() != GAME_STATE_PAUSED:
             rep.controls_ok = False
             rep.issues.append("pause_failed")
-        var r_frozen_pause = env.step(0)
+        var r_frozen_pause = env.step(_pick_masked_det_action(0, r_step1.action_mask, m.action_count))
         if (
             not _obs_equal(r_step1.observation, r_frozen_pause.observation)
             or r_frozen_pause.step_index != r_step1.step_index
@@ -137,7 +165,7 @@ def verify_agent_env[E: AgentEnv](mut env: E, seeds: Int = 16) -> GameVerifyRepo
         rep.controls_ok = False
         rep.issues.append("replay_did_not_reset")
 
-    # Gate 2: Determinism across two identical seeded trajectories
+    # Gate 2: Determinism across two identical seeded trajectories (mask-respecting)
     var run_a_rew = Float32(0.0)
     var run_b_rew = Float32(0.0)
 
@@ -147,7 +175,7 @@ def verify_agent_env[E: AgentEnv](mut env: E, seeds: Int = 16) -> GameVerifyRepo
     for k in range(20):
         if s_a.is_done():
             break
-        s_a = env.step(k % m.action_count)
+        s_a = env.step(_pick_masked_det_action(k, s_a.action_mask, m.action_count))
         run_a_rew += s_a.reward
         if not _check_step_bounds(s_a, m.obs_dim, m.action_count):
             rep.bounds_ok = False
@@ -157,7 +185,7 @@ def verify_agent_env[E: AgentEnv](mut env: E, seeds: Int = 16) -> GameVerifyRepo
     for k in range(20):
         if s_b.is_done():
             break
-        s_b = env.step(k % m.action_count)
+        s_b = env.step(_pick_masked_det_action(k, s_b.action_mask, m.action_count))
         run_b_rew += s_b.reward
     var run_b_obs = s_b.observation.copy()
 
@@ -167,7 +195,7 @@ def verify_agent_env[E: AgentEnv](mut env: E, seeds: Int = 16) -> GameVerifyRepo
     if not rep.bounds_ok:
         rep.issues.append("invalid_obs_or_mask_bounds")
 
-    # Gate 3 & 4: Multi-seed solvability & policy separation (Heuristic vs Random)
+    # Gate 3 & 4: Multi-seed solvability & policy separation (Heuristic vs Masked Random)
     var n_seeds = max(4, seeds)
     var rand_wins = 0
     var heur_wins = 0
@@ -177,13 +205,13 @@ def verify_agent_env[E: AgentEnv](mut env: E, seeds: Int = 16) -> GameVerifyRepo
 
     for si in range(n_seeds):
         var seed_u = UInt64(1000 + si * 37)
-        # Random episode
+        # Random episode (strictly respects action_mask)
         var rs = env.replay(seed_u)
         var r_tot = Float32(0.0)
         for _ in range(120):
             if rs.is_done():
                 break
-            var act = env_rand_int(rng, 0, m.action_count)
+            var act = _pick_masked_random_action(rng, rs.action_mask, m.action_count)
             rs = env.step(act)
             r_tot += rs.reward
             if not _check_step_bounds(rs, m.obs_dim, m.action_count):
@@ -192,13 +220,16 @@ def verify_agent_env[E: AgentEnv](mut env: E, seeds: Int = 16) -> GameVerifyRepo
             rand_wins += 1
         rand_rew_sum += r_tot
 
-        # Heuristic episode
+        # Heuristic episode (checks action_mask compliance)
         var hs = env.replay(seed_u)
         var h_tot = Float32(0.0)
         for _ in range(120):
             if hs.is_done():
                 break
             var act = env.heuristic_action()
+            if not _mask_allows(act, hs.action_mask):
+                rep.bounds_ok = False
+                act = _pick_masked_det_action(0, hs.action_mask, m.action_count)
             hs = env.step(act)
             h_tot += hs.reward
         if hs.won:

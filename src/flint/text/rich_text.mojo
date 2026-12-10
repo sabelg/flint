@@ -21,6 +21,7 @@ behaves like a letter.
 """
 from std.collections import Dict
 from std.math import isfinite
+from flint.input.input_map import InputMap
 from flint.render.font import SdfFont
 from flint.text.utf8 import decode_utf8, encode_utf8
 from flint.text.line_break import TextLine, break_items
@@ -32,7 +33,15 @@ from flint.text.bidi import (
     compute_arabic_forms,
 )
 from flint.text.shaper import ShapedGlyph, ShapedRun, TextShaper, FontFallbackChain
-from flint.ui.button_glyphs import ACTION_NONE, action_id, glyph_shape, glyph_label, glyph_width, SHAPE_KEYCAP
+from flint.ui.button_glyphs import (
+    ACTION_NONE,
+    SHAPE_KEYCAP,
+    action_id,
+    glyph_from_input_map,
+    glyph_label,
+    glyph_shape,
+    glyph_width,
+)
 
 comptime SPAN_TEXT: Int = 0
 comptime SPAN_BUTTON: Int = 1
@@ -284,6 +293,22 @@ def parse_rich(text: String, prompts: Dict[String, String] = Dict[String, String
     return spans^
 
 
+def action_prompts_from_input_map(input_map: InputMap) -> Dict[String, String]:
+    """Builds a live `[btn=...]` prompt table routed dynamically through `glyph_from_input_map`."""
+    var prompts = Dict[String, String]()
+    for i in range(len(input_map.actions)):
+        var name = input_map.actions[i].name
+        var g = glyph_from_input_map(input_map, name)
+        prompts[name] = g[1]
+    return prompts^
+
+
+def parse_rich_from_input_map(text: String, input_map: InputMap) -> List[RichSpan]:
+    """Parses rich text markup, routing all `[btn=...]` prompts dynamically via `glyph_from_input_map`."""
+    var prompts = action_prompts_from_input_map(input_map)
+    return parse_rich(text, prompts)
+
+
 def plain_text(spans: List[RichSpan]) -> String:
     """The spans' text without tags (buttons left out)."""
     var out = String()
@@ -468,7 +493,8 @@ def layout_rich(
                 var face = span.face if span.face >= 0 else base_face
                 var span_px = _safe_span_px(px, span.scale)
                 if span.kind == SPAN_BUTTON:
-                    layout.runs.append(PlacedRun(SPAN_BUTTON, String(), x, l, baseline, advance[rs], span_px, span.color, face, span.action, br.level, rtl, span.text))
+                    var resolved_lbl = span.text if span.text.byte_length() else glyph_label(span.action, pad, sony, keys)
+                    layout.runs.append(PlacedRun(SPAN_BUTTON, String(), x, l, baseline, advance[rs], span_px, span.color, face, span.action, br.level, rtl, resolved_lbl))
                     x = _safe_add_f32(x, advance[rs])
                     continue
                 var vis_end = re
@@ -710,7 +736,8 @@ def layout_rich_shaped(
                 var face = span.face if span.face >= 0 else base_face
                 var span_px = _safe_span_px(px, span.scale)
                 if span.kind == SPAN_BUTTON:
-                    layout.runs.append(PlacedShapedRun(SPAN_BUTTON, List[ShapedGlyph](), x, l, baseline, advance[rs], span_px, span.color, face, span.action, br.level, rtl, span.text))
+                    var resolved_lbl = span.text if span.text.byte_length() else glyph_label(span.action, pad, sony, keys)
+                    layout.runs.append(PlacedShapedRun(SPAN_BUTTON, List[ShapedGlyph](), x, l, baseline, advance[rs], span_px, span.color, face, span.action, br.level, rtl, resolved_lbl))
                     x = _safe_add_f32(x, advance[rs])
                     continue
                 var vis_end = re

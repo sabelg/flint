@@ -494,6 +494,7 @@ struct InputMap(Resource, Copyable, Movable):
 
         # Snapshot previous Bool states & clear frame accumulators
         var prev_down = List[Bool](length=len(self.actions), fill=False)
+        var mash_repressed = List[Bool](length=len(self.actions), fill=False)
         var unbounded_axis = List[Bool](length=len(self.actions), fill=False)
         for i in range(len(self.actions)):
             prev_down[i] = self.actions[i].down
@@ -582,6 +583,8 @@ struct InputMap(Resource, Copyable, Movable):
                             continue
                         if input.key_down(k):
                             self.actions[ai].down = True
+                            if k < len(input.mash_keys) and input.mash_keys[k] and input.key_pressed(k):
+                                mash_repressed[ai] = True
                             self.actions[ai].value_x += b.scale_x
                             self.actions[ai].value_y += b.scale_y
                             if b.consume_input:
@@ -620,6 +623,8 @@ struct InputMap(Resource, Copyable, Movable):
                         var pb = b.code
                         if pb >= 0 and pb < PAD_CONTROLS and not consumed_pad_btns[pb] and input.gamepad_down(self.pad_slot, pb):
                             self.actions[ai].down = True
+                            if pb < len(input.mash_pads) and input.mash_pads[pb] and input.gamepad_pressed(self.pad_slot, pb):
+                                mash_repressed[ai] = True
                             self.actions[ai].value_x += b.scale_x
                             self.actions[ai].value_y += b.scale_y
                             if b.consume_input:
@@ -667,7 +672,7 @@ struct InputMap(Resource, Copyable, Movable):
             if k == ACTION_BOOL:
                 var now_d = self.actions[i].down
                 var was_d = prev_down[i]
-                if now_d and not was_d:
+                if (now_d and not was_d) or mash_repressed[i]:
                     self.actions[i].pressed = True
                     self.actions[i].last_pressed_time = self.elapsed_time
                     self.actions[i].has_unconsumed_press = True

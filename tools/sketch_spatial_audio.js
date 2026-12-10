@@ -37,7 +37,8 @@ function createFlintSpatialAudio() {
   function emitter(x,y,z) {
     if(!ctx||muted||document.hidden)return;
     const node=ctx.createPanner();
-    node.panningModel="equalpower";node.distanceModel="inverse";node.refDistance=2;node.rolloffFactor=.65;
+    try{node.panningModel="HRTF";}catch{node.panningModel="equalpower";}
+    node.distanceModel="inverse";node.refDistance=2;node.rolloffFactor=.65;
     node.setPosition(x,y,z);node.connect(master);return node;
   }
   function tones(x,z,partials,duration) {

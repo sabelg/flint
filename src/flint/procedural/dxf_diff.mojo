@@ -119,11 +119,19 @@ def _entities_geom_equal(a: DxfEntity, b: DxfEntity, tol: Float32) -> Bool:
         var n = len(a.points)
         if n == 0:
             return True
+        var bulge_tol = max(Float32(1e-3), tol)
+        var seg_count = n if a.closed else max(0, n - 1)
         var fwd = True
         for i in range(n):
             if not _pt_near(a.points[i].x, a.points[i].y, b.points[i].x, b.points[i].y, tol):
                 fwd = False
                 break
+            if i < seg_count:
+                var ba = a.bulges[i] if i < len(a.bulges) else Float32(0.0)
+                var bb = b.bulges[i] if i < len(b.bulges) else Float32(0.0)
+                if abs(ba - bb) > bulge_tol:
+                    fwd = False
+                    break
         if fwd:
             return True
         var rev = True
@@ -132,6 +140,14 @@ def _entities_geom_equal(a: DxfEntity, b: DxfEntity, tol: Float32) -> Bool:
             if not _pt_near(a.points[i].x, a.points[i].y, b.points[bi].x, b.points[bi].y, tol):
                 rev = False
                 break
+            if i < seg_count:
+                var ba = a.bulges[i] if i < len(a.bulges) else Float32(0.0)
+                # Reversed edge a[i]->a[i+1] matches b[bi-1]->b[bi] with negated bulge
+                var b_seg = (bi - 1 + n) % n
+                var bb = b.bulges[b_seg] if b_seg < len(b.bulges) else Float32(0.0)
+                if abs(ba + bb) > bulge_tol:
+                    rev = False
+                    break
         return rev
     return False
 

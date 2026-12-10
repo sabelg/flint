@@ -61,7 +61,7 @@ struct DevConsole(Copyable, Movable):
         elif key == KEY_ENTER:
             self.submit(cvars)
         elif key == KEY_TAB:
-            self.complete()
+            self.complete(cvars)
         elif key == KEY_BACKSPACE:
             var length = self.line.byte_length()
             if length > 0:
@@ -72,8 +72,33 @@ struct DevConsole(Copyable, Movable):
             if byte >= 0 and self.line.byte_length() < LINE_BYTES:
                 self.line += chr(byte)
 
+    def complete(mut self, cvars: ConsoleVars):
+        """Extend the line to the longest built-in or dynamically registered CVar name every match shares."""
+        var prefix = self.line
+        var shared = String()
+        var matches = 0
+        var total = cvars.count()
+        for index in range(total):
+            var name = cvars.entry(index).name
+            if not name.startswith(prefix):
+                continue
+            if matches == 0:
+                shared = name
+            else:
+                var keep = 0
+                var limit = min(shared.byte_length(), name.byte_length())
+                while keep < limit and shared.as_bytes()[keep] == name.as_bytes()[keep]:
+                    keep += 1
+                var kept = String(shared[byte=0:keep])
+                shared = kept^
+            matches += 1
+        if matches > 0:
+            self.line = shared
+        if matches == 1:
+            self.line += " "
+
     def complete(mut self):
-        """Extend the line to the longest name every match shares."""
+        """Backwards-compatible completion over built-in CVars when no `ConsoleVars` instance is passed."""
         var prefix = self.line
         var shared = String()
         var matches = 0
@@ -143,14 +168,15 @@ struct DevConsole(Copyable, Movable):
                 self.say("not a number: " + words[1])
                 return
             cvars.set(index, value.value())
-        elif cvar_entry(index).flag:
+        elif cvars.entry(index).flag:
             cvars.set(index, Float32(0) if cvars.on(index) else Float32(1))
         self.say(cvars.describe(index))
 
     def list(mut self, cvars: ConsoleVars, part: String):
         var shown = 0
-        for index in range(CVAR_COUNT):
-            var entry = cvar_entry(index)
+        var total = cvars.count()
+        for index in range(total):
+            var entry = cvars.entry(index)
             if part in entry.name:
                 self.say(cvars.describe(index) + "   " + entry.help)
                 shown += 1

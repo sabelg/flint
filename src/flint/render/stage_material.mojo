@@ -15,6 +15,10 @@ from flint.render.material_graph import (
     MAT_FLAG_ALPHA_BLEND,
     MAT_FLAG_CLEARCOAT,
     MAT_FLAG_EMISSIVE_BLOOM,
+    MAT_FLAG_IRIDESCENCE,
+    MAT_FLAG_ROAD_WETNESS,
+    MAT_FLAG_SHEEN,
+    MAT_FLAG_SUBSURFACE,
     MaterialAsset,
 )
 from flint.render.shader_dsl import ShaderParamBlock
@@ -69,6 +73,20 @@ struct StageMaterial(Copyable, Movable):
     var pending_orm_px: List[UInt32]
     var pending_orm_w: Int
     var pending_orm_h: Int
+    var pending_bent_normal_px: List[UInt32]
+    var pending_bent_normal_w: Int
+    var pending_bent_normal_h: Int
+    var pending_aux_px: List[UInt32]
+    var pending_aux_w: Int
+    var pending_aux_h: Int
+    var pending_heights: List[Float32]
+    var pending_heights_w: Int
+    var pending_heights_h: Int
+    var pending_weather_mask_px: List[UInt32]
+    var pending_weather_mask_w: Int
+    var pending_weather_mask_h: Int
+    var ior: Float32
+    var projection: String
     var pending_shader_spv: List[UInt32]
     var pending_shader_spv_rt: List[UInt32]
     var pending_shader_glsl: String
@@ -94,6 +112,20 @@ struct StageMaterial(Copyable, Movable):
         self.pending_orm_px = List[UInt32]()
         self.pending_orm_w = 0
         self.pending_orm_h = 0
+        self.pending_bent_normal_px = List[UInt32]()
+        self.pending_bent_normal_w = 0
+        self.pending_bent_normal_h = 0
+        self.pending_aux_px = List[UInt32]()
+        self.pending_aux_w = 0
+        self.pending_aux_h = 0
+        self.pending_heights = List[Float32]()
+        self.pending_heights_w = 0
+        self.pending_heights_h = 0
+        self.pending_weather_mask_px = List[UInt32]()
+        self.pending_weather_mask_w = 0
+        self.pending_weather_mask_h = 0
+        self.ior = Float32(1.5)
+        self.projection = String("uv")
         self.pending_shader_spv = List[UInt32]()
         self.pending_shader_spv_rt = List[UInt32]()
         self.pending_shader_glsl = String()
@@ -119,6 +151,20 @@ struct StageMaterial(Copyable, Movable):
         self.pending_orm_px = List[UInt32]()
         self.pending_orm_w = 0
         self.pending_orm_h = 0
+        self.pending_bent_normal_px = List[UInt32]()
+        self.pending_bent_normal_w = 0
+        self.pending_bent_normal_h = 0
+        self.pending_aux_px = List[UInt32]()
+        self.pending_aux_w = 0
+        self.pending_aux_h = 0
+        self.pending_heights = List[Float32]()
+        self.pending_heights_w = 0
+        self.pending_heights_h = 0
+        self.pending_weather_mask_px = List[UInt32]()
+        self.pending_weather_mask_w = 0
+        self.pending_weather_mask_h = 0
+        self.ior = Float32(1.5)
+        self.projection = String("uv")
         self.pending_shader_spv = List[UInt32]()
         self.pending_shader_spv_rt = List[UInt32]()
         self.pending_shader_glsl = String()
@@ -298,6 +344,51 @@ struct StageMaterial(Copyable, Movable):
                 out.has_shader_params = True
         return out^
 
+    def apply_pbr_physical_metadata(
+        mut self,
+        ior: Float32 = 1.5,
+        projection: String = "uv",
+        wetness: Float32 = 0.0,
+        sheen: Float32 = 0.0,
+        subsurface: Float32 = 0.0,
+        iridescence: Float32 = 0.0,
+        iridescence_thickness_nm: Float32 = 420.0,
+    ):
+        """Forwards dielectric IOR, projection mode, wetness, sheen, SSS, and iridescence into `MaterialAsset`."""
+        var safe_ior = max(Float32(1.0), min(Float32(3.0), ior)) if isfinite(ior) else Float32(1.5)
+        self.ior = safe_ior
+        self.projection = projection if projection.byte_length() > 0 else String("uv")
+        # Physical dielectric Fresnel F0 = ((n - 1) / (n + 1))^2 normalized to F0(1.5) = 0.04
+        var ratio = (safe_ior - Float32(1.0)) / (safe_ior + Float32(1.0))
+        var f0 = ratio * ratio
+        self.asset.specular_factor = max(Float32(0.0), min(Float32(2.0), f0 / Float32(0.04)))
+        self.asset.iridescence_ior = safe_ior
+        if isfinite(wetness) and wetness > Float32(0.01):
+            self.asset.flags |= MAT_FLAG_ROAD_WETNESS
+            var w_cc = max(Float32(0.0), min(Float32(1.0), wetness))
+            if w_cc > self.asset.clearcoat:
+                self.asset.clearcoat = w_cc
+                self.asset.clearcoat_roughness = Float32(0.06)
+                self.asset.flags |= MAT_FLAG_CLEARCOAT
+        if isfinite(sheen) and sheen > Float32(0.01):
+            var s = max(Float32(0.0), min(Float32(1.0), sheen))
+            self.asset.sheen_color = Vec3(s, s, s)
+            self.asset.sheen_roughness = Float32(0.55)
+            self.asset.flags |= MAT_FLAG_SHEEN
+        if isfinite(subsurface) and subsurface > Float32(0.01):
+            var sss = max(Float32(0.0), min(Float32(1.0), subsurface))
+            self.asset.subsurface_amount = sss
+            self.asset.subsurface_color = self.asset.base_color
+            self.asset.flags |= MAT_FLAG_SUBSURFACE
+        if isfinite(iridescence) and iridescence > Float32(0.01):
+            self.asset.iridescence = max(Float32(0.0), min(Float32(1.0), iridescence))
+            self.asset.iridescence_thickness_nm = (
+                max(Float32(100.0), min(Float32(1200.0), iridescence_thickness_nm))
+                if isfinite(iridescence_thickness_nm)
+                else Float32(420.0)
+            )
+            self.asset.flags |= MAT_FLAG_IRIDESCENCE
+
 
 def _hash_pending_spv(words: List[UInt32]) -> UInt64:
     if len(words) == 0:
@@ -320,6 +411,20 @@ def _hash_pending_pixels(pixels: List[UInt32], w: Int, h: Int) -> UInt64:
     var n = w * h
     for i in range(n):
         hash = (hash ^ UInt64(pixels[i])) * FNV_PRIME
+    return hash if hash != 0 else UInt64(1)
+
+
+def _hash_pending_f32s(vals: List[Float32], w: Int, h: Int) -> UInt64:
+    if w <= 0 or h <= 0 or len(vals) < w * h:
+        return UInt64(0)
+    var hash: UInt64 = UInt64(14695981039346656037)
+    comptime FNV_PRIME: UInt64 = UInt64(1099511628211)
+    hash = (hash ^ UInt64(w)) * FNV_PRIME
+    hash = (hash ^ UInt64(h)) * FNV_PRIME
+    var n = w * h
+    for i in range(n):
+        var q = Int(max(Float32(-1000.0), min(Float32(1000.0), vals[i])) * Float32(65535.0))
+        hash = (hash ^ UInt64(q)) * FNV_PRIME
     return hash if hash != 0 else UInt64(1)
 
 
@@ -361,6 +466,12 @@ def stage_material_signature(mat: StageMaterial) -> UInt64:
     w.u64(_hash_pending_pixels(mat.pending_albedo_px, mat.pending_albedo_w, mat.pending_albedo_h))
     w.u64(_hash_pending_pixels(mat.pending_normal_px, mat.pending_normal_w, mat.pending_normal_h))
     w.u64(_hash_pending_pixels(mat.pending_orm_px, mat.pending_orm_w, mat.pending_orm_h))
+    w.u64(_hash_pending_pixels(mat.pending_bent_normal_px, mat.pending_bent_normal_w, mat.pending_bent_normal_h))
+    w.u64(_hash_pending_pixels(mat.pending_aux_px, mat.pending_aux_w, mat.pending_aux_h))
+    w.u64(_hash_pending_f32s(mat.pending_heights, mat.pending_heights_w, mat.pending_heights_h))
+    w.u64(_hash_pending_pixels(mat.pending_weather_mask_px, mat.pending_weather_mask_w, mat.pending_weather_mask_h))
+    w.f32(mat.ior)
+    w.text(mat.projection)
     w.u64(_hash_pending_spv(mat.pending_shader_spv))
     w.u64(_hash_pending_spv(mat.pending_shader_spv_rt))
     w.text(mat.pending_shader_glsl)

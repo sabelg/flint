@@ -856,37 +856,76 @@ struct AgentMemoryStore(Copyable, Movable, Resource):
         return self.build_preamble_digest(max_bytes)
 
     def build_preamble_digest(self, max_bytes: Int = 1400) -> String:
-        """Builds a compact `<1.5 KB` project memory digest for ACP session startup."""
+        """Builds a compact project memory digest for ACP session startup.
+
+        Honors `MemoryDecision.pinned`: every pinned decision (including human rejections)
+        is emitted first and is NEVER evicted past the 8-item cap. Remaining unpinned
+        decisions fill any remaining slots up to 8 (newest first), and `style_bible` is
+        trimmed on a safe UTF-8 boundary to fit within `max_bytes`.
+        """
         var out = String("# Flint Project Memory Digest\n")
         if len(self.decisions) > 0:
-            out += "## Pinned Decisions (" + String(len(self.decisions)) + ")\n"
-            var shown = 0
+            var pinned_indices = List[Int]()
+            var unpinned_indices = List[Int]()
             for i in range(len(self.decisions)):
-                if shown >= 8:
-                    break
-                ref d = self.decisions[i]
-                out += "- [" + d.category + "] " + d.key + " = " + d.value + "\n"
-                shown += 1
+                if self.decisions[i].pinned:
+                    pinned_indices.append(i)
+                else:
+                    unpinned_indices.append(i)
+            out += "## Pinned Decisions (" + String(len(pinned_indices)) + " pinned, " + String(len(self.decisions)) + " total)\n"
+            for pi in range(len(pinned_indices)):
+                ref d = self.decisions[pinned_indices[pi]]
+                out += "- [PINNED][" + d.category + "] " + d.key + " = " + d.value + "\n"
+            var unpinned_slots = 8 - len(pinned_indices)
+            if unpinned_slots > 0 and len(unpinned_indices) > 0:
+                var start_u = max(0, len(unpinned_indices) - unpinned_slots)
+                for ui in range(start_u, len(unpinned_indices)):
+                    ref d = self.decisions[unpinned_indices[ui]]
+                    out += "- [" + d.category + "] " + d.key + " = " + d.value + "\n"
+        var pinned_end_bytes = out.byte_length()
         if len(self.materials) > 0:
-            out += "## Saved Materials (" + String(len(self.materials)) + "): "
+            var mat_block = String("## Saved Materials (" + String(len(self.materials)) + "): ")
             for i in range(len(self.materials)):
                 if i > 0:
-                    out += ", "
-                out += self.materials[i].name
+                    mat_block += ", "
+                mat_block += self.materials[i].name
                 if i >= 7:
                     break
-            out += "\n"
+            mat_block += "\n"
+            if out.byte_length() + mat_block.byte_length() <= max_bytes:
+                out += mat_block
         if len(self.regressions) > 0:
-            out += "## Pinned Regressions (" + String(len(self.regressions)) + ")\n"
-            for i in range(len(self.regressions)):
-                if i >= 5:
-                    break
-                ref r = self.regressions[i]
-                out += "- " + r.id + " (" + r.flrp_path + "): " + r.invariant + "\n"
+            var reg_hdr = String("## Pinned Regressions (" + String(len(self.regressions)) + ")\n")
+            if out.byte_length() + reg_hdr.byte_length() <= max_bytes:
+                out += reg_hdr
+                for i in range(len(self.regressions)):
+                    if i >= 5:
+                        break
+                    ref r = self.regressions[i]
+                    var line = "- " + r.id + " (" + r.flrp_path + "): " + r.invariant + "\n"
+                    if out.byte_length() + line.byte_length() <= max_bytes:
+                        out += line
         if self.style_bible.byte_length() > 0:
-            out += "## Style Bible\n" + self.style_bible
-        if out.byte_length() > max_bytes:
-            return String(out[byte = 0 : max_bytes])
+            var sb_hdr = String("## Style Bible\n")
+            var avail = max_bytes - out.byte_length() - sb_hdr.byte_length()
+            if avail > 0:
+                if self.style_bible.byte_length() <= avail:
+                    out += sb_hdr + self.style_bible
+                else:
+                    # Trim on a UTF-8 lead-byte boundary (never mid-codepoint)
+                    var cut = avail
+                    var sb_bytes = self.style_bible.as_bytes()
+                    while cut > 0 and (sb_bytes[cut] & UInt8(0xC0)) == UInt8(0x80):
+                        cut -= 1
+                    if cut > 0:
+                        out += sb_hdr + String(self.style_bible[byte = 0 : cut])
+        # Never truncate pinned decisions even if max_bytes is smaller than the pinned block
+        if out.byte_length() > max_bytes and max_bytes >= pinned_end_bytes:
+            var cut = max_bytes
+            var ob = out.as_bytes()
+            while cut > pinned_end_bytes and (ob[cut] & UInt8(0xC0)) == UInt8(0x80):
+                cut -= 1
+            return String(out[byte = 0 : cut])
         return out
 
     def render_resource(self, uri: String) -> Tuple[Bool, String, String]:

@@ -13,6 +13,7 @@ Implements:
 """
 from std.math import cos, exp, max, min, sin, sqrt
 from flint.render.spirv import AaaSpirvModule, MODEL_GL_COMPUTE
+from flint.render.aaa_sky_atmosphere import emit_oct_decode_normal_spv
 from flint.render.aaa_visbuffer import (
     emit_camera_ray, emit_projection_scale,
     AAA_PUSH_WORDS,
@@ -372,9 +373,12 @@ def spec_reblur_atrous_shader() -> List[UInt32]:
     var hist_len = s.nmax(s.float(1.0), m3[0])
     var t_hit = m3[1]
 
-    var cnx = s.load_float(b_hdr, s.iadd(h_base, s.uint(6)))
-    var cny = s.load_float(b_hdr, s.iadd(h_base, s.uint(7)))
-    var cnz = s.fsqrt(s.nmax(s.float(0.0), s.fsub(s.float(1.0), s.fma(cnx, cnx, s.fmul(cny, cny)))))
+    var c_ox = s.load_float(b_hdr, s.iadd(h_base, s.uint(6)))
+    var c_oy = s.load_float(b_hdr, s.iadd(h_base, s.uint(7)))
+    var c_n3 = emit_oct_decode_normal_spv(s, c_ox, c_oy)
+    var cnx = c_n3[0]
+    var cny = c_n3[1]
+    var cnz = c_n3[2]
 
     var fw = s.float_from_uint(w_u)
     var fh = s.float_from_uint(h_u)
@@ -462,9 +466,12 @@ def spec_reblur_atrous_shader() -> List[UInt32]:
         var ns_b = s.iadd(src_off, s.imul(n_pix, s.uint(4)))
 
         var nz_l = s.load_float(b_hdr, s.iadd(nh_b, s.uint(3)))
-        var nnx = s.load_float(b_hdr, s.iadd(nh_b, s.uint(6)))
-        var nny = s.load_float(b_hdr, s.iadd(nh_b, s.uint(7)))
-        var nnz = s.fsqrt(s.nmax(s.float(0.0), s.fsub(s.float(1.0), s.fma(nnx, nnx, s.fmul(nny, nny)))))
+        var n_ox = s.load_float(b_hdr, s.iadd(nh_b, s.uint(6)))
+        var n_oy = s.load_float(b_hdr, s.iadd(nh_b, s.uint(7)))
+        var n_n3 = emit_oct_decode_normal_spv(s, n_ox, n_oy)
+        var nnx = n_n3[0]
+        var nny = n_n3[1]
+        var nnz = n_n3[2]
 
         var nc0 = s.unpack_f16x2(s.load_word(b_hist, ns_b))
         var nc1 = s.unpack_f16x2(s.load_word(b_hist, s.iadd(ns_b, s.uint(1))))

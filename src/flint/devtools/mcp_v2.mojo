@@ -8,6 +8,20 @@ Clean re-export facade preserving 100% source compatibility for all callers impo
   - Studio-side `McpServerV2` and 4-domain tool dispatch handlers live in
     `flint.studio.studio_mcp_handlers`.
 """
+from flint.devtools.mcp_auth import (
+    MCP_AUTH_ERR_BAD_FORMAT,
+    MCP_AUTH_ERR_BAD_SIGNATURE,
+    MCP_AUTH_ERR_REPLAY_SEQ,
+    MCP_AUTH_OK,
+    McpAuthResult,
+    McpSessionAuth,
+    ct_equal_hex,
+    generate_session_token,
+    hmac_sha256,
+    hmac_sha256_hex,
+    sign_mcp_envelope,
+    verify_mcp_envelope,
+)
 from flint.devtools.mcp_transport import (
     JSONRPC_INTERNAL_ERROR,
     JSONRPC_INVALID_PARAMS,

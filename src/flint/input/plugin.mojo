@@ -85,6 +85,8 @@ def _sys_input_update(
         if ev_res.enabled:
             ev_res.hub.poll(input_state)
 
+    input_state.prepare_tick()
+
     var map_opt = resources.get_ptr_mut[InputMap]()
     if map_opt:
         map_opt.value()[unsafe_offset=0].update(input_state, dt)

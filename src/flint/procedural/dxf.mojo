@@ -102,8 +102,70 @@ def entity_kind_name(kind: Int) -> String:
     return "TEXT"
 
 
+def _angle_in_sweep(cand: Float32, a0: Float32, theta: Float32) -> Bool:
+    var diff = cand - a0
+    if theta >= Float32(0.0):
+        while diff < Float32(0.0):
+            diff += _TAU
+        while diff >= _TAU:
+            diff -= _TAU
+        return diff <= theta + Float32(1e-4)
+    else:
+        while diff > Float32(0.0):
+            diff -= _TAU
+        while diff <= -_TAU:
+            diff += _TAU
+        return diff >= theta - Float32(1e-4)
+
+
+def _expand_bulge_arc_bounds(
+    p0: Vec2,
+    p1: Vec2,
+    bulge: Float32,
+    mut mn: Vec2,
+    mut mx: Vec2,
+):
+    if abs(bulge) <= Float32(1e-4):
+        return
+    var chord = p1 - p0
+    var d = sqrt(chord.x * chord.x + chord.y * chord.y)
+    if d <= Float32(1e-5):
+        return
+    var theta = Float32(4.0) * atan2(bulge, Float32(1.0))
+    var half_s = sin(theta * Float32(0.5))
+    if abs(half_s) <= Float32(1e-6):
+        return
+    var r = abs(d / (Float32(2.0) * half_s))
+    var mid = Vec2((p0.x + p1.x) * Float32(0.5), (p0.y + p1.y) * Float32(0.5))
+    var nx = -chord.y / d
+    var ny = chord.x / d
+    var h_off = r * cos(theta * Float32(0.5))
+    if bulge < Float32(0.0):
+        h_off = -h_off
+    var center = Vec2(mid.x + nx * h_off, mid.y + ny * h_off)
+    var a0 = atan2(p0.y - center.y, p0.x - center.x)
+    # Include arc midpoint
+    var a_mid = a0 + theta * Float32(0.5)
+    var pm = Vec2(center.x + cos(a_mid) * r, center.y + sin(a_mid) * r)
+    mn = Vec2(min(mn.x, pm.x), min(mn.y, pm.y))
+    mx = Vec2(max(mx.x, pm.x), max(mx.y, pm.y))
+    # Include exact axis-aligned cardinal extrema inside the arc sweep
+    var cardinals: Array[Float32, 4] = [
+        Float32(0.0),
+        _PI * Float32(0.5),
+        _PI,
+        -_PI * Float32(0.5),
+    ]
+    for ci in range(4):
+        var ca = cardinals[ci]
+        if _angle_in_sweep(ca, a0, theta):
+            var cp = Vec2(center.x + cos(ca) * r, center.y + sin(ca) * r)
+            mn = Vec2(min(mn.x, cp.x), min(mn.y, cp.y))
+            mx = Vec2(max(mx.x, cp.x), max(mx.y, cp.y))
+
+
 def entity_bounds(e: DxfEntity) -> Tuple[Vec2, Vec2]:
-    """Returns `(min_pt, max_pt)` 2D bounding box of a single DXF entity."""
+    """Returns `(min_pt, max_pt)` 2D bounding box of a single DXF entity (preserving `LWPOLYLINE.bulges`)."""
     if e.kind == DXF_LINE:
         return (
             Vec2(min(e.x0, e.x1), min(e.y0, e.y1)),
@@ -117,10 +179,19 @@ def entity_bounds(e: DxfEntity) -> Tuple[Vec2, Vec2]:
     if e.kind == DXF_LWPOLYLINE and len(e.points) > 0:
         var mn = e.points[0]
         var mx = mn
-        for i in range(1, len(e.points)):
+        var n = len(e.points)
+        for i in range(1, n):
             var p = e.points[i]
             mn = Vec2(min(mn.x, p.x), min(mn.y, p.y))
             mx = Vec2(max(mx.x, p.x), max(mx.y, p.y))
+        if len(e.bulges) > 0 and n >= 2:
+            var seg_count = n if e.closed else (n - 1)
+            for i in range(seg_count):
+                var bulge = e.bulges[i] if i < len(e.bulges) else Float32(0.0)
+                if abs(bulge) > Float32(1e-4):
+                    var p0 = e.points[i]
+                    var p1 = e.points[(i + 1) % n]
+                    _expand_bulge_arc_bounds(p0, p1, bulge, mn, mx)
         return (mn, mx)
     var w = max(Float32(1.0), Float32(e.text.byte_length()) * e.text_height * Float32(0.6))
     return (Vec2(e.x0, e.y0), Vec2(e.x0 + w, e.y0 + e.text_height))

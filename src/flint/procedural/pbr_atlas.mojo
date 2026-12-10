@@ -23,6 +23,7 @@ from flint.procedural.pbr_catalog import (
     periodic_worley2d,
     synthesize_catalog_material,
 )
+from flint.procedural.pbr_weather import WeatheredPbrResult
 from flint.procedural.textures import TEX_KIND_ALBEDO, TexCanvas
 from flint.render.stage_material import StageMaterial, TextureUploadTarget
 
@@ -982,6 +983,51 @@ def export_pbr_bundle(
 # ---------------------------------------------------------------------------
 
 
+def _infer_pbr_optical_defaults(
+    material_id: String,
+    ior_in: Float32,
+    projection_in: String,
+    sheen_in: Float32,
+    subsurface_in: Float32,
+    iridescence_in: Float32,
+) -> Tuple[Float32, String, Float32, Float32, Float32]:
+    var out_ior = ior_in
+    var out_proj = projection_in
+    var out_sheen = sheen_in
+    var out_sss = subsurface_in
+    var out_irid = iridescence_in
+    if material_id.byte_length() > 0:
+        var specs = get_pbr_atlas()
+        for i in range(len(specs)):
+            if specs[i].id == material_id:
+                if out_ior <= Float32(0.0):
+                    out_ior = specs[i].ior
+                if out_proj.byte_length() == 0:
+                    out_proj = specs[i].projection
+                var cat = _to_lower_ascii(specs[i].category)
+                if out_sheen <= Float32(0.0) and (cat == "fabric" or cat == "textile" or _contains_ci(material_id, "velvet") or _contains_ci(material_id, "cloth") or _contains_ci(material_id, "brocade")):
+                    out_sheen = Float32(0.45)
+                if out_sss <= Float32(0.0) and (cat == "organic" or cat == "foliage" or _contains_ci(material_id, "marble") or _contains_ci(material_id, "wax") or _contains_ci(material_id, "jade")):
+                    out_sss = Float32(0.28)
+                break
+        if out_irid <= Float32(0.0) and (_contains_ci(material_id, "iridesc") or _contains_ci(material_id, "opal") or _contains_ci(material_id, "thinfilm") or _contains_ci(material_id, "soap")):
+            out_irid = Float32(0.85)
+    if out_ior <= Float32(0.0):
+        out_ior = Float32(1.5)
+    if out_proj.byte_length() == 0:
+        out_proj = String("uv")
+    return (out_ior, out_proj, out_sheen, out_sss, out_irid)
+
+
+def _weather_mask_mean_wet(px: List[UInt32]) -> Float32:
+    if len(px) == 0:
+        return Float32(0.0)
+    var acc = Float32(0.0)
+    for i in range(len(px)):
+        acc += Float32(px[i] & UInt32(0xFF)) / Float32(255.0)
+    return acc / Float32(len(px))
+
+
 def make_stage_material_from_pbr(
     pbr: PeriodicPbrSet,
     tint: Vec3 = Vec3(1.0, 1.0, 1.0),
@@ -989,8 +1035,19 @@ def make_stage_material_from_pbr(
     metallic_scale: Float32 = 1.0,
     clearcoat: Float32 = 0.0,
     opacity: Float32 = 1.0,
+    ior: Float32 = 0.0,
+    projection: String = "",
+    weather_mask_px: List[UInt32] = List[UInt32](),
+    weather_mask_w: Int = 0,
+    weather_mask_h: Int = 0,
+    wetness: Float32 = 0.0,
+    sheen: Float32 = 0.0,
+    subsurface: Float32 = 0.0,
+    iridescence: Float32 = 0.0,
 ) -> StageMaterial:
-    """Adapts a synthesized/weathered/blended `PeriodicPbrSet` into a `StageMaterial` with pending albedo, normal, and ORM maps."""
+    """Adapts a synthesized/weathered/blended `PeriodicPbrSet` into a `StageMaterial`, forwarding
+    albedo, normal, ORM, `bent_normal`, `aux` (height/curvature/cavity), `heights`, optional
+    `weather_mask`, and physical optical metadata (`ior`, `projection`, `MAT_FLAG_*`)."""
     var safe_tint = Vec3(
         _clamp01(tint.x) if isfinite(tint.x) else Float32(1.0),
         _clamp01(tint.y) if isfinite(tint.y) else Float32(1.0),
@@ -1020,7 +1077,61 @@ def make_stage_material_from_pbr(
         mat.pending_orm_px = pbr.orm.pixels.copy()
         mat.pending_orm_w = pbr.orm.width
         mat.pending_orm_h = pbr.orm.height
+    if pbr.bent_normal.width > 0 and pbr.bent_normal.height > 0 and len(pbr.bent_normal.pixels) >= pbr.bent_normal.width * pbr.bent_normal.height:
+        mat.pending_bent_normal_px = pbr.bent_normal.pixels.copy()
+        mat.pending_bent_normal_w = pbr.bent_normal.width
+        mat.pending_bent_normal_h = pbr.bent_normal.height
+    if pbr.aux.width > 0 and pbr.aux.height > 0 and len(pbr.aux.pixels) >= pbr.aux.width * pbr.aux.height:
+        mat.pending_aux_px = pbr.aux.pixels.copy()
+        mat.pending_aux_w = pbr.aux.width
+        mat.pending_aux_h = pbr.aux.height
+    if len(pbr.heights) > 0 and pbr.albedo.width > 0 and pbr.albedo.height > 0:
+        mat.pending_heights = pbr.heights.copy()
+        mat.pending_heights_w = pbr.albedo.width
+        mat.pending_heights_h = pbr.albedo.height
+    var eff_wet = wetness
+    if weather_mask_w > 0 and weather_mask_h > 0 and len(weather_mask_px) >= weather_mask_w * weather_mask_h:
+        mat.pending_weather_mask_px = weather_mask_px.copy()
+        mat.pending_weather_mask_w = weather_mask_w
+        mat.pending_weather_mask_h = weather_mask_h
+        eff_wet = max(eff_wet, _weather_mask_mean_wet(weather_mask_px))
+    var opt = _infer_pbr_optical_defaults(pbr.material_id, ior, projection, sheen, subsurface, iridescence)
+    mat.apply_pbr_physical_metadata(
+        ior=opt[0],
+        projection=opt[1],
+        wetness=eff_wet,
+        sheen=opt[2],
+        subsurface=opt[3],
+        iridescence=opt[4],
+    )
     return mat^
+
+
+def make_stage_material_from_weathered_pbr(
+    weathered: WeatheredPbrResult,
+    tint: Vec3 = Vec3(1.0, 1.0, 1.0),
+    roughness_scale: Float32 = 1.0,
+    metallic_scale: Float32 = 1.0,
+    clearcoat: Float32 = 0.0,
+    opacity: Float32 = 1.0,
+    ior: Float32 = 0.0,
+    projection: String = "",
+) -> StageMaterial:
+    """Adapts a `WeatheredPbrResult` into a `StageMaterial`, preserving `weather_mask`, `bent_normal`, `aux`, `heights`, and wetness flags."""
+    return make_stage_material_from_pbr(
+        weathered.pbr,
+        tint=tint,
+        roughness_scale=roughness_scale,
+        metallic_scale=metallic_scale,
+        clearcoat=clearcoat,
+        opacity=opacity,
+        ior=ior,
+        projection=projection,
+        weather_mask_px=weathered.weather_mask.pixels,
+        weather_mask_w=weathered.weather_mask.width,
+        weather_mask_h=weathered.weather_mask.height,
+        wetness=weathered.mean_wet,
+    )
 
 
 def make_stage_material_from_pbr[T: TextureUploadTarget](
@@ -1032,8 +1143,17 @@ def make_stage_material_from_pbr[T: TextureUploadTarget](
     clearcoat: Float32 = 0.0,
     opacity: Float32 = 1.0,
     generate_mips: Bool = True,
+    ior: Float32 = 0.0,
+    projection: String = "",
+    weather_mask_px: List[UInt32] = List[UInt32](),
+    weather_mask_w: Int = 0,
+    weather_mask_h: Int = 0,
+    wetness: Float32 = 0.0,
+    sheen: Float32 = 0.0,
+    subsurface: Float32 = 0.0,
+    iridescence: Float32 = 0.0,
 ) -> StageMaterial:
-    """Uploads `PeriodicPbrSet` albedo, normal, and ORM maps into `target` and returns a GPU-bound `StageMaterial`."""
+    """Uploads `PeriodicPbrSet` albedo, normal, ORM, and bent-normal maps into `target` and returns a GPU-bound `StageMaterial`."""
     var safe_tint = Vec3(
         _clamp01(tint.x) if isfinite(tint.x) else Float32(1.0),
         _clamp01(tint.y) if isfinite(tint.y) else Float32(1.0),
@@ -1060,4 +1180,34 @@ def make_stage_material_from_pbr[T: TextureUploadTarget](
         mat.asset.set_normal_slot(nrm_slot)
     if orm_slot >= 0 and orm_slot <= 254:
         mat.asset.set_orm_slot(orm_slot)
+    if pbr.bent_normal.width > 0 and pbr.bent_normal.height > 0 and len(pbr.bent_normal.pixels) >= pbr.bent_normal.width * pbr.bent_normal.height:
+        mat.pending_bent_normal_px = pbr.bent_normal.pixels.copy()
+        mat.pending_bent_normal_w = pbr.bent_normal.width
+        mat.pending_bent_normal_h = pbr.bent_normal.height
+        var bn_slot = pbr.bent_normal.upload_normal(target, generate_mips=generate_mips)
+        if bn_slot >= 0 and bn_slot <= 254:
+            mat.asset.set_detail_normal_slot(bn_slot)
+    if pbr.aux.width > 0 and pbr.aux.height > 0 and len(pbr.aux.pixels) >= pbr.aux.width * pbr.aux.height:
+        mat.pending_aux_px = pbr.aux.pixels.copy()
+        mat.pending_aux_w = pbr.aux.width
+        mat.pending_aux_h = pbr.aux.height
+    if len(pbr.heights) > 0 and pbr.albedo.width > 0 and pbr.albedo.height > 0:
+        mat.pending_heights = pbr.heights.copy()
+        mat.pending_heights_w = pbr.albedo.width
+        mat.pending_heights_h = pbr.albedo.height
+    var eff_wet = wetness
+    if weather_mask_w > 0 and weather_mask_h > 0 and len(weather_mask_px) >= weather_mask_w * weather_mask_h:
+        mat.pending_weather_mask_px = weather_mask_px.copy()
+        mat.pending_weather_mask_w = weather_mask_w
+        mat.pending_weather_mask_h = weather_mask_h
+        eff_wet = max(eff_wet, _weather_mask_mean_wet(weather_mask_px))
+    var opt = _infer_pbr_optical_defaults(pbr.material_id, ior, projection, sheen, subsurface, iridescence)
+    mat.apply_pbr_physical_metadata(
+        ior=opt[0],
+        projection=opt[1],
+        wetness=eff_wet,
+        sheen=opt[2],
+        subsurface=opt[3],
+        iridescence=opt[4],
+    )
     return mat^

@@ -91,6 +91,15 @@ WORLD_RUNTIME_EXPORTS = (
     "flint_world_alive_count",
     "flint_world_get_body_pos",
     "flint_world_get_body_rot",
+    "wasm_world_net_sync",
+)
+WORLD_NET_HOST_IMPORTS = (
+    "flint_net_join_room",
+    "flint_net_poll",
+    "flint_net_send",
+    "flint_net_recv",
+    "flint_net_peer_id",
+    "flint_net_state",
 )
 
 _FLOAT_LITERAL_BODY = r"f0x[0-9A-Fa-f]{8}\b|[+-](?:inf|qnan|snan|nan)\b|-?\d+\.\d+(?:[Ee][-+]?\d+)?"
@@ -583,7 +592,7 @@ def compile_audio_worklet(mojo, source: Path, destination: Path):
         _check_audio_worklet_exports_ir(ir_text)
         backend.object(ir_text, work / "audio_worklet.o", callback=False)
         math_syms = MATH_IMPORTS + AUDIO_EXTRA_MATH_IMPORTS
-        allowed = math_syms + [name + "f" for name in math_syms]
+        allowed = math_syms + [name + "f" for name in math_syms] + list(WORLD_NET_HOST_IMPORTS)
         (work / "imports").write_text("\n".join(allowed) + "\n", encoding="utf-8")
         link_args = [
             *linker_cmd,
@@ -650,7 +659,7 @@ def compile_world_runtime(mojo, source: Path, destination: Path):
         _check_world_runtime_exports_ir(ir_text)
         backend.object(ir_text, work / "world_runtime.o", callback=False)
         math_syms = MATH_IMPORTS + AUDIO_EXTRA_MATH_IMPORTS
-        allowed = math_syms + [name + "f" for name in math_syms]
+        allowed = math_syms + [name + "f" for name in math_syms] + list(WORLD_NET_HOST_IMPORTS)
         (work / "imports").write_text("\n".join(allowed) + "\n", encoding="utf-8")
         link_args = [
             *linker_cmd,
@@ -716,7 +725,7 @@ def compile_pcg_runtime(mojo, source: Path, destination: Path):
         _check_pcg_runtime_exports_ir(ir_text)
         backend.object(ir_text, work / "pcg_runtime.o", callback=False)
         math_syms = MATH_IMPORTS + AUDIO_EXTRA_MATH_IMPORTS
-        allowed = math_syms + [name + "f" for name in math_syms]
+        allowed = math_syms + [name + "f" for name in math_syms] + list(WORLD_NET_HOST_IMPORTS)
         (work / "imports").write_text("\n".join(allowed) + "\n", encoding="utf-8")
         link_args = [
             *linker_cmd,

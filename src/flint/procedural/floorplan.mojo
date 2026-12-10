@@ -465,25 +465,143 @@ def _translated_box(cx: Float32, cy: Float32, cz: Float32, sx: Float32, sy: Floa
     return m^
 
 
-def floorplan_to_3d_mesh(spec: FloorplanSpec) -> NativeMesh:
-    """Extrudes a walkable 3D greybox mesh (floor slab + room perimeter walls) in Flint Y-up meters."""
+@fieldwise_init
+struct _WallSpan(Copyable, ImplicitlyCopyable, Movable):
+    var coord: Float32
+    var t0: Float32
+    var t1: Float32
+
+
+def _add_merged_wall_span(mut spans: List[_WallSpan], coord: Float32, raw_t0: Float32, raw_t1: Float32):
+    var t0 = min(raw_t0, raw_t1)
+    var t1 = max(raw_t0, raw_t1)
+    if t1 - t0 <= Float32(0.01):
+        return
+    # Merge with any existing overlapping/touching collinear span on the same line
+    var i = 0
+    while i < len(spans):
+        if abs(spans[i].coord - coord) <= Float32(1e-3):
+            if spans[i].t0 <= t1 + Float32(1e-3) and spans[i].t1 >= t0 - Float32(1e-3):
+                t0 = min(t0, spans[i].t0)
+                t1 = max(t1, spans[i].t1)
+                _ = spans.pop(i)
+                continue
+        i += 1
+    spans.append(_WallSpan(coord, t0, t1))
+
+
+def _emit_carved_wall_spans(
+    mut parts: List[NativeMesh],
+    spans: List[_WallSpan],
+    doors: List[FloorplanDoor],
+    horizontal: Bool,
+    wh: Float32,
+    wt: Float32,
+    door_h: Float32,
+):
+    var mid_y = wh * Float32(0.5)
+    var lintel_h = max(Float32(0.0), wh - door_h)
+    var lintel_cy = door_h + lintel_h * Float32(0.5)
+    var coord_tol = max(wt * Float32(0.75), Float32(0.05))
+
+    for si in range(len(spans)):
+        var sp = spans[si]
+        # Gather doorway openings along this wall line
+        var open_lo = List[Float32]()
+        var open_hi = List[Float32]()
+        for di in range(len(doors)):
+            var d = doors[di]
+            if d.horizontal != horizontal:
+                continue
+            var d_coord = d.y if horizontal else d.x
+            if abs(d_coord - sp.coord) > coord_tol:
+                continue
+            var d_center = d.x if horizontal else d.y
+            var half_w = max(Float32(0.2), d.width_m * Float32(0.5))
+            var o0 = max(sp.t0, d_center - half_w)
+            var o1 = min(sp.t1, d_center + half_w)
+            if o1 - o0 > Float32(0.02):
+                open_lo.append(o0)
+                open_hi.append(o1)
+
+        # Insertion-sort openings by start coordinate
+        for a in range(1, len(open_lo)):
+            var k_lo = open_lo[a]
+            var k_hi = open_hi[a]
+            var b = a - 1
+            while b >= 0 and open_lo[b] > k_lo:
+                open_lo[b + 1] = open_lo[b]
+                open_hi[b + 1] = open_hi[b]
+                b -= 1
+            open_lo[b + 1] = k_lo
+            open_hi[b + 1] = k_hi
+
+        # Emit solid wall piers around carved doorways + lintels above doorways
+        var cur = sp.t0
+        for oi in range(len(open_lo)):
+            var o0 = max(cur, open_lo[oi])
+            var o1 = max(o0, open_hi[oi])
+            if o0 - cur > Float32(0.02):
+                var seg_len = o0 - cur
+                var seg_c = (cur + o0) * Float32(0.5)
+                if horizontal:
+                    parts.append(_translated_box(seg_c, mid_y, sp.coord, seg_len, wh, wt))
+                else:
+                    parts.append(_translated_box(sp.coord, mid_y, seg_c, wt, wh, seg_len))
+            if o1 - o0 > Float32(0.02) and lintel_h > Float32(0.02):
+                var d_len = o1 - o0
+                var d_c = (o0 + o1) * Float32(0.5)
+                if horizontal:
+                    parts.append(_translated_box(d_c, lintel_cy, sp.coord, d_len, lintel_h, wt))
+                else:
+                    parts.append(_translated_box(sp.coord, lintel_cy, d_c, wt, lintel_h, d_len))
+            # Architectural doorway jamb frames flush against the left/right piers (clear passage preserved)
+            if o1 - o0 > Float32(0.40):
+                var jamb_t = Float32(0.04)
+                var jamb_depth = wt + Float32(0.04)
+                var jamb_cy = door_h * Float32(0.5)
+                if horizontal:
+                    parts.append(_translated_box(o0 + jamb_t * Float32(0.5), jamb_cy, sp.coord, jamb_t, door_h, jamb_depth))
+                    parts.append(_translated_box(o1 - jamb_t * Float32(0.5), jamb_cy, sp.coord, jamb_t, door_h, jamb_depth))
+                else:
+                    parts.append(_translated_box(sp.coord, jamb_cy, o0 + jamb_t * Float32(0.5), jamb_depth, door_h, jamb_t))
+                    parts.append(_translated_box(sp.coord, jamb_cy, o1 - jamb_t * Float32(0.5), jamb_depth, door_h, jamb_t))
+            if o1 > cur:
+                cur = o1
+
+        if sp.t1 - cur > Float32(0.02):
+            var tail_len = sp.t1 - cur
+            var tail_c = (cur + sp.t1) * Float32(0.5)
+            if horizontal:
+                parts.append(_translated_box(tail_c, mid_y, sp.coord, tail_len, wh, wt))
+            else:
+                parts.append(_translated_box(sp.coord, mid_y, tail_c, wt, wh, tail_len))
+
+
+def floorplan_to_3d_mesh(spec: FloorplanSpec, door_height_m: Float32 = Float32(2.2)) -> NativeMesh:
+    """Extrudes a walkable 3D greybox mesh (floor slab + deduplicated walls with carved doorways & lintels) in Flint Y-up meters."""
     var parts = List[NativeMesh]()
     var fw = spec.footprint_w_m
     var fh = spec.footprint_h_m
     var wh = spec.wall_height_m
     var wt = spec.wall_thickness_m
+    var door_h = min(max(Float32(1.5), door_height_m), max(Float32(0.5), wh - Float32(0.25)))
 
     # Floor slab centered in X/Z, top at Y = 0
     parts.append(_translated_box(fw * Float32(0.5), Float32(-0.15), fh * Float32(0.5), fw + wt * Float32(2.0), Float32(0.30), fh + wt * Float32(2.0)))
 
-    # Emit 4 wall segments per room (low lintel pass above doors so doorways remain walkable)
+    # Deduplicate shared room walls into horizontal (const Z) and vertical (const X) spans
+    var h_spans = List[_WallSpan]()
+    var v_spans = List[_WallSpan]()
     for i in range(len(spec.rooms)):
         ref r = spec.rooms[i]
-        var mid_y = wh * Float32(0.5)
-        parts.append(_translated_box(r.x + r.w * Float32(0.5), mid_y, r.y, r.w, wh, wt))
-        parts.append(_translated_box(r.x + r.w * Float32(0.5), mid_y, r.y + r.h, r.w, wh, wt))
-        parts.append(_translated_box(r.x, mid_y, r.y + r.h * Float32(0.5), wt, wh, r.h))
-        parts.append(_translated_box(r.x + r.w, mid_y, r.y + r.h * Float32(0.5), wt, wh, r.h))
+        _add_merged_wall_span(h_spans, r.y, r.x, r.x + r.w)
+        _add_merged_wall_span(h_spans, r.y + r.h, r.x, r.x + r.w)
+        _add_merged_wall_span(v_spans, r.x, r.y, r.y + r.h)
+        _add_merged_wall_span(v_spans, r.x + r.w, r.y, r.y + r.h)
+
+    _emit_carved_wall_spans(parts, h_spans, spec.doors, True, wh, wt, door_h)
+    _emit_carved_wall_spans(parts, v_spans, spec.doors, False, wh, wt, door_h)
 
     return merge(parts)
 

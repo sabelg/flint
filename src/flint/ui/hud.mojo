@@ -7,9 +7,21 @@ an active `UiContext.begin_frame` / `end_frame` scope (preserving existing
 """
 from std.collections import List
 from std.math import isfinite, max, min
+from flint.input.input_map import InputMap
+from flint.ui.button_glyphs import SHAPE_KEYCAP, glyph_from_input_map
 from flint.ui.context import UiContext
 from flint.ui.draw_list import UI_FLAG_BORDER, UI_FLAG_TOP_BEVEL
 from flint.ui.theme import rgba8, rgba8_with_alpha
+
+
+def resolve_hud_prompt(
+    input_map: InputMap, action_name: String, fallback_label: String
+) -> Tuple[Int, String, UInt32]:
+    """Resolves a HUD `[btn=...]` prompt dynamically via `button_glyphs.glyph_from_input_map`."""
+    var g = glyph_from_input_map(input_map, action_name)
+    if g[0] == SHAPE_KEYCAP and (g[1].byte_length() == 0 or g[1] == "?"):
+        return (SHAPE_KEYCAP, fallback_label, g[2])
+    return g
 
 
 def _format_hud_int(val: Int) -> String:
@@ -168,6 +180,8 @@ def game_hud(
     vp_w: Float32 = 0.0,
     vp_h: Float32 = 0.0,
     show_controls_hint: Bool = False,
+    pause_key: String = "ESC",
+    eject_key: String = "F8",
 ) -> Int:
     """Emits an AAA minimal frosted-glass gameplay HUD overlay (HP telemetry + right-aligned Score +
     refined segmented bar + optional Playtest controls micro-hint) and returns added primitive count.
@@ -290,10 +304,12 @@ def game_hud(
         var lbl1 = String("Pause")
         var sep = String("·")
         var lbl2 = String("Eject")
-        var k1_w = max(Float32(20.0), ctx._measure_text("ESC", k_sz) + Float32(10.0))
+        var k1_txt = pause_key if pause_key.byte_length() > 0 else String("ESC")
+        var k2_txt = eject_key if eject_key.byte_length() > 0 else String("F8")
+        var k1_w = max(Float32(20.0), ctx._measure_text(k1_txt, k_sz) + Float32(10.0))
         var t1_w = ctx._measure_text(lbl1, t_sz)
         var sep_w = ctx._measure_text(sep, t_sz)
-        var k2_w = max(Float32(20.0), ctx._measure_text("F8", k_sz) + Float32(10.0))
+        var k2_w = max(Float32(20.0), ctx._measure_text(k2_txt, k_sz) + Float32(10.0))
         var t2_w = ctx._measure_text(lbl2, t_sz)
         var hint_w = Float32(16.0) + k1_w + Float32(5.0) + t1_w + Float32(9.0) + sep_w + Float32(9.0) + k2_w + Float32(5.0) + t2_w
         var hint_h = Float32(23.0)
@@ -316,13 +332,47 @@ def game_hud(
             False,
         )
         var cx = hx + Float32(8.0)
-        cx += _draw_hud_keycap(ctx, "ESC", cx, hcy, k_sz) + Float32(5.0)
+        cx += _draw_hud_keycap(ctx, k1_txt, cx, hcy, k_sz) + Float32(5.0)
         var t_base = hcy + t_sz * Float32(0.34)
         ctx._draw_text(lbl1, cx, t_base - t_sz * Float32(0.82), t_sz, rgba8(169, 180, 196, 215))
         cx += t1_w + Float32(9.0)
         ctx._draw_text(sep, cx, t_base - t_sz * Float32(0.82), t_sz, rgba8(132, 145, 163, 180))
         cx += sep_w + Float32(9.0)
-        cx += _draw_hud_keycap(ctx, "F8", cx, hcy, k_sz) + Float32(5.0)
+        cx += _draw_hud_keycap(ctx, k2_txt, cx, hcy, k_sz) + Float32(5.0)
         ctx._draw_text(lbl2, cx, t_base - t_sz * Float32(0.82), t_sz, rgba8(169, 180, 196, 215))
 
     return len(ctx.draw_list.prims) - start_prims
+
+
+def game_hud_with_input_map(
+    mut ctx: UiContext,
+    hp: Int,
+    max_hp: Int,
+    score: Int,
+    input_map: InputMap,
+    vp_x: Float32 = 0.0,
+    vp_y: Float32 = 0.0,
+    vp_w: Float32 = 0.0,
+    vp_h: Float32 = 0.0,
+    show_controls_hint: Bool = True,
+    pause_action: String = "pause",
+    eject_action: String = "eject",
+) -> Int:
+    """Emits `game_hud` with control prompts resolved dynamically via `glyph_from_input_map`."""
+    var p_glyph = resolve_hud_prompt(input_map, pause_action, "ESC")
+    var e_glyph = resolve_hud_prompt(input_map, eject_action, "F8")
+    var p_lbl = p_glyph[1] if p_glyph[1].byte_length() > 0 else String("Menu")
+    var e_lbl = e_glyph[1] if e_glyph[1].byte_length() > 0 else String("F8")
+    return game_hud(
+        ctx,
+        hp,
+        max_hp,
+        score=score,
+        vp_x=vp_x,
+        vp_y=vp_y,
+        vp_w=vp_w,
+        vp_h=vp_h,
+        show_controls_hint=show_controls_hint,
+        pause_key=p_lbl,
+        eject_key=e_lbl,
+    )

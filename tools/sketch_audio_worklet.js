@@ -175,6 +175,24 @@ class FlintWasmAudioProcessor extends AudioWorkletProcessor {
     }
   }
 
+  _ensureQoaStaging(neededBytes) {
+    if (neededBytes <= this.qoaStagingCap) return true;
+    const maxCap = 64 * 1024 * 1024;
+    if (!this.mem || neededBytes > maxCap) return false;
+    const targetEnd = this.qoaStagingPtr + neededBytes + 4096;
+    const curBytes = this.mem.buffer.byteLength;
+    if (targetEnd > curBytes) {
+      const growPages = Math.ceil((targetEnd - curBytes) / 65536);
+      try {
+        this.mem.grow(growPages);
+      } catch (_err) {
+        return false;
+      }
+    }
+    this.qoaStagingCap = Math.max(0, this.mem.buffer.byteLength - this.qoaStagingPtr);
+    return this.qoaStagingCap >= neededBytes;
+  }
+
   _drainCommands() {
     while (this.ringHead !== this.ringTail) {
       const cmd = this.ring[this.ringHead];
@@ -209,7 +227,7 @@ class FlintWasmAudioProcessor extends AudioWorkletProcessor {
         );
       } else if (cmd.type === "feed-qoa" && typeof this.wasm.flint_audio_feed_qoa === "function") {
         const bytes = cmd.bytes instanceof Uint8Array ? cmd.bytes : new Uint8Array(cmd.bytes || 0);
-        if (bytes.byteLength >= 16 && bytes.byteLength <= this.qoaStagingCap) {
+        if (bytes.byteLength >= 16 && this._ensureQoaStaging(bytes.byteLength)) {
           new Uint8Array(this.mem.buffer, this.qoaStagingPtr, bytes.byteLength).set(bytes);
           this.wasm.flint_audio_feed_qoa(
             this.enginePtr,
@@ -218,6 +236,11 @@ class FlintWasmAudioProcessor extends AudioWorkletProcessor {
             Number(cmd.gain ?? 1.0),
             cmd.looping ? 1 : 0
           );
+        } else if (bytes.byteLength >= 16) {
+          this.port.postMessage({
+            type: "error",
+            message: "feed-qoa buffer (" + bytes.byteLength + " B) exceeded growable staging limit",
+          });
         }
       } else if (cmd.type === "clear-pattern" && typeof this.wasm.flint_audio_clear_pattern === "function") {
         this.wasm.flint_audio_clear_pattern(

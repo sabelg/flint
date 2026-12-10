@@ -54,6 +54,32 @@ struct ArenaReport(Copyable, Movable):
         self.policies = copy.policies.copy()
 
 
+def _action_is_allowed(action: Int, action_mask: List[Bool]) -> Bool:
+    if len(action_mask) == 0:
+        return True
+    if action < 0 or action >= len(action_mask):
+        return False
+    return action_mask[action]
+
+
+def sample_masked_action(mut rng: UInt64, action_mask: List[Bool], n_actions: Int) -> Int:
+    """Uniformly samples a legal action permitted by `action_mask` (falls back to `[0, n_actions)` if empty)."""
+    var valid = List[Int](capacity=max(1, n_actions))
+    for a in range(max(1, n_actions)):
+        if _action_is_allowed(a, action_mask):
+            valid.append(a)
+    if len(valid) > 0:
+        return valid[env_rand_int(rng, 0, len(valid))]
+    return env_rand_int(rng, 0, max(1, n_actions))
+
+
+def _first_valid_action(action_mask: List[Bool], n_actions: Int) -> Int:
+    for a in range(max(1, n_actions)):
+        if _action_is_allowed(a, action_mask):
+            return a
+    return 0
+
+
 # ---------------------------------------------------------------------------
 # 1. Tabular Q-Learning Policy
 # ---------------------------------------------------------------------------
@@ -90,18 +116,22 @@ struct TabularQPolicy(Copyable, Movable):
         var a = max(0, min(self.num_actions - 1, action))
         return b * self.num_actions + a
 
-    def best_action(self, bucket: Int) -> Int:
-        var best_a = 0
-        var best_q = self.q_table[self._idx(bucket, 0)]
-        for a in range(1, self.num_actions):
+    def best_action(self, bucket: Int, action_mask: List[Bool] = List[Bool]()) -> Int:
+        var best_a = -1
+        var best_q = Float32(-1e30)
+        for a in range(self.num_actions):
+            if not _action_is_allowed(a, action_mask):
+                continue
             var q = self.q_table[self._idx(bucket, a)]
-            if q > best_q:
+            if best_a < 0 or q > best_q:
                 best_q = q
                 best_a = a
+        if best_a < 0:
+            return 0
         return best_a
 
-    def max_q(self, bucket: Int) -> Float32:
-        return self.q_table[self._idx(bucket, self.best_action(bucket))]
+    def max_q(self, bucket: Int, action_mask: List[Bool] = List[Bool]()) -> Float32:
+        return self.q_table[self._idx(bucket, self.best_action(bucket, action_mask))]
 
     def train[E: AgentEnv](mut self, mut env: E, episodes: Int = 200, base_seed: UInt64 = 100):
         var rng = UInt64(0x91E10DA5C79E7B1D) ^ base_seed
@@ -114,11 +144,11 @@ struct TabularQPolicy(Copyable, Movable):
                 var s_b = env.state_bucket()
                 var act: Int
                 if env_rand_f32(rng) < eps:
-                    act = env_rand_int(rng, 0, self.num_actions)
+                    act = sample_masked_action(rng, st.action_mask, self.num_actions)
                 else:
-                    act = self.best_action(s_b)
+                    act = self.best_action(s_b, st.action_mask)
                 st = env.step(act)
-                var next_q = Float32(0.0) if st.is_done() else self.max_q(env.state_bucket())
+                var next_q = Float32(0.0) if st.is_done() else self.max_q(env.state_bucket(), st.action_mask)
                 var idx = self._idx(s_b, act)
                 var td = st.reward + self.gamma * next_q - self.q_table[idx]
                 self.q_table[idx] += self.alpha * td
@@ -133,15 +163,18 @@ def select_rollout_action[E: AgentEnv](
     horizon: Int = 4,
     rollouts_per_action: Int = 4,
     seed: UInt64 = 1,
+    action_mask: List[Bool] = List[Bool](),
 ) -> Int:
-    """Clones `env` per candidate action and selects the action with highest average return."""
+    """Clones `env` per legal candidate action and selects the action with highest average return."""
     var m = env.meta()
     var n_act = m.action_count
-    var best_act = 0
+    var best_act = _first_valid_action(action_mask, n_act)
     var best_val = Float32(-1e30)
     var rng = seed ^ UInt64(0x55AA55AA11223344)
 
     for a in range(n_act):
+        if not _action_is_allowed(a, action_mask):
+            continue
         var sum_ret = Float32(0.0)
         for _ in range(max(1, rollouts_per_action)):
             var sim = env.copy()
@@ -151,7 +184,7 @@ def select_rollout_action[E: AgentEnv](
             for _ in range(max(0, horizon - 1)):
                 if r.is_done():
                     break
-                var next_a = env_rand_int(rng, 0, n_act)
+                var next_a = sample_masked_action(rng, r.action_mask, n_act)
                 r = sim.step(next_a)
                 ret += gamma * r.reward
                 gamma *= Float32(0.95)
@@ -201,13 +234,21 @@ def run_arena_benchmark[E: AgentEnv](
                     break
                 var act: Int
                 if pi == 0:
-                    act = env_rand_int(rng, 0, m.action_count)
+                    act = sample_masked_action(rng, res.action_mask, m.action_count)
                 elif pi == 1:
-                    act = q_pol.best_action(env.state_bucket())
+                    act = q_pol.best_action(env.state_bucket(), res.action_mask)
                 elif pi == 2:
-                    act = select_rollout_action(env, horizon=3, rollouts_per_action=3, seed=seed_u + UInt64(steps))
+                    act = select_rollout_action(
+                        env,
+                        horizon=3,
+                        rollouts_per_action=3,
+                        seed=seed_u + UInt64(steps),
+                        action_mask=res.action_mask,
+                    )
                 else:
                     act = env.heuristic_action()
+                    if not _action_is_allowed(act, res.action_mask):
+                        act = _first_valid_action(res.action_mask, m.action_count)
                 res = env.step(act)
                 ep_rew += res.reward
                 steps += 1

@@ -401,6 +401,7 @@ from flint.studio.agent_bus import (
 from flint.studio.agent_critic import (
     AgentCritic,
     CriticMetrics,
+    compute_hero_thirds_offset,
     compute_image_exposure_ratios,
 )
 from flint.studio.agent_director import (
@@ -5820,6 +5821,7 @@ struct FlintStudioState(Movable):
             var exp = compute_image_exposure_ratios(cap_px)
             metrics.clipped_white_ratio = exp[0]
             metrics.crushed_black_ratio = exp[1]
+            metrics.hero_thirds_offset = compute_hero_thirds_offset(cap_px, cap_w, cap_h)
 
         var has_dir = self.app.resources.has[DirectorGraph]()
         var tmp_dir = DirectorGraph()

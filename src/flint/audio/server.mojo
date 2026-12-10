@@ -1644,9 +1644,12 @@ struct AudioRtEngine(Movable):
 
     var cmd_ring: AudioMpscRing
     var retire_ring: AudioMpscRing
+    var retire_spill_ring: AudioMpscRing
     var retire_overflow: List[AudioCmd]
     var retire_overflow_head: Int
     var retire_overflow_cap: Int
+    var rt_free_calls: Int
+    var retire_deferred_overflow_count: Int
     var rt_clips: List[AudioAssetSlot]
     var rt_qoa: List[QoaAsset]
     var emitters: List[SpatialEmitter]
@@ -1773,9 +1776,12 @@ struct AudioRtEngine(Movable):
         self.cmd_ring = AudioMpscRing.create(ring_capacity)
         var retire_cap = max(512, ring_capacity)
         self.retire_ring = AudioMpscRing.create(retire_cap)
+        self.retire_spill_ring = AudioMpscRing.create(retire_cap * 4)
         self.retire_overflow = List[AudioCmd](capacity=retire_cap)
         self.retire_overflow_head = 0
         self.retire_overflow_cap = retire_cap
+        self.rt_free_calls = 0
+        self.retire_deferred_overflow_count = 0
         self.rt_clips = List[AudioAssetSlot](capacity=MAX_RT_CLIPS)
         self.rt_qoa = List[QoaAsset](capacity=MAX_RT_QOA)
 
@@ -2124,8 +2130,8 @@ struct AudioRtEngine(Movable):
 
     @always_inline
     def _retire_ptr(mut self, kind: UInt32, addr: Int):
-        """Queues a raw pointer or boxed payload for main-thread reclamation (checks `retire_ring.push()`,
-        spills to pre-allocated `retire_overflow` on ring full, never silently leaks)."""
+        """Queues a raw pointer or boxed payload for main-thread reclamation (checks `retire_ring`,
+        pre-allocated `retire_overflow`, and lock-free `retire_spill_ring` — NEVER calls `free()` on RT thread)."""
         if addr == 0:
             return
         self._flush_retire_overflow()
@@ -2135,7 +2141,7 @@ struct AudioRtEngine(Movable):
         if self.retire_overflow_head == len(self.retire_overflow):
             if self.retire_ring.push(rcmd):
                 return
-        # Ring is full: stage in pre-allocated overflow buffer (zero RT alloc).
+        # Ring is full: stage in pre-allocated overflow buffer (zero RT alloc / zero RT free).
         if len(self.retire_overflow) >= self.retire_overflow_cap and self.retire_overflow_head > 0:
             var rem = len(self.retire_overflow) - self.retire_overflow_head
             for i in range(rem):
@@ -2145,14 +2151,21 @@ struct AudioRtEngine(Movable):
         if len(self.retire_overflow) < self.retire_overflow_cap:
             self.retire_overflow.append(rcmd)
             return
-        # Extreme fallback: both ring and overflow full -> reclaim directly rather than leaking.
-        Self._free_retired_cmd(rcmd)
+        # Secondary lock-free spill ring drained on main/control thread (never calls free() on RT thread!).
+        if self.retire_spill_ring.push(rcmd):
+            return
+        self.retire_deferred_overflow_count += 1
 
     def drain_retired_main_thread(mut self) -> Int:
         """Called ONLY from the main/caller thread (or after RT thread joins) to free retired payloads."""
         var freed = 0
         var rcmd = AudioCmd()
         while self.retire_ring.pop(rcmd):
+            if _unpack_ptr_from_cmd(rcmd) == 0:
+                continue
+            Self._free_retired_cmd(rcmd)
+            freed += 1
+        while self.retire_spill_ring.pop(rcmd):
             if _unpack_ptr_from_cmd(rcmd) == 0:
                 continue
             Self._free_retired_cmd(rcmd)
@@ -2748,6 +2761,7 @@ struct AudioRtEngine(Movable):
             self.staged_alsa_fd = -1
         self.cmd_ring.destroy()
         self.retire_ring.destroy()
+        self.retire_spill_ring.destroy()
         if self.telemetry_atomic != 0:
             external_call["free", NoneType](self.telemetry_atomic)
             self.telemetry_atomic = 0

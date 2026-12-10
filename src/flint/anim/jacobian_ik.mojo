@@ -12,13 +12,12 @@
     onto arbitrary weapon-local grip sockets.
 """
 from std.collections import List
-from std.math import abs, acos, cos, max, min, sin, sqrt
+from std.math import sqrt
 
 from flint.anim.inertialize import quat_from_scaled_angle_axis
+from flint.core.detmath import PI as _PI, det_acos, det_cos, det_sin
 from flint.core.math import Quat, Vec3
 from flint.physics.poly_inertia import jacobi_eig3x3
-
-comptime _PI: Float32 = 3.14159265
 
 
 @fieldwise_init
@@ -229,7 +228,7 @@ def _clamp_cone_dir(dir: Vec3, parent_dir: Vec3, cos_max: Float32) -> Vec3:
     var dot = max(Float32(-1.0), min(Float32(1.0), d.dot(p)))
     if dot >= cos_max:
         return d
-    var ang_max = acos(max(Float32(-1.0), min(Float32(1.0), cos_max)))
+    var ang_max = det_acos(max(Float32(-1.0), min(Float32(1.0), cos_max)))
     var perp = d - p * dot
     var pl = perp.length()
     if pl < Float32(1e-6):
@@ -237,7 +236,7 @@ def _clamp_cone_dir(dir: Vec3, parent_dir: Vec3, cos_max: Float32) -> Vec3:
         perp = ref_v.cross(p).normalized()
     else:
         perp = perp * (Float32(1.0) / pl)
-    return (p * cos(ang_max) + perp * sin(ang_max)).normalized()
+    return (p * det_cos(ang_max) + perp * det_sin(ang_max)).normalized()
 
 
 def solve_ik_fabrik(
@@ -262,7 +261,7 @@ def solve_ik_fabrik(
 
     var root = points[0]
     var root_dir = (points[1] - points[0]).normalized()
-    var cos_cone = cos(max(Float32(5.0), min(Float32(179.0), max_cone_deg)) * _PI / Float32(180.0))
+    var cos_cone = det_cos(max(Float32(5.0), min(Float32(179.0), max_cone_deg)) * _PI / Float32(180.0))
 
     # Unreachable straight-stretch fast path (still respects cone if unconstrained)
     if (target - root).length() >= total_len and max_cone_deg >= Float32(175.0):

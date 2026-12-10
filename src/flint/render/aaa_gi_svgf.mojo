@@ -1243,14 +1243,12 @@ def svgf_temporal_reproject_shader() -> List[UInt32]:
         clamp_f,
         dot,
         floor_f,
-        fma_f,
         max_f,
         min_f,
         min_u,
         select_u,
         select_f,
         select_vec3,
-        sqrt_f,
     )
 
     var dsl = ShaderDsl(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
@@ -1275,8 +1273,6 @@ def svgf_temporal_reproject_shader() -> List[UInt32]:
     var vel_v = b_hdr.load_f32(c_base + 5)
     var cur_nx = b_hdr.load_f32(c_base + 6)
     var cur_ny = b_hdr.load_f32(c_base + 7)
-    var cur_nz = sqrt_f(max_f(dsl.f32(1.0) - fma_f(cur_nx, cur_nx, cur_ny * cur_ny), 0.0))
-    _ = cur_nz
 
     var luma_weights = dsl.vec3_const(0.2126, 0.7152, 0.0722)
     var cur_luma = dot(cur_rgb, luma_weights)
@@ -1367,6 +1363,7 @@ def svgf_atrous_shader_specialized[ENABLE_EDGE_STOP: Bool = True]() -> List[UInt
     """`SVGF` Edge-Stopping `À-Trous` Wavelet Denoiser authored in the Pure-Mojo `ShaderDsl` (`V16`),
     supporting compile-time `[ENABLE_EDGE_STOP: Bool]` permutation specialization!"""
     from flint.render.shader_dsl import (
+        GpuF32,
         GpuVec3,
         ShaderDsl,
         abs_f,
@@ -1383,6 +1380,7 @@ def svgf_atrous_shader_specialized[ENABLE_EDGE_STOP: Bool = True]() -> List[UInt
     )
 
     var dsl = ShaderDsl(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
+    var m = dsl.raw_module()
     var b_hdr = dsl.buffer[8](BIND_AAA_HDR_OUT)
     var b_hist = dsl.buffer[8](BIND_AAA_HISTORY)
     var b_post = dsl.buffer[1](BIND_AAA_POST_SCRATCH)
@@ -1404,8 +1402,12 @@ def svgf_atrous_shader_specialized[ENABLE_EDGE_STOP: Bool = True]() -> List[UInt
     var cvv = select_f(from_hist, b_hist.load_f32(c_base + 5), b_hdr.load_f32(c_base + 5))
     var cnx = select_f(from_hist, b_hist.load_f32(c_base + 6), b_hdr.load_f32(c_base + 6))
     var cny = select_f(from_hist, b_hist.load_f32(c_base + 7), b_hdr.load_f32(c_base + 7))
-    var cnz = sqrt_f(max_f(dsl.f32(1.0) - fma_f(cnx, cnx, cny * cny), 0.0))
-    var c_nrm = GpuVec3(cnx, cny, cnz)
+    var c_n3 = emit_oct_decode_normal_spv(m[], cnx.id, cny.id)
+    var c_nrm = GpuVec3(
+        GpuF32(dsl.mod_addr, c_n3[0]),
+        GpuF32(dsl.mod_addr, c_n3[1]),
+        GpuF32(dsl.mod_addr, c_n3[2]),
+    )
     var luma_weights = dsl.vec3_const(0.2126, 0.7152, 0.0722)
     var c_luma = dot(c_rgb, luma_weights)
 
@@ -1441,8 +1443,12 @@ def svgf_atrous_shader_specialized[ENABLE_EDGE_STOP: Bool = True]() -> List[UInt
                 var nz_l = select_f(from_hist, b_hist.load_f32(n_base + 3), b_hdr.load_f32(n_base + 3))
                 var nnx = select_f(from_hist, b_hist.load_f32(n_base + 6), b_hdr.load_f32(n_base + 6))
                 var nny = select_f(from_hist, b_hist.load_f32(n_base + 7), b_hdr.load_f32(n_base + 7))
-                var nnz = sqrt_f(max_f(dsl.f32(1.0) - fma_f(nnx, nnx, nny * nny), 0.0))
-                var n_nrm = GpuVec3(nnx, nny, nnz)
+                var n_n3 = emit_oct_decode_normal_spv(m[], nnx.id, nny.id)
+                var n_nrm = GpuVec3(
+                    GpuF32(dsl.mod_addr, n_n3[0]),
+                    GpuF32(dsl.mod_addr, n_n3[1]),
+                    GpuF32(dsl.mod_addr, n_n3[2]),
+                )
                 var ndot = max_f(dot(c_nrm, n_nrm), 0.0)
                 var w_n = pow_f(ndot, 32.0)
                 var dz = abs_f(cz - nz_l) / max_f(cz * 0.08, 0.05)

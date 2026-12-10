@@ -27,6 +27,12 @@ def _entity_to_json(e: DxfEntity, status: String) -> String:
             pts += ","
         pts += "[" + String(Float64(e.points[i].x)) + "," + String(Float64(e.points[i].y)) + "]"
     pts += "]"
+    var bulges = String("[")
+    for i in range(len(e.bulges)):
+        if i > 0:
+            bulges += ","
+        bulges += String(Float64(e.bulges[i]))
+    bulges += "]"
     return (
         '{"kind":' + json_quote(entity_kind_name(e.kind))
         + ',"layer":' + json_quote(e.layer)
@@ -41,6 +47,7 @@ def _entity_to_json(e: DxfEntity, status: String) -> String:
         + ',"a1":' + String(Float64(e.end_deg))
         + ',"closed":' + ("true" if e.closed else "false")
         + ',"pts":' + pts
+        + ',"bulges":' + bulges
         + ',"text":' + json_quote(e.text)
         + ',"th":' + String(Float64(e.text_height)) + "}"
     )
@@ -87,8 +94,10 @@ def _build_offline_html(title: String, payload_json: String) -> String:
     html += "function resize(){cv.width=cv.clientWidth*devicePixelRatio;cv.height=cv.clientHeight*devicePixelRatio;draw();}\n"
     html += "function w2s(x,y){return[(x-cam.x)*cam.s+cv.width/2,cv.height/2-(y-cam.y)*cam.s];}\n"
     html += "function s2w(sx,sy){return[(sx-cv.width/2)/cam.s+cam.x,(cv.height/2-sy)/cam.s+cam.y];}\n"
+    html += "function bulgeArc(p0,p1,b){if(!b||Math.abs(b)<1e-4)return null;const dx=p1[0]-p0[0],dy=p1[1]-p0[1],d=Math.hypot(dx,dy);if(d<1e-5)return null;const th=4*Math.atan(b),sh=Math.sin(th/2);if(Math.abs(sh)<1e-6)return null;const r=Math.abs(d/(2*sh)),mx=(p0[0]+p1[0])/2,my=(p0[1]+p1[1])/2,nx=-dy/d,ny=dx/d;let h=r*Math.cos(th/2);if(b<0)h=-h;const cx=mx+nx*h,cy=my+ny*h,a0=Math.atan2(p0[1]-cy,p0[0]-cx);return{cx,cy,r,a0,th,b};}\n"
+    html += "function snapWorld(w){const tol=12*devicePixelRatio/Math.max(1e-6,cam.s);let best=w,bd=tol;const chk=(x,y)=>{const d=Math.hypot(x-w[0],y-w[1]);if(d<bd){bd=d;best=[x,y];}};for(const e of DATA.entities){if(layerVis[e.layer]===false)continue;if(e.kind==='LINE'){chk(e.x0,e.y0);chk(e.x1,e.y1);}else if(e.kind==='CIRCLE'||e.kind==='ARC'){chk(e.x0,e.y0);}else if(e.kind==='LWPOLYLINE'&&e.pts){const n=e.pts.length,sc=e.closed?n:Math.max(0,n-1);for(let i=0;i<n;i++)chk(e.pts[i][0],e.pts[i][1]);if(e.bulges){for(let i=0;i<sc;i++){const arc=bulgeArc(e.pts[i],e.pts[(i+1)%n],e.bulges[i]||0);if(arc)chk(arc.cx,arc.cy);}}}}return best;}\n"
     html += "function fit(){let mnx=1e9,mny=1e9,mxx=-1e9,mxy=-1e9;const add=(x,y)=>{if(x<mnx)mnx=x;if(y<mny)mny=y;if(x>mxx)mxx=x;if(y>mxy)mxy=y;};\n"
-    html += "for(const e of DATA.entities){if(e.kind==='LINE'){add(e.x0,e.y0);add(e.x1,e.y1);}else if(e.kind==='CIRCLE'||e.kind==='ARC'){add(e.x0-e.r,e.y0-e.r);add(e.x0+e.r,e.y0+e.r);}else if(e.kind==='LWPOLYLINE'){for(const p of e.pts)add(p[0],p[1]);}else{add(e.x0,e.y0);}}\n"
+    html += "for(const e of DATA.entities){if(e.kind==='LINE'){add(e.x0,e.y0);add(e.x1,e.y1);}else if(e.kind==='CIRCLE'||e.kind==='ARC'){add(e.x0-e.r,e.y0-e.r);add(e.x0+e.r,e.y0+e.r);}else if(e.kind==='LWPOLYLINE'){const n=e.pts.length,sc=e.closed?n:Math.max(0,n-1);for(const p of e.pts)add(p[0],p[1]);if(e.bulges){for(let i=0;i<sc;i++){const arc=bulgeArc(e.pts[i],e.pts[(i+1)%n],e.bulges[i]||0);if(arc){for(let k=1;k<8;k++){const a=arc.a0+arc.th*k/8;add(arc.cx+Math.cos(a)*arc.r,arc.cy+Math.sin(a)*arc.r);}}}}}else{add(e.x0,e.y0);}}\n"
     html += "if(mnx>mxx){mnx=0;mny=0;mxx=100;mxy=100;}cam.x=(mnx+mxx)/2;cam.y=(mny+mxy)/2;cam.s=0.82*Math.min(cv.width/Math.max(1e-3,mxx-mnx),cv.height/Math.max(1e-3,mxy-mny));draw();}\n"
     html += "function draw(){ctx.fillStyle='#0f172a';ctx.fillRect(0,0,cv.width,cv.height);ctx.lineWidth=1.5*devicePixelRatio;\n"
     html += "for(const e of DATA.entities){if(layerVis[e.layer]===false)continue;\n"
@@ -96,7 +105,7 @@ def _build_offline_html(title: String, payload_json: String) -> String:
     html += "if(e.kind==='LINE'){const a=w2s(e.x0,e.y0),b=w2s(e.x1,e.y1);ctx.beginPath();ctx.moveTo(a[0],a[1]);ctx.lineTo(b[0],b[1]);ctx.stroke();}\n"
     html += "else if(e.kind==='CIRCLE'){const c=w2s(e.x0,e.y0);ctx.beginPath();ctx.arc(c[0],c[1],Math.max(1,e.r*cam.s),0,Math.PI*2);ctx.stroke();}\n"
     html += "else if(e.kind==='ARC'){const c=w2s(e.x0,e.y0);ctx.beginPath();ctx.arc(c[0],c[1],Math.max(1,e.r*cam.s),-e.a1*Math.PI/180,-e.a0*Math.PI/180);ctx.stroke();}\n"
-    html += "else if(e.kind==='LWPOLYLINE'&&e.pts.length>1){ctx.beginPath();const p0=w2s(e.pts[0][0],e.pts[0][1]);ctx.moveTo(p0[0],p0[1]);for(let i=1;i<e.pts.length;i++){const p=w2s(e.pts[i][0],e.pts[i][1]);ctx.lineTo(p[0],p[1]);}if(e.closed)ctx.closePath();ctx.stroke();}\n"
+    html += "else if(e.kind==='LWPOLYLINE'&&e.pts.length>1){const n=e.pts.length,sc=e.closed?n:n-1;ctx.beginPath();const p0=w2s(e.pts[0][0],e.pts[0][1]);ctx.moveTo(p0[0],p0[1]);for(let i=0;i<sc;i++){const a=e.pts[i],b=e.pts[(i+1)%n],bg=(e.bulges&&i<e.bulges.length)?e.bulges[i]:0;const arc=bulgeArc(a,b,bg);if(arc){const c=w2s(arc.cx,arc.cy);ctx.arc(c[0],c[1],Math.max(0.5,arc.r*cam.s),-arc.a0,-(arc.a0+arc.th),arc.b>0);}else{const p=w2s(b[0],b[1]);ctx.lineTo(p[0],p[1]);}}ctx.stroke();}\n"
     html += "else if(e.kind==='TEXT'){const p=w2s(e.x0,e.y0);ctx.font=Math.max(10,e.th*cam.s)+'px monospace';ctx.fillText(e.text,p[0],p[1]);}}\n"
     html += "if(showClouds&&DATA.clouds){ctx.strokeStyle='#f43f5e';ctx.lineWidth=2*devicePixelRatio;for(const cl of DATA.clouds){if(cl.pts.length<3)continue;ctx.beginPath();const p0=w2s(cl.pts[0][0],cl.pts[0][1]);ctx.moveTo(p0[0],p0[1]);for(let i=1;i<cl.pts.length;i++){const p=w2s(cl.pts[i][0],cl.pts[i][1]);ctx.lineTo(p[0],p[1]);}ctx.closePath();ctx.stroke();}}\n"
     html += "if(mPts.length===2){const a=w2s(mPts[0][0],mPts[0][1]),b=w2s(mPts[1][0],mPts[1][1]);ctx.strokeStyle='#38bdf8';ctx.beginPath();ctx.moveTo(a[0],a[1]);ctx.lineTo(b[0],b[1]);ctx.stroke();}}\n"
@@ -105,7 +114,7 @@ def _build_offline_html(title: String, payload_json: String) -> String:
     html += "document.getElementById('bFit').onclick=fit;const bm=document.getElementById('bMeas');bm.onclick=()=>{measuring=!measuring;mPts=[];bm.classList.toggle('on',measuring);draw();};\n"
     html += "const bc=document.getElementById('bClouds');bc.onclick=()=>{showClouds=!showClouds;bc.classList.toggle('on',showClouds);draw();};\n"
     html += "cv.addEventListener('wheel',ev=>{ev.preventDefault();const f=ev.deltaY<0?1.15:1/1.15;const rect=cv.getBoundingClientRect();const sx=(ev.clientX-rect.left)*devicePixelRatio,sy=(ev.clientY-rect.top)*devicePixelRatio;const w0=s2w(sx,sy);cam.s*=f;const w1=s2w(sx,sy);cam.x+=w0[0]-w1[0];cam.y+=w0[1]-w1[1];draw();},{passive:false});\n"
-    html += "cv.addEventListener('mousedown',ev=>{const rect=cv.getBoundingClientRect();const sx=(ev.clientX-rect.left)*devicePixelRatio,sy=(ev.clientY-rect.top)*devicePixelRatio;if(measuring){const w=s2w(sx,sy);if(mPts.length>=2)mPts=[w];else mPts.push(w);if(mPts.length===2){const d=Math.hypot(mPts[1][0]-mPts[0][0],mPts[1][1]-mPts[0][1]);hud.textContent='dist: '+d.toFixed(3)+' '+DATA.units;}draw();}else{drag={x:ev.clientX,y:ev.clientY,cx:cam.x,cy:cam.y};}});\n"
+    html += "cv.addEventListener('mousedown',ev=>{const rect=cv.getBoundingClientRect();const sx=(ev.clientX-rect.left)*devicePixelRatio,sy=(ev.clientY-rect.top)*devicePixelRatio;if(measuring){const w=snapWorld(s2w(sx,sy));if(mPts.length>=2)mPts=[w];else mPts.push(w);if(mPts.length===2){const d=Math.hypot(mPts[1][0]-mPts[0][0],mPts[1][1]-mPts[0][1]);hud.textContent='dist: '+d.toFixed(3)+' '+DATA.units;}draw();}else{drag={x:ev.clientX,y:ev.clientY,cx:cam.x,cy:cam.y};}});\n"
     html += "window.addEventListener('mousemove',ev=>{const rect=cv.getBoundingClientRect();const w=s2w((ev.clientX-rect.left)*devicePixelRatio,(ev.clientY-rect.top)*devicePixelRatio);if(!measuring||mPts.length<2)hud.textContent='x: '+w[0].toFixed(2)+'  y: '+w[1].toFixed(2)+' '+DATA.units;if(drag){cam.x=drag.cx-(ev.clientX-drag.x)*devicePixelRatio/cam.s;cam.y=drag.cy+(ev.clientY-drag.y)*devicePixelRatio/cam.s;draw();}});\n"
     html += "window.addEventListener('mouseup',()=>{drag=null;});window.addEventListener('resize',resize);resize();fit();\n"
     html += "</script>\n</body>\n</html>\n"

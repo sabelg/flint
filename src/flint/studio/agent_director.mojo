@@ -255,6 +255,8 @@ struct DirectorNode(Copyable, Movable):
     var require_critic_gate: Bool
     var session_id: String
     var last_error: String
+    var last_remediations: List[String]
+    var last_offending_editor_ids: List[UInt64]
 
     def __init__(
         out self,
@@ -283,6 +285,8 @@ struct DirectorNode(Copyable, Movable):
         self.require_critic_gate = require_critic_gate
         self.session_id = ""
         self.last_error = ""
+        self.last_remediations = List[String]()
+        self.last_offending_editor_ids = List[UInt64]()
 
     def __init__(out self, *, copy: Self):
         self.stage_id = copy.stage_id
@@ -301,6 +305,8 @@ struct DirectorNode(Copyable, Movable):
         self.require_critic_gate = copy.require_critic_gate
         self.session_id = copy.session_id
         self.last_error = copy.last_error
+        self.last_remediations = copy.last_remediations.copy()
+        self.last_offending_editor_ids = copy.last_offending_editor_ids.copy()
 
     def to_json(self) -> String:
         var deps = String("[")
@@ -702,6 +708,8 @@ struct DirectorGraph(Copyable, Movable, Resource):
         if ok:
             self.nodes[ni].status = NODE_PASSED
             self.nodes[ni].last_error = ""
+            self.nodes[ni].last_remediations.clear()
+            self.nodes[ni].last_offending_editor_ids.clear()
             var nxt = self.next_ready_stage()
             self.active_stage = nxt
             return (True, nxt, "stage " + self.nodes[ni].name + " passed critic gate")
@@ -709,7 +717,22 @@ struct DirectorGraph(Copyable, Movable, Resource):
         # Critic rejected: rollback to stage boundary and route retry if budget allows
         self.nodes[ni].status = NODE_ROLLED_BACK
         self.nodes[ni].retries_used += 1
-        var err_msg = verdict.remediation[0] if len(verdict.remediation) > 0 else String("critic gate failed")
+        self.nodes[ni].last_remediations = verdict.remediation.copy()
+        self.nodes[ni].last_offending_editor_ids = verdict.offending_editor_ids.copy()
+        var err_msg = String("")
+        for ri in range(len(verdict.remediation)):
+            if ri > 0:
+                err_msg += "; "
+            err_msg += verdict.remediation[ri]
+        if err_msg.byte_length() == 0:
+            err_msg = String("critic gate failed")
+        if len(verdict.offending_editor_ids) > 0:
+            err_msg += " [offending_editor_ids="
+            for oi in range(len(verdict.offending_editor_ids)):
+                if oi > 0:
+                    err_msg += ","
+                err_msg += String(verdict.offending_editor_ids[oi])
+            err_msg += "]"
         self.nodes[ni].last_error = err_msg
 
         var retry_target = self.nodes[ni].retry_target_stage

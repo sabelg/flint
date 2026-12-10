@@ -1421,3 +1421,12 @@ def wasm_world_net_sync(mut w: WasmWorldRuntime) -> Int32:
             break
         total_applied += apply_world_net_pose_packet(w, ptr, got)
     return total_applied
+
+
+@export("wasm_world_net_sync")
+def flint_world_net_sync(world_ptr: Int) abi("C") -> Int32:
+    """C-ABI WASM export invoking `wasm_world_net_sync` on the world runtime instance."""
+    if world_ptr == 0:
+        return Int32(-1)
+    ref w = Pointer[WasmWorldRuntime, MutAnyOrigin](unsafe_from_address=world_ptr)[unsafe_offset=0]
+    return wasm_world_net_sync(w)

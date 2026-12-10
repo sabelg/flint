@@ -14,7 +14,7 @@ from std.collections import List
 from std.math import abs, isfinite, max
 
 from flint.ai.behavior_tree import BehaviorTree, Blackboard, BtExecutionState
-from flint.ai.eqs import CoverPoint, EnvQuery, EqsResult, find_best_cover
+from flint.ai.eqs import CoverPoint, EnvQuery, EqsResult, find_best_cover, generate_cover_points
 from flint.ai.tasks import BtAgentContext, BtTaskLibrary
 from flint.app.engine_app import (
     EngineApp,
@@ -64,9 +64,39 @@ struct TacticalAiResource(Resource, Movable):
         nav: NavMesh,
         physics: PhysicsWorld,
         search_radius: Float32 = 12.0,
+        crouch_height: Float32 = 0.8,
     ) -> Tuple[Bool, CoverPoint]:
         self.cover_queries_run += 1
-        return find_best_cover(agent_pos, threat_pos, nav, physics, search_radius)
+        var all_pts = generate_cover_points(nav, physics, crouch_height=crouch_height)
+        var filtered = List[CoverPoint]()
+        var r2 = search_radius * search_radius
+        for i in range(len(all_pts)):
+            if search_radius <= Float32(0.0) or (all_pts[i].pos - agent_pos).length_squared() <= r2:
+                filtered.append(all_pts[i])
+        var idx = find_best_cover(filtered, agent_pos, threat_pos, physics, crouch_height)
+        if idx >= 0 and idx < len(filtered):
+            return (True, filtered[idx])
+        return (False, CoverPoint(Vec3(), Vec3(), -1, False))
+
+    def find_cover_in_points(
+        mut self,
+        points: List[CoverPoint],
+        agent_pos: Vec3,
+        threat_pos: Vec3,
+        physics: PhysicsWorld,
+        search_radius: Float32 = 12.0,
+        crouch_height: Float32 = 0.8,
+    ) -> Tuple[Bool, CoverPoint]:
+        self.cover_queries_run += 1
+        var filtered = List[CoverPoint]()
+        var r2 = search_radius * search_radius
+        for i in range(len(points)):
+            if search_radius <= Float32(0.0) or (points[i].pos - agent_pos).length_squared() <= r2:
+                filtered.append(points[i])
+        var idx = find_best_cover(filtered, agent_pos, threat_pos, physics, crouch_height)
+        if idx >= 0 and idx < len(filtered):
+            return (True, filtered[idx])
+        return (False, CoverPoint(Vec3(), Vec3(), -1, False))
 
 
 struct TacticalAgentComponent(Component, Copyable, Movable):
