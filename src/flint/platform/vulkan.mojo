@@ -2545,7 +2545,7 @@ struct VulkanGpu(Movable):
         if "VK_EXT_hdr_metadata" in offered:
             extensions.append("VK_EXT_hdr_metadata")
             self.has_hdr_metadata = True
-        var want_device_fault = "VK_EXT_device_fault" in offered
+        var want_device_fault = env_flag("FLINT_VK_DEVICE_FAULT") and "VK_EXT_device_fault" in offered
         if want_device_fault:
             extensions.append("VK_EXT_device_fault")
             self.has_device_fault = True

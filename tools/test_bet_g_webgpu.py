@@ -464,7 +464,14 @@ const ops = {{
   copysign: (x, y) => (y < 0 || (y === 0 && 1/y < 0) ? -m.abs(x) : m.abs(x)),
   fma: (a, b, c) => a * b + c, trunc: m.trunc, round: m.round, rint: m.round,
 }};
-const env = {{}};
+const env = {{
+  flint_net_join_room: () => 0,
+  flint_net_poll: () => 0,
+  flint_net_send: () => 0,
+  flint_net_recv: () => 0,
+  flint_net_peer_id: () => 1,
+  flint_net_state: () => 0,
+}};
 for (const [k, fn] of Object.entries(ops)) env[k] = env[k + "f"] = fn;
 
 async function runOnce() {{
@@ -487,6 +494,8 @@ async function runOnce() {{
   ex.flint_world_set_input(ptr, 0.5, -0.5, 0.0, 0.0, 1, 0.0, 0.0, 0.0, 1.0);
   ex.flint_world_set_virtual_stick(ptr, 0.25, 0.0, 0.0, 0.0);
   ex.flint_world_set_touch(ptr, 0, 1, 0.3, 0.7);
+  if (typeof ex.wasm_world_net_sync !== "function") process.exit(8);
+  ex.wasm_world_net_sync(ptr);
   for (let i = 0; i < 90; i++) ex.flint_world_step(ptr, 1 / 60);
   const cnt = ex.flint_world_sync_transform_count(ptr);
   const slabPtr = ex.flint_world_sync_transforms_ptr(ptr) >>> 0;

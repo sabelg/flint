@@ -705,9 +705,33 @@ cmd_build() {
         fi
     fi
     if [[ "$target" == "all" || "$target" == "test" || "$target" == "unit" ]]; then
-        build_srcs+=("${ROOT}/tests/test_flint.mojo" "${ROOT}/tests/test_embedded_ide.mojo" "${ROOT}/tests/test_hygiene_and_cooker.mojo" "${ROOT}/tests/test_flint_v6_build_dx_ci.mojo")
-        build_outs+=("${ROOT}/build/flint-test" "${ROOT}/build/flint-embedded-ide-test" "${ROOT}/build/flint-hygiene-cooker-test" "${ROOT}/build/flint-v6-build-dx-ci-test")
-        build_labels+=("tests/test_flint.mojo -> build/flint-test" "tests/test_embedded_ide.mojo -> build/flint-embedded-ide-test" "tests/test_hygiene_and_cooker.mojo -> build/flint-hygiene-cooker-test" "tests/test_flint_v6_build_dx_ci.mojo -> build/flint-v6-build-dx-ci-test")
+        build_srcs+=(
+            "${ROOT}/tests/test_flint.mojo"
+            "${ROOT}/tests/test_embedded_ide.mojo"
+            "${ROOT}/tests/test_hygiene_and_cooker.mojo"
+            "${ROOT}/tests/test_flint_v6_quick_wins.mojo"
+            "${ROOT}/tests/test_flint_v6_build_dx_ci.mojo"
+            "${ROOT}/tests/test_flint_v6_render_spine.mojo"
+            "${ROOT}/tests/test_flint_v6_core_ecs_wasm.mojo"
+        )
+        build_outs+=(
+            "${ROOT}/build/flint-test"
+            "${ROOT}/build/flint-embedded-ide-test"
+            "${ROOT}/build/flint-hygiene-cooker-test"
+            "${ROOT}/build/flint-v6-quick-wins-test"
+            "${ROOT}/build/flint-v6-build-dx-ci-test"
+            "${ROOT}/build/flint-v6-render-spine-test"
+            "${ROOT}/build/flint-v6-core-ecs-wasm-test"
+        )
+        build_labels+=(
+            "tests/test_flint.mojo -> build/flint-test"
+            "tests/test_embedded_ide.mojo -> build/flint-embedded-ide-test"
+            "tests/test_hygiene_and_cooker.mojo -> build/flint-hygiene-cooker-test"
+            "tests/test_flint_v6_quick_wins.mojo -> build/flint-v6-quick-wins-test"
+            "tests/test_flint_v6_build_dx_ci.mojo -> build/flint-v6-build-dx-ci-test"
+            "tests/test_flint_v6_render_spine.mojo -> build/flint-v6-render-spine-test"
+            "tests/test_flint_v6_core_ecs_wasm.mojo -> build/flint-v6-core-ecs-wasm-test"
+        )
     fi
     if [[ "$target" == "all" || "$target" == "test" || "$target" == "e2e" ]]; then
         build_srcs+=("${ROOT}/tests/test_e2e.mojo")
@@ -835,7 +859,10 @@ CORE_TEST_SUITES=(
     test_flint
     test_embedded_ide
     test_hygiene_and_cooker
+    test_flint_v6_quick_wins
     test_flint_v6_build_dx_ci
+    test_flint_v6_render_spine
+    test_flint_v6_core_ecs_wasm
     test_e2e
     test_cycles
 )
@@ -1041,8 +1068,14 @@ cmd_test() {
         "${ROOT}/build/flint-embedded-ide-test"
         echo "[Flint] Running Flint Hygiene & Cooker test suite..."
         "${ROOT}/build/flint-hygiene-cooker-test"
+        echo "[Flint] Running Flint v6 Quick Wins test suite..."
+        "${ROOT}/build/flint-v6-quick-wins-test"
         echo "[Flint] Running Flint v6 Build/DX/CI test suite..."
         "${ROOT}/build/flint-v6-build-dx-ci-test"
+        echo "[Flint] Running Flint v6 Render Spine test suite..."
+        "${ROOT}/build/flint-v6-render-spine-test"
+        echo "[Flint] Running Flint v6 Core/ECS/Wasm test suite..."
+        "${ROOT}/build/flint-v6-core-ecs-wasm-test"
     elif [[ "$sub" == "v5" ]]; then
         cmd_build v5
         run_v5_suites
@@ -1091,8 +1124,14 @@ cmd_test() {
         "${ROOT}/build/flint-embedded-ide-test"
         echo "[Flint] Running Flint Hygiene & Cooker test suite..."
         "${ROOT}/build/flint-hygiene-cooker-test"
+        echo "[Flint] Running Flint v6 Quick Wins test suite..."
+        "${ROOT}/build/flint-v6-quick-wins-test"
         echo "[Flint] Running Flint v6 Build/DX/CI test suite..."
         "${ROOT}/build/flint-v6-build-dx-ci-test"
+        echo "[Flint] Running Flint v6 Render Spine test suite..."
+        "${ROOT}/build/flint-v6-render-spine-test"
+        echo "[Flint] Running Flint v6 Core/ECS/Wasm test suite..."
+        "${ROOT}/build/flint-v6-core-ecs-wasm-test"
         echo "[Flint] Running Flint Engine E2E test suite..."
         "${ROOT}/build/flint-e2e"
         run_v5_suites
@@ -1813,6 +1852,10 @@ cmd_gate() {
     "${ROOT}/build/flint-test"
     "${ROOT}/build/flint-embedded-ide-test"
     "${ROOT}/build/flint-hygiene-cooker-test"
+    "${ROOT}/build/flint-v6-quick-wins-test"
+    "${ROOT}/build/flint-v6-build-dx-ci-test"
+    "${ROOT}/build/flint-v6-render-spine-test"
+    "${ROOT}/build/flint-v6-core-ecs-wasm-test"
     bash "${ROOT}/tests/test_studio_ide.sh"
     bash "${ROOT}/tests/test_studio_profile_compare.sh"
     build_studio_suites

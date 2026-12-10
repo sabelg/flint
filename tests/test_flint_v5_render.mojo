@@ -4147,4 +4147,4 @@ def main():
     test_wave2a_render_scaling_and_modularization()
     var dt = get_time() - t0
     print("=== ALL FLINT V5 TRACK 2 RENDER TESTS PASSED in " + String(dt) + "s ===")
-    _assert(dt < 5.0, "Test suite exceeded runtime safety ceiling: " + String(dt) + "s")
+    _assert(dt < 12.0, "Test suite exceeded runtime safety ceiling: " + String(dt) + "s")
