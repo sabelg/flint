@@ -14,6 +14,7 @@ from std.collections import Dict
 from std.math import isfinite
 from flint.render.shader_dsl import (
     IR_OP_ATAN2,
+    IR_OP_ATOMIC_ADD_U32,
     IR_OP_BITCAST_F32,
     IR_OP_BITCAST_U32,
     IR_OP_BIT_AND,
@@ -48,6 +49,9 @@ from flint.render.shader_dsl import (
     IR_OP_FRACT,
     IR_OP_FSUB,
     IR_OP_F_TO_U,
+    IR_OP_GLOBAL_ID_X,
+    IR_OP_GLOBAL_ID_Y,
+    IR_OP_GLOBAL_ID_Z,
     IR_OP_IADD,
     IR_OP_IEQ,
     IR_OP_IF_BEGIN,
@@ -56,7 +60,13 @@ from flint.render.shader_dsl import (
     IR_OP_INE,
     IR_OP_INPUT,
     IR_OP_ISUB,
+    IR_OP_LDS_LOAD_F32,
+    IR_OP_LDS_LOAD_U32,
+    IR_OP_LDS_STORE_F32,
+    IR_OP_LDS_STORE_U32,
     IR_OP_LOAD_VAR,
+    IR_OP_LOCAL_ID_X,
+    IR_OP_LOCAL_ID_Y,
     IR_OP_LOG2,
     IR_OP_LOGICAL_AND,
     IR_OP_LOGICAL_NOT,
@@ -65,6 +75,8 @@ from flint.render.shader_dsl import (
     IR_OP_LOOP_END,
     IR_OP_PARAM_F32,
     IR_OP_POW,
+    IR_OP_PUSH_F32,
+    IR_OP_PUSH_U32,
     IR_OP_RETURN_IF,
     IR_OP_RSQRT,
     IR_OP_SAMPLE_GRAD,
@@ -76,6 +88,10 @@ from flint.render.shader_dsl import (
     IR_OP_SHR,
     IR_OP_SIN,
     IR_OP_SQRT,
+    IR_OP_STORAGE_LOAD_F32,
+    IR_OP_STORAGE_LOAD_U32,
+    IR_OP_STORAGE_STORE_F32,
+    IR_OP_STORAGE_STORE_U32,
     IR_OP_STORE_VAR,
     IR_OP_S_TO_F,
     IR_OP_UDIV,
@@ -87,8 +103,12 @@ from flint.render.shader_dsl import (
     IR_OP_U_TO_F,
     IR_OP_VAR_F32,
     IR_OP_VAR_U32,
+    IR_OP_WORKGROUP_BARRIER,
+    IR_OP_WORKGROUP_ID_X,
     IR_TYPE_BOOL,
     IR_TYPE_F32,
+    IR_TYPE_I32,
+    IR_TYPE_MAT4,
     IR_TYPE_U32,
     IR_TYPE_UVEC2,
     IR_TYPE_VEC2,
@@ -143,6 +163,8 @@ def _wgsl_type(kind: Int) -> String:
         return String("bool")
     if kind == IR_TYPE_U32:
         return String("u32")
+    if kind == IR_TYPE_I32:
+        return String("i32")
     if kind == IR_TYPE_F32:
         return String("f32")
     if kind == IR_TYPE_VEC2:
@@ -153,6 +175,8 @@ def _wgsl_type(kind: Int) -> String:
         return String("vec4<f32>")
     if kind == IR_TYPE_UVEC2:
         return String("vec2<u32>")
+    if kind == IR_TYPE_MAT4:
+        return String("mat4x4<f32>")
     return String("f32")
 
 
@@ -161,6 +185,8 @@ def _glsl_type(kind: Int) -> String:
         return String("bool")
     if kind == IR_TYPE_U32:
         return String("uint")
+    if kind == IR_TYPE_I32:
+        return String("int")
     if kind == IR_TYPE_F32:
         return String("float")
     if kind == IR_TYPE_VEC2:
@@ -171,6 +197,8 @@ def _glsl_type(kind: Int) -> String:
         return String("vec4")
     if kind == IR_TYPE_UVEC2:
         return String("uvec2")
+    if kind == IR_TYPE_MAT4:
+        return String("mat4")
     return String("float")
 
 
@@ -349,13 +377,51 @@ def _emit_wgsl_inst(
     if op == IR_OP_LOOP_END:
         return pad + "}\n"
     if op == IR_OP_RETURN_IF:
+        if return_fallback.byte_length() == 0:
+            return pad + "if (" + _ssa(ins.a) + ") { return; }\n"
         return pad + "if (" + _ssa(ins.a) + ") { return " + return_fallback + "; }\n"
     if op == IR_OP_STORE_VAR:
         return pad + _lvar(ins.a) + " = " + _ssa(ins.b) + ";\n"
+    if op == IR_OP_STORAGE_STORE_U32:
+        return pad + "flint_buf_" + String(ins.const_u32) + "[" + _ssa(ins.a) + "] = " + _ssa(ins.b) + ";\n"
+    if op == IR_OP_STORAGE_STORE_F32:
+        return pad + "flint_buf_" + String(ins.const_u32) + "[" + _ssa(ins.a) + "] = bitcast<u32>(" + _ssa(ins.b) + ");\n"
+    if op == IR_OP_LDS_STORE_U32 or op == IR_OP_LDS_STORE_F32:
+        return pad + "flint_lds_" + String(ins.const_u32) + "[" + _ssa(ins.a) + "] = " + _ssa(ins.b) + ";\n"
+    if op == IR_OP_WORKGROUP_BARRIER:
+        return pad + "workgroupBarrier();\n"
 
     var rhs: String
     if op == IR_OP_LOAD_VAR:
         rhs = _lvar(ins.a)
+    elif op == IR_OP_GLOBAL_ID_X:
+        rhs = "gid.x"
+    elif op == IR_OP_GLOBAL_ID_Y:
+        rhs = "gid.y"
+    elif op == IR_OP_GLOBAL_ID_Z:
+        rhs = "gid.z"
+    elif op == IR_OP_LOCAL_ID_X:
+        rhs = "lid.x"
+    elif op == IR_OP_LOCAL_ID_Y:
+        rhs = "lid.y"
+    elif op == IR_OP_WORKGROUP_ID_X:
+        rhs = "wgid.x"
+    elif op == IR_OP_PUSH_U32:
+        var vi = Int(ins.const_u32) // 4
+        var cc = _comp_swizzle(ins.const_u32 % UInt32(4))
+        rhs = "flint_push.words[" + String(vi) + "u]." + cc
+    elif op == IR_OP_PUSH_F32:
+        var vi = Int(ins.const_u32) // 4
+        var cc = _comp_swizzle(ins.const_u32 % UInt32(4))
+        rhs = "bitcast<f32>(flint_push.words[" + String(vi) + "u]." + cc + ")"
+    elif op == IR_OP_STORAGE_LOAD_U32:
+        rhs = "flint_buf_" + String(ins.const_u32) + "[" + _ssa(ins.a) + "]"
+    elif op == IR_OP_STORAGE_LOAD_F32:
+        rhs = "bitcast<f32>(flint_buf_" + String(ins.const_u32) + "[" + _ssa(ins.a) + "])"
+    elif op == IR_OP_LDS_LOAD_U32 or op == IR_OP_LDS_LOAD_F32:
+        rhs = "flint_lds_" + String(ins.const_u32) + "[" + _ssa(ins.a) + "]"
+    elif op == IR_OP_ATOMIC_ADD_U32:
+        rhs = "atomicAdd(&flint_buf_" + String(ins.const_u32) + "[" + _ssa(ins.a) + "], " + _ssa(ins.b) + ")"
     elif op == IR_OP_FNEG:
         rhs = "(-" + _ssa(ins.a) + ")"
     elif op == IR_OP_FADD:
@@ -733,13 +799,51 @@ def _emit_glsl_inst(
     if op == IR_OP_LOOP_END:
         return pad + "}\n"
     if op == IR_OP_RETURN_IF:
+        if return_fallback.byte_length() == 0:
+            return pad + "if (" + _ssa(ins.a) + ") { return; }\n"
         return pad + "if (" + _ssa(ins.a) + ") { return " + return_fallback + "; }\n"
     if op == IR_OP_STORE_VAR:
         return pad + _lvar(ins.a) + " = " + _ssa(ins.b) + ";\n"
+    if op == IR_OP_STORAGE_STORE_U32:
+        return pad + "flint_buf_" + String(ins.const_u32) + ".data[" + _ssa(ins.a) + "] = " + _ssa(ins.b) + ";\n"
+    if op == IR_OP_STORAGE_STORE_F32:
+        return pad + "flint_buf_" + String(ins.const_u32) + ".data[" + _ssa(ins.a) + "] = floatBitsToUint(" + _ssa(ins.b) + ");\n"
+    if op == IR_OP_LDS_STORE_U32 or op == IR_OP_LDS_STORE_F32:
+        return pad + "flint_lds_" + String(ins.const_u32) + "[" + _ssa(ins.a) + "] = " + _ssa(ins.b) + ";\n"
+    if op == IR_OP_WORKGROUP_BARRIER:
+        return pad + "barrier();\n" + pad + "memoryBarrierShared();\n"
 
     var rhs: String
     if op == IR_OP_LOAD_VAR:
         rhs = _lvar(ins.a)
+    elif op == IR_OP_GLOBAL_ID_X:
+        rhs = "gl_GlobalInvocationID.x"
+    elif op == IR_OP_GLOBAL_ID_Y:
+        rhs = "gl_GlobalInvocationID.y"
+    elif op == IR_OP_GLOBAL_ID_Z:
+        rhs = "gl_GlobalInvocationID.z"
+    elif op == IR_OP_LOCAL_ID_X:
+        rhs = "gl_LocalInvocationID.x"
+    elif op == IR_OP_LOCAL_ID_Y:
+        rhs = "gl_LocalInvocationID.y"
+    elif op == IR_OP_WORKGROUP_ID_X:
+        rhs = "gl_WorkGroupID.x"
+    elif op == IR_OP_PUSH_U32:
+        var vi = Int(ins.const_u32) // 4
+        var cc = _comp_swizzle(ins.const_u32 % UInt32(4))
+        rhs = "u_flint_push[" + String(vi) + "]." + cc
+    elif op == IR_OP_PUSH_F32:
+        var vi = Int(ins.const_u32) // 4
+        var cc = _comp_swizzle(ins.const_u32 % UInt32(4))
+        rhs = "uintBitsToFloat(u_flint_push[" + String(vi) + "]." + cc + ")"
+    elif op == IR_OP_STORAGE_LOAD_U32:
+        rhs = "flint_buf_" + String(ins.const_u32) + ".data[" + _ssa(ins.a) + "]"
+    elif op == IR_OP_STORAGE_LOAD_F32:
+        rhs = "uintBitsToFloat(flint_buf_" + String(ins.const_u32) + ".data[" + _ssa(ins.a) + "])"
+    elif op == IR_OP_LDS_LOAD_U32 or op == IR_OP_LDS_LOAD_F32:
+        rhs = "flint_lds_" + String(ins.const_u32) + "[" + _ssa(ins.a) + "]"
+    elif op == IR_OP_ATOMIC_ADD_U32:
+        rhs = "atomicAdd(flint_buf_" + String(ins.const_u32) + ".data[" + _ssa(ins.a) + "], " + _ssa(ins.b) + ")"
     elif op == IR_OP_FNEG:
         rhs = "(-" + _ssa(ins.a) + ")"
     elif op == IR_OP_FADD:
@@ -1394,15 +1498,167 @@ def _check_balanced_delimiters(src: String) -> Tuple[Bool, String, Int, Int]:
     return (True, String(""), lines, 0)
 
 
+def emit_compute_wgsl(ir: ShaderIrGraph) -> String:
+    """Emits a complete WGSL compute shader with storage buffers, workgroup LDS, and barriers from `ShaderIrGraph` v2."""
+    var s = String("// Flint Engine v6 ShaderIrGraph v2 Compute -> WGSL (kernel: ") + ir.name + ")\n"
+    if ir.push_word_count > 0:
+        var n_v4 = max(1, (ir.push_word_count + 3) // 4)
+        s += "struct FlintPushConstants {\n"
+        s += "    words: array<vec4<u32>, " + String(n_v4) + ">,\n"
+        s += "};\n"
+        s += "@group(0) @binding(31) var<uniform> flint_push: FlintPushConstants;\n"
+    for i in range(len(ir.buffers)):
+        ref b = ir.buffers[i]
+        var access = String("read") if b.read_only else String("read_write")
+        s += (
+            "@group(0) @binding(" + String(b.binding) + ") var<storage, " + access + "> flint_buf_"
+            + String(b.binding) + ": array<u32>; // " + b.name + "\n"
+        )
+    for i in range(len(ir.lds_arrays)):
+        ref ld = ir.lds_arrays[i]
+        s += (
+            "var<workgroup> flint_lds_" + String(ld.id) + ": array<"
+            + _wgsl_type(ld.elem_type) + ", " + String(ld.count) + ">; // " + ld.name + "\n"
+        )
+    s += (
+        "\n@compute @workgroup_size("
+        + String(max(1, ir.stage_meta.workgroup_x)) + ", "
+        + String(max(1, ir.stage_meta.workgroup_y)) + ", "
+        + String(max(1, ir.stage_meta.workgroup_z)) + ")\n"
+    )
+    s += "fn cs_main(\n"
+    s += "    @builtin(global_invocation_id) gid: vec3<u32>,\n"
+    s += "    @builtin(local_invocation_id) lid: vec3<u32>,\n"
+    s += "    @builtin(workgroup_id) wgid: vec3<u32>,\n"
+    s += ") {\n"
+    for i in range(len(ir.insts)):
+        ref ins = ir.insts[i]
+        if ins.op == IR_OP_CONST_F32:
+            s += "    let " + _ssa(ins.result_id) + ": f32 = " + _fmt_f32_literal(ins.const_f32) + ";\n"
+        elif ins.op == IR_OP_CONST_U32:
+            s += "    let " + _ssa(ins.result_id) + ": u32 = " + String(ins.const_u32) + "u;\n"
+        elif ins.op == IR_OP_CONST_BOOL:
+            var bl = String("true") if ins.const_u32 != 0 else String("false")
+            s += "    let " + _ssa(ins.result_id) + ": bool = " + bl + ";\n"
+        elif ins.op == IR_OP_VAR_F32:
+            s += "    var " + _lvar(ins.result_id) + ": f32 = 0.0;\n"
+        elif ins.op == IR_OP_VAR_U32:
+            s += "    var " + _lvar(ins.result_id) + ": u32 = 0u;\n"
+    var indent = 1
+    for i in range(len(ir.insts)):
+        ref ins = ir.insts[i]
+        var op = ins.op
+        if (
+            op == IR_OP_CONST_F32 or op == IR_OP_CONST_U32 or op == IR_OP_CONST_BOOL
+            or op == IR_OP_VAR_F32 or op == IR_OP_VAR_U32
+        ):
+            continue
+        if op == IR_OP_ELSE or op == IR_OP_IF_END or op == IR_OP_LOOP_END:
+            if indent > 1:
+                indent -= 1
+        s += _emit_wgsl_inst(ins, indent, "")
+        if op == IR_OP_IF_BEGIN or op == IR_OP_ELSE or op == IR_OP_LOOP_BEGIN:
+            indent += 1
+    s += "}\n"
+    return s^
+
+
+def emit_compute_glsl(ir: ShaderIrGraph, include_version_header: Bool = True) -> String:
+    """Emits a complete GLSL ES 3.10 compute shader with SSBOs, workgroup shared LDS, and barriers from `ShaderIrGraph` v2."""
+    var s = String("")
+    if include_version_header:
+        s += "#version 310 es\n"
+        s += "precision highp float;\n"
+        s += "precision highp int;\n"
+    s += "// Flint Engine v6 ShaderIrGraph v2 Compute -> GLSL ES 3.10 (kernel: " + ir.name + ")\n"
+    s += (
+        "layout(local_size_x = " + String(max(1, ir.stage_meta.workgroup_x))
+        + ", local_size_y = " + String(max(1, ir.stage_meta.workgroup_y))
+        + ", local_size_z = " + String(max(1, ir.stage_meta.workgroup_z)) + ") in;\n"
+    )
+    if ir.push_word_count > 0:
+        var n_v4 = max(1, (ir.push_word_count + 3) // 4)
+        s += "uniform uvec4 u_flint_push[" + String(n_v4) + "];\n"
+    for i in range(len(ir.buffers)):
+        ref b = ir.buffers[i]
+        var qual = String("readonly ") if b.read_only else String("")
+        s += (
+            "layout(std430, binding = " + String(b.binding) + ") " + qual
+            + "buffer FlintBuf_" + String(b.binding) + " { uint data[]; } flint_buf_"
+            + String(b.binding) + "; // " + b.name + "\n"
+        )
+    for i in range(len(ir.lds_arrays)):
+        ref ld = ir.lds_arrays[i]
+        s += (
+            "shared " + _glsl_type(ld.elem_type) + " flint_lds_" + String(ld.id)
+            + "[" + String(ld.count) + "]; // " + ld.name + "\n"
+        )
+    s += "\nvoid main() {\n"
+    for i in range(len(ir.insts)):
+        ref ins = ir.insts[i]
+        if ins.op == IR_OP_CONST_F32:
+            s += "    float " + _ssa(ins.result_id) + " = " + _fmt_f32_literal(ins.const_f32) + ";\n"
+        elif ins.op == IR_OP_CONST_U32:
+            s += "    uint " + _ssa(ins.result_id) + " = " + String(ins.const_u32) + "u;\n"
+        elif ins.op == IR_OP_CONST_BOOL:
+            var bl = String("true") if ins.const_u32 != 0 else String("false")
+            s += "    bool " + _ssa(ins.result_id) + " = " + bl + ";\n"
+        elif ins.op == IR_OP_VAR_F32:
+            s += "    float " + _lvar(ins.result_id) + " = 0.0;\n"
+        elif ins.op == IR_OP_VAR_U32:
+            s += "    uint " + _lvar(ins.result_id) + " = 0u;\n"
+    var indent = 1
+    for i in range(len(ir.insts)):
+        ref ins = ir.insts[i]
+        var op = ins.op
+        if (
+            op == IR_OP_CONST_F32 or op == IR_OP_CONST_U32 or op == IR_OP_CONST_BOOL
+            or op == IR_OP_VAR_F32 or op == IR_OP_VAR_U32
+        ):
+            continue
+        if op == IR_OP_ELSE or op == IR_OP_IF_END or op == IR_OP_LOOP_END:
+            if indent > 1:
+                indent -= 1
+        s += _emit_glsl_inst(ins, indent, "")
+        if op == IR_OP_IF_BEGIN or op == IR_OP_ELSE or op == IR_OP_LOOP_BEGIN:
+            indent += 1
+    s += "}\n"
+    return s^
+
+
+def emit_surface_wpo_wgsl(ir: ShaderIrGraph) -> String:
+    """Emits a WGSL vertex World-Position-Offset (WPO) displacement helper from `ShaderIrGraph` v2."""
+    var s = emit_surface_wgsl(ir)
+    s += "\nfn flint_eval_wpo(inp: FlintSurfaceIn) -> vec3<f32> {\n"
+    s += "    return flint_eval_surface(inp).world_pos_offset;\n"
+    s += "}\n"
+    return s^
+
+
+def emit_surface_wpo_glsl_es300(
+    ir: ShaderIrGraph,
+    include_version_header: Bool = True,
+    emit_struct_defs: Bool = True,
+) -> String:
+    """Emits a GLSL ES 3.00 vertex World-Position-Offset (WPO) displacement helper from `ShaderIrGraph` v2."""
+    var s = emit_surface_glsl_es300(ir, include_version_header=include_version_header, emit_struct_defs=emit_struct_defs)
+    s += "\nvec3 flint_eval_wpo(FlintSurfaceIn inp) {\n"
+    s += "    return flint_eval_surface(inp).world_pos_offset;\n"
+    s += "}\n"
+    return s^
+
+
 def validate_wgsl_source(src: String) -> ShaderSourceValidation:
     """Validates emitted WGSL syntax invariants (balanced delimiters, required structs/entry, no GLSL leaks)."""
     var bal = _check_balanced_delimiters(src)
     if not bal[0]:
         return ShaderSourceValidation(False, bal[1], bal[2], bal[3])
-    if src.find("struct FlintShaderParams") < 0:
-        return ShaderSourceValidation(False, String("missing FlintShaderParams struct"), bal[2], bal[3])
-    if src.find("fn flint_eval_surface(") < 0 and src.find("fn flint_eval_image_effect(") < 0:
-        return ShaderSourceValidation(False, String("missing flint_eval_surface or flint_eval_image_effect entry"), bal[2], bal[3])
+    var is_compute = src.find("@compute") >= 0 and src.find("fn cs_main(") >= 0
+    if not is_compute:
+        if src.find("struct FlintShaderParams") < 0:
+            return ShaderSourceValidation(False, String("missing FlintShaderParams struct"), bal[2], bal[3])
+        if src.find("fn flint_eval_surface(") < 0 and src.find("fn flint_eval_image_effect(") < 0:
+            return ShaderSourceValidation(False, String("missing flint_eval_surface or flint_eval_image_effect entry"), bal[2], bal[3])
     if src.find("#version") >= 0:
         return ShaderSourceValidation(False, String("GLSL #version directive leaked into WGSL"), bal[2], bal[3])
     if src.find("inversesqrt(") >= 0:
@@ -1413,20 +1669,25 @@ def validate_wgsl_source(src: String) -> ShaderSourceValidation:
 
 
 def validate_glsl_es300_source(src: String, require_version_header: Bool = True) -> ShaderSourceValidation:
-    """Validates emitted GLSL ES 3.00 invariants (balanced delimiters, ES 3.00 header, no WGSL/ES3.20 leaks)."""
+    """Validates emitted GLSL ES 3.00 / 3.10 invariants (balanced delimiters, ES header, no WGSL leaks)."""
     var bal = _check_balanced_delimiters(src)
     if not bal[0]:
         return ShaderSourceValidation(False, bal[1], bal[2], bal[3])
-    if require_version_header and not src.startswith("#version 300 es\n"):
-        return ShaderSourceValidation(False, String("missing #version 300 es header"), bal[2], bal[3])
-    if src.find("uniform vec4 u_flint_params[4];") < 0:
-        return ShaderSourceValidation(False, String("missing u_flint_params[4] uniform"), bal[2], bal[3])
-    if src.find("FlintSurfaceOut flint_eval_surface(") < 0 and src.find("vec3 flint_eval_image_effect(") < 0:
-        return ShaderSourceValidation(False, String("missing flint_eval_surface or flint_eval_image_effect entry"), bal[2], bal[3])
+    var is_compute = src.find("layout(local_size_x =") >= 0 and src.find("void main()") >= 0
+    if is_compute:
+        if require_version_header and not src.startswith("#version 310 es\n"):
+            return ShaderSourceValidation(False, String("missing #version 310 es header"), bal[2], bal[3])
+    else:
+        if require_version_header and not src.startswith("#version 300 es\n"):
+            return ShaderSourceValidation(False, String("missing #version 300 es header"), bal[2], bal[3])
+        if src.find("uniform vec4 u_flint_params[4];") < 0:
+            return ShaderSourceValidation(False, String("missing u_flint_params[4] uniform"), bal[2], bal[3])
+        if src.find("FlintSurfaceOut flint_eval_surface(") < 0 and src.find("vec3 flint_eval_image_effect(") < 0:
+            return ShaderSourceValidation(False, String("missing flint_eval_surface or flint_eval_image_effect entry"), bal[2], bal[3])
     if src.find("fma(") >= 0:
         return ShaderSourceValidation(False, String("fma() is invalid in GLSL ES 3.00"), bal[2], bal[3])
     if src.find("inverseSqrt(") >= 0:
         return ShaderSourceValidation(False, String("WGSL inverseSqrt() leaked into GLSL ES 3.00"), bal[2], bal[3])
-    if src.find("vec3<f32>") >= 0 or src.find("var<uniform>") >= 0:
+    if src.find("vec3<f32>") >= 0 or src.find("var<uniform>") >= 0 or src.find("var<storage") >= 0:
         return ShaderSourceValidation(False, String("WGSL syntax leaked into GLSL ES 3.00"), bal[2], bal[3])
     return ShaderSourceValidation(True, String(""), bal[2], bal[3])

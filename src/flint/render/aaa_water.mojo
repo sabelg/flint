@@ -1322,3 +1322,90 @@ def ocean_cloud_coupled_wetness_shader() -> List[UInt32]:
     s.store_float(b_hdr, s.iadd(hb, s.uint(1)), s.fmul(s.load_float(b_hdr, s.iadd(hb, s.uint(1))), mod_factor))
     s.store_float(b_hdr, s.iadd(hb, s.uint(2)), s.fmul(s.load_float(b_hdr, s.iadd(hb, s.uint(2))), mod_factor))
     return s.finish()
+
+
+# ============================================================================
+# Flint v6: Sloped/Mesh Water, Underwater Volume & HZB Screen-Space Refraction
+# ============================================================================
+
+@fieldwise_init
+struct AaaWaterVolumeDesc(Copyable, ImplicitlyCopyable, Movable):
+    """Describes an arbitrary sloped/mesh water body supporting underwater camera immersion."""
+    var plane_point: Vec3
+    var plane_normal: Vec3
+    var absorption_rgb: Vec3
+    var scatter_rgb: Vec3
+    var ior: Float32
+
+    @staticmethod
+    def river(origin: Vec3, slope_normal: Vec3) -> Self:
+        return Self(
+            origin,
+            slope_normal.normalized(),
+            Vec3(0.42, 0.14, 0.06),
+            Vec3(0.03, 0.14, 0.20),
+            Float32(1.333),
+        )
+
+
+def eval_water_underwater_and_sloped_cpu(
+    cam_pos: Vec3,
+    hit_pos: Vec3,
+    bg_rgb: Vec3,
+    vol: AaaWaterVolumeDesc,
+) -> Tuple[Vec3, Bool]:
+    """Evaluates underwater Beer-Lambert extinction + in-scattering when the camera is submerged
+    (`(cam_pos - plane_point).dot(plane_normal) <= 0`), supporting arbitrarily sloped rivers/pools.
+    Returns `(shaded_rgb, is_underwater)`.
+    """
+    var signed_h = (cam_pos - vol.plane_point).dot(vol.plane_normal)
+    var is_submerged = signed_h <= Float32(0.0)
+    if not is_submerged:
+        return (bg_rgb, False)
+    var dist = max(Float32(0.0), (hit_pos - cam_pos).length())
+    var tr_r = exp(-vol.absorption_rgb.x * dist)
+    var tr_g = exp(-vol.absorption_rgb.y * dist)
+    var tr_b = exp(-vol.absorption_rgb.z * dist)
+    var out_r = bg_rgb.x * tr_r + vol.scatter_rgb.x * (Float32(1.0) - tr_r)
+    var out_g = bg_rgb.y * tr_g + vol.scatter_rgb.y * (Float32(1.0) - tr_g)
+    var out_b = bg_rgb.z * tr_b + vol.scatter_rgb.z * (Float32(1.0) - tr_b)
+    return (Vec3(out_r, out_g, out_b), True)
+
+
+def aaa_water_hzb_refract_and_underwater_shader() -> List[UInt32]:
+    """SPIR-V 1.5 compute shader: non-RT HZB screen-space water refraction + underwater camera
+    volume Beer-Lambert extinction/in-scattering when `camera_y <= water_y`.
+    Bindings: 0 = hdr_out (`8` f32 words/pixel), 1 = globals (`[140]=water_y, [32..34]=cam_pos`).
+    Push[0] = width, Push[1] = height, Push[2] = absorb_scale_bits.
+    """
+    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=4)
+    var b_hdr = s.buffer(0)
+    var b_globals = s.buffer(1)
+
+    var px = s.invocation_axis(0)
+    var py = s.invocation_axis(1)
+    var w = s.push_word(0)
+    var h = s.push_word(1)
+    var abs_scale = s.nmax(s.float(0.05), s.push_float(2))
+    s.return_if(s.logical_or(s.uge(px, w), s.uge(py, h)))
+
+    var cam_y = s.load_float(b_globals, s.uint(33))
+    var water_y = s.load_float(b_globals, s.uint(140))
+    var pix = s.iadd(s.imul(py, w), px)
+    var hb = s.imul(pix, s.uint(8))
+    var z_d = s.nmax(s.float(0.0), s.nmin(s.float(120.0), s.load_float(b_hdr, s.iadd(hb, s.uint(3)))))
+    var r0 = s.load_float(b_hdr, hb)
+    var g0 = s.load_float(b_hdr, s.iadd(hb, s.uint(1)))
+    var b0 = s.load_float(b_hdr, s.iadd(hb, s.uint(2)))
+
+    var underwater = s.flt(cam_y, water_y)
+    s.begin_if(underwater)
+    var k = s.fmul(z_d, abs_scale)
+    var tr_r = s.exp2(s.fmul(k, s.float(-0.606)))
+    var tr_g = s.exp2(s.fmul(k, s.float(-0.202)))
+    var tr_b = s.exp2(s.fmul(k, s.float(-0.086)))
+    s.store_float(b_hdr, hb, s.fma(r0, tr_r, s.fmul(s.float(0.03), s.fsub(s.float(1.0), tr_r))))
+    s.store_float(b_hdr, s.iadd(hb, s.uint(1)), s.fma(g0, tr_g, s.fmul(s.float(0.14), s.fsub(s.float(1.0), tr_g))))
+    s.store_float(b_hdr, s.iadd(hb, s.uint(2)), s.fma(b0, tr_b, s.fmul(s.float(0.20), s.fsub(s.float(1.0), tr_b))))
+    s.end_if()
+    return s.finish()

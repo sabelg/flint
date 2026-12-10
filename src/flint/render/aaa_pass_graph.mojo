@@ -171,6 +171,127 @@ def build_default_aaa_render_graph(
     return ids
 
 
+def build_v6_ssa_aaa_render_graph(
+    mut rg: AaaRenderGraph,
+    render_w: Int,
+    render_h: Int,
+    output_w: Int,
+    output_h: Int,
+    max_draws: Int,
+    include_debug_dead_pass: Bool = False,
+) -> AaaRenderGraphIds:
+    """Builds the Flint v6 SSA-versioned DAG with explicit `ResourceVersion` edges,
+    dynamic-rendering pass merging, Hi-Z Phase 2 disocclusion, async-compute VSM split,
+    4-node K-buffer OIT, and `FlintTSR v4` exported sink."""
+    rg = AaaRenderGraph()
+    var pix_r = max(1, render_w * render_h)
+    var pix_o = max(1, output_w * output_h)
+
+    var r_indirect = rg.add_resource("IndirectDrawCmds", 64 + max_draws * 20, transient=False, is_image=False)
+    var r_indirect_p2 = rg.add_resource("IndirectDrawCmdsP2", 64 + max_draws * 20, transient=True, is_image=False)
+    var r_candidates = rg.add_resource("OccludedCandidates", 64 + max_draws * 8, transient=True, is_image=False)
+    var r_hiz = rg.add_resource("ReverseZDepth", pix_r * 4, transient=True, is_image=True)
+    var r_vis = rg.add_resource("VisBuffer64", pix_r * 8, transient=True, is_image=True)
+    var r_post_img = rg.add_resource("PostTransientImg", max(4096, pix_r * 8), transient=True, is_image=True)
+    var r_vsm_req = rg.add_resource("VsmPageRequests", VSM_TABLE_WORDS * 4, transient=False, is_image=False)
+    var r_hdr = rg.add_resource("LinearHdrScratch", pix_r * 32, transient=True, is_image=False)
+    var r_svgf = rg.add_resource("SvgfPingPong", pix_r * 32, transient=False, is_image=False)
+    var r_oit = rg.add_resource("Oit4NodeKBuffer", max(4096, pix_r * 32), transient=False, is_image=False)
+    var r_tsr = rg.add_resource("TsrV4OutputImg", pix_o * 8, transient=False, is_image=True, exported=True)
+    var r_dead = rg.add_resource("UnusedDebugScratch", 4096, transient=True, is_image=False)
+
+    var w_ind = rg.ssa_write(r_indirect, RG_USAGE_COMPUTE_WRITE)
+    var w_ind2 = rg.ssa_write(r_indirect_p2, RG_USAGE_COMPUTE_WRITE)
+    var w_cand = rg.ssa_write(r_candidates, RG_USAGE_COMPUTE_WRITE)
+    var p0 = List[RgResourceAccess]()
+    p0.append(w_ind[0].copy())
+    p0.append(w_ind2[0].copy())
+    p0.append(w_cand[0].copy())
+    _ = rg.add_pass_ssa("MeshletCullP1", p0, RG_QUEUE_GRAPHICS)
+
+    # Two adjacent graphics raster passes sharing VisBuffer + Depth attachments (eligible for Dynamic Rendering merge!)
+    var w_vis1 = rg.ssa_write(r_vis, RG_USAGE_COLOR_ATT_WRITE)
+    var w_dep1 = rg.ssa_write(r_hiz, RG_USAGE_DEPTH_ATT_WRITE)
+    var p1a = List[RgResourceAccess]()
+    p1a.append(rg.ssa_read(w_ind[1], RG_USAGE_INDIRECT_ARGS))
+    p1a.append(w_vis1[0].copy())
+    p1a.append(w_dep1[0].copy())
+    _ = rg.add_pass_ssa("VisBufferOpaqueRaster", p1a, RG_QUEUE_GRAPHICS, can_merge_dynamic_rendering=True)
+
+    var w_vis2 = rg.ssa_write(r_vis, RG_USAGE_COLOR_ATT_WRITE)
+    var w_dep2 = rg.ssa_write(r_hiz, RG_USAGE_DEPTH_ATT_WRITE)
+    var p1b = List[RgResourceAccess]()
+    p1b.append(rg.ssa_read(w_ind2[1], RG_USAGE_INDIRECT_ARGS))
+    p1b.append(rg.ssa_read(w_cand[1], RG_USAGE_COMPUTE_READ))
+    p1b.append(w_vis2[0].copy())
+    p1b.append(w_dep2[0].copy())
+    _ = rg.add_pass_ssa("VisBufferAlphaMaskAndP2", p1b, RG_QUEUE_GRAPHICS, can_merge_dynamic_rendering=True)
+
+    var w_vsm = rg.ssa_write(r_vsm_req, RG_USAGE_COMPUTE_WRITE)
+    var p2 = List[RgResourceAccess]()
+    p2.append(rg.ssa_read(w_vis2[1], RG_USAGE_COMPUTE_READ))
+    p2.append(rg.ssa_read(w_dep2[1], RG_USAGE_COMPUTE_READ))
+    p2.append(w_vsm[0].copy())
+    _ = rg.add_pass_ssa("VsmMarkPagesAsync", p2, RG_QUEUE_ASYNC_COMPUTE)
+
+    var w_hdr1 = rg.ssa_write(r_hdr, RG_USAGE_COMPUTE_WRITE)
+    var p3 = List[RgResourceAccess]()
+    p3.append(rg.ssa_read(w_vis2[1], RG_USAGE_COMPUTE_READ))
+    p3.append(rg.ssa_read(w_dep2[1], RG_USAGE_COMPUTE_READ))
+    p3.append(rg.ssa_read(w_vsm[1], RG_USAGE_COMPUTE_READ))
+    p3.append(w_hdr1[0].copy())
+    _ = rg.add_pass_ssa("DeferredMultiLobeRtShade", p3, RG_QUEUE_GRAPHICS)
+
+    var w_svgf = rg.ssa_write(r_svgf, RG_USAGE_COMPUTE_WRITE)
+    var p4 = List[RgResourceAccess]()
+    p4.append(rg.ssa_read(w_dep2[1], RG_USAGE_COMPUTE_READ))
+    p4.append(rg.ssa_read(w_hdr1[1], RG_USAGE_COMPUTE_READ))
+    p4.append(w_svgf[0].copy())
+    _ = rg.add_pass_ssa("SvgfAndReblurDenoise", p4, RG_QUEUE_GRAPHICS)
+
+    var w_hdr2 = rg.ssa_write(r_hdr, RG_USAGE_COMPUTE_WRITE)
+    var w_oit = rg.ssa_write(r_oit, RG_USAGE_COMPUTE_WRITE)
+    var w_post = rg.ssa_write(r_post_img, RG_USAGE_COLOR_ATT_WRITE)
+    var p5 = List[RgResourceAccess]()
+    p5.append(rg.ssa_read(w_dep2[1], RG_USAGE_COMPUTE_READ))
+    p5.append(rg.ssa_read(w_svgf[1], RG_USAGE_COMPUTE_READ))
+    p5.append(w_hdr2[0].copy())
+    p5.append(w_oit[0].copy())
+    p5.append(w_post[0].copy())
+    _ = rg.add_pass_ssa("KBufferOitAndGlassWater", p5, RG_QUEUE_GRAPHICS)
+
+    var w_tsr = rg.ssa_write(r_tsr, RG_USAGE_COMPUTE_WRITE)
+    var p6 = List[RgResourceAccess]()
+    p6.append(rg.ssa_read(w_dep2[1], RG_USAGE_COMPUTE_READ))
+    p6.append(rg.ssa_read(w_hdr2[1], RG_USAGE_COMPUTE_READ))
+    p6.append(rg.ssa_read(w_oit[1], RG_USAGE_COMPUTE_READ))
+    p6.append(rg.ssa_read(w_post[1], RG_USAGE_COMPUTE_READ))
+    p6.append(w_tsr[0].copy())
+    _ = rg.add_pass_ssa("FlintTsrV4ResolveAndHdr", p6, RG_QUEUE_GRAPHICS)
+
+    if include_debug_dead_pass:
+        var w_dead = rg.ssa_write(r_dead, RG_USAGE_COMPUTE_WRITE)
+        var pd = List[RgResourceAccess]()
+        pd.append(rg.ssa_read(w_vis2[1], RG_USAGE_COMPUTE_READ))
+        pd.append(w_dead[0].copy())
+        _ = rg.add_pass_ssa("UnreferencedDebugPass", pd, RG_QUEUE_GRAPHICS)
+
+    _ = rg.compile(cull_dead_passes=True)
+    return AaaRenderGraphIds(
+        vis=r_vis,
+        depth=r_hiz,
+        indirect=r_indirect,
+        indirect_p2=r_indirect_p2,
+        candidates=r_candidates,
+        vsm_req=r_vsm_req,
+        hdr=r_hdr,
+        oit=r_oit,
+        post_img=r_post_img,
+        svgf=r_svgf,
+        tsr=r_tsr,
+    )
+
+
 def create_image_mip_view(
     mut vk: VulkanGpu,
     img_handle: Int,

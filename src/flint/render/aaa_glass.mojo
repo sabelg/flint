@@ -25,6 +25,7 @@ Glass seen through glass shows only the nearer surface's refraction (the backgro
 from std.math import exp, isfinite, log, max, min, sqrt
 from std.memory import bitcast
 from flint.core.math import Vec3
+from flint.render.gpu_tile_sort import KBUF_LAYER_GLASS, KBUF_LAYER_WATER, KBuffer4Pixel, KBufferNode
 from flint.render.aaa_bsdf import AaaMaterial
 from flint.render.spirv import AaaSpirvModule, MODEL_GL_COMPUTE
 from flint.render.aaa_visbuffer import (
@@ -514,4 +515,106 @@ def aaa_glass_refract_shader() -> List[UInt32]:
     var inv_pw = s.fdiv(s.float(1.0), s.nmax(s.float(1e-4), p_clip[3]))
     s.store_float(b_hdr, s.iadd(o, s.uint(4)), s.fsub(cur_u, s.fma(s.fmul(p_clip[0], inv_pw), s.float(0.5), s.float(0.5))))
     s.store_float(b_hdr, s.iadd(o, s.uint(5)), s.fsub(cur_v, s.fma(s.fneg(s.fmul(p_clip[1], inv_pw)), s.float(0.5), s.float(0.5))))
+    return s.finish()
+
+
+# ============================================================================
+# Flint v6: HZB Screen-Space Refraction Fallback (Non-RT) & Multi-Layer Glass/Water
+# ============================================================================
+
+@fieldwise_init
+struct AaaGlassLayerSample(Copyable, ImplicitlyCopyable, Movable):
+    """One optical interface (glass or water) for multi-layer K-buffer refraction & absorption."""
+    var depth: Float32
+    var ior: Float32
+    var tint: Vec3
+    var reflection_rgb: Vec3
+    var opacity: Float32
+    var thickness: Float32
+    var density: Float32
+    var is_water: Bool
+
+
+def compose_multi_layer_glass_water_cpu(
+    layers: List[AaaGlassLayerSample],
+    bg_rgb: Vec3,
+    cos_theta: Float32 = 0.7,
+) -> Tuple[Vec3, Float32]:
+    """Composites arbitrary stacked glass/water layers (glass behind glass, glass over water)
+    using Beer-Lambert optical absorption, Schlick Fresnel, and `KBuffer4Pixel` depth sorting."""
+    var kb = KBuffer4Pixel()
+    var c = max(Float32(0.0), min(Float32(1.0), cos_theta))
+    var omc = Float32(1.0) - c
+    var f_pow = omc * omc * omc * omc * omc
+    for i in range(len(layers)):
+        ref ly = layers[i]
+        var f0_num = (ly.ior - Float32(1.0)) / max(Float32(1.0), ly.ior + Float32(1.0))
+        var f0 = f0_num * f0_num
+        var fresnel = f0 + (Float32(1.0) - f0) * f_pow
+        var absorb = exp(-ly.density * max(Float32(0.0), ly.thickness))
+        var eff_alpha = max(Float32(0.02), min(Float32(0.98), fresnel + (Float32(1.0) - fresnel) * (Float32(1.0) - absorb * (Float32(1.0) - ly.opacity))))
+        var layer_r = ly.reflection_rgb.x * fresnel + ly.tint.x * (Float32(1.0) - fresnel) * (Float32(1.0) - absorb * Float32(0.5))
+        var layer_g = ly.reflection_rgb.y * fresnel + ly.tint.y * (Float32(1.0) - fresnel) * (Float32(1.0) - absorb * Float32(0.5))
+        var layer_b = ly.reflection_rgb.z * fresnel + ly.tint.z * (Float32(1.0) - fresnel) * (Float32(1.0) - absorb * Float32(0.5))
+        var kind = KBUF_LAYER_WATER if ly.is_water else KBUF_LAYER_GLASS
+        kb.insert(KBufferNode(ly.depth, layer_r, layer_g, layer_b, eff_alpha, ly.ior, kind))
+    var comp = kb.composite_over_opaque(bg_rgb.x, bg_rgb.y, bg_rgb.z)
+    return (Vec3(comp[0], comp[1], comp[2]), comp[3])
+
+
+def aaa_glass_hzb_ssr_refract_shader() -> List[UInt32]:
+    """Non-RT fallback shader: HZB screen-space refraction for glass when `SPV_KHR_ray_query`
+    is unavailable. Displaces screen UV by surface normal * `(1 - 1/IOR)` scaled by depth-thickness
+    clamp against the opaque depth buffer so foreground objects never bleed into background glass.
+    Bindings:
+      0 = hdr_in_out (`8` f32 words/pixel: `[0..2]=rgb, [3]=z_depth, [6..7]=oct_normal`)
+      1 = glass_mask (`4` f32 words/pixel: `[0]=ior, [1]=opacity, [2]=tint_r_g_packed, [3]=thickness`)
+    Push[0] = width, Push[1] = height, Push[2] = refract_px_scale_bits.
+    """
+    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=4)
+    var b_hdr = s.buffer(0)
+    var b_mask = s.buffer(1)
+
+    var px = s.invocation_axis(0)
+    var py = s.invocation_axis(1)
+    var w = s.push_word(0)
+    var h = s.push_word(1)
+    var px_scale = s.nmax(s.float(2.0), s.push_float(2))
+    s.return_if(s.logical_or(s.uge(px, w), s.uge(py, h)))
+
+    var pix = s.iadd(s.imul(py, w), px)
+    var mb = s.imul(pix, s.uint(4))
+    var ior = s.load_float(b_mask, mb)
+    s.return_if(s.flt(ior, s.float(1.01)))
+
+    var opacity = s.nclamp(s.load_float(b_mask, s.iadd(mb, s.uint(1))), s.float(0.0), s.float(1.0))
+    var thick = s.nmax(s.float(0.05), s.load_float(b_mask, s.iadd(mb, s.uint(3))))
+    var hb = s.imul(pix, s.uint(8))
+    var z_glass = s.load_float(b_hdr, s.iadd(hb, s.uint(3)))
+    var nx = s.load_float(b_hdr, s.iadd(hb, s.uint(6)))
+    var ny = s.load_float(b_hdr, s.iadd(hb, s.uint(7)))
+
+    var bend = s.fmul(s.fsub(s.float(1.0), s.fdiv(s.float(1.0), ior)), s.fmul(px_scale, thick))
+    var sx_f = s.nclamp(s.fma(nx, bend, s.float_from_uint(px)), s.float(0.0), s.fsub(s.float_from_uint(w), s.float(1.0)))
+    var sy_f = s.nclamp(s.fma(ny, bend, s.float_from_uint(py)), s.float(0.0), s.fsub(s.float_from_uint(h), s.float(1.0)))
+    var sx = s.uint_from_float(sx_f)
+    var sy = s.uint_from_float(sy_f)
+    var spix = s.iadd(s.imul(sy, w), sx)
+    var shb = s.imul(spix, s.uint(8))
+    var z_sample = s.load_float(b_hdr, s.iadd(shb, s.uint(3)))
+
+    # HZB foreground rejection: only accept refracted sample behind or equal to glass depth
+    var use_refract = s.fge(z_sample, z_glass)
+    var src_base = s.select_u(use_refract, shb, hb)
+    var bg_r = s.load_float(b_hdr, src_base)
+    var bg_g = s.load_float(b_hdr, s.iadd(src_base, s.uint(1)))
+    var bg_b = s.load_float(b_hdr, s.iadd(src_base, s.uint(2)))
+
+    var cur_r = s.load_float(b_hdr, hb)
+    var cur_g = s.load_float(b_hdr, s.iadd(hb, s.uint(1)))
+    var cur_b = s.load_float(b_hdr, s.iadd(hb, s.uint(2)))
+    var tr = s.fsub(s.float(1.0), opacity)
+    s.store_float(b_hdr, hb, s.fma(bg_r, tr, cur_r))
+    s.store_float(b_hdr, s.iadd(hb, s.uint(1)), s.fma(bg_g, tr, cur_g))
+    s.store_float(b_hdr, s.iadd(hb, s.uint(2)), s.fma(bg_b, tr, cur_b))
     return s.finish()

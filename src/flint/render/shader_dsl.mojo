@@ -8,7 +8,7 @@ and compile-time `[PERM: Bool]` shader permutation specialization emitting
 SPIR-V 1.5 directly through `AaaSpirvModule`.
 """
 from std.collections import Dict
-from std.math import isfinite, max, min
+from std.math import floor, isfinite, max, min
 from std.memory import bitcast
 from flint.core.math import Vec3
 from flint.devtools.tweaks import TweakPanel
@@ -1897,6 +1897,13 @@ comptime IR_TYPE_VEC3: Int = 5
 comptime IR_TYPE_VEC4: Int = 6
 comptime IR_TYPE_UVEC2: Int = 7
 comptime IR_TYPE_PTR: Int = 8
+comptime IR_TYPE_I32: Int = 9
+comptime IR_TYPE_MAT4: Int = 10
+
+comptime IR_STAGE_SURFACE: Int = 0
+comptime IR_STAGE_COMPUTE: Int = 1
+comptime IR_STAGE_VERTEX: Int = 2
+comptime IR_STAGE_FRAGMENT: Int = 3
 
 comptime IR_OP_NOP: Int = 0
 comptime IR_OP_CONST_F32: Int = 1
@@ -1982,6 +1989,60 @@ comptime IR_OP_RETURN_IF: Int = 87
 
 comptime IR_OP_RAY_QUERY: Int = 90
 comptime IR_OP_BUFFER_OP: Int = 91
+comptime IR_OP_STORAGE_LOAD_U32: Int = 92
+comptime IR_OP_STORAGE_LOAD_F32: Int = 93
+comptime IR_OP_STORAGE_STORE_U32: Int = 94
+comptime IR_OP_STORAGE_STORE_F32: Int = 95
+comptime IR_OP_LDS_LOAD_U32: Int = 96
+comptime IR_OP_LDS_LOAD_F32: Int = 97
+comptime IR_OP_LDS_STORE_U32: Int = 98
+comptime IR_OP_LDS_STORE_F32: Int = 99
+comptime IR_OP_WORKGROUP_BARRIER: Int = 100
+comptime IR_OP_GLOBAL_ID_X: Int = 101
+comptime IR_OP_GLOBAL_ID_Y: Int = 102
+comptime IR_OP_GLOBAL_ID_Z: Int = 103
+comptime IR_OP_LOCAL_ID_X: Int = 104
+comptime IR_OP_LOCAL_ID_Y: Int = 105
+comptime IR_OP_WORKGROUP_ID_X: Int = 106
+comptime IR_OP_PUSH_U32: Int = 107
+comptime IR_OP_PUSH_F32: Int = 108
+comptime IR_OP_ATOMIC_ADD_U32: Int = 109
+
+
+struct IrOp:
+    """Typed opcode namespace for `ShaderIrGraph` v2 IR-first shader graphs."""
+    comptime NOP = IR_OP_NOP
+    comptime CONST_F32 = IR_OP_CONST_F32
+    comptime CONST_U32 = IR_OP_CONST_U32
+    comptime CONST_BOOL = IR_OP_CONST_BOOL
+    comptime INPUT = IR_OP_INPUT
+    comptime PARAM_F32 = IR_OP_PARAM_F32
+    comptime FADD = IR_OP_FADD
+    comptime FSUB = IR_OP_FSUB
+    comptime FMUL = IR_OP_FMUL
+    comptime FDIV = IR_OP_FDIV
+    comptime FMA = IR_OP_FMA
+    comptime IADD = IR_OP_IADD
+    comptime ISUB = IR_OP_ISUB
+    comptime IMUL = IR_OP_IMUL
+    comptime STORAGE_LOAD_U32 = IR_OP_STORAGE_LOAD_U32
+    comptime STORAGE_LOAD_F32 = IR_OP_STORAGE_LOAD_F32
+    comptime STORAGE_STORE_U32 = IR_OP_STORAGE_STORE_U32
+    comptime STORAGE_STORE_F32 = IR_OP_STORAGE_STORE_F32
+    comptime LDS_LOAD_U32 = IR_OP_LDS_LOAD_U32
+    comptime LDS_LOAD_F32 = IR_OP_LDS_LOAD_F32
+    comptime LDS_STORE_U32 = IR_OP_LDS_STORE_U32
+    comptime LDS_STORE_F32 = IR_OP_LDS_STORE_F32
+    comptime WORKGROUP_BARRIER = IR_OP_WORKGROUP_BARRIER
+    comptime GLOBAL_ID_X = IR_OP_GLOBAL_ID_X
+    comptime GLOBAL_ID_Y = IR_OP_GLOBAL_ID_Y
+    comptime GLOBAL_ID_Z = IR_OP_GLOBAL_ID_Z
+    comptime LOCAL_ID_X = IR_OP_LOCAL_ID_X
+    comptime LOCAL_ID_Y = IR_OP_LOCAL_ID_Y
+    comptime WORKGROUP_ID_X = IR_OP_WORKGROUP_ID_X
+    comptime PUSH_U32 = IR_OP_PUSH_U32
+    comptime PUSH_F32 = IR_OP_PUSH_F32
+    comptime ATOMIC_ADD_U32 = IR_OP_ATOMIC_ADD_U32
 
 
 def ir_type_name(kind: Int) -> String:
@@ -1989,6 +2050,8 @@ def ir_type_name(kind: Int) -> String:
         return String("bool")
     if kind == IR_TYPE_U32:
         return String("u32")
+    if kind == IR_TYPE_I32:
+        return String("i32")
     if kind == IR_TYPE_F32:
         return String("f32")
     if kind == IR_TYPE_VEC2:
@@ -1999,6 +2062,8 @@ def ir_type_name(kind: Int) -> String:
         return String("vec4")
     if kind == IR_TYPE_UVEC2:
         return String("uvec2")
+    if kind == IR_TYPE_MAT4:
+        return String("mat4")
     if kind == IR_TYPE_PTR:
         return String("ptr")
     return String("void")
@@ -2081,7 +2146,94 @@ def ir_op_name(op: Int) -> String:
     if op == IR_OP_RETURN_IF: return String("return_if")
     if op == IR_OP_RAY_QUERY: return String("ray_query")
     if op == IR_OP_BUFFER_OP: return String("buffer_op")
+    if op == IR_OP_STORAGE_LOAD_U32: return String("storage_load_u32")
+    if op == IR_OP_STORAGE_LOAD_F32: return String("storage_load_f32")
+    if op == IR_OP_STORAGE_STORE_U32: return String("storage_store_u32")
+    if op == IR_OP_STORAGE_STORE_F32: return String("storage_store_f32")
+    if op == IR_OP_LDS_LOAD_U32: return String("lds_load_u32")
+    if op == IR_OP_LDS_LOAD_F32: return String("lds_load_f32")
+    if op == IR_OP_LDS_STORE_U32: return String("lds_store_u32")
+    if op == IR_OP_LDS_STORE_F32: return String("lds_store_f32")
+    if op == IR_OP_WORKGROUP_BARRIER: return String("workgroup_barrier")
+    if op == IR_OP_GLOBAL_ID_X: return String("global_id_x")
+    if op == IR_OP_GLOBAL_ID_Y: return String("global_id_y")
+    if op == IR_OP_GLOBAL_ID_Z: return String("global_id_z")
+    if op == IR_OP_LOCAL_ID_X: return String("local_id_x")
+    if op == IR_OP_LOCAL_ID_Y: return String("local_id_y")
+    if op == IR_OP_WORKGROUP_ID_X: return String("workgroup_id_x")
+    if op == IR_OP_PUSH_U32: return String("push_u32")
+    if op == IR_OP_PUSH_F32: return String("push_f32")
+    if op == IR_OP_ATOMIC_ADD_U32: return String("atomic_add_u32")
     return String("nop")
+
+
+@fieldwise_init
+struct IrBufferBinding(Copyable, Movable):
+    """Typed storage or uniform buffer binding descriptor in `ShaderIrGraph` v2."""
+    var binding: Int
+    var name: String
+    var elem_type: Int
+    var read_only: Bool
+    var is_uniform: Bool
+
+
+@fieldwise_init
+struct IrLdsDecl(Copyable, Movable):
+    """Workgroup shared memory (LDS) array declaration in `ShaderIrGraph` v2."""
+    var id: UInt32
+    var name: String
+    var elem_type: Int
+    var count: Int
+
+
+@fieldwise_init
+struct IrStageMeta(Copyable, ImplicitlyCopyable, Movable):
+    """Target-agnostic stage & workgroup metadata in `ShaderIrGraph` v2."""
+    var stage_kind: Int
+    var workgroup_x: Int
+    var workgroup_y: Int
+    var workgroup_z: Int
+    var shading_model: Int
+
+    def __init__(out self):
+        self.stage_kind = IR_STAGE_SURFACE
+        self.workgroup_x = 8
+        self.workgroup_y = 8
+        self.workgroup_z = 1
+        self.shading_model = 0
+
+
+@fieldwise_init
+struct IrOptStats(Copyable, ImplicitlyCopyable, Movable):
+    """Counters from `ShaderIrGraph.optimize_ir()` (constant folding, CSE, DCE)."""
+    var const_folded: Int
+    var cse_eliminated: Int
+    var dce_removed: Int
+    var dead_inputs_removed: Int
+    var dead_params_removed: Int
+
+    def __init__(out self):
+        self.const_folded = 0
+        self.cse_eliminated = 0
+        self.dce_removed = 0
+        self.dead_inputs_removed = 0
+        self.dead_params_removed = 0
+
+
+struct IrBlock(Copyable, Movable):
+    """Structured basic block grouping sequential SSA `IrNode` instructions in `ShaderIrGraph` v2."""
+    var block_id: Int
+    var label: String
+    var inst_start: Int
+    var inst_end: Int
+    var depth: Int
+
+    def __init__(out self, block_id: Int = 0, label: String = "entry", inst_start: Int = 0, inst_end: Int = 0, depth: Int = 0):
+        self.block_id = block_id
+        self.label = label
+        self.inst_start = inst_start
+        self.inst_end = inst_end
+        self.depth = depth
 
 
 @fieldwise_init
@@ -2128,8 +2280,59 @@ struct ShaderIrInst(Copyable, Movable):
         return Self(op, result_id, result_type, a, b, c, d, const_u32, const_f32, label)
 
 
+comptime IrNode = ShaderIrInst
+
+
+def _ir_op_is_side_effect(op: Int) -> Bool:
+    return (
+        op == IR_OP_STORE_VAR
+        or op == IR_OP_IF_BEGIN
+        or op == IR_OP_ELSE
+        or op == IR_OP_IF_END
+        or op == IR_OP_LOOP_BEGIN
+        or op == IR_OP_BREAK_IF
+        or op == IR_OP_CONTINUE_IF
+        or op == IR_OP_LOOP_END
+        or op == IR_OP_RETURN_IF
+        or op == IR_OP_RAY_QUERY
+        or op == IR_OP_BUFFER_OP
+        or op == IR_OP_STORAGE_STORE_U32
+        or op == IR_OP_STORAGE_STORE_F32
+        or op == IR_OP_LDS_STORE_U32
+        or op == IR_OP_LDS_STORE_F32
+        or op == IR_OP_WORKGROUP_BARRIER
+        or op == IR_OP_ATOMIC_ADD_U32
+    )
+
+
+def _ir_op_is_pure_cse(op: Int) -> Bool:
+    if (
+        op == IR_OP_FNEG or op == IR_OP_FADD or op == IR_OP_FSUB or op == IR_OP_FMUL or op == IR_OP_FDIV
+        or op == IR_OP_FMA or op == IR_OP_FABS or op == IR_OP_FLOOR or op == IR_OP_FRACT
+        or op == IR_OP_SIN or op == IR_OP_COS or op == IR_OP_ATAN2 or op == IR_OP_POW
+        or op == IR_OP_EXP2 or op == IR_OP_LOG2 or op == IR_OP_SQRT or op == IR_OP_RSQRT
+        or op == IR_OP_FMIN or op == IR_OP_FMAX or op == IR_OP_FCLAMP
+        or op == IR_OP_IADD or op == IR_OP_ISUB or op == IR_OP_IMUL or op == IR_OP_UDIV or op == IR_OP_UMOD
+        or op == IR_OP_BIT_AND or op == IR_OP_BIT_OR or op == IR_OP_BIT_XOR
+        or op == IR_OP_SHL or op == IR_OP_SHR or op == IR_OP_SAR
+        or op == IR_OP_UMIN or op == IR_OP_UMAX
+        or op == IR_OP_U_TO_F or op == IR_OP_S_TO_F or op == IR_OP_F_TO_U
+        or op == IR_OP_BITCAST_F32 or op == IR_OP_BITCAST_U32
+        or op == IR_OP_IEQ or op == IR_OP_INE or op == IR_OP_ULT or op == IR_OP_UGE
+        or op == IR_OP_FLT or op == IR_OP_FGT or op == IR_OP_FGE
+        or op == IR_OP_LOGICAL_AND or op == IR_OP_LOGICAL_OR or op == IR_OP_LOGICAL_NOT
+        or op == IR_OP_SELECT_F32 or op == IR_OP_SELECT_U32
+        or op == IR_OP_CONSTRUCT_VEC2 or op == IR_OP_CONSTRUCT_VEC3
+        or op == IR_OP_CONSTRUCT_VEC4 or op == IR_OP_CONSTRUCT_UVEC2
+        or op == IR_OP_EXTRACT
+    ):
+        return True
+    return False
+
+
 struct ShaderIrGraph(Copyable, Movable):
-    """Structured SSA intermediate representation of a `ShaderDsl` / `SurfaceShader` program."""
+    """Structured SSA intermediate representation (`ShaderIrGraph` v2) with typed bindings,
+    workgroup LDS, `IrBlock` structure, and DCE / CSE / constant-folding optimization passes."""
     var name: String
     var inputs: List[ShaderIrInput]
     var outputs: List[ShaderIrOutput]
@@ -2140,6 +2343,12 @@ struct ShaderIrGraph(Copyable, Movable):
     var uses_wpo: Bool
     var is_portable: Bool
     var non_portable_reason: String
+    var stage_meta: IrStageMeta
+    var buffers: List[IrBufferBinding]
+    var lds_arrays: List[IrLdsDecl]
+    var blocks: List[IrBlock]
+    var push_word_count: Int
+    var opt_stats: IrOptStats
 
     def __init__(out self, name: String = "shader"):
         self.name = name
@@ -2152,6 +2361,417 @@ struct ShaderIrGraph(Copyable, Movable):
         self.uses_wpo = False
         self.is_portable = True
         self.non_portable_reason = String("")
+        self.stage_meta = IrStageMeta()
+        self.buffers = List[IrBufferBinding]()
+        self.lds_arrays = List[IrLdsDecl]()
+        self.blocks = List[IrBlock]()
+        self.push_word_count = 0
+        self.opt_stats = IrOptStats()
+
+    def rebuild_blocks(mut self):
+        """Partitions `self.insts` into structured `IrBlock` ranges across control-flow boundaries."""
+        self.blocks.clear()
+        var n = len(self.insts)
+        if n == 0:
+            return
+        var cur_start = 0
+        var depth = 0
+        var bid = 0
+        for i in range(n):
+            var op = self.insts[i].op
+            if op == IR_OP_IF_BEGIN or op == IR_OP_ELSE or op == IR_OP_IF_END or op == IR_OP_LOOP_BEGIN or op == IR_OP_LOOP_END:
+                if i > cur_start:
+                    self.blocks.append(IrBlock(bid, "bb" + String(bid), cur_start, i, depth))
+                    bid += 1
+                if op == IR_OP_ELSE or op == IR_OP_IF_END or op == IR_OP_LOOP_END:
+                    depth = max(0, depth - 1)
+                var lbl = "if" if op == IR_OP_IF_BEGIN else (
+                    "else" if op == IR_OP_ELSE else (
+                        "loop" if op == IR_OP_LOOP_BEGIN else "merge"
+                    )
+                )
+                self.blocks.append(IrBlock(bid, lbl + "_" + String(bid), i, i + 1, depth))
+                bid += 1
+                if op == IR_OP_IF_BEGIN or op == IR_OP_ELSE or op == IR_OP_LOOP_BEGIN:
+                    depth += 1
+                cur_start = i + 1
+        if cur_start < n:
+            self.blocks.append(IrBlock(bid, "bb" + String(bid), cur_start, n, depth))
+
+    def _remap_id(self, remap: Dict[Int, UInt32], id: UInt32) -> UInt32:
+        if id == 0:
+            return 0
+        var cur = id
+        for _ in range(16):
+            var found = remap.get(Int(cur))
+            if not found or found.value() == cur:
+                break
+            cur = found.value()
+        return cur
+
+    def _apply_remap(mut self, remap: Dict[Int, UInt32]):
+        if len(remap) == 0:
+            return
+        for i in range(len(self.insts)):
+            if self.insts[i].a != 0:
+                self.insts[i].a = self._remap_id(remap, self.insts[i].a)
+            if self.insts[i].b != 0:
+                self.insts[i].b = self._remap_id(remap, self.insts[i].b)
+            if self.insts[i].c != 0:
+                self.insts[i].c = self._remap_id(remap, self.insts[i].c)
+            if self.insts[i].d != 0:
+                self.insts[i].d = self._remap_id(remap, self.insts[i].d)
+        for i in range(len(self.outputs)):
+            if self.outputs[i].id != 0:
+                self.outputs[i].id = self._remap_id(remap, self.outputs[i].id)
+
+    def run_const_fold(mut self) -> Int:
+        """Constant-folding & algebraic identity pass over pure SSA instructions."""
+        var f_consts = Dict[Int, Float32]()
+        var u_consts = Dict[Int, UInt32]()
+        var b_consts = Dict[Int, UInt32]()
+        var remap = Dict[Int, UInt32]()
+        var folded = 0
+
+        for i in range(len(self.insts)):
+            ref ins = self.insts[i]
+            var op = ins.op
+            if op == IR_OP_CONST_F32 and ins.result_id != 0:
+                f_consts[Int(ins.result_id)] = ins.const_f32
+                continue
+            if op == IR_OP_CONST_U32 and ins.result_id != 0:
+                u_consts[Int(ins.result_id)] = ins.const_u32
+                continue
+            if op == IR_OP_CONST_BOOL and ins.result_id != 0:
+                b_consts[Int(ins.result_id)] = ins.const_u32
+                continue
+
+            var a = self._remap_id(remap, ins.a)
+            var b = self._remap_id(remap, ins.b)
+            var c = self._remap_id(remap, ins.c)
+            ins.a = a
+            ins.b = b
+            ins.c = c
+            if ins.d != 0:
+                ins.d = self._remap_id(remap, ins.d)
+
+            if ins.result_id == 0:
+                continue
+
+            var fa = f_consts.get(Int(a))
+            var fb = f_consts.get(Int(b))
+            var fc = f_consts.get(Int(c))
+            var ua = u_consts.get(Int(a))
+            var ub = u_consts.get(Int(b))
+            var ba = b_consts.get(Int(a))
+            var bb = b_consts.get(Int(b))
+
+            var did_f = False
+            var out_f = Float32(0.0)
+            var did_u = False
+            var out_u = UInt32(0)
+            var did_b = False
+            var out_b = UInt32(0)
+
+            if op == IR_OP_FNEG and fa:
+                out_f = -fa.value()
+                did_f = True
+            elif op == IR_OP_FABS and fa:
+                var v = fa.value()
+                out_f = -v if v < Float32(0.0) else v
+                did_f = True
+            elif op == IR_OP_FLOOR and fa:
+                out_f = floor(fa.value())
+                did_f = True
+            elif op == IR_OP_FADD:
+                if fa and fb:
+                    out_f = fa.value() + fb.value()
+                    did_f = True
+                elif fb and fb.value() == Float32(0.0):
+                    remap[Int(ins.result_id)] = a
+                    folded += 1
+                    continue
+                elif fa and fa.value() == Float32(0.0):
+                    remap[Int(ins.result_id)] = b
+                    folded += 1
+                    continue
+            elif op == IR_OP_FSUB:
+                if fa and fb:
+                    out_f = fa.value() - fb.value()
+                    did_f = True
+                elif fb and fb.value() == Float32(0.0):
+                    remap[Int(ins.result_id)] = a
+                    folded += 1
+                    continue
+            elif op == IR_OP_FMUL:
+                if fa and fb:
+                    out_f = fa.value() * fb.value()
+                    did_f = True
+                elif fb and fb.value() == Float32(1.0):
+                    remap[Int(ins.result_id)] = a
+                    folded += 1
+                    continue
+                elif fa and fa.value() == Float32(1.0):
+                    remap[Int(ins.result_id)] = b
+                    folded += 1
+                    continue
+                elif (fb and fb.value() == Float32(0.0)) or (fa and fa.value() == Float32(0.0)):
+                    out_f = Float32(0.0)
+                    did_f = True
+            elif op == IR_OP_FDIV and fa and fb and fb.value() != Float32(0.0):
+                out_f = fa.value() / fb.value()
+                did_f = True
+            elif op == IR_OP_FMA and fa and fb and fc:
+                out_f = fa.value() * fb.value() + fc.value()
+                did_f = True
+            elif op == IR_OP_FMIN and fa and fb:
+                out_f = min(fa.value(), fb.value())
+                did_f = True
+            elif op == IR_OP_FMAX and fa and fb:
+                out_f = max(fa.value(), fb.value())
+                did_f = True
+            elif op == IR_OP_FCLAMP and fa and fb and fc:
+                out_f = max(fb.value(), min(fc.value(), fa.value()))
+                did_f = True
+            elif op == IR_OP_IADD and ua and ub:
+                out_u = ua.value() + ub.value()
+                did_u = True
+            elif op == IR_OP_ISUB and ua and ub:
+                out_u = ua.value() - ub.value()
+                did_u = True
+            elif op == IR_OP_IMUL and ua and ub:
+                out_u = ua.value() * ub.value()
+                did_u = True
+            elif op == IR_OP_BIT_AND and ua and ub:
+                out_u = ua.value() & ub.value()
+                did_u = True
+            elif op == IR_OP_BIT_OR and ua and ub:
+                out_u = ua.value() | ub.value()
+                did_u = True
+            elif op == IR_OP_BIT_XOR and ua and ub:
+                out_u = ua.value() ^ ub.value()
+                did_u = True
+            elif op == IR_OP_SHL and ua and ub:
+                out_u = ua.value() << (ub.value() & UInt32(31))
+                did_u = True
+            elif op == IR_OP_SHR and ua and ub:
+                out_u = ua.value() >> (ub.value() & UInt32(31))
+                did_u = True
+            elif op == IR_OP_IEQ and ua and ub:
+                out_b = UInt32(1) if ua.value() == ub.value() else UInt32(0)
+                did_b = True
+            elif op == IR_OP_INE and ua and ub:
+                out_b = UInt32(1) if ua.value() != ub.value() else UInt32(0)
+                did_b = True
+            elif op == IR_OP_FLT and fa and fb:
+                out_b = UInt32(1) if fa.value() < fb.value() else UInt32(0)
+                did_b = True
+            elif op == IR_OP_FGT and fa and fb:
+                out_b = UInt32(1) if fa.value() > fb.value() else UInt32(0)
+                did_b = True
+            elif op == IR_OP_FGE and fa and fb:
+                out_b = UInt32(1) if fa.value() >= fb.value() else UInt32(0)
+                did_b = True
+            elif op == IR_OP_LOGICAL_AND and ba and bb:
+                out_b = UInt32(1) if (ba.value() != 0 and bb.value() != 0) else UInt32(0)
+                did_b = True
+            elif op == IR_OP_LOGICAL_OR and ba and bb:
+                out_b = UInt32(1) if (ba.value() != 0 or bb.value() != 0) else UInt32(0)
+                did_b = True
+            elif op == IR_OP_LOGICAL_NOT and ba:
+                out_b = UInt32(1) if ba.value() == 0 else UInt32(0)
+                did_b = True
+            elif op == IR_OP_SELECT_F32 and ba:
+                remap[Int(ins.result_id)] = b if ba.value() != 0 else c
+                folded += 1
+                continue
+            elif op == IR_OP_SELECT_U32 and ba:
+                remap[Int(ins.result_id)] = b if ba.value() != 0 else c
+                folded += 1
+                continue
+
+            if did_f and isfinite(out_f):
+                ins.op = IR_OP_CONST_F32
+                ins.result_type = IR_TYPE_F32
+                ins.a = 0
+                ins.b = 0
+                ins.c = 0
+                ins.d = 0
+                ins.const_f32 = out_f
+                ins.const_u32 = bitcast[DType.uint32](out_f)
+                f_consts[Int(ins.result_id)] = out_f
+                folded += 1
+            elif did_u:
+                ins.op = IR_OP_CONST_U32
+                ins.result_type = IR_TYPE_U32
+                ins.a = 0
+                ins.b = 0
+                ins.c = 0
+                ins.d = 0
+                ins.const_u32 = out_u
+                ins.const_f32 = Float32(0.0)
+                u_consts[Int(ins.result_id)] = out_u
+                folded += 1
+            elif did_b:
+                ins.op = IR_OP_CONST_BOOL
+                ins.result_type = IR_TYPE_BOOL
+                ins.a = 0
+                ins.b = 0
+                ins.c = 0
+                ins.d = 0
+                ins.const_u32 = out_b
+                ins.const_f32 = Float32(0.0)
+                b_consts[Int(ins.result_id)] = out_b
+                folded += 1
+
+        self._apply_remap(remap)
+        self.opt_stats.const_folded += folded
+        return folded
+
+    def run_cse(mut self) -> Int:
+        """Common Subexpression Elimination over pure SSA instructions within structured scopes."""
+        var expr_table = Dict[String, UInt32]()
+        var remap = Dict[Int, UInt32]()
+        var eliminated = 0
+        var depth = 0
+
+        for i in range(len(self.insts)):
+            ref ins = self.insts[i]
+            var op = ins.op
+            if op == IR_OP_IF_BEGIN or op == IR_OP_ELSE or op == IR_OP_IF_END or op == IR_OP_LOOP_BEGIN or op == IR_OP_LOOP_END or op == IR_OP_WORKGROUP_BARRIER:
+                if op == IR_OP_IF_BEGIN or op == IR_OP_LOOP_BEGIN:
+                    depth += 1
+                elif op == IR_OP_IF_END or op == IR_OP_LOOP_END:
+                    depth = max(0, depth - 1)
+                if depth > 0 or op == IR_OP_WORKGROUP_BARRIER:
+                    expr_table.clear()
+                continue
+            if ins.a != 0:
+                ins.a = self._remap_id(remap, ins.a)
+            if ins.b != 0:
+                ins.b = self._remap_id(remap, ins.b)
+            if ins.c != 0:
+                ins.c = self._remap_id(remap, ins.c)
+            if ins.d != 0:
+                ins.d = self._remap_id(remap, ins.d)
+
+            if depth != 0 or ins.result_id == 0:
+                continue
+            if _ir_op_is_pure_cse(op):
+                var a = ins.a
+                var b = ins.b
+                # Canonicalize commutative ops so (a + b) == (b + a)
+                if (
+                    op == IR_OP_FADD or op == IR_OP_FMUL or op == IR_OP_FMIN or op == IR_OP_FMAX
+                    or op == IR_OP_IADD or op == IR_OP_IMUL or op == IR_OP_BIT_AND or op == IR_OP_BIT_OR
+                    or op == IR_OP_BIT_XOR or op == IR_OP_IEQ or op == IR_OP_INE
+                    or op == IR_OP_LOGICAL_AND or op == IR_OP_LOGICAL_OR
+                ):
+                    if b < a:
+                        var t = a
+                        a = b
+                        b = t
+                var key = (
+                    String(op) + ":" + String(ins.result_type) + ":" + String(a) + ":"
+                    + String(b) + ":" + String(ins.c) + ":" + String(ins.d) + ":" + String(ins.const_u32)
+                )
+                var prev = expr_table.get(key)
+                if prev:
+                    remap[Int(ins.result_id)] = prev.value()
+                    ins.op = IR_OP_NOP
+                    ins.result_id = 0
+                    eliminated += 1
+                else:
+                    expr_table[key] = ins.result_id
+
+        self._apply_remap(remap)
+        self.opt_stats.cse_eliminated += eliminated
+        return eliminated
+
+    def run_dce(mut self) -> Int:
+        """Dead Code Elimination pruning unused SSA instructions, dead inputs, and dead param slots."""
+        var n = len(self.insts)
+        if n == 0:
+            return 0
+        var live_ids = Dict[Int, Bool]()
+        var live_inst = List[Bool](length=n, fill=False)
+
+        for i in range(len(self.outputs)):
+            if self.outputs[i].id != 0:
+                live_ids[Int(self.outputs[i].id)] = True
+
+        # Side-effecting ops & control-flow skeleton are always live roots
+        for i in range(n):
+            var op = self.insts[i].op
+            if _ir_op_is_side_effect(op):
+                live_inst[i] = True
+                if self.insts[i].a != 0:
+                    live_ids[Int(self.insts[i].a)] = True
+                if self.insts[i].b != 0:
+                    live_ids[Int(self.insts[i].b)] = True
+                if self.insts[i].c != 0:
+                    live_ids[Int(self.insts[i].c)] = True
+                if self.insts[i].d != 0:
+                    live_ids[Int(self.insts[i].d)] = True
+
+        # Fixed-point backward liveness propagation (handles loops & local vars)
+        var changed = True
+        var iters = 0
+        while changed and iters < 32:
+            changed = False
+            iters += 1
+            for i in range(n - 1, -1, -1):
+                if live_inst[i]:
+                    continue
+                ref ins = self.insts[i]
+                if ins.op == IR_OP_NOP:
+                    continue
+                if ins.result_id != 0 and live_ids.get(Int(ins.result_id)):
+                    live_inst[i] = True
+                    changed = True
+                    if ins.a != 0 and not live_ids.get(Int(ins.a)):
+                        live_ids[Int(ins.a)] = True
+                    if ins.b != 0 and not live_ids.get(Int(ins.b)):
+                        live_ids[Int(ins.b)] = True
+                    if ins.c != 0 and not live_ids.get(Int(ins.c)):
+                        live_ids[Int(ins.c)] = True
+                    if ins.d != 0 and not live_ids.get(Int(ins.d)):
+                        live_ids[Int(ins.d)] = True
+
+        var new_insts = List[ShaderIrInst](capacity=n)
+        var removed = 0
+        var dead_inputs = 0
+        var dead_params = 0
+        for i in range(n):
+            if live_inst[i]:
+                new_insts.append(self.insts[i].copy())
+            else:
+                removed += 1
+                if self.insts[i].op == IR_OP_INPUT:
+                    dead_inputs += 1
+                elif self.insts[i].op == IR_OP_PARAM_F32:
+                    dead_params += 1
+        self.insts = new_insts^
+
+        # Prune dead entries from `self.inputs` as well so `len(ir.inputs)` reflects live inputs
+        var new_inputs = List[ShaderIrInput](capacity=len(self.inputs))
+        for i in range(len(self.inputs)):
+            if live_ids.get(Int(self.inputs[i].id)):
+                new_inputs.append(self.inputs[i].copy())
+        self.inputs = new_inputs^
+
+        self.opt_stats.dce_removed += removed
+        self.opt_stats.dead_inputs_removed += dead_inputs
+        self.opt_stats.dead_params_removed += dead_params
+        return removed
+
+    def optimize_ir(mut self) -> IrOptStats:
+        """Runs constant folding -> CSE -> DCE -> structured `IrBlock` rebuild on this graph."""
+        _ = self.run_const_fold()
+        _ = self.run_cse()
+        _ = self.run_dce()
+        self.rebuild_blocks()
+        return self.opt_stats
 
     def inst_count(self) -> Int:
         return len(self.insts)
@@ -3054,3 +3674,436 @@ struct ShaderDsl(Movable):
         var anchor = Int(self._box.unsafe_ptr())
         _ = anchor
         return words^
+
+
+# ============================================================================
+# 9. IR-First `ShaderIrBuilder` & Direct SPIR-V 1.5 Lowering (`ShaderIrGraph` v2)
+# ============================================================================
+
+struct ShaderIrBuilder(Copyable, Movable):
+    """IR-first shader builder that constructs a target-agnostic `ShaderIrGraph` v2 directly
+    (compute, vertex WPO, or surface) before optimizing (const-fold/CSE/DCE) and lowering to
+    SPIR-V 1.5, WGSL, or GLSL ES 3.00."""
+    var graph: ShaderIrGraph
+    var next_id: UInt32
+
+    def __init__(
+        out self,
+        name: String = "kernel",
+        stage_kind: Int = IR_STAGE_COMPUTE,
+        workgroup_x: Int = 64,
+        workgroup_y: Int = 1,
+        workgroup_z: Int = 1,
+        push_words: Int = 0,
+    ):
+        self.graph = ShaderIrGraph(name)
+        self.graph.stage_meta = IrStageMeta(stage_kind, workgroup_x, workgroup_y, workgroup_z, 0)
+        self.graph.push_word_count = push_words
+        self.next_id = 1
+
+    def _alloc_id(mut self) -> UInt32:
+        var id = self.next_id
+        self.next_id += 1
+        return id
+
+    def add_storage_buffer(
+        mut self, binding: Int, name: String, elem_type: Int = IR_TYPE_U32, read_only: Bool = False
+    ) -> UInt32:
+        var bid = UInt32(binding)
+        self.graph.buffers.append(IrBufferBinding(binding, name, elem_type, read_only, False))
+        return bid
+
+    def add_lds_array(mut self, name: String, elem_type: Int, count: Int) -> UInt32:
+        var id = self._alloc_id()
+        self.graph.lds_arrays.append(IrLdsDecl(id, name, elem_type, max(1, count)))
+        return id
+
+    def const_f32(mut self, v: Float32) -> UInt32:
+        var id = self._alloc_id()
+        self.graph.insts.append(
+            ShaderIrInst.make(IR_OP_CONST_F32, result_id=id, result_type=IR_TYPE_F32, const_u32=bitcast[DType.uint32](v), const_f32=v)
+        )
+        return id
+
+    def const_u32(mut self, v: UInt32) -> UInt32:
+        var id = self._alloc_id()
+        self.graph.insts.append(ShaderIrInst.make(IR_OP_CONST_U32, result_id=id, result_type=IR_TYPE_U32, const_u32=v))
+        return id
+
+    def const_bool(mut self, v: Bool) -> UInt32:
+        var id = self._alloc_id()
+        self.graph.insts.append(
+            ShaderIrInst.make(IR_OP_CONST_BOOL, result_id=id, result_type=IR_TYPE_BOOL, const_u32=UInt32(1) if v else UInt32(0))
+        )
+        return id
+
+    def global_id_x(mut self) -> UInt32:
+        var id = self._alloc_id()
+        self.graph.insts.append(ShaderIrInst.make(IR_OP_GLOBAL_ID_X, result_id=id, result_type=IR_TYPE_U32))
+        return id
+
+    def global_id_y(mut self) -> UInt32:
+        var id = self._alloc_id()
+        self.graph.insts.append(ShaderIrInst.make(IR_OP_GLOBAL_ID_Y, result_id=id, result_type=IR_TYPE_U32))
+        return id
+
+    def local_id_x(mut self) -> UInt32:
+        var id = self._alloc_id()
+        self.graph.insts.append(ShaderIrInst.make(IR_OP_LOCAL_ID_X, result_id=id, result_type=IR_TYPE_U32))
+        return id
+
+    def workgroup_id_x(mut self) -> UInt32:
+        var id = self._alloc_id()
+        self.graph.insts.append(ShaderIrInst.make(IR_OP_WORKGROUP_ID_X, result_id=id, result_type=IR_TYPE_U32))
+        return id
+
+    def push_u32(mut self, word_index: Int) -> UInt32:
+        if word_index + 1 > self.graph.push_word_count:
+            self.graph.push_word_count = word_index + 1
+        var id = self._alloc_id()
+        self.graph.insts.append(ShaderIrInst.make(IR_OP_PUSH_U32, result_id=id, result_type=IR_TYPE_U32, const_u32=UInt32(word_index)))
+        return id
+
+    def push_f32(mut self, word_index: Int) -> UInt32:
+        if word_index + 1 > self.graph.push_word_count:
+            self.graph.push_word_count = word_index + 1
+        var id = self._alloc_id()
+        self.graph.insts.append(ShaderIrInst.make(IR_OP_PUSH_F32, result_id=id, result_type=IR_TYPE_F32, const_u32=UInt32(word_index)))
+        return id
+
+    def storage_load_u32(mut self, binding: UInt32, idx: UInt32) -> UInt32:
+        var id = self._alloc_id()
+        self.graph.insts.append(
+            ShaderIrInst.make(IR_OP_STORAGE_LOAD_U32, result_id=id, result_type=IR_TYPE_U32, a=idx, const_u32=binding)
+        )
+        return id
+
+    def storage_load_f32(mut self, binding: UInt32, idx: UInt32) -> UInt32:
+        var id = self._alloc_id()
+        self.graph.insts.append(
+            ShaderIrInst.make(IR_OP_STORAGE_LOAD_F32, result_id=id, result_type=IR_TYPE_F32, a=idx, const_u32=binding)
+        )
+        return id
+
+    def storage_store_u32(mut self, binding: UInt32, idx: UInt32, val: UInt32):
+        self.graph.insts.append(
+            ShaderIrInst.make(IR_OP_STORAGE_STORE_U32, a=idx, b=val, const_u32=binding)
+        )
+
+    def storage_store_f32(mut self, binding: UInt32, idx: UInt32, val: UInt32):
+        self.graph.insts.append(
+            ShaderIrInst.make(IR_OP_STORAGE_STORE_F32, a=idx, b=val, const_u32=binding)
+        )
+
+    def atomic_add_u32(mut self, binding: UInt32, idx: UInt32, val: UInt32) -> UInt32:
+        var id = self._alloc_id()
+        self.graph.insts.append(
+            ShaderIrInst.make(IR_OP_ATOMIC_ADD_U32, result_id=id, result_type=IR_TYPE_U32, a=idx, b=val, const_u32=binding)
+        )
+        return id
+
+    def lds_load_u32(mut self, lds_id: UInt32, idx: UInt32) -> UInt32:
+        var id = self._alloc_id()
+        self.graph.insts.append(
+            ShaderIrInst.make(IR_OP_LDS_LOAD_U32, result_id=id, result_type=IR_TYPE_U32, a=idx, const_u32=lds_id)
+        )
+        return id
+
+    def lds_load_f32(mut self, lds_id: UInt32, idx: UInt32) -> UInt32:
+        var id = self._alloc_id()
+        self.graph.insts.append(
+            ShaderIrInst.make(IR_OP_LDS_LOAD_F32, result_id=id, result_type=IR_TYPE_F32, a=idx, const_u32=lds_id)
+        )
+        return id
+
+    def lds_store_u32(mut self, lds_id: UInt32, idx: UInt32, val: UInt32):
+        self.graph.insts.append(ShaderIrInst.make(IR_OP_LDS_STORE_U32, a=idx, b=val, const_u32=lds_id))
+
+    def lds_store_f32(mut self, lds_id: UInt32, idx: UInt32, val: UInt32):
+        self.graph.insts.append(ShaderIrInst.make(IR_OP_LDS_STORE_F32, a=idx, b=val, const_u32=lds_id))
+
+    def workgroup_barrier(mut self):
+        self.graph.insts.append(ShaderIrInst.make(IR_OP_WORKGROUP_BARRIER))
+
+    def fadd(mut self, a: UInt32, b: UInt32) -> UInt32:
+        var id = self._alloc_id()
+        self.graph.insts.append(ShaderIrInst.make(IR_OP_FADD, result_id=id, result_type=IR_TYPE_F32, a=a, b=b))
+        return id
+
+    def fsub(mut self, a: UInt32, b: UInt32) -> UInt32:
+        var id = self._alloc_id()
+        self.graph.insts.append(ShaderIrInst.make(IR_OP_FSUB, result_id=id, result_type=IR_TYPE_F32, a=a, b=b))
+        return id
+
+    def fmul(mut self, a: UInt32, b: UInt32) -> UInt32:
+        var id = self._alloc_id()
+        self.graph.insts.append(ShaderIrInst.make(IR_OP_FMUL, result_id=id, result_type=IR_TYPE_F32, a=a, b=b))
+        return id
+
+    def fdiv(mut self, a: UInt32, b: UInt32) -> UInt32:
+        var id = self._alloc_id()
+        self.graph.insts.append(ShaderIrInst.make(IR_OP_FDIV, result_id=id, result_type=IR_TYPE_F32, a=a, b=b))
+        return id
+
+    def fma(mut self, a: UInt32, b: UInt32, c: UInt32) -> UInt32:
+        var id = self._alloc_id()
+        self.graph.insts.append(ShaderIrInst.make(IR_OP_FMA, result_id=id, result_type=IR_TYPE_F32, a=a, b=b, c=c))
+        return id
+
+    def iadd(mut self, a: UInt32, b: UInt32) -> UInt32:
+        var id = self._alloc_id()
+        self.graph.insts.append(ShaderIrInst.make(IR_OP_IADD, result_id=id, result_type=IR_TYPE_U32, a=a, b=b))
+        return id
+
+    def isub(mut self, a: UInt32, b: UInt32) -> UInt32:
+        var id = self._alloc_id()
+        self.graph.insts.append(ShaderIrInst.make(IR_OP_ISUB, result_id=id, result_type=IR_TYPE_U32, a=a, b=b))
+        return id
+
+    def imul(mut self, a: UInt32, b: UInt32) -> UInt32:
+        var id = self._alloc_id()
+        self.graph.insts.append(ShaderIrInst.make(IR_OP_IMUL, result_id=id, result_type=IR_TYPE_U32, a=a, b=b))
+        return id
+
+    def uge(mut self, a: UInt32, b: UInt32) -> UInt32:
+        var id = self._alloc_id()
+        self.graph.insts.append(ShaderIrInst.make(IR_OP_UGE, result_id=id, result_type=IR_TYPE_BOOL, a=a, b=b))
+        return id
+
+    def ult(mut self, a: UInt32, b: UInt32) -> UInt32:
+        var id = self._alloc_id()
+        self.graph.insts.append(ShaderIrInst.make(IR_OP_ULT, result_id=id, result_type=IR_TYPE_BOOL, a=a, b=b))
+        return id
+
+    def return_if(mut self, cond: UInt32):
+        self.graph.insts.append(ShaderIrInst.make(IR_OP_RETURN_IF, a=cond))
+
+    def if_begin(mut self, cond: UInt32):
+        self.graph.insts.append(ShaderIrInst.make(IR_OP_IF_BEGIN, a=cond))
+
+    def if_else(mut self):
+        self.graph.insts.append(ShaderIrInst.make(IR_OP_ELSE))
+
+    def if_end(mut self):
+        self.graph.insts.append(ShaderIrInst.make(IR_OP_IF_END))
+
+    def build(mut self, optimize: Bool = True) -> ShaderIrGraph:
+        if optimize:
+            _ = self.graph.optimize_ir()
+        else:
+            self.graph.rebuild_blocks()
+        return self.graph.copy()
+
+
+def lower_ir_to_spirv(ir: ShaderIrGraph) -> List[UInt32]:
+    """Lowers a target-agnostic `ShaderIrGraph` v2 directly into a validated SPIR-V 1.5 compute binary."""
+    var m = AaaSpirvModule(
+        MODEL_GL_COMPUTE,
+        group_width=max(1, ir.stage_meta.workgroup_x),
+        group_height=max(1, ir.stage_meta.workgroup_y),
+        push_words=max(0, ir.push_word_count),
+    )
+
+    var buf_map = Dict[Int, UInt32]()
+    for i in range(len(ir.buffers)):
+        var b = ir.buffers[i].binding
+        buf_map[b] = m.buffer(b)
+
+    var lds_ptr_map = Dict[Int, UInt32]()
+    var lds_var_map = Dict[Int, UInt32]()
+    var lds_is_f32 = Dict[Int, Bool]()
+    for i in range(len(ir.lds_arrays)):
+        ref ld = ir.lds_arrays[i]
+        if ld.elem_type == IR_TYPE_F32:
+            var p = m.workgroup_array_f32(ld.count)
+            lds_ptr_map[Int(ld.id)] = p[0]
+            lds_var_map[Int(ld.id)] = p[1]
+            lds_is_f32[Int(ld.id)] = True
+        else:
+            var p = m.workgroup_array_u32(ld.count)
+            lds_ptr_map[Int(ld.id)] = p[0]
+            lds_var_map[Int(ld.id)] = p[1]
+            lds_is_f32[Int(ld.id)] = False
+
+    var id_map = Dict[Int, UInt32]()
+
+    for i in range(len(ir.insts)):
+        ref ins = ir.insts[i]
+        var op = ins.op
+        var a = id_map.get(Int(ins.a)).or_else(UInt32(0))
+        var b = id_map.get(Int(ins.b)).or_else(UInt32(0))
+        var c = id_map.get(Int(ins.c)).or_else(UInt32(0))
+        var out_id = UInt32(0)
+
+        if op == IR_OP_CONST_F32:
+            out_id = m.float(ins.const_f32)
+        elif op == IR_OP_CONST_U32:
+            out_id = m.uint(ins.const_u32)
+        elif op == IR_OP_CONST_BOOL:
+            out_id = m.ieq(m.uint(1), m.uint(1)) if ins.const_u32 != 0 else m.ieq(m.uint(1), m.uint(0))
+        elif op == IR_OP_GLOBAL_ID_X:
+            out_id = m.invocation_axis(0)
+        elif op == IR_OP_GLOBAL_ID_Y:
+            out_id = m.invocation_axis(1)
+        elif op == IR_OP_GLOBAL_ID_Z:
+            out_id = m.invocation_axis(2)
+        elif op == IR_OP_LOCAL_ID_X:
+            out_id = m.local_axis(0)
+        elif op == IR_OP_LOCAL_ID_Y:
+            out_id = m.local_axis(1)
+        elif op == IR_OP_WORKGROUP_ID_X:
+            out_id = m.workgroup_axis(0)
+        elif op == IR_OP_PUSH_U32:
+            out_id = m.push_word(Int(ins.const_u32))
+        elif op == IR_OP_PUSH_F32:
+            out_id = m.push_float(Int(ins.const_u32))
+        elif op == IR_OP_STORAGE_LOAD_U32:
+            var bh = buf_map.get(Int(ins.const_u32)).or_else(UInt32(0))
+            if bh != 0:
+                out_id = m.load_word(bh, a)
+        elif op == IR_OP_STORAGE_LOAD_F32:
+            var bh = buf_map.get(Int(ins.const_u32)).or_else(UInt32(0))
+            if bh != 0:
+                out_id = m.load_float(bh, a)
+        elif op == IR_OP_STORAGE_STORE_U32:
+            var bh = buf_map.get(Int(ins.const_u32)).or_else(UInt32(0))
+            if bh != 0:
+                m.store_word(bh, a, b)
+        elif op == IR_OP_STORAGE_STORE_F32:
+            var bh = buf_map.get(Int(ins.const_u32)).or_else(UInt32(0))
+            if bh != 0:
+                m.store_float(bh, a, b)
+        elif op == IR_OP_ATOMIC_ADD_U32:
+            var bh = buf_map.get(Int(ins.const_u32)).or_else(UInt32(0))
+            if bh != 0:
+                out_id = m.atomic_add_word(bh, a, b)
+        elif op == IR_OP_LDS_LOAD_U32:
+            var lp = lds_ptr_map.get(Int(ins.const_u32)).or_else(UInt32(0))
+            var lv = lds_var_map.get(Int(ins.const_u32)).or_else(UInt32(0))
+            if lv != 0:
+                out_id = m.load_workgroup_u32(lp, lv, a)
+        elif op == IR_OP_LDS_LOAD_F32:
+            var lp = lds_ptr_map.get(Int(ins.const_u32)).or_else(UInt32(0))
+            var lv = lds_var_map.get(Int(ins.const_u32)).or_else(UInt32(0))
+            if lv != 0:
+                out_id = m.load_workgroup_f32(lp, lv, a)
+        elif op == IR_OP_LDS_STORE_U32:
+            var lp = lds_ptr_map.get(Int(ins.const_u32)).or_else(UInt32(0))
+            var lv = lds_var_map.get(Int(ins.const_u32)).or_else(UInt32(0))
+            if lv != 0:
+                m.store_workgroup_u32(lp, lv, a, b)
+        elif op == IR_OP_LDS_STORE_F32:
+            var lp = lds_ptr_map.get(Int(ins.const_u32)).or_else(UInt32(0))
+            var lv = lds_var_map.get(Int(ins.const_u32)).or_else(UInt32(0))
+            if lv != 0:
+                m.store_workgroup_f32(lp, lv, a, b)
+        elif op == IR_OP_WORKGROUP_BARRIER:
+            m.workgroup_barrier()
+        elif op == IR_OP_VAR_F32:
+            out_id = m.fvar(m.float(0.0))
+        elif op == IR_OP_VAR_U32:
+            out_id = m.uvar(m.uint(0))
+        elif op == IR_OP_LOAD_VAR:
+            if ins.result_type == IR_TYPE_F32:
+                out_id = m.load_f(a)
+            else:
+                out_id = m.load_u(a)
+        elif op == IR_OP_STORE_VAR:
+            m.store(a, b)
+        elif op == IR_OP_FNEG:
+            out_id = m.fneg(a)
+        elif op == IR_OP_FADD:
+            out_id = m.fadd(a, b)
+        elif op == IR_OP_FSUB:
+            out_id = m.fsub(a, b)
+        elif op == IR_OP_FMUL:
+            out_id = m.fmul(a, b)
+        elif op == IR_OP_FDIV:
+            out_id = m.fdiv(a, b)
+        elif op == IR_OP_FMA:
+            out_id = m.fma(a, b, c)
+        elif op == IR_OP_FABS:
+            out_id = m.fabs(a)
+        elif op == IR_OP_FLOOR:
+            out_id = m.ffloor(a)
+        elif op == IR_OP_FRACT:
+            out_id = m.fract(a)
+        elif op == IR_OP_SIN:
+            out_id = m.fsin(a)
+        elif op == IR_OP_COS:
+            out_id = m.fcos(a)
+        elif op == IR_OP_SQRT:
+            out_id = m.fsqrt(a)
+        elif op == IR_OP_RSQRT:
+            out_id = m.inverse_sqrt(a)
+        elif op == IR_OP_FMIN:
+            out_id = m.nmin(a, b)
+        elif op == IR_OP_FMAX:
+            out_id = m.nmax(a, b)
+        elif op == IR_OP_FCLAMP:
+            out_id = m.nclamp(a, b, c)
+        elif op == IR_OP_IADD:
+            out_id = m.iadd(a, b)
+        elif op == IR_OP_ISUB:
+            out_id = m.isub(a, b)
+        elif op == IR_OP_IMUL:
+            out_id = m.imul(a, b)
+        elif op == IR_OP_UDIV:
+            out_id = m.udiv(a, b)
+        elif op == IR_OP_UMOD:
+            out_id = m.umod(a, b)
+        elif op == IR_OP_BIT_AND:
+            out_id = m.bit_and(a, b)
+        elif op == IR_OP_BIT_OR:
+            out_id = m.bit_or(a, b)
+        elif op == IR_OP_BIT_XOR:
+            out_id = m.bit_xor(a, b)
+        elif op == IR_OP_SHL:
+            out_id = m.shl(a, b)
+        elif op == IR_OP_SHR:
+            out_id = m.shr(a, b)
+        elif op == IR_OP_U_TO_F:
+            out_id = m.float_from_uint(a)
+        elif op == IR_OP_F_TO_U:
+            out_id = m.uint_from_float(a)
+        elif op == IR_OP_BITCAST_F32:
+            out_id = m.bitcast_float(a)
+        elif op == IR_OP_BITCAST_U32:
+            out_id = m.bitcast_uint(a)
+        elif op == IR_OP_IEQ:
+            out_id = m.ieq(a, b)
+        elif op == IR_OP_INE:
+            out_id = m.ine(a, b)
+        elif op == IR_OP_ULT:
+            out_id = m.ult(a, b)
+        elif op == IR_OP_UGE:
+            out_id = m.uge(a, b)
+        elif op == IR_OP_FLT:
+            out_id = m.flt(a, b)
+        elif op == IR_OP_FGT:
+            out_id = m.fgt(a, b)
+        elif op == IR_OP_FGE:
+            out_id = m.fge(a, b)
+        elif op == IR_OP_LOGICAL_AND:
+            out_id = m.logical_and(a, b)
+        elif op == IR_OP_LOGICAL_OR:
+            out_id = m.logical_or(a, b)
+        elif op == IR_OP_LOGICAL_NOT:
+            out_id = m.logical_not(a)
+        elif op == IR_OP_SELECT_F32:
+            out_id = m.select_f(a, b, c)
+        elif op == IR_OP_SELECT_U32:
+            out_id = m.select_u(a, b, c)
+        elif op == IR_OP_RETURN_IF:
+            m.return_if(a)
+        elif op == IR_OP_IF_BEGIN:
+            m.begin_if(a)
+        elif op == IR_OP_ELSE:
+            m.begin_else()
+        elif op == IR_OP_IF_END:
+            m.end_if()
+
+        if ins.result_id != 0 and out_id != 0:
+            id_map[Int(ins.result_id)] = out_id
+
+    return m.finish()

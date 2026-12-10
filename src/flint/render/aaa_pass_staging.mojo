@@ -419,6 +419,45 @@ struct LinearStagingRing(Movable):
 
 
 @fieldwise_init
+struct StagingTransferTicket(Copyable, ImplicitlyCopyable, Movable):
+    """Timeline-fenced non-blocking staging transfer retirement token (zero forced `vk.wait` stalls)."""
+    var slot: Int
+    var timeline_value: UInt64
+    var byte_size: Int
+
+
+struct AsyncStagingRingTracker(Copyable, Movable):
+    """Tracks in-flight timeline-fenced staging uploads and retires completed slices non-blockingly."""
+    var pending: List[StagingTransferTicket]
+    var completed_bytes: Int
+    var active_bytes: Int
+
+    def __init__(out self):
+        self.pending = List[StagingTransferTicket]()
+        self.completed_bytes = 0
+        self.active_bytes = 0
+
+    def enqueue(mut self, slot: Int, timeline_value: UInt64, byte_size: Int):
+        self.pending.append(StagingTransferTicket(slot, timeline_value, max(0, byte_size)))
+        self.active_bytes += max(0, byte_size)
+
+    def retire_up_to(mut self, completed_timeline_value: UInt64) -> Int:
+        """Retires all tickets with `timeline_value <= completed_timeline_value` without blocking."""
+        var retired = 0
+        var i = 0
+        while i < len(self.pending):
+            if self.pending[i].timeline_value <= completed_timeline_value:
+                var sz = self.pending[i].byte_size
+                self.active_bytes = max(0, self.active_bytes - sz)
+                self.completed_bytes += sz
+                _ = self.pending.pop(i)
+                retired += 1
+            else:
+                i += 1
+        return retired
+
+
+@fieldwise_init
 struct AaaSurfaceShaderEntry(Copyable, Movable):
     var name: String
     var pipe: Int

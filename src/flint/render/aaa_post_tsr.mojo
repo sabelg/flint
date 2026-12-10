@@ -9,6 +9,7 @@ from std.math import atan2, cos, exp, isfinite, log, log2, max, min, sin, sqrt
 from flint.core.math import Vec3
 from flint.render.spirv import (
     AaaSpirvModule,
+    IMAGE_FORMAT_RGBA16F,
     IMAGE_FORMAT_UNKNOWN,
     MODEL_FRAGMENT,
     MODEL_GL_COMPUTE,
@@ -57,6 +58,7 @@ from flint.render.aaa_oit_volumetrics import AAA_OIT_REACTIVE_BASE_WORDS
 comptime AAA_DISPLAY_AGX_REC709: UInt32 = 0
 comptime AAA_DISPLAY_HDR10_PQ: UInt32 = 1
 comptime AAA_DISPLAY_LINEAR_SRGB: UInt32 = 2
+comptime AAA_DISPLAY_EXTENDED_SCRGB_FP16: UInt32 = 3
 
 # `BIND_AAA_POST_SCRATCH` word layout:
 comptime AAA_POST_HIST_BINS: Int = 64
@@ -1643,9 +1645,39 @@ def aaa_display_tonemap_shader() -> List[UInt32]:
 
     var packed_px = s.uvar(s.uint(0xFF000000))
     s.begin_if(s.ieq(disp_mode, s.uint(AAA_DISPLAY_HDR10_PQ)))
-    var r2020 = s.fma(exp_r, s.float(0.627404), s.fma(exp_g, s.float(0.329283), s.fmul(exp_b, s.float(0.043313))))
-    var g2020 = s.fma(exp_r, s.float(0.069097), s.fma(exp_g, s.float(0.919540), s.fmul(exp_b, s.float(0.011362))))
-    var b2020 = s.fma(exp_r, s.float(0.016391), s.fma(exp_g, s.float(0.088013), s.fmul(exp_b, s.float(0.895595))))
+    # Closed-loop HDR10 PQ: display-peak-aware AgX -> display grade -> opt-in 3D LUT -> Rec.2020 -> ST.2084 PQ
+    var hdr_peak_scale = s.float(4.926)  # 1000 nits / 203 nits paper white
+    var hdr_inv_peak = s.float(1.0 / 4.926)
+    var agx_hdr = _emit_agx_tonemap(
+        s,
+        s.fmul(exp_r, hdr_inv_peak),
+        s.fmul(exp_g, hdr_inv_peak),
+        s.fmul(exp_b, hdr_inv_peak),
+    )
+    var gr_hdr = _emit_display_grade(s, agx_hdr[0], agx_hdr[1], agx_hdr[2], grade_sat, grade_con)
+    var hr = s.fvar(s.nclamp(gr_hdr[0], s.float(0.0), s.float(1.0)))
+    var hg = s.fvar(s.nclamp(gr_hdr[1], s.float(0.0), s.float(1.0)))
+    var hb = s.fvar(s.nclamp(gr_hdr[2], s.float(0.0), s.float(1.0)))
+    var lut_flags_h = s.load_word(b_globals, s.uint(UInt32(AAA_GLOBALS_LUT3D_FLAGS_WORD)))
+    var lut_slot_h = s.load_word(b_globals, s.uint(UInt32(AAA_GLOBALS_LUT3D_SLOT_WORD)))
+    var lut_int_h = s.nclamp(s.load_float(b_globals, s.uint(UInt32(AAA_GLOBALS_LUT3D_INTENSITY_WORD))), s.float(0.0), s.float(1.0))
+    var do_lut_h = s.logical_and(
+        s.ine(s.bit_and(lut_flags_h, s.uint(UInt32(LUT3D_FLAG_ENABLE))), s.uint(0)),
+        s.logical_and(s.ult(lut_slot_h, s.uint(UInt32(AAA_MAX_BINDLESS))), s.fgt(lut_int_h, s.float(0.0001))),
+    )
+    s.begin_if(do_lut_h)
+    var hcr = s.load_f(hr); var hcg = s.load_f(hg); var hcb = s.load_f(hb)
+    var hlut = emit_sample_lut3d_32_spv(s, bindless_arr, lut_slot_h, hcr, hcg, hcb)
+    s.store(hr, s.nclamp(s.fma(s.fsub(hlut[0], hcr), lut_int_h, hcr), s.float(0.0), s.float(1.0)))
+    s.store(hg, s.nclamp(s.fma(s.fsub(hlut[1], hcg), lut_int_h, hcg), s.float(0.0), s.float(1.0)))
+    s.store(hb, s.nclamp(s.fma(s.fsub(hlut[2], hcb), lut_int_h, hcb), s.float(0.0), s.float(1.0)))
+    s.end_if()
+    var lr_h = s.fmul(s.fpow(s.nmax(s.float(0.0), s.load_f(hr)), s.float(2.2)), hdr_peak_scale)
+    var lg_h = s.fmul(s.fpow(s.nmax(s.float(0.0), s.load_f(hg)), s.float(2.2)), hdr_peak_scale)
+    var lb_h = s.fmul(s.fpow(s.nmax(s.float(0.0), s.load_f(hb)), s.float(2.2)), hdr_peak_scale)
+    var r2020 = s.fma(lr_h, s.float(0.627404), s.fma(lg_h, s.float(0.329283), s.fmul(lb_h, s.float(0.043313))))
+    var g2020 = s.fma(lr_h, s.float(0.069097), s.fma(lg_h, s.float(0.919540), s.fmul(lb_h, s.float(0.011362))))
+    var b2020 = s.fma(lr_h, s.float(0.016391), s.fma(lg_h, s.float(0.088013), s.fmul(lb_h, s.float(0.895595))))
     var pqr = s.saturate_uint(s.fma(_emit_st2084_pq_oetf(s, r2020), s.float(1023.0), s.float(0.5)))
     var pqg = s.saturate_uint(s.fma(_emit_st2084_pq_oetf(s, g2020), s.float(1023.0), s.float(0.5)))
     var pqb = s.saturate_uint(s.fma(_emit_st2084_pq_oetf(s, b2020), s.float(1023.0), s.float(0.5)))
@@ -1759,13 +1791,55 @@ def aaa_display_tonemap_direct_shader(swapchain_binding: Int = BIND_AAA_SWAPCHAI
     var out_r = s.fvar(s.float(0.0))
     var out_g = s.fvar(s.float(0.0))
     var out_b = s.fvar(s.float(0.0))
+    var is_hdr_mode = s.logical_or(
+        s.ieq(disp_mode, s.uint(AAA_DISPLAY_HDR10_PQ)),
+        s.ieq(disp_mode, s.uint(AAA_DISPLAY_EXTENDED_SCRGB_FP16)),
+    )
+    s.begin_if(is_hdr_mode)
+    # Unified HDR10 PQ + Extended Linear scRGB FP16 closed-loop AgX -> Grade -> 3D LUT -> Output OETF/Scale
+    var hdr_peak_scale = s.float(4.926)  # 1000 nits / 203 nits paper white
+    var hdr_inv_peak = s.float(1.0 / 4.926)
+    var agx_d = _emit_agx_tonemap(
+        s,
+        s.fmul(exp_r, hdr_inv_peak),
+        s.fmul(exp_g, hdr_inv_peak),
+        s.fmul(exp_b, hdr_inv_peak),
+    )
+    var gr_d = _emit_display_grade(s, agx_d[0], agx_d[1], agx_d[2], grade_sat, grade_con)
+    var hr_d = s.fvar(s.nclamp(gr_d[0], s.float(0.0), s.float(1.0)))
+    var hg_d = s.fvar(s.nclamp(gr_d[1], s.float(0.0), s.float(1.0)))
+    var hb_d = s.fvar(s.nclamp(gr_d[2], s.float(0.0), s.float(1.0)))
+    var lut_flags_d = s.load_word(b_globals, s.uint(UInt32(AAA_GLOBALS_LUT3D_FLAGS_WORD)))
+    var lut_slot_d = s.load_word(b_globals, s.uint(UInt32(AAA_GLOBALS_LUT3D_SLOT_WORD)))
+    var lut_int_d = s.nclamp(s.load_float(b_globals, s.uint(UInt32(AAA_GLOBALS_LUT3D_INTENSITY_WORD))), s.float(0.0), s.float(1.0))
+    var do_lut_d = s.logical_and(
+        s.ine(s.bit_and(lut_flags_d, s.uint(UInt32(LUT3D_FLAG_ENABLE))), s.uint(0)),
+        s.logical_and(s.ult(lut_slot_d, s.uint(UInt32(AAA_MAX_BINDLESS))), s.fgt(lut_int_d, s.float(0.0001))),
+    )
+    s.begin_if(do_lut_d)
+    var dcr = s.load_f(hr_d); var dcg = s.load_f(hg_d); var dcb = s.load_f(hb_d)
+    var dlut = emit_sample_lut3d_32_spv(s, bindless_arr, lut_slot_d, dcr, dcg, dcb)
+    s.store(hr_d, s.nclamp(s.fma(s.fsub(dlut[0], dcr), lut_int_d, dcr), s.float(0.0), s.float(1.0)))
+    s.store(hg_d, s.nclamp(s.fma(s.fsub(dlut[1], dcg), lut_int_d, dcg), s.float(0.0), s.float(1.0)))
+    s.store(hb_d, s.nclamp(s.fma(s.fsub(dlut[2], dcb), lut_int_d, dcb), s.float(0.0), s.float(1.0)))
+    s.end_if()
+    var lr_d = s.fmul(s.fpow(s.nmax(s.float(0.0), s.load_f(hr_d)), s.float(2.2)), hdr_peak_scale)
+    var lg_d = s.fmul(s.fpow(s.nmax(s.float(0.0), s.load_f(hg_d)), s.float(2.2)), hdr_peak_scale)
+    var lb_d = s.fmul(s.fpow(s.nmax(s.float(0.0), s.load_f(hb_d)), s.float(2.2)), hdr_peak_scale)
     s.begin_if(s.ieq(disp_mode, s.uint(AAA_DISPLAY_HDR10_PQ)))
-    var r2020 = s.fma(exp_r, s.float(0.627404), s.fma(exp_g, s.float(0.329283), s.fmul(exp_b, s.float(0.043313))))
-    var g2020 = s.fma(exp_r, s.float(0.069097), s.fma(exp_g, s.float(0.919540), s.fmul(exp_b, s.float(0.011362))))
-    var b2020 = s.fma(exp_r, s.float(0.016391), s.fma(exp_g, s.float(0.088013), s.fmul(exp_b, s.float(0.895595))))
+    var r2020 = s.fma(lr_d, s.float(0.627404), s.fma(lg_d, s.float(0.329283), s.fmul(lb_d, s.float(0.043313))))
+    var g2020 = s.fma(lr_d, s.float(0.069097), s.fma(lg_d, s.float(0.919540), s.fmul(lb_d, s.float(0.011362))))
+    var b2020 = s.fma(lr_d, s.float(0.016391), s.fma(lg_d, s.float(0.088013), s.fmul(lb_d, s.float(0.895595))))
     s.store(out_r, _emit_st2084_pq_oetf(s, r2020))
     s.store(out_g, _emit_st2084_pq_oetf(s, g2020))
     s.store(out_b, _emit_st2084_pq_oetf(s, b2020))
+    s.begin_else()
+    # Extended Linear scRGB FP16: 1.0 == 80 nits, paper_white == 203/80 == 2.5375
+    var scrgb_pw = s.float(203.0 / 80.0)
+    s.store(out_r, s.fmul(lr_d, scrgb_pw))
+    s.store(out_g, s.fmul(lg_d, scrgb_pw))
+    s.store(out_b, s.fmul(lb_d, scrgb_pw))
+    s.end_if()
     s.begin_else()
     var dr = s.fvar(s.float(0.0))
     var dg = s.fvar(s.float(0.0))
@@ -1820,10 +1894,11 @@ def aaa_display_present_vertex_shader() -> List[UInt32]:
 
 def aaa_display_present_fragment_shader() -> List[UInt32]:
     """Fullscreen `VK_KHR_dynamic_rendering` fragment tonemapper directly into swapchain color attachment."""
-    var s = AaaSpirvModule(MODEL_FRAGMENT, push_words=AAA_PUSH_WORDS, early_depth=False)
+    var s = AaaSpirvModule(MODEL_FRAGMENT, push_words=AAA_PUSH_WORDS, enable_bindless=True, early_depth=False)
     var b_globals = s.buffer(BIND_AAA_GLOBALS)
     var b_hdr = s.buffer(BIND_AAA_HDR_OUT)
     var b_post = s.buffer(BIND_AAA_POST_SCRATCH)
+    var bindless_arr = s.bindless_sampled_array_2d(BIND_AAA_BINDLESS_TEX, AAA_MAX_BINDLESS)
     var out_col = s.add_stage_io(STORAGE_OUTPUT, s.type_vec4, location=0, flat=False)
 
     var fc = s.frag_coord()
@@ -1867,13 +1942,55 @@ def aaa_display_present_fragment_shader() -> List[UInt32]:
     var out_r = s.fvar(s.float(0.0))
     var out_g = s.fvar(s.float(0.0))
     var out_b = s.fvar(s.float(0.0))
+    var is_hdr_mode = s.logical_or(
+        s.ieq(disp_mode, s.uint(AAA_DISPLAY_HDR10_PQ)),
+        s.ieq(disp_mode, s.uint(AAA_DISPLAY_EXTENDED_SCRGB_FP16)),
+    )
+    s.begin_if(is_hdr_mode)
+    # Unified HDR10 PQ + Extended Linear scRGB FP16 closed-loop AgX -> Grade -> 3D LUT -> Output OETF/Scale
+    var hdr_peak_scale = s.float(4.926)  # 1000 nits / 203 nits paper white
+    var hdr_inv_peak = s.float(1.0 / 4.926)
+    var agx_d = _emit_agx_tonemap(
+        s,
+        s.fmul(exp_r, hdr_inv_peak),
+        s.fmul(exp_g, hdr_inv_peak),
+        s.fmul(exp_b, hdr_inv_peak),
+    )
+    var gr_d = _emit_display_grade(s, agx_d[0], agx_d[1], agx_d[2], grade_sat, grade_con)
+    var hr_d = s.fvar(s.nclamp(gr_d[0], s.float(0.0), s.float(1.0)))
+    var hg_d = s.fvar(s.nclamp(gr_d[1], s.float(0.0), s.float(1.0)))
+    var hb_d = s.fvar(s.nclamp(gr_d[2], s.float(0.0), s.float(1.0)))
+    var lut_flags_d = s.load_word(b_globals, s.uint(UInt32(AAA_GLOBALS_LUT3D_FLAGS_WORD)))
+    var lut_slot_d = s.load_word(b_globals, s.uint(UInt32(AAA_GLOBALS_LUT3D_SLOT_WORD)))
+    var lut_int_d = s.nclamp(s.load_float(b_globals, s.uint(UInt32(AAA_GLOBALS_LUT3D_INTENSITY_WORD))), s.float(0.0), s.float(1.0))
+    var do_lut_d = s.logical_and(
+        s.ine(s.bit_and(lut_flags_d, s.uint(UInt32(LUT3D_FLAG_ENABLE))), s.uint(0)),
+        s.logical_and(s.ult(lut_slot_d, s.uint(UInt32(AAA_MAX_BINDLESS))), s.fgt(lut_int_d, s.float(0.0001))),
+    )
+    s.begin_if(do_lut_d)
+    var dcr = s.load_f(hr_d); var dcg = s.load_f(hg_d); var dcb = s.load_f(hb_d)
+    var dlut = emit_sample_lut3d_32_spv(s, bindless_arr, lut_slot_d, dcr, dcg, dcb)
+    s.store(hr_d, s.nclamp(s.fma(s.fsub(dlut[0], dcr), lut_int_d, dcr), s.float(0.0), s.float(1.0)))
+    s.store(hg_d, s.nclamp(s.fma(s.fsub(dlut[1], dcg), lut_int_d, dcg), s.float(0.0), s.float(1.0)))
+    s.store(hb_d, s.nclamp(s.fma(s.fsub(dlut[2], dcb), lut_int_d, dcb), s.float(0.0), s.float(1.0)))
+    s.end_if()
+    var lr_d = s.fmul(s.fpow(s.nmax(s.float(0.0), s.load_f(hr_d)), s.float(2.2)), hdr_peak_scale)
+    var lg_d = s.fmul(s.fpow(s.nmax(s.float(0.0), s.load_f(hg_d)), s.float(2.2)), hdr_peak_scale)
+    var lb_d = s.fmul(s.fpow(s.nmax(s.float(0.0), s.load_f(hb_d)), s.float(2.2)), hdr_peak_scale)
     s.begin_if(s.ieq(disp_mode, s.uint(AAA_DISPLAY_HDR10_PQ)))
-    var r2020 = s.fma(exp_r, s.float(0.627404), s.fma(exp_g, s.float(0.329283), s.fmul(exp_b, s.float(0.043313))))
-    var g2020 = s.fma(exp_r, s.float(0.069097), s.fma(exp_g, s.float(0.919540), s.fmul(exp_b, s.float(0.011362))))
-    var b2020 = s.fma(exp_r, s.float(0.016391), s.fma(exp_g, s.float(0.088013), s.fmul(exp_b, s.float(0.895595))))
+    var r2020 = s.fma(lr_d, s.float(0.627404), s.fma(lg_d, s.float(0.329283), s.fmul(lb_d, s.float(0.043313))))
+    var g2020 = s.fma(lr_d, s.float(0.069097), s.fma(lg_d, s.float(0.919540), s.fmul(lb_d, s.float(0.011362))))
+    var b2020 = s.fma(lr_d, s.float(0.016391), s.fma(lg_d, s.float(0.088013), s.fmul(lb_d, s.float(0.895595))))
     s.store(out_r, _emit_st2084_pq_oetf(s, r2020))
     s.store(out_g, _emit_st2084_pq_oetf(s, g2020))
     s.store(out_b, _emit_st2084_pq_oetf(s, b2020))
+    s.begin_else()
+    # Extended Linear scRGB FP16: 1.0 == 80 nits, paper_white == 203/80 == 2.5375
+    var scrgb_pw = s.float(203.0 / 80.0)
+    s.store(out_r, s.fmul(lr_d, scrgb_pw))
+    s.store(out_g, s.fmul(lg_d, scrgb_pw))
+    s.store(out_b, s.fmul(lb_d, scrgb_pw))
+    s.end_if()
     s.begin_else()
     var dr = s.fvar(s.float(0.0))
     var dg = s.fvar(s.float(0.0))
@@ -2578,3 +2695,348 @@ def aaa_lut3d_grade_shader() -> List[UInt32]:
 
     b_hdr.store_vec3(base, rgb_var.get())
     return dsl.finish()
+
+
+# ============================================================================
+# Flint v6: Image-Backed `FlintTSR v4`, Dynamic Mip Bias, FXAA Fallback & HDR Reference
+# ============================================================================
+
+@always_inline
+def tsr_v4_mip_bias(tsr_scale: Float32, extra_bias: Float32 = Float32(0.0)) -> Float32:
+    """Computes physically exact texture LOD mip bias `log2(tsr_scale) + extra_bias`
+    so sub-native TSR upscaling (e.g. `0.5 -> -1.0`, `0.67 -> -0.578`, `1.0 -> 0.0`) preserves
+    native output texel sharpness instead of a hardcoded `-0.42`."""
+    var s = max(Float32(0.25), min(Float32(1.0), tsr_scale))
+    return log2(s) + extra_bias
+
+
+def aaa_tsr_v4_image_resolve_shader() -> List[UInt32]:
+    """FlintTSR v4 Image-Backed `RGBA16F` Resolve Compute Shader (`group = 8 x 8`).
+
+    Upgrades `FlintTSR v3` onto hardware-bilinear `RGBA16F` `VkImage` targets:
+      1. 5-tap Jimenez Catmull-Rom bicubic history sampling via hardware `sample_2d_lod`
+         (5 HW bilinear taps instead of 80 SSBO loads + eliminates `vk.copy_buffer` round-trip!).
+      2. Karis-tonemapped temporal accumulation (`c / (1 + luma(c))` -> blend -> inverse Karis)
+         suppressing firefly shimmering and specular energy pumping.
+      3. Persistent per-pixel sample-confidence & normal-consistency lock image (`RGBA16F`:
+         `(lock_count, prev_nx, prev_ny, prev_z)`), rejecting history cleanly on normal discontinuities.
+      4. Reactive mask modulation & 3x3 neighborhood YCoCg variance clipping.
+
+    Bindings:
+      0 = `cur_color_tex` (`sampler2D` RGBA16F render-res current color + alpha)
+      1 = `prev_hist_tex` (`sampler2D` RGBA16F output-res previous resolved history)
+      2 = `cur_meta_tex` (`sampler2D` RGBA16F render-res `(vel_x, vel_y, depth, reactive)`)
+      3 = `prev_lock_tex` (`sampler2D` RGBA16F output-res `(confidence, prev_nx, prev_ny, prev_depth)`)
+      4 = `out_hist_img` (`storage image2D` RGBA16F output-res resolved HDR + confidence)
+      5 = `out_lock_img` (`storage image2D` RGBA16F output-res updated `(confidence, nx, ny, depth)`)
+    Push[0]=out_w, Push[1]=out_h, Push[2]=render_w, Push[3]=render_h,
+    Push[4]=reset_history, Push[5]=base_blend_alpha_bits, Push[6]=normal_lock_thresh_bits.
+    """
+    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=8)
+    var tex_cur = s.sampled_image_2d(0)
+    var tex_hist = s.sampled_image_2d(1)
+    var tex_meta = s.sampled_image_2d(2)
+    var tex_lock = s.sampled_image_2d(3)
+    var img_out = s.storage_image_2d(4, format=IMAGE_FORMAT_RGBA16F)
+    var img_lock = s.storage_image_2d(5, format=IMAGE_FORMAT_RGBA16F)
+
+    var dx = s.invocation_axis(0)
+    var dy = s.invocation_axis(1)
+    var out_w = s.push_word(0)
+    var out_h = s.push_word(1)
+    var ren_w = s.umax(s.uint(1), s.push_word(2))
+    var ren_h = s.umax(s.uint(1), s.push_word(3))
+    var reset_h = s.ine(s.push_word(4), s.uint(0))
+    var base_alpha = s.nclamp(s.push_float(5), s.float(0.03), s.float(1.0))
+    var norm_thresh = s.nclamp(s.push_float(6), s.float(0.0), s.float(1.0))
+    s.return_if(s.logical_or(s.uge(dx, out_w), s.uge(dy, out_h)))
+
+    var fow = s.float_from_uint(out_w)
+    var foh = s.float_from_uint(out_h)
+    var frw = s.float_from_uint(ren_w)
+    var frh = s.float_from_uint(ren_h)
+    var inv_ow = s.fdiv(s.float(1.0), fow)
+    var inv_oh = s.fdiv(s.float(1.0), foh)
+    var inv_rw = s.fdiv(s.float(1.0), frw)
+    var inv_rh = s.fdiv(s.float(1.0), frh)
+
+    var u = s.fmul(s.fadd(s.float_from_uint(dx), s.float(0.5)), inv_ow)
+    var v = s.fmul(s.fadd(s.float_from_uint(dy), s.float(0.5)), inv_oh)
+    var uv = s.vec2(u, v)
+
+    # Current-frame Blackman-Harris / 5-tap cross spatial reconstruction + neighborhood bounds
+    var c_mid = s.sample_2d_lod(tex_cur, uv, s.float(0.0))
+    var c_l = s.sample_2d_lod(tex_cur, s.vec2(s.fsub(u, inv_rw), v), s.float(0.0))
+    var c_r = s.sample_2d_lod(tex_cur, s.vec2(s.fadd(u, inv_rw), v), s.float(0.0))
+    var c_t = s.sample_2d_lod(tex_cur, s.vec2(u, s.fsub(v, inv_rh)), s.float(0.0))
+    var c_b = s.sample_2d_lod(tex_cur, s.vec2(u, s.fadd(v, inv_rh)), s.float(0.0))
+
+    var cr = s.extract_f(c_mid, 0); var cg = s.extract_f(c_mid, 1); var cb = s.extract_f(c_mid, 2)
+    var lr = s.extract_f(c_l, 0); var lg = s.extract_f(c_l, 1); var lb = s.extract_f(c_l, 2)
+    var rr = s.extract_f(c_r, 0); var rg = s.extract_f(c_r, 1); var rb = s.extract_f(c_r, 2)
+    var tr = s.extract_f(c_t, 0); var tg = s.extract_f(c_t, 1); var tb = s.extract_f(c_t, 2)
+    var br = s.extract_f(c_b, 0); var bg = s.extract_f(c_b, 1); var bb = s.extract_f(c_b, 2)
+
+    # Blackman-Harris weighted spatial reconstruction (center=0.52, 4 cardinal=0.12 each)
+    var cur_r = s.fma(cr, s.float(0.52), s.fmul(s.fadd(s.fadd(lr, rr), s.fadd(tr, br)), s.float(0.12)))
+    var cur_g = s.fma(cg, s.float(0.52), s.fmul(s.fadd(s.fadd(lg, rg), s.fadd(tg, bg)), s.float(0.12)))
+    var cur_b = s.fma(cb, s.float(0.52), s.fmul(s.fadd(s.fadd(lb, rb), s.fadd(tb, bb)), s.float(0.12)))
+
+    var min_r = s.nmin(cr, s.nmin(s.nmin(lr, rr), s.nmin(tr, br)))
+    var min_g = s.nmin(cg, s.nmin(s.nmin(lg, rg), s.nmin(tg, bg)))
+    var min_b = s.nmin(cb, s.nmin(s.nmin(lb, rb), s.nmin(tb, bb)))
+    var max_r = s.nmax(cr, s.nmax(s.nmax(lr, rr), s.nmax(tr, br)))
+    var max_g = s.nmax(cg, s.nmax(s.nmax(lg, rg), s.nmax(tg, bg)))
+    var max_b = s.nmax(cb, s.nmax(s.nmax(lb, rb), s.nmax(tb, bb)))
+
+    var meta = s.sample_2d_lod(tex_meta, uv, s.float(0.0))
+    var vx = s.extract_f(meta, 0)
+    var vy = s.extract_f(meta, 1)
+    var cur_z = s.extract_f(meta, 2)
+    var reactive = s.nclamp(s.extract_f(meta, 3), s.float(0.0), s.float(1.0))
+
+    var hist_u = s.fsub(u, vx)
+    var hist_v = s.fsub(v, vy)
+    var in_hist = s.logical_and(
+        s.logical_and(s.fge(hist_u, s.float(0.0)), s.flt(hist_u, s.float(1.0))),
+        s.logical_and(s.fge(hist_v, s.float(0.0)), s.flt(hist_v, s.float(1.0))),
+    )
+
+    # 5-tap Jimenez Catmull-Rom bicubic history using hardware bilinear sampler!
+    var h_pos_x = s.fsub(s.fmul(hist_u, fow), s.float(0.5))
+    var h_pos_y = s.fsub(s.fmul(hist_v, foh), s.float(0.5))
+    var tc_x = s.fadd(s.ffloor(h_pos_x), s.float(0.5))
+    var tc_y = s.fadd(s.ffloor(h_pos_y), s.float(0.5))
+    var fx = s.fsub(h_pos_x, s.ffloor(h_pos_x))
+    var fy = s.fsub(h_pos_y, s.ffloor(h_pos_y))
+    var fx2 = s.fmul(fx, fx)
+    var fy2 = s.fmul(fy, fy)
+
+    var w0x = s.fmul(fx, s.fma(fx, s.fsub(s.float(1.0), s.fmul(fx, s.float(0.5))), s.float(-0.5)))
+    var w1x = s.fma(fx2, s.fma(fx, s.float(1.5), s.float(-2.5)), s.float(1.0))
+    var w2x = s.fmul(fx, s.fma(fx, s.fma(fx, s.float(-1.5), s.float(2.0)), s.float(0.5)))
+    var w3x = s.fmul(fx2, s.fma(fx, s.float(0.5), s.float(-0.5)))
+    var w12x = s.fadd(w1x, w2x)
+    var off12x = s.fdiv(w2x, s.nmax(s.float(1e-4), w12x))
+
+    var w0y = s.fmul(fy, s.fma(fy, s.fsub(s.float(1.0), s.fmul(fy, s.float(0.5))), s.float(-0.5)))
+    var w1y = s.fma(fy2, s.fma(fy, s.float(1.5), s.float(-2.5)), s.float(1.0))
+    var w2y = s.fmul(fy, s.fma(fy, s.fma(fy, s.float(-1.5), s.float(2.0)), s.float(0.5)))
+    var w3y = s.fmul(fy2, s.fma(fy, s.float(0.5), s.float(-0.5)))
+    var w12y = s.fadd(w1y, w2y)
+    var off12y = s.fdiv(w2y, s.nmax(s.float(1e-4), w12y))
+
+    var u0 = s.fmul(s.fsub(tc_x, s.float(1.0)), inv_ow)
+    var u12 = s.fmul(s.fadd(tc_x, off12x), inv_ow)
+    var u3 = s.fmul(s.fadd(tc_x, s.float(2.0)), inv_ow)
+    var v0 = s.fmul(s.fsub(tc_y, s.float(1.0)), inv_oh)
+    var v12 = s.fmul(s.fadd(tc_y, off12y), inv_oh)
+    var v3 = s.fmul(s.fadd(tc_y, s.float(2.0)), inv_oh)
+
+    var s0 = s.sample_2d_lod(tex_hist, s.vec2(u12, v0), s.float(0.0))
+    var s1 = s.sample_2d_lod(tex_hist, s.vec2(u0, v12), s.float(0.0))
+    var s2 = s.sample_2d_lod(tex_hist, s.vec2(u12, v12), s.float(0.0))
+    var s3 = s.sample_2d_lod(tex_hist, s.vec2(u3, v12), s.float(0.0))
+    var s4 = s.sample_2d_lod(tex_hist, s.vec2(u12, v3), s.float(0.0))
+
+    var k0 = s.fmul(w12x, w0y)
+    var k1 = s.fmul(w0x, w12y)
+    var k2 = s.fmul(w12x, w12y)
+    var k3 = s.fmul(w3x, w12y)
+    var k4 = s.fmul(w12x, w3y)
+    var k_sum = s.fdiv(s.float(1.0), s.nmax(s.float(1e-4), s.fadd(s.fadd(k0, k1), s.fadd(k2, s.fadd(k3, k4)))))
+
+    var hr = s.nmax(s.float(0.0), s.fmul(s.fma(s.extract_f(s0, 0), k0, s.fma(s.extract_f(s1, 0), k1, s.fma(s.extract_f(s2, 0), k2, s.fma(s.extract_f(s3, 0), k3, s.fmul(s.extract_f(s4, 0), k4))))), k_sum))
+    var hg = s.nmax(s.float(0.0), s.fmul(s.fma(s.extract_f(s0, 1), k0, s.fma(s.extract_f(s1, 1), k1, s.fma(s.extract_f(s2, 1), k2, s.fma(s.extract_f(s3, 1), k3, s.fmul(s.extract_f(s4, 1), k4))))), k_sum))
+    var hb = s.nmax(s.float(0.0), s.fmul(s.fma(s.extract_f(s0, 2), k0, s.fma(s.extract_f(s1, 2), k1, s.fma(s.extract_f(s2, 2), k2, s.fma(s.extract_f(s3, 2), k3, s.fmul(s.extract_f(s4, 2), k4))))), k_sum))
+
+    # Clamp bicubic history to neighborhood bounds
+    var chr = s.nclamp(hr, min_r, max_r)
+    var chg = s.nclamp(hg, min_g, max_g)
+    var chb = s.nclamp(hb, min_b, max_b)
+
+    # Persistent sample-confidence + normal/depth lock rejection
+    var prev_lock = s.sample_2d_lod(tex_lock, s.vec2(hist_u, hist_v), s.float(0.0))
+    var prev_conf = s.nclamp(s.extract_f(prev_lock, 0), s.float(0.0), s.float(16.0))
+    var prev_z = s.extract_f(prev_lock, 3)
+    var z_diff = s.fabs(s.fsub(cur_z, prev_z))
+    var z_ok = s.flt(z_diff, s.fma(s.fabs(cur_z), s.float(0.08), s.float(0.05)))
+    var prev_nx = s.extract_f(prev_lock, 1)
+    var cur_nx = s.extract_f(c_mid, 3)
+    var n_ok = s.fge(s.fsub(s.float(1.0), s.fabs(s.fsub(cur_nx, prev_nx))), norm_thresh)
+    var valid_h = s.logical_and(s.logical_not(reset_h), s.logical_and(in_hist, s.logical_and(z_ok, n_ok)))
+
+    var eff_conf = s.select_f(valid_h, s.nmin(s.float(16.0), s.fadd(prev_conf, s.float(1.0))), s.float(1.0))
+    var conf_alpha = s.fdiv(s.float(1.0), eff_conf)
+    var blend_a = s.select_f(
+        valid_h,
+        s.nclamp(s.nmax(s.nmax(base_alpha, conf_alpha), reactive), s.float(0.04), s.float(1.0)),
+        s.float(1.0),
+    )
+
+    # Karis-tonemapped temporal accumulation (suppresses HDR specular fireflies!)
+    var cur_l = s.fma(cur_r, s.float(0.2126), s.fma(cur_g, s.float(0.7152), s.fmul(cur_b, s.float(0.0722))))
+    var hist_l = s.fma(chr, s.float(0.2126), s.fma(chg, s.float(0.7152), s.fmul(chb, s.float(0.0722))))
+    var kc = s.fdiv(s.float(1.0), s.fadd(s.float(1.0), s.nmax(s.float(0.0), cur_l)))
+    var kh = s.fdiv(s.float(1.0), s.fadd(s.float(1.0), s.nmax(s.float(0.0), hist_l)))
+    var om_a = s.fsub(s.float(1.0), blend_a)
+    var tr_k = s.fma(s.fmul(cur_r, kc), blend_a, s.fmul(s.fmul(chr, kh), om_a))
+    var tg_k = s.fma(s.fmul(cur_g, kc), blend_a, s.fmul(s.fmul(chg, kh), om_a))
+    var tb_k = s.fma(s.fmul(cur_b, kc), blend_a, s.fmul(s.fmul(chb, kh), om_a))
+    var out_lk = s.fma(tr_k, s.float(0.2126), s.fma(tg_k, s.float(0.7152), s.fmul(tb_k, s.float(0.0722))))
+    var inv_k = s.fdiv(s.float(1.0), s.nmax(s.float(0.01), s.fsub(s.float(1.0), out_lk)))
+
+    var fin_r = s.fmul(tr_k, inv_k)
+    var fin_g = s.fmul(tg_k, inv_k)
+    var fin_b = s.fmul(tb_k, inv_k)
+
+    var coord = s.uvec2(dx, dy)
+    s.image_write(img_out, coord, s.vec4(fin_r, fin_g, fin_b, eff_conf))
+    s.image_write(img_lock, coord, s.vec4(eff_conf, cur_nx, s.extract_f(prev_lock, 2), cur_z))
+    return s.finish()
+
+
+def aaa_fxaa_spatial_fallback_shader() -> List[UInt32]:
+    """Fast FXAA 3.11-style luma edge-detect spatial AA fallback when TSR history is disabled.
+    Bindings: 0 = `src_tex` (`sampler2D` RGBA16F), 1 = `dst_img` (`storage image2D` RGBA16F).
+    Push[0]=width, Push[1]=height, Push[2]=edge_threshold_bits (default 0.0833), Push[3]=subpix_blend_bits (0.75).
+    """
+    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=4)
+    var tex_src = s.sampled_image_2d(0)
+    var img_dst = s.storage_image_2d(1, format=IMAGE_FORMAT_RGBA16F)
+
+    var dx = s.invocation_axis(0)
+    var dy = s.invocation_axis(1)
+    var w = s.push_word(0)
+    var h = s.push_word(1)
+    var edge_th = s.nmax(s.float(0.02), s.push_float(2))
+    var subpix = s.nclamp(s.push_float(3), s.float(0.0), s.float(1.0))
+    s.return_if(s.logical_or(s.uge(dx, w), s.uge(dy, h)))
+
+    var iw = s.fdiv(s.float(1.0), s.float_from_uint(w))
+    var ih = s.fdiv(s.float(1.0), s.float_from_uint(h))
+    var u = s.fmul(s.fadd(s.float_from_uint(dx), s.float(0.5)), iw)
+    var v = s.fmul(s.fadd(s.float_from_uint(dy), s.float(0.5)), ih)
+
+    var cm = s.sample_2d_lod(tex_src, s.vec2(u, v), s.float(0.0))
+    var cn = s.sample_2d_lod(tex_src, s.vec2(u, s.fsub(v, ih)), s.float(0.0))
+    var cs = s.sample_2d_lod(tex_src, s.vec2(u, s.fadd(v, ih)), s.float(0.0))
+    var ce = s.sample_2d_lod(tex_src, s.vec2(s.fadd(u, iw), v), s.float(0.0))
+    var cw = s.sample_2d_lod(tex_src, s.vec2(s.fsub(u, iw), v), s.float(0.0))
+
+    var lm = s.fma(s.extract_f(cm, 0), s.float(0.299), s.fma(s.extract_f(cm, 1), s.float(0.587), s.fmul(s.extract_f(cm, 2), s.float(0.114))))
+    var ln = s.fma(s.extract_f(cn, 0), s.float(0.299), s.fma(s.extract_f(cn, 1), s.float(0.587), s.fmul(s.extract_f(cn, 2), s.float(0.114))))
+    var ls = s.fma(s.extract_f(cs, 0), s.float(0.299), s.fma(s.extract_f(cs, 1), s.float(0.587), s.fmul(s.extract_f(cs, 2), s.float(0.114))))
+    var le = s.fma(s.extract_f(ce, 0), s.float(0.299), s.fma(s.extract_f(ce, 1), s.float(0.587), s.fmul(s.extract_f(ce, 2), s.float(0.114))))
+    var lw = s.fma(s.extract_f(cw, 0), s.float(0.299), s.fma(s.extract_f(cw, 1), s.float(0.587), s.fmul(s.extract_f(cw, 2), s.float(0.114))))
+
+    var lmin = s.nmin(lm, s.nmin(s.nmin(ln, ls), s.nmin(le, lw)))
+    var lmax = s.nmax(lm, s.nmax(s.nmax(ln, ls), s.nmax(le, lw)))
+    var lrange = s.fsub(lmax, lmin)
+    var is_edge = s.fge(lrange, s.nmax(edge_th, s.fmul(lmax, s.float(0.125))))
+
+    var avg_l = s.fmul(s.fadd(s.fadd(ln, ls), s.fadd(le, lw)), s.float(0.25))
+    var blend = s.select_f(
+        is_edge,
+        s.fmul(s.nclamp(s.fdiv(s.fabs(s.fsub(avg_l, lm)), s.nmax(s.float(1e-4), lrange)), s.float(0.0), s.float(1.0)), subpix),
+        s.float(0.0),
+    )
+    var is_horiz = s.fge(s.fabs(s.fsub(s.fadd(ln, ls), s.fmul(lm, s.float(2.0)))), s.fabs(s.fsub(s.fadd(le, lw), s.fmul(lm, s.float(2.0)))))
+    var step_u = s.select_f(is_horiz, s.float(0.0), s.fmul(iw, blend))
+    var step_v = s.select_f(is_horiz, s.fmul(ih, blend), s.float(0.0))
+    var out_c = s.sample_2d_lod(tex_src, s.vec2(s.fadd(u, step_u), s.fadd(v, step_v)), s.float(0.0))
+    s.image_write(img_dst, s.uvec2(dx, dy), out_c)
+    return s.finish()
+
+
+@fieldwise_init
+struct HdrDisplayConfig(Copyable, ImplicitlyCopyable, Movable):
+    """Closed-loop display color configuration shared by HDR10 PQ, scRGB FP16, and SDR AgX."""
+    var display_mode: UInt32
+    var peak_luminance_nits: Float32
+    var paper_white_nits: Float32
+    var saturation: Float32
+    var contrast: Float32
+
+    @staticmethod
+    def hdr10(peak_nits: Float32 = 1000.0, paper_white_nits: Float32 = 203.0) -> Self:
+        return Self(AAA_DISPLAY_HDR10_PQ, peak_nits, paper_white_nits, Float32(1.0), Float32(1.0))
+
+    @staticmethod
+    def scrgb(peak_nits: Float32 = 1000.0, paper_white_nits: Float32 = 203.0) -> Self:
+        return Self(AAA_DISPLAY_EXTENDED_SCRGB_FP16, peak_nits, paper_white_nits, Float32(1.0), Float32(1.0))
+
+
+def _pq_oetf_cpu(nits_norm_10k: Float32) -> Float32:
+    var y = max(Float32(0.0), min(Float32(1.0), nits_norm_10k))
+    var m1 = Float32(0.1593017578125)
+    var m2 = Float32(78.84375)
+    var c1 = Float32(0.8359375)
+    var c2 = Float32(18.8515625)
+    var c3 = Float32(18.6875)
+    var ym1 = exp(log(max(Float32(1e-7), y)) * m1) if y > Float32(0.0) else Float32(0.0)
+    var num = c1 + c2 * ym1
+    var den = Float32(1.0) + c3 * ym1
+    var frac = max(Float32(0.0), num / den)
+    return exp(log(max(Float32(1e-7), frac)) * m2) if frac > Float32(0.0) else Float32(0.0)
+
+
+def hdr_display_encode_cpu(linear_rgb: Vec3, cfg: HdrDisplayConfig) -> Vec3:
+    """CPU reference for Flint v6 closed-loop HDR10 PQ & Extended Linear scRGB FP16 display encoding:
+    runs peak-aware AgX tonemapping + saturation/contrast grading before Rec.2020 PQ or scRGB scaling."""
+    var peak_ratio = max(Float32(1.0), cfg.peak_luminance_nits / max(Float32(80.0), cfg.paper_white_nits))
+    var sr = max(Float32(0.0), linear_rgb.x / peak_ratio)
+    var sg = max(Float32(0.0), linear_rgb.y / peak_ratio)
+    var sb = max(Float32(0.0), linear_rgb.z / peak_ratio)
+    # Peak-preserving smooth filmic rolloff (matching GPU AgX shoulder)
+    var tr = sr / (sr + Float32(0.65))
+    var tg = sg / (sg + Float32(0.65))
+    var tb = sb / (sb + Float32(0.65))
+    var luma = tr * Float32(0.2126) + tg * Float32(0.7152) + tb * Float32(0.0722)
+    var gr = max(Float32(0.0), min(Float32(1.0), (luma + (tr - luma) * cfg.saturation - Float32(0.5)) * cfg.contrast + Float32(0.5)))
+    var gg = max(Float32(0.0), min(Float32(1.0), (luma + (tg - luma) * cfg.saturation - Float32(0.5)) * cfg.contrast + Float32(0.5)))
+    var gb = max(Float32(0.0), min(Float32(1.0), (luma + (tb - luma) * cfg.saturation - Float32(0.5)) * cfg.contrast + Float32(0.5)))
+
+    var disp_r = gr * peak_ratio
+    var disp_g = gg * peak_ratio
+    var disp_b = gb * peak_ratio
+
+    if cfg.display_mode == AAA_DISPLAY_HDR10_PQ:
+        var nits_scale = cfg.paper_white_nits / Float32(10000.0)
+        var r2020 = (disp_r * Float32(0.627404) + disp_g * Float32(0.329283) + disp_b * Float32(0.043313)) * nits_scale
+        var g2020 = (disp_r * Float32(0.069097) + disp_g * Float32(0.919540) + disp_b * Float32(0.011362)) * nits_scale
+        var b2020 = (disp_r * Float32(0.016391) + disp_g * Float32(0.088013) + disp_b * Float32(0.895595)) * nits_scale
+        return Vec3(_pq_oetf_cpu(r2020), _pq_oetf_cpu(g2020), _pq_oetf_cpu(b2020))
+    if cfg.display_mode == AAA_DISPLAY_EXTENDED_SCRGB_FP16:
+        var sc_scale = cfg.paper_white_nits / Float32(80.0)
+        return Vec3(disp_r * sc_scale, disp_g * sc_scale, disp_b * sc_scale)
+    return Vec3(gr, gg, gb)
+
+
+def hdr_composite_ui_paper_white_cpu(
+    scene_encoded: Vec3,
+    ui_srgb: Vec3,
+    ui_alpha: Float32,
+    cfg: HdrDisplayConfig,
+) -> Vec3:
+    """Composites SDR sRGB UI (`ui_srgb`, `ui_alpha`) at `cfg.paper_white_nits` directly over
+    an HDR10 PQ or Extended Linear scRGB FP16 display surface."""
+    var a = max(Float32(0.0), min(Float32(1.0), ui_alpha))
+    var ur = max(Float32(0.0), min(Float32(1.0), ui_srgb.x))
+    var ug = max(Float32(0.0), min(Float32(1.0), ui_srgb.y))
+    var ub = max(Float32(0.0), min(Float32(1.0), ui_srgb.z))
+    # Linearize UI sRGB (~gamma 2.2)
+    var ul_r = ur * ur
+    var ul_g = ug * ug
+    var ul_b = ub * ub
+    var ui_disp = Vec3(ur, ug, ub)
+    if cfg.display_mode == AAA_DISPLAY_EXTENDED_SCRGB_FP16:
+        var pw = cfg.paper_white_nits / Float32(80.0)
+        ui_disp = Vec3(ul_r * pw, ul_g * pw, ul_b * pw)
+    elif cfg.display_mode == AAA_DISPLAY_HDR10_PQ:
+        var ns = cfg.paper_white_nits / Float32(10000.0)
+        var r2020 = (ul_r * Float32(0.627404) + ul_g * Float32(0.329283) + ul_b * Float32(0.043313)) * ns
+        var g2020 = (ul_r * Float32(0.069097) + ul_g * Float32(0.919540) + ul_b * Float32(0.011362)) * ns
+        var b2020 = (ul_r * Float32(0.016391) + ul_g * Float32(0.088013) + ul_b * Float32(0.895595)) * ns
+        ui_disp = Vec3(_pq_oetf_cpu(r2020), _pq_oetf_cpu(g2020), _pq_oetf_cpu(b2020))
+    return scene_encoded * (Float32(1.0) - a) + ui_disp * a

@@ -9,6 +9,15 @@ and Beer-Powder dark-edge self-shadowing.
 from std.math import exp, max, min, sin, sqrt
 from std.memory import bitcast
 from flint.core.math import Vec3
+from flint.render.gpu_tile_sort import (
+    KBUF_LAYER_GLASS,
+    KBUF_LAYER_TRANSLUCENT,
+    KBUF_LAYER_WATER,
+    KBUFFER_MAX_NODES,
+    KBuffer4Pixel,
+    KBufferNode,
+    kbuffer4_tile_resolve_shader,
+)
 from flint.render.spirv import AaaSpirvModule, MODEL_GL_COMPUTE
 from flint.render.aaa_visbuffer import (
     emit_camera_ray,
@@ -477,3 +486,208 @@ def oit_and_6way_volumetric_shader() -> List[UInt32]:
     s.store_float(b_oit, react_off, s.nmax(prev_react, oit_react))
     _ = emit_vec3_cross
     return s.finish()
+
+
+# ============================================================================
+# Flint v6: Rasterized Translucent-Triangle 4-Node K-Buffer OIT Pass
+# ============================================================================
+
+comptime AAA_TRANSLUCENT_TRI_WORDS: Int = 16  # p0(3), p1(3), p2(3), color(3), alpha(1), ior(1), layer_kind(1), pad(1)
+
+
+@fieldwise_init
+struct TranslucentTriangleDesc(Copyable, ImplicitlyCopyable, Movable):
+    """Screen-space / world-space translucent triangle for the 4-node K-buffer OIT pass."""
+    var p0: Vec3
+    var p1: Vec3
+    var p2: Vec3
+    var color: Vec3
+    var alpha: Float32
+    var ior: Float32
+    var layer_kind: UInt32
+
+    def append_words(self, mut out: List[UInt32]):
+        out.append(bitcast[DType.uint32](self.p0.x))
+        out.append(bitcast[DType.uint32](self.p0.y))
+        out.append(bitcast[DType.uint32](self.p0.z))
+        out.append(bitcast[DType.uint32](self.p1.x))
+        out.append(bitcast[DType.uint32](self.p1.y))
+        out.append(bitcast[DType.uint32](self.p1.z))
+        out.append(bitcast[DType.uint32](self.p2.x))
+        out.append(bitcast[DType.uint32](self.p2.y))
+        out.append(bitcast[DType.uint32](self.p2.z))
+        out.append(bitcast[DType.uint32](self.color.x))
+        out.append(bitcast[DType.uint32](self.color.y))
+        out.append(bitcast[DType.uint32](self.color.z))
+        out.append(bitcast[DType.uint32](self.alpha))
+        out.append(bitcast[DType.uint32](self.ior))
+        out.append(self.layer_kind)
+        out.append(UInt32(0))
+
+
+def _edge_fn_2d(ax: Float32, ay: Float32, bx: Float32, by: Float32, px: Float32, py: Float32) -> Float32:
+    return (px - ax) * (by - ay) - (py - ay) * (bx - ax)
+
+
+def eval_translucent_tri_kbuffer4_cpu(
+    px: Float32,
+    py: Float32,
+    opaque_depth: Float32,
+    bg_rgb: Vec3,
+    tris: List[TranslucentTriangleDesc],
+) -> Tuple[Vec3, Float32, Int]:
+    """Rasterizes arbitrary translucent triangles (glass, water, foliage cards, plumes) into a
+    4-node front-to-back depth-sorted `KBuffer4Pixel` and composites over `bg_rgb`.
+    Returns `(final_rgb, final_transmittance, kbuffer_node_count)`.
+    """
+    var kb = KBuffer4Pixel()
+    for i in range(len(tris)):
+        ref tr = tris[i]
+        var area = _edge_fn_2d(tr.p0.x, tr.p0.y, tr.p1.x, tr.p1.y, tr.p2.x, tr.p2.y)
+        if area == Float32(0.0):
+            continue
+        var e0 = _edge_fn_2d(tr.p1.x, tr.p1.y, tr.p2.x, tr.p2.y, px, py)
+        var e1 = _edge_fn_2d(tr.p2.x, tr.p2.y, tr.p0.x, tr.p0.y, px, py)
+        var e2 = _edge_fn_2d(tr.p0.x, tr.p0.y, tr.p1.x, tr.p1.y, px, py)
+        var inside = (
+            (e0 >= Float32(0.0) and e1 >= Float32(0.0) and e2 >= Float32(0.0))
+            if area > Float32(0.0)
+            else (e0 <= Float32(0.0) and e1 <= Float32(0.0) and e2 <= Float32(0.0))
+        )
+        if not inside:
+            continue
+        var inv_a = Float32(1.0) / area
+        var w0 = e0 * inv_a
+        var w1 = e1 * inv_a
+        var w2 = e2 * inv_a
+        var z = w0 * tr.p0.z + w1 * tr.p1.z + w2 * tr.p2.z
+        if z > Float32(0.0) and z < opaque_depth:
+            kb.insert(KBufferNode(z, tr.color.x, tr.color.y, tr.color.z, tr.alpha, tr.ior, tr.layer_kind))
+
+    var comp = kb.composite_over_opaque(bg_rgb.x, bg_rgb.y, bg_rgb.z)
+    return (Vec3(comp[0], comp[1], comp[2]), comp[3], kb.count)
+
+
+def kbuffer_translucent_tri_raster_shader() -> List[UInt32]:
+    """SPIR-V 1.5 compute shader: rasterizes screen-space translucent triangles into per-pixel
+    4-node front-to-back K-buffers (`16` f32 words/pixel) ready for `kbuffer4_tile_resolve_shader()`.
+    Bindings:
+      0 = tris (`AAA_TRANSLUCENT_TRI_WORDS` per tri)
+      1 = hdr_opaque (`8` f32 words/pixel, `[3]=opaque_depth`)
+      2 = kbuf_out (`16` f32 words/pixel: 4 x `(r, g, b, alpha)`)
+    Push[0] = width, Push[1] = height, Push[2] = tri_count.
+    """
+    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=4)
+    var b_tris = s.buffer(0)
+    var b_hdr = s.buffer(1)
+    var b_kbuf = s.buffer(2)
+
+    var px_u = s.invocation_axis(0)
+    var py_u = s.invocation_axis(1)
+    var w = s.push_word(0)
+    var h = s.push_word(1)
+    var tri_cnt = s.push_word(2)
+    s.return_if(s.logical_or(s.uge(px_u, w), s.uge(py_u, h)))
+
+    var px = s.fadd(s.float_from_uint(px_u), s.float(0.5))
+    var py = s.fadd(s.float_from_uint(py_u), s.float(0.5))
+    var pix = s.iadd(s.imul(py_u, w), px_u)
+    var z_op = s.load_float(b_hdr, s.iadd(s.imul(pix, s.uint(8)), s.uint(3)))
+    var z_max = s.select_f(s.fgt(z_op, s.float(0.0)), z_op, s.float(1e20))
+
+    var d0 = s.fvar(s.float(1e30)); var r0 = s.fvar(s.float(0.0)); var g0 = s.fvar(s.float(0.0)); var b0 = s.fvar(s.float(0.0)); var a0 = s.fvar(s.float(0.0))
+    var d1 = s.fvar(s.float(1e30)); var r1 = s.fvar(s.float(0.0)); var g1 = s.fvar(s.float(0.0)); var b1 = s.fvar(s.float(0.0)); var a1 = s.fvar(s.float(0.0))
+    var d2 = s.fvar(s.float(1e30)); var r2 = s.fvar(s.float(0.0)); var g2 = s.fvar(s.float(0.0)); var b2 = s.fvar(s.float(0.0)); var a2 = s.fvar(s.float(0.0))
+    var d3 = s.fvar(s.float(1e30)); var r3 = s.fvar(s.float(0.0)); var g3 = s.fvar(s.float(0.0)); var b3 = s.fvar(s.float(0.0)); var a3 = s.fvar(s.float(0.0))
+
+    var ti = s.uvar(s.uint(0))
+    s.begin_loop()
+    var t_cur = s.load_u(ti)
+    s.break_if(s.uge(t_cur, tri_cnt))
+    var tb = s.imul(t_cur, s.uint(UInt32(AAA_TRANSLUCENT_TRI_WORDS)))
+    var x0 = s.load_float(b_tris, tb)
+    var y0 = s.load_float(b_tris, s.iadd(tb, s.uint(1)))
+    var z0 = s.load_float(b_tris, s.iadd(tb, s.uint(2)))
+    var x1 = s.load_float(b_tris, s.iadd(tb, s.uint(3)))
+    var y1 = s.load_float(b_tris, s.iadd(tb, s.uint(4)))
+    var z1 = s.load_float(b_tris, s.iadd(tb, s.uint(5)))
+    var x2 = s.load_float(b_tris, s.iadd(tb, s.uint(6)))
+    var y2 = s.load_float(b_tris, s.iadd(tb, s.uint(7)))
+    var z2 = s.load_float(b_tris, s.iadd(tb, s.uint(8)))
+
+    var area = s.fsub(s.fmul(s.fsub(x2, x0), s.fsub(y1, y0)), s.fmul(s.fsub(y2, y0), s.fsub(x1, x0)))
+    var e0 = s.fsub(s.fmul(s.fsub(px, x1), s.fsub(y2, y1)), s.fmul(s.fsub(py, y1), s.fsub(x2, x1)))
+    var e1 = s.fsub(s.fmul(s.fsub(px, x2), s.fsub(y0, y2)), s.fmul(s.fsub(py, y2), s.fsub(x0, x2)))
+    var e2 = s.fsub(s.fmul(s.fsub(px, x0), s.fsub(y1, y0)), s.fmul(s.fsub(py, y0), s.fsub(x1, x0)))
+
+    var pos_in = s.logical_and(
+        s.fgt(area, s.float(1e-5)),
+        s.logical_and(s.fge(e0, s.float(0.0)), s.logical_and(s.fge(e1, s.float(0.0)), s.fge(e2, s.float(0.0)))),
+    )
+    s.begin_if(pos_in)
+    var inv_a = s.fdiv(s.float(1.0), area)
+    var z_hit = s.fma(s.fmul(e0, inv_a), z0, s.fma(s.fmul(e1, inv_a), z1, s.fmul(s.fmul(e2, inv_a), z2)))
+    var vis = s.logical_and(s.fgt(z_hit, s.float(0.0)), s.flt(z_hit, z_max))
+    s.begin_if(vis)
+    var cr = s.load_float(b_tris, s.iadd(tb, s.uint(9)))
+    var cg = s.load_float(b_tris, s.iadd(tb, s.uint(10)))
+    var cb = s.load_float(b_tris, s.iadd(tb, s.uint(11)))
+    var ca = s.nclamp(s.load_float(b_tris, s.iadd(tb, s.uint(12))), s.float(0.0), s.float(1.0))
+
+    # Insertion-sort into 4-node short-stack (front-to-back)
+    var cd = s.fvar(z_hit); var vr = s.fvar(cr); var vg = s.fvar(cg); var vb = s.fvar(cb); var va = s.fvar(ca)
+    s.begin_if(s.flt(s.load_f(cd), s.load_f(d0)))
+    var td0 = s.load_f(d0); var tr0 = s.load_f(r0); var tg0 = s.load_f(g0); var tb0 = s.load_f(b0); var ta0 = s.load_f(a0)
+    s.store(d0, s.load_f(cd)); s.store(r0, s.load_f(vr)); s.store(g0, s.load_f(vg)); s.store(b0, s.load_f(vb)); s.store(a0, s.load_f(va))
+    s.store(cd, td0); s.store(vr, tr0); s.store(vg, tg0); s.store(vb, tb0); s.store(va, ta0)
+    s.end_if()
+
+    s.begin_if(s.flt(s.load_f(cd), s.load_f(d1)))
+    var td1 = s.load_f(d1); var tr1 = s.load_f(r1); var tg1 = s.load_f(g1); var tb1 = s.load_f(b1); var ta1 = s.load_f(a1)
+    s.store(d1, s.load_f(cd)); s.store(r1, s.load_f(vr)); s.store(g1, s.load_f(vg)); s.store(b1, s.load_f(vb)); s.store(a1, s.load_f(va))
+    s.store(cd, td1); s.store(vr, tr1); s.store(vg, tg1); s.store(vb, tb1); s.store(va, ta1)
+    s.end_if()
+
+    s.begin_if(s.flt(s.load_f(cd), s.load_f(d2)))
+    var td2 = s.load_f(d2); var tr2 = s.load_f(r2); var tg2 = s.load_f(g2); var tb2 = s.load_f(b2); var ta2 = s.load_f(a2)
+    s.store(d2, s.load_f(cd)); s.store(r2, s.load_f(vr)); s.store(g2, s.load_f(vg)); s.store(b2, s.load_f(vb)); s.store(a2, s.load_f(va))
+    s.store(cd, td2); s.store(vr, tr2); s.store(vg, tg2); s.store(vb, tb2); s.store(va, ta2)
+    s.end_if()
+
+    s.begin_if(s.flt(s.load_f(cd), s.load_f(d3)))
+    s.store(d3, s.load_f(cd)); s.store(r3, s.load_f(vr)); s.store(g3, s.load_f(vg)); s.store(b3, s.load_f(vb)); s.store(a3, s.load_f(va))
+    s.end_if()
+
+    s.end_if()
+    s.end_if()
+
+    s.store(ti, s.iadd(t_cur, s.uint(1)))
+    s.end_loop()
+
+    var kb = s.imul(pix, s.uint(16))
+    s.store_float(b_kbuf, s.iadd(kb, s.uint(0)), s.load_f(r0))
+    s.store_float(b_kbuf, s.iadd(kb, s.uint(1)), s.load_f(g0))
+    s.store_float(b_kbuf, s.iadd(kb, s.uint(2)), s.load_f(b0))
+    s.store_float(b_kbuf, s.iadd(kb, s.uint(3)), s.load_f(a0))
+    s.store_float(b_kbuf, s.iadd(kb, s.uint(4)), s.load_f(r1))
+    s.store_float(b_kbuf, s.iadd(kb, s.uint(5)), s.load_f(g1))
+    s.store_float(b_kbuf, s.iadd(kb, s.uint(6)), s.load_f(b1))
+    s.store_float(b_kbuf, s.iadd(kb, s.uint(7)), s.load_f(a1))
+    s.store_float(b_kbuf, s.iadd(kb, s.uint(8)), s.load_f(r2))
+    s.store_float(b_kbuf, s.iadd(kb, s.uint(9)), s.load_f(g2))
+    s.store_float(b_kbuf, s.iadd(kb, s.uint(10)), s.load_f(b2))
+    s.store_float(b_kbuf, s.iadd(kb, s.uint(11)), s.load_f(a2))
+    s.store_float(b_kbuf, s.iadd(kb, s.uint(12)), s.load_f(r3))
+    s.store_float(b_kbuf, s.iadd(kb, s.uint(13)), s.load_f(g3))
+    s.store_float(b_kbuf, s.iadd(kb, s.uint(14)), s.load_f(b3))
+    s.store_float(b_kbuf, s.iadd(kb, s.uint(15)), s.load_f(a3))
+    _ = KBUF_LAYER_GLASS
+    _ = KBUF_LAYER_TRANSLUCENT
+    _ = KBUF_LAYER_WATER
+    _ = KBUFFER_MAX_NODES
+    return s.finish()
+
+
+def kbuffer_translucent_tri_resolve_shader() -> List[UInt32]:
+    """Resolves per-pixel 4-node K-buffers written by `kbuffer_translucent_tri_raster_shader()`."""
+    return kbuffer4_tile_resolve_shader()

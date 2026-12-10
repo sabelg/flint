@@ -473,8 +473,8 @@ struct SurfaceShader(Copyable, Movable):
         )
         return dsl.finish()
 
-    def compile_ir(self) -> ShaderIrGraph:
-        """Captures this `SurfaceShader` into clean, inspectable structured SSA IR without Vulkan VisBuffer boilerplate."""
+    def compile_ir(self, optimize: Bool = True) -> ShaderIrGraph:
+        """Captures this `SurfaceShader` into clean, optimized `ShaderIrGraph` v2 without dead input/param bloat."""
         var dsl = ShaderDsl(
             MODEL_GL_COMPUTE,
             group_width=8,
@@ -589,6 +589,11 @@ struct SurfaceShader(Copyable, Movable):
 
         var ir = dsl.build_ir(self.name, outs)
         ir.uses_wpo = raw_has_wpo
+        ir.stage_meta.shading_model = self.shading_model
+        if optimize:
+            _ = ir.optimize_ir()
+        else:
+            ir.rebuild_blocks()
         return ir^
 
     def extract_params(self) -> ShaderParamBlock:

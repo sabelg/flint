@@ -51,6 +51,12 @@ from flint.render.shader_dsl import (
     sqrt_f,
 )
 from flint.render.aaa_visbuffer import AAA_ORTHO_HEIGHT_WORD, AAA_PUSH_WORDS
+from flint.render.gpu_tile_sort import (
+    TILE_SORT_EARLY_OUT_T,
+    pack_tile_depth_key,
+    quantize_depth_u16,
+    tile_binned_radix_sort_cpu,
+)
 
 # ---------------------------------------------------------------------------
 # Constants & Dedicated Non-Colliding 3DGS Descriptor Layout
@@ -1816,3 +1822,313 @@ def gs3d_raster_shader() -> List[UInt32]:
     dsl.end_if()
 
     return dsl.finish()
+
+
+# ============================================================================
+# Flint v6: Compressed SH16 Packing & Tile-Binned 100K+ Front-to-Back 3DGS
+# ============================================================================
+
+comptime GS3D_SH16_GPU_WORDS: Int = 36        # 144 B/splat vs 240 B/splat (40% VRAM savings!)
+comptime GS3D_V6_DEFAULT_CAPACITY: Int = 131072  # 128K+ default tile-binned capacity
+comptime GS3D_SH16_RANGE: Float32 = 4.0       # Quantization range [-4.0, +4.0] -> 16-bit snorm
+
+
+@always_inline
+def pack_sh_q16_pair(a: Float32, b: Float32) -> UInt32:
+    """Packs two SH coefficients in `[-4, +4]` into two 16-bit signed fixed-point lanes (32 bits total)."""
+    var ca = max(Float32(-GS3D_SH16_RANGE), min(Float32(GS3D_SH16_RANGE), a))
+    var cb = max(Float32(-GS3D_SH16_RANGE), min(Float32(GS3D_SH16_RANGE), b))
+    var qa = Int(ca * (Float32(32767.0) / GS3D_SH16_RANGE) + (Float32(0.5) if ca >= Float32(0.0) else Float32(-0.5)))
+    var qb = Int(cb * (Float32(32767.0) / GS3D_SH16_RANGE) + (Float32(0.5) if cb >= Float32(0.0) else Float32(-0.5)))
+    var ua = UInt32(qa & 0xFFFF)
+    var ub = UInt32(qb & 0xFFFF)
+    return ua | (ub << UInt32(16))
+
+
+@always_inline
+def unpack_sh_q16_pair(word: UInt32) -> Tuple[Float32, Float32]:
+    """Unpacks two quantized 16-bit SH coefficients packed by `pack_sh_q16_pair`."""
+    var lo = Int(word & UInt32(0xFFFF))
+    if lo >= 32768:
+        lo -= 65536
+    var hi = Int((word >> UInt32(16)) & UInt32(0xFFFF))
+    if hi >= 32768:
+        hi -= 65536
+    var scale = GS3D_SH16_RANGE / Float32(32767.0)
+    return (Float32(lo) * scale, Float32(hi) * scale)
+
+
+def pack_splat_sh16(splat: GaussianSplat3D) -> List[UInt32]:
+    """Packs a `GaussianSplat3D` into `GS3D_SH16_GPU_WORDS = 36` words (144 B vs 240 B uncompressed).
+    Layout:
+      [0..2]: pos.xyz (f32), [3]: opacity (f32),
+      [4..5]: rot.xy & rot.zw (q16x2 in [-1, 1] scaled by 1/4 range),
+      [6..8]: scale.xyz (f32), [9]: sh_degree (u32),
+      [10..12]: sh_dc.rgb (f32),
+      [13..35]: 45 SH rest floats packed into 23 `q16x2` words.
+    """
+    var out = List[UInt32](capacity=GS3D_SH16_GPU_WORDS)
+    out.append(bitcast[DType.uint32](splat.pos.x))
+    out.append(bitcast[DType.uint32](splat.pos.y))
+    out.append(bitcast[DType.uint32](splat.pos.z))
+    out.append(bitcast[DType.uint32](splat.opacity))
+    out.append(pack_sh_q16_pair(splat.rot.x, splat.rot.y))
+    out.append(pack_sh_q16_pair(splat.rot.z, splat.rot.w))
+    out.append(bitcast[DType.uint32](splat.scale.x))
+    out.append(bitcast[DType.uint32](splat.scale.y))
+    out.append(bitcast[DType.uint32](splat.scale.z))
+    out.append(UInt32(max(0, min(3, splat.sh_degree))))
+    out.append(bitcast[DType.uint32](splat.sh_dc.x))
+    out.append(bitcast[DType.uint32](splat.sh_dc.y))
+    out.append(bitcast[DType.uint32](splat.sh_dc.z))
+    for p in range(23):
+        var i0 = p * 2
+        var i1 = i0 + 1
+        var v0 = splat.sh_rest[i0] if i0 < GS3D_SH_REST_FLOATS else Float32(0.0)
+        var v1 = splat.sh_rest[i1] if i1 < GS3D_SH_REST_FLOATS else Float32(0.0)
+        out.append(pack_sh_q16_pair(v0, v1))
+    return out^
+
+
+def unpack_splat_sh16(words: List[UInt32], offset: Int = 0) -> GaussianSplat3D:
+    """Decodes a `GaussianSplat3D` from `GS3D_SH16_GPU_WORDS` packed words."""
+    var rxy = unpack_sh_q16_pair(words[offset + 4])
+    var rzw = unpack_sh_q16_pair(words[offset + 5])
+    var sh_r = ShRest45(Float32(0.0))
+    for p in range(23):
+        var pair = unpack_sh_q16_pair(words[offset + 13 + p])
+        var i0 = p * 2
+        var i1 = i0 + 1
+        if i0 < GS3D_SH_REST_FLOATS:
+            sh_r[i0] = pair[0]
+        if i1 < GS3D_SH_REST_FLOATS:
+            sh_r[i1] = pair[1]
+    return GaussianSplat3D(
+        pos=Vec3(
+            bitcast[DType.float32](words[offset + 0]),
+            bitcast[DType.float32](words[offset + 1]),
+            bitcast[DType.float32](words[offset + 2]),
+        ),
+        scale=Vec3(
+            bitcast[DType.float32](words[offset + 6]),
+            bitcast[DType.float32](words[offset + 7]),
+            bitcast[DType.float32](words[offset + 8]),
+        ),
+        rot=Quat(rxy[0], rxy[1], rzw[0], rzw[1]).normalized(),
+        opacity=bitcast[DType.float32](words[offset + 3]),
+        sh_dc=Vec3(
+            bitcast[DType.float32](words[offset + 10]),
+            bitcast[DType.float32](words[offset + 11]),
+            bitcast[DType.float32](words[offset + 12]),
+        ),
+        sh_rest=sh_r,
+        sh_degree=Int(words[offset + 9]),
+    )
+
+
+def gs3d_tile_count_and_expand_shader() -> List[UInt32]:
+    """SPIR-V 1.5 compute shader: emits per-splat `(tile_id, front_to_back_depth16)` keys
+    using Blelloch-scanned `tile_offsets[vis_idx]` so `100K+` splats scatter in `O(1)` per tile touch.
+    Bindings:
+      0 = proj (`GS3D_PROJ_WORDS` per visible splat; `[9]=z_view, [10..13]=min_tx,min_ty,max_tx,max_ty`)
+      1 = tile_offsets (`u32[vis_n]` exclusive Blelloch prefix sum of tile-touch counts)
+      2 = keys_out (`u32[]` packed `(tile_id << 16) | depth16`)
+      3 = vals_out (`u32[]` visible splat index)
+    Push[0] = vis_n, Push[1] = tiles_x, Push[2] = max_expanded_keys, Push[3] = z_far_bits.
+    """
+    var dsl = ShaderDsl(MODEL_GL_COMPUTE, group_width=256, group_height=1, push_words=4)
+    var b_proj = dsl.buffer(0)
+    var b_off = dsl.buffer(1)
+    var b_keys = dsl.buffer(2)
+    var b_vals = dsl.buffer(3)
+
+    var gid = dsl.global_id_x()
+    var vis_n = dsl.push_u32(0)
+    var tiles_x = dsl.push_u32(1)
+    var max_keys = dsl.push_u32(2)
+    var z_far = max_f(dsl.push_f32(3), Float32(1.0))
+    dsl.return_if(gid.ge(vis_n))
+
+    var pb = gid * UInt32(GS3D_PROJ_WORDS)
+    var z_view = b_proj.load_f32(pb + UInt32(9))
+    var min_tx = b_proj.load_u32(pb + UInt32(10))
+    var min_ty = b_proj.load_u32(pb + UInt32(11))
+    var max_tx = b_proj.load_u32(pb + UInt32(12))
+    var max_ty = b_proj.load_u32(pb + UInt32(13))
+
+    var z_norm = clamp_f(z_view / z_far, Float32(0.0), Float32(1.0))
+    var d16_raw = GpuU32(dsl.mod_addr, dsl.raw_module()[].uint_from_float((z_norm * dsl.f32(65535.0)).id))
+    var d16 = d16_raw & UInt32(0xFFFF)
+
+    var cursor = dsl.var_u32(b_off.load_u32(gid))
+    var ty = dsl.var_u32(min_ty)
+    dsl.begin_loop()
+    var ty_c = ty.get()
+    dsl.break_if(max_ty.lt(ty_c))
+    var tx = dsl.var_u32(min_tx)
+    dsl.begin_loop()
+    var tx_c = tx.get()
+    dsl.break_if(max_tx.lt(tx_c))
+    var dst = cursor.get()
+    dsl.if_then(dst.lt(max_keys))
+    var tile_id = ty_c * tiles_x + tx_c
+    var key = ((tile_id & UInt32(0xFFFF)) << UInt32(16)) | d16
+    b_keys.store_u32(dst, key)
+    b_vals.store_u32(dst, gid)
+    dsl.end_if()
+    cursor.set(dst + UInt32(1))
+    tx.set(tx_c + UInt32(1))
+    dsl.end_loop()
+    ty.set(ty_c + UInt32(1))
+    dsl.end_loop()
+    return dsl.finish()
+
+
+def gs3d_tile_binned_raster_shader() -> List[UInt32]:
+    """Flint v6 tile-binned 16x16 3DGS compute rasterizer (`O(tile_splats)` per tile, NOT `O(vis_n)`!).
+    Streams ONLY the splats in `tile_ranges[tile_id] = [start, end)` front-to-back with early
+    transmittance termination (`T < 0.004`), depth-interleaved against the opaque scene Z.
+    Bindings:
+      0 = proj (`GS3D_PROJ_WORDS` per splat), 1 = sorted_vals (`u32[]`),
+      2 = tile_ranges (`u32[num_tiles * 2]`), 3 = hdr_out (`8` f32 words/pixel).
+    Push[0] = width, Push[1] = height, Push[2] = tiles_x.
+    """
+    var dsl = ShaderDsl(MODEL_GL_COMPUTE, group_width=GS3D_TILE_SIZE, group_height=GS3D_TILE_SIZE, push_words=4)
+    var b_proj = dsl.buffer(0)
+    var b_vals = dsl.buffer(1)
+    var b_ranges = dsl.buffer(2)
+    var b_hdr = dsl.buffer(3)
+
+    var px = dsl.global_id_x()
+    var py = dsl.global_id_y()
+    var w = dsl.push_u32(0)
+    var h = dsl.push_u32(1)
+    var tiles_x = dsl.push_u32(2)
+    var active = px.lt(w) & py.lt(h)
+    dsl.return_if(~active)
+
+    var tx = px >> UInt32(4)
+    var ty = py >> UInt32(4)
+    var tile_id = ty * tiles_x + tx
+    var r_start = b_ranges.load_u32(tile_id * UInt32(2))
+    var r_end = b_ranges.load_u32(tile_id * UInt32(2) + UInt32(1))
+    dsl.return_if(r_start.ge(r_end))
+
+    var pix = py * w + px
+    var hdr_base = pix * UInt32(8)
+    var bg_r = b_hdr.load_f32(hdr_base + UInt32(0))
+    var bg_g = b_hdr.load_f32(hdr_base + UInt32(1))
+    var bg_b = b_hdr.load_f32(hdr_base + UInt32(2))
+    var z_scene = b_hdr.load_f32(hdr_base + UInt32(3))
+    var has_z = z_scene.gt(Float32(0.0)) & z_scene.lt(Float32(1e15))
+
+    var px_c = px.to_f32() + dsl.f32(0.5)
+    var py_c = py.to_f32() + dsl.f32(0.5)
+    var acc_r = dsl.var_f32(dsl.f32(0.0))
+    var acc_g = dsl.var_f32(dsl.f32(0.0))
+    var acc_b = dsl.var_f32(dsl.f32(0.0))
+    var T = dsl.var_f32(dsl.f32(1.0))
+
+    var idx = dsl.var_u32(r_start)
+    dsl.begin_loop()
+    var cur = idx.get()
+    dsl.break_if(cur.ge(r_end))
+    var t_val = T.get()
+    # Front-to-back early ray termination when transmittance drops below 0.004!
+    dsl.break_if(t_val.lt(Float32(TILE_SORT_EARLY_OUT_T)))
+
+    var splat_idx = b_vals.load_u32(cur)
+    var pb = splat_idx * UInt32(GS3D_PROJ_WORDS)
+    var z_splat = b_proj.load_f32(pb + UInt32(9))
+    var occluded = has_z & z_splat.ge(z_scene)
+    dsl.if_then(~occluded)
+    var mx = b_proj.load_f32(pb + UInt32(0))
+    var my = b_proj.load_f32(pb + UInt32(1))
+    var cxx = b_proj.load_f32(pb + UInt32(2))
+    var cxy = b_proj.load_f32(pb + UInt32(3))
+    var cyy = b_proj.load_f32(pb + UInt32(4))
+    var dx = px_c - mx
+    var dy = py_c - my
+    var power = dsl.f32(-0.5) * (cxx * dx * dx + dsl.f32(2.0) * cxy * dx * dy + cyy * dy * dy)
+    dsl.if_then(power.le(Float32(0.0)) & power.gt(Float32(-4.5)))
+    var op = b_proj.load_f32(pb + UInt32(8))
+    var alpha = min_f(op * exp2_f(power * dsl.f32(1.44269504)), Float32(0.99))
+    dsl.if_then(alpha.gt(Float32(0.0039)))
+    var sr = b_proj.load_f32(pb + UInt32(5))
+    var sg = b_proj.load_f32(pb + UInt32(6))
+    var sb = b_proj.load_f32(pb + UInt32(7))
+    var wt = t_val * alpha
+    acc_r.set(acc_r.get() + wt * sr)
+    acc_g.set(acc_g.get() + wt * sg)
+    acc_b.set(acc_b.get() + wt * sb)
+    T.set(t_val * (dsl.f32(1.0) - alpha))
+    dsl.end_if()
+    dsl.end_if()
+    dsl.end_if()
+    idx.set(cur + UInt32(1))
+    dsl.end_loop()
+
+    var t_final = T.get()
+    b_hdr.store_f32(hdr_base + UInt32(0), acc_r.get() + t_final * bg_r)
+    b_hdr.store_f32(hdr_base + UInt32(1), acc_g.get() + t_final * bg_g)
+    b_hdr.store_f32(hdr_base + UInt32(2), acc_b.get() + t_final * bg_b)
+    return dsl.finish()
+
+
+@fieldwise_init
+struct Gs3dTileBinResult(Copyable, Movable):
+    """Summary of CPU/GPU tile-binned 3DGS sort & early-out verification."""
+    var splat_count: Int
+    var expanded_key_count: Int
+    var non_empty_tiles: Int
+    var max_splats_in_tile: Int
+    var sorted_monotonic: Bool
+    var early_out_steps: Int
+
+
+def gs3d_tile_bin_and_sort_cpu(
+    tile_ids: List[UInt32],
+    depths: List[Float32],
+    num_tiles: Int,
+    z_far: Float32 = 100.0,
+) -> Gs3dTileBinResult:
+    """Bins and front-to-back sorts `N` splat tile-touches (100K+ scale) via `tile_binned_radix_sort_cpu`,
+    verifying monotonic `(tile_id, depth16)` ordering and front-to-back `T < 0.004` early termination."""
+    var n = min(len(tile_ids), len(depths))
+    var keys = List[UInt32](capacity=n)
+    var vals = List[UInt32](capacity=n)
+    for i in range(n):
+        var d16 = quantize_depth_u16(depths[i], Float32(0.05), z_far, front_to_back=True)
+        keys.append(pack_tile_depth_key(tile_ids[i], d16))
+        vals.append(UInt32(i))
+
+    var sorted = tile_binned_radix_sort_cpu(keys, vals, num_tiles)
+    ref sk = sorted[0]
+    ref starts = sorted[2]
+    ref ends = sorted[3]
+
+    var monotonic = True
+    for i in range(1, len(sk)):
+        if sk[i] < sk[i - 1]:
+            monotonic = False
+            break
+
+    var non_empty = 0
+    var max_in_tile = 0
+    for t in range(len(starts)):
+        var cnt = Int(ends[t]) - Int(starts[t])
+        if cnt > 0:
+            non_empty += 1
+            if cnt > max_in_tile:
+                max_in_tile = cnt
+
+    # Verify early-out step count for opaque front-to-back stack (alpha=0.5 per splat -> 8 splats hits T<0.004)
+    var T = Float32(1.0)
+    var steps = 0
+    for _ in range(max_in_tile):
+        if T < TILE_SORT_EARLY_OUT_T:
+            break
+        T *= Float32(0.5)
+        steps += 1
+
+    return Gs3dTileBinResult(n, len(sk), non_empty, max_in_tile, monotonic, steps)

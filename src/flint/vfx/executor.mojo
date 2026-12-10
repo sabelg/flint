@@ -18,9 +18,20 @@ from flint.render.aaa_clustered_lights import AAA_LIGHT_POINT, AaaClusterLight
 from flint.render.aaa_gpu_particles import (
     AAA_MAX_PARTICLE_EMITTERS,
     AaaParticleEmitter,
+    GpuMeshParticleInstance,
+    GpuRibbonStripDesc,
+    GpuSubEmitterRing,
+    GpuSubEmitterTrigger,
     PARTICLE_FLAG_ADDITIVE,
+    PARTICLE_FLAG_DEPTH_SORTED,
+    PARTICLE_FLAG_FLIPBOOK,
     PARTICLE_FLAG_LIT,
     PARTICLE_FLAG_STRETCH,
+    PARTICLE_FLAG_SUB_EMITTER,
+    VFX_FLIPBOOK_SLOT_NONE,
+    VFX_GPU_CARRIER_MESH,
+    VFX_GPU_CARRIER_SPRITE,
+    VFX_GPU_CARRIER_STRIP,
 )
 from flint.render.material_graph import GpuDecalVolume
 from flint.vfx.asset_bank import VfxAssetBank
@@ -39,7 +50,9 @@ from flint.vfx.effect_tree import (
     VFX_RATE_BURST,
     VFX_RATE_EVENT_DRIVEN,
     VFX_RATE_PERIODIC_BURST,
+    VFX_REL_EMITS,
     VFX_REL_ILLUMINATES,
+    VFX_REL_SPAWNS,
     VFX_REL_TRIGGERS,
     VFX_ROLE_LIGHT_SOURCE,
     VFX_SPAWN_ARC_CIRCLE,
@@ -71,6 +84,9 @@ struct VfxDegradationReport(Copyable, Movable):
     var executable: Bool
     var active_elements: Int
     var emitters_emitted: Int
+    var strips_emitted: Int
+    var meshes_emitted: Int
+    var sub_emitters_emitted: Int
     var lights_emitted: Int
     var decals_emitted: Int
     var screen_effects_applied: Int
@@ -80,6 +96,9 @@ struct VfxDegradationReport(Copyable, Movable):
         self.executable = True
         self.active_elements = 0
         self.emitters_emitted = 0
+        self.strips_emitted = 0
+        self.meshes_emitted = 0
+        self.sub_emitters_emitted = 0
         self.lights_emitted = 0
         self.decals_emitted = 0
         self.screen_effects_applied = 0
@@ -89,6 +108,9 @@ struct VfxDegradationReport(Copyable, Movable):
         self.executable = copy.executable
         self.active_elements = copy.active_elements
         self.emitters_emitted = copy.emitters_emitted
+        self.strips_emitted = copy.strips_emitted
+        self.meshes_emitted = copy.meshes_emitted
+        self.sub_emitters_emitted = copy.sub_emitters_emitted
         self.lights_emitted = copy.lights_emitted
         self.decals_emitted = copy.decals_emitted
         self.screen_effects_applied = copy.screen_effects_applied
@@ -148,6 +170,9 @@ struct VfxScreenFrame(Copyable, ImplicitlyCopyable, Movable):
 
 struct VfxCompiledFrame(Copyable, Movable):
     var emitters: List[AaaParticleEmitter]
+    var ribbon_strips: List[GpuRibbonStripDesc]
+    var mesh_instances: List[GpuMeshParticleInstance]
+    var sub_emitter_ring: GpuSubEmitterRing
     var lights: List[AaaClusterLight]
     var decals: List[GpuDecalVolume]
     var screen: VfxScreenFrame
@@ -155,6 +180,9 @@ struct VfxCompiledFrame(Copyable, Movable):
 
     def __init__(out self):
         self.emitters = List[AaaParticleEmitter]()
+        self.ribbon_strips = List[GpuRibbonStripDesc]()
+        self.mesh_instances = List[GpuMeshParticleInstance]()
+        self.sub_emitter_ring = GpuSubEmitterRing()
         self.lights = List[AaaClusterLight]()
         self.decals = List[GpuDecalVolume]()
         self.screen = VfxScreenFrame()
@@ -162,6 +190,9 @@ struct VfxCompiledFrame(Copyable, Movable):
 
     def __init__(out self, *, copy: Self):
         self.emitters = copy.emitters.copy()
+        self.ribbon_strips = copy.ribbon_strips.copy()
+        self.mesh_instances = copy.mesh_instances.copy()
+        self.sub_emitter_ring = copy.sub_emitter_ring.copy()
         self.lights = copy.lights.copy()
         self.decals = copy.decals.copy()
         self.screen = copy.screen
@@ -301,26 +332,84 @@ def execute_effect_tree(
             frame.report.decals_emitted += 1
             continue
 
-        # 4. Particle / Strip / Mesh / Volume -> Native `AaaParticleEmitter`
-        if el.carrier == VFX_CARRIER_MESH or el.carrier == VFX_CARRIER_VOLUME:
+        # 4. Multi-carrier GPU VFX lowering (`STRIP` -> ribbon strips, `MESH` -> instanced meshes,
+        #    `BILLBOARD` -> tile-sorted flipbook sprite emitters, `VOLUME` -> logged degradation proxy)
+        if el.carrier == VFX_CARRIER_VOLUME:
             frame.report.record_degradation(
-                el.id, "carrier", "approximated mesh/volume carrier via GPU particle proxy"
+                el.id, "carrier", "approximated volume carrier via GPU particle proxy"
             )
         var resolved = bank.resolve(el.asset_ref)
         if not resolved.found:
             frame.report.record_degradation(el.id, "asset_ref", "unknown bank class '" + resolved.asset_class + "', fallback glow_point")
 
-        var flags = resolved.particle_flags
+        var vel = q.rotate(el.velocity * sc)
+        var eff_count = max(1, Int(Float32(el.spawn_count) * w + Float32(0.5)))
+        if el.spawn_rate_mode == VFX_RATE_BURST and t > el.envelope.t_start + max(Float32(0.05), el.envelope.d_appear):
+            eff_count = max(1, eff_count // 4)
+        elif el.spawn_rate_mode == VFX_RATE_PERIODIC_BURST:
+            var pulse = abs(sin(t * Float32(6.28318)))
+            eff_count = max(1, Int(Float32(eff_count) * (Float32(0.25) + Float32(0.75) * pulse)))
+
+        # 4a. True connected ribbon strip carrier (`VFX_CARRIER_STRIP` / `VFX_KIND_PARTICLE_STRIP`)
+        var is_strip = el.kind == VFX_KIND_PARTICLE_STRIP or el.carrier == VFX_CARRIER_STRIP
+        if is_strip:
+            var strip = GpuRibbonStripDesc(
+                element_id=el.id,
+                origin=pos,
+                velocity=vel,
+                width_start=max(Float32(0.01), el.size_start * resolved.size_scale * sc),
+                width_end=max(Float32(0.005), el.size_end * resolved.size_scale * sc),
+                segment_count=max(4, min(64, eff_count)),
+                color_start=el.color_start * max(Float32(0.25), el.emissive_boost),
+                color_end=el.color_end * max(Float32(0.25), el.emissive_boost * Float32(0.5)),
+                alpha=max(Float32(0.0), min(Float32(1.0), el.alpha_start * w)),
+                flipbook_tex_slot=UInt32(resolved.decal_slot) if resolved.decal_slot != 0xFFFF else VFX_FLIPBOOK_SLOT_NONE,
+                flipbook_cols=UInt32(4),
+                flipbook_rows=UInt32(1),
+                additive=(el.blend == VFX_BLEND_ADDITIVE),
+            )
+            frame.ribbon_strips.append(strip^)
+            frame.report.strips_emitted += 1
+
+        # 4b. True instanced GPU mesh particle carrier (`VFX_CARRIER_MESH`) — zero degradation!
+        if el.carrier == VFX_CARRIER_MESH:
+            var m_inst = GpuMeshParticleInstance(
+                element_id=el.id,
+                origin=pos,
+                velocity=vel,
+                scale_start=max(Float32(0.01), el.size_start * resolved.size_scale * sc),
+                scale_end=max(Float32(0.005), el.size_end * resolved.size_scale * sc),
+                instance_count=eff_count,
+                mesh_asset_class=resolved.asset_class,
+                spawn_topology=UInt32(max(0, el.spawn_topology)),
+                color=el.color_start,
+                emissive_boost=el.emissive_boost,
+                lifetime=el.lifetime,
+            )
+            frame.mesh_instances.append(m_inst^)
+            frame.report.meshes_emitted += 1
+
+        var flags = resolved.particle_flags | PARTICLE_FLAG_DEPTH_SORTED
         if el.blend == VFX_BLEND_ADDITIVE:
             flags |= PARTICLE_FLAG_ADDITIVE
         elif el.blend == VFX_BLEND_ALPHA:
             flags = flags & ~PARTICLE_FLAG_ADDITIVE
         if el.lit:
             flags |= PARTICLE_FLAG_LIT
-        if el.kind == VFX_KIND_PARTICLE_STRIP or el.carrier == VFX_CARRIER_STRIP:
+        if is_strip:
             flags |= PARTICLE_FLAG_STRETCH
+        if _has_tech(el.appearance_techniques, "flipbook") or _has_tech(el.appearance_techniques, "uv_scroll"):
+            flags |= PARTICLE_FLAG_FLIPBOOK
 
-        var vel = q.rotate(el.velocity * sc)
+        var has_sub_rel = False
+        for ri in range(len(tree.relations)):
+            ref rel = tree.relations[ri]
+            if rel.src_id == el.id and (rel.rel_type == VFX_REL_EMITS or rel.rel_type == VFX_REL_SPAWNS):
+                has_sub_rel = True
+                break
+        if has_sub_rel:
+            flags |= PARTICLE_FLAG_SUB_EMITTER
+
         var spread = el.velocity_spread * sc
         if _has_tech(el.motion_techniques, "turbulence"):
             spread += max(Float32(0.5), el.turbulence_strength * sc)
@@ -331,17 +420,15 @@ def execute_effect_tree(
         elif el.spawn_topology == VFX_SPAWN_CONE:
             vel = vel * Float32(1.25)
 
-        var eff_count = max(1, Int(Float32(el.spawn_count) * w + Float32(0.5)))
-        if el.spawn_rate_mode == VFX_RATE_BURST and t > el.envelope.t_start + max(Float32(0.05), el.envelope.d_appear):
-            eff_count = max(1, eff_count // 4)
-        elif el.spawn_rate_mode == VFX_RATE_PERIODIC_BURST:
-            var pulse = abs(sin(t * Float32(6.28318)))
-            eff_count = max(1, Int(Float32(eff_count) * (Float32(0.25) + Float32(0.75) * pulse)))
-
         if len(frame.emitters) >= AAA_MAX_PARTICLE_EMITTERS:
             frame.report.record_degradation(el.id, "emitters", "clamped at 64 GPU particle emitter cap")
             continue
 
+        var gpu_carrier = VFX_GPU_CARRIER_MESH if el.carrier == VFX_CARRIER_MESH else (
+            VFX_GPU_CARRIER_STRIP if is_strip else VFX_GPU_CARRIER_SPRITE
+        )
+        var fb_cols = UInt32(4) if (flags & PARTICLE_FLAG_FLIPBOOK) != 0 else UInt32(1)
+        var fb_rows = UInt32(4) if (flags & PARTICLE_FLAG_FLIPBOOK) != 0 else UInt32(1)
         var em = AaaParticleEmitter(
             origin=pos,
             velocity=vel,
@@ -359,14 +446,40 @@ def execute_effect_tree(
             alpha=max(Float32(0.0), min(Float32(1.0), el.alpha_start * w)),
             end_alpha=max(Float32(0.0), min(Float32(1.0), el.alpha_end * w)),
             flags=flags,
+            carrier_kind=gpu_carrier,
+            spawn_topology=UInt32(max(0, el.spawn_topology)),
+            flipbook_tex_slot=UInt32(resolved.decal_slot) if resolved.decal_slot != 0xFFFF else VFX_FLIPBOOK_SLOT_NONE,
+            flipbook_cols=fb_cols,
+            flipbook_rows=fb_rows,
+            strip_width=max(Float32(0.01), el.size_start * resolved.size_scale * sc),
         )
         frame.emitters.append(em^)
         frame.report.emitters_emitted += 1
 
-    # Also honor `illuminates` relations if no dedicated light was emitted
+    # 5. Realize `VFX_REL_EMITS` / `VFX_REL_SPAWNS` into GPU sub-emitter ring triggers
     for ri in range(len(tree.relations)):
         ref r = tree.relations[ri]
-        if r.rel_type == VFX_REL_ILLUMINATES and frame.report.lights_emitted == 0:
+        if r.rel_type == VFX_REL_EMITS or r.rel_type == VFX_REL_SPAWNS:
+            var si = tree.find_element(r.src_id)
+            var di = tree.find_element(r.dst_id)
+            if si >= 0 and di >= 0 and env_weights[si] > Float32(0.05):
+                ref src_el = tree.elements[si]
+                ref dst_el = tree.elements[di]
+                var s_pos = world_origin + q.rotate(src_el.offset * sc)
+                var s_vel = q.rotate(dst_el.velocity * sc)
+                frame.sub_emitter_ring.push(
+                    GpuSubEmitterTrigger(
+                        src_el.id,
+                        dst_el.id,
+                        r.rel_type,
+                        s_pos,
+                        s_vel,
+                        max(1, dst_el.spawn_count),
+                        env_weights[si],
+                    )
+                )
+                frame.report.sub_emitters_emitted += 1
+        elif r.rel_type == VFX_REL_ILLUMINATES and frame.report.lights_emitted == 0:
             var si = tree.find_element(r.src_id)
             if si >= 0 and env_weights[si] > Float32(0.05):
                 ref src_el = tree.elements[si]
