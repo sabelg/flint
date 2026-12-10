@@ -1,6 +1,6 @@
 // Runtime instances share the gallery's WebGL passes, picking and context restore.
 function createFlintModels(meshes, images, scene, invalidate) {
-  const instances=new Set();
+  const instances=new Set(), sharedAssets=new WeakMap();
   let serial=0;
   const identity=flintModelMatrix();
   const finiteVector=(a,n)=>a && a.length===n && Array.from(a).every(Number.isFinite);
@@ -11,7 +11,10 @@ function createFlintModels(meshes, images, scene, invalidate) {
       throw Error("Choose a GLB file smaller than 128 MiB");
     const buffer=typeof file.arrayBuffer==="function"?await file.arrayBuffer():
       ArrayBuffer.isView(file)?file.buffer.slice(file.byteOffset,file.byteOffset+file.byteLength):file;
-    const asset=parseFlintGLB(buffer),{doc,data,bytesAt}=asset,graph=flintModelGraph(asset);
+    const share=options.shareGeometry && !options.progressiveTextures;
+    const asset=(share && sharedAssets.get(buffer)) || parseFlintGLB(buffer);
+    if(share)sharedAssets.set(buffer,asset);
+    const {doc,data,bytesAt}=asset,graph=flintModelGraph(asset);
     const name=options.name||"Imported model "+(++serial);
     if(typeof name!=="string" || !name.trim())throw Error("A model needs a name");
     const parts=[],textures=[],textureSlots=new Map(),bind=graph.pose(null,0);
@@ -145,7 +148,7 @@ function createFlintModels(meshes, images, scene, invalidate) {
           else for(let i=0;i<bindings.length;i++)maps[i]=await mapSlot(bindings[i]);
           const preview=options.progressiveTextures && count>=4096 && owner.skin===undefined && !primitive.targets?.length
             ? flintDistantMesh({source,vertices:count}) : null;
-          const draw=meshes.importMesh(preview?.source||source),part={draw,node,base,targets:[]};parts.push(part);
+          const draw=meshes.importMesh(preview?.source||source,share && owner.skin===undefined && !primitive.targets?.length ? primitive : null),part={draw,node,base,targets:[]};parts.push(part);
           if(preview)pendingGeometry.push({handle:draw.handle,source});
           const coat=mat.extensions?.KHR_materials_clearcoat;
           Object.assign(draw,{names:[name],color:color.slice(0,3),emission:mat.emissiveFactor||[0,0,0],
@@ -154,6 +157,8 @@ function createFlintModels(meshes, images, scene, invalidate) {
             sheen:[...(mat.extensions?.KHR_materials_sheen?.sheenColorFactor||[0,0,0]),mat.extensions?.KHR_materials_sheen?.sheenRoughnessFactor??0],
             occlusionStrength:mat.occlusionTexture?(mat.occlusionTexture.strength??1):0,
             maps,uvMask:bindings.reduce((v,m,k)=>v|((m?.texCoord===1?1:0)<<k),0),blend:mat.alphaMode==="BLEND"?1:0});
+          part.materialName=mat.name;
+          part.authoredSurface=draw.surface.slice();
           if(owner.skin!==undefined){
             const skin=doc.skins?.[owner.skin];if(!skin?.joints.length||skin.joints.some(j=>!bind.world[j]))throw Error("Invalid skin skeleton");
             part.skin = skin;
@@ -233,6 +238,18 @@ function createFlintModels(meshes, images, scene, invalidate) {
         name,clips:Object.freeze(graph.clips.map(c=>c.name)),
         size:Object.freeze(high.map((v,i)=>(v-low[i])*scale)),
         handles:Object.freeze(parts.map(p=>p.draw.handle)),
+        setFinish(material,finish=null){
+          checkAlive();
+          const matches=parts.filter(p=>p.materialName===material);
+          if(!matches.length)throw Error("Unknown material: "+material);
+          if(finish && ![finish.roughness,finish.metallic].every(v=>Number.isFinite(v)&&v>=0&&v<=1))
+            throw Error("Finish values must lie between zero and one");
+          for(const p of matches){
+            p.draw.surface[0]=finish?.roughness??p.authoredSurface[0];
+            p.draw.surface[1]=finish?.metallic??p.authoredSurface[1];
+          }
+          invalidate();
+        },
         setPosition(x,y,z){
           checkAlive();if(!finiteVector([x,y,z],3))throw Error("Invalid model position");
           if(x===position[0] && y===position[1] && z===position[2])return;

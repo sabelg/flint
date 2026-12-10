@@ -22,9 +22,11 @@ from std.ffi import external_call
 from std.math import abs, cos, exp, isfinite, isnan, max, min, pi, sin, sqrt, tan
 from std.memory import bitcast
 from flint.assets.bc_compress import downsample_argb_2x
-from flint.assets.meshlet import AAA_VERTEX_WORDS, AaaGeometryPool, CookedMeshEntry
+from flint.assets.hdr_image import HdrImage
+from flint.assets.meshlet import AAA_VERTEX_WORDS, AaaGeometryPool, CookedMeshEntry, GeomMeshSpan
 from flint.assets.model import NativeMesh, NativeModel
 from flint.render.texture_bake import TextureBake
+from flint.core.detsort import stable_order
 from flint.core.math import Mat4, Vec3
 from flint.core.transform import Quat
 from flint.app.engine_app import Resource
@@ -33,6 +35,7 @@ from flint.ecs.world import Entity, World, comp_hash64
 from flint.physics.plugin import ClothMeshComponent, RopeChainComponent
 from flint.physics.xpbd import ParticleChain, ParticleMesh
 from flint.platform.os import close_fd, env_flag, open_path_fd
+from flint.platform.vulkan import VulkanAccelStruct
 from flint.platform.wayland import WaylandWindow
 from flint.render.aaa_bsdf import AAA_MAT_MAX_TEX_ID
 from flint.render.aaa_clustered_lights import AAA_LIGHT_POINT, AAA_LIGHT_SPOT, AaaClusterLight
@@ -42,6 +45,11 @@ from flint.render.aaa_foliage_field import (
     FoliageFieldSystem,
 )
 from flint.render.aaa_glass import AaaGlassParams
+from flint.render.aaa_3dgs import (
+    GS3D_GPU_WORDS,
+    GaussianSplat3D,
+    compute_3dgs_bounds,
+)
 from flint.render.aaa_gpu_particles import AaaParticleEmitter
 from flint.render.aaa_npr_cel import AAA_CEL_NO_OUTLINE_MAT, AaaCelParams
 from flint.render.aaa_sky_atmosphere import BrunetonAtmosphereParams, BrunetonSkyLuts
@@ -97,7 +105,7 @@ from flint.render.swapchain_surface import (
     PRESENT_MAILBOX,
     SwapchainSurface,
 )
-from flint.render.ui_cpu_raster import rasterize_ui_draw_list_cpu
+from flint.render.ui_cpu_raster import _blend_pixel, rasterize_ui_draw_list_cpu
 from flint.render.ui_overlay import make_ui_line_prim
 from flint.ui.draw_list import UiDrawList
 
@@ -758,6 +766,44 @@ struct TerrainClipmapPacket(Copyable, Movable):
         self.material_id = -1
 
 
+struct GaussianSplatPacket(Copyable, Movable):
+    """Per-frame extracted 3DGS cloud instance packet on `RenderWorld`."""
+    var entity_id: UInt64
+    var cloud_id: Int
+    var world_mat: Mat4
+    var max_sh_degree: Int
+
+    def __init__(
+        out self,
+        entity_id: UInt64 = 0,
+        cloud_id: Int = -1,
+        world_mat: Mat4 = Mat4(),
+        max_sh_degree: Int = 3,
+    ):
+        self.entity_id = entity_id
+        self.cloud_id = cloud_id
+        self.world_mat = world_mat.copy()
+        self.max_sh_degree = max(0, min(3, max_sh_degree))
+
+
+struct CpuGaussianSplatCloud(Copyable, Movable):
+    """Persistent CPU mirror of a registered 3DGS splat cloud (for Tier-0, Web export & Vulkan replay)."""
+    var splats: List[GaussianSplat3D]
+    var bounds_min: Vec3
+    var bounds_max: Vec3
+    var max_sh_degree: Int
+    var live: Bool
+    var name: String
+
+    def __init__(out self):
+        self.splats = List[GaussianSplat3D]()
+        self.bounds_min = Vec3(-0.5, -0.5, -0.5)
+        self.bounds_max = Vec3(0.5, 0.5, 0.5)
+        self.max_sh_degree = 3
+        self.live = False
+        self.name = "gaussian_splats"
+
+
 struct RenderWorld(Resource, Copyable, Movable):
     """Self-contained extracted snapshot of one simulation frame ready for GPU/SIMD submission."""
     comptime RESOURCE_ID: UInt64 = comp_hash64("flint.render.RenderWorld")
@@ -771,6 +817,7 @@ struct RenderWorld(Resource, Copyable, Movable):
     var instances: List[RenderInstancePacket]
     var batch_members: List[AaaDrawInstance]
     var vat_instances: List[VatCrowdInstancePacket]
+    var splat_clouds_3d: List[GaussianSplatPacket]
     var terrain_clipmap: TerrainClipmapPacket
     var cluster_lights: List[AaaClusterLight]
     var particle_emitters: List[AaaParticleEmitter]
@@ -794,6 +841,7 @@ struct RenderWorld(Resource, Copyable, Movable):
         self.instances = List[RenderInstancePacket]()
         self.batch_members = List[AaaDrawInstance]()
         self.vat_instances = List[VatCrowdInstancePacket]()
+        self.splat_clouds_3d = List[GaussianSplatPacket]()
         self.terrain_clipmap = TerrainClipmapPacket()
         self.cluster_lights = List[AaaClusterLight]()
         self.particle_emitters = List[AaaParticleEmitter]()
@@ -816,6 +864,7 @@ struct RenderWorld(Resource, Copyable, Movable):
         self.instances.clear()
         self.batch_members.clear()
         self.vat_instances.clear()
+        self.splat_clouds_3d.clear()
         self.cluster_lights.clear()
         self.particle_emitters.clear()
         self.decals.clear()
@@ -1071,6 +1120,17 @@ def material_asset_from_native_mesh(m: NativeMesh) -> MaterialAsset:
     return ma^
 
 
+@fieldwise_init
+struct RegisteredImageEffect(Copyable, Movable):
+    """CPU/Web-preserved `ImageEffectFn` entry (`SPIR-V` for Vulkan + `WGSL`/`GLSL ES 3.00` for `--web-hosted`)."""
+    var name: String
+    var spv: List[UInt32]
+    var wgsl: String
+    var glsl_es300: String
+    var enabled: Bool
+    var params: ShaderParamBlock
+
+
 struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
     """Unified 3-Tier Flint v5 Renderer scaling seamlessly from `<4 MiB` CPU SIMD CI (`Tier 0`)
     to Clustered Forward/VisBuffer+VSM (`Tier 1`) to Flagship Hardware RT+SVGF+TSR (`Tier 2`)."""
@@ -1085,11 +1145,13 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
     var authored_model_parts: Dict[UInt64, Tuple[Int, Int]]
     var cpu_meshes: List[NativeMesh]
     var cpu_mesh_materials: List[Int]
+    var cpu_mesh_live: List[Bool]
     var free_cpu_skin_mesh_ids: List[Int]
     var cpu_skin_bind_positions: Dict[Int, List[Float32]]
     var cpu_vat_clips: List[BakedVatCrowdClip]
     var cpu_vat_meshes: List[NativeMesh]
     var cpu_vat_materials: List[Int]
+    var cpu_3dgs_clouds: List[CpuGaussianSplatCloud]
     var gpu_terrain_synced: Bool
     var gpu_terrain_desc: TerrainClipmapDesc
     var gpu_terrain_mat_id: Int
@@ -1101,6 +1163,8 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
     var ui_dpi_scale: Float32
     var ui_global_flags: UInt32
     var materials: List[MaterialAsset]
+    var cpu_material_live: List[Bool]
+    var free_material_ids: List[Int]
     var cpu_material_glass: Dict[Int, AaaGlassParams]
     var cpu_material_cel: Dict[Int, AaaCelParams]
     var cpu_surface_shaders: List[Tuple[String, Int]]
@@ -1108,6 +1172,10 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
     var cpu_surface_shader_params: List[ShaderParamBlock]
     var cpu_surface_shader_glsl: List[String]
     var cpu_surface_shader_wgsl: List[String]
+    var cpu_image_effects: List[RegisteredImageEffect]
+    var bloom_intensity: Float32
+    var bloom_threshold: Float32
+    var bloom_explicitly_set: Bool
     var xpbd_cloth_mesh_ids: Dict[UInt64, Int]
     var xpbd_rope_mesh_ids: Dict[UInt64, Int]
     var texture_bake: TextureBake
@@ -1115,6 +1183,19 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
     var solid_background: Vec3
     var sky_top_rgb: UInt32
     var sky_bottom_rgb: UInt32
+    var hdri_active: Bool
+    var hdri_rotation_deg: Float32
+    var hdri_intensity: Float32
+    var hdri_show_background: Bool
+    var hdri_sky_top_rgb: UInt32
+    var hdri_sky_bottom_rgb: UInt32
+    var cpu_hdri_image: HdrImage
+    var _preserving_hdri_in_mood: Bool
+    var cloud_coverage: Float32
+    var cloud_wind_velocity: Vec3
+    var cloud_wind_offset: Vec3
+    var cloud_altitude_km: Float32
+    var clouds_explicitly_set: Bool
     var water_enabled: Bool
     var water_level_y: Float32
     var water_absorption_rgb: Vec3
@@ -1122,6 +1203,12 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
     var water_bounds_max_xz: Tuple[Float32, Float32]
     var water_wave_scale: Float32
     var water_foam: Float32
+    var pt_enabled: Bool
+    var pt_samples_per_pixel: Int
+    var pt_max_bounces: Int
+    var pt_aperture_fstop: Float32
+    var pt_focus_distance_m: Float32
+    var pt_shutter_seconds: Float32
     var vulkan_probe_attempted: Bool
     var gpu_slot: List[FlintAaaVulkanRenderer]
 
@@ -1143,11 +1230,13 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
         self.authored_model_parts = Dict[UInt64, Tuple[Int, Int]]()
         self.cpu_meshes = List[NativeMesh]()
         self.cpu_mesh_materials = List[Int]()
+        self.cpu_mesh_live = List[Bool]()
         self.free_cpu_skin_mesh_ids = List[Int]()
         self.cpu_skin_bind_positions = Dict[Int, List[Float32]]()
         self.cpu_vat_clips = List[BakedVatCrowdClip]()
         self.cpu_vat_meshes = List[NativeMesh]()
         self.cpu_vat_materials = List[Int]()
+        self.cpu_3dgs_clouds = List[CpuGaussianSplatCloud]()
         self.gpu_terrain_synced = False
         self.gpu_terrain_desc = TerrainClipmapDesc()
         self.gpu_terrain_mat_id = -1
@@ -1159,6 +1248,8 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
         self.ui_dpi_scale = 1.0
         self.ui_global_flags = 0
         self.materials = List[MaterialAsset]()
+        self.cpu_material_live = List[Bool]()
+        self.free_material_ids = List[Int]()
         self.cpu_material_glass = Dict[Int, AaaGlassParams]()
         self.cpu_material_cel = Dict[Int, AaaCelParams]()
         self.cpu_surface_shaders = List[Tuple[String, Int]]()
@@ -1166,6 +1257,10 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
         self.cpu_surface_shader_params = List[ShaderParamBlock]()
         self.cpu_surface_shader_glsl = List[String]()
         self.cpu_surface_shader_wgsl = List[String]()
+        self.cpu_image_effects = List[RegisteredImageEffect]()
+        self.bloom_intensity = Float32(0.0)
+        self.bloom_threshold = Float32(1.0)
+        self.bloom_explicitly_set = False
         self.xpbd_cloth_mesh_ids = Dict[UInt64, Int]()
         self.xpbd_rope_mesh_ids = Dict[UInt64, Int]()
         self.texture_bake = TextureBake()
@@ -1173,6 +1268,19 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
         self.solid_background = Vec3(-1, -1, -1)
         self.sky_top_rgb = 0x101828
         self.sky_bottom_rgb = 0x1E2D46
+        self.hdri_active = False
+        self.hdri_rotation_deg = Float32(0.0)
+        self.hdri_intensity = Float32(1.0)
+        self.hdri_show_background = True
+        self.hdri_sky_top_rgb = 0x101828
+        self.hdri_sky_bottom_rgb = 0x1E2D46
+        self.cpu_hdri_image = HdrImage()
+        self._preserving_hdri_in_mood = False
+        self.cloud_coverage = Float32(0.0)
+        self.cloud_wind_velocity = Vec3(0.0, 0.0, 0.0)
+        self.cloud_wind_offset = Vec3(0.0, 0.0, 0.0)
+        self.cloud_altitude_km = Float32(1.8)
+        self.clouds_explicitly_set = False
         self.water_enabled = False
         self.water_level_y = Float32(0.0)
         self.water_absorption_rgb = Vec3(0.32, 0.075, 0.035)
@@ -1180,6 +1288,12 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
         self.water_bounds_max_xz = (Float32(200.0), Float32(200.0))
         self.water_wave_scale = Float32(1.0)
         self.water_foam = Float32(1.0)
+        self.pt_enabled = False
+        self.pt_samples_per_pixel = 16
+        self.pt_max_bounces = 4
+        self.pt_aperture_fstop = Float32(2.8)
+        self.pt_focus_distance_m = Float32(10.0)
+        self.pt_shutter_seconds = Float32(0.02)
         self.vulkan_probe_attempted = tier != RENDER_TIER_0_HEADLESS_SIMD
         self.gpu_slot = List[FlintAaaVulkanRenderer]()
 
@@ -1251,18 +1365,56 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
         self.gpu_slot[0].display_mode = self.surface.display_mode
         return ok
 
+    def _alloc_cpu_material_slot(mut self, var mat: MaterialAsset) -> Int:
+        while len(self.free_material_ids) > 0:
+            var cand = self.free_material_ids.pop()
+            if cand < 0 or cand >= len(self.materials):
+                continue
+            if cand < len(self.cpu_material_live) and self.cpu_material_live[cand]:
+                continue
+            while len(self.cpu_material_live) <= cand:
+                self.cpu_material_live.append(False)
+            self.materials[cand] = mat^
+            self.cpu_material_live[cand] = True
+            return cand
+        var id = len(self.materials)
+        self.materials.append(mat^)
+        while len(self.cpu_material_live) < id:
+            self.cpu_material_live.append(True)
+        self.cpu_material_live.append(True)
+        return id
+
     def register_material(mut self, mat: MaterialAsset) -> Int:
         if self.uses_vulkan():
             var gpu_id = self.gpu_slot[0].add_material_asset(mat)
             if gpu_id < 0:
                 return -1
-            while len(self.materials) < gpu_id:
+            while len(self.materials) <= gpu_id:
                 self.materials.append(MaterialAsset())
-            self.materials.append(mat.copy())
+                self.cpu_material_live.append(False)
+            self.materials[gpu_id] = mat.copy()
+            self.cpu_material_live[gpu_id] = True
             return gpu_id
-        var id = len(self.materials)
-        self.materials.append(mat.copy())
-        return id
+        return self._alloc_cpu_material_slot(mat.copy())
+
+    def remove_material(mut self, mat_id: Int) -> Bool:
+        """Unloads `mat_id` on Tier 0 and Tier 1/2 and returns its slot to the free list for reuse."""
+        if mat_id < 0 or mat_id >= len(self.materials):
+            return False
+        while len(self.cpu_material_live) <= mat_id:
+            self.cpu_material_live.append(True)
+        if not self.cpu_material_live[mat_id]:
+            return False
+        if self.uses_vulkan():
+            if not self.gpu_slot[0].remove_material(mat_id):
+                return False
+        else:
+            self.free_material_ids.append(mat_id)
+        self.cpu_material_live[mat_id] = False
+        self.materials[mat_id] = MaterialAsset()
+        _ = self.cpu_material_glass.pop(mat_id, AaaGlassParams(0))
+        _ = self.cpu_material_cel.pop(mat_id, AaaCelParams())
+        return True
 
     def upload_bc7_texture(
         mut self,
@@ -1433,15 +1585,13 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
             var gpu_id = self.gpu_slot[0].add_glass_material(glass, mat.to_aaa_material())
             if gpu_id < 0:
                 return -1
-            while len(self.materials) < gpu_id:
+            while len(self.materials) <= gpu_id:
                 self.materials.append(MaterialAsset())
-            if gpu_id < len(self.materials):
-                self.materials[gpu_id] = mat.copy()
-            else:
-                self.materials.append(mat.copy())
+                self.cpu_material_live.append(False)
+            self.materials[gpu_id] = mat.copy()
+            self.cpu_material_live[gpu_id] = True
             return gpu_id
-        var id = len(self.materials)
-        self.materials.append(mat.copy())
+        var id = self._alloc_cpu_material_slot(mat.copy())
         self.cpu_material_glass[id] = glass.copy()
         return id
 
@@ -1474,17 +1624,18 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
             var gpu_id = self.gpu_slot[0].add_cel_material(aaa, cel)
             if gpu_id < 0:
                 return -1
-            while len(self.materials) < gpu_id:
+            while len(self.materials) <= gpu_id:
                 self.materials.append(MaterialAsset())
-            if gpu_id < len(self.materials):
-                self.materials[gpu_id] = mat.copy()
-            else:
-                self.materials.append(mat.copy())
+                self.cpu_material_live.append(False)
+            self.materials[gpu_id] = mat.copy()
+            self.cpu_material_live[gpu_id] = True
             while len(self.materials) < len(self.gpu_slot[0].materials):
+                var idx = len(self.materials)
                 self.materials.append(MaterialAsset())
+                var is_live = idx < len(self.gpu_slot[0].material_live) and self.gpu_slot[0].material_live[idx]
+                self.cpu_material_live.append(is_live)
             return gpu_id
-        var id = len(self.materials)
-        self.materials.append(mat.copy())
+        var id = self._alloc_cpu_material_slot(mat.copy())
         self.cpu_material_cel[id] = cel.copy()
         return id
 
@@ -1521,9 +1672,11 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
                 return (-1, -1)
             while len(self.materials) <= mat_id:
                 self.materials.append(MaterialAsset())
+                self.cpu_material_live.append(False)
             var a_copy = asset.copy()
             a_copy.custom_shader_id = sh_id
             self.materials[mat_id] = a_copy^
+            self.cpu_material_live[mat_id] = True
             while len(self.cpu_surface_shaders) <= sh_id:
                 self.cpu_surface_shaders.append((String(), -1))
             while len(self.cpu_surface_shader_spv) <= sh_id:
@@ -1544,10 +1697,9 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
         if not validate_spirv_module(spv).valid:
             return (-1, -1)
         var sh_id = len(self.cpu_surface_shaders)
-        var mat_id = len(self.materials)
         var a_copy = asset.copy()
         a_copy.custom_shader_id = sh_id
-        self.materials.append(a_copy^)
+        var mat_id = self._alloc_cpu_material_slot(a_copy^)
         self.cpu_surface_shaders.append((name, mat_id))
         self.cpu_surface_shader_spv.append(spv.copy())
         self.cpu_surface_shader_params.append(params.copy())
@@ -1610,6 +1762,42 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
         if self.uses_vulkan():
             return self.gpu_slot[0].set_surface_shader_params(shader_id, params)
         return shader_id < len(self.cpu_surface_shaders)
+
+    def set_bloom(mut self, intensity: Float32, threshold: Float32 = 1.0) -> Bool:
+        """Sets HDR bloom intensity & threshold on both Vulkan and Tier-0 / `--web-scene` CPU state."""
+        if not isfinite(intensity) or not isfinite(threshold):
+            return False
+        self.bloom_intensity = max(Float32(0.0), intensity)
+        self.bloom_threshold = max(Float32(0.0), threshold)
+        self.bloom_explicitly_set = True
+        if self.uses_vulkan():
+            self.gpu_slot[0].bloom_intensity = self.bloom_intensity
+            self.gpu_slot[0].bloom_threshold = self.bloom_threshold
+        return True
+
+    def add_image_effect_entry(
+        mut self,
+        name: String,
+        spv: List[UInt32],
+        wgsl: String = String(),
+        glsl_es300: String = String(),
+        params: ShaderParamBlock = ShaderParamBlock(),
+    ) -> Bool:
+        """Records an `ImageEffectFn` pass for both Vulkan (`SPIR-V`) and `--web-hosted` (`WGSL` + `GLSL ES 3.00`)."""
+        if len(spv) == 0 or not validate_spirv_module(spv).valid:
+            return False
+        if self.uses_vulkan():
+            if not self.gpu_slot[0].add_image_effect(spv):
+                return False
+        var eff_name = name if name.byte_length() > 0 else ("effect_" + String(len(self.cpu_image_effects)))
+        self.cpu_image_effects.append(RegisteredImageEffect(eff_name^, spv.copy(), wgsl, glsl_es300, True, params.copy()))
+        return True
+
+    def clear_image_effects(mut self):
+        """Clears all registered `ImageEffectFn` passes on both CPU/web and Vulkan."""
+        self.cpu_image_effects.clear()
+        if self.uses_vulkan():
+            self.gpu_slot[0].clear_image_effects()
 
     def set_audio_telemetry(mut self, telem: AudioReactiveTelemetry):
         """Forwards live `AudioReactiveTelemetry` into `BIND_AAA_GLOBALS[3816..3831]` (`u_audio[4]`)."""
@@ -1689,13 +1877,74 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
         """Registers a 4-layer splat-weighted mesh (e.g. `WeatheringAnalysis.to_splat_weights_u24()`)."""
         if self.uses_vulkan():
             var entry = self.gpu_slot[0].add_splat_mesh(mesh, mat_id, splat_weights_u24, build_lods=build_lods)
-            while len(self.cpu_meshes) < entry.mesh_id:
+            if entry.vertex_count <= 0:
+                return -1
+            while len(self.cpu_meshes) <= entry.mesh_id:
                 self.cpu_meshes.append(NativeMesh())
-                self.cpu_mesh_materials.append(0)
-            self.cpu_meshes.append(mesh.copy())
-            self.cpu_mesh_materials.append(mat_id)
+                self.cpu_mesh_materials.append(-1)
+                self.cpu_mesh_live.append(False)
+            self.cpu_meshes[entry.mesh_id] = mesh.copy()
+            self.cpu_mesh_materials[entry.mesh_id] = mat_id
+            self.cpu_mesh_live[entry.mesh_id] = entry.lod_count > 0
             return entry.mesh_id
         return self.register_mesh(mesh, mat_id, build_lods=build_lods)
+
+    def _sync_3dgs_clouds_to_vulkan(mut self):
+        if not self.uses_vulkan():
+            return
+        var total = 0
+        for ci in range(len(self.cpu_3dgs_clouds)):
+            if self.cpu_3dgs_clouds[ci].live:
+                total += len(self.cpu_3dgs_clouds[ci].splats)
+        if total <= 0:
+            self.gpu_slot[0].clear_3dgs_splats()
+            return
+        var flat = List[Float32](capacity=total * GS3D_GPU_WORDS)
+        for ci in range(len(self.cpu_3dgs_clouds)):
+            if not self.cpu_3dgs_clouds[ci].live:
+                continue
+            ref sp_list = self.cpu_3dgs_clouds[ci].splats
+            for si in range(len(sp_list)):
+                sp_list[si].pack_into(flat, cloud_id=ci)
+        self.gpu_slot[0].set_3dgs_clouds_flat(flat, total, len(self.cpu_3dgs_clouds))
+
+    def register_3dgs_cloud(
+        mut self,
+        splats: List[GaussianSplat3D],
+        max_sh_degree: Int = 3,
+        name: String = "gaussian_splats",
+    ) -> Int:
+        """Register a CPU/GPU 3D Gaussian Splat cloud and return its `cloud_id` (>= 0), or -1 if empty."""
+        if len(splats) == 0:
+            return -1
+        var cloud = CpuGaussianSplatCloud()
+        cloud.splats = splats.copy()
+        var bnds = compute_3dgs_bounds(cloud.splats)
+        cloud.bounds_min = bnds[0]
+        cloud.bounds_max = bnds[1]
+        cloud.max_sh_degree = max(0, min(3, max_sh_degree))
+        cloud.live = True
+        cloud.name = name
+        var cid = len(self.cpu_3dgs_clouds)
+        self.cpu_3dgs_clouds.append(cloud^)
+        self._sync_3dgs_clouds_to_vulkan()
+        return cid
+
+    def remove_3dgs_cloud(mut self, cloud_id: Int) -> Bool:
+        """Release a registered 3DGS cloud by `cloud_id`."""
+        if cloud_id < 0 or cloud_id >= len(self.cpu_3dgs_clouds):
+            return False
+        if not self.cpu_3dgs_clouds[cloud_id].live:
+            return False
+        self.cpu_3dgs_clouds[cloud_id].live = False
+        self.cpu_3dgs_clouds[cloud_id].splats.clear()
+        self._sync_3dgs_clouds_to_vulkan()
+        return True
+
+    def clear_gaussian_splats(mut self):
+        self.cpu_3dgs_clouds.clear()
+        if self.uses_vulkan():
+            self.gpu_slot[0].clear_3dgs_splats()
 
     def hotswap_surface_shader_spirv(
         mut self,
@@ -1812,6 +2061,13 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
 
             for mi in range(len(self.materials)):
                 _ = gpu.add_material_asset(self.materials[mi])
+            gpu.free_material_ids = self.free_material_ids.copy()
+            for mi in range(len(gpu.materials)):
+                var is_live = mi >= len(self.cpu_material_live) or self.cpu_material_live[mi]
+                if mi < len(gpu.material_live):
+                    gpu.material_live[mi] = is_live
+                else:
+                    gpu.material_live.append(is_live)
             for g_item in self.cpu_material_glass.items():
                 var mid = g_item.key
                 if mid >= 0 and mid < len(gpu.materials):
@@ -1847,7 +2103,23 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
 
             for ki in range(len(self.cpu_meshes)):
                 var mat_k = self.cpu_mesh_materials[ki] if ki < len(self.cpu_mesh_materials) else -1
-                _ = gpu.add_mesh(self.cpu_meshes[ki], mat_k, build_lods=False)
+                var is_live = (ki >= len(self.cpu_mesh_live) or self.cpu_mesh_live[ki]) and (
+                    len(self.cpu_meshes[ki].positions) > 0 and len(self.cpu_meshes[ki].indices) > 0
+                )
+                if is_live:
+                    _ = gpu.add_mesh(self.cpu_meshes[ki], mat_k, build_lods=False)
+                else:
+                    var dead = CookedMeshEntry()
+                    dead.mesh_id = len(gpu.geom.meshes)
+                    dead.material_id = mat_k
+                    dead.lod_count = 0
+                    gpu.geom.meshes.append(dead^)
+                    gpu.geom.mesh_spans.append(GeomMeshSpan())
+                    gpu.mesh_blas.append(VulkanAccelStruct())
+                    gpu.skinned_mesh_flags.append(False)
+                    gpu.skinned_mesh_bind_slots.append(0)
+                    gpu.mesh_double_sided_flags.append(False)
+                    gpu.mesh_alpha_masked_flags.append(False)
             for vi in range(len(self.cpu_vat_clips)):
                 var vmat = self.cpu_vat_materials[vi] if vi < len(self.cpu_vat_materials) else 0
                 _ = gpu.register_vat_crowd_clip(self.cpu_vat_clips[vi], self.cpu_vat_meshes[vi], vmat)
@@ -1865,6 +2137,50 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
                 gpu.water_foam = self.water_foam
                 gpu.water_foam_band = Float32(0.48)
                 gpu.water_elliptical = False
+
+            if self.hdri_active and self.cpu_hdri_image.valid:
+                _ = gpu.set_hdri_environment(
+                    self.cpu_hdri_image,
+                    rotation_deg=self.hdri_rotation_deg,
+                    intensity=self.hdri_intensity,
+                    show_background=self.hdri_show_background,
+                )
+
+            if self.clouds_explicitly_set or self.cloud_coverage > Float32(0.0):
+                _ = gpu.set_clouds(
+                    self.cloud_coverage,
+                    self.cloud_wind_velocity,
+                    self.cloud_altitude_km,
+                )
+                gpu.cloud_wind_offset = self.cloud_wind_offset
+            if self.pt_enabled:
+                _ = gpu.set_path_tracer(
+                    True,
+                    self.pt_samples_per_pixel,
+                    self.pt_max_bounces,
+                    self.pt_aperture_fstop,
+                    self.pt_focus_distance_m,
+                    self.pt_shutter_seconds,
+                )
+            for fx_i in range(len(self.cpu_image_effects)):
+                if self.cpu_image_effects[fx_i].enabled and len(self.cpu_image_effects[fx_i].spv) > 0:
+                    _ = gpu.add_image_effect(self.cpu_image_effects[fx_i].spv)
+            if self.bloom_explicitly_set:
+                gpu.bloom_intensity = self.bloom_intensity
+                gpu.bloom_threshold = self.bloom_threshold
+            var total_3dgs = 0
+            for ci in range(len(self.cpu_3dgs_clouds)):
+                if self.cpu_3dgs_clouds[ci].live:
+                    total_3dgs += len(self.cpu_3dgs_clouds[ci].splats)
+            if total_3dgs > 0:
+                var flat_3dgs = List[Float32](capacity=total_3dgs * GS3D_GPU_WORDS)
+                for ci in range(len(self.cpu_3dgs_clouds)):
+                    if not self.cpu_3dgs_clouds[ci].live:
+                        continue
+                    ref sp_list = self.cpu_3dgs_clouds[ci].splats
+                    for si in range(len(sp_list)):
+                        sp_list[si].pack_into(flat_3dgs, cloud_id=ci)
+                gpu.set_3dgs_clouds_flat(flat_3dgs, total_3dgs, len(self.cpu_3dgs_clouds))
 
             self.tier = RENDER_TIER_2_AAA_VISBUFFER_RT
             self.width = gpu.output_w
@@ -1934,9 +2250,16 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
             _ = self.cpu_meshes.pop()
         while len(self.cpu_mesh_materials) > m_cap:
             _ = self.cpu_mesh_materials.pop()
+        while len(self.cpu_mesh_live) > m_cap:
+            _ = self.cpu_mesh_live.pop()
         var mat_cap = max(0, base_material_count)
         while len(self.materials) > mat_cap:
             _ = self.materials.pop()
+        while len(self.cpu_material_live) > mat_cap:
+            _ = self.cpu_material_live.pop()
+        for i in range(len(self.free_material_ids) - 1, -1, -1):
+            if self.free_material_ids[i] >= mat_cap:
+                _ = self.free_material_ids.pop(i)
         if mat_cap == 0:
             self.cpu_material_glass.clear()
             self.cpu_material_cel.clear()
@@ -1977,7 +2300,33 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
         self.proc_tex_cache.clear()
         self.texture_bake.clear()
         self.cpu_particles.particles.clear()
+        self.cpu_3dgs_clouds.clear()
         self.gpu_terrain_synced = False
+        self.hdri_active = False
+        self.hdri_rotation_deg = Float32(0.0)
+        self.hdri_intensity = Float32(1.0)
+        self.hdri_show_background = True
+        self.cpu_hdri_image = HdrImage()
+        self._preserving_hdri_in_mood = False
+        self.cloud_coverage = Float32(0.0)
+        self.cloud_wind_velocity = Vec3(0.0, 0.0, 0.0)
+        self.cloud_wind_offset = Vec3(0.0, 0.0, 0.0)
+        self.cloud_altitude_km = Float32(1.8)
+        self.clouds_explicitly_set = False
+        self.pt_enabled = False
+        self.pt_samples_per_pixel = 16
+        self.pt_max_bounces = 4
+        self.pt_aperture_fstop = Float32(2.8)
+        self.pt_focus_distance_m = Float32(10.0)
+        self.pt_shutter_seconds = Float32(0.02)
+        self.cpu_image_effects.clear()
+        self.bloom_intensity = Float32(0.0)
+        self.bloom_threshold = Float32(1.0)
+        self.bloom_explicitly_set = False
+        if self.uses_vulkan():
+            self.gpu_slot[0].clear_image_effects()
+            self.gpu_slot[0].bloom_intensity = Float32(0.0)
+            self.gpu_slot[0].bloom_threshold = Float32(1.0)
         self.set_water_plane(
             False,
             Float32(0.0),
@@ -2011,6 +2360,144 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
         var b = min(255, max(0, Int(tz * Float32(255.0) + Float32(0.5))))
         return pack_argb(r, g, b, 255)
 
+    def set_hdri_environment(
+        mut self,
+        image: HdrImage,
+        rotation_deg: Float32 = 0.0,
+        intensity: Float32 = 1.0,
+        show_background: Bool = True,
+    ) -> Bool:
+        """Configures HDRI skydome + rotated GGX IBL across Vulkan Tier 1/2 and Tier 0 SIMD."""
+        if (
+            not image.valid
+            or image.width <= 0
+            or image.height <= 0
+            or len(image.pixels) < image.width * image.height
+        ):
+            return False
+        var safe_rot = rotation_deg if isfinite(rotation_deg) else Float32(0.0)
+        var safe_int = max(Float32(0.0), intensity) if isfinite(intensity) else Float32(1.0)
+
+        var top_acc = Vec3(0.0, 0.0, 0.0)
+        var bot_acc = Vec3(0.0, 0.0, 0.0)
+        var dirs_xz = [Vec3(1.0, 0.0, 0.0), Vec3(-1.0, 0.0, 0.0), Vec3(0.0, 0.0, 1.0), Vec3(0.0, 0.0, -1.0)]
+        for i in range(4):
+            var d_top = Vec3(dirs_xz[i].x * Float32(0.5), Float32(0.866), dirs_xz[i].z * Float32(0.5)).normalized()
+            var d_bot = Vec3(dirs_xz[i].x, Float32(0.08), dirs_xz[i].z).normalized()
+            var ct = image.sample_equirect(d_top)
+            var cb = image.sample_equirect(d_bot)
+            top_acc = top_acc + Vec3(
+                max(Float32(0.0), min(Float32(65504.0), ct.x)) if isfinite(ct.x) else Float32(0.0),
+                max(Float32(0.0), min(Float32(65504.0), ct.y)) if isfinite(ct.y) else Float32(0.0),
+                max(Float32(0.0), min(Float32(65504.0), ct.z)) if isfinite(ct.z) else Float32(0.0),
+            )
+            bot_acc = bot_acc + Vec3(
+                max(Float32(0.0), min(Float32(65504.0), cb.x)) if isfinite(cb.x) else Float32(0.0),
+                max(Float32(0.0), min(Float32(65504.0), cb.y)) if isfinite(cb.y) else Float32(0.0),
+                max(Float32(0.0), min(Float32(65504.0), cb.z)) if isfinite(cb.z) else Float32(0.0),
+            )
+        self.hdri_sky_top_rgb = Self._linear_to_argb_sky(top_acc * (Float32(0.25) * safe_int))
+        self.hdri_sky_bottom_rgb = Self._linear_to_argb_sky(bot_acc * (Float32(0.25) * safe_int))
+
+        if self.uses_vulkan():
+            if not self.gpu_slot[0].set_hdri_environment(
+                image, rotation_deg=safe_rot, intensity=safe_int, show_background=show_background
+            ):
+                return False
+
+        self.hdri_active = True
+        self.hdri_rotation_deg = safe_rot
+        self.hdri_intensity = safe_int
+        self.hdri_show_background = show_background
+        self.cpu_hdri_image = image.copy()
+        if show_background:
+            self.sky_top_rgb = self.hdri_sky_top_rgb
+            self.sky_bottom_rgb = self.hdri_sky_bottom_rgb
+        return True
+
+    def clear_hdri_environment(mut self):
+        """Disables HDRI skydome state and frees GPU equirectangular skydome texture."""
+        self.hdri_active = False
+        self.hdri_rotation_deg = Float32(0.0)
+        self.hdri_intensity = Float32(1.0)
+        self.hdri_show_background = True
+        self.cpu_hdri_image = HdrImage()
+        if self.uses_vulkan():
+            self.gpu_slot[0].clear_hdri_environment()
+
+    def set_clouds(
+        mut self,
+        coverage: Float32,
+        wind_velocity: Vec3 = Vec3(12.0, 0.0, 4.0),
+        altitude_km: Float32 = 1.8,
+    ) -> Bool:
+        """Configures 3D Nubis volumetric clouds across Vulkan Tier 1/2 and Tier 0 SIMD."""
+        if (
+            not isfinite(coverage)
+            or not isfinite(altitude_km)
+            or not isfinite(wind_velocity.x)
+            or not isfinite(wind_velocity.y)
+            or not isfinite(wind_velocity.z)
+        ):
+            return False
+        var safe_cov = max(Float32(0.0), min(Float32(1.0), coverage))
+        var safe_alt = max(Float32(0.3), min(Float32(12.0), altitude_km))
+        self.clouds_explicitly_set = True
+        self.cloud_coverage = safe_cov
+        self.cloud_wind_velocity = wind_velocity
+        self.cloud_altitude_km = safe_alt
+        if self.uses_vulkan():
+            _ = self.gpu_slot[0].set_clouds(safe_cov, wind_velocity, safe_alt)
+            self.gpu_slot[0].cloud_wind_offset = self.cloud_wind_offset
+        return True
+
+    def set_path_tracer(
+        mut self,
+        enabled: Bool,
+        samples_per_pixel: Int = 16,
+        max_bounces: Int = 4,
+        aperture_fstop: Float32 = 2.8,
+        focus_distance_m: Float32 = 10.0,
+        shutter_seconds: Float32 = 0.02,
+    ) -> Bool:
+        """Configures the offline multi-bounce Monte Carlo path tracer with thin-lens DOF & shutter."""
+        if (
+            samples_per_pixel <= 0
+            or max_bounces <= 0
+            or not isfinite(aperture_fstop)
+            or aperture_fstop < Float32(0.0)
+            or not isfinite(focus_distance_m)
+            or focus_distance_m <= Float32(0.0)
+            or not isfinite(shutter_seconds)
+            or shutter_seconds < Float32(0.0)
+        ):
+            return False
+        var safe_spp = max(1, min(4096, samples_per_pixel))
+        var safe_bounces = max(1, min(16, max_bounces))
+        var safe_fstop = (
+            Float32(64.0)
+            if aperture_fstop == Float32(0.0)
+            else max(Float32(0.7), min(Float32(64.0), aperture_fstop))
+        )
+        var safe_focus = max(Float32(0.1), min(Float32(10000.0), focus_distance_m))
+        var safe_shutter = max(Float32(0.0), min(Float32(10.0), shutter_seconds))
+        self.pt_enabled = enabled
+        self.pt_samples_per_pixel = safe_spp
+        self.pt_max_bounces = safe_bounces
+        self.pt_aperture_fstop = safe_fstop
+        self.pt_focus_distance_m = safe_focus
+        self.pt_shutter_seconds = safe_shutter
+        if self.uses_vulkan():
+            return self.gpu_slot[0].set_path_tracer(
+                enabled,
+                safe_spp,
+                safe_bounces,
+                safe_fstop,
+                safe_focus,
+                safe_shutter,
+            )
+        return True
+
     def set_bruneton_atmosphere(
         mut self,
         params: BrunetonAtmosphereParams,
@@ -2018,15 +2505,26 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
     ):
         """Updates Bruneton sky/IBL on Vulkan and computes matching Tier-0 sky gradient colors."""
         if self.uses_vulkan():
-            _ = self.gpu_slot[0].set_bruneton_atmosphere(params, enable_aerial=enable_aerial)
-            self.sky_top_rgb = Self._linear_to_argb_sky(self.gpu_slot[0].sky_zenith_clear)
-            self.sky_bottom_rgb = Self._linear_to_argb_sky(self.gpu_slot[0].sky_horizon_clear)
-        else:
-            var luts = BrunetonSkyLuts(params)
-            self.sky_top_rgb = Self._linear_to_argb_sky(luts.sample_sky(Vec3(0.0, 1.0, 0.0)))
-            self.sky_bottom_rgb = Self._linear_to_argb_sky(
-                luts.sample_sky(Vec3(0.7071, 0.06, 0.7071).normalized())
+            _ = self.gpu_slot[0].set_bruneton_atmosphere(
+                params, enable_aerial=enable_aerial, preserve_hdri=self._preserving_hdri_in_mood
             )
+            if not (self._preserving_hdri_in_mood and self.hdri_active and self.hdri_show_background):
+                self.sky_top_rgb = Self._linear_to_argb_sky(self.gpu_slot[0].sky_zenith_clear)
+                self.sky_bottom_rgb = Self._linear_to_argb_sky(self.gpu_slot[0].sky_horizon_clear)
+        else:
+            if not (self._preserving_hdri_in_mood and self.hdri_active and self.hdri_show_background):
+                var luts = BrunetonSkyLuts(params)
+                self.sky_top_rgb = Self._linear_to_argb_sky(luts.sample_sky(Vec3(0.0, 1.0, 0.0)))
+                self.sky_bottom_rgb = Self._linear_to_argb_sky(
+                    luts.sample_sky(Vec3(0.7071, 0.06, 0.7071).normalized())
+                )
+        self.cloud_coverage = max(Float32(0.0), min(Float32(1.0), params.cloud_coverage))
+        self.cloud_wind_offset = params.cloud_wind_offset
+        self.cloud_wind_velocity = Vec3(0.0, 0.0, 0.0)
+        self.cloud_altitude_km = Float32(1.65)
+        if not self._preserving_hdri_in_mood:
+            self.hdri_active = False
+            self.cpu_hdri_image = HdrImage()
 
     def update_material_asset_deferred(mut self, mat_id: Int, mat: MaterialAsset):
         """Updates CPU `materials[mat_id]` immediately and queues a non-stalling GPU SSBO upload."""
@@ -2061,16 +2559,62 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
     def register_mesh(mut self, mesh: NativeMesh, mat_id: Int, build_lods: Bool = False) -> Int:
         if self.uses_vulkan():
             var entry = self.gpu_slot[0].add_mesh(mesh, mat_id, build_lods=build_lods)
-            while len(self.cpu_meshes) < entry.mesh_id:
+            if entry.vertex_count <= 0:
+                return -1
+            while len(self.cpu_meshes) <= entry.mesh_id:
                 self.cpu_meshes.append(NativeMesh())
-                self.cpu_mesh_materials.append(0)
-            self.cpu_meshes.append(mesh.copy())
-            self.cpu_mesh_materials.append(mat_id)
+                self.cpu_mesh_materials.append(-1)
+                self.cpu_mesh_live.append(False)
+            self.cpu_meshes[entry.mesh_id] = mesh.copy()
+            self.cpu_mesh_materials[entry.mesh_id] = mat_id
+            self.cpu_mesh_live[entry.mesh_id] = entry.lod_count > 0
             return entry.mesh_id
+        if mesh.vertex_count() <= 0 or mesh.triangle_count() <= 0:
+            return -1
         var id = len(self.cpu_meshes)
         self.cpu_meshes.append(mesh.copy())
         self.cpu_mesh_materials.append(mat_id)
+        while len(self.cpu_mesh_live) < id:
+            self.cpu_mesh_live.append(False)
+        self.cpu_mesh_live.append(True)
         return id
+
+    def remove_mesh(mut self, mesh_id: Int) -> Bool:
+        """Unloads `mesh_id` on Tier 0 and Tier 1/2 (deferred GPU range/BLAS retirement via `AaaDeferredMeshRemovals`).
+        Preserves all R2/R4 state and monotonic mesh IDs. Returns False if unknown, already removed, or skinned."""
+        if mesh_id < 0 or mesh_id >= len(self.cpu_meshes):
+            return False
+        if mesh_id < len(self.cpu_mesh_live) and not self.cpu_mesh_live[mesh_id]:
+            return False
+        if mesh_id in self.cpu_skin_bind_positions:
+            return False
+        if self.uses_vulkan():
+            if not self.gpu_slot[0].remove_mesh(mesh_id):
+                return False
+        while len(self.cpu_mesh_live) <= mesh_id:
+            self.cpu_mesh_live.append(False)
+        self.cpu_mesh_live[mesh_id] = False
+        self.cpu_meshes[mesh_id] = NativeMesh()
+        if mesh_id < len(self.cpu_mesh_materials):
+            self.cpu_mesh_materials[mesh_id] = -1
+        return True
+
+    def evict_bindless_texture_slot(mut self, slot: Int) -> Bool:
+        """Tier-safe bindless texture eviction: rebinds to fallback white, defers VkImage destroy across
+        in-flight frames, zeroes `bindless_slot_generations[slot]` (invalidating `proc_tex_cache`), and returns slot to free list."""
+        if not self.uses_vulkan():
+            return False
+        ref gpu = self.gpu_slot[0]
+        if (
+            slot < 0
+            or slot >= len(gpu.bindless_images)
+            or slot == gpu.fallback_white_slot
+            or slot == gpu.ui_font_atlas_slot
+            or gpu.bindless_images[slot].image == 0
+        ):
+            return False
+        gpu.evict_bindless_texture_slot(slot)
+        return True
 
     def register_cooked_mesh_asset(mut self, geom: AaaGeometryPool, mat_id: Int = -1) -> Int:
         """Uploads a cooked `AaaGeometryPool` (reconstructed `NativeMesh`) into Tier 0/1/2."""
@@ -2293,6 +2837,7 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
                 if mat_id >= 0:
                     while len(self.materials) <= mat_id:
                         self.materials.append(MaterialAsset())
+                        self.cpu_material_live.append(False)
                     if mi < len(model.meshes):
                         var ma = material_asset_from_native_mesh(model.meshes[mi])
                         if mat_id < len(self.gpu_slot[0].materials):
@@ -2307,16 +2852,19 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
                         ):
                             ma.set_emissive_slot(out.emissive_bindless_slots[model.meshes[mi].emissive_texture])
                         self.materials[mat_id] = ma^
+                    self.cpu_material_live[mat_id] = True
             for mi in range(len(out.mesh_entries)):
                 var mesh_id = out.mesh_entries[mi].mesh_id
                 var mat_id = out.material_ids[mi] if mi < len(out.material_ids) else -1
                 if mesh_id >= 0:
                     while len(self.cpu_meshes) <= mesh_id:
                         self.cpu_meshes.append(NativeMesh())
-                        self.cpu_mesh_materials.append(0)
+                        self.cpu_mesh_materials.append(-1)
+                        self.cpu_mesh_live.append(False)
                     if mi < len(model.meshes):
                         self.cpu_meshes[mesh_id] = model.meshes[mi].copy()
                         self.cpu_mesh_materials[mesh_id] = mat_id
+                        self.cpu_mesh_live[mesh_id] = out.mesh_entries[mi].lod_count > 0
             for si in range(len(out.skinned_entries)):
                 var sm_id = out.skinned_entries[si].mesh_entry.mesh_id
                 if sm_id >= 0 and sm_id < len(self.cpu_meshes):
@@ -2374,9 +2922,11 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
             if mid >= 0:
                 while len(self.cpu_meshes) <= mid:
                     self.cpu_meshes.append(NativeMesh())
-                    self.cpu_mesh_materials.append(0)
+                    self.cpu_mesh_materials.append(-1)
+                    self.cpu_mesh_live.append(False)
                 self.cpu_meshes[mid] = mesh.copy()
                 self.cpu_mesh_materials[mid] = mat_id
+                self.cpu_mesh_live[mid] = sk.mesh_entry.lod_count > 0
                 self.cpu_skin_bind_positions[mid] = mesh.positions.copy()
             return sk^
 
@@ -2385,6 +2935,9 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
             mid = self.free_cpu_skin_mesh_ids.pop()
             self.cpu_meshes[mid] = mesh.copy()
             self.cpu_mesh_materials[mid] = mat_id
+            while len(self.cpu_mesh_live) <= mid:
+                self.cpu_mesh_live.append(False)
+            self.cpu_mesh_live[mid] = True
         else:
             mid = self.register_mesh(mesh, mat_id, build_lods=False)
         self.cpu_skin_bind_positions[mid] = mesh.positions.copy()
@@ -2410,6 +2963,8 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
         else:
             self.free_cpu_skin_mesh_ids.append(mid)
         _ = self.cpu_skin_bind_positions.pop(mid, List[Float32]())
+        if mid < len(self.cpu_mesh_live):
+            self.cpu_mesh_live[mid] = False
         self.cpu_meshes[mid] = NativeMesh()
         self.cpu_mesh_materials[mid] = -1
 
@@ -2710,6 +3265,174 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
                 )
             self.cpu_canvas.draw_tri_3d_lit(cam, p0, p1, p2, tri_col, world.sun_dir)
 
+    def _render_tier0_3dgs(mut self, world: RenderWorld, cam: Camera3D):
+        """Software Tier-0 3DGS renderer: back-to-front depth sort, EWA 2D covariance & `SimdCanvas.depth` occlusion."""
+        var w = self.cpu_canvas.width
+        var h = self.cpu_canvas.height
+        if w <= 0 or h <= 0 or len(world.splat_clouds_3d) == 0:
+            return
+        var is_ortho = cam.ortho_height > Float32(0.0)
+        var fx = (Float32(h) / cam.ortho_height) if is_ortho else cam.focal_px
+        var fy = fx
+        var tan_hy = (Float32(h) * Float32(0.5)) / max(Float32(1.0), cam.focal_px)
+        var tan_hx = tan_hy * (Float32(w) / max(Float32(1.0), Float32(h)))
+        var lim_x = Float32(1.3) * tan_hx
+        var lim_y = Float32(1.3) * tan_hy
+
+        var sort_keys = List[Int]()
+        var rec_pkt = List[Int]()
+        var rec_splat = List[Int]()
+        var rec_sx = List[Float32]()
+        var rec_sy = List[Float32]()
+        var rec_depth = List[Float32]()
+        var rec_cz = List[Float32]()
+        var rec_cx = List[Float32]()
+        var rec_cy = List[Float32]()
+        var rec_wp = List[Vec3]()
+
+        for pi in range(len(world.splat_clouds_3d)):
+            ref pkt = world.splat_clouds_3d[pi]
+            if pkt.cloud_id < 0 or pkt.cloud_id >= len(self.cpu_3dgs_clouds):
+                continue
+            ref cloud = self.cpu_3dgs_clouds[pkt.cloud_id]
+            if not cloud.live or len(cloud.splats) == 0:
+                continue
+            for si in range(len(cloud.splats)):
+                ref sp = cloud.splats[si]
+                if sp.opacity <= Float32(0.004):
+                    continue
+                var wp = pkt.world_mat.transform_point(sp.pos)
+                var proj = cam.project(wp)
+                if not proj[3]:
+                    continue
+                var rel = wp - cam.eye
+                var cz = rel.dot(cam.basis_f)
+                if cz < max(Float32(0.05), cam.near_z):
+                    continue
+                var key_u = bitcast[DType.uint32](cz) ^ UInt32(0xFFFFFFFF)
+                sort_keys.append(Int(key_u))
+                rec_pkt.append(pi)
+                rec_splat.append(si)
+                rec_sx.append(proj[0])
+                rec_sy.append(proj[1])
+                rec_depth.append(proj[2])
+                rec_cz.append(cz)
+                rec_cx.append(rel.dot(cam.basis_r))
+                rec_cy.append(rel.dot(cam.basis_u))
+                rec_wp.append(wp)
+
+        if len(sort_keys) == 0:
+            return
+        var order = stable_order(sort_keys)
+        for oi in range(len(order)):
+            var idx_r = order[oi]
+            ref pkt = world.splat_clouds_3d[rec_pkt[idx_r]]
+            ref cloud = self.cpu_3dgs_clouds[pkt.cloud_id]
+            ref sp = cloud.splats[rec_splat[idx_r]]
+            var sx_px = rec_sx[idx_r]
+            var sy_px = rec_sy[idx_r]
+            var pdepth = rec_depth[idx_r]
+            var cz = rec_cz[idx_r]
+            var cx = rec_cx[idx_r]
+            var cy = rec_cy[idx_r]
+            var wp = rec_wp[idx_r]
+
+            var m0 = Vec3(pkt.world_mat.at(0, 0), pkt.world_mat.at(1, 0), pkt.world_mat.at(2, 0))
+            var m1 = Vec3(pkt.world_mat.at(0, 1), pkt.world_mat.at(1, 1), pkt.world_mat.at(2, 1))
+            var m2 = Vec3(pkt.world_mat.at(0, 2), pkt.world_mat.at(1, 2), pkt.world_mat.at(2, 2))
+            var q = sp.rot.normalized()
+            var qxx = q.x * q.x
+            var qyy = q.y * q.y
+            var qzz = q.z * q.z
+            var qxy = q.x * q.y
+            var qxz = q.x * q.z
+            var qyz = q.y * q.z
+            var qwx = q.w * q.x
+            var qwy = q.w * q.y
+            var qwz = q.w * q.z
+            var b0 = Vec3(Float32(1.0) - Float32(2.0) * (qyy + qzz), Float32(2.0) * (qxy + qwz), Float32(2.0) * (qxz - qwy)) * sp.scale.x
+            var b1 = Vec3(Float32(2.0) * (qxy - qwz), Float32(1.0) - Float32(2.0) * (qxx + qzz), Float32(2.0) * (qyz + qwx)) * sp.scale.y
+            var b2 = Vec3(Float32(2.0) * (qxz + qwy), Float32(2.0) * (qyz - qwx), Float32(1.0) - Float32(2.0) * (qxx + qyy)) * sp.scale.z
+
+            var w0 = m0 * b0.x + m1 * b0.y + m2 * b0.z
+            var w1 = m0 * b1.x + m1 * b1.y + m2 * b1.z
+            var w2 = m0 * b2.x + m1 * b2.y + m2 * b2.z
+
+            var c0x = w0.dot(cam.basis_r)
+            var c0y = w0.dot(cam.basis_u)
+            var c0z = w0.dot(cam.basis_f)
+            var c1x = w1.dot(cam.basis_r)
+            var c1y = w1.dot(cam.basis_u)
+            var c1z = w1.dot(cam.basis_f)
+            var c2x = w2.dot(cam.basis_r)
+            var c2y = w2.dot(cam.basis_u)
+            var c2z = w2.dot(cam.basis_f)
+
+            var jx0 = fx
+            var jx2 = Float32(0.0)
+            var jy1 = -fy
+            var jy2 = Float32(0.0)
+            if not is_ortho:
+                var inv_cz = Float32(1.0) / cz
+                var uc = max(-lim_x, min(lim_x, cx * inv_cz))
+                var vc = max(-lim_y, min(lim_y, cy * inv_cz))
+                jx0 = fx * inv_cz
+                jx2 = -fx * uc * inv_cz
+                jy1 = -fy * inv_cz
+                jy2 = fy * vc * inv_cz
+
+            var jc0x = jx0 * c0x + jx2 * c0z
+            var jc0y = jy1 * c0y + jy2 * c0z
+            var jc1x = jx0 * c1x + jx2 * c1z
+            var jc1y = jy1 * c1y + jy2 * c1z
+            var jc2x = jx0 * c2x + jx2 * c2z
+            var jc2y = jy1 * c2y + jy2 * c2z
+
+            var cov_xx = jc0x * jc0x + jc1x * jc1x + jc2x * jc2x + Float32(0.3)
+            var cov_xy = jc0x * jc0y + jc1x * jc1y + jc2x * jc2y
+            var cov_yy = jc0y * jc0y + jc1y * jc1y + jc2y * jc2y + Float32(0.3)
+            var det = cov_xx * cov_yy - cov_xy * cov_xy
+            if det <= Float32(1.0e-6):
+                continue
+            var inv_det = Float32(1.0) / det
+            var cxx = cov_yy * inv_det
+            var cxy = -cov_xy * inv_det
+            var cyy = cov_xx * inv_det
+
+            var ext_x = min(Float32(128.0), Float32(3.0) * sqrt(max(Float32(0.0), cov_xx)))
+            var ext_y = min(Float32(128.0), Float32(3.0) * sqrt(max(Float32(0.0), cov_yy)))
+            if sx_px + ext_x < Float32(0.0) or sx_px - ext_x >= Float32(w) or sy_px + ext_y < Float32(0.0) or sy_px - ext_y >= Float32(h):
+                continue
+
+            var px0 = max(0, Int(sx_px - ext_x))
+            var px1 = min(w - 1, Int(sx_px + ext_x))
+            var py0 = max(0, Int(sy_px - ext_y))
+            var py1 = min(h - 1, Int(sy_px + ext_y))
+            if px1 < px0 or py1 < py0:
+                continue
+
+            var dir_w = (wp - cam.eye).normalized()
+            var dir_loc = Vec3(m0.dot(dir_w), m1.dot(dir_w), m2.dot(dir_w)).normalized()
+            var rgb = sp.eval_sh_color(dir_loc, min(pkt.max_sh_degree, cloud.max_sh_degree))
+            var sr = max(Float32(0.0), min(Float32(1.0), rgb.x))
+            var sg = max(Float32(0.0), min(Float32(1.0), rgb.y))
+            var sb = max(Float32(0.0), min(Float32(1.0), rgb.z))
+
+            for py in range(py0, py1 + 1):
+                var dy = Float32(py) + Float32(0.5) - sy_px
+                var row_off = py * w
+                for px in range(px0, px1 + 1):
+                    var idx = row_off + px
+                    if pdepth < self.cpu_canvas.depth[idx]:
+                        continue
+                    var dx = Float32(px) + Float32(0.5) - sx_px
+                    var power = Float32(-0.5) * (cxx * dx * dx + Float32(2.0) * cxy * dx * dy + cyy * dy * dy)
+                    if power > Float32(0.0) or power < Float32(-4.5):
+                        continue
+                    var alpha = min(Float32(0.99), sp.opacity * exp(power))
+                    if alpha > Float32(0.0039):
+                        _blend_pixel(self.cpu_canvas.pixels, idx, sr, sg, sb, alpha)
+
     def _render_tier0_simd(mut self, world: RenderWorld, ui: UiDrawList) -> Bool:
         if self.solid_background.x >= 0:
             var rgb = Self._linear_to_argb_sky(self.solid_background)
@@ -2905,6 +3628,9 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
         var particle_light = max(Float32(0.1), world.ibl_intensity*0.4 + max(Float32(0), world.sun_dir.y)*0.6)
         self.cpu_particles.render(self.cpu_canvas, cam, world.particle_emitters, world.delta_time, particle_light)
 
+        if len(world.splat_clouds_3d) > 0:
+            self._render_tier0_3dgs(world, cam)
+
         var n_dbg = world.debug_lines.segment_count()
         for s_i in range(n_dbg):
             var v0 = world.debug_lines.vertices[s_i * 2]
@@ -3023,6 +3749,10 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
         gpu.ibl_intensity = world.ibl_intensity
         gpu.exposure = world.camera.exposure
         gpu.solid_background = self.solid_background
+        if self.hdri_active:
+            gpu.hdri_active = True
+            gpu.hdri_show_background = self.hdri_show_background
+            gpu.hdri_rotation_deg = self.hdri_rotation_deg
         gpu.ui_time_sec = self.ui_time_sec
         gpu.ui_dpi_scale = self.ui_dpi_scale
         gpu.ui_global_flags = self.ui_global_flags
@@ -3072,6 +3802,10 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
             gpu.add_cluster_light(world.cluster_lights[l_i])
         for d_i in range(len(world.decals)):
             gpu.add_decal(world.decals[d_i])
+        for gs_i in range(len(world.splat_clouds_3d)):
+            ref pkt = world.splat_clouds_3d[gs_i]
+            if pkt.cloud_id >= 0 and pkt.cloud_id < len(self.cpu_3dgs_clouds) and self.cpu_3dgs_clouds[pkt.cloud_id].live:
+                gpu.draw_3dgs_cloud(pkt.cloud_id, pkt.world_mat, pkt.max_sh_degree)
 
         # Copy caller UI primitives + project 3D DebugLineBatch into GPU SDF `PRIM_LINE` segments
         for p_i in range(ui.count()):
@@ -3181,10 +3915,8 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
                 dead_cloth.append(kv.key)
         for k in dead_cloth:
             var mid = self.xpbd_cloth_mesh_ids.pop(k, -1)
-            if mid >= 0 and self.uses_vulkan():
-                _ = self.gpu_slot[0].remove_mesh(mid)
-            if mid >= 0 and mid < len(self.cpu_meshes):
-                self.cpu_meshes[mid] = NativeMesh()
+            if mid >= 0:
+                _ = self.remove_mesh(mid)
 
         var dead_rope = List[UInt64]()
         for kv in self.xpbd_rope_mesh_ids.items():
@@ -3192,10 +3924,8 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
                 dead_rope.append(kv.key)
         for k in dead_rope:
             var mid = self.xpbd_rope_mesh_ids.pop(k, -1)
-            if mid >= 0 and self.uses_vulkan():
-                _ = self.gpu_slot[0].remove_mesh(mid)
-            if mid >= 0 and mid < len(self.cpu_meshes):
-                self.cpu_meshes[mid] = NativeMesh()
+            if mid >= 0:
+                _ = self.remove_mesh(mid)
 
         return synced
 
@@ -3222,8 +3952,8 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
                     else:
                         self.cpu_meshes[mid] = mesh.copy()
                         return mid
-            if mid >= 0 and self.uses_vulkan():
-                _ = self.gpu_slot[0].remove_mesh(mid)
+            if mid >= 0:
+                _ = self.remove_mesh(mid)
         var new_mid = self.register_mesh(mesh, mat_id, build_lods=False)
         if new_mid >= 0:
             if is_rope:

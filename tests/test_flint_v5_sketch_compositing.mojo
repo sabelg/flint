@@ -75,7 +75,11 @@ def main() raises:
         print("Tier 0: no Vulkan stage with dynamic rendering and descriptor indexing")
         assert_true(not env_flag("FLINT_REQUIRE_GPU"), "GPU capture requires Vulkan")
         assert_equal(stage.camera_texture(StageCamera(Vec3(0,0,-3), Vec3()), 64,64), -1)
-        assert_true(not stage.add_image_effect(pure_red))
+        assert_true(stage.add_image_effect(pure_red))
+        var r_ptr = stage.app.resources.get_ptr[ScalableRenderer]()
+        assert_true(Bool(r_ptr))
+        assert_equal(len(r_ptr.value()[unsafe_offset=0].cpu_image_effects), 1)
+        assert_equal(r_ptr.value()[unsafe_offset=0].cpu_image_effects[0].name, "effect")
         stage.app.shutdown()
         return
     var path = "/tmp/flint-sketch-effects-" + String(external_call["getpid", Int32]()) + ".png"

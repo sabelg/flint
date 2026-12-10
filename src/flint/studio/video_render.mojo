@@ -1,19 +1,27 @@
-"""Zero-Dependency Programmatic Video Renderer: `.y4m`, `.gif`, `.wav` & Studio Preview HTML (`flint.studio.video_render`).
+"""Zero-Dependency Programmatic Video Renderer: `.mp4`, `.y4m`, `.gif`, `.wav` & Studio Preview HTML (`flint.studio.video_render`).
 
 Pure-Mojo 1.2 video rendering pipeline (zero Skia/FFmpeg C linkage):
   - 3 built-in programmatic motion presets (`flint_launch_reel`, `signal_lab_explainer`,
     `beat_kinetic_card`) driven by `FrameClock`, `BeatGrid`, `KeyframeTrack`, and `VideoSequencer`.
+  - Pure-Mojo compressed ISO BMFF `.mp4` (`mp4v` / 4:2:0 Baseline JPEG) video encoder & muxer.
   - Pure-Mojo `YUV4MPEG2` (`.y4m` BT.709 `C420jpeg`) lossless video stream writer.
   - Pure-Mojo animated `GIF89a` writer via Flint's `write_animated_gif`.
   - Pure-Mojo beat-synced 16-bit PCM RIFF `.wav` soundtrack synthesizer.
   - Single-file offline scrubbable HTML timeline studio preview (`export_video_preview_html`).
 """
 from std.collections import List
-from std.math import exp, floor, max, min, sin
+from std.math import exp, floor, isfinite, max, min, sin
 
 from flint.assets.json_write import json_quote
 from flint.platform.os import make_dirs, parent_directory, write_file_durable
 from flint.sketch.stage_capture import write_animated_gif
+from flint.studio.mp4_muxer import (
+    Jpeg420EncoderContext,
+    encode_mp4_video,
+    encode_mp4_video_argb,
+    mux_mp4_mjpeg_frames,
+    write_mp4_bytes_durable,
+)
 from flint.studio.video_canvas import FrameCanvas, export_frame_svg, rasterize_frame_argb
 from flint.studio.video_timeline import (
     EASE_IN_OUT_CUBIC,
@@ -38,6 +46,14 @@ def list_video_presets() -> List[String]:
     out.append("signal_lab_explainer")
     out.append("beat_kinetic_card")
     return out^
+
+
+def is_valid_video_preset(preset: String) -> Bool:
+    var ps = list_video_presets()
+    for i in range(len(ps)):
+        if ps[i] == preset:
+            return True
+    return False
 
 
 def _write_text_file(path: String, text: String) -> Bool:
@@ -192,11 +208,17 @@ def write_y4m_video(
     fps: Int = 30,
 ) -> Bool:
     """Writes a standard lossless-container `YUV4MPEG2` (`.y4m` C420jpeg) video stream."""
-    if len(frames) == 0 or width <= 0 or height <= 0:
+    if len(frames) == 0 or width < 2 or height < 2 or fps <= 0:
         return False
     # Ensure even dimensions for 4:2:0 chroma subsampling
     var w = width & (~1)
     var h = height & (~1)
+    if w <= 0 or h <= 0:
+        return False
+    var min_px = (h - 1) * width + w
+    for fi in range(len(frames)):
+        if len(frames[fi]) < min_px:
+            return False
     var cw = w // 2
     var ch = h // 2
     var frame_bytes = w * h + 2 * cw * ch
@@ -255,6 +277,41 @@ def write_y4m_video(
     if par.byte_length() > 0 and par != ".":
         _ = make_dirs(par)
     return write_file_durable(path, out)
+
+
+# ---------------------------------------------------------------------------
+# Pure-Mojo Compressed ISO BMFF `.mp4` Video Writer (Delegated to `mp4_muxer`)
+# ---------------------------------------------------------------------------
+
+
+def write_mp4_video(
+    path: String,
+    frames: List[List[UInt32]],
+    width: Int,
+    height: Int,
+    fps: Int = 30,
+    quality: Int = 80,
+) -> Tuple[Bool, Int]:
+    """Encodes ARGB frames into a Pure-Mojo compressed ISO BMFF `.mp4` file. Returns `(ok, bytes_written)`."""
+    if path.byte_length() == 0:
+        return (False, 0)
+    var mp4_bytes = encode_mp4_video_argb(frames, width, height, fps, quality)
+    return write_mp4_bytes_durable(path, mp4_bytes)
+
+
+def write_mp4_video(
+    path: String,
+    frames: List[FrameCanvas],
+    width: Int,
+    height: Int,
+    fps: Int = 30,
+    quality: Int = 80,
+) -> Tuple[Bool, Int]:
+    """Streams `FrameCanvas` rasterization + 4:2:0 JPEG encoding into an `.mp4` file. Returns `(ok, bytes_written)`."""
+    if path.byte_length() == 0:
+        return (False, 0)
+    var mp4_bytes = encode_mp4_video(frames, width, height, fps, quality)
+    return write_mp4_bytes_durable(path, mp4_bytes)
 
 
 # ---------------------------------------------------------------------------
@@ -365,7 +422,6 @@ def export_video_preview_html(
     return html
 
 
-@fieldwise_init
 struct VideoRenderConfig(Copyable, Movable):
     var preset: String
     var width: Int
@@ -373,9 +429,30 @@ struct VideoRenderConfig(Copyable, Movable):
     var fps: Int
     var total_frames: Int
     var bpm: Float32
+    var mp4_out: String
+    var mp4_quality: Int
+
+    def __init__(
+        out self,
+        preset: String,
+        width: Int,
+        height: Int,
+        fps: Int,
+        total_frames: Int,
+        bpm: Float32,
+        mp4_out: String = "",
+        mp4_quality: Int = 80,
+    ):
+        self.preset = preset
+        self.width = width
+        self.height = height
+        self.fps = fps
+        self.total_frames = total_frames
+        self.bpm = bpm
+        self.mp4_out = mp4_out
+        self.mp4_quality = mp4_quality
 
 
-@fieldwise_init
 struct VideoRenderResult(Copyable, Movable):
     var ok: Bool
     var preset: String
@@ -387,6 +464,36 @@ struct VideoRenderResult(Copyable, Movable):
     var wrote_preview_html: Bool
     var svg_bytes: Int
     var preview_html_bytes: Int
+    var wrote_mp4: Bool
+    var mp4_bytes: Int
+
+    def __init__(
+        out self,
+        ok: Bool,
+        preset: String,
+        frames_rendered: Int,
+        wrote_gif: Bool,
+        wrote_y4m: Bool,
+        wrote_wav: Bool,
+        wrote_svg: Bool,
+        wrote_preview_html: Bool,
+        svg_bytes: Int,
+        preview_html_bytes: Int,
+        wrote_mp4: Bool = False,
+        mp4_bytes: Int = 0,
+    ):
+        self.ok = ok
+        self.preset = preset
+        self.frames_rendered = frames_rendered
+        self.wrote_gif = wrote_gif
+        self.wrote_y4m = wrote_y4m
+        self.wrote_wav = wrote_wav
+        self.wrote_svg = wrote_svg
+        self.wrote_preview_html = wrote_preview_html
+        self.svg_bytes = svg_bytes
+        self.preview_html_bytes = preview_html_bytes
+        self.wrote_mp4 = wrote_mp4
+        self.mp4_bytes = mp4_bytes
 
 
 def render_programmatic_video(
@@ -397,17 +504,40 @@ def render_programmatic_video(
     svg_out: String = "",
     svg_frame_idx: Int = 0,
     preview_html_out: String = "",
+    mp4_out: String = "",
+    mp4_quality: Int = -999999,
 ) -> VideoRenderResult:
-    """Renders all frames deterministically and writes any requested `.gif`, `.y4m`, `.wav`, `.svg`, or `.html`."""
-    var w = max(32, cfg.width & (~1))
-    var h = max(32, cfg.height & (~1))
-    var fps = max(1, cfg.fps)
+    """Renders all frames deterministically and writes any requested `.mp4`, `.gif`, `.y4m`, `.wav`, `.svg`, or `.html`."""
+    var effective_mp4_q = cfg.mp4_quality if mp4_quality == -999999 else mp4_quality
+    if (
+        not is_valid_video_preset(cfg.preset)
+        or cfg.width < 2
+        or cfg.height < 2
+        or cfg.fps <= 0
+        or cfg.total_frames <= 0
+        or not isfinite(cfg.bpm)
+        or cfg.bpm <= Float32(0.0)
+        or effective_mp4_q < 0
+        or effective_mp4_q > 100
+    ):
+        return VideoRenderResult(
+            False, cfg.preset, 0, False, False, False, False, False, 0, 0, False, 0
+        )
+    var w = cfg.width & (~1)
+    var h = cfg.height & (~1)
+    var fps = max(1, min(1000000, cfg.fps))
     var n_frames = max(1, cfg.total_frames)
+    var effective_mp4_out = mp4_out if mp4_out.byte_length() > 0 else cfg.mp4_out
+    var want_mp4 = effective_mp4_out.byte_length() > 0
     var need_raster = gif_out.byte_length() > 0 or y4m_out.byte_length() > 0
+    var stream_mp4 = want_mp4 and not need_raster
     var need_all_svg = preview_html_out.byte_length() > 0
     var target_svg_i = max(0, min(n_frames - 1, svg_frame_idx))
 
     var raster_frames = List[List[UInt32]]()
+    var mp4_ctx = Jpeg420EncoderContext(effective_mp4_q)
+    var mp4_encoded = List[List[UInt8]](capacity=n_frames if stream_mp4 else 0)
+    var mp4_stream_ok = True
     var svg_frames = List[String]()
     var single_svg = String("")
 
@@ -416,6 +546,13 @@ def render_programmatic_video(
         var cv = build_video_frame(cfg.preset, clk, w, h, cfg.bpm)
         if need_raster:
             raster_frames.append(rasterize_frame_argb(cv))
+        elif stream_mp4:
+            var px = rasterize_frame_argb(cv)
+            var sample = mp4_ctx.encode_frame(px, w, h, cv.width)
+            if len(sample) > 0:
+                mp4_encoded.append(sample^)
+            else:
+                mp4_stream_ok = False
         if need_all_svg:
             var s = export_frame_svg(cv)
             if fi == target_svg_i:
@@ -431,6 +568,8 @@ def render_programmatic_video(
     var wrote_svg = False
     var wrote_html = False
     var html_bytes = 0
+    var wrote_mp4 = False
+    var mp4_bytes = 0
 
     if gif_out.byte_length() > 0:
         var delay_cs = max(2, Int(Float32(100.0) / Float32(fps) + Float32(0.5)))
@@ -441,6 +580,21 @@ def render_programmatic_video(
         wrote_y4m = write_y4m_video(y4m_out, raster_frames, w, h, fps)
         if not wrote_y4m:
             ok = False
+    if want_mp4:
+        if stream_mp4:
+            if mp4_stream_ok and len(mp4_encoded) == n_frames:
+                var mp4_buf = mux_mp4_mjpeg_frames(mp4_encoded, w, h, fps)
+                var mp4_res = write_mp4_bytes_durable(effective_mp4_out, mp4_buf)
+                wrote_mp4 = mp4_res[0]
+                mp4_bytes = mp4_res[1]
+            if not wrote_mp4:
+                ok = False
+        else:
+            var mp4_res = write_mp4_video(effective_mp4_out, raster_frames, w, h, fps, effective_mp4_q)
+            wrote_mp4 = mp4_res[0]
+            mp4_bytes = mp4_res[1]
+            if not wrote_mp4:
+                ok = False
     if wav_out.byte_length() > 0:
         wrote_wav = write_beat_wav(wav_out, Float32(n_frames) / Float32(fps), cfg.bpm)
         if not wrote_wav:
@@ -467,4 +621,6 @@ def render_programmatic_video(
         wrote_html,
         single_svg.byte_length(),
         html_bytes,
+        wrote_mp4,
+        mp4_bytes,
     )

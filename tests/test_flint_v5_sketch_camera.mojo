@@ -7,7 +7,7 @@ from flint.core.math import Vec3
 from flint.platform.os import env_flag, read_bytes, remove_file
 from flint.procedural.shapes import box
 from flint.render.plugin import EnvironmentComponent, PointLightComponent, SpotLightComponent
-from flint.render.render_world import RENDER_TIER_0_HEADLESS_SIMD, RENDER_TIER_2_AAA_VISBUFFER_RT
+from flint.render.render_world import RENDER_TIER_0_HEADLESS_SIMD, RENDER_TIER_2_AAA_VISBUFFER_RT, ScalableRenderer
 from flint.sketch import Stage3D, StageCamera, StageMaterial
 from flint.sketch.stage import StageStateResource
 from flint.sketch.guest import Stage3D as GuestStage
@@ -50,7 +50,7 @@ def check_camera(tier: UInt32) raises:
     stage.set_background(Vec3(0.001, 0.001, 0.004))
     stage.set_environment_intensity(0.2)
     stage.set_exposure(1)
-    assert_equal(stage.set_bloom(0), stage.uses_vulkan())
+    assert_true(stage.set_bloom(0))
     var lamp = stage.point_light(Vec3(0, 2, -3), Vec3(1, 1, 1))
     assert_true(stage.set_light(lamp, Vec3(0.5, 0.25, 0.1), 4))
     assert_equal(stage.app.world.get_ptr[PointLightComponent](stage.entity_of(lamp)).value()[].radiance.x, Float32(2))
@@ -100,7 +100,8 @@ def check_guest_camera() raises:
     guest.set_environment_intensity(0.25)
     guest.set_exposure(1.25)
     guest.set_background(Vec3(0.1, 0.2, 0.3))
-    assert_false(guest.set_bloom(0.4))
+    assert_true(guest.set_bloom(0.4))
+    assert_equal(host.stage.app.resources.get_ptr[ScalableRenderer]().value()[].bloom_intensity, Float32(0.4))
     var lamp = guest.point_light(Vec3(0, 1, 0), Vec3(1, 1, 1))
     assert_true(guest.set_light(lamp, Vec3(0, 1, 0), 3))
     ref settings = host.stage.app.resources.get_ptr[StageStateResource]().value()[]

@@ -97,6 +97,7 @@ from flint.render.material_graph import (
 )
 from flint.render.render_world import (
     RENDER_TIER_2_AAA_VISBUFFER_RT,
+    GaussianSplatPacket,
     RenderCameraPacket,
     RenderExtractor,
     RenderWorld,
@@ -848,12 +849,60 @@ struct SpotLightComponent(SerializableComponent, ImplicitlyCopyable):
         return Self(rad, rng, inn, out_d, dir, en)
 
 
+struct GaussianSplatComponent(SerializableComponent, ImplicitlyCopyable):
+    """3D Gaussian Splatting cloud attachment extracted into `RenderWorld.splat_clouds_3d`."""
+    comptime COMPONENT_ID: UInt64 = comp_hash64("flint.render.GaussianSplatComponent")
+    comptime STORAGE_MODE: Int = STORAGE_TABLE
+    comptime SCHEMA_NAME: StaticString = "GaussianSplatComponent"
+    comptime SCHEMA_FOURCC: UInt32 = fourcc("R3GS")
+    comptime SCHEMA_VERSION: Int = 1
+
+    var cloud_id: Int
+    var max_sh_degree: Int
+    var visible: Bool
+
+    def __init__(out self, cloud_id: Int = -1, max_sh_degree: Int = 3, visible: Bool = True):
+        self.cloud_id = cloud_id
+        self.max_sh_degree = max(0, min(3, max_sh_degree))
+        self.visible = visible
+
+    def write_bin(self, mut out: BlobWriter):
+        out.integer(self.cloud_id)
+        out.integer(self.max_sh_degree)
+        out.boolean(self.visible)
+
+    @staticmethod
+    def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
+        _ = version
+        var cid = reader.integer()
+        var deg = reader.integer()
+        var vis = reader.boolean()
+        if reader.failed:
+            raise Error("GaussianSplatComponent: truncated blob")
+        return Self(cid, deg, vis)
+
+    def write_json(self) -> String:
+        return (
+            "{\"cloud_id\": " + String(self.cloud_id)
+            + ", \"max_sh_degree\": " + String(self.max_sh_degree)
+            + ", \"visible\": " + ("true" if self.visible else "false")
+            + "}"
+        )
+
+    @staticmethod
+    def read_json(doc: JsonDocument, node: Int) raises -> Self:
+        var cid = doc.integer(doc.object_get(node, "cloud_id"), -1)
+        var deg = doc.integer(doc.object_get(node, "max_sh_degree"), 3)
+        var vis = doc.boolean(doc.object_get(node, "visible"), True)
+        return Self(cid, deg, vis)
+
+
 # ---------------------------------------------------------------------------
 # Registration
 # ---------------------------------------------------------------------------
 
 def register_render_components(mut world: World):
-    """Idempotently registers all 7 render components + custom binary hooks on `world`."""
+    """Idempotently registers all 8 render components + custom binary hooks on `world`."""
     _register_non_trivial_render[MeshRendererComponent](world)
     _ = world.register_component[CameraComponent]()
     _ = world.register_component[PointLightComponent]()
@@ -861,10 +910,11 @@ def register_render_components(mut world: World):
     _ = world.register_component[VatCrowdComponent]()
     _ = world.register_component[EnvironmentComponent]()
     _ = world.register_component[SpotLightComponent]()
+    _ = world.register_component[GaussianSplatComponent]()
 
 
 def register_render_codecs(mut reg: ComponentRegistry):
-    """Registers all 7 render `SerializableComponent` codecs on `ComponentRegistry`."""
+    """Registers all 8 render `SerializableComponent` codecs on `ComponentRegistry`."""
     reg.register[MeshRendererComponent]()
     reg.register[CameraComponent]()
     reg.register[PointLightComponent]()
@@ -872,6 +922,7 @@ def register_render_codecs(mut reg: ComponentRegistry):
     reg.register[VatCrowdComponent]()
     reg.register[EnvironmentComponent]()
     reg.register[SpotLightComponent]()
+    reg.register[GaussianSplatComponent]()
 
 
 # ---------------------------------------------------------------------------
@@ -2083,6 +2134,22 @@ def _sys_render_extract_and_draw(
             vc.material_id,
         )
 
+    # 3b. Extract GaussianSplatComponents
+    var gs_mask = world.bit_for[GaussianSplatComponent]().union(world.bit_for[GlobalTransform]())
+    var gs_entities = world.query_entities(gs_mask)
+    for i in range(len(gs_entities)):
+        var e = gs_entities[i]
+        var gs_opt = world.get_ptr[GaussianSplatComponent](e)
+        if not gs_opt or not gs_opt.value()[unsafe_offset=0].visible:
+            continue
+        ref gs = gs_opt.value()[unsafe_offset=0]
+        if gs.cloud_id < 0:
+            continue
+        var gt = _interpolated_gt(world, e, alpha)
+        render_world.splat_clouds_3d.append(
+            GaussianSplatPacket(e.to_bits(), gs.cloud_id, gt.matrix.copy(), gs.max_sh_degree)
+        )
+
     # 4. Extract PointLightComponents, SpotLightComponents & EnvironmentComponent
     var env_mask = world.bit_for[EnvironmentComponent]()
     var env_entities = world.query_entities(env_mask)
@@ -2226,9 +2293,10 @@ struct RenderPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
         var b_env = app.world.bit_for[EnvironmentComponent]()
         var b_mat = app.world.bit_for[MaterialOverrideComponent]()
         var b_vat = app.world.bit_for[VatCrowdComponent]()
+        var b_3dgs = app.world.bit_for[GaussianSplatComponent]()
         var all_reads = (
             b_gt.union(b_prev).union(b_mesh).union(b_cam)
-            .union(b_lgt).union(b_spot).union(b_env).union(b_mat).union(b_vat)
+            .union(b_lgt).union(b_spot).union(b_env).union(b_mat).union(b_vat).union(b_3dgs)
         )
 
         if not _has_render_system(app, STAGE_LAST, "flint.render.extract_and_draw"):

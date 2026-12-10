@@ -8,7 +8,7 @@ from flint.core.serial import BlobWriter
 from flint.render.aaa_ibl import BakedIblEnvironment
 from flint.ecs.world import Entity
 from flint.platform.os import write_bytes
-from flint.render.material_graph import MAT_FLAG_ALPHA_BLEND, MAT_UV1_SHIFT, MaterialAsset
+from flint.render.material_graph import BINDLESS_SLOT_NONE, MAT_FLAG_ALPHA_BLEND, MAT_UV1_SHIFT, MaterialAsset
 from flint.render.render_world import RenderWorld, ScalableRenderer
 from flint.render.shader_dsl import SHADER_PARAM_MAX_FLOATS
 from flint.render.surface_shader import SurfaceShader
@@ -102,8 +102,10 @@ struct _TextureTable(Movable):
         self.ids = Dict[UInt64, Int]()
 
     def image(mut self, source: TextureBake, slot: UInt16) -> UInt32:
+        if slot == BINDLESS_SLOT_NONE:
+            return 0
         var index = Int(slot)
-        if index >= len(source.images):
+        if index < 0 or index >= len(source.images):
             return 0  # zero selects the viewer's default surface
         var key = (UInt64(source.revisions[index]) << 32) | UInt64(index)
         var known = self.ids.get(key)
@@ -302,6 +304,7 @@ def _build_meta_json(
     st: StageStateResource,
     downgrade_mask: UInt32,
     extra_custom_shaders: List[CustomShaderWebEntry] = List[CustomShaderWebEntry](),
+    draw_detail_maps: List[UInt32] = List[UInt32](),
 ) -> String:
     var mask = downgrade_mask
     var custom_shaders = extra_custom_shaders.copy()
@@ -352,13 +355,24 @@ def _build_meta_json(
     var fog_color = Vec3(0.14, 0.19, 0.28) if st.active_mood == "moonlit_fog" else Vec3(0.10, 0.08, 0.18)
     var bloom_intensity = Float32(0.18) if (mask & DOWNGRADE_BLOOM) != 0 else Float32(0.0)
     var bloom_threshold = Float32(1.0)
+    if renderer.bloom_explicitly_set:
+        bloom_intensity = renderer.bloom_intensity
+        bloom_threshold = renderer.bloom_threshold
+        if bloom_intensity > Float32(0.001):
+            mask |= DOWNGRADE_BLOOM
+        else:
+            mask &= ~DOWNGRADE_BLOOM
+    elif renderer.bloom_intensity > Float32(0.001):
+        bloom_intensity = renderer.bloom_intensity
+        bloom_threshold = renderer.bloom_threshold
+        mask |= DOWNGRADE_BLOOM
     if renderer.uses_vulkan():
         ref gpu = renderer.gpu_slot[0]
         if gpu.enable_froxel_fog:
             fog_enabled = True
             fog_density = gpu.fog_density
             fog_color = gpu.fog_albedo
-        if gpu.bloom_intensity > Float32(0.001):
+        if (not renderer.bloom_explicitly_set) and gpu.bloom_intensity > Float32(0.001):
             bloom_intensity = gpu.bloom_intensity
             bloom_threshold = gpu.bloom_threshold
             mask |= DOWNGRADE_BLOOM
@@ -432,14 +446,6 @@ def _build_meta_json(
             "approximated",
             "Cel/toon band quantization approximated in WebGL2 lookdev shader",
         )
-    if (mask & DOWNGRADE_WATER) != 0:
-        _append_downgrade(
-            downgrades,
-            dcount,
-            "water",
-            "approximated",
-            "Water plane ripples and Fresnel reflection approximated in WebGL2",
-        )
     if (mask & DOWNGRADE_PARTICLES) != 0:
         _append_downgrade(
             downgrades,
@@ -455,14 +461,6 @@ def _build_meta_json(
             "fog",
             "approximated",
             "Volumetric froxel fog approximated with exponential aerial perspective",
-        )
-    if (mask & DOWNGRADE_BLOOM) != 0:
-        _append_downgrade(
-            downgrades,
-            dcount,
-            "bloom",
-            "approximated",
-            "Multi-mip HDR bloom approximated with post-tonemap highlight bloom",
         )
     if (mask & DOWNGRADE_CAMERA_TEXTURE) != 0:
         _append_downgrade(
@@ -526,6 +524,83 @@ def _build_meta_json(
         out += ', "custom_shaders": ' + _serialize_custom_shaders_json(custom_shaders)
     else:
         out += ', "custom_shaders": []'
+    out += ', "image_effects": ['
+    var fx_written = 0
+    for fx_i in range(len(renderer.cpu_image_effects)):
+        ref fx = renderer.cpu_image_effects[fx_i]
+        if fx.wgsl.byte_length() == 0 and fx.glsl_es300.byte_length() == 0:
+            continue
+        if fx_written > 0:
+            out += ", "
+        out += '{"id": ' + String(fx_i)
+        out += ', "order": ' + String(fx_written)
+        out += ', "name": ' + json_quote(fx.name)
+        out += ', "enabled": ' + ("true" if fx.enabled else "false")
+        out += ', "wgsl": ' + json_quote(fx.wgsl)
+        out += ', "glsl_es300": ' + json_quote(fx.glsl_es300)
+        out += ', "params": ['
+        for fp in range(SHADER_PARAM_MAX_FLOATS):
+            if fp > 0:
+                out += ", "
+            var pval = fx.params.values[fp] if fp < len(fx.params.values) else Float32(0.0)
+            out += _json_f32(pval, Float32(0.0))
+        out += "]}"
+        fx_written += 1
+    out += "]"
+    if st.camera_spline_active and len(st.camera_spline_path.keyframes) > 0:
+        out += ', "camera_spline": {'
+        out += '"name": ' + json_quote(st.camera_spline_path.name)
+        out += ', "duration_s": ' + _json_f32(st.camera_spline_duration_s, Float32(10.0))
+        out += ', "loop": ' + ("true" if st.camera_spline_loop else "false")
+        out += ', "keyframes": ['
+        for ki in range(len(st.camera_spline_path.keyframes)):
+            if ki > 0:
+                out += ", "
+            ref kf = st.camera_spline_path.keyframes[ki]
+            out += '{"t": ' + _json_f32(kf.time_sec, Float32(0.0))
+            out += ', "pos": ' + _json_vec3(kf.pos)
+            out += ', "look_at": ' + _json_vec3(kf.look_at)
+            out += ', "roll_deg": ' + _json_f32(kf.roll_deg, Float32(0.0))
+            out += ', "fov_deg": ' + _json_f32(kf.fov_deg, Float32(55.0)) + "}"
+        out += "]}"
+    else:
+        out += ', "camera_spline": null'
+    out += ', "gaussian_splats": ['
+    var gs_written = 0
+    var gs_total_count = 0
+    for gi in range(len(world.splat_clouds_3d)):
+        ref pkt = world.splat_clouds_3d[gi]
+        if pkt.cloud_id < 0 or pkt.cloud_id >= len(renderer.cpu_3dgs_clouds):
+            continue
+        ref cloud = renderer.cpu_3dgs_clouds[pkt.cloud_id]
+        if not cloud.live or len(cloud.splats) == 0:
+            continue
+        if gs_written > 0:
+            out += ", "
+        var eff_deg = min(pkt.max_sh_degree, cloud.max_sh_degree)
+        out += '{"id": ' + String(gs_written)
+        out += ', "cloud_id": ' + String(pkt.cloud_id)
+        out += ', "name": ' + json_quote(cloud.name)
+        out += ', "count": ' + String(len(cloud.splats))
+        out += ', "sh_degree": ' + String(eff_deg)
+        out += ', "bounds_min": ' + _json_vec3(cloud.bounds_min)
+        out += ', "bounds_max": ' + _json_vec3(cloud.bounds_max)
+        out += ', "transform": ['
+        for ti in range(16):
+            if ti > 0:
+                out += ", "
+            out += _json_f32(pkt.world_mat.values[ti], Float32(0.0))
+        out += "]}"
+        gs_written += 1
+        gs_total_count += len(cloud.splats)
+    out += "]"
+    out += ', "gaussian_splats_count": ' + String(gs_total_count)
+    out += ', "draw_detail_maps": ['
+    for di in range(len(draw_detail_maps)):
+        if di > 0:
+            out += ", "
+        out += String(draw_detail_maps[di])
+    out += "]"
     out += ', "tweaks": ' + tweaks_json
     out += "}"
     return out^
@@ -557,6 +632,7 @@ def bake_web_scene(mut host: SketchHostContext, path: String, count: Int, fps: I
     var probe_count = 0
     var previous_revision = 0
     var reported_fallbacks = UInt32(0)
+    var draw_detail_maps = List[UInt32]()
     var view = host.stage.camera_view()
     var dt = 1 / Float32(fps)
     for frame in range(count):
@@ -688,16 +764,33 @@ def bake_web_scene(mut host: SketchHostContext, path: String, count: Int, fps: I
                     draw.f32(matrix.values[j])
                 if material < 0:
                     material = renderer.cpu_mesh_materials[mr.mesh_id]
+                var detail_tex_id = UInt32(0)
                 if material >= 0 and material < len(renderer.materials):
-                    _report_material_fallbacks(renderer.materials[material], material, renderer, reported_fallbacks)
-                    textures.material(draw, renderer.materials[material], renderer.texture_bake)
+                    ref mat_ref = renderer.materials[material]
+                    _report_material_fallbacks(mat_ref, material, renderer, reported_fallbacks)
+                    textures.material(draw, mat_ref, renderer.texture_bake)
+                    if mat_ref.detail_normal_slot != BINDLESS_SLOT_NONE:
+                        detail_tex_id = textures.image(renderer.texture_bake, mat_ref.detail_normal_slot)
                 else:
                     textures.material(draw, MaterialAsset(), renderer.texture_bake)
+                draw_detail_maps.append(detail_tex_id)
                 objects += 1
         frames.u32(UInt32(objects))
         frames.data.extend(draw.data.copy())
-    if len(mesh_ids) == 0 and not allow_empty:
-        print("[Flint Sketch Host] No visible triangle meshes for the browser preview.")
+    ref final_world = host.stage.app.resources.get_ptr[RenderWorld]().value()[]
+    ref final_renderer = host.stage.app.resources.get_ptr[ScalableRenderer]().value()[]
+    var total_splat_count = 0
+    var active_splat_pkts = List[Int]()
+    for gi in range(len(final_world.splat_clouds_3d)):
+        ref pkt = final_world.splat_clouds_3d[gi]
+        if pkt.cloud_id >= 0 and pkt.cloud_id < len(final_renderer.cpu_3dgs_clouds):
+            ref cloud = final_renderer.cpu_3dgs_clouds[pkt.cloud_id]
+            if cloud.live and len(cloud.splats) > 0:
+                active_splat_pkts.append(gi)
+                total_splat_count += len(cloud.splats)
+
+    if len(mesh_ids) == 0 and total_splat_count == 0 and not allow_empty:
+        print("[Flint Sketch Host] No visible triangle meshes or 3DGS splats for the browser preview.")
         return False
     var out = BlobWriter()
     out.u32(SCENE_V7_VERSION)
@@ -718,13 +811,45 @@ def bake_web_scene(mut host: SketchHostContext, path: String, count: Int, fps: I
     out.data.extend(hierarchy.strings.data.copy())
     out.u32(UInt32(len(hierarchy.nodes)))
     out.data.extend(hierarchy.paths.data.copy())
+    if total_splat_count > 0:
+        out.u32(UInt32(0x53474433))  # "3DGS" LE trailing chunk
+        out.u32(UInt32(1))           # chunk_version = 1
+        out.u32(UInt32(len(active_splat_pkts)))
+        for ai in range(len(active_splat_pkts)):
+            ref pkt = final_world.splat_clouds_3d[active_splat_pkts[ai]]
+            ref cloud = final_renderer.cpu_3dgs_clouds[pkt.cloud_id]
+            var eff_deg = max(0, min(3, min(pkt.max_sh_degree, cloud.max_sh_degree)))
+            var k_rest = 3 * ((eff_deg + 1) * (eff_deg + 1) - 1)
+            out.u32(UInt32(len(cloud.splats)))
+            out.u32(UInt32(eff_deg))
+            out.u32(UInt32(0))
+            for mi in range(16):
+                out.f32(pkt.world_mat.values[mi])
+            for si in range(len(cloud.splats)):
+                ref sp = cloud.splats[si]
+                var q = sp.rot.normalized()
+                out.vec3(sp.pos)
+                out.f32(sp.opacity)
+                out.vec3(sp.scale)
+                out.f32(q.x)
+                out.f32(q.y)
+                out.f32(q.z)
+                out.f32(q.w)
+                out.vec3(sp.sh_dc)
+                for ri in range(k_rest):
+                    out.f32(sp.sh_rest[ri])
     if not write_bytes(path, out.data):
         return False
 
-    ref final_world = host.stage.app.resources.get_ptr[RenderWorld]().value()[]
-    ref final_renderer = host.stage.app.resources.get_ptr[ScalableRenderer]().value()[]
     ref final_st = host.stage.app.resources.get_ptr[StageStateResource]().value()[]
-    var meta_json = _build_meta_json(host.stage, final_world, final_renderer, final_st, reported_fallbacks)
+    var meta_json = _build_meta_json(
+        host.stage,
+        final_world,
+        final_renderer,
+        final_st,
+        reported_fallbacks,
+        draw_detail_maps=draw_detail_maps,
+    )
     var meta_bytes = List[UInt8](meta_json.as_bytes())
     _ = write_bytes(path + ".meta.json", meta_bytes)
     return True

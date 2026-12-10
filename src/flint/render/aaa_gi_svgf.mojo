@@ -56,6 +56,7 @@ from flint.render.aaa_raytracing import (
 from flint.render.aaa_skinning_rt import AAA_SKIN_PREV_POS_BASE
 from flint.render.aaa_sky_atmosphere import (
     emit_aerial_perspective_spv,
+    emit_eval_hdri_or_env_sky_spv,
     emit_nubis_sky_clouds_and_celestial_spv,
     emit_oct_decode_normal_spv,
     emit_oct_encode_normal_spv,
@@ -519,7 +520,7 @@ def aaa_shade_sky_shader(use_tile_list: Bool = True) -> List[UInt32]:
         group_width=8,
         group_height=8,
         push_words=AAA_PUSH_WORDS,
-        enable_bindless=False,
+        enable_bindless=True,
         enable_ray_query=False,
     )
     var b_globals = s.buffer(BIND_AAA_GLOBALS)
@@ -528,6 +529,7 @@ def aaa_shade_sky_shader(use_tile_list: Bool = True) -> List[UInt32]:
     var b_hist = s.buffer(BIND_AAA_HISTORY)
     var vis_samp = s.sampled_image_2d(BIND_AAA_VIS_TEX, is_uint=True)
     var env_cube = s.sampled_image_2d(BIND_AAA_ENV_CUBE, is_cube=True)
+    var bindless_arr = s.bindless_sampled_array_2d(BIND_AAA_BINDLESS_TEX, AAA_MAX_BINDLESS)
 
     var w_u = s.push_word(0)
     var h_u = s.push_word(1)
@@ -563,10 +565,12 @@ def aaa_shade_sky_shader(use_tile_list: Bool = True) -> List[UInt32]:
     var spec_pix_base = s.iadd(spec_in_off, s.imul(pix_idx_u, s.uint(4)))
     var is_furnace = s.ine(s.bit_and(r_flags, s.uint(AAA_FLAG_FURNACE_WHITE_DOME)), s.uint(0))
 
-    var env_bg = s.sample_cube_lod(env_cube, s.vec3(ray_c[0], ray_c[1], ray_c[2]), s.float(0.0))
-    var bg_r_v = s.fvar(s.select_f(is_furnace, s.float(1.0), s.extract_f(env_bg, 0)))
-    var bg_g_v = s.fvar(s.select_f(is_furnace, s.float(1.0), s.extract_f(env_bg, 1)))
-    var bg_b_v = s.fvar(s.select_f(is_furnace, s.float(1.0), s.extract_f(env_bg, 2)))
+    var env_bg = emit_eval_hdri_or_env_sky_spv(
+        s, b_globals, env_cube, bindless_arr, ray_c[0], ray_c[1], ray_c[2]
+    )
+    var bg_r_v = s.fvar(s.select_f(is_furnace, s.float(1.0), env_bg[0]))
+    var bg_g_v = s.fvar(s.select_f(is_furnace, s.float(1.0), env_bg[1]))
+    var bg_b_v = s.fvar(s.select_f(is_furnace, s.float(1.0), env_bg[2]))
     s.begin_if(s.logical_not(is_furnace))
     var nubis_bg = emit_nubis_sky_clouds_and_celestial_spv(
         s, b_globals, env_cube,

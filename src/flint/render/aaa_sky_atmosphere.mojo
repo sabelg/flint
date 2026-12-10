@@ -16,13 +16,21 @@ from std.math import abs, atan2, cos, exp, floor, isfinite, max, min, sin, sqrt
 from flint.core.math import Vec3
 from flint.assets.bc_compress import encode_bc6h_hdr
 from flint.render.spirv import AaaSpirvModule, MODEL_GL_COMPUTE
-from flint.render.aaa_visbuffer import AAA_PUSH_WORDS, BIND_AAA_GLOBALS, BIND_AAA_HISTORY, emit_vec3_normalize
+from flint.render.aaa_visbuffer import AAA_MAX_BINDLESS, AAA_PUSH_WORDS, BIND_AAA_GLOBALS, BIND_AAA_HISTORY, emit_vec3_normalize
 from flint.render.aaa_ibl import (
+    AAA_GLOBALS_HDRI_WORD,
+    AAA_HDRI_FLAG_ACTIVE,
+    AAA_HDRI_FLAG_SHOW_BACKGROUND,
     BakedIblEnvironment,
     _importance_sample_ggx,
     _radical_inverse_vdc,
     cube_face_direction,
+    emit_eval_sh9_irradiance,
+    emit_sample_hdri_equirect_spv,
 )
+
+comptime AAA_GLOBALS_CLOUD_ALTITUDE_WORD: Int = 224
+comptime AAA_GLOBALS_CLOUD_THICKNESS_WORD: Int = 225
 
 comptime ATMO_TRANS_W: Int = 256
 comptime ATMO_TRANS_H: Int = 64
@@ -769,6 +777,370 @@ def _emit_nubis_cloud_density_spv(
     return s.select_f(in_band, s.nmax(s.float(0.0), s.fmul(s.fsub(raw, erode), s.float(4.2))), s.float(0.0))
 
 
+def emit_eval_hdri_or_env_sky_spv(
+    mut s: AaaSpirvModule,
+    b_globals: UInt32,
+    env_cube: Tuple[UInt32, UInt32],
+    bindless_arr: Tuple[UInt32, UInt32],
+    dx: UInt32,
+    dy: UInt32,
+    dz: UInt32,
+) -> Tuple[UInt32, UInt32, UInt32]:
+    """Evaluates base sky radiance: bindless equirectangular HDRI when `hdri_active && show_bg`,
+    procedural clear-sky gradient when `hdri_active && !show_bg`, or legacy `env_cube` otherwise."""
+    var hdri_flags = s.load_word(b_globals, s.uint(UInt32(AAA_GLOBALS_HDRI_WORD)))
+    var hdri_active = s.ine(s.bit_and(hdri_flags, s.uint(AAA_HDRI_FLAG_ACTIVE)), s.uint(0))
+    var hdri_show_bg = s.ine(s.bit_and(hdri_flags, s.uint(AAA_HDRI_FLAG_SHOW_BACKGROUND)), s.uint(0))
+    var out_r = s.fvar(s.float(0.0))
+    var out_g = s.fvar(s.float(0.0))
+    var out_b = s.fvar(s.float(0.0))
+
+    s.begin_if(hdri_active)
+    s.begin_if(hdri_show_bg)
+    var hdri_slot = s.load_word(b_globals, s.uint(UInt32(AAA_GLOBALS_HDRI_WORD + 1)))
+    s.begin_if(s.ult(hdri_slot, s.uint(UInt32(AAA_MAX_BINDLESS))))
+    var h_col = emit_sample_hdri_equirect_spv(s, b_globals, bindless_arr, dx, dy, dz)
+    s.store(out_r, h_col[0])
+    s.store(out_g, h_col[1])
+    s.store(out_b, h_col[2])
+    s.begin_else()
+    var ibl_int = s.load_float(b_globals, s.uint(55))
+    var cube_fb = s.sample_cube_lod(env_cube, s.vec3(dx, dy, dz), s.float(0.0))
+    s.store(out_r, s.fmul(s.extract_f(cube_fb, 0), ibl_int))
+    s.store(out_g, s.fmul(s.extract_f(cube_fb, 1), ibl_int))
+    s.store(out_b, s.fmul(s.extract_f(cube_fb, 2), ibl_int))
+    s.end_if()
+    s.begin_else()
+    var zen_r = s.load_float(b_globals, s.uint(161))
+    var zen_g = s.load_float(b_globals, s.uint(162))
+    var zen_b = s.load_float(b_globals, s.uint(163))
+    var hor_r = s.load_float(b_globals, s.uint(164))
+    var hor_g = s.load_float(b_globals, s.uint(165))
+    var hor_b = s.load_float(b_globals, s.uint(166))
+    var anchor_sum = s.fadd(zen_r, s.fadd(zen_g, s.fadd(zen_b, s.fadd(hor_r, s.fadd(hor_g, hor_b)))))
+    var has_anchors = s.fgt(anchor_sum, s.float(1e-5))
+    var ez_r = s.select_f(has_anchors, zen_r, s.float(0.08))
+    var ez_g = s.select_f(has_anchors, zen_g, s.float(0.18))
+    var ez_b = s.select_f(has_anchors, zen_b, s.float(0.42))
+    var eh_r = s.select_f(has_anchors, hor_r, s.float(0.32))
+    var eh_g = s.select_f(has_anchors, hor_g, s.float(0.45))
+    var eh_b = s.select_f(has_anchors, hor_b, s.float(0.62))
+    var mu_up = s.nclamp(dy, s.float(0.0), s.float(1.0))
+    var h_blend = s.fpow(s.fsub(s.float(1.0), mu_up), s.float(2.6))
+    var sun_x = s.load_float(b_globals, s.uint(48))
+    var sun_y = s.load_float(b_globals, s.uint(49))
+    var sun_z = s.load_float(b_globals, s.uint(50))
+    var sun_r = s.load_float(b_globals, s.uint(52))
+    var sun_g = s.load_float(b_globals, s.uint(53))
+    var sun_b = s.load_float(b_globals, s.uint(54))
+    var cos_sun = s.fma(dx, sun_x, s.fma(dy, sun_y, s.fmul(dz, sun_z)))
+    var mie_glow = s.fmul(
+        s.fpow(s.nclamp(s.fma(cos_sun, s.float(0.5), s.float(0.5)), s.float(0.0), s.float(1.0)), s.float(8.0)),
+        s.fma(h_blend, s.float(0.35), s.float(0.06)),
+    )
+    var sky_r = s.fma(s.fsub(eh_r, ez_r), h_blend, s.fma(sun_r, mie_glow, ez_r))
+    var sky_g = s.fma(s.fsub(eh_g, ez_g), h_blend, s.fma(sun_g, mie_glow, ez_g))
+    var sky_b = s.fma(s.fsub(eh_b, ez_b), h_blend, s.fma(sun_b, mie_glow, ez_b))
+    var gnd_t = s.nclamp(s.fmul(s.fneg(dy), s.float(4.0)), s.float(0.0), s.float(1.0))
+    s.store(out_r, s.fma(s.fsub(s.float(0.04), sky_r), gnd_t, sky_r))
+    s.store(out_g, s.fma(s.fsub(s.float(0.04), sky_g), gnd_t, sky_g))
+    s.store(out_b, s.fma(s.fsub(s.float(0.05), sky_b), gnd_t, sky_b))
+    s.end_if()
+    s.begin_else()
+    var cube_leg = s.sample_cube_lod(env_cube, s.vec3(dx, dy, dz), s.float(0.0))
+    s.store(out_r, s.extract_f(cube_leg, 0))
+    s.store(out_g, s.extract_f(cube_leg, 1))
+    s.store(out_b, s.extract_f(cube_leg, 2))
+    s.end_if()
+    return (s.load_f(out_r), s.load_f(out_g), s.load_f(out_b))
+
+
+def emit_nubis_clouds_for_ray_spv(
+    mut s: AaaSpirvModule,
+    b_globals: UInt32,
+    ox: UInt32,
+    oy: UInt32,
+    oz: UInt32,
+    dx: UInt32,
+    dy: UInt32,
+    dz: UInt32,
+    base_r: UInt32,
+    base_g: UInt32,
+    base_b: UInt32,
+    cloud_steps: Int = 12,
+    min_dy: Float32 = 0.005,
+) -> Tuple[UInt32, UInt32, UInt32]:
+    """Ray-origin-aware 3D Nubis volumetric cumulus + 8.8 km cirrus raymarcher along `(ox,oy,oz) + t*(dx,dy,dz)`."""
+    var coverage = s.load_float(b_globals, s.uint(156))
+    var out_r = s.fvar(base_r)
+    var out_g = s.fvar(base_g)
+    var out_b = s.fvar(base_b)
+
+    s.begin_if(s.logical_and(s.fgt(coverage, s.float(0.01)), s.fgt(dy, s.float(min_dy))))
+    var wx_off = s.load_float(b_globals, s.uint(157))
+    var wy_off = s.load_float(b_globals, s.uint(158))
+    var wz_off = s.load_float(b_globals, s.uint(159))
+    var sun_x = s.load_float(b_globals, s.uint(48))
+    var sun_y = s.load_float(b_globals, s.uint(49))
+    var sun_z = s.load_float(b_globals, s.uint(50))
+    var sun_r = s.load_float(b_globals, s.uint(52))
+    var sun_g = s.load_float(b_globals, s.uint(53))
+    var sun_b = s.load_float(b_globals, s.uint(54))
+    var ibl_int = s.load_float(b_globals, s.uint(55))
+    var hdri_flags = s.load_word(b_globals, s.uint(UInt32(AAA_GLOBALS_HDRI_WORD)))
+    var hdri_active = s.ine(s.bit_and(hdri_flags, s.uint(AAA_HDRI_FLAG_ACTIVE)), s.uint(0))
+    var hdri_show_bg = s.ine(s.bit_and(hdri_flags, s.uint(AAA_HDRI_FLAG_SHOW_BACKGROUND)), s.uint(0))
+    var is_hdri_bg = s.logical_and(hdri_active, hdri_show_bg)
+    var sh_up = emit_eval_sh9_irradiance(s, b_globals, 72, s.float(0.0), s.float(1.0), s.float(0.0))
+
+    var alt_raw = s.load_float(b_globals, s.uint(UInt32(AAA_GLOBALS_CLOUD_ALTITUDE_WORD)))
+    var alt_km = s.select_f(
+        s.fgt(alt_raw, s.float(0.05)),
+        s.nclamp(alt_raw, s.float(0.25), s.float(15.0)),
+        s.float(1.65),
+    )
+    var thick_raw = s.load_float(b_globals, s.uint(UInt32(AAA_GLOBALS_CLOUD_THICKNESS_WORD)))
+    var thick_km = s.select_f(
+        s.fgt(thick_raw, s.float(0.05)),
+        s.nclamp(thick_raw, s.float(0.25), s.float(10.0)),
+        s.float(2.50),
+    )
+    var ox_km = s.fmul(ox, s.float(0.001))
+    var oz_km = s.fmul(oz, s.float(0.001))
+    var obs_alt_km = s.nclamp(s.fmul(oy, s.float(0.001)), s.float(0.01), s.fsub(alt_km, s.float(0.05)))
+    var r_obs = s.fadd(s.float(6360.0), obs_alt_km)
+    var r_cbot = s.fadd(s.float(6360.0), alt_km)
+    var r_ctop = s.fadd(r_cbot, thick_km)
+    var r2_obs = s.fmul(r_obs, r_obs)
+    var mu2_m1 = s.fsub(s.fmul(dy, dy), s.float(1.0))
+    var neg_rmu = s.fneg(s.fmul(r_obs, dy))
+
+    var disc_bot = s.fma(r2_obs, mu2_m1, s.fmul(r_cbot, r_cbot))
+    var disc_top = s.fma(r2_obs, mu2_m1, s.fmul(r_ctop, r_ctop))
+    var t_c0 = s.nmax(s.float(0.0), s.fadd(neg_rmu, s.fsqrt(s.nmax(s.float(0.0), disc_bot))))
+    var t_c1_raw = s.nmax(s.float(0.0), s.fadd(neg_rmu, s.fsqrt(s.nmax(s.float(0.0), disc_top))))
+    var t_c1 = s.nmin(s.fadd(t_c0, s.float(28.0)), t_c1_raw)
+    var dist_fade = s.exp2(s.fmul(t_c0, s.float(-0.0346)))  # exp(-0.024 * t_c0)
+
+    var tr_cloud = s.fvar(s.float(1.0))
+    var cl_r = s.fvar(s.float(0.0))
+    var cl_g = s.fvar(s.float(0.0))
+    var cl_b = s.fvar(s.float(0.0))
+
+    var steps_i = cloud_steps if cloud_steps >= 4 else 4
+    var cos_sun = s.fma(dx, sun_x, s.fma(dy, sun_y, s.fmul(dz, sun_z)))
+    var amb_cr = s.select_f(
+        is_hdri_bg,
+        s.fma(s.fmul(sh_up[0], ibl_int), s.float(0.42), s.float(0.015)),
+        s.fma(base_r, s.float(0.42), s.float(0.015)),
+    )
+    var amb_cg = s.select_f(
+        is_hdri_bg,
+        s.fma(s.fmul(sh_up[1], ibl_int), s.float(0.42), s.float(0.018)),
+        s.fma(base_g, s.float(0.42), s.float(0.018)),
+    )
+    var amb_cb = s.select_f(
+        is_hdri_bg,
+        s.fma(s.fmul(sh_up[2], ibl_int), s.float(0.45), s.float(0.025)),
+        s.fma(base_b, s.float(0.45), s.float(0.025)),
+    )
+
+    s.begin_if(s.logical_and(s.fgt(t_c1, t_c0), s.fgt(dist_fade, s.float(0.015))))
+    var c_dt = s.fmul(s.fsub(t_c1, t_c0), s.float(Float32(1.0) / Float32(steps_i)))
+    var inv_thick = s.fdiv(s.float(1.0), thick_km)
+
+    # Dual-lobe HG phase for Octave 0 (`g=0.74, -0.28`) & Octave 1 (`g=0.33, -0.12`)
+    var inv_4pi = s.float(0.07957747)
+    var d0_f = s.nmax(s.float(0.01), s.fsub(s.float(1.5476), s.fmul(s.float(1.48), cos_sun)))
+    var d0_b = s.nmax(s.float(0.01), s.fadd(s.float(1.0784), s.fmul(s.float(0.56), cos_sun)))
+    var p_oct0 = s.fma(
+        s.float(0.72), s.fdiv(s.fmul(inv_4pi, s.float(0.4524)), s.fmul(d0_f, s.fsqrt(d0_f))),
+        s.fmul(s.float(0.28), s.fdiv(s.fmul(inv_4pi, s.float(0.9216)), s.fmul(d0_b, s.fsqrt(d0_b)))),
+    )
+    var d1_f = s.nmax(s.float(0.01), s.fsub(s.float(1.1089), s.fmul(s.float(0.66), cos_sun)))
+    var p_oct1 = s.fmul(inv_4pi, s.fdiv(s.float(0.8911), s.fmul(d1_f, s.fsqrt(d1_f))))
+
+    var step_i = s.uvar(s.uint(0))
+    s.begin_loop()
+    var ci = s.load_u(step_i)
+    s.break_if(s.logical_or(s.uge(ci, s.uint(UInt32(steps_i))), s.flt(s.load_f(tr_cloud), s.float(0.02))))
+    var tc = s.fma(s.fadd(s.float_from_uint(ci), s.float(0.5)), c_dt, t_c0)
+    var cpx = s.fma(dx, tc, ox_km)
+    var cpy = s.fma(dy, tc, obs_alt_km)
+    var cpz = s.fma(dz, tc, oz_km)
+    var ry_sph = s.fma(dy, tc, r_obs)
+    var r_cur = s.fsqrt(s.fma(cpx, cpx, s.fma(ry_sph, ry_sph, s.fmul(cpz, cpz))))
+    var h_fr = s.fmul(s.fsub(r_cur, r_cbot), inv_thick)
+
+    var dens = s.fmul(_emit_nubis_cloud_density_spv(s, cpx, cpy, cpz, h_fr, coverage, wx_off, wy_off, wz_off), dist_fade)
+    s.begin_if(s.fgt(dens, s.float(0.002)))
+    var spx = s.fma(sun_x, s.float(0.42), cpx)
+    var spy = s.fma(sun_y, s.float(0.42), cpy)
+    var spz = s.fma(sun_z, s.float(0.42), cpz)
+    var sh_fr = s.fma(sun_y, s.float(0.17), h_fr)
+    var dens_s = _emit_nubis_cloud_density_spv(s, spx, spy, spz, sh_fr, coverage, wx_off, wy_off, wz_off)
+    var tau_s = s.fmul(
+        s.fma(dens, s.float(0.35), s.fma(dens_s, s.float(0.85), s.fmul(s.nmax(s.float(0.0), s.fsub(s.float(1.0), h_fr)), s.float(0.35)))),
+        s.float(1.6),
+    )
+    var neg_l2 = s.float(-1.442695)
+    var ms_s = s.fma(
+        s.exp2(s.fmul(tau_s, neg_l2)), p_oct0,
+        s.fmul(s.float(0.58), s.fmul(s.exp2(s.fmul(tau_s, s.float(-0.6925))), p_oct1)),
+    )
+    var powder = s.fsub(s.float(1.0), s.fmul(s.float(0.62), s.exp2(s.fmul(tau_s, s.float(-3.4625)))))
+    var sun_gain = s.fmul(ms_s, s.fmul(powder, s.float(4.2)))
+    var amb_h = s.fma(h_fr, s.float(0.58), s.float(0.42))
+
+    var sl_r = s.fma(sun_r, sun_gain, s.fmul(amb_cr, amb_h))
+    var sl_g = s.fma(sun_g, sun_gain, s.fmul(amb_cg, amb_h))
+    var sl_b = s.fma(sun_b, sun_gain, s.fmul(amb_cb, amb_h))
+
+    var step_tr = s.exp2(s.fmul(s.fmul(dens, c_dt), s.float(-3.7510)))  # exp(-2.6 * dens * dt)
+    var cur_tr = s.load_f(tr_cloud)
+    var w_int = s.fmul(cur_tr, s.fsub(s.float(1.0), step_tr))
+    s.store(cl_r, s.fma(sl_r, w_int, s.load_f(cl_r)))
+    s.store(cl_g, s.fma(sl_g, w_int, s.load_f(cl_g)))
+    s.store(cl_b, s.fma(sl_b, w_int, s.load_f(cl_b)))
+    s.store(tr_cloud, s.fmul(cur_tr, step_tr))
+    s.end_if()
+
+    s.store(step_i, s.iadd(ci, s.uint(1)))
+    s.end_loop()
+    s.end_if()
+
+    # High-altitude 8.8 km Cirrus wisps (placed above cumulus top)
+    var r_cir = s.nmax(s.float(6368.80), s.fadd(r_ctop, s.float(4.65)))
+    var disc_cir = s.fma(r2_obs, mu2_m1, s.fmul(r_cir, r_cir))
+    var t_cir = s.nmax(s.float(0.0), s.fadd(neg_rmu, s.fsqrt(s.nmax(s.float(0.0), disc_cir))))
+    var cir_fade = s.exp2(s.fmul(t_cir, s.float(-0.0231)))
+    var cx_p = s.fma(s.fma(dx, t_cir, ox_km), s.float(0.18), s.fmul(wx_off, s.float(0.0004)))
+    var cz_p = s.fma(s.fma(dz, t_cir, oz_km), s.float(0.07), s.fmul(wz_off, s.float(0.0004)))
+    var cir_n = s.fmul(
+        s.fsin(s.fma(cx_p, s.float(2.3), s.fsin(s.fmul(cz_p, s.float(3.1))))),
+        s.fcos(s.fsub(s.fmul(cz_p, s.float(1.9)), s.fmul(cx_p, s.float(0.8)))),
+    )
+    var cir_a = s.nmin(
+        s.float(0.35),
+        s.fmul(s.nmax(s.float(0.0), s.fsub(cir_n, s.fma(coverage, s.float(-0.28), s.float(0.58)))), s.fmul(s.float(0.42), cir_fade)),
+    )
+    var cir_bg_r = s.select_f(is_hdri_bg, s.fmul(sh_up[0], ibl_int), base_r)
+    var cir_bg_g = s.select_f(is_hdri_bg, s.fmul(sh_up[1], ibl_int), base_g)
+    var cir_bg_b = s.select_f(is_hdri_bg, s.fmul(sh_up[2], ibl_int), base_b)
+    s.begin_if(s.fgt(cir_a, s.float(0.002)))
+    var ctr = s.load_f(tr_cloud)
+    var cw_i = s.fmul(ctr, cir_a)
+    s.store(cl_r, s.fma(s.fma(sun_r, s.float(0.38), s.fmul(cir_bg_r, s.float(0.45))), cw_i, s.load_f(cl_r)))
+    s.store(cl_g, s.fma(s.fma(sun_g, s.float(0.38), s.fmul(cir_bg_g, s.float(0.45))), cw_i, s.load_f(cl_g)))
+    s.store(cl_b, s.fma(s.fma(sun_b, s.float(0.38), s.fmul(cir_bg_b, s.float(0.45))), cw_i, s.load_f(cl_b)))
+    s.store(tr_cloud, s.fmul(ctr, s.fsub(s.float(1.0), cir_a)))
+    s.end_if()
+
+    var f_tr = s.load_f(tr_cloud)
+    s.store(out_r, s.fma(base_r, f_tr, s.load_f(cl_r)))
+    s.store(out_g, s.fma(base_g, f_tr, s.load_f(cl_g)))
+    s.store(out_b, s.fma(base_b, f_tr, s.load_f(cl_b)))
+    s.end_if()
+    return (s.load_f(out_r), s.load_f(out_g), s.load_f(out_b))
+
+
+def emit_eval_sky_and_clouds_for_ray_spv(
+    mut s: AaaSpirvModule,
+    b_globals: UInt32,
+    env_cube: Tuple[UInt32, UInt32],
+    bindless_arr: Tuple[UInt32, UInt32],
+    ox: UInt32,
+    oy: UInt32,
+    oz: UInt32,
+    dx: UInt32,
+    dy: UInt32,
+    dz: UInt32,
+    fh: UInt32,
+    prefiltered_env_r: UInt32,
+    prefiltered_env_g: UInt32,
+    prefiltered_env_b: UInt32,
+    roughness: UInt32,
+    cloud_steps: Int = 8,
+) -> Tuple[UInt32, UInt32, UInt32]:
+    """Evaluates HDRI/procedural/env_cube sky + live 3D Nubis clouds along an arbitrary ray
+    `(ox,oy,oz) + t*(dx,dy,dz)`, with roughness anti-aliasing blend toward `prefiltered_env_rgb`."""
+    _ = fh
+    var base = emit_eval_hdri_or_env_sky_spv(s, b_globals, env_cube, bindless_arr, dx, dy, dz)
+    var hdri_flags = s.load_word(b_globals, s.uint(UInt32(AAA_GLOBALS_HDRI_WORD)))
+    var hdri_active = s.ine(s.bit_and(hdri_flags, s.uint(AAA_HDRI_FLAG_ACTIVE)), s.uint(0))
+    var hdri_show_bg = s.ine(s.bit_and(hdri_flags, s.uint(AAA_HDRI_FLAG_SHOW_BACKGROUND)), s.uint(0))
+    var is_hdri_bg = s.logical_and(hdri_active, hdri_show_bg)
+    var ibl_int = s.load_float(b_globals, s.uint(55))
+    var coverage = s.load_float(b_globals, s.uint(156))
+
+    var sky_r = s.fvar(s.select_f(hdri_active, base[0], s.fmul(base[0], ibl_int)))
+    var sky_g = s.fvar(s.select_f(hdri_active, base[1], s.fmul(base[1], ibl_int)))
+    var sky_b = s.fvar(s.select_f(hdri_active, base[2], s.fmul(base[2], ibl_int)))
+
+    s.begin_if(s.logical_and(s.logical_not(is_hdri_bg), s.logical_and(s.fgt(coverage, s.float(0.01)), s.fgt(dy, s.float(0.0)))))
+    var sun_x = s.load_float(b_globals, s.uint(48))
+    var sun_y = s.load_float(b_globals, s.uint(49))
+    var sun_z = s.load_float(b_globals, s.uint(50))
+    var sun_ang_r = s.load_float(b_globals, s.uint(51))
+    var sun_r = s.load_float(b_globals, s.uint(52))
+    var sun_g = s.load_float(b_globals, s.uint(53))
+    var sun_b = s.load_float(b_globals, s.uint(54))
+    var cos_sun = s.fma(dx, sun_x, s.fma(dy, sun_y, s.fmul(dz, sun_z)))
+
+    var zen_r = s.load_float(b_globals, s.uint(161))
+    var zen_g = s.load_float(b_globals, s.uint(162))
+    var zen_b = s.load_float(b_globals, s.uint(163))
+    var hor_r = s.load_float(b_globals, s.uint(164))
+    var hor_g = s.load_float(b_globals, s.uint(165))
+    var hor_b = s.load_float(b_globals, s.uint(166))
+    var has_clear_anchors = s.fgt(s.fadd(zen_r, s.fadd(zen_g, s.fadd(zen_b, hor_b))), s.float(1e-5))
+    s.begin_if(s.logical_and(s.logical_not(hdri_active), has_clear_anchors))
+    var mu_up = s.nclamp(dy, s.float(0.0), s.float(1.0))
+    var h_blend = s.fpow(s.fsub(s.float(1.0), mu_up), s.float(2.6))
+    var mie_glow = s.fmul(
+        s.fpow(s.nclamp(s.fma(cos_sun, s.float(0.5), s.float(0.5)), s.float(0.0), s.float(1.0)), s.float(8.0)),
+        s.fma(h_blend, s.float(0.35), s.float(0.06)),
+    )
+    var an_r = s.fma(s.fsub(hor_r, zen_r), h_blend, s.fma(sun_r, mie_glow, zen_r))
+    var an_g = s.fma(s.fsub(hor_g, zen_g), h_blend, s.fma(sun_g, mie_glow, zen_g))
+    var an_b = s.fma(s.fsub(hor_b, zen_b), h_blend, s.fma(sun_b, mie_glow, zen_b))
+    var up_t = s.nclamp(s.fmul(dy, s.float(33.33333)), s.float(0.0), s.float(1.0))
+    s.store(sky_r, s.fma(s.fsub(an_r, s.load_f(sky_r)), up_t, s.load_f(sky_r)))
+    s.store(sky_g, s.fma(s.fsub(an_g, s.load_f(sky_g)), up_t, s.load_f(sky_g)))
+    s.store(sky_b, s.fma(s.fsub(an_b, s.load_f(sky_b)), up_t, s.load_f(sky_b)))
+    s.end_if()
+
+    var cos_edge = s.fcos(s.fmul(s.nmax(s.float(0.004), sun_ang_r), s.float(2.4)))
+    s.begin_if(s.fgt(cos_sun, cos_edge))
+    var limb = s.nclamp(s.fdiv(s.fsub(cos_sun, cos_edge), s.nmax(s.float(1e-5), s.fsub(s.float(1.0), cos_edge))), s.float(0.0), s.float(1.0))
+    var d_boost = s.fmul(limb, s.float(10.0))
+    s.store(sky_r, s.fma(sun_r, d_boost, s.load_f(sky_r)))
+    s.store(sky_g, s.fma(sun_g, d_boost, s.load_f(sky_g)))
+    s.store(sky_b, s.fma(sun_b, d_boost, s.load_f(sky_b)))
+    s.end_if()
+    s.end_if()
+
+    var cld = emit_nubis_clouds_for_ray_spv(
+        s,
+        b_globals,
+        ox, oy, oz,
+        dx, dy, dz,
+        s.load_f(sky_r), s.load_f(sky_g), s.load_f(sky_b),
+        cloud_steps=cloud_steps,
+        min_dy=0.005,
+    )
+    var sharp_w = s.nclamp(
+        s.fsub(s.float(1.0), s.fdiv(s.nmax(s.float(0.0), s.fsub(roughness, s.float(0.06))), s.float(0.30))),
+        s.float(0.0),
+        s.float(1.0),
+    )
+    return (
+        s.fma(s.fsub(cld[0], prefiltered_env_r), sharp_w, prefiltered_env_r),
+        s.fma(s.fsub(cld[1], prefiltered_env_g), sharp_w, prefiltered_env_g),
+        s.fma(s.fsub(cld[2], prefiltered_env_b), sharp_w, prefiltered_env_b),
+    )
+
+
 def emit_nubis_sky_clouds_and_celestial_spv(
     mut s: AaaSpirvModule,
     b_globals: UInt32,
@@ -789,6 +1161,10 @@ def emit_nubis_sky_clouds_and_celestial_spv(
       2-octave multiple scattering, HG silver-lining & Beer-Powder self-shadowing!"""
     var coverage = s.load_float(b_globals, s.uint(156))
     var star_int = s.load_float(b_globals, s.uint(160))
+    var hdri_flags = s.load_word(b_globals, s.uint(UInt32(AAA_GLOBALS_HDRI_WORD)))
+    var hdri_active = s.ine(s.bit_and(hdri_flags, s.uint(AAA_HDRI_FLAG_ACTIVE)), s.uint(0))
+    var hdri_show_bg = s.ine(s.bit_and(hdri_flags, s.uint(AAA_HDRI_FLAG_SHOW_BACKGROUND)), s.uint(0))
+    var is_hdri_bg = s.logical_and(hdri_active, hdri_show_bg)
 
     var out_r = s.fvar(base_bg_r)
     var out_g = s.fvar(base_bg_g)
@@ -802,8 +1178,9 @@ def emit_nubis_sky_clouds_and_celestial_spv(
     var hor_r = s.load_float(b_globals, s.uint(164))
     var hor_g = s.load_float(b_globals, s.uint(165))
     var hor_b = s.load_float(b_globals, s.uint(166))
-    var has_clear_anchors = s.fgt(s.fadd(zen_r, s.fadd(zen_g, s.fadd(zen_b, hor_b))), s.float(1e-5))
-    var is_deep_space = s.logical_and(s.logical_not(has_clear_anchors), s.fle(coverage, s.float(0.01)))
+    var has_clear_anchors_raw = s.fgt(s.fadd(zen_r, s.fadd(zen_g, s.fadd(zen_b, hor_b))), s.float(1e-5))
+    var has_clear_anchors = s.logical_and(s.logical_not(is_hdri_bg), has_clear_anchors_raw)
+    var is_deep_space = s.logical_and(s.logical_not(is_hdri_bg), s.logical_and(s.logical_not(has_clear_anchors_raw), s.fle(coverage, s.float(0.01))))
 
     s.begin_if(s.logical_or(is_deep_space, s.fgt(dy, s.float(-0.02))))
     var sun_x = s.load_float(b_globals, s.uint(48))
@@ -831,13 +1208,14 @@ def emit_nubis_sky_clouds_and_celestial_spv(
     var an_g = s.fma(s.fsub(hor_g, zen_g), h_blend, s.fma(sun_g, mie_glow, zen_g))
     var an_b = s.fma(s.fsub(hor_b, zen_b), h_blend, s.fma(sun_b, mie_glow, zen_b))
 
-    var clr_r = s.fvar(s.select_f(has_clear_anchors, an_r, s.select_f(s.fgt(coverage, s.float(0.01)), s.fmul(s.extract_f(env_low, 0), ibl_int), base_bg_r)))
-    var clr_g = s.fvar(s.select_f(has_clear_anchors, an_g, s.select_f(s.fgt(coverage, s.float(0.01)), s.fmul(s.extract_f(env_low, 1), ibl_int), base_bg_g)))
-    var clr_b = s.fvar(s.select_f(has_clear_anchors, an_b, s.select_f(s.fgt(coverage, s.float(0.01)), s.fmul(s.extract_f(env_low, 2), ibl_int), base_bg_b)))
+    var use_env_low = s.logical_and(s.logical_not(hdri_active), s.fgt(coverage, s.float(0.01)))
+    var clr_r = s.fvar(s.select_f(has_clear_anchors, an_r, s.select_f(use_env_low, s.fmul(s.extract_f(env_low, 0), ibl_int), base_bg_r)))
+    var clr_g = s.fvar(s.select_f(has_clear_anchors, an_g, s.select_f(use_env_low, s.fmul(s.extract_f(env_low, 1), ibl_int), base_bg_g)))
+    var clr_b = s.fvar(s.select_f(has_clear_anchors, an_b, s.select_f(use_env_low, s.fmul(s.extract_f(env_low, 2), ibl_int), base_bg_b)))
 
     # Crisp 1280x720 Solar Disk with limb darkening (occluded naturally by `tr_cloud` below!)
     var cos_edge = s.fcos(s.fmul(s.nmax(s.float(0.004), sun_ang_r), s.float(2.4)))
-    s.begin_if(s.logical_and(s.logical_or(is_deep_space, s.fgt(dy, s.float(0.0))), s.fgt(cos_sun, cos_edge)))
+    s.begin_if(s.logical_and(s.logical_not(is_hdri_bg), s.logical_and(s.logical_or(is_deep_space, s.fgt(dy, s.float(0.0))), s.fgt(cos_sun, cos_edge))))
     var limb = s.nclamp(s.fdiv(s.fsub(cos_sun, cos_edge), s.nmax(s.float(1e-5), s.fsub(s.float(1.0), cos_edge))), s.float(0.0), s.float(1.0))
     var d_boost = s.fmul(limb, s.float(10.0))
     s.store(clr_r, s.fma(sun_r, d_boost, s.load_f(clr_r)))
@@ -1000,130 +1378,18 @@ def emit_nubis_sky_clouds_and_celestial_spv(
     s.end_if()
 
     # 2. 12-Step Spherical-Shell Nubis 3D Volumetric Cumulus + 8.8 km Cirrus (`coverage > 0.01`)
-    s.begin_if(s.logical_and(s.fgt(coverage, s.float(0.01)), s.fgt(dy, s.float(0.012))))
-    var wx_off = s.load_float(b_globals, s.uint(157))
-    var wy_off = s.load_float(b_globals, s.uint(158))
-    var wz_off = s.load_float(b_globals, s.uint(159))
-
-    var r_obs = s.float(6360.20)
-    var r_cbot = s.float(6361.65)
-    var r_ctop = s.float(6364.15)
-    var r2_obs = s.fmul(r_obs, r_obs)
-    var mu2_m1 = s.fsub(s.fmul(dy, dy), s.float(1.0))
-    var neg_rmu = s.fneg(s.fmul(r_obs, dy))
-
-    var disc_bot = s.fma(r2_obs, mu2_m1, s.fmul(r_cbot, r_cbot))
-    var disc_top = s.fma(r2_obs, mu2_m1, s.fmul(r_ctop, r_ctop))
-    var t_c0 = s.nmax(s.float(0.0), s.fadd(neg_rmu, s.fsqrt(s.nmax(s.float(0.0), disc_bot))))
-    var t_c1_raw = s.nmax(s.float(0.0), s.fadd(neg_rmu, s.fsqrt(s.nmax(s.float(0.0), disc_top))))
-    var t_c1 = s.nmin(s.fadd(t_c0, s.float(28.0)), t_c1_raw)
-    var dist_fade = s.exp2(s.fmul(t_c0, s.float(-0.0346)))  # exp(-0.024 * t_c0)
-
-    var tr_cloud = s.fvar(s.float(1.0))
-    var cl_r = s.fvar(s.float(0.0))
-    var cl_g = s.fvar(s.float(0.0))
-    var cl_b = s.fvar(s.float(0.0))
-
-    s.begin_if(s.logical_and(s.fgt(t_c1, t_c0), s.fgt(dist_fade, s.float(0.015))))
-    var c_dt = s.fmul(s.fsub(t_c1, t_c0), s.float(1.0 / 12.0))
-
-    # Dual-lobe HG phase for Octave 0 (`g=0.74, -0.28`) & Octave 1 (`g=0.33, -0.12`)
-    var inv_4pi = s.float(0.07957747)
-    var d0_f = s.nmax(s.float(0.01), s.fsub(s.float(1.5476), s.fmul(s.float(1.48), cos_sun)))
-    var d0_b = s.nmax(s.float(0.01), s.fadd(s.float(1.0784), s.fmul(s.float(0.56), cos_sun)))
-    var p_oct0 = s.fma(
-        s.float(0.72), s.fdiv(s.fmul(inv_4pi, s.float(0.4524)), s.fmul(d0_f, s.fsqrt(d0_f))),
-        s.fmul(s.float(0.28), s.fdiv(s.fmul(inv_4pi, s.float(0.9216)), s.fmul(d0_b, s.fsqrt(d0_b)))),
+    var cld_sky = emit_nubis_clouds_for_ray_spv(
+        s,
+        b_globals,
+        s.float(0.0), s.float(200.0), s.float(0.0),
+        dx, dy, dz,
+        s.load_f(clr_r), s.load_f(clr_g), s.load_f(clr_b),
+        cloud_steps=12,
+        min_dy=0.012,
     )
-    var d1_f = s.nmax(s.float(0.01), s.fsub(s.float(1.1089), s.fmul(s.float(0.66), cos_sun)))
-    var p_oct1 = s.fmul(inv_4pi, s.fdiv(s.float(0.8911), s.fmul(d1_f, s.fsqrt(d1_f))))
-
-    var amb_cr = s.fma(s.load_f(clr_r), s.float(0.42), s.float(0.015))
-    var amb_cg = s.fma(s.load_f(clr_g), s.float(0.42), s.float(0.018))
-    var amb_cb = s.fma(s.load_f(clr_b), s.float(0.45), s.float(0.025))
-
-    var step_i = s.uvar(s.uint(0))
-    s.begin_loop()
-    var ci = s.load_u(step_i)
-    s.break_if(s.logical_or(s.uge(ci, s.uint(12)), s.flt(s.load_f(tr_cloud), s.float(0.02))))
-    var tc = s.fma(s.fadd(s.float_from_uint(ci), s.float(0.5)), c_dt, t_c0)
-    var cpx = s.fmul(dx, tc)
-    var cpy = s.fma(dy, tc, s.float(0.20))
-    var cpz = s.fmul(dz, tc)
-    var ry_sph = s.fma(dy, tc, r_obs)
-    var r_cur = s.fsqrt(s.fma(cpx, cpx, s.fma(ry_sph, ry_sph, s.fmul(cpz, cpz))))
-    var h_fr = s.fmul(s.fsub(r_cur, r_cbot), s.float(1.0 / 2.50))
-
-    var dens = s.fmul(_emit_nubis_cloud_density_spv(s, cpx, cpy, cpz, h_fr, coverage, wx_off, wy_off, wz_off), dist_fade)
-    s.begin_if(s.fgt(dens, s.float(0.002)))
-    var spx = s.fma(sun_x, s.float(0.42), cpx)
-    var spy = s.fma(sun_y, s.float(0.42), cpy)
-    var spz = s.fma(sun_z, s.float(0.42), cpz)
-    var sh_fr = s.fma(sun_y, s.float(0.17), h_fr)
-    var dens_s = _emit_nubis_cloud_density_spv(s, spx, spy, spz, sh_fr, coverage, wx_off, wy_off, wz_off)
-    var tau_s = s.fmul(
-        s.fma(dens, s.float(0.35), s.fma(dens_s, s.float(0.85), s.fmul(s.nmax(s.float(0.0), s.fsub(s.float(1.0), h_fr)), s.float(0.35)))),
-        s.float(1.6),
-    )
-    var neg_l2 = s.float(-1.442695)
-    var ms_s = s.fma(
-        s.exp2(s.fmul(tau_s, neg_l2)), p_oct0,
-        s.fmul(s.float(0.58), s.fmul(s.exp2(s.fmul(tau_s, s.float(-0.6925))), p_oct1)),
-    )
-    var powder = s.fsub(s.float(1.0), s.fmul(s.float(0.62), s.exp2(s.fmul(tau_s, s.float(-3.4625)))))
-    var sun_gain = s.fmul(ms_s, s.fmul(powder, s.float(4.2)))
-    var amb_h = s.fma(h_fr, s.float(0.58), s.float(0.42))
-
-    var sl_r = s.fma(sun_r, sun_gain, s.fmul(amb_cr, amb_h))
-    var sl_g = s.fma(sun_g, sun_gain, s.fmul(amb_cg, amb_h))
-    var sl_b = s.fma(sun_b, sun_gain, s.fmul(amb_cb, amb_h))
-
-    var step_tr = s.exp2(s.fmul(s.fmul(dens, c_dt), s.float(-3.7510)))  # exp(-2.6 * dens * dt)
-    var cur_tr = s.load_f(tr_cloud)
-    var w_int = s.fmul(cur_tr, s.fsub(s.float(1.0), step_tr))
-    s.store(cl_r, s.fma(sl_r, w_int, s.load_f(cl_r)))
-    s.store(cl_g, s.fma(sl_g, w_int, s.load_f(cl_g)))
-    s.store(cl_b, s.fma(sl_b, w_int, s.load_f(cl_b)))
-    s.store(tr_cloud, s.fmul(cur_tr, step_tr))
-    s.end_if()
-
-    s.store(step_i, s.iadd(ci, s.uint(1)))
-    s.end_loop()
-    s.end_if()
-
-    # High-altitude 8.8 km Cirrus wisps
-    var r_cir = s.float(6368.80)
-    var disc_cir = s.fma(r2_obs, mu2_m1, s.fmul(r_cir, r_cir))
-    var t_cir = s.nmax(s.float(0.0), s.fadd(neg_rmu, s.fsqrt(s.nmax(s.float(0.0), disc_cir))))
-    var cir_fade = s.exp2(s.fmul(t_cir, s.float(-0.0231)))
-    var cx_p = s.fma(s.fmul(dx, t_cir), s.float(0.18), s.fmul(wx_off, s.float(0.0004)))
-    var cz_p = s.fma(s.fmul(dz, t_cir), s.float(0.07), s.fmul(wz_off, s.float(0.0004)))
-    var cir_n = s.fmul(
-        s.fsin(s.fma(cx_p, s.float(2.3), s.fsin(s.fmul(cz_p, s.float(3.1))))),
-        s.fcos(s.fsub(s.fmul(cz_p, s.float(1.9)), s.fmul(cx_p, s.float(0.8)))),
-    )
-    var cir_a = s.nmin(
-        s.float(0.35),
-        s.fmul(s.nmax(s.float(0.0), s.fsub(cir_n, s.fma(coverage, s.float(-0.28), s.float(0.58)))), s.fmul(s.float(0.42), cir_fade)),
-    )
-    s.begin_if(s.fgt(cir_a, s.float(0.002)))
-    var ctr = s.load_f(tr_cloud)
-    var cw_i = s.fmul(ctr, cir_a)
-    s.store(cl_r, s.fma(s.fma(sun_r, s.float(0.38), s.fmul(s.load_f(clr_r), s.float(0.45))), cw_i, s.load_f(cl_r)))
-    s.store(cl_g, s.fma(s.fma(sun_g, s.float(0.38), s.fmul(s.load_f(clr_g), s.float(0.45))), cw_i, s.load_f(cl_g)))
-    s.store(cl_b, s.fma(s.fma(sun_b, s.float(0.38), s.fmul(s.load_f(clr_b), s.float(0.45))), cw_i, s.load_f(cl_b)))
-    s.store(tr_cloud, s.fmul(ctr, s.fsub(s.float(1.0), cir_a)))
-    s.end_if()
-
-    var f_tr = s.load_f(tr_cloud)
-    s.store(clr_r, s.fma(s.load_f(clr_r), f_tr, s.load_f(cl_r)))
-    s.store(clr_g, s.fma(s.load_f(clr_g), f_tr, s.load_f(cl_g)))
-    s.store(clr_b, s.fma(s.load_f(clr_b), f_tr, s.load_f(cl_b)))
-    s.end_if()
-
-    s.store(out_r, s.load_f(clr_r))
-    s.store(out_g, s.load_f(clr_g))
-    s.store(out_b, s.load_f(clr_b))
+    s.store(out_r, cld_sky[0])
+    s.store(out_g, cld_sky[1])
+    s.store(out_b, cld_sky[2])
     s.end_if()
     s.end_if()
 

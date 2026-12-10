@@ -10,9 +10,17 @@
     (`coalesce_range_requests`) exploiting 3D-Hilbert disk locality.
 """
 from std.collections import List
-from std.math import max, sqrt, tan
-from flint.assets.virtual_mesh_pack import FLVM_PAGE_BYTES, FlvmArchiveToc
-from flint.core.math import Vec3
+from std.math import max, min, sqrt, tan
+from flint.assets.model import NativeMesh
+from flint.assets.virtual_mesh_pack import (
+    FLVM_PAGE_BYTES,
+    FlvmArchiveToc,
+    FlvmClusterTocEntry,
+    decode_flvm_cluster_slice,
+    read_flvm_range,
+)
+from flint.core.math import Mat4, Vec3
+from flint.render.render_world import RenderInstancePacket, RenderWorld, ScalableRenderer
 
 
 @fieldwise_init
@@ -109,7 +117,7 @@ struct VirtualMeshArena(Copyable, Movable):
             self._unlink(slot)
             self._push_front(slot)
 
-    def _evict_one(mut self, current_frame: UInt64) -> Bool:
+    def evict_one_slot(mut self, current_frame: UInt64) -> Int:
         var cur = self.lru_tail
         while cur >= 0:
             var prev = self.lru_prev[cur]
@@ -119,9 +127,44 @@ struct VirtualMeshArena(Copyable, Movable):
                 self.used_pages -= self.page_counts[cur]
                 self.page_counts[cur] = 0
                 self.total_evictions += 1
-                return True
+                return cur
             cur = prev
-        return False
+        return -1
+
+    def _evict_one(mut self, current_frame: UInt64) -> Bool:
+        return self.evict_one_slot(current_frame) >= 0
+
+    def insert_collecting_evictions(
+        mut self,
+        slot: Int,
+        page_count: Int,
+        byte_len: Int,
+        current_frame: UInt64,
+        mut evicted_out: List[Int],
+        pin_forever: Bool = False,
+    ) -> Bool:
+        """Inserts a streamed cluster into the bounded 4 KB arena, recording evicted slots in `evicted_out`."""
+        if slot < 0 or slot >= len(self.resident):
+            return False
+        if self.resident[slot]:
+            if pin_forever:
+                self.pinned_forever[slot] = True
+            self.touch(slot, current_frame)
+            return True
+        var pages = max(1, page_count)
+        while self.used_pages + pages > self.max_pages:
+            var ev = self.evict_one_slot(current_frame)
+            if ev < 0:
+                return False
+            evicted_out.append(ev)
+        self.resident[slot] = True
+        self.pinned_forever[slot] = pin_forever
+        self.page_counts[slot] = pages
+        self.last_used_frame[slot] = current_frame
+        self.used_pages += pages
+        self.bytes_streamed += byte_len
+        self._push_front(slot)
+        return True
 
     def insert(
         mut self,
@@ -132,25 +175,8 @@ struct VirtualMeshArena(Copyable, Movable):
         pin_forever: Bool = False,
     ) -> Bool:
         """Inserts a streamed cluster into the bounded 4 KB arena, evicting LRU slots if needed."""
-        if slot < 0 or slot >= len(self.resident):
-            return False
-        if self.resident[slot]:
-            if pin_forever:
-                self.pinned_forever[slot] = True
-            self.touch(slot, current_frame)
-            return True
-        var pages = max(1, page_count)
-        while self.used_pages + pages > self.max_pages:
-            if not self._evict_one(current_frame):
-                return False
-        self.resident[slot] = True
-        self.pinned_forever[slot] = pin_forever
-        self.page_counts[slot] = pages
-        self.last_used_frame[slot] = current_frame
-        self.used_pages += pages
-        self.bytes_streamed += byte_len
-        self._push_front(slot)
-        return True
+        var dummy = List[Int]()
+        return self.insert_collecting_evictions(slot, page_count, byte_len, current_frame, dummy, pin_forever)
 
     def pin_roots(mut self, toc: FlvmArchiveToc):
         """Pins all root clusters (`parent_error >= 1e20`) resident so ghost-bypass never leaves holes."""
@@ -255,15 +281,30 @@ def evaluate_virtual_mesh_cut(
         return res^
 
     # Pass 1: Identify ideal cut clusters & mark groups that have any non-resident ideal child
+    var max_grp_limit = min(4_000_000, max(nc * 16, 65536))
     var max_grp = -1
+    var max_entry_lod = 0
     for i in range(nc):
-        if toc.entries[i].group_id > max_grp:
-            max_grp = toc.entries[i].group_id
-        if toc.entries[i].parent_group_id > max_grp:
-            max_grp = toc.entries[i].parent_group_id
+        var gid = toc.entries[i].group_id
+        var pgid = toc.entries[i].parent_group_id
+        if gid >= 0 and gid <= max_grp_limit and gid > max_grp:
+            max_grp = gid
+        if pgid >= 0 and pgid <= max_grp_limit and pgid > max_grp:
+            max_grp = pgid
+        var ll = toc.entries[i].lod_level
+        if ll >= 0 and ll <= 64 and ll > max_entry_lod:
+            max_entry_lod = ll
+
+    var pinned_pages = 0
+    for i in range(nc):
+        if i < len(arena.resident) and arena.resident[i] and arena.pinned_forever[i]:
+            pinned_pages += max(1, arena.page_counts[i])
+    var avail_pages = max(0, arena.max_pages - pinned_pages)
 
     var ideal_mask = List[Bool](length=nc, fill=False)
     var group_has_missing_child = List[Bool](length=max(0, max_grp + 1), fill=False)
+    var group_has_uploadable_missing = List[Bool](length=max(0, max_grp + 1), fill=False)
+    var group_ideal_pages = List[Int](length=max(0, max_grp + 1), fill=0)
 
     for i in range(nc):
         ref e = toc.entries[i]
@@ -272,15 +313,31 @@ def evaluate_virtual_mesh_cut(
         if self_px <= cam.error_threshold_px and par_px > cam.error_threshold_px:
             ideal_mask[i] = True
             res.ideal_cluster_count += 1
+            if e.parent_group_id >= 0 and e.parent_group_id < len(group_ideal_pages):
+                group_ideal_pages[e.parent_group_id] += max(1, e.page_count)
             if not arena.resident[i]:
-                arena.total_misses += 1
-                res.missing_toc_indices.append(i)
                 if e.parent_group_id >= 0 and e.parent_group_id < len(group_has_missing_child):
                     group_has_missing_child[e.parent_group_id] = True
 
+    for i in range(nc):
+        if not ideal_mask[i] or arena.resident[i]:
+            continue
+        ref e = toc.entries[i]
+        var pg = e.parent_group_id
+        var can_fit_group = (
+            max(1, e.page_count) <= avail_pages
+            and (pg < 0 or pg >= len(group_ideal_pages) or group_ideal_pages[pg] <= avail_pages)
+        )
+        if can_fit_group:
+            arena.total_misses += 1
+            res.missing_toc_indices.append(i)
+            if pg >= 0 and pg < len(group_has_uploadable_missing):
+                group_has_uploadable_missing[pg] = True
+
     # Propagate missing-descendant ghost flags upward to the nearest resident coarse ancestor
     # (Higher LOD clusters sit earlier in Hilbert-sorted TOC; iterate bottom-up by LOD level)
-    for lod in range(toc.max_lod):
+    var lod_iters = max(0, min(toc.max_lod, min(64, max_entry_lod + 1)))
+    for lod in range(lod_iters):
         for i in range(nc):
             ref e = toc.entries[i]
             if e.lod_level != lod:
@@ -289,15 +346,20 @@ def evaluate_virtual_mesh_cut(
                 if group_has_missing_child[e.group_id] and not arena.resident[i]:
                     if e.parent_group_id >= 0 and e.parent_group_id < len(group_has_missing_child):
                         group_has_missing_child[e.parent_group_id] = True
+                if group_has_uploadable_missing[e.group_id] and not arena.resident[i]:
+                    if e.parent_group_id >= 0 and e.parent_group_id < len(group_has_uploadable_missing):
+                        group_has_uploadable_missing[e.parent_group_id] = True
 
     # Pass 2: Emit coherent draw list (either resident ideal cluster or resident ghost-bypass ancestor!)
     for i in range(nc):
         ref e = toc.entries[i]
         var pg_blocked = e.parent_group_id >= 0 and e.parent_group_id < len(group_has_missing_child) and group_has_missing_child[e.parent_group_id]
-        if ideal_mask[i] and arena.resident[i] and not pg_blocked:
+        if ideal_mask[i] and arena.resident[i]:
+            # Touch resident ideal-cut clusters even when pg_blocked so sibling assembly doesn't thrash
             arena.touch(i, frame_id)
-            res.draw_toc_indices.append(i)
-            res.draw_triangle_count += e.tri_count
+            if not pg_blocked:
+                res.draw_toc_indices.append(i)
+                res.draw_triangle_count += e.tri_count
         elif (
             e.group_id >= 0
             and e.group_id < len(group_has_missing_child)
@@ -306,7 +368,10 @@ def evaluate_virtual_mesh_cut(
             and not pg_blocked
         ):
             # Ghost-bypass: render this resident coarse parent cleanly instead of missing children!
-            arena.touch(i, frame_id)
+            # Only touch when missing descendants cannot fit in avail_pages so a resident coarse
+            # ancestor never blocks eviction for its own finer replacement children.
+            if not group_has_uploadable_missing[e.group_id]:
+                arena.touch(i, frame_id)
             res.draw_toc_indices.append(i)
             res.draw_triangle_count += e.tri_count
             res.ghost_fallback_count += 1
@@ -322,3 +387,328 @@ def evaluate_virtual_mesh_cut(
 
     res.range_requests = coalesce_range_requests(toc, res.missing_toc_indices)
     return res^
+
+
+# ---------------------------------------------------------------------------
+# 3. Live GPU / Tier-0 VirtualMeshStreamer (`ScalableRenderer` Bridge)
+# ---------------------------------------------------------------------------
+
+
+def _build_cluster_native_mesh(
+    entry: FlvmClusterTocEntry,
+    slice_bytes: List[UInt8],
+    local_off: Int,
+) -> Tuple[Bool, NativeMesh]:
+    var dec = decode_flvm_cluster_slice(slice_bytes, local_off, entry)
+    if not dec[0] or len(dec[1]) < 9 or len(dec[4]) < 3:
+        return (False, NativeMesh())
+    var nm = NativeMesh()
+    nm.positions = dec[1].copy()
+    nm.normals = dec[2].copy()
+    nm.texcoords = dec[3].copy()
+    nm.indices = dec[4].copy()
+    nm.bounds_center = entry.bounds_center
+    nm.bounds_radius = entry.bounds_radius
+    nm.bounds_verts = len(nm.positions) // 3
+    return (True, nm^)
+
+
+struct VirtualMeshStreamer(Copyable, Movable):
+    var toc: FlvmArchiveToc
+    var budget_bytes: Int
+    var arena: VirtualMeshArena
+    var cluster_mesh_ids: List[Int]
+    var cluster_mat_ids: List[Int]
+    var last_draw_toc_indices: List[Int]
+    var last_draw_mesh_ids: List[Int]
+    var frame_counter: UInt64
+    var resident_gpu_bytes: Int
+    var total_loads: Int
+    var total_evictions: Int
+    var roots_uploaded: Bool
+    var max_uploads_per_frame: Int
+
+    def __init__(out self, toc: FlvmArchiveToc, budget_bytes: Int = 64 * 1024 * 1024):
+        self.toc = toc.copy()
+        self.budget_bytes = max(FLVM_PAGE_BYTES, budget_bytes)
+        var budget_kb = max(4, self.budget_bytes // 1024)
+        self.arena = VirtualMeshArena(len(toc.entries), budget_kb)
+        self.cluster_mesh_ids = List[Int](length=len(toc.entries), fill=-1)
+        self.cluster_mat_ids = List[Int](length=len(toc.entries), fill=0)
+        self.last_draw_toc_indices = List[Int]()
+        self.last_draw_mesh_ids = List[Int]()
+        self.frame_counter = UInt64(0)
+        self.resident_gpu_bytes = 0
+        self.total_loads = 0
+        self.total_evictions = 0
+        self.roots_uploaded = False
+        self.max_uploads_per_frame = 256
+
+    def last_draw_count(self) -> Int:
+        return len(self.last_draw_mesh_ids)
+
+    def resident_cluster_count(self) -> Int:
+        var cnt = 0
+        for i in range(len(self.cluster_mesh_ids)):
+            if self.cluster_mesh_ids[i] >= 0:
+                cnt += 1
+        return cnt
+
+    def _evict_cluster(mut self, toc_idx: Int, mut renderer: ScalableRenderer):
+        if toc_idx < 0 or toc_idx >= len(self.cluster_mesh_ids):
+            return
+        if self.cluster_mesh_ids[toc_idx] >= 0:
+            _ = renderer.remove_mesh(self.cluster_mesh_ids[toc_idx])
+            self.cluster_mesh_ids[toc_idx] = -1
+            self.resident_gpu_bytes = max(0, self.resident_gpu_bytes - self.toc.entries[toc_idx].byte_length)
+            self.total_evictions += 1
+
+    def _upload_cluster(
+        mut self,
+        toc_idx: Int,
+        slice_bytes: List[UInt8],
+        local_off: Int,
+        mut renderer: ScalableRenderer,
+        default_mat_id: Int,
+        pin_forever: Bool,
+    ) -> Bool:
+        if toc_idx < 0 or toc_idx >= len(self.toc.entries):
+            return False
+        if self.cluster_mesh_ids[toc_idx] >= 0:
+            if pin_forever:
+                self.arena.pinned_forever[toc_idx] = True
+            self.arena.touch(toc_idx, self.frame_counter)
+            return True
+        var entry = self.toc.entries[toc_idx]
+        var built = _build_cluster_native_mesh(entry, slice_bytes, local_off)
+        if not built[0]:
+            return False
+        var eff_mat = (
+            entry.material_id
+            if (entry.material_id >= 0 and entry.material_id < len(renderer.materials))
+            else max(0, default_mat_id)
+        )
+        var mid = renderer.register_mesh(built[1], eff_mat, build_lods=False)
+        if mid < 0:
+            return False
+        if renderer.uses_vulkan():
+            ref gpu = renderer.gpu_slot[0]
+            if mid >= len(gpu.geom.meshes) or gpu.geom.meshes[mid].lod_count == 0:
+                _ = renderer.remove_mesh(mid)
+                return False
+
+        var evicted = List[Int]()
+        var ok = self.arena.insert_collecting_evictions(
+            toc_idx, entry.page_count, entry.byte_length, self.frame_counter, evicted, pin_forever=pin_forever
+        )
+        for ei in range(len(evicted)):
+            self._evict_cluster(evicted[ei], renderer)
+        if not ok:
+            _ = renderer.remove_mesh(mid)
+            return False
+
+        self.cluster_mesh_ids[toc_idx] = mid
+        self.cluster_mat_ids[toc_idx] = eff_mat
+        self.resident_gpu_bytes += entry.byte_length
+        self.total_loads += 1
+        return True
+
+    def _finalize_draw_lists(mut self, cut: VirtualCutResult):
+        self.last_draw_toc_indices.clear()
+        self.last_draw_mesh_ids.clear()
+        for i in range(len(cut.draw_toc_indices)):
+            var ti = cut.draw_toc_indices[i]
+            if ti >= 0 and ti < len(self.cluster_mesh_ids):
+                var mid = self.cluster_mesh_ids[ti]
+                if mid >= 0:
+                    self.last_draw_toc_indices.append(ti)
+                    self.last_draw_mesh_ids.append(mid)
+
+    def _plan_uploadable_slots(self, cut: VirtualCutResult) -> List[Bool]:
+        var nc = len(self.toc.entries)
+        var can_upload = List[Bool](length=nc, fill=False)
+        if nc == 0 or len(cut.missing_toc_indices) == 0:
+            return can_upload^
+
+        var max_grp_limit = min(4_000_000, max(nc * 16, 65536))
+        var max_grp = -1
+        for i in range(nc):
+            var pg = self.toc.entries[i].parent_group_id
+            if pg >= 0 and pg <= max_grp_limit and pg > max_grp:
+                max_grp = pg
+
+        var group_missing_pages = List[Int](length=max(0, max_grp + 1), fill=0)
+        for mi in range(len(cut.missing_toc_indices)):
+            var ti = cut.missing_toc_indices[mi]
+            if ti >= 0 and ti < nc:
+                var pg = self.toc.entries[ti].parent_group_id
+                if pg >= 0 and pg < len(group_missing_pages):
+                    group_missing_pages[pg] += max(1, self.toc.entries[ti].page_count)
+
+        var free_pages = max(0, self.arena.max_pages - self.arena.used_pages)
+        var evictable_pages = 0
+        for i in range(len(self.arena.resident)):
+            if (
+                self.arena.resident[i]
+                and not self.arena.pinned_forever[i]
+                and self.arena.last_used_frame[i] < self.frame_counter
+            ):
+                evictable_pages += max(1, self.arena.page_counts[i])
+        var rem_capacity = free_pages + evictable_pages
+
+        var seen_grp = List[Bool](length=max(0, max_grp + 1), fill=False)
+        var approved_grp = List[Bool](length=max(0, max_grp + 1), fill=False)
+        for ri in range(len(cut.range_requests)):
+            ref req = cut.range_requests[ri]
+            for ki in range(len(req.toc_indices)):
+                var ti = req.toc_indices[ki]
+                if ti < 0 or ti >= nc:
+                    continue
+                var pg = self.toc.entries[ti].parent_group_id
+                var pc = max(1, self.toc.entries[ti].page_count)
+                if pg >= 0 and pg < len(approved_grp):
+                    if not seen_grp[pg]:
+                        seen_grp[pg] = True
+                        if group_missing_pages[pg] <= rem_capacity:
+                            approved_grp[pg] = True
+                            rem_capacity -= group_missing_pages[pg]
+                    can_upload[ti] = approved_grp[pg]
+                else:
+                    if pc <= rem_capacity:
+                        can_upload[ti] = True
+                        rem_capacity -= pc
+        return can_upload^
+
+    def update_from_file(
+        mut self,
+        flvm_path: String,
+        cam: VirtualCamera,
+        mut renderer: ScalableRenderer,
+        default_mat_id: Int = 0,
+    ) -> VirtualCutResult:
+        """Evaluates the 1-px cut and streams missing clusters via `os.read_at` within `budget_bytes`."""
+        self.frame_counter += 1
+        if not self.roots_uploaded:
+            for i in range(len(self.toc.entries)):
+                ref e = self.toc.entries[i]
+                if e.parent_error >= Float32(1.0e20):
+                    var raw = read_flvm_range(flvm_path, e.byte_offset, e.byte_length)
+                    _ = self._upload_cluster(i, raw, 0, renderer, default_mat_id, pin_forever=True)
+            self.roots_uploaded = True
+
+        var cut = evaluate_virtual_mesh_cut(self.toc, self.arena, cam, self.frame_counter)
+        var can_upload = self._plan_uploadable_slots(cut)
+        var uploaded = 0
+        var cap = self.max_uploads_per_frame
+        for ri in range(len(cut.range_requests)):
+            if cap > 0 and uploaded >= cap:
+                break
+            ref req = cut.range_requests[ri]
+            var any_approved = False
+            for ki in range(len(req.toc_indices)):
+                var ti = req.toc_indices[ki]
+                if ti >= 0 and ti < len(can_upload) and can_upload[ti]:
+                    any_approved = True
+                    break
+            if not any_approved:
+                continue
+            var span_len = req.end_byte - req.start_byte
+            if span_len <= 0:
+                continue
+            var buf = read_flvm_range(flvm_path, req.start_byte, span_len)
+            if len(buf) < span_len:
+                continue
+            for ki in range(len(req.toc_indices)):
+                if cap > 0 and uploaded >= cap:
+                    break
+                var ti = req.toc_indices[ki]
+                if ti < 0 or ti >= len(can_upload) or not can_upload[ti]:
+                    continue
+                var local_off = self.toc.entries[ti].byte_offset - req.start_byte
+                if self._upload_cluster(ti, buf, local_off, renderer, default_mat_id, pin_forever=False):
+                    uploaded += 1
+
+        if uploaded > 0:
+            cut = evaluate_virtual_mesh_cut(self.toc, self.arena, cam, self.frame_counter)
+        self._finalize_draw_lists(cut)
+        return cut^
+
+    def update_from_bytes(
+        mut self,
+        archive: List[UInt8],
+        cam: VirtualCamera,
+        mut renderer: ScalableRenderer,
+        default_mat_id: Int = 0,
+    ) -> VirtualCutResult:
+        """Evaluates the 1-px cut and uploads missing clusters from an in-memory `.flvm` buffer."""
+        self.frame_counter += 1
+        if not self.roots_uploaded:
+            for i in range(len(self.toc.entries)):
+                ref e = self.toc.entries[i]
+                if e.parent_error >= Float32(1.0e20):
+                    _ = self._upload_cluster(i, archive, e.byte_offset, renderer, default_mat_id, pin_forever=True)
+            self.roots_uploaded = True
+
+        var cut = evaluate_virtual_mesh_cut(self.toc, self.arena, cam, self.frame_counter)
+        var can_upload = self._plan_uploadable_slots(cut)
+        var uploaded = 0
+        var cap = self.max_uploads_per_frame
+        for ri in range(len(cut.range_requests)):
+            if cap > 0 and uploaded >= cap:
+                break
+            ref req = cut.range_requests[ri]
+            for ki in range(len(req.toc_indices)):
+                if cap > 0 and uploaded >= cap:
+                    break
+                var ti = req.toc_indices[ki]
+                if ti < 0 or ti >= len(can_upload) or not can_upload[ti]:
+                    continue
+                var off = self.toc.entries[ti].byte_offset
+                if self._upload_cluster(ti, archive, off, renderer, default_mat_id, pin_forever=False):
+                    uploaded += 1
+
+        if uploaded > 0:
+            cut = evaluate_virtual_mesh_cut(self.toc, self.arena, cam, self.frame_counter)
+        self._finalize_draw_lists(cut)
+        return cut^
+
+    def emit_to_render_world(
+        self,
+        mut rw: RenderWorld,
+        entity_base: UInt64,
+        world_mat: Mat4,
+        prev_world_mat: Mat4,
+        uniform_scale: Float32 = 1.0,
+        has_prev: Bool = False,
+        material_override: Int = -1,
+    ):
+        for i in range(len(self.last_draw_toc_indices)):
+            var ti = self.last_draw_toc_indices[i]
+            var mid = self.last_draw_mesh_ids[i]
+            if mid < 0:
+                continue
+            var mat_id = material_override if material_override >= 0 else self.cluster_mat_ids[ti]
+            rw.instances.append(
+                RenderInstancePacket(
+                    entity_base ^ UInt64(ti + 1),
+                    mid,
+                    world_mat,
+                    prev_world_mat,
+                    mat_id,
+                    uniform_scale,
+                    has_prev,
+                    True,
+                )
+            )
+
+    def shutdown(mut self, mut renderer: ScalableRenderer):
+        for i in range(len(self.cluster_mesh_ids)):
+            if self.cluster_mesh_ids[i] >= 0:
+                _ = renderer.remove_mesh(self.cluster_mesh_ids[i])
+                self.cluster_mesh_ids[i] = -1
+        self.arena = VirtualMeshArena(len(self.toc.entries), max(4, self.budget_bytes // 1024))
+        self.last_draw_toc_indices.clear()
+        self.last_draw_mesh_ids.clear()
+        self.frame_counter = UInt64(0)
+        self.resident_gpu_bytes = 0
+        self.roots_uploaded = False

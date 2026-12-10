@@ -358,14 +358,13 @@ def meshlet_cull_shader() -> List[UInt32]:
     var h_parent = s.shr(lod_err_pack, s.uint(16))
     var self_err = _emit_uf16_to_f32(s, h_self)
     var parent_err = _emit_uf16_to_f32(s, h_parent)
-    var inst_ox = s.load_float(b_instances, s.iadd(inst_base, s.uint(12)))
-    var inst_oy = s.load_float(b_instances, s.iadd(inst_base, s.uint(13)))
-    var inst_oz = s.load_float(b_instances, s.iadd(inst_base, s.uint(14)))
-    var io_dx = s.fsub(inst_ox, cam_x)
-    var io_dy = s.fsub(inst_oy, cam_y)
-    var io_dz = s.fsub(inst_oz, cam_z)
-    var d_inst = s.nmax(near_z, s.fsqrt(s.nmax(s.float(1e-8), emit_vec3_dot(s, io_dx, io_dy, io_dz, io_dx, io_dy, io_dz))))
-    var px_per_m = s.fdiv(s.fmul(uscale, scr_h), s.nmax(s.float(1e-5), s.fmul(s.float(2.0), s.fmul(s.select_f(ortho, s.float(1.0), d_inst), tan_y))))
+    var safe_near = s.nmax(near_z, s.float(1e-4))
+    var d_meshlet = s.nmax(safe_near, s.fsub(dist, wrad))
+    var safe_uscale = s.nmax(s.float(1e-5), s.fabs(uscale))
+    var px_per_m = s.fdiv(
+        s.fmul(safe_uscale, scr_h),
+        s.nmax(s.float(1e-5), s.fmul(s.float(2.0), s.fmul(s.select_f(ortho, s.float(1.0), d_meshlet), tan_y))),
+    )
     var e_max = s.select_f(
         s.fgt(max_lod_px, s.float(0.0)),
         s.fdiv(max_lod_px, s.nmax(s.float(1e-5), px_per_m)),

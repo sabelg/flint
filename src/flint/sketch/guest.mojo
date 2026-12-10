@@ -35,10 +35,22 @@ from flint.render.stage_material import (
 )
 from flint.render.surface_shader import SurfaceShader
 from flint.sketch.camera import StageCamera
-from flint.render.sketch_effects import ImageEffectFn, ImageEffectInputs, compile_image_effect
+from flint.camera.spline_sequencer import DroneSplinePath
+from flint.render.shader_dsl import ShaderParamBlock
+from flint.render.shader_transpile import emit_image_effect_glsl_es300, emit_image_effect_wgsl
+from flint.render.sketch_effects import (
+    ImageEffectFn,
+    ImageEffectInputs,
+    compile_image_effect,
+    compile_image_effect_ir,
+)
+from flint.render.aaa_3dgs import GaussianSplat3D, pack_3dgs_splats_flat
 from flint.app.hot_reload import FLINT_PLUGIN_API_VERSION, FlintPluginApiV2
 from flint.sketch._objects_bridge import StageHit
 from flint.sketch._bridge import (
+    GUEST_3DGS_STRIDE_FLOATS,
+    GuestDroneKeyframe,
+    GuestImageEffectDesc,
     GuestMaterialDesc,
     GuestMeshSpan,
     SKETCH_HOST_BRIDGE_RES_ID,
@@ -194,6 +206,13 @@ def _fill_mat_desc(mat: StageMaterial, mut desc: GuestMaterialDesc):
     desc.shader_spv_len = len(mat.pending_shader_spv)
     desc.shader_spv_rt_ptr = Int(mat.pending_shader_spv_rt.unsafe_ptr()) if len(mat.pending_shader_spv_rt) > 0 else 0
     desc.shader_spv_rt_len = len(mat.pending_shader_spv_rt)
+    var sg = mat.pending_shader_glsl.as_bytes()
+    desc.shader_glsl_ptr = Int(sg.unsafe_ptr()) if len(sg) > 0 else 0
+    desc.shader_glsl_len = len(sg)
+    var sw = mat.pending_shader_wgsl.as_bytes()
+    desc.shader_wgsl_ptr = Int(sw.unsafe_ptr()) if len(sw) > 0 else 0
+    desc.shader_wgsl_len = len(sw)
+    desc.shader_params_ptr = Int(Pointer(to=mat.shader_params)) if mat.has_shader_params else 0
     desc.alb_px_ptr = Int(mat.pending_albedo_px.unsafe_ptr()) if len(mat.pending_albedo_px) > 0 else 0
     desc.alb_w = mat.pending_albedo_w
     desc.alb_h = mat.pending_albedo_h
@@ -844,6 +863,71 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
             _ = self.set_name(h, name)
         return h
 
+    def add_gaussian_splats(
+        mut self,
+        splats: List[GaussianSplat3D],
+        max_sh_degree: Int = 3,
+        pos: Vec3 = Vec3(0.0, 0.0, 0.0),
+        rot_deg: Vec3 = Vec3(0.0, 0.0, 0.0),
+        scale: Vec3 = Vec3(1.0, 1.0, 1.0),
+        parent: Int = -1,
+        name: String = "gaussian_splats",
+    ) -> Int:
+        """Register a `GaussianSplat3D` cloud via the host bridge and return its handle (`>= 0`)."""
+        if not self._valid() or len(splats) == 0:
+            return -1
+        var flat = pack_3dgs_splats_flat(splats, cloud_id=0)
+        var nb = name.as_bytes()
+        var f_ptr = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(flat.unsafe_ptr()))
+        var n_ptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=Int(nb.unsafe_ptr()) if len(nb) > 0 else 0)
+        var h = self._bridge()[unsafe_offset=0].add_gaussian_splats(
+            self._host_ctx,
+            f_ptr,
+            len(splats),
+            GUEST_3DGS_STRIDE_FLOATS,
+            max_sh_degree,
+            pos,
+            rot_deg,
+            scale,
+            parent,
+            n_ptr,
+            len(nb),
+        )
+        keep(flat)
+        keep(name)
+        return h
+
+    def load_splats(
+        mut self,
+        path: String,
+        max_sh_degree: Int = 3,
+        pos: Vec3 = Vec3(0.0, 0.0, 0.0),
+        rot_deg: Vec3 = Vec3(0.0, 0.0, 0.0),
+        scale: Vec3 = Vec3(1.0, 1.0, 1.0),
+        parent: Int = -1,
+        name: String = "",
+    ) -> Int:
+        """Load a `.ply`, `.splat` or core `.spz` 3DGS asset via the host bridge and return its handle (`>= 0`)."""
+        if not self._valid() or path.byte_length() == 0:
+            return -1
+        var sp = _str_span(path)
+        var sn = _str_span(name)
+        var h = self._bridge()[unsafe_offset=0].load_splats(
+            self._host_ctx,
+            sp[0],
+            sp[1],
+            max_sh_degree,
+            pos,
+            rot_deg,
+            scale,
+            parent,
+            sn[0],
+            sn[1],
+        )
+        keep(path)
+        keep(name)
+        return h
+
     def line(mut self, points: List[Vec3], mat: StageMaterial, width: Float32 = 0.025, parent: Int = -1) -> Int:
         """Add a connected, depth-tested polyline. Width is in world units."""
         var mesh = line_geometry(points, width)
@@ -1159,17 +1243,97 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
             return -1
         return self._bridge()[].camera_feed(self._host_ctx, slot, view.eye, view.target, view.fov_deg, view.ortho_height, w, h)
 
-    def add_image_effect(mut self, effect: ImageEffectFn) -> Bool:
-        if not self.uses_vulkan():
+    def add_image_effect(mut self, effect: ImageEffectFn, name: String = "effect") -> Bool:
+        if not self._valid():
             return False
         var words = compile_image_effect(effect)
-        var ok = self._bridge()[].image_effect(self._host_ctx, Int(words.unsafe_ptr()), len(words))
+        var ir = compile_image_effect_ir(effect, name)
+        var wgsl = emit_image_effect_wgsl(ir)
+        var glsl = emit_image_effect_glsl_es300(ir, include_version_header=True)
+        var nb = name.as_bytes()
+        var wb = wgsl.as_bytes()
+        var gb = glsl.as_bytes()
+        var desc = GuestImageEffectDesc(
+            Int(nb.unsafe_ptr()) if len(nb) > 0 else 0,
+            len(nb),
+            Int(words.unsafe_ptr()) if len(words) > 0 else 0,
+            len(words),
+            Int(wb.unsafe_ptr()) if len(wb) > 0 else 0,
+            len(wb),
+            Int(gb.unsafe_ptr()) if len(gb) > 0 else 0,
+            len(gb),
+            Int(Pointer(to=ir.params)),
+        )
+        var ok = self._bridge()[].image_effect_desc(
+            self._host_ctx,
+            Pointer(to=desc).unsafe_mut_cast[False]().unsafe_origin_cast[ImmutAnyOrigin](),
+        )
+        keep(desc)
+        keep(ir)
         keep(words)
+        keep(name)
+        keep(wgsl)
+        keep(glsl)
         return ok != 0
 
     def clear_image_effects(mut self):
         if self._valid():
-            _ = self._bridge()[].image_effect(self._host_ctx, 0, 0)
+            _ = self._bridge()[].image_effect_desc(
+                self._host_ctx,
+                Pointer[GuestImageEffectDesc, ImmutAnyOrigin](unsafe_from_address=0),
+            )
+
+    def set_camera_spline(
+        mut self,
+        path: DroneSplinePath,
+        duration_s: Float32 = 10.0,
+        loop: Bool = True,
+    ) -> Bool:
+        if not self._valid() or len(path.keyframes) == 0:
+            return False
+        var kfs = List[GuestDroneKeyframe](capacity=len(path.keyframes))
+        for i in range(len(path.keyframes)):
+            ref k = path.keyframes[i]
+            kfs.append(
+                GuestDroneKeyframe(
+                    k.time_sec,
+                    k.pos.x,
+                    k.pos.y,
+                    k.pos.z,
+                    k.look_at.x,
+                    k.look_at.y,
+                    k.look_at.z,
+                    k.roll_deg,
+                    k.fov_deg,
+                )
+            )
+        var nb = path.name.as_bytes()
+        var name_ptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=Int(nb.unsafe_ptr()) if len(nb) > 0 else 0)
+        var kf_ptr = Pointer[GuestDroneKeyframe, ImmutAnyOrigin](unsafe_from_address=Int(kfs.unsafe_ptr()))
+        var ok = self._bridge()[].set_camera_spline(
+            self._host_ctx,
+            name_ptr,
+            len(nb),
+            kf_ptr,
+            len(kfs),
+            duration_s,
+            Int32(1) if loop else Int32(0),
+        )
+        keep(kfs)
+        keep(path)
+        return ok != 0
+
+    def clear_camera_spline(mut self):
+        if self._valid():
+            _ = self._bridge()[].set_camera_spline(
+                self._host_ctx,
+                Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=0),
+                0,
+                Pointer[GuestDroneKeyframe, ImmutAnyOrigin](unsafe_from_address=0),
+                0,
+                Float32(0.0),
+                Int32(0),
+            )
 
     def camera_view(self) -> StageCamera:
         if not self._valid():

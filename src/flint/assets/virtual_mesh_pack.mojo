@@ -9,16 +9,19 @@
     `decode_flvm_cluster_range`) streamable directly from plain static storage.
 """
 from std.collections import List
+from std.ffi import external_call
 from std.math import abs, floor, max, min, sqrt
 from std.memory import bitcast
 from flint.assets.virtual_mesh_dag import VirtualCluster, VirtualMeshDag
 from flint.core.math import Vec3
+from flint.platform.os import EINTR, close_fd, last_errno, open_read
 
 
 comptime FLVM_MAGIC: String = "FLVM"
-comptime FLVM_VERSION: UInt32 = 1
+comptime FLVM_VERSION: UInt32 = 2
 comptime FLVM_PAGE_BYTES: Int = 4096
 comptime _QUANT14_MAX: Float32 = 16383.0
+comptime _FLVM_FLAG_HAS_UV: UInt8 = 0x01
 
 
 # ---------------------------------------------------------------------------
@@ -168,15 +171,16 @@ def _get_f32(buf: List[UInt8], off: Int) -> Float32:
 
 
 def quantize_cluster_payload(c: VirtualCluster) -> List[UInt8]:
-    """Packs a cluster into 14-bit quantized positions, octahedral snorm8x2 normals, and compact indices."""
+    """Packs a cluster into 14-bit quantized positions, octahedral snorm8x2 normals, compact indices, and optional Float32 UVs."""
     var nv = c.vertex_count()
     var nt = c.triangle_count()
     var wide_idx = nv > 255
-    var buf = List[UInt8](capacity=8 + nv * 8 + nt * (6 if wide_idx else 3))
+    var has_uv = len(c.texcoords) >= nv * 2 and nv > 0
+    var buf = List[UInt8](capacity=8 + nv * 8 + nt * (6 if wide_idx else 3) + (nv * 8 if has_uv else 0))
     _put_u16(buf, UInt16(nv))
     _put_u16(buf, UInt16(nt))
     buf.append(UInt8(1 if wide_idx else 0))
-    buf.append(UInt8(0))
+    buf.append(_FLVM_FLAG_HAS_UV if has_uv else UInt8(0))
 
     var span = c.bounds_max - c.bounds_min
     var inv_x = _QUANT14_MAX / max(Float32(1e-6), span.x)
@@ -198,6 +202,11 @@ def quantize_cluster_payload(c: VirtualCluster) -> List[UInt8]:
             _put_u16(buf, UInt16(idx))
         else:
             buf.append(UInt8(idx & 0xFF))
+
+    if has_uv:
+        for vi in range(nv):
+            _put_f32(buf, c.texcoords[vi * 2])
+            _put_f32(buf, c.texcoords[vi * 2 + 1])
     return buf^
 
 
@@ -226,6 +235,7 @@ struct FlvmClusterTocEntry(Copyable, ImplicitlyCopyable, Movable):
     var parent_radius: Float32
     var aabb_min: Vec3
     var aabb_max: Vec3
+    var material_id: Int
 
 
 struct FlvmArchiveToc(Copyable, Movable):
@@ -341,7 +351,7 @@ def pack_flvm(dag: VirtualMeshDag) -> List[UInt8]:
         _put_f32(out, c.parent_bounds_radius)
         _put_f32(out, c.bounds_min.x); _put_f32(out, c.bounds_min.y); _put_f32(out, c.bounds_min.z)
         _put_f32(out, c.bounds_max.x); _put_f32(out, c.bounds_max.y); _put_f32(out, c.bounds_max.z)
-        _put_u32(out, UInt32(0))  # 4-byte pad -> 112-byte (16-byte aligned) TOC entry
+        _put_i32(out, c.material_id)  # 4-byte material_id -> 112-byte (16-byte aligned) TOC entry
 
     while len(out) < payload_start:
         out.append(UInt8(0))
@@ -354,39 +364,71 @@ def pack_flvm(dag: VirtualMeshDag) -> List[UInt8]:
     return out^
 
 
-def parse_flvm_toc(data: List[UInt8]) -> Tuple[Bool, FlvmArchiveToc]:
-    """Parses the resident `.flvm` header and Hilbert-ordered cluster TOC."""
+def _parse_flvm_toc_checked(data: List[UInt8], archive_size: Int) -> Tuple[Bool, FlvmArchiveToc]:
+    """Parses and bounds-checks `.flvm` header and cluster TOC against `archive_size`."""
     var toc = FlvmArchiveToc()
     if len(data) < _FLVM_HEADER_BYTES:
         return (False, toc^)
     if data[0] != 70 or data[1] != 76 or data[2] != 86 or data[3] != 77:
         return (False, toc^)
     toc.version = _get_u32(data, 4)
+    if toc.version != 1 and toc.version != 2:
+        return (False, toc^)
     toc.page_size = Int(_get_u32(data, 8))
     var nc = Int(_get_u32(data, 12))
+    if nc < 0 or nc > 4_000_000:
+        return (False, toc^)
     toc.max_lod = Int(_get_u32(data, 16))
+    if toc.max_lod < 0 or toc.max_lod > 64:
+        return (False, toc^)
     toc.total_lod0_tris = Int(_get_u32(data, 20))
     toc.payload_offset = Int(_get_u32(data, 24))
     toc.total_bytes = Int(_get_u32(data, 28))
     toc.bounds_min = Vec3(_get_f32(data, 32), _get_f32(data, 36), _get_f32(data, 40))
     toc.bounds_max = Vec3(_get_f32(data, 44), _get_f32(data, 48), _get_f32(data, 52))
-    if len(data) < _FLVM_HEADER_BYTES + nc * _FLVM_TOC_ENTRY_BYTES:
+    var toc_size = _FLVM_HEADER_BYTES + nc * _FLVM_TOC_ENTRY_BYTES
+    if len(data) < toc_size:
+        return (False, toc^)
+    if toc.total_bytes < toc_size or toc.total_bytes > archive_size:
         return (False, toc^)
 
+    var max_allowed_id = min(4_000_000, max(nc * 16, 65536))
     var max_id = -1
     for k in range(nc):
         var o = _FLVM_HEADER_BYTES + k * _FLVM_TOC_ENTRY_BYTES
         var cid = _get_i32(data, o)
+        var hilbert_key = _get_u64(data, o + 4)
+        var lod_level = _get_i32(data, o + 12)
+        var grp_id = _get_i32(data, o + 16)
+        var pgrp_id = _get_i32(data, o + 20)
+        var byte_off = _get_i32(data, o + 24)
+        var byte_len = _get_i32(data, o + 28)
+        if (
+            cid < 0
+            or cid > max_allowed_id
+            or lod_level < 0
+            or lod_level > 64
+            or grp_id < -1
+            or grp_id > max_allowed_id
+            or pgrp_id < -1
+            or pgrp_id > max_allowed_id
+            or byte_off < 0
+            or byte_len < 0
+            or byte_off > toc.total_bytes
+            or byte_len > toc.total_bytes - byte_off
+        ):
+            return (False, FlvmArchiveToc())
         if cid > max_id:
             max_id = cid
+        var mat_id = _get_i32(data, o + 108) if toc.version >= 2 else 0
         var ent = FlvmClusterTocEntry(
             cid,
-            _get_u64(data, o + 4),
-            _get_i32(data, o + 12),
-            _get_i32(data, o + 16),
-            _get_i32(data, o + 20),
-            _get_i32(data, o + 24),
-            _get_i32(data, o + 28),
+            hilbert_key,
+            lod_level,
+            grp_id,
+            pgrp_id,
+            byte_off,
+            byte_len,
             _get_i32(data, o + 32),
             _get_i32(data, o + 36),
             _get_i32(data, o + 40),
@@ -398,9 +440,12 @@ def parse_flvm_toc(data: List[UInt8]) -> Tuple[Bool, FlvmArchiveToc]:
             _get_f32(data, o + 80),
             Vec3(_get_f32(data, o + 84), _get_f32(data, o + 88), _get_f32(data, o + 92)),
             Vec3(_get_f32(data, o + 96), _get_f32(data, o + 100), _get_f32(data, o + 104)),
+            mat_id,
         )
         toc.entries.append(ent)
 
+    if max_id > max_allowed_id:
+        return (False, FlvmArchiveToc())
     toc.id_to_toc_idx = List[Int](length=max(0, max_id + 1), fill=-1)
     for k in range(nc):
         var cid = toc.entries[k].cluster_id
@@ -409,25 +454,95 @@ def parse_flvm_toc(data: List[UInt8]) -> Tuple[Bool, FlvmArchiveToc]:
     return (True, toc^)
 
 
-def decode_flvm_cluster_range(
-    archive: List[UInt8],
+def parse_flvm_toc(data: List[UInt8]) -> Tuple[Bool, FlvmArchiveToc]:
+    """Parses the resident `.flvm` header and Hilbert-ordered cluster TOC (supports v1 and v2)."""
+    return _parse_flvm_toc_checked(data, len(data))
+
+
+def read_flvm_range(path: String, offset: Int, count: Int) -> List[UInt8]:
+    """Reads `count` bytes from `offset` via `lseek`+`read` without loading the entire `.flvm` file."""
+    if count <= 0 or offset < 0:
+        return List[UInt8]()
+    var fd = open_read(path)
+    if fd < 0:
+        return List[UInt8]()
+    var fsize = Int(external_call["lseek", Int64](Int32(fd), Int64(0), Int32(2)))  # SEEK_END
+    if fsize <= 0 or offset >= fsize or count > fsize - offset:
+        close_fd(fd)
+        return List[UInt8]()
+    if external_call["lseek", Int64](Int32(fd), Int64(offset), Int32(0)) != Int64(offset):
+        close_fd(fd)
+        return List[UInt8]()
+    var data = List[UInt8](capacity=count)
+    data.resize(unsafe_uninit_length=count)
+    var done = 0
+    while done < count:
+        var got = Int(
+            external_call["read", Int64](
+                Int32(fd), data.unsafe_ptr().unsafe_offset(done), Int64(count - done)
+            )
+        )
+        if got < 0 and last_errno() == EINTR:
+            continue
+        if got <= 0:
+            close_fd(fd)
+            return List[UInt8]()
+        done += got
+    close_fd(fd)
+    return data^
+
+
+def parse_flvm_toc_from_file(flvm_path: String) -> Tuple[Bool, FlvmArchiveToc]:
+    """Reads ONLY the `.flvm` header and TOC via range I/O without loading cluster payloads."""
+    var fd = open_read(flvm_path)
+    if fd < 0:
+        return (False, FlvmArchiveToc())
+    var fsize = Int(external_call["lseek", Int64](Int32(fd), Int64(0), Int32(2)))  # SEEK_END
+    close_fd(fd)
+    if fsize < _FLVM_HEADER_BYTES:
+        return (False, FlvmArchiveToc())
+    var hdr = read_flvm_range(flvm_path, 0, _FLVM_HEADER_BYTES)
+    if len(hdr) < _FLVM_HEADER_BYTES:
+        return (False, FlvmArchiveToc())
+    if hdr[0] != 70 or hdr[1] != 76 or hdr[2] != 86 or hdr[3] != 77:
+        return (False, FlvmArchiveToc())
+    var ver = _get_u32(hdr, 4)
+    if ver != 1 and ver != 2:
+        return (False, FlvmArchiveToc())
+    var nc = Int(_get_u32(hdr, 12))
+    if nc < 0 or nc > 4_000_000:
+        return (False, FlvmArchiveToc())
+    var toc_size = _FLVM_HEADER_BYTES + nc * _FLVM_TOC_ENTRY_BYTES
+    if toc_size > fsize:
+        return (False, FlvmArchiveToc())
+    var toc_bytes = read_flvm_range(flvm_path, 0, toc_size)
+    if len(toc_bytes) < toc_size:
+        return (False, FlvmArchiveToc())
+    return _parse_flvm_toc_checked(toc_bytes, fsize)
+
+
+def decode_flvm_cluster_slice(
+    buf: List[UInt8],
+    local_off: Int,
     entry: FlvmClusterTocEntry,
-) -> Tuple[Bool, List[Float32], List[Float32], List[Int]]:
-    """Decodes one quantized cluster directly from its byte range `[byte_offset : byte_offset + byte_length]`."""
+) -> Tuple[Bool, List[Float32], List[Float32], List[Float32], List[Int]]:
+    """Decodes one quantized cluster (positions, normals, optional Float32 UVs, indices) from a buffer slice."""
     var pos = List[Float32]()
     var nrm = List[Float32]()
+    var uvs = List[Float32]()
     var idx = List[Int]()
-    var off = entry.byte_offset
-    var end = off + entry.byte_length
-    if off < 0 or end > len(archive) or entry.byte_length < 6:
-        return (False, pos^, nrm^, idx^)
+    if local_off < 0 or local_off > len(buf) or entry.byte_length < 6 or entry.byte_length > len(buf) - local_off:
+        return (False, pos^, nrm^, uvs^, idx^)
 
-    var nv = Int(_get_u16(archive, off))
-    var nt = Int(_get_u16(archive, off + 2))
-    var wide = archive[off + 4] != 0
-    var need = 6 + nv * 8 + nt * (6 if wide else 3)
+    var nv = Int(_get_u16(buf, local_off))
+    var nt = Int(_get_u16(buf, local_off + 2))
+    if nv <= 0 or nt <= 0:
+        return (False, pos^, nrm^, uvs^, idx^)
+    var wide = buf[local_off + 4] != 0
+    var has_uv = (buf[local_off + 5] & _FLVM_FLAG_HAS_UV) != 0
+    var need = 6 + nv * 8 + nt * (6 if wide else 3) + (nv * 8 if has_uv else 0)
     if entry.byte_length < need:
-        return (False, pos^, nrm^, idx^)
+        return (False, pos^, nrm^, uvs^, idx^)
 
     var span = entry.aabb_max - entry.aabb_min
     var sx = span.x / _QUANT14_MAX
@@ -436,24 +551,53 @@ def decode_flvm_cluster_range(
 
     pos = List[Float32](capacity=nv * 3)
     nrm = List[Float32](capacity=nv * 3)
-    var cur = off + 6
+    var cur = local_off + 6
     for _ in range(nv):
-        var qx = Float32(_get_u16(archive, cur))
-        var qy = Float32(_get_u16(archive, cur + 2))
-        var qz = Float32(_get_u16(archive, cur + 4))
+        var qx = Float32(_get_u16(buf, cur))
+        var qy = Float32(_get_u16(buf, cur + 2))
+        var qz = Float32(_get_u16(buf, cur + 4))
         pos.append(entry.aabb_min.x + qx * sx)
         pos.append(entry.aabb_min.y + qy * sy)
         pos.append(entry.aabb_min.z + qz * sz)
-        var n = decode_oct_snorm8(archive[cur + 6], archive[cur + 7])
+        var n = decode_oct_snorm8(buf[cur + 6], buf[cur + 7])
         nrm.append(n.x); nrm.append(n.y); nrm.append(n.z)
         cur += 8
 
     idx = List[Int](capacity=nt * 3)
     for _ in range(nt * 3):
+        var v_idx: Int
         if wide:
-            idx.append(Int(_get_u16(archive, cur)))
+            v_idx = Int(_get_u16(buf, cur))
             cur += 2
         else:
-            idx.append(Int(archive[cur]))
+            v_idx = Int(buf[cur])
             cur += 1
-    return (True, pos^, nrm^, idx^)
+        if v_idx < 0 or v_idx >= nv:
+            return (False, List[Float32](), List[Float32](), List[Float32](), List[Int]())
+        idx.append(v_idx)
+
+    if has_uv:
+        uvs = List[Float32](capacity=nv * 2)
+        for _ in range(nv):
+            uvs.append(_get_f32(buf, cur))
+            uvs.append(_get_f32(buf, cur + 4))
+            cur += 8
+
+    return (True, pos^, nrm^, uvs^, idx^)
+
+
+def decode_flvm_cluster_range_ex(
+    archive: List[UInt8],
+    entry: FlvmClusterTocEntry,
+) -> Tuple[Bool, List[Float32], List[Float32], List[Float32], List[Int]]:
+    """Decodes one quantized cluster including optional Float32 UVs from `archive`."""
+    return decode_flvm_cluster_slice(archive, entry.byte_offset, entry)
+
+
+def decode_flvm_cluster_range(
+    archive: List[UInt8],
+    entry: FlvmClusterTocEntry,
+) -> Tuple[Bool, List[Float32], List[Float32], List[Int]]:
+    """Decodes one quantized cluster directly from its byte range `[byte_offset : byte_offset + byte_length]`."""
+    var dec = decode_flvm_cluster_slice(archive, entry.byte_offset, entry)
+    return (dec[0], dec[1].copy(), dec[2].copy(), dec[4].copy())

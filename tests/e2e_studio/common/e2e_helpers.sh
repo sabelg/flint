@@ -65,7 +65,7 @@ _is_bin_fresh() {
     [[ -x "$bin_path" ]] || return 1
     [[ ! "$entry_src" -nt "$bin_path" ]] || return 1
     local newer_src
-    newer_src="$(find "${ROOT}/src/flint" -type f -name '*.mojo' -newer "$bin_path" -print -quit 2>/dev/null || true)"
+    newer_src="$(find "${ROOT}/src/flint" -type f -name '*.mojo' ! -name 'build_stamp.mojo' -newer "$bin_path" -print -quit 2>/dev/null || true)"
     [[ -z "$newer_src" ]]
 }
 

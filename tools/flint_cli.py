@@ -587,6 +587,10 @@ def _opaque_timeout_for(path: Path, default_timeout: int, env: Dict[str, str]) -
         return max(default_timeout, cli_t)
     if path.name == "test_t4_cli_workflows.sh":
         return max(default_timeout, 600)
+    if path.name in ("test_r1_r7_t1_smoke.sh", "test_r1_r7_t2_boundary.sh"):
+        return max(default_timeout, 900)
+    if path.name.startswith("test_r1_r7_t"):
+        return max(default_timeout, 600)
     return default_timeout
 
 
@@ -1020,7 +1024,7 @@ PROJECT_TEMPLATES = (
     "plugin-kit",
 )
 PUBLISH_TARGETS = ("web", "pwa", "steamdeck", "appimage", "flatpak", "itch", "windows", "macos", "server")
-CLI_SUBCOMMANDS = ("new", "pkg", "publish", "models", "charpipe", "vfx", "studies", "visualize", "cad", "rig", "game", "meshqa", "pbr", "bench3d", "dxf", "video", "vmesh", "reel", "sfm", "plan", "impostor", "vsix", "relay", "doctor", "sdk-root", "version")
+CLI_SUBCOMMANDS = ("furnish", "acvd", "picture-world", "new", "pkg", "publish", "models", "charpipe", "vfx", "studies", "visualize", "cad", "rig", "game", "meshqa", "pbr", "bench3d", "dxf", "video", "vmesh", "reel", "sfm", "plan", "impostor", "city", "vsix", "relay", "doctor", "sdk-root", "version")
 DELEGATED_FLINT_SH_COMMANDS = (
     "art-review",
     "first-art-edit",
@@ -2928,6 +2932,98 @@ def inspect_models_registry(
     }
 
 
+_MOJO_IMPORT_RE = re.compile(r"^\s*(?:from|import)\s+(flint(?:\.[A-Za-z0-9_]+)*)", re.MULTILINE)
+_MOJO_REL_IMPORT_RE = re.compile(r"^\s*from\s+(\.+)([A-Za-z0-9_.]*)", re.MULTILINE)
+_MOJO_FROM_IMPORT_RE = re.compile(
+    r"^[ \t]*from[ \t]+(\.+[A-Za-z0-9_.]*|flint(?:\.[A-Za-z0-9_]+)*)[ \t]+import[ \t]+"
+    r"(?:\(([^)]*)\)|([^\n#;]+))",
+    re.MULTILINE,
+)
+
+
+def _extract_imported_names(raw_names: str) -> List[str]:
+    names: List[str] = []
+    cleaned_lines = [line.split("#", 1)[0] for line in raw_names.splitlines()]
+    joined = " ".join(cleaned_lines)
+    for item in joined.split(","):
+        tok = item.strip()
+        if not tok:
+            continue
+        if " as " in tok:
+            tok = tok.split(" as ", 1)[0].strip()
+        if re.fullmatch(r"[A-Za-z0-9_]+", tok):
+            names.append(tok)
+    return names
+
+
+def _collect_transitive_flint_deps(entry: Path, src_root: Path) -> List[Path]:
+    seen: set[Path] = set()
+    stack: List[Path] = [entry]
+    deps: List[Path] = []
+    while stack:
+        cur = stack.pop()
+        if cur in seen or not cur.is_file():
+            continue
+        seen.add(cur)
+        deps.append(cur)
+        try:
+            txt = cur.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        clean_txt = "\n".join(line.split("#", 1)[0] for line in txt.splitlines())
+        for m in _MOJO_IMPORT_RE.finditer(clean_txt):
+            parts = m.group(1).split(".")
+            cands = [
+                src_root.joinpath(*parts).with_suffix(".mojo"),
+                src_root.joinpath(*parts, "__init__.mojo"),
+            ]
+            if len(parts) > 1:
+                cands.extend([
+                    src_root.joinpath(*parts[:-1]).with_suffix(".mojo"),
+                    src_root.joinpath(*parts[:-1], "__init__.mojo"),
+                ])
+            for cand in cands:
+                if cand.is_file() and cand not in seen:
+                    stack.append(cand)
+        for m in _MOJO_REL_IMPORT_RE.finditer(clean_txt):
+            dots = len(m.group(1))
+            base = cur.parent
+            for _ in range(dots - 1):
+                base = base.parent
+            rel_mod = m.group(2)
+            parts = [p for p in rel_mod.split(".") if p] if rel_mod else []
+            for cand in (
+                base.joinpath(*parts).with_suffix(".mojo") if parts else base / "__init__.mojo",
+                base.joinpath(*parts, "__init__.mojo"),
+            ):
+                if cand.is_file() and cand not in seen:
+                    stack.append(cand)
+        for m in _MOJO_FROM_IMPORT_RE.finditer(clean_txt):
+            mod = m.group(1)
+            raw_names = m.group(2) if m.group(2) is not None else (m.group(3) or "")
+            names = _extract_imported_names(raw_names)
+            if not names:
+                continue
+            if mod.startswith("."):
+                dots = len(mod) - len(mod.lstrip("."))
+                rel_mod = mod[dots:]
+                base = cur.parent
+                for _ in range(dots - 1):
+                    base = base.parent
+                parts = [p for p in rel_mod.split(".") if p] if rel_mod else []
+                pkg_dir = base.joinpath(*parts) if parts else base
+            else:
+                pkg_dir = src_root.joinpath(*mod.split("."))
+            for name in names:
+                for cand in (
+                    pkg_dir / f"{name}.mojo",
+                    pkg_dir / name / "__init__.mojo",
+                ):
+                    if cand.is_file() and cand not in seen:
+                        stack.append(cand)
+    return deps
+
+
 def _run_mojo_tool(
     argv: Sequence[str],
     *,
@@ -2967,7 +3063,8 @@ def _run_mojo_tool(
         payload = {"ok": True, "action": args.action, "build_cmd": build_cmd, "run_cmd": run_cmd}
         print(json.dumps(payload, indent=2) if args.json else f"[flint {name}] dry-run: {' '.join(run_cmd)}")
         return 0
-    watched = [tool_src, *dep_sources]
+    transitive_deps = _collect_transitive_flint_deps(tool_src, ROOT / "src")
+    watched = [tool_src, *dep_sources, *transitive_deps]
     newest_mtime = max((s.stat().st_mtime for s in watched if s.is_file()), default=0.0)
     if not tool_bin.is_file() or tool_bin.stat().st_mtime < newest_mtime:
         tool_bin.parent.mkdir(parents=True, exist_ok=True)
@@ -2980,10 +3077,13 @@ def _run_mojo_tool(
 
 def _cmd_charpipe(argv: Sequence[str]) -> int:
     """Zero-Blender Pure-Mojo 3D character pipeline CLI (`check`, `align`, `weights`, `socket`, `handle-check`, `repair`)."""
+    if argv and argv[0] == "auto-rig":
+        from asset_authoring.rig import main as auto_rig
+        return auto_rig(argv[1:])
     return _run_mojo_tool(
         argv,
         name="charpipe",
-        description="Zero-Blender Pure-Mojo 3D character refinement, socket solving, motion repair & QA.",
+        description="Character refinement and QA. Use flint charpipe auto-rig --help for UniRig and geodesic weight comparison.",
         actions=("check", "align", "weights", "socket", "handle-check", "repair"),
         tool_src_name="charpipe_tool.mojo",
         bin_name="flint-charpipe",
@@ -3179,6 +3279,10 @@ def _cmd_video(argv: Sequence[str]) -> int:
             ROOT / "src" / "flint" / "studio" / "video_timeline.mojo",
             ROOT / "src" / "flint" / "studio" / "video_canvas.mojo",
             ROOT / "src" / "flint" / "studio" / "video_render.mojo",
+            ROOT / "src" / "flint" / "studio" / "mp4_muxer.mojo",
+            ROOT / "src" / "flint" / "sketch" / "stage_capture.mojo",
+            ROOT / "src" / "flint" / "assets" / "json_write.mojo",
+            ROOT / "src" / "flint" / "platform" / "os.mojo",
         ),
     )
 
@@ -3262,6 +3366,47 @@ def _cmd_impostor(argv: Sequence[str]) -> int:
             ROOT / "src" / "flint" / "render" / "octa_impostor.mojo",
             ROOT / "src" / "flint" / "procedural" / "fluvial_erosion.mojo",
             ROOT / "src" / "flint" / "procedural" / "forest_succession.mojo",
+        ),
+    )
+
+
+def _cmd_city(argv: Sequence[str]) -> int:
+    """Pure-Mojo GIS/PLATEAU City World, Twilight Skyline, Spline Flyover & Sunset Clouds CLI."""
+    if argv and argv[0] in ("reconstruct", "evolve", "evaluate", "pack"):
+        from city_reconstruction.runner import main as reconstruct
+        return reconstruct(argv)
+    return _run_mojo_tool(
+        argv,
+        name="city",
+        description="Pure-Mojo GeoJSON/CityGML PLATEAU city importer, twilight facades, drone spline flyover, sunset cloud renderer & WebGL2 web exporter.",
+        actions=("import-gis", "build-demo", "flyover", "facade-atlas", "export-clouds-glsl", "web-export", "reconstruct", "evolve", "evaluate", "pack"),
+        tool_src_name="city_tool.mojo",
+        bin_name="flint-city",
+        dep_sources=(
+            ROOT / "src" / "flint" / "assets" / "city_gis.mojo",
+            ROOT / "src" / "flint" / "assets" / "glb_native.mojo",
+            ROOT / "src" / "flint" / "assets" / "gltf_resources.mojo",
+            ROOT / "src" / "flint" / "assets" / "gltf_uv.mojo",
+            ROOT / "src" / "flint" / "assets" / "draco.mojo",
+            ROOT / "src" / "flint" / "assets" / "webp.mojo",
+            ROOT / "src" / "flint" / "assets" / "jpeg.mojo",
+            ROOT / "src" / "flint" / "assets" / "image.mojo",
+            ROOT / "src" / "flint" / "assets" / "ktx2.mojo",
+            ROOT / "src" / "flint" / "assets" / "glb_writer.mojo",
+            ROOT / "src" / "flint" / "assets" / "json.mojo",
+            ROOT / "src" / "flint" / "assets" / "json_write.mojo",
+            ROOT / "src" / "flint" / "assets" / "mesh_builder.mojo",
+            ROOT / "src" / "flint" / "assets" / "model.mojo",
+            ROOT / "src" / "flint" / "assets" / "manifest.mojo",
+            ROOT / "src" / "flint" / "devtools" / "safe_fs.mojo",
+            ROOT / "src" / "flint" / "platform" / "os.mojo",
+            ROOT / "src" / "flint" / "procedural" / "urban_twilight.mojo",
+            ROOT / "src" / "flint" / "camera" / "spline_sequencer.mojo",
+            ROOT / "src" / "flint" / "render" / "sunset_clouds.mojo",
+            ROOT / "src" / "flint" / "render" / "city_web_export.mojo",
+            ROOT / "src" / "flint" / "sketch" / "stage_capture.mojo",
+            ROOT / "src" / "flint" / "studio" / "video_render.mojo",
+            ROOT / "src" / "flint" / "studio" / "mp4_muxer.mojo",
         ),
     )
 
@@ -3633,6 +3778,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if raw_argv and raw_argv[0] in CLI_SUBCOMMANDS:
         sub = raw_argv[0]
         rest = raw_argv[1:]
+        if sub == "furnish":
+            from furnish import main as furnish_main
+            return furnish_main(rest)
+        if sub == "acvd":
+            from acvd import main as acvd_main
+            return acvd_main(rest)
+        if sub == "picture-world":
+            from picture_world_build import main as build_picture_world
+            return build_picture_world(rest)
         if sub == "new":
             return _cmd_new(rest)
         if sub == "pkg":
@@ -3675,6 +3829,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _cmd_plan(rest)
         if sub == "impostor":
             return _cmd_impostor(rest)
+        if sub == "city":
+            return _cmd_city(rest)
         if sub == "vsix":
             return _cmd_vsix(rest)
         if sub == "relay":

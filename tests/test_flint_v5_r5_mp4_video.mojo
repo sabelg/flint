@@ -1,0 +1,745 @@
+"""Flint v5 R5 Native Compressed `.mp4` Video Regression Suite (`tests/test_flint_v5_r5_mp4_video.mojo`).
+
+Verifies:
+1. ISO BMFF `.mp4` box hierarchy (`ftyp`, `moov`/`mvhd`/`trak`/`tkhd`/`mdia`/`mdhd`/`hdlr`/`minf`/`vmhd`/`dinf`/`stbl`/`stsd`/`mp4v`/`esds`/`stts`/`stsc`/`stsz`/`stco`, `mdat`) and exact sample bounds.
+2. Pure-Mojo compressed frame extraction + `flint.assets.jpeg.decode_jpeg(..., 4096)` round-trip pixel accuracy, non-blank variance, and temporal motion across frames.
+3. Compression ratio vs raw `.y4m` and real multi-second 1080p `.mp4` render size (5-15 MB target envelope).
+4. Edge cases & negative inputs (empty frames, zero/negative dimensions, undersized buffers, invalid paths, odd dimensions clamped to even, quality bounds) + temp cleanup.
+"""
+from std.collections import List
+from std.math import abs, max, min
+from std.testing import assert_equal, assert_false, assert_true
+
+from flint.assets.jpeg import decode_jpeg
+from flint.core.detmath import quiet_nan
+from flint.platform.os import file_mode, read_bytes, remove_file
+from flint.studio.mp4_muxer import encode_mp4_video, encode_mp4_video_argb, extract_mp4_sample, inspect_mp4_bytes
+from flint.studio.video_canvas import FrameCanvas, rasterize_frame_argb
+from flint.studio.video_render import (
+    VideoRenderConfig,
+    build_video_frame,
+    is_valid_video_preset,
+    render_programmatic_video,
+    write_mp4_video,
+    write_y4m_video,
+)
+from flint.studio.video_timeline import FrameClock
+
+
+@fieldwise_init
+struct _IsoBox(Copyable, Movable):
+    var fourcc: String
+    var start: Int
+    var header_size: Int
+    var size: Int
+
+
+@always_inline
+def _be16(data: List[UInt8], off: Int) -> Int:
+    return (Int(data[off]) << 8) | Int(data[off + 1])
+
+
+@always_inline
+def _be32(data: List[UInt8], off: Int) -> Int:
+    return (
+        (Int(data[off]) << 24)
+        | (Int(data[off + 1]) << 16)
+        | (Int(data[off + 2]) << 8)
+        | Int(data[off + 3])
+    )
+
+
+@always_inline
+def _write_be16(mut data: List[UInt8], off: Int, v: Int):
+    data[off] = UInt8((v >> 8) & 0xFF)
+    data[off + 1] = UInt8(v & 0xFF)
+
+
+@always_inline
+def _write_be32(mut data: List[UInt8], off: Int, v: Int):
+    data[off] = UInt8((v >> 24) & 0xFF)
+    data[off + 1] = UInt8((v >> 16) & 0xFF)
+    data[off + 2] = UInt8((v >> 8) & 0xFF)
+    data[off + 3] = UInt8(v & 0xFF)
+
+
+def _fourcc_at(data: List[UInt8], off: Int) -> String:
+    var b = List[UInt8](capacity=4)
+    for i in range(4):
+        b.append(data[off + i])
+    return String(unsafe_from_utf8=b)
+
+
+def _parse_boxes(data: List[UInt8], start: Int, end: Int) raises -> List[_IsoBox]:
+    var boxes = List[_IsoBox]()
+    var off = start
+    while off < end:
+        assert_true(off + 8 <= end, "truncated ISO BMFF box header")
+        var sz = _be32(data, off)
+        var hdr = 8
+        if sz == 1:
+            assert_true(off + 16 <= end, "truncated 64-bit box header")
+            var hi = _be32(data, off + 8)
+            var lo = _be32(data, off + 12)
+            assert_equal(hi, 0)
+            sz = lo
+            hdr = 16
+        assert_true(sz >= hdr, "ISO BMFF box size smaller than header")
+        assert_true(off + sz <= end, "ISO BMFF box extends past parent end")
+        boxes.append(_IsoBox(_fourcc_at(data, off + 4), off, hdr, sz))
+        off += sz
+    assert_equal(off, end)
+    return boxes^
+
+
+def _find_box(boxes: List[_IsoBox], tag: String) raises -> _IsoBox:
+    for i in range(len(boxes)):
+        if boxes[i].fourcc == tag:
+            return boxes[i].copy()
+    assert_true(False, "missing required ISO BMFF box: " + tag)
+    return _IsoBox("", 0, 0, 0)
+
+
+def _verify_iso_bmff(
+    data: List[UInt8],
+    exp_w: Int,
+    exp_h: Int,
+    exp_frames: Int,
+) raises -> List[Tuple[Int, Int]]:
+    var top = _parse_boxes(data, 0, len(data))
+    assert_true(len(top) >= 3, "expected at least ftyp, moov, mdat")
+    assert_equal(top[0].fourcc, "ftyp")
+    assert_true(top[0].size >= 16, "ftyp too small")
+    assert_equal(_fourcc_at(data, top[0].start + 8), "isom")
+
+    var moov_count = 0
+    var mdat_count = 0
+    for i in range(len(top)):
+        if top[i].fourcc == "moov":
+            moov_count += 1
+        elif top[i].fourcc == "mdat":
+            mdat_count += 1
+    assert_equal(moov_count, 1)
+    assert_true(mdat_count >= 1)
+
+    var moov = _find_box(top, "moov")
+    var mdat = _find_box(top, "mdat")
+    var mdat_payload_start = mdat.start + mdat.header_size
+    var mdat_end = mdat.start + mdat.size
+    assert_true(mdat_end > mdat_payload_start, "empty mdat payload")
+
+    var moov_children = _parse_boxes(data, moov.start + moov.header_size, moov.start + moov.size)
+    var mvhd = _find_box(moov_children, "mvhd")
+    var mvhd_ver = Int(data[mvhd.start + mvhd.header_size])
+    if mvhd_ver == 0:
+        assert_true(_be32(data, mvhd.start + 20) > 0, "mvhd timescale must be > 0")
+        assert_true(_be32(data, mvhd.start + 24) > 0, "mvhd duration must be > 0")
+
+    var trak = _find_box(moov_children, "trak")
+    var trak_children = _parse_boxes(data, trak.start + trak.header_size, trak.start + trak.size)
+    var tkhd = _find_box(trak_children, "tkhd")
+    var tkhd_flags = _be32(data, tkhd.start + 8) & 0xFFFFFF
+    assert_true((tkhd_flags & 1) != 0, "tkhd track must be enabled")
+    assert_equal(_be32(data, tkhd.start + 84), exp_w << 16)
+    assert_equal(_be32(data, tkhd.start + 88), exp_h << 16)
+
+    var mdia = _find_box(trak_children, "mdia")
+    var mdia_children = _parse_boxes(data, mdia.start + mdia.header_size, mdia.start + mdia.size)
+    var mdhd = _find_box(mdia_children, "mdhd")
+    assert_true(_be32(data, mdhd.start + 20) > 0, "mdhd timescale > 0")
+    assert_true(_be32(data, mdhd.start + 24) > 0, "mdhd duration > 0")
+    var hdlr = _find_box(mdia_children, "hdlr")
+    assert_equal(_fourcc_at(data, hdlr.start + 16), "vide")
+
+    var minf = _find_box(mdia_children, "minf")
+    var minf_children = _parse_boxes(data, minf.start + minf.header_size, minf.start + minf.size)
+    var vmhd = _find_box(minf_children, "vmhd")
+    assert_true(vmhd.size >= 20, "vmhd size")
+    var dinf = _find_box(minf_children, "dinf")
+    var dinf_children = _parse_boxes(data, dinf.start + dinf.header_size, dinf.start + dinf.size)
+    var dref = _find_box(dinf_children, "dref")
+    assert_true(_be32(data, dref.start + 12) >= 1, "dref entry_count >= 1")
+
+    var stbl = _find_box(minf_children, "stbl")
+    var stbl_children = _parse_boxes(data, stbl.start + stbl.header_size, stbl.start + stbl.size)
+
+    var stsd = _find_box(stbl_children, "stsd")
+    assert_true(_be32(data, stsd.start + 12) >= 1, "stsd entry_count >= 1")
+    var vis_off = stsd.start + 16
+    var vis_sz = _be32(data, vis_off)
+    assert_true(vis_sz >= 86 and vis_off + vis_sz <= stsd.start + stsd.size, "VisualSampleEntry bounds")
+    assert_equal(_fourcc_at(data, vis_off + 4), "mp4v")
+    assert_equal(_be16(data, vis_off + 32), exp_w)
+    assert_equal(_be16(data, vis_off + 34), exp_h)
+
+    # Check esds OTI = 0x6C (JPEG)
+    var stsd_entries = _parse_boxes(data, vis_off + 86, vis_off + vis_sz)
+    var esds = _find_box(stsd_entries, "esds")
+    assert_true(esds.size >= 35, "esds size")
+    assert_equal(Int(data[esds.start + 19]), 0x6C)
+
+    var stts = _find_box(stbl_children, "stts")
+    var stts_n = _be32(data, stts.start + 12)
+    var total_stts_samples = 0
+    for i in range(stts_n):
+        var sc = _be32(data, stts.start + 16 + i * 8)
+        var sd = _be32(data, stts.start + 20 + i * 8)
+        assert_true(sd > 0, "stts sample_delta > 0")
+        total_stts_samples += sc
+    assert_equal(total_stts_samples, exp_frames)
+
+    var stsc = _find_box(stbl_children, "stsc")
+    var stsc_n = _be32(data, stsc.start + 12)
+    assert_true(stsc_n >= 1, "stsc entry_count >= 1")
+    var chunk_samples = _be32(data, stsc.start + 20)
+    assert_true(chunk_samples >= 1, "stsc samples_per_chunk >= 1")
+
+    var stsz = _find_box(stbl_children, "stsz")
+    var const_sz = _be32(data, stsz.start + 12)
+    var sample_count = _be32(data, stsz.start + 16)
+    assert_equal(sample_count, exp_frames)
+    var sizes = List[Int](capacity=sample_count)
+    if const_sz > 0:
+        for _ in range(sample_count):
+            sizes.append(const_sz)
+    else:
+        for i in range(sample_count):
+            var sz = _be32(data, stsz.start + 20 + i * 4)
+            assert_true(sz > 0, "stsz entry > 0")
+            sizes.append(sz)
+
+    var stco = _find_box(stbl_children, "stco")
+    var stco_n = _be32(data, stco.start + 12)
+    assert_true(stco_n >= 1, "stco entry_count >= 1")
+    var chunk0_off = _be32(data, stco.start + 16)
+
+    var slices = List[Tuple[Int, Int]](capacity=sample_count)
+    var cursor = chunk0_off
+    for i in range(sample_count):
+        var s = sizes[i]
+        assert_true(cursor >= mdat_payload_start, "sample before mdat payload")
+        assert_true(cursor + s <= mdat_end, "sample past mdat end")
+        slices.append((cursor, s))
+        cursor += s
+    return slices^
+
+
+def _slice_bytes(data: List[UInt8], offset: Int, size: Int) -> List[UInt8]:
+    var out = List[UInt8](capacity=size)
+    for i in range(size):
+        out.append(data[offset + i])
+    return out^
+
+
+def test_mp4_render_and_iso_bmff_structure() raises:
+    var out_path = "build/test_m2_struct.mp4"
+    var cfg = VideoRenderConfig("flint_launch_reel", 320, 180, 24, 18, Float32(120.0))
+    var res = render_programmatic_video(cfg, mp4_out=out_path)
+    assert_true(res.ok, "render_programmatic_video must succeed for mp4")
+    assert_equal(res.frames_rendered, 18)
+    assert_true(res.wrote_mp4, "wrote_mp4 must be True")
+    assert_true(res.mp4_bytes > 0, "mp4_bytes must be > 0")
+
+    var data = read_bytes(out_path)
+    assert_equal(len(data), res.mp4_bytes)
+
+    var slices = _verify_iso_bmff(data, 320, 180, 18)
+    assert_equal(len(slices), 18)
+
+    var info = inspect_mp4_bytes(data)
+    assert_true(info.valid, "inspect_mp4_bytes valid: " + info.error)
+    assert_equal(info.major_brand, "isom")
+    assert_equal(info.width, 320)
+    assert_equal(info.height, 180)
+    assert_equal(info.sample_count, 18)
+    assert_equal(info.chunk_offset_0, info.mdat_payload_offset)
+
+
+def test_mp4_compressed_frame_decode_and_temporal_variation() raises:
+    var out_path = "build/test_m2_struct.mp4"
+    var data = read_bytes(out_path)
+    var slices = _verify_iso_bmff(data, 320, 180, 18)
+    var info = inspect_mp4_bytes(data)
+    assert_true(info.valid)
+
+    var idxs: Array[Int, 3] = [0, 9, 17]
+    var decoded = List[List[UInt32]](capacity=3)
+    for ii in range(3):
+        var fi = idxs[ii]
+        var s_off = slices[fi][0]
+        var s_len = slices[fi][1]
+        var sample = _slice_bytes(data, s_off, s_len)
+        var helper_sample = extract_mp4_sample(data, info, fi)
+        assert_equal(len(sample), len(helper_sample))
+        assert_true(len(sample) >= 16, "JPEG sample non-trivial")
+        assert_equal(Int(sample[0]), 0xFF)
+        assert_equal(Int(sample[1]), 0xD8)
+        assert_equal(Int(sample[len(sample) - 2]), 0xFF)
+        assert_equal(Int(sample[len(sample) - 1]), 0xD9)
+
+        var img = decode_jpeg(sample, 4096)
+        assert_true(img.valid, "decode_jpeg must succeed for sample " + String(fi))
+        assert_equal(img.width, 320)
+        assert_equal(img.height, 180)
+        assert_equal(len(img.pixels), 320 * 180)
+
+        # Non-blank variance check
+        var min_luma = 255
+        var max_luma = 0
+        for p in range(len(img.pixels)):
+            var c = img.pixels[p]
+            var luma = (
+                299 * Int((c >> UInt32(16)) & UInt32(0xFF))
+                + 587 * Int((c >> UInt32(8)) & UInt32(0xFF))
+                + 114 * Int(c & UInt32(0xFF))
+            ) // 1000
+            if luma < min_luma:
+                min_luma = luma
+            if luma > max_luma:
+                max_luma = luma
+        assert_true(max_luma - min_luma > 30, "decoded frame must not be blank")
+        decoded.append(img.pixels.copy())
+
+    # Temporal variation between frames 0, 9, 17
+    var diff_0_9 = 0
+    var diff_9_17 = 0
+    for p in range(320 * 180):
+        var a = decoded[0][p]
+        var b = decoded[1][p]
+        var c = decoded[2][p]
+        var d09 = (
+            abs(Int((a >> UInt32(16)) & UInt32(0xFF)) - Int((b >> UInt32(16)) & UInt32(0xFF)))
+            + abs(Int((a >> UInt32(8)) & UInt32(0xFF)) - Int((b >> UInt32(8)) & UInt32(0xFF)))
+            + abs(Int(a & UInt32(0xFF)) - Int(b & UInt32(0xFF)))
+        )
+        var d917 = (
+            abs(Int((b >> UInt32(16)) & UInt32(0xFF)) - Int((c >> UInt32(16)) & UInt32(0xFF)))
+            + abs(Int((b >> UInt32(8)) & UInt32(0xFF)) - Int((c >> UInt32(8)) & UInt32(0xFF)))
+            + abs(Int(b & UInt32(0xFF)) - Int(c & UInt32(0xFF)))
+        )
+        if d09 > 24:
+            diff_0_9 += 1
+        if d917 > 24:
+            diff_9_17 += 1
+    assert_true(diff_0_9 > 500, "frames 0 and 9 must differ visually")
+    assert_true(diff_9_17 > 500, "frames 9 and 17 must differ visually")
+
+    # Fidelity against original rasterized frame 0
+    var ref_cv = build_video_frame("flint_launch_reel", FrameClock(0, 24, 18), 320, 180, Float32(120.0))
+    var ref_px = rasterize_frame_argb(ref_cv)
+    var err_sum = 0
+    for p in range(320 * 180):
+        var r0 = ref_px[p]
+        var d0 = decoded[0][p]
+        err_sum += (
+            abs(Int((r0 >> UInt32(16)) & UInt32(0xFF)) - Int((d0 >> UInt32(16)) & UInt32(0xFF)))
+            + abs(Int((r0 >> UInt32(8)) & UInt32(0xFF)) - Int((d0 >> UInt32(8)) & UInt32(0xFF)))
+            + abs(Int(r0 & UInt32(0xFF)) - Int(d0 & UInt32(0xFF)))
+        )
+    var mean_err = Float64(err_sum) / Float64(320 * 180 * 3)
+    assert_true(mean_err < 18.0, "mean channel error vs rasterized frame must be < 18.0")
+
+
+def test_mp4_compression_ratio_vs_y4m_and_1080p_target() raises:
+    var y4m_path = "build/test_m2_cmp.y4m"
+    var mp4_path = "build/test_m2_cmp.mp4"
+    var cfg = VideoRenderConfig("signal_lab_explainer", 320, 180, 24, 24, Float32(120.0))
+    var res = render_programmatic_video(cfg, y4m_out=y4m_path, mp4_out=mp4_path)
+    assert_true(res.ok and res.wrote_y4m and res.wrote_mp4)
+
+    var y4m_data = read_bytes(y4m_path)
+    var mp4_data = read_bytes(mp4_path)
+    assert_true(len(mp4_data) > 0)
+    assert_true(len(mp4_data) < len(y4m_data) // 5, "mp4 must be >5x smaller than raw y4m")
+
+    # Real multi-second 1080p render (120 frames @ 24fps = 5.0 seconds)
+    var hd_path = "build/test_m2_1080p.mp4"
+    var cfg_1080p = VideoRenderConfig("flint_launch_reel", 1920, 1080, 24, 120, Float32(120.0), hd_path, 80)
+    var hd_res = render_programmatic_video(cfg_1080p)
+    assert_true(hd_res.ok and hd_res.wrote_mp4, "1080p multi-second render must succeed")
+    assert_equal(hd_res.frames_rendered, 120)
+
+    var hd_data = read_bytes(hd_path)
+    assert_equal(len(hd_data), hd_res.mp4_bytes)
+    var hd_info = inspect_mp4_bytes(hd_data)
+    assert_true(hd_info.valid, "1080p mp4 must be valid: " + hd_info.error)
+    assert_equal(hd_info.width, 1920)
+    assert_equal(hd_info.height, 1080)
+    assert_equal(hd_info.sample_count, 120)
+
+    var s0 = extract_mp4_sample(hd_data, hd_info, 0)
+    var s_last = extract_mp4_sample(hd_data, hd_info, 119)
+    var img0 = decode_jpeg(s0, 4096)
+    var img_last = decode_jpeg(s_last, 4096)
+    assert_true(img0.valid and img_last.valid)
+    assert_equal(img0.width, 1920)
+    assert_equal(img0.height, 1080)
+    assert_equal(img_last.width, 1920)
+    assert_equal(img_last.height, 1080)
+
+    # Equivalent 120-frame raw 1080p .y4m size = 120 * (1920*1080*3//2 + 6) = 373,248,720 bytes (~373 MB)
+    var raw_1080p_y4m_bytes = 120 * (1920 * 1080 * 3 // 2 + 6)
+    assert_true(hd_res.mp4_bytes < raw_1080p_y4m_bytes // 10, "1080p mp4 must be >10x smaller than raw y4m")
+    # Verify actual 5s 1080p .mp4 lands directly within the 5-15 MB target envelope
+    assert_true(hd_res.mp4_bytes >= 5 * 1024 * 1024, "1080p 5s mp4 size >= 5 MB")
+    assert_true(hd_res.mp4_bytes <= 15 * 1024 * 1024, "1080p 5s mp4 size <= 15 MB")
+    print("[INFO] 1080p 5s (120f @ 24fps) mp4_bytes =", hd_res.mp4_bytes, "vs raw y4m =", raw_1080p_y4m_bytes)
+
+
+def test_mp4_edge_cases_and_negative_inputs() raises:
+    # 1. Empty frames
+    var empty_argb = List[List[UInt32]]()
+    var r_empty_a = write_mp4_video("build/test_m2_empty.mp4", empty_argb, 160, 90, 24, 80)
+    assert_false(r_empty_a[0])
+    assert_equal(r_empty_a[1], 0)
+
+    var empty_cv = List[FrameCanvas]()
+    var r_empty_c = write_mp4_video("build/test_m2_empty.mp4", empty_cv, 160, 90, 24, 80)
+    assert_false(r_empty_c[0])
+    assert_equal(r_empty_c[1], 0)
+
+    # 2. Zero / negative dimensions & undersized pixel buffer
+    var one_frame = List[List[UInt32]]()
+    one_frame.append(List[UInt32](length=160 * 90, fill=0xFF336699))
+    assert_false(write_mp4_video("build/test_m2_bad.mp4", one_frame, 0, 90, 24, 80)[0])
+    assert_false(write_mp4_video("build/test_m2_bad.mp4", one_frame, 160, 0, 24, 80)[0])
+    assert_false(write_mp4_video("build/test_m2_bad.mp4", one_frame, -16, 90, 24, 80)[0])
+
+    var tiny_frames = List[List[UInt32]]()
+    tiny_frames.append(List[UInt32](length=100, fill=0xFF112233))
+    assert_false(write_mp4_video("build/test_m2_bad.mp4", tiny_frames, 160, 90, 24, 80)[0])
+
+    # 3. Invalid paths
+    assert_false(write_mp4_video("", one_frame, 160, 90, 24, 80)[0])
+    assert_false(write_mp4_video("/proc/nonexistent_m2_dir/out.mp4", one_frame, 160, 90, 24, 80)[0])
+
+    # 4. Odd dimensions clamped to even (161x91 -> 160x90)
+    var odd_frames = List[List[UInt32]]()
+    var odd_cv = build_video_frame("beat_kinetic_card", FrameClock(0, 24, 12), 161, 91, Float32(120.0))
+    odd_frames.append(rasterize_frame_argb(odd_cv))
+    var odd_path = "build/test_m2_odd.mp4"
+    var odd_res = write_mp4_video(odd_path, odd_frames, 161, 91, 24, 80)
+    assert_true(odd_res[0] and odd_res[1] > 0)
+    var odd_data = read_bytes(odd_path)
+    var odd_info = inspect_mp4_bytes(odd_data)
+    assert_true(odd_info.valid)
+    assert_equal(odd_info.width, 160)
+    assert_equal(odd_info.height, 90)
+    var odd_img = decode_jpeg(extract_mp4_sample(odd_data, odd_info, 0), 4096)
+    assert_true(odd_img.valid)
+    assert_equal(odd_img.width, 160)
+    assert_equal(odd_img.height, 90)
+
+    # 5. FrameCanvas overload + quality bounds
+    var cv_list = List[FrameCanvas]()
+    cv_list.append(build_video_frame("flint_launch_reel", FrameClock(0, 24, 12), 160, 90, Float32(120.0)))
+    cv_list.append(build_video_frame("flint_launch_reel", FrameClock(6, 24, 12), 160, 90, Float32(120.0)))
+    var q15_res = write_mp4_video("build/test_m2_q15.mp4", cv_list, 160, 90, 24, 15)
+    var q95_res = write_mp4_video("build/test_m2_q95.mp4", cv_list, 160, 90, 24, 95)
+    var qneg_res = write_mp4_video("build/test_m2_qneg.mp4", cv_list, 160, 90, 24, -5)
+    var qhi_res = write_mp4_video("build/test_m2_qhi.mp4", cv_list, 160, 90, 24, 200)
+    assert_true(q15_res[0] and q95_res[0] and qneg_res[0] and qhi_res[0])
+    assert_true(q95_res[1] >= q15_res[1], "higher quality must not produce smaller output than q=15")
+
+    # 6. `render_programmatic_video` honors explicit `mp4_quality` even when `mp4_out` comes from `cfg`
+    var cfg_q35 = VideoRenderConfig("flint_launch_reel", 160, 90, 24, 6, Float32(120.0), "build/test_m2_q35_cfg.mp4", 35)
+    var res_q35 = render_programmatic_video(cfg_q35)
+    var cfg_q95_ov = VideoRenderConfig("flint_launch_reel", 160, 90, 24, 6, Float32(120.0), "build/test_m2_q95_ov.mp4", 35)
+    var res_q95_ov = render_programmatic_video(cfg_q95_ov, mp4_quality=95)
+    assert_true(res_q35.ok and res_q95_ov.ok)
+    assert_true(res_q95_ov.mp4_bytes > res_q35.mp4_bytes, "explicit mp4_quality=95 must override cfg.mp4_quality=35")
+
+    # 7. High FPS clamping avoids 32-bit timescale overflow
+    var hifps_path = "build/test_m2_hifps.mp4"
+    var hifps_res = write_mp4_video(hifps_path, cv_list, 160, 90, 10000000, 80)
+    assert_true(hifps_res[0] and hifps_res[1] > 0)
+    var hifps_info = inspect_mp4_bytes(read_bytes(hifps_path))
+    assert_true(hifps_info.valid, "clamped high-fps mp4 must remain valid: " + hifps_info.error)
+    assert_equal(hifps_info.timescale, 1000000000)
+
+    # 8. Adversarial `inspect_mp4_bytes` rejections (stsz DoS & corrupt metadata)
+    var base_mp4 = read_bytes("build/test_m2_q15.mp4")
+    var base_top = _parse_boxes(base_mp4, 0, len(base_mp4))
+    var base_moov = _find_box(base_top, "moov")
+    var moov_ch = _parse_boxes(base_mp4, base_moov.start + base_moov.header_size, base_moov.start + base_moov.size)
+    var base_mvhd = _find_box(moov_ch, "mvhd")
+    var base_trak = _find_box(moov_ch, "trak")
+    var trak_ch = _parse_boxes(base_mp4, base_trak.start + base_trak.header_size, base_trak.start + base_trak.size)
+    var base_tkhd = _find_box(trak_ch, "tkhd")
+    var base_mdia = _find_box(trak_ch, "mdia")
+    var mdia_ch = _parse_boxes(base_mp4, base_mdia.start + base_mdia.header_size, base_mdia.start + base_mdia.size)
+    var base_mdhd = _find_box(mdia_ch, "mdhd")
+    var base_minf = _find_box(mdia_ch, "minf")
+    var minf_ch = _parse_boxes(base_mp4, base_minf.start + base_minf.header_size, base_minf.start + base_minf.size)
+    var base_stbl = _find_box(minf_ch, "stbl")
+    var stbl_ch = _parse_boxes(base_mp4, base_stbl.start + base_stbl.header_size, base_stbl.start + base_stbl.size)
+    var base_stsd = _find_box(stbl_ch, "stsd")
+    var base_stsz = _find_box(stbl_ch, "stsz")
+
+    # 8a. Corrupt stsz: const_sz=1, sample_count=5_000_000 on tiny MP4 -> must reject with zero allocation
+    var bad_stsz_bytes = base_mp4.copy()
+    _write_be32(bad_stsz_bytes, base_stsz.start + 12, 1)
+    _write_be32(bad_stsz_bytes, base_stsz.start + 16, 5000000)
+    var bad_stsz_info = inspect_mp4_bytes(bad_stsz_bytes)
+    assert_false(bad_stsz_info.valid, "inflated const_sz stsz must be rejected")
+    assert_equal(len(bad_stsz_info.sample_sizes), 0)
+
+    # 8b. Corrupt mvhd.timescale = 0 -> reject
+    var bad_ts_bytes = base_mp4.copy()
+    _write_be32(bad_ts_bytes, base_mvhd.start + 20, 0)
+    assert_false(inspect_mp4_bytes(bad_ts_bytes).valid, "zero mvhd timescale must be rejected")
+
+    # 8c. Corrupt mdhd.timescale = 0 -> reject
+    var bad_mdts_bytes = base_mp4.copy()
+    _write_be32(bad_mdts_bytes, base_mdhd.start + 20, 0)
+    assert_false(inspect_mp4_bytes(bad_mdts_bytes).valid, "zero mdhd timescale must be rejected")
+
+    # 8d. Corrupt tkhd.width = stsd.width = 0 -> reject
+    var bad_w0_bytes = base_mp4.copy()
+    _write_be32(bad_w0_bytes, base_tkhd.start + 84, 0)
+    _write_be16(bad_w0_bytes, base_stsd.start + 16 + 32, 0)
+    assert_false(inspect_mp4_bytes(bad_w0_bytes).valid, "zero width in tkhd+stsd must be rejected")
+
+    # 8e. Corrupt stsd codec tag "mp4v" -> "bp4v" -> reject
+    var bad_tag_bytes = base_mp4.copy()
+    bad_tag_bytes[base_stsd.start + 16 + 4] = UInt8(0x62)  # 'b'
+    assert_false(inspect_mp4_bytes(bad_tag_bytes).valid, "non-mp4v stsd codec tag must be rejected")
+
+    # 8f. Corrupt stsd entry_count = 0 -> reject
+    var bad_ec_bytes = base_mp4.copy()
+    _write_be32(bad_ec_bytes, base_stsd.start + 12, 0)
+    assert_false(inspect_mp4_bytes(bad_ec_bytes).valid, "empty stsd entry_count must be rejected")
+
+    # 8g. Unknown preset rejected without rendering or writing output file
+    assert_true(is_valid_video_preset("flint_launch_reel"))
+    assert_false(is_valid_video_preset("unknown_preset_xyz"))
+    var bad_preset_mp4 = "build/test_m2_unknown_preset.mp4"
+    _ = remove_file(bad_preset_mp4)
+    var bad_preset_res = render_programmatic_video(
+        VideoRenderConfig("unknown_preset_xyz", 160, 90, 24, 6, Float32(120.0), bad_preset_mp4, 80),
+        mp4_out=bad_preset_mp4,
+    )
+    assert_false(bad_preset_res.ok, "unknown preset must fail render_programmatic_video")
+    assert_false(bad_preset_res.wrote_mp4, "unknown preset must not write mp4")
+    assert_equal(bad_preset_res.frames_rendered, 0)
+    assert_equal(bad_preset_res.mp4_bytes, 0)
+    assert_true(file_mode(bad_preset_mp4) < 0, "unknown preset must not create output file on disk")
+
+    # 9. Cleanup temporary artifacts
+    _ = remove_file("build/test_m2_struct.mp4")
+    _ = remove_file("build/test_m2_cmp.y4m")
+    _ = remove_file("build/test_m2_cmp.mp4")
+    _ = remove_file("build/test_m2_1080p.mp4")
+    _ = remove_file("build/test_m2_odd.mp4")
+    _ = remove_file("build/test_m2_q15.mp4")
+    _ = remove_file("build/test_m2_q95.mp4")
+    _ = remove_file("build/test_m2_qneg.mp4")
+    _ = remove_file("build/test_m2_qhi.mp4")
+    _ = remove_file("build/test_m2_q35_cfg.mp4")
+    _ = remove_file("build/test_m2_q95_ov.mp4")
+    _ = remove_file("build/test_m2_hifps.mp4")
+
+
+def test_r5_adversarial_bounds_and_y4m_mp4_errors() raises:
+    # 1. write_y4m_video must reject 1x1 (must not emit W0 H0) & undersized pixel buffers
+    var f_1x1 = List[List[UInt32]]()
+    f_1x1.append(List[UInt32](length=1, fill=UInt32(0xFF808080)))
+    assert_false(write_y4m_video("build/test_r5_adv_1x1.y4m", f_1x1, 1, 1, 30))
+    assert_true(file_mode("build/test_r5_adv_1x1.y4m") < 0)
+    var f_under = List[List[UInt32]]()
+    f_under.append(List[UInt32](length=4, fill=UInt32(0xFF808080)))
+    assert_false(write_y4m_video("build/test_r5_adv_under.y4m", f_under, 16, 16, 30))
+
+    # 2. encode_mp4_video_argb edge cases
+    assert_equal(len(encode_mp4_video_argb(List[List[UInt32]](), 16, 16, 24)), 0)
+    assert_equal(len(encode_mp4_video_argb(f_1x1, 1, 1, 24)), 0)
+    assert_equal(len(encode_mp4_video_argb(f_under, 16, 16, 24)), 0)
+
+    var f_17x13 = List[List[UInt32]]()
+    f_17x13.append(List[UInt32](length=17 * 13, fill=UInt32(0xFF4080C0)))
+    var mp4_odd = encode_mp4_video_argb(f_17x13, 17, 13, 24, 80)
+    assert_true(len(mp4_odd) > 0)
+    assert_true(inspect_mp4_bytes(mp4_odd).valid)
+
+    var f_16 = List[List[UInt32]]()
+    f_16.append(List[UInt32](length=16 * 16, fill=UInt32(0xFF204060)))
+    var mp4_q0 = encode_mp4_video_argb(f_16, 16, 16, 24, 0)
+    var mp4_q100 = encode_mp4_video_argb(f_16, 16, 16, 24, 100)
+    assert_true(inspect_mp4_bytes(mp4_q0).valid)
+    assert_true(inspect_mp4_bytes(mp4_q100).valid)
+    assert_false(inspect_mp4_bytes(List[UInt8](length=16, fill=0)).valid)
+    var trunc = mp4_q0.copy()
+    trunc.resize(len(trunc) // 2, 0)
+    assert_false(inspect_mp4_bytes(trunc).valid)
+
+    # 3. render_programmatic_video rejects invalid width/height/fps/total_frames/bpm & honors cfg.mp4_quality
+    var bad_w = render_programmatic_video(VideoRenderConfig("flint_launch_reel", 0, 120, 24, 4, Float32(120.0)))
+    assert_false(bad_w.ok)
+    assert_equal(bad_w.frames_rendered, 0)
+    var bad_h = render_programmatic_video(VideoRenderConfig("flint_launch_reel", 120, -5, 24, 4, Float32(120.0)))
+    assert_false(bad_h.ok)
+    var bad_fps = render_programmatic_video(VideoRenderConfig("flint_launch_reel", 120, 90, 0, 4, Float32(120.0)))
+    assert_false(bad_fps.ok)
+    var bad_fr = render_programmatic_video(VideoRenderConfig("flint_launch_reel", 120, 90, 24, 0, Float32(120.0)))
+    assert_false(bad_fr.ok)
+    var bad_bpm = render_programmatic_video(VideoRenderConfig("flint_launch_reel", 120, 90, 24, 4, quiet_nan()))
+    assert_false(bad_bpm.ok)
+    var bad_bpm_neg = render_programmatic_video(VideoRenderConfig("flint_launch_reel", 120, 90, 24, 4, Float32(-1.0)))
+    assert_false(bad_bpm_neg.ok)
+
+    # Reject width < 2 or height < 2 without writing any output files
+    var path_1x1 = "build/test_r5_adv_1x1_render.mp4"
+    _ = remove_file(path_1x1)
+    var bad_1x1 = render_programmatic_video(
+        VideoRenderConfig("flint_launch_reel", 1, 1, 24, 2, Float32(120.0)),
+        mp4_out=path_1x1,
+    )
+    assert_false(bad_1x1.ok, "1x1 render_programmatic_video must fail")
+    assert_false(bad_1x1.wrote_mp4)
+    assert_equal(bad_1x1.frames_rendered, 0)
+    assert_true(file_mode(path_1x1) < 0, "1x1 failure must not create mp4 file")
+
+    var bad_1w = render_programmatic_video(
+        VideoRenderConfig("flint_launch_reel", 1, 16, 24, 2, Float32(120.0)),
+        mp4_out=path_1x1,
+    )
+    assert_false(bad_1w.ok, "1x16 render_programmatic_video must fail")
+    assert_true(file_mode(path_1x1) < 0)
+
+    var bad_1h = render_programmatic_video(
+        VideoRenderConfig("flint_launch_reel", 16, 1, 24, 2, Float32(120.0)),
+        mp4_out=path_1x1,
+    )
+    assert_false(bad_1h.ok, "16x1 render_programmatic_video must fail")
+    assert_true(file_mode(path_1x1) < 0)
+
+    # Honor valid small even dimensions (16x16, 8x8, 2x2) without upscaling or stride corruption
+    var path_16 = "build/test_r5_adv_16x16.mp4"
+    _ = remove_file(path_16)
+    var res_16 = render_programmatic_video(
+        VideoRenderConfig("flint_launch_reel", 16, 16, 24, 2, Float32(120.0)),
+        mp4_out=path_16,
+    )
+    assert_true(res_16.ok and res_16.wrote_mp4, "16x16 render_programmatic_video must succeed")
+    var info_16 = inspect_mp4_bytes(read_bytes(path_16))
+    assert_true(info_16.valid, "16x16 mp4 must be valid: " + info_16.error)
+    assert_equal(info_16.width, 16)
+    assert_equal(info_16.height, 16)
+    var dec_16 = decode_jpeg(extract_mp4_sample(read_bytes(path_16), info_16, 0), 4096)
+    assert_true(dec_16.valid)
+    assert_equal(dec_16.width, 16)
+    assert_equal(dec_16.height, 16)
+    _ = remove_file(path_16)
+
+    # Sub-16 dimensions (8x8 and 2x2): SVG, Y4M, and MP4 (both raster and streaming paths) must match exact dims & stride
+    var small_dims: Array[Int, 2] = [8, 2]
+    for di in range(2):
+        var dim = small_dims[di]
+        var tag = String(dim) + "x" + String(dim)
+        var p_y4m = "build/test_r5_adv_" + tag + ".y4m"
+        var p_svg = "build/test_r5_adv_" + tag + ".svg"
+        var p_mp4 = "build/test_r5_adv_" + tag + ".mp4"
+        var p_stream_mp4 = "build/test_r5_adv_" + tag + "_stream.mp4"
+        _ = remove_file(p_y4m)
+        _ = remove_file(p_svg)
+        _ = remove_file(p_mp4)
+        _ = remove_file(p_stream_mp4)
+
+        var cfg_s = VideoRenderConfig("beat_kinetic_card", dim, dim, 24, 2, Float32(120.0))
+        var res_s = render_programmatic_video(cfg_s, y4m_out=p_y4m, svg_out=p_svg, mp4_out=p_mp4)
+        assert_true(res_s.ok and res_s.wrote_y4m and res_s.wrote_svg and res_s.wrote_mp4, tag + " multi-output render failed")
+
+        var svg_s = String(unsafe_from_utf8=read_bytes(p_svg))
+        var expected_wh = 'width="' + String(dim) + '" height="' + String(dim) + '"'
+        var expected_vb = "viewBox=\"0 0 " + String(dim) + " " + String(dim) + "\""
+        assert_true(svg_s.find(expected_wh) >= 0, tag + " SVG missing " + expected_wh)
+        assert_true(svg_s.find(expected_vb) >= 0, tag + " SVG missing " + expected_vb)
+
+        var y4m_b = read_bytes(p_y4m)
+        var y4m_s = String(unsafe_from_utf8=y4m_b)
+        var expected_y4m_hdr = "YUV4MPEG2 W" + String(dim) + " H" + String(dim) + " "
+        assert_true(y4m_s.find(expected_y4m_hdr) == 0, tag + " Y4M header mismatch")
+
+        # Verify Y4M frame 0 luma bytes match direct rasterize_frame_argb(build_video_frame(..., dim, dim, ...))
+        var ref_cv = build_video_frame("beat_kinetic_card", FrameClock(0, 24, 2), dim, dim, Float32(120.0))
+        assert_equal(ref_cv.width, dim)
+        assert_equal(ref_cv.height, dim)
+        var ref_px = rasterize_frame_argb(ref_cv)
+        assert_equal(len(ref_px), dim * dim)
+        var f0_marker = y4m_s.find("FRAME\n")
+        assert_true(f0_marker > 0, tag + " missing FRAME header in Y4M")
+        var y_off = f0_marker + 6
+        assert_true(y_off + dim * dim <= len(y4m_b))
+        for pi in range(dim * dim):
+            var c = ref_px[pi]
+            var r = Float32((c >> UInt32(16)) & UInt32(0xFF))
+            var g = Float32((c >> UInt32(8)) & UInt32(0xFF))
+            var b = Float32(c & UInt32(0xFF))
+            var exp_y = max(0, min(255, Int(Float32(0.2126) * r + Float32(0.7152) * g + Float32(0.0722) * b + Float32(0.5))))
+            assert_equal(Int(y4m_b[y_off + pi]), exp_y)
+
+        # Reference MP4 via encode_mp4_video(frames, dim, dim, ...)
+        var ref_frames = List[FrameCanvas](capacity=2)
+        ref_frames.append(ref_cv.copy())
+        ref_frames.append(build_video_frame("beat_kinetic_card", FrameClock(1, 24, 2), dim, dim, Float32(120.0)))
+        var ref_mp4 = encode_mp4_video(ref_frames, dim, dim, 24, 80)
+        var ref_info = inspect_mp4_bytes(ref_mp4)
+        assert_true(ref_info.valid and ref_info.width == dim and ref_info.height == dim)
+        var ref_dec = decode_jpeg(extract_mp4_sample(ref_mp4, ref_info, 0), 4096)
+        assert_true(ref_dec.valid and ref_dec.width == dim and ref_dec.height == dim)
+
+        # Check raster-path MP4
+        var mp4_b = read_bytes(p_mp4)
+        var mp4_info = inspect_mp4_bytes(mp4_b)
+        assert_true(mp4_info.valid, tag + " MP4 invalid: " + mp4_info.error)
+        assert_equal(mp4_info.width, dim)
+        assert_equal(mp4_info.height, dim)
+        var mp4_dec = decode_jpeg(extract_mp4_sample(mp4_b, mp4_info, 0), 4096)
+        assert_true(mp4_dec.valid and mp4_dec.width == dim and mp4_dec.height == dim)
+        assert_equal(len(mp4_dec.pixels), dim * dim)
+        for pi in range(dim * dim):
+            assert_equal(mp4_dec.pixels[pi], ref_dec.pixels[pi])
+
+        # Check stream_mp4 path (`render_programmatic_video(..., mp4_out=...)` without y4m/gif)
+        var res_stream = render_programmatic_video(cfg_s, mp4_out=p_stream_mp4)
+        assert_true(res_stream.ok and res_stream.wrote_mp4)
+        var stream_b = read_bytes(p_stream_mp4)
+        var stream_info = inspect_mp4_bytes(stream_b)
+        assert_true(stream_info.valid and stream_info.width == dim and stream_info.height == dim)
+        var stream_dec = decode_jpeg(extract_mp4_sample(stream_b, stream_info, 0), 4096)
+        assert_true(stream_dec.valid and stream_dec.width == dim and stream_dec.height == dim)
+        for pi in range(dim * dim):
+            assert_equal(stream_dec.pixels[pi], ref_dec.pixels[pi])
+
+        _ = remove_file(p_y4m)
+        _ = remove_file(p_svg)
+        _ = remove_file(p_mp4)
+        _ = remove_file(p_stream_mp4)
+
+    # cfg.mp4_quality preserved when mp4_out is passed without explicit mp4_quality
+    var res_cfg_q20 = render_programmatic_video(
+        VideoRenderConfig("flint_launch_reel", 128, 72, 24, 4, Float32(120.0), "", 20),
+        mp4_out="build/test_r5_adv_q20.mp4",
+    )
+    var res_cfg_q95 = render_programmatic_video(
+        VideoRenderConfig("flint_launch_reel", 128, 72, 24, 4, Float32(120.0), "", 95),
+        mp4_out="build/test_r5_adv_q95.mp4",
+    )
+    assert_true(res_cfg_q20.ok and res_cfg_q95.ok)
+    assert_true(res_cfg_q95.mp4_bytes > res_cfg_q20.mp4_bytes)
+    _ = remove_file("build/test_r5_adv_q20.mp4")
+    _ = remove_file("build/test_r5_adv_q95.mp4")
+
+
+def main() raises:
+    test_mp4_render_and_iso_bmff_structure()
+    print("[PASS] test_mp4_render_and_iso_bmff_structure")
+    test_mp4_compressed_frame_decode_and_temporal_variation()
+    print("[PASS] test_mp4_compressed_frame_decode_and_temporal_variation")
+    test_mp4_compression_ratio_vs_y4m_and_1080p_target()
+    print("[PASS] test_mp4_compression_ratio_vs_y4m_and_1080p_target")
+    test_mp4_edge_cases_and_negative_inputs()
+    print("[PASS] test_mp4_edge_cases_and_negative_inputs")
+    test_r5_adversarial_bounds_and_y4m_mp4_errors()
+    print("[PASS] test_r5_adversarial_bounds_and_y4m_mp4_errors")
+    print("ALL R5 MP4 VIDEO TESTS PASSED (5/5)")

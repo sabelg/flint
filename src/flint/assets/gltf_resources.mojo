@@ -2,6 +2,7 @@
 from flint.assets.glb_writer import append_u32_le, pad4
 from flint.assets.json import JsonDocument, parse_json
 from flint.assets.json_write import JSON_OBJECT, json_quote, json_text
+from flint.assets.webp import is_webp_magic
 from flint.devtools.safe_fs import SAFE_FS_OK, read_confined_regular, resolve_confined_path
 from flint.platform.os import parent_directory
 
@@ -88,6 +89,8 @@ def _other_fields(doc: JsonDocument, node: Int, skip1: String, skip2: String, sk
 
 def unsupported_required_extension(doc: JsonDocument) -> String:
     var required = doc.object_get(doc.root, "extensionsRequired")
+    if required >= 0 and doc.nodes[required].kind != 4:
+        return String("(invalid extensionsRequired)")
     for i in range(doc.array_size(required)):
         var name = doc.text(doc.at(required, i))
         if not (
@@ -99,6 +102,9 @@ def unsupported_required_extension(doc: JsonDocument) -> String:
             or name == "KHR_mesh_quantization"
             or name == "KHR_texture_basisu"
             or name == "KHR_texture_transform"
+            or name == "KHR_draco_mesh_compression"
+            or name == "EXT_texture_webp"
+            or name == "CESIUM_RTC"
         ):
             return name if name else String("(invalid extension name)")
     return String()
@@ -174,6 +180,8 @@ def embed_gltf(source: List[UInt8], path: String, mut files: List[String]) raise
                 mime = "image/jpeg"
             elif len(bytes) >= 12 and bytes[0] == 171 and bytes[1] == 75:
                 mime = "image/ktx2"
+            elif is_webp_magic(bytes):
+                mime = "image/webp"
             else:
                 raise Error("Unrecognized image format in glTF image " + String(i))
         pad4(binary)

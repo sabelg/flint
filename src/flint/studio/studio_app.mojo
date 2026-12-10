@@ -114,7 +114,7 @@ from flint.assets.flpk_v3 import (
     write_flmeta,
 )
 from flint.assets.glb_native import parse_native_glb
-from flint.assets.image import decode_png
+from flint.assets.image import decode_png, srgb_u8_to_linear
 from flint.assets.jpeg import decode_image_auto
 from flint.assets.json import JsonDocument, parse_json
 from flint.assets.json_write import json_quote, json_text
@@ -286,6 +286,7 @@ from flint.render.render_world import (
     ScalableRenderer,
     make_rh_look_at,
     make_rh_reverse_z_perspective,
+    material_asset_from_native_mesh,
 )
 from flint.scene.scene import (
     ComponentRegistry,
@@ -552,6 +553,11 @@ from flint.studio.palette import (
     draw_command_palette,
     draw_key_chord_hud,
 )
+from flint.studio.hero_library import (
+    find_hero_asset,
+    instantiate_hero_asset as lib_instantiate_hero_asset,
+    instantiate_hero_material as lib_instantiate_hero_material,
+)
 from flint.studio.palette_registry import (
     PAL_CMD_OPEN_SOURCE_EDITOR,
     studio_chord_key_label,
@@ -584,6 +590,7 @@ from flint.studio.palette_registry import (
     PAL_CMD_MOCAP_EXPORT_BVH,
     PAL_CMD_MOCAP_LOAD_DEMO,
     PAL_CMD_MOCAP_OPEN,
+    PAL_CMD_OPEN_HERO_LIBRARY,
     PAL_CMD_PUBLISH_WEB,
     PAL_CMD_SCENE_SEMANTIC_AUDIT,
     PAL_CMD_SHARE_HUB,
@@ -1828,6 +1835,7 @@ struct StudioGpuMaterials(Movable):
     var grid_mesh_id: Int
     var cube_mesh_id: Int  # unit cube for spawned boxes; registered on first use (-1 = not yet)
     var orb_mesh_id: Int
+    var hero_orb_mesh_id: Int  # dedicated SubD material preview orb for CC0 Hero Library (-1 = lazy)
     var torus_mesh_id: Int
     var colonnade_mesh_id: Int
     var foliage_trunk_id: Int
@@ -1848,6 +1856,7 @@ struct StudioGpuMaterials(Movable):
         self.grid_mesh_id = 0
         self.cube_mesh_id = -1
         self.orb_mesh_id = 0
+        self.hero_orb_mesh_id = -1
         self.torus_mesh_id = 0
         self.colonnade_mesh_id = 0
         self.foliage_trunk_id = 0
@@ -2532,6 +2541,8 @@ struct FlintStudioState(Movable):
     var _suppress_undo_record: Bool
     var art_env: StudioArtEnvState
     var proc_materials: Dict[String, StudioCachedProcMaterial]
+    var hero_mesh_cache: Dict[String, Tuple[Int, Int]]
+    var hero_tex_cache: Dict[String, Tuple[Int, Int]]
     var _capture_cache_sig: UInt64
     var _capture_cache_w: Int
     var _capture_cache_h: Int
@@ -2775,6 +2786,8 @@ struct FlintStudioState(Movable):
         self._suppress_undo_record = False
         self.art_env = StudioArtEnvState()
         self.proc_materials = Dict[String, StudioCachedProcMaterial]()
+        self.hero_mesh_cache = Dict[String, Tuple[Int, Int]]()
+        self.hero_tex_cache = Dict[String, Tuple[Int, Int]]()
         self._capture_cache_sig = UInt64(0)
         self._capture_cache_w = 0
         self._capture_cache_h = 0
@@ -4513,6 +4526,10 @@ struct FlintStudioState(Movable):
             return self.fit_selected_entity_material_swatch()
         if cmd_id == PAL_CMD_SCENE_SEMANTIC_AUDIT:
             return self.run_quick_semantic_audit()
+        if cmd_id == PAL_CMD_OPEN_HERO_LIBRARY:
+            self.asset_browser_state.source_tab = 1
+            _ = WorkspacePresetManager.ensure_panel_visible(self.dock, PANEL_ASSET_BROWSER)
+            return True
 
         return False
 
@@ -8808,6 +8825,330 @@ struct FlintStudioState(Movable):
         self.push_toast("Assigned " + rel_mat, 0, 2.0)
         return True
 
+    def _ensure_hero_orb_mesh_id(mut self) -> Int:
+        var rend_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
+        if not rend_opt:
+            return self.default_cube_mesh_id()
+        ref renderer = rend_opt.value()[unsafe_offset=0]
+        if self.gpu_materials.hero_orb_mesh_id >= 0 and self.gpu_materials.hero_orb_mesh_id < len(renderer.cpu_meshes):
+            return self.gpu_materials.hero_orb_mesh_id
+        var mat_id = 0 if len(renderer.materials) > 0 else -1
+        var orb_mesh = build_subd_material_orb(Float32(0.88), 2)
+        var mid = renderer.register_mesh(orb_mesh, mat_id, build_lods=True)
+        if mid < 0:
+            return self.default_cube_mesh_id()
+        self.gpu_materials.hero_orb_mesh_id = mid
+        return mid
+
+    def instantiate_hero_asset(
+        mut self,
+        id_or_uri: String,
+        target_entity_id: Int = -1,
+        drop_pos: Vec3 = Vec3(0.0, 0.0, 0.0),
+        resolution: Int = 128,
+    ) -> Int:
+        """Instantiates a curated CC0 Hero Prop, Foliage, or Material entry onto the live Studio scene."""
+        var found = find_hero_asset(id_or_uri)
+        if not found[0]:
+            self.push_toast("Unknown CC0 hero asset: " + id_or_uri, 2, 3.0)
+            return -1
+        var entry = found[1].copy()
+
+        var rend_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
+        if not rend_opt:
+            self.push_toast("No active renderer for CC0 asset: " + entry.name, 2, 3.0)
+            return -1
+        ref renderer = rend_opt.value()[unsafe_offset=0]
+
+        if entry.category == "material":
+            var cache_key = "cc0://material/" + entry.builder_key
+            var mat_id = -1
+            var cached_opt = self.proc_materials.get(cache_key)
+            if cached_opt and cached_opt.value().mat_id >= 0 and cached_opt.value().mat_id < len(renderer.materials):
+                mat_id = cached_opt.value().mat_id
+                if renderer.uses_vulkan() and not cached_opt.value().textures_uploaded_gpu:
+                    self.sync_proc_materials_to_gpu()
+            else:
+                var mat_data = lib_instantiate_hero_material(entry.builder_key, resolution=resolution)
+                var sm = mat_data.stage_mat.copy()
+                var tex_uploaded_gpu = False
+                if renderer.uses_vulkan():
+                    if sm.pending_albedo_w > 0 and sm.pending_albedo_h > 0 and len(sm.pending_albedo_px) >= sm.pending_albedo_w * sm.pending_albedo_h:
+                        var s_alb = renderer.upload_procedural_texture(
+                            sm.pending_albedo_px, sm.pending_albedo_w, sm.pending_albedo_h, 0, srgb=True, generate_mips=True
+                        )
+                        if s_alb >= 0:
+                            sm.asset.set_albedo_slot(s_alb)
+                    if sm.pending_normal_w > 0 and sm.pending_normal_h > 0 and len(sm.pending_normal_px) >= sm.pending_normal_w * sm.pending_normal_h:
+                        var s_nrm = renderer.upload_procedural_texture(
+                            sm.pending_normal_px, sm.pending_normal_w, sm.pending_normal_h, 1, srgb=False, generate_mips=True
+                        )
+                        if s_nrm >= 0:
+                            sm.asset.set_normal_slot(s_nrm)
+                    if sm.pending_orm_w > 0 and sm.pending_orm_h > 0 and len(sm.pending_orm_px) >= sm.pending_orm_w * sm.pending_orm_h:
+                        var s_orm = renderer.upload_procedural_texture(
+                            sm.pending_orm_px, sm.pending_orm_w, sm.pending_orm_h, 2, srgb=False, generate_mips=True
+                        )
+                        if s_orm >= 0:
+                            sm.asset.set_orm_slot(s_orm)
+                    sm.asset.base_color = Vec3(1.0, 1.0, 1.0)
+                    sm.asset.roughness = Float32(1.0)
+                    sm.asset.metallic = Float32(1.0)
+                    tex_uploaded_gpu = True
+                else:
+                    sm.asset.base_color = mat_data.tier0_color
+                    sm.asset.roughness = max(Float32(0.04), min(Float32(1.0), mat_data.tier0_roughness))
+                    sm.asset.metallic = max(Float32(0.0), min(Float32(1.0), mat_data.tier0_metallic))
+                mat_id = renderer.register_material(sm.asset)
+                sm.mat_id = mat_id
+                self.proc_materials[cache_key] = StudioCachedProcMaterial(
+                    cache_key, entry.builder_key, mat_id, sm, tex_uploaded_gpu
+                )
+
+            if mat_id < 0:
+                self.push_toast("Failed to register material: " + entry.name, 2, 3.0)
+                return -1
+
+            if target_entity_id >= 0 and self.is_alive_id(target_entity_id):
+                var te = self.resolve_entity(target_entity_id)
+                if self.app.world.has[MeshRendererComponent](te):
+                    var before_blob = self._capture_world_blob()
+                    var prev_ids = self.selected_entity_ids.copy()
+                    var prev_primary = self.selected_entity_id
+                    var prev_anchor = self.selection_anchor_id
+                    var mr_opt = self.app.world.get_ptr_mut[MeshRendererComponent](te)
+                    if mr_opt:
+                        mr_opt.value()[unsafe_offset=0].material_id = mat_id
+                    var mo_opt = self.app.world.get_ptr_mut[MaterialOverrideComponent](te)
+                    if mo_opt:
+                        ref mo = mo_opt.value()[unsafe_offset=0]
+                        mo.material_id = mat_id
+                        mo.base_color = entry.preview_rgb
+                        mo.roughness = max(Float32(0.04), min(Float32(1.0), entry.roughness))
+                        mo.metallic = max(Float32(0.0), min(Float32(1.0), entry.metallic))
+                        mo.emissive = Vec3()
+                        mo.opacity = Float32(1.0)
+                        mo.clearcoat = Float32(0.0)
+                        mo.enabled = False
+                    var st_opt = self.app.world.get_ptr_mut[StudioStyleComponent](te)
+                    if st_opt:
+                        st_opt.value()[unsafe_offset=0].shading_mode = SHADING_PBR
+                    self._sync_compat_view()
+                    self.invalidate_capture_cache()
+                    var aff = List[Int]()
+                    aff.append(target_entity_id)
+                    self._record_world_tx(
+                        TX_PATCH_ENTITY,
+                        target_entity_id,
+                        aff^,
+                        before_blob^,
+                        prev_ids,
+                        prev_primary,
+                        prev_anchor,
+                        "Assign CC0 Material " + entry.name,
+                    )
+                    self.push_toast("Assigned " + entry.name, 0, 2.0)
+                    return target_entity_id
+
+            # No alive target with MeshRendererComponent: spawn a SubD preview orb with this material
+            var orb_mid = self._ensure_hero_orb_mesh_id()
+            var before_blob = self._capture_world_blob()
+            var prev_ids = self.selected_entity_ids.copy()
+            var prev_primary = self.selected_entity_id
+            var prev_anchor = self.selection_anchor_id
+            var orb_eid = self.spawn_entity(
+                "HeroMat_" + entry.builder_key,
+                position=drop_pos,
+                collider_kind=COLLIDER_SPHERE,
+                collider_half_extents=Vec3(0.88, 0.88, 0.88),
+                base_color=entry.preview_rgb,
+                roughness=entry.roughness,
+                metallic=entry.metallic,
+                mesh_id=orb_mid,
+                record_undo=False,
+            )
+            if orb_eid >= 0:
+                var oe = self.resolve_entity(orb_eid)
+                var mr_orb = self.app.world.get_ptr_mut[MeshRendererComponent](oe)
+                if mr_orb:
+                    mr_orb.value()[unsafe_offset=0].material_id = mat_id
+                var mo_orb = self.app.world.get_ptr_mut[MaterialOverrideComponent](oe)
+                if mo_orb:
+                    ref mo = mo_orb.value()[unsafe_offset=0]
+                    mo.material_id = mat_id
+                    mo.base_color = entry.preview_rgb
+                    mo.roughness = max(Float32(0.04), min(Float32(1.0), entry.roughness))
+                    mo.metallic = max(Float32(0.0), min(Float32(1.0), entry.metallic))
+                    mo.enabled = False
+                self._sync_compat_view()
+                self.invalidate_capture_cache()
+                var aff = List[Int]()
+                aff.append(orb_eid)
+                self._record_world_tx(
+                    TX_SPAWN_ENTITY,
+                    orb_eid,
+                    aff^,
+                    before_blob^,
+                    prev_ids,
+                    prev_primary,
+                    prev_anchor,
+                    "Spawn CC0 Material " + entry.name,
+                )
+                self.push_toast("Spawned preview orb: " + entry.name, 0, 2.0)
+            return orb_eid
+
+        # Category: "prop" or "foliage"
+        var parts = List[Tuple[Int, Int, String, Vec3, Float32, Float32, Vec3, Float32]]()
+        try:
+            var built = lib_instantiate_hero_asset(entry.uri, seed=7, resolution=resolution)
+            if not built.ok or len(built.parts) == 0:
+                self.push_toast("Failed to instantiate CC0 asset: " + entry.name, 2, 3.0)
+                return -1
+            for pi in range(len(built.parts)):
+                ref part = built.parts[pi]
+                var part_key = entry.id + "#" + String(pi)
+                var mesh_id = -1
+                var mat_id = -1
+                var mc_opt = self.hero_mesh_cache.get(part_key)
+                if (
+                    mc_opt
+                    and mc_opt.value()[0] >= 0
+                    and mc_opt.value()[0] < len(renderer.cpu_meshes)
+                    and mc_opt.value()[1] >= 0
+                    and mc_opt.value()[1] < len(renderer.materials)
+                ):
+                    mesh_id = mc_opt.value()[0]
+                    mat_id = mc_opt.value()[1]
+                else:
+                    var ma = material_asset_from_native_mesh(part.mesh)
+                    if (
+                        part.tex_tag.byte_length() > 0
+                        and part.tex_width > 0
+                        and part.tex_height > 0
+                        and len(part.albedo_pixels) >= part.tex_width * part.tex_height
+                    ):
+                        var alb_slot = -1
+                        var nrm_slot = -1
+                        var tc_opt = self.hero_tex_cache.get(part.tex_tag)
+                        if tc_opt:
+                            alb_slot = tc_opt.value()[0]
+                            nrm_slot = tc_opt.value()[1]
+                        elif renderer.uses_vulkan():
+                            alb_slot = renderer.upload_bc7_texture(
+                                part.albedo_pixels,
+                                part.tex_width,
+                                part.tex_height,
+                                srgb=True,
+                                generate_mips=True,
+                            )
+                            if len(part.normal_pixels) >= part.tex_width * part.tex_height:
+                                nrm_slot = renderer.upload_bc5_normal_texture(
+                                    part.normal_pixels,
+                                    part.tex_width,
+                                    part.tex_height,
+                                    generate_mips=True,
+                                )
+                            if alb_slot >= 0:
+                                self.hero_tex_cache[part.tex_tag] = (alb_slot, nrm_slot)
+                        if alb_slot >= 0:
+                            ma.set_albedo_slot(alb_slot)
+                            if part.tex_tag.startswith("billboard_"):
+                                ma.set_emissive_slot(alb_slot)
+                        if nrm_slot >= 0:
+                            ma.set_normal_slot(nrm_slot)
+                    mat_id = renderer.register_material(ma)
+                    mesh_id = renderer.register_mesh(part.mesh, mat_id, build_lods=True)
+                    if mesh_id >= 0 and mat_id >= 0:
+                        self.hero_mesh_cache[part_key] = (mesh_id, mat_id)
+
+                var bc = part.mesh.base_color
+                var col_rgb = Vec3(
+                    srgb_u8_to_linear(Int((bc >> UInt32(16)) & UInt32(0xFF))),
+                    srgb_u8_to_linear(Int((bc >> UInt32(8)) & UInt32(0xFF))),
+                    srgb_u8_to_linear(Int(bc & UInt32(0xFF))),
+                )
+                var em = part.mesh.emissive_color * part.mesh.emissive_strength
+                var b_rad = part.mesh.bounds_radius if (isfinite(part.mesh.bounds_radius) and part.mesh.bounds_radius > Float32(0.05)) else Float32(1.0)
+                parts.append((
+                    mesh_id,
+                    mat_id,
+                    part.name,
+                    col_rgb,
+                    part.mesh.roughness,
+                    part.mesh.metallic,
+                    em,
+                    b_rad,
+                ))
+        except err:
+            self.push_toast("CC0 asset error (" + entry.name + "): " + String(err), 2, 3.0)
+            return -1
+
+        if len(parts) == 0:
+            return -1
+
+        var before_blob = self._capture_world_blob()
+        var prev_ids = self.selected_entity_ids.copy()
+        var prev_primary = self.selected_entity_id
+        var prev_anchor = self.selection_anchor_id
+
+        var aff = List[Int]()
+        var root_eid = -1
+        var root_e = NULL_ENTITY
+        for pi in range(len(parts)):
+            ref pt = parts[pi]
+            var is_root = pi == 0
+            var pos = drop_pos if is_root else Vec3(0.0, 0.0, 0.0)
+            var lt = LocalTransform(pos, Quat.identity(), Vec3(1.0, 1.0, 1.0))
+            var gt = GlobalTransform.from_local(lt)
+            var e = self.app.world.spawn_empty()
+            self.bump_scene_version()
+            var eid = Int(e.index)
+            aff.append(eid)
+            _ = self.app.world.insert[LocalTransform](e, lt)
+            _ = self.app.world.insert[GlobalTransform](e, gt.copy())
+            _ = self.app.world.insert[PrevGlobalTransform](e, PrevGlobalTransform(gt^))
+            _ = self.app.world.insert[MeshRendererComponent](
+                e, MeshRendererComponent(pt[0], pt[1], True, True)
+            )
+            _ = self.app.world.insert[MaterialOverrideComponent](
+                e,
+                MaterialOverrideComponent(
+                    pt[1], pt[3], pt[4], pt[5], pt[6], enabled=False
+                ),
+            )
+            var ename = entry.name if is_root else (entry.name + "_" + pt[2])
+            var he_v = max(Float32(0.25), min(Float32(12.0), pt[7] * Float32(0.65)))
+            var col_kind = COLLIDER_BOX if is_root else COLLIDER_NONE
+            var he = Vec3(he_v, he_v, he_v)
+            _ = self.app.world.insert[StudioEntityMetaComponent](
+                e, StudioEntityMetaComponent(name=ename, collider_kind=col_kind, collider_half_extents=he)
+            )
+            _ = self.app.world.insert[StudioStyleComponent](e, StudioStyleComponent())
+            if is_root:
+                self._apply_collider_and_rb(
+                    e, col_kind, he, Float32(0.0), Float32(0.32), Float32(0.55), Vec3(), Vec3()
+                )
+                root_eid = eid
+                root_e = e
+            elif root_e.valid():
+                _ = set_parent(self.app.world, e, root_e)
+
+        self.select_entity(root_eid)
+        self._sync_ecs_and_physics()
+        self.invalidate_capture_cache()
+        self._record_world_tx(
+            TX_SPAWN_ENTITY,
+            root_eid,
+            aff^,
+            before_blob^,
+            prev_ids,
+            prev_primary,
+            prev_anchor,
+            "Spawn CC0 " + entry.name,
+        )
+        self.push_toast("Spawned " + entry.name, 0, 2.0)
+        return root_eid
+
     def activate_asset_entry(
         mut self,
         entry_rel: String,
@@ -8815,7 +9156,15 @@ struct FlintStudioState(Movable):
         drop_pos: Vec3 = Vec3(0.0, 0.0, 0.0),
         from_drop: Bool = False,
     ) -> Int:
-        """Handles Asset Browser click or Viewport/Inspector drop for `.flscn`, `.glb`, `.flprefab`, `.flmat`, `.png`/`.jpg`, `.wav`/`.qoa`, `.flrig`, `.flanim`."""
+        """Handles Asset Browser click or Viewport/Inspector drop for `cc0://`, `.flscn`, `.glb`, `.flprefab`, `.flmat`, `.png`/`.jpg`, `.wav`/`.qoa`, `.flrig`, `.flanim`."""
+        var entry_low = Self._ascii_lower(String(entry_rel.strip()))
+        if entry_low.startswith("cc0://"):
+            return self.instantiate_hero_asset(
+                String(entry_rel.strip()),
+                target_entity_id=target_entity_id,
+                drop_pos=drop_pos,
+            )
+
         var rel_path = self._project_rel_for_entry(entry_rel)
         var lower = Self._ascii_lower(rel_path)
         var full_path = self._resolve_asset_disk_path(entry_rel)
@@ -12946,12 +13295,14 @@ struct FlintStudioState(Movable):
                 continue
             ref sm = entry.stage_mat
             var ma = sm.asset.copy()
+            var uploaded_cc0_tex = False
             if sm.pending_albedo_w > 0 and sm.pending_albedo_h > 0 and len(sm.pending_albedo_px) >= sm.pending_albedo_w * sm.pending_albedo_h:
                 var slot = renderer.upload_procedural_texture(
                     sm.pending_albedo_px, sm.pending_albedo_w, sm.pending_albedo_h, 0, srgb=True, generate_mips=True
                 )
                 if slot >= 0:
                     ma.set_albedo_slot(slot)
+                    uploaded_cc0_tex = True
             if sm.pending_normal_w > 0 and sm.pending_normal_h > 0 and len(sm.pending_normal_px) >= sm.pending_normal_w * sm.pending_normal_h:
                 var slot = renderer.upload_procedural_texture(
                     sm.pending_normal_px, sm.pending_normal_w, sm.pending_normal_h, 1, srgb=False, generate_mips=True
@@ -12964,6 +13315,10 @@ struct FlintStudioState(Movable):
                 )
                 if slot >= 0:
                     ma.set_orm_slot(slot)
+            if uploaded_cc0_tex and k.startswith("cc0://material/"):
+                ma.base_color = Vec3(1.0, 1.0, 1.0)
+                ma.roughness = Float32(1.0)
+                ma.metallic = Float32(1.0)
             if sm.kind == STAGE_MAT_GLASS:
                 var g = sm.glass_params.copy()
                 g.material_id = mid

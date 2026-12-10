@@ -113,5 +113,5 @@ function createFlintLights(authored, maxTextureHeight) {
     uploadedCount = count;
   }
 
-  return { imports, rows, upload, get spotRevision() { return spotRevision; }, restore() { uploadedCount = -1; firstDirty = 0; endDirty = count; } };
+  return { imports, rows, get activeRows() { return rows.subarray(0, count * stride); }, upload, get spotRevision() { return spotRevision; }, restore() { uploadedCount = -1; firstDirty = 0; endDirty = count; } };
 }

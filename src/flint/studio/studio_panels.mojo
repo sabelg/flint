@@ -607,6 +607,8 @@ struct AssetBrowserPanelState(Copyable, Movable):
     var scroll_y: Float32
     var last_click_path: String
     var last_click_time: Float32
+    var source_tab: Int
+    var hero_category: String
 
     def __init__(out self):
         self.active_filter = ASSET_FILTER_ALL
@@ -618,6 +620,8 @@ struct AssetBrowserPanelState(Copyable, Movable):
         self.scroll_y = Float32(0.0)
         self.last_click_path = String("")
         self.last_click_time = Float32(-10.0)
+        self.source_tab = 0
+        self.hero_category = String("all")
 
 
 struct AssetBrowserAction(Copyable, Movable):

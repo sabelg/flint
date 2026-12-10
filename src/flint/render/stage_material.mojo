@@ -71,6 +71,8 @@ struct StageMaterial(Copyable, Movable):
     var pending_orm_h: Int
     var pending_shader_spv: List[UInt32]
     var pending_shader_spv_rt: List[UInt32]
+    var pending_shader_glsl: String
+    var pending_shader_wgsl: String
     var shader_params: ShaderParamBlock
     var has_shader_params: Bool
 
@@ -94,6 +96,8 @@ struct StageMaterial(Copyable, Movable):
         self.pending_orm_h = 0
         self.pending_shader_spv = List[UInt32]()
         self.pending_shader_spv_rt = List[UInt32]()
+        self.pending_shader_glsl = String()
+        self.pending_shader_wgsl = String()
         self.shader_params = ShaderParamBlock()
         self.has_shader_params = False
 
@@ -117,6 +121,8 @@ struct StageMaterial(Copyable, Movable):
         self.pending_orm_h = 0
         self.pending_shader_spv = List[UInt32]()
         self.pending_shader_spv_rt = List[UInt32]()
+        self.pending_shader_glsl = String()
+        self.pending_shader_wgsl = String()
         self.shader_params = ShaderParamBlock()
         self.has_shader_params = False
 
@@ -280,6 +286,8 @@ struct StageMaterial(Copyable, Movable):
         out.shader_name = shader.name
         out.pending_shader_spv = shader.compile_spirv(enable_ray_query=False, use_tile_list=True)
         out.pending_shader_spv_rt = shader.compile_spirv(enable_ray_query=True, use_tile_list=True)
+        out.pending_shader_glsl = shader.compile_glsl_es300(include_version_header=False)
+        out.pending_shader_wgsl = shader.compile_wgsl()
         if params.used_floats > 0:
             out.shader_params = params.copy()
             out.has_shader_params = True
@@ -355,6 +363,12 @@ def stage_material_signature(mat: StageMaterial) -> UInt64:
     w.u64(_hash_pending_pixels(mat.pending_orm_px, mat.pending_orm_w, mat.pending_orm_h))
     w.u64(_hash_pending_spv(mat.pending_shader_spv))
     w.u64(_hash_pending_spv(mat.pending_shader_spv_rt))
+    w.text(mat.pending_shader_glsl)
+    w.text(mat.pending_shader_wgsl)
+    w.integer(1 if mat.has_shader_params else 0)
+    if mat.has_shader_params:
+        for pi in range(len(mat.shader_params.values)):
+            w.f32(mat.shader_params.values[pi])
     if mat.kind == STAGE_MAT_GLASS:
         w.f32(mat.glass_params.ior)
         w.vec3(mat.glass_params.tint)

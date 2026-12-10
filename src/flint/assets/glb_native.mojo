@@ -6,6 +6,15 @@ from flint.platform.os import read_bytes
 from flint.core.math import Vec3
 from flint.core.transform import Quat, Mat4
 from flint.assets.json import JsonDocument, parse_json
+from flint.assets.draco import (
+    DRACO_DT_INT8,
+    DRACO_DT_INT16,
+    DRACO_DT_UINT8,
+    DRACO_DT_UINT16,
+    DracoAttributeData,
+    DracoDecodedMesh,
+    decode_draco_raw,
+)
 from flint.assets.jpeg import decode_image_auto
 from flint.assets.image import linear_to_srgb_u8
 from flint.assets.manifest import ClipEvent
@@ -177,6 +186,196 @@ def load_accessor(document: JsonDocument, index: Int, binary_size: Int) -> Nativ
     accessor.offset = view_offset + local_offset
     accessor.valid = True
     return accessor^
+
+
+def _load_accessor_meta(document: JsonDocument, index: Int) -> NativeAccessor:
+    """Read accessor metadata for Draco-compressed attributes without requiring a bufferView."""
+    var accessor = NativeAccessor()
+    var accessors = document.object_get(document.root, "accessors")
+    var node = document.at(accessors, index)
+    if node < 0:
+        return accessor^
+    accessor.count = document.integer(document.object_get(node, "count"), 0)
+    accessor.component_type = document.integer(document.object_get(node, "componentType"), 0)
+    if (
+        accessor.component_type != 5120
+        and accessor.component_type != 5121
+        and accessor.component_type != 5122
+        and accessor.component_type != 5123
+        and accessor.component_type != 5125
+        and accessor.component_type != 5126
+    ):
+        return accessor^
+    accessor.components = component_count(document.text(document.object_get(node, "type")))
+    accessor.normalized = document.boolean(document.object_get(node, "normalized"), False)
+    if accessor.count <= 0 or accessor.components <= 0:
+        return accessor^
+    accessor.valid = True
+    return accessor^
+
+
+def _draco_attr_float(
+    ref attr: DracoAttributeData,
+    entry: Int,
+    comp: Int,
+    ref meta: NativeAccessor,
+) -> Float32:
+    if entry < 0 or entry >= attr.num_entries or comp < 0 or comp >= attr.num_components:
+        return Float32(0.0)
+    var idx = entry * attr.num_components + comp
+    if idx < len(attr.float_values):
+        var v = attr.float_values[idx]
+        return v if isfinite(v) else Float32(0.0)
+    if idx < len(attr.int_values):
+        var iv = attr.int_values[idx]
+        if meta.valid and meta.normalized and not attr.normalized:
+            var ct = meta.component_type
+            if ct == 5120:
+                return max(Float32(-1.0), Float32(iv) / Float32(127.0))
+            if ct == 5121:
+                return max(Float32(0.0), min(Float32(1.0), Float32(iv) / Float32(255.0)))
+            if ct == 5122:
+                return max(Float32(-1.0), Float32(iv) / Float32(32767.0))
+            if ct == 5123:
+                return max(Float32(0.0), min(Float32(1.0), Float32(iv) / Float32(65535.0)))
+            if attr.data_type == DRACO_DT_INT8:
+                return max(Float32(-1.0), Float32(iv) / Float32(127.0))
+            if attr.data_type == DRACO_DT_UINT8:
+                return max(Float32(0.0), min(Float32(1.0), Float32(iv) / Float32(255.0)))
+            if attr.data_type == DRACO_DT_INT16:
+                return max(Float32(-1.0), Float32(iv) / Float32(32767.0))
+            if attr.data_type == DRACO_DT_UINT16:
+                return max(Float32(0.0), min(Float32(1.0), Float32(iv) / Float32(65535.0)))
+        return Float32(iv)
+    return Float32(0.0)
+
+
+def _draco_attr_u8(
+    ref attr: DracoAttributeData,
+    entry: Int,
+    comp: Int,
+    ref meta: NativeAccessor,
+) -> UInt8:
+    if entry < 0 or entry >= attr.num_entries or comp < 0 or comp >= attr.num_components:
+        return UInt8(255)
+    var idx = entry * attr.num_components + comp
+    if idx < len(attr.float_values):
+        return _float_to_u8(Float64(attr.float_values[idx]))
+    if idx < len(attr.int_values):
+        var iv = Int(attr.int_values[idx])
+        var ct = meta.component_type if meta.valid else 0
+        if ct == 5123:
+            return UInt8(max(0, min(255, iv >> 8)))
+        if ct == 5122:
+            return UInt8(max(0, min(255, (iv * 255) // 32767)))
+        if ct == 5120:
+            return UInt8(max(0, min(255, (iv * 255) // 127)))
+        if ct == 5121:
+            return UInt8(max(0, min(255, iv)))
+        if attr.data_type == DRACO_DT_UINT16:
+            return UInt8(max(0, min(255, iv >> 8)))
+        if attr.data_type == DRACO_DT_INT16:
+            return UInt8(max(0, min(255, (iv * 255) // 32767)))
+        if attr.data_type == DRACO_DT_INT8:
+            return UInt8(max(0, min(255, (iv * 255) // 127)))
+        return UInt8(max(0, min(255, iv)))
+    return UInt8(255)
+
+
+def _draco_attr_u16(ref attr: DracoAttributeData, entry: Int, comp: Int) -> UInt16:
+    if entry < 0 or entry >= attr.num_entries or comp < 0 or comp >= attr.num_components:
+        return UInt16(0)
+    var idx = entry * attr.num_components + comp
+    if idx < len(attr.int_values):
+        return UInt16(max(0, min(65535, Int(attr.int_values[idx]))))
+    if idx < len(attr.float_values):
+        var fv = attr.float_values[idx]
+        if not isfinite(fv):
+            return UInt16(0)
+        return UInt16(max(0, min(65535, Int(fv))))
+    return UInt16(0)
+
+
+def _find_draco_attr(
+    document: JsonDocument,
+    ref draco: DracoDecodedMesh,
+    attributes: Int,
+    draco_attrs: Int,
+    name: String,
+) -> Tuple[Int, NativeAccessor]:
+    var uid = document.integer(document.object_get(draco_attrs, name), -1)
+    if uid < 0:
+        return (-1, NativeAccessor())
+    var d_idx = draco.find_by_unique_id(uid)
+    if d_idx < 0:
+        return (-2, NativeAccessor())
+    var acc_idx = document.integer(document.object_get(attributes, name), -1)
+    var meta = _load_accessor_meta(document, acc_idx) if acc_idx >= 0 else NativeAccessor()
+    return (d_idx, meta^)
+
+
+def _draco_meta_valid(
+    ref meta: NativeAccessor,
+    expected_comp1: Int,
+    expected_comp2: Int,
+    ref pos_meta: NativeAccessor,
+    attr_entries: Int,
+    vertex_count: Int,
+    has_seams: Bool,
+) -> Bool:
+    if not meta.valid:
+        return True
+    if meta.components != expected_comp1 and meta.components != expected_comp2:
+        return False
+    if pos_meta.valid and meta.count == pos_meta.count:
+        return True
+    if meta.count == attr_entries:
+        return True
+    if has_seams and meta.count == vertex_count:
+        return True
+    return False
+
+
+def _extract_doc_cesium_rtc(document: JsonDocument) -> Tuple[Bool, Float64, Float64, Float64]:
+    var root_ext = document.object_get(document.root, "extensions")
+    if root_ext < 0:
+        return (False, 0.0, 0.0, 0.0)
+    var rtc = document.object_get(root_ext, "CESIUM_RTC")
+    if rtc < 0:
+        return (False, 0.0, 0.0, 0.0)
+    var center = document.object_get(rtc, "center")
+    if document.array_size(center) != 3:
+        return (False, 0.0, 0.0, 0.0)
+    var n0 = document.at(center, 0)
+    var n1 = document.at(center, 1)
+    var n2 = document.at(center, 2)
+    if (
+        n0 < 0 or document.nodes[n0].kind != 2
+        or n1 < 0 or document.nodes[n1].kind != 2
+        or n2 < 0 or document.nodes[n2].kind != 2
+    ):
+        return (False, 0.0, 0.0, 0.0)
+    var x = document.number(n0, 0.0)
+    var y = document.number(n1, 0.0)
+    var z = document.number(n2, 0.0)
+    if not isfinite(x) or not isfinite(y) or not isfinite(z):
+        return (False, 0.0, 0.0, 0.0)
+    return (True, x, y, z)
+
+
+def extract_glb_cesium_rtc(file: List[UInt8]) -> Tuple[Bool, Float64, Float64, Float64]:
+    """Extracts `extensions.CESIUM_RTC.center` in `Float64` from a GLB 2.0 byte buffer."""
+    if len(file) < 20 or little_u32(file, 0) != 0x46546C67 or little_u32(file, 4) != 2 or little_u32(file, 8) != len(file):
+        return (False, 0.0, 0.0, 0.0)
+    var json_length = little_u32(file, 12)
+    if json_length <= 0 or little_u32(file, 16) != 0x4E4F534A or json_length > len(file) - 20:
+        return (False, 0.0, 0.0, 0.0)
+    var json_bytes = List[UInt8](length=json_length, fill=0)
+    _ = external_call["memcpy", Int](Int(json_bytes.unsafe_ptr()), Int(file.unsafe_ptr()) + 20, json_length)
+    var document = parse_json(json_bytes)
+    if not document.valid:
+        return (False, 0.0, 0.0, 0.0)
+    return _extract_doc_cesium_rtc(document)
 
 
 def _read_skin_attributes(document: JsonDocument, attributes: Int, vertices: Int,
@@ -415,6 +614,37 @@ def _decode_glb_image_node(
 
 
 def parse_native_glb(file: List[UInt8], source_path: String = "") -> NativeModel:
+    var has_rtc = False
+    var rtc_x = 0.0
+    var rtc_y = 0.0
+    var rtc_z = 0.0
+    return _parse_native_glb_impl(file, source_path, has_rtc, rtc_x, rtc_y, rtc_z)
+
+
+def parse_native_glb_with_rtc(
+    file: List[UInt8], source_path: String = ""
+) -> Tuple[NativeModel, Bool, Float64, Float64, Float64]:
+    """Parses a GLB 2.0 byte buffer and also extracts `extensions.CESIUM_RTC.center` in `Float64`."""
+    var has_rtc = False
+    var rtc_x = 0.0
+    var rtc_y = 0.0
+    var rtc_z = 0.0
+    var model = _parse_native_glb_impl(file, source_path, has_rtc, rtc_x, rtc_y, rtc_z)
+    return (model^, has_rtc, rtc_x, rtc_y, rtc_z)
+
+
+def _parse_native_glb_impl(
+    file: List[UInt8],
+    source_path: String,
+    mut out_has_rtc: Bool,
+    mut out_rtc_x: Float64,
+    mut out_rtc_y: Float64,
+    mut out_rtc_z: Float64,
+) -> NativeModel:
+    out_has_rtc = False
+    out_rtc_x = 0.0
+    out_rtc_y = 0.0
+    out_rtc_z = 0.0
     var model = NativeModel()
     if len(file) < 20 or little_u32(file, 0) != 0x46546C67 or little_u32(file, 4) != 2 or little_u32(file, 8) != len(file):
         return model^
@@ -430,6 +660,11 @@ def parse_native_glb(file: List[UInt8], source_path: String = "") -> NativeModel
     if unsupported:
         print("[Flint glTF]", source_path, "Unsupported required extension:", unsupported)
         return model^
+    var doc_rtc = _extract_doc_cesium_rtc(document)
+    out_has_rtc = doc_rtc[0]
+    out_rtc_x = doc_rtc[1]
+    out_rtc_y = doc_rtc[2]
+    out_rtc_z = doc_rtc[3]
     var transform_required = False
     var required = document.object_get(document.root, "extensionsRequired")
     for ext_index in range(document.array_size(required)):
@@ -457,14 +692,20 @@ def parse_native_glb(file: List[UInt8], source_path: String = "") -> NativeModel
         var std_source = document.integer(document.object_get(texture_node, "source"), -1)
         var tex_ext = document.object_get(texture_node, "extensions")
         var basisu_source = -1
+        var webp_source = -1
         if tex_ext != -1:
             var basisu_ext = document.object_get(tex_ext, "KHR_texture_basisu")
             if basisu_ext != -1:
                 basisu_source = document.integer(document.object_get(basisu_ext, "source"), -1)
+            var webp_ext = document.object_get(tex_ext, "EXT_texture_webp")
+            if webp_ext != -1:
+                webp_source = document.integer(document.object_get(webp_ext, "source"), -1)
         var texture = NativeTexture()
         if basisu_source >= 0:
             texture = _decode_glb_image_node(document, images, views, binary, basisu_source)
-        if texture.width <= 0 and std_source >= 0 and std_source != basisu_source:
+        if texture.width <= 0 and webp_source >= 0 and webp_source != basisu_source:
+            texture = _decode_glb_image_node(document, images, views, binary, webp_source)
+        if texture.width <= 0 and std_source >= 0 and std_source != basisu_source and std_source != webp_source:
             texture = _decode_glb_image_node(document, images, views, binary, std_source)
         if texture.width <= 0 and source_path.endswith(".gltf"):
             print("[Flint glTF]", source_path, "Could not decode image for texture", texture_index)
@@ -489,96 +730,425 @@ def parse_native_glb(file: List[UInt8], source_path: String = "") -> NativeModel
             mesh.name = document.text(document.object_get(document.at(meshes, mesh_index), "name"))
             for i in range(document.array_size(target_names)):
                 mesh.morph_names.append(document.text(document.at(target_names, i)))
-            var positions = load_accessor(document, document.integer(document.object_get(attributes, "POSITION"), -1), len(binary))
-            if not positions.valid or positions.components != 3:
-                return NativeModel()
-            var normals = load_accessor(document, document.integer(document.object_get(attributes, "NORMAL"), -1), len(binary))
-            var tangents = load_accessor(document, document.integer(document.object_get(attributes, "TANGENT"), -1), len(binary))
-            var uv = load_accessor(document, document.integer(document.object_get(attributes, "TEXCOORD_0"), -1), len(binary))
-            var uv1 = load_accessor(document, document.integer(document.object_get(attributes, "TEXCOORD_1"), -1), len(binary))
-            var colors = load_accessor(document, document.integer(document.object_get(attributes, "COLOR_0"), -1), len(binary))
-            if not _read_skin_attributes(document, attributes, positions.count, binary, mesh, model.max_influences):
-                return NativeModel()
-            var has_normals = normals.valid and normals.components == 3 and normals.count >= positions.count
-            var has_tangents = tangents.valid and tangents.components == 4 and tangents.count >= positions.count
-            var has_uv1 = uv1.valid and uv1.components >= 2 and uv1.count >= positions.count
-            mesh.positions.reserve(positions.count * 3)
-            if has_normals:
-                mesh.normals.reserve(positions.count * 3)
-            if has_tangents:
-                mesh.tangents.reserve(positions.count * 4)
-            mesh.texcoords.reserve(positions.count * 2)
-            if has_uv1:
-                mesh.texcoords1.reserve(positions.count * 2)
-            mesh.colors.reserve(positions.count * 4)
-            for vertex in range(positions.count):
-                for axis in range(3):
-                    mesh.positions.append(positions.float_value(binary, vertex, axis))
-                    if has_normals:
-                        mesh.normals.append(normals.float_value(binary, vertex, axis))
-                if has_tangents:
-                    var tx = tangents.float_value(binary, vertex, 0)
-                    var ty = tangents.float_value(binary, vertex, 1)
-                    var tz = tangents.float_value(binary, vertex, 2)
-                    var tw_raw = tangents.float_value(binary, vertex, 3)
-                    var t_vec = Vec3(tx, ty, tz)
-                    if t_vec.length_squared() > Float32(1e-12):
-                        t_vec = t_vec.normalized()
-                    else:
-                        t_vec = Vec3(1.0, 0.0, 0.0)
-                    mesh.tangents.append(t_vec.x)
-                    mesh.tangents.append(t_vec.y)
-                    mesh.tangents.append(t_vec.z)
-                    mesh.tangents.append(Float32(-1.0) if tw_raw < Float32(0.0) else Float32(1.0))
-                mesh.texcoords.append(uv.float_value(binary, vertex, 0) if uv.valid else 0.0)
-                mesh.texcoords.append(uv.float_value(binary, vertex, 1) if uv.valid else 0.0)
-                if has_uv1:
-                    mesh.texcoords1.append(uv1.float_value(binary, vertex, 0))
-                    mesh.texcoords1.append(uv1.float_value(binary, vertex, 1))
-                if colors.valid:
-                    mesh.colors.append(_float_to_u8(Float64(colors.float_value(binary, vertex, 0))))
-                    mesh.colors.append(_float_to_u8(Float64(colors.float_value(binary, vertex, 1))))
-                    mesh.colors.append(_float_to_u8(Float64(colors.float_value(binary, vertex, 2))))
-                    mesh.colors.append(_float_to_u8(Float64(colors.float_value(binary, vertex, 3))) if colors.components > 3 else 255)
-                else:
-                    mesh.colors.append(255)
-                    mesh.colors.append(255)
-                    mesh.colors.append(255)
-                    mesh.colors.append(255)
-            var targets = document.object_get(primitive, "targets")
-            for target_index in range(document.array_size(targets)):
-                var target = document.at(targets, target_index)
-                var position_key = document.object_get(target, "POSITION")
-                var normal_key = document.object_get(target, "NORMAL")
-                var delta = load_accessor(document, document.integer(position_key, -1), len(binary))
-                var normal = load_accessor(document, document.integer(normal_key, -1), len(binary))
-                if not delta.valid and not normal.valid:
+            var has_normals: Bool
+            var has_tangents: Bool
+            var uv_valid: Bool
+            var has_uv1: Bool
+            var prim_ext = document.object_get(primitive, "extensions")
+            var draco_ext = document.object_get(prim_ext, "KHR_draco_mesh_compression") if prim_ext != -1 else -1
+            if draco_ext != -1:
+                var draco_bv_idx = document.integer(document.object_get(draco_ext, "bufferView"), -1)
+                var draco_view = document.at(views, draco_bv_idx)
+                if draco_view < 0:
                     return NativeModel()
-                if position_key >= 0 and (not delta.valid or delta.count != positions.count or delta.components != 3):
+                var draco_off = document.integer(document.object_get(draco_view, "byteOffset"), 0)
+                var draco_len = document.integer(document.object_get(draco_view, "byteLength"), 0)
+                if draco_off < 0 or draco_len <= 0 or draco_off > len(binary) or draco_len > len(binary) - draco_off:
                     return NativeModel()
-                if normal_key >= 0 and (not normal.valid or normal.count != positions.count or normal.components != 3):
+                var draco_bytes = List[UInt8](length=draco_len, fill=0)
+                _ = external_call["memcpy", Int](
+                    Int(draco_bytes.unsafe_ptr()), Int(binary.unsafe_ptr()) + draco_off, draco_len
+                )
+                var draco_res = decode_draco_raw(draco_bytes)
+                if not draco_res[0]:
                     return NativeModel()
-                for index in range(positions.count * 3):
-                    mesh.morph_positions.append(delta.float_value(binary, index // 3, index % 3) if delta.valid else 0)
-                    mesh.morph_normals.append(normal.float_value(binary, index // 3, index % 3) if normal.valid else 0)
-                mesh.morph_count += 1
-            var indices_node = document.object_get(primitive, "indices")
-            var indices = load_accessor(document, document.integer(indices_node, -1), len(binary))
-            if indices.valid:
-                if indices.component_type != 5121 and indices.component_type != 5123 and indices.component_type != 5125:
+                ref draco = draco_res[1]
+                var draco_attrs = document.object_get(draco_ext, "attributes")
+                if draco_attrs < 0:
                     return NativeModel()
-                mesh.indices.reserve(indices.count)
-                for index in range(indices.count):
-                    var vi = indices.unsigned_value(binary, index)
-                    if vi < 0 or vi >= positions.count:
+
+                var pos_found = _find_draco_attr(document, draco, attributes, draco_attrs, "POSITION")
+                var nrm_found = _find_draco_attr(document, draco, attributes, draco_attrs, "NORMAL")
+                var tan_found = _find_draco_attr(document, draco, attributes, draco_attrs, "TANGENT")
+                var uv0_found = _find_draco_attr(document, draco, attributes, draco_attrs, "TEXCOORD_0")
+                var uv1_found = _find_draco_attr(document, draco, attributes, draco_attrs, "TEXCOORD_1")
+                var col_found = _find_draco_attr(document, draco, attributes, draco_attrs, "COLOR_0")
+                var batch_found = _find_draco_attr(document, draco, attributes, draco_attrs, "_BATCHID")
+                var jnt0_found = _find_draco_attr(document, draco, attributes, draco_attrs, "JOINTS_0")
+                var wgt0_found = _find_draco_attr(document, draco, attributes, draco_attrs, "WEIGHTS_0")
+
+                var pos_d = pos_found[0]
+                ref pos_meta = pos_found[1]
+                if pos_d < 0 or not pos_meta.valid or pos_meta.components != 3:
+                    return NativeModel()
+                ref pos_attr = draco.attributes[pos_d]
+                if pos_attr.num_components != 3 or pos_attr.num_entries <= 0:
+                    return NativeModel()
+
+                var nrm_d = nrm_found[0]
+                var tan_d = tan_found[0]
+                var uv0_d = uv0_found[0]
+                var uv1_d = uv1_found[0]
+                var col_d = col_found[0]
+                var batch_d = batch_found[0]
+                var jnt0_d = jnt0_found[0]
+                var wgt0_d = wgt0_found[0]
+                if (
+                    nrm_d == -2 or tan_d == -2 or uv0_d == -2 or uv1_d == -2
+                    or col_d == -2 or batch_d == -2 or jnt0_d == -2 or wgt0_d == -2
+                ):
+                    return NativeModel()
+                if (jnt0_d >= 0) != (wgt0_d >= 0):
+                    return NativeModel()
+                if batch_d >= 0 and draco.attributes[batch_d].num_entries <= 0:
+                    return NativeModel()
+
+                has_normals = nrm_d >= 0 and draco.attributes[nrm_d].num_components >= 3
+                has_tangents = tan_d >= 0 and draco.attributes[tan_d].num_components >= 4
+                uv_valid = uv0_d >= 0 and draco.attributes[uv0_d].num_components >= 2
+                has_uv1 = uv1_d >= 0 and draco.attributes[uv1_d].num_components >= 2
+                var has_colors = col_d >= 0 and draco.attributes[col_d].num_components >= 3
+                var has_draco_skin = (
+                    jnt0_d >= 0
+                    and wgt0_d >= 0
+                    and draco.attributes[jnt0_d].num_components == 4
+                    and draco.attributes[wgt0_d].num_components == 4
+                )
+
+                var nc = len(draco.indices)
+                var has_seams = False
+                if nc > 0:
+                    if len(pos_attr.corner_to_value) == nc:
+                        has_seams = True
+                    elif nrm_d >= 0 and len(draco.attributes[nrm_d].corner_to_value) == nc:
+                        has_seams = True
+                    elif tan_d >= 0 and len(draco.attributes[tan_d].corner_to_value) == nc:
+                        has_seams = True
+                    elif uv0_d >= 0 and len(draco.attributes[uv0_d].corner_to_value) == nc:
+                        has_seams = True
+                    elif uv1_d >= 0 and len(draco.attributes[uv1_d].corner_to_value) == nc:
+                        has_seams = True
+                    elif col_d >= 0 and len(draco.attributes[col_d].corner_to_value) == nc:
+                        has_seams = True
+                    elif batch_d >= 0 and len(draco.attributes[batch_d].corner_to_value) == nc:
+                        has_seams = True
+                    elif jnt0_d >= 0 and len(draco.attributes[jnt0_d].corner_to_value) == nc:
+                        has_seams = True
+                    elif wgt0_d >= 0 and len(draco.attributes[wgt0_d].corner_to_value) == nc:
+                        has_seams = True
+
+                var targets = document.object_get(primitive, "targets")
+                if document.array_size(targets) > 0 and has_seams:
+                    return NativeModel()
+
+                var vertex_count = nc if has_seams else pos_attr.num_entries
+                if vertex_count <= 0:
+                    return NativeModel()
+                if pos_meta.valid and pos_meta.count != pos_attr.num_entries and (not has_seams or pos_meta.count != vertex_count):
+                    return NativeModel()
+                var draco_idx_acc = document.integer(document.object_get(primitive, "indices"), -1)
+                if draco_idx_acc >= 0:
+                    var idx_meta = _load_accessor_meta(document, draco_idx_acc)
+                    if idx_meta.valid and (idx_meta.components != 1 or idx_meta.count != nc):
                         return NativeModel()
-                    mesh.indices.append(vi)
-            elif indices_node >= 0:
-                return NativeModel()
+                if nrm_d >= 0 and not _draco_meta_valid(nrm_found[1], 3, 3, pos_meta, draco.attributes[nrm_d].num_entries, vertex_count, has_seams):
+                    return NativeModel()
+                if tan_d >= 0 and not _draco_meta_valid(tan_found[1], 4, 4, pos_meta, draco.attributes[tan_d].num_entries, vertex_count, has_seams):
+                    return NativeModel()
+                if uv0_d >= 0 and not _draco_meta_valid(uv0_found[1], 2, 2, pos_meta, draco.attributes[uv0_d].num_entries, vertex_count, has_seams):
+                    return NativeModel()
+                if uv1_d >= 0 and not _draco_meta_valid(uv1_found[1], 2, 2, pos_meta, draco.attributes[uv1_d].num_entries, vertex_count, has_seams):
+                    return NativeModel()
+                if col_d >= 0 and not _draco_meta_valid(col_found[1], 3, 4, pos_meta, draco.attributes[col_d].num_entries, vertex_count, has_seams):
+                    return NativeModel()
+                if batch_d >= 0 and not _draco_meta_valid(batch_found[1], 1, 1, pos_meta, draco.attributes[batch_d].num_entries, vertex_count, has_seams):
+                    return NativeModel()
+                if jnt0_d >= 0 and not _draco_meta_valid(jnt0_found[1], 4, 4, pos_meta, draco.attributes[jnt0_d].num_entries, vertex_count, has_seams):
+                    return NativeModel()
+                if wgt0_d >= 0 and not _draco_meta_valid(wgt0_found[1], 4, 4, pos_meta, draco.attributes[wgt0_d].num_entries, vertex_count, has_seams):
+                    return NativeModel()
+                if not has_draco_skin:
+                    if has_seams:
+                        for key in document.nodes[attributes].keys:
+                            if key.startswith("JOINTS_") or key.startswith("WEIGHTS_"):
+                                return NativeModel()
+                    elif not _read_skin_attributes(document, attributes, vertex_count, binary, mesh, model.max_influences):
+                        return NativeModel()
+
+                mesh.positions.reserve(vertex_count * 3)
+                if has_normals:
+                    mesh.normals.reserve(vertex_count * 3)
+                if has_tangents:
+                    mesh.tangents.reserve(vertex_count * 4)
+                mesh.texcoords.reserve(vertex_count * 2)
+                if has_uv1:
+                    mesh.texcoords1.reserve(vertex_count * 2)
+                mesh.colors.reserve(vertex_count * 4)
+                if has_draco_skin:
+                    mesh.joints.reserve(vertex_count * 4)
+                    mesh.weights.reserve(vertex_count * 4)
+
+                for idx_v in range(vertex_count):
+                    var base_v = draco.indices[idx_v] if has_seams else idx_v
+                    var pv = (
+                        pos_attr.corner_to_value[idx_v]
+                        if (has_seams and len(pos_attr.corner_to_value) == nc)
+                        else base_v
+                    )
+                    if pv < 0 or pv >= pos_attr.num_entries:
+                        return NativeModel()
+                    mesh.positions.append(_draco_attr_float(pos_attr, pv, 0, pos_meta))
+                    mesh.positions.append(_draco_attr_float(pos_attr, pv, 1, pos_meta))
+                    mesh.positions.append(_draco_attr_float(pos_attr, pv, 2, pos_meta))
+
+                    if has_normals:
+                        ref n_attr = draco.attributes[nrm_d]
+                        var nv_i = (
+                            n_attr.corner_to_value[idx_v]
+                            if (has_seams and len(n_attr.corner_to_value) == nc)
+                            else base_v
+                        )
+                        var nx = _draco_attr_float(n_attr, nv_i, 0, nrm_found[1])
+                        var ny = _draco_attr_float(n_attr, nv_i, 1, nrm_found[1])
+                        var nz = _draco_attr_float(n_attr, nv_i, 2, nrm_found[1])
+                        var n_vec = Vec3(nx, ny, nz)
+                        var n_len2 = n_vec.length_squared()
+                        if isfinite(n_len2) and n_len2 > Float32(1.0e-12):
+                            n_vec = n_vec.normalized()
+                        else:
+                            n_vec = Vec3(Float32(0.0), Float32(1.0), Float32(0.0))
+                        mesh.normals.append(n_vec.x)
+                        mesh.normals.append(n_vec.y)
+                        mesh.normals.append(n_vec.z)
+
+                    if has_tangents:
+                        ref t_attr = draco.attributes[tan_d]
+                        var tv_i = (
+                            t_attr.corner_to_value[idx_v]
+                            if (has_seams and len(t_attr.corner_to_value) == nc)
+                            else base_v
+                        )
+                        var tx = _draco_attr_float(t_attr, tv_i, 0, tan_found[1])
+                        var ty = _draco_attr_float(t_attr, tv_i, 1, tan_found[1])
+                        var tz = _draco_attr_float(t_attr, tv_i, 2, tan_found[1])
+                        var tw_raw = _draco_attr_float(t_attr, tv_i, 3, tan_found[1])
+                        var t_vec = Vec3(tx, ty, tz)
+                        var t_len2 = t_vec.length_squared()
+                        if isfinite(t_len2) and t_len2 > Float32(1.0e-12):
+                            t_vec = t_vec.normalized()
+                        else:
+                            t_vec = Vec3(Float32(1.0), Float32(0.0), Float32(0.0))
+                        mesh.tangents.append(t_vec.x)
+                        mesh.tangents.append(t_vec.y)
+                        mesh.tangents.append(t_vec.z)
+                        mesh.tangents.append(Float32(-1.0) if tw_raw < Float32(0.0) else Float32(1.0))
+
+                    if uv_valid:
+                        ref uv_attr = draco.attributes[uv0_d]
+                        var uv_i = (
+                            uv_attr.corner_to_value[idx_v]
+                            if (has_seams and len(uv_attr.corner_to_value) == nc)
+                            else base_v
+                        )
+                        mesh.texcoords.append(_draco_attr_float(uv_attr, uv_i, 0, uv0_found[1]))
+                        mesh.texcoords.append(_draco_attr_float(uv_attr, uv_i, 1, uv0_found[1]))
+                    else:
+                        mesh.texcoords.append(Float32(0.0))
+                        mesh.texcoords.append(Float32(0.0))
+
+                    if has_uv1:
+                        ref uv1_attr = draco.attributes[uv1_d]
+                        var uv1_i = (
+                            uv1_attr.corner_to_value[idx_v]
+                            if (has_seams and len(uv1_attr.corner_to_value) == nc)
+                            else base_v
+                        )
+                        mesh.texcoords1.append(_draco_attr_float(uv1_attr, uv1_i, 0, uv1_found[1]))
+                        mesh.texcoords1.append(_draco_attr_float(uv1_attr, uv1_i, 1, uv1_found[1]))
+
+                    if has_colors:
+                        ref col_attr = draco.attributes[col_d]
+                        var col_i = (
+                            col_attr.corner_to_value[idx_v]
+                            if (has_seams and len(col_attr.corner_to_value) == nc)
+                            else base_v
+                        )
+                        mesh.colors.append(_draco_attr_u8(col_attr, col_i, 0, col_found[1]))
+                        mesh.colors.append(_draco_attr_u8(col_attr, col_i, 1, col_found[1]))
+                        mesh.colors.append(_draco_attr_u8(col_attr, col_i, 2, col_found[1]))
+                        mesh.colors.append(
+                            _draco_attr_u8(col_attr, col_i, 3, col_found[1])
+                            if col_attr.num_components > 3
+                            else UInt8(255)
+                        )
+                    else:
+                        mesh.colors.append(UInt8(255))
+                        mesh.colors.append(UInt8(255))
+                        mesh.colors.append(UInt8(255))
+                        mesh.colors.append(UInt8(255))
+
+                    if has_draco_skin:
+                        ref j_attr = draco.attributes[jnt0_d]
+                        ref w_attr = draco.attributes[wgt0_d]
+                        var j_i = (
+                            j_attr.corner_to_value[idx_v]
+                            if (has_seams and len(j_attr.corner_to_value) == nc)
+                            else base_v
+                        )
+                        var w_i = (
+                            w_attr.corner_to_value[idx_v]
+                            if (has_seams and len(w_attr.corner_to_value) == nc)
+                            else base_v
+                        )
+                        var w_off = len(mesh.weights)
+                        var active = 0
+                        for lane in range(4):
+                            var wv = _draco_attr_float(w_attr, w_i, lane, wgt0_found[1])
+                            if not isfinite(wv) or wv < Float32(0.0):
+                                wv = Float32(0.0)
+                            mesh.joints.append(_draco_attr_u16(j_attr, j_i, lane))
+                            mesh.weights.append(wv)
+                            if wv > Float32(0.0):
+                                active += 1
+                        var w_sum = (
+                            mesh.weights[w_off]
+                            + mesh.weights[w_off + 1]
+                            + mesh.weights[w_off + 2]
+                            + mesh.weights[w_off + 3]
+                        )
+                        if w_sum > Float32(1.0e-6) and abs(w_sum - Float32(1.0)) > Float32(1.0e-5):
+                            var inv_sum = Float32(1.0) / w_sum
+                            for lane in range(4):
+                                mesh.weights[w_off + lane] *= inv_sum
+                        model.max_influences = max(model.max_influences, active)
+
+                for target_index in range(document.array_size(targets)):
+                    var target = document.at(targets, target_index)
+                    var position_key = document.object_get(target, "POSITION")
+                    var normal_key = document.object_get(target, "NORMAL")
+                    var delta = load_accessor(document, document.integer(position_key, -1), len(binary))
+                    var normal = load_accessor(document, document.integer(normal_key, -1), len(binary))
+                    if not delta.valid and not normal.valid:
+                        return NativeModel()
+                    if position_key >= 0 and (not delta.valid or delta.count != vertex_count or delta.components != 3):
+                        return NativeModel()
+                    if normal_key >= 0 and (not normal.valid or normal.count != vertex_count or normal.components != 3):
+                        return NativeModel()
+                    for index in range(vertex_count * 3):
+                        mesh.morph_positions.append(delta.float_value(binary, index // 3, index % 3) if delta.valid else 0)
+                        mesh.morph_normals.append(normal.float_value(binary, index // 3, index % 3) if normal.valid else 0)
+                    mesh.morph_count += 1
+
+                if has_seams:
+                    mesh.indices.reserve(nc)
+                    for c in range(nc):
+                        mesh.indices.append(c)
+                elif nc > 0:
+                    mesh.indices.reserve(nc)
+                    for c in range(nc):
+                        var vi = draco.indices[c]
+                        if vi < 0 or vi >= vertex_count:
+                            return NativeModel()
+                        mesh.indices.append(vi)
+                else:
+                    mesh.indices.reserve(vertex_count)
+                    for c in range(vertex_count):
+                        mesh.indices.append(c)
             else:
-                mesh.indices.reserve(positions.count)
-                for index in range(positions.count):
-                    mesh.indices.append(index)
+                var positions = load_accessor(document, document.integer(document.object_get(attributes, "POSITION"), -1), len(binary))
+                if not positions.valid or positions.components != 3:
+                    return NativeModel()
+                var normals = load_accessor(document, document.integer(document.object_get(attributes, "NORMAL"), -1), len(binary))
+                var tangents = load_accessor(document, document.integer(document.object_get(attributes, "TANGENT"), -1), len(binary))
+                var uv = load_accessor(document, document.integer(document.object_get(attributes, "TEXCOORD_0"), -1), len(binary))
+                var uv1 = load_accessor(document, document.integer(document.object_get(attributes, "TEXCOORD_1"), -1), len(binary))
+                var colors = load_accessor(document, document.integer(document.object_get(attributes, "COLOR_0"), -1), len(binary))
+                if not _read_skin_attributes(document, attributes, positions.count, binary, mesh, model.max_influences):
+                    return NativeModel()
+                has_normals = normals.valid and normals.components == 3 and normals.count >= positions.count
+                has_tangents = tangents.valid and tangents.components == 4 and tangents.count >= positions.count
+                uv_valid = uv.valid
+                has_uv1 = uv1.valid and uv1.components >= 2 and uv1.count >= positions.count
+                mesh.positions.reserve(positions.count * 3)
+                if has_normals:
+                    mesh.normals.reserve(positions.count * 3)
+                if has_tangents:
+                    mesh.tangents.reserve(positions.count * 4)
+                mesh.texcoords.reserve(positions.count * 2)
+                if has_uv1:
+                    mesh.texcoords1.reserve(positions.count * 2)
+                mesh.colors.reserve(positions.count * 4)
+                for vertex in range(positions.count):
+                    for axis in range(3):
+                        mesh.positions.append(positions.float_value(binary, vertex, axis))
+                    if has_normals:
+                        var n_vec = Vec3(
+                            normals.float_value(binary, vertex, 0),
+                            normals.float_value(binary, vertex, 1),
+                            normals.float_value(binary, vertex, 2),
+                        )
+                        var n_len2 = n_vec.length_squared()
+                        if isfinite(n_len2) and n_len2 > Float32(1.0e-12):
+                            n_vec = n_vec.normalized()
+                        else:
+                            n_vec = Vec3(Float32(0.0), Float32(1.0), Float32(0.0))
+                        mesh.normals.append(n_vec.x)
+                        mesh.normals.append(n_vec.y)
+                        mesh.normals.append(n_vec.z)
+                    if has_tangents:
+                        var tx = tangents.float_value(binary, vertex, 0)
+                        var ty = tangents.float_value(binary, vertex, 1)
+                        var tz = tangents.float_value(binary, vertex, 2)
+                        var tw_raw = tangents.float_value(binary, vertex, 3)
+                        var t_vec = Vec3(tx, ty, tz)
+                        var t_len2 = t_vec.length_squared()
+                        if isfinite(t_len2) and t_len2 > Float32(1.0e-12):
+                            t_vec = t_vec.normalized()
+                        else:
+                            t_vec = Vec3(Float32(1.0), Float32(0.0), Float32(0.0))
+                        mesh.tangents.append(t_vec.x)
+                        mesh.tangents.append(t_vec.y)
+                        mesh.tangents.append(t_vec.z)
+                        mesh.tangents.append(Float32(-1.0) if tw_raw < Float32(0.0) else Float32(1.0))
+                    mesh.texcoords.append(uv.float_value(binary, vertex, 0) if uv.valid else 0.0)
+                    mesh.texcoords.append(uv.float_value(binary, vertex, 1) if uv.valid else 0.0)
+                    if has_uv1:
+                        mesh.texcoords1.append(uv1.float_value(binary, vertex, 0))
+                        mesh.texcoords1.append(uv1.float_value(binary, vertex, 1))
+                    if colors.valid:
+                        mesh.colors.append(_float_to_u8(Float64(colors.float_value(binary, vertex, 0))))
+                        mesh.colors.append(_float_to_u8(Float64(colors.float_value(binary, vertex, 1))))
+                        mesh.colors.append(_float_to_u8(Float64(colors.float_value(binary, vertex, 2))))
+                        mesh.colors.append(_float_to_u8(Float64(colors.float_value(binary, vertex, 3))) if colors.components > 3 else 255)
+                    else:
+                        mesh.colors.append(255)
+                        mesh.colors.append(255)
+                        mesh.colors.append(255)
+                        mesh.colors.append(255)
+                var targets = document.object_get(primitive, "targets")
+                for target_index in range(document.array_size(targets)):
+                    var target = document.at(targets, target_index)
+                    var position_key = document.object_get(target, "POSITION")
+                    var normal_key = document.object_get(target, "NORMAL")
+                    var delta = load_accessor(document, document.integer(position_key, -1), len(binary))
+                    var normal = load_accessor(document, document.integer(normal_key, -1), len(binary))
+                    if not delta.valid and not normal.valid:
+                        return NativeModel()
+                    if position_key >= 0 and (not delta.valid or delta.count != positions.count or delta.components != 3):
+                        return NativeModel()
+                    if normal_key >= 0 and (not normal.valid or normal.count != positions.count or normal.components != 3):
+                        return NativeModel()
+                    for index in range(positions.count * 3):
+                        mesh.morph_positions.append(delta.float_value(binary, index // 3, index % 3) if delta.valid else 0)
+                        mesh.morph_normals.append(normal.float_value(binary, index // 3, index % 3) if normal.valid else 0)
+                    mesh.morph_count += 1
+                var indices_node = document.object_get(primitive, "indices")
+                var indices = load_accessor(document, document.integer(indices_node, -1), len(binary))
+                if indices.valid:
+                    if indices.component_type != 5121 and indices.component_type != 5123 and indices.component_type != 5125:
+                        return NativeModel()
+                    mesh.indices.reserve(indices.count)
+                    for index in range(indices.count):
+                        var vi = indices.unsigned_value(binary, index)
+                        if vi < 0 or vi >= positions.count:
+                            return NativeModel()
+                        mesh.indices.append(vi)
+                elif indices_node >= 0:
+                    return NativeModel()
+                else:
+                    mesh.indices.reserve(positions.count)
+                    for index in range(positions.count):
+                        mesh.indices.append(index)
             if not has_normals:
                 _compute_flat_normals(mesh)
             var material = document.at(materials, document.integer(document.object_get(primitive, "material"), -1))
@@ -672,7 +1242,7 @@ def parse_native_glb(file: List[UInt8], source_path: String = "") -> NativeModel
                         mesh.sheen_roughness = _clamp_f32_range(document.number(document.object_get(sheen_ext, "sheenRoughnessFactor"), 0.0), Float32(0.0), Float32(1.0), Float32(0.0))
                 var infos: Array[Int, 5] = [base_texture, norm_texture, mr_texture, em_texture, occ_texture]
                 try:
-                    bake_texture_transforms(document, infos, mesh, uv.valid, has_uv1)
+                    bake_texture_transforms(document, infos, mesh, uv_valid, has_uv1)
                 except err:
                     print("[Flint glTF]", source_path, "KHR_texture_transform on mesh", mesh_index,
                           "primitive", primitive_index, err)
@@ -691,8 +1261,9 @@ def parse_native_glb(file: List[UInt8], source_path: String = "") -> NativeModel
                         print("[Flint glTF]", source_path, "Missing texture", texture_indices[slot], "on mesh", mesh_index, "primitive", primitive_index)
                         return NativeModel()
                     var coord = coordinates[slot]
-                    if not ((coord == 0 and len(mesh.texcoords) == positions.count * 2) or
-                            (coord == 1 and len(mesh.texcoords1) == positions.count * 2)):
+                    var vc_uv = mesh.vertex_count()
+                    if not ((coord == 0 and len(mesh.texcoords) == vc_uv * 2) or
+                            (coord == 1 and len(mesh.texcoords1) == vc_uv * 2)):
                         print("[Flint glTF]", source_path, "Unsupported or missing TEXCOORD_" + String(coord),
                               "on mesh", mesh_index, "primitive", primitive_index)
                         return NativeModel()

@@ -8,6 +8,7 @@ from flint.assets.flpk_v3 import (
     TEX_FMT_BC7_UNORM, decode_texture_tail_slab, mip_to_sub_id,
 )
 from flint.assets.glb_native import load_native_glb, parse_native_glb
+from flint.assets.city_gis import parse_b3dm_glb_payload
 from flint.assets.model import NativeModel
 from flint.assets.hdr_image import HdrImage, decode_hdr_or_exr
 from flint.assets.jpeg import decode_image_auto
@@ -36,14 +37,40 @@ def packed_model_entry(server: AssetServer, path: String) -> Tuple[Int, Int]:
     return (loc[0], source) if source >= 0 else (-1, -1)
 
 
+def _decode_b3dm_model(bytes: List[UInt8], path: String) -> NativeModel:
+    var parsed = parse_b3dm_glb_payload(bytes, path)
+    if not parsed[0]:
+        return NativeModel()
+    return parsed[1].copy()
+
+
+def read_sketch_bytes(
+    path: String, server: Optional[Pointer[AssetServer, ImmutAnyOrigin]], mut asset_files: SketchAssetFiles,
+) -> List[UInt8]:
+    """Read raw asset bytes from mounted `.flpk` archives or track and read loose files."""
+    if server:
+        ref srv = server.value()[]
+        var loc = packed_entry(srv, path, 0)
+        if loc[0] >= 0:
+            return srv.mounts[loc[0]].read_entry_bytes(loc[1])
+    asset_files.track(path)
+    return read_bytes(path)
+
+
 def read_sketch_model(
     path: String, server: Optional[Pointer[AssetServer, ImmutAnyOrigin]], mut dependencies: List[String],
 ) -> NativeModel:
+    var is_b3dm = path.lower().endswith(".b3dm")
     if server:
         ref srv = server.value()[]
         var loc = packed_model_entry(srv, path)
         if loc[0] >= 0:
-            return parse_native_glb(srv.mounts[loc[0]].read_entry_bytes(loc[1]), path)
+            var payload = srv.mounts[loc[0]].read_entry_bytes(loc[1])
+            if is_b3dm:
+                return _decode_b3dm_model(payload, path)
+            return parse_native_glb(payload, path)
+    if is_b3dm:
+        return _decode_b3dm_model(read_bytes(path), path)
     return load_native_glb(path, dependencies)
 
 
@@ -102,12 +129,18 @@ struct SketchAssetFiles(Movable):
             self.loose[path] = stamp
             var valid = False
             if stamp[0] > 0:
+                var lower_path = path.lower()
                 if path in self.model_paths:
                     var files = List[String]()
-                    valid = load_native_glb(path, files).loaded()
+                    if lower_path.endswith(".b3dm"):
+                        valid = _decode_b3dm_model(read_bytes(path), path).loaded()
+                    else:
+                        valid = load_native_glb(path, files).loaded()
                     self.track_dependencies(path, files)
-                elif path.lower().endswith(".hdr") or path.lower().endswith(".exr"):
+                elif lower_path.endswith(".hdr") or lower_path.endswith(".exr"):
                     valid = decode_hdr_or_exr(read_bytes(path)).valid
+                elif lower_path.endswith(".ply") or lower_path.endswith(".splat") or lower_path.endswith(".spz"):
+                    valid = len(read_bytes(path)) > 0
                 else:
                     valid = decode_image_auto(read_bytes(path), 4096).valid
             if valid:

@@ -26,9 +26,27 @@ from flint.app import (
 )
 from flint.app.game_runtime import GamePresentPlugin, GamePresentStateResource
 from flint.app.window_plugin import WindowPlugin, WindowStateResource
+from flint.anim.pose import decompose_trs
+from flint.assets.city_gis import (
+    TILESET_REFINE_ADD,
+    TILESET_REFINE_REPLACE,
+    TilesetTree,
+    ecef_to_enu_pos,
+    load_3dtiles_tileset,
+    parse_b3dm_glb_payload,
+    parse_b3dm_glb_payload_ex,
+    parse_b3dm_glb_payload_with_origin,
+    parse_b3dm_glb_payload_with_origin_ex,
+    select_3dtiles_sse,
+    select_3dtiles_sse_report,
+    tileset_ecef_transform_to_enu_mat4,
+)
+from flint.assets.glb_native import parse_native_glb
 from flint.assets.jpeg import decode_image_auto
 from flint.assets.json import parse_json
 from flint.assets.json_write import json_quote, json_text
+from flint.assets.model import NativeMesh, NativeModel
+from flint.assets.virtual_mesh_pack import parse_flvm_toc_from_file
 from flint.platform.os import (
     env_value,
     file_size,
@@ -41,7 +59,8 @@ from flint.platform.os import (
 from flint.audio.biome_soundscape import BiomeWeatherState
 from flint.audio.server import AudioReactiveTelemetry, AudioServer, BUS_MUSIC
 from flint.assets.server import AssetServer
-from flint.sketch._assets import SketchAssetFiles, packed_entry, packed_model_entry
+from flint.sketch._assets import SketchAssetFiles, packed_entry, packed_model_entry, read_sketch_bytes
+from flint.render.aaa_3dgs import GaussianSplat3D, compute_3dgs_bounds, parse_3dgs_auto
 from flint.render.aaa_bsdf import AAA_MAT_MAX_TEX_ID
 from flint.render.aaa_foliage_field import (
     DecalNormalBlendDesc,
@@ -55,14 +74,17 @@ from flint.sketch._models import ModelInstance, ModelSkin, StageModels, node_tra
 from flint.assets.model import NativeMesh
 from flint.sketch.camera import StageCamera
 from flint.render.shader_dsl import ShaderParamBlock
+from flint.render.shader_transpile import emit_image_effect_glsl_es300, emit_image_effect_wgsl
 from flint.render.sketch_effects import (
     CameraFeed,
     ImageEffectFn,
     ImageEffectInputs,
     StylizedLookdevConfig,
     compile_image_effect,
+    compile_image_effect_ir,
 )
 from flint.camera.rig import CAM_MODE_ORBIT_FOLLOW, CameraRig
+from flint.camera.spline_sequencer import DroneKeyframe, DroneSplinePath, evaluate_drone_spline
 from flint.core.detmath import PI, det_atan2, det_cos, det_sin
 from flint.core.jobs import JobPool
 from flint.core.math import Mat4, Quat, Vec3
@@ -110,6 +132,7 @@ from flint.render.aaa_post_tsr import (
 from flint.render.plugin import (
     CameraComponent,
     EnvironmentComponent,
+    GaussianSplatComponent,
     MeshRendererComponent,
     PointLightComponent,
     RenderPlugin,
@@ -137,6 +160,7 @@ from flint.render.stage_material import (
     stage_material_signature,
 )
 from flint.render.surface_shader import SurfaceShader
+from flint.render.virtual_mesh_stream import VirtualCamera, VirtualMeshStreamer
 from flint.sketch.objects import StageHit, StageObjects, hit_mesh, local_euler_degrees, within_pick_bounds
 from flint.scene.transform_hierarchy import (
     Children, clear_parent, collect_subtree, despawn_recursive,
@@ -162,6 +186,7 @@ from flint.sketch.stage_camera import (
     sync_camera_to_world_and_render,
 )
 from flint.sketch.stage_capture import (
+    StageCaptureContextResource,
     TurntableConfig,
     capture_turntable_frames,
     detect_cli_and_headless,
@@ -481,6 +506,132 @@ struct _StageParticleEntry(Copyable, Movable):
     var first_emit: Bool
 
 
+@fieldwise_init
+struct StageStreamingStats(Copyable, Movable):
+    var tileset_count: Int
+    var virtual_mesh_count: Int
+    var resident_tile_count: Int
+    var resident_cluster_count: Int
+    var total_tile_loads: Int
+    var total_tile_evictions: Int
+    var total_cluster_loads: Int
+    var total_cluster_evictions: Int
+    var bytes_resident: Int
+    var active_draw_meshes: Int
+    var last_cut_frame: Int
+
+    def __init__(out self):
+        self.tileset_count = 0
+        self.virtual_mesh_count = 0
+        self.resident_tile_count = 0
+        self.resident_cluster_count = 0
+        self.total_tile_loads = 0
+        self.total_tile_evictions = 0
+        self.total_cluster_loads = 0
+        self.total_cluster_evictions = 0
+        self.bytes_resident = 0
+        self.active_draw_meshes = 0
+        self.last_cut_frame = 0
+
+
+struct _ResidentTileGpu(Copyable, Movable):
+    var node_id: Int
+    var uri: String
+    var entity_handles: List[Entity]
+    var mesh_ids: List[Int]
+    var material_ids: List[Int]
+    var bindless_slots: List[Int]
+    var byte_size: Int
+    var last_used_frame: Int
+
+    def __init__(out self, node_id: Int = -1, uri: String = "", byte_size: Int = 0, last_used_frame: Int = 0):
+        self.node_id = node_id
+        self.uri = uri
+        self.entity_handles = List[Entity]()
+        self.mesh_ids = List[Int]()
+        self.material_ids = List[Int]()
+        self.bindless_slots = List[Int]()
+        self.byte_size = byte_size
+        self.last_used_frame = last_used_frame
+
+
+struct _TilesetStreamEntry(Copyable, Movable):
+    var handle_id: Int
+    var tileset_path: String
+    var sse_threshold_px: Float32
+    var max_resident_tiles: Int
+    var tree: TilesetTree
+    var anchor_entity: Entity
+    var resident_mask: List[Bool]
+    var resident_tiles: List[_ResidentTileGpu]
+    var total_loads: Int
+    var total_evictions: Int
+    var bytes_resident: Int
+    var dirty: Bool
+
+    def __init__(
+        out self,
+        handle_id: Int,
+        tileset_path: String,
+        sse_threshold_px: Float32,
+        max_resident_tiles: Int,
+        var tree: TilesetTree,
+        anchor_entity: Entity,
+    ):
+        self.handle_id = handle_id
+        self.tileset_path = tileset_path
+        self.sse_threshold_px = sse_threshold_px
+        self.max_resident_tiles = max(1, max_resident_tiles)
+        var n_nodes = len(tree.nodes)
+        self.tree = tree^
+        self.anchor_entity = anchor_entity
+        self.resident_mask = List[Bool](length=n_nodes, fill=False)
+        self.resident_tiles = List[_ResidentTileGpu]()
+        self.total_loads = 0
+        self.total_evictions = 0
+        self.bytes_resident = 0
+        self.dirty = True
+
+
+@fieldwise_init
+struct _ResidentClusterEntity(Copyable, Movable):
+    var toc_idx: Int
+    var mesh_id: Int
+    var entity: Entity
+
+
+struct _VirtualMeshStreamEntry(Copyable, Movable):
+    var handle_id: Int
+    var flvm_path: String
+    var budget_bytes: Int
+    var error_threshold_px: Float32
+    var mat_id: Int
+    var anchor_entity: Entity
+    var streamer: VirtualMeshStreamer
+    var active_entities: List[_ResidentClusterEntity]
+    var dirty: Bool
+
+    def __init__(
+        out self,
+        handle_id: Int,
+        flvm_path: String,
+        budget_bytes: Int,
+        error_threshold_px: Float32,
+        mat_id: Int,
+        anchor_entity: Entity,
+        var streamer: VirtualMeshStreamer,
+    ):
+        self.handle_id = handle_id
+        self.flvm_path = flvm_path
+        self.budget_bytes = budget_bytes
+        self.error_threshold_px = error_threshold_px
+        self.mat_id = mat_id
+        self.anchor_entity = anchor_entity
+        self.streamer = streamer^
+        self.active_entities = List[_ResidentClusterEntity]()
+        self.dirty = True
+
+
 struct StageStateResource(Resource, Movable):
     """Heap-allocated resource in `EngineApp.resources` owning all move-safe `Stage3D` scene & camera state."""
     comptime RESOURCE_ID: UInt64 = comp_hash64("flint.sketch.StageStateResource")
@@ -509,9 +660,23 @@ struct StageStateResource(Resource, Movable):
     var cam_exposure: Float32
     var camera_entity: Entity
     var camera_explicitly_set: Bool
+    var camera_spline_active: Bool
+    var camera_spline_path: DroneSplinePath
+    var camera_spline_duration_s: Float32
+    var camera_spline_loop: Bool
+    var camera_spline_elapsed: Float32
     var env_entity: Entity
     var environment_probe: BakedIblEnvironment
     var probe_revision: Int
+    var hdri_active: Bool
+    var hdri_rotation_deg: Float32
+    var hdri_intensity: Float32
+    var hdri_show_background: Bool
+    var clouds_explicitly_set: Bool
+    var cloud_coverage: Float32
+    var cloud_wind_velocity: Vec3
+    var cloud_wind_offset: Vec3
+    var cloud_altitude_km: Float32
     var active_mood: String
     var sun_az_deg: Float32
     var sun_el_deg: Float32
@@ -526,6 +691,16 @@ struct StageStateResource(Resource, Movable):
     var shot_written: Bool
     var state_i64: Dict[String, Int64]
     var state_blob: List[UInt8]
+    var tilesets: List[_TilesetStreamEntry]
+    var virtual_meshes: List[_VirtualMeshStreamEntry]
+    var next_stream_handle: Int
+    var last_stream_cam_pos: Vec3
+    var last_stream_cam_target: Vec3
+    var last_stream_fov_y: Float32
+    var last_stream_vp_h: Int
+    var has_streamed_once: Bool
+    var stream_dirty: Bool
+    var stream_cut_frame: Int
 
     def __init__(
         out self,
@@ -568,9 +743,23 @@ struct StageStateResource(Resource, Movable):
         self.cam_exposure = Float32(1.0)
         self.camera_entity = NULL_ENTITY
         self.camera_explicitly_set = False
+        self.camera_spline_active = False
+        self.camera_spline_path = DroneSplinePath()
+        self.camera_spline_duration_s = Float32(10.0)
+        self.camera_spline_loop = True
+        self.camera_spline_elapsed = Float32(0.0)
         self.env_entity = NULL_ENTITY
         self.environment_probe = BakedIblEnvironment()
         self.probe_revision = 0
+        self.hdri_active = False
+        self.hdri_rotation_deg = Float32(0.0)
+        self.hdri_intensity = Float32(1.0)
+        self.hdri_show_background = True
+        self.clouds_explicitly_set = False
+        self.cloud_coverage = Float32(0.0)
+        self.cloud_wind_velocity = Vec3(0.0, 0.0, 0.0)
+        self.cloud_wind_offset = Vec3(0.0, 0.0, 0.0)
+        self.cloud_altitude_km = Float32(1.8)
         self.active_mood = String("golden_hour")
         self.sun_az_deg = Float32(27.35)
         self.sun_el_deg = Float32(12.6)
@@ -585,6 +774,16 @@ struct StageStateResource(Resource, Movable):
         self.shot_written = False
         self.state_i64 = Dict[String, Int64]()
         self.state_blob = List[UInt8]()
+        self.tilesets = List[_TilesetStreamEntry]()
+        self.virtual_meshes = List[_VirtualMeshStreamEntry]()
+        self.next_stream_handle = 1
+        self.last_stream_cam_pos = Vec3()
+        self.last_stream_cam_target = Vec3()
+        self.last_stream_fov_y = Float32(0.0)
+        self.last_stream_vp_h = 0
+        self.has_streamed_once = False
+        self.stream_dirty = False
+        self.stream_cut_frame = 0
 
 
 def _sys_stage_sanitize_transforms(
@@ -863,6 +1062,681 @@ def _stage_frame_dispatch(addr: Int):
     stage._sync_time_to_renderer()
 
 
+def _stage_prepare_shutter_substep(addr: Int, sub_dt: Float32):
+    ref stage = Pointer[Stage3D, MutAnyOrigin](unsafe_from_address=addr)[]
+    var st_opt = stage.app.resources.get_ptr_mut[StageStateResource]()
+    if not st_opt:
+        return
+    ref st = st_opt.value()[unsafe_offset=0]
+    var safe_sub = sub_dt if (isfinite(sub_dt) and sub_dt > Float32(0.0)) else Float32(0.0)
+    var next_time_64 = Float64(stage.time_sec if isfinite(stage.time_sec) else Float32(0.0)) + Float64(safe_sub)
+    if not isfinite(next_time_64) or next_time_64 > 1.0e12:
+        next_time_64 = 1.0e12
+    stage.dt = safe_sub
+    stage.time_sec = Float32(next_time_64)
+    st.dt = safe_sub
+    st.time_sec = stage.time_sec
+    if stage._has_frame_cb:
+        st.frame_context = addr
+        st.frame_dispatch = _stage_frame_dispatch
+    stage._advance_cloud_wind(safe_sub)
+    stage._sync_time_to_renderer()
+
+
+def _collect_unique_slot(mut dst: List[Int], slot: Int):
+    if slot < 0 or slot >= AAA_MAX_BINDLESS:
+        return
+    for i in range(len(dst)):
+        if dst[i] == slot:
+            return
+    dst.append(slot)
+
+
+def _collect_unique_id(mut dst: List[Int], id_val: Int):
+    if id_val < 0:
+        return
+    for i in range(len(dst)):
+        if dst[i] == id_val:
+            return
+    dst.append(id_val)
+
+
+def _evict_resident_tile(
+    mut ts: _TilesetStreamEntry,
+    idx: Int,
+    mut world: World,
+    mut renderer: ScalableRenderer,
+):
+    if idx < 0 or idx >= len(ts.resident_tiles):
+        return
+    var tile = ts.resident_tiles.pop(idx)
+    for ei in range(len(tile.entity_handles)):
+        var e = tile.entity_handles[ei]
+        if world.is_alive(e):
+            _ = despawn_recursive(world, e)
+    for mi in range(len(tile.mesh_ids)):
+        _ = renderer.remove_mesh(tile.mesh_ids[mi])
+    for mi in range(len(tile.material_ids)):
+        _ = renderer.remove_material(tile.material_ids[mi])
+    for si in range(len(tile.bindless_slots)):
+        _ = renderer.evict_bindless_texture_slot(tile.bindless_slots[si])
+    if tile.node_id >= 0 and tile.node_id < len(ts.resident_mask):
+        ts.resident_mask[tile.node_id] = False
+    ts.bytes_resident = max(0, ts.bytes_resident - tile.byte_size)
+    ts.total_evictions += 1
+
+
+def _tile_root_local_transform(ts: _TilesetStreamEntry, nid: Int, applied_rtc: Bool) -> LocalTransform:
+    if nid < 0 or nid >= len(ts.tree.nodes):
+        return LocalTransform()
+    ref node = ts.tree.nodes[nid]
+    if applied_rtc or len(node.transform_f64) != 16:
+        return LocalTransform()
+    ref tf = node.transform_f64
+    if ts.tree.has_geo_origin:
+        var tx = tf[12]
+        var ty = tf[13]
+        var tz = tf[14]
+        if sqrt(tx * tx + ty * ty + tz * tz) > 1.0e6:
+            var m_enu = tileset_ecef_transform_to_enu_mat4(
+                tf, ts.tree.origin_lat, ts.tree.origin_lon, ts.tree.origin_alt
+            )
+            var trs_enu = decompose_trs(m_enu)
+            return LocalTransform(trs_enu[0], trs_enu[1], trs_enu[2])
+    var m = Mat4()
+    for i in range(16):
+        m.values[i] = Float32(tf[i])
+    var trs = decompose_trs(m)
+    return LocalTransform(trs[0], trs[1], trs[2])
+
+
+def _load_and_spawn_tile(
+    mut ts: _TilesetStreamEntry,
+    nid: Int,
+    cut_frame: Int,
+    mut world: World,
+    mut renderer: ScalableRenderer,
+) -> Bool:
+    if nid < 0 or nid >= len(ts.tree.nodes):
+        return False
+    var uri = ts.tree.nodes[nid].resolved_uri
+    if uri.byte_length() == 0:
+        return False
+    var raw = read_bytes(uri)
+    if len(raw) == 0:
+        return False
+
+    var is_b3dm = (len(raw) >= 4 and raw[0] == 98 and raw[1] == 51 and raw[2] == 100 and raw[3] == 109) or uri.lower().endswith(".b3dm")
+    var mdl = NativeModel()
+    var ok: Bool
+    var applied_rtc = False
+    if is_b3dm:
+        var parsed = (
+            parse_b3dm_glb_payload_with_origin_ex(
+                raw, ts.tree.origin_lat, ts.tree.origin_lon, ts.tree.origin_alt, uri
+            )
+            if ts.tree.has_geo_origin
+            else parse_b3dm_glb_payload_ex(raw, uri)
+        )
+        ok = parsed[0]
+        if ok:
+            mdl = parsed[1].copy()
+            applied_rtc = parsed[4]
+    else:
+        mdl = parse_native_glb(raw, uri)
+        ok = len(mdl.meshes) > 0
+    if not ok or len(mdl.meshes) == 0:
+        return False
+
+    mdl.ensure_topology()
+    var uploaded = renderer.upload_native_model(mdl, build_lods=True)
+    if len(uploaded.mesh_entries) == 0:
+        for mi in range(len(uploaded.material_ids)):
+            _ = renderer.remove_material(uploaded.material_ids[mi])
+        return False
+
+    var tile = _ResidentTileGpu(nid, uri, len(raw), cut_frame)
+    for i in range(len(uploaded.mesh_entries)):
+        if uploaded.mesh_entries[i].mesh_id >= 0:
+            _collect_unique_id(tile.mesh_ids, uploaded.mesh_entries[i].mesh_id)
+    for i in range(len(uploaded.albedo_bindless_slots)):
+        _collect_unique_slot(tile.bindless_slots, uploaded.albedo_bindless_slots[i])
+    for i in range(len(uploaded.normal_bindless_slots)):
+        _collect_unique_slot(tile.bindless_slots, uploaded.normal_bindless_slots[i])
+    for i in range(len(uploaded.orm_bindless_slots)):
+        _collect_unique_slot(tile.bindless_slots, uploaded.orm_bindless_slots[i])
+    for i in range(len(uploaded.emissive_bindless_slots)):
+        _collect_unique_slot(tile.bindless_slots, uploaded.emissive_bindless_slots[i])
+    for i in range(len(uploaded.material_ids)):
+        var mid = uploaded.material_ids[i]
+        _collect_unique_id(tile.material_ids, mid)
+        if mid >= 0 and mid < len(renderer.materials):
+            ref ma = renderer.materials[mid]
+            _collect_unique_slot(tile.bindless_slots, Int(ma.albedo_slot))
+            _collect_unique_slot(tile.bindless_slots, Int(ma.normal_slot))
+            _collect_unique_slot(tile.bindless_slots, Int(ma.orm_slot))
+            _collect_unique_slot(tile.bindless_slots, Int(ma.emissive_slot))
+
+    var root_lt = _tile_root_local_transform(ts, nid, applied_rtc)
+    var root_ent = world.spawn()
+    _ = world.insert[LocalTransform](root_ent, root_lt)
+    _ = world.insert[GlobalTransform](root_ent, GlobalTransform.from_local(root_lt))
+    tile.entity_handles.append(root_ent)
+
+    if len(mdl.nodes) > 0 and len(mdl.topo_order) > 0:
+        var node_ents = List[Entity](length=len(mdl.nodes), fill=NULL_ENTITY)
+        for ti in range(len(mdl.topo_order)):
+            var ni = mdl.topo_order[ti]
+            ref mnode = mdl.nodes[ni]
+            var p_idx = mdl.parents[ni] if ni < len(mdl.parents) else -1
+            var p_ent = root_ent
+            if p_idx >= 0 and p_idx < len(node_ents) and not node_ents[p_idx].is_null():
+                p_ent = node_ents[p_idx]
+            var nlt = node_transform(mnode)
+            var ne = world.spawn()
+            _ = world.insert[LocalTransform](ne, nlt)
+            _ = world.insert[GlobalTransform](ne, GlobalTransform.from_local(nlt))
+            _ = set_parent(world, ne, p_ent)
+            node_ents[ni] = ne
+            tile.entity_handles.append(ne)
+            for p in range(len(mnode.mesh_indices)):
+                var mi = mnode.mesh_indices[p]
+                if mi < 0 or mi >= len(uploaded.mesh_entries) or mi >= len(uploaded.material_ids):
+                    continue
+                var mesh_id = uploaded.mesh_entries[mi].mesh_id
+                var mat_id = uploaded.material_ids[mi]
+                if mesh_id < 0:
+                    continue
+                var prim_ent = ne
+                if p > 0:
+                    prim_ent = world.spawn()
+                    _ = world.insert[LocalTransform](prim_ent, LocalTransform())
+                    _ = world.insert[GlobalTransform](prim_ent, GlobalTransform.from_local(LocalTransform()))
+                    _ = set_parent(world, prim_ent, ne)
+                    tile.entity_handles.append(prim_ent)
+                _ = world.insert[MeshRendererComponent](
+                    prim_ent, MeshRendererComponent(mesh_id=mesh_id, material_id=mat_id, cast_shadows=True, visible=True)
+                )
+    else:
+        for mi in range(len(uploaded.mesh_entries)):
+            var mesh_id = uploaded.mesh_entries[mi].mesh_id
+            var mat_id = uploaded.material_ids[mi] if mi < len(uploaded.material_ids) else 0
+            if mesh_id < 0:
+                continue
+            var pe = world.spawn()
+            _ = world.insert[LocalTransform](pe, LocalTransform())
+            _ = world.insert[GlobalTransform](pe, GlobalTransform.from_local(LocalTransform()))
+            _ = set_parent(world, pe, root_ent)
+            _ = world.insert[MeshRendererComponent](
+                pe, MeshRendererComponent(mesh_id=mesh_id, material_id=mat_id, cast_shadows=True, visible=True)
+            )
+            tile.entity_handles.append(pe)
+
+    ts.resident_mask[nid] = True
+    ts.bytes_resident += tile.byte_size
+    ts.total_loads += 1
+    ts.resident_tiles.append(tile^)
+    return True
+
+
+def _update_tileset_stream(
+    mut ts: _TilesetStreamEntry,
+    cam_pos: Vec3,
+    fov_y_rad: Float32,
+    vp_h: Int,
+    cut_frame: Int,
+    mut world: World,
+    mut renderer: ScalableRenderer,
+):
+    if not ts.tree.valid:
+        return
+    var ideal = select_3dtiles_sse(ts.tree, cam_pos, fov_y_rad, vp_h, ts.sse_threshold_px)
+
+    # Prioritize ideal SSE selections by highest SSE (tie-break closest distance) and cap to max_resident_tiles
+    var n_act = len(ideal)
+    var order = List[Int](capacity=n_act)
+    for i in range(n_act):
+        order.append(i)
+    for i in range(1, n_act):
+        var key_i = order[i]
+        var j = i - 1
+        while j >= 0:
+            ref a = ideal[order[j]]
+            ref b = ideal[key_i]
+            if b.sse_px > a.sse_px or (b.sse_px == a.sse_px and b.distance_m < a.distance_m):
+                order[j + 1] = order[j]
+                j -= 1
+            else:
+                break
+        order[j + 1] = key_i
+
+    var cap = max(1, ts.max_resident_tiles)
+    var n_nodes = len(ts.tree.nodes)
+    var in_ideal = List[Bool](length=n_nodes, fill=False)
+    var ideal_unique = List[Int]()
+    var node_sse = List[Float32](length=n_nodes, fill=Float32(0.0))
+    for i in range(n_act):
+        var nid = ideal[order[i]].node_id
+        if nid >= 0 and nid < n_nodes:
+            if ideal[order[i]].sse_px > node_sse[nid]:
+                node_sse[nid] = ideal[order[i]].sse_px
+            if not in_ideal[nid]:
+                in_ideal[nid] = True
+                ideal_unique.append(nid)
+
+    var desired = List[Int]()
+    var in_desired = List[Bool](length=n_nodes, fill=False)
+    for i in range(min(cap, len(ideal_unique))):
+        var nid = ideal_unique[i]
+        desired.append(nid)
+        in_desired[nid] = True
+
+    # If cap truncated ideal selections, never split a REPLACE sibling group: collapse
+    # partial REPLACE descendants back to their renderable REPLACE fallback parent.
+    # Also collapse the lowest-SSE multi-descendant REPLACE group in `desired` when
+    # empty-content REPLACE containers otherwise starve uncovered subtrees.
+    if len(ideal_unique) > cap and n_nodes > 0:
+        var changed = True
+        var iters = 0
+        var max_iters = n_nodes * 2 + 16
+        while changed and iters < max_iters:
+            changed = False
+            iters += 1
+            for ii in range(len(ideal_unique)):
+                var u = ideal_unique[ii]
+                var covered = in_desired[u]
+                if not covered:
+                    var walk = ts.tree.nodes[u].parent
+                    var w_steps = 0
+                    while walk >= 0 and walk < n_nodes and w_steps < n_nodes:
+                        if in_desired[walk] and ts.tree.nodes[walk].refine == TILESET_REFINE_REPLACE:
+                            covered = True
+                            break
+                        walk = ts.tree.nodes[walk].parent
+                        w_steps += 1
+                if covered:
+                    continue
+
+                var fb = ts.tree.nodes[u].parent
+                var fb_steps = 0
+                while fb >= 0 and fb < n_nodes and fb_steps < n_nodes:
+                    ref fnode = ts.tree.nodes[fb]
+                    if (
+                        fnode.refine == TILESET_REFINE_REPLACE
+                        and fnode.has_content
+                        and not fnode.is_external_tileset
+                    ):
+                        var has_desc = False
+                        for di in range(len(desired)):
+                            var dp = ts.tree.nodes[desired[di]].parent
+                            var d_steps = 0
+                            while dp >= 0 and dp < n_nodes and d_steps < n_nodes:
+                                if dp == fb:
+                                    has_desc = True
+                                    break
+                                dp = ts.tree.nodes[dp].parent
+                                d_steps += 1
+                            if has_desc:
+                                break
+                        if has_desc:
+                            var max_desc_sse = node_sse[fb]
+                            for di in range(len(desired) - 1, -1, -1):
+                                var d = desired[di]
+                                var is_desc = False
+                                var dp = ts.tree.nodes[d].parent
+                                var d_steps = 0
+                                while dp >= 0 and dp < n_nodes and d_steps < n_nodes:
+                                    if dp == fb:
+                                        is_desc = True
+                                        break
+                                    dp = ts.tree.nodes[dp].parent
+                                    d_steps += 1
+                                if is_desc:
+                                    if node_sse[d] > max_desc_sse:
+                                        max_desc_sse = node_sse[d]
+                                    in_desired[d] = False
+                                    _ = desired.pop(di)
+                            node_sse[fb] = max_desc_sse
+                            if not in_desired[fb]:
+                                desired.append(fb)
+                                in_desired[fb] = True
+                            changed = True
+                            break
+                    fb = fnode.parent
+                    fb_steps += 1
+                if changed:
+                    break
+
+                # No renderable REPLACE ancestor of `u` currently has descendants in `desired`.
+                # Find the lowest renderable REPLACE ancestor of `u` (or `u` itself) to cover `u`'s subtree.
+                var target_fb = u
+                var anc = ts.tree.nodes[u].parent
+                var a_steps = 0
+                while anc >= 0 and anc < n_nodes and a_steps < n_nodes:
+                    ref anode = ts.tree.nodes[anc]
+                    if (
+                        anode.refine == TILESET_REFINE_REPLACE
+                        and anode.has_content
+                        and not anode.is_external_tileset
+                    ):
+                        target_fb = anc
+                        break
+                    anc = anode.parent
+                    a_steps += 1
+
+                if len(desired) >= cap:
+                    var desc_counts = List[Int](length=n_nodes, fill=0)
+                    var group_max_sse = List[Float32](length=n_nodes, fill=Float32(-1.0))
+                    for di in range(len(desired)):
+                        var d = desired[di]
+                        var d_sse = node_sse[d]
+                        var dp = ts.tree.nodes[d].parent
+                        var d_steps = 0
+                        while dp >= 0 and dp < n_nodes and d_steps < n_nodes:
+                            ref pnode = ts.tree.nodes[dp]
+                            if (
+                                pnode.refine == TILESET_REFINE_REPLACE
+                                and pnode.has_content
+                                and not pnode.is_external_tileset
+                                and not in_desired[dp]
+                            ):
+                                desc_counts[dp] += 1
+                                if d_sse > group_max_sse[dp]:
+                                    group_max_sse[dp] = d_sse
+                            dp = pnode.parent
+                            d_steps += 1
+
+                    var col_fb = -1
+                    var best_sse = Float32(1.0e30)
+                    var best_depth = -1
+                    for nid in range(n_nodes):
+                        if desc_counts[nid] >= 2:
+                            var gsse = group_max_sse[nid]
+                            var gdepth = ts.tree.nodes[nid].depth
+                            if (
+                                col_fb < 0
+                                or gsse < best_sse
+                                or (gsse == best_sse and gdepth > best_depth)
+                            ):
+                                col_fb = nid
+                                best_sse = gsse
+                                best_depth = gdepth
+
+                    if col_fb >= 0:
+                        var max_col_sse = node_sse[col_fb]
+                        for di in range(len(desired) - 1, -1, -1):
+                            var d = desired[di]
+                            var is_desc = False
+                            var dp = ts.tree.nodes[d].parent
+                            var d_steps = 0
+                            while dp >= 0 and dp < n_nodes and d_steps < n_nodes:
+                                if dp == col_fb:
+                                    is_desc = True
+                                    break
+                                dp = ts.tree.nodes[dp].parent
+                                d_steps += 1
+                            if is_desc:
+                                if node_sse[d] > max_col_sse:
+                                    max_col_sse = node_sse[d]
+                                in_desired[d] = False
+                                _ = desired.pop(di)
+                        node_sse[col_fb] = max_col_sse
+                        if not in_desired[col_fb]:
+                            desired.append(col_fb)
+                            in_desired[col_fb] = True
+                        changed = True
+
+                if len(desired) < cap and not in_desired[target_fb]:
+                    if node_sse[u] > node_sse[target_fb]:
+                        node_sse[target_fb] = node_sse[u]
+                    desired.append(target_fb)
+                    in_desired[target_fb] = True
+                    changed = True
+
+                if changed:
+                    break
+
+    var ancestor_mask = List[Bool](length=n_nodes, fill=False)
+    for di in range(len(desired)):
+        var p = ts.tree.nodes[desired[di]].parent
+        while p >= 0 and p < len(ancestor_mask) and not ancestor_mask[p]:
+            ancestor_mask[p] = True
+            p = ts.tree.nodes[p].parent
+
+    # Touch retained desired tiles & stream missing desired tiles.
+    # Only pre-evict non-desired, non-ancestor tiles before confirming the child load succeeds so
+    # REPLACE fallback parents are never evicted prematurely on a missing/corrupt child.
+    for di in range(len(desired)):
+        var nid = desired[di]
+        var found = False
+        for ri in range(len(ts.resident_tiles)):
+            if ts.resident_tiles[ri].node_id == nid:
+                ts.resident_tiles[ri].last_used_frame = cut_frame
+                found = True
+                break
+        if found:
+            continue
+        while len(ts.resident_tiles) >= cap and len(ts.resident_tiles) > 0:
+            var ev_i = -1
+            for ri in range(len(ts.resident_tiles)):
+                var r_nid = ts.resident_tiles[ri].node_id
+                var in_des = False
+                for k in range(len(desired)):
+                    if desired[k] == r_nid:
+                        in_des = True
+                        break
+                var is_anc = r_nid >= 0 and r_nid < len(ancestor_mask) and ancestor_mask[r_nid]
+                if not in_des and not is_anc:
+                    ev_i = ri
+                    break
+            if ev_i < 0:
+                break
+            _evict_resident_tile(ts, ev_i, world, renderer)
+        _ = _load_and_spawn_tile(ts, nid, cut_frame, world, renderer)
+
+    # Re-evaluate residency-aware cut (retaining ghost-bypass fallbacks if any desired child failed/exceeded cap)
+    var report = select_3dtiles_sse_report(
+        ts.tree, cam_pos, fov_y_rad, vp_h, ts.sse_threshold_px, ts.resident_mask
+    )
+    for ri in range(len(ts.resident_tiles) - 1, -1, -1):
+        var nid = ts.resident_tiles[ri].node_id
+        var keep = False
+        for di in range(len(desired)):
+            if desired[di] == nid:
+                keep = True
+                break
+        if not keep:
+            for ai in range(len(report.active)):
+                if report.active[ai].node_id == nid and report.active[ai].is_fallback:
+                    keep = True
+                    break
+        if not keep:
+            _evict_resident_tile(ts, ri, world, renderer)
+
+    # Enforce strict max_resident_tiles cap after fallback evaluation.
+    # Prioritize keeping report.active (especially is_fallback=True) over desired tiles
+    # that were popped from report.active due to an incomplete REPLACE sibling group.
+    while len(ts.resident_tiles) > cap and len(ts.resident_tiles) > 0:
+        var ev_i = -1
+        var best_tier = 99
+        var lru_f = 1 << 60
+        for ri in range(len(ts.resident_tiles)):
+            var r_nid = ts.resident_tiles[ri].node_id
+            var in_des = False
+            for k in range(len(desired)):
+                if desired[k] == r_nid:
+                    in_des = True
+                    break
+            var in_act = False
+            var is_fb = False
+            for ai in range(len(report.active)):
+                if report.active[ai].node_id == r_nid:
+                    in_act = True
+                    if report.active[ai].is_fallback:
+                        is_fb = True
+            var tier = 0
+            if is_fb:
+                tier = 3
+            elif in_act:
+                tier = 2
+            elif in_des:
+                tier = 1
+            if tier < best_tier or (tier == best_tier and ts.resident_tiles[ri].last_used_frame < lru_f):
+                best_tier = tier
+                lru_f = ts.resident_tiles[ri].last_used_frame
+                ev_i = ri
+        if ev_i < 0:
+            ev_i = 0
+        _evict_resident_tile(ts, ev_i, world, renderer)
+
+    # Drive entity visibility strictly from report.active so popped incomplete REPLACE
+    # siblings are hidden while their fallback parent is active.
+    for ri in range(len(ts.resident_tiles)):
+        var r_nid = ts.resident_tiles[ri].node_id
+        var in_act = False
+        for ai in range(len(report.active)):
+            if report.active[ai].node_id == r_nid:
+                in_act = True
+                break
+        for ei in range(len(ts.resident_tiles[ri].entity_handles)):
+            var e = ts.resident_tiles[ri].entity_handles[ei]
+            if world.is_alive(e):
+                var mr_opt = world.get_ptr_mut[MeshRendererComponent](e)
+                if mr_opt:
+                    mr_opt.value()[].visible = in_act
+    ts.dirty = False
+
+
+def _update_virtual_mesh_stream(
+    mut vm: _VirtualMeshStreamEntry,
+    cam_pos: Vec3,
+    fov_y_rad: Float32,
+    vp_h: Int,
+    mut world: World,
+    mut renderer: ScalableRenderer,
+):
+    var vcam = VirtualCamera(cam_pos, fov_y_rad, vp_h, vm.error_threshold_px)
+    var prev_loads = vm.streamer.total_loads
+    var cut = vm.streamer.update_from_file(vm.flvm_path, vcam, renderer, vm.mat_id)
+    var uploaded = vm.streamer.total_loads - prev_loads
+
+    # Despawn entities for clusters no longer in streamer.last_draw_*
+    for ai in range(len(vm.active_entities) - 1, -1, -1):
+        var ti = vm.active_entities[ai].toc_idx
+        var mid = vm.active_entities[ai].mesh_id
+        var keep = False
+        for di in range(len(vm.streamer.last_draw_toc_indices)):
+            if vm.streamer.last_draw_toc_indices[di] == ti and vm.streamer.last_draw_mesh_ids[di] == mid:
+                keep = True
+                break
+        if not keep:
+            var e = vm.active_entities[ai].entity
+            if world.is_alive(e):
+                _ = despawn_recursive(world, e)
+            _ = vm.active_entities.pop(ai)
+
+    # Spawn entities for newly active clusters
+    for di in range(len(vm.streamer.last_draw_toc_indices)):
+        var ti = vm.streamer.last_draw_toc_indices[di]
+        var mid = vm.streamer.last_draw_mesh_ids[di]
+        if mid < 0:
+            continue
+        var exists = False
+        for ai in range(len(vm.active_entities)):
+            if vm.active_entities[ai].toc_idx == ti and vm.active_entities[ai].mesh_id == mid:
+                if world.is_alive(vm.active_entities[ai].entity):
+                    exists = True
+                    break
+        if not exists:
+            var mat_id = vm.streamer.cluster_mat_ids[ti] if ti < len(vm.streamer.cluster_mat_ids) else vm.mat_id
+            var e = world.spawn()
+            _ = world.insert[LocalTransform](e, LocalTransform())
+            _ = world.insert[GlobalTransform](e, GlobalTransform.from_local(LocalTransform()))
+            _ = world.insert[MeshRendererComponent](
+                e, MeshRendererComponent(mesh_id=mid, material_id=mat_id, cast_shadows=True, visible=True)
+            )
+            vm.active_entities.append(_ResidentClusterEntity(ti, mid, e))
+    vm.dirty = uploaded > 0 and len(cut.missing_toc_indices) > 0
+
+
+def _update_stage_streaming(
+    mut world: World,
+    mut state: StageStateResource,
+    mut renderer: ScalableRenderer,
+    rstate: RenderPluginStateResource,
+):
+    if len(state.tilesets) == 0 and len(state.virtual_meshes) == 0:
+        return
+    var cam_pos = rstate.editor_camera.eye
+    var cam_tgt = rstate.editor_camera.target
+    var fov_deg = rstate.editor_camera.fov_y_deg
+    var vp_h = max(64, renderer.height)
+
+    var need_update = (not state.has_streamed_once) or state.stream_dirty
+    if not need_update:
+        if (
+            (cam_pos - state.last_stream_cam_pos).length_squared() >= Float32(1e-10)
+            or (cam_tgt - state.last_stream_cam_target).length_squared() >= Float32(1e-10)
+            or abs(fov_deg - state.last_stream_fov_y) >= Float32(1e-4)
+            or vp_h != state.last_stream_vp_h
+        ):
+            need_update = True
+        else:
+            for ti in range(len(state.tilesets)):
+                if state.tilesets[ti].dirty:
+                    need_update = True
+                    break
+            if not need_update:
+                for vi in range(len(state.virtual_meshes)):
+                    if state.virtual_meshes[vi].dirty:
+                        need_update = True
+                        break
+    if not need_update:
+        return
+
+    state.last_stream_cam_pos = cam_pos
+    state.last_stream_cam_target = cam_tgt
+    state.last_stream_fov_y = fov_deg
+    state.last_stream_vp_h = vp_h
+    state.has_streamed_once = True
+    state.stream_dirty = False
+    state.stream_cut_frame += 1
+
+    var fov_rad = fov_deg * Float32(0.017453292519943295)
+    for ti in range(len(state.tilesets)):
+        _update_tileset_stream(state.tilesets[ti], cam_pos, fov_rad, vp_h, state.stream_cut_frame, world, renderer)
+    for vi in range(len(state.virtual_meshes)):
+        _update_virtual_mesh_stream(state.virtual_meshes[vi], cam_pos, fov_rad, vp_h, world, renderer)
+
+
+def _clear_stage_streaming(
+    mut world: World,
+    mut state: StageStateResource,
+    mut renderer: ScalableRenderer,
+):
+    for ti in range(len(state.tilesets)):
+        ref ts = state.tilesets[ti]
+        for ri in range(len(ts.resident_tiles) - 1, -1, -1):
+            _evict_resident_tile(ts, ri, world, renderer)
+        if not ts.anchor_entity.is_null() and world.is_alive(ts.anchor_entity):
+            _ = despawn_recursive(world, ts.anchor_entity)
+    state.tilesets.clear()
+
+    for vi in range(len(state.virtual_meshes)):
+        ref vm = state.virtual_meshes[vi]
+        for ai in range(len(vm.active_entities)):
+            var e = vm.active_entities[ai].entity
+            if world.is_alive(e):
+                _ = despawn_recursive(world, e)
+        vm.active_entities.clear()
+        vm.streamer.shutdown(renderer)
+        if not vm.anchor_entity.is_null() and world.is_alive(vm.anchor_entity):
+            _ = despawn_recursive(world, vm.anchor_entity)
+    state.virtual_meshes.clear()
+    state.has_streamed_once = False
+    state.stream_dirty = False
+
+
 def _sys_stage_update(
     world_ptr: Pointer[World, MutAnyOrigin],
     res_ptr: Pointer[Resources, MutAnyOrigin],
@@ -913,7 +1787,7 @@ def _sys_stage_update(
         if safe_frame_dt > Float32(1.0):
             safe_frame_dt = Float32(1.0)
 
-        if not panel_used and state.camera_controls:
+        if not panel_used and state.camera_controls and not state.camera_spline_active:
             handle_camera_navigation(
                 input,
                 state.cam_rig,
@@ -936,8 +1810,44 @@ def _sys_stage_update(
     var safe_dt = frame_dt if (isfinite(frame_dt) and frame_dt > Float32(0.0)) else Float32(0.0)
     if safe_dt > Float32(1.0):
         safe_dt = Float32(1.0)
-    state.cam_rig.update(state.dummy_phys, state.cam_target, safe_dt)
-    _sync_camera_to_world_and_render(state, world, rstate)
+    if state.camera_spline_active and len(state.camera_spline_path.keyframes) > 0:
+        state.camera_spline_elapsed += safe_dt
+        var dur = state.camera_spline_duration_s
+        var eval_t = Float32(0.0)
+        if dur > Float32(1e-5):
+            if state.camera_spline_loop:
+                var raw_t = state.camera_spline_elapsed
+                var wraps = Float32(Int(raw_t / dur))
+                eval_t = raw_t - wraps * dur
+                if eval_t < Float32(0.0):
+                    eval_t += dur
+            else:
+                eval_t = min(state.camera_spline_elapsed, dur)
+        var cs = evaluate_drone_spline(state.camera_spline_path, eval_t)
+        var look_dist = Float32(50.0)
+        var n_kf = len(state.camera_spline_path.keyframes)
+        if n_kf == 1:
+            look_dist = max(Float32(0.5), (state.camera_spline_path.keyframes[0].look_at - cs.pos).length())
+        set_camera_pose(
+            state.cam_rig,
+            state.dummy_phys,
+            state.cam_target,
+            state.camera_explicitly_set,
+            state.cam_near_z,
+            state.cam_far_z,
+            state.ortho_height,
+            state.cam_exposure,
+            state.camera_entity,
+            world,
+            rstate,
+            cs.pos,
+            cs.pos + cs.forward * look_dist,
+            fov_deg=cs.fov_deg,
+        )
+        rstate.editor_camera.up = cs.up
+    else:
+        state.cam_rig.update(state.dummy_phys, state.cam_target, safe_dt)
+        _sync_camera_to_world_and_render(state, world, rstate)
 
     # Pump managed AudioServer (listener pose, offline deterministic quantums when headless, and u_audio[4])
     var audio_opt = resources.get_ptr_mut[AudioServer]()
@@ -984,6 +1894,8 @@ def _sys_stage_update(
         var addr = state.frame_context
         state.frame_context = 0
         state.frame_dispatch(addr)
+
+    _update_stage_streaming(world, state, renderer, rstate)
 
     for i in range(len(state.strokes)):
         ref stroke = state.strokes[i]
@@ -1089,6 +2001,7 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         st.cam_rig.update(st.dummy_phys, st.cam_target, Float32(0.0))
 
         self.app.insert_resource[StageStateResource](st^)
+        self.app.insert_resource[StageCaptureContextResource](StageCaptureContextResource())
         _ = self.app.add_system(STAGE_UPDATE, "flint.sketch.stage_update", _sys_stage_update, exclusive=True)
         var b_loc = self.app.world.bit_for[LocalTransform]()
         var b_gt = self.app.world.bit_for[GlobalTransform]()
@@ -1251,6 +2164,9 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
             var mr = self.app.world.get_ptr_mut[MeshRendererComponent](e)
             if mr:
                 mr.value()[].visible = show
+            var gs = self.app.world.get_ptr_mut[GaussianSplatComponent](e)
+            if gs:
+                gs.value()[].visible = show
             var pt = self.app.world.get_ptr_mut[PointLightComponent](e)
             if pt:
                 pt.value()[].enabled = show
@@ -1286,8 +2202,12 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         var nodes = collect_subtree(self.app.world, e)
         ref st = self.app.resources.get_ptr_mut[StageStateResource]().value()[]
         ref batches = self.app.resources.get_ptr_mut[RenderPluginStateResource]().value()[].instance_batches
+        var renderer = self.app.resources.get_ptr_mut[ScalableRenderer]()
         for i in range(len(nodes)):
             var bits = nodes[i].to_bits()
+            var gs_opt = self.app.world.get_ptr[GaussianSplatComponent](nodes[i])
+            if gs_opt and renderer:
+                _ = renderer.value()[].remove_3dgs_cloud(gs_opt.value()[].cloud_id)
             var h = st.objects.handles_by_entity.get(bits, -1)
             if bits in batches:
                 try:
@@ -1315,7 +2235,6 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
             if self.app.world.is_alive(st.mesh_bounds[i].entity):
                 keep_bounds.append(st.mesh_bounds[i].copy())
         st.mesh_bounds = keep_bounds^
-        var renderer = self.app.resources.get_ptr_mut[ScalableRenderer]()
         if renderer:
             st.models.prune(self.app.world, renderer.value()[])
         return removed > 0
@@ -2034,6 +2953,8 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
                 mat.pending_shader_spv_rt,
                 eff_asset,
                 mat.shader_params,
+                mat.pending_shader_glsl,
+                mat.pending_shader_wgsl,
             )[0]
         else:
             mat_id = ren.register_material(eff_asset)
@@ -2344,6 +3265,83 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         var bounds = _mesh_local_aabb(mesh)
         st.mesh_bounds.append(_StageMeshBound(e, bounds[0], bounds[1]))
         return st.objects.append(st.handles, e, name)
+
+    def add_gaussian_splats(
+        mut self,
+        splats: List[GaussianSplat3D],
+        max_sh_degree: Int = 3,
+        pos: Vec3 = Vec3(0.0, 0.0, 0.0),
+        rot_deg: Vec3 = Vec3(0.0, 0.0, 0.0),
+        scale: Vec3 = Vec3(1.0, 1.0, 1.0),
+        parent: Int = -1,
+        name: String = "gaussian_splats",
+    ) -> Int:
+        """Register a `GaussianSplat3D` cloud on `Stage3D` and return its scene object handle (`>= 0`)."""
+        if len(splats) == 0:
+            return -1
+        var rend_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
+        var st_opt = self.app.resources.get_ptr_mut[StageStateResource]()
+        if not rend_opt or not st_opt:
+            return -1
+        var eff_name = name if name.byte_length() > 0 else String("gaussian_splats")
+        var eff_deg = max(0, min(3, max_sh_degree))
+        var cloud_id = rend_opt.value()[unsafe_offset=0].register_3dgs_cloud(
+            splats, max_sh_degree=eff_deg, name=eff_name
+        )
+        if cloud_id < 0:
+            return -1
+        var safe_pos = _finite_v3(pos, Vec3(0.0, 0.0, 0.0))
+        var safe_rot = _finite_v3(rot_deg, Vec3(0.0, 0.0, 0.0))
+        var q = _safe_quat_from_euler_deg(safe_rot, Quat.identity())
+        var safe_scale = _safe_scale_v3(scale, Vec3(1.0, 1.0, 1.0))
+        var lt = LocalTransform(safe_pos, q, safe_scale)
+        var e = self.app.world.spawn()
+        _ = self.app.world.insert[LocalTransform](e, lt)
+        _ = self.app.world.insert[GlobalTransform](e, GlobalTransform.from_local(lt))
+        _ = self.app.world.insert[GaussianSplatComponent](
+            e, GaussianSplatComponent(cloud_id=cloud_id, max_sh_degree=eff_deg, visible=True)
+        )
+        ref st = st_opt.value()[unsafe_offset=0]
+        var p_ent = self.entity_of(parent)
+        if not p_ent.is_null():
+            _ = set_parent(self.app.world, e, p_ent)
+        if not p_ent.is_null() and not st.objects.visible(self.app.world, p_ent):
+            self.app.world.get_ptr_mut[GaussianSplatComponent](e).value()[].visible = False
+        var bounds = compute_3dgs_bounds(splats)
+        st.mesh_bounds.append(_StageMeshBound(e, bounds[0], bounds[1]))
+        return st.objects.append(st.handles, e, eff_name)
+
+    def load_splats(
+        mut self,
+        path: String,
+        max_sh_degree: Int = 3,
+        pos: Vec3 = Vec3(0.0, 0.0, 0.0),
+        rot_deg: Vec3 = Vec3(0.0, 0.0, 0.0),
+        scale: Vec3 = Vec3(1.0, 1.0, 1.0),
+        parent: Int = -1,
+        name: String = "",
+    ) -> Int:
+        """Load a `.ply` (binary LE or ASCII), `.splat` or core `.spz` 3DGS asset and spawn it on `Stage3D`."""
+        var st_opt = self.app.resources.get_ptr_mut[StageStateResource]()
+        if not st_opt:
+            return -1
+        ref files = st_opt.value()[unsafe_offset=0].asset_files
+        var raw = read_sketch_bytes(path, self.app.resources.get_ptr[AssetServer](), files)
+        if len(raw) == 0:
+            return -1
+        var splats = parse_3dgs_auto(path, raw, max_sh_degree)
+        if len(splats) == 0:
+            return -1
+        var eff_name = name if name.byte_length() > 0 else path
+        return self.add_gaussian_splats(
+            splats,
+            max_sh_degree=max_sh_degree,
+            pos=pos,
+            rot_deg=rot_deg,
+            scale=scale,
+            parent=parent,
+            name=eff_name,
+        )
 
     def scatter_biome(
         mut self,
@@ -2706,6 +3704,19 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         var exp = st.cam_exposure
         var az = st.sun_az_deg
         var el = st.sun_el_deg
+        var was_hdri = st.hdri_active
+        var saved_hdri_rot = st.hdri_rotation_deg
+        var saved_hdri_int = st.hdri_intensity
+        var saved_hdri_show_bg = st.hdri_show_background
+        var was_clouds = st.clouds_explicitly_set
+        var saved_cloud_cov = st.cloud_coverage
+        var saved_cloud_vel = st.cloud_wind_velocity
+        var saved_cloud_off = st.cloud_wind_offset
+        var saved_cloud_alt = st.cloud_altitude_km
+        if was_hdri:
+            var r_pre = self.app.resources.get_ptr_mut[ScalableRenderer]()
+            if r_pre:
+                r_pre.value()[unsafe_offset=0]._preserving_hdri_in_mood = True
         apply_mood_preset(
             self.app.world,
             self.app.resources,
@@ -2718,10 +3729,74 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
             el,
             preset,
         )
+        var r_post = self.app.resources.get_ptr_mut[ScalableRenderer]()
+        if r_post:
+            r_post.value()[unsafe_offset=0]._preserving_hdri_in_mood = False
         st.active_mood = active^
         st.cam_exposure = exp
         st.sun_az_deg = az
         st.sun_el_deg = el
+        if was_hdri:
+            st.hdri_active = True
+            st.hdri_rotation_deg = saved_hdri_rot
+            st.hdri_intensity = saved_hdri_int
+            st.hdri_show_background = saved_hdri_show_bg
+            if r_post:
+                ref ren = r_post.value()[unsafe_offset=0]
+                ren.hdri_active = True
+                ren.hdri_rotation_deg = saved_hdri_rot
+                ren.hdri_intensity = saved_hdri_int
+                ren.hdri_show_background = saved_hdri_show_bg
+                if saved_hdri_show_bg:
+                    ren.sky_top_rgb = ren.hdri_sky_top_rgb
+                    ren.sky_bottom_rgb = ren.hdri_sky_bottom_rgb
+                if ren.uses_vulkan():
+                    ren.gpu_slot[0].hdri_active = True
+                    ren.gpu_slot[0].hdri_show_background = saved_hdri_show_bg
+                    ren.gpu_slot[0].hdri_rotation_deg = saved_hdri_rot
+                    if saved_hdri_show_bg:
+                        ren.gpu_slot[0].sky_zenith_clear = Vec3(0.0, 0.0, 0.0)
+                        ren.gpu_slot[0].sky_horizon_clear = Vec3(0.0, 0.0, 0.0)
+            self.set_environment_intensity(saved_hdri_int)
+        if was_clouds:
+            st.clouds_explicitly_set = True
+            st.cloud_coverage = saved_cloud_cov
+            st.cloud_wind_velocity = saved_cloud_vel
+            st.cloud_wind_offset = saved_cloud_off
+            st.cloud_altitude_km = saved_cloud_alt
+            if r_post:
+                ref ren = r_post.value()[unsafe_offset=0]
+                ren.cloud_wind_offset = saved_cloud_off
+                _ = ren.set_clouds(saved_cloud_cov, saved_cloud_vel, saved_cloud_alt)
+        elif was_hdri and saved_hdri_show_bg:
+            st.cloud_coverage = Float32(0.0)
+            if r_post:
+                ref ren = r_post.value()[unsafe_offset=0]
+                ren.cloud_coverage = Float32(0.0)
+                if ren.uses_vulkan():
+                    ren.gpu_slot[0].cloud_coverage = Float32(0.0)
+                    ren.gpu_slot[0].star_intensity = Float32(0.0)
+        elif st.active_mood == "void_gallery":
+            st.cloud_coverage = Float32(0.0)
+            st.cloud_wind_velocity = Vec3(0.0, 0.0, 0.0)
+            st.cloud_wind_offset = Vec3(0.0, 0.0, 0.0)
+            if r_post:
+                ref ren = r_post.value()[unsafe_offset=0]
+                ren.cloud_coverage = Float32(0.0)
+                ren.cloud_wind_velocity = Vec3(0.0, 0.0, 0.0)
+                ren.cloud_wind_offset = Vec3(0.0, 0.0, 0.0)
+        elif r_post:
+            ref ren = r_post.value()[unsafe_offset=0]
+            if ren.uses_vulkan():
+                st.cloud_coverage = ren.gpu_slot[0].cloud_coverage
+                st.cloud_wind_offset = ren.gpu_slot[0].cloud_wind_offset
+                ren.cloud_coverage = st.cloud_coverage
+                ren.cloud_wind_offset = st.cloud_wind_offset
+            else:
+                st.cloud_coverage = ren.cloud_coverage
+                st.cloud_wind_offset = ren.cloud_wind_offset
+            st.cloud_wind_velocity = Vec3(0.0, 0.0, 0.0)
+            st.cloud_altitude_km = Float32(1.65)
         self._sync_camera_now()
 
     def point_light(
@@ -2902,18 +3977,120 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         ref ren = self.app.resources.get_ptr_mut[ScalableRenderer]().value()[]
         return ren.gpu_slot[0].configure_camera_feed(slot, CameraFeed(slot, view.eye, view.target, view.fov_deg, view.ortho_height), w, h)
 
-    def add_image_effect(mut self, effect: ImageEffectFn) -> Bool:
+    def add_image_effect(mut self, effect: ImageEffectFn, name: String = "effect") -> Bool:
         """Run an HDR pixel shader after the preceding effects and before bloom and display mapping."""
-        return self._add_image_effect(compile_image_effect(effect))
+        var words = compile_image_effect(effect)
+        var ir = compile_image_effect_ir(effect, name)
+        var wgsl = emit_image_effect_wgsl(ir)
+        var glsl = emit_image_effect_glsl_es300(ir, include_version_header=True)
+        return self._add_image_effect_ex(name, words, wgsl, glsl, ir.params)
 
     def _add_image_effect(mut self, words: List[UInt32]) -> Bool:
-        if not self.uses_vulkan():
+        return self._add_image_effect_ex(String("effect"), words, String(), String(), ShaderParamBlock())
+
+    def _add_image_effect_ex(
+        mut self,
+        name: String,
+        words: List[UInt32],
+        wgsl: String,
+        glsl_es300: String,
+        params: ShaderParamBlock = ShaderParamBlock(),
+    ) -> Bool:
+        var rend_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
+        if not rend_opt:
             return False
-        return self.app.resources.get_ptr_mut[ScalableRenderer]().value()[].gpu_slot[0].add_image_effect(words)
+        return rend_opt.value()[unsafe_offset=0].add_image_effect_entry(name, words, wgsl, glsl_es300, params)
 
     def clear_image_effects(mut self):
-        if self.uses_vulkan():
-            self.app.resources.get_ptr_mut[ScalableRenderer]().value()[].gpu_slot[0].clear_image_effects()
+        var rend_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
+        if rend_opt:
+            rend_opt.value()[unsafe_offset=0].clear_image_effects()
+
+    def set_camera_spline(
+        mut self,
+        path: DroneSplinePath,
+        duration_s: Float32 = 10.0,
+        loop: Bool = True,
+    ) -> Bool:
+        """Drives the stage camera along a smooth Catmull-Rom `DroneSplinePath` and exports it to `--web-hosted`."""
+        var n = len(path.keyframes)
+        if n == 0 or not isfinite(duration_s) or duration_s <= Float32(0.0):
+            return False
+        for i in range(n):
+            ref kf = path.keyframes[i]
+            if (
+                not isfinite(kf.time_sec)
+                or not _is_finite_v3(kf.pos)
+                or not _is_finite_v3(kf.look_at)
+                or not isfinite(kf.roll_deg)
+                or not isfinite(kf.fov_deg)
+            ):
+                return False
+
+        var norm_path = DroneSplinePath(path.name if path.name.byte_length() > 0 else String("flyover"))
+        if n == 1:
+            ref k0 = path.keyframes[0]
+            norm_path.keyframes.append(
+                DroneKeyframe(Float32(0.0), k0.pos, k0.look_at, k0.roll_deg, k0.fov_deg)
+            )
+        else:
+            var t0 = path.keyframes[0].time_sec
+            var t1 = path.keyframes[n - 1].time_sec
+            var span = t1 - t0
+            for i in range(n):
+                ref k = path.keyframes[i]
+                var nt = (
+                    ((k.time_sec - t0) / span) * duration_s
+                    if span > Float32(1e-5)
+                    else (Float32(i) / Float32(n - 1)) * duration_s
+                )
+                norm_path.keyframes.append(
+                    DroneKeyframe(nt, k.pos, k.look_at, k.roll_deg, k.fov_deg)
+                )
+
+        var st_opt = self.app.resources.get_ptr_mut[StageStateResource]()
+        var rs_opt = self.app.resources.get_ptr_mut[RenderPluginStateResource]()
+        if not st_opt or not rs_opt:
+            return False
+        ref st = st_opt.value()[unsafe_offset=0]
+        ref rs = rs_opt.value()[unsafe_offset=0]
+        st.camera_spline_active = True
+        st.camera_spline_path = norm_path^
+        st.camera_spline_duration_s = duration_s
+        st.camera_spline_loop = loop
+        st.camera_spline_elapsed = Float32(0.0)
+
+        var cs0 = evaluate_drone_spline(st.camera_spline_path, Float32(0.0))
+        var look_dist = Float32(50.0)
+        if n == 1:
+            look_dist = max(Float32(0.5), (st.camera_spline_path.keyframes[0].look_at - cs0.pos).length())
+        set_camera_pose(
+            st.cam_rig,
+            st.dummy_phys,
+            st.cam_target,
+            st.camera_explicitly_set,
+            st.cam_near_z,
+            st.cam_far_z,
+            st.ortho_height,
+            st.cam_exposure,
+            st.camera_entity,
+            self.app.world,
+            rs,
+            cs0.pos,
+            cs0.pos + cs0.forward * look_dist,
+            fov_deg=cs0.fov_deg,
+        )
+        rs.editor_camera.up = cs0.up
+        return True
+
+    def clear_camera_spline(mut self):
+        """Disables any active `DroneSplinePath` camera animation and restores manual controls."""
+        var st_opt = self.app.resources.get_ptr_mut[StageStateResource]()
+        if st_opt:
+            ref st = st_opt.value()[unsafe_offset=0]
+            st.camera_spline_active = False
+            st.camera_spline_elapsed = Float32(0.0)
+            st.camera_spline_path.keyframes.clear()
 
     def camera_view(self) -> StageCamera:
         var st = self.app.resources.get_ptr[StageStateResource]().value()
@@ -2964,6 +4141,203 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         if renderer and _is_finite_v3(color):
             renderer.value()[].solid_background = _finite_nonneg_v3(color, Vec3())
 
+    def add_3dtiles_tileset(
+        mut self,
+        tileset_path: String,
+        sse_threshold_px: Float32 = 16.0,
+        max_resident_tiles: Int = 32,
+    ) -> Int:
+        """Registers an OGC 3D Tiles `tileset.json` for lazy SSE streaming inside `Stage3D` without loading tiles upfront."""
+        var st_opt = self.app.resources.get_ptr_mut[StageStateResource]()
+        if not st_opt:
+            return -1
+        var tree = load_3dtiles_tileset(tileset_path)
+        if not tree.valid or tree.root < 0 or len(tree.nodes) == 0:
+            return -1
+
+        var has_b = False
+        var bmin = Vec3(-10.0, -10.0, -10.0)
+        var bmax = Vec3(10.0, 10.0, 10.0)
+        if tree.nodes[tree.root].bounds_valid:
+            bmin = tree.nodes[tree.root].enu_aabb_min
+            bmax = tree.nodes[tree.root].enu_aabb_max
+            has_b = True
+        else:
+            for ni in range(len(tree.nodes)):
+                if tree.nodes[ni].bounds_valid:
+                    if not has_b:
+                        bmin = tree.nodes[ni].enu_aabb_min
+                        bmax = tree.nodes[ni].enu_aabb_max
+                        has_b = True
+                    else:
+                        var nmn = tree.nodes[ni].enu_aabb_min
+                        var nmx = tree.nodes[ni].enu_aabb_max
+                        bmin = Vec3(min(bmin.x, nmn.x), min(bmin.y, nmn.y), min(bmin.z, nmn.z))
+                        bmax = Vec3(max(bmax.x, nmx.x), max(bmax.y, nmx.y), max(bmax.z, nmx.z))
+
+        var anchor = self.app.world.spawn()
+        _ = self.app.world.insert[LocalTransform](anchor, LocalTransform())
+        _ = self.app.world.insert[GlobalTransform](anchor, GlobalTransform.from_local(LocalTransform()))
+
+        ref st = st_opt.value()[unsafe_offset=0]
+        st.mesh_bounds.append(_StageMeshBound(anchor, bmin, bmax))
+        st.cam_far_z = max(st.cam_far_z, Float32(25000.0))
+        var rs_opt = self.app.resources.get_ptr_mut[RenderPluginStateResource]()
+        if rs_opt:
+            rs_opt.value()[unsafe_offset=0].editor_camera.far_z = max(
+                rs_opt.value()[unsafe_offset=0].editor_camera.far_z, st.cam_far_z
+            )
+        var hid = st.next_stream_handle
+        st.next_stream_handle += 1
+        var safe_thresh = sse_threshold_px if (isfinite(sse_threshold_px) and sse_threshold_px > Float32(1e-4)) else Float32(16.0)
+        st.tilesets.append(
+            _TilesetStreamEntry(hid, tileset_path, safe_thresh, max(1, max_resident_tiles), tree^, anchor)
+        )
+        st.stream_dirty = True
+        return hid
+
+    def add_virtual_mesh(
+        mut self,
+        flvm_path: String,
+        budget_bytes: Int = 64 * 1024 * 1024,
+        error_threshold_px: Float32 = 2.0,
+    ) -> Int:
+        """Registers a `.flvm` virtual mesh for lazy `read_at` cluster streaming without reading payloads upfront."""
+        var st_opt = self.app.resources.get_ptr_mut[StageStateResource]()
+        if not st_opt:
+            return -1
+        var parsed = parse_flvm_toc_from_file(flvm_path)
+        if not parsed[0] or len(parsed[1].entries) == 0:
+            return -1
+
+        var mat_id = self._resolve_material(
+            StageMaterial.pbr(color=Vec3(0.76, 0.74, 0.70), roughness=0.55, metallic=0.05)
+        )
+        var bmin = parsed[1].bounds_min
+        var bmax = parsed[1].bounds_max
+        var streamer = VirtualMeshStreamer(parsed[1], max(4096, budget_bytes))
+
+        var anchor = self.app.world.spawn()
+        _ = self.app.world.insert[LocalTransform](anchor, LocalTransform())
+        _ = self.app.world.insert[GlobalTransform](anchor, GlobalTransform.from_local(LocalTransform()))
+
+        ref st = st_opt.value()[unsafe_offset=0]
+        st.mesh_bounds.append(_StageMeshBound(anchor, bmin, bmax))
+        var hid = st.next_stream_handle
+        st.next_stream_handle += 1
+        var safe_err = error_threshold_px if (isfinite(error_threshold_px) and error_threshold_px > Float32(1e-3)) else Float32(2.0)
+        st.virtual_meshes.append(
+            _VirtualMeshStreamEntry(
+                hid, flvm_path, max(4096, budget_bytes), safe_err, max(0, mat_id), anchor, streamer^
+            )
+        )
+        st.stream_dirty = True
+        return hid
+
+    def streaming_stats(self) -> StageStreamingStats:
+        """Returns deterministic telemetry for all registered OGC 3D Tiles and `.flvm` virtual-mesh streams."""
+        var stats = StageStreamingStats()
+        var st_opt = self.app.resources.get_ptr[StageStateResource]()
+        if not st_opt:
+            return stats^
+        ref st = st_opt.value()[unsafe_offset=0]
+        stats.tileset_count = len(st.tilesets)
+        stats.virtual_mesh_count = len(st.virtual_meshes)
+        stats.last_cut_frame = st.stream_cut_frame
+        for ti in range(len(st.tilesets)):
+            ref ts = st.tilesets[ti]
+            stats.resident_tile_count += len(ts.resident_tiles)
+            stats.total_tile_loads += ts.total_loads
+            stats.total_tile_evictions += ts.total_evictions
+            stats.bytes_resident += ts.bytes_resident
+            for ri in range(len(ts.resident_tiles)):
+                stats.active_draw_meshes += len(ts.resident_tiles[ri].mesh_ids)
+        for vi in range(len(st.virtual_meshes)):
+            ref vm = st.virtual_meshes[vi]
+            stats.resident_cluster_count += vm.streamer.resident_cluster_count()
+            stats.total_cluster_loads += vm.streamer.total_loads
+            stats.total_cluster_evictions += vm.streamer.total_evictions
+            stats.bytes_resident += vm.streamer.resident_gpu_bytes
+            stats.active_draw_meshes += vm.streamer.last_draw_count()
+        return stats^
+
+    def resident_tile_uris(self, tileset_handle: Int) -> List[String]:
+        var out = List[String]()
+        var st_opt = self.app.resources.get_ptr[StageStateResource]()
+        if not st_opt:
+            return out^
+        ref st = st_opt.value()[unsafe_offset=0]
+        for ti in range(len(st.tilesets)):
+            if st.tilesets[ti].handle_id == tileset_handle:
+                ref res = st.tilesets[ti].resident_tiles
+                for ri in range(len(res)):
+                    out.append(res[ri].uri)
+                break
+        return out^
+
+    def resident_cluster_ids(self, vm_handle: Int) -> List[Int]:
+        var out = List[Int]()
+        var st_opt = self.app.resources.get_ptr[StageStateResource]()
+        if not st_opt:
+            return out^
+        ref st = st_opt.value()[unsafe_offset=0]
+        for vi in range(len(st.virtual_meshes)):
+            if st.virtual_meshes[vi].handle_id == vm_handle:
+                ref s = st.virtual_meshes[vi].streamer
+                for i in range(len(s.cluster_mesh_ids)):
+                    if s.cluster_mesh_ids[i] >= 0 and i < len(s.toc.entries):
+                        out.append(s.toc.entries[i].cluster_id)
+                break
+        return out^
+
+    def streaming_loaded_mesh_ids(self) -> List[Int]:
+        var out = List[Int]()
+        var st_opt = self.app.resources.get_ptr[StageStateResource]()
+        if not st_opt:
+            return out^
+        ref st = st_opt.value()[unsafe_offset=0]
+        for ti in range(len(st.tilesets)):
+            ref res = st.tilesets[ti].resident_tiles
+            for ri in range(len(res)):
+                for mi in range(len(res[ri].mesh_ids)):
+                    out.append(res[ri].mesh_ids[mi])
+        for vi in range(len(st.virtual_meshes)):
+            ref s = st.virtual_meshes[vi].streamer
+            for i in range(len(s.cluster_mesh_ids)):
+                if s.cluster_mesh_ids[i] >= 0:
+                    out.append(s.cluster_mesh_ids[i])
+        return out^
+
+    def clear(mut self):
+        """Clears all scene objects, models, and live streaming tilesets/virtual meshes."""
+        var st_opt = self.app.resources.get_ptr_mut[StageStateResource]()
+        var ren_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
+        var rs_opt = self.app.resources.get_ptr_mut[RenderPluginStateResource]()
+        if not st_opt or not ren_opt:
+            return
+        ref st = st_opt.value()[unsafe_offset=0]
+        ref ren = ren_opt.value()[unsafe_offset=0]
+        _clear_stage_streaming(self.app.world, st, ren)
+        for i in range(len(st.handles)):
+            var e = st.handles[i]
+            if self.app.world.is_alive(e):
+                _ = despawn_recursive(self.app.world, e)
+        st.handles.clear()
+        st.mesh_bounds.clear()
+        st.models.clear(ren)
+        st.model_parts.clear()
+        st.objects = StageObjects()
+        st.paint_slots.clear()
+        st.material_cache.clear()
+        st.dynamic_geometry.clear()
+        st.strokes.clear()
+        st.mesh_cache.clear()
+        st.particles.clear()
+        st.camera_explicitly_set = False
+        if rs_opt:
+            rs_opt.value()[unsafe_offset=0].instance_batches.clear()
+        ren.reset_sketch_resources()
+
     def use_sky_background(mut self):
         var renderer = self.app.resources.get_ptr_mut[ScalableRenderer]()
         if renderer:
@@ -2975,6 +4349,8 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         var image = files.read_environment(path, self.app.resources.get_ptr[AssetServer]())
         if not image.valid: return False
         ref renderer = self.app.resources.get_ptr_mut[ScalableRenderer]().value()[]
+        if renderer.hdri_active:
+            renderer.clear_hdri_environment()
         var dim = 64
         var levels = 5
         if renderer.uses_vulkan():
@@ -2985,12 +4361,142 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         ref st = self._state()
         st.environment_probe = probe^
         st.probe_revision += 1
+        st.hdri_active = False
         return True
 
+    def set_hdri(
+        mut self,
+        path: String,
+        rotation_deg: Float32 = 0.0,
+        intensity: Float32 = 1.0,
+        show_background: Bool = True,
+    ) -> Bool:
+        """Loads an equirectangular `.hdr`/`.exr` HDRI, bakes rotated `SH9` + `BC6H` GGX IBL,
+        and uploads a full-resolution sanitized `RGBA16F` skydome texture."""
+        ref files = self._state().asset_files
+        var image = files.read_environment(path, self.app.resources.get_ptr[AssetServer]())
+        if (
+            not image.valid
+            or image.width <= 0
+            or image.height <= 0
+            or len(image.pixels) < image.width * image.height
+        ):
+            return False
+        var rot = rotation_deg if isfinite(rotation_deg) else Float32(0.0)
+        var safe_int = max(Float32(0.0), intensity) if isfinite(intensity) else Float32(1.0)
+        var dim = 64
+        var levels = 5
+        var rend_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
+        if not rend_opt:
+            return False
+        ref renderer = rend_opt.value()[unsafe_offset=0]
+        if renderer.uses_vulkan():
+            dim = renderer.gpu_slot[0].env_cube_dim
+            levels = renderer.gpu_slot[0].env_mip_levels
+        if show_background:
+            renderer.solid_background = Vec3(-1.0, -1.0, -1.0)
+        if not renderer.set_hdri_environment(
+            image, rotation_deg=rot, intensity=safe_int, show_background=show_background
+        ):
+            return False
+        var clouds_explicit = self._state().clouds_explicitly_set
+        if show_background and not clouds_explicit:
+            self._state().cloud_coverage = Float32(0.0)
+            renderer.cloud_coverage = Float32(0.0)
+            if renderer.uses_vulkan():
+                renderer.gpu_slot[0].cloud_coverage = Float32(0.0)
+                renderer.gpu_slot[0].star_intensity = Float32(0.0)
+        var probe = bake_hdr_image_ibl_cubemap_and_sh9(
+            image, base_dim=dim, mip_levels=levels, ggx_samples=32, rotation_deg=rot
+        )
+        ref st = self._state()
+        st.environment_probe = probe^
+        st.probe_revision += 1
+        st.hdri_active = True
+        st.hdri_rotation_deg = rot
+        st.hdri_intensity = safe_int
+        st.hdri_show_background = show_background
+        self.set_environment_intensity(safe_int)
+        return True
+
+    def set_clouds(
+        mut self,
+        coverage: Float32,
+        wind_velocity: Vec3 = Vec3(12.0, 0.0, 4.0),
+        altitude_km: Float32 = 1.8,
+    ) -> Bool:
+        """Configures volumetric 3D Nubis clouds (`coverage` in `[0, 1]`, `wind_velocity` m/s, `altitude_km` in `[0.3, 12.0]`)."""
+        if (
+            not isfinite(coverage)
+            or not isfinite(altitude_km)
+            or not isfinite(wind_velocity.x)
+            or not isfinite(wind_velocity.y)
+            or not isfinite(wind_velocity.z)
+        ):
+            return False
+        var safe_cov = max(Float32(0.0), min(Float32(1.0), coverage))
+        var safe_alt = max(Float32(0.3), min(Float32(12.0), altitude_km))
+        var rend_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
+        if not rend_opt:
+            return False
+        ref st = self._state()
+        st.clouds_explicitly_set = True
+        st.cloud_coverage = safe_cov
+        st.cloud_wind_velocity = wind_velocity
+        st.cloud_altitude_km = safe_alt
+        ref ren = rend_opt.value()[unsafe_offset=0]
+        ren.cloud_wind_offset = st.cloud_wind_offset
+        return ren.set_clouds(safe_cov, wind_velocity, safe_alt)
+
+    def set_path_tracer(
+        mut self,
+        enabled: Bool,
+        samples_per_pixel: Int = 16,
+        max_bounces: Int = 4,
+        aperture_fstop: Float32 = 2.8,
+        focus_distance_m: Float32 = 10.0,
+        shutter_seconds: Float32 = 0.02,
+    ) -> Bool:
+        """Configures the offline multi-bounce Monte Carlo path tracer with thin-lens DOF & shutter."""
+        if (
+            not isfinite(aperture_fstop)
+            or not isfinite(focus_distance_m)
+            or not isfinite(shutter_seconds)
+        ):
+            return False
+        var rend_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
+        if not rend_opt:
+            return False
+        ref ren = rend_opt.value()[unsafe_offset=0]
+        return ren.set_path_tracer(
+            enabled,
+            samples_per_pixel,
+            max_bounces,
+            aperture_fstop,
+            focus_distance_m,
+            shutter_seconds,
+        )
+
     def set_environment_intensity(mut self, intensity: Float32):
+        if not isfinite(intensity):
+            return
+        var safe_int = max(Float32(0.0), intensity)
         var env = self.app.world.get_ptr_mut[EnvironmentComponent](self._state().env_entity)
-        if env and isfinite(intensity):
-            env.value()[].ibl_intensity = max(Float32(0), intensity)
+        if env:
+            env.value()[].ibl_intensity = safe_int
+        var rw_opt = self.app.resources.get_ptr_mut[RenderWorld]()
+        if rw_opt:
+            rw_opt.value()[unsafe_offset=0].ibl_intensity = safe_int
+        var rend_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
+        if rend_opt:
+            ref ren = rend_opt.value()[unsafe_offset=0]
+            if ren.hdri_active:
+                ren.hdri_intensity = safe_int
+            if ren.uses_vulkan():
+                ren.gpu_slot[0].ibl_intensity = safe_int
+        ref st = self._state()
+        if st.hdri_active:
+            st.hdri_intensity = safe_int
 
     def set_exposure(mut self, exposure: Float32):
         if not isfinite(exposure):
@@ -3004,11 +4510,9 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
 
     def set_bloom(mut self, intensity: Float32, threshold: Float32 = 1.0) -> Bool:
         var renderer = self.app.resources.get_ptr_mut[ScalableRenderer]()
-        if not renderer or not renderer.value()[].uses_vulkan() or not isfinite(intensity) or not isfinite(threshold):
+        if not renderer:
             return False
-        renderer.value()[].gpu_slot[0].bloom_intensity = max(Float32(0), intensity)
-        renderer.value()[].gpu_slot[0].bloom_threshold = max(Float32(0), threshold)
-        return True
+        return renderer.value()[].set_bloom(intensity, threshold)
 
     def tweaks(mut self) -> ref [self] TweakPanel:
         return Pointer[TweakPanel, origin_of(self)](
@@ -3315,6 +4819,7 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
             ref ren = rend_opt.value()[unsafe_offset=0]
             sky_top_rgb = ren.sky_top_rgb
             sky_bottom_rgb = ren.sky_bottom_rgb
+            cloud_coverage = ren.cloud_coverage
             if ren.uses_vulkan():
                 ref gpu = ren.gpu_slot[0]
                 sun_dir = gpu.sun_dir
@@ -3326,9 +4831,16 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
                 enable_aerial = gpu.enable_aerial_perspective
                 sky_zenith_rgb = gpu.sky_zenith_clear
                 sky_horizon_rgb = gpu.sky_horizon_clear
+                var is_hdri_bg_active = False
+                if st_opt:
+                    ref st_ro = st_opt.value()[unsafe_offset=0]
+                    is_hdri_bg_active = st_ro.hdri_active and st_ro.hdri_show_background
                 use_custom_sky_dome = (
-                    gpu.sky_zenith_clear.length_squared() > Float32(1e-6)
-                    or gpu.sky_horizon_clear.length_squared() > Float32(1e-6)
+                    not is_hdri_bg_active
+                    and (
+                        gpu.sky_zenith_clear.length_squared() > Float32(1e-6)
+                        or gpu.sky_horizon_clear.length_squared() > Float32(1e-6)
+                    )
                 )
                 enable_froxel_fog = gpu.enable_froxel_fog
                 fog_density = gpu.fog_density
@@ -3505,6 +5017,23 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
     def step_callback(mut self, cb: StageFrameFn):
         self.on_frame(cb)
 
+    def _advance_cloud_wind(mut self, step_dt: Float32):
+        if not isfinite(step_dt) or step_dt <= Float32(0.0):
+            return
+        var st_opt = self.app.resources.get_ptr_mut[StageStateResource]()
+        if not st_opt:
+            return
+        ref st = st_opt.value()[unsafe_offset=0]
+        var wv = st.cloud_wind_velocity
+        if wv.x != Float32(0.0) or wv.y != Float32(0.0) or wv.z != Float32(0.0):
+            st.cloud_wind_offset = st.cloud_wind_offset + wv * step_dt
+            var rend_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
+            if rend_opt:
+                ref ren = rend_opt.value()[unsafe_offset=0]
+                ren.cloud_wind_offset = st.cloud_wind_offset
+                if ren.uses_vulkan():
+                    ren.gpu_slot[0].cloud_wind_offset = st.cloud_wind_offset
+
     def _sync_time_to_renderer(mut self):
         self.time_sec = sync_stage_time_to_renderer(self.app.resources, self.time_sec, self.dt)
 
@@ -3545,6 +5074,7 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
             st_opt.value()[].frame_context = Int(Pointer(to=self))
             st_opt.value()[].frame_dispatch = _stage_frame_dispatch
 
+        self._advance_cloud_wind(step_dt)
         self._sync_time_to_renderer()
         self.app.step_one_frame(step_dt)
         st_opt.value()[].frame_context = 0
@@ -3571,15 +5101,25 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         if not self.app.started:
             self.app.startup()
         var step_pair = resolve_capture_step_time(self.time_sec, dt, -1.0)
-        self.dt = step_pair[0]
+        var step_dt = step_pair[0]
+        self.dt = step_dt
         self.time_sec = step_pair[1]
-        st.dt = step_pair[0]
+        st.dt = step_dt
         st.time_sec = step_pair[1]
         if self._has_frame_cb:
             st.frame_context = Int(Pointer(to=self))
             st.frame_dispatch = _stage_frame_dispatch
+        var cap_ctx = self.app.resources.get_ptr_mut[StageCaptureContextResource]()
+        if cap_ctx:
+            cap_ctx.value()[unsafe_offset=0].stage_ctx = Int(Pointer(to=self))
+            cap_ctx.value()[unsafe_offset=0].prepare_substep = _stage_prepare_shutter_substep
+        self._advance_cloud_wind(step_dt)
         self._sync_time_to_renderer()
-        var cap = execute_capture_subframes_pixels(self.app, step_pair[0])
+        var cap = execute_capture_subframes_pixels(self.app, step_dt)
+        if cap_ctx:
+            cap_ctx.value()[unsafe_offset=0].stage_ctx = 0
+        self.dt = step_dt
+        st.dt = step_dt
         st.frame_context = 0
         st.frame_count += 1
         return cap^
@@ -3647,8 +5187,17 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
             st.frame_context = Int(Pointer(to=self))
             st.frame_dispatch = _stage_frame_dispatch
 
+        var cap_ctx = self.app.resources.get_ptr_mut[StageCaptureContextResource]()
+        if cap_ctx:
+            cap_ctx.value()[unsafe_offset=0].stage_ctx = Int(Pointer(to=self))
+            cap_ctx.value()[unsafe_offset=0].prepare_substep = _stage_prepare_shutter_substep
+        self._advance_cloud_wind(step_dt)
         self._sync_time_to_renderer()
         var ok = execute_capture_subframes(self.app, step_dt, out_path)
+        if cap_ctx:
+            cap_ctx.value()[unsafe_offset=0].stage_ctx = 0
+        self.dt = step_dt
+        st.dt = step_dt
         st.frame_context = 0
         st.frame_count += 1
         st.shot_written = ok

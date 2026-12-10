@@ -14,10 +14,11 @@ Extracted from `flint.sketch.stage` to keep the stage facade modular. Provides:
 from std.collections import List
 from std.math import isfinite, max, min
 from std.sys import argv
-from flint.app import EngineApp, Resources
+from flint.app import EngineApp, Resource, Resources
 from flint.assets.image import write_png
 from flint.core.detmath import det_cos, det_sin
 from flint.core.math import Vec3
+from flint.ecs.world import comp_hash64
 from flint.platform.kms import on_virtual_console
 from flint.platform.os import env_flag, env_value, make_dirs, parent_directory, write_bytes
 from flint.render.plugin import RenderPluginStateResource
@@ -151,11 +152,28 @@ def resolve_capture_step_time(
     return (step_dt, clamp_f32_from_f64(next_time, 0.0, 1.0e12))
 
 
+def _noop_capture_substep(_ctx: Int, _sub_dt: Float32):
+    pass
+
+
+struct StageCaptureContextResource(Resource, Movable):
+    """Per-capture callback bridge from `Stage3D` into `stage_capture` without circular imports."""
+
+    comptime RESOURCE_ID: UInt64 = comp_hash64("flint.sketch.StageCaptureContextResource")
+    var stage_ctx: Int
+    var prepare_substep: def(Int, Float32) thin -> None
+
+    def __init__(out self):
+        self.stage_ctx = 0
+        self.prepare_substep = _noop_capture_substep
+
+
 def execute_capture_subframes_pixels(
     mut app: EngineApp,
     step_dt: Float32,
 ) -> Tuple[Bool, List[UInt32], Int, Int]:
-    """Renders 5 TSR accumulation subframes on Vulkan (or 1 frame on Tier 0) and returns readback pixels."""
+    """Renders path-tracer shutter subframes or 5 TSR subframes on Vulkan (1 frame on Tier 0) and returns pixels."""
+    var cap_ctx = app.resources.get_ptr[StageCaptureContextResource]()
     var rend_opt = app.resources.get_ptr_mut[ScalableRenderer]()
     var render_state = app.resources.get_ptr[RenderPluginStateResource]()
     if not rend_opt or not render_state:
@@ -164,20 +182,45 @@ def execute_capture_subframes_pixels(
     ref stats = render_state.value()[]
     var previous_frames = stats.rendered_frames
     if ren.uses_vulkan():
-        var prev_tsr = ren.gpu_slot[0].tsr_history_weight
-        var prev_readback = ren.gpu_slot[0].force_readback
-        var prev_commit = ren.gpu_slot[0].commit_image_history
-        for sub in range(5):
-            ren.gpu_slot[0].commit_image_history = sub == 4
-            ren.gpu_slot[0].tsr_history_weight = Float32(0.0) if sub == 0 else Float32(0.80)
-            if sub == 4:
-                ren.gpu_slot[0].force_readback = True
-            app.step_one_frame(step_dt if sub == 0 else Float32(0.0))
-            if not stats.last_render_ok:
-                break
-        ren.gpu_slot[0].force_readback = prev_readback
-        ren.gpu_slot[0].commit_image_history = prev_commit
-        ren.gpu_slot[0].tsr_history_weight = prev_tsr
+        if ren.pt_enabled:
+            var spp = max(1, ren.pt_samples_per_pixel)
+            var shutter = max(Float32(0.0), ren.pt_shutter_seconds)
+            var sub_dt = Float32(0.0)
+            if shutter > Float32(0.0) and spp > 1:
+                sub_dt = shutter / Float32(spp - 1)
+            var prev_readback = ren.gpu_slot[0].force_readback
+            var prev_freeze = ren.gpu_slot[0].pt_freeze_accum_reset
+            var prev_sample_idx = ren.gpu_slot[0].pt_sample_index
+            ren.gpu_slot[0].pt_freeze_accum_reset = True
+            for sub in range(spp):
+                ren.gpu_slot[0].pt_sample_index = sub
+                ren.gpu_slot[0].force_readback = sub == (spp - 1)
+                var dt_use = step_dt if sub == 0 else sub_dt
+                if sub > 0 and dt_use > Float32(0.0) and cap_ctx:
+                    ref cc = cap_ctx.value()[]
+                    if cc.stage_ctx != 0:
+                        cc.prepare_substep(cc.stage_ctx, dt_use)
+                app.step_one_frame(dt_use)
+                if not stats.last_render_ok:
+                    break
+            ren.gpu_slot[0].force_readback = prev_readback
+            ren.gpu_slot[0].pt_freeze_accum_reset = prev_freeze
+            ren.gpu_slot[0].pt_sample_index = prev_sample_idx
+        else:
+            var prev_tsr = ren.gpu_slot[0].tsr_history_weight
+            var prev_readback = ren.gpu_slot[0].force_readback
+            var prev_commit = ren.gpu_slot[0].commit_image_history
+            for sub in range(5):
+                ren.gpu_slot[0].commit_image_history = sub == 4
+                ren.gpu_slot[0].tsr_history_weight = Float32(0.0) if sub == 0 else Float32(0.80)
+                if sub == 4:
+                    ren.gpu_slot[0].force_readback = True
+                app.step_one_frame(step_dt if sub == 0 else Float32(0.0))
+                if not stats.last_render_ok:
+                    break
+            ren.gpu_slot[0].force_readback = prev_readback
+            ren.gpu_slot[0].commit_image_history = prev_commit
+            ren.gpu_slot[0].tsr_history_weight = prev_tsr
     else:
         app.step_one_frame(step_dt)
 

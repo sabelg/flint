@@ -98,8 +98,8 @@ struct FrameCanvas(Copyable, Movable):
     var nodes: List[CanvasNode]
 
     def __init__(out self, width: Int, height: Int, bg_top: UInt32 = 0xFF0F172A, bg_bottom: UInt32 = 0xFF1E293B):
-        self.width = max(16, width)
-        self.height = max(16, height)
+        self.width = max(2, width)
+        self.height = max(2, height)
         self.bg_top = bg_top
         self.bg_bottom = bg_bottom
         self.nodes = List[CanvasNode]()

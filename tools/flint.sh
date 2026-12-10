@@ -207,7 +207,7 @@ is_binary_fresh() {
     [[ "$prev_opt" == "$opt_tag" ]] || return 1
     [[ "$src" -nt "$out" ]] && return 1
     local hit
-    hit="$(find "${ROOT}/src" -name '*.mojo' -newer "$out" -print -quit 2>/dev/null || true)"
+    hit="$(find "${ROOT}/src" -name '*.mojo' ! -name 'build_stamp.mojo' -newer "$out" -print -quit 2>/dev/null || true)"
     [[ -n "$hit" ]] && return 1
     if [[ "$extra_inc" == "__DEFAULT_TESTS__" && "$src" == "${ROOT}/tests/"* ]]; then
         hit="$(find "${ROOT}/tests" -name '*.mojo' -newer "$out" -print -quit 2>/dev/null || true)"
@@ -308,7 +308,9 @@ compile_mojo() {
 write_build_stamp() {
     local mojo_bin="$1"
     local check_dirty=0
-    if [[ "${2:-}" == "--check-dirty" || "${FLINT_STAMP_DIRTY:-0}" == "1" ]]; then
+    if [[ "${FLINT_STAMP_DIRTY:-0}" == "1" ]]; then
+        check_dirty=1
+    elif [[ "${2:-}" == "--check-dirty" && "${FLINT_GATE_ACTIVE:-0}" != "1" ]]; then
         check_dirty=1
     fi
     local commit="dev"
@@ -1516,6 +1518,7 @@ cmd_relay() {
 }
 
 cmd_gate() {
+    export FLINT_GATE_ACTIVE=1
     echo "============================================================"
     echo " FLINT ENGINE STANDALONE VERIFICATION GATE"
     echo "============================================================"
@@ -1622,7 +1625,9 @@ cmd_gate() {
     build_and_check_motion_editor
     # Render all showcase & Studio headless shots before E2E and FLIP checks.
     mkdir -p "${ROOT}/build/shots"
-    "${ROOT}/build/flint-spark" --shots
+    # Replay the profiler sample displayed in the Spark reference. Live timing digits
+    # and the corresponding bar vary with host load even for identical scene pixels.
+    "${ROOT}/build/flint-spark" --shots --profiler-sample-us 91 205
     "${ROOT}/build/flint-world" --shots
     "${ROOT}/build/flint-studio" --headless-smoke --out "${ROOT}/build/shots/flint_studio_smoke.png"
     "${ROOT}/build/flint-studio" --shots
@@ -1980,7 +1985,9 @@ cmd_package() {
     if [[ "$mode" == "project" ]]; then
         gp_entry_rel="$(read_flint_toml_value "${CALLER_PWD}/flint.toml" "project" "gameplay_entry" || true)"
         if [[ -n "$gp_entry_rel" ]]; then
-            FLINT_PACKAGE_LINE_TABLES="$line_tables" cmd_gameplay_so --release --out "${out_dir}/lib/gameplay.so" || return 1
+            local gp_stamp_dirty="${FLINT_STAMP_DIRTY:-0}"
+            [[ "${FLINT_GATE_ACTIVE:-0}" == "1" ]] || gp_stamp_dirty="1"
+            FLINT_STAMP_DIRTY="$gp_stamp_dirty" FLINT_PACKAGE_LINE_TABLES="$line_tables" cmd_gameplay_so --release --out "${out_dir}/lib/gameplay.so" || return 1
             chrpath -r '$ORIGIN' "${out_dir}/lib/gameplay.so" >/dev/null
             chmod 0644 "${out_dir}/lib/gameplay.so"
             gameplay_bundled=1

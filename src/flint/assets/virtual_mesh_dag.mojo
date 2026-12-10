@@ -25,8 +25,10 @@ struct VirtualCluster(Copyable, Movable):
     var lod_level: Int
     var group_id: Int
     var parent_group_id: Int
+    var material_id: Int
     var positions: List[Float32]
     var normals: List[Float32]
+    var texcoords: List[Float32]
     var indices: List[Int]
     var bounds_min: Vec3
     var bounds_max: Vec3
@@ -38,13 +40,15 @@ struct VirtualCluster(Copyable, Movable):
     var parent_bounds_radius: Float32
     var child_ids: List[Int]
 
-    def __init__(out self, id: Int = 0, lod_level: Int = 0, group_id: Int = -1):
+    def __init__(out self, id: Int = 0, lod_level: Int = 0, group_id: Int = -1, material_id: Int = 0):
         self.id = id
         self.lod_level = lod_level
         self.group_id = group_id
         self.parent_group_id = -1
+        self.material_id = material_id
         self.positions = List[Float32]()
         self.normals = List[Float32]()
+        self.texcoords = List[Float32]()
         self.indices = List[Int]()
         self.bounds_min = Vec3()
         self.bounds_max = Vec3()
@@ -298,6 +302,7 @@ def _partition_mesh_into_clusters(
     max_tris: Int,
     mut next_id: Int,
     sort_axis: Int,
+    material_id: Int = 0,
 ) -> List[VirtualCluster]:
     var out = List[VirtualCluster]()
     var nt = len(mesh.indices) // 3
@@ -307,11 +312,12 @@ def _partition_mesh_into_clusters(
     var cap = max(8, min(VIRTUAL_CLUSTER_MAX_TRIS, max_tris))
     var order = _sort_tri_indices_by_axis(mesh, sort_axis % 3)
     var has_n = len(mesh.normals) >= nv * 3
+    var has_uv = len(mesh.texcoords) >= nv * 2
 
     var start = 0
     while start < nt:
         var end = min(nt, start + cap)
-        var c = VirtualCluster(next_id, lod_level, group_id)
+        var c = VirtualCluster(next_id, lod_level, group_id, material_id)
         next_id += 1
         c.self_error = self_error
         var vmap = Dict[Int, Int]()
@@ -338,6 +344,10 @@ def _partition_mesh_into_clusters(
                         c.normals.append(mesh.normals[b + 2])
                     else:
                         c.normals.append(Float32(0.0)); c.normals.append(Float32(1.0)); c.normals.append(Float32(0.0))
+                    if has_uv:
+                        var uvb = gi * 2
+                        c.texcoords.append(mesh.texcoords[uvb])
+                        c.texcoords.append(mesh.texcoords[uvb + 1])
                 c.indices.append(li)
         _compute_cluster_bounds(c)
         out.append(c^)
@@ -348,18 +358,32 @@ def _partition_mesh_into_clusters(
 def _merge_clusters_welded(clusters: List[VirtualCluster], ids: List[Int]) -> NativeMesh:
     var out = NativeMesh()
     out.name = "group_merged"
+    var any_uv = False
+    for ci in range(len(ids)):
+        ref c = clusters[ids[ci]]
+        if len(c.texcoords) >= c.vertex_count() * 2 and c.vertex_count() > 0:
+            any_uv = True
+            break
     var key_to_idx = Dict[String, Int]()
     var inv_tol = Float64(100000.0)  # 1e-5 m
+    var inv_uv_tol = Float64(10000.0)  # 1e-4 UV
     for ci in range(len(ids)):
         ref c = clusters[ids[ci]]
         var nv = c.vertex_count()
+        var c_has_uv = len(c.texcoords) >= nv * 2
         var remap = List[Int](length=nv, fill=0)
         for vi in range(nv):
             var p = _vert_pos(c.positions, vi)
             var qx = Int(floor(Float64(p.x) * inv_tol + 0.5))
             var qy = Int(floor(Float64(p.y) * inv_tol + 0.5))
             var qz = Int(floor(Float64(p.z) * inv_tol + 0.5))
+            var u = c.texcoords[vi * 2] if c_has_uv else Float32(0.0)
+            var v = c.texcoords[vi * 2 + 1] if c_has_uv else Float32(0.0)
             var key = String(qx) + "," + String(qy) + "," + String(qz)
+            if any_uv:
+                var qu = Int(floor(Float64(u) * inv_uv_tol + 0.5))
+                var qv = Int(floor(Float64(v) * inv_uv_tol + 0.5))
+                key += "," + String(qu) + "," + String(qv)
             if key in key_to_idx:
                 try:
                     remap[vi] = key_to_idx[key]
@@ -372,6 +396,9 @@ def _merge_clusters_welded(clusters: List[VirtualCluster], ids: List[Int]) -> Na
                 out.positions.append(p.x); out.positions.append(p.y); out.positions.append(p.z)
                 var n = _vert_pos(c.normals, vi)
                 out.normals.append(n.x); out.normals.append(n.y); out.normals.append(n.z)
+                if any_uv:
+                    out.texcoords.append(u)
+                    out.texcoords.append(v)
         var nt = c.triangle_count()
         for ti in range(nt):
             var a = remap[c.indices[ti * 3]]
@@ -410,6 +437,7 @@ def build_virtual_mesh_dag(
     max_cluster_tris: Int = 64,
     target_group_size: Int = 8,
     max_levels: Int = 6,
+    material_id: Int = 0,
 ) -> VirtualMeshDag:
     """Builds a watertight Nanite-style Cluster-Group DAG with FEM L2 normal projection."""
     var dag = VirtualMeshDag(mesh_in.name if mesh_in.name.byte_length() > 0 else "vmesh")
@@ -432,7 +460,7 @@ def build_virtual_mesh_dag(
 
     var next_cid = 0
     var leaf_clusters = _partition_mesh_into_clusters(
-        base, 0, -1, Float32(0.0), max_cluster_tris, next_cid, 0
+        base, 0, -1, Float32(0.0), max_cluster_tris, next_cid, 0, material_id
     )
     var frontier = List[Int]()
     for i in range(len(leaf_clusters)):
@@ -504,6 +532,7 @@ def build_virtual_mesh_dag(
                 max_cluster_tris,
                 next_cid,
                 (level + 2) % 3,
+                material_id,
             )
             if len(parents) == 0:
                 # Keep children as roots if simplification emptied degenerate geometry

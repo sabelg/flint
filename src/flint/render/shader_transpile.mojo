@@ -297,6 +297,24 @@ def _input_expr(label: String, is_wgsl: Bool, glsl_web_abi: Bool = True) -> Stri
     return String("0.0")
 
 
+def _image_effect_input_expr(label: String, is_wgsl: Bool) -> String:
+    """Maps symbolic `ImageEffectInputs` IR names to `inp.<field>` expressions."""
+    var audio_slot = _parse_audio_slot(label)
+    if audio_slot >= 0:
+        return _audio_access_wgsl(audio_slot) if is_wgsl else _audio_access_glsl(audio_slot)
+    if label == "color.x": return String("inp.color.x")
+    if label == "color.y": return String("inp.color.y")
+    if label == "color.z": return String("inp.color.z")
+    if label == "previous.x": return String("inp.previous.x")
+    if label == "previous.y": return String("inp.previous.y")
+    if label == "previous.z": return String("inp.previous.z")
+    if label == "uv.x": return String("inp.uv.x")
+    if label == "uv.y": return String("inp.uv.y")
+    if label == "time": return String("inp.time")
+    if label == "dt": return String("inp.dt")
+    return String("0.0")
+
+
 def _lookup_out(out_map: Dict[String, UInt32], key: String, fallback: String) -> String:
     var found = out_map.get(key)
     if found and found.value() != 0:
@@ -308,7 +326,9 @@ def _lookup_out(out_map: Dict[String, UInt32], key: String, fallback: String) ->
 # 1. Direct WGSL Emission (`emit_wgsl`, `emit_surface_wgsl`)
 # ============================================================================
 
-def _emit_wgsl_inst(ins: ShaderIrInst, indent: Int) -> String:
+def _emit_wgsl_inst(
+    ins: ShaderIrInst, indent: Int, return_fallback: String = "flint_default_surface_out()"
+) -> String:
     var pad = _indent_str(indent)
     var op = ins.op
     var res = _ssa(ins.result_id)
@@ -329,7 +349,7 @@ def _emit_wgsl_inst(ins: ShaderIrInst, indent: Int) -> String:
     if op == IR_OP_LOOP_END:
         return pad + "}\n"
     if op == IR_OP_RETURN_IF:
-        return pad + "if (" + _ssa(ins.a) + ") { return flint_default_surface_out(); }\n"
+        return pad + "if (" + _ssa(ins.a) + ") { return " + return_fallback + "; }\n"
     if op == IR_OP_STORE_VAR:
         return pad + _lvar(ins.a) + " = " + _ssa(ins.b) + ";\n"
 
@@ -446,9 +466,33 @@ def _emit_wgsl_inst(ins: ShaderIrInst, indent: Int) -> String:
     elif op == IR_OP_EXTRACT:
         rhs = _ssa(ins.a) + "." + _comp_swizzle(ins.const_u32)
     elif op == IR_OP_SAMPLE_LOD:
-        rhs = "textureSampleLevel(flint_albedo_tex, flint_sampler, " + _ssa(ins.b) + ", " + _ssa(ins.c) + ")"
+        if ins.a != 0:
+            rhs = (
+                "flint_sample_slot_lod("
+                + _ssa(ins.a)
+                + ", inp.albedo_tex, inp.normal_tex, inp.orm_tex, inp.detail_tex, "
+                + _ssa(ins.b)
+                + ", "
+                + _ssa(ins.c)
+                + ")"
+            )
+        else:
+            rhs = "textureSampleLevel(flint_albedo_tex, flint_sampler, " + _ssa(ins.b) + ", " + _ssa(ins.c) + ")"
     elif op == IR_OP_SAMPLE_GRAD:
-        rhs = "textureSampleGrad(flint_albedo_tex, flint_sampler, " + _ssa(ins.b) + ", " + _ssa(ins.c) + ", " + _ssa(ins.d) + ")"
+        if ins.a != 0:
+            rhs = (
+                "flint_sample_slot_grad("
+                + _ssa(ins.a)
+                + ", inp.albedo_tex, inp.normal_tex, inp.orm_tex, inp.detail_tex, "
+                + _ssa(ins.b)
+                + ", "
+                + _ssa(ins.c)
+                + ", "
+                + _ssa(ins.d)
+                + ")"
+            )
+        else:
+            rhs = "textureSampleGrad(flint_albedo_tex, flint_sampler, " + _ssa(ins.b) + ", " + _ssa(ins.c) + ", " + _ssa(ins.d) + ")"
     else:
         return String("")
 
@@ -463,6 +507,7 @@ def emit_surface_wgsl(ir: ShaderIrGraph) -> String:
     for i in range(len(ir.params.specs)):
         ref sp = ir.params.specs[i]
         s += "// param[" + String(sp.slot) + "] " + sp.name + " (" + sp.kind_name() + ")\n"
+    s += "// uses_wpo: " + ("true" if ir.uses_wpo else "false") + "\n"
 
     s += "struct FlintShaderParams {\n"
     s += "    data: array<vec4<f32>, 4>,\n"
@@ -476,6 +521,9 @@ def emit_surface_wgsl(ir: ShaderIrGraph) -> String:
     if ir.uses_texture:
         s += "@group(1) @binding(1) var flint_albedo_tex: texture_2d<f32>;\n"
         s += "@group(1) @binding(2) var flint_sampler: sampler;\n"
+        s += "@group(1) @binding(5) var flint_normal_tex: texture_2d<f32>;\n"
+        s += "@group(1) @binding(6) var flint_orm_tex: texture_2d<f32>;\n"
+        s += "@group(1) @binding(7) var flint_detail_tex: texture_2d<f32>;\n"
 
     s += "\nstruct FlintSurfaceIn {\n"
     s += "    world_pos: vec3<f32>,\n"
@@ -527,6 +575,36 @@ def emit_surface_wgsl(ir: ShaderIrGraph) -> String:
     s += "    o.world_pos_offset = vec3<f32>(0.0, 0.0, 0.0);\n"
     s += "    return o;\n"
     s += "}\n\n"
+
+    if ir.uses_texture:
+        s += "fn flint_sample_slot_lod(\n"
+        s += "    slot: u32, albedo_slot: u32, normal_slot: u32, orm_slot: u32, detail_slot: u32, uv: vec2<f32>, lod: f32\n"
+        s += ") -> vec4<f32> {\n"
+        s += "    if (slot == normal_slot && normal_slot != albedo_slot) {\n"
+        s += "        return textureSampleLevel(flint_normal_tex, flint_sampler, uv, lod);\n"
+        s += "    }\n"
+        s += "    if (slot == orm_slot && orm_slot != albedo_slot) {\n"
+        s += "        return textureSampleLevel(flint_orm_tex, flint_sampler, uv, lod);\n"
+        s += "    }\n"
+        s += "    if (slot == detail_slot && detail_slot != albedo_slot) {\n"
+        s += "        return textureSampleLevel(flint_detail_tex, flint_sampler, uv, lod);\n"
+        s += "    }\n"
+        s += "    return textureSampleLevel(flint_albedo_tex, flint_sampler, uv, lod);\n"
+        s += "}\n\n"
+        s += "fn flint_sample_slot_grad(\n"
+        s += "    slot: u32, albedo_slot: u32, normal_slot: u32, orm_slot: u32, detail_slot: u32, uv: vec2<f32>, ddx: vec2<f32>, ddy: vec2<f32>\n"
+        s += ") -> vec4<f32> {\n"
+        s += "    if (slot == normal_slot && normal_slot != albedo_slot) {\n"
+        s += "        return textureSampleGrad(flint_normal_tex, flint_sampler, uv, ddx, ddy);\n"
+        s += "    }\n"
+        s += "    if (slot == orm_slot && orm_slot != albedo_slot) {\n"
+        s += "        return textureSampleGrad(flint_orm_tex, flint_sampler, uv, ddx, ddy);\n"
+        s += "    }\n"
+        s += "    if (slot == detail_slot && detail_slot != albedo_slot) {\n"
+        s += "        return textureSampleGrad(flint_detail_tex, flint_sampler, uv, ddx, ddy);\n"
+        s += "    }\n"
+        s += "    return textureSampleGrad(flint_albedo_tex, flint_sampler, uv, ddx, ddy);\n"
+        s += "}\n\n"
 
     s += "fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {\n"
 
@@ -632,7 +710,9 @@ def emit_wgsl(ir: ShaderIrGraph) -> String:
 # 2. Direct GLSL ES 3.00 Emission (`emit_glsl_es300`, `emit_surface_glsl_es300`)
 # ============================================================================
 
-def _emit_glsl_inst(ins: ShaderIrInst, indent: Int) -> String:
+def _emit_glsl_inst(
+    ins: ShaderIrInst, indent: Int, return_fallback: String = "flint_default_surface_out()"
+) -> String:
     var pad = _indent_str(indent)
     var op = ins.op
     var res = _ssa(ins.result_id)
@@ -653,7 +733,7 @@ def _emit_glsl_inst(ins: ShaderIrInst, indent: Int) -> String:
     if op == IR_OP_LOOP_END:
         return pad + "}\n"
     if op == IR_OP_RETURN_IF:
-        return pad + "if (" + _ssa(ins.a) + ") { return flint_default_surface_out(); }\n"
+        return pad + "if (" + _ssa(ins.a) + ") { return " + return_fallback + "; }\n"
     if op == IR_OP_STORE_VAR:
         return pad + _lvar(ins.a) + " = " + _ssa(ins.b) + ";\n"
 
@@ -770,9 +850,33 @@ def _emit_glsl_inst(ins: ShaderIrInst, indent: Int) -> String:
     elif op == IR_OP_EXTRACT:
         rhs = _ssa(ins.a) + "." + _comp_swizzle(ins.const_u32)
     elif op == IR_OP_SAMPLE_LOD:
-        rhs = "textureLod(u_flint_albedo_tex, " + _ssa(ins.b) + ", " + _ssa(ins.c) + ")"
+        if ins.a != 0:
+            rhs = (
+                "flint_sample_slot_lod("
+                + _ssa(ins.a)
+                + ", inp.albedo_tex, inp.normal_tex, inp.orm_tex, inp.detail_tex, "
+                + _ssa(ins.b)
+                + ", "
+                + _ssa(ins.c)
+                + ")"
+            )
+        else:
+            rhs = "textureLod(u_flint_albedo_tex, " + _ssa(ins.b) + ", " + _ssa(ins.c) + ")"
     elif op == IR_OP_SAMPLE_GRAD:
-        rhs = "textureGrad(u_flint_albedo_tex, " + _ssa(ins.b) + ", " + _ssa(ins.c) + ", " + _ssa(ins.d) + ")"
+        if ins.a != 0:
+            rhs = (
+                "flint_sample_slot_grad("
+                + _ssa(ins.a)
+                + ", inp.albedo_tex, inp.normal_tex, inp.orm_tex, inp.detail_tex, "
+                + _ssa(ins.b)
+                + ", "
+                + _ssa(ins.c)
+                + ", "
+                + _ssa(ins.d)
+                + ")"
+            )
+        else:
+            rhs = "textureGrad(u_flint_albedo_tex, " + _ssa(ins.b) + ", " + _ssa(ins.c) + ", " + _ssa(ins.d) + ")"
     else:
         return String("")
 
@@ -799,12 +903,16 @@ def emit_surface_glsl_es300(
     for i in range(len(ir.params.specs)):
         ref sp = ir.params.specs[i]
         s += "// param[" + String(sp.slot) + "] " + sp.name + " (" + sp.kind_name() + ")\n"
+    s += "// uses_wpo: " + ("true" if ir.uses_wpo else "false") + "\n"
 
     s += "uniform vec4 u_flint_params[4];\n"
     if _ir_uses_audio(ir):
         s += "uniform vec4 u_audio[4];\n"
     if ir.uses_texture:
         s += "uniform sampler2D u_flint_albedo_tex;\n"
+        s += "uniform sampler2D u_flint_normal_tex;\n"
+        s += "uniform sampler2D u_flint_orm_tex;\n"
+        s += "uniform sampler2D u_flint_detail_tex;\n"
 
     var should_emit_structs = emit_struct_defs
     if should_emit_structs:
@@ -857,6 +965,36 @@ def emit_surface_glsl_es300(
         s += "    o.clearcoat_roughness = 0.1;\n"
         s += "    o.world_pos_offset = vec3(0.0, 0.0, 0.0);\n"
         s += "    return o;\n"
+        s += "}\n\n"
+
+    if ir.uses_texture:
+        s += "vec4 flint_sample_slot_lod(\n"
+        s += "    uint slot, uint albedo_slot, uint normal_slot, uint orm_slot, uint detail_slot, vec2 uv, float lod\n"
+        s += ") {\n"
+        s += "    if (slot == normal_slot && normal_slot != albedo_slot) {\n"
+        s += "        return textureLod(u_flint_normal_tex, uv, lod);\n"
+        s += "    }\n"
+        s += "    if (slot == orm_slot && orm_slot != albedo_slot) {\n"
+        s += "        return textureLod(u_flint_orm_tex, uv, lod);\n"
+        s += "    }\n"
+        s += "    if (slot == detail_slot && detail_slot != albedo_slot) {\n"
+        s += "        return textureLod(u_flint_detail_tex, uv, lod);\n"
+        s += "    }\n"
+        s += "    return textureLod(u_flint_albedo_tex, uv, lod);\n"
+        s += "}\n\n"
+        s += "vec4 flint_sample_slot_grad(\n"
+        s += "    uint slot, uint albedo_slot, uint normal_slot, uint orm_slot, uint detail_slot, vec2 uv, vec2 ddx, vec2 ddy\n"
+        s += ") {\n"
+        s += "    if (slot == normal_slot && normal_slot != albedo_slot) {\n"
+        s += "        return textureGrad(u_flint_normal_tex, uv, ddx, ddy);\n"
+        s += "    }\n"
+        s += "    if (slot == orm_slot && orm_slot != albedo_slot) {\n"
+        s += "        return textureGrad(u_flint_orm_tex, uv, ddx, ddy);\n"
+        s += "    }\n"
+        s += "    if (slot == detail_slot && detail_slot != albedo_slot) {\n"
+        s += "        return textureGrad(u_flint_detail_tex, uv, ddx, ddy);\n"
+        s += "    }\n"
+        s += "    return textureGrad(u_flint_albedo_tex, uv, ddx, ddy);\n"
         s += "}\n\n"
 
     s += "FlintSurfaceOut flint_eval_surface(FlintSurfaceIn inp) {\n"
@@ -941,13 +1079,13 @@ def emit_surface_glsl_es300(
     s += "    out_surf.clearcoat = clamp(" + _lookup_out(out_map, "clearcoat", "0.0") + ", 0.0, 1.0);\n"
     s += "    out_surf.clearcoat_roughness = clamp(" + _lookup_out(out_map, "clearcoat_roughness", "0.1") + ", 0.04, 1.0);\n"
     s += (
-        "    out_surf.world_pos_offset = vec3("
+        "    out_surf.world_pos_offset = clamp(vec3("
         + _lookup_out(out_map, "world_pos_offset.x", "0.0")
         + ", "
         + _lookup_out(out_map, "world_pos_offset.y", "0.0")
         + ", "
         + _lookup_out(out_map, "world_pos_offset.z", "0.0")
-        + ");\n"
+        + "), vec3(-1000.0), vec3(1000.0));\n"
     )
     s += "    return out_surf;\n"
     s += "}\n"
@@ -965,6 +1103,238 @@ def emit_glsl_es300(
         include_version_header=include_version_header,
         emit_struct_defs=emit_struct_defs,
     )
+
+
+def emit_image_effect_wgsl(ir: ShaderIrGraph) -> String:
+    """Emits a complete, deterministic WGSL fullscreen `ImageEffect` module from `ShaderIrGraph`."""
+    var s = String("// Flint Engine v5 ShaderDsl v2 ImageEffect -> WGSL (effect: ") + ir.name + ")\n"
+    for i in range(len(ir.params.specs)):
+        ref sp = ir.params.specs[i]
+        s += "// param[" + String(sp.slot) + "] " + sp.name + " (" + sp.kind_name() + ")\n"
+
+    s += "struct FlintShaderParams {\n"
+    s += "    data: array<vec4<f32>, 4>,\n"
+    s += "};\n"
+    s += "@group(0) @binding(0) var<uniform> flint_params: FlintShaderParams;\n"
+    s += "struct FlintImageEffectUniforms {\n"
+    s += "    time_dt_res: vec4<f32>,\n"
+    s += "};\n"
+    s += "@group(0) @binding(1) var<uniform> flint_fx: FlintImageEffectUniforms;\n"
+    s += "@group(0) @binding(2) var flint_color_tex: texture_2d<f32>;\n"
+    s += "@group(0) @binding(3) var flint_prev_tex: texture_2d<f32>;\n"
+    s += "@group(0) @binding(4) var flint_fx_sampler: sampler;\n"
+    if _ir_uses_audio(ir):
+        s += "struct FlintAudioTelemetry {\n"
+        s += "    data: array<vec4<f32>, 4>,\n"
+        s += "};\n"
+        s += "@group(0) @binding(5) var<uniform> flint_audio: FlintAudioTelemetry;\n"
+
+    s += "\nstruct FlintImageEffectIn {\n"
+    s += "    color: vec3<f32>,\n"
+    s += "    previous: vec3<f32>,\n"
+    s += "    uv: vec2<f32>,\n"
+    s += "    time: f32,\n"
+    s += "    dt: f32,\n"
+    s += "};\n\n"
+
+    s += "fn flint_eval_image_effect(inp: FlintImageEffectIn) -> vec3<f32> {\n"
+    for i in range(len(ir.insts)):
+        ref ins = ir.insts[i]
+        if ins.op == IR_OP_INPUT:
+            s += (
+                "    let "
+                + _ssa(ins.result_id)
+                + ": "
+                + _wgsl_type(ins.result_type)
+                + " = "
+                + _image_effect_input_expr(ins.label, True)
+                + ";\n"
+            )
+        elif ins.op == IR_OP_PARAM_F32:
+            s += "    let " + _ssa(ins.result_id) + ": f32 = " + _param_access_wgsl(Int(ins.const_u32)) + "; // " + ins.label + "\n"
+        elif ins.op == IR_OP_CONST_F32:
+            s += "    let " + _ssa(ins.result_id) + ": f32 = " + _fmt_f32_literal(ins.const_f32) + ";\n"
+        elif ins.op == IR_OP_CONST_U32:
+            s += "    let " + _ssa(ins.result_id) + ": u32 = " + String(ins.const_u32) + "u;\n"
+        elif ins.op == IR_OP_CONST_BOOL:
+            var b_lit = String("true") if ins.const_u32 != 0 else String("false")
+            s += "    let " + _ssa(ins.result_id) + ": bool = " + b_lit + ";\n"
+        elif ins.op == IR_OP_VAR_F32:
+            s += "    var " + _lvar(ins.result_id) + ": f32 = 0.0;\n"
+        elif ins.op == IR_OP_VAR_U32:
+            s += "    var " + _lvar(ins.result_id) + ": u32 = 0u;\n"
+
+    var indent = 1
+    for i in range(len(ir.insts)):
+        ref ins = ir.insts[i]
+        var op = ins.op
+        if (
+            op == IR_OP_INPUT
+            or op == IR_OP_PARAM_F32
+            or op == IR_OP_CONST_F32
+            or op == IR_OP_CONST_U32
+            or op == IR_OP_CONST_BOOL
+            or op == IR_OP_VAR_F32
+            or op == IR_OP_VAR_U32
+        ):
+            continue
+        if op == IR_OP_ELSE or op == IR_OP_IF_END or op == IR_OP_LOOP_END:
+            if indent > 1:
+                indent -= 1
+        s += _emit_wgsl_inst(ins, indent, "inp.color")
+        if op == IR_OP_IF_BEGIN or op == IR_OP_ELSE or op == IR_OP_LOOP_BEGIN:
+            indent += 1
+
+    var out_map = Dict[String, UInt32]()
+    for i in range(len(ir.outputs)):
+        out_map[ir.outputs[i].name] = ir.outputs[i].id
+
+    s += (
+        "    return vec3<f32>("
+        + _lookup_out(out_map, "out_color.x", "inp.color.x")
+        + ", "
+        + _lookup_out(out_map, "out_color.y", "inp.color.y")
+        + ", "
+        + _lookup_out(out_map, "out_color.z", "inp.color.z")
+        + ");\n"
+    )
+    s += "}\n\n"
+
+    s += "struct FlintImageEffectVsOut {\n"
+    s += "    @builtin(position) pos: vec4<f32>,\n"
+    s += "    @location(0) uv: vec2<f32>,\n"
+    s += "};\n\n"
+    s += "@vertex\n"
+    s += "fn vs_image_effect(@builtin(vertex_index) vid: u32) -> FlintImageEffectVsOut {\n"
+    s += "    var p = array<vec2<f32>, 3>(\n"
+    s += "        vec2<f32>(-1.0, -1.0),\n"
+    s += "        vec2<f32>(3.0, -1.0),\n"
+    s += "        vec2<f32>(-1.0, 3.0),\n"
+    s += "    );\n"
+    s += "    var out: FlintImageEffectVsOut;\n"
+    s += "    out.pos = vec4<f32>(p[vid], 0.0, 1.0);\n"
+    s += "    out.uv = vec2<f32>(p[vid].x * 0.5 + 0.5, 0.5 - p[vid].y * 0.5);\n"
+    s += "    return out;\n"
+    s += "}\n\n"
+    s += "@fragment\n"
+    s += "fn fs_image_effect(v: FlintImageEffectVsOut) -> @location(0) vec4<f32> {\n"
+    s += "    var fx_in: FlintImageEffectIn;\n"
+    s += "    fx_in.color = textureSampleLevel(flint_color_tex, flint_fx_sampler, v.uv, 0.0).rgb;\n"
+    s += "    fx_in.previous = textureSampleLevel(flint_prev_tex, flint_fx_sampler, v.uv, 0.0).rgb;\n"
+    s += "    fx_in.uv = v.uv;\n"
+    s += "    fx_in.time = flint_fx.time_dt_res.x;\n"
+    s += "    fx_in.dt = flint_fx.time_dt_res.y;\n"
+    s += "    return vec4<f32>(max(flint_eval_image_effect(fx_in), vec3<f32>(0.0)), 1.0);\n"
+    s += "}\n"
+    return s^
+
+
+def emit_image_effect_glsl_es300(
+    ir: ShaderIrGraph,
+    include_version_header: Bool = True,
+) -> String:
+    """Emits a complete, deterministic GLSL ES 3.00 fullscreen `ImageEffect` shader from `ShaderIrGraph`."""
+    var s = String("")
+    if include_version_header:
+        s += "#version 300 es\n"
+        s += "precision highp float;\n"
+        s += "precision highp int;\n"
+    s += "// Flint Engine v5 ShaderDsl v2 ImageEffect -> GLSL ES 3.00 (effect: " + ir.name + ")\n"
+    for i in range(len(ir.params.specs)):
+        ref sp = ir.params.specs[i]
+        s += "// param[" + String(sp.slot) + "] " + sp.name + " (" + sp.kind_name() + ")\n"
+
+    s += "uniform vec4 u_flint_params[4];\n"
+    if _ir_uses_audio(ir):
+        s += "uniform vec4 u_audio[4];\n"
+    s += "uniform sampler2D u_flint_color_tex;\n"
+    s += "uniform sampler2D u_flint_prev_tex;\n"
+    s += "uniform float u_time;\n"
+    s += "uniform float u_dt;\n"
+    s += "in vec2 v_uv;\n"
+    s += "out vec4 fragColor;\n\n"
+
+    s += "struct FlintImageEffectIn {\n"
+    s += "    vec3 color;\n"
+    s += "    vec3 previous;\n"
+    s += "    vec2 uv;\n"
+    s += "    float time;\n"
+    s += "    float dt;\n"
+    s += "};\n\n"
+
+    s += "vec3 flint_eval_image_effect(FlintImageEffectIn inp) {\n"
+    for i in range(len(ir.insts)):
+        ref ins = ir.insts[i]
+        if ins.op == IR_OP_INPUT:
+            s += (
+                "    "
+                + _glsl_type(ins.result_type)
+                + " "
+                + _ssa(ins.result_id)
+                + " = "
+                + _image_effect_input_expr(ins.label, False)
+                + ";\n"
+            )
+        elif ins.op == IR_OP_PARAM_F32:
+            s += "    float " + _ssa(ins.result_id) + " = " + _param_access_glsl(Int(ins.const_u32)) + "; // " + ins.label + "\n"
+        elif ins.op == IR_OP_CONST_F32:
+            s += "    float " + _ssa(ins.result_id) + " = " + _fmt_f32_literal(ins.const_f32) + ";\n"
+        elif ins.op == IR_OP_CONST_U32:
+            s += "    uint " + _ssa(ins.result_id) + " = " + String(ins.const_u32) + "u;\n"
+        elif ins.op == IR_OP_CONST_BOOL:
+            var b_lit = String("true") if ins.const_u32 != 0 else String("false")
+            s += "    bool " + _ssa(ins.result_id) + " = " + b_lit + ";\n"
+        elif ins.op == IR_OP_VAR_F32:
+            s += "    float " + _lvar(ins.result_id) + " = 0.0;\n"
+        elif ins.op == IR_OP_VAR_U32:
+            s += "    uint " + _lvar(ins.result_id) + " = 0u;\n"
+
+    var indent = 1
+    for i in range(len(ir.insts)):
+        ref ins = ir.insts[i]
+        var op = ins.op
+        if (
+            op == IR_OP_INPUT
+            or op == IR_OP_PARAM_F32
+            or op == IR_OP_CONST_F32
+            or op == IR_OP_CONST_U32
+            or op == IR_OP_CONST_BOOL
+            or op == IR_OP_VAR_F32
+            or op == IR_OP_VAR_U32
+        ):
+            continue
+        if op == IR_OP_ELSE or op == IR_OP_IF_END or op == IR_OP_LOOP_END:
+            if indent > 1:
+                indent -= 1
+        s += _emit_glsl_inst(ins, indent, "inp.color")
+        if op == IR_OP_IF_BEGIN or op == IR_OP_ELSE or op == IR_OP_LOOP_BEGIN:
+            indent += 1
+
+    var out_map = Dict[String, UInt32]()
+    for i in range(len(ir.outputs)):
+        out_map[ir.outputs[i].name] = ir.outputs[i].id
+
+    s += (
+        "    return vec3("
+        + _lookup_out(out_map, "out_color.x", "inp.color.x")
+        + ", "
+        + _lookup_out(out_map, "out_color.y", "inp.color.y")
+        + ", "
+        + _lookup_out(out_map, "out_color.z", "inp.color.z")
+        + ");\n"
+    )
+    s += "}\n\n"
+
+    s += "void main() {\n"
+    s += "    FlintImageEffectIn fx_in;\n"
+    s += "    fx_in.color = texture(u_flint_color_tex, v_uv).rgb;\n"
+    s += "    fx_in.previous = texture(u_flint_prev_tex, v_uv).rgb;\n"
+    s += "    fx_in.uv = v_uv;\n"
+    s += "    fx_in.time = u_time;\n"
+    s += "    fx_in.dt = u_dt;\n"
+    s += "    fragColor = vec4(max(flint_eval_image_effect(fx_in), vec3(0.0)), 1.0);\n"
+    s += "}\n"
+    return s^
 
 
 # ============================================================================
@@ -1031,8 +1401,8 @@ def validate_wgsl_source(src: String) -> ShaderSourceValidation:
         return ShaderSourceValidation(False, bal[1], bal[2], bal[3])
     if src.find("struct FlintShaderParams") < 0:
         return ShaderSourceValidation(False, String("missing FlintShaderParams struct"), bal[2], bal[3])
-    if src.find("fn flint_eval_surface(") < 0:
-        return ShaderSourceValidation(False, String("missing flint_eval_surface entry"), bal[2], bal[3])
+    if src.find("fn flint_eval_surface(") < 0 and src.find("fn flint_eval_image_effect(") < 0:
+        return ShaderSourceValidation(False, String("missing flint_eval_surface or flint_eval_image_effect entry"), bal[2], bal[3])
     if src.find("#version") >= 0:
         return ShaderSourceValidation(False, String("GLSL #version directive leaked into WGSL"), bal[2], bal[3])
     if src.find("inversesqrt(") >= 0:
@@ -1051,8 +1421,8 @@ def validate_glsl_es300_source(src: String, require_version_header: Bool = True)
         return ShaderSourceValidation(False, String("missing #version 300 es header"), bal[2], bal[3])
     if src.find("uniform vec4 u_flint_params[4];") < 0:
         return ShaderSourceValidation(False, String("missing u_flint_params[4] uniform"), bal[2], bal[3])
-    if src.find("FlintSurfaceOut flint_eval_surface(") < 0:
-        return ShaderSourceValidation(False, String("missing flint_eval_surface entry"), bal[2], bal[3])
+    if src.find("FlintSurfaceOut flint_eval_surface(") < 0 and src.find("vec3 flint_eval_image_effect(") < 0:
+        return ShaderSourceValidation(False, String("missing flint_eval_surface or flint_eval_image_effect entry"), bal[2], bal[3])
     if src.find("fma(") >= 0:
         return ShaderSourceValidation(False, String("fma() is invalid in GLSL ES 3.00"), bal[2], bal[3])
     if src.find("inverseSqrt(") >= 0:

@@ -20,7 +20,10 @@ from flint.render.shader_dsl import (
     GpuU32,
     GpuVec2,
     GpuVec3,
+    IR_TYPE_F32,
     ShaderDsl,
+    ShaderIrGraph,
+    ShaderIrOutput,
     abs_f,
     atan2_f,
     clamp_f,
@@ -81,6 +84,39 @@ def compile_image_effect(effect: ImageEffectFn) -> List[UInt32]:
     hist.store_vec3(at, out)
     d.end_if()
     return d.finish()
+
+
+def compile_image_effect_ir(effect: ImageEffectFn, name: String = "effect") -> ShaderIrGraph:
+    """Captures an `ImageEffectFn` into structured SSA IR (`ShaderIrGraph`) for WGSL/GLSL ES 3.00 transpilation."""
+    var d = ShaderDsl(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=0)
+    d.configure_ir_param_capture()
+
+    var col_r = d.declare_ir_input_f32("color.x")
+    var col_g = d.declare_ir_input_f32("color.y")
+    var col_b = d.declare_ir_input_f32("color.z")
+    var prev_r = d.declare_ir_input_f32("previous.x")
+    var prev_g = d.declare_ir_input_f32("previous.y")
+    var prev_b = d.declare_ir_input_f32("previous.z")
+    var uv_x = d.declare_ir_input_f32("uv.x")
+    var uv_y = d.declare_ir_input_f32("uv.y")
+    var t_sec = d.declare_ir_input_f32("time")
+    var dt_sec = d.declare_ir_input_f32("dt")
+
+    var inp = ImageEffectInputs(
+        color=GpuVec3(col_r, col_g, col_b),
+        previous=GpuVec3(prev_r, prev_g, prev_b),
+        uv=GpuVec2(uv_x, uv_y),
+        time=t_sec,
+        dt=dt_sec,
+    )
+    var out_raw = effect(d, inp)
+    var out_rgb = out_raw if out_raw.mod_addr != 0 else inp.color
+
+    var outs = List[ShaderIrOutput]()
+    outs.append(ShaderIrOutput("out_color.x", out_rgb.x_id, IR_TYPE_F32))
+    outs.append(ShaderIrOutput("out_color.y", out_rgb.y_id, IR_TYPE_F32))
+    outs.append(ShaderIrOutput("out_color.z", out_rgb.z_id, IR_TYPE_F32))
+    return d.build_ir(name, outs)
 
 
 @fieldwise_init

@@ -43,6 +43,8 @@ function createFlintDrawPlanner(gl) {
   }
   function compatible(a,b) {
     return a.id === b.id && !a.wire && !b.wire && !a.blend && !b.blend && a.uvMask === b.uvMask && a.occlusionStrength === b.occlusionStrength &&
+      (a.customShaderId ?? -1) === (b.customShaderId ?? -1) && Boolean(a.isWater) === Boolean(b.isWater) &&
+      (a.detailMap || 0) === (b.detailMap || 0) &&
       same(a.color,b.color) && same(a.emission,b.emission) && same(a.surface,b.surface) &&
       same(a.uvScale,b.uvScale) && same(a.coat,b.coat) && a.specular===b.specular && same(a.sheen,b.sheen) && same(a.maps,b.maps);
   }

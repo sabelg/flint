@@ -11,6 +11,7 @@ import zlib
 from pathlib import Path
 
 CORE_RUNTIME_FILES = (
+    "sketch_lights.js",
     "sketch_geometry.js",
     "sketch_textures.js",
     "vendor/meshopt_reference.js",
@@ -35,6 +36,7 @@ PUBLIC_RUNTIME_SYMBOLS = (
     "createFlintScene",
     "makeFlintGeometry",
     "createFlintCamera",
+    "evaluateFlintCameraSpline",
     "createFlintPicker",
     "createFlintTextures",
     "createFlintModels",
@@ -128,6 +130,8 @@ def _load_meta(source: Path) -> dict:
             "camera-texture",
         ],
         "downgrades": [],
+        "gaussian_splats": [],
+        "gaussian_splats_count": 0,
         "tweaks": {"version": 1, "controls": []},
     }
     if not meta_path.is_file():
@@ -404,7 +408,7 @@ def main(argv=None):
         adapter = wrap_scoped_runtime(
             "\n".join(
                 Path(__file__).with_name(script_name).read_text()
-                for script_name in ("sketch_lights.js", "sketch_runtime.js")
+                for script_name in ("sketch_runtime.js",)
             ),
             include_compat=False,
         )

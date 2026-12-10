@@ -135,13 +135,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 const FLINT_WEBGPU_BLOOM_WGSL = /* wgsl */ `
 struct BloomParams {
-  threshold_knee: vec4<f32>, // (threshold, knee, intensity, pass_mode)
+  threshold_knee: vec4<f32>, // (threshold, knee, intensity, pass_mode: 0=bright+down, 1=down, 2=upsample+add)
   texel_size: vec4<f32>,     // (1/w, 1/h, mip_level, 0)
 };
 @group(0) @binding(0) var<uniform> bloom: BloomParams;
 @group(0) @binding(1) var src_tex: texture_2d<f32>;
 @group(0) @binding(2) var src_sampler: sampler;
 @group(0) @binding(3) var dst_tex: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(4) var base_mip_tex: texture_2d<f32>;
 
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -167,6 +168,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let soft = clamp(luma - bloom.threshold_knee.x + bloom.threshold_knee.y, 0.0, 2.0 * bloom.threshold_knee.y);
     let contrib = max(luma - bloom.threshold_knee.x, (soft * soft) / max(0.0001, 4.0 * bloom.threshold_knee.y));
     sum = sum * (contrib / max(luma, 0.0001));
+  } else if (bloom.threshold_knee.w >= 1.5) {
+    let base_col = textureLoad(base_mip_tex, vec2<i32>(gid.xy), 0).rgb;
+    sum = base_col + sum * bloom.threshold_knee.z;
+    textureStore(dst_tex, vec2<i32>(gid.xy), vec4<f32>(sum, 1.0));
+    return;
   }
   textureStore(dst_tex, vec2<i32>(gid.xy), vec4<f32>(sum * bloom.threshold_knee.z, 1.0));
 }
@@ -182,6 +188,7 @@ struct FlintFrameUniforms {
   sky_zenith: vec4<f32>,
   sky_horizon: vec4<f32>,
   viewport_fog: vec4<f32>,
+  water_clip: vec4<f32>,
 };
 struct FlintDrawTransform {
   model: mat4x4<f32>,
@@ -209,6 +216,7 @@ struct FlintFrameUniforms {
   sky_zenith: vec4<f32>,
   sky_horizon: vec4<f32>,
   viewport_fog: vec4<f32>,
+  water_clip: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> frame: FlintFrameUniforms;
 
@@ -239,6 +247,140 @@ fn fs_sky(inp: SkyOut) -> @location(0) vec4<f32> {
   let sun_h = clamp(frame.sun_dir_strength.y * 0.5 + 0.5, 0.0, 1.0);
   let horizon_glow = exp(-abs(h - sun_h * 0.45) * 6.0) * 0.18 * frame.sun_dir_strength.w;
   col += frame.sun_color_env.rgb * horizon_glow;
+  return vec4<f32>(max(col, vec3<f32>(0.0)), 1.0);
+}
+`;
+
+const FLINT_WEBGPU_WATER_WGSL = /* wgsl */ `
+struct FlintFrameUniforms {
+  view_proj: mat4x4<f32>,
+  light_view_proj: mat4x4<f32>,
+  eye_time: vec4<f32>,
+  sun_dir_strength: vec4<f32>,
+  sun_color_env: vec4<f32>,
+  sky_zenith: vec4<f32>,
+  sky_horizon: vec4<f32>,
+  viewport_fog: vec4<f32>,
+  water_clip: vec4<f32>,
+};
+struct FlintDrawTransform {
+  model: mat4x4<f32>,
+  color_metallic: vec4<f32>,
+  emission_roughness: vec4<f32>,
+  pbr_extra: vec4<f32>,
+};
+struct FlintWaterUniforms {
+  inv_view_proj: mat4x4<f32>,
+  absorption_level: vec4<f32>,
+  wave_foam_time: vec4<f32>,
+  depth_dims: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> frame: FlintFrameUniforms;
+@group(0) @binding(2) var<storage, read> draw_transforms: array<FlintDrawTransform>;
+@group(1) @binding(0) var<uniform> water: FlintWaterUniforms;
+@group(1) @binding(1) var water_refl_tex: texture_2d<f32>;
+@group(1) @binding(2) var opaque_hdr_tex: texture_2d<f32>;
+@group(1) @binding(3) var opaque_depth_tex: texture_depth_2d;
+@group(1) @binding(4) var water_sampler: sampler;
+
+struct WaterVsIn {
+  @location(0) position: vec3<f32>,
+  @location(1) normal: vec3<f32>,
+  @location(2) uv: vec2<f32>,
+  @location(3) color: vec4<f32>,
+};
+struct WaterVsOut {
+  @builtin(position) clip_pos: vec4<f32>,
+  @location(0) world_pos: vec3<f32>,
+};
+
+@vertex
+fn vs_water(v: WaterVsIn, @builtin(instance_index) inst: u32) -> WaterVsOut {
+  let wp = (draw_transforms[inst].model * vec4<f32>(v.position, 1.0)).xyz;
+  var o: WaterVsOut;
+  o.clip_pos = frame.view_proj * vec4<f32>(wp, 1.0);
+  o.world_pos = wp;
+  return o;
+}
+
+@fragment
+fn fs_water(inp: WaterVsOut) -> @location(0) vec4<f32> {
+  let screen_uv = clamp(inp.clip_pos.xy * frame.viewport_fog.xy, vec2<f32>(0.001), vec2<f32>(0.999));
+  let max_xy = max(vec2<i32>(1, 1), vec2<i32>(i32(water.depth_dims.x), i32(water.depth_dims.y))) - vec2<i32>(1, 1);
+  let pix = clamp(vec2<i32>(inp.clip_pos.xy), vec2<i32>(0, 0), max_xy);
+  let raw_depth = textureLoad(opaque_depth_tex, pix, 0);
+  let ndc = vec4<f32>(screen_uv.x * 2.0 - 1.0, 1.0 - screen_uv.y * 2.0, raw_depth, 1.0);
+  let seabed_h = water.inv_view_proj * ndc;
+  let seabed_world = seabed_h.xyz / max(abs(seabed_h.w), 1e-5);
+  let water_depth = select(max(0.0, inp.world_pos.y - seabed_world.y), 12.0, raw_depth >= 0.9999);
+
+  let ws = max(0.15, water.wave_foam_time.x);
+  let wt = water.wave_foam_time.y;
+  let foam_amp = water.wave_foam_time.z;
+  let w1 = sin(inp.world_pos.x * ws * 2.1 + wt * 1.9) * cos(inp.world_pos.z * ws * 1.7 - wt * 1.4);
+  let w2 = cos((inp.world_pos.x - inp.world_pos.z) * ws * 3.3 + wt * 2.6);
+  let slope = vec2<f32>(
+    cos(inp.world_pos.x * ws * 2.1 + wt * 1.9) * ws * 0.075 - sin((inp.world_pos.x - inp.world_pos.z) * ws * 3.3 + wt * 2.6) * ws * 0.045,
+    -sin(inp.world_pos.z * ws * 1.7 - wt * 1.4) * ws * 0.065 + sin((inp.world_pos.x - inp.world_pos.z) * ws * 3.3 + wt * 2.6) * ws * 0.045
+  );
+  let N = normalize(vec3<f32>(slope.x, 1.0, slope.y));
+  let V = normalize(frame.eye_time.xyz - inp.world_pos);
+  let L = normalize(frame.sun_dir_strength.xyz);
+  let R = reflect(-V, N);
+
+  let absorp = max(vec3<f32>(0.02), water.absorption_level.rgb);
+  let transmittance = exp(-absorp * water_depth);
+  let refr_uv = clamp(screen_uv + N.xz * (0.025 * min(1.0, water_depth)), vec2<f32>(0.002), vec2<f32>(0.998));
+  let refr = textureSampleLevel(opaque_hdr_tex, water_sampler, refr_uv, 0.0).rgb;
+  let deep_col = mix(vec3<f32>(0.02, 0.09, 0.14), absorp * 0.18, 0.35);
+  let underwater = refr * transmittance + (vec3<f32>(1.0) - transmittance) * deep_col;
+
+  let refl_uv = clamp(screen_uv + N.xz * 0.045, vec2<f32>(0.002), vec2<f32>(0.998));
+  var refl_col = textureSampleLevel(water_refl_tex, water_sampler, refl_uv, 0.0).rgb;
+  if (water.wave_foam_time.w < 0.5) {
+    refl_col = mix(frame.sky_horizon.rgb, frame.sky_zenith.rgb, clamp(R.y * 0.5 + 0.5, 0.0, 1.0));
+  }
+  // Screen-space reflection (SSR) raymarch in opaque depth buffer
+  var ssr_hit = 0.0;
+  var ssr_col = vec3<f32>(0.0);
+  var ray_len = 0.35;
+  for (var si = 0; si < 8; si = si + 1) {
+    let march_p = inp.world_pos + R * ray_len;
+    let clip_p = frame.view_proj * vec4<f32>(march_p, 1.0);
+    if (clip_p.w > 0.01) {
+      let ndc_p = clip_p.xyz / clip_p.w;
+      let uv_p = vec2<f32>(ndc_p.x * 0.5 + 0.5, 0.5 - ndc_p.y * 0.5);
+      if (uv_p.x > 0.01 && uv_p.x < 0.99 && uv_p.y > 0.01 && uv_p.y < 0.99 && ndc_p.z > 0.0 && ndc_p.z < 1.0) {
+        let s_pix = clamp(vec2<i32>(uv_p * water.depth_dims.xy), vec2<i32>(0, 0), max_xy);
+        let s_depth = textureLoad(opaque_depth_tex, s_pix, 0);
+        if (s_depth < 0.9999 && ndc_p.z > s_depth && ndc_p.z < s_depth + 0.025) {
+          ssr_col = textureSampleLevel(opaque_hdr_tex, water_sampler, uv_p, 0.0).rgb;
+          ssr_hit = 0.78;
+          break;
+        }
+      }
+    }
+    ray_len = ray_len * 1.45 + 0.25;
+  }
+  refl_col = mix(refl_col, ssr_col, ssr_hit);
+
+  let ndv = clamp(dot(N, V), 0.0, 1.0);
+  let fresnel = 0.02 + 0.98 * pow(1.0 - ndv, 5.0);
+  let H = normalize(L + V);
+  let spec = pow(max(dot(N, H), 0.0), 192.0) * 2.2 * frame.sun_color_env.rgb * frame.sun_dir_strength.w;
+  var col = mix(underwater, refl_col + spec, fresnel);
+
+  let crest = smoothstep(0.55, 0.95, 0.5 + 0.5 * (w1 * 0.6 + w2 * 0.4));
+  let shore = smoothstep(0.45, 0.0, water_depth);
+  let foam_mask = clamp((crest * 0.65 + shore * 0.85) * foam_amp, 0.0, 1.0);
+  col = mix(col, vec3<f32>(0.92, 0.96, 0.99), foam_mask * 0.65);
+
+  let fog_density = frame.viewport_fog.z;
+  if (fog_density > 0.00001) {
+    let fog_dist = length(frame.eye_time.xyz - inp.world_pos);
+    let fog_t = 1.0 - exp(-fog_dist * fog_density);
+    col = mix(col, frame.sky_horizon.rgb, clamp(fog_t, 0.0, 0.92));
+  }
   return vec4<f32>(max(col, vec3<f32>(0.0)), 1.0);
 }
 `;
@@ -393,6 +535,237 @@ function buildIdentityLut3D(size = 16) {
   return { size: n, data };
 }
 
+const FLINT_WEBGPU_3DGS_WGSL = /* wgsl */ `
+struct FlintSplatUniforms {
+  view_proj: mat4x4<f32>,
+  eye_tan: vec4<f32>,          // (eye.xyz, tanHalfFov)
+  fwd_aspect: vec4<f32>,       // (fwd.xyz, aspect)
+  rgt_halfH: vec4<f32>,        // (right.xyz, halfHeight)
+  up_near: vec4<f32>,          // (up.xyz, nearZ)
+  vp_wh_deg_stride: vec4<f32>, // (width, height, maxShDeg, vec4sPerSplat)
+};
+
+@group(0) @binding(0) var<uniform> u_splat: FlintSplatUniforms;
+@group(0) @binding(1) var<storage, read> splat_data: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> splat_order: array<u32>;
+
+struct SplatVertOut {
+  @builtin(position) clip_pos: vec4<f32>,
+  @location(0) delta_px: vec2<f32>,
+  @location(1) conic: vec3<f32>,
+  @location(2) rgb_lin: vec3<f32>,
+  @location(3) opacity: f32,
+};
+
+fn flint_srgb_to_lin_v3(c: vec3<f32>) -> vec3<f32> {
+  let cl = max(c, vec3<f32>(0.0));
+  let lo = cl / 12.92;
+  let hi = pow((cl + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4));
+  return select(hi, lo, cl <= vec3<f32>(0.04045));
+}
+
+@vertex
+fn vs_splat(
+  @builtin(vertex_index) vid: u32,
+  @builtin(instance_index) iid: u32,
+) -> SplatVertOut {
+  var out: SplatVertOut;
+  out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+  out.delta_px = vec2<f32>(0.0);
+  out.conic = vec3<f32>(0.0);
+  out.rgb_lin = vec3<f32>(0.0);
+  out.opacity = 0.0;
+
+  let sid = splat_order[iid];
+  let stride = u32(max(4.0, u_splat.vp_wh_deg_stride.w + 0.5));
+  let base = sid * stride;
+
+  let v0 = splat_data[base + 0u];
+  let pos_w = v0.xyz;
+  let op = v0.w;
+  if (op <= 0.004) {
+    return out;
+  }
+
+  let eye = u_splat.eye_tan.xyz;
+  let tan_hy = max(1e-4, u_splat.eye_tan.w);
+  let fwd = u_splat.fwd_aspect.xyz;
+  let aspect = max(1e-4, u_splat.fwd_aspect.w);
+  let rgt = u_splat.rgt_halfH.xyz;
+  let half_h = u_splat.rgt_halfH.w;
+  let up_v = u_splat.up_near.xyz;
+  let near_z = max(0.01, u_splat.up_near.w);
+  let vp_w = max(1.0, u_splat.vp_wh_deg_stride.x);
+  let vp_h = max(1.0, u_splat.vp_wh_deg_stride.y);
+
+  let rel = pos_w - eye;
+  let vx = dot(rel, rgt);
+  let vy = dot(rel, up_v);
+  let vz = dot(rel, fwd);
+  if (vz <= near_z) {
+    return out;
+  }
+
+  let v1 = splat_data[base + 1u]; // s00, s01, s02, s11
+  let v2 = splat_data[base + 2u]; // s12, s22, sh_deg, pad
+  let s00 = v1.x; let s01 = v1.y; let s02 = v1.z; let s11 = v1.w;
+  let s12 = v2.x; let s22 = v2.y;
+
+  var j0 = vec3<f32>(0.0);
+  var j1 = vec3<f32>(0.0);
+  if (half_h > 0.0) {
+    let f_ortho = 0.5 * vp_h / half_h;
+    j0 = vec3<f32>(f_ortho, 0.0, 0.0);
+    j1 = vec3<f32>(0.0, f_ortho, 0.0);
+  } else {
+    let tan_hx = tan_hy * aspect;
+    let fx = 0.5 * vp_w / tan_hx;
+    let fy = 0.5 * vp_h / tan_hy;
+    let inv_z = 1.0 / vz;
+    let uc = clamp(vx * inv_z, -1.3 * tan_hx, 1.3 * tan_hx);
+    let vc = clamp(vy * inv_z, -1.3 * tan_hy, 1.3 * tan_hy);
+    j0 = vec3<f32>(fx * inv_z, 0.0, -fx * uc * inv_z);
+    j1 = vec3<f32>(0.0, fy * inv_z, -fy * vc * inv_z);
+  }
+
+  let t0 = rgt * j0.x + up_v * j0.y + fwd * j0.z;
+  let t1 = rgt * j1.x + up_v * j1.y + fwd * j1.z;
+  let sv0 = vec3<f32>(
+    s00 * t0.x + s01 * t0.y + s02 * t0.z,
+    s01 * t0.x + s11 * t0.y + s12 * t0.z,
+    s02 * t0.x + s12 * t0.y + s22 * t0.z
+  );
+  let sv1 = vec3<f32>(
+    s00 * t1.x + s01 * t1.y + s02 * t1.z,
+    s01 * t1.x + s11 * t1.y + s12 * t1.z,
+    s02 * t1.x + s12 * t1.y + s22 * t1.z
+  );
+
+  let cov00 = dot(t0, sv0) + 0.3;
+  let cov01 = dot(t0, sv1);
+  let cov11 = dot(t1, sv1) + 0.3;
+  let det = cov00 * cov11 - cov01 * cov01;
+  if (det <= 1e-6) {
+    return out;
+  }
+  let inv_det = 1.0 / det;
+  let conic = vec3<f32>(cov11 * inv_det, -cov01 * inv_det, cov00 * inv_det);
+
+  let mid = 0.5 * (cov00 + cov11);
+  let rad = sqrt(max(0.0, mid * mid - det));
+  let l1 = mid + rad;
+  let l2 = max(0.1, mid - rad);
+  var e1 = vec2<f32>(1.0, 0.0);
+  if (abs(cov01) > 1e-7) {
+    if (cov00 >= cov11) {
+      e1 = normalize(vec2<f32>(l1 - cov11, cov01));
+    } else {
+      e1 = normalize(vec2<f32>(cov01, l1 - cov00));
+    }
+  } else if (cov11 > cov00) {
+    e1 = vec2<f32>(0.0, 1.0);
+  }
+  let e2 = vec2<f32>(-e1.y, e1.x);
+  let max_r = max(vp_w, vp_h);
+  let r1 = min(max_r, 3.0 * sqrt(l1));
+  let r2 = min(max_r, 3.0 * sqrt(l2));
+
+  var corners = array<vec2<f32>, 6>(
+    vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
+    vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0)
+  );
+  let corner = corners[vid % 6u];
+  let d_px = corner.x * r1 * e1 + corner.y * r2 * e2;
+  let clip_c = u_splat.view_proj * vec4<f32>(pos_w, 1.0);
+  if (clip_c.w <= 1e-6) {
+    return out;
+  }
+  let ndc_c = clip_c.xyz / clip_c.w;
+  let ndc_off = vec2<f32>(2.0 * d_px.x / vp_w, 2.0 * d_px.y / vp_h);
+
+  // SH degree 0..3 evaluation
+  let sh_dc = splat_data[base + 3u].xyz;
+  var rgb = vec3<f32>(0.5) + 0.28209479 * sh_dc;
+  let max_deg = min(i32(u_splat.vp_wh_deg_stride.z + 0.5), i32(v2.z + 0.5));
+  if (max_deg >= 1 && stride >= 16u) {
+    let dir = normalize(rel);
+    let dx = dir.x; let dy = dir.y; let dz = dir.z;
+    let c1 = 0.48860251;
+    let r4 = splat_data[base + 4u];
+    let r5 = splat_data[base + 5u];
+    let r6 = splat_data[base + 6u];
+    let s1 = vec3<f32>(r4.x, r4.y, r4.z);
+    let s2 = vec3<f32>(r4.w, r5.x, r5.y);
+    let s3 = vec3<f32>(r5.z, r5.w, r6.x);
+    rgb = rgb - c1 * dy * s1 + c1 * dz * s2 - c1 * dx * s3;
+    if (max_deg >= 2) {
+      let xx = dx * dx; let yy = dy * dy; let zz = dz * dz;
+      let xy = dx * dy; let yz = dy * dz; let xz = dx * dz;
+      let r7 = splat_data[base + 7u];
+      let r8 = splat_data[base + 8u];
+      let r9 = splat_data[base + 9u];
+      let s4 = vec3<f32>(r6.y, r6.z, r6.w);
+      let s5 = vec3<f32>(r7.x, r7.y, r7.z);
+      let s6 = vec3<f32>(r7.w, r8.x, r8.y);
+      let s7 = vec3<f32>(r8.z, r8.w, r9.x);
+      let s8 = vec3<f32>(r9.y, r9.z, r9.w);
+      rgb += (1.09254843 * xy) * s4
+           + (-1.09254843 * yz) * s5
+           + (0.31539157 * (2.0 * zz - xx - yy)) * s6
+           + (-1.09254843 * xz) * s7
+           + (0.54627422 * (xx - yy)) * s8;
+      if (max_deg >= 3) {
+        let r10 = splat_data[base + 10u];
+        let r11 = splat_data[base + 11u];
+        let r12 = splat_data[base + 12u];
+        let r13 = splat_data[base + 13u];
+        let r14 = splat_data[base + 14u];
+        let r15 = splat_data[base + 15u];
+        let s9  = vec3<f32>(r10.x, r10.y, r10.z);
+        let s10 = vec3<f32>(r10.w, r11.x, r11.y);
+        let s11 = vec3<f32>(r11.z, r11.w, r12.x);
+        let s12 = vec3<f32>(r12.y, r12.z, r12.w);
+        let s13 = vec3<f32>(r13.x, r13.y, r13.z);
+        let s14 = vec3<f32>(r13.w, r14.x, r14.y);
+        let s15 = vec3<f32>(r14.z, r14.w, r15.x);
+        rgb += (-0.59004359 * dy * (3.0 * xx - yy)) * s9
+             + (2.89061144 * xy * dz) * s10
+             + (-0.45704580 * dy * (4.0 * zz - xx - yy)) * s11
+             + (0.37317633 * dz * (2.0 * zz - 3.0 * xx - 3.0 * yy)) * s12
+             + (-0.45704580 * dx * (4.0 * zz - xx - yy)) * s13
+             + (1.44530572 * dz * (xx - yy)) * s14
+             + (-0.59004359 * dx * (xx - 3.0 * yy)) * s15;
+      }
+    }
+  }
+
+  out.clip_pos = vec4<f32>(ndc_c.xy + ndc_off, ndc_c.z, 1.0);
+  out.delta_px = d_px;
+  out.conic = conic;
+  out.rgb_lin = flint_srgb_to_lin_v3(max(rgb, vec3<f32>(0.0)));
+  out.opacity = op;
+  return out;
+}
+
+@fragment
+fn fs_splat(inp: SplatVertOut) -> @location(0) vec4<f32> {
+  if (inp.opacity <= 0.004) {
+    discard;
+  }
+  let dx = inp.delta_px.x;
+  let dy = inp.delta_px.y;
+  let power = -0.5 * (inp.conic.x * dx * dx + 2.0 * inp.conic.y * dx * dy + inp.conic.z * dy * dy);
+  if (power > 0.0 || power < -4.5) {
+    discard;
+  }
+  let alpha = min(0.99, inp.opacity * exp(power));
+  if (alpha < (1.0 / 255.0)) {
+    discard;
+  }
+  return vec4<f32>(inp.rgb_lin * alpha, alpha);
+}
+`;
+
 /**
  * Wraps a pure-Mojo `shader_transpile.mojo:emit_wgsl()` custom surface snippet into a complete
  * Forward+ PBR WebGPU vertex+fragment WGSL module without binding or struct collisions.
@@ -400,9 +773,17 @@ function buildIdentityLut3D(size = 16) {
 function buildWebGPUSurfaceModule(wgslSnippet = "", options = {}) {
   const snippet = String(wgslSnippet || "").trim();
   const hasCustom = Boolean(snippet && /\bfn\s+flint_eval_surface\s*\(/.test(snippet));
+  const usesWpo = hasCustom && (
+    options.usesWpo === true ||
+    /\/\/\s*uses_wpo:\s*true\b/.test(snippet) ||
+    (options.usesWpo !== false && !/\/\/\s*uses_wpo:\s*false\b/.test(snippet) && /\bworld_pos_offset\s*=/.test(snippet) && !/world_pos_offset\s*=\s*clamp\(\s*vec3<f32>\(\s*0\.0\s*,\s*0\.0\s*,\s*0\.0\s*\)/.test(snippet))
+  ) && !/\b(?:dpdx|dpdy|fwidth|textureSample)\s*\(/.test(snippet);
   const declaresParams = /\bstruct\s+FlintShaderParams\b/.test(snippet);
   const declaresAudio = /\bstruct\s+FlintAudioTelemetry\b/.test(snippet);
   const declaresAlbedo = /\bvar\s+flint_albedo_tex\b/.test(snippet);
+  const declaresNormal = /\bvar\s+flint_normal_tex\b/.test(snippet);
+  const declaresOrm = /\bvar\s+flint_orm_tex\b/.test(snippet);
+  const declaresDetail = /\bvar\s+flint_detail_tex\b/.test(snippet);
   const declaresSampler = /\bvar\s+flint_sampler\b/.test(snippet);
   const declaresSurfaceIn = /\bstruct\s+FlintSurfaceIn\b/.test(snippet);
 
@@ -416,6 +797,7 @@ struct FlintFrameUniforms {
   sky_zenith: vec4<f32>,         // (zenith_rgb, light_count)
   sky_horizon: vec4<f32>,        // (horizon_rgb, exposure)
   viewport_fog: vec4<f32>,       // (1/w, 1/h, fog_density, shadow_enabled)
+  water_clip: vec4<f32>,         // (clip_enabled, water_level_y, 0, 0)
 };
 struct FlintLight {
   pos_radius: vec4<f32>,
@@ -457,8 +839,9 @@ ${declaresSampler ? "" : `@group(1) @binding(2) var flint_sampler: sampler;`}
 ${declaresAudio ? "" : `struct FlintAudioTelemetry { data: array<vec4<f32>, 4>, };
 @group(1) @binding(3) var<uniform> flint_audio: FlintAudioTelemetry;`}
 @group(1) @binding(4) var<uniform> material: FlintMaterialUniform;
-@group(1) @binding(5) var flint_normal_tex: texture_2d<f32>;
-@group(1) @binding(6) var flint_orm_tex: texture_2d<f32>;
+${declaresNormal ? "" : `@group(1) @binding(5) var flint_normal_tex: texture_2d<f32>;`}
+${declaresOrm ? "" : `@group(1) @binding(6) var flint_orm_tex: texture_2d<f32>;`}
+${declaresDetail ? "" : `@group(1) @binding(7) var flint_detail_tex: texture_2d<f32>;`}
 `;
 
   const defaultSurfaceAbi = declaresSurfaceIn
@@ -534,14 +917,46 @@ struct VertexOut {
 @vertex
 fn vs_main(v: VertexIn, @builtin(instance_index) inst: u32) -> VertexOut {
   let xform = draw_transforms[inst];
-  let wp = (xform.model * vec4<f32>(v.position, 1.0)).xyz;
+  var wp = (xform.model * vec4<f32>(v.position, 1.0)).xyz;
   let wn = normalize((xform.model * vec4<f32>(v.normal, 0.0)).xyz);
+  let v_uv = v.uv * material.uv_scale_flags.xy;
+  ${
+    usesWpo
+      ? `
+  var vsinp: FlintSurfaceIn;
+  vsinp.world_pos = wp;
+  vsinp.local_pos = v.position;
+  vsinp.normal = wn;
+  vsinp.uv = v_uv;
+  vsinp.ddx_uv = vec2<f32>(0.0, 0.0);
+  vsinp.ddy_uv = vec2<f32>(0.0, 0.0);
+  vsinp.view_dir = normalize(frame.eye_time.xyz - wp);
+  vsinp.time = frame.eye_time.w;
+  vsinp.color = material.base_color_opacity.rgb * xform.color_metallic.rgb * v.color.rgb;
+  vsinp.values = vec3<f32>(material.emissive_roughness.w, material.metallic_coat_irid_sss.x, 1.0);
+  vsinp.has_texture = material.uv_scale_flags.z > 0.5;
+  vsinp.has_normal_tex = material.uv_scale_flags.w > 0.5;
+  vsinp.has_orm_tex = (material.uv_scale_flags.z - floor(material.uv_scale_flags.z)) > 0.1;
+  vsinp.has_detail_tex = (material.uv_scale_flags.w - floor(material.uv_scale_flags.w)) > 0.1;
+  vsinp.albedo_tex = select(0xFFFFu, 1u, vsinp.has_texture);
+  vsinp.normal_tex = select(0xFFFFu, 5u, vsinp.has_normal_tex);
+  vsinp.orm_tex = select(0xFFFFu, 6u, vsinp.has_orm_tex);
+  vsinp.detail_tex = select(0xFFFFu, 7u, vsinp.has_detail_tex);
+  vsinp.vertex_ao = 1.0;
+  vsinp.instance_id = inst;
+  vsinp.material_id = 0u;
+  vsinp.camera_pos = frame.eye_time.xyz;
+  let vcs = flint_eval_surface(vsinp);
+  wp = wp + vcs.world_pos_offset;
+  `
+      : ""
+  }
   var out: VertexOut;
   out.clip_pos = frame.view_proj * vec4<f32>(wp, 1.0);
   out.world_pos = wp;
   out.local_pos = v.position;
   out.normal = wn;
-  out.uv = v.uv * material.uv_scale_flags.xy;
+  out.uv = v_uv;
   out.color = v.color;
   out.instance_id = inst;
   return out;
@@ -556,6 +971,9 @@ fn flint_thin_film_iridescence(cos_theta: f32, strength: f32) -> vec3<f32> {
 
 @fragment
 fn fs_main(inp: VertexOut) -> @location(0) vec4<f32> {
+  if (frame.water_clip.x > 0.5 && inp.world_pos.y < frame.water_clip.y) {
+    discard;
+  }
   let V = normalize(frame.eye_time.xyz - inp.world_pos);
   var N = normalize(inp.normal);
   let albedo_tex = textureSample(flint_albedo_tex, flint_sampler, inp.uv);
@@ -587,12 +1005,12 @@ fn fs_main(inp: VertexOut) -> @location(0) vec4<f32> {
   sinp.values = vec3<f32>(roughness, metallic, orm_tex.r);
   sinp.has_texture = material.uv_scale_flags.z > 0.5;
   sinp.has_normal_tex = material.uv_scale_flags.w > 0.5;
-  sinp.has_orm_tex = true;
-  sinp.has_detail_tex = false;
-  sinp.albedo_tex = 1u;
-  sinp.normal_tex = 5u;
-  sinp.orm_tex = 6u;
-  sinp.detail_tex = 0u;
+  sinp.has_orm_tex = (material.uv_scale_flags.z - floor(material.uv_scale_flags.z)) > 0.1;
+  sinp.has_detail_tex = (material.uv_scale_flags.w - floor(material.uv_scale_flags.w)) > 0.1;
+  sinp.albedo_tex = select(0xFFFFu, 1u, sinp.has_texture);
+  sinp.normal_tex = select(0xFFFFu, 5u, sinp.has_normal_tex);
+  sinp.orm_tex = select(0xFFFFu, 6u, sinp.has_orm_tex);
+  sinp.detail_tex = select(0xFFFFu, 7u, sinp.has_detail_tex);
   sinp.vertex_ao = orm_tex.r;
   sinp.instance_id = inp.instance_id;
   sinp.material_id = 0u;
@@ -829,22 +1247,25 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     return null;
   }
   const { device, features, preferredFormat } = probe;
-  const ctx = canvas?.getContext?.("webgpu");
-  if (!ctx) {
+  if (typeof canvas?.getContext !== "function") {
     return null;
   }
-  ctx.configure({ device, format: preferredFormat, alphaMode: "premultiplied" });
-  globalThis.flintWebGPUDevice = device;
+  // Defer canvas.getContext("webgpu") until all pipelines compile so a failed WebGPU compile
+  // never locks the <canvas> out of seamless WebGL2 fallback.
+  let ctx = null;
 
-  const BUF_UNIFORM = GPUBufferUsage.UNIFORM ?? 0x0040;
-  const BUF_STORAGE = GPUBufferUsage.STORAGE ?? 0x0080;
-  const BUF_COPY_DST = GPUBufferUsage.COPY_DST ?? 0x0008;
-  const BUF_VERTEX = GPUBufferUsage.VERTEX ?? 0x0020;
-  const BUF_INDEX = GPUBufferUsage.INDEX ?? 0x0010;
-  const TEX_BINDING = GPUTextureUsage.TEXTURE_BINDING ?? 0x04;
-  const TEX_COPY_DST = GPUTextureUsage.COPY_DST ?? 0x02;
-  const TEX_RENDER = GPUTextureUsage.RENDER_ATTACHMENT ?? 0x10;
-  const TEX_STORAGE = GPUTextureUsage.STORAGE_BINDING ?? 0x08;
+  const _bufUsage = typeof GPUBufferUsage !== "undefined" ? GPUBufferUsage : {};
+  const _texUsage = typeof GPUTextureUsage !== "undefined" ? GPUTextureUsage : {};
+  const BUF_UNIFORM = _bufUsage.UNIFORM ?? 0x0040;
+  const BUF_STORAGE = _bufUsage.STORAGE ?? 0x0080;
+  const BUF_COPY_DST = _bufUsage.COPY_DST ?? 0x0008;
+  const BUF_VERTEX = _bufUsage.VERTEX ?? 0x0020;
+  const BUF_INDEX = _bufUsage.INDEX ?? 0x0010;
+  const TEX_COPY_SRC = _texUsage.COPY_SRC ?? 0x01;
+  const TEX_BINDING = _texUsage.TEXTURE_BINDING ?? 0x04;
+  const TEX_COPY_DST = _texUsage.COPY_DST ?? 0x02;
+  const TEX_RENDER = _texUsage.RENDER_ATTACHMENT ?? 0x10;
+  const TEX_STORAGE = _texUsage.STORAGE_BINDING ?? 0x08;
   const STAGE_VERT = typeof GPUShaderStage !== "undefined" ? GPUShaderStage.VERTEX : 1;
   const STAGE_FRAG = typeof GPUShaderStage !== "undefined" ? GPUShaderStage.FRAGMENT : 2;
 
@@ -918,8 +1339,24 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     size: 64,
     usage: BUF_UNIFORM | BUF_COPY_DST,
   });
+  const frameReflBuffer = device.createBuffer({
+    size: 256,
+    usage: BUF_UNIFORM | BUF_COPY_DST,
+  });
+  const waterUniformBuffer = device.createBuffer({
+    size: 128,
+    usage: BUF_UNIFORM | BUF_COPY_DST,
+  });
+  const fxUniformBuffer = device.createBuffer({
+    size: 32,
+    usage: BUF_UNIFORM | BUF_COPY_DST,
+  });
+  const defaultFxParamsBuffer = device.createBuffer({
+    size: 64,
+    usage: BUF_UNIFORM | BUF_COPY_DST,
+  });
   const bloomParamsBuffer = device.createBuffer({
-    size: 5 * matAlign,
+    size: 10 * matAlign,
     usage: BUF_UNIFORM | BUF_COPY_DST,
   });
   const clusterParamsBuffer = device.createBuffer({
@@ -935,8 +1372,32 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     size: clusterTotal * 16 * 4,
     usage: BUF_STORAGE | BUF_COPY_DST,
   });
+  const splatUniformBuffer = device.createBuffer({
+    size: 160, // mat4(16) + 5*vec4(20) = 36 floats = 144B <= 160B
+    usage: BUF_UNIFORM | BUF_COPY_DST,
+  });
+  let splatDataBuffer = device.createBuffer({
+    size: 64,
+    usage: BUF_STORAGE | BUF_COPY_DST,
+  });
+  let splatIndexBuffer = device.createBuffer({
+    size: 64,
+    usage: BUF_STORAGE | BUF_COPY_DST,
+  });
+  let splatDataByteCap = 64;
+  let splatIndexByteCap = 64;
+  let splatTotalCount = 0;
+  let splatVisibleCount = 0;
+  let splatVec4Stride = 4;
+  let splatMaxShDeg = 0;
+  let splatBindGroup = null;
+  let splatBindGroupDirty = false;
+  const splatUniformScratch = new Float32Array(36);
 
-  const frameScratch = new Float32Array(56); // 2*mat4(32) + 6*vec4(24) = 224B <= 256B frameBuffer
+  const frameScratch = new Float32Array(60); // 2*mat4(32) + 7*vec4(28) = 240B <= 256B frameBuffer
+  const frameReflScratch = new Float32Array(60);
+  const waterScratch = new Float32Array(28); // mat4(16) + 3*vec4(12) = 112B <= 128B waterUniformBuffer
+  const fxScratch = new Float32Array(4);
   const lightScratch = new Float32Array(maxLights * 16);
   const matScratch = new Float32Array((maxDraws * matAlign) / 4);
   const postScratch = new Float32Array(8);
@@ -985,7 +1446,13 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
   // default PBR and custom `emit_wgsl()` shaders (even when custom shaders omit some uniforms).
   let frameBindGroupLayout = null;
   let materialBindGroupLayout = null;
+  let waterBindGroupLayout = null;
+  let fxBindGroupLayout = null;
+  let splatBindGroupLayout = null;
   let surfacePipelineLayout = "auto";
+  let waterPipelineLayout = "auto";
+  let fxPipelineLayout = "auto";
+  let splatPipelineLayout = "auto";
   let hasDynamicMaterialOffset = false;
   if (typeof device.createBindGroupLayout === "function" && typeof device.createPipelineLayout === "function") {
     frameBindGroupLayout = device.createBindGroupLayout({
@@ -1002,22 +1469,59 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     });
     materialBindGroupLayout = device.createBindGroupLayout({
       entries: [
-        { binding: 0, visibility: STAGE_FRAG, buffer: { type: "uniform" } },
-        { binding: 1, visibility: STAGE_FRAG, texture: { sampleType: "float" } },
-        { binding: 2, visibility: STAGE_FRAG, sampler: { type: "filtering" } },
-        { binding: 3, visibility: STAGE_FRAG, buffer: { type: "uniform" } },
+        { binding: 0, visibility: STAGE_VERT | STAGE_FRAG, buffer: { type: "uniform" } },
+        { binding: 1, visibility: STAGE_VERT | STAGE_FRAG, texture: { sampleType: "float" } },
+        { binding: 2, visibility: STAGE_VERT | STAGE_FRAG, sampler: { type: "filtering" } },
+        { binding: 3, visibility: STAGE_VERT | STAGE_FRAG, buffer: { type: "uniform" } },
         { binding: 4, visibility: STAGE_VERT | STAGE_FRAG, buffer: { type: "uniform", hasDynamicOffset: true } },
-        { binding: 5, visibility: STAGE_FRAG, texture: { sampleType: "float" } },
-        { binding: 6, visibility: STAGE_FRAG, texture: { sampleType: "float" } },
+        { binding: 5, visibility: STAGE_VERT | STAGE_FRAG, texture: { sampleType: "float" } },
+        { binding: 6, visibility: STAGE_VERT | STAGE_FRAG, texture: { sampleType: "float" } },
+        { binding: 7, visibility: STAGE_VERT | STAGE_FRAG, texture: { sampleType: "float" } },
+      ],
+    });
+    waterBindGroupLayout = device.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: STAGE_VERT | STAGE_FRAG, buffer: { type: "uniform" } },
+        { binding: 1, visibility: STAGE_FRAG, texture: { sampleType: "float" } },
+        { binding: 2, visibility: STAGE_FRAG, texture: { sampleType: "float" } },
+        { binding: 3, visibility: STAGE_FRAG, texture: { sampleType: "depth" } },
+        { binding: 4, visibility: STAGE_FRAG, sampler: { type: "filtering" } },
+      ],
+    });
+    fxBindGroupLayout = device.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: STAGE_FRAG, buffer: { type: "uniform" } },
+        { binding: 1, visibility: STAGE_FRAG, buffer: { type: "uniform" } },
+        { binding: 2, visibility: STAGE_FRAG, texture: { sampleType: "float" } },
+        { binding: 3, visibility: STAGE_FRAG, texture: { sampleType: "float" } },
+        { binding: 4, visibility: STAGE_FRAG, sampler: { type: "filtering" } },
+        { binding: 5, visibility: STAGE_FRAG, buffer: { type: "uniform" } },
       ],
     });
     surfacePipelineLayout = device.createPipelineLayout({
       bindGroupLayouts: [frameBindGroupLayout, materialBindGroupLayout],
     });
+    waterPipelineLayout = device.createPipelineLayout({
+      bindGroupLayouts: [frameBindGroupLayout, waterBindGroupLayout],
+    });
+    fxPipelineLayout = device.createPipelineLayout({
+      bindGroupLayouts: [fxBindGroupLayout],
+    });
+    splatBindGroupLayout = device.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: STAGE_VERT, buffer: { type: "uniform" } },
+        { binding: 1, visibility: STAGE_VERT, buffer: { type: "read-only-storage" } },
+        { binding: 2, visibility: STAGE_VERT, buffer: { type: "read-only-storage" } },
+      ],
+    });
+    splatPipelineLayout = device.createPipelineLayout({
+      bindGroupLayouts: [splatBindGroupLayout],
+    });
     hasDynamicMaterialOffset = true;
   }
 
   let frameBindGroup = null;
+  let frameReflBindGroup = null;
   if (typeof device.createBindGroup === "function" && frameBindGroupLayout) {
     const fgEntries = [
       { binding: 0, resource: { buffer: frameBuffer } },
@@ -1033,15 +1537,25 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       layout: frameBindGroupLayout,
       entries: fgEntries,
     });
+    const reflEntries = [
+      { binding: 0, resource: { buffer: frameReflBuffer } },
+      ...fgEntries.slice(1),
+    ];
+    frameReflBindGroup = device.createBindGroup({
+      layout: frameBindGroupLayout,
+      entries: reflEntries,
+    });
   }
 
-  // Compile core HDR post, bloom, cluster, shadow, sky, and particle shaders asynchronously
+  // Compile core HDR post, bloom, cluster, shadow, sky, water, and particle shaders asynchronously
   let postPipeline = null;
   let bloomPipeline = null;
   let clusterPipeline = null;
   let particlePipeline = null;
   let shadowPipeline = null;
   let skyPipeline = null;
+  let waterPipeline = null;
+  let splatPipeline = null;
   let clusterBindGroup = null;
   try {
     const postMod = device.createShaderModule({ code: FLINT_WEBGPU_POST_WGSL });
@@ -1069,10 +1583,42 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
         layout: frameOnlyLayout,
         vertex: { module: skyMod, entryPoint: "vs_sky" },
         fragment: { module: skyMod, entryPoint: "fs_sky", targets: [{ format: "rgba16float" }] },
-        depthStencil: { format: "depth24plus", depthWriteEnabled: false, depthCompare: "less-equal" },
+        depthStencil: { format: "depth32float", depthWriteEnabled: false, depthCompare: "less-equal" },
         primitive: { topology: "triangle-list" },
       });
     }
+    const waterMod = device.createShaderModule({ code: FLINT_WEBGPU_WATER_WGSL });
+    waterPipeline = await device.createRenderPipelineAsync({
+      layout: waterPipelineLayout,
+      vertex: {
+        module: waterMod,
+        entryPoint: "vs_water",
+        buffers: [
+          {
+            arrayStride: 48,
+            attributes: [
+              { shaderLocation: 0, offset: 0, format: "float32x3" },
+              { shaderLocation: 1, offset: 12, format: "float32x3" },
+              { shaderLocation: 2, offset: 24, format: "float32x2" },
+              { shaderLocation: 3, offset: 32, format: "float32x4" },
+            ],
+          },
+        ],
+      },
+      fragment: {
+        module: waterMod,
+        entryPoint: "fs_water",
+        targets: [{
+          format: "rgba16float",
+          blend: {
+            color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha", operation: "add" },
+            alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+          },
+        }],
+      },
+      depthStencil: { format: "depth32float", depthWriteEnabled: false, depthCompare: "less-equal" },
+      primitive: { topology: "triangle-list", cullMode: "none" },
+    });
     bloomPipeline = await device.createComputePipelineAsync({
       layout: "auto",
       compute: { module: device.createShaderModule({ code: FLINT_WEBGPU_BLOOM_WGSL }), entryPoint: "main" },
@@ -1084,6 +1630,24 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     particlePipeline = await device.createComputePipelineAsync({
       layout: "auto",
       compute: { module: device.createShaderModule({ code: FLINT_WEBGPU_PARTICLES_WGSL }), entryPoint: "main" },
+    });
+    const splatMod = device.createShaderModule({ code: FLINT_WEBGPU_3DGS_WGSL });
+    splatPipeline = await device.createRenderPipelineAsync({
+      layout: splatPipelineLayout,
+      vertex: { module: splatMod, entryPoint: "vs_splat" },
+      fragment: {
+        module: splatMod,
+        entryPoint: "fs_splat",
+        targets: [{
+          format: "rgba16float",
+          blend: {
+            color: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+            alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+          },
+        }],
+      },
+      depthStencil: { format: "depth32float", depthWriteEnabled: false, depthCompare: "less" },
+      primitive: { topology: "triangle-list", cullMode: "none" },
     });
     if (typeof device.createBindGroup === "function" && typeof clusterPipeline.getBindGroupLayout === "function") {
       clusterBindGroup = device.createBindGroup({
@@ -1101,33 +1665,61 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     return null;
   }
 
-  // HDR offscreen color, depth, and 5-mip bloom render targets
+  // HDR offscreen color, depth, planar water reflection, post ping-pong, and 5-mip bloom targets
   let hdrTexture = null;
   let hdrView = null;
   let depthTexture = null;
   let depthView = null;
+  let opaqueHdrTexture = null;
+  let opaqueHdrView = null;
+  let opaqueDepthTexture = null;
+  let opaqueDepthView = null;
+  let waterReflTexture = null;
+  let waterReflView = null;
+  let waterReflDepth = null;
+  let waterReflDepthView = null;
+  let waterBindGroup = null;
+  let postPingTextures = [];
+  let postPingViews = [];
+  let prevHdrTexture = null;
+  let prevHdrView = null;
   let bloomTextures = [];
   let bloomViews = [];
+  let bloomUpTextures = [];
+  let bloomUpViews = [];
   let bloomBindGroups = [];
-  let postBindGroup = null;
+  let bloomMip0BindGroups = new Map();
+  let bloomUpBindGroups = [];
+  let postBindGroups = new Map();
+  let fxBindGroupCache = new Map();
   let rtWidth = 0;
   let rtHeight = 0;
 
   let lutTexture = null;
   let lutView = null;
-  function rebuildPostBindGroup() {
-    if (!postPipeline || typeof device.createBindGroup !== "function" || typeof postPipeline.getBindGroupLayout !== "function") return;
-    if (!hdrView || !bloomViews[0] || !lutView || !clampSampler) return;
-    postBindGroup = device.createBindGroup({
+  function getPostBindGroup(targetHdrView = hdrView) {
+    const srcHdr = targetHdrView || hdrView;
+    const bloomFinalView = bloomUpViews[0] || bloomViews[0];
+    if (!postPipeline || typeof device.createBindGroup !== "function" || typeof postPipeline.getBindGroupLayout !== "function") return null;
+    if (!srcHdr || !bloomFinalView || !lutView || !clampSampler) return null;
+    const cached = postBindGroups.get(srcHdr);
+    if (cached) return cached;
+    const bg = device.createBindGroup({
       layout: postPipeline.getBindGroupLayout(0),
       entries: [
         { binding: 0, resource: { buffer: postParamsBuffer } },
-        { binding: 1, resource: hdrView },
-        { binding: 2, resource: bloomViews[0] },
+        { binding: 1, resource: srcHdr },
+        { binding: 2, resource: bloomFinalView },
         { binding: 3, resource: lutView },
         { binding: 4, resource: clampSampler },
       ],
     });
+    postBindGroups.set(srcHdr, bg);
+    return bg;
+  }
+  function rebuildPostBindGroup() {
+    postBindGroups.clear();
+    getPostBindGroup(hdrView);
   }
 
   function ensureRenderTargets(w, h) {
@@ -1136,24 +1728,85 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     if (tw === rtWidth && th === rtHeight && hdrTexture && depthTexture) return;
     hdrTexture?.destroy?.();
     depthTexture?.destroy?.();
+    opaqueHdrTexture?.destroy?.();
+    opaqueDepthTexture?.destroy?.();
+    waterReflTexture?.destroy?.();
+    waterReflDepth?.destroy?.();
+    prevHdrTexture?.destroy?.();
+    for (const pt of postPingTextures) pt?.destroy?.();
     for (const bt of bloomTextures) bt?.destroy?.();
+    for (const ut of bloomUpTextures) ut?.destroy?.();
+    postPingTextures = [];
+    postPingViews = [];
     bloomTextures = [];
     bloomViews = [];
+    bloomUpTextures = [];
+    bloomUpViews = [];
     bloomBindGroups = [];
+    bloomMip0BindGroups.clear();
+    bloomUpBindGroups = [];
+    postBindGroups.clear();
+    fxBindGroupCache.clear();
+    waterBindGroup = null;
     rtWidth = tw;
     rtHeight = th;
+
     hdrTexture = device.createTexture({
       size: [tw, th, 1],
       format: "rgba16float",
-      usage: TEX_RENDER | TEX_BINDING,
+      usage: TEX_RENDER | TEX_BINDING | TEX_COPY_SRC,
     });
     hdrView = hdrTexture.createView?.() || null;
     depthTexture = device.createTexture({
       size: [tw, th, 1],
-      format: "depth24plus",
-      usage: TEX_RENDER,
+      format: "depth32float",
+      usage: TEX_RENDER | TEX_BINDING | TEX_COPY_SRC,
     });
     depthView = depthTexture.createView?.() || null;
+    opaqueHdrTexture = device.createTexture({
+      size: [tw, th, 1],
+      format: "rgba16float",
+      usage: TEX_BINDING | TEX_COPY_DST | TEX_RENDER,
+    });
+    opaqueHdrView = opaqueHdrTexture.createView?.() || null;
+    opaqueDepthTexture = device.createTexture({
+      size: [tw, th, 1],
+      format: "depth32float",
+      usage: TEX_BINDING | TEX_COPY_DST | TEX_RENDER,
+    });
+    opaqueDepthView = opaqueDepthTexture.createView?.() || null;
+
+    const rw = Math.max(1, tw >> 1);
+    const rh = Math.max(1, th >> 1);
+    waterReflTexture = device.createTexture({
+      size: [rw, rh, 1],
+      format: "rgba16float",
+      usage: TEX_RENDER | TEX_BINDING,
+    });
+    waterReflView = waterReflTexture.createView?.() || null;
+    waterReflDepth = device.createTexture({
+      size: [rw, rh, 1],
+      format: "depth32float",
+      usage: TEX_RENDER,
+    });
+    waterReflDepthView = waterReflDepth.createView?.() || null;
+
+    for (let pi = 0; pi < 2; pi++) {
+      const ptex = device.createTexture({
+        size: [tw, th, 1],
+        format: "rgba16float",
+        usage: TEX_RENDER | TEX_BINDING | TEX_COPY_SRC,
+      });
+      postPingTextures.push(ptex);
+      postPingViews.push(ptex.createView?.() || null);
+    }
+    prevHdrTexture = device.createTexture({
+      size: [tw, th, 1],
+      format: "rgba16float",
+      usage: TEX_BINDING | TEX_COPY_DST,
+    });
+    prevHdrView = prevHdrTexture.createView?.() || null;
+
     let bw = Math.max(1, tw >> 1);
     let bh = Math.max(1, th >> 1);
     for (let mip = 0; mip < 5; mip++) {
@@ -1164,6 +1817,15 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       });
       bloomTextures.push(btex);
       bloomViews.push(btex.createView?.() || null);
+      if (mip < 4) {
+        const utex = device.createTexture({
+          size: [bw, bh, 1],
+          format: "rgba16float",
+          usage: TEX_STORAGE | TEX_BINDING,
+        });
+        bloomUpTextures.push(utex);
+        bloomUpViews.push(utex.createView?.() || null);
+      }
       bw = Math.max(1, bw >> 1);
       bh = Math.max(1, bh >> 1);
     }
@@ -1174,22 +1836,83 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       clampSampler
     ) {
       const bLayout = bloomPipeline.getBindGroupLayout(0);
-      for (let mip = 0; mip < 5; mip++) {
-        const srcV = mip === 0 ? hdrView : bloomViews[mip - 1];
-        const dstV = bloomViews[mip];
-        if (srcV && dstV) {
-          bloomBindGroups.push(
+      const mip0Sources = [hdrView, postPingViews[0], postPingViews[1]].filter(Boolean);
+      for (const src0 of mip0Sources) {
+        if (!bloomMip0BindGroups.has(src0) && bloomViews[0] && hdrView) {
+          bloomMip0BindGroups.set(
+            src0,
             device.createBindGroup({
               layout: bLayout,
               entries: [
-                { binding: 0, resource: { buffer: bloomParamsBuffer, offset: mip * matAlign, size: 32 } },
-                { binding: 1, resource: srcV },
+                { binding: 0, resource: { buffer: bloomParamsBuffer, offset: 0, size: 32 } },
+                { binding: 1, resource: src0 },
                 { binding: 2, resource: clampSampler },
-                { binding: 3, resource: dstV },
+                { binding: 3, resource: bloomViews[0] },
+                { binding: 4, resource: hdrView },
               ],
             }),
           );
         }
+      }
+      for (let mip = 0; mip < 5; mip++) {
+        const srcV = mip === 0 ? hdrView : bloomViews[mip - 1];
+        const dstV = bloomViews[mip];
+        const baseFallbackV = hdrView;
+        if (srcV && dstV && baseFallbackV) {
+          const bg = mip === 0 && bloomMip0BindGroups.has(hdrView)
+            ? bloomMip0BindGroups.get(hdrView)
+            : device.createBindGroup({
+                layout: bLayout,
+                entries: [
+                  { binding: 0, resource: { buffer: bloomParamsBuffer, offset: mip * matAlign, size: 32 } },
+                  { binding: 1, resource: srcV },
+                  { binding: 2, resource: clampSampler },
+                  { binding: 3, resource: dstV },
+                  { binding: 4, resource: baseFallbackV },
+                ],
+              });
+          bloomBindGroups.push(bg);
+        }
+      }
+      for (let mip = 0; mip < 4; mip++) {
+        const srcCoarse = mip === 3 ? bloomViews[4] : bloomUpViews[mip + 1];
+        const baseFine = bloomViews[mip];
+        const dstUp = bloomUpViews[mip];
+        const upIdx = 3 - mip;
+        if (srcCoarse && baseFine && dstUp) {
+          bloomUpBindGroups[mip] = device.createBindGroup({
+            layout: bLayout,
+            entries: [
+              { binding: 0, resource: { buffer: bloomParamsBuffer, offset: (5 + upIdx) * matAlign, size: 32 } },
+              { binding: 1, resource: srcCoarse },
+              { binding: 2, resource: clampSampler },
+              { binding: 3, resource: dstUp },
+              { binding: 4, resource: baseFine },
+            ],
+          });
+        }
+      }
+    }
+    if (
+      waterPipeline &&
+      typeof device.createBindGroup === "function" &&
+      waterReflView &&
+      opaqueHdrView &&
+      opaqueDepthView &&
+      clampSampler
+    ) {
+      const wLayout = waterBindGroupLayout || waterPipeline.getBindGroupLayout?.(1);
+      if (wLayout) {
+        waterBindGroup = device.createBindGroup({
+          layout: wLayout,
+          entries: [
+            { binding: 0, resource: { buffer: waterUniformBuffer } },
+            { binding: 1, resource: waterReflView },
+            { binding: 2, resource: opaqueHdrView },
+            { binding: 3, resource: opaqueDepthView },
+            { binding: 4, resource: clampSampler },
+          ],
+        });
       }
     }
     rebuildPostBindGroup();
@@ -1304,32 +2027,38 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     return gpuMesh;
   }
 
-  function getMaterialBindGroup(albedoId, normalId, ormId) {
-    const key = `${albedoId}|${normalId}|${ormId}`;
+  const customShaderParamsBuffers = new Map();
+
+  function getMaterialBindGroup(albedoId, normalId, ormId, customShaderId = -1, detailId = 0) {
+    const pBuf = customShaderParamsBuffers.get(customShaderId) || paramsBuffer;
+    const pKey = pBuf === paramsBuffer ? -1 : customShaderId;
+    const key = `${albedoId}|${normalId}|${ormId}|${detailId}|${pKey}`;
     const cached = materialBindGroupCache.get(key);
     if (cached) return cached;
     if (typeof device.createBindGroup !== "function" || !materialBindGroupLayout || !linearSampler) return null;
     const alb = gpuTextures.get(albedoId) || whiteFallbackTex;
     const nrm = normalId > 0 ? (gpuTextures.get(normalId) || flatNormalFallbackTex) : flatNormalFallbackTex;
     const orm = ormId > 0 ? (gpuTextures.get(ormId) || defaultOrmFallbackTex) : defaultOrmFallbackTex;
-    if (!alb.view || !nrm.view || !orm.view) return null;
+    const dtl = detailId > 0 ? (gpuTextures.get(detailId) || whiteFallbackTex) : whiteFallbackTex;
+    if (!alb.view || !nrm.view || !orm.view || !dtl.view) return null;
     const bg = device.createBindGroup({
       layout: materialBindGroupLayout,
       entries: [
-        { binding: 0, resource: { buffer: paramsBuffer } },
+        { binding: 0, resource: { buffer: pBuf } },
         { binding: 1, resource: alb.view },
         { binding: 2, resource: linearSampler },
         { binding: 3, resource: { buffer: audioBuffer } },
         { binding: 4, resource: { buffer: materialBuffer, offset: 0, size: 64 } },
         { binding: 5, resource: nrm.view },
         { binding: 6, resource: orm.view },
+        { binding: 7, resource: dtl.view },
       ],
     });
     materialBindGroupCache.set(key, bg);
     return bg;
   }
 
-  async function registerCustomShader(id, wgslSnippet, name = "custom") {
+  async function registerCustomShader(id, wgslSnippet, name = "custom", initialParams = null) {
     const built = buildWebGPUSurfaceModule(wgslSnippet, { name });
     const mod = device.createShaderModule({ code: built.code });
     const pipe = await device.createRenderPipelineAsync({
@@ -1360,27 +2089,142 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
           },
         }],
       },
-      depthStencil: { format: "depth24plus", depthWriteEnabled: true, depthCompare: "less" },
+      depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "less" },
       primitive: { topology: "triangle-list", cullMode: "none" },
     });
+    if (Array.isArray(initialParams) || ArrayBuffer.isView(initialParams)) {
+      const f16 = new Float32Array(16);
+      for (let i = 0; i < Math.min(16, initialParams.length); i++) {
+        f16[i] = Number(initialParams[i]) || 0;
+      }
+      let pBuf = customShaderParamsBuffers.get(id);
+      if (!pBuf) {
+        pBuf = device.createBuffer({ size: 64, usage: BUF_UNIFORM | BUF_COPY_DST });
+        customShaderParamsBuffers.set(id, pBuf);
+        materialBindGroupCache.clear();
+      }
+      device.queue.writeBuffer(pBuf, 0, f16, 0, 16);
+    }
     pipelines.set(id, pipe);
     customShaders.set(id, built);
     stats.customPipelines = pipelines.size;
     return pipe;
   }
 
-  // Pre-compile default PBR pipeline and any metadata `emit_wgsl()` shaders
-  await registerCustomShader(-1, "", "default_pbr");
+  const imageEffectEntries = [];
+  async function registerImageEffect(entry) {
+    if (!entry || entry.enabled === false || typeof entry.wgsl !== "string" || !entry.wgsl.trim()) return null;
+    const mod = device.createShaderModule({ code: entry.wgsl });
+    const usesAudio = /\bflint_audio\b/.test(entry.wgsl);
+    const pipe = await device.createRenderPipelineAsync({
+      layout: fxPipelineLayout,
+      vertex: { module: mod, entryPoint: "vs_image_effect" },
+      fragment: { module: mod, entryPoint: "fs_image_effect", targets: [{ format: "rgba16float" }] },
+      primitive: { topology: "triangle-list" },
+    });
+    const pBuf = device.createBuffer({ size: 64, usage: BUF_UNIFORM | BUF_COPY_DST });
+    const f16 = new Float32Array(16);
+    if (Array.isArray(entry.params) || ArrayBuffer.isView(entry.params)) {
+      for (let i = 0; i < Math.min(16, entry.params.length); i++) {
+        f16[i] = Number(entry.params[i]) || 0;
+      }
+    }
+    device.queue.writeBuffer(pBuf, 0, f16, 0, 16);
+    const rec = {
+      name: entry.name || `effect_${imageEffectEntries.length}`,
+      pipeline: pipe,
+      paramsBuffer: pBuf,
+      usesAudio,
+      idx: imageEffectEntries.length,
+    };
+    imageEffectEntries.push(rec);
+    stats.imageEffects = imageEffectEntries.length;
+    return rec;
+  }
+
+  // Pre-compile default PBR pipeline and any metadata `emit_wgsl()` surface / image-effect shaders
+  try {
+    await registerCustomShader(-1, "", "default_pbr");
+  } catch (err) {
+    console.warn("[Flint WebGPU] Default PBR pipeline failed; falling back to WebGL2:", err);
+    return null;
+  }
   if (Array.isArray(options.customShaders)) {
     for (const entry of options.customShaders) {
       if (entry && typeof entry.wgsl === "string" && entry.wgsl.trim()) {
         try {
-          await registerCustomShader(entry.id ?? 0, entry.wgsl, entry.name || "custom");
+          await registerCustomShader(entry.id ?? 0, entry.wgsl, entry.name || "custom", entry.params || null);
         } catch (err) {
           console.warn("[Flint WebGPU] Custom WGSL shader failed, keeping default PBR:", err);
         }
       }
     }
+  }
+  if (Array.isArray(options.imageEffects)) {
+    for (const entry of options.imageEffects) {
+      try {
+        await registerImageEffect(entry);
+      } catch (err) {
+        console.warn("[Flint WebGPU] ImageEffect WGSL compile failed, skipping pass:", err);
+      }
+    }
+  }
+
+  function _getFxBindGroup(fx, colorView, prevView) {
+    if (!colorView || !clampSampler || typeof device.createBindGroup !== "function") return null;
+    const pView = prevView || colorView;
+    const key = `${fx.idx}|${colorView === hdrView ? "hdr" : (colorView === postPingViews[0] ? "p0" : "p1")}|${pView === prevHdrView ? "prev" : "cur"}`;
+    const cached = fxBindGroupCache.get(key);
+    if (cached) return cached;
+    const layout = fxBindGroupLayout || fx.pipeline.getBindGroupLayout?.(0);
+    if (!layout) return null;
+    const entries = [
+      { binding: 0, resource: { buffer: fx.paramsBuffer || defaultFxParamsBuffer } },
+      { binding: 1, resource: { buffer: fxUniformBuffer } },
+      { binding: 2, resource: colorView },
+      { binding: 3, resource: pView },
+      { binding: 4, resource: clampSampler },
+    ];
+    if (fxBindGroupLayout || fx.usesAudio) {
+      entries.push({ binding: 5, resource: { buffer: audioBuffer } });
+    }
+    const bg = device.createBindGroup({ layout, entries });
+    fxBindGroupCache.set(key, bg);
+    return bg;
+  }
+
+  function _invertMat4(m, out) {
+    const m00 = m[0], m01 = m[1], m02 = m[2], m03 = m[3];
+    const m10 = m[4], m11 = m[5], m12 = m[6], m13 = m[7];
+    const m20 = m[8], m21 = m[9], m22 = m[10], m23 = m[11];
+    const m30 = m[12], m31 = m[13], m32 = m[14], m33 = m[15];
+    const b00 = m00 * m11 - m01 * m10, b01 = m00 * m12 - m02 * m10, b02 = m00 * m13 - m03 * m10;
+    const b03 = m01 * m12 - m02 * m11, b04 = m01 * m13 - m03 * m11, b05 = m02 * m13 - m03 * m12;
+    const b06 = m20 * m31 - m21 * m30, b07 = m20 * m32 - m22 * m30, b08 = m20 * m33 - m23 * m30;
+    const b09 = m21 * m32 - m22 * m31, b10 = m21 * m33 - m23 * m31, b11 = m22 * m33 - m23 * m32;
+    const det = b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06;
+    if (Math.abs(det) < 1e-12) {
+      out.fill(0, 0, 16);
+      out[0] = 1; out[5] = 1; out[10] = 1; out[15] = 1;
+      return;
+    }
+    const inv = 1.0 / det;
+    out[0]  = ( m11 * b11 - m12 * b10 + m13 * b09) * inv;
+    out[1]  = (-m01 * b11 + m02 * b10 - m03 * b09) * inv;
+    out[2]  = ( m31 * b05 - m32 * b04 + m33 * b03) * inv;
+    out[3]  = (-m21 * b05 + m22 * b04 - m23 * b03) * inv;
+    out[4]  = (-m10 * b11 + m12 * b08 - m13 * b07) * inv;
+    out[5]  = ( m00 * b11 - m02 * b08 + m03 * b07) * inv;
+    out[6]  = (-m30 * b05 + m32 * b02 - m33 * b01) * inv;
+    out[7]  = ( m20 * b05 - m22 * b02 + m23 * b01) * inv;
+    out[8]  = ( m10 * b10 - m11 * b08 + m13 * b06) * inv;
+    out[9]  = (-m00 * b10 + m01 * b08 - m03 * b06) * inv;
+    out[10] = ( m30 * b04 - m31 * b02 + m33 * b00) * inv;
+    out[11] = (-m20 * b04 + m21 * b02 - m23 * b00) * inv;
+    out[12] = (-m10 * b09 + m11 * b07 - m12 * b06) * inv;
+    out[13] = ( m00 * b09 - m01 * b07 + m02 * b06) * inv;
+    out[14] = (-m30 * b03 + m31 * b01 - m32 * b00) * inv;
+    out[15] = ( m20 * b03 - m21 * b01 + m22 * b00) * inv;
   }
 
   function setAudioTelemetry(floats16) {
@@ -1391,11 +2235,12 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     }
   }
 
-  function setCustomShaderParams(floats16) {
+  function setCustomShaderParams(floats16, shaderId = -1) {
     if (disposed || !floats16) return;
     const arr = floats16 instanceof Float32Array ? floats16 : Float32Array.from(floats16);
     if (arr.length >= 16) {
-      device.queue.writeBuffer(paramsBuffer, 0, arr, 0, 16);
+      const targetBuf = shaderId >= 0 ? (customShaderParamsBuffers.get(shaderId) || paramsBuffer) : paramsBuffer;
+      device.queue.writeBuffer(targetBuf, 0, arr, 0, 16);
     }
   }
 
@@ -1436,6 +2281,65 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     return unpacked;
   }
 
+  function uploadSplats(flatVec4Data, count, vec4sPerSplat = 16, maxShDeg = 3) {
+    const n = Math.max(0, count | 0);
+    const stride = Math.max(4, vec4sPerSplat | 0);
+    splatTotalCount = n;
+    splatVec4Stride = stride;
+    splatMaxShDeg = Math.max(0, Math.min(3, maxShDeg | 0));
+    if (n === 0 || !flatVec4Data || flatVec4Data.length < n * stride * 4) {
+      splatVisibleCount = 0;
+      return;
+    }
+    const needBytes = Math.max(64, n * stride * 16);
+    if (needBytes > splatDataByteCap) {
+      splatDataBuffer?.destroy?.();
+      splatDataByteCap = Math.max(needBytes, splatDataByteCap * 2);
+      splatDataBuffer = device.createBuffer({
+        size: splatDataByteCap,
+        usage: BUF_STORAGE | BUF_COPY_DST,
+      });
+      splatBindGroupDirty = true;
+    }
+    device.queue.writeBuffer(splatDataBuffer, 0, flatVec4Data, 0, n * stride * 4);
+    splatBindGroupDirty = true;
+  }
+
+  function setSplatOrder(sortedIndicesU32, visibleCount) {
+    const vis = Math.max(0, Math.min(splatTotalCount, visibleCount | 0));
+    splatVisibleCount = vis;
+    if (vis <= 0 || !sortedIndicesU32) return;
+    const needBytes = Math.max(64, vis * 4);
+    if (needBytes > splatIndexByteCap) {
+      splatIndexBuffer?.destroy?.();
+      splatIndexByteCap = Math.max(needBytes, splatIndexByteCap * 2);
+      splatIndexBuffer = device.createBuffer({
+        size: splatIndexByteCap,
+        usage: BUF_STORAGE | BUF_COPY_DST,
+      });
+      splatBindGroupDirty = true;
+    }
+    device.queue.writeBuffer(splatIndexBuffer, 0, sortedIndicesU32, 0, vis);
+  }
+
+  function _ensureSplatBindGroup() {
+    if (!splatPipeline || typeof device.createBindGroup !== "function") return null;
+    if (!splatBindGroup || splatBindGroupDirty) {
+      const layout = splatBindGroupLayout || splatPipeline.getBindGroupLayout?.(0);
+      if (!layout) return null;
+      splatBindGroup = device.createBindGroup({
+        layout,
+        entries: [
+          { binding: 0, resource: { buffer: splatUniformBuffer } },
+          { binding: 1, resource: { buffer: splatDataBuffer } },
+          { binding: 2, resource: { buffer: splatIndexBuffer } },
+        ],
+      });
+      splatBindGroupDirty = false;
+    }
+    return splatBindGroup;
+  }
+
   function _unpackSkyRgb(argb) {
     const r = ((argb >>> 16) & 255) / 255;
     const g = ((argb >>> 8) & 255) / 255;
@@ -1443,18 +2347,29 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     return [r * r, g * g, b * b];
   }
 
+  let lastFrameTime = null;
+
   /**
    * Executes the real WebGPU Tier-1 frame graph onto the live visible canvas swapchain:
-   *  1. Clustered light assignment compute pass (when lights > 0)
-   *  2. HDR `rgba16float` + `depth24plus` main PBR pass with authentic `emit_wgsl()` pipelines
-   *  3. 5-mip HDR `FLINT_WEBGPU_BLOOM_WGSL` compute chain
-   *  4. Full-screen AgX + 32^3 3D LUT + Kuwahara/ink/hatch post pass -> live swapchain present
+   *  0. Clustered light assignment compute pass + directional sun shadow map
+   *  0.6 Planar water reflection pass (when water enabled)
+   *  1. HDR `rgba16float` + `depth32float` main PBR pass with authentic `emit_wgsl()` pipelines
+   *  1.5 Planar + SSR + Beer-Lambert water pass
+   *  1.8 Executable `ImageEffect` ping-pong HDR passes
+   *  2. 5-mip HDR `FLINT_WEBGPU_BLOOM_WGSL` downsample + upsample combine compute chain
+   *  3. Full-screen AgX + 32^3 3D LUT + Kuwahara/ink/hatch post pass -> live swapchain present
    */
   function renderFrame({
     width: w = width,
     height: h = height,
     viewProj,
     eye = [0, 2, 5],
+    forward = null,
+    right = null,
+    up = null,
+    tanHalfFov = 0.520567,
+    aspect = null,
+    halfHeight = 0,
     time = 0,
     frame = null,
     draws = [],
@@ -1462,9 +2377,11 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     lightRows = null,
     lookdevState = null,
   } = {}) {
-    if (disposed || stats.deviceLost || typeof device.createCommandEncoder !== "function") {
+    if (disposed || stats.deviceLost || !ctx || typeof device.createCommandEncoder !== "function") {
       return null;
     }
+    const frameDt = lastFrameTime === null ? (1.0 / 60.0) : Math.max(0.0, Math.min(0.1, time - lastFrameTime));
+    lastFrameTime = time;
     const fw = Math.max(1, w | 0);
     const fh = Math.max(1, h | 0);
     width = fw;
@@ -1481,7 +2398,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       device.queue.writeBuffer(lightBuffer, 0, lightScratch, 0, lightCount * 16);
     }
 
-    // 2. Upload frame uniforms (224 bytes = 56 floats: view_proj, light_view_proj, 6x vec4)
+    // 2. Upload frame uniforms (240 bytes = 60 floats: view_proj, light_view_proj, 7x vec4)
     if (viewProj && viewProj.length >= 16) {
       for (let i = 0; i < 16; i++) frameScratch[i] = viewProj[i];
     } else {
@@ -1530,7 +2447,9 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     frameScratch[48] = skyBot[0]; frameScratch[49] = skyBot[1]; frameScratch[50] = skyBot[2]; frameScratch[51] = exposure;
     // viewport_fog: (1/w, 1/h, fog_density, shadow_enabled)
     frameScratch[52] = 1.0 / fw; frameScratch[53] = 1.0 / fh; frameScratch[54] = fogDensity; frameScratch[55] = (shadowPipeline && shadowView) ? 1.0 : 0.0;
-    device.queue.writeBuffer(frameBuffer, 0, frameScratch, 0, 56);
+    // water_clip: disabled in main pass
+    frameScratch[56] = 0.0; frameScratch[57] = 0.0; frameScratch[58] = 0.0; frameScratch[59] = 0.0;
+    device.queue.writeBuffer(frameBuffer, 0, frameScratch, 0, 60);
 
     // 3. Pack draw transforms + material uniforms (256-byte aligned per draw)
     const drawList = Array.isArray(draws) ? draws : [];
@@ -1573,6 +2492,9 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       const coat = draw.coat || [0, 0.1];
       const uvScale = draw.uvScale || [1, 1];
       const maps = draw.maps || [0, 0, 0, 0];
+      const detailMap = Number.isFinite(Number(draw.detailMap))
+        ? Math.max(0, Math.trunc(Number(draw.detailMap)))
+        : 0;
       if (allMatchedWasmInOrder && ((surf[1] ?? 0) !== 0 || (surf[0] ?? 0.5) !== 0.5 || (coat[0] ?? 0) !== 0 || (surf[2] ?? 1) !== 1)) {
         allMatchedWasmInOrder = false;
       }
@@ -1591,10 +2513,10 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       // uv_scale_flags
       matScratch[mOff + 12] = uvScale[0] ?? 1.0;
       matScratch[mOff + 13] = uvScale[1] ?? 1.0;
-      matScratch[mOff + 14] = maps[0] > 0 ? 1.0 : 0.0;
-      matScratch[mOff + 15] = maps[1] > 0 ? 1.0 : 0.0;
+      matScratch[mOff + 14] = (maps[0] > 0 ? 1.0 : 0.0) + (maps[2] > 0 ? 0.25 : 0.0);
+      matScratch[mOff + 15] = (maps[1] > 0 ? 1.0 : 0.0) + (detailMap > 0 ? 0.25 : 0.0);
 
-      drawItems.push({ slot, draw, gpuMesh, maps });
+      drawItems.push({ slot, draw, gpuMesh, maps, detailMap });
     }
     if (drawItems.length > 0) {
       if (!(allMatchedWasmInOrder && drawItems.length === wasmSyncedCount)) {
@@ -1604,9 +2526,17 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     }
     wasmTransformsDirty = false;
 
+    const waterDraws = drawItems.filter((it) => Boolean(it.draw.isWater));
+    const sceneDraws = drawItems.filter((it) => !it.draw.isWater);
+    const waterEnabled = lookdevState?.waterEnabled !== false && waterDraws.length > 0;
+    const primaryWaterDraw = waterDraws[0] || null;
+    const waterLevelY = primaryWaterDraw?.draw?.matrix && primaryWaterDraw.draw.matrix.length >= 14
+      ? primaryWaterDraw.draw.matrix[13]
+      : 0.0;
+
     // 4. Upload post-processing uniforms
-    const effBloom = Number.isFinite(lookdevState?.bloomIntensity) && lookdevState.bloomIntensity > 0
-      ? lookdevState.bloomIntensity
+    const effBloom = Number.isFinite(lookdevState?.bloomIntensity)
+      ? Math.max(0.0, lookdevState.bloomIntensity)
       : postState.bloomStrength;
     postScratch[0] = exposure;
     postScratch[1] = effBloom;
@@ -1619,6 +2549,75 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     device.queue.writeBuffer(postParamsBuffer, 0, postScratch, 0, 8);
 
     const encoder = device.createCommandEncoder();
+
+    function encodeSurfaceDrawList(pass, list, fbg) {
+      const defaultPipe = pipelines.get(-1);
+      let activePipe = null;
+      let calls = 0;
+      let tris = 0;
+      for (let i = 0; i < list.length; ) {
+        const item = list[i];
+        const customId = item.draw.customShaderId ?? -1;
+        const pipe = (customId >= 0 && pipelines.has(customId)) ? pipelines.get(customId) : defaultPipe;
+        if (!pipe) { i++; continue; }
+        let batchCount = 1;
+        const mOffA = item.slot * floatsPerMat;
+        while (i + batchCount < list.length) {
+          const nxt = list[i + batchCount];
+          const nCustom = nxt.draw.customShaderId ?? -1;
+          const nPipe = (nCustom >= 0 && pipelines.has(nCustom)) ? pipelines.get(nCustom) : defaultPipe;
+          if (
+            nPipe !== pipe ||
+            nxt.gpuMesh !== item.gpuMesh ||
+            (nxt.maps[0] || 0) !== (item.maps[0] || 0) ||
+            (nxt.maps[1] || 0) !== (item.maps[1] || 0) ||
+            (nxt.maps[2] || 0) !== (item.maps[2] || 0) ||
+            (nxt.maps[3] || 0) !== (item.maps[3] || 0) ||
+            (nxt.detailMap || 0) !== (item.detailMap || 0)
+          ) {
+            break;
+          }
+          const mOffB = nxt.slot * floatsPerMat;
+          let sameMat = true;
+          for (let k = 0; k < 16; k++) {
+            if (matScratch[mOffA + k] !== matScratch[mOffB + k]) { sameMat = false; break; }
+          }
+          if (!sameMat) break;
+          batchCount++;
+        }
+        if (pipe !== activePipe) {
+          pass.setPipeline(pipe);
+          if (fbg) pass.setBindGroup(0, fbg);
+          activePipe = pipe;
+        }
+        const matBg = getMaterialBindGroup(
+          item.maps[0] || 0,
+          item.maps[1] || 0,
+          item.maps[2] || 0,
+          customId,
+          item.detailMap || 0,
+        );
+        if (matBg) {
+          if (hasDynamicMaterialOffset) {
+            pass.setBindGroup(1, matBg, [item.slot * matAlign]);
+          } else {
+            pass.setBindGroup(1, matBg);
+          }
+        }
+        pass.setVertexBuffer(0, item.gpuMesh.vertexBuffer);
+        if (item.gpuMesh.indexBuffer && item.gpuMesh.indexCount > 0) {
+          pass.setIndexBuffer(item.gpuMesh.indexBuffer, "uint32");
+          pass.drawIndexed(item.gpuMesh.indexCount, batchCount, 0, 0, item.slot);
+          tris += Math.floor(item.gpuMesh.indexCount / 3) * batchCount;
+        } else {
+          pass.draw(item.gpuMesh.vertexCount, batchCount, 0, item.slot);
+          tris += Math.floor(item.gpuMesh.vertexCount / 3) * batchCount;
+        }
+        calls++;
+        i += batchCount;
+      }
+      return { calls, tris };
+    }
 
     // Pass 0: Forward+ Light Clustering compute pass
     if (lightCount > 0 && clusterPipeline && clusterBindGroup) {
@@ -1673,7 +2672,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     }
 
     // Pass 0.5: Directional Sun Shadow Map (`1024x1024 depth32float`)
-    if (shadowPipeline && shadowView && frameBindGroup && drawItems.length > 0) {
+    if (shadowPipeline && shadowView && frameBindGroup && sceneDraws.length > 0) {
       const sPass = encoder.beginRenderPass({
         colorAttachments: [],
         depthStencilAttachment: {
@@ -1685,10 +2684,10 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       });
       sPass.setPipeline(shadowPipeline);
       sPass.setBindGroup(0, frameBindGroup);
-      for (let i = 0; i < drawItems.length; ) {
-        const first = drawItems[i];
+      for (let i = 0; i < sceneDraws.length; ) {
+        const first = sceneDraws[i];
         let count = 1;
-        while (i + count < drawItems.length && drawItems[i + count].gpuMesh === first.gpuMesh) {
+        while (i + count < sceneDraws.length && sceneDraws[i + count].gpuMesh === first.gpuMesh) {
           count++;
         }
         sPass.setVertexBuffer(0, first.gpuMesh.vertexBuffer);
@@ -1701,6 +2700,48 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
         i += count;
       }
       sPass.end();
+    }
+
+    // Pass 0.6: Planar Water Reflection Pass (mirrored camera above waterLevelY + oblique clip)
+    if (waterEnabled && waterReflView && waterReflDepthView && frameReflBindGroup) {
+      frameReflScratch.set(frameScratch);
+      const h2 = 2.0 * waterLevelY;
+      // Column-major viewProj * reflectY(waterLevelY): col 1 = -col 1, col 3 = col 3 + 2H * col 1
+      frameReflScratch[4] = -frameScratch[4]; frameReflScratch[5] = -frameScratch[5];
+      frameReflScratch[6] = -frameScratch[6]; frameReflScratch[7] = -frameScratch[7];
+      frameReflScratch[12] = frameScratch[12] + h2 * frameScratch[4];
+      frameReflScratch[13] = frameScratch[13] + h2 * frameScratch[5];
+      frameReflScratch[14] = frameScratch[14] + h2 * frameScratch[6];
+      frameReflScratch[15] = frameScratch[15] + h2 * frameScratch[7];
+      frameReflScratch[33] = h2 - cy;
+      frameReflScratch[56] = 1.0;
+      frameReflScratch[57] = waterLevelY - 0.02;
+      frameReflScratch[58] = 0.0;
+      frameReflScratch[59] = 0.0;
+      device.queue.writeBuffer(frameReflBuffer, 0, frameReflScratch, 0, 60);
+      const reflPass = encoder.beginRenderPass({
+        colorAttachments: [
+          {
+            view: waterReflView,
+            loadOp: "clear",
+            storeOp: "store",
+            clearValue: { r: skyBot[0], g: skyBot[1], b: skyBot[2], a: 1.0 },
+          },
+        ],
+        depthStencilAttachment: {
+          view: waterReflDepthView,
+          depthLoadOp: "clear",
+          depthStoreOp: "store",
+          depthClearValue: 1.0,
+        },
+      });
+      if (skyPipeline) {
+        reflPass.setPipeline(skyPipeline);
+        reflPass.setBindGroup(0, frameReflBindGroup);
+        reflPass.draw(3, 1, 0, 0);
+      }
+      encodeSurfaceDrawList(reflPass, sceneDraws, frameReflBindGroup);
+      reflPass.end();
     }
 
     // Pass 1: HDR Sky + Main PBR / Custom `emit_wgsl()` Render Pass (with instanced batching)
@@ -1728,71 +2769,172 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
         mainPass.setBindGroup(0, frameBindGroup);
         mainPass.draw(3, 1, 0, 0);
       }
-      const defaultPipe = pipelines.get(-1);
-      let activePipe = null;
-      for (let i = 0; i < drawItems.length; ) {
-        const item = drawItems[i];
-        const customId = item.draw.customShaderId ?? -1;
-        const pipe = (customId >= 0 && pipelines.has(customId)) ? pipelines.get(customId) : defaultPipe;
-        if (!pipe) { i++; continue; }
-        // Batch consecutive identical-state instances sharing pipeline, mesh, maps, and material values
-        let batchCount = 1;
-        const mOffA = item.slot * floatsPerMat;
-        while (i + batchCount < drawItems.length) {
-          const nxt = drawItems[i + batchCount];
-          const nCustom = nxt.draw.customShaderId ?? -1;
-          const nPipe = (nCustom >= 0 && pipelines.has(nCustom)) ? pipelines.get(nCustom) : defaultPipe;
-          if (
-            nPipe !== pipe ||
-            nxt.gpuMesh !== item.gpuMesh ||
-            (nxt.maps[0] || 0) !== (item.maps[0] || 0) ||
-            (nxt.maps[1] || 0) !== (item.maps[1] || 0) ||
-            (nxt.maps[2] || 0) !== (item.maps[2] || 0)
-          ) {
-            break;
-          }
-          const mOffB = nxt.slot * floatsPerMat;
-          let sameMat = true;
-          for (let k = 0; k < 16; k++) {
-            if (matScratch[mOffA + k] !== matScratch[mOffB + k]) { sameMat = false; break; }
-          }
-          if (!sameMat) break;
-          batchCount++;
-        }
-        if (pipe !== activePipe) {
-          mainPass.setPipeline(pipe);
-          if (frameBindGroup) mainPass.setBindGroup(0, frameBindGroup);
-          activePipe = pipe;
-        }
-        const matBg = getMaterialBindGroup(item.maps[0] || 0, item.maps[1] || 0, item.maps[2] || 0);
-        if (matBg) {
-          if (hasDynamicMaterialOffset) {
-            mainPass.setBindGroup(1, matBg, [item.slot * matAlign]);
-          } else {
-            mainPass.setBindGroup(1, matBg);
-          }
-        }
-        mainPass.setVertexBuffer(0, item.gpuMesh.vertexBuffer);
-        if (item.gpuMesh.indexBuffer && item.gpuMesh.indexCount > 0) {
-          mainPass.setIndexBuffer(item.gpuMesh.indexBuffer, "uint32");
-          mainPass.drawIndexed(item.gpuMesh.indexCount, batchCount, 0, 0, item.slot);
-          triangles += Math.floor(item.gpuMesh.indexCount / 3) * batchCount;
-        } else {
-          mainPass.draw(item.gpuMesh.vertexCount, batchCount, 0, item.slot);
-          triangles += Math.floor(item.gpuMesh.vertexCount / 3) * batchCount;
-        }
-        drawCalls++;
-        i += batchCount;
+      const mainRes = encodeSurfaceDrawList(mainPass, sceneDraws, frameBindGroup);
+      drawCalls += mainRes.calls;
+      triangles += mainRes.tris;
+      if (waterEnabled && !waterPipeline) {
+        const wFallbackRes = encodeSurfaceDrawList(mainPass, waterDraws, frameBindGroup);
+        drawCalls += wFallbackRes.calls;
+        triangles += wFallbackRes.tris;
       }
       mainPass.end();
     }
 
-    // Pass 2: 5-Mip HDR Compute Bloom Chain
+    // Pass 1.5: Planar + SSR + Beer-Lambert Depth-Absorption Water Pass
+    if (waterEnabled && waterPipeline && waterBindGroup && hdrView && depthView) {
+      if (hdrTexture && opaqueHdrTexture) {
+        encoder.copyTextureToTexture?.(
+          { texture: hdrTexture },
+          { texture: opaqueHdrTexture },
+          [fw, fh, 1],
+        );
+      }
+      if (depthTexture && opaqueDepthTexture) {
+        encoder.copyTextureToTexture?.(
+          { texture: depthTexture },
+          { texture: opaqueDepthTexture },
+          [fw, fh, 1],
+        );
+      }
+      _invertMat4(frameScratch, waterScratch);
+      const absorp = lookdevState?.waterAbsorption || [0.42, 0.14, 0.09];
+      waterScratch[16] = absorp[0] ?? 0.42;
+      waterScratch[17] = absorp[1] ?? 0.14;
+      waterScratch[18] = absorp[2] ?? 0.09;
+      waterScratch[19] = waterLevelY;
+      waterScratch[20] = lookdevState?.waterWaveScale ?? 1.0;
+      waterScratch[21] = time;
+      waterScratch[22] = lookdevState?.waterFoamStrength ?? 0.85;
+      waterScratch[23] = frameReflBindGroup ? 1.0 : 0.0;
+      waterScratch[24] = fw;
+      waterScratch[25] = fh;
+      waterScratch[26] = 0.0;
+      waterScratch[27] = 0.0;
+      device.queue.writeBuffer(waterUniformBuffer, 0, waterScratch, 0, 28);
+
+      const waterPass = encoder.beginRenderPass({
+        colorAttachments: [{ view: hdrView, loadOp: "load", storeOp: "store" }],
+        depthStencilAttachment: {
+          view: depthView,
+          depthLoadOp: "load",
+          depthStoreOp: "store",
+        },
+      });
+      waterPass.setPipeline(waterPipeline);
+      if (frameBindGroup) waterPass.setBindGroup(0, frameBindGroup);
+      waterPass.setBindGroup(1, waterBindGroup);
+      for (let wi = 0; wi < waterDraws.length; wi++) {
+        const wItem = waterDraws[wi];
+        waterPass.setVertexBuffer(0, wItem.gpuMesh.vertexBuffer);
+        if (wItem.gpuMesh.indexBuffer && wItem.gpuMesh.indexCount > 0) {
+          waterPass.setIndexBuffer(wItem.gpuMesh.indexBuffer, "uint32");
+          waterPass.drawIndexed(wItem.gpuMesh.indexCount, 1, 0, 0, wItem.slot);
+          triangles += Math.floor(wItem.gpuMesh.indexCount / 3);
+        } else {
+          waterPass.draw(wItem.gpuMesh.vertexCount, 1, 0, wItem.slot);
+          triangles += Math.floor(wItem.gpuMesh.vertexCount / 3);
+        }
+        drawCalls++;
+      }
+      waterPass.end();
+    }
+
+    // Pass 1.6: Native Depth-Sorted 3D Gaussian Splatting (`3DGS`) into HDR + Depth
+    if (splatVisibleCount > 0 && splatPipeline && hdrView && depthView) {
+      const spBg = _ensureSplatBindGroup();
+      if (spBg) {
+        const effAspect = Number.isFinite(aspect) && aspect > 0 ? aspect : (fw / Math.max(1, fh));
+        const effTan = Number.isFinite(tanHalfFov) && tanHalfFov > 0 ? tanHalfFov : 0.520567;
+        const effHalfH = Number.isFinite(halfHeight) && halfHeight > 0 ? halfHeight : 0.0;
+        let spRgt = right;
+        let spUp = up;
+        let spFwd = forward;
+        if (!spRgt || !spUp || !spFwd) {
+          const rRaw = [frameScratch[0], frameScratch[4], frameScratch[8]];
+          const uRaw = [frameScratch[1], frameScratch[5], frameScratch[9]];
+          const fRaw = [frameScratch[3], frameScratch[7], frameScratch[11]];
+          const rl = Math.hypot(rRaw[0], rRaw[1], rRaw[2]) || 1;
+          const ul = Math.hypot(uRaw[0], uRaw[1], uRaw[2]) || 1;
+          const fl = Math.hypot(fRaw[0], fRaw[1], fRaw[2]) || 1;
+          spRgt = [rRaw[0] / rl, rRaw[1] / rl, rRaw[2] / rl];
+          spUp = [uRaw[0] / ul, uRaw[1] / ul, uRaw[2] / ul];
+          spFwd = [fRaw[0] / fl, fRaw[1] / fl, fRaw[2] / fl];
+        }
+        for (let k = 0; k < 16; k++) splatUniformScratch[k] = frameScratch[k];
+        splatUniformScratch[16] = cx; splatUniformScratch[17] = cy; splatUniformScratch[18] = cz; splatUniformScratch[19] = effTan;
+        splatUniformScratch[20] = spFwd[0]; splatUniformScratch[21] = spFwd[1]; splatUniformScratch[22] = spFwd[2]; splatUniformScratch[23] = effAspect;
+        splatUniformScratch[24] = spRgt[0]; splatUniformScratch[25] = spRgt[1]; splatUniformScratch[26] = spRgt[2]; splatUniformScratch[27] = effHalfH;
+        splatUniformScratch[28] = spUp[0]; splatUniformScratch[29] = spUp[1]; splatUniformScratch[30] = spUp[2]; splatUniformScratch[31] = 0.01;
+        splatUniformScratch[32] = fw; splatUniformScratch[33] = fh; splatUniformScratch[34] = splatMaxShDeg; splatUniformScratch[35] = splatVec4Stride;
+        device.queue.writeBuffer(splatUniformBuffer, 0, splatUniformScratch, 0, 36);
+
+        const splatPass = encoder.beginRenderPass({
+          colorAttachments: [{ view: hdrView, loadOp: "load", storeOp: "store" }],
+          depthStencilAttachment: {
+            view: depthView,
+            depthLoadOp: "load",
+            depthStoreOp: "store",
+          },
+        });
+        splatPass.setPipeline(splatPipeline);
+        splatPass.setBindGroup(0, spBg);
+        splatPass.draw(6, splatVisibleCount, 0, 0);
+        splatPass.end();
+        drawCalls++;
+      }
+    }
+
+    // Pass 1.8: Executable `ImageEffect` Ping-Pong Post-FX Passes
+    let activeHdrTex = hdrTexture;
+    let activeHdrView = hdrView;
+    if (
+      imageEffectEntries.length > 0 &&
+      lookdevState?.imageEffectsEnabled !== false &&
+      postPingViews.length >= 2
+    ) {
+      fxScratch[0] = time;
+      fxScratch[1] = frameDt;
+      fxScratch[2] = fw;
+      fxScratch[3] = fh;
+      device.queue.writeBuffer(fxUniformBuffer, 0, fxScratch, 0, 4);
+      let pingIdx = 0;
+      for (let fi = 0; fi < imageEffectEntries.length; fi++) {
+        const fx = imageEffectEntries[fi];
+        const dstIdx = pingIdx;
+        pingIdx = 1 - pingIdx;
+        const dstTex = postPingTextures[dstIdx];
+        const dstView = postPingViews[dstIdx];
+        const fxBg = _getFxBindGroup(fx, activeHdrView, prevHdrView || activeHdrView);
+        if (!dstView || !fxBg) continue;
+        const fxPass = encoder.beginRenderPass({
+          colorAttachments: [
+            {
+              view: dstView,
+              loadOp: "clear",
+              storeOp: "store",
+              clearValue: { r: 0, g: 0, b: 0, a: 1 },
+            },
+          ],
+        });
+        fxPass.setPipeline(fx.pipeline);
+        fxPass.setBindGroup(0, fxBg);
+        fxPass.draw(3, 1, 0, 0);
+        fxPass.end();
+        activeHdrTex = dstTex;
+        activeHdrView = dstView;
+      }
+    }
+
+    // Pass 2: 5-Mip HDR Compute Bloom Chain (Downsample 0..4 + Upsample Combine 3..0)
     if (effBloom > 0.001 && bloomPipeline && bloomBindGroups.length > 0) {
+      const bThreshold = lookdevState?.bloomThreshold ?? 1.0;
+      const mipWidths = [];
+      const mipHeights = [];
       let bw = Math.max(1, fw >> 1);
       let bh = Math.max(1, fh >> 1);
-      const bThreshold = lookdevState?.bloomThreshold ?? 1.0;
       for (let mip = 0; mip < bloomBindGroups.length; mip++) {
+        mipWidths.push(bw);
+        mipHeights.push(bh);
         bloomScratch[0] = bThreshold;
         bloomScratch[1] = 0.5;
         bloomScratch[2] = mip === 0 ? 1.0 : 0.75;
@@ -1802,20 +2944,47 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
         bloomScratch[6] = mip;
         bloomScratch[7] = 0;
         device.queue.writeBuffer(bloomParamsBuffer, mip * matAlign, bloomScratch, 0, 8);
+        const downBg = mip === 0
+          ? (bloomMip0BindGroups.get(activeHdrView) || bloomBindGroups[0])
+          : bloomBindGroups[mip];
         const bPass = encoder.beginComputePass();
         bPass.setPipeline(bloomPipeline);
-        bPass.setBindGroup(0, bloomBindGroups[mip]);
+        bPass.setBindGroup(0, downBg);
         bPass.dispatchWorkgroups(Math.ceil(bw / 8), Math.ceil(bh / 8), 1);
         bPass.end();
         bw = Math.max(1, bw >> 1);
         bh = Math.max(1, bh >> 1);
+      }
+      for (let mip = 3; mip >= 0; mip--) {
+        const upBg = bloomUpBindGroups[mip];
+        if (!upBg || mip >= mipWidths.length) continue;
+        const uw = mipWidths[mip];
+        const uh = mipHeights[mip];
+        const srcW = mip + 1 < mipWidths.length ? mipWidths[mip + 1] : Math.max(1, uw >> 1);
+        const srcH = mip + 1 < mipHeights.length ? mipHeights[mip + 1] : Math.max(1, uh >> 1);
+        const upIdx = 3 - mip;
+        bloomScratch[0] = bThreshold;
+        bloomScratch[1] = 0.5;
+        bloomScratch[2] = 0.85;
+        bloomScratch[3] = 2.0; // pass_mode = 2 (upsample + add base_mip_tex)
+        bloomScratch[4] = 1.0 / srcW;
+        bloomScratch[5] = 1.0 / srcH;
+        bloomScratch[6] = mip;
+        bloomScratch[7] = 0;
+        device.queue.writeBuffer(bloomParamsBuffer, (5 + upIdx) * matAlign, bloomScratch, 0, 8);
+        const uPass = encoder.beginComputePass();
+        uPass.setPipeline(bloomPipeline);
+        uPass.setBindGroup(0, upBg);
+        uPass.dispatchWorkgroups(Math.ceil(uw / 8), Math.ceil(uh / 8), 1);
+        uPass.end();
       }
     }
 
     // Pass 3: AgX + 3D LUT + Stylized Post -> Live Swapchain Canvas Present
     const swapTex = ctx.getCurrentTexture?.();
     const swapView = swapTex?.createView?.();
-    if (swapView && postPipeline && postBindGroup) {
+    const activePostBg = getPostBindGroup(activeHdrView);
+    if (swapView && postPipeline && activePostBg) {
       const postPass = encoder.beginRenderPass({
         colorAttachments: [
           {
@@ -1827,9 +2996,17 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
         ],
       });
       postPass.setPipeline(postPipeline);
-      postPass.setBindGroup(0, postBindGroup);
+      postPass.setBindGroup(0, activePostBg);
       postPass.draw(3, 1, 0, 0);
       postPass.end();
+    }
+
+    if (activeHdrTex && prevHdrTexture) {
+      encoder.copyTextureToTexture?.(
+        { texture: activeHdrTex },
+        { texture: prevHdrTexture },
+        [fw, fh, 1],
+      );
     }
 
     device.queue.submit?.([encoder.finish()]);
@@ -1838,6 +3015,15 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     stats.framesRendered += 1;
     return { drawCalls, triangles, framesRendered: stats.framesRendered };
   }
+
+  // Only bind the WebGPU swapchain context once ALL pipelines have compiled cleanly,
+  // preserving the canvas for seamless WebGL2 fallback on any WebGPU error.
+  ctx = canvas?.getContext?.("webgpu") || null;
+  if (!ctx) {
+    return null;
+  }
+  ctx.configure({ device, format: preferredFormat, alphaMode: "premultiplied" });
+  globalThis.flintWebGPUDevice = device;
 
   let computeEngine = null;
   async function initComputeEngine(computeOpts = {}) {
@@ -1860,7 +3046,10 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       clusteredLighting: Boolean(clusterPipeline),
       directionalShadows: Boolean(shadowPipeline),
       proceduralSky: Boolean(skyPipeline),
+      planarWater: Boolean(waterPipeline),
+      imageEffects: imageEffectEntries.length,
       computeParticles: Boolean(particlePipeline),
+      splats3D: Boolean(splatPipeline),
       computeEngineAvailable: typeof globalThis !== "undefined" && typeof globalThis.createFlintWebGPUComputeEngine === "function",
       lut3D: true,
       stylizedPost: Boolean(postPipeline),
@@ -1868,8 +3057,11 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     initComputeEngine,
     getComputeEngine: () => computeEngine,
     registerCustomShader,
+    registerImageEffect,
     uploadMesh,
     uploadTexture,
+    uploadSplats,
+    setSplatOrder,
     setAudioTelemetry,
     setCustomShaderParams,
     renderFrame,
@@ -1900,18 +3092,34 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       if (disposed) return;
       disposed = true;
       frameBuffer.destroy();
+      frameReflBuffer.destroy();
+      waterUniformBuffer.destroy();
+      fxUniformBuffer.destroy();
+      defaultFxParamsBuffer.destroy();
       lightBuffer.destroy();
       transformBuffer.destroy();
       materialBuffer.destroy();
       paramsBuffer.destroy();
+      for (const pb of customShaderParamsBuffers.values()) pb?.destroy?.();
+      for (const fx of imageEffectEntries) fx.paramsBuffer?.destroy?.();
       audioBuffer.destroy();
       postParamsBuffer.destroy();
       bloomParamsBuffer.destroy();
       clusterParamsBuffer.destroy();
       clusterCountsBuffer.destroy();
       clusterIndicesBuffer.destroy();
+      splatUniformBuffer.destroy();
+      splatDataBuffer?.destroy?.();
+      splatIndexBuffer?.destroy?.();
       hdrTexture?.destroy?.();
       depthTexture?.destroy?.();
+      opaqueHdrTexture?.destroy?.();
+      opaqueDepthTexture?.destroy?.();
+      waterReflTexture?.destroy?.();
+      waterReflDepth?.destroy?.();
+      prevHdrTexture?.destroy?.();
+      for (const pt of postPingTextures) pt?.destroy?.();
+      for (const ut of bloomUpTextures) ut?.destroy?.();
       shadowTexture?.destroy?.();
       computeEngine?.dispose?.();
       computeEngine = null;

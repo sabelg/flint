@@ -7,7 +7,7 @@ Subcommands:
 """
 from std.collections import List
 from std.ffi import external_call
-from std.math import max, sqrt
+from std.math import isfinite, max, sqrt
 from std.sys import argv
 
 from flint.assets.glb_native import load_native_glb
@@ -24,7 +24,7 @@ from flint.assets.virtual_mesh_pack import (
 )
 from flint.core.math import Vec3
 from flint.platform.os import make_dirs, parent_directory, read_bytes, write_file_durable
-from flint.procedural.brep import brep_to_mesh, cad_preset_by_name
+from flint.procedural.brep import brep_to_mesh, cad_preset_by_name, cad_preset_names
 from flint.procedural.shapes import icosahedron, merge, sphere, torus, torus_knot
 from flint.render.virtual_mesh_stream import (
     VirtualCamera,
@@ -38,31 +38,61 @@ def _fail(msg: String):
     external_call["exit", NoneType](Int32(1))
 
 
-def _parse_int_opt(args: List[String], flag: String, default_val: Int) -> Int:
-    for i in range(len(args) - 1):
+def _validate_flags(args: List[String], start_idx: Int, allowed_flags: List[String]):
+    var i = start_idx
+    while i < len(args):
+        var tok = args[i]
+        var ok = False
+        for fi in range(len(allowed_flags)):
+            if tok == allowed_flags[fi]:
+                ok = True
+                break
+        if not ok:
+            _fail("unknown argument: " + tok)
+            return
+        if i + 1 >= len(args):
+            _fail("missing value for " + tok)
+            return
+        i += 2
+
+
+def _parse_int_opt(args: List[String], start_idx: Int, flag: String, default_val: Int) -> Int:
+    var out = default_val
+    var i = start_idx
+    while i + 1 < len(args):
         if args[i] == flag:
             try:
-                return Int(args[i + 1])
+                out = Int(args[i + 1])
             except:
-                return default_val
-    return default_val
+                _fail("invalid integer value for " + flag + ": " + args[i + 1])
+        i += 2
+    return out
 
 
-def _parse_f32_opt(args: List[String], flag: String, default_val: Float32) -> Float32:
-    for i in range(len(args) - 1):
+def _parse_f32_opt(args: List[String], start_idx: Int, flag: String, default_val: Float32) -> Float32:
+    var out = default_val
+    var i = start_idx
+    while i + 1 < len(args):
         if args[i] == flag:
             try:
-                return Float32(Float64(args[i + 1]))
+                var v = Float32(Float64(args[i + 1]))
+                if not isfinite(v):
+                    _fail("non-finite numeric value for " + flag + ": " + args[i + 1])
+                out = v
             except:
-                return default_val
-    return default_val
+                _fail("invalid numeric value for " + flag + ": " + args[i + 1])
+        i += 2
+    return out
 
 
-def _parse_str_opt(args: List[String], flag: String, default_val: String) -> String:
-    for i in range(len(args) - 1):
+def _parse_str_opt(args: List[String], start_idx: Int, flag: String, default_val: String) -> String:
+    var out = default_val
+    var i = start_idx
+    while i + 1 < len(args):
         if args[i] == flag:
-            return args[i + 1]
-    return default_val
+            out = args[i + 1]
+        i += 2
+    return out
 
 
 def _load_source_mesh(src: String) -> Tuple[Bool, NativeMesh, String]:
@@ -81,7 +111,15 @@ def _load_source_mesh(src: String) -> Tuple[Bool, NativeMesh, String]:
         if len(model.meshes) == 1:
             return (True, model.meshes[0].copy(), "glb:" + src)
         return (True, merge(model.meshes), "glb:" + src)
-    # Try CAD B-Rep preset fallback
+    # Check CAD B-Rep preset names explicitly so unknown presets/files do not fall back silently
+    var presets = cad_preset_names()
+    var matched = False
+    for pi in range(len(presets)):
+        if presets[pi] == src:
+            matched = True
+            break
+    if not matched:
+        return (False, NativeMesh(), "unknown preset or unsupported mesh source: " + src)
     var solid = cad_preset_by_name(src)
     var mesh = brep_to_mesh(solid)
     if len(mesh.indices) == 0:
@@ -93,10 +131,22 @@ def _cmd_build(args: List[String]):
     if len(args) < 3:
         _fail("usage: vmesh build <glb_or_preset> [--out FILE.flvm] [--max-tris 64] [--group-size 8] [--max-lods 6]")
     var src = args[2]
-    var out_path = _parse_str_opt(args, "--out", "")
-    var max_tris = max(8, _parse_int_opt(args, "--max-tris", 64))
-    var group_size = max(2, _parse_int_opt(args, "--group-size", 8))
-    var max_lods = max(1, _parse_int_opt(args, "--max-lods", 6))
+    if src.startswith("--"):
+        _fail("missing source path or preset before flag: " + src)
+    _validate_flags(args, 3, ["--out", "--max-tris", "--group-size", "--max-lods"])
+    var out_path = _parse_str_opt(args, 3, "--out", "")
+    var max_tris_raw = _parse_int_opt(args, 3, "--max-tris", 64)
+    if max_tris_raw <= 0:
+        _fail("invalid --max-tris (must be > 0): " + String(max_tris_raw))
+    var group_size_raw = _parse_int_opt(args, 3, "--group-size", 8)
+    if group_size_raw <= 0:
+        _fail("invalid --group-size (must be > 0): " + String(group_size_raw))
+    var max_lods_raw = _parse_int_opt(args, 3, "--max-lods", 6)
+    if max_lods_raw <= 0:
+        _fail("invalid --max-lods (must be > 0): " + String(max_lods_raw))
+    var max_tris = max(8, max_tris_raw)
+    var group_size = max(2, group_size_raw)
+    var max_lods = max(1, max_lods_raw)
 
     var loaded = _load_source_mesh(src)
     if not loaded[0]:
@@ -147,6 +197,9 @@ def _cmd_inspect(args: List[String]):
     if len(args) < 3:
         _fail("usage: vmesh inspect <file.flvm>")
     var path = args[2]
+    if path.startswith("--"):
+        _fail("missing .flvm path before flag: " + path)
+    _validate_flags(args, 3, List[String]())
     var data = read_bytes(path)
     if len(data) == 0:
         _fail("failed to read .flvm file: " + path)
@@ -181,11 +234,29 @@ def _cmd_cut(args: List[String]):
     if len(args) < 3:
         _fail("usage: vmesh cut <file.flvm> [--dist 2.0] [--fov 60] [--viewport-h 1080] [--budget-kb 64] [--error-px 1.0]")
     var path = args[2]
-    var dist = max(Float32(0.05), _parse_f32_opt(args, "--dist", Float32(2.0)))
-    var fov = max(Float32(10.0), _parse_f32_opt(args, "--fov", Float32(60.0)))
-    var vh = max(64, _parse_int_opt(args, "--viewport-h", 1080))
-    var budget_kb = max(4, _parse_int_opt(args, "--budget-kb", 64))
-    var err_px = max(Float32(0.1), _parse_f32_opt(args, "--error-px", Float32(1.0)))
+    if path.startswith("--"):
+        _fail("missing .flvm path before flag: " + path)
+    _validate_flags(args, 3, ["--dist", "--fov", "--viewport-h", "--budget-kb", "--error-px"])
+    var dist_raw = _parse_f32_opt(args, 3, "--dist", Float32(2.0))
+    if dist_raw <= Float32(0.0):
+        _fail("invalid --dist (must be > 0): " + String(Float64(dist_raw)))
+    var fov_raw = _parse_f32_opt(args, 3, "--fov", Float32(60.0))
+    if fov_raw <= Float32(0.0):
+        _fail("invalid --fov (must be > 0): " + String(Float64(fov_raw)))
+    var vh_raw = _parse_int_opt(args, 3, "--viewport-h", 1080)
+    if vh_raw <= 0:
+        _fail("invalid --viewport-h (must be > 0): " + String(vh_raw))
+    var budget_kb_raw = _parse_int_opt(args, 3, "--budget-kb", 64)
+    if budget_kb_raw <= 0:
+        _fail("invalid --budget-kb (must be > 0): " + String(budget_kb_raw))
+    var err_px_raw = _parse_f32_opt(args, 3, "--error-px", Float32(1.0))
+    if err_px_raw <= Float32(0.0):
+        _fail("invalid --error-px (must be > 0): " + String(Float64(err_px_raw)))
+    var dist = max(Float32(0.05), dist_raw)
+    var fov = max(Float32(10.0), fov_raw)
+    var vh = max(64, vh_raw)
+    var budget_kb = max(4, budget_kb_raw)
+    var err_px = max(Float32(0.1), err_px_raw)
 
     var data = read_bytes(path)
     if len(data) == 0:

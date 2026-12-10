@@ -14,7 +14,8 @@ from flint.render.material_graph import MaterialAsset
 
 comptime SKETCH_HOST_BRIDGE_RES_ID: UInt64 = UInt64(0x534B4842_52494447)  # "SKHBRIDG"
 comptime SKETCH_HOST_API_MAGIC: UInt32 = 0x534B4831  # "SKH1"
-comptime SKETCH_HOST_API_VERSION: UInt32 = 5
+comptime SKETCH_HOST_API_VERSION: UInt32 = 6
+comptime GUEST_3DGS_STRIDE_FLOATS: Int = 60
 
 
 @fieldwise_init
@@ -96,6 +97,11 @@ struct GuestMaterialDesc(Copyable, ImplicitlyCopyable, Movable):
     var shader_spv_len: Int
     var shader_spv_rt_ptr: Int
     var shader_spv_rt_len: Int
+    var shader_glsl_ptr: Int
+    var shader_glsl_len: Int
+    var shader_wgsl_ptr: Int
+    var shader_wgsl_len: Int
+    var shader_params_ptr: Int
     var alb_px_ptr: Int
     var alb_w: Int
     var alb_h: Int
@@ -120,6 +126,11 @@ struct GuestMaterialDesc(Copyable, ImplicitlyCopyable, Movable):
         self.shader_spv_len = 0
         self.shader_spv_rt_ptr = 0
         self.shader_spv_rt_len = 0
+        self.shader_glsl_ptr = 0
+        self.shader_glsl_len = 0
+        self.shader_wgsl_ptr = 0
+        self.shader_wgsl_len = 0
+        self.shader_params_ptr = 0
         self.alb_px_ptr = 0
         self.alb_w = 0
         self.alb_h = 0
@@ -129,6 +140,36 @@ struct GuestMaterialDesc(Copyable, ImplicitlyCopyable, Movable):
         self.orm_px_ptr = 0
         self.orm_w = 0
         self.orm_h = 0
+
+
+@fieldwise_init
+struct GuestImageEffectDesc(Copyable, ImplicitlyCopyable, Movable):
+    """POD view of a guest `ImageEffectFn` compiled payload read synchronously by `SketchHostContext`."""
+
+    var name_ptr: Int
+    var name_len: Int
+    var spv_ptr: Int
+    var spv_len: Int
+    var wgsl_ptr: Int
+    var wgsl_len: Int
+    var glsl_ptr: Int
+    var glsl_len: Int
+    var params_ptr: Int
+
+
+@fieldwise_init
+struct GuestDroneKeyframe(Copyable, ImplicitlyCopyable, Movable):
+    """POD view of a guest `DroneKeyframe` for `set_camera_spline`."""
+
+    var time_sec: Float32
+    var px: Float32
+    var py: Float32
+    var pz: Float32
+    var lx: Float32
+    var ly: Float32
+    var lz: Float32
+    var roll_deg: Float32
+    var fov_deg: Float32
 
 
 comptime SketchBeginStageFn = def(
@@ -273,6 +314,8 @@ def compute_sketch_abi_layout_hash() -> UInt64:
     h = _abi_mix64(h, UInt64(size_of[SketchObjectsBridge]()))
     h = _abi_mix64(h, UInt64(size_of[GuestMeshSpan]()))
     h = _abi_mix64(h, UInt64(size_of[GuestMaterialDesc]()))
+    h = _abi_mix64(h, UInt64(size_of[GuestImageEffectDesc]()))
+    h = _abi_mix64(h, UInt64(size_of[GuestDroneKeyframe]()))
     h = _abi_mix64(h, UInt64(size_of[StageHit]()))
     h = _abi_mix64(h, UInt64(size_of[MaterialAsset]()))
     h = _abi_mix64(h, UInt64(size_of[AaaGlassParams]()))
@@ -387,10 +430,45 @@ struct SketchHostBridge(Copyable, ImplicitlyCopyable, Movable):
     var objects: SketchObjectsBridge
     var camera_feed: def(Int, Int, Vec3, Vec3, Float32, Float32, Int, Int) thin abi("C") -> Int
     var image_effect: def(Int, Int, Int) thin abi("C") -> Int32
+    var image_effect_desc: def(Int, Pointer[GuestImageEffectDesc, ImmutAnyOrigin]) thin abi("C") -> Int32
+    var set_camera_spline: def(
+        Int,
+        Pointer[UInt8, ImmutAnyOrigin],
+        Int,
+        Pointer[GuestDroneKeyframe, ImmutAnyOrigin],
+        Int,
+        Float32,
+        Int32,
+    ) thin abi("C") -> Int32
     var shader_parameters: def(Int, Int, Vec3, Vec3, Int) thin abi("C") -> Int32
     var paint: def(Int, Int32, Int, Int, Int, Int, Int, Int, Int, Int) thin abi("C") -> Int
 
     var set_environment_map: def(Int, Pointer[UInt8, ImmutAnyOrigin], Int) thin abi("C") -> Int32
+    var load_splats: def(
+        Int,
+        Pointer[UInt8, ImmutAnyOrigin],
+        Int,
+        Int,
+        Vec3,
+        Vec3,
+        Vec3,
+        Int,
+        Pointer[UInt8, ImmutAnyOrigin],
+        Int,
+    ) thin abi("C") -> Int
+    var add_gaussian_splats: def(
+        Int,
+        Pointer[Float32, ImmutAnyOrigin],
+        Int,
+        Int,
+        Int,
+        Vec3,
+        Vec3,
+        Vec3,
+        Int,
+        Pointer[UInt8, ImmutAnyOrigin],
+        Int,
+    ) thin abi("C") -> Int
 
     @always_inline
     def is_valid(self) -> Bool:

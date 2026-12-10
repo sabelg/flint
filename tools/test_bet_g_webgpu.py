@@ -332,7 +332,7 @@ if (Math.abs(unpacked.matrices[0] - 2) > 1e-5 || Math.abs(unpacked.matrices[12] 
   console.log("WEBGPU_TIER1_OK", createdPipelines);
 }})().catch((e) => {{ console.error(e); process.exit(1); }});
 """
-        proc = subprocess.run([node, "-e", probe_script], capture_output=True, text=True, check=False)
+        proc = subprocess.run([node, "-"], input=probe_script, capture_output=True, text=True, check=False)
         self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
         self.assertIn("WEBGPU_TIER1_OK", proc.stdout)
 
@@ -676,6 +676,502 @@ const fakePort = {{
         proc = subprocess.run([node, "-e", probe], capture_output=True, text=True, check=False)
         self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
         self.assertIn("BRIDGE_WORKLET_TWINSTICK_OK", proc.stdout)
+
+
+class TestM5R4WebParity(unittest.TestCase):
+    def test_r4_camera_spline_and_draws_compatible(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        js_code = (
+            (TOOLS / "sketch_draws.js").read_text(encoding="utf-8")
+            + "\n"
+            + (TOOLS / "sketch_camera.js").read_text(encoding="utf-8")
+            + """
+const planner = createFlintDrawPlanner({ createBuffer: () => ({}), ARRAY_BUFFER: 0x8892, DYNAMIC_DRAW: 0x88E8 });
+const baseDraw = { id: 0, blend: 0, maps: [0,0,0,0], uvMask: 0, uvScale: [1,1], color: [1,1,1], emission: [0,0,0], surface: [0.5,0,1,0], coat: [0,0.1], specular: 1, customShaderId: 0, isWater: false };
+if (!planner.compatible(baseDraw, { ...baseDraw })) throw Error("Expected identical draws compatible");
+if (planner.compatible(baseDraw, { ...baseDraw, customShaderId: 1 })) throw Error("Expected distinct customShaderId incompatible");
+if (planner.compatible(baseDraw, { ...baseDraw, isWater: true })) throw Error("Expected distinct isWater incompatible");
+if (planner.compatible(baseDraw, { ...baseDraw, detailMap: 1 })) throw Error("Expected distinct detailMap incompatible");
+
+const spline = {
+  name: "test",
+  duration_s: 4.0,
+  loop: true,
+  keyframes: [
+    { t: 0.0, pos: [0, 2, 6], look_at: [0, 0, 0], roll_deg: 0, fov_deg: 50 },
+    { t: 2.0, pos: [6, 3, 0], look_at: [0, 0, 0], roll_deg: 10, fov_deg: 60 },
+    { t: 4.0, pos: [0, 2, -6], look_at: [0, 0, 0], roll_deg: 0, fov_deg: 50 },
+  ],
+};
+const p0 = evaluateFlintCameraSpline(spline, 0.0, -1);
+const p1 = evaluateFlintCameraSpline(spline, 1.5, -1);
+if (Math.hypot(p1.eye[0] - p0.eye[0], p1.eye[1] - p0.eye[1], p1.eye[2] - p0.eye[2]) < 0.5) {
+  throw Error("Expected spline eye to move");
+}
+const dotRF = p1.right[0]*p1.forward[0] + p1.right[1]*p1.forward[1] + p1.right[2]*p1.forward[2];
+const dotUF = p1.up[0]*p1.forward[0] + p1.up[1]*p1.forward[1] + p1.up[2]*p1.forward[2];
+if (Math.abs(dotRF) > 1e-4 || Math.abs(dotUF) > 1e-4) throw Error("Expected orthonormal camera basis");
+console.log("R4_CAM_DRAWS_OK");
+"""
+        )
+        proc = subprocess.run([node, "-"], input=js_code, capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("R4_CAM_DRAWS_OK", proc.stdout)
+
+    def test_r4_webgpu_deferred_ctx_water_bloom_fx_and_wpo(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        js_code = (TOOLS / "sketch_webgpu.js").read_text(encoding="utf-8") + """
+(async () => {
+  // 1. Deferred getContext("webgpu"): compile error must NOT lock canvas!
+  let failGetContextCalls = 0;
+  const failCanvas = { width: 320, height: 180, getContext: () => { failGetContextCalls++; return {}; } };
+  const gpuMock = {
+    getPreferredCanvasFormat: () => "bgra8unorm",
+    requestAdapter: async () => ({
+      features: new Set(),
+      requestDevice: async () => ({
+        limits: { minUniformBufferOffsetAlignment: 256 },
+        lost: new Promise(() => {}),
+        queue: { writeBuffer: () => {}, writeTexture: () => {}, submit: () => {} },
+        createBuffer: () => ({ destroy: () => {} }),
+        createTexture: () => ({ createView: () => ({}), destroy: () => {} }),
+        createSampler: () => ({}),
+        createShaderModule: () => ({}),
+        createRenderPipelineAsync: async () => { throw Error("compile failed"); },
+        createComputePipelineAsync: async () => ({ getBindGroupLayout: () => ({}) }),
+        destroy: () => {},
+      }),
+    }),
+  };
+  Object.defineProperty(globalThis, "navigator", { value: { gpu: gpuMock }, configurable: true });
+  const failedRenderer = await createFlintWebGPURenderer(failCanvas);
+  if (failedRenderer !== null) throw Error("Expected null on pipeline compile failure");
+  if (failGetContextCalls !== 0) throw Error("Expected canvas.getContext('webgpu') deferred until after pipeline compile, got " + failGetContextCalls);
+
+  // 2. WPO module + ImageEffect + Water + Bloom zero + 5-mip upsample + detail_tex binding 7 + post-FX bloom input
+  const wpoBuilt = buildWebGPUSurfaceModule("// uses_wpo: true\\nfn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut { var o = flint_default_surface_out(); o.world_pos_offset = vec3<f32>(0.0, 0.5, 0.0); return o; }");
+  if (!wpoBuilt.code.includes("vcs.world_pos_offset") || !wpoBuilt.code.includes("flint_normal_tex") || !wpoBuilt.code.includes("flint_detail_tex")) {
+    throw Error("Missing WPO, normal tex, or detail_tex declaration in WGSL surface module");
+  }
+  if (!wpoBuilt.code.includes("@group(1) @binding(7) var flint_detail_tex: texture_2d<f32>;")) {
+    throw Error("Missing @group(1) @binding(7) flint_detail_tex binding in WGSL surface module");
+  }
+
+  let getContextCalls = 0;
+  let bloomZeroFound = false;
+  let computeCount = 0;
+  let textureIdSeq = 1;
+  let materialLayoutEntries = null;
+  const renderPassTargetIds = [];
+  const bloomDispatchSrcTags = [];
+  const okDevice = {
+    limits: { minUniformBufferOffsetAlignment: 256 },
+    lost: new Promise(() => {}),
+    queue: {
+      writeBuffer: (buf, off, data) => {
+        if (buf._tag === "post" && data[1] === 0) bloomZeroFound = true;
+      },
+      writeTexture: () => {},
+      submit: () => {},
+    },
+    createBuffer: (desc) => ({ _tag: desc.size === 64 ? "post" : "buf", destroy: () => {} }),
+    createTexture: (desc) => {
+      const id = textureIdSeq++;
+      return {
+        _id: id,
+        _desc: desc,
+        createView: () => ({ _texId: id, _format: desc?.format }),
+        destroy: () => {},
+      };
+    },
+    createSampler: () => ({}),
+    createBindGroupLayout: (desc) => {
+      const entries = desc?.entries || [];
+      if (entries.some((e) => e.binding === 6 && e.texture?.sampleType === "float")) {
+        materialLayoutEntries = entries;
+      }
+      return { entries };
+    },
+    createPipelineLayout: () => ({}),
+    createBindGroup: (desc) => ({ _entries: desc?.entries || [] }),
+    createShaderModule: () => ({}),
+    createRenderPipelineAsync: async () => ({ getBindGroupLayout: () => ({}) }),
+    createComputePipelineAsync: async () => ({ getBindGroupLayout: () => ({}) }),
+    createCommandEncoder: () => ({
+      copyTextureToTexture: () => {},
+      beginComputePass: () => {
+        let curBg = null;
+        return {
+          setPipeline: () => {},
+          setBindGroup: (_slot, bg) => { curBg = bg; },
+          dispatchWorkgroups: () => {
+            computeCount++;
+            if (curBg?._entries) {
+              const e1 = curBg._entries.find((e) => e.binding === 1);
+              const e3 = curBg._entries.find((e) => e.binding === 3);
+              if (e1 && e3 && e1.resource?._texId) {
+                bloomDispatchSrcTags.push(e1.resource._texId);
+              }
+            }
+          },
+          end: () => {},
+        };
+      },
+      beginRenderPass: (rpDesc) => {
+        const ca = rpDesc?.colorAttachments?.[0];
+        if (ca?.view?._texId) {
+          renderPassTargetIds.push({ loadOp: ca.loadOp, texId: ca.view._texId });
+        }
+        return {
+          setPipeline: () => {}, setBindGroup: () => {}, setVertexBuffer: () => {},
+          setIndexBuffer: () => {}, draw: () => {}, drawIndexed: () => {}, end: () => {},
+        };
+      },
+      finish: () => ({}),
+    }),
+    destroy: () => {},
+  };
+  gpuMock.requestAdapter = async () => ({
+    features: new Set(),
+    requestDevice: async () => okDevice,
+  });
+  const okCanvas = {
+    width: 320,
+    height: 180,
+    getContext: (kind) => {
+      if (kind === "webgpu") {
+        getContextCalls++;
+        return { configure: () => {}, getCurrentTexture: () => ({ createView: () => ({}) }) };
+      }
+      return null;
+    },
+  };
+  const fxWgsl = "@vertex fn vs_image_effect() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); } @fragment fn fs_image_effect() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }";
+  const renderer = await createFlintWebGPURenderer(okCanvas, {
+    imageEffects: [
+      { name: "fx0", wgsl: fxWgsl, params: [1.0] },
+      { name: "fx_disabled", enabled: false, wgsl: fxWgsl, params: [2.0] },
+    ],
+  });
+  if (!renderer || getContextCalls !== 1) throw Error("Expected renderer + single getContext call");
+  if (!materialLayoutEntries || !materialLayoutEntries.some((e) => e.binding === 7 && e.texture?.sampleType === "float")) {
+    throw Error("Expected materialBindGroupLayout binding 7 for detail_tex");
+  }
+  if (renderer.capabilities.imageEffects !== 1 || !renderer.capabilities.planarWater) {
+    throw Error("Expected 1 active ImageEffect (disabled skipped) and planarWater, got " + JSON.stringify(renderer.capabilities));
+  }
+  const mesh = { source: { positions: new Float32Array([0,0,0, 1,0,0, 0,1,0]), normals: new Float32Array([0,1,0,0,1,0,0,1,0]), uvs: new Float32Array([0,0,1,0,0,1]), indices: new Uint32Array([0,1,2]) } };
+  const draws = [
+    { id: 0, matrix: new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]), color: [1,1,1], surface: [0.5,0,1,0], maps: [0,0,0,1], detailMap: 0, isWater: false },
+    { id: 0, matrix: new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]), color: [0.1,0.4,0.6], surface: [0.1,0,0.8,0], maps: [0,0,0,0], detailMap: 1, isWater: true },
+  ];
+  renderer.renderFrame({ width: 320, height: 180, draws, geometry: [mesh], lookdevState: { bloomIntensity: 0.4, waterEnabled: true } });
+  if (computeCount < 9) throw Error("Expected 5 downsample + 4 upsample compute dispatches, got " + computeCount);
+  // renderPassTargetIds: [0]=waterRefl, [1]=hdrView(main), [2]=hdrView(water load), [3]=postPingViews[0](fx0)
+  const mainHdrTexId = renderPassTargetIds[1]?.texId;
+  const fxOutTexId = renderPassTargetIds[3]?.texId;
+  const bloomMip0SrcTexId = bloomDispatchSrcTags[0];
+  if (!mainHdrTexId || !fxOutTexId || mainHdrTexId === fxOutTexId || bloomMip0SrcTexId !== fxOutTexId) {
+    throw Error("Expected Pass 2 bloom mip 0 to sample activeHdrView (fxOutTexId=" + fxOutTexId + "), got " + bloomMip0SrcTexId + " (mainHdr=" + mainHdrTexId + ")");
+  }
+  renderer.renderFrame({ width: 320, height: 180, draws, geometry: [mesh], lookdevState: { bloomIntensity: 0.0, waterEnabled: false } });
+  if (!bloomZeroFound) throw Error("Expected bloomIntensity === 0 to propagate without fallback");
+  renderer.dispose();
+  console.log("R4_WEBGPU_OK", bloomMip0SrcTexId);
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+        proc = subprocess.run([node, "-"], input=js_code, capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("R4_WEBGPU_OK", proc.stdout)
+
+    def test_r4_webgl2_legacy_global_does_not_hijack_pbr_when_custom_shaders_present(self):
+        """Verifies tools/sketch_web.html keeps programCache.get(-1) as default PBR when custom_shaders is non-empty."""
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        html_text = (TOOLS / "sketch_web.html").read_text(encoding="utf-8")
+        m_v2 = re.search(r"const V2_STRUCT_GLSL\s*=\s*`.*?`;", html_text, re.S)
+        m_prog = re.search(
+            r"function buildVertexShaderSource\(.*?installProgram\(\);",
+            html_text,
+            re.S,
+        )
+        self.assertIsNotNone(m_v2, "Could not locate V2_STRUCT_GLSL in tools/sketch_web.html")
+        self.assertIsNotNone(m_prog, "Could not locate installProgram block in tools/sketch_web.html")
+        probe = f"""
+const presentation = {{}};
+const canvas = {{ dataset: {{}} }};
+let nextProgId = 1;
+const gl = {{
+  VERTEX_SHADER: 0x8B31,
+  FRAGMENT_SHADER: 0x8B30,
+  LINK_STATUS: 0x8B82,
+  createProgram: () => ({{ id: nextProgId++, shaders: [] }}),
+  attachShader: (p, s) => {{ p.shaders.push(s); }},
+  linkProgram: () => {{}},
+  getProgramParameter: () => true,
+  getProgramInfoLog: () => "",
+  getUniformLocation: (_p, name) => name,
+  useProgram: () => {{}},
+  uniform1i: () => {{}},
+}};
+function shader(kind, src) {{ return {{ kind, src }}; }}
+{m_v2.group(0)}
+function runCase(meta) {{
+  const flintMeta = meta;
+  const editLights = false;
+{m_prog.group(0)}
+  return {{
+    pbr: getShaderEntry(-1),
+    cs0: getShaderEntry(0),
+    cs1: getShaderEntry(1),
+    datasetCustomShader: canvas.dataset.customShader,
+  }};
+}}
+
+// Case 1: Mixed scene (custom_shaders non-empty AND legacy custom_shader_glsl also emitted by web_scene.mojo)
+const mixed = runCase({{
+  custom_shader_glsl: "FlintSurfaceOut flint_eval_surface(FlintSurfaceIn inp) {{ return flint_default_surface_out(); }}",
+  custom_shaders: [
+    {{ id: 0, name: "sh0", glsl_es300: "FlintSurfaceOut flint_eval_surface(FlintSurfaceIn inp) {{ var o = flint_default_surface_out(); o.emissive = vec3(1.0, 0.0, 0.0); return o; }}", params: [0.5] }},
+    {{ id: 1, name: "sh1", glsl_es300: "FlintSurfaceOut flint_eval_surface(FlintSurfaceIn inp) {{ var o = flint_default_surface_out(); o.emissive = vec3(0.0, 1.0, 0.0); return o; }}", params: [0.9] }},
+  ],
+}});
+if (mixed.pbr.hasCustom !== false) throw Error("Expected programCache.get(-1) to remain default PBR (hasCustom=false), got " + JSON.stringify(mixed.pbr));
+if (mixed.cs0.hasCustom !== true || mixed.cs1.hasCustom !== true) throw Error("Expected custom shader entries 0 and 1");
+if (mixed.cs0.prog === mixed.pbr.prog) throw Error("Expected custom shader 0 to differ from default PBR -1");
+if (mixed.datasetCustomShader !== "native-webgl2") throw Error("Expected native-webgl2");
+
+// Case 2: Pure legacy scene (only custom_shader_glsl, custom_shaders empty)
+const legacyOnly = runCase({{
+  custom_shader_glsl: "FlintSurfaceOut flint_eval_surface(FlintSurfaceIn inp) {{ return flint_default_surface_out(); }}",
+  custom_shaders: [],
+}});
+if (legacyOnly.pbr.hasCustom !== true) throw Error("Expected legacy-only custom_shader_glsl to populate -1");
+console.log("R4_LEGACY_GATE_OK");
+"""
+        proc = subprocess.run([node, "-e", probe], capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        self.assertIn("R4_LEGACY_GATE_OK", proc.stdout)
+
+    def test_r4_sketch_web_meta_and_public_symbols(self):
+        import json
+        import struct
+        import tempfile
+        import sketch_web
+        self.assertIn("evaluateFlintCameraSpline", sketch_web.PUBLIC_RUNTIME_SYMBOLS)
+        scene_v6 = (
+            struct.pack("<III", 6, 24, 1)
+            + struct.pack("<8f", 0.0, 2.0, 5.0, 0.0, 0.0, 0.0, 55.0, 0.0)
+            + struct.pack("<III", 0, 0, 0)
+            + struct.pack("<8f4I", -0.5, 0.9, 0.7, 3.0, 3.0, 3.0, 1.0, 1.0, 0x102030, 0x081018, 0, 0)
+            + struct.pack("<I", 0)
+            + struct.pack("<II", 0, 0)
+        )
+        meta = {
+            "version": 1,
+            "handedness": "right",
+            "lookdev": {"bloom": {"enabled": True, "intensity": 0.65, "threshold": 0.9}},
+            "image_effects": [{"name": "grade", "wgsl": "fn x(){}", "glsl_es300": "void x(){}", "params": [1.0]}],
+            "camera_spline": {"name": "fly", "duration_s": 8.0, "loop": True, "keyframes": []},
+            "downgrades": [],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            sp = Path(tmp) / "m5.scene"
+            mp = Path(tmp) / "m5.scene.meta.json"
+            op = Path(tmp) / "m5.html"
+            sp.write_bytes(scene_v6)
+            mp.write_text(json.dumps(meta), encoding="utf-8")
+            sketch_web.main([str(sp), str(op), "M5 Test", "--hosted"])
+            html = op.read_text(encoding="utf-8")
+        self.assertIn('"image_effects"', html)
+        self.assertIn('"camera_spline"', html)
+        self.assertIn("evaluateFlintCameraSpline", html)
+
+
+class TestM6B3DGSWebParity(unittest.TestCase):
+    def test_m6b_scene_v7_3dgs_chunk_and_sketch_hosted_split_assets(self):
+        """Verifies Scene v7 trailing 3DGS chunk survives sketch_hosted.split_assets and default_meta includes gaussian_splats."""
+        base = _make_scene_v7_with_texture(64, 64)
+        # Append trailing "3DGS" chunk: magic=0x53474433, version=1, cloud_count=1
+        chunk = bytearray()
+        chunk.extend(struct.pack("<III", 0x53474433, 1, 1))
+        # cloud 0: splat_count=2, sh_degree=0, flags=0, identity mat4
+        chunk.extend(struct.pack("<III", 2, 0, 0))
+        ident = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+        chunk.extend(struct.pack("<16f", *ident))
+        # 2 splats (14 floats each when sh_degree=0): pos(3), op(1), scale(3), rot(4), sh_dc(3)
+        chunk.extend(struct.pack("<14f", 0.0, 0.0, -2.0, 0.9, 0.2, 0.2, 0.2, 0.0, 0.0, 0.0, 1.0, 1.5, -1.5, -1.5))
+        chunk.extend(struct.pack("<14f", 0.0, 0.0, 2.0, 0.9, 0.2, 0.2, 0.2, 0.0, 0.0, 0.0, 1.0, -1.5, -1.5, 1.5))
+        scene_with_3dgs = base + bytes(chunk)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dist_html = Path(tmp) / "index.html"
+            take, assets = sketch_hosted.split_assets(scene_with_3dgs, dist_html, False)
+            self.assertEqual(bytes(take[-len(chunk):]), bytes(chunk))
+            # Verify default_meta includes gaussian_splats
+            meta = sketch_web._load_meta(Path(tmp) / "nonexistent.scene")
+            self.assertEqual(meta.get("gaussian_splats"), [])
+            self.assertEqual(meta.get("gaussian_splats_count"), 0)
+
+    def test_m6b_webgpu_3dgs_pipeline_and_pass(self):
+        """Verifies sketch_webgpu.js compiles splatPipeline and executes Pass 1.6 instanced splat draw."""
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        js_src = (TOOLS / "sketch_webgpu.js").read_text(encoding="utf-8")
+        probe = js_src + """
+;(async () => {
+  let splatDrawCalls = [];
+  let createdRenderPipelines = [];
+  const fakeDevice = {
+    features: new Set(),
+    limits: { minUniformBufferOffsetAlignment: 256 },
+    lost: new Promise(() => {}),
+    queue: { writeBuffer: () => {}, writeTexture: () => {}, submit: () => {} },
+    createBuffer: (d) => ({ size: d.size, usage: d.usage, destroy: () => {} }),
+    createTexture: (d) => ({ createView: () => ({}), destroy: () => {} }),
+    createSampler: () => ({}),
+    createShaderModule: (d) => ({ code: d.code }),
+    createBindGroupLayout: (d) => ({ entries: d.entries }),
+    createPipelineLayout: (d) => ({ layouts: d.bindGroupLayouts }),
+    createBindGroup: (d) => ({ layout: d.layout, entries: d.entries }),
+    createRenderPipelineAsync: async (d) => {
+      createdRenderPipelines.push(d);
+      return {
+        desc: d,
+        getBindGroupLayout: () => ({}),
+      };
+    },
+    createComputePipelineAsync: async (d) => ({
+      desc: d,
+      getBindGroupLayout: () => ({}),
+    }),
+    createCommandEncoder: () => ({
+      beginComputePass: () => ({ setPipeline: () => {}, setBindGroup: () => {}, dispatchWorkgroups: () => {}, end: () => {} }),
+      beginRenderPass: () => {
+        let curPipe = null;
+        return {
+          setPipeline: (p) => { curPipe = p; },
+          setBindGroup: () => {},
+          setVertexBuffer: () => {},
+          setIndexBuffer: () => {},
+          draw: (vc, ic, fv, fi) => {
+            if (curPipe?.vertex?.entryPoint === "vs_splat" || curPipe?.desc?.vertex?.entryPoint === "vs_splat") {
+              splatDrawCalls.push({ vc, ic, fv, fi });
+            }
+          },
+          drawIndexed: () => {},
+          end: () => {},
+        };
+      },
+      copyTextureToTexture: () => {},
+      finish: () => ({}),
+    }),
+    destroy: () => {},
+  };
+  Object.defineProperty(globalThis, "navigator", {
+    value: {
+      gpu: {
+        requestAdapter: async () => ({ features: new Set(), requestDevice: async () => fakeDevice }),
+        getPreferredCanvasFormat: () => "bgra8unorm",
+      },
+    },
+    configurable: true,
+  });
+  const canvas = {
+    width: 320,
+    height: 180,
+    getContext: (k) => k === "webgpu" ? { configure: () => {}, getCurrentTexture: () => ({ createView: () => ({}) }) } : null,
+  };
+  const ren = await createFlintWebGPURenderer(canvas);
+  if (!ren || !ren.capabilities.splats3D) throw Error("Expected splats3D capability");
+  const spPipe = createdRenderPipelines.find((p) => p.vertex?.entryPoint === "vs_splat");
+  if (!spPipe) throw Error("splatPipeline not created");
+  if (spPipe.depthStencil?.depthCompare !== "less" || spPipe.depthStencil?.depthWriteEnabled !== false) {
+    throw Error("Unexpected splatPipeline depthStencil: " + JSON.stringify(spPipe.depthStencil));
+  }
+  // Upload 2 splats (vec4Stride=4 -> 16 floats each)
+  const flat = new Float32Array(2 * 16);
+  flat[0] = 0; flat[1] = 0; flat[2] = -2; flat[3] = 0.9;
+  flat[4] = 0.04; flat[7] = 0.04; flat[9] = 0.04;
+  flat[16] = 0; flat[17] = 0; flat[18] = 2; flat[19] = 0.9;
+  flat[20] = 0.04; flat[23] = 0.04; flat[25] = 0.04;
+  ren.uploadSplats(flat, 2, 4, 0);
+  ren.setSplatOrder(new Uint32Array([1, 0]), 2);
+  ren.renderFrame({
+    width: 320, height: 180,
+    viewProj: new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]),
+    eye: [0, 0, 5],
+    forward: [0, 0, -1],
+    right: [-1, 0, 0],
+    up: [0, 1, 0],
+    tanHalfFov: 0.52,
+    aspect: 320 / 180,
+    halfHeight: 0,
+  });
+  if (splatDrawCalls.length !== 1 || splatDrawCalls[0].vc !== 6 || splatDrawCalls[0].ic !== 2) {
+    throw Error("Expected single instanced splat draw(6, 2), got " + JSON.stringify(splatDrawCalls));
+  }
+  ren.dispose();
+  console.log("M6B_WEBGPU_3DGS_OK");
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+        proc = subprocess.run([node, "-"], input=probe, capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        self.assertIn("M6B_WEBGPU_3DGS_OK", proc.stdout)
+
+    def test_m6b_webgl2_html_contains_3dgs_chunk_sorter_and_pass(self):
+        """Verifies tools/sketch_web.html has 3DGS chunk reader, 22-bit radix sort, and GLSL ES 3.00 splat pass."""
+        html_text = (TOOLS / "sketch_web.html").read_text(encoding="utf-8")
+        self.assertIn("0x53474433", html_text)
+        self.assertIn("sortSplatsForView", html_text)
+        self.assertIn("createGL3DGSRenderer", html_text)
+        self.assertIn("gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, vis)", html_text)
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        # Extract and verify sortSplatsForView reverses order when camera moves to opposite side
+        m = re.search(r"function sortSplatsForView\(camEye, camFwd\) \{.*?\n        \}", html_text, re.S)
+        self.assertIsNotNone(m, "sortSplatsForView not found")
+        sort_src = m.group(0)
+        probe = f"""
+const n = 5000;
+const pos = new Float32Array(n * 3);
+for (let i = 0; i < n; i++) {{
+  pos[i * 3 + 0] = 0;
+  pos[i * 3 + 1] = 0;
+  pos[i * 3 + 2] = -10.0 + (i / n) * 8.0; // z from -10 (farther from +Z) to -2 (closer to +Z)
+}}
+const splatState = {{
+  count: n, visibleCount: 0, positions: pos,
+  depths: new Float32Array(n), keysA: new Uint32Array(n), valsA: new Uint32Array(n),
+  keysB: new Uint32Array(n), valsB: new Uint32Array(n), sortedIndices: new Uint32Array(n),
+  hist: new Uint32Array(2048),
+}};
+{sort_src}
+const visA = sortSplatsForView([0, 0, 5], [0, 0, -1]);
+if (visA !== n) throw Error("Expected all 5000 visible from +Z, got " + visA);
+// Back-to-front: farthest (z=-10, idx=0) must come BEFORE nearest (z=-2, idx=n-1)
+if (splatState.sortedIndices[0] !== 0 || splatState.sortedIndices[n - 1] !== n - 1) {{
+  throw Error("Expected back-to-front [0 .. n-1], got " + splatState.sortedIndices[0] + " .. " + splatState.sortedIndices[n - 1]);
+}}
+const visB = sortSplatsForView([0, 0, -15], [0, 0, 1]);
+if (visB !== n) throw Error("Expected all 5000 visible from -Z, got " + visB);
+// Opposite side: z=-2 (idx=n-1) is now farthest and must come FIRST
+if (splatState.sortedIndices[0] !== n - 1 || splatState.sortedIndices[n - 1] !== 0) {{
+  throw Error("Expected reversed back-to-front [n-1 .. 0], got " + splatState.sortedIndices[0] + " .. " + splatState.sortedIndices[n - 1]);
+}}
+console.log("M6B_WEB_SORT_5000_OK");
+"""
+        proc = subprocess.run([node, "-"], input=probe, capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        self.assertIn("M6B_WEB_SORT_5000_OK", proc.stdout)
 
 
 if __name__ == "__main__":

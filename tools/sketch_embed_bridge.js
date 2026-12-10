@@ -5,6 +5,11 @@ function attachFlintViewer({
   canvas,
   scene,
   pickAt,
+  rayAt,
+  projectPoint,
+  architectureRay,
+  addPlacementLight,
+  setPlacementContacts,
   query,
   setView,
   loadModel,
@@ -69,6 +74,11 @@ function attachFlintViewer({
     loadModel,
     resources,
     pickAt,
+    rayAt,
+    projectPoint,
+    architectureRay,
+    addPlacementLight,
+    setPlacementContacts,
     raycastMeshBatch: query,
     pause() {
       if (typeof setPaused === "function") setPaused(true);

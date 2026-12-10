@@ -410,6 +410,15 @@ from flint.render.octa_impostor import (
     export_impostor_atlas_pngs,
     raymarch_octa_impostor,
 )
+from flint.assets.city_gis import (
+    CityDataset,
+    build_yokohama_bay_demo_city,
+    parse_citygml_buildings,
+    parse_geojson_buildings,
+)
+from flint.camera.spline_sequencer import build_waterfront_flyover_path
+from flint.procedural.urban_twilight import build_ferris_wheel_mesh, extrude_city_buildings_mesh
+from flint.render.sunset_clouds import render_twilight_city_flyover
 from flint.render.plugin import (
     EnvironmentComponent,
     MaterialOverrideComponent,
@@ -5468,6 +5477,78 @@ struct McpServerV2(Movable, McpTransportHandler):
                 + ',"wrote_albedo":' + ("true" if w_alb else "false")
                 + ',"wrote_normal":' + ("true" if w_nrm else "false")
                 + ',"wrote_depth":' + ("true" if w_dep else "false") + "}",
+            )
+        if tool_name == "scene.build_city_world":
+            var raw_gis = doc.text(doc.object_get(args_node, "gis_path"), "")
+            var b_count = max(8, min(3000, doc.integer(doc.object_get(args_node, "buildings"), 256)))
+            var raw_glb = doc.text(doc.object_get(args_node, "glb_out"), "")
+            var raw_gif = doc.text(doc.object_get(args_node, "flyover_gif_out"), "")
+            var raw_y4m = doc.text(doc.object_get(args_node, "flyover_y4m_out"), "")
+            var raw_png = doc.text(doc.object_get(args_node, "hero_png_out"), "")
+            var fw = max(64, min(640, doc.integer(doc.object_get(args_node, "width"), 224)))
+            var fh = max(48, min(360, doc.integer(doc.object_get(args_node, "height"), 126)))
+            var fcnt = max(2, min(96, doc.integer(doc.object_get(args_node, "frames"), 12)))
+
+            var ds: CityDataset
+            if raw_gis.byte_length() > 0:
+                var sg: String
+                try:
+                    sg = _sanitize_workspace_path(self.workspace_root, raw_gis, allow_root_dir=False)
+                except e:
+                    return (True, '{"ok":false,"error":' + json_quote("sandbox rejected gis_path: " + String(e)) + "}")
+                var gb = read_bytes(sg)
+                if len(gb) == 0:
+                    return (True, '{"ok":false,"error":"failed to read gis_path"}')
+                var gtxt = String(unsafe_from_utf8=gb)
+                if raw_gis.endswith(".gml") or raw_gis.endswith(".xml") or raw_gis.endswith(".GML"):
+                    ds = parse_citygml_buildings(gtxt, 0.0, 0.0, raw_gis)
+                else:
+                    ds = parse_geojson_buildings(gtxt, 0.0, 0.0, raw_gis)
+            else:
+                ds = build_yokohama_bay_demo_city(b_count)
+
+            var built = extrude_city_buildings_mesh(ds, len(ds.buildings))
+            var wrote_glb = False
+            var gif_p = String("")
+            var y4m_p = String("")
+            var png_p = String("")
+            try:
+                if raw_glb.byte_length() > 0:
+                    var s_glb = sanitize_output_path(self.workspace_root, raw_glb)
+                    var mdl = NativeModel()
+                    mdl.meshes.append(built[0].copy())
+                    mdl.meshes.append(build_ferris_wheel_mesh())
+                    var glb_bytes = encode_native_glb(mdl)
+                    wrote_glb = write_file_durable(s_glb, glb_bytes)
+                if raw_gif.byte_length() > 0:
+                    gif_p = sanitize_output_path(self.workspace_root, raw_gif)
+                if raw_y4m.byte_length() > 0:
+                    y4m_p = sanitize_output_path(self.workspace_root, raw_y4m)
+                if raw_png.byte_length() > 0:
+                    png_p = sanitize_output_path(self.workspace_root, raw_png)
+            except e:
+                return (True, '{"ok":false,"error":' + json_quote("sandbox rejected city output path: " + String(e)) + "}")
+
+            var w_gif = False
+            var w_y4m = False
+            var w_png = False
+            var rendered = 0
+            if gif_p.byte_length() > 0 or y4m_p.byte_length() > 0 or png_p.byte_length() > 0:
+                var fp = render_twilight_city_flyover(ds, build_waterfront_flyover_path(), fw, fh, fcnt, 24, gif_p, y4m_p, png_p)
+                rendered = fp[1]; w_gif = fp[2]; w_y4m = fp[3]; w_png = fp[4]
+
+            return (
+                False,
+                '{"ok":true,"city":' + json_quote(ds.name)
+                + ',"buildings":' + String(len(ds.buildings))
+                + ',"aviation_beacons":' + String(len(built[1]))
+                + ',"vertices":' + String(len(built[0].positions) // 3)
+                + ',"triangles":' + String(len(built[0].indices) // 3)
+                + ',"frames_rendered":' + String(rendered)
+                + ',"wrote_glb":' + ("true" if wrote_glb else "false")
+                + ',"wrote_gif":' + ("true" if w_gif else "false")
+                + ',"wrote_y4m":' + ("true" if w_y4m else "false")
+                + ',"wrote_png":' + ("true" if w_png else "false") + "}",
             )
         # 7. assets.list_and_cook (strictly sandboxed inside `workspace_root`)
         if tool_name == "assets.list_and_cook":

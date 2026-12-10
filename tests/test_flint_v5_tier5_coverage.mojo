@@ -231,7 +231,7 @@ from flint.ml.ops import (
     transpose,
 )
 from flint.ml.tensor import DT_F32, DT_I32, DT_I64, Tensor, f32_from_bits, numel_of
-from flint.nav.navmesh import NavMesh, NavMeshConfig, NavPoly, NavTile
+from flint.nav.navmesh import NAV_MAX_GRID_DIM, NavMesh, NavMeshConfig, NavPoly, NavTile
 from flint.nav.orca import CrowdSimulator
 from flint.net.bitpack import BitReader as NetBitReader, BitWriter as NetBitWriter, pack_quat_smallest_three
 from flint.net.channel import NetChannel
@@ -7059,7 +7059,8 @@ def test_r17_partition_ab_fixes(tmp_dir: String) raises:
         [Vec3(Float32(1.0e30), 0.0, 0.0)],
         [Vec3(0.0, 0.0, 10.0)],
     )
-    assert_equal(nav_huge.chf.width, 1024)
+    assert_true(nav_huge.chf.width >= NAV_MAX_GRID_DIM - 4 and nav_huge.chf.width <= NAV_MAX_GRID_DIM)
+    assert_true(Float64(nav_huge.chf.width) * Float64(nav_huge.cfg.cell_size) >= Float64(Float32(1.0e30)))
     var nav_nan = NavMesh.build_from_triangle_lists(
         [Vec3(nan_f32, 0.0, 0.0)],
         [Vec3(1.0, 0.0, 0.0)],

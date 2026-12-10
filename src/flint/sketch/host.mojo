@@ -8,13 +8,16 @@ and `TweakPanel` overrides (`tweaks.cfg` + runtime `tweak_set` + UI edits).
 from std.collections import Dict, List
 from std.ffi import external_call, _Global
 from std.math import abs, isfinite, max, min
+from std.memory import bitcast
 from std.sys import size_of
 from std.sys.info import CompilationTarget
 from flint.app.engine_app import FrameTime, Resource, Resources
 from flint.app.hot_reload import HotReloadHost
 from flint.app.window_plugin import WindowStateResource
 from flint.assets.model import NativeMesh
-from flint.core.math import Mat4, Vec3
+from flint.camera.spline_sequencer import DroneKeyframe, DroneSplinePath
+from flint.core.math import Mat4, Quat, Vec3
+from flint.render.aaa_3dgs import GS3D_GPU_WORDS, GaussianSplat3D, ShRest45
 from flint.devtools.tweaks import TWEAK_CHOICE, TweakPanel
 from flint.ecs.world import Entity, NULL_ENTITY, World
 from flint.platform.os import close_fd, env_value, get_time, last_errno, read_bytes
@@ -29,9 +32,13 @@ from flint.render.render_world import (
     RenderWorld,
     ScalableRenderer,
 )
+from flint.render.shader_dsl import ShaderParamBlock
 from flint.render.stage_material import StageMaterial
 from flint.sketch._objects_bridge import SketchObjectsBridge, StageHit
 from flint.sketch._bridge import (
+    GUEST_3DGS_STRIDE_FLOATS,
+    GuestDroneKeyframe,
+    GuestImageEffectDesc,
     GuestMaterialDesc,
     GuestMeshSpan,
     SKETCH_HOST_API_MAGIC,
@@ -187,6 +194,21 @@ def _mat_from_desc(desc_ptr: Pointer[GuestMaterialDesc, MutAnyOrigin]) -> StageM
         out.pending_shader_spv_rt.reserve(d.shader_spv_rt_len)
         for i in range(d.shader_spv_rt_len):
             out.pending_shader_spv_rt.append(rp[unsafe_offset=i])
+    if d.shader_glsl_ptr != 0 and d.shader_glsl_len > 0:
+        out.pending_shader_glsl = _read_c_str(
+            Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=d.shader_glsl_ptr),
+            d.shader_glsl_len,
+        )
+    if d.shader_wgsl_ptr != 0 and d.shader_wgsl_len > 0:
+        out.pending_shader_wgsl = _read_c_str(
+            Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=d.shader_wgsl_ptr),
+            d.shader_wgsl_len,
+        )
+    if d.shader_params_ptr != 0:
+        out.shader_params = Pointer[ShaderParamBlock, ImmutAnyOrigin](
+            unsafe_from_address=d.shader_params_ptr
+        )[unsafe_offset=0].copy()
+        out.has_shader_params = True
     if d.alb_px_ptr != 0 and d.alb_w > 0 and d.alb_h > 0:
         var n = d.alb_w * d.alb_h
         var p = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=d.alb_px_ptr)
@@ -610,6 +632,68 @@ def _c_image_effect(ctx: Int, address: Int, count: Int) abi("C") -> Int32:
     for i in range(count):
         words.append(data[unsafe_offset=i])
     return Int32(_ctx_ptr(ctx)[].stage._add_image_effect(words))
+
+
+def _c_image_effect_desc(ctx: Int, desc_ptr: Pointer[GuestImageEffectDesc, ImmutAnyOrigin]) abi("C") -> Int32:
+    if ctx == 0:
+        return 0
+    if Int(desc_ptr) == 0:
+        _ctx_ptr(ctx)[].stage.clear_image_effects()
+        return 1
+    ref d = desc_ptr[unsafe_offset=0]
+    if d.spv_len <= 0 or d.spv_ptr == 0:
+        return 0
+    var words = List[UInt32](capacity=d.spv_len)
+    var sp = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=d.spv_ptr)
+    for i in range(d.spv_len):
+        words.append(sp[unsafe_offset=i])
+    var name = _read_c_str(
+        Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=d.name_ptr),
+        d.name_len,
+    ) if (d.name_ptr != 0 and d.name_len > 0) else String("effect")
+    var wgsl = _read_c_str(
+        Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=d.wgsl_ptr),
+        d.wgsl_len,
+    ) if (d.wgsl_ptr != 0 and d.wgsl_len > 0) else String()
+    var glsl = _read_c_str(
+        Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=d.glsl_ptr),
+        d.glsl_len,
+    ) if (d.glsl_ptr != 0 and d.glsl_len > 0) else String()
+    var fx_params = Pointer[ShaderParamBlock, ImmutAnyOrigin](
+        unsafe_from_address=d.params_ptr
+    )[unsafe_offset=0].copy() if d.params_ptr != 0 else ShaderParamBlock()
+    return Int32(_ctx_ptr(ctx)[].stage._add_image_effect_ex(name, words, wgsl, glsl, fx_params))
+
+
+def _c_set_camera_spline(
+    ctx: Int,
+    name_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    name_len: Int,
+    kfs_ptr: Pointer[GuestDroneKeyframe, ImmutAnyOrigin],
+    kf_count: Int,
+    duration_s: Float32,
+    loop: Int32,
+) abi("C") -> Int32:
+    if ctx == 0:
+        return 0
+    if kf_count <= 0 or Int(kfs_ptr) == 0:
+        _ctx_ptr(ctx)[].stage.clear_camera_spline()
+        return 1
+    var name = _read_c_str(name_ptr, name_len) if (Int(name_ptr) != 0 and name_len > 0) else String("flyover")
+    var path = DroneSplinePath(name)
+    path.keyframes.reserve(kf_count)
+    for i in range(kf_count):
+        ref gk = kfs_ptr[unsafe_offset=i]
+        path.keyframes.append(
+            DroneKeyframe(
+                gk.time_sec,
+                Vec3(gk.px, gk.py, gk.pz),
+                Vec3(gk.lx, gk.ly, gk.lz),
+                gk.roll_deg,
+                gk.fov_deg,
+            )
+        )
+    return Int32(_ctx_ptr(ctx)[].stage.set_camera_spline(path, duration_s, loop != 0))
 
 
 def _c_shader_parameters(ctx: Int, mat: Int, color: Vec3, values: Vec3, texture: Int) abi("C") -> Int32:
@@ -1275,6 +1359,90 @@ def _c_state_set_bytes(
     _ctx_ptr(host_ctx)[unsafe_offset=0].stage._state().state_blob = buf^
 
 
+def _c_load_splats(
+    host_ctx: Int,
+    path_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    path_len: Int,
+    max_sh_degree: Int,
+    pos: Vec3,
+    rot_deg: Vec3,
+    scale: Vec3,
+    parent: Int,
+    name_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    name_len: Int,
+) abi("C") -> Int:
+    if host_ctx == 0 or Int(path_ptr) == 0 or path_len <= 0:
+        return -1
+    var path = _read_c_str(path_ptr, path_len)
+    var name = _read_c_str(name_ptr, name_len) if (Int(name_ptr) != 0 and name_len > 0) else String("")
+    return _ctx_ptr(host_ctx)[unsafe_offset=0].stage.load_splats(
+        path,
+        max_sh_degree=max_sh_degree,
+        pos=pos,
+        rot_deg=rot_deg,
+        scale=scale,
+        parent=parent,
+        name=name,
+    )
+
+
+def _c_add_gaussian_splats(
+    host_ctx: Int,
+    flat_ptr: Pointer[Float32, ImmutAnyOrigin],
+    splat_count: Int,
+    floats_per_splat: Int,
+    max_sh_degree: Int,
+    pos: Vec3,
+    rot_deg: Vec3,
+    scale: Vec3,
+    parent: Int,
+    name_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    name_len: Int,
+) abi("C") -> Int:
+    if host_ctx == 0 or Int(flat_ptr) == 0 or splat_count <= 0 or floats_per_splat < GUEST_3DGS_STRIDE_FLOATS:
+        return -1
+    var splats = List[GaussianSplat3D](capacity=splat_count)
+    for i in range(splat_count):
+        var base = i * floats_per_splat
+        var sp_pos = Vec3(
+            flat_ptr[unsafe_offset=base + 0],
+            flat_ptr[unsafe_offset=base + 1],
+            flat_ptr[unsafe_offset=base + 2],
+        )
+        var op = flat_ptr[unsafe_offset=base + 3]
+        var rot = Quat(
+            flat_ptr[unsafe_offset=base + 4],
+            flat_ptr[unsafe_offset=base + 5],
+            flat_ptr[unsafe_offset=base + 6],
+            flat_ptr[unsafe_offset=base + 7],
+        )
+        var sp_scale = Vec3(
+            flat_ptr[unsafe_offset=base + 8],
+            flat_ptr[unsafe_offset=base + 9],
+            flat_ptr[unsafe_offset=base + 10],
+        )
+        var deg = Int(bitcast[DType.uint32](flat_ptr[unsafe_offset=base + 11]) & UInt32(3))
+        var dc = Vec3(
+            flat_ptr[unsafe_offset=base + 12],
+            flat_ptr[unsafe_offset=base + 13],
+            flat_ptr[unsafe_offset=base + 14],
+        )
+        var rest = ShRest45(Float32(0.0))
+        for k in range(45):
+            rest[k] = flat_ptr[unsafe_offset=base + 15 + k]
+        splats.append(GaussianSplat3D(sp_pos, sp_scale, rot, op, dc, rest, deg))
+    var name = _read_c_str(name_ptr, name_len) if (Int(name_ptr) != 0 and name_len > 0) else String("gaussian_splats")
+    return _ctx_ptr(host_ctx)[unsafe_offset=0].stage.add_gaussian_splats(
+        splats,
+        max_sh_degree=max_sh_degree,
+        pos=pos,
+        rot_deg=rot_deg,
+        scale=scale,
+        parent=parent,
+        name=name,
+    )
+
+
 def _build_bridge(host_ctx_addr: Int) -> SketchHostBridge:
     return SketchHostBridge(
         magic=SKETCH_HOST_API_MAGIC,
@@ -1366,7 +1534,11 @@ def _build_bridge(host_ctx_addr: Int) -> SketchHostBridge:
         paint=_c_paint,
         camera_feed=_c_camera_feed,
         image_effect=_c_image_effect,
+        image_effect_desc=_c_image_effect_desc,
+        set_camera_spline=_c_set_camera_spline,
         shader_parameters=_c_shader_parameters,
+        load_splats=_c_load_splats,
+        add_gaussian_splats=_c_add_gaussian_splats,
         objects=SketchObjectsBridge(
             name_of=_obj_name_of,
             set_name=_obj_set_name,
@@ -1659,6 +1831,8 @@ struct SketchHostContext(Movable):
 
     def _reset_scene_and_renderer(mut self):
         self.pending_scatter_handles.clear()
+        self.stage.clear_image_effects()
+        self.stage.clear_camera_spline()
         self.stage.use_sky_background()
         self.stage.set_camera_controls(True)
         var st_opt = self.stage.app.resources.get_ptr_mut[StageStateResource]()

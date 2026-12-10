@@ -182,6 +182,7 @@ comptime PAL_CMD_SPAWN_SDF_SCULPT: Int = 544
 comptime PAL_CMD_BIOME_SCATTER: Int = 545
 comptime PAL_CMD_FIT_MATERIAL_PHOTO: Int = 546
 comptime PAL_CMD_SCENE_SEMANTIC_AUDIT: Int = 547
+comptime PAL_CMD_OPEN_HERO_LIBRARY: Int = 548
 
 # Chord-only utility actions
 comptime PAL_CMD_OPEN_PALETTE: Int = 600
@@ -379,6 +380,7 @@ def populate_studio_palette(
     pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_BIOME_SCATTER, "Procedural: Run Biome Scatter Pass", "Procedural", "", ICON_FOLIAGE, "cmd:biome_scatter", True, True, "Procedural Biome Scatter Foliage Rocks Trees Poisson Disk"))
     pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_FIT_MATERIAL_PHOTO, "Material: Fit Procedural PBR from Swatch / Photo", "Lookdev", "", ICON_MATERIAL, "cmd:fit_material", True, has_selection, "Material Fit Differentiable PBR Recipe Photo Image Swatch"))
     pal.add_item(PaletteItem(PALETTE_ITEM_AGENT, PAL_CMD_SCENE_SEMANTIC_AUDIT, "AI: Run Semantic Scene Health Audit", "Agent Studio", "", ICON_EYE, "agent:semantic_audit", False, True, "AI Semantic Scene Health Audit Floating Penetrations Grounding"))
+    pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_OPEN_HERO_LIBRARY, "Assets: Open CC0 Hero Prop, Foliage & Material Library", "Assets", "", ICON_FOLIAGE, "cmd:hero_library", False, True, "CC0 Hero Library Props Foliage Materials ArchKit SubD Botany PBR"))
 
     # ---- RGBMocap Studio ----
     pal.add_item(PaletteItem(PALETTE_ITEM_COMMAND, PAL_CMD_MOCAP_OPEN, "MoCap: Open RGBMocap Studio", "MoCap", "", ICON_CAMERA, "mocap:open", False, True, "MoCap RGBMocap Video Motion Capture GEM-X SOMA Skeleton Panel"))

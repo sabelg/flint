@@ -920,9 +920,12 @@ def test_plugin_idempotency_transform_ticks_and_generic_ids() raises:
     assert_equal(len(app.schedule.stages[STAGE_FIRST].systems), 3)
     assert_equal(len(app.schedule.stages[STAGE_PRE_UPDATE].systems), 2)
     assert_equal(len(app.schedule.stages[STAGE_FIXED_UPDATE].systems), 4)  # snapshot_prev_transforms + physics.fixed_step + physics.destruction + net.fixed_step
-    assert_equal(len(app.schedule.stages[STAGE_UPDATE].systems), 5)
+    assert_true(app.has_system(STAGE_UPDATE, "flint.anim.facial"))
+    assert_true(app.has_system(STAGE_UPDATE, "flint.anim.secondary_motion"))
+    assert_equal(len(app.schedule.stages[STAGE_UPDATE].systems), 7)
     assert_equal(len(app.schedule.stages[STAGE_POST_UPDATE].systems), 2)
-    assert_equal(len(app.schedule.stages[STAGE_LAST].systems), 2)
+    assert_true(app.has_system(STAGE_LAST, "flint.audio.music_director"))
+    assert_equal(len(app.schedule.stages[STAGE_LAST].systems), 3)
     assert_equal(len(app.schedule.stages[STAGE_SHUTDOWN].systems), 5)
 
     # 3. Between-frame and due_steps=0 TransformPlugin propagation

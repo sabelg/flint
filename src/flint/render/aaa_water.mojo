@@ -15,6 +15,8 @@ from flint.core.math import Vec3
 from flint.render.spirv import AaaSpirvModule, MODEL_GL_COMPUTE
 from flint.render.aaa_sky_atmosphere import (
     AAA_GLOBALS_CLOUD_SHADOW_META_WORD,
+    emit_eval_hdri_or_env_sky_spv,
+    emit_eval_sky_and_clouds_for_ray_spv,
     emit_oct_decode_normal_spv,
     emit_oct_encode_normal_spv,
     emit_sample_cloud_shadow_spv,
@@ -44,7 +46,12 @@ from flint.render.aaa_visbuffer import (
     emit_vec3_normalize,
 )
 from flint.render.aaa_vsm import emit_sample_vsm_depth
-from flint.render.aaa_ibl import emit_eval_sh9_irradiance
+from flint.render.aaa_ibl import (
+    AAA_GLOBALS_HDRI_WORD,
+    AAA_HDRI_FLAG_ACTIVE,
+    AAA_HDRI_FLAG_SHOW_BACKGROUND,
+    emit_eval_sh9_irradiance,
+)
 from flint.render.aaa_raytracing import emit_rt_textured_hit_shade
 from flint.render.aaa_oit_volumetrics import AAA_OIT_REACTIVE_BASE_WORDS
 
@@ -481,9 +488,12 @@ def aaa_water_refract_shader(enable_ray_query: Bool) -> List[UInt32]:
 
     var env_lod_w = s.fmul(s.nclamp(rough_w, s.float(0.05), s.float(0.65)), max_env_mip)
     var env_w = s.sample_cube_lod(env_cube, s.vec3(r_raw[0], r_raw[1], r_raw[2]), env_lod_w)
-    var refl_r = s.fvar(s.fmul(s.extract_f(env_w, 0), ibl_int))
-    var refl_g = s.fvar(s.fmul(s.extract_f(env_w, 1), ibl_int))
-    var refl_b = s.fvar(s.fmul(s.extract_f(env_w, 2), ibl_int))
+    var pref_refl_r = s.fmul(s.extract_f(env_w, 0), ibl_int)
+    var pref_refl_g = s.fmul(s.extract_f(env_w, 1), ibl_int)
+    var pref_refl_b = s.fmul(s.extract_f(env_w, 2), ibl_int)
+    var refl_r = s.fvar(pref_refl_r)
+    var refl_g = s.fvar(pref_refl_g)
+    var refl_b = s.fvar(pref_refl_b)
 
     if enable_ray_query:
         s.begin_if(s.ine(s.bit_and(r_flags, s.uint(4)), s.uint(0)))
@@ -505,12 +515,61 @@ def aaa_water_refract_shader(enable_ray_query: Bool) -> List[UInt32]:
             r_raw[0], r_raw[1], r_raw[2],
             s.float(0.02), s.float(280.0),
             t_water, s.nmax(s.float(0.003), a2_w),
-            s.load_f(refl_r), s.load_f(refl_g), s.load_f(refl_b),
+            pref_refl_r, pref_refl_g, pref_refl_b,
         )
         s.store(refl_r, rt_w[0])
         s.store(refl_g, rt_w[1])
         s.store(refl_b, rt_w[2])
+        s.begin_if(s.ieq(rt_w[3], s.uint(0)))
+        var sky_w = emit_eval_sky_and_clouds_for_ray_spv(
+            s,
+            b_globals,
+            env_cube,
+            bindless_arr,
+            wx, water_y, wz,
+            r_raw[0], r_raw[1], r_raw[2],
+            fh,
+            pref_refl_r, pref_refl_g, pref_refl_b,
+            rough_w,
+            cloud_steps=8,
+        )
+        s.store(refl_r, sky_w[0])
+        s.store(refl_g, sky_w[1])
+        s.store(refl_b, sky_w[2])
         s.end_if()
+        s.begin_else()
+        var sky_w_fb = emit_eval_sky_and_clouds_for_ray_spv(
+            s,
+            b_globals,
+            env_cube,
+            bindless_arr,
+            wx, water_y, wz,
+            r_raw[0], r_raw[1], r_raw[2],
+            fh,
+            pref_refl_r, pref_refl_g, pref_refl_b,
+            rough_w,
+            cloud_steps=8,
+        )
+        s.store(refl_r, sky_w_fb[0])
+        s.store(refl_g, sky_w_fb[1])
+        s.store(refl_b, sky_w_fb[2])
+        s.end_if()
+    else:
+        var sky_w_nr = emit_eval_sky_and_clouds_for_ray_spv(
+            s,
+            b_globals,
+            env_cube,
+            bindless_arr,
+            wx, water_y, wz,
+            r_raw[0], r_raw[1], r_raw[2],
+            fh,
+            pref_refl_r, pref_refl_g, pref_refl_b,
+            rough_w,
+            cloud_steps=8,
+        )
+        s.store(refl_r, sky_w_nr[0])
+        s.store(refl_g, sky_w_nr[1])
+        s.store(refl_b, sky_w_nr[2])
 
     # Crisp LEAN-Filtered GGX Sun Specular Glint on Water Capillary Crests
     var h_sun = emit_vec3_normalize(s, s.fadd(vx, sun_x), s.fadd(vy, sun_y), s.fadd(vz, sun_z))
@@ -634,9 +693,23 @@ def aaa_water_refract_shader(enable_ray_query: Bool) -> List[UInt32]:
         s.float(0.41),
     )
     var env_hor = s.sample_cube_lod(env_cube, s.vec3(rd[0], s.float(0.02), rd[2]), s.float(0.0))
-    var sky_hr = s.select_f(has_hor_anc, s.fma(sun_r, mie_h, hor_r_g), s.fmul(s.extract_f(env_hor, 0), ibl_int))
-    var sky_hg = s.select_f(has_hor_anc, s.fma(sun_g, mie_h, hor_g_g), s.fmul(s.extract_f(env_hor, 1), ibl_int))
-    var sky_hb = s.select_f(has_hor_anc, s.fma(sun_b, mie_h, hor_b_g), s.fmul(s.extract_f(env_hor, 2), ibl_int))
+    var sky_hr_v = s.fvar(s.select_f(has_hor_anc, s.fma(sun_r, mie_h, hor_r_g), s.fmul(s.extract_f(env_hor, 0), ibl_int)))
+    var sky_hg_v = s.fvar(s.select_f(has_hor_anc, s.fma(sun_g, mie_h, hor_g_g), s.fmul(s.extract_f(env_hor, 1), ibl_int)))
+    var sky_hb_v = s.fvar(s.select_f(has_hor_anc, s.fma(sun_b, mie_h, hor_b_g), s.fmul(s.extract_f(env_hor, 2), ibl_int)))
+    var hdri_flags_w = s.load_word(b_globals, s.uint(UInt32(AAA_GLOBALS_HDRI_WORD)))
+    var is_hdri_bg_w = s.logical_and(
+        s.ine(s.bit_and(hdri_flags_w, s.uint(AAA_HDRI_FLAG_ACTIVE)), s.uint(0)),
+        s.ine(s.bit_and(hdri_flags_w, s.uint(AAA_HDRI_FLAG_SHOW_BACKGROUND)), s.uint(0)),
+    )
+    s.begin_if(is_hdri_bg_w)
+    var hdri_hor = emit_eval_hdri_or_env_sky_spv(s, b_globals, env_cube, bindless_arr, rd[0], s.float(0.02), rd[2])
+    s.store(sky_hr_v, hdri_hor[0])
+    s.store(sky_hg_v, hdri_hor[1])
+    s.store(sky_hb_v, hdri_hor[2])
+    s.end_if()
+    var sky_hr = s.load_f(sky_hr_v)
+    var sky_hg = s.load_f(sky_hg_v)
+    var sky_hb = s.load_f(sky_hb_v)
     var dist_far = s.nmax(s.float(0.0), s.fsub(t_water, s.float(350.0)))
     var hor_haze = s.select_f(
         is_sky_bed,

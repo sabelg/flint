@@ -23,6 +23,7 @@ from flint.app.hot_reload import (
 )
 from flint.app.window_plugin import WindowStateResource
 from flint.assets.asset_ref import AssetRef
+from flint.assets.image import linear_to_srgb_u8
 from flint.assets.flmat import FlmatAsset, load_flmat_file, save_flmat_file
 from flint.assets.flpk_v3 import ASSET_KIND_MESH, ASSET_KIND_RAW, ASSET_KIND_TEXTURE
 from flint.audio.plugin import AudioEmitterComponent
@@ -167,6 +168,7 @@ from flint.studio.palette_registry import (
     PAL_CMD_WORKSPACE_LOOKDEV,
     PAL_CMD_WORKSPACE_PLAY,
 )
+from flint.studio.hero_library import HeroAssetEntry, search_hero_library
 from flint.studio.model_source import StudioModelSource
 from flint.studio.studio_app import (
     COLLIDER_BOX,
@@ -379,6 +381,7 @@ from flint.ui.theme import (
     ICON_EMPTY,
     ICON_FOCUS_CAM,
     ICON_FOLDER,
+    ICON_FOLIAGE,
     ICON_GRID,
     ICON_LIGHT_POINT,
     ICON_LIGHT_SPOT,
@@ -393,6 +396,7 @@ from flint.ui.theme import (
     RADIUS_XS,
     StudioTheme,
     icon_for_path,
+    rgba8,
     rgba8_scale_alpha,
     rgba8_with_alpha,
 )
@@ -685,6 +689,45 @@ def _draw_insp_segmented_3(
     return changed
 
 
+def _ab_source_pill_button(
+    mut ui: UiContext,
+    id: String,
+    icon_id: Int,
+    label_text: String,
+    active: Bool,
+    w: Float32,
+    h: Float32,
+    theme: StudioTheme,
+) -> Bool:
+    var wid = ui.widget_id(id)
+    var r = ui._alloc_item_rect(wid, w, h)
+    var blocked = ui._blocked_by_modal()
+    var ptr_blocked = blocked or ui._is_pointer_blocked_by_popup(wid)
+    var hovered = (not ptr_blocked) and r.contains(ui.mouse_x, ui.mouse_y)
+    if hovered:
+        ui.hovered_id = wid
+        ui.hovered_rect = ui._clip_hovered_rect(r)
+        if ui.mouse_pressed_l:
+            ui.active_id = wid
+    var clicked = (not blocked) and hovered and ui.mouse_released_l and ui.active_id == wid
+    var pressed = (not blocked) and ui.active_id == wid and ui.mouse_down_l
+    var sp = ui.animator.drive_widget(wid, hovered, pressed, False)
+    var h_t = sp[0]
+    var acc = theme.accent_primary
+    var bg = rgba8_scale_alpha(acc, Float32(0.22)) if active else (theme.l3_hover if hovered else theme.l3_raised)
+    var brd = acc if active else (theme.border_strong if hovered else theme.border_control)
+    ui.draw_list.add_rect_styled(r.x, r.y, r.w, r.h, bg, brd, RADIUS_SM, Float32(1.0), Float32(1.0), UI_FLAG_BORDER)
+    var fg = acc if active else (theme.text_primary if (hovered or h_t > Float32(0.2)) else theme.text_secondary)
+    var icon_sz = Float32(14.0)
+    if label_text.byte_length() > 0:
+        draw_studio_icon(ui.draw_list, icon_id, r.x + Float32(6.0), r.center_y() - icon_sz * Float32(0.5), icon_sz, fg, Float32(1.4))
+        var tr = RectF(r.x + icon_sz + Float32(10.0), r.y, max(Float32(4.0), r.w - icon_sz - Float32(13.0)), r.h)
+        ui.draw_text_in_rect(tr, label_text, theme.font_caption, fg, UI_ALIGN_LEFT, UI_FONT_BOLD if active else UI_FONT_REGULAR, truncate=True)
+    else:
+        draw_studio_icon(ui.draw_list, icon_id, r.center_x() - icon_sz * Float32(0.5), r.center_y() - icon_sz * Float32(0.5), icon_sz, fg, Float32(1.4))
+    return clicked
+
+
 def _draw_project_assets(mut studio: FlintStudioState, panel: RectF):
     if not studio.asset_browser_scanned and (studio.asset_browser_dir or studio.asset_browser_pack):
         _ = studio.scan_asset_browser()
@@ -693,25 +736,53 @@ def _draw_project_assets(mut studio: FlintStudioState, panel: RectF):
     var width = max(Float32(1), panel.w - 16)
     var total = len(studio.asset_browser_entries)
     var wide = width >= 800
+    var src_tab = studio.asset_browser_state.source_tab
     var toolbar = FlexStyle.row(gap=5, pad=0)
     toolbar.fixed_h = 28
     toolbar.min_h = 28
     toolbar.shrink = 0
     ui.begin_box("ab_toolbar", toolbar)
+    var src_proj_w = Float32(72) if width >= 430 else Float32(27)
+    var src_lib_w = Float32(96) if width >= 430 else Float32(27)
     var import_w = Float32(92) if width >= 295 else Float32(27)
     var create_w = Float32(79) if width >= 295 else Float32(27)
-    var search_w = min(Float32(180), width * Float32(0.29)) if total > 0 and width >= 390 else Float32(0)
-    var context_w = max(Float32(0), width - import_w - (Float32(0) if wide else create_w + 5) - 40 - (search_w + 5 if search_w > 0 else Float32(0)))
+    var show_search_inline = (total > 0 or src_tab == 1) and width >= 390
+    var search_w = min(Float32(180), width * Float32(0.26)) if show_search_inline else Float32(0)
+    var reserved_w = (
+        src_proj_w
+        + 5
+        + src_lib_w
+        + 5
+        + import_w
+        + (Float32(0) if wide else create_w + 5)
+        + 40
+        + (search_w + 5 if search_w > 0 else Float32(0))
+    )
+    var context_w = max(Float32(0), width - reserved_w)
+    if _ab_source_pill_button(ui, "ab_src_project", ICON_FOLDER, "Project" if src_proj_w > 30 else "", src_tab == 0, src_proj_w, 26, theme):
+        studio.asset_browser_state.source_tab = 0
+        src_tab = 0
+    if _ab_source_pill_button(ui, "ab_src_library", ICON_SPARK, "CC0 Library" if src_lib_w > 30 else "", src_tab == 1, src_lib_w, 26, theme):
+        studio.asset_browser_state.source_tab = 1
+        src_tab = 1
     var context = ui._alloc_item_rect(ui.widget_id("ab_context"), context_w, 26)
     if context.w > 27:
-        draw_studio_icon(ui.draw_list, ICON_FOLDER, context.x + 2, context.center_y() - 8, 16, theme.accent_primary, 1.5)
+        draw_studio_icon(
+            ui.draw_list,
+            ICON_SPARK if src_tab == 1 else ICON_FOLDER,
+            context.x + 2,
+            context.center_y() - 8,
+            16,
+            theme.accent_primary,
+            1.5,
+        )
     if context.w > 62:
-        var name = "Project"
-        if total > 0:
+        var name = String("CC0 Library") if src_tab == 1 else String("Project")
+        if src_tab == 0 and total > 0:
             name += "  /  " + String(total) + (" asset" if total == 1 else " assets")
         ui._draw_text(ui._truncate_text_ellipsis(name, context.w - 26, theme.font_body), context.x + 25, context.center_y() - theme.font_body * 0.5, theme.font_body, theme.text_secondary)
     if search_w > 0:
-        _ = ui.text_input("ab_search", studio.asset_browser_state.search_query, search_w, "Find assets")
+        _ = ui.text_input("ab_search", studio.asset_browser_state.search_query, search_w, "Find CC0 assets" if src_tab == 1 else "Find assets")
     if not wide and ui.icon_button("ab_create", ICON_CUBE, "Create" if create_w > 30 else "", w=create_w, h=26):
         studio.asset_browser_state.dialog = ASSET_DIALOG_CREATE
     if ui.icon_button("ab_rescan", ICON_REFRESH, w=27, h=26):
@@ -721,6 +792,86 @@ def _draw_project_assets(mut studio: FlintStudioState, panel: RectF):
     ui.end_box()
 
     var controls_h = Float32(34)
+    if src_tab == 1:
+        ui.begin_box("ab_hero_cats", toolbar)
+        var cat = studio.asset_browser_state.hero_category
+        var cat_all = cat == "" or cat == "all"
+        var pill_w = min(Float32(92), max(Float32(52), (width - Float32(18)) * Float32(0.24)))
+        if ui.icon_button("ab_hero_cat_all", ICON_GRID, "All", active=cat_all, w=pill_w, h=24):
+            studio.asset_browser_state.hero_category = String("all")
+        if ui.icon_button("ab_hero_cat_prop", ICON_CUBE, "Props", active=(cat == "prop"), w=pill_w, h=24):
+            studio.asset_browser_state.hero_category = String("prop")
+        if ui.icon_button("ab_hero_cat_foliage", ICON_FOLIAGE, "Foliage", active=(cat == "foliage"), w=pill_w, h=24):
+            studio.asset_browser_state.hero_category = String("foliage")
+        if ui.icon_button("ab_hero_cat_material", ICON_MATERIAL, "Materials", active=(cat == "material"), w=pill_w + Float32(10), h=24):
+            studio.asset_browser_state.hero_category = String("material")
+        ui.end_box()
+        controls_h += 30
+        if search_w == 0:
+            _ = ui.text_input("ab_search_compact", studio.asset_browser_state.search_query, max(Float32(40), width - 4), "Find CC0 assets")
+            controls_h += 32
+
+        var items = search_hero_library(
+            studio.asset_browser_state.hero_category,
+            studio.asset_browser_state.search_query,
+        )
+        var scroll_h = max(Float32(24), panel.h - controls_h - 18)
+        ui.begin_scroll_view("ab_entries_scroll", 0.0, scroll_h, frameless=True)
+        var entry_w = max(Float32(24), width - 16)
+        if len(items) == 0:
+            ui.label("No CC0 assets match current filter.", theme.text_muted)
+        for i in range(len(items)):
+            ref entry = items[i]
+            var clicked = ui.button("ab_hero_item_" + String(i), "", entry_w, 28)
+            var r = ui.last_item_rect
+            if r.h > 0 and r.bottom() >= ui.scroll_stack[len(ui.scroll_stack) - 1].view_rect.y and r.y <= ui.scroll_stack[len(ui.scroll_stack) - 1].view_rect.bottom():
+                var accent = theme.accent_primary
+                var icon_id = ICON_CUBE
+                if entry.category == "foliage":
+                    accent = rgba8(78, 192, 112, 255)
+                    icon_id = ICON_FOLIAGE
+                elif entry.category == "material":
+                    accent = rgba8(224, 168, 72, 255)
+                    icon_id = ICON_MATERIAL
+                ui.draw_list.add_accent_bar(r.x + Float32(2.0), r.y + Float32(4.0), Float32(2.5), max(Float32(4.0), r.h - Float32(8.0)), accent, True)
+                if entry.category == "material":
+                    var sw_col = rgba8(
+                        linear_to_srgb_u8(entry.preview_rgb.x),
+                        linear_to_srgb_u8(entry.preview_rgb.y),
+                        linear_to_srgb_u8(entry.preview_rgb.z),
+                        255,
+                    )
+                    ui.draw_list.add_circle(r.x + Float32(17.0), r.center_y(), Float32(6.5), sw_col, Float32(1.0), theme.border_strong)
+                else:
+                    draw_studio_icon(ui.draw_list, icon_id, r.x + Float32(10.0), r.center_y() - Float32(7.0), Float32(14.0), accent, Float32(1.4))
+
+                var badges_w = Float32(0.0)
+                if r.w >= Float32(150.0):
+                    var cc0_w = Float32(34.0)
+                    var cc0_r = RectF(r.right() - cc0_w - Float32(6.0), r.center_y() - Float32(8.0), cc0_w, Float32(16.0))
+                    var cc0_col = rgba8(78, 192, 112, 255)
+                    ui.draw_list.add_rect_styled(cc0_r.x, cc0_r.y, cc0_r.w, cc0_r.h, theme.l0_canvas, rgba8_with_alpha(cc0_col, 95), RADIUS_XS, Float32(1.0), Float32(1.0), UI_FLAG_BORDER)
+                    ui.draw_text_in_rect(cc0_r, "CC0", Float32(9.5), cc0_col, UI_ALIGN_CENTER, UI_FONT_MONO)
+                    badges_w += cc0_w + Float32(10.0)
+                if r.w >= Float32(250.0) and entry.subcategory.byte_length() > 0:
+                    var sub_tw = ui._measure_text_styled(entry.subcategory, Float32(9.5), UI_FONT_MONO)
+                    var sub_w = max(Float32(36.0), min(Float32(96.0), sub_tw + Float32(10.0)))
+                    var sub_r = RectF(r.right() - badges_w - sub_w - Float32(6.0), r.center_y() - Float32(8.0), sub_w, Float32(16.0))
+                    ui.draw_list.add_rect_styled(sub_r.x, sub_r.y, sub_r.w, sub_r.h, theme.l0_canvas, rgba8_with_alpha(accent, 90), RADIUS_XS, Float32(1.0), Float32(1.0), UI_FLAG_BORDER)
+                    ui.draw_text_in_rect(sub_r, entry.subcategory, Float32(9.5), accent, UI_ALIGN_CENTER, UI_FONT_MONO, truncate=True)
+                    badges_w += sub_w + Float32(8.0)
+
+                ui.draw_text_in_rect(
+                    RectF(r.x + Float32(30.0), r.y, max(Float32(16.0), r.w - Float32(36.0) - badges_w), r.h),
+                    entry.name, theme.font_body, theme.text_primary, UI_ALIGN_LEFT, UI_FONT_REGULAR, truncate=True,
+                )
+            _ = ui.begin_drag_source("ASSET_ENTRY", i, entry.uri)
+            if clicked:
+                var target = studio.selected_entity_id if entry.category == "material" else -1
+                _ = studio.activate_asset_entry(entry.uri, target_entity_id=target, drop_pos=Vec3(Float32(i % 6) * Float32(0.5), 0, 0), from_drop=False)
+        ui.end_scroll_view()
+        return
+
     if wide:
         ui.begin_box("ab_spawn_cards", toolbar)
         _asset_spawn_controls(studio, 0, 6, 0)
@@ -1625,7 +1776,7 @@ def emit_studio_ui_draw_list(
         var drop_pos = studio._compute_viewport_drop_pos(studio.ui_ctx.mouse_x, studio.ui_ctx.mouse_y, vp)
         var d_low = FlintStudioState._ascii_lower(vp_drop[2])
         var tgt_eid = -1
-        if d_low.endswith(".flmat") or d_low.endswith(".flrig") or d_low.endswith(".flanim"):
+        if d_low.endswith(".flmat") or d_low.endswith(".flrig") or d_low.endswith(".flanim") or d_low.startswith("cc0://material/"):
             if vp.w > Float32(1.0) and vp.h > Float32(1.0) and vp.contains(studio.ui_ctx.mouse_x, studio.ui_ctx.mouse_y):
                 var ray = vxf.ray_logical(
                     studio.ui_ctx.mouse_x, studio.ui_ctx.mouse_y,
@@ -2141,9 +2292,14 @@ def emit_studio_ui_draw_list(
                         var mat_txt = act_mat_ref.rel_path if not act_mat_ref.is_empty() else String("(none)")
                         studio.ui_ctx.label("MaterialRef: " + mat_txt, studio.studio_theme.text_muted)
                         var mat_drop = studio.ui_ctx.accept_drag_target("ASSET_ENTRY")
-                        if mat_drop[0] and FlintStudioState._ascii_lower(mat_drop[2]).endswith(".flmat"):
-                            _ = studio._assign_flmat_to_entity(eid, studio._project_rel_for_entry(mat_drop[2]))
-                            cur = studio.entities[eid].copy()
+                        if mat_drop[0]:
+                            var md_low = FlintStudioState._ascii_lower(mat_drop[2])
+                            if md_low.endswith(".flmat"):
+                                _ = studio._assign_flmat_to_entity(eid, studio._project_rel_for_entry(mat_drop[2]))
+                                cur = studio.entities[eid].copy()
+                            elif md_low.startswith("cc0://material/"):
+                                _ = studio.activate_asset_entry(mat_drop[2], target_entity_id=eid, from_drop=True)
+                                cur = studio.entities[eid].copy()
 
                         if not act_mat_ref.is_empty():
                             var mat_disk = studio._resolve_asset_disk_path(act_mat_ref.rel_path)
@@ -2489,7 +2645,8 @@ def emit_studio_ui_draw_list(
                     if insp_drop[0]:
                         var ilow = FlintStudioState._ascii_lower(insp_drop[2])
                         if (
-                            ilow.endswith(".flmodel")
+                            ilow.startswith("cc0://")
+                            or ilow.endswith(".flmodel")
                             or ilow.endswith(".flrig")
                             or ilow.endswith(".flmat")
                             or ilow.endswith(".flanim")
@@ -2499,7 +2656,8 @@ def emit_studio_ui_draw_list(
                             or ilow.endswith(".jpg")
                             or ilow.endswith(".jpeg")
                         ):
-                            _ = studio.activate_asset_entry(insp_drop[2], target_entity_id=eid, from_drop=True)
+                            var insp_tgt = eid if (not ilow.startswith("cc0://") or ilow.startswith("cc0://material/")) else -1
+                            _ = studio.activate_asset_entry(insp_drop[2], target_entity_id=insp_tgt, from_drop=True)
                         elif ilow.endswith(".glb"):
                             var rel_glb = studio._project_rel_for_entry(insp_drop[2])
                             var before_blob = studio._capture_world_blob()

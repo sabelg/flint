@@ -317,8 +317,7 @@ def test_web_template_shadows_lookdev_and_auto_tweaks_markers() raises:
 
     # Default shadows are no longer gated on `moduleSource` (guarded only on WebGL2 `gl` vs WebGPU Tier-1)
     assert_true(
-        html.find("const shadows = createFlintShadows(gl, shader);") >= 0
-        or html.find("const shadows = gl ? createFlintShadows(gl, shader) : noopShadows;") >= 0
+        html.find("shadows = gl ? createFlintShadows(gl, shader) : noopShadows;") >= 0
     )
     assert_true(html.find("fitDefaultSunShadow(frames[0].draws);") >= 0)
     assert_true(html.find("moduleSource ? createFlintShadows") < 0)

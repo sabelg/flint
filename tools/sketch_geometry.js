@@ -8,6 +8,7 @@ function makeFlintGeometry(gl, geometry, draws, firstHandle = draws.length) {
   const captured = draws.length, generated = new Map(), freeGeometry = [];
   let nextHandle = firstHandle;
   const owned = new Set();
+  const shared = new WeakMap();
 
   function drawAt(handle) {
     return handle >= 0 && handle < captured ? draws[handle] : draws[generated.get(handle)];
@@ -61,9 +62,15 @@ function makeFlintGeometry(gl, geometry, draws, firstHandle = draws.length) {
 
   function editable(draw, original) {
     // CPU edits and GPU buffers belong to the draw on its first mutation.
-    if (original.mutable) return original;
+    if (original.mutable && (original.references ?? 1) === 1) {
+      if (original.shareKey) {shared.delete(original.shareKey);delete original.shareKey;}
+      return original;
+    }
     const copy = allocate(original.vertices, triangleCount(original), original.source);
-    if (copy) drawAt(draw).id = storeGeometry(copy);
+    if (copy) {
+      if(original.references>1)original.references--;
+      drawAt(draw).id = storeGeometry(copy);
+    }
     return copy;
   }
 
@@ -84,10 +91,14 @@ function makeFlintGeometry(gl, geometry, draws, firstHandle = draws.length) {
     if (nextHandle > 0x7fffffff) return -1;
     const mesh = allocate(vertices, triangles, source);
     if (!mesh) return -1;
+    return newDraw(storeGeometry(mesh));
+  }
+
+  function newDraw(id) {
     const handle = nextHandle++;
     generated.set(handle, draws.length);
     draws.push({
-      id: storeGeometry(mesh), handle,
+      id, handle,
       matrix: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
       color: [1, 1, 1], emission: [0, 0, 0], surface: [0.45, 0, 1, 0],
       uvScale: [1, 1], coat: [0, .08], blend: 0, maps: [0, 0, 0, 0],
@@ -111,9 +122,14 @@ function makeFlintGeometry(gl, geometry, draws, firstHandle = draws.length) {
     const slot = generated.get(handle);
     if (slot === undefined) return 0;
     const id = draws[slot].id;
-    releaseStorage(geometry[id]);
-    geometry[id] = null;
-    freeGeometry.push(id);
+    const mesh=geometry[id];
+    if(mesh.references>1)mesh.references--;
+    else{
+      if(mesh.shareKey)shared.delete(mesh.shareKey);
+      releaseStorage(mesh);
+      geometry[id]=null;
+      freeGeometry.push(id);
+    }
     const last = draws.pop();
     if (slot < draws.length) {
       draws[slot] = last;
@@ -313,21 +329,39 @@ function makeFlintGeometry(gl, geometry, draws, firstHandle = draws.length) {
   return {
     flush, draw: drawAt,
     resources:()=>({editableMeshes:ownedMeshes,editableVertices:ownedVertices,editableTriangles:ownedTriangles}),
-    importMesh(source) {
+    importMesh(source, shareKey=null) {
+      if(shareKey && shared.has(shareKey)){
+        if(nextHandle>0x7fffffff)throw Error("No model draw handles available");
+        const id=shared.get(shareKey);
+        geometry[id].references++;
+        return drawAt(newDraw(id));
+      }
       const handle=createMesh(source.positions.length/3,source.indices.length/3,source);
       if(handle<0)throw Error("The model exceeds the viewer geometry budget");
       const mesh=meshAt(handle);
+      if(shareKey){
+        mesh.shareKey=shareKey;
+        mesh.references=1;
+        shared.set(shareKey,drawAt(handle).id);
+      }
       if(!mesh.source.normals)mesh.dirty.positions=[0,source.positions.length];
       return drawAt(handle);
     },
     refineMesh(handle,source) {
       const draw=drawAt(handle);
       if(!draw || !generated.has(handle))throw Error("The preview was removed");
-      const original=geometry[draw.id],next=allocate(source.positions.length/3,source.indices.length/3,source,original);
+      const original=geometry[draw.id], sharedByOthers=original.references>1;
+      const next=allocate(source.positions.length/3,source.indices.length/3,source,sharedByOthers?null:original);
       if(!next)throw Error("Full detail exceeds the viewer geometry budget");
       if(!next.source.normals)next.dirty.positions=[0,source.positions.length];
-      releaseStorage(original);
-      geometry[draw.id]=next;
+      if(sharedByOthers){
+        original.references--;
+        draw.id=storeGeometry(next);
+      }else{
+        if(original.shareKey)shared.delete(original.shareKey);
+        releaseStorage(original);
+        geometry[draw.id]=next;
+      }
     },
     remove:removeMesh,
     skinTarget(draw, vertices) {

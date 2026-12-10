@@ -32,6 +32,7 @@ from flint.render.aaa_visbuffer import (
     AAA_MAX_BINDLESS,
     AAA_PUSH_WORDS,
     BIND_AAA_BINDLESS_TEX,
+    BIND_AAA_BRDF_LUT,
     BIND_AAA_CLUSTERS,
     BIND_AAA_ENV_CUBE,
     BIND_AAA_GLOBALS,
@@ -57,9 +58,12 @@ from flint.render.aaa_raytracing import (
     RAY_FLAG_NONE_KHR,
     RAY_FLAG_OPAQUE_KHR,
     _emit_rt_candidate_alpha_loop,
+    emit_rt_shadow_query,
     emit_rt_textured_hit_shade,
 )
+from flint.render.aaa_ibl import AAA_GLOBALS_HDRI_WORD, AAA_HDRI_FLAG_ACTIVE
 from flint.render.aaa_rt_shadow import emit_pixel_camera_ray, emit_visbuffer_surface
+from flint.render.aaa_sky_atmosphere import emit_eval_sky_and_clouds_for_ray_spv
 
 comptime AAA_MAX_GLASS_MATERIALS: Int = 32
 comptime AAA_INSTANCE_GLASS_BIT: UInt32 = 0x00040000  # instance word 39, bit 18
@@ -216,6 +220,7 @@ def aaa_glass_refract_shader() -> List[UInt32]:
     var vis_samp = s.sampled_image_2d(BIND_AAA_VIS_TEX, is_uint=True)
     var vsm_samp = s.sampled_image_2d(BIND_AAA_VSM_TEX)
     var env_cube = s.sampled_image_2d(BIND_AAA_ENV_CUBE, is_cube=True)
+    var brdf_lut = s.sampled_image_2d(BIND_AAA_BRDF_LUT)
     var bindless_arr = s.bindless_sampled_array_2d(BIND_AAA_BINDLESS_TEX, AAA_MAX_BINDLESS)
     var tlas_var = s.acceleration_structure(BIND_AAA_TLAS)
 
@@ -363,6 +368,9 @@ def aaa_glass_refract_shader() -> List[UInt32]:
     var ibl_int = s.load_float(b_globals, s.uint(55))
     var max_env_mip = s.load_float(b_globals, s.uint(103))
     var env = s.sample_cube_lod(env_cube, s.vec3(bx, by, bz), s.fmul(s.nclamp(rough, s.float(0.0), s.float(1.0)), max_env_mip))
+    var pref_bg_r = s.fmul(s.extract_f(env, 0), ibl_int)
+    var pref_bg_g = s.fmul(s.extract_f(env, 1), ibl_int)
+    var pref_bg_b = s.fmul(s.extract_f(env, 2), ibl_int)
     var bg = emit_rt_textured_hit_shade(
         s,
         tlas_var,
@@ -381,10 +389,30 @@ def aaa_glass_refract_shader() -> List[UInt32]:
         bx, by, bz,
         s.float(0.0005), s.float(300.0),
         s.fadd(cam_d, s.load_f(exit_distance)), s.fmul(rough, rough),
-        s.fmul(s.extract_f(env, 0), ibl_int), s.fmul(s.extract_f(env, 1), ibl_int), s.fmul(s.extract_f(env, 2), ibl_int),
+        pref_bg_r, pref_bg_g, pref_bg_b,
         cull_mask=AAA_RT_MASK_OPAQUE,
         prefer_rt_sun_shadow=True,
     )
+    var bg_r = s.fvar(bg[0])
+    var bg_g = s.fvar(bg[1])
+    var bg_b = s.fvar(bg[2])
+    s.begin_if(s.ieq(bg[3], s.uint(0)))
+    var bg_sky = emit_eval_sky_and_clouds_for_ray_spv(
+        s,
+        b_globals,
+        env_cube,
+        bindless_arr,
+        s.load_f(ex), s.load_f(ey), s.load_f(ez),
+        bx, by, bz,
+        fh,
+        pref_bg_r, pref_bg_g, pref_bg_b,
+        rough,
+        cloud_steps=8,
+    )
+    s.store(bg_r, bg_sky[0])
+    s.store(bg_g, bg_sky[1])
+    s.store(bg_b, bg_sky[2])
+    s.end_if()
 
     # 4. Beer-Lambert absorption along the inside path (a thin sheet tints once)
     var thick = s.fmul(s.load_f(path_l), density)
@@ -396,9 +424,86 @@ def aaa_glass_refract_shader() -> List[UInt32]:
 
     var pix = s.iadd(s.imul(py, w_u), px)
     var o = s.imul(pix, s.uint(8))
-    s.store_float(b_hdr, o, s.fma(s.fmul(bg[0], tr_r), k_t, s.load_float(b_hdr, o)))
-    s.store_float(b_hdr, s.iadd(o, s.uint(1)), s.fma(s.fmul(bg[1], tr_g), k_t, s.load_float(b_hdr, s.iadd(o, s.uint(1)))))
-    s.store_float(b_hdr, s.iadd(o, s.uint(2)), s.fma(s.fmul(bg[2], tr_b), k_t, s.load_float(b_hdr, s.iadd(o, s.uint(2)))))
+    var hdr_r = s.fvar(s.load_float(b_hdr, o))
+    var hdr_g = s.fvar(s.load_float(b_hdr, s.iadd(o, s.uint(1))))
+    var hdr_b = s.fvar(s.load_float(b_hdr, s.iadd(o, s.uint(2))))
+
+    # 4b. Front-face Fresnel reflection miss upgrade: replace `env_cube * ibl_int` with live 3D clouds + HDRI
+    var coverage = s.load_float(b_globals, s.uint(156))
+    var hdri_flags_g = s.load_word(b_globals, s.uint(UInt32(AAA_GLOBALS_HDRI_WORD)))
+    var hdri_active_g = s.ine(s.bit_and(hdri_flags_g, s.uint(AAA_HDRI_FLAG_ACTIVE)), s.uint(0))
+    var vx = s.fneg(dx)
+    var vy = s.fneg(dy)
+    var vz = s.fneg(dz)
+    var ndotv = s.nmax(s.float(1e-3), emit_vec3_dot(s, nx, ny, nz, vx, vy, vz))
+    var two_nv = s.fmul(s.float(2.0), ndotv)
+    var r_refl = emit_vec3_normalize(
+        s,
+        s.fsub(s.fmul(nx, two_nv), vx),
+        s.fsub(s.fmul(ny, two_nv), vy),
+        s.fsub(s.fmul(nz, two_nv), vz),
+    )
+    var want_front_refl = s.logical_and(
+        s.logical_and(
+            s.logical_or(s.fgt(coverage, s.float(0.01)), hdri_active_g),
+            s.flt(rough, s.float(0.35)),
+        ),
+        s.logical_or(s.fgt(r_refl[1], s.float(0.005)), hdri_active_g),
+    )
+    s.begin_if(want_front_refl)
+    var vis_refl = emit_rt_shadow_query(
+        s,
+        tlas_var,
+        wx, wy, wz,
+        nx, ny, nz,
+        r_refl[0], r_refl[1], r_refl[2],
+        s.float(260.0),
+        b_verts, b_indices, b_instances, b_materials, bindless_arr,
+    )
+    s.begin_if(s.fgt(vis_refl, s.float(0.5)))
+    var env_front = s.sample_cube_lod(
+        env_cube,
+        s.vec3(r_refl[0], r_refl[1], r_refl[2]),
+        s.fmul(s.nclamp(rough, s.float(0.0), s.float(1.0)), max_env_mip),
+    )
+    var pref_fr_r = s.fmul(s.extract_f(env_front, 0), ibl_int)
+    var pref_fr_g = s.fmul(s.extract_f(env_front, 1), ibl_int)
+    var pref_fr_b = s.fmul(s.extract_f(env_front, 2), ibl_int)
+    var live_refl = emit_eval_sky_and_clouds_for_ray_spv(
+        s,
+        b_globals,
+        env_cube,
+        bindless_arr,
+        wx, wy, wz,
+        r_refl[0], r_refl[1], r_refl[2],
+        fh,
+        pref_fr_r, pref_fr_g, pref_fr_b,
+        rough,
+        cloud_steps=6,
+    )
+    var lut_uv = s.vec2(s.nclamp(ndotv, s.float(0.01), s.float(0.99)), s.nclamp(rough, s.float(0.01), s.float(0.99)))
+    var lut_s = s.sample_2d_lod(brdf_lut, lut_uv, s.float(0.0))
+    var lut_a = s.extract_f(lut_s, 0)
+    var lut_b = s.extract_f(lut_s, 1)
+    var e_ss = s.nclamp(s.fadd(lut_a, lut_b), s.float(0.02), s.float(1.0))
+    var om_ess = s.fsub(s.float(1.0), e_ss)
+    var f0_g = s.float(0.04)
+    var fss = s.fma(f0_g, lut_a, lut_b)
+    var favg = s.float(0.04 + (1.0 - 0.04) / 21.0)
+    var spec_weight = s.fma(
+        s.fdiv(s.fmul(fss, favg), s.nmax(s.float(1e-4), s.fsub(s.float(1.0), s.fmul(favg, om_ess)))),
+        om_ess,
+        fss,
+    )
+    s.store(hdr_r, s.nmax(s.float(0.0), s.fma(spec_weight, s.fsub(live_refl[0], pref_fr_r), s.load_f(hdr_r))))
+    s.store(hdr_g, s.nmax(s.float(0.0), s.fma(spec_weight, s.fsub(live_refl[1], pref_fr_g), s.load_f(hdr_g))))
+    s.store(hdr_b, s.nmax(s.float(0.0), s.fma(spec_weight, s.fsub(live_refl[2], pref_fr_b), s.load_f(hdr_b))))
+    s.end_if()
+    s.end_if()
+
+    s.store_float(b_hdr, o, s.fma(s.fmul(s.load_f(bg_r), tr_r), k_t, s.load_f(hdr_r)))
+    s.store_float(b_hdr, s.iadd(o, s.uint(1)), s.fma(s.fmul(s.load_f(bg_g), tr_g), k_t, s.load_f(hdr_g)))
+    s.store_float(b_hdr, s.iadd(o, s.uint(2)), s.fma(s.fmul(s.load_f(bg_b), tr_b), k_t, s.load_f(hdr_b)))
 
     # 5. Static-world motion vector: TSR reprojects the refracted background, not the (spinning) surface
     var jit_x = s.load_float(b_globals, s.uint(101))

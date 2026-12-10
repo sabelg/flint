@@ -1,7 +1,8 @@
-"""Native sequential (`SOF0`/`SOF1`) & progressive (`SOF2`) JPEG decoder/encoder & unified PNG/JPEG/KTX2 auto-decoder."""
+"""Native sequential (`SOF0`/`SOF1`) & progressive (`SOF2`) JPEG decoder/encoder & unified PNG/JPEG/KTX2/WebP auto-decoder."""
 from std.math import cos, max, min, sqrt
 from flint.assets.image import NativeImage, decode_png
 from flint.assets.ktx2 import decode_ktx2, is_ktx2_magic
+from flint.assets.webp import decode_webp, is_webp_magic
 
 
 def jpeg_be16(data: List[UInt8], offset: Int) -> Int:
@@ -815,11 +816,13 @@ def decode_jpeg(data: List[UInt8], maximum_size: Int = 1024) -> NativeImage:
 
 
 def decode_image_auto(data: List[UInt8], maximum_size: Int = 4096) -> NativeImage:
-    """Automatically decodes an embedded JPEG (`0xFF 0xD8`), KTX2 (`0xAB 'K' 'T' 'X' ...`), or PNG byte stream."""
+    """Automatically decodes an embedded JPEG (`0xFF 0xD8`), KTX2 (`0xAB 'K' 'T' 'X' ...`), WebP (`RIFF....WEBP`), or PNG byte stream."""
     if len(data) >= 2 and Int(data[0]) == 0xFF and Int(data[1]) == 0xD8:
         return decode_jpeg(data, maximum_size)
     if is_ktx2_magic(data):
         return decode_ktx2(data, maximum_size)
+    if is_webp_magic(data):
+        return decode_webp(data, maximum_size)
     return decode_png(data, maximum_size)
 
 
