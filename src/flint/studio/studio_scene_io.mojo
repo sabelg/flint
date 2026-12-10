@@ -727,3 +727,98 @@ def _is_internal_structural_component(name: String) -> Bool:
         or name == "StudioEditorIdComponent"
         or name == "UnknownComponentsComponent"
     )
+
+
+# ============================================================================
+# Background-Safe Incremental Delta Autosave Framing (`FLAD` v1)
+# ============================================================================
+
+comptime AUTOSAVE_DELTA_FOURCC: UInt32 = fourcc("FLAD")
+comptime AUTOSAVE_DELTA_VERSION: UInt32 = 1
+
+
+def wrap_incremental_autosave_delta(
+    base_scene_hash: UInt64,
+    seq: UInt64,
+    edlt_v2_batch: List[UInt8],
+) -> List[UInt8]:
+    """Frames an `EDLT` v2 delta batch inside an integrity-checked `FLAD` v1 autosave record."""
+    var w = BlobWriter()
+    w.begin(AUTOSAVE_DELTA_FOURCC, Int(AUTOSAVE_DELTA_VERSION))
+    w.u64(base_scene_hash)
+    w.u64(seq)
+    var payload_hash = fnv64(edlt_v2_batch)
+    w.u64(payload_hash)
+    w.u32(UInt32(len(edlt_v2_batch)))
+    for i in range(len(edlt_v2_batch)):
+        w.u8(edlt_v2_batch[i])
+    w.end()
+    var out = List[UInt8]()
+    swap(out, w.data)
+    return out^
+
+
+def unwrap_incremental_autosave_delta(
+    raw: List[UInt8],
+) -> Tuple[Bool, UInt64, UInt64, List[UInt8]]:
+    """Unwraps and FNV64-verifies an `FLAD` v1 incremental autosave record.
+    Returns `(ok, base_scene_hash, seq, edlt_v2_batch)`."""
+    if len(raw) < 32:
+        return (False, UInt64(0), UInt64(0), List[UInt8]())
+    var r = BlobReader(raw.copy())
+    try:
+        _ = r.enter(AUTOSAVE_DELTA_FOURCC, Int(AUTOSAVE_DELTA_VERSION))
+        var base_hash = r.u64()
+        var seq = r.u64()
+        var expected_hash = r.u64()
+        var n = Int(r.u32())
+        if r.failed or n < 0 or n > len(raw):
+            return (False, UInt64(0), UInt64(0), List[UInt8]())
+        var payload = List[UInt8](capacity=n)
+        for _ in range(n):
+            payload.append(r.u8())
+        r.leave()
+        if r.failed or fnv64(payload) != expected_hash:
+            return (False, UInt64(0), UInt64(0), List[UInt8]())
+        return (True, base_hash, seq, payload^)
+    except:
+        return (False, UInt64(0), UInt64(0), List[UInt8]())
+
+
+struct IncrementalAutosaveJournal(Copyable, Movable):
+    """Append-only background-safe incremental delta autosave journal (`FLAD` frames)."""
+    var base_scene_hash: UInt64
+    var next_seq: UInt64
+    var frames: List[List[UInt8]]
+    var total_bytes: Int
+
+    def __init__(out self, base_scene_hash: UInt64 = 0):
+        self.base_scene_hash = base_scene_hash
+        self.next_seq = 1
+        self.frames = List[List[UInt8]]()
+        self.total_bytes = 0
+
+    def __init__(out self, *, copy: Self):
+        self.base_scene_hash = copy.base_scene_hash
+        self.next_seq = copy.next_seq
+        self.frames = List[List[UInt8]](capacity=len(copy.frames))
+        for i in range(len(copy.frames)):
+            self.frames.append(copy.frames[i].copy())
+        self.total_bytes = copy.total_bytes
+
+    def append_delta_batch(mut self, edlt_v2_batch: List[UInt8]) -> UInt64:
+        var seq = self.next_seq
+        self.next_seq += 1
+        var framed = wrap_incremental_autosave_delta(self.base_scene_hash, seq, edlt_v2_batch)
+        self.total_bytes += len(framed)
+        self.frames.append(framed^)
+        return seq
+
+    def clear(mut self, new_base_scene_hash: UInt64):
+        self.base_scene_hash = new_base_scene_hash
+        self.next_seq = 1
+        self.frames.clear()
+        self.total_bytes = 0
+
+    def frame_count(self) -> Int:
+        return len(self.frames)

@@ -10,7 +10,7 @@ Provides `PANEL_TIMELINE` supporting:
     scrub synchronization, `.flseq` JSON serialization, and `director.scrub_and_capture` MCP wiring.
 """
 from std.collections import List
-from std.math import abs, max, min
+from std.math import abs, isfinite, max, min, sqrt
 from flint.anim.mocap_types import MbQuat, MbVec3, MbXform
 from flint.anim.neural_motion import (
     NEURAL_CONTEXT_FRAMES,
@@ -36,6 +36,16 @@ comptime TRACK_MOTIONBRICKS_CLIP: Int = 3
 comptime INTERP_STEP: Int = 0
 comptime INTERP_LINEAR: Int = 1
 comptime INTERP_BEZIER: Int = 2
+
+comptime TANGENT_MODE_ALIGNED: Int = 0
+comptime TANGENT_MODE_BROKEN: Int = 1
+comptime TANGENT_MODE_AUTO: Int = 2
+comptime TANGENT_MODE_LINEAR: Int = 3
+
+comptime CURVE_HANDLE_NONE: Int = 0
+comptime CURVE_HANDLE_KEY: Int = 1
+comptime CURVE_HANDLE_IN_TANGENT: Int = 2
+comptime CURVE_HANDLE_OUT_TANGENT: Int = 3
 
 
 def _tl_hash_u64(h: UInt64, v: UInt64) -> UInt64:
@@ -143,6 +153,275 @@ struct TimelineKeyframe(Copyable, Movable):
         self.rot_x = rot_x
         self.rot_y = rot_y
         self.rot_z = rot_z
+
+
+struct BezierKeyframe(Copyable, ImplicitlyCopyable, Movable):
+    """Direct-manipulation cubic Bezier keyframe with explicit incoming/outgoing tangent handles."""
+    var time_sec: Float32
+    var value: Float32
+    var in_dt: Float32
+    var in_dv: Float32
+    var out_dt: Float32
+    var out_dv: Float32
+    var tangent_mode: Int
+    var selected: Bool
+
+    def __init__(
+        out self,
+        time_sec: Float32 = 0.0,
+        value: Float32 = 0.0,
+        in_dt: Float32 = -0.25,
+        in_dv: Float32 = 0.0,
+        out_dt: Float32 = 0.25,
+        out_dv: Float32 = 0.0,
+        tangent_mode: Int = TANGENT_MODE_ALIGNED,
+        selected: Bool = False,
+    ):
+        self.time_sec = max(Float32(0.0), time_sec) if isfinite(time_sec) else Float32(0.0)
+        self.value = value if isfinite(value) else Float32(0.0)
+        self.in_dt = min(Float32(-1.0e-3), in_dt) if isfinite(in_dt) else Float32(-0.25)
+        self.in_dv = in_dv if isfinite(in_dv) else Float32(0.0)
+        self.out_dt = max(Float32(1.0e-3), out_dt) if isfinite(out_dt) else Float32(0.25)
+        self.out_dv = out_dv if isfinite(out_dv) else Float32(0.0)
+        self.tangent_mode = tangent_mode
+        self.selected = selected
+
+
+def _eval_cubic_bezier_1d(p0: Float32, p1: Float32, p2: Float32, p3: Float32, u: Float32) -> Float32:
+    var inv = Float32(1.0) - u
+    return (
+        inv * inv * inv * p0
+        + Float32(3.0) * inv * inv * u * p1
+        + Float32(3.0) * inv * u * u * p2
+        + u * u * u * p3
+    )
+
+
+struct TimelineCurveTrack(Copyable, Movable):
+    """Direct-manipulation cubic Bezier animation curve track with interactive tangent handle editing."""
+    var track_id: Int
+    var name: String
+    var channel: String
+    var color_rgba: UInt32
+    var keyframes: List[BezierKeyframe]
+    var min_value: Float32
+    var max_value: Float32
+    var muted: Bool
+
+    def __init__(
+        out self,
+        track_id: Int = 1,
+        name: String = "Curve",
+        channel: String = "value",
+        color_rgba: UInt32 = 0xFFFBBF24,
+        min_value: Float32 = 0.0,
+        max_value: Float32 = 2.0,
+    ):
+        self.track_id = track_id
+        self.name = name
+        self.channel = channel
+        self.color_rgba = color_rgba
+        self.keyframes = List[BezierKeyframe]()
+        self.min_value = min_value
+        self.max_value = max(min_value + Float32(0.01), max_value)
+        self.muted = False
+
+    def __init__(out self, *, copy: Self):
+        self.track_id = copy.track_id
+        self.name = copy.name
+        self.channel = copy.channel
+        self.color_rgba = copy.color_rgba
+        self.keyframes = copy.keyframes.copy()
+        self.min_value = copy.min_value
+        self.max_value = copy.max_value
+        self.muted = copy.muted
+
+    def add_keyframe(mut self, kf: BezierKeyframe) -> Int:
+        var insert_at = len(self.keyframes)
+        for i in range(len(self.keyframes)):
+            if kf.time_sec < self.keyframes[i].time_sec:
+                insert_at = i
+                break
+        if insert_at == len(self.keyframes):
+            self.keyframes.append(kf)
+        else:
+            self.keyframes.insert(insert_at, kf)
+        return insert_at
+
+    def remove_keyframe(mut self, idx: Int) -> Bool:
+        if idx < 0 or idx >= len(self.keyframes):
+            return False
+        _ = self.keyframes.pop(idx)
+        return True
+
+    def evaluate(self, time_sec: Float32) -> Float32:
+        """Evaluates the 2D cubic Bezier curve at `time_sec` via bisection-solved `x(u) = time_sec`."""
+        var n = len(self.keyframes)
+        if n == 0:
+            return Float32(0.0)
+        if n == 1 or time_sec <= self.keyframes[0].time_sec:
+            return self.keyframes[0].value
+        if time_sec >= self.keyframes[n - 1].time_sec:
+            return self.keyframes[n - 1].value
+        var seg = 0
+        for i in range(n - 1):
+            if time_sec >= self.keyframes[i].time_sec and time_sec <= self.keyframes[i + 1].time_sec:
+                seg = i
+                break
+        var k0 = self.keyframes[seg]
+        var k1 = self.keyframes[seg + 1]
+        var dt = max(Float32(1.0e-5), k1.time_sec - k0.time_sec)
+        if k0.tangent_mode == TANGENT_MODE_LINEAR and k1.tangent_mode == TANGENT_MODE_LINEAR:
+            var a = (time_sec - k0.time_sec) / dt
+            return k0.value + (k1.value - k0.value) * a
+        # Clamp handle x within [k0.time_sec, k1.time_sec] to keep x(u) strictly monotonic
+        var x0 = k0.time_sec
+        var x3 = k1.time_sec
+        var x1 = min(x3, max(x0, k0.time_sec + k0.out_dt))
+        var x2 = max(x0, min(x3, k1.time_sec + k1.in_dt))
+        var y0 = k0.value
+        var y1 = k0.value + k0.out_dv
+        var y2 = k1.value + k1.in_dv
+        var y3 = k1.value
+        var lo = Float32(0.0)
+        var hi = Float32(1.0)
+        var u = (time_sec - x0) / dt
+        for _ in range(14):
+            var xm = _eval_cubic_bezier_1d(x0, x1, x2, x3, u)
+            if xm < time_sec:
+                lo = u
+            else:
+                hi = u
+            u = Float32(0.5) * (lo + hi)
+        return _eval_cubic_bezier_1d(y0, y1, y2, y3, u)
+
+    def drag_keyframe(
+        mut self,
+        idx: Int,
+        new_time_sec: Float32,
+        new_value: Float32,
+        snap_fps: Int = 0,
+    ) -> Int:
+        """Directly drags keyframe `idx` to `(new_time_sec, new_value)` with optional frame-snapping."""
+        if idx < 0 or idx >= len(self.keyframes):
+            return -1
+        var kf = self.keyframes.pop(idx)
+        var t = max(Float32(0.0), new_time_sec) if isfinite(new_time_sec) else kf.time_sec
+        if snap_fps > 0:
+            var f = Float32(Int(t * Float32(snap_fps) + Float32(0.5)))
+            t = f / Float32(snap_fps)
+        kf.time_sec = t
+        kf.value = new_value if isfinite(new_value) else kf.value
+        return self.add_keyframe(kf)
+
+    def drag_tangent_handle(
+        mut self,
+        idx: Int,
+        is_out_handle: Bool,
+        dt: Float32,
+        dv: Float32,
+    ) -> Bool:
+        """Edits a keyframe's incoming or outgoing Bezier tangent handle (mirroring aligned tangents)."""
+        if idx < 0 or idx >= len(self.keyframes):
+            return False
+        if not (isfinite(dt) and isfinite(dv)):
+            return False
+        ref kf = self.keyframes[idx]
+        if is_out_handle:
+            kf.out_dt = max(Float32(1.0e-3), dt)
+            kf.out_dv = dv
+            if kf.tangent_mode == TANGENT_MODE_ALIGNED:
+                var in_len = sqrt(kf.in_dt * kf.in_dt + kf.in_dv * kf.in_dv)
+                var out_len = max(Float32(1.0e-4), sqrt(kf.out_dt * kf.out_dt + kf.out_dv * kf.out_dv))
+                var scale = in_len / out_len
+                kf.in_dt = min(Float32(-1.0e-3), -kf.out_dt * scale)
+                kf.in_dv = -kf.out_dv * scale
+        else:
+            kf.in_dt = min(Float32(-1.0e-3), dt)
+            kf.in_dv = dv
+            if kf.tangent_mode == TANGENT_MODE_ALIGNED:
+                var out_len = sqrt(kf.out_dt * kf.out_dt + kf.out_dv * kf.out_dv)
+                var in_len = max(Float32(1.0e-4), sqrt(kf.in_dt * kf.in_dt + kf.in_dv * kf.in_dv))
+                var scale = out_len / in_len
+                kf.out_dt = max(Float32(1.0e-3), -kf.in_dt * scale)
+                kf.out_dv = -kf.in_dv * scale
+        return True
+
+    def _to_screen(self, t: Float32, v: Float32, rect: RectF, duration_sec: Float32) -> Tuple[Float32, Float32]:
+        var dur = max(Float32(0.5), duration_sec)
+        var span = max(Float32(0.01), self.max_value - self.min_value)
+        var sx = rect.x + (t / dur) * rect.w
+        var norm = (v - self.min_value) / span
+        var sy = rect.bottom() - Float32(6.0) - norm * max(Float32(4.0), rect.h - Float32(12.0))
+        return (sx, sy)
+
+    def hit_test_handle(
+        self,
+        px: Float32,
+        py: Float32,
+        rect: RectF,
+        duration_sec: Float32,
+        hit_radius_px: Float32 = 8.0,
+    ) -> Tuple[Int, Int]:
+        """Hit-tests keyframe nodes and incoming/outgoing tangent handles; returns `(kf_idx, CURVE_HANDLE_*)`."""
+        var r2 = hit_radius_px * hit_radius_px
+        for i in range(len(self.keyframes)):
+            var kf = self.keyframes[i]
+            var kp = self._to_screen(kf.time_sec, kf.value, rect, duration_sec)
+            var dx = px - kp[0]
+            var dy = py - kp[1]
+            if dx * dx + dy * dy <= r2:
+                return (i, CURVE_HANDLE_KEY)
+            var outp = self._to_screen(kf.time_sec + kf.out_dt, kf.value + kf.out_dv, rect, duration_sec)
+            var odx = px - outp[0]
+            var ody = py - outp[1]
+            if odx * odx + ody * ody <= r2:
+                return (i, CURVE_HANDLE_OUT_TANGENT)
+            var inp = self._to_screen(kf.time_sec + kf.in_dt, kf.value + kf.in_dv, rect, duration_sec)
+            var idx_d = px - inp[0]
+            var idy_d = py - inp[1]
+            if idx_d * idx_d + idy_d * idy_d <= r2:
+                return (i, CURVE_HANDLE_IN_TANGENT)
+        return (-1, CURVE_HANDLE_NONE)
+
+    def draw_curve_editor(
+        self,
+        mut dl: UiDrawList,
+        rect: RectF,
+        duration_sec: Float32,
+        selected_idx: Int = -1,
+    ):
+        """Draws cubic Bezier curve segments, tangent stalks/handles, and keyframe markers into `dl`."""
+        var n = len(self.keyframes)
+        if n == 0:
+            return
+        # Sample smooth cubic Bezier polyline
+        var steps_per_seg = 12
+        for s in range(n - 1):
+            var t0 = self.keyframes[s].time_sec
+            var t1 = self.keyframes[s + 1].time_sec
+            var prev = self._to_screen(t0, self.keyframes[s].value, rect, duration_sec)
+            for k in range(1, steps_per_seg + 1):
+                var frac = Float32(k) / Float32(steps_per_seg)
+                var ts = t0 + (t1 - t0) * frac
+                var vs = self.evaluate(ts)
+                var cur = self._to_screen(ts, vs, rect, duration_sec)
+                dl.add_line(prev[0], prev[1], cur[0], cur[1], Float32(1.8), self.color_rgba)
+                prev = cur
+        # Draw keyframe points & tangent handles
+        var stalk_col = rgba8_with_alpha(self.color_rgba, 165)
+        for i in range(n):
+            var kf = self.keyframes[i]
+            var kp = self._to_screen(kf.time_sec, kf.value, rect, duration_sec)
+            var is_sel = (i == selected_idx) or kf.selected
+            if is_sel:
+                var inp = self._to_screen(kf.time_sec + kf.in_dt, kf.value + kf.in_dv, rect, duration_sec)
+                var outp = self._to_screen(kf.time_sec + kf.out_dt, kf.value + kf.out_dv, rect, duration_sec)
+                dl.add_line(inp[0], inp[1], kp[0], kp[1], Float32(1.1), stalk_col)
+                dl.add_line(kp[0], kp[1], outp[0], outp[1], Float32(1.1), stalk_col)
+                dl.add_circle(inp[0], inp[1], Float32(3.2), rgba8(248, 250, 252, 230))
+                dl.add_circle(outp[0], outp[1], Float32(3.2), rgba8(248, 250, 252, 230))
+            dl.add_circle(kp[0], kp[1], Float32(4.5) if is_sel else Float32(3.6), self.color_rgba)
 
 
 struct MotionBricksClip(Copyable, Movable):
@@ -433,6 +712,10 @@ struct TimelinePanelState(Copyable, Movable, Resource):
     var curve_view: Bool
     var pie_sync: Bool
     var tracks: List[TimelineTrack]
+    var curve_tracks: List[TimelineCurveTrack]
+    var active_curve_track: Int
+    var selected_curve_key: Int
+    var drag_curve_handle: Int
     var selected_track: Int
     var next_track_id: Int
     var next_clip_id: Int
@@ -450,6 +733,10 @@ struct TimelinePanelState(Copyable, Movable, Resource):
         self.curve_view = False
         self.pie_sync = True
         self.tracks = List[TimelineTrack]()
+        self.curve_tracks = List[TimelineCurveTrack]()
+        self.active_curve_track = 0
+        self.selected_curve_key = -1
+        self.drag_curve_handle = CURVE_HANDLE_NONE
         self.selected_track = 0
         self.next_track_id = 1
         self.next_clip_id = 1
@@ -467,6 +754,10 @@ struct TimelinePanelState(Copyable, Movable, Resource):
         self.curve_view = copy.curve_view
         self.pie_sync = copy.pie_sync
         self.tracks = copy.tracks.copy()
+        self.curve_tracks = copy.curve_tracks.copy()
+        self.active_curve_track = copy.active_curve_track
+        self.selected_curve_key = copy.selected_curve_key
+        self.drag_curve_handle = copy.drag_curve_handle
         self.selected_track = copy.selected_track
         self.next_track_id = copy.next_track_id
         self.next_clip_id = copy.next_clip_id
@@ -1155,6 +1446,49 @@ def draw_timeline_panel(
                 ui.draw_list.add_circle(kx, ky, Float32(4.0), col)
 
     # Playhead red/ember line spanning ruler + tracks
+    if state.curve_view and len(state.curve_tracks) > 0:
+        var c_rect = RectF(
+            ruler_r.x,
+            ruler_r.bottom() + Float32(4.0),
+            ruler_r.w,
+            max(Float32(36.0), rect.bottom() - ruler_r.bottom() - Float32(8.0)),
+        )
+        ui.draw_list.add_rect(c_rect.x, c_rect.y, c_rect.w, c_rect.h, rgba8(10, 14, 20, 210), Float32(3.0))
+        var ci = max(0, min(len(state.curve_tracks) - 1, state.active_curve_track))
+        if pressed and c_rect.contains(mx, my):
+            var hit = state.curve_tracks[ci].hit_test_handle(mx, my, c_rect, state.duration_sec)
+            if hit[0] >= 0:
+                state.selected_curve_key = hit[0]
+                state.drag_curve_handle = hit[1]
+        elif not down:
+            state.drag_curve_handle = CURVE_HANDLE_NONE
+        if down and state.drag_curve_handle != CURVE_HANDLE_NONE and state.selected_curve_key >= 0:
+            var frac_t = max(Float32(0.0), min(Float32(1.0), (mx - c_rect.x) / max(Float32(1.0), c_rect.w)))
+            var t_val = frac_t * state.duration_sec
+            var norm_v = max(Float32(0.0), min(Float32(1.0), (c_rect.bottom() - Float32(6.0) - my) / max(Float32(4.0), c_rect.h - Float32(12.0))))
+            var v_val = state.curve_tracks[ci].min_value + norm_v * (state.curve_tracks[ci].max_value - state.curve_tracks[ci].min_value)
+            if state.drag_curve_handle == CURVE_HANDLE_KEY:
+                state.selected_curve_key = state.curve_tracks[ci].drag_keyframe(
+                    state.selected_curve_key, t_val, v_val, state.fps
+                )
+            elif state.selected_curve_key < len(state.curve_tracks[ci].keyframes):
+                var kf_t = state.curve_tracks[ci].keyframes[state.selected_curve_key].time_sec
+                var kf_v = state.curve_tracks[ci].keyframes[state.selected_curve_key].value
+                _ = state.curve_tracks[ci].drag_tangent_handle(
+                    state.selected_curve_key,
+                    state.drag_curve_handle == CURVE_HANDLE_OUT_TANGENT,
+                    t_val - kf_t,
+                    v_val - kf_v,
+                )
+        for ti in range(len(state.curve_tracks)):
+            if not state.curve_tracks[ti].muted:
+                state.curve_tracks[ti].draw_curve_editor(
+                    ui.draw_list,
+                    c_rect,
+                    state.duration_sec,
+                    state.selected_curve_key if ti == ci else -1,
+                )
+
     var ph_x = ruler_r.x + (state.playhead_sec / max(Float32(0.5), state.duration_sec)) * ruler_r.w
     ui.draw_list.add_line(ph_x, ruler_r.y, ph_x, rect.bottom(), Float32(1.8), theme.accent_primary)
     ui.draw_list.add_circle(ph_x, ruler_r.y + Float32(6.0), Float32(4.2), theme.accent_primary)

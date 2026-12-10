@@ -75,6 +75,7 @@ from flint.ui.animator import (
     UiTabIndicator,
 )
 from flint.ui.draw_list import UiDrawList
+from flint.studio.agent_director import DirectorGraph, agent_domain_names
 from flint.ui.icons import draw_studio_chevron, draw_studio_icon
 from flint.ui.theme import (
     ICON_CAMERA,
@@ -1724,3 +1725,57 @@ struct AgentMissionControlPanel(Copyable, Movable):
                 _draw_text_safe(dl, mono_slot, mono_font, _truncate_text(body, d_max_c), x + Float32(14.0), dy + Float32(5.0), Float32(10.0), theme.text_secondary)
                 if st.flip_score >= Float32(0.0):
                     _draw_text_safe(dl, mono_slot, mono_font, "FLIP=" + String(Float64(st.flip_score)), x + Float32(14.0), dy + Float32(20.0), Float32(10.0), theme.status_ok)
+
+
+def director_concurrency_badge(director: DirectorGraph) -> String:
+    """Formats a compact status badge describing concurrent running stages, domain locks, and HMAC auth."""
+    var running = director.running_stages()
+    var verified_count = 0
+    for i in range(len(director.sessions)):
+        if director.sessions[i].hmac_verified:
+            verified_count += 1
+    var locks = agent_domain_names(director.locked_domain_mask())
+    var auth_tag = "HMAC:" + String(verified_count) + "/" + String(len(director.sessions))
+    return (
+        "Active:"
+        + String(len(running))
+        + " Locks:["
+        + locks
+        + "] "
+        + auth_tag
+        + " Audit:"
+        + String(len(director.audit_log))
+    )
+
+
+def draw_authenticated_theatre_strip(
+    mut dl: UiDrawList,
+    font_slot: Int,
+    font: SdfFont,
+    theme: StudioTheme,
+    director: DirectorGraph,
+    x: Float32,
+    y: Float32,
+    w: Float32,
+    h: Float32 = 22.0,
+) -> Int:
+    """Draws a GPU SDF concurrent multi-agent domain-lock & HMAC verification status strip."""
+    var start = len(dl.prims)
+    if w < Float32(80.0) or h < Float32(14.0):
+        return 0
+    var running = director.running_stages()
+    var border_col = theme.status_ok if len(running) > 0 else theme.border_subtle
+    dl.add_glass_lens(
+        x, y, w, h,
+        rgba8_with_alpha(theme.l2_card, 210),
+        border_col,
+        Float32(5.0),
+        Float32(1.45),
+        Float32(0.02),
+        Float32(4.0),
+        Float32(0.0),
+    )
+    var badge = director_concurrency_badge(director)
+    var max_c = max(10, Int((w - Float32(16.0)) / Float32(6.0)))
+    _draw_text_mid(dl, font_slot, font, _truncate_text(badge, max_c), x + Float32(8.0), y, h, Float32(10.0), theme.text_primary)
+    return len(dl.prims) - start

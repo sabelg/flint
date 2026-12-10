@@ -27,8 +27,19 @@ from flint.platform.input import (
 from flint.render.font import SdfFont
 from flint.text.utf8 import decode_utf8, encode_utf8
 from flint.text.bidi import BIDI_AUTO, BIDI_LTR, resolve_bidi, reorder_line
+from flint.text.catalog import MessageCatalog
 from flint.text.shaper import ShapedGlyph
 from flint.text.rich_text import parse_rich, layout_rich, layout_rich_shaped, SPAN_BUTTON
+from flint.ui.liquid_glass import (
+    GlassActionButton,
+    GlassButton,
+    GlassMaterialParams,
+    GlassRangeSlider,
+    GlassSwitch,
+    GlassTabs,
+    draw_glass_surface,
+)
+from flint.ui.motion_kit import DirectionAwareTabs, DynamicIsland, ShiftCard
 from flint.ui.animator import (
     SpringConfig,
     UI_ANIM_INSTANT,
@@ -493,9 +504,10 @@ struct UiContext(Movable):
     var _popup_color: Vec3
     var _in_frame: Bool
     var _keyboard_capture: Bool
-    # Studio v2 Design System, Micro-Animation & CSS :focus-visible
+    # Studio v2 Design System, Micro-Animation, Localization & CSS :focus-visible
     var studio_theme: StudioTheme
     var animator: UiAnimator
+    var catalog: MessageCatalog
     var focus_visible: Bool
     var dock_style_v2: Bool
     # Deferred Universal Hover Tooltip Queue & Disabled Scope Stack
@@ -648,6 +660,7 @@ struct UiContext(Movable):
         self._keyboard_capture = False
         self.studio_theme = StudioTheme()
         self.animator = UiAnimator(UI_ANIM_NORMAL)
+        self.catalog = MessageCatalog("en")
         self.focus_visible = False
         self.dock_style_v2 = False
         self._tt_hover_id = 0
@@ -2057,6 +2070,21 @@ struct UiContext(Movable):
         if in_scroll and not scroll_flex:
             self.cached_rects[wid] = box_rect
             self.cached_rect_epochs[wid] = self.frame_epoch
+
+        if safe_st.glass_lens and box_rect.w > Float32(0.0) and box_rect.h > Float32(0.0):
+            self.draw_list.add_glass_lens(
+                box_rect.x,
+                box_rect.y,
+                box_rect.w,
+                box_rect.h,
+                safe_st.glass_tint_rgba,
+                UInt32(0x99EBF6FF),
+                safe_st.glass_radius_px,
+                safe_st.glass_ior,
+                safe_st.glass_dispersion,
+                safe_st.glass_blur_px,
+                safe_st.glass_smin_k,
+            )
 
         self.box_stack.append(
             _BoxScope(
@@ -5519,3 +5547,194 @@ struct UiContext(Movable):
             prev_x = cx
             prev_y = cy
         self.draw_list.add_circle(prev_x, prev_y, 2.2, line_color)
+
+    # ========================================================================
+    # Fluent/ICU Localization & GPU Liquid-Glass / MotionKit FlexTree Widgets
+    # ========================================================================
+
+    def set_locale(mut self, locale: String):
+        """Sets the active locale on `self.catalog`."""
+        self.catalog.set_locale(locale)
+
+    def tr(self, key: String, default_text: String = "") -> String:
+        """Resolves a localized UI string from `self.catalog`."""
+        if default_text.byte_length() > 0:
+            return self.catalog.message_or(key, default_text)
+        return self.catalog.message(key)
+
+    def tr_format(self, key: String, args: Dict[String, String]) -> String:
+        """Resolves & interpolates named `{var}` placeholders and inline ICU plurals."""
+        return self.catalog.format(key, args)
+
+    def tr_plural(
+        self,
+        key: String,
+        count: Int,
+        args: Dict[String, String] = Dict[String, String](),
+    ) -> String:
+        """Resolves a CLDR-pluralized UI string from `self.catalog`."""
+        return self.catalog.format_plural(key, count, args)
+
+    def begin_glass_box(
+        mut self,
+        id: String,
+        style: FlexStyle = FlexStyle.col(8.0, 12.0),
+        mat: GlassMaterialParams = GlassMaterialParams.frosted(),
+        corner_radius: Float32 = 14.0,
+        smin_k: Float32 = 0.0,
+    ):
+        """Opens a FlexTree-layouted container backed by a GPU `PRIM_GLASS_LENS` surface."""
+        var gst = style.with_glass(
+            mat.tint_rgba,
+            corner_radius,
+            mat.ior,
+            mat.dispersion,
+            Float32(max(2, mat.blur_radius_px * 2)),
+            smin_k,
+        )
+        self.begin_box(id, gst)
+
+    def glass_button(
+        mut self,
+        id: String,
+        mut btn: GlassButton,
+        width: Float32 = 132.0,
+        height: Float32 = 34.0,
+    ) -> Bool:
+        """Lays out a `GlassButton` inside the active `FlexTree` box and emits GPU `PRIM_GLASS_LENS`."""
+        var wid = self.widget_id(id)
+        var r = self._alloc_item_rect(wid, width, height)
+        self.last_item_id = wid
+        self.last_item_rect = r
+        var hovered = (not self.pointer_blocked) and r.contains(self.mouse_x, self.mouse_y)
+        var pressed = hovered and self.mouse_down_l
+        var clicked = hovered and self.mouse_released_l
+        btn.set_pointer(hovered, pressed)
+        btn.step(self.dt, self.animator.mode)
+        btn.render_rect(self.draw_list, self.studio_theme, r)
+        var lbl = btn.label
+        if lbl.byte_length() > 0:
+            var tw = self._measure_text(lbl, self.theme.font_size)
+            self._draw_text(
+                lbl,
+                r.x + (r.w - tw) * Float32(0.5),
+                r.y + (r.h - self.theme.font_size) * Float32(0.5),
+                self.theme.font_size,
+                self.studio_theme.text_primary,
+            )
+        return clicked
+
+    def glass_action_button(
+        mut self,
+        id: String,
+        mut btn: GlassActionButton,
+        width: Float32 = 148.0,
+        height: Float32 = 36.0,
+    ) -> Bool:
+        """Lays out a merging-droplet `GlassActionButton` in `FlexTree` and emits GPU `PRIM_GLASS_LENS`."""
+        var wid = self.widget_id(id)
+        var r = self._alloc_item_rect(wid, width, height)
+        self.last_item_id = wid
+        self.last_item_rect = r
+        var hovered = (not self.pointer_blocked) and r.contains(self.mouse_x, self.mouse_y)
+        var clicked = hovered and self.mouse_released_l
+        if clicked:
+            btn.trigger()
+        btn.step(self.dt, self.animator.mode)
+        btn.render_rect(self.draw_list, self.studio_theme, r)
+        return clicked
+
+    def glass_tabs(
+        mut self,
+        id: String,
+        mut tabs: GlassTabs,
+        width: Float32 = 240.0,
+        height: Float32 = 32.0,
+    ) -> Int:
+        """Lays out a velocity-stretching `GlassTabs` bar in `FlexTree` and emits GPU `PRIM_GLASS_LENS`."""
+        var wid = self.widget_id(id)
+        var r = self._alloc_item_rect(wid, width, height)
+        self.last_item_id = wid
+        self.last_item_rect = r
+        if (not self.pointer_blocked) and self.mouse_pressed_l and r.contains(self.mouse_x, self.mouse_y):
+            var rel = (self.mouse_x - r.x) / max(Float32(1.0), r.w)
+            tabs.select(Int(rel * Float32(tabs.tab_count)))
+        tabs.step(self.dt, self.animator.mode)
+        tabs.render_rect(self.draw_list, self.studio_theme, r)
+        return tabs.active_idx
+
+    def glass_switch(
+        mut self,
+        id: String,
+        mut sw: GlassSwitch,
+        width: Float32 = 52.0,
+        height: Float32 = 28.0,
+    ) -> Bool:
+        """Lays out a `GlassSwitch` in `FlexTree` and emits GPU `PRIM_GLASS_LENS`."""
+        var wid = self.widget_id(id)
+        var r = self._alloc_item_rect(wid, width, height)
+        self.last_item_id = wid
+        self.last_item_rect = r
+        var toggled = False
+        if (not self.pointer_blocked) and self.mouse_released_l and r.contains(self.mouse_x, self.mouse_y):
+            sw.toggle()
+            toggled = True
+        sw.step(self.dt, self.animator.mode)
+        sw.render_rect(self.draw_list, self.studio_theme, r)
+        return toggled
+
+    def glass_range_slider(
+        mut self,
+        id: String,
+        mut slider: GlassRangeSlider,
+        width: Float32 = 200.0,
+        height: Float32 = 28.0,
+    ) -> Float32:
+        """Lays out a `GlassRangeSlider` in `FlexTree` and emits GPU `PRIM_GLASS_LENS`."""
+        var wid = self.widget_id(id)
+        var r = self._alloc_item_rect(wid, width, height)
+        self.last_item_id = wid
+        self.last_item_rect = r
+        var hit = (not self.pointer_blocked) and r.contains(self.mouse_x, self.mouse_y)
+        if hit and self.mouse_down_l:
+            slider.set_holding(True)
+            slider.set_value((self.mouse_x - r.x) / max(Float32(1.0), r.w))
+        elif not self.mouse_down_l:
+            slider.set_holding(False)
+        slider.step(self.dt, self.animator.mode)
+        slider.render_rect(self.draw_list, self.studio_theme, r)
+        return slider.value_01
+
+    def motion_dynamic_island(
+        mut self,
+        id: String,
+        mut island: DynamicIsland,
+        width: Float32 = 260.0,
+        height: Float32 = 42.0,
+    ) -> RectF:
+        """Lays out a `DynamicIsland` inside `FlexTree` and renders via GPU `PRIM_GLASS_LENS`."""
+        var wid = self.widget_id(id)
+        var r = self._alloc_item_rect(wid, width, height)
+        self.last_item_id = wid
+        self.last_item_rect = r
+        island.step(self.dt, self.animator.mode)
+        island.render_rect(self.draw_list, self.studio_theme, r)
+        return r
+
+    def motion_shift_card(
+        mut self,
+        id: String,
+        mut card: ShiftCard,
+        width: Float32 = 240.0,
+        height: Float32 = 120.0,
+    ) -> Bool:
+        """Lays out a `ShiftCard` inside `FlexTree` with hover spring response."""
+        var wid = self.widget_id(id)
+        var r = self._alloc_item_rect(wid, width, height)
+        self.last_item_id = wid
+        self.last_item_rect = r
+        var hov = (not self.pointer_blocked) and r.contains(self.mouse_x, self.mouse_y)
+        card.set_hovered(hov)
+        card.step(self.dt, self.animator.mode)
+        card.render_rect(self.draw_list, self.studio_theme, r)
+        return hov and self.mouse_released_l

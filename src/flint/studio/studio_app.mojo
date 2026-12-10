@@ -477,7 +477,18 @@ from flint.studio.code_drawer import (
     CodeDrawer,
     CodeDrawerAction,
 )
-from flint.studio.viewport_transform import ViewportTransform
+from flint.studio.viewport_transform import (
+    OffscreenViewportTarget,
+    QuadViewLayout,
+    VP_PANE_PIP,
+    ViewportPaneDesc,
+    ViewportTransform,
+)
+from flint.studio.picking import (
+    MarqueeSelectionRect,
+    ViewportPickFeedback,
+    box_pick_ids,
+)
 from flint.studio.gizmo import (
     GIZMO_AXIS_NONE,
     GIZMO_AXIS_VIEW,
@@ -503,8 +514,10 @@ from flint.studio.gizmo import (
     gizmo_scale_drag,
     gizmo_uniform_scale_screen,
     gizmo_world_scale,
+    gizmo_world_scale_ortho,
     pick_gizmo_handle,
     project_world_to_viewport,
+    project_world_to_viewport_ortho,
     ray_axis_closest_param,
     ray_plane_hit,
     snap_angle_deg,
@@ -2535,6 +2548,10 @@ struct FlintStudioState(Movable):
     var code_build_deadline: Float64
     var show_grid_overlay: Bool
     var cam_ortho: Bool
+    var cam_ortho_half_height: Float32
+    var quad_view: QuadViewLayout
+    var offscreen_viewport: OffscreenViewportTarget
+    var pick_feedback: ViewportPickFeedback
     var gallery_play_hud_active: Bool
     var _last_screen_w: Float32
     var _last_screen_h: Float32
@@ -2780,6 +2797,10 @@ struct FlintStudioState(Movable):
         self.code_build_deadline = 0.0
         self.show_grid_overlay = True
         self.cam_ortho = False
+        self.cam_ortho_half_height = Float32(6.0)
+        self.quad_view = QuadViewLayout()
+        self.offscreen_viewport = OffscreenViewportTarget(0)
+        self.pick_feedback = ViewportPickFeedback()
         self.gallery_play_hud_active = False
         self._last_screen_w = Float32(max(320, width))
         self._last_screen_h = Float32(max(240, height))
@@ -11348,9 +11369,16 @@ struct FlintStudioState(Movable):
             var gt = self.app.world.get_ptr[GlobalTransform](self.resolve_entity(i))
             if gt:
                 p = gt.value()[unsafe_offset=0].translation
-            var sp = project_world_to_viewport(
-                p, Float32(0.0), Float32(0.0), vx.proj_phys_w(), vx.proj_phys_h(),
-                self.cam_pos, self.cam_fwd, self.cam_right, self.cam_up, self.fov_y_deg,
+            var sp = (
+                project_world_to_viewport_ortho(
+                    p, Float32(0.0), Float32(0.0), vx.proj_phys_w(), vx.proj_phys_h(),
+                    self.cam_pos, self.cam_fwd, self.cam_right, self.cam_up, self.cam_ortho_half_height,
+                )
+                if self.cam_ortho
+                else project_world_to_viewport(
+                    p, Float32(0.0), Float32(0.0), vx.proj_phys_w(), vx.proj_phys_h(),
+                    self.cam_pos, self.cam_fwd, self.cam_right, self.cam_up, self.fov_y_deg,
+                )
             )
             if sp[3] and sp[0] >= lx and sp[0] <= hx and sp[1] >= ly and sp[1] <= hy:
                 out.append(i)
@@ -11430,10 +11458,83 @@ struct FlintStudioState(Movable):
         return (any, lo, hi)
 
     def toggle_ortho_camera(mut self):
-        """The renderer has no orthographic path yet: say so instead of flipping a flag that changes
-        nothing on screen."""
-        self.cam_ortho = False
-        self.push_toast("Orthographic view is not supported by the renderer yet", 1, 3.0)
+        """Toggles real Reverse-Z orthographic projection (`cam_ortho`) and syncs offscreen viewport panes."""
+        self.cam_ortho = not self.cam_ortho
+        if self.cam_ortho:
+            var dist = max(Float32(1.0), (self.cam_pos - self.cam_target).length())
+            self.cam_ortho_half_height = max(Float32(1.0), dist * Float32(0.45))
+            self.quad_view.ortho_half_height = self.cam_ortho_half_height
+        self.sync_offscreen_viewports()
+        self.push_toast(
+            "Camera: Orthographic" if self.cam_ortho else "Camera: Perspective",
+            TOAST_INFO,
+            2.0,
+        )
+
+    def toggle_quad_view(mut self):
+        """Toggles 2x2 Quad-View (Perspective + Top/Front/Right Orthographic offscreen panes)."""
+        self.quad_view.enabled = not self.quad_view.enabled
+        self.sync_offscreen_viewports()
+        self.push_toast(
+            "Viewport: Quad-View (Persp/Top/Front/Right)" if self.quad_view.enabled else "Viewport: Single",
+            TOAST_INFO,
+            2.0,
+        )
+
+    def set_pip_viewport(
+        mut self,
+        enabled: Bool,
+        cam_pos: Vec3 = Vec3(0.0, 2.5, 6.0),
+        cam_target: Vec3 = Vec3(0.0, 0.5, 0.0),
+        fov_y_deg: Float32 = 50.0,
+        label: String = "Camera PiP",
+    ):
+        """Enables or disables an offscreen Picture-in-Picture (PiP) sub-viewport camera preview."""
+        self.quad_view.configure_pip(enabled, cam_pos, cam_target, fov_y_deg, label)
+        self.sync_offscreen_viewports()
+
+    def sync_offscreen_viewports(mut self):
+        """Synchronizes panel-scoped offscreen viewport targets & Quad-View/PiP panes (zero shoulder_offset overdraw)."""
+        var panel = self.viewport_xf.panel
+        if panel.w <= Float32(1.0) or panel.h <= Float32(1.0):
+            panel = RectF(0.0, 0.0, self._last_screen_w, self._last_screen_h)
+        _ = self.offscreen_viewport.resize_if_needed(panel, self.viewport_xf.ui_scale)
+        self.quad_view.focus_target = self.cam_target
+        self.quad_view.ortho_half_height = self.cam_ortho_half_height
+        self.quad_view.sync_layout(
+            panel,
+            self.viewport_xf.ui_scale,
+            self.cam_pos,
+            self.cam_fwd,
+            self.cam_right,
+            self.cam_up,
+            self.fov_y_deg,
+            self.near_z,
+            Float32(1000.0),
+            self.cam_ortho,
+        )
+
+    def box_pick_entities_visbuffer(
+        mut self,
+        rect: MarqueeSelectionRect,
+        vis_w0: List[UInt32],
+        vis_w1: List[UInt32],
+        buf_w: Int,
+        buf_h: Int,
+        instance_to_entity: List[Int] = List[Int](),
+    ) -> List[Int]:
+        """Marquee box-pick directly against a GPU VisBuffer, filtering locked/hidden entities and updating selection."""
+        var excluded = List[Int]()
+        for i in range(len(self.entities)):
+            if not self.is_alive_id(i) or self.entities[i].locked or not self.entities[i].visible:
+                excluded.append(i)
+        var hits = box_pick_ids(rect, vis_w0, vis_w1, buf_w, buf_h, instance_to_entity, excluded)
+        if not rect.additive and not rect.toggle:
+            self.clear_selection()
+        for k in range(len(hits)):
+            if self.is_alive_id(hits[k]):
+                self.select_entity(hits[k], multi_select=True, add_only=not rect.toggle)
+        return hits^
 
     def capture_selected_transforms(self) -> List[SelectedTransformSnap]:
         var top_ids = self._top_level_selected_ids()

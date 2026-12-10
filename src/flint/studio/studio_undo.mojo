@@ -12,6 +12,7 @@ Standalone undo/redo subsystem extracted from `studio_app.mojo` (zero dependency
 """
 from std.collections import Dict
 from std.math import min
+from std.memory import bitcast
 from flint.core.lz4 import lz4_pack, lz4_packed_raw_size
 from flint.core.math import Quat, Vec3
 from flint.core.serial import BlobReader, BlobWriter, fourcc
@@ -21,8 +22,14 @@ from flint.net.coop_oplog import (
     CoopOp,
     CoopOpLog,
     CoopPeerPresence,
+    EDLT_OP_DESPAWN,
+    EDLT_OP_ENV_PATCH,
     EDLT_OP_PATCH_MATERIAL,
+    EDLT_OP_PATCH_META,
     EDLT_OP_PATCH_TRANSFORM,
+    EDLT_OP_REPARENT,
+    EDLT_OP_SPAWN,
+    EDLT_OP_TWEAK_SET,
     EDLT_V2_MTU_BYTES,
     EDLT_V2_VERSION,
     FIELD_MASK_MAT_ALL,
@@ -38,8 +45,8 @@ from flint.net.coop_oplog import (
     encode_transform_payload,
 )
 from flint.render.plugin import MaterialOverrideComponent, MeshRendererComponent
-from flint.scene.transform_hierarchy import LocalTransform, SerializableComponent
-from flint.studio.studio_scene_io import StudioArtEnvState, _copy_str_u64_dict
+from flint.scene.transform_hierarchy import LocalTransform, SerializableComponent, clear_parent, set_parent
+from flint.studio.studio_scene_io import IncrementalAutosaveJournal, StudioArtEnvState, _copy_str_u64_dict
 
 comptime TX_SPAWN_ENTITY: Int = 1
 comptime TX_DESPAWN_ENTITY: Int = 2
@@ -427,8 +434,65 @@ def capture_edlt_v2_material_op(
     )
 
 
+def encode_tweak_payload(key: String, val: Float32) -> List[UInt8]:
+    """Packs `(key, val)` matching `CoopOpLog`'s `EDLT_OP_TWEAK_SET` wire format (`u16 len + utf8 + f32`)."""
+    var kb = key.as_bytes()
+    var klen = len(kb)
+    var out = List[UInt8](capacity=2 + klen + 4)
+    out.append(UInt8(klen & 0xFF))
+    out.append(UInt8((klen >> 8) & 0xFF))
+    for i in range(klen):
+        out.append(kb[i])
+    var bits = bitcast[DType.uint32](val)
+    out.append(UInt8(bits & 0xFF))
+    out.append(UInt8((bits >> 8) & 0xFF))
+    out.append(UInt8((bits >> 16) & 0xFF))
+    out.append(UInt8((bits >> 24) & 0xFF))
+    return out^
+
+
+def decode_tweak_payload(payload: List[UInt8]) -> Tuple[Bool, String, Float32]:
+    if len(payload) < 6:
+        return (False, "", Float32(0.0))
+    var klen = Int(UInt16(payload[0]) | (UInt16(payload[1]) << 8))
+    if len(payload) < 2 + klen + 4:
+        return (False, "", Float32(0.0))
+    var kb = List[UInt8](capacity=klen)
+    for i in range(klen):
+        kb.append(payload[2 + i])
+    var off = 2 + klen
+    var bits = (
+        UInt32(payload[off])
+        | (UInt32(payload[off + 1]) << 8)
+        | (UInt32(payload[off + 2]) << 16)
+        | (UInt32(payload[off + 3]) << 24)
+    )
+    return (True, String(unsafe_from_utf8=kb), bitcast[DType.float32](bits))
+
+
+def _str_to_utf8_bytes(s: String) -> List[UInt8]:
+    var sb = s.as_bytes()
+    var out = List[UInt8](capacity=len(sb))
+    for i in range(len(sb)):
+        out.append(sb[i])
+    return out^
+
+
 def apply_coop_edlt_v2_to_world(mut world: World, e: Entity, op: CoopOp) -> Bool:
-    """Applies a causal `EDLT` v2 transform or material op directly into a live Studio ECS `World`."""
+    """Applies a causal `EDLT` v2 op directly into a live Studio ECS `World`."""
+    if op.op_kind == EDLT_OP_SPAWN:
+        if not e.valid() or not world.is_alive(e):
+            return False
+        if len(op.payload) >= 40:
+            var dec = decode_transform_payload(op.payload)
+            if dec[0]:
+                _ = world.insert[LocalTransform](e, LocalTransform(dec[1], dec[2], dec[3]))
+        return True
+    if op.op_kind == EDLT_OP_DESPAWN:
+        if e.valid() and world.is_alive(e):
+            _ = world.despawn(e)
+            return True
+        return False
     if not e.valid() or not world.is_alive(e):
         return False
     if op.op_kind == EDLT_OP_PATCH_TRANSFORM:
@@ -451,15 +515,22 @@ def apply_coop_edlt_v2_to_world(mut world: World, e: Entity, op: CoopOp) -> Bool
         mat.enabled = True
         _ = world.insert[MaterialOverrideComponent](e, mat^)
         return True
+    if op.op_kind == EDLT_OP_PATCH_META or op.op_kind == EDLT_OP_ENV_PATCH or op.op_kind == EDLT_OP_TWEAK_SET:
+        return True
     return False
 
 
 struct StudioCoopBridge(Movable):
-    """Live causal `EDLT` v2 co-editing controller bridging `CoopOpLog`, per-peer selective undo,
-    MTU-batched op replication, ECS `World` application, and 20 Hz `CoopPeerPresence` cursors."""
+    """Live causal `EDLT` v2 co-editing controller bridging all 8 `EDLT` v2 ops across
+    `CoopOpLog`, per-peer selective undo, MTU-batched replication, ECS `World` application,
+    incremental delta autosave framing (`FLAD`), and 20 Hz `CoopPeerPresence` cursors."""
     var oplog: CoopOpLog
     var coop_to_entity: Dict[UInt64, UInt64]
     var entity_to_coop: Dict[UInt64, UInt64]
+    var entity_meta_names: Dict[UInt64, String]
+    var synced_tweaks: Dict[String, Float32]
+    var latest_env_patch: String
+    var autosave_journal: IncrementalAutosaveJournal
     var remote_peers: List[CoopPeerPresence]
     var outbound_ops: List[CoopOp]
     var batches_sent: Int
@@ -469,6 +540,10 @@ struct StudioCoopBridge(Movable):
         self.oplog = CoopOpLog(peer_id, actor_kind)
         self.coop_to_entity = Dict[UInt64, UInt64]()
         self.entity_to_coop = Dict[UInt64, UInt64]()
+        self.entity_meta_names = Dict[UInt64, String]()
+        self.synced_tweaks = Dict[String, Float32]()
+        self.latest_env_patch = String("")
+        self.autosave_journal = IncrementalAutosaveJournal()
         self.remote_peers = List[CoopPeerPresence]()
         self.outbound_ops = List[CoopOp]()
         self.batches_sent = 0
@@ -563,6 +638,193 @@ struct StudioCoopBridge(Movable):
         undo_stack.append(tx^)
         return (True, cap[1].copy())
 
+    def record_spawn_edit(
+        mut self,
+        world: World,
+        e: Entity,
+        physical_ms: UInt64,
+        mut undo_stack: List[EditorTransaction],
+        label: String = "Coop Spawn",
+    ) -> Tuple[Bool, CoopOp]:
+        """Records an `EDLT_OP_SPAWN` op with initial `LocalTransform`, inverse `DESPAWN`, and outbound queue."""
+        if not e.valid() or not world.is_alive(e):
+            return (False, CoopOp())
+        var cid = self.ensure_coop_id(e)
+        var tp = world.get_ptr[LocalTransform](e)
+        var pos = tp.value()[unsafe_offset=0].translation if tp else Vec3()
+        var rot = tp.value()[unsafe_offset=0].rotation if tp else Quat.identity()
+        var scale = tp.value()[unsafe_offset=0].scale if tp else Vec3(1.0, 1.0, 1.0)
+        var before_hlc = self.oplog.clock
+        var before_op = CoopOp(before_hlc, EDLT_OP_DESPAWN, self.oplog.actor_kind, cid, 0, 0, List[UInt8]())
+        var ts = self.oplog.clock.tick_local(physical_ms)
+        var after_op = CoopOp(
+            ts,
+            EDLT_OP_SPAWN,
+            self.oplog.actor_kind,
+            cid,
+            0,
+            FIELD_MASK_TRANSFORM_ALL,
+            encode_transform_payload(pos, rot, scale),
+        )
+        _ = self.oplog.apply_op(after_op, physical_ms)
+        self.outbound_ops.append(after_op.copy())
+        var tx = EditorTransaction(TX_SPAWN_ENTITY, Int(e.index), label)
+        tx.is_entity_delta = True
+        stamp_transaction_hlc(tx, ts, cid, before_op, after_op)
+        undo_stack.append(tx^)
+        return (True, after_op^)
+
+    def record_despawn_edit(
+        mut self,
+        world: World,
+        e: Entity,
+        physical_ms: UInt64,
+        mut undo_stack: List[EditorTransaction],
+        label: String = "Coop Despawn",
+    ) -> Tuple[Bool, CoopOp]:
+        """Records an `EDLT_OP_DESPAWN` tombstone op with inverse `SPAWN` payload for selective undo."""
+        var cid = self.ensure_coop_id(e)
+        var tp = world.get_ptr[LocalTransform](e) if (e.valid() and world.is_alive(e)) else None
+        var pos = tp.value()[unsafe_offset=0].translation if tp else Vec3()
+        var rot = tp.value()[unsafe_offset=0].rotation if tp else Quat.identity()
+        var scale = tp.value()[unsafe_offset=0].scale if tp else Vec3(1.0, 1.0, 1.0)
+        var before_hlc = self.oplog.clock
+        var before_op = CoopOp(
+            before_hlc,
+            EDLT_OP_SPAWN,
+            self.oplog.actor_kind,
+            cid,
+            0,
+            FIELD_MASK_TRANSFORM_ALL,
+            encode_transform_payload(pos, rot, scale),
+        )
+        var ts = self.oplog.clock.tick_local(physical_ms)
+        var after_op = CoopOp(ts, EDLT_OP_DESPAWN, self.oplog.actor_kind, cid, 0, 0, List[UInt8]())
+        _ = self.oplog.apply_op(after_op, physical_ms)
+        self.outbound_ops.append(after_op.copy())
+        var tx = EditorTransaction(TX_DESPAWN_ENTITY, Int(e.index), label)
+        tx.is_entity_delta = True
+        stamp_transaction_hlc(tx, ts, cid, before_op, after_op)
+        undo_stack.append(tx^)
+        return (True, after_op^)
+
+    def record_reparent_edit(
+        mut self,
+        e: Entity,
+        new_parent_coop_id: UInt64,
+        prev_parent_coop_id: UInt64,
+        physical_ms: UInt64,
+        mut undo_stack: List[EditorTransaction],
+        label: String = "Coop Reparent",
+    ) -> Tuple[Bool, CoopOp]:
+        """Records a cycle-safe `EDLT_OP_REPARENT` op into `CoopOpLog` and queues for replication."""
+        var cid = self.ensure_coop_id(e)
+        var before_hlc = self.oplog.clock
+        var before_op = CoopOp(
+            before_hlc, EDLT_OP_REPARENT, self.oplog.actor_kind, cid, prev_parent_coop_id, 0, List[UInt8]()
+        )
+        var ts = self.oplog.clock.tick_local(physical_ms)
+        var after_op = CoopOp(
+            ts, EDLT_OP_REPARENT, self.oplog.actor_kind, cid, new_parent_coop_id, 0, List[UInt8]()
+        )
+        _ = self.oplog.apply_op(after_op, physical_ms)
+        self.outbound_ops.append(after_op.copy())
+        var tx = EditorTransaction(TX_REPARENT_ENTITY, Int(e.index), label)
+        tx.is_entity_delta = True
+        stamp_transaction_hlc(tx, ts, cid, before_op, after_op)
+        undo_stack.append(tx^)
+        return (True, after_op^)
+
+    def record_meta_edit(
+        mut self,
+        e: Entity,
+        prev_name: String,
+        new_name: String,
+        physical_ms: UInt64,
+        mut undo_stack: List[EditorTransaction],
+        label: String = "Coop Rename",
+    ) -> Tuple[Bool, CoopOp]:
+        """Records an `EDLT_OP_PATCH_META` entity name/metadata edit."""
+        var cid = self.ensure_coop_id(e)
+        var before_hlc = self.oplog.clock
+        var before_op = CoopOp(
+            before_hlc, EDLT_OP_PATCH_META, self.oplog.actor_kind, cid, 0, 0, _str_to_utf8_bytes(prev_name)
+        )
+        var ts = self.oplog.clock.tick_local(physical_ms)
+        var after_op = CoopOp(
+            ts, EDLT_OP_PATCH_META, self.oplog.actor_kind, cid, 0, 0, _str_to_utf8_bytes(new_name)
+        )
+        _ = self.oplog.apply_op(after_op, physical_ms)
+        self.entity_meta_names[cid] = new_name
+        self.outbound_ops.append(after_op.copy())
+        var tx = EditorTransaction(TX_PATCH_ENTITY, Int(e.index), label)
+        tx.is_entity_delta = True
+        stamp_transaction_hlc(tx, ts, cid, before_op, after_op)
+        undo_stack.append(tx^)
+        return (True, after_op^)
+
+    def record_env_patch(
+        mut self,
+        prev_env_json: String,
+        new_env_json: String,
+        physical_ms: UInt64,
+        mut undo_stack: List[EditorTransaction],
+        label: String = "Coop Env",
+    ) -> Tuple[Bool, CoopOp]:
+        """Records an `EDLT_OP_ENV_PATCH` lighting/mood/post-FX patch."""
+        var before_hlc = self.oplog.clock
+        var before_op = CoopOp(
+            before_hlc, EDLT_OP_ENV_PATCH, self.oplog.actor_kind, 0, 0, 0, _str_to_utf8_bytes(prev_env_json)
+        )
+        var ts = self.oplog.clock.tick_local(physical_ms)
+        var after_op = CoopOp(
+            ts, EDLT_OP_ENV_PATCH, self.oplog.actor_kind, 0, 0, 0, _str_to_utf8_bytes(new_env_json)
+        )
+        _ = self.oplog.apply_op(after_op, physical_ms)
+        self.latest_env_patch = new_env_json
+        self.outbound_ops.append(after_op.copy())
+        var tx = EditorTransaction(TX_PATCH_ENTITY, 0, label)
+        tx.is_entity_delta = True
+        stamp_transaction_hlc(tx, ts, 0, before_op, after_op)
+        undo_stack.append(tx^)
+        return (True, after_op^)
+
+    def record_tweak_set(
+        mut self,
+        key: String,
+        prev_val: Float32,
+        new_val: Float32,
+        physical_ms: UInt64,
+        mut undo_stack: List[EditorTransaction],
+        label: String = "Coop Tweak",
+    ) -> Tuple[Bool, CoopOp]:
+        """Records an `EDLT_OP_TWEAK_SET` live F6 TweakPanel scalar change."""
+        var before_hlc = self.oplog.clock
+        var before_op = CoopOp(
+            before_hlc, EDLT_OP_TWEAK_SET, self.oplog.actor_kind, 0, 0, 0, encode_tweak_payload(key, prev_val)
+        )
+        var ts = self.oplog.clock.tick_local(physical_ms)
+        var after_op = CoopOp(
+            ts, EDLT_OP_TWEAK_SET, self.oplog.actor_kind, 0, 0, 0, encode_tweak_payload(key, new_val)
+        )
+        _ = self.oplog.apply_op(after_op, physical_ms)
+        self.synced_tweaks[key] = new_val
+        self.outbound_ops.append(after_op.copy())
+        var tx = EditorTransaction(TX_PATCH_ENTITY, 0, label)
+        tx.is_entity_delta = True
+        stamp_transaction_hlc(tx, ts, 0, before_op, after_op)
+        undo_stack.append(tx^)
+        return (True, after_op^)
+
+    def flush_incremental_autosave(mut self) -> UInt64:
+        """Encodes pending ops as an integrity-checked `FLAD` incremental delta autosave frame."""
+        if len(self.outbound_ops) == 0:
+            return UInt64(0)
+        var enc = encode_edlt_v2_batch(self.outbound_ops, 65536)
+        if enc[1] <= 0:
+            return UInt64(0)
+        return self.autosave_journal.append_delta_batch(enc[0])
+
     def selective_undo_local(
         mut self,
         mut world: World,
@@ -609,7 +871,7 @@ struct StudioCoopBridge(Movable):
     def ingest_remote_batch(
         mut self, mut world: World, batch_bytes: List[UInt8], physical_ms: UInt64
     ) -> Int:
-        """Decodes a remote `EDLT` v2 batch, merges into `CoopOpLog`, and applies to ECS `World`."""
+        """Decodes a remote `EDLT` v2 batch (all 8 op kinds), merges into `CoopOpLog`, and applies to ECS `World`."""
         var dec = decode_edlt_v2_batch(batch_bytes)
         if len(dec) == 0:
             return 0
@@ -619,42 +881,96 @@ struct StudioCoopBridge(Movable):
             if not self.oplog.apply_op(op, physical_ms):
                 continue
             self.remote_ops_applied += 1
+
+            if op.op_kind == EDLT_OP_ENV_PATCH:
+                var eb = self.oplog.env_patch_blob.copy()
+                self.latest_env_patch = String(unsafe_from_utf8=eb) if len(eb) > 0 else String("")
+                applied += 1
+                continue
+
+            if op.op_kind == EDLT_OP_TWEAK_SET:
+                var tw = decode_tweak_payload(op.payload)
+                if tw[0]:
+                    # Sync winning LWW value from oplog
+                    var win_val = tw[2]
+                    for ti in range(len(self.oplog.tweaks_keys)):
+                        if self.oplog.tweaks_keys[ti] == tw[1]:
+                            win_val = self.oplog.tweaks_vals[ti]
+                            break
+                    self.synced_tweaks[tw[1]] = win_val
+                    applied += 1
+                continue
+
+            var st = self.oplog.get_entity(op.entity_id)
+            if not st[0]:
+                continue
+
+            if op.op_kind == EDLT_OP_SPAWN:
+                var existing = self.coop_to_entity.get(op.entity_id)
+                var e = Entity.from_bits(existing.value()) if existing else Entity()
+                if (not e.valid()) or (not world.is_alive(e)):
+                    if st[1].alive:
+                        e = world.spawn()
+                        self.bind_entity(e, op.entity_id)
+                if e.valid() and world.is_alive(e):
+                    _ = world.insert[LocalTransform](e, LocalTransform(st[1].pos, st[1].rot, st[1].scale))
+                    applied += 1
+                continue
+
             var target_bits = self.coop_to_entity.get(op.entity_id)
-            if target_bits:
-                var e = Entity.from_bits(target_bits.value())
-                # Apply the winning LWW state from oplog rather than raw out-of-order op
-                var st = self.oplog.get_entity(op.entity_id)
-                if st[0]:
-                    if op.op_kind == EDLT_OP_PATCH_TRANSFORM:
-                        var win_op = CoopOp(
-                            st[1].transform_hlc,
-                            EDLT_OP_PATCH_TRANSFORM,
-                            op.actor_kind,
-                            op.entity_id,
-                            0,
-                            FIELD_MASK_TRANSFORM_ALL,
-                            encode_transform_payload(st[1].pos, st[1].rot, st[1].scale),
-                        )
-                        if apply_coop_edlt_v2_to_world(world, e, win_op):
-                            applied += 1
-                    elif op.op_kind == EDLT_OP_PATCH_MATERIAL:
-                        var win_op = CoopOp(
-                            st[1].material_hlc,
-                            EDLT_OP_PATCH_MATERIAL,
-                            op.actor_kind,
-                            op.entity_id,
-                            0,
-                            FIELD_MASK_MAT_ALL,
-                            encode_material_payload(
-                                st[1].base_color,
-                                st[1].roughness,
-                                st[1].metallic,
-                                st[1].emissive,
-                                st[1].opacity,
-                            ),
-                        )
-                        if apply_coop_edlt_v2_to_world(world, e, win_op):
-                            applied += 1
+            if not target_bits:
+                continue
+            var e = Entity.from_bits(target_bits.value())
+
+            if op.op_kind == EDLT_OP_DESPAWN:
+                if not st[1].alive and e.valid() and world.is_alive(e):
+                    _ = world.despawn(e)
+                    applied += 1
+            elif op.op_kind == EDLT_OP_REPARENT:
+                if e.valid() and world.is_alive(e):
+                    if st[1].parent_id == 0:
+                        _ = clear_parent(world, e)
+                        applied += 1
+                    else:
+                        var pbits = self.coop_to_entity.get(st[1].parent_id)
+                        if pbits:
+                            var pe = Entity.from_bits(pbits.value())
+                            if pe.valid() and world.is_alive(pe):
+                                _ = set_parent(world, e, pe)
+                                applied += 1
+            elif op.op_kind == EDLT_OP_PATCH_META:
+                self.entity_meta_names[op.entity_id] = st[1].meta_name
+                applied += 1
+            elif op.op_kind == EDLT_OP_PATCH_TRANSFORM:
+                var win_op = CoopOp(
+                    st[1].transform_hlc,
+                    EDLT_OP_PATCH_TRANSFORM,
+                    op.actor_kind,
+                    op.entity_id,
+                    0,
+                    FIELD_MASK_TRANSFORM_ALL,
+                    encode_transform_payload(st[1].pos, st[1].rot, st[1].scale),
+                )
+                if apply_coop_edlt_v2_to_world(world, e, win_op):
+                    applied += 1
+            elif op.op_kind == EDLT_OP_PATCH_MATERIAL:
+                var win_op = CoopOp(
+                    st[1].material_hlc,
+                    EDLT_OP_PATCH_MATERIAL,
+                    op.actor_kind,
+                    op.entity_id,
+                    0,
+                    FIELD_MASK_MAT_ALL,
+                    encode_material_payload(
+                        st[1].base_color,
+                        st[1].roughness,
+                        st[1].metallic,
+                        st[1].emissive,
+                        st[1].opacity,
+                    ),
+                )
+                if apply_coop_edlt_v2_to_world(world, e, win_op):
+                    applied += 1
         return applied
 
     def upsert_remote_presence(mut self, presence: CoopPeerPresence):

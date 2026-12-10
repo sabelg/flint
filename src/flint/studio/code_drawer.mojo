@@ -12,8 +12,10 @@ CPU SIMD rasterizer). Integrates:
 - Collapsible Problems strip (`ProblemStore`) with click-to-jump & `[Ask Agent]`
 - Live `[Build & Hot-Reload]` status pill with `PRIM_ARC` progress spinner & error badge
 """
-from std.collections import List
+from std.collections import Dict, List
 from std.math import max, min
+from flint.assets.json import JsonDocument, parse_json
+from flint.assets.json_write import json_quote
 from flint.devtools.diff_view import (
     DIFF_ROW_HEADER,
     DIFF_ROW_NEW,
@@ -41,6 +43,9 @@ from flint.devtools.mojo_highlight import (
 )
 from flint.devtools.problems import (
     DIAG_ERROR,
+    DIAG_HINT,
+    DIAG_INFO,
+    DIAG_SRC_LSP,
     DIAG_WARNING,
     Diagnostic,
     ProblemFilter,
@@ -262,6 +267,336 @@ struct CodeDrawerAction(Copyable, Movable):
         self.message = ""
 
 
+def _path_to_file_uri(path: String) -> String:
+    if path.startswith("file://"):
+        return path
+    if path.startswith("/"):
+        return "file://" + path
+    return "file:///" + path
+
+
+def _file_uri_to_path(uri: String) -> String:
+    if uri.startswith("file://"):
+        return String(uri[byte=7 : uri.byte_length()])
+    return uri
+
+
+def lsp_frame_jsonrpc(body: String) -> String:
+    """Wraps a JSON-RPC 2.0 body in a standard LSP `Content-Length` header frame."""
+    return "Content-Length: " + String(body.byte_length()) + "\r\n\r\n" + body
+
+
+struct LspCompletionItem(Copyable, Movable):
+    """Single completion suggestion returned by `textDocument/completion`."""
+    var label: String
+    var detail: String
+    var insert_text: String
+    var kind: Int
+
+    def __init__(out self, label: String = "", detail: String = "", insert_text: String = "", kind: Int = 1):
+        self.label = label
+        self.detail = detail
+        self.insert_text = insert_text if insert_text.byte_length() > 0 else label
+        self.kind = kind
+
+
+@fieldwise_init
+struct LspHoverResult(Copyable, Movable):
+    """Hover documentation payload returned by `textDocument/hover`."""
+    var valid: Bool
+    var contents: String
+    var line: Int
+    var col: Int
+
+    def __init__(out self):
+        self.valid = False
+        self.contents = ""
+        self.line = 0
+        self.col = 0
+
+
+struct LspClient(Movable):
+    """Pure-Mojo JSON-RPC 2.0 LSP client for `mojo-lsp-server` wired directly into `CodeDrawer`.
+
+    Supports `initialize`, `textDocument/didOpen`, `textDocument/didChange`,
+    `textDocument/completion`, `textDocument/hover`, and `textDocument/publishDiagnostics`
+    parsing into `ProblemStore` (`DIAG_SRC_LSP`) without modal CPU IDE windows.
+    """
+    var server_command: String
+    var root_uri: String
+    var initialized: Bool
+    var next_request_id: Int
+    var doc_versions: Dict[String, Int]
+    var outbound_queue: List[String]
+    var rx_buffer: List[UInt8]
+    var pending_methods: Dict[Int, String]
+    var last_completions: List[LspCompletionItem]
+    var last_hover: LspHoverResult
+    var diagnostics_received: Int
+    var messages_parsed: Int
+
+    def __init__(out self, server_command: String = "mojo-lsp-server"):
+        self.server_command = server_command
+        self.root_uri = ""
+        self.initialized = False
+        self.next_request_id = 1
+        self.doc_versions = Dict[String, Int]()
+        self.outbound_queue = List[String]()
+        self.rx_buffer = List[UInt8]()
+        self.pending_methods = Dict[Int, String]()
+        self.last_completions = List[LspCompletionItem]()
+        self.last_hover = LspHoverResult()
+        self.diagnostics_received = 0
+        self.messages_parsed = 0
+
+    def _alloc_id(mut self, method: String) -> Int:
+        var rid = self.next_request_id
+        self.next_request_id += 1
+        self.pending_methods[rid] = method
+        return rid
+
+    def send_initialize(mut self, root_path: String) -> Int:
+        """Queues LSP `initialize` request for `mojo-lsp-server`."""
+        self.root_uri = _path_to_file_uri(root_path)
+        var rid = self._alloc_id("initialize")
+        var body = (
+            '{"jsonrpc":"2.0","id":'
+            + String(rid)
+            + ',"method":"initialize","params":{"processId":null,"rootUri":'
+            + json_quote(self.root_uri)
+            + ',"capabilities":{"textDocument":{"publishDiagnostics":{"relatedInformation":true},'
+            + '"completion":{"completionItem":{"snippetSupport":false}},'
+            + '"hover":{"contentFormat":["markdown","plaintext"]}}}}}'
+        )
+        self.outbound_queue.append(lsp_frame_jsonrpc(body))
+        return rid
+
+    def send_did_open(mut self, path: String, text: String, language_id: String = "mojo"):
+        """Queues `textDocument/didOpen` notification."""
+        var uri = _path_to_file_uri(path)
+        self.doc_versions[uri] = 1
+        var body = (
+            '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":'
+            + json_quote(uri)
+            + ',"languageId":'
+            + json_quote(language_id)
+            + ',"version":1,"text":'
+            + json_quote(text)
+            + "}}}"
+        )
+        self.outbound_queue.append(lsp_frame_jsonrpc(body))
+
+    def send_did_change(mut self, path: String, text: String):
+        """Queues `textDocument/didChange` full-document sync notification."""
+        var uri = _path_to_file_uri(path)
+        var prev = self.doc_versions.get(uri)
+        var next_ver = (prev.value() + 1) if prev else 1
+        self.doc_versions[uri] = next_ver
+        var body = (
+            '{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":'
+            + json_quote(uri)
+            + ',"version":'
+            + String(next_ver)
+            + '},"contentChanges":[{"text":'
+            + json_quote(text)
+            + "}]}}"
+        )
+        self.outbound_queue.append(lsp_frame_jsonrpc(body))
+
+    def send_completion(mut self, path: String, line_0based: Int, col_0based: Int) -> Int:
+        """Queues `textDocument/completion` request at 0-based `(line, character)`."""
+        var rid = self._alloc_id("textDocument/completion")
+        var uri = _path_to_file_uri(path)
+        var body = (
+            '{"jsonrpc":"2.0","id":'
+            + String(rid)
+            + ',"method":"textDocument/completion","params":{"textDocument":{"uri":'
+            + json_quote(uri)
+            + '},"position":{"line":'
+            + String(max(0, line_0based))
+            + ',"character":'
+            + String(max(0, col_0based))
+            + "}}}"
+        )
+        self.outbound_queue.append(lsp_frame_jsonrpc(body))
+        return rid
+
+    def send_hover(mut self, path: String, line_0based: Int, col_0based: Int) -> Int:
+        """Queues `textDocument/hover` request at 0-based `(line, character)`."""
+        var rid = self._alloc_id("textDocument/hover")
+        var uri = _path_to_file_uri(path)
+        var body = (
+            '{"jsonrpc":"2.0","id":'
+            + String(rid)
+            + ',"method":"textDocument/hover","params":{"textDocument":{"uri":'
+            + json_quote(uri)
+            + '},"position":{"line":'
+            + String(max(0, line_0based))
+            + ',"character":'
+            + String(max(0, col_0based))
+            + "}}}"
+        )
+        self.outbound_queue.append(lsp_frame_jsonrpc(body))
+        return rid
+
+    def drain_outbound(mut self) -> List[String]:
+        var out = List[String](capacity=len(self.outbound_queue))
+        for i in range(len(self.outbound_queue)):
+            out.append(self.outbound_queue[i])
+        self.outbound_queue.clear()
+        return out^
+
+    @staticmethod
+    def parse_publish_diagnostics(doc: JsonDocument, params_node: Int) -> Tuple[String, List[Diagnostic]]:
+        var diags = List[Diagnostic]()
+        if params_node < 0:
+            return ("", diags^)
+        var uri_n = doc.object_get(params_node, "uri")
+        var path = _file_uri_to_path(doc.text(uri_n, "")) if uri_n >= 0 else String("")
+        var arr_n = doc.object_get(params_node, "diagnostics")
+        if arr_n < 0:
+            return (path, diags^)
+        var count = doc.array_size(arr_n)
+        for i in range(count):
+            var item = doc.at(arr_n, i)
+            if item < 0:
+                continue
+            var sev_raw = doc.integer(doc.object_get(item, "severity"), 1)
+            var sev = DIAG_ERROR
+            if sev_raw == 2:
+                sev = DIAG_WARNING
+            elif sev_raw == 3:
+                sev = DIAG_INFO
+            elif sev_raw == 4:
+                sev = DIAG_HINT
+            var msg = doc.text(doc.object_get(item, "message"), "")
+            var line = 1
+            var col = 1
+            var end_line = 0
+            var end_col = 0
+            var rng = doc.object_get(item, "range")
+            if rng >= 0:
+                var st = doc.object_get(rng, "start")
+                if st >= 0:
+                    line = max(1, doc.integer(doc.object_get(st, "line"), 0) + 1)
+                    col = max(1, doc.integer(doc.object_get(st, "character"), 0) + 1)
+                var en = doc.object_get(rng, "end")
+                if en >= 0:
+                    end_line = max(1, doc.integer(doc.object_get(en, "line"), 0) + 1)
+                    end_col = max(1, doc.integer(doc.object_get(en, "character"), 0) + 1)
+            diags.append(Diagnostic(DIAG_SRC_LSP, sev, path, line, col, msg, end_line, end_col))
+        return (path, diags^)
+
+    def _handle_json_message(mut self, payload: List[UInt8], mut problems: ProblemStore) -> Bool:
+        var doc = parse_json(payload)
+        if not doc.valid or doc.root < 0:
+            return False
+        self.messages_parsed += 1
+        var method_n = doc.object_get(doc.root, "method")
+        if method_n >= 0:
+            var method = doc.text(method_n, "")
+            if method == "textDocument/publishDiagnostics":
+                var params_n = doc.object_get(doc.root, "params")
+                var parsed = Self.parse_publish_diagnostics(doc, params_n)
+                problems.replace_file_source(DIAG_SRC_LSP, parsed[0], parsed[1])
+                self.diagnostics_received += len(parsed[1])
+                return True
+            return True
+
+        var id_n = doc.object_get(doc.root, "id")
+        if id_n < 0:
+            return True
+        var rid = doc.integer(id_n, -1)
+        var res_n = doc.object_get(doc.root, "result")
+        var method_opt = self.pending_methods.get(rid)
+        var pending_m = method_opt.value() if method_opt else String("")
+        if pending_m == "initialize":
+            self.initialized = True
+            self.outbound_queue.append(
+                lsp_frame_jsonrpc('{"jsonrpc":"2.0","method":"initialized","params":{}}')
+            )
+            return True
+        if pending_m == "textDocument/completion" and res_n >= 0:
+            self.last_completions.clear()
+            var items_n = doc.object_get(res_n, "items")
+            var arr_n = items_n if items_n >= 0 else res_n
+            var cnt = doc.array_size(arr_n)
+            for i in range(cnt):
+                var it = doc.at(arr_n, i)
+                if it < 0:
+                    continue
+                var lbl = doc.text(doc.object_get(it, "label"), "")
+                var det = doc.text(doc.object_get(it, "detail"), "")
+                var ins = doc.text(doc.object_get(it, "insertText"), lbl)
+                var knd = doc.integer(doc.object_get(it, "kind"), 1)
+                if lbl.byte_length() > 0:
+                    self.last_completions.append(LspCompletionItem(lbl, det, ins, knd))
+            return True
+        if pending_m == "textDocument/hover" and res_n >= 0:
+            var cont_n = doc.object_get(res_n, "contents")
+            var txt = String("")
+            if cont_n >= 0:
+                var val_n = doc.object_get(cont_n, "value")
+                txt = doc.text(val_n, "") if val_n >= 0 else doc.text(cont_n, "")
+            self.last_hover = LspHoverResult(txt.byte_length() > 0, txt, 0, 0)
+            return True
+        return True
+
+    def feed_bytes(mut self, data: List[UInt8], mut problems: ProblemStore) -> Int:
+        """Ingests raw LSP stdout bytes (`Content-Length` framed JSON-RPC) and parses all complete frames."""
+        for i in range(len(data)):
+            self.rx_buffer.append(data[i])
+        var handled = 0
+        while True:
+            # Find "\r\n\r\n" header terminator
+            var hdr_end = -1
+            var n = len(self.rx_buffer)
+            for i in range(0, max(0, n - 3)):
+                if (
+                    self.rx_buffer[i] == 13
+                    and self.rx_buffer[i + 1] == 10
+                    and self.rx_buffer[i + 2] == 13
+                    and self.rx_buffer[i + 3] == 10
+                ):
+                    hdr_end = i
+                    break
+            if hdr_end < 0:
+                break
+            # Parse Content-Length from header bytes
+            var hdr_bytes = List[UInt8](capacity=hdr_end)
+            for i in range(hdr_end):
+                hdr_bytes.append(self.rx_buffer[i])
+            var hdr_str = String(unsafe_from_utf8=hdr_bytes)
+            var cl_pos = hdr_str.find("Content-Length:")
+            if cl_pos < 0:
+                cl_pos = hdr_str.find("content-length:")
+            if cl_pos < 0:
+                break
+            var num_start = cl_pos + 15
+            var hb = hdr_str.as_bytes()
+            while num_start < len(hb) and (hb[num_start] == 32 or hb[num_start] == 9):
+                num_start += 1
+            var content_len = 0
+            while num_start < len(hb) and hb[num_start] >= 48 and hb[num_start] <= 57:
+                content_len = content_len * 10 + Int(hb[num_start] - 48)
+                num_start += 1
+            var body_start = hdr_end + 4
+            var frame_end = body_start + content_len
+            if content_len <= 0 or frame_end > n:
+                break
+            var body = List[UInt8](capacity=content_len)
+            for i in range(body_start, frame_end):
+                body.append(self.rx_buffer[i])
+            # Shift remaining bytes
+            var rem = List[UInt8](capacity=n - frame_end)
+            for i in range(frame_end, n):
+                rem.append(self.rx_buffer[i])
+            self.rx_buffer = rem^
+            if self._handle_json_message(body, problems):
+                handled += 1
+        return handled
+
+
 struct CodeTab(Copyable, Movable):
     """Open file buffer inside `CodeDrawer` with cached highlight spans, outline & diff.
 
@@ -282,6 +617,11 @@ struct CodeTab(Copyable, Movable):
     var has_proposal: Bool
     var proposal_request_id: String
     var cursor_line: Int      # 0-based
+    var cursor_col: Int       # 0-based byte offset in current line
+    var sel_anchor_line: Int  # -1 when no selection
+    var sel_anchor_col: Int
+    var undo_texts: List[String]
+    var redo_texts: List[String]
     var scroll_line: Int      # 0-based top visible line
     var disk_path: String
     var disk_size: Int
@@ -310,6 +650,11 @@ struct CodeTab(Copyable, Movable):
         self.has_proposal = False
         self.proposal_request_id = ""
         self.cursor_line = 0
+        self.cursor_col = 0
+        self.sel_anchor_line = -1
+        self.sel_anchor_col = 0
+        self.undo_texts = List[String]()
+        self.redo_texts = List[String]()
         self.scroll_line = 0
         self.disk_path = ""
         self.disk_size = -1
@@ -364,6 +709,7 @@ struct CodeDrawer(Movable):
     var highlighter: MojoHighlighter
     var problems: ProblemStore
     var symbols: SymbolIndex
+    var lsp: LspClient
     var has_keyboard_focus: Bool
     var last_hit_count: Int
     var visible_rows: Int
@@ -390,6 +736,7 @@ struct CodeDrawer(Movable):
         self.highlighter = MojoHighlighter()
         self.problems = ProblemStore()
         self.symbols = SymbolIndex()
+        self.lsp = LspClient()
         self.has_keyboard_focus = False
         self.last_hit_count = 0
         self.visible_rows = 12
@@ -414,6 +761,168 @@ struct CodeDrawer(Movable):
 
     def _resolve_idx(self, idx: Int) -> Int:
         return self.active_tab if idx < 0 else idx
+
+    def _join_lines(self, lines: List[String]) -> String:
+        var out = String("")
+        for i in range(len(lines)):
+            if i > 0:
+                out += "\n"
+            out += lines[i]
+        return out^
+
+    def _commit_tab_edit(mut self, idx: Int):
+        if not self._valid(idx):
+            return
+        self.tabs[idx].text = self._join_lines(self.tabs[idx].lines)
+        self.tabs[idx].dirty = True
+        self.tabs[idx].rebuild_caches(self.highlighter)
+        self.lsp.send_did_change(self.tabs[idx].path, self.tabs[idx].text)
+
+    def set_cursor(mut self, line_0based: Int, col_0based: Int) -> Bool:
+        if not self._valid(self.active_tab):
+            return False
+        ref tab = self.tabs[self.active_tab]
+        var max_ln = max(0, len(tab.lines) - 1)
+        tab.cursor_line = max(0, min(max_ln, line_0based))
+        var ln_len = tab.lines[tab.cursor_line].byte_length() if len(tab.lines) > 0 else 0
+        tab.cursor_col = max(0, min(ln_len, col_0based))
+        return True
+
+    def insert_text_at_cursor(mut self, insert: String) -> Bool:
+        """Inline GPU-SDF buffer insertion at `(cursor_line, cursor_col)` with undo & LSP sync."""
+        if not self._valid(self.active_tab) or insert.byte_length() == 0:
+            return False
+        var idx = self.active_tab
+        self.tabs[idx].undo_texts.append(self.tabs[idx].text)
+        self.tabs[idx].redo_texts.clear()
+        if len(self.tabs[idx].lines) == 0:
+            self.tabs[idx].lines.append("")
+        var ln = max(0, min(len(self.tabs[idx].lines) - 1, self.tabs[idx].cursor_line))
+        var cur = self.tabs[idx].lines[ln]
+        var col = max(0, min(cur.byte_length(), self.tabs[idx].cursor_col))
+        var pre = String(cur[byte=0:col])
+        var suf = String(cur[byte=col : cur.byte_length()])
+        self.tabs[idx].lines[ln] = pre + insert + suf
+        self.tabs[idx].cursor_line = ln
+        self.tabs[idx].cursor_col = col + insert.byte_length()
+        self._commit_tab_edit(idx)
+        return True
+
+    def insert_newline_at_cursor(mut self) -> Bool:
+        """Splits current line at `(cursor_line, cursor_col)` with undo & LSP sync."""
+        if not self._valid(self.active_tab):
+            return False
+        var idx = self.active_tab
+        self.tabs[idx].undo_texts.append(self.tabs[idx].text)
+        self.tabs[idx].redo_texts.clear()
+        if len(self.tabs[idx].lines) == 0:
+            self.tabs[idx].lines.append("")
+        var ln = max(0, min(len(self.tabs[idx].lines) - 1, self.tabs[idx].cursor_line))
+        var cur = self.tabs[idx].lines[ln]
+        var col = max(0, min(cur.byte_length(), self.tabs[idx].cursor_col))
+        var pre = String(cur[byte=0:col])
+        var suf = String(cur[byte=col : cur.byte_length()])
+        var new_lines = List[String](capacity=len(self.tabs[idx].lines) + 1)
+        for i in range(len(self.tabs[idx].lines)):
+            if i == ln:
+                new_lines.append(pre)
+                new_lines.append(suf)
+            else:
+                new_lines.append(self.tabs[idx].lines[i])
+        self.tabs[idx].lines = new_lines^
+        self.tabs[idx].cursor_line = ln + 1
+        self.tabs[idx].cursor_col = 0
+        self._commit_tab_edit(idx)
+        return True
+
+    def backspace_at_cursor(mut self) -> Bool:
+        """Deletes the byte/char before cursor (or joins with previous line) with undo & LSP sync."""
+        if not self._valid(self.active_tab):
+            return False
+        var idx = self.active_tab
+        if len(self.tabs[idx].lines) == 0:
+            return False
+        var ln = max(0, min(len(self.tabs[idx].lines) - 1, self.tabs[idx].cursor_line))
+        var cur = self.tabs[idx].lines[ln]
+        var col = max(0, min(cur.byte_length(), self.tabs[idx].cursor_col))
+        if col == 0 and ln == 0:
+            return False
+        self.tabs[idx].undo_texts.append(self.tabs[idx].text)
+        self.tabs[idx].redo_texts.clear()
+        if col > 0:
+            var b = cur.as_bytes()
+            var cut = col - 1
+            while cut > 0 and (b[cut] & 0xC0) == 0x80:
+                cut -= 1
+            self.tabs[idx].lines[ln] = String(cur[byte=0:cut]) + String(cur[byte=col : cur.byte_length()])
+            self.tabs[idx].cursor_col = cut
+        else:
+            var prev = self.tabs[idx].lines[ln - 1]
+            var new_col = prev.byte_length()
+            var merged = prev + cur
+            var new_lines = List[String](capacity=max(1, len(self.tabs[idx].lines) - 1))
+            for i in range(len(self.tabs[idx].lines)):
+                if i == ln - 1:
+                    new_lines.append(merged)
+                elif i != ln:
+                    new_lines.append(self.tabs[idx].lines[i])
+            self.tabs[idx].lines = new_lines^
+            self.tabs[idx].cursor_line = ln - 1
+            self.tabs[idx].cursor_col = new_col
+        self._commit_tab_edit(idx)
+        return True
+
+    def undo_edit(mut self) -> Bool:
+        """Restores previous buffer text snapshot in the active tab."""
+        if not self._valid(self.active_tab):
+            return False
+        var idx = self.active_tab
+        if len(self.tabs[idx].undo_texts) == 0:
+            return False
+        self.tabs[idx].redo_texts.append(self.tabs[idx].text)
+        self.tabs[idx].text = self.tabs[idx].undo_texts.pop()
+        self.tabs[idx].dirty = (self.tabs[idx].text != self.tabs[idx].base_text)
+        self.tabs[idx].rebuild_caches(self.highlighter)
+        self.lsp.send_did_change(self.tabs[idx].path, self.tabs[idx].text)
+        return True
+
+    def redo_edit(mut self) -> Bool:
+        """Re-applies an undone buffer text snapshot in the active tab."""
+        if not self._valid(self.active_tab):
+            return False
+        var idx = self.active_tab
+        if len(self.tabs[idx].redo_texts) == 0:
+            return False
+        self.tabs[idx].undo_texts.append(self.tabs[idx].text)
+        self.tabs[idx].text = self.tabs[idx].redo_texts.pop()
+        self.tabs[idx].dirty = (self.tabs[idx].text != self.tabs[idx].base_text)
+        self.tabs[idx].rebuild_caches(self.highlighter)
+        self.lsp.send_did_change(self.tabs[idx].path, self.tabs[idx].text)
+        return True
+
+    def lsp_initialize(mut self, root_path: String) -> Int:
+        """Initializes the integrated `mojo-lsp-server` client and opens all currently loaded tabs."""
+        var rid = self.lsp.send_initialize(root_path)
+        for i in range(len(self.tabs)):
+            var lang_id = "mojo" if self.tabs[i].lang == LANG_MOJO else "plaintext"
+            self.lsp.send_did_open(self.tabs[i].path, self.tabs[i].text, lang_id)
+        return rid
+
+    def lsp_feed_bytes(mut self, data: List[UInt8]) -> Int:
+        """Feeds raw LSP stdout bytes directly into `self.lsp` and `self.problems` (`DIAG_SRC_LSP`)."""
+        return self.lsp.feed_bytes(data, self.problems)
+
+    def lsp_request_completion(mut self) -> Int:
+        if not self._valid(self.active_tab):
+            return -1
+        ref tab = self.tabs[self.active_tab]
+        return self.lsp.send_completion(tab.path, tab.cursor_line, tab.cursor_col)
+
+    def lsp_request_hover(mut self) -> Int:
+        if not self._valid(self.active_tab):
+            return -1
+        ref tab = self.tabs[self.active_tab]
+        return self.lsp.send_hover(tab.path, tab.cursor_line, tab.cursor_col)
 
     def open_source(
         mut self,

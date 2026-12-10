@@ -13,9 +13,15 @@ with:
     repro artifacts to `Gameplay Coder` up to `max_retries`).
 """
 from std.collections import List
-from std.math import max
+from std.math import max, min
 from flint.app.engine_app import Resource
 from flint.assets.json_write import json_quote
+from flint.devtools.mcp_auth import (
+    McpSessionAuth,
+    hmac_sha256_hex,
+    sign_mcp_envelope,
+    verify_mcp_envelope,
+)
 from flint.studio.agent_bus import (
     ROLE_GAMEPLAY_CODER,
     ROLE_LOOKDEV_ARTIST,
@@ -25,11 +31,130 @@ from flint.studio.agent_bus import (
 )
 from flint.studio.agent_critic import CriticVerdict
 
-# Canonical 4-Stage Director DAG Stage Indices
+# Canonical Director DAG Stage Indices
 comptime DIRECTOR_STAGE_LAYOUT: Int = 0
 comptime DIRECTOR_STAGE_LOOKDEV: Int = 1
 comptime DIRECTOR_STAGE_GAMEPLAY: Int = 2
 comptime DIRECTOR_STAGE_QA_PLAYTEST: Int = 3
+comptime DIRECTOR_STAGE_AUDIO: Int = 4
+
+# Per-Stage Resource-Domain Lock Bitmasks (replaces global single-stage bottleneck)
+comptime AGENT_DOMAIN_NONE: UInt32 = 0
+comptime AGENT_DOMAIN_SCENE: UInt32 = 1 << 0
+comptime AGENT_DOMAIN_LIGHTING: UInt32 = 1 << 1
+comptime AGENT_DOMAIN_AUDIO: UInt32 = 1 << 2
+comptime AGENT_DOMAIN_CODE: UInt32 = 1 << 3
+comptime AGENT_DOMAIN_QA: UInt32 = 1 << 4
+
+
+def default_domain_mask_for_role(role: UInt8) -> UInt32:
+    """Maps a specialist role to its default resource-domain lock bitmask."""
+    if role == ROLE_SCENE_BUILDER:
+        return AGENT_DOMAIN_SCENE
+    if role == ROLE_LOOKDEV_ARTIST:
+        return AGENT_DOMAIN_LIGHTING
+    if role == ROLE_GAMEPLAY_CODER:
+        return AGENT_DOMAIN_CODE
+    if role == ROLE_QA_PLAYTESTER:
+        return AGENT_DOMAIN_QA
+    return AGENT_DOMAIN_SCENE
+
+
+def agent_domain_names(mask: UInt32) -> String:
+    """Formats a resource-domain lock bitmask for audit logs and Studio UI pills."""
+    var out = String("")
+    if (mask & AGENT_DOMAIN_SCENE) != 0:
+        out += "scene"
+    if (mask & AGENT_DOMAIN_LIGHTING) != 0:
+        if out.byte_length() > 0:
+            out += "|"
+        out += "lighting"
+    if (mask & AGENT_DOMAIN_AUDIO) != 0:
+        if out.byte_length() > 0:
+            out += "|"
+        out += "audio"
+    if (mask & AGENT_DOMAIN_CODE) != 0:
+        if out.byte_length() > 0:
+            out += "|"
+        out += "code"
+    if (mask & AGENT_DOMAIN_QA) != 0:
+        if out.byte_length() > 0:
+            out += "|"
+        out += "qa"
+    return out if out.byte_length() > 0 else String("none")
+
+
+struct AgentSessionIdentity(Copyable, Movable):
+    """Cryptographically bound per-session agent identity with FIPS 198-1 HMAC-SHA256
+    envelope verification and monotonic anti-replay sequence protection."""
+    var role: UInt8
+    var session_id: String
+    var stage_id: Int
+    var domain_mask: UInt32
+    var hmac_verified: Bool
+    var auth_seq: UInt64
+    var key_fingerprint: String
+    var auth: McpSessionAuth
+
+    def __init__(
+        out self,
+        role: UInt8 = ROLE_SCENE_BUILDER,
+        session_id: String = "",
+        stage_id: Int = -1,
+        domain_mask: UInt32 = AGENT_DOMAIN_NONE,
+        hmac_verified: Bool = False,
+        key_seed: UInt64 = 0,
+    ):
+        self.role = role
+        self.session_id = session_id
+        self.stage_id = stage_id
+        self.domain_mask = domain_mask if domain_mask != AGENT_DOMAIN_NONE else default_domain_mask_for_role(role)
+        self.hmac_verified = hmac_verified
+        self.auth_seq = UInt64(0)
+        self.auth = McpSessionAuth(seed_entropy=key_seed, reject_replays=True)
+        var fp = hmac_sha256_hex(self.auth.secret, "flint-agent-fp:" + session_id)
+        self.key_fingerprint = String(fp[byte=0 : min(12, fp.byte_length())])
+
+    def __init__(out self, *, copy: Self):
+        self.role = copy.role
+        self.session_id = copy.session_id
+        self.stage_id = copy.stage_id
+        self.domain_mask = copy.domain_mask
+        self.hmac_verified = copy.hmac_verified
+        self.auth_seq = copy.auth_seq
+        self.key_fingerprint = copy.key_fingerprint
+        self.auth = copy.auth.copy()
+
+    def clone_client_signer(self) -> McpSessionAuth:
+        """Creates a client-side HMAC signer sharing this session's ephemeral secret."""
+        return self.auth.clone_peer()
+
+    def sign_envelope(mut self, payload_json: String) -> String:
+        """Signs `payload_json` with this session's ephemeral HMAC-SHA256 key."""
+        return sign_mcp_envelope(self.auth, payload_json)
+
+    def verify_envelope(mut self, envelope_json: String) -> Tuple[Bool, String, String]:
+        """Verifies HMAC-SHA256 signature & monotonic anti-replay seq; returns `(ok, err_code, payload)`."""
+        var res = verify_mcp_envelope(self.auth, envelope_json)
+        if not res.ok:
+            return (False, res.error_code, "")
+        self.hmac_verified = True
+        self.auth_seq = res.seq
+        return (True, "", res.payload)
+
+
+@fieldwise_init
+struct AgentAuditEntry(Copyable, Movable):
+    """Immutable authenticated tool-authorization audit record for Multi-Agent Studio Theatre."""
+    var seq: UInt64
+    var session_id: String
+    var stage_id: Int
+    var role: UInt8
+    var domain_mask: UInt32
+    var tool_name: String
+    var allowed: Bool
+    var hmac_verified: Bool
+    var reason: String
 
 # Node Execution Statuses
 comptime NODE_PENDING: Int = 0
@@ -254,6 +379,7 @@ struct DirectorNode(Copyable, Movable):
     var checkpoint_step_id: Int
     var require_critic_gate: Bool
     var session_id: String
+    var domain_mask: UInt32
     var last_error: String
     var last_remediations: List[String]
     var last_offending_editor_ids: List[UInt64]
@@ -268,6 +394,7 @@ struct DirectorNode(Copyable, Movable):
         max_retries: Int = 2,
         retry_target_stage: Int = -1,
         require_critic_gate: Bool = True,
+        domain_mask: UInt32 = AGENT_DOMAIN_NONE,
     ):
         self.stage_id = stage_id
         self.name = name
@@ -284,6 +411,7 @@ struct DirectorNode(Copyable, Movable):
         self.checkpoint_step_id = -1
         self.require_critic_gate = require_critic_gate
         self.session_id = ""
+        self.domain_mask = domain_mask if domain_mask != AGENT_DOMAIN_NONE else default_domain_mask_for_role(role)
         self.last_error = ""
         self.last_remediations = List[String]()
         self.last_offending_editor_ids = List[UInt64]()
@@ -304,6 +432,7 @@ struct DirectorNode(Copyable, Movable):
         self.checkpoint_step_id = copy.checkpoint_step_id
         self.require_critic_gate = copy.require_critic_gate
         self.session_id = copy.session_id
+        self.domain_mask = copy.domain_mask
         self.last_error = copy.last_error
         self.last_remediations = copy.last_remediations.copy()
         self.last_offending_editor_ids = copy.last_offending_editor_ids.copy()
@@ -365,6 +494,10 @@ struct DirectorGraph(Copyable, Movable, Resource):
     var workspace_trusted: Bool
     var total_turn_budget: Int
     var total_turns_used: Int
+    var require_hmac_auth: Bool
+    var sessions: List[AgentSessionIdentity]
+    var audit_log: List[AgentAuditEntry]
+    var next_audit_seq: UInt64
 
     def __init__(out self, workflow_name: String = "brief_to_playable", goal_prompt: String = ""):
         self.workflow_name = workflow_name
@@ -378,6 +511,10 @@ struct DirectorGraph(Copyable, Movable, Resource):
         self.workspace_trusted = False
         self.total_turn_budget = 24
         self.total_turns_used = 0
+        self.require_hmac_auth = False
+        self.sessions = List[AgentSessionIdentity]()
+        self.audit_log = List[AgentAuditEntry]()
+        self.next_audit_seq = UInt64(1)
 
     def __init__(out self, *, copy: Self):
         self.workflow_name = copy.workflow_name
@@ -391,6 +528,10 @@ struct DirectorGraph(Copyable, Movable, Resource):
         self.workspace_trusted = copy.workspace_trusted
         self.total_turn_budget = copy.total_turn_budget
         self.total_turns_used = copy.total_turns_used
+        self.require_hmac_auth = copy.require_hmac_auth
+        self.sessions = copy.sessions.copy()
+        self.audit_log = copy.audit_log.copy()
+        self.next_audit_seq = copy.next_audit_seq
 
     @staticmethod
     def brief_to_playable(goal: String, workspace_trusted: Bool = False) -> DirectorGraph:
@@ -522,14 +663,115 @@ struct DirectorGraph(Copyable, Movable, Resource):
         g.nodes.append(n1^)
         return g^
 
+    @staticmethod
+    def concurrent_studio_pipeline(goal: String, workspace_trusted: Bool = False) -> DirectorGraph:
+        """Concurrent multi-domain DAG: `Layout (SCENE)` -> parallel `[LookDev (LIGHTING) | Audio (AUDIO) | Gameplay (CODE)]` -> `QA Playtest (QA)`."""
+        var g = DirectorGraph("concurrent_studio_pipeline", goal)
+        g.workspace_trusted = workspace_trusted
+        g.total_turn_budget = 32
+        g.require_hmac_auth = True
+
+        var n_layout = DirectorNode(
+            DIRECTOR_STAGE_LAYOUT,
+            "Layout",
+            ROLE_SCENE_BUILDER,
+            "Build grounded scene layout for: " + goal,
+            max_turns=6,
+            max_retries=2,
+            retry_target_stage=DIRECTOR_STAGE_LAYOUT,
+            domain_mask=AGENT_DOMAIN_SCENE,
+        )
+        var n_lookdev = DirectorNode(
+            DIRECTOR_STAGE_LOOKDEV,
+            "LookDev",
+            ROLE_LOOKDEV_ARTIST,
+            "Dial lighting, PBR materials & post-FX for: " + goal,
+            max_turns=6,
+            max_retries=2,
+            retry_target_stage=DIRECTOR_STAGE_LOOKDEV,
+            domain_mask=AGENT_DOMAIN_LIGHTING,
+        )
+        n_lookdev.depends_on.append(DIRECTOR_STAGE_LAYOUT)
+
+        var n_audio = DirectorNode(
+            DIRECTOR_STAGE_AUDIO,
+            "Audio",
+            ROLE_SCENE_BUILDER,
+            "Author acoustic zones, foley & ambient synth for: " + goal,
+            max_turns=4,
+            max_retries=2,
+            retry_target_stage=DIRECTOR_STAGE_AUDIO,
+            domain_mask=AGENT_DOMAIN_AUDIO,
+        )
+        n_audio.depends_on.append(DIRECTOR_STAGE_LAYOUT)
+
+        var n_code = DirectorNode(
+            DIRECTOR_STAGE_GAMEPLAY,
+            "Gameplay",
+            ROLE_GAMEPLAY_CODER,
+            "Implement Mojo gameplay scripts & hot-reload for: " + goal,
+            max_turns=8,
+            max_retries=3,
+            retry_target_stage=DIRECTOR_STAGE_GAMEPLAY,
+            domain_mask=AGENT_DOMAIN_CODE,
+        )
+        n_code.depends_on.append(DIRECTOR_STAGE_LAYOUT)
+
+        var n_qa = DirectorNode(
+            DIRECTOR_STAGE_QA_PLAYTEST,
+            "QA Playtest",
+            ROLE_QA_PLAYTESTER,
+            "Verify PIE invariants & capture .flrp repro for: " + goal,
+            max_turns=4,
+            max_retries=3,
+            retry_target_stage=DIRECTOR_STAGE_GAMEPLAY,
+            domain_mask=AGENT_DOMAIN_QA,
+        )
+        n_qa.depends_on.append(DIRECTOR_STAGE_LOOKDEV)
+        n_qa.depends_on.append(DIRECTOR_STAGE_AUDIO)
+        n_qa.depends_on.append(DIRECTOR_STAGE_GAMEPLAY)
+
+        g.nodes.append(n_layout^)
+        g.nodes.append(n_lookdev^)
+        g.nodes.append(n_audio^)
+        g.nodes.append(n_code^)
+        g.nodes.append(n_qa^)
+        return g^
+
     def _find_node(self, stage_id: Int) -> Int:
         for i in range(len(self.nodes)):
             if self.nodes[i].stage_id == stage_id:
                 return i
         return -1
 
+    def locked_domain_mask(self) -> UInt32:
+        """Bitwise OR of all resource domains currently locked by running stages."""
+        var mask: UInt32 = AGENT_DOMAIN_NONE
+        for i in range(len(self.nodes)):
+            if self.nodes[i].status == NODE_RUNNING:
+                mask |= self.nodes[i].domain_mask
+        return mask
+
+    def running_stages(self) -> List[Int]:
+        """Returns all concurrently running `stage_id`s."""
+        var out = List[Int]()
+        for i in range(len(self.nodes)):
+            if self.nodes[i].status == NODE_RUNNING:
+                out.append(self.nodes[i].stage_id)
+        return out^
+
+    def ready_stages(self) -> List[Int]:
+        """Returns all pending `stage_id`s whose dependencies passed and whose domain locks are free."""
+        var out = List[Int]()
+        for i in range(len(self.nodes)):
+            if self.nodes[i].status == NODE_PENDING:
+                var sid = self.nodes[i].stage_id
+                if self.can_start_stage(sid)[0]:
+                    out.append(sid)
+        return out^
+
     def can_start_stage(self, stage_id: Int) -> Tuple[Bool, String]:
-        """Validates workspace trust, global turn budget, and DAG dependencies before starting."""
+        """Validates workspace trust, budgets, DAG dependencies, and per-stage resource-domain locks."""
         if self.halted:
             return (False, "director halted: " + self.halt_reason)
         if self.require_workspace_trust and not self.workspace_trusted:
@@ -540,6 +782,8 @@ struct DirectorGraph(Copyable, Movable, Resource):
         if ni < 0:
             return (False, "unknown stage_id: " + String(stage_id))
         ref node = self.nodes[ni]
+        if node.status == NODE_RUNNING:
+            return (False, "stage " + node.name + " is already running")
         if node.turns_used >= node.max_turns:
             return (False, "stage turn budget exhausted for " + node.name)
         for di in range(len(node.depends_on)):
@@ -549,7 +793,70 @@ struct DirectorGraph(Copyable, Movable, Resource):
                     False,
                     "stage " + node.name + " blocked on unpassed dependency stage " + String(node.depends_on[di]),
                 )
+        # Per-stage resource-domain lock check (allows disjoint domains to run concurrently!)
+        for ri in range(len(self.nodes)):
+            if ri != ni and self.nodes[ri].status == NODE_RUNNING:
+                var overlap = self.nodes[ri].domain_mask & node.domain_mask
+                if overlap != AGENT_DOMAIN_NONE:
+                    return (
+                        False,
+                        "resource-domain lock conflict ("
+                        + agent_domain_names(overlap)
+                        + ") with running stage "
+                        + self.nodes[ri].name,
+                    )
         return (True, "ok")
+
+    def _upsert_session(mut self, var ident: AgentSessionIdentity):
+        for i in range(len(self.sessions)):
+            if self.sessions[i].session_id == ident.session_id:
+                self.sessions[i] = ident^
+                return
+        self.sessions.append(ident^)
+
+    def find_session_index(self, session_id: String) -> Int:
+        for i in range(len(self.sessions)):
+            if self.sessions[i].session_id == session_id:
+                return i
+        return -1
+
+    def begin_stage_authenticated(
+        mut self,
+        stage_id: Int,
+        checkpoint_tx_id: UInt64,
+        checkpoint_step_id: Int = 0,
+        session_id: String = "",
+        key_seed: UInt64 = 0,
+    ) -> Tuple[Bool, String, AgentSessionIdentity]:
+        """Starts a stage under its per-stage resource-domain lock and issues a cryptographic
+        `AgentSessionIdentity` bound to `(stage_id, role, domain_mask)`."""
+        var chk = self.can_start_stage(stage_id)
+        if not chk[0]:
+            return (False, chk[1], AgentSessionIdentity())
+        if checkpoint_tx_id == UInt64(0):
+            return (False, "stage start requires non-zero EditorTransaction checkpoint_tx_id", AgentSessionIdentity())
+        var ni = self._find_node(stage_id)
+        self.nodes[ni].status = NODE_RUNNING
+        self.nodes[ni].checkpoint_tx_id = checkpoint_tx_id
+        self.nodes[ni].checkpoint_step_id = checkpoint_step_id
+        var sid = (
+            session_id
+            if session_id.byte_length() > 0
+            else ("acp_" + agent_role_short_tag(self.nodes[ni].role) + "_s" + String(stage_id))
+        )
+        self.nodes[ni].session_id = sid
+        self.nodes[ni].last_error = ""
+        self.active_stage = stage_id
+        var ident = AgentSessionIdentity(
+            self.nodes[ni].role,
+            sid,
+            stage_id,
+            self.nodes[ni].domain_mask,
+            False,
+            key_seed,
+        )
+        self._upsert_session(ident.copy())
+        return (True, sid, ident^)
 
     def begin_stage(
         mut self,
@@ -558,23 +865,61 @@ struct DirectorGraph(Copyable, Movable, Resource):
         checkpoint_step_id: Int = 0,
         session_id: String = "",
     ) -> Tuple[Bool, String]:
-        """Starts a stage and records its mandatory `EditorTransaction` checkpoint boundary."""
-        var chk = self.can_start_stage(stage_id)
-        if not chk[0]:
-            return chk
-        if checkpoint_tx_id == UInt64(0):
-            return (False, "stage start requires non-zero EditorTransaction checkpoint_tx_id")
+        """Starts a stage, acquires its domain lock, issues a session identity, and records checkpoint."""
+        var res = self.begin_stage_authenticated(stage_id, checkpoint_tx_id, checkpoint_step_id, session_id)
+        return (res[0], res[1])
+
+    def authorize_session_tool(
+        mut self,
+        session_id: String,
+        tool_name: String,
+        signed_envelope: String = "",
+        mode: String = "",
+        kind: String = "",
+        field: String = "",
+    ) -> Tuple[Bool, String]:
+        """Authenticates & authorizes a tool call against its per-session `AgentSessionIdentity`
+        (HMAC-SHA256 + anti-replay + role capability allowlist + domain lock) and appends an
+        immutable `AgentAuditEntry`."""
+        var seq = self.next_audit_seq
+        self.next_audit_seq += 1
+        var si = self.find_session_index(session_id)
+        if si < 0:
+            self.audit_log.append(
+                AgentAuditEntry(seq, session_id, -1, ROLE_SCENE_BUILDER, AGENT_DOMAIN_NONE, tool_name, False, False, "unknown session_id")
+            )
+            return (False, "unknown session_id: " + session_id)
+
+        var stage_id = self.sessions[si].stage_id
+        var role = self.sessions[si].role
+        var dmask = self.sessions[si].domain_mask
         var ni = self._find_node(stage_id)
-        self.nodes[ni].status = NODE_RUNNING
-        self.nodes[ni].checkpoint_tx_id = checkpoint_tx_id
-        self.nodes[ni].checkpoint_step_id = checkpoint_step_id
-        if session_id.byte_length() > 0:
-            self.nodes[ni].session_id = session_id
-        else:
-            self.nodes[ni].session_id = "acp_" + agent_role_short_tag(self.nodes[ni].role) + "_s" + String(stage_id)
-        self.nodes[ni].last_error = ""
-        self.active_stage = stage_id
-        return (True, self.nodes[ni].session_id)
+        if ni < 0 or self.nodes[ni].status != NODE_RUNNING:
+            self.audit_log.append(
+                AgentAuditEntry(seq, session_id, stage_id, role, dmask, tool_name, False, self.sessions[si].hmac_verified, "stage not running")
+            )
+            return (False, "session stage is not running")
+
+        var verified = self.sessions[si].hmac_verified
+        if signed_envelope.byte_length() > 0 or self.require_hmac_auth:
+            if signed_envelope.byte_length() == 0:
+                self.audit_log.append(
+                    AgentAuditEntry(seq, session_id, stage_id, role, dmask, tool_name, False, False, "missing HMAC-SHA256 envelope")
+                )
+                return (False, "missing HMAC-SHA256 signed envelope")
+            var vres = self.sessions[si].verify_envelope(signed_envelope)
+            if not vres[0]:
+                self.audit_log.append(
+                    AgentAuditEntry(seq, session_id, stage_id, role, dmask, tool_name, False, False, "auth failed: " + vres[1])
+                )
+                return (False, "HMAC verification failed: " + vres[1])
+            verified = True
+
+        var chk = self.check_tool_allowed(stage_id, tool_name, mode, kind, field)
+        self.audit_log.append(
+            AgentAuditEntry(seq, session_id, stage_id, role, dmask, tool_name, chk[0], verified, chk[1])
+        )
+        return chk
 
     def check_tool_allowed(self, stage_id: Int, tool_name: String, mode: String = "", kind: String = "", field: String = "") -> Tuple[Bool, String]:
         """Checks whether `tool_name` is permitted by the stage's role allowlist and budgets."""

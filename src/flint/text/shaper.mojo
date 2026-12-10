@@ -89,8 +89,21 @@ def _is_combining_mark(cp: Int) -> Bool:
         or (cp >= 0x0610 and cp <= 0x061A)   # Arabic honorifics
         or (cp >= 0x064B and cp <= 0x065F)   # Arabic harakat (fatha, kasra, damma, shadda...)
         or (cp == 0x0670)
-        or (cp >= 0x0901 and cp <= 0x0903)   # Devanagari signs
-        or (cp >= 0x093C and cp <= 0x094F)   # Devanagari matras
+        or (cp >= 0x0900 and cp <= 0x0903)   # Devanagari signs
+        or (cp == 0x093A or cp == 0x093C)    # Devanagari nukta / vowel sign
+        or (cp >= 0x0941 and cp <= 0x0948)   # Devanagari non-spacing matras
+        or (cp == 0x094D)                    # Devanagari virama
+        or (cp >= 0x0951 and cp <= 0x0957)   # Devanagari stress / vowel signs
+        or (cp >= 0x0962 and cp <= 0x0963)
+        or (cp == 0x0E31)                    # Thai Mai Han-Akat
+        or (cp >= 0x0E34 and cp <= 0x0E3A)   # Thai above/below vowels & phinthu
+        or (cp >= 0x0E47 and cp <= 0x0E4E)   # Thai tone marks & signs
+        or (cp >= 0x102D and cp <= 0x1030)   # Myanmar combining vowels
+        or (cp >= 0x1032 and cp <= 0x1037)   # Myanmar tones/marks
+        or (cp >= 0x17B7 and cp <= 0x17BD)   # Khmer dependent vowels
+        or (cp == 0x17C6)                    # Khmer nikahit
+        or (cp >= 0x17C9 and cp <= 0x17D3)   # Khmer signs & coeng
+        or (cp == 0x17DD)
         or (cp >= 0x1AB0 and cp <= 0x1AFF)
         or (cp >= 0x1DC0 and cp <= 0x1DFF)
         or (cp >= 0x20D0 and cp <= 0x20FF)
@@ -278,6 +291,18 @@ def script_of(code: Int) -> String:
         return "arab"
     if (code >= 0x0590 and code <= 0x05FF) or (code >= 0xFB1D and code <= 0xFB4F):
         return "hebr"
+    if (code >= 0x0900 and code <= 0x097F) or (code >= 0xA8E0 and code <= 0xA8FF):
+        return "deva"
+    if code >= 0x0980 and code <= 0x09FF:
+        return "beng"
+    if code >= 0x0B80 and code <= 0x0BFF:
+        return "taml"
+    if code >= 0x0E00 and code <= 0x0E7F:
+        return "thai"
+    if (code >= 0x1780 and code <= 0x17FF) or (code >= 0x19E0 and code <= 0x19FF):
+        return "khmr"
+    if (code >= 0x1000 and code <= 0x109F) or (code >= 0xAA60 and code <= 0xAA7F):
+        return "mymr"
     if (code >= 0x3040 and code <= 0x30FF) or (code >= 0x31F0 and code <= 0x31FF):
         return "kana"
     if (code >= 0xAC00 and code <= 0xD7AF) or (code >= 0x1100 and code <= 0x11FF):
@@ -291,6 +316,221 @@ def script_of(code: Int) -> String:
     if (code >= 0x0041 and code <= 0x024F) or (code >= 0x1E00 and code <= 0x1EFF):
         return "latn"
     return "DFLT"
+
+
+@always_inline
+def _is_deva_consonant(cp: Int) -> Bool:
+    return (cp >= 0x0915 and cp <= 0x0939) or (cp >= 0x0958 and cp <= 0x095F)
+
+
+@always_inline
+def _is_deva_prebase_matra(cp: Int) -> Bool:
+    return cp == 0x093F or cp == 0x094E
+
+
+@always_inline
+def _is_khmr_consonant(cp: Int) -> Bool:
+    return cp >= 0x1780 and cp <= 0x17A2
+
+
+@always_inline
+def _is_khmr_prebase_vowel(cp: Int) -> Bool:
+    return cp >= 0x17C1 and cp <= 0x17C3
+
+
+@always_inline
+def _is_thai_prebase_vowel(cp: Int) -> Bool:
+    return cp >= 0x0E40 and cp <= 0x0E44
+
+
+@always_inline
+def _is_thai_consonant(cp: Int) -> Bool:
+    return cp >= 0x0E01 and cp <= 0x0E2E
+
+
+@fieldwise_init
+struct UseClusterGlyph(Copyable, ImplicitlyCopyable, Movable):
+    """Single glyph element entering the Universal Shaping Engine (USE) / Indic / SEA reorderer."""
+    var codepoint: Int
+    var glyph_id: Int
+    var cluster: Int
+    var feature_mask: UInt32
+
+
+def reorder_indic_sea_clusters(
+    items: List[UseClusterGlyph],
+    script: String,
+) -> List[UseClusterGlyph]:
+    """Universal Shaping Engine (USE) / Indic & Southeast Asian syllable cluster reorderer.
+
+    Handles:
+      - Devanagari (`deva`):
+          * Reph reordering (`Ra U+0930 + Virama U+094D + C...` -> moves `Ra+Virama` after the
+            base consonant/conjunct so Reph attaches above the final base consonant).
+          * Pre-base matra reordering (`C (+ Virama + C)* + U+093F` -> moves `U+093F` before
+            the consonant/conjunct cluster while unifying cluster IDs).
+      - Khmer (`khmr`):
+          * Coeng (`U+17D2`) conjunct clustering and pre-base vowel reordering (`U+17C1..U+17C3`
+            moves before the base consonant).
+      - Thai (`thai`):
+          * Groups pre-base visual vowels (`U+0E40..U+0E44`) with their following consonant and
+            combining marks under a unified syllable cluster boundary, and orders tone marks
+            after above-base vowels when both are present.
+    """
+    var n = len(items)
+    if n <= 1:
+        return items.copy()
+    if script != "deva" and script != "khmr" and script != "thai" and script != "beng" and script != "taml" and script != "mymr":
+        return items.copy()
+
+    var out = List[UseClusterGlyph](capacity=n)
+    var i = 0
+    if script == "deva":
+        while i < n:
+            if not _is_deva_consonant(items[i].codepoint):
+                out.append(items[i])
+                i += 1
+                continue
+            # Segment one Devanagari orthographic syllable: C (Nukta? Virama C)* Matras/Marks
+            var s_start = i
+            var base_cluster = items[s_start].cluster
+            i += 1
+            while i < n:
+                var cp = items[i].codepoint
+                if cp == 0x093C:  # Nukta
+                    i += 1
+                elif cp == 0x094D:  # Virama
+                    i += 1
+                    if i < n and _is_deva_consonant(items[i].codepoint):
+                        i += 1
+                    else:
+                        break
+                else:
+                    break
+            var cons_end = i
+            # Consume trailing dependent vowels, signs & marks belonging to this syllable
+            while i < n:
+                var cp = items[i].codepoint
+                if (
+                    (cp >= 0x0900 and cp <= 0x0903)
+                    or (cp >= 0x093A and cp <= 0x094F and cp != 0x094D)
+                    or (cp >= 0x0951 and cp <= 0x0957)
+                    or (cp >= 0x0962 and cp <= 0x0963)
+                ):
+                    i += 1
+                else:
+                    break
+            var s_end = i
+
+            # Build syllable slice with unified cluster ID
+            var syl = List[UseClusterGlyph](capacity=s_end - s_start)
+            for k in range(s_start, s_end):
+                var it = items[k]
+                it.cluster = base_cluster
+                syl.append(it)
+
+            # 1) Pre-base matra (U+093F / U+094E) moves to start of consonant cluster
+            var pre_idx = -1
+            for k in range(cons_end - s_start, len(syl)):
+                if _is_deva_prebase_matra(syl[k].codepoint):
+                    pre_idx = k
+                    break
+            if pre_idx > 0:
+                var mv = syl.pop(pre_idx)
+                syl.insert(0, mv)
+
+            # 2) Reph: leading Ra (0x0930) + Virama (0x094D) before another consonant moves after base
+            var offset = 1 if pre_idx > 0 else 0
+            if (
+                len(syl) >= offset + 3
+                and syl[offset].codepoint == 0x0930
+                and syl[offset + 1].codepoint == 0x094D
+                and _is_deva_consonant(syl[offset + 2].codepoint)
+            ):
+                var ra = syl.pop(offset)
+                var vir = syl.pop(offset)
+                # Insert after base consonant/conjunct sequence
+                var ins = offset
+                while ins < len(syl) and (_is_deva_consonant(syl[ins].codepoint) or syl[ins].codepoint == 0x094D or syl[ins].codepoint == 0x093C):
+                    ins += 1
+                syl.insert(ins, ra)
+                syl.insert(ins + 1, vir)
+
+            for k in range(len(syl)):
+                out.append(syl[k])
+        return out^
+
+    if script == "khmr":
+        while i < n:
+            if not _is_khmr_consonant(items[i].codepoint):
+                out.append(items[i])
+                i += 1
+                continue
+            var s_start = i
+            var base_cluster = items[s_start].cluster
+            i += 1
+            while i < n:
+                var cp = items[i].codepoint
+                if cp == 0x17D2:  # Coeng
+                    i += 1
+                    if i < n and _is_khmr_consonant(items[i].codepoint):
+                        i += 1
+                    else:
+                        break
+                elif (cp >= 0x17B6 and cp <= 0x17D3) or cp == 0x17DD:
+                    i += 1
+                else:
+                    break
+            var syl = List[UseClusterGlyph](capacity=i - s_start)
+            for k in range(s_start, i):
+                var it = items[k]
+                it.cluster = base_cluster
+                syl.append(it)
+            # Move Khmer pre-base vowel (0x17C1..0x17C3) before base consonant
+            var pre_idx = -1
+            for k in range(1, len(syl)):
+                if _is_khmr_prebase_vowel(syl[k].codepoint):
+                    pre_idx = k
+                    break
+            if pre_idx > 0:
+                var mv = syl.pop(pre_idx)
+                syl.insert(0, mv)
+            for k in range(len(syl)):
+                out.append(syl[k])
+        return out^
+
+    if script == "thai":
+        while i < n:
+            var s_start = i
+            var base_cluster = items[s_start].cluster
+            if _is_thai_prebase_vowel(items[i].codepoint) and i + 1 < n and _is_thai_consonant(items[i + 1].codepoint):
+                i += 2
+            elif _is_thai_consonant(items[i].codepoint):
+                i += 1
+            else:
+                out.append(items[i])
+                i += 1
+                continue
+            while i < n and _is_combining_mark(items[i].codepoint):
+                i += 1
+            var syl = List[UseClusterGlyph](capacity=i - s_start)
+            for k in range(s_start, i):
+                var it = items[k]
+                it.cluster = base_cluster
+                syl.append(it)
+            # Canonical Thai mark ordering: above/below vowel (0x0E31, 0x0E34..0x0E3A) before tone (0x0E48..0x0E4B)
+            for k in range(1, len(syl) - 1):
+                var c0 = syl[k].codepoint
+                var c1 = syl[k + 1].codepoint
+                if (c0 >= 0x0E48 and c0 <= 0x0E4B) and (c1 == 0x0E31 or (c1 >= 0x0E34 and c1 <= 0x0E3A)):
+                    var tmp = syl[k]
+                    syl[k] = syl[k + 1]
+                    syl[k + 1] = tmp
+            for k in range(len(syl)):
+                out.append(syl[k])
+        return out^
+
+    return items.copy()
 
 
 struct TextShaper(Copyable, Movable):
@@ -414,15 +654,15 @@ struct TextShaper(Copyable, Movable):
                 pos += 1
 
             var scale = self.chain.scale_for(fi, px)
-            var gsub_list = List[GsubGlyph]()
+            var use_items = List[UseClusterGlyph]()
             var orig_codes_for_cluster = Dict[Int, Int]()
             for k in range(r_start, pos):
                 var logical_i = start + k
                 var c = eff_codes[k]
                 if f_idxs[k] < 0:
                     # ZWNJ inside a run blocks ligatures across it without emitting a glyph
-                    if c == 0x200C and len(gsub_list) > 0:
-                        gsub_list.append(GsubGlyph(-1, cluster_offset + logical_i, FEAT_DEFAULT, 0))
+                    if c == 0x200C and len(use_items) > 0:
+                        use_items.append(UseClusterGlyph(c, -1, cluster_offset + logical_i, FEAT_DEFAULT))
                     continue
                 if (c == 0x200C or c == 0x200D) and gids[k] == 0:
                     continue
@@ -439,18 +679,39 @@ struct TextShaper(Copyable, Movable):
                         mask |= FEAT_ISOL
                 var cl = cluster_offset + logical_i
                 orig_codes_for_cluster[cl] = c
-                gsub_list.append(GsubGlyph(gids[k], cl, mask, self.alt_choice))
+                use_items.append(UseClusterGlyph(c, gids[k], cl, mask))
 
-            if len(gsub_list) == 0:
+            if len(use_items) == 0:
                 continue
+
+            var ordered_items = reorder_indic_sea_clusters(use_items, sc)
+            var gsub_list = List[GsubGlyph](capacity=len(ordered_items))
+            var ordered_cps = List[Int](capacity=len(ordered_items))
+            for ui in range(len(ordered_items)):
+                gsub_list.append(
+                    GsubGlyph(
+                        ordered_items[ui].glyph_id,
+                        ordered_items[ui].cluster,
+                        ordered_items[ui].feature_mask,
+                        self.alt_choice,
+                    )
+                )
+                ordered_cps.append(ordered_items[ui].codepoint)
 
             if fi >= 0 and fi < self.chain.count() and self.chain.fonts[fi].valid:
                 self.chain.fonts[fi].apply_gsub(gsub_list, sc, self.lang_tag)
 
             var final_gsub = List[GsubGlyph](capacity=len(gsub_list))
-            for g in gsub_list:
-                if g.glyph_id >= 0:
-                    final_gsub.append(g)
+            var final_cps = List[Int](capacity=len(gsub_list))
+            var preserve_cps = (len(gsub_list) == len(ordered_cps))
+            for gi in range(len(gsub_list)):
+                if gsub_list[gi].glyph_id >= 0:
+                    final_gsub.append(gsub_list[gi])
+                    if preserve_cps:
+                        final_cps.append(ordered_cps[gi])
+                    else:
+                        var cp_opt = orig_codes_for_cluster.get(gsub_list[gi].cluster)
+                        final_cps.append(cp_opt.value() if cp_opt else 0)
 
             var srun = ShapedRun(level, sc)
             var m = len(final_gsub)
@@ -461,11 +722,13 @@ struct TextShaper(Copyable, Movable):
                 b_scale = Float32(0.0)
             var last_base_gid = -1
             var last_base_adv = Float32(0.0)
+            var last_mark_gid = -1
+            var last_mark_x_off = Float32(0.0)
+            var last_mark_y_off = Float32(0.0)
             for g_i in range(m):
                 var gid = final_gsub[g_i].glyph_id
                 var cl = final_gsub[g_i].cluster
-                var cp_opt = orig_codes_for_cluster.get(cl)
-                var cp = cp_opt.value() if cp_opt else 0
+                var cp = final_cps[g_i]
                 var adv: Float32 = 0.0
                 var x_off: Float32 = 0.0
                 var y_off: Float32 = 0.0
@@ -484,21 +747,34 @@ struct TextShaper(Copyable, Movable):
                             if fb_res[1] != 0 and fb_res[0] > 0 and fb_res[0] < self.chain.count() and self.chain.fonts[fb_res[0]].valid:
                                 adv = self.chain.fonts[fb_res[0]].advance(fb_res[1]) * self.chain.scale_for(fb_res[0], px)
                     if g_i + 1 < m:
-                        var nxt_cp_opt = orig_codes_for_cluster.get(final_gsub[g_i + 1].cluster)
-                        if nxt_cp_opt:
-                            var k_opt = self.chain.baked_kerning.get(cp * 65536 + nxt_cp_opt.value())
-                            if k_opt:
-                                adv += k_opt.value() * b_scale
+                        var k_opt = self.chain.baked_kerning.get(cp * 65536 + final_cps[g_i + 1])
+                        if k_opt:
+                            adv += k_opt.value() * b_scale
                 else:
                     adv = self.chain.fonts[fi].advance(gid) * scale if (fi >= 0 and fi < self.chain.count()) else Float32(0.0)
+                    if fi >= 0 and fi < self.chain.count():
+                        var spos = self.chain.fonts[fi].single_pos_offset(gid)
+                        if spos[0]:
+                            x_off += spos[1] * scale
+                            y_off += spos[2] * scale
+                            adv += spos[3] * scale
                     if g_i + 1 < m and fi >= 0 and fi < self.chain.count():
                         adv += self.chain.fonts[fi].kerning(gid, final_gsub[g_i + 1].glyph_id) * scale
-                    if is_mark and last_base_gid >= 0 and fi >= 0 and fi < self.chain.count():
-                        var mpos = self.chain.fonts[fi].mark_base_offset(last_base_gid, gid)
-                        if mpos[0]:
-                            x_off = mpos[1] * scale - last_base_adv
-                            y_off = mpos[2] * scale
-                            adv = Float32(0.0)
+                    if is_mark and fi >= 0 and fi < self.chain.count():
+                        var attached = False
+                        if last_mark_gid >= 0:
+                            var mkpos = self.chain.fonts[fi].mark_mark_offset(last_mark_gid, gid)
+                            if mkpos[0]:
+                                x_off = last_mark_x_off + mkpos[1] * scale
+                                y_off = last_mark_y_off + mkpos[2] * scale
+                                adv = Float32(0.0)
+                                attached = True
+                        if not attached and last_base_gid >= 0:
+                            var mpos = self.chain.fonts[fi].mark_base_offset(last_base_gid, gid)
+                            if mpos[0]:
+                                x_off = mpos[1] * scale - last_base_adv
+                                y_off = mpos[2] * scale
+                                adv = Float32(0.0)
                 if not isfinite(adv):
                     adv = Float32(0.0)
                 if not isfinite(x_off):
@@ -508,6 +784,13 @@ struct TextShaper(Copyable, Movable):
                 if not is_mark:
                     last_base_gid = gid
                     last_base_adv = adv
+                    last_mark_gid = -1
+                    last_mark_x_off = Float32(0.0)
+                    last_mark_y_off = Float32(0.0)
+                else:
+                    last_mark_gid = gid
+                    last_mark_x_off = x_off
+                    last_mark_y_off = y_off
                 srun.glyphs.append(ShapedGlyph(cp, gid, fi, cl, adv, 0.0, x_off, y_off, rtl))
                 srun.width += adv
 

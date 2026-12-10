@@ -21,12 +21,18 @@ from flint.platform.input import (
     PAD_LT,
     PAD_RB,
     PAD_RIGHT,
+    PAD_RIGHT_STICK,
     PAD_RT,
     PAD_START,
     PAD_UP,
     PAD_X,
     PAD_Y,
 )
+
+# Controller glyph layout families
+comptime PAD_LAYOUT_XBOX: Int = 0
+comptime PAD_LAYOUT_SONY: Int = 1
+comptime PAD_LAYOUT_SWITCH: Int = 2
 
 # Generic engine-standard prompt action IDs (games can also resolve arbitrary actions via `InputMap`).
 comptime ACTION_NONE: Int = -1
@@ -47,7 +53,9 @@ comptime ACTION_SLOT_2: Int = 13
 comptime ACTION_SLOT_3: Int = 14
 comptime ACTION_SLOT_4: Int = 15
 comptime ACTION_MOVE: Int = 16
-comptime ACTION_COUNT: Int = 17
+comptime ACTION_LOOK: Int = 17
+comptime ACTION_CAMERA_RESET: Int = 18
+comptime ACTION_COUNT: Int = 19
 
 # Controller buttons as drawn.
 comptime BUTTON_A: Int = 0
@@ -66,6 +74,8 @@ comptime BUTTON_LEFT_STICK: Int = 12
 comptime BUTTON_LEFT_STICK_PRESS: Int = 13
 comptime BUTTON_START: Int = 14
 comptime BUTTON_BACK: Int = 15
+comptime BUTTON_RIGHT_STICK: Int = 16
+comptime BUTTON_RIGHT_STICK_PRESS: Int = 17
 
 # Shapes.
 comptime SHAPE_KEYCAP: Int = 0
@@ -94,6 +104,8 @@ def action_names() -> List[String]:
         String("slot3"),
         String("slot4"),
         String("move"),
+        String("look"),
+        String("camera_reset"),
     ]
 
 
@@ -136,6 +148,10 @@ def key_label(action: Int) -> String:
         return String(action - ACTION_SLOT_1 + 1)
     if action == ACTION_MOVE:
         return "WASD"
+    if action == ACTION_LOOK:
+        return "Mouse"
+    if action == ACTION_CAMERA_RESET:
+        return "MMB"
     return "?"
 
 
@@ -169,6 +185,10 @@ def pad_button(action: Int) -> Int:
         return BUTTON_DPAD_DOWN
     if action == ACTION_SLOT_4:
         return BUTTON_DPAD_LEFT
+    if action == ACTION_LOOK:
+        return BUTTON_RIGHT_STICK
+    if action == ACTION_CAMERA_RESET:
+        return BUTTON_RIGHT_STICK_PRESS
     return BUTTON_LEFT_STICK
 
 
@@ -200,6 +220,8 @@ def button_from_pad_code(pad_code: Int) -> Int:
         return BUTTON_DPAD_LEFT
     if pad_code == PAD_LEFT_STICK:
         return BUTTON_LEFT_STICK_PRESS
+    if pad_code == PAD_RIGHT_STICK:
+        return BUTTON_RIGHT_STICK_PRESS
     if pad_code == PAD_START:
         return BUTTON_START
     if pad_code == PAD_BACK:
@@ -236,38 +258,54 @@ def pad_shape(button: Int) -> Int:
     return SHAPE_STICK
 
 
-def pad_label(button: Int, sony: Bool) -> String:
-    """Text printed on a controller button; empty where the shape says it
-    (the PlayStation face buttons and the d-pad)."""
+def pad_label_for_layout(button: Int, layout: Int) -> String:
+    """Text printed on a controller button for Xbox (`PAD_LAYOUT_XBOX`), PlayStation (`PAD_LAYOUT_SONY`),
+    or Nintendo Switch (`PAD_LAYOUT_SWITCH`: swapped A/B & X/Y, L/R, ZL/ZR, +/-, LS/RS)."""
     if button < 0:
         return ""
+    var sony = (layout == PAD_LAYOUT_SONY)
+    var sw = (layout == PAD_LAYOUT_SWITCH)
     if button <= BUTTON_Y:
         if sony:
             return ""
+        if sw:
+            # Nintendo Switch physical face diamond: South=B, East=A, West=Y, North=X
+            var sw_letters = [String("B"), String("A"), String("Y"), String("X")]
+            return sw_letters[button]
         var letters = [String("A"), String("B"), String("X"), String("Y")]
         return letters[button]
     if button == BUTTON_LB:
-        return "L1" if sony else "LB"
+        return "L1" if sony else ("L" if sw else "LB")
     if button == BUTTON_RB:
-        return "R1" if sony else "RB"
+        return "R1" if sony else ("R" if sw else "RB")
     if button == BUTTON_LT:
-        return "L2" if sony else "LT"
+        return "L2" if sony else ("ZL" if sw else "LT")
     if button == BUTTON_RT:
-        return "R2" if sony else "RT"
+        return "R2" if sony else ("ZR" if sw else "RT")
     if button == BUTTON_START:
-        return "Options" if sony else "Menu"
+        return "Options" if sony else ("+" if sw else "Menu")
     if button == BUTTON_BACK:
-        return "Create" if sony else "View"
+        return "Create" if sony else ("-" if sw else "View")
     if button == BUTTON_LEFT_STICK_PRESS:
         return "L3" if sony else "LS"
     if button == BUTTON_LEFT_STICK:
         return "L"
+    if button == BUTTON_RIGHT_STICK_PRESS:
+        return "R3" if sony else "RS"
+    if button == BUTTON_RIGHT_STICK:
+        return "RS" if not sony else "R"
     return ""
 
 
-def face_color(button: Int, sony: Bool) -> UInt32:
-    """Fill of a round face button (Xbox), or the symbol colour (PlayStation)."""
-    if sony:
+def pad_label(button: Int, sony: Bool) -> String:
+    """Text printed on a controller button; empty where the shape says it
+    (the PlayStation face buttons and the d-pad)."""
+    return pad_label_for_layout(button, PAD_LAYOUT_SONY if sony else PAD_LAYOUT_XBOX)
+
+
+def face_color_for_layout(button: Int, layout: Int) -> UInt32:
+    """Fill of a round face button (Xbox / Nintendo Switch), or the symbol colour (PlayStation)."""
+    if layout == PAD_LAYOUT_SONY:
         if button == BUTTON_A:
             return 0x84AAFF   # cross
         if button == BUTTON_B:
@@ -275,6 +313,13 @@ def face_color(button: Int, sony: Bool) -> UInt32:
         if button == BUTTON_X:
             return 0xE79BD6   # square
         return 0x5ED3B5       # triangle
+    if layout == PAD_LAYOUT_SWITCH:
+        # Neutral charcoal Joy-Con / Pro Controller face caps with subtle Nintendo accents
+        if button == BUTTON_B:  # physical East 'A' confirm
+            return 0xE63946
+        if button == BUTTON_A:  # physical South 'B' back
+            return 0x3A4352
+        return 0x2F3744
     if button == BUTTON_A:
         return 0x56B054
     if button == BUTTON_B:
@@ -282,6 +327,24 @@ def face_color(button: Int, sony: Bool) -> UInt32:
     if button == BUTTON_X:
         return 0x3F7FD8
     return 0xE8B53A
+
+
+def face_color(button: Int, sony: Bool) -> UInt32:
+    """Fill of a round face button (Xbox), or the symbol colour (PlayStation)."""
+    return face_color_for_layout(button, PAD_LAYOUT_SONY if sony else PAD_LAYOUT_XBOX)
+
+
+def glyph_label_for_layout(
+    action: Int,
+    pad: Bool,
+    layout: Int = PAD_LAYOUT_XBOX,
+    keys: List[String] = List[String](),
+) -> String:
+    if not pad:
+        if action >= 0 and action < len(keys) and keys[action].byte_length() > 0:
+            return keys[action]
+        return key_label(action)
+    return pad_label_for_layout(pad_button(action), layout)
 
 
 def glyph_shape(action: Int, pad: Bool) -> Int:

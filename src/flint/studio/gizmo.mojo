@@ -93,6 +93,88 @@ struct ViewportRay(Copyable, ImplicitlyCopyable, Movable):
         ).normalized()
         return Self(cam_pos, d)
 
+    @staticmethod
+    def from_screen_ortho(
+        px: Float32,
+        py: Float32,
+        vp_x: Float32,
+        vp_y: Float32,
+        vp_w: Float32,
+        vp_h: Float32,
+        cam_pos: Vec3,
+        cam_fwd: Vec3,
+        cam_right: Vec3,
+        cam_up: Vec3,
+        ortho_half_height: Float32,
+    ) -> Self:
+        """Parallel orthographic ray originating on the camera plane at `(px, py)`."""
+        var w = max(Float32(1.0), vp_w)
+        var h = max(Float32(1.0), vp_h)
+        var aspect = w / h
+        var hh = max(Float32(1.0e-3), ortho_half_height) if isfinite(ortho_half_height) else Float32(5.0)
+        var hw = hh * aspect
+        var ndc_x = ((px - vp_x) / w) * Float32(2.0) - Float32(1.0)
+        var ndc_y = Float32(1.0) - ((py - vp_y) / h) * Float32(2.0)
+        var origin = cam_pos + cam_right.normalized() * (ndc_x * hw) + cam_up.normalized() * (ndc_y * hh)
+        return Self(origin, cam_fwd.normalized())
+
+
+def project_world_to_viewport_ortho(
+    world_pt: Vec3,
+    vp_x: Float32,
+    vp_y: Float32,
+    vp_w: Float32,
+    vp_h: Float32,
+    cam_pos: Vec3,
+    cam_fwd: Vec3,
+    cam_right: Vec3,
+    cam_up: Vec3,
+    ortho_half_height: Float32,
+    near_z: Float32 = -1000.0,
+) -> Tuple[Float32, Float32, Float32, Bool]:
+    """Orthographically projects `world_pt` to viewport screen coordinates `(sx, sy, z_view, visible)`."""
+    if not (
+        isfinite(world_pt.x) and isfinite(world_pt.y) and isfinite(world_pt.z)
+        and isfinite(cam_pos.x) and isfinite(cam_pos.y) and isfinite(cam_pos.z)
+        and isfinite(cam_fwd.x) and isfinite(cam_fwd.y) and isfinite(cam_fwd.z)
+        and isfinite(cam_right.x) and isfinite(cam_right.y) and isfinite(cam_right.z)
+        and isfinite(cam_up.x) and isfinite(cam_up.y) and isfinite(cam_up.z)
+        and isfinite(vp_x) and isfinite(vp_y) and isfinite(vp_w) and isfinite(vp_h)
+        and isfinite(ortho_half_height) and isfinite(near_z)
+    ):
+        return (0.0, 0.0, 0.0, False)
+    var rel = world_pt - cam_pos
+    var fwd = cam_fwd.normalized()
+    var z_v = rel.dot(fwd)
+    if not isfinite(z_v) or z_v < near_z:
+        return (0.0, 0.0, z_v if isfinite(z_v) else Float32(0.0), False)
+    var w = max(Float32(1.0), vp_w)
+    var h = max(Float32(1.0), vp_h)
+    var aspect = w / h
+    var hh = max(Float32(1.0e-3), ortho_half_height)
+    var hw = max(Float32(1.0e-3), hh * aspect)
+    var ndc_x = rel.dot(cam_right.normalized()) / hw
+    var ndc_y = rel.dot(cam_up.normalized()) / hh
+    var sx = vp_x + (ndc_x * Float32(0.5) + Float32(0.5)) * w
+    var sy = vp_y + (Float32(0.5) - ndc_y * Float32(0.5)) * h
+    if not (isfinite(sx) and isfinite(sy)):
+        return (0.0, 0.0, z_v, False)
+    return (sx, sy, z_v, True)
+
+
+def gizmo_world_scale_ortho(
+    ortho_half_height: Float32,
+    viewport_h: Int,
+    target_px: Float32 = 96.0,
+) -> Float32:
+    """Computes constant-screen-pixel handle length in orthographic view (distance-independent)."""
+    if not (isfinite(ortho_half_height) and isfinite(target_px)):
+        return Float32(1.0)
+    var hh = max(Float32(1.0e-3), ortho_half_height)
+    var world_per_px = (Float32(2.0) * hh) / Float32(max(1, viewport_h))
+    var res = max(Float32(1.0e-4), world_per_px * target_px)
+    return res if isfinite(res) else Float32(1.0)
+
 
 def project_world_to_viewport(
     world_pt: Vec3,

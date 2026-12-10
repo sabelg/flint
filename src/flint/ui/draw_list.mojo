@@ -17,6 +17,7 @@ comptime PRIM_IMAGE: UInt32 = 5
 comptime PRIM_POLYGON: UInt32 = 6      # header: bbox, u0 = vertex count; its data prims follow it
 comptime PRIM_POLY_DATA: UInt32 = 7    # 7 (x, y) vertices in words 0..13; never binned or drawn
 comptime PRIM_ARC: UInt32 = 8          # analytical SDF ring / rounded-cap arc / progress ring / spinner
+comptime PRIM_GLASS_LENS: UInt32 = 9   # GPU Snell refraction + RGB dispersion + blur + smin liquid-glass lens
 comptime POLY_VERTS_PER_PRIM: Int = 7
 comptime POLY_BREAK: Float32 = 3.0e38  # vertex x that separates two outlines
 
@@ -34,6 +35,8 @@ comptime UI_FLAG_HORIZ_GRADIENT: UInt32 = 1 << 10
 comptime UI_FLAG_OUTER_GLOW: UInt32 = 1 << 11
 comptime UI_FLAG_GLASS_SCRIM: UInt32 = 1 << 12
 comptime UI_FLAG_DASHED_FLOW: UInt32 = 1 << 13
+comptime UI_FLAG_GLASS_DISPERSION: UInt32 = 1 << 14
+comptime UI_FLAG_GLASS_SMIN: UInt32 = 1 << 15
 
 
 @always_inline
@@ -397,6 +400,56 @@ struct UiDrawList(Movable):
             max(Float32(1.0), blur_radius),
             flags,
         )
+
+    def add_glass_lens(
+        mut self,
+        x: Float32,
+        y: Float32,
+        w: Float32,
+        h: Float32,
+        tint_rgba8: UInt32,
+        rim_rgba8: UInt32 = 0x99EBF6FF,
+        corner_radius: Float32 = 12.0,
+        ior: Float32 = 1.50,
+        dispersion: Float32 = 0.048,
+        blur_radius: Float32 = 6.0,
+        smin_k: Float32 = 0.0,
+        bevel_px: Float32 = 12.0,
+        fresnel_strength: Float32 = 0.85,
+        drop_shadow: Bool = True,
+    ):
+        """Emits a dedicated 64-byte `PRIM_GLASS_LENS` GPU primitive carrying Snell IOR (`u0`),
+        RGB chromatic dispersion (`v0`), backdrop blur radius (`u1`), `smin` corner/droplet blend
+        radius (`v1`), corner radius (`param0`), bevel width (`param1`), and Fresnel (`param2`)."""
+        if self._clip_is_empty() or not (isfinite(x) and isfinite(y) and isfinite(w) and isfinite(h)):
+            return
+        if w <= Float32(0.0) or h <= Float32(0.0):
+            return
+        var c = self.current_clip()
+        var safe_ior = max(Float32(1.0), min(Float32(2.5), ior)) if isfinite(ior) else Float32(1.5)
+        var safe_disp = max(Float32(0.0), min(Float32(1.0), dispersion)) if isfinite(dispersion) else Float32(0.048)
+        var safe_blur = max(Float32(0.0), min(Float32(64.0), blur_radius)) if isfinite(blur_radius) else Float32(6.0)
+        var safe_smin = max(Float32(0.0), min(Float32(64.0), smin_k)) if isfinite(smin_k) else Float32(0.0)
+        var safe_rad = max(Float32(0.0), corner_radius) if isfinite(corner_radius) else Float32(12.0)
+        var safe_bev = max(Float32(0.5), bevel_px) if isfinite(bevel_px) else Float32(12.0)
+        var safe_fres = max(Float32(0.0), min(Float32(2.0), fresnel_strength)) if isfinite(fresnel_strength) else Float32(0.85)
+
+        var flags: UInt32 = UI_FLAG_GLASS_SCRIM | UI_FLAG_BORDER | UI_FLAG_TOP_BEVEL
+        if safe_disp > Float32(1.0e-5):
+            flags |= UI_FLAG_GLASS_DISPERSION
+        if safe_smin > Float32(1.0e-5):
+            flags |= UI_FLAG_GLASS_SMIN
+        if drop_shadow:
+            flags |= UI_FLAG_DROP_SHADOW
+        var hdr = (PRIM_GLASS_LENS & UInt32(0xF)) | (flags << UInt32(16))
+        self.prims.append(GpuUiPrim(
+            x, y, x + w, y + h,
+            safe_ior, safe_disp, safe_blur, safe_smin,
+            UInt32(c[0]) | (UInt32(c[1]) << 16),
+            UInt32(c[2]) | (UInt32(c[3]) << 16),
+            tint_rgba8, rim_rgba8,
+            safe_rad, safe_bev, safe_fres, hdr,
+        ))
 
     def add_glow_rect(
         mut self,

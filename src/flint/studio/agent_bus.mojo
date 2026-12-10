@@ -700,6 +700,8 @@ struct AgentSession(Copyable, Movable):
     var active_turn_id: UInt32
     var mcp_auth_token: String
     var acp_session_id: String
+    var domain_mask: UInt32
+    var hmac_verified: Bool
     var plan_entries: List[String]
     var turns: List[AgentTurn]
     var steps: List[AgentStep]
@@ -731,6 +733,8 @@ struct AgentSession(Copyable, Movable):
         self.active_turn_id = 0
         self.mcp_auth_token = "flint-agent-" + String(Int(agent_id))
         self.acp_session_id = String()
+        self.domain_mask = UInt32(0)
+        self.hmac_verified = False
         self.plan_entries = List[String]()
         self.turns = List[AgentTurn]()
         self.steps = List[AgentStep]()
@@ -767,6 +771,12 @@ struct AgentSession(Copyable, Movable):
 
     def is_busy(self) -> Bool:
         return self.status != AGENT_STATUS_IDLE and self.status != AGENT_STATUS_ERROR
+
+    def bind_authenticated_session(mut self, session_id: String, domain_mask: UInt32, hmac_verified: Bool):
+        """Binds a verified `AgentSessionIdentity` onto this live Studio agent session."""
+        self.acp_session_id = session_id
+        self.domain_mask = domain_mask
+        self.hmac_verified = hmac_verified
 
 
 # ============================================================================

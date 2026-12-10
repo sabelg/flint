@@ -1767,6 +1767,31 @@ def emit_studio_ui_draw_list(
     elif vhud_act.kind == VHUD_ACT_TOGGLE_ORTHO:
         studio.toggle_ortho_camera()
 
+    # Sync panel-scoped offscreen viewport targets & render Quad-View / PiP dividers when active
+    studio.sync_offscreen_viewports()
+    var q_border = studio.ui_ctx.studio_theme.border_control
+    var q_text = studio.ui_ctx.studio_theme.text_primary
+    var q_accent = studio.ui_ctx.studio_theme.accent_primary
+    if studio.quad_view.enabled and vp.w >= Float32(160.0) and vp.h >= Float32(120.0):
+        var sx = vp.x + vp.w * studio.quad_view.split_x
+        var sy = vp.y + vp.h * studio.quad_view.split_y
+        studio.ui_ctx.draw_list.add_line(sx, vp.y, sx, vp.bottom(), Float32(1.5), q_border)
+        studio.ui_ctx.draw_list.add_line(vp.x, sy, vp.right(), sy, Float32(1.5), q_border)
+        for pi in range(4):
+            ref pane = studio.quad_view.panes[pi]
+            if pane.active:
+                var lx = pane.rect.x + Float32(8.0)
+                var ly = pane.rect.y + Float32(6.0)
+                studio.ui_ctx.draw_list.add_rect(lx - Float32(3.0), ly - Float32(1.0), Float32(92.0), Float32(16.0), rgba8(12, 16, 22, 185), Float32(3.0))
+                studio.ui_ctx._draw_text(pane.label, lx, ly + Float32(1.0), Float32(10.0), q_text)
+    if studio.quad_view.pip_enabled and studio.quad_view.pip_pane.active:
+        ref pip = studio.quad_view.pip_pane
+        studio.ui_ctx.draw_list.add_rect_styled(
+            pip.rect.x, pip.rect.y, pip.rect.w, pip.rect.h,
+            rgba8(12, 16, 22, 160), q_accent, Float32(6.0), Float32(1.5), Float32(1.0), UI_FLAG_BORDER,
+        )
+        studio.ui_ctx._draw_text(pip.label, pip.rect.x + Float32(8.0), pip.rect.y + Float32(6.0), Float32(10.0), q_text)
+
     # Optional Gameplay HUD overlay (`WORKSPACE_PLAY` / `--gallery 06_play_hud`) inside SceneViewport
     if studio.gallery_play_hud_active and vp.w >= Float32(180.0) and vp.h >= Float32(130.0):
         _ = game_hud(studio.ui_ctx, 84, 100, 1250, vp.x, vp.y, vp.w, vp.h, show_controls_hint=True)

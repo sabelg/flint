@@ -8,7 +8,7 @@ and Reverse-Z `VK_FORMAT_D32_SFLOAT` depth (`depth_img`: `d = near_z / z_view`) 
 with a non-stalling `FRAMES_IN_FLIGHT` ring-buffered 1-pixel GPU compute readback state machine
 for `FlintAaaVulkanRenderer` plus Tier-0 software picking integration.
 """
-from std.math import isinf, isnan, max, min, tan
+from std.math import abs, isinf, isnan, max, min, tan
 from std.memory import bitcast
 from flint.core.math import Vec3
 from flint.platform.amdgpu import GpuBuffer
@@ -119,9 +119,13 @@ def decode_visbuffer_pick(
     jitter_clip_x: Float32 = 0.0,
     jitter_clip_y: Float32 = 0.0,
     instance_to_entity_bits: List[UInt64] = List[UInt64](),
+    is_ortho: Bool = False,
+    ortho_half_height: Float32 = 5.0,
+    far_z: Float32 = 1000.0,
 ) -> ViewportPickResult:
-    """Decodes 40-bit `R32G32_UINT` VisBuffer words + Reverse-Z `D32_SFLOAT` depth (`near_z / z_view`)
-    into exact entity/meshlet/material/primitive IDs and 3D world-space hit position."""
+    """Decodes 40-bit `R32G32_UINT` VisBuffer words + Reverse-Z `D32_SFLOAT` depth (`near_z / z_view`
+    for perspective, or `(far_z - z_view) / (far_z - near_z)` for orthographic) into exact
+    entity/meshlet/material/primitive IDs and 3D world-space hit position."""
     var res = ViewportPickResult()
     if vis_word0 == 0 or width <= 0 or height <= 0:
         return res
@@ -133,14 +137,21 @@ def decode_visbuffer_pick(
         return res
     if (
         (not _is_finite_f32(near_z))
-        or near_z <= Float32(0.0)
+        or ((not is_ortho) and near_z <= Float32(0.0))
         or near_z >= Float32(1.0e6)
     ):
         return res
-    if (
+    if not is_ortho and (
         (not _is_finite_f32(fov_y_deg))
         or fov_y_deg <= Float32(0.0)
         or fov_y_deg >= Float32(179.9)
+    ):
+        return res
+    if is_ortho and (
+        (not _is_finite_f32(ortho_half_height))
+        or ortho_half_height <= Float32(1.0e-5)
+        or (not _is_finite_f32(far_z))
+        or far_z <= near_z
     ):
         return res
     if (not _is_finite_f32(jitter_clip_x)) or (not _is_finite_f32(jitter_clip_y)):
@@ -183,17 +194,26 @@ def decode_visbuffer_pick(
     var cpx = max(0, min(width - 1, px))
     var cpy = max(0, min(height - 1, py))
     var aspect = Float32(width) / Float32(max(1, height))
-    var fov_rad = fov_y_deg * Float32(0.01745329252)
-    var tan_y = tan(fov_rad * Float32(0.5))
-    var tan_x = tan_y * aspect
 
     # Match Vulkan negative-height viewport (`flip_y = True`) + Halton TSR clip jitter in `aaa_gi_svgf.mojo`
     var ndc_x = ((Float32(cpx) + Float32(0.5)) / Float32(width)) * Float32(2.0) - Float32(1.0) - jitter_clip_x
     var ndc_y = Float32(1.0) - ((Float32(cpy) + Float32(0.5)) / Float32(height)) * Float32(2.0) - jitter_clip_y
 
-    var z_view = near_z / depth_d32
-    var x_view = ndc_x * tan_x * z_view
-    var y_view = ndc_y * tan_y * z_view
+    var z_view: Float32
+    var x_view: Float32
+    var y_view: Float32
+    if is_ortho:
+        var clamped_d = max(Float32(0.0), min(Float32(1.0), depth_d32))
+        z_view = far_z - clamped_d * (far_z - near_z)
+        x_view = ndc_x * ortho_half_height * aspect
+        y_view = ndc_y * ortho_half_height
+    else:
+        var fov_rad = fov_y_deg * Float32(0.01745329252)
+        var tan_y = tan(fov_rad * Float32(0.5))
+        var tan_x = tan_y * aspect
+        z_view = near_z / depth_d32
+        x_view = ndc_x * tan_x * z_view
+        y_view = ndc_y * tan_y * z_view
 
     var fwd_u = cam_fwd.normalized()
     var rgt_u = cam_right.normalized()
@@ -213,6 +233,189 @@ def decode_visbuffer_pick(
     res.linear_depth_m = z_view
     res.world_pos = wpos
     return res
+
+
+def decode_visbuffer_pick_ortho(
+    px: Int,
+    py: Int,
+    vis_word0: UInt32,
+    vis_word1: UInt32,
+    depth_d32: Float32,
+    width: Int,
+    height: Int,
+    cam_pos: Vec3,
+    cam_fwd: Vec3,
+    cam_right: Vec3,
+    cam_up: Vec3,
+    ortho_half_height: Float32,
+    near_z: Float32,
+    far_z: Float32 = 1000.0,
+    instance_to_entity: List[Int] = List[Int](),
+    instance_to_entity_bits: List[UInt64] = List[UInt64](),
+) -> ViewportPickResult:
+    """Orthographic VisBuffer pick decoder (Reverse-Z linear depth `(far_z - z_view) / (far_z - near_z)`)."""
+    return decode_visbuffer_pick(
+        px,
+        py,
+        vis_word0,
+        vis_word1,
+        depth_d32,
+        width,
+        height,
+        cam_pos,
+        cam_fwd,
+        cam_right,
+        cam_up,
+        Float32(55.0),
+        near_z,
+        instance_to_entity,
+        Float32(0.0),
+        Float32(0.0),
+        instance_to_entity_bits,
+        is_ortho=True,
+        ortho_half_height=ortho_half_height,
+        far_z=far_z,
+    )
+
+
+struct MarqueeSelectionRect(Copyable, ImplicitlyCopyable, Movable):
+    """Screen/viewport-pixel marquee rectangle for GPU VisBuffer box-picking."""
+    var x0: Int
+    var y0: Int
+    var x1: Int
+    var y1: Int
+    var additive: Bool
+    var toggle: Bool
+    var pane_id: Int
+
+    def __init__(
+        out self,
+        x0: Int = 0,
+        y0: Int = 0,
+        x1: Int = 0,
+        y1: Int = 0,
+        additive: Bool = False,
+        toggle: Bool = False,
+        pane_id: Int = 0,
+    ):
+        self.x0 = x0
+        self.y0 = y0
+        self.x1 = x1
+        self.y1 = y1
+        self.additive = additive
+        self.toggle = toggle
+        self.pane_id = pane_id
+
+    def normalized(self, max_w: Int, max_h: Int) -> Self:
+        if max_w <= 0 or max_h <= 0:
+            return Self(0, 0, 0, 0, self.additive, self.toggle, self.pane_id)
+        var lx = max(0, min(max_w - 1, min(self.x0, self.x1)))
+        var hx = max(0, min(max_w - 1, max(self.x0, self.x1)))
+        var ly = max(0, min(max_h - 1, min(self.y0, self.y1)))
+        var hy = max(0, min(max_h - 1, max(self.y0, self.y1)))
+        return Self(lx, ly, hx, hy, self.additive, self.toggle, self.pane_id)
+
+    @always_inline
+    def width(self) -> Int:
+        return max(0, abs(self.x1 - self.x0) + 1)
+
+    @always_inline
+    def height(self) -> Int:
+        return max(0, abs(self.y1 - self.y0) + 1)
+
+    @always_inline
+    def is_empty(self) -> Bool:
+        return self.x0 == self.x1 and self.y0 == self.y1
+
+
+def visbuffer_box_pick_shader() -> List[UInt32]:
+    """8x8 GPU Compute shader scanning a marquee rect `[min_x..max_x, min_y..max_y]` of
+    `BIND_AAA_VIS_TEX` and marking each visible instance slot (`inst_id & 0x3FF`) into
+    `BIND_AAA_POST_SCRATCH[out_off + slot] = 1` via `atomic_umax_word`."""
+    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
+    var b_post = s.buffer(BIND_AAA_POST_SCRATCH)
+    var vis_samp = s.sampled_image_2d(BIND_AAA_VIS_TEX, is_uint=True)
+
+    var min_x = s.push_word(0)
+    var min_y = s.push_word(1)
+    var box_w = s.push_word(2)
+    var box_h = s.push_word(3)
+    var out_off = s.push_word(4)
+    var max_slots = s.push_word(5)
+
+    var gx = s.invocation_axis(0)
+    var gy = s.invocation_axis(1)
+    var in_x = s.ult(gx, box_w)
+    var in_y = s.ult(gy, box_h)
+    s.begin_if(s.logical_and(in_x, in_y))
+    var coord = s.uvec2(s.iadd(min_x, gx), s.iadd(min_y, gy))
+    var vis_uv4 = s.texel_fetch_u2d(vis_samp, coord, s.uint(0))
+    var w0 = s.extract_u(vis_uv4, 0)
+    var w1 = s.extract_u(vis_uv4, 1)
+    var ml = s.bit_and(w0, s.uint(VISBUF_MESHLET_MASK))
+    s.begin_if(s.ine(ml, s.uint(0)))
+    var lo = s.shr(w0, s.uint(22))
+    var hi = s.shl(s.bit_and(s.shr(w1, s.uint(8)), s.uint(VISBUF_INST_HIGH_MASK)), s.uint(10))
+    var inst_id = s.bit_or(lo, hi)
+    s.begin_if(s.ult(inst_id, max_slots))
+    _ = s.atomic_umax_word(b_post, s.iadd(out_off, inst_id), s.uint(1))
+    s.end_if()
+    s.end_if()
+    s.end_if()
+    return s.finish()
+
+
+def box_pick_ids(
+    rect: MarqueeSelectionRect,
+    vis_w0: List[UInt32],
+    vis_w1: List[UInt32],
+    width: Int,
+    height: Int,
+    instance_to_entity: List[Int] = List[Int](),
+    excluded_entity_ids: List[Int] = List[Int](),
+) -> List[Int]:
+    """Extracts unique sorted hit entity IDs inside `rect` from a `R32G32_UINT` VisBuffer grid.
+    Unlike origin-point projection, every visible pixel of an entity inside the marquee counts."""
+    var out = List[Int]()
+    if width <= 0 or height <= 0 or len(vis_w0) < width * height or len(vis_w1) < width * height:
+        return out^
+    var nr = rect.normalized(width, height)
+    var seen = List[Int]()
+    for y in range(nr.y0, nr.y1 + 1):
+        var row_off = y * width
+        for x in range(nr.x0, nr.x1 + 1):
+            var idx = row_off + x
+            var w0 = vis_w0[idx]
+            if w0 == 0 or (w0 & VISBUF_MESHLET_MASK) == 0:
+                continue
+            var w1 = vis_w1[idx]
+            var inst_id = Int(w0 >> 22) | (Int((w1 >> 8) & VISBUF_INST_HIGH_MASK) << 10)
+            var ent_id = instance_to_entity[inst_id] if (inst_id >= 0 and inst_id < len(instance_to_entity)) else inst_id
+            if ent_id < 0:
+                continue
+            var excluded = False
+            for k in range(len(excluded_entity_ids)):
+                if excluded_entity_ids[k] == ent_id:
+                    excluded = True
+                    break
+            if excluded:
+                continue
+            var dup = False
+            for k in range(len(seen)):
+                if seen[k] == ent_id:
+                    dup = True
+                    break
+            if not dup:
+                seen.append(ent_id)
+    # Deterministic ascending sort
+    for i in range(1, len(seen)):
+        var key = seen[i]
+        var j = i - 1
+        while j >= 0 and seen[j] > key:
+            seen[j + 1] = seen[j]
+            j -= 1
+        seen[j + 1] = key
+    return seen^
 
 
 def visbuffer_pick_readback_shader() -> List[UInt32]:
@@ -328,6 +531,10 @@ struct VisBufferGpuPicker(Movable):
     var queued_inst_to_ent: List[Int]
     var queued_inst_to_bits: List[UInt64]
     var completed_results: List[Tuple[UInt64, ViewportPickResult]]
+    var completed_box_picks: List[Tuple[UInt64, List[Int]]]
+    var has_pending_box_pick: Bool
+    var queued_box_rect: MarqueeSelectionRect
+    var queued_box_request_id: UInt64
     var total_submitted: Int
     var total_harvested: Int
 
@@ -347,6 +554,10 @@ struct VisBufferGpuPicker(Movable):
         self.queued_inst_to_ent = List[Int]()
         self.queued_inst_to_bits = List[UInt64]()
         self.completed_results = List[Tuple[UInt64, ViewportPickResult]]()
+        self.completed_box_picks = List[Tuple[UInt64, List[Int]]]()
+        self.has_pending_box_pick = False
+        self.queued_box_rect = MarqueeSelectionRect()
+        self.queued_box_request_id = 0
         self.total_submitted = 0
         self.total_harvested = 0
 
@@ -628,6 +839,35 @@ struct VisBufferGpuPicker(Movable):
                 _ = self.completed_results.pop(i)
                 return Optional[ViewportPickResult](res)
         return None
+
+    def request_box_pick(mut self, rect: MarqueeSelectionRect) -> UInt64:
+        """Queues a GPU VisBuffer marquee box-pick request with zero CPU stalls."""
+        var req_id = self.next_request_id
+        self.next_request_id += 1
+        self.queued_box_rect = rect
+        self.queued_box_request_id = req_id
+        self.has_pending_box_pick = True
+        return req_id
+
+    def push_software_box_pick_result(mut self, request_id: UInt64, var entity_ids: List[Int]):
+        """Completes a VisBuffer marquee box-pick into the async harvest queue."""
+        if self.has_pending_box_pick and self.queued_box_request_id == request_id:
+            self.has_pending_box_pick = False
+        self.completed_box_picks.append((request_id, entity_ids^))
+        self.total_submitted += 1
+        self.total_harvested += 1
+
+    def poll_box_pick_ids(mut self) -> Tuple[Bool, UInt64, List[Int]]:
+        """Pops the oldest completed marquee box-pick result `(ok, request_id, entity_ids)`."""
+        if len(self.completed_box_picks) == 0:
+            return (False, UInt64(0), List[Int]())
+        var req_id = self.completed_box_picks[0][0]
+        var ids = self.completed_box_picks[0][1].copy()
+        var rem = List[Tuple[UInt64, List[Int]]](capacity=max(0, len(self.completed_box_picks) - 1))
+        for i in range(1, len(self.completed_box_picks)):
+            rem.append((self.completed_box_picks[i][0], self.completed_box_picks[i][1].copy()))
+        self.completed_box_picks = rem^
+        return (True, req_id, ids^)
 
 
 def pick_renderer_viewport_once(

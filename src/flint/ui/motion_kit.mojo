@@ -29,6 +29,7 @@ from flint.ui.draw_list import (
     UI_FLAG_HORIZ_GRADIENT,
     UiDrawList,
 )
+from flint.ui.flexbox_dock import RectF
 from flint.ui.theme import StudioTheme, rgba8
 
 comptime _PI: Float32 = 3.14159265
@@ -137,6 +138,10 @@ struct DynamicIsland(Copyable, Movable):
         var b = self.bounds(anchor_cx, top_y)
         return _pt_in_rect(px, py, b[0], b[1], b[2], b[3])
 
+    def render_rect(self, mut dl: UiDrawList, theme: StudioTheme, r: RectF):
+        """Renders `DynamicIsland` centered inside a `FlexTree` / `UiContext` layout rect."""
+        self.render(dl, theme, r.x + r.w * Float32(0.5), r.y)
+
     def render(self, mut dl: UiDrawList, theme: StudioTheme, anchor_cx: Float32, top_y: Float32):
         var b = self.bounds(anchor_cx, top_y)
         var x = b[0]; var y = b[1]; var w = b[2]; var h = b[3]
@@ -152,10 +157,11 @@ struct DynamicIsland(Copyable, Movable):
         if self.state != ISLAND_COMPACT:
             dl.add_glow_rect(x, y, w, h, UInt32(0), with_alpha(accent, 52), r, Float32(8.0))
 
-        dl.add_glass_panel(
+        dl.add_glass_lens(
             x, y, w, h,
-            with_alpha(theme.l4_overlay, 224),
-            r, Float32(4.0), Float32(1.0), theme.border_strong, True, True,
+            with_alpha(theme.l4_overlay, 210),
+            theme.border_strong,
+            r, Float32(1.48), Float32(0.042), Float32(8.0), Float32(4.0),
         )
 
         # Left status indicator dot / spinner / progress ring
@@ -263,6 +269,9 @@ struct DirectionAwareTabs(Copyable, Movable):
         var bar_w = max(Float32(8.0), self.pill_w.value * Float32(0.45))
         var bar_x = self.pill_x.value + (self.pill_w.value - bar_w) * Float32(0.5)
         dl.add_accent_bar(bar_x, y + h - pad - Float32(2.5), bar_w, Float32(2.0), theme.accent_primary, True)
+
+    def render_rect(self, mut dl: UiDrawList, theme: StudioTheme, r: RectF):
+        self.render(dl, theme, r.x, r.y, r.w, r.h)
 
 
 struct DrawerViewSpec(Copyable, Movable):
@@ -409,6 +418,9 @@ struct ShiftCard(Copyable, Movable):
                 x + inset + Float32(10.0), lift_y + inset + inner_h + tray_h * Float32(0.5),
                 Float32(24.0) * t, Float32(3.0), theme.accent_primary, True,
             )
+
+    def render_rect(self, mut dl: UiDrawList, theme: StudioTheme, r: RectF):
+        self.render(dl, theme, r.x, r.y, r.w, r.h)
 
 
 def render_texture_card(

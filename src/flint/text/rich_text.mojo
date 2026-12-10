@@ -35,10 +35,13 @@ from flint.text.bidi import (
 from flint.text.shaper import ShapedGlyph, ShapedRun, TextShaper, FontFallbackChain
 from flint.ui.button_glyphs import (
     ACTION_NONE,
+    PAD_LAYOUT_XBOX,
     SHAPE_KEYCAP,
     action_id,
+    action_names,
     glyph_from_input_map,
     glyph_label,
+    glyph_label_for_layout,
     glyph_shape,
     glyph_width,
 )
@@ -782,3 +785,22 @@ def layout_rich_shaped(
 
 def run_width_text(font: SdfFont, text: String, px: Float32) -> Float32:
     return font.measure(text, px)
+
+
+def resolve_rich_button_prompt(
+    input_map: InputMap,
+    action: Int,
+    fallback_text: String = "",
+    pad: Bool = False,
+    layout: Int = PAD_LAYOUT_XBOX,
+) -> Tuple[Int, String, UInt32]:
+    """Resolves a `[btn=...]` rich-text prompt via `InputMap` (`glyph_from_input_map`),
+    falling back to `glyph_label_for_layout` (Xbox / PlayStation / Switch / Right-Stick)."""
+    var names = action_names()
+    if action >= 0 and action < len(names):
+        var g = glyph_from_input_map(input_map, names[action])
+        if g[1].byte_length() > 0 and g[1] != "?":
+            return g
+    var shape = glyph_shape(action, pad)
+    var lbl = fallback_text if fallback_text.byte_length() > 0 else glyph_label_for_layout(action, pad, layout)
+    return (shape, lbl, UInt32(0xE2E8F0))

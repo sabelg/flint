@@ -29,6 +29,7 @@ from flint.ui.animator import (
     UiSpring,
 )
 from flint.ui.draw_list import UiDrawList
+from flint.ui.flexbox_dock import RectF
 from flint.ui.theme import StudioTheme, rgba8
 
 
@@ -444,24 +445,28 @@ def draw_glass_surface(
     radius: Float32,
     mat: GlassMaterialParams,
     rim_boost: Float32 = Float32(0.0),
+    smin_k: Float32 = Float32(0.0),
 ):
-    """Emits a layered GPU SDF glass surface (shadow + Kawase glass panel + specular top glint)."""
+    """Emits a GPU `PRIM_GLASS_LENS` optical surface (Snell IOR + RGB dispersion + blur + smin + Fresnel)."""
     var fill_a = Int(Float32(42.0) + mat.tint_strength * Float32(130.0))
     var fill_col = _with_alpha(mat.tint_rgba, fill_a)
     var border_a = Int(min(Float32(235.0), Float32(95.0) + mat.specular_strength * Float32(80.0) + rim_boost * Float32(60.0)))
     var rim_col = rgba8(235, 246, 255, border_a)
     dl.add_ambient_shadow(x, y, w, h, radius, Float32(12.0), 96, Float32(3.0))
-    dl.add_glass_panel(
+    dl.add_glass_lens(
         x,
         y,
         w,
         h,
         fill_col,
-        radius,
-        Float32(max(2, mat.blur_radius_px * 2)),
-        Float32(1.25),
         rim_col,
-        True,
+        radius,
+        mat.ior,
+        mat.dispersion,
+        Float32(max(2, mat.blur_radius_px * 2)),
+        smin_k,
+        mat.bevel_width_px,
+        mat.specular_strength + rim_boost * Float32(0.35),
         True,
     )
     # Specular top bevel glint
@@ -530,6 +535,9 @@ struct GlassButton(Copyable, Movable):
         draw_glass_surface(dl, sx, sy, sw, sh, sh * Float32(0.5), self.mat, self.rim_spring.value)
         _ = theme
 
+    def render_rect(self, mut dl: UiDrawList, theme: StudioTheme, r: RectF):
+        self.render(dl, theme, r.x, r.y, r.w, r.h)
+
 
 struct GlassActionButton(Copyable, Movable):
     """Verb: Merge — async action pill whose trailing droplet melts into the body via `smin`."""
@@ -590,6 +598,19 @@ struct GlassActionButton(Copyable, Movable):
         var smooth_k = Float32(6.0) + Float32(14.0) * (Float32(1.0) - abs(m * Float32(2.0) - Float32(1.0))) + m * Float32(8.0)
         return GlassLensShape(cx, cy, bw * Float32(0.5), bh * Float32(0.5), bh * Float32(0.5), True, drop_cx, cy, drop_r, smooth_k)
 
+    def render(self, mut dl: UiDrawList, theme: StudioTheme, x: Float32, y: Float32, w: Float32, h: Float32):
+        var ls = self.lens_shape(x, y, w, h)
+        var bw = ls.half_w * Float32(2.0)
+        var bh = ls.half_h * Float32(2.0)
+        draw_glass_surface(dl, ls.cx - ls.half_w, ls.cy - ls.half_h, bw, bh, ls.radius, self.mat, Float32(0.4), ls.smooth_k)
+        if ls.has_droplet and ls.drop_r > Float32(1.0):
+            var d = ls.drop_r * Float32(2.0)
+            draw_glass_surface(dl, ls.drop_cx - ls.drop_r, ls.drop_cy - ls.drop_r, d, d, ls.drop_r, self.mat, Float32(0.5), ls.smooth_k)
+        _ = theme
+
+    def render_rect(self, mut dl: UiDrawList, theme: StudioTheme, r: RectF):
+        self.render(dl, theme, r.x, r.y, r.w, r.h)
+
 
 struct GlassTabs(Copyable, Movable):
     """Verb: Travel — segmented tabs whose refracting glass lens stretches with travel velocity."""
@@ -624,6 +645,25 @@ struct GlassTabs(Copyable, Movable):
         var pill_w = seg_w * stretch
         var center_x = x + (self.pos_spring.value + Float32(0.5)) * seg_w
         return GlassLensShape.pill(center_x - pill_w * Float32(0.5), y + Float32(2.0), pill_w, h - Float32(4.0), (h - Float32(4.0)) * Float32(0.5))
+
+    def render(self, mut dl: UiDrawList, theme: StudioTheme, x: Float32, y: Float32, total_w: Float32, h: Float32):
+        # Track recessed background + traveling refracting glass lens pill
+        dl.add_rect(x, y, total_w, h, rgba8(16, 20, 28, 175), h * Float32(0.5))
+        var ls = self.lens_shape(x, y, total_w, h)
+        draw_glass_surface(
+            dl,
+            ls.cx - ls.half_w,
+            ls.cy - ls.half_h,
+            ls.half_w * Float32(2.0),
+            ls.half_h * Float32(2.0),
+            ls.radius,
+            self.mat,
+            Float32(0.35),
+        )
+        _ = theme
+
+    def render_rect(self, mut dl: UiDrawList, theme: StudioTheme, r: RectF):
+        self.render(dl, theme, r.x, r.y, r.w, r.h)
 
 
 struct GlassSlideToConfirm(Copyable, Movable):
@@ -679,6 +719,21 @@ struct GlassSlideToConfirm(Copyable, Movable):
     def is_settled(self) -> Bool:
         return (not self.dragging) and self.thumb_spring.is_settled() and self.swell_spring.is_settled()
 
+    def render(self, mut dl: UiDrawList, theme: StudioTheme, x: Float32, y: Float32, w: Float32, h: Float32):
+        var r = h * Float32(0.5)
+        dl.add_rect(x, y, w, h, rgba8(16, 20, 28, 185), r)
+        var pad = Float32(3.0)
+        var knob_h = max(Float32(12.0), (h - pad * Float32(2.0)) * self.swell_spring.value)
+        var knob_w = max(knob_h, min(w * Float32(0.36), knob_h * Float32(1.45)))
+        var travel = max(Float32(0.0), w - pad * Float32(2.0) - knob_w)
+        var kx = x + pad + travel * _clamp01(self.thumb_spring.value)
+        var ky = y + (h - knob_h) * Float32(0.5)
+        draw_glass_surface(dl, kx, ky, knob_w, knob_h, knob_h * Float32(0.5), self.mat, Float32(0.5) if self.dragging else Float32(0.2))
+        _ = theme
+
+    def render_rect(self, mut dl: UiDrawList, theme: StudioTheme, r: RectF):
+        self.render(dl, theme, r.x, r.y, r.w, r.h)
+
 
 struct GlassSwitch(Copyable, Movable):
     """Verb: Flip — on/off switch whose knob swells into clear glass while crossing the track."""
@@ -706,6 +761,19 @@ struct GlassSwitch(Copyable, Movable):
 
     def is_settled(self) -> Bool:
         return self.pos_spring.is_settled() and self.swell_spring.is_settled()
+
+    def render(self, mut dl: UiDrawList, theme: StudioTheme, x: Float32, y: Float32, w: Float32, h: Float32):
+        var track_col = theme.accent_primary if self.checked else rgba8(46, 54, 68, 210)
+        dl.add_rect(x, y, w, h, track_col, h * Float32(0.5))
+        var pad = Float32(2.5)
+        var knob_d = max(Float32(10.0), (h - pad * Float32(2.0)) * self.swell_spring.value)
+        var travel = max(Float32(0.0), w - pad * Float32(2.0) - (h - pad * Float32(2.0)))
+        var cx = x + pad + (h - pad * Float32(2.0)) * Float32(0.5) + travel * _clamp01(self.pos_spring.value)
+        var cy = y + h * Float32(0.5)
+        draw_glass_surface(dl, cx - knob_d * Float32(0.5), cy - knob_d * Float32(0.5), knob_d, knob_d, knob_d * Float32(0.5), self.mat, Float32(0.45))
+
+    def render_rect(self, mut dl: UiDrawList, theme: StudioTheme, r: RectF):
+        self.render(dl, theme, r.x, r.y, r.w, r.h)
 
 
 struct GlassRangeSlider(Copyable, Movable):
@@ -739,6 +807,21 @@ struct GlassRangeSlider(Copyable, Movable):
     def is_settled(self) -> Bool:
         return self.pos_spring.is_settled() and self.lens_scale_spring.is_settled()
 
+    def render(self, mut dl: UiDrawList, theme: StudioTheme, x: Float32, y: Float32, w: Float32, h: Float32):
+        var bar_h = max(Float32(4.0), h * Float32(0.28))
+        var bar_y = y + (h - bar_h) * Float32(0.5)
+        dl.add_rect(x, bar_y, w, bar_h, rgba8(34, 42, 56, 200), bar_h * Float32(0.5))
+        var t = _clamp01(self.pos_spring.value)
+        dl.add_rect(x, bar_y, max(Float32(2.0), w * t), bar_h, theme.accent_primary, bar_h * Float32(0.5))
+        var pill_h = max(Float32(14.0), h * Float32(0.82) * self.lens_scale_spring.value)
+        var pill_w = max(pill_h, pill_h * Float32(1.45))
+        var px = x + w * t - pill_w * Float32(0.5)
+        var py = y + (h - pill_h) * Float32(0.5)
+        draw_glass_surface(dl, px, py, pill_w, pill_h, pill_h * Float32(0.5), self.mat, Float32(0.55) if self.holding else Float32(0.2))
+
+    def render_rect(self, mut dl: UiDrawList, theme: StudioTheme, r: RectF):
+        self.render(dl, theme, r.x, r.y, r.w, r.h)
+
 
 struct GlassCard(Copyable, Movable):
     """Verb: Hold — frosted glass card whose rim bends moving backdrops."""
@@ -753,6 +836,9 @@ struct GlassCard(Copyable, Movable):
 
     def render(self, mut dl: UiDrawList, x: Float32, y: Float32, w: Float32, h: Float32, radius: Float32 = Float32(16.0)):
         draw_glass_surface(dl, x, y, w, h, radius, self.mat, Float32(0.15))
+
+    def render_rect(self, mut dl: UiDrawList, r: RectF, radius: Float32 = Float32(16.0)):
+        self.render(dl, r.x, r.y, r.w, r.h, radius)
 
 
 struct GlassToastEntry(Copyable, Movable):

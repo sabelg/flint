@@ -14,6 +14,7 @@ from std.collections import List
 from std.math import abs, isfinite
 from flint.assets.json import JsonDocument, parse_json
 from flint.assets.json_write import json_quote
+from flint.ui.draw_list import UiDrawList
 
 # Flexbox Axes & Alignment
 comptime FLEX_ROW: Int = 0
@@ -145,6 +146,13 @@ struct FlexStyle(Copyable, ImplicitlyCopyable, Movable):
     var gap: Float32
     var fixed_w: Float32   # <= 0 means auto
     var fixed_h: Float32   # <= 0 means auto
+    var glass_lens: Bool
+    var glass_ior: Float32
+    var glass_dispersion: Float32
+    var glass_blur_px: Float32
+    var glass_smin_k: Float32
+    var glass_tint_rgba: UInt32
+    var glass_radius_px: Float32
 
     def __init__(out self, direction: Int = FLEX_COL):
         self.direction = direction
@@ -165,6 +173,33 @@ struct FlexStyle(Copyable, ImplicitlyCopyable, Movable):
         self.gap = 0.0
         self.fixed_w = 0.0
         self.fixed_h = 0.0
+        self.glass_lens = False
+        self.glass_ior = Float32(1.50)
+        self.glass_dispersion = Float32(0.048)
+        self.glass_blur_px = Float32(8.0)
+        self.glass_smin_k = Float32(0.0)
+        self.glass_tint_rgba = UInt32(0x4C161C26)
+        self.glass_radius_px = Float32(12.0)
+
+    def with_glass(
+        self,
+        tint_rgba: UInt32 = 0x5C161C26,
+        radius_px: Float32 = 12.0,
+        ior: Float32 = 1.50,
+        dispersion: Float32 = 0.048,
+        blur_px: Float32 = 8.0,
+        smin_k: Float32 = 0.0,
+    ) -> Self:
+        """Enables GPU `PRIM_GLASS_LENS` optical surface metadata on this `FlexStyle`."""
+        var out = self
+        out.glass_lens = True
+        out.glass_tint_rgba = tint_rgba
+        out.glass_radius_px = max(Float32(0.0), radius_px) if isfinite(radius_px) else Float32(12.0)
+        out.glass_ior = max(Float32(1.0), min(Float32(2.5), ior)) if isfinite(ior) else Float32(1.50)
+        out.glass_dispersion = max(Float32(0.0), min(Float32(1.0), dispersion)) if isfinite(dispersion) else Float32(0.048)
+        out.glass_blur_px = max(Float32(0.0), min(Float32(64.0), blur_px)) if isfinite(blur_px) else Float32(8.0)
+        out.glass_smin_k = max(Float32(0.0), min(Float32(64.0), smin_k)) if isfinite(smin_k) else Float32(0.0)
+        return out
 
     @staticmethod
     def row(gap: Float32 = 4.0, pad: Float32 = 0.0, align_items: Int = ALIGN_CENTER) -> Self:
@@ -241,6 +276,32 @@ struct FlexTree(Copyable, Movable):
         if parent >= 0 and parent < idx:
             self.nodes[parent].children.append(idx)
         return idx
+
+    def emit_glass_backdrops(self, mut dl: UiDrawList) -> Int:
+        """Emits GPU `PRIM_GLASS_LENS` primitives for every laid-out `FlexNode` with `glass_lens=True`."""
+        var emitted = 0
+        for i in range(len(self.nodes)):
+            ref st = self.nodes[i].style
+            if not st.glass_lens:
+                continue
+            var r = self.nodes[i].rect
+            if r.w <= Float32(0.0) or r.h <= Float32(0.0):
+                continue
+            dl.add_glass_lens(
+                r.x,
+                r.y,
+                r.w,
+                r.h,
+                st.glass_tint_rgba,
+                UInt32(0x99EBF6FF),
+                st.glass_radius_px,
+                st.glass_ior,
+                st.glass_dispersion,
+                st.glass_blur_px,
+                st.glass_smin_k,
+            )
+            emitted += 1
+        return emitted
 
     def _measure_single_node(mut self, idx: Int):
         var n_ch = len(self.nodes[idx].children)
