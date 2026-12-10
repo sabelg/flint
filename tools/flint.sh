@@ -713,6 +713,11 @@ cmd_build() {
             "${ROOT}/tests/test_flint_v6_build_dx_ci.mojo"
             "${ROOT}/tests/test_flint_v6_render_spine.mojo"
             "${ROOT}/tests/test_flint_v6_core_ecs_wasm.mojo"
+            "${ROOT}/tests/test_flint_v6_w2_platforms_webgpu.mojo"
+            "${ROOT}/tests/test_flint_v6_w2_studio_ui_i18n.mojo"
+            "${ROOT}/tests/test_flint_v6_w2_content_cad_ml.mojo"
+            "${ROOT}/tests/test_flint_v6_w2_physics_rl_ai.mojo"
+            "${ROOT}/tests/test_flint_v6_w2_character_anim.mojo"
         )
         build_outs+=(
             "${ROOT}/build/flint-test"
@@ -722,6 +727,11 @@ cmd_build() {
             "${ROOT}/build/flint-v6-build-dx-ci-test"
             "${ROOT}/build/flint-v6-render-spine-test"
             "${ROOT}/build/flint-v6-core-ecs-wasm-test"
+            "${ROOT}/build/flint-v6-w2-platforms-webgpu-test"
+            "${ROOT}/build/flint-v6-w2-studio-ui-i18n-test"
+            "${ROOT}/build/flint-v6-w2-content-cad-ml-test"
+            "${ROOT}/build/flint-v6-w2-physics-rl-ai-test"
+            "${ROOT}/build/flint-v6-w2-character-anim-test"
         )
         build_labels+=(
             "tests/test_flint.mojo -> build/flint-test"
@@ -731,6 +741,11 @@ cmd_build() {
             "tests/test_flint_v6_build_dx_ci.mojo -> build/flint-v6-build-dx-ci-test"
             "tests/test_flint_v6_render_spine.mojo -> build/flint-v6-render-spine-test"
             "tests/test_flint_v6_core_ecs_wasm.mojo -> build/flint-v6-core-ecs-wasm-test"
+            "tests/test_flint_v6_w2_platforms_webgpu.mojo -> build/flint-v6-w2-platforms-webgpu-test"
+            "tests/test_flint_v6_w2_studio_ui_i18n.mojo -> build/flint-v6-w2-studio-ui-i18n-test"
+            "tests/test_flint_v6_w2_content_cad_ml.mojo -> build/flint-v6-w2-content-cad-ml-test"
+            "tests/test_flint_v6_w2_physics_rl_ai.mojo -> build/flint-v6-w2-physics-rl-ai-test"
+            "tests/test_flint_v6_w2_character_anim.mojo -> build/flint-v6-w2-character-anim-test"
         )
     fi
     if [[ "$target" == "all" || "$target" == "test" || "$target" == "e2e" ]]; then
@@ -863,6 +878,11 @@ CORE_TEST_SUITES=(
     test_flint_v6_build_dx_ci
     test_flint_v6_render_spine
     test_flint_v6_core_ecs_wasm
+    test_flint_v6_w2_platforms_webgpu
+    test_flint_v6_w2_studio_ui_i18n
+    test_flint_v6_w2_content_cad_ml
+    test_flint_v6_w2_physics_rl_ai
+    test_flint_v6_w2_character_anim
     test_e2e
     test_cycles
 )
@@ -1076,6 +1096,16 @@ cmd_test() {
         "${ROOT}/build/flint-v6-render-spine-test"
         echo "[Flint] Running Flint v6 Core/ECS/Wasm test suite..."
         "${ROOT}/build/flint-v6-core-ecs-wasm-test"
+        echo "[Flint] Running Flint v6 W2 Platforms/WebGPU test suite..."
+        "${ROOT}/build/flint-v6-w2-platforms-webgpu-test"
+        echo "[Flint] Running Flint v6 W2 Studio/UI/i18n test suite..."
+        "${ROOT}/build/flint-v6-w2-studio-ui-i18n-test"
+        echo "[Flint] Running Flint v6 W2 Content/CAD/ML test suite..."
+        "${ROOT}/build/flint-v6-w2-content-cad-ml-test"
+        echo "[Flint] Running Flint v6 W2 Physics/RL/AI test suite..."
+        "${ROOT}/build/flint-v6-w2-physics-rl-ai-test"
+        echo "[Flint] Running Flint v6 W2 Character/Anim test suite..."
+        "${ROOT}/build/flint-v6-w2-character-anim-test"
     elif [[ "$sub" == "v5" ]]; then
         cmd_build v5
         run_v5_suites
@@ -1132,6 +1162,16 @@ cmd_test() {
         "${ROOT}/build/flint-v6-render-spine-test"
         echo "[Flint] Running Flint v6 Core/ECS/Wasm test suite..."
         "${ROOT}/build/flint-v6-core-ecs-wasm-test"
+        echo "[Flint] Running Flint v6 W2 Platforms/WebGPU test suite..."
+        "${ROOT}/build/flint-v6-w2-platforms-webgpu-test"
+        echo "[Flint] Running Flint v6 W2 Studio/UI/i18n test suite..."
+        "${ROOT}/build/flint-v6-w2-studio-ui-i18n-test"
+        echo "[Flint] Running Flint v6 W2 Content/CAD/ML test suite..."
+        "${ROOT}/build/flint-v6-w2-content-cad-ml-test"
+        echo "[Flint] Running Flint v6 W2 Physics/RL/AI test suite..."
+        "${ROOT}/build/flint-v6-w2-physics-rl-ai-test"
+        echo "[Flint] Running Flint v6 W2 Character/Anim test suite..."
+        "${ROOT}/build/flint-v6-w2-character-anim-test"
         echo "[Flint] Running Flint Engine E2E test suite..."
         "${ROOT}/build/flint-e2e"
         run_v5_suites
@@ -1321,6 +1361,11 @@ cmd_studio() {
     export FLINT_STUDIO_IDE_FILE=""
     case "${1:-}" in
         --ide|--ide-window|--ide-embedded|--ide-gui|--moves) cmd_studio_ide "$@"; return ;;
+        --build-image-worker)
+            resolve_mojo
+            compile_mojo "$ROOT/tools/creative_image.mojo" "$ROOT/build/flint-creative-image" "-O3" "$ROOT/tools"
+            return
+            ;;
         --takes)
             shift
             resolve_mojo
@@ -1856,6 +1901,11 @@ cmd_gate() {
     "${ROOT}/build/flint-v6-build-dx-ci-test"
     "${ROOT}/build/flint-v6-render-spine-test"
     "${ROOT}/build/flint-v6-core-ecs-wasm-test"
+    "${ROOT}/build/flint-v6-w2-platforms-webgpu-test"
+    "${ROOT}/build/flint-v6-w2-studio-ui-i18n-test"
+    "${ROOT}/build/flint-v6-w2-content-cad-ml-test"
+    "${ROOT}/build/flint-v6-w2-physics-rl-ai-test"
+    "${ROOT}/build/flint-v6-w2-character-anim-test"
     bash "${ROOT}/tests/test_studio_ide.sh"
     bash "${ROOT}/tests/test_studio_profile_compare.sh"
     build_studio_suites

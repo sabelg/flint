@@ -207,8 +207,17 @@ def _sys_traversal_fixed(
         )
         var sample = ps.step_with_physics(dt, kc.controller, physics)
         # Keep KCC trigger/overlap proxy synchronized during parkour_override!
-        if kc.proxy_body_id >= 0:
-            physics.sync_kcc_proxy(kc.proxy_body_id, kc.controller.pos, kc.controller.velocity)
+        var kcc_pid = physics.find_kcc_proxy_by_owner(e.to_bits())
+        if kcc_pid >= 0:
+            _ = physics.sync_kcc_proxy(
+                kcc_pid,
+                kc.controller.pos,
+                kc.controller.cfg.radius,
+                kc.controller.cfg.half_height,
+                kc.controller.cfg.up,
+                kc.controller.cfg.filter,
+                kc.active,
+            )
 
         var lt_opt = world.get_ptr_mut[LocalTransform](e)
         if lt_opt:

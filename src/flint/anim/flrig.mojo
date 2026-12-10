@@ -173,6 +173,7 @@ struct FrigRigDef(Copyable, Movable):
     var sockets: List[FrigSocketDef]
     var ik_chains: List[FrigIkChainDef]
     var constraints: List[FrigConstraintDef]
+    var source_version: Int
 
     def __init__(out self, name: String = ""):
         self.name = name
@@ -181,6 +182,7 @@ struct FrigRigDef(Copyable, Movable):
         self.sockets = List[FrigSocketDef]()
         self.ik_chains = List[FrigIkChainDef]()
         self.constraints = List[FrigConstraintDef]()
+        self.source_version = 0
 
     def __init__(out self, *, copy: Self):
         self.name = copy.name
@@ -189,6 +191,15 @@ struct FrigRigDef(Copyable, Movable):
         self.sockets = copy.sockets.copy()
         self.ik_chains = copy.ik_chains.copy()
         self.constraints = copy.constraints.copy()
+        self.source_version = copy.source_version
+
+    def has_v2_extensions(self) -> Bool:
+        if len(self.ik_chains) > 0 or len(self.constraints) > 0:
+            return True
+        for i in range(len(self.joints)):
+            if self.joints[i].has_inverse_bind or self.joints[i].has_dof_limits:
+                return True
+        return False
 
     def find_joint(self, name: String) -> Int:
         for i in range(len(self.joints)):
@@ -254,8 +265,10 @@ def validate_rig_bindings(rig: FrigRigDef) raises:
 
 
 def save_flrig_bytes(rig: FrigRigDef) -> List[UInt8]:
+    var emit_v1 = (rig.source_version == 1) and (not rig.has_v2_extensions())
+    var out_ver = 1 if emit_v1 else FRIG_VERSION
     var w = BlobWriter()
-    w.begin(FRIG_FOURCC, FRIG_VERSION)
+    w.begin(FRIG_FOURCC, out_ver)
     w.text(rig.name)
 
     w.u32(UInt32(len(rig.joints)))
@@ -290,38 +303,39 @@ def save_flrig_bytes(rig: FrigRigDef) -> List[UInt8]:
 
     # .flrig v2 payload: per-joint inverse-bind matrices + DOF swing-twist cone limits,
     # IK chains, and serialized RigConstraint definitions.
-    for i in range(len(rig.joints)):
-        ref j = rig.joints[i]
-        w.boolean(j.has_inverse_bind)
-        for m in range(16):
-            w.f32(j.inverse_bind.values[m])
-        w.boolean(j.has_dof_limits)
-        w.vec3(j.twist_axis)
-        w.f32(j.swing_x_rad)
-        w.f32(j.swing_z_rad)
-        w.f32(j.twist_min_rad)
-        w.f32(j.twist_max_rad)
+    if not emit_v1:
+        for i in range(len(rig.joints)):
+            ref j = rig.joints[i]
+            w.boolean(j.has_inverse_bind)
+            for m in range(16):
+                w.f32(j.inverse_bind.values[m])
+            w.boolean(j.has_dof_limits)
+            w.vec3(j.twist_axis)
+            w.f32(j.swing_x_rad)
+            w.f32(j.swing_z_rad)
+            w.f32(j.twist_min_rad)
+            w.f32(j.twist_max_rad)
 
-    w.u32(UInt32(len(rig.ik_chains)))
-    for ci in range(len(rig.ik_chains)):
-        ref ik = rig.ik_chains[ci]
-        w.text(ik.name)
-        w.text(ik.root_joint)
-        w.text(ik.mid_joint)
-        w.text(ik.end_joint)
-        w.vec3(ik.pole_local)
-        w.integer(ik.chain_kind)
+        w.u32(UInt32(len(rig.ik_chains)))
+        for ci in range(len(rig.ik_chains)):
+            ref ik = rig.ik_chains[ci]
+            w.text(ik.name)
+            w.text(ik.root_joint)
+            w.text(ik.mid_joint)
+            w.text(ik.end_joint)
+            w.vec3(ik.pole_local)
+            w.integer(ik.chain_kind)
 
-    w.u32(UInt32(len(rig.constraints)))
-    for ci in range(len(rig.constraints)):
-        ref c = rig.constraints[ci]
-        w.integer(c.kind)
-        w.integer(c.node_a)
-        w.integer(c.node_b)
-        w.f32(c.target_value)
-        w.f32(c.min_limit)
-        w.f32(c.max_limit)
-        w.f32(c.stiffness)
+        w.u32(UInt32(len(rig.constraints)))
+        for ci in range(len(rig.constraints)):
+            ref c = rig.constraints[ci]
+            w.integer(c.kind)
+            w.integer(c.node_a)
+            w.integer(c.node_b)
+            w.f32(c.target_value)
+            w.f32(c.min_limit)
+            w.f32(c.max_limit)
+            w.f32(c.stiffness)
 
     w.end()
     return w.data.copy()
@@ -338,6 +352,7 @@ def load_flrig_bytes(data: List[UInt8]) raises -> FrigRigDef:
     var r = BlobReader(data.copy())
     var version = r.enter(FRIG_FOURCC, FRIG_VERSION)
     var out = FrigRigDef(r.text())
+    out.source_version = version
     if r.failed:
         raise Error("corrupted .flrig header")
 

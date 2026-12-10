@@ -198,7 +198,7 @@ def _sys_tactical_ai_update(
         # Automatic Perception -> Blackboard threat/stimulus synchronization
         if perc_opt:
             ref pres = perc_opt.value()[unsafe_offset=0]
-            var p_idx_opt = pres.entity_to_perceiver.get(e.id)
+            var p_idx_opt = pres.entity_to_perceiver.get(e.to_bits())
             if p_idx_opt:
                 pres.system.sync_to_blackboard(p_idx_opt.value(), ag.blackboard)
         var lt_opt = world.get_ptr_mut[LocalTransform](e)
