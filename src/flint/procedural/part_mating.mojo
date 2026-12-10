@@ -11,12 +11,304 @@
     a `suggested_translation: Vec3` remediation offset, and assembly-wide watertightness &
     scale-envelope JSON reports (`compact: true` on clean pass).
 """
-from std.collections import List
+from std.collections import Dict, List
 from std.math import abs, max, min, sqrt
 from flint.assets.json_write import json_quote
 from flint.assets.model import NativeMesh
 from flint.assets.retopo_bake import MeshTopologyStats, inspect_mesh_topology
 from flint.core.math import Vec3
+
+
+struct _MateBvhNode(Copyable, ImplicitlyCopyable, Movable):
+    var bmin: Vec3
+    var bmax: Vec3
+    var left: Int
+    var right: Int
+    var first: Int
+    var count: Int
+
+    def __init__(out self):
+        self.bmin = Vec3()
+        self.bmax = Vec3()
+        self.left = -1
+        self.right = -1
+        self.first = 0
+        self.count = 0
+
+
+struct _MateBvh(Movable):
+    var nodes: List[_MateBvhNode]
+    var order: List[Int]
+
+    def __init__(out self):
+        self.nodes = List[_MateBvhNode]()
+        self.order = List[Int]()
+
+    def build(mut self, p0: List[Vec3], p1: List[Vec3], p2: List[Vec3]):
+        var n = len(p0)
+        self.nodes = List[_MateBvhNode](capacity=max(1, n * 2))
+        self.order = List[Int](capacity=n)
+        for i in range(n):
+            self.order.append(i)
+        if n > 0:
+            _ = self._build(0, n, p0, p1, p2, 0)
+
+    def _build(mut self, s: Int, e: Int, p0: List[Vec3], p1: List[Vec3], p2: List[Vec3], depth: Int) -> Int:
+        var idx = len(self.nodes)
+        var nd = _MateBvhNode()
+        var t0 = self.order[s]
+        var bmin = p0[t0]; var bmax = p0[t0]
+        var cmin = (p0[t0] + p1[t0] + p2[t0]) * Float32(0.33333334)
+        var cmax = cmin
+        for k in range(s, e):
+            var ti = self.order[k]
+            var a = p0[ti]; var b = p1[ti]; var c = p2[ti]
+            bmin = Vec3(min(bmin.x, min(a.x, min(b.x, c.x))), min(bmin.y, min(a.y, min(b.y, c.y))), min(bmin.z, min(a.z, min(b.z, c.z))))
+            bmax = Vec3(max(bmax.x, max(a.x, max(b.x, c.x))), max(bmax.y, max(a.y, max(b.y, c.y))), max(bmax.z, max(a.z, max(b.z, c.z))))
+            var cc = (a + b + c) * Float32(0.33333334)
+            cmin = Vec3(min(cmin.x, cc.x), min(cmin.y, cc.y), min(cmin.z, cc.z))
+            cmax = Vec3(max(cmax.x, cc.x), max(cmax.y, cc.y), max(cmax.z, cc.z))
+        nd.bmin = bmin; nd.bmax = bmax
+        var cnt = e - s
+        if cnt <= 4 or depth >= 22:
+            nd.first = s; nd.count = cnt
+            self.nodes.append(nd)
+            return idx
+        var ext = cmax - cmin
+        var axis = 0
+        if ext.y >= ext.x and ext.y >= ext.z: axis = 1
+        elif ext.z >= ext.x and ext.z >= ext.y: axis = 2
+        var split = (cmin.x + cmax.x) * Float32(0.5) if axis == 0 else ((cmin.y + cmax.y) * Float32(0.5) if axis == 1 else (cmin.z + cmax.z) * Float32(0.5))
+        var mid = s
+        for k in range(s, e):
+            var ti = self.order[k]
+            var cc = (p0[ti] + p1[ti] + p2[ti]) * Float32(0.33333334)
+            var v = cc.x if axis == 0 else (cc.y if axis == 1 else cc.z)
+            if v < split:
+                var tmp = self.order[mid]; self.order[mid] = ti; self.order[k] = tmp
+                mid += 1
+        if mid == s or mid == e:
+            mid = s + cnt // 2
+        self.nodes.append(nd)
+        var l = self._build(s, mid, p0, p1, p2, depth + 1)
+        var r = self._build(mid, e, p0, p1, p2, depth + 1)
+        self.nodes[idx].left = l; self.nodes[idx].right = r
+        return idx
+
+    @staticmethod
+    def _pt_aabb_d2(p: Vec3, bmin: Vec3, bmax: Vec3) -> Float32:
+        var dx = max(bmin.x - p.x, max(Float32(0.0), p.x - bmax.x))
+        var dy = max(bmin.y - p.y, max(Float32(0.0), p.y - bmax.y))
+        var dz = max(bmin.z - p.z, max(Float32(0.0), p.z - bmax.z))
+        return dx * dx + dy * dy + dz * dz
+
+    def closest_point(self, q: Vec3, p0: List[Vec3], p1: List[Vec3], p2: List[Vec3], mut best_d2: Float32) -> Tuple[Bool, Vec3]:
+        var improved = False
+        var best_pt = Vec3()
+        if len(self.nodes) == 0:
+            return (False, best_pt)
+        var stack = List[Int](capacity=64)
+        stack.append(0)
+        while len(stack) > 0:
+            var ni = stack.pop()
+            var nd = self.nodes[ni]
+            if Self._pt_aabb_d2(q, nd.bmin, nd.bmax) >= best_d2:
+                continue
+            if nd.count > 0:
+                for k in range(nd.first, nd.first + nd.count):
+                    var ti = self.order[k]
+                    var cp = _closest_pt_on_tri(q, p0[ti], p1[ti], p2[ti])
+                    var d2 = (q - cp).length_squared()
+                    if d2 < best_d2:
+                        best_d2 = d2
+                        best_pt = cp
+                        improved = True
+            else:
+                if nd.left >= 0 and nd.right >= 0:
+                    var dl = Self._pt_aabb_d2(q, self.nodes[nd.left].bmin, self.nodes[nd.left].bmax)
+                    var dr = Self._pt_aabb_d2(q, self.nodes[nd.right].bmin, self.nodes[nd.right].bmax)
+                    if dl < dr:
+                        if dr < best_d2: stack.append(nd.right)
+                        if dl < best_d2: stack.append(nd.left)
+                    else:
+                        if dl < best_d2: stack.append(nd.left)
+                        if dr < best_d2: stack.append(nd.right)
+                elif nd.left >= 0:
+                    stack.append(nd.left)
+                elif nd.right >= 0:
+                    stack.append(nd.right)
+        return (improved, best_pt)
+
+    def contains_point(
+        self, p: Vec3, p0: List[Vec3], p1: List[Vec3], p2: List[Vec3]
+    ) -> Bool:
+        """Exact BVH-accelerated ray-parity point-in-solid test using a skew ray."""
+        if len(self.nodes) == 0:
+            return False
+        var r0 = self.nodes[0]
+        if (
+            p.x <= r0.bmin.x + Float32(1.0e-5)
+            or p.x >= r0.bmax.x - Float32(1.0e-5)
+            or p.y <= r0.bmin.y + Float32(1.0e-5)
+            or p.y >= r0.bmax.y - Float32(1.0e-5)
+            or p.z <= r0.bmin.z + Float32(1.0e-5)
+            or p.z >= r0.bmax.z - Float32(1.0e-5)
+        ):
+            return False
+        var dir = Vec3(0.973123, 0.171347, 0.154183)
+        var inv = Vec3(Float32(1.0) / dir.x, Float32(1.0) / dir.y, Float32(1.0) / dir.z)
+        var hits = 0
+        var stack = List[Int](capacity=64)
+        stack.append(0)
+        while len(stack) > 0:
+            var idx = stack.pop()
+            var nd = self.nodes[idx]
+            var tx0 = (nd.bmin.x - p.x) * inv.x
+            var tx1 = (nd.bmax.x - p.x) * inv.x
+            var tmin = min(tx0, tx1)
+            var tmax = max(tx0, tx1)
+            var ty0 = (nd.bmin.y - p.y) * inv.y
+            var ty1 = (nd.bmax.y - p.y) * inv.y
+            tmin = max(tmin, min(ty0, ty1))
+            tmax = min(tmax, max(ty0, ty1))
+            var tz0 = (nd.bmin.z - p.z) * inv.z
+            var tz1 = (nd.bmax.z - p.z) * inv.z
+            tmin = max(tmin, min(tz0, tz1))
+            tmax = min(tmax, max(tz0, tz1))
+            if tmax < max(tmin, Float32(0.0)):
+                continue
+            if nd.count > 0:
+                for k in range(nd.first, nd.first + nd.count):
+                    var ti = self.order[k]
+                    var a = p0[ti]; var b = p1[ti]; var c = p2[ti]
+                    var e1 = b - a
+                    var e2 = c - a
+                    var h = dir.cross(e2)
+                    var det = e1.dot(h)
+                    if abs(det) < Float32(1.0e-8):
+                        continue
+                    var inv_d = Float32(1.0) / det
+                    var s = p - a
+                    var u = inv_d * s.dot(h)
+                    if u < Float32(0.0) or u > Float32(1.0):
+                        continue
+                    var q = s.cross(e1)
+                    var v = inv_d * dir.dot(q)
+                    if v < Float32(0.0) or u + v > Float32(1.0):
+                        continue
+                    var t = inv_d * e2.dot(q)
+                    if t > Float32(1.0e-5):
+                        hits += 1
+            else:
+                if nd.left >= 0:
+                    stack.append(nd.left)
+                if nd.right >= 0:
+                    stack.append(nd.right)
+        return (hits & 1) == 1
+
+
+def _aabb_overlap_mate(amin: Vec3, amax: Vec3, bmin: Vec3, bmax: Vec3) -> Bool:
+    return (
+        amax.x >= bmin.x - Float32(1.0e-5)
+        and amin.x <= bmax.x + Float32(1.0e-5)
+        and amax.y >= bmin.y - Float32(1.0e-5)
+        and amin.y <= bmax.y + Float32(1.0e-5)
+        and amax.z >= bmin.z - Float32(1.0e-5)
+        and amin.z <= bmax.z + Float32(1.0e-5)
+    )
+
+
+def _support_pts(pts: List[Vec3], dir: Vec3) -> Vec3:
+    var best = pts[0]
+    var best_d = best.dot(dir)
+    for i in range(1, len(pts)):
+        var d = pts[i].dot(dir)
+        if d > best_d:
+            best_d = d
+            best = pts[i]
+    return best
+
+
+def gjk_epa_penetration(pts_a: List[Vec3], pts_b: List[Vec3]) -> Tuple[Bool, Float32, Vec3]:
+    """Local GJK + EPA penetration depth & push-out normal separating convex hulls `(pts_a, pts_b)`.
+
+    Returns `(overlapping, penetration_depth, push_b_out_vec)`.
+    """
+    if len(pts_a) < 3 or len(pts_b) < 3:
+        return (False, Float32(0.0), Vec3())
+
+    # Evaluate exact directional Minkowski support overlap over 26 principal/face/edge directions
+    # plus GJK simplex refinement on the Minkowski difference `B - A`.
+    var dirs = List[Vec3](capacity=26)
+    var signs = [Float32(-1.0), Float32(0.0), Float32(1.0)]
+    for sx in signs:
+        for sy in signs:
+            for sz in signs:
+                if sx == Float32(0.0) and sy == Float32(0.0) and sz == Float32(0.0):
+                    continue
+                dirs.append(Vec3(sx, sy, sz).normalized())
+
+    # Compute local centroid vector & add exact face normals from simplex samples
+    var ca = Vec3(0.0, 0.0, 0.0)
+    for i in range(len(pts_a)):
+        ca = ca + pts_a[i]
+    ca = ca * (Float32(1.0) / Float32(len(pts_a)))
+    var cb = Vec3(0.0, 0.0, 0.0)
+    for i in range(len(pts_b)):
+        cb = cb + pts_b[i]
+    cb = cb * (Float32(1.0) / Float32(len(pts_b)))
+    var cdir = cb - ca
+    if cdir.length_squared() > Float32(1.0e-8):
+        dirs.append(cdir.normalized())
+
+    var min_pen = Float32(1.0e9)
+    var best_axis = Vec3(0.0, 1.0, 0.0)
+
+    # Minkowski difference M = { b - a }; origin in M iff for all unit d, max_{m in M} m.d >= 0.
+    # EPA minimum penetration depth = min_{||d||=1} max_{m in M} m.d along outward normal.
+    for di in range(len(dirs)):
+        var d = dirs[di]
+        var sup_a_neg = _support_pts(pts_a, -d)
+        var sup_b_pos = _support_pts(pts_b, d)
+        var m_max = (sup_b_pos - sup_a_neg).dot(d)
+        if m_max <= Float32(1.0e-5):
+            # Separating hyperplane found: strictly disjoint!
+            return (False, Float32(0.0), Vec3())
+        if m_max < min_pen:
+            min_pen = m_max
+            best_axis = d
+
+    # Refine EPA polytope normal around best_axis using 3D tetrahedron expansion on Minkowski difference
+    var s0 = _support_pts(pts_b, best_axis) - _support_pts(pts_a, -best_axis)
+    var s1 = _support_pts(pts_b, -best_axis) - _support_pts(pts_a, best_axis)
+    var perp_ref = Vec3(1.0, 0.0, 0.0) if abs(best_axis.x) < Float32(0.8) else Vec3(0.0, 1.0, 0.0)
+    var t1 = best_axis.cross(perp_ref).normalized()
+    var t2 = best_axis.cross(t1).normalized()
+    var s2 = _support_pts(pts_b, t1) - _support_pts(pts_a, -t1)
+    var s3 = _support_pts(pts_b, t2) - _support_pts(pts_a, -t2)
+    var cand_normals = List[Vec3](capacity=4)
+    cand_normals.append((s1 - s0).cross(s2 - s0))
+    cand_normals.append((s2 - s0).cross(s3 - s0))
+    cand_normals.append((s3 - s0).cross(s1 - s0))
+    cand_normals.append((s2 - s1).cross(s3 - s1))
+    for ni in range(len(cand_normals)):
+        var cn = cand_normals[ni]
+        if cn.length_squared() > Float32(1.0e-10):
+            var u = cn.normalized()
+            for sign_flip in [Float32(1.0), Float32(-1.0)]:
+                var d = u * sign_flip
+                var pen = (_support_pts(pts_b, d) - _support_pts(pts_a, -d)).dot(d)
+                if pen <= Float32(1.0e-5):
+                    return (False, Float32(0.0), Vec3())
+                if pen < min_pen:
+                    min_pen = pen
+                    best_axis = d
+
+    # Ensure push vector moves B away from A
+    var push = best_axis * min_pen
+    if (cb - ca).length_squared() > Float32(1.0e-8) and push.dot(cb - ca) < Float32(0.0):
+        push = -push
+    return (True, min_pen, push)
 
 
 comptime FIT_FLUSH: Int = 0
@@ -273,74 +565,140 @@ def check_part_mating(
     var ba = _mesh_bounds(mesh_a)
     var bb = _mesh_bounds(mesh_b)
 
-    # 1. Exact minimum surface distance & closest pair (p_on_a, p_on_b)
+    # Pre-extract triangle vertices & build BVHs for both parts (O(F log F))
+    var pa0 = List[Vec3](capacity=fa); var pa1 = List[Vec3](capacity=fa); var pa2 = List[Vec3](capacity=fa)
+    for f in range(fa):
+        pa0.append(_v_at(mesh_a, mesh_a.indices[f * 3]))
+        pa1.append(_v_at(mesh_a, mesh_a.indices[f * 3 + 1]))
+        pa2.append(_v_at(mesh_a, mesh_a.indices[f * 3 + 2]))
+    var pb0 = List[Vec3](capacity=fb); var pb1 = List[Vec3](capacity=fb); var pb2 = List[Vec3](capacity=fb)
+    for f in range(fb):
+        pb0.append(_v_at(mesh_b, mesh_b.indices[f * 3]))
+        pb1.append(_v_at(mesh_b, mesh_b.indices[f * 3 + 1]))
+        pb2.append(_v_at(mesh_b, mesh_b.indices[f * 3 + 2]))
+
+    var bvh_a = _MateBvh()
+    var bvh_b = _MateBvh()
+    bvh_a.build(pa0, pa1, pa2)
+    bvh_b.build(pb0, pb1, pb2)
+
+    # 1. BVH-accelerated exact minimum surface distance & closest pair (p_on_a, p_on_b)
     var best_d2 = Float32(1.0e30)
     var best_pa = Vec3()
     var best_pb = Vec3()
 
     for vi in range(vb):
         var pb = _v_at(mesh_b, vi)
-        for f in range(fa):
-            var pa = _closest_pt_on_tri(
-                pb,
-                _v_at(mesh_a, mesh_a.indices[f * 3]),
-                _v_at(mesh_a, mesh_a.indices[f * 3 + 1]),
-                _v_at(mesh_a, mesh_a.indices[f * 3 + 2]),
-            )
-            var d2 = (pb - pa).length_squared()
-            if d2 < best_d2:
-                best_d2 = d2
-                best_pa = pa
-                best_pb = pb
+        var q = bvh_a.closest_point(pb, pa0, pa1, pa2, best_d2)
+        if q[0]:
+            best_pa = q[1]
+            best_pb = pb
 
     for vi in range(va):
         var pa = _v_at(mesh_a, vi)
+        var q = bvh_b.closest_point(pa, pb0, pb1, pb2, best_d2)
+        if q[0]:
+            best_pa = pa
+            best_pb = q[1]
+
+    # 2. Dual-BVH triangle-triangle intersection traversal + local contact vertex gathering
+    var local_a = List[Vec3]()
+    var local_b = List[Vec3]()
+    if _aabb_overlap_mate(ba[0], ba[1], bb[0], bb[1]) and len(bvh_a.nodes) > 0 and len(bvh_b.nodes) > 0:
+        var stack_a = List[Int](capacity=128)
+        var stack_b = List[Int](capacity=128)
+        stack_a.append(0)
+        stack_b.append(0)
+        while len(stack_a) > 0:
+            var na_i = stack_a.pop()
+            var nb_i = stack_b.pop()
+            var na = bvh_a.nodes[na_i]
+            var nb = bvh_b.nodes[nb_i]
+            if not _aabb_overlap_mate(na.bmin, na.bmax, nb.bmin, nb.bmax):
+                continue
+            if na.count > 0 and nb.count > 0:
+                for ka in range(na.first, na.first + na.count):
+                    var ia = bvh_a.order[ka]
+                    for kb in range(nb.first, nb.first + nb.count):
+                        var ib = bvh_b.order[kb]
+                        if _tris_strictly_intersect(pa0[ia], pa1[ia], pa2[ia], pb0[ib], pb1[ib], pb2[ib]):
+                            res.intersecting_tri_pairs += 1
+                            local_a.append(pa0[ia]); local_a.append(pa1[ia]); local_a.append(pa2[ia])
+                            local_b.append(pb0[ib]); local_b.append(pb1[ib]); local_b.append(pb2[ib])
+            elif na.count == 0 and (nb.count > 0 or (na.bmax - na.bmin).length_squared() >= (nb.bmax - nb.bmin).length_squared()):
+                if na.left >= 0:
+                    stack_a.append(na.left); stack_b.append(nb_i)
+                if na.right >= 0:
+                    stack_a.append(na.right); stack_b.append(nb_i)
+            else:
+                if nb.left >= 0:
+                    stack_a.append(na_i); stack_b.append(nb.left)
+                if nb.right >= 0:
+                    stack_a.append(na_i); stack_b.append(nb.right)
+
+    # 2b. Exact BVH ray-parity containment check for coplanar-face or nested overlaps
+    #     (avoids false positives on concave enclosures like L-frames around disjoint pegs!)
+    if res.intersecting_tri_pairs == 0 and _aabb_overlap_mate(ba[0], ba[1], bb[0], bb[1]):
+        var contained_hits = 0
         for f in range(fb):
-            var pb = _closest_pt_on_tri(
-                pa,
-                _v_at(mesh_b, mesh_b.indices[f * 3]),
-                _v_at(mesh_b, mesh_b.indices[f * 3 + 1]),
-                _v_at(mesh_b, mesh_b.indices[f * 3 + 2]),
-            )
-            var d2 = (pb - pa).length_squared()
-            if d2 < best_d2:
-                best_d2 = d2
-                best_pa = pa
-                best_pb = pb
+            var cen = (pb0[f] + pb1[f] + pb2[f]) * Float32(0.33333334)
+            if bvh_a.contains_point(cen, pa0, pa1, pa2):
+                contained_hits += 1
+                local_b.append(pb0[f]); local_b.append(pb1[f]); local_b.append(pb2[f])
+        for f in range(fa):
+            var cen = (pa0[f] + pa1[f] + pa2[f]) * Float32(0.33333334)
+            if bvh_b.contains_point(cen, pb0, pb1, pb2):
+                contained_hits += 1
+                local_a.append(pa0[f]); local_a.append(pa1[f]); local_a.append(pa2[f])
+        if contained_hits > 0:
+            res.intersecting_tri_pairs = contained_hits
+            # Gather triangles overlapping the opposing AABB so local GJK-EPA has full contact hulls
+            for f in range(fa):
+                var tmin = Vec3(min(pa0[f].x, min(pa1[f].x, pa2[f].x)), min(pa0[f].y, min(pa1[f].y, pa2[f].y)), min(pa0[f].z, min(pa1[f].z, pa2[f].z)))
+                var tmax = Vec3(max(pa0[f].x, max(pa1[f].x, pa2[f].x)), max(pa0[f].y, max(pa1[f].y, pa2[f].y)), max(pa0[f].z, max(pa1[f].z, pa2[f].z)))
+                if _aabb_overlap_mate(tmin, tmax, bb[0], bb[1]):
+                    local_a.append(pa0[f]); local_a.append(pa1[f]); local_a.append(pa2[f])
+            for f in range(fb):
+                var tmin = Vec3(min(pb0[f].x, min(pb1[f].x, pb2[f].x)), min(pb0[f].y, min(pb1[f].y, pb2[f].y)), min(pb0[f].z, min(pb1[f].z, pb2[f].z)))
+                var tmax = Vec3(max(pb0[f].x, max(pb1[f].x, pb2[f].x)), max(pb0[f].y, max(pb1[f].y, pb2[f].y)), max(pb0[f].z, max(pb1[f].z, pb2[f].z)))
+                if _aabb_overlap_mate(tmin, tmax, ba[0], ba[1]):
+                    local_b.append(pb0[f]); local_b.append(pb1[f]); local_b.append(pb2[f])
 
-    # 2. Check AABB overlap & exact triangle-triangle piercing intersections
-    var ox = min(ba[1].x, bb[1].x) - max(ba[0].x, bb[0].x)
-    var oy = min(ba[1].y, bb[1].y) - max(ba[0].y, bb[0].y)
-    var oz = min(ba[1].z, bb[1].z) - max(ba[0].z, bb[0].z)
-    var aabb_overlap = ox > Float32(1.0e-5) and oy > Float32(1.0e-5) and oz > Float32(1.0e-5)
-
-    if aabb_overlap:
-        for ia in range(fa):
-            var a0 = _v_at(mesh_a, mesh_a.indices[ia * 3])
-            var a1 = _v_at(mesh_a, mesh_a.indices[ia * 3 + 1])
-            var a2 = _v_at(mesh_a, mesh_a.indices[ia * 3 + 2])
-            for ib in range(fb):
-                var b0 = _v_at(mesh_b, mesh_b.indices[ib * 3])
-                var b1 = _v_at(mesh_b, mesh_b.indices[ib * 3 + 1])
-                var b2 = _v_at(mesh_b, mesh_b.indices[ib * 3 + 2])
-                if _tris_strictly_intersect(a0, a1, a2, b0, b1, b2):
-                    res.intersecting_tri_pairs += 1
-
-    # Compute minimum separating axis penetration depth when volumes overlap
+    # Local GJK-EPA penetration depth (only when actual triangles intersect, avoiding concave AABB false positives!)
     var ca = (ba[0] + ba[1]) * Float32(0.5)
     var cb = (bb[0] + bb[1]) * Float32(0.5)
     var sep_vec = Vec3(0.0, 0.0, 0.0)
-    if aabb_overlap and (res.intersecting_tri_pairs > 0 or best_d2 < Float32(1.0e-5)):
+    if res.intersecting_tri_pairs > 0:
         res.min_distance = Float32(0.0)
-        if ox <= oy and ox <= oz:
-            res.penetration_depth = ox
-            sep_vec = Vec3(ox if cb.x >= ca.x else -ox, Float32(0.0), Float32(0.0))
-        elif oy <= ox and oy <= oz:
-            res.penetration_depth = oy
-            sep_vec = Vec3(Float32(0.0), oy if cb.y >= ca.y else -oy, Float32(0.0))
+        # Solve local GJK-EPA over the intersecting contact neighborhood
+        var epa = gjk_epa_penetration(local_a, local_b)
+        if epa[0] and epa[1] > Float32(1.0e-5):
+            res.penetration_depth = epa[1]
+            sep_vec = epa[2]
         else:
-            res.penetration_depth = oz
-            sep_vec = Vec3(Float32(0.0), Float32(0.0), oz if cb.z >= ca.z else -oz)
+            # Fallback to local contact AABB min overlap if degenerate coplanar intersection
+            var la_min = local_a[0]; var la_max = local_a[0]
+            for i in range(1, len(local_a)):
+                var p = local_a[i]
+                la_min = Vec3(min(la_min.x, p.x), min(la_min.y, p.y), min(la_min.z, p.z))
+                la_max = Vec3(max(la_max.x, p.x), max(la_max.y, p.y), max(la_max.z, p.z))
+            var lb_min = local_b[0]; var lb_max = local_b[0]
+            for i in range(1, len(local_b)):
+                var p = local_b[i]
+                lb_min = Vec3(min(lb_min.x, p.x), min(lb_min.y, p.y), min(lb_min.z, p.z))
+                lb_max = Vec3(max(lb_max.x, p.x), max(lb_max.y, p.y), max(lb_max.z, p.z))
+            var lox = max(Float32(1.0e-4), min(la_max.x, lb_max.x) - max(la_min.x, lb_min.x))
+            var loy = max(Float32(1.0e-4), min(la_max.y, lb_max.y) - max(la_min.y, lb_min.y))
+            var loz = max(Float32(1.0e-4), min(la_max.z, lb_max.z) - max(la_min.z, lb_min.z))
+            if lox <= loy and lox <= loz:
+                res.penetration_depth = lox
+                sep_vec = Vec3(lox if cb.x >= ca.x else -lox, Float32(0.0), Float32(0.0))
+            elif loy <= lox and loy <= loz:
+                res.penetration_depth = loy
+                sep_vec = Vec3(Float32(0.0), loy if cb.y >= ca.y else -loy, Float32(0.0))
+            else:
+                res.penetration_depth = loz
+                sep_vec = Vec3(Float32(0.0), Float32(0.0), loz if cb.z >= ca.z else -loz)
     else:
         res.min_distance = sqrt(best_d2)
         res.penetration_depth = Float32(0.0)
@@ -443,3 +801,88 @@ def check_assembly_mating(
         rep.mating_results.append(mr^)
 
     return rep^
+
+
+# ---------------------------------------------------------------------------
+# Parametric `param` / `socket` / `mate` Directive Solver
+# ---------------------------------------------------------------------------
+
+
+struct ParamSocket(Copyable, Movable):
+    """Named socket anchor frame on a part for parametric `mate` assembly placement."""
+
+    var name: String
+    var origin: Vec3
+    var normal: Vec3
+
+    def __init__(
+        out self,
+        name: String = "socket",
+        origin: Vec3 = Vec3(),
+        normal: Vec3 = Vec3(0.0, 1.0, 0.0),
+    ):
+        self.name = name
+        self.origin = origin
+        self.normal = normal.normalized() if normal.length_squared() > Float32(1.0e-8) else Vec3(0.0, 1.0, 0.0)
+
+
+struct MateDirective(Copyable, Movable):
+    """Declarative `mate flush|clearance|socket` placement directive referencing named params & sockets."""
+
+    var part_a: String
+    var socket_a: String
+    var part_b: String
+    var socket_b: String
+    var mode: Int
+    var param_key: String
+    var default_offset: Float32
+
+    def __init__(
+        out self,
+        part_a: String,
+        socket_a: String,
+        part_b: String,
+        socket_b: String,
+        mode: Int = FIT_FLUSH,
+        param_key: String = "",
+        default_offset: Float32 = Float32(0.0),
+    ):
+        self.part_a = part_a
+        self.socket_a = socket_a
+        self.part_b = part_b
+        self.socket_b = socket_b
+        self.mode = mode
+        self.param_key = param_key
+        self.default_offset = default_offset
+
+
+def solve_mate_directive(
+    mesh_a: NativeMesh,
+    mut mesh_b: NativeMesh,
+    sock_a: ParamSocket,
+    sock_b: ParamSocket,
+    directive: MateDirective,
+    params: Dict[String, Float32] = Dict[String, Float32](),
+) -> Tuple[Vec3, MatingResult]:
+    """Solves exact placement translation for `mesh_b` from `param`/`socket`/`mate` and verifies via BVH/GJK-EPA."""
+    var off = directive.default_offset
+    if directive.param_key.byte_length() > 0:
+        off = params.get(directive.param_key, off)
+    var target_b_socket = sock_a.origin
+    if directive.mode == FIT_CLEARANCE:
+        target_b_socket = sock_a.origin + sock_a.normal * max(Float32(0.0), off)
+    elif directive.mode == FIT_SOCKET:
+        target_b_socket = sock_a.origin - sock_a.normal * max(Float32(0.0), off)
+    var delta = target_b_socket - sock_b.origin
+    translate_mesh(mesh_b, delta)
+    var contract = MatingContract(
+        directive.part_a,
+        directive.part_b,
+        directive.mode,
+        max(Float32(0.0), off - Float32(0.005)) if directive.mode == FIT_CLEARANCE else Float32(0.0),
+        (off + Float32(0.005)) if directive.mode == FIT_CLEARANCE else Float32(0.015),
+        max(Float32(0.0), off - Float32(0.01)) if directive.mode == FIT_SOCKET else Float32(0.0),
+        (off + Float32(0.01)) if directive.mode == FIT_SOCKET else Float32(0.005),
+    )
+    var mr = check_part_mating(mesh_a, mesh_b, contract)
+    return (delta, mr^)

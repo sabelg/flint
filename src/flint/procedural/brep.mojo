@@ -25,6 +25,85 @@ comptime BREP_BOOL_UNION: Int = 0
 comptime BREP_BOOL_SUBTRACT: Int = 1
 comptime BREP_BOOL_INTERSECT: Int = 2
 
+comptime SURFACE_PLANE: Int = 0
+comptime SURFACE_CYLINDER: Int = 1
+comptime SURFACE_SPHERE: Int = 2
+comptime SURFACE_CONE: Int = 3
+
+comptime EDGE_LINE: Int = 0
+comptime EDGE_CIRCLE: Int = 1
+comptime EDGE_ARC: Int = 2
+
+
+@fieldwise_init
+struct Vec3d(Copyable, ImplicitlyCopyable, Movable):
+    """Precision Float64 3D CAD coordinate vector."""
+    var x: Float64
+    var y: Float64
+    var z: Float64
+
+    def to_vec3(self) -> Vec3:
+        return Vec3(Float32(self.x), Float32(self.y), Float32(self.z))
+
+    @staticmethod
+    def from_vec3(v: Vec3) -> Vec3d:
+        return Vec3d(Float64(v.x), Float64(v.y), Float64(v.z))
+
+
+struct EdgeCurve(Copyable, ImplicitlyCopyable, Movable):
+    """Precision Float64 analytic curve carrier (`LINE` / `CIRCLE` / `ARC`)."""
+    var kind: Int
+    var v0: Int
+    var v1: Int
+    var center: Vec3d
+    var axis: Vec3d
+    var radius: Float64
+    var start_angle: Float64
+    var end_angle: Float64
+
+    def __init__(
+        out self,
+        kind: Int = EDGE_LINE,
+        v0: Int = 0,
+        v1: Int = 0,
+        center: Vec3d = Vec3d(0.0, 0.0, 0.0),
+        axis: Vec3d = Vec3d(0.0, 1.0, 0.0),
+        radius: Float64 = 0.0,
+        start_angle: Float64 = 0.0,
+        end_angle: Float64 = 6.283185307179586,
+    ):
+        self.kind = kind
+        self.v0 = v0
+        self.v1 = v1
+        self.center = center
+        self.axis = axis
+        self.radius = radius
+        self.start_angle = start_angle
+        self.end_angle = end_angle
+
+
+struct AnalyticSurface(Copyable, ImplicitlyCopyable, Movable):
+    """Precision Float64 analytic surface carrier (`PLANE` / `CYLINDER` / `SPHERE` / `CONE`)."""
+    var kind: Int
+    var origin: Vec3d
+    var axis: Vec3d
+    var radius: Float64
+    var half_angle_rad: Float64
+
+    def __init__(
+        out self,
+        kind: Int = SURFACE_PLANE,
+        origin: Vec3d = Vec3d(0.0, 0.0, 0.0),
+        axis: Vec3d = Vec3d(0.0, 1.0, 0.0),
+        radius: Float64 = 0.0,
+        half_angle_rad: Float64 = 0.0,
+    ):
+        self.kind = kind
+        self.origin = origin
+        self.axis = axis
+        self.radius = radius
+        self.half_angle_rad = half_angle_rad
+
 
 # ---------------------------------------------------------------------------
 # 2D Closed Wire Profiles
@@ -134,24 +213,27 @@ def wire_regular_polygon(sides: Int, radius: Float32, center: Vec2 = Vec2()) -> 
 # ---------------------------------------------------------------------------
 
 struct BRepFace(Copyable, Movable):
-    """Planar B-Rep face with outward normal, outer CCW loop, and optional CW inner hole loops."""
+    """B-Rep face with outward normal, outer CCW loop, optional CW hole loops, and Float64 analytic surface."""
     var face_id: Int
     var outer: List[Int]
     var holes: List[List[Int]]
     var normal: Vec3
     var tag: String
+    var surface: AnalyticSurface
 
     def __init__(
         out self,
         face_id: Int = 0,
         normal: Vec3 = Vec3(0.0, 1.0, 0.0),
         tag: String = "",
+        surface: AnalyticSurface = AnalyticSurface(),
     ):
         self.face_id = face_id
         self.outer = List[Int]()
         self.holes = List[List[Int]]()
         self.normal = normal
         self.tag = tag
+        self.surface = surface
 
     def __init__(out self, *, copy: Self):
         self.face_id = copy.face_id
@@ -161,35 +243,59 @@ struct BRepFace(Copyable, Movable):
             self.holes.append(copy.holes[i].copy())
         self.normal = copy.normal
         self.tag = copy.tag
+        self.surface = copy.surface
 
 
 struct BRepSolid(Copyable, Movable):
-    """Exact closed B-Rep solid with shared vertices and planar faces (with optional hole loops)."""
+    """Exact closed B-Rep solid with Float32 + Float64 vertices, analytic faces, and edge curves."""
     var name: String
     var vertices: List[Vec3]
+    var vertices_f64: List[Vec3d]
     var faces: List[BRepFace]
+    var edge_curves: List[EdgeCurve]
 
     def __init__(out self, name: String = "Solid"):
         self.name = name
         self.vertices = List[Vec3]()
+        self.vertices_f64 = List[Vec3d]()
         self.faces = List[BRepFace]()
+        self.edge_curves = List[EdgeCurve]()
 
     def __init__(out self, *, copy: Self):
         self.name = copy.name
         self.vertices = copy.vertices.copy()
+        self.vertices_f64 = copy.vertices_f64.copy()
         self.faces = copy.faces.copy()
+        self.edge_curves = copy.edge_curves.copy()
 
     def add_vertex(mut self, p: Vec3) -> Int:
         var idx = len(self.vertices)
         self.vertices.append(p)
+        self.vertices_f64.append(Vec3d.from_vec3(p))
         return idx
+
+    def add_vertex_f64(mut self, p: Vec3d) -> Int:
+        var idx = len(self.vertices)
+        self.vertices.append(p.to_vec3())
+        self.vertices_f64.append(p)
+        return idx
+
+    def vertex_f64(self, idx: Int) -> Vec3d:
+        if idx >= 0 and idx < len(self.vertices_f64):
+            return self.vertices_f64[idx]
+        return Vec3d.from_vec3(self.vertices[idx])
+
+    def add_edge_curve(mut self, ec: EdgeCurve):
+        self.edge_curves.append(ec)
 
     def add_face_indices(mut self, indices: List[Int], tag: String = "") -> Int:
         if len(indices) < 3:
             return -1
         var n = _compute_loop_normal(self.vertices, indices)
         var fid = len(self.faces)
-        var f = BRepFace(fid, n, tag)
+        var orig = self.vertex_f64(indices[0])
+        var surf = AnalyticSurface(SURFACE_PLANE, orig, Vec3d.from_vec3(n), 0.0, 0.0)
+        var f = BRepFace(fid, n, tag, surf)
         f.outer = indices.copy()
         self.faces.append(f^)
         return fid
@@ -1394,3 +1500,214 @@ def cad_preset_by_name(name: String) -> BRepSolid:
     holes.append(wire_circle(Float32(0.004), 12, Vec2(Float32(0.045), Float32(0.025))))
     holes.append(wire_circle(Float32(0.004), 12, Vec2(Float32(-0.045), Float32(0.025))))
     return brep_extrude(outer, holes, Float32(0.010), Float32(0.0), "mounting_plate")
+
+
+# ---------------------------------------------------------------------------
+# Precision Float64 Analytic B-Rep Primitives & Edge Fillet / Chamfer Ops
+# ---------------------------------------------------------------------------
+
+
+def brep_cylinder_analytic(
+    radius: Float64,
+    height: Float64,
+    segs: Int = 24,
+    center: Vec3d = Vec3d(0.0, 0.0, 0.0),
+    name: String = "AnalyticCylinder",
+) -> BRepSolid:
+    """Precision Float64 cylinder carrying exact `SURFACE_CYLINDER` and `EDGE_CIRCLE` carriers."""
+    var s = brep_cylinder(Float32(radius), Float32(height), max(8, segs), center.to_vec3(), name)
+    var n = max(8, segs)
+    var hh = height * 0.5
+    s.vertices_f64 = List[Vec3d](capacity=len(s.vertices))
+    for i in range(len(s.vertices)):
+        s.vertices_f64.append(Vec3d.from_vec3(s.vertices[i]))
+    # Upgrade exact Float64 ring coordinates & attach analytic surface/circle metadata
+    var tau64 = 6.283185307179586
+    if len(s.vertices_f64) >= 2 * n:
+        for i in range(n):
+            var ang = tau64 * Float64(i) / Float64(n)
+            var px = center.x + cos(ang) * radius
+            var pz = center.z + sin(ang) * radius
+            s.vertices_f64[i] = Vec3d(px, center.y - hh, pz)
+            s.vertices[i] = s.vertices_f64[i].to_vec3()
+            s.vertices_f64[n + i] = Vec3d(px, center.y + hh, pz)
+            s.vertices[n + i] = s.vertices_f64[n + i].to_vec3()
+    var cyl_surf = AnalyticSurface(SURFACE_CYLINDER, center, Vec3d(0.0, 1.0, 0.0), radius, 0.0)
+    for fi in range(len(s.faces)):
+        if abs(s.faces[fi].normal.y) < Float32(0.5):
+            s.faces[fi].surface = cyl_surf
+    s.add_edge_curve(EdgeCurve(EDGE_CIRCLE, 0, 0, Vec3d(center.x, center.y - hh, center.z), Vec3d(0.0, 1.0, 0.0), radius))
+    s.add_edge_curve(EdgeCurve(EDGE_CIRCLE, n, n, Vec3d(center.x, center.y + hh, center.z), Vec3d(0.0, 1.0, 0.0), radius))
+    return s^
+
+
+def brep_sphere_analytic(
+    radius: Float64,
+    u_segs: Int = 16,
+    v_segs: Int = 8,
+    center: Vec3d = Vec3d(0.0, 0.0, 0.0),
+    name: String = "AnalyticSphere",
+) -> BRepSolid:
+    """Precision Float64 UV-sphere B-Rep solid carrying exact `SURFACE_SPHERE` metadata."""
+    var s = BRepSolid(name)
+    var nu = max(8, u_segs)
+    var nv = max(4, v_segs)
+    var pi64 = 3.141592653589793
+    var tau64 = 6.283185307179586
+    var sph_surf = AnalyticSurface(SURFACE_SPHERE, center, Vec3d(0.0, 1.0, 0.0), radius, 0.0)
+
+    var south = s.add_vertex_f64(Vec3d(center.x, center.y - radius, center.z))
+    var rings = List[List[Int]]()
+    for iv in range(1, nv):
+        var phi = -pi64 * 0.5 + pi64 * Float64(iv) / Float64(nv)
+        var cp = cos(phi); var sp = sin(phi)
+        var ring = List[Int](capacity=nu)
+        for iu in range(nu):
+            var th = tau64 * Float64(iu) / Float64(nu)
+            ring.append(s.add_vertex_f64(Vec3d(center.x + radius * cp * cos(th), center.y + radius * sp, center.z + radius * cp * sin(th))))
+        rings.append(ring^)
+    var north = s.add_vertex_f64(Vec3d(center.x, center.y + radius, center.z))
+
+    # South cap triangles
+    for iu in range(nu):
+        var nxt = (iu + 1) % nu
+        var fid = s.add_face_indices([south, rings[0][iu], rings[0][nxt]], "sphere")
+        if fid >= 0:
+            s.faces[fid].surface = sph_surf
+    # Middle quad bands
+    for iv in range(len(rings) - 1):
+        for iu in range(nu):
+            var nxt = (iu + 1) % nu
+            var fid = s.add_face_indices([rings[iv][iu], rings[iv + 1][iu], rings[iv + 1][nxt], rings[iv][nxt]], "sphere")
+            if fid >= 0:
+                s.faces[fid].surface = sph_surf
+    # North cap triangles
+    var top_r = len(rings) - 1
+    for iu in range(nu):
+        var nxt = (iu + 1) % nu
+        var fid = s.add_face_indices([rings[top_r][iu], north, rings[top_r][nxt]], "sphere")
+        if fid >= 0:
+            s.faces[fid].surface = sph_surf
+    s.add_edge_curve(EdgeCurve(EDGE_CIRCLE, rings[len(rings) // 2][0], rings[len(rings) // 2][0], center, Vec3d(0.0, 1.0, 0.0), radius))
+    return s^
+
+
+def brep_cone_analytic(
+    base_radius: Float64,
+    top_radius: Float64,
+    height: Float64,
+    segs: Int = 20,
+    center: Vec3d = Vec3d(0.0, 0.0, 0.0),
+    name: String = "AnalyticCone",
+) -> BRepSolid:
+    """Precision Float64 frustum/cone B-Rep carrying exact `SURFACE_CONE` and `EDGE_CIRCLE` carriers."""
+    var s = BRepSolid(name)
+    var n = max(8, segs)
+    var hh = height * 0.5
+    var r0 = max(1.0e-4, base_radius)
+    var r1 = max(1.0e-4, top_radius)
+    var tau64 = 6.283185307179586
+    var half_ang = abs(r0 - r1) / max(1.0e-6, height)
+    var cone_surf = AnalyticSurface(SURFACE_CONE, Vec3d(center.x, center.y - hh, center.z), Vec3d(0.0, 1.0, 0.0), r0, half_ang)
+
+    var bot = List[Int](capacity=n)
+    var top = List[Int](capacity=n)
+    for i in range(n):
+        var th = tau64 * Float64(i) / Float64(n)
+        var ct = cos(th); var st = sin(th)
+        bot.append(s.add_vertex_f64(Vec3d(center.x + r0 * ct, center.y - hh, center.z + r0 * st)))
+        top.append(s.add_vertex_f64(Vec3d(center.x + r1 * ct, center.y + hh, center.z + r1 * st)))
+    var bot_rev = List[Int](capacity=n)
+    for i in range(n):
+        bot_rev.append(bot[n - 1 - i])
+    _ = s.add_face_indices(bot_rev, "bottom")
+    _ = s.add_face_indices(top, "top")
+    for i in range(n):
+        var nxt = (i + 1) % n
+        var fid = s.add_face_indices([bot[i], bot[nxt], top[nxt], top[i]], "cone_side")
+        if fid >= 0:
+            s.faces[fid].surface = cone_surf
+    s.add_edge_curve(EdgeCurve(EDGE_CIRCLE, bot[0], bot[0], Vec3d(center.x, center.y - hh, center.z), Vec3d(0.0, 1.0, 0.0), r0))
+    s.add_edge_curve(EdgeCurve(EDGE_CIRCLE, top[0], top[0], Vec3d(center.x, center.y + hh, center.z), Vec3d(0.0, 1.0, 0.0), r1))
+    return s^
+
+
+def brep_fillet_box(
+    width: Float64,
+    height: Float64,
+    depth: Float64,
+    fillet_radius: Float64,
+    arc_segs: Int = 6,
+    center: Vec3d = Vec3d(0.0, 0.0, 0.0),
+    name: String = "FilletedBox",
+) -> BRepSolid:
+    """Analytical vertical-edge fillet on a Float64 box attaching exact `SURFACE_CYLINDER` & `EDGE_ARC` carriers."""
+    var r = max(1.0e-4, min(fillet_radius, min(width, depth) * 0.45))
+    var cs = max(2, arc_segs)
+    var prof = wire_rounded_rect(Float32(width), Float32(depth), Float32(r), cs, Vec2(Float32(center.x), Float32(center.z)))
+    var solid = brep_extrude(prof, List[Wire2D](), Float32(height), Float32(center.y - height * 0.5), name)
+    var hw = width * 0.5
+    var hd = depth * 0.5
+    var cxs = [hw - r, -hw + r, -hw + r, hw - r]
+    var czs = [hd - r, hd - r, -hd + r, -hd + r]
+    # Tag corner faces with exact `SURFACE_CYLINDER` and attach `EDGE_ARC` curves
+    var pi64 = 3.141592653589793
+    var a0s = [0.0, pi64 * 0.5, pi64, pi64 * 1.5]
+    for ci in range(4):
+        var cc = Vec3d(center.x + cxs[ci], center.y, center.z + czs[ci])
+        solid.add_edge_curve(EdgeCurve(EDGE_ARC, 0, 0, Vec3d(cc.x, center.y + height * 0.5, cc.z), Vec3d(0.0, 1.0, 0.0), r, a0s[ci], a0s[ci] + pi64 * 0.5))
+    for fi in range(len(solid.faces)):
+        ref f = solid.faces[fi]
+        if abs(f.normal.y) < Float32(0.5) and abs(f.normal.x) > Float32(0.05) and abs(f.normal.z) > Float32(0.05):
+            # Corner fillet cylindrical face: match nearest fillet center
+            var p0 = solid.vertex_f64(f.outer[0])
+            var best_ci = 0
+            var best_d2 = 1.0e30
+            for ci in range(4):
+                var dx = p0.x - (center.x + cxs[ci])
+                var dz = p0.z - (center.z + czs[ci])
+                var d2 = dx * dx + dz * dz
+                if d2 < best_d2:
+                    best_d2 = d2
+                    best_ci = ci
+            solid.faces[fi].surface = AnalyticSurface(
+                SURFACE_CYLINDER,
+                Vec3d(center.x + cxs[best_ci], center.y, center.z + czs[best_ci]),
+                Vec3d(0.0, 1.0, 0.0),
+                r,
+                0.0,
+            )
+            solid.faces[fi].tag = "fillet_cylinder"
+    return solid^
+
+
+def brep_chamfer_box(
+    width: Float64,
+    height: Float64,
+    depth: Float64,
+    chamfer_dist: Float64,
+    center: Vec3d = Vec3d(0.0, 0.0, 0.0),
+    name: String = "ChamferedBox",
+) -> BRepSolid:
+    """Analytical 45-degree vertical-edge chamfer on a Float64 box (watertight octagonal extrusion)."""
+    var d = max(1.0e-4, min(chamfer_dist, min(width, depth) * 0.45))
+    var hw = Float32(width * 0.5)
+    var hd = Float32(depth * 0.5)
+    var df = Float32(d)
+    var cx = Float32(center.x)
+    var cz = Float32(center.z)
+    var w = Wire2D()
+    w.points.append(Vec2(cx + hw - df, cz - hd))
+    w.points.append(Vec2(cx + hw, cz - hd + df))
+    w.points.append(Vec2(cx + hw, cz + hd - df))
+    w.points.append(Vec2(cx + hw - df, cz + hd))
+    w.points.append(Vec2(cx - hw + df, cz + hd))
+    w.points.append(Vec2(cx - hw, cz + hd - df))
+    w.points.append(Vec2(cx - hw, cz - hd + df))
+    w.points.append(Vec2(cx - hw + df, cz - hd))
+    w.ensure_ccw()
+    var solid = brep_extrude(w, List[Wire2D](), Float32(height), Float32(center.y - height * 0.5), name)
+    for fi in range(len(solid.faces)):
+        if abs(solid.faces[fi].normal.y) < Float32(0.5) and abs(solid.faces[fi].normal.x) > Float32(0.2) and abs(solid.faces[fi].normal.z) > Float32(0.2):
+            solid.faces[fi].tag = "chamfer"
+    return solid^

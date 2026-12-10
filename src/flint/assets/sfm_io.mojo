@@ -12,6 +12,7 @@
 """
 from std.collections import List
 from std.math import acos, cos, max, min, sin, sqrt
+from std.memory import bitcast
 
 from flint.core.math import Quat, Vec3
 
@@ -122,6 +123,8 @@ struct SfmCameraIntrinsics(Copyable, Movable):
     var cy: Float32
     var k1: Float32
     var k2: Float32
+    var p1: Float32
+    var p2: Float32
 
     def __init__(
         out self,
@@ -135,6 +138,8 @@ struct SfmCameraIntrinsics(Copyable, Movable):
         cy: Float32 = Float32(384.0),
         k1: Float32 = Float32(0.0),
         k2: Float32 = Float32(0.0),
+        p1: Float32 = Float32(0.0),
+        p2: Float32 = Float32(0.0),
     ):
         self.camera_id = camera_id
         self.model = model
@@ -146,6 +151,8 @@ struct SfmCameraIntrinsics(Copyable, Movable):
         self.cy = cy
         self.k1 = k1
         self.k2 = k2
+        self.p1 = p1
+        self.p2 = p2
 
 
 struct SfmImagePose(Copyable, Movable):
@@ -513,4 +520,355 @@ def interpolate_keyframe_trajectory(
         var rot = quat_slerp_shortest(a.rot_c2w, b.rot_c2w, alpha)
         var exact_kf = (alpha <= Float32(1e-5)) or (alpha >= Float32(1.0 - 1e-5))
         out.append(SfmImagePose(ti + 1, a.camera_id, "interp_" + String(ti), ts, pos, rot, exact_kf))
+    return out^
+
+
+# ---------------------------------------------------------------------------
+# 4. Binary COLMAP I/O (`cameras.bin`, `images.bin`, `points3D.bin`)
+#    Preserves OPENCV/RADIAL distortion params & 2D-3D TRACK[] observations.
+# ---------------------------------------------------------------------------
+
+comptime COLMAP_MODEL_SIMPLE_PINHOLE: Int = 0
+comptime COLMAP_MODEL_PINHOLE: Int = 1
+comptime COLMAP_MODEL_SIMPLE_RADIAL: Int = 2
+comptime COLMAP_MODEL_RADIAL: Int = 3
+comptime COLMAP_MODEL_OPENCV: Int = 4
+
+
+@fieldwise_init
+struct SfmPoint2D(Copyable, ImplicitlyCopyable, Movable):
+    var x: Float64
+    var y: Float64
+    var point3d_id: Int64
+
+
+@fieldwise_init
+struct SfmTrackObs(Copyable, ImplicitlyCopyable, Movable):
+    var image_id: Int
+    var point2d_idx: Int
+
+
+struct SfmBinaryImage(Copyable, Movable):
+    var pose: SfmImagePose
+    var points2d: List[SfmPoint2D]
+
+    def __init__(out self, pose: SfmImagePose = SfmImagePose()):
+        self.pose = pose.copy()
+        self.points2d = List[SfmPoint2D]()
+
+
+struct SfmTrackedPoint3D(Copyable, Movable):
+    var point: SfmPoint3D
+    var track: List[SfmTrackObs]
+
+    def __init__(out self, point: SfmPoint3D = SfmPoint3D(0, Vec3(), Vec3(), Float32(0.0))):
+        self.point = point
+        self.track = List[SfmTrackObs]()
+
+
+def _bin_w_u32(mut out: List[UInt8], v: UInt32):
+    out.append(UInt8(v & UInt32(0xFF)))
+    out.append(UInt8((v >> UInt32(8)) & UInt32(0xFF)))
+    out.append(UInt8((v >> UInt32(16)) & UInt32(0xFF)))
+    out.append(UInt8((v >> UInt32(24)) & UInt32(0xFF)))
+
+
+def _bin_w_i32(mut out: List[UInt8], v: Int32):
+    _bin_w_u32(out, bitcast[DType.uint32](v))
+
+
+def _bin_w_u64(mut out: List[UInt8], v: UInt64):
+    for s in range(8):
+        out.append(UInt8((v >> UInt64(s * 8)) & UInt64(0xFF)))
+
+
+def _bin_w_i64(mut out: List[UInt8], v: Int64):
+    _bin_w_u64(out, bitcast[DType.uint64](v))
+
+
+def _bin_w_f64(mut out: List[UInt8], v: Float64):
+    _bin_w_u64(out, bitcast[DType.uint64](v))
+
+
+def _bin_r_u32(buf: List[UInt8], mut pos: Int) -> UInt32:
+    var v = (
+        UInt32(buf[pos])
+        | (UInt32(buf[pos + 1]) << UInt32(8))
+        | (UInt32(buf[pos + 2]) << UInt32(16))
+        | (UInt32(buf[pos + 3]) << UInt32(24))
+    )
+    pos += 4
+    return v
+
+
+def _bin_r_i32(buf: List[UInt8], mut pos: Int) -> Int32:
+    return bitcast[DType.int32](_bin_r_u32(buf, pos))
+
+
+def _bin_r_u64(buf: List[UInt8], mut pos: Int) -> UInt64:
+    var v = UInt64(0)
+    for s in range(8):
+        v |= UInt64(buf[pos + s]) << UInt64(s * 8)
+    pos += 8
+    return v
+
+
+def _bin_r_i64(buf: List[UInt8], mut pos: Int) -> Int64:
+    return bitcast[DType.int64](_bin_r_u64(buf, pos))
+
+
+def _bin_r_f64(buf: List[UInt8], mut pos: Int) -> Float64:
+    return bitcast[DType.float64](_bin_r_u64(buf, pos))
+
+
+def _colmap_model_id(name: String) -> Int:
+    if name == "SIMPLE_PINHOLE":
+        return COLMAP_MODEL_SIMPLE_PINHOLE
+    if name == "PINHOLE":
+        return COLMAP_MODEL_PINHOLE
+    if name == "SIMPLE_RADIAL":
+        return COLMAP_MODEL_SIMPLE_RADIAL
+    if name == "RADIAL":
+        return COLMAP_MODEL_RADIAL
+    if name == "OPENCV":
+        return COLMAP_MODEL_OPENCV
+    return COLMAP_MODEL_PINHOLE
+
+
+def _colmap_model_name(model_id: Int) -> String:
+    if model_id == COLMAP_MODEL_SIMPLE_PINHOLE:
+        return "SIMPLE_PINHOLE"
+    if model_id == COLMAP_MODEL_PINHOLE:
+        return "PINHOLE"
+    if model_id == COLMAP_MODEL_SIMPLE_RADIAL:
+        return "SIMPLE_RADIAL"
+    if model_id == COLMAP_MODEL_RADIAL:
+        return "RADIAL"
+    if model_id == COLMAP_MODEL_OPENCV:
+        return "OPENCV"
+    return "PINHOLE"
+
+
+def _colmap_model_num_params(model_id: Int) -> Int:
+    if model_id == COLMAP_MODEL_SIMPLE_PINHOLE:
+        return 3
+    if model_id == COLMAP_MODEL_PINHOLE:
+        return 4
+    if model_id == COLMAP_MODEL_SIMPLE_RADIAL:
+        return 4
+    if model_id == COLMAP_MODEL_RADIAL:
+        return 5
+    if model_id == COLMAP_MODEL_OPENCV:
+        return 8
+    return 4
+
+
+def write_colmap_cameras_bin(cameras: List[SfmCameraIntrinsics]) -> List[UInt8]:
+    """Serialize cameras to binary COLMAP `cameras.bin` preserving OPENCV/RADIAL distortion."""
+    var out = List[UInt8]()
+    _bin_w_u64(out, UInt64(len(cameras)))
+    for i in range(len(cameras)):
+        ref c = cameras[i]
+        var mid = _colmap_model_id(c.model)
+        _bin_w_i32(out, Int32(c.camera_id))
+        _bin_w_i32(out, Int32(mid))
+        _bin_w_u64(out, UInt64(c.width))
+        _bin_w_u64(out, UInt64(c.height))
+        if mid == COLMAP_MODEL_SIMPLE_PINHOLE:
+            _bin_w_f64(out, Float64(c.fx))
+            _bin_w_f64(out, Float64(c.cx))
+            _bin_w_f64(out, Float64(c.cy))
+        elif mid == COLMAP_MODEL_PINHOLE:
+            _bin_w_f64(out, Float64(c.fx))
+            _bin_w_f64(out, Float64(c.fy))
+            _bin_w_f64(out, Float64(c.cx))
+            _bin_w_f64(out, Float64(c.cy))
+        elif mid == COLMAP_MODEL_SIMPLE_RADIAL:
+            _bin_w_f64(out, Float64(c.fx))
+            _bin_w_f64(out, Float64(c.cx))
+            _bin_w_f64(out, Float64(c.cy))
+            _bin_w_f64(out, Float64(c.k1))
+        elif mid == COLMAP_MODEL_RADIAL:
+            _bin_w_f64(out, Float64(c.fx))
+            _bin_w_f64(out, Float64(c.cx))
+            _bin_w_f64(out, Float64(c.cy))
+            _bin_w_f64(out, Float64(c.k1))
+            _bin_w_f64(out, Float64(c.k2))
+        else:
+            # OPENCV: fx, fy, cx, cy, k1, k2, p1, p2
+            _bin_w_f64(out, Float64(c.fx))
+            _bin_w_f64(out, Float64(c.fy))
+            _bin_w_f64(out, Float64(c.cx))
+            _bin_w_f64(out, Float64(c.cy))
+            _bin_w_f64(out, Float64(c.k1))
+            _bin_w_f64(out, Float64(c.k2))
+            _bin_w_f64(out, Float64(c.p1))
+            _bin_w_f64(out, Float64(c.p2))
+    return out^
+
+
+def parse_colmap_cameras_bin(data: List[UInt8]) -> List[SfmCameraIntrinsics]:
+    """Parse binary COLMAP `cameras.bin` preserving OPENCV/RADIAL distortion parameters."""
+    var out = List[SfmCameraIntrinsics]()
+    if len(data) < 8:
+        return out^
+    var pos = 0
+    var n_cams = Int(_bin_r_u64(data, pos))
+    for _ in range(n_cams):
+        if pos + 24 > len(data):
+            break
+        var cid = Int(_bin_r_i32(data, pos))
+        var mid = Int(_bin_r_i32(data, pos))
+        var w = Int(_bin_r_u64(data, pos))
+        var h = Int(_bin_r_u64(data, pos))
+        var np = _colmap_model_num_params(mid)
+        if pos + np * 8 > len(data):
+            break
+        var ps = List[Float64](capacity=np)
+        for _ in range(np):
+            ps.append(_bin_r_f64(data, pos))
+        var cam = SfmCameraIntrinsics(cid, _colmap_model_name(mid), w, h)
+        if mid == COLMAP_MODEL_SIMPLE_PINHOLE:
+            cam.fx = Float32(ps[0]); cam.fy = cam.fx; cam.cx = Float32(ps[1]); cam.cy = Float32(ps[2])
+        elif mid == COLMAP_MODEL_PINHOLE:
+            cam.fx = Float32(ps[0]); cam.fy = Float32(ps[1]); cam.cx = Float32(ps[2]); cam.cy = Float32(ps[3])
+        elif mid == COLMAP_MODEL_SIMPLE_RADIAL:
+            cam.fx = Float32(ps[0]); cam.fy = cam.fx; cam.cx = Float32(ps[1]); cam.cy = Float32(ps[2]); cam.k1 = Float32(ps[3])
+        elif mid == COLMAP_MODEL_RADIAL:
+            cam.fx = Float32(ps[0]); cam.fy = cam.fx; cam.cx = Float32(ps[1]); cam.cy = Float32(ps[2]); cam.k1 = Float32(ps[3]); cam.k2 = Float32(ps[4])
+        elif mid == COLMAP_MODEL_OPENCV:
+            cam.fx = Float32(ps[0]); cam.fy = Float32(ps[1]); cam.cx = Float32(ps[2]); cam.cy = Float32(ps[3])
+            cam.k1 = Float32(ps[4]); cam.k2 = Float32(ps[5]); cam.p1 = Float32(ps[6]); cam.p2 = Float32(ps[7])
+        out.append(cam^)
+    return out^
+
+
+def write_colmap_images_bin(images: List[SfmBinaryImage]) -> List[UInt8]:
+    """Serialize poses and 2D keypoints to binary COLMAP `images.bin` (world-to-camera pose)."""
+    var out = List[UInt8]()
+    _bin_w_u64(out, UInt64(len(images)))
+    for i in range(len(images)):
+        ref img = images[i]
+        ref p = img.pose
+        var q_w2c = quat_conj(quat_normalize(p.rot_c2w))
+        var t_w2c = quat_rotate(q_w2c, Vec3(-p.pos_c2w.x, -p.pos_c2w.y, -p.pos_c2w.z))
+        _bin_w_i32(out, Int32(p.image_id))
+        _bin_w_f64(out, Float64(q_w2c.w))
+        _bin_w_f64(out, Float64(q_w2c.x))
+        _bin_w_f64(out, Float64(q_w2c.y))
+        _bin_w_f64(out, Float64(q_w2c.z))
+        _bin_w_f64(out, Float64(t_w2c.x))
+        _bin_w_f64(out, Float64(t_w2c.y))
+        _bin_w_f64(out, Float64(t_w2c.z))
+        _bin_w_i32(out, Int32(p.camera_id))
+        for b in p.name.as_bytes():
+            out.append(b)
+        out.append(UInt8(0))
+        _bin_w_u64(out, UInt64(len(img.points2d)))
+        for k in range(len(img.points2d)):
+            _bin_w_f64(out, img.points2d[k].x)
+            _bin_w_f64(out, img.points2d[k].y)
+            _bin_w_i64(out, img.points2d[k].point3d_id)
+    return out^
+
+
+def parse_colmap_images_bin(data: List[UInt8]) -> List[SfmBinaryImage]:
+    """Parse binary COLMAP `images.bin` including 2D keypoints and `point3D_id` associations."""
+    var out = List[SfmBinaryImage]()
+    if len(data) < 8:
+        return out^
+    var pos = 0
+    var n_imgs = Int(_bin_r_u64(data, pos))
+    for _ in range(n_imgs):
+        if pos + 64 > len(data):
+            break
+        var iid = Int(_bin_r_i32(data, pos))
+        var qw = Float32(_bin_r_f64(data, pos))
+        var qx = Float32(_bin_r_f64(data, pos))
+        var qy = Float32(_bin_r_f64(data, pos))
+        var qz = Float32(_bin_r_f64(data, pos))
+        var tx = Float32(_bin_r_f64(data, pos))
+        var ty = Float32(_bin_r_f64(data, pos))
+        var tz = Float32(_bin_r_f64(data, pos))
+        var cid = Int(_bin_r_i32(data, pos))
+        var nb = List[UInt8]()
+        while pos < len(data) and data[pos] != UInt8(0):
+            nb.append(data[pos])
+            pos += 1
+        if pos < len(data):
+            pos += 1
+        var name: String
+        try:
+            name = String(from_utf8=nb)
+        except:
+            name = "img_" + String(iid)
+        var q_w2c = quat_normalize(Quat(qx, qy, qz, qw))
+        var q_c2w = quat_conj(q_w2c)
+        var pos_c2w = quat_rotate(q_c2w, Vec3(-tx, -ty, -tz))
+        var bi = SfmBinaryImage(SfmImagePose(iid, cid, name, Float64(iid), pos_c2w, q_c2w, True))
+        if pos + 8 > len(data):
+            out.append(bi^)
+            break
+        var n_p2 = Int(_bin_r_u64(data, pos))
+        for _ in range(n_p2):
+            if pos + 24 > len(data):
+                break
+            var px = _bin_r_f64(data, pos)
+            var py = _bin_r_f64(data, pos)
+            var pid3 = _bin_r_i64(data, pos)
+            bi.points2d.append(SfmPoint2D(px, py, pid3))
+        out.append(bi^)
+    return out^
+
+
+def write_colmap_points3d_bin(points: List[SfmTrackedPoint3D]) -> List[UInt8]:
+    """Serialize 3D points and 2D-3D `TRACK[]` observations to binary COLMAP `points3D.bin`."""
+    var out = List[UInt8]()
+    _bin_w_u64(out, UInt64(len(points)))
+    for i in range(len(points)):
+        ref tp = points[i]
+        ref pt = tp.point
+        _bin_w_u64(out, UInt64(pt.point_id))
+        _bin_w_f64(out, Float64(pt.pos.x))
+        _bin_w_f64(out, Float64(pt.pos.y))
+        _bin_w_f64(out, Float64(pt.pos.z))
+        out.append(UInt8(max(0, min(255, Int(pt.rgb.x * Float32(255.0) + Float32(0.5))))))
+        out.append(UInt8(max(0, min(255, Int(pt.rgb.y * Float32(255.0) + Float32(0.5))))))
+        out.append(UInt8(max(0, min(255, Int(pt.rgb.z * Float32(255.0) + Float32(0.5))))))
+        _bin_w_f64(out, Float64(pt.error))
+        _bin_w_u64(out, UInt64(len(tp.track)))
+        for k in range(len(tp.track)):
+            _bin_w_i32(out, Int32(tp.track[k].image_id))
+            _bin_w_i32(out, Int32(tp.track[k].point2d_idx))
+    return out^
+
+
+def parse_colmap_points3d_bin(data: List[UInt8]) -> List[SfmTrackedPoint3D]:
+    """Parse binary COLMAP `points3D.bin` preserving all 2D-3D `TRACK[]` observations."""
+    var out = List[SfmTrackedPoint3D]()
+    if len(data) < 8:
+        return out^
+    var pos = 0
+    var n_pts = Int(_bin_r_u64(data, pos))
+    for _ in range(n_pts):
+        if pos + 51 > len(data):
+            break
+        var pid = Int(_bin_r_u64(data, pos))
+        var x = Float32(_bin_r_f64(data, pos))
+        var y = Float32(_bin_r_f64(data, pos))
+        var z = Float32(_bin_r_f64(data, pos))
+        var r = Float32(Int(data[pos])) / Float32(255.0)
+        var g = Float32(Int(data[pos + 1])) / Float32(255.0)
+        var b = Float32(Int(data[pos + 2])) / Float32(255.0)
+        pos += 3
+        var err = Float32(_bin_r_f64(data, pos))
+        var trk_len = Int(_bin_r_u64(data, pos))
+        var tp = SfmTrackedPoint3D(SfmPoint3D(pid, Vec3(x, y, z), Vec3(r, g, b), err))
+        for _ in range(trk_len):
+            if pos + 8 > len(data):
+                break
+            var img_id = Int(_bin_r_i32(data, pos))
+            var p2_idx = Int(_bin_r_i32(data, pos))
+            tp.track.append(SfmTrackObs(img_id, p2_idx))
+        out.append(tp^)
     return out^

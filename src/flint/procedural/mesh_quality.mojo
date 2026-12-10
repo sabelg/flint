@@ -585,3 +585,563 @@ def repair_mesh_topology(
     rep.vertices_after = final_count
     rep.triangles_after = len(out.indices) // 3
     return (out^, rep^)
+
+
+# ---------------------------------------------------------------------------
+# Watertight Repair (BFS Winding, Hole Triangulation, Non-Manifold Split) & BVH Printability
+# ---------------------------------------------------------------------------
+
+
+def _undir_edge_key_mq(a: Int, b: Int) -> UInt64:
+    var lo = a if a < b else b
+    var hi = b if a < b else a
+    return (UInt64(lo) << UInt64(32)) | UInt64(hi)
+
+
+def compute_signed_volume(mesh: NativeMesh) -> Float64:
+    """Exact polyhedral signed volume (positive for outward-oriented closed manifold)."""
+    var nt = len(mesh.indices) // 3
+    var vol6 = Float64(0.0)
+    for t in range(nt):
+        var p0 = _vert_pos(mesh, mesh.indices[t * 3])
+        var p1 = _vert_pos(mesh, mesh.indices[t * 3 + 1])
+        var p2 = _vert_pos(mesh, mesh.indices[t * 3 + 2])
+        var cr = p1.cross(p2)
+        vol6 += Float64(p0.dot(cr))
+    return vol6 / 6.0
+
+
+def fix_winding_consistent_outward(mut mesh: NativeMesh) -> Int:
+    """BFS winding propagation across shared edges + signed-volume outward orientation.
+    Returns number of triangles flipped."""
+    var nt = len(mesh.indices) // 3
+    if nt == 0:
+        return 0
+
+    # Map undirected edge -> incident (tri_idx, directed_a, directed_b)
+    var edge_tris = Dict[UInt64, List[Int]]()
+    for t in range(nt):
+        var i0 = mesh.indices[t * 3]
+        var i1 = mesh.indices[t * 3 + 1]
+        var i2 = mesh.indices[t * 3 + 2]
+        var ks = [_undir_edge_key_mq(i0, i1), _undir_edge_key_mq(i1, i2), _undir_edge_key_mq(i2, i0)]
+        for ei in range(3):
+            var k = ks[ei]
+            if k not in edge_tris:
+                edge_tris[k] = List[Int]()
+            try:
+                edge_tris[k].append(t)
+            except:
+                pass
+
+    var visited = List[Bool](length=nt, fill=False)
+    var flipped_cnt = 0
+
+    for seed in range(nt):
+        if visited[seed]:
+            continue
+        var queue = List[Int]()
+        var comp = List[Int]()
+        queue.append(seed)
+        visited[seed] = True
+        var qh = 0
+        while qh < len(queue):
+            var cur = queue[qh]
+            qh += 1
+            comp.append(cur)
+            var ca = mesh.indices[cur * 3]
+            var cb = mesh.indices[cur * 3 + 1]
+            var cc = mesh.indices[cur * 3 + 2]
+            var c_edges_a = [ca, cb, cc]
+            var c_edges_b = [cb, cc, ca]
+            for ei in range(3):
+                var u = c_edges_a[ei]
+                var v = c_edges_b[ei]
+                var k = _undir_edge_key_mq(u, v)
+                if k not in edge_tris:
+                    continue
+                var nb: Int
+                try:
+                    ref inc = edge_tris[k]
+                    if len(inc) != 2:
+                        continue
+                    nb = inc[0] if inc[1] == cur else inc[1]
+                except:
+                    continue
+                if visited[nb]:
+                    continue
+                # Check whether nb traverses (u -> v) in the SAME direction (inconsistent!)
+                var na = mesh.indices[nb * 3]
+                var nb_v = mesh.indices[nb * 3 + 1]
+                var nc = mesh.indices[nb * 3 + 2]
+                var same_dir = (na == u and nb_v == v) or (nb_v == u and nc == v) or (nc == u and na == v)
+                if same_dir:
+                    mesh.indices[nb * 3 + 1] = nc
+                    mesh.indices[nb * 3 + 2] = nb_v
+                    flipped_cnt += 1
+                visited[nb] = True
+                queue.append(nb)
+
+        # Check component signed volume; if negative, flip whole component outward
+        var comp_vol6 = Float64(0.0)
+        for ci in range(len(comp)):
+            var t = comp[ci]
+            var p0 = _vert_pos(mesh, mesh.indices[t * 3])
+            var p1 = _vert_pos(mesh, mesh.indices[t * 3 + 1])
+            var p2 = _vert_pos(mesh, mesh.indices[t * 3 + 2])
+            comp_vol6 += Float64(p0.dot(p1.cross(p2)))
+        if comp_vol6 < -1.0e-10:
+            for ci in range(len(comp)):
+                var t = comp[ci]
+                var tmp = mesh.indices[t * 3 + 1]
+                mesh.indices[t * 3 + 1] = mesh.indices[t * 3 + 2]
+                mesh.indices[t * 3 + 2] = tmp
+                flipped_cnt += 1
+    return flipped_cnt
+
+
+def fill_boundary_holes(mut mesh: NativeMesh) -> Tuple[Int, Int]:
+    """Detects closed boundary edge loops and triangulates holes (fan/centroid cap).
+    Returns `(holes_filled, triangles_added)`."""
+    var nt = len(mesh.indices) // 3
+    var nv = len(mesh.positions) // 3
+    if nt == 0 or nv < 3:
+        return (0, 0)
+
+    var edge_count = Dict[UInt64, Int]()
+    var dir_edge_end = Dict[UInt64, Int]()
+    var out_next = Dict[Int, List[Int]]()
+
+    for t in range(nt):
+        var i0 = mesh.indices[t * 3]
+        var i1 = mesh.indices[t * 3 + 1]
+        var i2 = mesh.indices[t * 3 + 2]
+        var ks = [_undir_edge_key_mq(i0, i1), _undir_edge_key_mq(i1, i2), _undir_edge_key_mq(i2, i0)]
+        for ei in range(3):
+            var k = ks[ei]
+            edge_count[k] = edge_count.get(k, 0) + 1
+
+    # Boundary half-edge for an open edge (a->b) on an existing face needs opposite (b->a) in the cap!
+    for t in range(nt):
+        var vs = [mesh.indices[t * 3], mesh.indices[t * 3 + 1], mesh.indices[t * 3 + 2]]
+        for ei in range(3):
+            var a = vs[ei]
+            var b = vs[(ei + 1) % 3]
+            if edge_count.get(_undir_edge_key_mq(a, b), 0) == 1:
+                if b not in out_next:
+                    out_next[b] = List[Int]()
+                try:
+                    out_next[b].append(a)
+                except:
+                    pass
+                dir_edge_end[(UInt64(b) << UInt64(32)) | UInt64(a)] = 1
+
+    var used_edge = Dict[UInt64, Bool]()
+    var holes_filled = 0
+    var tris_added = 0
+    var has_n = len(mesh.normals) >= nv * 3
+    var has_uv = len(mesh.texcoords) >= nv * 2
+
+    for t in range(nt):
+        var vs = [mesh.indices[t * 3], mesh.indices[t * 3 + 1], mesh.indices[t * 3 + 2]]
+        for ei in range(3):
+            var a = vs[ei]
+            var b = vs[(ei + 1) % 3]
+            if edge_count.get(_undir_edge_key_mq(a, b), 0) != 1:
+                continue
+            var start_k = (UInt64(b) << UInt64(32)) | UInt64(a)
+            if used_edge.get(start_k, False):
+                continue
+            # Trace loop starting at b -> a -> ... -> b
+            var loop = List[Int]()
+            loop.append(b)
+            var cur = a
+            used_edge[start_k] = True
+            var steps = 0
+            while cur != b and steps < 512:
+                loop.append(cur)
+                steps += 1
+                if cur not in out_next:
+                    break
+                var nxt = -1
+                try:
+                    ref cands = out_next[cur]
+                    for ci in range(len(cands)):
+                        var cand = cands[ci]
+                        var ck = (UInt64(cur) << UInt64(32)) | UInt64(cand)
+                        if not used_edge.get(ck, False):
+                            used_edge[ck] = True
+                            nxt = cand
+                            break
+                except:
+                    pass
+                if nxt < 0:
+                    break
+                cur = nxt
+            if cur == b and len(loop) >= 3:
+                holes_filled += 1
+                if len(loop) == 3:
+                    mesh.indices.append(loop[0])
+                    mesh.indices.append(loop[1])
+                    mesh.indices.append(loop[2])
+                    tris_added += 1
+                else:
+                    # Insert centroid vertex and fan-triangulate the loop
+                    var cen = Vec3(0.0, 0.0, 0.0)
+                    for li in range(len(loop)):
+                        cen = cen + _vert_pos(mesh, loop[li])
+                    cen = cen * (Float32(1.0) / Float32(len(loop)))
+                    var c_idx = len(mesh.positions) // 3
+                    mesh.positions.append(cen.x)
+                    mesh.positions.append(cen.y)
+                    mesh.positions.append(cen.z)
+                    if has_n:
+                        mesh.normals.append(Float32(0.0)); mesh.normals.append(Float32(1.0)); mesh.normals.append(Float32(0.0))
+                    if has_uv:
+                        mesh.texcoords.append(Float32(0.5)); mesh.texcoords.append(Float32(0.5))
+                    for li in range(len(loop)):
+                        var v0 = loop[li]
+                        var v1 = loop[(li + 1) % len(loop)]
+                        mesh.indices.append(v0)
+                        mesh.indices.append(v1)
+                        mesh.indices.append(c_idx)
+                        tris_added += 1
+    return (holes_filled, tris_added)
+
+
+def split_non_manifold_vertices(mut mesh: NativeMesh) -> Int:
+    """Detects pinch / bowtie non-manifold vertices and duplicates them per edge-connected umbrella."""
+    var nv = len(mesh.positions) // 3
+    var nt = len(mesh.indices) // 3
+    if nv == 0 or nt == 0:
+        return 0
+
+    var v_tris = List[List[Int]](capacity=nv)
+    for _ in range(nv):
+        v_tris.append(List[Int]())
+    for t in range(nt):
+        v_tris[mesh.indices[t * 3]].append(t)
+        v_tris[mesh.indices[t * 3 + 1]].append(t)
+        v_tris[mesh.indices[t * 3 + 2]].append(t)
+
+    var has_n = len(mesh.normals) >= nv * 3
+    var has_uv = len(mesh.texcoords) >= nv * 2
+    var splits = 0
+
+    for v in range(nv):
+        ref inc = v_tris[v]
+        var m = len(inc)
+        if m <= 1:
+            continue
+        var comp = List[Int](length=m, fill=-1)
+        var n_comp = 0
+        for i in range(m):
+            if comp[i] >= 0:
+                continue
+            var q = List[Int]()
+            q.append(i)
+            comp[i] = n_comp
+            var qh = 0
+            while qh < len(q):
+                var ci = q[qh]
+                qh += 1
+                var ta = inc[ci]
+                var a0 = mesh.indices[ta * 3]; var a1 = mesh.indices[ta * 3 + 1]; var a2 = mesh.indices[ta * 3 + 2]
+                for j in range(m):
+                    if comp[j] >= 0:
+                        continue
+                    var tb = inc[j]
+                    var b0 = mesh.indices[tb * 3]; var b1 = mesh.indices[tb * 3 + 1]; var b2 = mesh.indices[tb * 3 + 2]
+                    # Two incident triangles share an edge at v if they share >= 2 vertices
+                    var shared = 0
+                    for av in [a0, a1, a2]:
+                        if av == b0 or av == b1 or av == b2:
+                            shared += 1
+                    if shared >= 2:
+                        comp[j] = n_comp
+                        q.append(j)
+            n_comp += 1
+        if n_comp > 1:
+            for c_id in range(1, n_comp):
+                var new_v = len(mesh.positions) // 3
+                mesh.positions.append(mesh.positions[v * 3])
+                mesh.positions.append(mesh.positions[v * 3 + 1])
+                mesh.positions.append(mesh.positions[v * 3 + 2])
+                if has_n:
+                    mesh.normals.append(mesh.normals[v * 3])
+                    mesh.normals.append(mesh.normals[v * 3 + 1])
+                    mesh.normals.append(mesh.normals[v * 3 + 2])
+                if has_uv:
+                    mesh.texcoords.append(mesh.texcoords[v * 2])
+                    mesh.texcoords.append(mesh.texcoords[v * 2 + 1])
+                for i in range(m):
+                    if comp[i] == c_id:
+                        var t = inc[i]
+                        for k in range(3):
+                            if mesh.indices[t * 3 + k] == v:
+                                mesh.indices[t * 3 + k] = new_v
+                splits += 1
+    return splits
+
+
+struct _MqBvhNode(Copyable, ImplicitlyCopyable, Movable):
+    var bmin: Vec3
+    var bmax: Vec3
+    var left: Int
+    var right: Int
+    var first: Int
+    var count: Int
+
+    def __init__(out self):
+        self.bmin = Vec3()
+        self.bmax = Vec3()
+        self.left = -1
+        self.right = -1
+        self.first = 0
+        self.count = 0
+
+
+struct _MqBvh(Movable):
+    var nodes: List[_MqBvhNode]
+    var order: List[Int]
+
+    def __init__(out self):
+        self.nodes = List[_MqBvhNode]()
+        self.order = List[Int]()
+
+    def build(mut self, p0: List[Vec3], p1: List[Vec3], p2: List[Vec3]):
+        var n = len(p0)
+        self.nodes = List[_MqBvhNode](capacity=max(1, n * 2))
+        self.order = List[Int](capacity=n)
+        for i in range(n):
+            self.order.append(i)
+        if n > 0:
+            _ = self._build(0, n, p0, p1, p2, 0)
+
+    def _build(mut self, s: Int, e: Int, p0: List[Vec3], p1: List[Vec3], p2: List[Vec3], depth: Int) -> Int:
+        var idx = len(self.nodes)
+        var nd = _MqBvhNode()
+        var t0 = self.order[s]
+        var bmin = p0[t0]; var bmax = p0[t0]
+        var cmin = (p0[t0] + p1[t0] + p2[t0]) * Float32(0.33333334)
+        var cmax = cmin
+        for k in range(s, e):
+            var ti = self.order[k]
+            var a = p0[ti]; var b = p1[ti]; var c = p2[ti]
+            bmin = Vec3(min(bmin.x, min(a.x, min(b.x, c.x))), min(bmin.y, min(a.y, min(b.y, c.y))), min(bmin.z, min(a.z, min(b.z, c.z))))
+            bmax = Vec3(max(bmax.x, max(a.x, max(b.x, c.x))), max(bmax.y, max(a.y, max(b.y, c.y))), max(bmax.z, max(a.z, max(b.z, c.z))))
+            var cc = (a + b + c) * Float32(0.33333334)
+            cmin = Vec3(min(cmin.x, cc.x), min(cmin.y, cc.y), min(cmin.z, cc.z))
+            cmax = Vec3(max(cmax.x, cc.x), max(cmax.y, cc.y), max(cmax.z, cc.z))
+        nd.bmin = bmin; nd.bmax = bmax
+        var cnt = e - s
+        if cnt <= 4 or depth >= 22:
+            nd.first = s; nd.count = cnt
+            self.nodes.append(nd)
+            return idx
+        var ext = cmax - cmin
+        var axis = 0
+        if ext.y >= ext.x and ext.y >= ext.z: axis = 1
+        elif ext.z >= ext.x and ext.z >= ext.y: axis = 2
+        var split = (cmin.x + cmax.x) * Float32(0.5) if axis == 0 else ((cmin.y + cmax.y) * Float32(0.5) if axis == 1 else (cmin.z + cmax.z) * Float32(0.5))
+        var mid = s
+        for k in range(s, e):
+            var ti = self.order[k]
+            var cc = (p0[ti] + p1[ti] + p2[ti]) * Float32(0.33333334)
+            var v = cc.x if axis == 0 else (cc.y if axis == 1 else cc.z)
+            if v < split:
+                var tmp = self.order[mid]; self.order[mid] = ti; self.order[k] = tmp
+                mid += 1
+        if mid == s or mid == e:
+            mid = s + cnt // 2
+        self.nodes.append(nd)
+        var l = self._build(s, mid, p0, p1, p2, depth + 1)
+        var r = self._build(mid, e, p0, p1, p2, depth + 1)
+        self.nodes[idx].left = l; self.nodes[idx].right = r
+        return idx
+
+    def closest_ray_hit(self, orig: Vec3, dir: Vec3, max_t: Float32, skip_tri: Int, p0: List[Vec3], p1: List[Vec3], p2: List[Vec3]) -> Float32:
+        if len(self.nodes) == 0:
+            return max_t
+        var inv = Vec3(
+            Float32(1.0) / dir.x if abs(dir.x) > Float32(1.0e-8) else Float32(1.0e18),
+            Float32(1.0) / dir.y if abs(dir.y) > Float32(1.0e-8) else Float32(1.0e18),
+            Float32(1.0) / dir.z if abs(dir.z) > Float32(1.0e-8) else Float32(1.0e18),
+        )
+        var best = max_t
+        var stack = List[Int](capacity=64)
+        stack.append(0)
+        while len(stack) > 0:
+            var ni = stack.pop()
+            var nd = self.nodes[ni]
+            var t0x = (nd.bmin.x - orig.x) * inv.x; var t1x = (nd.bmax.x - orig.x) * inv.x
+            var tmin = min(t0x, t1x); var tmax = max(t0x, t1x)
+            var t0y = (nd.bmin.y - orig.y) * inv.y; var t1y = (nd.bmax.y - orig.y) * inv.y
+            tmin = max(tmin, min(t0y, t1y)); tmax = min(tmax, max(t0y, t1y))
+            var t0z = (nd.bmin.z - orig.z) * inv.z; var t1z = (nd.bmax.z - orig.z) * inv.z
+            tmin = max(tmin, min(t0z, t1z)); tmax = min(tmax, max(t0z, t1z))
+            if tmax < max(Float32(0.0), tmin) or tmin > best:
+                continue
+            if nd.count > 0:
+                for k in range(nd.first, nd.first + nd.count):
+                    var ti = self.order[k]
+                    if ti == skip_tri:
+                        continue
+                    var e1 = p1[ti] - p0[ti]; var e2 = p2[ti] - p0[ti]
+                    var h = dir.cross(e2); var a = e1.dot(h)
+                    if abs(a) < Float32(1.0e-7): continue
+                    var f = Float32(1.0) / a; var s = orig - p0[ti]
+                    var u = f * s.dot(h)
+                    if u < Float32(0.0) or u > Float32(1.0): continue
+                    var q = s.cross(e1); var v = f * dir.dot(q)
+                    if v < Float32(0.0) or u + v > Float32(1.0): continue
+                    var t = f * e2.dot(q)
+                    if t > Float32(1.0e-4) and t < best:
+                        best = t
+            else:
+                if nd.left >= 0: stack.append(nd.left)
+                if nd.right >= 0: stack.append(nd.right)
+        return best
+
+
+def _seg_tri_intersect_mq(a: Vec3, b: Vec3, v0: Vec3, v1: Vec3, v2: Vec3) -> Bool:
+    var d = b - a
+    var e1 = v1 - v0; var e2 = v2 - v0
+    var h = d.cross(e2); var det = e1.dot(h)
+    if abs(det) < Float32(1.0e-7):
+        return False
+    var inv = Float32(1.0) / det
+    var s = a - v0
+    var u = inv * s.dot(h)
+    if u <= Float32(1.0e-4) or u >= Float32(1.0 - 1.0e-4):
+        return False
+    var q = s.cross(e1)
+    var v = inv * d.dot(q)
+    if v <= Float32(1.0e-4) or u + v >= Float32(1.0 - 1.0e-4):
+        return False
+    var t = inv * e2.dot(q)
+    return t > Float32(1.0e-4) and t < Float32(1.0 - 1.0e-4)
+
+
+struct PrintabilityBvhReport(Copyable, ImplicitlyCopyable, Movable):
+    var signed_volume: Float64
+    var min_wall_thickness: Float32
+    var thin_wall_faces: Int
+    var self_intersecting_pairs: Int
+    var printable: Bool
+
+    def __init__(out self):
+        self.signed_volume = 0.0
+        self.min_wall_thickness = Float32(0.0)
+        self.thin_wall_faces = 0
+        self.self_intersecting_pairs = 0
+        self.printable = False
+
+
+def check_3d_printability_bvh(
+    mesh: NativeMesh, min_wall_thickness_m: Float32 = Float32(0.001)
+) -> PrintabilityBvhReport:
+    """BVH-accelerated wall-thickness, triangle self-intersection & signed-volume 3D-print audit."""
+    var rep = PrintabilityBvhReport()
+    var nt = len(mesh.indices) // 3
+    if nt == 0:
+        return rep^
+    rep.signed_volume = compute_signed_volume(mesh)
+
+    var p0 = List[Vec3](capacity=nt); var p1 = List[Vec3](capacity=nt); var p2 = List[Vec3](capacity=nt)
+    var bmins = List[Vec3](capacity=nt); var bmaxs = List[Vec3](capacity=nt)
+    for t in range(nt):
+        var a = _vert_pos(mesh, mesh.indices[t * 3])
+        var b = _vert_pos(mesh, mesh.indices[t * 3 + 1])
+        var c = _vert_pos(mesh, mesh.indices[t * 3 + 2])
+        p0.append(a); p1.append(b); p2.append(c)
+        bmins.append(Vec3(min(a.x, min(b.x, c.x)), min(a.y, min(b.y, c.y)), min(a.z, min(b.z, c.z))))
+        bmaxs.append(Vec3(max(a.x, max(b.x, c.x)), max(a.y, max(b.y, c.y)), max(a.z, max(b.z, c.z))))
+
+    var bvh = _MqBvh()
+    bvh.build(p0, p1, p2)
+
+    var min_thick = Float32(1.0e9)
+    for t in range(nt):
+        var cen = (p0[t] + p1[t] + p2[t]) * Float32(0.33333334)
+        var n = (p1[t] - p0[t]).cross(p2[t] - p0[t])
+        if n.length_squared() < Float32(1.0e-12):
+            continue
+        var nn = n.normalized()
+        var d = bvh.closest_ray_hit(cen - nn * Float32(1.0e-4), -nn, Float32(100.0), t, p0, p1, p2)
+        if d < Float32(99.0):
+            if d < min_thick:
+                min_thick = d
+            if d < min_wall_thickness_m:
+                rep.thin_wall_faces += 1
+
+        # BVH query for non-adjacent self-intersecting triangles
+        var ta0 = mesh.indices[t * 3]; var ta1 = mesh.indices[t * 3 + 1]; var ta2 = mesh.indices[t * 3 + 2]
+        var stack = List[Int](capacity=64)
+        if len(bvh.nodes) > 0:
+            stack.append(0)
+        while len(stack) > 0:
+            var ni = stack.pop()
+            var nd = bvh.nodes[ni]
+            if nd.bmax.x < bmins[t].x or nd.bmin.x > bmaxs[t].x or nd.bmax.y < bmins[t].y or nd.bmin.y > bmaxs[t].y or nd.bmax.z < bmins[t].z or nd.bmin.z > bmaxs[t].z:
+                continue
+            if nd.count > 0:
+                for k in range(nd.first, nd.first + nd.count):
+                    var o = bvh.order[k]
+                    if o <= t:
+                        continue
+                    var ob0 = mesh.indices[o * 3]; var ob1 = mesh.indices[o * 3 + 1]; var ob2 = mesh.indices[o * 3 + 2]
+                    if ta0 == ob0 or ta0 == ob1 or ta0 == ob2 or ta1 == ob0 or ta1 == ob1 or ta1 == ob2 or ta2 == ob0 or ta2 == ob1 or ta2 == ob2:
+                        continue
+                    if (
+                        _seg_tri_intersect_mq(p0[t], p1[t], p0[o], p1[o], p2[o])
+                        or _seg_tri_intersect_mq(p1[t], p2[t], p0[o], p1[o], p2[o])
+                        or _seg_tri_intersect_mq(p2[t], p0[t], p0[o], p1[o], p2[o])
+                    ):
+                        rep.self_intersecting_pairs += 1
+            else:
+                if nd.left >= 0: stack.append(nd.left)
+                if nd.right >= 0: stack.append(nd.right)
+
+    rep.min_wall_thickness = min_thick if min_thick < Float32(1.0e8) else Float32(0.0)
+    rep.printable = (
+        rep.signed_volume > 1.0e-9
+        and rep.thin_wall_faces == 0
+        and rep.self_intersecting_pairs == 0
+    )
+    return rep^
+
+
+struct WatertightRepairReport(Copyable, ImplicitlyCopyable, Movable):
+    var vertices_welded: Int
+    var non_manifold_splits: Int
+    var holes_filled: Int
+    var hole_tris_added: Int
+    var faces_flipped: Int
+    var watertight_after: Bool
+
+    def __init__(out self):
+        self.vertices_welded = 0
+        self.non_manifold_splits = 0
+        self.holes_filled = 0
+        self.hole_tris_added = 0
+        self.faces_flipped = 0
+        self.watertight_after = False
+
+
+def repair_mesh_watertight(
+    mesh: NativeMesh, weld_tol: Float32 = Float32(1.0e-5)
+) -> Tuple[NativeMesh, WatertightRepairReport]:
+    """Full watertight repair: weld -> split non-manifold vertices -> fill holes -> BFS outward winding."""
+    var wrep = WatertightRepairReport()
+    var base = repair_mesh_topology(mesh, weld_tol, preserve_hard_normals=False)
+    var out = base[0].copy()
+    wrep.vertices_welded = base[1].welded_vertices
+    wrep.non_manifold_splits = split_non_manifold_vertices(out)
+    var hf = fill_boundary_holes(out)
+    wrep.holes_filled = hf[0]
+    wrep.hole_tris_added = hf[1]
+    wrep.faces_flipped = fix_winding_consistent_outward(out)
+    var qa = analyze_mesh_quality(out)
+    wrep.watertight_after = qa.is_watertight
+    return (out^, wrep^)

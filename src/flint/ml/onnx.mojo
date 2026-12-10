@@ -18,7 +18,22 @@ from flint.platform.os import _fstat_regular_size, open_read, close_fd, write_by
 from std.collections import Optional
 from flint.ml.protobuf import PbReader, WIRE_LEN
 from flint.ml.gpu import GpuMatmul, FP, gpu_binary_supported, gpu_unary_supported, GU_BF16
-from flint.ml.tensor import Tensor, DT_F32, DT_I32, DT_I64, DT_BOOL, DT_BF16, numel_of, shape_str, norm_axis
+from flint.ml.tensor import (
+    Tensor,
+    DT_F32,
+    DT_F16,
+    DT_I8,
+    DT_U8,
+    DT_I32,
+    DT_I64,
+    DT_BOOL,
+    DT_BF16,
+    dtype_bytes,
+    dequantize_matmul_cpu,
+    numel_of,
+    shape_str,
+    norm_axis,
+)
 from flint.ml.ops import (
     MAX_RANGE_ELEMS,
     unary, binary, where, clip, cast, transpose, concat, gather, gather_elements, scatter_elements,
@@ -65,6 +80,10 @@ comptime OP_SPLIT: Int = 32
 comptime OP_IDENTITY: Int = 33
 comptime OP_EINSUM: Int = 34
 comptime OP_BATCH_NORM: Int = 35
+comptime OP_QUANTIZE_LINEAR: Int = 36
+comptime OP_DEQUANTIZE_LINEAR: Int = 37
+comptime OP_QLINEAR_MATMUL: Int = 38
+comptime OP_MATMUL_INTEGER: Int = 39
 comptime OP_UNARY: Int = 100   # + U_* code
 comptime OP_BINARY: Int = 200  # + B_* code
 comptime MAX_TENSOR_BYTES: Int = 1 << 34  # 16 GiB overflow ceiling for tensor byte-size math
@@ -76,6 +95,10 @@ def op_code(name: String) -> Int:
     if name == "Identity": return OP_IDENTITY
     if name == "Einsum": return OP_EINSUM
     if name == "BatchNormalization": return OP_BATCH_NORM
+    if name == "QuantizeLinear": return OP_QUANTIZE_LINEAR
+    if name == "DequantizeLinear": return OP_DEQUANTIZE_LINEAR
+    if name == "QLinearMatMul": return OP_QLINEAR_MATMUL
+    if name == "MatMulInteger": return OP_MATMUL_INTEGER
     if name == "Erf": return OP_UNARY + U_ERF
     if name == "Exp": return OP_UNARY + U_EXP
     if name == "Tanh": return OP_UNARY + U_TANH
@@ -310,7 +333,7 @@ def _parse_tensor_ext(mut r: PbReader, mut ext: ExternalData) raises -> Tuple[St
     var n = numel_of(dims)
     if n < 0:
         raise Error("ONNX: tensor shape overflow for " + name)
-    var elem_width = 4 if dtype == DT_F32 or dtype == DT_I32 else (8 if dtype == DT_I64 else 1)
+    var elem_width = dtype_bytes(dtype)
     if n > MAX_TENSOR_BYTES // elem_width:
         raise Error("ONNX: tensor byte size overflow for " + name)
     if external:
@@ -330,6 +353,36 @@ def _parse_tensor_ext(mut r: PbReader, mut ext: ExternalData) raises -> Tuple[St
         if len(floats) < n:
             raise Error("ONNX: float data size mismatch for " + name)
         return (name, Tensor.floats(dims^, floats^))
+    if dtype == DT_F16 or dtype == DT_BF16:
+        if raw_start >= 0:
+            var raw_bytes = raw_end - raw_start
+            if raw_bytes // 2 != n or raw_bytes % 2 != 0:
+                raise Error("ONNX: raw size mismatch for " + name)
+            return (name, Tensor.borrowed_typed(dtype, dims^, raw_start))
+        if len(ints) < n:
+            raise Error("ONNX: half-float data size mismatch for " + name)
+        var raw = List[UInt8](length=n * 2, fill=0)
+        for k in range(n):
+            var bits = UInt16(ints[k] & 0xFFFF)
+            raw[k * 2] = UInt8(bits & UInt16(0xFF))
+            raw[k * 2 + 1] = UInt8((bits >> 8) & UInt16(0xFF))
+        if dtype == DT_F16:
+            return (name, Tensor.f16(dims^, raw^))
+        return (name, Tensor.bf16(dims^, raw^))
+    if dtype == DT_I8 or dtype == DT_U8:
+        if raw_start >= 0:
+            var raw_bytes = raw_end - raw_start
+            if raw_bytes != n:
+                raise Error("ONNX: raw size mismatch for " + name)
+            return (name, Tensor.borrowed_typed(dtype, dims^, raw_start))
+        if len(ints) < n:
+            raise Error("ONNX: int8/uint8 data size mismatch for " + name)
+        var raw = List[UInt8](length=n, fill=0)
+        for k in range(n):
+            raw[k] = UInt8(ints[k] & 0xFF)
+        if dtype == DT_I8:
+            return (name, Tensor.int8(dims^, raw^))
+        return (name, Tensor.uint8(dims^, raw^))
     if dtype != DT_I32 and dtype != DT_I64 and dtype != DT_BOOL:
         raise Error("ONNX: tensor " + name + " has unsupported type " + String(dtype))
     if raw_start >= 0:
@@ -1123,11 +1176,11 @@ struct OnnxModel(Movable):
             return Tensor()
         var xi = node.inputs[0]
         var wid = node.inputs[1]
-        if not self.static_value[wid] or not self.values[wid].is_float() or not self.values[wid].has_valid_storage():
+        if not self.static_value[wid] or self.values[wid].dtype != DT_F32 or not self.values[wid].has_valid_storage():
             return Tensor()
         ref x = self.values[xi]
         ref w = self.values[wid]
-        if not x.is_float() or (not self._on_gpu(xi) and not x.has_valid_storage()):
+        if x.dtype != DT_F32 or (not self._on_gpu(xi) and not x.has_valid_storage()):
             return Tensor()
         if node.op == OP_MATMUL:
             if w.rank() != 2 or x.rank() < 2:
@@ -1722,12 +1775,35 @@ struct OnnxModel(Movable):
         elif op == OP_RANGE:
             out.append(range_op(x, self.values[self._req_in(k, 1)], self.values[self._req_in(k, 2)]))
         elif op == OP_MATMUL:
-            out.append(matmul(self.pool, x, self.values[self._req_in(k, 1)]))
+            ref b_mat = self.values[self._req_in(k, 1)]
+            if (x.is_compact_storage() or b_mat.is_compact_storage()) and x.rank() == 2 and b_mat.rank() == 2:
+                out.append(dequantize_matmul_cpu(x, b_mat, False))
+            else:
+                out.append(matmul(self.pool, x, b_mat))
         elif op == OP_GEMM:
             var ci = self._in(k, 2)
-            out.append(gemm(self.pool, x, self.values[self._req_in(k, 1)], self.values[ci if ci >= 0 else in0],
-                            ci >= 0, node.attr_f("alpha", 1.0), node.attr_f("beta", 1.0),
-                            node.attr_i("transA", 0) != 0, node.attr_i("transB", 0) != 0))
+            ref b_mat = self.values[self._req_in(k, 1)]
+            var trans_a = node.attr_i("transA", 0) != 0
+            var trans_b = node.attr_i("transB", 0) != 0
+            if (x.is_compact_storage() or b_mat.is_compact_storage()) and not trans_a and x.rank() == 2 and b_mat.rank() == 2:
+                var prod = dequantize_matmul_cpu(x, b_mat, trans_b)
+                var alpha = node.attr_f("alpha", 1.0)
+                var beta = node.attr_f("beta", 1.0)
+                var n = prod.shape[1]
+                for idx in range(len(prod.f)):
+                    var val = prod.f[idx] * alpha
+                    if ci >= 0:
+                        ref c_bias = self.values[ci]
+                        var bi = idx % c_bias.numel() if c_bias.numel() > 0 else 0
+                        if c_bias.numel() == n:
+                            bi = idx % n
+                        val += beta * c_bias.fget(bi)
+                    prod.f[idx] = val
+                out.append(prod^)
+            else:
+                out.append(gemm(self.pool, x, b_mat, self.values[ci if ci >= 0 else in0],
+                                ci >= 0, node.attr_f("alpha", 1.0), node.attr_f("beta", 1.0),
+                                trans_a, trans_b))
         elif op == OP_CONV:
             var pads = node.attr_ints("pads")
             var dil = node.attr_ints("dilations")
@@ -1849,6 +1925,103 @@ struct OnnxModel(Movable):
             out.append(batch_norm(x, self.values[self._req_in(k, 1)], self.values[self._req_in(k, 2)],
                                   self.values[self._req_in(k, 3)], self.values[self._req_in(k, 4)],
                                   node.attr_f("epsilon", 1e-5)))
+        elif op == OP_QUANTIZE_LINEAR:
+            ref sc = self.values[self._req_in(k, 1)]
+            var zpi = self._in(k, 2)
+            var is_signed = False
+            var zp = 0
+            if zpi >= 0:
+                is_signed = self.values[zpi].dtype == DT_I8
+                zp = self.values[zpi].int_at(0)
+            var scale = sc.fget(0) if sc.numel() > 0 else Float32(1.0)
+            if scale == Float32(0.0):
+                scale = Float32(1.0)
+            var n = x.numel()
+            var raw = List[UInt8](length=n, fill=0)
+            for idx in range(n):
+                var qf = x.fget(idx) / scale + Float32(zp)
+                var qi = Int(qf + Float32(0.5)) if qf >= Float32(0.0) else Int(qf - Float32(0.5))
+                if is_signed:
+                    qi = max(-128, min(127, qi))
+                else:
+                    qi = max(0, min(255, qi))
+                raw[idx] = UInt8(qi & 0xFF)
+            if is_signed:
+                out.append(Tensor.int8(x.shape.copy(), raw^, scale, zp))
+            else:
+                out.append(Tensor.uint8(x.shape.copy(), raw^, scale, zp))
+        elif op == OP_DEQUANTIZE_LINEAR:
+            ref sc = self.values[self._req_in(k, 1)]
+            var zpi = self._in(k, 2)
+            var zp = self.values[zpi].int_at(0) if zpi >= 0 else x.zero_point
+            var scale = sc.fget(0) if sc.numel() > 0 else x.scale
+            var n = x.numel()
+            var dst = Tensor.zeros(x.shape.copy())
+            for idx in range(n):
+                if x.dtype == DT_I8 or x.dtype == DT_U8:
+                    var raw_b = x.raw[idx] if x.ext == 0 else Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=x.ext).unsafe_load(idx)
+                    var iv = (Int(raw_b) - 256 if Int(raw_b) >= 128 else Int(raw_b)) if x.dtype == DT_I8 else Int(raw_b)
+                    dst.f[idx] = Float32(iv - zp) * scale
+                else:
+                    dst.f[idx] = (x.fget(idx) - Float32(zp)) * scale
+            out.append(dst^)
+        elif op == OP_QLINEAR_MATMUL:
+            # Inputs: a, a_scale, a_zp, b, b_scale, b_zp, y_scale, y_zp
+            ref a_sc = self.values[self._req_in(k, 1)]
+            ref a_zp = self.values[self._req_in(k, 2)]
+            ref b_t = self.values[self._req_in(k, 3)]
+            ref b_sc = self.values[self._req_in(k, 4)]
+            ref b_zp = self.values[self._req_in(k, 5)]
+            ref y_sc = self.values[self._req_in(k, 6)]
+            ref y_zp = self.values[self._req_in(k, 7)]
+            var m = x.shape[0]
+            var kk = x.shape[1]
+            var n = b_t.shape[1]
+            var asc = a_sc.fget(0)
+            var azp = a_zp.int_at(0)
+            var bsc = b_sc.fget(0)
+            var bzp = b_zp.int_at(0)
+            var ysc = y_sc.fget(0)
+            if ysc == Float32(0.0):
+                ysc = Float32(1.0)
+            var yzp = y_zp.int_at(0)
+            var is_signed = y_zp.dtype == DT_I8
+            var raw = List[UInt8](length=m * n, fill=0)
+            for r in range(m):
+                for c in range(n):
+                    var acc = Float32(0.0)
+                    for q in range(kk):
+                        var av = Float32(x.int_at(r * kk + q) - azp) * asc
+                        var bv = Float32(b_t.int_at(q * n + c) - bzp) * bsc
+                        acc += av * bv
+                    var qf = acc / ysc + Float32(yzp)
+                    var qi = Int(qf + Float32(0.5)) if qf >= Float32(0.0) else Int(qf - Float32(0.5))
+                    if is_signed:
+                        qi = max(-128, min(127, qi))
+                    else:
+                        qi = max(0, min(255, qi))
+                    raw[r * n + c] = UInt8(qi & 0xFF)
+            if is_signed:
+                out.append(Tensor.int8([m, n], raw^, ysc, yzp))
+            else:
+                out.append(Tensor.uint8([m, n], raw^, ysc, yzp))
+        elif op == OP_MATMUL_INTEGER:
+            ref b_t = self.values[self._req_in(k, 1)]
+            var azi = self._in(k, 2)
+            var bzi = self._in(k, 3)
+            var azp = self.values[azi].int_at(0) if azi >= 0 else 0
+            var bzp = self.values[bzi].int_at(0) if bzi >= 0 else 0
+            var m = x.shape[0]
+            var kk = x.shape[1]
+            var n = b_t.shape[1]
+            var dst = List[Int](length=m * n, fill=0)
+            for r in range(m):
+                for c in range(n):
+                    var acc = 0
+                    for q in range(kk):
+                        acc += (x.int_at(r * kk + q) - azp) * (b_t.int_at(q * n + c) - bzp)
+                    dst[r * n + c] = acc
+            out.append(Tensor.ints(DT_I32, [m, n], dst^))
         else:
             raise Error("operator not implemented")
         return out^

@@ -20,8 +20,8 @@ from max.gpu.primitives.warp import shuffle_down
 from max.gpu.host import DeviceContext, DeviceBuffer, HostBuffer
 from max.gpu.host._nvidia_cuda import CUDA
 from max.gpu.host._amdgpu_hip import HIP
-from std.memory import stack_allocation
-from flint.ml.tensor import fptr_at, bf16_round
+from std.memory import bitcast, stack_allocation
+from flint.ml.tensor import fptr_at, bf16_round, DT_F16, DT_BF16, DT_I8, DT_F32
 
 
 def max_stream_handle(ctx: DeviceContext) -> Int:
@@ -979,11 +979,147 @@ def launch_tc_grad_w_dev(
     )
 
 
+def _mm_compact_f16_kernel(
+    a: FP,
+    w_f16: Pointer[Float16, MutAnyOrigin],
+    c: FP,
+    m: Int32,
+    k: Int32,
+    n: Int32,
+    trans_b: Int32,
+):
+    """On-the-fly FP16 weight dequantizing GEMM: C[m,n] = A[m,k] @ W_f16."""
+    var idx = Int(global_idx.x)
+    var total = Int(m) * Int(n)
+    if idx >= total:
+        return
+    var r = idx // Int(n)
+    var col = idx % Int(n)
+    var acc = Float32(0.0)
+    var ki = Int(k)
+    var ni = Int(n)
+    if trans_b != 0:
+        for kk in range(ki):
+            var av = a.unsafe_offset(r * ki + kk).unsafe_load()
+            var bv = Float32(w_f16.unsafe_offset(col * ki + kk).unsafe_load())
+            acc += av * bv
+    else:
+        for kk in range(ki):
+            var av = a.unsafe_offset(r * ki + kk).unsafe_load()
+            var bv = Float32(w_f16.unsafe_offset(kk * ni + col).unsafe_load())
+            acc += av * bv
+    c.unsafe_offset(idx).unsafe_store(acc)
+
+
+def _mm_compact_bf16_kernel(
+    a: FP,
+    w_bf16: Pointer[BFloat16, MutAnyOrigin],
+    c: FP,
+    m: Int32,
+    k: Int32,
+    n: Int32,
+    trans_b: Int32,
+):
+    """On-the-fly BF16 weight dequantizing GEMM: C[m,n] = A[m,k] @ W_bf16."""
+    var idx = Int(global_idx.x)
+    var total = Int(m) * Int(n)
+    if idx >= total:
+        return
+    var r = idx // Int(n)
+    var col = idx % Int(n)
+    var acc = Float32(0.0)
+    var ki = Int(k)
+    var ni = Int(n)
+    if trans_b != 0:
+        for kk in range(ki):
+            var av = a.unsafe_offset(r * ki + kk).unsafe_load()
+            var bv = Float32(w_bf16.unsafe_offset(col * ki + kk).unsafe_load())
+            acc += av * bv
+    else:
+        for kk in range(ki):
+            var av = a.unsafe_offset(r * ki + kk).unsafe_load()
+            var bv = Float32(w_bf16.unsafe_offset(kk * ni + col).unsafe_load())
+            acc += av * bv
+    c.unsafe_offset(idx).unsafe_store(acc)
+
+
+def _mm_compact_i8_kernel(
+    a: FP,
+    w_i8: Pointer[Int8, MutAnyOrigin],
+    c: FP,
+    m: Int32,
+    k: Int32,
+    n: Int32,
+    scale: Float32,
+    zero_point: Int32,
+    trans_b: Int32,
+):
+    """On-the-fly INT8 quantized weight dequantizing GEMM: C[m,n] = A[m,k] @ dequant(W_i8)."""
+    var idx = Int(global_idx.x)
+    var total = Int(m) * Int(n)
+    if idx >= total:
+        return
+    var r = idx // Int(n)
+    var col = idx % Int(n)
+    var acc = Float32(0.0)
+    var ki = Int(k)
+    var ni = Int(n)
+    var zp = Float32(Int(zero_point))
+    if trans_b != 0:
+        for kk in range(ki):
+            var av = a.unsafe_offset(r * ki + kk).unsafe_load()
+            var bv = (Float32(Int(w_i8.unsafe_offset(col * ki + kk).unsafe_load())) - zp) * scale
+            acc += av * bv
+    else:
+        for kk in range(ki):
+            var av = a.unsafe_offset(r * ki + kk).unsafe_load()
+            var bv = (Float32(Int(w_i8.unsafe_offset(kk * ni + col).unsafe_load())) - zp) * scale
+            acc += av * bv
+    c.unsafe_offset(idx).unsafe_store(acc)
+
+
+def _dequant_f16_to_f32_kernel(
+    src: Pointer[Float16, MutAnyOrigin], dst: FP, n: Int32
+):
+    var i = Int(global_idx.x)
+    if i < Int(n):
+        dst.unsafe_offset(i).unsafe_store(Float32(src.unsafe_offset(i).unsafe_load()))
+
+
+def _dequant_bf16_to_f32_kernel(
+    src: Pointer[BFloat16, MutAnyOrigin], dst: FP, n: Int32
+):
+    var i = Int(global_idx.x)
+    if i < Int(n):
+        dst.unsafe_offset(i).unsafe_store(Float32(src.unsafe_offset(i).unsafe_load()))
+
+
+def _dequant_i8_to_f32_kernel(
+    src: Pointer[Int8, MutAnyOrigin],
+    dst: FP,
+    n: Int32,
+    scale: Float32,
+    zero_point: Int32,
+):
+    var i = Int(global_idx.x)
+    if i < Int(n):
+        var q = Float32(Int(src.unsafe_offset(i).unsafe_load()) - Int(zero_point))
+        dst.unsafe_offset(i).unsafe_store(q * scale)
+
+
 struct GpuMatmul(Movable):
     """Resident weights on one MAX `DeviceContext`, keyed by (value id, transposed)."""
     var ctx: DeviceContext
     var weights: Dict[Int, Int]
     var buffers: List[DeviceBuffer[DType.float32]]
+    var weights_f16: Dict[Int, Int]
+    var buffers_f16: List[DeviceBuffer[DType.float16]]
+    var weights_bf16: Dict[Int, Int]
+    var buffers_bf16: List[DeviceBuffer[DType.bfloat16]]
+    var weights_i8: Dict[Int, Int]
+    var buffers_i8: List[DeviceBuffer[DType.int8]]
+    var scales_i8: List[Float32]
+    var zps_i8: List[Int]
     var uploaded_bytes: Int
     var cap_a: Int
     var cap_c: Int
@@ -1017,6 +1153,14 @@ struct GpuMatmul(Movable):
         self.ctx = ctx
         self.weights = Dict[Int, Int]()
         self.buffers = List[DeviceBuffer[DType.float32]]()
+        self.weights_f16 = Dict[Int, Int]()
+        self.buffers_f16 = List[DeviceBuffer[DType.float16]]()
+        self.weights_bf16 = Dict[Int, Int]()
+        self.buffers_bf16 = List[DeviceBuffer[DType.bfloat16]]()
+        self.weights_i8 = Dict[Int, Int]()
+        self.buffers_i8 = List[DeviceBuffer[DType.int8]]()
+        self.scales_i8 = List[Float32]()
+        self.zps_i8 = List[Int]()
         self.uploaded_bytes = 0
         self.cap_a = 1 << 16
         self.cap_c = 1 << 16
@@ -1059,8 +1203,8 @@ struct GpuMatmul(Movable):
     def attention(mut self, q: Int, k: Int, v: Int, o: Int, X: Int, L: Int, S: Int, H: Int, D: Int,
                   scale: Float32) raises -> Bool:
         """Fused softmax(scale Q K^T) V on the GPU (host addresses in and out); False when the
-        head dim is over 64."""
-        if D > 64:
+        head dim is over 128."""
+        if D > 128:
             return False
         var nq = X * L * H * D
         var nk = X * S * H * D
@@ -1090,8 +1234,12 @@ struct GpuMatmul(Movable):
             self.ctx.enqueue_function[_attn_kernel[32]](
                 _dptr(self.att_dev[0]), _dptr(self.att_dev[1]), _dptr(self.att_dev[2]), _dptr(self.att_dev[3]),
                 Int32(L), Int32(S), Int32(H), Int32(D), scale, Int32(rbk), grid_dim=grid, block_dim=AT_ROWS)
-        else:
+        elif D <= 64:
             self.ctx.enqueue_function[_attn_kernel[64]](
+                _dptr(self.att_dev[0]), _dptr(self.att_dev[1]), _dptr(self.att_dev[2]), _dptr(self.att_dev[3]),
+                Int32(L), Int32(S), Int32(H), Int32(D), scale, Int32(rbk), grid_dim=grid, block_dim=AT_ROWS)
+        else:
+            self.ctx.enqueue_function[_attn_kernel[128]](
                 _dptr(self.att_dev[0]), _dptr(self.att_dev[1]), _dptr(self.att_dev[2]), _dptr(self.att_dev[3]),
                 Int32(L), Int32(S), Int32(H), Int32(D), scale, Int32(rbk), grid_dim=grid, block_dim=AT_ROWS)
         self.ctx.enqueue_copy(self.att_host[3].create_sub_buffer[DType.float32](0, nq), self.att_dev[3].create_sub_buffer[DType.float32](0, nq))
@@ -1377,7 +1525,7 @@ struct GpuMatmul(Movable):
 
     def attention_dev(mut self, pq: FP, pk: FP, pv: FP, po: FP, X: Int, L: Int, S: Int, H: Int, D: Int,
                       scale: Float32) raises -> Bool:
-        if D > 64:
+        if D > 128:
             return False
         var rbk = (L + AT_ROWS - 1) // AT_ROWS
         var grid = X * H * rbk
@@ -1387,9 +1535,12 @@ struct GpuMatmul(Movable):
         elif D <= 32:
             self.ctx.enqueue_function[_attn_kernel[32]](pq, pk, pv, po, Int32(L), Int32(S), Int32(H), Int32(D), scale,
                                                         Int32(rbk), grid_dim=grid, block_dim=AT_ROWS)
-        else:
+        elif D <= 64:
             self.ctx.enqueue_function[_attn_kernel[64]](pq, pk, pv, po, Int32(L), Int32(S), Int32(H), Int32(D), scale,
                                                         Int32(rbk), grid_dim=grid, block_dim=AT_ROWS)
+        else:
+            self.ctx.enqueue_function[_attn_kernel[128]](pq, pk, pv, po, Int32(L), Int32(S), Int32(H), Int32(D), scale,
+                                                         Int32(rbk), grid_dim=grid, block_dim=AT_ROWS)
         return True
 
     def binary_dev(mut self, code: Int, pa: FP, pb: FP, po: FP, n: Int, period: Int, mode: Int, scalar: Float32,
@@ -1437,3 +1588,96 @@ struct GpuMatmul(Movable):
             q, o, pk, pv, gk, gv, anc, Int32(prefix_len), Int32(1 if causal else 0), Int32(steps), Int32(beams_cap),
             Int32(hid), Int32(heads), scale, Int32(max(anc_stride, 1)), grid_dim=rows * heads, block_dim=DA_THREADS)
         return True
+
+    def weight_f16(mut self, key: Int, src_raw: Int, rows: Int, cols: Int) raises -> Int:
+        """Upload a compact FP16 weight matrix directly in 2 B/elem without FP32 expansion."""
+        var found = self.weights_f16.get(key)
+        if found:
+            return found.value()
+        var n = rows * cols
+        var buf = self.ctx.enqueue_create_buffer[DType.float16](n)
+        with buf.map_to_host() as h:
+            _ = external_call["memcpy", Int](Int(h.unsafe_ptr()), src_raw, n * 2)
+        var idx = len(self.buffers_f16)
+        self.buffers_f16.append(buf^)
+        self.weights_f16[key] = idx
+        self.uploaded_bytes += n * 2
+        return idx
+
+    def weight_bf16(mut self, key: Int, src_raw: Int, rows: Int, cols: Int) raises -> Int:
+        """Upload a compact BF16 weight matrix directly in 2 B/elem without FP32 expansion."""
+        var found = self.weights_bf16.get(key)
+        if found:
+            return found.value()
+        var n = rows * cols
+        var buf = self.ctx.enqueue_create_buffer[DType.bfloat16](n)
+        with buf.map_to_host() as h:
+            _ = external_call["memcpy", Int](Int(h.unsafe_ptr()), src_raw, n * 2)
+        var idx = len(self.buffers_bf16)
+        self.buffers_bf16.append(buf^)
+        self.weights_bf16[key] = idx
+        self.uploaded_bytes += n * 2
+        return idx
+
+    def weight_i8(
+        mut self, key: Int, src_raw: Int, rows: Int, cols: Int, scale: Float32, zero_point: Int = 0
+    ) raises -> Int:
+        """Upload a compact INT8 quantized weight matrix directly in 1 B/elem."""
+        var found = self.weights_i8.get(key)
+        if found:
+            return found.value()
+        var n = rows * cols
+        var buf = self.ctx.enqueue_create_buffer[DType.int8](n)
+        with buf.map_to_host() as h:
+            _ = external_call["memcpy", Int](Int(h.unsafe_ptr()), src_raw, n)
+        var idx = len(self.buffers_i8)
+        self.buffers_i8.append(buf^)
+        self.scales_i8.append(scale)
+        self.zps_i8.append(zero_point)
+        self.weights_i8[key] = idx
+        self.uploaded_bytes += n
+        return idx
+
+    def matmul_compact_dev(
+        mut self,
+        dtype: Int,
+        pa: FP,
+        w_idx: Int,
+        pc: FP,
+        m: Int,
+        k: Int,
+        n: Int,
+        trans_b: Bool = False,
+    ) raises:
+        """Device-resident GEMM dequantizing compact F16/BF16/INT8 weights on the fly."""
+        var total = m * n
+        var grid = (total + EW_BLOCK - 1) // EW_BLOCK
+        var tb = Int32(1 if trans_b else 0)
+        if dtype == DT_F16:
+            var pw = Pointer[Float16, MutAnyOrigin](unsafe_from_address=Int(self.buffers_f16[w_idx].unsafe_ptr()))
+            self.ctx.enqueue_function[_mm_compact_f16_kernel](
+                pa, pw, pc, Int32(m), Int32(k), Int32(n), tb, grid_dim=grid, block_dim=EW_BLOCK
+            )
+        elif dtype == DT_BF16:
+            var pw = Pointer[BFloat16, MutAnyOrigin](unsafe_from_address=Int(self.buffers_bf16[w_idx].unsafe_ptr()))
+            self.ctx.enqueue_function[_mm_compact_bf16_kernel](
+                pa, pw, pc, Int32(m), Int32(k), Int32(n), tb, grid_dim=grid, block_dim=EW_BLOCK
+            )
+        elif dtype == DT_I8:
+            var pw = Pointer[Int8, MutAnyOrigin](unsafe_from_address=Int(self.buffers_i8[w_idx].unsafe_ptr()))
+            self.ctx.enqueue_function[_mm_compact_i8_kernel](
+                pa,
+                pw,
+                pc,
+                Int32(m),
+                Int32(k),
+                Int32(n),
+                self.scales_i8[w_idx],
+                Int32(self.zps_i8[w_idx]),
+                tb,
+                grid_dim=grid,
+                block_dim=EW_BLOCK,
+            )
+        else:
+            self._launch_mm(pa, _dptr(self.buffers[w_idx]), pc, pc, False, m, k, n)
+        self.products += 1

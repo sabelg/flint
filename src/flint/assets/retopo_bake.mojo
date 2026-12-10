@@ -8,10 +8,84 @@
     tangent-space `normal`, `base_color` albedo, and hemisphere raycast `ao` maps with
     multi-pass UV island border dilation padding (`pad_px`).
 """
-from std.collections import List
+from std.collections import Dict, List
 from std.math import abs, cos, floor, max, min, sin, sqrt
 from flint.assets.model import NativeMesh
 from flint.core.math import Vec2, Vec3
+
+
+struct _QemEdgeCand(Copyable, ImplicitlyCopyable, Movable):
+    var cost: Float64
+    var raw_err: Float64
+    var u: Int
+    var v: Int
+    var epoch_u: Int
+    var epoch_v: Int
+    var opt_p: Vec3
+
+    def __init__(
+        out self,
+        cost: Float64 = 0.0,
+        raw_err: Float64 = 0.0,
+        u: Int = -1,
+        v: Int = -1,
+        epoch_u: Int = 0,
+        epoch_v: Int = 0,
+        opt_p: Vec3 = Vec3(),
+    ):
+        self.cost = cost
+        self.raw_err = raw_err
+        self.u = u
+        self.v = v
+        self.epoch_u = epoch_u
+        self.epoch_v = epoch_v
+        self.opt_p = opt_p
+
+
+struct _QemMinHeap(Movable):
+    var data: List[_QemEdgeCand]
+
+    def __init__(out self, cap: Int = 64):
+        self.data = List[_QemEdgeCand](capacity=cap)
+
+    def push(mut self, item: _QemEdgeCand):
+        var i = len(self.data)
+        self.data.append(item)
+        while i > 0:
+            var parent = (i - 1) // 2
+            if self.data[i].cost < self.data[parent].cost:
+                var tmp = self.data[parent]
+                self.data[parent] = self.data[i]
+                self.data[i] = tmp
+                i = parent
+            else:
+                break
+
+    def pop(mut self) -> _QemEdgeCand:
+        var top = self.data[0]
+        var last = self.data.pop()
+        var n = len(self.data)
+        if n > 0:
+            self.data[0] = last
+            var i = 0
+            while True:
+                var l = i * 2 + 1
+                var r = l + 1
+                var best = i
+                if l < n and self.data[l].cost < self.data[best].cost:
+                    best = l
+                if r < n and self.data[r].cost < self.data[best].cost:
+                    best = r
+                if best == i:
+                    break
+                var tmp = self.data[i]
+                self.data[i] = self.data[best]
+                self.data[best] = tmp
+                i = best
+        return top
+
+    def empty(self) -> Bool:
+        return len(self.data) == 0
 
 
 # ---------------------------------------------------------------------------
@@ -504,60 +578,89 @@ def retopo_mesh(src: NativeMesh, cfg: RetopoConfig) -> RetopoResult:
         v_tris[tris[f * 3 + 1]].append(f)
         v_tris[tris[f * 3 + 2]].append(f)
 
-    # 2. Iterative greedy skin-aware QEM edge collapse
-    var max_iters = max(1, (fc - target) * 2 + 16)
-    for _ in range(max_iters):
-        if active_faces <= target:
-            break
-        var best_cost = Float64(1.0e30)
-        var best_u = -1
-        var best_v = -1
-        var best_pt = Vec3()
-        var best_raw_err = Float64(0.0)
+    # Detect UV seam vertices (vertices sharing quantized 3D position with distinct UVs or large UV jumps)
+    var is_uv_seam_vert = List[Bool](length=vc, fill=False)
+    if has_uv and cfg.uv_seam_weight > Float32(0.0):
+        var pos_to_uv = Dict[String, Int]()
+        for vi in range(vc):
+            var p = pos[vi]
+            var qk = (
+                String(Int(floor(Float64(p.x) * 10000.0 + 0.5)))
+                + ","
+                + String(Int(floor(Float64(p.y) * 10000.0 + 0.5)))
+                + ","
+                + String(Int(floor(Float64(p.z) * 10000.0 + 0.5)))
+            )
+            var prev = pos_to_uv.get(qk)
+            if prev:
+                var pv = prev.value()
+                if (uvs[vi] - uvs[pv]).length_squared() > Float32(1.0e-4):
+                    is_uv_seam_vert[vi] = True
+                    is_uv_seam_vert[pv] = True
+            else:
+                pos_to_uv[qk] = vi
 
-        # Evaluate candidate edges from alive triangles
-        for f in range(fc):
-            if not tri_alive[f]:
+    # 2. Binary min-heap skin-aware & seam-locked QEM edge collapse (O(F log F))
+    var vert_epoch = List[Int](length=vc, fill=0)
+    var heap = _QemMinHeap(fc * 3)
+
+    # Helper inline evaluation and push for edge (a, b)
+    var seen_edges = Dict[UInt64, Bool]()
+    for f in range(fc):
+        if not tri_alive[f]:
+            continue
+        var a = tris[f * 3]
+        var b = tris[f * 3 + 1]
+        var c = tris[f * 3 + 2]
+        for e in range(3):
+            var u = a if e == 0 else (b if e == 1 else c)
+            var v = b if e == 0 else (c if e == 1 else a)
+            if u > v:
+                var tmp = u; u = v; v = tmp
+            var ek = (UInt64(u) << UInt64(32)) | UInt64(v)
+            if ek in seen_edges:
                 continue
-            var a = tris[f * 3]
-            var b = tris[f * 3 + 1]
-            var c = tris[f * 3 + 2]
-            for e in range(3):
-                var u = a if e == 0 else (b if e == 1 else c)
-                var v = b if e == 0 else (c if e == 1 else a)
-                if u > v:
-                    var tmp = u
-                    u = v
-                    v = tmp
-                if not vert_alive[u] or not vert_alive[v]:
-                    continue
-                var qsum = quads[u] + quads[v]
-                var opt = qsum.optimal_point(pos[u], pos[v])
-                var cand_p = opt[0]
-                var raw_err = opt[1]
-                var cost = raw_err + 1.0e-7 * Float64((pos[v] - pos[u]).length_squared())
+            seen_edges[ek] = True
+            var qsum = quads[u] + quads[v]
+            var opt = qsum.optimal_point(pos[u], pos[v])
+            var cand_p = opt[0]
+            var raw_err = opt[1]
+            var cost = raw_err + 1.0e-7 * Float64((pos[v] - pos[u]).length_squared())
+            if is_boundary_vert[u] or is_boundary_vert[v]:
+                cost = (cost + 1.0e-4) * (1.0 + Float64(cfg.boundary_weight))
+            if is_uv_seam_vert[u] != is_uv_seam_vert[v]:
+                cost = (cost + 1.0e-3) * (1.0 + Float64(cfg.uv_seam_weight) * 4.0)
+            elif is_uv_seam_vert[u] and is_uv_seam_vert[v]:
+                cost = (cost + 1.0e-4) * (1.0 + Float64(cfg.uv_seam_weight))
+            elif has_uv and (uvs[v] - uvs[u]).length_squared() > Float32(0.04):
+                cost = (cost + 1.0e-4) * (1.0 + Float64(cfg.uv_seam_weight))
+            if has_skin and cfg.joint_protect > Float32(0.0):
+                var jf = _joint_transition_factor(joints, weights, u, v)
+                if jf > 0.01:
+                    cost = (cost + 1.0e-5) * (1.0 + Float64(cfg.joint_protect) * jf)
+            heap.push(_QemEdgeCand(cost, raw_err, u, v, 0, 0, cand_p))
 
-                # Boundary protection
-                if is_boundary_vert[u] or is_boundary_vert[v]:
-                    cost = (cost + 1.0e-4) * (1.0 + Float64(cfg.boundary_weight))
-                # UV seam protection
-                if has_uv and (uvs[v] - uvs[u]).length_squared() > Float32(0.04):
-                    cost = (cost + 1.0e-4) * (1.0 + Float64(cfg.uv_seam_weight))
-                # Skin-aware joint protection (keeps dense loops at bending joints!)
-                if has_skin and cfg.joint_protect > Float32(0.0):
-                    var jf = _joint_transition_factor(joints, weights, u, v)
-                    if jf > 0.01:
-                        cost = (cost + 1.0e-5) * (1.0 + Float64(cfg.joint_protect) * jf)
-
-                if cost < best_cost:
-                    best_cost = cost
-                    best_u = u
-                    best_v = v
-                    best_pt = cand_p
-                    best_raw_err = raw_err
-
-        if best_u < 0 or best_v < 0 or best_raw_err > cfg.max_error:
+    var max_iters = max(1, (fc - target) * 6 + 64)
+    var iters_used = 0
+    while active_faces > target and not heap.empty() and iters_used < max_iters:
+        iters_used += 1
+        var top = heap.pop()
+        var best_u = top.u
+        var best_v = top.v
+        if not vert_alive[best_u] or not vert_alive[best_v]:
+            continue
+        if top.epoch_u != vert_epoch[best_u] or top.epoch_v != vert_epoch[best_v]:
+            continue
+        if top.raw_err > cfg.max_error:
             break
+        var best_pt = top.opt_p
+        var best_raw_err = top.raw_err
+
+        # Seam-locking: if one endpoint is a UV seam vertex and the other is interior, snap collapse onto seam
+        if is_uv_seam_vert[best_u] and not is_uv_seam_vert[best_v]:
+            best_pt = pos[best_u]
+        elif is_uv_seam_vert[best_v] and not is_uv_seam_vert[best_u]:
+            best_pt = pos[best_v]
 
         # Reject collapse if it flips any surviving adjacent triangle normal
         var flips = False
@@ -585,9 +688,6 @@ def retopo_mesh(src: NativeMesh, cfg: RetopoConfig) -> RetopoResult:
             if flips:
                 break
         if flips:
-            # Penalize this vertex pair's quadric slightly so next pass picks another edge
-            quads[best_u].a33 += 10.0
-            quads[best_v].a33 += 10.0
             continue
 
         # Collapse best_v -> best_u
@@ -601,8 +701,15 @@ def retopo_mesh(src: NativeMesh, cfg: RetopoConfig) -> RetopoResult:
         quads[best_u] = quads[best_u] + quads[best_v]
         if is_boundary_vert[best_v]:
             is_boundary_vert[best_u] = True
+        if is_uv_seam_vert[best_v]:
+            is_uv_seam_vert[best_u] = True
         if has_uv:
-            uvs[best_u] = uvs[best_u] * (Float32(1.0) - alpha) + uvs[best_v] * alpha
+            if is_uv_seam_vert[best_u] and not is_uv_seam_vert[best_v]:
+                pass
+            elif is_uv_seam_vert[best_v] and not is_uv_seam_vert[best_u]:
+                uvs[best_u] = uvs[best_v]
+            else:
+                uvs[best_u] = uvs[best_u] * (Float32(1.0) - alpha) + uvs[best_v] * alpha
         if has_col:
             for c in range(4):
                 var c0 = Float32(cols[best_u * 4 + c])
@@ -612,6 +719,10 @@ def retopo_mesh(src: NativeMesh, cfg: RetopoConfig) -> RetopoResult:
             _blend_skin_weights(joints, weights, best_u, best_u, best_v, alpha)
 
         vert_alive[best_v] = False
+        vert_epoch[best_u] += 1
+        vert_epoch[best_v] += 1
+
+        var new_neighbors = List[Int]()
         for ti in range(len(v_tris[best_v])):
             var f = v_tris[best_v][ti]
             if not tri_alive[f]:
@@ -627,6 +738,39 @@ def retopo_mesh(src: NativeMesh, cfg: RetopoConfig) -> RetopoResult:
                 active_faces -= 1
             else:
                 v_tris[best_u].append(f)
+
+        # Re-push incident edges of `best_u` with refreshed epoch
+        for ti in range(len(v_tris[best_u])):
+            var f = v_tris[best_u][ti]
+            if not tri_alive[f]:
+                continue
+            for k in range(3):
+                var nb = tris[f * 3 + k]
+                if nb != best_u and vert_alive[nb]:
+                    new_neighbors.append(nb)
+
+        for ni in range(len(new_neighbors)):
+            var nb = new_neighbors[ni]
+            var u = best_u if best_u < nb else nb
+            var v = nb if best_u < nb else best_u
+            var qsum = quads[u] + quads[v]
+            var opt = qsum.optimal_point(pos[u], pos[v])
+            var cand_p = opt[0]
+            var raw_err = opt[1]
+            var cost = raw_err + 1.0e-7 * Float64((pos[v] - pos[u]).length_squared())
+            if is_boundary_vert[u] or is_boundary_vert[v]:
+                cost = (cost + 1.0e-4) * (1.0 + Float64(cfg.boundary_weight))
+            if is_uv_seam_vert[u] != is_uv_seam_vert[v]:
+                cost = (cost + 1.0e-3) * (1.0 + Float64(cfg.uv_seam_weight) * 4.0)
+            elif is_uv_seam_vert[u] and is_uv_seam_vert[v]:
+                cost = (cost + 1.0e-4) * (1.0 + Float64(cfg.uv_seam_weight))
+            elif has_uv and (uvs[v] - uvs[u]).length_squared() > Float32(0.04):
+                cost = (cost + 1.0e-4) * (1.0 + Float64(cfg.uv_seam_weight))
+            if has_skin and cfg.joint_protect > Float32(0.0):
+                var jf = _joint_transition_factor(joints, weights, u, v)
+                if jf > 0.01:
+                    cost = (cost + 1.0e-5) * (1.0 + Float64(cfg.joint_protect) * jf)
+            heap.push(_QemEdgeCand(cost, raw_err, u, v, vert_epoch[u], vert_epoch[v], cand_p))
 
         res.collapses_performed += 1
         if best_raw_err > res.max_collapse_error:
@@ -1491,4 +1635,265 @@ def bake_maps(high: NativeMesh, low: NativeMesh, cfg: BakeConfig) -> BakedMaps:
         if cfg.bake_ao:
             _dilate_rgba(out.ao_rgba, mask, sz, sz, cfg.pad_px)
 
+    return out^
+
+
+# ---------------------------------------------------------------------------
+# 4. BVH-Accelerated Curvature, Thickness & Packed ORM Baking
+# ---------------------------------------------------------------------------
+
+
+struct _BakeBvhNode(Copyable, ImplicitlyCopyable, Movable):
+    var bmin: Vec3
+    var bmax: Vec3
+    var left: Int
+    var right: Int
+    var first: Int
+    var count: Int
+
+    def __init__(out self):
+        self.bmin = Vec3()
+        self.bmax = Vec3()
+        self.left = -1
+        self.right = -1
+        self.first = 0
+        self.count = 0
+
+
+struct _BakeBvh(Movable):
+    var nodes: List[_BakeBvhNode]
+    var order: List[Int]
+
+    def __init__(out self):
+        self.nodes = List[_BakeBvhNode]()
+        self.order = List[Int]()
+
+    def build(mut self, p0: List[Vec3], p1: List[Vec3], p2: List[Vec3]):
+        var n = len(p0)
+        self.nodes = List[_BakeBvhNode](capacity=max(1, n * 2))
+        self.order = List[Int](capacity=n)
+        for i in range(n):
+            self.order.append(i)
+        if n > 0:
+            _ = self._build(0, n, p0, p1, p2, 0)
+
+    def _build(mut self, s: Int, e: Int, p0: List[Vec3], p1: List[Vec3], p2: List[Vec3], depth: Int) -> Int:
+        var idx = len(self.nodes)
+        var nd = _BakeBvhNode()
+        var ti0 = self.order[s]
+        var bmin = p0[ti0]; var bmax = p0[ti0]
+        var cmin = (p0[ti0] + p1[ti0] + p2[ti0]) * Float32(0.33333334)
+        var cmax = cmin
+        for k in range(s, e):
+            var ti = self.order[k]
+            var a = p0[ti]; var b = p1[ti]; var c = p2[ti]
+            bmin = Vec3(min(bmin.x, min(a.x, min(b.x, c.x))), min(bmin.y, min(a.y, min(b.y, c.y))), min(bmin.z, min(a.z, min(b.z, c.z))))
+            bmax = Vec3(max(bmax.x, max(a.x, max(b.x, c.x))), max(bmax.y, max(a.y, max(b.y, c.y))), max(bmax.z, max(a.z, max(b.z, c.z))))
+            var cc = (a + b + c) * Float32(0.33333334)
+            cmin = Vec3(min(cmin.x, cc.x), min(cmin.y, cc.y), min(cmin.z, cc.z))
+            cmax = Vec3(max(cmax.x, cc.x), max(cmax.y, cc.y), max(cmax.z, cc.z))
+        nd.bmin = bmin; nd.bmax = bmax
+        var cnt = e - s
+        if cnt <= 4 or depth >= 24:
+            nd.first = s; nd.count = cnt
+            self.nodes.append(nd)
+            return idx
+        var ext = cmax - cmin
+        var axis = 0
+        if ext.y >= ext.x and ext.y >= ext.z:
+            axis = 1
+        elif ext.z >= ext.x and ext.z >= ext.y:
+            axis = 2
+        var split = (cmin.x + cmax.x) * Float32(0.5) if axis == 0 else ((cmin.y + cmax.y) * Float32(0.5) if axis == 1 else (cmin.z + cmax.z) * Float32(0.5))
+        var mid = s
+        for k in range(s, e):
+            var ti = self.order[k]
+            var cc = (p0[ti] + p1[ti] + p2[ti]) * Float32(0.33333334)
+            var v = cc.x if axis == 0 else (cc.y if axis == 1 else cc.z)
+            if v < split:
+                var tmp = self.order[mid]; self.order[mid] = ti; self.order[k] = tmp
+                mid += 1
+        if mid == s or mid == e:
+            mid = s + cnt // 2
+        self.nodes.append(nd)
+        var l = self._build(s, mid, p0, p1, p2, depth + 1)
+        var r = self._build(mid, e, p0, p1, p2, depth + 1)
+        self.nodes[idx].left = l
+        self.nodes[idx].right = r
+        return idx
+
+    def trace_closest(self, orig: Vec3, dir: Vec3, max_t: Float32, p0: List[Vec3], p1: List[Vec3], p2: List[Vec3]) -> Float32:
+        """Returns closest ray-hit distance in `(0, max_t]`, or `max_t` on miss."""
+        if len(self.nodes) == 0:
+            return max_t
+        var inv = Vec3(
+            Float32(1.0) / dir.x if abs(dir.x) > Float32(1.0e-8) else Float32(1.0e18),
+            Float32(1.0) / dir.y if abs(dir.y) > Float32(1.0e-8) else Float32(1.0e18),
+            Float32(1.0) / dir.z if abs(dir.z) > Float32(1.0e-8) else Float32(1.0e18),
+        )
+        var best_t = max_t
+        var stack = List[Int](capacity=64)
+        stack.append(0)
+        while len(stack) > 0:
+            var ni = stack.pop()
+            var nd = self.nodes[ni]
+            var t0x = (nd.bmin.x - orig.x) * inv.x; var t1x = (nd.bmax.x - orig.x) * inv.x
+            var tmin = min(t0x, t1x); var tmax = max(t0x, t1x)
+            var t0y = (nd.bmin.y - orig.y) * inv.y; var t1y = (nd.bmax.y - orig.y) * inv.y
+            tmin = max(tmin, min(t0y, t1y)); tmax = min(tmax, max(t0y, t1y))
+            var t0z = (nd.bmin.z - orig.z) * inv.z; var t1z = (nd.bmax.z - orig.z) * inv.z
+            tmin = max(tmin, min(t0z, t1z)); tmax = min(tmax, max(t0z, t1z))
+            if tmax < max(Float32(0.0), tmin) or tmin > best_t:
+                continue
+            if nd.count > 0:
+                for k in range(nd.first, nd.first + nd.count):
+                    var ti = self.order[k]
+                    var e1 = p1[ti] - p0[ti]
+                    var e2 = p2[ti] - p0[ti]
+                    var h = dir.cross(e2)
+                    var a = e1.dot(h)
+                    if abs(a) < Float32(1.0e-7):
+                        continue
+                    var f = Float32(1.0) / a
+                    var s = orig - p0[ti]
+                    var u = f * s.dot(h)
+                    if u < Float32(0.0) or u > Float32(1.0):
+                        continue
+                    var q = s.cross(e1)
+                    var v = f * dir.dot(q)
+                    if v < Float32(0.0) or u + v > Float32(1.0):
+                        continue
+                    var t = f * e2.dot(q)
+                    if t > Float32(1.0e-3) and t < best_t:
+                        best_t = t
+            else:
+                if nd.left >= 0:
+                    stack.append(nd.left)
+                if nd.right >= 0:
+                    stack.append(nd.right)
+        return best_t
+
+
+struct BakedPbrExtras(Copyable, Movable):
+    """BVH-baked curvature, subsurface thickness, and packed ORM (R=AO, G=Roughness, B=Metallic)."""
+
+    var resolution: Int
+    var curvature_rgba: List[UInt8]
+    var thickness_rgba: List[UInt8]
+    var orm_rgba: List[UInt8]
+    var texels_baked: Int
+
+    def __init__(out self, resolution: Int = 64):
+        self.resolution = resolution
+        var n = resolution * resolution * 4
+        self.curvature_rgba = List[UInt8](length=n, fill=UInt8(128))
+        self.thickness_rgba = List[UInt8](length=n, fill=UInt8(255))
+        self.orm_rgba = List[UInt8](length=n, fill=UInt8(255))
+        self.texels_baked = 0
+
+
+def bake_curvature_orm_thickness_bvh(
+    mesh: NativeMesh,
+    resolution: Int = 64,
+    max_ray_dist: Float32 = Float32(1.0),
+) -> BakedPbrExtras:
+    """BVH-accelerated curvature, interior raycast thickness, and packed ORM baking."""
+    var sz = max(8, resolution)
+    var out = BakedPbrExtras(sz)
+    var vc = mesh.vertex_count()
+    var fc = len(mesh.indices) // 3
+    if vc < 3 or fc == 0 or len(mesh.texcoords) < vc * 2:
+        return out^
+
+    var p0 = List[Vec3](capacity=fc)
+    var p1 = List[Vec3](capacity=fc)
+    var p2 = List[Vec3](capacity=fc)
+    var f_norms = List[Vec3](capacity=fc)
+    var v_norms = List[Vec3](length=vc, fill=Vec3(0.0, 0.0, 0.0))
+
+    for f in range(fc):
+        var i0 = mesh.indices[f * 3]; var i1 = mesh.indices[f * 3 + 1]; var i2 = mesh.indices[f * 3 + 2]
+        var a = Vec3(mesh.positions[i0 * 3], mesh.positions[i0 * 3 + 1], mesh.positions[i0 * 3 + 2])
+        var b = Vec3(mesh.positions[i1 * 3], mesh.positions[i1 * 3 + 1], mesh.positions[i1 * 3 + 2])
+        var c = Vec3(mesh.positions[i2 * 3], mesh.positions[i2 * 3 + 1], mesh.positions[i2 * 3 + 2])
+        p0.append(a); p1.append(b); p2.append(c)
+        var cr = (b - a).cross(c - a)
+        var fn_v = cr.normalized() if cr.length_squared() > Float32(1.0e-12) else Vec3(0.0, 1.0, 0.0)
+        f_norms.append(fn_v)
+        v_norms[i0] = v_norms[i0] + cr
+        v_norms[i1] = v_norms[i1] + cr
+        v_norms[i2] = v_norms[i2] + cr
+
+    for v in range(vc):
+        v_norms[v] = v_norms[v].normalized() if v_norms[v].length_squared() > Float32(1.0e-12) else Vec3(0.0, 1.0, 0.0)
+
+    # Compute per-vertex mean curvature proxy from normal divergence against adjacent faces
+    var v_curv = List[Float32](length=vc, fill=Float32(0.0))
+    var v_deg = List[Int](length=vc, fill=0)
+    for f in range(fc):
+        var fn_v = f_norms[f]
+        var fc_c = (p0[f] + p1[f] + p2[f]) * Float32(0.33333334)
+        for k in range(3):
+            var vi = mesh.indices[f * 3 + k]
+            var vp = Vec3(mesh.positions[vi * 3], mesh.positions[vi * 3 + 1], mesh.positions[vi * 3 + 2])
+            var sign_c = Float32(1.0) if (vp - fc_c).dot(v_norms[vi]) >= Float32(0.0) else Float32(-1.0)
+            var ang = max(Float32(0.0), Float32(1.0) - v_norms[vi].dot(fn_v))
+            v_curv[vi] += sign_c * sqrt(ang)
+            v_deg[vi] += 1
+    for v in range(vc):
+        if v_deg[v] > 0:
+            v_curv[v] /= Float32(v_deg[v])
+
+    var bvh = _BakeBvh()
+    bvh.build(p0, p1, p2)
+    var r_base = max(Float32(0.05), min(Float32(1.0), mesh.roughness))
+    var m_base = max(Float32(0.0), min(Float32(1.0), mesh.metallic))
+
+    for f in range(fc):
+        var i0 = mesh.indices[f * 3]; var i1 = mesh.indices[f * 3 + 1]; var i2 = mesh.indices[f * 3 + 2]
+        var u0 = Vec2(mesh.texcoords[i0 * 2] * Float32(sz), mesh.texcoords[i0 * 2 + 1] * Float32(sz))
+        var u1 = Vec2(mesh.texcoords[i1 * 2] * Float32(sz), mesh.texcoords[i1 * 2 + 1] * Float32(sz))
+        var u2 = Vec2(mesh.texcoords[i2 * 2] * Float32(sz), mesh.texcoords[i2 * 2 + 1] * Float32(sz))
+        var min_x = max(0, Int(floor(min(u0.x, min(u1.x, u2.x)))))
+        var max_x = min(sz - 1, Int(floor(max(u0.x, max(u1.x, u2.x)))) + 1)
+        var min_y = max(0, Int(floor(min(u0.y, min(u1.y, u2.y)))))
+        var max_y = min(sz - 1, Int(floor(max(u0.y, max(u1.y, u2.y)))) + 1)
+        var denom = (u1.y - u2.y) * (u0.x - u2.x) + (u2.x - u1.x) * (u0.y - u2.y)
+        if abs(denom) < Float32(1.0e-6):
+            continue
+        var inv_d = Float32(1.0) / denom
+        for y in range(min_y, max_y + 1):
+            for x in range(min_x, max_x + 1):
+                var px = Float32(x) + Float32(0.5)
+                var py = Float32(y) + Float32(0.5)
+                var w0 = ((u1.y - u2.y) * (px - u2.x) + (u2.x - u1.x) * (py - u2.y)) * inv_d
+                var w1 = ((u2.y - u0.y) * (px - u2.x) + (u0.x - u2.x) * (py - u2.y)) * inv_d
+                var w2 = Float32(1.0) - w0 - w1
+                if w0 < Float32(-1.0e-3) or w1 < Float32(-1.0e-3) or w2 < Float32(-1.0e-3):
+                    continue
+                var pos_w = p0[f] * w0 + p1[f] * w1 + p2[f] * w2
+                var nrm_w = (v_norms[i0] * w0 + v_norms[i1] * w1 + v_norms[i2] * w2).normalized()
+                var curv = v_curv[i0] * w0 + v_curv[i1] * w1 + v_curv[i2] * w2
+                var curv_u8 = _clamp_u8((curv * Float32(0.5) + Float32(0.5)) * Float32(255.0))
+                # Trace inverted normal ray through BVH for local thickness
+                var thick_d = bvh.trace_closest(pos_w - nrm_w * Float32(2.0e-3), -nrm_w, max_ray_dist, p0, p1, p2)
+                var thick_norm = min(Float32(1.0), thick_d / max(Float32(1.0e-4), max_ray_dist))
+                var thick_u8 = _clamp_u8(thick_norm * Float32(255.0))
+                # Trace outward normal ray for simple cavity AO
+                var ao_d = bvh.trace_closest(pos_w + nrm_w * Float32(2.0e-3), nrm_w, max_ray_dist * Float32(0.5), p0, p1, p2)
+                var ao_norm = min(Float32(1.0), ao_d / max(Float32(1.0e-4), max_ray_dist * Float32(0.5)))
+                var tidx = (y * sz + x) * 4
+                out.curvature_rgba[tidx] = curv_u8
+                out.curvature_rgba[tidx + 1] = curv_u8
+                out.curvature_rgba[tidx + 2] = curv_u8
+                out.curvature_rgba[tidx + 3] = UInt8(255)
+                out.thickness_rgba[tidx] = thick_u8
+                out.thickness_rgba[tidx + 1] = thick_u8
+                out.thickness_rgba[tidx + 2] = thick_u8
+                out.thickness_rgba[tidx + 3] = UInt8(255)
+                out.orm_rgba[tidx] = _clamp_u8(ao_norm * Float32(255.0))
+                out.orm_rgba[tidx + 1] = _clamp_u8(r_base * Float32(255.0))
+                out.orm_rgba[tidx + 2] = _clamp_u8(m_base * Float32(255.0))
+                out.orm_rgba[tidx + 3] = UInt8(255)
+                out.texels_baked += 1
     return out^

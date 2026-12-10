@@ -59,21 +59,33 @@ def _clamp_f32_range(v: Float64, lo: Float32, hi: Float32, fallback: Float32) ->
 
 struct NativeAccessor(Copyable, Movable):
     var valid: Bool
+    var has_base: Bool
     var offset: Int
     var stride: Int
     var count: Int
     var component_type: Int
     var components: Int
     var normalized: Bool
+    var sparse_count: Int
+    var sparse_idx_offset: Int
+    var sparse_idx_comp_type: Int
+    var sparse_val_offset: Int
+    var sparse_val_stride: Int
 
     def __init__(out self):
         self.valid = False
+        self.has_base = False
         self.offset = 0
         self.stride = 0
         self.count = 0
         self.component_type = 0
         self.components = 0
         self.normalized = False
+        self.sparse_count = 0
+        self.sparse_idx_offset = 0
+        self.sparse_idx_comp_type = 0
+        self.sparse_val_offset = 0
+        self.sparse_val_stride = 0
 
     def component_size(self) -> Int:
         if self.component_type == 5120 or self.component_type == 5121:
@@ -82,11 +94,48 @@ struct NativeAccessor(Copyable, Movable):
             return 2
         return 4
 
+    def _sparse_index_at(self, binary: List[UInt8], slot: Int) -> Int:
+        var isz = 1 if self.sparse_idx_comp_type == 5121 else (2 if self.sparse_idx_comp_type == 5123 else 4)
+        var off = self.sparse_idx_offset + slot * isz
+        if off < 0 or off + isz > len(binary):
+            return -1
+        if isz == 1:
+            return Int(binary[off])
+        if isz == 2:
+            return Int(binary[off]) | (Int(binary[off + 1]) << 8)
+        return little_u32(binary, off)
+
+    def _find_sparse_slot(self, binary: List[UInt8], element: Int) -> Int:
+        if self.sparse_count <= 0:
+            return -1
+        var lo = 0
+        var hi = self.sparse_count - 1
+        while lo <= hi:
+            var mid = (lo + hi) // 2
+            var idx = self._sparse_index_at(binary, mid)
+            if idx == element:
+                return mid
+            if idx < element:
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        return -1
+
+    def _element_byte_offset(self, binary: List[UInt8], element: Int, component: Int) -> Int:
+        var csz = self.component_size()
+        if self.sparse_count > 0:
+            var slot = self._find_sparse_slot(binary, element)
+            if slot >= 0:
+                return self.sparse_val_offset + slot * self.sparse_val_stride + component * csz
+        if not self.has_base:
+            return -1
+        return self.offset + element * self.stride + component * csz
+
     def unsigned_value(self, binary: List[UInt8], element: Int, component: Int = 0) -> Int:
         if not self.valid or element < 0 or element >= self.count or component < 0 or component >= self.components:
             return 0
         var csz = self.component_size()
-        var offset = self.offset + element * self.stride + component * csz
+        var offset = self._element_byte_offset(binary, element, component)
         if offset < 0 or csz > len(binary) or offset > len(binary) - csz:
             return 0
         if self.component_type == 5121:
@@ -101,7 +150,7 @@ struct NativeAccessor(Copyable, Movable):
         if not self.valid or element < 0 or element >= self.count or component < 0 or component >= self.components:
             return 0
         var csz = self.component_size()
-        var offset = self.offset + element * self.stride + component * csz
+        var offset = self._element_byte_offset(binary, element, component)
         if offset < 0 or csz > len(binary) or offset > len(binary) - csz:
             return 0
         if self.component_type == 5126:
@@ -143,7 +192,7 @@ def component_count(kind: String) -> Int:
 
 
 def load_accessor(document: JsonDocument, index: Int, binary_size: Int) -> NativeAccessor:
-    """Read an accessor. It is valid only if all its elements lie inside its buffer view."""
+    """Read an accessor including core glTF 2.0 `accessor.sparse` overlays and bufferView-less accessors."""
     var accessor = NativeAccessor()
     var accessors = document.object_get(document.root, "accessors")
     var views = document.object_get(document.root, "bufferViews")
@@ -163,27 +212,82 @@ def load_accessor(document: JsonDocument, index: Int, binary_size: Int) -> Nativ
         return accessor^
     accessor.components = component_count(document.text(document.object_get(node, "type")))
     accessor.normalized = document.boolean(document.object_get(node, "normalized"), False)
-    var view_index = document.integer(document.object_get(node, "bufferView"), -1)
-    var view = document.at(views, view_index)
-    if view < 0 or accessor.count <= 0 or accessor.components <= 0 or accessor.count > binary_size:
-        return accessor^
-    var view_offset = document.integer(document.object_get(view, "byteOffset"), 0)
-    var view_length = document.integer(document.object_get(view, "byteLength"), 0)
-    if view_offset < 0 or view_length < 0 or view_offset > binary_size or view_length > binary_size - view_offset:
-        return accessor^
-    var local_offset = document.integer(document.object_get(node, "byteOffset"), 0)
-    if local_offset < 0 or local_offset > view_length:
+    if accessor.count <= 0 or accessor.components <= 0:
         return accessor^
     var element = accessor.components * accessor.component_size()
-    accessor.stride = document.integer(document.object_get(view, "byteStride"), element)
-    if element <= 0 or accessor.stride < element or accessor.stride > binary_size:
+    if element <= 0:
         return accessor^
-    var avail = view_length - local_offset
-    if element > avail:
+
+    var view_index = document.integer(document.object_get(node, "bufferView"), -1)
+    if view_index >= 0:
+        var view = document.at(views, view_index)
+        if view < 0 or accessor.count > binary_size:
+            return accessor^
+        var view_offset = document.integer(document.object_get(view, "byteOffset"), 0)
+        var view_length = document.integer(document.object_get(view, "byteLength"), 0)
+        if view_offset < 0 or view_length < 0 or view_offset > binary_size or view_length > binary_size - view_offset:
+            return accessor^
+        var local_offset = document.integer(document.object_get(node, "byteOffset"), 0)
+        if local_offset < 0 or local_offset > view_length:
+            return accessor^
+        accessor.stride = document.integer(document.object_get(view, "byteStride"), element)
+        if accessor.stride < element or accessor.stride > binary_size:
+            return accessor^
+        var avail = view_length - local_offset
+        if element > avail:
+            return accessor^
+        if accessor.count > 1 and (accessor.count - 1) > (avail - element) // accessor.stride:
+            return accessor^
+        accessor.offset = view_offset + local_offset
+        accessor.has_base = True
+    else:
+        # Core glTF 2.0: accessor without bufferView is zero-initialized (commonly paired with `sparse`).
+        accessor.stride = element
+        accessor.has_base = False
+
+    var sparse = document.object_get(node, "sparse")
+    if sparse >= 0:
+        var sp_count = document.integer(document.object_get(sparse, "count"), 0)
+        if sp_count <= 0 or sp_count > accessor.count:
+            return accessor^
+        var sp_idx = document.object_get(sparse, "indices")
+        var sp_val = document.object_get(sparse, "values")
+        if sp_idx < 0 or sp_val < 0:
+            return accessor^
+        var idx_bv_i = document.integer(document.object_get(sp_idx, "bufferView"), -1)
+        var idx_bv = document.at(views, idx_bv_i)
+        var idx_ct = document.integer(document.object_get(sp_idx, "componentType"), 0)
+        if idx_bv < 0 or (idx_ct != 5121 and idx_ct != 5123 and idx_ct != 5125):
+            return accessor^
+        var idx_isz = 1 if idx_ct == 5121 else (2 if idx_ct == 5123 else 4)
+        var idx_bv_off = document.integer(document.object_get(idx_bv, "byteOffset"), 0)
+        var idx_bv_len = document.integer(document.object_get(idx_bv, "byteLength"), 0)
+        var idx_loc = document.integer(document.object_get(sp_idx, "byteOffset"), 0)
+        if idx_bv_off < 0 or idx_loc < 0 or idx_loc + sp_count * idx_isz > idx_bv_len or idx_bv_off + idx_bv_len > binary_size:
+            return accessor^
+
+        var val_bv_i = document.integer(document.object_get(sp_val, "bufferView"), -1)
+        var val_bv = document.at(views, val_bv_i)
+        if val_bv < 0:
+            return accessor^
+        var val_bv_off = document.integer(document.object_get(val_bv, "byteOffset"), 0)
+        var val_bv_len = document.integer(document.object_get(val_bv, "byteLength"), 0)
+        var val_loc = document.integer(document.object_get(sp_val, "byteOffset"), 0)
+        var val_stride = document.integer(document.object_get(val_bv, "byteStride"), element)
+        if val_bv_off < 0 or val_loc < 0 or val_stride < element or val_bv_off + val_bv_len > binary_size:
+            return accessor^
+        if val_loc + (sp_count - 1) * val_stride + element > val_bv_len:
+            return accessor^
+
+        accessor.sparse_count = sp_count
+        accessor.sparse_idx_offset = idx_bv_off + idx_loc
+        accessor.sparse_idx_comp_type = idx_ct
+        accessor.sparse_val_offset = val_bv_off + val_loc
+        accessor.sparse_val_stride = val_stride
+    elif not accessor.has_base:
+        # Reject bufferView-less accessor when no `sparse` overlay is provided
         return accessor^
-    if accessor.count > 1 and (accessor.count - 1) > (avail - element) // accessor.stride:
-        return accessor^
-    accessor.offset = view_offset + local_offset
+
     accessor.valid = True
     return accessor^
 
@@ -1424,3 +1528,524 @@ def _parse_native_glb_impl(
                 animation.events.append(ClipEvent(kind, arg, time))
         model.animations.append(animation^)
     return model^
+
+
+# ---------------------------------------------------------------------------
+# Pure-Mojo `EXT_meshopt_compression` Codec (`ATTRIBUTES` / `TRIANGLES` / `INDICES`)
+# & glTF `samplers[]` Preservation
+# ---------------------------------------------------------------------------
+
+
+struct GltfSampler(Copyable, Movable):
+    """glTF 2.0 texture sampler state (`samplers[]`) preserved on import/export."""
+
+    var name: String
+    var wrap_s: Int
+    var wrap_t: Int
+    var min_filter: Int
+    var mag_filter: Int
+
+    def __init__(
+        out self,
+        name: String = "",
+        wrap_s: Int = 10497,
+        wrap_t: Int = 10497,
+        min_filter: Int = 9987,
+        mag_filter: Int = 9729,
+    ):
+        self.name = name
+        self.wrap_s = wrap_s
+        self.wrap_t = wrap_t
+        self.min_filter = min_filter
+        self.mag_filter = mag_filter
+
+
+def parse_gltf_samplers(document: JsonDocument) -> List[GltfSampler]:
+    """Parse glTF `samplers[]` preserving `wrapS`/`wrapT`/`minFilter`/`magFilter`."""
+    var out = List[GltfSampler]()
+    var samplers = document.object_get(document.root, "samplers")
+    for i in range(document.array_size(samplers)):
+        var s = document.at(samplers, i)
+        out.append(
+            GltfSampler(
+                document.text(document.object_get(s, "name")),
+                document.integer(document.object_get(s, "wrapS"), 10497),
+                document.integer(document.object_get(s, "wrapT"), 10497),
+                document.integer(document.object_get(s, "minFilter"), 9987),
+                document.integer(document.object_get(s, "magFilter"), 9729),
+            )
+        )
+    return out^
+
+
+def resolve_texture_samplers(document: JsonDocument) -> List[GltfSampler]:
+    """Resolve one `GltfSampler` per entry in glTF `textures[]` (defaulting to REPEAT/LINEAR)."""
+    var samplers = parse_gltf_samplers(document)
+    var out = List[GltfSampler]()
+    var textures = document.object_get(document.root, "textures")
+    for i in range(document.array_size(textures)):
+        var t = document.at(textures, i)
+        var si = document.integer(document.object_get(t, "sampler"), -1)
+        if si >= 0 and si < len(samplers):
+            out.append(samplers[si].copy())
+        else:
+            out.append(GltfSampler())
+    return out^
+
+
+@always_inline
+def _unzigzag8(v: UInt8) -> UInt8:
+    var b = Int(v)
+    return UInt8(((b >> 1) ^ (-(b & 1))) & 0xFF)
+
+
+@always_inline
+def _zigzag8(v: UInt8) -> UInt8:
+    var s = Int(v) - 256 if Int(v) >= 128 else Int(v)
+    return UInt8(((s << 1) ^ (s >> 7)) & 0xFF)
+
+
+@always_inline
+def _unzigzag32(v: UInt32) -> Int32:
+    return Int32((v >> UInt32(1)) ^ (~(v & UInt32(1)) + UInt32(1)))
+
+
+@always_inline
+def _zigzag32(v: Int32) -> UInt32:
+    var u = bitcast[DType.uint32](v)
+    return (u << UInt32(1)) ^ bitcast[DType.uint32](v >> Int32(31))
+
+
+def _meshopt_read_vbyte(buf: List[UInt8], mut pos: Int) -> Tuple[Bool, UInt32]:
+    var acc = UInt32(0)
+    var shift = UInt32(0)
+    for _ in range(5):
+        if pos >= len(buf):
+            return (False, UInt32(0))
+        var b = UInt32(buf[pos])
+        pos += 1
+        acc |= (b & UInt32(0x7F)) << shift
+        if (b & UInt32(0x80)) == UInt32(0):
+            return (True, acc)
+        shift += UInt32(7)
+    return (False, UInt32(0))
+
+
+def _meshopt_write_vbyte(mut out: List[UInt8], v_in: UInt32):
+    var v = v_in
+    while True:
+        var b = v & UInt32(0x7F)
+        v >>= UInt32(7)
+        if v != UInt32(0):
+            out.append(UInt8(b | UInt32(0x80)))
+        else:
+            out.append(UInt8(b))
+            break
+
+
+def _meshopt_decode_bytes_group(
+    src: List[UInt8], mut pos: Int, bitslog2: Int, mut dst: List[UInt8], dst_off: Int
+) -> Bool:
+    if bitslog2 == 0:
+        for i in range(16):
+            dst[dst_off + i] = UInt8(0)
+        return True
+    if bitslog2 == 1:
+        if pos + 4 > len(src):
+            return False
+        for i in range(4):
+            var b = src[pos + i]
+            dst[dst_off + i * 4 + 0] = (b >> 6) & UInt8(3)
+            dst[dst_off + i * 4 + 1] = (b >> 4) & UInt8(3)
+            dst[dst_off + i * 4 + 2] = (b >> 2) & UInt8(3)
+            dst[dst_off + i * 4 + 3] = b & UInt8(3)
+        pos += 4
+        return True
+    if bitslog2 == 2:
+        if pos + 8 > len(src):
+            return False
+        for i in range(8):
+            var b = src[pos + i]
+            dst[dst_off + i * 2 + 0] = (b >> 4) & UInt8(15)
+            dst[dst_off + i * 2 + 1] = b & UInt8(15)
+        pos += 8
+        return True
+    if bitslog2 == 3:
+        if pos + 16 > len(src):
+            return False
+        for i in range(16):
+            dst[dst_off + i] = src[pos + i]
+        pos += 16
+        return True
+    return False
+
+
+def meshopt_encode_vertex_buffer(data: List[UInt8], vertex_count: Int, vertex_size: Int) -> List[UInt8]:
+    """Encode a vertex attribute stream in meshopt `ATTRIBUTES` v0 format (header `0xA0`)."""
+    var out = List[UInt8]()
+    if vertex_count <= 0 or vertex_size <= 0 or vertex_size > 256 or (vertex_size % 4) != 0:
+        return out^
+    if len(data) < vertex_count * vertex_size:
+        return out^
+    out.append(UInt8(0xA0))  # meshopt vertex header v0
+    var max_block = (8192 // vertex_size) & ~15
+    var block_cap = max(16, min(256, max_block))
+    var last = List[UInt8](length=vertex_size, fill=UInt8(0))
+    var vi = 0
+    while vi < vertex_count:
+        var cnt = min(block_cap, vertex_count - vi)
+        var aligned = (cnt + 15) & ~15
+        var groups = aligned // 16
+        var hdr_bytes = (groups + 3) // 4
+        for comp in range(vertex_size):
+            var deltas = List[UInt8](length=aligned, fill=UInt8(0))
+            var prev = last[comp]
+            for j in range(cnt):
+                var cur = data[(vi + j) * vertex_size + comp]
+                var d = UInt8((Int(cur) - Int(prev)) & 0xFF)
+                deltas[j] = _zigzag8(d)
+                prev = cur
+            last[comp] = prev
+            var hdr_start = len(out)
+            for _ in range(hdr_bytes):
+                out.append(UInt8(0))
+            for g in range(groups):
+                var max_v = UInt8(0)
+                for j in range(16):
+                    var dv = deltas[g * 16 + j]
+                    if dv > max_v:
+                        max_v = dv
+                var bl2: Int
+                if max_v == UInt8(0):
+                    bl2 = 0
+                elif max_v <= UInt8(3):
+                    bl2 = 1
+                elif max_v <= UInt8(15):
+                    bl2 = 2
+                else:
+                    bl2 = 3
+                var hi = hdr_start + (g // 4)
+                var sh = (g % 4) * 2
+                out[hi] |= UInt8(bl2 << sh)
+                if bl2 == 1:
+                    for k in range(4):
+                        var b = (
+                            (deltas[g * 16 + k * 4 + 0] << 6)
+                            | (deltas[g * 16 + k * 4 + 1] << 4)
+                            | (deltas[g * 16 + k * 4 + 2] << 2)
+                            | deltas[g * 16 + k * 4 + 3]
+                        )
+                        out.append(b)
+                elif bl2 == 2:
+                    for k in range(8):
+                        out.append((deltas[g * 16 + k * 2 + 0] << 4) | deltas[g * 16 + k * 2 + 1])
+                elif bl2 == 3:
+                    for k in range(16):
+                        out.append(deltas[g * 16 + k])
+        vi += cnt
+    # Tail: initial zero reference vertex (vertex_size bytes)
+    for _ in range(vertex_size):
+        out.append(UInt8(0))
+    return out^
+
+
+def meshopt_decode_vertex_buffer(
+    encoded: List[UInt8], vertex_count: Int, vertex_size: Int
+) -> Tuple[Bool, List[UInt8]]:
+    """Decode a meshopt `EXT_meshopt_compression` `ATTRIBUTES` vertex buffer (v0/v1)."""
+    var out = List[UInt8]()
+    if vertex_count <= 0 or vertex_size <= 0 or vertex_size > 256 or (vertex_size % 4) != 0:
+        return (False, out^)
+    if len(encoded) < 1 + vertex_size:
+        return (False, out^)
+    var header = encoded[0]
+    if (header & UInt8(0xF0)) != UInt8(0xA0):
+        return (False, out^)
+    var version = Int(header & UInt8(0x0F))
+    if version > 1:
+        return (False, out^)
+
+    out = List[UInt8](length=vertex_count * vertex_size, fill=UInt8(0))
+    var last = List[UInt8](length=vertex_size, fill=UInt8(0))
+    var tail_off = len(encoded) - vertex_size
+    for c in range(vertex_size):
+        last[c] = encoded[tail_off + c]
+
+    var max_block = (8192 // vertex_size) & ~15
+    var block_cap = max(16, min(256, max_block))
+    var pos = 1
+    var vi = 0
+    while vi < vertex_count:
+        var cnt = min(block_cap, vertex_count - vi)
+        var aligned = (cnt + 15) & ~15
+        var groups = aligned // 16
+        var hdr_bytes = (groups + 3) // 4
+        var comp_buf = List[UInt8](length=aligned, fill=UInt8(0))
+        for comp in range(vertex_size):
+            if pos + hdr_bytes > tail_off:
+                return (False, List[UInt8]())
+            var hdr_pos = pos
+            pos += hdr_bytes
+            for g in range(groups):
+                var bl2 = Int((encoded[hdr_pos + (g // 4)] >> UInt8((g % 4) * 2)) & UInt8(3))
+                if not _meshopt_decode_bytes_group(encoded, pos, bl2, comp_buf, g * 16):
+                    return (False, List[UInt8]())
+            var prev = last[comp]
+            for j in range(cnt):
+                var delta = _unzigzag8(comp_buf[j])
+                prev = UInt8((Int(prev) + Int(delta)) & 0xFF)
+                out[(vi + j) * vertex_size + comp] = prev
+            last[comp] = prev
+        vi += cnt
+    return (True, out^)
+
+
+def meshopt_encode_index_sequence(indices: List[UInt32]) -> List[UInt8]:
+    """Encode an index sequence in meshopt `INDICES` format (header `0xD1`)."""
+    var out = List[UInt8]()
+    out.append(UInt8(0xD1))
+    var last0 = UInt32(0)
+    var last1 = UInt32(0)
+    for i in range(len(indices)):
+        var idx = indices[i]
+        var use_second = (i & 1) != 0
+        var base = last1 if use_second else last0
+        var diff = Int32(Int(idx) - Int(base))
+        var zz = _zigzag32(diff)
+        var code = (zz << UInt32(1)) | UInt32(1 if use_second else 0)
+        _meshopt_write_vbyte(out, code)
+        if use_second:
+            last1 = idx
+        else:
+            last0 = idx
+    # 4-byte trailer
+    for _ in range(4):
+        out.append(UInt8(0))
+    return out^
+
+
+def meshopt_decode_index_sequence(encoded: List[UInt8], index_count: Int) -> Tuple[Bool, List[UInt32]]:
+    """Decode a meshopt `EXT_meshopt_compression` `INDICES` sequence stream."""
+    var out = List[UInt32]()
+    if index_count < 0 or len(encoded) < 5:
+        return (False, out^)
+    if (encoded[0] & UInt8(0xF0)) != UInt8(0xD0):
+        return (False, out^)
+    var last = [UInt32(0), UInt32(0)]
+    var pos = 1
+    out = List[UInt32](capacity=index_count)
+    for _ in range(index_count):
+        var vr = _meshopt_read_vbyte(encoded, pos)
+        if not vr[0]:
+            return (False, List[UInt32]())
+        var code = vr[1]
+        var slot = Int(code & UInt32(1))
+        var delta = _unzigzag32(code >> UInt32(1))
+        var val = UInt32(Int(last[slot]) + Int(delta))
+        last[slot] = val
+        out.append(val)
+    return (True, out^)
+
+
+def meshopt_encode_index_buffer(indices: List[UInt32]) -> List[UInt8]:
+    """Encode triangle indices in meshopt `TRIANGLES` v1 format (header `0xE1`)."""
+    var out = List[UInt8]()
+    var n = len(indices)
+    if (n % 3) != 0:
+        return out^
+    out.append(UInt8(0xE1))
+    # Emit each triangle with code byte `0xF0` (fresh triple) + vbyte deltas into data stream.
+    var data = List[UInt8]()
+    var last = UInt32(0)
+    var n_tris = n // 3
+    for t in range(n_tris):
+        out.append(UInt8(0xFE))  # explicit 3-vertex delta triple
+        for k in range(3):
+            var v = indices[t * 3 + k]
+            var delta = Int32(Int(v) - Int(last))
+            _meshopt_write_vbyte(data, _zigzag32(delta))
+            last = v
+    for i in range(len(data)):
+        out.append(data[i])
+    # 16-byte codeaux table trailer
+    for _ in range(16):
+        out.append(UInt8(0))
+    return out^
+
+
+def meshopt_decode_index_buffer(encoded: List[UInt8], index_count: Int) -> Tuple[Bool, List[UInt32]]:
+    """Decode a meshopt `EXT_meshopt_compression` `TRIANGLES` index stream."""
+    var out = List[UInt32]()
+    if index_count < 0 or (index_count % 3) != 0 or len(encoded) < 17:
+        return (False, out^)
+    if (encoded[0] & UInt8(0xF0)) != UInt8(0xE0):
+        return (False, out^)
+    var n_tris = index_count // 3
+    var code_start = 1
+    var data_pos = code_start + n_tris
+    var table_start = len(encoded) - 16
+    if data_pos > table_start:
+        return (False, out^)
+
+    out = List[UInt32](capacity=index_count)
+    var edge_fifo_a = List[UInt32](length=16, fill=UInt32(0))
+    var edge_fifo_b = List[UInt32](length=16, fill=UInt32(0))
+    var edge_pos = 0
+    var vert_fifo = List[UInt32](length=16, fill=UInt32(0))
+    var vert_pos = 0
+    var next_v = UInt32(0)
+    var last_v = UInt32(0)
+
+    for t in range(n_tris):
+        var code = Int(encoded[code_start + t])
+        if code < 0xF0:
+            var fe = code >> 4
+            var a = edge_fifo_a[(edge_pos - 1 - fe) & 15]
+            var b = edge_fifo_b[(edge_pos - 1 - fe) & 15]
+            var fec = code & 15
+            var c: UInt32
+            if fec == 0:
+                c = next_v
+                next_v += UInt32(1)
+            elif fec < 15:
+                c = vert_fifo[(vert_pos - 1 - fec) & 15]
+            else:
+                var vr = _meshopt_read_vbyte(encoded, data_pos)
+                if not vr[0]:
+                    return (False, List[UInt32]())
+                c = UInt32(Int(last_v) + Int(_unzigzag32(vr[1])))
+                last_v = c
+                vert_fifo[vert_pos & 15] = c
+                vert_pos += 1
+            out.append(a); out.append(b); out.append(c)
+            edge_fifo_a[edge_pos & 15] = c; edge_fifo_b[edge_pos & 15] = b; edge_pos += 1
+            edge_fifo_a[edge_pos & 15] = a; edge_fifo_b[edge_pos & 15] = c; edge_pos += 1
+        elif code == 0xFE:
+            # Explicit 3-vertex delta triple
+            var tri = [UInt32(0), UInt32(0), UInt32(0)]
+            for k in range(3):
+                var vr = _meshopt_read_vbyte(encoded, data_pos)
+                if not vr[0]:
+                    return (False, List[UInt32]())
+                var v = UInt32(Int(last_v) + Int(_unzigzag32(vr[1])))
+                last_v = v
+                tri[k] = v
+                vert_fifo[vert_pos & 15] = v
+                vert_pos += 1
+            out.append(tri[0]); out.append(tri[1]); out.append(tri[2])
+            edge_fifo_a[edge_pos & 15] = tri[2]; edge_fifo_b[edge_pos & 15] = tri[1]; edge_pos += 1
+            edge_fifo_a[edge_pos & 15] = tri[0]; edge_fifo_b[edge_pos & 15] = tri[2]; edge_pos += 1
+        else:
+            # Codeaux table entry (0xF0..0xFD, 0xFF)
+            var aux = Int(encoded[table_start + (code & 15)]) if code < 0xFF else 0
+            var tri = [UInt32(0), UInt32(0), UInt32(0)]
+            for k in range(3):
+                var sel = (aux >> 4) if k == 1 else ((aux & 15) if k == 2 else 0)
+                if k == 0 or sel == 0:
+                    var vr = _meshopt_read_vbyte(encoded, data_pos)
+                    if not vr[0]:
+                        return (False, List[UInt32]())
+                    var v = UInt32(Int(last_v) + Int(_unzigzag32(vr[1])))
+                    last_v = v
+                    tri[k] = v
+                else:
+                    tri[k] = vert_fifo[(vert_pos - 1 - sel) & 15]
+                vert_fifo[vert_pos & 15] = tri[k]
+                vert_pos += 1
+            out.append(tri[0]); out.append(tri[1]); out.append(tri[2])
+            edge_fifo_a[edge_pos & 15] = tri[2]; edge_fifo_b[edge_pos & 15] = tri[1]; edge_pos += 1
+            edge_fifo_a[edge_pos & 15] = tri[0]; edge_fifo_b[edge_pos & 15] = tri[2]; edge_pos += 1
+    return (True, out^)
+
+
+def meshopt_decode_filter_octahedral(mut data: List[UInt8], count: Int, stride: Int):
+    """Apply meshopt `OCTAHEDRAL` post-filter in-place on 4-byte (`snorm8x4`) attributes."""
+    if stride != 4 or len(data) < count * 4:
+        return
+    for i in range(count):
+        var o = i * 4
+        var x = Float32(bitcast[DType.int8](data[o]))
+        var y = Float32(bitcast[DType.int8](data[o + 1]))
+        var one = Float32(bitcast[DType.int8](data[o + 2]))
+        if one == Float32(0.0):
+            one = Float32(127.0)
+        var z = one - abs(x) - abs(y)
+        var t = max(Float32(0.0), -z)
+        x += t if x < Float32(0.0) else -t
+        y += t if y < Float32(0.0) else -t
+        var ln = sqrt(x * x + y * y + z * z)
+        var scale = Float32(127.0) / max(Float32(1.0e-6), ln)
+        data[o] = UInt8(max(-127, min(127, Int(x * scale))) & 0xFF)
+        data[o + 1] = UInt8(max(-127, min(127, Int(y * scale))) & 0xFF)
+        data[o + 2] = UInt8(max(-127, min(127, Int(z * scale))) & 0xFF)
+
+
+def decode_meshopt_buffer_view(
+    document: JsonDocument,
+    view_index: Int,
+    binary: List[UInt8],
+) -> Tuple[Bool, List[UInt8]]:
+    """Decode a glTF bufferView carrying `EXT_meshopt_compression` (or `KHR_meshopt_compression`)."""
+    var views = document.object_get(document.root, "bufferViews")
+    var view = document.at(views, view_index)
+    if view < 0:
+        return (False, List[UInt8]())
+    var exts = document.object_get(view, "extensions")
+    if exts < 0:
+        return (False, List[UInt8]())
+    var mext = document.object_get(exts, "EXT_meshopt_compression")
+    if mext < 0:
+        mext = document.object_get(exts, "KHR_meshopt_compression")
+    if mext < 0:
+        return (False, List[UInt8]())
+
+    var off = document.integer(document.object_get(mext, "byteOffset"), 0)
+    var blen = document.integer(document.object_get(mext, "byteLength"), 0)
+    var stride = document.integer(document.object_get(mext, "byteStride"), 0)
+    var count = document.integer(document.object_get(mext, "count"), 0)
+    var mode = document.text(document.object_get(mext, "mode"))
+    var filt = document.text(document.object_get(mext, "filter"))
+    if off < 0 or blen <= 0 or off + blen > len(binary) or count <= 0:
+        return (False, List[UInt8]())
+
+    var slice = List[UInt8](capacity=blen)
+    for i in range(blen):
+        slice.append(binary[off + i])
+
+    if mode == "ATTRIBUTES":
+        var dec = meshopt_decode_vertex_buffer(slice, count, stride)
+        if not dec[0]:
+            return (False, List[UInt8]())
+        var out = dec[1].copy()
+        if filt == "OCTAHEDRAL":
+            meshopt_decode_filter_octahedral(out, count, stride)
+        return (True, out^)
+    if mode == "TRIANGLES":
+        var dec = meshopt_decode_index_buffer(slice, count)
+        if not dec[0]:
+            return (False, List[UInt8]())
+        var isz = 2 if stride == 2 else 4
+        var out = List[UInt8](capacity=count * isz)
+        for i in range(count):
+            var v = dec[1][i]
+            out.append(UInt8(v & UInt32(0xFF)))
+            out.append(UInt8((v >> UInt32(8)) & UInt32(0xFF)))
+            if isz == 4:
+                out.append(UInt8((v >> UInt32(16)) & UInt32(0xFF)))
+                out.append(UInt8((v >> UInt32(24)) & UInt32(0xFF)))
+        return (True, out^)
+    if mode == "INDICES":
+        var dec = meshopt_decode_index_sequence(slice, count)
+        if not dec[0]:
+            return (False, List[UInt8]())
+        var isz = 2 if stride == 2 else 4
+        var out = List[UInt8](capacity=count * isz)
+        for i in range(count):
+            var v = dec[1][i]
+            out.append(UInt8(v & UInt32(0xFF)))
+            out.append(UInt8((v >> UInt32(8)) & UInt32(0xFF)))
+            if isz == 4:
+                out.append(UInt8((v >> UInt32(16)) & UInt32(0xFF)))
+                out.append(UInt8((v >> UInt32(24)) & UInt32(0xFF)))
+        return (True, out^)
+    return (False, List[UInt8]())

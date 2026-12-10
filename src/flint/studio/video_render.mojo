@@ -17,9 +17,11 @@ from flint.platform.os import make_dirs, parent_directory, write_file_durable
 from flint.sketch.stage_capture import write_animated_gif
 from flint.studio.mp4_muxer import (
     Jpeg420EncoderContext,
+    encode_mp4_avc1_bytes,
     encode_mp4_video,
     encode_mp4_video_argb,
     mux_mp4_mjpeg_frames,
+    write_mp4_avc1_video,
     write_mp4_bytes_durable,
 )
 from flint.studio.video_canvas import FrameCanvas, export_frame_svg, rasterize_frame_argb
@@ -624,3 +626,42 @@ def render_programmatic_video(
         wrote_mp4,
         mp4_bytes,
     )
+
+
+def synthesize_beat_pcm_i16(
+    duration_sec: Float32, bpm: Float32 = 120.0, sample_rate: Int = 22050
+) -> List[Int16]:
+    """Synthesize beat-synced 16-bit mono PCM samples for MP4 `soun` audio track muxing."""
+    var sr = max(8000, sample_rate)
+    var n_samples = max(1024, Int(max(Float32(0.1), duration_sec) * Float32(sr)))
+    var out = List[Int16](capacity=n_samples)
+    var beat_sec = Float32(60.0) / max(Float32(40.0), bpm)
+    for i in range(n_samples):
+        var t = Float32(i) / Float32(sr)
+        var beat_phase = t - floor(t / beat_sec) * beat_sec
+        var kick_env = exp(-beat_phase * Float32(18.0))
+        var kick = sin(_TAU * (Float32(55.0) + Float32(95.0) * kick_env) * beat_phase) * kick_env * Float32(0.55)
+        var pad = sin(_TAU * Float32(220.0) * t) * Float32(0.18)
+        var s = max(Float32(-0.98), min(Float32(0.98), kick + pad))
+        out.append(Int16(Int(s * Float32(32767.0))))
+    return out^
+
+
+def write_mp4_avc1_av_video(
+    path: String,
+    cfg: VideoRenderConfig,
+    include_audio: Bool = True,
+    use_co64: Bool = False,
+) -> Tuple[Bool, Int]:
+    """Render a `VideoRenderConfig` preset to a Pure-Mojo H.264/AVC (`avc1`) BT.709 A/V `.mp4`."""
+    var w = max(16, cfg.width & (~1))
+    var h = max(16, cfg.height & (~1))
+    var fps = max(1, cfg.fps)
+    var n_frames = max(1, cfg.total_frames)
+    var frames = List[List[UInt32]](capacity=n_frames)
+    for fi in range(n_frames):
+        var clk = FrameClock(fi, fps, n_frames)
+        var cv = build_video_frame(cfg.preset, clk, w, h, cfg.bpm)
+        frames.append(rasterize_frame_argb(cv))
+    var pcm = synthesize_beat_pcm_i16(Float32(n_frames) / Float32(fps), cfg.bpm, 22050) if include_audio else List[Int16]()
+    return write_mp4_avc1_video(path, frames, w, h, fps, pcm, 22050, use_co64)

@@ -15,6 +15,7 @@ from std.collections import List
 from std.math import abs, max, min, sqrt
 from flint.assets.json_write import json_quote
 from flint.core.math import Vec3
+from flint.render.flip import hdr_flip_error
 
 
 struct QaRoi(Copyable, Movable):
@@ -507,3 +508,44 @@ def score_motion_trajectories(
                 SuggestedPatch("retime_shift_ms", "timing_mismatch", -rep.motion.timing_delta_ms, Float32(target_peak_frame))
             )
     return rep^
+
+
+struct ClosedLoopLossScore(Copyable, ImplicitlyCopyable, Movable):
+    """Joint HDR-FLIP + 2D Chamfer silhouette objective for closed-loop inverse rendering."""
+
+    var hdr_flip: Float32
+    var chamfer_px: Float32
+    var silhouette_iou_pct: Float32
+    var total_loss: Float32
+
+    def __init__(out self):
+        self.hdr_flip = Float32(1.0)
+        self.chamfer_px = Float32(0.0)
+        self.silhouette_iou_pct = Float32(0.0)
+        self.total_loss = Float32(1.0)
+
+
+def score_hdr_flip_and_chamfer(
+    actual_hdr_rgb: List[Float32],
+    ref_hdr_rgb: List[Float32],
+    actual_mask: List[UInt8],
+    ref_mask: List[UInt8],
+    width: Int,
+    height: Int,
+    w_flip: Float32 = Float32(1.0),
+    w_chamfer: Float32 = Float32(0.05),
+    num_exposures: Int = 3,
+) -> ClosedLoopLossScore:
+    """Computes joint perceptual linear HDR-FLIP + 2D Chamfer boundary loss."""
+    var out = ClosedLoopLossScore()
+    if width <= 0 or height <= 0:
+        return out^
+    var flip_val = hdr_flip_error(ref_hdr_rgb, actual_hdr_rgb, width, height, Float32(67.02064), num_exposures)
+    var dt_ref = _chamfer_distance_to_boundary(ref_mask, width, height)
+    var dt_act = _chamfer_distance_to_boundary(actual_mask, width, height)
+    var sil = _eval_silhouette_region(actual_mask, ref_mask, dt_ref, dt_act, width, height, 0, 0, width, height)
+    out.hdr_flip = flip_val
+    out.chamfer_px = sil.mean_boundary_err_px
+    out.silhouette_iou_pct = sil.iou_pct
+    out.total_loss = w_flip * flip_val + w_chamfer * sil.mean_boundary_err_px
+    return out^

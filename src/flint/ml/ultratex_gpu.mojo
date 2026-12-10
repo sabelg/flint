@@ -1,4 +1,5 @@
 """Resident BF16 denoiser projections on a MAX device. NVIDIA uses warp MMA."""
+from std.math import exp, tanh
 from std.utils import StaticTuple
 from std.sys import is_nvidia_gpu
 from std.ffi import external_call
@@ -7,8 +8,72 @@ from max.gpu.sync import barrier
 from std.memory import bitcast, unsafe_stack_allocation
 from max.gpu.compute.mma import ld_matrix, mma
 from max.gpu.host import DeviceBuffer, DeviceContext, HostBuffer
-from flint.ml.tensor import Tensor
+from flint.ml.tensor import Tensor, dequantize_matmul_cpu
 from flint.ml.safetensors import SafeTensorWeights
+
+comptime ACT_NONE: Int = 0
+comptime ACT_GELU: Int = 1
+comptime ACT_SILU: Int = 2
+
+
+def _project_bf16_out(
+    a: Pointer[BFloat16, MutAnyOrigin],
+    w: Pointer[BFloat16, MutAnyOrigin],
+    result: Pointer[BFloat16, MutAnyOrigin],
+    num_rows: Int32,
+    inner: Int32,
+    num_cols: Int32,
+):
+    var idx = Int(global_idx.x)
+    var m = Int(num_rows)
+    var k = Int(inner)
+    var n = Int(num_cols)
+    if idx >= m * n:
+        return
+    var r = idx // n
+    var c = idx % n
+    var acc = Float32(0.0)
+    for i in range(k):
+        acc += Float32(a.unsafe_load(r * k + i)) * Float32(w.unsafe_load(c * k + i))
+    result.unsafe_store(idx, BFloat16(acc))
+
+
+def _activate_residual_bf16(
+    dst: Pointer[BFloat16, MutAnyOrigin],
+    res: Pointer[BFloat16, MutAnyOrigin],
+    total: Int32,
+    act_kind: Int32,
+    add_res: Int32,
+):
+    var i = Int(global_idx.x)
+    if i >= Int(total):
+        return
+    var v = Float32(dst.unsafe_load(i))
+    if act_kind == Int32(ACT_GELU):
+        v = v * Float32(0.5) * (Float32(1.0) + tanh(Float32(0.7978845608) * (v + Float32(0.044715) * v * v * v)))
+    elif act_kind == Int32(ACT_SILU):
+        v = v / (Float32(1.0) + exp(-v))
+    if add_res != 0:
+        v += Float32(res.unsafe_load(i))
+    dst.unsafe_store(i, BFloat16(v))
+
+
+@fieldwise_init
+struct ResidentBlockSpec(Copyable, Movable):
+    """One linear/activation/residual stage executed strictly on-device without host sync."""
+    var key: String
+    var out_cols: Int
+    var act_kind: Int
+    var residual: Bool
+
+
+@fieldwise_init
+struct ResidentRunStats(Copyable, Movable):
+    var blocks_executed: Int
+    var host_uploads: Int
+    var host_downloads: Int
+    var host_syncs: Int
+    var used_gpu: Bool
 
 
 def _project(
@@ -356,3 +421,153 @@ struct UltraTexGpu(Movable):
                 nrows * co * 4,
             )
         return result^
+
+    def _launch_bf16_proj(
+        mut self,
+        src_dev: DeviceBuffer[DType.bfloat16],
+        w_id: Int,
+        dst_dev: DeviceBuffer[DType.bfloat16],
+        rows: Int,
+        k: Int,
+        co: Int,
+    ) raises:
+        """Device-to-device BF16 projection with zero host copies or synchronization."""
+        if (
+            co % 32 == 0
+            and k % 32 == 0
+            and rows >= 32
+            and self.ctx.target.is_nvidia_gpu()
+        ):
+            self.ctx.enqueue_function[_project_tiled[DType.bfloat16]](
+                src_dev.unsafe_ptr(),
+                self.weights[w_id].unsafe_ptr(),
+                dst_dev.unsafe_ptr(),
+                Int32(rows),
+                Int32(k),
+                Int32(co),
+                grid_dim=((co + 63) // 64, (rows + 63) // 64),
+                block_dim=128,
+            )
+        else:
+            var total = rows * co
+            self.ctx.enqueue_function[_project_bf16_out](
+                src_dev.unsafe_ptr(),
+                self.weights[w_id].unsafe_ptr(),
+                dst_dev.unsafe_ptr(),
+                Int32(rows),
+                Int32(k),
+                Int32(co),
+                grid_dim=(total + 127) // 128,
+                block_dim=128,
+            )
+
+    def run_blocks_resident(
+        mut self,
+        weights: SafeTensorWeights,
+        x: Tensor,
+        specs: List[ResidentBlockSpec],
+    ) raises -> Tuple[Tensor, ResidentRunStats]:
+        """Execute a chain of BF16 linear+activation+residual blocks strictly GPU-resident.
+
+        Uploads `x` once, ping-pongs device BF16 buffers across all blocks with ZERO per-block
+        host copies or `ctx.synchronize()` calls, and downloads the final activation once.
+        """
+        var rows = x.shape[0]
+        var cur_cols = x.shape[1]
+        if len(specs) == 0:
+            return (x.to_f32(), ResidentRunStats(0, 0, 0, 0, True))
+        # Pre-upload any uncached weights before entering the resident chain.
+        var w_ids = List[Int](capacity=len(specs))
+        var max_elems = rows * cur_cols
+        var prev_c = cur_cols
+        for i in range(len(specs)):
+            var co = specs[i].out_cols
+            w_ids.append(self.weight_id(weights, specs[i].key, co, prev_c))
+            if rows * co > max_elems:
+                max_elems = rows * co
+            prev_c = co
+        # Allocate ping-pong device buffers and upload input once.
+        var buf_a = self.ctx.enqueue_create_buffer[DType.bfloat16](max_elems)
+        var buf_b = self.ctx.enqueue_create_buffer[DType.bfloat16](max_elems)
+        var h_in = self.ctx.enqueue_create_host_buffer[DType.bfloat16](rows * cur_cols)
+        for i in range(rows * cur_cols):
+            h_in[i] = BFloat16(x.fget(i))
+        self.ctx.enqueue_copy(
+            buf_a.create_sub_buffer[DType.bfloat16](0, rows * cur_cols),
+            h_in.create_sub_buffer[DType.bfloat16](0, rows * cur_cols),
+        )
+        var cur_in_a = True
+        for i in range(len(specs)):
+            var co = specs[i].out_cols
+            var add_res = Int32(1 if (specs[i].residual and co == cur_cols) else 0)
+            if cur_in_a:
+                self._launch_bf16_proj(buf_a, w_ids[i], buf_b, rows, cur_cols, co)
+                if specs[i].act_kind != ACT_NONE or add_res != 0:
+                    var total = rows * co
+                    self.ctx.enqueue_function[_activate_residual_bf16](
+                        buf_b.unsafe_ptr(),
+                        buf_a.unsafe_ptr(),
+                        Int32(total),
+                        Int32(specs[i].act_kind),
+                        add_res,
+                        grid_dim=(total + 127) // 128,
+                        block_dim=128,
+                    )
+            else:
+                self._launch_bf16_proj(buf_b, w_ids[i], buf_a, rows, cur_cols, co)
+                if specs[i].act_kind != ACT_NONE or add_res != 0:
+                    var total = rows * co
+                    self.ctx.enqueue_function[_activate_residual_bf16](
+                        buf_a.unsafe_ptr(),
+                        buf_b.unsafe_ptr(),
+                        Int32(total),
+                        Int32(specs[i].act_kind),
+                        add_res,
+                        grid_dim=(total + 127) // 128,
+                        block_dim=128,
+                    )
+            cur_in_a = not cur_in_a
+            cur_cols = co
+        var final_elems = rows * cur_cols
+        var h_out = self.ctx.enqueue_create_host_buffer[DType.bfloat16](final_elems)
+        if cur_in_a:
+            self.ctx.enqueue_copy(
+                h_out.create_sub_buffer[DType.bfloat16](0, final_elems),
+                buf_a.create_sub_buffer[DType.bfloat16](0, final_elems),
+            )
+        else:
+            self.ctx.enqueue_copy(
+                h_out.create_sub_buffer[DType.bfloat16](0, final_elems),
+                buf_b.create_sub_buffer[DType.bfloat16](0, final_elems),
+            )
+        self.ctx.synchronize()
+        var out = Tensor.zeros([rows, cur_cols])
+        for i in range(final_elems):
+            out.f[i] = Float32(h_out[i])
+        return (out^, ResidentRunStats(len(specs), 1, 1, 1, True))
+
+
+def run_blocks_resident_cpu(
+    weights: SafeTensorWeights,
+    x: Tensor,
+    specs: List[ResidentBlockSpec],
+) raises -> Tuple[Tensor, ResidentRunStats]:
+    """Deterministic CPU mirror of `UltraTexGpu.run_blocks_resident` using compact weights."""
+    var cur = x.to_f32()
+    for i in range(len(specs)):
+        var co = specs[i].out_cols
+        var k = cur.shape[1]
+        var w = weights.tensor_compact(specs[i].key + ".weight", [co, k], borrowed=True)
+        var nxt = dequantize_matmul_cpu(cur, w, trans_b=True)
+        var add_res = specs[i].residual and co == k
+        for idx in range(len(nxt.f)):
+            var v = Float32(BFloat16(nxt.f[idx]))
+            if specs[i].act_kind == ACT_GELU:
+                v = v * Float32(0.5) * (Float32(1.0) + tanh(Float32(0.7978845608) * (v + Float32(0.044715) * v * v * v)))
+            elif specs[i].act_kind == ACT_SILU:
+                v = v / (Float32(1.0) + exp(-v))
+            if add_res:
+                v += Float32(BFloat16(cur.f[idx]))
+            nxt.f[idx] = Float32(BFloat16(v))
+        cur = nxt^
+    return (cur^, ResidentRunStats(len(specs), 1, 1, 1, False))

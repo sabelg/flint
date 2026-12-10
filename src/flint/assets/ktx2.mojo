@@ -8,6 +8,7 @@ from flint.assets.bc_compress import (
     _bc7_weight3,
     _bc7_weight4,
     _decode_bc4_channel,
+    encode_bc7_rgba,
     uf16_bits_to_f32,
 )
 from flint.assets.image import NativeImage, inflate_zlib
@@ -50,8 +51,20 @@ comptime VK_FORMAT_BC4_UNORM: Int = 139
 comptime VK_FORMAT_BC4_SNORM: Int = 140
 comptime VK_FORMAT_BC5_UNORM: Int = 141
 comptime VK_FORMAT_BC5_SNORM: Int = 142
+comptime VK_FORMAT_BC6H_UFLOAT_BLOCK: Int = 143
+comptime VK_FORMAT_BC6H_SFLOAT_BLOCK: Int = 144
 comptime VK_FORMAT_BC7_UNORM: Int = 145
 comptime VK_FORMAT_BC7_SRGB: Int = 146
+comptime VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK: Int = 147
+comptime VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK: Int = 148
+comptime VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK: Int = 151
+comptime VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK: Int = 152
+comptime VK_FORMAT_ASTC_4x4_UNORM_BLOCK: Int = 157
+comptime VK_FORMAT_ASTC_4x4_SRGB_BLOCK: Int = 158
+
+comptime KTX2_TARGET_NATIVE: Int = 0
+comptime KTX2_TARGET_BC7: Int = 1
+comptime KTX2_TARGET_RGBA8: Int = 2
 
 
 @always_inline
@@ -2040,11 +2053,22 @@ def _ktx2_expected_mip_bytes(mw: Int, mh: Int, vk_format: Int, dfd_color_model: 
         or vk_format == VK_FORMAT_BC3_SRGB
         or vk_format == VK_FORMAT_BC5_UNORM
         or vk_format == VK_FORMAT_BC5_SNORM
+        or vk_format == VK_FORMAT_BC6H_UFLOAT_BLOCK
+        or vk_format == VK_FORMAT_BC6H_SFLOAT_BLOCK
         or vk_format == VK_FORMAT_BC7_UNORM
         or vk_format == VK_FORMAT_BC7_SRGB
+        or vk_format == VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK
+        or vk_format == VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK
+        or vk_format == VK_FORMAT_ASTC_4x4_UNORM_BLOCK
+        or vk_format == VK_FORMAT_ASTC_4x4_SRGB_BLOCK
     ):
         bytes = blocks_n * 16
-    elif vk_format == VK_FORMAT_BC4_UNORM or vk_format == VK_FORMAT_BC4_SNORM:
+    elif (
+        vk_format == VK_FORMAT_BC4_UNORM
+        or vk_format == VK_FORMAT_BC4_SNORM
+        or vk_format == VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK
+        or vk_format == VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK
+    ):
         bytes = blocks_n * 8
     if bytes <= 0 or bytes > 268_435_456:
         return -1
@@ -2304,3 +2328,282 @@ def decode_ktx2(data: List[UInt8], maximum_size: Int = 4096) -> NativeImage:
     img.height = mh
     img.pixels = pixels^
     return img^
+
+
+# ---------------------------------------------------------------------------
+# Zero-Decompression GPU Mip-Chain Passthrough & UASTC/ETC1S -> BC7 Transcoder
+# ---------------------------------------------------------------------------
+
+
+struct GpuTextureMip(Copyable, Movable):
+    """Single mip level carrying raw GPU-ready bytes (BCn/ASTC/ETC2/FP16/FP32/RGBA8)."""
+
+    var width: Int
+    var height: Int
+    var data: List[UInt8]
+
+    def __init__(out self, width: Int = 0, height: Int = 0):
+        self.width = width
+        self.height = height
+        self.data = List[UInt8]()
+
+
+struct DecodedGpuTexture(Copyable, Movable):
+    """GPU-ready KTX2 mip-chain with zero-decompression passthrough for native formats."""
+
+    var valid: Bool
+    var vk_format: Int
+    var width: Int
+    var height: Int
+    var is_compressed: Bool
+    var is_hdr: Bool
+    var passthrough: Bool
+    var transcoded_from_dfd: Int
+    var mips: List[GpuTextureMip]
+
+    def __init__(out self):
+        self.valid = False
+        self.vk_format = 0
+        self.width = 0
+        self.height = 0
+        self.is_compressed = False
+        self.is_hdr = False
+        self.passthrough = False
+        self.transcoded_from_dfd = 0
+        self.mips = List[GpuTextureMip]()
+
+
+def _is_gpu_compressed_vk_format(vk_format: Int) -> Bool:
+    return (
+        (vk_format >= VK_FORMAT_BC1_RGB_UNORM and vk_format <= VK_FORMAT_BC7_SRGB)
+        or vk_format == VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK
+        or vk_format == VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK
+        or vk_format == VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK
+        or vk_format == VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK
+        or vk_format == VK_FORMAT_ASTC_4x4_UNORM_BLOCK
+        or vk_format == VK_FORMAT_ASTC_4x4_SRGB_BLOCK
+    )
+
+
+def _is_hdr_vk_format(vk_format: Int) -> Bool:
+    return (
+        vk_format == VK_FORMAT_R16G16B16A16_SFLOAT
+        or vk_format == VK_FORMAT_R32G32B32A32_SFLOAT
+        or vk_format == VK_FORMAT_BC6H_UFLOAT_BLOCK
+        or vk_format == VK_FORMAT_BC6H_SFLOAT_BLOCK
+    )
+
+
+def _argb_to_rgba_bytes(pixels: List[UInt32]) -> List[UInt8]:
+    var out = List[UInt8](capacity=len(pixels) * 4)
+    for i in range(len(pixels)):
+        var p = pixels[i]
+        out.append(UInt8((p >> 16) & 0xFF))
+        out.append(UInt8((p >> 8) & 0xFF))
+        out.append(UInt8(p & 0xFF))
+        out.append(UInt8((p >> 24) & 0xFF))
+    return out^
+
+
+def decode_ktx2_gpu(data: List[UInt8], target: Int = KTX2_TARGET_BC7) -> DecodedGpuTexture:
+    """Decode KTX2 directly into a GPU mip-chain without RGBA8 CPU round-tripping.
+
+    - Native GPU formats (BC1-BC7, BC6H, ASTC 4x4, ETC2, FP16/FP32 HDR, RGBA8) pass
+      all mip blocks straight through (`passthrough=True`, zero pixel decompression).
+    - Universal formats (UASTC, BasisLZ/ETC1S) transcode every mip level directly into
+      native BC7 GPU blocks (when `target == KTX2_TARGET_BC7`) or RGBA8 bytes.
+    """
+    var tex = DecodedGpuTexture()
+    if len(data) < 80 or not is_ktx2_magic(data):
+        return tex^
+
+    var vk_format = _u32_le(data, 12)
+    var pixel_width = _u32_le(data, 20)
+    var pixel_height = _u32_le(data, 24)
+    var pixel_depth = _u32_le(data, 28)
+    var level_count = max(1, _u32_le(data, 40))
+    var supercompression = _u32_le(data, 44)
+    var dfd_off = _u32_le(data, 48)
+    var dfd_len = _u32_le(data, 52)
+    var sgd_off_u64 = _u64_le(data, 64)
+    var sgd_len_u64 = _u64_le(data, 72)
+    if sgd_off_u64 > UInt64(len(data)) or sgd_len_u64 > UInt64(len(data)) - sgd_off_u64:
+        return tex^
+    var sgd_off = Int(sgd_off_u64)
+    var sgd_len = Int(sgd_len_u64)
+
+    if pixel_width <= 0 or pixel_height <= 0 or pixel_width > 16384 or pixel_height > 16384:
+        return tex^
+    if pixel_depth > 1 or level_count > 16 or 80 + level_count * 24 > len(data):
+        return tex^
+
+    var dfd_color_model = 0
+    if dfd_len >= 16 and dfd_off >= 80 and dfd_off + dfd_len <= len(data):
+        dfd_color_model = Int(data[dfd_off + 12])
+
+    var is_universal_uastc = dfd_color_model == DFD_MODEL_UASTC and vk_format == 0
+    var is_universal_etc1s = supercompression == KTX2_SC_BASIS_LZ or dfd_color_model == DFD_MODEL_ETC1S
+    var is_passthrough = (not is_universal_uastc) and (not is_universal_etc1s) and vk_format != 0
+
+    tex.width = pixel_width
+    tex.height = pixel_height
+    tex.passthrough = is_passthrough
+    if is_passthrough:
+        tex.vk_format = vk_format
+        tex.is_compressed = _is_gpu_compressed_vk_format(vk_format)
+        tex.is_hdr = _is_hdr_vk_format(vk_format)
+    else:
+        tex.transcoded_from_dfd = DFD_MODEL_UASTC if is_universal_uastc else DFD_MODEL_ETC1S
+        if target == KTX2_TARGET_BC7 or target == KTX2_TARGET_NATIVE:
+            tex.vk_format = VK_FORMAT_BC7_UNORM
+            tex.is_compressed = True
+        else:
+            tex.vk_format = VK_FORMAT_R8G8B8A8_UNORM
+            tex.is_compressed = False
+
+    for lvl in range(level_count):
+        var lvl_off = 80 + lvl * 24
+        var b_off_u64 = _u64_le(data, lvl_off)
+        var b_len_u64 = _u64_le(data, lvl_off + 8)
+        var uncomp_u64 = _u64_le(data, lvl_off + 16)
+        if b_off_u64 > UInt64(len(data)) or b_len_u64 > UInt64(len(data)) - b_off_u64 or b_len_u64 == 0:
+            return DecodedGpuTexture()
+        var mip_off = Int(b_off_u64)
+        var mip_len = Int(b_len_u64)
+        var uncomp_len = Int(uncomp_u64)
+        var mw = max(1, pixel_width >> lvl)
+        var mh = max(1, pixel_height >> lvl)
+
+        var mip = GpuTextureMip(mw, mh)
+        if is_universal_etc1s:
+            var blz = _decode_basislz_mip(data, sgd_off, sgd_len, lvl, level_count, mip_off, mip_len, mw, mh)
+            if not blz[0]:
+                return DecodedGpuTexture()
+            if tex.vk_format == VK_FORMAT_BC7_UNORM:
+                mip.data = encode_bc7_rgba(blz[1], mw, mh, False)
+            else:
+                mip.data = _argb_to_rgba_bytes(blz[1])
+        else:
+            var expected = _ktx2_expected_mip_bytes(mw, mh, vk_format, dfd_color_model)
+            if expected <= 0:
+                return DecodedGpuTexture()
+            var payload = List[UInt8]()
+            if supercompression == KTX2_SC_NONE:
+                if mip_len < expected:
+                    return DecodedGpuTexture()
+                payload.reserve(expected)
+                for i in range(expected):
+                    payload.append(data[mip_off + i])
+            elif supercompression == KTX2_SC_ZLIB:
+                payload = inflate_zlib(data, mip_off, uncomp_len, mip_len)
+                if len(payload) != expected:
+                    return DecodedGpuTexture()
+            elif supercompression == KTX2_SC_ZSTD:
+                var zr = decompress_zstd(data, mip_off, mip_len, uncomp_len)
+                if not zr[0] or len(zr[1]) != expected:
+                    return DecodedGpuTexture()
+                payload = zr[1].copy()
+            else:
+                return DecodedGpuTexture()
+
+            if is_passthrough:
+                # Zero-decompression GPU block passthrough!
+                mip.data = payload^
+            elif is_universal_uastc:
+                var ures = _decode_uastc_blocks(payload, mw, mh)
+                if not ures[0]:
+                    return DecodedGpuTexture()
+                if tex.vk_format == VK_FORMAT_BC7_UNORM:
+                    mip.data = encode_bc7_rgba(ures[1], mw, mh, False)
+                else:
+                    mip.data = _argb_to_rgba_bytes(ures[1])
+            else:
+                return DecodedGpuTexture()
+        tex.mips.append(mip^)
+
+    tex.valid = len(tex.mips) == level_count
+    return tex^
+
+
+def _append_u32_le(mut out: List[UInt8], v: Int):
+    var u = UInt32(v)
+    out.append(UInt8(u & UInt32(0xFF)))
+    out.append(UInt8((u >> UInt32(8)) & UInt32(0xFF)))
+    out.append(UInt8((u >> UInt32(16)) & UInt32(0xFF)))
+    out.append(UInt8((u >> UInt32(24)) & UInt32(0xFF)))
+
+
+def _append_u64_le(mut out: List[UInt8], v: Int):
+    var u = UInt64(v)
+    for s in range(8):
+        out.append(UInt8((u >> UInt64(s * 8)) & UInt64(0xFF)))
+
+
+def encode_ktx2_gpu(
+    vk_format: Int,
+    width: Int,
+    height: Int,
+    mips: List[List[UInt8]],
+    dfd_color_model: Int = DFD_MODEL_RGBSDA,
+) -> List[UInt8]:
+    """Build a spec-compliant uncompressed KTX2 container carrying a full GPU mip-chain."""
+    var out = List[UInt8]()
+    var n_mips = len(mips)
+    if width <= 0 or height <= 0 or n_mips == 0:
+        return out^
+    # 12-byte KTX2 identifier
+    var magic = [0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A]
+    for b in magic:
+        out.append(UInt8(b))
+    var dfd_off = 80 + n_mips * 24
+    var dfd_len = 28
+    var data_start = dfd_off + dfd_len
+    while data_start % 16 != 0:
+        data_start += 1
+    _append_u32_le(out, vk_format)
+    _append_u32_le(out, 1)  # typeSize
+    _append_u32_le(out, width)
+    _append_u32_le(out, height)
+    _append_u32_le(out, 0)  # pixelDepth
+    _append_u32_le(out, 0)  # layerCount
+    _append_u32_le(out, 1)  # faceCount
+    _append_u32_le(out, n_mips)
+    _append_u32_le(out, KTX2_SC_NONE)
+    _append_u32_le(out, dfd_off)
+    _append_u32_le(out, dfd_len)
+    _append_u32_le(out, 0)  # kvdByteOffset
+    _append_u32_le(out, 0)  # kvdByteLength
+    _append_u64_le(out, 0)  # sgdByteOffset
+    _append_u64_le(out, 0)  # sgdByteLength
+
+    # Compute mip offsets (standard KTX2 places smallest mip first or level 0..N-1 sequentially)
+    var cur = data_start
+    var offsets = List[Int](capacity=n_mips)
+    for i in range(n_mips):
+        while cur % 16 != 0:
+            cur += 1
+        offsets.append(cur)
+        cur += len(mips[i])
+
+    for i in range(n_mips):
+        _append_u64_le(out, offsets[i])
+        _append_u64_le(out, len(mips[i]))
+        _append_u64_le(out, len(mips[i]))
+
+    # Minimal 28-byte Khronos DFD block
+    _append_u32_le(out, dfd_len)  # totalSize
+    _append_u32_le(out, 0)  # vendorId / descriptorType
+    _append_u32_le(out, (2 << 0) | (24 << 16))  # version=2, descriptorBlockSize=24
+    out.append(UInt8(dfd_color_model & 0xFF))  # +12 colorModel
+    out.append(UInt8(1))  # colorPrimaries BT.709
+    out.append(UInt8(2))  # transferFunction sRGB
+    out.append(UInt8(0))  # flags
+    for _ in range(12):
+        out.append(UInt8(0))
+
+    for i in range(n_mips):
+        while len(out) < offsets[i]:
+            out.append(UInt8(0))
+        for b in range(len(mips[i])):
+            out.append(mips[i][b])
+    return out^

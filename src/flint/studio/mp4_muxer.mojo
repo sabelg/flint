@@ -911,6 +911,37 @@ struct Mp4ValidationInfo(Copyable, Movable):
     var mdat_payload_size: Int
     var sample_sizes: List[Int]
     var error: String
+    var codec_tag: String
+    var has_avcc: Bool
+    var has_colr_bt709: Bool
+    var has_stss: Bool
+    var sync_sample_count: Int
+    var has_co64: Bool
+    var has_audio_track: Bool
+    var audio_codec_tag: String
+
+    def __init__(out self):
+        self.valid = False
+        self.major_brand = ""
+        self.width = 0
+        self.height = 0
+        self.timescale = 0
+        self.duration = 0
+        self.sample_count = 0
+        self.chunk_offset_0 = 0
+        self.mdat_offset = 0
+        self.mdat_payload_offset = 0
+        self.mdat_payload_size = 0
+        self.sample_sizes = List[Int]()
+        self.error = ""
+        self.codec_tag = ""
+        self.has_avcc = False
+        self.has_colr_bt709 = False
+        self.has_stss = False
+        self.sync_sample_count = 0
+        self.has_co64 = False
+        self.has_audio_track = False
+        self.audio_codec_tag = ""
 
 
 @always_inline
@@ -963,10 +994,8 @@ def _find_child_box(data: List[UInt8], start: Int, end: Int, target: String) -> 
 
 
 def inspect_mp4_bytes(data: List[UInt8]) -> Mp4ValidationInfo:
-    """Validates an ISO BMFF `.mp4` byte stream and extracts track/sample metadata."""
-    var info = Mp4ValidationInfo(
-        False, "", 0, 0, 0, 0, 0, 0, 0, 0, 0, List[Int](), ""
-    )
+    """Validates an ISO BMFF `.mp4` byte stream (MJPEG `mp4v` or H.264 `avc1` + optional `soun` audio)."""
+    var info = Mp4ValidationInfo()
     var n = len(data)
     if n < 28:
         info.error = "file too small for ISO BMFF"
@@ -1149,9 +1178,22 @@ def inspect_mp4_bytes(data: List[UInt8]) -> Mp4ValidationInfo:
         info.error = "invalid stsd sample entry bounds"
         return info^
     var entry_tag = _read_fourcc(data, entry_start + 4)
-    if entry_tag != "mp4v":
+    if entry_tag != "mp4v" and entry_tag != "avc1":
         info.error = "unsupported stsd codec tag"
         return info^
+    info.codec_tag = entry_tag
+    if entry_tag == "avc1" and entry_start + 86 < entry_start + entry_sz:
+        var avcc = _find_child_box(data, entry_start + 86, entry_start + entry_sz, "avcC")
+        info.has_avcc = avcc[0] and (avcc[3] - avcc[2] >= 7)
+        var colr = _find_child_box(data, entry_start + 86, entry_start + entry_sz, "colr")
+        if colr[0] and colr[3] - colr[2] >= 11:
+            if (
+                _read_fourcc(data, colr[2]) == "nclx"
+                and _read_be16(data, colr[2] + 4) == 1
+                and _read_be16(data, colr[2] + 6) == 1
+                and _read_be16(data, colr[2] + 8) == 1
+            ):
+                info.has_colr_bt709 = True
     var ew = _read_be16(data, entry_start + 32)
     var eh = _read_be16(data, entry_start + 34)
     if ew <= 0 or eh <= 0:
@@ -1169,6 +1211,11 @@ def inspect_mp4_bytes(data: List[UInt8]) -> Mp4ValidationInfo:
     if stts_count < 1 or stts_count > (stts[3] - stts[2] - 8) // 8:
         info.error = "invalid or empty stts"
         return info^
+
+    var stss = _find_child_box(data, stbl[2], stbl[3], "stss")
+    if stss[0] and stss[3] - stss[2] >= 8:
+        info.has_stss = True
+        info.sync_sample_count = _read_be32_int(data, stss[2] + 4)
 
     var stsc = _find_child_box(data, stbl[2], stbl[3], "stsc")
     if not stsc[0] or stsc[3] - stsc[2] < 8:
@@ -1190,13 +1237,17 @@ def inspect_mp4_bytes(data: List[UInt8]) -> Mp4ValidationInfo:
         return info^
 
     var stco = _find_child_box(data, stbl[2], stbl[3], "stco")
-    if not stco[0] or stco[3] - stco[2] < 12:
-        info.error = "missing stco"
+    var co64 = _find_child_box(data, stbl[2], stbl[3], "co64")
+    if stco[0] and stco[3] - stco[2] >= 12 and _read_be32_int(data, stco[2] + 4) >= 1:
+        info.chunk_offset_0 = _read_be32_int(data, stco[2] + 8)
+    elif co64[0] and co64[3] - co64[2] >= 16 and _read_be32_int(data, co64[2] + 4) >= 1:
+        var hi64 = _read_be32_int(data, co64[2] + 8)
+        var lo64 = _read_be32_int(data, co64[2] + 12)
+        info.chunk_offset_0 = (hi64 << 32) | lo64
+        info.has_co64 = True
+    else:
+        info.error = "missing stco/co64"
         return info^
-    if _read_be32_int(data, stco[2] + 4) < 1:
-        info.error = "empty stco"
-        return info^
-    info.chunk_offset_0 = _read_be32_int(data, stco[2] + 8)
     var mdat_end = info.mdat_payload_offset + info.mdat_payload_size
     if info.chunk_offset_0 < info.mdat_payload_offset or info.chunk_offset_0 > mdat_end:
         info.error = "samples exceed mdat bounds"
@@ -1235,6 +1286,27 @@ def inspect_mp4_bytes(data: List[UInt8]) -> Mp4ValidationInfo:
             sum_sz += s
             info.sample_sizes.append(s)
 
+    # Scan any secondary `trak` boxes inside `moov` for a `"soun"` audio track
+    var scan_off = moov_start
+    while scan_off + 8 <= moov_end:
+        var bsz = _read_be32_int(data, scan_off)
+        if bsz < 8 or scan_off + bsz > moov_end:
+            break
+        if _read_fourcc(data, scan_off + 4) == "trak":
+            var amdia = _find_child_box(data, scan_off + 8, scan_off + bsz, "mdia")
+            if amdia[0]:
+                var ahdlr = _find_child_box(data, amdia[2], amdia[3], "hdlr")
+                if ahdlr[0] and ahdlr[3] - ahdlr[2] >= 12 and _read_fourcc(data, ahdlr[2] + 8) == "soun":
+                    info.has_audio_track = True
+                    var aminf = _find_child_box(data, amdia[2], amdia[3], "minf")
+                    if aminf[0]:
+                        var astbl = _find_child_box(data, aminf[2], aminf[3], "stbl")
+                        if astbl[0]:
+                            var astsd = _find_child_box(data, astbl[2], astbl[3], "stsd")
+                            if astsd[0] and astsd[3] - astsd[2] >= 16:
+                                info.audio_codec_tag = _read_fourcc(data, astsd[2] + 12)
+        scan_off += bsz
+
     info.valid = True
     return info^
 
@@ -1258,3 +1330,745 @@ def extract_mp4_sample(
     for j in range(sz):
         out.append(data[off + j])
     return out^
+
+
+# ---------------------------------------------------------------------------
+# Pure-Mojo Constrained-Baseline H.264/AVC (`avc1`/`avcC`) + `soun` BT.709 MP4
+# ---------------------------------------------------------------------------
+
+
+struct _H264BitWriter(Movable):
+    """MSB-first H.264 RBSP bit writer with Exp-Golomb (`ue`/`se`) and emulation prevention."""
+
+    var raw: List[UInt8]
+    var cur: UInt8
+    var nbits: Int
+
+    def __init__(out self, cap: Int = 256):
+        self.raw = List[UInt8](capacity=cap)
+        self.cur = UInt8(0)
+        self.nbits = 0
+
+    def write_bit(mut self, b: Int):
+        self.cur = (self.cur << UInt8(1)) | UInt8(b & 1)
+        self.nbits += 1
+        if self.nbits == 8:
+            self.raw.append(self.cur)
+            self.cur = UInt8(0)
+            self.nbits = 0
+
+    def write_bits(mut self, val: Int, count: Int):
+        var i = count - 1
+        while i >= 0:
+            self.write_bit((val >> i) & 1)
+            i -= 1
+
+    def write_ue(mut self, val: Int):
+        """Unsigned Exp-Golomb code `ue(v)`."""
+        var code_num = max(0, val) + 1
+        var bits = 0
+        var tmp = code_num
+        while tmp > 1:
+            tmp >>= 1
+            bits += 1
+        for _ in range(bits):
+            self.write_bit(0)
+        self.write_bits(code_num, bits + 1)
+
+    def write_se(mut self, val: Int):
+        """Signed Exp-Golomb code `se(v)`."""
+        var mapped = (2 * val - 1) if val > 0 else (-2 * val)
+        self.write_ue(mapped)
+
+    def align_zero(mut self):
+        while self.nbits != 0:
+            self.write_bit(0)
+
+    def write_raw_byte_aligned(mut self, b: UInt8):
+        self.raw.append(b)
+
+    def finish_rbsp(mut self):
+        self.write_bit(1)
+        self.align_zero()
+
+    def to_nalu(self, nal_header: UInt8) -> List[UInt8]:
+        """Wrap RBSP with NAL header byte and ISO/IEC 14496-10 emulation-prevention `0x03` bytes."""
+        var out = List[UInt8](capacity=len(self.raw) + 16)
+        out.append(nal_header)
+        var zeros = 0
+        for i in range(len(self.raw)):
+            var b = self.raw[i]
+            if zeros == 2 and b <= UInt8(3):
+                out.append(UInt8(0x03))
+                zeros = 0
+            out.append(b)
+            if b == UInt8(0):
+                zeros += 1
+            else:
+                zeros = 0
+        return out^
+
+
+def encode_h264_sps(width: Int, height: Int) -> List[UInt8]:
+    """Encode Constrained-Baseline H.264 SPS NALU (`profile_idc=66`, BT.709 VUI)."""
+    var w = max(2, width & (~1))
+    var h = max(2, height & (~1))
+    var mb_w = (w + 15) // 16
+    var mb_h = (h + 15) // 16
+    var crop_r = (mb_w * 16 - w) // 2
+    var crop_b = (mb_h * 16 - h) // 2
+    var bw = _H264BitWriter(64)
+    bw.write_bits(66, 8)     # profile_idc = Constrained Baseline
+    bw.write_bits(0xC0, 8)   # constraint_set0=1, constraint_set1=1
+    bw.write_bits(31, 8)     # level_idc = 3.1
+    bw.write_ue(0)           # seq_parameter_set_id
+    bw.write_ue(0)           # log2_max_frame_num_minus4 (4-bit frame_num)
+    bw.write_ue(2)           # pic_order_cnt_type = 2
+    bw.write_ue(1)           # max_num_ref_frames = 1
+    bw.write_bit(0)          # gaps_in_frame_num_value_allowed_flag
+    bw.write_ue(mb_w - 1)
+    bw.write_ue(mb_h - 1)
+    bw.write_bit(1)          # frame_mbs_only_flag
+    bw.write_bit(1)          # direct_8x8_inference_flag
+    if crop_r > 0 or crop_b > 0:
+        bw.write_bit(1)      # frame_cropping_flag
+        bw.write_ue(0)       # crop_left
+        bw.write_ue(crop_r)
+        bw.write_ue(0)       # crop_top
+        bw.write_ue(crop_b)
+    else:
+        bw.write_bit(0)
+    # VUI parameters signaling BT.709 (1/1/1)
+    bw.write_bit(1)          # vui_parameters_present_flag
+    bw.write_bit(0)          # aspect_ratio_info_present_flag
+    bw.write_bit(0)          # overscan_info_present_flag
+    bw.write_bit(1)          # video_signal_type_present_flag
+    bw.write_bits(5, 3)      # video_format = unspecified
+    bw.write_bit(0)          # video_full_range_flag = limited (studio swing)
+    bw.write_bit(1)          # colour_description_present_flag
+    bw.write_bits(1, 8)      # colour_primaries = BT.709
+    bw.write_bits(1, 8)      # transfer_characteristics = BT.709
+    bw.write_bits(1, 8)      # matrix_coefficients = BT.709
+    bw.write_bit(0)          # chroma_loc_info_present_flag
+    bw.write_bit(0)          # timing_info_present_flag
+    bw.write_bit(0)          # nal_hrd_parameters_present_flag
+    bw.write_bit(0)          # vcl_hrd_parameters_present_flag
+    bw.write_bit(0)          # pic_struct_present_flag
+    bw.write_bit(0)          # bitstream_restriction_flag
+    bw.finish_rbsp()
+    return bw.to_nalu(UInt8(0x67))
+
+
+def encode_h264_pps() -> List[UInt8]:
+    """Encode Constrained-Baseline CAVLC H.264 PPS NALU (`nal_unit_type=8`)."""
+    var bw = _H264BitWriter(32)
+    bw.write_ue(0)   # pic_parameter_set_id
+    bw.write_ue(0)   # seq_parameter_set_id
+    bw.write_bit(0)  # entropy_coding_mode_flag = 0 (CAVLC)
+    bw.write_bit(0)  # bottom_field_pic_order_in_frame_present_flag
+    bw.write_ue(0)   # num_slice_groups_minus1
+    bw.write_ue(0)   # num_ref_idx_l0_default_active_minus1
+    bw.write_ue(0)   # num_ref_idx_l1_default_active_minus1
+    bw.write_bit(0)  # weighted_pred_flag
+    bw.write_bits(0, 2)  # weighted_bipred_idc
+    bw.write_se(0)   # pic_init_qp_minus26
+    bw.write_se(0)   # pic_init_qs_minus26
+    bw.write_se(0)   # chroma_qp_index_offset
+    bw.write_bit(0)  # deblocking_filter_control_present_flag
+    bw.write_bit(0)  # constrained_intra_pred_flag
+    bw.write_bit(0)  # redundant_pic_cnt_present_flag
+    bw.finish_rbsp()
+    return bw.to_nalu(UInt8(0x68))
+
+
+def _argb_to_bt709_yuv420(
+    pixels: List[UInt32], width: Int, height: Int
+) -> Tuple[List[UInt8], List[UInt8], List[UInt8]]:
+    """Convert ARGB frame to BT.709 limited-range 4:2:0 macroblock-padded planes (Y, Cb, Cr)."""
+    var w = max(2, width & (~1))
+    var h = max(2, height & (~1))
+    var mb_w = (w + 15) // 16
+    var mb_h = (h + 15) // 16
+    var pw = mb_w * 16
+    var ph = mb_h * 16
+    var cw = pw // 2
+    var ch = ph // 2
+    var y_plane = List[UInt8](length=pw * ph, fill=UInt8(16))
+    var cb_plane = List[UInt8](length=cw * ch, fill=UInt8(128))
+    var cr_plane = List[UInt8](length=cw * ch, fill=UInt8(128))
+
+    for y in range(ph):
+        var sy = min(height - 1, y)
+        for x in range(pw):
+            var sx = min(width - 1, x)
+            var p = pixels[sy * width + sx]
+            var r = Float32(Int((p >> UInt32(16)) & UInt32(0xFF)))
+            var g = Float32(Int((p >> UInt32(8)) & UInt32(0xFF)))
+            var b = Float32(Int(p & UInt32(0xFF)))
+            # BT.709 studio-range Y in [16..235]
+            var yv = Float32(16.0) + Float32(0.182586) * r + Float32(0.614231) * g + Float32(0.062007) * b
+            y_plane[y * pw + x] = UInt8(max(16, min(235, Int(yv + Float32(0.5)))))
+
+    for cy in range(ch):
+        var sy = min(height - 1, cy * 2)
+        for cx in range(cw):
+            var sx = min(width - 1, cx * 2)
+            var r_s = Float32(0.0); var g_s = Float32(0.0); var b_s = Float32(0.0)
+            for dy in range(2):
+                var py = min(height - 1, sy + dy)
+                for dx in range(2):
+                    var px = min(width - 1, sx + dx)
+                    var p = pixels[py * width + px]
+                    r_s += Float32(Int((p >> UInt32(16)) & UInt32(0xFF)))
+                    g_s += Float32(Int((p >> UInt32(8)) & UInt32(0xFF)))
+                    b_s += Float32(Int(p & UInt32(0xFF)))
+            var r = r_s * Float32(0.25); var g = g_s * Float32(0.25); var b = b_s * Float32(0.25)
+            var cb = Float32(128.0) - Float32(0.100644) * r - Float32(0.338572) * g + Float32(0.439216) * b
+            var cr = Float32(128.0) + Float32(0.439216) * r - Float32(0.398942) * g - Float32(0.040274) * b
+            cb_plane[cy * cw + cx] = UInt8(max(16, min(240, Int(cb + Float32(0.5)))))
+            cr_plane[cy * cw + cx] = UInt8(max(16, min(240, Int(cr + Float32(0.5)))))
+    return (y_plane^, cb_plane^, cr_plane^)
+
+
+def _emit_ipcm_macroblock(
+    mut bw: _H264BitWriter,
+    mb_x: Int,
+    mb_y: Int,
+    pw: Int,
+    cw: Int,
+    y_plane: List[UInt8],
+    cb_plane: List[UInt8],
+    cr_plane: List[UInt8],
+):
+    bw.align_zero()
+    var y0 = mb_y * 16
+    var x0 = mb_x * 16
+    for r in range(16):
+        var row = (y0 + r) * pw + x0
+        for c in range(16):
+            bw.write_raw_byte_aligned(y_plane[row + c])
+    var cy0 = mb_y * 8
+    var cx0 = mb_x * 8
+    for r in range(8):
+        var row = (cy0 + r) * cw + cx0
+        for c in range(8):
+            bw.write_raw_byte_aligned(cb_plane[row + c])
+    for r in range(8):
+        var row = (cy0 + r) * cw + cx0
+        for c in range(8):
+            bw.write_raw_byte_aligned(cr_plane[row + c])
+
+
+def encode_h264_idr_frame(
+    y_plane: List[UInt8],
+    cb_plane: List[UInt8],
+    cr_plane: List[UInt8],
+    width: Int,
+    height: Int,
+    idr_pic_id: Int = 0,
+) -> List[UInt8]:
+    """Encode an IDR I-slice (`nal_unit_type=5`, I_PCM macroblocks) with 4-byte AVCC length prefix."""
+    var w = max(2, width & (~1))
+    var h = max(2, height & (~1))
+    var mb_w = (w + 15) // 16
+    var mb_h = (h + 15) // 16
+    var pw = mb_w * 16
+    var cw = pw // 2
+    var bw = _H264BitWriter(mb_w * mb_h * 392 + 32)
+    bw.write_ue(0)                 # first_mb_in_slice
+    bw.write_ue(7)                 # slice_type = 7 (All-I)
+    bw.write_ue(0)                 # pic_parameter_set_id
+    bw.write_bits(0, 4)            # frame_num = 0 for IDR
+    bw.write_ue(idr_pic_id & 15)   # idr_pic_id
+    bw.write_bit(0)                # no_output_of_prior_pics_flag
+    bw.write_bit(0)                # long_term_reference_flag
+    bw.write_se(0)                 # slice_qp_delta
+    for mby in range(mb_h):
+        for mbx in range(mb_w):
+            bw.write_ue(25)        # I_PCM in I-slice
+            _emit_ipcm_macroblock(bw, mbx, mby, pw, cw, y_plane, cb_plane, cr_plane)
+    bw.finish_rbsp()
+    var nalu = bw.to_nalu(UInt8(0x65))
+    var sample = List[UInt8](capacity=4 + len(nalu))
+    _append_be32(sample, len(nalu))
+    for i in range(len(nalu)):
+        sample.append(nalu[i])
+    return sample^
+
+
+def encode_h264_p_frame(
+    y_plane: List[UInt8],
+    cb_plane: List[UInt8],
+    cr_plane: List[UInt8],
+    prev_y: List[UInt8],
+    width: Int,
+    height: Int,
+    frame_num: Int,
+    skip_sad_thresh: Int = 64,
+) -> List[UInt8]:
+    """Encode an Inter P-slice (`nal_unit_type=1`) using `P_Skip` for static macroblocks and `I_PCM` for changed ones."""
+    var w = max(2, width & (~1))
+    var h = max(2, height & (~1))
+    var mb_w = (w + 15) // 16
+    var mb_h = (h + 15) // 16
+    var pw = mb_w * 16
+    var cw = pw // 2
+    var bw = _H264BitWriter(mb_w * mb_h * 64 + 32)
+    bw.write_ue(0)                 # first_mb_in_slice
+    bw.write_ue(5)                 # slice_type = 5 (All-P)
+    bw.write_ue(0)                 # pic_parameter_set_id
+    bw.write_bits(frame_num & 15, 4)
+    bw.write_bit(0)                # num_ref_idx_active_override_flag
+    bw.write_bit(0)                # ref_pic_list_modification_flag_l0
+    bw.write_bit(0)                # adaptive_ref_pic_marking_mode_flag
+    bw.write_se(0)                 # slice_qp_delta
+
+    var skip_run = 0
+    for mby in range(mb_h):
+        for mbx in range(mb_w):
+            var sad = 0
+            var y0 = mby * 16
+            var x0 = mbx * 16
+            for r in range(16):
+                var row = (y0 + r) * pw + x0
+                for c in range(16):
+                    var d = Int(y_plane[row + c]) - Int(prev_y[row + c])
+                    sad += d if d >= 0 else -d
+            if sad <= skip_sad_thresh:
+                skip_run += 1
+            else:
+                bw.write_ue(skip_run)
+                skip_run = 0
+                bw.write_ue(30)    # I_PCM in P-slice (5 + 25)
+                _emit_ipcm_macroblock(bw, mbx, mby, pw, cw, y_plane, cb_plane, cr_plane)
+    if skip_run > 0:
+        bw.write_ue(skip_run)
+    bw.finish_rbsp()
+    var nalu = bw.to_nalu(UInt8(0x41))
+    var sample = List[UInt8](capacity=4 + len(nalu))
+    _append_be32(sample, len(nalu))
+    for i in range(len(nalu)):
+        sample.append(nalu[i])
+    return sample^
+
+
+def _encode_alac_uncompressed_frame(pcm_i16: List[Int16], offset: Int, count: Int) -> List[UInt8]:
+    """Encode one Apple Lossless (`alac`) uncompressed mono 16-bit PCM frame (valid ALAC escape mode)."""
+    # ALAC SCE (Single Channel Element): 3-bit tag=0, 4-bit elem_inst=0, 12-bit unused=0,
+    # 1-bit has_size=1, 2-bit unused_bytes=0, 1-bit is_uncompressed=1, 32-bit sample_count,
+    # followed by big-endian 16-bit PCM samples + 3-bit END tag (7).
+    var bw = _H264BitWriter(count * 2 + 16)
+    bw.write_bits(0, 3)      # ID_SCE (mono)
+    bw.write_bits(0, 4)      # element_instance_tag
+    bw.write_bits(0, 12)     # unused
+    bw.write_bit(1)          # has_size = 1
+    bw.write_bits(0, 2)      # wasted_bytes = 0
+    bw.write_bit(1)          # is_not_compressed = 1
+    bw.write_bits(count, 32)
+    for i in range(count):
+        var s = Int(pcm_i16[offset + i]) if offset + i < len(pcm_i16) else 0
+        bw.write_bits(s & 0xFFFF, 16)
+    bw.write_bits(7, 3)      # ID_END
+    bw.align_zero()
+    return bw.raw.copy()
+
+
+def _append_be64(mut out: List[UInt8], v: Int):
+    var u = UInt64(v)
+    for s in range(7, -1, -1):
+        out.append(UInt8((u >> UInt64(s * 8)) & UInt64(0xFF)))
+
+
+def _patch_be64(mut out: List[UInt8], offset: Int, v: Int):
+    var u = UInt64(v)
+    for s in range(8):
+        out[offset + s] = UInt8((u >> UInt64((7 - s) * 8)) & UInt64(0xFF))
+
+
+def mux_mp4_avc1_frames(
+    frames_argb: List[List[UInt8]],
+    sync_samples: List[Int],
+    sps: List[UInt8],
+    pps: List[UInt8],
+    width: Int,
+    height: Int,
+    fps: Int = 30,
+    audio_pcm_i16: List[Int16] = List[Int16](),
+    audio_sample_rate: Int = 44100,
+    use_co64: Bool = False,
+) -> List[UInt8]:
+    """Mux pre-encoded H.264/AVC AVCC samples into an ISO BMFF `.mp4` with `avc1`/`avcC`,
+    `colr` BT.709, `stss`, optional `co64`, and optional `soun` ALAC audio track."""
+    var empty = List[UInt8]()
+    var w = width & (~1)
+    var h = height & (~1)
+    var n_frames = len(frames_argb)
+    if n_frames == 0 or w < 2 or h < 2 or len(sps) == 0 or len(pps) == 0:
+        return empty^
+
+    var safe_fps = max(1, min(1000000, fps))
+    var timescale = safe_fps * 1000
+    var duration = n_frames * 1000
+
+    # Prepare optional ALAC audio packets (1024 samples per packet)
+    var has_audio = len(audio_pcm_i16) > 0 and audio_sample_rate > 0
+    var audio_packets = List[List[UInt8]]()
+    var audio_sample_counts = List[Int]()
+    var audio_total_samples = 0
+    if has_audio:
+        var pkt_sz = 1024
+        var off = 0
+        while off < len(audio_pcm_i16):
+            var cnt = min(pkt_sz, len(audio_pcm_i16) - off)
+            audio_packets.append(_encode_alac_uncompressed_frame(audio_pcm_i16, off, cnt))
+            audio_sample_counts.append(cnt)
+            audio_total_samples += cnt
+            off += cnt
+
+    var out = List[UInt8]()
+
+    # 1. `ftyp` with `avc1` compatible brand
+    var ftyp = _begin_box(out, "ftyp")
+    _append_tag(out, "isom")
+    _append_be32(out, 0x00000200)
+    _append_tag(out, "isom")
+    _append_tag(out, "iso2")
+    _append_tag(out, "avc1")
+    _append_tag(out, "mp41")
+    _end_box(out, ftyp)
+
+    # 2. `moov`
+    var moov = _begin_box(out, "moov")
+
+    var mvhd = _begin_full_box(out, "mvhd", 0, 0)
+    _append_be32(out, 0); _append_be32(out, 0)
+    _append_be32(out, timescale)
+    _append_be32(out, duration)
+    _append_be32(out, 0x00010000)
+    _append_be16(out, 0x0100)
+    _append_zeros(out, 10)
+    _append_identity_matrix(out)
+    _append_zeros(out, 24)
+    _append_be32(out, 3 if has_audio else 2)  # next_track_ID
+    _end_box(out, mvhd)
+
+    # Video `trak` (`avc1` + `avcC` + `colr` BT.709 + `stss` + `stco`/`co64`)
+    var vtrak = _begin_box(out, "trak")
+    var vtkhd = _begin_full_box(out, "tkhd", 0, 3)
+    _append_be32(out, 0); _append_be32(out, 0)
+    _append_be32(out, 1)  # track_id = 1
+    _append_be32(out, 0)
+    _append_be32(out, duration)
+    _append_zeros(out, 8)
+    _append_be16(out, 0); _append_be16(out, 0); _append_be16(out, 0); _append_be16(out, 0)
+    _append_identity_matrix(out)
+    _append_be32(out, w << 16)
+    _append_be32(out, h << 16)
+    _end_box(out, vtkhd)
+
+    var vmdia = _begin_box(out, "mdia")
+    var vmdhd = _begin_full_box(out, "mdhd", 0, 0)
+    _append_be32(out, 0); _append_be32(out, 0)
+    _append_be32(out, timescale)
+    _append_be32(out, duration)
+    _append_be16(out, 0x55C4); _append_be16(out, 0)
+    _end_box(out, vmdhd)
+
+    var vhdlr = _begin_full_box(out, "hdlr", 0, 0)
+    _append_be32(out, 0)
+    _append_tag(out, "vide")
+    _append_zeros(out, 12)
+    _append_tag(out, "Flnt"); out.append(UInt8(0))
+    _end_box(out, vhdlr)
+
+    var vminf = _begin_box(out, "minf")
+    var vmhd = _begin_full_box(out, "vmhd", 0, 1)
+    _append_be16(out, 0); _append_be16(out, 0); _append_be16(out, 0); _append_be16(out, 0)
+    _end_box(out, vmhd)
+
+    var vdinf = _begin_box(out, "dinf")
+    var vdref = _begin_full_box(out, "dref", 0, 0)
+    _append_be32(out, 1)
+    var vurl = _begin_full_box(out, "url ", 0, 1)
+    _end_box(out, vurl)
+    _end_box(out, vdref)
+    _end_box(out, vdinf)
+
+    var vstbl = _begin_box(out, "stbl")
+    var vstsd = _begin_full_box(out, "stsd", 0, 0)
+    _append_be32(out, 1)
+    var avc1 = _begin_box(out, "avc1")
+    _append_zeros(out, 6)
+    _append_be16(out, 1)  # data_reference_index
+    _append_zeros(out, 16)
+    _append_be16(out, w)
+    _append_be16(out, h)
+    _append_be32(out, 0x00480000)  # horiz 72 dpi
+    _append_be32(out, 0x00480000)  # vert 72 dpi
+    _append_be32(out, 0)
+    _append_be16(out, 1)           # frame_count
+    _append_zeros(out, 32)         # compressorname
+    _append_be16(out, 0x0018)      # depth = 24
+    _append_be16(out, 0xFFFF)      # pre_defined = -1
+
+    # `avcC` decoder configuration record
+    var avcc = _begin_box(out, "avcC")
+    out.append(UInt8(1))           # configurationVersion
+    out.append(sps[1] if len(sps) > 1 else UInt8(66))
+    out.append(sps[2] if len(sps) > 2 else UInt8(0xC0))
+    out.append(sps[3] if len(sps) > 3 else UInt8(31))
+    out.append(UInt8(0xFF))        # lengthSizeMinusOne = 3 (4-byte NAL lengths)
+    out.append(UInt8(0xE1))        # numOfSequenceParameterSets = 1
+    _append_be16(out, len(sps))
+    for i in range(len(sps)):
+        out.append(sps[i])
+    out.append(UInt8(1))           # numOfPictureParameterSets = 1
+    _append_be16(out, len(pps))
+    for i in range(len(pps)):
+        out.append(pps[i])
+    _end_box(out, avcc)
+
+    # `colr` BT.709 color signaling (`nclx`, primaries=1, transfer=1, matrix=1, full_range=0)
+    var colr = _begin_box(out, "colr")
+    _append_tag(out, "nclx")
+    _append_be16(out, 1)
+    _append_be16(out, 1)
+    _append_be16(out, 1)
+    out.append(UInt8(0))
+    _end_box(out, colr)
+
+    _end_box(out, avc1)
+    _end_box(out, vstsd)
+
+    var vstts = _begin_full_box(out, "stts", 0, 0)
+    _append_be32(out, 1)
+    _append_be32(out, n_frames)
+    _append_be32(out, 1000)
+    _end_box(out, vstts)
+
+    # `stss` sync sample table (1-based IDR frame indices)
+    var vstss = _begin_full_box(out, "stss", 0, 0)
+    var n_sync = len(sync_samples) if len(sync_samples) > 0 else 1
+    _append_be32(out, n_sync)
+    if len(sync_samples) > 0:
+        for i in range(len(sync_samples)):
+            _append_be32(out, sync_samples[i])
+    else:
+        _append_be32(out, 1)
+    _end_box(out, vstss)
+
+    var vstsc = _begin_full_box(out, "stsc", 0, 0)
+    _append_be32(out, 1)
+    _append_be32(out, 1)
+    _append_be32(out, n_frames)
+    _append_be32(out, 1)
+    _end_box(out, vstsc)
+
+    var vstsz = _begin_full_box(out, "stsz", 0, 0)
+    _append_be32(out, 0)
+    _append_be32(out, n_frames)
+    for i in range(n_frames):
+        _append_be32(out, len(frames_argb[i]))
+    _end_box(out, vstsz)
+
+    var v_chunk_patch_pos: Int
+    if use_co64:
+        var vco64 = _begin_full_box(out, "co64", 0, 0)
+        _append_be32(out, 1)
+        v_chunk_patch_pos = len(out)
+        _append_be64(out, 0)
+        _end_box(out, vco64)
+    else:
+        var vstco = _begin_full_box(out, "stco", 0, 0)
+        _append_be32(out, 1)
+        v_chunk_patch_pos = len(out)
+        _append_be32(out, 0)
+        _end_box(out, vstco)
+
+    _end_box(out, vstbl)
+    _end_box(out, vminf)
+    _end_box(out, vmdia)
+    _end_box(out, vtrak)
+
+    # Optional `soun` Audio Track (ALAC lossless PCM)
+    var a_chunk_patch_pos = -1
+    if has_audio:
+        var atrak = _begin_box(out, "trak")
+        var atkhd = _begin_full_box(out, "tkhd", 0, 3)
+        _append_be32(out, 0); _append_be32(out, 0)
+        _append_be32(out, 2)  # track_id = 2
+        _append_be32(out, 0)
+        _append_be32(out, duration)
+        _append_zeros(out, 8)
+        _append_be16(out, 0); _append_be16(out, 1); _append_be16(out, 0x0100); _append_be16(out, 0)
+        _append_identity_matrix(out)
+        _append_be32(out, 0); _append_be32(out, 0)
+        _end_box(out, atkhd)
+
+        var amdia = _begin_box(out, "mdia")
+        var amdhd = _begin_full_box(out, "mdhd", 0, 0)
+        _append_be32(out, 0); _append_be32(out, 0)
+        _append_be32(out, audio_sample_rate)
+        _append_be32(out, audio_total_samples)
+        _append_be16(out, 0x55C4); _append_be16(out, 0)
+        _end_box(out, amdhd)
+
+        var ahdlr = _begin_full_box(out, "hdlr", 0, 0)
+        _append_be32(out, 0)
+        _append_tag(out, "soun")
+        _append_zeros(out, 12)
+        _append_tag(out, "Snd "); out.append(UInt8(0))
+        _end_box(out, ahdlr)
+
+        var aminf = _begin_box(out, "minf")
+        var smhd = _begin_full_box(out, "smhd", 0, 0)
+        _append_be16(out, 0); _append_be16(out, 0)
+        _end_box(out, smhd)
+
+        var adinf = _begin_box(out, "dinf")
+        var adref = _begin_full_box(out, "dref", 0, 0)
+        _append_be32(out, 1)
+        var aurl = _begin_full_box(out, "url ", 0, 1)
+        _end_box(out, aurl)
+        _end_box(out, adref)
+        _end_box(out, adinf)
+
+        var astbl = _begin_box(out, "stbl")
+        var astsd = _begin_full_box(out, "stsd", 0, 0)
+        _append_be32(out, 1)
+        var alac_entry = _begin_box(out, "alac")
+        _append_zeros(out, 6)
+        _append_be16(out, 1)
+        _append_zeros(out, 8)
+        _append_be16(out, 1)                   # channelcount = 1 (mono)
+        _append_be16(out, 16)                  # samplesize = 16
+        _append_be16(out, 0); _append_be16(out, 0)
+        _append_be32(out, audio_sample_rate << 16)
+        # ALACSpecificConfig box (`alac`, 36 bytes total)
+        var alac_cfg = _begin_full_box(out, "alac", 0, 0)
+        _append_be32(out, 1024)                # frameLength
+        out.append(UInt8(0))                   # compatibleVersion
+        out.append(UInt8(16))                  # bitDepth
+        out.append(UInt8(40)); out.append(UInt8(10)); out.append(UInt8(14))  # pb, mb, kb
+        out.append(UInt8(1))                   # numChannels
+        _append_be16(out, 255)                 # maxRun
+        _append_be32(out, 4096)                # maxFrameBytes
+        _append_be32(out, audio_sample_rate * 16)  # avgBitRate
+        _append_be32(out, audio_sample_rate)   # sampleRate
+        _end_box(out, alac_cfg)
+        _end_box(out, alac_entry)
+        _end_box(out, astsd)
+
+        var astts = _begin_full_box(out, "stts", 0, 0)
+        _append_be32(out, len(audio_sample_counts))
+        for i in range(len(audio_sample_counts)):
+            _append_be32(out, 1)
+            _append_be32(out, audio_sample_counts[i])
+        _end_box(out, astts)
+
+        var astsc = _begin_full_box(out, "stsc", 0, 0)
+        _append_be32(out, 1)
+        _append_be32(out, 1)
+        _append_be32(out, len(audio_packets))
+        _append_be32(out, 1)
+        _end_box(out, astsc)
+
+        var astsz = _begin_full_box(out, "stsz", 0, 0)
+        _append_be32(out, 0)
+        _append_be32(out, len(audio_packets))
+        for i in range(len(audio_packets)):
+            _append_be32(out, len(audio_packets[i]))
+        _end_box(out, astsz)
+
+        if use_co64:
+            var aco64 = _begin_full_box(out, "co64", 0, 0)
+            _append_be32(out, 1)
+            a_chunk_patch_pos = len(out)
+            _append_be64(out, 0)
+            _end_box(out, aco64)
+        else:
+            var astco = _begin_full_box(out, "stco", 0, 0)
+            _append_be32(out, 1)
+            a_chunk_patch_pos = len(out)
+            _append_be32(out, 0)
+            _end_box(out, astco)
+
+        _end_box(out, astbl)
+        _end_box(out, aminf)
+        _end_box(out, amdia)
+        _end_box(out, atrak)
+
+    _end_box(out, moov)
+
+    # 3. `mdat` containing video chunk followed by optional audio chunk
+    var mdat = _begin_box(out, "mdat")
+    var v_data_off = len(out)
+    if use_co64:
+        _patch_be64(out, v_chunk_patch_pos, v_data_off)
+    else:
+        _patch_be32(out, v_chunk_patch_pos, v_data_off)
+    for fi in range(n_frames):
+        for j in range(len(frames_argb[fi])):
+            out.append(frames_argb[fi][j])
+    if has_audio and a_chunk_patch_pos >= 0:
+        var a_data_off = len(out)
+        if use_co64:
+            _patch_be64(out, a_chunk_patch_pos, a_data_off)
+        else:
+            _patch_be32(out, a_chunk_patch_pos, a_data_off)
+        for pi in range(len(audio_packets)):
+            for j in range(len(audio_packets[pi])):
+                out.append(audio_packets[pi][j])
+    _end_box(out, mdat)
+    return out^
+
+
+def encode_mp4_avc1_bytes(
+    frames: List[List[UInt32]],
+    width: Int,
+    height: Int,
+    fps: Int = 30,
+    keyframe_interval: Int = 30,
+    audio_pcm_i16: List[Int16] = List[Int16](),
+    audio_sample_rate: Int = 44100,
+    use_co64: Bool = False,
+) -> List[UInt8]:
+    """Encode ARGB frames into a Constrained-Baseline H.264/AVC (`avc1`/`avcC`) BT.709 A/V `.mp4`."""
+    var n = len(frames)
+    if n == 0 or width < 2 or height < 2:
+        return List[UInt8]()
+    var sps = encode_h264_sps(width, height)
+    var pps = encode_h264_pps()
+    var samples = List[List[UInt8]](capacity=n)
+    var syncs = List[Int]()
+    var prev_y = List[UInt8]()
+    var gop = max(1, keyframe_interval)
+    var idr_cnt = 0
+
+    for fi in range(n):
+        var yuv = _argb_to_bt709_yuv420(frames[fi], width, height)
+        var is_idr = (fi == 0) or ((fi % gop) == 0)
+        if is_idr:
+            samples.append(encode_h264_idr_frame(yuv[0], yuv[1], yuv[2], width, height, idr_cnt))
+            syncs.append(fi + 1)
+            idr_cnt += 1
+        else:
+            samples.append(encode_h264_p_frame(yuv[0], yuv[1], yuv[2], prev_y, width, height, fi % gop))
+        prev_y = yuv[0].copy()
+
+    return mux_mp4_avc1_frames(samples, syncs, sps, pps, width, height, fps, audio_pcm_i16, audio_sample_rate, use_co64)
+
+
+def write_mp4_avc1_video(
+    path: String,
+    frames: List[List[UInt32]],
+    width: Int,
+    height: Int,
+    fps: Int = 30,
+    audio_pcm_i16: List[Int16] = List[Int16](),
+    audio_sample_rate: Int = 44100,
+    use_co64: Bool = False,
+) -> Tuple[Bool, Int]:
+    """Encode and durably write a browser-universal H.264/AVC (`avc1`) A/V `.mp4`."""
+    var buf = encode_mp4_avc1_bytes(frames, width, height, fps, 30, audio_pcm_i16, audio_sample_rate, use_co64)
+    return write_mp4_bytes_durable(path, buf)

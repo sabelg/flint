@@ -9,7 +9,16 @@ from std.collections import Dict, List
 from std.math import abs, round
 
 from flint.core.math import Vec3
-from flint.procedural.brep import BRepSolid
+from flint.procedural.brep import (
+    BRepSolid,
+    EDGE_ARC,
+    EDGE_CIRCLE,
+    SURFACE_CONE,
+    SURFACE_CYLINDER,
+    SURFACE_PLANE,
+    SURFACE_SPHERE,
+    Vec3d,
+)
 from flint.procedural.brep_query import brep_validate
 
 comptime STEP_UNIT_MM: Int = 0
@@ -88,14 +97,17 @@ def _step_f6(v: Float64) -> String:
     return ("-" if neg else "") + String(whole) + "." + fs
 
 
-def _convert_pt(p: Vec3, scale: Float64, z_up: Bool) -> Tuple[Float64, Float64, Float64]:
-    var x = Float64(p.x) * scale
-    var y = Float64(p.y) * scale
-    var z = Float64(p.z) * scale
+def _convert_pt_f64(p: Vec3d, scale: Float64, z_up: Bool) -> Tuple[Float64, Float64, Float64]:
+    var x = p.x * scale
+    var y = p.y * scale
+    var z = p.z * scale
     if z_up:
-        # Flint Y-up (X right, Y up, Z forward) -> CAD Z-up (X right, Y=-Z, Z=Y)
         return (x, -z, y)
     return (x, y, z)
+
+
+def _convert_pt(p: Vec3, scale: Float64, z_up: Bool) -> Tuple[Float64, Float64, Float64]:
+    return _convert_pt_f64(Vec3d.from_vec3(p), scale, z_up)
 
 
 def _convert_dir(d: Vec3, z_up: Bool) -> Tuple[Float64, Float64, Float64]:
@@ -165,11 +177,11 @@ def export_brep_step(
     lines.append("#17=AXIS2_PLACEMENT_3D('',#14,#15,#16);")
     var next_id = 18
 
-    # 1. Vertices -> CARTESIAN_POINT + VERTEX_POINT
+    # 1. Vertices -> CARTESIAN_POINT (precision Float64) + VERTEX_POINT
     var vert_cp_id = List[Int]()
     var vert_vp_id = List[Int]()
     for vi in range(len(solid.vertices)):
-        var cp = _convert_pt(solid.vertices[vi], scale, z_up)
+        var cp = _convert_pt_f64(solid.vertex_f64(vi), scale, z_up)
         var cid = next_id; next_id += 1
         lines.append("#" + String(cid) + "=CARTESIAN_POINT('',(" + _step_f6(cp[0]) + "," + _step_f6(cp[1]) + "," + _step_f6(cp[2]) + "));")
         var vid = next_id; next_id += 1
@@ -177,6 +189,24 @@ def export_brep_step(
         vert_cp_id.append(cid)
         vert_vp_id.append(vid)
     rep.vertex_count = len(solid.vertices)
+
+    # 1b. Analytic CIRCLE / ARC reference curves from `solid.edge_curves`
+    for eci in range(len(solid.edge_curves)):
+        ref ec = solid.edge_curves[eci]
+        if ec.kind == EDGE_CIRCLE or ec.kind == EDGE_ARC:
+            var cc = _convert_pt_f64(ec.center, scale, z_up)
+            var ca = _convert_dir(ec.axis.to_vec3(), z_up)
+            var rx = _convert_dir(Vec3(1.0, 0.0, 0.0) if abs(ec.axis.x) < 0.9 else Vec3(0.0, 0.0, 1.0), z_up)
+            var c_pt = next_id; next_id += 1
+            lines.append("#" + String(c_pt) + "=CARTESIAN_POINT('',(" + _step_f6(cc[0]) + "," + _step_f6(cc[1]) + "," + _step_f6(cc[2]) + "));")
+            var c_ax = next_id; next_id += 1
+            lines.append("#" + String(c_ax) + "=DIRECTION('',(" + _step_f6(ca[0]) + "," + _step_f6(ca[1]) + "," + _step_f6(ca[2]) + "));")
+            var c_rx = next_id; next_id += 1
+            lines.append("#" + String(c_rx) + "=DIRECTION('',(" + _step_f6(rx[0]) + "," + _step_f6(rx[1]) + "," + _step_f6(rx[2]) + "));")
+            var c_pl = next_id; next_id += 1
+            lines.append("#" + String(c_pl) + "=AXIS2_PLACEMENT_3D('',#" + String(c_pt) + ",#" + String(c_ax) + ",#" + String(c_rx) + ");")
+            var cir_id = next_id; next_id += 1
+            lines.append("#" + String(cir_id) + "=CIRCLE('',#" + String(c_pl) + "," + _step_f6(ec.radius * scale) + ");")
 
     # 2. Unique undirected edges -> DIRECTION + VECTOR + LINE + EDGE_CURVE
     var edge_curve_id = Dict[UInt64, Int]()
@@ -266,18 +296,39 @@ def export_brep_step(
         if len(bound_ids) == 0:
             continue
 
-        # Face plane placement from first outer vertex + face normal + first edge tangent
-        var nd = _convert_dir(f.normal, z_up)
-        var ref_e = solid.vertices[f.outer[1]] - solid.vertices[f.outer[0]]
-        var rd = _convert_dir(ref_e, z_up)
-        var n_id = next_id; next_id += 1
-        lines.append("#" + String(n_id) + "=DIRECTION('',(" + _step_f6(nd[0]) + "," + _step_f6(nd[1]) + "," + _step_f6(nd[2]) + "));")
-        var r_id = next_id; next_id += 1
-        lines.append("#" + String(r_id) + "=DIRECTION('',(" + _step_f6(rd[0]) + "," + _step_f6(rd[1]) + "," + _step_f6(rd[2]) + "));")
-        var ax_id = next_id; next_id += 1
-        lines.append("#" + String(ax_id) + "=AXIS2_PLACEMENT_3D('',#" + String(vert_cp_id[f.outer[0]]) + ",#" + String(n_id) + ",#" + String(r_id) + ");")
-        var pl_id = next_id; next_id += 1
-        lines.append("#" + String(pl_id) + "=PLANE('',#" + String(ax_id) + ");")
+        # Face surface placement: analytic CYLINDRICAL/SPHERICAL/CONICAL_SURFACE or PLANE
+        var surf_id: Int
+        if f.surface.kind != SURFACE_PLANE and f.surface.radius > 1.0e-7:
+            var sp = _convert_pt_f64(f.surface.origin, scale, z_up)
+            var sa = _convert_dir(f.surface.axis.to_vec3(), z_up)
+            var sr = _convert_dir(Vec3(1.0, 0.0, 0.0) if abs(f.surface.axis.x) < 0.9 else Vec3(0.0, 0.0, 1.0), z_up)
+            var sp_id = next_id; next_id += 1
+            lines.append("#" + String(sp_id) + "=CARTESIAN_POINT('',(" + _step_f6(sp[0]) + "," + _step_f6(sp[1]) + "," + _step_f6(sp[2]) + "));")
+            var sa_id = next_id; next_id += 1
+            lines.append("#" + String(sa_id) + "=DIRECTION('',(" + _step_f6(sa[0]) + "," + _step_f6(sa[1]) + "," + _step_f6(sa[2]) + "));")
+            var sr_id = next_id; next_id += 1
+            lines.append("#" + String(sr_id) + "=DIRECTION('',(" + _step_f6(sr[0]) + "," + _step_f6(sr[1]) + "," + _step_f6(sr[2]) + "));")
+            var sax_id = next_id; next_id += 1
+            lines.append("#" + String(sax_id) + "=AXIS2_PLACEMENT_3D('',#" + String(sp_id) + ",#" + String(sa_id) + ",#" + String(sr_id) + ");")
+            surf_id = next_id; next_id += 1
+            if f.surface.kind == SURFACE_CYLINDER:
+                lines.append("#" + String(surf_id) + "=CYLINDRICAL_SURFACE('',#" + String(sax_id) + "," + _step_f6(f.surface.radius * scale) + ");")
+            elif f.surface.kind == SURFACE_SPHERE:
+                lines.append("#" + String(surf_id) + "=SPHERICAL_SURFACE('',#" + String(sax_id) + "," + _step_f6(f.surface.radius * scale) + ");")
+            else:
+                lines.append("#" + String(surf_id) + "=CONICAL_SURFACE('',#" + String(sax_id) + "," + _step_f6(f.surface.radius * scale) + "," + _step_f6(f.surface.half_angle_rad) + ");")
+        else:
+            var nd = _convert_dir(f.normal, z_up)
+            var ref_e = solid.vertices[f.outer[1]] - solid.vertices[f.outer[0]]
+            var rd = _convert_dir(ref_e, z_up)
+            var n_id = next_id; next_id += 1
+            lines.append("#" + String(n_id) + "=DIRECTION('',(" + _step_f6(nd[0]) + "," + _step_f6(nd[1]) + "," + _step_f6(nd[2]) + "));")
+            var r_id = next_id; next_id += 1
+            lines.append("#" + String(r_id) + "=DIRECTION('',(" + _step_f6(rd[0]) + "," + _step_f6(rd[1]) + "," + _step_f6(rd[2]) + "));")
+            var ax_id = next_id; next_id += 1
+            lines.append("#" + String(ax_id) + "=AXIS2_PLACEMENT_3D('',#" + String(vert_cp_id[f.outer[0]]) + ",#" + String(n_id) + ",#" + String(r_id) + ");")
+            surf_id = next_id; next_id += 1
+            lines.append("#" + String(surf_id) + "=PLANE('',#" + String(ax_id) + ");")
 
         var b_refs = String("")
         for bi in range(len(bound_ids)):
@@ -285,7 +336,7 @@ def export_brep_step(
                 b_refs += ","
             b_refs += "#" + String(bound_ids[bi])
         var af_id = next_id; next_id += 1
-        lines.append("#" + String(af_id) + "=ADVANCED_FACE('" + _step_escape(f.tag) + "',(" + b_refs + "),#" + String(pl_id) + ",.T.);")
+        lines.append("#" + String(af_id) + "=ADVANCED_FACE('" + _step_escape(f.tag) + "',(" + b_refs + "),#" + String(surf_id) + ",.T.);")
         adv_face_ids.append(af_id)
         rep.face_count += 1
 
@@ -320,3 +371,112 @@ def export_brep_step(
         out += lines[i] + "\n"
     out += "ENDSEC;\nEND-ISO-10303-21;\n"
     return (out^, rep^)
+
+
+def export_brep_assembly_step(
+    solids: List[BRepSolid],
+    assembly_name: String = "FlintAssembly",
+    cfg: StepExportConfig = StepExportConfig(),
+) -> String:
+    """Export a multi-body STEP AP214 assembly using `NEXT_ASSEMBLY_USAGE_OCCURRENCE`."""
+    var aname = _step_escape(assembly_name)
+    var scale = 1000.0 if cfg.units == STEP_UNIT_MM else 1.0
+    var z_up = cfg.up_axis == STEP_UP_Z
+    var lines = List[String]()
+    lines.append("#1=APPLICATION_CONTEXT('automotive design');")
+    lines.append("#2=APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#1);")
+    lines.append("#3=PRODUCT_CONTEXT('',#1,'mechanical');")
+    lines.append("#4=PRODUCT('" + aname + "','" + aname + "','',(#3));")
+    lines.append("#5=PRODUCT_DEFINITION_FORMATION('','',#4);")
+    lines.append("#6=PRODUCT_DEFINITION_CONTEXT('part definition',#1,'design');")
+    lines.append("#7=PRODUCT_DEFINITION('assembly','',#5,#6);")
+    if cfg.units == STEP_UNIT_MM:
+        lines.append("#8=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));")
+    else:
+        lines.append("#8=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT($,.METRE.));")
+    var next_id = 9
+
+    for si in range(len(solids)):
+        ref s = solids[si]
+        var pname = _step_escape(s.name if s.name.byte_length() > 0 else "Body_" + String(si))
+        var prod_id = next_id; next_id += 1
+        lines.append("#" + String(prod_id) + "=PRODUCT('" + pname + "','" + pname + "','',(#3));")
+        var pdf_id = next_id; next_id += 1
+        lines.append("#" + String(pdf_id) + "=PRODUCT_DEFINITION_FORMATION('','',#" + String(prod_id) + ");")
+        var pd_id = next_id; next_id += 1
+        lines.append("#" + String(pd_id) + "=PRODUCT_DEFINITION('design','',#" + String(pdf_id) + ",#6);")
+        var nauo_id = next_id; next_id += 1
+        lines.append("#" + String(nauo_id) + "=NEXT_ASSEMBLY_USAGE_OCCURRENCE('occ_" + String(si) + "','" + pname + "','',#7,#" + String(pd_id) + ",$);")
+
+        # Emit each solid's vertices & faces inline
+        var vcp = List[Int]()
+        var vvp = List[Int]()
+        for vi in range(len(s.vertices)):
+            var cp = _convert_pt_f64(s.vertex_f64(vi), scale, z_up)
+            var cid = next_id; next_id += 1
+            lines.append("#" + String(cid) + "=CARTESIAN_POINT('',(" + _step_f6(cp[0]) + "," + _step_f6(cp[1]) + "," + _step_f6(cp[2]) + "));")
+            var vid = next_id; next_id += 1
+            lines.append("#" + String(vid) + "=VERTEX_POINT('',#" + String(cid) + ");")
+            vcp.append(cid); vvp.append(vid)
+        var afs = List[Int]()
+        for fi in range(len(s.faces)):
+            ref f = s.faces[fi]
+            if len(f.outer) < 3:
+                continue
+            var oe_refs = String("")
+            var m = len(f.outer)
+            for k in range(m):
+                var a = f.outer[k]; var b = f.outer[(k + 1) % m]
+                var dd = _convert_dir(s.vertices[b] - s.vertices[a], z_up)
+                var d_id = next_id; next_id += 1
+                lines.append("#" + String(d_id) + "=DIRECTION('',(" + _step_f6(dd[0]) + "," + _step_f6(dd[1]) + "," + _step_f6(dd[2]) + "));")
+                var vc_id = next_id; next_id += 1
+                lines.append("#" + String(vc_id) + "=VECTOR('',#" + String(d_id) + ",1.0);")
+                var ln_id = next_id; next_id += 1
+                lines.append("#" + String(ln_id) + "=LINE('',#" + String(vcp[a]) + ",#" + String(vc_id) + ");")
+                var ec_id = next_id; next_id += 1
+                lines.append("#" + String(ec_id) + "=EDGE_CURVE('',#" + String(vvp[a]) + ",#" + String(vvp[b]) + ",#" + String(ln_id) + ",.T.);")
+                var oe_id = next_id; next_id += 1
+                lines.append("#" + String(oe_id) + "=ORIENTED_EDGE('',*,*,#" + String(ec_id) + ",.T.);")
+                if k > 0:
+                    oe_refs += ","
+                oe_refs += "#" + String(oe_id)
+            var el_id = next_id; next_id += 1
+            lines.append("#" + String(el_id) + "=EDGE_LOOP('',(" + oe_refs + "));")
+            var fb_id = next_id; next_id += 1
+            lines.append("#" + String(fb_id) + "=FACE_OUTER_BOUND('',#" + String(el_id) + ",.T.);")
+            var nd = _convert_dir(f.normal, z_up)
+            var n_id = next_id; next_id += 1
+            lines.append("#" + String(n_id) + "=DIRECTION('',(" + _step_f6(nd[0]) + "," + _step_f6(nd[1]) + "," + _step_f6(nd[2]) + "));")
+            var rd = _convert_dir(s.vertices[f.outer[1]] - s.vertices[f.outer[0]], z_up)
+            var r_id = next_id; next_id += 1
+            lines.append("#" + String(r_id) + "=DIRECTION('',(" + _step_f6(rd[0]) + "," + _step_f6(rd[1]) + "," + _step_f6(rd[2]) + "));")
+            var ax_id = next_id; next_id += 1
+            lines.append("#" + String(ax_id) + "=AXIS2_PLACEMENT_3D('',#" + String(vcp[f.outer[0]]) + ",#" + String(n_id) + ",#" + String(r_id) + ");")
+            var surf_id = next_id; next_id += 1
+            if f.surface.kind == SURFACE_CYLINDER and f.surface.radius > 1.0e-7:
+                lines.append("#" + String(surf_id) + "=CYLINDRICAL_SURFACE('',#" + String(ax_id) + "," + _step_f6(f.surface.radius * scale) + ");")
+            else:
+                lines.append("#" + String(surf_id) + "=PLANE('',#" + String(ax_id) + ");")
+            var af_id = next_id; next_id += 1
+            lines.append("#" + String(af_id) + "=ADVANCED_FACE('" + _step_escape(f.tag) + "',(#" + String(fb_id) + "),#" + String(surf_id) + ",.T.);")
+            afs.append(af_id)
+        var f_refs = String("")
+        for i in range(len(afs)):
+            if i > 0:
+                f_refs += ","
+            f_refs += "#" + String(afs[i])
+        var sh_id = next_id; next_id += 1
+        lines.append("#" + String(sh_id) + "=CLOSED_SHELL('',(" + f_refs + "));")
+        var msb_id = next_id; next_id += 1
+        lines.append("#" + String(msb_id) + "=MANIFOLD_SOLID_BREP('" + pname + "',#" + String(sh_id) + ");")
+
+    var out = String(
+        "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('Flint Engine v6 Assembly STEP Export'),'2;1');\n"
+        "FILE_NAME('" + aname + ".step','2026-01-01T00:00:00',('Flint'),('Flint Engine v6'),'Pure Mojo 1.2','Flint','');\n"
+        "FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));\nENDSEC;\nDATA;\n"
+    )
+    for i in range(len(lines)):
+        out += lines[i] + "\n"
+    out += "ENDSEC;\nEND-ISO-10303-21;\n"
+    return out^

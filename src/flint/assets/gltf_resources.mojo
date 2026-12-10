@@ -103,6 +103,8 @@ def unsupported_required_extension(doc: JsonDocument) -> String:
             or name == "KHR_texture_basisu"
             or name == "KHR_texture_transform"
             or name == "KHR_draco_mesh_compression"
+            or name == "EXT_meshopt_compression"
+            or name == "KHR_meshopt_compression"
             or name == "EXT_texture_webp"
             or name == "CESIUM_RTC"
         ):

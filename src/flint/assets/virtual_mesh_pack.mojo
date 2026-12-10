@@ -12,7 +12,10 @@ from std.collections import List
 from std.ffi import external_call
 from std.math import abs, floor, max, min, sqrt
 from std.memory import bitcast
+from flint.assets.meshlet import PackedMeshletBuffer, build_packed_meshlets
+from flint.assets.model import NativeMesh
 from flint.assets.virtual_mesh_dag import VirtualCluster, VirtualMeshDag
+from flint.core.lz4 import lz4_pack, lz4_unpack
 from flint.core.math import Vec3
 from flint.platform.os import EINTR, close_fd, last_errno, open_read
 
@@ -601,3 +604,75 @@ def decode_flvm_cluster_range(
     """Decodes one quantized cluster directly from its byte range `[byte_offset : byte_offset + byte_length]`."""
     var dec = decode_flvm_cluster_slice(archive, entry.byte_offset, entry)
     return (dec[0], dec[1].copy(), dec[2].copy(), dec[4].copy())
+
+
+struct FlvmPackedMeshletArchive(Copyable, Movable):
+    """Delta+LZ4 compressed `<=64v/124t` packed meshlet stream (`3 B/tri` + `12 B/vert`)."""
+
+    var meshlet_count: Int
+    var raw_payload_bytes: Int
+    var compressed_bytes: List[UInt8]
+    var compression_ratio: Float32
+
+    def __init__(out self):
+        self.meshlet_count = 0
+        self.raw_payload_bytes = 0
+        self.compressed_bytes = List[UInt8]()
+        self.compression_ratio = Float32(1.0)
+
+
+def pack_flvm_meshlets_compressed(mesh: NativeMesh) -> FlvmPackedMeshletArchive:
+    """Build adjacency-seeded `<=64v/124t` packed meshlets and delta+LZ4 compress them."""
+    var res = FlvmPackedMeshletArchive()
+    var packed = build_packed_meshlets(mesh)
+    res.meshlet_count = len(packed.meshlets)
+    if res.meshlet_count == 0:
+        return res^
+    var raw = List[UInt8]()
+    # Header: magic "FLMP", meshlet_count, n_verts_bytes, n_idx_bytes
+    raw.append(UInt8(70)); raw.append(UInt8(76)); raw.append(UInt8(77)); raw.append(UInt8(80))
+    for v in [res.meshlet_count, len(packed.quantized_vertices), len(packed.micro_indices)]:
+        raw.append(UInt8(v & 0xFF))
+        raw.append(UInt8((v >> 8) & 0xFF))
+        raw.append(UInt8((v >> 16) & 0xFF))
+        raw.append(UInt8((v >> 24) & 0xFF))
+    # Delta-encode quantized vertex stream + micro-index stream for higher LZ4 compression
+    var prev_v = UInt8(0)
+    for i in range(len(packed.quantized_vertices)):
+        var b = packed.quantized_vertices[i]
+        raw.append(UInt8((Int(b) - Int(prev_v)) & 0xFF))
+        prev_v = b
+    var prev_i = UInt8(0)
+    for i in range(len(packed.micro_indices)):
+        var b = packed.micro_indices[i]
+        raw.append(UInt8((Int(b) - Int(prev_i)) & 0xFF))
+        prev_i = b
+    res.raw_payload_bytes = len(raw)
+    res.compressed_bytes = lz4_pack(raw)
+    res.compression_ratio = Float32(res.raw_payload_bytes) / Float32(max(1, len(res.compressed_bytes)))
+    return res^
+
+
+def unpack_flvm_meshlets_compressed(
+    compressed: List[UInt8],
+) -> Tuple[Bool, Int, List[UInt8], List[UInt8]]:
+    """Decompresses a `FlvmPackedMeshletArchive` back to `(ok, meshlet_count, quant_verts, micro_indices)`."""
+    var raw = lz4_unpack(compressed)
+    if len(raw) < 16 or raw[0] != UInt8(70) or raw[1] != UInt8(76) or raw[2] != UInt8(77) or raw[3] != UInt8(80):
+        return (False, 0, List[UInt8](), List[UInt8]())
+    var mcnt = Int(raw[4]) | (Int(raw[5]) << 8) | (Int(raw[6]) << 16) | (Int(raw[7]) << 24)
+    var vbytes = Int(raw[8]) | (Int(raw[9]) << 8) | (Int(raw[10]) << 16) | (Int(raw[11]) << 24)
+    var ibytes = Int(raw[12]) | (Int(raw[13]) << 8) | (Int(raw[14]) << 16) | (Int(raw[15]) << 24)
+    if 16 + vbytes + ibytes > len(raw):
+        return (False, 0, List[UInt8](), List[UInt8]())
+    var qv = List[UInt8](capacity=vbytes)
+    var acc_v = UInt8(0)
+    for i in range(vbytes):
+        acc_v = UInt8((Int(acc_v) + Int(raw[16 + i])) & 0xFF)
+        qv.append(acc_v)
+    var mi = List[UInt8](capacity=ibytes)
+    var acc_i = UInt8(0)
+    for i in range(ibytes):
+        acc_i = UInt8((Int(acc_i) + Int(raw[16 + vbytes + i])) & 0xFF)
+        mi.append(acc_i)
+    return (True, mcnt, qv^, mi^)

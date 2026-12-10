@@ -1,0 +1,849 @@
+"""Flint v6 Wave 2 — Initiative #6 Comprehensive Verification Suite (`test_flint_v6_w2_content_cad_ml.mojo`).
+
+Verifies all 5 pillars in 100% Pure Mojo 1.2 under strict `--Werror`:
+  1. Native FP16/BF16/INT8 `Tensor`, zero-upcast `SafeTensorWeights`, ONNX quantized ops,
+     compact GPU GEMM & GPU-resident batched block chaining (`UltraTexGpu` / `PixalFlow`).
+  2. Linear Float32 exposure-pyramid `hdr_flip_error`, BVH-accelerated >1200-tri NBV planner,
+     RANSAC VP + 6-DoF PnP pose solver, and closed-loop SPSA HDR-FLIP + Chamfer optimizer.
+  3. LSCM `uv_unwrap` + MikkTSpace tangents, min-heap seam-locked QEM `retopo_mesh` + BVH
+     curvature/ORM/thickness baking, KTX2 zero-decompression GPU mip passthrough & UASTC->BC7,
+     `EXT_meshopt_compression` + `accessor.sparse` + `samplers[]`, `<=64v/124t` `uint8` packed
+     meshlets, watertight mesh repair, BVH printability & spatial-hash Chamfer benchmark.
+  4. OpenUSD (`.usda`/`.usdc`/`.usdz`) & Binary FBX 7.4 roundtrip, Binary COLMAP (`cameras.bin`,
+     `images.bin`, `points3D.bin`) preserving `OPENCV`/`RADIAL` & `TRACK[]`, and Pure-Mojo
+     Constrained-Baseline H.264/AVC (`avc1`/`avcC`) + `soun` ALAC + `colr` BT.709 + `stss` + `co64` MP4.
+  5. Precision Float64 analytic B-Rep fillets/chamfers + STEP AP214 analytic/assembly roundtrip,
+     complete DXF (`BLOCKS`/`INSERT`/`ELLIPSE`/`SPLINE`/`DIMENSION`/`LINE`+`ARC` contour chaining),
+     BVH + local GJK-EPA `part_mating` (`param`/`socket`/`mate`), and persistent sparse-brick `GpuSdfVolume`.
+"""
+from std.collections import Dict, List
+from std.ffi import external_call
+from std.math import abs, cos, sin, sqrt
+from std.memory import bitcast
+from std.testing import assert_equal, assert_false, assert_true
+
+from flint.assets.bc_compress import encode_bc7_rgba
+from flint.assets.flmat import FlmatAsset
+from flint.assets.glb_native import (
+    decode_meshopt_buffer_view,
+    load_accessor,
+    meshopt_decode_index_buffer,
+    meshopt_decode_index_sequence,
+    meshopt_decode_vertex_buffer,
+    meshopt_encode_index_buffer,
+    meshopt_encode_index_sequence,
+    meshopt_encode_vertex_buffer,
+    parse_gltf_samplers,
+    resolve_texture_samplers,
+)
+from flint.assets.gltf_resources import unsupported_required_extension
+from flint.assets.json import parse_json
+from flint.assets.ktx2 import (
+    DFD_MODEL_RGBSDA,
+    KTX2_TARGET_BC7,
+    VK_FORMAT_ASTC_4x4_UNORM_BLOCK,
+    VK_FORMAT_BC7_UNORM,
+    VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK,
+    VK_FORMAT_R16G16B16A16_SFLOAT,
+    decode_ktx2_gpu,
+    encode_ktx2_gpu,
+)
+from flint.assets.meshlet import (
+    PACKED_VERTEX_BYTES,
+    build_packed_meshlets,
+    unpack_packed_meshlet_positions,
+)
+from flint.assets.model import NativeMesh, NativeModel
+from flint.assets.retopo_bake import (
+    RetopoConfig,
+    bake_curvature_orm_thickness_bvh,
+    retopo_mesh,
+)
+from flint.assets.sfm_io import (
+    SfmBinaryImage,
+    SfmCameraIntrinsics,
+    SfmImagePose,
+    SfmPoint2D,
+    SfmPoint3D,
+    SfmTrackObs,
+    SfmTrackedPoint3D,
+    parse_colmap_cameras_bin,
+    parse_colmap_images_bin,
+    parse_colmap_points3d_bin,
+    write_colmap_cameras_bin,
+    write_colmap_images_bin,
+    write_colmap_points3d_bin,
+)
+from flint.assets.usd_io import (
+    UsdCamera,
+    UsdSkeletonData,
+    export_fbx_binary,
+    export_usda,
+    export_usdc,
+    export_usdz,
+    import_fbx_binary,
+    import_usda,
+    import_usdc,
+    import_usdz,
+)
+from flint.assets.uv_unwrap import UvUnwrapConfig, unwrap_mesh_uvs
+from flint.assets.virtual_mesh_pack import (
+    pack_flvm_meshlets_compressed,
+    unpack_flvm_meshlets_compressed,
+)
+from flint.core.math import Quat, Vec2, Vec3
+from flint.ml.gpu import GpuMatmul, try_create_max_context
+from flint.ml.onnx import op_code
+from flint.ml.pixal3d_flow import pixal_run_blocks_resident
+from flint.ml.safetensors import SafeTensorWeights, write_safetensors
+from flint.ml.tensor import (
+    DTYPE_BF16,
+    DTYPE_F16,
+    DTYPE_F32,
+    DTYPE_INT8,
+    Tensor,
+    dequantize_matmul_cpu,
+)
+from flint.ml.ultratex_gpu import (
+    ACT_GELU,
+    ACT_NONE,
+    ResidentBlockSpec,
+    run_blocks_resident_cpu,
+)
+from flint.platform.os import read_bytes, remove_file
+from flint.procedural.brep import (
+    BRepSolid,
+    SURFACE_CONE,
+    SURFACE_CYLINDER,
+    SURFACE_SPHERE,
+    Vec3d,
+    brep_box,
+    brep_chamfer_box,
+    brep_cone_analytic,
+    brep_cylinder_analytic,
+    brep_fillet_box,
+    brep_sphere_analytic,
+    brep_to_mesh,
+)
+from flint.procedural.brep_query import brep_validate
+from flint.procedural.dxf import (
+    DXF_DIMENSION,
+    DXF_ELLIPSE,
+    DXF_INSERT,
+    DXF_SPLINE,
+    DxfBlock,
+    DxfDocument,
+    DxfEntity,
+    chain_open_contours,
+    dxf_to_brep_solids,
+    expand_dxf_inserts,
+    export_dxf,
+    parse_dxf,
+)
+from flint.procedural.mesh_benchmark import score_mesh_pair
+from flint.procedural.mesh_quality import (
+    analyze_mesh_quality,
+    check_3d_printability_bvh,
+    repair_mesh_watertight,
+)
+from flint.procedural.part_mating import (
+    FIT_CLEARANCE,
+    FIT_FLUSH,
+    FIT_SOCKET,
+    MateDirective,
+    MatingContract,
+    ParamSocket,
+    check_part_mating,
+    gjk_epa_penetration,
+    solve_mate_directive,
+    translate_mesh,
+)
+from flint.procedural.sdf import SdfGraph
+from flint.procedural.sdf_gpu import (
+    GpuSdfVolume,
+    SDF_BRUSH_ADD,
+    flatten_sdf_graph_for_gpu,
+)
+from flint.procedural.step_export import (
+    STEP_UNIT_MM,
+    STEP_UP_Z,
+    StepExportConfig,
+    export_brep_assembly_step,
+    export_brep_step,
+)
+from flint.procedural.step_import import import_brep_step
+from flint.render.flip import hdr_flip_error, hdr_flip_error_map
+from flint.render.nbv_planner import plan_next_best_views
+from flint.render.unrender_fit import (
+    ClosedLoopSceneParams,
+    Line2D,
+    UnrenderCamera,
+    extract_vanishing_points_ransac,
+    optimize_unrender_closed_loop,
+    project_world_to_pixel,
+    render_parametric_sphere_hdr,
+    solve_pnp_6dof,
+)
+from flint.studio.mp4_muxer import encode_mp4_avc1_bytes, inspect_mp4_bytes
+from flint.studio.render_reel import ReelConfig, render_product_reel
+from flint.studio.video_render import VideoRenderConfig, write_mp4_avc1_av_video
+
+
+def _make_uv_sphere_mesh(u_segs: Int, v_segs: Int, radius: Float32 = Float32(1.0)) -> NativeMesh:
+    """Build a closed triangulated UV sphere (`2 * u_segs * (v_segs - 1)` triangles) without UVs."""
+    var m = NativeMesh()
+    m.name = "sphere"
+    var pi = Float32(3.14159265)
+    var tau = Float32(6.28318530)
+    # South pole = 0
+    m.positions.extend([Float32(0.0), -radius, Float32(0.0)])
+    m.normals.extend([Float32(0.0), Float32(-1.0), Float32(0.0)])
+    for iv in range(1, v_segs):
+        var phi = -pi * Float32(0.5) + pi * Float32(iv) / Float32(v_segs)
+        var cp = cos(phi); var sp = sin(phi)
+        for iu in range(u_segs):
+            var th = tau * Float32(iu) / Float32(u_segs)
+            var nx = cp * cos(th); var ny = sp; var nz = cp * sin(th)
+            m.positions.extend([nx * radius, ny * radius, nz * radius])
+            m.normals.extend([nx, ny, nz])
+    var north = len(m.positions) // 3
+    m.positions.extend([Float32(0.0), radius, Float32(0.0)])
+    m.normals.extend([Float32(0.0), Float32(1.0), Float32(0.0)])
+
+    for iu in range(u_segs):
+        var nxt = (iu + 1) % u_segs
+        m.indices.extend([0, 1 + iu, 1 + nxt])
+    for iv in range(0, v_segs - 2):
+        var r0 = 1 + iv * u_segs
+        var r1 = 1 + (iv + 1) * u_segs
+        for iu in range(u_segs):
+            var nxt = (iu + 1) % u_segs
+            m.indices.extend([r0 + iu, r1 + iu, r1 + nxt])
+            m.indices.extend([r0 + iu, r1 + nxt, r0 + nxt])
+    var top_r = 1 + (v_segs - 2) * u_segs
+    for iu in range(u_segs):
+        var nxt = (iu + 1) % u_segs
+        m.indices.extend([top_r + iu, north, top_r + nxt])
+    return m^
+
+
+def _make_box_mesh(
+    cx: Float32, cy: Float32, cz: Float32, wx: Float32, wy: Float32, wz: Float32
+) -> NativeMesh:
+    var b = brep_box(wx, wy, wz, Vec3(cx, cy, cz), "box")
+    return brep_to_mesh(b)
+
+
+# ============================================================================
+# Pillar 1: Native FP16/BF16/INT8 ML Tensors, SafeTensors & Resident GPU Blocks
+# ============================================================================
+
+
+def test_pillar1_ml_compact_and_resident() raises:
+    var pid = Int(external_call["getpid", Int32]())
+    var vals = List[Float32]()
+    for i in range(64):
+        vals.append(Float32(i - 32) * Float32(0.125))
+    var t_f32 = Tensor.floats([8, 8], vals.copy())
+    var t_f16 = Tensor.from_f32_as_f16([8, 8], vals)
+    var t_bf16 = Tensor.from_f32_as_bf16([8, 8], vals)
+    var t_i8 = Tensor.quantize_int8(t_f32)
+
+    assert_equal(t_f32.storage_bytes(), 256)
+    assert_equal(t_f16.storage_bytes(), 128)   # 2x compact
+    assert_equal(t_bf16.storage_bytes(), 128)  # 2x compact
+    assert_equal(t_i8.storage_bytes(), 64)     # 4x compact
+    assert_equal(t_f16.dtype, DTYPE_F16)
+    assert_equal(t_bf16.dtype, DTYPE_BF16)
+    assert_equal(t_i8.dtype, DTYPE_INT8)
+    assert_equal(len(t_f16.f), 0)
+    assert_equal(len(t_bf16.f), 0)
+    assert_equal(len(t_i8.f), 0)
+
+    for k in range(64):
+        assert_true(abs(t_f16.fget(k) - vals[k]) < Float32(0.01))
+        assert_true(abs(t_bf16.fget(k) - vals[k]) < Float32(0.05))
+        assert_true(abs(t_i8.fget(k) - vals[k]) < Float32(0.08))
+
+    # Zero-upcast SafeTensors write & compact borrowed load
+    var st_path = "/tmp/flint_v6_w2_st_" + String(pid) + ".safetensors"
+    var w0_vals = List[Float32](length=16 * 16, fill=Float32(0.0))
+    var w1_vals = List[Float32](length=16 * 16, fill=Float32(0.0))
+    for i in range(16):
+        w0_vals[i * 16 + i] = Float32(1.0)
+        w1_vals[i * 16 + i] = Float32(0.5)
+    var w0_bf = Tensor.from_f32_as_bf16([16, 16], w0_vals)
+    var w1_f16 = Tensor.from_f32_as_f16([16, 16], w1_vals)
+    var names = List[String]()
+    names.append("blk0.weight")
+    names.append("blk1.weight")
+    var tensors = List[Tensor]()
+    tensors.append(w0_bf^)
+    tensors.append(w1_f16^)
+    write_safetensors(st_path, names, tensors)
+
+    var st = SafeTensorWeights(st_path, 1 << 20, private_mapping=True)
+    var loaded_bf = st.tensor_compact("blk0.weight", [16, 16], borrowed=True)
+    var loaded_f16 = st.tensor_compact("blk1.weight", [16, 16], borrowed=True)
+    assert_equal(loaded_bf.dtype, DTYPE_BF16)
+    assert_equal(loaded_f16.dtype, DTYPE_F16)
+    assert_true(loaded_bf.ext != 0, "Zero-upcast SafeTensors tensor must stay borrowed in mmap")
+    assert_equal(len(loaded_bf.f), 0)
+    assert_equal(loaded_bf.storage_bytes(), 512)
+    assert_true(abs(loaded_bf.fget(0) - Float32(1.0)) < Float32(1e-3))
+    assert_true(abs(loaded_f16.fget(0) - Float32(0.5)) < Float32(1e-3))
+
+    # On-the-fly dequantizing matmul without Float32 expansion
+    var x_in = Tensor.floats([4, 16], List[Float32](length=64, fill=Float32(2.0)))
+    var mm_bf = dequantize_matmul_cpu(x_in, loaded_bf, trans_b=True)
+    var mm_f16 = dequantize_matmul_cpu(x_in, loaded_f16, trans_b=True)
+    assert_true(abs(mm_bf.fget(0) - Float32(2.0)) < Float32(1e-2))
+    assert_true(abs(mm_f16.fget(0) - Float32(1.0)) < Float32(1e-2))
+
+    # Quantized ONNX opcodes registered
+    assert_true(op_code("QuantizeLinear") > 0)
+    assert_true(op_code("DequantizeLinear") > 0)
+    assert_true(op_code("QLinearMatMul") > 0)
+    assert_true(op_code("MatMulInteger") > 0)
+
+    # Batched GPU-resident block chaining (1 upload, 1 download, 1 sync across multi-block chain)
+    var specs = List[ResidentBlockSpec]()
+    specs.append(ResidentBlockSpec("blk0", 16, ACT_GELU, False))
+    specs.append(ResidentBlockSpec("blk1", 16, ACT_NONE, True))
+    var cpu_res = run_blocks_resident_cpu(st, x_in, specs)
+    var run_res = pixal_run_blocks_resident(st, x_in, specs, use_gpu=True)
+    assert_equal(run_res[1].blocks_executed, 2)
+    assert_equal(run_res[1].host_uploads, 1)
+    assert_equal(run_res[1].host_downloads, 1)
+    assert_equal(run_res[1].host_syncs, 1)
+    for k in range(64):
+        assert_true(abs(run_res[0].fget(k) - cpu_res[0].fget(k)) < Float32(0.05))
+
+    # Exercise GPU compact F16/BF16/INT8 GEMM directly when MAX GPU is available
+    var mctx = try_create_max_context()
+    if mctx:
+        var gm = GpuMatmul.from_context(mctx.value())
+        var w_f16_id = gm.weight_f16(1001, loaded_f16.raw_ptr(), 16, 16)
+        var w_bf_id = gm.weight_bf16(1002, loaded_bf.raw_ptr(), 16, 16)
+        var w_i8_t = Tensor.quantize_int8(Tensor.floats([16, 16], w0_vals.copy()))
+        var w_i8_id = gm.weight_i8(1003, w_i8_t.raw_ptr(), 16, 16, w_i8_t.scale, w_i8_t.zero_point)
+        var sa = gm.alloc(64); var sc = gm.alloc(64)
+        gm.upload(sa, x_in.fptr(), 64)
+        gm.matmul_compact_dev(DTYPE_F16, gm.ptr(sa), w_f16_id, gm.ptr(sc), 4, 16, 16, True)
+        var out_gpu = Tensor.zeros([4, 16])
+        gm.download(sc, out_gpu.fptr(), 64)
+        assert_true(abs(out_gpu.fget(0) - Float32(1.0)) < Float32(1e-2))
+        gm.matmul_compact_dev(DTYPE_BF16, gm.ptr(sa), w_bf_id, gm.ptr(sc), 4, 16, 16, True)
+        gm.download(sc, out_gpu.fptr(), 64)
+        assert_true(abs(out_gpu.fget(0) - Float32(2.0)) < Float32(2e-2))
+        gm.matmul_compact_dev(DTYPE_INT8, gm.ptr(sa), w_i8_id, gm.ptr(sc), 4, 16, 16, True)
+        gm.download(sc, out_gpu.fptr(), 64)
+        assert_true(abs(out_gpu.fget(0) - Float32(2.0)) < Float32(5e-2))
+        gm.release(sa); gm.release(sc)
+
+    _ = remove_file(st_path)
+    print("  [PASS] Pillar 1: FP16/BF16/INT8 Tensor + zero-upcast SafeTensors + resident GPU blocks")
+
+
+# ============================================================================
+# Pillar 2: Linear Float32 HDR-FLIP, BVH >1200-Tri NBV & Closed-Loop Unrender
+# ============================================================================
+
+
+def test_pillar2_hdr_flip_nbv_and_unrender() raises:
+    # 1. Linear Float32 HDR-FLIP detects super-white (>1.0) differences that 8-bit LDR would clip
+    var w = 16; var h = 16
+    var hdr_ref = List[Float32](length=w * h * 3, fill=Float32(0.5))
+    var hdr_same = hdr_ref.copy()
+    var hdr_super = hdr_ref.copy()
+    for y in range(4, 12):
+        for x in range(4, 12):
+            var b = (y * w + x) * 3
+            hdr_ref[b] = Float32(1.5); hdr_ref[b + 1] = Float32(1.5); hdr_ref[b + 2] = Float32(1.5)
+            hdr_same[b] = Float32(1.5); hdr_same[b + 1] = Float32(1.5); hdr_same[b + 2] = Float32(1.5)
+            hdr_super[b] = Float32(12.0); hdr_super[b + 1] = Float32(12.0); hdr_super[b + 2] = Float32(12.0)
+
+    var zero_err = hdr_flip_error(hdr_ref, hdr_same, w, h, Float32(67.02064), 4)
+    var super_res = hdr_flip_error_map(hdr_ref, hdr_super, w, h, Float32(67.02064), 5)
+    assert_true(zero_err < Float32(1e-4), "Identical HDR images must have ~0 HDR-FLIP")
+    assert_true(super_res.mean_error > Float32(0.05), "HDR-FLIP must detect super-white 1.5 vs 12.0 difference")
+    assert_true(super_res.num_exposures >= 3)
+
+    # 2. BVH-accelerated NBV planner with >1,200 triangles (1,600 triangles!)
+    var dense_sphere = _make_uv_sphere_mesh(40, 21, Float32(1.0))  # 2*40*20 = 1600 tris!
+    assert_true(len(dense_sphere.indices) // 3 > 1200)
+    var nbv = plan_next_best_views(dense_sphere, budget=6, azimuth_steps=8, elevation_rings=2, check_self_occlusion=True)
+    assert_true(nbv.used_bvh_occlusion, "BVH occlusion must remain enabled above 1200 triangles")
+    assert_true(nbv.occlusion_rays_cast > 0)
+    assert_true(nbv.final_coverage > Float32(0.85))
+
+    # 3. RANSAC Vanishing Point extraction
+    var vp_lines = List[Line2D]()
+    # Group 1 converging to (200, 360)
+    vp_lines.append(Line2D(Vec2(400, 260), Vec2(300, 310)))
+    vp_lines.append(Line2D(Vec2(400, 460), Vec2(300, 410)))
+    vp_lines.append(Line2D(Vec2(500, 360), Vec2(350, 360)))
+    # Group 2 converging to (1080, 360)
+    vp_lines.append(Line2D(Vec2(880, 260), Vec2(980, 310)))
+    vp_lines.append(Line2D(Vec2(880, 460), Vec2(980, 410)))
+    vp_lines.append(Line2D(Vec2(780, 360), Vec2(930, 360)))
+    var vps = extract_vanishing_points_ransac(vp_lines)
+    assert_true(vps[0])
+
+    # 4. 6-DoF Levenberg-Marquardt PnP camera pose recovery
+    var gt_cam = UnrenderCamera(640, 480, 50.0, Vec3(0.4, 1.8, 5.2), 8.0, -6.0, 2.0)
+    var pts3d = List[Vec3]()
+    pts3d.append(Vec3(-1.2, 0.2, 0.0)); pts3d.append(Vec3(1.1, 0.3, -0.4))
+    pts3d.append(Vec3(-0.8, 2.2, 0.5)); pts3d.append(Vec3(1.4, 2.0, -0.8))
+    pts3d.append(Vec3(0.0, 1.0, 1.2)); pts3d.append(Vec3(-0.3, 0.6, -1.5))
+    var pts2d = List[Vec2]()
+    for i in range(len(pts3d)):
+        var pr = project_world_to_pixel(gt_cam, pts3d[i])
+        assert_true(pr[0])
+        pts2d.append(pr[1])
+    var init_cam = UnrenderCamera(640, 480, 50.0, Vec3(0.1, 1.5, 4.7), 3.0, -2.0, 0.0)
+    var pnp = solve_pnp_6dof(pts3d, pts2d, init_cam, 40)
+    assert_true(pnp.converged, "6-DoF PnP must converge from perturbed initial pose")
+    assert_true(pnp.reproj_rmse_px < Float32(0.5), "6-DoF PnP reprojection RMSE must be < 0.5 px")
+    assert_true((pnp.camera.eye - gt_cam.eye).length() < Float32(0.05))
+
+    # 5. Closed-loop SPSA inverse-rendering optimizer minimizing HDR-FLIP + 2D Chamfer error
+    var gt_p = ClosedLoopSceneParams(16.0, 16.0, 8.0, 0.8, 0.3, 0.2, 3.0, 0.3)
+    var ref_render = render_parametric_sphere_hdr(gt_p, 32, 32)
+    var init_p = ClosedLoopSceneParams(13.0, 18.0, 6.0, 0.3, 0.6, 0.7, 1.4, 0.6)
+    var fit = optimize_unrender_closed_loop(ref_render[0], ref_render[1], 32, 32, init_p, 20)
+    assert_true(fit.final_loss < fit.initial_loss, "Closed-loop optimizer must strictly reduce joint HDR-FLIP + Chamfer loss")
+    assert_true(fit.final_hdr_flip < fit.initial_hdr_flip)
+
+    print("  [PASS] Pillar 2: HDR-FLIP + >1200-tri BVH NBV + RANSAC VP / 6-DoF PnP + closed-loop SPSA")
+
+
+# ============================================================================
+# Pillar 3: LSCM Auto-UV, Min-Heap QEM, KTX2 GPU Passthrough, Meshopt, Meshlets & QA
+# ============================================================================
+
+
+def test_pillar3_uv_retopo_ktx2_meshopt_meshlets_qa() raises:
+    # 1. LSCM Auto-UV Unwrapping + MikkTSpace Tangents on UV-less mesh
+    var raw_sphere = _make_uv_sphere_mesh(12, 8, Float32(1.0))
+    assert_equal(len(raw_sphere.texcoords), 0)
+    var uv_res = unwrap_mesh_uvs(raw_sphere, UvUnwrapConfig(45.0, 0.015, 64, 1e-6, True))
+    assert_true(uv_res.chart_count >= 2)
+    assert_equal(uv_res.out_of_bounds_uvs, 0)
+    assert_equal(len(uv_res.mesh.texcoords), uv_res.mesh.vertex_count() * 2)
+    assert_equal(len(uv_res.mesh.tangents), uv_res.mesh.vertex_count() * 4)
+    # Verify tangent handedness & orthogonality
+    for v in range(uv_res.mesh.vertex_count()):
+        var t = Vec3(uv_res.mesh.tangents[v * 4], uv_res.mesh.tangents[v * 4 + 1], uv_res.mesh.tangents[v * 4 + 2])
+        var n = Vec3(uv_res.mesh.normals[v * 3], uv_res.mesh.normals[v * 3 + 1], uv_res.mesh.normals[v * 3 + 2])
+        assert_true(abs(t.length() - Float32(1.0)) < Float32(1e-3))
+        assert_true(abs(t.dot(n)) < Float32(1e-2))
+
+    # 2. Min-heap seam-locked QEM retopology + BVH curvature/ORM/thickness baking
+    var rcfg = RetopoConfig(target_faces=80)
+    var ret = retopo_mesh(uv_res.mesh, rcfg)
+    assert_true(ret.output_faces < ret.input_faces)
+    assert_true(ret.collapses_performed > 0)
+    var extras = bake_curvature_orm_thickness_bvh(uv_res.mesh, 32, Float32(2.5))
+    assert_true(extras.texels_baked > 50)
+    assert_equal(len(extras.curvature_rgba), 32 * 32 * 4)
+    assert_equal(len(extras.thickness_rgba), 32 * 32 * 4)
+    assert_equal(len(extras.orm_rgba), 32 * 32 * 4)
+
+    # 3. KTX2 Zero-Decompression GPU Mip-Chain Passthrough (BC7, ASTC 4x4, ETC2, FP16 HDR)
+    var px8 = List[UInt32](length=64, fill=UInt32(0xFF4080C0))
+    var bc7_m0 = encode_bc7_rgba(px8, 8, 8, False)
+    var px4 = List[UInt32](length=16, fill=UInt32(0xFF4080C0))
+    var bc7_m1 = encode_bc7_rgba(px4, 4, 4, False)
+    var bc7_mips = List[List[UInt8]]()
+    bc7_mips.append(bc7_m0.copy()); bc7_mips.append(bc7_m1.copy())
+    var ktx_bc7 = encode_ktx2_gpu(VK_FORMAT_BC7_UNORM, 8, 8, bc7_mips, DFD_MODEL_RGBSDA)
+    var gpu_bc7 = decode_ktx2_gpu(ktx_bc7, KTX2_TARGET_BC7)
+    assert_true(gpu_bc7.valid and gpu_bc7.passthrough and gpu_bc7.is_compressed)
+    assert_equal(gpu_bc7.vk_format, VK_FORMAT_BC7_UNORM)
+    assert_equal(len(gpu_bc7.mips), 2)
+    assert_equal(len(gpu_bc7.mips[0].data), len(bc7_m0))
+    assert_equal(gpu_bc7.mips[0].data[0], bc7_m0[0])
+
+    # ASTC 4x4, ETC2 RGBA, FP16 HDR passthrough
+    var astc_mips = List[List[UInt8]]()
+    astc_mips.append(List[UInt8](length=64, fill=UInt8(0xA5)))
+    var gpu_astc = decode_ktx2_gpu(encode_ktx2_gpu(VK_FORMAT_ASTC_4x4_UNORM_BLOCK, 8, 8, astc_mips))
+    assert_true(gpu_astc.valid and gpu_astc.passthrough and gpu_astc.is_compressed)
+    assert_equal(gpu_astc.vk_format, VK_FORMAT_ASTC_4x4_UNORM_BLOCK)
+
+    var etc2_mips = List[List[UInt8]]()
+    etc2_mips.append(List[UInt8](length=64, fill=UInt8(0x5E)))
+    var gpu_etc2 = decode_ktx2_gpu(encode_ktx2_gpu(VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK, 8, 8, etc2_mips))
+    assert_true(gpu_etc2.valid and gpu_etc2.passthrough and gpu_etc2.is_compressed)
+
+    var fp16_mips = List[List[UInt8]]()
+    fp16_mips.append(List[UInt8](length=4 * 4 * 8, fill=UInt8(0x3C)))
+    var gpu_fp16 = decode_ktx2_gpu(encode_ktx2_gpu(VK_FORMAT_R16G16B16A16_SFLOAT, 4, 4, fp16_mips))
+    assert_true(gpu_fp16.valid and gpu_fp16.passthrough and gpu_fp16.is_hdr)
+
+    # 4. `EXT_meshopt_compression` + `accessor.sparse` + `samplers[]`
+    var ext_doc = parse_json(List[UInt8]('{"extensionsRequired":["EXT_meshopt_compression","KHR_meshopt_compression"]}'.as_bytes()))
+    assert_equal(unsupported_required_extension(ext_doc), "")
+
+    var raw_verts = List[UInt8](capacity=24 * 12)
+    for v in range(24):
+        for c in range(12):
+            raw_verts.append(UInt8((v * 7 + c * 3) & 0xFF))
+    var enc_v = meshopt_encode_vertex_buffer(raw_verts, 24, 12)
+    var dec_v = meshopt_decode_vertex_buffer(enc_v, 24, 12)
+    assert_true(dec_v[0] and len(dec_v[1]) == len(raw_verts))
+    for i in range(len(raw_verts)):
+        assert_equal(dec_v[1][i], raw_verts[i])
+
+    var raw_tris: List[UInt32] = [0, 1, 2, 2, 1, 3, 3, 1, 4, 4, 2, 5]
+    var enc_t = meshopt_encode_index_buffer(raw_tris)
+    var dec_t = meshopt_decode_index_buffer(enc_t, len(raw_tris))
+    assert_true(dec_t[0] and len(dec_t[1]) == len(raw_tris))
+    for i in range(len(raw_tris)):
+        assert_equal(dec_t[1][i], raw_tris[i])
+
+    var enc_s = meshopt_encode_index_sequence(raw_tris)
+    var dec_s = meshopt_decode_index_sequence(enc_s, len(raw_tris))
+    assert_true(dec_s[0] and len(dec_s[1]) == len(raw_tris))
+    for i in range(len(raw_tris)):
+        assert_equal(dec_s[1][i], raw_tris[i])
+
+    # BufferView EXT_meshopt_compression decode + sparse accessor + samplers[]
+    var sp_bin = List[UInt8]()
+    # bv0 (0..2): sparse indices [1, 3] as u8
+    sp_bin.append(UInt8(1)); sp_bin.append(UInt8(3))
+    # padding to 4
+    sp_bin.append(UInt8(0)); sp_bin.append(UInt8(0))
+    # bv1 (4..12): sparse float values [2.5, 7.5]
+    for fv in [Float32(2.5), Float32(7.5)]:
+        var u = bitcast[DType.uint32](fv)
+        sp_bin.append(UInt8(u & UInt32(0xFF))); sp_bin.append(UInt8((u >> 8) & UInt32(0xFF)))
+        sp_bin.append(UInt8((u >> 16) & UInt32(0xFF))); sp_bin.append(UInt8((u >> 24) & UInt32(0xFF)))
+    var mopt_off = len(sp_bin)
+    for b in enc_v:
+        sp_bin.append(b)
+    var sp_json = (
+        '{"bufferViews":['
+        + '{"buffer":0,"byteOffset":0,"byteLength":2},'
+        + '{"buffer":0,"byteOffset":4,"byteLength":8},'
+        + '{"buffer":0,"byteOffset":0,"byteLength":288,"extensions":{"EXT_meshopt_compression":{"buffer":0,"byteOffset":'
+        + String(mopt_off) + ',"byteLength":' + String(len(enc_v)) + ',"byteStride":12,"count":24,"mode":"ATTRIBUTES"}}}],'
+        + '"accessors":[{"componentType":5126,"count":4,"type":"SCALAR","sparse":{"count":2,"indices":{"bufferView":0,"componentType":5121},"values":{"bufferView":1}}}],'
+        + '"samplers":[{"name":"clamp_nearest","wrapS":33071,"wrapT":33071,"minFilter":9728,"magFilter":9728}],'
+        + '"textures":[{"sampler":0}]}'
+    )
+    var sp_doc = parse_json(List[UInt8](sp_json.as_bytes()))
+    var sp_acc = load_accessor(sp_doc, 0, len(sp_bin))
+    assert_true(sp_acc.valid)
+    assert_equal(sp_acc.float_value(sp_bin, 0), Float32(0.0))
+    assert_equal(sp_acc.float_value(sp_bin, 1), Float32(2.5))
+    assert_equal(sp_acc.float_value(sp_bin, 2), Float32(0.0))
+    assert_equal(sp_acc.float_value(sp_bin, 3), Float32(7.5))
+    var bv_mopt = decode_meshopt_buffer_view(sp_doc, 2, sp_bin)
+    assert_true(bv_mopt[0] and len(bv_mopt[1]) == len(raw_verts))
+    var smps = parse_gltf_samplers(sp_doc)
+    var t_smps = resolve_texture_samplers(sp_doc)
+    assert_equal(len(smps), 1)
+    assert_equal(t_smps[0].wrap_s, 33071)
+    assert_equal(t_smps[0].mag_filter, 9728)
+
+    # 5. Adjacency-seeded <=64v/124t packed meshlets (`3 B/tri` uint8 + `12 B/vert` quantized) + LZ4
+    var pml = build_packed_meshlets(uv_res.mesh)
+    assert_true(len(pml.meshlets) >= 1)
+    for mi in range(len(pml.meshlets)):
+        assert_true(pml.meshlets[mi].vertex_count <= 64)
+        assert_true(pml.meshlets[mi].tri_count <= 124)
+    assert_equal(len(pml.micro_indices), (len(uv_res.mesh.indices) // 3) * 3)
+    assert_equal(len(pml.quantized_vertices), len(pml.local_vertex_remap) * PACKED_VERTEX_BYTES)
+    var deq_p = unpack_packed_meshlet_positions(pml, 0)
+    assert_equal(len(deq_p), pml.meshlets[0].vertex_count)
+    var flmp = pack_flvm_meshlets_compressed(uv_res.mesh)
+    var flmp_dec = unpack_flvm_meshlets_compressed(flmp.compressed_bytes)
+    assert_true(flmp_dec[0] and flmp_dec[1] == len(pml.meshlets))
+
+    # 6. Watertight mesh repair (hole + flipped winding) + BVH printability + spatial-hash Chamfer
+    var broken_box = _make_box_mesh(0.0, 0.0, 0.0, 1.0, 1.0, 1.0)
+    # Delete 1 face (creates open boundary hole) and flip 1 face's winding
+    var trimmed_idx = List[Int]()
+    for t in range(len(broken_box.indices) // 3 - 1):
+        if t == 0:
+            trimmed_idx.append(broken_box.indices[0])
+            trimmed_idx.append(broken_box.indices[2])
+            trimmed_idx.append(broken_box.indices[1])
+        else:
+            trimmed_idx.append(broken_box.indices[t * 3])
+            trimmed_idx.append(broken_box.indices[t * 3 + 1])
+            trimmed_idx.append(broken_box.indices[t * 3 + 2])
+    broken_box.indices = trimmed_idx^
+    var qa_before = analyze_mesh_quality(broken_box)
+    assert_false(qa_before.is_watertight)
+    var rep = repair_mesh_watertight(broken_box)
+    assert_true(rep[1].holes_filled >= 1)
+    assert_true(rep[1].faces_flipped >= 1)
+    assert_true(rep[1].watertight_after, "Repaired box must be strictly watertight")
+    var pr_rep = check_3d_printability_bvh(rep[0], Float32(0.1))
+    assert_true(pr_rep.printable and pr_rep.signed_volume > 0.9)
+    var bench = score_mesh_pair(rep[0], _make_box_mesh(0.0, 0.0, 0.0, 1.0, 1.0, 1.0), 2048)
+    assert_true(bench.passed and bench.chamfer_l1 < Float32(0.04))
+
+    print("  [PASS] Pillar 3: LSCM UV + min-heap QEM + KTX2 GPU passthrough + meshopt/sparse + packed meshlets + repair")
+
+
+# ============================================================================
+# Pillar 4: OpenUSD (.usda/.usdc/.usdz), Binary FBX 7.4, Binary COLMAP & H.264 MP4
+# ============================================================================
+
+
+def test_pillar4_usd_fbx_colmap_and_h264_mp4() raises:
+    var pid = Int(external_call["getpid", Int32]())
+
+    # 1. OpenUSD (.usda / .usdc / .usdz) & Binary FBX 7.4 roundtrip
+    var mdl = NativeModel()
+    var box = _make_box_mesh(0.0, 0.5, 0.0, 1.0, 1.0, 1.0)
+    box.name = "HeroCube"
+    box.material_name = "CopperMat"
+    mdl.meshes.append(box^)
+    var mats = List[FlmatAsset]()
+    var mat = FlmatAsset("CopperMat")
+    mat.base_color = Vec3(0.85, 0.45, 0.25); mat.roughness = Float32(0.28); mat.metallic = Float32(0.92)
+    mats.append(mat^)
+    var cams = List[UsdCamera]()
+    cams.append(UsdCamera("HeroCam", Vec3(0.0, 1.5, 4.0), Float32(50.0)))
+    var skels = List[UsdSkeletonData]()
+    var sk = UsdSkeletonData("HeroSkel")
+    sk.joints.append("Root"); sk.joints.append("Spine")
+    sk.bind_translations.append(Vec3(0.0, 0.0, 0.0)); sk.bind_translations.append(Vec3(0.0, 0.9, 0.0))
+    skels.append(sk^)
+
+    var usda = export_usda(mdl, cams, mats, skels)
+    var s_usda = import_usda(usda)
+    assert_true(s_usda.valid and len(s_usda.model.meshes) == 1)
+    assert_equal(len(s_usda.model.meshes[0].indices), len(mdl.meshes[0].indices))
+    assert_equal(len(s_usda.materials), 1)
+    assert_true(abs(s_usda.materials[0].metallic - Float32(0.92)) < Float32(1e-3))
+    assert_equal(len(s_usda.cameras), 1)
+    assert_equal(len(s_usda.skeletons), 1)
+    assert_equal(len(s_usda.skeletons[0].joints), 2)
+
+    var usdc_bytes = export_usdc(mdl, cams, mats, skels)
+    var s_usdc = import_usdc(usdc_bytes)
+    assert_true(s_usdc.valid and s_usdc.format_tag == "usdc" and len(s_usdc.model.meshes) == 1)
+
+    var usdz_bytes = export_usdz(mdl, cams, mats, skels)
+    var s_usdz = import_usdz(usdz_bytes)
+    assert_true(s_usdz.valid and s_usdz.format_tag == "usdz" and len(s_usdz.materials) == 1)
+
+    var fbx_bytes = export_fbx_binary(mdl, cams, mats, skels)
+    var s_fbx = import_fbx_binary(fbx_bytes)
+    assert_true(s_fbx.valid and s_fbx.format_tag == "fbx")
+    assert_equal(len(s_fbx.model.meshes), 1)
+    assert_equal(len(s_fbx.model.meshes[0].indices), len(mdl.meshes[0].indices))
+    assert_equal(len(s_fbx.materials), 1)
+    assert_equal(len(s_fbx.cameras), 1)
+    assert_equal(len(s_fbx.skeletons[0].joints), 2)
+
+    # 2. Binary COLMAP (cameras.bin, images.bin, points3D.bin) with OPENCV/RADIAL & TRACK[]
+    var c_list = List[SfmCameraIntrinsics]()
+    c_list.append(SfmCameraIntrinsics(1, "OPENCV", 1920, 1080, 1100.0, 1105.0, 960.0, 540.0, -0.12, 0.04, 0.002, -0.001))
+    c_list.append(SfmCameraIntrinsics(2, "RADIAL", 1280, 720, 900.0, 900.0, 640.0, 360.0, -0.08, 0.02))
+    var c_parsed = parse_colmap_cameras_bin(write_colmap_cameras_bin(c_list))
+    assert_equal(len(c_parsed), 2)
+    assert_equal(c_parsed[0].model, "OPENCV")
+    assert_true(abs(c_parsed[0].p1 - Float32(0.002)) < Float32(1e-5))
+    assert_true(abs(c_parsed[0].p2 + Float32(0.001)) < Float32(1e-5))
+    assert_equal(c_parsed[1].model, "RADIAL")
+
+    var imgs = List[SfmBinaryImage]()
+    var bi = SfmBinaryImage(SfmImagePose(10, 1, "cam0_0001.jpg", 0.0, Vec3(1.0, 2.0, -3.0), Quat.identity(), True))
+    bi.points2d.append(SfmPoint2D(320.5, 240.25, 42))
+    bi.points2d.append(SfmPoint2D(640.0, 360.0, -1))
+    imgs.append(bi^)
+    var imgs_p = parse_colmap_images_bin(write_colmap_images_bin(imgs))
+    assert_equal(len(imgs_p), 1)
+    assert_equal(imgs_p[0].pose.name, "cam0_0001.jpg")
+    assert_equal(len(imgs_p[0].points2d), 2)
+    assert_equal(Int(imgs_p[0].points2d[0].point3d_id), 42)
+
+    var tpts = List[SfmTrackedPoint3D]()
+    var tp = SfmTrackedPoint3D(SfmPoint3D(42, Vec3(0.5, 1.2, -2.0), Vec3(0.8, 0.4, 0.2), Float32(0.35)))
+    tp.track.append(SfmTrackObs(10, 0))
+    tp.track.append(SfmTrackObs(11, 5))
+    tpts.append(tp^)
+    var pts_p = parse_colmap_points3d_bin(write_colmap_points3d_bin(tpts))
+    assert_equal(len(pts_p), 1)
+    assert_equal(len(pts_p[0].track), 2)
+    assert_equal(pts_p[0].track[1].image_id, 11)
+    assert_equal(pts_p[0].track[1].point2d_idx, 5)
+
+    # 3. Pure-Mojo H.264/AVC (`avc1`/`avcC`) + `soun` ALAC + `colr` BT.709 + `stss` + `co64` MP4
+    var frames = List[List[UInt32]]()
+    var f0 = List[UInt32](length=32 * 32, fill=UInt32(0xFF224488))
+    var f1 = f0.copy()  # Identical static frame -> P_Skip temporal compression!
+    var f2 = f0.copy()
+    f2[0] = UInt32(0xFFE0A020)
+    frames.append(f0^); frames.append(f1^); frames.append(f2^)
+    var pcm = List[Int16](length=2048, fill=Int16(1200))
+    var avc_bytes = encode_mp4_avc1_bytes(frames, 32, 32, 24, 30, pcm, 22050, use_co64=True)
+    var info = inspect_mp4_bytes(avc_bytes)
+    assert_true(info.valid, "H.264 avc1 MP4 failed inspection: " + info.error)
+    assert_equal(info.codec_tag, "avc1")
+    assert_true(info.has_avcc)
+    assert_true(info.has_colr_bt709)
+    assert_true(info.has_stss and info.sync_sample_count == 1)
+    assert_true(info.has_co64)
+    assert_true(info.has_audio_track and info.audio_codec_tag == "alac")
+    assert_true(info.sample_sizes[1] < info.sample_sizes[0] // 8, "P_Skip static frame must compress >8x vs IDR")
+
+    # End-to-end video_render & render_reel H.264 MP4 wiring
+    var mp4_path1 = "/tmp/flint_v6_w2_vid_" + String(pid) + ".mp4"
+    var vcfg = VideoRenderConfig("flint_launch_reel", 64, 48, 12, 4, 120.0)
+    var vr = write_mp4_avc1_av_video(mp4_path1, vcfg, True, False)
+    assert_true(vr[0] and vr[1] > 1000)
+    var v_info = inspect_mp4_bytes(read_bytes(mp4_path1))
+    assert_true(v_info.valid and v_info.codec_tag == "avc1" and v_info.has_audio_track)
+    _ = remove_file(mp4_path1)
+
+    var mp4_path2 = "/tmp/flint_v6_w2_reel_" + String(pid) + ".mp4"
+    var rcfg = ReelConfig("test_reel", 64, 48, 12, 8)
+    var rres = render_product_reel(mdl.meshes[0], rcfg, mp4_out=mp4_path2)
+    assert_true(rres.ok and rres.wrote_mp4 and rres.mp4_bytes > 1000)
+    _ = remove_file(mp4_path2)
+
+    print("  [PASS] Pillar 4: OpenUSD (.usda/.usdc/.usdz) + FBX 7.4 + Binary COLMAP + H.264 avc1 A/V MP4")
+
+
+# ============================================================================
+# Pillar 5: Float64 Analytic CAD + STEP Roundtrip + DXF + BVH/GJK-EPA Mating + GPU SDF
+# ============================================================================
+
+
+def test_pillar5_cad_dxf_mating_and_gpu_sdf() raises:
+    # 1. Precision Float64 analytic B-Rep (cylinder, sphere, cone, fillet, chamfer) + STEP roundtrip
+    var cyl = brep_cylinder_analytic(0.05, 0.20, 16, Vec3d(0.0, 0.1, 0.0), "Shaft")
+    var sph = brep_sphere_analytic(0.04, 12, 6, Vec3d(0.0, 0.0, 0.0), "Ball")
+    var cone = brep_cone_analytic(0.06, 0.02, 0.12, 16, Vec3d(0.0, 0.06, 0.0), "Nozzle")
+    var fbox = brep_fillet_box(0.12, 0.06, 0.08, 0.015, 4, Vec3d(0.0, 0.03, 0.0), "FilletHousing")
+    var cbox = brep_chamfer_box(0.12, 0.06, 0.08, 0.012, Vec3d(0.0, 0.03, 0.0), "ChamferHousing")
+    assert_true(brep_validate(cyl).is_closed)
+    assert_true(brep_validate(fbox).is_closed)
+    assert_true(brep_validate(cbox).is_closed)
+    assert_true(len(cyl.edge_curves) >= 2)
+    assert_true(len(fbox.edge_curves) == 4)
+
+    var step_cyl = export_brep_step(cyl, StepExportConfig(STEP_UNIT_MM, STEP_UP_Z, "Shaft"))
+    assert_true(step_cyl[1].ok)
+    assert_true(step_cyl[0].find("CYLINDRICAL_SURFACE") >= 0)
+    assert_true(step_cyl[0].find("CIRCLE") >= 0)
+    var imp_cyl = import_brep_step(step_cyl[0], True)
+    assert_true(imp_cyl.ok and len(imp_cyl.solids) == 1)
+    assert_true(imp_cyl.analytic_surface_count > 0)
+    assert_true(imp_cyl.analytic_circle_count >= 2)
+    assert_equal(len(imp_cyl.solids[0].faces), len(cyl.faces))
+
+    var step_sph = export_brep_step(sph)
+    assert_true(step_sph[0].find("SPHERICAL_SURFACE") >= 0)
+    var step_cone = export_brep_step(cone)
+    assert_true(step_cone[0].find("CONICAL_SURFACE") >= 0)
+
+    var bodies = List[BRepSolid]()
+    bodies.append(fbox.copy()); bodies.append(cyl.copy())
+    var asm_step = export_brep_assembly_step(bodies, "ValveAssembly")
+    assert_true(asm_step.find("NEXT_ASSEMBLY_USAGE_OCCURRENCE") >= 0)
+    var imp_asm = import_brep_step(asm_step, True)
+    assert_true(imp_asm.ok and len(imp_asm.solids) == 2 and imp_asm.assembly_occurrences == 2)
+
+    # 2. Complete DXF: BLOCKS/INSERT, ELLIPSE, SPLINE, DIMENSION, and open LINE+ARC contour chaining
+    var doc = DxfDocument("cad_v6", "mm")
+    var blk = DxfBlock("BOLT_HOLE")
+    var hc = DxfEntity(2, "HOLES")  # DXF_CIRCLE
+    hc.x0 = Float32(0.0); hc.y0 = Float32(0.0); hc.radius = Float32(5.0)
+    blk.entities.append(hc^)
+    doc.add_block(blk^)
+    doc.add_insert("BOLT_HOLE", Float32(25.0), Float32(25.0))
+    doc.add_ellipse(Float32(150.0), Float32(25.0), Float32(20.0), Float32(0.0), Float32(0.5))
+    var sp_pts: List[Vec2] = [Vec2(200, 0), Vec2(240, 0), Vec2(240, 40), Vec2(200, 40)]
+    doc.add_spline(sp_pts^, True)
+    doc.add_dimension(Float32(0.0), Float32(0.0), Float32(50.0), Float32(0.0), "50.0mm")
+    # Open LINE + ARC segments forming a closed D-shaped contour (x=0..50, y=0..50 with right semicircle)
+    doc.add_line(Float32(0.0), Float32(0.0), Float32(50.0), Float32(0.0))
+    doc.add_arc(Float32(50.0), Float32(25.0), Float32(25.0), Float32(270.0), Float32(90.0))
+    doc.add_line(Float32(50.0), Float32(50.0), Float32(0.0), Float32(50.0))
+    doc.add_line(Float32(0.0), Float32(50.0), Float32(0.0), Float32(0.0))
+
+    var dxf_txt = export_dxf(doc)
+    var doc2 = parse_dxf(dxf_txt, "cad_v6_rt")
+    assert_equal(len(doc2.blocks), 1)
+    var flat = expand_dxf_inserts(doc2)
+    assert_true(len(flat) >= len(doc2.entities))
+    var chained = chain_open_contours(flat)
+    assert_equal(len(chained), 1)
+    var solids = dxf_to_brep_solids(doc2, Float32(10.0))
+    assert_true(len(solids) >= 3, "Chained LINE+ARC + ELLIPSE + SPLINE + INSERT hole must extrude to BRepSolids")
+
+    # 3. BVH + Local GJK-EPA `part_mating` + `param`/`socket`/`mate` directive solver
+    # Build an L-shaped concave frame from two boxes whose global AABB encloses (0.5, 0.5, 0.0),
+    # and place a disjoint peg at (0.5, 0.5, 0.0) INSIDE the global AABB!
+    var base_bar = _make_box_mesh(0.0, 0.0, 0.0, 1.4, 0.2, 0.4)
+    var side_bar = _make_box_mesh(-0.6, 0.5, 0.0, 0.2, 1.0, 0.4)
+    var l_frame = base_bar.copy()
+    var v_off = l_frame.vertex_count()
+    for p in side_bar.positions:
+        l_frame.positions.append(p)
+    for idx in side_bar.indices:
+        l_frame.indices.append(idx + v_off)
+    var peg_clear = _make_box_mesh(0.2, 0.5, 0.0, 0.3, 0.3, 0.2)
+    var mr_clear = check_part_mating(l_frame, peg_clear, MatingContract("frame", "peg", FIT_CLEARANCE, 0.05, 0.50))
+    assert_true(mr_clear.passed, "Concave AABB enclosure must NOT cause false-positive interpenetration")
+    assert_equal(mr_clear.intersecting_tri_pairs, 0)
+    assert_equal(mr_clear.penetration_depth, Float32(0.0))
+
+    # True overlapping pair -> exact GJK-EPA penetration > 0
+    var box_a = _make_box_mesh(0.0, 0.0, 0.0, 1.0, 1.0, 1.0)
+    var box_b = _make_box_mesh(0.8, 0.0, 0.0, 1.0, 1.0, 1.0)
+    var mr_hit = check_part_mating(box_a, box_b, MatingContract("a", "b", FIT_FLUSH))
+    assert_false(mr_hit.passed)
+    assert_true(mr_hit.intersecting_tri_pairs > 0)
+    assert_true(mr_hit.penetration_depth > Float32(0.05))
+
+    # Parametric `param` / `socket` / `mate` directive placement
+    var part_a = _make_box_mesh(0.0, 0.0, 0.0, 1.0, 1.0, 1.0)
+    var part_b = _make_box_mesh(5.0, 5.0, 5.0, 0.6, 0.6, 0.6)
+    var sock_a = ParamSocket("top", Vec3(0.0, 0.5, 0.0), Vec3(0.0, 1.0, 0.0))
+    var sock_b = ParamSocket("bottom", Vec3(5.0, 4.7, 5.0), Vec3(0.0, -1.0, 0.0))
+    var params = Dict[String, Float32]()
+    params["gap_m"] = Float32(0.05)
+    var mdir = MateDirective("part_a", "top", "part_b", "bottom", FIT_CLEARANCE, "gap_m", Float32(0.02))
+    var solved = solve_mate_directive(part_a, part_b, sock_a, sock_b, mdir, params)
+    assert_true(solved[1].passed, "solve_mate_directive must satisfy FIT_CLEARANCE via param gap_m")
+    assert_true(abs(solved[1].min_distance - Float32(0.05)) < Float32(0.01))
+
+    # 4. Persistent Sparse-Brick `GpuSdfVolume` + full SdfGraph node coverage (`SDF_CONE`, `SDF_TWIST`)
+    var sg = SdfGraph()
+    var c_id = sg.cone(Float32(0.45), Float32(0.8), Vec3(0.0, 0.0, 0.0))
+    var tw_id = sg.twist(c_id, Float32(0.6))
+    sg.set_root(tw_id)
+    var flat_nodes = flatten_sdf_graph_for_gpu(sg)
+    assert_true(len(flat_nodes[0]) >= 32)
+    var mctx = try_create_max_context()
+    if mctx:
+        var vol = GpuSdfVolume(mctx.value(), sg, tw_id, Vec3(-0.7, -0.7, -0.7), Vec3(0.7, 0.7, 0.7), Float32(0.12))
+        assert_true(vol.brick_count >= 1)
+        var dirty_n = vol.apply_brush_stroke(Vec3(0.2, 0.0, 0.0), Float32(0.25), Float32(0.4), SDF_BRUSH_ADD)
+        assert_true(dirty_n >= 1 and dirty_n <= vol.brick_count)
+        var desc = vol.extract_surface_zero_readback()
+        assert_true(desc.zero_readback_ready)
+        assert_equal(desc.host_readbacks_performed, 0)
+        assert_equal(desc.allocated_bricks, vol.brick_count)
+
+    print("  [PASS] Pillar 5: Float64 analytic CAD/STEP + DXF + BVH/GJK-EPA mating + persistent GpuSdfVolume")
+
+
+def main() raises:
+    print("=== Flint v6 Wave 2 — Initiative #6 Content/CAD/ML Suite ===")
+    test_pillar1_ml_compact_and_resident()
+    test_pillar2_hdr_flip_nbv_and_unrender()
+    test_pillar3_uv_retopo_ktx2_meshopt_meshlets_qa()
+    test_pillar4_usd_fbx_colmap_and_h264_mp4()
+    test_pillar5_cad_dxf_mating_and_gpu_sdf()
+    print("=== ALL FLINT v6 WAVE 2 INITIATIVE #6 TESTS PASSED (5/5) ===")

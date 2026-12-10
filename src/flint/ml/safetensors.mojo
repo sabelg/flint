@@ -1,10 +1,19 @@
-"""Read named float16, bfloat16 and float32 weights from a bounded SafeTensors archive."""
+"""Read and write named float16, bfloat16, int8, uint8 and float32 weights from a SafeTensors archive."""
 
 from std.memory import bitcast
 from std.ffi import external_call
 from flint.assets.json import JsonDocument, parse_json
-from flint.ml.tensor import Tensor, numel_of
-from flint.platform.os import close_fd, file_size, open_read, read_bytes
+from flint.ml.tensor import (
+    DT_BF16,
+    DT_F16,
+    DT_F32,
+    DT_I8,
+    DT_U8,
+    Tensor,
+    dtype_bytes,
+    numel_of,
+)
+from flint.platform.os import close_fd, file_size, open_read, read_bytes, write_bytes
 
 
 struct _PrivateCheckpointMap(Movable):
@@ -98,7 +107,11 @@ struct SafeTensorWeights(Movable):
         var dims = self.header.object_get(node, "shape")
         var dtype = self.header.text(self.header.object_get(node, "dtype"))
         if self.header.array_size(dims) != len(shape) or (
-            dtype != "F16" and dtype != "BF16" and dtype != "F32"
+            dtype != "F16"
+            and dtype != "BF16"
+            and dtype != "F32"
+            and dtype != "I8"
+            and dtype != "U8"
         ):
             raise Error("Missing or incompatible tensor: " + key)
         for i in range(len(shape)):
@@ -108,7 +121,7 @@ struct SafeTensorWeights(Movable):
         var start = self.header.integer(self.header.at(pair, 0))
         var end = self.header.integer(self.header.at(pair, 1))
         var count = numel_of(shape)
-        var stride = 4 if dtype == "F32" else 2
+        var stride = 4 if dtype == "F32" else (2 if (dtype == "F16" or dtype == "BF16") else 1)
         if (
             self.header.array_size(pair) != 2
             or start < 0
@@ -118,6 +131,52 @@ struct SafeTensorWeights(Movable):
         ):
             raise Error("Invalid byte offsets for " + key)
         return self.data_offset + start, dtype^
+
+    def tensor_compact(
+        self,
+        key: String,
+        var shape: List[Int],
+        borrowed: Bool = True,
+        scale: Float32 = Float32(1.0),
+        zero_point: Int = 0,
+    ) raises -> Tensor:
+        """Zero-upcast SafeTensors load keeping F16/BF16 in 2 B/elem and I8/U8 in 1 B/elem.
+
+        When `borrowed=True`, returns a zero-copy borrowed `Tensor` pointing directly into the
+        memory-mapped archive. When `borrowed=False`, copies only the compact native bytes.
+        """
+        var offset, dtype = self.storage(key, shape)
+        var count = numel_of(shape)
+        var addr = self.address() + offset
+        var dt = DT_F32
+        if dtype == "F16":
+            dt = DT_F16
+        elif dtype == "BF16":
+            dt = DT_BF16
+        elif dtype == "I8":
+            dt = DT_I8
+        elif dtype == "U8":
+            dt = DT_U8
+        if borrowed:
+            return Tensor.borrowed_typed(dt, shape^, addr, scale, zero_point)
+        if dt == DT_F32:
+            var out = Tensor.zeros(shape^)
+            var src = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=addr)
+            for i in range(count):
+                out.f[i] = src.unsafe_load[alignment=1](i)
+            return out^
+        var nbytes = count * dtype_bytes(dt)
+        var raw = List[UInt8](length=nbytes, fill=0)
+        var src_b = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=addr)
+        for i in range(nbytes):
+            raw[i] = src_b.unsafe_load(i)
+        if dt == DT_F16:
+            return Tensor.f16(shape^, raw^)
+        if dt == DT_BF16:
+            return Tensor.bf16(shape^, raw^)
+        if dt == DT_I8:
+            return Tensor.int8(shape^, raw^, scale, zero_point)
+        return Tensor.uint8(shape^, raw^, scale, zero_point)
 
     def tensor(self, key: String, var shape: List[Int]) raises -> Tensor:
         var offset, dtype = self.storage(key, shape)
@@ -133,8 +192,65 @@ struct SafeTensorWeights(Movable):
             for i in range(count):
                 var high = UInt32(src.unsafe_load[alignment=1](i))
                 result.f[i] = bitcast[DType.float32](high << 16)
+        elif dtype == "I8":
+            var src = Pointer[Int8, ImmutAnyOrigin](unsafe_from_address=address)
+            for i in range(count):
+                result.f[i] = Float32(Int(src.unsafe_load(i)))
+        elif dtype == "U8":
+            var src = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=address)
+            for i in range(count):
+                result.f[i] = Float32(Int(src.unsafe_load(i)))
         else:
             var src = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=address)
             for i in range(count):
                 result.f[i] = src.unsafe_load[alignment=1](i)
         return result^
+
+
+def write_safetensors(
+    path: String, names: List[String], tensors: List[Tensor]
+) raises:
+    """Write a compliant SafeTensors archive preserving native F32/F16/BF16/I8/U8 payloads."""
+    if len(names) != len(tensors):
+        raise Error("write_safetensors: names/tensors length mismatch")
+    var hdr = String("{")
+    var offset = 0
+    for idx in range(len(names)):
+        ref t = tensors[idx]
+        var dt_str = String("F32")
+        if t.dtype == DT_F16:
+            dt_str = String("F16")
+        elif t.dtype == DT_BF16:
+            dt_str = String("BF16")
+        elif t.dtype == DT_I8:
+            dt_str = String("I8")
+        elif t.dtype == DT_U8:
+            dt_str = String("U8")
+        var nbytes = t.storage_bytes()
+        if idx > 0:
+            hdr += ","
+        hdr += '"' + names[idx] + '":{"dtype":"' + dt_str + '","shape":['
+        for d in range(len(t.shape)):
+            if d > 0:
+                hdr += ","
+            hdr += String(t.shape[d])
+        hdr += '],"data_offsets":[' + String(offset) + "," + String(offset + nbytes) + "]}"
+        offset += nbytes
+    hdr += "}"
+    var hdr_bytes = List[UInt8](hdr.as_bytes())
+    var hdr_len = len(hdr_bytes)
+    var out = List[UInt8](capacity=8 + hdr_len + offset)
+    for b in range(8):
+        out.append(UInt8((hdr_len >> (8 * b)) & 0xFF))
+    for i in range(hdr_len):
+        out.append(hdr_bytes[i])
+    for idx in range(len(tensors)):
+        ref t = tensors[idx]
+        var nbytes = t.storage_bytes()
+        if nbytes <= 0:
+            continue
+        var ptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=t.raw_ptr())
+        for i in range(nbytes):
+            out.append(ptr.unsafe_load(i))
+    if not write_bytes(path, out):
+        raise Error("write_safetensors: failed to write " + path)

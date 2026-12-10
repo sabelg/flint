@@ -237,11 +237,80 @@ def _aabb_iou(a: SurfacePointCloud, b: SurfacePointCloud) -> Float32:
     return inter / max(Float32(1e-9), uni)
 
 
+struct _PointGrid3D(Movable):
+    """Uniform 3D spatial-hash grid over normalized `[-0.5, 0.5]^3` point clouds for O(N) exact NN."""
+
+    var res: Int
+    var cell_size: Float32
+    var bmin: Vec3
+    var cells: List[List[Int]]
+
+    def __init__(out self, pts: List[Vec3], res: Int = 20):
+        self.res = max(4, min(48, res))
+        var n = len(pts)
+        var lo = pts[0] if n > 0 else Vec3(-0.5, -0.5, -0.5)
+        var hi = lo
+        for i in range(1, n):
+            var p = pts[i]
+            lo = Vec3(min(lo.x, p.x), min(lo.y, p.y), min(lo.z, p.z))
+            hi = Vec3(max(hi.x, p.x), max(hi.y, p.y), max(hi.z, p.z))
+        self.bmin = lo - Vec3(Float32(1.0e-4), Float32(1.0e-4), Float32(1.0e-4))
+        var span = max(Float32(1.0e-4), max(hi.x - lo.x, max(hi.y - lo.y, hi.z - lo.z)) + Float32(2.0e-4))
+        self.cell_size = span / Float32(self.res)
+        var total = self.res * self.res * self.res
+        self.cells = List[List[Int]](capacity=total)
+        for _ in range(total):
+            self.cells.append(List[Int]())
+        var inv_cs = Float32(1.0) / self.cell_size
+        for i in range(n):
+            var p = pts[i]
+            var ix = max(0, min(self.res - 1, Int((p.x - self.bmin.x) * inv_cs)))
+            var iy = max(0, min(self.res - 1, Int((p.y - self.bmin.y) * inv_cs)))
+            var iz = max(0, min(self.res - 1, Int((p.z - self.bmin.z) * inv_cs)))
+            self.cells[(iz * self.res + iy) * self.res + ix].append(i)
+
+    def nearest(self, query: Vec3, pts: List[Vec3]) -> Tuple[Int, Float32]:
+        """Exact nearest neighbor via expanding 3D voxel rings with lower-bound early exit."""
+        var inv_cs = Float32(1.0) / self.cell_size
+        var qx = max(0, min(self.res - 1, Int((query.x - self.bmin.x) * inv_cs)))
+        var qy = max(0, min(self.res - 1, Int((query.y - self.bmin.y) * inv_cs)))
+        var qz = max(0, min(self.res - 1, Int((query.z - self.bmin.z) * inv_cs)))
+        var best_d2 = Float32(1.0e30)
+        var best_i = 0
+
+        for r in range(self.res):
+            if r > 0:
+                var min_ring_d = Float32(max(0, r - 1)) * self.cell_size
+                if min_ring_d * min_ring_d >= best_d2:
+                    break
+            var x0 = max(0, qx - r); var x1 = min(self.res - 1, qx + r)
+            var y0 = max(0, qy - r); var y1 = min(self.res - 1, qy + r)
+            var z0 = max(0, qz - r); var z1 = min(self.res - 1, qz + r)
+            for iz in range(z0, z1 + 1):
+                for iy in range(y0, y1 + 1):
+                    for ix in range(x0, x1 + 1):
+                        if r > 0 and ix > qx - r and ix < qx + r and iy > qy - r and iy < qy + r and iz > qz - r and iz < qz + r:
+                            continue
+                        ref bucket = self.cells[(iz * self.res + iy) * self.res + ix]
+                        for bi in range(len(bucket)):
+                            var idx = bucket[bi]
+                            var d = query - pts[idx]
+                            var d2 = d.x * d.x + d.y * d.y + d.z * d.z
+                            if d2 < best_d2:
+                                best_d2 = d2
+                                best_i = idx
+        return (best_i, best_d2)
+
+
 def _score_clouds(pred: SurfacePointCloud, gt: SurfacePointCloud, yaw_deg: Int) -> MeshBenchmarkReport:
     var np = len(pred.positions)
     var ng = len(gt.positions)
     if np == 0 or ng == 0:
         return MeshBenchmarkReport(0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, yaw_deg, False)
+
+    var grid_res = 24 if max(np, ng) >= 2048 else 16
+    var gt_grid = _PointGrid3D(gt.positions, grid_res)
+    var pred_grid = _PointGrid3D(pred.positions, grid_res)
 
     var p2g_l1 = Float64(0.0)
     var p2g_l2 = Float64(0.0)
@@ -252,14 +321,9 @@ def _score_clouds(pred: SurfacePointCloud, gt: SurfacePointCloud, yaw_deg: Int) 
     for i in range(np):
         var pp = pred.positions[i]
         var pn = pred.normals[i]
-        var best_d2 = Float32(1e30)
-        var best_j = 0
-        for j in range(ng):
-            var d = pp - gt.positions[j]
-            var d2 = d.x * d.x + d.y * d.y + d.z * d.z
-            if d2 < best_d2:
-                best_d2 = d2
-                best_j = j
+        var nn = gt_grid.nearest(pp, gt.positions)
+        var best_j = nn[0]
+        var best_d2 = nn[1]
         var dist = sqrt(best_d2)
         p2g_l1 += Float64(dist)
         p2g_l2 += Float64(best_d2)
@@ -279,14 +343,9 @@ def _score_clouds(pred: SurfacePointCloud, gt: SurfacePointCloud, yaw_deg: Int) 
     for j in range(ng):
         var gp = gt.positions[j]
         var gn = gt.normals[j]
-        var best_d2 = Float32(1e30)
-        var best_i = 0
-        for i in range(np):
-            var d = gp - pred.positions[i]
-            var d2 = d.x * d.x + d.y * d.y + d.z * d.z
-            if d2 < best_d2:
-                best_d2 = d2
-                best_i = i
+        var nn = pred_grid.nearest(gp, pred.positions)
+        var best_i = nn[0]
+        var best_d2 = nn[1]
         var dist = sqrt(best_d2)
         g2p_l1 += Float64(dist)
         g2p_l2 += Float64(best_d2)

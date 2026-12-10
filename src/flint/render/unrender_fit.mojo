@@ -14,6 +14,7 @@ from std.math import abs, atan, atan2, cos, exp, log, max, min, sin, sqrt, tan
 from flint.assets.json_write import json_quote
 from flint.assets.model import NativeMesh
 from flint.core.math import Vec2, Vec3
+from flint.render.qa_score import score_hdr_flip_and_chamfer
 
 
 # ---------------------------------------------------------------------------
@@ -618,3 +619,435 @@ def audit_walk_clearance(
                     break
 
     return rep^
+
+
+# ---------------------------------------------------------------------------
+# 6. Automated RANSAC Vanishing-Point Extraction & 6-DoF PnP Camera Pose Solver
+# ---------------------------------------------------------------------------
+
+
+def _line_point_dist(l: Line2D, p: Vec2) -> Float32:
+    var d = l.b - l.a
+    var ln = d.length()
+    if ln < Float32(1.0e-5):
+        return (p - l.a).length()
+    return abs(d.x * (l.a.y - p.y) - (l.a.x - p.x) * d.y) / ln
+
+
+def extract_vanishing_points_ransac(
+    lines: List[Line2D],
+    inlier_thresh_px: Float32 = Float32(3.5),
+) -> Tuple[Bool, Vec2, Vec2]:
+    """Automatically clusters 2D line segments into two dominant vanishing points via consensus voting."""
+    var n = len(lines)
+    if n < 4:
+        return (False, Vec2(), Vec2())
+
+    var best_vp1 = Vec2()
+    var best_score1 = -1
+    var best_inliers1 = List[Bool](length=n, fill=False)
+
+    for i in range(n):
+        for j in range(i + 1, n):
+            var inter = intersect_lines_2d(lines[i], lines[j])
+            if not inter[0]:
+                continue
+            var cand = inter[1]
+            var cnt = 0
+            for k in range(n):
+                if _line_point_dist(lines[k], cand) <= inlier_thresh_px:
+                    cnt += 1
+            if cnt > best_score1:
+                best_score1 = cnt
+                best_vp1 = cand
+                for k in range(n):
+                    best_inliers1[k] = _line_point_dist(lines[k], cand) <= inlier_thresh_px
+
+    if best_score1 < 2:
+        return (False, Vec2(), Vec2())
+
+    var best_vp2 = Vec2()
+    var best_score2 = -1
+    for i in range(n):
+        if best_inliers1[i]:
+            continue
+        for j in range(i + 1, n):
+            if best_inliers1[j]:
+                continue
+            var inter = intersect_lines_2d(lines[i], lines[j])
+            if not inter[0]:
+                continue
+            var cand = inter[1]
+            var cnt = 0
+            for k in range(n):
+                if not best_inliers1[k] and _line_point_dist(lines[k], cand) <= inlier_thresh_px:
+                    cnt += 1
+            if cnt > best_score2:
+                best_score2 = cnt
+                best_vp2 = cand
+
+    if best_score2 < 2:
+        return (False, best_vp1, Vec2())
+    return (True, best_vp1, best_vp2)
+
+
+struct PnpPoseResult(Copyable, ImplicitlyCopyable, Movable):
+    """6-DoF Perspective-n-Point camera pose estimation result."""
+
+    var camera: UnrenderCamera
+    var reproj_rmse_px: Float32
+    var iterations: Int
+    var converged: Bool
+
+    def __init__(out self):
+        self.camera = UnrenderCamera()
+        self.reproj_rmse_px = Float32(1.0e9)
+        self.iterations = 0
+        self.converged = False
+
+
+def _solve_linear_6x6(mut a: List[Float64], mut b: List[Float64]) -> Tuple[Bool, List[Float64]]:
+    """Gaussian elimination with partial pivoting for 6x6 Levenberg-Marquardt normal equations."""
+    var n = 6
+    var x = List[Float64](length=n, fill=0.0)
+    for col in range(n):
+        var piv = col
+        var best = abs(a[col * n + col])
+        for row in range(col + 1, n):
+            var v = abs(a[row * n + col])
+            if v > best:
+                best = v
+                piv = row
+        if best < 1.0e-12:
+            return (False, x^)
+        if piv != col:
+            for j in range(col, n):
+                var tmp = a[col * n + j]
+                a[col * n + j] = a[piv * n + j]
+                a[piv * n + j] = tmp
+            var tb = b[col]
+            b[col] = b[piv]
+            b[piv] = tb
+        var diag = a[col * n + col]
+        for row in range(col + 1, n):
+            var fac = a[row * n + col] / diag
+            for j in range(col, n):
+                a[row * n + j] -= fac * a[col * n + j]
+            b[row] -= fac * b[col]
+    var r = n - 1
+    while r >= 0:
+        var s = b[r]
+        for j in range(r + 1, n):
+            s -= a[r * n + j] * x[j]
+        x[r] = s / a[r * n + r]
+        r -= 1
+    return (True, x^)
+
+
+def _pnp_reproj_rmse(cam: UnrenderCamera, pts3d: List[Vec3], pts2d: List[Vec2]) -> Float32:
+    var n = len(pts3d)
+    if n == 0:
+        return Float32(0.0)
+    var sq = Float64(0.0)
+    for i in range(n):
+        var proj = project_world_to_pixel(cam, pts3d[i])
+        if not proj[0]:
+            sq += 1.0e6
+        else:
+            var dx = Float64(proj[1].x - pts2d[i].x)
+            var dy = Float64(proj[1].y - pts2d[i].y)
+            sq += dx * dx + dy * dy
+    return Float32(sqrt(sq / Float64(n)))
+
+
+def _apply_pnp_delta(base: UnrenderCamera, p: List[Float64]) -> UnrenderCamera:
+    var c = base
+    c.eye = Vec3(Float32(p[0]), Float32(p[1]), Float32(p[2]))
+    c.yaw_deg = Float32(p[3])
+    c.pitch_deg = Float32(p[4])
+    c.roll_deg = Float32(p[5])
+    return c
+
+
+def solve_pnp_6dof(
+    pts3d: List[Vec3],
+    pts2d: List[Vec2],
+    init_cam: UnrenderCamera,
+    max_iters: Int = 40,
+) -> PnpPoseResult:
+    """Refines 6-DoF camera pose `[eye.xyz, yaw, pitch, roll]` via Levenberg-Marquardt PnP."""
+    var res = PnpPoseResult()
+    res.camera = init_cam
+    var n = min(len(pts3d), len(pts2d))
+    if n < 4:
+        return res^
+
+    var p = List[Float64](length=6, fill=0.0)
+    p[0] = Float64(init_cam.eye.x)
+    p[1] = Float64(init_cam.eye.y)
+    p[2] = Float64(init_cam.eye.z)
+    p[3] = Float64(init_cam.yaw_deg)
+    p[4] = Float64(init_cam.pitch_deg)
+    p[5] = Float64(init_cam.roll_deg)
+
+    var eps = List[Float64](length=6, fill=1.0e-3)
+    eps[3] = 1.0e-2; eps[4] = 1.0e-2; eps[5] = 1.0e-2
+    var lam = Float64(1.0e-2)
+    var cur_cam = _apply_pnp_delta(init_cam, p)
+    var cur_rmse = _pnp_reproj_rmse(cur_cam, pts3d, pts2d)
+
+    for it in range(max(1, max_iters)):
+        res.iterations = it + 1
+        if cur_rmse < Float32(1.0e-3):
+            res.converged = True
+            break
+        var jtj = List[Float64](length=36, fill=0.0)
+        var jtr = List[Float64](length=6, fill=0.0)
+
+        for i in range(n):
+            var p0 = project_world_to_pixel(cur_cam, pts3d[i])
+            if not p0[0]:
+                continue
+            var rx = Float64(p0[1].x - pts2d[i].x)
+            var ry = Float64(p0[1].y - pts2d[i].y)
+            var jx = List[Float64](length=6, fill=0.0)
+            var jy = List[Float64](length=6, fill=0.0)
+            for d in range(6):
+                var pp = p.copy()
+                pp[d] += eps[d]
+                var p1 = project_world_to_pixel(_apply_pnp_delta(init_cam, pp), pts3d[i])
+                if p1[0]:
+                    jx[d] = Float64(p1[1].x - p0[1].x) / eps[d]
+                    jy[d] = Float64(p1[1].y - p0[1].y) / eps[d]
+            for r in range(6):
+                jtr[r] -= jx[r] * rx + jy[r] * ry
+                for c in range(6):
+                    jtj[r * 6 + c] += jx[r] * jx[c] + jy[r] * jy[c]
+
+        for d in range(6):
+            jtj[d * 6 + d] += lam * max(1.0, jtj[d * 6 + d])
+
+        var solved = _solve_linear_6x6(jtj, jtr)
+        if not solved[0]:
+            lam *= 10.0
+            continue
+        var step = solved[1].copy()
+        var cand_p = p.copy()
+        for d in range(6):
+            var clamp_lim = 2.0 if d < 3 else 15.0
+            var dv = max(-clamp_lim, min(clamp_lim, step[d]))
+            cand_p[d] += dv
+        var cand_cam = _apply_pnp_delta(init_cam, cand_p)
+        var cand_rmse = _pnp_reproj_rmse(cand_cam, pts3d, pts2d)
+        if cand_rmse < cur_rmse:
+            p = cand_p^
+            cur_cam = cand_cam
+            cur_rmse = cand_rmse
+            lam = max(1.0e-5, lam * 0.3)
+            if cur_rmse < Float32(0.25):
+                res.converged = True
+        else:
+            lam = min(1.0e6, lam * 5.0)
+
+    res.camera = cur_cam
+    res.reproj_rmse_px = cur_rmse
+    if cur_rmse < Float32(1.0):
+        res.converged = True
+    return res^
+
+
+# ---------------------------------------------------------------------------
+# 7. Closed-Loop SPSA / Gauss-Newton Inverse-Rendering Optimizer
+# ---------------------------------------------------------------------------
+
+
+struct ClosedLoopSceneParams(Copyable, ImplicitlyCopyable, Movable):
+    """Differentiable parametric inverse-rendering state: pose, scale, albedo, roughness & light."""
+
+    var center_x: Float32
+    var center_y: Float32
+    var radius_px: Float32
+    var albedo_r: Float32
+    var albedo_g: Float32
+    var albedo_b: Float32
+    var light_intensity: Float32
+    var roughness: Float32
+
+    def __init__(
+        out self,
+        center_x: Float32 = 16.0,
+        center_y: Float32 = 16.0,
+        radius_px: Float32 = 8.0,
+        albedo_r: Float32 = 0.6,
+        albedo_g: Float32 = 0.5,
+        albedo_b: Float32 = 0.4,
+        light_intensity: Float32 = 2.0,
+        roughness: Float32 = 0.35,
+    ):
+        self.center_x = center_x
+        self.center_y = center_y
+        self.radius_px = radius_px
+        self.albedo_r = albedo_r
+        self.albedo_g = albedo_g
+        self.albedo_b = albedo_b
+        self.light_intensity = light_intensity
+        self.roughness = roughness
+
+
+def render_parametric_sphere_hdr(
+    params: ClosedLoopSceneParams, width: Int, height: Int
+) -> Tuple[List[Float32], List[UInt8]]:
+    """Fast analytical linear HDR PBR sphere renderer returning `(hdr_rgb, silhouette_mask)`."""
+    var n = width * height
+    var hdr = List[Float32](length=n * 3, fill=Float32(0.05))
+    var mask = List[UInt8](length=n, fill=UInt8(0))
+    var r_safe = max(Float32(1.5), params.radius_px)
+    var r2 = r_safe * r_safe
+    var ldir = Vec3(Float32(0.45), Float32(0.65), Float32(0.61)).normalized()
+    var vdir = Vec3(Float32(0.0), Float32(0.0), Float32(1.0))
+    var hdir = (ldir + vdir).normalized()
+    var rough = max(Float32(0.08), min(Float32(0.95), params.roughness))
+    var shininess = Float32(2.0) / (rough * rough) - Float32(2.0)
+    var li = max(Float32(0.05), params.light_intensity)
+
+    for y in range(height):
+        for x in range(width):
+            var dx = Float32(x) + Float32(0.5) - params.center_x
+            var dy = Float32(y) + Float32(0.5) - params.center_y
+            var d2 = dx * dx + dy * dy
+            if d2 <= r2:
+                var idx = y * width + x
+                mask[idx] = UInt8(255)
+                var nz = sqrt(max(Float32(0.0), r2 - d2)) / r_safe
+                var nrm = Vec3(dx / r_safe, -dy / r_safe, nz).normalized()
+                var ndl = max(Float32(0.0), nrm.dot(ldir))
+                var ndh = max(Float32(0.0), nrm.dot(hdir))
+                var spec = (ndh ** shininess) * Float32(0.4) * (Float32(1.0) - rough) * li
+                var amb = Float32(0.12)
+                var b = idx * 3
+                hdr[b] = max(Float32(0.0), params.albedo_r * (amb + ndl * li) + spec)
+                hdr[b + 1] = max(Float32(0.0), params.albedo_g * (amb + ndl * li) + spec)
+                hdr[b + 2] = max(Float32(0.0), params.albedo_b * (amb + ndl * li) + spec)
+    return (hdr^, mask^)
+
+
+struct ClosedLoopFitResult(Copyable, ImplicitlyCopyable, Movable):
+    var params: ClosedLoopSceneParams
+    var initial_loss: Float32
+    var final_loss: Float32
+    var initial_hdr_flip: Float32
+    var final_hdr_flip: Float32
+    var final_chamfer_px: Float32
+    var iterations: Int
+
+    def __init__(out self):
+        self.params = ClosedLoopSceneParams()
+        self.initial_loss = Float32(1.0)
+        self.final_loss = Float32(1.0)
+        self.initial_hdr_flip = Float32(1.0)
+        self.final_hdr_flip = Float32(1.0)
+        self.final_chamfer_px = Float32(0.0)
+        self.iterations = 0
+
+
+def _params_to_vec(p: ClosedLoopSceneParams) -> List[Float32]:
+    var v = List[Float32](capacity=8)
+    v.append(p.center_x); v.append(p.center_y); v.append(p.radius_px)
+    v.append(p.albedo_r); v.append(p.albedo_g); v.append(p.albedo_b)
+    v.append(p.light_intensity); v.append(p.roughness)
+    return v^
+
+
+def _vec_to_params(v: List[Float32], width: Int, height: Int) -> ClosedLoopSceneParams:
+    return ClosedLoopSceneParams(
+        max(Float32(2.0), min(Float32(width - 2), v[0])),
+        max(Float32(2.0), min(Float32(height - 2), v[1])),
+        max(Float32(2.0), min(Float32(min(width, height)) * Float32(0.48), v[2])),
+        max(Float32(0.02), min(Float32(1.0), v[3])),
+        max(Float32(0.02), min(Float32(1.0), v[4])),
+        max(Float32(0.02), min(Float32(1.0), v[5])),
+        max(Float32(0.1), min(Float32(12.0), v[6])),
+        max(Float32(0.08), min(Float32(0.95), v[7])),
+    )
+
+
+def optimize_unrender_closed_loop(
+    ref_hdr_rgb: List[Float32],
+    ref_mask: List[UInt8],
+    width: Int,
+    height: Int,
+    init_params: ClosedLoopSceneParams,
+    iters: Int = 24,
+) -> ClosedLoopFitResult:
+    """Closed-loop SPSA + coordinate refinement minimizing linear HDR-FLIP + 2D Chamfer error."""
+    var res = ClosedLoopFitResult()
+    var v = _params_to_vec(init_params)
+    var init_render = render_parametric_sphere_hdr(init_params, width, height)
+    var init_sc = score_hdr_flip_and_chamfer(init_render[0], ref_hdr_rgb, init_render[1], ref_mask, width, height)
+    res.initial_loss = init_sc.total_loss
+    res.initial_hdr_flip = init_sc.hdr_flip
+
+    var best_v = v.copy()
+    var best_loss = init_sc.total_loss
+    var best_flip = init_sc.hdr_flip
+    var best_chamfer = init_sc.chamfer_px
+
+    var step_scale = List[Float32](capacity=8)
+    step_scale.append(Float32(1.2)); step_scale.append(Float32(1.2)); step_scale.append(Float32(1.0))
+    step_scale.append(Float32(0.15)); step_scale.append(Float32(0.15)); step_scale.append(Float32(0.15))
+    step_scale.append(Float32(0.5)); step_scale.append(Float32(0.12))
+
+    var rng: UInt32 = UInt32(0x9E3779B9)
+    for it in range(max(1, iters)):
+        res.iterations = it + 1
+        var decay = Float32(1.0) / (Float32(1.0) + Float32(it) * Float32(0.08))
+        # Deterministic Rademacher perturbation vector for SPSA gradient estimate
+        var delta = List[Float32](length=8, fill=Float32(1.0))
+        var vp = best_v.copy()
+        var vm = best_v.copy()
+        for d in range(8):
+            rng = rng * UInt32(1664525) + UInt32(1013904223)
+            var sgn = Float32(1.0) if ((rng >> 31) == UInt32(0)) else Float32(-1.0)
+            var ck = step_scale[d] * Float32(0.45) * decay
+            delta[d] = sgn * ck
+            vp[d] += delta[d]
+            vm[d] -= delta[d]
+        var rp = render_parametric_sphere_hdr(_vec_to_params(vp, width, height), width, height)
+        var rm = render_parametric_sphere_hdr(_vec_to_params(vm, width, height), width, height)
+        var sp = score_hdr_flip_and_chamfer(rp[0], ref_hdr_rgb, rp[1], ref_mask, width, height)
+        var sm = score_hdr_flip_and_chamfer(rm[0], ref_hdr_rgb, rm[1], ref_mask, width, height)
+
+        # Keep whichever probe improved directly, plus take an SPSA gradient step
+        if sp.total_loss < best_loss:
+            best_loss = sp.total_loss
+            best_flip = sp.hdr_flip
+            best_chamfer = sp.chamfer_px
+            best_v = _params_to_vec(_vec_to_params(vp, width, height))
+        if sm.total_loss < best_loss:
+            best_loss = sm.total_loss
+            best_flip = sm.hdr_flip
+            best_chamfer = sm.chamfer_px
+            best_v = _params_to_vec(_vec_to_params(vm, width, height))
+
+        var diff = sp.total_loss - sm.total_loss
+        var cand = best_v.copy()
+        for d in range(8):
+            if abs(delta[d]) > Float32(1.0e-6):
+                var g_est = diff / (Float32(2.0) * delta[d])
+                var lr = step_scale[d] * step_scale[d] * Float32(0.35) * decay
+                var upd = max(-step_scale[d] * decay, min(step_scale[d] * decay, -lr * g_est))
+                cand[d] += upd
+        var cand_p = _vec_to_params(cand, width, height)
+        var rc = render_parametric_sphere_hdr(cand_p, width, height)
+        var sc = score_hdr_flip_and_chamfer(rc[0], ref_hdr_rgb, rc[1], ref_mask, width, height)
+        if sc.total_loss < best_loss:
+            best_loss = sc.total_loss
+            best_flip = sc.hdr_flip
+            best_chamfer = sc.chamfer_px
+            best_v = _params_to_vec(cand_p)
+
+    res.params = _vec_to_params(best_v, width, height)
+    res.final_loss = best_loss
+    res.final_hdr_flip = best_flip
+    res.final_chamfer_px = best_chamfer
+    return res^

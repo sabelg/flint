@@ -5,7 +5,14 @@ from flint.ml.ops import layer_norm, MAX_RANGE_ELEMS
 from flint.ml.safetensors import SafeTensorWeights
 from flint.ml.tensor import DT_I32, Tensor
 from flint.ml.trellis2_flow import StructureVelocityModel
-from flint.ml.ultratex_gpu import UltraTexGpu
+from flint.ml.ultratex_gpu import (
+    ACT_GELU,
+    ACT_NONE,
+    ResidentBlockSpec,
+    ResidentRunStats,
+    UltraTexGpu,
+    run_blocks_resident_cpu,
+)
 from flint.ml.ultratex_gpu_attention import gpu_sparse_attention
 from flint.ml.vision_ops import weighted_linear
 
@@ -292,3 +299,34 @@ struct PixalFlow(Movable, StructureVelocityModel):
             for r in range(SITES):
                 velocity.f[ch * SITES + r] = rows.f[r * 8 + ch]
         return velocity^
+
+    def run_blocks_resident(
+        mut self,
+        x: Tensor,
+        start_block: Int,
+        num_blocks: Int,
+        hidden_dim: Int = 8192,
+    ) raises -> Tuple[Tensor, ResidentRunStats]:
+        """Run a contiguous range of PixalFlow MLP blocks strictly GPU-resident without per-block host syncs."""
+        var specs = List[ResidentBlockSpec](capacity=num_blocks * 2)
+        for b in range(start_block, start_block + num_blocks):
+            var key = "blocks." + String(b) + "."
+            specs.append(ResidentBlockSpec(key + "mlp.mlp.0", hidden_dim, ACT_GELU, False))
+            specs.append(ResidentBlockSpec(key + "mlp.mlp.2", WIDTH, ACT_NONE, False))
+        return self.gpu.run_blocks_resident(self.weights, x, specs)
+
+
+def pixal_run_blocks_resident(
+    weights: SafeTensorWeights,
+    x: Tensor,
+    specs: List[ResidentBlockSpec],
+    use_gpu: Bool = True,
+) raises -> Tuple[Tensor, ResidentRunStats]:
+    """Batched resident block runner for Pixal3D/UltraTex checkpoints (GPU with automatic CPU fallback)."""
+    if use_gpu:
+        try:
+            var gpu = UltraTexGpu()
+            return gpu.run_blocks_resident(weights, x, specs)
+        except:
+            pass
+    return run_blocks_resident_cpu(weights, x, specs)

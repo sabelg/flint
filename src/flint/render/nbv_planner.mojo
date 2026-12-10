@@ -68,12 +68,185 @@ struct NbvPlanResult(Copyable, Movable):
     var total_weighted_area: Float32
     var final_coverage: Float32
     var candidate_count: Int
+    var used_bvh_occlusion: Bool
+    var occlusion_rays_cast: Int
+    var occluded_samples: Int
 
     def __init__(out self):
         self.views = List[NbvCameraView]()
         self.total_weighted_area = Float32(0.0)
         self.final_coverage = Float32(0.0)
         self.candidate_count = 0
+        self.used_bvh_occlusion = False
+        self.occlusion_rays_cast = 0
+        self.occluded_samples = 0
+
+
+struct _NbvBvhNode(Copyable, ImplicitlyCopyable, Movable):
+    var bmin: Vec3
+    var bmax: Vec3
+    var left: Int
+    var right: Int
+    var first: Int
+    var count: Int
+
+    def __init__(out self):
+        self.bmin = Vec3(0, 0, 0)
+        self.bmax = Vec3(0, 0, 0)
+        self.left = -1
+        self.right = -1
+        self.first = 0
+        self.count = 0
+
+
+struct _NbvBvh(Copyable, Movable):
+    var nodes: List[_NbvBvhNode]
+    var tri_order: List[Int]
+
+    def __init__(out self):
+        self.nodes = List[_NbvBvhNode]()
+        self.tri_order = List[Int]()
+
+    def build(
+        mut self,
+        tri_v0: List[Vec3],
+        tri_v1: List[Vec3],
+        tri_v2: List[Vec3],
+        tri_c: List[Vec3],
+    ):
+        var n = len(tri_v0)
+        self.nodes = List[_NbvBvhNode](capacity=max(1, n * 2))
+        self.tri_order = List[Int](capacity=n)
+        for i in range(n):
+            self.tri_order.append(i)
+        if n == 0:
+            return
+        _ = self._build_range(0, n, tri_v0, tri_v1, tri_v2, tri_c, 0)
+
+    def _build_range(
+        mut self,
+        start: Int,
+        end: Int,
+        tri_v0: List[Vec3],
+        tri_v1: List[Vec3],
+        tri_v2: List[Vec3],
+        tri_c: List[Vec3],
+        depth: Int,
+    ) -> Int:
+        var node_idx = len(self.nodes)
+        var node = _NbvBvhNode()
+        var first_ti = self.tri_order[start]
+        var bmin = tri_v0[first_ti]
+        var bmax = tri_v0[first_ti]
+        var cmin = tri_c[first_ti]
+        var cmax = tri_c[first_ti]
+        for k in range(start, end):
+            var ti = self.tri_order[k]
+            var p0 = tri_v0[ti]
+            var p1 = tri_v1[ti]
+            var p2 = tri_v2[ti]
+            bmin = Vec3(
+                min(bmin.x, min(p0.x, min(p1.x, p2.x))),
+                min(bmin.y, min(p0.y, min(p1.y, p2.y))),
+                min(bmin.z, min(p0.z, min(p1.z, p2.z))),
+            )
+            bmax = Vec3(
+                max(bmax.x, max(p0.x, max(p1.x, p2.x))),
+                max(bmax.y, max(p0.y, max(p1.y, p2.y))),
+                max(bmax.z, max(p0.z, max(p1.z, p2.z))),
+            )
+            var c = tri_c[ti]
+            cmin = Vec3(min(cmin.x, c.x), min(cmin.y, c.y), min(cmin.z, c.z))
+            cmax = Vec3(max(cmax.x, c.x), max(cmax.y, c.y), max(cmax.z, c.z))
+        node.bmin = bmin
+        node.bmax = bmax
+        var cnt = end - start
+        if cnt <= 4 or depth >= 28:
+            node.first = start
+            node.count = cnt
+            self.nodes.append(node)
+            return node_idx
+        var ext = cmax - cmin
+        var axis = 0
+        if ext.y >= ext.x and ext.y >= ext.z:
+            axis = 1
+        elif ext.z >= ext.x and ext.z >= ext.y:
+            axis = 2
+        var split_val = (cmin.x + cmax.x) * Float32(0.5)
+        if axis == 1:
+            split_val = (cmin.y + cmax.y) * Float32(0.5)
+        elif axis == 2:
+            split_val = (cmin.z + cmax.z) * Float32(0.5)
+        var mid = start
+        for k in range(start, end):
+            var ti = self.tri_order[k]
+            var cv = tri_c[ti].x if axis == 0 else (tri_c[ti].y if axis == 1 else tri_c[ti].z)
+            if cv < split_val:
+                var tmp = self.tri_order[mid]
+                self.tri_order[mid] = ti
+                self.tri_order[k] = tmp
+                mid += 1
+        if mid == start or mid == end:
+            mid = start + cnt // 2
+        self.nodes.append(node)
+        var left_idx = self._build_range(start, mid, tri_v0, tri_v1, tri_v2, tri_c, depth + 1)
+        var right_idx = self._build_range(mid, end, tri_v0, tri_v1, tri_v2, tri_c, depth + 1)
+        self.nodes[node_idx].left = left_idx
+        self.nodes[node_idx].right = right_idx
+        return node_idx
+
+    @always_inline
+    def _aabb_hit(self, bmin: Vec3, bmax: Vec3, orig: Vec3, inv_dir: Vec3, max_t: Float32) -> Bool:
+        var t0x = (bmin.x - orig.x) * inv_dir.x
+        var t1x = (bmax.x - orig.x) * inv_dir.x
+        var tmin = min(t0x, t1x)
+        var tmax = max(t0x, t1x)
+        var t0y = (bmin.y - orig.y) * inv_dir.y
+        var t1y = (bmax.y - orig.y) * inv_dir.y
+        tmin = max(tmin, min(t0y, t1y))
+        tmax = min(tmax, max(t0y, t1y))
+        var t0z = (bmin.z - orig.z) * inv_dir.z
+        var t1z = (bmax.z - orig.z) * inv_dir.z
+        tmin = max(tmin, min(t0z, t1z))
+        tmax = min(tmax, max(t0z, t1z))
+        return tmax >= max(Float32(0.0), tmin) and tmin <= max_t
+
+    def any_hit(
+        self,
+        orig: Vec3,
+        dir: Vec3,
+        max_t: Float32,
+        skip_tri: Int,
+        tri_v0: List[Vec3],
+        tri_v1: List[Vec3],
+        tri_v2: List[Vec3],
+    ) -> Bool:
+        if len(self.nodes) == 0:
+            return False
+        var inv_x = Float32(1.0) / dir.x if abs(dir.x) > Float32(1.0e-8) else Float32(1.0e18)
+        var inv_y = Float32(1.0) / dir.y if abs(dir.y) > Float32(1.0e-8) else Float32(1.0e18)
+        var inv_z = Float32(1.0) / dir.z if abs(dir.z) > Float32(1.0e-8) else Float32(1.0e18)
+        var inv_dir = Vec3(inv_x, inv_y, inv_z)
+        var stack = List[Int](capacity=64)
+        stack.append(0)
+        while len(stack) > 0:
+            var idx = stack.pop()
+            var nd = self.nodes[idx]
+            if not self._aabb_hit(nd.bmin, nd.bmax, orig, inv_dir, max_t):
+                continue
+            if nd.count > 0:
+                for k in range(nd.first, nd.first + nd.count):
+                    var oi = self.tri_order[k]
+                    if oi == skip_tri:
+                        continue
+                    if _ray_tri_hit(orig, dir, tri_v0[oi], tri_v1[oi], tri_v2[oi], max_t):
+                        return True
+            else:
+                if nd.left >= 0:
+                    stack.append(nd.left)
+                if nd.right >= 0:
+                    stack.append(nd.right)
+        return False
 
 
 @always_inline
@@ -188,9 +361,14 @@ def plan_next_best_views(
     var n_cands = len(cand_pos)
     res.candidate_count = n_cands
 
-    # Precompute visibility quality matrix [n_cands * n_tris] in [0, 1]
+    # Precompute visibility quality matrix [n_cands * n_tris] in [0, 1] using BVH raycasting
+    # (no 1,200-triangle occlusion cutoff; handles arbitrary production triangle counts in O(log F)).
     var vis = List[Float32](length=n_cands * n_tris, fill=Float32(0.0))
-    var do_occ = check_self_occlusion and n_tris <= 1200
+    var do_occ = check_self_occlusion
+    var bvh = _NbvBvh()
+    if do_occ:
+        bvh.build(tri_v0, tri_v1, tri_v2, tri_c)
+        res.used_bvh_occlusion = True
 
     for ci in range(n_cands):
         var cpos = cand_pos[ci]
@@ -207,13 +385,11 @@ def plan_next_best_views(
                 continue
             var occluded = False
             if do_occ:
+                res.occlusion_rays_cast += 1
                 var ray_o = tri_c[ti] + tri_n[ti] * Float32(1.0e-3)
-                for oi in range(n_tris):
-                    if oi == ti:
-                        continue
-                    if _ray_tri_hit(ray_o, vdir, tri_v0[oi], tri_v1[oi], tri_v2[oi], dist):
-                        occluded = True
-                        break
+                occluded = bvh.any_hit(ray_o, vdir, dist, ti, tri_v0, tri_v1, tri_v2)
+                if occluded:
+                    res.occluded_samples += 1
             if not occluded:
                 # Quality score rewards frontal views over grazing angles
                 vis[ci * n_tris + ti] = min(Float32(1.0), (ndv - min_view_cos) / max(Float32(0.1), Float32(0.55) - min_view_cos))

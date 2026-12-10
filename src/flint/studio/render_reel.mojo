@@ -21,7 +21,8 @@ from flint.assets.model import NativeMesh
 from flint.core.math import Vec3
 from flint.platform.os import make_dirs, parent_directory, write_file_durable
 from flint.sketch.stage_capture import write_animated_gif
-from flint.studio.video_render import write_y4m_video
+from flint.studio.mp4_muxer import write_mp4_avc1_video
+from flint.studio.video_render import synthesize_beat_pcm_i16, write_y4m_video
 
 
 comptime REEL_PASS_CORAL_HERO: Int = 0
@@ -660,6 +661,8 @@ struct ReelRenderResult(Copyable, Movable):
     var shot_count: Int
     var wrote_gif: Bool
     var wrote_y4m: Bool
+    var wrote_mp4: Bool
+    var mp4_bytes: Int
     var wrote_html: Bool
     var wrote_beats: Bool
     var wrote_timeline_png: Bool
@@ -672,6 +675,8 @@ struct ReelRenderResult(Copyable, Movable):
         self.shot_count = 0
         self.wrote_gif = False
         self.wrote_y4m = False
+        self.wrote_mp4 = False
+        self.mp4_bytes = 0
         self.wrote_html = False
         self.wrote_beats = False
         self.wrote_timeline_png = False
@@ -713,6 +718,8 @@ def render_product_reel(
     html_out: String = "",
     beats_out: String = "",
     timeline_png_out: String = "",
+    mp4_out: String = "",
+    mp4_with_audio: Bool = True,
 ) -> ReelRenderResult:
     """Renders all 4 product-reel passes, analyzes beats/cuts, and writes requested outputs."""
     var res = ReelRenderResult()
@@ -738,6 +745,11 @@ def render_product_reel(
         if pdir.byte_length() > 0:
             _ = make_dirs(pdir)
         res.wrote_y4m = write_y4m_video(y4m_out, frames, cfg.width, cfg.height, cfg.fps)
+    if mp4_out.byte_length() > 0:
+        var pcm = synthesize_beat_pcm_i16(Float32(cfg.frames) / Float32(cfg.fps), Float32(120.0), 22050) if mp4_with_audio else List[Int16]()
+        var mres = write_mp4_avc1_video(mp4_out, frames, cfg.width, cfg.height, cfg.fps, pcm, 22050, False)
+        res.wrote_mp4 = mres[0]
+        res.mp4_bytes = mres[1]
     if html_out.byte_length() > 0:
         res.wrote_html = _write_str_file(html_out, export_reel_preview_html(cfg.name, res.beats_json))
     if beats_out.byte_length() > 0:
