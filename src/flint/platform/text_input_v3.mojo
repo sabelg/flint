@@ -24,11 +24,112 @@ comptime TI3_EV_DONE: Int = 5
 comptime TI3_REQ_DESTROY: Int = 0
 comptime TI3_REQ_ENABLE: Int = 1
 comptime TI3_REQ_DISABLE: Int = 2
+comptime TI3_REQ_SET_SURROUNDING_TEXT: Int = 3
+comptime TI3_REQ_SET_TEXT_CHANGE_CAUSE: Int = 4
 comptime TI3_REQ_SET_CONTENT_TYPE: Int = 5
 comptime TI3_REQ_SET_CURSOR_RECTANGLE: Int = 6
 comptime TI3_REQ_COMMIT: Int = 7
 
 comptime TI3_MANAGER_GET_TEXT_INPUT: Int = 1
+comptime TI3_MAX_SURROUNDING_BYTES: Int = 4000
+
+# zwp_text_input_v3.change_cause
+comptime TI3_CHANGE_CAUSE_INPUT_METHOD: Int = 0
+comptime TI3_CHANGE_CAUSE_OTHER: Int = 1
+
+# zwp_text_input_v3.content_hint & content_purpose
+comptime TI3_CONTENT_HINT_NONE: Int = 0
+comptime TI3_CONTENT_HINT_COMPLETION: Int = 1
+comptime TI3_CONTENT_HINT_SPELLCHECK: Int = 2
+comptime TI3_CONTENT_HINT_AUTO_CAPITALIZATION: Int = 4
+comptime TI3_CONTENT_HINT_SENSITIVE_DATA: Int = 64
+
+comptime TI3_CONTENT_PURPOSE_NORMAL: Int = 0
+comptime TI3_CONTENT_PURPOSE_DIGITS: Int = 2
+comptime TI3_CONTENT_PURPOSE_NUMBER: Int = 3
+comptime TI3_CONTENT_PURPOSE_URL: Int = 5
+comptime TI3_CONTENT_PURPOSE_EMAIL: Int = 6
+comptime TI3_CONTENT_PURPOSE_PASSWORD: Int = 9
+comptime TI3_CONTENT_PURPOSE_PIN: Int = 10
+
+
+def _ti_append32(mut out: List[UInt8], value: Int):
+    var u = UInt32(value)
+    out.append(UInt8(u & 0xFF))
+    out.append(UInt8((u >> 8) & 0xFF))
+    out.append(UInt8((u >> 16) & 0xFF))
+    out.append(UInt8((u >> 24) & 0xFF))
+
+
+def _ti_append_string(mut out: List[UInt8], text: String):
+    var bytes = text.as_bytes()
+    var n = len(bytes) + 1
+    _ti_append32(out, n)
+    for i in range(len(bytes)):
+        out.append(bytes[i])
+    out.append(0)
+    while len(out) % 4 != 0:
+        out.append(0)
+
+
+def ti3_pack_set_surrounding_text(text: String, cursor_byte: Int, anchor_byte: Int) -> List[UInt8]:
+    """Packs `zwp_text_input_v3.set_surrounding_text(text, cursor, anchor)` wire body (clamped to 4000B)."""
+    var bytes = text.as_bytes()
+    var n = len(bytes)
+    var cur = max(0, min(n, cursor_byte))
+    var anc = max(0, min(n, anchor_byte))
+    var slice_text = text
+    if n > TI3_MAX_SURROUNDING_BYTES:
+        var start = max(0, min(cur, n - TI3_MAX_SURROUNDING_BYTES))
+        while start < n and (Int(bytes[start]) & 0xC0) == 0x80:
+            start += 1
+        var end = min(n, start + TI3_MAX_SURROUNDING_BYTES)
+        while end > start and end < n and (Int(bytes[end]) & 0xC0) == 0x80:
+            end -= 1
+        slice_text = String(text[byte=start:end])
+        cur = max(0, min(end - start, cur - start))
+        anc = max(0, min(end - start, anc - start))
+    var out = List[UInt8]()
+    _ti_append_string(out, slice_text)
+    _ti_append32(out, cur)
+    _ti_append32(out, anc)
+    return out^
+
+
+def ti3_pack_set_text_change_cause(cause: Int) -> List[UInt8]:
+    """Packs `zwp_text_input_v3.set_text_change_cause(cause)` wire body."""
+    var out = List[UInt8](capacity=4)
+    _ti_append32(out, cause)
+    return out^
+
+
+def ti3_pack_set_content_type(hint: Int, purpose: Int) -> List[UInt8]:
+    """Packs `zwp_text_input_v3.set_content_type(hint, purpose)` wire body."""
+    var out = List[UInt8](capacity=8)
+    _ti_append32(out, hint)
+    _ti_append32(out, purpose)
+    return out^
+
+
+def ti3_apply_delete_surrounding(
+    text: String, cursor_byte: Int, before_bytes: Int, after_bytes: Int
+) -> Tuple[String, Int]:
+    """Applies `delete_surrounding_text(before, after)` around `cursor_byte` on UTF-8 codepoint boundaries."""
+    var bytes = text.as_bytes()
+    var n = len(bytes)
+    var cur = max(0, min(n, cursor_byte))
+    var del_start = max(0, cur - max(0, before_bytes))
+    while del_start > 0 and (Int(bytes[del_start]) & 0xC0) == 0x80:
+        del_start -= 1
+    var del_end = min(n, cur + max(0, after_bytes))
+    while del_end < n and (Int(bytes[del_end]) & 0xC0) == 0x80:
+        del_end += 1
+    var out = List[UInt8](capacity=n - (del_end - del_start))
+    for i in range(del_start):
+        out.append(bytes[i])
+    for i in range(del_end, n):
+        out.append(bytes[i])
+    return (String(unsafe_from_utf8=out), del_start)
 
 
 def _ti_get32(data: List[UInt8], offset: Int) -> Int:
@@ -95,6 +196,15 @@ struct TextInputV3State(Copyable, Movable):
     var rect_y: Int
     var rect_w: Int
     var rect_h: Int
+    # Client -> compositor surrounding text & semantic content type (v6)
+    var surrounding_text: String
+    var surrounding_cursor: Int
+    var surrounding_anchor: Int
+    var surrounding_dirty: Bool
+    var text_change_cause: Int
+    var content_hint: Int
+    var content_purpose: Int
+    var content_type_dirty: Bool
 
     def __init__(out self):
         self.pending_preedit = String()
@@ -119,6 +229,46 @@ struct TextInputV3State(Copyable, Movable):
         self.rect_y = -1
         self.rect_w = -1
         self.rect_h = -1
+        self.surrounding_text = String()
+        self.surrounding_cursor = 0
+        self.surrounding_anchor = 0
+        self.surrounding_dirty = False
+        self.text_change_cause = TI3_CHANGE_CAUSE_OTHER
+        self.content_hint = TI3_CONTENT_HINT_NONE
+        self.content_purpose = TI3_CONTENT_PURPOSE_NORMAL
+        self.content_type_dirty = False
+
+    def set_surrounding_text(
+        mut self,
+        text: String,
+        cursor_byte: Int,
+        anchor_byte: Int,
+        cause: Int = TI3_CHANGE_CAUSE_OTHER,
+    ):
+        var n = text.byte_length()
+        var cur = max(0, min(n, cursor_byte))
+        var anc = max(0, min(n, anchor_byte))
+        if (
+            text != self.surrounding_text
+            or cur != self.surrounding_cursor
+            or anc != self.surrounding_anchor
+            or cause != self.text_change_cause
+        ):
+            self.surrounding_text = text
+            self.surrounding_cursor = cur
+            self.surrounding_anchor = anc
+            self.text_change_cause = cause
+            self.surrounding_dirty = True
+
+    def set_content_type(mut self, hint: Int, purpose: Int):
+        if hint != self.content_hint or purpose != self.content_purpose:
+            self.content_hint = hint
+            self.content_purpose = purpose
+            self.content_type_dirty = True
+
+    def clear_outgoing_dirty(mut self):
+        self.surrounding_dirty = False
+        self.content_type_dirty = False
 
     def _reset_pending(mut self):
         self.pending_preedit = String()

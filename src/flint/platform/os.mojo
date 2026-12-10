@@ -1,4 +1,4 @@
-"""Native Linux operating-system services used by Flint Engine.
+"""Cross-platform native operating-system services and target ABI layouts for Flint Engine.
 
 Only system calls and the C ABI exported by the host C runtime are touched here.
 No third-party compatibility library is linked into the game.
@@ -7,6 +7,268 @@ from std.ffi import external_call
 from std.math import isfinite
 from std.sys.info import CompilationTarget
 from std.time import monotonic
+
+# Explicit target OS and architecture identifiers (desktop + mobile + web).
+comptime TARGET_OS_LINUX: Int = 1
+comptime TARGET_OS_WINDOWS: Int = 2
+comptime TARGET_OS_MACOS: Int = 3
+comptime TARGET_OS_ANDROID: Int = 4
+comptime TARGET_OS_IOS: Int = 5
+
+comptime TARGET_ARCH_X86_64: Int = 1
+comptime TARGET_ARCH_AARCH64: Int = 2
+comptime TARGET_ARCH_WASM32: Int = 3
+
+# Thread-local errno symbol conventions across C runtimes.
+comptime ERRNO_SYM_GLIBC: Int = 0    # __errno_location (Linux glibc/musl)
+comptime ERRNO_SYM_BIONIC: Int = 1   # __errno (Android Bionic)
+comptime ERRNO_SYM_DARWIN: Int = 2   # __error (macOS / iOS Darwin)
+comptime ERRNO_SYM_WIN32: Int = 3    # _errno / GetLastError (Windows UCRT)
+
+# Vulkan WSI surface structure types for mobile contracts.
+comptime VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR: UInt32 = 1000008000
+comptime VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT: UInt32 = 1000217000
+
+
+@fieldwise_init
+struct TargetOsAbiLayout(Copyable, ImplicitlyCopyable, Movable):
+    """Per-(OS, Arch) C-runtime ABI layout constants replacing hardcoded Linux x86-64 assumptions."""
+    var os_id: Int
+    var arch_id: Int
+    var stat_bytes: Int
+    var stat_mode_offset: Int
+    var stat_size_offset: Int
+    var stat_mtime_sec_offset: Int
+    var stat_mtime_nsec_offset: Int
+    var dirent_name_offset: Int
+    var o_directory_flag: Int32
+    var o_cloexec_flag: Int32
+    var errno_symbol_id: Int
+    var supports_fork_exec: Bool
+    var sandboxed_fs: Bool
+
+
+def current_target_os() -> Int:
+    comptime if CompilationTarget.is_macos():
+        return TARGET_OS_MACOS
+    elif CompilationTarget.is_linux():
+        return TARGET_OS_LINUX
+    else:
+        return TARGET_OS_WINDOWS
+
+
+def current_target_arch() -> Int:
+    comptime if CompilationTarget.is_x86():
+        return TARGET_ARCH_X86_64
+    else:
+        return TARGET_ARCH_AARCH64
+
+
+def target_os_name(os_id: Int) -> String:
+    if os_id == TARGET_OS_LINUX:
+        return "linux"
+    if os_id == TARGET_OS_WINDOWS:
+        return "windows"
+    if os_id == TARGET_OS_MACOS:
+        return "macos"
+    if os_id == TARGET_OS_ANDROID:
+        return "android"
+    if os_id == TARGET_OS_IOS:
+        return "ios"
+    return "unknown"
+
+
+def target_arch_name(arch_id: Int) -> String:
+    if arch_id == TARGET_ARCH_X86_64:
+        return "x86_64"
+    if arch_id == TARGET_ARCH_AARCH64:
+        return "aarch64"
+    if arch_id == TARGET_ARCH_WASM32:
+        return "wasm32"
+    return "unknown"
+
+
+def target_os_abi_layout(os_id: Int, arch_id: Int) -> TargetOsAbiLayout:
+    """Returns exact `struct stat`, `struct dirent`, `O_DIRECTORY`, `errno`, and sandbox flags for `(os_id, arch_id)`."""
+    if os_id == TARGET_OS_LINUX:
+        if arch_id == TARGET_ARCH_X86_64:
+            return TargetOsAbiLayout(
+                TARGET_OS_LINUX, TARGET_ARCH_X86_64,
+                144, 24, 48, 88, 96, 19,
+                Int32(0x10000), Int32(0x80000), ERRNO_SYM_GLIBC, True, False,
+            )
+        return TargetOsAbiLayout(
+            TARGET_OS_LINUX, TARGET_ARCH_AARCH64,
+            128, 16, 48, 88, 96, 19,
+            Int32(0x4000), Int32(0x80000), ERRNO_SYM_GLIBC, True, False,
+        )
+    if os_id == TARGET_OS_ANDROID:
+        # Android Bionic (64-bit LP64): struct stat matches Linux asm-generic/stat.h on aarch64 and x86_64.
+        if arch_id == TARGET_ARCH_X86_64:
+            return TargetOsAbiLayout(
+                TARGET_OS_ANDROID, TARGET_ARCH_X86_64,
+                144, 24, 48, 88, 96, 19,
+                Int32(0x10000), Int32(0x80000), ERRNO_SYM_BIONIC, False, True,
+            )
+        return TargetOsAbiLayout(
+            TARGET_OS_ANDROID, TARGET_ARCH_AARCH64,
+            128, 16, 48, 88, 96, 19,
+            Int32(0x4000), Int32(0x80000), ERRNO_SYM_BIONIC, False, True,
+        )
+    if os_id == TARGET_OS_MACOS or os_id == TARGET_OS_IOS:
+        # Darwin 64-bit `struct stat` (stat64): st_mode at 4 (u16), st_mtimespec at 48/56, st_size at 96; dirent d_name at 21.
+        var sandboxed = os_id == TARGET_OS_IOS
+        return TargetOsAbiLayout(
+            os_id, arch_id,
+            144, 4, 96, 48, 56, 21,
+            Int32(0x100000), Int32(0x1000000), ERRNO_SYM_DARWIN, not sandboxed, sandboxed,
+        )
+    # Windows UCRT / Win64
+    return TargetOsAbiLayout(
+        TARGET_OS_WINDOWS, arch_id,
+        48, 6, 24, 32, 0, 0,
+        Int32(0), Int32(0), ERRNO_SYM_WIN32, False, False,
+    )
+
+
+def current_os_abi_layout() -> TargetOsAbiLayout:
+    return target_os_abi_layout(current_target_os(), current_target_arch())
+
+
+def _os_put32(mut buf: List[UInt8], off: Int, val: UInt32):
+    buf[off] = UInt8(val & 0xFF)
+    buf[off + 1] = UInt8((val >> 8) & 0xFF)
+    buf[off + 2] = UInt8((val >> 16) & 0xFF)
+    buf[off + 3] = UInt8((val >> 24) & 0xFF)
+
+
+def _os_put64(mut buf: List[UInt8], off: Int, val: UInt64):
+    for i in range(8):
+        buf[off + i] = UInt8((val >> UInt64(i * 8)) & 0xFF)
+
+
+struct AndroidPlatformContract(Copyable, Movable):
+    """Pure-Mojo Android Bionic/JNI/`ANativeActivity`/`AAssetManager`/`VK_KHR_android_surface` contract."""
+    var api_level: Int
+    var java_vm_ptr: UInt64
+    var native_activity_ptr: UInt64
+    var native_window_ptr: UInt64
+    var asset_manager_ptr: UInt64
+    var internal_data_path: String
+    var external_data_path: String
+    var obb_path: String
+    var vulkan_surface_extension: String
+
+    def __init__(out self):
+        self.api_level = 33
+        self.java_vm_ptr = 0
+        self.native_activity_ptr = 0
+        self.native_window_ptr = 0
+        self.asset_manager_ptr = 0
+        self.internal_data_path = "/data/user/0/com.flint.app/files"
+        self.external_data_path = "/storage/emulated/0/Android/data/com.flint.app/files"
+        self.obb_path = ""
+        self.vulkan_surface_extension = "VK_KHR_android_surface"
+
+    def validate_surface_ready(self) -> Bool:
+        return self.native_window_ptr != 0 and self.api_level >= 24
+
+    def pack_android_surface_create_info(self) -> List[UInt8]:
+        """Packs 32-byte `VkAndroidSurfaceCreateInfoKHR` (sType=1000008000, pNext=0, flags=0, window)."""
+        var buf = List[UInt8](length=32, fill=0)
+        _os_put32(buf, 0, VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR)
+        _os_put64(buf, 8, 0)
+        _os_put32(buf, 16, 0)
+        _os_put64(buf, 24, self.native_window_ptr)
+        return buf^
+
+
+struct IosPlatformContract(Copyable, Movable):
+    """Pure-Mojo iOS Darwin/UIKit/`CAMetalLayer`/MoltenVK (`VK_EXT_metal_surface`) platform contract."""
+    var ios_major_version: Int
+    var ui_window_ptr: UInt64
+    var ui_view_ptr: UInt64
+    var ca_metal_layer_ptr: UInt64
+    var backing_scale: Float32
+    var bundle_assets_path: String
+    var documents_save_path: String
+    var caches_path: String
+    var vulkan_surface_extension: String
+
+    def __init__(out self):
+        self.ios_major_version = 16
+        self.ui_window_ptr = 0
+        self.ui_view_ptr = 0
+        self.ca_metal_layer_ptr = 0
+        self.backing_scale = 3.0
+        self.bundle_assets_path = "/var/containers/Bundle/Application/Flint.app/assets"
+        self.documents_save_path = "/var/mobile/Containers/Data/Application/Documents"
+        self.caches_path = "/var/mobile/Containers/Data/Application/Library/Caches"
+        self.vulkan_surface_extension = "VK_EXT_metal_surface"
+
+    def validate_surface_ready(self) -> Bool:
+        return self.ca_metal_layer_ptr != 0 and self.ios_major_version >= 13
+
+    def pack_metal_surface_create_info(self) -> List[UInt8]:
+        """Packs 32-byte `VkMetalSurfaceCreateInfoEXT` (sType=1000217000, pNext=0, flags=0, pLayer)."""
+        var buf = List[UInt8](length=32, fill=0)
+        _os_put32(buf, 0, VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT)
+        _os_put64(buf, 8, 0)
+        _os_put32(buf, 16, 0)
+        _os_put64(buf, 24, self.ca_metal_layer_ptr)
+        return buf^
+
+
+def sanitize_app_id(app_id: String) -> String:
+    """Reduces an app/game identifier to `[A-Za-z0-9._-]` preventing path traversal."""
+    var clean = List[UInt8]()
+    for b in app_id.as_bytes():
+        if (
+            (b >= 48 and b <= 57)
+            or (b >= 65 and b <= 90)
+            or (b >= 97 and b <= 122)
+            or b == 45
+            or b == 95
+            or (b == 46 and len(clean) > 0 and clean[len(clean) - 1] != 46)
+        ):
+            clean.append(b)
+    return String(unsafe_from_utf8=clean) if len(clean) > 0 else String("default")
+
+
+def sandboxed_save_directory(os_id: Int, app_id: String, sandbox_root: String = "") -> String:
+    """Computes the platform-canonical sandboxed save path for desktop and mobile targets."""
+    var clean_id = sanitize_app_id(app_id)
+    if sandbox_root.byte_length() > 0:
+        return sandbox_root + "/" + clean_id + "/saves"
+    if os_id == TARGET_OS_ANDROID:
+        return "/data/user/0/" + clean_id + "/files/saves"
+    if os_id == TARGET_OS_IOS:
+        return "Documents/" + clean_id + "/saves"
+    if os_id == TARGET_OS_MACOS:
+        var home = env_value("HOME")
+        var base = home if home.byte_length() > 0 else String("/Users/Shared")
+        return base + "/Library/Application Support/Flint/" + clean_id
+    if os_id == TARGET_OS_WINDOWS:
+        var appdata = env_value("APPDATA")
+        var base = appdata if appdata.byte_length() > 0 else String("C:/Users/Public/AppData/Roaming")
+        return base + "/Flint/" + clean_id
+    return player_save_directory_for(clean_id)
+
+
+def sandboxed_asset_directory(os_id: Int, app_id: String, bundle_root: String = "") -> String:
+    """Computes the read-only packaged asset root for desktop and mobile targets."""
+    var clean_id = sanitize_app_id(app_id)
+    if bundle_root.byte_length() > 0:
+        return bundle_root + "/assets"
+    if os_id == TARGET_OS_ANDROID:
+        return "asset://" + clean_id + "/assets"
+    if os_id == TARGET_OS_IOS:
+        return clean_id + ".app/assets"
+    if os_id == TARGET_OS_MACOS:
+        return clean_id + ".app/Contents/Resources/assets"
+    if os_id == TARGET_OS_WINDOWS:
+        return "./assets"
+    return "./assets"
 
 
 def get_time() -> Float64:
@@ -148,8 +410,7 @@ def make_dirs(path: String) -> Bool:
             continue
         var result = external_call["mkdirat", Int32](Int32(-100), owned.as_c_string_span(), Int32(511))
         if result != 0:
-            var error_pointer = external_call["__errno_location", Pointer[Int32, origin=MutAnyOrigin]]()
-            if Int(error_pointer[unsafe_offset=0]) != 17:  # EEXIST
+            if Int(last_errno()) != 17:  # EEXIST
                 return False
     return True
 
@@ -173,8 +434,8 @@ def remove_file(path: String) -> Bool:
 
 def fsync_path(path: String, directory: Bool) -> Bool:
     """fsync(2) on a file or (O_DIRECTORY) a directory, so its entries are on disk."""
-    comptime O_DIRECTORY_FLAG: Int32 = 65536 if CompilationTarget.is_x86() else 16384
-    var flags = O_DIRECTORY_FLAG if directory else Int32(0)  # O_RDONLY | O_DIRECTORY
+    var abi = current_os_abi_layout()
+    var flags = abi.o_directory_flag if directory else Int32(0)  # O_RDONLY | O_DIRECTORY
     var fd = open_path_fd(path, flags)
     if fd < 0:
         return False
@@ -199,14 +460,22 @@ def parent_directory(path: String) -> String:
 def file_mode(path: String) -> Int:
     """Permission bits (`st_mode & 0o7777`) of `path` from stat(2), following symlinks,
     or -1 when it is missing."""
-    comptime STAT_MODE_OFF: Int = 24 if CompilationTarget.is_x86() else 16
+    var abi = current_os_abi_layout()
     var owned = path
     var buf = List[UInt8](length=256, fill=0)
     if external_call["stat", Int32](owned.as_c_string_span(), buf.unsafe_ptr()) != 0:
         return -1
-    var mode = Pointer[UInt32, ImmutAnyOrigin](
-        unsafe_from_address=Int(buf.unsafe_ptr()) + STAT_MODE_OFF
-    )[unsafe_offset=0]
+    var mode: UInt32
+    comptime if CompilationTarget.is_macos():
+        mode = UInt32(
+            Pointer[UInt16, ImmutAnyOrigin](
+                unsafe_from_address=Int(buf.unsafe_ptr()) + abi.stat_mode_offset
+            )[unsafe_offset=0]
+        )
+    else:
+        mode = Pointer[UInt32, ImmutAnyOrigin](
+            unsafe_from_address=Int(buf.unsafe_ptr()) + abi.stat_mode_offset
+        )[unsafe_offset=0]
     _ = len(buf)
     return Int(mode & 0o7777)
 
@@ -434,20 +703,31 @@ def _fstat_regular_size(fd: Int) -> Int:
     """Returns regular-file byte size via `fstat(2)`, or -1 if non-regular / invalid."""
     if fd < 0:
         return -1
-    comptime STAT_MODE_OFF: Int = 24 if CompilationTarget.is_x86() else 16
+    var abi = current_os_abi_layout()
     comptime S_IFMT: UInt32 = 0o170000
     comptime S_IFREG: UInt32 = 0o100000
     var buf = List[UInt8](length=256, fill=0)
     if external_call["fstat", Int32](Int32(fd), buf.unsafe_ptr()) != 0:
         return -1
-    var mode = Pointer[UInt32, ImmutAnyOrigin](
-        unsafe_from_address=Int(buf.unsafe_ptr()) + STAT_MODE_OFF
-    )[unsafe_offset=0]
+    var mode: UInt32
+    comptime if CompilationTarget.is_macos():
+        mode = UInt32(
+            Pointer[UInt16, ImmutAnyOrigin](
+                unsafe_from_address=Int(buf.unsafe_ptr()) + abi.stat_mode_offset
+            )[unsafe_offset=0]
+        )
+    else:
+        mode = Pointer[UInt32, ImmutAnyOrigin](
+            unsafe_from_address=Int(buf.unsafe_ptr()) + abi.stat_mode_offset
+        )[unsafe_offset=0]
     if (mode & S_IFMT) != S_IFREG:
         _ = len(buf)
         return -1
-    var words = Pointer[Int64, origin=MutAnyOrigin](unsafe_from_address=Int(buf.unsafe_ptr()))
-    var size = Int(words[unsafe_offset=6])  # st_size at byte 48
+    var size = Int(
+        Pointer[Int64, origin=ImmutAnyOrigin](
+            unsafe_from_address=Int(buf.unsafe_ptr()) + abi.stat_size_offset
+        )[unsafe_offset=0]
+    )
     _ = len(buf)
     if size < 0 or size >= Int(0x7FFFFFFFFFFFFFFF):
         return -1
@@ -533,22 +813,25 @@ def real_path(path: String) -> Tuple[Bool, String]:
 
 def file_stamp(path: String) -> Tuple[Int, Int]:
     """A file's size and modification time in nanoseconds, from stat(2), or
-    (-1, 0) if it is missing. The layout is x86-64 Linux's struct stat."""
+    (-1, 0) if it is missing. Uses `current_os_abi_layout()` offsets."""
+    var abi = current_os_abi_layout()
     var owned = path
     var buffer = List[UInt8](length=256, fill=0)
     if external_call["stat", Int32](owned.as_c_string_span(), buffer.unsafe_ptr()) != 0:
         return (-1, 0)
-    var words = Pointer[Int64, origin=MutAnyOrigin](unsafe_from_address=Int(buffer.unsafe_ptr()))
-    var size = Int(words[unsafe_offset=6])  # st_size at byte 48
-    var mtime = Int(words[unsafe_offset=11]) * 1000000000 + Int(words[unsafe_offset=12])  # st_mtim at 88
+    var base = Int(buffer.unsafe_ptr())
+    var size = Int(Pointer[Int64, origin=ImmutAnyOrigin](unsafe_from_address=base + abi.stat_size_offset)[unsafe_offset=0])
+    var mtime_sec = Int(Pointer[Int64, origin=ImmutAnyOrigin](unsafe_from_address=base + abi.stat_mtime_sec_offset)[unsafe_offset=0])
+    var mtime_nsec = Int(Pointer[Int64, origin=ImmutAnyOrigin](unsafe_from_address=base + abi.stat_mtime_nsec_offset)[unsafe_offset=0]) if abi.stat_mtime_nsec_offset > 0 else 0
+    var mtime = mtime_sec * 1000000000 + mtime_nsec
     _ = buffer^
     return (size, mtime)
 
 
 def list_directory(path: String) -> List[String]:
     """The names in a directory (not . or ..), sorted bytewise so every run
-    sees the same order; empty if it cannot be read. readdir(3) on x86-64
-    Linux: the name starts 19 bytes into each entry."""
+    sees the same order; empty if it cannot be read. Uses `current_os_abi_layout().dirent_name_offset`."""
+    var abi = current_os_abi_layout()
     var names = List[String]()
     var owned = path
     var directory = external_call["opendir", Int](owned.as_c_string_span())
@@ -560,7 +843,7 @@ def list_directory(path: String) -> List[String]:
         if entry == 0:
             break
         var bytes = List[UInt8]()
-        var at = entry + 19
+        var at = entry + abi.dirent_name_offset
         while True:
             var byte = Pointer[UInt8, origin=MutAnyOrigin](unsafe_from_address=at)[unsafe_offset=0]
             if byte == 0:
@@ -605,8 +888,13 @@ def read_at(path: String, offset: Int, count: Int) -> List[UInt8]:
 
 
 def last_errno() -> Int32:
-    """This thread's errno."""
-    return external_call["__errno_location", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0]
+    """This thread's errno across Linux glibc, macOS/iOS Darwin, and Windows UCRT."""
+    comptime if CompilationTarget.is_macos():
+        return external_call["__error", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0]
+    elif CompilationTarget.is_linux():
+        return external_call["__errno_location", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0]
+    else:
+        return external_call["_errno", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0]
 
 
 def read_bytes(path: String) -> List[UInt8]:

@@ -23,12 +23,25 @@ from std.ffi import external_call
 from std.math import sin, cos, tan, sqrt, exp, log10, floor, abs, atan2, isnan, isinf, isfinite
 from std.memory import bitcast
 from std.sys import size_of
+from std.sys.info import CompilationTarget
 from flint.core.math import Vec3
 from flint.core.memory import MEM_AUDIO, MemCharge
 from flint.app.engine_app import Resource
 from flint.ecs.world import comp_hash64
-from flint.platform.os import close_fd, read_bytes, get_time, list_directory, file_size
+from flint.platform.os import (
+    close_fd,
+    read_bytes,
+    get_time,
+    list_directory,
+    file_size,
+    TARGET_OS_LINUX,
+    TARGET_OS_WINDOWS,
+    TARGET_OS_MACOS,
+    current_target_os,
+)
 from flint.platform.pulse import PulseClient
+from flint.platform.win32_audio import Win32WasapiSink, enumerate_wasapi_output_devices
+from flint.platform.macos_audio import MacOsAudioUnitSink, enumerate_coreaudio_output_devices
 from flint.platform.audio import (
     WavClip,
     alsa_open_pcm,
@@ -183,13 +196,30 @@ comptime AUDIO_BACKEND_WASAPI: Int = 5
 
 def default_platform_audio_backend() -> String:
     """Returns the native audio output stack selected for the active `CompilationTarget`."""
-    from std.sys.info import CompilationTarget
     comptime if CompilationTarget.is_macos():
         return "coreaudio"
     elif CompilationTarget.is_linux():
         return "pulse_alsa"
     else:
         return "wasapi"
+
+
+def resolve_platform_audio_backend_id(preferred_device: String, target_os: Int = -1) -> Int:
+    """Resolves the target `AUDIO_BACKEND_*` ID from `preferred_device` prefix or OS default."""
+    if preferred_device.startswith("wasapi:"):
+        return AUDIO_BACKEND_WASAPI
+    if preferred_device.startswith("coreaudio:"):
+        return AUDIO_BACKEND_COREAUDIO
+    if preferred_device.startswith("alsa:"):
+        return AUDIO_BACKEND_ALSA
+    if preferred_device.startswith("pulse:"):
+        return AUDIO_BACKEND_PULSE
+    var os_id = target_os if target_os > 0 else current_target_os()
+    if os_id == TARGET_OS_WINDOWS:
+        return AUDIO_BACKEND_WASAPI
+    if os_id == TARGET_OS_MACOS:
+        return AUDIO_BACKEND_COREAUDIO
+    return AUDIO_BACKEND_PULSE
 comptime RECONNECT_BACKOFF_MIN_MS: Int = 100
 comptime RECONNECT_BACKOFF_MAX_MS: Int = 5000
 
@@ -1732,6 +1762,8 @@ struct AudioRtEngine(Movable):
     var running_atomic: Int
 
     var pulse: PulseClient
+    var wasapi_sink: Win32WasapiSink
+    var coreaudio_sink: MacOsAudioUnitSink
     var alsa_fd: Int
     var alsa_period_frames: Int
     var alsa_pending_frames: Int
@@ -1760,6 +1792,8 @@ struct AudioRtEngine(Movable):
     # Staged backend handed off atomically from recovery thread -> RT thread
     var staged_backend: Int
     var staged_pulse: PulseClient
+    var staged_wasapi_sink: Win32WasapiSink
+    var staged_coreaudio_sink: MacOsAudioUnitSink
     var staged_alsa_fd: Int
     var staged_alsa_period_frames: Int
 
@@ -1903,6 +1937,8 @@ struct AudioRtEngine(Movable):
         self.running_atomic = external_call["calloc", Int](Int(1), 64)
 
         self.pulse = PulseClient()
+        self.wasapi_sink = Win32WasapiSink()
+        self.coreaudio_sink = MacOsAudioUnitSink()
         self.alsa_fd = -1
         self.alsa_period_frames = self.quantum_frames
         self.alsa_pending_frames = 0
@@ -1930,6 +1966,8 @@ struct AudioRtEngine(Movable):
         self.device_lost_local = 0
         self.staged_backend = AUDIO_BACKEND_NONE
         self.staged_pulse = PulseClient()
+        self.staged_wasapi_sink = Win32WasapiSink()
+        self.staged_coreaudio_sink = MacOsAudioUnitSink()
         self.staged_alsa_fd = -1
         self.staged_alsa_period_frames = self.quantum_frames
 
@@ -3909,6 +3947,10 @@ struct AudioRtEngine(Movable):
         """Closes the failed output and signals the off-RT recovery thread to reconnect with backoff."""
         if self.backend == AUDIO_BACKEND_PULSE or self.pulse.connected():
             self.pulse.close()
+        if self.backend == AUDIO_BACKEND_WASAPI or self.wasapi_sink.connected():
+            self.wasapi_sink.close()
+        if self.backend == AUDIO_BACKEND_COREAUDIO or self.coreaudio_sink.connected():
+            self.coreaudio_sink.close()
         if self.alsa_fd >= 0:
             alsa_close_pcm(self.alsa_fd)
             self.alsa_fd = -1
@@ -3925,15 +3967,35 @@ struct AudioRtEngine(Movable):
             )
 
     def try_open_backend(mut self) -> Bool:
-        """Opens the output named by `preferred_device` (`"pulse:<sink>"`, `"alsa:<pcm node>"`,
-        or `""` = default PulseAudio/PipeWire sink, then any ALSA node when `allow_alsa_fallback`).
-        Called on the main/control thread before the RT thread starts."""
+        """Opens the platform-native output (`wasapi:*` on Windows, `coreaudio:*` on macOS,
+        `pulse:*` / `alsa:*` on Linux, or headless RT mode). Called on the control thread."""
         if self.headless_rt_mode:
             self.backend = AUDIO_BACKEND_HEADLESS
             self._publish_backend()
             return True
-        var block_bytes = self.quantum_frames * 4
         var pref = self.preferred_device
+        var target_backend = resolve_platform_audio_backend_id(pref)
+        if target_backend == AUDIO_BACKEND_WASAPI:
+            self.wasapi_sink.close()
+            if self.wasapi_sink.open(self.sample_rate, self.quantum_frames, pref):
+                self.backend = AUDIO_BACKEND_WASAPI
+                self._publish_backend()
+                return True
+            self.wasapi_sink.close()
+            self.backend = AUDIO_BACKEND_NONE
+            self._publish_backend()
+            return False
+        if target_backend == AUDIO_BACKEND_COREAUDIO:
+            self.coreaudio_sink.close()
+            if self.coreaudio_sink.open(self.sample_rate, self.quantum_frames, pref):
+                self.backend = AUDIO_BACKEND_COREAUDIO
+                self._publish_backend()
+                return True
+            self.coreaudio_sink.close()
+            self.backend = AUDIO_BACKEND_NONE
+            self._publish_backend()
+            return False
+        var block_bytes = self.quantum_frames * 4
         var alsa_only = pref.startswith("alsa:")
         if not alsa_only:
             var sink = String("")
@@ -3966,8 +4028,10 @@ struct AudioRtEngine(Movable):
         return False
 
     def _try_open_staged_backend(mut self) -> Bool:
-        """Runs on the non-RT recovery thread to reopen PulseAudio/ALSA without blocking the RT loop."""
+        """Runs on the non-RT recovery thread to reopen WASAPI/CoreAudio/PulseAudio/ALSA without blocking RT."""
         self.staged_pulse.close()
+        self.staged_wasapi_sink.close()
+        self.staged_coreaudio_sink.close()
         if self.staged_alsa_fd >= 0:
             alsa_close_pcm(self.staged_alsa_fd)
             self.staged_alsa_fd = -1
@@ -3975,8 +4039,21 @@ struct AudioRtEngine(Movable):
         if self.headless_rt_mode:
             self.staged_backend = AUDIO_BACKEND_HEADLESS
             return True
-        var block_bytes = self.quantum_frames * 4
         var pref = self.preferred_device
+        var target_backend = resolve_platform_audio_backend_id(pref)
+        if target_backend == AUDIO_BACKEND_WASAPI:
+            if self.staged_wasapi_sink.open(self.sample_rate, self.quantum_frames, pref):
+                self.staged_backend = AUDIO_BACKEND_WASAPI
+                return True
+            self.staged_wasapi_sink.close()
+            return False
+        if target_backend == AUDIO_BACKEND_COREAUDIO:
+            if self.staged_coreaudio_sink.open(self.sample_rate, self.quantum_frames, pref):
+                self.staged_backend = AUDIO_BACKEND_COREAUDIO
+                return True
+            self.staged_coreaudio_sink.close()
+            return False
+        var block_bytes = self.quantum_frames * 4
         var alsa_only = pref.startswith("alsa:")
         if not alsa_only:
             var sink = String("")
@@ -4003,7 +4080,7 @@ struct AudioRtEngine(Movable):
 
     def _recovery_thread_loop(mut self):
         """Background control/recovery thread: handles blocking backend reconnects with exponential
-        backoff so the RT mixing loop never stalls on PulseAudio/ALSA socket or ioctl handshakes."""
+        backoff so the RT mixing loop never stalls on PulseAudio/ALSA/WASAPI/CoreAudio handshakes."""
         while self._running_ptr()[unsafe_offset=0].load() != 0:
             var st = self._telem_ptr(_TELEM_RECONNECT_STATE)[unsafe_offset=0].load()
             if st == _RECONNECT_REQUESTED:
@@ -4027,6 +4104,12 @@ struct AudioRtEngine(Movable):
         if self.staged_backend == AUDIO_BACKEND_PULSE:
             swap(self.pulse, self.staged_pulse)
             self.backend = AUDIO_BACKEND_PULSE
+        elif self.staged_backend == AUDIO_BACKEND_WASAPI:
+            swap(self.wasapi_sink, self.staged_wasapi_sink)
+            self.backend = AUDIO_BACKEND_WASAPI
+        elif self.staged_backend == AUDIO_BACKEND_COREAUDIO:
+            swap(self.coreaudio_sink, self.staged_coreaudio_sink)
+            self.backend = AUDIO_BACKEND_COREAUDIO
         elif self.staged_backend == AUDIO_BACKEND_ALSA:
             self.alsa_fd = self.staged_alsa_fd
             self.staged_alsa_fd = -1
@@ -4128,6 +4211,27 @@ struct AudioRtEngine(Movable):
                     _ = external_call["poll", Int32](self.alsa_poll_buf.unsafe_ptr(), UInt64(1), Int32(10))
                 else:
                     self._drop_backend()
+            elif self.backend == AUDIO_BACKEND_WASAPI:
+                if not self.wasapi_sink.connected():
+                    self._drop_backend()
+                    continue
+                if self.wasapi_sink.wait_buffer_ready(20):
+                    self.render_quantum(float_lr, qf)
+                    var wrote = self.wasapi_sink.write_float_frames(float_lr, qf)
+                    if wrote < 0:
+                        self._drop_backend()
+                elif self.wasapi_sink.device_invalidated:
+                    self._drop_backend()
+            elif self.backend == AUDIO_BACKEND_COREAUDIO:
+                if not self.coreaudio_sink.connected():
+                    self._drop_backend()
+                    continue
+                self.render_quantum(float_lr, qf)
+                var pushed = self.coreaudio_sink.write_float_frames(float_lr, qf)
+                if pushed < 0:
+                    self._drop_backend()
+                elif pushed == 0:
+                    _rt_sleep_ns(quantum_ns // 2)
             else:
                 self._drop_backend()
 
@@ -4170,14 +4274,17 @@ struct AudioDeviceInfo(Copyable, Movable):
 
 def enumerate_output_devices() -> List[AudioDeviceInfo]:
     """Enumerates platform-native audio output devices (`CompilationTarget` dispatched:
-    PulseAudio/PipeWire + ALSA on Linux, CoreAudio on macOS, WASAPI on Windows)."""
-    from std.sys.info import CompilationTarget
+    PulseAudio/PipeWire + ALSA on Linux, CoreAudio `AudioObjectGetPropertyData` on macOS, WASAPI on Windows)."""
     var out = List[AudioDeviceInfo]()
     comptime if CompilationTarget.is_macos():
-        out.append(AudioDeviceInfo("coreaudio:default", "Default Output", "CoreAudio Default Output", "coreaudio"))
+        var devs = enumerate_coreaudio_output_devices()
+        for i in range(len(devs)):
+            out.append(AudioDeviceInfo(devs[i].id, devs[i].name, devs[i].description, "coreaudio"))
         return out^
     elif not CompilationTarget.is_linux():
-        out.append(AudioDeviceInfo("wasapi:default", "Default Output", "WASAPI Default Render Endpoint", "wasapi"))
+        var devs = enumerate_wasapi_output_devices()
+        for i in range(len(devs)):
+            out.append(AudioDeviceInfo(devs[i].id, devs[i].name, devs[i].description, "wasapi"))
         return out^
     else:
         var probe = PulseClient()
@@ -5736,6 +5843,10 @@ struct AudioServer(Resource, Movable):
         self._stop_stream_thread()
         self._rt_core()[].pulse.close()
         self._rt_core()[].staged_pulse.close()
+        self._rt_core()[].wasapi_sink.close()
+        self._rt_core()[].staged_wasapi_sink.close()
+        self._rt_core()[].coreaudio_sink.close()
+        self._rt_core()[].staged_coreaudio_sink.close()
         _ = self.drain_retired()
         if self._rt_core()[].alsa_fd >= 0:
             alsa_close_pcm(self._rt_core()[].alsa_fd)

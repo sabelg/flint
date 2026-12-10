@@ -515,7 +515,379 @@ def xkb_keysym_name_to_codepoint(name: String) -> Int:
         return 0x017D
     if name == "zcaron":
         return 0x017E
+    # Cyrillic keysyms (Russian / Ukrainian / Serbian common letters)
+    if name.startswith("Cyrillic_"):
+        return _cyrillic_keysym_to_cp(String(name[byte=9:]))
+    # Greek keysyms
+    if name.startswith("Greek_"):
+        return _greek_keysym_to_cp(String(name[byte=6:]))
     return 0
+
+
+def _cyrillic_keysym_to_cp(sub: String) -> Int:
+    if sub == "a": return 0x0430
+    if sub == "be": return 0x0431
+    if sub == "ve": return 0x0432
+    if sub == "ghe": return 0x0433
+    if sub == "de": return 0x0434
+    if sub == "ie": return 0x0435
+    if sub == "io": return 0x0451
+    if sub == "zhe": return 0x0436
+    if sub == "ze": return 0x0437
+    if sub == "i": return 0x0438
+    if sub == "shorti": return 0x0439
+    if sub == "ka": return 0x043A
+    if sub == "el": return 0x043B
+    if sub == "em": return 0x043C
+    if sub == "en": return 0x043D
+    if sub == "o": return 0x043E
+    if sub == "pe": return 0x043F
+    if sub == "er": return 0x0440
+    if sub == "es": return 0x0441
+    if sub == "te": return 0x0442
+    if sub == "u": return 0x0443
+    if sub == "ef": return 0x0444
+    if sub == "ha": return 0x0445
+    if sub == "tse": return 0x0446
+    if sub == "che": return 0x0447
+    if sub == "sha": return 0x0448
+    if sub == "shcha": return 0x0449
+    if sub == "hardsign": return 0x044A
+    if sub == "yeru": return 0x044B
+    if sub == "softsign": return 0x044C
+    if sub == "e": return 0x044D
+    if sub == "yu": return 0x044E
+    if sub == "ya": return 0x044F
+    if sub == "A": return 0x0410
+    if sub == "BE": return 0x0411
+    if sub == "VE": return 0x0412
+    if sub == "GHE": return 0x0413
+    if sub == "DE": return 0x0414
+    if sub == "IE": return 0x0415
+    if sub == "IO": return 0x0401
+    if sub == "ZHE": return 0x0416
+    if sub == "ZE": return 0x0417
+    if sub == "I": return 0x0418
+    if sub == "SHORTI": return 0x0419
+    if sub == "KA": return 0x041A
+    if sub == "EL": return 0x041B
+    if sub == "EM": return 0x041C
+    if sub == "EN": return 0x041D
+    if sub == "O": return 0x041E
+    if sub == "PE": return 0x041F
+    if sub == "ER": return 0x0420
+    if sub == "ES": return 0x0421
+    if sub == "TE": return 0x0422
+    if sub == "U": return 0x0423
+    if sub == "EF": return 0x0424
+    if sub == "HA": return 0x0425
+    if sub == "TSE": return 0x0426
+    if sub == "CHE": return 0x0427
+    if sub == "SHA": return 0x0428
+    if sub == "SHCHA": return 0x0429
+    if sub == "HARDSIGN": return 0x042A
+    if sub == "YERU": return 0x042B
+    if sub == "SOFTSIGN": return 0x042C
+    if sub == "E": return 0x042D
+    if sub == "YU": return 0x042E
+    if sub == "YA": return 0x042F
+    return 0
+
+
+def _greek_keysym_to_cp(sub: String) -> Int:
+    if sub == "alpha": return 0x03B1
+    if sub == "beta": return 0x03B2
+    if sub == "gamma": return 0x03B3
+    if sub == "delta": return 0x03B4
+    if sub == "epsilon": return 0x03B5
+    if sub == "zeta": return 0x03B6
+    if sub == "eta": return 0x03B7
+    if sub == "theta": return 0x03B8
+    if sub == "iota": return 0x03B9
+    if sub == "kappa": return 0x03BA
+    if sub == "lambda" or sub == "lamda": return 0x03BB
+    if sub == "mu": return 0x03BC
+    if sub == "nu": return 0x03BD
+    if sub == "xi": return 0x03BE
+    if sub == "omicron": return 0x03BF
+    if sub == "pi": return 0x03C0
+    if sub == "rho": return 0x03C1
+    if sub == "sigma": return 0x03C3
+    if sub == "finalsmallsigma": return 0x03C2
+    if sub == "tau": return 0x03C4
+    if sub == "upsilon": return 0x03C5
+    if sub == "phi": return 0x03C6
+    if sub == "chi": return 0x03C7
+    if sub == "psi": return 0x03C8
+    if sub == "omega": return 0x03C9
+    if sub == "ALPHA": return 0x0391
+    if sub == "BETA": return 0x0392
+    if sub == "GAMMA": return 0x0393
+    if sub == "DELTA": return 0x0394
+    if sub == "EPSILON": return 0x0395
+    if sub == "ZETA": return 0x0396
+    if sub == "ETA": return 0x0397
+    if sub == "THETA": return 0x0398
+    if sub == "IOTA": return 0x0399
+    if sub == "KAPPA": return 0x039A
+    if sub == "LAMBDA" or sub == "LAMDA": return 0x039B
+    if sub == "MU": return 0x039C
+    if sub == "NU": return 0x039D
+    if sub == "XI": return 0x039E
+    if sub == "OMICRON": return 0x039F
+    if sub == "PI": return 0x03A0
+    if sub == "RHO": return 0x03A1
+    if sub == "SIGMA": return 0x03A3
+    if sub == "TAU": return 0x03A4
+    if sub == "UPSILON": return 0x03A5
+    if sub == "PHI": return 0x03A6
+    if sub == "CHI": return 0x03A7
+    if sub == "PSI": return 0x03A8
+    if sub == "OMEGA": return 0x03A9
+    return 0
+
+
+# Dead-key & Compose (Multi_key) identifiers
+comptime XKB_DEAD_NONE: Int = 0
+comptime XKB_DEAD_GRAVE: Int = 1
+comptime XKB_DEAD_ACUTE: Int = 2
+comptime XKB_DEAD_CIRCUMFLEX: Int = 3
+comptime XKB_DEAD_TILDE: Int = 4
+comptime XKB_DEAD_DIAERESIS: Int = 5
+comptime XKB_DEAD_RING: Int = 6
+comptime XKB_DEAD_CEDILLA: Int = 7
+comptime XKB_DEAD_CARON: Int = 8
+comptime XKB_DEAD_MACRON: Int = 9
+comptime XKB_DEAD_DOUBLEACUTE: Int = 10
+comptime XKB_MULTI_KEY: Int = 11
+
+
+def xkb_dead_keysym_id(name: String) -> Int:
+    """Maps `dead_*` and `Multi_key` XKB keysym names to `XKB_DEAD_*` / `XKB_MULTI_KEY`."""
+    if name == "dead_grave": return XKB_DEAD_GRAVE
+    if name == "dead_acute": return XKB_DEAD_ACUTE
+    if name == "dead_circumflex": return XKB_DEAD_CIRCUMFLEX
+    if name == "dead_tilde": return XKB_DEAD_TILDE
+    if name == "dead_diaeresis" or name == "dead_umlaut": return XKB_DEAD_DIAERESIS
+    if name == "dead_abovering": return XKB_DEAD_RING
+    if name == "dead_cedilla": return XKB_DEAD_CEDILLA
+    if name == "dead_caron": return XKB_DEAD_CARON
+    if name == "dead_macron": return XKB_DEAD_MACRON
+    if name == "dead_doubleacute": return XKB_DEAD_DOUBLEACUTE
+    if name == "Multi_key": return XKB_MULTI_KEY
+    return XKB_DEAD_NONE
+
+
+def xkb_dead_spacing_char(dead_id: Int) -> Int:
+    """Spacing fallback character when a dead key is followed by Space or repeated."""
+    if dead_id == XKB_DEAD_GRAVE: return 0x0060       # `
+    if dead_id == XKB_DEAD_ACUTE: return 0x00B4       # ´
+    if dead_id == XKB_DEAD_CIRCUMFLEX: return 0x005E  # ^
+    if dead_id == XKB_DEAD_TILDE: return 0x007E       # ~
+    if dead_id == XKB_DEAD_DIAERESIS: return 0x00A8   # ¨
+    if dead_id == XKB_DEAD_RING: return 0x00B0        # °
+    if dead_id == XKB_DEAD_CEDILLA: return 0x00B8     # ¸
+    if dead_id == XKB_DEAD_CARON: return 0x02C7       # ˇ
+    if dead_id == XKB_DEAD_MACRON: return 0x00AF      # ¯
+    if dead_id == XKB_DEAD_DOUBLEACUTE: return 0x02DD # ˝
+    return 0
+
+
+def xkb_compose_dead(dead_id: Int, cp: Int) -> Int:
+    """Composes `(dead_id, base_codepoint)` into a precomposed Unicode codepoint, or 0 if no entry."""
+    if cp == 32:
+        return xkb_dead_spacing_char(dead_id)
+    if dead_id == XKB_DEAD_GRAVE:
+        if cp == 97: return 0x00E0   # à
+        if cp == 101: return 0x00E8  # è
+        if cp == 105: return 0x00EC  # ì
+        if cp == 111: return 0x00F2  # ò
+        if cp == 117: return 0x00F9  # ù
+        if cp == 65: return 0x00C0   # À
+        if cp == 69: return 0x00C8   # È
+        if cp == 73: return 0x00CC   # Ì
+        if cp == 79: return 0x00D2   # Ò
+        if cp == 85: return 0x00D9   # Ù
+    elif dead_id == XKB_DEAD_ACUTE:
+        if cp == 97: return 0x00E1   # á
+        if cp == 101: return 0x00E9  # é
+        if cp == 105: return 0x00ED  # í
+        if cp == 111: return 0x00F3  # ó
+        if cp == 117: return 0x00FA  # ú
+        if cp == 121: return 0x00FD  # ý
+        if cp == 99: return 0x0107   # ć
+        if cp == 110: return 0x0144  # ń
+        if cp == 115: return 0x015B  # ś
+        if cp == 122: return 0x017A  # ź
+        if cp == 65: return 0x00C1   # Á
+        if cp == 69: return 0x00C9   # É
+        if cp == 73: return 0x00CD   # Í
+        if cp == 79: return 0x00D3   # Ó
+        if cp == 85: return 0x00DA   # Ú
+        if cp == 89: return 0x00DD   # Ý
+        if cp == 67: return 0x0106   # Ć
+    elif dead_id == XKB_DEAD_CIRCUMFLEX:
+        if cp == 97: return 0x00E2   # â
+        if cp == 101: return 0x00EA  # ê
+        if cp == 105: return 0x00EE  # î
+        if cp == 111: return 0x00F4  # ô
+        if cp == 117: return 0x00FB  # û
+        if cp == 65: return 0x00C2   # Â
+        if cp == 69: return 0x00CA   # Ê
+        if cp == 73: return 0x00CE   # Î
+        if cp == 79: return 0x00D4   # Ô
+        if cp == 85: return 0x00DB   # Û
+    elif dead_id == XKB_DEAD_TILDE:
+        if cp == 97: return 0x00E3   # ã
+        if cp == 110: return 0x00F1  # ñ
+        if cp == 111: return 0x00F5  # õ
+        if cp == 65: return 0x00C3   # Ã
+        if cp == 78: return 0x00D1   # Ñ
+        if cp == 79: return 0x00D5   # Õ
+    elif dead_id == XKB_DEAD_DIAERESIS:
+        if cp == 97: return 0x00E4   # ä
+        if cp == 101: return 0x00EB  # ë
+        if cp == 105: return 0x00EF  # ï
+        if cp == 111: return 0x00F6  # ö
+        if cp == 117: return 0x00FC  # ü
+        if cp == 121: return 0x00FF  # ÿ
+        if cp == 65: return 0x00C4   # Ä
+        if cp == 69: return 0x00CB   # Ë
+        if cp == 73: return 0x00CF   # Ï
+        if cp == 79: return 0x00D6   # Ö
+        if cp == 85: return 0x00DC   # Ü
+        if cp == 89: return 0x0178   # Ÿ
+    elif dead_id == XKB_DEAD_RING:
+        if cp == 97: return 0x00E5   # å
+        if cp == 65: return 0x00C5   # Å
+    elif dead_id == XKB_DEAD_CEDILLA:
+        if cp == 99: return 0x00E7   # ç
+        if cp == 67: return 0x00C7   # Ç
+    elif dead_id == XKB_DEAD_CARON:
+        if cp == 99: return 0x010D   # č
+        if cp == 100: return 0x010F  # ď
+        if cp == 101: return 0x011B  # ě
+        if cp == 110: return 0x0148  # ň
+        if cp == 114: return 0x0159  # ř
+        if cp == 115: return 0x0161  # š
+        if cp == 116: return 0x0165  # ť
+        if cp == 122: return 0x017E  # ž
+        if cp == 67: return 0x010C   # Č
+        if cp == 83: return 0x0160   # Š
+        if cp == 90: return 0x017D   # Ž
+    elif dead_id == XKB_DEAD_MACRON:
+        if cp == 97: return 0x0101   # ā
+        if cp == 101: return 0x0113  # ē
+        if cp == 105: return 0x012B  # ī
+        if cp == 111: return 0x014D  # ō
+        if cp == 117: return 0x016B  # ū
+    elif dead_id == XKB_DEAD_DOUBLEACUTE:
+        if cp == 111: return 0x0151  # ő
+        if cp == 117: return 0x0171  # ű
+    return 0
+
+
+def xkb_compose_multi(first_cp: Int, second_cp: Int) -> Int:
+    """Two-character `Multi_key` (Compose) sequence lookup."""
+    if (first_cp == 97 and second_cp == 101): return 0x00E6   # ae -> æ
+    if (first_cp == 65 and second_cp == 69): return 0x00C6    # AE -> Æ
+    if (first_cp == 111 and second_cp == 101): return 0x0153  # oe -> œ
+    if (first_cp == 79 and second_cp == 69): return 0x0152    # OE -> Œ
+    if (first_cp == 115 and second_cp == 115): return 0x00DF  # ss -> ß
+    if (first_cp == 111 and second_cp == 47) or (first_cp == 47 and second_cp == 111): return 0x00F8  # o/ -> ø
+    if (first_cp == 79 and second_cp == 47) or (first_cp == 47 and second_cp == 79): return 0x00D8    # O/ -> Ø
+    if (first_cp == 99 and second_cp == 44) or (first_cp == 44 and second_cp == 99): return 0x00E7    # c, -> ç
+    if (first_cp == 67 and second_cp == 44) or (first_cp == 44 and second_cp == 67): return 0x00C7    # C, -> Ç
+    if (first_cp == 110 and second_cp == 126) or (first_cp == 126 and second_cp == 110): return 0x00F1 # n~ -> ñ
+    if (first_cp == 101 and second_cp == 39) or (first_cp == 39 and second_cp == 101): return 0x00E9  # e' -> é
+    if (first_cp == 117 and second_cp == 34) or (first_cp == 34 and second_cp == 117): return 0x00FC  # u" -> ü
+    if first_cp == 60 and second_cp == 45: return 0x2190      # <- -> ←
+    if first_cp == 45 and second_cp == 62: return 0x2192      # -> -> →
+    if first_cp == 45 and second_cp == 45: return 0x2014      # -- -> —
+    if first_cp == 111 and second_cp == 111: return 0x00B0    # oo -> °
+    if first_cp == 43 and second_cp == 45: return 0x00B1      # +- -> ±
+    if first_cp == 120 and second_cp == 120: return 0x00D7    # xx -> ×
+    if (first_cp == 67 and second_cp == 61) or (first_cp == 61 and second_cp == 67) or (first_cp == 101 and second_cp == 61): return 0x20AC  # C= / e= -> €
+    if first_cp == 76 and second_cp == 45: return 0x00A3      # L- -> £
+    if first_cp == 89 and second_cp == 61: return 0x00A5      # Y= -> ¥
+    return 0
+
+
+struct XkbComposeState(Copyable, Movable):
+    """Pure-Mojo dead-key and `Multi_key` Compose sequence state machine."""
+    var pending_dead: Int
+    var multi_active: Bool
+    var multi_first_cp: Int
+
+    def __init__(out self):
+        self.pending_dead = XKB_DEAD_NONE
+        self.multi_active = False
+        self.multi_first_cp = 0
+
+    def is_composing(self) -> Bool:
+        return self.pending_dead != XKB_DEAD_NONE or self.multi_active
+
+    def reset(mut self):
+        self.pending_dead = XKB_DEAD_NONE
+        self.multi_active = False
+        self.multi_first_cp = 0
+
+    def feed_dead(mut self, dead_id: Int) -> String:
+        """Feeds a `XKB_DEAD_*` or `XKB_MULTI_KEY` press. Returns composed UTF-8 if finalized, else `""`."""
+        if dead_id == XKB_DEAD_NONE:
+            return String()
+        if dead_id == XKB_MULTI_KEY:
+            self.pending_dead = XKB_DEAD_NONE
+            self.multi_active = True
+            self.multi_first_cp = 0
+            return String()
+        if self.pending_dead == dead_id:
+            # Pressing the same dead key twice emits its spacing accent.
+            var sp = xkb_dead_spacing_char(dead_id)
+            self.reset()
+            if sp > 0:
+                var bytes = List[UInt8](capacity=4)
+                encode_codepoint(bytes, sp)
+                return String(unsafe_from_utf8=bytes)
+            return String()
+        self.multi_active = False
+        self.multi_first_cp = 0
+        self.pending_dead = dead_id
+        return String()
+
+    def feed_codepoint(mut self, cp: Int) -> String:
+        """Feeds a printable codepoint into the compose state machine, returning UTF-8 output."""
+        if cp <= 0:
+            return String()
+        if self.pending_dead != XKB_DEAD_NONE:
+            var dead = self.pending_dead
+            self.pending_dead = XKB_DEAD_NONE
+            var composed = xkb_compose_dead(dead, cp)
+            var bytes = List[UInt8](capacity=8)
+            if composed > 0:
+                encode_codepoint(bytes, composed)
+                return String(unsafe_from_utf8=bytes)
+            # Unmatched dead+char: emit spacing accent followed by the typed character.
+            var sp = xkb_dead_spacing_char(dead)
+            if sp > 0:
+                encode_codepoint(bytes, sp)
+            encode_codepoint(bytes, cp)
+            return String(unsafe_from_utf8=bytes)
+        if self.multi_active:
+            if self.multi_first_cp == 0:
+                self.multi_first_cp = cp
+                return String()
+            var first = self.multi_first_cp
+            self.reset()
+            var composed = xkb_compose_multi(first, cp)
+            if composed > 0:
+                var bytes = List[UInt8](capacity=4)
+                encode_codepoint(bytes, composed)
+                return String(unsafe_from_utf8=bytes)
+            return String()
+        var bytes = List[UInt8](capacity=4)
+        encode_codepoint(bytes, cp)
+        return String(unsafe_from_utf8=bytes)
 
 
 def _type_name_to_id(type_name: String) -> Int:
@@ -619,8 +991,9 @@ def _tokenize_xkb(text: String) -> List[String]:
 
 
 struct XkbKeymap(Movable):
-    """Pure-Mojo XKB keymap table (`xkb_keymap` text v1) with US QWERTY fallback."""
+    """Pure-Mojo XKB keymap table (`xkb_keymap` text v1) with US QWERTY fallback and dead-key Compose."""
     var syms: List[Int]          # [evdev * 32 + group * 8 + level]
+    var dead_syms: List[Int]     # parallel XKB_DEAD_* / XKB_MULTI_KEY ids
     var key_types: List[Int]     # [evdev * 4 + group]
     var level_counts: List[Int]  # [evdev * 4 + group]
     var group_counts: List[Int]  # [evdev]
@@ -629,9 +1002,11 @@ struct XkbKeymap(Movable):
     var mods_locked: Int
     var active_group: Int
     var has_parsed_keymap: Bool
+    var compose: XkbComposeState
 
     def __init__(out self):
         self.syms = List[Int](length=MAX_EVDEV_KEYS * MAX_XKB_GROUPS * MAX_XKB_LEVELS, fill=0)
+        self.dead_syms = List[Int](length=MAX_EVDEV_KEYS * MAX_XKB_GROUPS * MAX_XKB_LEVELS, fill=0)
         self.key_types = List[Int](length=MAX_EVDEV_KEYS * MAX_XKB_GROUPS, fill=XKB_TYPE_TWO_LEVEL)
         self.level_counts = List[Int](length=MAX_EVDEV_KEYS * MAX_XKB_GROUPS, fill=0)
         self.group_counts = List[Int](length=MAX_EVDEV_KEYS, fill=0)
@@ -640,10 +1015,12 @@ struct XkbKeymap(Movable):
         self.mods_locked = 0
         self.active_group = 0
         self.has_parsed_keymap = False
+        self.compose = XkbComposeState()
         self.reset_us_fallback()
 
     def __moveinit__(out self, deinit existing: Self):
         self.syms = existing.syms^
+        self.dead_syms = existing.dead_syms^
         self.key_types = existing.key_types^
         self.level_counts = existing.level_counts^
         self.group_counts = existing.group_counts^
@@ -652,15 +1029,18 @@ struct XkbKeymap(Movable):
         self.mods_locked = existing.mods_locked
         self.active_group = existing.active_group
         self.has_parsed_keymap = existing.has_parsed_keymap
+        self.compose = existing.compose^
 
     def _clear_tables(mut self):
         for i in range(len(self.syms)):
             self.syms[i] = 0
+            self.dead_syms[i] = 0
         for i in range(len(self.key_types)):
             self.key_types[i] = XKB_TYPE_TWO_LEVEL
             self.level_counts[i] = 0
         for i in range(len(self.group_counts)):
             self.group_counts[i] = 0
+        self.compose.reset()
 
     def _clear_key(mut self, evdev: Int):
         if evdev < 0 or evdev >= MAX_EVDEV_KEYS:
@@ -672,6 +1052,7 @@ struct XkbKeymap(Movable):
             var base = (evdev * MAX_XKB_GROUPS + g) * MAX_XKB_LEVELS
             for l in range(MAX_XKB_LEVELS):
                 self.syms[base + l] = 0
+                self.dead_syms[base + l] = 0
 
     def _set_key_pair(mut self, evdev: Int, lower: Int, upper: Int, ktype: Int, group: Int = 0):
         if evdev < 0 or evdev >= MAX_EVDEV_KEYS or group < 0 or group >= MAX_XKB_GROUPS:
@@ -865,9 +1246,11 @@ struct XkbKeymap(Movable):
                             if k < n and tokens[k] == "[":
                                 k += 1
                                 var lvls = List[Int]()
+                                var dead_lvls = List[Int]()
                                 while k < n and tokens[k] != "]" and tokens[k] != "}":
                                     if tokens[k] != ",":
                                         lvls.append(xkb_keysym_name_to_codepoint(tokens[k]))
+                                        dead_lvls.append(xkb_dead_keysym_id(tokens[k]))
                                     k += 1
                                 if k < n and tokens[k] == "]":
                                     k += 1
@@ -879,6 +1262,7 @@ struct XkbKeymap(Movable):
                                     var base = (evdev * MAX_XKB_GROUPS + grp) * MAX_XKB_LEVELS
                                     for l in range(cnt):
                                         self.syms[base + l] = lvls[l]
+                                        self.dead_syms[base + l] = dead_lvls[l]
                                     self.level_counts[evdev * MAX_XKB_GROUPS + grp] = cnt
                                     var tid = explicit_types[grp]
                                     if tid == 0:
@@ -937,23 +1321,23 @@ struct XkbKeymap(Movable):
             self.has_parsed_keymap = True
         return self.has_parsed_keymap
 
-    def translate_key_to_codepoint(self, evdev_code: Int) -> Int:
+    def _resolve_level_slot(self, evdev_code: Int) -> Int:
         if evdev_code < 0 or evdev_code >= MAX_EVDEV_KEYS:
-            return 0
+            return -1
         var mods_active = self.mods_depressed | self.mods_latched
         # Suppress printable UTF-8 text while Control or Alt (Mod1) is held
         if (mods_active & (XKB_MOD_CONTROL | XKB_MOD_MOD1)) != 0:
-            return 0
+            return -1
         var n_groups = self.group_counts[evdev_code]
         if n_groups <= 0:
-            return 0
+            return -1
         var grp = self.active_group % n_groups
         var n_levels = self.level_counts[evdev_code * MAX_XKB_GROUPS + grp]
         if n_levels <= 0:
             grp = 0
             n_levels = self.level_counts[evdev_code * MAX_XKB_GROUPS]
             if n_levels <= 0:
-                return 0
+                return -1
         var ktype = self.key_types[evdev_code * MAX_XKB_GROUPS + grp]
         if ktype == 0:
             ktype = XKB_TYPE_TWO_LEVEL
@@ -991,14 +1375,37 @@ struct XkbKeymap(Movable):
                 level = 1 if shift else 0
 
         if level >= n_levels:
-            if altgr and n_levels < 3:
-                # Key has no level-3/4 altgr symbols; fall back to shifted/unshifted base level
-                level = 1 if (shift and n_levels >= 2) else 0
-            else:
-                level = 1 if (shift and n_levels >= 2) else 0
+            level = 1 if (shift and n_levels >= 2) else 0
 
-        var base = (evdev_code * MAX_XKB_GROUPS + grp) * MAX_XKB_LEVELS
-        return self.syms[base + level]
+        return (evdev_code * MAX_XKB_GROUPS + grp) * MAX_XKB_LEVELS + level
+
+    def translate_key_to_codepoint(self, evdev_code: Int) -> Int:
+        var slot = self._resolve_level_slot(evdev_code)
+        if slot < 0:
+            return 0
+        return self.syms[slot]
+
+    def translate_key_dead_id(self, evdev_code: Int) -> Int:
+        var slot = self._resolve_level_slot(evdev_code)
+        if slot < 0:
+            return XKB_DEAD_NONE
+        return self.dead_syms[slot]
+
+    def reset_compose(mut self):
+        self.compose.reset()
+
+    def translate_key_composed(mut self, evdev_code: Int) -> String:
+        """Translates `evdev_code` through dead-key and `Multi_key` Compose sequences into UTF-8."""
+        var slot = self._resolve_level_slot(evdev_code)
+        if slot < 0:
+            return String()
+        var dead_id = self.dead_syms[slot]
+        if dead_id != XKB_DEAD_NONE:
+            return self.compose.feed_dead(dead_id)
+        var cp = self.syms[slot]
+        if cp <= 0:
+            return String()
+        return self.compose.feed_codepoint(cp)
 
     def base_codepoint(self, evdev_code: Int) -> Int:
         """The unmodified (level 1) character of `evdev_code` in the active group, ignoring every

@@ -8,7 +8,16 @@ from std.ffi import external_call
 from std.math import isfinite
 from std.memory import stack_allocation
 from flint.platform.input import InputState, layout_shortcut_code
-from flint.platform.traits import WindowBackend
+from flint.platform.traits import (
+    WindowBackend,
+    LifecycleEvent,
+    LIFECYCLE_NONE,
+    LIFECYCLE_PAUSE,
+    LIFECYCLE_RESUME,
+    SafeAreaInsets,
+    ThermalPowerState,
+    VKB_TYPE_TEXT,
+)
 from flint.input.evdev import EvdevHub
 from flint.platform.wayland_bridge import WaylandBridge
 from flint.platform.x11 import X11Window
@@ -16,13 +25,19 @@ from flint.platform.xkb import XkbKeymap
 from flint.platform.text_input_v3 import (
     TextInputV3State,
     TI3_MANAGER_GET_TEXT_INPUT,
+    TI3_CHANGE_CAUSE_OTHER,
     TI3_REQ_COMMIT,
     TI3_REQ_DESTROY,
     TI3_REQ_DISABLE,
     TI3_REQ_ENABLE,
+    TI3_REQ_SET_SURROUNDING_TEXT,
+    TI3_REQ_SET_TEXT_CHANGE_CAUSE,
     TI3_REQ_SET_CONTENT_TYPE,
     TI3_REQ_SET_CURSOR_RECTANGLE,
     ti3_cursor_rect_from_framebuffer,
+    ti3_pack_set_surrounding_text,
+    ti3_pack_set_text_change_cause,
+    ti3_pack_set_content_type,
 )
 from flint.platform.kms import KmsWindow, on_virtual_console, fit_rect
 from flint.platform.vulkan import VulkanGpu, SwapchainHandle
@@ -1222,38 +1237,65 @@ struct WaylandWindow(WindowBackend):
             target_w, target_h, surface_w, surface_h,
         )
 
+    def set_text_input_surrounding(
+        mut self,
+        text: String,
+        cursor_byte: Int,
+        anchor_byte: Int,
+        cause: Int = TI3_CHANGE_CAUSE_OTHER,
+    ):
+        """Updates `zwp_text_input_v3` surrounding text and text change cause for the focused field."""
+        self.ti3.set_surrounding_text(text, cursor_byte, anchor_byte, cause)
+        self.sync_text_input()
+
+    def set_text_input_content_type(mut self, hint: Int, purpose: Int):
+        """Updates semantic `zwp_text_input_v3.set_content_type(hint, purpose)`."""
+        self.ti3.set_content_type(hint, purpose)
+        self.sync_text_input()
+
     def sync_text_input(mut self):
-        """Sends enable / disable / set_cursor_rectangle + commit when the wanted state changed."""
+        """Sends enable / disable / set_surrounding_text / set_text_change_cause / set_content_type /
+        set_cursor_rectangle + commit when the wanted state changed."""
         if self.text_input == 0 or self.fd < 0 or self.using_x11 or self.using_kms:
             return
         var want = self.text_input_wanted and self.ti3.entered_surface != 0
         if want:
             var r = self._text_input_surface_rect()
             var first = not self.ti3.enabled
-            if not first and not self.ti3.rect_changed(r[0], r[1], r[2], r[3]):
+            var rect_dirty = self.ti3.rect_changed(r[0], r[1], r[2], r[3])
+            if not first and not rect_dirty and not self.ti3.surrounding_dirty and not self.ti3.content_type_dirty:
                 return
             if first:
                 _ = self.empty_request(self.text_input, TI3_REQ_ENABLE)
-                var ct = List[UInt8]()
-                wl_append32(ct, 0)  # hint: none
-                wl_append32(ct, 0)  # purpose: normal
-                _ = self.request(self.text_input, TI3_REQ_SET_CONTENT_TYPE, ct)
                 self.ti3.enabled = True
-            var body = List[UInt8]()
-            wl_append32(body, r[0])
-            wl_append32(body, r[1])
-            wl_append32(body, r[2])
-            wl_append32(body, r[3])
-            _ = self.request(self.text_input, TI3_REQ_SET_CURSOR_RECTANGLE, body)
+            if first or self.ti3.surrounding_dirty:
+                var sur_body = ti3_pack_set_surrounding_text(
+                    self.ti3.surrounding_text, self.ti3.surrounding_cursor, self.ti3.surrounding_anchor
+                )
+                _ = self.request(self.text_input, TI3_REQ_SET_SURROUNDING_TEXT, sur_body)
+                var cause_body = ti3_pack_set_text_change_cause(self.ti3.text_change_cause)
+                _ = self.request(self.text_input, TI3_REQ_SET_TEXT_CHANGE_CAUSE, cause_body)
+            if first or self.ti3.content_type_dirty:
+                var ct = ti3_pack_set_content_type(self.ti3.content_hint, self.ti3.content_purpose)
+                _ = self.request(self.text_input, TI3_REQ_SET_CONTENT_TYPE, ct)
+            if first or rect_dirty:
+                var body = List[UInt8]()
+                wl_append32(body, r[0])
+                wl_append32(body, r[1])
+                wl_append32(body, r[2])
+                wl_append32(body, r[3])
+                _ = self.request(self.text_input, TI3_REQ_SET_CURSOR_RECTANGLE, body)
+                self.ti3.note_rect(r[0], r[1], r[2], r[3])
             _ = self.empty_request(self.text_input, TI3_REQ_COMMIT)
             self.ti3.commit_count += 1
-            self.ti3.note_rect(r[0], r[1], r[2], r[3])
+            self.ti3.clear_outgoing_dirty()
         elif self.ti3.enabled:
             _ = self.empty_request(self.text_input, TI3_REQ_DISABLE)
             _ = self.empty_request(self.text_input, TI3_REQ_COMMIT)
             self.ti3.commit_count += 1
             self.ti3.enabled = False
             self.ti3.forget_rect()
+            self.ti3.clear_outgoing_dirty()
 
     def receive(mut self):
         if self.bridge.active():
@@ -1625,6 +1667,7 @@ struct WaylandWindow(WindowBackend):
                 self.focused = True
             elif opcode == 2:
                 self.focused = False
+                self.xkb_keymap.reset_compose()
                 self.pending_keys.append(RELEASE_HELD)
                 self.pending_key_down.append(False)
             elif opcode == 3 and size >= 24:
@@ -1635,8 +1678,8 @@ struct WaylandWindow(WindowBackend):
                 if key >= 0:
                     self.pending_keys.append(key)
                     self.pending_key_down.append(is_pressed)
-                if is_pressed:
-                    var utf8 = self.xkb_keymap.translate_key_to_utf8(evdev_code)
+                if is_pressed and not (self.ti3.enabled and self.ti3.preedit.byte_length() > 0):
+                    var utf8 = self.xkb_keymap.translate_key_composed(evdev_code)
                     if utf8.byte_length() > 0:
                         self.pending_text_utf8 += utf8
                     if key >= 0:
@@ -2752,3 +2795,8 @@ struct WaylandWindow(WindowBackend):
         self.keyboard = 0
         self.seat = 0
         self.wm_base = 0
+
+    def poll_lifecycle_event(mut self) -> LifecycleEvent:
+        if self.using_kms:
+            return self.kms.poll_lifecycle_event()
+        return LifecycleEvent()

@@ -2,6 +2,7 @@
 import argparse
 import ctypes as C
 import ctypes.util
+import json
 import os
 from pathlib import Path
 import re
@@ -275,12 +276,78 @@ def _check_flint_frame_signature_ir(source: str):
         raise ValueError('Export flint_frame(dt: Float32, time: Float32) with abi("C") and no return value.')
 
 
+def wasm_target_features(*, simd128: bool = False, atomics: bool = False) -> str:
+    """Builds the LLVM `-mattr` WebAssembly feature string (`+bulk-memory`, optional `+simd128` / `+atomics`)."""
+    feats = ["+bulk-memory"]
+    if simd128:
+        feats.append("+simd128")
+    if atomics:
+        feats.append("+atomics")
+    return ",".join(feats)
+
+
+def build_worker_manifest(
+    modules: dict[str, str],
+    *,
+    simd128: bool = False,
+    worker: bool = True,
+    atomics: bool = False,
+) -> dict:
+    """Builds a unified multi-module / Web Worker WASM bootstrap manifest."""
+    return {
+        "schema": "flint.wasm.manifest.v2",
+        "triple": TRIPLE_STR,
+        "features": wasm_target_features(simd128=simd128, atomics=atomics).split(","),
+        "simd128": bool(simd128),
+        "worker": bool(worker),
+        "atomics": bool(atomics),
+        "modules": {k: str(v) for k, v in modules.items() if v},
+    }
+
+
+def generate_worker_bootstrap_js(manifest: dict) -> str:
+    """Emits a zero-dependency Web Worker + SIMD128 capability probe bootstrap script."""
+    manifest_json = json.dumps(manifest, separators=(",", ":"))
+    return (
+        "// Flint Engine v6 Unified WASM Worker & SIMD128 Bootstrap\n"
+        f"const FLINT_WASM_MANIFEST = {manifest_json};\n"
+        "function flintDetectWasmSimd128() {\n"
+        "  try {\n"
+        "    // Minimal valid wasm32 v128.const probe module (47 bytes)\n"
+        "    const probe = new Uint8Array([\n"
+        "      0,97,115,109,1,0,0,0,1,5,1,96,0,1,123,3,2,1,0,10,10,1,8,0,65,0,253,15,253,98,11\n"
+        "    ]);\n"
+        "    return typeof WebAssembly !== 'undefined' && WebAssembly.validate(probe);\n"
+        "  } catch (_) { return false; }\n"
+        "}\n"
+        "function createFlintUnifiedWasmWorker(options = {}) {\n"
+        "  const simdSupported = flintDetectWasmSimd128();\n"
+        "  const useWorker = Boolean(FLINT_WASM_MANIFEST.worker && typeof Worker !== 'undefined' && options.worker !== false);\n"
+        "  return {\n"
+        "    manifest: FLINT_WASM_MANIFEST,\n"
+        "    simd128Supported: simdSupported,\n"
+        "    simd128Requested: Boolean(FLINT_WASM_MANIFEST.simd128),\n"
+        "    workerEnabled: useWorker,\n"
+        "    modules: Object.keys(FLINT_WASM_MANIFEST.modules || {}),\n"
+        "  };\n"
+        "}\n"
+        "if (typeof globalThis !== 'undefined') {\n"
+        "  globalThis.FLINT_WASM_MANIFEST = FLINT_WASM_MANIFEST;\n"
+        "  globalThis.flintDetectWasmSimd128 = flintDetectWasmSimd128;\n"
+        "  globalThis.createFlintUnifiedWasmWorker = createFlintUnifiedWasmWorker;\n"
+        "}\n"
+    )
+
+
 class CliWasmBackend:
     """Use pinned `llc` (and optional `opt`) from `.pixi/envs/default/bin` or `FLINT_WASM_LLC`."""
 
-    def __init__(self, llc: Path, opt: Path | None = None):
+    def __init__(self, llc: Path, opt: Path | None = None, *, simd128: bool = False, atomics: bool = False):
         self.llc = llc
         self.opt = opt
+        self.simd128 = bool(simd128)
+        self.atomics = bool(atomics)
+        self.mattr = wasm_target_features(simd128=self.simd128, atomics=self.atomics)
 
     def object(self, source: str, output: Path, *, callback: bool = False):
         if callback:
@@ -295,6 +362,7 @@ class CliWasmBackend:
                 [
                     str(self.opt),
                     f"-mtriple={TRIPLE_STR}",
+                    f"-mattr={self.mattr}",
                     "-passes=default<O2>",
                     str(ir_in),
                     "-o",
@@ -308,7 +376,7 @@ class CliWasmBackend:
                 str(self.llc),
                 f"-mtriple={TRIPLE_STR}",
                 "-mcpu=generic",
-                "-mattr=+bulk-memory",
+                f"-mattr={self.mattr}",
                 "-O2",
                 "-filetype=obj",
                 str(target_ir),
@@ -322,8 +390,11 @@ class CliWasmBackend:
 class WasmBackend:
     """Use LLVM's C API at build time (single-pass IR parse). The distributed HTML needs only a browser."""
 
-    def __init__(self, mojo=None):
+    def __init__(self, mojo=None, *, simd128: bool = False, atomics: bool = False):
         self.lib = load_llvm(mojo=mojo)
+        self.simd128 = bool(simd128)
+        self.atomics = bool(atomics)
+        self.mattr = wasm_target_features(simd128=self.simd128, atomics=self.atomics)
         ptr, string, integer = C.c_void_p, C.c_char_p, C.c_int
         out_ptr, out_msg = C.POINTER(ptr), C.POINTER(string)
         for part in ("TargetInfo", "Target", "TargetMC", "AsmPrinter"):
@@ -354,7 +425,9 @@ class WasmBackend:
         if self.lib.LLVMGetTargetFromTriple(TRIPLE, C.byref(target), C.byref(message)):
             raise ValueError(self.take_message(message))
         # LLVMCodeGenLevelAggressive, default relocation and code model.
-        self.machine = self.lib.LLVMCreateTargetMachine(target, TRIPLE, b"generic", b"+bulk-memory", 3, 0, 0)
+        self.machine = self.lib.LLVMCreateTargetMachine(
+            target, TRIPLE, b"generic", self.mattr.encode("ascii"), 3, 0, 0
+        )
         self.layout = self.lib.LLVMCreateTargetDataLayout(self.machine)
         self.context = self.lib.LLVMContextCreate()
 
@@ -411,13 +484,13 @@ class WasmBackend:
             raise ValueError(self.take_message(message))
 
 
-def create_wasm_backend(mojo=None):
+def create_wasm_backend(mojo=None, *, simd128: bool = False, atomics: bool = False):
     """Prefer pinned `.pixi/envs/default/bin/llc` (or `FLINT_WASM_LLC`), falling back to `libLLVM`."""
     llc = _resolve_pinned_tool("FLINT_WASM_LLC", ("llc",), mojo=mojo, fallback_path=False)
     if llc is not None:
         opt = _resolve_pinned_tool("FLINT_WASM_OPT", ("opt",), mojo=mojo, fallback_path=False)
-        return CliWasmBackend(llc, opt=opt)
-    return WasmBackend(mojo=mojo)
+        return CliWasmBackend(llc, opt=opt, simd128=simd128, atomics=atomics)
+    return WasmBackend(mojo=mojo, simd128=simd128, atomics=atomics)
 
 
 def portable_ir(text):
@@ -485,9 +558,9 @@ def _mojo_subprocess_env(mojo) -> dict[str, str]:
     return env
 
 
-def compile_callback(mojo, source, destination):
+def compile_callback(mojo, source, destination, *, simd128: bool = False):
     source = source.resolve(strict=True)
-    backend = create_wasm_backend(mojo=mojo)
+    backend = create_wasm_backend(mojo=mojo, simd128=simd128)
     linker_cmd = resolve_wasm_linker(mojo)
     mojo_env = _mojo_subprocess_env(mojo)
     with tempfile.TemporaryDirectory(prefix="flint-sketch-wasm-") as tmp:
@@ -552,12 +625,12 @@ def _check_audio_worklet_exports_ir(source: str):
             raise ValueError(f'AudioWorklet module must export {sym} with abi("C").')
 
 
-def compile_audio_worklet(mojo, source: Path, destination: Path):
+def compile_audio_worklet(mojo, source: Path, destination: Path, *, simd128: bool = False):
     """Compiles `src/flint/audio/wasm_worklet.mojo` into a freestanding `wasm32` AudioWorklet `.wasm`."""
     source = source.resolve(strict=True)
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    backend = create_wasm_backend(mojo=mojo)
+    backend = create_wasm_backend(mojo=mojo, simd128=simd128)
     linker_cmd = resolve_wasm_linker(mojo)
     mojo_env = _mojo_subprocess_env(mojo)
     with tempfile.TemporaryDirectory(prefix="flint-audio-wasm-") as tmp:
@@ -619,12 +692,12 @@ def _check_world_runtime_exports_ir(source: str):
             raise ValueError(f'World runtime module must export {sym} with abi("C").')
 
 
-def compile_world_runtime(mojo, source: Path, destination: Path):
+def compile_world_runtime(mojo, source: Path, destination: Path, *, simd128: bool = False):
     """Compiles `src/flint/wasm/world_runtime.mojo` into a freestanding `wasm32` world runtime `.wasm`."""
     source = Path(source).resolve(strict=True)
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    backend = create_wasm_backend(mojo=mojo)
+    backend = create_wasm_backend(mojo=mojo, simd128=simd128)
     linker_cmd = resolve_wasm_linker(mojo)
     mojo_env = _mojo_subprocess_env(mojo)
     with tempfile.TemporaryDirectory(prefix="flint-world-wasm-") as tmp:
@@ -685,12 +758,12 @@ def _check_pcg_runtime_exports_ir(source: str):
             raise ValueError(f'PCG runtime module must export {sym} with abi("C").')
 
 
-def compile_pcg_runtime(mojo, source: Path, destination: Path):
+def compile_pcg_runtime(mojo, source: Path, destination: Path, *, simd128: bool = False):
     """Compiles `src/flint/wasm/pcg_runtime.mojo` into a freestanding `wasm32` procedural world `.wasm`."""
     source = Path(source).resolve(strict=True)
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    backend = create_wasm_backend(mojo=mojo)
+    backend = create_wasm_backend(mojo=mojo, simd128=simd128)
     linker_cmd = resolve_wasm_linker(mojo)
     mojo_env = _mojo_subprocess_env(mojo)
     with tempfile.TemporaryDirectory(prefix="flint-pcg-wasm-") as tmp:
@@ -752,18 +825,40 @@ if __name__ == "__main__":
         default="sketch",
         help="Compilation target mode (default: sketch).",
     )
+    parser.add_argument(
+        "--simd128",
+        action="store_true",
+        help="Enable WebAssembly SIMD128 (+simd128) target feature during LLVM lowering.",
+    )
+    parser.add_argument(
+        "--worker",
+        action="store_true",
+        help="Emit sidecar unified Web Worker bootstrap manifest (<dest>.manifest.json + <dest>.worker.js).",
+    )
     parser.add_argument("mojo")
     parser.add_argument("source", type=Path)
     parser.add_argument("destination", type=Path)
     args = parser.parse_args()
     try:
         if args.mode == "audio-worklet":
-            compile_audio_worklet(args.mojo, args.source, args.destination)
+            compile_audio_worklet(args.mojo, args.source, args.destination, simd128=args.simd128)
         elif args.mode == "world-runtime":
-            compile_world_runtime(args.mojo, args.source, args.destination)
+            compile_world_runtime(args.mojo, args.source, args.destination, simd128=args.simd128)
         elif args.mode == "pcg-runtime":
-            compile_pcg_runtime(args.mojo, args.source, args.destination)
+            compile_pcg_runtime(args.mojo, args.source, args.destination, simd128=args.simd128)
         else:
-            compile_callback(args.mojo, args.source, args.destination)
+            compile_callback(args.mojo, args.source, args.destination, simd128=args.simd128)
+        if args.worker:
+            manifest = build_worker_manifest(
+                {args.mode: args.destination.name},
+                simd128=args.simd128,
+                worker=True,
+            )
+            args.destination.with_suffix(".manifest.json").write_text(
+                json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+            )
+            args.destination.with_suffix(".worker.js").write_text(
+                generate_worker_bootstrap_js(manifest), encoding="utf-8"
+            )
     except (AttributeError, OSError, ValueError, subprocess.CalledProcessError) as error:
         sys.exit(f"[Flint Web Runtime] {error}")

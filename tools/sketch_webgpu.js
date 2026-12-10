@@ -414,19 +414,33 @@ fn vs_post(@builtin(vertex_index) vid: u32) -> VsOut {
   return out;
 }
 
-fn flint_agx_tonemap(x: vec3<f32>) -> vec3<f32> {
-  // Troy Sobotka AgX approximation matching aaa_post_tsr.mojo
-  let m1 = mat3x3<f32>(
-    vec3<f32>(0.84247906, 0.04232824, 0.04237565),
-    vec3<f32>(0.07843360, 0.87846864, 0.07843360),
-    vec3<f32>(0.07922375, 0.07916613, 0.87914297),
+fn flint_agx_tonemap(hdr: vec3<f32>) -> vec3<f32> {
+  // Exact AgX + outset + sRGB OETF parity matching WebGL2 displayAgX & aaa_post_tsr.mojo eval_agx_tonemap_cpu
+  let luma = vec3<f32>(0.2126, 0.7152, 0.0722);
+  let rgb0 = max(hdr, vec3<f32>(1e-6));
+  let y = dot(rgb0, luma);
+  let shadow = smoothstep(0.0, 0.035, y);
+  let rgb = max(vec3<f32>(1e-6), mix(vec3<f32>(y), rgb0, 0.38 + 0.62 * shadow));
+  let inset = vec3<f32>(
+    dot(rgb, vec3<f32>(0.84247906, 0.07843360, 0.07922375)),
+    dot(rgb, vec3<f32>(0.04232824, 0.87846864, 0.07916613)),
+    dot(rgb, vec3<f32>(0.04237565, 0.07843360, 0.87914297)),
   );
-  let v = max(m1 * max(x, vec3<f32>(0.0)), vec3<f32>(1e-6));
-  let logv = clamp((log2(v) + vec3<f32>(12.47393)) / vec3<f32>(16.5), vec3<f32>(0.0), vec3<f32>(1.0));
-  let x2 = logv * logv;
+  let x = clamp((log2(max(inset, vec3<f32>(1e-6))) + vec3<f32>(12.47393)) / vec3<f32>(18.0), vec3<f32>(0.0), vec3<f32>(1.0));
+  let x2 = x * x;
   let x4 = x2 * x2;
-  let poly = 15.5 * x4 * x2 - 40.14 * x4 * logv + 31.96 * x4 - 6.868 * x2 * logv + 0.4298 * x2 + 0.1191 * logv - 0.00232;
-  return clamp(poly, vec3<f32>(0.0), vec3<f32>(1.0));
+  let sigmoid = 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
+  let c = pow(clamp(sigmoid, vec3<f32>(1e-6), vec3<f32>(1.0)), vec3<f32>(2.816));
+  let toe = 1.0093 * c * (c + vec3<f32>(0.0012)) / (c + vec3<f32>(0.0105));
+  let outset = vec3<f32>(
+    dot(toe, vec3<f32>(1.1968790, -0.0980209, -0.0988581)),
+    dot(toe, vec3<f32>(-0.0528969, 1.1519031, -0.0990062)),
+    dot(toe, vec3<f32>(-0.0529716, -0.0980435, 1.1510151)),
+  );
+  let lin = clamp(mix(vec3<f32>(dot(outset, luma)), outset, 1.0 + 0.24 * shadow), vec3<f32>(0.0), vec3<f32>(1.0));
+  let srgb_lo = lin * 12.92;
+  let srgb_hi = 1.055 * pow(max(lin, vec3<f32>(1e-6)), vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055);
+  return select(srgb_lo, srgb_hi, lin >= vec3<f32>(0.0031308));
 }
 
 @fragment
@@ -767,6 +781,68 @@ fn fs_splat(inp: SplatVertOut) -> @location(0) vec4<f32> {
 `;
 
 /**
+ * Generates a full 2D RGBA8 box-filtered mipmap pyramid down to 1x1 for WebGPU `mipLevelCount` parity.
+ */
+function generateMipmaps2D(width, height, rgba) {
+  const w0 = Math.max(1, width | 0);
+  const h0 = Math.max(1, height | 0);
+  const src0 = rgba instanceof Uint8Array ? rgba : new Uint8Array(rgba);
+  const levels = [{ width: w0, height: h0, data: src0 }];
+  let curW = w0;
+  let curH = h0;
+  let cur = src0;
+  while (curW > 1 || curH > 1) {
+    const nextW = Math.max(1, curW >> 1);
+    const nextH = Math.max(1, curH >> 1);
+    const next = new Uint8Array(nextW * nextH * 4);
+    for (let y = 0; y < nextH; y++) {
+      const sy0 = Math.min(curH - 1, y * 2);
+      const sy1 = Math.min(curH - 1, y * 2 + 1);
+      for (let x = 0; x < nextW; x++) {
+        const sx0 = Math.min(curW - 1, x * 2);
+        const sx1 = Math.min(curW - 1, x * 2 + 1);
+        const i00 = (sy0 * curW + sx0) * 4;
+        const i10 = (sy0 * curW + sx1) * 4;
+        const i01 = (sy1 * curW + sx0) * 4;
+        const i11 = (sy1 * curW + sx1) * 4;
+        const dst = (y * nextW + x) * 4;
+        next[dst + 0] = (cur[i00 + 0] + cur[i10 + 0] + cur[i01 + 0] + cur[i11 + 0] + 2) >> 2;
+        next[dst + 1] = (cur[i00 + 1] + cur[i10 + 1] + cur[i01 + 1] + cur[i11 + 1] + 2) >> 2;
+        next[dst + 2] = (cur[i00 + 2] + cur[i10 + 2] + cur[i01 + 2] + cur[i11 + 2] + 2) >> 2;
+        next[dst + 3] = (cur[i00 + 3] + cur[i10 + 3] + cur[i01 + 3] + cur[i11 + 3] + 2) >> 2;
+      }
+    }
+    levels.push({ width: nextW, height: nextH, data: next });
+    curW = nextW;
+    curH = nextH;
+    cur = next;
+  }
+  return { mipLevelCount: levels.length, levels };
+}
+
+/**
+ * Sorts alpha-transparent draw items strictly back-to-front by squared distance to camera `eye`.
+ */
+function sortTransparentDraws(items, eye) {
+  const cx = eye?.[0] ?? 0;
+  const cy = eye?.[1] ?? 0;
+  const cz = eye?.[2] ?? 0;
+  return items.slice().sort((a, b) => {
+    const ma = a.draw?.matrix;
+    const mb = b.draw?.matrix;
+    const ax = (ma && ma.length >= 15 ? ma[12] : 0) - cx;
+    const ay = (ma && ma.length >= 15 ? ma[13] : 0) - cy;
+    const az = (ma && ma.length >= 15 ? ma[14] : 0) - cz;
+    const bx = (mb && mb.length >= 15 ? mb[12] : 0) - cx;
+    const by = (mb && mb.length >= 15 ? mb[13] : 0) - cy;
+    const bz = (mb && mb.length >= 15 ? mb[14] : 0) - cz;
+    const da = ax * ax + ay * ay + az * az;
+    const db = bx * bx + by * by + bz * bz;
+    return db - da;
+  });
+}
+
+/**
  * Wraps a pure-Mojo `shader_transpile.mojo:emit_wgsl()` custom surface snippet into a complete
  * Forward+ PBR WebGPU vertex+fragment WGSL module without binding or struct collisions.
  */
@@ -798,6 +874,8 @@ struct FlintFrameUniforms {
   sky_horizon: vec4<f32>,        // (horizon_rgb, exposure)
   viewport_fog: vec4<f32>,       // (1/w, 1/h, fog_density, shadow_enabled)
   water_clip: vec4<f32>,         // (clip_enabled, water_level_y, 0, 0)
+  ibl_sh: array<vec4<f32>, 9>,   // L2 spherical harmonics irradiance probe (SH0..SH8)
+  ibl_params: vec4<f32>,         // (has_sh, sh_strength, 0, 0)
 };
 struct FlintLight {
   pos_radius: vec4<f32>,
@@ -969,6 +1047,20 @@ fn flint_thin_film_iridescence(cos_theta: f32, strength: f32) -> vec3<f32> {
   return mix(vec3<f32>(1.0), shift * 1.35, clamp(strength, 0.0, 1.0));
 }
 
+fn flint_eval_sh9(d: vec3<f32>) -> vec3<f32> {
+  // L2 9-band spherical harmonics irradiance evaluation matching WebGL2 probe SH9
+  var irr = frame.ibl_sh[0].rgb * 0.282095;
+  irr += frame.ibl_sh[1].rgb * (0.488603 * d.y);
+  irr += frame.ibl_sh[2].rgb * (0.488603 * d.z);
+  irr += frame.ibl_sh[3].rgb * (0.488603 * d.x);
+  irr += frame.ibl_sh[4].rgb * (1.092548 * d.x * d.y);
+  irr += frame.ibl_sh[5].rgb * (1.092548 * d.y * d.z);
+  irr += frame.ibl_sh[6].rgb * (0.315392 * (3.0 * d.z * d.z - 1.0));
+  irr += frame.ibl_sh[7].rgb * (1.092548 * d.x * d.z);
+  irr += frame.ibl_sh[8].rgb * (0.546274 * (d.x * d.x - d.y * d.y));
+  return max(irr, vec3<f32>(0.0));
+}
+
 @fragment
 fn fs_main(inp: VertexOut) -> @location(0) vec4<f32> {
   if (frame.water_clip.x > 0.5 && inp.world_pos.y < frame.water_clip.y) {
@@ -1133,13 +1225,19 @@ fn fs_main(inp: VertexOut) -> @location(0) vec4<f32> {
     }
   }
 
-  // Split-hemisphere diffuse + Fresnel-weighted specular IBL + emissive
-  let hemi = mix(frame.sky_horizon.rgb, frame.sky_zenith.rgb, clamp(N.y * 0.5 + 0.5, 0.0, 1.0));
+  // IBL SH9 probe irradiance + split-hemisphere fallback + Fresnel-weighted specular IBL
+  let hemi_fallback = mix(frame.sky_horizon.rgb, frame.sky_zenith.rgb, clamp(N.y * 0.5 + 0.5, 0.0, 1.0));
+  let sh_irr = select(hemi_fallback, flint_eval_sh9(N) * frame.ibl_params.y, frame.ibl_params.x > 0.5);
   let R = reflect(-V, N);
-  let env_refl = mix(frame.sky_horizon.rgb, frame.sky_zenith.rgb, clamp(R.y * 0.5 + 0.5, 0.0, 1.0));
+  let refl_fallback = mix(frame.sky_horizon.rgb, frame.sky_zenith.rgb, clamp(R.y * 0.5 + 0.5, 0.0, 1.0));
+  let env_refl = select(
+    refl_fallback,
+    mix(flint_eval_sh9(R), sh_irr, roughness * roughness) * frame.ibl_params.y,
+    frame.ibl_params.x > 0.5
+  );
   let env_fresnel = f0_base + (max(vec3<f32>(1.0 - roughness), f0_base) - f0_base) * pow(1.0 - ndv, 5.0);
   let sun_refl = pow(max(dot(R, L), 0.0), mix(64.0, 4.0, roughness)) * (1.0 - roughness) * 0.35;
-  color += base_color * (1.0 - metallic) * hemi * frame.sun_color_env.w * orm_tex.r;
+  color += base_color * (1.0 - metallic) * sh_irr * frame.sun_color_env.w * orm_tex.r;
   color += env_fresnel * (env_refl * frame.sun_color_env.w + frame.sun_color_env.rgb * sun_refl) * orm_tex.r;
   color += emissive;
 
@@ -1277,6 +1375,17 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
   const gpuMeshes = new Map();
   const gpuTextures = new Map();
   const materialBindGroupCache = new Map();
+  const transparentPipelines = new Map();
+  const iblProbeState = {
+    enabled: false,
+    strength: 1.0,
+    sh: new Float32Array(36), // 9x vec4<f32> (rgb, 0)
+  };
+  let computeWorkload = {
+    foliage: null,
+    particles: null,
+    skinning: null,
+  };
   const stats = {
     backend: "webgpu",
     tier: 1,
@@ -1286,6 +1395,9 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     lutSize: 16,
     slabTransformsSynced: 0,
     drawCalls: 0,
+    transparentDraws: 0,
+    computeDispatches: 0,
+    mipmappedTextures: 0,
     triangles: 0,
     framesRendered: 0,
     deviceLost: false,
@@ -1306,9 +1418,9 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     }
   });
 
-  // Allocate core GPU buffers (frame uniforms, Forward+ lights, WASM transform slab, audio & shader params)
+  // Allocate core GPU buffers (frame uniforms with L2 SH9 IBL, Forward+ lights, WASM transform slab, audio & shader params)
   const frameBuffer = device.createBuffer({
-    size: 256,
+    size: 416, // 2*mat4(32) + 7*vec4(28) + 9*vec4 SH9(36) + ibl_params(4) = 100 floats = 400B <= 416B
     usage: BUF_UNIFORM | BUF_COPY_DST,
   });
   const maxLights = 64;
@@ -1340,7 +1452,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     usage: BUF_UNIFORM | BUF_COPY_DST,
   });
   const frameReflBuffer = device.createBuffer({
-    size: 256,
+    size: 416,
     usage: BUF_UNIFORM | BUF_COPY_DST,
   });
   const waterUniformBuffer = device.createBuffer({
@@ -1394,8 +1506,8 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
   let splatBindGroupDirty = false;
   const splatUniformScratch = new Float32Array(36);
 
-  const frameScratch = new Float32Array(60); // 2*mat4(32) + 7*vec4(28) = 240B <= 256B frameBuffer
-  const frameReflScratch = new Float32Array(60);
+  const frameScratch = new Float32Array(100); // 2*mat4(32) + 7*vec4(28) + 9*vec4 SH9(36) + ibl_params(4) = 400B <= 416B
+  const frameReflScratch = new Float32Array(100);
   const waterScratch = new Float32Array(28); // mat4(16) + 3*vec4(12) = 112B <= 128B waterUniformBuffer
   const fxScratch = new Float32Array(4);
   const lightScratch = new Float32Array(maxLights * 16);
@@ -1939,24 +2051,41 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
   }
   uploadLut3D(buildIdentityLut3D(16));
 
-  function uploadTexture(slot, tw, th, rgba) {
+  function uploadTexture(slot, tw, th, rgba, optsTex = {}) {
     if (!rgba || tw <= 0 || th <= 0) return null;
     const prev = gpuTextures.get(slot);
     if (prev && slot !== 0) prev.texture?.destroy?.();
+    const generateMips = optsTex.mipmaps !== false && (tw > 1 || th > 1);
+    const mipChain = generateMips ? generateMipmaps2D(tw, th, rgba) : {
+      mipLevelCount: 1,
+      levels: [{ width: tw, height: th, data: rgba instanceof Uint8Array ? rgba : new Uint8Array(rgba) }],
+    };
     const tex = device.createTexture({
       size: [tw, th, 1],
+      mipLevelCount: mipChain.mipLevelCount,
       format: "rgba8unorm",
       usage: TEX_BINDING | TEX_COPY_DST,
     });
-    const bytes = rgba instanceof Uint8Array ? rgba : new Uint8Array(rgba);
-    device.queue.writeTexture(
-      { texture: tex },
-      bytes,
-      { bytesPerRow: tw * 4, rowsPerImage: th },
-      [tw, th, 1],
-    );
-    const entry = { texture: tex, view: tex.createView?.() || null, width: tw, height: th };
+    for (let mip = 0; mip < mipChain.levels.length; mip++) {
+      const lv = mipChain.levels[mip];
+      device.queue.writeTexture(
+        { texture: tex, mipLevel: mip },
+        lv.data,
+        { bytesPerRow: lv.width * 4, rowsPerImage: lv.height },
+        [lv.width, lv.height, 1],
+      );
+    }
+    const entry = {
+      texture: tex,
+      view: tex.createView?.() || null,
+      width: tw,
+      height: th,
+      mipLevelCount: mipChain.mipLevelCount,
+    };
     gpuTextures.set(slot, entry);
+    if (mipChain.mipLevelCount > 1) {
+      stats.mipmappedTextures += 1;
+    }
     materialBindGroupCache.clear();
     return entry;
   }
@@ -2061,7 +2190,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
   async function registerCustomShader(id, wgslSnippet, name = "custom", initialParams = null) {
     const built = buildWebGPUSurfaceModule(wgslSnippet, { name });
     const mod = device.createShaderModule({ code: built.code });
-    const pipe = await device.createRenderPipelineAsync({
+    const baseDesc = {
       layout: surfacePipelineLayout,
       vertex: {
         module: mod,
@@ -2091,6 +2220,11 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       },
       depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "less" },
       primitive: { topology: "triangle-list", cullMode: "none" },
+    };
+    const pipe = await device.createRenderPipelineAsync(baseDesc);
+    const transPipe = await device.createRenderPipelineAsync({
+      ...baseDesc,
+      depthStencil: { format: "depth32float", depthWriteEnabled: false, depthCompare: "less-equal" },
     });
     if (Array.isArray(initialParams) || ArrayBuffer.isView(initialParams)) {
       const f16 = new Float32Array(16);
@@ -2106,6 +2240,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       device.queue.writeBuffer(pBuf, 0, f16, 0, 16);
     }
     pipelines.set(id, pipe);
+    transparentPipelines.set(id, transPipe);
     customShaders.set(id, built);
     stats.customPipelines = pipelines.size;
     return pipe;
@@ -2449,7 +2584,30 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     frameScratch[52] = 1.0 / fw; frameScratch[53] = 1.0 / fh; frameScratch[54] = fogDensity; frameScratch[55] = (shadowPipeline && shadowView) ? 1.0 : 0.0;
     // water_clip: disabled in main pass
     frameScratch[56] = 0.0; frameScratch[57] = 0.0; frameScratch[58] = 0.0; frameScratch[59] = 0.0;
-    device.queue.writeBuffer(frameBuffer, 0, frameScratch, 0, 60);
+    // IBL SH9 irradiance coefficients (9x vec4<f32> at floats 60..95) + ibl_params at 96..99
+    const frameSh = frame?.irradianceSH;
+    if (frameSh && frameSh.length >= 27) {
+      for (let b = 0; b < 9; b++) {
+        const src = Array.isArray(frameSh[b]) ? frameSh[b] : [frameSh[b * 3], frameSh[b * 3 + 1], frameSh[b * 3 + 2]];
+        frameScratch[60 + b * 4 + 0] = Number(src?.[0]) || 0;
+        frameScratch[60 + b * 4 + 1] = Number(src?.[1]) || 0;
+        frameScratch[60 + b * 4 + 2] = Number(src?.[2]) || 0;
+        frameScratch[60 + b * 4 + 3] = 0.0;
+      }
+      frameScratch[96] = 1.0;
+      frameScratch[97] = Number.isFinite(frame?.iblStrength) ? frame.iblStrength : iblProbeState.strength;
+      frameScratch[98] = 0.0;
+      frameScratch[99] = 0.0;
+    } else if (iblProbeState.enabled) {
+      for (let i = 0; i < 36; i++) frameScratch[60 + i] = iblProbeState.sh[i];
+      frameScratch[96] = 1.0;
+      frameScratch[97] = iblProbeState.strength;
+      frameScratch[98] = 0.0;
+      frameScratch[99] = 0.0;
+    } else {
+      frameScratch.fill(0, 60, 100);
+    }
+    device.queue.writeBuffer(frameBuffer, 0, frameScratch, 0, 100);
 
     // 3. Pack draw transforms + material uniforms (256-byte aligned per draw)
     const drawList = Array.isArray(draws) ? draws : [];
@@ -2528,6 +2686,21 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
 
     const waterDraws = drawItems.filter((it) => Boolean(it.draw.isWater));
     const sceneDraws = drawItems.filter((it) => !it.draw.isWater);
+    const opaqueDraws = [];
+    const rawTransparentDraws = [];
+    for (let i = 0; i < sceneDraws.length; i++) {
+      const it = sceneDraws[i];
+      const op = Number.isFinite(it.draw.opacity) ? it.draw.opacity : (matScratch[it.slot * floatsPerMat + 3] ?? 1.0);
+      if (Boolean(it.draw.blend) || Boolean(it.draw.transparent) || op < 0.995) {
+        rawTransparentDraws.push(it);
+      } else {
+        opaqueDraws.push(it);
+      }
+    }
+    const transparentDraws = rawTransparentDraws.length > 1
+      ? sortTransparentDraws(rawTransparentDraws, [cx, cy, cz])
+      : rawTransparentDraws;
+    stats.transparentDraws = transparentDraws.length;
     const waterEnabled = lookdevState?.waterEnabled !== false && waterDraws.length > 0;
     const primaryWaterDraw = waterDraws[0] || null;
     const waterLevelY = primaryWaterDraw?.draw?.matrix && primaryWaterDraw.draw.matrix.length >= 14
@@ -2550,22 +2723,52 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
 
     const encoder = device.createCommandEncoder();
 
-    function encodeSurfaceDrawList(pass, list, fbg) {
-      const defaultPipe = pipelines.get(-1);
+    // Pass -1: Wired WebGPU Compute Engine workloads (`sketch_webgpu_compute.js`: foliage / 64K particles / skinning)
+    if (computeEngine) {
+      if (computeWorkload.foliage && typeof computeEngine.dispatchFoliage === "function") {
+        computeEngine.dispatchFoliage(encoder, {
+          time,
+          camX: cx,
+          camY: cy,
+          camZ: cz,
+          ...computeWorkload.foliage,
+        });
+        stats.computeDispatches += 1;
+      }
+      if (computeWorkload.particles && typeof computeEngine.dispatchParticles64K === "function") {
+        computeEngine.dispatchParticles64K(encoder, {
+          time,
+          ...computeWorkload.particles,
+        });
+        stats.computeDispatches += 1;
+      }
+      if (computeWorkload.skinning && typeof computeEngine.dispatchSkinning === "function") {
+        computeEngine.dispatchSkinning(encoder, computeWorkload.skinning);
+        stats.computeDispatches += 1;
+      }
+    }
+
+    function encodeSurfaceDrawList(pass, list, fbg, useTransparent = false) {
+      const pipeTable = useTransparent ? transparentPipelines : pipelines;
+      const defaultPipe = pipeTable.get(-1) || pipelines.get(-1);
       let activePipe = null;
       let calls = 0;
       let tris = 0;
       for (let i = 0; i < list.length; ) {
         const item = list[i];
         const customId = item.draw.customShaderId ?? -1;
-        const pipe = (customId >= 0 && pipelines.has(customId)) ? pipelines.get(customId) : defaultPipe;
+        const pipe = (customId >= 0 && pipeTable.has(customId))
+          ? pipeTable.get(customId)
+          : ((customId >= 0 && pipelines.has(customId)) ? pipelines.get(customId) : defaultPipe);
         if (!pipe) { i++; continue; }
         let batchCount = 1;
         const mOffA = item.slot * floatsPerMat;
-        while (i + batchCount < list.length) {
+        while (!useTransparent && i + batchCount < list.length) {
           const nxt = list[i + batchCount];
           const nCustom = nxt.draw.customShaderId ?? -1;
-          const nPipe = (nCustom >= 0 && pipelines.has(nCustom)) ? pipelines.get(nCustom) : defaultPipe;
+          const nPipe = (nCustom >= 0 && pipeTable.has(nCustom))
+            ? pipeTable.get(nCustom)
+            : ((nCustom >= 0 && pipelines.has(nCustom)) ? pipelines.get(nCustom) : defaultPipe);
           if (
             nPipe !== pipe ||
             nxt.gpuMesh !== item.gpuMesh ||
@@ -2671,8 +2874,8 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       cPass.end();
     }
 
-    // Pass 0.5: Directional Sun Shadow Map (`1024x1024 depth32float`)
-    if (shadowPipeline && shadowView && frameBindGroup && sceneDraws.length > 0) {
+    // Pass 0.5: Directional Sun Shadow Map (`1024x1024 depth32float`, opaque casters only)
+    if (shadowPipeline && shadowView && frameBindGroup && opaqueDraws.length > 0) {
       const sPass = encoder.beginRenderPass({
         colorAttachments: [],
         depthStencilAttachment: {
@@ -2684,10 +2887,10 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       });
       sPass.setPipeline(shadowPipeline);
       sPass.setBindGroup(0, frameBindGroup);
-      for (let i = 0; i < sceneDraws.length; ) {
-        const first = sceneDraws[i];
+      for (let i = 0; i < opaqueDraws.length; ) {
+        const first = opaqueDraws[i];
         let count = 1;
-        while (i + count < sceneDraws.length && sceneDraws[i + count].gpuMesh === first.gpuMesh) {
+        while (i + count < opaqueDraws.length && opaqueDraws[i + count].gpuMesh === first.gpuMesh) {
           count++;
         }
         sPass.setVertexBuffer(0, first.gpuMesh.vertexBuffer);
@@ -2718,7 +2921,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       frameReflScratch[57] = waterLevelY - 0.02;
       frameReflScratch[58] = 0.0;
       frameReflScratch[59] = 0.0;
-      device.queue.writeBuffer(frameReflBuffer, 0, frameReflScratch, 0, 60);
+      device.queue.writeBuffer(frameReflBuffer, 0, frameReflScratch, 0, 100);
       const reflPass = encoder.beginRenderPass({
         colorAttachments: [
           {
@@ -2740,11 +2943,14 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
         reflPass.setBindGroup(0, frameReflBindGroup);
         reflPass.draw(3, 1, 0, 0);
       }
-      encodeSurfaceDrawList(reflPass, sceneDraws, frameReflBindGroup);
+      encodeSurfaceDrawList(reflPass, opaqueDraws, frameReflBindGroup, false);
+      if (transparentDraws.length > 0) {
+        encodeSurfaceDrawList(reflPass, transparentDraws, frameReflBindGroup, true);
+      }
       reflPass.end();
     }
 
-    // Pass 1: HDR Sky + Main PBR / Custom `emit_wgsl()` Render Pass (with instanced batching)
+    // Pass 1: HDR Sky + Main PBR / Custom `emit_wgsl()` Render Pass (opaque first, then back-to-front transparent)
     let drawCalls = 0;
     let triangles = 0;
     if (hdrView && depthView) {
@@ -2769,11 +2975,16 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
         mainPass.setBindGroup(0, frameBindGroup);
         mainPass.draw(3, 1, 0, 0);
       }
-      const mainRes = encodeSurfaceDrawList(mainPass, sceneDraws, frameBindGroup);
+      const mainRes = encodeSurfaceDrawList(mainPass, opaqueDraws, frameBindGroup, false);
       drawCalls += mainRes.calls;
       triangles += mainRes.tris;
+      if (transparentDraws.length > 0) {
+        const transRes = encodeSurfaceDrawList(mainPass, transparentDraws, frameBindGroup, true);
+        drawCalls += transRes.calls;
+        triangles += transRes.tris;
+      }
       if (waterEnabled && !waterPipeline) {
-        const wFallbackRes = encodeSurfaceDrawList(mainPass, waterDraws, frameBindGroup);
+        const wFallbackRes = encodeSurfaceDrawList(mainPass, waterDraws, frameBindGroup, true);
         drawCalls += wFallbackRes.calls;
         triangles += wFallbackRes.tris;
       }
@@ -3025,7 +3236,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
   ctx.configure({ device, format: preferredFormat, alphaMode: "premultiplied" });
   globalThis.flintWebGPUDevice = device;
 
-  let computeEngine = null;
+  let computeEngine = options.computeEngine || null;
   async function initComputeEngine(computeOpts = {}) {
     if (computeEngine) return computeEngine;
     const factory = typeof globalThis !== "undefined" ? globalThis.createFlintWebGPUComputeEngine : null;
@@ -3033,6 +3244,37 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       computeEngine = await factory(device, computeOpts);
     }
     return computeEngine;
+  }
+
+  function attachComputeEngine(engine) {
+    computeEngine = engine || null;
+    return computeEngine;
+  }
+
+  function setComputeWorkload(cfg = {}) {
+    computeWorkload = {
+      foliage: cfg.foliage ?? null,
+      particles: cfg.particles ?? null,
+      skinning: cfg.skinning ?? null,
+    };
+  }
+
+  function setEnvironmentProbe(probe) {
+    if (!probe || !probe.irradianceSH) {
+      iblProbeState.enabled = false;
+      iblProbeState.sh.fill(0);
+      return;
+    }
+    const sh = probe.irradianceSH;
+    for (let b = 0; b < 9; b++) {
+      const src = Array.isArray(sh[b]) ? sh[b] : [sh[b * 3], sh[b * 3 + 1], sh[b * 3 + 2]];
+      iblProbeState.sh[b * 4 + 0] = Number(src?.[0]) || 0;
+      iblProbeState.sh[b * 4 + 1] = Number(src?.[1]) || 0;
+      iblProbeState.sh[b * 4 + 2] = Number(src?.[2]) || 0;
+      iblProbeState.sh[b * 4 + 3] = 0.0;
+    }
+    iblProbeState.strength = Number.isFinite(probe.strength) ? probe.strength : 1.0;
+    iblProbeState.enabled = true;
   }
 
   return {
@@ -3050,11 +3292,18 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       imageEffects: imageEffectEntries.length,
       computeParticles: Boolean(particlePipeline),
       splats3D: Boolean(splatPipeline),
+      iblSh9: true,
+      mipmaps2D: true,
+      alphaSortedTransparency: true,
+      agxOetfParity: true,
       computeEngineAvailable: typeof globalThis !== "undefined" && typeof globalThis.createFlintWebGPUComputeEngine === "function",
       lut3D: true,
       stylizedPost: Boolean(postPipeline),
     },
     initComputeEngine,
+    attachComputeEngine,
+    setComputeWorkload,
+    setEnvironmentProbe,
     getComputeEngine: () => computeEngine,
     registerCustomShader,
     registerImageEffect,

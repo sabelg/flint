@@ -323,6 +323,9 @@ def main(argv=None):
     parser.add_argument("--custom-wgsl", type=Path, default=None, help="Optional WGSL custom surface shader snippet file (from emit_wgsl()).")
     parser.add_argument("--audio-wasm", type=Path, default=None, help="Optional compiled wasm32 AudioWorklet .wasm module to embed.")
     parser.add_argument("--world-wasm", type=Path, default=None, help="Optional compiled wasm32 6-DOF WorldRuntime .wasm module to embed.")
+    parser.add_argument("--pcg-wasm", type=Path, default=None, help="Optional compiled wasm32 Procedural World PCG .wasm module to embed.")
+    parser.add_argument("--worker", action="store_true", help="Enable unified Web Worker bootstrap manifest for embedded WASM modules.")
+    parser.add_argument("--simd128", action="store_true", help="Record +simd128 feature capability in the embedded WASM manifest.")
     parser.add_argument("--room", default="", help="Optional 6-char multiplayer room code for <flint-stage room=...>.")
     parser.add_argument("--relay", default="", help="Optional WebSocket relay URL for crossplay rooms.")
     parser.add_argument("--write-manifest", action="store_true", help="Write sidecar <stem>.publish.json metadata.")
@@ -404,7 +407,49 @@ def main(argv=None):
             "<!-- FLINT_WASM_RUNTIME -->",
             f'<script id="flint-world-wasm" type="application/octet-stream">{world_b64}</script>\n<!-- FLINT_WASM_RUNTIME -->',
         )
-    if args.runtime or has_world_wasm:
+    pcg_wasm_path = args.pcg_wasm
+    if pcg_wasm_path is None:
+        env_pcg = os.environ.get("FLINT_PCG_WASM", "").strip()
+        if env_pcg:
+            pcg_wasm_path = Path(env_pcg)
+    has_pcg_wasm = bool(pcg_wasm_path and pcg_wasm_path.is_file())
+    if has_pcg_wasm:
+        pcg_b64 = base64.b64encode(pcg_wasm_path.read_bytes()).decode("ascii")
+        compute_js_path = Path(__file__).with_name("sketch_webgpu_compute.js")
+        compute_tag = ""
+        if compute_js_path.is_file():
+            compute_tag = f"<script>{compute_js_path.read_text(encoding='utf-8')}</script>\n"
+        page = page.replace(
+            "<!-- FLINT_WASM_RUNTIME -->",
+            f'<script id="flint-pcg-wasm" type="application/octet-stream">{pcg_b64}</script>\n'
+            f"{compute_tag}<!-- FLINT_WASM_RUNTIME -->",
+        )
+    if args.worker or args.simd128 or has_pcg_wasm or has_world_wasm or args.runtime:
+        from sketch_wasm import build_worker_manifest, generate_worker_bootstrap_js
+
+        wasm_modules = {}
+        if args.runtime:
+            wasm_modules["sketch"] = "flint-wasm"
+        if has_world_wasm:
+            wasm_modules["world"] = "flint-world-wasm"
+        if has_pcg_wasm:
+            wasm_modules["pcg"] = "flint-pcg-wasm"
+        if audio_wasm_path and audio_wasm_path.is_file():
+            wasm_modules["audio"] = "flint-audio-wasm"
+        manifest = build_worker_manifest(
+            wasm_modules,
+            simd128=bool(args.simd128),
+            worker=bool(args.worker),
+        )
+        manifest_script = (
+            f'<script id="flint-wasm-manifest" type="application/json">{_safe_script_json(manifest)}</script>\n'
+            f"<script>{generate_worker_bootstrap_js(manifest)}</script>\n"
+        )
+        page = page.replace(
+            "<!-- FLINT_WASM_RUNTIME -->",
+            f"{manifest_script}<!-- FLINT_WASM_RUNTIME -->",
+        )
+    if args.runtime or has_world_wasm or has_pcg_wasm:
         adapter = wrap_scoped_runtime(
             "\n".join(
                 Path(__file__).with_name(script_name).read_text()

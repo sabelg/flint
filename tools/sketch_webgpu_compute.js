@@ -688,6 +688,15 @@ async function createFlintWebGPUComputeEngine(device, opts = {}) {
     dispatchFoliage,
     dispatchParticles64K,
     dispatchSkinning,
+    getGpuBuffers: () => ({
+      foliageIndirectBuf,
+      foliageVisBuf,
+      particleBuf,
+      skinOutBuf,
+      pcgVertBuf,
+      pcgIdxBuf,
+      pcgInstBuf,
+    }),
     getStats: () => ({ ...stats, lastPcgHash }),
     dispose,
   };
