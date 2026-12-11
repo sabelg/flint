@@ -280,6 +280,91 @@ class TestFlintV6PublishAndTemplates(unittest.TestCase):
                 self.assertNotEqual(bad_res.returncode, 0, "Divergent golden PNGs must fail FLIP check")
                 self.assertTrue(heatmap.is_file(), "FLIP failure must write Magma heatmap PNG")
 
+    def test_mojo_cache_lru_prune_stale_tmp_and_doctor_disk(self) -> None:
+        import time
+
+        with tempfile.TemporaryDirectory(prefix="flint-cache-hygiene-") as td:
+            base = Path(td)
+            cache_dir = base / ".mojo_cache"
+            crash_dir = base / "crashdb"
+            (cache_dir / "old_sub").mkdir(parents=True)
+            (crash_dir / "completed").mkdir(parents=True)
+
+            # Create 4 files of 1 MiB each with distinct mtimes (oldest -> newest)
+            f0 = cache_dir / "old_sub" / "a.o"
+            f1 = cache_dir / "b.o"
+            f2 = cache_dir / "c.o"
+            f3 = cache_dir / "d.o"
+            now = time.time()
+            for idx, fp in enumerate((f0, f1, f2, f3)):
+                fp.write_bytes(b"X" * (1024 * 1024))
+                os.utime(fp, (now - 1000 + idx * 100, now - 1000 + idx * 100))
+            dmp = crash_dir / "completed" / "crash.dmp"
+            dmp.write_bytes(b"D" * 8192)
+
+            # Dry run with ~2.5 MiB cap must NOT delete anything
+            cap_gb = (2.5 * 1024 * 1024) / (1024 ** 3)
+            dry = flint_cli.prune_mojo_cache(
+                root=base,
+                max_gb=cap_gb,
+                target_ratio=0.75,
+                dry_run=True,
+                cache_dir_override=cache_dir,
+                crashdb_dir_override=crash_dir,
+            )
+            self.assertTrue(dry["pruned"])
+            self.assertEqual(dry["removed_files"], 3)
+            self.assertEqual(dry["crashdb_removed_files"], 1)
+            self.assertTrue(f0.is_file() and dmp.is_file())
+
+            # Real LRU prune must remove oldest (f0, f1, f2), keep newest (f3), and clear crashdb
+            real = flint_cli.prune_mojo_cache(
+                root=base,
+                max_gb=cap_gb,
+                target_ratio=0.75,
+                dry_run=False,
+                cache_dir_override=cache_dir,
+                crashdb_dir_override=crash_dir,
+            )
+            self.assertTrue(real["pruned"])
+            self.assertEqual(real["removed_files"], 3)
+            self.assertFalse(f0.exists() or f1.exists() or f2.exists())
+            self.assertTrue(f3.is_file(), "Newest cached object must survive LRU prune")
+            self.assertFalse(dmp.exists(), "Crash dump must be removed")
+
+            # Stale /tmp cleanup only removes old flint-* entries, leaving fresh and non-flint untouched
+            mock_tmp = base / "mock_tmp"
+            mock_tmp.mkdir()
+            old_flint = mock_tmp / "flint-old-job"
+            old_flint.mkdir()
+            (old_flint / "x.bin").write_bytes(b"1234")
+            os.utime(old_flint, (now - 48 * 3600, now - 48 * 3600))
+            fresh_flint = mock_tmp / "flint-fresh-job"
+            fresh_flint.mkdir()
+            other_dir = mock_tmp / "other-old-job"
+            other_dir.mkdir()
+            os.utime(other_dir, (now - 48 * 3600, now - 48 * 3600))
+
+            tmp_res = flint_cli.clean_stale_tmp(max_age_hours=24.0, dry_run=False, tmp_root=mock_tmp)
+            self.assertEqual(tmp_res["removed_count"], 1)
+            self.assertFalse(old_flint.exists())
+            self.assertTrue(fresh_flint.is_dir())
+            self.assertTrue(other_dir.is_dir())
+
+        # Doctor disk_and_cache check & flint.sh clean --cache/--prune-cache/--tmp --dry-run
+        doc = flint_cli.run_doctor(ROOT, include_fixes=True)
+        self.assertIn("disk_and_cache", doc["checks"])
+        self.assertIn("disk_and_cache", doc["fixes"])
+        for flags in (["--cache", "--dry-run"], ["--prune-cache", "16", "--dry-run"], ["--tmp", "--dry-run"]):
+            res = subprocess.run(
+                ["bash", str(TOOLS / "flint.sh"), "clean", *flags],
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

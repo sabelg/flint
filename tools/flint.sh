@@ -532,7 +532,18 @@ cmd_sync() {
     bash "${ROOT}/tools/sync_from_deepsong.sh" "$@"
 }
 
+_flint_auto_prune_mojo_cache() {
+    # Prevent unbounded .mojo_cache growth (can exceed 300+ GiB over time).
+    # Controlled via FLINT_MOJO_CACHE_MAX_GB (default 16 GiB; set 0 to disable).
+    local max_gb="${FLINT_MOJO_CACHE_MAX_GB:-16}"
+    [[ "$max_gb" == "0" ]] && return 0
+    if [[ -d "${ROOT}/.pixi/envs/default/share/max/cache/.mojo_cache" ]] && command -v python3 >/dev/null 2>&1; then
+        python3 "${ROOT}/tools/flint_cli.py" cache-prune --max-gb "$max_gb" --quiet || true
+    fi
+}
+
 cmd_build() {
+    _flint_auto_prune_mojo_cache
     resolve_mojo
     write_build_stamp "$MOJO_BIN"
     mkdir -p "${ROOT}/build" "${ROOT}/build/v5"
@@ -853,6 +864,7 @@ cmd_pack() {
 # Studio editor-model suites. They each import the whole Studio app, so they build at -O1
 # (an -O3 build of each takes 4-8 min); `FLINT_STUDIO_TEST_OPT=-O3` restores full optimisation.
 STUDIO_TEST_SUITES=(
+    test_creative_mesh_uv
     test_studio_phase0
     test_studio_viewport
     test_studio_identity
@@ -1361,6 +1373,18 @@ cmd_studio() {
     export FLINT_STUDIO_IDE_FILE=""
     case "${1:-}" in
         --ide|--ide-window|--ide-embedded|--ide-gui|--moves) cmd_studio_ide "$@"; return ;;
+        --material-export)
+            shift
+            resolve_mojo
+            compile_mojo "$ROOT/tools/creative_export.mojo" "$ROOT/build/flint-creative-export" "-O3" ""
+            (cd "$CALLER_PWD" && "$ROOT/build/flint-creative-export" "$@")
+            return
+            ;;
+        --build-video-worker)
+            resolve_mojo
+            compile_mojo "$ROOT/tools/creative_video.mojo" "$ROOT/build/flint-creative-video" "-O3" "$ROOT/tools"
+            return
+            ;;
         --build-image-worker)
             resolve_mojo
             compile_mojo "$ROOT/tools/creative_image.mojo" "$ROOT/build/flint-creative-image" "-O3" "$ROOT/tools"
@@ -1799,6 +1823,7 @@ cmd_relay() {
 
 cmd_gate() {
     export FLINT_GATE_ACTIVE=1
+    _flint_auto_prune_mojo_cache
     echo "============================================================"
     echo " FLINT ENGINE STANDALONE VERIFICATION GATE"
     echo "============================================================"
@@ -3448,38 +3473,79 @@ cmd_sketch() {
 
 cmd_clean() {
     local clean_all=0
+    local clean_cache=0
+    local prune_cache=0
+    local prune_max_gb="${FLINT_MOJO_CACHE_MAX_GB:-16}"
+    local clean_tmp=0
     local dry_run=0
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --all|-a) clean_all=1; shift ;;
+            --cache|-c) clean_cache=1; shift ;;
+            --prune-cache)
+                prune_cache=1
+                shift
+                if [[ $# -gt 0 && "${1}" != -* ]]; then
+                    prune_max_gb="$1"
+                    shift
+                fi
+                ;;
+            --tmp) clean_tmp=1; shift ;;
             --dry-run|-n) dry_run=1; shift ;;
             -h|--help)
-                echo "Usage: bash tools/flint.sh clean [--all] [--dry-run]"
+                echo "Usage: bash tools/flint.sh clean [--all] [--cache] [--prune-cache [MAX_GB]] [--tmp] [--dry-run]"
                 echo "  Removes build/.flint-link-* staging directories, stale test/engine binaries, and .opt sidecars."
-                echo "  --all      Remove the entire build/ directory."
-                echo "  --dry-run  Print paths that would be removed without deleting."
+                echo "  --all                  Remove the entire build/ directory plus .mojo_cache & crashdb."
+                echo "  --cache, -c            Clear .pixi/envs/default/share/max/cache/.mojo_cache & crashdb."
+                echo "  --prune-cache [MAX_GB] LRU-prune .mojo_cache down to 75% of MAX_GB (default: FLINT_MOJO_CACHE_MAX_GB=16)."
+                echo "  --tmp                  Remove stale >24h /tmp/flint-* temp directories owned by current user."
+                echo "  --dry-run, -n          Print paths/sizes that would be removed without deleting."
                 return 0
                 ;;
             *)
-                echo "[Flint Clean] ERROR: Unknown option '$1' (expected --all, --dry-run, or --help)." >&2
+                echo "[Flint Clean] ERROR: Unknown option '$1' (expected --all, --cache, --prune-cache, --tmp, --dry-run, or --help)." >&2
                 return 2
                 ;;
         esac
     done
 
-    local build_dir="${ROOT}/build"
-    if [[ ! -d "$build_dir" ]]; then
-        echo "[Flint Clean] Nothing to clean (${build_dir} does not exist)."
+    local py_flags=()
+    [[ "$dry_run" -eq 1 ]] && py_flags+=(--dry-run)
+
+    # If user explicitly asked ONLY for --cache / --prune-cache / --tmp (without --all), run those cleanly.
+    if [[ "$clean_all" -eq 0 && ( "$clean_cache" -eq 1 || "$prune_cache" -eq 1 || "$clean_tmp" -eq 1 ) ]]; then
+        if [[ "$clean_cache" -eq 1 ]]; then
+            python3 "${ROOT}/tools/flint_cli.py" cache-prune --clear-all "${py_flags[@]+"${py_flags[@]}"}"
+        elif [[ "$prune_cache" -eq 1 ]]; then
+            python3 "${ROOT}/tools/flint_cli.py" cache-prune --max-gb "$prune_max_gb" "${py_flags[@]+"${py_flags[@]}"}"
+        fi
+        if [[ "$clean_tmp" -eq 1 ]]; then
+            python3 "${ROOT}/tools/flint_cli.py" cache-prune --tmp-only "${py_flags[@]+"${py_flags[@]}"}"
+        fi
         return 0
     fi
 
+    local build_dir="${ROOT}/build"
     if [[ "$clean_all" -eq 1 ]]; then
-        if [[ "$dry_run" -eq 1 ]]; then
-            echo "[Flint Clean] (dry-run) Would remove: ${build_dir}"
+        if [[ -d "$build_dir" ]]; then
+            if [[ "$dry_run" -eq 1 ]]; then
+                echo "[Flint Clean] (dry-run) Would remove: ${build_dir}"
+            else
+                rm -rf "$build_dir"
+                echo "[Flint Clean] Removed ${build_dir}."
+            fi
         else
-            rm -rf "$build_dir"
-            echo "[Flint Clean] Removed ${build_dir}."
+            echo "[Flint Clean] ${build_dir} does not exist."
         fi
+        python3 "${ROOT}/tools/flint_cli.py" cache-prune --clear-all "${py_flags[@]+"${py_flags[@]}"}"
+        if [[ "$clean_tmp" -eq 1 ]]; then
+            python3 "${ROOT}/tools/flint_cli.py" cache-prune --tmp-only "${py_flags[@]+"${py_flags[@]}"}"
+        fi
+        return 0
+    fi
+
+    if [[ ! -d "$build_dir" ]]; then
+        echo "[Flint Clean] Nothing to clean (${build_dir} does not exist)."
         return 0
     fi
 

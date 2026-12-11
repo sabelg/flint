@@ -1024,7 +1024,7 @@ PROJECT_TEMPLATES = (
     "plugin-kit",
 )
 PUBLISH_TARGETS = ("web", "pwa", "steamdeck", "appimage", "flatpak", "itch", "windows", "macos", "server")
-CLI_SUBCOMMANDS = ("furnish", "acvd", "picture-world", "new", "pkg", "publish", "ci-plan", "fuzz", "toml-get", "models", "charpipe", "vfx", "studies", "visualize", "cad", "rig", "game", "meshqa", "pbr", "bench3d", "dxf", "video", "vmesh", "reel", "sfm", "plan", "impostor", "city", "vsix", "relay", "doctor", "sdk-root", "version")
+CLI_SUBCOMMANDS = ("furnish", "acvd", "picture-world", "new", "pkg", "publish", "ci-plan", "fuzz", "cache-prune", "toml-get", "models", "charpipe", "vfx", "studies", "visualize", "cad", "rig", "game", "meshqa", "pbr", "bench3d", "dxf", "video", "vmesh", "reel", "sfm", "plan", "impostor", "city", "vsix", "relay", "doctor", "sdk-root", "version")
 DELEGATED_FLINT_SH_COMMANDS = (
     "art-review",
     "first-art-edit",
@@ -3817,7 +3817,245 @@ def _distro_fix_commands(distro: str) -> Dict[str, List[str]]:
         "inotify": [inotify_cmd],
         "chrpath": [chrpath_cmd],
         "acp_agents": acp_cmds,
+        "disk_and_cache": [
+            "bash tools/flint.sh clean --cache        # Clear .mojo_cache & crashdb",
+            "bash tools/flint.sh clean --prune-cache  # LRU-prune .mojo_cache to FLINT_MOJO_CACHE_MAX_GB (default 16 GiB)",
+            "bash tools/flint.sh clean --tmp          # Remove stale >24h /tmp/flint-* temp directories",
+        ],
     }
+
+
+def _dir_size_bytes(path: Path) -> int:
+    total = 0
+    if not path.exists():
+        return 0
+    for root_dir, _dirs, files in os.walk(path, followlinks=False):
+        for fname in files:
+            fpath = Path(root_dir) / fname
+            try:
+                if not fpath.is_symlink():
+                    total += fpath.stat().st_size
+            except OSError:
+                continue
+    return total
+
+
+def prune_mojo_cache(
+    root: Path = ROOT,
+    max_gb: float = 16.0,
+    target_ratio: float = 0.75,
+    dry_run: bool = False,
+    clear_all: bool = False,
+    clear_crashdb: bool = True,
+    cache_dir_override: Optional[Path] = None,
+    crashdb_dir_override: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """LRU-prunes or clears `.pixi/envs/default/share/max/cache/.mojo_cache` and `crashdb` dumps."""
+    max_share = root / ".pixi" / "envs" / "default" / "share" / "max"
+    cache_dir = cache_dir_override if cache_dir_override is not None else (max_share / "cache" / ".mojo_cache")
+    crashdb_dir = crashdb_dir_override if crashdb_dir_override is not None else (max_share / "crashdb")
+
+    entries: List[Tuple[float, int, Path]] = []
+    before_bytes = 0
+    if cache_dir.is_dir():
+        for rdir, _dirs, files in os.walk(cache_dir, followlinks=False):
+            for fname in files:
+                fp = Path(rdir) / fname
+                try:
+                    if fp.is_symlink():
+                        continue
+                    st = fp.stat()
+                    before_bytes += st.st_size
+                    entries.append((st.st_mtime, st.st_size, fp))
+                except OSError:
+                    continue
+
+    max_bytes = int(max(0.0, max_gb) * (1024 ** 3))
+    target_bytes = int(max_bytes * max(0.1, min(1.0, target_ratio))) if max_bytes > 0 else 0
+    removed_files = 0
+    reclaimed_bytes = 0
+    pruned = False
+
+    if clear_all and cache_dir.is_dir():
+        pruned = len(entries) > 0
+        for _mtime, sz, fp in entries:
+            reclaimed_bytes += sz
+            removed_files += 1
+            if not dry_run:
+                try:
+                    fp.unlink()
+                except OSError:
+                    pass
+    elif max_bytes > 0 and before_bytes > max_bytes:
+        pruned = True
+        entries.sort(key=lambda item: item[0])  # oldest mtime first
+        remaining = before_bytes
+        for _mtime, sz, fp in entries:
+            if remaining <= target_bytes:
+                break
+            remaining -= sz
+            reclaimed_bytes += sz
+            removed_files += 1
+            if not dry_run:
+                try:
+                    fp.unlink()
+                except OSError:
+                    pass
+
+    if not dry_run and pruned and cache_dir.is_dir():
+        for rdir, dirs, _files in os.walk(cache_dir, topdown=False, followlinks=False):
+            for dname in dirs:
+                dp = Path(rdir) / dname
+                try:
+                    dp.rmdir()
+                except OSError:
+                    pass
+
+    crashdb_reclaimed = 0
+    crashdb_removed = 0
+    if clear_crashdb and crashdb_dir.is_dir():
+        for sub in ("completed", "new", "pending", "attachments"):
+            sub_dir = crashdb_dir / sub
+            if not sub_dir.is_dir():
+                continue
+            for rdir, dirs, files in os.walk(sub_dir, topdown=False, followlinks=False):
+                for fname in files:
+                    fp = Path(rdir) / fname
+                    try:
+                        if fp.is_symlink():
+                            continue
+                        sz = fp.stat().st_size
+                        crashdb_reclaimed += sz
+                        crashdb_removed += 1
+                        if not dry_run:
+                            fp.unlink()
+                    except OSError:
+                        continue
+                if not dry_run:
+                    for dname in dirs:
+                        try:
+                            (Path(rdir) / dname).rmdir()
+                        except OSError:
+                            pass
+
+    after_bytes = max(0, before_bytes - reclaimed_bytes)
+    return {
+        "ok": True,
+        "cache_dir": str(cache_dir),
+        "crashdb_dir": str(crashdb_dir),
+        "dry_run": dry_run,
+        "clear_all": clear_all,
+        "max_gb": max_gb,
+        "pruned": pruned or (crashdb_removed > 0),
+        "before_bytes": before_bytes,
+        "after_bytes": after_bytes,
+        "reclaimed_bytes": reclaimed_bytes,
+        "removed_files": removed_files,
+        "crashdb_reclaimed_bytes": crashdb_reclaimed,
+        "crashdb_removed_files": crashdb_removed,
+    }
+
+
+def clean_stale_tmp(
+    max_age_hours: float = 24.0,
+    dry_run: bool = False,
+    tmp_root: Path = Path("/tmp"),
+) -> Dict[str, Any]:
+    """Removes stale `flint-*` / `flint_*` temp entries in `/tmp` owned by the current user."""
+    now = time.time()
+    cutoff = now - max(0.0, max_age_hours) * 3600.0
+    my_uid = os.getuid() if hasattr(os, "getuid") else -1
+    removed_paths: List[str] = []
+    reclaimed_bytes = 0
+    if tmp_root.is_dir():
+        for entry in sorted(tmp_root.iterdir()):
+            name = entry.name
+            if not (name.startswith("flint-") or name.startswith("flint_")):
+                continue
+            try:
+                if entry.is_symlink() or os.path.ismount(entry):
+                    continue
+                st = entry.stat()
+                if my_uid >= 0 and st.st_uid != my_uid:
+                    continue
+                if st.st_mtime > cutoff:
+                    continue
+                sz = _dir_size_bytes(entry) if entry.is_dir() else st.st_size
+                reclaimed_bytes += sz
+                removed_paths.append(str(entry))
+                if not dry_run:
+                    if entry.is_dir():
+                        shutil.rmtree(entry, ignore_errors=True)
+                    else:
+                        entry.unlink(missing_ok=True)
+            except OSError:
+                continue
+    return {
+        "ok": True,
+        "tmp_root": str(tmp_root),
+        "dry_run": dry_run,
+        "max_age_hours": max_age_hours,
+        "removed_count": len(removed_paths),
+        "reclaimed_bytes": reclaimed_bytes,
+        "removed_paths": removed_paths,
+    }
+
+
+def _cmd_cache_prune(argv: Sequence[str]) -> int:
+    """Prunes or clears `.mojo_cache`, `crashdb`, and stale `/tmp/flint-*` temporary artifacts."""
+    p = argparse.ArgumentParser(
+        prog="flint cache-prune",
+        description="LRU-prune or clear .mojo_cache, crashdb dumps, and stale /tmp/flint-* directories.",
+    )
+    p.add_argument("--max-gb", type=float, default=float(os.environ.get("FLINT_MOJO_CACHE_MAX_GB", "16")), help="Max .mojo_cache size in GiB before LRU pruning (default: 16; 0 disables auto-prune).")
+    p.add_argument("--clear-all", action="store_true", help="Clear all entries in .mojo_cache and crashdb.")
+    p.add_argument("--tmp", action="store_true", help="Also prune stale /tmp/flint-* directories older than --tmp-age-hours.")
+    p.add_argument("--tmp-only", action="store_true", help="Only prune stale /tmp/flint-* directories.")
+    p.add_argument("--tmp-age-hours", type=float, default=24.0, help="Minimum age in hours for /tmp/flint-* cleanup (default: 24).")
+    p.add_argument("--dry-run", action="store_true", help="Report what would be reclaimed without deleting.")
+    p.add_argument("--quiet", action="store_true", help="Only print when space is actually reclaimed.")
+    p.add_argument("--json", action="store_true", help="Emit JSON summary.")
+    args = p.parse_args(argv)
+
+    result: Dict[str, Any] = {"ok": True}
+    if not args.tmp_only:
+        result["cache"] = prune_mojo_cache(
+            root=ROOT,
+            max_gb=args.max_gb,
+            dry_run=args.dry_run,
+            clear_all=args.clear_all,
+            clear_crashdb=True,
+        )
+    if args.tmp or args.tmp_only:
+        result["tmp"] = clean_stale_tmp(
+            max_age_hours=args.tmp_age_hours,
+            dry_run=args.dry_run,
+        )
+
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0
+
+    prefix = "[Flint Cache] (dry-run)" if args.dry_run else "[Flint Cache]"
+    c = result.get("cache")
+    if c is not None:
+        total_rec = c["reclaimed_bytes"] + c["crashdb_reclaimed_bytes"]
+        if total_rec > 0 or not args.quiet:
+            rec_mib = total_rec / (1024 ** 2)
+            after_gib = c["after_bytes"] / (1024 ** 3)
+            action = "Would reclaim" if args.dry_run else "Reclaimed"
+            print(
+                f"{prefix} {action} {rec_mib:.1f} MiB "
+                f"(.mojo_cache files={c['removed_files']}, crashdb files={c['crashdb_removed_files']}, "
+                f"remaining .mojo_cache={after_gib:.2f} GiB)."
+            )
+    t = result.get("tmp")
+    if t is not None:
+        if t["removed_count"] > 0 or not args.quiet:
+            rec_mib = t["reclaimed_bytes"] / (1024 ** 2)
+            action = "Would remove" if args.dry_run else "Removed"
+            print(f"{prefix} {action} {t['removed_count']} stale /tmp/flint-* item(s) ({rec_mib:.1f} MiB).")
+    return 0
 
 
 def run_doctor(root: Path = ROOT, include_fixes: bool = False) -> Dict[str, Any]:
@@ -3876,6 +4114,31 @@ def run_doctor(root: Path = ROOT, include_fixes: bool = False) -> Dict[str, Any]
         "ok": len(found_agents) > 0,
         "detail": ", ".join(found_agents) if found_agents else "none detected on PATH",
         "detected": found_agents,
+    }
+
+    # 6. Disk headroom & .mojo_cache / crashdb bloat check
+    try:
+        du = shutil.disk_usage(root)
+        free_gib = du.free / (1024 ** 3)
+    except OSError:
+        free_gib = -1.0
+    max_share = root / ".pixi" / "envs" / "default" / "share" / "max"
+    mojo_cache_bytes = _dir_size_bytes(max_share / "cache" / ".mojo_cache")
+    crashdb_bytes = _dir_size_bytes(max_share / "crashdb")
+    mojo_cache_gib = mojo_cache_bytes / (1024 ** 3)
+    crashdb_mib = crashdb_bytes / (1024 ** 2)
+    cache_limit_gb = float(os.environ.get("FLINT_MOJO_CACHE_MAX_GB", "16") or "16")
+    disk_ok = (free_gib < 0 or free_gib >= 15.0) and (cache_limit_gb <= 0 or mojo_cache_gib <= cache_limit_gb)
+    checks["disk_and_cache"] = {
+        "ok": disk_ok,
+        "detail": (
+            f"free={free_gib:.1f} GiB, .mojo_cache={mojo_cache_gib:.2f} GiB (limit {cache_limit_gb:.0f} GiB), "
+            f"crashdb={crashdb_mib:.1f} MiB"
+        ),
+        "free_gib": round(free_gib, 2),
+        "mojo_cache_gib": round(mojo_cache_gib, 3),
+        "crashdb_mib": round(crashdb_mib, 2),
+        "cache_limit_gib": cache_limit_gb,
     }
 
     fix_catalog = _distro_fix_commands(distro)
@@ -4212,6 +4475,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _cmd_ci_plan(rest)
         if sub == "fuzz":
             return _cmd_fuzz(rest)
+        if sub == "cache-prune":
+            return _cmd_cache_prune(rest)
         if sub == "toml-get":
             return _cmd_toml_get(rest)
         if sub == "models":
