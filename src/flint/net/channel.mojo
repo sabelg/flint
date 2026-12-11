@@ -21,7 +21,7 @@ from flint.net.crypto import (
     aead_open_raw,
     aead_seal_raw,
 )
-from flint.net.kex import fill_secure_random, hkdf_sha256
+from flint.net.kex import fill_secure_random, hkdf_sha256, rekey_aead_key
 from flint.net.socket_udp import DatagramView, NetEndpoint, NetTransport
 
 comptime WIRE_MAGIC_VER: UInt8 = 0x56  # 'V' (Flint v5 wire protocol v1)
@@ -341,13 +341,20 @@ struct NetChannel(Movable):
     var ssthresh: Float64
     var _last_loss_ms: Float64
 
-    # Optional ChaCha20-Poly1305 AEAD with 64-bit replay-protected nonces
+    # Optional ChaCha20-Poly1305 AEAD with 64-bit replay-protected nonces & auto-rekeying
     var crypto_enabled: Bool
     var aead_key: AeadKey
     var aead_rx_key: AeadKey
+    var prev_rx_key: AeadKey
+    var has_prev_rx_key: Bool
     var aead_tx_salt: UInt32
     var aead_rx_salt: UInt32
     var tx_nonce: UInt64
+    var rekey_interval_packets: UInt64
+    var tx_rekey_epoch: UInt64
+    var rx_rekey_epoch: UInt64
+    var rekeys_performed: Int
+    var rx_rekeys_performed: Int
     var rx_replay: ReplayWindow64
     var crypto_auth_failures: Int
     var crypto_replay_drops: Int
@@ -438,9 +445,16 @@ struct NetChannel(Movable):
         self.crypto_enabled = False
         self.aead_key = AeadKey()
         self.aead_rx_key = AeadKey()
+        self.prev_rx_key = AeadKey()
+        self.has_prev_rx_key = False
         self.aead_tx_salt = 0
         self.aead_rx_salt = 0
         self.tx_nonce = 1
+        self.rekey_interval_packets = 0
+        self.tx_rekey_epoch = 0
+        self.rx_rekey_epoch = 0
+        self.rekeys_performed = 0
+        self.rx_rekeys_performed = 0
         self.rx_replay = ReplayWindow64()
         self.crypto_auth_failures = 0
         self.crypto_replay_drops = 0
@@ -574,6 +588,16 @@ struct NetChannel(Movable):
         self.aead_rx_salt = rx_salt
         self.tx_nonce = 1
         self.rx_replay.reset()
+        self.tx_rekey_epoch = 0
+        self.rx_rekey_epoch = 0
+        self.has_prev_rx_key = False
+
+    def enable_auto_rekey(mut self, rekey_interval_packets: UInt64 = 1024):
+        """Enables forward-secure periodic HKDF-SHA256 session key rotation every `rekey_interval_packets`."""
+        self.rekey_interval_packets = rekey_interval_packets
+        self.tx_rekey_epoch = 0
+        self.rx_rekey_epoch = 0
+        self.has_prev_rx_key = False
 
     def _make_header(mut self, chan_kind: UInt8) -> PacketWireHeader:
         var seq = self.local_wire_seq
@@ -920,6 +944,13 @@ struct NetChannel(Movable):
                 return False
             var nonce = self.tx_nonce
             self.tx_nonce += 1
+            if self.rekey_interval_packets > 0:
+                var pkt_idx = (nonce & UInt64(0xFFFFFFFF)) - UInt64(1)
+                var target_ep = pkt_idx // self.rekey_interval_packets
+                while self.tx_rekey_epoch < target_ep:
+                    self.tx_rekey_epoch += 1
+                    self.aead_key = rekey_aead_key(self.aead_key, self.tx_rekey_epoch)
+                    self.rekeys_performed += 1
             _put_u64(self._crypto_scratch, nonce)
             var pt_ptr = (
                 Int(self.tx_scratch.unsafe_ptr()) + WIRE_HEADER_BYTES
@@ -1444,21 +1475,49 @@ struct NetChannel(Movable):
             var tag_ptr = ct_ptr + ct_len
             var n1 = UInt32(nonce & 0xFFFFFFFF)
             var n2 = UInt32(nonce >> 32)
-            var ok_dec = aead_open_raw(
-                self.aead_rx_key,
-                self.aead_rx_salt,
-                n1,
-                n2,
-                view.data_ptr,
-                WIRE_HEADER_BYTES + AEAD_NONCE_BYTES,
-                ct_ptr,
-                ct_len,
-                tag_ptr,
-                self._decrypt_scratch,
-            )
+            var use_rx_key = self.aead_rx_key
+            var advance_to_epoch = self.rx_rekey_epoch
+            var epoch_ok = True
+            if self.rekey_interval_packets > 0:
+                var rx_pkt_idx = (nonce & UInt64(0xFFFFFFFF)) - UInt64(1)
+                var target_ep = rx_pkt_idx // self.rekey_interval_packets
+                if target_ep == self.rx_rekey_epoch:
+                    use_rx_key = self.aead_rx_key
+                elif self.has_prev_rx_key and self.rx_rekey_epoch > 0 and target_ep == self.rx_rekey_epoch - 1:
+                    use_rx_key = self.prev_rx_key
+                elif target_ep > self.rx_rekey_epoch and (target_ep - self.rx_rekey_epoch) <= 8:
+                    var cand = self.aead_rx_key
+                    var e = self.rx_rekey_epoch
+                    while e < target_ep:
+                        e += 1
+                        cand = rekey_aead_key(cand, e)
+                    use_rx_key = cand
+                    advance_to_epoch = target_ep
+                else:
+                    epoch_ok = False
+            var ok_dec = False
+            if epoch_ok:
+                ok_dec = aead_open_raw(
+                    use_rx_key,
+                    self.aead_rx_salt,
+                    n1,
+                    n2,
+                    view.data_ptr,
+                    WIRE_HEADER_BYTES + AEAD_NONCE_BYTES,
+                    ct_ptr,
+                    ct_len,
+                    tag_ptr,
+                    self._decrypt_scratch,
+                )
             if not ok_dec:
                 self.crypto_auth_failures += 1
                 return False
+            if advance_to_epoch > self.rx_rekey_epoch:
+                self.prev_rx_key = self.aead_rx_key
+                self.has_prev_rx_key = True
+                self.aead_rx_key = use_rx_key
+                self.rx_rekey_epoch = advance_to_epoch
+                self.rx_rekeys_performed += 1
             self.rx_replay.record(nonce)
             body_ptr = (
                 Int(self._decrypt_scratch.unsafe_ptr())

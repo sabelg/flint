@@ -36,8 +36,10 @@ comptime EQUIP_SLOT_COUNT: Int = 4
 
 comptime SAVE_BLOB_TAG: UInt32 = fourcc("FSAV")
 comptime SAVE_BLOB_VERSION: Int = 1
+comptime SAVE_BLOB_VERSION_V2: Int = 2
 comptime SAVE_META_TAG: UInt32 = fourcc("SMET")
 comptime SAVE_PAYLOAD_TAG: UInt32 = fourcc("SPAY")
+comptime SAVE_WORLD_ENT_TAG: UInt32 = fourcc("SWEN")
 
 
 @fieldwise_init
@@ -355,8 +357,50 @@ struct InventoryComponent(SerializableComponent):
 # ---------------------------------------------------------------------------
 
 
+struct SavedWorldEntity(Copyable, Movable):
+    """Serialized NPC / world entity record persisted inside multi-entity `GameplaySaveSnapshot` v2."""
+    var entity_id: Int
+    var name: String
+    var pos: Vec3
+    var rot: Quat
+    var has_combat: Bool
+    var combat: CombatStateComponent
+    var has_quest_log: Bool
+    var quest_log: QuestLogComponent
+    var has_inventory: Bool
+    var inventory: InventoryComponent
+    var visited_dialogue_nodes: List[Int]
+
+    def __init__(out self, entity_id: Int = 0, name: String = ""):
+        self.entity_id = entity_id
+        self.name = name
+        self.pos = Vec3()
+        self.rot = Quat()
+        self.has_combat = False
+        self.combat = CombatStateComponent()
+        self.has_quest_log = False
+        self.quest_log = QuestLogComponent()
+        self.has_inventory = False
+        self.inventory = InventoryComponent()
+        self.visited_dialogue_nodes = List[Int]()
+
+    def __init__(out self, *, copy: Self):
+        self.entity_id = copy.entity_id
+        self.name = copy.name
+        self.pos = copy.pos
+        self.rot = copy.rot
+        self.has_combat = copy.has_combat
+        self.combat = copy.combat.copy()
+        self.has_quest_log = copy.has_quest_log
+        self.quest_log = copy.quest_log.copy()
+        self.has_inventory = copy.has_inventory
+        self.inventory = copy.inventory.copy()
+        self.visited_dialogue_nodes = copy.visited_dialogue_nodes.copy()
+
+
 struct GameplaySaveSnapshot(Copyable, Movable):
-    """Complete versioned gameplay save payload with player transform, combat, quests, and inventory."""
+    """Versioned v2 gameplay save payload persisting player + multi-entity world/NPC state,
+    dialogue history, and narrative flags (100% backwards-compatible with v1 snapshots)."""
     var label: String
     var tick: Int
     var player_pos: Vec3
@@ -364,6 +408,9 @@ struct GameplaySaveSnapshot(Copyable, Movable):
     var combat: CombatStateComponent
     var quest_log: QuestLogComponent
     var inventory: InventoryComponent
+    var world_entities: List[SavedWorldEntity]
+    var dialogue_visited_nodes: List[Int]
+    var narrative_flags: List[String]
 
     def __init__(out self, label: String = "autosave", tick: Int = 0):
         self.label = label
@@ -373,11 +420,38 @@ struct GameplaySaveSnapshot(Copyable, Movable):
         self.combat = CombatStateComponent()
         self.quest_log = QuestLogComponent()
         self.inventory = InventoryComponent()
+        self.world_entities = List[SavedWorldEntity]()
+        self.dialogue_visited_nodes = List[Int]()
+        self.narrative_flags = List[String]()
+
+    def __init__(out self, *, copy: Self):
+        self.label = copy.label
+        self.tick = copy.tick
+        self.player_pos = copy.player_pos
+        self.player_rot = copy.player_rot
+        self.combat = copy.combat.copy()
+        self.quest_log = copy.quest_log.copy()
+        self.inventory = copy.inventory.copy()
+        self.world_entities = copy.world_entities.copy()
+        self.dialogue_visited_nodes = copy.dialogue_visited_nodes.copy()
+        self.narrative_flags = copy.narrative_flags.copy()
+
+    def add_world_entity(mut self, var ent: SavedWorldEntity):
+        self.world_entities.append(ent^)
 
     def serialize_blob(self) -> List[UInt8]:
         # Encode inner payload first so we can stamp its exact hash_list checksum
+        var write_ver = (
+            SAVE_BLOB_VERSION_V2
+            if (
+                len(self.world_entities) > 0
+                or len(self.dialogue_visited_nodes) > 0
+                or len(self.narrative_flags) > 0
+            )
+            else SAVE_BLOB_VERSION
+        )
         var pay = BlobWriter()
-        pay.begin(SAVE_PAYLOAD_TAG, SAVE_BLOB_VERSION)
+        pay.begin(SAVE_PAYLOAD_TAG, write_ver)
         pay.text(self.label)
         pay.integer(self.tick)
         pay.vec3(self.player_pos)
@@ -391,13 +465,49 @@ struct GameplaySaveSnapshot(Copyable, Movable):
         pay.begin(InventoryComponent.SCHEMA_FOURCC, InventoryComponent.SCHEMA_VERSION)
         self.inventory.write_bin(pay)
         pay.end()
+
+        if write_ver >= SAVE_BLOB_VERSION_V2:
+            pay.integer(len(self.dialogue_visited_nodes))
+            for i in range(len(self.dialogue_visited_nodes)):
+                pay.integer(self.dialogue_visited_nodes[i])
+            pay.integer(len(self.narrative_flags))
+            for i in range(len(self.narrative_flags)):
+                pay.text(self.narrative_flags[i])
+            pay.integer(len(self.world_entities))
+            for i in range(len(self.world_entities)):
+                ref we = self.world_entities[i]
+                pay.begin(SAVE_WORLD_ENT_TAG, SAVE_BLOB_VERSION_V2)
+                pay.integer(we.entity_id)
+                pay.text(we.name)
+                pay.vec3(we.pos)
+                pay.quat(we.rot)
+                pay.boolean(we.has_combat)
+                if we.has_combat:
+                    pay.begin(CombatStateComponent.SCHEMA_FOURCC, CombatStateComponent.SCHEMA_VERSION)
+                    we.combat.write_bin(pay)
+                    pay.end()
+                pay.boolean(we.has_quest_log)
+                if we.has_quest_log:
+                    pay.begin(QuestLogComponent.SCHEMA_FOURCC, QuestLogComponent.SCHEMA_VERSION)
+                    we.quest_log.write_bin(pay)
+                    pay.end()
+                pay.boolean(we.has_inventory)
+                if we.has_inventory:
+                    pay.begin(InventoryComponent.SCHEMA_FOURCC, InventoryComponent.SCHEMA_VERSION)
+                    we.inventory.write_bin(pay)
+                    pay.end()
+                pay.integer(len(we.visited_dialogue_nodes))
+                for vi in range(len(we.visited_dialogue_nodes)):
+                    pay.integer(we.visited_dialogue_nodes[vi])
+                pay.end()
+
         pay.end()
 
         var checksum = hash_list(pay.data)
 
         var outer = BlobWriter()
-        outer.begin(SAVE_BLOB_TAG, SAVE_BLOB_VERSION)
-        outer.begin(SAVE_META_TAG, SAVE_BLOB_VERSION)
+        outer.begin(SAVE_BLOB_TAG, write_ver)
+        outer.begin(SAVE_META_TAG, write_ver)
         outer.u64(checksum)
         outer.integer(len(pay.data))
         outer.end()
@@ -409,8 +519,8 @@ struct GameplaySaveSnapshot(Copyable, Movable):
     @staticmethod
     def deserialize_blob(var bytes: List[UInt8]) raises -> Self:
         var reader = BlobReader(bytes^)
-        _ = reader.enter(SAVE_BLOB_TAG, SAVE_BLOB_VERSION)
-        _ = reader.enter(SAVE_META_TAG, SAVE_BLOB_VERSION)
+        var outer_ver = reader.enter(SAVE_BLOB_TAG, SAVE_BLOB_VERSION_V2)
+        _ = reader.enter(SAVE_META_TAG, SAVE_BLOB_VERSION_V2)
         var expected_checksum = reader.u64()
         var payload_len = reader.integer()
         reader.leave()
@@ -425,7 +535,7 @@ struct GameplaySaveSnapshot(Copyable, Movable):
             raise Error("Save blob checksum mismatch")
 
         var pr = BlobReader(pay_bytes^)
-        _ = pr.enter(SAVE_PAYLOAD_TAG, SAVE_BLOB_VERSION)
+        var pay_ver = pr.enter(SAVE_PAYLOAD_TAG, SAVE_BLOB_VERSION_V2)
         var snap = Self()
         snap.label = pr.text()
         snap.tick = pr.integer()
@@ -440,6 +550,43 @@ struct GameplaySaveSnapshot(Copyable, Movable):
         var iv = pr.enter(InventoryComponent.SCHEMA_FOURCC, InventoryComponent.SCHEMA_VERSION)
         snap.inventory = InventoryComponent.read_bin(pr, iv)
         pr.leave()
+
+        if pay_ver >= SAVE_BLOB_VERSION_V2 and outer_ver >= SAVE_BLOB_VERSION_V2:
+            var n_vis = max(0, pr.integer())
+            for _ in range(n_vis):
+                snap.dialogue_visited_nodes.append(pr.integer())
+            var n_nf = max(0, pr.integer())
+            for _ in range(n_nf):
+                snap.narrative_flags.append(pr.text())
+            var n_we = max(0, pr.integer())
+            for _ in range(n_we):
+                _ = pr.enter(SAVE_WORLD_ENT_TAG, SAVE_BLOB_VERSION_V2)
+                var we = SavedWorldEntity()
+                we.entity_id = pr.integer()
+                we.name = pr.text()
+                we.pos = pr.vec3()
+                we.rot = pr.quat()
+                we.has_combat = pr.boolean()
+                if we.has_combat:
+                    var wcv = pr.enter(CombatStateComponent.SCHEMA_FOURCC, CombatStateComponent.SCHEMA_VERSION)
+                    we.combat = CombatStateComponent.read_bin(pr, wcv)
+                    pr.leave()
+                we.has_quest_log = pr.boolean()
+                if we.has_quest_log:
+                    var wqv = pr.enter(QuestLogComponent.SCHEMA_FOURCC, QuestLogComponent.SCHEMA_VERSION)
+                    we.quest_log = QuestLogComponent.read_bin(pr, wqv)
+                    pr.leave()
+                we.has_inventory = pr.boolean()
+                if we.has_inventory:
+                    var wiv = pr.enter(InventoryComponent.SCHEMA_FOURCC, InventoryComponent.SCHEMA_VERSION)
+                    we.inventory = InventoryComponent.read_bin(pr, wiv)
+                    pr.leave()
+                var n_ev = max(0, pr.integer())
+                for _ in range(n_ev):
+                    we.visited_dialogue_nodes.append(pr.integer())
+                pr.leave()
+                snap.world_entities.append(we^)
+
         pr.leave()
         return snap^
 

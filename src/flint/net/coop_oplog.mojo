@@ -14,7 +14,7 @@ world snapshot blobs:
     late-join `ops_since(hlc)`, MTU-bounded batching (`<= 1180 B`), and 20 Hz `CoopPeerPresence`.
 """
 from std.collections import Dict, List
-from std.math import max
+from std.math import isfinite, max
 from std.memory import bitcast
 from flint.core.math import Quat, Vec3
 from flint.core.serial import fourcc
@@ -22,6 +22,20 @@ from flint.core.serial import fourcc
 comptime EDLT_V2_FOURCC: UInt32 = fourcc("EDLT")
 comptime EDLT_V2_VERSION: UInt8 = 2
 comptime EDLT_V2_MTU_BYTES: Int = 1180
+
+# Anti-cheat HLC clock-drift & per-peer capability constants
+comptime MAX_HLC_DRIFT_MS: UInt64 = 30000  # Reject remote HLCs > 30 s ahead of local wall clock
+comptime _HLC_POISON_SENTINEL_MS: UInt64 = UInt64(0xFFFF000000000000)
+
+comptime OP_CAP_SPAWN: UInt32 = 1 << 0
+comptime OP_CAP_DESPAWN: UInt32 = 1 << 1
+comptime OP_CAP_TRANSFORM: UInt32 = 1 << 2
+comptime OP_CAP_MATERIAL: UInt32 = 1 << 3
+comptime OP_CAP_META: UInt32 = 1 << 4
+comptime OP_CAP_REPARENT: UInt32 = 1 << 5
+comptime OP_CAP_ENV_TWEAK: UInt32 = 1 << 6
+comptime OP_CAP_ADMIN_ANY_ENTITY: UInt32 = 1 << 7
+comptime OP_CAP_ALL: UInt32 = 0xFF
 
 comptime EDLT_OP_SPAWN: UInt8 = 1
 comptime EDLT_OP_DESPAWN: UInt8 = 2
@@ -447,8 +461,21 @@ struct CoopOpLog(Movable):
     var applied_count: Int
     var duplicate_count: Int
     var cycles_rejected: Int
+    # Anti-cheat validation state
+    var max_hlc_drift_ms: UInt64
+    var enforce_capabilities: Bool
+    var enforce_ownership: Bool
+    var peer_capabilities: Dict[Int, UInt32]
+    var hlc_drift_rejected: Int
+    var invalid_payload_rejected: Int
+    var capability_rejected: Int
 
-    def __init__(out self, peer_id: UInt16, actor_kind: UInt8 = ACTOR_HUMAN):
+    def __init__(
+        out self,
+        peer_id: UInt16,
+        actor_kind: UInt8 = ACTOR_HUMAN,
+        max_hlc_drift_ms: UInt64 = MAX_HLC_DRIFT_MS,
+    ):
         self.peer_id = peer_id
         self.actor_kind = actor_kind
         self.clock = HybridLogicalClock(peer_id)
@@ -465,6 +492,92 @@ struct CoopOpLog(Movable):
         self.applied_count = 0
         self.duplicate_count = 0
         self.cycles_rejected = 0
+        self.max_hlc_drift_ms = max_hlc_drift_ms
+        self.enforce_capabilities = False
+        self.enforce_ownership = False
+        self.peer_capabilities = Dict[Int, UInt32]()
+        self.peer_capabilities[Int(peer_id)] = OP_CAP_ALL
+        self.hlc_drift_rejected = 0
+        self.invalid_payload_rejected = 0
+        self.capability_rejected = 0
+
+    def enable_anti_cheat(
+        mut self,
+        enforce_capabilities: Bool = True,
+        enforce_ownership: Bool = True,
+        max_hlc_drift_ms: UInt64 = MAX_HLC_DRIFT_MS,
+    ):
+        """Enables strict anti-cheat validation: bounded HLC drift, finite float checks,
+        and per-peer capability & entity-ownership enforcement."""
+        self.enforce_capabilities = enforce_capabilities
+        self.enforce_ownership = enforce_ownership
+        self.max_hlc_drift_ms = max_hlc_drift_ms
+
+    def grant_peer_caps(mut self, peer_id: UInt16, caps: UInt32):
+        self.peer_capabilities[Int(peer_id)] = caps
+
+    def revoke_peer_caps(mut self, peer_id: UInt16):
+        self.peer_capabilities[Int(peer_id)] = UInt32(0)
+
+    @staticmethod
+    def _required_cap(op_kind: UInt8) -> UInt32:
+        if op_kind == EDLT_OP_SPAWN:
+            return OP_CAP_SPAWN
+        if op_kind == EDLT_OP_DESPAWN:
+            return OP_CAP_DESPAWN
+        if op_kind == EDLT_OP_REPARENT:
+            return OP_CAP_REPARENT
+        if op_kind == EDLT_OP_PATCH_TRANSFORM:
+            return OP_CAP_TRANSFORM
+        if op_kind == EDLT_OP_PATCH_MATERIAL:
+            return OP_CAP_MATERIAL
+        if op_kind == EDLT_OP_PATCH_META:
+            return OP_CAP_META
+        if op_kind == EDLT_OP_ENV_PATCH or op_kind == EDLT_OP_TWEAK_SET:
+            return OP_CAP_ENV_TWEAK
+        return UInt32(0xFFFFFFFF)
+
+    @staticmethod
+    def _payload_floats_valid(op: CoopOp) -> Bool:
+        if op.op_kind == EDLT_OP_SPAWN and len(op.payload) >= 40:
+            var tr = decode_transform_payload(op.payload)
+            if not tr[0]:
+                return False
+            var p = tr[1]; var r = tr[2]; var s = tr[3]
+            return (
+                isfinite(p.x) and isfinite(p.y) and isfinite(p.z)
+                and isfinite(r.x) and isfinite(r.y) and isfinite(r.z) and isfinite(r.w)
+                and isfinite(s.x) and isfinite(s.y) and isfinite(s.z)
+            )
+        if op.op_kind == EDLT_OP_PATCH_TRANSFORM:
+            var tr = decode_transform_payload(op.payload)
+            if not tr[0]:
+                return False
+            var p = tr[1]; var r = tr[2]; var s = tr[3]
+            return (
+                isfinite(p.x) and isfinite(p.y) and isfinite(p.z)
+                and isfinite(r.x) and isfinite(r.y) and isfinite(r.z) and isfinite(r.w)
+                and isfinite(s.x) and isfinite(s.y) and isfinite(s.z)
+            )
+        if op.op_kind == EDLT_OP_PATCH_MATERIAL:
+            var mt = decode_material_payload(op.payload)
+            if not mt[0]:
+                return False
+            var c = mt[1]; var e = mt[4]
+            return (
+                isfinite(c.x) and isfinite(c.y) and isfinite(c.z)
+                and isfinite(mt[2]) and isfinite(mt[3]) and isfinite(mt[5])
+                and isfinite(e.x) and isfinite(e.y) and isfinite(e.z)
+            )
+        if op.op_kind == EDLT_OP_TWEAK_SET:
+            if len(op.payload) < 6:
+                return False
+            var klen = Int(_co_get_u16_le(op.payload, 0))
+            if len(op.payload) < 2 + klen + 4:
+                return False
+            var val = _co_get_f32_le(op.payload, 2 + klen)
+            return isfinite(val)
+        return True
 
     def alloc_entity_id(mut self) -> UInt64:
         self.local_seq += 1
@@ -557,7 +670,35 @@ struct CoopOpLog(Movable):
             self.entities[eidx].parent_hlc = op_hlc
 
     def apply_op(mut self, op: CoopOp, physical_ms: UInt64 = 0) -> Bool:
-        """Applies a local or remote `EDLT` v2 op idempotently & commutatively."""
+        """Applies a local or remote `EDLT` v2 op idempotently & commutatively with anti-cheat validation."""
+        # 1. Anti-cheat: reject NaN/Inf float payloads before mutating clock or state
+        if not Self._payload_floats_valid(op):
+            self.invalid_payload_rejected += 1
+            return False
+
+        # 2. Anti-cheat: bounded HLC drift enforcement (rejects UInt64.MAX clock-poisoning DoS!)
+        if op.hlc.ms >= _HLC_POISON_SENTINEL_MS:
+            self.hlc_drift_rejected += 1
+            return False
+        if self.max_hlc_drift_ms > 0 and physical_ms > 0:
+            if op.hlc.ms > physical_ms and (op.hlc.ms - physical_ms) > self.max_hlc_drift_ms:
+                self.hlc_drift_rejected += 1
+                return False
+
+        # 3. Anti-cheat: per-peer capability & entity-ownership checks
+        if self.enforce_capabilities or self.enforce_ownership:
+            var caps = self.peer_capabilities.get(Int(op.hlc.peer_id), UInt32(0))
+            if self.enforce_capabilities:
+                var req = Self._required_cap(op.op_kind)
+                if (caps & req) != req:
+                    self.capability_rejected += 1
+                    return False
+            if self.enforce_ownership and op.op_kind != EDLT_OP_ENV_PATCH and op.op_kind != EDLT_OP_TWEAK_SET:
+                var owner = coop_editor_id_peer(op.entity_id)
+                if owner != op.hlc.peer_id and (caps & OP_CAP_ADMIN_ANY_ENTITY) == 0:
+                    self.capability_rejected += 1
+                    return False
+
         if self._already_logged(op):
             self.duplicate_count += 1
             return False

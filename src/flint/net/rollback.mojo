@@ -26,6 +26,7 @@ from flint.core.detmath import (
     f32_bits,
     f32_from_bits,
 )
+from flint.core.detsort import mix64
 from flint.core.lz4 import address_of, hash_list
 from flint.core.math import Quat, Vec3
 from flint.core.serial import BlobReader, BlobWriter
@@ -269,11 +270,13 @@ struct VisualSmoother(Copyable, ImplicitlyCopyable, Movable):
     var pos_offset: Vec3
     var rot_offset: Quat
     var half_life_rate: Float32
+    var corrections_recorded: Int
 
     def __init__(out self, decay_rate: Float32 = 18.0):
         self.pos_offset = Vec3(0.0, 0.0, 0.0)
         self.rot_offset = Quat.identity()
         self.half_life_rate = max(Float32(0.5), decay_rate)
+        self.corrections_recorded = 0
 
     def snap_if_exceeds(mut self, max_dist: Float32) -> Bool:
         """Clears residual visual offset immediately when a correction exceeds `max_dist` (teleport)."""
@@ -318,7 +321,20 @@ struct VisualSmoother(Copyable, ImplicitlyCopyable, Movable):
             self.pos_offset = Vec3(0.0, 0.0, 0.0)
             self.rot_offset = Quat.identity()
             return
-        self.pos_offset = prev_visual_pos - new_auth_pos
+        var pos_err = prev_visual_pos - new_auth_pos
+        var rot_dot = abs(
+            prev_visual_rot.x * new_auth_rot.x
+            + prev_visual_rot.y * new_auth_rot.y
+            + prev_visual_rot.z * new_auth_rot.z
+            + prev_visual_rot.w * new_auth_rot.w
+        )
+        # Zero-error ACK: do not clobber any in-flight smooth offset or trigger a spurious snap.
+        if (
+            pos_err.length_squared() <= Float32(1.0e-10)
+            and rot_dot >= Float32(0.999999)
+        ):
+            return
+        self.pos_offset = pos_err
         self.rot_offset = (
             prev_visual_rot * new_auth_rot.conjugate()
         ).normalized()
@@ -328,6 +344,7 @@ struct VisualSmoother(Copyable, ImplicitlyCopyable, Movable):
             self.pos_offset = Vec3(0.0, 0.0, 0.0)
             self.rot_offset = Quat.identity()
             return
+        self.corrections_recorded += 1
         if snap_threshold >= Float32(0.0):
             _ = self.snap_if_exceeds(snap_threshold)
 
@@ -460,6 +477,7 @@ struct RollbackSession[InputT: RollbackInput](Movable):
     var desync_detected: Bool
     var desync_tick: Int
     var desync_peer: Int
+    var resyncs_applied: Int
 
     # Reusable zero-alloc scratch buffers
     var tx_bit_writer: BitWriter
@@ -643,6 +661,7 @@ struct RollbackSession[InputT: RollbackInput](Movable):
         self.desync_detected = False
         self.desync_tick = -1
         self.desync_peer = -1
+        self.resyncs_applied = 0
 
         self.tx_bit_writer = BitWriter(256)
         self.canon_writer = BitWriter(64)
@@ -1647,6 +1666,60 @@ struct RollbackSession[InputT: RollbackInput](Movable):
         self._advance_confirmed_ticks()
         return True
 
+    def export_resync_snapshot[
+        WorldT: RollbackWorld
+    ](self, world: WorldT, tick: Int = -1) -> ResyncSnapshot:
+        """Builds an authoritative `ResyncSnapshot` for desync recovery at `tick` (default `current_tick`)."""
+        var target_tick = self.current_tick if tick < 0 else tick
+        var slot = target_tick & ROLLBACK_SNAPSHOT_MASK
+        var snap = ResyncSnapshot(tick=target_tick)
+        if self.snapshots[slot].tick == target_tick and len(
+            self.snapshots[slot].writer.data
+        ) > 0:
+            snap.raw_payload = self.snapshots[slot].writer.data.copy()
+            snap.state_hash = hash_list(snap.raw_payload)
+        else:
+            var w = BlobWriter()
+            world.save_snapshot(w)
+            snap.raw_payload = w.data.copy()
+            snap.state_hash = hash_list(snap.raw_payload)
+        if snap.state_hash == 0:
+            snap.state_hash = 1
+        return snap^
+
+    def apply_resync_snapshot[
+        WorldT: RollbackWorld
+    ](mut self, snap: ResyncSnapshot, mut world: WorldT) -> Bool:
+        """Applies an authoritative `ResyncSnapshot`, restores `world`, clears `desync_detected`, and aligns ticks."""
+        if len(snap.raw_payload) == 0 or snap.tick < 0:
+            return False
+        var computed = hash_list(snap.raw_payload)
+        if computed == 0:
+            computed = 1
+        if snap.state_hash != 0 and snap.state_hash != computed:
+            return False
+        world.load_snapshot(
+            Int(snap.raw_payload.unsafe_ptr()), len(snap.raw_payload)
+        )
+        self.current_tick = snap.tick
+        self.confirmed_tick = max(self.confirmed_tick, snap.tick - 1)
+        self.confirmed_hash = computed
+        var slot = snap.tick & ROLLBACK_SNAPSHOT_MASK
+        self.snapshots[slot].writer.clear()
+        self.snapshots[slot].writer.data.reserve(len(snap.raw_payload))
+        for i in range(len(snap.raw_payload)):
+            self.snapshots[slot].writer.data.append(snap.raw_payload[i])
+        self.snapshots[slot].tick = snap.tick
+        self.snapshots[slot].state_hash = computed
+        var c_slot = max(0, snap.tick - 1) & _CHECKSUM_RING_MASK
+        self.local_checksum_tick[c_slot] = max(0, snap.tick - 1)
+        self.local_checksum_hash[c_slot] = computed
+        self.desync_detected = False
+        self.desync_tick = -1
+        self.desync_peer = -1
+        self.resyncs_applied += 1
+        return True
+
 
 # ============================================================================
 # Concrete `PhysicsWorld` -> `RollbackWorld` Conformance (`PhysicsRollbackAdapter`)
@@ -1868,3 +1941,383 @@ struct PhysicsRollbackAdapter(RollbackWorld):
                 )
 
         self.world.step(self.fixed_dt)
+
+
+# ============================================================================
+# v6 Zero-Alloc `EcsRollbackArena`, `ResyncSnapshot` & `ClockPacer`
+# ============================================================================
+
+comptime RESYNC_SNAPSHOT_MAGIC: UInt32 = 0x53524C46  # "FLRS"
+comptime RESYNC_SNAPSHOT_VERSION: UInt32 = 1
+
+
+@fieldwise_init
+struct EcsRollbackEntitySlot(Copyable, ImplicitlyCopyable, Movable):
+    """Flat POD per-entity ECS transform + physics + combat rollback snapshot slot."""
+    var entity_id: Int
+    var pos: Vec3
+    var vel: Vec3
+    var rot: Quat
+    var ang_vel: Vec3
+    var hp: Float32
+    var poise: Float32
+    var team: Int
+    var state_flags: UInt32
+    var active: Bool
+
+    def __init__(out self):
+        self.entity_id = -1
+        self.pos = Vec3()
+        self.vel = Vec3()
+        self.rot = Quat.identity()
+        self.ang_vel = Vec3()
+        self.hp = Float32(100.0)
+        self.poise = Float32(50.0)
+        self.team = 0
+        self.state_flags = 0
+        self.active = False
+
+    def hash64(self) -> UInt64:
+        var h = mix64(UInt64(self.entity_id) ^ (UInt64(1 if self.active else 0) << 63))
+        h = mix64(h ^ (UInt64(f32_bits(self.pos.x)) | (UInt64(f32_bits(self.pos.y)) << 32)))
+        h = mix64(h ^ (UInt64(f32_bits(self.pos.z)) | (UInt64(f32_bits(self.vel.x)) << 32)))
+        h = mix64(h ^ (UInt64(f32_bits(self.vel.y)) | (UInt64(f32_bits(self.vel.z)) << 32)))
+        h = mix64(h ^ (UInt64(f32_bits(self.rot.x)) | (UInt64(f32_bits(self.rot.y)) << 32)))
+        h = mix64(h ^ (UInt64(f32_bits(self.rot.z)) | (UInt64(f32_bits(self.rot.w)) << 32)))
+        h = mix64(h ^ (UInt64(f32_bits(self.ang_vel.x)) | (UInt64(f32_bits(self.ang_vel.y)) << 32)))
+        h = mix64(h ^ (UInt64(f32_bits(self.ang_vel.z)) | (UInt64(f32_bits(self.hp)) << 32)))
+        h = mix64(h ^ (UInt64(f32_bits(self.poise)) | (UInt64(self.state_flags) << 32)))
+        return mix64(h ^ UInt64(self.team))
+
+
+struct ResyncSnapshot(Copyable, Movable):
+    """Authoritative full-state snapshot transmitted to recover from a rollback checksum desync."""
+    var tick: Int
+    var state_hash: UInt64
+    var entities: List[EcsRollbackEntitySlot]
+    var raw_payload: List[UInt8]
+
+    def __init__(out self, tick: Int = -1, state_hash: UInt64 = 0):
+        self.tick = tick
+        self.state_hash = state_hash
+        self.entities = List[EcsRollbackEntitySlot]()
+        self.raw_payload = List[UInt8]()
+
+    def encode_bytes(self) -> List[UInt8]:
+        var w = BlobWriter()
+        w.u32(RESYNC_SNAPSHOT_MAGIC)
+        w.u32(RESYNC_SNAPSHOT_VERSION)
+        w.u64(UInt64(self.tick))
+        w.u64(self.state_hash)
+        w.u32(UInt32(len(self.entities)))
+        for i in range(len(self.entities)):
+            var e = self.entities[i]
+            w.u64(UInt64(e.entity_id))
+            w.f32(e.pos.x)
+            w.f32(e.pos.y)
+            w.f32(e.pos.z)
+            w.f32(e.vel.x)
+            w.f32(e.vel.y)
+            w.f32(e.vel.z)
+            w.f32(e.rot.x)
+            w.f32(e.rot.y)
+            w.f32(e.rot.z)
+            w.f32(e.rot.w)
+            w.f32(e.ang_vel.x)
+            w.f32(e.ang_vel.y)
+            w.f32(e.ang_vel.z)
+            w.f32(e.hp)
+            w.f32(e.poise)
+            w.u32(UInt32(e.team))
+            w.u32(e.state_flags)
+            w.u8(UInt8(1 if e.active else 0))
+        w.u32(UInt32(len(self.raw_payload)))
+        for i in range(len(self.raw_payload)):
+            w.u8(self.raw_payload[i])
+        return w.data.copy()
+
+    @staticmethod
+    def decode_bytes(data: List[UInt8]) -> Tuple[Bool, Self]:
+        var out = Self()
+        if len(data) < 32:
+            return (False, out^)
+        var r = SnapshotReader(Int(data.unsafe_ptr()), len(data))
+        var magic = r.u32()
+        var ver = r.u32()
+        if magic != RESYNC_SNAPSHOT_MAGIC or ver != RESYNC_SNAPSHOT_VERSION:
+            return (False, out^)
+        out.tick = r.integer()
+        out.state_hash = r.u64()
+        var ent_n = Int(r.u32())
+        if r.failed or ent_n < 0 or ent_n > 65536:
+            return (False, out^)
+        out.entities.reserve(ent_n)
+        for _ in range(ent_n):
+            var e = EcsRollbackEntitySlot()
+            e.entity_id = r.integer()
+            e.pos = r.vec3()
+            e.vel = r.vec3()
+            e.rot = r.quat()
+            e.ang_vel = r.vec3()
+            e.hp = r.f32()
+            e.poise = r.f32()
+            e.team = Int(r.u32())
+            e.state_flags = r.u32()
+            e.active = r.boolean()
+            if r.failed:
+                return (False, out^)
+            out.entities.append(e)
+        var raw_n = Int(r.u32())
+        if r.failed or raw_n < 0 or r.offset + raw_n > r.length:
+            return (False, out^)
+        out.raw_payload.reserve(raw_n)
+        for _ in range(raw_n):
+            out.raw_payload.append(r.u8())
+        _ = len(data)
+        return (not r.failed, out^)
+
+
+struct EcsRollbackArena(Movable):
+    """Pre-allocated zero-heap-allocation-per-tick ring of flat ECS transform/physics/combat snapshots
+    with automatic checksum verification and authoritative `ResyncSnapshot` recovery."""
+    var ring_capacity: Int
+    var max_entities: Int
+    var raw_slot_capacity: Int
+    var slot_ticks: List[Int]
+    var slot_entity_counts: List[Int]
+    var slot_raw_lengths: List[Int]
+    var slot_hashes: List[UInt64]
+    var entities_flat: List[EcsRollbackEntitySlot]
+    var raw_flat: List[UInt8]
+    var heap_allocs_per_tick: Int
+    var captures_performed: Int
+    var restores_performed: Int
+    var desync_detected: Bool
+    var desync_tick: Int
+    var desync_count: Int
+    var resyncs_applied: Int
+
+    def __init__(
+        out self,
+        ring_capacity: Int = ROLLBACK_SNAPSHOT_RING,
+        max_entities: Int = 128,
+        raw_slot_capacity: Int = 4096,
+    ):
+        self.ring_capacity = max(2, ring_capacity)
+        self.max_entities = max(1, max_entities)
+        self.raw_slot_capacity = max(64, raw_slot_capacity)
+        self.slot_ticks = List[Int](length=self.ring_capacity, fill=-1)
+        self.slot_entity_counts = List[Int](length=self.ring_capacity, fill=0)
+        self.slot_raw_lengths = List[Int](length=self.ring_capacity, fill=0)
+        self.slot_hashes = List[UInt64](length=self.ring_capacity, fill=UInt64(0))
+        self.entities_flat = List[EcsRollbackEntitySlot](
+            length=self.ring_capacity * self.max_entities,
+            fill=EcsRollbackEntitySlot(),
+        )
+        self.raw_flat = List[UInt8](
+            length=self.ring_capacity * self.raw_slot_capacity,
+            fill=UInt8(0),
+        )
+        self.heap_allocs_per_tick = 0
+        self.captures_performed = 0
+        self.restores_performed = 0
+        self.desync_detected = False
+        self.desync_tick = -1
+        self.desync_count = 0
+        self.resyncs_applied = 0
+
+    @always_inline
+    def _slot_index(self, tick: Int) -> Int:
+        var m = tick % self.ring_capacity
+        return m if m >= 0 else (m + self.ring_capacity)
+
+    def capture_tick(
+        mut self,
+        tick: Int,
+        entities: List[EcsRollbackEntitySlot],
+        raw_src_addr: Int = 0,
+        raw_len: Int = 0,
+    ) -> UInt64:
+        """Captures flat ECS entity & optional raw column bytes into the pre-allocated ring with zero heap allocation."""
+        var slot = self._slot_index(tick)
+        var base = slot * self.max_entities
+        var n = min(len(entities), self.max_entities)
+        var h = mix64(UInt64(tick) ^ UInt64(n))
+        for i in range(n):
+            var e = entities[i]
+            self.entities_flat[base + i] = e
+            h = mix64(h ^ e.hash64())
+        self.slot_entity_counts[slot] = n
+
+        var clamped_raw = 0
+        if raw_src_addr != 0 and raw_len > 0:
+            clamped_raw = min(raw_len, self.raw_slot_capacity)
+            var raw_base = slot * self.raw_slot_capacity
+            _ = external_call["memcpy", Int](
+                Int(self.raw_flat.unsafe_ptr()) + raw_base,
+                raw_src_addr,
+                clamped_raw,
+            )
+            for b in range(clamped_raw):
+                h = mix64(h ^ (UInt64(self.raw_flat[raw_base + b]) + UInt64(b)))
+        self.slot_raw_lengths[slot] = clamped_raw
+        if h == 0:
+            h = 1
+        self.slot_ticks[slot] = tick
+        self.slot_hashes[slot] = h
+        self.captures_performed += 1
+        return h
+
+    def restore_tick(
+        mut self,
+        tick: Int,
+        mut out_entities: List[EcsRollbackEntitySlot],
+        raw_dst_addr: Int = 0,
+        raw_dst_cap: Int = 0,
+    ) -> Bool:
+        """Restores flat ECS entity state from `tick` in-place (zero allocation when `out_entities` has capacity >= count)."""
+        var slot = self._slot_index(tick)
+        if self.slot_ticks[slot] != tick:
+            return False
+        var n = self.slot_entity_counts[slot]
+        var base = slot * self.max_entities
+        out_entities.clear()
+        for i in range(n):
+            out_entities.append(self.entities_flat[base + i])
+        var rlen = self.slot_raw_lengths[slot]
+        if raw_dst_addr != 0 and rlen > 0 and raw_dst_cap >= rlen:
+            var raw_base = slot * self.raw_slot_capacity
+            _ = external_call["memcpy", Int](
+                raw_dst_addr,
+                Int(self.raw_flat.unsafe_ptr()) + raw_base,
+                rlen,
+            )
+        self.restores_performed += 1
+        return True
+
+    def tick_checksum(self, tick: Int) -> UInt64:
+        var slot = self._slot_index(tick)
+        if self.slot_ticks[slot] != tick:
+            return UInt64(0)
+        return self.slot_hashes[slot]
+
+    def verify_checksum(mut self, tick: Int, remote_hash: UInt64) -> Bool:
+        """Compares local ring checksum at `tick` against `remote_hash`, flagging `desync_detected` on mismatch."""
+        var local_h = self.tick_checksum(tick)
+        if local_h == 0 or remote_hash == 0:
+            return True
+        if local_h != remote_hash:
+            self.desync_detected = True
+            if self.desync_tick < 0 or tick < self.desync_tick:
+                self.desync_tick = tick
+            self.desync_count += 1
+            return False
+        return True
+
+    def build_resync_snapshot(self, tick: Int) -> ResyncSnapshot:
+        """Exports a serializable `ResyncSnapshot` from the authoritative ring slot at `tick`."""
+        var snap = ResyncSnapshot(tick=tick)
+        var slot = self._slot_index(tick)
+        if self.slot_ticks[slot] != tick:
+            return snap^
+        snap.state_hash = self.slot_hashes[slot]
+        var n = self.slot_entity_counts[slot]
+        var base = slot * self.max_entities
+        snap.entities.reserve(n)
+        for i in range(n):
+            snap.entities.append(self.entities_flat[base + i])
+        var rlen = self.slot_raw_lengths[slot]
+        var raw_base = slot * self.raw_slot_capacity
+        snap.raw_payload.reserve(rlen)
+        for b in range(rlen):
+            snap.raw_payload.append(self.raw_flat[raw_base + b])
+        return snap^
+
+    def apply_resync_snapshot(
+        mut self,
+        snap: ResyncSnapshot,
+        mut out_entities: List[EcsRollbackEntitySlot],
+        raw_dst_addr: Int = 0,
+        raw_dst_cap: Int = 0,
+    ) -> Bool:
+        """Applies an authoritative `ResyncSnapshot` to the arena and `out_entities`, clearing `desync_detected`."""
+        if snap.tick < 0:
+            return False
+        var raw_addr = (
+            Int(snap.raw_payload.unsafe_ptr()) if len(snap.raw_payload) > 0 else 0
+        )
+        var computed = self.capture_tick(
+            snap.tick, snap.entities, raw_addr, len(snap.raw_payload)
+        )
+        _ = len(snap.raw_payload)
+        if snap.state_hash != 0 and snap.state_hash != computed:
+            return False
+        var ok = self.restore_tick(snap.tick, out_entities, raw_dst_addr, raw_dst_cap)
+        if ok:
+            self.desync_detected = False
+            self.desync_tick = -1
+            self.resyncs_applied += 1
+        return ok
+
+
+struct ClockPacer(Copyable, ImplicitlyCopyable, Movable):
+    """Adaptive client-server input-clock drift pacer keeping client inputs within target server buffer."""
+    var target_buffer_ticks: Float32
+    var ema_drift_ticks: Float32
+    var ema_alpha: Float32
+    var max_scale_delta: Float32
+    var stall_threshold_ticks: Float32
+    var catchup_threshold_ticks: Float32
+    var time_scale: Float32
+    var samples: Int
+
+    def __init__(
+        out self,
+        target_buffer_ticks: Float32 = 2.0,
+        ema_alpha: Float32 = 0.15,
+        max_scale_delta: Float32 = 0.05,
+        stall_threshold_ticks: Float32 = 3.0,
+        catchup_threshold_ticks: Float32 = -2.0,
+    ):
+        self.target_buffer_ticks = max(Float32(0.0), target_buffer_ticks)
+        self.ema_drift_ticks = Float32(0.0)
+        self.ema_alpha = max(Float32(0.01), min(Float32(1.0), ema_alpha))
+        self.max_scale_delta = max(Float32(0.005), min(Float32(0.25), max_scale_delta))
+        self.stall_threshold_ticks = max(Float32(0.5), stall_threshold_ticks)
+        self.catchup_threshold_ticks = min(Float32(-0.5), catchup_threshold_ticks)
+        self.time_scale = Float32(1.0)
+        self.samples = 0
+
+    def observe_server_tick(
+        mut self,
+        local_tick: Int,
+        server_tick: Int,
+        rtt_ms: Float64,
+        tick_dt_ms: Float64 = 16.6666667,
+    ) -> Float32:
+        """Updates smoothed drift error `(local_lead - desired_lead)` and returns recommended `time_scale`."""
+        var safe_dt = max(1.0, tick_dt_ms)
+        var one_way_ticks = Float32(max(0.0, rtt_ms) * 0.5 / safe_dt)
+        var desired_local = Float32(server_tick) + one_way_ticks + self.target_buffer_ticks
+        var drift = Float32(local_tick) - desired_local
+        if self.samples == 0:
+            self.ema_drift_ticks = drift
+        else:
+            self.ema_drift_ticks = (
+                self.ema_drift_ticks * (Float32(1.0) - self.ema_alpha)
+                + drift * self.ema_alpha
+            )
+        self.samples += 1
+        # Positive drift = client too far ahead -> slow down (< 1.0). Negative = behind -> speed up (> 1.0).
+        var raw_adj = -self.ema_drift_ticks * Float32(0.02)
+        var clamped = max(-self.max_scale_delta, min(self.max_scale_delta, raw_adj))
+        self.time_scale = Float32(1.0) + clamped
+        return self.time_scale
+
+    def recommended_step_delta(self) -> Int:
+        """Returns `-1` (skip/stall 1 tick), `0` (normal), or `+1` (run 1 catch-up tick)."""
+        if self.ema_drift_ticks >= self.stall_threshold_ticks:
+            return -1
+        if self.ema_drift_ticks <= self.catchup_threshold_ticks:
+            return 1
+        return 0

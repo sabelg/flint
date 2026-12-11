@@ -16,12 +16,14 @@ from std.math import sqrt, min, max, isfinite, floor
 from flint.core.math import Vec3, Quat, Mat4
 from flint.core.transform import trs
 from flint.core.detmath import det_sin, det_cos, det_atan2
+from flint.physics.filter import CAT_STATIC, CAT_TERRAIN, CollisionFilter
 from flint.physics.world import PhysicsWorld
 from flint.camera.rig import (
     CameraRig,
     SpringArm,
     CAM_MODE_FIRST_PERSON,
     CAM_MODE_ORBIT_FOLLOW,
+    CAM_MODE_RAIL_DOLLY,
     _look_rotation,
     _det_perlin_1d,
 )
@@ -31,6 +33,7 @@ comptime VCAM_ORBIT: UInt8 = 1
 comptime VCAM_FIXED: UInt8 = 2
 comptime VCAM_LOCK_ON: UInt8 = 3
 comptime VCAM_FIRST_PERSON: UInt8 = 4
+comptime VCAM_RAIL_DOLLY: UInt8 = 5
 
 comptime _VC_DEG_TO_RAD: Float32 = 0.01745329252
 
@@ -163,6 +166,10 @@ struct CameraBrain(Copyable, Movable):
     var fov_deg: Float32
     var unshaken_pos: Vec3
     var unshaken_rot: Quat
+    # Live cinematic sequencer cut vcam bridge
+    var sequencer_vcam_id: Int
+    var sequencer_active: Bool
+    var sequencer_cuts_applied: Int
 
     def __init__(out self):
         self.vcams = List[VirtualCamera]()
@@ -188,6 +195,52 @@ struct CameraBrain(Copyable, Movable):
         self.fov_deg = 65.0
         self.unshaken_pos = Vec3()
         self.unshaken_rot = Quat()
+        self.sequencer_vcam_id = -1
+        self.sequencer_active = False
+        self.sequencer_cuts_applied = 0
+
+    def apply_sequencer_cut(
+        mut self,
+        eye: Vec3,
+        target: Vec3,
+        fov_deg: Float32,
+        blend_time: Float32 = Float32(0.0),
+        priority: Int = 1000,
+    ) -> Int:
+        """Registers or updates the dedicated high-priority cinematic sequencer vcam so
+        `SequencePlayerComponent` `SEQ_TRACK_CAMERA_CUT` outputs actively drive `CameraBrain`."""
+        var idx = self.index_of(self.sequencer_vcam_id) if self.sequencer_vcam_id >= 0 else -1
+        if idx < 0:
+            var svc = VirtualCamera(VCAM_FIXED, priority, max(Float32(0.0), blend_time))
+            svc.enabled = True
+            self.sequencer_vcam_id = self.add_vcam(svc^)
+            idx = self.index_of(self.sequencer_vcam_id)
+        var safe_fov = fov_deg if (isfinite(fov_deg) and fov_deg > Float32(5.0)) else Float32(52.0)
+        var look_dir = target - eye
+        var rot = (
+            _look_rotation(look_dir)
+            if look_dir.length_squared() > Float32(1.0e-6)
+            else Quat.identity()
+        )
+        self.set_priority(self.sequencer_vcam_id, priority)
+        self.set_enabled(self.sequencer_vcam_id, True)
+        ref cam = self.vcams[idx]
+        cam.mode = VCAM_FIXED
+        cam.fixed_pos = eye
+        cam.fixed_rot = rot
+        cam.follow_target = target
+        cam.fixed_look_at_target = True
+        cam.fov_deg = safe_fov
+        cam.blend_in_time = max(Float32(0.0), blend_time)
+        self.sequencer_active = True
+        self.sequencer_cuts_applied += 1
+        return self.sequencer_vcam_id
+
+    def clear_sequencer_cut(mut self):
+        """Disables the cinematic sequencer vcam so `CameraBrain` blends back to gameplay vcams."""
+        if self.sequencer_vcam_id >= 0:
+            self.set_enabled(self.sequencer_vcam_id, False)
+        self.sequencer_active = False
 
     def add_vcam(mut self, var vc: VirtualCamera) -> Int:
         vc.id = self.next_id
@@ -316,7 +369,19 @@ struct CameraBrain(Copyable, Movable):
             var ap = _det_perlin_1d(self.shake_seed ^ 0x4444, phase + Float32(47.1)) * self.max_shake_deg.x * _VC_DEG_TO_RAD * shake
             var ay = _det_perlin_1d(self.shake_seed ^ 0x5555, phase + Float32(61.9)) * self.max_shake_deg.y * _VC_DEG_TO_RAD * shake
             var ar = _det_perlin_1d(self.shake_seed ^ 0x6666, phase + Float32(83.5)) * self.max_shake_deg.z * _VC_DEG_TO_RAD * shake
-            self.pos = self.unshaken_pos + self.unshaken_rot.rotate(Vec3(ox, oy, oz))
+            var shake_delta = self.unshaken_rot.rotate(Vec3(ox, oy, oz))
+            var shake_len = shake_delta.length()
+            if shake_len > Float32(1.0e-5) and len(world.bodies) > 0:
+                var hit = world.shapecast_sphere(
+                    self.unshaken_pos,
+                    Float32(0.18),
+                    shake_delta,
+                    CollisionFilter(CAT_STATIC | CAT_TERRAIN, CAT_STATIC | CAT_TERRAIN),
+                    -1,
+                )
+                if hit.hit:
+                    shake_delta = shake_delta * max(Float32(0.0), hit.fraction * Float32(0.9))
+            self.pos = self.unshaken_pos + shake_delta
             self.rot = (self.unshaken_rot * Quat.from_euler(ap, ay, ar)).normalized()
             self.trauma = max(Float32(0.0), self.trauma - self.trauma_decay * safe_dt)
         else:

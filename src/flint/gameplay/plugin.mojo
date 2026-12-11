@@ -35,12 +35,24 @@ from flint.gameplay.combat import (
     evaluate_combat_hit,
     step_combat_tick,
 )
-from flint.gameplay.dialogue_quest import QuestDef, QuestLogComponent
+from flint.gameplay.dialogue_quest import (
+    DialogueGraph,
+    DialogueRunnerComponent,
+    QuestDef,
+    QuestLogComponent,
+)
 from flint.gameplay.inventory_save import (
     InventoryComponent,
     ItemCatalog,
     SaveSlotManager,
     register_gameplay_codecs,
+)
+from flint.narrative.kit import (
+    NarrativeResource,
+    compile_dialogue_to_gameplay,
+    compile_quest_to_gameplay,
+    sync_narrative_to_quest_log,
+    sync_quest_log_to_narrative,
 )
 from flint.nav.plugin import NavPluginStateResource
 from flint.nav.streaming_cache import StreamingNavTileCache
@@ -90,12 +102,13 @@ def _register_gameplay_bin_hooks[C: SerializableComponent](mut world: World):
 
 
 def register_gameplay_components(mut world: World):
-    """Idempotently registers all 5 `flint.gameplay` ECS components with binary hooks."""
+    """Idempotently registers all `flint.gameplay` ECS components with binary hooks."""
     _register_gameplay_bin_hooks[CombatStateComponent](world)
     _register_gameplay_bin_hooks[HitboxComponent](world)
     _register_gameplay_bin_hooks[HurtboxComponent](world)
     _register_gameplay_bin_hooks[QuestLogComponent](world)
     _register_gameplay_bin_hooks[InventoryComponent](world)
+    _ = world.register_component[DialogueRunnerComponent]()
 
 
 struct GameplayEventBus(Resource, Movable):
@@ -107,6 +120,8 @@ struct GameplayEventBus(Resource, Movable):
     var total_kills: Int
     var total_staggers: Int
     var total_item_deltas_applied: Int
+    var total_quests_completed: Int
+    var total_dialogue_steps: Int
     var fixed_ticks_stepped: Int
 
     def __init__(out self):
@@ -115,21 +130,53 @@ struct GameplayEventBus(Resource, Movable):
         self.total_kills = 0
         self.total_staggers = 0
         self.total_item_deltas_applied = 0
+        self.total_quests_completed = 0
+        self.total_dialogue_steps = 0
         self.fixed_ticks_stepped = 0
 
 
 struct GameplayCatalogResource(Resource, Movable):
-    """Shared item catalog, quest registry, and save-slot manager for live ECS gameplay."""
+    """Shared item catalog, quest registry, dialogue graphs, and save-slot manager for live ECS gameplay."""
     comptime RESOURCE_ID: UInt64 = comp_hash64("flint.gameplay.GameplayCatalogResource")
 
     var items: ItemCatalog
     var quests: List[QuestDef]
+    var dialogues: List[DialogueGraph]
     var saves: SaveSlotManager
 
     def __init__(out self, save_dir: String = ""):
         self.items = ItemCatalog()
         self.quests = List[QuestDef]()
+        self.dialogues = List[DialogueGraph]()
         self.saves = SaveSlotManager(save_dir)
+
+    def add_dialogue(mut self, var graph: DialogueGraph):
+        for i in range(len(self.dialogues)):
+            if self.dialogues[i].graph_id == graph.graph_id:
+                self.dialogues[i] = graph^
+                return
+        self.dialogues.append(graph^)
+
+    def find_dialogue(self, graph_id: String) -> Int:
+        for i in range(len(self.dialogues)):
+            if self.dialogues[i].graph_id == graph_id:
+                return i
+        return -1
+
+    def import_from_narrative(mut self, nar: NarrativeResource):
+        """Compiles all `.fldlg` dialogues and `.flquest` quests from `NarrativeResource` into live gameplay assets."""
+        for i in range(len(nar.dialogues)):
+            var compiled = compile_dialogue_to_gameplay(nar.dialogues[i])
+            self.add_dialogue(compiled[0].copy())
+        for i in range(len(nar.quests.quests)):
+            var cq = compile_quest_to_gameplay(nar.quests.quests[i])
+            var exists = False
+            for j in range(len(self.quests)):
+                if self.quests[j].quest_id == cq.quest_id:
+                    exists = True
+                    break
+            if not exists:
+                self.quests.append(cq^)
 
 
 def _world_point_for_entity(world: World, e: Entity, local_offset: Vec3) -> Vec3:
@@ -269,8 +316,64 @@ def _sys_gameplay_fixed(
                     if ev.caused_kill:
                         bus.total_kills += 1
 
-    # 3. Drain QuestLogComponent.pending_item_deltas into sibling InventoryComponent
+    # 3. Tick live DialogueRunnerComponents, advance QuestLogComponents, sync NarrativeResource & drain item deltas
     var cat_opt = resources.get_ptr[GameplayCatalogResource]()
+    var nar_opt = resources.get_ptr_mut[NarrativeResource]()
+
+    # 3a. Live DialogueRunnerComponent ticking (start queued graph or execute queued choice)
+    if cat_opt:
+        ref cat = cat_opt.value()[unsafe_offset=0]
+        var dlg_mask = world.bit_for[DialogueRunnerComponent]().union(world.bit_for[QuestLogComponent]())
+        var dlg_entities = world.query_entities(dlg_mask)
+        for di in range(len(dlg_entities)):
+            var de = dlg_entities[di]
+            var dr_opt = world.get_ptr_mut[DialogueRunnerComponent](de)
+            var ql_opt = world.get_ptr_mut[QuestLogComponent](de)
+            if not dr_opt or not ql_opt:
+                continue
+            ref dr = dr_opt.value()[unsafe_offset=0]
+            ref ql = ql_opt.value()[unsafe_offset=0]
+            var gidx = cat.find_dialogue(dr.graph_id)
+            if gidx < 0:
+                continue
+            if dr.pending_start_node >= 0:
+                if dr.runner.start(cat.dialogues[gidx], dr.pending_start_node, ql):
+                    if bus_opt:
+                        bus_opt.value()[unsafe_offset=0].total_dialogue_steps += 1
+                dr.pending_start_node = -1
+            if dr.pending_choice_idx >= 0 and dr.runner.active:
+                var hid = dr.held_item_id
+                var hcnt = dr.held_item_count
+                var inv_opt = world.get_ptr[InventoryComponent](de)
+                if inv_opt and hid >= 0:
+                    hcnt = inv_opt.value()[unsafe_offset=0].count_item(hid)
+                if dr.runner.select_choice(
+                    cat.dialogues[gidx], dr.pending_choice_idx, ql, hid, hcnt
+                ):
+                    dr.choices_executed += 1
+                    if bus_opt:
+                        bus_opt.value()[unsafe_offset=0].total_dialogue_steps += 1
+                dr.pending_choice_idx = -1
+
+    # 3b. Advance all QuestLogComponents against registered QuestDefs & bridge NarrativeResource
+    var ql_only_mask = world.bit_for[QuestLogComponent]()
+    var ql_entities = world.query_entities(ql_only_mask)
+    for qi in range(len(ql_entities)):
+        var qe = ql_entities[qi]
+        var ql_opt = world.get_ptr_mut[QuestLogComponent](qe)
+        if not ql_opt:
+            continue
+        ref ql = ql_opt.value()[unsafe_offset=0]
+        if nar_opt:
+            sync_narrative_to_quest_log(nar_opt.value()[unsafe_offset=0], ql)
+        if cat_opt and len(cat_opt.value()[unsafe_offset=0].quests) > 0:
+            var done = ql.advance_quests(cat_opt.value()[unsafe_offset=0].quests)
+            if bus_opt and len(done) > 0:
+                bus_opt.value()[unsafe_offset=0].total_quests_completed += len(done)
+        if nar_opt:
+            sync_quest_log_to_narrative(ql, nar_opt.value()[unsafe_offset=0])
+
+    # 3c. Drain QuestLogComponent.pending_item_deltas into sibling InventoryComponent
     var q_mask = world.bit_for[QuestLogComponent]().union(world.bit_for[InventoryComponent]())
     var q_entities = world.query_entities(q_mask)
     if cat_opt and len(q_entities) > 0:

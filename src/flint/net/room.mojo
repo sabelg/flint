@@ -49,6 +49,7 @@ from flint.net.virtual_sim import (
 comptime ROOM_WIRE_MAGIC: UInt32 = 0x47354D52  # LE "RM5G"
 comptime ROOM_CTRL_HEADER_BYTES: Int = 20
 comptime ROOM_MAX_PEERS: Int = 8
+comptime ROOM_MAX_DYNAMIC_PEERS: Int = 128
 comptime ROOM_MAX_ROOMS: Int = 64
 comptime ROOM_CODE_MAX_TEXT_BYTES: Int = 16
 comptime ROOM_MAX_PAYLOAD_BYTES: Int = UDP_MAX_DATAGRAM_BYTES - ROOM_CTRL_HEADER_BYTES - 8 - AEAD_TAG_BYTES
@@ -536,9 +537,9 @@ struct _DirectoryRoom(Copyable, Movable):
     var roster_seq: UInt32
     var max_peers: Int
     var last_activity_ms: Float64
-    var peers: Array[RoomPeerEntry, ROOM_MAX_PEERS]
+    var peers: List[RoomPeerEntry]
 
-    def __init__(out self):
+    def __init__(out self, max_peers: Int = ROOM_MAX_PEERS):
         self.active = False
         self.session_token = 0
         self.room_code_raw = 0
@@ -547,9 +548,22 @@ struct _DirectoryRoom(Copyable, Movable):
         self.host_peer_id = 0
         self.host_epoch = 1
         self.roster_seq = 0
-        self.max_peers = ROOM_MAX_PEERS
+        self.max_peers = max(1, min(ROOM_MAX_DYNAMIC_PEERS, max_peers))
         self.last_activity_ms = 0.0
-        self.peers = Array[RoomPeerEntry, ROOM_MAX_PEERS](fill=RoomPeerEntry())
+        self.peers = List[RoomPeerEntry](length=self.max_peers, fill=RoomPeerEntry())
+
+    def __init__(out self, *, copy: Self):
+        self.active = copy.active
+        self.session_token = copy.session_token
+        self.room_code_raw = copy.room_code_raw
+        self.join_token = copy.join_token
+        self.creator_endpoint = copy.creator_endpoint
+        self.host_peer_id = copy.host_peer_id
+        self.host_epoch = copy.host_epoch
+        self.roster_seq = copy.roster_seq
+        self.max_peers = copy.max_peers
+        self.last_activity_ms = copy.last_activity_ms
+        self.peers = copy.peers.copy()
 
 
 struct _EndpointRateBucket(Copyable, ImplicitlyCopyable, Movable):
@@ -579,6 +593,7 @@ struct RoomDirectoryRelay[T: NetTransport & Deinitable](Movable):
     var max_ctrl_per_sec: Int
     var max_data_per_sec: Int
     var max_rooms_per_endpoint: Int
+    var default_max_peers: Int
     var packets_forwarded: Int
     var rooms_created: Int
     var rooms_evicted: Int
@@ -593,11 +608,13 @@ struct RoomDirectoryRelay[T: NetTransport & Deinitable](Movable):
         max_ctrl_per_sec: Int = ROOM_DEFAULT_MAX_CTRL_PER_SEC,
         max_data_per_sec: Int = ROOM_DEFAULT_MAX_DATA_PER_SEC,
         max_rooms_per_endpoint: Int = ROOM_DEFAULT_MAX_ROOMS_PER_ENDPOINT,
+        default_max_peers: Int = ROOM_MAX_PEERS,
     ):
         self.transport = transport^
+        self.default_max_peers = max(1, min(ROOM_MAX_DYNAMIC_PEERS, default_max_peers))
         self.rooms = List[_DirectoryRoom](capacity=ROOM_MAX_ROOMS)
         for _ in range(ROOM_MAX_ROOMS):
-            self.rooms.append(_DirectoryRoom())
+            self.rooms.append(_DirectoryRoom(self.default_max_peers))
         self.rx_views = List[DatagramView](capacity=UDP_RING_CAPACITY)
         self.rate_buckets = Array[_EndpointRateBucket, ROOM_RATE_BUCKET_COUNT](fill=_EndpointRateBucket())
         self.max_ctrl_per_sec = max(1, max_ctrl_per_sec)
@@ -685,10 +702,16 @@ struct RoomDirectoryRelay[T: NetTransport & Deinitable](Movable):
                 return i
         return -1
 
-    def _alloc_room(mut self, session_token: UInt64, room_raw: UInt32) -> Int:
+    def _alloc_room(
+        mut self,
+        session_token: UInt64,
+        room_raw: UInt32,
+        max_peers: Int = -1,
+    ) -> Int:
+        var cap = self.default_max_peers if max_peers <= 0 else max(1, min(ROOM_MAX_DYNAMIC_PEERS, max_peers))
         for i in range(len(self.rooms)):
             if not self.rooms[i].active:
-                self.rooms[i] = _DirectoryRoom()
+                self.rooms[i] = _DirectoryRoom(cap)
                 self.rooms[i].active = True
                 self.rooms[i].session_token = session_token
                 self.rooms[i].room_code_raw = room_raw
@@ -696,33 +719,60 @@ struct RoomDirectoryRelay[T: NetTransport & Deinitable](Movable):
                 return i
         return -1
 
+    def provision_room(
+        mut self,
+        code: RoomCode,
+        max_peers: Int = ROOM_MAX_PEERS,
+        now_ms: Float64 = 0.0,
+    ) -> Int:
+        """Pre-provisions a room slot on this relay with configurable capacity up to `ROOM_MAX_DYNAMIC_PEERS` (128)."""
+        var tok = code.session_token()
+        var existing = self._find_room(tok)
+        if existing >= 0:
+            return existing
+        var ridx = self._alloc_room(tok, code.raw_value, max_peers)
+        if ridx >= 0:
+            self.rooms[ridx].join_token = code.join_token()
+            self.rooms[ridx].last_activity_ms = now_ms
+            self.rooms[ridx].host_peer_id = 0
+            self.rooms[ridx].host_epoch = 1
+        return ridx
+
     def _broadcast_roster(mut self, ridx: Int):
         self.rooms[ridx].roster_seq += 1
-        var count = 0
-        for p in range(ROOM_MAX_PEERS):
+        var cap = self.rooms[ridx].max_peers
+        var active_ids = List[Int]()
+        for p in range(cap):
             if self.rooms[ridx].peers[p].active:
-                count += 1
-        var pkt = List[UInt8](capacity=ROOM_CTRL_HEADER_BYTES + 4 + count * 24)
-        _rm_put_u32_le(pkt, ROOM_WIRE_MAGIC)
-        _rm_put_u64_le(pkt, self.rooms[ridx].session_token)
-        pkt.append(ROOM_MSG_ROSTER)
-        pkt.append(UInt8(self.rooms[ridx].host_peer_id & 0xFF))
-        _rm_put_u16_le(pkt, UInt16(count))
-        _rm_put_u32_le(pkt, self.rooms[ridx].host_epoch)
-        _rm_put_u32_le(pkt, self.rooms[ridx].roster_seq)
-        for p in range(ROOM_MAX_PEERS):
-            if self.rooms[ridx].peers[p].active:
+                active_ids.append(p)
+        var total_active = len(active_ids)
+        comptime PAGE_SIZE: Int = 44  # 24 + 44 * 24 = 1080 B <= 1180 B MTU
+        var num_pages = max(1, (total_active + PAGE_SIZE - 1) // PAGE_SIZE)
+        for page in range(num_pages):
+            var start = page * PAGE_SIZE
+            var end = min(total_active, start + PAGE_SIZE)
+            var count = end - start
+            var pkt = List[UInt8](capacity=ROOM_CTRL_HEADER_BYTES + 4 + count * 24)
+            _rm_put_u32_le(pkt, ROOM_WIRE_MAGIC)
+            _rm_put_u64_le(pkt, self.rooms[ridx].session_token)
+            pkt.append(ROOM_MSG_ROSTER)
+            pkt.append(UInt8(self.rooms[ridx].host_peer_id & 0xFF))
+            _rm_put_u16_le(pkt, UInt16(count))
+            _rm_put_u32_le(pkt, self.rooms[ridx].host_epoch)
+            _rm_put_u32_le(pkt, self.rooms[ridx].roster_seq)
+            for idx in range(start, end):
+                var p = active_ids[idx]
                 pkt.append(UInt8(p & 0xFF))
                 pkt.append(UInt8(1 if p == self.rooms[ridx].host_peer_id else 0))
                 _rm_put_ep(pkt, self.rooms[ridx].peers[p].endpoint)
-        for p in range(ROOM_MAX_PEERS):
-            if self.rooms[ridx].peers[p].active:
+            for idx in range(total_active):
+                var dst = active_ids[idx]
                 _ = self.transport.send_raw(
-                    self.rooms[ridx].peers[p].endpoint,
+                    self.rooms[ridx].peers[dst].endpoint,
                     Int(pkt.unsafe_ptr()),
                     len(pkt),
                 )
-        _ = len(pkt)
+            _ = len(pkt)
 
     def poll(mut self, now_ms: Float64) -> Int:
         _ = self.evict_idle_rooms(now_ms)
@@ -743,7 +793,8 @@ struct RoomDirectoryRelay[T: NetTransport & Deinitable](Movable):
                     if hdr.flags == RELAY_FLAG_REGISTER:
                         if not self._check_rate_limit(v.sender, now_ms, True):
                             continue
-                        if hdr.src_peer < 0 or hdr.src_peer >= ROOM_MAX_PEERS:
+                        var cap_lim = self.rooms[ridx].max_peers if ridx >= 0 else self.default_max_peers
+                        if hdr.src_peer < 0 or hdr.src_peer >= cap_lim:
                             self.auth_rejected_packets += 1
                             continue
                         if ridx < 0:
@@ -775,10 +826,11 @@ struct RoomDirectoryRelay[T: NetTransport & Deinitable](Movable):
                     elif ridx >= 0 and hdr.flags == RELAY_FLAG_DATA and hdr.hop_ttl > 0:
                         if not self._check_rate_limit(v.sender, now_ms, False):
                             continue
+                        var r_cap = self.rooms[ridx].max_peers
                         # Verify sender is the authenticated registered owner of src_peer
                         if (
                             hdr.src_peer < 0
-                            or hdr.src_peer >= ROOM_MAX_PEERS
+                            or hdr.src_peer >= r_cap
                             or not self.rooms[ridx].peers[hdr.src_peer].active
                             or self.rooms[ridx].peers[hdr.src_peer].endpoint != v.sender
                         ):
@@ -787,7 +839,7 @@ struct RoomDirectoryRelay[T: NetTransport & Deinitable](Movable):
                         self.rooms[ridx].last_activity_ms = now_ms
                         if hdr.dst_peer == 255:
                             # Broadcast to all other peers in the room
-                            for p in range(ROOM_MAX_PEERS):
+                            for p in range(r_cap):
                                 if p != hdr.src_peer and self.rooms[ridx].peers[p].active:
                                     _ = self.transport.send_raw(
                                         self.rooms[ridx].peers[p].endpoint,
@@ -795,7 +847,7 @@ struct RoomDirectoryRelay[T: NetTransport & Deinitable](Movable):
                                         v.length,
                                     )
                                     self.packets_forwarded += 1
-                        elif hdr.dst_peer >= 0 and hdr.dst_peer < ROOM_MAX_PEERS and self.rooms[ridx].peers[hdr.dst_peer].active:
+                        elif hdr.dst_peer >= 0 and hdr.dst_peer < r_cap and self.rooms[ridx].peers[hdr.dst_peer].active:
                             _ = self.transport.send_raw(
                                 self.rooms[ridx].peers[hdr.dst_peer].endpoint,
                                 v.data_ptr,
@@ -828,18 +880,28 @@ struct RoomDirectoryRelay[T: NetTransport & Deinitable](Movable):
                 if epoch == 0 or not rc.is_valid() or rc.session_token() != tok:
                     self.auth_rejected_packets += 1
                     continue
+                var req_cap = Int(_rm_u16_le(v.data_ptr, 14))
                 var ridx = self._find_room(tok)
                 if ridx >= 0:
                     # Only allow idempotent create retry from the existing host endpoint; never hijack!
                     var cur_host = self.rooms[ridx].host_peer_id
                     if (
                         cur_host >= 0
-                        and cur_host < ROOM_MAX_PEERS
+                        and cur_host < self.rooms[ridx].max_peers
                         and self.rooms[ridx].peers[cur_host].active
                         and self.rooms[ridx].peers[cur_host].endpoint == v.sender
                     ):
                         self.rooms[ridx].last_activity_ms = now_ms
                         self.rooms[ridx].peers[cur_host].last_seen_ms = now_ms
+                        self._broadcast_roster(ridx)
+                        handled += 1
+                    elif not self.rooms[ridx].peers[0].active:
+                        # Room was pre-provisioned by matchmaking; bind first host cleanly
+                        self.rooms[ridx].creator_endpoint = v.sender
+                        self.rooms[ridx].last_activity_ms = now_ms
+                        self.rooms[ridx].host_peer_id = 0
+                        self.rooms[ridx].host_epoch = 1
+                        self.rooms[ridx].peers[0] = RoomPeerEntry(True, 0, v.sender, now_ms, 0.0, True)
                         self._broadcast_roster(ridx)
                         handled += 1
                     else:
@@ -848,7 +910,7 @@ struct RoomDirectoryRelay[T: NetTransport & Deinitable](Movable):
                     if self._count_rooms_for_endpoint(v.sender) >= self.max_rooms_per_endpoint:
                         self.rate_limited_packets += 1
                         continue
-                    ridx = self._alloc_room(tok, epoch)
+                    ridx = self._alloc_room(tok, epoch, req_cap if req_cap > 0 else self.default_max_peers)
                     if ridx >= 0:
                         self.rooms[ridx].join_token = rc.join_token()
                         self.rooms[ridx].creator_endpoint = v.sender
@@ -866,6 +928,7 @@ struct RoomDirectoryRelay[T: NetTransport & Deinitable](Movable):
                     continue
                 var ridx = self._find_room(tok)
                 if ridx >= 0:
+                    var r_cap = self.rooms[ridx].max_peers
                     if self.rooms[ridx].join_token != 0:
                         if epoch != self.rooms[ridx].join_token:
                             self.auth_rejected_packets += 1
@@ -874,15 +937,15 @@ struct RoomDirectoryRelay[T: NetTransport & Deinitable](Movable):
                         self.rooms[ridx].join_token = epoch
                     var assigned = -1
                     # Check if endpoint already registered
-                    for slot in range(ROOM_MAX_PEERS):
+                    for slot in range(r_cap):
                         if self.rooms[ridx].peers[slot].active and self.rooms[ridx].peers[slot].endpoint == v.sender:
                             assigned = slot
                             break
                     if assigned < 0:
-                        if sender_pid >= 0 and sender_pid < ROOM_MAX_PEERS and not self.rooms[ridx].peers[sender_pid].active:
+                        if sender_pid >= 0 and sender_pid < r_cap and not self.rooms[ridx].peers[sender_pid].active:
                             assigned = sender_pid
                         else:
-                            for slot in range(ROOM_MAX_PEERS):
+                            for slot in range(r_cap):
                                 if not self.rooms[ridx].peers[slot].active:
                                     assigned = slot
                                     break
@@ -901,9 +964,10 @@ struct RoomDirectoryRelay[T: NetTransport & Deinitable](Movable):
                     continue
                 var ridx = self._find_room(tok)
                 if ridx >= 0:
+                    var r_cap = self.rooms[ridx].max_peers
                     if (
                         sender_pid < 0
-                        or sender_pid >= ROOM_MAX_PEERS
+                        or sender_pid >= r_cap
                         or not self.rooms[ridx].peers[sender_pid].active
                         or self.rooms[ridx].peers[sender_pid].endpoint != v.sender
                     ):
@@ -913,11 +977,11 @@ struct RoomDirectoryRelay[T: NetTransport & Deinitable](Movable):
                         self.rooms[ridx].last_activity_ms = now_ms
                         self.rooms[ridx].host_epoch = epoch
                         self.rooms[ridx].host_peer_id = sender_pid
-                        for slot in range(ROOM_MAX_PEERS):
+                        for slot in range(r_cap):
                             if self.rooms[ridx].peers[slot].active:
                                 self.rooms[ridx].peers[slot].is_host = (slot == sender_pid)
                         # Relay host-elect announcement to all peers in room
-                        for slot in range(ROOM_MAX_PEERS):
+                        for slot in range(r_cap):
                             if self.rooms[ridx].peers[slot].active and slot != sender_pid:
                                 _ = self.transport.send_raw(
                                     self.rooms[ridx].peers[slot].endpoint,
@@ -934,9 +998,10 @@ struct RoomDirectoryRelay[T: NetTransport & Deinitable](Movable):
                     continue
                 var ridx = self._find_room(tok)
                 if ridx >= 0:
+                    var r_cap = self.rooms[ridx].max_peers
                     if (
                         sender_pid < 0
-                        or sender_pid >= ROOM_MAX_PEERS
+                        or sender_pid >= r_cap
                         or not self.rooms[ridx].peers[sender_pid].active
                         or self.rooms[ridx].peers[sender_pid].endpoint != v.sender
                     ):
@@ -944,7 +1009,7 @@ struct RoomDirectoryRelay[T: NetTransport & Deinitable](Movable):
                         continue
                     self.rooms[ridx].last_activity_ms = now_ms
                     self.rooms[ridx].peers[sender_pid].last_seen_ms = now_ms
-                    for slot in range(ROOM_MAX_PEERS):
+                    for slot in range(r_cap):
                         if self.rooms[ridx].peers[slot].active and slot != sender_pid:
                             _ = self.transport.send_raw(
                                 self.rooms[ridx].peers[slot].endpoint,
@@ -977,8 +1042,9 @@ struct RoomSession[T: NetTransport & Deinitable](Movable):
     var is_host: Bool
     var connected: Bool
     var muted: Bool
-    var peers: Array[RoomPeerEntry, ROOM_MAX_PEERS]
-    var peer_replay_windows: Array[ReplayWindow64, ROOM_MAX_PEERS]
+    var max_peers: Int
+    var peers: List[RoomPeerEntry]
+    var peer_replay_windows: List[ReplayWindow64]
     var host_timeout_ms: Float64
     var heartbeat_interval_ms: Float64
     var last_heartbeat_sent_ms: Float64
@@ -1005,6 +1071,7 @@ struct RoomSession[T: NetTransport & Deinitable](Movable):
         is_host: Bool,
         desired_peer_id: Int = -1,
         host_timeout_ms: Float64 = ROOM_DEFAULT_HOST_TIMEOUT_MS,
+        max_peers: Int = ROOM_MAX_PEERS,
     ):
         self.transport = transport^
         self.relay_endpoint = relay_endpoint
@@ -1019,8 +1086,9 @@ struct RoomSession[T: NetTransport & Deinitable](Movable):
         self.is_host = is_host
         self.connected = False
         self.muted = False
-        self.peers = Array[RoomPeerEntry, ROOM_MAX_PEERS](fill=RoomPeerEntry())
-        self.peer_replay_windows = Array[ReplayWindow64, ROOM_MAX_PEERS](fill=ReplayWindow64())
+        self.max_peers = max(1, min(ROOM_MAX_DYNAMIC_PEERS, max_peers))
+        self.peers = List[RoomPeerEntry](length=self.max_peers, fill=RoomPeerEntry())
+        self.peer_replay_windows = List[ReplayWindow64](length=self.max_peers, fill=ReplayWindow64())
         self.host_timeout_ms = host_timeout_ms
         self.heartbeat_interval_ms = ROOM_DEFAULT_HEARTBEAT_INTERVAL_MS
         self.last_heartbeat_sent_ms = -10000.0
@@ -1048,10 +1116,11 @@ struct RoomSession[T: NetTransport & Deinitable](Movable):
         relay_endpoint: NetEndpoint,
         seed: UInt64,
         host_timeout_ms: Float64 = ROOM_DEFAULT_HOST_TIMEOUT_MS,
+        max_peers: Int = ROOM_MAX_PEERS,
     ) -> Self:
         var code = RoomCode.from_seed(seed)
-        var sess = Self(transport^, relay_endpoint, code, True, 0, host_timeout_ms)
-        sess._send_ctrl(ROOM_MSG_CREATE, code.raw_value)
+        var sess = Self(transport^, relay_endpoint, code, True, 0, host_timeout_ms, max_peers)
+        sess._send_ctrl(ROOM_MSG_CREATE, code.raw_value, UInt16(sess.max_peers))
         return sess^
 
     @staticmethod
@@ -1061,12 +1130,13 @@ struct RoomSession[T: NetTransport & Deinitable](Movable):
         code: RoomCode,
         desired_peer_id: Int = -1,
         host_timeout_ms: Float64 = ROOM_DEFAULT_HOST_TIMEOUT_MS,
+        max_peers: Int = ROOM_MAX_PEERS,
     ) -> Self:
-        var sess = Self(transport^, relay_endpoint, code, False, desired_peer_id, host_timeout_ms)
+        var sess = Self(transport^, relay_endpoint, code, False, desired_peer_id, host_timeout_ms, max_peers)
         sess._send_ctrl(ROOM_MSG_JOIN, sess.join_token)
         return sess^
 
-    def _send_ctrl(mut self, kind: UInt8, u32_arg: UInt32):
+    def _send_ctrl(mut self, kind: UInt8, u32_arg: UInt32, u16_extra: UInt16 = 0):
         if self.muted:
             return
         var pkt = List[UInt8](capacity=ROOM_CTRL_HEADER_BYTES)
@@ -1075,14 +1145,14 @@ struct RoomSession[T: NetTransport & Deinitable](Movable):
         pkt.append(kind)
         var pid_byte = UInt8(self.local_peer_id & 0xFF) if self.local_peer_id >= 0 else UInt8(0xFF)
         pkt.append(pid_byte)
-        _rm_put_u16_le(pkt, UInt16(0))
+        _rm_put_u16_le(pkt, u16_extra)
         _rm_put_u32_le(pkt, u32_arg)
         _ = self.transport.send_raw(self.relay_endpoint, Int(pkt.unsafe_ptr()), len(pkt))
         _ = len(pkt)
 
     def _send_encrypted(mut self, kind: UInt8, plaintext: List[UInt8]) -> Bool:
         """Encrypts `plaintext` with `self.room_key` via RFC 8439 ChaCha20-Poly1305 AEAD."""
-        if self.muted or self.local_peer_id < 0 or self.local_peer_id >= ROOM_MAX_PEERS:
+        if self.muted or self.local_peer_id < 0 or self.local_peer_id >= self.max_peers:
             return False
         if len(plaintext) > ROOM_MAX_PAYLOAD_BYTES:
             return False
@@ -1158,14 +1228,14 @@ struct RoomSession[T: NetTransport & Deinitable](Movable):
 
     def active_peer_count(self) -> Int:
         var cnt = 0
-        for i in range(ROOM_MAX_PEERS):
+        for i in range(self.max_peers):
             if self.peers[i].active:
                 cnt += 1
         return cnt
 
     def _elect_next_host(self) -> Int:
         """Deterministically chooses the lowest-`peer_id` active survivor (excluding timed-out host)."""
-        for i in range(ROOM_MAX_PEERS):
+        for i in range(self.max_peers):
             if self.peers[i].active and i != self.host_peer_id:
                 return i
         return self.local_peer_id
@@ -1189,7 +1259,7 @@ struct RoomSession[T: NetTransport & Deinitable](Movable):
         # Retry create/join until initial roster confirms connection (resilient to jitter/loss)
         if not self.connected and (now_ms - self.last_heartbeat_sent_ms) >= self.heartbeat_interval_ms:
             if self.is_host:
-                self._send_ctrl(ROOM_MSG_CREATE, self.room_code.raw_value)
+                self._send_ctrl(ROOM_MSG_CREATE, self.room_code.raw_value, UInt16(self.max_peers))
             else:
                 self._send_ctrl(ROOM_MSG_JOIN, self.join_token)
             self.last_heartbeat_sent_ms = now_ms
@@ -1220,13 +1290,14 @@ struct RoomSession[T: NetTransport & Deinitable](Movable):
             if kind == ROOM_MSG_ROSTER:
                 if v.length < ROOM_CTRL_HEADER_BYTES + 4:
                     continue
-                if extra_u16 > ROOM_MAX_PEERS or arg_pid < 0 or arg_pid >= ROOM_MAX_PEERS:
+                if extra_u16 > self.max_peers or arg_pid < 0 or arg_pid >= self.max_peers:
                     continue
                 var rseq = _rm_u32_le(v.data_ptr, ROOM_CTRL_HEADER_BYTES)
                 if rseq < self.roster_seq:
                     continue
                 if self.roster_seq > 0 and epoch > self.host_epoch + ROOM_MAX_EPOCH_JUMP:
                     continue
+                var is_new_seq = rseq > self.roster_seq
                 self.roster_seq = rseq
                 var count = extra_u16
                 if epoch > self.host_epoch:
@@ -1236,8 +1307,9 @@ struct RoomSession[T: NetTransport & Deinitable](Movable):
                     self.host_epoch = epoch
                     self.host_peer_id = arg_pid
                 var off = ROOM_CTRL_HEADER_BYTES + 4
-                for slot in range(ROOM_MAX_PEERS):
-                    self.peers[slot].active = False
+                if is_new_seq:
+                    for slot in range(self.max_peers):
+                        self.peers[slot].active = False
                 for _ in range(count):
                     if off + 24 > v.length:
                         break
@@ -1245,7 +1317,7 @@ struct RoomSession[T: NetTransport & Deinitable](Movable):
                     var is_h = p[unsafe_offset=off + 1] != 0
                     var ep = _rm_get_ep(v.data_ptr, off + 2)
                     off += 24
-                    if pid >= 0 and pid < ROOM_MAX_PEERS:
+                    if pid >= 0 and pid < self.max_peers:
                         self.peers[pid] = RoomPeerEntry(True, pid, ep, now_ms, 0.0, is_h)
                         if ep == my_ep:
                             self.local_peer_id = pid
@@ -1254,19 +1326,19 @@ struct RoomSession[T: NetTransport & Deinitable](Movable):
                 if self.last_host_heard_ms == 0.0:
                     self.last_host_heard_ms = now_ms
             elif kind == ROOM_MSG_HEARTBEAT:
-                if arg_pid >= 0 and arg_pid < ROOM_MAX_PEERS and self.peers[arg_pid].active:
+                if arg_pid >= 0 and arg_pid < self.max_peers and self.peers[arg_pid].active:
                     self.peers[arg_pid].last_seen_ms = now_ms
                 if arg_pid == self.host_peer_id:
                     self.last_host_heard_ms = now_ms
             elif kind == ROOM_MSG_HOST_ELECT:
                 if (
                     arg_pid >= 0
-                    and arg_pid < ROOM_MAX_PEERS
+                    and arg_pid < self.max_peers
                     and epoch > self.host_epoch
                     and epoch <= self.host_epoch + ROOM_MAX_EPOCH_JUMP
                 ):
                     var old_host = self.host_peer_id
-                    if old_host >= 0 and old_host < ROOM_MAX_PEERS:
+                    if old_host >= 0 and old_host < self.max_peers:
                         self.peers[old_host].active = False
                     self.host_epoch = epoch
                     self.host_peer_id = arg_pid
@@ -1277,7 +1349,7 @@ struct RoomSession[T: NetTransport & Deinitable](Movable):
                         self.last_confirmed_tick = _rm_u32_le(v.data_ptr, ROOM_CTRL_HEADER_BYTES)
                         self.last_state_hash = _rm_u64_le(v.data_ptr, ROOM_CTRL_HEADER_BYTES + 4)
             elif kind == ROOM_MSG_DATA:
-                if arg_pid < 0 or arg_pid >= ROOM_MAX_PEERS or v.length < ROOM_CTRL_HEADER_BYTES + 8 + AEAD_TAG_BYTES:
+                if arg_pid < 0 or arg_pid >= self.max_peers or v.length < ROOM_CTRL_HEADER_BYTES + 8 + AEAD_TAG_BYTES:
                     self.aead_auth_failures += 1
                     continue
                 var nonce64 = _rm_u64_le(v.data_ptr, ROOM_CTRL_HEADER_BYTES)
@@ -1297,7 +1369,7 @@ struct RoomSession[T: NetTransport & Deinitable](Movable):
                     if len(self.inbox) < ROOM_MAX_INBOX_MESSAGES:
                         self.inbox.append(RoomMessage(arg_pid, pt^))
             elif kind == ROOM_MSG_SNAPSHOT_ANCHOR:
-                if arg_pid < 0 or arg_pid >= ROOM_MAX_PEERS or v.length < ROOM_CTRL_HEADER_BYTES + 8 + AEAD_TAG_BYTES:
+                if arg_pid < 0 or arg_pid >= self.max_peers or v.length < ROOM_CTRL_HEADER_BYTES + 8 + AEAD_TAG_BYTES:
                     self.aead_auth_failures += 1
                     continue
                 var nonce64 = _rm_u64_le(v.data_ptr, ROOM_CTRL_HEADER_BYTES)
@@ -1329,7 +1401,7 @@ struct RoomSession[T: NetTransport & Deinitable](Movable):
             var old_host = self.host_peer_id
             var elected = self._elect_next_host()
             if elected >= 0 and elected == self.local_peer_id:
-                if old_host >= 0 and old_host < ROOM_MAX_PEERS:
+                if old_host >= 0 and old_host < self.max_peers:
                     self.peers[old_host].active = False
                 self.host_epoch += 1
                 self.host_peer_id = self.local_peer_id
@@ -1383,21 +1455,23 @@ struct VirtualNetPieHarness(Movable):
         )
         var relay_ep_tr = self.sim.create_ipv4_peer(99, 7777)
         var relay_addr = relay_ep_tr.local_endpoint()
-        self.relay = RoomDirectoryRelay[VirtualEndpoint](relay_ep_tr^)
-        self.peers = List[RoomSession[VirtualEndpoint]](capacity=peer_count)
+        var clamped_n = max(2, min(ROOM_MAX_DYNAMIC_PEERS, peer_count))
+        self.relay = RoomDirectoryRelay[VirtualEndpoint](
+            relay_ep_tr^, default_max_peers=max(ROOM_MAX_PEERS, clamped_n)
+        )
+        self.peers = List[RoomSession[VirtualEndpoint]](capacity=clamped_n)
         self.peer_checksums = Array[UInt64, ROOM_MAX_PEERS](fill=0)
 
-        var clamped_n = max(2, min(ROOM_MAX_PEERS, peer_count))
         var host_tr = self.sim.create_ipv4_peer(0, 9000)
         var host_sess = RoomSession[VirtualEndpoint].host(
-            host_tr^, relay_addr, seed, host_timeout_ms
+            host_tr^, relay_addr, seed, host_timeout_ms, max_peers=max(ROOM_MAX_PEERS, clamped_n)
         )
         var room_code = host_sess.room_code
         self.peers.append(host_sess^)
         for i in range(1, clamped_n):
             var p_tr = self.sim.create_ipv4_peer(i, 9000)
             var p_sess = RoomSession[VirtualEndpoint].join(
-                p_tr^, relay_addr, room_code, i, host_timeout_ms
+                p_tr^, relay_addr, room_code, i, host_timeout_ms, max_peers=max(ROOM_MAX_PEERS, clamped_n)
             )
             self.peers.append(p_sess^)
 

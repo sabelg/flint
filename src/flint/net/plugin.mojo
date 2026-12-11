@@ -71,6 +71,7 @@ from flint.net.prediction import (
     PredictedState,
     PredictionStepper,
 )
+from flint.net.rep_graph import RepChunkAssembler, ReplicationGraph
 from flint.net.replicator import (
     REPL_EXTRA_SLOTS,
     ReplicatedEntity,
@@ -78,7 +79,7 @@ from flint.net.replicator import (
     SnapshotInterpolationBuffer,
     SnapshotReplicator,
 )
-from flint.net.rollback import RollbackInput, RollbackSession, VisualSmoother
+from flint.net.rollback import ClockPacer, RollbackInput, RollbackSession, VisualSmoother
 from flint.net.room import RelayedTransport, RoomCode, RoomSession
 from flint.net.socket_udp import NetEndpoint, NetTransport, UdpSocket
 from flint.net.virtual_sim import VirtualEndpoint
@@ -598,15 +599,39 @@ struct RollbackSessionResource[InputT: RollbackInput](Resource, Movable):
         self.session = session^
 
 
+struct ReplicationGraphResource(Resource, Movable):
+    """ECS `Resource` hosting v6 hierarchical `ReplicationGraph` & `RepChunkAssembler`."""
+    comptime RESOURCE_ID: UInt64 = comp_hash64("flint.net.ReplicationGraphResource")
+    var graph: ReplicationGraph
+    var assembler: RepChunkAssembler
+
+    def __init__(
+        out self,
+        shard_id: UInt32 = 1,
+        cell_size: Float32 = Float32(32.0),
+        active_radius: Float32 = Float32(64.0),
+        low_freq_radius: Float32 = Float32(256.0),
+    ):
+        self.graph = ReplicationGraph(
+            shard_id=shard_id,
+            cell_size=cell_size,
+            active_radius=active_radius,
+            low_freq_radius=low_freq_radius,
+        )
+        self.assembler = RepChunkAssembler()
+
+
 struct PredictionResource[InputT: RollbackInput](Resource, Movable):
-    """Generic `Resource` wrapper for `ClientPredictionBuffer[InputT]` & `VisualSmoother`."""
+    """Generic `Resource` wrapper for `ClientPredictionBuffer[InputT]`, `VisualSmoother`, and `ClockPacer`."""
     comptime RESOURCE_ID: UInt64 = comp_hash64(reflect[Self].name())
     var buffer: ClientPredictionBuffer[Self.InputT]
     var smoother: VisualSmoother
+    var clock_pacer: ClockPacer
 
     def __init__(out self, capacity: Int = 128):
         self.buffer = ClientPredictionBuffer[Self.InputT](capacity=capacity)
         self.smoother = VisualSmoother()
+        self.clock_pacer = ClockPacer()
 
     def predict_local(
         mut self,
@@ -666,8 +691,12 @@ struct PredictionResource[InputT: RollbackInput](Resource, Movable):
             return (False, self.buffer.latest_predicted_state())
         var prev = self.buffer.latest_predicted_state()
         var had_prev = self.buffer.has_latest_state
+        var prev_mis = self.buffer.mispredictions
         var st = self.buffer.reconcile_with[StepperT](a[1], a[2], stepper, default_dt)
-        if had_prev:
+        if had_prev and (
+            self.buffer.mispredictions > prev_mis
+            or not self.buffer._states_match(prev, st)
+        ):
             self.smoother.record_correction(
                 self.smoother.smooth_pos(prev.pos), st.pos,
                 self.smoother.smooth_rot(prev.rot), st.rot,

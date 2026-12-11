@@ -29,6 +29,7 @@ from flint.ecs.world import Entity, ParallelCommands, STORAGE_TABLE, World, comp
 from flint.physics.world import PhysicsWorld
 from flint.render.render_world import RenderCameraPacket, RenderWorld
 from flint.scene.scene import ComponentRegistry
+from flint.scene.sequencer import SequencePlayerComponent
 from flint.scene.transform_hierarchy import GlobalTransform, LocalTransform, SerializableComponent
 from flint.camera.vcam import (
     VirtualCamera,
@@ -294,6 +295,34 @@ def _sys_camera_brain(
             st.brain.remove_vcam(vid)
         except:
             pass
+
+    # Bridge active `SequencePlayerComponent` `SEQ_TRACK_CAMERA_CUT` outputs directly into `CameraBrain`
+    var seq_mask = world.bit_for[SequencePlayerComponent]()
+    var seq_ents = world.query_entities(seq_mask)
+    var seq_found = False
+    var best_seq_prio = -2147483647
+    var best_eye = Vec3()
+    var best_target = Vec3()
+    var best_fov = Float32(52.0)
+    var best_blend = Float32(0.0)
+    for si in range(len(seq_ents)):
+        var sp_opt = world.get_ptr[SequencePlayerComponent](seq_ents[si])
+        if not sp_opt:
+            continue
+        ref sp = sp_opt.value()[unsafe_offset=0]
+        if sp.has_camera and sp.cam_priority >= best_seq_prio:
+            seq_found = True
+            best_seq_prio = sp.cam_priority
+            best_eye = sp.cam_eye
+            best_target = sp.cam_target
+            best_fov = sp.cam_fov_deg
+            best_blend = sp.cam_blend_sec
+    if seq_found:
+        _ = st.brain.apply_sequencer_cut(
+            best_eye, best_target, best_fov, best_blend, best_seq_prio
+        )
+    elif st.brain.sequencer_active:
+        st.brain.clear_sequencer_cut()
 
     var pw_opt = resources.get_ptr[PhysicsWorld]()
     if pw_opt:

@@ -180,6 +180,7 @@ struct LagCompHit(Copyable, ImplicitlyCopyable, Movable):
     var normal: Vec3
     var rewind_time_ms: Float64
     var was_clamped: Bool
+    var occluded: Bool
 
     def __init__(out self):
         self.hit = False
@@ -191,6 +192,81 @@ struct LagCompHit(Copyable, ImplicitlyCopyable, Movable):
         self.normal = Vec3(0.0, 1.0, 0.0)
         self.rewind_time_ms = 0.0
         self.was_clamped = False
+        self.occluded = False
+
+
+@fieldwise_init
+struct StaticOcclusionBox(Copyable, ImplicitlyCopyable, Movable):
+    """Static world wall/cover AABB used for lag-compensated line-of-sight wall occlusion."""
+    var center: Vec3
+    var half_extents: Vec3
+
+    def __init__(out self):
+        self.center = Vec3()
+        self.half_extents = Vec3(0.5, 0.5, 0.5)
+
+
+struct StaticOcclusionWorld(Copyable, Movable):
+    """Collection of static level walls/pillars checked during historical lag-comp rewind."""
+    var walls: List[StaticOcclusionBox]
+
+    def __init__(out self):
+        self.walls = List[StaticOcclusionBox]()
+
+    def clear(mut self):
+        self.walls.clear()
+
+    def add_wall_aabb(mut self, min_p: Vec3, max_p: Vec3):
+        var lo = Vec3(
+            min(min_p.x, max_p.x),
+            min(min_p.y, max_p.y),
+            min(min_p.z, max_p.z),
+        )
+        var hi = Vec3(
+            max(min_p.x, max_p.x),
+            max(min_p.y, max_p.y),
+            max(min_p.z, max_p.z),
+        )
+        var c = (lo + hi) * Float32(0.5)
+        var h = Vec3(
+            max(Float32(1.0e-4), (hi.x - lo.x) * Float32(0.5)),
+            max(Float32(1.0e-4), (hi.y - lo.y) * Float32(0.5)),
+            max(Float32(1.0e-4), (hi.z - lo.z) * Float32(0.5)),
+        )
+        self.walls.append(StaticOcclusionBox(c, h))
+
+    def raycast_wall(
+        self, origin: Vec3, dir: Vec3, max_dist: Float32
+    ) -> Tuple[Bool, Float32, Vec3]:
+        """Returns `(hit_wall, distance, hit_point)` against all static walls."""
+        if len(self.walls) == 0:
+            return (False, max_dist, Vec3())
+        var d2 = dir.length_squared()
+        if d2 <= Float32(1.0e-12) or max_dist <= Float32(0.0):
+            return (False, max_dist, Vec3())
+        var ndir = dir * (Float32(1.0) / sqrt(d2))
+        var hit = False
+        var best_d = max_dist
+        var best_pt = Vec3()
+        for i in range(len(self.walls)):
+            ref w = self.walls[i]
+            var res = _raycast_local_aabb(
+                origin - w.center, ndir, w.half_extents, best_d
+            )
+            if res[0] and res[1] < best_d:
+                hit = True
+                best_d = res[1]
+                best_pt = res[2] + w.center
+        return (hit, best_d, best_pt)
+
+    def is_segment_occluded(self, a: Vec3, b: Vec3) -> Bool:
+        """Returns `True` if any static wall intersects the segment `a -> b`."""
+        var d = b - a
+        var dist = sqrt(d.length_squared())
+        if dist <= Float32(1.0e-5) or len(self.walls) == 0:
+            return False
+        var rw = self.raycast_wall(a, d, dist - Float32(1.0e-4))
+        return rw[0]
 
 
 struct _HitboxSnapshotSlot(Movable):
@@ -1105,6 +1181,30 @@ struct HitboxSnapshotRing(Movable):
                 best.normal = res[3]
 
         return best
+
+    def rewind_and_raycast_occluded(
+        self,
+        target_time_ms: Float64,
+        origin: Vec3,
+        dir: Vec3,
+        max_dist: Float32,
+        walls: StaticOcclusionWorld,
+        ignore_entity_id: Int = -1,
+    ) -> LagCompHit:
+        """Rewinds hitboxes to `target_time_ms` and rejects hits blocked by closer static walls."""
+        var wall_res = walls.raycast_wall(origin, dir, max_dist)
+        var raw_hit = self.rewind_and_raycast(
+            target_time_ms, origin, dir, max_dist, ignore_entity_id
+        )
+        if raw_hit.hit and wall_res[0] and wall_res[1] <= raw_hit.distance:
+            var blocked = LagCompHit()
+            blocked.rewind_time_ms = raw_hit.rewind_time_ms
+            blocked.was_clamped = raw_hit.was_clamped
+            blocked.occluded = True
+            blocked.distance = wall_res[1]
+            blocked.point = wall_res[2]
+            return blocked
+        return raw_hit
 
     def rewind_and_overlap(
         self,

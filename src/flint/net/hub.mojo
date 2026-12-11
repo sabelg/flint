@@ -22,11 +22,14 @@ A game usually has one socket and several peers. `NetHub[T: NetTransport]` owns 
 from std.collections import Dict, List
 from flint.net.crypto import AeadKey, StatelessCookieAuth, constant_time_eq
 from flint.net.kex import (
+    ENCRYPTED_CONNECT_TOKEN_BYTES,
+    NoiseHandshakeState,
     X25519_KEY_BYTES,
     derive_session_keys,
     fill_secure_random,
     is_all_zero,
     verify_connect_token,
+    verify_encrypted_connect_token,
     x25519,
     x25519_public_key,
 )
@@ -145,6 +148,7 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
     var tokens_rejected: Int
     var kx_rejected: Int
     var secure_sessions: Int
+    var rekey_interval_packets: UInt64
     var peer_client_ids: List[UInt64]
     var kx_pending: Bool
     var kx_established: Bool
@@ -201,6 +205,7 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
         self.tokens_rejected = 0
         self.kx_rejected = 0
         self.secure_sessions = 0
+        self.rekey_interval_packets = 0
         self.peer_client_ids = List[UInt64]()
         self.kx_pending = False
         self.kx_established = False
@@ -307,6 +312,38 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
         if cid < 0 or cid >= len(self.peer_client_ids):
             return 0
         return self.peer_client_ids[cid]
+
+    def set_rekey_interval(mut self, rekey_interval_packets: UInt64):
+        """Configures automatic periodic session rekeying (in packets) for all future & active channels."""
+        self.rekey_interval_packets = rekey_interval_packets
+        for cid in range(len(self.chans)):
+            if self.alive[cid]:
+                self.chans[cid].enable_auto_rekey(rekey_interval_packets)
+
+    def install_noise_pfs_session(
+        mut self,
+        dst: NetEndpoint,
+        mut noise_hs: NoiseHandshakeState,
+        client_id: UInt64 = 0,
+    ) -> Int:
+        """Installs transport keys split from a completed `Noise_XX` / `Noise_IK` PFS handshake onto a channel."""
+        if not noise_hs.complete:
+            self.kx_rejected += 1
+            return -1
+        var cid = self.connect(dst)
+        if cid < 0:
+            return -1
+        var keys = noise_hs.split_transport_keys()
+        var tx_salt = UInt32(1) if noise_hs.is_initiator else UInt32(2)
+        var rx_salt = UInt32(2) if noise_hs.is_initiator else UInt32(1)
+        self.chans[cid].enable_session_encryption(
+            keys[0], keys[1], tx_salt=tx_salt, rx_salt=rx_salt
+        )
+        if self.rekey_interval_packets > 0:
+            self.chans[cid].enable_auto_rekey(self.rekey_interval_packets)
+        self.peer_client_ids[cid] = client_id
+        self.secure_sessions += 1
+        return cid
 
     def enable_channel_encryption(
         mut self,
@@ -558,6 +595,8 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
         self.chans[cid].enable_session_encryption(
             keys[0], keys[1], tx_salt=UInt32(1), rx_salt=UInt32(2)
         )
+        if self.rekey_interval_packets > 0:
+            self.chans[cid].enable_auto_rekey(self.rekey_interval_packets)
         self.kx_server_public = server_pub.copy()
         self.kx_server_nonce = server_nonce.copy()
         self.kx_established = True
@@ -661,12 +700,22 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
                 if self.token_bind_server_pub
                 else List[UInt8]()
             )
-            var info = verify_connect_token(
-                self.token_key,
-                token,
-                self.token_protocol_id,
-                now_ms,
-                bind_pub,
+            var info = (
+                verify_encrypted_connect_token(
+                    self.token_key,
+                    token,
+                    self.token_protocol_id,
+                    now_ms,
+                    bind_pub,
+                )
+                if len(token) == ENCRYPTED_CONNECT_TOKEN_BYTES
+                else verify_connect_token(
+                    self.token_key,
+                    token,
+                    self.token_protocol_id,
+                    now_ms,
+                    bind_pub,
+                )
             )
             if not info.valid:
                 self.tokens_rejected += 1
@@ -708,6 +757,8 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
         self.chans[cid].enable_session_encryption(
             keys[1], keys[0], tx_salt=UInt32(2), rx_salt=UInt32(1)
         )
+        if self.rekey_interval_packets > 0:
+            self.chans[cid].enable_auto_rekey(self.rekey_interval_packets)
         self.peer_client_ids[cid] = client_id
         self.secure_sessions += 1
         self._kx_cookie_replay_cache.append(

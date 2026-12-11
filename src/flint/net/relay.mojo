@@ -15,7 +15,7 @@ from std.ffi import external_call
 from std.math import max
 from std.time import monotonic
 from flint.core.detsort import mix64
-from flint.net.crypto import AeadKey, StatelessCookieAuth
+from flint.net.crypto import AeadKey, StatelessCookieAuth, constant_time_eq, hmac_sha256
 from flint.net.socket_udp import DatagramView, NetEndpoint, NetTransport
 
 comptime RELAY_WIRE_MAGIC: UInt32 = 0x35594C52  # LE "RLY5"
@@ -787,3 +787,305 @@ struct NATPunchProbe(Copyable, Movable):
                 return
             if (now_ms - self.last_probe_sent_ms) >= self.keepalive_interval_ms:
                 _ = self.send_keepalive(transport, now_ms)
+
+
+# ============================================================================
+# RFC 5389 Authenticated STUN Binding & Symmetric-NAT Dual-Port Detection
+# ============================================================================
+
+comptime STUN_MAGIC_COOKIE: UInt32 = 0x2112A442
+comptime STUN_HEADER_BYTES: Int = 20
+comptime STUN_BINDING_REQUEST: UInt16 = 0x0001
+comptime STUN_BINDING_RESPONSE: UInt16 = 0x0101
+comptime STUN_BINDING_ERROR: UInt16 = 0x0111
+
+comptime STUN_ATTR_USERNAME: UInt16 = 0x0006
+comptime STUN_ATTR_MESSAGE_INTEGRITY: UInt16 = 0x0008
+comptime STUN_ATTR_MESSAGE_INTEGRITY_SHA256: UInt16 = 0x001C
+comptime STUN_ATTR_XOR_MAPPED_ADDRESS: UInt16 = 0x0020
+comptime STUN_ATTR_USE_CANDIDATE: UInt16 = 0x0025
+
+comptime NAT_TYPE_UNKNOWN: Int = 0
+comptime NAT_TYPE_CONE: Int = 1
+comptime NAT_TYPE_SYMMETRIC: Int = 2
+
+
+@always_inline
+def _stun_put_u16_be(mut out: List[UInt8], v: UInt16):
+    out.append(UInt8((v >> 8) & 0xFF))
+    out.append(UInt8(v & 0xFF))
+
+
+@always_inline
+def _stun_put_u32_be(mut out: List[UInt8], v: UInt32):
+    out.append(UInt8((v >> 24) & 0xFF))
+    out.append(UInt8((v >> 16) & 0xFF))
+    out.append(UInt8((v >> 8) & 0xFF))
+    out.append(UInt8(v & 0xFF))
+
+
+@always_inline
+def _stun_get_u16_be(buf: List[UInt8], off: Int) -> UInt16:
+    return (UInt16(buf[off]) << 8) | UInt16(buf[off + 1])
+
+
+@always_inline
+def _stun_get_u32_be(buf: List[UInt8], off: Int) -> UInt32:
+    return (
+        (UInt32(buf[off]) << 24)
+        | (UInt32(buf[off + 1]) << 16)
+        | (UInt32(buf[off + 2]) << 8)
+        | UInt32(buf[off + 3])
+    )
+
+
+struct StunMessage(Copyable, Movable):
+    """RFC 5389 / RFC 8489 STUN Binding message with XOR-MAPPED-ADDRESS and HMAC-SHA256 integrity."""
+    var msg_type: UInt16
+    var transaction_id: Array[UInt8, 12]
+    var has_xor_mapped: Bool
+    var xor_mapped_addr: NetEndpoint
+    var username: String
+    var use_candidate: Bool
+    var authenticated: Bool
+
+    def __init__(out self, msg_type: UInt16 = STUN_BINDING_REQUEST):
+        self.msg_type = msg_type
+        self.transaction_id = Array[UInt8, 12](fill=UInt8(0))
+        self.has_xor_mapped = False
+        self.xor_mapped_addr = NetEndpoint()
+        self.username = String("")
+        self.use_candidate = False
+        self.authenticated = False
+
+    def __init__(out self, *, copy: Self):
+        self.msg_type = copy.msg_type
+        self.transaction_id = copy.transaction_id.copy()
+        self.has_xor_mapped = copy.has_xor_mapped
+        self.xor_mapped_addr = copy.xor_mapped_addr
+        self.username = copy.username
+        self.use_candidate = copy.use_candidate
+        self.authenticated = copy.authenticated
+
+    @staticmethod
+    def encode_binding_request(
+        tx_id: Array[UInt8, 12],
+        username: String = String(""),
+        hmac_key: List[UInt8] = List[UInt8](),
+        use_candidate: Bool = False,
+    ) -> List[UInt8]:
+        """Encodes an RFC 5389 STUN Binding Request with optional ICE USERNAME, USE-CANDIDATE & HMAC-SHA256."""
+        var attrs = List[UInt8](capacity=96)
+        if username.byte_length() > 0:
+            var ub = username.as_bytes()
+            _stun_put_u16_be(attrs, STUN_ATTR_USERNAME)
+            _stun_put_u16_be(attrs, UInt16(len(ub)))
+            for i in range(len(ub)):
+                attrs.append(ub[i])
+            while (len(attrs) & 3) != 0:
+                attrs.append(UInt8(0))
+        if use_candidate:
+            _stun_put_u16_be(attrs, STUN_ATTR_USE_CANDIDATE)
+            _stun_put_u16_be(attrs, UInt16(0))
+
+        var has_hmac = len(hmac_key) > 0
+        var final_attr_len = len(attrs) + (36 if has_hmac else 0)
+        var out = List[UInt8](capacity=STUN_HEADER_BYTES + final_attr_len)
+        _stun_put_u16_be(out, STUN_BINDING_REQUEST)
+        _stun_put_u16_be(out, UInt16(final_attr_len))
+        _stun_put_u32_be(out, STUN_MAGIC_COOKIE)
+        for i in range(12):
+            out.append(tx_id[i])
+        for i in range(len(attrs)):
+            out.append(attrs[i])
+        if has_hmac:
+            var mac = hmac_sha256(hmac_key, out)
+            _stun_put_u16_be(out, STUN_ATTR_MESSAGE_INTEGRITY_SHA256)
+            _stun_put_u16_be(out, UInt16(32))
+            for i in range(32):
+                out.append(mac[i])
+        return out^
+
+    @staticmethod
+    def encode_binding_response(
+        tx_id: Array[UInt8, 12],
+        mapped_ep: NetEndpoint,
+        hmac_key: List[UInt8] = List[UInt8](),
+    ) -> List[UInt8]:
+        """Encodes an RFC 5389 STUN Binding Response with XOR-MAPPED-ADDRESS (IPv4 or IPv6) & HMAC-SHA256."""
+        var attrs = List[UInt8](capacity=64)
+        var is_v4_mapped = (
+            mapped_ep.addr_hi == UInt64(0)
+            and (mapped_ep.addr_lo >> UInt64(32)) == UInt64(0x0000FFFF)
+        )
+        var xport = mapped_ep.port ^ UInt16(STUN_MAGIC_COOKIE >> 16)
+        if is_v4_mapped:
+            var ip4 = UInt32(mapped_ep.addr_lo & UInt64(0xFFFFFFFF))
+            var xip4 = ip4 ^ STUN_MAGIC_COOKIE
+            _stun_put_u16_be(attrs, STUN_ATTR_XOR_MAPPED_ADDRESS)
+            _stun_put_u16_be(attrs, UInt16(8))
+            attrs.append(UInt8(0))
+            attrs.append(UInt8(0x01))  # IPv4
+            _stun_put_u16_be(attrs, xport)
+            _stun_put_u32_be(attrs, xip4)
+        else:
+            # IPv6: XOR 16-byte address with magic cookie (4B) || tx_id (12B)
+            _stun_put_u16_be(attrs, STUN_ATTR_XOR_MAPPED_ADDRESS)
+            _stun_put_u16_be(attrs, UInt16(20))
+            attrs.append(UInt8(0))
+            attrs.append(UInt8(0x02))  # IPv6
+            _stun_put_u16_be(attrs, xport)
+            var mask = Array[UInt8, 16](fill=UInt8(0))
+            mask[0] = UInt8((STUN_MAGIC_COOKIE >> 24) & 0xFF)
+            mask[1] = UInt8((STUN_MAGIC_COOKIE >> 16) & 0xFF)
+            mask[2] = UInt8((STUN_MAGIC_COOKIE >> 8) & 0xFF)
+            mask[3] = UInt8(STUN_MAGIC_COOKIE & 0xFF)
+            for i in range(12):
+                mask[4 + i] = tx_id[i]
+            for i in range(8):
+                var b = UInt8((mapped_ep.addr_hi >> UInt64(56 - i * 8)) & 0xFF)
+                attrs.append(b ^ mask[i])
+            for i in range(8):
+                var b = UInt8((mapped_ep.addr_lo >> UInt64(56 - i * 8)) & 0xFF)
+                attrs.append(b ^ mask[8 + i])
+
+        var has_hmac = len(hmac_key) > 0
+        var final_attr_len = len(attrs) + (36 if has_hmac else 0)
+        var out = List[UInt8](capacity=STUN_HEADER_BYTES + final_attr_len)
+        _stun_put_u16_be(out, STUN_BINDING_RESPONSE)
+        _stun_put_u16_be(out, UInt16(final_attr_len))
+        _stun_put_u32_be(out, STUN_MAGIC_COOKIE)
+        for i in range(12):
+            out.append(tx_id[i])
+        for i in range(len(attrs)):
+            out.append(attrs[i])
+        if has_hmac:
+            var mac = hmac_sha256(hmac_key, out)
+            _stun_put_u16_be(out, STUN_ATTR_MESSAGE_INTEGRITY_SHA256)
+            _stun_put_u16_be(out, UInt16(32))
+            for i in range(32):
+                out.append(mac[i])
+        return out^
+
+    @staticmethod
+    def decode(
+        data: List[UInt8], hmac_key: List[UInt8] = List[UInt8]()
+    ) -> Tuple[Bool, Self]:
+        """Decodes and optionally verifies HMAC-SHA256 MESSAGE-INTEGRITY of an RFC 5389 STUN packet."""
+        var out = Self()
+        if len(data) < STUN_HEADER_BYTES:
+            return (False, out^)
+        if (data[0] & UInt8(0xC0)) != 0:
+            return (False, out^)
+        if _stun_get_u32_be(data, 4) != STUN_MAGIC_COOKIE:
+            return (False, out^)
+        out.msg_type = _stun_get_u16_be(data, 0)
+        var msg_len = Int(_stun_get_u16_be(data, 2))
+        if STUN_HEADER_BYTES + msg_len > len(data) or (msg_len & 3) != 0:
+            return (False, out^)
+        for i in range(12):
+            out.transaction_id[i] = data[8 + i]
+
+        var cur = STUN_HEADER_BYTES
+        var end = STUN_HEADER_BYTES + msg_len
+        var saw_hmac = False
+        while cur + 4 <= end:
+            var atype = _stun_get_u16_be(data, cur)
+            var alen = Int(_stun_get_u16_be(data, cur + 2))
+            var val_off = cur + 4
+            if val_off + alen > end:
+                return (False, out^)
+            if atype == STUN_ATTR_USERNAME:
+                var ub = List[UInt8](capacity=alen)
+                for i in range(alen):
+                    ub.append(data[val_off + i])
+                out.username = String(unsafe_from_utf8=ub)
+            elif atype == STUN_ATTR_USE_CANDIDATE:
+                out.use_candidate = True
+            elif atype == STUN_ATTR_XOR_MAPPED_ADDRESS and alen >= 8:
+                var fam = data[val_off + 1]
+                var port = _stun_get_u16_be(data, val_off + 2) ^ UInt16(STUN_MAGIC_COOKIE >> 16)
+                if fam == UInt8(0x01):
+                    var ip4 = _stun_get_u32_be(data, val_off + 4) ^ STUN_MAGIC_COOKIE
+                    out.xor_mapped_addr = NetEndpoint(
+                        UInt64(0),
+                        (UInt64(0x0000FFFF) << UInt64(32)) | UInt64(ip4),
+                        port,
+                        0,
+                    )
+                    out.has_xor_mapped = True
+                elif fam == UInt8(0x02) and alen >= 20:
+                    var mask = Array[UInt8, 16](fill=UInt8(0))
+                    mask[0] = UInt8((STUN_MAGIC_COOKIE >> 24) & 0xFF)
+                    mask[1] = UInt8((STUN_MAGIC_COOKIE >> 16) & 0xFF)
+                    mask[2] = UInt8((STUN_MAGIC_COOKIE >> 8) & 0xFF)
+                    mask[3] = UInt8(STUN_MAGIC_COOKIE & 0xFF)
+                    for i in range(12):
+                        mask[4 + i] = out.transaction_id[i]
+                    var hi = UInt64(0)
+                    var lo = UInt64(0)
+                    for i in range(8):
+                        var b = data[val_off + 4 + i] ^ mask[i]
+                        hi |= UInt64(b) << UInt64(56 - i * 8)
+                    for i in range(8):
+                        var b = data[val_off + 12 + i] ^ mask[8 + i]
+                        lo |= UInt64(b) << UInt64(56 - i * 8)
+                    out.xor_mapped_addr = NetEndpoint(hi, lo, port, 0)
+                    out.has_xor_mapped = True
+            elif atype == STUN_ATTR_MESSAGE_INTEGRITY_SHA256 and alen == 32:
+                saw_hmac = True
+                if len(hmac_key) > 0:
+                    var prefix = List[UInt8](capacity=cur)
+                    for i in range(cur):
+                        prefix.append(data[i])
+                    var expected = hmac_sha256(hmac_key, prefix)
+                    var got = List[UInt8](capacity=32)
+                    for i in range(32):
+                        got.append(data[val_off + i])
+                    if not constant_time_eq(expected, got):
+                        return (False, out^)
+                    out.authenticated = True
+            var padded = (alen + 3) & ~3
+            cur = val_off + padded
+
+        if len(hmac_key) > 0 and not saw_hmac:
+            return (False, out^)
+        return (True, out^)
+
+
+struct NatTypeDetector(Copyable, ImplicitlyCopyable, Movable):
+    """Dual-port STUN NAT classifier distinguishing Cone NAT (punchable) vs Symmetric NAT (relay required)."""
+    var has_probe_a: Bool
+    var has_probe_b: Bool
+    var reflexive_a: NetEndpoint
+    var reflexive_b: NetEndpoint
+    var nat_type: Int
+
+    def __init__(out self):
+        self.has_probe_a = False
+        self.has_probe_b = False
+        self.reflexive_a = NetEndpoint()
+        self.reflexive_b = NetEndpoint()
+        self.nat_type = NAT_TYPE_UNKNOWN
+
+    def record_probe_a(mut self, reflexive: NetEndpoint):
+        self.reflexive_a = reflexive
+        self.has_probe_a = True
+        self._classify()
+
+    def record_probe_b(mut self, reflexive: NetEndpoint):
+        self.reflexive_b = reflexive
+        self.has_probe_b = True
+        self._classify()
+
+    def _classify(mut self):
+        if not self.has_probe_a or not self.has_probe_b:
+            self.nat_type = NAT_TYPE_UNKNOWN
+            return
+        if self.reflexive_a.port != self.reflexive_b.port or self.reflexive_a.addr_lo != self.reflexive_b.addr_lo or self.reflexive_a.addr_hi != self.reflexive_b.addr_hi:
+            self.nat_type = NAT_TYPE_SYMMETRIC
+        else:
+            self.nat_type = NAT_TYPE_CONE
+
+    def is_symmetric_nat(self) -> Bool:
+        return self.nat_type == NAT_TYPE_SYMMETRIC

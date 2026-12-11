@@ -8,6 +8,9 @@
 """
 from std.collections import List
 from std.math import abs, isfinite, max, min
+from flint.core.detsort import mix64
+from flint.net.room import ROOM_MAX_DYNAMIC_PEERS, ROOM_MAX_PEERS, RoomCode, RoomDirectoryRelay
+from flint.net.socket_udp import NetTransport
 
 comptime MATCHMAKING_MAX_TEAM_SIZE: Int = 64
 comptime MATCHMAKING_MAX_QUEUE_TICKETS: Int = 4096
@@ -316,3 +319,82 @@ struct MatchmakingQueue(Copyable, Movable):
                 remaining.append(self.tickets[i].copy())
         self.tickets = remaining^
         return matches^
+
+    def poll_and_provision_rooms[
+        T: NetTransport & Deinitable
+    ](
+        mut self,
+        now_sec: Float64,
+        mut relay: RoomDirectoryRelay[T],
+        seed_salt: UInt64 = UInt64(0x4D4D3652),
+    ) -> List[ProvisionedMatchRoom]:
+        """Polls balanced matches and auto-provisions dynamic `RoomDirectoryRelay` rooms for each match."""
+        var lobbies = self.poll_matches(now_sec)
+        var out = List[ProvisionedMatchRoom](capacity=len(lobbies))
+        for i in range(len(lobbies)):
+            var prov = provision_room_from_match(
+                lobbies[i], relay, seed_salt=seed_salt, now_ms=now_sec * 1000.0
+            )
+            out.append(prov^)
+        return out^
+
+
+struct ProvisionedMatchRoom(Copyable, Movable):
+    """Auto-provisioned room allocation emitted when matchmaking forms a `MatchLobby`."""
+    var match_id: UInt64
+    var region: String
+    var room_code: RoomCode
+    var room_slot: Int
+    var max_peers: Int
+    var session_token: UInt64
+    var team_a: List[UInt64]
+    var team_b: List[UInt64]
+    var provisioned: Bool
+
+    def __init__(out self):
+        self.match_id = 0
+        self.region = String("")
+        self.room_code = RoomCode()
+        self.room_slot = -1
+        self.max_peers = ROOM_MAX_PEERS
+        self.session_token = 0
+        self.team_a = List[UInt64]()
+        self.team_b = List[UInt64]()
+        self.provisioned = False
+
+    def __init__(out self, *, copy: Self):
+        self.match_id = copy.match_id
+        self.region = copy.region
+        self.room_code = copy.room_code
+        self.room_slot = copy.room_slot
+        self.max_peers = copy.max_peers
+        self.session_token = copy.session_token
+        self.team_a = copy.team_a.copy()
+        self.team_b = copy.team_b.copy()
+        self.provisioned = copy.provisioned
+
+
+def provision_room_from_match[
+    T: NetTransport & Deinitable
+](
+    lobby: MatchLobby,
+    mut relay: RoomDirectoryRelay[T],
+    seed_salt: UInt64 = UInt64(0x4D4D3652),
+    now_ms: Float64 = 0.0,
+) -> ProvisionedMatchRoom:
+    """Deterministically derives a `RoomCode` from `lobby` and pre-provisions a dynamic room slot on `relay`."""
+    var seed = mix64(lobby.match_id ^ seed_salt)
+    var code = RoomCode.from_seed(seed)
+    var needed = max(ROOM_MAX_PEERS, min(ROOM_MAX_DYNAMIC_PEERS, lobby.total_players()))
+    var ridx = relay.provision_room(code, max_peers=needed, now_ms=now_ms)
+    var out = ProvisionedMatchRoom()
+    out.match_id = lobby.match_id
+    out.region = lobby.region
+    out.room_code = code
+    out.room_slot = ridx
+    out.max_peers = needed
+    out.session_token = code.session_token()
+    out.team_a = lobby.team_a.copy()
+    out.team_b = lobby.team_b.copy()
+    out.provisioned = ridx >= 0
+    return out^

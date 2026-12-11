@@ -53,9 +53,16 @@ from flint.net.lag_comp import (
     HitboxPose,
     HitboxSnapshotRing,
     LagCompHit,
+    StaticOcclusionWorld,
 )
 from flint.net.plugin import NetPodComponent
-from flint.net.prediction import ClientPredictionBuffer, PredictedState, PredictionStepper
+from flint.net.prediction import (
+    ClientPredictionBuffer,
+    PredictedState,
+    PredictionCollisionWorld,
+    PredictionStepper,
+    step_kinematic_colliding,
+)
 from flint.net.rollback import RollbackInput, VisualSmoother
 from flint.scene.transform_hierarchy import GlobalTransform, LocalTransform
 
@@ -322,7 +329,7 @@ def unpack_is_attacking(flags: UInt32) -> Bool:
 
 
 struct PredictedCombatStepper(PredictionStepper, Copyable, Movable):
-    """Deterministic single-tick predicted melee combo & dodge stepper."""
+    """Deterministic single-tick predicted melee combo & dodge stepper with swept world collision."""
     var move_speed: Float32
     var lunge_speed: Float32
     var dodge_speed: Float32
@@ -330,6 +337,9 @@ struct PredictedCombatStepper(PredictionStepper, Copyable, Movable):
     var recovery_tick: Int
     var max_combo: Int
     var dodge_iframe_ticks: Int
+    var collision_world: PredictionCollisionWorld
+    var collider_radius: Float32
+    var collider_half_height: Float32
 
     def __init__(
         out self,
@@ -340,6 +350,8 @@ struct PredictedCombatStepper(PredictionStepper, Copyable, Movable):
         recovery_tick: Int = 18,
         max_combo: Int = 3,
         dodge_iframe_ticks: Int = 14,
+        collider_radius: Float32 = 0.4,
+        collider_half_height: Float32 = 0.9,
     ):
         self.move_speed = move_speed
         self.lunge_speed = lunge_speed
@@ -348,6 +360,15 @@ struct PredictedCombatStepper(PredictionStepper, Copyable, Movable):
         self.recovery_tick = max(self.chain_tick + 2, recovery_tick)
         self.max_combo = max(1, min(7, max_combo))
         self.dodge_iframe_ticks = max(2, min(60, dodge_iframe_ticks))
+        self.collision_world = PredictionCollisionWorld()
+        self.collider_radius = max(Float32(0.05), collider_radius)
+        self.collider_half_height = max(Float32(0.0), collider_half_height)
+
+    def add_wall_aabb(mut self, min_p: Vec3, max_p: Vec3):
+        self.collision_world.add_box(min_p, max_p)
+
+    def add_pillar_capsule(mut self, a: Vec3, b: Vec3, radius: Float32):
+        self.collision_world.add_capsule(a, b, radius)
 
     def step_combo(
         self,
@@ -367,6 +388,7 @@ struct PredictedCombatStepper(PredictionStepper, Copyable, Movable):
 
         var pressed_dodge = (inp.buttons & COMBAT_BTN_DODGE) != 0
         var pressed_attack = ((inp.buttons & COMBAT_BTN_LIGHT) != 0) or ((inp.buttons & COMBAT_BTN_HEAVY) != 0)
+        var pressed_block = (inp.buttons & COMBAT_BTN_BLOCK) != 0
 
         if not combat.is_dead and combat.hitstop_ticks == 0 and not combat.is_staggered:
             if pressed_dodge and combat.iframe_ticks == 0:
@@ -400,7 +422,31 @@ struct PredictedCombatStepper(PredictionStepper, Copyable, Movable):
         else:
             state.vel = Vec3(Float32(0.0), Float32(0.0), Float32(0.0))
 
-        state.pos = state.pos + state.vel * safe_dt
+        if self.collision_world.is_empty():
+            state.pos = state.pos + state.vel * safe_dt
+        else:
+            var desired_v = state.vel
+            _ = step_kinematic_colliding(
+                state,
+                desired_v,
+                safe_dt,
+                self.collision_world,
+                radius=self.collider_radius,
+                half_height=self.collider_half_height,
+            )
+        state.hp = combat.hp
+        state.max_hp = combat.max_hp
+        state.poise = combat.poise
+        state.team = combat.team
+        state.hitstop_ticks = combat.hitstop_ticks
+        var stance = UInt32(0)
+        if pressed_block and not combat.is_dead:
+            stance |= UInt32(1 << 0)
+        if combat.iframe_ticks > 0:
+            stance |= UInt32(1 << 1)
+        if combat.is_attacking:
+            stance |= UInt32(1 << 2)
+        state.stance_flags = stance
         state.state_flags = pack_combo_state_flags(
             combat.combo_step,
             combat.attack_tick,
@@ -424,7 +470,10 @@ struct PredictedCombatStepper(PredictionStepper, Copyable, Movable):
         if input_ptr == 0:
             return
         var inp = Pointer[PredictedComboInput, ImmutAnyOrigin](unsafe_from_address=input_ptr)[unsafe_offset=0]
-        var cs = CombatStateComponent()
+        var cs = CombatStateComponent(state.max_hp, max(Float32(1.0), state.poise), state.team)
+        cs.hp = state.hp
+        cs.poise = state.poise
+        cs.hitstop_ticks = state.hitstop_ticks
         cs.combo_step = unpack_combo_step(state.state_flags)
         cs.attack_tick = unpack_attack_tick(state.state_flags)
         cs.iframe_ticks = unpack_iframe_ticks(state.state_flags)
@@ -471,16 +520,33 @@ struct PredictedMeleeController(Movable):
         auth_combat: CombatStateComponent,
     ) -> PredictedState:
         """Reconciles against authoritative server combat state, replaying unacked inputs via `PredictedCombatStepper`."""
-        var before_pos = self.current_state.pos
-        var before_rot = self.current_state.rot
+        var before_state = self.current_state
+        var before_vis_pos = self.smoother.smooth_pos(before_state.pos)
+        var before_vis_rot = self.smoother.smooth_rot(before_state.rot)
+        var prev_mis = self.buffer.mispredictions
         var reconciled = self.buffer.reconcile_with[PredictedCombatStepper](acked_seq, auth_state, self.stepper)
         self.current_state = reconciled
         self.current_combat = auth_combat.copy()
+        self.current_combat.hp = reconciled.hp
+        self.current_combat.poise = reconciled.poise
+        self.current_combat.team = reconciled.team
+        self.current_combat.hitstop_ticks = reconciled.hitstop_ticks
         self.current_combat.combo_step = unpack_combo_step(reconciled.state_flags)
         self.current_combat.attack_tick = unpack_attack_tick(reconciled.state_flags)
         self.current_combat.iframe_ticks = unpack_iframe_ticks(reconciled.state_flags)
         self.current_combat.is_attacking = unpack_is_attacking(reconciled.state_flags)
-        self.smoother.record_correction(before_pos, reconciled.pos, before_rot, reconciled.rot)
+        if self.buffer.mispredictions > prev_mis and (
+            (before_state.pos - reconciled.pos).length_squared() > Float32(1.0e-8)
+            or abs(
+                before_state.rot.x * reconciled.rot.x
+                + before_state.rot.y * reconciled.rot.y
+                + before_state.rot.z * reconciled.rot.z
+                + before_state.rot.w * reconciled.rot.w
+            ) < Float32(0.99999)
+        ):
+            self.smoother.record_correction(
+                before_vis_pos, reconciled.pos, before_vis_rot, reconciled.rot
+            )
         return reconciled
 
 
@@ -601,6 +667,7 @@ struct LagCompCombatResult(Copyable, ImplicitlyCopyable, Movable):
     var rewind_time_ms: Float64
     var rewind_clamped: Bool
     var dodged_by_fairness: Bool
+    var occluded_by_wall: Bool
     var damage_event: DamageEvent
 
     def __init__(out self):
@@ -609,12 +676,15 @@ struct LagCompCombatResult(Copyable, ImplicitlyCopyable, Movable):
         self.rewind_time_ms = 0.0
         self.rewind_clamped = False
         self.dodged_by_fairness = False
+        self.occluded_by_wall = False
         self.damage_event = DamageEvent()
 
 
 struct ServerCombatLagCompResolver(Movable):
-    """Server-authoritative lag-compensated multi-part `HurtboxComponent` hit resolver (up to 250 ms ping)."""
+    """Server-authoritative lag-compensated multi-part `HurtboxComponent` hit resolver (up to 250 ms ping)
+    with static level-geometry wall-occlusion verification."""
     var history: HitboxSnapshotRing
+    var walls: StaticOcclusionWorld
     var max_rewind_ms: Float64
     var favor_defender_dodge_ms: Float64
     var latest_server_time_ms: Float64
@@ -622,6 +692,7 @@ struct ServerCombatLagCompResolver(Movable):
     var total_hits: Int
     var total_clamped_rewinds: Int
     var total_dodge_arbitrations: Int
+    var total_wall_occlusions: Int
 
     def __init__(
         out self,
@@ -632,6 +703,7 @@ struct ServerCombatLagCompResolver(Movable):
         var cap = max(8, history_capacity)
         var max_rw = max(0.0, min(500.0, max_rewind_ms))
         self.history = HitboxSnapshotRing(capacity=cap, max_rewind_ms=max_rw)
+        self.walls = StaticOcclusionWorld()
         self.max_rewind_ms = max_rw
         self.favor_defender_dodge_ms = max(0.0, min(150.0, favor_defender_dodge_ms))
         self.latest_server_time_ms = 0.0
@@ -639,6 +711,11 @@ struct ServerCombatLagCompResolver(Movable):
         self.total_hits = 0
         self.total_clamped_rewinds = 0
         self.total_dodge_arbitrations = 0
+        self.total_wall_occlusions = 0
+
+    def add_wall_aabb(mut self, min_p: Vec3, max_p: Vec3):
+        """Registers a static level wall AABB checked during historical lag-compensated rewind."""
+        self.walls.add_wall_aabb(min_p, max_p)
 
     def record_frame_hurtboxes(
         mut self,
@@ -685,15 +762,22 @@ struct ServerCombatLagCompResolver(Movable):
         var found = False
 
         if intent.is_raycast:
-            var rh = self.history.rewind_and_raycast(
+            var rh = self.history.rewind_and_raycast_occluded(
                 intent.client_view_time_ms,
                 intent.aim_origin,
                 intent.aim_dir,
                 intent.max_range,
+                self.walls,
                 intent.attacker_id,
             )
             if rh.was_clamped:
                 self.total_clamped_rewinds += 1
+            if rh.occluded:
+                res.occluded_by_wall = True
+                res.rewind_time_ms = rh.rewind_time_ms
+                res.rewind_clamped = rh.was_clamped
+                self.total_wall_occlusions += 1
+                return res
             if rh.hit and rh.entity_id == defender_id:
                 var z = defender_rig.find_zone(rh.hitbox_id)
                 if z[0]:
@@ -708,11 +792,15 @@ struct ServerCombatLagCompResolver(Movable):
                 intent.attacker_id,
             )
             var saw_clamped = False
+            var saw_occluded = False
             for i in range(len(overlaps)):
                 var ov = overlaps[i]
                 if ov.was_clamped:
                     saw_clamped = True
                 if ov.entity_id != defender_id:
+                    continue
+                if self.walls.is_segment_occluded(intent.aim_origin, ov.point):
+                    saw_occluded = True
                     continue
                 var z = defender_rig.find_zone(ov.hitbox_id)
                 if not z[0]:
@@ -725,6 +813,10 @@ struct ServerCombatLagCompResolver(Movable):
                     found = True
             if saw_clamped:
                 self.total_clamped_rewinds += 1
+            if not found and saw_occluded:
+                res.occluded_by_wall = True
+                self.total_wall_occlusions += 1
+                return res
 
         if not found:
             return res
@@ -965,8 +1057,8 @@ def _sys_combat_net_record(
                 pos = lt_opt.value()[unsafe_offset=0].translation
                 rot = lt_opt.value()[unsafe_offset=0].rotation
         var eid = Int(e.index)
-        var center = pos + rot.normalized().rotate(hb.local_offset)
-        poses.append(HitboxPose.sphere(eid, center, hb.radius, HURTBOX_ZONE_TORSO))
+        var rig = MultiPartHurtboxRig.humanoid_default(eid)
+        rig.emit_world_poses(pos, rot, poses)
         if cnr.sim_tick % 3 == 0:
             cnr.killcam.record_pose(
                 eid,

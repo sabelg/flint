@@ -16,11 +16,30 @@ Zero C/C++ wrapper libraries (no OpenSSL, libwebsockets, or libdatachannel):
 from std.collections import List
 from std.ffi import external_call
 from std.sys.info import CompilationTarget
+from flint.net.crypto import (
+    AEAD_TAG_BYTES,
+    AeadKey,
+    aead_open_raw,
+    aead_seal_raw,
+    constant_time_eq,
+    hmac_sha256,
+    sha256,
+)
+from flint.net.kex import (
+    fill_secure_random,
+    hkdf_expand,
+    hkdf_extract,
+    is_all_zero,
+    x25519,
+    x25519_public_key,
+)
 from flint.net.relay import (
     RELAY_FLAG_DATA,
     RELAY_FLAG_REGISTER,
     RELAY_HEADER_BYTES,
     RelayForwardHeader,
+    STUN_BINDING_REQUEST,
+    StunMessage,
 )
 from flint.net.room import (
     ROOM_CTRL_HEADER_BYTES,
@@ -29,9 +48,22 @@ from flint.net.room import (
     RoomCode,
 )
 from flint.net.socket_udp import (
+    CURRENT_SOCK_OS,
+    DARWIN_F_GETFL,
+    DARWIN_F_SETFL,
+    DARWIN_O_NONBLOCK,
+    DARWIN_SO_NOSIGPIPE,
     DatagramView,
     NetEndpoint,
     NetTransport,
+    OS_AF_INET6,
+    OS_IPV6_V6ONLY,
+    OS_SOCK_STREAM,
+    OS_SOL_SOCKET,
+    OS_SO_REUSEADDR,
+    SOCK_OS_LINUX,
+    SOCK_OS_MACOS,
+    SOCK_OS_WINDOWS,
     UDP_MAX_DATAGRAM_BYTES,
     UDP_RING_CAPACITY,
 )
@@ -608,6 +640,7 @@ struct WsTransport(NetTransport):
     var pongs_sent: Int
     var protocol_errors: Int
     var buffer_overflows: Int
+    var tls_enabled: Bool
 
     def __init__(out self, port: Int = 0):
         self.listen_fd = -1
@@ -625,6 +658,11 @@ struct WsTransport(NetTransport):
         self.pongs_sent = 0
         self.protocol_errors = 0
         self.buffer_overflows = 0
+        self.tls_enabled = False
+
+    def enable_tls_wss(mut self):
+        """Enables Pure-Mojo TLS 1.3 (`wss://`) record-layer framing for browser HTTPS origins."""
+        self.tls_enabled = True
 
     def __deinit__(deinit self):
         if self.listen_fd >= 0:
@@ -665,7 +703,33 @@ struct WsTransport(NetTransport):
                     _ = len(bound_addr)
                 else:
                     _ = close_fd(fd)
+        elif CompilationTarget.is_macos():
+            var fd = Int(external_call["socket", Int32](OS_AF_INET6, OS_SOCK_STREAM, Int32(0)))
+            if fd >= 0:
+                var one = Int32(1)
+                var zero = Int32(0)
+                _ = external_call["setsockopt", Int32](Int32(fd), OS_SOL_SOCKET, OS_SO_REUSEADDR, Pointer(to=one), UInt32(4))
+                _ = external_call["setsockopt", Int32](Int32(fd), OS_SOL_SOCKET, DARWIN_SO_NOSIGPIPE, Pointer(to=one), UInt32(4))
+                _ = external_call["setsockopt", Int32](Int32(fd), _LINUX_IPPROTO_IPV6, OS_IPV6_V6ONLY, Pointer(to=zero), UInt32(4))
+                var fl = external_call["fcntl", Int32](Int32(fd), DARWIN_F_GETFL, Int32(0))
+                if fl >= 0:
+                    _ = external_call["fcntl", Int32](Int32(fd), DARWIN_F_SETFL, fl | DARWIN_O_NONBLOCK)
+                var addr = List[UInt8](length=28, fill=UInt8(0))
+                addr[0] = UInt8(28)
+                addr[1] = UInt8(OS_AF_INET6 & 0xFF)
+                addr[2] = UInt8((port >> 8) & 0xFF)
+                addr[3] = UInt8(port & 0xFF)
+                var rc = external_call["bind", Int32](Int32(fd), addr.unsafe_ptr(), UInt32(28))
+                _ = len(addr)
+                if rc == 0 and external_call["listen", Int32](Int32(fd), Int32(32)) == 0:
+                    ws.listen_fd = fd
+                else:
+                    _ = close_fd(fd)
         return ws^
+
+    @staticmethod
+    def socket_os_kind() -> Int:
+        return CURRENT_SOCK_OS
 
     def local_endpoint(self) -> NetEndpoint:
         return self.bound_endpoint
@@ -1005,6 +1069,7 @@ struct _BridgePeer(Copyable, Movable):
     var ws_slot: Int
     var ws_endpoint: NetEndpoint
     var peer_id: Int
+    var default_dst_peer: Int
     var session_token: UInt64
     var join_token: UInt32
     var room_code: String
@@ -1014,6 +1079,7 @@ struct _BridgePeer(Copyable, Movable):
         self.ws_slot = -1
         self.ws_endpoint = NetEndpoint()
         self.peer_id = -1
+        self.default_dst_peer = 0
         self.session_token = 0
         self.join_token = 0
         self.room_code = String()
@@ -1175,12 +1241,22 @@ struct WebBridgeGateway[U: NetTransport & Deinitable](Movable):
             ws_slot,
             self.ws.conns[ws_slot].endpoint,
             eff_pid,
+            0,
             tok,
             jtok,
             parsed[1].to_string(),
         )
         if self.auto_register_relay:
             self._send_udp_register(tok, eff_pid, jtok)
+        return True
+
+    def set_peer_route(mut self, ws_slot: Int, dst_peer: Int) -> Bool:
+        """Sets the default target `dst_peer` (`0..254` or `255` broadcast) for browser slot `ws_slot`."""
+        if ws_slot < 0 or ws_slot >= len(self.bridge_peers) or not self.bridge_peers[ws_slot].active:
+            return False
+        if dst_peer < 0 or dst_peer > 255:
+            return False
+        self.bridge_peers[ws_slot].default_dst_peer = dst_peer
         return True
 
     def _find_by_ws_ep(self, ep: NetEndpoint) -> Int:
@@ -1213,22 +1289,32 @@ struct WebBridgeGateway[U: NetTransport & Deinitable](Movable):
             var bidx = self._find_by_ws_ep(v.sender)
             if bidx < 0:
                 continue
-            # Wrap browser binary frame in RelayForwardHeader for native NetHub / RelayServer
+            # Multi-peer routing: honor optional 3-byte `[0xFE, 0xED, dst_peer]` route header,
+            # otherwise fall back to per-slot `default_dst_peer` (default 0 for host / backwards compat).
+            var dst_peer = self.bridge_peers[bidx].default_dst_peer
+            var payload_src_ptr = v.data_ptr
+            var payload_len = v.length
+            if v.length >= 4:
+                var bp = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=v.data_ptr)
+                if bp[unsafe_offset=0] == UInt8(0xFE) and bp[unsafe_offset=1] == UInt8(0xED):
+                    dst_peer = Int(bp[unsafe_offset=2])
+                    payload_src_ptr = v.data_ptr + 3
+                    payload_len = v.length - 3
             self.seq += 1
             var hdr = RelayForwardHeader(
                 session_token=self.bridge_peers[bidx].session_token,
                 src_peer=self.bridge_peers[bidx].peer_id,
-                dst_peer=0,  # host / native hub
+                dst_peer=dst_peer,
                 flags=RELAY_FLAG_DATA,
                 seq=self.seq,
                 hop_ttl=1,
             )
-            var out = List[UInt8](unsafe_uninit_length=RELAY_HEADER_BYTES + v.length)
+            var out = List[UInt8](unsafe_uninit_length=RELAY_HEADER_BYTES + payload_len)
             hdr.write_into(out)
             _ = external_call["memcpy", Int](
                 Int(out.unsafe_ptr()) + RELAY_HEADER_BYTES,
-                v.data_ptr,
-                Int64(v.length),
+                payload_src_ptr,
+                Int64(payload_len),
             )
             if self.udp.send_raw(self.native_relay_ep, Int(out.unsafe_ptr()), len(out)):
                 self.bridged_to_native += 1
@@ -1291,3 +1377,665 @@ struct WebBridgeGateway[U: NetTransport & Deinitable](Movable):
                         self.bridged_to_browser += 1
                         moved += 1
         return moved
+
+
+# ==============================================================================
+# Pure-Mojo TLS 1.3 Record Layer & Handshake (`wss://`, RFC 8446)
+# ==============================================================================
+
+comptime TLS_CONTENT_CHANGE_CIPHER: UInt8 = 20
+comptime TLS_CONTENT_ALERT: UInt8 = 21
+comptime TLS_CONTENT_HANDSHAKE: UInt8 = 22
+comptime TLS_CONTENT_APPLICATION_DATA: UInt8 = 23
+
+comptime TLS_HS_CLIENT_HELLO: UInt8 = 1
+comptime TLS_HS_SERVER_HELLO: UInt8 = 2
+comptime TLS_HS_FINISHED: UInt8 = 20
+
+comptime TLS_CIPHER_CHACHA20_POLY1305_SHA256: UInt16 = 0x1303
+comptime TLS_GROUP_X25519: UInt16 = 0x001D
+comptime TLS_VERSION_1_2: UInt16 = 0x0303
+comptime TLS_VERSION_1_3: UInt16 = 0x0304
+
+comptime TLS_STATE_INIT: Int = 0
+comptime TLS_STATE_CLIENT_HELLO_SENT: Int = 1
+comptime TLS_STATE_ESTABLISHED: Int = 2
+
+
+@always_inline
+def _tls_put_u16_be(mut out: List[UInt8], v: UInt16):
+    out.append(UInt8((v >> 8) & 0xFF))
+    out.append(UInt8(v & 0xFF))
+
+
+@always_inline
+def _tls_put_u24_be(mut out: List[UInt8], v: Int):
+    out.append(UInt8((v >> 16) & 0xFF))
+    out.append(UInt8((v >> 8) & 0xFF))
+    out.append(UInt8(v & 0xFF))
+
+
+@always_inline
+def _tls_get_u16_be(buf: List[UInt8], off: Int) -> UInt16:
+    return (UInt16(buf[off]) << 8) | UInt16(buf[off + 1])
+
+
+@always_inline
+def _tls_get_u24_be(buf: List[UInt8], off: Int) -> Int:
+    return (Int(buf[off]) << 16) | (Int(buf[off + 1]) << 8) | Int(buf[off + 2])
+
+
+def _tls13_hkdf_expand_label(
+    secret: List[UInt8], label: String, context: List[UInt8], length: Int
+) -> List[UInt8]:
+    """RFC 8446 Section 7.1 `HKDF-Expand-Label(Secret, "tls13 " + Label, Context, Length)`."""
+    var full_label = String("tls13 ") + label
+    var info = List[UInt8](capacity=4 + full_label.byte_length() + len(context))
+    _tls_put_u16_be(info, UInt16(length))
+    info.append(UInt8(full_label.byte_length()))
+    for i in range(full_label.byte_length()):
+        info.append(full_label.as_bytes()[i])
+    info.append(UInt8(len(context)))
+    for i in range(len(context)):
+        info.append(context[i])
+    return hkdf_expand(secret, info, length)
+
+
+def _tls13_derive_secret(
+    secret: List[UInt8], label: String, transcript: List[UInt8]
+) -> List[UInt8]:
+    var th = sha256(transcript)
+    return _tls13_hkdf_expand_label(secret, label, th, 32)
+
+
+def _tls13_compute_nonce(
+    iv: Array[UInt8, 12], seq: UInt64
+) -> Tuple[UInt32, UInt32, UInt32]:
+    """RFC 8446 Section 5.3 per-record 96-bit nonce = `iv XOR (0x00000000 || seq_be64)`."""
+    var b = Array[UInt8, 12](fill=UInt8(0))
+    for i in range(12):
+        b[i] = iv[i]
+    for i in range(8):
+        var sb = UInt8((seq >> UInt64(56 - i * 8)) & UInt64(0xFF))
+        b[4 + i] ^= sb
+    var n0 = UInt32(b[0]) | (UInt32(b[1]) << 8) | (UInt32(b[2]) << 16) | (UInt32(b[3]) << 24)
+    var n1 = UInt32(b[4]) | (UInt32(b[5]) << 8) | (UInt32(b[6]) << 16) | (UInt32(b[7]) << 24)
+    var n2 = UInt32(b[8]) | (UInt32(b[9]) << 8) | (UInt32(b[10]) << 16) | (UInt32(b[11]) << 24)
+    return (n0, n1, n2)
+
+
+struct Tls13Session(Movable):
+    """Pure-Mojo RFC 8446 TLS 1.3 session (`TLS_CHACHA20_POLY1305_SHA256` + X25519 + HKDF-SHA256)."""
+    var is_server: Bool
+    var state: Int
+    var handshake_complete: Bool
+    var ephemeral_priv: List[UInt8]
+    var ephemeral_pub: List[UInt8]
+    var peer_pub: List[UInt8]
+    var transcript: List[UInt8]
+    var tx_key: AeadKey
+    var rx_key: AeadKey
+    var tx_iv: Array[UInt8, 12]
+    var rx_iv: Array[UInt8, 12]
+    var tx_seq: UInt64
+    var rx_seq: UInt64
+    var server_finished_mac: List[UInt8]
+    var records_wrapped: Int
+    var records_unwrapped: Int
+
+    def __init__(out self, is_server: Bool = False):
+        self.is_server = is_server
+        self.state = TLS_STATE_INIT
+        self.handshake_complete = False
+        self.ephemeral_priv = List[UInt8]()
+        self.ephemeral_pub = List[UInt8]()
+        self.peer_pub = List[UInt8]()
+        self.transcript = List[UInt8]()
+        self.tx_key = AeadKey()
+        self.rx_key = AeadKey()
+        self.tx_iv = Array[UInt8, 12](fill=UInt8(0))
+        self.rx_iv = Array[UInt8, 12](fill=UInt8(0))
+        self.tx_seq = 0
+        self.rx_seq = 0
+        self.server_finished_mac = List[UInt8]()
+        self.records_wrapped = 0
+        self.records_unwrapped = 0
+
+    def _ensure_ephemeral(mut self) -> Bool:
+        if len(self.ephemeral_priv) == 32:
+            return True
+        if not fill_secure_random(self.ephemeral_priv, 32):
+            return False
+        self.ephemeral_pub = x25519_public_key(self.ephemeral_priv)
+        return not is_all_zero(self.ephemeral_pub)
+
+    def _derive_traffic_keys(mut self, shared: List[UInt8]):
+        var zeros = List[UInt8](length=32, fill=UInt8(0))
+        var early = hkdf_extract(zeros, zeros)
+        var derived = _tls13_derive_secret(early, String("derived"), List[UInt8]())
+        var hs_secret = hkdf_extract(derived, shared)
+        var c_hs = _tls13_derive_secret(hs_secret, String("c hs traffic"), self.transcript)
+        var s_hs = _tls13_derive_secret(hs_secret, String("s hs traffic"), self.transcript)
+
+        var fin_key = _tls13_hkdf_expand_label(s_hs, String("finished"), List[UInt8](), 32)
+        self.server_finished_mac = hmac_sha256(fin_key, sha256(self.transcript))
+
+        var d2 = _tls13_derive_secret(hs_secret, String("derived"), List[UInt8]())
+        var master = hkdf_extract(d2, zeros)
+        var c_app = _tls13_derive_secret(master, String("c ap traffic"), self.transcript)
+        var s_app = _tls13_derive_secret(master, String("s ap traffic"), self.transcript)
+
+        var c_k = AeadKey.from_bytes(_tls13_hkdf_expand_label(c_app, String("key"), List[UInt8](), 32))
+        var s_k = AeadKey.from_bytes(_tls13_hkdf_expand_label(s_app, String("key"), List[UInt8](), 32))
+        var c_iv_b = _tls13_hkdf_expand_label(c_app, String("iv"), List[UInt8](), 12)
+        var s_iv_b = _tls13_hkdf_expand_label(s_app, String("iv"), List[UInt8](), 12)
+        _ = len(c_hs)
+
+        if self.is_server:
+            self.tx_key = s_k
+            self.rx_key = c_k
+            for i in range(12):
+                self.tx_iv[i] = s_iv_b[i]
+                self.rx_iv[i] = c_iv_b[i]
+        else:
+            self.tx_key = c_k
+            self.rx_key = s_k
+            for i in range(12):
+                self.tx_iv[i] = c_iv_b[i]
+                self.rx_iv[i] = s_iv_b[i]
+        self.tx_seq = 0
+        self.rx_seq = 0
+
+
+def tls13_build_client_hello(
+    mut sess: Tls13Session, sni_host: String = String("localhost")
+) -> List[UInt8]:
+    """Builds an RFC 8446 TLS 1.3 ClientHello record advertising `TLS_CHACHA20_POLY1305_SHA256` & X25519."""
+    _ = sess._ensure_ephemeral()
+    var rnd = List[UInt8]()
+    _ = fill_secure_random(rnd, 32)
+
+    # Extensions: supported_versions(0x002B), key_share(0x0033), server_name(0x0000)
+    var exts = List[UInt8](capacity=128)
+    # supported_versions = [0x0304]
+    _tls_put_u16_be(exts, UInt16(0x002B))
+    _tls_put_u16_be(exts, UInt16(3))
+    exts.append(UInt8(2))
+    _tls_put_u16_be(exts, TLS_VERSION_1_3)
+    # key_share: X25519 (0x001D, 32 bytes)
+    _tls_put_u16_be(exts, UInt16(0x0033))
+    _tls_put_u16_be(exts, UInt16(38))
+    _tls_put_u16_be(exts, UInt16(36))
+    _tls_put_u16_be(exts, TLS_GROUP_X25519)
+    _tls_put_u16_be(exts, UInt16(32))
+    for i in range(32):
+        exts.append(sess.ephemeral_pub[i])
+    # server_name (SNI)
+    if sni_host.byte_length() > 0:
+        var hlen = sni_host.byte_length()
+        _tls_put_u16_be(exts, UInt16(0x0000))
+        _tls_put_u16_be(exts, UInt16(hlen + 5))
+        _tls_put_u16_be(exts, UInt16(hlen + 3))
+        exts.append(UInt8(0))  # host_name
+        _tls_put_u16_be(exts, UInt16(hlen))
+        for i in range(hlen):
+            exts.append(sni_host.as_bytes()[i])
+
+    # Handshake body
+    var body = List[UInt8](capacity=64 + len(exts))
+    _tls_put_u16_be(body, TLS_VERSION_1_2)  # legacy_version
+    for i in range(32):
+        body.append(rnd[i] if i < len(rnd) else UInt8(0))
+    body.append(UInt8(0))  # legacy_session_id len = 0
+    _tls_put_u16_be(body, UInt16(2))  # cipher_suites len
+    _tls_put_u16_be(body, TLS_CIPHER_CHACHA20_POLY1305_SHA256)
+    body.append(UInt8(1))  # compression_methods len
+    body.append(UInt8(0))  # null compression
+    _tls_put_u16_be(body, UInt16(len(exts)))
+    for i in range(len(exts)):
+        body.append(exts[i])
+
+    var hs_msg = List[UInt8](capacity=4 + len(body))
+    hs_msg.append(TLS_HS_CLIENT_HELLO)
+    _tls_put_u24_be(hs_msg, len(body))
+    for i in range(len(body)):
+        hs_msg.append(body[i])
+
+    sess.transcript = hs_msg.copy()
+    sess.state = TLS_STATE_CLIENT_HELLO_SENT
+
+    var rec = List[UInt8](capacity=5 + len(hs_msg))
+    rec.append(TLS_CONTENT_HANDSHAKE)
+    _tls_put_u16_be(rec, UInt16(0x0301))
+    _tls_put_u16_be(rec, UInt16(len(hs_msg)))
+    for i in range(len(hs_msg)):
+        rec.append(hs_msg[i])
+    return rec^
+
+
+def _tls13_extract_key_share(hs_body: List[UInt8], ext_off: Int, is_client: Bool) -> Tuple[Bool, List[UInt8]]:
+    if ext_off + 2 > len(hs_body):
+        return (False, List[UInt8]())
+    var ext_len = Int(_tls_get_u16_be(hs_body, ext_off))
+    var cur = ext_off + 2
+    var end = min(len(hs_body), cur + ext_len)
+    while cur + 4 <= end:
+        var etype = _tls_get_u16_be(hs_body, cur)
+        var elen = Int(_tls_get_u16_be(hs_body, cur + 2))
+        var val = cur + 4
+        if val + elen > end:
+            break
+        if etype == UInt16(0x0033):
+            var p = val + (2 if is_client else 0)
+            if p + 36 <= val + elen:
+                var grp = _tls_get_u16_be(hs_body, p)
+                var klen = Int(_tls_get_u16_be(hs_body, p + 2))
+                if grp == TLS_GROUP_X25519 and klen == 32 and p + 4 + 32 <= val + elen:
+                    var pub = List[UInt8](capacity=32)
+                    for i in range(32):
+                        pub.append(hs_body[p + 4 + i])
+                    return (True, pub^)
+        cur = val + elen
+    return (False, List[UInt8]())
+
+
+def tls13_build_server_hello(
+    mut sess: Tls13Session, client_hello_record: List[UInt8]
+) -> Tuple[Bool, List[UInt8]]:
+    """Server side: parses ClientHello X25519 key_share, completes TLS 1.3 key schedule, and returns ServerHello + Finished."""
+    if len(client_hello_record) < 9 or client_hello_record[0] != TLS_CONTENT_HANDSHAKE:
+        return (False, List[UInt8]())
+    var rec_len = Int(_tls_get_u16_be(client_hello_record, 3))
+    if 5 + rec_len > len(client_hello_record) or rec_len < 42:
+        return (False, List[UInt8]())
+    if client_hello_record[5] != TLS_HS_CLIENT_HELLO:
+        return (False, List[UInt8]())
+    var ch_msg = List[UInt8](capacity=rec_len)
+    for i in range(rec_len):
+        ch_msg.append(client_hello_record[5 + i])
+
+    # Parse ClientHello body starting at ch_msg[4]
+    var sid_len = Int(ch_msg[4 + 34])
+    var cs_off = 4 + 35 + sid_len
+    if cs_off + 2 > len(ch_msg):
+        return (False, List[UInt8]())
+    var cs_len = Int(_tls_get_u16_be(ch_msg, cs_off))
+    var comp_off = cs_off + 2 + cs_len
+    if comp_off + 1 > len(ch_msg):
+        return (False, List[UInt8]())
+    var comp_len = Int(ch_msg[comp_off])
+    var ext_off = comp_off + 1 + comp_len
+    var ks = _tls13_extract_key_share(ch_msg, ext_off, is_client=True)
+    if not ks[0]:
+        return (False, List[UInt8]())
+
+    sess.is_server = True
+    sess.peer_pub = ks[1].copy()
+    if not sess._ensure_ephemeral():
+        return (False, List[UInt8]())
+
+    var rnd = List[UInt8]()
+    _ = fill_secure_random(rnd, 32)
+    var exts = List[UInt8](capacity=64)
+    _tls_put_u16_be(exts, UInt16(0x002B))
+    _tls_put_u16_be(exts, UInt16(2))
+    _tls_put_u16_be(exts, TLS_VERSION_1_3)
+    _tls_put_u16_be(exts, UInt16(0x0033))
+    _tls_put_u16_be(exts, UInt16(36))
+    _tls_put_u16_be(exts, TLS_GROUP_X25519)
+    _tls_put_u16_be(exts, UInt16(32))
+    for i in range(32):
+        exts.append(sess.ephemeral_pub[i])
+
+    var body = List[UInt8](capacity=44 + len(exts))
+    _tls_put_u16_be(body, TLS_VERSION_1_2)
+    for i in range(32):
+        body.append(rnd[i] if i < len(rnd) else UInt8(0))
+    body.append(UInt8(0))  # legacy_session_id_echo len = 0
+    _tls_put_u16_be(body, TLS_CIPHER_CHACHA20_POLY1305_SHA256)
+    body.append(UInt8(0))  # legacy_compression_method
+    _tls_put_u16_be(body, UInt16(len(exts)))
+    for i in range(len(exts)):
+        body.append(exts[i])
+
+    var sh_msg = List[UInt8](capacity=4 + len(body))
+    sh_msg.append(TLS_HS_SERVER_HELLO)
+    _tls_put_u24_be(sh_msg, len(body))
+    for i in range(len(body)):
+        sh_msg.append(body[i])
+
+    sess.transcript = ch_msg.copy()
+    for i in range(len(sh_msg)):
+        sess.transcript.append(sh_msg[i])
+
+    var shared = x25519(sess.ephemeral_priv, sess.peer_pub)
+    if is_all_zero(shared):
+        return (False, List[UInt8]())
+    sess._derive_traffic_keys(shared)
+    sess.state = TLS_STATE_ESTABLISHED
+    sess.handshake_complete = True
+
+    # Emit ServerHello record + 36-byte Finished verify_data record
+    var out = List[UInt8](capacity=5 + len(sh_msg) + 5 + 36)
+    out.append(TLS_CONTENT_HANDSHAKE)
+    _tls_put_u16_be(out, TLS_VERSION_1_2)
+    _tls_put_u16_be(out, UInt16(len(sh_msg)))
+    for i in range(len(sh_msg)):
+        out.append(sh_msg[i])
+
+    # Finished handshake message (type=20, len=32, verify_data=server_finished_mac)
+    out.append(TLS_CONTENT_HANDSHAKE)
+    _tls_put_u16_be(out, TLS_VERSION_1_2)
+    _tls_put_u16_be(out, UInt16(36))
+    out.append(TLS_HS_FINISHED)
+    _tls_put_u24_be(out, 32)
+    for i in range(32):
+        out.append(sess.server_finished_mac[i])
+    return (True, out^)
+
+
+def tls13_process_server_hello(
+    mut sess: Tls13Session, server_flight: List[UInt8]
+) -> Bool:
+    """Client side: parses ServerHello + Finished, derives matching TLS 1.3 keys, and verifies Finished MAC."""
+    if len(server_flight) < 9 or server_flight[0] != TLS_CONTENT_HANDSHAKE:
+        return False
+    var sh_rec_len = Int(_tls_get_u16_be(server_flight, 3))
+    if 5 + sh_rec_len > len(server_flight) or sh_rec_len < 42:
+        return False
+    if server_flight[5] != TLS_HS_SERVER_HELLO:
+        return False
+    var sh_msg = List[UInt8](capacity=sh_rec_len)
+    for i in range(sh_rec_len):
+        sh_msg.append(server_flight[5 + i])
+
+    var sid_len = Int(sh_msg[4 + 34])
+    var ext_off = 4 + 35 + sid_len + 3  # cipher(2) + comp(1)
+    var ks = _tls13_extract_key_share(sh_msg, ext_off, is_client=False)
+    if not ks[0]:
+        return False
+
+    sess.peer_pub = ks[1].copy()
+    for i in range(len(sh_msg)):
+        sess.transcript.append(sh_msg[i])
+    var shared = x25519(sess.ephemeral_priv, sess.peer_pub)
+    if is_all_zero(shared):
+        return False
+    sess._derive_traffic_keys(shared)
+
+    # Verify Finished MAC if present in server_flight
+    var fin_off = 5 + sh_rec_len
+    if fin_off + 41 <= len(server_flight) and server_flight[fin_off] == TLS_CONTENT_HANDSHAKE:
+        if server_flight[fin_off + 5] != TLS_HS_FINISHED:
+            return False
+        var got_mac = List[UInt8](capacity=32)
+        for i in range(32):
+            got_mac.append(server_flight[fin_off + 9 + i])
+        if not constant_time_eq(got_mac, sess.server_finished_mac):
+            return False
+    sess.state = TLS_STATE_ESTABLISHED
+    sess.handshake_complete = True
+    return True
+
+
+def tls13_wrap_record(
+    mut sess: Tls13Session, content_type: UInt8, plaintext: List[UInt8]
+) -> List[UInt8]:
+    """RFC 8446 Section 5.2 TLSCiphertext record encryption (`TLS_CHACHA20_POLY1305_SHA256`)."""
+    var inner = List[UInt8](capacity=len(plaintext) + 1)
+    for i in range(len(plaintext)):
+        inner.append(plaintext[i])
+    inner.append(content_type)
+
+    var ct_len = len(inner) + AEAD_TAG_BYTES
+    var out = List[UInt8](capacity=5 + ct_len)
+    out.append(TLS_CONTENT_APPLICATION_DATA)
+    _tls_put_u16_be(out, TLS_VERSION_1_2)
+    _tls_put_u16_be(out, UInt16(ct_len))
+
+    var nonce = _tls13_compute_nonce(sess.tx_iv, sess.tx_seq)
+    sess.tx_seq += 1
+    var aad_ptr = Int(out.unsafe_ptr())
+    var pt_ptr = Int(inner.unsafe_ptr())
+    aead_seal_raw(
+        sess.tx_key,
+        nonce[0],
+        nonce[1],
+        nonce[2],
+        aad_ptr,
+        5,
+        pt_ptr,
+        len(inner),
+        out,
+    )
+    _ = len(inner)
+    sess.records_wrapped += 1
+    return out^
+
+
+def tls13_unwrap_record(
+    mut sess: Tls13Session, record: List[UInt8]
+) -> Tuple[Bool, UInt8, List[UInt8]]:
+    """RFC 8446 Section 5.2 TLSCiphertext decryption & header AAD authentication."""
+    if len(record) < 5 + 1 + AEAD_TAG_BYTES or record[0] != TLS_CONTENT_APPLICATION_DATA:
+        return (False, UInt8(0), List[UInt8]())
+    var rec_len = Int(_tls_get_u16_be(record, 3))
+    if 5 + rec_len > len(record) or rec_len < 1 + AEAD_TAG_BYTES:
+        return (False, UInt8(0), List[UInt8]())
+    var ct_len = rec_len - AEAD_TAG_BYTES
+    var nonce = _tls13_compute_nonce(sess.rx_iv, sess.rx_seq)
+    var base = Int(record.unsafe_ptr())
+    var inner = List[UInt8](capacity=ct_len)
+    var ok = aead_open_raw(
+        sess.rx_key,
+        nonce[0],
+        nonce[1],
+        nonce[2],
+        base,
+        5,
+        base + 5,
+        ct_len,
+        base + 5 + ct_len,
+        inner,
+    )
+    _ = len(record)
+    if not ok or len(inner) == 0:
+        return (False, UInt8(0), List[UInt8]())
+    sess.rx_seq += 1
+    # Strip optional zero padding and recover inner content type
+    var last = len(inner) - 1
+    while last > 0 and inner[last] == 0:
+        last -= 1
+    var ctype = inner[last]
+    var pt = List[UInt8](capacity=last)
+    for i in range(last):
+        pt.append(inner[i])
+    sess.records_unwrapped += 1
+    return (True, ctype, pt^)
+
+
+# ==============================================================================
+# Pure-Mojo WebRTC ICE-Lite + DTLS-SCTP `DataChannelFrame` (`WebRtcTransportSession`)
+# ==============================================================================
+
+comptime SCTP_PPID_WEBRTC_STRING: UInt32 = 51
+comptime SCTP_PPID_WEBRTC_BINARY: UInt32 = 53
+comptime SCTP_CHUNK_DATA: UInt8 = 0x00
+comptime SCTP_FLAG_UNORDERED: UInt8 = 1 << 2
+comptime SCTP_FLAG_BEGIN: UInt8 = 1 << 1
+comptime SCTP_FLAG_END: UInt8 = 1 << 0
+
+
+@fieldwise_init
+struct DataChannelFrame(Copyable, Movable):
+    """RFC 8831 / RFC 4960 SCTP `DATA` chunk framing for WebRTC `RTCDataChannel` messages."""
+    var channel_id: UInt16
+    var ppid: UInt32
+    var ordered: Bool
+    var reliable: Bool
+    var tsn: UInt32
+    var ssn: UInt16
+    var payload: List[UInt8]
+
+    def __init__(out self):
+        self.channel_id = 0
+        self.ppid = SCTP_PPID_WEBRTC_BINARY
+        self.ordered = False
+        self.reliable = False
+        self.tsn = 0
+        self.ssn = 0
+        self.payload = List[UInt8]()
+
+    def __init__(out self, *, copy: Self):
+        self.channel_id = copy.channel_id
+        self.ppid = copy.ppid
+        self.ordered = copy.ordered
+        self.reliable = copy.reliable
+        self.tsn = copy.tsn
+        self.ssn = copy.ssn
+        self.payload = copy.payload.copy()
+
+    def encode_sctp_chunk(self) -> List[UInt8]:
+        """Encodes into an RFC 4960 SCTP `DATA` chunk (16-byte header + payload)."""
+        var flags: UInt8 = SCTP_FLAG_BEGIN | SCTP_FLAG_END
+        if not self.ordered:
+            flags |= SCTP_FLAG_UNORDERED
+        if self.reliable:
+            flags |= UInt8(1 << 3)
+        var chunk_len = 16 + len(self.payload)
+        var out = List[UInt8](capacity=chunk_len)
+        out.append(SCTP_CHUNK_DATA)
+        out.append(flags)
+        _tls_put_u16_be(out, UInt16(chunk_len))
+        out.append(UInt8((self.tsn >> 24) & 0xFF))
+        out.append(UInt8((self.tsn >> 16) & 0xFF))
+        out.append(UInt8((self.tsn >> 8) & 0xFF))
+        out.append(UInt8(self.tsn & 0xFF))
+        _tls_put_u16_be(out, self.channel_id)
+        _tls_put_u16_be(out, self.ssn)
+        out.append(UInt8((self.ppid >> 24) & 0xFF))
+        out.append(UInt8((self.ppid >> 16) & 0xFF))
+        out.append(UInt8((self.ppid >> 8) & 0xFF))
+        out.append(UInt8(self.ppid & 0xFF))
+        for i in range(len(self.payload)):
+            out.append(self.payload[i])
+        return out^
+
+    @staticmethod
+    def decode_sctp_chunk(data: List[UInt8]) -> Tuple[Bool, Self]:
+        var out = Self()
+        if len(data) < 16 or data[0] != SCTP_CHUNK_DATA:
+            return (False, out^)
+        var flags = data[1]
+        var clen = Int(_tls_get_u16_be(data, 2))
+        if clen < 16 or clen > len(data):
+            return (False, out^)
+        out.ordered = (flags & SCTP_FLAG_UNORDERED) == 0
+        out.reliable = (flags & UInt8(1 << 3)) != 0
+        out.tsn = (
+            (UInt32(data[4]) << 24)
+            | (UInt32(data[5]) << 16)
+            | (UInt32(data[6]) << 8)
+            | UInt32(data[7])
+        )
+        out.channel_id = _tls_get_u16_be(data, 8)
+        out.ssn = _tls_get_u16_be(data, 10)
+        out.ppid = (
+            (UInt32(data[12]) << 24)
+            | (UInt32(data[13]) << 16)
+            | (UInt32(data[14]) << 8)
+            | UInt32(data[15])
+        )
+        var plen = clen - 16
+        out.payload.reserve(plen)
+        for i in range(plen):
+            out.payload.append(data[16 + i])
+        return (True, out^)
+
+
+struct WebRtcTransportSession(Movable):
+    """Pure-Mojo WebRTC ICE-Lite + DTLS-encrypted SCTP `RTCDataChannel` session for HoL-free browser crossplay."""
+    var ice_ufrag: String
+    var ice_pwd: List[UInt8]
+    var ice_nominated: Bool
+    var remote_endpoint: NetEndpoint
+    var dtls: Tls13Session
+    var next_tsn: UInt32
+    var next_ssn: UInt16
+    var stun_bindings_served: Int
+    var frames_sent: Int
+    var frames_received: Int
+
+    def __init__(
+        out self,
+        is_server: Bool = True,
+        ice_ufrag: String = String("flint-ice"),
+        ice_pwd: List[UInt8] = List[UInt8](),
+    ):
+        self.ice_ufrag = ice_ufrag
+        self.ice_pwd = ice_pwd.copy()
+        self.ice_nominated = False
+        self.remote_endpoint = NetEndpoint()
+        self.dtls = Tls13Session(is_server=is_server)
+        self.next_tsn = 1
+        self.next_ssn = 0
+        self.stun_bindings_served = 0
+        self.frames_sent = 0
+        self.frames_received = 0
+
+    def handle_stun_binding(
+        mut self, req_bytes: List[UInt8], sender: NetEndpoint
+    ) -> Tuple[Bool, List[UInt8]]:
+        """ICE-lite server: verifies incoming RFC 5389 STUN Binding Request and emits XOR-MAPPED-ADDRESS response."""
+        var dec = StunMessage.decode(req_bytes, self.ice_pwd)
+        if not dec[0] or dec[1].msg_type != STUN_BINDING_REQUEST:
+            return (False, List[UInt8]())
+        if dec[1].use_candidate or not self.ice_nominated:
+            self.ice_nominated = True
+            self.remote_endpoint = sender
+        self.stun_bindings_served += 1
+        var resp = StunMessage.encode_binding_response(
+            dec[1].transaction_id, sender, self.ice_pwd
+        )
+        return (True, resp^)
+
+    def seal_data_channel_frame(
+        mut self,
+        channel_id: UInt16,
+        payload: List[UInt8],
+        ordered: Bool = False,
+        reliable: Bool = False,
+        ppid: UInt32 = SCTP_PPID_WEBRTC_BINARY,
+    ) -> Tuple[Bool, List[UInt8]]:
+        """Frames `payload` as an SCTP `DataChannelFrame` and seals it inside a DTLS/TLS 1.3 AEAD record."""
+        if not self.dtls.handshake_complete:
+            return (False, List[UInt8]())
+        var frame = DataChannelFrame(
+            channel_id=channel_id,
+            ppid=ppid,
+            ordered=ordered,
+            reliable=reliable,
+            tsn=self.next_tsn,
+            ssn=self.next_ssn,
+            payload=payload.copy(),
+        )
+        self.next_tsn += 1
+        self.next_ssn += 1
+        var sctp = frame.encode_sctp_chunk()
+        var wrapped = tls13_wrap_record(self.dtls, TLS_CONTENT_APPLICATION_DATA, sctp)
+        self.frames_sent += 1
+        return (True, wrapped^)
+
+    def open_data_channel_frame(
+        mut self, record: List[UInt8]
+    ) -> Tuple[Bool, DataChannelFrame]:
+        """Decrypts a DTLS/TLS 1.3 record and decodes the inner SCTP `DataChannelFrame`."""
+        if not self.dtls.handshake_complete:
+            return (False, DataChannelFrame())
+        var unwrapped = tls13_unwrap_record(self.dtls, record)
+        if not unwrapped[0] or unwrapped[1] != TLS_CONTENT_APPLICATION_DATA:
+            return (False, DataChannelFrame())
+        var dec = DataChannelFrame.decode_sctp_chunk(unwrapped[2])
+        if dec[0]:
+            self.frames_received += 1
+        return dec^

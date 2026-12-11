@@ -294,6 +294,8 @@ struct SequencePlayerComponent(Component, Copyable, Movable):
     var cam_eye: Vec3
     var cam_target: Vec3
     var cam_fov_deg: Float32
+    var cam_blend_sec: Float32
+    var cam_priority: Int
     # Evaluated scalar curve outputs (from `SEQ_TRACK_FLOAT_CURVE`)
     var curve_names: List[String]
     var curve_values: List[Float32]
@@ -318,6 +320,8 @@ struct SequencePlayerComponent(Component, Copyable, Movable):
         self.cam_eye = Vec3()
         self.cam_target = Vec3()
         self.cam_fov_deg = Float32(52.0)
+        self.cam_blend_sec = Float32(0.0)
+        self.cam_priority = 1000
         self.curve_names = List[String]()
         self.curve_values = List[Float32]()
         self.bound_track_ids = List[Int]()
@@ -334,6 +338,8 @@ struct SequencePlayerComponent(Component, Copyable, Movable):
         self.cam_eye = copy.cam_eye
         self.cam_target = copy.cam_target
         self.cam_fov_deg = copy.cam_fov_deg
+        self.cam_blend_sec = copy.cam_blend_sec
+        self.cam_priority = copy.cam_priority
         self.curve_names = copy.curve_names.copy()
         self.curve_values = copy.curve_values.copy()
         self.bound_track_ids = copy.bound_track_ids.copy()

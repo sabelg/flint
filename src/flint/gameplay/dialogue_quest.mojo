@@ -509,3 +509,47 @@ struct DialogueRunner(Copyable, Movable):
             self.current_node_id = -1
             return True
         return self.start(graph, ch.next_node_id, quest_log)
+
+
+struct DialogueRunnerComponent(Component, Copyable, Movable):
+    """ECS Component wrapping a live `DialogueRunner` ticked inside `GameplayPlugin`."""
+    comptime COMPONENT_ID: UInt64 = comp_hash64("flint.gameplay.DialogueRunnerComponent")
+    comptime STORAGE_MODE: Int = STORAGE_TABLE
+
+    var graph_id: String
+    var runner: DialogueRunner
+    var pending_start_node: Int
+    var pending_choice_idx: Int
+    var held_item_id: Int
+    var held_item_count: Int
+    var choices_executed: Int
+
+    def __init__(
+        out self,
+        graph_id: String = "default",
+        start_node: Int = -1,
+    ):
+        self.graph_id = graph_id
+        self.runner = DialogueRunner()
+        self.pending_start_node = start_node
+        self.pending_choice_idx = -1
+        self.held_item_id = -1
+        self.held_item_count = 0
+        self.choices_executed = 0
+
+    def __init__(out self, *, copy: Self):
+        self.graph_id = copy.graph_id
+        self.runner = copy.runner.copy()
+        self.pending_start_node = copy.pending_start_node
+        self.pending_choice_idx = copy.pending_choice_idx
+        self.held_item_id = copy.held_item_id
+        self.held_item_count = copy.held_item_count
+        self.choices_executed = copy.choices_executed
+
+    def queue_start(mut self, graph_id: String, start_node_id: Int):
+        self.graph_id = graph_id
+        self.pending_start_node = start_node_id
+        self.pending_choice_idx = -1
+
+    def queue_choice(mut self, choice_idx: Int):
+        self.pending_choice_idx = choice_idx

@@ -16,6 +16,19 @@ from std.math import max, min
 from flint.app.engine_app import EngineApp, EnginePlugin, Resource
 from flint.assets.json import parse_json
 from flint.ecs.world import comp_hash64
+from flint.gameplay.dialogue_quest import (
+    DialogueChoice as GameplayDialogueChoice,
+    DialogueGraph as GameplayDialogueGraph,
+    DialogueNode as GameplayDialogueNode,
+    GameplayCondition,
+    GameplayEffect,
+    QUEST_ACTIVE as GP_QUEST_ACTIVE,
+    QUEST_COMPLETED as GP_QUEST_COMPLETED,
+    QUEST_FAILED as GP_QUEST_FAILED,
+    QUEST_LOCKED as GP_QUEST_LOCKED,
+    QuestDef as GameplayQuestDef,
+    QuestLogComponent,
+)
 
 comptime QUEST_INACTIVE: Int = 0
 comptime QUEST_ACTIVE: Int = 1
@@ -556,3 +569,94 @@ struct NarrativePlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
     def build(self, mut app: EngineApp):
         if not app.resources.has[NarrativeResource]():
             app.insert_resource[NarrativeResource](NarrativeResource(self.inventory_capacity))
+
+
+# ---------------------------------------------------------------------------
+# Unified Bridge: `flint.narrative.kit` (.fldlg / .flquest) -> `flint.gameplay`
+# ---------------------------------------------------------------------------
+
+
+def compile_dialogue_to_gameplay(
+    src: DialogueGraph,
+) -> Tuple[GameplayDialogueGraph, Int]:
+    """Compiles a `.fldlg` JSON `DialogueGraph` into a canonical `flint.gameplay.DialogueGraph`
+    backed by `GameplayCondition`/`GameplayEffect` and returns `(compiled_graph, entry_node_id)`."""
+    var out = GameplayDialogueGraph(src.id)
+    var id_to_int = Dict[String, Int]()
+    for i in range(len(src.nodes)):
+        id_to_int[src.nodes[i].id] = i
+    var entry_id = id_to_int.get(src.entry_node, 0)
+
+    for i in range(len(src.nodes)):
+        ref sn = src.nodes[i]
+        var gn = GameplayDialogueNode(i, sn.speaker, sn.text)
+        if sn.set_flag.byte_length() > 0:
+            gn.add_enter_effect(GameplayEffect.set_flag(sn.set_flag))
+        for ci in range(len(sn.choices)):
+            ref sc = sn.choices[ci]
+            var next_id = id_to_int.get(sc.next_node, -1) if sc.next_node.byte_length() > 0 else -1
+            var gc = GameplayDialogueChoice(sc.text, next_id)
+            if sc.require_flag.byte_length() > 0:
+                gc.add_condition(GameplayCondition.flag_true(sc.require_flag))
+            if sc.set_flag.byte_length() > 0:
+                gc.add_effect(GameplayEffect.set_flag(sc.set_flag))
+            if sc.start_quest.byte_length() > 0:
+                gc.add_effect(GameplayEffect.set_quest_state(sc.start_quest, GP_QUEST_ACTIVE))
+            gn.add_choice(gc^)
+        _ = out.add_node(gn^)
+    return (out^, entry_id)
+
+
+def compile_quest_to_gameplay(src: QuestDef) -> GameplayQuestDef:
+    """Compiles a `.flquest` JSON `QuestDef` into a canonical `flint.gameplay.QuestDef`."""
+    var out = GameplayQuestDef(src.id, src.title)
+    if src.prereq_quest.byte_length() > 0:
+        out.add_prerequisite(src.prereq_quest)
+    for i in range(len(src.objectives)):
+        ref obj = src.objectives[i]
+        var counter_key = src.id + ":" + obj.id
+        out.add_objective(obj.id, obj.description, counter_key, obj.required_count)
+    if src.reward_flag.byte_length() > 0:
+        out.add_reward_effect(GameplayEffect.set_flag(src.reward_flag))
+    return out^
+
+
+def sync_narrative_to_quest_log(nar: NarrativeResource, mut ql: QuestLogComponent):
+    """Bridges `NarrativeResource` story flags and quest statuses into `QuestLogComponent`."""
+    for item in nar.flags.items():
+        if item.value:
+            ql.set_flag(item.key)
+    for i in range(len(nar.quests.quests)):
+        ref q = nar.quests.quests[i]
+        var gp_state = GP_QUEST_LOCKED
+        if q.status == QUEST_ACTIVE:
+            gp_state = GP_QUEST_ACTIVE
+        elif q.status == QUEST_COMPLETED:
+            gp_state = GP_QUEST_COMPLETED
+        elif q.status == QUEST_FAILED:
+            gp_state = GP_QUEST_FAILED
+        if gp_state != GP_QUEST_LOCKED:
+            ql.set_quest_state(q.id, gp_state)
+        for oi in range(len(q.objectives)):
+            ref obj = q.objectives[oi]
+            var ckey = q.id + ":" + obj.id
+            var cur = ql.get_counter(ckey)
+            if obj.current_count > cur:
+                ql.add_counter(ckey, obj.current_count - cur)
+
+
+def sync_quest_log_to_narrative(ql: QuestLogComponent, mut nar: NarrativeResource):
+    """Mirrors `QuestLogComponent` flags and completed quests back into `NarrativeResource`."""
+    for i in range(len(ql.flags)):
+        nar.set_flag(ql.flags[i], True)
+    for i in range(len(ql.quest_ids)):
+        var qid = ql.quest_ids[i]
+        var st = ql.quest_states[i]
+        var qi = nar.quests.find_quest(qid)
+        if qi >= 0:
+            if st == GP_QUEST_ACTIVE and nar.quests.quests[qi].status == QUEST_INACTIVE:
+                nar.quests.quests[qi].status = QUEST_ACTIVE
+            elif st == GP_QUEST_COMPLETED:
+                nar.quests.quests[qi].status = QUEST_COMPLETED
+            elif st == GP_QUEST_FAILED:
+                nar.quests.quests[qi].status = QUEST_FAILED

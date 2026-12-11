@@ -76,6 +76,11 @@ def _look_rotation(forward: Vec3, world_up: Vec3 = Vec3(0.0, 1.0, 0.0)) -> Quat:
     return Quat((fwd.x + right.z) / s, (fwd.y + up.z) / s, Float32(0.25) * s, (right.y - up.x) / s).normalized()
 
 
+def look_rotation(forward: Vec3, world_up: Vec3 = Vec3(0.0, 1.0, 0.0)) -> Quat:
+    """Public camera look-at orientation helper aligning `+Z` forward with `forward`."""
+    return _look_rotation(forward, world_up)
+
+
 @fieldwise_init
 struct SpringArm(Copyable, ImplicitlyCopyable, Movable):
     """Sphere-cast anti-clipping camera boom with instant/fast snap-in & smooth spring-out."""

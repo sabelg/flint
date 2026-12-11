@@ -30,12 +30,14 @@ from flint.core.detmath import f32_bits, f32_from_bits
 from flint.core.detsort import mix64
 from flint.core.math import Vec3
 from flint.core.serial import BlobReader, BlobWriter, fourcc
+from flint.net.rep_graph import ReplicationGraph
 from flint.net.room import RoomCode
 from flint.net.socket_udp import NetEndpoint, NetTransport
 from flint.net.ws_transport import WS_OP_BINARY, WebBridgeGateway, ws_encode_frame
 
 comptime CINEMA_WIRE_MAGIC: UInt32 = fourcc("FCIN")
-comptime CINEMA_WIRE_VERSION: UInt16 = 1
+comptime CINEMA_WIRE_VERSION_V1: UInt16 = 1
+comptime CINEMA_WIRE_VERSION: UInt16 = 2
 comptime CINEMA_FORK_MAGIC: UInt32 = fourcc("FFRK")
 
 comptime SPECTATOR_DEFAULT_MAX: Int = 200
@@ -150,9 +152,11 @@ struct CinemaWorldFrame(Copyable, Movable):
         self.ws_frame = List[UInt8]()
 
     def encode_wire_once(mut self):
-        """Encodes this frame ONCE into compact binary `wire_payload` + RFC 6455 `ws_frame`."""
+        """Encodes this frame ONCE into v2 full-range binary `wire_payload` (no `+/-256 m` clamp,
+        supports `>10 km` coordinates + inline LZ4 checkpoint bytes) + RFC 6455 `ws_frame`."""
         var n_ent = min(65535, len(self.entities))
-        var out = List[UInt8](capacity=44 + n_ent * 12)
+        var ck_len = min(65535, len(self.checkpoint_lz4))
+        var out = List[UInt8](capacity=48 + n_ent * 18 + ck_len)
         _sf_put_u32_le(out, CINEMA_WIRE_MAGIC)
         _sf_put_u16_le(out, CINEMA_WIRE_VERSION)
         var fl: UInt8 = CINEMA_FRAME_FLAG_KEYFRAME if self.is_keyframe else UInt8(0)
@@ -169,29 +173,33 @@ struct CinemaWorldFrame(Copyable, Movable):
         _sf_put_f32_le(out, self.camera.target.z)
         _sf_put_f32_le(out, self.camera.fov_y)
         _sf_put_u16_le(out, UInt16(n_ent))
-        _sf_put_u16_le(out, UInt16(min(65535, len(self.checkpoint_lz4))))
+        _sf_put_u16_le(out, UInt16(ck_len))
 
-        # Quantized 12-byte entity deltas: net_id(2), qx(2), qy(2), qz(2), qyaw(2), anim(1), flags(1)
+        # v2 full-range 18-byte entity deltas: net_id(2), x(4), y(4), z(4), qyaw(2), anim(1), flags(1)
         for i in range(n_ent):
             var e = self.entities[i]
             _sf_put_u16_le(out, e.net_id)
-            _sf_put_i16_le(out, Int(_sf_fin(e.pos.x) * Float32(128.0)))
-            _sf_put_i16_le(out, Int(_sf_fin(e.pos.y) * Float32(128.0)))
-            _sf_put_i16_le(out, Int(_sf_fin(e.pos.z) * Float32(128.0)))
+            _sf_put_f32_le(out, e.pos.x)
+            _sf_put_f32_le(out, e.pos.y)
+            _sf_put_f32_le(out, e.pos.z)
             _sf_put_i16_le(out, Int(_sf_fin(e.yaw) * Float32(4096.0)))
             out.append(e.anim_state)
             out.append(e.flags)
+
+        for b in range(ck_len):
+            out.append(self.checkpoint_lz4[b])
 
         self.wire_payload = out^
         self.ws_frame = ws_encode_frame(WS_OP_BINARY, self.wire_payload, fin=True, masked=False)
 
 
 def decode_cinema_wire_frame(data: List[UInt8]) raises -> CinemaWorldFrame:
-    """Decodes a binary `FCIN` cinema wire payload back into `CinemaWorldFrame`."""
+    """Decodes a binary `FCIN` v1 or v2 cinema wire payload back into `CinemaWorldFrame`."""
     if len(data) < 48:
         raise Error("Cinema wire frame too short")
     if _sf_get_u32_le(data, 0) != CINEMA_WIRE_MAGIC:
         raise Error("Invalid FCIN cinema frame magic")
+    var ver = _sf_get_u16_le(data, 4)
     var fl = data[6]
     var tick = Int(_sf_get_u32_le(data, 8))
     var t_ms = Float64(_sf_get_u32_le(data, 12))
@@ -201,19 +209,38 @@ def decode_cinema_wire_frame(data: List[UInt8]) raises -> CinemaWorldFrame:
     f.camera.target = Vec3(_sf_get_f32_le(data, 28), _sf_get_f32_le(data, 32), _sf_get_f32_le(data, 36))
     f.camera.fov_y = _sf_get_f32_le(data, 40)
     var n_ent = Int(_sf_get_u16_le(data, 44))
+    var ck_len = Int(_sf_get_u16_le(data, 46))
     var cur = 48
-    if cur + n_ent * 12 > len(data):
-        raise Error("Truncated FCIN entity delta payload")
-    for _ in range(n_ent):
-        var nid = _sf_get_u16_le(data, cur)
-        var x = Float32(_sf_get_i16_le(data, cur + 2)) * Float32(1.0 / 128.0)
-        var y = Float32(_sf_get_i16_le(data, cur + 4)) * Float32(1.0 / 128.0)
-        var z = Float32(_sf_get_i16_le(data, cur + 6)) * Float32(1.0 / 128.0)
-        var yaw = Float32(_sf_get_i16_le(data, cur + 8)) * Float32(1.0 / 4096.0)
-        var anim = data[cur + 10]
-        var efl = data[cur + 11]
-        cur += 12
-        f.entities.append(CinemaEntityDelta(nid, Vec3(x, y, z), yaw, anim, efl))
+    if ver == CINEMA_WIRE_VERSION_V1:
+        if cur + n_ent * 12 > len(data):
+            raise Error("Truncated FCIN v1 entity delta payload")
+        for _ in range(n_ent):
+            var nid = _sf_get_u16_le(data, cur)
+            var x = Float32(_sf_get_i16_le(data, cur + 2)) * Float32(1.0 / 128.0)
+            var y = Float32(_sf_get_i16_le(data, cur + 4)) * Float32(1.0 / 128.0)
+            var z = Float32(_sf_get_i16_le(data, cur + 6)) * Float32(1.0 / 128.0)
+            var yaw = Float32(_sf_get_i16_le(data, cur + 8)) * Float32(1.0 / 4096.0)
+            var anim = data[cur + 10]
+            var efl = data[cur + 11]
+            cur += 12
+            f.entities.append(CinemaEntityDelta(nid, Vec3(x, y, z), yaw, anim, efl))
+    else:
+        if cur + n_ent * 18 > len(data):
+            raise Error("Truncated FCIN v2 entity delta payload")
+        for _ in range(n_ent):
+            var nid = _sf_get_u16_le(data, cur)
+            var x = _sf_get_f32_le(data, cur + 2)
+            var y = _sf_get_f32_le(data, cur + 6)
+            var z = _sf_get_f32_le(data, cur + 10)
+            var yaw = Float32(_sf_get_i16_le(data, cur + 14)) * Float32(1.0 / 4096.0)
+            var anim = data[cur + 16]
+            var efl = data[cur + 17]
+            cur += 18
+            f.entities.append(CinemaEntityDelta(nid, Vec3(x, y, z), yaw, anim, efl))
+        if ck_len > 0 and cur + ck_len <= len(data):
+            f.checkpoint_lz4.reserve(ck_len)
+            for b in range(ck_len):
+                f.checkpoint_lz4.append(data[cur + b])
     return f^
 
 
@@ -741,3 +768,35 @@ struct SpectatorFanoutChannel(Movable):
         var fork = self.dvr.fork_timeline_at_tick(target_tick, remix_seed, spectator_id)
         self.total_forks_minted += 1
         return fork^
+
+    def publish_from_rep_graph(
+        mut self,
+        tick: Int,
+        time_ms: Float64,
+        mut graph: ReplicationGraph,
+        observer_pos: Vec3,
+        aoi_radius: Float32,
+        camera: CameraPathKnot,
+        spectator_client_id: Int = 999999,
+        is_keyframe: Bool = False,
+    ) -> Int:
+        """Unifies `SpectatorFanoutChannel` with `ReplicationGraph`: pulls sparse spatial-AOI updates
+        at full world-scale coordinates (>10 km) and broadcasts once into the 3D DVR ring."""
+        var upd = graph.collect_client_updates(
+            spectator_client_id, observer_pos, aoi_radius, tick
+        )
+        graph.ack_client_seq(spectator_client_id, upd[0])
+        var frame = CinemaWorldFrame(tick, time_ms, is_keyframe)
+        frame.camera = camera
+        for i in range(len(upd[1])):
+            var u = upd[1][i]
+            frame.entities.append(
+                CinemaEntityDelta(
+                    UInt16(u.net_id & 0xFFFF),
+                    u.pos,
+                    Float32(0.0),
+                    u.tier,
+                    UInt8(u.state_flags & UInt32(0xFF)),
+                )
+            )
+        return self.publish_live_frame(frame^)

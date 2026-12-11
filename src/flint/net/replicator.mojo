@@ -22,6 +22,7 @@ from flint.net.bitpack import (
     quat_angular_error_deg,
 )
 from flint.net.channel import seq_gt
+from flint.net.rep_graph import REP_CHUNK_DEFAULT_MTU, RepChunkAssembler
 
 comptime DIRTY_NONE: UInt8 = 0
 comptime DIRTY_DESTROY: UInt8 = 0  # 4-bit opcode 0 in wire stream = despawn / out-of-AOI removal
@@ -1149,6 +1150,27 @@ struct SnapshotReplicator(Movable):
         if self.global_bps_cap > 0.0:
             self.global_tokens = max(0.0, self.global_tokens - Float64(len(out_bytes)))
         return (snap_seq, out_bytes^)
+
+    def build_client_packets_chunked(
+        mut self,
+        client_id: Int,
+        observer_pos: Vec3,
+        aoi_radius: Float32,
+        acked_input_seq: Int = -1,
+        max_snapshot_bytes: Int = 16384,
+        mtu_bytes: Int = REP_CHUNK_DEFAULT_MTU,
+    ) -> Tuple[UInt16, List[List[UInt8]]]:
+        """Builds an arbitrarily large snapshot (up to `max_snapshot_bytes`) and fragments it into
+        `<= mtu_bytes` `FRCH` chunks via `RepChunkAssembler` (lifting the `<= 1180 B` ceiling)."""
+        var saved_max = self.max_packet_bytes
+        self.max_packet_bytes = max(saved_max, min(65536, max_snapshot_bytes))
+        var pkt = self.build_client_packet(
+            client_id, observer_pos, aoi_radius, acked_input_seq
+        )
+        self.max_packet_bytes = saved_max
+        var seq = pkt[0]
+        var chunks = RepChunkAssembler.fragment(UInt32(seq), pkt[1], mtu_bytes)
+        return (seq, chunks^)
 
 
 def stable_sort_entity_ids(mut ids: List[Int]):
