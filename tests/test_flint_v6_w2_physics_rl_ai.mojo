@@ -225,7 +225,7 @@ def _make_bridge_navmesh() -> NavMesh:
 # Pillar 1 Tests: Island-Parallel Substep Solver, Narrowphase & CCD (#37-#39)
 # ===========================================================================
 
-def test_pillar1_island_parallel_and_colored_joints() raises:
+def _separated_joint_islands() raises -> PhysicsWorld:
     var pw = PhysicsWorld()
     _ = pw.add_box(Vec3(0.0, -0.5, 0.0), Vec3(40.0, 0.5, 40.0), Float32(0.0))
 
@@ -260,17 +260,30 @@ def test_pillar1_island_parallel_and_colored_joints() raises:
         j6.linear_upper = Vec3(0.02, 0.02, 0.02)
         pw.six_dof_joints.append(j6)
 
+    return pw^
+
+
+def test_pillar1_island_parallel_and_colored_joints() raises:
+    var pw = _separated_joint_islands()
+    var replay = _separated_joint_islands()
     var pool = JobPool()
     _ = pool.start(4)
     var pool_addr = Int(Pointer(to=pool))
     for _ in range(8):
         pw.step(Float32(1.0 / 60.0), pool_addr)
+        replay.step(Float32(1.0 / 60.0))
     pool.stop()
 
     ref sres = pw.last_solve_result
     assert_true(sres.islands_solved >= 3)
     assert_true(sres.island_parallel_used)
     assert_true(sres.effective_mass_refreshes > 0)
+    assert_true(sres.batches > 0 and sres.batches < len(pw._step_solver_manifolds))
+    var threaded = BlobWriter()
+    var single = BlobWriter()
+    pw.serialize(threaded)
+    replay.serialize(single)
+    assert_true(threaded.data == single.data)
     for i in range(len(pw.bodies)):
         assert_true(isfinite(pw.bodies[i].pos.x) and isfinite(pw.bodies[i].pos.y))
 

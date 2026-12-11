@@ -2644,7 +2644,8 @@ def test_o_v4_anim_8_articulated_ragdoll_pd_zerog_limits_and_rerooting() raises:
     assert_true(chest_stagger_vel < -1.0)
 
     var max_stagger_pitch = Float32(0.0)
-    for _ in range(45):
+    # Check motor recovery while the feet can still support the initial hit.
+    for _ in range(30):
         rag.step(dt_h, 4)
         var knee_angle = rag.joint_hinge_angle(5)
         assert_true(knee_angle >= -0.001 and knee_angle <= 2.36)
@@ -2659,6 +2660,17 @@ def test_o_v4_anim_8_articulated_ragdoll_pd_zerog_limits_and_rerooting() raises:
     ).length()
     assert_true(recovered_chest_err < max_stagger_pitch * 0.45)
     assert_true(rag.pelvis_world_position().y > 0.55)
+    # The full impulse carries the capture point outside the support polygon.
+    # The physical balance controller must allow the body to fall.
+    var lost_support = False
+    var stagger_height = rag.pelvis_world_position().y
+    for _ in range(15):
+        rag.step(dt_h, 4)
+        lost_support = lost_support or rag.balance_lost
+        var knee_angle = rag.joint_hinge_angle(5)
+        assert_true(knee_angle >= -0.001 and knee_angle <= 2.36)
+    assert_true(lost_support)
+    assert_true(rag.pelvis_world_position().y < stagger_height - 0.2)
     rag.clear_obb_colliders()
 
     var rag_zg = _v4_configure_battloid_ragdoll(model)

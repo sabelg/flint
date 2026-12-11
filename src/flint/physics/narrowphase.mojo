@@ -1007,6 +1007,9 @@ def _quickhull_core(pts: List[Vec3], weld_eps: Float32) -> Tuple[List[Vec3], Lis
             faces[best_f].assign_point(p_i, max_sd)
 
     # Horizon-ridge expansion loop
+    var horizon_a = List[Int]()
+    var horizon_b = List[Int]()
+    var orphans = List[Int]()
     var max_iters = n_pts * 2 + 8
     for _ in range(max_iters):
         var best_f = -1
@@ -1027,9 +1030,9 @@ def _quickhull_core(pts: List[Vec3], weld_eps: Float32) -> Tuple[List[Vec3], Lis
         var eye = pts[eye_idx]
 
         # Collect visible conflict faces and horizon ridge edges
-        var horizon_a = List[Int]()
-        var horizon_b = List[Int]()
-        var orphans = List[Int]()
+        horizon_a.clear()
+        horizon_b.clear()
+        orphans.clear()
         var vis_eps = max(Float32(1.0e-6), eps * Float32(0.05))
 
         for f_i in range(len(faces)):
@@ -1042,7 +1045,7 @@ def _quickhull_core(pts: List[Vec3], weld_eps: Float32) -> Tuple[List[Vec3], Lis
                     var op = faces[f_i].outside[oi]
                     if not on_hull[op]:
                         orphans.append(op)
-                var fe = [
+                var fe: Array[Tuple[Int, Int], 3] = [
                     (faces[f_i].i0, faces[f_i].i1),
                     (faces[f_i].i1, faces[f_i].i2),
                     (faces[f_i].i2, faces[f_i].i0),
@@ -1090,7 +1093,7 @@ def _quickhull_core(pts: List[Vec3], weld_eps: Float32) -> Tuple[List[Vec3], Lis
     for f_i in range(len(faces)):
         if not faces[f_i].alive:
             continue
-        var tri_v = [faces[f_i].i0, faces[f_i].i1, faces[f_i].i2]
+        var tri_v: Array[Int, 3] = [faces[f_i].i0, faces[f_i].i1, faces[f_i].i2]
         for k in range(3):
             var orig = tri_v[k]
             if remap[orig] < 0:
@@ -1241,11 +1244,19 @@ struct ConvexHull(Copyable, Movable):
                 if gn.dot(tri_n[u]) > Float32(0.999) and abs(gd - tri_d[u]) < Float32(1.0e-3):
                     tri_group[u] = gid
 
+        var raw_ids = List[Int]()
+        var us = List[Float32]()
+        var vs = List[Float32]()
+        var ord_idx = List[Int]()
+        var lower = List[Int]()
+        var upper = List[Int]()
+        var loop = List[Int]()
+
         # For each coplanar group, project vertices onto face plane & order CCW convex hull
         for gid in range(n_groups):
             var gn = Vec3(0, 1, 0)
             var gd = Float32(0.0)
-            var raw_ids = List[Int]()
+            raw_ids.clear()
             for t in range(n_tris):
                 if tri_group[t] != gid:
                     continue
@@ -1270,9 +1281,9 @@ struct ConvexHull(Copyable, Movable):
             var v_ax = basis[1]
             var ref_o = self.vertices[raw_ids[0]]
             var count = len(raw_ids)
-            var us = List[Float32](capacity=count)
-            var vs = List[Float32](capacity=count)
-            var ord_idx = List[Int](capacity=count)
+            us.clear()
+            vs.clear()
+            ord_idx.clear()
             for k in range(count):
                 var d = self.vertices[raw_ids[k]] - ref_o
                 us.append(d.dot(u_ax))
@@ -1289,7 +1300,7 @@ struct ConvexHull(Copyable, Movable):
                     j -= 1
                 ord_idx[j + 1] = key
 
-            var lower = List[Int]()
+            lower.clear()
             for k in range(count):
                 var idx = ord_idx[k]
                 while len(lower) >= 2:
@@ -1301,7 +1312,7 @@ struct ConvexHull(Copyable, Movable):
                     else:
                         break
                 lower.append(idx)
-            var upper = List[Int]()
+            upper.clear()
             for rev in range(count - 1, -1, -1):
                 var idx = ord_idx[rev]
                 while len(upper) >= 2:
@@ -1314,7 +1325,7 @@ struct ConvexHull(Copyable, Movable):
                         break
                 upper.append(idx)
 
-            var loop = List[Int]()
+            loop.clear()
             for k in range(len(lower) - 1):
                 loop.append(raw_ids[lower[k]])
             for k in range(len(upper) - 1):

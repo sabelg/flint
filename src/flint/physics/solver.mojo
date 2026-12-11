@@ -265,6 +265,7 @@ def tangent_effective_mass_2x2(
 struct WideContacts(Movable):
     """Manifolds in batches of eight, one per lane."""
     var batches: Int
+    var point_counts: List[Int]
     var lanes: List[Float32]
     var points: List[Float32]
     var ia: List[Int32]
@@ -273,6 +274,7 @@ struct WideContacts(Movable):
 
     def __init__(out self):
         self.batches = 0
+        self.point_counts = List[Int]()
         self.lanes = List[Float32]()
         self.points = List[Float32]()
         self.ia = List[Int32]()
@@ -289,6 +291,8 @@ struct WideContacts(Movable):
 
     def reset(mut self, batches: Int, static_index: Int):
         self.batches = batches
+        self.point_counts.clear()
+        self.point_counts.resize(batches, 0)
         var req_lanes = L_COUNT * batches * LANES
         var req_points = P_COUNT * batches * POINTS * LANES
         var req_idx = batches * LANES
@@ -332,6 +336,7 @@ struct WideContacts(Movable):
         self.ia[at] = Int32(a)
         self.ib[at] = Int32(b)
         self.manifold[at] = index
+        self.point_counts[batch] = max(self.point_counts[batch], min(POINTS, len(m.points)))
         var n = m.normal
         var basis = tangent_basis(n)
         var t1 = basis[0]
@@ -604,7 +609,7 @@ def warm_batch(mut c: WideContacts, mut bodies: SolverBodies, batch: Int):
     var mb = ld(c.lanes, c.lane_at(L_MB, batch))
     var ia = c.lane_s(L_IA, batch)
     var ib = c.lane_s(L_IB, batch)
-    comptime for p in range(POINTS):
+    for p in range(c.point_counts[batch]):
         var ra0 = c.point_v(P_RAX, batch, p)
         var rb0 = c.point_v(P_RBX, batch, p)
         var ra = ra0 + quat_delta_displacement(dqa_xyz, dqaw, ra0)
@@ -656,7 +661,7 @@ def solve_batch(
     var zero = F8(0)
     var one = F8(1)
     var total_normal = F8(0)
-    comptime for p in range(POINTS):
+    for p in range(c.point_counts[batch]):
         var ra0 = c.point_v(P_RAX, batch, p)
         var rb0 = c.point_v(P_RBX, batch, p)
         var dra = quat_delta_displacement(dqa_xyz, dqaw, ra0)
@@ -705,7 +710,7 @@ def solve_batch(
     var t2 = c.lane_v(L_T2X, batch)
     var friction = ld(c.lanes, c.lane_at(L_FRICTION, batch))
     var surface = c.lane_v(L_SV, batch)
-    comptime for p in range(POINTS):
+    for p in range(c.point_counts[batch]):
         var ra0 = c.point_v(P_RAX, batch, p)
         var rb0 = c.point_v(P_RBX, batch, p)
         var ra = ra0 + quat_delta_displacement(dqa_xyz, dqaw, ra0)
@@ -773,7 +778,7 @@ def restitution_batch(mut c: WideContacts, mut bodies: SolverBodies, batch: Int,
     var ib = c.lane_s(L_IB, batch)
     var restitution = ld(c.lanes, c.lane_at(L_RESTITUTION, batch))
     var zero = F8(0)
-    comptime for p in range(POINTS):
+    for p in range(c.point_counts[batch]):
         var relative = ld(c.points, c.point_at(P_RELVEL, batch, p))
         var pushed = ld(c.points, c.point_at(P_MAXIMP, batch, p))
         var bounce = relative.lt(F8(-threshold)) & pushed.gt(zero) & restitution.gt(zero)
@@ -1482,6 +1487,7 @@ struct _IslandParallelCtx(Copyable, ImplicitlyCopyable, Movable):
     var s6_sb_ptr: Int
     var broken_s6_flags_ptr: Int
     var islands_ptr: Int
+    var batch_counts_ptr: Int
     var pos_scale_ptr: Int
     var pos_scale_count: Int
     var has_pos_scale: Bool
@@ -1504,15 +1510,39 @@ def _solve_single_island_lockfree(ctx: _IslandParallelCtx, island_idx: Int):
     ref isl = islands[island_idx]
     var n_m = len(isl.manifolds)
     var local_contacts = WideContacts()
+    var contact_slots = List[Int](capacity=n_m)
     if n_m > 0:
-        local_contacts.reset(n_m, bodies.static_index)
+        # Consecutive contacts may share a SIMD batch when their writable
+        # bodies are disjoint. A conflict starts a new batch in solver order.
+        var batch = 0
+        var first = 0
+        for k in range(n_m):
+            ref m = manifolds[isl.manifolds[k]]
+            var start_batch = k - first == LANES
+            if not start_batch:
+                for j in range(first, k):
+                    ref prev = manifolds[isl.manifolds[j]]
+                    if (m.ia < bodies.count and (m.ia == prev.ia or m.ia == prev.ib)) or (
+                        m.ib < bodies.count and (m.ib == prev.ia or m.ib == prev.ib)
+                    ):
+                        start_batch = True
+                        break
+            if start_batch:
+                batch += 1
+                first = k
+            contact_slots.append(batch * LANES + k - first)
+        local_contacts.reset(batch + 1, bodies.static_index)
         for k in range(n_m):
             var mi = isl.manifolds[k]
             local_contacts.put(
-                k, 0, mi, manifolds[mi], manifolds[mi].ia, manifolds[mi].ib,
+                contact_slots[k] // LANES, contact_slots[k] % LANES,
+                mi, manifolds[mi], manifolds[mi].ia, manifolds[mi].ib,
                 bodies, ctx.soft_dyn, ctx.soft_static,
                 ctx.settings.warm_starting, ctx.settings.rolling_resistance,
             )
+
+    var batch_counts = Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=ctx.batch_counts_ptr)
+    batch_counts[unsafe_offset=island_idx] = local_contacts.batches
 
     var ps_ptr = Pointer[Float32, origin=MutAnyOrigin](unsafe_from_address=ctx.pos_scale_ptr)
     var n_isl_bodies = len(isl.bodies)
@@ -1525,7 +1555,7 @@ def _solve_single_island_lockfree(ctx: _IslandParallelCtx, island_idx: Int):
                 isl.bodies[bi], ctx.h, ctx.settings.max_speed, MAX_TURN_PER_SUBSTEP
             )
         if substep == 0 and ctx.settings.warm_starting:
-            for k in range(n_m):
+            for k in range(local_contacts.batches):
                 warm_batch(local_contacts, bodies, k)
             if ctx.has_joints and n_isl_joints > 0:
                 ref joints = Pointer[List[Joint], origin=MutAnyOrigin](unsafe_from_address=ctx.joints_ptr)[unsafe_offset=0]
@@ -1551,7 +1581,7 @@ def _solve_single_island_lockfree(ctx: _IslandParallelCtx, island_idx: Int):
             local_contacts.refresh_effective_masses(bodies)
 
         # Solve pass (with push-out bias)
-        for k in range(n_m):
+        for k in range(local_contacts.batches):
             solve_batch(local_contacts, bodies, k, ctx.inv_h, True, ctx.settings.push_max_speed)
         if ctx.has_joints and n_isl_joints > 0:
             ref joints = Pointer[List[Joint], origin=MutAnyOrigin](unsafe_from_address=ctx.joints_ptr)[unsafe_offset=0]
@@ -1601,7 +1631,7 @@ def _solve_single_island_lockfree(ctx: _IslandParallelCtx, island_idx: Int):
 
         # Relax pass (no bias)
         if ctx.settings.relax:
-            for k in range(n_m):
+            for k in range(local_contacts.batches):
                 solve_batch(local_contacts, bodies, k, ctx.inv_h, False, ctx.settings.push_max_speed)
             if ctx.has_joints and n_isl_joints > 0:
                 ref joints = Pointer[List[Joint], origin=MutAnyOrigin](unsafe_from_address=ctx.joints_ptr)[unsafe_offset=0]
@@ -1623,10 +1653,11 @@ def _solve_single_island_lockfree(ctx: _IslandParallelCtx, island_idx: Int):
                         s6_list[ji].solve_step(s6_sa[k], s6_sb[k], bodies, ctx.h, False)
 
     # Final restitution pass and write-back to manifolds
-    for k in range(n_m):
+    for k in range(local_contacts.batches):
         restitution_batch(local_contacts, bodies, k, ctx.settings.restitution_threshold)
+    for k in range(n_m):
         var mi = isl.manifolds[k]
-        local_contacts.take(k, 0, manifolds[mi])
+        local_contacts.take(contact_slots[k] // LANES, contact_slots[k] % LANES, manifolds[mi])
 
 
 def _run_island_parallel_job(context: Int, chunk: Int):
@@ -1739,6 +1770,7 @@ def _solve_impl(
             max_island_bodies = len(partition.islands[isl_i].bodies)
 
     if not settings.force_serial and n_islands >= 2 and max_island_bodies <= 64:
+        var batch_counts = List[Int](length=n_islands, fill=0)
         var ctx = _IslandParallelCtx(
             Int(Pointer(to=bodies)),
             Int(Pointer(to=manifolds)),
@@ -1751,6 +1783,7 @@ def _solve_impl(
             s6_sb_ptr,
             Int(Pointer(to=ws.broken_s6_flags)),
             Int(Pointer(to=partition.islands)),
+            Int(batch_counts.unsafe_ptr()),
             Int(ws.pos_scale.unsafe_ptr()) if (ws.has_pos_scale and len(ws.pos_scale) > 0) else 0,
             len(ws.pos_scale) if (ws.has_pos_scale and len(ws.pos_scale) > 0) else 0,
             ws.has_pos_scale and len(ws.pos_scale) > 0,
@@ -1773,7 +1806,8 @@ def _solve_impl(
         _ = len(partition.islands)
         _ = len(ws.pos_scale)
         result.island_parallel_used = True
-        result.batches = len(manifolds)
+        for count in batch_counts:
+            result.batches += count
         result.stages = substeps
         result.effective_mass_refreshes = substeps if len(manifolds) > 0 else 0
         # Collect broken joints deterministically in row order

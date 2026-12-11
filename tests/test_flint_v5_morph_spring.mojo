@@ -45,6 +45,9 @@ from flint.render.aaa_skinning_rt import (
     AAA_SKIN_BIND_STRIDE_WORDS,
     AAA_SKIN_BIND_VERTS_BASE,
     AAA_SKIN_BUFFER_WORDS,
+    AAA_SKIN_COR_CENTERS_BASE,
+    AAA_SKIN_EXTRA4_BASE,
+    AAA_SKIN_WIDE_J03_BASE,
     AAA_SKIN_CUR_BONES_BASE,
     AAA_SKIN_CUR_MORPH_WEIGHTS_BASE,
     AAA_SKIN_MAX_MORPH_DELTAS,
@@ -153,7 +156,10 @@ def test_layout_arena_and_spirv():
     _assert(AAA_SKIN_CUR_MORPH_WEIGHTS_BASE == 1933312, "AAA_SKIN_CUR_MORPH_WEIGHTS_BASE == 1,933,312")
     _assert(AAA_SKIN_PREV_MORPH_WEIGHTS_BASE == 1933568, "AAA_SKIN_PREV_MORPH_WEIGHTS_BASE == 1,933,568")
     _assert(AAA_SKIN_MORPH_DELTAS_BASE == 1933824, "AAA_SKIN_MORPH_DELTAS_BASE == 1,933,824")
-    _assert(AAA_SKIN_BUFFER_WORDS == 3506688, "AAA_SKIN_BUFFER_WORDS == 3,506,688")
+    _assert(AAA_SKIN_COR_CENTERS_BASE == 3506688, "Morph delta region ends at word 3,506,688")
+    _assert(AAA_SKIN_EXTRA4_BASE == 3801600, "Extra joint influences start at word 3,801,600")
+    _assert(AAA_SKIN_WIDE_J03_BASE == 4391424, "Wide joint indices start at word 4,391,424")
+    _assert(AAA_SKIN_BUFFER_WORDS == 4588032, "Skinning buffer ends at word 4,588,032")
 
     # Verify FlintAaaSkinningArena morph sub-allocation and saturation clamping
     var arena = FlintAaaSkinningArena()

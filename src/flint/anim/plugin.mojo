@@ -753,7 +753,18 @@ struct RagdollComponent(SerializableComponent):
             sm.filter.category = reader.u32()
             sm.filter.mask = reader.u32()
             sm.filter.group = reader.integer()
-            sm.inertial.read_history(reader)
+            # Version 3 stores a floor-height float after the variable-length
+            # history. Earlier v3 files omit the optional quintic history fields.
+            var history_end = reader.limit() - (4 if version >= 3 else 0)
+            if history_end < reader.offset:
+                raise Error("RagdollComponent: truncated inertial history")
+            reader.ends.append(history_end)
+            try:
+                sm.inertial.read_history(reader)
+                if reader.failed or reader.offset != history_end:
+                    raise Error("RagdollComponent: invalid inertial history")
+            finally:
+                _ = reader.ends.pop()
         if version >= 3:
             sm.authored_floor_y = reader.f32()
         if reader.failed:

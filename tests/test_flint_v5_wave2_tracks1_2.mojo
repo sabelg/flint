@@ -35,6 +35,9 @@ from flint.anim.facial import (
     ARKIT_MOUTH_SMILE_LEFT,
     FacialRigComponent,
     VISEME_OH,
+    VISEME_OU,
+    VISEME_PP,
+    ARKIT_MOUTH_PUCKER,
     arkit_blendshape_index,
     arkit_blendshape_names,
 )
@@ -326,6 +329,8 @@ def test_facial_arkit52_and_secondary_motion_plugin() raises:
     var rig = FacialRigComponent()
     rig.blink_interval_sec = Float32(0.25)
     rig.drive_lip_sync_from_audio(rms=Float32(0.8), low_band=Float32(0.7), mid_band=Float32(0.3), high_band=Float32(0.2))
+    assert_equal(rig.active_viseme, VISEME_PP)  # Loud onset closes the lips.
+    rig.drive_lip_sync_from_audio(rms=Float32(0.8), low_band=Float32(0.7), mid_band=Float32(0.3), high_band=Float32(0.2))
     _ = app.world.insert[FacialRigComponent](hero, rig^)
 
     # 2. Secondary motion spring chain wired to bone nodes [2, 3]
@@ -349,7 +354,11 @@ def test_facial_arkit52_and_secondary_motion_plugin() raises:
 
     var fp_final = app.world.get_ptr[FacialRigComponent](hero)
     assert_true(Bool(fp_final))
-    assert_true(fp_final.value()[unsafe_offset=0].weights[ARKIT_JAW_OPEN] > Float32(0.2))
+    # This low-frequency spectrum selects OU, with a 0.20 jaw and a 0.92 pucker.
+    ref face = fp_final.value()[unsafe_offset=0]
+    assert_equal(face.active_viseme, VISEME_OU)
+    assert_true(abs(face.weights[ARKIT_JAW_OPEN] - Float32(0.20)) < Float32(0.005))
+    assert_true(abs(face.weights[ARKIT_MOUTH_PUCKER] - Float32(0.92)) < Float32(0.005))
     assert_true(saw_blink)
 
     # Viseme explicit override check

@@ -249,6 +249,8 @@ def test_stage3d_guest_host_v6_bridge_parity() raises:
     bridge.v6_ext.clear_lut3d(ctx_addr)
     bridge.v6_ext.clear_foliage_field(ctx_addr)
     bridge.v6_ext.clear(ctx_addr)
+    # The bridge callbacks borrow the raw host address until the final call.
+    host.shutdown()
 
 
 def test_behavior_scene_native_color_and_emission() raises:
