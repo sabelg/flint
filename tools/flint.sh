@@ -729,6 +729,9 @@ cmd_build() {
             "${ROOT}/tests/test_flint_v6_w2_content_cad_ml.mojo"
             "${ROOT}/tests/test_flint_v6_w2_physics_rl_ai.mojo"
             "${ROOT}/tests/test_flint_v6_w2_character_anim.mojo"
+            "${ROOT}/tests/test_flint_v6_w3_audio_voip_synth.mojo"
+            "${ROOT}/tests/test_flint_v6_w3_worlds_3dtiles.mojo"
+            "${ROOT}/tests/test_flint_v6_w3_netcode_crossplay.mojo"
         )
         build_outs+=(
             "${ROOT}/build/flint-test"
@@ -743,6 +746,9 @@ cmd_build() {
             "${ROOT}/build/flint-v6-w2-content-cad-ml-test"
             "${ROOT}/build/flint-v6-w2-physics-rl-ai-test"
             "${ROOT}/build/flint-v6-w2-character-anim-test"
+            "${ROOT}/build/flint-v6-w3-audio-voip-synth-test"
+            "${ROOT}/build/flint-v6-w3-worlds-3dtiles-test"
+            "${ROOT}/build/flint-v6-w3-netcode-crossplay-test"
         )
         build_labels+=(
             "tests/test_flint.mojo -> build/flint-test"
@@ -757,6 +763,9 @@ cmd_build() {
             "tests/test_flint_v6_w2_content_cad_ml.mojo -> build/flint-v6-w2-content-cad-ml-test"
             "tests/test_flint_v6_w2_physics_rl_ai.mojo -> build/flint-v6-w2-physics-rl-ai-test"
             "tests/test_flint_v6_w2_character_anim.mojo -> build/flint-v6-w2-character-anim-test"
+            "tests/test_flint_v6_w3_audio_voip_synth.mojo -> build/flint-v6-w3-audio-voip-synth-test"
+            "tests/test_flint_v6_w3_worlds_3dtiles.mojo -> build/flint-v6-w3-worlds-3dtiles-test"
+            "tests/test_flint_v6_w3_netcode_crossplay.mojo -> build/flint-v6-w3-netcode-crossplay-test"
         )
     fi
     if [[ "$target" == "all" || "$target" == "test" || "$target" == "e2e" ]]; then
@@ -895,6 +904,9 @@ CORE_TEST_SUITES=(
     test_flint_v6_w2_content_cad_ml
     test_flint_v6_w2_physics_rl_ai
     test_flint_v6_w2_character_anim
+    test_flint_v6_w3_audio_voip_synth
+    test_flint_v6_w3_worlds_3dtiles
+    test_flint_v6_w3_netcode_crossplay
     test_e2e
     test_cycles
 )
@@ -1118,6 +1130,12 @@ cmd_test() {
         "${ROOT}/build/flint-v6-w2-physics-rl-ai-test"
         echo "[Flint] Running Flint v6 W2 Character/Anim test suite..."
         "${ROOT}/build/flint-v6-w2-character-anim-test"
+        echo "[Flint] Running Flint v6 W3 Audio/VOIP/Synth test suite..."
+        "${ROOT}/build/flint-v6-w3-audio-voip-synth-test"
+        echo "[Flint] Running Flint v6 W3 Worlds/Terrain/3DTiles test suite..."
+        "${ROOT}/build/flint-v6-w3-worlds-3dtiles-test"
+        echo "[Flint] Running Flint v6 W3 Netcode/Crossplay/Gameplay test suite..."
+        "${ROOT}/build/flint-v6-w3-netcode-crossplay-test"
     elif [[ "$sub" == "v5" ]]; then
         cmd_build v5
         run_v5_suites
@@ -1184,6 +1202,12 @@ cmd_test() {
         "${ROOT}/build/flint-v6-w2-physics-rl-ai-test"
         echo "[Flint] Running Flint v6 W2 Character/Anim test suite..."
         "${ROOT}/build/flint-v6-w2-character-anim-test"
+        echo "[Flint] Running Flint v6 W3 Audio/VOIP/Synth test suite..."
+        "${ROOT}/build/flint-v6-w3-audio-voip-synth-test"
+        echo "[Flint] Running Flint v6 W3 Worlds/Terrain/3DTiles test suite..."
+        "${ROOT}/build/flint-v6-w3-worlds-3dtiles-test"
+        echo "[Flint] Running Flint v6 W3 Netcode/Crossplay/Gameplay test suite..."
+        "${ROOT}/build/flint-v6-w3-netcode-crossplay-test"
         echo "[Flint] Running Flint Engine E2E test suite..."
         "${ROOT}/build/flint-e2e"
         run_v5_suites
@@ -1931,6 +1955,9 @@ cmd_gate() {
     "${ROOT}/build/flint-v6-w2-content-cad-ml-test"
     "${ROOT}/build/flint-v6-w2-physics-rl-ai-test"
     "${ROOT}/build/flint-v6-w2-character-anim-test"
+    "${ROOT}/build/flint-v6-w3-audio-voip-synth-test"
+    "${ROOT}/build/flint-v6-w3-worlds-3dtiles-test"
+    "${ROOT}/build/flint-v6-w3-netcode-crossplay-test"
     bash "${ROOT}/tests/test_studio_ide.sh"
     bash "${ROOT}/tests/test_studio_profile_compare.sh"
     build_studio_suites
