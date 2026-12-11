@@ -687,3 +687,125 @@ def grow_moss_colonies(
     res.covered_fraction = Float32(covered_cnt) / Float32(max(1, vc))
     res.overhang_moss_fraction = Float32(overhang_moss_cnt) / Float32(max(1, overhang_cnt))
     return res^
+
+
+# ---------------------------------------------------------------------------
+# 5. Geological Bedrock & Sediment Strata Model (Terrain Erosion Integration)
+# ---------------------------------------------------------------------------
+
+
+@fieldwise_init
+struct StrataLayer(Copyable, ImplicitlyCopyable, Movable):
+    """Single stratigraphic rock layer defining erosion hardness, talus angle, and bedding dip."""
+
+    var rock_family: Int
+    var thickness_m: Float32
+    var hardness: Float32
+    var porosity: Float32
+    var talus_angle_deg: Float32
+    var dip_x: Float32
+    var dip_z: Float32
+
+    def __init__(
+        out self,
+        rock_family: Int = ROCK_BEDDED_SANDSTONE,
+        thickness_m: Float32 = Float32(18.0),
+        hardness: Float32 = Float32(0.55),
+        porosity: Float32 = Float32(0.25),
+        talus_angle_deg: Float32 = Float32(36.0),
+    ):
+        self.rock_family = rock_family
+        self.thickness_m = max(Float32(1.0), thickness_m)
+        self.hardness = _clamp01(hardness)
+        self.porosity = _clamp01(porosity)
+        self.talus_angle_deg = max(Float32(15.0), min(Float32(75.0), talus_angle_deg))
+        self.dip_x = Float32(0.015)
+        self.dip_z = Float32(-0.010)
+
+
+struct StrataColumn(Copyable, Movable):
+    """Folded multi-layer geological strata stack driving differential terrain erosion."""
+
+    var layers: List[StrataLayer]
+    var fold_amp_m: Float32
+    var fold_freq: Float32
+    var seed: UInt32
+
+    def __init__(out self, fold_amp_m: Float32 = Float32(12.0), fold_freq: Float32 = Float32(0.0025), seed: UInt32 = 42):
+        self.layers = List[StrataLayer]()
+        self.fold_amp_m = max(Float32(0.0), fold_amp_m)
+        self.fold_freq = max(Float32(1.0e-5), fold_freq)
+        self.seed = seed
+
+    @staticmethod
+    def default_sedimentary(seed: UInt32 = 42) -> Self:
+        """Alternating soft shale, resistant sandstone caprock, limestone, and granite basement."""
+        var sc = Self(Float32(14.0), Float32(0.0022), seed)
+        # Bottom-to-top stratigraphic sequence
+        sc.layers.append(StrataLayer(ROCK_FJORD_BOULDER, Float32(40.0), Float32(0.92), Float32(0.05), Float32(52.0)))
+        sc.layers.append(StrataLayer(ROCK_SLATE_SLAB, Float32(16.0), Float32(0.32), Float32(0.45), Float32(28.0)))
+        sc.layers.append(StrataLayer(ROCK_BEDDED_SANDSTONE, Float32(22.0), Float32(0.78), Float32(0.18), Float32(46.0)))
+        sc.layers.append(StrataLayer(ROCK_SLATE_SLAB, Float32(14.0), Float32(0.28), Float32(0.50), Float32(26.0)))
+        sc.layers.append(StrataLayer(ROCK_COLUMNAR_BASALT, Float32(20.0), Float32(0.86), Float32(0.10), Float32(55.0)))
+        return sc^
+
+    @staticmethod
+    def volcanic_basalt(seed: UInt32 = 99) -> Self:
+        """Dense columnar basalt flows interleaved with softer volcanic tuff beds."""
+        var sc = Self(Float32(9.0), Float32(0.003), seed)
+        sc.layers.append(StrataLayer(ROCK_COLUMNAR_BASALT, Float32(35.0), Float32(0.90), Float32(0.08), Float32(58.0)))
+        sc.layers.append(StrataLayer(ROCK_BEDDED_SANDSTONE, Float32(12.0), Float32(0.35), Float32(0.42), Float32(30.0)))
+        sc.layers.append(StrataLayer(ROCK_COLUMNAR_BASALT, Float32(28.0), Float32(0.88), Float32(0.09), Float32(56.0)))
+        return sc^
+
+    def _effective_strata_y(self, wx: Float32, elevation: Float32, wz: Float32) -> Float32:
+        var fold = Float32(0.0)
+        if self.fold_amp_m > Float32(0.0):
+            var n = _fbm3(Vec3(wx * self.fold_freq, Float32(0.0), wz * self.fold_freq), 3, self.seed)
+            fold = (n - Float32(0.5)) * Float32(2.0) * self.fold_amp_m
+        var dip = Float32(0.0)
+        if len(self.layers) > 0:
+            dip = wx * self.layers[0].dip_x + wz * self.layers[0].dip_z
+        return elevation + fold + dip
+
+    def sample_strata_layer_idx(self, wx: Float32, elevation: Float32, wz: Float32) -> Int:
+        """Returns the layer index in `self.layers` exposed at `(wx, elevation, wz)`."""
+        var n_layers = len(self.layers)
+        if n_layers == 0:
+            return 0
+        var total_thick = Float32(0.0)
+        for i in range(n_layers):
+            total_thick += self.layers[i].thickness_m
+        if total_thick <= Float32(1.0e-3):
+            return 0
+        var y = self._effective_strata_y(wx, elevation, wz)
+        # Wrap cyclically for elevations outside the base stack so deep canyons/peaks still stratify
+        var cycles = floor(y / total_thick)
+        var y_mod = y - cycles * total_thick
+        var acc = Float32(0.0)
+        for i in range(n_layers):
+            acc += self.layers[i].thickness_m
+            if y_mod <= acc or i == n_layers - 1:
+                return i
+        return n_layers - 1
+
+    def sample_strata_hardness(self, wx: Float32, elevation: Float32, wz: Float32) -> Float32:
+        """Returns local bedrock hardness in `[0.1, 1.0]` combining strata layer and fracture noise."""
+        if len(self.layers) == 0:
+            return Float32(0.5)
+        var li = self.sample_strata_layer_idx(wx, elevation, wz)
+        var base_h = self.layers[li].hardness
+        var frac_n = _noise3(Vec3(wx * Float32(0.03), elevation * Float32(0.06), wz * Float32(0.03)), self.seed + UInt32(313))
+        return max(Float32(0.1), min(Float32(1.0), base_h + (frac_n - Float32(0.5)) * Float32(0.14)))
+
+    def sample_strata_rock_family(self, wx: Float32, elevation: Float32, wz: Float32) -> Int:
+        """Returns the `ROCK_*` family constant of the exposed stratum at `(wx, elevation, wz)`."""
+        if len(self.layers) == 0:
+            return ROCK_BEDDED_SANDSTONE
+        return self.layers[self.sample_strata_layer_idx(wx, elevation, wz)].rock_family
+
+    def erodibility_at(self, wx: Float32, elevation: Float32, wz: Float32) -> Float32:
+        """Maps strata hardness to an erosion-rate multiplier in `[0.15, 1.0]`."""
+        var h = self.sample_strata_hardness(wx, elevation, wz)
+        return max(Float32(0.15), min(Float32(1.0), Float32(1.12) - h * Float32(0.95)))
+

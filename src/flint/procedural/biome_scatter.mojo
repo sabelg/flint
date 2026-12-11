@@ -15,6 +15,15 @@ from flint.core.detmath import PI, det_atan2, det_cos, det_sin
 from flint.core.math import Mat4, Quat, Vec3
 from flint.core.rng import DetRng
 from flint.core.transform import trs
+from flint.procedural.botany import BotanySpeciesProfile, species_profile_for_biome_role
+from flint.procedural.forest_succession import (
+    ForestSuccessionResult,
+    ROLE_CLIMAX,
+    ROLE_PIONEER,
+    ROLE_RIPARIAN,
+    ROLE_UNDERSTORY,
+    simulate_competitive_succession_on_heightfield,
+)
 from flint.procedural.noise import fbm2d
 from flint.procedural.weathering import compute_vertex_mean_curvature
 from flint.sketch._scatter_sampler import ScatterPlacement
@@ -218,9 +227,8 @@ struct BiomeLayerRule(Copyable, Movable):
         )
 
 
-@fieldwise_init
 struct BiomeInstance(Copyable, Movable):
-    """Single deterministic scattered ecosystem instance transform & metadata."""
+    """Single deterministic scattered ecosystem instance transform & ecological phenotype metadata."""
     var pos: Vec3
     var rot: Quat
     var scale: Vec3
@@ -229,6 +237,38 @@ struct BiomeInstance(Copyable, Movable):
     var parent_index: Int
     var tint: Vec3
     var normal: Vec3
+    var age_years: Float32
+    var canopy_radius: Float32
+    var light_exposure: Float32
+    var species_role: Int
+
+    def __init__(
+        out self,
+        pos: Vec3,
+        rot: Quat,
+        scale: Vec3,
+        species_id: Int,
+        layer_id: Int,
+        parent_index: Int,
+        tint: Vec3,
+        normal: Vec3,
+        age_years: Float32 = Float32(35.0),
+        canopy_radius: Float32 = Float32(2.5),
+        light_exposure: Float32 = Float32(1.0),
+        species_role: Int = ROLE_CLIMAX,
+    ):
+        self.pos = pos
+        self.rot = rot
+        self.scale = scale
+        self.species_id = species_id
+        self.layer_id = layer_id
+        self.parent_index = parent_index
+        self.tint = tint
+        self.normal = normal
+        self.age_years = age_years
+        self.canopy_radius = canopy_radius
+        self.light_exposure = light_exposure
+        self.species_role = species_role
 
     def to_mat4(self) -> Mat4:
         return trs(self.pos, self.rot, self.scale)
@@ -444,8 +484,8 @@ struct _SurfaceTriangleIndex(Movable):
             var x1 = Int(floor(Float64(max(p0.x, max(p1.x, p2.x))) * self.xz_inv_cell))
             var z0 = Int(floor(Float64(min(p0.z, min(p1.z, p2.z))) * self.xz_inv_cell))
             var z1 = Int(floor(Float64(max(p0.z, max(p1.z, p2.z))) * self.xz_inv_cell))
-            for gx in range(x0, min(x0 + 8, x1 + 1)):
-                for gz in range(z0, min(z0 + 8, z1 + 1)):
+            for gx in range(x0, min(x0 + 64, x1 + 1)):
+                for gz in range(z0, min(z0 + 64, z1 + 1)):
                     var k = _cell_key_2d(gx, gz)
                     if k in self.xz_grid:
                         try:
@@ -799,3 +839,127 @@ struct BiomeScatterGraph(Copyable, Movable):
             result.layer_counts[li] = placed_in_layer
 
         return result^
+
+    def evaluate_from_succession(
+        self,
+        surface_mesh: NativeMesh,
+        succession: ForestSuccessionResult,
+    ) -> BiomeScatterResult:
+        """Converts competitive `ForestSuccessionResult` plants into surface-projected `BiomeScatterResult`
+        instances driven by `BotanySpeciesProfile` (species ID, age, canopy radius, light exposure & tint),
+        respecting all `self.exclusions` corridors/footprints."""
+        var result = BiomeScatterResult(4)
+        var n_plants = len(succession.plants)
+        if n_plants == 0:
+            return result^
+        var surf = _SurfaceTriangleIndex(surface_mesh)
+        var has_surf = len(surf.cdf) > 0
+
+        var profs = List[BotanySpeciesProfile]()
+        profs.append(species_profile_for_biome_role(succession.biome_name, ROLE_CLIMAX))
+        profs.append(species_profile_for_biome_role(succession.biome_name, ROLE_RIPARIAN))
+        profs.append(species_profile_for_biome_role(succession.biome_name, ROLE_PIONEER))
+        profs.append(species_profile_for_biome_role(succession.biome_name, ROLE_UNDERSTORY))
+
+        for pi in range(n_plants):
+            var p = succession.plants[pi]
+            var pos = Vec3(p.x, p.y, p.z)
+            var nrm = Vec3(0.0, 1.0, 0.0)
+            if has_surf:
+                var proj = surf.project_xz(surface_mesh, p.x, p.z, p.y)
+                if proj.valid:
+                    pos = proj.pos
+                    nrm = proj.normal
+            # Check exclusion zones (roads, rivers, plazas, buildings)
+            var excluded = False
+            for zi in range(len(self.exclusions)):
+                if self.exclusions[zi].contains(pos, p.canopy_radius * Float32(0.25)):
+                    excluded = True
+                    break
+            if excluded:
+                continue
+
+            var role = max(0, min(3, p.species_role))
+            ref prof = profs[role]
+            var q_align = Quat.identity().nlerp(_shortest_arc_from_up(nrm), Float32(0.25))
+            var q_yaw = Quat.from_axis_angle(Vec3(0.0, 1.0, 0.0), p.yaw_rad)
+            var rot = (q_align * q_yaw).normalized()
+            var sc = max(Float32(0.2), p.scale)
+            var light = max(Float32(0.05), min(Float32(1.0), p.light_exposure))
+            var tint = prof.leaf_inner_color * (Float32(1.0) - light) + prof.leaf_outer_color * light
+            var inst = BiomeInstance(
+                pos=pos,
+                rot=rot,
+                scale=Vec3(sc, sc, sc),
+                species_id=prof.species_id,
+                layer_id=role,
+                parent_index=-1,
+                tint=tint,
+                normal=nrm,
+                age_years=p.age_years,
+                canopy_radius=p.canopy_radius,
+                light_exposure=light,
+                species_role=role,
+            )
+            result.instances.append(inst^)
+            result.layer_counts[role] += 1
+
+        return result^
+
+    def evaluate_with_succession(
+        self,
+        surface_mesh: NativeMesh,
+        biome_name: String = "temperate",
+        generations: Int = 5,
+        max_plants: Int = 512,
+        grid_res: Int = 32,
+    ) -> Tuple[BiomeScatterResult, ForestSuccessionResult]:
+        """Samples `surface_mesh` onto an ecological height+moisture grid, runs competitive
+        multi-decade `forest_succession`, and emits species-profiled `BiomeScatterResult` instances."""
+        var gn = max(8, min(96, grid_res))
+        var surf = _SurfaceTriangleIndex(surface_mesh)
+        if len(surf.cdf) == 0:
+            return (BiomeScatterResult(4), ForestSuccessionResult(biome_name, 32))
+
+        var min_x = Float32(1.0e9); var max_x = Float32(-1.0e9)
+        var min_z = Float32(1.0e9); var max_z = Float32(-1.0e9)
+        var vc = surface_mesh.vertex_count()
+        for vi in range(vc):
+            var vx = surface_mesh.positions[vi * 3]
+            var vz = surface_mesh.positions[vi * 3 + 2]
+            if vx < min_x: min_x = vx
+            if vx > max_x: max_x = vx
+            if vz < min_z: min_z = vz
+            if vz > max_z: max_z = vz
+
+        var span_x = max(Float32(4.0), max_x - min_x)
+        var span_z = max(Float32(4.0), max_z - min_z)
+        var cell_m = max(span_x, span_z) / Float32(gn - 1)
+        var heights = List[Float32](length=gn * gn, fill=Float32(0.0))
+        var wetness = List[Float32](length=gn * gn, fill=Float32(0.35))
+        for gz in range(gn):
+            var wz = min_z + Float32(gz) * (span_z / Float32(gn - 1))
+            for gx in range(gn):
+                var wx = min_x + Float32(gx) * (span_x / Float32(gn - 1))
+                var proj = surf.project_xz(surface_mesh, wx, wz, Float32(0.0))
+                var idx = gz * gn + gx
+                if proj.valid:
+                    heights[idx] = proj.pos.y
+                    var m_fbm = fbm2d(wx * Float32(0.04) + Float32(self.seed % 251), wz * Float32(0.04), 3)
+                    wetness[idx] = max(Float32(0.05), min(Float32(1.0), Float32(0.5) + m_fbm * Float32(0.5)))
+
+        var succ = simulate_competitive_succession_on_heightfield(
+            heights,
+            wetness,
+            gn,
+            gn,
+            cell_m,
+            Vec3(min_x, Float32(0.0), min_z),
+            biome_name,
+            generations,
+            max_plants,
+            UInt32(max(1, self.seed)),
+        )
+        var scatter = self.evaluate_from_succession(surface_mesh, succ)
+        return (scatter^, succ^)
+

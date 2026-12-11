@@ -1256,6 +1256,7 @@ struct TilesetSseReport(Copyable, Movable):
     var to_evict: List[Int]
     var skipped_nodes: List[Int]
     var max_depth_visited: Int
+    var culled_count: Int
 
     def __init__(out self):
         self.active = List[TilesetSelection]()
@@ -1263,6 +1264,7 @@ struct TilesetSseReport(Copyable, Movable):
         self.to_evict = List[Int]()
         self.skipped_nodes = List[Int]()
         self.max_depth_visited = 0
+        self.culled_count = 0
 
 
 def _strip_uri_query(uri: String) -> String:
@@ -1950,3 +1952,1100 @@ def select_3dtiles_sse_report(
         if resident_mask[i] and not active_mask[i] and not keep_mask[i]:
             report.to_evict.append(i)
     return report^
+
+
+# ---------------------------------------------------------------------------
+# 6. OGC 3D Tiles 1.1: 6-Plane Frustum Culling, `.subtree`, `.cmpt`/`.i3dm`/`.pnts`,
+#    `_BATCHID`/`EXT_structural_metadata` Retention & HTTP Range Planner (#67)
+# ---------------------------------------------------------------------------
+
+
+@fieldwise_init
+struct FrustumPlane(Copyable, ImplicitlyCopyable, Movable):
+    """Inward-facing camera frustum half-space: inside iff `dot(normal, p) + dist >= 0`."""
+
+    var normal: Vec3
+    var dist: Float32
+
+    @staticmethod
+    def from_point_normal(pt: Vec3, normal: Vec3) -> Self:
+        var n = normal.normalized()
+        return Self(n, -n.dot(pt))
+
+    @always_inline
+    def signed_distance(self, p: Vec3) -> Float32:
+        return self.normal.dot(p) + self.dist
+
+
+struct Frustum6(Copyable, Movable):
+    """6-plane perspective camera frustum (left, right, bottom, top, near, far)."""
+
+    var planes: Array[FrustumPlane, 6]
+    var valid: Bool
+
+    def __init__(out self):
+        self.planes = Array[FrustumPlane, 6](fill=FrustumPlane(Vec3(0.0, 1.0, 0.0), Float32(0.0)))
+        self.valid = False
+
+    @staticmethod
+    def from_camera(
+        pos: Vec3,
+        look_at: Vec3,
+        up_hint: Vec3 = Vec3(0.0, 1.0, 0.0),
+        fov_y_rad: Float32 = Float32(1.04719755),
+        aspect: Float32 = Float32(16.0 / 9.0),
+        near_m: Float32 = Float32(0.2),
+        far_m: Float32 = Float32(50000.0),
+    ) -> Self:
+        """Constructs an exact 6-plane perspective frustum in Flint Y-up ENU world space."""
+        var f = Self()
+        var fwd = (look_at - pos).normalized()
+        if fwd.length_squared() < Float32(1.0e-6):
+            fwd = Vec3(0.0, 0.0, -1.0)
+        var up_n = up_hint.normalized()
+        if abs(fwd.dot(up_n)) > Float32(0.995):
+            up_n = Vec3(1.0, 0.0, 0.0)
+        var right = fwd.cross(up_n).normalized()
+        var up = right.cross(fwd).normalized()
+
+        var safe_fov = max(Float32(0.05), min(Float32(3.05), fov_y_rad))
+        var safe_aspect = max(Float32(0.1), aspect)
+        var n_dist = max(Float32(0.01), near_m)
+        var f_dist = max(n_dist + Float32(1.0), far_m)
+        var half_v = f_dist * tan(safe_fov * Float32(0.5))
+        var half_h = half_v * safe_aspect
+        var fwd_far = fwd * f_dist
+
+        # Near & Far planes
+        f.planes[0] = FrustumPlane.from_point_normal(pos + fwd * n_dist, fwd)
+        f.planes[1] = FrustumPlane.from_point_normal(pos + fwd_far, Vec3(-fwd.x, -fwd.y, -fwd.z))
+        # Right & Left planes (inward normals)
+        var n_right = up.cross(fwd_far + right * half_h).normalized()
+        var n_left = (fwd_far - right * half_h).cross(up).normalized()
+        f.planes[2] = FrustumPlane.from_point_normal(pos, n_right)
+        f.planes[3] = FrustumPlane.from_point_normal(pos, n_left)
+        # Top & Bottom planes (inward normals)
+        var n_top = (fwd_far + up * half_v).cross(right).normalized()
+        var n_bot = right.cross(fwd_far - up * half_v).normalized()
+        f.planes[4] = FrustumPlane.from_point_normal(pos, n_top)
+        f.planes[5] = FrustumPlane.from_point_normal(pos, n_bot)
+        f.valid = True
+        return f^
+
+
+def is_tile_in_frustum(node: TilesetNode, frustum: Frustum6) -> Bool:
+    """Exact 6-plane frustum culling against OBB (`box`), bounding `sphere`, and `region` AABB."""
+    if not frustum.valid or not node.bounds_valid:
+        return True
+    if node.bv_kind == TILESET_BV_SPHERE:
+        var r = max(Float32(0.0), node.enu_radius)
+        for pi in range(6):
+            if frustum.planes[pi].signed_distance(node.enu_center) + r < Float32(0.0):
+                return False
+        return True
+    if node.bv_kind == TILESET_BV_BOX:
+        for pi in range(6):
+            var pl = frustum.planes[pi]
+            var r_eff = (
+                abs(pl.normal.dot(node.enu_obb_hx))
+                + abs(pl.normal.dot(node.enu_obb_hy))
+                + abs(pl.normal.dot(node.enu_obb_hz))
+            )
+            if pl.signed_distance(node.enu_center) + r_eff < Float32(0.0):
+                return False
+        return True
+    if node.bv_kind == TILESET_BV_REGION:
+        var c = (node.enu_aabb_min + node.enu_aabb_max) * Float32(0.5)
+        var he = (node.enu_aabb_max - node.enu_aabb_min) * Float32(0.5)
+        for pi in range(6):
+            var pl = frustum.planes[pi]
+            var r_eff = abs(pl.normal.x) * he.x + abs(pl.normal.y) * he.y + abs(pl.normal.z) * he.z
+            if pl.signed_distance(c) + r_eff < Float32(0.0):
+                return False
+        return True
+    return True
+
+
+def _select_sse_culled_recurse(
+    tree: TilesetTree,
+    nid: Int,
+    cam_pos: Vec3,
+    frustum: Frustum6,
+    vh: Int,
+    thresh: Float32,
+    denom_tan: Float32,
+    mut out: List[TilesetSelection],
+):
+    if nid < 0 or nid >= len(tree.nodes):
+        return
+    ref node = tree.nodes[nid]
+    if frustum.valid and not is_tile_in_frustum(node, frustum):
+        return
+    var sd = _compute_node_sse(node, cam_pos, vh, denom_tan)
+    var sse = sd[0]
+    var dist = sd[1]
+    var can_render = node.has_content and not node.is_external_tileset
+    var should_refine = len(node.children) > 0 and sse > thresh
+    if node.refine == TILESET_REFINE_ADD:
+        if can_render:
+            out.append(
+                TilesetSelection(nid, node.resolved_uri, sse, dist, node.depth, node.geometric_error, node.refine, False)
+            )
+        if should_refine:
+            for ci in range(len(node.children)):
+                _select_sse_culled_recurse(tree, node.children[ci], cam_pos, frustum, vh, thresh, denom_tan, out)
+    else:
+        if not should_refine:
+            if can_render:
+                out.append(
+                    TilesetSelection(nid, node.resolved_uri, sse, dist, node.depth, node.geometric_error, node.refine, False)
+                )
+        else:
+            var before = len(out)
+            for ci in range(len(node.children)):
+                _select_sse_culled_recurse(tree, node.children[ci], cam_pos, frustum, vh, thresh, denom_tan, out)
+            if len(out) == before and can_render:
+                out.append(
+                    TilesetSelection(nid, node.resolved_uri, sse, dist, node.depth, node.geometric_error, node.refine, True)
+                )
+
+
+def select_3dtiles_sse_culled(
+    tree: TilesetTree,
+    cam_pos: Vec3,
+    frustum: Frustum6,
+    fov_y_rad: Float32,
+    viewport_h: Int,
+    sse_threshold_px: Float32 = Float32(16.0),
+) -> List[TilesetSelection]:
+    """6-plane frustum-culled OGC 3D Tiles SSE traversal."""
+    var out = List[TilesetSelection]()
+    if not tree.valid or tree.root < 0 or tree.root >= len(tree.nodes):
+        return out^
+    var p = _normalize_sse_params(fov_y_rad, viewport_h, sse_threshold_px)
+    _select_sse_culled_recurse(tree, tree.root, cam_pos, frustum, p[0], p[1], p[2], out)
+    return out^
+
+
+def _select_sse_report_culled_recurse(
+    tree: TilesetTree,
+    nid: Int,
+    cam_pos: Vec3,
+    frustum: Frustum6,
+    vh: Int,
+    thresh: Float32,
+    denom_tan: Float32,
+    resident_mask: List[Bool],
+    mut keep_mask: List[Bool],
+    mut report: TilesetSseReport,
+) -> Bool:
+    if nid < 0 or nid >= len(tree.nodes):
+        return False
+    ref node = tree.nodes[nid]
+    if frustum.valid and not is_tile_in_frustum(node, frustum):
+        report.culled_count += 1
+        return False
+    if node.depth > report.max_depth_visited:
+        report.max_depth_visited = node.depth
+    var sd = _compute_node_sse(node, cam_pos, vh, denom_tan)
+    var sse = sd[0]
+    var dist = sd[1]
+    var can_render = node.has_content and not node.is_external_tileset
+    var should_refine = len(node.children) > 0 and sse > thresh
+    var is_res = (nid < len(resident_mask)) and resident_mask[nid]
+
+    if node.refine == TILESET_REFINE_ADD:
+        var missing_any = False
+        if can_render:
+            if not is_res:
+                _append_unique_int(report.to_load, nid)
+                missing_any = True
+            report.active.append(
+                TilesetSelection(nid, node.resolved_uri, sse, dist, node.depth, node.geometric_error, node.refine, False)
+            )
+        if should_refine:
+            for ci in range(len(node.children)):
+                if _select_sse_report_culled_recurse(tree, node.children[ci], cam_pos, frustum, vh, thresh, denom_tan, resident_mask, keep_mask, report):
+                    missing_any = True
+        return missing_any
+    else:
+        if not should_refine:
+            if can_render:
+                if not is_res:
+                    _append_unique_int(report.to_load, nid)
+                    report.active.append(
+                        TilesetSelection(nid, node.resolved_uri, sse, dist, node.depth, node.geometric_error, node.refine, False)
+                    )
+                    return True
+                report.active.append(
+                    TilesetSelection(nid, node.resolved_uri, sse, dist, node.depth, node.geometric_error, node.refine, False)
+                )
+            else:
+                report.skipped_nodes.append(nid)
+            return False
+        else:
+            var before = len(report.active)
+            var child_missing = False
+            for ci in range(len(node.children)):
+                if _select_sse_report_culled_recurse(tree, node.children[ci], cam_pos, frustum, vh, thresh, denom_tan, resident_mask, keep_mask, report):
+                    child_missing = True
+            if child_missing and can_render and is_res:
+                while len(report.active) > before:
+                    var popped = report.active.pop()
+                    if popped.node_id >= 0 and popped.node_id < len(keep_mask):
+                        keep_mask[popped.node_id] = True
+                report.active.append(
+                    TilesetSelection(nid, node.resolved_uri, sse, dist, node.depth, node.geometric_error, node.refine, True)
+                )
+                return False
+            if len(report.active) == before and can_render:
+                if not is_res:
+                    _append_unique_int(report.to_load, nid)
+                report.active.append(
+                    TilesetSelection(nid, node.resolved_uri, sse, dist, node.depth, node.geometric_error, node.refine, True)
+                )
+                return not is_res
+            return child_missing
+
+
+def select_3dtiles_sse_report_culled(
+    tree: TilesetTree,
+    cam_pos: Vec3,
+    frustum: Frustum6,
+    fov_y_rad: Float32,
+    viewport_h: Int,
+    sse_threshold_px: Float32,
+    resident_mask: List[Bool],
+) -> TilesetSseReport:
+    """Frustum-culled, residency-aware OGC 3D Tiles SSE traversal with eviction diffing."""
+    var report = TilesetSseReport()
+    if not tree.valid or tree.root < 0 or tree.root >= len(tree.nodes):
+        return report^
+    var p = _normalize_sse_params(fov_y_rad, viewport_h, sse_threshold_px)
+    var keep_mask = List[Bool](length=len(tree.nodes), fill=False)
+    _ = _select_sse_report_culled_recurse(
+        tree, tree.root, cam_pos, frustum, p[0], p[1], p[2], resident_mask, keep_mask, report
+    )
+    var active_mask = List[Bool](length=len(tree.nodes), fill=False)
+    for i in range(len(report.active)):
+        var nid = report.active[i].node_id
+        if nid >= 0 and nid < len(active_mask):
+            active_mask[nid] = True
+    for i in range(min(len(resident_mask), len(tree.nodes))):
+        if resident_mask[i] and not active_mask[i] and not keep_mask[i]:
+            report.to_evict.append(i)
+    return report^
+
+
+# ---------------------------------------------------------------------------
+# 6B. OGC 3D Tiles 1.1 Implicit Tiling `.subtree` Availability Parser
+# ---------------------------------------------------------------------------
+
+comptime SUBTREE_SCHEME_QUADTREE: Int = 0
+comptime SUBTREE_SCHEME_OCTREE: Int = 1
+
+
+@always_inline
+def morton_2d(x: Int, y: Int) -> Int:
+    """2D Morton (Z-order) index interleaving bits of `(x, y)` for quadtree implicitTiling."""
+    var m = 0
+    for b in range(15):
+        m |= ((x >> b) & 1) << (2 * b)
+        m |= ((y >> b) & 1) << (2 * b + 1)
+    return m
+
+
+@always_inline
+def morton_3d(x: Int, y: Int, z: Int) -> Int:
+    """3D Morton (Z-order) index interleaving bits of `(x, y, z)` for octree implicitTiling."""
+    var m = 0
+    for b in range(10):
+        m |= ((x >> b) & 1) << (3 * b)
+        m |= ((y >> b) & 1) << (3 * b + 1)
+        m |= ((z >> b) & 1) << (3 * b + 2)
+    return m
+
+
+def _subtree_level_offset(level: Int, scheme: Int) -> Int:
+    var branch = 8 if scheme == SUBTREE_SCHEME_OCTREE else 4
+    var off = 0
+    var p = 1
+    for _ in range(max(0, level)):
+        off += p
+        p *= branch
+    return off
+
+
+def _subtree_total_nodes(levels: Int, scheme: Int) -> Int:
+    return _subtree_level_offset(max(1, levels), scheme)
+
+
+def _replace_substr(s: String, needle: String, repl: String) -> String:
+    var idx = s.find(needle)
+    if idx < 0:
+        return s
+    var nlen = needle.byte_length()
+    var out = String("")
+    var cur = 0
+    var total = s.byte_length()
+    while cur < total:
+        var pos = s.find(needle, cur)
+        if pos < 0:
+            out += String(s[byte=cur:total])
+            break
+        out += String(s[byte=cur:pos])
+        out += repl
+        cur = pos + nlen
+    return out^
+
+
+struct SubtreeAvailability(Copyable, Movable):
+    """Parsed OGC 3D Tiles 1.1 `implicitTiling` `.subtree` tile/content/child availability tables."""
+
+    var valid: Bool
+    var scheme: Int
+    var subtree_levels: Int
+    var tile_availability: List[Bool]
+    var content_availability: List[Bool]
+    var child_subtree_availability: List[Bool]
+    var available_tile_count: Int
+    var available_content_count: Int
+
+    def __init__(out self, scheme: Int = SUBTREE_SCHEME_QUADTREE, subtree_levels: Int = 1):
+        self.valid = False
+        self.scheme = scheme
+        self.subtree_levels = max(1, subtree_levels)
+        self.tile_availability = List[Bool]()
+        self.content_availability = List[Bool]()
+        self.child_subtree_availability = List[Bool]()
+        self.available_tile_count = 0
+        self.available_content_count = 0
+
+    def is_tile_available(self, level: Int, morton_idx: Int) -> Bool:
+        if level < 0 or level >= self.subtree_levels or morton_idx < 0:
+            return False
+        var idx = _subtree_level_offset(level, self.scheme) + morton_idx
+        return idx >= 0 and idx < len(self.tile_availability) and self.tile_availability[idx]
+
+    def is_content_available(self, level: Int, morton_idx: Int) -> Bool:
+        if level < 0 or level >= self.subtree_levels or morton_idx < 0:
+            return False
+        var idx = _subtree_level_offset(level, self.scheme) + morton_idx
+        return idx >= 0 and idx < len(self.content_availability) and self.content_availability[idx]
+
+    def expand_available_uris(
+        self,
+        template_uri: String,
+        root_level: Int = 0,
+        root_x: Int = 0,
+        root_y: Int = 0,
+        root_z: Int = 0,
+    ) -> List[String]:
+        """Expands `{level}`, `{x}`, `{y}`, `{z}` placeholders for every available content tile."""
+        var out = List[String]()
+        for lvl in range(self.subtree_levels):
+            var dim = 1 << lvl
+            var g_lvl = root_level + lvl
+            var bx = root_x << lvl
+            var by = root_y << lvl
+            var bz = root_z << lvl
+            if self.scheme == SUBTREE_SCHEME_OCTREE:
+                for z in range(dim):
+                    for y in range(dim):
+                        for x in range(dim):
+                            if self.is_content_available(lvl, morton_3d(x, y, z)):
+                                var u = _replace_substr(template_uri, "{level}", String(g_lvl))
+                                u = _replace_substr(u, "{x}", String(bx + x))
+                                u = _replace_substr(u, "{y}", String(by + y))
+                                u = _replace_substr(u, "{z}", String(bz + z))
+                                out.append(u^)
+            else:
+                for y in range(dim):
+                    for x in range(dim):
+                        if self.is_content_available(lvl, morton_2d(x, y)):
+                            var u = _replace_substr(template_uri, "{level}", String(g_lvl))
+                            u = _replace_substr(u, "{x}", String(bx + x))
+                            u = _replace_substr(u, "{y}", String(by + y))
+                            u = _replace_substr(u, "{z}", String(bz))
+                            out.append(u^)
+        return out^
+
+
+def _read_u64_le(data: List[UInt8], off: Int) -> Int:
+    if off < 0 or off + 8 > len(data):
+        return 0
+    var lo = _read_u32_le(data, off)
+    var hi = _read_u32_le(data, off + 4)
+    return lo + (hi << 32)
+
+
+def _decode_availability_obj(
+    doc: JsonDocument,
+    avail_node: Int,
+    bv_arr: Int,
+    bin_bytes: List[UInt8],
+    bin_off: Int,
+    count: Int,
+) -> List[Bool]:
+    var out = List[Bool](length=max(0, count), fill=False)
+    if avail_node < 0 or count <= 0:
+        return out^
+    var const_n = doc.object_get(avail_node, "constant")
+    if const_n >= 0:
+        var cv = doc.integer(const_n, 0)
+        if cv != 0:
+            for i in range(count):
+                out[i] = True
+        return out^
+    var bs_idx = doc.integer(doc.object_get(avail_node, "bitstream"), -1)
+    if bs_idx < 0 or bv_arr < 0 or bs_idx >= doc.array_size(bv_arr):
+        return out^
+    var bv = doc.at(bv_arr, bs_idx)
+    var byte_off = doc.integer(doc.object_get(bv, "byteOffset"), 0)
+    var byte_len = doc.integer(doc.object_get(bv, "byteLength"), 0)
+    var start = bin_off + byte_off
+    for bit_i in range(count):
+        var bi = bit_i >> 3
+        if bi < byte_len and start + bi < len(bin_bytes):
+            if ((Int(bin_bytes[start + bi]) >> (bit_i & 7)) & 1) != 0:
+                out[bit_i] = True
+    return out^
+
+
+def parse_3dtiles_subtree(
+    data: List[UInt8],
+    scheme: Int = SUBTREE_SCHEME_QUADTREE,
+    subtree_levels: Int = 2,
+) -> SubtreeAvailability:
+    """Parses an OGC 3D Tiles 1.1 binary (`subt` magic) or JSON `.subtree` availability file."""
+    var res = SubtreeAvailability(scheme, subtree_levels)
+    if len(data) == 0:
+        return res^
+
+    var json_slice = List[UInt8]()
+    var bin_off: Int
+    if (
+        len(data) >= 24
+        and data[0] == 115
+        and data[1] == 117
+        and data[2] == 98
+        and data[3] == 116
+    ):  # "subt"
+        var ver = _read_u32_le(data, 4)
+        if ver != 1:
+            return res^
+        var json_len = _read_u64_le(data, 8)
+        var bin_len = _read_u64_le(data, 16)
+        if json_len <= 0 or 24 + json_len > len(data) or bin_len < 0 or 24 + json_len + bin_len > len(data):
+            return res^
+        json_slice.reserve(json_len)
+        for i in range(json_len):
+            json_slice.append(data[24 + i])
+        bin_off = 24 + json_len
+    else:
+        json_slice = data.copy()
+        bin_off = len(data)
+
+    var doc = parse_json(json_slice)
+    if not doc.valid:
+        return res^
+    var bv_arr = doc.object_get(doc.root, "bufferViews")
+    var total_nodes = _subtree_total_nodes(res.subtree_levels, scheme)
+    var child_branch = 8 if scheme == SUBTREE_SCHEME_OCTREE else 4
+    var child_count = 1
+    for _ in range(res.subtree_levels):
+        child_count *= child_branch
+
+    var ta_node = doc.object_get(doc.root, "tileAvailability")
+    res.tile_availability = _decode_availability_obj(doc, ta_node, bv_arr, data, bin_off, total_nodes)
+
+    var ca_arr = doc.object_get(doc.root, "contentAvailability")
+    var ca_node = doc.at(ca_arr, 0) if (ca_arr >= 0 and doc.array_size(ca_arr) > 0) else ca_arr
+    res.content_availability = _decode_availability_obj(doc, ca_node, bv_arr, data, bin_off, total_nodes)
+
+    var csa_node = doc.object_get(doc.root, "childSubtreeAvailability")
+    res.child_subtree_availability = _decode_availability_obj(doc, csa_node, bv_arr, data, bin_off, child_count)
+
+    for i in range(len(res.tile_availability)):
+        if res.tile_availability[i]:
+            res.available_tile_count += 1
+    for i in range(len(res.content_availability)):
+        if res.content_availability[i]:
+            res.available_content_count += 1
+    res.valid = True
+    return res^
+
+
+# ---------------------------------------------------------------------------
+# 6C. `_BATCHID` & `EXT_structural_metadata` / Batch Table Property Retention
+# ---------------------------------------------------------------------------
+
+
+struct TileFeatureProperty(Copyable, Movable):
+    """Single named feature property column indexed by `batch_id`."""
+
+    var key: String
+    var values: List[String]
+
+    def __init__(out self, key: String = ""):
+        self.key = key
+        self.values = List[String]()
+
+
+struct TileBatchMetadata(Copyable, Movable):
+    """Retained per-vertex `_BATCHID` & Batch Table / `EXT_structural_metadata` property tables."""
+
+    var feature_count: Int
+    var vertex_batch_ids: List[Int]
+    var properties: List[TileFeatureProperty]
+    var raw_batch_table_json: String
+    var schema_class: String
+
+    def __init__(out self):
+        self.feature_count = 0
+        self.vertex_batch_ids = List[Int]()
+        self.properties = List[TileFeatureProperty]()
+        self.raw_batch_table_json = ""
+        self.schema_class = ""
+
+    def batch_id_for_vertex(self, vertex_idx: Int) -> Int:
+        if vertex_idx < 0 or vertex_idx >= len(self.vertex_batch_ids):
+            return -1
+        return self.vertex_batch_ids[vertex_idx]
+
+    def query_feature_metadata(self, batch_id: Int, property_name: String) -> String:
+        """Returns the stringified value of `property_name` for feature `batch_id`, or `""` if absent."""
+        if batch_id < 0:
+            return ""
+        for pi in range(len(self.properties)):
+            if self.properties[pi].key == property_name:
+                if batch_id < len(self.properties[pi].values):
+                    return self.properties[pi].values[batch_id]
+                return ""
+        return ""
+
+    def query_feature_all_json(self, batch_id: Int) -> String:
+        """Returns a compact JSON object containing all retained metadata properties for `batch_id`."""
+        var out = String('{"batch_id":') + String(batch_id)
+        if self.schema_class.byte_length() > 0:
+            out += ',"class":"' + self.schema_class + '"'
+        for pi in range(len(self.properties)):
+            ref prop = self.properties[pi]
+            if batch_id >= 0 and batch_id < len(prop.values):
+                out += ',"' + prop.key + '":"' + prop.values[batch_id] + '"'
+        out += "}"
+        return out^
+
+    @staticmethod
+    def parse_from_json(batch_or_ext_json: String, feature_count_hint: Int = 0) -> Self:
+        """Parses 3D Tiles 1.0 Batch Table JSON or 3D Tiles 1.1 `EXT_structural_metadata` propertyTables."""
+        var meta = Self()
+        meta.raw_batch_table_json = batch_or_ext_json
+        meta.feature_count = max(0, feature_count_hint)
+        if batch_or_ext_json.byte_length() == 0:
+            return meta^
+        var raw = List[UInt8](capacity=batch_or_ext_json.byte_length())
+        for b in batch_or_ext_json.as_bytes():
+            raw.append(b)
+        var doc = parse_json(raw)
+        if not doc.valid:
+            return meta^
+
+        # Check for 3D Tiles 1.1 `EXT_structural_metadata` -> `propertyTables[0]`
+        var props_obj = doc.root
+        var pt_arr = doc.object_get(doc.root, "propertyTables")
+        if pt_arr >= 0 and doc.array_size(pt_arr) > 0:
+            var pt0 = doc.at(pt_arr, 0)
+            meta.schema_class = doc.text(doc.object_get(pt0, "class"), "")
+            var cnt = doc.integer(doc.object_get(pt0, "count"), 0)
+            if cnt > meta.feature_count:
+                meta.feature_count = cnt
+            var p_node = doc.object_get(pt0, "properties")
+            if p_node >= 0:
+                props_obj = p_node
+
+        # Iterate object keys directly via JsonNode.keys / JsonNode.children
+        if props_obj < 0 or props_obj >= len(doc.nodes) or doc.nodes[props_obj].kind != 5:
+            return meta^
+        var n_keys = len(doc.nodes[props_obj].keys)
+        for ki in range(n_keys):
+            var kname = doc.nodes[props_obj].keys[ki]
+            var vnode = doc.nodes[props_obj].children[ki]
+            if kname == "extensions" or kname == "extras":
+                continue
+            # Handle either direct JSON array `[v0, v1, ...]` or `{"values":[v0, v1, ...]}`
+            var arr_node = vnode
+            if arr_node < 0 or arr_node >= len(doc.nodes) or doc.nodes[arr_node].kind != 4:
+                var inner_vals = doc.object_get(vnode, "values")
+                if inner_vals >= 0 and inner_vals < len(doc.nodes) and doc.nodes[inner_vals].kind == 4:
+                    arr_node = inner_vals
+            var alen = doc.array_size(arr_node)
+            if alen > 0:
+                var col = TileFeatureProperty(kname)
+                col.values.reserve(alen)
+                for ai in range(alen):
+                    var elem = doc.at(arr_node, ai)
+                    if elem >= 0 and elem < len(doc.nodes):
+                        var ekind = doc.nodes[elem].kind
+                        if ekind == 3:
+                            col.values.append(doc.nodes[elem].text)
+                        elif ekind == 2:
+                            var nt = doc.number_text(elem)
+                            col.values.append(nt if nt.byte_length() > 0 else String(doc.nodes[elem].number))
+                        elif ekind == 1:
+                            col.values.append("true" if doc.nodes[elem].boolean else "false")
+                        else:
+                            col.values.append("")
+                    else:
+                        col.values.append("")
+                if alen > meta.feature_count:
+                    meta.feature_count = alen
+                meta.properties.append(col^)
+        return meta^
+
+
+def _read_u16_le_gis(data: List[UInt8], off: Int) -> Int:
+    if off < 0 or off + 2 > len(data):
+        return 0
+    return Int(data[off]) | (Int(data[off + 1]) << 8)
+
+
+def _read_f32_le_gis(data: List[UInt8], off: Int) -> Float32:
+    if off < 0 or off + 4 > len(data):
+        return Float32(0.0)
+    var bits = UInt32(_read_u32_le(data, off))
+    return bitcast[DType.float32](bits)
+
+
+def extract_glb_batch_ids(glb_bytes: List[UInt8]) -> List[Int]:
+    """Extracts per-vertex `_BATCHID` or `_FEATURE_ID_0` attributes directly from a GLB binary."""
+    var out = List[Int]()
+    if len(glb_bytes) < 20:
+        return out^
+    if glb_bytes[0] != 103 or glb_bytes[1] != 108 or glb_bytes[2] != 84 or glb_bytes[3] != 70:  # "glTF"
+        return out^
+    var json_len = _read_u32_le(glb_bytes, 12)
+    var json_type = _read_u32_le(glb_bytes, 16)
+    if json_type != 0x4E4F534A or 20 + json_len > len(glb_bytes):
+        return out^
+    var jbytes = List[UInt8](capacity=json_len)
+    for i in range(json_len):
+        jbytes.append(glb_bytes[20 + i])
+    var doc = parse_json(jbytes)
+    if not doc.valid:
+        return out^
+
+    var bin_chunk_off = 20 + json_len
+    var bin_off = -1
+    var bin_len = 0
+    if bin_chunk_off + 8 <= len(glb_bytes):
+        bin_len = _read_u32_le(glb_bytes, bin_chunk_off)
+        var btype = _read_u32_le(glb_bytes, bin_chunk_off + 4)
+        if btype == 0x004E4942:
+            bin_off = bin_chunk_off + 8
+    if bin_off < 0:
+        return out^
+
+    var acc_arr = doc.object_get(doc.root, "accessors")
+    var bv_arr = doc.object_get(doc.root, "bufferViews")
+    var meshes_arr = doc.object_get(doc.root, "meshes")
+    if meshes_arr < 0 or acc_arr < 0 or bv_arr < 0:
+        return out^
+
+    for mi in range(doc.array_size(meshes_arr)):
+        var mobj = doc.at(meshes_arr, mi)
+        var prims = doc.object_get(mobj, "primitives")
+        for pi in range(doc.array_size(prims)):
+            var pobj = doc.at(prims, pi)
+            var attrs = doc.object_get(pobj, "attributes")
+            if attrs < 0:
+                continue
+            var bid_acc = doc.integer(doc.object_get(attrs, "_BATCHID"), -1)
+            if bid_acc < 0:
+                bid_acc = doc.integer(doc.object_get(attrs, "_FEATURE_ID_0"), -1)
+            if bid_acc < 0 or bid_acc >= doc.array_size(acc_arr):
+                continue
+            var acc = doc.at(acc_arr, bid_acc)
+            var bv_idx = doc.integer(doc.object_get(acc, "bufferView"), -1)
+            var cnt = doc.integer(doc.object_get(acc, "count"), 0)
+            var comp = doc.integer(doc.object_get(acc, "componentType"), 5126)
+            var acc_off = doc.integer(doc.object_get(acc, "byteOffset"), 0)
+            if bv_idx < 0 or bv_idx >= doc.array_size(bv_arr) or cnt <= 0:
+                continue
+            var bv = doc.at(bv_arr, bv_idx)
+            var bv_off = doc.integer(doc.object_get(bv, "byteOffset"), 0)
+            var stride = doc.integer(doc.object_get(bv, "byteStride"), 0)
+            var elem_sz = 4
+            if comp == 5121:  # UNSIGNED_BYTE
+                elem_sz = 1
+            elif comp == 5123:  # UNSIGNED_SHORT
+                elem_sz = 2
+            var step = stride if stride >= elem_sz else elem_sz
+            var base = bin_off + bv_off + acc_off
+            for k in range(cnt):
+                var pos = base + k * step
+                if pos + elem_sz > bin_off + bin_len or pos + elem_sz > len(glb_bytes):
+                    break
+                if comp == 5121:
+                    out.append(Int(glb_bytes[pos]))
+                elif comp == 5123:
+                    out.append(_read_u16_le_gis(glb_bytes, pos))
+                elif comp == 5125:  # UNSIGNED_INT
+                    out.append(_read_u32_le(glb_bytes, pos))
+                else:  # FLOAT
+                    out.append(Int(_read_f32_le_gis(glb_bytes, pos) + Float32(0.5)))
+    return out^
+
+
+def parse_b3dm_with_metadata_origin(
+    data: List[UInt8],
+    use_explicit_origin: Bool,
+    origin_lat: Float64,
+    origin_lon: Float64,
+    origin_alt: Float64,
+    source_path: String = "tile.b3dm",
+) -> Tuple[Bool, NativeModel, TileBatchMetadata, Bool]:
+    """Unwraps `.b3dm`, decodes `.glb`, extracts `_BATCHID` per-vertex IDs & Batch Table / `EXT_structural_metadata`."""
+    var r = _parse_b3dm_glb_payload_impl(data, source_path, use_explicit_origin, origin_lat, origin_lon, origin_alt)
+    var meta = TileBatchMetadata()
+    if not r[0]:
+        return (False, NativeModel(), meta^, False)
+    var ft_json_len = _read_u32_le(data, 12)
+    var ft_bin_len = _read_u32_le(data, 16)
+    var bt_json_len = _read_u32_le(data, 20)
+    var bt_bin_len = _read_u32_le(data, 24)
+    var glb_off = 28 + ft_json_len + ft_bin_len + bt_json_len + bt_bin_len
+    var glb_slice = List[UInt8](capacity=max(0, len(data) - glb_off))
+    for i in range(glb_off, len(data)):
+        glb_slice.append(data[i])
+
+    meta = TileBatchMetadata.parse_from_json(r[3])
+    meta.vertex_batch_ids = extract_glb_batch_ids(glb_slice)
+    return (True, r[1].copy(), meta^, r[4])
+
+
+def parse_b3dm_with_metadata(
+    data: List[UInt8],
+    source_path: String = "tile.b3dm",
+) -> Tuple[Bool, NativeModel, TileBatchMetadata, Bool]:
+    """Unwraps `.b3dm` and returns `(ok, model, batch_metadata, applied_rtc)`."""
+    return parse_b3dm_with_metadata_origin(data, False, 0.0, 0.0, 0.0, source_path)
+
+
+# ---------------------------------------------------------------------------
+# 6D. OGC 3D Tiles `.i3dm` (Instanced), `.pnts` (Point Cloud) & `.cmpt` (Composite)
+# ---------------------------------------------------------------------------
+
+
+@fieldwise_init
+struct I3dmInstance(Copyable, ImplicitlyCopyable, Movable):
+    var position: Vec3
+    var scale: Vec3
+    var batch_id: Int
+
+
+struct PntsCloud(Copyable, Movable):
+    """Decoded OGC 3D Tiles `.pnts` point cloud payload with retained colors & `_BATCHID`."""
+
+    var positions: List[Float32]
+    var colors: List[UInt8]
+    var batch_ids: List[Int]
+    var point_count: Int
+    var rtc_center: Vec3
+
+    def __init__(out self):
+        self.positions = List[Float32]()
+        self.colors = List[UInt8]()
+        self.batch_ids = List[Int]()
+        self.point_count = 0
+        self.rtc_center = Vec3()
+
+    def to_native_mesh(self, point_radius: Float32 = Float32(0.25)) -> NativeMesh:
+        """Converts points into compact octahedron splat geometry for hardware rendering."""
+        var mb = MeshBuilder()
+        var r = max(Float32(0.02), point_radius)
+        var lim = min(self.point_count, 4096)
+        for i in range(lim):
+            var px = self.positions[i * 3] + self.rtc_center.x
+            var py = self.positions[i * 3 + 1] + self.rtc_center.y
+            var pz = self.positions[i * 3 + 2] + self.rtc_center.z
+            var col = UInt32(0xFFDDE6F0)
+            if len(self.colors) >= (i + 1) * 4:
+                col = (
+                    (UInt32(self.colors[i * 4 + 3]) << 24)
+                    | (UInt32(self.colors[i * 4]) << 16)
+                    | (UInt32(self.colors[i * 4 + 1]) << 8)
+                    | UInt32(self.colors[i * 4 + 2])
+                )
+            var v0 = mb.add_vertex(Vec3(px - r, py, pz), Vec3(-1.0, 0.0, 0.0), 0.0, 0.0, color=col)
+            var v1 = mb.add_vertex(Vec3(px + r, py, pz), Vec3(1.0, 0.0, 0.0), 1.0, 0.0, color=col)
+            var v2 = mb.add_vertex(Vec3(px, py + r, pz), Vec3(0.0, 1.0, 0.0), 0.5, 1.0, color=col)
+            var v3 = mb.add_vertex(Vec3(px, py, pz + r), Vec3(0.0, 0.0, 1.0), 0.5, 0.5, color=col)
+            mb.add_tri(v0, v1, v2)
+            mb.add_tri(v1, v3, v2)
+            mb.add_tri(v3, v0, v2)
+        var m = mb^.finish()
+        m.ensure_bounds()
+        return m^
+
+
+def parse_i3dm_payload(
+    data: List[UInt8],
+    source_path: String = "tile.i3dm",
+) -> Tuple[Bool, NativeModel, List[I3dmInstance], TileBatchMetadata]:
+    """Parses an OGC 3D Tiles `.i3dm` (Instanced 3D Model) tile with embedded GLB & Batch Table."""
+    var empty_m = NativeModel()
+    var insts = List[I3dmInstance]()
+    var meta = TileBatchMetadata()
+    if len(data) < 32:
+        return (False, empty_m^, insts^, meta^)
+    if data[0] != 105 or data[1] != 51 or data[2] != 100 or data[3] != 109:  # "i3dm"
+        return (False, empty_m^, insts^, meta^)
+    var ver = _read_u32_le(data, 4)
+    var byte_len = _read_u32_le(data, 8)
+    var ft_json_len = _read_u32_le(data, 12)
+    var ft_bin_len = _read_u32_le(data, 16)
+    var bt_json_len = _read_u32_le(data, 20)
+    var bt_bin_len = _read_u32_le(data, 24)
+    var gltf_fmt = _read_u32_le(data, 28)
+    if ver != 1 or byte_len > len(data):
+        return (False, empty_m^, insts^, meta^)
+    var ft_bin_off = 32 + ft_json_len
+    var bt_json_off = ft_bin_off + ft_bin_len
+    var glb_off = bt_json_off + bt_json_len + bt_bin_len
+    if glb_off > len(data):
+        return (False, empty_m^, insts^, meta^)
+
+    var ft_bytes = List[UInt8](capacity=ft_json_len)
+    for i in range(ft_json_len):
+        ft_bytes.append(data[32 + i])
+    var ft_doc = parse_json(ft_bytes)
+    var count = ft_doc.integer(ft_doc.object_get(ft_doc.root, "INSTANCES_LENGTH"), 0) if ft_doc.valid else 0
+
+    var pos_off = -1
+    var scale_off = -1
+    if ft_doc.valid:
+        var po = ft_doc.object_get(ft_doc.root, "POSITION")
+        if po >= 0:
+            pos_off = ft_doc.integer(ft_doc.object_get(po, "byteOffset"), -1)
+        var so = ft_doc.object_get(ft_doc.root, "SCALE")
+        if so >= 0:
+            scale_off = ft_doc.integer(ft_doc.object_get(so, "byteOffset"), -1)
+
+    for i in range(max(0, count)):
+        var p = Vec3()
+        if pos_off >= 0 and ft_bin_off + pos_off + (i + 1) * 12 <= bt_json_off:
+            var base = ft_bin_off + pos_off + i * 12
+            p = Vec3(_read_f32_le_gis(data, base), _read_f32_le_gis(data, base + 4), _read_f32_le_gis(data, base + 8))
+        var sc = Float32(1.0)
+        if scale_off >= 0 and ft_bin_off + scale_off + (i + 1) * 4 <= bt_json_off:
+            sc = max(Float32(0.01), _read_f32_le_gis(data, ft_bin_off + scale_off + i * 4))
+        insts.append(I3dmInstance(p, Vec3(sc, sc, sc), i))
+
+    var bt_bytes = List[UInt8](capacity=bt_json_len)
+    for i in range(bt_json_len):
+        bt_bytes.append(data[bt_json_off + i])
+    meta = TileBatchMetadata.parse_from_json(String(unsafe_from_utf8=bt_bytes), count)
+
+    var mdl = NativeModel()
+    if gltf_fmt == 1 and glb_off + 12 <= len(data):
+        var glb_slice = List[UInt8](capacity=len(data) - glb_off)
+        for i in range(glb_off, len(data)):
+            glb_slice.append(data[i])
+        var parsed = parse_native_glb_with_rtc(glb_slice, source_path)
+        mdl = parsed[0].copy()
+
+    return (count > 0 or len(mdl.meshes) > 0, mdl^, insts^, meta^)
+
+
+def parse_pnts_payload(
+    data: List[UInt8],
+    source_path: String = "tile.pnts",
+) -> Tuple[Bool, PntsCloud, TileBatchMetadata]:
+    """Parses an OGC 3D Tiles `.pnts` (Point Cloud) tile retaining positions, RGB/RGBA & Batch Table."""
+    _ = source_path
+    var cloud = PntsCloud()
+    var meta = TileBatchMetadata()
+    if len(data) < 28:
+        return (False, cloud^, meta^)
+    if data[0] != 112 or data[1] != 110 or data[2] != 116 or data[3] != 115:  # "pnts"
+        return (False, cloud^, meta^)
+    var ver = _read_u32_le(data, 4)
+    var byte_len = _read_u32_le(data, 8)
+    var ft_json_len = _read_u32_le(data, 12)
+    var ft_bin_len = _read_u32_le(data, 16)
+    var bt_json_len = _read_u32_le(data, 20)
+    var bt_bin_len = _read_u32_le(data, 24)
+    if ver != 1 or byte_len > len(data) or 28 + ft_json_len + ft_bin_len + bt_json_len + bt_bin_len > len(data):
+        return (False, cloud^, meta^)
+
+    var ft_bytes = List[UInt8](capacity=ft_json_len)
+    for i in range(ft_json_len):
+        ft_bytes.append(data[28 + i])
+    var ft_doc = parse_json(ft_bytes)
+    if not ft_doc.valid:
+        return (False, cloud^, meta^)
+    var count = ft_doc.integer(ft_doc.object_get(ft_doc.root, "POINTS_LENGTH"), 0)
+    var ft_bin_off = 28 + ft_json_len
+    var bt_json_off = ft_bin_off + ft_bin_len
+
+    var pos_off = -1
+    var rgb_off = -1
+    var bid_off = -1
+    var po = ft_doc.object_get(ft_doc.root, "POSITION")
+    if po >= 0:
+        pos_off = ft_doc.integer(ft_doc.object_get(po, "byteOffset"), -1)
+    var ro = ft_doc.object_get(ft_doc.root, "RGB")
+    if ro >= 0:
+        rgb_off = ft_doc.integer(ft_doc.object_get(ro, "byteOffset"), -1)
+    var bo = ft_doc.object_get(ft_doc.root, "BATCH_ID")
+    if bo >= 0:
+        bid_off = ft_doc.integer(ft_doc.object_get(bo, "byteOffset"), -1)
+
+    cloud.point_count = max(0, count)
+    cloud.positions.reserve(cloud.point_count * 3)
+    cloud.colors.reserve(cloud.point_count * 4)
+    cloud.batch_ids.reserve(cloud.point_count)
+    for i in range(cloud.point_count):
+        if pos_off >= 0 and ft_bin_off + pos_off + (i + 1) * 12 <= bt_json_off:
+            var base = ft_bin_off + pos_off + i * 12
+            cloud.positions.append(_read_f32_le_gis(data, base))
+            cloud.positions.append(_read_f32_le_gis(data, base + 4))
+            cloud.positions.append(_read_f32_le_gis(data, base + 8))
+        else:
+            cloud.positions.append(Float32(0.0)); cloud.positions.append(Float32(0.0)); cloud.positions.append(Float32(0.0))
+        if rgb_off >= 0 and ft_bin_off + rgb_off + (i + 1) * 3 <= bt_json_off:
+            var rb = ft_bin_off + rgb_off + i * 3
+            cloud.colors.append(data[rb]); cloud.colors.append(data[rb + 1]); cloud.colors.append(data[rb + 2]); cloud.colors.append(UInt8(255))
+        else:
+            cloud.colors.append(UInt8(220)); cloud.colors.append(UInt8(225)); cloud.colors.append(UInt8(235)); cloud.colors.append(UInt8(255))
+        if bid_off >= 0 and ft_bin_off + bid_off + (i + 1) * 2 <= bt_json_off:
+            cloud.batch_ids.append(_read_u16_le_gis(data, ft_bin_off + bid_off + i * 2))
+        else:
+            cloud.batch_ids.append(i)
+
+    var bt_bytes = List[UInt8](capacity=bt_json_len)
+    for i in range(bt_json_len):
+        bt_bytes.append(data[bt_json_off + i])
+    meta = TileBatchMetadata.parse_from_json(String(unsafe_from_utf8=bt_bytes), cloud.point_count)
+    meta.vertex_batch_ids = cloud.batch_ids.copy()
+    return (cloud.point_count > 0, cloud^, meta^)
+
+
+def parse_cmpt_payload(
+    data: List[UInt8],
+    source_path: String = "tile.cmpt",
+) -> Tuple[Bool, List[NativeModel], List[TileBatchMetadata]]:
+    """Parses an OGC 3D Tiles `.cmpt` (Composite) tile containing nested `.b3dm`/`.i3dm`/`.pnts` payloads."""
+    var models = List[NativeModel]()
+    var metas = List[TileBatchMetadata]()
+    if len(data) < 16:
+        return (False, models^, metas^)
+    if data[0] != 99 or data[1] != 109 or data[2] != 112 or data[3] != 116:  # "cmpt"
+        return (False, models^, metas^)
+    var ver = _read_u32_le(data, 4)
+    var byte_len = _read_u32_le(data, 8)
+    var tiles_len = _read_u32_le(data, 12)
+    if ver != 1 or byte_len > len(data) or tiles_len <= 0:
+        return (False, models^, metas^)
+
+    var cursor = 16
+    for ti in range(tiles_len):
+        if cursor + 12 > byte_len:
+            break
+        var sub_len = _read_u32_le(data, cursor + 8)
+        if sub_len < 12 or cursor + sub_len > byte_len:
+            break
+        var sub = List[UInt8](capacity=sub_len)
+        for k in range(sub_len):
+            sub.append(data[cursor + k])
+        cursor += sub_len
+
+        if sub[0] == 98 and sub[1] == 51 and sub[2] == 100 and sub[3] == 109:  # b3dm
+            var r = parse_b3dm_with_metadata(sub, source_path + "#" + String(ti))
+            if r[0]:
+                models.append(r[1].copy())
+                metas.append(r[2].copy())
+        elif sub[0] == 105 and sub[1] == 51 and sub[2] == 100 and sub[3] == 109:  # i3dm
+            var r = parse_i3dm_payload(sub, source_path + "#" + String(ti))
+            if r[0]:
+                models.append(r[1].copy())
+                metas.append(r[3].copy())
+        elif sub[0] == 112 and sub[1] == 110 and sub[2] == 116 and sub[3] == 115:  # pnts
+            var r = parse_pnts_payload(sub, source_path + "#" + String(ti))
+            if r[0]:
+                var pm = NativeModel()
+                pm.meshes.append(r[1].to_native_mesh())
+                models.append(pm^)
+                metas.append(r[2].copy())
+
+    return (len(models) > 0, models^, metas^)
+
+
+# ---------------------------------------------------------------------------
+# 6E. HTTP/HTTPS Range-Fetch Request Planner for Remote 3D Tilesets
+# ---------------------------------------------------------------------------
+
+
+struct HttpRangeRequest(Copyable, Movable):
+    """Prioritized HTTP/1.1 or HTTP/2 `Range` request descriptor for remote OGC 3D Tiles streaming."""
+
+    var url: String
+    var host: String
+    var path: String
+    var is_https: Bool
+    var byte_start: Int
+    var byte_end: Int
+    var node_id: Int
+    var priority_sse: Float32
+
+    def __init__(
+        out self,
+        url: String = "",
+        node_id: Int = -1,
+        priority_sse: Float32 = Float32(0.0),
+        byte_start: Int = 0,
+        byte_end: Int = -1,
+    ):
+        self.url = url
+        self.is_https = url.startswith("https://")
+        var stripped = String(url[byte=8:url.byte_length()]) if self.is_https else (
+            String(url[byte=7:url.byte_length()]) if url.startswith("http://") else url
+        )
+        var slash = stripped.find("/")
+        if slash >= 0:
+            self.host = String(stripped[byte=0:slash])
+            self.path = String(stripped[byte=slash:stripped.byte_length()])
+        else:
+            self.host = stripped
+            self.path = "/"
+        self.byte_start = max(0, byte_start)
+        self.byte_end = byte_end
+        self.node_id = node_id
+        self.priority_sse = priority_sse
+
+    def to_http_headers(self) -> String:
+        var req = "GET " + self.path + " HTTP/1.1\r\nHost: " + self.host + "\r\nAccept: application/octet-stream\r\n"
+        if self.byte_end >= self.byte_start:
+            req += "Range: bytes=" + String(self.byte_start) + "-" + String(self.byte_end) + "\r\n"
+        req += "Connection: keep-alive\r\n\r\n"
+        return req^
+
+
+def plan_3dtiles_http_requests(
+    selections: List[TilesetSelection],
+    max_requests: Int = 8,
+    chunk_byte_limit: Int = 0,
+) -> List[HttpRangeRequest]:
+    """Plans prioritized HTTP/HTTPS (optional byte-range) fetch requests for remote 3D Tiles URIs."""
+    var out = List[HttpRangeRequest]()
+    var cap = max(1, max_requests)
+    for i in range(len(selections)):
+        if len(out) >= cap:
+            break
+        ref sel = selections[i]
+        if sel.resolved_uri.startswith("http://") or sel.resolved_uri.startswith("https://"):
+            var b_end = (chunk_byte_limit - 1) if chunk_byte_limit > 0 else -1
+            out.append(HttpRangeRequest(sel.resolved_uri, sel.node_id, sel.sse_px, 0, b_end))
+    return out^
+

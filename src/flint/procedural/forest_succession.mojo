@@ -10,9 +10,10 @@
     crown-derived forest-floor blend mask ready for `octa_impostor` & `biome_scatter`.
 """
 from std.collections import List
-from std.math import cos, floor, max, min, sin, sqrt
+from std.math import cos, exp, floor, max, min, sin, sqrt
 
 from flint.core.math import Vec3
+from flint.procedural.botany import species_profile_for_biome_role
 from flint.procedural.fluvial_erosion import ErodedTerrain
 
 
@@ -88,7 +89,6 @@ def biome_preset_by_name(name: String) -> BiomePreset:
     return BiomePreset("temperate", 0.82, 0.88, 10.0, 1.05, 0.72, 0.55, 0.55)
 
 
-@fieldwise_init
 struct PlantInstance(Copyable, ImplicitlyCopyable, Movable):
     var x: Float32
     var y: Float32
@@ -98,6 +98,38 @@ struct PlantInstance(Copyable, ImplicitlyCopyable, Movable):
     var species_role: Int
     var generation: Int
     var lod_state: Int
+    var age_years: Float32
+    var canopy_radius: Float32
+    var light_exposure: Float32
+    var species_id: Int
+
+    def __init__(
+        out self,
+        x: Float32,
+        y: Float32,
+        z: Float32,
+        scale: Float32,
+        yaw_rad: Float32,
+        species_role: Int,
+        generation: Int,
+        lod_state: Int,
+        age_years: Float32 = Float32(10.0),
+        canopy_radius: Float32 = Float32(2.5),
+        light_exposure: Float32 = Float32(1.0),
+        species_id: Int = 0,
+    ):
+        self.x = x
+        self.y = y
+        self.z = z
+        self.scale = scale
+        self.yaw_rad = yaw_rad
+        self.species_role = species_role
+        self.generation = generation
+        self.lod_state = lod_state
+        self.age_years = age_years
+        self.canopy_radius = canopy_radius
+        self.light_exposure = light_exposure
+        self.species_id = species_id
 
 
 struct ForestSuccessionResult(Copyable, Movable):
@@ -107,6 +139,8 @@ struct ForestSuccessionResult(Copyable, Movable):
     var role_riparian_count: Int
     var role_pioneer_count: Int
     var role_understory_count: Int
+    var mortality_count: Int
+    var decades_simulated: Int
     var canopy_cover_ratio: Float32
     var crown_mask_dim: Int
     var crown_density_mask: List[Float32]
@@ -118,6 +152,8 @@ struct ForestSuccessionResult(Copyable, Movable):
         self.role_riparian_count = 0
         self.role_pioneer_count = 0
         self.role_understory_count = 0
+        self.mortality_count = 0
+        self.decades_simulated = 0
         self.canopy_cover_ratio = Float32(0.0)
         self.crown_mask_dim = max(8, mask_dim)
         self.crown_density_mask = List[Float32](length=self.crown_mask_dim * self.crown_mask_dim, fill=Float32(0.0))
@@ -171,9 +207,11 @@ def _too_close(
     grid_dim: Int,
     buckets: List[List[Int]],
     plants: List[PlantInstance],
+    ox: Float32 = Float32(0.0),
+    oz: Float32 = Float32(0.0),
 ) -> Bool:
-    var cx = max(0, min(grid_dim - 1, Int(floor(wx / cell_sz))))
-    var cz = max(0, min(grid_dim - 1, Int(floor(wz / cell_sz))))
+    var cx = max(0, min(grid_dim - 1, Int(floor((wx - ox) / cell_sz))))
+    var cz = max(0, min(grid_dim - 1, Int(floor((wz - oz) / cell_sz))))
     var min_d2 = min_sp * min_sp
     for dz in range(-1, 2):
         var nz = cz + dz
@@ -193,93 +231,290 @@ def _too_close(
     return False
 
 
-def simulate_forest_succession(
-    terrain: ErodedTerrain,
-    biome_name: String = "temperate",
-    generations: Int = 4,
-    max_plants: Int = 1500,
-    seed: UInt32 = 42,
-) -> ForestSuccessionResult:
-    """Runs multi-generation ecological seed dispersal & succession on eroded terrain."""
-    var preset = biome_preset_by_name(biome_name)
-    var res = ForestSuccessionResult(preset.name, 32)
-    var ws = max(Float32(10.0), terrain.world_size_m)
-    var max_h = max(Float32(1.0), terrain.max_elevation_m)
-    var treeline_m = max_h * preset.treeline_frac
-    var rng = seed if seed != 0 else UInt32(1)
+def _accumulate_canopy_lai(
+    plants: List[PlantInstance],
+    alive: List[Bool],
+    ox: Float32,
+    oz: Float32,
+    ws_x: Float32,
+    ws_z: Float32,
+    md: Int,
+    mut lai_grid: List[Float32],
+):
+    """Rasterizes living tree crowns onto a `(md x md)` leaf-area-index (LAI) shade grid."""
+    for i in range(md * md):
+        lai_grid[i] = Float32(0.0)
+    var inv_x = Float32(md) / max(Float32(1.0), ws_x)
+    var inv_z = Float32(md) / max(Float32(1.0), ws_z)
+    var cell_m = max(ws_x, ws_z) / Float32(md)
+    for i in range(len(plants)):
+        if not alive[i]:
+            continue
+        ref p = plants[i]
+        var cx = Int(floor((p.x - ox) * inv_x))
+        var cz = Int(floor((p.z - oz) * inv_z))
+        var r_cells = max(0, min(3, Int(floor(p.canopy_radius / max(Float32(1.0), cell_m)))))
+        var crown_lai = Float32(0.55) * p.scale * (Float32(0.5) if p.species_role == ROLE_UNDERSTORY else Float32(1.15))
+        for dz in range(-r_cells, r_cells + 1):
+            var gz = cz + dz
+            if gz < 0 or gz >= md:
+                continue
+            for dx in range(-r_cells, r_cells + 1):
+                var gx = cx + dx
+                if gx < 0 or gx >= md:
+                    continue
+                var falloff = Float32(1.0) / (Float32(1.0) + Float32(dx * dx + dz * dz))
+                lai_grid[gz * md + gx] += crown_lai * falloff
 
-    var sp_cell = max(Float32(4.0), preset.min_spacing_m)
-    var gdim = max(8, min(96, Int(ws / sp_cell) + 1))
+
+@always_inline
+def _beer_lambert_light(
+    lai_grid: List[Float32],
+    md: Int,
+    wx: Float32,
+    wz: Float32,
+    ox: Float32,
+    oz: Float32,
+    ws_x: Float32,
+    ws_z: Float32,
+) -> Float32:
+    """Computes Beer-Lambert canopy light transmittance `I = exp(-0.75 * LAI)` in `(0, 1]`."""
+    var mx = max(0, min(md - 1, Int(floor((wx - ox) / max(Float32(1.0), ws_x) * Float32(md)))))
+    var mz = max(0, min(md - 1, Int(floor((wz - oz) / max(Float32(1.0), ws_z) * Float32(md)))))
+    return exp(Float32(-0.75) * lai_grid[mz * md + mx])
+
+
+def _run_competitive_succession_core(
+    biome_name: String,
+    generations: Int,
+    max_plants: Int,
+    seed: UInt32,
+    ox: Float32,
+    oz: Float32,
+    ws_x: Float32,
+    ws_z: Float32,
+    min_h: Float32,
+    max_h: Float32,
+    # Grid samplers (either ErodedTerrain or arbitrary heightfield)
+    grid_nx: Int,
+    grid_nz: Int,
+    cell_m: Float32,
+    heights: List[Float32],
+    moisture_grid: List[Float32],
+) -> ForestSuccessionResult:
+    """Core multi-decade competitive light-competition & self-thinning ecology solver."""
+    var preset = biome_preset_by_name(biome_name)
+    var md = 48
+    var res = ForestSuccessionResult(preset.name, md)
+    var rng = seed if seed != 0 else UInt32(1)
+    var h_span = max(Float32(1.0), max_h - min_h)
+    var treeline_m = min_h + h_span * preset.treeline_frac
+    var floor_m = min_h + Float32(0.005) * h_span
+
+    # Pre-fetch physiological parameters from BotanySpeciesProfile for all 4 roles
+    var prof_climax = species_profile_for_biome_role(preset.name, ROLE_CLIMAX)
+    var prof_riparian = species_profile_for_biome_role(preset.name, ROLE_RIPARIAN)
+    var prof_pioneer = species_profile_for_biome_role(preset.name, ROLE_PIONEER)
+    var prof_under = species_profile_for_biome_role(preset.name, ROLE_UNDERSTORY)
+
+    var sp_cell = max(Float32(3.0), preset.min_spacing_m)
+    var gdim = max(8, min(96, Int(max(ws_x, ws_z) / sp_cell) + 1))
     var buckets = List[List[Int]](capacity=gdim * gdim)
     for _ in range(gdim * gdim):
         buckets.append(List[Int]())
 
-    # Generation 0: Initial pioneer & riparian seed colonization
-    var init_trials = max(60, max_plants // 3)
+    var raw_plants = List[PlantInstance]()
+    var alive = List[Bool]()
+    var lai_grid = List[Float32](length=md * md, fill=Float32(0.0))
+
+    # Inline terrain sampler helper values
+    var inv_cm = Float32(1.0) / max(Float32(1.0e-3), cell_m)
+
+    # Generation 0 (Decade 0): Pioneer & riparian colonization on open sunlit terrain
+    var init_trials = max(80, max_plants // 2)
     for _ in range(init_trials):
-        if len(res.plants) >= max_plants:
+        if len(raw_plants) >= max_plants:
             break
-        var wx = _rng_next(rng) * ws
-        var wz = _rng_next(rng) * ws
-        var tp = _sample_terrain_props(terrain, wx, wz)
-        var h = tp[0]; var sl = tp[1]; var rip = tp[2]
-        if h <= Float32(2.0) or h > treeline_m or sl > preset.max_slope:
+        var wx = ox + _rng_next(rng) * ws_x
+        var wz = oz + _rng_next(rng) * ws_z
+        var gx = max(0, min(grid_nx - 1, Int(floor((wx - ox) * inv_cm))))
+        var gz = max(0, min(grid_nz - 1, Int(floor((wz - oz) * inv_cm))))
+        var idx_g = gz * grid_nx + gx
+        var h = heights[idx_g]
+        var hl = heights[gz * grid_nx + max(0, gx - 1)]
+        var hr = heights[gz * grid_nx + min(grid_nx - 1, gx + 1)]
+        var hd = heights[max(0, gz - 1) * grid_nx + gx]
+        var hu = heights[min(grid_nz - 1, gz + 1) * grid_nx + gx]
+        var dhx = (hr - hl) * (Float32(0.5) * inv_cm)
+        var dhz = (hu - hd) * (Float32(0.5) * inv_cm)
+        var sl = sqrt(dhx * dhx + dhz * dhz)
+        var moist = moisture_grid[idx_g]
+        if h <= floor_m or h > treeline_m or sl > preset.max_slope:
             continue
-        var prob = max(preset.forest_density * Float32(0.45), rip * preset.riparian_density)
+        var prob = max(preset.forest_density * Float32(0.50), moist * preset.riparian_density)
         if _rng_next(rng) > prob:
             continue
-        if _too_close(wx, wz, preset.min_spacing_m, sp_cell, gdim, buckets, res.plants):
+        if _too_close(wx, wz, preset.min_spacing_m * Float32(0.85), sp_cell, gdim, buckets, raw_plants, ox, oz):
             continue
-        var role = ROLE_RIPARIAN if rip > Float32(0.35) else ROLE_PIONEER
-        var sc = preset.tree_scale * (Float32(0.75) + Float32(0.55) * _rng_next(rng))
-        var idx = len(res.plants)
-        res.plants.append(PlantInstance(wx, h, wz, sc, _rng_next(rng) * Float32(6.2831853), role, 0, PLANT_LOD_IMPOSTOR))
-        var bx = max(0, min(gdim - 1, Int(floor(wx / sp_cell))))
-        var bz = max(0, min(gdim - 1, Int(floor(wz / sp_cell))))
-        buckets[bz * gdim + bx].append(idx)
+        var role = ROLE_RIPARIAN if moist > Float32(0.45) else ROLE_PIONEER
+        var age0 = Float32(8.0) + _rng_next(rng) * Float32(12.0)
+        var sc = preset.tree_scale * (Float32(0.55) + Float32(0.35) * _rng_next(rng))
+        var cr = (prof_riparian.crown_radius_at_age(age0, Float32(1.0)) if role == ROLE_RIPARIAN else prof_pioneer.crown_radius_at_age(age0, Float32(1.0))) * sc
+        var sid = prof_riparian.species_id if role == ROLE_RIPARIAN else prof_pioneer.species_id
+        var pid = len(raw_plants)
+        raw_plants.append(
+            PlantInstance(
+                wx, h, wz, sc, _rng_next(rng) * Float32(6.2831853),
+                role, 0, PLANT_LOD_IMPOSTOR, age0, cr, Float32(1.0), sid
+            )
+        )
+        alive.append(True)
+        var bx = max(0, min(gdim - 1, Int(floor((wx - ox) / sp_cell))))
+        var bz = max(0, min(gdim - 1, Int(floor((wz - oz) / sp_cell))))
+        buckets[bz * gdim + bx].append(pid)
 
-    # Generations 1..G: Seed dispersal around parent stands & climax succession
-    for gen in range(1, max(1, generations) + 1):
-        var parent_count = len(res.plants)
-        if parent_count == 0 or parent_count >= max_plants:
+    var n_gens = max(1, generations)
+    for gen in range(1, n_gens + 1):
+        # 1. Update dynamic canopy LAI shade grid from currently living individuals
+        _accumulate_canopy_lai(raw_plants, alive, ox, oz, ws_x, ws_z, md, lai_grid)
+
+        # 2. Age living trees, grow crowns, and apply Beer-Lambert competitive self-thinning mortality
+        var living_parents = List[Int]()
+        for pi in range(len(raw_plants)):
+            if not alive[pi]:
+                continue
+            var p = raw_plants[pi]
+            var light = _beer_lambert_light(lai_grid, md, p.x, p.z, ox, oz, ws_x, ws_z)
+            # Taller mature trees experience top-of-canopy light; smaller trees suffer full understory shade
+            var canopy_bonus = min(Float32(0.55), (p.age_years / Float32(90.0)) * Float32(0.45))
+            var eff_light = min(Float32(1.0), light + (canopy_bonus if p.species_role != ROLE_UNDERSTORY else Float32(0.0)))
+            var shade_tol = prof_climax.shade_tolerance
+            var max_age = prof_climax.max_age_years
+            if p.species_role == ROLE_RIPARIAN:
+                shade_tol = prof_riparian.shade_tolerance
+                max_age = prof_riparian.max_age_years
+            elif p.species_role == ROLE_PIONEER:
+                shade_tol = prof_pioneer.shade_tolerance
+                max_age = prof_pioneer.max_age_years
+            elif p.species_role == ROLE_UNDERSTORY:
+                shade_tol = prof_under.shade_tolerance
+                max_age = prof_under.max_age_years
+
+            # Light-starvation & senescence mortality: shade-intolerant pioneers thin out under closed canopy
+            var min_light_req = Float32(1.0) - shade_tol
+            if eff_light < min_light_req * Float32(0.85) or p.age_years > max_age * Float32(1.15):
+                var die_prob = Float32(0.55) if eff_light < min_light_req * Float32(0.65) else Float32(0.28)
+                if _rng_next(rng) < die_prob:
+                    alive[pi] = False
+                    res.mortality_count += 1
+                    continue
+
+            # Surviving plant grows by +10 years (1 decade) proportional to light availability
+            var new_age = p.age_years + Float32(10.0)
+            var growth_mul = Float32(1.0) + Float32(0.10) * eff_light
+            var new_scale = min(preset.tree_scale * Float32(1.65), p.scale * growth_mul)
+            var new_cr = p.canopy_radius * (Float32(1.0) + Float32(0.08) * eff_light)
+            raw_plants[pi].age_years = new_age
+            raw_plants[pi].scale = new_scale
+            raw_plants[pi].canopy_radius = new_cr
+            raw_plants[pi].light_exposure = eff_light
+            living_parents.append(pi)
+
+        # 3. Seed dispersal & niche-filtered recruitment around living parents
+        var n_par = len(living_parents)
+        if n_par == 0:
             break
-        for pi in range(parent_count):
-            if len(res.plants) >= max_plants:
+        var active_count = n_par
+        for k_par in range(n_par):
+            if active_count >= max_plants:
                 break
-            var parent = res.plants[pi]
-            # 2 dispersed seeds per parent per generation
+            var parent = raw_plants[living_parents[k_par]]
             for _ in range(2):
-                if len(res.plants) >= max_plants:
+                if active_count >= max_plants:
                     break
                 var ang = _rng_next(rng) * Float32(6.2831853)
-                var dist = preset.min_spacing_m * (Float32(1.1) + Float32(3.2) * _rng_next(rng))
+                var dist = preset.min_spacing_m * (Float32(0.95) + Float32(2.8) * _rng_next(rng))
                 var wx = parent.x + cos(ang) * dist
                 var wz = parent.z + sin(ang) * dist
-                if wx < Float32(0.0) or wx >= ws or wz < Float32(0.0) or wz >= ws:
+                if wx < ox or wx >= ox + ws_x or wz < oz or wz >= oz + ws_z:
                     continue
-                var tp = _sample_terrain_props(terrain, wx, wz)
-                var h = tp[0]; var sl = tp[1]; var rip = tp[2]
-                if h <= Float32(2.0) or h > treeline_m or sl > preset.max_slope:
+                var gx = max(0, min(grid_nx - 1, Int(floor((wx - ox) * inv_cm))))
+                var gz = max(0, min(grid_nz - 1, Int(floor((wz - oz) * inv_cm))))
+                var idx_g = gz * grid_nx + gx
+                var h = heights[idx_g]
+                var hl = heights[gz * grid_nx + max(0, gx - 1)]
+                var hr = heights[gz * grid_nx + min(grid_nx - 1, gx + 1)]
+                var hd = heights[max(0, gz - 1) * grid_nx + gx]
+                var hu = heights[min(grid_nz - 1, gz + 1) * grid_nx + gx]
+                var dhx = (hr - hl) * (Float32(0.5) * inv_cm)
+                var dhz = (hu - hd) * (Float32(0.5) * inv_cm)
+                var sl = sqrt(dhx * dhx + dhz * dhz)
+                var moist = moisture_grid[idx_g]
+                if h <= floor_m or h > treeline_m or sl > preset.max_slope:
                     continue
-                var prob = max(preset.forest_density, rip * preset.riparian_density)
+
+                var light = _beer_lambert_light(lai_grid, md, wx, wz, ox, oz, ws_x, ws_z)
+                var prob = max(preset.forest_density, moist * preset.riparian_density)
                 if _rng_next(rng) > prob:
                     continue
-                var is_under = _rng_next(rng) < preset.understory_density * Float32(0.35)
-                var sp_req = preset.min_spacing_m * (Float32(0.45) if is_under else Float32(1.0))
-                if _too_close(wx, wz, sp_req, sp_cell, gdim, buckets, res.plants):
-                    continue
-                var role = ROLE_UNDERSTORY if is_under else (ROLE_RIPARIAN if rip > Float32(0.45) else (ROLE_CLIMAX if gen >= 2 else ROLE_PIONEER))
-                var sc = preset.tree_scale * (Float32(0.35) if is_under else (Float32(0.8) + Float32(0.6) * _rng_next(rng)))
-                var idx = len(res.plants)
-                res.plants.append(PlantInstance(wx, h, wz, sc, _rng_next(rng) * Float32(6.2831853), role, gen, PLANT_LOD_IMPOSTOR))
-                var bx = max(0, min(gdim - 1, Int(floor(wx / sp_cell))))
-                var bz = max(0, min(gdim - 1, Int(floor(wz / sp_cell))))
-                buckets[bz * gdim + bx].append(idx)
 
-    # Tally role counts and accumulate crown-derived forest-floor blend mask
-    var md = res.crown_mask_dim
-    for i in range(len(res.plants)):
-        ref p = res.plants[i]
+                # Ecological niche selection driven by light & moisture:
+                # - Wet riverbanks -> riparian
+                # - Deep canopy shade (`light < 0.55`) -> shade-tolerant climax or understory
+                # - Open sunlit gap (`light >= 0.72`) -> pioneer (or climax in late succession)
+                var role = ROLE_PIONEER
+                if moist > Float32(0.48):
+                    role = ROLE_RIPARIAN
+                elif light < Float32(0.52):
+                    if _rng_next(rng) < preset.understory_density * Float32(0.55):
+                        role = ROLE_UNDERSTORY
+                    else:
+                        role = ROLE_CLIMAX
+                elif gen >= 2 and light < Float32(0.82):
+                    role = ROLE_CLIMAX
+                elif _rng_next(rng) < preset.understory_density * Float32(0.25):
+                    role = ROLE_UNDERSTORY
+
+                var is_under = role == ROLE_UNDERSTORY
+                var sp_req = preset.min_spacing_m * (Float32(0.45) if is_under else Float32(0.95))
+                if _too_close(wx, wz, sp_req, sp_cell, gdim, buckets, raw_plants, ox, oz):
+                    continue
+
+                var age_init = Float32(6.0) + _rng_next(rng) * Float32(10.0)
+                var sc = preset.tree_scale * (
+                    Float32(0.38) if is_under else (Float32(0.65) + Float32(0.55) * _rng_next(rng))
+                )
+                var sid = prof_climax.species_id
+                var cr = prof_climax.crown_radius_at_age(age_init, light) * sc
+                if role == ROLE_RIPARIAN:
+                    sid = prof_riparian.species_id
+                    cr = prof_riparian.crown_radius_at_age(age_init, light) * sc
+                elif role == ROLE_PIONEER:
+                    sid = prof_pioneer.species_id
+                    cr = prof_pioneer.crown_radius_at_age(age_init, light) * sc
+                elif role == ROLE_UNDERSTORY:
+                    sid = prof_under.species_id
+                    cr = prof_under.crown_radius_at_age(age_init, light) * sc
+
+                var pid = len(raw_plants)
+                raw_plants.append(
+                    PlantInstance(
+                        wx, h, wz, sc, _rng_next(rng) * Float32(6.2831853),
+                        role, gen, PLANT_LOD_IMPOSTOR, age_init, cr, light, sid
+                    )
+                )
+                alive.append(True)
+                var bx = max(0, min(gdim - 1, Int(floor((wx - ox) / sp_cell))))
+                var bz = max(0, min(gdim - 1, Int(floor((wz - oz) / sp_cell))))
+                buckets[bz * gdim + bx].append(pid)
+                active_count += 1
+
+    # Compact surviving plants, recompute final crown mask & role counts
+    for i in range(len(raw_plants)):
+        if not alive[i]:
+            continue
+        var p = raw_plants[i]
+        res.plants.append(p)
         if p.species_role == ROLE_CLIMAX:
             res.role_climax_count += 1
         elif p.species_role == ROLE_RIPARIAN:
@@ -288,15 +523,114 @@ def simulate_forest_succession(
             res.role_pioneer_count += 1
         else:
             res.role_understory_count += 1
-        var mx = max(0, min(md - 1, Int(floor(p.x / ws * Float32(md)))))
-        var mz = max(0, min(md - 1, Int(floor(p.z / ws * Float32(md)))))
-        res.crown_density_mask[mz * md + mx] = min(Float32(1.0), res.crown_density_mask[mz * md + mx] + Float32(0.25) * p.scale)
 
+    res.decades_simulated = n_gens
+    var final_alive = List[Bool](length=len(res.plants), fill=True)
+    _accumulate_canopy_lai(res.plants, final_alive, ox, oz, ws_x, ws_z, md, res.crown_density_mask)
     var cov_sum = Float32(0.0)
     for i in range(md * md):
-        cov_sum += res.crown_density_mask[i]
+        var c_frac = Float32(1.0) - exp(Float32(-0.85) * res.crown_density_mask[i])
+        res.crown_density_mask[i] = c_frac
+        cov_sum += c_frac
     res.canopy_cover_ratio = cov_sum / Float32(md * md)
     return res^
+
+
+def simulate_forest_succession(
+    terrain: ErodedTerrain,
+    biome_name: String = "temperate",
+    generations: Int = 4,
+    max_plants: Int = 1500,
+    seed: UInt32 = 42,
+) -> ForestSuccessionResult:
+    """Runs multi-decade competitive light-competition & self-thinning succession on `ErodedTerrain`."""
+    var gn = terrain.grid_n
+    var ws = max(Float32(10.0), terrain.world_size_m)
+    var moisture = List[Float32](length=gn * gn, fill=Float32(0.25))
+    # Derive soil moisture from river-bank proximity + drainage area
+    for gz in range(gn):
+        for gx in range(gn):
+            var best_d2 = Float32(100.0)
+            for dz in range(-2, 3):
+                var nz = gz + dz
+                if nz < 0 or nz >= gn:
+                    continue
+                for dx in range(-2, 3):
+                    var nx = gx + dx
+                    if nx < 0 or nx >= gn:
+                        continue
+                    if terrain.river_mask[nz * gn + nx]:
+                        var d2 = Float32(dx * dx + dz * dz)
+                        if d2 < best_d2:
+                            best_d2 = d2
+            var rip = max(Float32(0.0), Float32(1.0) - sqrt(best_d2) / Float32(3.0)) if best_d2 < Float32(10.0) else Float32(0.0)
+            moisture[gz * gn + gx] = max(Float32(0.18), rip)
+
+    return _run_competitive_succession_core(
+        biome_name,
+        generations,
+        max_plants,
+        seed,
+        Float32(0.0),
+        Float32(0.0),
+        ws,
+        ws,
+        Float32(0.0),
+        max(Float32(1.0), terrain.max_elevation_m),
+        gn,
+        gn,
+        terrain.cell_size_m,
+        terrain.heights,
+        moisture,
+    )
+
+
+def simulate_competitive_succession_on_heightfield(
+    heights: List[Float32],
+    wetness: List[Float32],
+    nx: Int,
+    nz: Int,
+    cell_size: Float32,
+    origin: Vec3 = Vec3(),
+    biome_name: String = "temperate",
+    generations: Int = 5,
+    max_plants: Int = 800,
+    seed: UInt32 = 42,
+) -> ForestSuccessionResult:
+    """Runs competitive multi-decade forest succession directly on any `(nx x nz)` heightfield."""
+    var n2 = nx * nz
+    if nx < 2 or nz < 2 or len(heights) < n2:
+        return ForestSuccessionResult(biome_name, 32)
+    var lo = heights[0]
+    var hi = heights[0]
+    for i in range(n2):
+        if heights[i] < lo:
+            lo = heights[i]
+        if heights[i] > hi:
+            hi = heights[i]
+    var moist = List[Float32](length=n2, fill=Float32(0.35))
+    if len(wetness) >= n2:
+        for i in range(n2):
+            moist[i] = max(Float32(0.05), min(Float32(1.0), wetness[i]))
+    var ws_x = Float32(nx - 1) * max(Float32(0.1), cell_size)
+    var ws_z = Float32(nz - 1) * max(Float32(0.1), cell_size)
+    return _run_competitive_succession_core(
+        biome_name,
+        generations,
+        max_plants,
+        seed,
+        origin.x,
+        origin.z,
+        ws_x,
+        ws_z,
+        lo - Float32(1.0),
+        max(lo + Float32(1.0), hi),
+        nx,
+        nz,
+        cell_size,
+        heights,
+        moist,
+    )
 
 
 def classify_forest_lods(

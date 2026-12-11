@@ -23,10 +23,15 @@ from flint.procedural.noise import fbm2d, ridged2d
 from flint.procedural.loft_bevel import sweep_profile_rmf_banked
 from flint.procedural.biome_scatter import BiomeExclusionZone
 from flint.procedural.shapes import merge
+from flint.procedural.geology import StrataColumn
+from flint.procedural.fluvial_erosion import apply_fluvial_erosion_inplace
 from flint.physics.shapes_v5 import HeightfieldCollider
 
 comptime SPLINE_KIND_ROAD: Int = 0
 comptime SPLINE_KIND_RIVER: Int = 1
+
+comptime PAGED_TILE_CORE_DEFAULT: Int = 128
+comptime PAGED_TILE_HALO_DEFAULT: Int = 2
 
 comptime _DEG_TO_RAD: Float32 = 0.01745329252
 
@@ -941,3 +946,874 @@ struct SplineNetworkGraph(Copyable, Movable):
         terrain.compute_splat_weights_u24()
         res.heightfield = terrain.to_heightfield_collider()
         return res^
+
+
+# ---------------------------------------------------------------------------
+# Halo-Tiled CDLOD PagedTerrainAtlas & Cross-Border Erosion / Strata (#77)
+# ---------------------------------------------------------------------------
+
+
+@fieldwise_init
+struct CdlodNode(Copyable, ImplicitlyCopyable, Movable):
+    """Selected CDLOD quadtree node with smooth morph weight for crack-free terrain LOD."""
+
+    var tile_x: Int
+    var tile_z: Int
+    var span_tiles: Int
+    var lod_level: Int
+    var morph_factor: Float32
+    var min_x: Float32
+    var min_y: Float32
+    var min_z: Float32
+    var max_x: Float32
+    var max_y: Float32
+    var max_z: Float32
+    var distance_m: Float32
+
+
+struct PagedTerrainTile(Copyable, Movable):
+    """Single `core_size x core_size` quad terrain tile with `halo`-texel ghost borders.
+
+    Buffer dimensions are `stride x stride` where `stride = core_size + 2 * halo + 1`,
+    so `cx in [0..core_size]` spans the exact `core_size` quads of the tile and adjacent
+    tiles share `cx = core_size` <-> `cx = 0` with `halo` overlap rings on all 4 sides.
+    """
+
+    var tx: Int
+    var tz: Int
+    var core_size: Int
+    var halo: Int
+    var stride: Int
+    var cell_size: Float32
+    var origin: Vec3
+    var heights: List[Float32]
+    var bedrock: List[Float32]
+    var sediment: List[Float32]
+    var hardness: List[Float32]
+    var flow_accumulation: List[Float32]
+    var wetness: List[Float32]
+    var splat_u24: List[UInt32]
+    var min_y: Float32
+    var max_y: Float32
+    var dirty: Bool
+
+    def __init__(
+        out self,
+        tx: Int,
+        tz: Int,
+        core_size: Int = PAGED_TILE_CORE_DEFAULT,
+        halo: Int = PAGED_TILE_HALO_DEFAULT,
+        cell_size: Float32 = Float32(4.0),
+        world_origin: Vec3 = Vec3(),
+    ):
+        var safe_core = max(8, core_size)
+        var safe_halo = max(1, min(16, halo))
+        var st = safe_core + 2 * safe_halo + 1
+        var n = st * st
+        var cs = _clamp_f32(cell_size, Float32(0.1), Float32(1000.0), Float32(4.0))
+        self.tx = tx
+        self.tz = tz
+        self.core_size = safe_core
+        self.halo = safe_halo
+        self.stride = st
+        self.cell_size = cs
+        self.origin = Vec3(
+            world_origin.x + Float32(tx * safe_core) * cs,
+            world_origin.y,
+            world_origin.z + Float32(tz * safe_core) * cs,
+        )
+        self.heights = List[Float32](length=n, fill=Float32(0.0))
+        self.bedrock = List[Float32](length=n, fill=Float32(0.0))
+        self.sediment = List[Float32](length=n, fill=Float32(0.0))
+        self.hardness = List[Float32](length=n, fill=Float32(0.55))
+        self.flow_accumulation = List[Float32](length=n, fill=Float32(0.0))
+        self.wetness = List[Float32](length=n, fill=Float32(0.0))
+        self.splat_u24 = List[UInt32](length=n, fill=UInt32(0))
+        self.min_y = Float32(0.0)
+        self.max_y = Float32(0.0)
+        self.dirty = True
+
+    @always_inline
+    def buf_idx(self, bx: Int, bz: Int) -> Int:
+        var cx = max(0, min(self.stride - 1, bx))
+        var cz = max(0, min(self.stride - 1, bz))
+        return cz * self.stride + cx
+
+    @always_inline
+    def core_idx(self, cx: Int, cz: Int) -> Int:
+        return self.buf_idx(cx + self.halo, cz + self.halo)
+
+    @always_inline
+    def world_x(self, cx: Int) -> Float32:
+        return self.origin.x + Float32(cx) * self.cell_size
+
+    @always_inline
+    def world_z(self, cz: Int) -> Float32:
+        return self.origin.z + Float32(cz) * self.cell_size
+
+    def update_bounds(mut self):
+        var lo = Float32(1.0e9)
+        var hi = Float32(-1.0e9)
+        for cz in range(self.core_size + 1):
+            for cx in range(self.core_size + 1):
+                var h = self.heights[self.core_idx(cx, cz)]
+                if h < lo:
+                    lo = h
+                if h > hi:
+                    hi = h
+        if lo > hi:
+            lo = Float32(0.0)
+            hi = Float32(0.0)
+        self.min_y = lo
+        self.max_y = hi
+        self.dirty = False
+
+    def compute_splat_weights_u24(mut self):
+        var inv_2cs = Float32(0.5) / self.cell_size
+        for bz in range(self.stride):
+            var zm = max(0, bz - 1)
+            var zp = min(self.stride - 1, bz + 1)
+            for bx in range(self.stride):
+                var xm = max(0, bx - 1)
+                var xp = min(self.stride - 1, bx + 1)
+                var i = bz * self.stride + bx
+                var dhdx = (self.heights[bz * self.stride + xp] - self.heights[bz * self.stride + xm]) * inv_2cs
+                var dhdz = (self.heights[zp * self.stride + bx] - self.heights[zm * self.stride + bx]) * inv_2cs
+                var slope = sqrt(dhdx * dhdx + dhdz * dhdz)
+                var hard_bias = (self.hardness[i] - Float32(0.5)) * Float32(0.25)
+                var w_rock = _smoothstep(Float32(0.32), Float32(0.92), slope + hard_bias)
+                var w_sed = min(Float32(1.0), self.sediment[i] * Float32(0.45))
+                var w_wet = min(Float32(1.0), self.wetness[i])
+                var w_grass = max(Float32(0.05), Float32(1.0) - max(w_rock, max(w_sed, w_wet)))
+                self.splat_u24[i] = _pack_u24(w_grass, w_rock, w_sed, w_wet)
+
+    def sample_height(self, wx: Float32, wz: Float32) -> Float32:
+        var fx = (wx - self.origin.x) / self.cell_size + Float32(self.halo)
+        var fz = (wz - self.origin.z) / self.cell_size + Float32(self.halo)
+        var cfx = _clamp_f32(fx, Float32(0.0), Float32(self.stride - 1) - Float32(1.0e-4), Float32(0.0))
+        var cfz = _clamp_f32(fz, Float32(0.0), Float32(self.stride - 1) - Float32(1.0e-4), Float32(0.0))
+        var x0 = Int(floor(cfx))
+        var z0 = Int(floor(cfz))
+        var x1 = min(self.stride - 1, x0 + 1)
+        var z1 = min(self.stride - 1, z0 + 1)
+        var u = cfx - Float32(x0)
+        var v = cfz - Float32(z0)
+        var h00 = self.heights[z0 * self.stride + x0]
+        var h10 = self.heights[z0 * self.stride + x1]
+        var h01 = self.heights[z1 * self.stride + x0]
+        var h11 = self.heights[z1 * self.stride + x1]
+        return (h00 + (h10 - h00) * u) * (Float32(1.0) - v) + (h01 + (h11 - h01) * u) * v
+
+    def to_terrain_field(self) -> TerrainField:
+        """Converts this tile's core `(core_size + 1) x (core_size + 1)` grid into a `TerrainField`."""
+        var dim = self.core_size + 1
+        var tf = TerrainField(dim, dim, self.cell_size, self.origin)
+        for cz in range(dim):
+            for cx in range(dim):
+                var src = self.core_idx(cx, cz)
+                var dst = cz * dim + cx
+                tf.heights[dst] = self.heights[src]
+                tf.sediment[dst] = self.sediment[src]
+                tf.flow_accumulation[dst] = self.flow_accumulation[src]
+                tf.wetness[dst] = self.wetness[src]
+                tf.splat_u24[dst] = self.splat_u24[src]
+        return tf^
+
+    def to_heightfield_collider(self, material_id: UInt16 = 0) -> HeightfieldCollider:
+        var tf = self.to_terrain_field()
+        return tf.to_heightfield_collider(material_id)
+
+    def build_lod_mesh(
+        self,
+        lod_level: Int = 0,
+        morph_factor: Float32 = Float32(0.0),
+        skirt_depth: Float32 = Float32(4.0),
+    ) -> NativeMesh:
+        """Builds a CDLOD-morphed, perimeter-skirted `NativeMesh` at `step = 1 << lod_level`.
+
+        - Odd grid samples smoothly morph toward the midpoint of their adjacent coarse
+          samples using `morph_factor in [0, 1]`, eliminating LOD popping.
+        - Vertical skirts of depth `skirt_depth` around all 4 tile edges eliminate any
+          T-junction cracks between neighboring tiles at different LODs.
+        """
+        var safe_lod = max(0, min(6, lod_level))
+        var step = 1 << safe_lod
+        while step > self.core_size and step > 1:
+            step = step >> 1
+        var morph = _clamp_f32(morph_factor, Float32(0.0), Float32(1.0), Float32(0.0))
+        var sk_d = max(Float32(0.0), skirt_depth)
+
+        var gx_count = self.core_size // step + 1
+        var gz_count = self.core_size // step + 1
+        var n_grid = gx_count * gz_count
+        var m = NativeMesh()
+        var perim_verts = 2 * gx_count + 2 * gz_count
+        m.positions.reserve((n_grid + perim_verts) * 3)
+        m.normals.reserve((n_grid + perim_verts) * 3)
+        m.texcoords.reserve((n_grid + perim_verts) * 2)
+        m.colors.reserve((n_grid + perim_verts) * 4)
+        m.ao.reserve(n_grid + perim_verts)
+
+        var inv_2cs = Float32(0.5) / self.cell_size
+        var inv_core = Float32(1.0) / Float32(max(1, self.core_size))
+        for jz in range(gz_count):
+            var cz = min(self.core_size, jz * step)
+            var bz = cz + self.halo
+            var wz = self.world_z(cz)
+            for jx in range(gx_count):
+                var cx = min(self.core_size, jx * step)
+                var bx = cx + self.halo
+                var wx = self.world_x(cx)
+                var idx = bz * self.stride + bx
+                var h = self.heights[idx]
+
+                # CDLOD geomorph: blend odd-indexed vertices toward their coarse-grid parents
+                if morph > Float32(1.0e-4):
+                    var odd_x = (jx & 1) != 0 and jx > 0 and jx < gx_count - 1
+                    var odd_z = (jz & 1) != 0 and jz > 0 and jz < gz_count - 1
+                    if odd_x and odd_z:
+                        var h00 = self.heights[self.core_idx(max(0, cx - step), max(0, cz - step))]
+                        var h11 = self.heights[self.core_idx(min(self.core_size, cx + step), min(self.core_size, cz + step))]
+                        var h_coarse = (h00 + h11) * Float32(0.5)
+                        h = h + (h_coarse - h) * morph
+                    elif odd_x:
+                        var hl = self.heights[self.core_idx(max(0, cx - step), cz)]
+                        var hr = self.heights[self.core_idx(min(self.core_size, cx + step), cz)]
+                        h = h + ((hl + hr) * Float32(0.5) - h) * morph
+                    elif odd_z:
+                        var hd = self.heights[self.core_idx(cx, max(0, cz - step))]
+                        var hu = self.heights[self.core_idx(cx, min(self.core_size, cz + step))]
+                        h = h + ((hd + hu) * Float32(0.5) - h) * morph
+
+                var dhdx = (self.heights[bz * self.stride + min(self.stride - 1, bx + 1)] - self.heights[bz * self.stride + max(0, bx - 1)]) * inv_2cs
+                var dhdz = (self.heights[min(self.stride - 1, bz + 1) * self.stride + bx] - self.heights[max(0, bz - 1) * self.stride + bx]) * inv_2cs
+                var nrm = Vec3(-dhdx, Float32(1.0), -dhdz).normalized()
+                m.positions.append(wx)
+                m.positions.append(h)
+                m.positions.append(wz)
+                m.normals.append(nrm.x)
+                m.normals.append(nrm.y)
+                m.normals.append(nrm.z)
+                m.texcoords.append(Float32(cx) * inv_core)
+                m.texcoords.append(Float32(cz) * inv_core)
+
+                var sp = self.splat_u24[idx]
+                var w_rock = Float32(sp & UInt32(0xFF)) * Float32(1.0 / 255.0)
+                var w_sed = Float32((sp >> UInt32(8)) & UInt32(0xFF)) * Float32(1.0 / 255.0)
+                var w_wet = Float32((sp >> UInt32(16)) & UInt32(0xFF)) * Float32(1.0 / 255.0)
+                var w_grass = max(Float32(0.0), Float32(1.0) - min(Float32(1.0), w_rock + w_sed + w_wet))
+                var al_r = w_grass * Float32(0.25) + w_rock * Float32(0.43) + w_sed * Float32(0.51) + w_wet * Float32(0.18)
+                var al_g = w_grass * Float32(0.37) + w_rock * Float32(0.41) + w_sed * Float32(0.43) + w_wet * Float32(0.23)
+                var al_b = w_grass * Float32(0.17) + w_rock * Float32(0.38) + w_sed * Float32(0.31) + w_wet * Float32(0.19)
+                m.colors.append(UInt8(max(0, min(255, Int(al_r * Float32(255.0) + Float32(0.5))))))
+                m.colors.append(UInt8(max(0, min(255, Int(al_g * Float32(255.0) + Float32(0.5))))))
+                m.colors.append(UInt8(max(0, min(255, Int(al_b * Float32(255.0) + Float32(0.5))))))
+                m.colors.append(UInt8(255))
+                m.ao.append(UInt8(230))
+
+        for jz in range(gz_count - 1):
+            for jx in range(gx_count - 1):
+                var i00 = jz * gx_count + jx
+                var i10 = i00 + 1
+                var i01 = (jz + 1) * gx_count + jx
+                var i11 = i01 + 1
+                m.indices.append(i00)
+                m.indices.append(i01)
+                m.indices.append(i10)
+                m.indices.append(i10)
+                m.indices.append(i01)
+                m.indices.append(i11)
+
+        # Append 4 perimeter skirts dropping by `sk_d` to seal T-junctions between differing LODs
+        if sk_d > Float32(1.0e-3):
+            # North edge (jz = 0, jx = 0..gx_count-1)
+            var base_n = m.vertex_count()
+            for jx in range(gx_count):
+                var src = jx
+                m.positions.append(m.positions[src * 3])
+                m.positions.append(m.positions[src * 3 + 1] - sk_d)
+                m.positions.append(m.positions[src * 3 + 2])
+                m.normals.append(Float32(0.0)); m.normals.append(Float32(0.0)); m.normals.append(Float32(-1.0))
+                m.texcoords.append(m.texcoords[src * 2]); m.texcoords.append(m.texcoords[src * 2 + 1])
+                m.colors.append(m.colors[src * 4]); m.colors.append(m.colors[src * 4 + 1]); m.colors.append(m.colors[src * 4 + 2]); m.colors.append(UInt8(255))
+                m.ao.append(UInt8(180))
+            for jx in range(gx_count - 1):
+                var t0 = jx; var t1 = jx + 1
+                var b0 = base_n + jx; var b1 = base_n + jx + 1
+                m.indices.append(t0); m.indices.append(t1); m.indices.append(b0)
+                m.indices.append(t1); m.indices.append(b1); m.indices.append(b0)
+
+            # South edge (jz = gz_count - 1)
+            var base_s = m.vertex_count()
+            var row_s = (gz_count - 1) * gx_count
+            for jx in range(gx_count):
+                var src = row_s + jx
+                m.positions.append(m.positions[src * 3])
+                m.positions.append(m.positions[src * 3 + 1] - sk_d)
+                m.positions.append(m.positions[src * 3 + 2])
+                m.normals.append(Float32(0.0)); m.normals.append(Float32(0.0)); m.normals.append(Float32(1.0))
+                m.texcoords.append(m.texcoords[src * 2]); m.texcoords.append(m.texcoords[src * 2 + 1])
+                m.colors.append(m.colors[src * 4]); m.colors.append(m.colors[src * 4 + 1]); m.colors.append(m.colors[src * 4 + 2]); m.colors.append(UInt8(255))
+                m.ao.append(UInt8(180))
+            for jx in range(gx_count - 1):
+                var t0 = row_s + jx; var t1 = row_s + jx + 1
+                var b0 = base_s + jx; var b1 = base_s + jx + 1
+                m.indices.append(t0); m.indices.append(b0); m.indices.append(t1)
+                m.indices.append(t1); m.indices.append(b0); m.indices.append(b1)
+
+            # West edge (jx = 0)
+            var base_w = m.vertex_count()
+            for jz in range(gz_count):
+                var src = jz * gx_count
+                m.positions.append(m.positions[src * 3])
+                m.positions.append(m.positions[src * 3 + 1] - sk_d)
+                m.positions.append(m.positions[src * 3 + 2])
+                m.normals.append(Float32(-1.0)); m.normals.append(Float32(0.0)); m.normals.append(Float32(0.0))
+                m.texcoords.append(m.texcoords[src * 2]); m.texcoords.append(m.texcoords[src * 2 + 1])
+                m.colors.append(m.colors[src * 4]); m.colors.append(m.colors[src * 4 + 1]); m.colors.append(m.colors[src * 4 + 2]); m.colors.append(UInt8(255))
+                m.ao.append(UInt8(180))
+            for jz in range(gz_count - 1):
+                var t0 = jz * gx_count; var t1 = (jz + 1) * gx_count
+                var b0 = base_w + jz; var b1 = base_w + jz + 1
+                m.indices.append(t0); m.indices.append(b0); m.indices.append(t1)
+                m.indices.append(t1); m.indices.append(b0); m.indices.append(b1)
+
+            # East edge (jx = gx_count - 1)
+            var base_e = m.vertex_count()
+            for jz in range(gz_count):
+                var src = jz * gx_count + (gx_count - 1)
+                m.positions.append(m.positions[src * 3])
+                m.positions.append(m.positions[src * 3 + 1] - sk_d)
+                m.positions.append(m.positions[src * 3 + 2])
+                m.normals.append(Float32(1.0)); m.normals.append(Float32(0.0)); m.normals.append(Float32(0.0))
+                m.texcoords.append(m.texcoords[src * 2]); m.texcoords.append(m.texcoords[src * 2 + 1])
+                m.colors.append(m.colors[src * 4]); m.colors.append(m.colors[src * 4 + 1]); m.colors.append(m.colors[src * 4 + 2]); m.colors.append(UInt8(255))
+                m.ao.append(UInt8(180))
+            for jz in range(gz_count - 1):
+                var t0 = jz * gx_count + (gx_count - 1); var t1 = (jz + 1) * gx_count + (gx_count - 1)
+                var b0 = base_e + jz; var b1 = base_e + jz + 1
+                m.indices.append(t0); m.indices.append(t1); m.indices.append(b0)
+                m.indices.append(t1); m.indices.append(b1); m.indices.append(b0)
+
+        m.ensure_bounds()
+        return m^
+
+
+struct PagedTerrainAtlas(Copyable, Movable):
+    """Kilometer-scale halo-tiled CDLOD terrain atlas removing the monolithic `<=2048` cap.
+
+    Partitions arbitrary `(tiles_x x tiles_z)` worlds into `core_size x core_size` tiles
+    (default `128x128`) surrounded by `halo`-texel ghost borders (default `2`), supporting
+    seamless cross-border hydraulic/fluvial/thermal erosion, geological `StrataColumn`
+    hardness resistance, and crack-free CDLOD quadtree LOD selection with skirts & morphing.
+    """
+
+    var tiles_x: Int
+    var tiles_z: Int
+    var tile_core: Int
+    var halo: Int
+    var cell_size: Float32
+    var origin: Vec3
+    var max_lod: Int
+    var tiles: List[PagedTerrainTile]
+    var strata: StrataColumn
+
+    def __init__(
+        out self,
+        tiles_x: Int = 2,
+        tiles_z: Int = 2,
+        tile_core: Int = PAGED_TILE_CORE_DEFAULT,
+        halo: Int = PAGED_TILE_HALO_DEFAULT,
+        cell_size: Float32 = Float32(4.0),
+        origin: Vec3 = Vec3(),
+        max_lod: Int = 4,
+    ):
+        var tx_n = max(1, tiles_x)
+        var tz_n = max(1, tiles_z)
+        var safe_core = max(8, tile_core)
+        var safe_halo = max(1, min(16, halo))
+        var cs = _clamp_f32(cell_size, Float32(0.1), Float32(1000.0), Float32(4.0))
+        self.tiles_x = tx_n
+        self.tiles_z = tz_n
+        self.tile_core = safe_core
+        self.halo = safe_halo
+        self.cell_size = cs
+        self.origin = origin
+        self.max_lod = max(0, min(6, max_lod))
+        self.tiles = List[PagedTerrainTile](capacity=tx_n * tz_n)
+        for tz in range(tz_n):
+            for tx in range(tx_n):
+                self.tiles.append(PagedTerrainTile(tx, tz, safe_core, safe_halo, cs, origin))
+        self.strata = StrataColumn.default_sedimentary()
+
+    @staticmethod
+    def generate_km_world(
+        tiles_x: Int,
+        tiles_z: Int,
+        tile_core: Int = PAGED_TILE_CORE_DEFAULT,
+        halo: Int = PAGED_TILE_HALO_DEFAULT,
+        cell_size: Float32 = Float32(4.0),
+        height_scale: Float32 = Float32(110.0),
+        frequency: Float32 = Float32(0.0018),
+        ridge_weight: Float32 = Float32(0.42),
+        seed: Int = 1337,
+        origin: Vec3 = Vec3(),
+    ) -> Self:
+        """Synthesizes a seamless multi-tile world with geological bedrock/sediment strata."""
+        var atlas = Self(tiles_x, tiles_z, tile_core, halo, cell_size, origin, 4)
+        atlas.strata = StrataColumn.default_sedimentary(UInt32(max(1, seed)))
+        var hs = _clamp_f32(height_scale, Float32(1.0), Float32(2000.0), Float32(110.0))
+        var freq = _clamp_f32(frequency, Float32(1.0e-5), Float32(1.0), Float32(0.0018))
+        var rw = _clamp_f32(ridge_weight, Float32(0.0), Float32(1.0), Float32(0.42))
+        var ox = Float32(seed % 1024) * Float32(1.73)
+        var oz = Float32((seed // 17) % 1024) * Float32(2.19)
+
+        for ti in range(len(atlas.tiles)):
+            var st = atlas.tiles[ti].stride
+            var h_off = atlas.tiles[ti].halo
+            var t_ox = atlas.tiles[ti].origin.x
+            var t_oy = atlas.tiles[ti].origin.y
+            var t_oz = atlas.tiles[ti].origin.z
+            var cs = atlas.tiles[ti].cell_size
+            for bz in range(st):
+                var wz = t_oz + Float32(bz - h_off) * cs
+                for bx in range(st):
+                    var wx = t_ox + Float32(bx - h_off) * cs
+                    var n_fbm = fbm2d(wx * freq + ox, wz * freq + oz, 5)
+                    var n_ridge = ridged2d(wx * freq * Float32(0.85) - oz, wz * freq * Float32(0.85) + ox, 4)
+                    var h = t_oy + (n_fbm * (Float32(1.0) - rw) + n_ridge * rw) * hs
+                    if not isfinite(h):
+                        h = t_oy
+                    var idx = bz * st + bx
+                    var hard = atlas.strata.sample_strata_hardness(wx, h, wz)
+                    # Initial weathered regolith sediment blanket inversely proportional to hardness
+                    var regolith = max(Float32(0.15), (Float32(1.0) - hard) * Float32(2.4))
+                    atlas.tiles[ti].heights[idx] = h
+                    atlas.tiles[ti].bedrock[idx] = h - regolith
+                    atlas.tiles[ti].sediment[idx] = regolith
+                    atlas.tiles[ti].hardness[idx] = hard
+            atlas.tiles[ti].compute_splat_weights_u24()
+            atlas.tiles[ti].update_bounds()
+        return atlas^
+
+    @always_inline
+    def tile_index(self, tx: Int, tz: Int) -> Int:
+        var cx = max(0, min(self.tiles_x - 1, tx))
+        var cz = max(0, min(self.tiles_z - 1, tz))
+        return cz * self.tiles_x + cx
+
+    @always_inline
+    def total_samples_x(self) -> Int:
+        return self.tiles_x * self.tile_core + 1
+
+    @always_inline
+    def total_samples_z(self) -> Int:
+        return self.tiles_z * self.tile_core + 1
+
+    @always_inline
+    def world_size_x_m(self) -> Float32:
+        return Float32(self.tiles_x * self.tile_core) * self.cell_size
+
+    @always_inline
+    def world_size_z_m(self) -> Float32:
+        return Float32(self.tiles_z * self.tile_core) * self.cell_size
+
+    def sample_height(self, wx: Float32, wz: Float32) -> Float32:
+        """Seamless bilinear height query across the full multi-tile atlas."""
+        var tile_span = Float32(self.tile_core) * self.cell_size
+        var tx = max(0, min(self.tiles_x - 1, Int(floor((wx - self.origin.x) / tile_span))))
+        var tz = max(0, min(self.tiles_z - 1, Int(floor((wz - self.origin.z) / tile_span))))
+        return self.tiles[self.tile_index(tx, tz)].sample_height(wx, wz)
+
+    def max_border_seam_error(self) -> Float32:
+        """Measures the maximum height discontinuity along all shared tile boundaries."""
+        var max_err = Float32(0.0)
+        var core = self.tile_core
+        for tz in range(self.tiles_z):
+            for tx in range(self.tiles_x):
+                var cur = self.tile_index(tx, tz)
+                if tx + 1 < self.tiles_x:
+                    var nxt = self.tile_index(tx + 1, tz)
+                    for cz in range(core + 1):
+                        var h_l = self.tiles[cur].heights[self.tiles[cur].core_idx(core, cz)]
+                        var h_r = self.tiles[nxt].heights[self.tiles[nxt].core_idx(0, cz)]
+                        var err = abs(h_l - h_r)
+                        if err > max_err:
+                            max_err = err
+                if tz + 1 < self.tiles_z:
+                    var nxt = self.tile_index(tx, tz + 1)
+                    for cx in range(core + 1):
+                        var h_d = self.tiles[cur].heights[self.tiles[cur].core_idx(cx, core)]
+                        var h_u = self.tiles[nxt].heights[self.tiles[nxt].core_idx(cx, 0)]
+                        var err = abs(h_d - h_u)
+                        if err > max_err:
+                            max_err = err
+        return max_err
+
+    def sync_tile_halos(mut self) -> Int:
+        """Exchanges `halo`-texel ghost strips and averages shared seams across all adjacent tiles.
+
+        Returns total number of border/halo cells synchronized.
+        """
+        var core = self.tile_core
+        var h = self.halo
+        var synced = 0
+
+        # 1. Average shared east-west seams (cx = core on left <-> cx = 0 on right)
+        for tz in range(self.tiles_z):
+            for tx in range(self.tiles_x - 1):
+                var l_i = self.tile_index(tx, tz)
+                var r_i = self.tile_index(tx + 1, tz)
+                for cz in range(core + 1):
+                    var li = self.tiles[l_i].core_idx(core, cz)
+                    var ri = self.tiles[r_i].core_idx(0, cz)
+                    var hm = (self.tiles[l_i].heights[li] + self.tiles[r_i].heights[ri]) * Float32(0.5)
+                    var bm = (self.tiles[l_i].bedrock[li] + self.tiles[r_i].bedrock[ri]) * Float32(0.5)
+                    var sm = (self.tiles[l_i].sediment[li] + self.tiles[r_i].sediment[ri]) * Float32(0.5)
+                    var fm = (self.tiles[l_i].flow_accumulation[li] + self.tiles[r_i].flow_accumulation[ri]) * Float32(0.5)
+                    var wm = (self.tiles[l_i].wetness[li] + self.tiles[r_i].wetness[ri]) * Float32(0.5)
+                    self.tiles[l_i].heights[li] = hm; self.tiles[r_i].heights[ri] = hm
+                    self.tiles[l_i].bedrock[li] = bm; self.tiles[r_i].bedrock[ri] = bm
+                    self.tiles[l_i].sediment[li] = sm; self.tiles[r_i].sediment[ri] = sm
+                    self.tiles[l_i].flow_accumulation[li] = fm; self.tiles[r_i].flow_accumulation[ri] = fm
+                    self.tiles[l_i].wetness[li] = wm; self.tiles[r_i].wetness[ri] = wm
+                    synced += 2
+
+        # 2. Average shared north-south seams (cz = core on bottom <-> cz = 0 on top)
+        for tz in range(self.tiles_z - 1):
+            for tx in range(self.tiles_x):
+                var d_i = self.tile_index(tx, tz)
+                var u_i = self.tile_index(tx, tz + 1)
+                for cx in range(core + 1):
+                    var di = self.tiles[d_i].core_idx(cx, core)
+                    var ui = self.tiles[u_i].core_idx(cx, 0)
+                    var hm = (self.tiles[d_i].heights[di] + self.tiles[u_i].heights[ui]) * Float32(0.5)
+                    var bm = (self.tiles[d_i].bedrock[di] + self.tiles[u_i].bedrock[ui]) * Float32(0.5)
+                    var sm = (self.tiles[d_i].sediment[di] + self.tiles[u_i].sediment[ui]) * Float32(0.5)
+                    var fm = (self.tiles[d_i].flow_accumulation[di] + self.tiles[u_i].flow_accumulation[ui]) * Float32(0.5)
+                    var wm = (self.tiles[d_i].wetness[di] + self.tiles[u_i].wetness[ui]) * Float32(0.5)
+                    self.tiles[d_i].heights[di] = hm; self.tiles[u_i].heights[ui] = hm
+                    self.tiles[d_i].bedrock[di] = bm; self.tiles[u_i].bedrock[ui] = bm
+                    self.tiles[d_i].sediment[di] = sm; self.tiles[u_i].sediment[ui] = sm
+                    self.tiles[d_i].flow_accumulation[di] = fm; self.tiles[u_i].flow_accumulation[ui] = fm
+                    self.tiles[d_i].wetness[di] = wm; self.tiles[u_i].wetness[ui] = wm
+                    synced += 2
+
+        # 3. Sync 4-way tile corner vertices so diagonal seams match identically
+        for tz in range(self.tiles_z - 1):
+            for tx in range(self.tiles_x - 1):
+                var i00 = self.tile_index(tx, tz)
+                var i10 = self.tile_index(tx + 1, tz)
+                var i01 = self.tile_index(tx, tz + 1)
+                var i11 = self.tile_index(tx + 1, tz + 1)
+                var c00 = self.tiles[i00].core_idx(core, core)
+                var c10 = self.tiles[i10].core_idx(0, core)
+                var c01 = self.tiles[i01].core_idx(core, 0)
+                var c11 = self.tiles[i11].core_idx(0, 0)
+                var hm = (
+                    self.tiles[i00].heights[c00]
+                    + self.tiles[i10].heights[c10]
+                    + self.tiles[i01].heights[c01]
+                    + self.tiles[i11].heights[c11]
+                ) * Float32(0.25)
+                self.tiles[i00].heights[c00] = hm
+                self.tiles[i10].heights[c10] = hm
+                self.tiles[i01].heights[c01] = hm
+                self.tiles[i11].heights[c11] = hm
+                synced += 4
+
+        # 4. Copy interior strips into neighbor east-west halos
+        for tz in range(self.tiles_z):
+            for tx in range(self.tiles_x - 1):
+                var l_i = self.tile_index(tx, tz)
+                var r_i = self.tile_index(tx + 1, tz)
+                for cz in range(core + 1):
+                    for k in range(1, h + 1):
+                        # Left tile's right halo (core + k) <- Right tile's interior (k)
+                        var l_dst = self.tiles[l_i].core_idx(core + k, cz)
+                        var r_src = self.tiles[r_i].core_idx(k, cz)
+                        self.tiles[l_i].heights[l_dst] = self.tiles[r_i].heights[r_src]
+                        self.tiles[l_i].bedrock[l_dst] = self.tiles[r_i].bedrock[r_src]
+                        self.tiles[l_i].sediment[l_dst] = self.tiles[r_i].sediment[r_src]
+                        self.tiles[l_i].flow_accumulation[l_dst] = self.tiles[r_i].flow_accumulation[r_src]
+                        self.tiles[l_i].wetness[l_dst] = self.tiles[r_i].wetness[r_src]
+                        # Right tile's left halo (-k) <- Left tile's interior (core - k)
+                        var r_dst = self.tiles[r_i].core_idx(-k, cz)
+                        var l_src = self.tiles[l_i].core_idx(core - k, cz)
+                        self.tiles[r_i].heights[r_dst] = self.tiles[l_i].heights[l_src]
+                        self.tiles[r_i].bedrock[r_dst] = self.tiles[l_i].bedrock[l_src]
+                        self.tiles[r_i].sediment[r_dst] = self.tiles[l_i].sediment[l_src]
+                        self.tiles[r_i].flow_accumulation[r_dst] = self.tiles[l_i].flow_accumulation[l_src]
+                        self.tiles[r_i].wetness[r_dst] = self.tiles[l_i].wetness[l_src]
+                        synced += 2
+
+        # 5. Copy interior strips (including already-updated E/W halo columns!) into N/S halos
+        for tz in range(self.tiles_z - 1):
+            for tx in range(self.tiles_x):
+                var d_i = self.tile_index(tx, tz)
+                var u_i = self.tile_index(tx, tz + 1)
+                var st = self.tiles[d_i].stride
+                for bx in range(st):
+                    var cx = bx - h
+                    for k in range(1, h + 1):
+                        var d_dst = self.tiles[d_i].core_idx(cx, core + k)
+                        var u_src = self.tiles[u_i].core_idx(cx, k)
+                        self.tiles[d_i].heights[d_dst] = self.tiles[u_i].heights[u_src]
+                        self.tiles[d_i].bedrock[d_dst] = self.tiles[u_i].bedrock[u_src]
+                        self.tiles[d_i].sediment[d_dst] = self.tiles[u_i].sediment[u_src]
+                        self.tiles[d_i].flow_accumulation[d_dst] = self.tiles[u_i].flow_accumulation[u_src]
+                        self.tiles[d_i].wetness[d_dst] = self.tiles[u_i].wetness[u_src]
+
+                        var u_dst = self.tiles[u_i].core_idx(cx, -k)
+                        var d_src = self.tiles[d_i].core_idx(cx, core - k)
+                        self.tiles[u_i].heights[u_dst] = self.tiles[d_i].heights[d_src]
+                        self.tiles[u_i].bedrock[u_dst] = self.tiles[d_i].bedrock[d_src]
+                        self.tiles[u_i].sediment[u_dst] = self.tiles[d_i].sediment[d_src]
+                        self.tiles[u_i].flow_accumulation[u_dst] = self.tiles[d_i].flow_accumulation[d_src]
+                        self.tiles[u_i].wetness[u_dst] = self.tiles[d_i].wetness[d_src]
+                        synced += 2
+
+        return synced
+
+    def erode_paged_atlas(
+        mut self,
+        passes: Int = 2,
+        fluvial_iters_per_pass: Int = 3,
+        hydraulic_droplets_per_tile: Int = 300,
+        seed: Int = 202607,
+    ) -> ErosionStats:
+        """Runs cross-border strata-aware fluvial & hydraulic erosion across all paged tiles.
+
+        Alternates per-tile erosion (computed over `core + 2*halo`) with `sync_tile_halos()`
+        so carved valleys, sediment fans, and wetness cross tile borders seamlessly.
+        """
+        var stats = ErosionStats()
+        for ti in range(len(self.tiles)):
+            var core = self.tile_core
+            for cz in range(core + 1):
+                for cx in range(core + 1):
+                    stats.mass_before += Float64(self.tiles[ti].heights[self.tiles[ti].core_idx(cx, cz)])
+
+        var n_passes = max(1, passes)
+        for p in range(n_passes):
+            for ti in range(len(self.tiles)):
+                var st = self.tiles[ti].stride
+                # Refresh strata hardness at current elevation
+                var h_off = self.tiles[ti].halo
+                var t_ox = self.tiles[ti].origin.x
+                var t_oz = self.tiles[ti].origin.z
+                var cs = self.tiles[ti].cell_size
+                for bz in range(st):
+                    var wz = t_oz + Float32(bz - h_off) * cs
+                    for bx in range(st):
+                        var wx = t_ox + Float32(bx - h_off) * cs
+                        var idx = bz * st + bx
+                        self.tiles[ti].hardness[idx] = self.strata.sample_strata_hardness(
+                            wx, self.tiles[ti].heights[idx], wz
+                        )
+
+                # 1. Strata-modulated implicit stream-power fluvial erosion
+                var eroded = apply_fluvial_erosion_inplace(
+                    self.tiles[ti].heights,
+                    self.tiles[ti].flow_accumulation,
+                    st,
+                    st,
+                    cs,
+                    self.tiles[ti].hardness,
+                    max(1, fluvial_iters_per_pass),
+                    Float32(0.45),
+                    Float32(0.0),
+                    Float32(1.8e-4),
+                    Float32(0.45),
+                    Float32(0.03),
+                    True,
+                )
+                stats.total_eroded += eroded
+
+                # 2. Deterministic strata-aware hydraulic droplets over full tile + halo
+                var rng = DetRng(UInt64(seed + p * 7919 + ti * 1009))
+                var n_drop = max(0, hydraulic_droplets_per_tile)
+                for _ in range(n_drop):
+                    var px = Float32(1.0) + rng.next_f32() * Float32(st - 3)
+                    var pz = Float32(1.0) + rng.next_f32() * Float32(st - 3)
+                    var vx = Float32(0.0)
+                    var vz = Float32(0.0)
+                    var speed = Float32(1.0)
+                    var water = Float32(1.0)
+                    var sed = Float32(0.0)
+                    for _ in range(28):
+                        var x0 = max(1, min(st - 2, Int(floor(px))))
+                        var z0 = max(1, min(st - 2, Int(floor(pz))))
+                        var idx = z0 * st + x0
+                        var gx = (self.tiles[ti].heights[idx + 1] - self.tiles[ti].heights[idx - 1]) * Float32(0.5)
+                        var gz = (self.tiles[ti].heights[idx + st] - self.tiles[ti].heights[idx - st]) * Float32(0.5)
+                        vx = vx * Float32(0.1) - gx * Float32(0.9)
+                        vz = vz * Float32(0.1) - gz * Float32(0.9)
+                        var vl = sqrt(vx * vx + vz * vz)
+                        if vl < Float32(1.0e-5):
+                            break
+                        vx /= vl; vz /= vl
+                        var nx = px + vx
+                        var nz = pz + vz
+                        if nx < Float32(1.0) or nx >= Float32(st - 2) or nz < Float32(1.0) or nz >= Float32(st - 2):
+                            break
+                        var nx0 = Int(floor(nx))
+                        var nz0 = Int(floor(nz))
+                        var nidx = nz0 * st + nx0
+                        var dh = self.tiles[ti].heights[nidx] - self.tiles[ti].heights[idx]
+                        var cap = max(Float32(0.01), -dh * speed * water * Float32(3.5))
+                        if sed > cap or dh > Float32(0.0):
+                            var dep = min(sed, dh) if dh > Float32(0.0) else (sed - cap) * Float32(0.3)
+                            self.tiles[ti].heights[idx] += dep
+                            self.tiles[ti].sediment[idx] += dep
+                            sed -= dep
+                            stats.total_deposited += Float64(dep)
+                        else:
+                            var erod_mul = max(Float32(0.15), Float32(1.12) - self.tiles[ti].hardness[idx] * Float32(0.95))
+                            var amt = min((cap - sed) * Float32(0.22) * erod_mul, -dh * Float32(0.85))
+                            self.tiles[ti].heights[idx] -= amt
+                            var s_take = min(self.tiles[ti].sediment[idx], amt)
+                            self.tiles[ti].sediment[idx] -= s_take
+                            self.tiles[ti].bedrock[idx] -= (amt - s_take)
+                            sed += amt
+                            stats.total_eroded += Float64(amt)
+                        self.tiles[ti].wetness[idx] = min(Float32(1.0), self.tiles[ti].wetness[idx] + water * Float32(0.05))
+                        speed = sqrt(max(Float32(0.01), speed * speed + max(Float32(0.0), -dh) * Float32(4.0)))
+                        water *= Float32(0.96)
+                        px = nx; pz = nz
+                        stats.steps_executed += 1
+                    if sed > Float32(0.0):
+                        var fx = max(1, min(st - 2, Int(floor(px))))
+                        var fz = max(1, min(st - 2, Int(floor(pz))))
+                        var fidx = fz * st + fx
+                        self.tiles[ti].heights[fidx] += sed
+                        self.tiles[ti].sediment[fidx] += sed
+                        stats.total_deposited += Float64(sed)
+
+                # Derive wetness boost from fluvial drainage area
+                var area_norm = Float32(1.0) / max(Float32(1.0), cs * cs * Float32(40.0))
+                for i in range(st * st):
+                    var fl_wet = min(Float32(1.0), self.tiles[ti].flow_accumulation[i] * area_norm * Float32(0.15))
+                    self.tiles[ti].wetness[i] = max(self.tiles[ti].wetness[i], fl_wet)
+
+            _ = self.sync_tile_halos()
+
+        for ti in range(len(self.tiles)):
+            self.tiles[ti].compute_splat_weights_u24()
+            self.tiles[ti].update_bounds()
+            var core = self.tile_core
+            for cz in range(core + 1):
+                for cx in range(core + 1):
+                    stats.mass_after += Float64(self.tiles[ti].heights[self.tiles[ti].core_idx(cx, cz)])
+        stats.mass_delta = stats.mass_after - stats.mass_before
+        return stats
+
+    def _select_cdlod_rec(
+        self,
+        tx0: Int,
+        tz0: Int,
+        span: Int,
+        lod_level: Int,
+        camera_pos: Vec3,
+        lod_range_base: Float32,
+        morph_start_ratio: Float32,
+        mut out_nodes: List[CdlodNode],
+    ):
+        if tx0 >= self.tiles_x or tz0 >= self.tiles_z:
+            return
+        var tx1 = min(self.tiles_x, tx0 + span)
+        var tz1 = min(self.tiles_z, tz0 + span)
+        var tile_span = Float32(self.tile_core) * self.cell_size
+        var min_x = self.origin.x + Float32(tx0) * tile_span
+        var max_x = self.origin.x + Float32(tx1) * tile_span
+        var min_z = self.origin.z + Float32(tz0) * tile_span
+        var max_z = self.origin.z + Float32(tz1) * tile_span
+        var min_y = Float32(1.0e9)
+        var max_y = Float32(-1.0e9)
+        for tz in range(tz0, tz1):
+            for tx in range(tx0, tx1):
+                var ti = self.tile_index(tx, tz)
+                if self.tiles[ti].min_y < min_y:
+                    min_y = self.tiles[ti].min_y
+                if self.tiles[ti].max_y > max_y:
+                    max_y = self.tiles[ti].max_y
+        if min_y > max_y:
+            min_y = Float32(0.0); max_y = Float32(0.0)
+
+        var dx = max(Float32(0.0), max(min_x - camera_pos.x, camera_pos.x - max_x))
+        var dy = max(Float32(0.0), max(min_y - camera_pos.y, camera_pos.y - max_y))
+        var dz = max(Float32(0.0), max(min_z - camera_pos.z, camera_pos.z - max_z))
+        var dist = sqrt(dx * dx + dy * dy + dz * dz)
+
+        var lod_range = lod_range_base * Float32(1 << lod_level)
+        if lod_level > 0 and span > 1 and dist < lod_range * Float32(0.65):
+            var half = span // 2
+            self._select_cdlod_rec(tx0, tz0, half, lod_level - 1, camera_pos, lod_range_base, morph_start_ratio, out_nodes)
+            self._select_cdlod_rec(tx0 + half, tz0, half, lod_level - 1, camera_pos, lod_range_base, morph_start_ratio, out_nodes)
+            self._select_cdlod_rec(tx0, tz0 + half, half, lod_level - 1, camera_pos, lod_range_base, morph_start_ratio, out_nodes)
+            self._select_cdlod_rec(tx0 + half, tz0 + half, half, lod_level - 1, camera_pos, lod_range_base, morph_start_ratio, out_nodes)
+            return
+
+        # Compute CDLOD morph factor in [0, 1] over [morph_start_ratio * lod_range, lod_range]
+        var m_start = lod_range * _clamp_f32(morph_start_ratio, Float32(0.1), Float32(0.95), Float32(0.7))
+        var morph = _clamp_f32(
+            (dist - m_start) / max(Float32(1.0e-3), lod_range - m_start),
+            Float32(0.0),
+            Float32(1.0),
+            Float32(0.0),
+        )
+        # Emit leaf/coarse node(s): for single-tile nodes use exact lod_level, or coarse per-tile LOD
+        if span == 1:
+            out_nodes.append(
+                CdlodNode(tx0, tz0, 1, lod_level, morph, min_x, min_y, min_z, max_x, max_y, max_z, dist)
+            )
+        else:
+            # Coarse node spans multiple tiles -> emit one coarse CdlodNode entry covering the block
+            out_nodes.append(
+                CdlodNode(tx0, tz0, span, lod_level, morph, min_x, min_y, min_z, max_x, max_y, max_z, dist)
+            )
+
+    def select_cdlod_nodes(
+        self,
+        camera_pos: Vec3,
+        lod_range_base: Float32 = Float32(320.0),
+        morph_start_ratio: Float32 = Float32(0.7),
+    ) -> List[CdlodNode]:
+        """Selects CDLOD quadtree nodes around `camera_pos` with smooth morph weights."""
+        var nodes = List[CdlodNode]()
+        var root_span = 1
+        var root_lod = 0
+        var max_dim = max(self.tiles_x, self.tiles_z)
+        while root_span < max_dim:
+            root_span *= 2
+            root_lod += 1
+        root_lod = min(self.max_lod, root_lod)
+        var base_r = max(Float32(32.0), lod_range_base)
+        self._select_cdlod_rec(0, 0, root_span, root_lod, camera_pos, base_r, morph_start_ratio, nodes)
+        return nodes^
+
+    def build_cdlod_mesh(
+        self,
+        camera_pos: Vec3,
+        lod_range_base: Float32 = Float32(320.0),
+        skirt_depth: Float32 = Float32(4.0),
+    ) -> NativeMesh:
+        """Builds a complete crack-free skirted CDLOD mesh for all tiles using selected LODs."""
+        var nodes = self.select_cdlod_nodes(camera_pos, lod_range_base, Float32(0.7))
+        var parts = List[NativeMesh]()
+        for ni in range(len(nodes)):
+            var nd = nodes[ni]
+            var tx1 = min(self.tiles_x, nd.tile_x + nd.span_tiles)
+            var tz1 = min(self.tiles_z, nd.tile_z + nd.span_tiles)
+            for tz in range(nd.tile_z, tz1):
+                for tx in range(nd.tile_x, tx1):
+                    var ti = self.tile_index(tx, tz)
+                    parts.append(self.tiles[ti].build_lod_mesh(nd.lod_level, nd.morph_factor, skirt_depth))
+        if len(parts) == 0:
+            return NativeMesh()
+        return merge(parts)
+
+    def extract_tile_terrain_field(self, tx: Int, tz: Int) -> TerrainField:
+        """Extracts tile `(tx, tz)` as a standalone `TerrainField` for scatter/physics."""
+        return self.tiles[self.tile_index(tx, tz)].to_terrain_field()
+

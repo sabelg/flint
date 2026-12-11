@@ -16,7 +16,7 @@
 """
 from std.math import max, min
 
-from flint.assets.city_gis import CityDataset
+from flint.assets.city_gis import CityDataset, TileBatchMetadata
 from flint.assets.json_write import json_quote
 from flint.camera.spline_sequencer import DroneSplinePath
 
@@ -1845,3 +1845,18 @@ requestAnimationFrame(frame);
 })();
 </script></body></html>"""
     return html^
+
+
+def export_3dtiles_metadata_json(meta: TileBatchMetadata) -> String:
+    """Serializes retained OGC 3D Tiles `_BATCHID` & `EXT_structural_metadata` tables for web digital-twin queries."""
+    var out = String('{"schema_class":') + json_quote(meta.schema_class)
+    out += ',"feature_count":' + String(meta.feature_count)
+    out += ',"vertex_batch_id_count":' + String(len(meta.vertex_batch_ids))
+    out += ',"features":['
+    for fid in range(meta.feature_count):
+        if fid > 0:
+            out += ","
+        out += meta.query_feature_all_json(fid)
+    out += "]}"
+    return out^
+

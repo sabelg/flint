@@ -30,6 +30,7 @@ from flint.anim.pose import decompose_trs
 from flint.assets.city_gis import (
     TILESET_REFINE_ADD,
     TILESET_REFINE_REPLACE,
+    TileBatchMetadata,
     TilesetTree,
     ecef_to_enu_pos,
     load_3dtiles_tileset,
@@ -160,7 +161,12 @@ from flint.render.stage_material import (
     stage_material_signature,
 )
 from flint.render.surface_shader import SurfaceShader
-from flint.render.virtual_mesh_stream import VirtualCamera, VirtualMeshStreamer
+from flint.render.virtual_mesh_stream import (
+    AsyncTileStreamer,
+    DecodedTilePayload,
+    VirtualCamera,
+    VirtualMeshStreamer,
+)
 from flint.sketch.objects import StageHit, StageObjects, hit_mesh, local_euler_degrees, within_pick_bounds
 from flint.scene.transform_hierarchy import (
     Children, clear_parent, collect_subtree, despawn_recursive,
@@ -543,6 +549,7 @@ struct _ResidentTileGpu(Copyable, Movable):
     var bindless_slots: List[Int]
     var byte_size: Int
     var last_used_frame: Int
+    var metadata: TileBatchMetadata
 
     def __init__(out self, node_id: Int = -1, uri: String = "", byte_size: Int = 0, last_used_frame: Int = 0):
         self.node_id = node_id
@@ -553,6 +560,7 @@ struct _ResidentTileGpu(Copyable, Movable):
         self.bindless_slots = List[Int]()
         self.byte_size = byte_size
         self.last_used_frame = last_used_frame
+        self.metadata = TileBatchMetadata()
 
 
 struct _TilesetStreamEntry(Copyable, Movable):
@@ -564,6 +572,7 @@ struct _TilesetStreamEntry(Copyable, Movable):
     var anchor_entity: Entity
     var resident_mask: List[Bool]
     var resident_tiles: List[_ResidentTileGpu]
+    var async_streamer: AsyncTileStreamer
     var total_loads: Int
     var total_evictions: Int
     var bytes_resident: Int
@@ -587,6 +596,7 @@ struct _TilesetStreamEntry(Copyable, Movable):
         self.anchor_entity = anchor_entity
         self.resident_mask = List[Bool](length=n_nodes, fill=False)
         self.resident_tiles = List[_ResidentTileGpu]()
+        self.async_streamer = AsyncTileStreamer(max_commits_per_frame=0, worker_threads=2)
         self.total_loads = 0
         self.total_evictions = 0
         self.bytes_resident = 0
@@ -1150,52 +1160,32 @@ def _tile_root_local_transform(ts: _TilesetStreamEntry, nid: Int, applied_rtc: B
     return LocalTransform(trs[0], trs[1], trs[2])
 
 
-def _load_and_spawn_tile(
+def _commit_decoded_tile_to_gpu(
     mut ts: _TilesetStreamEntry,
-    nid: Int,
+    decoded: DecodedTilePayload,
     cut_frame: Int,
     mut world: World,
     mut renderer: ScalableRenderer,
 ) -> Bool:
-    if nid < 0 or nid >= len(ts.tree.nodes):
+    """Commits an already-decoded `DecodedTilePayload` onto the main-thread GPU renderer & ECS world,
+    retaining its `_BATCHID` / `EXT_structural_metadata` table on `_ResidentTileGpu`."""
+    var nid = decoded.node_id
+    if not decoded.ok or nid < 0 or nid >= len(ts.tree.nodes) or len(decoded.model.meshes) == 0:
         return False
-    var uri = ts.tree.nodes[nid].resolved_uri
-    if uri.byte_length() == 0:
-        return False
-    var raw = read_bytes(uri)
-    if len(raw) == 0:
-        return False
+    if nid < len(ts.resident_mask) and ts.resident_mask[nid]:
+        return True
+    var mdl = decoded.model.copy()
+    var applied_rtc = decoded.applied_rtc
+    var uri = decoded.uri
 
-    var is_b3dm = (len(raw) >= 4 and raw[0] == 98 and raw[1] == 51 and raw[2] == 100 and raw[3] == 109) or uri.lower().endswith(".b3dm")
-    var mdl = NativeModel()
-    var ok: Bool
-    var applied_rtc = False
-    if is_b3dm:
-        var parsed = (
-            parse_b3dm_glb_payload_with_origin_ex(
-                raw, ts.tree.origin_lat, ts.tree.origin_lon, ts.tree.origin_alt, uri
-            )
-            if ts.tree.has_geo_origin
-            else parse_b3dm_glb_payload_ex(raw, uri)
-        )
-        ok = parsed[0]
-        if ok:
-            mdl = parsed[1].copy()
-            applied_rtc = parsed[4]
-    else:
-        mdl = parse_native_glb(raw, uri)
-        ok = len(mdl.meshes) > 0
-    if not ok or len(mdl.meshes) == 0:
-        return False
-
-    mdl.ensure_topology()
     var uploaded = renderer.upload_native_model(mdl, build_lods=True)
     if len(uploaded.mesh_entries) == 0:
         for mi in range(len(uploaded.material_ids)):
             _ = renderer.remove_material(uploaded.material_ids[mi])
         return False
 
-    var tile = _ResidentTileGpu(nid, uri, len(raw), cut_frame)
+    var tile = _ResidentTileGpu(nid, uri, decoded.byte_size, cut_frame)
+    tile.metadata = decoded.metadata.copy()
     for i in range(len(uploaded.mesh_entries)):
         if uploaded.mesh_entries[i].mesh_id >= 0:
             _collect_unique_id(tile.mesh_ids, uploaded.mesh_entries[i].mesh_id)
@@ -1277,6 +1267,31 @@ def _load_and_spawn_tile(
     ts.total_loads += 1
     ts.resident_tiles.append(tile^)
     return True
+
+
+def _load_and_spawn_tile(
+    mut ts: _TilesetStreamEntry,
+    nid: Int,
+    cut_frame: Int,
+    mut world: World,
+    mut renderer: ScalableRenderer,
+) -> Bool:
+    if nid < 0 or nid >= len(ts.tree.nodes):
+        return False
+    var uri = ts.tree.nodes[nid].resolved_uri
+    if uri.byte_length() == 0:
+        return False
+    ts.async_streamer.enqueue_tile(nid, uri)
+    _ = ts.async_streamer.dispatch_decode_jobs(
+        ts.tree.has_geo_origin, ts.tree.origin_lat, ts.tree.origin_lon, ts.tree.origin_alt
+    )
+    var commits = ts.async_streamer.pop_frame_budgeted_commits()
+    var ok = False
+    for ci in range(len(commits)):
+        if _commit_decoded_tile_to_gpu(ts, commits[ci], cut_frame, world, renderer):
+            if commits[ci].node_id == nid:
+                ok = True
+    return ok
 
 
 def _update_tileset_stream(
@@ -1503,9 +1518,7 @@ def _update_tileset_stream(
             ancestor_mask[p] = True
             p = ts.tree.nodes[p].parent
 
-    # Touch retained desired tiles & stream missing desired tiles.
-    # Only pre-evict non-desired, non-ancestor tiles before confirming the child load succeeds so
-    # REPLACE fallback parents are never evicted prematurely on a missing/corrupt child.
+    # Touch retained desired tiles & enqueue missing desired tiles for parallel JobPool decode.
     for di in range(len(desired)):
         var nid = desired[di]
         var found = False
@@ -1515,6 +1528,23 @@ def _update_tileset_stream(
                 found = True
                 break
         if found:
+            continue
+        if nid >= 0 and nid < len(ts.tree.nodes):
+            ts.async_streamer.enqueue_tile(nid, ts.tree.nodes[nid].resolved_uri, node_sse[nid])
+
+    # Run parallel JobPool worker decode off the main thread, then commit frame-budgeted GPU uploads.
+    _ = ts.async_streamer.dispatch_decode_jobs(
+        ts.tree.has_geo_origin, ts.tree.origin_lat, ts.tree.origin_lon, ts.tree.origin_alt
+    )
+    var ready_commits = ts.async_streamer.pop_frame_budgeted_commits()
+    for ci in range(len(ready_commits)):
+        var nid = ready_commits[ci].node_id
+        var still_desired = False
+        for di in range(len(desired)):
+            if desired[di] == nid:
+                still_desired = True
+                break
+        if not still_desired:
             continue
         while len(ts.resident_tiles) >= cap and len(ts.resident_tiles) > 0:
             var ev_i = -1
@@ -1532,7 +1562,7 @@ def _update_tileset_stream(
             if ev_i < 0:
                 break
             _evict_resident_tile(ts, ev_i, world, renderer)
-        _ = _load_and_spawn_tile(ts, nid, cut_frame, world, renderer)
+        _ = _commit_decoded_tile_to_gpu(ts, ready_commits[ci], cut_frame, world, renderer)
 
     # Re-evaluate residency-aware cut (retaining ghost-bypass fallbacks if any desired child failed/exceeded cap)
     var report = select_3dtiles_sse_report(
@@ -1683,7 +1713,11 @@ def _update_stage_streaming(
             need_update = True
         else:
             for ti in range(len(state.tilesets)):
-                if state.tilesets[ti].dirty:
+                if (
+                    state.tilesets[ti].dirty
+                    or len(state.tilesets[ti].async_streamer.ready_queue) > 0
+                    or len(state.tilesets[ti].async_streamer.pending_node_ids) > 0
+                ):
                     need_update = True
                     break
             if not need_update:
@@ -4274,6 +4308,35 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
                     out.append(res[ri].uri)
                 break
         return out^
+
+    def _set_tileset_commit_budget(mut self, tileset_handle: Int, max_commits_per_frame: Int):
+        """Sets per-frame GPU commit budget for a streaming 3D Tileset (0 = unlimited)."""
+        var st_opt = self.app.resources.get_ptr_mut[StageStateResource]()
+        if not st_opt:
+            return
+        ref st = st_opt.value()[unsafe_offset=0]
+        for ti in range(len(st.tilesets)):
+            if st.tilesets[ti].handle_id == tileset_handle:
+                st.tilesets[ti].async_streamer.max_commits_per_frame = max(0, max_commits_per_frame)
+                break
+
+    def _query_resident_tile_metadata(
+        self, tileset_handle: Int, batch_id: Int, property_name: String
+    ) -> String:
+        """Queries retained Batch Table / `EXT_structural_metadata` across resident tiles of a tileset."""
+        var st_opt = self.app.resources.get_ptr[StageStateResource]()
+        if not st_opt:
+            return ""
+        ref st = st_opt.value()[unsafe_offset=0]
+        for ti in range(len(st.tilesets)):
+            if st.tilesets[ti].handle_id == tileset_handle:
+                ref res = st.tilesets[ti].resident_tiles
+                for ri in range(len(res)):
+                    var val = res[ri].metadata.query_feature_metadata(batch_id, property_name)
+                    if val.byte_length() > 0:
+                        return val^
+                break
+        return ""
 
     def resident_cluster_ids(self, vm_handle: Int) -> List[Int]:
         var out = List[Int]()

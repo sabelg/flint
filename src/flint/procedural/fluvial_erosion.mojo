@@ -392,3 +392,137 @@ def eroded_terrain_to_mesh(terrain: ErodedTerrain) -> NativeMesh:
             var i0 = z * gn + x
             mb.add_quad(i0, i0 + gn, i0 + gn + 1, i0 + 1)
     return mb^.finish()
+
+
+def _priority_flood_receivers_rect(
+    heights: List[Float32],
+    nx: Int,
+    nz: Int,
+) -> Tuple[List[Int], List[Int]]:
+    """Priority-flood from all 4 boundaries on a rectangular `(nx, nz)` grid."""
+    var n2 = nx * nz
+    var receiver = List[Int](length=n2, fill=-1)
+    var visited = List[Bool](length=n2, fill=False)
+    var topo = List[Int](capacity=n2)
+    var heap = _MinHeap(n2)
+
+    for z in range(nz):
+        for x in range(nx):
+            if x == 0 or x == nx - 1 or z == 0 or z == nz - 1:
+                var idx = z * nx + x
+                visited[idx] = True
+                receiver[idx] = idx
+                heap.push(heights[idx], idx)
+
+    while len(heap.keys) > 0:
+        var top = heap.pop()
+        var cur = top[1]
+        topo.append(cur)
+        var cx = cur % nx
+        var cz = cur // nx
+        for dz in range(-1, 2):
+            for dx in range(-1, 2):
+                if dx == 0 and dz == 0:
+                    continue
+                var nxx = cx + dx
+                var nzz = cz + dz
+                if nxx < 0 or nxx >= nx or nzz < 0 or nzz >= nz:
+                    continue
+                var nidx = nzz * nx + nxx
+                if visited[nidx]:
+                    continue
+                visited[nidx] = True
+                receiver[nidx] = cur
+                heap.push(max(heights[nidx], top[0] + Float32(1e-4)), nidx)
+
+    return (receiver^, topo^)
+
+
+def apply_fluvial_erosion_inplace(
+    mut heights: List[Float32],
+    mut drainage_area: List[Float32],
+    nx: Int,
+    nz: Int,
+    cell_size_m: Float32,
+    hardness: List[Float32],
+    iters: Int = 4,
+    dt: Float32 = Float32(0.5),
+    uplift_rate: Float32 = Float32(0.0),
+    k_erode: Float32 = Float32(1.6e-4),
+    m_area: Float32 = Float32(0.45),
+    diffusion: Float32 = Float32(0.04),
+    preserve_boundary_heights: Bool = True,
+) -> Float64:
+    """Runs strata-hardness-aware implicit stream-power fluvial erosion directly on a rectangular height grid.
+
+    Returns total volume eroded (sum of `max(0, h_before - h_after)`). When
+    `preserve_boundary_heights=True`, outer border cells keep their input elevation
+    instead of clamping to sea level, allowing seamless tiled halo-border erosion.
+    """
+    var n2 = nx * nz
+    if nx < 3 or nz < 3 or len(heights) < n2:
+        return Float64(0.0)
+    if len(drainage_area) < n2:
+        drainage_area = List[Float32](length=n2, fill=Float32(0.0))
+
+    var cell_m = max(Float32(0.05), cell_size_m)
+    var cell_area = cell_m * cell_m
+    var has_hard = len(hardness) >= n2
+    var total_eroded = Float64(0.0)
+
+    for _ in range(max(1, iters)):
+        var pf = _priority_flood_receivers_rect(heights, nx, nz)
+        ref receiver = pf[0]
+        ref topo = pf[1]
+
+        for i in range(n2):
+            drainage_area[i] = cell_area
+        for ti in range(len(topo) - 1, -1, -1):
+            var c = topo[ti]
+            var rec = receiver[c]
+            if rec != c:
+                drainage_area[rec] += drainage_area[c]
+
+        for ti in range(len(topo)):
+            var c = topo[ti]
+            var rec = receiver[c]
+            if rec == c:
+                if not preserve_boundary_heights:
+                    heights[c] = Float32(0.0)
+                continue
+            var cx = c % nx
+            var cz = c // nx
+            var rx = rec % nx
+            var rz = rec // nx
+            var dist = cell_m * (Float32(1.4142135) if (cx != rx and cz != rz) else Float32(1.0))
+            var area_pow = pow(max(Float32(1.0), drainage_area[c]), m_area)
+            var erod_mul = Float32(1.0)
+            if has_hard:
+                erod_mul = max(Float32(0.15), Float32(1.12) - hardness[c] * Float32(0.95))
+            var coeff = dt * k_erode * erod_mul * area_pow / max(Float32(1e-3), dist)
+            var h_old = heights[c]
+            var h_new = (h_old + dt * uplift_rate + coeff * heights[rec]) / (Float32(1.0) + coeff)
+            var h_clamped = max(heights[rec], h_new)
+            if h_clamped < h_old:
+                total_eroded += Float64(h_old - h_clamped)
+            heights[c] = h_clamped
+
+        if diffusion > Float32(0.0):
+            var nxt = heights.copy()
+            for z in range(1, nz - 1):
+                for x in range(1, nx - 1):
+                    var i = z * nx + x
+                    var avg = (
+                        heights[i - 1]
+                        + heights[i + 1]
+                        + heights[i - nx]
+                        + heights[i + nx]
+                    ) * Float32(0.25)
+                    var d_mul = Float32(1.0)
+                    if has_hard:
+                        d_mul = max(Float32(0.25), Float32(1.05) - hardness[i] * Float32(0.75))
+                    nxt[i] = heights[i] + (avg - heights[i]) * (diffusion * d_mul)
+            heights = nxt^
+
+    return total_eroded
+

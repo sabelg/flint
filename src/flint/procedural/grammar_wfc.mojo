@@ -21,11 +21,17 @@ from flint.core.rng import DetRng
 from flint.assets.model import NativeMesh
 from flint.procedural.shapes import box, merge, recompute_normals
 from flint.procedural.arch_kit import (
+    build_4sided_cga_facade_shell,
     build_colonnade_arcade_bay,
     build_facade_mullion_spandrel_grid,
     build_rooftop_hvac_chiller,
 )
 from flint.procedural.biome_scatter import BiomeExclusionZone
+from flint.procedural.floorplan import (
+    FloorplanSpec,
+    floorplan_to_3d_mesh,
+    generate_floorplan_for_footprint,
+)
 from flint.procedural.layout_solver import LayoutEntityProxy
 from flint.procedural.terrain_graph import TerrainField
 from flint.procedural.weathering import WeatheringConfig, analyze_mesh_weathering
@@ -80,6 +86,121 @@ def _popcount64(v_in: UInt64) -> Int:
         v &= v - UInt64(1)
         c += 1
     return c
+
+
+comptime WFC_MAX_TILES: Int = 256
+
+
+@fieldwise_init
+struct WfcBitset(Copyable, ImplicitlyCopyable, Movable):
+    """Fixed-width 256-bit (4 x UInt64) tile domain bitset — removes the 64-tile WFC cap with zero heap allocs."""
+
+    var w0: UInt64
+    var w1: UInt64
+    var w2: UInt64
+    var w3: UInt64
+
+    @staticmethod
+    @always_inline
+    def empty() -> Self:
+        return Self(UInt64(0), UInt64(0), UInt64(0), UInt64(0))
+
+    @staticmethod
+    def all_first(n_tiles: Int) -> Self:
+        var b = Self.empty()
+        var lim = max(0, min(WFC_MAX_TILES, n_tiles))
+        for i in range(lim):
+            b.set(i)
+        return b
+
+    @staticmethod
+    @always_inline
+    def single(bit: Int) -> Self:
+        var b = Self.empty()
+        b.set(bit)
+        return b
+
+    @always_inline
+    def is_empty(self) -> Bool:
+        return (self.w0 | self.w1 | self.w2 | self.w3) == UInt64(0)
+
+    @always_inline
+    def equals(self, other: Self) -> Bool:
+        return (
+            self.w0 == other.w0
+            and self.w1 == other.w1
+            and self.w2 == other.w2
+            and self.w3 == other.w3
+        )
+
+    @always_inline
+    def test(self, bit: Int) -> Bool:
+        if bit < 0 or bit >= WFC_MAX_TILES:
+            return False
+        var w = bit >> 6
+        var s = UInt64(bit & 63)
+        if w == 0:
+            return ((self.w0 >> s) & UInt64(1)) != UInt64(0)
+        if w == 1:
+            return ((self.w1 >> s) & UInt64(1)) != UInt64(0)
+        if w == 2:
+            return ((self.w2 >> s) & UInt64(1)) != UInt64(0)
+        return ((self.w3 >> s) & UInt64(1)) != UInt64(0)
+
+    @always_inline
+    def set(mut self, bit: Int):
+        if bit < 0 or bit >= WFC_MAX_TILES:
+            return
+        var w = bit >> 6
+        var m = UInt64(1) << UInt64(bit & 63)
+        if w == 0:
+            self.w0 |= m
+        elif w == 1:
+            self.w1 |= m
+        elif w == 2:
+            self.w2 |= m
+        else:
+            self.w3 |= m
+
+    @always_inline
+    def clear(mut self, bit: Int):
+        if bit < 0 or bit >= WFC_MAX_TILES:
+            return
+        var w = bit >> 6
+        var m = ~(UInt64(1) << UInt64(bit & 63))
+        if w == 0:
+            self.w0 &= m
+        elif w == 1:
+            self.w1 &= m
+        elif w == 2:
+            self.w2 &= m
+        else:
+            self.w3 &= m
+
+    @always_inline
+    def bit_and(self, other: Self) -> Self:
+        return Self(self.w0 & other.w0, self.w1 & other.w1, self.w2 & other.w2, self.w3 & other.w3)
+
+    @always_inline
+    def bit_or(self, other: Self) -> Self:
+        return Self(self.w0 | other.w0, self.w1 | other.w1, self.w2 | other.w2, self.w3 | other.w3)
+
+    @always_inline
+    def popcount(self) -> Int:
+        return _popcount64(self.w0) + _popcount64(self.w1) + _popcount64(self.w2) + _popcount64(self.w3)
+
+    def first_set_bit(self) -> Int:
+        var words = Array[UInt64, 4](fill=UInt64(0))
+        words[0] = self.w0; words[1] = self.w1; words[2] = self.w2; words[3] = self.w3
+        for wi in range(4):
+            var v = words[wi]
+            if v != UInt64(0):
+                var b = 0
+                while (v & UInt64(1)) == UInt64(0):
+                    v >>= UInt64(1)
+                    b += 1
+                return wi * 64 + b
+        return -1
 
 
 @always_inline
@@ -182,16 +303,16 @@ struct WfcTileDef(Copyable, Movable):
 
 
 struct WfcTileSet(Copyable, Movable):
-    """Tile catalog (up to 64 oriented prototypes) with precomputed bitmask compatibility."""
+    """Uncapped multi-word tile catalog (up to 256 oriented prototypes) with precomputed bitset compatibility."""
     var tiles: List[WfcTileDef]
-    var compat: List[Array[UInt64, 6]]
+    var compat: List[Array[WfcBitset, 6]]
 
     def __init__(out self):
         self.tiles = List[WfcTileDef]()
-        self.compat = List[Array[UInt64, 6]]()
+        self.compat = List[Array[WfcBitset, 6]]()
 
     def add_tile(mut self, var tile: WfcTileDef, expand_rotations: Bool = False):
-        if len(self.tiles) >= 64:
+        if len(self.tiles) >= WFC_MAX_TILES:
             return
         tile.tile_id = len(self.tiles)
         var base = tile.copy()
@@ -199,7 +320,7 @@ struct WfcTileSet(Copyable, Movable):
         if expand_rotations:
             var cur = base.copy()
             for _ in range(3):
-                if len(self.tiles) >= 64:
+                if len(self.tiles) >= WFC_MAX_TILES:
                     break
                 var nxt = cur.rotated_y_90(len(self.tiles))
                 # Deduplicate identical horizontal socket signatures
@@ -219,14 +340,14 @@ struct WfcTileSet(Copyable, Movable):
         self.compat.clear()
         self.compat.reserve(n)
         for i in range(n):
-            var masks = Array[UInt64, 6](fill=UInt64(0))
+            var masks = Array[WfcBitset, 6](fill=WfcBitset.empty())
             for f in range(6):
                 var opp = opposite_face(f)
                 var si = self.tiles[i].sockets[f]
-                var m = UInt64(0)
+                var m = WfcBitset.empty()
                 for j in range(n):
                     if self.tiles[j].sockets[opp] == si:
-                        m |= UInt64(1) << UInt64(j)
+                        m.set(j)
                 masks[f] = m
             self.compat.append(masks^)
 
@@ -304,6 +425,7 @@ struct WfcSolveResult(Copyable, Movable):
     var ny: Int
     var nz: Int
     var backtracks: Int
+    var trail_undos: Int
     var cells: List[Int]
     var walkable_connected: Bool
     var walkable_count: Int
@@ -314,6 +436,7 @@ struct WfcSolveResult(Copyable, Movable):
         self.ny = ny
         self.nz = nz
         self.backtracks = 0
+        self.trail_undos = 0
         self.cells = List[Int](length=max(0, nx * ny * nz), fill=-1)
         self.walkable_connected = False
         self.walkable_count = 0
@@ -323,24 +446,26 @@ struct WfcSolveResult(Copyable, Movable):
         return self.cells[(y * self.nz + z) * self.nx + x]
 
 
-struct _WfcSnapshot(Copyable, Movable):
-    var domains: List[UInt64]
+@fieldwise_init
+struct _WfcTrailEntry(Copyable, ImplicitlyCopyable, Movable):
+    var cell_idx: Int
+    var prev_domain: WfcBitset
+
+
+@fieldwise_init
+struct _WfcDecisionFrame(Copyable, ImplicitlyCopyable, Movable):
+    var trail_mark: Int
     var cell_idx: Int
     var tried_tile: Int
 
-    def __init__(out self, domains: List[UInt64], cell_idx: Int, tried_tile: Int):
-        self.domains = domains.copy()
-        self.cell_idx = cell_idx
-        self.tried_tile = tried_tile
-
 
 struct WfcGrid3D(Copyable, Movable):
-    """3D Backtracking Wave Function Collapse solver with AC-3 propagation."""
+    """Uncapped (256-tile) 3D Backtracking Wave Function Collapse solver with AC-3 & undo-trail stack."""
     var nx: Int
     var ny: Int
     var nz: Int
     var tileset: WfcTileSet
-    var domains: List[UInt64]
+    var domains: List[WfcBitset]
     var last_result: WfcSolveResult
 
     def __init__(out self, nx: Int, ny: Int, nz: Int, tileset: WfcTileSet):
@@ -349,11 +474,9 @@ struct WfcGrid3D(Copyable, Movable):
         self.nz = max(1, min(64, nz))
         self.tileset = tileset.copy()
         var n_cells = self.nx * self.ny * self.nz
-        var n_tiles = min(64, len(self.tileset.tiles))
-        var full_mask = UInt64(0)
-        for t in range(n_tiles):
-            full_mask |= UInt64(1) << UInt64(t)
-        self.domains = List[UInt64](length=n_cells, fill=full_mask)
+        var n_tiles = min(WFC_MAX_TILES, len(self.tileset.tiles))
+        var full_mask = WfcBitset.all_first(n_tiles)
+        self.domains = List[WfcBitset](length=n_cells, fill=full_mask)
         self.last_result = WfcSolveResult(self.nx, self.ny, self.nz)
         self._apply_vertical_ground_constraints()
 
@@ -363,32 +486,35 @@ struct WfcGrid3D(Copyable, Movable):
 
     def _apply_vertical_ground_constraints(mut self):
         """Ground layer `y == 0` requires `SOCK_GROUND` on `-Y`; upper layers disallow `SOCK_GROUND` on `-Y`."""
-        var n_tiles = min(64, len(self.tileset.tiles))
-        var ground_mask = UInt64(0)
-        var upper_mask = UInt64(0)
+        var n_tiles = min(WFC_MAX_TILES, len(self.tileset.tiles))
+        var ground_mask = WfcBitset.empty()
+        var upper_mask = WfcBitset.empty()
         for t in range(n_tiles):
             var bot_sock = self.tileset.tiles[t].sockets[FACE_NEG_Y]
             if bot_sock == SOCK_GROUND:
-                ground_mask |= UInt64(1) << UInt64(t)
+                ground_mask.set(t)
             else:
-                upper_mask |= UInt64(1) << UInt64(t)
-        if ground_mask == UInt64(0):
+                upper_mask.set(t)
+        if ground_mask.is_empty():
             return
         for z in range(self.nz):
             for x in range(self.nx):
-                self.domains[self._idx(x, 0, z)] &= ground_mask
+                var gi = self._idx(x, 0, z)
+                self.domains[gi] = self.domains[gi].bit_and(ground_mask)
                 for y in range(1, self.ny):
-                    if upper_mask != UInt64(0):
-                        self.domains[self._idx(x, y, z)] &= upper_mask
+                    if not upper_mask.is_empty():
+                        var ui = self._idx(x, y, z)
+                        self.domains[ui] = self.domains[ui].bit_and(upper_mask)
 
     def pin_cell_tile(mut self, x: Int, y: Int, z: Int, tile_id: Int) -> Bool:
         if x < 0 or x >= self.nx or y < 0 or y >= self.ny or z < 0 or z >= self.nz:
             return False
-        if tile_id < 0 or tile_id >= len(self.tileset.tiles):
+        if tile_id < 0 or tile_id >= len(self.tileset.tiles) or tile_id >= WFC_MAX_TILES:
             return False
         var idx = self._idx(x, y, z)
-        self.domains[idx] = UInt64(1) << UInt64(tile_id)
-        return self._propagate_from(idx)
+        self.domains[idx] = WfcBitset.single(tile_id)
+        var dummy_trail = List[_WfcTrailEntry]()
+        return self._propagate_from(idx, dummy_trail, False)
 
     def _neighbor(self, idx: Int, face: Int) -> Int:
         var layer = self.nx * self.nz
@@ -408,38 +534,51 @@ struct WfcGrid3D(Copyable, Movable):
             return self._idx(x, y, z + 1) if z + 1 < self.nz else -1
         return self._idx(x, y, z - 1) if z > 0 else -1
 
-    def _propagate_from(mut self, seed_idx: Int) -> Bool:
+    def _propagate_from(
+        mut self,
+        seed_idx: Int,
+        mut trail: List[_WfcTrailEntry],
+        record_trail: Bool,
+    ) -> Bool:
         var queue = List[Int]()
         var in_q = List[Bool](length=len(self.domains), fill=False)
         queue.append(seed_idx)
         in_q[seed_idx] = True
         var head = 0
-        var n_tiles = min(64, len(self.tileset.tiles))
+        var n_tiles = min(WFC_MAX_TILES, len(self.tileset.tiles))
 
         while head < len(queue):
             var ci = queue[head]
             head += 1
             in_q[ci] = False
             var dom = self.domains[ci]
-            if dom == UInt64(0):
+            if dom.is_empty():
                 return False
+            var words = Array[UInt64, 4](fill=UInt64(0))
+            words[0] = dom.w0; words[1] = dom.w1; words[2] = dom.w2; words[3] = dom.w3
             for f in range(6):
                 var ni = self._neighbor(ci, f)
                 if ni < 0:
                     continue
-                var allowed = UInt64(0)
-                var tmp = dom
-                var bit_idx = 0
-                while tmp != UInt64(0) and bit_idx < n_tiles:
-                    if (tmp & UInt64(1)) != UInt64(0):
-                        allowed |= self.tileset.compat[bit_idx][f]
-                    tmp >>= UInt64(1)
-                    bit_idx += 1
+                var allowed = WfcBitset.empty()
+                for wi in range(4):
+                    var tmp = words[wi]
+                    if tmp == UInt64(0):
+                        continue
+                    var base = wi * 64
+                    var b = 0
+                    while tmp != UInt64(0) and (base + b) < n_tiles:
+                        if (tmp & UInt64(1)) != UInt64(0):
+                            allowed = allowed.bit_or(self.tileset.compat[base + b][f])
+                        tmp >>= UInt64(1)
+                        b += 1
                 var old_nd = self.domains[ni]
-                var new_nd = old_nd & allowed
-                if new_nd == UInt64(0):
+                var new_nd = old_nd.bit_and(allowed)
+                if new_nd.is_empty():
                     return False
-                if new_nd != old_nd:
+                if not new_nd.equals(old_nd):
+                    if record_trail:
+                        trail.append(_WfcTrailEntry(ni, old_nd))
                     self.domains[ni] = new_nd
                     if not in_q[ni]:
                         queue.append(ni)
@@ -449,23 +588,29 @@ struct WfcGrid3D(Copyable, Movable):
     def _pick_min_entropy_cell(self, mut rng: DetRng) -> Int:
         var best_idx = -1
         var best_score = Float32(1.0e30)
-        var n_tiles = min(64, len(self.tileset.tiles))
+        var n_tiles = min(WFC_MAX_TILES, len(self.tileset.tiles))
         for i in range(len(self.domains)):
             var dom = self.domains[i]
-            var cnt = _popcount64(dom)
+            var cnt = dom.popcount()
             if cnt <= 1:
                 continue
             var sum_w = Float32(0.0)
             var sum_wlogw = Float32(0.0)
-            var tmp = dom
-            var t = 0
-            while tmp != UInt64(0) and t < n_tiles:
-                if (tmp & UInt64(1)) != UInt64(0):
-                    var w = self.tileset.tiles[t].weight
-                    sum_w += w
-                    sum_wlogw += w * log(max(Float32(1.0e-5), w))
-                tmp >>= UInt64(1)
-                t += 1
+            var words = Array[UInt64, 4](fill=UInt64(0))
+            words[0] = dom.w0; words[1] = dom.w1; words[2] = dom.w2; words[3] = dom.w3
+            for wi in range(4):
+                var tmp = words[wi]
+                if tmp == UInt64(0):
+                    continue
+                var base = wi * 64
+                var b = 0
+                while tmp != UInt64(0) and (base + b) < n_tiles:
+                    if (tmp & UInt64(1)) != UInt64(0):
+                        var w = self.tileset.tiles[base + b].weight
+                        sum_w += w
+                        sum_wlogw += w * log(max(Float32(1.0e-5), w))
+                    tmp >>= UInt64(1)
+                    b += 1
             var ent = log(max(Float32(1.0e-5), sum_w)) - sum_wlogw / max(Float32(1.0e-5), sum_w)
             var score = ent + rng.next_f32() * Float32(1.0e-4)
             if score < best_score:
@@ -473,42 +618,53 @@ struct WfcGrid3D(Copyable, Movable):
                 best_idx = i
         return best_idx
 
-    def _choose_weighted_tile(self, dom: UInt64, mut rng: DetRng) -> Int:
-        var n_tiles = min(64, len(self.tileset.tiles))
+    def _choose_weighted_tile(self, dom: WfcBitset, mut rng: DetRng) -> Int:
+        var n_tiles = min(WFC_MAX_TILES, len(self.tileset.tiles))
+        var words = Array[UInt64, 4](fill=UInt64(0))
+        words[0] = dom.w0; words[1] = dom.w1; words[2] = dom.w2; words[3] = dom.w3
         var total_w = Float32(0.0)
-        var tmp = dom
-        var t = 0
-        while tmp != UInt64(0) and t < n_tiles:
-            if (tmp & UInt64(1)) != UInt64(0):
-                total_w += self.tileset.tiles[t].weight
-            tmp >>= UInt64(1)
-            t += 1
+        for wi in range(4):
+            var tmp = words[wi]
+            if tmp == UInt64(0):
+                continue
+            var base = wi * 64
+            var b = 0
+            while tmp != UInt64(0) and (base + b) < n_tiles:
+                if (tmp & UInt64(1)) != UInt64(0):
+                    total_w += self.tileset.tiles[base + b].weight
+                tmp >>= UInt64(1)
+                b += 1
         var pick = rng.next_f32() * total_w
         var acc = Float32(0.0)
         var last_valid = -1
-        tmp = dom
-        t = 0
-        while tmp != UInt64(0) and t < n_tiles:
-            if (tmp & UInt64(1)) != UInt64(0):
-                last_valid = t
-                acc += self.tileset.tiles[t].weight
-                if acc >= pick:
-                    return t
-            tmp >>= UInt64(1)
-            t += 1
+        for wi in range(4):
+            var tmp = words[wi]
+            if tmp == UInt64(0):
+                continue
+            var base = wi * 64
+            var b = 0
+            while tmp != UInt64(0) and (base + b) < n_tiles:
+                if (tmp & UInt64(1)) != UInt64(0):
+                    last_valid = base + b
+                    acc += self.tileset.tiles[base + b].weight
+                    if acc >= pick:
+                        return base + b
+                tmp >>= UInt64(1)
+                b += 1
         return last_valid
 
     def solve(mut self, seed: Int = 42, max_backtracks: Int = 512) -> WfcSolveResult:
-        """Solves the 3D WFC grid deterministically with full backtracking."""
+        """Solves the 3D WFC grid deterministically with O(changed-cells) undo-trail backtracking."""
         var res = WfcSolveResult(self.nx, self.ny, self.nz)
         if len(self.tileset.tiles) == 0:
             return res^
         var rng = DetRng(UInt64(seed if seed != 0 else 1))
-        var stack = List[_WfcSnapshot]()
+        var trail = List[_WfcTrailEntry]()
+        var stack = List[_WfcDecisionFrame]()
 
         # Initial global AC-3 pass
         for i in range(len(self.domains)):
-            if not self._propagate_from(i):
+            if not self._propagate_from(i, trail, False):
                 self.last_result = res.copy()
                 return res^
 
@@ -518,24 +674,33 @@ struct WfcGrid3D(Copyable, Movable):
             steps += 1
             var ci = self._pick_min_entropy_cell(rng)
             if ci < 0:
-                # All cells collapsed!
                 res.solved = True
                 break
             var chosen = self._choose_weighted_tile(self.domains[ci], rng)
             if chosen < 0:
                 break
-            stack.append(_WfcSnapshot(self.domains, ci, chosen))
-            self.domains[ci] = UInt64(1) << UInt64(chosen)
-            if not self._propagate_from(ci):
-                # Backtrack until a branch with remaining choices succeeds
+            var mark = len(trail)
+            stack.append(_WfcDecisionFrame(mark, ci, chosen))
+            trail.append(_WfcTrailEntry(ci, self.domains[ci]))
+            self.domains[ci] = WfcBitset.single(chosen)
+            if not self._propagate_from(ci, trail, True):
+                # Unwind undo-trail stack without copying the full grid!
                 var recovered = False
                 while len(stack) > 0 and res.backtracks < max_backtracks:
                     res.backtracks += 1
-                    var snap = stack.pop()
-                    self.domains = snap.domains.copy()
-                    var ban_mask = ~(UInt64(1) << UInt64(snap.tried_tile))
-                    self.domains[snap.cell_idx] &= ban_mask
-                    if self.domains[snap.cell_idx] != UInt64(0) and self._propagate_from(snap.cell_idx):
+                    var frame = stack.pop()
+                    while len(trail) > frame.trail_mark:
+                        var ent = trail.pop()
+                        self.domains[ent.cell_idx] = ent.prev_domain
+                        res.trail_undos += 1
+                    # Ban the failed choice (record on parent's trail if nested)
+                    var old_c = self.domains[frame.cell_idx]
+                    var next_c = old_c
+                    next_c.clear(frame.tried_tile)
+                    if len(stack) > 0:
+                        trail.append(_WfcTrailEntry(frame.cell_idx, old_c))
+                    self.domains[frame.cell_idx] = next_c
+                    if not next_c.is_empty() and self._propagate_from(frame.cell_idx, trail, len(stack) > 0):
                         recovered = True
                         break
                 if not recovered:
@@ -544,11 +709,8 @@ struct WfcGrid3D(Copyable, Movable):
 
         if res.solved:
             for i in range(len(self.domains)):
-                var dom = self.domains[i]
-                var t = 0
-                while t < 64 and ((dom >> UInt64(t)) & UInt64(1)) == UInt64(0):
-                    t += 1
-                res.cells[i] = t if t < len(self.tileset.tiles) else 0
+                var t = self.domains[i].first_set_bit()
+                res.cells[i] = t if (t >= 0 and t < len(self.tileset.tiles)) else 0
             var wc = self._check_walkable_connectivity(res)
             res.walkable_connected = wc[0]
             res.walkable_count = wc[1]
@@ -801,6 +963,99 @@ struct ScopeBox(Copyable, ImplicitlyCopyable, Movable):
             out.append(ScopeBox(Vec3(ox, self.origin.y, oz), Vec3(w, self.size.y, self.size.z), self.yaw_rad))
         return out^
 
+    def split_x(self, ratios: List[Float32]) -> List[ScopeBox]:
+        """Splits this scope horizontally along local X according to positive `ratios`."""
+        var out = List[ScopeBox]()
+        var sum_r = Float32(0.0)
+        for i in range(len(ratios)):
+            sum_r += max(Float32(0.0), ratios[i])
+        if sum_r <= Float32(1.0e-6):
+            out.append(self)
+            return out^
+        var cy = det_cos(self.yaw_rad)
+        var sy = det_sin(self.yaw_rad)
+        var cur_lx = -self.size.x * Float32(0.5)
+        for i in range(len(ratios)):
+            var w = self.size.x * (max(Float32(0.0), ratios[i]) / sum_r)
+            var mid_lx = cur_lx + w * Float32(0.5)
+            var ox = self.origin.x + mid_lx * cy
+            var oz = self.origin.z - mid_lx * sy
+            out.append(ScopeBox(Vec3(ox, self.origin.y, oz), Vec3(w, self.size.y, self.size.z), self.yaw_rad))
+            cur_lx += w
+        return out^
+
+    def split_z(self, ratios: List[Float32]) -> List[ScopeBox]:
+        """Splits this scope horizontally along local Z according to positive `ratios`."""
+        var out = List[ScopeBox]()
+        var sum_r = Float32(0.0)
+        for i in range(len(ratios)):
+            sum_r += max(Float32(0.0), ratios[i])
+        if sum_r <= Float32(1.0e-6):
+            out.append(self)
+            return out^
+        var cy = det_cos(self.yaw_rad)
+        var sy = det_sin(self.yaw_rad)
+        var cur_lz = -self.size.z * Float32(0.5)
+        for i in range(len(ratios)):
+            var d = self.size.z * (max(Float32(0.0), ratios[i]) / sum_r)
+            var mid_lz = cur_lz + d * Float32(0.5)
+            var ox = self.origin.x + mid_lz * sy
+            var oz = self.origin.z + mid_lz * cy
+            out.append(ScopeBox(Vec3(ox, self.origin.y, oz), Vec3(self.size.x, self.size.y, d), self.yaw_rad))
+            cur_lz += d
+        return out^
+
+    def setback(self, inset_x: Float32, inset_z: Float32) -> ScopeBox:
+        """Returns an inset `ScopeBox` shrunk along local X and Z (for upper-story tower setbacks)."""
+        var nw = max(Float32(1.0), self.size.x - max(Float32(0.0), inset_x) * Float32(2.0))
+        var nd = max(Float32(1.0), self.size.z - max(Float32(0.0), inset_z) * Float32(2.0))
+        return ScopeBox(self.origin, Vec3(nw, self.size.y, nd), self.yaw_rad)
+
+    def comp_side_faces(self, face_depth: Float32 = Float32(0.12)) -> List[ScopeBox]:
+        """CGA `comp(f)` extraction returning all 4 oriented exterior side facade scopes (`+Z, +X, -Z, -X`)."""
+        var out = List[ScopeBox](capacity=4)
+        var cy = det_cos(self.yaw_rad)
+        var sy = det_sin(self.yaw_rad)
+        var hw = self.size.x * Float32(0.5)
+        var hd = self.size.z * Float32(0.5)
+        var fd = max(Float32(0.04), face_depth)
+        comptime HALF_PI: Float32 = Float32(1.57079632679)
+        comptime FULL_PI: Float32 = Float32(3.14159265359)
+
+        # 0: +Z front face (local normal +Z, width = size.x)
+        out.append(
+            ScopeBox(
+                Vec3(self.origin.x + hd * sy, self.origin.y, self.origin.z + hd * cy),
+                Vec3(self.size.x, self.size.y, fd),
+                self.yaw_rad,
+            )
+        )
+        # 1: +X right face (local normal +X, width = size.z)
+        out.append(
+            ScopeBox(
+                Vec3(self.origin.x + hw * cy, self.origin.y, self.origin.z - hw * sy),
+                Vec3(self.size.z, self.size.y, fd),
+                self.yaw_rad + HALF_PI,
+            )
+        )
+        # 2: -Z back face (local normal -Z, width = size.x)
+        out.append(
+            ScopeBox(
+                Vec3(self.origin.x - hd * sy, self.origin.y, self.origin.z - hd * cy),
+                Vec3(self.size.x, self.size.y, fd),
+                self.yaw_rad + FULL_PI,
+            )
+        )
+        # 3: -X left face (local normal -X, width = size.z)
+        out.append(
+            ScopeBox(
+                Vec3(self.origin.x - hw * cy, self.origin.y, self.origin.z + hw * sy),
+                Vec3(self.size.z, self.size.y, fd),
+                self.yaw_rad - HALF_PI,
+            )
+        )
+        return out^
+
 
 @fieldwise_init
 struct BuildingStyle(Copyable, ImplicitlyCopyable, Movable):
@@ -934,16 +1189,24 @@ def synthesize_split_grammar_building(
             _transform_mesh(mass, Vec3(fs.origin.x, fs.origin.y + fs.size.y * Float32(0.5), fs.origin.z), fs.yaw_rad)
             parts.append(mass^)
             if style.use_mullion_facade:
-                var fac = build_facade_mullion_spandrel_grid(w * Float32(0.92), fs.size.y * Float32(0.84), max(2, Int(w / Float32(1.6))), 1)
-                var cy = det_cos(fs.yaw_rad)
-                var sy = det_sin(fs.yaw_rad)
-                var fz = d * Float32(0.5) + Float32(0.06)
-                _transform_mesh(
-                    fac,
-                    Vec3(fs.origin.x + fz * sy, fs.origin.y + fs.size.y * Float32(0.08), fs.origin.z + fz * cy),
-                    fs.yaw_rad,
-                )
-                parts.append(fac^)
+                var side_faces = fs.comp_side_faces(Float32(0.12))
+                for sfi in range(len(side_faces)):
+                    var sf = side_faces[sfi]
+                    var fac = build_facade_mullion_spandrel_grid(
+                        sf.size.x * Float32(0.92),
+                        sf.size.y * Float32(0.84),
+                        max(2, Int(sf.size.x / Float32(1.8))),
+                        1,
+                    )
+                    var sf_cy = det_cos(sf.yaw_rad)
+                    var sf_sy = det_sin(sf.yaw_rad)
+                    var off_n = Float32(0.06)
+                    _transform_mesh(
+                        fac,
+                        Vec3(sf.origin.x + off_n * sf_sy, sf.origin.y + sf.size.y * Float32(0.08), sf.origin.z + off_n * sf_cy),
+                        sf.yaw_rad,
+                    )
+                    parts.append(fac^)
 
         # Cornice ledge band between floors
         var cornice = box(w + style.cornice_overhang * Float32(2.0), Float32(0.22), d + style.cornice_overhang * Float32(2.0))
@@ -981,6 +1244,119 @@ def synthesize_split_grammar_building(
         rotation=_yaw_quat(scope.yaw_rad),
         scale=Vec3(1.0, 1.0, 1.0),
         local_half_extents=he,
+        movable=False,
+    )
+    return out^
+
+
+struct CgaBuildingWithInterior(Copyable, Movable):
+    """Coupled 4-sided `ScopeBox` CGA exterior facade + generative door-carved interior `FloorplanSpec`."""
+
+    var exterior_mesh: NativeMesh
+    var interior_mesh: NativeMesh
+    var combined_mesh: NativeMesh
+    var floorplan: FloorplanSpec
+    var facade_scopes: List[ScopeBox]
+    var exclusion_zone: BiomeExclusionZone
+    var layout_proxy: LayoutEntityProxy
+
+    def __init__(out self):
+        self.exterior_mesh = NativeMesh()
+        self.interior_mesh = NativeMesh()
+        self.combined_mesh = NativeMesh()
+        self.floorplan = FloorplanSpec()
+        self.facade_scopes = List[ScopeBox]()
+        self.exclusion_zone = BiomeExclusionZone.aabb(Vec3(), Vec3())
+        self.layout_proxy = LayoutEntityProxy(0)
+
+
+def eval_cga_building_facades(
+    scope: ScopeBox,
+    style: BuildingStyle = BuildingStyle(),
+    include_interior: Bool = True,
+    room_count: Int = 5,
+    seed: Int = 42,
+    entity_id: Int = 1,
+) -> CgaBuildingWithInterior:
+    """Evaluates a 4-sided `ScopeBox` CGA split/repeat/setback facade grammar coupled to a
+    generative door-carved `FloorplanSpec` interior matching the building footprint."""
+    var out = CgaBuildingWithInterior()
+    var w = max(Float32(6.0), scope.size.x)
+    var d = max(Float32(6.0), scope.size.z)
+    var stories = max(1, min(10, style.stories))
+    var sh = max(Float32(2.8), style.story_height)
+    var total_h = Float32(stories) * sh
+    var body_scope = ScopeBox(scope.origin, Vec3(w, total_h, d), scope.yaw_rad)
+    out.facade_scopes = body_scope.comp_side_faces(Float32(0.16))
+
+    # 1. 4-sided CGA facade shell + stepped upper setback (if >= 3 stories) + roof
+    var ext_parts = List[NativeMesh]()
+    var shell = build_4sided_cga_facade_shell(
+        w, total_h, d, stories, Float32(2.4), True, Float32(1.8)
+    )
+    _transform_mesh(shell, scope.origin, scope.yaw_rad)
+    ext_parts.append(shell^)
+
+    if stories >= 3:
+        var top_setback = body_scope.setback(w * Float32(0.14), d * Float32(0.14))
+        var penthouse_h = sh * Float32(0.85)
+        var pent = build_4sided_cga_facade_shell(
+            top_setback.size.x, penthouse_h, top_setback.size.z, 1, Float32(2.2), False, Float32(1.2)
+        )
+        _transform_mesh(pent, Vec3(scope.origin.x, scope.origin.y + total_h, scope.origin.z), scope.yaw_rad)
+        ext_parts.append(pent^)
+        var pent_roof = box(top_setback.size.x + Float32(0.3), Float32(0.24), top_setback.size.z + Float32(0.3))
+        _transform_mesh(
+            pent_roof,
+            Vec3(scope.origin.x, scope.origin.y + total_h + penthouse_h + Float32(0.12), scope.origin.z),
+            scope.yaw_rad,
+        )
+        ext_parts.append(pent_roof^)
+    else:
+        var flat_roof = box(w + Float32(0.3), Float32(0.24), d + Float32(0.3))
+        _transform_mesh(flat_roof, Vec3(scope.origin.x, scope.origin.y + total_h + Float32(0.12), scope.origin.z), scope.yaw_rad)
+        ext_parts.append(flat_roof^)
+
+    out.exterior_mesh = merge(ext_parts)
+    out.exterior_mesh.ensure_bounds()
+
+    # 2. Generative door-carved interior floorplan aligned inside the ground-floor footprint
+    out.floorplan = generate_floorplan_for_footprint(
+        "cga_interior_" + String(entity_id),
+        max(Float32(5.2), w - Float32(0.4)),
+        max(Float32(5.2), d - Float32(0.4)),
+        sh,
+        room_count,
+        seed,
+    )
+    if include_interior:
+        var int_mesh = floorplan_to_3d_mesh(out.floorplan, min(Float32(2.2), sh - Float32(0.4)))
+        # Center floorplan `[0..fp_w] x [0..fp_h]` around `scope.origin` and rotate by `scope.yaw_rad`
+        var nv = int_mesh.vertex_count()
+        var half_fw = out.floorplan.footprint_w_m * Float32(0.5)
+        var half_fh = out.floorplan.footprint_h_m * Float32(0.5)
+        for vi in range(nv):
+            int_mesh.positions[vi * 3] -= half_fw
+            int_mesh.positions[vi * 3 + 2] -= half_fh
+        _transform_mesh(int_mesh, scope.origin, scope.yaw_rad)
+        out.interior_mesh = int_mesh^
+        var comb = List[NativeMesh]()
+        comb.append(out.exterior_mesh.copy())
+        comb.append(out.interior_mesh.copy())
+        out.combined_mesh = merge(comb)
+    else:
+        out.combined_mesh = out.exterior_mesh.copy()
+
+    var lo = Vec3(scope.origin.x - w * Float32(0.55), scope.origin.y - style.plinth_depth, scope.origin.z - d * Float32(0.55))
+    var hi = Vec3(scope.origin.x + w * Float32(0.55), scope.origin.y + total_h + sh, scope.origin.z + d * Float32(0.55))
+    out.exclusion_zone = BiomeExclusionZone.aabb(lo, hi)
+    out.layout_proxy = LayoutEntityProxy(
+        entity_id=entity_id,
+        name="cga_building_" + String(entity_id),
+        position=(lo + hi) * Float32(0.5),
+        rotation=_yaw_quat(scope.yaw_rad),
+        scale=Vec3(1.0, 1.0, 1.0),
+        local_half_extents=(hi - lo) * Float32(0.5),
         movable=False,
     )
     return out^

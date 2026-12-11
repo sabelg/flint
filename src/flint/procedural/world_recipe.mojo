@@ -40,12 +40,24 @@ from flint.procedural.weathering import (
 )
 from flint.procedural.terrain_graph import (
     HydraulicErosionConfig,
+    PagedTerrainAtlas,
     SplineCarveResult,
     SplineNetworkGraph,
     TerrainField,
     TerrainSpline,
     ThermalErosionConfig,
 )
+from flint.procedural.geology import StrataColumn
+from flint.procedural.forest_succession import ForestSuccessionResult
+from flint.procedural.brush_level import BrushLevel
+from flint.procedural.layout_solver import (
+    LayoutArrangement,
+    LayoutConstraint,
+    LayoutEntityProxy,
+    LayoutSolveResult,
+    solve_layout,
+)
+from flint.procedural.urban_twilight import UrbanBlockOutput, build_cga_urban_block
 from flint.procedural.grammar_wfc import (
     WfcGrid3D,
     WfcSolveResult,
@@ -61,6 +73,11 @@ comptime RECIPE_OP_SDF_PROP: Int = 2
 comptime RECIPE_OP_WFC_SETTLEMENT: Int = 3
 comptime RECIPE_OP_BIOME_SCATTER: Int = 4
 comptime RECIPE_OP_WEATHERING: Int = 5
+comptime RECIPE_OP_BRUSH_LEVEL: Int = 6
+comptime RECIPE_OP_LAYOUT_SOLVE: Int = 7
+comptime RECIPE_OP_PAGED_TERRAIN: Int = 8
+comptime RECIPE_OP_ECOLOGY: Int = 9
+comptime RECIPE_OP_URBAN_BLOCK: Int = 10
 
 comptime RECIPE_BLOB_TAG: UInt32 = fourcc("WRCP")
 comptime RECIPE_BLOB_VERSION: Int = 1
@@ -103,6 +120,16 @@ def recipe_op_name(op_kind: Int) -> String:
         return "biome_scatter"
     if op_kind == RECIPE_OP_WEATHERING:
         return "weathering"
+    if op_kind == RECIPE_OP_BRUSH_LEVEL:
+        return "brush_level"
+    if op_kind == RECIPE_OP_LAYOUT_SOLVE:
+        return "layout_solve"
+    if op_kind == RECIPE_OP_PAGED_TERRAIN:
+        return "paged_terrain"
+    if op_kind == RECIPE_OP_ECOLOGY:
+        return "ecology"
+    if op_kind == RECIPE_OP_URBAN_BLOCK:
+        return "urban_block"
     return "unknown"
 
 
@@ -129,8 +156,69 @@ struct RecipeParam(Copyable, Movable):
         return Self(name, v, lo, hi, max(Float32(0.0), _fin_f32(step, 0.0)))
 
 
+struct RecipeNodePayload(Copyable, Movable):
+    """Typed per-node payload eliminating global graph-level data bottlenecks."""
+
+    var has_brush_level: Bool
+    var brush_level: BrushLevel
+    var has_layout: Bool
+    var layout_proxies: List[LayoutEntityProxy]
+    var layout_constraints: List[LayoutConstraint]
+    var layout_arrangement: LayoutArrangement
+    var biome_name: String
+    var strata_volcanic: Bool
+    var urban_include_interiors: Bool
+
+    def __init__(out self):
+        self.has_brush_level = False
+        self.brush_level = BrushLevel("node_brush")
+        self.has_layout = False
+        self.layout_proxies = List[LayoutEntityProxy]()
+        self.layout_constraints = List[LayoutConstraint]()
+        self.layout_arrangement = LayoutArrangement()
+        self.biome_name = "temperate"
+        self.strata_volcanic = False
+        self.urban_include_interiors = True
+
+    def content_hash(self) -> UInt64:
+        var bw = BlobWriter()
+        bw.boolean(self.has_brush_level)
+        if self.has_brush_level:
+            bw.integer(len(self.brush_level.brushes))
+            for bi in range(len(self.brush_level.brushes)):
+                ref br = self.brush_level.brushes[bi]
+                bw.boolean(br.is_solid)
+                bw.integer(len(br.planes))
+                for pi in range(len(br.planes)):
+                    ref pl = br.planes[pi]
+                    bw.f32(pl.normal.x); bw.f32(pl.normal.y); bw.f32(pl.normal.z)
+                    bw.f32(pl.dist)
+                    bw.text(pl.material)
+            bw.integer(len(self.brush_level.entities))
+        bw.boolean(self.has_layout)
+        if self.has_layout:
+            bw.integer(len(self.layout_proxies))
+            for i in range(len(self.layout_proxies)):
+                ref pr = self.layout_proxies[i]
+                bw.integer(pr.entity_id)
+                bw.f32(pr.position.x); bw.f32(pr.position.y); bw.f32(pr.position.z)
+                bw.f32(pr.local_half_extents.x); bw.f32(pr.local_half_extents.y); bw.f32(pr.local_half_extents.z)
+                bw.boolean(pr.movable)
+            bw.integer(len(self.layout_constraints))
+            for i in range(len(self.layout_constraints)):
+                ref c = self.layout_constraints[i]
+                bw.integer(c.kind)
+                bw.integer(c.subject_entity_id)
+                bw.integer(c.target_entity_id)
+                bw.f32(c.min_m); bw.f32(c.max_m); bw.f32(c.margin_m)
+        bw.text(self.biome_name)
+        bw.boolean(self.strata_volcanic)
+        bw.boolean(self.urban_include_interiors)
+        return hash_list(bw.data)
+
+
 struct WorldRecipeNode(Copyable, Movable):
-    """Single typed operator node inside `WorldRecipeGraph`."""
+    """Single typed operator node with its own typed payload inside `WorldRecipeGraph`."""
     var id: Int
     var name: String
     var op_kind: Int
@@ -139,6 +227,7 @@ struct WorldRecipeNode(Copyable, Movable):
     var enabled: Bool
     var inputs: List[Int]
     var params: List[RecipeParam]
+    var payload: RecipeNodePayload
 
     def __init__(
         out self,
@@ -156,6 +245,7 @@ struct WorldRecipeNode(Copyable, Movable):
         self.enabled = True
         self.inputs = List[Int]()
         self.params = List[RecipeParam]()
+        self.payload = RecipeNodePayload()
 
     def set_param(
         mut self,
@@ -206,6 +296,7 @@ struct WorldRecipeNode(Copyable, Movable):
         bw.integer(len(input_hashes))
         for k in range(len(input_hashes)):
             bw.u64(input_hashes[k])
+        bw.u64(self.payload.content_hash())
         return hash_list(bw.data)
 
 
@@ -222,6 +313,10 @@ struct RecipeNodeArtifact(Copyable, Movable):
     var scatter_result: BiomeScatterResult
     var splat_u24: List[UInt32]
     var exclusion_zones: List[BiomeExclusionZone]
+    var paged_atlas: PagedTerrainAtlas
+    var ecology_result: ForestSuccessionResult
+    var layout_result: LayoutSolveResult
+    var urban_block: UrbanBlockOutput
 
     def __init__(out self):
         self.valid = False
@@ -235,6 +330,10 @@ struct RecipeNodeArtifact(Copyable, Movable):
         self.scatter_result = BiomeScatterResult()
         self.splat_u24 = List[UInt32]()
         self.exclusion_zones = List[BiomeExclusionZone]()
+        self.paged_atlas = PagedTerrainAtlas(1, 1, 8, 1, 4.0)
+        self.ecology_result = ForestSuccessionResult()
+        self.layout_result = LayoutSolveResult()
+        self.urban_block = UrbanBlockOutput()
 
 
 struct RecipeCache(Copyable, Movable):
@@ -282,6 +381,11 @@ struct WorldRecipeOutput(Copyable, Movable):
     var nodes_recomputed: Int
     var nodes_cached: Int
     var bridge_count: Int
+    var brush_level_mesh: NativeMesh
+    var paged_terrain_atlas: PagedTerrainAtlas
+    var ecology_result: ForestSuccessionResult
+    var layout_result: LayoutSolveResult
+    var urban_block_mesh: NativeMesh
 
     def __init__(out self):
         self.terrain_mesh = NativeMesh()
@@ -303,6 +407,11 @@ struct WorldRecipeOutput(Copyable, Movable):
         self.nodes_recomputed = 0
         self.nodes_cached = 0
         self.bridge_count = 0
+        self.brush_level_mesh = NativeMesh()
+        self.paged_terrain_atlas = PagedTerrainAtlas(1, 1, 8, 1, 4.0)
+        self.ecology_result = ForestSuccessionResult()
+        self.layout_result = LayoutSolveResult()
+        self.urban_block_mesh = NativeMesh()
 
 
 struct WorldRecipeGraph(Copyable, Movable):
@@ -338,6 +447,94 @@ struct WorldRecipeGraph(Copyable, Movable):
             node.inputs.append(inputs[i])
         self.nodes.append(node^)
         self.cache.ensure_capacity(len(self.nodes))
+        return nid
+
+    def add_brush_level_node(
+        mut self,
+        name: String,
+        var level: BrushLevel,
+        seed: Int = 1337,
+        inputs: List[Int] = List[Int](),
+    ) -> Int:
+        """Adds a `RECIPE_OP_BRUSH_LEVEL` node carrying its own typed `BrushLevel` CSG payload."""
+        var nid = self.add_node(name, RECIPE_OP_BRUSH_LEVEL, seed, inputs)
+        self.nodes[nid].payload.has_brush_level = True
+        self.nodes[nid].payload.brush_level = level^
+        self.nodes[nid].set_param("uv_scale", Float32(0.5), Float32(0.05), Float32(4.0))
+        return nid
+
+    def add_layout_solve_node(
+        mut self,
+        name: String,
+        var proxies: List[LayoutEntityProxy],
+        var constraints: List[LayoutConstraint],
+        seed: Int = 1337,
+        inputs: List[Int] = List[Int](),
+    ) -> Int:
+        """Adds a `RECIPE_OP_LAYOUT_SOLVE` node carrying its own typed layout proxies & constraints."""
+        var nid = self.add_node(name, RECIPE_OP_LAYOUT_SOLVE, seed, inputs)
+        self.nodes[nid].payload.has_layout = True
+        self.nodes[nid].payload.layout_proxies = proxies^
+        self.nodes[nid].payload.layout_constraints = constraints^
+        self.nodes[nid].set_param("ground_y", Float32(0.0), Float32(-1000.0), Float32(1000.0))
+        self.nodes[nid].set_param("max_iterations", Float32(24.0), Float32(1.0), Float32(128.0))
+        return nid
+
+    def add_paged_terrain_node(
+        mut self,
+        name: String,
+        tiles_x: Int = 2,
+        tiles_z: Int = 2,
+        tile_core: Int = 32,
+        cell_size: Float32 = Float32(4.0),
+        height_scale: Float32 = Float32(90.0),
+        erosion_passes: Int = 1,
+        volcanic_strata: Bool = False,
+        seed: Int = 1337,
+    ) -> Int:
+        """Adds a `RECIPE_OP_PAGED_TERRAIN` node generating a halo-tiled CDLOD `PagedTerrainAtlas`."""
+        var nid = self.add_node(name, RECIPE_OP_PAGED_TERRAIN, seed)
+        self.nodes[nid].payload.strata_volcanic = volcanic_strata
+        self.nodes[nid].set_param("tiles_x", Float32(max(1, tiles_x)), Float32(1.0), Float32(64.0))
+        self.nodes[nid].set_param("tiles_z", Float32(max(1, tiles_z)), Float32(1.0), Float32(64.0))
+        self.nodes[nid].set_param("tile_core", Float32(max(8, tile_core)), Float32(8.0), Float32(256.0))
+        self.nodes[nid].set_param("cell_size", cell_size, Float32(0.5), Float32(64.0))
+        self.nodes[nid].set_param("height_scale", height_scale, Float32(1.0), Float32(1000.0))
+        self.nodes[nid].set_param("erosion_passes", Float32(max(0, erosion_passes)), Float32(0.0), Float32(8.0))
+        return nid
+
+    def add_ecology_node(
+        mut self,
+        name: String,
+        biome_name: String = "temperate",
+        generations: Int = 4,
+        max_plants: Int = 256,
+        seed: Int = 1337,
+        inputs: List[Int] = List[Int](),
+    ) -> Int:
+        """Adds a `RECIPE_OP_ECOLOGY` node running competitive forest succession -> `BiomeScatterGraph`."""
+        var nid = self.add_node(name, RECIPE_OP_ECOLOGY, seed, inputs)
+        self.nodes[nid].payload.biome_name = biome_name
+        self.nodes[nid].set_param("generations", Float32(max(1, generations)), Float32(1.0), Float32(12.0))
+        self.nodes[nid].set_param("max_plants", Float32(max(16, max_plants)), Float32(16.0), Float32(4096.0))
+        return nid
+
+    def add_urban_block_node(
+        mut self,
+        name: String,
+        block_w: Float32 = Float32(48.0),
+        block_d: Float32 = Float32(36.0),
+        include_interiors: Bool = True,
+        seed: Int = 2026,
+        inputs: List[Int] = List[Int](),
+    ) -> Int:
+        """Adds a `RECIPE_OP_URBAN_BLOCK` node synthesizing a 4-sided CGA block + interior floorplans."""
+        var nid = self.add_node(name, RECIPE_OP_URBAN_BLOCK, seed, inputs)
+        self.nodes[nid].payload.urban_include_interiors = include_interiors
+        self.nodes[nid].set_param("block_w", block_w, Float32(12.0), Float32(256.0))
+        self.nodes[nid].set_param("block_d", block_d, Float32(12.0), Float32(256.0))
+        self.nodes[nid].set_param("origin_x", Float32(0.0), Float32(-1.0e5), Float32(1.0e5))
+        self.nodes[nid].set_param("origin_z", Float32(0.0), Float32(-1.0e5), Float32(1.0e5))
         return nid
 
     def set_param(
@@ -536,6 +733,24 @@ struct WorldRecipeGraph(Copyable, Movable):
                             out.sdf_splats = self.cache.entries[nid].splat_u24.copy()
                         elif self.nodes[src].op_kind == RECIPE_OP_WFC_SETTLEMENT:
                             out.settlement_splats = self.cache.entries[nid].splat_u24.copy()
+            elif op == RECIPE_OP_BRUSH_LEVEL:
+                out.brush_level_mesh = self.cache.entries[nid].mesh.copy()
+                for z_i in range(len(self.cache.entries[nid].exclusion_zones)):
+                    out.exclusion_zones.append(self.cache.entries[nid].exclusion_zones[z_i].copy())
+            elif op == RECIPE_OP_LAYOUT_SOLVE:
+                out.layout_result = self.cache.entries[nid].layout_result.copy()
+            elif op == RECIPE_OP_PAGED_TERRAIN:
+                out.paged_terrain_atlas = self.cache.entries[nid].paged_atlas.copy()
+                out.terrain_mesh = self.cache.entries[nid].mesh.copy()
+                out.terrain_field = self.cache.entries[nid].terrain.copy()
+                out.heightfield = self.cache.entries[nid].heightfield.copy()
+            elif op == RECIPE_OP_ECOLOGY:
+                out.ecology_result = self.cache.entries[nid].ecology_result.copy()
+                out.scatter_result = self.cache.entries[nid].scatter_result.copy()
+            elif op == RECIPE_OP_URBAN_BLOCK:
+                out.urban_block_mesh = self.cache.entries[nid].mesh.copy()
+                for z_i in range(len(self.cache.entries[nid].exclusion_zones)):
+                    out.exclusion_zones.append(self.cache.entries[nid].exclusion_zones[z_i].copy())
 
         return out^
 
@@ -679,6 +894,84 @@ struct WorldRecipeGraph(Copyable, Movable):
                 wcfg.edge_wear_gain = max(Float32(0.0), nd.get_param("edge_wear", 0.7)) * Float32(2.0)
                 var w_an = analyze_mesh_weathering(self.cache.entries[target_src].mesh, wcfg)
                 art.splat_u24 = w_an.to_splat_weights_u24()
+
+        elif nd.op_kind == RECIPE_OP_BRUSH_LEVEL:
+            var uv_scale = max(Float32(0.05), nd.get_param("uv_scale", Float32(0.5)))
+            var mesh = nd.payload.brush_level.build_mesh(uv_scale)
+            var bnds = nd.payload.brush_level.compute_bounds()
+            art.exclusion_zones.append(BiomeExclusionZone.aabb(bnds[0], bnds[1]))
+            art.mesh = mesh^
+
+        elif nd.op_kind == RECIPE_OP_LAYOUT_SOLVE:
+            var ground_y = nd.get_param("ground_y", Float32(0.0))
+            var max_it = max(1, Int(nd.get_param("max_iterations", Float32(24.0))))
+            art.layout_result = solve_layout(
+                nd.payload.layout_proxies,
+                nd.payload.layout_constraints,
+                nd.payload.layout_arrangement,
+                nd.seed,
+                0,
+                max_it,
+                ground_y,
+                True,
+            )
+
+        elif nd.op_kind == RECIPE_OP_PAGED_TERRAIN:
+            var tx = max(1, min(16, Int(nd.get_param("tiles_x", Float32(2.0)))))
+            var tz = max(1, min(16, Int(nd.get_param("tiles_z", Float32(2.0)))))
+            var tc = max(8, min(128, Int(nd.get_param("tile_core", Float32(32.0)))))
+            var cs = max(Float32(0.5), nd.get_param("cell_size", Float32(4.0)))
+            var hs = max(Float32(1.0), nd.get_param("height_scale", Float32(90.0)))
+            var passes = max(0, min(6, Int(nd.get_param("erosion_passes", Float32(1.0)))))
+            var atlas = PagedTerrainAtlas.generate_km_world(tx, tz, tc, 2, cs, hs, Float32(0.002), Float32(0.42), nd.seed)
+            if nd.payload.strata_volcanic:
+                atlas.strata = StrataColumn.volcanic_basalt(UInt32(max(1, nd.seed)))
+            if passes > 0:
+                _ = atlas.erode_paged_atlas(passes, 2, 120, nd.seed)
+            var cam = Vec3(atlas.world_size_x_m() * Float32(0.5), hs, atlas.world_size_z_m() * Float32(0.5))
+            art.mesh = atlas.build_cdlod_mesh(cam, Float32(320.0), Float32(3.0))
+            var tf0 = atlas.extract_tile_terrain_field(0, 0)
+            art.heightfield = tf0.to_heightfield_collider()
+            art.terrain = tf0^
+            art.paged_atlas = atlas^
+
+        elif nd.op_kind == RECIPE_OP_ECOLOGY:
+            var surf_src = self._find_upstream_op(nd, RECIPE_OP_PAGED_TERRAIN)
+            if surf_src < 0:
+                surf_src = self._find_upstream_op(nd, RECIPE_OP_SPLINE_CARVE)
+            if surf_src < 0:
+                surf_src = self._find_upstream_op(nd, RECIPE_OP_TERRAIN)
+            var gens = max(1, min(10, Int(nd.get_param("generations", Float32(4.0)))))
+            var max_p = max(16, min(2048, Int(nd.get_param("max_plants", Float32(256.0)))))
+            var bg = BiomeScatterGraph(nd.seed)
+            for k in range(len(nd.inputs)):
+                var src = nd.inputs[k]
+                if src >= 0 and src < len(self.cache.entries):
+                    for z_i in range(len(self.cache.entries[src].exclusion_zones)):
+                        bg.add_exclusion(self.cache.entries[src].exclusion_zones[z_i].copy())
+            if surf_src >= 0 and self.cache.entries[surf_src].mesh.triangle_count() > 0:
+                var eco = bg.evaluate_with_succession(
+                    self.cache.entries[surf_src].mesh,
+                    nd.payload.biome_name,
+                    gens,
+                    max_p,
+                    24,
+                )
+                art.scatter_result = eco[0].copy()
+                art.ecology_result = eco[1].copy()
+
+        elif nd.op_kind == RECIPE_OP_URBAN_BLOCK:
+            var bw = max(Float32(12.0), nd.get_param("block_w", Float32(48.0)))
+            var bd = max(Float32(12.0), nd.get_param("block_d", Float32(36.0)))
+            var ox = nd.get_param("origin_x", Float32(0.0))
+            var oz = nd.get_param("origin_z", Float32(0.0))
+            var blk = build_cga_urban_block(
+                Vec3(ox, Float32(0.0), oz), bw, bd, nd.payload.urban_include_interiors, nd.seed
+            )
+            for bi in range(len(blk.buildings)):
+                art.exclusion_zones.append(blk.buildings[bi].exclusion_zone.copy())
+            art.mesh = blk.combined_mesh.copy()
+            art.urban_block = blk^
 
         self.cache.entries[nid] = art^
 

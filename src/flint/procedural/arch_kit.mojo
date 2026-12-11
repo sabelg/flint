@@ -1079,3 +1079,108 @@ def build_transit_shelter(
     """Unified vertex-colored transit shelter mesh."""
     var p = build_transit_shelter_parts(length, height, depth)
     return _merge_arch_pair(p[0], p[1])
+
+
+def _transform_arch_mesh(mut m: NativeMesh, offset: Vec3, yaw_rad: Float32):
+    var cy = cos(yaw_rad)
+    var sy = sin(yaw_rad)
+    var vc = m.vertex_count()
+    for i in range(vc):
+        var px = m.positions[i * 3]
+        var py = m.positions[i * 3 + 1]
+        var pz = m.positions[i * 3 + 2]
+        m.positions[i * 3] = px * cy + pz * sy + offset.x
+        m.positions[i * 3 + 1] = py + offset.y
+        m.positions[i * 3 + 2] = -px * sy + pz * cy + offset.z
+        if len(m.normals) >= (i + 1) * 3:
+            var nx = m.normals[i * 3]
+            var ny = m.normals[i * 3 + 1]
+            var nz = m.normals[i * 3 + 2]
+            m.normals[i * 3] = nx * cy + nz * sy
+            m.normals[i * 3 + 1] = ny
+            m.normals[i * 3 + 2] = -nx * sy + nz * cy
+    m.ensure_bounds()
+
+
+def build_4sided_cga_facade_shell(
+    width: Float32 = Float32(12.0),
+    height: Float32 = Float32(9.6),
+    depth: Float32 = Float32(10.0),
+    stories: Int = 3,
+    bay_width: Float32 = Float32(2.4),
+    has_ground_entry: Bool = True,
+    entry_door_width: Float32 = Float32(1.8),
+) -> NativeMesh:
+    """Builds a 4-sided CGA facade curtain/mullion shell with corner pilasters, cornice & entry portal.
+
+    Detailing is placed on all 4 sides (`+Z` front, `+X` right, `-Z` back, `-X` left)
+    with `y in [0, height]` centered on `(0, 0)` in XZ so it directly wraps an interior
+    `FloorplanSpec` of matching footprint.
+    """
+    var w = max(Float32(3.0), width)
+    var h = max(Float32(2.8), height)
+    var d = max(Float32(3.0), depth)
+    var st = max(1, min(16, stories))
+    var bw = max(Float32(1.2), bay_width)
+    var hw = w * Float32(0.5)
+    var hd = d * Float32(0.5)
+
+    var mb = MeshBuilder(base_color=0xFFFFFFFF, roughness=0.58, metallic=0.18)
+    # 4 architectural corner pilasters framing all 4 facades
+    var p_rad = Float32(0.24)
+    for sx in range(-1, 2, 2):
+        for sz in range(-1, 2, 2):
+            mb.add_beveled_box(
+                Vec3(Float32(sx) * hw, h * Float32(0.5), Float32(sz) * hd),
+                Vec3(p_rad, h * Float32(0.5), p_rad),
+                bevel=0.025,
+                color=0xFFC8CCD4,
+            )
+
+    # Rooftop parapet & stepped cornice around all 4 sides
+    var corn_h = Float32(0.32)
+    var over = Float32(0.24)
+    mb.add_beveled_box(Vec3(0.0, h + corn_h * Float32(0.5),  hd + over * Float32(0.5)), Vec3(hw + over, corn_h * Float32(0.5), over * Float32(0.6)), bevel=0.02, color=0xFFD2D6DE)
+    mb.add_beveled_box(Vec3(0.0, h + corn_h * Float32(0.5), -hd - over * Float32(0.5)), Vec3(hw + over, corn_h * Float32(0.5), over * Float32(0.6)), bevel=0.02, color=0xFFD2D6DE)
+    mb.add_beveled_box(Vec3( hw + over * Float32(0.5), h + corn_h * Float32(0.5), 0.0), Vec3(over * Float32(0.6), corn_h * Float32(0.5), hd + over), bevel=0.02, color=0xFFD2D6DE)
+    mb.add_beveled_box(Vec3(-hw - over * Float32(0.5), h + corn_h * Float32(0.5), 0.0), Vec3(over * Float32(0.6), corn_h * Float32(0.5), hd + over), bevel=0.02, color=0xFFD2D6DE)
+
+    # Entry portal canopy & jamb frame on front (+Z) ground face
+    if has_ground_entry:
+        var ew = max(Float32(1.0), min(w * Float32(0.4), entry_door_width))
+        var eh = min(Float32(2.6), h / Float32(st) * Float32(0.82))
+        mb.add_beveled_box(Vec3(-ew * Float32(0.5) - Float32(0.12), eh * Float32(0.5), hd + Float32(0.10)), Vec3(0.10, eh * Float32(0.5), 0.14), bevel=0.015, color=0xFF424B58)
+        mb.add_beveled_box(Vec3( ew * Float32(0.5) + Float32(0.12), eh * Float32(0.5), hd + Float32(0.10)), Vec3(0.10, eh * Float32(0.5), 0.14), bevel=0.015, color=0xFF424B58)
+        mb.add_beveled_box(Vec3(0.0, eh + Float32(0.14), hd + Float32(0.42)), Vec3(ew * Float32(0.65), 0.09, 0.48), bevel=0.02, color=0xFF3A4350)
+
+    var shell = mb^.finish()
+    _finalize_arch_ao(shell, h)
+
+    # Attach 4-sided mullion/spandrel grids (front +Z, back -Z, right +X, left -X)
+    var cols_x = max(2, min(12, Int(w / bw)))
+    var cols_z = max(2, min(12, Int(d / bw)))
+    var fac_y0 = Float32(0.25)
+    var fac_h = max(Float32(1.2), h - Float32(0.35))
+    var out = shell.copy()
+
+    # +Z front & -Z back
+    var f_posz = build_facade_mullion_spandrel_grid(w * Float32(0.92), fac_h, cols_x, st)
+    _transform_arch_mesh(f_posz, Vec3(0.0, fac_y0, hd + Float32(0.05)), Float32(0.0))
+    out = _merge_arch_pair(out, f_posz)
+
+    var f_negz = build_facade_mullion_spandrel_grid(w * Float32(0.92), fac_h, cols_x, st)
+    _transform_arch_mesh(f_negz, Vec3(0.0, fac_y0, -hd - Float32(0.05)), Float32(3.14159265))
+    out = _merge_arch_pair(out, f_negz)
+
+    # +X right & -X left
+    var f_posx = build_facade_mullion_spandrel_grid(d * Float32(0.92), fac_h, cols_z, st)
+    _transform_arch_mesh(f_posx, Vec3(hw + Float32(0.05), fac_y0, 0.0), Float32(1.57079633))
+    out = _merge_arch_pair(out, f_posx)
+
+    var f_negx = build_facade_mullion_spandrel_grid(d * Float32(0.92), fac_h, cols_z, st)
+    _transform_arch_mesh(f_negx, Vec3(-hw - Float32(0.05), fac_y0, 0.0), Float32(-1.57079633))
+    out = _merge_arch_pair(out, f_negx)
+
+    out.ensure_bounds()
+    return out^
+

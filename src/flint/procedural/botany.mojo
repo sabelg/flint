@@ -550,3 +550,223 @@ def generate_climbing_vines(
     out.min_obstacle_clearance = min_clear
     out.max_branch_depth = steps_per_vine
     return out^
+
+
+# ---------------------------------------------------------------------------
+# 3. Ecological Species Phenotype Profiles (`BotanySpeciesProfile` — 8 Biomes)
+# ---------------------------------------------------------------------------
+
+comptime SPECIES_FOLIAGE_BROADLEAF: Int = 0
+comptime SPECIES_FOLIAGE_CONIFER: Int = 1
+comptime SPECIES_FOLIAGE_PALM: Int = 2
+comptime SPECIES_FOLIAGE_SHRUB: Int = 3
+
+
+struct BotanySpeciesProfile(Copyable, Movable):
+    """Data-driven botanical species phenotype linking biome ecology to 3D tree synthesis.
+
+    Encodes physiological shade tolerance, growth rate, mature height/crown geometry,
+    bark/leaf coloration, and foliage sprig atlas style across all 8 climate biomes
+    and 4 ecological succession roles (`0=climax, 1=riparian, 2=pioneer, 3=understory`).
+    """
+
+    var species_id: Int
+    var name: String
+    var biome: String
+    var succession_role: Int
+    var foliage_style: Int
+    var shade_tolerance: Float32      # [0.05..0.95]: higher survives deeper canopy shade
+    var moisture_affinity: Float32    # [0.0..1.0]: preferred soil moisture
+    var max_age_years: Float32
+    var trunk_height_m: Float32
+    var crown_radius_m: Float32
+    var crown_height_m: Float32
+    var phototropism: Float32
+    var tip_radius_m: Float32
+    var bark_color: Vec3
+    var leaf_inner_color: Vec3
+    var leaf_outer_color: Vec3
+
+    def __init__(
+        out self,
+        species_id: Int = 0,
+        name: String = "temperate_oak",
+        biome: String = "temperate",
+        succession_role: Int = 0,
+        foliage_style: Int = SPECIES_FOLIAGE_BROADLEAF,
+        shade_tolerance: Float32 = Float32(0.72),
+        moisture_affinity: Float32 = Float32(0.55),
+        max_age_years: Float32 = Float32(120.0),
+        trunk_height_m: Float32 = Float32(2.4),
+        crown_radius_m: Float32 = Float32(3.2),
+        crown_height_m: Float32 = Float32(4.0),
+        phototropism: Float32 = Float32(0.28),
+        tip_radius_m: Float32 = Float32(0.028),
+        bark_color: Vec3 = Vec3(0.30, 0.22, 0.16),
+        leaf_inner_color: Vec3 = Vec3(0.14, 0.30, 0.12),
+        leaf_outer_color: Vec3 = Vec3(0.32, 0.56, 0.20),
+    ):
+        self.species_id = species_id
+        self.name = name
+        self.biome = biome
+        self.succession_role = succession_role
+        self.foliage_style = foliage_style
+        self.shade_tolerance = _clamp(shade_tolerance, Float32(0.05), Float32(0.95))
+        self.moisture_affinity = _clamp(moisture_affinity, Float32(0.0), Float32(1.0))
+        self.max_age_years = max(Float32(10.0), max_age_years)
+        self.trunk_height_m = max(Float32(0.3), trunk_height_m)
+        self.crown_radius_m = max(Float32(0.35), crown_radius_m)
+        self.crown_height_m = max(Float32(0.4), crown_height_m)
+        self.phototropism = _clamp(phototropism, Float32(0.05), Float32(0.95))
+        self.tip_radius_m = max(Float32(0.012), tip_radius_m)
+        self.bark_color = bark_color
+        self.leaf_inner_color = leaf_inner_color
+        self.leaf_outer_color = leaf_outer_color
+
+    def crown_radius_at_age(self, age_years: Float32, light_exposure: Float32 = Float32(1.0)) -> Float32:
+        """Allometric crown radius as a function of tree age and canopy light availability."""
+        var mat = _clamp(age_years / max(Float32(10.0), self.max_age_years), Float32(0.08), Float32(1.15))
+        var light_mod = Float32(0.55) + Float32(0.45) * _clamp(light_exposure, Float32(0.05), Float32(1.0))
+        return self.crown_radius_m * sqrt(mat) * light_mod
+
+    def to_tree_config(
+        self,
+        age_years: Float32,
+        root_pos: Vec3 = Vec3(),
+        seed: UInt32 = 42,
+        light_exposure: Float32 = Float32(1.0),
+    ) -> BotanyTreeConfig:
+        """Builds a `BotanyTreeConfig` scaled by `age_years` and canopy `light_exposure`."""
+        var age_norm = _clamp(age_years / max(Float32(10.0), self.max_age_years), Float32(0.05), Float32(1.0))
+        var light = _clamp(light_exposure, Float32(0.1), Float32(1.0))
+        var cfg = BotanyTreeConfig(age_norm * Float32(100.0), seed)
+        cfg.root_pos = root_pos
+        # Shade-stressed trees stretch taller (etiolation) with narrower crowns
+        var etiolation = Float32(1.0) + (Float32(1.0) - light) * Float32(0.35)
+        cfg.trunk_height_m = self.trunk_height_m * (Float32(0.4) + Float32(0.6) * age_norm) * etiolation
+        cfg.crown_radius_m = self.crown_radius_at_age(age_years, light)
+        cfg.crown_height_m = self.crown_height_m * (Float32(0.4) + Float32(0.6) * age_norm)
+        cfg.phototropism = _clamp(self.phototropism + (Float32(1.0) - light) * Float32(0.25), Float32(0.1), Float32(0.95))
+        cfg.tip_radius_m = self.tip_radius_m
+        return cfg
+
+
+def species_profile_for_biome_role(biome_name: String, species_role: Int) -> BotanySpeciesProfile:
+    """Maps `(biome_name, species_role)` across all 8 biomes to a tuned `BotanySpeciesProfile`.
+
+    Roles: `0 = climax`, `1 = riparian`, `2 = pioneer`, `3 = understory`.
+    """
+    var role = max(0, min(3, species_role))
+    var biome_idx = 0
+    if biome_name == "boreal":
+        biome_idx = 1
+    elif biome_name == "rainforest":
+        biome_idx = 2
+    elif biome_name == "savanna":
+        biome_idx = 3
+    elif biome_name == "desert":
+        biome_idx = 4
+    elif biome_name == "tundra":
+        biome_idx = 5
+    elif biome_name == "mediterranean":
+        biome_idx = 6
+    elif biome_name == "alpine":
+        biome_idx = 7
+    var sid = biome_idx * 4 + role
+
+    if biome_name == "boreal":
+        if role == 0:
+            return BotanySpeciesProfile(sid, "boreal_spruce", "boreal", role, SPECIES_FOLIAGE_CONIFER, 0.78, 0.55, 140.0, 2.8, 2.1, 5.4, 0.52, 0.024, Vec3(0.28, 0.20, 0.15), Vec3(0.09, 0.22, 0.12), Vec3(0.18, 0.38, 0.20))
+        elif role == 1:
+            return BotanySpeciesProfile(sid, "boreal_alder", "boreal", role, SPECIES_FOLIAGE_BROADLEAF, 0.50, 0.88, 70.0, 1.8, 2.2, 3.0, 0.30, 0.022, Vec3(0.35, 0.29, 0.24), Vec3(0.16, 0.34, 0.14), Vec3(0.32, 0.52, 0.22))
+        elif role == 2:
+            return BotanySpeciesProfile(sid, "boreal_birch", "boreal", role, SPECIES_FOLIAGE_BROADLEAF, 0.22, 0.45, 65.0, 2.6, 1.9, 3.6, 0.40, 0.020, Vec3(0.76, 0.74, 0.70), Vec3(0.24, 0.42, 0.16), Vec3(0.54, 0.68, 0.24))
+        return BotanySpeciesProfile(sid, "boreal_bilberry", "boreal", role, SPECIES_FOLIAGE_SHRUB, 0.88, 0.62, 25.0, 0.35, 0.75, 0.65, 0.18, 0.014, Vec3(0.26, 0.20, 0.14), Vec3(0.12, 0.26, 0.14), Vec3(0.26, 0.44, 0.20))
+
+    if biome_name == "rainforest":
+        if role == 0:
+            return BotanySpeciesProfile(sid, "rainforest_kapok", "rainforest", role, SPECIES_FOLIAGE_BROADLEAF, 0.82, 0.82, 180.0, 4.4, 4.6, 5.2, 0.34, 0.032, Vec3(0.32, 0.26, 0.20), Vec3(0.08, 0.26, 0.10), Vec3(0.20, 0.48, 0.16))
+        elif role == 1:
+            return BotanySpeciesProfile(sid, "rainforest_palm", "rainforest", role, SPECIES_FOLIAGE_PALM, 0.60, 0.94, 90.0, 3.8, 2.8, 2.4, 0.45, 0.028, Vec3(0.40, 0.32, 0.22), Vec3(0.12, 0.34, 0.12), Vec3(0.28, 0.56, 0.18))
+        elif role == 2:
+            return BotanySpeciesProfile(sid, "rainforest_cecropia", "rainforest", role, SPECIES_FOLIAGE_BROADLEAF, 0.18, 0.75, 50.0, 3.2, 2.6, 3.4, 0.42, 0.025, Vec3(0.42, 0.36, 0.28), Vec3(0.18, 0.40, 0.14), Vec3(0.38, 0.62, 0.22))
+        return BotanySpeciesProfile(sid, "rainforest_treefern", "rainforest", role, SPECIES_FOLIAGE_SHRUB, 0.94, 0.90, 35.0, 0.65, 1.35, 1.1, 0.16, 0.016, Vec3(0.24, 0.18, 0.12), Vec3(0.10, 0.32, 0.11), Vec3(0.24, 0.54, 0.18))
+
+    if biome_name == "savanna":
+        if role == 0:
+            return BotanySpeciesProfile(sid, "savanna_acacia", "savanna", role, SPECIES_FOLIAGE_BROADLEAF, 0.48, 0.30, 110.0, 2.8, 4.2, 2.1, 0.22, 0.026, Vec3(0.34, 0.26, 0.18), Vec3(0.24, 0.34, 0.14), Vec3(0.46, 0.54, 0.20))
+        elif role == 1:
+            return BotanySpeciesProfile(sid, "savanna_fig", "savanna", role, SPECIES_FOLIAGE_BROADLEAF, 0.64, 0.78, 130.0, 2.4, 3.8, 3.4, 0.25, 0.028, Vec3(0.38, 0.31, 0.23), Vec3(0.16, 0.34, 0.12), Vec3(0.34, 0.54, 0.18))
+        elif role == 2:
+            return BotanySpeciesProfile(sid, "savanna_baobab_sapling", "savanna", role, SPECIES_FOLIAGE_BROADLEAF, 0.18, 0.22, 95.0, 2.5, 2.6, 2.6, 0.30, 0.032, Vec3(0.46, 0.38, 0.30), Vec3(0.26, 0.38, 0.16), Vec3(0.48, 0.58, 0.22))
+        return BotanySpeciesProfile(sid, "savanna_thornbush", "savanna", role, SPECIES_FOLIAGE_SHRUB, 0.65, 0.25, 30.0, 0.45, 1.15, 0.9, 0.18, 0.015, Vec3(0.38, 0.30, 0.20), Vec3(0.30, 0.36, 0.16), Vec3(0.52, 0.54, 0.22))
+
+    if biome_name == "desert":
+        if role == 0:
+            return BotanySpeciesProfile(sid, "desert_joshua", "desert", role, SPECIES_FOLIAGE_PALM, 0.35, 0.12, 100.0, 2.0, 1.6, 2.4, 0.38, 0.028, Vec3(0.44, 0.36, 0.26), Vec3(0.24, 0.34, 0.18), Vec3(0.44, 0.52, 0.26))
+        elif role == 1:
+            return BotanySpeciesProfile(sid, "desert_date_palm", "desert", role, SPECIES_FOLIAGE_PALM, 0.45, 0.85, 95.0, 3.6, 2.5, 2.0, 0.44, 0.026, Vec3(0.46, 0.36, 0.24), Vec3(0.18, 0.36, 0.14), Vec3(0.36, 0.54, 0.20))
+        elif role == 2:
+            return BotanySpeciesProfile(sid, "desert_mesquite", "desert", role, SPECIES_FOLIAGE_SHRUB, 0.15, 0.18, 60.0, 1.1, 2.0, 1.6, 0.24, 0.020, Vec3(0.40, 0.32, 0.22), Vec3(0.28, 0.38, 0.18), Vec3(0.48, 0.56, 0.24))
+        return BotanySpeciesProfile(sid, "desert_creosote", "desert", role, SPECIES_FOLIAGE_SHRUB, 0.55, 0.10, 40.0, 0.35, 0.9, 0.75, 0.20, 0.014, Vec3(0.42, 0.34, 0.24), Vec3(0.26, 0.34, 0.16), Vec3(0.44, 0.50, 0.22))
+
+    if biome_name == "tundra":
+        if role == 0:
+            return BotanySpeciesProfile(sid, "tundra_larch", "tundra", role, SPECIES_FOLIAGE_CONIFER, 0.58, 0.50, 110.0, 1.4, 1.4, 2.6, 0.40, 0.020, Vec3(0.32, 0.26, 0.20), Vec3(0.22, 0.32, 0.14), Vec3(0.48, 0.52, 0.20))
+        elif role == 1:
+            return BotanySpeciesProfile(sid, "tundra_dwarf_willow", "tundra", role, SPECIES_FOLIAGE_SHRUB, 0.45, 0.82, 45.0, 0.65, 1.1, 1.0, 0.22, 0.015, Vec3(0.36, 0.30, 0.24), Vec3(0.20, 0.34, 0.18), Vec3(0.38, 0.52, 0.26))
+        elif role == 2:
+            return BotanySpeciesProfile(sid, "tundra_dwarf_birch", "tundra", role, SPECIES_FOLIAGE_SHRUB, 0.22, 0.42, 40.0, 0.55, 0.95, 0.95, 0.25, 0.014, Vec3(0.48, 0.42, 0.36), Vec3(0.28, 0.38, 0.16), Vec3(0.56, 0.52, 0.20))
+        return BotanySpeciesProfile(sid, "tundra_crowberry", "tundra", role, SPECIES_FOLIAGE_SHRUB, 0.80, 0.55, 30.0, 0.25, 0.65, 0.45, 0.15, 0.012, Vec3(0.30, 0.24, 0.18), Vec3(0.18, 0.28, 0.14), Vec3(0.34, 0.42, 0.18))
+
+    if biome_name == "mediterranean":
+        if role == 0:
+            return BotanySpeciesProfile(sid, "med_holm_oak", "mediterranean", role, SPECIES_FOLIAGE_BROADLEAF, 0.68, 0.38, 135.0, 2.0, 3.2, 3.1, 0.26, 0.026, Vec3(0.34, 0.28, 0.22), Vec3(0.16, 0.28, 0.14), Vec3(0.32, 0.44, 0.22))
+        elif role == 1:
+            return BotanySpeciesProfile(sid, "med_plane_tree", "mediterranean", role, SPECIES_FOLIAGE_BROADLEAF, 0.55, 0.80, 120.0, 2.6, 3.4, 3.6, 0.30, 0.028, Vec3(0.52, 0.48, 0.40), Vec3(0.18, 0.36, 0.14), Vec3(0.38, 0.58, 0.22))
+        elif role == 2:
+            return BotanySpeciesProfile(sid, "med_cypress", "mediterranean", role, SPECIES_FOLIAGE_CONIFER, 0.24, 0.30, 90.0, 2.2, 1.2, 4.8, 0.62, 0.022, Vec3(0.36, 0.28, 0.20), Vec3(0.12, 0.26, 0.12), Vec3(0.24, 0.40, 0.18))
+        return BotanySpeciesProfile(sid, "med_rosemary_maquis", "mediterranean", role, SPECIES_FOLIAGE_SHRUB, 0.72, 0.32, 30.0, 0.4, 0.95, 0.85, 0.20, 0.014, Vec3(0.36, 0.30, 0.24), Vec3(0.20, 0.32, 0.18), Vec3(0.38, 0.48, 0.28))
+
+    if biome_name == "alpine":
+        if role == 0:
+            return BotanySpeciesProfile(sid, "alpine_stone_pine", "alpine", role, SPECIES_FOLIAGE_CONIFER, 0.70, 0.45, 160.0, 2.2, 2.0, 4.4, 0.46, 0.024, Vec3(0.30, 0.22, 0.16), Vec3(0.10, 0.24, 0.14), Vec3(0.22, 0.40, 0.22))
+        elif role == 1:
+            return BotanySpeciesProfile(sid, "alpine_willow", "alpine", role, SPECIES_FOLIAGE_BROADLEAF, 0.48, 0.82, 75.0, 1.5, 2.0, 2.4, 0.28, 0.020, Vec3(0.38, 0.32, 0.24), Vec3(0.18, 0.36, 0.16), Vec3(0.36, 0.54, 0.24))
+        elif role == 2:
+            return BotanySpeciesProfile(sid, "alpine_larch", "alpine", role, SPECIES_FOLIAGE_CONIFER, 0.20, 0.40, 100.0, 2.4, 1.8, 4.0, 0.48, 0.022, Vec3(0.34, 0.25, 0.18), Vec3(0.24, 0.36, 0.14), Vec3(0.56, 0.62, 0.20))
+        return BotanySpeciesProfile(sid, "alpine_rhododendron", "alpine", role, SPECIES_FOLIAGE_SHRUB, 0.82, 0.58, 35.0, 0.4, 0.9, 0.8, 0.18, 0.015, Vec3(0.30, 0.24, 0.18), Vec3(0.14, 0.28, 0.14), Vec3(0.32, 0.46, 0.22))
+
+    # Default: temperate
+    if role == 0:
+        return BotanySpeciesProfile(sid, "temperate_oak", "temperate", role, SPECIES_FOLIAGE_BROADLEAF, 0.76, 0.58, 150.0, 2.4, 3.4, 4.0, 0.28, 0.028, Vec3(0.28, 0.20, 0.14), Vec3(0.13, 0.30, 0.11), Vec3(0.32, 0.56, 0.19))
+    elif role == 1:
+        return BotanySpeciesProfile(sid, "temperate_willow", "temperate", role, SPECIES_FOLIAGE_BROADLEAF, 0.55, 0.90, 95.0, 2.1, 3.6, 3.5, 0.22, 0.024, Vec3(0.34, 0.28, 0.20), Vec3(0.18, 0.38, 0.14), Vec3(0.38, 0.62, 0.22))
+    elif role == 2:
+        return BotanySpeciesProfile(sid, "temperate_aspen", "temperate", role, SPECIES_FOLIAGE_BROADLEAF, 0.18, 0.50, 75.0, 2.9, 2.2, 4.2, 0.42, 0.022, Vec3(0.68, 0.66, 0.60), Vec3(0.22, 0.42, 0.14), Vec3(0.52, 0.70, 0.22))
+    return BotanySpeciesProfile(sid, "temperate_fern_hazel", "temperate", role, SPECIES_FOLIAGE_SHRUB, 0.92, 0.68, 30.0, 0.45, 1.1, 1.0, 0.16, 0.015, Vec3(0.26, 0.20, 0.14), Vec3(0.12, 0.32, 0.12), Vec3(0.28, 0.52, 0.18))
+
+
+def generate_species_tree(
+    profile: BotanySpeciesProfile,
+    age_years: Float32 = Float32(45.0),
+    root_pos: Vec3 = Vec3(),
+    seed: UInt32 = 42,
+    obstacle: SdfGraph = SdfGraph(),
+    sun_dir: Vec3 = Vec3(0.25, 0.94, 0.22),
+    light_exposure: Float32 = Float32(1.0),
+) -> BotanyMeshOutput:
+    """Synthesizes a light-attenuated, age-driven 3D space-colonization tree from a `BotanySpeciesProfile`."""
+    var cfg = profile.to_tree_config(age_years, root_pos, seed, light_exposure)
+    var res = generate_living_tree(cfg, obstacle, sun_dir)
+    # Tint bark vertex colors to match species bark profile
+    var br = UInt8(max(0, min(255, Int(_clamp(profile.bark_color.x, Float32(0.0), Float32(1.0)) * Float32(255.0)))))
+    var bg = UInt8(max(0, min(255, Int(_clamp(profile.bark_color.y, Float32(0.0), Float32(1.0)) * Float32(255.0)))))
+    var bb = UInt8(max(0, min(255, Int(_clamp(profile.bark_color.z, Float32(0.0), Float32(1.0)) * Float32(255.0)))))
+    var vc = len(res.mesh.colors) // 4
+    for i in range(vc):
+        res.mesh.colors[i * 4] = br
+        res.mesh.colors[i * 4 + 1] = bg
+        res.mesh.colors[i * 4 + 2] = bb
+    return res^
+

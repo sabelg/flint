@@ -311,11 +311,13 @@ def make_box_brush(
 struct BrushLevel(Copyable, Movable):
     """Declarative convex-brush whitebox level with symmetry, CSG carving, and `.map` export."""
 
+    var name: String
     var brushes: List[BrushSolid]
     var entities: List[LevelEntity]
     var next_id: Int
 
-    def __init__(out self):
+    def __init__(out self, name: String = "level"):
+        self.name = name
         self.brushes = List[BrushSolid]()
         self.entities = List[LevelEntity]()
         self.next_id = 1
@@ -625,12 +627,60 @@ struct BrushLevel(Copyable, Movable):
                 myaw = -ent.yaw_deg
             self.entities.append(LevelEntity(ent.kind, mp, ent.name + suffix, myaw))
 
-    def build_mesh(self, uv_scale: Float32 = Float32(0.5)) -> NativeMesh:
-        """Compiles all solid brushes into a single `NativeMesh`."""
-        var mesh = NativeMesh()
+    def add_subtractive_box(
+        mut self,
+        min_p: Vec3,
+        max_p: Vec3,
+        material: String = "void",
+    ) -> Int:
+        """Adds a subtractive (`is_solid=False`) convex carving box that carves all prior solid brushes."""
+        var lo = Vec3(min(min_p.x, max_p.x), min(min_p.y, max_p.y), min(min_p.z, max_p.z))
+        var hi = Vec3(max(min_p.x, max_p.x), max(min_p.y, max_p.y), max(min_p.z, max_p.z))
+        var b = BrushSolid(self._alloc_id(), "worldspawn", 0xFFFF6666, False)
+        b.add_plane(Vec3(1, 0, 0), hi.x, material)
+        b.add_plane(Vec3(-1, 0, 0), -lo.x, material)
+        b.add_plane(Vec3(0, 1, 0), hi.y, material)
+        b.add_plane(Vec3(0, -1, 0), -lo.y, material)
+        b.add_plane(Vec3(0, 0, 1), hi.z, material)
+        b.add_plane(Vec3(0, 0, -1), -lo.z, material)
+        var bid = b.brush_id
+        self.brushes.append(b^)
+        return bid
+
+    def compile_csg_solids(self) -> List[BrushSolid]:
+        """Evaluates additive and subtractive (`!is_solid`) brushes in order via `brush_subtract`."""
+        var active = List[BrushSolid]()
+        var next_id = self.next_id + 10000
         for i in range(len(self.brushes)):
-            if self.brushes[i].is_solid:
-                _ = compile_brush_to_mesh(self.brushes[i], mesh, uv_scale)
+            ref b = self.brushes[i]
+            if b.is_solid:
+                active.append(b.copy())
+            else:
+                var next_active = List[BrushSolid]()
+                for ai in range(len(active)):
+                    var frags = brush_subtract(active[ai], b, next_id)
+                    next_id += max(1, len(frags))
+                    for fi in range(len(frags)):
+                        next_active.append(frags[fi].copy())
+                active = next_active^
+        return active^
+
+    def build_mesh(self, uv_scale: Float32 = Float32(0.5)) -> NativeMesh:
+        """Compiles all CSG-evaluated solid brushes (applying subtractive `!is_solid` carvers) into a `NativeMesh`."""
+        var has_subtractive = False
+        for i in range(len(self.brushes)):
+            if not self.brushes[i].is_solid:
+                has_subtractive = True
+                break
+        var mesh = NativeMesh()
+        if not has_subtractive:
+            for i in range(len(self.brushes)):
+                if self.brushes[i].is_solid:
+                    _ = compile_brush_to_mesh(self.brushes[i], mesh, uv_scale)
+            return mesh^
+        var solids = self.compile_csg_solids()
+        for i in range(len(solids)):
+            _ = compile_brush_to_mesh(solids[i], mesh, uv_scale)
         return mesh^
 
     def compute_bounds(self) -> Tuple[Vec3, Vec3]:
@@ -1200,3 +1250,353 @@ def audit_sightlines_and_cover(
     res.cover_ratio = Float32(covered) / Float32(n_rays)
     res.longest_sightline_m = max_s
     return res^
+
+
+# ---------------------------------------------------------------------------
+# 7. Exact Convex Subtractive CSG (`brush_subtract`), `.map` Import & Audit Overlay
+# ---------------------------------------------------------------------------
+
+
+def _brush_has_nonempty_volume(brush: BrushSolid) -> Bool:
+    """Returns True iff the convex half-space intersection of `brush` has positive interior volume."""
+    var np = len(brush.planes)
+    if np < 4:
+        return False
+    var valid_faces = 0
+    var huge = Float32(4096.0)
+    var min_p = Vec3(Float32(1.0e9), Float32(1.0e9), Float32(1.0e9))
+    var max_p = Vec3(Float32(-1.0e9), Float32(-1.0e9), Float32(-1.0e9))
+
+    for i in range(np):
+        ref pi = brush.planes[i]
+        var basis = _tangent_basis(pi.normal)
+        var u_ax = basis[0]
+        var v_ax = basis[1]
+        var center = pi.normal * pi.dist
+        var poly = List[Vec3]()
+        poly.append(center - u_ax * huge - v_ax * huge)
+        poly.append(center + u_ax * huge - v_ax * huge)
+        poly.append(center + u_ax * huge + v_ax * huge)
+        poly.append(center - u_ax * huge + v_ax * huge)
+        for j in range(np):
+            if j == i:
+                continue
+            poly = _clip_polygon_by_plane(poly, brush.planes[j])
+            if len(poly) < 3:
+                break
+        if len(poly) >= 3:
+            # Compute polygon area to discard degenerate slivers
+            var area2 = Float32(0.0)
+            for k in range(1, len(poly) - 1):
+                area2 += (poly[k] - poly[0]).cross(poly[k + 1] - poly[0]).length()
+            if area2 > Float32(1.0e-5):
+                valid_faces += 1
+                for k in range(len(poly)):
+                    var pt = poly[k]
+                    min_p = Vec3(min(min_p.x, pt.x), min(min_p.y, pt.y), min(min_p.z, pt.z))
+                    max_p = Vec3(max(max_p.x, pt.x), max(max_p.y, pt.y), max(max_p.z, pt.z))
+
+    if valid_faces < 4:
+        return False
+    var ext = max_p - min_p
+    return ext.x > Float32(1.0e-3) and ext.y > Float32(1.0e-3) and ext.z > Float32(1.0e-3)
+
+
+def brush_subtract(
+    solid: BrushSolid,
+    cutter: BrushSolid,
+    next_id_start: Int = 1000,
+) -> List[BrushSolid]:
+    """Exact convex half-space CSG subtraction `solid \\ cutter`.
+
+    Decomposes `solid` into disjoint convex `BrushSolid` fragments strictly outside
+    `cutter` by iteratively splitting the remaining core against each plane of `cutter`.
+    Returns `[solid]` unchanged if `solid` and `cutter` do not overlap.
+    """
+    var out = List[BrushSolid]()
+    if len(solid.planes) < 4:
+        return out^
+    if len(cutter.planes) < 4:
+        out.append(solid.copy())
+        return out^
+
+    # Fast overlap test: check whether `solid ∩ cutter` has non-empty volume
+    var inter = solid.copy()
+    for ci in range(len(cutter.planes)):
+        inter.planes.append(cutter.planes[ci].copy())
+    if not _brush_has_nonempty_volume(inter):
+        out.append(solid.copy())
+        return out^
+
+    # Iteratively peel off outside fragments along each cutter plane
+    var rem = solid.copy()
+    var cur_id = next_id_start
+    for ci in range(len(cutter.planes)):
+        ref cpl = cutter.planes[ci]
+        # Fragment outside cutter plane `cpl`: add inverted half-space `dot(-n, p) <= -d`
+        var outside = rem.copy()
+        outside.brush_id = cur_id
+        var flip_n = Vec3(-cpl.normal.x, -cpl.normal.y, -cpl.normal.z)
+        var cut_mat = cpl.material if (cpl.material.byte_length() > 0 and cpl.material != "void") else "cut"
+        outside.planes.append(BrushPlane(flip_n, -cpl.dist, cut_mat))
+        if _brush_has_nonempty_volume(outside):
+            out.append(outside^)
+            cur_id += 1
+        # Clip remaining core to inside of `cpl` for subsequent planes
+        rem.planes.append(cpl.copy())
+        if not _brush_has_nonempty_volume(rem):
+            break
+
+    return out^
+
+
+def _parse_f32_token(tok: String, fallback: Float32 = Float32(0.0)) -> Float32:
+    var b = tok.as_bytes()
+    var n = len(b)
+    if n == 0:
+        return fallback
+    var i = 0
+    var neg = False
+    if b[0] == 45:  # '-'
+        neg = True
+        i = 1
+    elif b[0] == 43:  # '+'
+        i = 1
+    var int_part = Float64(0.0)
+    var frac_part = Float64(0.0)
+    var frac_div = Float64(1.0)
+    var in_frac = False
+    var has_digit = False
+    var exp_val = 0
+    var exp_neg = False
+    var in_exp = False
+    while i < n:
+        var c = b[i]
+        if c >= 48 and c <= 57:
+            has_digit = True
+            var d = Int(c - 48)
+            if in_exp:
+                exp_val = exp_val * 10 + d
+            elif in_frac:
+                frac_part = frac_part * Float64(10.0) + Float64(d)
+                frac_div *= Float64(10.0)
+            else:
+                int_part = int_part * Float64(10.0) + Float64(d)
+        elif c == 46 and not in_frac and not in_exp:  # '.'
+            in_frac = True
+        elif (c == 101 or c == 69) and not in_exp:  # 'e' or 'E'
+            in_exp = True
+            if i + 1 < n and b[i + 1] == 45:
+                exp_neg = True
+                i += 1
+            elif i + 1 < n and b[i + 1] == 43:
+                i += 1
+        else:
+            break
+        i += 1
+    if not has_digit:
+        return fallback
+    var val = int_part + frac_part / frac_div
+    if in_exp and exp_val > 0:
+        var p10 = Float64(1.0)
+        for _ in range(min(30, exp_val)):
+            p10 *= Float64(10.0)
+        val = (val / p10) if exp_neg else (val * p10)
+    if neg:
+        val = -val
+    return Float32(val)
+
+
+def _split_ws_tokens(line: String) -> List[String]:
+    var out = List[String]()
+    var b = line.as_bytes()
+    var n = len(b)
+    var i = 0
+    while i < n:
+        while i < n and (b[i] == 32 or b[i] == 9 or b[i] == 13 or b[i] == 10):
+            i += 1
+        if i >= n:
+            break
+        if b[i] == 34:  # quoted string
+            i += 1
+            var start = i
+            while i < n and b[i] != 34:
+                i += 1
+            var s = String("")
+            for k in range(start, i):
+                s += chr(Int(b[k]))
+            out.append(s^)
+            if i < n:
+                i += 1
+        else:
+            var start = i
+            while i < n and b[i] != 32 and b[i] != 9 and b[i] != 13 and b[i] != 10:
+                i += 1
+            var s = String("")
+            for k in range(start, i):
+                s += chr(Int(b[k]))
+            out.append(s^)
+    return out^
+
+
+def import_quake_map_brushes(map_text: String, level_name: String = "imported_map") -> BrushLevel:
+    """Parses Quake / TrenchBroom Valve 220 `.map` text into a `BrushLevel` (brushes + entities).
+
+    Supports both Valve 220 `[ ux uy uz uoff ] [ vx vy vz voff ]` and standard Quake plane
+    definitions, preserving per-face `BrushPlane.material` names and point entities.
+    """
+    var lvl = BrushLevel(level_name)
+    var b = map_text.as_bytes()
+    var n = len(b)
+
+    var depth = 0
+    var cur_class = String("worldspawn")
+    var cur_targetname = String("")
+    var cur_origin = Vec3()
+    var cur_has_origin = False
+    var cur_angle = Float32(0.0)
+    var cur_brush = BrushSolid()
+    var in_brush = False
+
+    var line_start = 0
+    while line_start < n:
+        var line_end = line_start
+        while line_end < n and b[line_end] != 10:
+            line_end += 1
+        var line = String("")
+        for k in range(line_start, line_end):
+            if b[k] != 13:
+                line += chr(Int(b[k]))
+        line_start = line_end + 1
+
+        var toks = _split_ws_tokens(line)
+        if len(toks) == 0:
+            continue
+        if toks[0].byte_length() >= 2 and toks[0].as_bytes()[0] == 47 and toks[0].as_bytes()[1] == 47:
+            continue  # '//' comment
+
+        if toks[0] == "{":
+            depth += 1
+            if depth == 1:
+                cur_class = "worldspawn"
+                cur_targetname = ""
+                cur_origin = Vec3()
+                cur_has_origin = False
+                cur_angle = Float32(0.0)
+            elif depth == 2:
+                in_brush = True
+                cur_brush = BrushSolid(lvl._alloc_id(), cur_class, 0xFFD2CCC0, True)
+        elif toks[0] == "}":
+            if depth == 2 and in_brush:
+                if len(cur_brush.planes) >= 4:
+                    lvl.brushes.append(cur_brush.copy())
+                in_brush = False
+            elif depth == 1:
+                if cur_has_origin and cur_class != "worldspawn":
+                    lvl.add_entity(cur_class, cur_origin, cur_targetname, cur_angle)
+            depth = max(0, depth - 1)
+        elif depth == 2 and in_brush and toks[0] == "(" and len(toks) >= 16:
+            # Plane line: ( x0 y0 z0 ) ( x1 y1 z1 ) ( x2 y2 z2 ) MATERIAL ...
+            var p0 = Vec3(_parse_f32_token(toks[1]), _parse_f32_token(toks[2]), _parse_f32_token(toks[3]))
+            var p1 = Vec3(_parse_f32_token(toks[6]), _parse_f32_token(toks[7]), _parse_f32_token(toks[8]))
+            var p2 = Vec3(_parse_f32_token(toks[11]), _parse_f32_token(toks[12]), _parse_f32_token(toks[13]))
+            var mat = toks[15]
+            # Standard Quake / Valve 220 CW face winding: (p2 - p0) x (p1 - p0) points outward
+            var raw_n = (p2 - p0).cross(p1 - p0)
+            if raw_n.length_squared() > Float32(1.0e-8):
+                var nrm = raw_n.normalized()
+                cur_brush.planes.append(BrushPlane.from_point_normal(p0, nrm, mat))
+        elif depth == 1 and len(toks) >= 2:
+            var key = toks[0]
+            var val = toks[1]
+            if key == "classname":
+                cur_class = val
+            elif key == "targetname":
+                cur_targetname = val
+            elif key == "angle":
+                cur_angle = _parse_f32_token(val, Float32(0.0))
+            elif key == "origin":
+                var otoks = _split_ws_tokens(val)
+                if len(otoks) >= 3:
+                    cur_origin = Vec3(
+                        _parse_f32_token(otoks[0]),
+                        _parse_f32_token(otoks[1]),
+                        _parse_f32_token(otoks[2]),
+                    )
+                    cur_has_origin = True
+
+    return lvl^
+
+
+struct BrushAuditOverlaySummary(Copyable, Movable):
+    """Combined sightline, cover, and clearance summary for Studio CSG brush overlay visualization."""
+
+    var direct_los: Bool
+    var los_blocked_distance_m: Float32
+    var cover_ratio: Float32
+    var longest_sightline_m: Float32
+    var clearance_ok: Bool
+    var solid_brush_count: Int
+    var subtractive_brush_count: Int
+    var observer_pos: Vec3
+    var target_pos: Vec3
+
+    def __init__(out self):
+        self.direct_los = False
+        self.los_blocked_distance_m = Float32(0.0)
+        self.cover_ratio = Float32(0.0)
+        self.longest_sightline_m = Float32(0.0)
+        self.clearance_ok = False
+        self.solid_brush_count = 0
+        self.subtractive_brush_count = 0
+        self.observer_pos = Vec3()
+        self.target_pos = Vec3()
+
+
+def audit_brush_sightline_and_clearance(
+    level: BrushLevel,
+    observer_pos: Vec3,
+    target_pos: Vec3,
+    capsule_radius: Float32 = Float32(0.4),
+    capsule_height: Float32 = Float32(1.8),
+) -> BrushAuditOverlaySummary:
+    """Evaluates CSG-compiled brushes for sightline LOS, hard cover ratio, and observer capsule clearance."""
+    var res = BrushAuditOverlaySummary()
+    res.observer_pos = observer_pos
+    res.target_pos = target_pos
+    for i in range(len(level.brushes)):
+        if level.brushes[i].is_solid:
+            res.solid_brush_count += 1
+        else:
+            res.subtractive_brush_count += 1
+
+    # Evaluate CSG subtractions first so carved doorways/windows are open to rays and clearance checks!
+    var csg_level = BrushLevel(level.name)
+    csg_level.brushes = level.compile_csg_solids()
+    var sl = audit_sightlines_and_cover(csg_level, observer_pos, target_pos)
+    res.direct_los = sl.direct_los
+    res.los_blocked_distance_m = sl.los_blocked_distance_m
+    res.cover_ratio = sl.cover_ratio
+    res.longest_sightline_m = sl.longest_sightline_m
+
+    # Verify standing capsule clearance at observer_pos and target_pos (head & chest probes)
+    var clear = True
+    var probe_y0 = Float32(0.35)
+    var probe_y1 = max(Float32(0.8), capsule_height - Float32(0.15))
+    for si in range(len(csg_level.brushes)):
+        ref sb = csg_level.brushes[si]
+        if sb.contains_point(observer_pos + Vec3(0.0, probe_y0, 0.0), capsule_radius * Float32(0.5)):
+            clear = False
+            break
+        if sb.contains_point(observer_pos + Vec3(0.0, probe_y1, 0.0), capsule_radius * Float32(0.5)):
+            clear = False
+            break
+        if sb.contains_point(target_pos + Vec3(0.0, probe_y0, 0.0), capsule_radius * Float32(0.5)):
+            clear = False
+            break
+        if sb.contains_point(target_pos + Vec3(0.0, probe_y1, 0.0), capsule_radius * Float32(0.5)):
+            clear = False
+            break
+    res.clearance_ok = clear
+    return res^
+

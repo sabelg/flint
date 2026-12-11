@@ -12,6 +12,12 @@ from std.math import abs, cos, max, min, sin, sqrt
 from flint.app.engine_app import Resource
 from flint.assets.json_write import json_quote
 from flint.core.math import Vec3
+from flint.procedural.brush_level import (
+    BrushAuditOverlaySummary,
+    BrushLevel,
+    audit_brush_sightline_and_clearance,
+    import_quake_map_brushes,
+)
 from flint.procedural.sdf import SdfGraph
 from flint.render.font import SdfFont
 from flint.studio.gizmo import project_world_to_viewport
@@ -23,7 +29,8 @@ comptime BRUSH_MODE_FOLIAGE: Int = 0
 comptime BRUSH_MODE_DECAL: Int = 1
 comptime BRUSH_MODE_SDF: Int = 2
 comptime BRUSH_MODE_AI_LASSO: Int = 3
-comptime BRUSH_MODE_COUNT: Int = 4
+comptime BRUSH_MODE_CSG: Int = 4
+comptime BRUSH_MODE_COUNT: Int = 5
 
 
 def brush_mode_name(mode: Int) -> String:
@@ -33,6 +40,8 @@ def brush_mode_name(mode: Int) -> String:
         return "sdf"
     if mode == BRUSH_MODE_AI_LASSO:
         return "ai_lasso"
+    if mode == BRUSH_MODE_CSG:
+        return "csg"
     return "foliage"
 
 
@@ -43,6 +52,8 @@ def brush_mode_label(mode: Int) -> String:
         return "SDF"
     if mode == BRUSH_MODE_AI_LASSO:
         return "AI Lasso"
+    if mode == BRUSH_MODE_CSG:
+        return "CSG Brush"
     return "Foliage"
 
 
@@ -53,6 +64,8 @@ def brush_mode_from_name(name: String) -> Int:
         return BRUSH_MODE_SDF
     if name == "ai_lasso" or name == "lasso" or name == "ai_region":
         return BRUSH_MODE_AI_LASSO
+    if name == "csg" or name == "brush_level" or name == "whitebox":
+        return BRUSH_MODE_CSG
     return BRUSH_MODE_FOLIAGE
 
 
@@ -276,6 +289,9 @@ struct BrushToolState(Copyable, Movable, Resource):
     var sdf_target_entity_id: Int
     var sdf_graph: SdfGraph
     var ai_lasso: AiLassoRegion
+    var csg_level: BrushLevel
+    var csg_audit_overlay_enabled: Bool
+    var last_csg_audit: BrushAuditOverlaySummary
 
     def __init__(out self):
         self.active = False
@@ -300,6 +316,9 @@ struct BrushToolState(Copyable, Movable, Resource):
         self.sdf_target_entity_id = -1
         self.sdf_graph = SdfGraph()
         self.ai_lasso = AiLassoRegion()
+        self.csg_level = BrushLevel("studio_whitebox")
+        self.csg_audit_overlay_enabled = False
+        self.last_csg_audit = BrushAuditOverlaySummary()
 
     def __init__(out self, *, copy: Self):
         self.active = copy.active
@@ -324,6 +343,9 @@ struct BrushToolState(Copyable, Movable, Resource):
         self.sdf_target_entity_id = copy.sdf_target_entity_id
         self.sdf_graph = copy.sdf_graph.copy()
         self.ai_lasso = copy.ai_lasso.copy()
+        self.csg_level = copy.csg_level.copy()
+        self.csg_audit_overlay_enabled = copy.csg_audit_overlay_enabled
+        self.last_csg_audit = copy.last_csg_audit.copy()
 
     def pending_foliage_count(self) -> Int:
         return max(0, len(self.foliage_instances) - self.committed_foliage_count)
@@ -394,6 +416,15 @@ struct BrushToolState(Copyable, Movable, Resource):
             self.sdf_ops.append(st^)
             res.sdf_ops_added = 1
             res.undo_label = "Brush SDF " + ("Carve" if self.sdf_subtractive else "Add")
+        elif self.mode == BRUSH_MODE_CSG:
+            var he = Vec3(self.radius_m, self.radius_m * Float32(0.8), self.radius_m)
+            if self.sdf_subtractive:
+                _ = self.csg_level.add_subtractive_box(hit_pos - he, hit_pos + he, "void")
+                res.undo_label = "CSG Brush Carve"
+            else:
+                _ = self.csg_level.add_box(hit_pos - he, hit_pos + he, "stone")
+                res.undo_label = "CSG Brush Add"
+            res.sdf_ops_added = 1
         else:
             self.ai_lasso.points.append(hit_pos)
             self.ai_lasso.recompute_bounds(max(Float32(1.5), self.radius_m))
@@ -401,6 +432,25 @@ struct BrushToolState(Copyable, Movable, Resource):
             res.undo_label = "Brush AI Region Lasso"
 
         return res^
+
+    def import_csg_map(mut self, map_text: String, name: String = "studio_imported") -> Int:
+        """Imports Quake / TrenchBroom Valve 220 `.map` brushes directly into Studio's CSG whitebox."""
+        self.csg_level = import_quake_map_brushes(map_text, name)
+        return len(self.csg_level.brushes)
+
+    def run_csg_sightline_clearance_audit(
+        mut self,
+        observer_pos: Vec3,
+        target_pos: Vec3,
+        capsule_radius: Float32 = Float32(0.4),
+        capsule_height: Float32 = Float32(1.8),
+    ) -> BrushAuditOverlaySummary:
+        """Runs CSG sightline, hard-cover, and player-capsule clearance audit & enables overlay."""
+        self.last_csg_audit = audit_brush_sightline_and_clearance(
+            self.csg_level, observer_pos, target_pos, capsule_radius, capsule_height
+        )
+        self.csg_audit_overlay_enabled = True
+        return self.last_csg_audit.copy()
 
     def begin_stroke(mut self, hit_pos: Vec3, hit_normal: Vec3) -> BrushStrokeResult:
         self.stroking = True
@@ -469,6 +519,8 @@ def _brush_ring_color(mode: Int) -> UInt32:
         return rgba8(244, 114, 182, 235)
     if mode == BRUSH_MODE_AI_LASSO:
         return rgba8(56, 189, 248, 240)
+    if mode == BRUSH_MODE_CSG:
+        return rgba8(249, 115, 22, 240)
     return rgba8(52, 211, 153, 235)
 
 
@@ -554,5 +606,22 @@ def draw_brush_viewport_overlay(
             var lbl = "AI Region (" + String(len(state.ai_lasso.contained_editor_ids)) + " ents)"
             if font.valid:
                 dl.add_text(font_slot, font, lbl, ctr[0] - bw * Float32(0.5) + Float32(7.0), ctr[1] + Float32(4.0), Float32(10.0), theme.text_primary)
+
+    # 3. CSG Sightline & Clearance Audit Overlay Hook
+    if state.csg_audit_overlay_enabled:
+        var eye_a = state.last_csg_audit.observer_pos + Vec3(0.0, Float32(1.55), 0.0)
+        var eye_b = state.last_csg_audit.target_pos + Vec3(0.0, Float32(1.55), 0.0)
+        var p0 = project_world_to_viewport(eye_a, vp.x, vp.y, vp.w, vp.h, cam_pos, cam_fwd, cam_right, cam_up, fov_y_deg)
+        var p1 = project_world_to_viewport(eye_b, vp.x, vp.y, vp.w, vp.h, cam_pos, cam_fwd, cam_right, cam_up, fov_y_deg)
+        var los_col = rgba8(52, 211, 153, 240) if state.last_csg_audit.direct_los else rgba8(248, 113, 113, 240)
+        if p0[3] and p1[3]:
+            dl.add_line(p0[0], p0[1], p1[0], p1[1], Float32(2.2), los_col)
+            var mx = (p0[0] + p1[0]) * Float32(0.5)
+            var my = (p0[1] + p1[1]) * Float32(0.5)
+            var status = (
+                "LOS:CLEAR" if state.last_csg_audit.direct_los else "LOS:BLOCKED"
+            ) + (" | CLR:OK" if state.last_csg_audit.clearance_ok else " | CLR:FAIL")
+            if font.valid:
+                dl.add_text(font_slot, font, status, mx - Float32(48.0), my - Float32(6.0), Float32(10.0), los_col)
 
     dl.pop_clip()

@@ -20,6 +20,13 @@ from flint.assets.image import encode_png
 from flint.assets.mesh_builder import MeshBuilder
 from flint.assets.model import NativeMesh
 from flint.core.math import Vec2, Vec3
+from flint.procedural.grammar_wfc import (
+    BuildingStyle,
+    CgaBuildingWithInterior,
+    ScopeBox,
+    eval_cga_building_facades,
+)
+from flint.procedural.shapes import box, merge
 
 
 @fieldwise_init
@@ -173,14 +180,97 @@ def _append_extruded_ring(
         mb.add_quad(v0, v1_i, v2, v3)
         u_acc = u1
 
-    # Roof cap (centroid fan)
+    # Roof cap via 2D ear-clipping triangulation (handles arbitrary concave L/U/T footprints cleanly!)
     var r_nrm = Vec3(0.0, 1.0, 0.0)
-    var c_idx = mb.add_vertex(Vec3(cx, y1, cz), r_nrm, Float32(0.5), Float32(0.5))
     var cap_ids = List[Int](capacity=n)
     for i in range(n):
-        cap_ids.append(mb.add_vertex(Vec3(top_ring[i].x, y1, top_ring[i].y), r_nrm, Float32(0.0), Float32(0.0)))
+        cap_ids.append(
+            mb.add_vertex(
+                Vec3(top_ring[i].x, y1, top_ring[i].y),
+                r_nrm,
+                top_ring[i].x * Float32(0.05),
+                top_ring[i].y * Float32(0.05),
+            )
+        )
+    var tris = _triangulate_polygon_earclip(top_ring)
+    var nt = len(tris) // 3
+    for ti in range(nt):
+        mb.add_tri(cap_ids[tris[ti * 3]], cap_ids[tris[ti * 3 + 1]], cap_ids[tris[ti * 3 + 2]])
+
+
+def _cross2d(a: Vec2, b: Vec2, c: Vec2) -> Float32:
+    return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+
+
+def _pt_in_tri2d(p: Vec2, a: Vec2, b: Vec2, c: Vec2, ccw: Bool) -> Bool:
+    var c1 = _cross2d(a, b, p)
+    var c2 = _cross2d(b, c, p)
+    var c3 = _cross2d(c, a, p)
+    if ccw:
+        return c1 >= Float32(-1.0e-5) and c2 >= Float32(-1.0e-5) and c3 >= Float32(-1.0e-5)
+    return c1 <= Float32(1.0e-5) and c2 <= Float32(1.0e-5) and c3 <= Float32(1.0e-5)
+
+
+def _triangulate_polygon_earclip(ring: List[Vec2]) -> List[Int]:
+    """Ear-clipping 2D triangulation returning flat index triples for simple convex or concave rings."""
+    var n = len(ring)
+    var out = List[Int]()
+    if n < 3:
+        return out^
+    var area2 = Float32(0.0)
     for i in range(n):
-        mb.add_tri(c_idx, cap_ids[i], cap_ids[(i + 1) % n])
+        var j = (i + 1) % n
+        area2 += ring[i].x * ring[j].y - ring[j].x * ring[i].y
+    var ccw = area2 >= Float32(0.0)
+
+    var poly = List[Int](capacity=n)
+    for i in range(n):
+        poly.append(i)
+
+    var guard = n * n + 8
+    while len(poly) > 3 and guard > 0:
+        guard -= 1
+        var m = len(poly)
+        var clipped = False
+        for i in range(m):
+            var i_prev = poly[(i + m - 1) % m]
+            var i_curr = poly[i]
+            var i_next = poly[(i + 1) % m]
+            var a = ring[i_prev]
+            var b = ring[i_curr]
+            var c = ring[i_next]
+            var cr = _cross2d(a, b, c)
+            var is_convex = (cr > Float32(1.0e-6)) if ccw else (cr < Float32(-1.0e-6))
+            if not is_convex:
+                continue
+            var has_inside = False
+            for k in range(m):
+                var ik = poly[k]
+                if ik == i_prev or ik == i_curr or ik == i_next:
+                    continue
+                if _pt_in_tri2d(ring[ik], a, b, c, ccw):
+                    has_inside = True
+                    break
+            if not has_inside:
+                if ccw:
+                    out.append(i_prev); out.append(i_curr); out.append(i_next)
+                else:
+                    out.append(i_prev); out.append(i_next); out.append(i_curr)
+                _ = poly.pop(i)
+                clipped = True
+                break
+        if not clipped:
+            break
+
+    if len(poly) == 3:
+        if ccw:
+            out.append(poly[0]); out.append(poly[1]); out.append(poly[2])
+        else:
+            out.append(poly[0]); out.append(poly[2]); out.append(poly[1])
+    elif len(poly) > 3:
+        for i in range(1, len(poly) - 1):
+            out.append(poly[0]); out.append(poly[i]); out.append(poly[i + 1])
+    return out^
 
 
 def _scale_ring(ring: List[Vec2], factor: Float32) -> List[Vec2]:
@@ -366,3 +456,111 @@ def build_waterfront_props_mesh() -> NativeMesh:
         mb.add_quad(v0, v1, v2, v3)
 
     return mb^.finish()
+
+
+@fieldwise_init
+struct UrbanParcel(Copyable, ImplicitlyCopyable, Movable):
+    """Single subdivided urban building lot within a street block."""
+
+    var origin: Vec3
+    var width_m: Float32
+    var depth_m: Float32
+    var yaw_rad: Float32
+    var stories: Int
+    var seed: Int
+
+
+struct UrbanBlockOutput(Copyable, Movable):
+    """Synthesized street block combining subdivided parcels, 4-sided CGA facades & door-carved interiors."""
+
+    var parcels: List[UrbanParcel]
+    var buildings: List[CgaBuildingWithInterior]
+    var combined_mesh: NativeMesh
+
+    def __init__(out self):
+        self.parcels = List[UrbanParcel]()
+        self.buildings = List[CgaBuildingWithInterior]()
+        self.combined_mesh = NativeMesh()
+
+
+def subdivide_urban_block_parcels(
+    block_origin: Vec3 = Vec3(),
+    block_width_m: Float32 = Float32(48.0),
+    block_depth_m: Float32 = Float32(36.0),
+    sidewalk_margin_m: Float32 = Float32(3.0),
+    target_parcel_w_m: Float32 = Float32(14.0),
+    stories_min: Int = 2,
+    stories_max: Int = 5,
+    seed: Int = 2026,
+) -> List[UrbanParcel]:
+    """Subdivides a city street block into dual-facing buildable architectural parcels."""
+    var out = List[UrbanParcel]()
+    var usable_w = max(Float32(8.0), block_width_m - sidewalk_margin_m * Float32(2.0))
+    var usable_d = max(Float32(8.0), block_depth_m - sidewalk_margin_m * Float32(2.0))
+    var cols = max(1, min(12, Int(usable_w / max(Float32(6.0), target_parcel_w_m))))
+    var rows = 2 if usable_d >= Float32(16.0) else 1
+    var lot_w = usable_w / Float32(cols)
+    var lot_d = usable_d / Float32(rows)
+    var gap = Float32(1.4)
+    var s_lo = max(1, stories_min)
+    var s_hi = max(s_lo, stories_max)
+
+    var idx = 0
+    for r in range(rows):
+        var cz = block_origin.z - usable_d * Float32(0.5) + (Float32(r) + Float32(0.5)) * lot_d
+        var yaw = Float32(0.0) if (r == rows - 1) else Float32(3.14159265)
+        for c in range(cols):
+            var cx = block_origin.x - usable_w * Float32(0.5) + (Float32(c) + Float32(0.5)) * lot_w
+            var h_rnd = _hash01(idx, 11, UInt32(max(1, seed)))
+            var st = s_lo + Int(h_rnd * Float32(s_hi - s_lo + 1))
+            st = min(s_hi, max(s_lo, st))
+            out.append(
+                UrbanParcel(
+                    Vec3(cx, block_origin.y, cz),
+                    max(Float32(6.0), lot_w - gap),
+                    max(Float32(6.0), lot_d - gap),
+                    yaw,
+                    st,
+                    seed + idx * 101,
+                )
+            )
+            idx += 1
+    return out^
+
+
+def build_cga_urban_block(
+    block_origin: Vec3 = Vec3(),
+    block_width_m: Float32 = Float32(48.0),
+    block_depth_m: Float32 = Float32(36.0),
+    include_interiors: Bool = True,
+    seed: Int = 2026,
+) -> UrbanBlockOutput:
+    """Synthesizes a complete street block: sidewalk plinth + subdivided parcels + 4-sided CGA facades & interiors."""
+    var out = UrbanBlockOutput()
+    out.parcels = subdivide_urban_block_parcels(
+        block_origin, block_width_m, block_depth_m, Float32(3.0), Float32(14.0), 2, 4, seed
+    )
+    var parts = List[NativeMesh]()
+    # Street-level sidewalk slab
+    var curb = box(block_width_m, Float32(0.24), block_depth_m)
+    var cvc = curb.vertex_count()
+    for vi in range(cvc):
+        curb.positions[vi * 3] += block_origin.x
+        curb.positions[vi * 3 + 1] += block_origin.y - Float32(0.12)
+        curb.positions[vi * 3 + 2] += block_origin.z
+    parts.append(curb^)
+
+    for pi in range(len(out.parcels)):
+        var p = out.parcels[pi]
+        var style = BuildingStyle()
+        style.stories = p.stories
+        style.story_height = Float32(3.4)
+        var sc = ScopeBox(p.origin, Vec3(p.width_m, Float32(p.stories) * style.story_height, p.depth_m), p.yaw_rad)
+        var bldg = eval_cga_building_facades(sc, style, include_interiors, 4, p.seed, pi + 1)
+        parts.append(bldg.combined_mesh.copy())
+        out.buildings.append(bldg^)
+
+    out.combined_mesh = merge(parts)
+    out.combined_mesh.ensure_bounds()
+    return out^
+

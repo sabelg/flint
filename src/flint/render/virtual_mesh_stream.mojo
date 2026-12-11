@@ -11,7 +11,17 @@
 """
 from std.collections import List
 from std.math import max, min, sqrt, tan
-from flint.assets.model import NativeMesh
+from std.memory import Pointer
+from flint.assets.city_gis import (
+    HttpRangeRequest,
+    TileBatchMetadata,
+    parse_b3dm_with_metadata_origin,
+    parse_cmpt_payload,
+    parse_i3dm_payload,
+    parse_pnts_payload,
+)
+from flint.assets.glb_native import parse_native_glb
+from flint.assets.model import NativeMesh, NativeModel
 from flint.assets.virtual_mesh_pack import (
     FLVM_PAGE_BYTES,
     FlvmArchiveToc,
@@ -19,7 +29,9 @@ from flint.assets.virtual_mesh_pack import (
     decode_flvm_cluster_slice,
     read_flvm_range,
 )
+from flint.core.jobs import JobPool, run_parallel_ctx
 from flint.core.math import Mat4, Vec3
+from flint.platform.os import read_bytes
 from flint.render.render_world import RenderInstancePacket, RenderWorld, ScalableRenderer
 
 
@@ -712,3 +724,257 @@ struct VirtualMeshStreamer(Copyable, Movable):
         self.frame_counter = UInt64(0)
         self.resident_gpu_bytes = 0
         self.roots_uploaded = False
+
+
+# ---------------------------------------------------------------------------
+# 4. Frame-Budgeted Async `JobPool` OGC 3D Tiles 1.1 Streamer (`AsyncTileStreamer`)
+# ---------------------------------------------------------------------------
+
+
+struct DecodedTilePayload(Copyable, Movable):
+    """Background-decoded OGC 3D Tiles 1.0/1.1 payload ready for main-thread GPU upload."""
+
+    var node_id: Int
+    var uri: String
+    var tile_format: String
+    var ok: Bool
+    var applied_rtc: Bool
+    var byte_size: Int
+    var model: NativeModel
+    var metadata: TileBatchMetadata
+
+    def __init__(out self, node_id: Int = -1, uri: String = ""):
+        self.node_id = node_id
+        self.uri = uri
+        self.tile_format = ""
+        self.ok = False
+        self.applied_rtc = False
+        self.byte_size = 0
+        self.model = NativeModel()
+        self.metadata = TileBatchMetadata()
+
+
+struct _AsyncTileBatchCtx(Movable):
+    var node_ids: List[Int]
+    var uris: List[String]
+    var use_geo_origin: Bool
+    var origin_lat: Float64
+    var origin_lon: Float64
+    var origin_alt: Float64
+    var outputs: List[DecodedTilePayload]
+
+    def __init__(
+        out self,
+        var node_ids: List[Int],
+        var uris: List[String],
+        use_geo_origin: Bool,
+        origin_lat: Float64,
+        origin_lon: Float64,
+        origin_alt: Float64,
+    ):
+        var n = min(len(node_ids), len(uris))
+        self.node_ids = node_ids^
+        self.uris = uris^
+        self.use_geo_origin = use_geo_origin
+        self.origin_lat = origin_lat
+        self.origin_lon = origin_lon
+        self.origin_alt = origin_alt
+        self.outputs = List[DecodedTilePayload](capacity=n)
+        for i in range(n):
+            self.outputs.append(DecodedTilePayload(self.node_ids[i], self.uris[i]))
+
+
+def _decode_single_tile_file(
+    node_id: Int,
+    uri: String,
+    use_geo_origin: Bool,
+    origin_lat: Float64,
+    origin_lon: Float64,
+    origin_alt: Float64,
+) -> DecodedTilePayload:
+    """Decodes `.b3dm`, `.cmpt`, `.i3dm`, `.pnts`, or `.glb` payload + `_BATCHID`/metadata."""
+    var res = DecodedTilePayload(node_id, uri)
+    if uri.byte_length() == 0 or uri.startswith("http://") or uri.startswith("https://"):
+        return res^
+    var raw = read_bytes(uri)
+    if len(raw) == 0:
+        return res^
+    res.byte_size = len(raw)
+
+    var low = uri.lower()
+    var is_b3dm = (len(raw) >= 4 and raw[0] == 98 and raw[1] == 51 and raw[2] == 100 and raw[3] == 109) or low.endswith(".b3dm")
+    var is_cmpt = (len(raw) >= 4 and raw[0] == 99 and raw[1] == 109 and raw[2] == 112 and raw[3] == 116) or low.endswith(".cmpt")
+    var is_i3dm = (len(raw) >= 4 and raw[0] == 105 and raw[1] == 51 and raw[2] == 100 and raw[3] == 109) or low.endswith(".i3dm")
+    var is_pnts = (len(raw) >= 4 and raw[0] == 112 and raw[1] == 110 and raw[2] == 116 and raw[3] == 115) or low.endswith(".pnts")
+
+    if is_b3dm:
+        res.tile_format = "b3dm"
+        var parsed = parse_b3dm_with_metadata_origin(
+            raw, use_geo_origin, origin_lat, origin_lon, origin_alt, uri
+        )
+        res.ok = parsed[0]
+        if res.ok:
+            res.model = parsed[1].copy()
+            res.metadata = parsed[2].copy()
+            res.applied_rtc = parsed[3]
+    elif is_cmpt:
+        res.tile_format = "cmpt"
+        var parsed = parse_cmpt_payload(raw, uri)
+        if parsed[0] and len(parsed[1]) > 0:
+            res.model = parsed[1][0].copy()
+            for mi in range(1, len(parsed[1])):
+                for ki in range(len(parsed[1][mi].meshes)):
+                    res.model.meshes.append(parsed[1][mi].meshes[ki].copy())
+            if len(parsed[2]) > 0:
+                res.metadata = parsed[2][0].copy()
+            res.ok = len(res.model.meshes) > 0
+    elif is_i3dm:
+        res.tile_format = "i3dm"
+        var parsed = parse_i3dm_payload(raw, uri)
+        if parsed[0]:
+            res.model = parsed[1].copy()
+            res.metadata = parsed[3].copy()
+            res.ok = len(res.model.meshes) > 0
+    elif is_pnts:
+        res.tile_format = "pnts"
+        var parsed = parse_pnts_payload(raw, uri)
+        if parsed[0]:
+            var pm = NativeModel()
+            pm.meshes.append(parsed[1].to_native_mesh())
+            res.model = pm^
+            res.metadata = parsed[2].copy()
+            res.ok = True
+    else:
+        res.tile_format = "glb"
+        var mdl = parse_native_glb(raw, uri)
+        res.ok = len(mdl.meshes) > 0
+        if res.ok:
+            res.model = mdl^
+
+    if res.ok:
+        res.model.ensure_topology()
+    return res^
+
+
+def _async_tile_decode_worker(ctx_addr: Int, chunk_idx: Int):
+    ref ctx = Pointer[_AsyncTileBatchCtx, origin=MutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    if chunk_idx < 0 or chunk_idx >= len(ctx.outputs):
+        return
+    ctx.outputs[chunk_idx] = _decode_single_tile_file(
+        ctx.node_ids[chunk_idx],
+        ctx.uris[chunk_idx],
+        ctx.use_geo_origin,
+        ctx.origin_lat,
+        ctx.origin_lon,
+        ctx.origin_alt,
+    )
+
+
+struct AsyncTileStreamer(Copyable, Movable):
+    """Frame-budgeted async `JobPool` OGC 3D Tiles 1.1 decode queue & commit scheduler.
+
+    - Offloads file I/O + `.b3dm`/`.cmpt`/`.i3dm`/`.pnts`/`.glb` decoding and `_BATCHID`/
+      `EXT_structural_metadata` parsing to parallel `JobPool` worker threads.
+    - Plans HTTP/HTTPS byte-range requests for remote `http://`/`https://` tileset URIs.
+    - Meters main-thread GPU mesh uploads via `max_commits_per_frame` (0 = commit all ready
+      within the frame; `>0` = strict per-frame budget carrying excess decoded tiles across frames).
+    """
+
+    var pending_node_ids: List[Int]
+    var pending_uris: List[String]
+    var ready_queue: List[DecodedTilePayload]
+    var planned_http_requests: List[HttpRangeRequest]
+    var max_commits_per_frame: Int
+    var worker_threads: Int
+    var total_batches_dispatched: Int
+    var total_tiles_decoded: Int
+    var total_tiles_committed: Int
+
+    def __init__(out self, max_commits_per_frame: Int = 0, worker_threads: Int = 2):
+        self.pending_node_ids = List[Int]()
+        self.pending_uris = List[String]()
+        self.ready_queue = List[DecodedTilePayload]()
+        self.planned_http_requests = List[HttpRangeRequest]()
+        self.max_commits_per_frame = max(0, max_commits_per_frame)
+        self.worker_threads = max(1, min(8, worker_threads))
+        self.total_batches_dispatched = 0
+        self.total_tiles_decoded = 0
+        self.total_tiles_committed = 0
+
+    def has_queued_or_ready(self, node_id: Int) -> Bool:
+        for i in range(len(self.pending_node_ids)):
+            if self.pending_node_ids[i] == node_id:
+                return True
+        for i in range(len(self.ready_queue)):
+            if self.ready_queue[i].node_id == node_id:
+                return True
+        return False
+
+    def enqueue_tile(mut self, node_id: Int, uri: String, priority_sse: Float32 = Float32(0.0)):
+        if uri.byte_length() == 0 or self.has_queued_or_ready(node_id):
+            return
+        if uri.startswith("http://") or uri.startswith("https://"):
+            self.planned_http_requests.append(HttpRangeRequest(uri, node_id, priority_sse, 0, -1))
+            return
+        self.pending_node_ids.append(node_id)
+        self.pending_uris.append(uri)
+
+    def dispatch_decode_jobs(
+        mut self,
+        use_geo_origin: Bool = False,
+        origin_lat: Float64 = 0.0,
+        origin_lon: Float64 = 0.0,
+        origin_alt: Float64 = 0.0,
+    ) -> Int:
+        """Decodes all pending tiles in parallel on `JobPool` workers and moves results into `ready_queue`."""
+        var n = min(len(self.pending_node_ids), len(self.pending_uris))
+        if n == 0:
+            return 0
+        var ctx = _AsyncTileBatchCtx(
+            self.pending_node_ids.copy(),
+            self.pending_uris.copy(),
+            use_geo_origin,
+            origin_lat,
+            origin_lon,
+            origin_alt,
+        )
+        self.pending_node_ids.clear()
+        self.pending_uris.clear()
+
+        var pool = JobPool()
+        var w_count = min(self.worker_threads, n)
+        if w_count > 1 and pool.start(w_count):
+            run_parallel_ctx(pool, n, ctx, _async_tile_decode_worker)
+            pool.stop()
+        else:
+            # 1-tile fast path (still runs through identical JobPool worker kernel)
+            _ = pool.allocate()
+            run_parallel_ctx(pool, n, ctx, _async_tile_decode_worker)
+
+        self.total_batches_dispatched += 1
+        var ok_cnt = 0
+        for i in range(len(ctx.outputs)):
+            if ctx.outputs[i].ok:
+                self.ready_queue.append(ctx.outputs[i].copy())
+                self.total_tiles_decoded += 1
+                ok_cnt += 1
+        return ok_cnt
+
+    def pop_frame_budgeted_commits(mut self) -> List[DecodedTilePayload]:
+        """Pops up to `max_commits_per_frame` decoded tiles (or all ready if `0`) for GPU upload."""
+        var out = List[DecodedTilePayload]()
+        var avail = len(self.ready_queue)
+        if avail == 0:
+            return out^
+        var take = avail if self.max_commits_per_frame <= 0 else min(avail, self.max_commits_per_frame)
+        for _ in range(take):
+            out.append(self.ready_queue.pop(0))
+            self.total_tiles_committed += 1
+        return out^
+
+    def clear(mut self):
+        self.pending_node_ids.clear()
+        self.pending_uris.clear()
+        self.ready_queue.clear()
+        self.planned_http_requests.clear()
+
