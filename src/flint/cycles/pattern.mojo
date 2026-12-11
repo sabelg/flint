@@ -230,7 +230,13 @@ comptime P_END: Int = 20
 comptime P_SUSTAIN: Int = 21
 comptime P_CTRL: Int = 22
 comptime P_CTRL_AMT: Int = 23
-comptime P_COUNT: Int = 24
+comptime P_ORBIT: Int = 24
+comptime P_LFO_RATE: Int = 25
+comptime P_LFO_DEPTH: Int = 26
+comptime P_FM_RATIO: Int = 27
+comptime P_FM_INDEX: Int = 28
+comptime P_DECAY: Int = 29
+comptime P_COUNT: Int = 30
 comptime P_SOUND: Int = 100  # pseudo id: the `s` string
 
 
@@ -286,6 +292,18 @@ def param_id(name: String) -> Int:
         return P_CTRL
     if name == "ctrlamt" or name == "ctrl_amt":
         return P_CTRL_AMT
+    if name == "orbit":
+        return P_ORBIT
+    if name == "lforate" or name == "lfo_rate":
+        return P_LFO_RATE
+    if name == "lfodepth" or name == "lfo_depth":
+        return P_LFO_DEPTH
+    if name == "fmratio" or name == "fm_ratio":
+        return P_FM_RATIO
+    if name == "fmindex" or name == "fm_index":
+        return P_FM_INDEX
+    if name == "decay" or name == "dec":
+        return P_DECAY
     return -1
 
 
@@ -294,7 +312,7 @@ def param_name(id: Int) -> String:
         "n", "note", "gain", "pan", "speed", "cutoff", "resonance", "hcutoff",
         "room", "size", "shape", "crush", "legato", "attack", "release", "delay",
         "delaytime", "delayfeedback", "coarse", "begin", "end", "sustain",
-        "ctrl", "ctrlamt",
+        "ctrl", "ctrlamt", "orbit", "lforate", "lfodepth", "fmratio", "fmindex", "decay",
     ]
     if id == P_SOUND:
         return "s"
@@ -509,6 +527,55 @@ struct Event(Copyable, Movable):
 
     def describe(self) -> String:
         return "(" + self.whole_b.to_string() + ">" + self.whole_e.to_string() + ") " + self.value.describe()
+
+
+struct PatternQueryArena(Movable):
+    """Pre-allocated scratch arena for zero-heap-allocation `Pattern.query_into_arena` calls.
+    Recursive pattern combinators push intermediate events onto `scratch` above a saved `mark`
+    and `rewind` or `compact_tail` afterward while preserving backing list capacity."""
+
+    var scratch: List[Event]
+    var probe_buf: List[Params]
+    var high_water_mark: Int
+    var queries_served: Int
+
+    def __init__(out self, capacity: Int = 2048):
+        var cap = max(64, capacity)
+        self.scratch = List[Event](capacity=cap)
+        self.probe_buf = List[Params](capacity=64)
+        self.high_water_mark = 0
+        self.queries_served = 0
+
+    @always_inline
+    def mark(self) -> Int:
+        return len(self.scratch)
+
+    @always_inline
+    def rewind(mut self, m: Int):
+        var cur = len(self.scratch)
+        if cur > self.high_water_mark:
+            self.high_water_mark = cur
+        while len(self.scratch) > m:
+            _ = self.scratch.pop()
+
+    @always_inline
+    def compact_tail(mut self, dst: Int, src: Int):
+        """Moves `scratch[src..end)` down to `scratch[dst..)` and rewinds, preserving capacity."""
+        var end = len(self.scratch)
+        if end > self.high_water_mark:
+            self.high_water_mark = end
+        var count = end - src
+        if dst < src:
+            for i in range(count):
+                self.scratch[dst + i] = self.scratch[src + i].copy()
+            while len(self.scratch) > dst + count:
+                _ = self.scratch.pop()
+
+    def reset(mut self):
+        if len(self.scratch) > self.high_water_mark:
+            self.high_water_mark = len(self.scratch)
+        self.scratch.clear()
+        self.probe_buf.clear()
 
 
 # ---------------------------------------------------------------- node arena
@@ -1254,10 +1321,11 @@ struct Pattern(Copyable, Movable):
         var cap = max(1, max_events)
         var begin = Frac(0, 1)
         var end = Frac.of(cyc_n)
-        var scratch = List[Event]()
+        var arena = PatternQueryArena(1024)
+        var scratch = List[Event](capacity=512)
         for ti in range(len(roots)):
             scratch.clear()
-            self.query_into(roots[ti], begin, end, scratch)
+            self.query_into_arena(roots[ti], begin, end, arena, scratch)
             for i in range(len(scratch)):
                 if len(out) >= cap:
                     break
@@ -1284,17 +1352,58 @@ struct Pattern(Copyable, Movable):
                 out.append(all[i].copy())
         return out^
 
-    def query_into(self, id: Int, begin: Frac, end: Frac, mut out: List[Event]):
-        var budget = MAX_QUERY_EVENTS
-        var steps = MAX_QUERY_STEPS
-        self._query_into_bounded(id, begin, end, out, budget, steps, 0)
+    def sample_signal(self, id: Int, t: Frac, depth: Int = 0) -> Float64:
+        """Evaluates a continuous `K_SIGNAL` (or `K_RANGE`/`K_FAST`/`K_SHIFT`/`K_ATOM`)
+        node at fractional cycle time `t` with zero heap allocation."""
+        if id < 0 or id >= len(self.nodes) or depth > 32:
+            return 0.0
+        var n = self.nodes[id]
+        var k = n.kind
+        if k == K_SIGNAL:
+            return _signal_value(n.c, t, n.d)
+        if k == K_RANGE:
+            var v = self.sample_signal(n.a, t, depth + 1)
+            return n.x + v * (n.y - n.x)
+        if k == K_FAST:
+            if n.f.num <= 0 or n.f.den <= 0:
+                return 0.0
+            return self.sample_signal(n.a, t * n.f, depth + 1)
+        if k == K_SHIFT:
+            return self.sample_signal(n.a, t + n.f, depth + 1)
+        if k == K_ATOM:
+            return self.atoms[n.a].num if self.atoms[n.a].has_num else 0.0
+        if k == K_IRAND:
+            return floor(time_hash(t, 31) * Float64(n.c))
+        return 0.0
 
-    def _query_into_bounded(
+    def query_into(self, id: Int, begin: Frac, end: Frac, mut out: List[Event]):
+        var arena = PatternQueryArena(256)
+        self.query_into_arena(id, begin, end, arena, out)
+
+    def query_into_arena(
         self,
         id: Int,
         begin: Frac,
         end: Frac,
+        mut arena: PatternQueryArena,
         mut out: List[Event],
+    ):
+        """Zero-heap-allocation pattern query backed by a reusable `PatternQueryArena`."""
+        var mark = arena.mark()
+        var budget = MAX_QUERY_EVENTS
+        var steps = MAX_QUERY_STEPS
+        self._query_push_arena(id, begin, end, arena, budget, steps, 0)
+        for j in range(mark, len(arena.scratch)):
+            out.append(arena.scratch[j].copy())
+        arena.rewind(mark)
+        arena.queries_served += 1
+
+    def _query_push_arena(
+        self,
+        id: Int,
+        begin: Frac,
+        end: Frac,
+        mut arena: PatternQueryArena,
         mut budget: Int,
         mut steps: Int,
         depth: Int,
@@ -1313,14 +1422,14 @@ struct Pattern(Copyable, Movable):
                 budget -= 1
                 var wb = Frac.of(c)
                 var we = Frac.of(c + 1)
-                out.append(Event(wb, we, fmax(begin, wb), fmin(end, we), self.atoms[n.a].copy()))
+                arena.scratch.append(Event(wb, we, fmax(begin, wb), fmin(end, we), self.atoms[n.a].copy()))
                 c += 1
             return
         if k == K_STACK:
             for i in range(n.kid_count):
                 if budget <= 0 or steps <= 0:
                     break
-                self._query_into_bounded(self.kids[n.kid_start + i], begin, end, out, budget, steps, depth + 1)
+                self._query_push_arena(self.kids[n.kid_start + i], begin, end, arena, budget, steps, depth + 1)
             return
         if k == K_SEQ:
             if n.kid_count <= 0:
@@ -1350,18 +1459,16 @@ struct Pattern(Copyable, Movable):
                     var qe = fmin(end, se)
                     if not (qb < qe):
                         continue
-                    # compressArc: the slot plays cycle `c` of the child.
                     var span = se - sb
-                    var inner = List[Event]()
-                    self._query_into_bounded(
-                        self.kids[n.kid_start + i], cyc + (qb - sb) / span, cyc + (qe - sb) / span, inner, budget, steps, depth + 1
+                    var m = arena.mark()
+                    self._query_push_arena(
+                        self.kids[n.kid_start + i], cyc + (qb - sb) / span, cyc + (qe - sb) / span, arena, budget, steps, depth + 1
                     )
-                    for j in range(len(inner)):
-                        ref ev = inner[j]
-                        out.append(Event(
-                            sb + (ev.whole_b - cyc) * span, sb + (ev.whole_e - cyc) * span,
-                            sb + (ev.part_b - cyc) * span, sb + (ev.part_e - cyc) * span,
-                            ev.value.copy()))
+                    for j in range(m, len(arena.scratch)):
+                        arena.scratch[j].whole_b = sb + (arena.scratch[j].whole_b - cyc) * span
+                        arena.scratch[j].whole_e = sb + (arena.scratch[j].whole_e - cyc) * span
+                        arena.scratch[j].part_b = sb + (arena.scratch[j].part_b - cyc) * span
+                        arena.scratch[j].part_e = sb + (arena.scratch[j].part_e - cyc) * span
                 c += 1
             return
         if k == K_ALT:
@@ -1374,13 +1481,14 @@ struct Pattern(Copyable, Movable):
                 var qb = fmax(begin, Frac.of(c))
                 var qe = fmin(end, Frac.of(c + 1))
                 var idx = ((c % count) + count) % count
-                # The child sees its own successive cycles: cycle c//count.
                 var offset = Frac.of(c - (c // count))
-                var inner = List[Event]()
-                self._query_into_bounded(self.kids[n.kid_start + idx], qb - offset, qe - offset, inner, budget, steps, depth + 1)
-                for j in range(len(inner)):
-                    ref ev = inner[j]
-                    out.append(Event(ev.whole_b + offset, ev.whole_e + offset, ev.part_b + offset, ev.part_e + offset, ev.value.copy()))
+                var m = arena.mark()
+                self._query_push_arena(self.kids[n.kid_start + idx], qb - offset, qe - offset, arena, budget, steps, depth + 1)
+                for j in range(m, len(arena.scratch)):
+                    arena.scratch[j].whole_b = arena.scratch[j].whole_b + offset
+                    arena.scratch[j].whole_e = arena.scratch[j].whole_e + offset
+                    arena.scratch[j].part_b = arena.scratch[j].part_b + offset
+                    arena.scratch[j].part_e = arena.scratch[j].part_e + offset
                 c += 1
             return
         if k == K_ALT_ABS:
@@ -1393,7 +1501,7 @@ struct Pattern(Copyable, Movable):
                 var qb = fmax(begin, Frac.of(c))
                 var qe = fmin(end, Frac.of(c + 1))
                 var idx = ((c % count) + count) % count
-                self._query_into_bounded(self.kids[n.kid_start + idx], qb, qe, out, budget, steps, depth + 1)
+                self._query_push_arena(self.kids[n.kid_start + idx], qb, qe, arena, budget, steps, depth + 1)
                 c += 1
             return
         if k == K_RANDCAT:
@@ -1407,24 +1515,28 @@ struct Pattern(Copyable, Movable):
                 var qe = fmin(end, Frac.of(c + 1))
                 var raw_idx = Int(time_hash(Frac.of(c), 77) * Float64(count))
                 var idx = ((raw_idx % count) + count) % count
-                self._query_into_bounded(self.kids[n.kid_start + idx], qb, qe, out, budget, steps, depth + 1)
+                self._query_push_arena(self.kids[n.kid_start + idx], qb, qe, arena, budget, steps, depth + 1)
                 c += 1
             return
         if k == K_FAST:
             if n.f.num <= 0 or n.f.den <= 0:
                 return
-            var inner = List[Event]()
-            self._query_into_bounded(n.a, begin * n.f, end * n.f, inner, budget, steps, depth + 1)
-            for j in range(len(inner)):
-                ref ev = inner[j]
-                out.append(Event(ev.whole_b / n.f, ev.whole_e / n.f, ev.part_b / n.f, ev.part_e / n.f, ev.value.copy()))
+            var m = arena.mark()
+            self._query_push_arena(n.a, begin * n.f, end * n.f, arena, budget, steps, depth + 1)
+            for j in range(m, len(arena.scratch)):
+                arena.scratch[j].whole_b = arena.scratch[j].whole_b / n.f
+                arena.scratch[j].whole_e = arena.scratch[j].whole_e / n.f
+                arena.scratch[j].part_b = arena.scratch[j].part_b / n.f
+                arena.scratch[j].part_e = arena.scratch[j].part_e / n.f
             return
         if k == K_SHIFT:
-            var inner = List[Event]()
-            self._query_into_bounded(n.a, begin + n.f, end + n.f, inner, budget, steps, depth + 1)
-            for j in range(len(inner)):
-                ref ev = inner[j]
-                out.append(Event(ev.whole_b - n.f, ev.whole_e - n.f, ev.part_b - n.f, ev.part_e - n.f, ev.value.copy()))
+            var m = arena.mark()
+            self._query_push_arena(n.a, begin + n.f, end + n.f, arena, budget, steps, depth + 1)
+            for j in range(m, len(arena.scratch)):
+                arena.scratch[j].whole_b = arena.scratch[j].whole_b - n.f
+                arena.scratch[j].whole_e = arena.scratch[j].whole_e - n.f
+                arena.scratch[j].part_b = arena.scratch[j].part_b - n.f
+                arena.scratch[j].part_e = arena.scratch[j].part_e - n.f
             return
         if k == K_REV:
             var c = begin.sam()
@@ -1434,13 +1546,17 @@ struct Pattern(Copyable, Movable):
                 var nxt = Frac.of(c + 1)
                 var qb = fmax(begin, cyc)
                 var qe = fmin(end, nxt)
-                var inner = List[Event]()
-                self._query_into_bounded(n.a, cyc + (nxt - qe), cyc + (nxt - qb), inner, budget, steps, depth + 1)
-                for j in range(len(inner)):
-                    ref ev = inner[j]
-                    out.append(Event(
-                        cyc + (nxt - ev.whole_e), cyc + (nxt - ev.whole_b),
-                        cyc + (nxt - ev.part_e), cyc + (nxt - ev.part_b), ev.value.copy()))
+                var m = arena.mark()
+                self._query_push_arena(n.a, cyc + (nxt - qe), cyc + (nxt - qb), arena, budget, steps, depth + 1)
+                for j in range(m, len(arena.scratch)):
+                    var owb = arena.scratch[j].whole_b
+                    var owe = arena.scratch[j].whole_e
+                    var opb = arena.scratch[j].part_b
+                    var ope = arena.scratch[j].part_e
+                    arena.scratch[j].whole_b = cyc + (nxt - owe)
+                    arena.scratch[j].whole_e = cyc + (nxt - owb)
+                    arena.scratch[j].part_b = cyc + (nxt - ope)
+                    arena.scratch[j].part_e = cyc + (nxt - opb)
                 c += 1
             return
         if k == K_CHOOSE:
@@ -1456,182 +1572,234 @@ struct Pattern(Copyable, Movable):
                     pick = n.d > 0 and c % n.d >= n.e
                 else:
                     pick = time_hash(Frac.of(c), 4242) < n.x
-                self._query_into_bounded(n.b if pick else n.a, qb, qe, out, budget, steps, depth + 1)
+                self._query_push_arena(n.b if pick else n.a, qb, qe, arena, budget, steps, depth + 1)
                 c += 1
             return
         if k == K_DEGRADE:
-            var inner = List[Event]()
-            self._query_into_bounded(n.a, begin, end, inner, budget, steps, depth + 1)
-            for j in range(len(inner)):
-                var r = time_hash(inner[j].whole_b, n.c)
+            var m = arena.mark()
+            self._query_push_arena(n.a, begin, end, arena, budget, steps, depth + 1)
+            var w = m
+            for j in range(m, len(arena.scratch)):
+                var r = time_hash(arena.scratch[j].whole_b, n.c)
                 var keep = r >= n.x
                 if n.d == 1:
                     keep = not keep
                 if keep:
-                    out.append(inner[j].copy())
+                    if w != j:
+                        arena.scratch[w] = arena.scratch[j].copy()
+                    w += 1
+            arena.rewind(w)
             return
         if k == K_CONTROL:
-            var inner = List[Event]()
-            self._query_into_bounded(n.a, begin, end, inner, budget, steps, depth + 1)
-            for j in range(len(inner)):
-                ref ev = inner[j]
+            var m = arena.mark()
+            self._query_push_arena(n.a, begin, end, arena, budget, steps, depth + 1)
+            var w = m
+            for j in range(m, len(arena.scratch)):
                 var p = Params()
-                if not ev.value.raw:
-                    p = ev.value.copy()
+                var keep = True
+                if not arena.scratch[j].value.raw:
+                    p = arena.scratch[j].value.copy()
                 elif n.c == P_SOUND:
-                    # `s "bd:3"` is sound bd, n 3.
-                    var w = ev.value.word
-                    var wb = w.as_bytes()
+                    var wd = arena.scratch[j].value.word
+                    var wb = wd.as_bytes()
                     var colon = -1
                     for q in range(len(wb)):
                         if wb[q] == UInt8(ord(":")):
                             colon = q
                     if colon >= 0:
-                        p.set_sound(String(w[byte=0:colon]))
-                        var nn = parse_number(String(w[byte=colon + 1:len(wb)]))
+                        p.set_sound(String(wd[byte=0:colon]))
+                        var nn = parse_number(String(wd[byte=colon + 1:len(wb)]))
                         if nn[1]:
                             p.set(P_N, nn[0])
                     else:
-                        p.set_sound(w)
-                elif ev.value.has_num:
-                    p.set(n.c, ev.value.num)
+                        p.set_sound(wd)
+                elif arena.scratch[j].value.has_num:
+                    p.set(n.c, arena.scratch[j].value.num)
                 else:
-                    continue
-                out.append(Event(ev.whole_b, ev.whole_e, ev.part_b, ev.part_e, p^))
+                    keep = False
+                if keep:
+                    arena.scratch[w] = Event(
+                        arena.scratch[j].whole_b,
+                        arena.scratch[j].whole_e,
+                        arena.scratch[j].part_b,
+                        arena.scratch[j].part_e,
+                        p^,
+                    )
+                    w += 1
+            arena.rewind(w)
             return
         if k == K_UNION:
             if n.d == ST_BOTH:
-                # Tidal's appBoth: every pair of overlapping events, wholes intersected.
-                var left = List[Event]()
-                var right = List[Event]()
-                self._query_into_bounded(n.a, begin, end, left, budget, steps, depth + 1)
-                self._query_into_bounded(n.b, begin, end, right, budget, steps, depth + 1)
-                for j in range(len(left)):
+                var m_l = arena.mark()
+                self._query_push_arena(n.a, begin, end, arena, budget, steps, depth + 1)
+                var m_r = arena.mark()
+                self._query_push_arena(n.b, begin, end, arena, budget, steps, depth + 1)
+                var m_out = arena.mark()
+                for j in range(m_l, m_r):
                     if budget <= 0 or steps <= 0:
                         break
-                    for q in range(len(right)):
+                    for q in range(m_r, m_out):
                         if budget <= 0 or steps <= 0:
                             break
                         steps -= 1
-                        var wb = fmax(left[j].whole_b, right[q].whole_b)
-                        var we = fmin(left[j].whole_e, right[q].whole_e)
+                        var wb = fmax(arena.scratch[j].whole_b, arena.scratch[q].whole_b)
+                        var we = fmin(arena.scratch[j].whole_e, arena.scratch[q].whole_e)
                         if not (wb < we):
                             continue
-                        var pb = fmax(left[j].part_b, right[q].part_b)
-                        var pe = fmin(left[j].part_e, right[q].part_e)
+                        var pb = fmax(arena.scratch[j].part_b, arena.scratch[q].part_b)
+                        var pe = fmin(arena.scratch[j].part_e, arena.scratch[q].part_e)
                         if not (pb < pe):
                             continue
                         budget -= 1
-                        out.append(Event(wb, we, pb, pe, merge_params(n.c, left[j].value, right[q].value)))
+                        var merged = merge_params(n.c, arena.scratch[j].value, arena.scratch[q].value)
+                        arena.scratch.append(Event(wb, we, pb, pe, merged^))
+                arena.compact_tail(m_l, m_out)
                 return
             var structure = n.a if n.d == ST_LEFT else n.b
             var other = n.b if n.d == ST_LEFT else n.a
-            var shaped = List[Event]()
-            self._query_into_bounded(structure, begin, end, shaped, budget, steps, depth + 1)
-            for j in range(len(shaped)):
+            var m_s = arena.mark()
+            self._query_push_arena(structure, begin, end, arena, budget, steps, depth + 1)
+            var m_res = arena.mark()
+            for j in range(m_s, m_res):
                 if budget <= 0 or steps <= 0:
                     break
-                ref ev = shaped[j]
-                # Values come from whatever the other side holds at the onset;
-                # where it holds nothing the event is dropped (as in Tidal).
-                var t = ev.whole_b
-                var probe = List[Event]()
-                self._query_into_bounded(other, t, t + Frac(1, 1 << 16), probe, budget, steps, depth + 1)
-                # Every event the other side holds there counts: `struct "t" $ n "c'maj"`
-                # is three notes, as in Tidal.
-                for q in range(len(probe)):
+                var ev_wb = arena.scratch[j].whole_b
+                var ev_we = arena.scratch[j].whole_e
+                var ev_pb = arena.scratch[j].part_b
+                var ev_pe = arena.scratch[j].part_e
+                var ev_val = arena.scratch[j].value.copy()
+                var m_p = arena.mark()
+                self._query_push_arena(other, ev_wb, ev_wb + Frac(1, 1 << 16), arena, budget, steps, depth + 1)
+                var m_p_end = arena.mark()
+                # Copy matching probe values into arena.probe_buf, rewind m_p, then append merged results
+                var p_mark = len(arena.probe_buf)
+                for q in range(m_p, m_p_end):
+                    if arena.scratch[q].part_b <= ev_wb and ev_wb < arena.scratch[q].part_e:
+                        arena.probe_buf.append(arena.scratch[q].value.copy())
+                arena.rewind(m_p)
+                for q in range(p_mark, len(arena.probe_buf)):
                     if budget <= 0:
                         break
-                    if not (probe[q].part_b <= t and t < probe[q].part_e):
-                        continue
                     budget -= 1
-                    if n.d == ST_LEFT:
-                        out.append(Event(ev.whole_b, ev.whole_e, ev.part_b, ev.part_e, merge_params(n.c, ev.value, probe[q].value)))
-                    else:
-                        out.append(Event(ev.whole_b, ev.whole_e, ev.part_b, ev.part_e, merge_params(n.c, probe[q].value, ev.value)))
+                    var merged = (
+                        merge_params(n.c, ev_val, arena.probe_buf[q])
+                        if n.d == ST_LEFT
+                        else merge_params(n.c, arena.probe_buf[q], ev_val)
+                    )
+                    arena.scratch.append(Event(ev_wb, ev_we, ev_pb, ev_pe, merged^))
+                while len(arena.probe_buf) > p_mark:
+                    _ = arena.probe_buf.pop()
+            arena.compact_tail(m_s, m_res)
             return
         if k == K_CHOP:
-            var inner = List[Event]()
-            self._query_into_bounded(n.a, begin, end, inner, budget, steps, depth + 1)
-            for j in range(len(inner)):
+            var m_in = arena.mark()
+            self._query_push_arena(n.a, begin, end, arena, budget, steps, depth + 1)
+            var m_out = arena.mark()
+            for j in range(m_in, m_out):
                 if budget <= 0 or steps <= 0:
                     break
-                ref ev = inner[j]
-                var step = (ev.whole_e - ev.whole_b) / Frac.of(n.c)
-                var b0 = ev.value.get(P_BEGIN, 0.0)
-                var e0 = ev.value.get(P_END, 1.0)
+                var ev_wb = arena.scratch[j].whole_b
+                var ev_we = arena.scratch[j].whole_e
+                var ev_pb = arena.scratch[j].part_b
+                var ev_pe = arena.scratch[j].part_e
+                var ev_val = arena.scratch[j].value.copy()
+                var step = (ev_we - ev_wb) / Frac.of(n.c)
+                var b0 = ev_val.get(P_BEGIN, 0.0)
+                var e0 = ev_val.get(P_END, 1.0)
                 for i in range(n.c):
                     if budget <= 0 or steps <= 0:
                         break
                     steps -= 1
-                    var wb = ev.whole_b + step * Frac.of(i)
+                    var wb = ev_wb + step * Frac.of(i)
                     var we = wb + step
-                    var pb = fmax(fmax(wb, ev.part_b), begin)
-                    var pe = fmin(fmin(we, ev.part_e), end)
+                    var pb = fmax(fmax(wb, ev_pb), begin)
+                    var pe = fmin(fmin(we, ev_pe), end)
                     if not (pb < pe):
                         continue
-                    var v = ev.value.copy()
+                    var v = ev_val.copy()
                     if not v.raw:
                         v.set(P_BEGIN, b0 + (e0 - b0) * Float64(i) / Float64(n.c))
                         v.set(P_END, b0 + (e0 - b0) * Float64(i + 1) / Float64(n.c))
                     budget -= 1
-                    out.append(Event(wb, we, pb, pe, v^))
+                    arena.scratch.append(Event(wb, we, pb, pe, v^))
+            arena.compact_tail(m_in, m_out)
             return
         if k == K_ARP:
-            # Query whole cycles so each chord is complete, group by whole, spread out.
             var qb = Frac.of(begin.sam())
             var qe = Frac.of(end.sam() + (0 if Frac.of(end.sam()) == end else 1))
-            var inner = List[Event]()
-            self._query_into_bounded(n.a, qb, qe, inner, budget, steps, depth + 1)
-            for i in range(1, len(inner)):  # stable sort on whole
+            var m_in = arena.mark()
+            self._query_push_arena(n.a, qb, qe, arena, budget, steps, depth + 1)
+            var m_out = arena.mark()
+            for i in range(m_in + 1, m_out):
                 var j = i
-                while j > 0 and (inner[j].whole_b < inner[j - 1].whole_b or (inner[j].whole_b == inner[j - 1].whole_b and inner[j].whole_e < inner[j - 1].whole_e)):
-                    inner.swap_elements(j, j - 1)
+                while j > m_in and (
+                    arena.scratch[j].whole_b < arena.scratch[j - 1].whole_b
+                    or (
+                        arena.scratch[j].whole_b == arena.scratch[j - 1].whole_b
+                        and arena.scratch[j].whole_e < arena.scratch[j - 1].whole_e
+                    )
+                ):
+                    arena.scratch.swap_elements(j, j - 1)
                     j -= 1
-            var g = 0
-            while g < len(inner) and budget > 0:
+            var g = m_in
+            while g < m_out and budget > 0:
                 var h = g
-                while h < len(inner) and inner[h].whole_b == inner[g].whole_b and inner[h].whole_e == inner[g].whole_e:
+                while (
+                    h < m_out
+                    and arena.scratch[h].whole_b == arena.scratch[g].whole_b
+                    and arena.scratch[h].whole_e == arena.scratch[g].whole_e
+                ):
                     h += 1
                 var order = arp_order(n.c, h - g)
-                var slot = (inner[g].whole_e - inner[g].whole_b) / Frac.of(len(order))
+                var slot = (arena.scratch[g].whole_e - arena.scratch[g].whole_b) / Frac.of(len(order))
                 for r in range(len(order)):
                     if budget <= 0:
                         break
-                    ref src = inner[g + order[r]]
-                    var wb = src.whole_b + slot * Frac.of(r)
+                    var s_idx = g + order[r]
+                    var wb = arena.scratch[s_idx].whole_b + slot * Frac.of(r)
                     var we = wb + slot
-                    var pb = fmax(fmax(wb, src.part_b), begin)
-                    var pe = fmin(fmin(we, src.part_e), end)
+                    var pb = fmax(fmax(wb, arena.scratch[s_idx].part_b), begin)
+                    var pe = fmin(fmin(we, arena.scratch[s_idx].part_e), end)
                     if pb < pe:
                         budget -= 1
-                        out.append(Event(wb, we, pb, pe, src.value.copy()))
+                        var v = arena.scratch[s_idx].value.copy()
+                        arena.scratch.append(Event(wb, we, pb, pe, v^))
                 g = h
+            arena.compact_tail(m_in, m_out)
             return
         if k == K_WINDOW:
-            var inner = List[Event]()
-            self._query_into_bounded(n.a, begin, end, inner, budget, steps, depth + 1)
-            for j in range(len(inner)):
-                var t = inner[j].whole_b
+            var m = arena.mark()
+            self._query_push_arena(n.a, begin, end, arena, budget, steps, depth + 1)
+            var w = m
+            for j in range(m, len(arena.scratch)):
+                var t = arena.scratch[j].whole_b
                 var pos = (t - Frac.of(t.sam())).to_float()
                 var inside = pos >= n.x and pos < n.y
                 if inside != (n.d == 1):
-                    out.append(inner[j].copy())
+                    if w != j:
+                        arena.scratch[w] = arena.scratch[j].copy()
+                    w += 1
+            arena.rewind(w)
             return
         if k == K_MATCH:
-            var inner = List[Event]()
-            self._query_into_bounded(n.a, begin, end, inner, budget, steps, depth + 1)
+            var m = arena.mark()
+            self._query_push_arena(n.a, begin, end, arena, budget, steps, depth + 1)
             ref want = self.atoms[n.c]
-            for j in range(len(inner)):
-                ref v = inner[j].value
+            var w = m
+            for j in range(m, len(arena.scratch)):
                 var ok = True
-                if want.has_sound and (not v.has_sound or v.sound != want.sound):
+                if want.has_sound and (not arena.scratch[j].value.has_sound or arena.scratch[j].value.sound != want.sound):
                     ok = False
-                for id in range(P_COUNT):
-                    if want.has(id) and (not v.has(id) or v.vals[id] != want.vals[id]):
+                for pid in range(P_COUNT):
+                    if want.has(pid) and (
+                        not arena.scratch[j].value.has(pid) or arena.scratch[j].value.vals[pid] != want.vals[pid]
+                    ):
                         ok = False
                 if ok != (n.d == 1):
-                    out.append(inner[j].copy())
+                    if w != j:
+                        arena.scratch[w] = arena.scratch[j].copy()
+                    w += 1
+            arena.rewind(w)
             return
         if k == K_LINGER:
             var c = begin.sam()
@@ -1647,45 +1815,51 @@ struct Pattern(Copyable, Movable):
                     var qe = fmin(end, se)
                     if qb < qe:
                         var shift = n.f * Frac.of(r)
-                        var inner = List[Event]()
-                        self._query_into_bounded(n.a, qb - shift, qe - shift, inner, budget, steps, depth + 1)
-                        for j in range(len(inner)):
-                            ref ev = inner[j]
-                            var we = fmin(ev.whole_e + shift, se)
-                            var pe = fmin(ev.part_e + shift, se)
-                            if ev.part_b + shift < pe:
-                                out.append(Event(ev.whole_b + shift, we, ev.part_b + shift, pe, ev.value.copy()))
+                        var m = arena.mark()
+                        self._query_push_arena(n.a, qb - shift, qe - shift, arena, budget, steps, depth + 1)
+                        var w = m
+                        for j in range(m, len(arena.scratch)):
+                            var nwb = arena.scratch[j].whole_b + shift
+                            var nwe = fmin(arena.scratch[j].whole_e + shift, se)
+                            var npb = arena.scratch[j].part_b + shift
+                            var npe = fmin(arena.scratch[j].part_e + shift, se)
+                            if npb < npe:
+                                arena.scratch[w] = Event(nwb, nwe, npb, npe, arena.scratch[j].value.copy())
+                                w += 1
+                        arena.rewind(w)
                     r += 1
                 c += 1
             return
         if k == K_SLICEVAL:
-            var inner = List[Event]()
-            self._query_into_bounded(n.a, begin, end, inner, budget, steps, depth + 1)
-            for j in range(len(inner)):
-                ref ev = inner[j]
-                var i = ev.value.num if ev.value.raw else ev.value.get(P_N, 0.0)
+            var m = arena.mark()
+            self._query_push_arena(n.a, begin, end, arena, budget, steps, depth + 1)
+            for j in range(m, len(arena.scratch)):
+                var i = arena.scratch[j].value.num if arena.scratch[j].value.raw else arena.scratch[j].value.get(P_N, 0.0)
                 var p = Params()
                 var idx = floor(i)
                 p.set(P_BEGIN, idx / Float64(n.c))
                 p.set(P_END, (idx + 1.0) / Float64(n.c))
-                out.append(Event(ev.whole_b, ev.whole_e, ev.part_b, ev.part_e, p^))
+                arena.scratch[j].value = p^
             return
         if k == K_SIGNAL:
             budget -= 1
-            out.append(Event(begin, end, begin, end, raw_number(_signal_value(n.c, begin, n.d))))
+            arena.scratch.append(Event(begin, end, begin, end, raw_number(_signal_value(n.c, begin, n.d))))
             return
         if k == K_IRAND:
             budget -= 1
             var v = floor(time_hash(begin, 31) * Float64(n.c))
-            out.append(Event(begin, end, begin, end, raw_number(v)))
+            arena.scratch.append(Event(begin, end, begin, end, raw_number(v)))
             return
         if k == K_SCALE:
             var table = _scale_by_index(n.c)
-            var inner = List[Event]()
-            self._query_into_bounded(n.a, begin, end, inner, budget, steps, depth + 1)
-            for j in range(len(inner)):
-                var ev = inner[j].copy()
-                var deg = ev.value.num if ev.value.raw else ev.value.get(P_N, ev.value.get(P_NOTE, 0.0))
+            var m = arena.mark()
+            self._query_push_arena(n.a, begin, end, arena, budget, steps, depth + 1)
+            for j in range(m, len(arena.scratch)):
+                var deg = (
+                    arena.scratch[j].value.num
+                    if arena.scratch[j].value.raw
+                    else arena.scratch[j].value.get(P_N, arena.scratch[j].value.get(P_NOTE, 0.0))
+                )
                 var steps_sc = len(table)
                 var semis = Float64(0.0)
                 if steps_sc > 0 and isfinite(deg):
@@ -1695,43 +1869,46 @@ struct Pattern(Copyable, Movable):
                     var octv = di // steps_sc
                     var rem = max(0, min(steps_sc - 1, di - octv * steps_sc))
                     semis = Float64(table[rem] + octv * 12) + (c_deg - d_fl)
-                if ev.value.raw:
-                    ev.value = raw_number(semis)
+                if arena.scratch[j].value.raw:
+                    arena.scratch[j].value = raw_number(semis)
                 else:
-                    if ev.value.has(P_N):
-                        ev.value.set(P_N, semis)
-                    if ev.value.has(P_NOTE):
-                        ev.value.set(P_NOTE, semis)
-                out.append(ev^)
+                    if arena.scratch[j].value.has(P_N):
+                        arena.scratch[j].value.set(P_N, semis)
+                    if arena.scratch[j].value.has(P_NOTE):
+                        arena.scratch[j].value.set(P_NOTE, semis)
             return
         if k == K_RANGE:
-            var inner = List[Event]()
-            self._query_into_bounded(n.a, begin, end, inner, budget, steps, depth + 1)
-            for j in range(len(inner)):
-                var ev = inner[j].copy()
-                if ev.value.raw and ev.value.has_num:
-                    ev.value = raw_number(n.x + ev.value.num * (n.y - n.x))
-                out.append(ev^)
+            var m = arena.mark()
+            self._query_push_arena(n.a, begin, end, arena, budget, steps, depth + 1)
+            for j in range(m, len(arena.scratch)):
+                if arena.scratch[j].value.raw and arena.scratch[j].value.has_num:
+                    arena.scratch[j].value = raw_number(n.x + arena.scratch[j].value.num * (n.y - n.x))
             return
         if k == K_PLY:
-            var inner = List[Event]()
-            self._query_into_bounded(n.a, begin, end, inner, budget, steps, depth + 1)
-            for j in range(len(inner)):
+            var m_in = arena.mark()
+            self._query_push_arena(n.a, begin, end, arena, budget, steps, depth + 1)
+            var m_out = arena.mark()
+            for j in range(m_in, m_out):
                 if budget <= 0 or steps <= 0:
                     break
-                ref ev = inner[j]
-                var step = (ev.whole_e - ev.whole_b) / Frac.of(n.c)
+                var ev_wb = arena.scratch[j].whole_b
+                var ev_we = arena.scratch[j].whole_e
+                var ev_pb = arena.scratch[j].part_b
+                var ev_pe = arena.scratch[j].part_e
+                var ev_val = arena.scratch[j].value.copy()
+                var step = (ev_we - ev_wb) / Frac.of(n.c)
                 for r in range(n.c):
                     if budget <= 0 or steps <= 0:
                         break
                     steps -= 1
-                    var wb = ev.whole_b + step * Frac.of(r)
+                    var wb = ev_wb + step * Frac.of(r)
                     var we = wb + step
-                    var pb = fmax(wb, ev.part_b)
-                    var pe = fmin(we, ev.part_e)
+                    var pb = fmax(wb, ev_pb)
+                    var pe = fmin(we, ev_pe)
                     if pb < pe:
                         budget -= 1
-                        out.append(Event(wb, we, pb, pe, ev.value.copy()))
+                        arena.scratch.append(Event(wb, we, pb, pe, ev_val.copy()))
+            arena.compact_tail(m_in, m_out)
             return
         if k == K_ITER:
             var c = begin.sam()
@@ -1743,11 +1920,13 @@ struct Pattern(Copyable, Movable):
                 if n.d == 1:
                     step = (n.c - step) % n.c
                 var amount = Frac.make(step, n.c)
-                var inner = List[Event]()
-                self._query_into_bounded(n.a, qb + amount, qe + amount, inner, budget, steps, depth + 1)
-                for j in range(len(inner)):
-                    ref ev = inner[j]
-                    out.append(Event(ev.whole_b - amount, ev.whole_e - amount, ev.part_b - amount, ev.part_e - amount, ev.value.copy()))
+                var m = arena.mark()
+                self._query_push_arena(n.a, qb + amount, qe + amount, arena, budget, steps, depth + 1)
+                for j in range(m, len(arena.scratch)):
+                    arena.scratch[j].whole_b = arena.scratch[j].whole_b - amount
+                    arena.scratch[j].whole_e = arena.scratch[j].whole_e - amount
+                    arena.scratch[j].part_b = arena.scratch[j].part_b - amount
+                    arena.scratch[j].part_e = arena.scratch[j].part_e - amount
                 c += 1
             return
         if k == K_SEGMENT:
@@ -1757,13 +1936,16 @@ struct Pattern(Copyable, Movable):
                 steps -= 1
                 var wb = step * Frac.of(slot)
                 var we = wb + step
-                var probe = List[Event]()
-                self._query_into_bounded(n.a, wb, we, probe, budget, steps, depth + 1)
-                if len(probe) > 0:
+                var m_p = arena.mark()
+                self._query_push_arena(n.a, wb, we, arena, budget, steps, depth + 1)
+                var has_val = len(arena.scratch) > m_p
+                var val = arena.scratch[m_p].value.copy() if has_val else Params()
+                arena.rewind(m_p)
+                if has_val:
                     var pb = fmax(begin, wb)
                     var pe = fmin(end, we)
                     budget -= 1
-                    out.append(Event(wb, we, pb, pe, probe[0].value.copy()))
+                    arena.scratch.append(Event(wb, we, pb, pe, val^))
                 slot += 1
             return
 

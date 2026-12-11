@@ -1,8 +1,38 @@
 // A sketch can share one listener with the viewer camera and place sources in world metres.
 function createFlintSpatialAudio() {
-  let ctx, muted=false, master;
+  let ctx, muted=false, master, portalFilter;
+  const BUS_NAMES = ["master", "sfx", "music", "voice", "ambient", "ui"];
+  const buses = {};
+  const busState = {
+    master: { gain: 0.8, muted: false },
+    sfx: { gain: 1.0, muted: false },
+    music: { gain: 1.0, muted: false },
+    voice: { gain: 1.0, muted: false },
+    ambient: { gain: 1.0, muted: false },
+    ui: { gain: 1.0, muted: false },
+  };
+  let portalOpenness = 1.0;
+  let roomRt60Sec = 0.8;
+  let roomWetMix = 0.2;
   const samples=new Map(), recorded=new Map();
   let scheduled=false;
+  function resolveBusName(bus) {
+    if (typeof bus === "number") return BUS_NAMES[bus | 0] || "sfx";
+    if (typeof bus === "string" && busState[bus]) return bus;
+    return "sfx";
+  }
+  function applyBusState(name) {
+    const node = buses[name];
+    const st = busState[name];
+    if (!node || !st || !ctx) return;
+    const g = st.muted ? 0.0 : st.gain;
+    node.gain.setTargetAtTime(Math.max(0, Math.min(2, g)), ctx.currentTime, 0.015);
+  }
+  function applyPortalState() {
+    if (!portalFilter || !ctx) return;
+    const hz = 450 + Math.pow(Math.max(0, Math.min(1, portalOpenness)), 1.6) * 19550;
+    portalFilter.frequency.setTargetAtTime(hz, ctx.currentTime, 0.025);
+  }
   function decodeSamples() {
     if(scheduled)return;
     scheduled=true;
@@ -28,18 +58,45 @@ function createFlintSpatialAudio() {
     try {
       if(!ctx) {
         ctx=new AudioContext();
-        master=ctx.createGain();master.gain.value=.8;master.connect(ctx.destination);
+        master=ctx.createGain();master.gain.value=busState.master.muted?0:busState.master.gain;
+        portalFilter=ctx.createBiquadFilter();portalFilter.type="lowpass";portalFilter.Q.value=0.707;
+        portalFilter.connect(master);master.connect(ctx.destination);
+        buses.master = master;
+        for (const name of BUS_NAMES) {
+          if (name === "master") continue;
+          const g = ctx.createGain();
+          g.gain.value = busState[name].muted ? 0 : busState[name].gain;
+          g.connect(name === "sfx" || name === "ambient" || name === "voice" ? portalFilter : master);
+          buses[name] = g;
+        }
+        applyPortalState();
       }
       decodeSamples();
       ctx.resume().then(()=>{if(camera)listener(...camera)}).catch(()=>{});
     } catch {}
   }
-  function emitter(x,y,z) {
+  function setBus(bus, gain=1.0, isMuted=false) {
+    const name = resolveBusName(bus);
+    busState[name].gain = Math.max(0, Math.min(2, Number(gain)));
+    busState[name].muted = Boolean(isMuted);
+    applyBusState(name);
+  }
+  function setPortalOpenness(openness=1.0) {
+    portalOpenness = Math.max(0, Math.min(1, Number(openness)));
+    applyPortalState();
+  }
+  function setRoomRt60(rt60Sec=0.8, wet=0.2) {
+    roomRt60Sec = Math.max(0.08, Math.min(6.0, Number(rt60Sec)));
+    roomWetMix = Math.max(0, Math.min(1.0, Number(wet)));
+  }
+  function emitter(x,y,z,bus="sfx") {
     if(!ctx||muted||document.hidden)return;
     const node=ctx.createPanner();
     try{node.panningModel="HRTF";}catch{node.panningModel="equalpower";}
     node.distanceModel="inverse";node.refDistance=2;node.rolloffFactor=.65;
-    node.setPosition(x,y,z);node.connect(master);return node;
+    node.setPosition(x,y,z);
+    const dst = buses[resolveBusName(bus)] || master;
+    node.connect(dst);return node;
   }
   function tones(x,z,partials,duration) {
     if(ctx?.state!=="running"||!partials.length)return;
@@ -93,7 +150,9 @@ function createFlintSpatialAudio() {
   }
   const visibility=()=>{if(document.hidden){ctx?.suspend().catch(()=>{})}else if(ctx&&!muted){wake()}};
   document.addEventListener("visibilitychange",visibility);
-  return {wake,tones,surface,motor,get running(){return ctx?.state==="running"&&!muted},
+  return {wake,tones,surface,motor,setBus,setPortalOpenness,setRoomRt60,
+    get roomAcoustics(){return {rt60Sec:roomRt60Sec,wet:roomWetMix,portalOpenness}},
+    get running(){return ctx?.state==="running"&&!muted},
     mute(value){muted=Boolean(value);if(muted)ctx?.suspend().catch(()=>{});else wake()},
     dispose(){for(const stop of Array.from(ended))stop();document.removeEventListener("visibilitychange",visibility);
       if(globalThis.flintAudioCamera===listener)delete globalThis.flintAudioCamera;ctx?.close().catch(()=>{})}

@@ -12,7 +12,8 @@
 from std.collections import List
 from std.math import abs, cos, exp, isfinite, max, min, sin, sqrt
 from flint.core.rng import DetRng
-from flint.platform.dsp import DSP_PI
+from flint.platform.dsp import CytomicSVF, DSP_PI
+from flint.audio.acoustics import MultiBandRoomAcoustics
 
 
 @always_inline
@@ -102,7 +103,7 @@ struct PartitionedConvolver(Copyable, Movable):
 
     def __init__(out self, block_size: Int = 256):
         var b = 256
-        if is_power_of_two(block_size) and block_size >= 16 and block_size <= 4096:
+        if is_power_of_two(block_size) and block_size >= 16 and block_size <= 16384:
             b = block_size
         self.block_size = b
         self.fft_size = b * 2
@@ -436,10 +437,14 @@ struct StereoPartitionedConvolver(Copyable, Movable):
 
 
 struct CrossfadingConvolver(Movable):
-    """Dual-slot equal-power crossfading UPOLA convolver with zero RT-thread allocations."""
+    """Dual-slot equal-power crossfading UPOLA/NUPOLA convolver with zero RT-thread allocations."""
     var block_size: Int
     var slot_a: StereoPartitionedConvolver
     var slot_b: StereoPartitionedConvolver
+    var nupola_a: StereoNupolaConvolver
+    var nupola_b: StereoNupolaConvolver
+    var slot_a_is_nupola: Bool
+    var slot_b_is_nupola: Bool
     var active_slot: Int  # 0 = slot_a, 1 = slot_b
     var xfade_active: Bool
     var xfade_pos: Int
@@ -458,6 +463,10 @@ struct CrossfadingConvolver(Movable):
         self.block_size = b
         self.slot_a = StereoPartitionedConvolver(b, Float32(1.0))
         self.slot_b = StereoPartitionedConvolver(b, Float32(1.0))
+        self.nupola_a = StereoNupolaConvolver(b, Float32(1.0))
+        self.nupola_b = StereoNupolaConvolver(b, Float32(1.0))
+        self.slot_a_is_nupola = False
+        self.slot_b_is_nupola = False
         self.active_slot = 0
         self.xfade_active = False
         self.xfade_pos = 0
@@ -471,16 +480,31 @@ struct CrossfadingConvolver(Movable):
 
     @always_inline
     def has_ir(self) -> Bool:
-        return self.slot_a.has_ir() or self.slot_b.has_ir()
+        return (
+            self.slot_a.has_ir()
+            or self.slot_b.has_ir()
+            or self.nupola_a.has_ir()
+            or self.nupola_b.has_ir()
+        )
 
     def load_stereo_ir(mut self, ir_l: List[Float32], ir_r: List[Float32]):
-        """Loads a new IR into the inactive slot and begins a click-free equal-power crossfade."""
+        """Loads a new IR (using NUPOLA automatically for long IRs > 16*block_size) into the
+        inactive slot and begins a click-free equal-power crossfade."""
         var had_active = self.has_ir()
         var target = 1 - self.active_slot if had_active else self.active_slot
+        var use_nup = max(len(ir_l), len(ir_r)) > self.block_size * 16
         if target == 0:
-            self.slot_a.load_stereo_ir(ir_l, ir_r)
+            self.slot_a_is_nupola = use_nup
+            if use_nup:
+                self.nupola_a.load_stereo_ir(ir_l, ir_r)
+            else:
+                self.slot_a.load_stereo_ir(ir_l, ir_r)
         else:
-            self.slot_b.load_stereo_ir(ir_l, ir_r)
+            self.slot_b_is_nupola = use_nup
+            if use_nup:
+                self.nupola_b.load_stereo_ir(ir_l, ir_r)
+            else:
+                self.slot_b.load_stereo_ir(ir_l, ir_r)
         if had_active:
             self.active_slot = target
             self.xfade_active = True
@@ -497,9 +521,31 @@ struct CrossfadingConvolver(Movable):
         var target = 1 - self.active_slot if had_active else self.active_slot
         self.wet_mix = pre.wet_mix
         if target == 0:
+            self.slot_a_is_nupola = False
             self.slot_a.swap_prebaked_ir(pre)
         else:
+            self.slot_b_is_nupola = False
             self.slot_b.swap_prebaked_ir(pre)
+        if had_active:
+            self.active_slot = target
+            self.xfade_active = True
+            self.xfade_pos = 0
+        else:
+            self.active_slot = target
+            self.xfade_active = False
+            self.xfade_pos = 0
+
+    def swap_prebaked_nupola_ir(mut self, mut pre: PrebakedNupolaIr):
+        """RT-safe zero-alloc NUPOLA 1-4s IR swap into the inactive slot with equal-power crossfade."""
+        var had_active = self.has_ir()
+        var target = 1 - self.active_slot if had_active else self.active_slot
+        self.wet_mix = pre.wet_mix
+        if target == 0:
+            self.slot_a_is_nupola = True
+            self.nupola_a.swap_prebaked_ir(pre)
+        else:
+            self.slot_b_is_nupola = True
+            self.nupola_b.swap_prebaked_ir(pre)
         if had_active:
             self.active_slot = target
             self.xfade_active = True
@@ -518,14 +564,26 @@ struct CrossfadingConvolver(Movable):
             return
         if not self.xfade_active:
             if self.active_slot == 0:
-                self.slot_a.process_wet_block(self.stage_in_lr, self.stage_out_lr)
+                if self.slot_a_is_nupola:
+                    self.nupola_a.process_wet_block(self.stage_in_lr, self.stage_out_lr)
+                else:
+                    self.slot_a.process_wet_block(self.stage_in_lr, self.stage_out_lr)
             else:
-                self.slot_b.process_wet_block(self.stage_in_lr, self.stage_out_lr)
+                if self.slot_b_is_nupola:
+                    self.nupola_b.process_wet_block(self.stage_in_lr, self.stage_out_lr)
+                else:
+                    self.slot_b.process_wet_block(self.stage_in_lr, self.stage_out_lr)
             return
 
         # Dual-slot equal-power crossfade from old slot -> new active_slot
-        self.slot_a.process_wet_block(self.stage_in_lr, self.tmp_a_lr)
-        self.slot_b.process_wet_block(self.stage_in_lr, self.tmp_b_lr)
+        if self.slot_a_is_nupola:
+            self.nupola_a.process_wet_block(self.stage_in_lr, self.tmp_a_lr)
+        else:
+            self.slot_a.process_wet_block(self.stage_in_lr, self.tmp_a_lr)
+        if self.slot_b_is_nupola:
+            self.nupola_b.process_wet_block(self.stage_in_lr, self.tmp_b_lr)
+        else:
+            self.slot_b.process_wet_block(self.stage_in_lr, self.tmp_b_lr)
         var inv_len = Float32(1.0) / Float32(max(1, self.xfade_len))
         var half_pi = Float32(DSP_PI) * Float32(0.5)
         for i in range(b):
@@ -632,3 +690,453 @@ def synthesize_procedural_room_ir(
         lp_state = lp_state * Float32(0.45) + white * Float32(0.55)
         ir[i] += lp_state * env * Float32(0.22)
     return ir^
+
+
+# ---------------------------------------------------------------------------
+# Non-Uniform Partitioned Overlap-Add (NUPOLA) Convolver (1-4+ Second IRs)
+# ---------------------------------------------------------------------------
+
+
+struct NupolaConvolver(Copyable, Movable):
+    """3-tier Gardner Non-Uniform Partitioned Overlap-Add (NUPOLA) FFT convolver.
+    Zero extra latency (`B0 = base_block` for `[0, 4*B0)`), mid-tier `B1 = 4*B0`
+    for `[4*B0, 16*B0)`, and long-tail `B2 = 16*B0` for `[16*B0, end)`, enabling
+    exact 1-4+ second (48k-192k sample) convolution at real-time CPU budgets."""
+    var base_block: Int
+    var t1_block: Int
+    var t2_block: Int
+    var ir_len: Int
+    var block_counter: Int
+    var tier0: PartitionedConvolver
+    var tier1: PartitionedConvolver
+    var tier2: PartitionedConvolver
+    var t1_in: List[Float32]
+    var t1_out: List[Float32]
+    var t2_in: List[Float32]
+    var t2_out: List[Float32]
+
+    def __init__(out self, base_block: Int = 256):
+        var b = 256
+        if is_power_of_two(base_block) and base_block >= 16 and base_block <= 1024:
+            b = base_block
+        self.base_block = b
+        self.t1_block = b * 4
+        self.t2_block = b * 16
+        self.ir_len = 0
+        self.block_counter = 0
+        self.tier0 = PartitionedConvolver(b)
+        self.tier1 = PartitionedConvolver(self.t1_block)
+        self.tier2 = PartitionedConvolver(self.t2_block)
+        self.t1_in = List[Float32](length=self.t1_block, fill=Float32(0.0))
+        self.t1_out = List[Float32](length=self.t1_block, fill=Float32(0.0))
+        self.t2_in = List[Float32](length=self.t2_block, fill=Float32(0.0))
+        self.t2_out = List[Float32](length=self.t2_block, fill=Float32(0.0))
+
+    @always_inline
+    def has_ir(self) -> Bool:
+        return self.ir_len > 0
+
+    def reset(mut self):
+        self.tier0.reset()
+        self.tier1.reset()
+        self.tier2.reset()
+        for i in range(len(self.t1_in)):
+            self.t1_in[i] = Float32(0.0)
+            self.t1_out[i] = Float32(0.0)
+        for i in range(len(self.t2_in)):
+            self.t2_in[i] = Float32(0.0)
+            self.t2_out[i] = Float32(0.0)
+        self.block_counter = 0
+
+    def load_ir(mut self, ir: List[Float32]):
+        """Splits `ir` across the 3 non-uniform tiers `[0, 4B)`, `[4B, 16B)`, `[16B, N)`."""
+        var n = len(ir)
+        self.ir_len = n
+        self.block_counter = 0
+        for i in range(len(self.t1_in)):
+            self.t1_in[i] = Float32(0.0)
+            self.t1_out[i] = Float32(0.0)
+        for i in range(len(self.t2_in)):
+            self.t2_in[i] = Float32(0.0)
+            self.t2_out[i] = Float32(0.0)
+
+        if n == 0:
+            var empty = List[Float32]()
+            self.tier0.load_ir(empty)
+            self.tier1.load_ir(empty)
+            self.tier2.load_ir(empty)
+            return
+
+        var cut1 = self.t1_block       # 4 * B
+        var cut2 = self.t2_block       # 16 * B
+
+        var n0 = min(n, cut1)
+        var s0 = List[Float32](length=n0, fill=Float32(0.0))
+        for i in range(n0):
+            s0[i] = ir[i]
+        self.tier0.load_ir(s0)
+
+        if n > cut1:
+            var n1 = min(n, cut2) - cut1
+            var s1 = List[Float32](length=n1, fill=Float32(0.0))
+            for i in range(n1):
+                s1[i] = ir[cut1 + i]
+            self.tier1.load_ir(s1)
+        else:
+            self.tier1.load_ir(List[Float32]())
+
+        if n > cut2:
+            var n2 = n - cut2
+            var s2 = List[Float32](length=n2, fill=Float32(0.0))
+            for i in range(n2):
+                s2[i] = ir[cut2 + i]
+            self.tier2.load_ir(s2)
+        else:
+            self.tier2.load_ir(List[Float32]())
+
+    def swap_from(mut self, mut other: NupolaConvolver):
+        """RT-safe zero-allocation swap of all 3 tier spectra/FDLs and staging rings."""
+        self.tier0.swap_prebaked(
+            other.tier0.num_partitions, other.tier0.ir_len,
+            other.tier0.ir_re, other.tier0.ir_im, other.tier0.fdl_re, other.tier0.fdl_im,
+        )
+        self.tier1.swap_prebaked(
+            other.tier1.num_partitions, other.tier1.ir_len,
+            other.tier1.ir_re, other.tier1.ir_im, other.tier1.fdl_re, other.tier1.fdl_im,
+        )
+        self.tier2.swap_prebaked(
+            other.tier2.num_partitions, other.tier2.ir_len,
+            other.tier2.ir_re, other.tier2.ir_im, other.tier2.fdl_re, other.tier2.fdl_im,
+        )
+        self.ir_len = other.ir_len
+        self.block_counter = 0
+        for i in range(len(self.t1_in)):
+            self.t1_in[i] = Float32(0.0)
+            self.t1_out[i] = Float32(0.0)
+        for i in range(len(self.t2_in)):
+            self.t2_in[i] = Float32(0.0)
+            self.t2_out[i] = Float32(0.0)
+
+    def process_block(mut self, input_block: List[Float32], mut output_block: List[Float32]):
+        """Processes one `base_block` input frame block with zero RT allocations and zero extra latency."""
+        var b = self.base_block
+        if len(output_block) < b:
+            output_block.resize(b, Float32(0.0))
+        if self.ir_len == 0:
+            for i in range(b):
+                output_block[i] = Float32(0.0)
+            return
+
+        # 1. Tier 0 immediate direct/early response [0, 4*B)
+        self.tier0.process_block(input_block, output_block)
+
+        var sub1 = self.block_counter & 3
+        var sub2 = self.block_counter & 15
+        var in_n = min(b, len(input_block))
+
+        # 2. Tier 1 mid response [4*B, 16*B)
+        if self.tier1.num_partitions > 0:
+            var off1 = sub1 * b
+            for i in range(b):
+                output_block[i] += self.t1_out[off1 + i]
+                self.t1_in[off1 + i] = input_block[i] if i < in_n else Float32(0.0)
+            if sub1 == 3:
+                self.tier1.process_block(self.t1_in, self.t1_out)
+
+        # 3. Tier 2 long diffuse tail [16*B, end)
+        if self.tier2.num_partitions > 0:
+            var off2 = sub2 * b
+            for i in range(b):
+                output_block[i] += self.t2_out[off2 + i]
+                self.t2_in[off2 + i] = input_block[i] if i < in_n else Float32(0.0)
+            if sub2 == 15:
+                self.tier2.process_block(self.t2_in, self.t2_out)
+
+        self.block_counter += 1
+
+    def convolve_signal(mut self, signal: List[Float32], total_out_samples: Int = -1) -> List[Float32]:
+        var b = self.base_block
+        var out_len = total_out_samples if total_out_samples > 0 else (len(signal) + max(0, self.ir_len - 1))
+        var out = List[Float32](length=out_len, fill=Float32(0.0))
+        var in_blk = List[Float32](length=b, fill=Float32(0.0))
+        var out_blk = List[Float32](length=b, fill=Float32(0.0))
+        var pos = 0
+        while pos < out_len:
+            for k in range(b):
+                var idx = pos + k
+                in_blk[k] = signal[idx] if idx < len(signal) else Float32(0.0)
+            self.process_block(in_blk, out_blk)
+            var copy_n = min(b, out_len - pos)
+            for k in range(copy_n):
+                out[pos + k] = out_blk[k]
+            pos += b
+        return out^
+
+
+struct PrebakedNupolaIr(Copyable, Movable):
+    """Off-RT precomputed stereo 3-tier NUPOLA IR for lock-free RT handoff (supports 1-4+ s IRs)."""
+    var base_block: Int
+    var wet_mix: Float32
+    var left: NupolaConvolver
+    var right: NupolaConvolver
+
+    def __init__(out self, base_block: Int = 256, wet_mix: Float32 = 0.25):
+        self.base_block = base_block
+        self.wet_mix = max(Float32(0.0), min(Float32(1.0), wet_mix))
+        self.left = NupolaConvolver(base_block)
+        self.right = NupolaConvolver(base_block)
+
+    @staticmethod
+    def bake(
+        ir_l: List[Float32],
+        ir_r: List[Float32],
+        base_block: Int = 256,
+        wet_mix: Float32 = 0.25,
+    ) -> Self:
+        var out = Self(base_block, wet_mix)
+        out.left.load_ir(ir_l)
+        out.right.load_ir(ir_r)
+        return out^
+
+
+struct StereoNupolaConvolver(Copyable, Movable):
+    """Stereo 3-tier NUPOLA FFT convolver with pre-allocated scratch buffers (zero RT allocs)."""
+    var left: NupolaConvolver
+    var right: NupolaConvolver
+    var wet_mix: Float32
+    var scratch_in_l: List[Float32]
+    var scratch_in_r: List[Float32]
+    var scratch_wet_l: List[Float32]
+    var scratch_wet_r: List[Float32]
+
+    def __init__(out self, base_block: Int = 256, wet_mix: Float32 = 0.35):
+        self.left = NupolaConvolver(base_block)
+        self.right = NupolaConvolver(base_block)
+        var b = self.left.base_block
+        self.wet_mix = max(Float32(0.0), min(Float32(1.0), wet_mix))
+        self.scratch_in_l = List[Float32](length=b, fill=Float32(0.0))
+        self.scratch_in_r = List[Float32](length=b, fill=Float32(0.0))
+        self.scratch_wet_l = List[Float32](length=b, fill=Float32(0.0))
+        self.scratch_wet_r = List[Float32](length=b, fill=Float32(0.0))
+
+    @always_inline
+    def has_ir(self) -> Bool:
+        return self.left.has_ir() or self.right.has_ir()
+
+    def load_stereo_ir(mut self, ir_l: List[Float32], ir_r: List[Float32]):
+        self.left.load_ir(ir_l)
+        self.right.load_ir(ir_r)
+
+    def swap_prebaked_ir(mut self, mut pre: PrebakedNupolaIr):
+        self.left.swap_from(pre.left)
+        self.right.swap_from(pre.right)
+        self.wet_mix = pre.wet_mix
+
+    def process_wet_block(mut self, in_lr: List[Float32], mut wet_lr: List[Float32]):
+        var b = self.left.base_block
+        var frames = min(b, len(in_lr) // 2)
+        for i in range(frames):
+            self.scratch_in_l[i] = in_lr[i * 2 + 0]
+            self.scratch_in_r[i] = in_lr[i * 2 + 1]
+        for i in range(frames, b):
+            self.scratch_in_l[i] = Float32(0.0)
+            self.scratch_in_r[i] = Float32(0.0)
+        self.left.process_block(self.scratch_in_l, self.scratch_wet_l)
+        self.right.process_block(self.scratch_in_r, self.scratch_wet_r)
+        if len(wet_lr) < b * 2:
+            wet_lr.resize(b * 2, Float32(0.0))
+        for i in range(b):
+            wet_lr[i * 2 + 0] = self.scratch_wet_l[i]
+            wet_lr[i * 2 + 1] = self.scratch_wet_r[i]
+
+    def process_interleaved_block(mut self, in_lr: List[Float32], mut out_lr: List[Float32]):
+        var b = self.left.base_block
+        var frames = min(b, len(in_lr) // 2)
+        for i in range(frames):
+            self.scratch_in_l[i] = in_lr[i * 2 + 0]
+            self.scratch_in_r[i] = in_lr[i * 2 + 1]
+        for i in range(frames, b):
+            self.scratch_in_l[i] = Float32(0.0)
+            self.scratch_in_r[i] = Float32(0.0)
+        self.left.process_block(self.scratch_in_l, self.scratch_wet_l)
+        self.right.process_block(self.scratch_in_r, self.scratch_wet_r)
+        if len(out_lr) < b * 2:
+            out_lr.resize(b * 2, Float32(0.0))
+        var dry = Float32(1.0) - self.wet_mix
+        for i in range(b):
+            out_lr[i * 2 + 0] = self.scratch_in_l[i] * dry + self.scratch_wet_l[i] * self.wet_mix
+            out_lr[i * 2 + 1] = self.scratch_in_r[i] * dry + self.scratch_wet_r[i] * self.wet_mix
+
+
+struct FoaNupolaConvolver(Copyable, Movable):
+    """4-channel ACN/SN3D FOA spatial reverb convolver using 3-tier NUPOLA (1-4 s spatial IRs)."""
+    var conv_w: NupolaConvolver
+    var conv_y: NupolaConvolver
+    var conv_z: NupolaConvolver
+    var conv_x: NupolaConvolver
+    var scratch_in: List[Float32]
+    var scratch_out_w: List[Float32]
+    var scratch_out_y: List[Float32]
+    var scratch_out_z: List[Float32]
+    var scratch_out_x: List[Float32]
+
+    def __init__(out self, base_block: Int = 256):
+        self.conv_w = NupolaConvolver(base_block)
+        self.conv_y = NupolaConvolver(base_block)
+        self.conv_z = NupolaConvolver(base_block)
+        self.conv_x = NupolaConvolver(base_block)
+        var b = self.conv_w.base_block
+        self.scratch_in = List[Float32](length=b, fill=Float32(0.0))
+        self.scratch_out_w = List[Float32](length=b, fill=Float32(0.0))
+        self.scratch_out_y = List[Float32](length=b, fill=Float32(0.0))
+        self.scratch_out_z = List[Float32](length=b, fill=Float32(0.0))
+        self.scratch_out_x = List[Float32](length=b, fill=Float32(0.0))
+
+    def load_foa_ir(
+        mut self,
+        ir_w: List[Float32],
+        ir_y: List[Float32],
+        ir_z: List[Float32],
+        ir_x: List[Float32],
+    ):
+        self.conv_w.load_ir(ir_w)
+        self.conv_y.load_ir(ir_y)
+        self.conv_z.load_ir(ir_z)
+        self.conv_x.load_ir(ir_x)
+
+    def process_mono_to_foa_block(mut self, mono_in: List[Float32], mut out_foa_interleaved: List[Float32]):
+        """Convolves one mono `base_block` into a 4-channel interleaved ACN/SN3D FOA block."""
+        var b = self.conv_w.base_block
+        var n = min(b, len(mono_in))
+        for i in range(n):
+            self.scratch_in[i] = mono_in[i]
+        for i in range(n, b):
+            self.scratch_in[i] = Float32(0.0)
+        self.conv_w.process_block(self.scratch_in, self.scratch_out_w)
+        self.conv_y.process_block(self.scratch_in, self.scratch_out_y)
+        self.conv_z.process_block(self.scratch_in, self.scratch_out_z)
+        self.conv_x.process_block(self.scratch_in, self.scratch_out_x)
+        if len(out_foa_interleaved) < b * 4:
+            out_foa_interleaved.resize(b * 4, Float32(0.0))
+        for i in range(b):
+            out_foa_interleaved[i * 4 + 0] = self.scratch_out_w[i]
+            out_foa_interleaved[i * 4 + 1] = self.scratch_out_y[i]
+            out_foa_interleaved[i * 4 + 2] = self.scratch_out_z[i]
+            out_foa_interleaved[i * 4 + 3] = self.scratch_out_x[i]
+
+
+def synthesize_multiband_room_ir(
+    acoustics: MultiBandRoomAcoustics,
+    sample_rate: Float32 = 48000.0,
+    max_len_samples: Int = 192000,
+    seed: Int = 9001,
+) -> Tuple[List[Float32], List[Float32]]:
+    """Synthesizes a full-length (1-4 s) stereo room IR directly from `MultiBandRoomAcoustics`
+    (geometry-coupled directional early reflections + 3-band low/mid/high decaying diffuse tail)."""
+    var sr = max(Float32(8000.0), sample_rate if isfinite(sample_rate) else Float32(48000.0))
+    var rt_lo = max(Float32(0.08), min(Float32(4.0), acoustics.rt60_low))
+    var rt_mid = max(Float32(0.08), min(Float32(4.0), acoustics.rt60_mid))
+    var rt_hi = max(Float32(0.08), min(Float32(4.0), acoustics.rt60_high))
+    var rt_max = max(rt_lo, max(rt_mid, rt_hi))
+    var n = max(256, min(max_len_samples, Int(sr * min(Float32(4.0), max(Float32(0.25), rt_max)))))
+    var ir_l = List[Float32](length=n, fill=Float32(0.0))
+    var ir_r = List[Float32](length=n, fill=Float32(0.0))
+    var rng = DetRng(UInt64(seed if seed != 0 else 9001))
+
+    # Direct impulse
+    ir_l[0] = Float32(0.55)
+    ir_r[0] = Float32(0.55)
+
+    # Geometry-coupled directional early reflections (equal-power stereo pan from arrival X)
+    var n_er = len(acoustics.early_reflections)
+    for k in range(n_er):
+        var er = acoustics.early_reflections[k]
+        var idx = Int(er.delay_sec * sr)
+        if idx > 0 and idx < n:
+            var pan = max(Float32(-1.0), min(Float32(1.0), er.direction.x))
+            var ang = (pan + Float32(1.0)) * Float32(0.25) * Float32(DSP_PI)
+            var gl = cos(ang)
+            var gr = sin(ang)
+            var avg_g = (er.gain_low + er.gain_mid + er.gain_high) * Float32(0.33333334)
+            var sign = Float32(1.0) if (k & 1) == 0 else Float32(-1.0)
+            ir_l[idx] += avg_g * gl * sign * Float32(0.45)
+            ir_r[idx] += avg_g * gr * sign * Float32(0.45)
+
+    # 3-band split diffuse tail: low (<350 Hz), mid (350-2600 Hz), high (>2600 Hz)
+    var dec_lo = Float32(6.907755) / (rt_lo * sr)
+    var dec_mid = Float32(6.907755) / (rt_mid * sr)
+    var dec_hi = Float32(6.907755) / (rt_hi * sr)
+    var svf_lo_l = CytomicSVF(350.0, 0.707, sr)
+    var svf_hi_l = CytomicSVF(2600.0, 0.707, sr)
+    var svf_lo_r = CytomicSVF(350.0, 0.707, sr)
+    var svf_hi_r = CytomicSVF(2600.0, 0.707, sr)
+
+    var start_tail = max(1, min(n - 1, Int(sr * Float32(0.012))))
+    var diffuse_scale = Float32(0.16) + acoustics.mean_scattering * Float32(0.10)
+    for i in range(start_tail, n):
+        var dt = Float32(i - start_tail)
+        var e_lo = exp(-dec_lo * dt)
+        var e_mid = exp(-dec_mid * dt)
+        var e_hi = exp(-dec_hi * dt)
+        var wl = rng.next_f32() * Float32(2.0) - Float32(1.0)
+        var wr = rng.next_f32() * Float32(2.0) - Float32(1.0)
+        var lo_l = svf_lo_l.process(wl)
+        _ = svf_hi_l.process(wl - lo_l)
+        var mid_l = svf_hi_l.lp
+        var hi_l = svf_hi_l.hp
+
+        var lo_r = svf_lo_r.process(wr)
+        _ = svf_hi_r.process(wr - lo_r)
+        var mid_r = svf_hi_r.lp
+        var hi_r = svf_hi_r.hp
+
+        ir_l[i] += (lo_l * e_lo + mid_l * e_mid + hi_l * e_hi) * diffuse_scale
+        ir_r[i] += (lo_r * e_lo + mid_r * e_mid + hi_r * e_hi) * diffuse_scale
+
+    return (ir_l^, ir_r^)
+
+
+def synthesize_multiband_foa_ir(
+    acoustics: MultiBandRoomAcoustics,
+    sample_rate: Float32 = 48000.0,
+    max_len_samples: Int = 192000,
+    seed: Int = 9001,
+) -> Tuple[List[Float32], List[Float32], List[Float32], List[Float32]]:
+    """Synthesizes a 4-channel ACN/SN3D FOA room IR `(W, Y, Z, X)` from `MultiBandRoomAcoustics`."""
+    var sr = max(Float32(8000.0), sample_rate if isfinite(sample_rate) else Float32(48000.0))
+    var rt_lo = max(Float32(0.08), min(Float32(4.0), acoustics.rt60_low))
+    var rt_mid = max(Float32(0.08), min(Float32(4.0), acoustics.rt60_mid))
+    var rt_hi = max(Float32(0.08), min(Float32(4.0), acoustics.rt60_high))
+    var rt_max = max(rt_lo, max(rt_mid, rt_hi))
+    var n = max(256, min(max_len_samples, Int(sr * min(Float32(4.0), max(Float32(0.25), rt_max)))))
+    var ir_w = List[Float32](length=n, fill=Float32(0.0))
+    var ir_y = List[Float32](length=n, fill=Float32(0.0))
+    var ir_z = List[Float32](length=n, fill=Float32(0.0))
+    var ir_x = List[Float32](length=n, fill=Float32(0.0))
+    var rng = DetRng(UInt64(seed if seed != 0 else 9001))
+
+    ir_w[0] = Float32(0.55)
+    for k in range(len(acoustics.early_reflections)):
+        var er = acoustics.early_reflections[k]
+        var idx = Int(er.delay_sec * sr)
+        if idx > 0 and idx < n:
+            var d = er.direction.normalized()
+            var avg_g = (er.gain_low + er.gain_mid + er.gain_high) * Float32(0.33333334) * Float32(0.45)
+            ir_w[idx] += avg_g
+            ir_y[idx] += avg_g * (-d.x)
+            ir_z[idx] += avg_g * d.y
+            ir_x[idx] += avg_g * (-d.z)
+
+    var dec_lo = Float32(6.907755) / (rt_lo * sr)
+    var dec_mid = Float32(6.907755) / (rt_mid * sr)
+    var dec_hi = Float32(6.907755) / (rt_hi * sr)
+    var start_tail = max(1, min(n - 1, Int(sr * Float32(0.014))))
+    var scale = Float32(0.14) + acoustics.mean_scattering * Float32(0.08)
+    for i in range(start_tail, n):
+        var dt = Float32(i - start_tail)
+        var e = (exp(-dec_lo * dt) + exp(-dec_mid * dt) + exp(-dec_hi * dt)) * Float32(0.33333334) * scale
+        ir_w[i] += (rng.next_f32() * Float32(2.0) - Float32(1.0)) * e
+        ir_y[i] += (rng.next_f32() * Float32(2.0) - Float32(1.0)) * e * Float32(0.577)
+        ir_z[i] += (rng.next_f32() * Float32(2.0) - Float32(1.0)) * e * Float32(0.577)
+        ir_x[i] += (rng.next_f32() * Float32(2.0) - Float32(1.0)) * e * Float32(0.577)
+    return (ir_w^, ir_y^, ir_z^, ir_x^)

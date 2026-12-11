@@ -53,9 +53,11 @@ from flint.platform.audio import (
 from flint.platform.dsp import (
     CytomicSVF,
     StereoReverbFDN,
+    StereoChorus,
     ItdDelayLine,
     equal_power_gains,
     soft_clip_tanh,
+    tube_saturate,
     DSP_PI,
     SPEED_OF_SOUND,
 )
@@ -63,7 +65,7 @@ from flint.cycles.pattern import Event, Frac
 from flint.cycles.synth import CyclesEngine, Voice, VK_NONE
 from flint.cycles.script import Program, run_program
 from flint.audio.qoa import QoaAsset, QoaStreamCursor
-from flint.audio.acoustics import CLEAR_CUTOFF_HZ, RoomProbeResult
+from flint.audio.acoustics import CLEAR_CUTOFF_HZ, MultiBandRoomAcoustics, RoomProbeResult
 from flint.audio.ambisonics import FoaBus, FoaDecoder, FoaRotator
 from flint.audio.attenuation import AttenuationPreset
 from flint.audio.biome_soundscape import (
@@ -75,6 +77,9 @@ from flint.audio.biome_soundscape import (
 from flint.audio.convolution import (
     CrossfadingConvolver,
     PrebakedConvolutionIr,
+    PrebakedNupolaIr,
+    fft_radix2,
+    synthesize_multiband_room_ir,
     synthesize_procedural_room_ir,
 )
 from flint.audio.foley import FOLEY_MAT_STONE, ModalFoleyBank
@@ -92,6 +97,7 @@ from flint.audio.stream import (
     STREAM_MAX_CHANNELS,
     STREAM_FMT_WAV16,
     STREAM_FMT_QOA,
+    STREAM_FMT_VORBIS,
     STREAM_STATE_ARMED,
     STREAM_STATE_ACTIVE,
     STREAM_STATE_RELEASING,
@@ -100,6 +106,7 @@ from flint.audio.stream import (
     _SC_STATE,
     _SC_WRITE,
     _SC_RING,
+    _SC_RING_CH,
     _SC_OWNER_SLOT,
     _SC_OWNER_GEN,
     _SC_LOOP,
@@ -183,7 +190,27 @@ comptime ACMD_UPDATE_VEHICLE_AUDIO: UInt32 = 29
 comptime ACMD_SET_FOA_DECODE_MODE: UInt32 = 30
 comptime ACMD_INSTALL_CONVOLVER_IR: UInt32 = 31
 comptime ACMD_SET_CONVOLVER_PARAMS: UInt32 = 32
+comptime ACMD_INSTALL_NUPOLA_IR: UInt32 = 33
+comptime ACMD_SWAP_MIX_GRAPH: UInt32 = 34
+comptime ACMD_APPLY_MIX_SNAPSHOT: UInt32 = 35
+comptime ACMD_CONFIG_BUS_FX: UInt32 = 36
+comptime ACMD_SET_BUS_SEND: UInt32 = 37
+comptime ACMD_SET_PORTAL_OPENNESS: UInt32 = 38
+comptime ACMD_SET_CYCLES_SWING: UInt32 = 39
 comptime MAX_VEHICLE_AUDIO_SLOTS: Int = 4
+comptime MAX_BUS_FX_SLOTS: Int = 6
+comptime MAX_BUS_SENDS: Int = 4
+comptime LIVE_PCM_RING_FRAMES: Int = 16384
+comptime LIVE_PCM_RING_MASK: Int = LIVE_PCM_RING_FRAMES - 1
+
+# DspEffectSlot kinds for lock-free compiled MixGraph insert racks
+comptime DSP_FX_NONE: Int = 0
+comptime DSP_FX_EQ: Int = 1          # p0=freq_hz, p1=q, p2=gain_db, p3=band_mode(0=lp,1=bp,2=hp)
+comptime DSP_FX_COMPRESSOR: Int = 2  # p0=thresh_db, p1=ratio, p2=attack_ms, p3=release_ms, p4=makeup
+comptime DSP_FX_DELAY: Int = 3       # p0=delay_ms, p1=feedback, p2=wet_mix
+comptime DSP_FX_REVERB: Int = 4      # p0=feedback, p1=damp, p2=wet_mix
+comptime DSP_FX_SATURATOR: Int = 5   # p0=drive, p1=wet_mix
+comptime DSP_FX_CHORUS: Int = 6      # p0=rate_hz, p1=depth_ms, p2=wet_mix
 
 # Output backends (published in telemetry `_TELEM_BACKEND`)
 comptime AUDIO_BACKEND_NONE: Int = 0
@@ -247,7 +274,9 @@ comptime AFLAG_STREAM: UInt32 = 1 << 3  # stream channel index carried in flags 
 comptime AFLAG_PRIORITY_SHIFT: UInt32 = 16
 comptime AFLAG_PRIORITY_MASK: UInt32 = 0xFF
 comptime AFLAG_HAS_PRIORITY: UInt32 = 1 << 24
+comptime AFLAG_SCHEDULED: UInt32 = 1 << 25  # p8/p9 carry Int64 target_sample_frame
 comptime ASSET_KIND_STREAM: Int = 2
+comptime ASSET_KIND_LIVE_PCM: Int = 3
 
 
 def next_reconnect_backoff_ms(current_ms: Int) -> Int:
@@ -313,6 +342,22 @@ struct AudioCmd(Copyable, ImplicitlyCopyable, Movable):
         self.p7 = 0.0
         self.p8 = 0.0
         self.p9 = 0.0
+
+    @always_inline
+    def set_target_sample_frame(mut self, target_frame: Int64):
+        """Encodes a sample-accurate 64-bit RT clock target frame into `(p8, p9)` preserving 64B `AudioCmd`."""
+        var u = UInt64(max(Int64(0), target_frame))
+        self.flags |= AFLAG_SCHEDULED
+        self.p8 = bitcast[DType.float32](UInt32(u & 0xFFFFFFFF))
+        self.p9 = bitcast[DType.float32](UInt32((u >> 32) & 0xFFFFFFFF))
+
+    @always_inline
+    def target_sample_frame(self) -> Int64:
+        if (self.flags & AFLAG_SCHEDULED) == 0:
+            return Int64(0)
+        var lo = UInt64(bitcast[DType.uint32](self.p8))
+        var hi = UInt64(bitcast[DType.uint32](self.p9))
+        return Int64(lo | (hi << 32))
 
 
 # ==============================================================================
@@ -765,6 +810,80 @@ comptime ASSET_KIND_PCM16: Int = 0
 comptime ASSET_KIND_QOA: Int = 1
 
 
+# Lock-Free SPSC Live-PCM Ring Layout (heap-pinned, cache-line isolated)
+# [0..63]: Atomic[Int64] write_pos
+# [64..127]: Atomic[Int64] read_pos
+# [128..191]: Int64 sample_rate | Int64 capacity_frames
+# [192..]: Float32[LIVE_PCM_RING_FRAMES] mono sample ring
+comptime _LPCM_WRITE_OFF: Int = 0
+comptime _LPCM_READ_OFF: Int = 64
+comptime _LPCM_SR_OFF: Int = 128
+comptime _LPCM_DATA_OFF: Int = 192
+
+
+def live_pcm_ring_alloc(sample_rate: Int = 16000) -> Int:
+    """Allocates a cache-line-isolated lock-free SPSC live-PCM float ring for VOIP / live streams."""
+    var total = _LPCM_DATA_OFF + LIVE_PCM_RING_FRAMES * 4 + 64
+    var addr = external_call["calloc", Int](Int(1), total)
+    if addr != 0:
+        Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=addr + _LPCM_SR_OFF)[unsafe_offset=0].store(
+            Int64(max(8000, sample_rate))
+        )
+    return addr
+
+
+def live_pcm_ring_free(addr: Int):
+    if addr != 0:
+        external_call["free", NoneType](addr)
+
+
+@always_inline
+def live_pcm_available(addr: Int) -> Int:
+    if addr == 0:
+        return 0
+    var wp = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=addr + _LPCM_WRITE_OFF)[unsafe_offset=0].load()
+    var rp = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=addr + _LPCM_READ_OFF)[unsafe_offset=0].load()
+    return max(0, Int(wp - rp))
+
+
+def live_pcm_push(addr: Int, samples: List[Float32], count: Int = -1) -> Int:
+    """PRODUCER (main/VOIP thread): pushes mono float samples lock-free into a live-PCM ring."""
+    if addr == 0:
+        return 0
+    var n = len(samples) if count < 0 else min(len(samples), count)
+    if n <= 0:
+        return 0
+    var wp_ptr = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=addr + _LPCM_WRITE_OFF)
+    var rp_ptr = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=addr + _LPCM_READ_OFF)
+    var wp = wp_ptr[unsafe_offset=0].load()
+    var rp = rp_ptr[unsafe_offset=0].load()
+    var free_slots = LIVE_PCM_RING_FRAMES - Int(wp - rp) - 4
+    var push_n = min(n, max(0, free_slots))
+    var dst = Pointer[Float32, MutAnyOrigin](unsafe_from_address=addr + _LPCM_DATA_OFF)
+    for i in range(push_n):
+        var s = samples[i]
+        dst[unsafe_offset=Int(wp + Int64(i)) & LIVE_PCM_RING_MASK] = s if isfinite(s) else Float32(0.0)
+    wp_ptr[unsafe_offset=0].store(wp + Int64(push_n))
+    return push_n
+
+
+@always_inline
+def live_pcm_pop_sample(addr: Int) -> Tuple[Bool, Float32]:
+    """CONSUMER (RT thread): pops one mono float sample lock-free from a live-PCM ring."""
+    if addr == 0:
+        return (False, Float32(0.0))
+    var wp_ptr = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=addr + _LPCM_WRITE_OFF)
+    var rp_ptr = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=addr + _LPCM_READ_OFF)
+    var wp = wp_ptr[unsafe_offset=0].load()
+    var rp = rp_ptr[unsafe_offset=0].load()
+    if rp >= wp:
+        return (False, Float32(0.0))
+    var src = Pointer[Float32, MutAnyOrigin](unsafe_from_address=addr + _LPCM_DATA_OFF)
+    var val = src[unsafe_offset=Int(rp) & LIVE_PCM_RING_MASK]
+    rp_ptr[unsafe_offset=0].store(rp + 1)
+    return (True, val)
+
+
 struct AudioAssetSlot(Copyable, Movable):
     var valid: Bool
     var kind: Int
@@ -772,6 +891,7 @@ struct AudioAssetSlot(Copyable, Movable):
     var sample_rate: Int
     var total_frames: Int
     var qoa_index: Int
+    var live_pcm_ring_addr: Int
     var pcm: List[Int16]
     var qoa: QoaAsset
 
@@ -782,6 +902,7 @@ struct AudioAssetSlot(Copyable, Movable):
         self.sample_rate = 48000
         self.total_frames = 0
         self.qoa_index = -1
+        self.live_pcm_ring_addr = 0
         self.pcm = List[Int16]()
         self.qoa = QoaAsset()
 
@@ -824,6 +945,11 @@ struct SpatialEmitter(Copyable, ImplicitlyCopyable, Movable):
     var rtpc_gain: Float32
     var rtpc_pitch: Float32
     var user_cutoff_hz: Float32
+    # Sample-accurate RT clock onset & live-PCM resampling state
+    var start_sample_frame: Int64
+    var live_pcm_frac: Float64
+    var live_pcm_prev: Float32
+    var live_pcm_cur: Float32
 
     def __init__(out self):
         self.active = False
@@ -859,6 +985,10 @@ struct SpatialEmitter(Copyable, ImplicitlyCopyable, Movable):
         self.rtpc_gain = 1.0
         self.rtpc_pitch = 1.0
         self.user_cutoff_hz = CLEAR_CUTOFF_HZ
+        self.start_sample_frame = 0
+        self.live_pcm_frac = 0.0
+        self.live_pcm_prev = 0.0
+        self.live_pcm_cur = 0.0
 
 
 struct PhysicalVoice(Copyable, Movable):
@@ -1087,11 +1217,339 @@ def compute_woodworth_hrtf(
 
 
 # ==============================================================================
-# 4. Topological AudioBus DAG, 3-Band SVF EQ, Compressor & Sidechain Ducking
+# 4. Lock-Free Compiled MixGraph, DspEffectSlot Insert Racks, Pre/Post Sends & MixSnapshot
 # ==============================================================================
 
+comptime _FX_DELAY_LEN: Int = 8192
+comptime _FX_DELAY_MASK: Int = _FX_DELAY_LEN - 1
+
+
+@fieldwise_init
+struct MixSend(Copyable, ImplicitlyCopyable, Movable):
+    """Pre-fader or post-fader bus-to-bus routing send."""
+    var target_bus: Int
+    var gain: Float32
+    var pre_fader: Bool
+
+    def __init__(out self):
+        self.target_bus = -1
+        self.gain = 0.0
+        self.pre_fader = False
+
+
+struct DspEffectSlot(Copyable, Movable):
+    """Modular per-bus insert DSP effect slot (EQ, compressor, delay, reverb, saturator, chorus)."""
+    var kind: Int
+    var enabled: Bool
+    var p0: Float32
+    var p1: Float32
+    var p2: Float32
+    var p3: Float32
+    var p4: Float32
+    var svf_l: CytomicSVF
+    var svf_r: CytomicSVF
+    var env_sq: Float32
+    var delay_l: List[Float32]
+    var delay_r: List[Float32]
+    var delay_head: Int
+    var reverb: StereoReverbFDN
+    var chorus: StereoChorus
+
+    def __init__(
+        out self,
+        kind: Int = DSP_FX_NONE,
+        p0: Float32 = 0.0,
+        p1: Float32 = 0.0,
+        p2: Float32 = 0.0,
+        p3: Float32 = 0.0,
+        p4: Float32 = 0.0,
+        sample_rate: Float32 = 48000.0,
+    ):
+        var sr = max(Float32(8000.0), sample_rate if isfinite(sample_rate) else Float32(48000.0))
+        self.kind = kind
+        self.enabled = kind != DSP_FX_NONE
+        self.p0 = p0
+        self.p1 = p1
+        self.p2 = p2
+        self.p3 = p3
+        self.p4 = p4
+        var fc = max(Float32(20.0), min(sr * Float32(0.45), p0 if p0 > Float32(10.0) else Float32(1000.0)))
+        var q = max(Float32(0.25), min(Float32(12.0), p1 if p1 > Float32(0.1) else Float32(0.707)))
+        self.svf_l = CytomicSVF(fc, q, sr)
+        self.svf_r = CytomicSVF(fc, q, sr)
+        self.env_sq = 0.0
+        if kind == DSP_FX_DELAY:
+            self.delay_l = List[Float32](length=_FX_DELAY_LEN, fill=Float32(0.0))
+            self.delay_r = List[Float32](length=_FX_DELAY_LEN, fill=Float32(0.0))
+        else:
+            self.delay_l = List[Float32]()
+            self.delay_r = List[Float32]()
+        self.delay_head = 0
+        self.reverb = StereoReverbFDN(
+            max(Float32(0.1), min(Float32(0.94), p0 if p0 > Float32(0.05) else Float32(0.72))),
+            max(Float32(0.05), min(Float32(0.95), p1 if p1 > Float32(0.01) else Float32(0.35))),
+        )
+        self.chorus = StereoChorus(sr)
+
+    def __init__(out self, *, copy: Self):
+        self.kind = copy.kind
+        self.enabled = copy.enabled
+        self.p0 = copy.p0
+        self.p1 = copy.p1
+        self.p2 = copy.p2
+        self.p3 = copy.p3
+        self.p4 = copy.p4
+        self.svf_l = copy.svf_l
+        self.svf_r = copy.svf_r
+        self.env_sq = copy.env_sq
+        self.delay_l = copy.delay_l.copy()
+        self.delay_r = copy.delay_r.copy()
+        self.delay_head = copy.delay_head
+        self.reverb = StereoReverbFDN(
+            max(Float32(0.1), min(Float32(0.94), copy.p0 if copy.p0 > Float32(0.05) else Float32(0.72))),
+            max(Float32(0.05), min(Float32(0.95), copy.p1 if copy.p1 > Float32(0.01) else Float32(0.35))),
+        )
+        self.chorus = StereoChorus(Float32(48000.0))
+
+    @staticmethod
+    def make_eq(freq_hz: Float32, q: Float32, gain_db: Float32, band_mode: Int = 1, sr: Float32 = 48000.0) -> Self:
+        return Self(DSP_FX_EQ, freq_hz, q, gain_db, Float32(band_mode), 0.0, sr)
+
+    @staticmethod
+    def make_compressor(thresh_db: Float32 = -14.0, ratio: Float32 = 4.0, attack_ms: Float32 = 6.0, release_ms: Float32 = 90.0, makeup: Float32 = 1.0, sr: Float32 = 48000.0) -> Self:
+        return Self(DSP_FX_COMPRESSOR, thresh_db, ratio, attack_ms, release_ms, makeup, sr)
+
+    @staticmethod
+    def make_delay(delay_ms: Float32 = 120.0, feedback: Float32 = 0.35, wet_mix: Float32 = 0.30, sr: Float32 = 48000.0) -> Self:
+        return Self(DSP_FX_DELAY, delay_ms, feedback, wet_mix, 0.0, 0.0, sr)
+
+    @staticmethod
+    def make_reverb(feedback: Float32 = 0.78, damp: Float32 = 0.32, wet_mix: Float32 = 0.28, sr: Float32 = 48000.0) -> Self:
+        return Self(DSP_FX_REVERB, feedback, damp, wet_mix, 0.0, 0.0, sr)
+
+    @staticmethod
+    def make_saturator(drive: Float32 = 2.5, wet_mix: Float32 = 1.0, sr: Float32 = 48000.0) -> Self:
+        return Self(DSP_FX_SATURATOR, drive, wet_mix, 0.0, 0.0, 0.0, sr)
+
+    @staticmethod
+    def make_chorus(rate_hz: Float32 = 1.2, depth_ms: Float32 = 4.0, wet_mix: Float32 = 0.35, sr: Float32 = 48000.0) -> Self:
+        return Self(DSP_FX_CHORUS, rate_hz, depth_ms, wet_mix, 0.0, 0.0, sr)
+
+    def process_block(mut self, mut buf_lr: List[Float32], n_frames: Int, sr: Float32):
+        """Processes `n_frames` interleaved stereo samples in-place with zero RT allocations."""
+        if not self.enabled or self.kind == DSP_FX_NONE or n_frames <= 0:
+            return
+        if self.kind == DSP_FX_EQ:
+            var gain_lin = exp(self.p2 * Float32(0.11512925465))
+            var delta = gain_lin - Float32(1.0)
+            if abs(delta) <= Float32(1.0e-5):
+                return
+            var mode = Int(self.p3)
+            for f in range(n_frames):
+                var xl = buf_lr[f * 2]
+                var xr = buf_lr[f * 2 + 1]
+                _ = self.svf_l.process(xl)
+                _ = self.svf_r.process(xr)
+                if mode == 0:
+                    xl += delta * self.svf_l.lp
+                    xr += delta * self.svf_r.lp
+                elif mode == 2:
+                    xl += delta * self.svf_l.hp
+                    xr += delta * self.svf_r.hp
+                else:
+                    xl += delta * (self.svf_l.k * self.svf_l.bp)
+                    xr += delta * (self.svf_r.k * self.svf_r.bp)
+                buf_lr[f * 2] = xl
+                buf_lr[f * 2 + 1] = xr
+        elif self.kind == DSP_FX_COMPRESSOR:
+            var thresh = self.p0
+            var ratio = max(Float32(1.0), self.p1)
+            var att_c = exp(Float32(-1000.0) / (max(Float32(0.5), self.p2) * sr))
+            var rel_c = exp(Float32(-1000.0) / (max(Float32(5.0), self.p3) * sr))
+            var makeup = max(Float32(0.0), self.p4 if self.p4 > Float32(0.0) else Float32(1.0))
+            for f in range(n_frames):
+                var xl = buf_lr[f * 2]
+                var xr = buf_lr[f * 2 + 1]
+                var p_sq = Float32(0.5) * (xl * xl + xr * xr)
+                var c = att_c if p_sq > self.env_sq else rel_c
+                self.env_sq = p_sq + (self.env_sq - p_sq) * c
+                var cg = makeup
+                if self.env_sq > Float32(1.0e-10):
+                    var env_db = Float32(10.0 * log10(Float64(self.env_sq)))
+                    if env_db > thresh:
+                        var gr_db = (thresh - env_db) * (Float32(1.0) - Float32(1.0) / ratio)
+                        cg = exp(gr_db * Float32(0.11512925465)) * makeup
+                buf_lr[f * 2] = xl * cg
+                buf_lr[f * 2 + 1] = xr * cg
+        elif self.kind == DSP_FX_DELAY:
+            if len(self.delay_l) < _FX_DELAY_LEN:
+                return
+            var d_samp = max(1, min(_FX_DELAY_LEN - 2, Int(self.p0 * Float32(0.001) * sr)))
+            var fb = max(Float32(0.0), min(Float32(0.92), self.p1))
+            var wet = max(Float32(0.0), min(Float32(1.0), self.p2))
+            var dry = Float32(1.0) - wet * Float32(0.5)
+            for f in range(n_frames):
+                var xl = buf_lr[f * 2]
+                var xr = buf_lr[f * 2 + 1]
+                var ridx = (self.delay_head - d_samp) & _FX_DELAY_MASK
+                var dl = self.delay_l[ridx]
+                var dr = self.delay_r[ridx]
+                self.delay_l[self.delay_head] = xl + dr * fb
+                self.delay_r[self.delay_head] = xr + dl * fb
+                self.delay_head = (self.delay_head + 1) & _FX_DELAY_MASK
+                buf_lr[f * 2] = xl * dry + dl * wet
+                buf_lr[f * 2 + 1] = xr * dry + dr * wet
+        elif self.kind == DSP_FX_REVERB:
+            var wet = max(Float32(0.0), min(Float32(1.0), self.p2))
+            var dry = Float32(1.0) - wet * Float32(0.4)
+            for f in range(n_frames):
+                var xl = buf_lr[f * 2]
+                var xr = buf_lr[f * 2 + 1]
+                var rv = self.reverb.process_send(xl, xr)
+                buf_lr[f * 2] = xl * dry + rv[0] * wet
+                buf_lr[f * 2 + 1] = xr * dry + rv[1] * wet
+        elif self.kind == DSP_FX_SATURATOR:
+            var drive = max(Float32(0.25), min(Float32(12.0), self.p0))
+            var wet = max(Float32(0.0), min(Float32(1.0), self.p1))
+            var dry = Float32(1.0) - wet
+            var zero_bias = tube_saturate(Float32(0.0), drive)
+            for f in range(n_frames):
+                var xl = buf_lr[f * 2]
+                var xr = buf_lr[f * 2 + 1]
+                buf_lr[f * 2] = xl * dry + (tube_saturate(xl, drive) - zero_bias) * wet
+                buf_lr[f * 2 + 1] = xr * dry + (tube_saturate(xr, drive) - zero_bias) * wet
+        elif self.kind == DSP_FX_CHORUS:
+            var wet = max(Float32(0.0), min(Float32(1.0), self.p2))
+            var dry = Float32(1.0) - wet * Float32(0.5)
+            for f in range(n_frames):
+                var xl = buf_lr[f * 2]
+                var xr = buf_lr[f * 2 + 1]
+                var ch = self.chorus.process(xl, xr)
+                buf_lr[f * 2] = xl * dry + ch[0] * wet
+                buf_lr[f * 2 + 1] = xr * dry + ch[1] * wet
+
+
+struct MixNode(Copyable, Movable):
+    """Compiled bus topology node in a lock-free `MixGraph`."""
+    var bus_id: Int
+    var name: String
+    var parent_bus: Int
+    var gain: Float32
+    var muted: Bool
+    var effect_slots: List[DspEffectSlot]
+    var sends: List[MixSend]
+
+    def __init__(out self, bus_id: Int = 0, name: String = "", parent_bus: Int = BUS_MASTER, gain: Float32 = 1.0):
+        self.bus_id = bus_id
+        self.name = name
+        self.parent_bus = parent_bus
+        self.gain = gain
+        self.muted = False
+        self.effect_slots = List[DspEffectSlot]()
+        self.sends = List[MixSend]()
+
+    def add_effect(mut self, var slot: DspEffectSlot):
+        if len(self.effect_slots) < MAX_BUS_FX_SLOTS:
+            self.effect_slots.append(slot^)
+
+    def add_send(mut self, target_bus: Int, gain: Float32, pre_fader: Bool = False):
+        if len(self.sends) < MAX_BUS_SENDS:
+            self.sends.append(MixSend(target_bus, max(Float32(0.0), gain), pre_fader))
+
+
+struct MixSnapshot(Copyable, Movable):
+    """Named mix state snapshot applied with equal-power (`cos`/`sin`) smooth parameter transitions."""
+    var name: String
+    var bus_gains: List[Float32]
+    var bus_mutes: List[Bool]
+    var transition_sec: Float32
+
+    def __init__(out self, name: String = "default", transition_sec: Float32 = 0.25):
+        self.name = name
+        self.bus_gains = List[Float32](length=DEFAULT_BUS_COUNT, fill=Float32(1.0))
+        self.bus_mutes = List[Bool](length=DEFAULT_BUS_COUNT, fill=False)
+        self.transition_sec = max(Float32(0.0), transition_sec if isfinite(transition_sec) else Float32(0.25))
+
+    def set_bus(mut self, bus_id: Int, gain: Float32, muted: Bool = False):
+        if bus_id < 0 or bus_id >= MAX_AUDIO_BUSES:
+            return
+        while len(self.bus_gains) <= bus_id:
+            self.bus_gains.append(Float32(1.0))
+            self.bus_mutes.append(False)
+        self.bus_gains[bus_id] = max(Float32(0.0), min(Float32(4.0), gain))
+        self.bus_mutes[bus_id] = muted
+
+
+struct MixGraph(Copyable, Movable):
+    """Double-bufferable compiled mixing graph carrying ordered `MixNode`s, insert racks & pre/post sends."""
+    var version: UInt64
+    var nodes: List[MixNode]
+
+    def __init__(out self):
+        self.version = 1
+        self.nodes = List[MixNode]()
+
+    @staticmethod
+    def create_default() -> Self:
+        var g = Self()
+        g.nodes.append(MixNode(BUS_MASTER, "Master", -1, 1.0))
+        g.nodes.append(MixNode(BUS_SFX, "SFX", BUS_MASTER, 1.0))
+        g.nodes.append(MixNode(BUS_MUSIC, "Music", BUS_MASTER, 1.0))
+        g.nodes.append(MixNode(BUS_VOICE, "Voice", BUS_MASTER, 1.0))
+        g.nodes.append(MixNode(BUS_AMBIENCE, "Ambience", BUS_MASTER, 1.0))
+        g.nodes.append(MixNode(BUS_UI, "UI", BUS_MASTER, 1.0))
+        return g^
+
+    def node_mut(mut self, bus_id: Int) -> Int:
+        for i in range(len(self.nodes)):
+            if self.nodes[i].bus_id == bus_id:
+                return i
+        return -1
+
+
+@always_inline
+def _simd4_mix_add_scaled_ptr(dst_addr: Int, src_addr: Int, n_floats: Int, scale: Float32):
+    """SIMD4 vectorized `dst[i] += src[i] * scale` over disjoint bus buffers (zero aliasing)."""
+    var dst = Pointer[Float32, MutAnyOrigin](unsafe_from_address=dst_addr)
+    var src = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=src_addr)
+    var v_scale = SIMD[DType.float32, 4](scale)
+    var i = 0
+    var n_vec = n_floats & ~3
+    while i < n_vec:
+        var d = SIMD[DType.float32, 4](
+            dst[unsafe_offset=i], dst[unsafe_offset=i + 1], dst[unsafe_offset=i + 2], dst[unsafe_offset=i + 3]
+        )
+        var s = SIMD[DType.float32, 4](
+            src[unsafe_offset=i], src[unsafe_offset=i + 1], src[unsafe_offset=i + 2], src[unsafe_offset=i + 3]
+        )
+        var r = d + s * v_scale
+        dst[unsafe_offset=i] = r[0]
+        dst[unsafe_offset=i + 1] = r[1]
+        dst[unsafe_offset=i + 2] = r[2]
+        dst[unsafe_offset=i + 3] = r[3]
+        i += 4
+    while i < n_floats:
+        dst[unsafe_offset=i] += src[unsafe_offset=i] * scale
+        i += 1
+
+
+@always_inline
+def _simd4_scale_inplace(mut buf: List[Float32], n_floats: Int, scale: Float32):
+    """SIMD4 vectorized `buf[i] *= scale` across interleaved stereo bus buffers."""
+    var v_scale = SIMD[DType.float32, 4](scale)
+    var i = 0
+    var n_vec = n_floats & ~3
+    while i < n_vec:
+        var x = SIMD[DType.float32, 4](buf[i], buf[i + 1], buf[i + 2], buf[i + 3]) * v_scale
+        buf[i] = x[0]; buf[i + 1] = x[1]; buf[i + 2] = x[2]; buf[i + 3] = x[3]
+        i += 4
+    while i < n_floats:
+        buf[i] *= scale
+        i += 1
+
+
 struct AudioBus(Copyable, Movable):
-    """Mix bus node in `AudioServer`'s topological post-order DAG."""
+    """Mix bus node in `AudioServer`'s topological post-order DAG (with modular `DspEffectSlot` racks & pre/post sends)."""
     var id: Int
     var name: String
     var parent_bus: Int  # -1 for root (Master)
@@ -1124,8 +1582,10 @@ struct AudioBus(Copyable, Movable):
     var duck_env: Float32
     var duck_attack_coeff: Float32
     var duck_release_coeff: Float32
-    # 4 Reverb Aux Zone sends
+    # 4 Reverb Aux Zone sends + modular MixGraph insert effect rack & pre/post-fader bus sends
     var aux_sends: Array[Float32, AUX_REVERB_ZONES]
+    var effect_slots: List[DspEffectSlot]
+    var sends: List[MixSend]
     # Per-quantum RMS energy (used by sidechain followers & UI meters)
     var last_rms_db: Float32
     var last_peak: Float32
@@ -1163,6 +1623,8 @@ struct AudioBus(Copyable, Movable):
         self.duck_attack_coeff = exp(Float32(-1000.0) / (Float32(12.0) * sample_rate))
         self.duck_release_coeff = exp(Float32(-1000.0) / (Float32(220.0) * sample_rate))
         self.aux_sends = Array[Float32, AUX_REVERB_ZONES](fill=0.0)
+        self.effect_slots = List[DspEffectSlot](capacity=MAX_BUS_FX_SLOTS)
+        self.sends = List[MixSend](capacity=MAX_BUS_SENDS)
         self.last_rms_db = -100.0
         self.last_peak = 0.0
         self.buf_lr = List[Float32](length=MAX_QUANTUM_FRAMES * 2, fill=0.0)
@@ -1511,13 +1973,44 @@ comptime _TELEM_HIGH_BAND: Int = 176
 comptime _TELEM_RMS_LEVEL: Int = 184
 comptime _TELEM_PEAK_LEVEL: Int = 192
 comptime _TELEM_ACTIVE_RT60: Int = 200
-comptime _TELEM_SLAB_BYTES: Int = 256
+comptime _TELEM_RT_SAMPLE_FRAME: Int = 208
+comptime _TELEM_SAMPLE_RATE: Int = 216
+comptime _TELEM_TRUE_PEAK_DBTP: Int = 224
+comptime _TELEM_SPECTRAL_CENTROID: Int = 232
+comptime _TELEM_BAND0: Int = 240  # 8 x 8B = 64B (240..296)
+comptime _TELEM_BUS_PEAK0: Int = 304  # 6 x 8B = 48B (304..344)
+comptime _TELEM_BUS_RMS0: Int = 352   # 6 x 8B = 48B (352..392)
+comptime _TELEM_REVERB_FB0: Int = 400    # 4 x 8B (400..424)
+comptime _TELEM_REVERB_DAMP0: Int = 432  # 4 x 8B (432..456)
+comptime _TELEM_REVERB_WET0: Int = 464   # 4 x 8B (464..488)
+comptime _TELEM_SWING: Int = 496
+comptime _TELEM_PORTAL_OPENNESS: Int = 504
+comptime _TELEM_CONVOLVER_WET: Int = 512
+comptime _TELEM_MIX_GRAPH_VERSION: Int = 520
+comptime _TELEM_SLAB_BYTES: Int = 1024
+
+# Atomic VoiceLivenessMask slab: 512 slots * 8B = 4096 bytes.
+# Each Int64 packs: (active_bit << 32) | UInt64(generation)
+comptime _LIVENESS_SLAB_BYTES: Int = MAX_LOGICAL_EMITTERS * 8
 
 
 @fieldwise_init
-struct AudioReactiveTelemetry(Copyable, ImplicitlyCopyable, Movable):
-    """Lock-free beat-sync, spectral band, drum envelope & loudness snapshot for shaders,
-    particles, gameplay, and TweakPanel UI."""
+struct AudioClockSnapshot(Copyable, ImplicitlyCopyable, Movable):
+    """Atomic snapshot of `AudioServer`'s sample-accurate RT clock."""
+    var rt_sample_frame: Int64
+    var sample_rate: Int
+    var time_seconds: Float64
+
+    def __init__(out self, rt_sample_frame: Int64 = 0, sample_rate: Int = 48000):
+        self.rt_sample_frame = rt_sample_frame
+        self.sample_rate = max(8000, sample_rate)
+        self.time_seconds = Float64(rt_sample_frame) / Float64(self.sample_rate)
+
+
+@fieldwise_init
+struct AudioReactiveTelemetry(Copyable, Movable):
+    """Lock-free beat-sync, 8-band FFT spectrum, per-bus meter, drum envelope & loudness snapshot
+    for shaders, particles, gameplay, Studio `AudioDeckPanel`, and TweakPanel UI."""
     var bpm_phase: Float32
     var cycle_phase: Float32
     var beat_pulse: Float32
@@ -1533,6 +2026,12 @@ struct AudioReactiveTelemetry(Copyable, ImplicitlyCopyable, Movable):
     var momentary_lufs: Float32
     var integrated_lufs: Float32
     var active_rt60_sec: Float32
+    var rt_sample_frame: Int64
+    var true_peak_dbtp: Float32
+    var spectral_centroid_hz: Float32
+    var band_energies: Array[Float32, 8]
+    var bus_peaks: Array[Float32, DEFAULT_BUS_COUNT]
+    var bus_rms_db: Array[Float32, DEFAULT_BUS_COUNT]
 
     def __init__(out self):
         self.bpm_phase = 0.0
@@ -1550,6 +2049,12 @@ struct AudioReactiveTelemetry(Copyable, ImplicitlyCopyable, Movable):
         self.momentary_lufs = -100.0
         self.integrated_lufs = -100.0
         self.active_rt60_sec = 0.18
+        self.rt_sample_frame = 0
+        self.true_peak_dbtp = -100.0
+        self.spectral_centroid_hz = 0.0
+        self.band_energies = Array[Float32, 8](fill=Float32(0.0))
+        self.bus_peaks = Array[Float32, DEFAULT_BUS_COUNT](fill=Float32(0.0))
+        self.bus_rms_db = Array[Float32, DEFAULT_BUS_COUNT](fill=Float32(-100.0))
 
 comptime _RECONNECT_IDLE: Int64 = 0
 comptime _RECONNECT_REQUESTED: Int64 = 1
@@ -1563,6 +2068,10 @@ comptime _RETIRE_BOX_STEM: UInt32 = 4
 comptime _RETIRE_BOX_TRANSITION: UInt32 = 5
 comptime _RETIRE_BOX_ATTEN: UInt32 = 6
 comptime _RETIRE_BOX_CONV_IR: UInt32 = 7
+comptime _RETIRE_BOX_NUPOLA_IR: UInt32 = 8
+comptime _RETIRE_BOX_MIX_GRAPH: UInt32 = 9
+comptime _RETIRE_BOX_MIX_SNAPSHOT: UInt32 = 10
+comptime _RETIRE_BOX_FX_SLOT: UInt32 = 11
 
 
 struct _StemTransitionPayload(Movable):
@@ -1738,8 +2247,24 @@ struct AudioRtEngine(Movable):
     var telem_high_band_local: Float32
     var telem_rms_local: Float32
     var telem_peak_local: Float32
+    var telem_true_peak_dbtp_local: Float32
+    var telem_spectral_centroid_local: Float32
+    var telem_band_energies_local: Array[Float32, 8]
+    var telem_fft_re: List[Float32]
+    var telem_fft_im: List[Float32]
     var telem_fallback_beat_idx: Int
     var telem_sample_clock: Int64
+    var rt_sample_frame: Int64
+    var mix_graph_version: UInt64
+    var portal_openness_local: Float32
+    var cycles_swing_local: Float32
+    # Equal-power MixSnapshot transition state (zero RT allocations)
+    var snap_active: Bool
+    var snap_elapsed_frames: Int
+    var snap_total_frames: Int
+    var snap_start_gains: List[Float32]
+    var snap_target_gains: List[Float32]
+    var snap_target_mutes: List[Bool]
 
     var dc_enabled: Bool
     var dc_x_l: Float32
@@ -1759,6 +2284,7 @@ struct AudioRtEngine(Movable):
     var active_physical_local: Int
 
     var telemetry_atomic: Int
+    var liveness_atomic: Int
     var running_atomic: Int
 
     var pulse: PulseClient
@@ -1911,8 +2437,23 @@ struct AudioRtEngine(Movable):
         self.telem_high_band_local = 0.0
         self.telem_rms_local = 0.0
         self.telem_peak_local = 0.0
+        self.telem_true_peak_dbtp_local = -100.0
+        self.telem_spectral_centroid_local = 0.0
+        self.telem_band_energies_local = Array[Float32, 8](fill=Float32(0.0))
+        self.telem_fft_re = List[Float32](length=256, fill=Float32(0.0))
+        self.telem_fft_im = List[Float32](length=256, fill=Float32(0.0))
         self.telem_fallback_beat_idx = -1
         self.telem_sample_clock = 0
+        self.rt_sample_frame = 0
+        self.mix_graph_version = 1
+        self.portal_openness_local = 1.0
+        self.cycles_swing_local = 0.0
+        self.snap_active = False
+        self.snap_elapsed_frames = 0
+        self.snap_total_frames = 0
+        self.snap_start_gains = List[Float32](length=MAX_AUDIO_BUSES, fill=Float32(1.0))
+        self.snap_target_gains = List[Float32](length=MAX_AUDIO_BUSES, fill=Float32(1.0))
+        self.snap_target_mutes = List[Bool](length=MAX_AUDIO_BUSES, fill=False)
 
         self.dc_enabled = True
         self.dc_x_l = 0.0
@@ -1933,6 +2474,9 @@ struct AudioRtEngine(Movable):
 
         self.telemetry_atomic = external_call["calloc", Int](
             Int(1), _TELEM_SLAB_BYTES
+        )
+        self.liveness_atomic = external_call["calloc", Int](
+            Int(1), _LIVENESS_SLAB_BYTES
         )
         self.running_atomic = external_call["calloc", Int](Int(1), 64)
 
@@ -2058,6 +2602,68 @@ struct AudioRtEngine(Movable):
         self._telem_ptr(_TELEM_ACTIVE_RT60)[unsafe_offset=0].store(
             Int64(bitcast[DType.uint32](self.active_rt60_local))
         )
+        self._telem_ptr(_TELEM_RT_SAMPLE_FRAME)[unsafe_offset=0].store(
+            self.rt_sample_frame
+        )
+        self._telem_ptr(_TELEM_SAMPLE_RATE)[unsafe_offset=0].store(
+            Int64(self.sample_rate)
+        )
+        self._telem_ptr(_TELEM_TRUE_PEAK_DBTP)[unsafe_offset=0].store(
+            Int64(bitcast[DType.uint32](self.telem_true_peak_dbtp_local))
+        )
+        self._telem_ptr(_TELEM_SPECTRAL_CENTROID)[unsafe_offset=0].store(
+            Int64(bitcast[DType.uint32](self.telem_spectral_centroid_local))
+        )
+        for bi in range(8):
+            self._telem_ptr(_TELEM_BAND0 + bi * 8)[unsafe_offset=0].store(
+                Int64(bitcast[DType.uint32](self.telem_band_energies_local[bi]))
+            )
+        var nb_pub = min(DEFAULT_BUS_COUNT, len(self.buses))
+        for b in range(nb_pub):
+            self._telem_ptr(_TELEM_BUS_PEAK0 + b * 8)[unsafe_offset=0].store(
+                Int64(bitcast[DType.uint32](self.buses[b].last_peak))
+            )
+            self._telem_ptr(_TELEM_BUS_RMS0 + b * 8)[unsafe_offset=0].store(
+                Int64(bitcast[DType.uint32](self.buses[b].last_rms_db))
+            )
+        for z in range(AUX_REVERB_ZONES):
+            self._telem_ptr(_TELEM_REVERB_FB0 + z * 8)[unsafe_offset=0].store(
+                Int64(bitcast[DType.uint32](self.reverb_zones[z].feedback))
+            )
+            self._telem_ptr(_TELEM_REVERB_DAMP0 + z * 8)[unsafe_offset=0].store(
+                Int64(bitcast[DType.uint32](self.reverb_zones[z].damp))
+            )
+            self._telem_ptr(_TELEM_REVERB_WET0 + z * 8)[unsafe_offset=0].store(
+                Int64(bitcast[DType.uint32](self.aux_gains[z]))
+            )
+        self._telem_ptr(_TELEM_SWING)[unsafe_offset=0].store(
+            Int64(bitcast[DType.uint32](self.cycles_swing_local))
+        )
+        self._telem_ptr(_TELEM_PORTAL_OPENNESS)[unsafe_offset=0].store(
+            Int64(bitcast[DType.uint32](self.portal_openness_local))
+        )
+        self._telem_ptr(_TELEM_CONVOLVER_WET)[unsafe_offset=0].store(
+            Int64(bitcast[DType.uint32](self.convolver.wet_mix))
+        )
+        self._telem_ptr(_TELEM_MIX_GRAPH_VERSION)[unsafe_offset=0].store(
+            Int64(self.mix_graph_version)
+        )
+
+    @always_inline
+    def _liveness_ptr(self, slot: Int) -> Pointer[Atomic[Int64], MutAnyOrigin]:
+        return Pointer[Atomic[Int64], MutAnyOrigin](
+            unsafe_from_address=self.liveness_atomic + slot * 8
+        )
+
+    def _publish_liveness(self):
+        """Publishes atomic per-slot `(active << 32) | generation` so main-thread `allocate_handle`
+        and `is_playing` never read unsynchronized mutable `AudioRtEngine` memory."""
+        if self.liveness_atomic == 0:
+            return
+        for s in range(MAX_LOGICAL_EMITTERS):
+            var act = Int64(1) if self.emitters[s].active else Int64(0)
+            var packed = (act << Int64(32)) | Int64(self.emitters[s].generation)
+            self._liveness_ptr(s)[unsafe_offset=0].store(packed)
 
     def rebuild_topology(mut self):
         """Computes topological post-order of `AudioBus` DAG using pre-allocated scratch (zero RT allocs)."""
@@ -2146,6 +2752,30 @@ struct AudioRtEngine(Movable):
         elif rcmd.kind == _RETIRE_BOX_CONV_IR:
             _heap_box_free[PrebakedConvolutionIr](
                 Pointer[PrebakedConvolutionIr, MutAnyOrigin](
+                    unsafe_from_address=ptr_addr
+                )
+            )
+        elif rcmd.kind == _RETIRE_BOX_NUPOLA_IR:
+            _heap_box_free[PrebakedNupolaIr](
+                Pointer[PrebakedNupolaIr, MutAnyOrigin](
+                    unsafe_from_address=ptr_addr
+                )
+            )
+        elif rcmd.kind == _RETIRE_BOX_MIX_GRAPH:
+            _heap_box_free[MixGraph](
+                Pointer[MixGraph, MutAnyOrigin](
+                    unsafe_from_address=ptr_addr
+                )
+            )
+        elif rcmd.kind == _RETIRE_BOX_MIX_SNAPSHOT:
+            _heap_box_free[MixSnapshot](
+                Pointer[MixSnapshot, MutAnyOrigin](
+                    unsafe_from_address=ptr_addr
+                )
+            )
+        elif rcmd.kind == _RETIRE_BOX_FX_SLOT:
+            _heap_box_free[DspEffectSlot](
+                Pointer[DspEffectSlot, MutAnyOrigin](
                     unsafe_from_address=ptr_addr
                 )
             )
@@ -2411,6 +3041,10 @@ struct AudioRtEngine(Movable):
                     em.rtpc_gain = 1.0
                     em.rtpc_pitch = 1.0
                     em.user_cutoff_hz = CLEAR_CUTOFF_HZ
+                    em.start_sample_frame = cmd.target_sample_frame()
+                    em.live_pcm_frac = 0.0
+                    em.live_pcm_prev = 0.0
+                    em.live_pcm_cur = 0.0
                     em.stream_ch = -1
                     if (cmd.flags & AFLAG_STREAM) != 0 and self.stream_ctrl_addr != 0:
                         var sch = Int((cmd.flags >> 8) & 0xFF)
@@ -2727,6 +3361,103 @@ struct AudioRtEngine(Movable):
                 var z = Int(cmd.slot)
                 if z >= 0 and z < AUX_REVERB_ZONES:
                     self.convolver_zone = z
+            elif k == ACMD_INSTALL_NUPOLA_IR:
+                var ptr_addr = _unpack_ptr_from_cmd(cmd)
+                if ptr_addr != 0:
+                    var p = Pointer[PrebakedNupolaIr, MutAnyOrigin](
+                        unsafe_from_address=ptr_addr
+                    )
+                    var pre = _heap_box_take_nofree[PrebakedNupolaIr](p)
+                    self.convolver.swap_prebaked_nupola_ir(pre)
+                    self.convolver_enabled = self.convolver.has_ir()
+                    _heap_box_put[PrebakedNupolaIr](p, pre^)
+                    self._retire_ptr(_RETIRE_BOX_NUPOLA_IR, ptr_addr)
+            elif k == ACMD_SWAP_MIX_GRAPH:
+                var ptr_addr = _unpack_ptr_from_cmd(cmd)
+                if ptr_addr != 0:
+                    var p = Pointer[MixGraph, MutAnyOrigin](
+                        unsafe_from_address=ptr_addr
+                    )
+                    var mg = _heap_box_take_nofree[MixGraph](p)
+                    self.mix_graph_version = mg.version
+                    for ni in range(len(mg.nodes)):
+                        var bid = mg.nodes[ni].bus_id
+                        if bid >= 0 and bid < len(self.buses):
+                            self.buses[bid].parent_bus = mg.nodes[ni].parent_bus
+                            self.buses[bid].gain = max(Float32(0.0), mg.nodes[ni].gain)
+                            self.buses[bid].muted = mg.nodes[ni].muted
+                            swap(self.buses[bid].effect_slots, mg.nodes[ni].effect_slots)
+                            swap(self.buses[bid].sends, mg.nodes[ni].sends)
+                    self.rebuild_topology()
+                    _heap_box_put[MixGraph](p, mg^)
+                    self._retire_ptr(_RETIRE_BOX_MIX_GRAPH, ptr_addr)
+            elif k == ACMD_APPLY_MIX_SNAPSHOT:
+                var ptr_addr = _unpack_ptr_from_cmd(cmd)
+                if ptr_addr != 0:
+                    var p = Pointer[MixSnapshot, MutAnyOrigin](
+                        unsafe_from_address=ptr_addr
+                    )
+                    var snap = _heap_box_take_nofree[MixSnapshot](p)
+                    var nb = min(len(self.buses), len(snap.bus_gains))
+                    var tot_f = Int(snap.transition_sec * self.sr_f)
+                    if tot_f <= 0:
+                        self.snap_active = False
+                        for b in range(nb):
+                            self.buses[b].gain = snap.bus_gains[b]
+                            self.buses[b].muted = snap.bus_mutes[b]
+                    else:
+                        self.snap_active = True
+                        self.snap_elapsed_frames = 0
+                        self.snap_total_frames = tot_f
+                        for b in range(len(self.buses)):
+                            self.snap_start_gains[b] = self.buses[b].gain
+                            if b < nb:
+                                self.snap_target_gains[b] = snap.bus_gains[b]
+                                self.snap_target_mutes[b] = snap.bus_mutes[b]
+                            else:
+                                self.snap_target_gains[b] = self.buses[b].gain
+                                self.snap_target_mutes[b] = self.buses[b].muted
+                    _heap_box_put[MixSnapshot](p, snap^)
+                    self._retire_ptr(_RETIRE_BOX_MIX_SNAPSHOT, ptr_addr)
+            elif k == ACMD_CONFIG_BUS_FX:
+                var ptr_addr = _unpack_ptr_from_cmd(cmd)
+                if ptr_addr != 0:
+                    var p = Pointer[DspEffectSlot, MutAnyOrigin](
+                        unsafe_from_address=ptr_addr
+                    )
+                    var fx = _heap_box_take_nofree[DspEffectSlot](p)
+                    var b = Int(cmd.bus_id)
+                    var slot_i = Int(cmd.slot)
+                    if b >= 0 and b < len(self.buses):
+                        if slot_i < 0:
+                            if len(self.buses[b].effect_slots) < MAX_BUS_FX_SLOTS:
+                                self.buses[b].effect_slots.append(fx^)
+                                self._retire_ptr(_RETIRE_RAW_PTR, ptr_addr)
+                                continue
+                        elif slot_i < len(self.buses[b].effect_slots):
+                            swap(self.buses[b].effect_slots[slot_i], fx)
+                    _heap_box_put[DspEffectSlot](p, fx^)
+                    self._retire_ptr(_RETIRE_BOX_FX_SLOT, ptr_addr)
+            elif k == ACMD_SET_BUS_SEND:
+                var b = Int(cmd.bus_id)
+                var dst_b = Int(cmd.slot)
+                var sg = max(Float32(0.0), cmd.p0) if isfinite(cmd.p0) else Float32(0.0)
+                var pre_f = (cmd.flags & UInt32(1)) != 0
+                if b >= 0 and b < len(self.buses) and dst_b >= 0 and dst_b < len(self.buses) and dst_b != b:
+                    var updated = False
+                    for si in range(len(self.buses[b].sends)):
+                        if self.buses[b].sends[si].target_bus == dst_b and self.buses[b].sends[si].pre_fader == pre_f:
+                            self.buses[b].sends[si].gain = sg
+                            updated = True
+                            break
+                    if not updated and len(self.buses[b].sends) < MAX_BUS_SENDS:
+                        self.buses[b].sends.append(MixSend(dst_b, sg, pre_f))
+            elif k == ACMD_SET_PORTAL_OPENNESS:
+                if isfinite(cmd.p0):
+                    self.portal_openness_local = max(Float32(0.0), min(Float32(1.0), cmd.p0))
+            elif k == ACMD_SET_CYCLES_SWING:
+                if isfinite(cmd.p0):
+                    self.cycles_swing_local = max(Float32(0.0), min(Float32(0.5), cmd.p0))
             elif k == ACMD_STOP_ALL and cmd.p0 > Float32(1.0e-4) and isfinite(cmd.p0):
                 var rate = Float32(1.0) / max(Float32(1.0), cmd.p0 * self.sr_f)
                 for i in range(MAX_LOGICAL_EMITTERS):
@@ -2742,6 +3473,7 @@ struct AudioRtEngine(Movable):
                 self.active_physical_local = 0
                 self._telem_ptr(_TELEM_LOGICAL)[unsafe_offset=0].store(0)
                 self._telem_ptr(_TELEM_PHYSICAL)[unsafe_offset=0].store(0)
+        self._publish_liveness()
 
     def _free_unconsumed_ring_payloads(mut self):
         var cmd = AudioCmd()
@@ -2785,6 +3517,30 @@ struct AudioRtEngine(Movable):
                         unsafe_from_address=ptr_addr
                     )
                 )
+            elif cmd.kind == ACMD_INSTALL_NUPOLA_IR:
+                _heap_box_free[PrebakedNupolaIr](
+                    Pointer[PrebakedNupolaIr, MutAnyOrigin](
+                        unsafe_from_address=ptr_addr
+                    )
+                )
+            elif cmd.kind == ACMD_SWAP_MIX_GRAPH:
+                _heap_box_free[MixGraph](
+                    Pointer[MixGraph, MutAnyOrigin](
+                        unsafe_from_address=ptr_addr
+                    )
+                )
+            elif cmd.kind == ACMD_APPLY_MIX_SNAPSHOT:
+                _heap_box_free[MixSnapshot](
+                    Pointer[MixSnapshot, MutAnyOrigin](
+                        unsafe_from_address=ptr_addr
+                    )
+                )
+            elif cmd.kind == ACMD_CONFIG_BUS_FX:
+                _heap_box_free[DspEffectSlot](
+                    Pointer[DspEffectSlot, MutAnyOrigin](
+                        unsafe_from_address=ptr_addr
+                    )
+                )
 
     def destroy_engine_allocations(mut self):
         self._free_unconsumed_ring_payloads()
@@ -2803,6 +3559,9 @@ struct AudioRtEngine(Movable):
         if self.telemetry_atomic != 0:
             external_call["free", NoneType](self.telemetry_atomic)
             self.telemetry_atomic = 0
+        if self.liveness_atomic != 0:
+            external_call["free", NoneType](self.liveness_atomic)
+            self.liveness_atomic = 0
         if self.running_atomic != 0:
             external_call["free", NoneType](self.running_atomic)
             self.running_atomic = 0
@@ -2944,30 +3703,38 @@ struct AudioRtEngine(Movable):
 
     @staticmethod
     @always_inline
-    def _stream_at(ring: Int, wp: Int, total: Int, looping: Bool, idx: Int, lr: Int) -> Float32:
+    def _stream_at(ring: Int, wp: Int, total: Int, looping: Bool, idx: Int, lr: Int, ring_ch: Int = 2) -> Float32:
         if ring == 0 or idx < 0 or idx >= wp or idx < wp - STREAM_RING_FRAMES:
             return 0.0
         if not looping and idx >= total:
             return 0.0
-        return Pointer[Float32, MutAnyOrigin](unsafe_from_address=ring)[
-            unsafe_offset=(idx & STREAM_RING_MASK) * 2 + lr
-        ]
+        var rch = max(2, ring_ch)
+        var ptr = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ring)
+        var base = (idx & STREAM_RING_MASK) * rch
+        if rch <= 2:
+            return ptr[unsafe_offset=base + lr]
+        if rch == 4:
+            return ptr[unsafe_offset=base + lr] + ptr[unsafe_offset=base + 2 + lr] * Float32(0.70710678)
+        var fl_or_fr = ptr[unsafe_offset=base + (0 if lr == 0 else 2)]
+        var center = ptr[unsafe_offset=base + 1] * Float32(0.70710678)
+        var rear = ptr[unsafe_offset=base + (3 if lr == 0 else 4)] * Float32(0.70710678)
+        return (fl_or_fr + center + rear) * Float32(0.70710678)
 
     @staticmethod
     @always_inline
     def _sample_stream_hermite(
-        ring: Int, wp: Int, total: Int, looping: Bool, pos: Float64
+        ring: Int, wp: Int, total: Int, looping: Bool, pos: Float64, ring_ch: Int = 2
     ) -> Tuple[Float32, Float32]:
         var ipos = Int(floor(pos))
         var frac = Float32(pos - Float64(ipos))
-        var lm1 = Self._stream_at(ring, wp, total, looping, ipos - 1, 0)
-        var l0 = Self._stream_at(ring, wp, total, looping, ipos, 0)
-        var l1 = Self._stream_at(ring, wp, total, looping, ipos + 1, 0)
-        var l2 = Self._stream_at(ring, wp, total, looping, ipos + 2, 0)
-        var rm1 = Self._stream_at(ring, wp, total, looping, ipos - 1, 1)
-        var r0 = Self._stream_at(ring, wp, total, looping, ipos, 1)
-        var r1 = Self._stream_at(ring, wp, total, looping, ipos + 1, 1)
-        var r2 = Self._stream_at(ring, wp, total, looping, ipos + 2, 1)
+        var lm1 = Self._stream_at(ring, wp, total, looping, ipos - 1, 0, ring_ch)
+        var l0 = Self._stream_at(ring, wp, total, looping, ipos, 0, ring_ch)
+        var l1 = Self._stream_at(ring, wp, total, looping, ipos + 1, 0, ring_ch)
+        var l2 = Self._stream_at(ring, wp, total, looping, ipos + 2, 0, ring_ch)
+        var rm1 = Self._stream_at(ring, wp, total, looping, ipos - 1, 1, ring_ch)
+        var r0 = Self._stream_at(ring, wp, total, looping, ipos, 1, ring_ch)
+        var r1 = Self._stream_at(ring, wp, total, looping, ipos + 1, 1, ring_ch)
+        var r2 = Self._stream_at(ring, wp, total, looping, ipos + 2, 1, ring_ch)
         var lc1 = Float32(0.5) * (l1 - lm1)
         var lc2 = lm1 - Float32(2.5) * l0 + Float32(2.0) * l1 - Float32(0.5) * l2
         var lc3 = Float32(0.5) * (l2 - lm1) + Float32(1.5) * (l0 - l1)
@@ -3355,11 +4122,26 @@ struct AudioRtEngine(Movable):
             ref asset = self.rt_clips[em.asset_id]
             var bus_idx = max(0, min(n_buses - 1, em.bus_id))
             var is_stream = asset.kind == ASSET_KIND_STREAM and em.stream_ch >= 0 and s_ctrl != 0
+            var is_live_pcm = asset.kind == ASSET_KIND_LIVE_PCM and asset.live_pcm_ring_addr != 0
             var s_ring = 0
             var s_wp = 0
+            var s_rch = 2
             if is_stream:
                 s_ring = Int(stream_load(s_ctrl, em.stream_ch, _SC_RING))
                 s_wp = Int(stream_load(s_ctrl, em.stream_ch, _SC_WRITE))
+                s_rch = max(2, Int(stream_load(s_ctrl, em.stream_ch, _SC_RING_CH)))
+
+            # Sample-accurate RT clock scheduling: defer onset until exact `start_sample_frame`
+            var q_start_sf = self.rt_sample_frame
+            var q_end_sf = q_start_sf + Int64(n_frames)
+            if em.start_sample_frame >= q_end_sf:
+                continue
+            var f_onset = 0
+            if em.start_sample_frame > q_start_sf:
+                f_onset = Int(em.start_sample_frame - q_start_sf)
+                em.start_sample_frame = 0
+            elif em.start_sample_frame > 0:
+                em.start_sample_frame = 0
 
             # Click-free envelope: pause/resume ramps over PAUSE_FADE_FRAMES, stop over the fade time.
             var env = em.env_gain
@@ -3382,6 +4164,10 @@ struct AudioRtEngine(Movable):
 
             if em.spatial:
                 var eff_pos = em.virtual_pos if em.use_virtual_pos else em.pos
+                # Apply narrow-pillar obstruction_factor to direct dry path & HF cutoff while preserving diffuse reverb send
+                var obs = max(Float32(0.0), min(Float32(1.0), em.obstruction_factor))
+                var eff_occ_gain = em.occlusion_gain * (Float32(1.0) - obs * Float32(0.35))
+                var eff_occ_cut = em.occlusion_cutoff_hz * (Float32(1.0) - obs * Float32(0.45))
                 var hrtf = compute_woodworth_hrtf(
                     self.listener_pos,
                     self.listener_vel,
@@ -3392,8 +4178,8 @@ struct AudioRtEngine(Movable):
                     em.vel,
                     em.ref_dist,
                     em.max_dist,
-                    em.occlusion_gain,
-                    em.occlusion_cutoff_hz,
+                    eff_occ_gain,
+                    max(Float32(220.0), eff_occ_cut),
                     self.sr_f,
                     preset_att,
                 )
@@ -3402,7 +4188,8 @@ struct AudioRtEngine(Movable):
                 tgt_dl = hrtf.delay_l_samples
                 tgt_dr = hrtf.delay_r_samples
                 tgt_step *= Float64(hrtf.doppler_ratio)
-                tgt_rev = hrtf.reverb_send
+                # Obstruction diffracts around pillars into diffuse room reverb (keep reverb send alive)
+                tgt_rev = max(hrtf.reverb_send, obs * Float32(0.18))
                 self.voices[v].pinna_svf_l.set_params(
                     hrtf.cutoff_l_hz, 0.707, self.sr_f
                 )
@@ -3448,16 +4235,34 @@ struct AudioRtEngine(Movable):
                 var out_l = Float32(0.0)
                 var out_r = Float32(0.0)
 
+                if f < f_onset:
+                    gl += d_gl
+                    gr += d_gr
+                    dl += d_dl
+                    dr += d_dr
+                    stp += d_stp
+                    continue
+
                 var hold = env <= Float32(0.0) and env_tgt <= Float32(0.0) and not em.stopping
-                if (em.looping or pos < total_f) and not hold:
+                if (is_live_pcm or em.looping or pos < total_f) and not hold:
                     var raw_l: Float32
                     var raw_r: Float32
-                    if is_stream:
+                    if is_live_pcm:
+                        em.live_pcm_frac += stp
+                        while em.live_pcm_frac >= 1.0:
+                            em.live_pcm_frac -= 1.0
+                            em.live_pcm_prev = em.live_pcm_cur
+                            var popped = live_pcm_pop_sample(asset.live_pcm_ring_addr)
+                            em.live_pcm_cur = popped[1] if popped[0] else (em.live_pcm_prev * Float32(0.85))
+                        var frac32 = Float32(em.live_pcm_frac)
+                        raw_l = em.live_pcm_prev + (em.live_pcm_cur - em.live_pcm_prev) * frac32
+                        raw_r = raw_l
+                    elif is_stream:
                         var ip = Int(floor(pos)) + 2
                         if ip >= s_wp and (em.looping or ip < asset.total_frames):
                             self.stream_underruns_local += 1
                         var sr3 = Self._sample_stream_hermite(
-                            s_ring, s_wp, asset.total_frames, em.looping, pos
+                            s_ring, s_wp, asset.total_frames, em.looping, pos, s_rch
                         )
                         raw_l = sr3[0]
                         raw_r = sr3[1]
@@ -3574,7 +4379,7 @@ struct AudioRtEngine(Movable):
             em.env_gain = env
             if is_stream:
                 stream_publish_read(s_ctrl, em.stream_ch, pos)
-            if not em.looping and pos >= total_f:
+            if not is_live_pcm and not em.looping and pos >= total_f:
                 em.active = False
                 self.voices[v].active = False
             elif em.stopping and env <= Float32(0.0):
@@ -3649,9 +4454,39 @@ struct AudioRtEngine(Movable):
                     self.foa_bus, self.buses[amb_bus].buf_lr, n_frames, additive=True
                 )
 
+        # Advance equal-power MixSnapshot bus transition (cos/sin curve)
+        if self.snap_active:
+            self.snap_elapsed_frames += n_frames
+            var u = min(Float32(1.0), Float32(self.snap_elapsed_frames) / Float32(max(1, self.snap_total_frames)))
+            var ang = u * Float32(DSP_PI) * Float32(0.5)
+            var w_old = cos(ang)
+            var w_new = sin(ang)
+            var eq_norm = Float32(1.0) / max(Float32(0.7071), w_old + w_new)
+            for b in range(len(self.buses)):
+                var g0 = self.snap_start_gains[b]
+                var g1 = self.snap_target_gains[b]
+                # Equal-power crossfade preserves perceived loudness across transitions
+                self.buses[b].gain = (g0 * w_old + g1 * w_new) * (Float32(1.0) if abs(g0 - g1) < Float32(1.0e-4) else eq_norm)
+                if u >= Float32(1.0):
+                    self.buses[b].gain = g1
+                    self.buses[b].muted = self.snap_target_mutes[b]
+            if u >= Float32(1.0):
+                self.snap_active = False
+
         var eq_active_eps = Float32(1.0e-5)
         for po_i in range(len(self.post_order)):
             var b = self.post_order[po_i]
+            # Pre-fader bus-to-bus MixGraph sends (SIMD4 vectorized)
+            for si in range(len(self.buses[b].sends)):
+                var snd = self.buses[b].sends[si]
+                if snd.pre_fader and snd.gain > Float32(1.0e-5) and snd.target_bus >= 0 and snd.target_bus < n_buses and snd.target_bus != b:
+                    _simd4_mix_add_scaled_ptr(
+                        Int(self.buses[snd.target_bus].buf_lr.unsafe_ptr()),
+                        Int(self.buses[b].buf_lr.unsafe_ptr()),
+                        n_frames * 2,
+                        snd.gain,
+                    )
+
             if b == BUS_MASTER:
                 var rev_slew = self.reverb_slew_coeff
                 for z in range(AUX_REVERB_ZONES):
@@ -3798,6 +4633,22 @@ struct AudioRtEngine(Movable):
                 if pk > peak_b:
                     peak_b = pk
 
+            # Execute modular DspEffectSlot insert rack attached to this MixNode / AudioBus
+            if len(self.buses[b].effect_slots) > 0:
+                for fx_i in range(len(self.buses[b].effect_slots)):
+                    if self.buses[b].effect_slots[fx_i].enabled:
+                        self.buses[b].effect_slots[fx_i].process_block(self.buses[b].buf_lr, n_frames, self.sr_f)
+                # Re-measure post-FX peak/RMS for accurate bus meters & sidechains
+                sum_sq = Float32(0.0)
+                peak_b = Float32(0.0)
+                for f in range(n_frames):
+                    var xl = self.buses[b].buf_lr[f * 2]
+                    var xr = self.buses[b].buf_lr[f * 2 + 1]
+                    sum_sq += Float32(0.5) * (xl * xl + xr * xr)
+                    var pk = max(abs(xl), abs(xr))
+                    if pk > peak_b:
+                        peak_b = pk
+
             var mean_sq = sum_sq * inv_frames
             self.buses[b].last_rms_db = (
                 Float32(10.0 * log10(Float64(mean_sq)))
@@ -3805,6 +4656,17 @@ struct AudioRtEngine(Movable):
                 else Float32(-100.0)
             )
             self.buses[b].last_peak = peak_b
+
+            # Post-fader bus-to-bus MixGraph sends (SIMD4 vectorized)
+            for si in range(len(self.buses[b].sends)):
+                var snd = self.buses[b].sends[si]
+                if not snd.pre_fader and snd.gain > Float32(1.0e-5) and snd.target_bus >= 0 and snd.target_bus < n_buses and snd.target_bus != b:
+                    _simd4_mix_add_scaled_ptr(
+                        Int(self.buses[snd.target_bus].buf_lr.unsafe_ptr()),
+                        Int(self.buses[b].buf_lr.unsafe_ptr()),
+                        n_frames * 2,
+                        snd.gain,
+                    )
 
             if b != BUS_MASTER:
                 for z in range(AUX_REVERB_ZONES):
@@ -3821,8 +4683,12 @@ struct AudioRtEngine(Movable):
 
                 var parent = self.buses[b].parent_bus
                 if parent >= 0 and parent < n_buses:
-                    for i in range(n_frames * 2):
-                        self.buses[parent].buf_lr[i] += self.buses[b].buf_lr[i]
+                    _simd4_mix_add_scaled_ptr(
+                        Int(self.buses[parent].buf_lr.unsafe_ptr()),
+                        Int(self.buses[b].buf_lr.unsafe_ptr()),
+                        n_frames * 2,
+                        Float32(1.0),
+                    )
 
         var dc_r = Float32(0.9995)
         var sub_sq = Float32(0.0)
@@ -3885,8 +4751,52 @@ struct AudioRtEngine(Movable):
         self.telem_high_band_local = max(q_high, self.telem_high_band_local * Float32(0.75) + q_high * Float32(0.25))
         self.telem_rms_local = self.telem_rms_local * Float32(0.6) + q_rms * Float32(0.4)
         self.telem_peak_local = max(master_pk, self.telem_peak_local * Float32(0.72))
+        self.telem_true_peak_dbtp_local = (
+            Float32(20.0 * log10(Float64(self.telem_peak_local)))
+            if self.telem_peak_local > Float32(1.0e-5)
+            else Float32(-100.0)
+        )
+
+        # Live zero-alloc 256-pt Hann FFT for 8-band spectrum + spectral centroid telemetry mirror
+        var fft_n = 256
+        var fft_copy = min(fft_n, n_frames)
+        var two_pi_n = Float32(2.0) * Float32(DSP_PI) / Float32(fft_n)
+        for k in range(fft_copy):
+            var mono = Float32(0.5) * (out_lr[k * 2] + out_lr[k * 2 + 1])
+            var hann = Float32(0.5) * (Float32(1.0) - cos(two_pi_n * Float32(k)))
+            self.telem_fft_re[k] = mono * hann
+            self.telem_fft_im[k] = Float32(0.0)
+        for k in range(fft_copy, fft_n):
+            self.telem_fft_re[k] = Float32(0.0)
+            self.telem_fft_im[k] = Float32(0.0)
+        fft_radix2(self.telem_fft_re, self.telem_fft_im, False)
+        var bin_hz = self.sr_f / Float32(fft_n)
+        var inv_fft = Float32(1.0) / Float32(fft_n)
+        var b_pow = Array[Float32, 8](fill=Float32(0.0))
+        var mag_sum = Float32(0.0)
+        var hz_sum = Float32(0.0)
+        var edges = Array[Float32, 9](fill=Float32(20000.0))
+        edges[0] = 20.0; edges[1] = 60.0; edges[2] = 250.0; edges[3] = 500.0
+        edges[4] = 2000.0; edges[5] = 4000.0; edges[6] = 6000.0; edges[7] = 12000.0; edges[8] = 24000.0
+        for b_i in range(1, fft_n // 2):
+            var re = self.telem_fft_re[b_i]
+            var im = self.telem_fft_im[b_i]
+            var mag = sqrt(re * re + im * im) * inv_fft
+            var hz = Float32(b_i) * bin_hz
+            mag_sum += mag
+            hz_sum += mag * hz
+            for bi in range(8):
+                if hz >= edges[bi] and hz < edges[bi + 1]:
+                    b_pow[bi] += mag * mag
+                    break
+        if mag_sum > Float32(1.0e-7):
+            self.telem_spectral_centroid_local = hz_sum / mag_sum
+        for bi in range(8):
+            var lv = min(Float32(1.0), sqrt(b_pow[bi]) * Float32(12.0))
+            self.telem_band_energies_local[bi] = max(lv, self.telem_band_energies_local[bi] * Float32(0.76) + lv * Float32(0.24))
 
         self.telem_sample_clock += Int64(n_frames)
+        self.rt_sample_frame += Int64(n_frames)
         var found_stem = False
         var max_kick = Float32(0.0)
         var max_snare = Float32(0.0)
@@ -3934,6 +4844,7 @@ struct AudioRtEngine(Movable):
 
         self._release_dead_streams()
         self.quantums_rendered_local += 1
+        self._publish_liveness()
         self._publish_telemetry()
 
     def _publish_backend(self):
@@ -4337,6 +5248,7 @@ struct AudioServer(Resource, Movable):
     var stream_archive_fds: Dict[String, Int]
     var stream_channel_assets: List[Int]
     var caller_next_atten_id: Int
+    var live_pcm_rings: List[Int]
 
     def __init__(
         out self,
@@ -4377,7 +5289,10 @@ struct AudioServer(Resource, Movable):
         self.stream_archive_fds = Dict[String, Int]()
         self.stream_channel_assets = List[Int](length=STREAM_MAX_CHANNELS, fill=-1)
         self.caller_next_atten_id = 0
+        self.live_pcm_rings = List[Int]()
         self._rt_core()[].stream_ctrl_addr = self._stream_pool()[].ctrl_addr
+        self._rt_core()[]._publish_liveness()
+        self._rt_core()[]._publish_telemetry()
 
     def __moveinit__(out self, deinit existing: Self):
         """Relocates ONLY the 8-byte `rt_core_addr` pointer and caller counters;
@@ -4408,6 +5323,7 @@ struct AudioServer(Resource, Movable):
         self.stream_archive_fds = existing.stream_archive_fds^
         self.stream_channel_assets = existing.stream_channel_assets^
         self.caller_next_atten_id = existing.caller_next_atten_id
+        self.live_pcm_rings = existing.live_pcm_rings^
 
     @always_inline
     def _rt_core(self) -> Pointer[AudioRtEngine, MutAnyOrigin]:
@@ -4435,6 +5351,8 @@ struct AudioServer(Resource, Movable):
             _heap_box_free[AudioStreamPool](sp)
         for fd in self.stream_archive_fds.values():
             close_fd(fd)
+        for i in range(len(self.live_pcm_rings)):
+            live_pcm_ring_free(self.live_pcm_rings[i])
 
     @always_inline
     def rt_engine_address(self) -> Int:
@@ -4544,11 +5462,29 @@ struct AudioServer(Resource, Movable):
         )
         return bitcast[DType.float32](bits)
 
+    @always_inline
+    def rt_sample_frame(self) -> Int64:
+        """Atomic RT sample frame counter (`AudioClock`) incremented by every rendered quantum."""
+        if self.rt_core_addr == 0:
+            return Int64(0)
+        return self._rt_core()[]._telem_ptr(_TELEM_RT_SAMPLE_FRAME)[unsafe_offset=0].load()
+
+    @always_inline
+    def audio_clock(self) -> AudioClockSnapshot:
+        """Lock-free snapshot of the RT audio timeline `(rt_sample_frame, sample_rate, time_seconds)`."""
+        return AudioClockSnapshot(self.rt_sample_frame(), self.sample_rate)
+
+    @always_inline
+    def mix_graph_version(self) -> UInt64:
+        if self.rt_core_addr == 0:
+            return 0
+        return UInt64(self._rt_core()[]._telem_ptr(_TELEM_MIX_GRAPH_VERSION)[unsafe_offset=0].load())
+
     def reactive_telemetry(self) -> AudioReactiveTelemetry:
-        """Reads a lock-free beat-sync, spectral band, drum envelope & LUFS telemetry snapshot."""
+        """Reads a lock-free beat-sync, 8-band FFT spectrum, per-bus meter, drum envelope & LUFS snapshot."""
         var out = AudioReactiveTelemetry()
         if self.rt_core_addr == 0:
-            return out
+            return out^
         out.bpm_phase = self._read_telem_f32(_TELEM_BPM_PHASE, 0.0)
         out.cycle_phase = self._read_telem_f32(_TELEM_CYCLE_PHASE, 0.0)
         out.beat_pulse = self._read_telem_f32(_TELEM_BEAT_PULSE, 0.0)
@@ -4566,7 +5502,15 @@ struct AudioServer(Resource, Movable):
         out.momentary_lufs = self.momentary_lufs()
         out.integrated_lufs = self.integrated_lufs()
         out.active_rt60_sec = self._read_telem_f32(_TELEM_ACTIVE_RT60, 0.18)
-        return out
+        out.rt_sample_frame = self.rt_sample_frame()
+        out.true_peak_dbtp = self._read_telem_f32(_TELEM_TRUE_PEAK_DBTP, -100.0)
+        out.spectral_centroid_hz = self._read_telem_f32(_TELEM_SPECTRAL_CENTROID, 0.0)
+        for bi in range(8):
+            out.band_energies[bi] = self._read_telem_f32(_TELEM_BAND0 + bi * 8, 0.0)
+        for b in range(DEFAULT_BUS_COUNT):
+            out.bus_peaks[b] = self._read_telem_f32(_TELEM_BUS_PEAK0 + b * 8, 0.0)
+            out.bus_rms_db[b] = self._read_telem_f32(_TELEM_BUS_RMS0 + b * 8, -100.0)
+        return out^
 
     def set_room_probe(
         self,
@@ -4607,12 +5551,15 @@ struct AudioServer(Resource, Movable):
         )
 
     def reverb_zone_params(self, zone: Int) -> Tuple[Float32, Float32, Float32]:
-        """Snapshot of live smoothed `(feedback, damp, wet_gain)` for aux zone `zone`."""
+        """Lock-free atomic mirror snapshot of smoothed `(feedback, damp, wet_gain)` for aux zone `zone`."""
         if self.rt_core_addr == 0:
             return (Float32(0.0), Float32(0.0), Float32(0.0))
         var z = max(0, min(AUX_REVERB_ZONES - 1, zone))
-        ref core = self._rt_core()[]
-        return (core.reverb_zones[z].feedback, core.reverb_zones[z].damp, core.aux_gains[z])
+        return (
+            self._read_telem_f32(_TELEM_REVERB_FB0 + z * 8, 0.0),
+            self._read_telem_f32(_TELEM_REVERB_DAMP0 + z * 8, 0.0),
+            self._read_telem_f32(_TELEM_REVERB_WET0 + z * 8, 0.0),
+        )
 
     def set_cycles_ctrl(self, stem_idx: Int, ctrl_slot: Int, value: Float32) -> Bool:
         """Updates a lock-free reactive control float (`ctrl_slot` in `0..15`) on a `CyclesStemNode`
@@ -4918,7 +5865,7 @@ struct AudioServer(Resource, Movable):
             var sid = self.register_stream_asset(path)
             if sid >= 0 or not (path.endswith(".ogg") or path.endswith(".oga")):
                 return sid
-            # Ogg Vorbis is not disk-streamable: fall back to a one-time in-memory decode.
+            # Fallback to in-memory decode only if the Vorbis stream header could not be probed.
         var cached = self.path_cache.get(path)
         if cached:
             return cached.value()
@@ -5102,8 +6049,10 @@ struct AudioServer(Resource, Movable):
                 chosen = s
                 break
             if has_rt:
-                ref em = self._rt_core()[].emitters[s]
-                if not em.active and em.generation == self.caller_slot_gen[s]:
+                var packed = self._rt_core()[]._liveness_ptr(s)[unsafe_offset=0].load()
+                var act = (packed >> Int64(32)) != 0
+                var rt_gen = UInt32(packed & Int64(0xFFFFFFFF))
+                if not act and rt_gen == self.caller_slot_gen[s]:
                     self.caller_slot_in_use[s] = False
                     chosen = s
                     break
@@ -5270,16 +6219,54 @@ struct AudioServer(Resource, Movable):
             return self._push_play(cmd, ch)
         return False
 
+    def play_2d_at(
+        mut self,
+        asset_id: Int,
+        target_sample_frame: Int64,
+        volume: Float32 = 1.0,
+        pitch: Float32 = 1.0,
+        pan: Float32 = 0.0,
+        bus_id: Int = BUS_SFX,
+        looping: Bool = False,
+        direct_stereo: Bool = True,
+        priority: Int = 2,
+    ) -> SoundHandle:
+        """Schedules a sample-accurate 2D voice to start on exact RT `target_sample_frame`."""
+        var eff_pri = max(1, min(255, priority if (bus_id != BUS_MUSIC or priority != 2) else 10))
+        var h = self.allocate_handle(looping=looping, priority=eff_pri)
+        var cmd = AudioCmd()
+        cmd.kind = ACMD_PLAY
+        cmd.flags = (
+            (AFLAG_LOOPING if looping else UInt32(0))
+            | (AFLAG_DIRECT_STEREO if direct_stereo else UInt32(0))
+            | AFLAG_HAS_PRIORITY
+            | ((UInt32(eff_pri) & AFLAG_PRIORITY_MASK) << AFLAG_PRIORITY_SHIFT)
+        )
+        cmd.slot = h.slot
+        cmd.generation = h.generation
+        cmd.asset_id = Int32(asset_id)
+        cmd.bus_id = Int32(bus_id)
+        cmd.p0 = pan
+        cmd.p6 = volume
+        cmd.p7 = pitch
+        if target_sample_frame > Int64(0):
+            cmd.set_target_sample_frame(target_sample_frame)
+        var sch = self._attach_stream(cmd, asset_id, h, looping)
+        _ = self._push_play(cmd, sch)
+        return h
+
     def is_playing(self, handle: SoundHandle) -> Bool:
-        """True while the voice exists (playing, paused or fading out). Lock-free snapshot read
-        of mixer state: exact offline, at most one quantum stale while the RT thread runs."""
+        """True while the voice exists (playing, paused or fading out). Strictly lock-free atomic
+        read of `VoiceLivenessMask` — never touches unsynchronized `AudioRtEngine` memory."""
         if not handle.is_valid() or self.rt_core_addr == 0:
             return False
         var s = Int(handle.slot)
         if s < 0 or s >= MAX_LOGICAL_EMITTERS:
             return False
-        ref em = self._rt_core()[].emitters[s]
-        return em.active and em.generation == handle.generation
+        var packed = self._rt_core()[]._liveness_ptr(s)[unsafe_offset=0].load()
+        var act = (packed >> Int64(32)) != 0
+        var rt_gen = UInt32(packed & Int64(0xFFFFFFFF))
+        return act and rt_gen == handle.generation
 
     def stop_sound(self, handle: SoundHandle, fade_seconds: Float32 = 0.0) -> Bool:
         """Stops a sound; `fade_seconds > 0` fades it out (linear) before releasing the voice."""
@@ -5606,19 +6593,145 @@ struct AudioServer(Resource, Movable):
         self._enqueue_guaranteed(cmd)
         return True
 
+    def install_nupola_convolver_ir(
+        mut self,
+        ir_l: List[Float32],
+        ir_r: List[Float32],
+        wet_mix: Float32 = 0.25,
+    ) -> Bool:
+        """Pre-bakes 1-4+ second stereo 3-tier NUPOLA partition spectra off-RT and swaps them
+        lock-free into `AudioRtEngine`'s equal-power `CrossfadingConvolver`."""
+        if self.rt_core_addr == 0:
+            return False
+        var pre = PrebakedNupolaIr.bake(ir_l, ir_r, 256, wet_mix)
+        var boxed = _heap_box_alloc[PrebakedNupolaIr](pre^)
+        var cmd = AudioCmd()
+        cmd.kind = ACMD_INSTALL_NUPOLA_IR
+        _pack_ptr_into_cmd(cmd, Int(boxed))
+        self._enqueue_guaranteed(cmd)
+        return True
+
+    def install_multiband_room_ir(
+        mut self,
+        acoustics: MultiBandRoomAcoustics,
+        wet_mix: Float32 = -1.0,
+        seed: Int = 9001,
+    ) -> Bool:
+        """Synthesizes a full-length 1-4 s 3-band stereo IR from `MultiBandRoomAcoustics` and installs
+        it lock-free via NUPOLA into `AudioRtEngine`'s `CrossfadingConvolver`."""
+        var sr = Float32(self.sample_rate)
+        var ir_pair = synthesize_multiband_room_ir(acoustics, sr, 192000, seed)
+        var wm = wet_mix if (isfinite(wet_mix) and wet_mix >= Float32(0.0)) else acoustics.wet_send
+        return self.install_nupola_convolver_ir(ir_pair[0], ir_pair[1], wm)
+
     def install_procedural_room_ir(
         mut self,
         rt60_sec: Float32,
         predelay_ms: Float32 = 12.0,
         wet_mix: Float32 = 0.25,
         seed: Int = 9001,
+        max_len_samples: Int = 96000,
     ) -> Bool:
-        """Synthesizes deterministic decorrelated stereo room IRs matching Sabine `RT60` and installs
-        them lock-free into `AudioRtEngine`'s `CrossfadingConvolver`."""
+        """Synthesizes full-length (1-4 s via NUPOLA) decorrelated stereo room IRs matching Sabine `RT60`
+        and installs them lock-free into `AudioRtEngine`'s `CrossfadingConvolver`."""
         var sr = Float32(self.sample_rate)
-        var ir_l = synthesize_procedural_room_ir(rt60_sec, predelay_ms, sr, 2048, seed)
-        var ir_r = synthesize_procedural_room_ir(rt60_sec, predelay_ms + Float32(1.7), sr, 2048, seed + 1337)
+        var cap = max(256, min(192000, max_len_samples))
+        var ir_l = synthesize_procedural_room_ir(rt60_sec, predelay_ms, sr, cap, seed)
+        var ir_r = synthesize_procedural_room_ir(rt60_sec, predelay_ms + Float32(1.7), sr, cap, seed + 1337)
+        if max(len(ir_l), len(ir_r)) > 4096:
+            return self.install_nupola_convolver_ir(ir_l, ir_r, wet_mix)
         return self.install_convolver_ir(ir_l, ir_r, wet_mix)
+
+    def install_mix_graph(mut self, var graph: MixGraph) -> Bool:
+        """Lock-free double-buffered `MixGraph` swap into `AudioRtEngine` (old graph retired to main thread)."""
+        if self.rt_core_addr == 0:
+            return False
+        var boxed = _heap_box_alloc[MixGraph](graph^)
+        var cmd = AudioCmd()
+        cmd.kind = ACMD_SWAP_MIX_GRAPH
+        _pack_ptr_into_cmd(cmd, Int(boxed))
+        self._enqueue_guaranteed(cmd)
+        return True
+
+    def apply_mix_snapshot(mut self, var snap: MixSnapshot) -> Bool:
+        """Applies a `MixSnapshot` with equal-power (`cos`/`sin`) smooth bus transitions."""
+        if self.rt_core_addr == 0:
+            return False
+        var boxed = _heap_box_alloc[MixSnapshot](snap^)
+        var cmd = AudioCmd()
+        cmd.kind = ACMD_APPLY_MIX_SNAPSHOT
+        _pack_ptr_into_cmd(cmd, Int(boxed))
+        self._enqueue_guaranteed(cmd)
+        return True
+
+    def add_bus_effect(mut self, bus_id: Int, var slot: DspEffectSlot, slot_index: Int = -1) -> Bool:
+        """Attaches or replaces a modular `DspEffectSlot` on `bus_id` lock-free."""
+        if self.rt_core_addr == 0 or bus_id < 0 or bus_id >= MAX_AUDIO_BUSES:
+            return False
+        var boxed = _heap_box_alloc[DspEffectSlot](slot^)
+        var cmd = AudioCmd()
+        cmd.kind = ACMD_CONFIG_BUS_FX
+        cmd.bus_id = Int32(bus_id)
+        cmd.slot = Int32(slot_index)
+        _pack_ptr_into_cmd(cmd, Int(boxed))
+        self._enqueue_guaranteed(cmd)
+        return True
+
+    def set_bus_send(self, src_bus: Int, dst_bus: Int, gain: Float32, pre_fader: Bool = False) -> Bool:
+        """Configures a pre-fader or post-fader SIMD4 bus-to-bus send."""
+        if self.rt_core_addr == 0 or src_bus < 0 or dst_bus < 0 or src_bus == dst_bus:
+            return False
+        var cmd = AudioCmd()
+        cmd.kind = ACMD_SET_BUS_SEND
+        cmd.bus_id = Int32(src_bus)
+        cmd.slot = Int32(dst_bus)
+        cmd.flags = UInt32(1) if pre_fader else UInt32(0)
+        cmd.p0 = max(Float32(0.0), gain) if isfinite(gain) else Float32(0.0)
+        return self._rt_core()[].cmd_ring.push(cmd)
+
+    def set_portal_openness(self, openness: Float32) -> Bool:
+        """Publishes acoustic portal openness `[0..1]` into `AudioRtEngine` telemetry & spatial routing."""
+        if self.rt_core_addr == 0:
+            return False
+        var cmd = AudioCmd()
+        cmd.kind = ACMD_SET_PORTAL_OPENNESS
+        cmd.p0 = max(Float32(0.0), min(Float32(1.0), openness if isfinite(openness) else Float32(1.0)))
+        return self._rt_core()[].cmd_ring.push(cmd)
+
+    def set_cycles_swing(self, swing: Float32) -> Bool:
+        """Publishes Cycles swing `[0..0.5]` into `AudioRtEngine` telemetry & live stems."""
+        if self.rt_core_addr == 0:
+            return False
+        var cmd = AudioCmd()
+        cmd.kind = ACMD_SET_CYCLES_SWING
+        cmd.p0 = max(Float32(0.0), min(Float32(0.5), swing if isfinite(swing) else Float32(0.0)))
+        return self._rt_core()[].cmd_ring.push(cmd)
+
+    def register_live_pcm_ring(mut self, sample_rate: Int = 16000) -> Tuple[Int, Int]:
+        """Registers a lock-free SPSC live-PCM mono stream asset (for `VoipPlugin` spatial talkers).
+        Returns `(asset_id, ring_addr)` where producer pushes float samples via `live_pcm_push`."""
+        if self.rt_core_addr == 0:
+            return (-1, 0)
+        var ring_addr = live_pcm_ring_alloc(sample_rate)
+        if ring_addr == 0:
+            return (-1, 0)
+        self.live_pcm_rings.append(ring_addr)
+        var aid = self.caller_next_asset_id
+        self.caller_next_asset_id += 1
+        var slot = AudioAssetSlot()
+        slot.valid = True
+        slot.kind = ASSET_KIND_LIVE_PCM
+        slot.channels = 1
+        slot.sample_rate = max(8000, sample_rate)
+        slot.total_frames = LIVE_PCM_RING_FRAMES
+        slot.live_pcm_ring_addr = ring_addr
+        var boxed = _heap_box_alloc[AudioAssetSlot](slot^)
+        var cmd = AudioCmd()
+        cmd.kind = CMD_INSTALL_CLIP
+        cmd.asset_id = Int32(aid)
+        _pack_ptr_into_cmd(cmd, Int(boxed))
+        self._enqueue_guaranteed(cmd)
+        return (aid, ring_addr)
 
     def set_convolver_enabled(self, enabled: Bool, wet_mix: Float32 = -1.0, zone: Int = -1) -> Bool:
         """Enables/disables `AudioRtEngine`'s UPOLA `CrossfadingConvolver` and optionally adjusts wet mix."""

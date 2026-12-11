@@ -13,7 +13,32 @@
     REVERB_DAMP: 6,
     PATTERN_ENABLED: 7,
     QOA_GAIN: 8,
+    WIND_SPEED: 9,
+    RAIN_INTENSITY: 10,
+    FOLIAGE_DENSITY: 11,
+    VEHICLE_RPM: 12,
+    VEHICLE_THROTTLE: 13,
+    VEHICLE_SLIP: 14,
+    FOA_GAIN: 15,
     CTRL_BASE: 16,
+    BUS_GAIN_BASE: 32,
+    BUS_MASTER_GAIN: 32,
+    BUS_SFX_GAIN: 33,
+    BUS_MUSIC_GAIN: 34,
+    BUS_VOICE_GAIN: 35,
+    BUS_AMBIENT_GAIN: 36,
+    BUS_UI_GAIN: 37,
+    SWING: 38,
+    PORTAL_OPENNESS: 39,
+  });
+
+  const FLINT_AUDIO_BUSES = Object.freeze({
+    MASTER: 0,
+    SFX: 1,
+    MUSIC: 2,
+    VOICE: 3,
+    AMBIENT: 4,
+    UI: 5,
   });
 
   const FLINT_AUDIO_VOICES = Object.freeze({
@@ -306,6 +331,15 @@ class FlintWasmAudioProcessor extends AudioWorkletProcessor {
           Number(cmd.rt60Sec ?? 1.0),
           Number(cmd.wet ?? 0.24)
         );
+      } else if (cmd.type === "set-bus") {
+        const busId = (cmd.busId | 0);
+        const gain = Number(cmd.gain ?? 1.0);
+        const muted = cmd.muted ? 1 : 0;
+        if (typeof this.wasm.flint_audio_set_bus === "function") {
+          this.wasm.flint_audio_set_bus(this.enginePtr, busId, gain, muted);
+        } else if (typeof this.wasm.flint_audio_set_param === "function" && busId >= 0 && busId < 6) {
+          this.wasm.flint_audio_set_param(this.enginePtr, 32 + busId, muted ? 0.0 : gain);
+        }
       } else if (cmd.type === "reset") {
         this.wasm.flint_audio_init(this.enginePtr, sampleRate);
       }
@@ -632,6 +666,10 @@ registerProcessor(${JSON.stringify(WORKLET_PROCESSOR_NAME)}, FlintWasmAudioProce
       sendOrQueue({ type: "set-room-rt60", rt60Sec, wet });
     }
 
+    function setBus(busId, gain = 1.0, muted = false) {
+      sendOrQueue({ type: "set-bus", busId: busId | 0, gain: Number(gain), muted: Boolean(muted) });
+    }
+
     function flushBatch(commands) {
       if (!Array.isArray(commands) || commands.length === 0) return;
       if (node && ready) {
@@ -702,12 +740,14 @@ registerProcessor(${JSON.stringify(WORKLET_PROCESSOR_NAME)}, FlintWasmAudioProce
 
     return {
       PARAMS: FLINT_AUDIO_PARAMS,
+      BUSES: FLINT_AUDIO_BUSES,
       VOICES: FLINT_AUDIO_VOICES,
       WORKLET_SOURCE,
       wake,
       loadWasm,
       noteOn,
       setParam,
+      setBus,
       feedQoa,
       clearPattern,
       addStep,
@@ -730,6 +770,7 @@ registerProcessor(${JSON.stringify(WORKLET_PROCESSOR_NAME)}, FlintWasmAudioProce
   root.FlintAudioWorklet = {
     createFlintAudioWorklet,
     FLINT_AUDIO_PARAMS,
+    FLINT_AUDIO_BUSES,
     FLINT_AUDIO_VOICES,
     WORKLET_PROCESSOR_NAME,
     WORKLET_SOURCE,

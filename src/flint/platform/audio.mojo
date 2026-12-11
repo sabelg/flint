@@ -6,10 +6,10 @@ loaded or linked. Failure to open or configure a device leaves the game silent.
 """
 from std.atomic import Atomic, Ordering
 from std.ffi import external_call, _Global
-from std.math import floor, cos, abs, isfinite, sqrt
+from std.math import floor, cos, sin, abs, isfinite, sqrt
 from flint.core.math import Vec3
 from flint.platform.os import read_bytes, close_fd, env_value
-from flint.platform.pulse import PulseClient
+from flint.platform.pulse import PulseClient, PulseCaptureClient
 from flint.platform.dsp import (
     StereoReverbFDN,
     compute_spatial_3d,
@@ -152,6 +152,7 @@ comptime SNDRV_PCM_IOCTL_PREPARE: UInt64 = 0x4140
 comptime SNDRV_PCM_IOCTL_DROP: UInt64 = 0x4143
 comptime SNDRV_PCM_IOCTL_RESUME: UInt64 = 0x4147
 comptime SNDRV_PCM_IOCTL_WRITEI_FRAMES: UInt64 = 0x40184150
+comptime SNDRV_PCM_IOCTL_READI_FRAMES: UInt64 = 0x80184151
 
 comptime SNDRV_PCM_FORMAT_S16_LE: Int = 2
 comptime SNDRV_PCM_FORMAT_S32_LE: Int = 10
@@ -1562,3 +1563,276 @@ struct NativeAudio(Movable):
         if len(self.pending) == 0:
             self.pending = self.mix_stereo(self.period_frames)
         self.submit_pending()
+
+
+# ==============================================================================
+# Pure-Mojo OS Microphone Capture (PulseAudio / ALSA Capture / Headless Loopback)
+# ==============================================================================
+
+comptime CAPTURE_BACKEND_NONE: Int = 0
+comptime CAPTURE_BACKEND_PULSE: Int = 1
+comptime CAPTURE_BACKEND_ALSA: Int = 2
+comptime CAPTURE_BACKEND_LOOPBACK: Int = 3
+comptime CAPTURE_LOOPBACK_CAP: Int = 32768
+
+
+def _alsa_try_capture_hw_params(
+    fd: Int,
+    rate: Int,
+    channels: Int,
+    p_min: Int,
+    p_max: Int,
+    b_min: Int,
+    b_max: Int,
+    pcm_format: Int,
+    mut out_period: Int,
+    mut out_buffer: Int,
+) -> Bool:
+    var params = List[UInt8](length=608, fill=0)
+    for interval in range(12):
+        var at = 260 + interval * 12
+        audio_put32(params, at, 0)
+        audio_put32(params, at + 4, Int(0xFFFFFFFF))
+    audio_put32(params, 4, 1 << 3)              # RW_INTERLEAVED
+    audio_put32(params, 4 + 32, 1 << pcm_format)
+    audio_put32(params, 4 + 64, 1)              # standard subformat
+    var at_ch = 260 + (10 - 8) * 12
+    audio_put32(params, at_ch, channels)
+    audio_put32(params, at_ch + 4, channels)
+    audio_put32(params, at_ch + 8, 4)
+    var at_sr = 260 + (11 - 8) * 12
+    audio_put32(params, at_sr, rate)
+    audio_put32(params, at_sr + 4, rate)
+    audio_put32(params, at_sr + 8, 4)
+    var at_ps = 260 + (13 - 8) * 12
+    audio_put32(params, at_ps, p_min)
+    audio_put32(params, at_ps + 4, p_max)
+    audio_put32(params, at_ps + 8, 4)
+    var at_bs = 260 + (17 - 8) * 12
+    audio_put32(params, at_bs, b_min)
+    audio_put32(params, at_bs + 4, b_max)
+    audio_put32(params, at_bs + 8, 4)
+    audio_put32(params, 512, 0x000FFFFF)
+    if external_call["ioctl", Int32](Int32(fd), SNDRV_PCM_IOCTL_HW_REFINE, params.unsafe_ptr()) != 0:
+        return False
+    if external_call["ioctl", Int32](Int32(fd), SNDRV_PCM_IOCTL_HW_PARAMS, params.unsafe_ptr()) != 0:
+        return False
+    var pf = wav_u32(params, at_ps)
+    var bf = wav_u32(params, at_bs)
+    if pf < 64 or pf > 32768 or bf < pf:
+        return False
+    out_period = pf
+    out_buffer = bf
+    return True
+
+
+def alsa_open_capture_pcm(
+    rate: Int,
+    channels: Int,
+    preferred_period: Int,
+    mut out_period: Int,
+    mut out_buffer: Int,
+) -> Int:
+    """Opens the first available Linux ALSA capture node (`/dev/snd/pcmC*D*c`, zero libasound)."""
+    var ch = max(1, min(2, channels))
+    var p_min = max(64, preferred_period)
+    var p_max = max(p_min, 1024)
+    var b_min = p_min * 4
+    var b_max = p_max * 4
+    for card in range(4):
+        for dev in range(4):
+            var path = "/dev/snd/pcmC" + String(card) + "D" + String(dev) + "c"
+            # O_RDONLY(0) | O_NONBLOCK(2048) | O_CLOEXEC(0x80000)
+            var fd = Int(external_call["openat", Int32](Int32(-100), path.as_c_string_span(), Int32(2048 | 0x80000), Int32(0)))
+            if fd < 0:
+                continue
+            var pf = 0
+            var bf = 0
+            if _alsa_try_capture_hw_params(fd, rate, ch, p_min, p_max, b_min, b_max, SNDRV_PCM_FORMAT_S16_LE, pf, bf):
+                var sw = List[UInt8](length=136, fill=0)
+                audio_put32(sw, 4, 1)
+                audio_put64(sw, 16, UInt64(pf))
+                audio_put64(sw, 24, 1)
+                audio_put64(sw, 32, UInt64(1))
+                audio_put64(sw, 40, UInt64(bf))
+                audio_put64(sw, 64, UInt64(0x4000000000000000))
+                var dummy = UInt8(0)
+                if (
+                    external_call["ioctl", Int32](Int32(fd), SNDRV_PCM_IOCTL_SW_PARAMS, sw.unsafe_ptr()) == 0
+                    and external_call["ioctl", Int32](Int32(fd), SNDRV_PCM_IOCTL_PREPARE, Pointer(to=dummy)) == 0
+                ):
+                    out_period = pf
+                    out_buffer = bf
+                    return fd
+            close_fd(fd)
+    return -1
+
+
+def alsa_read_interleaved(fd: Int, pcm_ptr: Int, frames: Int, mut xruns: Int) -> Int:
+    """Non-blocking `SNDRV_PCM_IOCTL_READI_FRAMES` read for S16_LE capture PCM."""
+    if fd < 0 or pcm_ptr == 0 or frames <= 0:
+        return -1
+    var transfer = Array[UInt64, 3](fill=0)
+    transfer[1] = UInt64(pcm_ptr)
+    transfer[2] = UInt64(frames)
+    var rc = external_call["ioctl", Int32](Int32(fd), SNDRV_PCM_IOCTL_READI_FRAMES, Pointer(to=transfer))
+    var nread = Int(transfer[0])
+    if rc == 0 and nread > 0:
+        return min(frames, nread)
+    var err = Int(external_call["__errno_location", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0])
+    if err == 11 or err == 4:  # EAGAIN / EINTR
+        return 0
+    if err == 32:  # EPIPE overrun
+        xruns += 1
+        _ = external_call["ioctl", Int32](Int32(fd), SNDRV_PCM_IOCTL_PREPARE, Pointer(to=transfer))
+        return 0
+    return -1
+
+
+struct AudioCaptureBackend(Movable):
+    """Unified Pure-Mojo microphone capture interface (PulseAudio/PipeWire, ALSA capture, or headless loopback)."""
+
+    var kind: Int
+    var sample_rate: Int
+    var channels: Int
+    var frame_samples: Int
+    var pulse: PulseCaptureClient
+    var alsa_fd: Int
+    var alsa_period: Int
+    var alsa_buffer: Int
+    var xruns: Int
+    var loopback_ring: List[Int16]
+    var lb_read: Int
+    var lb_write: Int
+    var lb_count: Int
+    var alsa_scratch: List[Int16]
+    var muted: Bool
+
+    def __init__(out self, sample_rate: Int = 16000, channels: Int = 1, frame_samples: Int = 320):
+        self.kind = CAPTURE_BACKEND_NONE
+        self.sample_rate = max(8000, min(96000, sample_rate))
+        self.channels = max(1, min(2, channels))
+        self.frame_samples = max(64, min(4096, frame_samples))
+        self.pulse = PulseCaptureClient()
+        self.alsa_fd = -1
+        self.alsa_period = 0
+        self.alsa_buffer = 0
+        self.xruns = 0
+        self.loopback_ring = List[Int16](length=CAPTURE_LOOPBACK_CAP, fill=Int16(0))
+        self.lb_read = 0
+        self.lb_write = 0
+        self.lb_count = 0
+        self.alsa_scratch = List[Int16](length=4096, fill=Int16(0))
+        self.muted = False
+
+    def __deinit__(deinit self):
+        self.close()
+
+    def is_open(self) -> Bool:
+        return self.kind != CAPTURE_BACKEND_NONE
+
+    def close(mut self):
+        if self.kind == CAPTURE_BACKEND_PULSE:
+            self.pulse.close()
+        if self.alsa_fd >= 0:
+            close_fd(self.alsa_fd)
+            self.alsa_fd = -1
+        self.kind = CAPTURE_BACKEND_NONE
+        self.lb_read = 0
+        self.lb_write = 0
+        self.lb_count = 0
+
+    def open_system(mut self, rate: Int = 16000, channels: Int = 1, frame_samples: Int = 320, source: String = "") -> Bool:
+        """Opens PulseAudio/PipeWire capture first, falling back to direct Linux ALSA capture."""
+        self.close()
+        self.sample_rate = max(8000, min(96000, rate))
+        self.channels = max(1, min(2, channels))
+        self.frame_samples = max(64, min(4096, frame_samples))
+        if self.pulse.connect(self.sample_rate, self.channels, self.frame_samples, source):
+            self.kind = CAPTURE_BACKEND_PULSE
+            return True
+        var pf = 0
+        var bf = 0
+        var fd = alsa_open_capture_pcm(self.sample_rate, self.channels, self.frame_samples, pf, bf)
+        if fd >= 0:
+            self.alsa_fd = fd
+            self.alsa_period = pf
+            self.alsa_buffer = bf
+            self.kind = CAPTURE_BACKEND_ALSA
+            return True
+        return False
+
+    def open_loopback(mut self, rate: Int = 16000, channels: Int = 1, frame_samples: Int = 320):
+        """Opens a deterministic headless synthetic/loopback microphone ring for offline testing."""
+        self.close()
+        self.sample_rate = max(8000, min(96000, rate))
+        self.channels = max(1, min(2, channels))
+        self.frame_samples = max(64, min(4096, frame_samples))
+        self.kind = CAPTURE_BACKEND_LOOPBACK
+
+    def push_loopback_pcm(mut self, samples: List[Int16]):
+        """Injects mono `Int16` microphone samples into the loopback capture ring."""
+        for i in range(len(samples)):
+            self.loopback_ring[self.lb_write] = samples[i]
+            self.lb_write = (self.lb_write + 1) % CAPTURE_LOOPBACK_CAP
+            if self.lb_count < CAPTURE_LOOPBACK_CAP:
+                self.lb_count += 1
+            else:
+                self.lb_read = (self.lb_read + 1) % CAPTURE_LOOPBACK_CAP
+
+    def push_loopback_sine(mut self, freq_hz: Float32, amplitude: Float32, num_samples: Int, phase0: Float32 = 0.0):
+        """Generates a deterministic sine-wave speech test signal directly into the loopback ring."""
+        var sr_f = Float32(max(1, self.sample_rate))
+        var amp = max(Float32(0.0), min(Float32(1.0), amplitude))
+        for i in range(max(0, num_samples)):
+            var s = sin(Float32(6.2831853) * freq_hz * Float32(i) / sr_f + phase0) * amp
+            var q = Int16(Int(max(Float32(-1.0), min(Float32(1.0), s)) * Float32(32767.0)))
+            self.loopback_ring[self.lb_write] = q
+            self.lb_write = (self.lb_write + 1) % CAPTURE_LOOPBACK_CAP
+            if self.lb_count < CAPTURE_LOOPBACK_CAP:
+                self.lb_count += 1
+            else:
+                self.lb_read = (self.lb_read + 1) % CAPTURE_LOOPBACK_CAP
+
+    def available_samples(mut self) -> Int:
+        if self.kind == CAPTURE_BACKEND_LOOPBACK:
+            return self.lb_count
+        if self.kind == CAPTURE_BACKEND_PULSE:
+            self.pulse.pump()
+            return self.pulse.available_samples()
+        if self.kind == CAPTURE_BACKEND_ALSA:
+            return self.frame_samples
+        return 0
+
+    def read_frame(mut self, mut out_pcm: List[Int16], count: Int = -1) -> Int:
+        """Reads up to `count` mono `Int16` samples into `out_pcm` (zero-filled if muted)."""
+        var want = self.frame_samples if count <= 0 else count
+        out_pcm.clear()
+        if self.kind == CAPTURE_BACKEND_NONE or want <= 0:
+            return 0
+        if self.kind == CAPTURE_BACKEND_LOOPBACK:
+            var take = min(want, self.lb_count)
+            for _ in range(take):
+                var s = Int16(0) if self.muted else self.loopback_ring[self.lb_read]
+                out_pcm.append(s)
+                self.lb_read = (self.lb_read + 1) % CAPTURE_LOOPBACK_CAP
+            self.lb_count -= take
+            return take
+        if self.kind == CAPTURE_BACKEND_PULSE:
+            var got = self.pulse.read_samples(out_pcm, want)
+            if self.muted:
+                for i in range(len(out_pcm)):
+                    out_pcm[i] = Int16(0)
+            return got
+        if self.kind == CAPTURE_BACKEND_ALSA and self.alsa_fd >= 0:
+            var n_want = min(want, len(self.alsa_scratch) // max(1, self.channels))
+            var got = alsa_read_interleaved(
+                self.alsa_fd, Int(self.alsa_scratch.unsafe_ptr()), n_want, self.xruns
+            )
+            if got <= 0:
+                return 0
+            for i in range(got):
+                var s = self.alsa_scratch[i * self.channels]
+                out_pcm.append(Int16(0) if self.muted else s)
+            return got
+        return 0

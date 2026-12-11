@@ -726,7 +726,8 @@ def test_vorbis() raises:
     assert_true(aid >= 0)
     assert_equal(srv.load_audio_cached("tests/fixtures/audio/vorbis_stereo_44k.ogg"), aid)
     var sid = srv.load_audio_cached("tests/fixtures/audio/vorbis_stereo_44k.ogg", stream=True)
-    assert_equal(sid, aid)  # not disk-streamable: falls back to the cached in-memory decode
+    assert_true(sid >= 0, "Ogg Vorbis is now disk-streamable via STREAM_FMT_VORBIS")
+    assert_equal(srv.load_audio_cached("tests/fixtures/audio/vorbis_stereo_44k.ogg", stream=True), sid)
     _ = srv.play_2d(aid, 1.0)
     var out = _render_n(srv, 40)
     assert_true(_rms(out) > Float32(1.0e-3), "decoded vorbis is audible")

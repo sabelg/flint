@@ -8,7 +8,7 @@
     snappy game combat durations `(tell_s, hit_s, recovery_s)` with hit-window preservation.
 """
 from std.collections import List
-from std.math import abs, exp, log, max, min, sqrt
+from std.math import abs, ceil, exp, floor, isfinite, log, max, min, sqrt
 
 
 struct BeatDetectConfig(Copyable, ImplicitlyCopyable, Movable):
@@ -406,3 +406,93 @@ def snap_hit_to_nearest_beat(track: BeatTrack, desired_hit_s: Float32) -> Float3
             best_d = d
             best_t = track.beats[i].time_s
     return best_t
+
+
+# ---------------------------------------------------------------------------
+# Live Sample-Accurate Musical Beat Clock (Synced to RT `AudioClock`)
+# ---------------------------------------------------------------------------
+
+
+@fieldwise_init
+struct BeatWindowState(Copyable, ImplicitlyCopyable, Movable):
+    """Real-time musical beat/bar phase evaluated directly from `AudioServer`'s RT sample clock."""
+    var sample_frame: Int64
+    var continuous_beat: Float64
+    var beat_index: Int
+    var bar_index: Int
+    var beat_in_bar: Float32
+    var beat_phase: Float32       # [0, 1) within current beat
+    var distance_to_beat: Float32 # [0, 0.5] distance in beats to nearest beat boundary
+    var is_downbeat: Bool
+    var samples_to_next_beat: Int64
+
+    def __init__(out self):
+        self.sample_frame = 0
+        self.continuous_beat = 0.0
+        self.beat_index = 0
+        self.bar_index = 0
+        self.beat_in_bar = 0.0
+        self.beat_phase = 0.0
+        self.distance_to_beat = 0.0
+        self.is_downbeat = True
+        self.samples_to_next_beat = 0
+
+    def in_hit_window(self, tolerance_beats: Float32 = 0.12) -> Bool:
+        return self.distance_to_beat <= max(Float32(0.0), tolerance_beats)
+
+
+struct LiveBeatClock(Copyable, ImplicitlyCopyable, Movable):
+    """Sample-accurate musical timeline binding `AudioClock`, `MusicDirector`, `Cycles`, and combat `beat_sync`."""
+    var sample_rate: Int
+    var bpm: Float32
+    var beats_per_bar: Int
+    var origin_sample_frame: Int64
+
+    def __init__(
+        out self,
+        sample_rate: Int = 48000,
+        bpm: Float32 = 120.0,
+        beats_per_bar: Int = 4,
+        origin_sample_frame: Int64 = 0,
+    ):
+        self.sample_rate = max(8000, sample_rate)
+        self.bpm = max(Float32(20.0), min(Float32(320.0), bpm if isfinite(bpm) else Float32(120.0)))
+        self.beats_per_bar = max(1, beats_per_bar)
+        self.origin_sample_frame = max(Int64(0), origin_sample_frame)
+
+    def samples_per_beat(self) -> Float64:
+        return Float64(self.sample_rate) * 60.0 / Float64(max(Float32(1.0), self.bpm))
+
+    def beat_to_sample_frame(self, beat: Float64) -> Int64:
+        var offset = Int64(floor(max(0.0, beat) * self.samples_per_beat() + 0.5))
+        return self.origin_sample_frame + offset
+
+    def sample_frame_to_beat(self, rt_sample_frame: Int64) -> Float64:
+        var rel = max(Int64(0), rt_sample_frame - self.origin_sample_frame)
+        return Float64(rel) / self.samples_per_beat()
+
+    def next_quantized_sample_frame(self, rt_sample_frame: Int64, quantize_beats: Float32 = 1.0) -> Int64:
+        var cur_b = self.sample_frame_to_beat(rt_sample_frame)
+        var q = Float64(quantize_beats)
+        if not isfinite(quantize_beats) or q <= 0.0:
+            return max(self.origin_sample_frame, rt_sample_frame)
+        var target_b = ceil((cur_b + 1.0e-6) / q) * q
+        return self.beat_to_sample_frame(max(cur_b, target_b))
+
+    def evaluate_at_sample(self, rt_sample_frame: Int64) -> BeatWindowState:
+        var st = BeatWindowState()
+        st.sample_frame = rt_sample_frame
+        var b = self.sample_frame_to_beat(rt_sample_frame)
+        st.continuous_beat = b
+        var b_floor = floor(b)
+        var bi = Int(b_floor)
+        st.beat_index = bi
+        st.bar_index = bi // self.beats_per_bar
+        st.beat_in_bar = Float32(b - Float64(st.bar_index * self.beats_per_bar))
+        var ph = Float32(b - b_floor)
+        st.beat_phase = ph
+        st.distance_to_beat = min(ph, Float32(1.0) - ph)
+        st.is_downbeat = (bi % self.beats_per_bar) == 0 and st.distance_to_beat <= Float32(0.15)
+        var next_sf = self.beat_to_sample_frame(b_floor + 1.0)
+        st.samples_to_next_beat = max(Int64(0), next_sf - rt_sample_frame)
+        return st

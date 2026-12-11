@@ -45,6 +45,7 @@ from flint.net.voip import (
     encode_voice_frame,
     spatial_voip_mix_stereo,
     voice_frame_has_speech,
+    voice_frame_rms,
 )
 from flint.render.multiview_probes import (
     MultiViewRigResource,
@@ -176,10 +177,11 @@ def test_spatial_voip_codec_vad_jitter_and_panning() raises:
     jb.push_packet(pkt0)
     jb.push_packet(pkt2)
     var f10 = jb.pop_frame()
-    var f11 = jb.pop_frame()  # missing -> concealed silence
+    var f11 = jb.pop_frame()  # missing -> LPC/waveform packet-loss concealment (attenuated continuity)
     var f12 = jb.pop_frame()  # recovered!
     assert_true(voice_frame_has_speech(f10))
-    assert_true(not voice_frame_has_speech(f11))
+    assert_true(len(f11) == VOIP_FRAME_SAMPLES)
+    assert_true(voice_frame_rms(f11) > Float32(0.01) and voice_frame_rms(f11) < voice_frame_rms(f10))
     assert_true(voice_frame_has_speech(f12))
     assert_equal(jb.packets_concealed, 1)
 

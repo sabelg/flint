@@ -15,6 +15,9 @@ comptime COOKIE_BYTES: Int = 256
 comptime COMMAND_ERROR: UInt32 = 0
 comptime COMMAND_REPLY: UInt32 = 2
 comptime COMMAND_CREATE_PLAYBACK_STREAM: UInt32 = 3
+comptime COMMAND_DELETE_PLAYBACK_STREAM: UInt32 = 4
+comptime COMMAND_CREATE_RECORD_STREAM: UInt32 = 5
+comptime COMMAND_DELETE_RECORD_STREAM: UInt32 = 6
 comptime COMMAND_AUTH: UInt32 = 8
 comptime COMMAND_SET_CLIENT_NAME: UInt32 = 9
 comptime COMMAND_GET_SINK_INFO_LIST: UInt32 = 22
@@ -23,6 +26,7 @@ comptime COMMAND_UNDERFLOW: UInt32 = 63
 comptime COMMAND_STREAM_KILLED: UInt32 = 64
 
 comptime SAMPLE_S16LE: UInt8 = 3
+comptime CHANNEL_MONO: UInt8 = 0
 comptime CHANNEL_LEFT: UInt8 = 1
 comptime CHANNEL_RIGHT: UInt8 = 2
 comptime VOLUME_NORMAL: UInt32 = 0x10000
@@ -815,3 +819,149 @@ struct PulseClient(Movable):
         self.pending_out_len = total
         self.requested_bytes -= bytes
         return self.flush_pending()
+
+
+# ==============================================================================
+# Direct PulseAudio/PipeWire Native Protocol Capture Stream (Microphone Input)
+# ==============================================================================
+
+def tag_sample_spec_ch(mut data: List[UInt8], rate: UInt32, channels: UInt8):
+    data.append(UInt8(ord("a")))
+    data.append(SAMPLE_S16LE)
+    data.append(channels)
+    put_be32(data, rate)
+
+
+def tag_channel_map_ch(mut data: List[UInt8], channels: UInt8):
+    data.append(UInt8(ord("m")))
+    data.append(channels)
+    if channels == 1:
+        data.append(CHANNEL_MONO)
+    else:
+        data.append(CHANNEL_LEFT)
+        data.append(CHANNEL_RIGHT)
+        for _ in range(2, Int(channels)):
+            data.append(CHANNEL_MONO)
+
+
+def create_record_stream_body(
+    tag: UInt32,
+    rate: UInt32,
+    channels: UInt8,
+    fragsize_bytes: UInt32,
+    source: String = "",
+) -> List[UInt8]:
+    """PulseAudio native protocol v13 `PA_COMMAND_CREATE_RECORD_STREAM` request."""
+    var body = List[UInt8]()
+    tag_u32(body, COMMAND_CREATE_RECORD_STREAM)
+    tag_u32(body, tag)
+    tag_sample_spec_ch(body, rate, channels)
+    tag_channel_map_ch(body, channels)
+    tag_u32(body, NO_INDEX)  # source index: chosen by name or default
+    if source.byte_length() > 0:
+        tag_string(body, source)
+    else:
+        tag_null_string(body)
+    tag_u32(body, 0xFFFFFFFF)  # maxlength: server default
+    tag_bool(body, False)      # corked = false
+    tag_u32(body, fragsize_bytes)
+    for _ in range(7):         # no_remap through variable_rate
+        tag_bool(body, False)
+    tag_bool(body, False)      # peak_detect = false
+    tag_bool(body, True)       # adjust_latency = true
+    tag_proplist(body, "media.name", "Flint VOIP Mic")
+    return body^
+
+
+comptime PULSE_CAPTURE_RING_SAMPLES: Int = 32768
+
+
+struct PulseCaptureClient(Movable):
+    """Pure-Mojo PulseAudio/PipeWire native protocol microphone capture client (zero libpulse)."""
+
+    var client: PulseClient
+    var rate: Int
+    var channels: Int
+    var ring: List[Int16]
+    var ring_read: Int
+    var ring_write: Int
+    var ring_count: Int
+
+    def __init__(out self):
+        self.client = PulseClient()
+        self.rate = 16000
+        self.channels = 1
+        self.ring = List[Int16](length=PULSE_CAPTURE_RING_SAMPLES, fill=Int16(0))
+        self.ring_read = 0
+        self.ring_write = 0
+        self.ring_count = 0
+
+    def connected(self) -> Bool:
+        return self.client.connected()
+
+    def close(mut self):
+        self.client.close()
+        self.ring_read = 0
+        self.ring_write = 0
+        self.ring_count = 0
+
+    def connect(mut self, rate: Int = 16000, channels: Int = 1, frag_frames: Int = 320, source: String = "") -> Bool:
+        """Opens a non-blocking PulseAudio/PipeWire record stream (`S16_LE`)."""
+        var ch = max(1, min(2, channels))
+        var sr = max(8000, min(96000, rate))
+        var ff = max(64, min(4096, frag_frames))
+        if not self.client.handshake():
+            return False
+        var reply = List[UInt8]()
+        var tag = self.client.new_tag()
+        var frag_bytes = UInt32(ff * ch * 2)
+        var body = create_record_stream_body(tag, UInt32(sr), UInt8(ch), frag_bytes, source)
+        if not self.client.request(body^, tag, reply):
+            return False
+        if len(reply) < 15:
+            return self.client.fail("sound server sent a short record stream reply")
+        self.client.channel = get_be32(reply, 11)
+        self.rate = sr
+        self.channels = ch
+        self.ring_read = 0
+        self.ring_write = 0
+        self.ring_count = 0
+        return True
+
+    def pump(mut self):
+        """Drains captured PCM frames from the PulseAudio Unix socket into the pre-allocated ring."""
+        if not self.client.connected():
+            return
+        self.client.receive()
+        var ch_id = UInt32(0)
+        while self.client.fd >= 0 and self.client._next_frame_scratch(ch_id):
+            if ch_id == COMMAND_CHANNEL:
+                self.client._handle_event_scratch()
+            elif ch_id == self.client.channel:
+                var n_bytes = self.client.frame_payload_len
+                var n_samp = n_bytes // 2
+                for i in range(n_samp):
+                    var lo = Int(self.client.frame_payload[i * 2])
+                    var hi = Int(self.client.frame_payload[i * 2 + 1])
+                    var u = lo | (hi << 8)
+                    var s = Int16(u - 65536 if u >= 32768 else u)
+                    self.ring[self.ring_write] = s
+                    self.ring_write = (self.ring_write + 1) % PULSE_CAPTURE_RING_SAMPLES
+                    if self.ring_count < PULSE_CAPTURE_RING_SAMPLES:
+                        self.ring_count += 1
+                    else:
+                        self.ring_read = (self.ring_read + 1) % PULSE_CAPTURE_RING_SAMPLES
+
+    def available_samples(self) -> Int:
+        return self.ring_count
+
+    def read_samples(mut self, mut out_pcm: List[Int16], count: Int) -> Int:
+        """Reads up to `count` captured `Int16` samples into `out_pcm` (zero heap allocation)."""
+        self.pump()
+        out_pcm.clear()
+        var take = min(max(0, count), self.ring_count)
+        for _ in range(take):
+            out_pcm.append(self.ring[self.ring_read])
+            self.ring_read = (self.ring_read + 1) % PULSE_CAPTURE_RING_SAMPLES
+        self.ring_count -= take
+        return take

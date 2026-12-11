@@ -13,7 +13,7 @@ Pure-Mojo 1.2 Studio panel backing `PANEL_AUDIO_DECK` and Audio Copilot MCP v2 t
     `Stone`, `Glass`, `Ceramic`, `Water`) + acoustic portal transmission preview.
 """
 from std.collections import List
-from std.math import abs, cos, isfinite, log10, max, min, sqrt
+from std.math import abs, cos, exp, isfinite, log10, max, min, sqrt
 from flint.app.engine_app import Resource
 from flint.assets.json_write import json_quote
 from flint.audio.ambisonics import FoaBus
@@ -344,6 +344,8 @@ struct AudioDeckPanelState(Copyable, Movable, Resource):
     var bus_gains: List[Float32]
     var bus_muted: List[Bool]
     var bus_solo: List[Bool]
+    var bus_peaks: List[Float32]
+    var bus_rms_db: List[Float32]
     var foa_binaural: Bool
     var wind: Float32
     var rain: Float32
@@ -356,6 +358,8 @@ struct AudioDeckPanelState(Copyable, Movable, Resource):
     var foley_audition_count: Int
     var last_report: AudioSpectrumLufsReport
     var dirty_audio_sync: Bool
+    var code_editing: Bool
+    var code_cursor: Int
 
     def __init__(out self):
         self.active_tab = AUDIO_TAB_CYCLES
@@ -374,6 +378,8 @@ struct AudioDeckPanelState(Copyable, Movable, Resource):
         self.bus_gains = List[Float32](length=DEFAULT_BUS_COUNT, fill=Float32(1.0))
         self.bus_muted = List[Bool](length=DEFAULT_BUS_COUNT, fill=False)
         self.bus_solo = List[Bool](length=DEFAULT_BUS_COUNT, fill=False)
+        self.bus_peaks = List[Float32](length=DEFAULT_BUS_COUNT, fill=Float32(0.0))
+        self.bus_rms_db = List[Float32](length=DEFAULT_BUS_COUNT, fill=Float32(-100.0))
         self.foa_binaural = True
         self.wind = Float32(0.35)
         self.rain = Float32(0.20)
@@ -386,6 +392,35 @@ struct AudioDeckPanelState(Copyable, Movable, Resource):
         self.foley_audition_count = 0
         self.last_report = AudioSpectrumLufsReport(48000)
         self.dirty_audio_sync = True
+        self.code_editing = False
+        self.code_cursor = self.cycles_code.byte_length()
+
+    def apply_cycles_text_edit(mut self, insert_text: String = "", backspace: Bool = False):
+        """Edits `cycles_code` inline at `code_cursor` and marks deck dirty for live sync."""
+        var cur_len = self.cycles_code.byte_length()
+        var cur = max(0, min(cur_len, self.code_cursor))
+        if backspace and cur > 0:
+            var out = String("")
+            var b = self.cycles_code.as_bytes()
+            for i in range(cur - 1):
+                out += chr(Int(b[i]))
+            for i in range(cur, cur_len):
+                out += chr(Int(b[i]))
+            self.cycles_code = out
+            self.code_cursor = cur - 1
+            self.dirty_audio_sync = True
+            return
+        if insert_text.byte_length() > 0:
+            var out = String("")
+            var b = self.cycles_code.as_bytes()
+            for i in range(cur):
+                out += chr(Int(b[i]))
+            out += insert_text
+            for i in range(cur, cur_len):
+                out += chr(Int(b[i]))
+            self.cycles_code = out
+            self.code_cursor = cur + insert_text.byte_length()
+            self.dirty_audio_sync = True
 
     def eval_and_analyze_cycles(
         mut self,
@@ -483,8 +518,9 @@ struct AudioDeckPanelState(Copyable, Movable, Resource):
         return self.last_report.copy()
 
     def sync_to_audio_server(mut self, mut srv: AudioServer):
-        """Pushes live deck state (Cycles stem, 6-bus mixer, FOA biome weather) into `AudioServer`
-        and pulls live `AudioReactiveTelemetry` back into the deck."""
+        """Pushes live deck state (Cycles stem, swing, transport pause, 6-bus mixer, FOA biome
+        weather, portal_openness, room_rt60_sec, wet_mix) into `AudioServer` and pulls live
+        8-band FFT, LUFS, true-peak, centroid & per-bus meters back into the deck."""
         if self.dirty_audio_sync:
             if self.cycles_code.byte_length() > 0 and self.last_parse_ok:
                 if self.active_stem_id < 0:
@@ -493,10 +529,12 @@ struct AudioDeckPanelState(Copyable, Movable, Resource):
                     srv.transition_cycles_stem(self.active_stem_id, self.cycles_code, Float32(0.5))
                 _ = srv.set_cycles_stem_params(
                     self.active_stem_id,
-                    self.bus_gains[BUS_MUSIC],
+                    self.bus_gains[BUS_MUSIC] if self.is_playing else Float32(0.0),
                     self.bpm / Float32(240.0),
                     self.cutoff_scale,
                 )
+            _ = srv.set_cycles_swing(self.swing)
+            _ = srv.set_bus_paused(BUS_MUSIC, not self.is_playing)
             var any_solo = False
             for b in range(DEFAULT_BUS_COUNT):
                 if self.bus_solo[b]:
@@ -507,6 +545,13 @@ struct AudioDeckPanelState(Copyable, Movable, Resource):
                 _ = srv.set_bus_gain(b, self.bus_gains[b])
                 _ = srv.set_bus_mute(b, eff_mute)
             _ = srv.set_foa_binaural(self.foa_binaural)
+            _ = srv.set_portal_openness(self.portal_openness)
+            # Push room_rt60_sec & wet_mix into Sabine FDN zone 3 and convolver wet mix
+            var rt = max(Float32(0.08), min(Float32(6.5), self.room_rt60_sec))
+            var fdn_fb = max(Float32(0.22), min(Float32(0.93), exp(Float32(-6.907755) * Float32(0.0432) / rt)))
+            var fdn_damp = max(Float32(0.14), min(Float32(0.75), Float32(0.60) - rt * Float32(0.09)))
+            _ = srv.set_room_probe(3, fdn_fb, fdn_damp, self.wet_mix, rt)
+            _ = srv.set_convolver_enabled(self.wet_mix > Float32(0.01), self.wet_mix, 3)
             var weather = BiomeWeatherState()
             weather.wind_speed_mps = self.wind * Float32(25.0)
             weather.rain_intensity = self.rain
@@ -515,7 +560,7 @@ struct AudioDeckPanelState(Copyable, Movable, Resource):
             _ = srv.set_biome_weather(weather, enabled=True, gain=self.bus_gains[BUS_AMBIENCE])
             self.dirty_audio_sync = False
 
-        # Pull live telemetry when server has active audio
+        # Pull live RT telemetry mirror (8-band FFT, LUFS, true peak, centroid, per-bus peak/RMS)
         var tel = srv.reactive_telemetry()
         if tel.cycle_phase > Float32(0.0) or tel.bpm_phase > Float32(0.0):
             self.cycle_phase = tel.cycle_phase
@@ -523,8 +568,53 @@ struct AudioDeckPanelState(Copyable, Movable, Resource):
         if tel.momentary_lufs > Float32(-99.0):
             self.last_report.momentary_lufs = tel.momentary_lufs
             self.last_report.integrated_lufs = tel.integrated_lufs
-        if tel.active_rt60_sec > Float32(0.01):
+        if tel.true_peak_dbtp > Float32(-99.0):
+            self.last_report.true_peak_dbtp = tel.true_peak_dbtp
+        if tel.spectral_centroid_hz > Float32(0.0):
+            self.last_report.spectral_centroid_hz = tel.spectral_centroid_hz
+        var any_band = False
+        for bi in range(AUDIO_SPECTRUM_BANDS):
+            if tel.band_energies[bi] > Float32(1.0e-5):
+                any_band = True
+                break
+        if any_band:
+            for bi in range(AUDIO_SPECTRUM_BANDS):
+                self.last_report.band_energies[bi] = tel.band_energies[bi]
+        for b in range(DEFAULT_BUS_COUNT):
+            self.bus_peaks[b] = tel.bus_peaks[b]
+            self.bus_rms_db[b] = tel.bus_rms_db[b]
+        if tel.active_rt60_sec > Float32(0.01) and not self.dirty_audio_sync:
             self.room_rt60_sec = tel.active_rt60_sec
+
+
+@always_inline
+def linear_gain_to_db(gain: Float32) -> Float32:
+    if not isfinite(gain) or gain <= Float32(1.0e-4):
+        return Float32(-60.0)
+    return max(Float32(-60.0), min(Float32(6.0), Float32(20.0 * log10(Float64(gain)))))
+
+
+@always_inline
+def db_to_linear_gain(db: Float32) -> Float32:
+    if not isfinite(db) or db <= Float32(-59.5):
+        return Float32(0.0)
+    return exp(max(Float32(-60.0), min(Float32(6.0), db)) * Float32(0.11512925465))
+
+
+@always_inline
+def gain_to_fader_norm(gain: Float32) -> Float32:
+    """Maps linear gain `[0..2.0]` logarithmically into normalized fader position `[0..1]` (`-60..+6 dB`)."""
+    var db = linear_gain_to_db(gain)
+    return max(Float32(0.0), min(Float32(1.0), (db + Float32(60.0)) / Float32(66.0)))
+
+
+@always_inline
+def fader_norm_to_gain(u: Float32) -> Float32:
+    """Maps normalized fader position `[0..1]` logarithmically onto linear gain (`-60..+6 dB`)."""
+    var uc = max(Float32(0.0), min(Float32(1.0), u))
+    if uc <= Float32(0.005):
+        return Float32(0.0)
+    return db_to_linear_gain(Float32(-60.0) + uc * Float32(66.0))
 
 
 def _bus_label(idx: Int) -> String:
@@ -683,6 +773,63 @@ def draw_audio_deck_panel(
                 act.kind = AUDIO_ACT_INSPECT_SPECTRUM
         y += Float32(28.0)
 
+        # Interactive Transport + BPM / Swing / Cutoff controls row
+        var play_w = Float32(48.0)
+        var play_hov = _ad_hit(mx, my, x0, y, play_w, Float32(18.0))
+        dl.add_rect_styled(
+            x0, y, play_w, Float32(18.0),
+            theme.status_ok if state.is_playing else (theme.l3_hover if play_hov else theme.l2_card),
+            theme.border_subtle, Float32(3.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER,
+        )
+        _ad_draw_text(
+            dl, font_slot, ui.font,
+            "Pause" if state.is_playing else "Play",
+            x0 + Float32(7.0), y + Float32(3.0), Float32(9.5),
+            theme.text_on_accent if state.is_playing else theme.text_primary,
+        )
+        if click and play_hov:
+            state.is_playing = not state.is_playing
+            state.dirty_audio_sync = True
+            act.kind = AUDIO_ACT_MIXER_CHANGED
+
+        var ctrl_x = x0 + play_w + Float32(6.0)
+        var ctrl_w = max(Float32(40.0), (w - play_w - Float32(18.0)) / Float32(3.0))
+        # BPM slider (60..200)
+        var bpm_u = max(Float32(0.0), min(Float32(1.0), (state.bpm - Float32(60.0)) / Float32(140.0)))
+        dl.add_rect(ctrl_x, y, ctrl_w, Float32(18.0), theme.l0_canvas, Float32(3.0), Float32(1.0), theme.border_subtle)
+        dl.add_rect(ctrl_x + Float32(1.0), y + Float32(1.0), max(Float32(2.0), (ctrl_w - Float32(2.0)) * bpm_u), Float32(16.0), theme.accent_soft, Float32(2.0))
+        _ad_draw_text(dl, font_slot, ui.font, "BPM:" + _ad_fmt_1dp(state.bpm), ctrl_x + Float32(4.0), y + Float32(3.0), Float32(9.0), theme.text_primary)
+        if down and _ad_hit(mx, my, ctrl_x, y, ctrl_w, Float32(18.0)):
+            var u = max(Float32(0.0), min(Float32(1.0), (mx - ctrl_x) / max(Float32(1.0), ctrl_w)))
+            state.bpm = Float32(60.0) + u * Float32(140.0)
+            state.dirty_audio_sync = True
+            act.kind = AUDIO_ACT_MIXER_CHANGED
+
+        # Swing slider (0..0.5)
+        var sw_x = ctrl_x + ctrl_w + Float32(6.0)
+        var sw_u = max(Float32(0.0), min(Float32(1.0), state.swing * Float32(2.0)))
+        dl.add_rect(sw_x, y, ctrl_w, Float32(18.0), theme.l0_canvas, Float32(3.0), Float32(1.0), theme.border_subtle)
+        dl.add_rect(sw_x + Float32(1.0), y + Float32(1.0), max(Float32(2.0), (ctrl_w - Float32(2.0)) * sw_u), Float32(16.0), theme.accent_soft, Float32(2.0))
+        _ad_draw_text(dl, font_slot, ui.font, "Swg:" + _ad_fmt_2dp(state.swing), sw_x + Float32(4.0), y + Float32(3.0), Float32(9.0), theme.text_primary)
+        if down and _ad_hit(mx, my, sw_x, y, ctrl_w, Float32(18.0)):
+            var u = max(Float32(0.0), min(Float32(1.0), (mx - sw_x) / max(Float32(1.0), ctrl_w)))
+            state.swing = u * Float32(0.5)
+            state.dirty_audio_sync = True
+            act.kind = AUDIO_ACT_MIXER_CHANGED
+
+        # Cutoff slider (0.1..2.0)
+        var ct_x = sw_x + ctrl_w + Float32(6.0)
+        var ct_u = max(Float32(0.0), min(Float32(1.0), (state.cutoff_scale - Float32(0.1)) / Float32(1.9)))
+        dl.add_rect(ct_x, y, ctrl_w, Float32(18.0), theme.l0_canvas, Float32(3.0), Float32(1.0), theme.border_subtle)
+        dl.add_rect(ct_x + Float32(1.0), y + Float32(1.0), max(Float32(2.0), (ctrl_w - Float32(2.0)) * ct_u), Float32(16.0), theme.accent_soft, Float32(2.0))
+        _ad_draw_text(dl, font_slot, ui.font, "Cut:" + _ad_fmt_2dp(state.cutoff_scale), ct_x + Float32(4.0), y + Float32(3.0), Float32(9.0), theme.text_primary)
+        if down and _ad_hit(mx, my, ct_x, y, ctrl_w, Float32(18.0)):
+            var u = max(Float32(0.0), min(Float32(1.0), (mx - ct_x) / max(Float32(1.0), ctrl_w)))
+            state.cutoff_scale = Float32(0.1) + u * Float32(1.9)
+            state.dirty_audio_sync = True
+            act.kind = AUDIO_ACT_MIXER_CHANGED
+        y += Float32(22.0)
+
         # Live 8-band FFT Spectrum Bars
         var spec_h = max(Float32(36.0), min(Float32(74.0), rect.bottom() - y - Float32(42.0)))
         dl.add_rect(x0, y, w, spec_h, theme.l0_canvas, Float32(4.0), Float32(1.0), theme.border_subtle)
@@ -715,26 +862,34 @@ def draw_audio_deck_panel(
         _ad_draw_text(dl, font_slot, ui.font, diag_txt, x0, y, Float32(9.5), theme.text_secondary)
 
     elif state.active_tab == AUDIO_TAB_MIXER:
-        # 6-Bus Mixer Strips
+        # 6-Bus Mixer Strips (logarithmic -60..+6 dB faders + per-bus live peak meter + dB readout)
         var strip_h = Float32(20.0)
         for b in range(DEFAULT_BUS_COUNT):
-            if y + strip_h > rect.bottom() - Float32(46.0):
+            if y + strip_h > rect.bottom() - Float32(68.0):
                 break
             _ad_draw_text(dl, font_slot, ui.font, _bus_label(b), x0, y + Float32(3.0), Float32(10.5), theme.text_primary)
-            var sl_x = x0 + Float32(68.0)
-            var sl_w = max(Float32(60.0), w - Float32(146.0))
+            var sl_x = x0 + Float32(66.0)
+            var sl_w = max(Float32(56.0), w - Float32(188.0))
             var sl_y = y + Float32(5.0)
             var sl_h = Float32(10.0)
             dl.add_rect(sl_x, sl_y, sl_w, sl_h, theme.l0_canvas, Float32(3.0), Float32(1.0), theme.border_subtle)
-            var g_norm = max(Float32(0.0), min(Float32(1.0), state.bus_gains[b] / Float32(1.5)))
+            var g_norm = gain_to_fader_norm(state.bus_gains[b])
             dl.add_rect(sl_x + Float32(1.0), sl_y + Float32(1.0), max(Float32(2.0), (sl_w - Float32(2.0)) * g_norm), sl_h - Float32(2.0), theme.text_muted if state.bus_muted[b] else theme.accent_primary, Float32(2.0))
+            # Live per-bus peak meter strip along bottom edge of fader
+            var pk_norm = max(Float32(0.0), min(Float32(1.0), state.bus_peaks[b]))
+            if pk_norm > Float32(0.01):
+                dl.add_rect(sl_x + Float32(1.0), sl_y + sl_h - Float32(3.0), (sl_w - Float32(2.0)) * pk_norm, Float32(2.0), theme.status_danger if pk_norm > Float32(0.95) else theme.status_ok, Float32(1.0))
             if down and _ad_hit(mx, my, sl_x, y, sl_w, strip_h):
                 var u = max(Float32(0.0), min(Float32(1.0), (mx - sl_x) / max(Float32(1.0), sl_w)))
-                state.bus_gains[b] = u * Float32(1.5)
+                state.bus_gains[b] = fader_norm_to_gain(u)
                 state.dirty_audio_sync = True
                 act.kind = AUDIO_ACT_MIXER_CHANGED
 
-            var m_x = sl_x + sl_w + Float32(6.0)
+            var db_x = sl_x + sl_w + Float32(4.0)
+            var db_s = _ad_fmt_1dp(linear_gain_to_db(state.bus_gains[b])) + "dB"
+            _ad_draw_text(dl, font_slot, ui.font, db_s, db_x, y + Float32(4.0), Float32(8.5), theme.text_secondary)
+
+            var m_x = db_x + Float32(44.0)
             var m_hov = _ad_hit(mx, my, m_x, y + Float32(1.0), Float32(28.0), Float32(18.0))
             dl.add_rect(m_x, y + Float32(1.0), Float32(28.0), Float32(18.0), theme.status_danger if state.bus_muted[b] else (theme.l3_hover if m_hov else theme.l2_card), Float32(3.0), Float32(1.0), theme.border_subtle)
             _ad_draw_text(dl, font_slot, ui.font, "M", m_x + Float32(9.0), y + Float32(4.0), Float32(9.5), theme.text_on_accent if state.bus_muted[b] else theme.text_secondary)
@@ -755,23 +910,67 @@ def draw_audio_deck_panel(
             y += strip_h + Float32(2.0)
 
         y += Float32(4.0)
-        # Biome / FOA / Portal controls summary bar
+        # FOA mode toggle + Interactive Wind / Rain / Portal / RT60 / Wet sliders
         var foa_lbl = "FOA: Binaural" if state.foa_binaural else "FOA: Stereo"
-        var foa_hov = _ad_hit(mx, my, x0, y, Float32(96.0), Float32(20.0))
-        dl.add_rect(x0, y, Float32(96.0), Float32(20.0), theme.accent_soft if state.foa_binaural else theme.l2_card, Float32(4.0), Float32(1.0), theme.accent_primary if state.foa_binaural else theme.border_subtle)
-        _ad_draw_text(dl, font_slot, ui.font, foa_lbl, x0 + Float32(8.0), y + Float32(4.0), Float32(9.5), theme.accent_primary if state.foa_binaural else theme.text_secondary)
+        var foa_hov = _ad_hit(mx, my, x0, y, Float32(92.0), Float32(18.0))
+        dl.add_rect(x0, y, Float32(92.0), Float32(18.0), theme.accent_soft if state.foa_binaural else theme.l2_card, Float32(4.0), Float32(1.0), theme.accent_primary if state.foa_binaural else theme.border_subtle)
+        _ad_draw_text(dl, font_slot, ui.font, foa_lbl, x0 + Float32(6.0), y + Float32(3.0), Float32(9.0), theme.accent_primary if state.foa_binaural else theme.text_secondary)
         if click and foa_hov:
             state.foa_binaural = not state.foa_binaural
             state.dirty_audio_sync = True
             act.kind = AUDIO_ACT_MIXER_CHANGED
 
-        var env_s = (
-            "Wind:" + _ad_fmt_2dp(state.wind)
-            + " Rain:" + _ad_fmt_2dp(state.rain)
-            + " Portal:" + _ad_fmt_2dp(state.portal_openness)
-            + " RT60:" + _ad_fmt_2dp(state.room_rt60_sec) + "s"
-        )
-        _ad_draw_text(dl, font_slot, ui.font, env_s, x0 + Float32(104.0), y + Float32(4.0), Float32(9.5), theme.text_secondary)
+        var env_w = max(Float32(36.0), (w - Float32(104.0)) / Float32(2.0))
+        var ex1 = x0 + Float32(98.0)
+        var ex2 = ex1 + env_w + Float32(6.0)
+        # Wind & Rain sliders
+        dl.add_rect(ex1, y, env_w, Float32(18.0), theme.l0_canvas, Float32(3.0), Float32(1.0), theme.border_subtle)
+        dl.add_rect(ex1 + Float32(1.0), y + Float32(1.0), (env_w - Float32(2.0)) * max(Float32(0.0), min(Float32(1.0), state.wind)), Float32(16.0), theme.accent_soft, Float32(2.0))
+        _ad_draw_text(dl, font_slot, ui.font, "Wind:" + _ad_fmt_2dp(state.wind), ex1 + Float32(4.0), y + Float32(3.0), Float32(8.5), theme.text_primary)
+        if down and _ad_hit(mx, my, ex1, y, env_w, Float32(18.0)):
+            state.wind = max(Float32(0.0), min(Float32(1.0), (mx - ex1) / max(Float32(1.0), env_w)))
+            state.dirty_audio_sync = True
+            act.kind = AUDIO_ACT_MIXER_CHANGED
+
+        dl.add_rect(ex2, y, env_w, Float32(18.0), theme.l0_canvas, Float32(3.0), Float32(1.0), theme.border_subtle)
+        dl.add_rect(ex2 + Float32(1.0), y + Float32(1.0), (env_w - Float32(2.0)) * max(Float32(0.0), min(Float32(1.0), state.rain)), Float32(16.0), theme.accent_soft, Float32(2.0))
+        _ad_draw_text(dl, font_slot, ui.font, "Rain:" + _ad_fmt_2dp(state.rain), ex2 + Float32(4.0), y + Float32(3.0), Float32(8.5), theme.text_primary)
+        if down and _ad_hit(mx, my, ex2, y, env_w, Float32(18.0)):
+            state.rain = max(Float32(0.0), min(Float32(1.0), (mx - ex2) / max(Float32(1.0), env_w)))
+            state.dirty_audio_sync = True
+            act.kind = AUDIO_ACT_MIXER_CHANGED
+
+        y += Float32(22.0)
+        var ac_w = max(Float32(40.0), (w - Float32(12.0)) / Float32(3.0))
+        var ax0 = x0
+        var ax1 = ax0 + ac_w + Float32(6.0)
+        var ax2 = ax1 + ac_w + Float32(6.0)
+        # Portal Openness (0..1), RT60 (0.1..4.0s), Wet Mix (0..1)
+        dl.add_rect(ax0, y, ac_w, Float32(18.0), theme.l0_canvas, Float32(3.0), Float32(1.0), theme.border_subtle)
+        dl.add_rect(ax0 + Float32(1.0), y + Float32(1.0), (ac_w - Float32(2.0)) * max(Float32(0.0), min(Float32(1.0), state.portal_openness)), Float32(16.0), theme.accent_soft, Float32(2.0))
+        _ad_draw_text(dl, font_slot, ui.font, "Port:" + _ad_fmt_2dp(state.portal_openness), ax0 + Float32(4.0), y + Float32(3.0), Float32(8.5), theme.text_primary)
+        if down and _ad_hit(mx, my, ax0, y, ac_w, Float32(18.0)):
+            state.portal_openness = max(Float32(0.0), min(Float32(1.0), (mx - ax0) / max(Float32(1.0), ac_w)))
+            state.dirty_audio_sync = True
+            act.kind = AUDIO_ACT_MIXER_CHANGED
+
+        var rt_u = max(Float32(0.0), min(Float32(1.0), (state.room_rt60_sec - Float32(0.1)) / Float32(3.9)))
+        dl.add_rect(ax1, y, ac_w, Float32(18.0), theme.l0_canvas, Float32(3.0), Float32(1.0), theme.border_subtle)
+        dl.add_rect(ax1 + Float32(1.0), y + Float32(1.0), (ac_w - Float32(2.0)) * rt_u, Float32(16.0), theme.accent_soft, Float32(2.0))
+        _ad_draw_text(dl, font_slot, ui.font, "RT60:" + _ad_fmt_2dp(state.room_rt60_sec), ax1 + Float32(4.0), y + Float32(3.0), Float32(8.5), theme.text_primary)
+        if down and _ad_hit(mx, my, ax1, y, ac_w, Float32(18.0)):
+            var u = max(Float32(0.0), min(Float32(1.0), (mx - ax1) / max(Float32(1.0), ac_w)))
+            state.room_rt60_sec = Float32(0.1) + u * Float32(3.9)
+            state.dirty_audio_sync = True
+            act.kind = AUDIO_ACT_MIXER_CHANGED
+
+        dl.add_rect(ax2, y, ac_w, Float32(18.0), theme.l0_canvas, Float32(3.0), Float32(1.0), theme.border_subtle)
+        dl.add_rect(ax2 + Float32(1.0), y + Float32(1.0), (ac_w - Float32(2.0)) * max(Float32(0.0), min(Float32(1.0), state.wet_mix)), Float32(16.0), theme.accent_soft, Float32(2.0))
+        _ad_draw_text(dl, font_slot, ui.font, "Wet:" + _ad_fmt_2dp(state.wet_mix), ax2 + Float32(4.0), y + Float32(3.0), Float32(8.5), theme.text_primary)
+        if down and _ad_hit(mx, my, ax2, y, ac_w, Float32(18.0)):
+            state.wet_mix = max(Float32(0.0), min(Float32(1.0), (mx - ax2) / max(Float32(1.0), ac_w)))
+            state.dirty_audio_sync = True
+            act.kind = AUDIO_ACT_MIXER_CHANGED
 
     else:
         # Tab 2: Modal Foley Audition Pads + Acoustic Portal Status

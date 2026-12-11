@@ -17,7 +17,10 @@ and water splashes directly into deterministic, zero-WAV procedural audio frames
 """
 from std.collections import List
 from std.math import abs, cos, exp, floor, isfinite, log, max, min, sin, sqrt
+from std.memory import bitcast
+from flint.assets.json import parse_json
 from flint.core.math import Vec3
+from flint.platform.os import read_bytes, write_bytes
 from flint.platform.dsp import (
     CytomicSVF,
     DSP_PI,
@@ -375,8 +378,22 @@ struct ModalVoice8(Copyable, ImplicitlyCopyable, Movable):
         other_material_id: Int = -1,
         pair_key: UInt64 = 0,
     ):
-        var sr = _clamp_f32(sample_rate, 8000.0, 192000.0, 48000.0)
         var preset = modal_material_preset(material_id)
+        self.trigger_preset(preset, impulse, speed, mass_kg, pan, sample_rate, seed, other_material_id, pair_key)
+
+    def trigger_preset(
+        mut self,
+        preset: ModalMaterialPreset,
+        impulse: Float32,
+        speed: Float32,
+        mass_kg: Float32,
+        pan: Float32,
+        sample_rate: Float32,
+        seed: Int,
+        other_material_id: Int = -1,
+        pair_key: UInt64 = 0,
+    ):
+        var sr = _clamp_f32(sample_rate, 8000.0, 192000.0, 48000.0)
         var imp = _clamp_f32(impulse, 0.0, 500.0, 1.0)
         var spd = _clamp_f32(speed, 0.0, 120.0, 1.0)
         var mass = _clamp_f32(mass_kg, 0.05, 500.0, preset.ref_mass_kg)
@@ -903,6 +920,42 @@ struct ModalFoleyBank(Copyable, Movable):
         self.trigger_count += 1
         return slot
 
+    def trigger_impact_preset(
+        mut self,
+        preset: ModalMaterialPreset,
+        impulse: Float32,
+        speed: Float32 = 2.0,
+        mass_kg: Float32 = 1.0,
+        pan: Float32 = 0.0,
+        other_material_id: Int = -1,
+        pair_key: UInt64 = 0,
+    ) -> Int:
+        """Triggers a SIMD8 modal impact voice using a custom `.flfoley` `ModalMaterialPreset`."""
+        var imp = _clamp_f32(impulse, 0.0, 500.0, 0.0)
+        var spd = _clamp_f32(speed, 0.0, 120.0, 0.0)
+        if imp <= Float32(1.0e-4) and spd <= Float32(1.0e-3):
+            return -1
+        var slot = -1
+        for i in range(FOLEY_MAX_IMPACT_VOICES):
+            if not self.impact_voices[i].active:
+                slot = i
+                break
+        if slot < 0:
+            var min_idx = 0
+            var min_e = self.impact_voices[0].energy
+            for i in range(1, FOLEY_MAX_IMPACT_VOICES):
+                if self.impact_voices[i].energy < min_e:
+                    min_e = self.impact_voices[i].energy
+                    min_idx = i
+            slot = min_idx
+            self.stolen_count += 1
+        var s = self._next_seed(pair_key ^ UInt64(preset.material_id + 17))
+        self.impact_voices[slot].trigger_preset(
+            preset, imp, spd, mass_kg, pan, self.sample_rate, s, other_material_id, pair_key
+        )
+        self.trigger_count += 1
+        return slot
+
     def _find_or_alloc_cont_slot(mut self, contact_key: UInt64, mode: Int) -> Int:
         var free_slot = -1
         var quiet_slot = 0
@@ -1200,3 +1253,380 @@ struct FoleySynthesizer(Copyable, Movable):
 
     def render_stereo(mut self, mut out_lr: List[Float32], frames: Int, additive: Bool = False):
         self.bank.render_interleaved(out_lr, frames, additive)
+
+
+# ==============================================================================
+# `.flfoley` Procedural Material Asset (Modal + 8-Band DDSP Noise + Scrape)
+# ==============================================================================
+
+comptime FLFOLEY_MAGIC_0: UInt8 = 70  # 'F'
+comptime FLFOLEY_MAGIC_1: UInt8 = 76  # 'L'
+comptime FLFOLEY_MAGIC_2: UInt8 = 70  # 'F'
+comptime FLFOLEY_MAGIC_3: UInt8 = 76  # 'L'
+comptime FLFOLEY_BIN_VERSION: UInt32 = 1
+
+
+@always_inline
+def _ddsp_band_hz(band: Int) -> Float32:
+    if band == 0:
+        return Float32(180.0)
+    if band == 1:
+        return Float32(360.0)
+    if band == 2:
+        return Float32(720.0)
+    if band == 3:
+        return Float32(1440.0)
+    if band == 4:
+        return Float32(2880.0)
+    if band == 5:
+        return Float32(4800.0)
+    if band == 6:
+        return Float32(7600.0)
+    return Float32(11520.0)
+
+
+@fieldwise_init
+struct FoleyMaterialAsset(Copyable, Movable):
+    """Serializable `.flfoley` procedural foley material (8-mode modal + 8-band DDSP noise + scrape).
+
+    Bridges `flint.ml.diff_audio` fitted recipes directly into `flint.audio.foley`,
+    `flint.audio.design.SoundBank`, and spatial `AudioServer` without importing `flint.ml`
+    inside `src/flint/audio/`.
+    """
+
+    var name: String
+    var preset: ModalMaterialPreset
+    var noise_bands: _F32x8
+    var noise_attack_sec: Float32
+    var noise_decay_sec: Float32
+    var valid: Bool
+
+    def __init__(out self, name: String = "wood", material_id: Int = FOLEY_MAT_WOOD):
+        self.name = name
+        self.preset = modal_material_preset(material_id)
+        self.noise_bands = _F32x8(0.08, 0.08, 0.06, 0.05, 0.04, 0.03, 0.02, 0.01)
+        self.noise_attack_sec = Float32(0.004)
+        self.noise_decay_sec = Float32(0.065)
+        self.valid = True
+
+
+def _flfoley_fmt_f3(v: Float32) -> String:
+    var fv = v if isfinite(v) else Float32(0.0)
+    var neg = fv < Float32(0.0)
+    var av = abs(fv)
+    var scaled = Int(av * Float32(1000.0) + Float32(0.5))
+    var whole = scaled // 1000
+    var frac = scaled % 1000
+    var s = String("-") if neg and scaled > 0 else String("")
+    s += String(whole) + "."
+    if frac < 100:
+        s += "0"
+    if frac < 10:
+        s += "0"
+    s += String(frac)
+    return s
+
+
+def save_flfoley_json(asset: FoleyMaterialAsset) -> String:
+    """Serializes a `FoleyMaterialAsset` into compact `<1 KB` `.flfoley` JSON."""
+    var p = asset.preset
+    var s = String('{"n":"') + asset.name + '","m":' + String(p.material_id)
+    s += ',"f0":' + _flfoley_fmt_f3(p.base_freq_hz)
+    s += ',"r":['
+    for i in range(8):
+        if i > 0:
+            s += ","
+        s += _flfoley_fmt_f3(p.mode_ratios[i])
+    s += '],"d":['
+    for i in range(8):
+        if i > 0:
+            s += ","
+        s += _flfoley_fmt_f3(p.base_decay_sec * p.mode_decays[i])
+    s += '],"g":['
+    for i in range(8):
+        if i > 0:
+            s += ","
+        s += _flfoley_fmt_f3(p.mode_gains[i])
+    s += '],"h":' + _flfoley_fmt_f3(p.hardness)
+    s += ',"nb":['
+    for i in range(8):
+        if i > 0:
+            s += ","
+        s += _flfoley_fmt_f3(asset.noise_bands[i])
+    s += '],"na":' + _flfoley_fmt_f3(asset.noise_attack_sec)
+    s += ',"nd":' + _flfoley_fmt_f3(asset.noise_decay_sec)
+    s += ',"sc":' + _flfoley_fmt_f3(p.scrape_center_hz)
+    s += ',"sq":' + _flfoley_fmt_f3(p.scrape_q)
+    s += ',"sr":' + _flfoley_fmt_f3(p.scrape_roughness)
+    s += ',"sg":' + _flfoley_fmt_f3(p.scrape_gain)
+    s += ',"rm":' + _flfoley_fmt_f3(p.ref_mass_kg) + "}"
+    return s
+
+
+def load_flfoley_json(text: String) -> FoleyMaterialAsset:
+    """Deserializes `.flfoley` JSON (also compatible with `ModalMaterialRecipe.to_json()`)."""
+    var out = FoleyMaterialAsset("invalid", FOLEY_MAT_WOOD)
+    out.valid = False
+    var raw = List[UInt8](capacity=text.byte_length())
+    for b in text.as_bytes():
+        raw.append(b)
+    var doc = parse_json(raw)
+    if not doc.valid or doc.root < 0:
+        return out^
+    var root = doc.root
+    out.name = doc.text(doc.object_get(root, "n"), "fitted_foley")
+    var mid = doc.integer(doc.object_get(root, "m"), FOLEY_MAT_CERAMIC)
+    var base_p = modal_material_preset(mid)
+    base_p.base_freq_hz = _clamp_f32(Float32(doc.number(doc.object_get(root, "f0"), Float64(base_p.base_freq_hz))), 30.0, 12000.0, 440.0)
+    base_p.hardness = _clamp_f32(Float32(doc.number(doc.object_get(root, "h"), Float64(base_p.hardness))), 0.01, 1.0, 0.7)
+    base_p.scrape_center_hz = _clamp_f32(Float32(doc.number(doc.object_get(root, "sc"), Float64(base_p.scrape_center_hz))), 120.0, 12000.0, 2200.0)
+    base_p.scrape_q = _clamp_f32(Float32(doc.number(doc.object_get(root, "sq"), Float64(base_p.scrape_q))), 0.4, 12.0, 2.0)
+    base_p.scrape_roughness = _clamp_f32(Float32(doc.number(doc.object_get(root, "sr"), Float64(base_p.scrape_roughness))), 0.0, 1.0, 0.45)
+    base_p.scrape_gain = _clamp_f32(Float32(doc.number(doc.object_get(root, "sg"), Float64(base_p.scrape_gain))), 0.0, 2.0, 0.25)
+    base_p.ref_mass_kg = _clamp_f32(Float32(doc.number(doc.object_get(root, "rm"), Float64(base_p.ref_mass_kg))), 0.05, 500.0, 1.0)
+    var rr = doc.object_get(root, "r")
+    if rr >= 0:
+        for i in range(min(8, doc.array_size(rr))):
+            base_p.mode_ratios[i] = _clamp_f32(Float32(doc.number(doc.at(rr, i), Float64(base_p.mode_ratios[i]))), 0.2, 24.0, 1.0)
+    var dd = doc.object_get(root, "d")
+    if dd >= 0 and doc.array_size(dd) > 0:
+        var max_d = Float32(0.015)
+        var raw_d = _F32x8(0.15)
+        for i in range(min(8, doc.array_size(dd))):
+            var dv = _clamp_f32(Float32(doc.number(doc.at(dd, i), 0.2)), 0.005, 4.0, 0.2)
+            raw_d[i] = dv
+            if dv > max_d:
+                max_d = dv
+        base_p.base_decay_sec = max_d
+        base_p.mode_decays = raw_d / _F32x8(max_d)
+    var gg = doc.object_get(root, "g")
+    if gg >= 0:
+        for i in range(min(8, doc.array_size(gg))):
+            base_p.mode_gains[i] = _clamp_f32(Float32(doc.number(doc.at(gg, i), 0.5)), 0.0, 4.0, 0.5)
+    var nb = doc.object_get(root, "nb")
+    if nb >= 0:
+        for i in range(min(8, doc.array_size(nb))):
+            out.noise_bands[i] = _clamp_f32(Float32(doc.number(doc.at(nb, i), 0.04)), 0.0, 2.0, 0.04)
+    out.noise_attack_sec = _clamp_f32(Float32(doc.number(doc.object_get(root, "na"), 0.005)), 0.0005, 0.5, 0.005)
+    out.noise_decay_sec = _clamp_f32(Float32(doc.number(doc.object_get(root, "nd"), 0.08)), 0.005, 2.0, 0.08)
+    out.preset = base_p
+    out.valid = True
+    return out^
+
+
+@always_inline
+def _flfoley_push_u32(mut buf: List[UInt8], v: UInt32):
+    buf.append(UInt8(v & UInt32(0xFF)))
+    buf.append(UInt8((v >> UInt32(8)) & UInt32(0xFF)))
+    buf.append(UInt8((v >> UInt32(16)) & UInt32(0xFF)))
+    buf.append(UInt8((v >> UInt32(24)) & UInt32(0xFF)))
+
+
+@always_inline
+def _flfoley_push_f32(mut buf: List[UInt8], v: Float32):
+    _flfoley_push_u32(buf, bitcast[DType.uint32](v))
+
+
+@always_inline
+def _flfoley_read_u32(data: List[UInt8], off: Int) -> UInt32:
+    return (
+        UInt32(data[off])
+        | (UInt32(data[off + 1]) << UInt32(8))
+        | (UInt32(data[off + 2]) << UInt32(16))
+        | (UInt32(data[off + 3]) << UInt32(24))
+    )
+
+
+@always_inline
+def _flfoley_read_f32(data: List[UInt8], off: Int) -> Float32:
+    return bitcast[DType.float32](_flfoley_read_u32(data, off))
+
+
+def encode_flfoley_bin(asset: FoleyMaterialAsset) -> List[UInt8]:
+    """Encodes a `FoleyMaterialAsset` into a compact binary `FLFL` v1 blob (~200 bytes)."""
+    var name_bytes = asset.name.as_bytes()
+    var nlen = min(255, len(name_bytes))
+    var out = List[UInt8](capacity=256)
+    out.append(FLFOLEY_MAGIC_0)
+    out.append(FLFOLEY_MAGIC_1)
+    out.append(FLFOLEY_MAGIC_2)
+    out.append(FLFOLEY_MAGIC_3)
+    _flfoley_push_u32(out, FLFOLEY_BIN_VERSION)
+    _flfoley_push_u32(out, UInt32(max(0, asset.preset.material_id)))
+    _flfoley_push_u32(out, UInt32(nlen))
+    for i in range(nlen):
+        out.append(name_bytes[i])
+    var p = asset.preset
+    _flfoley_push_f32(out, p.base_freq_hz)
+    _flfoley_push_f32(out, p.base_decay_sec)
+    _flfoley_push_f32(out, p.hardness)
+    _flfoley_push_f32(out, p.scrape_center_hz)
+    _flfoley_push_f32(out, p.scrape_q)
+    _flfoley_push_f32(out, p.scrape_roughness)
+    _flfoley_push_f32(out, p.scrape_gain)
+    _flfoley_push_f32(out, p.roll_rumble_hz)
+    _flfoley_push_f32(out, p.roll_grain_rate)
+    _flfoley_push_f32(out, p.roll_gain)
+    _flfoley_push_f32(out, p.ref_mass_kg)
+    _flfoley_push_f32(out, asset.noise_attack_sec)
+    _flfoley_push_f32(out, asset.noise_decay_sec)
+    for i in range(8):
+        _flfoley_push_f32(out, p.mode_ratios[i])
+    for i in range(8):
+        _flfoley_push_f32(out, p.mode_gains[i])
+    for i in range(8):
+        _flfoley_push_f32(out, p.mode_decays[i])
+    for i in range(8):
+        _flfoley_push_f32(out, asset.noise_bands[i])
+    return out^
+
+
+def decode_flfoley_bin(data: List[UInt8]) -> FoleyMaterialAsset:
+    """Decodes a binary `FLFL` v1 `.flfoley` blob."""
+    var out = FoleyMaterialAsset("invalid", FOLEY_MAT_WOOD)
+    out.valid = False
+    if len(data) < 16:
+        return out^
+    if (
+        data[0] != FLFOLEY_MAGIC_0
+        or data[1] != FLFOLEY_MAGIC_1
+        or data[2] != FLFOLEY_MAGIC_2
+        or data[3] != FLFOLEY_MAGIC_3
+    ):
+        return out^
+    var ver = _flfoley_read_u32(data, 4)
+    if ver != FLFOLEY_BIN_VERSION:
+        return out^
+    var mid = Int(_flfoley_read_u32(data, 8))
+    var nlen = Int(_flfoley_read_u32(data, 12))
+    var payload_off = 16 + nlen
+    if nlen < 0 or payload_off + (13 + 32) * 4 > len(data):
+        return out^
+    var nb = List[UInt8](capacity=nlen)
+    for i in range(nlen):
+        nb.append(data[16 + i])
+    out.name = String(unsafe_from_utf8=nb)
+    var p = modal_material_preset(mid)
+    var o = payload_off
+    p.base_freq_hz = _clamp_f32(_flfoley_read_f32(data, o), 30.0, 12000.0, 440.0)
+    o += 4
+    p.base_decay_sec = _clamp_f32(_flfoley_read_f32(data, o), 0.01, 4.0, 0.25)
+    o += 4
+    p.hardness = _clamp_f32(_flfoley_read_f32(data, o), 0.01, 1.0, 0.7)
+    o += 4
+    p.scrape_center_hz = _clamp_f32(_flfoley_read_f32(data, o), 120.0, 12000.0, 2200.0)
+    o += 4
+    p.scrape_q = _clamp_f32(_flfoley_read_f32(data, o), 0.4, 12.0, 2.0)
+    o += 4
+    p.scrape_roughness = _clamp_f32(_flfoley_read_f32(data, o), 0.0, 1.0, 0.45)
+    o += 4
+    p.scrape_gain = _clamp_f32(_flfoley_read_f32(data, o), 0.0, 2.0, 0.25)
+    o += 4
+    p.roll_rumble_hz = _clamp_f32(_flfoley_read_f32(data, o), 20.0, 2000.0, 120.0)
+    o += 4
+    p.roll_grain_rate = _clamp_f32(_flfoley_read_f32(data, o), 1.0, 200.0, 22.0)
+    o += 4
+    p.roll_gain = _clamp_f32(_flfoley_read_f32(data, o), 0.0, 2.0, 0.55)
+    o += 4
+    p.ref_mass_kg = _clamp_f32(_flfoley_read_f32(data, o), 0.05, 500.0, 1.0)
+    o += 4
+    out.noise_attack_sec = _clamp_f32(_flfoley_read_f32(data, o), 0.0005, 0.5, 0.005)
+    o += 4
+    out.noise_decay_sec = _clamp_f32(_flfoley_read_f32(data, o), 0.005, 2.0, 0.08)
+    o += 4
+    for i in range(8):
+        p.mode_ratios[i] = _clamp_f32(_flfoley_read_f32(data, o), 0.2, 24.0, 1.0)
+        o += 4
+    for i in range(8):
+        p.mode_gains[i] = _clamp_f32(_flfoley_read_f32(data, o), 0.0, 4.0, 0.5)
+        o += 4
+    for i in range(8):
+        p.mode_decays[i] = _clamp_f32(_flfoley_read_f32(data, o), 0.01, 4.0, 0.5)
+        o += 4
+    for i in range(8):
+        out.noise_bands[i] = _clamp_f32(_flfoley_read_f32(data, o), 0.0, 2.0, 0.04)
+        o += 4
+    out.preset = p
+    out.valid = True
+    return out^
+
+
+def save_flfoley_file(path: String, asset: FoleyMaterialAsset, binary: Bool = False) -> Bool:
+    """Writes a `.flfoley` asset file to disk (JSON by default, or compact `FLFL` binary)."""
+    if binary:
+        var bin = encode_flfoley_bin(asset)
+        return write_bytes(path, bin)
+    var js = save_flfoley_json(asset)
+    var buf = List[UInt8](capacity=js.byte_length())
+    for b in js.as_bytes():
+        buf.append(b)
+    return write_bytes(path, buf)
+
+
+def load_flfoley_file(path: String) -> FoleyMaterialAsset:
+    """Loads a `.flfoley` asset from disk, auto-detecting `FLFL` binary vs JSON."""
+    var data = read_bytes(path)
+    if (
+        len(data) >= 4
+        and data[0] == FLFOLEY_MAGIC_0
+        and data[1] == FLFOLEY_MAGIC_1
+        and data[2] == FLFOLEY_MAGIC_2
+        and data[3] == FLFOLEY_MAGIC_3
+    ):
+        return decode_flfoley_bin(data)
+    if len(data) == 0:
+        var inv = FoleyMaterialAsset("missing", FOLEY_MAT_WOOD)
+        inv.valid = False
+        return inv^
+    return load_flfoley_json(String(unsafe_from_utf8=data))
+
+
+def synthesize_foley_asset_pcm16(
+    asset: FoleyMaterialAsset,
+    impulse: Float32 = 4.0,
+    speed: Float32 = 3.0,
+    mass_kg: Float32 = 1.0,
+    duration_sec: Float32 = 0.65,
+    sample_rate: Int = 48000,
+    seed: Int = 1337,
+) -> List[Int16]:
+    """Renders a `.flfoley` `FoleyMaterialAsset` (SIMD8 modal body + 8-band DDSP filtered noise
+    + resonant scrape friction residual) into mono PCM16 ready for spatial `AudioServer` playback."""
+    var sr = max(8000, min(192000, sample_rate))
+    var sr_f = Float32(sr)
+    var frames = max(64, min(sr * 4, Int(_clamp_f32(duration_sec, 0.02, 4.0, 0.65) * sr_f)))
+    var voice = ModalVoice8()
+    voice.trigger_preset(asset.preset, impulse, speed, mass_kg, Float32(0.0), sr_f, seed)
+
+    var band_svfs = Array[CytomicSVF, 8](fill=CytomicSVF())
+    for b in range(8):
+        band_svfs[b].set_params(min(sr_f * Float32(0.45), _ddsp_band_hz(b)), Float32(1.4), sr_f)
+    var scrape_svf = CytomicSVF()
+    scrape_svf.set_params(
+        min(sr_f * Float32(0.45), max(Float32(120.0), asset.preset.scrape_center_hz)),
+        max(Float32(0.5), asset.preset.scrape_q),
+        sr_f,
+    )
+    var n_atk = max(Float32(0.0005), asset.noise_attack_sec)
+    var n_dec = max(Float32(0.01), asset.noise_decay_sec)
+    var scrape_scale = asset.preset.scrape_gain * (Float32(0.25) + Float32(0.75) * asset.preset.scrape_roughness)
+    var inv_sr = Float32(1.0) / sr_f
+
+    var out = List[Int16](capacity=frames)
+    for i in range(frames):
+        var t = Float32(i) * inv_sr
+        var modal_s = voice.step()
+        var w = hash_white_noise(seed * 97 + i * 13 + 7)
+        var n_env = (Float32(1.0) - exp(-t / n_atk)) * exp(-t / n_dec)
+        var ddsp_n = Float32(0.0)
+        for b in range(8):
+            var bg = asset.noise_bands[b]
+            if bg > Float32(1e-4):
+                _ = band_svfs[b].process(w)
+                ddsp_n += band_svfs[b].bp * bg
+        _ = scrape_svf.process(w)
+        var scrape_s = scrape_svf.bp * scrape_scale * exp(-t / max(Float32(0.04), n_dec * Float32(1.5))) * Float32(0.18)
+        var mixed = soft_clip_tanh(modal_s + ddsp_n * n_env * Float32(0.22) + scrape_s)
+        var q = Int(max(Float32(-1.0), min(Float32(1.0), mixed)) * Float32(32767.0))
+        out.append(Int16(q))
+    return out^

@@ -63,6 +63,22 @@ struct BiomeWeatherState(Copyable, ImplicitlyCopyable, Movable):
         self.time_of_day_01 = 0.5
 
 
+def blend_biome_weather(a: BiomeWeatherState, b: BiomeWeatherState, t_in: Float32) -> BiomeWeatherState:
+    """Blends two biome weather zones smoothly for multi-zone environmental soundscape transitions."""
+    var t = _clamp_fin(t_in, 0.0, 1.0, 0.0)
+    var inv = Float32(1.0) - t
+    var out = BiomeWeatherState()
+    out.wind_speed_mps = a.wind_speed_mps * inv + b.wind_speed_mps * t
+    out.wind_dir = (a.wind_dir * inv + b.wind_dir * t).normalized()
+    out.gustiness = a.gustiness * inv + b.gustiness * t
+    out.rain_intensity = a.rain_intensity * inv + b.rain_intensity * t
+    out.foliage_density = a.foliage_density * inv + b.foliage_density * t
+    out.wetness = a.wetness * inv + b.wetness * t
+    out.surface_material_id = a.surface_material_id if t < Float32(0.5) else b.surface_material_id
+    out.time_of_day_01 = a.time_of_day_01 * inv + b.time_of_day_01 * t
+    return out
+
+
 struct BiomeSoundscapeGenerator(Movable):
     """Zero-WAV procedural wind, rain, foliage-rustle, and puddle-splash generator.
     Updates `CytomicSVF` coefficients at a 32-sample control sub-block rate (zero 48 kHz `tan()`)."""
@@ -82,6 +98,9 @@ struct BiomeSoundscapeGenerator(Movable):
     var cur_gust_mod: Float32
     var gust_mod_step: Float32
     var svf_update_count: Int
+    var circadian_phase: Float32
+    var cricket_carrier_phase: Float32
+    var cricket_pulse_phase: Float32
 
     def __init__(out self, sample_rate: Float32 = 48000.0, seed: UInt64 = 0xB10E50AD):
         var sr = _clamp_fin(sample_rate, 8000.0, 192000.0, 48000.0)
@@ -101,6 +120,9 @@ struct BiomeSoundscapeGenerator(Movable):
         self.cur_gust_mod = 1.0
         self.gust_mod_step = 0.0
         self.svf_update_count = 0
+        self.circadian_phase = 0.0
+        self.cricket_carrier_phase = 0.0
+        self.cricket_pulse_phase = 0.0
 
     def _update_control_rate(mut self, wind_spd: Float32, gust: Float32):
         """Control-rate (every 32 samples) SVF & gust LFO coefficient update — zero per-sample `tan()`/`sin()`."""
@@ -128,6 +150,13 @@ struct BiomeSoundscapeGenerator(Movable):
         var rain = _clamp_fin(weather.rain_intensity, 0.0, 1.0, 0.0)
         var foliage = _clamp_fin(weather.foliage_density, 0.0, 1.0, 0.0)
         var wet = _clamp_fin(weather.wetness, 0.0, 1.0, 0.0)
+        var tod = _clamp_fin(weather.time_of_day_01, 0.0, 1.0, 0.5)
+        # Circadian weighting: daylight peaks at noon (0.5), night peaks at midnight (0.0/1.0)
+        var day_weight = max(Float32(0.0), Float32(0.5) - Float32(0.5) * cos(DSP_TAU * tod))
+        var night_weight = Float32(1.0) - day_weight
+        # Dawn chorus peaks around tod=0.25..0.33
+        var dawn_dist = abs(tod - Float32(0.28))
+        var dawn_weight = max(Float32(0.0), Float32(1.0) - dawn_dist * Float32(7.0))
 
         # Control-rate SVF & gust update every 32 samples (1.5 kHz @ 48 kHz)
         if self.ctrl_counter <= 0:
@@ -139,17 +168,39 @@ struct BiomeSoundscapeGenerator(Movable):
         var eff_wind = wind_spd * gust_mod
         var wind_norm = min(Float32(1.0), eff_wind / Float32(25.0))
 
-        # 1. Aeolian wind (Strouhal bandpass resonance + granular atmospheric bed)
+        # 1. Aeolian wind (slightly warmer/calmer at night, brighter thermal gusts by day)
         var w_noise = self.pink_wind.next()
         var w_bp = self.wind_svf.process(w_noise)
         var gran = self.granular.step(wind_norm * Float32(1.2) + rain * Float32(0.5))
-        var wind_s = soft_clip_tanh((w_bp * Float32(0.65) + gran * Float32(0.35)) * (Float32(0.08) + wind_norm * Float32(0.75)))
+        var tod_wind_scale = Float32(0.85) + day_weight * Float32(0.25)
+        var wind_s = soft_clip_tanh((w_bp * Float32(0.65) + gran * Float32(0.35)) * (Float32(0.08) + wind_norm * Float32(0.75)) * tod_wind_scale)
 
-        # 2. Foliage rustle (high-frequency shimmering scaled by wind & canopy density)
+        # 2. Foliage rustle + time-of-day bio-ambience (nocturnal crickets at night, dawn harmonic warble)
         var r_raw = self.pink_rustle.next()
         var r_filt = self.rustle_svf.process(r_raw)
         var rustle_gain = foliage * (Float32(0.04) + wind_norm * Float32(0.65) + rain * Float32(0.25))
-        var foliage_s = soft_clip_tanh(r_filt * rustle_gain)
+        var bio_s = Float32(0.0)
+        var dry_calm = max(Float32(0.0), Float32(1.0) - rain * Float32(0.85)) * (Float32(0.25) + foliage * Float32(0.75))
+        if dry_calm > Float32(0.02):
+            self.cricket_pulse_phase += Float32(3.8) / self.sample_rate
+            if self.cricket_pulse_phase >= Float32(1.0):
+                self.cricket_pulse_phase -= Float32(1.0)
+            self.circadian_phase += Float32(0.55) / self.sample_rate
+            if self.circadian_phase >= Float32(1.0):
+                self.circadian_phase -= Float32(1.0)
+            var chirp_hz = Float32(4350.0) if night_weight > Float32(0.5) else (Float32(2650.0) + sin(DSP_TAU * self.circadian_phase) * Float32(420.0))
+            self.cricket_carrier_phase += chirp_hz / self.sample_rate
+            if self.cricket_carrier_phase >= Float32(1.0):
+                self.cricket_carrier_phase -= Float32(1.0)
+            var carrier = sin(DSP_TAU * self.cricket_carrier_phase)
+            if night_weight > Float32(0.35):
+                var gate_n = max(Float32(0.0), sin(DSP_TAU * self.cricket_pulse_phase))
+                var burst_n = max(Float32(0.0), sin(DSP_TAU * self.circadian_phase))
+                bio_s += carrier * gate_n * gate_n * burst_n * (night_weight - Float32(0.35)) * dry_calm * Float32(0.14)
+            if dawn_weight > Float32(0.01):
+                var gate_d = max(Float32(0.0), sin(DSP_TAU * self.cricket_pulse_phase * Float32(0.5)))
+                bio_s += carrier * gate_d * dawn_weight * dry_calm * Float32(0.10)
+        var foliage_s = soft_clip_tanh(r_filt * rustle_gain + bio_s)
 
         # 3. Stochastic raindrop foley strikes + continuous rain sheet
         var rain_s = Float32(0.0)

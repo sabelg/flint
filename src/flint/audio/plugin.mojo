@@ -39,11 +39,13 @@ from flint.audio.acoustics import (
     AcousticOcclusionResult,
     AcousticPortal,
     CLEAR_CUTOFF_HZ,
+    MultiBandRoomAcoustics,
     PortalDiffractionResult,
     RoomProbeResult,
     evaluate_emitter_acoustics,
     evaluate_portal_diffraction,
     probe_room_sabine_rt60,
+    trace_multiband_room_acoustics,
 )
 from flint.audio.biome_soundscape import (
     BiomeWeatherState,
@@ -1126,9 +1128,15 @@ def _sys_audio_sync(
             var due_frame = (sync.room_probe_frame % max(1, sync.room_probe_every_n)) == 0
             sync.room_probe_frame += 1
             if moved_enough or due_frame:
+                var has_mb = len(sync.occlusion_bvh) > 0
+                var mb_ac = (
+                    trace_multiband_room_acoustics(sync.occlusion_bvh[0], sync.material_table, listener_pos)
+                    if has_mb
+                    else MultiBandRoomAcoustics()
+                )
                 var probe = (
-                    probe_room_sabine_rt60(sync.occlusion_bvh[0], sync.material_table, listener_pos)
-                    if len(sync.occlusion_bvh) > 0
+                    mb_ac.to_room_probe_result()
+                    if has_mb
                     else probe_physics_room_sabine_rt60(
                         phys_opt.value()[unsafe_offset=0],
                         sync.material_table,
@@ -1144,7 +1152,7 @@ def _sys_audio_sync(
                 if use_convolver:
                     var fdn_probe = probe
                     if sync.dynamic_reverb_zone == 3:
-                        # UPOLA convolver renders zone-3 wet tail; mute zone-3 FDN wet send
+                        # NUPOLA convolver renders zone-3 wet tail; mute zone-3 FDN wet send
                         # to avoid double-reverberating while keeping RT60 telemetry updated.
                         fdn_probe.wet_send = Float32(0.0)
                     _ = server.apply_room_probe_result(fdn_probe, zone=sync.dynamic_reverb_zone)
@@ -1153,9 +1161,12 @@ def _sys_audio_sync(
                         sync.last_convolver_rt60 < Float32(0.0)
                         or abs(probe.sabine_rt60_sec - sync.last_convolver_rt60) > Float32(0.18)
                     ):
-                        _ = server.install_procedural_room_ir(
-                            probe.sabine_rt60_sec, Float32(10.0), wet_ir, 9001 + sync.room_probe_count
-                        )
+                        if has_mb:
+                            _ = server.install_multiband_room_ir(mb_ac, wet_ir, 9001 + sync.room_probe_count)
+                        else:
+                            _ = server.install_procedural_room_ir(
+                                probe.sabine_rt60_sec, Float32(10.0), wet_ir, 9001 + sync.room_probe_count
+                            )
                         sync.last_convolver_rt60 = probe.sabine_rt60_sec
                     else:
                         _ = server.set_convolver_enabled(True, wet_ir, 3)

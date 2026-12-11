@@ -8,8 +8,9 @@ Provides geometry-driven 3D acoustic propagation over `Bvh8MeshCollider`:
   - 6-ray listener room-enclosure Sabine `RT60 = 0.161 * V / A` probe driving FDN reverb decay
 """
 from std.collections import List
-from std.math import sqrt, exp, abs, isfinite, max, min, acos
+from std.math import sqrt, exp, log, abs, isfinite, max, min, acos, cos, sin
 from flint.core.math import Vec3
+from flint.core.rng import DetRng
 from flint.physics.bvh import Bvh8MeshCollider
 
 comptime MAT_STRUCTURAL_DEFAULT: UInt16 = 0
@@ -630,3 +631,313 @@ def evaluate_portal_diffraction(
                 )
 
     return res
+
+
+# ---------------------------------------------------------------------------
+# Multi-Band (Low/Mid/High) + Scattering Multi-Bounce BVH8 Acoustic Raytracer
+# ---------------------------------------------------------------------------
+
+comptime SPEED_OF_SOUND_MPS: Float32 = 343.0
+comptime _ACOUSTIC_PI: Float32 = 3.14159265358979323846
+comptime _ACOUSTIC_TAU: Float32 = 6.28318530717958647692
+comptime _ACOUSTIC_GOLDEN_ANGLE: Float32 = 2.39996322972865332
+
+
+@fieldwise_init
+struct AcousticEarlyReflection(Copyable, ImplicitlyCopyable, Movable):
+    """Geometry-coupled directional early reflection tap from multi-bounce BVH8 raytracing."""
+    var delay_sec: Float32
+    var direction: Vec3       # Unit direction from listener toward arrival reflection point
+    var gain_low: Float32
+    var gain_mid: Float32
+    var gain_high: Float32
+    var bounce_count: Int
+    var scattering: Float32
+
+    def __init__(out self):
+        self.delay_sec = 0.0
+        self.direction = Vec3(0.0, 0.0, -1.0)
+        self.gain_low = 0.0
+        self.gain_mid = 0.0
+        self.gain_high = 0.0
+        self.bounce_count = 1
+        self.scattering = 0.15
+
+
+struct MultiBandRoomAcoustics(Copyable, Movable):
+    """3-band (low/mid/high) Eyring-Sabine reverb + directional early reflections from BVH8 rays."""
+    var total_rays: Int
+    var hit_rays: Int
+    var total_bounces: Int
+    var enclosure_factor: Float32
+    var mean_free_path_m: Float32
+    var estimated_volume_m3: Float32
+    var estimated_surface_area_m2: Float32
+    var mean_absorption_low: Float32
+    var mean_absorption_mid: Float32
+    var mean_absorption_high: Float32
+    var mean_scattering: Float32
+    var rt60_low: Float32
+    var rt60_mid: Float32
+    var rt60_high: Float32
+    var fdn_feedback_low: Float32
+    var fdn_feedback_mid: Float32
+    var fdn_feedback_high: Float32
+    var wet_send: Float32
+    var early_reflections: List[AcousticEarlyReflection]
+
+    def __init__(out self):
+        self.total_rays = 0
+        self.hit_rays = 0
+        self.total_bounces = 0
+        self.enclosure_factor = 0.0
+        self.mean_free_path_m = 30.0
+        self.estimated_volume_m3 = 0.0
+        self.estimated_surface_area_m2 = 0.0
+        self.mean_absorption_low = 1.0
+        self.mean_absorption_mid = 1.0
+        self.mean_absorption_high = 1.0
+        self.mean_scattering = 0.2
+        self.rt60_low = 0.18
+        self.rt60_mid = 0.18
+        self.rt60_high = 0.16
+        self.fdn_feedback_low = 0.45
+        self.fdn_feedback_mid = 0.45
+        self.fdn_feedback_high = 0.40
+        self.wet_send = 0.06
+        self.early_reflections = List[AcousticEarlyReflection]()
+
+    def to_room_probe_result(self) -> RoomProbeResult:
+        """Projects 3-band room acoustics onto a backwards-compatible `RoomProbeResult`."""
+        var out = RoomProbeResult()
+        out.hit_count = min(6, Int(self.enclosure_factor * Float32(6.0) + Float32(0.5)))
+        out.enclosure_factor = self.enclosure_factor
+        out.mean_distance_m = self.mean_free_path_m * Float32(0.5)
+        out.estimated_volume_m3 = self.estimated_volume_m3
+        out.sabine_rt60_sec = self.rt60_mid
+        out.fdn_feedback = self.fdn_feedback_mid
+        out.wet_send = self.wet_send
+        return out^
+
+
+@always_inline
+def _fibonacci_sphere_dir(i: Int, n: Int) -> Vec3:
+    var y = Float32(1.0) - (Float32(i) + Float32(0.5)) * (Float32(2.0) / Float32(max(1, n)))
+    var r = sqrt(max(Float32(0.0), Float32(1.0) - y * y))
+    var phi = Float32(i) * _ACOUSTIC_GOLDEN_ANGLE
+    return Vec3(cos(phi) * r, y, sin(phi) * r)
+
+
+@always_inline
+def _cosine_hemisphere_dir(normal: Vec3, u1: Float32, u2: Float32) -> Vec3:
+    var r = sqrt(max(Float32(0.0), min(Float32(1.0), u1)))
+    var phi = _ACOUSTIC_TAU * u2
+    var basis = _orthonormal_basis(normal)
+    var u = basis[0]
+    var v = basis[1]
+    var z = sqrt(max(Float32(0.0), Float32(1.0) - r * r))
+    return (u * (r * cos(phi)) + v * (r * sin(phi)) + normal * z).normalized()
+
+
+@always_inline
+def _eyring_rt60(mfp: Float32, alpha: Float32, enclosure: Float32) -> Float32:
+    """Eyring-Sabine RT60 from mean free path `MFP = 4V / S` and band absorption `alpha`:
+    `RT60 = 0.161 * V / (-S * ln(1 - alpha)) = 0.04025 * MFP / (-ln(1 - alpha))`."""
+    var a_eff = max(Float32(0.015), min(Float32(0.995), alpha * enclosure + Float32(1.0) - enclosure))
+    var denom = max(Float32(0.015), -log(Float32(1.0) - a_eff))
+    var rt = Float32(0.04025) * mfp / denom
+    if not isfinite(rt):
+        return Float32(0.18)
+    return max(Float32(0.08), min(Float32(6.5), rt))
+
+
+def _sort_early_reflections_by_delay(mut refs: List[AcousticEarlyReflection]):
+    var n = len(refs)
+    for i in range(1, n):
+        var key = refs[i]
+        var j = i - 1
+        while j >= 0 and refs[j].delay_sec > key.delay_sec:
+            refs[j + 1] = refs[j]
+            j -= 1
+        refs[j + 1] = key
+
+
+def trace_multiband_room_acoustics(
+    bvh: Bvh8MeshCollider,
+    materials: AcousticMaterialTable,
+    listener_pos: Vec3,
+    source_pos: Vec3 = Vec3(),
+    num_rays: Int = 24,
+    max_bounces: Int = 3,
+    max_ray_dist: Float32 = 60.0,
+    seed: Int = 1337,
+    has_source: Bool = False,
+) -> MultiBandRoomAcoustics:
+    """Traces multi-bounce stochastic + specular/scattered rays over `Bvh8MeshCollider` using all
+    3 frequency bands (`absorption_low`, `absorption_mid`, `absorption_high`) and `scattering`
+    from `AcousticMaterial`. Produces per-band Eyring-Sabine RT60 and geometry-coupled
+    directional early reflections (for FOA/HOA or NUPOLA IR synthesis)."""
+    var out = MultiBandRoomAcoustics()
+    var rays = max(6, min(128, num_rays))
+    var bounces = max(1, min(6, max_bounces))
+    out.total_rays = rays
+    if (
+        len(bvh.nodes) == 0
+        or bvh.root_node < 0
+        or not isfinite(listener_pos.x)
+        or not isfinite(listener_pos.y)
+        or not isfinite(listener_pos.z)
+    ):
+        return out^
+
+    var safe_max = max(Float32(0.5), min(Float32(200.0), max_ray_dist)) if isfinite(max_ray_dist) else Float32(60.0)
+    var src = source_pos if has_source else listener_pos
+    var eps = Float32(0.025)
+    var rng = DetRng(UInt64(seed if seed != 0 else 1337))
+
+    var primary_hits = 0
+    var bounce_hits = 0
+    var seg_len_sum = Float64(0.0)
+    var seg_len_count = 0
+    var r3_sum = Float64(0.0)
+    var r2_sum = Float64(0.0)
+    var abs_lo_sum = Float64(0.0)
+    var abs_mid_sum = Float64(0.0)
+    var abs_hi_sum = Float64(0.0)
+    var scat_sum = Float64(0.0)
+    var weight_sum = Float64(0.0)
+
+    # First-order reflections and multi-bounce taps collected up to 160 ms
+    var max_early_refs = 24
+
+    for ri in range(rays):
+        var ray_dir = _fibonacci_sphere_dir(ri, rays)
+        var orig = listener_pos + ray_dir * eps
+        var e_lo = Float32(1.0)
+        var e_mid = Float32(1.0)
+        var e_hi = Float32(1.0)
+        var path_dist = Float32(0.0)
+        var arrival_dir = ray_dir
+
+        for b in range(bounces):
+            var hit = bvh.raycast(orig, ray_dir, safe_max)
+            if not hit.hit or not isfinite(hit.t):
+                # Escaped to open sky/outdoors: add anechoic escape absorption weight
+                var escape_w = Float64(0.65) if b == 0 else Float64(0.25)
+                abs_lo_sum += escape_w
+                abs_mid_sum += escape_w
+                abs_hi_sum += escape_w
+                weight_sum += escape_w
+                break
+
+            var d = max(Float32(0.15), min(safe_max, hit.t))
+            path_dist += d
+            if b == 0:
+                primary_hits += 1
+                r3_sum += Float64(d) * Float64(d) * Float64(d)
+                r2_sum += Float64(d) * Float64(d)
+            bounce_hits += 1
+            seg_len_sum += Float64(d)
+            seg_len_count += 1
+
+            var mat = materials.get(hit.material_id)
+            var a_lo = max(Float32(0.01), min(Float32(0.99), mat.absorption_low if isfinite(mat.absorption_low) else Float32(0.1)))
+            var a_mid = max(Float32(0.01), min(Float32(0.99), mat.absorption_mid if isfinite(mat.absorption_mid) else Float32(0.12)))
+            var a_hi = max(Float32(0.01), min(Float32(0.99), mat.absorption_high if isfinite(mat.absorption_high) else Float32(0.18)))
+            var scat = max(Float32(0.0), min(Float32(1.0), mat.scattering if isfinite(mat.scattering) else Float32(0.2)))
+
+            # Surface energy reflectance per band
+            var refl_lo = sqrt(max(Float32(0.005), Float32(1.0) - a_lo))
+            var refl_mid = sqrt(max(Float32(0.005), Float32(1.0) - a_mid))
+            var refl_hi = sqrt(max(Float32(0.005), Float32(1.0) - a_hi))
+            e_lo *= refl_lo
+            e_mid *= refl_mid
+            e_hi *= refl_hi
+
+            var bw = Float64(1.0) / Float64(b + 1)
+            abs_lo_sum += Float64(a_lo) * bw
+            abs_mid_sum += Float64(a_mid) * bw
+            abs_hi_sum += Float64(a_hi) * bw
+            scat_sum += Float64(scat) * bw
+            weight_sum += bw
+
+            # Compute outward normal facing incoming ray
+            var nrm = hit.normal
+            if nrm.dot(ray_dir) > Float32(0.0):
+                nrm = nrm * Float32(-1.0)
+            var hit_pt = orig + ray_dir * d
+
+            # Record geometry-coupled early reflection if visible to source (or self-echo when source == listener)
+            if len(out.early_reflections) < max_early_refs:
+                var to_src = src - hit_pt
+                var d_src = to_src.length()
+                var total_d = path_dist + d_src
+                var delay_s = total_d / SPEED_OF_SOUND_MPS
+                if delay_s >= Float32(0.0015) and delay_s <= Float32(0.16):
+                    var src_visible = True
+                    if d_src > Float32(0.1):
+                        src_visible = _bvh_segment_clear(bvh, True, hit_pt + nrm * eps, src, eps)
+                    if src_visible:
+                        # Distance attenuation + air absorption (~high frequencies attenuate slightly more)
+                        var dist_att = Float32(1.0) / max(Float32(1.0), total_d * Float32(0.65))
+                        var air_hi = exp(-total_d * Float32(0.008))
+                        var tap = AcousticEarlyReflection(
+                            delay_s,
+                            arrival_dir,
+                            e_lo * dist_att,
+                            e_mid * dist_att,
+                            e_hi * dist_att * air_hi,
+                            b + 1,
+                            scat,
+                        )
+                        out.early_reflections.append(tap)
+
+            # Next bounce direction: blend specular reflection with cosine-hemisphere scattering
+            var spec = (ray_dir - nrm * (Float32(2.0) * ray_dir.dot(nrm))).normalized()
+            var diff = _cosine_hemisphere_dir(nrm, rng.next_f32(), rng.next_f32())
+            var next_dir = spec * (Float32(1.0) - scat) + diff * scat
+            var nl2 = next_dir.length_squared()
+            ray_dir = next_dir * (Float32(1.0) / sqrt(nl2)) if nl2 > Float32(1.0e-8) else spec
+            if ray_dir.dot(nrm) < Float32(0.05):
+                ray_dir = (ray_dir + nrm * Float32(0.2)).normalized()
+            orig = hit_pt + nrm * eps
+
+    out.hit_rays = primary_hits
+    out.total_bounces = bounce_hits
+    out.enclosure_factor = Float32(primary_hits) / Float32(rays)
+
+    if primary_hits == 0 or seg_len_count == 0 or weight_sum <= 1.0e-6:
+        return out^
+
+    # Mean free path across all hit ray segments: for convex/closed rooms MFP = 4V/S
+    # Note: first ray from interior point has average distance ~0.5 * MFP; bounce segments are ~1.0 * MFP
+    var mfp = Float32(seg_len_sum / Float64(seg_len_count))
+    if bounces == 1:
+        mfp *= Float32(1.5)
+    out.mean_free_path_m = max(Float32(0.5), min(Float32(120.0), mfp))
+
+    # Spherical Monte Carlo estimators from primary rays:
+    # V ≈ (4*pi/3) * mean(r^3), S ≈ 4*pi * mean(r^2)
+    var inv_h = Float64(1.0) / Float64(primary_hits)
+    var vol64 = (4.0 * Float64(_ACOUSTIC_PI) / 3.0) * (r3_sum * inv_h) * Float64(out.enclosure_factor)
+    var area64 = (4.0 * Float64(_ACOUSTIC_PI)) * (r2_sum * inv_h) * Float64(out.enclosure_factor)
+    out.estimated_volume_m3 = Float32(max(1.0, min(1.0e7, vol64)))
+    out.estimated_surface_area_m2 = Float32(max(1.0, min(1.0e6, area64)))
+
+    out.mean_absorption_low = Float32(max(0.01, min(0.99, abs_lo_sum / weight_sum)))
+    out.mean_absorption_mid = Float32(max(0.01, min(0.99, abs_mid_sum / weight_sum)))
+    out.mean_absorption_high = Float32(max(0.01, min(0.99, abs_hi_sum / weight_sum)))
+    out.mean_scattering = Float32(max(0.0, min(1.0, scat_sum / max(1.0, Float64(bounce_hits)))))
+
+    out.rt60_low = _eyring_rt60(out.mean_free_path_m, out.mean_absorption_low, out.enclosure_factor)
+    out.rt60_mid = _eyring_rt60(out.mean_free_path_m, out.mean_absorption_mid, out.enclosure_factor)
+    out.rt60_high = _eyring_rt60(out.mean_free_path_m, out.mean_absorption_high, out.enclosure_factor)
+
+    var tau_mean = Float32(0.0432)
+    out.fdn_feedback_low = max(Float32(0.22), min(Float32(0.95), exp(Float32(-6.907755) * tau_mean / out.rt60_low)))
+    out.fdn_feedback_mid = max(Float32(0.22), min(Float32(0.95), exp(Float32(-6.907755) * tau_mean / out.rt60_mid)))
+    out.fdn_feedback_high = max(Float32(0.20), min(Float32(0.94), exp(Float32(-6.907755) * tau_mean / out.rt60_high)))
+    out.wet_send = Float32(0.05) + out.enclosure_factor * (Float32(0.22) + out.mean_scattering * Float32(0.10))
+
+    _sort_early_reflections_by_delay(out.early_reflections)
+    return out^

@@ -19,7 +19,13 @@ from std.math import exp, abs, isfinite
 from flint.core.math import Vec3
 from flint.assets.json import JsonDocument, parse_json
 from flint.audio.attenuation import AttenuationPreset, attenuation_curve_from_name
-from flint.audio.foley import ModalFoleyBank, FOLEY_MAT_WATER
+from flint.audio.foley import (
+    FoleyMaterialAsset,
+    ModalFoleyBank,
+    FOLEY_MAT_WATER,
+    load_flfoley_file,
+    synthesize_foley_asset_pcm16,
+)
 from flint.audio.server import (
     AudioServer,
     SoundHandle,
@@ -314,6 +320,65 @@ struct SoundBank(Movable):
     def bind_clip(mut self, name: String, asset_id: Int):
         """Names an already-registered asset so events can reference it as `"clip": name`."""
         self.clip_ids[name] = asset_id
+
+    def register_foley_asset(
+        mut self,
+        mut server: AudioServer,
+        asset: FoleyMaterialAsset,
+        impulse: Float32 = 4.0,
+        speed: Float32 = 3.0,
+        mass_kg: Float32 = 1.0,
+        duration_sec: Float32 = 0.65,
+        alias_name: String = "",
+    ) -> Int:
+        """Synthesizes a `.flfoley` procedural material (SIMD8 modal + 8-band DDSP noise + scrape)
+        and registers it on `AudioServer` so `SoundEvent`s route it through full 3D HRTF/occlusion/reverb."""
+        if not asset.valid:
+            return -1
+        var pcm = synthesize_foley_asset_pcm16(asset, impulse, speed, mass_kg, duration_sec, server.sample_rate)
+        var aid = server.register_pcm16_asset(pcm, 1, server.sample_rate)
+        if aid >= 0:
+            var key = alias_name if alias_name.byte_length() > 0 else asset.name
+            self.clip_ids[key] = aid
+        return aid
+
+    def load_foley_file(
+        mut self,
+        mut server: AudioServer,
+        path: String,
+        alias_name: String = "",
+        impulse: Float32 = 4.0,
+        duration_sec: Float32 = 0.65,
+    ) -> Int:
+        """Loads a `.flfoley` JSON/binary file from disk and binds it as a spatializable `SoundBank` clip."""
+        var asset = load_flfoley_file(path)
+        if not asset.valid:
+            return -1
+        var key = alias_name if alias_name.byte_length() > 0 else asset.name
+        var aid = self.register_foley_asset(server, asset, impulse, Float32(3.0), Float32(1.0), duration_sec, key)
+        if aid >= 0:
+            self.clip_ids[path] = aid
+        return aid
+
+    def add_foley_event(
+        mut self,
+        mut server: AudioServer,
+        event_name: String,
+        asset: FoleyMaterialAsset,
+        spatial: Bool = True,
+        bus_id: Int = BUS_SFX,
+        impulse: Float32 = 4.0,
+        duration_sec: Float32 = 0.65,
+    ) -> Int:
+        """Registers `asset` on `AudioServer` and creates a ready-to-post `SoundEvent`."""
+        var aid = self.register_foley_asset(server, asset, impulse, Float32(3.0), Float32(1.0), duration_sec)
+        if aid < 0:
+            return -1
+        var ev = SoundEvent(event_name, CONTAINER_SINGLE)
+        ev.spatial = spatial
+        ev.bus_id = bus_id
+        ev.children.append(SoundEntry(asset.name, aid))
+        return self.add_event(ev^)
 
     def add_parameter(mut self, var param: GameParameter) -> Int:
         var existing = self.find_parameter(param.name)
@@ -728,6 +793,15 @@ struct SoundBank(Movable):
                     entry.asset_id = self._resolve_clip(server, entry.clip, ev.stream)
                     if entry.asset_id < 0:
                         raise Error("SoundBank.load_json: cannot load clip '" + entry.clip + "'")
+                var foley_ref = doc.text(doc.object_get(cn, "foley"), "")
+                if entry.asset_id < 0 and foley_ref.byte_length() > 0:
+                    var bound_f = self.clip_ids.get(foley_ref)
+                    if bound_f:
+                        entry.asset_id = bound_f.value()
+                    else:
+                        entry.asset_id = self.load_foley_file(server, foley_ref)
+                    if entry.asset_id < 0:
+                        raise Error("SoundBank.load_json: cannot load foley '" + foley_ref + "'")
                 ev.children.append(entry^)
             var rtpcs = doc.object_get(en, "rtpc")
             for k in range(doc.array_size(rtpcs)):

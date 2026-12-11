@@ -16,7 +16,8 @@ A statement that fails to parse is reported and skipped; the rest still run.
 """
 from flint.cycles.pattern import (
     Frac, Pattern, Params, parse_mini, parse_number, param_id, scale_index, bjorklund, MAX_PATTERN_COUNT,
-    P_PAN, P_SPEED, P_SOUND, P_BEGIN, P_END, K_ATOM, K_ALT_ABS, K_STACK,
+    P_PAN, P_SPEED, P_SOUND, P_BEGIN, P_END, P_LFO_RATE, P_LFO_DEPTH, P_FM_RATIO, P_FM_INDEX,
+    K_ATOM, K_ALT_ABS, K_STACK,
     ST_LEFT, ST_RIGHT, ST_BOTH, arp_mode, Params,
     CH_EVERY, CH_WHENMOD, CH_SOMECYCLES,
     OP_SET, OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_KEEP, OP_MOD,
@@ -390,7 +391,7 @@ def builtin_arity(name: String) -> Int:
     var two: List[String] = ["fast", "density", "slow", "sparsity", "hurry", "degradeBy", "unDegradeBy", "jux",
         "superimpose", "overlay", "iter", "iter'", "ply", "scale", "segment", "sometimes", "often", "rarely",
         "almostNever", "almostAlways", "always", "never", "somecycles", "struct", "rotL", "rotR", "fastGap",
-        "chop", "striate", "arp", "linger", "swing", "randslice", "const"]
+        "chop", "striate", "arp", "linger", "swing", "randslice", "const", "lfo", "fm"]
     var three: List[String] = ["every", "off", "euclid", "euclidInv", "range", "sometimesBy", "someCyclesBy",
         "inside", "outside", "compose", "secR", "secL", "every'", "chunk", "chunk'", "within", "within'",
         "fix", "unfix", "swingBy", "striateBy", "splice", "slice"]
@@ -1019,6 +1020,14 @@ struct Program(Movable):
             var slowed = self.pat.slow(fr, p)
             var late = self.pat.shift_left(-Frac.from_float(amount), slowed)
             return self.pat_val(self.pat.fast(fr, self.within(0.5, 1.0, late, slowed)))
+        if name == "lfo":
+            var rate_p = self.pat.control(P_LFO_RATE, self.to_pattern(args[0]))
+            var depth_p = self.pat.control(P_LFO_DEPTH, self.to_pattern(args[1]))
+            return self.pat_val(self.pat.union(OP_SET, rate_p, depth_p, ST_BOTH))
+        if name == "fm":
+            var ratio_p = self.pat.control(P_FM_RATIO, self.to_pattern(args[0]))
+            var index_p = self.pat.control(P_FM_INDEX, self.to_pattern(args[1]))
+            return self.pat_val(self.pat.union(OP_SET, ratio_p, index_p, ST_BOTH))
         raise Error("unknown function '" + name + "'")
 
     def within(mut self, lo: Float64, hi: Float64, transformed: Int, plain: Int) -> Int:

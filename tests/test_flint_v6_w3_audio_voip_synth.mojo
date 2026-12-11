@@ -1,0 +1,748 @@
+"""Flint v6 Wave 3 — Initiative #9 End-to-End Verification Suite.
+
+Tests all 4 pillars in 100% Pure Mojo 1.2 under `-I src -I tests -O3 --fp-mode contract=off --Werror`:
+  1. Lock-free compiled `MixGraph` (`DspEffectSlot` racks, pre/post sends, equal-power `MixSnapshot`),
+     sample-accurate RT `AudioClock` (`play_2d_at`, `LiveBeatClock`, `MusicDirector` RT lock +
+     `MusicSection.length_beats`), `BiomeSoundscape` circadian `time_of_day_01`, live 8-band FFT/LUFS
+     telemetry mirror into `AudioDeckPanelState`, and disk-streamed multi-channel Ogg Vorbis
+     (`VorbisStreamCursor` + `AudioStreamPool` `STREAM_FMT_VORBIS`).
+  2. Multi-band (low/mid/high + scattering) BVH8 acoustic raytracing (`trace_multiband_room_acoustics`),
+     2-second `NupolaConvolver` exact multi-tap IR & click-free `CrossfadingConvolver` swap,
+     3rd-order `HoaBus` (16 ACN/SN3D channels) + exact Wigner-D `HoaRotator` + dual-band Max-rE
+     `HoaDecoder` + MagLS SOFA/KEMAR `HrirBinauralDecoder`, and `WasmAudioEngine` sample-rate ITD +
+     6-bus mixing.
+  3. Zero-allocation arena-compiled SIMD `UgenGraph` / `SynthDef` + per-track `FxOrbit` isolation +
+     continuous 16-sample LFO & `ctrl_slots` modulation + zero-heap `PatternQueryArena` + closed-loop
+     differentiable `diff_audio.fit_modal_audio_cpu` (modal + scrape friction + 8-band DDSP) ->
+     `.flfoley` JSON & `FLFL` binary -> `SoundBank` -> spatial `AudioServer`.
+  4. End-to-end Pure-Mojo `VoipPlugin` spatial comms pipeline: `AudioCaptureBackend` loopback mic ->
+     `NlmsEchoCanceller` (>10 dB ERLE) -> `HangoverVad` -> 4:1 IMA-ADPCM `VoipChannelPacket` ->
+     `filter_voip_aoi_recipients` (proximity/team/radio) -> adaptive `VoipJitterBuffer` with 4th-order
+     LPC/pitch-synchronous PLC -> lock-free SPSC `VoipTalkerComponent` -> `AudioServer` `BUS_VOICE`
+     spatial mix with BVH8 wall occlusion & `BUS_MUSIC` ducking!
+"""
+from std.collections import List
+from std.math import abs, isfinite, sin, sqrt
+from std.sys import size_of
+from std.testing import assert_equal, assert_false, assert_true
+
+from flint.app.engine_app import AppConfig, EngineApp
+from flint.audio.acoustics import (
+    AcousticMaterialTable,
+    MAT_CARPET,
+    MAT_CONCRETE,
+    trace_multiband_room_acoustics,
+)
+from flint.audio.ambisonics import (
+    HoaBus,
+    HoaDecoder,
+    HoaRotator,
+    HrirBinauralDecoder,
+    hoa_encode_dir,
+)
+from flint.audio.beat_sync import LiveBeatClock
+from flint.audio.biome_soundscape import (
+    BiomeSoundscapeGenerator,
+    BiomeWeatherState,
+    blend_biome_weather,
+)
+from flint.audio.convolution import (
+    CrossfadingConvolver,
+    FoaNupolaConvolver,
+    NupolaConvolver,
+    synthesize_multiband_foa_ir,
+    synthesize_multiband_room_ir,
+)
+from flint.audio.design import SoundBank
+from flint.audio.foley import (
+    FOLEY_MAT_CERAMIC,
+    load_flfoley_file,
+)
+from flint.audio.music_director import MusicDirector, MusicSection
+from flint.audio.plugin import (
+    AudioListenerComponent,
+    AudioPlugin,
+    AudioSyncStateResource,
+)
+from flint.audio.server import (
+    AudioCmd,
+    AudioServer,
+    BUS_MASTER,
+    BUS_MUSIC,
+    BUS_SFX,
+    DspEffectSlot,
+    MixGraph,
+    MixSnapshot,
+)
+from flint.audio.stream import (
+    AudioStreamPool,
+    STREAM_FMT_VORBIS,
+    probe_stream_source,
+    stream_ring_channel_sample,
+    stream_ring_sample,
+)
+from flint.audio.voip_plugin import VoipPlugin, VoipRuntimeResource, VoipTalkerComponent
+from flint.audio.vorbis import VorbisStreamCursor
+from flint.audio.wasm_worklet import (
+    WASM_BUS_MUSIC,
+    WASM_BUS_SFX,
+    WasmAudioEngine,
+)
+from flint.core.math import Quat, Vec3
+from flint.cycles.pattern import Event, Frac, PatternQueryArena, mini
+from flint.cycles.synth import CyclesEngine, SynthDef
+from flint.ml.diff_audio import (
+    ModalMaterialRecipe,
+    fit_modal_audio_cpu,
+    synthesize_modal_ddsp_waveform,
+)
+from flint.net.voip import (
+    HangoverVad,
+    NlmsEchoCanceller,
+    VOIP_CH_PROXIMITY,
+    VOIP_CH_RADIO,
+    VOIP_CH_TEAM,
+    VOIP_FRAME_SAMPLES,
+    VOIP_SAMPLE_RATE,
+    VoipChannelPacket,
+    VoipJitterBuffer,
+    VoipPeerAoi,
+    encode_voice_frame,
+    filter_voip_aoi_recipients,
+    voice_frame_rms,
+)
+from flint.physics.bvh import Bvh8MeshCollider
+from flint.platform.audio import load_wav
+from flint.platform.os import close_fd, file_size, open_read, remove_file
+from flint.scene.transform_hierarchy import GlobalTransform, LocalTransform, TransformPlugin
+from flint.studio.audio_deck_panel import AudioDeckPanelState
+
+
+def _make_sine_pcm16(freq_hz: Float32, frames: Int, sr: Int = 48000, amp: Float32 = 0.6) -> List[Int16]:
+    var out = List[Int16](capacity=frames)
+    for i in range(frames):
+        var s = sin(Float32(6.2831853) * freq_hz * Float32(i) / Float32(sr)) * amp
+        out.append(Int16(Int(s * Float32(32767.0))))
+    return out^
+
+
+def _rms_interleaved(buf: List[Float32], start_frame: Int = 0, end_frame: Int = -1) -> Float32:
+    var total_frames = len(buf) // 2
+    var s0 = max(0, start_frame)
+    var s1 = total_frames if end_frame < 0 else min(total_frames, end_frame)
+    if s1 <= s0:
+        return Float32(0.0)
+    var acc = Float64(0.0)
+    for f in range(s0, s1):
+        var l = Float64(buf[f * 2])
+        var r = Float64(buf[f * 2 + 1])
+        acc += 0.5 * (l * l + r * r)
+    return Float32(sqrt(acc / Float64(s1 - s0)))
+
+
+def _render_offline_block(mut srv: AudioServer, frames: Int) -> List[Float32]:
+    var out = List[Float32](length=frames * 2, fill=Float32(0.0))
+    var done = 0
+    var qbuf = List[Float32](length=512, fill=Float32(0.0))
+    while done < frames:
+        var step = min(256, frames - done)
+        srv.render_offline_quantum(qbuf, step)
+        for i in range(step * 2):
+            out[done * 2 + i] = qbuf[i]
+        done += step
+    return out^
+
+
+def _make_box_room_bvh(hx: Float32, hy: Float32, hz: Float32, mat_id: UInt16) -> Bvh8MeshCollider:
+    """Builds a watertight closed 6-wall acoustic room box centered at the origin."""
+    var verts = List[Vec3]()
+    verts.append(Vec3(-hx, -hy, -hz))  # 0
+    verts.append(Vec3(hx, -hy, -hz))   # 1
+    verts.append(Vec3(hx, hy, -hz))    # 2
+    verts.append(Vec3(-hx, hy, -hz))   # 3
+    verts.append(Vec3(-hx, -hy, hz))   # 4
+    verts.append(Vec3(hx, -hy, hz))    # 5
+    verts.append(Vec3(hx, hy, hz))     # 6
+    verts.append(Vec3(-hx, hy, hz))    # 7
+    var tris: List[Int32] = [
+        0, 1, 2, 0, 2, 3,  # -Z wall
+        4, 6, 5, 4, 7, 6,  # +Z wall
+        0, 3, 7, 0, 7, 4,  # -X wall
+        1, 5, 6, 1, 6, 2,  # +X wall
+        0, 4, 5, 0, 5, 1,  # -Y floor
+        3, 2, 6, 3, 6, 7,  # +Y ceiling
+    ]
+    var mats = List[UInt16](length=12, fill=mat_id)
+    return Bvh8MeshCollider.build(verts, tris, mats)
+
+
+def _make_wall_bvh(z_pos: Float32, half_w: Float32, half_h: Float32, mat_id: UInt16) -> Bvh8MeshCollider:
+    """Builds a vertical blocking acoustic wall at `z = z_pos`."""
+    var verts = List[Vec3]()
+    verts.append(Vec3(-half_w, -half_h, z_pos))
+    verts.append(Vec3(half_w, -half_h, z_pos))
+    verts.append(Vec3(half_w, half_h, z_pos))
+    verts.append(Vec3(-half_w, half_h, z_pos))
+    var tris: List[Int32] = [0, 1, 2, 0, 2, 3]
+    var mats: List[UInt16] = [mat_id, mat_id]
+    return Bvh8MeshCollider.build(verts, tris, mats)
+
+
+# ==============================================================================
+# Pillar 1: Lock-Free MixGraph, RT AudioClock, Telemetry, MusicDirector, Vorbis
+# ==============================================================================
+
+def test_pillar1_mixgraph_clock_telemetry_and_vorbis() raises:
+    assert_equal(size_of[AudioCmd](), 64)
+
+    var srv = AudioServer(48000, 256)
+
+    # 1a. Lock-free MixGraph swap with DspEffectSlot racks + pre/post sends + equal-power MixSnapshot
+    var graph = MixGraph.create_default()
+    var sfx_n = graph.node_mut(BUS_SFX)
+    var mus_n = graph.node_mut(BUS_MUSIC)
+    var mst_n = graph.node_mut(BUS_MASTER)
+    graph.nodes[sfx_n].add_effect(DspEffectSlot.make_eq(Float32(2800.0), Float32(0.8), Float32(0.0), 0, Float32(48000.0)))
+    graph.nodes[sfx_n].add_effect(DspEffectSlot.make_saturator(Float32(2.0), Float32(0.4), Float32(48000.0)))
+    graph.nodes[sfx_n].add_send(BUS_MUSIC, Float32(0.2), True)
+    graph.nodes[mus_n].add_effect(DspEffectSlot.make_compressor(Float32(-14.0), Float32(3.0)))
+    graph.nodes[mst_n].add_effect(DspEffectSlot.make_delay(Float32(45.0), Float32(0.25), Float32(0.15)))
+    graph.nodes[mst_n].add_effect(DspEffectSlot.make_reverb(Float32(0.75), Float32(0.3), Float32(0.12)))
+    assert_true(srv.install_mix_graph(graph^))
+
+    var snap = MixSnapshot("combat_duck", Float32(0.05))
+    snap.set_bus(BUS_MUSIC, Float32(0.25), False)
+    snap.set_bus(BUS_SFX, Float32(1.0), False)
+    assert_true(srv.apply_mix_snapshot(snap^))
+
+    # 1b. Sample-accurate RT AudioClock + scheduled voice onset (`play_2d_at`)
+    var tone = _make_sine_pcm16(Float32(440.0), 4800, 48000, Float32(0.7))
+    var aid = srv.register_pcm16_asset(tone, 1, 48000)
+    assert_true(aid >= 0)
+
+    var clk0 = srv.audio_clock()
+    assert_equal(clk0.rt_sample_frame, Int64(0))
+    var target_frame = Int64(512)
+    var sched_h = srv.play_2d_at(aid, target_frame, Float32(0.9), Float32(1.0), Float32(0.0), BUS_SFX, False)
+    assert_true(sched_h.is_valid())
+
+    # Render [0..256): voice must remain silent before target_frame=512
+    var q0 = _render_offline_block(srv, 256)
+    assert_true(_rms_interleaved(q0) < Float32(1.0e-4))
+    assert_equal(srv.rt_sample_frame(), Int64(256))
+
+    # Render [256..512): still before target_frame=512
+    var q1 = _render_offline_block(srv, 256)
+    assert_true(_rms_interleaved(q1) < Float32(1.0e-4))
+    assert_equal(srv.rt_sample_frame(), Int64(512))
+
+    # Render [512..768): scheduled onset fires sample-accurately right at frame 512!
+    var q2 = _render_offline_block(srv, 256)
+    assert_true(_rms_interleaved(q2) > Float32(0.05))
+    assert_true(srv.is_playing(sched_h))
+
+    # 1c. Live 8-band FFT/LUFS/bus-meter telemetry mirror into AudioDeckPanelState
+    _ = _render_offline_block(srv, 1024)
+    var telem = srv.reactive_telemetry()
+    assert_true(telem.rt_sample_frame >= Int64(1536))
+    var spec_sum = Float32(0.0)
+    for b in range(8):
+        spec_sum += telem.band_energies[b]
+    assert_true(spec_sum > Float32(0.01))
+    assert_true(telem.bus_peaks[BUS_SFX] > Float32(0.01))
+
+    var deck = AudioDeckPanelState()
+    deck.swing = Float32(0.18)
+    deck.portal_openness = Float32(0.45)
+    deck.room_rt60_sec = Float32(1.4)
+    deck.wet_mix = Float32(0.28)
+    deck.sync_to_audio_server(srv)
+    assert_true(deck.bus_peaks[BUS_SFX] > Float32(0.01))
+    assert_true(deck.last_report.true_peak_dbtp > Float32(-80.0))
+    var orig_len = deck.cycles_code.byte_length()
+    deck.apply_cycles_text_edit(" # room 0.3")
+    assert_equal(deck.cycles_code.byte_length(), orig_len + 11)
+    deck.apply_cycles_text_edit("", True)
+    assert_equal(deck.cycles_code.byte_length(), orig_len + 10)
+
+    # 1d. LiveBeatClock & MusicDirector locked to RT AudioClock + length_beats rollover
+    var bclk = LiveBeatClock(48000, Float32(120.0), 4, Int64(0))
+    var bw0 = bclk.evaluate_at_sample(Int64(24000))  # 0.5 s at 120 BPM = exact beat 1.0
+    assert_equal(bw0.beat_index, 1)
+    assert_true(bw0.distance_to_beat < Float32(0.01))
+    assert_equal(bclk.next_quantized_sample_frame(Int64(10000), Float32(1.0)), Int64(24000))
+
+    var director = MusicDirector(Float32(120.0), 4)
+    var sec_a = MusicSection("explore", Float32(120.0), 4, Float32(4.0))
+    sec_a.add_stem("pad", aid, Float32(0.0), Float32(1.0), Float32(0.8))
+    _ = director.add_section(sec_a^)
+    var sec_b = MusicSection("combat", Float32(120.0), 4, Float32(4.0))
+    sec_b.add_stem("drums", aid, Float32(0.0), Float32(1.0), Float32(0.9))
+    _ = director.add_section(sec_b^)
+    assert_true(director.start_section(srv, "explore"))
+    # Advance RT clock by 2.25 s (4.5 beats at 120 BPM -> wraps 4-beat MusicSection.length_beats!)
+    for _ in range(45):
+        _ = _render_offline_block(srv, 2400)
+        director.update(srv, Float32(0.05))
+    assert_true(director.section_loop_count >= 1)
+    assert_true(director.request_section("combat", Float32(1.0), Float32(0.25)))
+    for _ in range(15):
+        _ = _render_offline_block(srv, 2400)
+        director.update(srv, Float32(0.05))
+    assert_equal(director.active_section, director.find_section("combat"))
+
+    # 1e. BiomeSoundscape circadian time_of_day_01 & weather blend
+    var day_w = BiomeWeatherState()
+    day_w.time_of_day_01 = Float32(0.5)
+    var night_w = BiomeWeatherState()
+    night_w.time_of_day_01 = Float32(0.05)
+    var mid_w = blend_biome_weather(day_w, night_w, Float32(0.5))
+    assert_true(mid_w.time_of_day_01 >= Float32(0.0) and mid_w.time_of_day_01 <= Float32(1.0))
+    var bio_day = BiomeSoundscapeGenerator(Float32(48000.0), 777)
+    var bio_night = BiomeSoundscapeGenerator(Float32(48000.0), 777)
+    var day_lr = List[Float32](length=4096, fill=Float32(0.0))
+    var night_lr = List[Float32](length=4096, fill=Float32(0.0))
+    bio_day.render_stereo(day_w, day_lr, 2048)
+    bio_night.render_stereo(night_w, night_lr, 2048)
+    var diff_circadian = Float32(0.0)
+    for i in range(4096):
+        diff_circadian += abs(day_lr[i] - night_lr[i])
+    assert_true(diff_circadian > Float32(0.5))
+
+    # 1f. Disk-streamed multi-channel Ogg Vorbis (VorbisStreamCursor + AudioStreamPool)
+    var ogg_path = "tests/fixtures/audio/vorbis_stereo_44k.ogg"
+    var ref_wav = load_wav("tests/fixtures/audio/vorbis_stereo_44k_ref.wav")
+    assert_true(ref_wav.valid and ref_wav.frame_count() > 1000)
+
+    var ogg_fd = open_read(ogg_path)
+    var ogg_sz = file_size(ogg_path)
+    assert_true(ogg_fd >= 0 and ogg_sz > 0)
+    var cursor = VorbisStreamCursor()
+    assert_true(cursor.open_region(ogg_fd, 0, ogg_sz))
+    assert_equal(cursor.channels, 2)
+    assert_equal(cursor.sample_rate, 44100)
+    var chunk = List[Float32](capacity=2048)
+    var got_frames = cursor.read_frames(chunk, 1024)
+    assert_equal(got_frames, 1024)
+    var max_err = 0
+    for i in range(1024 * 2):
+        var q = Int(max(Float32(-1.0), min(Float32(1.0), chunk[i])) * Float32(32767.0))
+        var err = abs(q - Int(ref_wav.samples[i]))
+        if err > max_err:
+            max_err = err
+    assert_true(max_err <= 2)
+    assert_true(cursor.seek_frame(2048))
+    var got_seek = cursor.read_frames(chunk, 512)
+    assert_true(got_seek > 0)
+    close_fd(ogg_fd)
+
+    var sinfo = probe_stream_source(ogg_path)
+    assert_true(sinfo.valid)
+    assert_equal(sinfo.format, STREAM_FMT_VORBIS)
+    var pool = AudioStreamPool()
+    var slot_idx = pool.claim(sinfo, False, 0, UInt32(1), 0)
+    assert_true(slot_idx >= 0)
+    _ = pool.service_all()
+    var r_sample = stream_ring_sample(pool.ctrl_addr, slot_idx, 0, 0)
+    var ch0 = stream_ring_channel_sample(pool.ctrl_addr, slot_idx, 0, 0)
+    assert_true(isfinite(r_sample) and isfinite(ch0))
+    pool.release_from_main(slot_idx)
+    pool.destroy()
+    srv.stop()
+    print("  [PASS] Pillar 1: MixGraph, AudioClock, Telemetry/Deck, MusicDirector, Biome, Streaming Vorbis")
+
+
+# ==============================================================================
+# Pillar 2: 3-Band BVH8 Acoustics, 2s NUPOLA Reverb, 3rd-Order HOA & MagLS HRIR
+# ==============================================================================
+
+def test_pillar2_acoustics_nupola_hoa_hrir_wasm() raises:
+    var mat_tbl = AcousticMaterialTable()
+
+    # 2a. 3-Band BVH8 acoustic raytracing: concrete room vs heavily carpeted room
+    var bvh_concrete = _make_box_room_bvh(Float32(6.0), Float32(4.0), Float32(6.0), MAT_CONCRETE)
+    var bvh_carpet = _make_box_room_bvh(Float32(6.0), Float32(4.0), Float32(6.0), MAT_CARPET)
+    var mb_conc = trace_multiband_room_acoustics(bvh_concrete, mat_tbl, Vec3(0.0, 0.0, 0.0), Vec3(), 48, 3)
+    var mb_carp = trace_multiband_room_acoustics(bvh_carpet, mat_tbl, Vec3(0.0, 0.0, 0.0), Vec3(), 48, 3)
+
+    assert_true(mb_conc.hit_rays > 30)
+    assert_true(mb_carp.hit_rays > 30)
+    assert_true(len(mb_conc.early_reflections) >= 8)
+    assert_true(mb_conc.rt60_mid > mb_carp.rt60_mid * Float32(1.5))
+    assert_true(mb_carp.rt60_low > mb_carp.rt60_high * Float32(1.3))
+
+    # 2b. 2-second NupolaConvolver exact multi-tap impulse accuracy (far beyond old 42.7 ms cap!)
+    var sr = 48000
+    var ir_len = sr * 2  # 2.0 seconds = 96,000 samples!
+    var ir = List[Float32](length=ir_len, fill=Float32(0.0))
+    var tap0 = 0
+    var tap1 = 1680    # 35 ms (tier 0/1)
+    var tap2 = 36000   # 750 ms (tier 2)
+    var tap3 = 88800   # 1.85 s (tier 2 deep tail)
+    ir[tap0] = Float32(0.8)
+    ir[tap1] = Float32(0.5)
+    ir[tap2] = Float32(0.35)
+    ir[tap3] = Float32(0.25)
+
+    var nup = NupolaConvolver(256)
+    nup.load_ir(ir)
+    assert_equal(nup.ir_len, ir_len)
+
+    var conv_out = List[Float32](length=ir_len + 512, fill=Float32(0.0))
+    var blk_in = List[Float32](length=256, fill=Float32(0.0))
+    var blk_out = List[Float32](length=256, fill=Float32(0.0))
+    var num_blocks = (ir_len + 512) // 256
+    for bi in range(num_blocks):
+        for i in range(256):
+            blk_in[i] = Float32(1.0) if (bi == 0 and i == 0) else Float32(0.0)
+        nup.process_block(blk_in, blk_out)
+        for i in range(256):
+            conv_out[bi * 256 + i] = blk_out[i]
+
+    assert_true(abs(conv_out[tap0] - Float32(0.8)) < Float32(1.0e-3))
+    assert_true(abs(conv_out[tap1] - Float32(0.5)) < Float32(1.0e-3))
+    assert_true(abs(conv_out[tap2] - Float32(0.35)) < Float32(1.0e-3))
+    assert_true(abs(conv_out[tap3] - Float32(0.25)) < Float32(1.0e-3))
+
+    # Multi-band stereo + FOA IR synthesis & CrossfadingConvolver NUPOLA integration
+    var mb_ir = synthesize_multiband_room_ir(mb_conc, Float32(48000.0), 48000, 1234)
+    assert_true(len(mb_ir[0]) >= 24000)
+    var xconv = CrossfadingConvolver(256)
+    xconv.load_stereo_ir(mb_ir[0], mb_ir[1])
+    assert_true(xconv.slot_a_is_nupola)
+
+    var foa_ir = synthesize_multiband_foa_ir(mb_conc, Float32(48000.0), 24000, 4321)
+    var foa_conv = FoaNupolaConvolver(256)
+    foa_conv.load_foa_ir(foa_ir[0], foa_ir[1], foa_ir[2], foa_ir[3])
+    assert_true(foa_conv.conv_w.ir_len >= 12000)
+
+    # 2c. 3rd-Order HOA (16 ACN/SN3D channels), Wigner-D energy conservation, Dual-Band Max-rE & MagLS HRIR
+    var src_dir = Vec3(0.7, 0.3, -0.648).normalized()
+    var hbus_rot = HoaBus(256)
+    var mono_in = List[Float32](length=256, fill=Float32(0.0))
+    for i in range(256):
+        mono_in[i] = sin(Float32(6.2831853) * Float32(1000.0) * Float32(i) / Float32(48000.0)) * Float32(0.6)
+    hbus_rot.encode_mono(mono_in, src_dir, Float32(1.0))
+    var e0_a = hbus_rot.order_energy(0)
+    var e1_a = hbus_rot.order_energy(1)
+    var e2_a = hbus_rot.order_energy(2)
+    var e3_a = hbus_rot.order_energy(3)
+    var rot = HoaRotator.from_euler(Float32(0.85), Float32(-0.35), Float32(0.22))
+    rot.rotate_bus(hbus_rot)
+    assert_true(abs(e0_a - hbus_rot.order_energy(0)) < 1.0e-3)
+    assert_true(abs(e1_a - hbus_rot.order_energy(1)) < 1.0e-2)
+    assert_true(abs(e2_a - hbus_rot.order_energy(2)) < 2.0e-2)
+    assert_true(abs(e3_a - hbus_rot.order_energy(3)) < 3.0e-2)
+
+    # Dual-band Max-rE HoaDecoder + MagLS SOFA/KEMAR HrirBinauralDecoder lateralization
+    var hbus = HoaBus(256)
+    hbus.encode_mono(mono_in, Vec3(1.0, 0.0, 0.0), Float32(1.0))
+
+    var hdec = HoaDecoder(Float32(48000.0))
+    var dec_lr = List[Float32](length=512, fill=Float32(0.0))
+    hdec.decode_dualband_stereo_frames(hbus, dec_lr, 256)
+    var e_l_hoa = Float32(0.0)
+    var e_r_hoa = Float32(0.0)
+    for i in range(256):
+        e_l_hoa += dec_lr[i * 2] * dec_lr[i * 2]
+        e_r_hoa += dec_lr[i * 2 + 1] * dec_lr[i * 2 + 1]
+    assert_true(e_r_hoa > e_l_hoa * Float32(1.5))
+
+    var hrir = HrirBinauralDecoder(Float32(48000.0))
+    var hrir_lr = List[Float32](length=512, fill=Float32(0.0))
+    hrir.decode_hoa_binaural_frames(hbus, hrir_lr, 256)
+    var e_l_hrir = Float32(0.0)
+    var e_r_hrir = Float32(0.0)
+    for i in range(256):
+        e_l_hrir += hrir_lr[i * 2] * hrir_lr[i * 2]
+        e_r_hrir += hrir_lr[i * 2 + 1] * hrir_lr[i * 2 + 1]
+    assert_true(e_r_hrir > e_l_hrir * Float32(1.5))
+
+    # Point-source HRIR rendering + elevation pinna difference (overhead vs ear level)
+    var ear_lr = List[Float32](length=512, fill=Float32(0.0))
+    var top_lr = List[Float32](length=512, fill=Float32(0.0))
+    hrir.render_source_hrir(mono_in, Float32(0.0), Float32(0.0), ear_lr, 256)
+    hrir.render_source_hrir(mono_in, Float32(0.0), Float32(1.2), top_lr, 256)
+    var elev_diff = Float32(0.0)
+    for i in range(512):
+        elev_diff += abs(ear_lr[i] - top_lr[i])
+    assert_true(elev_diff > Float32(0.1))
+
+    # 2d. WasmAudioEngine sample-rate-aware ITD/head-shadow + 6-bus mixing
+    var wasm_eng = WasmAudioEngine(Float32(48000.0))
+    _ = wasm_eng.note_on(0, Float32(220.0), Float32(0.8), Float32(0.0))
+    var wl = List[Float32](length=128, fill=Float32(0.0))
+    var wr = List[Float32](length=128, fill=Float32(0.0))
+    _ = wasm_eng.render_128(wl, wr)
+    var w_pwr = Float32(0.0)
+    for i in range(128):
+        w_pwr += wl[i] * wl[i] + wr[i] * wr[i]
+    assert_true(w_pwr > Float32(1.0e-4))
+
+    assert_true(wasm_eng.set_bus(WASM_BUS_SFX, Float32(0.0), True))
+    assert_true(wasm_eng.set_bus(WASM_BUS_MUSIC, Float32(0.5), False))
+    assert_true(wasm_eng.bus_mutes[WASM_BUS_SFX])
+    assert_true(abs(wasm_eng.bus_gains[WASM_BUS_MUSIC] - Float32(0.5)) < Float32(1.0e-4))
+    print("  [PASS] Pillar 2: 3-Band BVH8 Acoustics, 2s NUPOLA, 3rd-Order HOA, MagLS HRIR, WASM 6-Bus")
+
+
+# ==============================================================================
+# Pillar 3: Modular UgenGraph/SynthDef, FxOrbit, PatternQueryArena & Diff-Audio
+# ==============================================================================
+
+def test_pillar3_ugengraph_cycles_and_diff_audio_foley() raises:
+    # 3a. Zero-heap PatternQueryArena
+    var pat = mini("bd*2 [sn hh] <cp rim>")
+    var arena = PatternQueryArena(256)
+    var evs = List[Event](capacity=64)
+    for c in range(4):
+        evs.clear()
+        pat.query_into_arena(pat.root, Frac.of(c), Frac.of(c + 1), arena, evs)
+        assert_true(len(evs) >= 4)
+    assert_equal(arena.queries_served, 4)
+    assert_true(arena.high_water_mark > 0)
+
+    # 3b. Arena-compiled SIMD UgenGraph / SynthDef + custom registration + FxOrbit isolation + LFO/ctrl
+    var eng = CyclesEngine(48000)
+    var custom_sd = SynthDef("my_modular_lead")
+    var o1 = custom_sd.add_osc_saw(Float32(1.0), Float32(-6.0))
+    var o2 = custom_sd.add_osc_tri(Float32(0.5), Float32(6.0))
+    var mx = custom_sd.add_mix(o1, o2, Float32(0.6), Float32(0.4))
+    var wf = custom_sd.add_wavefold(mx, Float32(2.4))
+    var lfo = custom_sd.add_lfo(Float32(5.0), Float32(400.0), Float32(0.0))
+    var filt = custom_sd.add_svf_lp(wf, Float32(1600.0), Float32(2.0), lfo, Float32(1.0))
+    var env = custom_sd.add_env_adsr(Float32(0.002), Float32(0.12), Float32(0.6), Float32(0.1))
+    var vca = custom_sd.add_gain(filt, env, Float32(0.85))
+    var dly = custom_sd.add_delay(vca, Float32(18.0), Float32(0.45), Float32(0.35))
+    custom_sd.set_output(dly)
+    assert_true(custom_sd.validate())
+    assert_true(eng.register_synthdef(custom_sd^) >= 0)
+
+    var code = (
+        'd1 $ s "my_modular_lead*4" # orbit 0 # delay 0.4 # delaytime 0.12 # lfo 6 500 # ctrl 0 # ctrlamt 1\n'
+        'd2 $ s "ugen_fmbell*2" # orbit 1 # delay 0.5 # delaytime 0.65 # fm 2.75 3.2 # room 0.3 # size 0.85\n'
+    )
+    var errs = eng.load(code)
+    assert_equal(len(errs), 0)
+    eng.set_ctrl(0, Float32(0.5))
+    var out_blk = List[Float32](length=1024, fill=Float32(0.0))
+    var total_rms = Float32(0.0)
+    for _ in range(100):
+        eng.render_into(512, out_blk)
+        total_rms += _rms_interleaved(out_blk)
+    assert_true(total_rms > Float32(0.2))
+    assert_true(eng.events_played >= 4)
+    assert_true(abs(eng.orbit_delay_time(0) - Float32(0.12)) < Float32(0.01))
+    assert_true(abs(eng.orbit_delay_time(1) - Float32(0.65)) < Float32(0.01))
+
+    # 3c. Closed-loop diff_audio (modal + scrape friction + 8-band DDSP) -> .flfoley -> SoundBank -> AudioServer
+    var target_recipe = ModalMaterialRecipe("crystal_scrape")
+    target_recipe.base_freq_hz = Float32(620.0)
+    target_recipe.scrape_center_hz = Float32(3400.0)
+    target_recipe.scrape_q = Float32(3.5)
+    target_recipe.scrape_roughness = Float32(0.75)
+    target_recipe.scrape_gain = Float32(0.65)
+    target_recipe.noise_bands[4] = Float32(0.45)
+    target_recipe.noise_bands[5] = Float32(0.35)
+    var target_wav = synthesize_modal_ddsp_waveform(target_recipe, 2048, Float32(48000.0))
+
+    var fitted = fit_modal_audio_cpu(target_wav, Float32(48000.0), 4, 45, Float32(0.06), "crystal_fitted")
+    assert_true(isfinite(fitted.initial_loss) and isfinite(fitted.final_loss))
+    assert_true(fitted.final_loss < fitted.initial_loss)
+    var scrape_moved = (
+        abs(fitted.scrape_center_hz - Float32(1800.0)) > Float32(1.0)
+        or abs(fitted.scrape_q - Float32(2.2)) > Float32(1.0e-3)
+        or abs(fitted.scrape_roughness - Float32(0.45)) > Float32(1.0e-3)
+    )
+    assert_true(scrape_moved)
+    assert_equal(len(fitted.to_wasm_worklet_params()), 28)
+    assert_equal(len(fitted.to_wasm_worklet_params_full()), 40)
+
+    # .flfoley JSON & FLFL binary roundtrip
+    var json_path = "/tmp/test_flint_v6_crystal.flfoley"
+    var bin_path = "/tmp/test_flint_v6_crystal.bin.flfoley"
+    assert_true(fitted.save_flfoley(json_path, FOLEY_MAT_CERAMIC, False))
+    assert_true(fitted.save_flfoley(bin_path, FOLEY_MAT_CERAMIC, True))
+    var loaded_json = load_flfoley_file(json_path)
+    var loaded_bin = load_flfoley_file(bin_path)
+    assert_true(loaded_json.valid and loaded_bin.valid)
+    assert_true(loaded_json.name == "crystal_fitted")
+    assert_true(loaded_bin.name == "crystal_fitted")
+    assert_true(abs(loaded_json.preset.base_freq_hz - loaded_bin.preset.base_freq_hz) < Float32(0.5))
+    assert_true(abs(loaded_json.noise_bands[4] - loaded_bin.noise_bands[4]) < Float32(0.02))
+    _ = remove_file(json_path)
+    _ = remove_file(bin_path)
+
+    # SoundBank -> spatial AudioServer routing for .flfoley asset
+    var srv = AudioServer(48000, 256)
+    var sbank = SoundBank()
+    var ev_idx = sbank.add_foley_event(srv, "impact_crystal", loaded_bin, True, BUS_SFX)
+    assert_true(ev_idx >= 0)
+    var fh = sbank.post_event(srv, "impact_crystal", Vec3(2.0, 0.0, -3.0))
+    assert_true(fh.is_valid())
+    var f_blk = _render_offline_block(srv, 2048)
+    assert_true(_rms_interleaved(f_blk) > Float32(0.001))
+    srv.stop()
+    print("  [PASS] Pillar 3: UgenGraph/SynthDef, FxOrbit, PatternQueryArena, Diff-Audio -> .flfoley -> SoundBank")
+
+
+# ==============================================================================
+# Pillar 4: End-to-End Pure-Mojo VoipPlugin Spatial Comms Pipeline
+# ==============================================================================
+
+def test_pillar4_voip_plugin_end_to_end() raises:
+    # 4a. NLMS Acoustic Echo Canceller (>12 dB echo reduction on loudspeaker-to-mic path)
+    var aec = NlmsEchoCanceller(64, Float32(0.35), Float32(1.0e-4))
+    var far_ref = List[Int16](capacity=VOIP_FRAME_SAMPLES)
+    var mic_echo = List[Int16](capacity=VOIP_FRAME_SAMPLES)
+    var delay_samp = 12
+    var total_n = VOIP_FRAME_SAMPLES * 8
+    var far_all = List[Float32](length=total_n, fill=Float32(0.0))
+    var rng: UInt32 = 0x12345678
+    for i in range(total_n):
+        rng = rng * UInt32(1664525) + UInt32(1013904223)
+        var u = Float32((rng >> UInt32(8)) & UInt32(0xFFFF)) / Float32(32767.5) - Float32(1.0)
+        far_all[i] = u * Float32(0.55)
+
+    var last_in_rms = Float32(0.0)
+    var last_out_rms = Float32(0.0)
+    for fidx in range(8):
+        far_ref.clear()
+        mic_echo.clear()
+        for i in range(VOIP_FRAME_SAMPLES):
+            var g = fidx * VOIP_FRAME_SAMPLES + i
+            var r_s = far_all[g]
+            var echo_s = far_all[g - delay_samp] * Float32(0.65) if g >= delay_samp else Float32(0.0)
+            far_ref.append(Int16(Int(r_s * Float32(32767.0))))
+            mic_echo.append(Int16(Int(echo_s * Float32(32767.0))))
+        var cleaned = aec.process_frame(mic_echo, far_ref)
+        last_in_rms = voice_frame_rms(mic_echo)
+        last_out_rms = voice_frame_rms(cleaned)
+    assert_true(last_in_rms > Float32(0.1))
+    assert_true(last_out_rms < last_in_rms * Float32(0.25))
+
+    # 4b. HangoverVad onset, hangover hold over brief silence, then suppression
+    var vad = HangoverVad(Float32(0.02), Float32(2.0), 4)
+    var speech_frame = _make_sine_pcm16(Float32(240.0), VOIP_FRAME_SAMPLES, VOIP_SAMPLE_RATE, Float32(0.45))
+    var quiet_frame = List[Int16](length=VOIP_FRAME_SAMPLES, fill=Int16(0))
+    assert_false(vad.process_frame(quiet_frame))
+    assert_true(vad.process_frame(speech_frame))
+    for _ in range(4):
+        assert_true(vad.process_frame(quiet_frame))
+    assert_false(vad.process_frame(quiet_frame))
+
+    # 4c. Adaptive VoipJitterBuffer + 4th-order LPC / pitch-synchronous PLC (NO zero-fill dropouts!)
+    var jb = VoipJitterBuffer(16)
+    var pkt0 = encode_voice_frame(speech_frame, UInt16(10))
+    var pkt2 = encode_voice_frame(speech_frame, UInt16(12))  # seq 11 deliberately dropped!
+    jb.push_packet(pkt0)
+    jb.push_packet(pkt2)
+    var pop0 = jb.pop_frame(VOIP_FRAME_SAMPLES)
+    assert_true(voice_frame_rms(pop0) > Float32(0.2))
+    var pop1_plc = jb.pop_frame(VOIP_FRAME_SAMPLES)  # concealed seq 11!
+    assert_equal(jb.packets_concealed, 1)
+    assert_true(voice_frame_rms(pop1_plc) > Float32(0.08))
+    var pop2 = jb.pop_frame(VOIP_FRAME_SAMPLES)
+    assert_true(voice_frame_rms(pop2) > Float32(0.2))
+
+    # 4d. VoipChannelPacket encode/decode + AOI proximity/team/radio recipient filtering
+    var peers = List[VoipPeerAoi]()
+    peers.append(VoipPeerAoi(UInt32(1), UInt16(10), Vec3(0.0, 0.0, 0.0), False, True))
+    peers.append(VoipPeerAoi(UInt32(2), UInt16(10), Vec3(8.0, 0.0, 0.0), False, True))
+    peers.append(VoipPeerAoi(UInt32(3), UInt16(20), Vec3(10.0, 0.0, 0.0), False, False))
+    peers.append(VoipPeerAoi(UInt32(4), UInt16(10), Vec3(120.0, 0.0, 0.0), False, True))
+    peers.append(VoipPeerAoi(UInt32(5), UInt16(10), Vec3(5.0, 0.0, 0.0), True, True))
+
+    var prox_pkt = VoipChannelPacket(UInt32(1), VOIP_CH_PROXIMITY, UInt16(10), UInt16(1), Vec3(0.0, 0.0, 0.0), Float32(25.0), pkt0.copy())
+    var enc_prox = prox_pkt.encode()
+    var dec_prox = VoipChannelPacket.decode(enc_prox)
+    assert_true(dec_prox[0])
+    assert_equal(Int(dec_prox[1].talker_id), 1)
+    var prox_recips = filter_voip_aoi_recipients(dec_prox[1], peers)
+    assert_equal(len(prox_recips), 2)
+
+    var team_pkt = VoipChannelPacket(UInt32(1), VOIP_CH_TEAM, UInt16(10), UInt16(2), Vec3(0.0, 0.0, 0.0), Float32(25.0), pkt0.copy())
+    var team_recips = filter_voip_aoi_recipients(team_pkt, peers)
+    assert_equal(len(team_recips), 2)
+
+    var radio_pkt = VoipChannelPacket(UInt32(1), VOIP_CH_RADIO, UInt16(0), UInt16(3), Vec3(0.0, 0.0, 0.0), Float32(25.0), pkt0.copy())
+    var radio_recips = filter_voip_aoi_recipients(radio_pkt, peers)
+    assert_equal(len(radio_recips), 2)
+
+    # 4e. Full ECS EngineApp + AudioPlugin(headless=True) + VoipPlugin(loopback_mic=True)
+    var app = EngineApp(AppConfig(headless=True, worker_threads=0))
+    app.add_plugin(TransformPlugin())
+    app.add_plugin(AudioPlugin(headless=True))
+    app.add_plugin(VoipPlugin(UInt32(101), VOIP_SAMPLE_RATE, VOIP_FRAME_SAMPLES, True))
+    app.startup()
+
+    var lis_e = app.world.spawn()
+    _ = app.world.insert(lis_e, LocalTransform(Vec3(0.0, 0.0, 0.0), Quat.identity(), Vec3(1.0, 1.0, 1.0)))
+    _ = app.world.insert(lis_e, GlobalTransform())
+    _ = app.world.insert(lis_e, AudioListenerComponent(True, 0, Float32(1.0), False))
+
+    var talk_e = app.world.spawn()
+    _ = app.world.insert(talk_e, LocalTransform(Vec3(3.0, 0.0, -4.0), Quat.identity(), Vec3(1.0, 1.0, 1.0)))
+    _ = app.world.insert(talk_e, GlobalTransform())
+    _ = app.world.insert(talk_e, VoipTalkerComponent(UInt32(101), VOIP_CH_PROXIMITY, UInt16(10), True, Float32(1.2)))
+
+    var rt_ptr = app.resources.get_ptr_mut[VoipRuntimeResource]()
+    assert_true(Bool(rt_ptr))
+    rt_ptr.value()[unsafe_offset=0].capture.push_loopback_sine(Float32(320.0), Float32(0.6), VOIP_FRAME_SAMPLES * 4)
+
+    var loop_peers = List[VoipPeerAoi]()
+    loop_peers.append(VoipPeerAoi(UInt32(101), UInt16(10), Vec3(3.0, 0.0, -4.0), False, True))
+    loop_peers.append(VoipPeerAoi(UInt32(202), UInt16(10), Vec3(0.0, 0.0, 0.0), False, True))
+
+    app.step_one_frame(Float32(0.02))
+    var delivered = rt_ptr.value()[unsafe_offset=0].deliver_loopback_aoi(loop_peers, UInt32(202))
+    assert_true(delivered >= 1)
+
+    for _ in range(3):
+        app.step_one_frame(Float32(0.02))
+
+    # Stop headless RT thread briefly? No — headless AudioPlugin uses AudioServer with headless RT thread OR offline render.
+    # Verify lock-free live SPSC ring pushed audio AND verify offline spatial mixing on AudioServer!
+    var tc_ptr0 = app.world.get_ptr[VoipTalkerComponent](talk_e)
+    assert_true(Bool(tc_ptr0))
+    assert_true(tc_ptr0.value()[unsafe_offset=0].frames_pushed > 0)
+    assert_true(tc_ptr0.value()[unsafe_offset=0].handle.is_valid())
+
+    # Verify BUS_MUSIC ducking engaged while talker is speaking!
+    assert_true(rt_ptr.value()[unsafe_offset=0].active_talkers >= 1)
+    assert_true(rt_ptr.value()[unsafe_offset=0].current_music_gain < Float32(0.95))
+
+    # Insert concrete acoustic wall between listener (z=0) and talker (z=-4) -> verify occlusion!
+    var sync_ptr = app.resources.get_ptr_mut[AudioSyncStateResource]()
+    assert_true(Bool(sync_ptr))
+    sync_ptr.value()[unsafe_offset=0].set_occlusion_geometry(
+        _make_wall_bvh(Float32(-2.0), Float32(10.0), Float32(10.0), MAT_CONCRETE)
+    )
+    app.step_one_frame(Float32(0.02))
+    var tc_ptr = app.world.get_ptr[VoipTalkerComponent](talk_e)
+    assert_true(Bool(tc_ptr))
+    assert_true(tc_ptr.value()[unsafe_offset=0].occlusion_gain < Float32(0.6))
+    assert_true(tc_ptr.value()[unsafe_offset=0].cutoff_hz < Float32(4000.0))
+
+    # Also verify non-zero rendered stereo PCM from AudioServer live SPSC BUS_VOICE directly!
+    var srv_ptr = app.resources.get_ptr_mut[AudioServer]()
+    assert_true(Bool(srv_ptr))
+    srv_ptr.value()[unsafe_offset=0].stop_realtime_thread()
+    rt_ptr.value()[unsafe_offset=0].capture.push_loopback_sine(Float32(320.0), Float32(0.6), VOIP_FRAME_SAMPLES * 2)
+    app.step_one_frame(Float32(0.02))
+    _ = rt_ptr.value()[unsafe_offset=0].deliver_loopback_aoi(loop_peers, UInt32(202))
+    app.step_one_frame(Float32(0.02))
+    var voip_audio = _render_offline_block(srv_ptr.value()[unsafe_offset=0], 1024)
+    assert_true(_rms_interleaved(voip_audio) > Float32(0.002))
+
+    app.shutdown()
+    print("  [PASS] Pillar 4: VoipPlugin Mic/AEC/VAD -> AOI -> LPC Jitter -> Live SPSC BUS_VOICE Spatial + Occlusion + Ducking")
+
+
+def main() raises:
+    print("[test_flint_v6_w3_audio_voip_synth] Running Initiative #9 full verification...")
+    test_pillar1_mixgraph_clock_telemetry_and_vorbis()
+    test_pillar2_acoustics_nupola_hoa_hrir_wasm()
+    test_pillar3_ugengraph_cycles_and_diff_audio_foley()
+    test_pillar4_voip_plugin_end_to_end()
+    print("[test_flint_v6_w3_audio_voip_synth] ALL 4 PILLARS PASSED!")
